@@ -8,6 +8,7 @@ import {
   canonicalJson,
   evaluatePromotionGate,
   isConsoleErrorWaived,
+  resolveFastSmokeViewport,
   type AssertionResult,
   type BuiltArtifact,
   type ExperienceProbe,
@@ -19,6 +20,7 @@ import {
   type ViewportPreset,
 } from "@pressmake/protocol";
 import type { PlaytestExecutor } from "@pressmake/core";
+import { sha256Hex } from "@pressmake/protocol/node";
 import {
   ACTION_CONTROL_END_TICK,
   SANDBOX_CONTROL_END_TICK,
@@ -27,8 +29,17 @@ import {
   actionRecordingEndTick,
   IN_PAGE_CLEAR_RECORDER_FN,
   IN_PAGE_DRAIN_RECORDER_FN,
+  IN_PAGE_FIND_LARGEST_CANVAS_RECT_FN,
   IN_PAGE_INSTALL_GAMEPLAY_CANVAS_PROBE_FN,
   IN_PAGE_READ_GAMEPLAY_CANVAS_FN,
+  assessNonBlankCanvasFrame,
+  finalizeFastSmokeEvidence,
+  type CanvasFrameRect,
+  type NonBlankCanvasAssessment,
+  PlaytestSessionLifecycle,
+  IN_PAGE_SCAN_INTERACTIVE_ELEMENTS_FN,
+  parseInteractiveElements,
+  type PlaySessionPage,
   IN_PAGE_PROBE_RUNTIME_FN,
   inPageBootReady,
   IN_PAGE_ARM_INPUT_DELIVERY_FN,
@@ -79,118 +90,11 @@ function tracePt(startMs: number, tag: string, msg: string): void {
   console.log(`[playtest +${Date.now() - startMs}ms] [${tag}] ${msg}`);
 }
 
-export interface ElectronCanvasFrameRect {
-  x: number;
-  y: number;
-  width: number;
-  height: number;
-  backingWidth: number;
-  backingHeight: number;
-}
-
-export interface ElectronNonBlankCanvasAssessment {
-  nonBlank: boolean;
-  distinctColorBins: number;
-  channelSpread: number;
-  sampledPixels: number;
-  reason?: string;
-}
-
-export function assessFastSmokeCanvasFrame(
-  decoded: { width: number; height: number; channels: number; pixels: Uint8Array },
-  canvasRect: ElectronCanvasFrameRect | null,
-  viewport: Pick<ViewportPreset, "width" | "height">,
-): ElectronNonBlankCanvasAssessment {
-  if (!canvasRect || canvasRect.width <= 0 || canvasRect.height <= 0) {
-    return {
-      nonBlank: false,
-      distinctColorBins: 0,
-      channelSpread: 0,
-      sampledPixels: 0,
-      reason: "No visible <canvas> element with positive CSS dimensions",
-    };
-  }
-  if (canvasRect.backingWidth <= 0 || canvasRect.backingHeight <= 0) {
-    return {
-      nonBlank: false,
-      distinctColorBins: 0,
-      channelSpread: 0,
-      sampledPixels: 0,
-      reason: "<canvas> backing store has zero dimensions",
-    };
-  }
-  if (decoded.width <= 0 || decoded.height <= 0 || decoded.channels < 3) {
-    return {
-      nonBlank: false,
-      distinctColorBins: 0,
-      channelSpread: 0,
-      sampledPixels: 0,
-      reason: "Decoded screenshot image has invalid dimensions",
-    };
-  }
-  const scaleX = viewport.width > 0 ? decoded.width / viewport.width : 1;
-  const scaleY = viewport.height > 0 ? decoded.height / viewport.height : 1;
-  const minX = Math.max(0, Math.min(decoded.width - 1, Math.floor(canvasRect.x * scaleX)));
-  const minY = Math.max(0, Math.min(decoded.height - 1, Math.floor(canvasRect.y * scaleY)));
-  const maxX = Math.max(
-    minX,
-    Math.min(decoded.width - 1, Math.ceil((canvasRect.x + canvasRect.width) * scaleX) - 1),
-  );
-  const maxY = Math.max(
-    minY,
-    Math.min(decoded.height - 1, Math.ceil((canvasRect.y + canvasRect.height) * scaleY) - 1),
-  );
-  const regionW = maxX - minX + 1;
-  const regionH = maxY - minY + 1;
-  if (regionW <= 0 || regionH <= 0) {
-    return {
-      nonBlank: false,
-      distinctColorBins: 0,
-      channelSpread: 0,
-      sampledPixels: 0,
-      reason: "<canvas> region falls completely outside the captured viewport",
-    };
-  }
-  const stepX = Math.max(1, Math.floor(regionW / 48));
-  const stepY = Math.max(1, Math.floor(regionH / 48));
-  const bins = new Set<number>();
-  let minR = 255;
-  let maxR = 0;
-  let minG = 255;
-  let maxG = 0;
-  let minB = 255;
-  let maxB = 0;
-  let sampledPixels = 0;
-  for (let y = minY; y <= maxY; y += stepY) {
-    for (let x = minX; x <= maxX; x += stepX) {
-      const idx = (y * decoded.width + x) * decoded.channels;
-      const r = decoded.pixels[idx] ?? 0;
-      const g = decoded.pixels[idx + 1] ?? 0;
-      const b = decoded.pixels[idx + 2] ?? 0;
-      sampledPixels += 1;
-      if (r < minR) minR = r;
-      if (r > maxR) maxR = r;
-      if (g < minG) minG = g;
-      if (g > maxG) maxG = g;
-      if (b < minB) minB = b;
-      if (b > maxB) maxB = b;
-      bins.add(((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3));
-    }
-  }
-  const channelSpread = (maxR - minR) + (maxG - minG) + (maxB - minB);
-  const nonBlank = sampledPixels > 0 && (bins.size >= 2 || channelSpread >= 12);
-  return {
-    nonBlank,
-    distinctColorBins: bins.size,
-    channelSpread,
-    sampledPixels,
-    ...(nonBlank
-      ? {}
-      : {
-          reason: `Canvas appears blank or uniform (distinctColorBins=${bins.size}, channelSpread=${channelSpread})`,
-        }),
-  };
-}
+export {
+  assessNonBlankCanvasFrame as assessFastSmokeCanvasFrame,
+  type CanvasFrameRect as ElectronCanvasFrameRect,
+  type NonBlankCanvasAssessment as ElectronNonBlankCanvasAssessment,
+} from "@pressmake/playtest/kernel";
 
 interface ElementCenterResult {
   found: boolean;
@@ -260,6 +164,112 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
   readonly suiteVersion = "1.0.0";
 
   constructor(private readonly options: { forceCanvas2d?: boolean } = {}) {}
+
+  createPlaySessionManager(onSessionClosed?: (sessionId: string) => void): PlaytestSessionLifecycle {
+    const activeHandles = new Set<ElectronPlaytestPageHandle>();
+    return new PlaytestSessionLifecycle({
+      ...(onSessionClosed ? { onSessionClosed } : {}),
+      openPage: async (params): Promise<PlaySessionPage> => {
+        const startMs = Date.now();
+        const handle = await this.openIsolatedPage({
+          startMs,
+          tag: `interactive:${params.viewport.id}`,
+          viewport: params.viewport,
+          allowedOrigin: new URL(params.url).origin,
+          profile: { engineId: params.engineId, requiresWebGL: params.requiresWebGL, waivedConsolePatterns: [] },
+          consoleErrors: [],
+          waivedConsoleErrors: [],
+          pageErrors: [],
+          onConsoleError: params.onConsoleError,
+          onPageError: params.onPageError,
+          signal: params.signal,
+          activeHandles,
+        });
+        const send = (method: string, args: Record<string, unknown>) =>
+          cdpSendWithTimeout(handle, method, args, 8000);
+        const click: PlaySessionPage["click"] = async ({ x, y }, { button, doubleClick, touch }) => {
+          if (touch) {
+            await cdpTouchHold(handle, x, y, 40);
+            return;
+          }
+          await send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y });
+          for (let clickCount = 1; clickCount <= (doubleClick ? 2 : 1); clickCount++) {
+            await send("Input.dispatchMouseEvent", { type: "mousePressed", x, y, button, clickCount });
+            await send("Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button, clickCount });
+          }
+        };
+        try {
+          handle.resetPaintCache();
+          await navigateWithTimeout(handle, params.url, params.bootTimeoutMs, params.signal);
+          params.signal.throwIfAborted();
+          return {
+            evaluate: <T, A>(script: string | ((arg: A) => T | Promise<T>), arg?: A) =>
+              evalJson<T>(handle, typeof script === "string" ? script : `(${script.toString()})(${JSON.stringify(arg)})`),
+            async clickTarget(target, options) {
+              let selector: string | undefined;
+              if ("selector" in target) {
+                selector = target.selector;
+              } else {
+                const elements = parseInteractiveElements(await evalJson(handle, IN_PAGE_SCAN_INTERACTIVE_ELEMENTS_FN));
+                const label = target.label.toLowerCase();
+                selector = (elements.find((el) => el.label.toLowerCase() === label) ??
+                  elements.find((el) => el.label.toLowerCase().includes(label)))?.selector;
+              }
+              if (!selector) throw new Error("Visible interactive element was not found");
+              const element = await locateElementCenter(handle, selector);
+              if (!element.visible || !element.enabled) throw new Error(element.reason ?? "Element cannot receive input");
+              await click(element, options);
+            },
+            click,
+            async drag(from, to, { steps, holdMs, touch, signal }) {
+              const mouse = (type: string, x: number, y: number) => send("Input.dispatchMouseEvent", {
+                type, x, y, button: "left", buttons: type === "mouseReleased" ? 0 : 1, clickCount: 1,
+              });
+              const touchAt = (type: string, x: number, y: number) => send("Input.dispatchTouchEvent", {
+                type, touchPoints: type === "touchEnd" ? [] : [{ x, y, id: 1, radiusX: 12, radiusY: 12, force: 1 }],
+              });
+              if (touch) await touchAt("touchStart", from.x, from.y);
+              else await mouse("mousePressed", from.x, from.y);
+              try {
+                for (let i = 1; i <= steps; i++) {
+                  signal?.throwIfAborted();
+                  const x = Math.round(from.x + (to.x - from.x) * i / steps);
+                  const y = Math.round(from.y + (to.y - from.y) * i / steps);
+                  if (touch) await touchAt("touchMove", x, y);
+                  else await mouse("mouseMoved", x, y);
+                  await sleep(16, signal);
+                }
+                await sleep(holdMs, signal);
+              } finally {
+                await (touch ? touchAt("touchEnd", to.x, to.y) : mouse("mouseReleased", to.x, to.y)).catch(() => {});
+              }
+            },
+            key: (code, down) => cdpKeyEvent(handle, down ? "rawKeyDown" : "keyUp", code),
+            async setViewport(viewport) {
+              handle.resetPaintCache();
+              handle.win.setContentSize(viewport.width, viewport.height);
+              await send("Emulation.setDeviceMetricsOverride", {
+                width: viewport.width, height: viewport.height, deviceScaleFactor: 1,
+                mobile: viewport.isMobile, screenWidth: viewport.width, screenHeight: viewport.height,
+              });
+              await send("Emulation.setTouchEmulationEnabled", {
+                enabled: viewport.hasTouch, ...(viewport.hasTouch ? { maxTouchPoints: 5 } : {}),
+              });
+            },
+            async capture() {
+              const png = await capturePngBytes(handle, startMs, "interactive");
+              if (!png) throw new Error("Interactive playtest did not capture a rendered PNG");
+              return png;
+            },
+            close: () => handle.close(),
+          };
+        } catch (err) {
+          await handle.close();
+          throw err;
+        }
+      },
+    });
+  }
 
   async run(params: {
     artifact: BuiltArtifact;
@@ -449,10 +459,8 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
     signal: AbortSignal;
   }): Promise<PlaytestEvidence> {
     const { params, browserVersion, server, framesDir, startMs, activeHandles, signal } = ctx;
-    const vp = params.profile.viewports[0];
-    if (!vp) {
-      throw new Error("PlaytestProfile has no viewports for fastSmoke");
-    }
+    const vp = resolveFastSmokeViewport(params.profile);
+    const useTouch = vp.hasTouch || vp.isMobile;
     const evidenceId = `ev-${randomUUID()}`;
     const allowedOrigin = new URL(server.baseUrl).origin;
     const url = `${server.baseUrl}/?seed=${params.seed}&scene=${encodeURIComponent(params.startSceneId)}`;
@@ -463,11 +471,15 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
     const frameSmoke = path.join(framesDir, `01-${vp.id}-smoke.png`);
     let navigationError: string | undefined;
     let inputError: string | undefined;
+    let startTransitionError: string | undefined;
     let seedSceneMismatch: string | undefined;
+    let bootPhase: GameSnapshot["phase"] | undefined;
+    let clickedVisibleStart = false;
     let hookDetected = false;
     let hasCanvas = false;
     let smokeTick: number | undefined;
     let capturedSmoke = false;
+    let frameSha256Hex: string | undefined;
     let env: RuntimeEnvironmentInfo = {
       browserName: "chromium",
       browserVersion,
@@ -478,7 +490,7 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
       viewportWidth: vp.width,
       viewportHeight: vp.height,
     };
-    let canvasCheck: ElectronNonBlankCanvasAssessment = {
+    let canvasCheck: NonBlankCanvasAssessment = {
       nonBlank: false,
       distinctColorBins: 0,
       channelSpread: 0,
@@ -558,6 +570,7 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
           pageErrors.push(`[${vp.id}] Malformed __PRESSMAKE__ snapshot on boot: ${bootSnap.error}`);
         } else {
           smokeTick = bootSnap.snapshot.tick;
+          bootPhase = bootSnap.snapshot.phase;
           if (
             bootSnap.snapshot.seed !== params.seed ||
             bootSnap.snapshot.sceneId !== params.startSceneId
@@ -569,25 +582,48 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
 
       if (!navigationError) {
         try {
-          const startLoc = await locateElementCenter(handle, "#btn-start", signal).catch(() => ({
-            found: false,
-            visible: false,
-            enabled: false,
-            x: 0,
-            y: 0,
-          }));
-          if (startLoc.found && startLoc.visible) {
+          const primaryStart = await locateElementCenter(handle, "#btn-start", signal);
+          const startControl = primaryStart.visible || primaryStart.reason === "Element is obscured"
+            ? primaryStart
+            : await locateElementCenter(handle, "[data-pressmake-start]", signal);
+          if (startControl.reason === "Element is obscured") {
+            throw new Error("Visible Start button is obscured");
+          }
+          if (startControl.visible) {
+            clickedVisibleStart = true;
             await triggerRealStart(handle, vp, trace, signal);
-            await sleep(80, signal);
-            if (!vp.hasTouch) {
+            if (hookDetected && bootPhase === "menu") {
+              const deadline = Date.now() + 1000;
+              let started = false;
+              while (Date.now() < deadline) {
+                const probeSnap = await readSnapshotSafe(handle, signal);
+                if (probeSnap.ok && probeSnap.snapshot.phase === "playing") {
+                  started = true;
+                  break;
+                }
+                await sleep(40, signal);
+              }
+              if (!started) {
+                startTransitionError = "Visible Start button did not transition game to 'playing' phase";
+                throw new Error(startTransitionError);
+              }
+              await sleep(60, signal);
+            } else {
+              await sleep(80, signal);
+            }
+            if (!useTouch) {
               trace.push({ tick: smokeTick ?? 1, action: "key_down", key: "Space" });
               await cdpKeyEvent(handle, "rawKeyDown", "Space", signal);
               await sleep(40, signal);
               await cdpKeyEvent(handle, "keyUp", "Space", signal);
               trace.push({ tick: smokeTick ?? 1, action: "key_up", key: "Space" });
               await sleep(40, signal);
+            } else {
+              trace.push({ tick: smokeTick ?? 1, action: "pointer_tap", xRatio: 0.5, yRatio: 0.5 });
+              await cdpTouchHold(handle, Math.round(vp.width * 0.5), Math.round(vp.height * 0.5), 45, signal);
+              await sleep(40, signal);
             }
-          } else if (vp.hasTouch) {
+          } else if (useTouch) {
             trace.push({ tick: smokeTick ?? 0, action: "pointer_tap", xRatio: 0.5, yRatio: 0.5 });
             await cdpTouchHold(handle, Math.round(vp.width * 0.5), Math.round(vp.height * 0.5), 45, signal);
             await sleep(80, signal);
@@ -611,6 +647,9 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
           pageErrors.push(`[${vp.id}] Malformed __PRESSMAKE__ snapshot after smoke input: ${afterSnap.error}`);
         } else {
           smokeTick = afterSnap.snapshot.tick;
+          if (clickedVisibleStart && bootPhase === "menu" && afterSnap.snapshot.phase === "menu") {
+            startTransitionError = "Visible Start button did not transition game out of 'menu' phase";
+          }
           if (
             !seedSceneMismatch &&
             (afterSnap.snapshot.seed !== params.seed ||
@@ -639,22 +678,9 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
         }
       }
 
-      const canvasRect = await evalJson<ElectronCanvasFrameRect | null>(
+      const canvasRect = await evalJson<CanvasFrameRect | null>(
         handle,
-        `(() => {
-          const canvases = Array.from(document.querySelectorAll("canvas"));
-          let best = null;
-          let bestArea = 0;
-          for (const c of canvases) {
-            const r = c.getBoundingClientRect();
-            const area = Math.max(0, r.width) * Math.max(0, r.height);
-            if (area > bestArea) {
-              bestArea = area;
-              best = { x: r.left, y: r.top, width: r.width, height: r.height, backingWidth: c.width, backingHeight: c.height };
-            }
-          }
-          return best;
-        })()`,
+        IN_PAGE_FIND_LARGEST_CANVAS_RECT_FN,
         signal,
       ).catch((err) => {
         if ((err as Error).name === "AbortError") throw err;
@@ -669,8 +695,9 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
         } else {
           await writeFile(frameSmoke, pngBytes, { signal });
           const decoded = decodeStandardPngRgba(pngBytes);
+          frameSha256Hex = sha256Hex(pngBytes);
           capturedSmoke = true;
-          canvasCheck = assessFastSmokeCanvasFrame(decoded, canvasRect, vp);
+          canvasCheck = assessNonBlankCanvasFrame(decoded, canvasRect, vp);
         }
       } catch (err) {
         if ((err as Error).name === "AbortError") throw err;
@@ -698,104 +725,32 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
       writeOptions,
     );
 
-    const storedFrame = capturedSmoke
-      ? formatStoredEvidencePath(frameSmoke, params.evidenceBaseDir)
-      : undefined;
-    const storedTracePath = formatStoredEvidencePath(tracePath, params.evidenceBaseDir);
-    const bootPassed =
-      !navigationError &&
-      !inputError &&
-      !seedSceneMismatch &&
-      pageErrors.length === 0 &&
-      consoleErrors.length === 0 &&
-      hasCanvas &&
-      (!params.profile.requiresPressMakeHook || hookDetected) &&
-      (!params.profile.requiresWebGL || env.webgl2Available);
-
-    const bootFailureReasons: string[] = [];
-    if (navigationError) bootFailureReasons.push(`Navigation failed: ${navigationError}`);
-    if (inputError) bootFailureReasons.push(`Smoke input failed: ${inputError}`);
-    if (seedSceneMismatch) bootFailureReasons.push(seedSceneMismatch);
-    if (!hasCanvas) bootFailureReasons.push("No <canvas> element rendered on boot");
-    if (params.profile.requiresPressMakeHook && !hookDetected) {
-      bootFailureReasons.push("window.__PRESSMAKE__ hook not detected");
-    }
-    if (params.profile.requiresWebGL && !env.webgl2Available) {
-      bootFailureReasons.push("WebGL2 unavailable on primary viewport");
-    }
-    if (pageErrors.length > 0 || consoleErrors.length > 0) {
-      bootFailureReasons.push(`Runtime errors: ${[...pageErrors, ...consoleErrors].join(" | ")}`);
-    }
-
-    const assertions: AssertionResult[] = [
-      {
-        id: "boot_no_errors",
-        viewportId: vp.id,
-        name: "Fast smoke boot cleanly without runtime errors and handle initial input",
-        mandatory: true,
-        passed: bootPassed,
-        ...(storedFrame ? { screenshotPath: storedFrame } : {}),
-        ...(smokeTick !== undefined ? { tick: smokeTick } : {}),
-        ...(bootPassed ? {} : { message: bootFailureReasons.join("; ") }),
-      },
-      {
-        id: "canvas_renders_non_blank",
-        viewportId: vp.id,
-        name: "Primary viewport canvas renders non-blank frame",
-        mandatory: true,
-        passed: capturedSmoke && canvasCheck.nonBlank,
-        ...(storedFrame ? { screenshotPath: storedFrame } : {}),
-        ...(smokeTick !== undefined ? { tick: smokeTick } : {}),
-        message:
-          capturedSmoke && canvasCheck.nonBlank
-            ? `Canvas rendered non-blank (${canvasCheck.distinctColorBins} color bins, spread=${canvasCheck.channelSpread})`
-            : (canvasCheck.reason ?? "Canvas appears blank or uniform"),
-      },
-    ];
-
-    const provisionalOk =
-      bootPassed &&
-      capturedSmoke &&
-      canvasCheck.nonBlank &&
-      pageErrors.length === 0 &&
-      consoleErrors.length === 0;
-
-    const candidateEvidence: PlaytestEvidence = {
+    const finalEvidence = finalizeFastSmokeEvidence({
       evidenceId,
       artifactDigestHex: params.artifact.artifactDigestHex,
-      testSuiteVersion: this.suiteVersion,
+      suiteVersion: this.suiteVersion,
+      profile: params.profile,
       seed: params.seed,
       startSceneId: params.startSceneId,
-      gameplayMode: params.profile.gameplayMode ?? "action",
+      viewport: vp,
+      env,
       hookDetected,
-      smokePromotionAuthorized: true,
-      verificationLevel: provisionalOk ? "boot_smoke_only" : "failed",
-      verificationTrack: "fast_tweak",
-      needsFullShipCheck: true,
-      promotable: provisionalOk,
-      environments: [env],
-      assertions,
-      contactSheetPaths: storedFrame ? [storedFrame] : [],
-      tracePath: storedTracePath,
+      hasCanvas,
+      navigationError,
+      inputError,
+      startTransitionError,
+      seedSceneMismatch,
+      capturedSmoke,
+      frameSmokePath: frameSmoke,
+      frameSha256Hex,
+      tracePath,
+      evidenceBaseDir: params.evidenceBaseDir,
+      canvasCheck,
+      smokeTick,
       consoleErrors,
       waivedConsoleErrors,
       pageErrors,
       durationMs: Math.max(0, Date.now() - startMs),
-      createdAt: new Date().toISOString(),
-    };
-
-    const gate = evaluatePromotionGate(candidateEvidence, params.profile, {
-      artifactDigestHex: params.artifact.artifactDigestHex,
-      testSuiteVersion: this.suiteVersion,
-      seed: params.seed,
-      startSceneId: params.startSceneId,
-      allowFastTrackSmoke: true,
-    });
-
-    const finalEvidence = PlaytestEvidenceSchema.parse({
-      ...candidateEvidence,
-      promotable: gate.promotable,
-      verificationLevel: gate.promotable ? "boot_smoke_only" : "failed",
     });
 
     await writeFile(
@@ -813,15 +768,25 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
     tag: string;
     viewport: ViewportPreset;
     allowedOrigin: string;
-    profile: PlaytestProfile;
+    profile: Pick<PlaytestProfile, "engineId" | "requireHardware3D" | "requiresWebGL" | "waivedConsolePatterns">;
     consoleErrors: string[];
     waivedConsoleErrors: string[];
     pageErrors: string[];
+    onConsoleError?: (message: string) => void;
+    onPageError?: (message: string) => void;
     activeHandles: Set<ElectronPlaytestPageHandle>;
     signal?: AbortSignal;
   }): Promise<ElectronPlaytestPageHandle> {
     params.signal?.throwIfAborted();
     const vp = params.viewport;
+    const pushConsoleError = (message: string) => {
+      if (params.onConsoleError) params.onConsoleError(message);
+      else params.consoleErrors.push(`[${vp.id}] ${message}`);
+    };
+    const pushPageError = (message: string) => {
+      if (params.onPageError) params.onPageError(message);
+      else params.pageErrors.push(`[${vp.id}] ${message}`);
+    };
     // Non-persistent partition (no `persist:` prefix): zero disk state, zero cookies/cache shared!
     const partition = `pm-playtest-${randomUUID()}`;
     const sess = session.fromPartition(partition, { cache: false });
@@ -835,9 +800,9 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
         callback({ cancel: false });
         return;
       }
-      const msg = `[${vp.id}] Blocked external network request: ${details.url}`;
+      const msg = `Blocked external network request: ${details.url}`;
       tracePt(params.startMs, params.tag, `webRequest: ${msg}`);
-      params.consoleErrors.push(msg);
+      pushConsoleError(msg);
       callback({ cancel: true });
     });
 
@@ -849,9 +814,9 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
         ([k, v]) => k.toLowerCase() === "service-worker" && String(v).toLowerCase() === "script",
       );
       if (isSwScript) {
-        const msg = `[${vp.id}] Blocked ServiceWorker script fetch: ${details.url}`;
+        const msg = `Blocked ServiceWorker script fetch: ${details.url}`;
         tracePt(params.startMs, params.tag, `webRequest: ${msg}`);
-        params.consoleErrors.push(msg);
+        pushConsoleError(msg);
         callback({ cancel: true });
         return;
       }
@@ -919,7 +884,7 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
     win.webContents.on("will-navigate", (ev, navUrl) => {
       if (!isAllowedEgressUrl(navUrl, params.allowedOrigin)) {
         ev.preventDefault();
-        params.pageErrors.push(`[${vp.id}] Forbidden main-frame navigation outside sealed origin: ${navUrl}`);
+        pushPageError(`Forbidden main-frame navigation outside sealed origin: ${navUrl}`);
       }
     });
 
@@ -1071,7 +1036,7 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
           params.waivedConsoleErrors.push(text);
         } else {
           tracePt(params.startMs, params.tag, `consoleError (${source}): ${rawText}`);
-          params.consoleErrors.push(text);
+          pushConsoleError(rawText);
         }
       };
 
@@ -1082,7 +1047,7 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
             payload?.exceptionDetails?.text ||
             "Uncaught exception";
           tracePt(params.startMs, params.tag, `pageError: ${String(desc)}`);
-          params.pageErrors.push(`[${vp.id}] ${String(desc)}`);
+          pushPageError(String(desc));
         } else if (method === "Runtime.consoleAPICalled" && payload?.type === "error") {
           const args = Array.isArray(payload.args)
             ? payload.args
@@ -2826,7 +2791,7 @@ async function triggerRealStart(
         throw new Error(`Start control "${sel}" is visible but disabled`);
       }
       trace.push({ tick: 0, action: "click_selector", selector: sel });
-      if (vp.hasTouch) {
+      if (vp.hasTouch || vp.isMobile) {
         await cdpTouchHold(handle, loc.x, loc.y, 45, signal);
       } else {
         await cdpMouseClick(handle, loc.x, loc.y, signal);

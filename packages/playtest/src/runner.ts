@@ -23,6 +23,7 @@ import {
   canonicalJson,
   evaluatePromotionGate,
   isConsoleErrorWaived,
+  resolveFastSmokeViewport,
   type AssertionResult,
   type BuiltArtifact,
   type ExperienceProbe,
@@ -33,7 +34,7 @@ import {
   type RuntimeEnvironmentInfo,
   type ViewportPreset,
 } from "@pressmake/protocol";
-import { sha256Hex, verifyBuiltArtifactOnDisk } from "@pressmake/protocol/node";
+import { sha256Hex } from "@pressmake/protocol/node";
 import { chromiumRenderingArgs, resolveChromiumBinary } from "./browser.js";
 import {
   ACTION_CONTROL_END_TICK,
@@ -67,6 +68,13 @@ import {
   type InputDeliveryBoundary,
 } from "./core-assertions.js";
 import { startSealedArtifactServer, type SealedArtifactServer } from "./server.js";
+import {
+  IN_PAGE_FIND_LARGEST_CANVAS_RECT_FN,
+  assessNonBlankCanvasFrame,
+  finalizeFastSmokeEvidence,
+  type CanvasFrameRect,
+  type NonBlankCanvasAssessment,
+} from "./smoke-helpers.js";
 
 export {
   IN_PAGE_INSTALL_HOST_AUDIO_PROBE_FN,
@@ -107,127 +115,11 @@ export interface PlaywrightPlaytestRunnerOptions {
   headless?: boolean;
 }
 
-export interface CanvasFrameRect {
-  x: number;
-  y: number;
-  width: number;
-  height: number;
-  backingWidth: number;
-  backingHeight: number;
-}
-
-export interface NonBlankCanvasAssessment {
-  nonBlank: boolean;
-  distinctColorBins: number;
-  channelSpread: number;
-  sampledPixels: number;
-  reason?: string;
-}
-
-/**
- * Inspects a decoded RGBA PNG screenshot within the primary `<canvas>` region to reject
- * blank, unrendered, or uniform solid-color frames during fast smoke verification.
- */
-export function assessNonBlankCanvasFrame(
-  decoded: { width: number; height: number; channels: number; pixels: Uint8Array },
-  canvasRect: CanvasFrameRect | null,
-  viewport: Pick<ViewportPreset, "width" | "height">,
-): NonBlankCanvasAssessment {
-  if (!canvasRect || canvasRect.width <= 0 || canvasRect.height <= 0) {
-    return {
-      nonBlank: false,
-      distinctColorBins: 0,
-      channelSpread: 0,
-      sampledPixels: 0,
-      reason: "No visible <canvas> element with positive CSS dimensions",
-    };
-  }
-  if (canvasRect.backingWidth <= 0 || canvasRect.backingHeight <= 0) {
-    return {
-      nonBlank: false,
-      distinctColorBins: 0,
-      channelSpread: 0,
-      sampledPixels: 0,
-      reason: "<canvas> backing store has zero dimensions",
-    };
-  }
-  if (decoded.width <= 0 || decoded.height <= 0 || decoded.channels < 3) {
-    return {
-      nonBlank: false,
-      distinctColorBins: 0,
-      channelSpread: 0,
-      sampledPixels: 0,
-      reason: "Decoded screenshot image has invalid dimensions",
-    };
-  }
-
-  const scaleX = viewport.width > 0 ? decoded.width / viewport.width : 1;
-  const scaleY = viewport.height > 0 ? decoded.height / viewport.height : 1;
-  const minX = Math.max(0, Math.min(decoded.width - 1, Math.floor(canvasRect.x * scaleX)));
-  const minY = Math.max(0, Math.min(decoded.height - 1, Math.floor(canvasRect.y * scaleY)));
-  const maxX = Math.max(
-    minX,
-    Math.min(decoded.width - 1, Math.ceil((canvasRect.x + canvasRect.width) * scaleX) - 1),
-  );
-  const maxY = Math.max(
-    minY,
-    Math.min(decoded.height - 1, Math.ceil((canvasRect.y + canvasRect.height) * scaleY) - 1),
-  );
-
-  const regionW = maxX - minX + 1;
-  const regionH = maxY - minY + 1;
-  if (regionW <= 0 || regionH <= 0) {
-    return {
-      nonBlank: false,
-      distinctColorBins: 0,
-      channelSpread: 0,
-      sampledPixels: 0,
-      reason: "<canvas> region falls completely outside the captured viewport",
-    };
-  }
-
-  const stepX = Math.max(1, Math.floor(regionW / 48));
-  const stepY = Math.max(1, Math.floor(regionH / 48));
-  const bins = new Set<number>();
-  let minR = 255;
-  let maxR = 0;
-  let minG = 255;
-  let maxG = 0;
-  let minB = 255;
-  let maxB = 0;
-  let sampledPixels = 0;
-
-  for (let y = minY; y <= maxY; y += stepY) {
-    for (let x = minX; x <= maxX; x += stepX) {
-      const idx = (y * decoded.width + x) * decoded.channels;
-      const r = decoded.pixels[idx] ?? 0;
-      const g = decoded.pixels[idx + 1] ?? 0;
-      const b = decoded.pixels[idx + 2] ?? 0;
-      sampledPixels += 1;
-      if (r < minR) minR = r;
-      if (r > maxR) maxR = r;
-      if (g < minG) minG = g;
-      if (g > maxG) maxG = g;
-      if (b < minB) minB = b;
-      if (b > maxB) maxB = b;
-      bins.add(((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3));
-    }
-  }
-
-  const channelSpread = (maxR - minR) + (maxG - minG) + (maxB - minB);
-  const nonBlank = sampledPixels > 0 && (bins.size >= 2 || channelSpread >= 12);
-  return {
-    nonBlank,
-    distinctColorBins: bins.size,
-    channelSpread,
-    sampledPixels,
-    ...(nonBlank
-      ? {}
-      : {
-          reason: `Canvas appears blank or uniform (distinctColorBins=${bins.size}, channelSpread=${channelSpread})`,
-        }),
-  };
-}
+export {
+  assessNonBlankCanvasFrame,
+  type CanvasFrameRect,
+  type NonBlankCanvasAssessment,
+} from "./smoke-helpers.js";
 
 export interface PlaytestRunParams {
   artifact: BuiltArtifact;
@@ -262,8 +154,7 @@ export class PlaywrightPlaytestRunner {
     const startMs = Date.now();
     const evidenceId = `ev-${randomUUID()}`;
 
-    await verifyBuiltArtifactOnDisk(params.artifact);
-
+    params.signal?.throwIfAborted();
     await mkdir(params.evidenceOutputDir, { recursive: true });
     const framesDir = path.join(params.evidenceOutputDir, "frames");
     await mkdir(framesDir, { recursive: true });
@@ -279,6 +170,7 @@ export class PlaywrightPlaytestRunner {
       if (params.signal?.aborted) {
         throw new PlaytestInfraError("PLAYTEST_INFRA_ERROR", "Playtest cancelled before start");
       }
+      server = await startSealedArtifactServer(params.artifact, params.signal ? { signal: params.signal } : undefined);
 
       let resolvedBin: { executablePath?: string; source: string };
       try {
@@ -289,8 +181,6 @@ export class PlaywrightPlaytestRunner {
           err instanceof Error ? err.message : String(err),
         );
       }
-
-      server = await startSealedArtifactServer(params.artifact);
 
       try {
         browser = await chromium.launch({
@@ -474,10 +364,16 @@ export class PlaywrightPlaytestRunner {
     startMs: number;
   }): Promise<PlaytestEvidence> {
     const { params, browser, browserVersion, server, evidenceId, framesDir, startMs } = ctx;
-    const vp = params.profile.viewports[0];
-    if (!vp) {
-      throw new PlaytestInfraError("PLAYTEST_INFRA_ERROR", "PlaytestProfile has no viewports configured");
+    let vp: ViewportPreset;
+    try {
+      vp = resolveFastSmokeViewport(params.profile);
+    } catch (err) {
+      throw new PlaytestInfraError(
+        "PLAYTEST_INFRA_ERROR",
+        err instanceof Error ? err.message : String(err),
+      );
     }
+    const useTouch = vp.hasTouch || vp.isMobile;
     const allowedOrigin = new URL(server.baseUrl).origin;
     const url = `${server.baseUrl}/?seed=${params.seed}&scene=${encodeURIComponent(params.startSceneId)}`;
     const consoleErrors: string[] = [];
@@ -498,10 +394,14 @@ export class PlaywrightPlaytestRunner {
     let hookDetected = false;
     let navigationError: string | undefined;
     let inputError: string | undefined;
+    let startTransitionError: string | undefined;
     let seedSceneMismatch: string | undefined;
+    let bootPhase: GameSnapshot["phase"] | undefined;
+    let clickedVisibleStart = false;
     let hasCanvas = false;
     let smokeTick: number | undefined;
     let capturedSmoke = false;
+    let frameSha256Hex: string | undefined;
     const frameSmoke = path.join(framesDir, `01-${vp.id}-smoke.png`);
     let canvasCheck: NonBlankCanvasAssessment = {
       nonBlank: false,
@@ -550,31 +450,6 @@ export class PlaywrightPlaytestRunner {
           .catch(() => {});
         await page.waitForTimeout(140);
       }
-
-      const readCanvasRect = async (): Promise<CanvasFrameRect | null> =>
-        page
-          .evaluate(() => {
-            const canvases = Array.from(document.querySelectorAll("canvas"));
-            let best: CanvasFrameRect | null = null;
-            let bestArea = 0;
-            for (const c of canvases) {
-              const r = c.getBoundingClientRect();
-              const area = Math.max(0, r.width) * Math.max(0, r.height);
-              if (area > bestArea) {
-                bestArea = area;
-                best = {
-                  x: r.left,
-                  y: r.top,
-                  width: r.width,
-                  height: r.height,
-                  backingWidth: c.width,
-                  backingHeight: c.height,
-                };
-              }
-            }
-            return best;
-          })
-          .catch(() => null);
 
       const probe = await page
         .evaluate(() => {
@@ -637,6 +512,7 @@ export class PlaywrightPlaytestRunner {
           pageErrors.push(`[${vp.id}] Malformed __PRESSMAKE__ snapshot on boot: ${bootSnap.error}`);
         } else {
           smokeTick = bootSnap.snapshot.tick;
+          bootPhase = bootSnap.snapshot.phase;
           if (
             bootSnap.snapshot.seed !== params.seed ||
             bootSnap.snapshot.sceneId !== params.startSceneId
@@ -646,22 +522,66 @@ export class PlaywrightPlaytestRunner {
         }
       }
 
-      // Brief single smoke input tick (1 start click or 1 key press) to confirm live interactivity without crashing
+      // Brief single smoke input tick: verify visible Start button leaves menu, or dispatch native touch/key input
       if (!navigationError) {
         try {
-          const startBtn = page.locator("#btn-start");
-          const hasStartBtn = (await startBtn.count()) > 0 && (await startBtn.first().isVisible());
-          if (hasStartBtn) {
-            await triggerRealStart(smokeContext, page, vp, trace);
-            await page.waitForTimeout(80);
-            if (!vp.hasTouch) {
+          const primaryStart = page.locator("#btn-start");
+          const hasPrimaryStart =
+            (await primaryStart.count()) > 0 && (await primaryStart.first().isVisible());
+          const altStart = page.locator("[data-pressmake-start]");
+          const hasAltStart =
+            !hasPrimaryStart &&
+            (await altStart.count()) > 0 &&
+            (await altStart.first().isVisible());
+          if (hasPrimaryStart || hasAltStart) {
+            clickedVisibleStart = true;
+            if (hasPrimaryStart) {
+              await triggerRealStart(smokeContext, page, vp, trace);
+            } else {
+              trace.push({ tick: smokeTick ?? 0, action: "click_selector", selector: "[data-pressmake-start]" });
+              if (await altStart.first().isDisabled()) {
+                throw new Error("Start control [data-pressmake-start] is disabled");
+              }
+              if (useTouch) {
+                await nativeTouchTap(smokeContext, page, altStart.first());
+              } else {
+                await altStart.first().click({ timeout: 12_000 });
+              }
+            }
+            if (hookDetected && bootPhase === "menu") {
+              const started = await page
+                .waitForFunction(
+                  () => {
+                    const hook = (
+                      window as unknown as { __PRESSMAKE__?: { getSnapshot?: () => { phase?: string } | null } }
+                    ).__PRESSMAKE__;
+                    const snap = hook?.getSnapshot?.();
+                    return snap?.phase === "playing";
+                  },
+                  undefined,
+                  { timeout: 1000, polling: 40 },
+                )
+                .then(() => true, () => false);
+              if (!started) {
+                startTransitionError = "Visible Start button did not transition game to 'playing' phase";
+                throw new Error(startTransitionError);
+              }
+              await page.waitForTimeout(60);
+            } else {
+              await page.waitForTimeout(80);
+            }
+            if (!useTouch) {
               trace.push({ tick: smokeTick ?? 1, action: "key_down", key: "Space" });
               await page.keyboard.press("Space");
               await page.waitForTimeout(60);
+            } else {
+              trace.push({ tick: smokeTick ?? 1, action: "pointer_tap", xRatio: 0.5, yRatio: 0.5 });
+              await nativeTouchTapAt(smokeContext, page, Math.round(vp.width * 0.5), Math.round(vp.height * 0.5));
+              await page.waitForTimeout(60);
             }
-          } else if (vp.hasTouch) {
+          } else if (useTouch) {
             trace.push({ tick: smokeTick ?? 0, action: "pointer_tap", xRatio: 0.5, yRatio: 0.5 });
-            await page.mouse.click(Math.round(vp.width * 0.5), Math.round(vp.height * 0.5));
+            await nativeTouchTapAt(smokeContext, page, Math.round(vp.width * 0.5), Math.round(vp.height * 0.5));
             await page.waitForTimeout(100);
           } else {
             trace.push({ tick: smokeTick ?? 0, action: "key_down", key: "Space" });
@@ -679,6 +599,9 @@ export class PlaywrightPlaytestRunner {
           pageErrors.push(`[${vp.id}] Malformed __PRESSMAKE__ snapshot after smoke input: ${afterSnap.error}`);
         } else {
           smokeTick = afterSnap.snapshot.tick;
+          if (clickedVisibleStart && bootPhase === "menu" && afterSnap.snapshot.phase === "menu") {
+            startTransitionError = "Visible Start button did not transition game out of 'menu' phase";
+          }
           if (
             !seedSceneMismatch &&
             (afterSnap.snapshot.seed !== params.seed ||
@@ -698,11 +621,14 @@ export class PlaywrightPlaytestRunner {
         }
       }
 
-      const canvasRect = await readCanvasRect();
+      const canvasRect = await page
+        .evaluate<CanvasFrameRect | null>(IN_PAGE_FIND_LARGEST_CANVAS_RECT_FN)
+        .catch(() => null);
       if (canvasRect) hasCanvas = true;
       try {
-        const pngBytes = await page.screenshot({ path: frameSmoke });
+        const pngBytes = await page.screenshot({ path: frameSmoke, scale: "css" });
         const decoded = decodeStandardPngRgba(pngBytes);
+        frameSha256Hex = sha256Hex(pngBytes);
         capturedSmoke = true;
         canvasCheck = assessNonBlankCanvasFrame(decoded, canvasRect, vp);
       } catch (err) {
@@ -729,100 +655,32 @@ export class PlaywrightPlaytestRunner {
       "utf8",
     );
 
-    const storedFrame = capturedSmoke
-      ? formatStoredEvidencePath(frameSmoke, params.evidenceBaseDir)
-      : undefined;
-    const storedTracePath = formatStoredEvidencePath(tracePath, params.evidenceBaseDir);
-    const bootPassed =
-      !navigationError &&
-      !inputError &&
-      !seedSceneMismatch &&
-      pageErrors.length === 0 &&
-      consoleErrors.length === 0 &&
-      hasCanvas &&
-      (!params.profile.requiresPressMakeHook || hookDetected) &&
-      (!params.profile.requiresWebGL || env.webgl2Available);
-
-    const bootFailureReasons: string[] = [];
-    if (navigationError) bootFailureReasons.push(`Navigation failed: ${navigationError}`);
-    if (inputError) bootFailureReasons.push(`Smoke input failed: ${inputError}`);
-    if (seedSceneMismatch) bootFailureReasons.push(seedSceneMismatch);
-    if (!hasCanvas) bootFailureReasons.push("No <canvas> element rendered on boot");
-    if (params.profile.requiresPressMakeHook && !hookDetected) {
-      bootFailureReasons.push("window.__PRESSMAKE__ hook not detected");
-    }
-    if (params.profile.requiresWebGL && !env.webgl2Available) {
-      bootFailureReasons.push("WebGL2 unavailable on primary viewport");
-    }
-    if (pageErrors.length > 0 || consoleErrors.length > 0) {
-      bootFailureReasons.push(`Runtime errors: ${[...pageErrors, ...consoleErrors].join(" | ")}`);
-    }
-
-    const assertions: AssertionResult[] = [
-      {
-        id: "boot_no_errors",
-        viewportId: vp.id,
-        name: "Fast smoke boot cleanly without runtime errors and handle initial input",
-        mandatory: true,
-        passed: bootPassed,
-        ...(storedFrame ? { screenshotPath: storedFrame } : {}),
-        ...(smokeTick !== undefined ? { tick: smokeTick } : {}),
-        ...(bootPassed ? {} : { message: bootFailureReasons.join("; ") }),
-      },
-      {
-        id: "canvas_renders_non_blank",
-        viewportId: vp.id,
-        name: "Primary viewport canvas renders non-blank frame",
-        mandatory: true,
-        passed: capturedSmoke && canvasCheck.nonBlank,
-        ...(storedFrame ? { screenshotPath: storedFrame } : {}),
-        ...(smokeTick !== undefined ? { tick: smokeTick } : {}),
-        message:
-          capturedSmoke && canvasCheck.nonBlank
-            ? `Canvas rendered non-blank (${canvasCheck.distinctColorBins} color bins, spread=${canvasCheck.channelSpread})`
-            : (canvasCheck.reason ?? "Canvas appears blank or uniform"),
-      },
-    ];
-
-    const provisionalOk =
-      bootPassed && capturedSmoke && canvasCheck.nonBlank && pageErrors.length === 0 && consoleErrors.length === 0;
-
-    const candidateEvidence: PlaytestEvidence = {
+    const finalEvidence = finalizeFastSmokeEvidence({
       evidenceId,
       artifactDigestHex: params.artifact.artifactDigestHex,
-      testSuiteVersion: this.suiteVersion,
+      suiteVersion: this.suiteVersion,
+      profile: params.profile,
       seed: params.seed,
       startSceneId: params.startSceneId,
-      gameplayMode: params.profile.gameplayMode ?? "action",
+      viewport: vp,
+      env,
       hookDetected,
-      smokePromotionAuthorized: true,
-      verificationLevel: provisionalOk ? "boot_smoke_only" : "failed",
-      verificationTrack: "fast_tweak",
-      needsFullShipCheck: true,
-      promotable: provisionalOk,
-      environments: [env],
-      assertions,
-      contactSheetPaths: storedFrame ? [storedFrame] : [],
-      tracePath: storedTracePath,
+      hasCanvas,
+      navigationError,
+      inputError,
+      startTransitionError,
+      seedSceneMismatch,
+      capturedSmoke,
+      frameSmokePath: frameSmoke,
+      frameSha256Hex,
+      tracePath,
+      evidenceBaseDir: params.evidenceBaseDir,
+      canvasCheck,
+      smokeTick,
       consoleErrors,
       waivedConsoleErrors,
       pageErrors,
       durationMs: Math.max(0, Date.now() - startMs),
-      createdAt: new Date().toISOString(),
-    };
-
-    const gate = evaluatePromotionGate(candidateEvidence, params.profile, {
-      artifactDigestHex: params.artifact.artifactDigestHex,
-      testSuiteVersion: this.suiteVersion,
-      seed: params.seed,
-      startSceneId: params.startSceneId,
-      allowFastTrackSmoke: true,
-    });
-
-    const finalEvidence = PlaytestEvidenceSchema.parse({
-      ...candidateEvidence,
-      promotable: gate.promotable,
-      verificationLevel: gate.promotable ? "boot_smoke_only" : "failed",
     });
 
     await writeFile(
@@ -2267,20 +2125,12 @@ export class PlaywrightPlaytestRunner {
   }
 }
 
-async function nativeTouchTap(
+async function nativeTouchTapAt(
   context: BrowserContext,
   page: Page,
-  locator: Locator,
+  x: number,
+  y: number,
 ): Promise<void> {
-  if (await locator.isDisabled()) {
-    throw new Error("Touch target element is disabled");
-  }
-  const box = await locator.boundingBox({ timeout: 12_000 });
-  if (!box) {
-    throw new Error("Touch target element has no visible bounding box");
-  }
-  const x = Math.round(box.x + box.width / 2);
-  const y = Math.round(box.y + box.height / 2);
   const cdp = await context.newCDPSession(page);
   try {
     await cdp.send("Input.dispatchTouchEvent", {
@@ -2295,6 +2145,23 @@ async function nativeTouchTap(
   } finally {
     await cdp.detach().catch(() => {});
   }
+}
+
+async function nativeTouchTap(
+  context: BrowserContext,
+  page: Page,
+  locator: Locator,
+): Promise<void> {
+  if (await locator.isDisabled()) {
+    throw new Error("Touch target element is disabled");
+  }
+  const box = await locator.boundingBox({ timeout: 12_000 });
+  if (!box) {
+    throw new Error("Touch target element has no visible bounding box");
+  }
+  const x = Math.round(box.x + box.width / 2);
+  const y = Math.round(box.y + box.height / 2);
+  await nativeTouchTapAt(context, page, x, y);
 }
 
 async function nativeTouchHoldUntilTick(
@@ -2503,6 +2370,7 @@ async function triggerRealStart(
   vp: ViewportPreset,
   trace: InputTraceStep[],
 ): Promise<void> {
+  const useTouch = vp.hasTouch || vp.isMobile;
   const startBtn = page.locator("#btn-start");
   const hasStartBtn = (await startBtn.count()) > 0 && (await startBtn.first().isVisible());
   if (hasStartBtn) {
@@ -2510,14 +2378,20 @@ async function triggerRealStart(
     if (await startBtn.first().isDisabled()) {
       throw new Error("Start control #btn-start is disabled");
     }
-    if (vp.hasTouch) {
+    if (useTouch) {
       await nativeTouchTap(context, page, startBtn.first());
     } else {
       await startBtn.first().click({ timeout: 12_000 });
     }
   } else {
     trace.push({ tick: 0, action: "pointer_tap", xRatio: 0.5, yRatio: 0.5 });
-    await page.mouse.click(Math.round(vp.width * 0.5), Math.round(vp.height * 0.5));
+    const x = Math.round(vp.width * 0.5);
+    const y = Math.round(vp.height * 0.5);
+    if (useTouch) {
+      await nativeTouchTapAt(context, page, x, y);
+    } else {
+      await page.mouse.click(x, y);
+    }
   }
 }
 
@@ -2594,7 +2468,6 @@ export async function verifyAdoptedAssetRendered(
       error: "targetObjectId must be a non-empty object identifier",
     };
   }
-  await verifyBuiltArtifactOnDisk(params.artifact);
   const resolvedBin = await resolveChromiumBinary(params.executablePath);
   const server = await startSealedArtifactServer(params.artifact);
   const expectedRoute = canonicalArtifactRoute(params.assetRelPath);

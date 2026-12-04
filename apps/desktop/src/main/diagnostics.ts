@@ -99,7 +99,7 @@ export function verifyAndDecodeStageClipWebm(bytesBase64: string): Buffer {
 export async function writeFileAtomicBytes(
   targetPath: string,
   data: Buffer,
-  opts?: { driveHelperPath?: string },
+  opts?: { driveHelperPath?: string; syncParentDir?: boolean },
 ): Promise<string> {
   const requested = await assertLocalNonNetworkRootAsync(
     targetPath,
@@ -128,6 +128,14 @@ export async function writeFileAtomicBytes(
       throw new Error("Output directory changed while writing file");
     }
     await renameWithWindowsRetry(tmpPath, resolved);
+    if (opts?.syncParentDir && process.platform !== "win32") {
+      const directory = await open(realDir, "r");
+      try {
+        await directory.sync();
+      } finally {
+        await directory.close();
+      }
+    }
   } catch (err) {
     await rm(tmpPath, { force: true }).catch(() => {});
     throw err;

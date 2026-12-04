@@ -4,6 +4,8 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import {
   AssetCandidateSchema,
+  DesignConstraintsSchema,
+  GameplayModeSchema,
   LookPresetIdSchema,
   PlaytestEvidenceSchema,
   RevisionRecordSchema,
@@ -13,10 +15,13 @@ import {
   WorldThemeIdSchema,
   canonicalJson,
   evaluatePromotionGate,
+  assertSafeRelativePosixPath,
+  resolveFastSmokeViewport,
   type AssetCandidate,
   type AttemptRecord,
   type ChatHistoryItem,
   type CostLedgerEntry,
+  type DesignConstraints,
   type EngineId,
   type FailedCandidateBaseline,
   type LookPresetId,
@@ -36,6 +41,13 @@ import { computeCanonicalFingerprint, decodeStandardPngRgba, sha256Hex } from "@
 import { extractChatHistoryFromSnapshot } from "./chat-history.js";
 import { isProcessAlive } from "./lock.js";
 import { assertLocalNonNetworkRoot, assertNoSymlinkPathSync } from "./sandbox.js";
+import {
+  DEFAULT_MAX_CONSECUTIVE_FAST_TWEAKS,
+  DEFAULT_MAX_CUMULATIVE_FAST_FILES,
+  MAX_FAST_TWEAK_CHANGED_FILES,
+  isFastTrackSourceFile,
+} from "./track-classifier.js";
+import { listChangedSourceEntries, openSourceSnapshotForCommit, readBoundedCasFileSync } from "./store.js";
 
 const LIVE_CHAT_REVISION = -1;
 
@@ -111,8 +123,59 @@ export interface ProjectPlaytestPolicy {
   expectedSuiteVersion: string;
 }
 
+export interface FastTrackDriftStatus {
+  hasVerifiedAncestor: boolean;
+  lastFullRevision: number | null;
+  lastFullSourceRev: string | null;
+  consecutiveFastTweaks: number;
+}
+
+export function buildPlaytestProfileWithDesignProbes(
+  profile: PlaytestProfile,
+  design?: Pick<DesignConstraints, "experienceProbe" | "regressionProbes"> | null,
+): PlaytestProfile {
+  const regressionProbes = design?.regressionProbes?.length ? design.regressionProbes : undefined;
+  if (!design?.experienceProbe && !regressionProbes) return profile;
+  return {
+    ...profile,
+    ...(design?.experienceProbe ? { experienceProbe: design.experienceProbe } : {}),
+    ...(regressionProbes ? { regressionProbes } : {}),
+  };
+}
+
+export function canReuseParentEvidenceForDesignProbes(
+  candidate?: Pick<DesignConstraints, "experienceProbe" | "regressionProbes"> | null,
+  baseline?: Pick<DesignConstraints, "experienceProbe" | "regressionProbes"> | null,
+): boolean {
+  return (
+    canonicalJson(candidate?.experienceProbe ?? null) === canonicalJson(baseline?.experienceProbe ?? null) &&
+    canonicalJson(candidate?.regressionProbes ?? []) === canonicalJson(baseline?.regressionProbes ?? [])
+  );
+}
+
+function readCommitDesign(snapshot: ReturnType<typeof openSourceSnapshotForCommit>): DesignConstraints | null {
+  const raw = snapshot.readFile("design-constraints.json");
+  return raw === undefined ? null : DesignConstraintsSchema.parse(JSON.parse(raw));
+}
+
+function readCommitGameplayMode(snapshot: ReturnType<typeof openSourceSnapshotForCommit>) {
+  const raw = snapshot.readFile("src/config.json");
+  return raw === undefined ? undefined : GameplayModeSchema.safeParse(JSON.parse(raw)?.playtestMode).data;
+}
+
 function withExplicitGameplayMode(profile: PlaytestProfile): PlaytestProfile {
   return { ...profile, gameplayMode: profile.gameplayMode ?? "action" };
+}
+
+export function computeProjectPolicyHash(policy: ProjectPlaytestPolicy): string {
+  return sha256Hex(
+    canonicalJson(
+      stripUndefinedForJson({
+        expectedSuiteVersion: policy.expectedSuiteVersion,
+        profile: withExplicitGameplayMode(policy.profile),
+      }),
+    ),
+  );
 }
 
 function isMonotonicInitialBlankPolicyUpgrade(
@@ -1776,6 +1839,30 @@ export class LocalLedger {
     }
   }
 
+  private verifyFastSmokeFrame(evidence: PlaytestEvidence, profile: PlaytestProfile, attemptId?: string): void {
+    const viewport = resolveFastSmokeViewport(profile);
+    const frame = evidence.assertions.find((a) => a.id === "fast_smoke_render" && a.viewportId === viewport.id);
+    try {
+      if (this.dbPath === ":memory:" || !frame?.screenshotPath || !frame.screenshotSha256Hex) {
+        throw new Error("Missing digest-bound PNG");
+      }
+      const relative = assertSafeRelativePosixPath(frame.screenshotPath);
+      const [dir, owner] = relative.split("/");
+      if (dir !== "evidence" || !owner || (attemptId && owner !== attemptId &&
+          !(owner.startsWith(`${attemptId}-r`) && /^\d+$/.test(owner.slice(attemptId.length + 2))))) {
+        throw new Error("PNG does not belong to this playtest attempt");
+      }
+      const bytes = readBoundedCasFileSync(path.join(path.dirname(this.dbPath), "cas", relative), 64 * 1024 * 1024);
+      if (sha256Hex(bytes) !== frame.screenshotSha256Hex) throw new Error("PNG digest mismatch");
+      const png = decodeStandardPngRgba(bytes);
+      if (png.width !== viewport.width || png.height !== viewport.height) {
+        throw new Error(`PNG dimensions ${png.width}x${png.height} do not match ${viewport.width}x${viewport.height}`);
+      }
+    } catch (err) {
+      throw new PromotionGateError(`Fast smoke screenshot verification failed for ${viewport.id}: ${String(err)}`);
+    }
+  }
+
   /**
    * Single authoritative SQLite WAL (`synchronous=FULL`) commit entry:
    * - Reads trusted `PlaytestProfile` & `expectedSuiteVersion` strictly from DB (`projects`)
@@ -1785,37 +1872,188 @@ export class LocalLedger {
    *   `pending_sync_source_rev = sourceRev` until caller finishes lease-protected `completeWorkspaceSync`!
    */
   /**
+   * Walks `revision`'s `parentRevision` chain back to the most recent DB-verified
+   * `gameplay_verified` revision, counting consecutive fast-track tweaks along the way.
+   * Fails closed on missing/failed/non-promotable evidence or policy/suite/mode drift.
+   */
+  getFastTrackDriftStatus(
+    projectId: string,
+    revision: number | null,
+    currentPolicyHash?: string,
+  ): FastTrackDriftStatus {
+    if (revision === null || revision <= 0) {
+      return {
+        hasVerifiedAncestor: false,
+        lastFullRevision: null,
+        lastFullSourceRev: null,
+        consecutiveFastTweaks: 0,
+      };
+    }
+    const policy = this.getProjectPolicy(projectId);
+    if (currentPolicyHash !== undefined) {
+      if (!policy || computeProjectPolicyHash(policy) !== currentPolicyHash) {
+        return {
+          hasVerifiedAncestor: false,
+          lastFullRevision: null,
+          lastFullSourceRev: null,
+          consecutiveFastTweaks: 0,
+        };
+      }
+    }
+
+    const visited = new Set<number>();
+    let cur: number | null = revision;
+    let consecutiveFastTweaks = 0;
+
+    while (cur !== null && cur > 0 && !visited.has(cur)) {
+      visited.add(cur);
+      const rev = this.getRevision(projectId, cur);
+      if (!rev) {
+        return {
+          hasVerifiedAncestor: false,
+          lastFullRevision: null,
+          lastFullSourceRev: null,
+          consecutiveFastTweaks,
+        };
+      }
+      const evRow = this.db
+        .prepare(
+          `SELECT project_id, artifact_digest_hex, verification_level, promotable, evidence_json
+           FROM playtest_evidence WHERE evidence_id = ?`,
+        )
+        .get(rev.evidenceId) as
+        | {
+            project_id: string;
+            artifact_digest_hex: string;
+            verification_level: string;
+            promotable: number;
+            evidence_json: string;
+          }
+        | undefined;
+      if (
+        !evRow ||
+        evRow.project_id !== projectId ||
+        evRow.artifact_digest_hex !== rev.artifactDigestHex ||
+        evRow.promotable !== 1 ||
+        evRow.verification_level === "failed"
+      ) {
+        return {
+          hasVerifiedAncestor: false,
+          lastFullRevision: null,
+          lastFullSourceRev: null,
+          consecutiveFastTweaks,
+        };
+      }
+      if (evRow.verification_level === "gameplay_verified" && rev.needsFullShipCheck !== true) {
+        if (policy) {
+          try {
+            const parsedEv = PlaytestEvidenceSchema.parse(JSON.parse(evRow.evidence_json));
+            const policyProfile = withExplicitGameplayMode(policy.profile);
+            const profile = this.dbPath === ":memory:" ? policyProfile : buildPlaytestProfileWithDesignProbes(
+              policyProfile,
+              readCommitDesign(openSourceSnapshotForCommit(path.join(path.dirname(this.dbPath), "cas"), rev.sourceRev)),
+            );
+            if (
+              parsedEv.verificationLevel !== "gameplay_verified" ||
+              !evaluatePromotionGate(parsedEv, profile, {
+                artifactDigestHex: rev.artifactDigestHex,
+                testSuiteVersion: policy.expectedSuiteVersion,
+                seed: parsedEv.seed,
+                startSceneId: parsedEv.startSceneId,
+              }).promotable
+            ) {
+              return {
+                hasVerifiedAncestor: false,
+                lastFullRevision: null,
+                lastFullSourceRev: null,
+                consecutiveFastTweaks,
+              };
+            }
+          } catch {
+            return {
+              hasVerifiedAncestor: false,
+              lastFullRevision: null,
+              lastFullSourceRev: null,
+              consecutiveFastTweaks,
+            };
+          }
+        }
+        return {
+          hasVerifiedAncestor: true,
+          lastFullRevision: rev.revision,
+          lastFullSourceRev: rev.sourceRev,
+          consecutiveFastTweaks,
+        };
+      }
+      consecutiveFastTweaks += 1;
+      cur = rev.parentRevision;
+    }
+    return {
+      hasVerifiedAncestor: false,
+      lastFullRevision: null,
+      lastFullSourceRev: null,
+      consecutiveFastTweaks,
+    };
+  }
+
+  /**
    * Returns true iff `revision` (or an ancestor in its `parentRevision` chain) has
    * SQLite-stored `gameplay_verified` promotable playtest evidence. Used as the DB-authoritative
    * guard for fast-track smoke promotions so v1 and unverified lineages can NEVER weaken the gate.
    */
   hasFullGateVerifiedAncestor(projectId: string, revision: number | null): boolean {
-    const visited = new Set<number>();
-    let cur = revision;
-    while (cur !== null && cur > 0 && !visited.has(cur)) {
-      visited.add(cur);
-      const rev = this.getRevision(projectId, cur);
-      if (!rev) return false;
-      const evRow = this.db
-        .prepare(
-          `SELECT project_id, artifact_digest_hex, verification_level, promotable
-           FROM playtest_evidence WHERE evidence_id = ?`,
-        )
-        .get(rev.evidenceId) as
-        | { project_id: string; artifact_digest_hex: string; verification_level: string; promotable: number }
-        | undefined;
-      if (
-        evRow &&
-        evRow.project_id === projectId &&
-        evRow.artifact_digest_hex === rev.artifactDigestHex &&
-        evRow.promotable === 1 &&
-        evRow.verification_level === "gameplay_verified"
-      ) {
-        return true;
+    return this.getFastTrackDriftStatus(projectId, revision).hasVerifiedAncestor;
+  }
+
+  /**
+   * Durably persists a failed on-demand full ship verification against an existing revision so
+   * Share/Publish and subsequent fast-track lineage checks NEVER mistake a failed ship check
+   * for an earlier `boot_smoke_only` pass.
+   */
+  recordFailedShipVerification(params: {
+    projectId: string;
+    revision: number;
+    evidence: PlaytestEvidence;
+    attemptId?: string;
+    lease: { leaseId: string; workerEpoch: number };
+  }): RevisionRecord {
+    const rawEvidence = PlaytestEvidenceSchema.parse(params.evidence);
+    return this.runTransaction(() => {
+      this.assertActiveLease(params.projectId, params.lease.leaseId, params.lease.workerEpoch);
+      const rev = this.getRevision(params.projectId, params.revision);
+      if (!rev) {
+        throw new Error(`Revision v${params.revision} not found for project ${params.projectId}`);
       }
-      cur = rev.parentRevision;
-    }
-    return false;
+      if (rawEvidence.artifactDigestHex !== rev.artifactDigestHex) {
+        throw new PromotionGateError(
+          `Failed ship verification evidence digest (${rawEvidence.artifactDigestHex}) does not match v${params.revision} (${rev.artifactDigestHex})`,
+        );
+      }
+      const failedEvidence = PlaytestEvidenceSchema.parse({
+        ...rawEvidence,
+        verificationLevel: "failed",
+        promotable: false,
+        verificationTrack: "full_gate",
+        needsFullShipCheck: true,
+      });
+      this.insertEvidenceImmutable(
+        params.projectId,
+        params.attemptId ?? `ship-fail-v${rev.revision}-${failedEvidence.evidenceId}`,
+        failedEvidence,
+      );
+      this.db
+        .prepare(
+          `UPDATE revisions
+           SET evidence_id = ?, verification_track = 'full_gate', needs_full_ship_check = 1
+           WHERE project_id = ? AND revision = ?`,
+        )
+        .run(failedEvidence.evidenceId, params.projectId, params.revision);
+      const updated = this.getRevision(params.projectId, params.revision);
+      if (!updated) {
+        throw new Error(`Revision v${params.revision} disappeared during failed ship verification`);
+      }
+      return updated;
+    });
   }
 
   /**
@@ -1831,9 +2069,11 @@ export class LocalLedger {
     startSceneId: string;
     attemptId?: string;
     expectedTestSuiteVersion?: string;
+    lease: { leaseId: string; workerEpoch: number };
   }): RevisionRecord {
     const evidence = PlaytestEvidenceSchema.parse(params.evidence);
     return this.runTransaction(() => {
+      this.assertActiveLease(params.projectId, params.lease.leaseId, params.lease.workerEpoch);
       const policy = this.getProjectPolicy(params.projectId);
       if (!policy) {
         throw new PromotionGateError(
@@ -1853,7 +2093,11 @@ export class LocalLedger {
         throw new Error(`Revision v${params.revision} not found for project ${params.projectId}`);
       }
       const expectedGameplayMode = policy.profile.gameplayMode ?? "action";
-      const gate = evaluatePromotionGate(evidence, policy.profile, {
+      const profile = buildPlaytestProfileWithDesignProbes(
+        policy.profile,
+        readCommitDesign(openSourceSnapshotForCommit(path.join(path.dirname(this.dbPath), "cas"), rev.sourceRev)),
+      );
+      const gate = evaluatePromotionGate(evidence, profile, {
         artifactDigestHex: rev.artifactDigestHex,
         testSuiteVersion: policy.expectedSuiteVersion,
         seed: params.seed,
@@ -1903,7 +2147,7 @@ export class LocalLedger {
     artifactDigestLabel: string;
     evidence: PlaytestEvidence;
     reuseParentEvidence?: boolean;
-    /** Authorizes fast-track smoke promotion ONLY when SQLite confirms a gameplay_verified ancestor revision exists. */
+    /** Authorizes fast-track smoke promotion ONLY when SQLite confirms a gameplay_verified ancestor revision exists within drift budget. */
     allowFastTrackSmoke?: boolean;
     sessionSnapshot: SessionSnapshot;
     visibleChat?: readonly ChatHistoryItem[];
@@ -2003,11 +2247,35 @@ export class LocalLedger {
       }
 
       const parentRev = sync.previewRev;
-      const dbFastTrackAuthorized = Boolean(
-        params.allowFastTrackSmoke === true &&
-          parentRev !== null &&
-          this.hasFullGateVerifiedAncestor(params.projectId, parentRev),
-      );
+      const dbFastTrackAuthorized = evidence.verificationLevel === "boot_smoke_only" &&
+        (params.allowFastTrackSmoke === true || evidence.verificationTrack === "fast_tweak");
+      if (dbFastTrackAuthorized) {
+        const parent = parentRev === null ? null : this.getRevision(params.projectId, parentRev);
+        const drift = this.getFastTrackDriftStatus(params.projectId, parentRev);
+        if (params.allowFastTrackSmoke !== true || !parent || !drift.lastFullSourceRev ||
+            drift.consecutiveFastTweaks >= DEFAULT_MAX_CONSECUTIVE_FAST_TWEAKS || this.dbPath === ":memory:") {
+          throw new PromotionGateError("Fast smoke requires full-gate lineage within the consecutive drift budget");
+        }
+        const root = path.join(path.dirname(this.dbPath), "cas");
+        const candidate = openSourceSnapshotForCommit(root, attRow.candidate_source_rev);
+        const previous = openSourceSnapshotForCommit(root, parent.sourceRev);
+        const checkpoint = drift.lastFullSourceRev === parent.sourceRev
+          ? previous : openSourceSnapshotForCommit(root, drift.lastFullSourceRev);
+        const changed = listChangedSourceEntries(previous.files, candidate.files);
+        const cumulative = listChangedSourceEntries(checkpoint.files, candidate.files);
+        if (changed.length > MAX_FAST_TWEAK_CHANGED_FILES || cumulative.length > DEFAULT_MAX_CUMULATIVE_FAST_FILES) {
+          throw new PromotionGateError("Fast smoke exceeds the changed source file budget");
+        }
+        if (cumulative.some((file) => !isFastTrackSourceFile(file)) || changed.some((file) => !isFastTrackSourceFile(file))) {
+          throw new PromotionGateError("Fast smoke cannot promote executable or unclassified runtime changes");
+        }
+        const candidateDesign = readCommitDesign(candidate);
+        if (readCommitGameplayMode(candidate) !== readCommitGameplayMode(previous) ||
+            !canReuseParentEvidenceForDesignProbes(candidateDesign, readCommitDesign(previous)) ||
+            !canReuseParentEvidenceForDesignProbes(candidateDesign, readCommitDesign(checkpoint))) {
+          throw new PromotionGateError("Fast smoke cannot promote changes to gameplay mode or playtest probes");
+        }
+      }
       const gate = evaluatePromotionGate(evidence, policy.profile, {
         artifactDigestHex: attRow.candidate_digest_hex,
         testSuiteVersion: policy.expectedSuiteVersion,
@@ -2020,6 +2288,10 @@ export class LocalLedger {
         throw new PromotionGateError(
           `Authoritative DB-policy promotion gate rejected commit: ${gate.reasons.join("; ")}`,
         );
+      }
+
+      if (dbFastTrackAuthorized) {
+        this.verifyFastSmokeFrame(evidence, policy.profile, params.reuseParentEvidence ? undefined : params.attemptId);
       }
 
       this.verifyVisualAssessmentFiles(evidence, params.reuseParentEvidence ? undefined : params.attemptId);
@@ -2280,37 +2552,78 @@ export class LocalLedger {
     });
   }
 
-  publishVerifiedRevision(projectId: string, revision: number): ProjectPointers {
+  assertRevisionPublishable(
+    projectId: string,
+    revision: number,
+    options?: { allowPreviewPublish?: boolean },
+  ): RevisionRecord {
+    const rev = this.getRevision(projectId, revision);
+    if (!rev) throw new Error(`Revision v${revision} not found`);
+
+    const evRow = this.db
+      .prepare(
+        `SELECT project_id, artifact_digest_hex, verification_level, promotable, evidence_json
+         FROM playtest_evidence WHERE evidence_id = ?`,
+      )
+      .get(rev.evidenceId) as
+      | {
+          project_id: string;
+          artifact_digest_hex: string;
+          verification_level: string;
+          promotable: number;
+          evidence_json: string;
+        }
+      | undefined;
+    if (!evRow) {
+      throw new PromotionGateError(`Cannot publish v${revision}: missing evidence ${rev.evidenceId}`);
+    }
+    if (evRow.project_id !== projectId) {
+      throw new PromotionGateError(
+        `Cannot publish v${revision}: evidence ${rev.evidenceId} belongs to another project`,
+      );
+    }
+    if (
+      evRow.artifact_digest_hex !== rev.artifactDigestHex ||
+      evRow.promotable !== 1 ||
+      evRow.verification_level === "failed"
+    ) {
+      throw new PromotionGateError(
+        `Cannot publish v${revision}: evidence digest/promotable/verification mismatch (${evRow.verification_level})`,
+      );
+    }
+    const ev = PlaytestEvidenceSchema.parse(JSON.parse(evRow.evidence_json));
+    if (
+      !ev.promotable ||
+      ev.artifactDigestHex !== rev.artifactDigestHex ||
+      ev.verificationLevel === "failed"
+    ) {
+      throw new PromotionGateError(
+        `Cannot publish v${revision}: parsed evidence is not promotable for ${rev.artifactDigestHex}`,
+      );
+    }
+    if (
+      !options?.allowPreviewPublish &&
+      (evRow.verification_level !== "gameplay_verified" ||
+        ev.verificationLevel !== "gameplay_verified" ||
+        rev.needsFullShipCheck === true ||
+        this.getFastTrackDriftStatus(projectId, revision).lastFullRevision !== revision)
+    ) {
+      throw new PromotionGateError(
+        `Cannot publish v${revision}: requires full gameplay_verified ship verification (got ${ev.verificationLevel}); run full ship check first`,
+      );
+    }
+    return rev;
+  }
+
+  publishVerifiedRevision(
+    projectId: string,
+    revision: number,
+    options?: { allowPreviewPublish?: boolean },
+  ): ProjectPointers {
     return this.runTransaction(() => {
       const proj = this.getProject(projectId);
       if (!proj) throw new Error(`Project not found: ${projectId}`);
-      const rev = this.getRevision(projectId, revision);
-      if (!rev) throw new Error(`Revision v${revision} not found`);
-
-      const evRow = this.db
-        .prepare(`SELECT project_id, artifact_digest_hex, promotable, evidence_json FROM playtest_evidence WHERE evidence_id = ?`)
-        .get(rev.evidenceId) as
-        | { project_id: string; artifact_digest_hex: string; promotable: number; evidence_json: string }
-        | undefined;
-      if (!evRow) {
-        throw new PromotionGateError(`Cannot publish v${revision}: missing evidence ${rev.evidenceId}`);
-      }
-      if (evRow.project_id !== projectId) {
-        throw new PromotionGateError(
-          `Cannot publish v${revision}: evidence ${rev.evidenceId} belongs to another project`,
-        );
-      }
-      if (evRow.artifact_digest_hex !== rev.artifactDigestHex || evRow.promotable !== 1) {
-        throw new PromotionGateError(
-          `Cannot publish v${revision}: evidence digest/promotable mismatch`,
-        );
-      }
-      const ev = PlaytestEvidenceSchema.parse(JSON.parse(evRow.evidence_json));
-      if (!ev.promotable || ev.artifactDigestHex !== rev.artifactDigestHex) {
-        throw new PromotionGateError(
-          `Cannot publish v${revision}: parsed evidence is not promotable for ${rev.artifactDigestHex}`,
-        );
-      }
+      const rev = this.assertRevisionPublishable(projectId, revision, options);
 
       const now = new Date().toISOString();
       this.db

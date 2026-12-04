@@ -7,7 +7,7 @@ import type { BrowserWindow } from "electron";
 import { CodexCodingSession, type CodexCodingSessionOptions } from "@pressmake/agent";
 import { encodePngRgba, extractChatHistoryFromSnapshot } from "@pressmake/core";
 import type { CodingRunRequest, RuntimeEvent } from "@pressmake/protocol";
-import { InMemorySecretStore, extractZipEntries } from "@pressmake/studio-host/main";
+import { CloudflarePagesDeployAdapter, DEFAULT_CLOUDFLARE_API_BASE, InMemorySecretStore, extractZipEntries } from "@pressmake/studio-host/main";
 import { expect, it, vi } from "vitest";
 import { IPC_CHANNELS, WORKBENCH_ORIGIN } from "../shared/ipc-contract.js";
 import { DesktopAiRuntime } from "./ai-runtime.js";
@@ -1727,6 +1727,324 @@ it("wires Wave B IPC channels (verificationTrack, runFullShipVerification, getSh
   } finally {
     controller.dispose();
     await aiRuntime.disposeAll();
+    getAppPathMock.mockReset();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+it("pre-gates public cloud uploads before reading or uploading bytes, allows byo-zip/allowPreviewShare, and persists verified deploy receipts", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "pressmake-cloud-pregate-ipc-"));
+  const userDataDir = path.join(root, "userdata");
+  await mkdir(path.join(root, ".pressmake"), { recursive: true });
+  await mkdir(userDataDir, { recursive: true });
+  getAppPathMock.mockImplementation((name: string) => (name === "userData" ? userDataDir : root));
+  const frame = { url: WORKBENCH_ORIGIN + "/index.html" };
+  const sender = Object.assign(new EventEmitter(), {
+    mainFrame: frame,
+    isDestroyed: () => false,
+    beginFrameSubscription: vi.fn(),
+    endFrameSubscription: vi.fn(),
+  });
+  const invoke = (channel: string, args?: unknown) =>
+    handlers.get(channel)!({ sender, senderFrame: frame }, args);
+
+  const projectSessionId = "33333333-3333-4333-8333-333333333333";
+  const projectId = "proj-cloud-gate";
+  let shareStatus: "boot_smoke_only" | "failed" | "gameplay_verified" = "boot_smoke_only";
+  let failShipCheckAfterReading = false;
+  const call = vi.fn(async (method: string) => {
+    if (method === "openProject") {
+      return {
+        project: { projectId, name: "Cloud Gate", engineId: "three-3d", skeletonId: "blank", createdAt: "2026-01-01" },
+        projectSessionId,
+        workspaceDir: root,
+        pointers: { previewRev: 2, casVersion: 4 },
+      };
+    }
+    if (method === "getShareSummary") {
+      return {
+        revision: 2,
+        readiness: {
+          readyForInstantShare: shareStatus !== "failed",
+          recommendsFullShipCheck: shareStatus !== "gameplay_verified",
+          verificationStatus: shareStatus,
+          status: shareStatus,
+          reasonZh: shareStatus,
+        },
+        options: { configuredProviders: ["cloudflare-pages"], oneClickCloudReady: true, primary: [] },
+      };
+    }
+    if (method === "readSealedArtifactEntries") {
+      if (failShipCheckAfterReading) shareStatus = "failed";
+      return {
+        revision: 2,
+        engineId: "three-3d",
+        projectName: "Cloud Gate",
+        sourceRev: "b".repeat(64),
+        entry: "index.html",
+        artifactDigestHex: "a".repeat(64),
+        artifactDigestLabel: "a".repeat(26),
+        totalBytes: 24,
+        files: [{ relPath: "index.html", bytesBase64: Buffer.from("<h1>Gate</h1>").toString("base64") }],
+      };
+    }
+    if (method === "markRevisionPublished") {
+      return {
+        project: { projectId, name: "Cloud Gate", engineId: "three-3d", skeletonId: "blank", createdAt: "2026-01-01" },
+        projectSessionId,
+        workspaceDir: root,
+        pointers: { previewRev: 2, publishedRev: 2, casVersion: 4 },
+      };
+    }
+    throw new Error(`Unexpected worker RPC: ${method}`);
+  });
+
+  const secretStore = new InMemorySecretStore();
+  const receipt = {
+    provider: "cloudflare-pages" as const,
+    deploymentId: "cf-receipt-test",
+    artifactDigestHex: "a".repeat(64),
+    contentFingerprint: "c".repeat(64),
+    verifiedLive: true,
+    liveUrl: "https://example.pages.dev/",
+    uploadedFileCount: 1,
+    skippedFileCount: 0,
+    totalBytes: 13,
+    publishedAt: "2026-12-04T10:15:00.000Z",
+    warnings: [] as string[],
+  };
+  const deploy = vi.spyOn(CloudflarePagesDeployAdapter.prototype, "deploy").mockResolvedValue({
+    ...receipt,
+    releaseMarker: {
+      schemaVersion: 1, provider: receipt.provider, releaseId: receipt.deploymentId,
+      artifactDigestHex: receipt.artifactDigestHex, contentFingerprint: receipt.contentFingerprint,
+      entry: "index.html", publishedAt: receipt.publishedAt, fileCount: 1, totalBytes: receipt.totalBytes,
+    },
+  });
+  const controller = registerDesktopIpc({
+    mainWindow: { isDestroyed: () => false, webContents: sender } as unknown as BrowserWindow,
+    worker: { call, onEvent: () => () => {} } as unknown as StudioWorkerBridge,
+    secretStore,
+    isPackaged: false,
+    managedProjectsRoot: root,
+  });
+
+  try {
+    await controller.authorizeProjectDir(root);
+    await invoke(IPC_CHANNELS.openProject, { projectDir: root });
+
+    // 1. boot_smoke_only revision MUST be refused BEFORE readSealedArtifactEntries or upload!
+    shareStatus = "boot_smoke_only";
+    await expect(
+      invoke(IPC_CHANNELS.publishProjectToCloud, {
+        projectId,
+        projectSessionId,
+        revision: 2,
+        providerId: "cloudflare-pages",
+        config: { accountId: "acc", projectName: "demo" },
+      }),
+    ).rejects.toThrow(/runFullShipVerification/);
+    expect(call).not.toHaveBeenCalledWith("readSealedArtifactEntries", expect.anything());
+
+    // 2. failed ship verification revision MUST also be refused BEFORE readSealedArtifactEntries!
+    shareStatus = "failed";
+    await expect(
+      invoke(IPC_CHANNELS.publishProjectToCloud, {
+        projectId,
+        projectSessionId,
+        revision: 2,
+        providerId: "github-pages",
+        config: { owner: "o", repo: "r" },
+      }),
+    ).rejects.toThrow(/runFullShipVerification/);
+    expect(call).not.toHaveBeenCalledWith("readSealedArtifactEntries", expect.anything());
+
+    // 3. Local byo-zip bypasses the public cloud gameplay_verified gate cleanly
+    const outZipPath = path.join(root, "local-byo.zip");
+    await controller.authorizeExportPath(outZipPath);
+    const byoRes = (await invoke(IPC_CHANNELS.publishProjectToCloud, {
+      projectId,
+      projectSessionId,
+      revision: 2,
+      providerId: "byo-zip",
+      outZipPath,
+      config: {},
+    })) as { ok: boolean; providerId: string; outZipPath?: string };
+    expect(byoRes.ok).toBe(true);
+    expect(byoRes.providerId).toBe("byo-zip");
+    expect(call).toHaveBeenCalledWith("readSealedArtifactEntries", expect.objectContaining({ revision: 2 }));
+
+    // 4. Explicit allowPreviewShare: true bypasses the pre-gate (reaches credential lookup cleanly)
+    shareStatus = "boot_smoke_only";
+    await expect(
+      invoke(IPC_CHANNELS.publishProjectToCloud, {
+        projectId,
+        projectSessionId,
+        revision: 2,
+        providerId: "cloudflare-pages",
+        allowPreviewShare: true,
+        config: { accountId: "acc", projectName: "demo" },
+      }),
+    ).rejects.toThrow(/Save credentials/i);
+
+    await secretStore.setSecret("deploy:cloudflare-pages", JSON.stringify({
+      endpoint: DEFAULT_CLOUDFLARE_API_BASE, secret: "test-token",
+    }));
+    const cloudRequest = {
+      projectId, projectSessionId, revision: 2, providerId: "cloudflare-pages",
+      config: { accountId: "acc", projectName: "demo" },
+    };
+    shareStatus = "gameplay_verified";
+    failShipCheckAfterReading = true;
+    await expect(invoke(IPC_CHANNELS.publishProjectToCloud, cloudRequest)).rejects.toThrow(/runFullShipVerification/);
+    expect(deploy).not.toHaveBeenCalled();
+    failShipCheckAfterReading = false;
+    shareStatus = "gameplay_verified";
+    await expect(invoke(IPC_CHANNELS.publishProjectToCloud, cloudRequest)).resolves.toMatchObject({ verifiedLive: true });
+    expect(deploy).toHaveBeenCalledTimes(1);
+    const recorded = JSON.parse(await readFile(path.join(root, ".pressmake", "deploy-receipts.json"), "utf8"));
+    expect(recorded.receipts).toEqual([expect.objectContaining({
+      revision: 2, artifactDigestHex: receipt.artifactDigestHex, publishedAt: receipt.publishedAt,
+      deploymentId: receipt.deploymentId, liveUrl: receipt.liveUrl, verifiedLive: true,
+    })]);
+  } finally {
+    deploy.mockRestore();
+    controller.dispose();
+    getAppPathMock.mockReset();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+it("eliminates engine plugin hydration startup races, re-hydrates across worker generations, and serializes rapid toggle writes", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "pressmake-plugin-hydration-ipc-"));
+  const userDataDir = path.join(root, "userdata");
+  await mkdir(userDataDir, { recursive: true });
+  await writeFile(
+    path.join(userDataDir, "engine-plugins.json"),
+    JSON.stringify({ schemaVersion: 1, enabledPlugins: ["godot-4"] }, null, 2),
+    "utf8",
+  );
+  getAppPathMock.mockImplementation((name: string) => (name === "userData" ? userDataDir : root));
+  const frame = { url: WORKBENCH_ORIGIN + "/index.html" };
+  const sender = Object.assign(new EventEmitter(), {
+    mainFrame: frame,
+    isDestroyed: () => false,
+    beginFrameSubscription: vi.fn(),
+    endFrameSubscription: vi.fn(),
+  });
+  const invoke = (channel: string, args?: unknown) =>
+    handlers.get(channel)!({ sender, senderFrame: frame }, args);
+
+  let workerGeneration = 1;
+  const enabledPlugins = new Set<string>();
+  const hydrateEntered = gate();
+  const releaseHydrate = gate();
+  let holdFirstHydrate = true;
+  const setCalls: Array<{ pluginId: string; enabled: boolean }> = [];
+
+  const call = vi.fn(async (method: string, req?: Record<string, unknown>) => {
+    if (method === "getEnginePlugins") {
+      return {
+        plugins: [
+          {
+            id: "godot-4",
+            engineId: "godot-4",
+            name: "Godot 4 Engine",
+            nameZh: "Godot 4 原生引擎插件",
+            descriptionZh: "opt",
+            enabled: enabledPlugins.has("godot-4"),
+            defaultEnabled: false,
+            requiresLocalBinary: true,
+          },
+        ],
+        enabledPlugins: [...enabledPlugins],
+      };
+    }
+    if (method === "setEnginePluginEnabled") {
+      const pluginId = String(req?.pluginId);
+      const enabled = Boolean(req?.enabled);
+      setCalls.push({ pluginId, enabled });
+      if (holdFirstHydrate && enabled) {
+        holdFirstHydrate = false;
+        hydrateEntered.release();
+        await releaseHydrate.promise;
+      }
+      if (enabled) enabledPlugins.add(pluginId);
+      else enabledPlugins.delete(pluginId);
+      return {
+        plugins: [
+          {
+            id: "godot-4",
+            engineId: "godot-4",
+            name: "Godot 4 Engine",
+            nameZh: "Godot 4 原生引擎插件",
+            descriptionZh: "opt",
+            enabled: enabledPlugins.has("godot-4"),
+            defaultEnabled: false,
+            requiresLocalBinary: true,
+          },
+        ],
+        enabledPlugins: [...enabledPlugins],
+      };
+    }
+    throw new Error(`Unexpected worker RPC: ${method}`);
+  });
+
+  const controller = registerDesktopIpc({
+    mainWindow: { isDestroyed: () => false, webContents: sender } as unknown as BrowserWindow,
+    worker: {
+      call,
+      onEvent: () => () => {},
+      getGeneration: () => workerGeneration,
+    } as unknown as StudioWorkerBridge,
+    secretStore: new InMemorySecretStore(),
+    isPackaged: false,
+    managedProjectsRoot: root,
+  });
+
+  try {
+    // 1. Concurrent startup callers MUST all await the single shared hydration promise!
+    const p1 = invoke(IPC_CHANNELS.getEnginePlugins);
+    await hydrateEntered.promise;
+    const p2 = invoke(IPC_CHANNELS.getEnginePlugins);
+    const p3 = invoke(IPC_CHANNELS.getOnboardingCapabilities);
+    releaseHydrate.release();
+
+    const [r1, r2, r3] = (await Promise.all([p1, p2, p3])) as [
+      { enabledPlugins: string[] },
+      { enabledPlugins: string[] },
+      { optionalPlugins: { godotEnabled: boolean } },
+    ];
+    expect(r1.enabledPlugins).toEqual(["godot-4"]);
+    expect(r2.enabledPlugins).toEqual(["godot-4"]);
+    expect(r3.optionalPlugins.godotEnabled).toBe(true);
+    expect(setCalls).toEqual([{ pluginId: "godot-4", enabled: true }]);
+
+    // 2. Rapid concurrent toggles serialize strictly in order and persist valid final JSON
+    const togglePromises = [
+      invoke(IPC_CHANNELS.setEnginePluginEnabled, { pluginId: "godot-4", enabled: false }),
+      invoke(IPC_CHANNELS.setEnginePluginEnabled, { pluginId: "godot-4", enabled: true }),
+      invoke(IPC_CHANNELS.setEnginePluginEnabled, { pluginId: "godot-4", enabled: false }),
+      invoke(IPC_CHANNELS.setEnginePluginEnabled, { pluginId: "godot-4", enabled: true }),
+    ];
+    const toggleResults = (await Promise.all(togglePromises)) as Array<{ enabledPlugins: string[] }>;
+    expect(toggleResults.map((r) => r.enabledPlugins)).toEqual([
+      [],
+      ["godot-4"],
+      [],
+      ["godot-4"],
+    ]);
+    const savedOnDisk = JSON.parse(await readFile(path.join(userDataDir, "engine-plugins.json"), "utf8"));
+    expect(savedOnDisk.enabledPlugins).toEqual(["godot-4"]);
+
+    // 3. New worker generation re-hydrates persisted preference cleanly
+    enabledPlugins.clear();
+    workerGeneration = 2;
+    const afterRestart = (await invoke(IPC_CHANNELS.getEnginePlugins)) as { enabledPlugins: string[] };
+    expect(afterRestart.enabledPlugins).toEqual(["godot-4"]);
+  } finally {
+    releaseHydrate.release();
+    controller.dispose();
     getAppPathMock.mockReset();
     await rm(root, { recursive: true, force: true });
   }

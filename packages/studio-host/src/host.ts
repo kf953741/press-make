@@ -41,7 +41,7 @@ import type {
   GodotExecutablePin,
 } from "@pressmake/engine-godot-4";
 import type { Phaser2DEngineOptions } from "@pressmake/engine-phaser-2d";
-import type { PlaytestSessionManager } from "@pressmake/playtest";
+import type { PlaySessionBackend } from "@pressmake/playtest/kernel";
 import {
   startSealedArtifactServer,
   type SealedArtifactServer,
@@ -179,6 +179,7 @@ import {
   enhancePromptOp,
   handlePlaySessionActionOp,
   playtestCandidateWorkspaceOp,
+  resolveHostToolSurface,
   runFullShipVerificationOp,
   simulateCandidateWorkspaceOp,
   submitAgentTurnOp,
@@ -285,8 +286,8 @@ export type {
  */
 export class StudioHost {
   private readonly playtest: PlaytestExecutor;
-  private playSessionManager?: PlaytestSessionManager;
-  private playSessionManagerPromise: Promise<PlaytestSessionManager> | undefined;
+  private playSessionManager?: PlaySessionBackend;
+  private playSessionManagerPromise: Promise<PlaySessionBackend> | undefined;
   private playSessionBuildsInFlight = 0;
   private readonly playSessionTmpDirs = new Map<string, string>();
   private readonly playSessionTmpPendingCleanup = new Set<Promise<void>>();
@@ -805,8 +806,12 @@ export class StudioHost {
   private trackMaintenanceOp<T>(
     ctx: OpenProjectSession,
     run: (controller: AbortController) => Promise<T>,
+    opts?: { turnToken?: string; writesProject?: boolean },
   ): Promise<T> {
     this.assertNotClosing(ctx);
+    if (opts?.turnToken && [...this.pendingWrites].some((write) => write.turnToken === opts.turnToken)) {
+      throw new Error(`Turn token "${opts.turnToken}" is already active`);
+    }
     const abortController = new AbortController();
     const runPromise = Promise.resolve().then(() => {
       abortController.signal.throwIfAborted();
@@ -815,7 +820,8 @@ export class StudioHost {
     });
     const write: PendingProjectWrite = {
       ctx,
-      turnToken: undefined,
+      turnToken: opts?.turnToken,
+      ...(opts?.writesProject ? { writesProject: true } : {}),
       abortController,
       settledPromise: runPromise.then(() => undefined, () => undefined),
     };
@@ -1397,10 +1403,14 @@ export class StudioHost {
     }
     const active = this.activeTurnCtx;
     if (!active || (req?.turnToken !== undefined && active.turnToken !== req.turnToken)) {
-      const pending = [...this.pendingWrites].find((write) =>
+      const matchingWrites = [...this.pendingWrites].filter((write) =>
         write.ctx === this.activeProject &&
         (req?.turnToken === undefined || write.turnToken === req.turnToken),
       );
+      const pending =
+        (req?.turnToken === undefined
+          ? matchingWrites.find((write) => write.writesProject === true)
+          : undefined) ?? matchingWrites[0];
       if (!pending) return { outcome: "no_active_turn" };
       pending.abortController.abort();
       await pending.settledPromise.catch(() => {});
@@ -1648,22 +1658,24 @@ export class StudioHost {
     return playtestCandidateWorkspaceOp(this.opsCtx, params);
   }
 
-  private async getOrCreatePlaySessionManager(): Promise<PlaytestSessionManager> {
+  private async getOrCreatePlaySessionManager(): Promise<PlaySessionBackend> {
     if (this.playSessionManager) return this.playSessionManager;
     if (!this.playSessionManagerPromise) {
       this.playSessionManagerPromise = (async () => {
         // Keep @pressmake/playtest (playwright-core) out of the packaged Electron studio-worker bundle.
         const pkgSpecifier = "@pressmake/" + "playtest";
-        let mod: { PlaytestSessionManager?: new (opts: { onSessionClosed: (sessionId: string) => void }) => PlaytestSessionManager };
+        let mod: { PlaytestSessionManager?: new (opts: { onSessionClosed: (sessionId: string) => void }) => PlaySessionBackend };
         try {
           mod = (await import(pkgSpecifier)) as typeof mod;
         } catch (err) {
           throw new Error(
-            `Interactive Playwright play_session is unavailable in this runtime (${err instanceof Error ? err.message : String(err)}); use pressmake_playtest_candidate instead.`,
+            `Interactive Playwright play_session is unavailable in this runtime (${err instanceof Error ? err.message : String(err)}); use pressmake_verify (action: "playtest_candidate") / pressmake_playtest_candidate instead.`,
           );
         }
         if (typeof mod.PlaytestSessionManager !== "function") {
-          throw new Error("Interactive Playwright play_session is unavailable in this runtime; use pressmake_playtest_candidate instead.");
+          throw new Error(
+            'Interactive Playwright play_session is unavailable in this runtime; use pressmake_verify (action: "playtest_candidate") / pressmake_playtest_candidate instead.',
+          );
         }
         const created = new mod.PlaytestSessionManager({
           onSessionClosed: (sessionId: string) => {
@@ -1680,7 +1692,7 @@ export class StudioHost {
     return this.playSessionManagerPromise;
   }
 
-  private schedulePlaySessionTmpCleanup(sessionId: string): void {
+  schedulePlaySessionTmpCleanup(sessionId: string): void {
     const tmpDir = this.playSessionTmpDirs.get(sessionId);
     if (!tmpDir) return;
     this.playSessionTmpDirs.delete(sessionId);
@@ -1723,14 +1735,14 @@ export class StudioHost {
 
   submitPlanTurn(
     rawReq: SubmitPlanTurnRequest,
-    turnOpts?: { turnToken?: string },
+    turnOpts?: { turnToken?: string; toolSurface?: "unified" | "legacy" },
   ): Promise<StudioPlanTurnResult> {
     return submitPlanTurnOp(this.opsCtx, rawReq, turnOpts);
   }
 
   submitAgentTurn(
     rawReq: SubmitAgentTurnRequest,
-    turnOpts?: { turnToken?: string },
+    turnOpts?: { turnToken?: string; toolSurface?: "unified" | "legacy" },
   ): Promise<TurnExecutionResult> {
     return submitAgentTurnOp(this.opsCtx, rawReq, turnOpts);
   }
@@ -1823,6 +1835,12 @@ export class StudioHost {
     if (this.activeTurnCtx) {
       throw new Error(`Another turn (${this.activeTurnCtx.state.attemptId}) is already in progress`);
     }
+    const activeSync = ctx.ledger.getProjectSyncState(ctx.project.projectId);
+    if (activeSync?.activeAttemptId && activeSync.activeOwnerPid === process.pid) {
+      throw new Error(
+        `Another operation (${activeSync.activeAttemptId}) is already in progress`,
+      );
+    }
     if (this.refreshBusyFlag(ctx)) {
       throw new Error(
         `Project "${ctx.project.projectId}" is currently locked by another running Press Make process`,
@@ -1913,6 +1931,7 @@ export class StudioHost {
             : {}),
           ...(params.originalRequest ? { originalRequest: params.originalRequest } : {}),
           ...(params.recordVisibleChat ? { recordVisibleChat: true } : {}),
+          ...(params.visibleUserPrompt ? { visibleUserPrompt: params.visibleUserPrompt } : {}),
           ...(params.stageScreenshotDataUrl
             ? { stageScreenshotDataUrl: params.stageScreenshotDataUrl }
             : {}),
@@ -1943,6 +1962,7 @@ export class StudioHost {
           ...(params.tryReuseVerifiedEvidence
             ? { tryReuseVerifiedEvidence: params.tryReuseVerifiedEvidence }
             : {}),
+          toolSurface: resolveHostToolSurface(params.toolSurface),
         },
       )
       .then((res) => {

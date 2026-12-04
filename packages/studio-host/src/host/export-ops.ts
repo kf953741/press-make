@@ -4,13 +4,14 @@ import { randomUUID } from "node:crypto";
 import { assertSafeRelativePosixPath } from "@pressmake/protocol";
 import {
   LedgerConflictError,
+  PromotionGateError,
   assertLocalNonNetworkRootAsync,
   assertNoSymlinkPath,
   createRestrictedWorkspaceOps,
   renameWithWindowsRetry,
 } from "@pressmake/core";
 import { sha256Hex, verifyBuiltArtifactOnDisk } from "@pressmake/protocol/node";
-import { readWorkspaceMetadataFiles } from "../project-lifecycle.js";
+import { META_DIR_NAME, readWorkspaceMetadataFiles } from "../project-lifecycle.js";
 import {
   ExportRevisionZipRequestSchema,
   ExportSingleFileHtmlRequestSchema,
@@ -34,7 +35,7 @@ import {
   type StudioShareSummaryResult,
 } from "../rpc.js";
 import type { DeployProviderId } from "../deploy/types.js";
-import { buildShareOptionsSummary } from "./share-publisher.js";
+import { buildShareOptionsSummary, normalizeDeployedUrl } from "./share-publisher.js";
 import {
   buildDeterministicZip,
   exportSealedArtifactToZip,
@@ -63,6 +64,26 @@ export function stripMatchingAuthorizedExportRoot<T>(rawReq: T, authorizedRoot?:
   return rawReq;
 }
 
+export const DEPLOY_RECEIPTS_FILENAME = "deploy-receipts.json";
+
+export interface PersistedDeploymentReceipt {
+  revision: number;
+  artifactDigestHex: string;
+  provider: DeployProviderId;
+  liveUrl: string;
+  verifiedLive: boolean;
+  publishedAt: string;
+  deploymentId: string;
+  qrSvg?: string;
+}
+
+const VALID_DEPLOY_PROVIDERS = new Set<DeployProviderId>([
+  "cloudflare-pages",
+  "s3-r2",
+  "github-pages",
+  "byo-zip",
+]);
+
 function inferDeployProviderFromUrl(rawUrl: string): DeployProviderId {
   try {
     const host = new URL(rawUrl).hostname.toLowerCase();
@@ -72,6 +93,67 @@ function inferDeployProviderFromUrl(rawUrl: string): DeployProviderId {
     // fall through to default
   }
   return "cloudflare-pages";
+}
+
+function isValidIsoTimestamp(raw: unknown): raw is string {
+  if (typeof raw !== "string" || !raw.trim()) return false;
+  const ms = Date.parse(raw);
+  return Number.isFinite(ms) && new Date(ms).toISOString() === raw;
+}
+
+async function readPersistedDeploymentReceipts(
+  canonicalWorkspaceDir: string,
+): Promise<PersistedDeploymentReceipt[]> {
+  const metaDir = path.join(canonicalWorkspaceDir, META_DIR_NAME);
+  const receiptsPath = path.join(metaDir, DEPLOY_RECEIPTS_FILENAME);
+  try {
+    await assertNoSymlinkPath(metaDir, { leaf: "directory" });
+    await assertNoSymlinkPath(receiptsPath, { leaf: "file" });
+    const raw = await readFile(receiptsPath, "utf8");
+    const parsed = JSON.parse(raw) as { schemaVersion?: number; receipts?: unknown } | null;
+    if (parsed?.schemaVersion !== 1 || !Array.isArray(parsed.receipts)) return [];
+    const out: PersistedDeploymentReceipt[] = [];
+    for (const item of parsed.receipts) {
+      if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+      const rec = item as Record<string, unknown>;
+      if (
+        typeof rec.revision !== "number" ||
+        !Number.isInteger(rec.revision) ||
+        rec.revision <= 0 ||
+        typeof rec.artifactDigestHex !== "string" ||
+        !/^[0-9a-f]{64}$/i.test(rec.artifactDigestHex) ||
+        typeof rec.provider !== "string" ||
+        !VALID_DEPLOY_PROVIDERS.has(rec.provider as DeployProviderId) ||
+        typeof rec.liveUrl !== "string" ||
+        !rec.liveUrl.trim() ||
+        typeof rec.verifiedLive !== "boolean" ||
+        !isValidIsoTimestamp(rec.publishedAt) ||
+        typeof rec.deploymentId !== "string" ||
+        !rec.deploymentId.trim()
+      ) {
+        continue;
+      }
+      let liveUrl: string;
+      try {
+        liveUrl = normalizeDeployedUrl(rec.liveUrl);
+      } catch {
+        continue;
+      }
+      out.push({
+        revision: rec.revision,
+        artifactDigestHex: rec.artifactDigestHex.toLowerCase(),
+        provider: rec.provider as DeployProviderId,
+        liveUrl,
+        verifiedLive: rec.verifiedLive,
+        publishedAt: rec.publishedAt,
+        deploymentId: rec.deploymentId.trim(),
+        ...(typeof rec.qrSvg === "string" && rec.qrSvg.trim() ? { qrSvg: rec.qrSvg } : {}),
+      });
+    }
+    return out;
+  } catch {
+    return [];
+  }
 }
 
 export async function getShareSummaryOp(
@@ -99,15 +181,87 @@ export async function getShareSummaryOp(
   const activeLan = host.getActiveLanPreviewInfo();
   const matchingLan =
     activeLan && activeLan.projectSessionId === ctx.projectSessionId ? activeLan.info : null;
-  const latestReceipt = req.deployedUrl
-    ? {
-        provider: inferDeployProviderFromUrl(req.deployedUrl),
-        liveUrl: req.deployedUrl,
-        verifiedLive: true,
-        publishedAt: new Date().toISOString(),
-        deploymentId: "latest",
+
+  const persistedReceipts = rev
+    ? (await readPersistedDeploymentReceipts(ctx.canonicalWorkspaceDir)).filter(
+        (r) =>
+          r.revision === rev.revision &&
+          r.artifactDigestHex === rev.artifactDigestHex.toLowerCase() &&
+          r.verifiedLive === true,
+      )
+    : [];
+  const latestPersisted = persistedReceipts.length > 0 ? persistedReceipts[persistedReceipts.length - 1]! : null;
+
+  let latestReceipt:
+    | {
+        provider: DeployProviderId;
+        liveUrl: string;
+        verifiedLive: boolean;
+        publishedAt?: string;
+        deploymentId?: string;
+        qrSvg?: string;
       }
-    : null;
+    | null = null;
+
+  if (req.deployedUrl) {
+    let normalizedCallerUrl: string | null = null;
+    try {
+      normalizedCallerUrl = normalizeDeployedUrl(req.deployedUrl);
+    } catch {
+      normalizedCallerUrl = null;
+    }
+    const backedMatch = persistedReceipts.findLast((receipt) => receipt.liveUrl === normalizedCallerUrl);
+    if (backedMatch) {
+      latestReceipt = {
+        provider: backedMatch.provider,
+        liveUrl: backedMatch.liveUrl,
+        verifiedLive: true,
+        publishedAt: backedMatch.publishedAt,
+        deploymentId: backedMatch.deploymentId,
+        ...(backedMatch.qrSvg ? { qrSvg: backedMatch.qrSvg } : {}),
+      };
+    } else if (latestPersisted) {
+      // Never let an unverified caller-supplied URL overwrite a verified persisted deployment receipt.
+      latestReceipt = {
+        provider: latestPersisted.provider,
+        liveUrl: latestPersisted.liveUrl,
+        verifiedLive: true,
+        publishedAt: latestPersisted.publishedAt,
+        deploymentId: latestPersisted.deploymentId,
+        ...(latestPersisted.qrSvg ? { qrSvg: latestPersisted.qrSvg } : {}),
+      };
+    } else if (normalizedCallerUrl) {
+      // Caller-supplied URL without a persisted receipt is strictly unverified with NO fabricated publishedAt.
+      latestReceipt = {
+        provider: inferDeployProviderFromUrl(req.deployedUrl),
+        liveUrl: normalizedCallerUrl,
+        verifiedLive: false,
+      };
+    }
+  } else if (latestPersisted) {
+    latestReceipt = {
+      provider: latestPersisted.provider,
+      liveUrl: latestPersisted.liveUrl,
+      verifiedLive: true,
+      publishedAt: latestPersisted.publishedAt,
+      deploymentId: latestPersisted.deploymentId,
+      ...(latestPersisted.qrSvg ? { qrSvg: latestPersisted.qrSvg } : {}),
+    };
+  }
+
+  let latestShipVerificationFailed = Boolean(
+    evidence?.verificationLevel === "failed" ||
+      evidence?.promotable === false ||
+      (rev?.verificationTrack === "full_gate" && rev?.needsFullShipCheck === true),
+  );
+  if (rev && evidence?.verificationLevel === "gameplay_verified" && !latestShipVerificationFailed) {
+    try {
+      ctx.ledger.assertRevisionPublishable(ctx.project.projectId, rev.revision);
+    } catch (err) {
+      if (!(err instanceof PromotionGateError)) throw err;
+      latestShipVerificationFailed = true;
+    }
+  }
 
   const summary = buildShareOptionsSummary({
     projectTitle: ctx.project.name,
@@ -116,6 +270,7 @@ export async function getShareSummaryOp(
     promotable: evidence?.promotable ?? null,
     verificationTrack: rev?.verificationTrack ?? evidence?.verificationTrack ?? null,
     needsFullShipCheck: rev?.needsFullShipCheck ?? evidence?.needsFullShipCheck ?? null,
+    latestShipVerificationFailed,
     hasSealedArtifact: Boolean(rev?.artifactDigestHex),
     isDraftOrSample: !rev,
     ...(opts?.configuredDeployProviders
@@ -292,13 +447,15 @@ export async function readSealedArtifactEntriesOp(
   const ctx = host.requireProject();
   host.assertNotClosing(ctx);
   host.assertMatchingProjectId(ctx, req.projectId, req.projectSessionId);
-  const rev = ctx.ledger.getRevision(ctx.project.projectId, req.revision);
-  if (!rev) {
-    throw new Error(`Revision v${req.revision} not found`);
-  }
   return host.trackMaintenanceOp(ctx, async (ac) => {
     const lease = ctx.ledger.acquireMaintenanceLease(ctx.project.projectId);
     try {
+      const rev = req.publication
+        ? ctx.ledger.assertRevisionPublishable(ctx.project.projectId, req.revision, {
+            allowPreviewPublish: req.publication === "preview",
+          })
+        : ctx.ledger.getRevision(ctx.project.projectId, req.revision);
+      if (!rev) throw new Error(`Revision v${req.revision} not found`);
       await host.loadVerifiedBuiltArtifact(ctx, rev, {
         alreadyHoldingMaintenanceLease: true,
         signal: ac.signal,

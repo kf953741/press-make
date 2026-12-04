@@ -43,7 +43,7 @@ import type {
   TurnOrchestrator,
 } from "@pressmake/core";
 import type { Phaser2DEngineOptions } from "@pressmake/engine-phaser-2d";
-import type { PlaySessionAction, PlaytestSessionManager } from "@pressmake/playtest";
+import type { PlaySessionAction, PlaySessionBackend } from "@pressmake/playtest/kernel";
 import type { MultiSeedSimulationParams } from "@pressmake/playtest/kernel";
 import type { SecretStore } from "../credentials.js";
 import type { EnginePluginRegistry } from "../engine-plugins.js";
@@ -261,6 +261,7 @@ export interface StudioCodingSessionFactoryParams {
   project: ProjectMeta;
   workspaceDir: string;
   turnToken?: string;
+  toolSurface?: "unified" | "legacy";
   initialSnapshot?: SessionSnapshot;
   simulateGame?: (opts: SimulateGameRequest) => Promise<MultiSeedSimulationReport>;
   playtestCandidate?: (opts?: {
@@ -333,7 +334,7 @@ export interface StudioProcedural3DPropResult {
 export interface StudioHostOptions {
   /** Pluggable Playtest executor: CLI/tests inject PlaywrightPlaytestRunner; Desktop injects ElectronPlaytestRunner! */
   playtest: PlaytestExecutor;
-  playSessionManager?: PlaytestSessionManager;
+  playSessionManager?: PlaySessionBackend;
   simulateGame?: (params: MultiSeedSimulationParams) => Promise<MultiSeedSimulationReport>;
   /** Pluggable AI CodingSession factory (Main-proxied in Desktop so secrets never enter UtilityProcess!). */
   codingSessionFactory?: (
@@ -509,6 +510,7 @@ export interface RunOrchestratedTurnParams {
   skills?: readonly CodingSkill[];
   extraSystemPromptBlocks?: readonly string[];
   recordVisibleChat?: boolean;
+  visibleUserPrompt?: string;
   originalRequest?: string;
   stageScreenshotDataUrl?: string;
   userAttachments?: readonly UserPromptImageAttachment[];
@@ -518,6 +520,7 @@ export interface RunOrchestratedTurnParams {
   maxAiRepairRounds?: number;
   effortMode?: TurnEffortMode;
   verificationTrack?: TurnVerificationTrack;
+  toolSurface?: "unified" | "legacy";
   tryReuseVerifiedEvidence?: ExecuteTurnOptions["tryReuseVerifiedEvidence"];
   approvedPlanContext?: string;
   consumePlanId?: string;
@@ -553,8 +556,8 @@ export interface StudioHostOpsContext {
   getBootstrapPromise(): Promise<TurnExecutionResult> | null;
   getPruningCache(): boolean;
   setPruningCache(value: boolean): void;
-  getPlaySessionManager(): PlaytestSessionManager | undefined;
-  getOrCreatePlaySessionManager(): Promise<PlaytestSessionManager>;
+  getPlaySessionManager(): PlaySessionBackend | undefined;
+  getOrCreatePlaySessionManager(): Promise<PlaySessionBackend>;
   getPlaySessionBuildsInFlight(): number;
   setPlaySessionBuildsInFlight(value: number): void;
   cleanupPlaySessionTmpDir(sessionId: string): Promise<void>;

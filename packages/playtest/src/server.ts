@@ -1,14 +1,18 @@
+import { createHash } from "node:crypto";
+import { constants as fsConstants } from "node:fs";
+import { lstat, open, readdir, realpath } from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
 import { brotliCompress, brotliDecompress, constants as zlibConstants } from "node:zlib";
 import {
   SERVING_PROFILE_HEADERS,
+  assertSafeRelativePosixPath,
   canonicalArtifactRoute,
+  type ArtifactManifest,
   type BuiltArtifact,
 } from "@pressmake/protocol";
-import { sha256Hex, verifyBuiltArtifactOnDisk } from "@pressmake/protocol/node";
+import { runBoundedParallel, verifyBuiltArtifactIdentity } from "@pressmake/protocol/node";
 
 export interface SealedArtifactServer {
   readonly baseUrl: string;
@@ -72,8 +76,145 @@ function validateExactFrameAncestorsOrigin(origin: string): string {
 
 const BROTLI_COMPRESS_MIN_BYTES = 512 * 1024;
 const BROTLI_QUALITY = 5;
+const VERIFY_BUFFER_CONCURRENCY = 8;
+const VERIFY_CHUNK_BYTES = 1024 * 1024;
+const O_NOFOLLOW = fsConstants.O_NOFOLLOW ?? 0;
 const compressBrotli = promisify(brotliCompress);
 const decompressBrotli = promisify(brotliDecompress);
+
+/**
+ * Verifies manifest identity, symlink-free exact file set on disk, and every file's byte length
+ * and SHA-256 while buffering the exact verified bytes into memory in a SINGLE bounded-parallel
+ * disk pass (eliminating the redundant double-read + double-hash on every playtest/preview start).
+ */
+async function verifyAndBufferArtifactSinglePass(
+  artifact: BuiltArtifact,
+  signal?: AbortSignal,
+): Promise<{
+  canonicalManifest: ArtifactManifest;
+  routeTable: Map<string, VerifiedCachedRoute>;
+}> {
+  signal?.throwIfAborted();
+  const identity = verifyBuiltArtifactIdentity(artifact);
+  const canonicalOutDir = await realpath(artifact.outDir);
+
+  const diskFiles = new Set<string>();
+  const walk = async (dir: string): Promise<void> => {
+    const entries = await readdir(dir, { withFileTypes: true });
+    for (const entry of entries) {
+      signal?.throwIfAborted();
+      const full = path.join(dir, entry.name);
+      const st = await lstat(full);
+      if (st.isSymbolicLink()) {
+        throw new Error(`Symlink forbidden inside sealed artifact directory: ${full}`);
+      }
+      if (st.isDirectory()) {
+        await walk(full);
+      } else if (st.isFile()) {
+        const rel = path.relative(canonicalOutDir, full).split(path.sep).join("/");
+        assertSafeRelativePosixPath(rel);
+        diskFiles.add(rel);
+      } else {
+        throw new Error(`Unsupported special file inside sealed artifact directory: ${full}`);
+      }
+    }
+  };
+  await walk(canonicalOutDir);
+
+  if (diskFiles.size !== identity.canonicalManifest.files.length) {
+    throw new Error(
+      `Sealed artifact file count mismatch on disk: found ${diskFiles.size}, manifest declares ${identity.canonicalManifest.files.length}`,
+    );
+  }
+  for (const entry of identity.canonicalManifest.files) {
+    if (!diskFiles.has(entry.path)) {
+      throw new Error(`Manifest file missing on disk: ${entry.path}`);
+    }
+  }
+
+  const buffered = await runBoundedParallel(
+    identity.canonicalManifest.files,
+    VERIFY_BUFFER_CONCURRENCY,
+    async (file) => {
+      signal?.throwIfAborted();
+      const full = path.join(canonicalOutDir, file.path);
+      const lst = await lstat(full, { bigint: true });
+      if (!lst.isFile() || lst.isSymbolicLink()) {
+        throw new Error(`Manifest entry is not a regular file: ${file.path}`);
+      }
+      const expectedBytes = BigInt(file.bytes);
+      if (lst.size !== expectedBytes) {
+        throw new Error(
+          `Artifact file size mismatch for ${file.path}: disk=${lst.size}, manifest=${file.bytes}`,
+        );
+      }
+
+      const fh = await open(full, fsConstants.O_RDONLY | O_NOFOLLOW | (fsConstants.O_NONBLOCK ?? 0));
+      let body: Buffer;
+      let actualHex: string;
+      try {
+        const st = await fh.stat({ bigint: true });
+        if (!st.isFile() || st.dev !== lst.dev || st.ino !== lst.ino) {
+          throw new Error(`Manifest entry is not a regular file: ${file.path}`);
+        }
+        if (st.size !== expectedBytes) {
+          throw new Error(
+            `Artifact file size mismatch for ${file.path}: disk=${st.size}, manifest=${file.bytes}`,
+          );
+        }
+        body = Buffer.allocUnsafe(file.bytes);
+        const hash = createHash("sha256");
+        let offset = 0;
+        while (offset < file.bytes) {
+          signal?.throwIfAborted();
+          const toRead = Math.min(VERIFY_CHUNK_BYTES, file.bytes - offset);
+          const { bytesRead } = await fh.read(body, offset, toRead, null);
+          if (bytesRead === 0) {
+            throw new Error(
+              `Artifact file size mismatch for ${file.path}: disk=${offset}, manifest=${file.bytes}`,
+            );
+          }
+          hash.update(body.subarray(offset, offset + bytesRead));
+          offset += bytesRead;
+        }
+        const eofProbe = await fh.read(Buffer.allocUnsafe(1), 0, 1, null);
+        if (eofProbe.bytesRead !== 0) {
+          throw new Error(
+            `Artifact file size mismatch for ${file.path}: disk=>${file.bytes}, manifest=${file.bytes}`,
+          );
+        }
+        actualHex = hash.digest("hex");
+      } finally {
+        await fh.close();
+      }
+
+      if (actualHex !== file.sha256Hex) {
+        throw new Error(
+          `Artifact file SHA-256 mismatch for ${file.path}: disk=${actualHex}, manifest=${file.sha256Hex}`,
+        );
+      }
+      return {
+        route: canonicalArtifactRoute(file.path),
+        cached: {
+          body,
+          contentType: file.contentType,
+          bytes: body.byteLength,
+        } satisfies VerifiedCachedRoute,
+      };
+    },
+    signal,
+  );
+
+  signal?.throwIfAborted();
+  const routeTable = new Map<string, VerifiedCachedRoute>();
+  for (const item of buffered) {
+    routeTable.set(item.route, item.cached);
+  }
+  return {
+    canonicalManifest: identity.canonicalManifest,
+    routeTable,
+  };
+}
 
 function clientAcceptsBrotli(rawHeader: string | string[] | undefined): boolean {
   if (!rawHeader) return false;
@@ -169,23 +310,8 @@ export async function startSealedArtifactServer(
     throw new Error(`Unsupported bindHost: ${String(bindHost)}`);
   }
 
-  const verified = await verifyBuiltArtifactOnDisk(artifact, signal);
+  const { canonicalManifest, routeTable } = await verifyAndBufferArtifactSinglePass(artifact, signal);
   signal?.throwIfAborted();
-  const routeTable = new Map<string, VerifiedCachedRoute>();
-
-  for (const file of verified.canonicalManifest.files) {
-    const absPath = path.join(verified.canonicalOutDir, file.path);
-    const body = await readFile(absPath, { signal });
-    if (body.byteLength !== file.bytes || sha256Hex(body) !== file.sha256Hex) {
-      throw new Error(`Artifact byte verification failed while buffering ${file.path}`);
-    }
-    const route = canonicalArtifactRoute(file.path);
-    routeTable.set(route, {
-      body,
-      contentType: file.contentType,
-      bytes: body.byteLength,
-    });
-  }
 
   const PREVIEW_RUNTIME_GUARD_JS = Buffer.from(
     `(() => {
@@ -343,7 +469,7 @@ function injectPreviewRuntimeGuardHtml(rawHtml: Buffer): Buffer {
   return Buffer.from(tag + html, "utf8");
 }
 
-  const entryRoute = canonicalArtifactRoute(verified.canonicalManifest.entry);
+  const entryRoute = canonicalArtifactRoute(canonicalManifest.entry);
   const entryTarget = routeTable.get(entryRoute);
   if (!entryTarget) {
     throw new Error(`Manifest entry "${entryRoute}" missing from route table`);
@@ -367,7 +493,7 @@ function injectPreviewRuntimeGuardHtml(rawHtml: Buffer): Buffer {
   }
   const tokenPrefix = sessionToken ? `/s/${sessionToken}` : null;
 
-  const profileHeaders = SERVING_PROFILE_HEADERS[verified.canonicalManifest.servingProfile];
+  const profileHeaders = SERVING_PROFILE_HEADERS[canonicalManifest.servingProfile];
   const blockedEgress: string[] = [];
 
   const recordBlockedEgress = (message: string) => {

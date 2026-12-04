@@ -8,6 +8,10 @@ import { normalizeAndHashManifest, sha256Hex } from "@pressmake/protocol/node";
 
 const mockPngBytes = vi.hoisted(() => ({ bytes: Buffer.alloc(0) }));
 const browserWindowInstances = vi.hoisted(() => ({ count: 0, viewports: [] as Array<{ w: number; h: number }> }));
+const mockBehavior = vi.hoisted(() => ({
+  phase: "playing" as "menu" | "playing",
+  startVisible: false,
+}));
 
 vi.mock("electron", async () => {
   const { EventEmitter } = await import("node:events");
@@ -26,7 +30,13 @@ vi.mock("electron", async () => {
           return { result: { value: { x: 0, y: 0, width: 64, height: 64, backingWidth: 64, backingHeight: 64 } } };
         }
         if (expr.includes("elementFromPoint")) {
-          return { result: { value: { found: false, visible: false, enabled: false, x: 0, y: 0 } } };
+          return {
+            result: {
+              value: mockBehavior.startVisible
+                ? { found: true, visible: true, enabled: true, x: 20, y: 20 }
+                : { found: false, visible: false, enabled: false, x: 0, y: 0 },
+            },
+          };
         }
         if (expr.includes("getSnapshot")) {
           return {
@@ -36,7 +46,7 @@ vi.mock("electron", async () => {
                 tick: 3,
                 seed: 42,
                 sceneId: "main",
-                phase: "playing",
+                phase: mockBehavior.phase,
                 metrics: { score: 0 },
                 recentEvents: [],
                 objects: [],
@@ -225,6 +235,7 @@ describe("ElectronPlaytestRunner fastSmoke mode", () => {
       expect(evidence.verificationTrack).toBe("fast_tweak");
       expect(evidence.needsFullShipCheck).toBe(true);
       expect(evidence.promotable).toBe(true);
+      expect(evidence.assertions.map((a) => a.id)).toEqual(["boot_no_errors", "fast_smoke_render"]);
       expect(evidence.contactSheetPaths).toEqual(["evidence/frames/01-desktop-smoke.png"]);
       const gate = evaluatePromotionGate(evidence, profile, {
         artifactDigestHex,
@@ -237,6 +248,105 @@ describe("ElectronPlaytestRunner fastSmoke mode", () => {
       const saved = JSON.parse(await readFile(path.join(evidenceDir, "evidence.json"), "utf8")) as { needsFullShipCheck?: boolean };
       expect(saved.needsFullShipCheck).toBe(true);
     } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("selects mobile viewport for 9:16 portrait templates and rejects inert Start buttons stuck on menu", async () => {
+    mockPngBytes.bytes = makeRichPng(64, 64);
+    browserWindowInstances.count = 0;
+    browserWindowInstances.viewports = [];
+    mockBehavior.phase = "playing";
+    mockBehavior.startVisible = false;
+    const root = await mkdtemp(path.join(os.tmpdir(), "pressmake-electron-portrait-"));
+    const outDir = path.join(root, "artifact");
+    const evidenceDir = path.join(root, "evidence");
+    try {
+      const html = "<!doctype html><html><body><canvas></canvas></body></html>";
+      const htmlBytes = Buffer.from(html, "utf8");
+      const fileHash = sha256Hex(htmlBytes);
+      const { mkdir } = await import("node:fs/promises");
+      await mkdir(outDir, { recursive: true });
+      await writeFile(path.join(outDir, "index.html"), htmlBytes);
+      const { canonicalManifest, artifactDigestHex, artifactDigestLabel } = normalizeAndHashManifest({
+        schemaVersion: 1,
+        engineId: "phaser-2d",
+        entry: "index.html",
+        servingProfile: "standard-static",
+        files: [
+          {
+            path: "index.html",
+            bytes: htmlBytes.byteLength,
+            sha256Hex: fileHash,
+            contentType: "text/html; charset=utf-8",
+          },
+        ],
+        totalBytes: htmlBytes.byteLength,
+      });
+      const artifact: BuiltArtifact = {
+        manifest: canonicalManifest,
+        artifactDigestHex,
+        artifactDigestLabel,
+        outDir,
+        durationMs: 1,
+        warnings: [],
+      };
+      const portraitProfile: PlaytestProfile = {
+        engineId: "phaser-2d",
+        skeletonId: "gate-rush",
+        gameplayMode: "action",
+        requiresPressMakeHook: true,
+        requiresWebGL: false,
+        requireHardware3D: false,
+        allowSmokePromotion: false,
+        bootTimeoutMs: 5000,
+        defaultSeed: 42,
+        defaultSceneId: "main",
+        viewports: [
+          { id: "desktop", width: 1280, height: 720, isMobile: false, hasTouch: false },
+          { id: "mobile", width: 390, height: 844, isMobile: true, hasTouch: true },
+        ],
+        mandatoryAssertions: ["boot_no_errors"],
+        waivedConsolePatterns: [],
+      };
+
+      const runner = new ElectronPlaytestRunner();
+      const portraitEvidence = await runner.run({
+        artifact,
+        profile: portraitProfile,
+        seed: 42,
+        startSceneId: "main",
+        evidenceOutputDir: evidenceDir,
+        evidenceBaseDir: root,
+        fastSmoke: true,
+      });
+      expect(browserWindowInstances.count).toBe(1);
+      expect(browserWindowInstances.viewports).toEqual([{ w: 390, h: 844 }]);
+      expect(portraitEvidence.promotable).toBe(true);
+      expect(portraitEvidence.environments[0]?.viewportId).toBe("mobile");
+      expect(portraitEvidence.contactSheetPaths).toEqual(["evidence/frames/01-mobile-smoke.png"]);
+
+      // Inert Start button that stays on "menu" MUST fail fastSmoke!
+      mockBehavior.phase = "menu";
+      mockBehavior.startVisible = true;
+      const inertEvidence = await runner.run({
+        artifact,
+        profile: portraitProfile,
+        seed: 42,
+        startSceneId: "main",
+        evidenceOutputDir: path.join(root, "evidence-inert"),
+        evidenceBaseDir: root,
+        fastSmoke: true,
+      });
+      expect(inertEvidence.promotable).toBe(false);
+      expect(inertEvidence.verificationLevel).toBe("failed");
+      expect(inertEvidence.assertions.find((a) => a.id === "boot_no_errors")?.passed).toBe(false);
+      expect(inertEvidence.assertions.find((a) => a.id === "boot_no_errors")?.message).toMatch(
+        /did not transition game out of 'menu'/i,
+      );
+    } finally {
+      mockBehavior.phase = "playing";
+      mockBehavior.startVisible = false;
       await rm(root, { recursive: true, force: true });
     }
   });

@@ -17,6 +17,12 @@ import type {
   LanPreviewSessionInfo,
   SequencedStudioEvent,
 } from "@pressmake/studio-host";
+import type {
+  ActPlaytestSessionArgs,
+  CapturePlaytestSessionArgs,
+  InspectPlaytestSessionArgs,
+  OpenPlaytestSessionArgs,
+} from "@pressmake/playtest/kernel";
 
 export type { CompactChatSessionResult, EnhancePromptRequest, EnhancePromptResult, LanPreviewSessionInfo };
 
@@ -298,6 +304,7 @@ export const PublishProjectToCloudRequestSchema = z
     config: z.record(z.string(), z.unknown()).default({}),
     outZipPath: z.string().min(1).max(1024).optional(),
     verifyLive: z.boolean().optional(),
+    allowPreviewShare: z.boolean().optional(),
   })
   .strict();
 export type PublishProjectToCloudRequest = z.infer<typeof PublishProjectToCloudRequestSchema>;
@@ -621,6 +628,9 @@ export interface MainToWorkerEnhancePromptCancel {
 
 export type MainToWorkerMessage =
   | MainToWorkerRpcRequest
+  | { type: "play_session_result"; runId: string; result: unknown }
+  | { type: "play_session_error"; runId: string; name: string; message: string }
+  | { type: "play_session_closed"; sessionId: string }
   | MainToWorkerCandidatePlaytestCancel
   | MainToWorkerEnhancePromptCancel
   | MainToWorkerPlaytestResult
@@ -666,12 +676,21 @@ export interface WorkerToMainPlaytestCancel {
   runId: string;
 }
 
+export type PlaySessionOperation =
+  | { method: "open"; args: Omit<OpenPlaytestSessionArgs, "signal"> }
+  | { method: "act"; args: Omit<ActPlaytestSessionArgs, "signal"> }
+  | { method: "inspect"; args: Omit<InspectPlaytestSessionArgs, "signal"> }
+  | { method: "capture"; args: Omit<CapturePlaytestSessionArgs, "signal"> }
+  | { method: "close"; sessionId: string }
+  | { method: "closeAll" };
+
 export interface WorkerToMainAgentRun {
   type: "run_agent_turn";
   runId: string;
   playSessionAvailable?: true;
   turnToken?: string;
   params: {
+    toolSurface?: "unified" | "legacy";
     project: ProjectMeta;
     workspaceDir?: string;
     initialSnapshot?: SessionSnapshot;
@@ -735,6 +754,8 @@ export type WorkerToMainMessage =
   | WorkerToMainEventPush
   | WorkerToMainPlaytestRun
   | WorkerToMainPlaytestCancel
+  | { type: "run_play_session"; runId: string; operation: PlaySessionOperation }
+  | { type: "cancel_play_session"; runId: string }
   | WorkerToMainAgentRun
   | WorkerToMainAgentCancel
   | WorkerToMainImageGenRun

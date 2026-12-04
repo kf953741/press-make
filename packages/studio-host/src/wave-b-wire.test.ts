@@ -2,8 +2,9 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import type { PlaytestExecutor } from "@pressmake/core";
+import { encodePngRgba, type PlaytestExecutor } from "@pressmake/core";
 import type { CodingSession, PlaytestEvidence } from "@pressmake/protocol";
+import { sha256Hex } from "@pressmake/protocol/node";
 import {
   InMemorySecretStore,
   StudioHost,
@@ -21,8 +22,10 @@ async function makeFakePlaytest(calls: Array<{ fastSmoke: boolean | undefined; d
       await writeFile(tracePath, JSON.stringify({ seed: params.seed, fastSmoke: Boolean(params.fastSmoke) }), "utf8");
       const vp0 = params.profile.viewports[0]!;
       if (params.fastSmoke) {
-        const framePath = path.join(framesDir, `01-${vp0.id}-smoke.png`);
-        await writeFile(framePath, Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), "utf8");
+        const absoluteFrame = path.join(framesDir, `01-${vp0.id}-smoke.png`);
+        const framePath = path.relative(params.evidenceBaseDir!, absoluteFrame).split(path.sep).join("/");
+        const png = encodePngRgba({ width: vp0.width, height: vp0.height, rgba: Buffer.alloc(vp0.width * vp0.height * 4, 255) });
+        await writeFile(absoluteFrame, png);
         return {
           evidenceId: `ev-smoke-${calls.length}`,
           artifactDigestHex: params.artifact.artifactDigestHex,
@@ -50,7 +53,7 @@ async function makeFakePlaytest(calls: Array<{ fastSmoke: boolean | undefined; d
           ],
           assertions: [
             { id: "boot_no_errors", viewportId: vp0.id, name: "Smoke boot", mandatory: true, passed: true, screenshotPath: framePath },
-            { id: "canvas_renders_non_blank", viewportId: vp0.id, name: "Non blank", mandatory: true, passed: true, screenshotPath: framePath },
+            { id: "fast_smoke_render", viewportId: vp0.id, name: "Non blank", mandatory: true, passed: true, screenshotPath: framePath, screenshotSha256Hex: sha256Hex(png) },
           ],
           contactSheetPaths: [framePath],
           tracePath,
@@ -214,6 +217,10 @@ describe("Wave B StudioHost wiring — Dual-Track, Share Summary, Godot Plugin R
       expect(fastShare.readiness.recommendsFullShipCheck).toBe(true);
       expect(fastShare.readiness.status).toBe("boot_smoke_only");
       expect(fastShare.latestPublishedLink?.normalizedUrl).toBe("https://demo.pages.dev/play");
+      expect(fastShare.latestPublishedLink?.verifiedLive).toBe(false);
+      expect(fastShare.latestPublishedLink?.verified).toBe(false);
+      expect(fastShare.latestPublishedLink?.publishedAt).toBeUndefined();
+      expect(fastShare.latestPublishedLink?.deploymentId).toBeUndefined();
       expect(fastShare.latestPublishedLink?.qrPayload.svg).toContain("<svg");
 
       const events: string[] = [];
@@ -236,6 +243,52 @@ describe("Wave B StudioHost wiring — Dual-Track, Share Summary, Godot Plugin R
       const verifiedShare = await host.getShareSummary(ids);
       expect(verifiedShare.readiness.recommendsFullShipCheck).toBe(false);
       expect(verifiedShare.readiness.status).toBe("gameplay_verified");
+      expect(verifiedShare.latestPublishedLink).toBeUndefined();
+
+      // Persisted verified deployment receipt surfaces exact publishedAt & verified=true,
+      // and an arbitrary caller-supplied deployedUrl CANNOT forge verification or overwrite it!
+      const v2Record = (await host.getProjectState()).revisions.find((r) => r.revision === 2)!;
+      await writeFile(
+        path.join(created.workspaceDir, ".pressmake", "deploy-receipts.json"),
+        JSON.stringify(
+          {
+            schemaVersion: 1,
+            receipts: [
+              {
+                revision: 2,
+                artifactDigestHex: v2Record.artifactDigestHex,
+                provider: "cloudflare-pages",
+                liveUrl: "https://real-release.pages.dev/",
+                verifiedLive: true,
+                publishedAt: "2026-12-04T10:15:00.000Z",
+                deploymentId: "cf-dep-999",
+              },
+            ],
+          },
+          null,
+          2,
+        ),
+        "utf8",
+      );
+      const persistedShare = await host.getShareSummary(ids);
+      expect(persistedShare.latestPublishedLink).toMatchObject({
+        normalizedUrl: "https://real-release.pages.dev",
+        verifiedLive: true,
+        verified: true,
+        publishedAt: "2026-12-04T10:15:00.000Z",
+        deploymentId: "cf-dep-999",
+      });
+      const spoofedShare = await host.getShareSummary({
+        ...ids,
+        deployedUrl: "https://attacker.example/fake",
+      });
+      expect(spoofedShare.latestPublishedLink).toMatchObject({
+        normalizedUrl: "https://real-release.pages.dev",
+        verifiedLive: true,
+        verified: true,
+        publishedAt: "2026-12-04T10:15:00.000Z",
+        deploymentId: "cf-dep-999",
+      });
     } finally {
       await host.closeProject().catch(() => {});
       await rm(root, { recursive: true, force: true });
@@ -289,6 +342,100 @@ describe("Wave B StudioHost wiring — Dual-Track, Share Summary, Godot Plugin R
       await host2.openProject({ projectDir: godotDir, autoBootstrapV1: false });
       expect(host2.getEnginePlugins().enabledPlugins).toEqual(["godot-4"]);
       await host2.closeProject();
+    } finally {
+      await host.closeProject().catch(() => {});
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("holds an exclusive maintenance lease during runFullShipVerification, blocks concurrent GC/turns, and supports turnToken cancellation", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "pressmake-waveb-shiplock-"));
+    const basePlaytest = await makeFakePlaytest([]);
+    let blockShipCheck = false;
+    let markShipStarted!: () => void;
+    const shipStarted = new Promise<void>((resolve) => {
+      markShipStarted = resolve;
+    });
+    let observedShipAborted = false;
+
+    const controlledPlaytest: PlaytestExecutor = {
+      suiteVersion: basePlaytest.suiteVersion,
+      async run(params) {
+        if (blockShipCheck && !params.fastSmoke) {
+          markShipStarted();
+          await new Promise<void>((_resolve, reject) => {
+            const onAbort = () => {
+              observedShipAborted = true;
+              const err = new Error("Ship check aborted");
+              err.name = "AbortError";
+              reject(err);
+            };
+            if (params.signal?.aborted) {
+              onAbort();
+              return;
+            }
+            params.signal?.addEventListener("abort", onAbort, { once: true });
+          });
+        }
+        return basePlaytest.run(params);
+      },
+    };
+
+    const host = new StudioHost({
+      playtest: controlledPlaytest,
+      secretStore: new InMemorySecretStore(),
+    });
+    try {
+      const created = await host.createProject({
+        targetDir: path.join(root, "proj-ship-lease"),
+        name: "Ship Lease Demo",
+        engineId: "phaser-2d",
+        autoBootstrapV1: false,
+      });
+      const ids = {
+        projectId: created.project.projectId,
+        projectSessionId: created.projectSessionId,
+      };
+      expect((await host.ensureV1Bootstrapped(ids))?.committed).toBe(true);
+
+      blockShipCheck = true;
+      const shipPromise = host.runFullShipVerification({ ...ids, turnToken: "ship-tok-1" });
+      await shipStarted;
+
+      // Concurrent GC, second ship check, and tuning write are all blocked while ship lease is held
+      await expect(host.pruneProjectCache(ids)).rejects.toThrow(/running|busy/i);
+      await expect(host.runFullShipVerification({ ...ids, turnToken: "ship-tok-2" })).rejects.toThrow(
+        /busy|active operation/i,
+      );
+      const stateDuringShip = await host.getProjectState();
+      await expect(
+        host.submitTuningSave({
+          ...ids,
+          expectedRevision: stateDuringShip.pointers.previewRev!,
+          expectedCasVersion: stateDuringShip.pointers.casVersion,
+          tuningPatch: { speed: 10 },
+        }),
+      ).rejects.toThrow(/already in progress|busy/i);
+
+      // Mismatched turnToken does NOT cancel the running ship check
+      expect(await host.cancelActiveTurn({ ...ids, turnToken: "unrelated-tok" })).toEqual({
+        outcome: "no_active_turn",
+      });
+      expect(observedShipAborted).toBe(false);
+
+      // Matching turnToken cleanly aborts the in-flight ship check and releases its maintenance lease
+      const cancelRes = await host.cancelActiveTurn({ ...ids, turnToken: "ship-tok-1" });
+      expect(cancelRes).toEqual({ outcome: "cancelled" });
+      expect(observedShipAborted).toBe(true);
+      await expect(shipPromise).rejects.toThrow(/abort/i);
+
+      // Lease is cleanly released: subsequent GC and ship verification succeed
+      blockShipCheck = false;
+      const gcAfterCancel = await host.pruneProjectCache(ids);
+      expect(gcAfterCancel).toBeTruthy();
+      const rerun = await host.runFullShipVerification({ ...ids, turnToken: "ship-tok-3" });
+      expect(rerun.ok).toBe(true);
+      expect(rerun.verificationLevel).toBe("gameplay_verified");
     } finally {
       await host.closeProject().catch(() => {});
       await rm(root, { recursive: true, force: true });

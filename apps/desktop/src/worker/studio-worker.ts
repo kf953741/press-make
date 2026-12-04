@@ -6,6 +6,10 @@ import { DatabaseSync } from "node:sqlite";
 import type { PlaytestExecutor } from "@pressmake/core";
 import type { Phaser2DEngineOptions } from "@pressmake/engine-phaser-2d";
 import type {
+  OpenPlaytestSessionResult,
+  PlaySessionBackend,
+} from "@pressmake/playtest/kernel";
+import type {
   CodingRunResult,
   CodingSession,
   PlaytestEvidence,
@@ -23,6 +27,7 @@ import {
 import type {
   MainToWorkerMessage,
   MainToWorkerRpcRequest,
+  PlaySessionOperation,
   WorkerEnvAudit,
   WorkerToMainMessage,
 } from "../shared/ipc-contract.js";
@@ -112,6 +117,7 @@ function startWorker(): void {
       externalStagingBaseDir?: string;
       studioSkillsDir?: string;
       libraryRoots?: readonly string[];
+      hasNativePlaySessions?: boolean;
     } | undefined;
     const port = event.ports?.[0] as MessagePortLike | undefined;
     if (msg?.type !== "init" || !port) return;
@@ -124,6 +130,7 @@ function startWorker(): void {
       msg.externalStagingBaseDir,
       msg.studioSkillsDir,
       msg.libraryRoots,
+      msg.hasNativePlaySessions,
     );
   });
 }
@@ -136,6 +143,7 @@ export function attachStudioHost(
   externalStagingBaseDir?: string,
   studioSkillsDir?: string,
   libraryRoots?: readonly string[],
+  hasNativePlaySessions = false,
 ): void {
   const post = (msg: WorkerToMainMessage) => port.postMessage(msg);
 
@@ -175,6 +183,43 @@ export function attachStudioHost(
 
   const candidatePlaytests = new Map<string, AbortController>();
   const activeEnhancePrompts = new Map<string, AbortController>();
+  const interactiveSessionIds = new Set<string>();
+  const pendingPlaySessions = new Map<string, { resolve: (result: unknown) => void; reject: (err: Error) => void }>();
+  const runInteractive = <T>(operation: PlaySessionOperation, signal?: AbortSignal): Promise<T> => {
+    signal?.throwIfAborted();
+    const runId = randomUUID();
+    return new Promise<T>((resolve, reject) => {
+      const cancel = () => post({ type: "cancel_play_session", runId });
+      const settle = () => {
+        signal?.removeEventListener("abort", cancel);
+        pendingPlaySessions.delete(runId);
+      };
+      pendingPlaySessions.set(runId, {
+        resolve: (result) => {
+          settle();
+          if (operation.method === "open") interactiveSessionIds.add((result as OpenPlaytestSessionResult).sessionId);
+          resolve(result as T);
+        },
+        reject: (err) => { settle(); reject(err); },
+      });
+      signal?.addEventListener("abort", cancel, { once: true });
+      try {
+        post({ type: "run_play_session", runId, operation });
+      } catch (err) {
+        settle();
+        reject(err);
+      }
+    });
+  };
+  const proxyPlaySessions: PlaySessionBackend = {
+    open: ({ signal, ...args }) => runInteractive({ method: "open", args }, signal),
+    act: ({ signal, ...args }) => runInteractive({ method: "act", args }, signal),
+    inspect: ({ signal, ...args }) => runInteractive({ method: "inspect", args }, signal),
+    capture: ({ signal, ...args }) => runInteractive({ method: "capture", args }, signal),
+    close: (args) => runInteractive({ method: "close", sessionId: typeof args === "string" ? args : args.sessionId }),
+    closeAll: () => runInteractive({ method: "closeAll" }),
+    listSessionIds: () => [...interactiveSessionIds],
+  };
   const proxyPlaytest: PlaytestExecutor = {
     suiteVersion: "1.0.0",
     run(params) {
@@ -222,8 +267,9 @@ export function attachStudioHost(
 
   const host = new StudioHost({
     playtest: proxyPlaytest,
+    ...(hasNativePlaySessions ? { playSessionManager: proxyPlaySessions } : {}),
     ...(libraryRoots ? { libraryRoots } : {}),
-    codingSessionFactory: ({ project, workspaceDir, initialSnapshot, turnToken, playSession }) => {
+    codingSessionFactory: ({ project, workspaceDir, initialSnapshot, turnToken, playSession, toolSurface }) => {
       let currentSnapshot: SessionSnapshot = initialSnapshot ?? makeInitialEmptySessionSnapshot();
       const activeRunIds = new Map<string, string>();
       const proxySession: CodingSession = {
@@ -280,6 +326,7 @@ export function attachStudioHost(
               params: {
                 project,
                 workspaceDir,
+                ...(toolSurface ? { toolSurface } : {}),
                 initialSnapshot: currentSnapshot,
                 request: serializableReq,
               },
@@ -465,16 +512,14 @@ export function attachStudioHost(
           req.params as Parameters<StudioHost["importAndAdoptLocalAsset"]>[0],
           { turnToken: req.id },
         );
-      case "submitAgentTurn":
-        return host.submitAgentTurn(
-          req.params as Parameters<StudioHost["submitAgentTurn"]>[0],
-          { turnToken: req.id },
-        );
-      case "submitPlanTurn":
-        return host.submitPlanTurn(
-          req.params as Parameters<StudioHost["submitPlanTurn"]>[0],
-          { turnToken: req.id },
-        );
+      case "submitAgentTurn": {
+        const { toolSurface, ...turn } = req.params as Parameters<StudioHost["submitAgentTurn"]>[0] & { toolSurface?: "unified" | "legacy" };
+        return host.submitAgentTurn(turn, { turnToken: req.id, ...(toolSurface ? { toolSurface } : {}) });
+      }
+      case "submitPlanTurn": {
+        const { toolSurface, ...turn } = req.params as Parameters<StudioHost["submitPlanTurn"]>[0] & { toolSurface?: "unified" | "legacy" };
+        return host.submitPlanTurn(turn, { turnToken: req.id, ...(toolSurface ? { toolSurface } : {}) });
+      }
       case "enhancePrompt": {
         const controller = new AbortController();
         const enhanceParams = req.params as Parameters<StudioHost["enhancePrompt"]>[0];
@@ -711,6 +756,22 @@ export function attachStudioHost(
   port.on("message", (event) => {
     const msg = event.data as MainToWorkerMessage;
     if (!msg || typeof msg !== "object") return;
+
+    if (msg.type === "play_session_result") {
+      pendingPlaySessions.get(msg.runId)?.resolve(msg.result);
+      return;
+    }
+    if (msg.type === "play_session_error") {
+      const err = new Error(msg.message);
+      err.name = msg.name;
+      pendingPlaySessions.get(msg.runId)?.reject(err);
+      return;
+    }
+    if (msg.type === "play_session_closed") {
+      interactiveSessionIds.delete(msg.sessionId);
+      host.schedulePlaySessionTmpCleanup(msg.sessionId);
+      return;
+    }
 
     if (msg.type === "cancel_candidate_playtest") {
       candidatePlaytests.get(msg.playtestRunId)?.abort();

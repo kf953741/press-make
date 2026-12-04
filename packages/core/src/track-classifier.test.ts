@@ -14,11 +14,15 @@ import {
 } from "@pressmake/protocol";
 import { normalizeAndHashManifest, sha256Hex } from "@pressmake/protocol/node";
 import {
+  DEFAULT_MAX_CONSECUTIVE_FAST_TWEAKS,
+  DEFAULT_MAX_CUMULATIVE_FAST_FILES,
   LocalCasStore,
   LocalLedger,
   PromotionGateError,
   TurnOrchestrator,
+  buildSystemPrompt,
   classifyTurnTrack,
+  encodePngRgba,
   type PlaytestExecutor,
 } from "./index.js";
 
@@ -109,7 +113,7 @@ describe("classifyTurnTrack", () => {
         parentPassedFullGate: true,
         requestedTrack: "auto",
         prompt,
-        changedSourceFiles: ["src/config.json", "src/scene.ts"],
+        changedSourceFiles: ["src/config.json", "src/scene.css"],
       });
       expect(res.track, prompt).toBe("fast_tweak");
     }
@@ -163,7 +167,7 @@ describe("classifyTurnTrack", () => {
         hasPlayableParent: true,
         parentPassedFullGate: true,
         prompt: "Adjust sky color and lighting",
-        changedSourceFiles: ["src/a.ts", "src/b.ts", "src/c.ts", "src/d.ts"],
+        changedSourceFiles: ["src/a.css", "src/b.css", "src/c.css", "src/d.css"],
       }).track,
     ).toBe("full_gate");
 
@@ -173,7 +177,7 @@ describe("classifyTurnTrack", () => {
         hasPlayableParent: true,
         parentPassedFullGate: true,
         prompt: "Adjust sky color and lighting",
-        changedSourceFiles: ["src/a.ts", "src/b.ts", "src/c.ts"],
+        changedSourceFiles: ["src/a.css", "src/b.css", "src/c.css"],
       }).track,
     ).toBe("fast_tweak");
   });
@@ -185,6 +189,97 @@ describe("classifyTurnTrack", () => {
         parentPassedFullGate: true,
         requestedTrack: "auto",
         prompt: "Make the whole experience much more exciting",
+      }).track,
+    ).toBe("full_gate");
+  });
+
+  it("enforces hard eligibility and drift caps BEFORE honoring explicit requestedTrack=fast_tweak", () => {
+    expect(DEFAULT_MAX_CONSECUTIVE_FAST_TWEAKS).toBe(5);
+    expect(DEFAULT_MAX_CUMULATIVE_FAST_FILES).toBe(6);
+
+    expect(classifyTurnTrack({
+      ...verifiedParentBase,
+      requestedTrack: "fast_tweak",
+      prompt: "Rewrite the collision system",
+      changedSourceFiles: ["src/style.css"],
+    }).track).toBe("full_gate");
+
+    for (const requestedTrack of ["auto", "fast_tweak"] as const) {
+      expect(classifyTurnTrack({
+        ...verifiedParentBase,
+        requestedTrack,
+        prompt: "Increase movement speed slightly",
+        changedSourceFiles: ["src/main.ts"],
+      }).track).toBe("full_gate");
+    }
+
+    // changedProbes forces full_gate even when fast_tweak explicitly requested
+    expect(
+      classifyTurnTrack({
+        ...verifiedParentBase,
+        requestedTrack: "fast_tweak",
+        changedProbes: true,
+      }).track,
+    ).toBe("full_gate");
+
+    // >3 changed files forces full_gate even when fast_tweak explicitly requested
+    expect(
+      classifyTurnTrack({
+        ...verifiedParentBase,
+        requestedTrack: "fast_tweak",
+        changedSourceFiles: ["src/a.css", "src/b.css", "src/c.css", "src/d.css"],
+      }).track,
+    ).toBe("full_gate");
+
+    // consecutiveFastTweaks >= 5 forces full_gate even when fast_tweak explicitly requested
+    expect(
+      classifyTurnTrack({
+        ...verifiedParentBase,
+        requestedTrack: "fast_tweak",
+        consecutiveFastTweaks: 5,
+      }).track,
+    ).toBe("full_gate");
+    expect(
+      classifyTurnTrack({
+        ...verifiedParentBase,
+        requestedTrack: "fast_tweak",
+        consecutiveFastTweaks: 4,
+      }).track,
+    ).toBe("fast_tweak");
+
+    // cumulativeChangedFiles > 6 forces full_gate even when fast_tweak explicitly requested
+    expect(
+      classifyTurnTrack({
+        ...verifiedParentBase,
+        requestedTrack: "fast_tweak",
+        cumulativeChangedFiles: ["src/1.css", "src/2.css", "src/3.css", "src/4.css", "src/5.css", "src/6.css", "src/7.css"],
+      }).track,
+    ).toBe("full_gate");
+    expect(
+      classifyTurnTrack({
+        ...verifiedParentBase,
+        requestedTrack: "fast_tweak",
+        cumulativeChangedFiles: ["src/1.css", "src/2.css", "src/3.css", "src/4.css", "src/5.css", "src/6.css"],
+      }).track,
+    ).toBe("fast_tweak");
+
+    // Core gameplay logic rewrites escalate even when prompt also mentions "速度" / "speed"
+    expect(
+      classifyTurnTrack({
+        hasPlayableParent: true,
+        parentPassedFullGate: true,
+        requestedTrack: "auto",
+        prompt: "修改核心玩法逻辑和计分规则，顺便提高移动速度",
+        changedSourceFiles: ["src/main.ts"],
+      }).track,
+    ).toBe("full_gate");
+    expect(
+      classifyTurnTrack({
+        hasPlayableParent: true,
+        parentPassedFullGate: true,
+        requestedTrack: "auto",
+        prompt: "Change core gameplay rules and collision logic while adjusting speed",
+        changedSourceFiles: ["src/main.ts"],
       }).track,
     ).toBe("full_gate");
   });
@@ -221,7 +316,53 @@ describe("TurnOrchestrator & LocalLedger dual-track execution", () => {
     };
   }
 
-  function makeFullEvidence(artifactDigestHex: string, suiteVersion = "1.0.0"): PlaytestEvidence {
+  function makeFullEvidence(
+    artifactDigestHex: string,
+    suiteVersion = "1.0.0",
+    profile?: PlaytestProfile,
+  ): PlaytestEvidence {
+    const extraAssertions = [
+      ...(profile?.experienceProbe
+        ? [
+            {
+              id: "representative_action_replayed",
+              viewportId: "desktop" as const,
+              name: "Experience probe",
+              mandatory: true,
+              passed: true,
+              screenshotPath: "frames/desktop.png",
+            },
+            {
+              id: "representative_action_replayed",
+              viewportId: "mobile" as const,
+              name: "Experience probe",
+              mandatory: true,
+              passed: true,
+              screenshotPath: "frames/mobile.png",
+            },
+          ]
+        : []),
+      ...(profile?.regressionProbes?.length
+        ? [
+            {
+              id: "regression_probes_replayed",
+              viewportId: "desktop" as const,
+              name: "Regression probes",
+              mandatory: true,
+              passed: true,
+              screenshotPath: "frames/desktop.png",
+            },
+            {
+              id: "regression_probes_replayed",
+              viewportId: "mobile" as const,
+              name: "Regression probes",
+              mandatory: true,
+              passed: true,
+              screenshotPath: "frames/mobile.png",
+            },
+          ]
+        : []),
+    ];
     return {
       evidenceId: `ev-full-${Math.random().toString(36).slice(2)}`,
       artifactDigestHex,
@@ -264,12 +405,15 @@ describe("TurnOrchestrator & LocalLedger dual-track execution", () => {
         { id: "boot_no_errors", viewportId: "mobile", name: "Boot", mandatory: true, passed: true, screenshotPath: "frames/mobile.png" },
         { id: "real_input_moves_player", viewportId: "mobile", name: "Input", mandatory: true, passed: true },
         { id: "restart_resets_state_cleanly", viewportId: "mobile", name: "Restart", mandatory: true, passed: true },
+        ...extraAssertions,
       ],
       contactSheetPaths: ["frames/desktop.png", "frames/mobile.png"],
       consoleErrors: [],
       waivedConsoleErrors: [],
       pageErrors: [],
       durationMs: 4200,
+      ...(profile?.experienceProbe ? { experienceProbe: profile.experienceProbe } : {}),
+      ...(profile?.regressionProbes?.length ? { regressionProbes: [...profile.regressionProbes] } : {}),
       createdAt: new Date().toISOString(),
     };
   }
@@ -310,7 +454,7 @@ describe("TurnOrchestrator & LocalLedger dual-track execution", () => {
           screenshotPath: "frames/01-desktop-smoke.png",
         },
         {
-          id: "canvas_renders_non_blank",
+          id: "fast_smoke_render",
           viewportId: "desktop",
           name: "Canvas renders non-blank",
           mandatory: true,
@@ -335,6 +479,7 @@ describe("TurnOrchestrator & LocalLedger dual-track execution", () => {
     const workspaceDir = path.join(root, "workspace");
     await mkdir(path.join(workspaceDir, "src"), { recursive: true });
     await writeFile(path.join(workspaceDir, "src", "main.ts"), "export const color = 'blue';\n", "utf8");
+    await writeFile(path.join(workspaceDir, "src", "style.css"), ":root { --hue: 20deg; }\n", "utf8");
     await writeFile(
       path.join(workspaceDir, "src", "config.json"),
       JSON.stringify({ schemaVersion: 1, title: "Demo", parameters: [], values: {} }),
@@ -366,7 +511,8 @@ describe("TurnOrchestrator & LocalLedger dual-track execution", () => {
       },
       async build(stagingDir, outDir): Promise<BuiltArtifact> {
         const code = await readFile(path.join(stagingDir, "src", "main.ts"), "utf8");
-        const html = `<!doctype html><script>${code}</script>`;
+        const css = await readFile(path.join(stagingDir, "src", "style.css"), "utf8");
+        const html = `<!doctype html><style>${css}</style><script>${code}</script>`;
         await writeFile(path.join(outDir, "index.html"), html, "utf8");
         const bytes = Buffer.byteLength(html, "utf8");
         const hashed = normalizeAndHashManifest({
@@ -399,6 +545,7 @@ describe("TurnOrchestrator & LocalLedger dual-track execution", () => {
 
     let filesToTouch = opts?.filesPerEdit ?? 1;
     let editCounter = 0;
+    let customSessionEdit: ((workspaceDir: string, count: number) => Promise<void>) | undefined;
     let leafId: string | null = null;
     const makeSnap = (): SessionSnapshot => ({
       formatVersion: 1,
@@ -415,17 +562,21 @@ describe("TurnOrchestrator & LocalLedger dual-track execution", () => {
       adapterKind: "mock",
       async run(req) {
         editCounter += 1;
-        await writeFile(
-          path.join(req.workspaceDir, "src", "main.ts"),
-          `export const color = 'rev-${editCounter}';\n`,
-          "utf8",
-        );
-        for (let i = 1; i < filesToTouch; i++) {
+        if (customSessionEdit) {
+          await customSessionEdit(req.workspaceDir, editCounter);
+        } else {
           await writeFile(
-            path.join(req.workspaceDir, "src", `extra-${i}.ts`),
-            `export const extra${i} = ${editCounter};\n`,
+            path.join(req.workspaceDir, "src", "style.css"),
+            `:root { --hue: ${editCounter}deg; }\n`,
             "utf8",
           );
+          for (let i = 1; i < filesToTouch; i++) {
+            await writeFile(
+              path.join(req.workspaceDir, "src", `${extraFileNamePrefix}-${i}.css`),
+              `:root { --extra-${i}: ${editCounter}; }\n`,
+              "utf8",
+            );
+          }
         }
         leafId = `leaf-${editCounter}`;
         return {
@@ -453,6 +604,9 @@ describe("TurnOrchestrator & LocalLedger dual-track execution", () => {
     };
 
     const recordedPlaytestCalls: Array<{ fastSmoke: boolean | undefined; digest: string }> = [];
+    let failNextFullPlaytest = false;
+    let onPlaytestRun: ((params: Parameters<PlaytestExecutor["run"]>[0]) => Promise<void> | void) | undefined;
+    let extraFileNamePrefix = "extra";
     const playtest: PlaytestExecutor = {
       suiteVersion: "1.0.0",
       async run(params) {
@@ -460,9 +614,31 @@ describe("TurnOrchestrator & LocalLedger dual-track execution", () => {
           fastSmoke: params.fastSmoke,
           digest: params.artifact.artifactDigestHex,
         });
-        return params.fastSmoke
-          ? makeFastSmokeEvidence(params.artifact.artifactDigestHex, "1.0.0")
-          : makeFullEvidence(params.artifact.artifactDigestHex, "1.0.0");
+        await onPlaytestRun?.(params);
+        if (!params.fastSmoke && failNextFullPlaytest) {
+          failNextFullPlaytest = false;
+          const ev = makeFullEvidence(params.artifact.artifactDigestHex, "1.0.0");
+          return {
+            ...ev,
+            promotable: false,
+            verificationLevel: "failed",
+            assertions: ev.assertions.map((a, idx) =>
+              idx === 0 ? { ...a, passed: false, message: "Mobile input failed in full ship check" } : a,
+            ),
+          };
+        }
+        if (!params.fastSmoke) return makeFullEvidence(params.artifact.artifactDigestHex, "1.0.0", params.profile);
+        const smoke = makeFastSmokeEvidence(params.artifact.artifactDigestHex, "1.0.0");
+        const frame = path.join(params.evidenceOutputDir, smoke.contactSheetPaths[0]!);
+        await mkdir(path.dirname(frame), { recursive: true });
+        const image = encodePngRgba({ width: 1280, height: 720, rgba: Buffer.alloc(1280 * 720 * 4, 255) });
+        await writeFile(frame, image);
+        const relative = path.relative(store.storeRoot, frame).split(path.sep).join("/");
+        return {
+          ...smoke,
+          contactSheetPaths: [relative],
+          assertions: smoke.assertions.map((a) => ({ ...a, screenshotPath: relative, screenshotSha256Hex: sha256Hex(image) })),
+        };
       },
     };
 
@@ -476,13 +652,16 @@ describe("TurnOrchestrator & LocalLedger dual-track execution", () => {
       playtest,
     });
 
-    const baseCmd = (id: string) => ({
-      commandId: id,
-      projectId: project.projectId,
-      workerEpoch: 1,
-      createdAt: "2026-12-04T07:50:00.000Z",
-      expiresAt: "2026-12-04T08:50:00.000Z",
-    });
+    const baseCmd = (id: string) => {
+      const now = Date.now();
+      return {
+        commandId: id,
+        projectId: project.projectId,
+        workerEpoch: 1,
+        createdAt: new Date(now).toISOString(),
+        expiresAt: new Date(now + 3_600_000).toISOString(),
+      };
+    };
 
     return {
       orchestrator,
@@ -493,6 +672,18 @@ describe("TurnOrchestrator & LocalLedger dual-track execution", () => {
       recordedPlaytestCalls,
       setFilesToTouch: (n: number) => {
         filesToTouch = n;
+      },
+      setExtraFileNamePrefix: (prefix: string) => {
+        extraFileNamePrefix = prefix;
+      },
+      setFailNextFullPlaytest: (fail: boolean) => {
+        failNextFullPlaytest = fail;
+      },
+      setOnPlaytestRun: (fn: typeof onPlaytestRun) => {
+        onPlaytestRun = fn;
+      },
+      setCustomSessionEdit: (fn: typeof customSessionEdit) => {
+        customSessionEdit = fn;
       },
     };
   }
@@ -643,5 +834,331 @@ describe("TurnOrchestrator & LocalLedger dual-track execution", () => {
         summary: "Attempted v1 smoke bypass",
       }),
     ).toThrow(PromotionGateError);
+  });
+
+  it("enforces consecutive fast-tweak drift cap (5) and cumulative changed-files drift cap (6) end-to-end", async () => {
+    const h = await setupHarness();
+    const v1 = await h.orchestrator.execute({
+      ...h.baseCmd("cmd-drift-v1"),
+      kind: "create",
+      expectedRevision: 0,
+      expectedCasVersion: 0,
+      prompt: "Create initial boat game",
+    });
+    expect(v1.committed).toBe(true);
+    expect(h.ledger.getFastTrackDriftStatus(h.project.projectId, 1)).toMatchObject({
+      hasVerifiedAncestor: true,
+      lastFullRevision: 1,
+      consecutiveFastTweaks: 0,
+    });
+
+    // 5 consecutive fast tweaks (v2..v6) all succeed on fast_tweak
+    for (let i = 1; i <= 5; i++) {
+      const res = await h.orchestrator.execute({
+        ...h.baseCmd(`cmd-drift-fast-${i}`),
+        kind: "edit",
+        expectedRevision: i,
+        expectedCasVersion: i,
+        prompt: `Adjust sky color brightness step ${i}`,
+        verificationTrack: "fast_tweak",
+      });
+      expect(res.committed, `step ${i}`).toBe(true);
+      expect(res.verificationTrack, `step ${i}`).toBe("fast_tweak");
+      expect(h.ledger.getFastTrackDriftStatus(h.project.projectId, i + 1)).toMatchObject({
+        hasVerifiedAncestor: true,
+        lastFullRevision: 1,
+        consecutiveFastTweaks: i,
+      });
+    }
+
+    // 6th consecutive tweak (v7) MUST escalate to full_gate even with explicit verificationTrack="fast_tweak"!
+    const v7 = await h.orchestrator.execute({
+      ...h.baseCmd("cmd-drift-v7"),
+      kind: "edit",
+      expectedRevision: 6,
+      expectedCasVersion: 6,
+      prompt: "Adjust HUD text color",
+      verificationTrack: "fast_tweak",
+    });
+    expect(v7.committed).toBe(true);
+    expect(v7.verificationTrack).toBe("full_gate");
+    expect(v7.needsFullShipCheck).toBe(false);
+    expect(h.recordedPlaytestCalls.at(-1)?.fastSmoke).toBe(false);
+    expect(h.ledger.getFastTrackDriftStatus(h.project.projectId, 7)).toMatchObject({
+      hasVerifiedAncestor: true,
+      lastFullRevision: 7,
+      consecutiveFastTweaks: 0,
+    });
+
+    // Cumulative file drift > 6 across 3 turns (each <=3 files) escalates to full_gate on turn 3
+    h.setFilesToTouch(3);
+    h.setExtraFileNamePrefix("batchA");
+    const v8 = await h.orchestrator.execute({
+      ...h.baseCmd("cmd-cum-v8"),
+      kind: "edit",
+      expectedRevision: 7,
+      expectedCasVersion: 7,
+      prompt: "Tweak sky palette A",
+      verificationTrack: "fast_tweak",
+    });
+    expect(v8.verificationTrack).toBe("fast_tweak"); // 3 cumulative files
+
+    h.setExtraFileNamePrefix("batchB");
+    const v9 = await h.orchestrator.execute({
+      ...h.baseCmd("cmd-cum-v9"),
+      kind: "edit",
+      expectedRevision: 8,
+      expectedCasVersion: 8,
+      prompt: "Tweak sky palette B",
+      verificationTrack: "fast_tweak",
+    });
+    expect(v9.verificationTrack).toBe("fast_tweak"); // 5 cumulative files (main + batchA-1,2 + batchB-1,2)
+
+    h.setExtraFileNamePrefix("batchC");
+    const v10 = await h.orchestrator.execute({
+      ...h.baseCmd("cmd-cum-v10"),
+      kind: "edit",
+      expectedRevision: 9,
+      expectedCasVersion: 9,
+      prompt: "Tweak sky palette C",
+      verificationTrack: "fast_tweak",
+    });
+    expect(v10.verificationTrack).toBe("full_gate"); // 7 cumulative files > 6!
+    expect(h.recordedPlaytestCalls.at(-1)?.fastSmoke).toBe(false);
+  });
+
+  it("durably persists failed full ship checks, enforces publish guard, verifies sealed artifact before skip, and respects AbortSignal", async () => {
+    const h = await setupHarness();
+    const v1 = await h.orchestrator.execute({
+      ...h.baseCmd("cmd-ship-v1"),
+      kind: "create",
+      expectedRevision: 0,
+      expectedCasVersion: 0,
+      prompt: "Create boat game",
+    });
+    expect(v1.committed).toBe(true);
+
+    // v2 fast tweak (boot_smoke_only)
+    const v2 = await h.orchestrator.execute({
+      ...h.baseCmd("cmd-ship-v2"),
+      kind: "edit",
+      expectedRevision: 1,
+      expectedCasVersion: 1,
+      prompt: "Warm up sky lighting",
+    });
+    expect(v2.committed).toBe(true);
+    expect(v2.verificationTrack).toBe("fast_tweak");
+
+    // Official publish refuses boot_smoke_only without explicit preview flag
+    expect(() => h.ledger.publishVerifiedRevision(h.project.projectId, 2)).toThrow(PromotionGateError);
+
+    // AbortSignal triggered after playtest.run must prevent SQLite mutation
+    const abortCtrl = new AbortController();
+    h.setOnPlaytestRun(() => {
+      abortCtrl.abort();
+    });
+    await expect(
+      h.orchestrator.runFullShipVerification({ signal: abortCtrl.signal }),
+    ).rejects.toThrow(/cancelled/i);
+    h.setOnPlaytestRun(undefined);
+    const revAfterAbort = h.ledger.getRevision(h.project.projectId, 2)!;
+    expect(revAfterAbort.evidenceId).toBe(v2.revision!.evidenceId);
+    expect(revAfterAbort.needsFullShipCheck).toBe(true);
+
+    // Failed full ship verification durably updates revision to failed evidence
+    h.setFailNextFullPlaytest(true);
+    const failedShip = await h.orchestrator.runFullShipVerification();
+    expect(failedShip.promotable).toBe(false);
+    expect(failedShip.evidence.verificationLevel).toBe("failed");
+    expect(failedShip.revision.verificationTrack).toBe("full_gate");
+    expect(failedShip.revision.needsFullShipCheck).toBe(true);
+    const persistedAfterFail = h.ledger.getRevision(h.project.projectId, 2)!;
+    expect(persistedAfterFail.evidenceId).toBe(failedShip.evidence.evidenceId);
+    expect(h.ledger.getEvidence(persistedAfterFail.evidenceId)?.verificationLevel).toBe("failed");
+    expect(h.ledger.getEvidence(persistedAfterFail.evidenceId)?.promotable).toBe(false);
+
+    // Failed ship check blocks even allowPreviewPublish=true and blocks fast_tweak on top of v2!
+    expect(() =>
+      h.ledger.publishVerifiedRevision(h.project.projectId, 2, { allowPreviewPublish: true }),
+    ).toThrow(PromotionGateError);
+    expect(h.ledger.getFastTrackDriftStatus(h.project.projectId, 2).hasVerifiedAncestor).toBe(false);
+
+    // Re-running full ship check when passing upgrades v2 cleanly and unlocks official publish
+    const passedShip = await h.orchestrator.runFullShipVerification();
+    expect(passedShip.promotable).toBe(true);
+    expect(passedShip.revision.needsFullShipCheck).toBe(false);
+    expect(h.ledger.publishVerifiedRevision(h.project.projectId, 2).publishedRev).toBe(2);
+
+    // Corrupting the cached artifact AND backing blobs causes skipIfAlreadyVerified to fail closed
+    const v2Digest = passedShip.revision.artifactDigestHex;
+    const artifactDir = path.join(h.store.artifactsDir, v2Digest);
+    await writeFile(path.join(artifactDir, "files", "index.html"), "CORRUPTED", "utf8");
+    await rm(path.join(h.store.storeRoot, "blobs"), { recursive: true, force: true });
+    await expect(
+      h.orchestrator.runFullShipVerification({ skipIfAlreadyVerified: true }),
+    ).rejects.toThrow();
+  });
+
+  it("aligns buildSystemPrompt tool references when toolSurface=unified while preserving legacy default", () => {
+    const threeBlank: ProjectMeta = {
+      projectId: "proj-unified",
+      name: "Unified 3D",
+      engineId: "three-3d",
+      skeletonId: "blank",
+      archetypeId: "custom-3d-runtime",
+      servingProfile: "standard-static",
+      createdAt: "2026-12-04T08:00:00.000Z",
+    };
+    const unified3d = buildSystemPrompt(threeBlank, "## Constraints", [], { toolSurface: "unified" });
+    expect(unified3d).toContain('pressmake_verify (action: "playtest_candidate")');
+    expect(unified3d).toContain('pressmake_asset (action: "generate_3d_model")');
+    expect(unified3d).toContain('pressmake_asset (action: "process_3d_actor")');
+    expect(unified3d).toContain('pressmake_asset (action: "materialize_art_kit")');
+    expect(unified3d).not.toContain("pressmake_playtest_candidate");
+    expect(unified3d).not.toContain("pressmake_generate_3d_model");
+    expect(unified3d).not.toContain("pressmake_process_3d_actor");
+    expect(unified3d).not.toContain("pressmake_materialize_art_kit");
+
+    const phaser2d: ProjectMeta = {
+      ...threeBlank,
+      engineId: "phaser-2d",
+      archetypeId: "custom-2d-runtime",
+    };
+    const unified2d = buildSystemPrompt(phaser2d, "## Constraints", [], { toolSurface: "unified" });
+    expect(unified2d).toContain('pressmake_asset (action: "process_image")');
+    expect(unified2d).toContain('pressmake_audio (action: "sfx")');
+    expect(unified2d).not.toContain("pressmake_image_process");
+    expect(unified2d).not.toContain("pressmake_generate_sfx");
+  });
+
+  it("forces full_gate when design-constraints probes change and blocks DB commitVerifiedRevision beyond drift limits", async () => {
+    const h = await setupHarness();
+    const baseDesign = {
+      schemaVersion: 1,
+      gameTitle: "Dual Track Demo",
+      engineId: "phaser-2d",
+      coreFantasy: "Sail fast",
+      coreLoop: "Steer through rings",
+      keyChoices: ["Boost vs turn"],
+      lockedRules: [],
+      visualDirection: {
+        palette: ["#0ea5e9", "#f4a261"],
+        camera: "Top-down",
+        readabilityHierarchy: ["Boat", "Rings"],
+        uiSafeZones: "Top bar",
+      },
+      audioDirection: { mood: "Sunny" },
+      experienceProbe: {
+        action: "Press Space to boost",
+        expected: "Boat speeds up",
+        desktop: [{ type: "key", code: "Space", holdMs: 100 }],
+        mobile: [{ type: "tap", at: { x: 0.5, y: 0.5 } }],
+      },
+    };
+    const wsDir = path.join(tempDirs.at(-1)!, "workspace");
+    await writeFile(path.join(wsDir, "design-constraints.json"), JSON.stringify(baseDesign, null, 2), "utf8");
+
+    const v1 = await h.orchestrator.execute({
+      ...h.baseCmd("cmd-probe-v1"),
+      kind: "create",
+      expectedRevision: 0,
+      expectedCasVersion: 0,
+      prompt: "Create boat game",
+    });
+    expect(v1.committed).toBe(true);
+
+    // Mutate experienceProbe while requesting fast_tweak -> MUST force full_gate!
+    h.setCustomSessionEdit(async (workDir, count) => {
+      await writeFile(path.join(workDir, "src", "main.ts"), `export const color = 'probe-${count}';\n`, "utf8");
+      await writeFile(
+        path.join(workDir, "design-constraints.json"),
+        JSON.stringify(
+          {
+            ...baseDesign,
+            experienceProbe: {
+              ...baseDesign.experienceProbe,
+              action: "Hold ArrowRight to steer hard",
+            },
+          },
+          null,
+          2,
+        ),
+        "utf8",
+      );
+    });
+    const v2 = await h.orchestrator.execute({
+      ...h.baseCmd("cmd-probe-v2"),
+      kind: "edit",
+      expectedRevision: 1,
+      expectedCasVersion: 1,
+      prompt: "Adjust sky color",
+      verificationTrack: "fast_tweak",
+    });
+    expect(v2.committed).toBe(true);
+    expect(v2.verificationTrack).toBe("full_gate");
+    expect(h.recordedPlaytestCalls.at(-1)?.fastSmoke).toBe(false);
+
+    // Reach five cumulative files, then add two more in a direct DB commit without a caller count.
+    h.setCustomSessionEdit(undefined);
+    h.setFilesToTouch(3);
+    for (let revision = 2; revision <= 3; revision++) {
+      h.setExtraFileNamePrefix(`drift-${revision}`);
+      const fast = await h.orchestrator.execute({
+        ...h.baseCmd(`cmd-probe-drift-${revision}`),
+        kind: "edit",
+        expectedRevision: revision,
+        expectedCasVersion: revision,
+        prompt: "Adjust sky color",
+        verificationTrack: "fast_tweak",
+      });
+      expect(fast.verificationTrack).toBe("fast_tweak");
+    }
+    await writeFile(path.join(wsDir, "src", "last-a.css"), ":root {}\n");
+    await writeFile(path.join(wsDir, "src", "last-b.css"), ":root {}\n");
+    const cmdBypass = {
+      ...h.baseCmd("cmd-cum-bypass"),
+      kind: "edit" as const,
+      expectedRevision: 4,
+      expectedCasVersion: 4,
+      prompt: "Tweak color",
+    };
+    h.ledger.beginAttempt(cmdBypass, "att-cum-bypass");
+    const snap = await h.store.snapshotSource(wsDir);
+    const digest = "e".repeat(64);
+    h.ledger.recordAttemptBuildCandidate({
+      projectId: h.project.projectId,
+      attemptId: "att-cum-bypass",
+      expectedWorkerEpoch: 1,
+      sourceRev: snap.sourceRev,
+      artifactDigestHex: digest,
+      seed: 42,
+      startSceneId: "cove-main",
+    });
+    expect(() =>
+      h.ledger.commitVerifiedRevision({
+        projectId: h.project.projectId,
+        attemptId: "att-cum-bypass",
+        commandId: cmdBypass.commandId,
+        expectedRevision: 4,
+        expectedCasVersion: 4,
+        expectedWorkerEpoch: 1,
+        sourceRev: snap.sourceRev,
+        artifactDigestHex: digest,
+        artifactDigestLabel: hexToBase32Digest(digest),
+        evidence: makeFastSmokeEvidence(digest, "1.0.0"),
+        allowFastTrackSmoke: true,
+        sessionSnapshot: {
+          formatVersion: 1,
+          adapterKind: "mock",
+          provider: "test",
+          modelId: "test",
+          headerJson: "{}",
+          entriesJson: "[]",
+          activeLeafId: null,
+          savedAt: new Date().toISOString(),
+        },
+        summary: "Bypass attempt over cumulative file drift cap",
+      }),
+    ).toThrow(/changed source file budget/);
   });
 });

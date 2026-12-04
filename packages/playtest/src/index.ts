@@ -5,3 +5,4 @@ export * from "./runner.js";
 export * from "./simulate.js";
 export * from "./quality-gate.js";
 export * from "./play-session.js";
+export * from "./play-session-playwright.js";

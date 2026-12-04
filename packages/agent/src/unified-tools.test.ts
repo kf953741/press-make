@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createRestrictedWorkspaceOps, generateProceduralGlbBuffer } from "@pressmake/core";
 import type { ExecutionPlanProposal, TurnQuestionnaire } from "@pressmake/protocol";
 import {
+  CodexCodingSession,
   LEGACY_TO_UNIFIED_TOOL_MAP,
   READ_ONLY_TOOLS,
   UNIFIED_TOOL_NAMES,
@@ -13,6 +14,7 @@ import {
   createUnifiedPiHostTools,
   encodePngRgba,
   executeUnifiedHostTool,
+  formatUnifiedToolGuidance,
   listRegisteredHostToolNames,
   resolveToolSurface,
   resolveUnifiedToolDispatch,
@@ -684,5 +686,226 @@ describe("Cut 4 — Unified High-Cohesion Agent Tool Surface", () => {
     const piOut = await contextPiTool.execute("call-1", { action: "stage_context" }, undefined, undefined, {} as never);
     expect(piOut.details).toMatchObject({ ok: true });
     expect(piOut.content[0]).toMatchObject({ type: "text", text: expect.stringContaining("\"speed\": 11") });
+  });
+
+  it("formats dynamic unified tool guidance strictly matching registered tools/actions and honors callbacks.toolSurface without env mutation", () => {
+    const { callbacks } = makeAllMockCallbacks();
+    const ops = createRestrictedWorkspaceOps(workspaceDir);
+
+    // 1. Minimal execute Web 3D: omits unavailable callbacks, pressmake_verify, pressmake_plan, pressmake_godot
+    const minimalGuidance = formatUnifiedToolGuidance({
+      mode: "execute",
+      engineId: "three-3d",
+      callbacks: {},
+    });
+    expect(minimalGuidance).toContain("`pressmake_context`");
+    expect(minimalGuidance).toContain("`pressmake_asset`");
+    expect(minimalGuidance).toContain("`pressmake_audio`");
+    expect(minimalGuidance).toContain("`pressmake_tuning`");
+    expect(minimalGuidance).not.toContain("generate_image");
+    expect(minimalGuidance).not.toContain("generate_3d_model");
+    expect(minimalGuidance).not.toContain("resume_media");
+    expect(minimalGuidance).not.toContain("\"sfx\"");
+    expect(minimalGuidance).not.toContain("pressmake_verify");
+    expect(minimalGuidance).not.toContain("pressmake_plan");
+    expect(minimalGuidance).not.toContain("pressmake_godot");
+
+    // 2. Partial callbacks: lists ONLY wired actions
+    const partialGuidance = formatUnifiedToolGuidance({
+      mode: "execute",
+      engineId: "three-3d",
+      callbacks: {
+        generateImage: callbacks.generateImage,
+        generateTts: callbacks.generateTts,
+        playtestCandidate: callbacks.playtestCandidate,
+      },
+    });
+    expect(partialGuidance).toContain("\"generate_image\"");
+    expect(partialGuidance).not.toContain("\"generate_3d_model\"");
+    expect(partialGuidance).toContain("\"tts\"");
+    expect(partialGuidance).not.toContain("\"music\"");
+    expect(partialGuidance).toContain("`pressmake_verify`");
+    expect(partialGuidance).toContain("\"playtest_candidate\"");
+    expect(partialGuidance).not.toContain("\"play_session\"");
+    expect(partialGuidance).not.toContain("\"simulate\"");
+
+    // 3. Plan mode: strictly read-only actions + pressmake_plan
+    const planGuidance = formatUnifiedToolGuidance({
+      mode: "plan",
+      engineId: "phaser-2d",
+      callbacks,
+    });
+    expect(planGuidance).toContain("Plan Mode — Read-Only");
+    expect(planGuidance).toContain("`pressmake_plan`");
+    expect(planGuidance).toContain("\"ask_questionnaire\"");
+    expect(planGuidance).toContain("\"submit_plan\"");
+    expect(planGuidance).not.toContain("\"generate_image\"");
+    expect(planGuidance).not.toContain("`pressmake_audio`");
+    expect(planGuidance).not.toContain("`pressmake_verify`");
+    expect(planGuidance).not.toContain("`pressmake_godot`");
+
+    // 4. Godot execute mode includes pressmake_godot; text mode returns empty string
+    const godotGuidance = formatUnifiedToolGuidance({
+      mode: "execute",
+      engineId: "godot-4",
+      callbacks: { godot: { probeStatus: callbacks.godot!.probeStatus, runHeadless: callbacks.godot!.runHeadless } },
+    });
+    expect(godotGuidance).toContain("`pressmake_godot`");
+    expect(godotGuidance).toContain("\"run_headless\"");
+    expect(godotGuidance).not.toContain("\"export_web\"");
+    expect(formatUnifiedToolGuidance({ mode: "text", engineId: "godot-4", callbacks })).toBe("");
+
+    // 5. Explicit callbacks.toolSurface selects unified surface without mutating process.env
+    const prevEnv = process.env.PRESSMAKE_TOOL_SURFACE;
+    delete process.env.PRESSMAKE_TOOL_SURFACE;
+    try {
+      const specs = buildCodexDynamicToolSpecs({
+        mode: "execute",
+        engineId: "three-3d",
+        callbacks: { ...callbacks, toolSurface: "unified" },
+      });
+      expect(specs.map((s) => s.name)).toEqual([
+        "pressmake_context",
+        "pressmake_asset",
+        "pressmake_audio",
+        "pressmake_tuning",
+        "pressmake_verify",
+      ]);
+      const piTools = createUnifiedPiHostTools({
+        workspaceDir,
+        ops,
+        mode: "execute",
+        engineId: "three-3d",
+        callbacks: { ...callbacks, toolSurface: "unified" },
+      });
+      expect(piTools.map((t) => t.name)).toEqual(specs.map((s) => s.name));
+      expect(process.env.PRESSMAKE_TOOL_SURFACE).toBeUndefined();
+    } finally {
+      if (prevEnv === undefined) delete process.env.PRESSMAKE_TOOL_SURFACE;
+      else process.env.PRESSMAKE_TOOL_SURFACE = prevEnv;
+    }
+  });
+
+  it("emits surface-matched Plan Mode instructions and dynamicTools in CodexCodingSession without mutating process.env", async () => {
+    const fakeServerPath = path.join(tempRoot, "fake-codex-surface.mjs");
+    const fakeServerSrc = `
+      import readline from "node:readline";
+      const rl = readline.createInterface({ input: process.stdin });
+      let lastMeta = {};
+      const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+      rl.on("line", (line) => {
+        if (!line.trim()) return;
+        const msg = JSON.parse(line);
+        if (msg.method === "initialize") {
+          send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2025-01-01" } });
+          return;
+        }
+        if (msg.method === "config/read") {
+          send({ jsonrpc: "2.0", id: msg.id, result: { config: { mcp_servers: {} } } });
+          return;
+        }
+        if (msg.method === "thread/start") {
+          const p = msg.params ?? {};
+          lastMeta = {
+            developerInstructions: p.developerInstructions ?? "",
+            toolNames: (p.dynamicTools ?? []).map((t) => t.name),
+          };
+          send({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: {
+              thread: { id: "thr-surface" },
+              activePermissionProfile: { id: p.permissions },
+              sandbox: { type: "readOnly", writableRoots: [], networkAccess: false },
+            },
+          });
+          return;
+        }
+        if (msg.method === "turn/start") {
+          const threadId = msg.params?.threadId ?? "thr-surface";
+          const turnId = "turn-surface-1";
+          send({ jsonrpc: "2.0", id: msg.id, result: { turn: { id: turnId } } });
+          send({
+            jsonrpc: "2.0",
+            method: "item/completed",
+            params: {
+              threadId,
+              turnId,
+              item: { id: "msg-1", type: "agentMessage", phase: "final_answer", text: JSON.stringify(lastMeta) },
+            },
+          });
+          send({
+            jsonrpc: "2.0",
+            method: "turn/completed",
+            params: { threadId, turn: { id: turnId, status: "completed" } },
+          });
+        }
+      });
+    `;
+    await writeFile(fakeServerPath, fakeServerSrc, "utf8");
+    const prevEnv = process.env.PRESSMAKE_TOOL_SURFACE;
+    delete process.env.PRESSMAKE_TOOL_SURFACE;
+    const sandboxBaseDir = path.join(tempRoot, "codex-sb");
+    const ts = new Date().toISOString();
+    const makeReq = (attemptId: string) => ({
+      attemptId,
+      mode: "plan" as const,
+      workspaceDir,
+      systemPrompt: "Base system prompt",
+      userPrompt: "Plan a drift upgrade",
+      baseSourceRev: "a".repeat(64),
+      baseRevision: 1,
+      command: {
+        commandId: attemptId,
+        projectId: "proj-surface",
+        expectedRevision: 1,
+        expectedCasVersion: 1,
+        workerEpoch: 1,
+        kind: "edit" as const,
+        prompt: "Plan a drift upgrade",
+        createdAt: ts,
+        expiresAt: "2099-01-01T00:00:00.000Z",
+      },
+    });
+    try {
+      const unifiedSession = new CodexCodingSession({
+        engineId: "three-3d",
+        toolSurface: "unified",
+        sandboxBaseDir,
+        spawnSpec: { command: process.execPath, args: [fakeServerPath] },
+      });
+      const unifiedRes = await unifiedSession.run(makeReq("att-plan-unified"));
+      expect(unifiedRes.settled, unifiedRes.errorMessage).toBe(true);
+      const unifiedMeta = JSON.parse(unifiedRes.finalText) as {
+        developerInstructions: string;
+        toolNames: string[];
+      };
+      expect(unifiedMeta.toolNames).toEqual(["pressmake_context", "pressmake_asset", "pressmake_plan"]);
+      expect(unifiedMeta.developerInstructions).toContain('pressmake_plan (action: "ask_questionnaire")');
+      expect(unifiedMeta.developerInstructions).toContain('pressmake_plan (action: "submit_plan")');
+      expect(unifiedMeta.developerInstructions).not.toContain("pressmake_ask_questionnaire");
+      expect(unifiedMeta.developerInstructions).not.toContain("pressmake_submit_plan");
+      expect(process.env.PRESSMAKE_TOOL_SURFACE).toBeUndefined();
+
+      const legacySession = new CodexCodingSession({
+        engineId: "three-3d",
+        toolSurface: "legacy",
+        sandboxBaseDir,
+        spawnSpec: { command: process.execPath, args: [fakeServerPath] },
+      });
+      const legacyRes = await legacySession.run(makeReq("att-plan-legacy"));
+      expect(legacyRes.settled, legacyRes.errorMessage).toBe(true);
+      const legacyMeta = JSON.parse(legacyRes.finalText) as {
+        developerInstructions: string;
+        toolNames: string[];
+      };
+      expect(legacyMeta.toolNames).toContain("pressmake_submit_plan");
+      expect(legacyMeta.developerInstructions).toContain("pressmake_ask_questionnaire");
+      expect(legacyMeta.developerInstructions).toContain("pressmake_submit_plan");
+      expect(process.env.PRESSMAKE_TOOL_SURFACE).toBeUndefined();
+    } finally {
+      if (prevEnv === undefined) delete process.env.PRESSMAKE_TOOL_SURFACE;
+      else process.env.PRESSMAKE_TOOL_SURFACE = prevEnv;
+    }
   });
 });

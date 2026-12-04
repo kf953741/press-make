@@ -89,6 +89,12 @@ import {
   type StudioPlaySessionActionResult,
 } from "./types.js";
 
+export function resolveHostToolSurface(explicit?: "unified" | "legacy"): "unified" | "legacy" {
+  if (explicit === "unified" || explicit === "legacy") return explicit;
+  const envVal = process.env.PRESSMAKE_TOOL_SURFACE?.trim().toLowerCase();
+  return envVal === "legacy" ? "legacy" : "unified";
+}
+
 export function stripOuterMarkdownFence(raw: string): string {
   const trimmed = raw.trim();
   const match = /^```[a-zA-Z0-9_+-]*[ \t]*\r?\n([\s\S]*?)\r?\n```$/.exec(trimmed);
@@ -1319,8 +1325,9 @@ export async function enhancePromptOp(
 export async function submitPlanTurnOp(
   host: StudioHostOpsContext,
   rawReq: SubmitPlanTurnRequest,
-  turnOpts?: { turnToken?: string },
+  turnOpts?: { turnToken?: string; toolSurface?: "unified" | "legacy" },
 ): Promise<StudioPlanTurnResult> {
+  const toolSurface = resolveHostToolSurface(turnOpts?.toolSurface);
   const req = SubmitPlanTurnRequestSchema.parse(rawReq);
   const ctx = host.requireProject();
   host.assertNotClosing(ctx);
@@ -1358,6 +1365,7 @@ export async function submitPlanTurnOp(
       const session = await host.codingSessionFactory!({
         project: ctx.project,
         workspaceDir: ctx.canonicalWorkspaceDir,
+        toolSurface,
         ...(turnToken ? { turnToken } : {}),
         ...(existingSnap ? { initialSnapshot: existingSnap } : {}),
       });
@@ -1382,9 +1390,13 @@ export async function submitPlanTurnOp(
           privateTmpDir: staging.privateTmpDir,
           systemPrompt: [
             `You are planning edits for Press Make project "${ctx.project.name}" (${ctx.project.engineId}).`,
-            "You are in STRICT READ-ONLY PLAN MODE. Inspect files, optionally ask 1-3 crisp multiple-choice questions via pressmake_ask_questionnaire, and submit a concrete plan via pressmake_submit_plan.",
+            toolSurface === "unified"
+              ? "You are in STRICT READ-ONLY PLAN MODE. Inspect files, optionally ask 1-3 crisp multiple-choice questions via pressmake_plan (action: \"ask_questionnaire\"), and submit a concrete plan via pressmake_plan (action: \"submit_plan\")."
+              : "You are in STRICT READ-ONLY PLAN MODE. Inspect files, optionally ask 1-3 crisp multiple-choice questions via pressmake_ask_questionnaire, and submit a concrete plan via pressmake_submit_plan.",
             [
-              "Whenever planning a new game or any major visual/gameplay feature, populate `directorSpec` thoroughly inside `pressmake_submit_plan` (with NO artificial low word/character limit):",
+              toolSurface === "unified"
+                ? "Whenever planning a new game or any major visual/gameplay feature, populate `directorSpec` thoroughly inside `pressmake_plan` (`action: \"submit_plan\"`) (with NO artificial low word/character limit):"
+                : "Whenever planning a new game or any major visual/gameplay feature, populate `directorSpec` thoroughly inside `pressmake_submit_plan` (with NO artificial low word/character limit):",
               "- `openingShot`: Exact first-2-seconds camera framing, foreground hero, moving mid-ground landmark, far horizon silhouette, live attract-mode menu composition, and 9:16 mobile portrait legibility.",
               "- `paletteAndLighting`: Concrete sky/key-light/shadow color triad, surface palette, dynamic lighting, and shading/post-pass recipe.",
               "- `landmarksAndLife`: 3-6 unmistakable landmarks and continuous living ambient motion (trains, crowds, flags, birds, windmills, waterfalls, beacons).",
@@ -1563,8 +1575,9 @@ export async function bindInitialBlankProjectPolicyForTurnOp(
 export async function submitAgentTurnOp(
   host: StudioHostOpsContext,
   rawReq: SubmitAgentTurnRequest,
-  turnOpts?: { turnToken?: string },
+  turnOpts?: { turnToken?: string; toolSurface?: "unified" | "legacy" },
 ): Promise<TurnExecutionResult> {
+  const toolSurface = resolveHostToolSurface(turnOpts?.toolSurface);
   const req = SubmitAgentTurnRequestSchema.parse(rawReq);
   if (req.approvedPlanId && !host.getActiveProject()) throw new PlanStaleError();
   const ctx = host.requireProject();
@@ -1665,6 +1678,7 @@ export async function submitAgentTurnOp(
       const session = await host.codingSessionFactory!({
         project: ctx.project,
         workspaceDir: ctx.canonicalWorkspaceDir,
+        toolSurface,
         ...(turnToken ? { turnToken } : {}),
         ...(existingSnap ? { initialSnapshot: existingSnap } : {}),
         ...(host.simulateGame ? {
@@ -1762,8 +1776,10 @@ export async function submitAgentTurnOp(
         abortController,
         sessionOverride: session,
         recordVisibleChat: true,
+        ...(req.originalPrompt ? { visibleUserPrompt: req.originalPrompt } : {}),
         ...(req.effortMode ? { effortMode: req.effortMode } : {}),
         ...(req.verificationTrack ? { verificationTrack: req.verificationTrack } : {}),
+        toolSurface,
         tryReuseVerifiedEvidence: async (reuseReq) => {
           const cached = inTurnVerifiedPlaytest;
           if (!cached) return null;
@@ -1882,8 +1898,20 @@ export async function runFullShipVerificationOp(
     );
   }
   const effectiveTurnToken = req.turnToken ?? turnOpts?.turnToken;
-  return host.trackMaintenanceOp(ctx, async (ac) => {
+  // Register under turnToken-scoped project write tracking so cancelActiveTurn(turnToken),
+  // pruneProjectCache (GC), closeProject(), and concurrent turns strictly coordinate!
+  return host.trackProjectWrite<RunFullShipVerificationRpcResult>(ctx, effectiveTurnToken, async (ac) => {
     host.assertNotClosing(ctx);
+    ac.signal.throwIfAborted();
+    const currentTurn = host.getActiveTurnCtx();
+    if (currentTurn) {
+      throw new Error(`Another turn (${currentTurn.state.attemptId}) is already in progress`);
+    }
+    if (host.refreshBusyFlag(ctx)) {
+      throw new Error(
+        `Project "${ctx.project.projectId}" is currently locked by another running Press Make process`,
+      );
+    }
     const orch = new TurnOrchestrator({
       project: ctx.project,
       workspaceDir: ctx.canonicalWorkspaceDir,
@@ -1894,25 +1922,19 @@ export async function runFullShipVerificationOp(
       ...(host.externalStagingBaseDir ? { externalStagingBaseDir: host.externalStagingBaseDir } : {}),
       playtest: {
         suiteVersion: host.playtest.suiteVersion,
-        run: (p) =>
-          host.playtest.run({
-            ...p,
-            ...(effectiveTurnToken ? { turnToken: effectiveTurnToken } : {}),
-          }),
+        run: (p) => host.playtest.run({ ...p, ...(effectiveTurnToken ? { turnToken: effectiveTurnToken } : {}) }),
       },
     });
     const res = await orch.runFullShipVerification({
       ...(req.revision !== undefined ? { revision: req.revision } : {}),
-      ...(req.skipIfAlreadyVerified !== undefined
-        ? { skipIfAlreadyVerified: req.skipIfAlreadyVerified }
-        : {}),
+      ...(req.skipIfAlreadyVerified !== undefined ? { skipIfAlreadyVerified: req.skipIfAlreadyVerified } : {}),
       signal: ac.signal,
-      onEvent: (ev) => {
-        host.emit(ev, ev.attemptId, effectiveTurnToken);
-      },
+      onEvent: (ev) => host.emit(ev, ev.attemptId, effectiveTurnToken),
     });
+    ac.signal.throwIfAborted();
+    host.assertNotClosing(ctx);
     const snapshot = await host.getProjectState().catch(() => undefined);
-    if (res.promotable && !res.alreadyFullVerified && snapshot) {
+    if (!res.alreadyFullVerified && snapshot) {
       host.emit({
         type: "project_state_changed",
         bootstrapState: snapshot.bootstrapState,
@@ -1929,8 +1951,8 @@ export async function runFullShipVerificationOp(
       verificationTrack:
         res.revision.verificationTrack ??
         res.evidence.verificationTrack ??
-        (res.promotable ? "full_gate" : "fast_tweak"),
-      needsFullShipCheck: res.revision.needsFullShipCheck ?? !res.promotable,
+        "full_gate",
+      needsFullShipCheck: !res.promotable ? true : (res.revision.needsFullShipCheck ?? false),
       ...(res.alreadyFullVerified !== undefined
         ? { alreadyFullVerified: res.alreadyFullVerified }
         : {}),

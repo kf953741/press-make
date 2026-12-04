@@ -7,12 +7,15 @@ import {
   StableObjectRefSchema,
   type ExperienceProbe,
 } from "./creative.js";
-import type { PlaytestProfile } from "./engine.js";
+import { findStudioTemplate } from "./catalog.js";
+import type { PlaytestProfile, ViewportPreset } from "./engine.js";
 
 declare module "./engine.js" {
   interface PlaytestProfile {
     /** Optional locked regression probes from design-constraints.json replayed on every required viewport. */
     regressionProbes?: readonly ExperienceProbe[];
+    /** Optional explicit viewport to verify during fast_tweak smoke runs (defaults to mobile for 9:16 templates, else viewports[0]). */
+    smokeViewportId?: ViewportId;
   }
 }
 import {
@@ -354,6 +357,7 @@ export const AssertionResultSchema = z.object({
   passed: z.boolean(),
   message: z.string().optional(),
   screenshotPath: z.string().optional(),
+  screenshotSha256Hex: z.string().refine(isValidSha256Hex, "Invalid SHA-256 hex").optional(),
   tick: SafeNonNegativeIntSchema.optional(),
 });
 export type AssertionResult = z.infer<typeof AssertionResultSchema>;
@@ -465,6 +469,27 @@ export type PlaytestEvidence = z.infer<typeof PlaytestEvidenceSchema>;
 export interface PromotionGateDecision {
   promotable: boolean;
   reasons: string[];
+}
+
+/**
+ * Resolves the authoritative viewport used for fast-track (`fast_tweak`) smoke verification:
+ * 1. Explicit `profile.smokeViewportId` if present in `profile.viewports`
+ * 2. The `"mobile"` viewport when `findStudioTemplate(profile.skeletonId)?.aspect === "9:16"`
+ * 3. Fallback to `profile.viewports[0]`
+ */
+export function resolveFastSmokeViewport(profile: PlaytestProfile): ViewportPreset {
+  if (!profile.viewports.length) {
+    throw new Error("PlaytestProfile has no viewports configured");
+  }
+  if (profile.smokeViewportId) {
+    const explicit = profile.viewports.find((vp) => vp.id === profile.smokeViewportId);
+    if (explicit) return explicit;
+  }
+  if (findStudioTemplate(profile.skeletonId)?.aspect === "9:16") {
+    const mobile = profile.viewports.find((vp) => vp.id === "mobile");
+    if (mobile) return mobile;
+  }
+  return profile.viewports[0]!;
 }
 
 /**
@@ -586,56 +611,70 @@ export function evaluatePromotionGate(
   // Older evidence remains readable. New promotions require a listed frame associated
   // with each required viewport and cannot use the same frame to cover two viewports.
   const listedFrames = new Set(ev.contactSheetPaths.filter((frame) => /\.png$/i.test(frame.trim())));
+  const frameOwners = new Map<string, Set<string>>();
+  for (const assertion of ev.assertions) {
+    const frame = assertion.screenshotPath;
+    if (!frame || !listedFrames.has(frame)) continue;
+    const owners = frameOwners.get(frame) ?? new Set<string>();
+    owners.add(assertion.viewportId);
+    frameOwners.set(frame, owners);
+  }
   if (fastTrackSmokeAuthorized) {
-    const primaryVp = profile.viewports[0];
-    if (primaryVp) {
-      const env = envByViewport.get(primaryVp.id);
+    if (profile.viewports.length === 0) {
+      reasons.push("PlaytestProfile has no viewports configured");
+    } else {
+      const smokeVp = resolveFastSmokeViewport(profile);
+      const env = envByViewport.get(smokeVp.id);
       if (!env) {
-        reasons.push(`Missing required viewport environment: ${primaryVp.id}`);
+        reasons.push(`Missing required viewport environment: ${smokeVp.id}`);
       } else {
-        if (env.viewportWidth !== primaryVp.width || env.viewportHeight !== primaryVp.height) {
+        if (env.viewportWidth !== smokeVp.width || env.viewportHeight !== smokeVp.height) {
           reasons.push(
-            `Viewport "${primaryVp.id}" dimensions mismatch: got ${env.viewportWidth}x${env.viewportHeight}, expected ${primaryVp.width}x${primaryVp.height}`,
+            `Viewport "${smokeVp.id}" dimensions mismatch: got ${env.viewportWidth}x${env.viewportHeight}, expected ${smokeVp.width}x${smokeVp.height}`,
           );
         }
         if (profile.requiresWebGL && !env.webgl2Available) {
-          reasons.push(`WebGL2 unavailable on required viewport: ${primaryVp.id}`);
+          reasons.push(`WebGL2 unavailable on required viewport: ${smokeVp.id}`);
+        }
+        if (profile.requireHardware3D && env.renderMode !== "hardware") {
+          reasons.push(`Hardware 3D unavailable on required viewport: ${smokeVp.id}`);
         }
       }
-    }
-    if (listedFrames.size === 0) {
-      reasons.push(`Missing contact sheet frame for required viewport: ${primaryVp?.id ?? "primary"}`);
-    }
-    const primaryAssertions = primaryVp
-      ? ev.assertions.filter((a) => a.viewportId === primaryVp.id)
-      : ev.assertions;
-    const smokeAssertionIds = new Set([
-      "boot_no_errors",
-      "boot",
-      "boot_smoke",
-      "smoke_boot_render",
-      "fast_smoke_boot_render",
-      "canvas_renders_non_blank",
-      "non_blank_canvas",
-    ]);
-    for (const assertion of ev.assertions) {
-      if (assertion.mandatory && !assertion.passed) {
-        reasons.push(
-          `Failed mandatory assertion "${assertion.id}" on viewport "${assertion.viewportId}"${assertion.message ? `: ${assertion.message}` : ""}`,
-        );
+
+      for (const assertion of ev.assertions) {
+        if (assertion.mandatory && !assertion.passed) {
+          reasons.push(
+            `Failed mandatory assertion "${assertion.id}" on viewport "${assertion.viewportId}"${assertion.message ? `: ${assertion.message}` : ""}`,
+          );
+        }
       }
-    }
-    for (const assertion of primaryAssertions) {
-      if (!assertion.mandatory && !assertion.passed && smokeAssertionIds.has(assertion.id)) {
-        reasons.push(
-          `Failed smoke assertion "${assertion.id}" on viewport "${assertion.viewportId}"${assertion.message ? `: ${assertion.message}` : ""}`,
-        );
+
+      const requiredSmokeIds = ["boot_no_errors", "fast_smoke_render"] as const;
+      for (const requiredId of requiredSmokeIds) {
+        const result = assertionByKey.get(`${smokeVp.id}:${requiredId}`);
+        if (!result) {
+          reasons.push(
+            `Missing required fast-smoke assertion "${requiredId}" on viewport "${smokeVp.id}"`,
+          );
+        } else if (!result.passed && !result.mandatory) {
+          reasons.push(
+            `Failed required fast-smoke assertion "${requiredId}" on viewport "${smokeVp.id}"${result.message ? `: ${result.message}` : ""}`,
+          );
+        }
       }
-    }
-    if (!primaryAssertions.some((a) => a.passed)) {
-      reasons.push(
-        `Missing passing smoke boot/render assertion on viewport "${primaryVp?.id ?? "primary"}"`,
+
+      const renderAssertion = assertionByKey.get(`${smokeVp.id}:fast_smoke_render`);
+      const hasBoundSmokeFrame = [...frameOwners.values()].some(
+        (owners) => owners.size === 1 && owners.has(smokeVp.id),
       );
+      const renderFrameBound = Boolean(
+        renderAssertion?.screenshotPath &&
+          listedFrames.has(renderAssertion.screenshotPath) &&
+          frameOwners.get(renderAssertion.screenshotPath)?.size === 1,
+      );
+      if (listedFrames.size === 0 || !hasBoundSmokeFrame || (renderAssertion && !renderFrameBound)) {
+        reasons.push(`Missing contact sheet frame bound to required smoke viewport: ${smokeVp.id}`);
+      }
     }
   } else {
   if (profile.experienceProbe) {
@@ -664,15 +703,6 @@ export function evaluatePromotionGate(
   if (hasProfileRegressionProbes || hasEvidenceRegressionProbes) {
     requiredAssertions.add("regression_probes_replayed");
   }
-  const frameOwners = new Map<string, Set<string>>();
-  for (const assertion of ev.assertions) {
-    const frame = assertion.screenshotPath;
-    if (!frame || !listedFrames.has(frame)) continue;
-    const owners = frameOwners.get(frame) ?? new Set<string>();
-    owners.add(assertion.viewportId);
-    frameOwners.set(frame, owners);
-  }
-
   for (const vp of profile.viewports) {
     if (![...frameOwners.values()].some((owners) => owners.size === 1 && owners.has(vp.id))) {
       reasons.push(`Missing contact sheet frame for required viewport: ${vp.id}`);
@@ -886,6 +916,9 @@ function explainAssertionFailureZh(a: {
       return `${vp}操控未响应：真实${a.viewportId === "mobile" ? "触屏/虚拟按键" : "键盘/鼠标"}输入后主角未产生有效移动或状态推进${detail}`;
     case "restart_resets_state_cleanly":
       return `${vp}重开流程异常：游玩推进或点击重开后状态未能干净重置${detail}`;
+    case "boot_no_errors":
+      return `${vp}启动或初始交互检查未通过${detail}`;
+    case "fast_smoke_render":
     case "canvas_renders_non_blank":
     case "non_blank_canvas":
       return `${vp}画面渲染异常：游戏画布出现黑屏、白屏或未绘制有效画面${detail}`;

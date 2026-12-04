@@ -15,6 +15,7 @@ import {
   importAssetToUserLibrary,
   isOutsideRoot,
   searchAssetLibrary,
+  withExclusiveWorkspaceLock,
 } from "@pressmake/core";
 import {
   AdoptInlineGeneratedImageRequestSchema,
@@ -42,6 +43,7 @@ import {
   GetRevisionEvidenceRequestSchema,
   GetRevisionSummaryRequestSchema,
   GetShareSummaryRequestSchema,
+  normalizeDeployedUrl,
   ImportLocalAssetRequestSchema,
   ListProjectSkillsRequestSchema,
   ListWorkspaceFilesRequestSchema,
@@ -160,6 +162,7 @@ import { StageFrameCaptureSession, type FrameSubscriptionWebContents } from "./s
 import {
   detectManagedCloudGateway,
   redactStructuredStrings,
+  resolveDesktopToolSurface,
   type DesktopAiRuntime,
 } from "./ai-runtime.js";
 import type { GameServicesBroker, GameServicesProjectGrant } from "./game-services.js";
@@ -372,8 +375,11 @@ export function registerDesktopIpc(params: {
     params.recentProjectsFilePath ?? path.join(userDataDir, "recent-projects.json"),
   );
   const enginePluginsStatePath = path.join(userDataDir, "engine-plugins.json");
-  let enginePluginsSynced = false;
-  const publishedUrlsByRevision = new Map<string, string>();
+  let currentWorkerGeneration = 1;
+  let hydratedWorkerGeneration: number | undefined;
+  let hydrationInFlight: { generation: number; promise: Promise<EnginePluginsResponse> } | null = null;
+  let enginePluginWriteChain: Promise<void> = Promise.resolve();
+  let deployReceiptWriteChain: Promise<void> = Promise.resolve();
   let cachedBlenderProbe: { checkedAt: number; installed: boolean } | null = null;
   let activePreviewOrigin: string | null = null;
   let activePreviewIsDraft = false;
@@ -845,7 +851,7 @@ export function registerDesktopIpc(params: {
       throw err;
     }
     return trackMutatingTurn(() =>
-      params.worker.call("submitAgentTurn", { ...req, projectSessionId }, 7_200_000),
+      params.worker.call("submitAgentTurn", { ...req, projectSessionId, toolSurface: resolveDesktopToolSurface() }, 7_200_000),
     );
   });
 
@@ -853,7 +859,7 @@ export function registerDesktopIpc(params: {
     const req = SubmitPlanTurnRequestSchema.parse(rawReq);
     const projectSessionId = currentSessionFor(req);
     return trackMutatingTurn(() =>
-      params.worker.call("submitPlanTurn", { ...req, projectSessionId }, 900_000),
+      params.worker.call("submitPlanTurn", { ...req, projectSessionId, toolSurface: resolveDesktopToolSurface() }, 900_000),
     );
   });
 
@@ -928,6 +934,80 @@ export function registerDesktopIpc(params: {
       throw new Error("Saved deploy credentials are bound to a different endpoint. Save credentials for this endpoint first.");
     }
     return stored;
+  }
+
+  async function assertSavedDeployEndpointMatches(
+    provider: DeployCredentialProviderId,
+    s3Endpoint?: string,
+  ): Promise<void> {
+    const raw = await params.secretStore.getSecret(`deploy:${provider}`);
+    if (!raw) return;
+    const endpoint = deployEndpoint(provider, s3Endpoint);
+    let stored: z.infer<typeof deploySecretSchema>;
+    try {
+      stored = deploySecretSchema.parse(JSON.parse(raw));
+    } catch {
+      throw new Error("Saved deployment credential is invalid. Save it again before publishing.");
+    }
+    if (stored.endpoint !== endpoint) {
+      throw new Error("Saved deploy credentials are bound to a different endpoint. Save credentials for this endpoint first.");
+    }
+  }
+
+  async function persistDeploymentReceipt(
+    workspaceDir: string,
+    revision: number,
+    receipt: DeployReceipt,
+  ): Promise<void> {
+    if (!receipt.liveUrl) return;
+    const normalizedUrl = normalizeDeployedUrl(receipt.liveUrl);
+    const writeTask = deployReceiptWriteChain.then(async () => {
+      const metaDir = path.join(workspaceDir, ".pressmake");
+      const receiptsPath = path.join(metaDir, "deploy-receipts.json");
+      await assertNoSymlinkPath(metaDir, { leaf: "directory", allowMissing: true });
+      await assertNoSymlinkPath(receiptsPath, { leaf: "file", allowMissing: true });
+      let existing: Array<Record<string, unknown>> = [];
+      try {
+        const raw = await readFile(receiptsPath, "utf8");
+        const parsed = JSON.parse(raw) as { receipts?: unknown };
+        if (Array.isArray(parsed?.receipts)) {
+          existing = parsed.receipts.filter(
+            (item): item is Record<string, unknown> =>
+              Boolean(item && typeof item === "object" && !Array.isArray(item)),
+          );
+        }
+      } catch {
+        existing = [];
+      }
+      const nextEntry = {
+        revision,
+        artifactDigestHex: receipt.artifactDigestHex.toLowerCase(),
+        provider: receipt.provider,
+        liveUrl: receipt.liveUrl,
+        verifiedLive: true,
+        publishedAt: receipt.publishedAt,
+        deploymentId: receipt.deploymentId,
+        ...(receipt.qrSvg ? { qrSvg: receipt.qrSvg } : {}),
+      };
+      const filtered = existing.filter((item) => {
+        if (typeof item.liveUrl !== "string") return false;
+        try {
+          return normalizeDeployedUrl(item.liveUrl) !== normalizedUrl;
+        } catch {
+          return false;
+        }
+      });
+      if (receipt.verifiedLive && receipt.publishedAt && receipt.deploymentId) filtered.push(nextEntry);
+      if (!receipt.verifiedLive && existing.length === filtered.length) return;
+      const bounded = filtered.slice(-32);
+      await writeFileAtomicBytes(
+        receiptsPath,
+        Buffer.from(JSON.stringify({ schemaVersion: 1, receipts: bounded }, null, 2), "utf8"),
+        { syncParentDir: true, ...(params.driveHelperPath ? { driveHelperPath: params.driveHelperPath } : {}) },
+      );
+    });
+    deployReceiptWriteChain = writeTask.then(() => undefined, () => undefined);
+    await writeTask;
   }
 
   const readChatSecrets = async (): Promise<string[]> => {
@@ -1249,14 +1329,8 @@ export function registerDesktopIpc(params: {
     const req = GetShareSummaryRequestSchema.parse(rawReq);
     const projectSessionId = currentSessionFor(req);
     const configuredDeployProviders = await listDeployCredentialIds();
-    const targetRevision = req.revision ?? activeProject?.pointers?.previewRev ?? null;
-    const rememberedUrl =
-      !req.deployedUrl && targetRevision !== null
-        ? publishedUrlsByRevision.get(`${projectSessionId}:${targetRevision}`)
-        : undefined;
     return params.worker.call<StudioShareSummaryResult>("getShareSummary", {
       ...req,
-      ...(rememberedUrl ? { deployedUrl: rememberedUrl } : {}),
       projectSessionId,
       configuredDeployProviders,
     });
@@ -1390,6 +1464,8 @@ export function registerDesktopIpc(params: {
   handle(IPC_CHANNELS.publishProjectToCloud, async (_ev, rawReq) => {
     const req = PublishProjectToCloudRequestSchema.parse(rawReq);
     const projectSessionId = currentSessionFor(req);
+    const targetWorkspaceDir = activeProject!.workspaceDir;
+    const allowPreviewShare = req.allowPreviewShare === true;
     const authorizedZipPath =
       req.providerId === "byo-zip"
         ? await consumeExportPath(
@@ -1399,10 +1475,31 @@ export function registerDesktopIpc(params: {
         : undefined;
     currentSessionFor({ ...req, projectSessionId });
 
+    const assertCloudShareReady = async () => {
+      const shareSummary = await params.worker.call<StudioShareSummaryResult>("getShareSummary", {
+        projectId: req.projectId,
+        projectSessionId,
+        revision: req.revision,
+      });
+      const status = shareSummary?.readiness?.status ?? shareSummary?.readiness?.verificationStatus ?? "unverified";
+      if (status === "gameplay_verified" || (allowPreviewShare && status === "boot_smoke_only")) return;
+      const detail = status === "failed" ? "未通过发布前全量体检" : "尚未通过双端全量验收";
+      throw new Error(`当前版本 (v${req.revision}) ${detail}。请先运行「发布前全量体检」(runFullShipVerification) 后再上传。`);
+    };
+    if (req.providerId !== "byo-zip") {
+      await assertSavedDeployEndpointMatches(
+        req.providerId,
+        req.providerId === "s3-r2" ? String(req.config.endpoint ?? "") : undefined,
+      );
+      await assertCloudShareReady();
+      currentSessionFor({ ...req, projectSessionId });
+    }
+
     const sealed = await params.worker.call<ReadSealedArtifactEntriesResult>("readSealedArtifactEntries", {
       projectId: req.projectId,
       projectSessionId,
       revision: req.revision,
+      ...(req.providerId === "byo-zip" ? {} : { publication: allowPreviewShare ? "preview" : "public" }),
     });
     currentSessionFor({ ...req, projectSessionId });
 
@@ -1426,6 +1523,24 @@ export function registerDesktopIpc(params: {
         verifyLive: req.verifyLive !== false,
       };
       const cfg = req.config;
+      const deployToCloud = (deploy: () => Promise<DeployReceipt>) => withExclusiveWorkspaceLock(
+        path.join(targetWorkspaceDir, ".pressmake", "cas", "locks"),
+        targetWorkspaceDir,
+        async () => {
+          await assertCloudShareReady();
+          currentSessionFor({ ...req, projectSessionId });
+          const uploaded = await deploy();
+          if (uploaded.artifactDigestHex.toLowerCase() !== sealed.artifactDigestHex.toLowerCase()) {
+            throw new Error("Deployment receipt does not match the uploaded artifact digest");
+          }
+          try {
+            await persistDeploymentReceipt(targetWorkspaceDir, req.revision, uploaded);
+          } catch (err) {
+            uploaded.warnings.push(`Deployment completed but its local receipt could not be saved: ${redactSecrets(String(err), secretsToRedact)}`);
+          }
+          return uploaded;
+        },
+      );
       let receipt: DeployReceipt;
 
       if (req.providerId === "byo-zip") {
@@ -1441,9 +1556,10 @@ export function registerDesktopIpc(params: {
       } else if (req.providerId === "cloudflare-pages") {
         const apiBaseUrl = deployEndpoint(req.providerId);
         const { secret: apiToken } = await getDeploySecret(req.providerId, apiBaseUrl);
+        currentSessionFor({ ...req, projectSessionId });
         secretsToRedact.push(apiToken);
         const adapter = new CloudflarePagesDeployAdapter();
-        receipt = await adapter.deploy(deployInput, {
+        receipt = await deployToCloud(() => adapter.deploy(deployInput, {
           accountId: String(cfg.accountId ?? "").trim(),
           projectName: String(cfg.projectName ?? "").trim(),
           apiToken,
@@ -1452,14 +1568,15 @@ export function registerDesktopIpc(params: {
           ...(typeof cfg.customLiveUrl === "string" && cfg.customLiveUrl.trim()
             ? { customLiveUrl: cfg.customLiveUrl.trim() }
             : {}),
-        });
+        }));
       } else if (req.providerId === "s3-r2") {
         const endpoint = deployEndpoint(req.providerId, String(cfg.endpoint ?? ""));
         const { accessKeyId, secret: secretAccessKey } = await getDeploySecret(req.providerId, endpoint);
+        currentSessionFor({ ...req, projectSessionId });
         if (!accessKeyId) throw new Error("Saved S3/R2 credential is missing its Access Key ID");
         secretsToRedact.push(accessKeyId, secretAccessKey);
         const adapter = new S3R2DeployAdapter();
-        receipt = await adapter.deploy(deployInput, {
+        receipt = await deployToCloud(() => adapter.deploy(deployInput, {
           endpoint,
           bucket: String(cfg.bucket ?? "").trim(),
           region: String(cfg.region ?? "auto").trim(),
@@ -1469,13 +1586,14 @@ export function registerDesktopIpc(params: {
             ? { keyPrefix: cfg.keyPrefix.trim() }
             : {}),
           publicBaseUrl: String(cfg.publicBaseUrl ?? "").trim(),
-        });
+        }));
       } else {
         const apiBaseUrl = deployEndpoint(req.providerId);
         const { secret: token } = await getDeploySecret(req.providerId, apiBaseUrl);
+        currentSessionFor({ ...req, projectSessionId });
         secretsToRedact.push(token);
         const adapter = new GitHubPagesDeployAdapter();
-        receipt = await adapter.deploy(deployInput, {
+        receipt = await deployToCloud(() => adapter.deploy(deployInput, {
           owner: String(cfg.owner ?? "").trim(),
           repo: String(cfg.repo ?? "").trim(),
           token,
@@ -1483,23 +1601,21 @@ export function registerDesktopIpc(params: {
           ...(typeof cfg.branch === "string" && cfg.branch.trim() ? { branch: cfg.branch.trim() } : {}),
           ...(typeof cfg.cname === "string" && cfg.cname.trim() ? { cname: cfg.cname.trim() } : {}),
           ...(typeof cfg.liveUrl === "string" && cfg.liveUrl.trim() ? { liveUrl: cfg.liveUrl.trim() } : {}),
-        });
+        }));
       }
 
-      if (receipt.verifiedLive === true) {
-        if (receipt.liveUrl) {
-          publishedUrlsByRevision.set(`${projectSessionId}:${req.revision}`, receipt.liveUrl);
-        }
-        if (activeProject?.projectSessionId === projectSessionId) {
+      if (receipt.verifiedLive && !allowPreviewShare && req.providerId !== "byo-zip" &&
+          activeProject?.projectSessionId === projectSessionId) {
+        try {
           const updated = await params.worker.call<StudioProjectSnapshot>("markRevisionPublished", {
             projectId: req.projectId,
             projectSessionId,
             revision: req.revision,
             expectedDigestHex: sealed.artifactDigestHex,
           });
-          if (activeProject?.projectSessionId === updated.projectSessionId) {
-            activeProject = updated;
-          }
+          if (activeProject?.projectSessionId === updated.projectSessionId) activeProject = updated;
+        } catch (err) {
+          receipt.warnings.push(`Deployment verified live but the local release status could not be updated: ${redactSecrets(String(err), secretsToRedact)}`);
         }
       }
 
@@ -1997,24 +2113,87 @@ export function registerDesktopIpc(params: {
     await writeFileAtomicBytes(
       enginePluginsStatePath,
       Buffer.from(JSON.stringify(normalized, null, 2), "utf8"),
+      { syncParentDir: true },
     );
   };
 
-  const loadEnginePlugins = async (): Promise<EnginePluginsResponse> => {
-    let current = await params.worker.call<EnginePluginsResponse>("getEnginePlugins");
-    if (!enginePluginsSynced) {
-      enginePluginsSynced = true;
+  const getWorkerGeneration = (): number => {
+    const workerMeta = params.worker as StudioWorkerBridge & {
+      generation?: number;
+      getGeneration?: () => number;
+    };
+    if (typeof workerMeta.getGeneration === "function") {
+      return workerMeta.getGeneration();
+    }
+    if (
+      typeof workerMeta.generation === "number" &&
+      Number.isInteger(workerMeta.generation) &&
+      workerMeta.generation > 0
+    ) {
+      return workerMeta.generation;
+    }
+    return currentWorkerGeneration;
+  };
+
+  const callWorkerEnginePlugins = async <T>(
+    method: "getEnginePlugins" | "setEnginePluginEnabled",
+    payload?: unknown,
+  ): Promise<T> => {
+    try {
+      return await params.worker.call<T>(method, payload);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/UtilityProcess (?:exited|is not running)/i.test(msg)) {
+        currentWorkerGeneration += 1;
+      }
+      throw err;
+    }
+  };
+
+  const enqueueEnginePluginWrite = <T>(fn: () => Promise<T>): Promise<T> => {
+    const next = enginePluginWriteChain.then(fn);
+    enginePluginWriteChain = next.then(() => undefined, () => undefined);
+    return next;
+  };
+
+  const ensureEnginePluginsHydrated = async (): Promise<EnginePluginsResponse> => {
+    const gen = getWorkerGeneration();
+    if (hydratedWorkerGeneration === gen) {
+      return callWorkerEnginePlugins<EnginePluginsResponse>("getEnginePlugins");
+    }
+    if (hydrationInFlight && hydrationInFlight.generation === gen) {
+      return hydrationInFlight.promise;
+    }
+    const run = (async (): Promise<EnginePluginsResponse> => {
+      let current = await callWorkerEnginePlugins<EnginePluginsResponse>("getEnginePlugins");
       const persisted = await readPersistedEnginePlugins();
       for (const pluginId of persisted) {
+        if (getWorkerGeneration() !== gen) throw new Error("Studio worker changed while applying engine preferences");
         if (!current.enabledPlugins.includes(pluginId)) {
-          current = await params.worker.call<EnginePluginsResponse>("setEnginePluginEnabled", {
+          current = await callWorkerEnginePlugins<EnginePluginsResponse>("setEnginePluginEnabled", {
             pluginId,
             enabled: true,
           });
         }
       }
+      if (getWorkerGeneration() !== gen) throw new Error("Studio worker changed while applying engine preferences");
+      hydratedWorkerGeneration = gen;
+      return current;
+    })();
+    const entry = { generation: gen, promise: run };
+    hydrationInFlight = entry;
+    try {
+      return await run;
+    } finally {
+      if (hydrationInFlight === entry) {
+        hydrationInFlight = null;
+      }
     }
-    return current;
+  };
+
+  const loadEnginePlugins = async (): Promise<EnginePluginsResponse> => {
+    await enginePluginWriteChain;
+    return ensureEnginePluginsHydrated();
   };
 
   const probeBlenderInstalledCached = async (): Promise<boolean> => {
@@ -2039,10 +2218,24 @@ export function registerDesktopIpc(params: {
 
   handle(IPC_CHANNELS.setEnginePluginEnabled, async (_ev, rawReq) => {
     const req = SetEnginePluginEnabledRequestSchema.parse(rawReq);
-    enginePluginsSynced = true;
-    const updated = await params.worker.call<EnginePluginsResponse>("setEnginePluginEnabled", req);
-    await persistEnginePlugins(updated.enabledPlugins).catch(() => {});
-    return updated;
+    return enqueueEnginePluginWrite(async () => {
+      const previous = await ensureEnginePluginsHydrated();
+      const gen = getWorkerGeneration();
+      const updated = await callWorkerEnginePlugins<EnginePluginsResponse>("setEnginePluginEnabled", req);
+      if (getWorkerGeneration() !== gen) throw new Error("Studio worker changed while setting engine preferences");
+      try {
+        await persistEnginePlugins(updated.enabledPlugins);
+      } catch (err) {
+        if (getWorkerGeneration() === gen) {
+          await callWorkerEnginePlugins("setEnginePluginEnabled", {
+            pluginId: req.pluginId,
+            enabled: previous.enabledPlugins.includes(req.pluginId),
+          }).catch(() => {});
+        }
+        throw err;
+      }
+      return updated;
+    });
   });
 
   handle(IPC_CHANNELS.getOnboardingCapabilities, async () => {

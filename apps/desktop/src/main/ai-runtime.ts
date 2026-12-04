@@ -16,6 +16,7 @@ import {
   testVoxaMcpConnection,
   discoverByokModels,
   estimateAudioBudgetSummary,
+  formatUnifiedToolGuidance,
   generateImageViaProtocol,
   generateImageWithCodex,
   generateModel3dWithJournal,
@@ -173,6 +174,7 @@ export function detectManagedCloudGateway(
 }
 
 export interface MainAgentTurnRequest {
+  toolSurface?: HostToolSurface;
   project: ProjectMeta;
   workspaceDir?: string;
   initialSnapshot?: SessionSnapshot;
@@ -365,7 +367,7 @@ export class DesktopAiRuntime {
     { expiresAt: number; result: ByokModelDiscoveryResult }
   >();
   private settingsWrites: Promise<void> = Promise.resolve();
-  private readonly pinnedTurnSettings = new Map<string, { projectKey: string; settings: AiSettings }>();
+  private readonly pinnedTurnSettings = new Map<string, { projectKey: string; settings: AiSettings; toolSurface: HostToolSurface }>();
   private readonly codexAttempts = new Map<string, { session: CodexCodingSession; turnToken?: string }>();
   private readonly codexPool = new CodexServerPool();
 
@@ -374,8 +376,6 @@ export class DesktopAiRuntime {
   private candidatePlaytestProvider?: DesktopCandidatePlaytestProvider | undefined;
   private readonly fetchImpl?: typeof fetch | undefined;
   private mediaJobJournal: MediaJobJournal | null = null;
-  private activeToolSurfaceScopes = 0;
-  private scopedToolSurfaceAppliedValue: HostToolSurface | null = null;
 
   constructor(
     private readonly secretStore: SecretStore,
@@ -418,28 +418,6 @@ export class DesktopAiRuntime {
   ): Promise<ManagedCloudGatewayInfo> {
     const effectiveSettings = settings ?? (await this.getSettings());
     return detectManagedCloudGateway(effectiveSettings, env);
-  }
-
-  private acquireTurnToolSurface(): () => void {
-    const resolved = resolveDesktopToolSurface(process.env);
-    const explicitEnv = process.env.PRESSMAKE_TOOL_SURFACE?.trim().toLowerCase();
-    if (this.activeToolSurfaceScopes === 0 && explicitEnv !== "unified" && explicitEnv !== "legacy") {
-      process.env.PRESSMAKE_TOOL_SURFACE = resolved;
-      this.scopedToolSurfaceAppliedValue = resolved;
-    }
-    this.activeToolSurfaceScopes += 1;
-    let released = false;
-    return () => {
-      if (released) return;
-      released = true;
-      this.activeToolSurfaceScopes = Math.max(0, this.activeToolSurfaceScopes - 1);
-      if (this.activeToolSurfaceScopes === 0 && this.scopedToolSurfaceAppliedValue !== null) {
-        if (process.env.PRESSMAKE_TOOL_SURFACE === this.scopedToolSurfaceAppliedValue) {
-          delete process.env.PRESSMAKE_TOOL_SURFACE;
-        }
-        this.scopedToolSurfaceAppliedValue = null;
-      }
-    };
   }
 
   private getOrOpenMediaJobJournal(): MediaJobJournal {
@@ -1123,8 +1101,10 @@ export class DesktopAiRuntime {
     const token = params.turnToken;
     const pinned = token ? this.pinnedTurnSettings.get(token) : undefined;
     const settings = pinned?.projectKey === projectKey ? pinned.settings : await this.getSettings();
+    const toolSurface = pinned?.projectKey === projectKey ? pinned.toolSurface :
+      params.toolSurface ?? resolveDesktopToolSurface(process.env);
     if (token && pinned?.projectKey !== projectKey) {
-      this.pinnedTurnSettings.set(token, { projectKey, settings });
+      this.pinnedTurnSettings.set(token, { projectKey, settings, toolSurface });
     }
 
     const allSecrets = await this.collectAllStoredSecrets();
@@ -1183,12 +1163,12 @@ export class DesktopAiRuntime {
       onEvent(redactRuntimeEvent(ev, allSecrets));
     };
 
-    const releaseToolSurface = this.acquireTurnToolSurface();
     try {
       const configuredProviders = await this.listAiCredentialIds();
       const mediaCaps = resolveMediaCapabilitiesStatus({ settings, configuredProviders });
 
       const hostToolCallbacks: UnifiedHostToolCallbacks = {
+        toolSurface,
         libraryRoots: this.libraryRoots,
         mediaOperationScope: token ?? params.request.attemptId,
         resumeMediaOperation: (kind, operationId, resumeSignal) =>
@@ -1311,18 +1291,31 @@ export class DesktopAiRuntime {
           : {}),
       };
 
+      const turnMode = params.request.mode ?? "execute";
+      const isExecuteMode = turnMode === "execute";
+      const effectiveHostToolCallbacks = turnMode === "text" ? undefined : hostToolCallbacks;
+      const unifiedToolGuidance =
+        toolSurface === "unified" && turnMode !== "text"
+          ? formatUnifiedToolGuidance({
+              mode: turnMode,
+              engineId: params.project.engineId,
+              toolSurface,
+              callbacks: effectiveHostToolCallbacks,
+            })
+          : "";
       const globalInstructions = settings.customInstructions?.trim();
-      const effectiveSystemPrompt = globalInstructions
-        ? `${params.request.systemPrompt}\n\n[Global Creator Custom Instructions]\n${globalInstructions}`
-        : params.request.systemPrompt;
+      const effectiveSystemPrompt = [
+        params.request.systemPrompt,
+        unifiedToolGuidance,
+        globalInstructions ? `[Global Creator Custom Instructions]\n${globalInstructions}` : "",
+      ]
+        .filter(Boolean)
+        .join("\n\n");
       const effectiveRequest = {
         ...params.request,
         systemPrompt: effectiveSystemPrompt,
         signal,
       };
-
-      const isExecuteMode = (params.request.mode ?? "execute") === "execute";
-      const effectiveHostToolCallbacks = params.request.mode === "text" ? undefined : hostToolCallbacks;
       let result: CodingRunResult;
       if (settings.activeEngine === "codex-cli") {
         if (!settings.codex.enabled) {
@@ -1352,6 +1345,7 @@ export class DesktopAiRuntime {
           serverPool: this.codexPool,
           projectKey: params.project.projectId,
           engineId: params.project.engineId,
+          toolSurface,
           sandboxBaseDir,
           ...(params.workspaceDir ? { projectDir: params.workspaceDir } : {}),
           ...(params.initialSnapshot ? { initialSnapshot: params.initialSnapshot } : {}),
@@ -1364,7 +1358,9 @@ export class DesktopAiRuntime {
             if (oldest) this.codexAttempts.delete(oldest);
           }
         }
-        result = await activeSession.run(effectiveRequest, safeOnEvent, effectiveHostToolCallbacks);
+        result = await activeSession.run(effectiveRequest, safeOnEvent, effectiveHostToolCallbacks, {
+          toolSurface,
+        });
       } else if (settings.activeEngine === "claude-code") {
         const claudeCfg: NonNullable<AiSettings["claudeCode"]> = {
           ...DEFAULT_CLAUDE_CODE_SETTINGS,
@@ -1427,8 +1423,6 @@ export class DesktopAiRuntime {
       const sanitized = new Error(msg);
       if (err instanceof Error && err.name) sanitized.name = err.name;
       throw sanitized;
-    } finally {
-      releaseToolSurface();
     }
   }
 

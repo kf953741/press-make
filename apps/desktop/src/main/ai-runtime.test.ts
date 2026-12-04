@@ -5,11 +5,13 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   ClaudeCodeCodingSession,
+  CodexCodingSession,
   PiCodingSession,
   buildCodexDynamicToolSpecs,
   encodePngRgba,
   wrapPcm16LeToWav,
   type ClaudeCodeCodingSessionOptions,
+  type CodexCodingSessionOptions,
   type PiCodingSessionOptions,
 } from "@pressmake/agent";
 import { ExternalCliSnapshotSchema, type RuntimeEvent } from "@pressmake/protocol";
@@ -887,16 +889,29 @@ describe("DesktopAiRuntime — multi-provider BYOK profiles, Gemini image/TTS ro
 
       let webToolNames: string[] = [];
       let godotToolNames: string[] = [];
+      let envDuringUnifiedTurn: string | undefined = "sentinel";
+      let capturedUnifiedPrompt = "";
+      let capturedPiToolSurface: string | undefined;
       vi.spyOn(PiCodingSession.prototype, "run").mockImplementationOnce(async function (this: PiCodingSession, req) {
+        const opts = (this as unknown as { options: PiCodingSessionOptions }).options;
+        envDuringUnifiedTurn = process.env.PRESSMAKE_TOOL_SURFACE;
+        capturedUnifiedPrompt = req.systemPrompt;
+        capturedPiToolSurface = opts.hostToolCallbacks?.toolSurface;
         webToolNames = buildCodexDynamicToolSpecs({
           mode: "execute",
           engineId: "three-3d",
-          callbacks: { playtestCandidate: async () => ({ ok: true, promotable: true, passedCount: 1, totalCount: 1, failedAssertions: [], consoleErrors: [], summary: "ok", screenshotDataUrls: [] }) },
+          callbacks: {
+            ...opts.hostToolCallbacks,
+            playtestCandidate: async () => ({ ok: true, promotable: true, passedCount: 1, totalCount: 1, failedAssertions: [], consoleErrors: [], summary: "ok", screenshotDataUrls: [] }),
+          },
         }).map((s) => s.name);
         godotToolNames = buildCodexDynamicToolSpecs({
           mode: "execute",
           engineId: "godot-4",
-          callbacks: { godot: { probeStatus: async () => ({}), runHeadless: async () => ({}) } },
+          callbacks: {
+            ...opts.hostToolCallbacks,
+            godot: { probeStatus: async () => ({}), runHeadless: async () => ({}) },
+          },
         }).map((s) => s.name);
         return {
           attemptId: req.attemptId,
@@ -933,16 +948,86 @@ describe("DesktopAiRuntime — multi-provider BYOK profiles, Gemini image/TTS ro
         () => {},
         new AbortController().signal,
       );
+      // Zero global process.env mutation during or after turn!
+      expect(envDuringUnifiedTurn).toBeUndefined();
+      expect(process.env.PRESSMAKE_TOOL_SURFACE).toBeUndefined();
+      expect(capturedPiToolSurface).toBe("unified");
+      expect(capturedUnifiedPrompt).toContain("[Registered Press Make Unified Tools (Execute Mode)]");
+      expect(capturedUnifiedPrompt).toContain("`pressmake_asset`");
+      expect(capturedUnifiedPrompt).not.toContain("`pressmake_godot`");
       expect(webToolNames.length).toBeLessThanOrEqual(5);
       expect(webToolNames).not.toContain("pressmake_godot");
       expect(godotToolNames).toContain("pressmake_godot");
-      expect(process.env.PRESSMAKE_TOOL_SURFACE).toBeUndefined();
 
-      // Explicit legacy override is respected
+      // Codex CLI also receives explicit toolSurface without mutating process.env
+      await runtime.saveSettings({ activeEngine: "codex-cli", codex: { enabled: true } });
+      let codexOptsSurface: string | undefined;
+      let codexTurnSurface: string | undefined;
+      let codexEnvDuringTurn: string | undefined = "sentinel";
+      vi.spyOn(CodexCodingSession.prototype, "run").mockImplementationOnce(async function (
+        this: CodexCodingSession,
+        req,
+        _emit,
+        _callbacks,
+        turnOptions,
+      ) {
+        codexOptsSurface = (this as unknown as { options: CodexCodingSessionOptions }).options.toolSurface;
+        codexTurnSurface = turnOptions?.toolSurface;
+        codexEnvDuringTurn = process.env.PRESSMAKE_TOOL_SURFACE;
+        return {
+          attemptId: req.attemptId,
+          disposition: "settled",
+          settled: true,
+          cancelled: false,
+          finalText: "codex ok",
+          inputTokens: 1,
+          outputTokens: 1,
+          costUsd: 0,
+          provider: "codex-cli",
+          modelId: "gpt-6.2-sol",
+          snapshot: await this.exportSnapshot(),
+        };
+      });
+      await runtime.runAgentTurn(
+        {
+          project: {
+            projectId: "proj-managed",
+            name: "Managed",
+            engineId: "three-3d",
+            skeletonId: "blank",
+            createdAt: "2026-01-01T00:00:00.000Z",
+            updatedAt: "2026-01-01T00:00:00.000Z",
+          },
+          request: {
+            attemptId: "att-codex-unified",
+            workspaceDir: tempDir,
+            mode: "plan",
+            systemPrompt: "sys",
+            userPrompt: "plan check",
+          },
+        },
+        () => {},
+        new AbortController().signal,
+      );
+      expect(codexOptsSurface).toBe("unified");
+      expect(codexTurnSurface).toBe("unified");
+      expect(codexEnvDuringTurn).toBeUndefined();
+
+      // Explicit legacy override is respected without injecting unified tool guidance
+      await runtime.saveSettings({ activeEngine: "pi-byok" });
       process.env.PRESSMAKE_TOOL_SURFACE = "legacy";
       let legacyCount = 0;
+      let capturedLegacyPrompt = "";
+      let capturedLegacySurface: string | undefined;
       vi.spyOn(PiCodingSession.prototype, "run").mockImplementationOnce(async function (this: PiCodingSession, req) {
-        legacyCount = buildCodexDynamicToolSpecs({ mode: "execute", engineId: "three-3d" }).length;
+        const opts = (this as unknown as { options: PiCodingSessionOptions }).options;
+        capturedLegacyPrompt = req.systemPrompt;
+        capturedLegacySurface = opts.hostToolCallbacks?.toolSurface;
+        legacyCount = buildCodexDynamicToolSpecs({
+          mode: "execute",
+          engineId: "three-3d",
+          callbacks: opts.hostToolCallbacks,
+        }).length;
         return {
           attemptId: req.attemptId,
           disposition: "settled",
@@ -978,6 +1063,8 @@ describe("DesktopAiRuntime — multi-provider BYOK profiles, Gemini image/TTS ro
         () => {},
         new AbortController().signal,
       );
+      expect(capturedLegacySurface).toBe("legacy");
+      expect(capturedLegacyPrompt).not.toContain("[Registered Press Make Unified Tools");
       expect(legacyCount).toBeGreaterThan(7);
       expect(process.env.PRESSMAKE_TOOL_SURFACE).toBe("legacy");
     } finally {

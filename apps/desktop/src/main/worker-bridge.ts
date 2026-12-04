@@ -10,6 +10,7 @@ import {
 } from "electron";
 import { pruneOrphanedExternalStaging, type PlaytestExecutor } from "@pressmake/core";
 import type { Phaser2DEngineOptions } from "@pressmake/engine-phaser-2d";
+import type { PlaySessionBackend } from "@pressmake/playtest/kernel";
 import {
   buildMinimalChildEnv,
   type SequencedStudioEvent,
@@ -18,6 +19,7 @@ import {
 import type {
   MainToWorkerMessage,
   MainToWorkerRpcRequest,
+  PlaySessionOperation,
   WorkerToMainMessage,
 } from "../shared/ipc-contract.js";
 import type { DesktopAiRuntime } from "./ai-runtime.js";
@@ -33,6 +35,10 @@ import type { DesktopAiRuntime } from "./ai-runtime.js";
 export class StudioWorkerBridge {
   private child: UtilityProcess | null = null;
   private port: MessagePortMain | null = null;
+  private workerGeneration = 0;
+  private startup: Promise<{ pid: number }> | undefined;
+  private readonly activePlaySessionOperations = new Map<string, AbortController>();
+  private playSessions?: PlaySessionBackend;
   private readonly pendingRpc = new Map<
     string,
     { resolve: (value: unknown) => void; reject: (err: Error) => void }
@@ -68,6 +74,7 @@ export class StudioWorkerBridge {
       engineOptions: Phaser2DEngineOptions;
       enginesOptions?: StudioEnginesOptions;
       playtest: PlaytestExecutor;
+      createPlaySessionManager?: (onClosed: (sessionId: string) => void) => PlaySessionBackend;
       aiRuntime?: DesktopAiRuntime;
     },
   ) {}
@@ -92,7 +99,15 @@ export class StudioWorkerBridge {
     };
   }
 
-  async start(): Promise<{ pid: number }> {
+  getGeneration(): number {
+    return this.workerGeneration;
+  }
+
+  start(): Promise<{ pid: number }> {
+    return this.startup ??= this.startWorker().finally(() => { this.startup = undefined; });
+  }
+
+  private async startWorker(): Promise<{ pid: number }> {
     if (this.child && this.port) {
       return { pid: this.child.pid ?? 0 };
     }
@@ -132,6 +147,11 @@ export class StudioWorkerBridge {
 
     this.child = child;
     this.port = mainPort;
+    this.workerGeneration += 1;
+    const playSessions = this.opts.createPlaySessionManager?.((sessionId) => {
+      if (this.port === mainPort) this.safePost({ type: "play_session_closed", sessionId });
+    });
+    if (playSessions) this.playSessions = playSessions;
 
     const readyPromise = new Promise<{ pid: number }>((resolve, reject) => {
       const timeout = setTimeout(() => {
@@ -145,6 +165,9 @@ export class StudioWorkerBridge {
         this.pendingRpc.clear();
         for (const [, entry] of this.activePlaytests) entry.ac.abort();
         this.activePlaytests.clear();
+        for (const ac of this.activePlaySessionOperations.values()) ac.abort();
+        this.activePlaySessionOperations.clear();
+        void playSessions?.closeAll().catch(() => {});
         for (const [, entry] of this.activeAgentRuns) entry.ac.abort();
         this.activeAgentRuns.clear();
         for (const [, entry] of this.activeImageRuns) entry.ac.abort();
@@ -234,6 +257,25 @@ export class StudioWorkerBridge {
           if (entry) {
             entry.ac.abort();
           }
+          return;
+        }
+
+        if (msg.type === "run_play_session") {
+          const ac = new AbortController();
+          this.activePlaySessionOperations.set(msg.runId, ac);
+          void this.runPlaySessionOperation(playSessions, msg.operation, ac.signal)
+            .then((result) => {
+              if (this.port === mainPort) this.safePost({ type: "play_session_result", runId: msg.runId, result });
+            }, (err: unknown) => {
+              if (this.port !== mainPort) return;
+              const e = err instanceof Error ? err : new Error(String(err));
+              this.safePost({ type: "play_session_error", runId: msg.runId, name: e.name, message: e.message });
+            })
+            .finally(() => this.activePlaySessionOperations.delete(msg.runId));
+          return;
+        }
+        if (msg.type === "cancel_play_session") {
+          this.activePlaySessionOperations.get(msg.runId)?.abort();
           return;
         }
 
@@ -410,6 +452,7 @@ export class StudioWorkerBridge {
         externalStagingBaseDir,
         studioSkillsDir: this.opts.studioSkillsDir,
         libraryRoots: this.opts.libraryRoots,
+        hasNativePlaySessions: Boolean(playSessions),
       }, [workerPort]);
     });
 
@@ -422,6 +465,28 @@ export class StudioWorkerBridge {
       this.port.postMessage(msg);
     } catch {
       // Ignore post failures during worker teardown
+    }
+  }
+
+  private async runPlaySessionOperation(
+    backend: PlaySessionBackend | undefined,
+    operation: PlaySessionOperation,
+    signal: AbortSignal,
+  ): Promise<unknown> {
+    if (!backend) throw new Error("Interactive playtesting requires a configured browser backend");
+    switch (operation.method) {
+      case "open": return backend.open({ ...operation.args, signal });
+      case "act": return backend.act({ ...operation.args, signal });
+      case "inspect": return backend.inspect({ ...operation.args, signal });
+      case "capture": {
+        const capture = await backend.capture({ ...operation.args, signal });
+        const { frames, ...summary } = capture;
+        // Send each image once even when the native backend also exposes PNG buffers.
+        const { dataUrl: _dataUrl, buffer: _buffer, ...metadata } = summary as typeof summary & { dataUrl?: string; buffer?: Buffer };
+        return { ...metadata, frames: frames.map(({ dataUrl }) => ({ dataUrl })) };
+      }
+      case "close": return backend.close({ sessionId: operation.sessionId });
+      case "closeAll": return backend.closeAll();
     }
   }
 
@@ -563,6 +628,8 @@ export class StudioWorkerBridge {
   async stop(): Promise<void> {
     for (const [, entry] of this.activePlaytests) entry.ac.abort();
     this.activePlaytests.clear();
+    for (const ac of this.activePlaySessionOperations.values()) ac.abort();
+    this.activePlaySessionOperations.clear();
     for (const [, entry] of this.activeAgentRuns) entry.ac.abort();
     this.activeAgentRuns.clear();
     for (const [, entry] of this.activeImageRuns) entry.ac.abort();
@@ -573,6 +640,7 @@ export class StudioWorkerBridge {
     if (this.port && this.child) {
       await this.call("closeProject", undefined, 5000).catch(() => {});
     }
+    await this.playSessions?.closeAll().catch(() => {});
     if (this.port) {
       try {
         this.port.close();

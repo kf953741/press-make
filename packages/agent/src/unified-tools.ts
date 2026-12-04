@@ -130,6 +130,7 @@ export type UnifiedToolAvailability = {
   callbacks?:
     | (Partial<Record<keyof UnifiedHostToolCallbacks, unknown>> & {
         godot?: { probeStatus?: unknown; runHeadless?: unknown; exportWeb?: unknown } | undefined;
+        toolSurface?: HostToolSurface | undefined;
       })
     | undefined;
 };
@@ -752,6 +753,55 @@ export function buildUnifiedHostTools<T extends UnifiedToolAvailability>(ctx: T)
   }
 
   return tools;
+}
+
+function extractRegisteredActionEnum(spec: CodexDynamicToolSpec): string[] {
+  const props = spec.inputSchema.properties as Record<string, { enum?: unknown }> | undefined;
+  const rawEnum = props?.action?.enum;
+  if (!Array.isArray(rawEnum)) return [];
+  return rawEnum.filter((item): item is string => typeof item === "string" && item.length > 0);
+}
+
+/**
+ * Formats concise, dynamic system prompt guidance listing ONLY the unified host tools
+ * and `action` values actually registered for this turn's mode, engine, and wired callbacks.
+ */
+export function formatUnifiedToolGuidance<T extends UnifiedToolAvailability>(ctx: T): string {
+  if (ctx.mode === "text" || resolveToolSurface(ctx.toolSurface ?? ctx.callbacks?.toolSurface) !== "unified") {
+    return "";
+  }
+  const specs = buildUnifiedHostTools(ctx);
+  if (specs.length === 0) {
+    return "";
+  }
+  const lines: string[] = [
+    `[Registered Press Make Unified Tools (${ctx.mode === "plan" ? "Plan Mode — Read-Only" : "Execute Mode"})]`,
+    "Call ONLY these registered host tools with an exact listed `action` value (do not call undeclared legacy tool names):",
+  ];
+  for (const spec of specs) {
+    const actions = extractRegisteredActionEnum(spec);
+    if (spec.name === "pressmake_tuning") {
+      lines.push("- `pressmake_tuning`: atomically update `src/config.json` via `{ patch }`.");
+      continue;
+    }
+    const actionList = actions.map((action) => `"${action}"`).join(", ");
+    if (spec.name === "pressmake_verify" && actions.includes("play_session")) {
+      lines.push(
+        `- \`pressmake_verify\`: actions = ${actionList} (for "play_session", also pass \`sessionAction: "open"|"act"|"inspect"|"capture"|"close"\`).`,
+      );
+      continue;
+    }
+    if (spec.name === "pressmake_audio") {
+      lines.push(`- \`pressmake_audio\`: actions = ${actionList} (requires \`outputPath\`).`);
+      continue;
+    }
+    if (spec.name === "pressmake_plan") {
+      lines.push(`- \`pressmake_plan\`: actions = ${actionList} (read-only planning workflow).`);
+      continue;
+    }
+    lines.push(`- \`${spec.name}\`: actions = ${actionList}.`);
+  }
+  return lines.join("\n");
 }
 
 const CONTEXT_ACTION_TO_LEGACY: Record<ContextToolAction, string> = {

@@ -1,5 +1,6 @@
 import { DatabaseSync } from "node:sqlite";
 import { mkdir, realpath } from "node:fs/promises";
+import { setTimeout as delay } from "node:timers/promises";
 import path from "node:path";
 import { sha256Hex } from "@pressmake/protocol/node";
 
@@ -18,7 +19,8 @@ export function isProcessAlive(pid: number): boolean {
 /** In-process FIFO mutex queues keyed by canonical lock DB path. */
 const inProcessLockQueues = new Map<string, Promise<void>>();
 
-async function withInProcessQueue<T>(key: string, fn: () => Promise<T>): Promise<T> {
+async function withInProcessQueue<T>(key: string, fn: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+  signal?.throwIfAborted();
   const prev = inProcessLockQueues.get(key) ?? Promise.resolve();
   let release!: () => void;
   const gate = new Promise<void>((resolve) => {
@@ -27,14 +29,25 @@ async function withInProcessQueue<T>(key: string, fn: () => Promise<T>): Promise
   const chained = prev.then(() => gate);
   inProcessLockQueues.set(key, chained);
 
-  await prev;
+  let cancel: (() => void) | undefined;
   try {
+    if (signal) {
+      await new Promise<void>((resolve, reject) => {
+        cancel = () => reject(signal.reason);
+        signal.addEventListener("abort", cancel, { once: true });
+        void prev.then(resolve);
+      });
+      signal.throwIfAborted();
+    } else {
+      await prev;
+    }
     return await fn();
   } finally {
+    if (cancel) signal?.removeEventListener("abort", cancel);
     release();
-    if (inProcessLockQueues.get(key) === chained) {
-      inProcessLockQueues.delete(key);
-    }
+    void chained.then(() => {
+      if (inProcessLockQueues.get(key) === chained) inProcessLockQueues.delete(key);
+    });
   }
 }
 
@@ -63,10 +76,12 @@ export async function withExclusiveWorkspaceLock<T>(
   locksDir: string,
   workspaceDir: string,
   fn: () => Promise<T>,
-  opts?: { timeoutMs?: number; pollMs?: number },
+  opts?: { timeoutMs?: number; pollMs?: number; signal?: AbortSignal },
 ): Promise<T> {
   const timeoutMs = opts?.timeoutMs ?? 15_000;
   const pollMs = opts?.pollMs ?? 15;
+  const signal = opts?.signal;
+  signal?.throwIfAborted();
   await mkdir(locksDir, { recursive: true });
   let canonicalWorkspace: string;
   try {
@@ -84,6 +99,7 @@ export async function withExclusiveWorkspaceLock<T>(
       const deadline = Date.now() + timeoutMs;
 
       while (true) {
+        signal?.throwIfAborted();
         try {
           db.exec("BEGIN EXCLUSIVE;");
           // Touch schema/meta inside exclusive transaction so POSIX exclusive lock is held across awaits
@@ -108,7 +124,7 @@ export async function withExclusiveWorkspaceLock<T>(
           if (Date.now() >= deadline) {
             throw new Error(`Timed out waiting for exclusive workspace sync lock on ${workspaceDir}`);
           }
-          await new Promise((r) => setTimeout(r, pollMs));
+          await delay(pollMs, undefined, signal ? { signal } : undefined);
         }
       }
 
@@ -131,5 +147,5 @@ export async function withExclusiveWorkspaceLock<T>(
         // ignore
       }
     }
-  });
+  }, signal);
 }

@@ -3337,4 +3337,441 @@ describe("Wave B Frontend Experience (Cut 1 / Cut 3 / Cut 4 / Cut 5)", () => {
     expect(unconfiguredPill.dotClass).toBe("status-dot amber");
     expect(unconfiguredPill.text).toBe("🔗 1 步连接 AI 开始创作");
   });
+
+  it("isolates shipCheck from shareSummary so fullShipCheckBusy never strands, shows concrete failed reasons, and recovers on project switch/retry", async () => {
+    const byId = new Map<string, MockDomNode>();
+    const makeEl = (tag: string, id: string, initialClass = "") => {
+      const node = new MockDomNode(tag, id);
+      if (initialClass) node.className = initialClass;
+      byId.set(id, node);
+      return node;
+    };
+    vi.stubGlobal("document", {
+      createElement: (tag: string) => new MockDomNode(tag),
+      getElementById: (id: string) => byId.get(id) ?? null,
+    });
+    makeEl("details", "export-advanced-details");
+
+    const dom = {
+      btnExportZip: makeEl("button", "btn-export-zip"),
+      exportPopover: makeEl("div", "exportPopover"),
+      verPopover: makeEl("div", "verPopover"),
+      bridgePopover: makeEl("div", "bridgePopover"),
+      exportTargetLabel: makeEl("div", "export-target-label"),
+      exportShipCheckBanner: makeEl("div", "export-ship-check-banner", "hidden"),
+      btnExportVerifyTemplate: makeEl("button", "btn-export-verify-template"),
+      btnExportLanShare: makeEl("button", "btn-export-lan-share"),
+      btnLanPreview: makeEl("button", "btn-lan-preview"),
+      btnExportItchZip: makeEl("button", "btn-export-itch-zip"),
+      btnExportSingleHtml: makeEl("button", "btn-export-single-html"),
+      exportSingleHtmlSub: makeEl("span", "export-single-html-sub"),
+      btnExportMraidHtml: makeEl("button", "btn-export-mraid-html"),
+      exportMraidHtmlSub: makeEl("span", "export-mraid-html-sub"),
+      exportMraidCtaInput: makeEl("input", "export-mraid-cta-input"),
+      btnExportMenuSourceZip: makeEl("button", "btn-export-menu-source-zip"),
+      btnExportSourceZip: makeEl("button", "btn-export-source-zip"),
+      btnOpenExportFactory: makeEl("button", "btn-open-export-factory"),
+      btnOpenCloudPublish: makeEl("button", "btn-open-cloud-publish"),
+      exportFactoryModal: makeEl("div", "export-factory-modal"),
+      btnCloseExportFactory: makeEl("button", "btn-close-export-factory"),
+      btnExportFactoryDone: makeEl("button", "btn-export-factory-done"),
+      exportFactoryTargetMeta: makeEl("p", "export-factory-target-meta"),
+      exportFactoryFormatBadge: makeEl("span", "export-factory-format-badge"),
+      selExportFactoryTarget: makeEl("select", "sel-export-factory-target"),
+      exportFactoryProfileMeta: makeEl("p", "export-factory-profile-meta"),
+      selExportFactoryOrientation: makeEl("select", "sel-export-factory-orientation"),
+      inpExportFactoryAppId: makeEl("input", "inp-export-factory-appid"),
+      inpExportFactoryCta: makeEl("input", "inp-export-factory-cta"),
+      btnExportFactoryRun: makeEl("button", "btn-export-factory-run"),
+      exportFactoryStatus: makeEl("span", "export-factory-status"),
+      exportFactoryChecks: makeEl("div", "export-factory-checks"),
+      exportFactoryGodotSection: makeEl("section", "export-factory-godot-section"),
+      godotDesktopAvailBadge: makeEl("span", "godot-desktop-avail-badge"),
+      godotDesktopHint: makeEl("p", "godot-desktop-hint"),
+      selGodotDesktopPlatform: makeEl("select", "sel-godot-desktop-platform"),
+      selGodotDesktopArch: makeEl("select", "sel-godot-desktop-arch"),
+      inpGodotDesktopAppName: makeEl("input", "inp-godot-desktop-appname"),
+      inpGodotDesktopBundleId: makeEl("input", "inp-godot-desktop-bundleid"),
+      btnCheckGodotDesktopTpl: makeEl("button", "btn-check-godot-desktop-tpl"),
+      btnExportGodotDesktop: makeEl("button", "btn-export-godot-desktop"),
+      godotDesktopTplStatus: makeEl("div", "godot-desktop-tpl-status"),
+      cloudPublishModal: makeEl("div", "cloud-publish-modal"),
+      btnCloseCloudPublish: makeEl("button", "btn-close-cloud-publish"),
+      btnCloudPublishCancel: makeEl("button", "btn-cloud-publish-cancel"),
+      cloudPublishTargetMeta: makeEl("p", "cloud-publish-target-meta"),
+      selCloudProvider: makeEl("select", "sel-cloud-provider"),
+      cloudFieldsCloudflare: makeEl("div", "cloud-fields-cloudflare"),
+      inpCfAccountId: makeEl("input", "inp-cf-account-id"),
+      inpCfProjectName: makeEl("input", "inp-cf-project-name"),
+      inpCfBranch: makeEl("input", "inp-cf-branch"),
+      inpCfCustomUrl: makeEl("input", "inp-cf-custom-url"),
+      cloudFieldsS3: makeEl("div", "cloud-fields-s3"),
+      inpS3Bucket: makeEl("input", "inp-s3-bucket"),
+      inpS3Region: makeEl("input", "inp-s3-region"),
+      inpS3Endpoint: makeEl("input", "inp-s3-endpoint"),
+      inpS3Prefix: makeEl("input", "inp-s3-prefix"),
+      inpS3PublicUrl: makeEl("input", "inp-s3-public-url"),
+      inpS3AccessKeyId: makeEl("input", "inp-s3-access-key-id"),
+      cloudFieldsGithub: makeEl("div", "cloud-fields-github"),
+      inpGhOwner: makeEl("input", "inp-gh-owner"),
+      inpGhRepo: makeEl("input", "inp-gh-repo"),
+      inpGhBranch: makeEl("input", "inp-gh-branch"),
+      inpGhCname: makeEl("input", "inp-gh-cname"),
+      cloudFieldsByo: makeEl("div", "cloud-fields-byo"),
+      chkByoLaunchers: makeEl("input", "chk-byo-launchers"),
+      inpByoPlannedUrl: makeEl("input", "inp-byo-planned-url"),
+      cloudSecretSection: makeEl("section", "cloud-secret-section"),
+      cloudSecretLabel: makeEl("span", "cloud-secret-label"),
+      cloudSecretBadge: makeEl("span", "cloud-secret-badge"),
+      inpCloudSecret: makeEl("input", "inp-cloud-secret"),
+      btnCloudSaveSecret: makeEl("button", "btn-cloud-save-secret"),
+      btnCloudDeleteSecret: makeEl("button", "btn-cloud-delete-secret"),
+      cloudSecretHint: makeEl("p", "cloud-secret-hint"),
+      cloudVerifyLiveRow: makeEl("label", "cloud-verify-live-row"),
+      chkCloudVerifyLive: makeEl("input", "chk-cloud-verify-live"),
+      cloudPublishResult: makeEl("div", "cloud-publish-result", "hidden"),
+      cloudPublishStatus: makeEl("span", "cloud-publish-status"),
+      btnCloudPublishRun: makeEl("button", "btn-cloud-publish-run"),
+    };
+
+    const makeSnapshot = (projectSessionId: string, projectId: string) => ({
+      projectSessionId,
+      project: {
+        projectId,
+        name: "Race Test",
+        engineId: "three-3d" as const,
+        skeletonId: "alpine-drift",
+        servingProfile: "standard-static" as const,
+        createdAt: "2026-12-04T00:00:00.000Z",
+      },
+      workspaceDir: `/tmp/${projectId}`,
+      pointers: { projectId, previewRev: 2, casVersion: 3, workerEpoch: 1, publishedRev: null, publishedDigestLabel: null, updatedAt: "2026-12-04T00:00:00.000Z" },
+      syncState: { projectId, syncedCasVersion: 3, activeAttemptId: null, updatedAt: "2026-12-04T00:00:00.000Z" },
+      bootstrapState: "ready" as const,
+      busyByOtherProcess: false,
+      needsRepair: false,
+      activeTurn: null,
+      revisions: [
+        {
+          revision: 2,
+          parentRevision: 1,
+          summary: "Fast tweak",
+          sourceRev: "a".repeat(64),
+          artifactDigestHex: "b".repeat(64),
+          artifactDigestLabel: "bbbbbbbb",
+          createdAt: "2026-12-04T00:00:00.000Z",
+          verificationTrack: "fast_tweak",
+          needsFullShipCheck: true,
+        } as never,
+      ],
+      config: null,
+      assetsManifest: null,
+      preview: null,
+    });
+
+    const state = createWorkbenchState();
+    const snapA = makeSnapshot("77777777-7777-4777-8777-777777777777", "proj-a");
+    const snapB = makeSnapshot("88888888-8888-4888-8888-888888888888", "proj-b");
+    state.project.snapshot = snapA;
+
+    const shipResolvers: Array<(res: { ok: boolean; revision: number; verificationLevel: string; needsFullShipCheck: boolean; reasons?: string[] }) => void> = [];
+    const summaryResolvers: Array<(res: unknown) => void> = [];
+    const runFullShipVerification = vi.fn(
+      () =>
+        new Promise<{ ok: boolean; revision: number; verificationLevel: string; needsFullShipCheck: boolean; reasons?: string[] }>((resolve) => {
+          shipResolvers.push(resolve);
+        }),
+    );
+    const getShareSummary = vi.fn(
+      () =>
+        new Promise((resolve) => {
+          summaryResolvers.push(resolve);
+        }),
+    );
+    const refreshSnapshot = vi.fn(async () => state.project.snapshot);
+    const i18n = createWorkbenchI18n({ initialLocale: "zh-CN", storage: null });
+
+    const exporter = createExportPopover({
+      dom: dom as never,
+      desktop: {
+        getShareSummary,
+        runFullShipVerification,
+        listDeploySecrets: vi.fn(async () => []),
+      } as never,
+      stage: {
+        getAbState: () => null,
+        getCurrentPreview: () => ({ projectSessionId: state.project.snapshot!.projectSessionId, revision: 2 }),
+      } as never,
+      shell: {
+        isAnyWriteRunning: () => false,
+        showToast: vi.fn(),
+        updateStatusChrome: vi.fn(),
+        isCurrentWorkspaceRevision: () => true,
+        setActiveTab: vi.fn(),
+        isSyncPendingSnapshot: () => false,
+        copyTextWithToast: vi.fn(async () => {}),
+        writeClipboardText: vi.fn(),
+      },
+      state,
+      settings: { t: i18n.t, isGodotSurfaceVisible: () => false } as never,
+      preview: { setStageMoreOpen: vi.fn() } as never,
+      projects: { refreshSnapshot, runBackgroundV1Bootstrap: vi.fn() } as never,
+      stream: { addNote: vi.fn() } as never,
+    });
+    exporter.bindEvents();
+
+    // 1. Open popover -> starts getShareSummary, click Run Full Ship Check -> starts runFullShipVerification
+    exporter.renderExportPopover();
+    const initialBtn = dom.exportShipCheckBanner.querySelector("#btn-run-full-ship-check") as unknown as MockDomNode;
+    expect(initialBtn.disabled).toBe(false);
+    initialBtn.click();
+    expect(runFullShipVerification).toHaveBeenCalledTimes(1);
+
+    // 2. Interleave ANOTHER summary refresh WHILE ship check is in flight!
+    // Previously this bumped shared requests.share and permanently stranded fullShipCheckBusy=true!
+    exporter.renderExportPopover();
+    expect(getShareSummary).toHaveBeenCalledTimes(2);
+    const busyBtn = dom.exportShipCheckBanner.querySelector("#btn-run-full-ship-check") as unknown as MockDomNode;
+    expect(busyBtn.disabled).toBe(true);
+
+    // Resolve interleaved summary refreshes while ship check is still running
+    for (const resolveSummary of summaryResolvers.splice(0)) {
+      resolveSummary({
+        revision: 2,
+        readiness: { readyForInstantShare: true, recommendsFullShipCheck: true, reasonZh: "当前版本经快轨微调生成", status: "fast_track" },
+        options: { configuredProviders: [], oneClickCloudReady: false, primary: [] },
+      });
+    }
+    await Promise.resolve();
+
+    // 3. Ship check returns { ok: false, reasons } -> MUST clear busy, show concrete red fail banner, and allow retry!
+    shipResolvers.shift()!({
+      ok: false,
+      revision: 2,
+      verificationLevel: "boot_smoke_only",
+      needsFullShipCheck: true,
+      reasons: ["移动端视口触控未响应", "控制台存在未捕获异常"],
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(dom.exportShipCheckBanner.classList.contains("is-fail")).toBe(true);
+    expect(dom.exportShipCheckBanner.textContent).toContain("发布前全量体检未通过 · 点击重试");
+    expect(dom.exportShipCheckBanner.textContent).toContain("移动端视口触控未响应；控制台存在未捕获异常");
+    const retryBtn = dom.exportShipCheckBanner.querySelector("#btn-run-full-ship-check") as unknown as MockDomNode;
+    expect(retryBtn).not.toBeNull();
+    expect(retryBtn.disabled).toBe(false);
+
+    // 4. Start retry, then switch directly to Project B BEFORE it settles -> finally MUST release busy state!
+    retryBtn.click();
+    expect(runFullShipVerification).toHaveBeenCalledTimes(2);
+    state.project.snapshot = snapB;
+    shipResolvers.shift()!({
+      ok: true,
+      revision: 2,
+      verificationLevel: "gameplay_verified",
+      needsFullShipCheck: false,
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // Rendering Project B's popover MUST have an enabled (non-stranded!) ship-check button!
+    exporter.renderExportPopover();
+    const projBBtn = dom.exportShipCheckBanner.querySelector("#btn-run-full-ship-check") as unknown as MockDomNode;
+    expect(projBBtn).not.toBeNull();
+    expect(projBBtn.disabled).toBe(false);
+    projBBtn.click();
+    expect(runFullShipVerification).toHaveBeenCalledTimes(3);
+    shipResolvers.shift()!({
+      ok: true,
+      revision: 2,
+      verificationLevel: "gameplay_verified",
+      needsFullShipCheck: false,
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(dom.exportShipCheckBanner.classList.contains("is-pass")).toBe(true);
+  });
+
+  it("accumulates enhance_prompt_delta in memory during Creator Mode silentAutoEnhance without rewriting #composer-input or bloating the user chat bubble", async () => {
+    const byId = new Map<string, MockDomNode>();
+    const makeEl = (tag: string, id: string, initialClass = "") => {
+      const node = new MockDomNode(tag, id);
+      if (initialClass) node.className = initialClass;
+      byId.set(id, node);
+      return node;
+    };
+    vi.stubGlobal("document", {
+      createElement: (tag: string) => new MockDomNode(tag),
+      getElementById: (id: string) => byId.get(id) ?? null,
+      documentElement: { dataset: {} as Record<string, string> },
+      body: { dataset: {} as Record<string, string> },
+    });
+    vi.stubGlobal("window", { setInterval, clearInterval, setTimeout, clearTimeout });
+
+    const dom = {
+      composerInput: makeEl("textarea", "composer-input"),
+      btnComposerEnhance: makeEl("button", "btn-composer-enhance"),
+      composerEnhanceLabel: makeEl("span", "composer-enhance-label"),
+      btnComposerAutoEnhance: makeEl("button", "btn-composer-auto-enhance"),
+      btnComposerEffort: makeEl("button", "btn-composer-effort"),
+      btnComposerEnhanceUndo: makeEl("button", "btn-composer-enhance-undo", "hidden"),
+      chkNewProjAutoEnhance: makeEl("input", "chk-new-proj-auto-enhance"),
+      btnModeExecute: makeEl("button", "btn-mode-execute", "active"),
+      btnModePlan: makeEl("button", "btn-mode-plan"),
+      composerPlanBanner: makeEl("div", "composer-plan-banner", "hidden"),
+      composerAttachmentsRow: makeEl("div", "composer-attachments-row", "hidden"),
+      composerBox: makeEl("div", "composer-box"),
+      turnProgressBanner: makeEl("div", "turn-progress-banner"),
+      turnProgressLabel: makeEl("span", "turn-progress-label"),
+      btnCancelTurn: makeEl("button", "btn-cancel-turn"),
+      btnComposerSend: makeEl("button", "btn-composer-send"),
+      btnComposerAttach: makeEl("button", "btn-composer-attach"),
+      inpComposerFile: makeEl("input", "inp-composer-file"),
+      composerQueueBar: makeEl("div", "composer-queue-bar", "hidden"),
+      composerQueueTitle: makeEl("span", "composer-queue-title"),
+      composerQueueList: makeEl("div", "composer-queue-list"),
+      btnClearPromptQueue: makeEl("button", "btn-clear-prompt-queue"),
+      composerRetryBanner: makeEl("div", "composer-retry-banner", "hidden"),
+      composerRetryText: makeEl("span", "composer-retry-text"),
+      btnCancelAutoRetry: makeEl("button", "btn-cancel-auto-retry"),
+      btnChatCompact: makeEl("button", "btn-chat-compact"),
+      btnChatNew: makeEl("button", "btn-chat-new"),
+    };
+    const state = createWorkbenchState();
+    state.project.snapshot = {
+      projectSessionId: "99999999-9999-4999-8999-999999999999",
+      project: {
+        projectId: "proj-silent",
+        name: "Cloud Glider",
+        engineId: "three-3d",
+        skeletonId: "blank",
+        servingProfile: "standard-static",
+        createdAt: "2026-12-04T00:00:00.000Z",
+      },
+      workspaceDir: "/tmp/cloud-glider",
+      pointers: { projectId: "proj-silent", previewRev: null, casVersion: 1, workerEpoch: 1, publishedRev: null, publishedDigestLabel: null, updatedAt: "2026-12-04T00:00:00.000Z" },
+      syncState: { projectId: "proj-silent", syncedCasVersion: 1, activeAttemptId: null, updatedAt: "2026-12-04T00:00:00.000Z" },
+      bootstrapState: "uninitialized",
+      busyByOtherProcess: false,
+      needsRepair: false,
+      activeTurn: null,
+      revisions: [],
+      config: null,
+      assetsManifest: null,
+      preview: null,
+    };
+
+    const studioEventListeners: Array<(ev: Record<string, unknown>) => void> = [];
+    let resolveEnhance!: (value: { originalPrompt: string; enhancedPrompt: string }) => void;
+    const enhancePrompt = vi.fn(
+      () =>
+        new Promise<{ originalPrompt: string; enhancedPrompt: string }>((resolve) => {
+          resolveEnhance = resolve;
+        }),
+    );
+    const submitAgentTurn = vi.fn(async () => ({
+      attemptId: "att-silent-1",
+      committed: true,
+      keptRevision: 1,
+      revision: { revision: 1, summary: "Cloud glider v1" },
+      assistantMessage: "已生成云海滑翔首版",
+    }));
+    const addNote = vi.fn();
+    const showToast = vi.fn();
+    const i18n = createWorkbenchI18n({ initialLocale: "zh-CN", storage: null });
+    const uiMode = createUiModeController({ initialMode: "creator", storage: null });
+
+    const turns = createTurnController({
+      dom: dom as never,
+      uiMode,
+      desktop: {
+        enhancePrompt,
+        submitAgentTurn,
+        onStudioEvent: (cb: (ev: Record<string, unknown>) => void) => {
+          studioEventListeners.push(cb);
+          return () => {};
+        },
+      } as never,
+      stage: { getAbState: () => null, getCurrentPreview: () => null, getBridgeMode: () => "disconnected", getLastProjection: () => null } as never,
+      shell: {
+        isAnyWriteRunning: () => false,
+        showToast,
+        updateStatusChrome: vi.fn(),
+        isCurrentWorkspaceRevision: () => true,
+        setActiveTab: vi.fn(),
+        isSyncPendingSnapshot: () => false,
+        copyTextWithToast: vi.fn(),
+        writeClipboardText: vi.fn(),
+      },
+      state,
+      settings: { t: i18n.t, isAiReady: () => true, openAiSettingsModal: vi.fn() } as never,
+      skills: { closeSkillMentionPopover: vi.fn() } as never,
+      assets: { renderAssetsPanel: vi.fn() } as never,
+      preview: { hasUsableStageBox: () => false, mountPreviewRevision: vi.fn(async () => ({})) } as never,
+      projects: {
+        refreshSnapshot: vi.fn(async () => {
+          state.project.snapshot!.pointers.previewRev = 1;
+          return state.project.snapshot;
+        }),
+        refreshManagedProjects: vi.fn(async () => {}),
+        refreshStorageUsage: vi.fn(async () => {}),
+        renderBlankStageBanner: vi.fn(),
+      } as never,
+      revisions: { renderVersionPopover: vi.fn(), loadRevisionDiff: vi.fn(async () => {}), resetDiffComparison: vi.fn() } as never,
+      stream: {
+        addNote,
+        renderStream: vi.fn(),
+        renderLiveStream: vi.fn(),
+        expandLiveTimeline: vi.fn(),
+        refreshChatHistory: vi.fn(async () => {}),
+        getCurrentAiErrorContext: () => ({}),
+      } as never,
+      tuning: { renderTuningPanel: vi.fn(), syncDraftFromSnapshot: vi.fn(() => ({})), getDirtyPatch: () => ({}) } as never,
+    });
+    turns.bindEvents();
+
+    const shortIdea = "做一个云海滑翔冒险";
+    const verboseSpec =
+      "# 导演级云海滑翔冒险规格书\n## 首帧镜头\n阳光穿透云层，滑翔翼俯冲穿梭浮空岛屿。\n## 配色光影\n晴空钴蓝 + 暖金边光。";
+
+    dom.composerInput.value = shortIdea;
+    const submitPromise = turns.handleComposerSubmit();
+    await Promise.resolve();
+
+    expect(enhancePrompt).toHaveBeenCalledTimes(1);
+    const reqId = (enhancePrompt.mock.calls[0] as unknown as [{ requestId: string }])[0].requestId;
+    expect(showToast).toHaveBeenCalledWith("正在理解你的创意…", 3200);
+    expect(dom.turnProgressBanner.classList.contains("open")).toBe(true);
+    expect(dom.turnProgressLabel.textContent).toBe("正在理解你的创意…");
+    expect(dom.composerEnhanceLabel.textContent).toBe("正在理解你的创意…");
+
+    // Stream verbose director spec deltas while silentAutoEnhance is active
+    for (const chunk of ["# 导演级云海滑翔冒险规格书\n", "## 首帧镜头\n阳光穿透云层，滑翔翼俯冲穿梭浮空岛屿。"]) {
+      for (const cb of studioEventListeners) {
+        cb({
+          seq: 1,
+          projectId: "proj-silent",
+          projectSessionId: "99999999-9999-4999-8999-999999999999",
+          timestamp: new Date().toISOString(),
+          event: { type: "enhance_prompt_delta", requestId: reqId, delta: chunk, totalChars: chunk.length },
+        });
+      }
+      // #composer-input MUST NOT be overwritten with verbose spec deltas in Creator Mode!
+      expect(dom.composerInput.value).toBe(shortIdea);
+    }
+
+    resolveEnhance({ originalPrompt: shortIdea, enhancedPrompt: verboseSpec });
+    await submitPromise;
+
+    // Backend receives the enhanced director spec, while visible user chat bubble stays clean & concise
+    expect(submitAgentTurn).toHaveBeenCalledWith(
+      expect.objectContaining({ prompt: verboseSpec }),
+    );
+    expect(addNote).toHaveBeenCalledWith("user", shortIdea, expect.any(Object));
+    expect(addNote).not.toHaveBeenCalledWith("user", verboseSpec, expect.anything());
+    expect(dom.composerInput.value).toBe("");
+    expect(dom.turnProgressBanner.classList.contains("open")).toBe(false);
+    expect(dom.btnComposerSend.disabled).toBe(false);
+  });
 });

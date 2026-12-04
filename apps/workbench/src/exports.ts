@@ -53,9 +53,12 @@ export function createExportPopover(context: ExportPopoverContext) {
   const t = (key: I18nKey, params?: I18nParams) => context.settings.t(key, params);
   const localizedText = (node: HTMLElement, key?: I18nKey, params?: I18nParams) => setLocalizedText(node, t, key, params);
 
-  const requests = { factory: 0, cloud: 0, quick: 0, share: 0 };
+  const requests = { factory: 0, cloud: 0, quick: 0, shareSummary: 0, shipCheck: 0 };
   let fullShipCheckBusy = false;
+  let shipCheckOwnerSeq: number | null = null;
+  let shipCheckOwnerKey: string | null = null;
   const shipCheckVerifiedKeys = new Set<string>();
+  const shipCheckFailureMessages = new Map<string, string>();
   function beginExportRequest(kind: keyof typeof requests): () => boolean {
     const seq = ++requests[kind];
     const sessionId = projectState.snapshot?.projectSessionId;
@@ -65,8 +68,13 @@ export function createExportPopover(context: ExportPopoverContext) {
 
   function invalidateProjectOperations(): void {
     requests.quick++;
-    requests.share++;
+    requests.shareSummary++;
+    requests.shipCheck++;
     fullShipCheckBusy = false;
+    shipCheckOwnerSeq = null;
+    shipCheckOwnerKey = null;
+    shipCheckVerifiedKeys.clear();
+    shipCheckFailureMessages.clear();
     closeExportFactoryModal();
     closeCloudPublishModal();
   }
@@ -150,6 +158,7 @@ export function createExportPopover(context: ExportPopoverContext) {
       tone: "pass" | "warn" | "fail";
       message: string;
       showRunButton: boolean;
+      runButtonLabel?: string;
     } | null,
     target?: ReturnType<typeof getExportTarget>,
   ): void {
@@ -172,7 +181,9 @@ export function createExportPopover(context: ExportPopoverContext) {
       btn.id = "btn-run-full-ship-check";
       btn.className = "export-ship-check-btn";
       btn.disabled = fullShipCheckBusy;
-      btn.textContent = fullShipCheckBusy ? "正在运行发布前全量体检…" : "运行发布前全量体检";
+      btn.textContent = fullShipCheckBusy
+        ? "正在运行发布前全量体检…"
+        : (stateInfo.runButtonLabel ?? "运行发布前全量体检");
       btn.addEventListener("click", (e) => {
         e.stopPropagation();
         void handleRunFullShipVerification(target);
@@ -180,6 +191,13 @@ export function createExportPopover(context: ExportPopoverContext) {
       nodes.push(btn);
     }
     banner.replaceChildren(...nodes);
+  }
+
+  function formatShipCheckFailMessage(reasons?: readonly string[]): string {
+    const cleaned = (reasons ?? []).map((item) => item.trim()).filter(Boolean);
+    return cleaned.length > 0
+      ? `发布前全量体检未通过 · 点击重试：${cleaned.join("；")}`
+      : "发布前全量体检未通过 · 点击重试";
   }
 
   async function handleRunFullShipVerification(
@@ -190,46 +208,66 @@ export function createExportPopover(context: ExportPopoverContext) {
       shell.showToast("当前宿主版本暂不支持按需全量体检", 3200);
       return;
     }
-    const current = beginExportRequest("share");
+    const revKey = `${target.scope.projectSessionId}:${target.revision}`;
+    const current = beginExportRequest("shipCheck");
+    const ownerSeq = requests.shipCheck;
+    shipCheckOwnerSeq = ownerSeq;
+    shipCheckOwnerKey = revKey;
     fullShipCheckBusy = true;
     renderShipCheckBannerState(
-      { tone: "warn", message: "当前版本经快轨微调生成", showRunButton: true },
+      { tone: "warn", message: "正在运行发布前全量体检…", showRunButton: true },
       target,
     );
+    let failureMessage: string | undefined;
     try {
       const res = await desktop.runFullShipVerification({
         ...target.scope,
         revision: target.revision,
       });
-      if (!current()) return;
-      fullShipCheckBusy = false;
-      if (res.ok && !res.needsFullShipCheck) {
-        shipCheckVerifiedKeys.add(`${target.scope.projectSessionId}:${target.revision}`);
-        renderShipCheckBannerState(
-          { tone: "pass", message: "✅ 已通过双视口发布体检，可直接在线分享", showRunButton: false },
-          target,
-        );
-        await context.projects.refreshSnapshot(target.scope.projectSessionId);
-        shell.updateStatusChrome();
-        shell.showToast("✅ 已通过双视口发布体检，可直接在线分享", 3600);
-      } else {
-        const detail = res.reasons?.length ? `（${res.reasons.join("；")}）` : "";
-        renderShipCheckBannerState(
-          { tone: "fail", message: `发布前全量体检未通过${detail}`, showRunButton: true },
-          target,
-        );
-        shell.showToast(`发布前全量体检未通过${detail}`, 4200);
-      }
+      if (!res.ok || res.needsFullShipCheck) failureMessage = formatShipCheckFailMessage(res.reasons);
     } catch (err) {
-      if (!current()) return;
-      fullShipCheckBusy = false;
-      const msg = err instanceof Error ? err.message : String(err);
+      failureMessage = formatShipCheckFailMessage([err instanceof Error ? err.message : String(err)]);
+    } finally {
+      if (shipCheckOwnerSeq === ownerSeq) {
+        fullShipCheckBusy = false;
+        shipCheckOwnerSeq = null;
+        shipCheckOwnerKey = null;
+      }
+    }
+
+    if (!current()) return;
+    if (failureMessage) {
+      shipCheckVerifiedKeys.delete(revKey);
+      shipCheckFailureMessages.set(revKey, failureMessage);
+    } else {
+      shipCheckVerifiedKeys.add(revKey);
+      shipCheckFailureMessages.delete(revKey);
+    }
+
+    const selected = getExportTarget();
+    if (selected?.revision !== target.revision) {
+      refreshExportShipReadiness(selected);
+      return;
+    }
+    // Earlier summary responses describe evidence from before this check.
+    requests.shareSummary++;
+    if (failureMessage) {
       renderShipCheckBannerState(
-        { tone: "fail", message: `发布前体检异常：${msg}`, showRunButton: true },
+        { tone: "fail", message: failureMessage, showRunButton: true, runButtonLabel: "重试发布前全量体检" },
         target,
       );
-      shell.showToast(`发布前体检失败：${msg}`, 4200);
+      shell.showToast(failureMessage, 4200);
+      return;
     }
+
+    renderShipCheckBannerState(
+      { tone: "pass", message: "✅ 已通过双视口发布体检，可直接在线分享", showRunButton: false },
+      target,
+    );
+    await context.projects.refreshSnapshot(target.scope.projectSessionId).catch(() => {});
+    if (!current() || getExportTarget()?.revision !== target.revision) return;
+    shell.updateStatusChrome();
+    shell.showToast("✅ 已通过双视口发布体检，可直接在线分享", 3600);
   }
 
   function refreshExportShipReadiness(target: ReturnType<typeof getExportTarget>): void {
@@ -241,6 +279,7 @@ export function createExportPopover(context: ExportPopoverContext) {
     const revKey = `${target.scope.projectSessionId}:${target.revision}`;
     const revRecord = snap.revisions.find((r) => r.revision === target.revision);
     const revVerificationLevel = (revRecord as { verificationLevel?: string } | undefined)?.verificationLevel;
+    const localFailed = !shipCheckVerifiedKeys.has(revKey) && revVerificationLevel === "failed";
     const localFastTrack =
       !shipCheckVerifiedKeys.has(revKey) &&
       Boolean(
@@ -248,7 +287,23 @@ export function createExportPopover(context: ExportPopoverContext) {
         revRecord?.verificationTrack === "fast_tweak" ||
         revVerificationLevel === "boot_smoke_only",
       );
-    if (localFastTrack) {
+    const cachedFail = shipCheckFailureMessages.get(revKey);
+    if (fullShipCheckBusy && shipCheckOwnerKey === revKey) {
+      renderShipCheckBannerState(
+        { tone: "warn", message: "正在运行发布前全量体检…", showRunButton: true },
+        target,
+      );
+    } else if (cachedFail || localFailed) {
+      renderShipCheckBannerState(
+        {
+          tone: "fail",
+          message: cachedFail ?? formatShipCheckFailMessage(),
+          showRunButton: true,
+          runButtonLabel: "重试发布前全量体检",
+        },
+        target,
+      );
+    } else if (localFastTrack) {
       renderShipCheckBannerState(
         { tone: "warn", message: "当前版本经快轨微调生成", showRunButton: true },
         target,
@@ -261,27 +316,33 @@ export function createExportPopover(context: ExportPopoverContext) {
     }
 
     if (typeof desktop.getShareSummary !== "function") return;
-    const current = beginExportRequest("share");
+    const current = beginExportRequest("shareSummary");
     void desktop
       .getShareSummary({
         ...target.scope,
         revision: target.revision,
       })
       .then((summary) => {
-        if (!current()) return;
+        if (!current() || getExportTarget()?.revision !== target.revision) return;
+        if (fullShipCheckBusy && shipCheckOwnerKey === revKey) return;
         if (summary.readiness.recommendsFullShipCheck) {
           shipCheckVerifiedKeys.delete(revKey);
           const isFail = summary.readiness.status === "failed" || !summary.readiness.readyForInstantShare;
+          const failMessage =
+            shipCheckFailureMessages.get(revKey) ??
+            formatShipCheckFailMessage(summary.readiness.reasonZh ? [summary.readiness.reasonZh] : undefined);
           renderShipCheckBannerState(
             {
               tone: isFail ? "fail" : "warn",
-              message: isFail ? (summary.readiness.reasonZh || "当前版本尚未通过发布体检") : "当前版本经快轨微调生成",
+              message: isFail ? failMessage : "当前版本经快轨微调生成",
               showRunButton: true,
+              ...(isFail ? { runButtonLabel: "重试发布前全量体检" } : {}),
             },
             target,
           );
         } else if (summary.readiness.readyForInstantShare) {
           shipCheckVerifiedKeys.add(revKey);
+          shipCheckFailureMessages.delete(revKey);
           renderShipCheckBannerState(
             { tone: "pass", message: "✅ 已通过双视口发布体检，可直接在线分享", showRunButton: false },
             target,

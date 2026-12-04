@@ -1,3 +1,4 @@
+import { constants as fsConstants } from "node:fs";
 import { copyFile, lstat, mkdir, readdir, readFile, realpath, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -8,9 +9,7 @@ import {
   STUDIO_ENGINE_CATALOG,
   DesignConstraintsSchema,
   GameConfigSchema,
-  inferArtifactContentType,
   isOfflineArtSourcePath,
-  type ArtifactFileEntry,
   type BuiltArtifact,
   type EngineAdapter,
   type EngineEnvironmentStatus,
@@ -21,10 +20,13 @@ import {
   type ValidationReport,
 } from "@pressmake/protocol";
 import {
-  captureBuildSource,
   normalizeAndHashManifest,
+  captureBuildSourceSinglePass,
+  assertNoPortablePathCollisions,
+  listCapturedBuildOutputs,
+  runBoundedParallel,
+  writeFileExclusiveTracked,
   readVerifiedBuildSource,
-  sha256FileStreaming,
   type BuildSourceEntry,
 } from "@pressmake/protocol/node";
 
@@ -96,7 +98,7 @@ const THREE_RUNTIME_IMPORTS = new Set([
   `${THREE_RUNTIME_PACKAGE}/mirror-water`,
 ]);
 const RESERVED_STATIC_ASSET_NAMES_LOWER = new Set(["main.js", "style.css"]);
-
+const BUILD_IO_CONCURRENCY = 8;
 const REQUIRED_FILES = [
   "index.html",
   "src/main.ts",
@@ -109,7 +111,6 @@ const REQUIRED_FILES = [
 function createConstrainedResolverPlugin(
   canonicalSourceRoot: string,
   canonicalThreeRoot: string,
-  engineNodeModulesDir: string,
   canonicalSdkRoot: string | null,
   canonicalRuntimeRoot: string | null,
   resolveBaseDir: string,
@@ -423,7 +424,6 @@ export class Three3DEngineAdapter implements EngineAdapter {
             createConstrainedResolverPlugin(
               canonicalRoot,
               canonicalThree,
-              this.engineNodeModules,
               canonicalSdkRoot,
               canonicalRuntimeRoot,
               this.resolveBaseDir,
@@ -466,22 +466,31 @@ export class Three3DEngineAdapter implements EngineAdapter {
   async build(stagingDir: string, outDir: string, limits: RunLimits): Promise<BuiltArtifact> {
     const start = Date.now();
     const assetsOut = path.join(outDir, "assets");
-    await mkdir(assetsOut, { recursive: true });
+    await mkdir(outDir, { recursive: true });
 
     const canonicalStaging = await realpath(stagingDir);
+    const canonicalOutDir = await realpath(outDir);
     const canonicalThree = await realpath(path.join(this.engineNodeModules, "three"));
     const canonicalSdkRoot = await realpath(path.join(this.engineNodeModules, GAME_SDK_PACKAGE)).catch(() => null);
     const canonicalRuntimeRoot = await realpath(path.join(this.engineNodeModules, THREE_RUNTIME_PACKAGE)).catch(() => null);
 
-    const { entries: immutableSourceFiles, sourceRev: builtFromSourceRev } =
-      await captureBuildSource(canonicalStaging, (relative) => {
+    const {
+      entries: immutableSourceFiles,
+      sourceRev: builtFromSourceRev,
+      writtenOutputs,
+    } = await captureBuildSourceSinglePass(
+      canonicalStaging,
+      canonicalOutDir,
+      (relative) => {
         if (!relative.startsWith("assets/") || isOfflineArtSourcePath(relative)) return undefined;
         const assetRel = relative.slice("assets/".length);
         if (RESERVED_STATIC_ASSET_NAMES_LOWER.has(assetRel.toLowerCase())) {
           throw new Error(`Static asset "assets/${assetRel}" conflicts with reserved generated bundle filename`);
         }
-        return path.join(assetsOut, assetRel);
-      }, limits.signal);
+        return `assets/${assetRel}`;
+      },
+      limits.signal,
+    );
 
     const indexHtml = immutableSourceFiles.get("index.html");
     const styleCss = immutableSourceFiles.get("src/style.css");
@@ -506,7 +515,6 @@ export class Three3DEngineAdapter implements EngineAdapter {
           createConstrainedResolverPlugin(
             canonicalStaging,
             canonicalThree,
-            this.engineNodeModules,
             canonicalSdkRoot,
             canonicalRuntimeRoot,
             this.resolveBaseDir,
@@ -519,34 +527,48 @@ export class Three3DEngineAdapter implements EngineAdapter {
     );
 
     if (result.metafile) {
-      for (const inputKey of Object.keys(result.metafile.inputs)) {
-        if (inputKey.startsWith("pressmake-immutable-src:")) continue;
-        const realInput = await realpath(path.resolve(canonicalStaging, inputKey));
-        if (
-          !isInsideDir(realInput, canonicalStaging) &&
-          !isInsideDir(realInput, canonicalThree) &&
-          (!canonicalSdkRoot || !isInsideDir(realInput, canonicalSdkRoot)) &&
-          (!canonicalRuntimeRoot || !isInsideDir(realInput, canonicalRuntimeRoot))
-        ) {
-          throw new Error(`esbuild read unauthorized input outside sealed root: ${inputKey}`);
-        }
-      }
+      const externalInputs = Object.keys(result.metafile.inputs).filter(
+        (inputKey) => !inputKey.startsWith("pressmake-immutable-src:"),
+      );
+      await runBoundedParallel(
+        externalInputs,
+        BUILD_IO_CONCURRENCY,
+        async (inputKey) => {
+          limits.signal?.throwIfAborted();
+          const realInput = await realpath(path.resolve(canonicalStaging, inputKey));
+          if (
+            !isInsideDir(realInput, canonicalStaging) &&
+            !isInsideDir(realInput, canonicalThree) &&
+            (!canonicalSdkRoot || !isInsideDir(realInput, canonicalSdkRoot)) &&
+            (!canonicalRuntimeRoot || !isInsideDir(realInput, canonicalRuntimeRoot))
+          ) {
+            throw new Error(`esbuild read unauthorized input outside sealed root: ${inputKey}`);
+          }
+        },
+        limits.signal,
+      );
     }
 
     for (const w of result.warnings) {
       warnings.push(w.text);
     }
 
-    await writeFile(path.join(outDir, "index.html"), await readVerifiedBuildSource(indexHtml));
-    await writeFile(path.join(assetsOut, "style.css"), await readVerifiedBuildSource(styleCss));
+    const [indexBytes, styleBytes] = await Promise.all([
+      readVerifiedBuildSource(indexHtml),
+      readVerifiedBuildSource(styleCss),
+    ]);
+    const generated = [
+      { relative: "index.html", data: indexBytes, digest: indexHtml.sha256Hex },
+      { relative: "assets/style.css", data: styleBytes, digest: styleCss.sha256Hex },
+    ];
+    await runBoundedParallel(generated, 2, async ({ relative, data, digest }) => {
+      writtenOutputs.set(relative, await writeFileExclusiveTracked(path.join(canonicalOutDir, relative), data, digest));
+    }, limits.signal);
 
-    const relFiles = await listRelativeFilesNoSymlinks(outDir);
-    const files: ArtifactFileEntry[] = [];
+    const files = await listCapturedBuildOutputs(canonicalOutDir, writtenOutputs, limits.signal);
     let totalBytes = 0;
-    for (const rel of relFiles) {
-      const hash = await sha256FileStreaming(path.join(outDir, rel), limits.signal);
-      totalBytes += hash.bytes;
-      files.push({ path: rel, ...hash, contentType: inferArtifactContentType(rel) });
+    for (const file of files) {
+      totalBytes += file.bytes;
     }
 
     const hashed = normalizeAndHashManifest({
@@ -757,43 +779,44 @@ async function validateJsonSchema(
   }
 }
 
-async function copyRecursiveNoSymlinks(src: string, dest: string): Promise<void> {
-  await mkdir(dest, { recursive: true });
-  const entries = await readdir(src, { withFileTypes: true });
-  for (const entry of entries) {
-    const s = path.join(src, entry.name);
-    const d = path.join(dest, entry.name);
-    const st = await lstat(s);
-    if (st.isSymbolicLink()) {
-      throw new Error(`Symlink forbidden while copying: ${s}`);
-    }
-    if (st.isDirectory()) {
-      await copyRecursiveNoSymlinks(s, d);
-    } else if (st.isFile()) {
-      await copyFile(s, d);
-    }
-  }
-}
-
-async function listRelativeFilesNoSymlinks(rootDir: string): Promise<string[]> {
-  const out: string[] = [];
+async function copyRecursiveNoSymlinks(src: string, dest: string, signal?: AbortSignal): Promise<void> {
+  const relDirs: string[] = [];
+  const relFiles: string[] = [];
   async function walk(dir: string): Promise<void> {
+    signal?.throwIfAborted();
     const entries = await readdir(dir, { withFileTypes: true });
     for (const entry of entries) {
+      signal?.throwIfAborted();
       const full = path.join(dir, entry.name);
       const st = await lstat(full);
       if (st.isSymbolicLink()) {
-        throw new Error(`Symlink forbidden inside build directory: ${full}`);
+        throw new Error(`Symlink forbidden while copying: ${full}`);
       }
+      const rel = path.relative(src, full).split(path.sep).join("/");
       if (st.isDirectory()) {
+        relDirs.push(rel);
         await walk(full);
       } else if (st.isFile()) {
-        out.push(path.relative(rootDir, full).split(path.sep).join("/"));
+        relFiles.push(rel);
       }
     }
   }
-  await walk(rootDir);
-  return out.sort();
+  await walk(src);
+  assertNoPortablePathCollisions(relFiles);
+  await mkdir(dest, { recursive: true });
+  for (const relDir of relDirs.sort()) {
+    signal?.throwIfAborted();
+    await mkdir(path.join(dest, relDir), { recursive: true });
+  }
+  await runBoundedParallel(
+    relFiles,
+    BUILD_IO_CONCURRENCY,
+    async (rel) => {
+      signal?.throwIfAborted();
+      await copyFile(path.join(src, rel), path.join(dest, rel), fsConstants.COPYFILE_EXCL);
+    },
+    signal,
+  );
 }
 
 async function runEsbuildCancellable(

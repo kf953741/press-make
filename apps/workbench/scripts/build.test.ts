@@ -1,10 +1,11 @@
 import { execFile } from "node:child_process";
-import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { afterEach, beforeEach, expect, it } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { assembleHtmlEntry, watchPartialsTree } from "./build.mjs";
 
 const exec = promisify(execFile);
 const script = fileURLToPath(new URL("./build.mjs", import.meta.url));
@@ -49,4 +50,171 @@ it("builds the dev Workbench with linked external sourcemaps for both bundles", 
   };
   expect(webglMap.version).toBe(3);
   expect(webglMap.sources.some((source) => /(?:^|[\\/])src[\\/]glb-webgl\.ts$/.test(source))).toBe(true);
+});
+
+it("assembles nested HTML partials recursively while preserving indentation", async () => {
+  const rootDir = path.join(outDir, "site");
+  const nestedDir = path.join(rootDir, "partials", "modals", "deep");
+  await mkdir(nestedDir, { recursive: true });
+  await writeFile(
+    path.join(rootDir, "index.html"),
+    [
+      "<html>",
+      "  <body>",
+      "    <!-- @include partials/modals/shell.html -->",
+      "  </body>",
+      "</html>",
+      "",
+    ].join("\n"),
+    "utf8",
+  );
+  await writeFile(
+    path.join(rootDir, "partials", "modals", "shell.html"),
+    [
+      '<section id="modal-shell">',
+      "  <!-- @include ./deep/badge.html -->",
+      "</section>",
+      "",
+    ].join("\n"),
+    "utf8",
+  );
+  await writeFile(
+    path.join(nestedDir, "badge.html"),
+    '<span id="nested-badge">Ready</span>\n',
+    "utf8",
+  );
+
+  const html = assembleHtmlEntry(path.join(rootDir, "index.html"), { rootDir });
+  expect(html).not.toContain("@include");
+  expect(html).toContain('    <section id="modal-shell">');
+  expect(html).toContain('      <span id="nested-badge">Ready</span>');
+  expect(html).toContain("    </section>");
+});
+
+it("rejects lexical traversal, symlink escapes (file, directory, entry), and circular includes", async () => {
+  const rootDir = path.join(outDir, "root");
+  const outsideDir = path.join(outDir, "outside");
+  const partialsDir = path.join(rootDir, "partials");
+  await mkdir(partialsDir, { recursive: true });
+  await mkdir(outsideDir, { recursive: true });
+  await writeFile(path.join(outsideDir, "secret.html"), "<p>TOP SECRET</p>\n", "utf8");
+
+  // 1. Lexical traversal outside rootDir
+  await writeFile(
+    path.join(rootDir, "index-lexical.html"),
+    "<div><!-- @include ../outside/secret.html --></div>\n",
+    "utf8",
+  );
+  expect(() =>
+    assembleHtmlEntry(path.join(rootDir, "index-lexical.html"), { rootDir }),
+  ).toThrow(/escapes root directory/);
+
+  // 2. File symlink inside partials/ pointing outside rootDir
+  await symlink(path.join(outsideDir, "secret.html"), path.join(partialsDir, "evil-file.html"));
+  await writeFile(
+    path.join(rootDir, "index-file-symlink.html"),
+    "<div><!-- @include partials/evil-file.html --></div>\n",
+    "utf8",
+  );
+  expect(() =>
+    assembleHtmlEntry(path.join(rootDir, "index-file-symlink.html"), { rootDir }),
+  ).toThrow(/symlink escapes root directory/);
+
+  // 3. Directory symlink inside partials/ pointing outside rootDir
+  await symlink(outsideDir, path.join(partialsDir, "evil-dir"));
+  await writeFile(
+    path.join(rootDir, "index-dir-symlink.html"),
+    "<div><!-- @include partials/evil-dir/secret.html --></div>\n",
+    "utf8",
+  );
+  expect(() =>
+    assembleHtmlEntry(path.join(rootDir, "index-dir-symlink.html"), { rootDir }),
+  ).toThrow(/symlink escapes root directory/);
+
+  // 4. Entry file itself is a symlink escaping rootDir
+  await symlink(path.join(outsideDir, "secret.html"), path.join(rootDir, "entry-link.html"));
+  expect(() =>
+    assembleHtmlEntry(path.join(rootDir, "entry-link.html"), { rootDir }),
+  ).toThrow(/symlink escapes root directory/);
+
+  // 5. Circular include via internal symlink inside rootDir
+  await writeFile(
+    path.join(partialsDir, "cycle-a.html"),
+    "<!-- @include ./cycle-link.html -->\n",
+    "utf8",
+  );
+  await symlink(path.join(partialsDir, "cycle-a.html"), path.join(partialsDir, "cycle-link.html"));
+  await writeFile(
+    path.join(rootDir, "index-cycle.html"),
+    "<!-- @include partials/cycle-a.html -->\n",
+    "utf8",
+  );
+  expect(() =>
+    assembleHtmlEntry(path.join(rootDir, "index-cycle.html"), { rootDir }),
+  ).toThrow(/Circular HTML @include/);
+});
+
+it("watches src/partials recursively and gracefully falls back to per-directory watchers when recursive watch is unavailable", async () => {
+  const partialsRoot = path.join(outDir, "partials");
+  const nestedSub = path.join(partialsRoot, "modals", "nested");
+  await mkdir(nestedSub, { recursive: true });
+  await writeFile(path.join(nestedSub, "card.html"), "<div>card</div>\n", "utf8");
+
+  // 1. Recursive mode passes { recursive: true }, notifies on nested .html changes, ignores non-.html
+  const recursiveChanges: Array<string | null> = [];
+  let recursiveListener: ((event: string, filename: string | null) => void) | undefined;
+  const recursiveClose = vi.fn();
+  const watchRecursiveMock = vi.fn((_dir: string, opts: unknown, cb: (event: string, filename: string | null) => void) => {
+    expect(opts).toEqual({ recursive: true });
+    recursiveListener = cb;
+    return { on: vi.fn(), close: recursiveClose };
+  });
+
+  const handleRecursive = watchPartialsTree(partialsRoot, (name) => recursiveChanges.push(name), {
+    watchFn: watchRecursiveMock as never,
+  });
+  expect(handleRecursive?.mode).toBe("recursive");
+  recursiveListener?.("change", "modals/nested/card.html");
+  recursiveListener?.("change", "modals/nested/.DS_Store");
+  expect(recursiveChanges).toEqual(["modals/nested/card.html"]);
+  handleRecursive?.close();
+  expect(recursiveClose).toHaveBeenCalledTimes(1);
+
+  // 2. Fallback mode when recursive watch throws ERR_FEATURE_UNAVAILABLE_ON_PLATFORM
+  const fallbackChanges: Array<string | null> = [];
+  const watchedDirs = new Map<string, { cb: (event: string, filename: string | null) => void; close: ReturnType<typeof vi.fn> }>();
+  const watchFallbackMock = vi.fn(
+    (
+      dir: string,
+      optsOrCb: { recursive?: boolean } | ((event: string, filename: string | null) => void),
+      maybeCb?: (event: string, filename: string | null) => void,
+    ) => {
+      if (typeof optsOrCb === "object" && optsOrCb?.recursive) {
+        const err = new Error("recursive watch unsupported") as Error & { code: string };
+        err.code = "ERR_FEATURE_UNAVAILABLE_ON_PLATFORM";
+        throw err;
+      }
+      const cb = (typeof optsOrCb === "function" ? optsOrCb : maybeCb)!;
+      const close = vi.fn();
+      watchedDirs.set(dir, { cb, close });
+      return { on: vi.fn(), close };
+    },
+  );
+
+  const handleFallback = watchPartialsTree(partialsRoot, (name) => fallbackChanges.push(name), {
+    watchFn: watchFallbackMock as never,
+  });
+  expect(handleFallback?.mode).toBe("fallback");
+  expect(watchedDirs.has(partialsRoot)).toBe(true);
+  expect(watchedDirs.has(path.join(partialsRoot, "modals"))).toBe(true);
+  expect(watchedDirs.has(nestedSub)).toBe(true);
+
+  watchedDirs.get(nestedSub)!.cb("change", "card.html");
+  watchedDirs.get(nestedSub)!.cb("change", "notes.txt");
+  expect(fallbackChanges).toEqual(["card.html"]);
+
+  handleFallback?.close();
+  for (const entry of watchedDirs.values()) {
+    expect(entry.close).toHaveBeenCalledTimes(1);
+  }
 });

@@ -692,6 +692,7 @@ async function runPackagedSmokeVerification(params: {
   secretStore: SecretStore;
   isPackaged: boolean;
   playtest: ElectronPlaytestRunner;
+  aiRuntime: DesktopAiRuntime;
   preloadPath: string;
   rendererDir: string;
   driveHelperPath?: string;
@@ -965,6 +966,48 @@ async function runPackagedSmokeVerification(params: {
       `committed=${v1Res.committed}, rev=${v1Res.revision?.revision}, projectJournalMode=${projectJournalMode}, err=${v1Res.errorMessage ?? "none"}, assertions=${JSON.stringify(v1Res.evidence?.assertions.filter((a) => !a.passed) ?? [])}`,
     );
 
+    // Use the real editing-turn RPC and browser sandbox without invoking an external model.
+    const originalRunAgentTurn = params.aiRuntime.runAgentTurn;
+    let interactiveSmokePassed = false;
+    try {
+      params.aiRuntime.runAgentTurn = async (turn, _onEvent, signal, playSession) => {
+        if (!playSession || !turn.initialSnapshot) throw new Error("Interactive playtest callback is unavailable");
+        const opened = await playSession({ action: "open", viewport: "mobile", signal });
+        const sessionId = opened.sessionId;
+        if (!opened.ok || !sessionId) throw new Error(opened.errorMessage ?? "Interactive playtest did not open");
+        let acted;
+        let captured;
+        let closed;
+        try {
+          acted = await playSession({ action: "act", sessionId, actions: [
+            { type: "click", selector: "#btn-start" }, { type: "wait", ms: 180 },
+          ], signal });
+          captured = await playSession({ action: "capture", sessionId, signal });
+        } finally {
+          closed = await playSession({ action: "close", sessionId, signal });
+        }
+        interactiveSmokePassed = opened.snapshot?.phase === "menu" && acted.ok && acted.snapshot?.phase === "playing" &&
+          captured.ok && captured.viewport === "mobile" &&
+          captured.screenshotDataUrls?.[0]?.startsWith("data:image/png;base64,") === true && closed.closed === true;
+        return {
+          attemptId: turn.request.attemptId, disposition: "cancelled", settled: false, cancelled: true,
+          finalText: "", inputTokens: 0, outputTokens: 0, costUsd: 0,
+          provider: "smoke", modelId: "smoke", snapshot: turn.initialSnapshot,
+        };
+      };
+      const interactiveTurn = await params.worker.call<TurnExecutionResult>("submitAgentTurn", {
+        projectId: stateAfterV1.project.projectId,
+        projectSessionId: stateAfterV1.projectSessionId,
+        expectedRevision: 1,
+        expectedCasVersion: stateAfterV1.pointers.casVersion,
+        prompt: "Verify the mobile Start control in an interactive play session.",
+      });
+      record("native_interactive_play_session", interactiveSmokePassed && !interactiveTurn.committed,
+        interactiveSmokePassed ? "Mobile touch opened Start, captured a PNG, and closed the session" : interactiveTurn.errorMessage ?? "Failed to capture the playing state");
+    } finally {
+      params.aiRuntime.runAgentTurn = originalRunAgentTurn;
+    }
+
     // 5. Desktop preview server (`frame-ancestors pressmake://workbench`) + real cross-origin iframe mount + subframe IPC & WebRTC isolation!
     const preview = (await params.win.webContents.executeJavaScript(
       `window.pressmakeDesktop.startPreview({ projectId: ${JSON.stringify(createdSnap.project.projectId)}, projectSessionId: ${JSON.stringify(createdSnap.projectSessionId)} })`,
@@ -1103,30 +1146,39 @@ async function runPackagedSmokeVerification(params: {
         params.win.webContents.setZoomFactor(zoom);
         for (const mobile of [false, true]) {
           // Strictly clear prior selection & assert null BEFORE sending mouseDown/mouseUp so stale hits can NEVER carry over!
-          const clearedBefore = (await params.win.webContents.executeJavaScript(`(async () => {
+          const clearedBefore = (await params.win.webContents.executeJavaScript(`(() => {
             const api = window.__PM_WORKBENCH_TEST__;
             api.clearSelection();
             api.setMobileAspect(${mobile});
             api.setPickMode(true);
-            await new Promise((r) => setTimeout(r, 220));
             return api.getState().selectedObject === null;
           })()`)) as boolean;
           const targetCoords = (await params.win.webContents.executeJavaScript(`(async () => {
             const api = window.__PM_WORKBENCH_TEST__;
-            let boat = null;
-            for (let i = 0; i < 20; i++) {
+            const frame = document.getElementById("stage-frame");
+            const frameBox = frame.parentElement;
+            const deadline = Date.now() + 4000;
+            let ratioOk = false;
+            while (Date.now() < deadline) {
+              const rect = api.getStageBoxRect();
+              const ratio = rect.height > 0 ? rect.width / rect.height : 0;
+              ratioOk = Math.abs(ratio - (${mobile} ? 9 / 16 : 16 / 9)) <= 0.03;
               const proj = api.getLastProjection();
-              const found = proj?.objects?.find((o) => o.objectId === "hero-sailboat" && o.screenBounds);
-              if (found) { boat = found; break; }
-              await new Promise((r) => setTimeout(r, 80));
+              const viewportMatches = proj?.viewport &&
+                Math.abs(proj.viewport.cssWidth - frame.clientWidth) <= 2 &&
+                Math.abs(proj.viewport.cssHeight - frame.clientHeight) <= 2;
+              // Read the projection after the iframe has resized and its width transition has settled.
+              if (ratioOk && viewportMatches && !frameBox.getAnimations().some((a) => a.playState === "running")) {
+                const boat = proj.objects.find((o) => o.objectId === "hero-sailboat" && o.screenBounds);
+                if (boat) {
+                  const cssX = rect.left + (boat.screenBounds.x + boat.screenBounds.w / 2) * rect.width;
+                  const cssY = rect.top + (boat.screenBounds.y + boat.screenBounds.h / 2) * rect.height;
+                  return { ok: true, ratioOk, cssX, cssY };
+                }
+              }
+              await new Promise((r) => setTimeout(r, 40));
             }
-            const rect = api.getStageBoxRect();
-            const ratio = rect.height > 0 ? rect.width / rect.height : 0;
-            const ratioOk = !${mobile} || Math.abs(ratio - 9 / 16) <= 0.03;
-            if (!boat?.screenBounds) return { ok: false, ratioOk, cssX: 0, cssY: 0 };
-            const cssX = rect.left + (boat.screenBounds.x + boat.screenBounds.w / 2) * rect.width;
-            const cssY = rect.top + (boat.screenBounds.y + boat.screenBounds.h / 2) * rect.height;
-            return { ok: true, ratioOk, cssX, cssY };
+            return { ok: false, ratioOk, cssX: 0, cssY: 0 };
           })()`)) as { ok: boolean; ratioOk: boolean; cssX: number; cssY: number };
 
           let hitId: string | null = null;
@@ -2406,6 +2458,7 @@ async function bootstrapDesktopApp(): Promise<void> {
     engineOptions: paths.engineOptions,
     enginesOptions: effectiveEnginesOptions,
     playtest,
+    createPlaySessionManager: (onClosed) => playtest.createPlaySessionManager(onClosed),
     libraryRoots: aiRuntime.getLibraryRoots(),
     aiRuntime,
   });
@@ -2515,6 +2568,7 @@ async function bootstrapDesktopApp(): Promise<void> {
       secretStore,
       isPackaged: paths.isPackaged,
       playtest,
+      aiRuntime,
       preloadPath: paths.preloadPath,
       rendererDir: paths.rendererDir,
       ...(paths.driveHelperPath ? { driveHelperPath: paths.driveHelperPath } : {}),

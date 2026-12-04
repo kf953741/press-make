@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { constants as fsConstants, createReadStream, createWriteStream } from "node:fs";
+import { closeSync, constants as fsConstants, createReadStream, createWriteStream, fstatSync, openSync, readSync } from "node:fs";
 import {
   chmod,
   copyFile,
@@ -39,34 +39,224 @@ import {
   type ServingProfile,
 } from "@pressmake/protocol";
 import {
+  assertNoPortablePathCollisions,
   listTrackedSourceFiles,
+  runBoundedParallel,
   normalizeAndHashManifest,
   sha256FileStreaming,
   sha256Hex,
-  verifyBuiltArtifactOnDisk,
 } from "@pressmake/protocol/node";
 import {
   SandboxViolationError,
   assertLocalNonNetworkRoot,
   assertNoSymlinkPath,
-  ensureParentDirsNoSymlink,
+  assertNoSymlinkPathSync,
+  isForbiddenWorkspaceSegment,
   isOutsideRoot,
   openVerifiedRegularFile,
   readRegularFileBounded,
   renameWithWindowsRetry,
-  resolveWorkspacePath,
 } from "./sandbox.js";
 
 import { isProcessAlive } from "./lock.js";
 
 // Darwin statfs(2) filesystem type for locally mounted APFS volumes.
 const DARWIN_APFS_TYPE = 26;
+const DARWIN_COW_MIN_BYTES = 1024 * 1024;
+const IO_CONCURRENCY = 8;
+const DARWIN_COW_CONCURRENCY = 4;
 const EXTERNAL_STAGING_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 const O_NOFOLLOW = fsConstants.O_NOFOLLOW ?? 0;
+
+const verifiedManifestBlobMode = new WeakMap<SourceSnapshotManifest, boolean>();
+
+/**
+ * Rejects case-equivalent duplicate file paths and file/directory conflicts upfront
+ * before starting parallel copies (protects case-insensitive macOS APFS and Windows NTFS).
+ */
+export function assertNoCaseEquivalentPaths(relPaths: readonly string[]): void {
+  try {
+    assertNoPortablePathCollisions(relPaths);
+  } catch (err) {
+    throw new SandboxViolationError(err instanceof Error ? err.message : String(err));
+  }
+}
+
+export { runBoundedParallel } from "@pressmake/protocol/node";
+
+async function verifyCanonicalWorkspaceRoot(targetDir: string): Promise<string> {
+  assertLocalNonNetworkRoot(targetDir);
+  await assertNoSymlinkPath(targetDir, { leaf: "directory" });
+  const expectedRoot = await lstat(targetDir, { bigint: true });
+  const canonicalRoot = await realpath(targetDir);
+  assertLocalNonNetworkRoot(canonicalRoot);
+  const actualRoot = await lstat(canonicalRoot, { bigint: true });
+  if (
+    !expectedRoot.isDirectory() ||
+    !actualRoot.isDirectory() ||
+    expectedRoot.dev !== actualRoot.dev ||
+    expectedRoot.ino !== actualRoot.ino
+  ) {
+    throw new SandboxViolationError(`Workspace root changed during path resolution: ${targetDir}`);
+  }
+  return canonicalRoot;
+}
+
+async function ensureUniqueParentDirsNoSymlink(
+  canonicalRoot: string,
+  relPaths: readonly string[],
+  signal?: AbortSignal,
+  enforceWorkspaceSegments = true,
+): Promise<void> {
+  const uniqueDirs = new Set<string>();
+  for (const rel of relPaths) {
+    const normalized = assertSafeRelativePosixPath(rel);
+    const segments = normalized.split("/");
+    if (enforceWorkspaceSegments) {
+      for (let i = 0; i < segments.length; i++) {
+        const seg = segments[i]!;
+        if (isForbiddenWorkspaceSegment(seg, i === 0)) {
+          throw new SandboxViolationError(`Access to restricted directory/segment "${seg}" is forbidden`);
+        }
+      }
+    }
+    const candidate = path.resolve(canonicalRoot, normalized);
+    if (isOutsideRoot(path.relative(canonicalRoot, candidate))) {
+      throw new SandboxViolationError(`Path escapes workspace root: ${rel}`);
+    }
+    for (let i = 1; i < segments.length; i++) {
+      uniqueDirs.add(segments.slice(0, i).join("/"));
+    }
+  }
+  const sortedDirs = [...uniqueDirs].sort();
+  for (const relDir of sortedDirs) {
+    signal?.throwIfAborted();
+    const absDir = path.join(canonicalRoot, relDir);
+    try {
+      const st = await lstat(absDir);
+      if (st.isSymbolicLink()) {
+        throw new SandboxViolationError(`Symlink parent directory forbidden: ${relDir}`);
+      }
+      if (!st.isDirectory()) {
+        throw new SandboxViolationError(`Parent path segment "${relDir}" is not a directory`);
+      }
+    } catch (err) {
+      if (err instanceof SandboxViolationError) throw err;
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+        try {
+          await mkdir(absDir);
+        } catch (mkdirErr) {
+          if ((mkdirErr as NodeJS.ErrnoException).code !== "EEXIST") throw mkdirErr;
+        }
+        const st = await lstat(absDir);
+        if (st.isSymbolicLink() || !st.isDirectory()) {
+          throw new SandboxViolationError(`Created parent "${relDir}" failed directory check`);
+        }
+      } else {
+        throw err;
+      }
+    }
+  }
+}
+
+async function probeDarwinVolumeHint(dirPath: string): Promise<{ dev: number; isApfs: boolean } | undefined> {
+  if (process.platform !== "darwin") return undefined;
+  const [destinationVolume, filesystem] = await Promise.all([stat(dirPath), statfs(dirPath)]);
+  return { dev: destinationVolume.dev, isApfs: filesystem.type === DARWIN_APFS_TYPE };
+}
 
 interface SourceSnapshotManifest {
   schemaVersion: 1;
   files: Array<{ path: string; sha256Hex: string; bytes: number }>;
+}
+
+function parseSourceSnapshotManifest(raw: string, sourceRev: string): SourceSnapshotManifest {
+  const manifest = JSON.parse(raw) as SourceSnapshotManifest;
+  if (sha256Hex(canonicalJson(manifest)) !== sourceRev) {
+    throw new Error(`Source manifest digest mismatch for sourceRev ${sourceRev}`);
+  }
+  if (manifest.schemaVersion !== 1 || !Array.isArray(manifest.files) || manifest.files.some((entry) =>
+    !entry || typeof entry.path !== "string" || typeof entry.sha256Hex !== "string" ||
+    !isValidSha256Hex(entry.sha256Hex) || !Number.isSafeInteger(entry.bytes) || entry.bytes < 0,
+  )) {
+    throw new Error(`Invalid source manifest for sourceRev ${sourceRev}`);
+  }
+  const paths = new Set(manifest.files.map((entry) => assertTrackedSourcePath(entry.path)));
+  if (paths.size !== manifest.files.length) throw new Error("Duplicate paths in source manifest");
+  for (const rel of paths) {
+    for (let end = rel.indexOf("/"); end !== -1; end = rel.indexOf("/", end + 1)) {
+      if (paths.has(rel.slice(0, end))) {
+        throw new Error(`Conflicting file and directory in source manifest: ${rel}`);
+      }
+    }
+  }
+  return manifest;
+}
+
+export function listChangedSourceEntries(
+  before: readonly Readonly<SourceSnapshotManifest["files"][number]>[],
+  after: readonly Readonly<SourceSnapshotManifest["files"][number]>[],
+): string[] {
+  const remaining = new Map(before.map((entry) => [entry.path, entry]));
+  const changed: string[] = [];
+  for (const entry of after) {
+    const previous = remaining.get(entry.path);
+    if (previous?.sha256Hex !== entry.sha256Hex || previous.bytes !== entry.bytes) changed.push(entry.path);
+    remaining.delete(entry.path);
+  }
+  return [...changed, ...remaining.keys()].sort();
+}
+
+// SQLite transactions are synchronous. Bound these reads to authenticated manifest and policy files.
+export function readBoundedCasFileSync(filePath: string, maxBytes: number): Buffer {
+  assertNoSymlinkPathSync(filePath, { leaf: "file" });
+  const fd = openSync(filePath, fsConstants.O_RDONLY | O_NOFOLLOW | (fsConstants.O_NONBLOCK ?? 0));
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile() || st.size > maxBytes) throw new Error(`Invalid or oversized CAS file: ${filePath}`);
+    const bytes = Buffer.allocUnsafe(st.size);
+    let offset = 0;
+    while (offset < bytes.length) {
+      const read = readSync(fd, bytes, offset, bytes.length - offset, null);
+      if (!read) throw new Error(`CAS file changed while reading: ${filePath}`);
+      offset += read;
+    }
+    if (readSync(fd, Buffer.allocUnsafe(1), 0, 1, null)) {
+      throw new Error(`CAS file changed while reading: ${filePath}`);
+    }
+    return bytes;
+  } finally {
+    closeSync(fd);
+  }
+}
+
+export function openSourceSnapshotForCommit(storeRoot: string, sourceRev: string) {
+  if (!isValidSha256Hex(sourceRev)) throw new Error(`Invalid source revision digest: ${sourceRev}`);
+  const dir = path.join(storeRoot, "sources", sourceRev);
+  const sealed = JSON.parse(readBoundedCasFileSync(path.join(dir, "sealed.json"), 4096).toString("utf8"));
+  const isBlobBacked = sealed.schemaVersion === 2 && sealed.storageMode === "blobs";
+  if ((!isBlobBacked && sealed.schemaVersion !== 1) || sealed.sourceRev !== sourceRev) {
+    throw new Error(`Corrupted sealed.json for sourceRev ${sourceRev}`);
+  }
+  const manifest = parseSourceSnapshotManifest(
+    readBoundedCasFileSync(path.join(dir, "source-manifest.json"), 32 * 1024 * 1024).toString("utf8"),
+    sourceRev,
+  );
+  return {
+    files: manifest.files,
+    readFile(file: string): string | undefined {
+      const entry = manifest.files.find((item) => item.path === file);
+      if (!entry) return undefined;
+      const filename = isBlobBacked
+        ? path.join(storeRoot, "blobs", entry.sha256Hex.slice(0, 2), entry.sha256Hex)
+        : path.join(dir, "tree", entry.path);
+      const bytes = readBoundedCasFileSync(filename, Math.min(entry.bytes, 1024 * 1024));
+      if (bytes.length !== entry.bytes || sha256Hex(bytes) !== entry.sha256Hex) {
+        throw new Error(`Source file integrity mismatch for ${entry.path}`);
+      }
+      return bytes.toString("utf8");
+    },
+  };
 }
 
 export interface VerifiedSourceSnapshot {
@@ -243,22 +433,49 @@ export async function copyFileCowOrStream(
   srcPath: string,
   destPath: string,
   bytesHint?: number,
+  options?: {
+    skipMkdir?: boolean | undefined;
+    destVolumeHint?: { dev: number; isApfs: boolean } | undefined;
+  },
 ): Promise<"cow" | "copy"> {
   const parent = path.dirname(destPath);
-  await mkdir(parent, { recursive: true });
+  if (!options?.skipMkdir) {
+    await mkdir(parent, { recursive: true });
+  }
   let mode: "cow" | "copy" = "copy";
-  if (process.platform === "darwin" && (bytesHint === undefined || bytesHint >= 1024 * 1024)) {
-    const [source, destinationVolume, filesystem] = await Promise.all([
-      lstat(srcPath), stat(parent), statfs(parent),
-    ]);
-    if (source.isFile() && source.dev === destinationVolume.dev && filesystem.type === DARWIN_APFS_TYPE) {
+  if (process.platform === "darwin" && (bytesHint === undefined || bytesHint >= DARWIN_COW_MIN_BYTES)) {
+    let sourceDev: number;
+    let sourceIsFile: boolean;
+    let destDev: number;
+    let destIsApfs: boolean;
+    if (options?.destVolumeHint) {
+      const source = await lstat(srcPath);
+      sourceDev = source.dev;
+      sourceIsFile = source.isFile();
+      destDev = options.destVolumeHint.dev;
+      destIsApfs = options.destVolumeHint.isApfs;
+    } else {
+      const [source, destinationVolume, filesystem] = await Promise.all([
+        lstat(srcPath),
+        stat(parent),
+        statfs(parent),
+      ]);
+      sourceDev = source.dev;
+      sourceIsFile = source.isFile();
+      destDev = destinationVolume.dev;
+      destIsApfs = filesystem.type === DARWIN_APFS_TYPE;
+    }
+    if (sourceIsFile && sourceDev === destDev && destIsApfs) {
       // cp -c falls back to a full copy on cross-volume or non-cloning filesystems.
       // Use it only for a regular file on the same APFS volume and a new destination.
       try {
         await lstat(destPath);
       } catch (err) {
         if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
-        await execFileAsync("/bin/cp", ["-c", "--", srcPath, destPath], { timeout: 15_000 });
+        await execFileAsync("/bin/cp", ["-c", "-P", "--", srcPath, destPath], { timeout: 15_000 });
+        if (!(await lstat(destPath)).isFile()) {
+          throw new SandboxViolationError(`CoW copy did not produce a regular file: ${destPath}`);
+        }
         mode = "cow";
       }
     }
@@ -279,13 +496,47 @@ export async function copyFileCowOrStream(
 }
 
 export async function copyTrackedWorkspace(src: string, dest: string, signal?: AbortSignal): Promise<void> {
-  await assertNoSymlinkPath(src, { leaf: "directory" });
-  const paths = await listTrackedSourceFiles(src, signal);
+  signal?.throwIfAborted();
+  const canonicalSrc = await verifyCanonicalWorkspaceRoot(src);
+  const paths = await listTrackedSourceFiles(canonicalSrc, signal);
+  assertNoCaseEquivalentPaths(paths);
+  await assertNoSymlinkPath(dest, { leaf: "directory", allowMissing: true });
   await mkdir(dest, { recursive: true });
-  for (const rel of paths) {
+  const canonicalDest = await verifyCanonicalWorkspaceRoot(dest);
+  await ensureUniqueParentDirsNoSymlink(canonicalDest, paths, signal);
+  const destVolumeHint = await probeDarwinVolumeHint(canonicalDest);
+
+  const sized = await runBoundedParallel(
+    paths,
+    IO_CONCURRENCY,
+    async (rel) => {
+      signal?.throwIfAborted();
+      const input = path.join(canonicalSrc, rel);
+      const st = await lstat(input);
+      if (st.isSymbolicLink() || !st.isFile()) {
+        throw new SandboxViolationError(`Symlink or non-regular file forbidden in workspace: ${rel}`);
+      }
+      return { rel, input, destPath: path.join(canonicalDest, rel), size: st.size };
+    },
+    signal,
+  );
+
+  const copyOne = async (item: (typeof sized)[number]): Promise<void> => {
     signal?.throwIfAborted();
-    const input = await resolveWorkspacePath(src, rel);
-    await copyFileCowOrStream(input, path.join(dest, rel), (await lstat(input)).size);
+    await assertNoSymlinkPath(item.input, { leaf: "file" });
+    await copyFileCowOrStream(item.input, item.destPath, item.size, {
+      skipMkdir: true,
+      destVolumeHint,
+    });
+  };
+
+  if (process.platform === "darwin") {
+    const cowItems = sized.filter((item) => item.size >= DARWIN_COW_MIN_BYTES);
+    const copyItems = sized.filter((item) => item.size < DARWIN_COW_MIN_BYTES);
+    await runBoundedParallel(copyItems, IO_CONCURRENCY, copyOne, signal);
+    await runBoundedParallel(cowItems, DARWIN_COW_CONCURRENCY, copyOne, signal);
+  } else {
+    await runBoundedParallel(sized, IO_CONCURRENCY, copyOne, signal);
   }
   signal?.throwIfAborted();
 }
@@ -514,15 +765,14 @@ export class LocalCasStore {
     digestHex: string,
     srcPath: string,
     expectedBytes: number,
+    deferShardSync?: Set<string>,
   ): Promise<string> {
     const target = await this.checkStorePath(this.blobPathFor(digestHex), "file", true);
-    if (await this.exists(target)) {
-      const st = await lstat(target);
-      if (st.isFile() && !st.isSymbolicLink() && st.size === expectedBytes) {
-        const existing = await sha256FileStreaming(target).catch(() => null);
-        if (existing && existing.bytes === expectedBytes && existing.sha256Hex === digestHex) {
-          return target;
-        }
+    const existingStat = await lstat(target).catch(() => null);
+    if (existingStat && existingStat.isFile() && !existingStat.isSymbolicLink() && existingStat.size === expectedBytes) {
+      const existing = await sha256FileStreaming(target).catch(() => null);
+      if (existing && existing.bytes === expectedBytes && existing.sha256Hex === digestHex) {
+        return target;
       }
     }
     const shardDir = path.dirname(target);
@@ -549,7 +799,11 @@ export class LocalCasStore {
           throw err;
         }
       }
-      await syncDir(shardDir);
+      if (deferShardSync) {
+        deferShardSync.add(shardDir);
+      } else {
+        await syncDir(shardDir);
+      }
       return target;
     } catch (err) {
       await rm(tmp, { force: true }).catch(() => {});
@@ -557,22 +811,61 @@ export class LocalCasStore {
     }
   }
 
-  private async verifyBlobFileStreaming(
+  private async checkBlobUnderSafeBlobsDir(
+    safeBlobsDir: string,
+    digestHex: string,
+    verifiedShards: Map<string, Promise<string>>,
+  ): Promise<{ blobPath: string; size: number }> {
+    if (!isValidSha256Hex(digestHex)) {
+      throw new Error(`Invalid CAS blob digest: ${digestHex}`);
+    }
+    const shard = digestHex.slice(0, 2);
+    let shardPromise = verifiedShards.get(shard);
+    if (!shardPromise) {
+      const shardDir = path.join(safeBlobsDir, shard);
+      shardPromise = (async () => {
+        const st = await lstat(shardDir);
+        if (st.isSymbolicLink()) {
+          throw new SandboxViolationError(`Symlink ancestor forbidden (symlink/junction) at path segment: ${shardDir}`);
+        }
+        if (!st.isDirectory()) {
+          throw new SandboxViolationError(`Expected directory at path segment: ${shardDir}`);
+        }
+        return shardDir;
+      })();
+      shardPromise.catch(() => {});
+      verifiedShards.set(shard, shardPromise);
+    }
+    const shardDir = await shardPromise;
+    const blobPath = path.join(shardDir, digestHex);
+    const st = await lstat(blobPath);
+    if (st.isSymbolicLink()) {
+      throw new SandboxViolationError(`Symlink/junction forbidden at path segment: ${blobPath}`);
+    }
+    if (!st.isFile()) {
+      throw new SandboxViolationError(`Expected file at path segment: ${blobPath}`);
+    }
+    return { blobPath, size: st.size };
+  }
+
+  private async verifyBlobUnderSafeBlobsDir(
+    safeBlobsDir: string,
+    verifiedShards: Map<string, Promise<string>>,
     digestHex: string,
     expectedBytes: number,
     label: string,
     signal?: AbortSignal,
   ): Promise<string> {
-    const target = await this.checkStorePath(this.blobPathFor(digestHex), "file");
-    const st = await lstat(target);
-    if (!st.isFile() || st.isSymbolicLink() || st.size !== expectedBytes) {
+    signal?.throwIfAborted();
+    const { blobPath, size } = await this.checkBlobUnderSafeBlobsDir(safeBlobsDir, digestHex, verifiedShards);
+    if (size !== expectedBytes) {
       throw new Error(`CAS blob size mismatch for ${label} (${digestHex})`);
     }
-    const actual = await sha256FileStreaming(target, signal);
+    const actual = await sha256FileStreaming(blobPath, signal);
     if (actual.bytes !== expectedBytes || actual.sha256Hex !== digestHex) {
       throw new Error(`CAS blob integrity mismatch for ${label} (${digestHex})`);
     }
-    return target;
+    return blobPath;
   }
 
   private async readVerifiedBlob(
@@ -601,8 +894,10 @@ export class LocalCasStore {
     return bytes;
   }
 
-  private async linkBlobIntoArtifact(blobPath: string, destPath: string): Promise<void> {
-    await mkdir(path.dirname(destPath), { recursive: true });
+  private async linkBlobIntoArtifact(blobPath: string, destPath: string, skipMkdir = false): Promise<void> {
+    if (!skipMkdir) {
+      await mkdir(path.dirname(destPath), { recursive: true });
+    }
     try {
       await link(blobPath, destPath);
     } catch (err) {
@@ -641,16 +936,16 @@ export class LocalCasStore {
 
   private async readWorkspaceSourceManifest(workspaceDir: string, signal?: AbortSignal): Promise<SourceSnapshotManifest> {
     const relFiles = await listTrackedSourceFiles(workspaceDir, signal);
-    const files: SourceSnapshotManifest["files"] = [];
-    // Keep the canonical path order and bound file descriptors while hashing the live tree.
-    const batchSize = 4;
-    for (let offset = 0; offset < relFiles.length; offset += batchSize) {
-      const batch = await Promise.all(relFiles.slice(offset, offset + batchSize).map(async (rel) => {
+    // Keep canonical path order and bound file descriptors while hashing the live tree.
+    const files = await runBoundedParallel(
+      relFiles,
+      IO_CONCURRENCY,
+      async (rel) => {
         const hash = await hashRegularFileStreamingNoFollow(path.join(workspaceDir, rel), signal);
         return { path: rel, ...hash };
-      }));
-      files.push(...batch);
-    }
+      },
+      signal,
+    );
     return { schemaVersion: 1, files };
   }
 
@@ -697,14 +992,27 @@ export class LocalCasStore {
    * Snapshots tracked workspace source files into an immutable content-addressed directory
    * keyed by `sourceRev` via streaming SHA-256 & streaming blob dedup (handles >64 MiB .glb/.blend cleanly!).
    */
-  async snapshotSource(workspaceDir: string): Promise<{ sourceRev: string; fileCount: number }> {
-    const relFiles = await collectTrackedFilesStrict(workspaceDir, true);
-    const index: Array<{ path: string; sha256Hex: string; bytes: number }> = [];
+  async snapshotSource(workspaceDir: string, signal?: AbortSignal): Promise<{ sourceRev: string; fileCount: number }> {
+    const relFiles = await collectTrackedFilesStrict(workspaceDir, true, signal);
+    assertNoCaseEquivalentPaths(relFiles);
+    const index = await runBoundedParallel(
+      relFiles,
+      IO_CONCURRENCY,
+      async (rel) => {
+        const fullPath = path.join(workspaceDir, rel);
+        const { sha256Hex: digest, bytes } = await hashRegularFileStreamingNoFollow(fullPath, signal);
+        return { path: rel, sha256Hex: digest, bytes };
+      },
+      signal,
+    );
 
-    for (const rel of relFiles) {
-      const fullPath = path.join(workspaceDir, rel);
-      const { sha256Hex: digest, bytes } = await hashRegularFileStreamingNoFollow(fullPath);
-      index.push({ path: rel, sha256Hex: digest, bytes });
+    const uniqueBlobs: Array<{ path: string; sha256Hex: string; bytes: number }> = [];
+    const seenBlobDigests = new Set<string>();
+    for (const entry of index) {
+      if (!seenBlobDigests.has(entry.sha256Hex)) {
+        seenBlobDigests.add(entry.sha256Hex);
+        uniqueBlobs.push(entry);
+      }
     }
 
     const manifestObj: SourceSnapshotManifest = { schemaVersion: 1, files: index };
@@ -717,21 +1025,36 @@ export class LocalCasStore {
     // If destination already exists, verify integrity AND self-heal any corrupted blobs directly from workspace files!
     if (await this.exists(destDir)) {
       try {
-        await this.verifySealedSource(sourceRev);
+        await this.verifySealedSource(sourceRev, signal);
       } catch {
-        for (const entry of index) {
-          await this.ensureBlobFromFile(entry.sha256Hex, path.join(workspaceDir, entry.path), entry.bytes);
-        }
-        await this.verifySealedSource(sourceRev);
+        signal?.throwIfAborted();
+        const touchedShards = new Set<string>();
+        await runBoundedParallel(uniqueBlobs, IO_CONCURRENCY, async (entry) => {
+          await this.ensureBlobFromFile(
+            entry.sha256Hex,
+            path.join(workspaceDir, entry.path),
+            entry.bytes,
+            touchedShards,
+          );
+        }, signal);
+        await runBoundedParallel([...touchedShards], IO_CONCURRENCY, (dir) => syncDir(dir));
+        await this.verifySealedSource(sourceRev, signal);
       }
       await syncDir(sourcesDir);
       return { sourceRev, fileCount: relFiles.length };
     }
 
     // Persist every unique file ONCE into `blobs/<aa>/<sha256>` via streaming O(1) memory copy!
-    for (const entry of index) {
-      await this.ensureBlobFromFile(entry.sha256Hex, path.join(workspaceDir, entry.path), entry.bytes);
-    }
+    const touchedShards = new Set<string>();
+    await runBoundedParallel(uniqueBlobs, IO_CONCURRENCY, async (entry) => {
+      await this.ensureBlobFromFile(
+        entry.sha256Hex,
+        path.join(workspaceDir, entry.path),
+        entry.bytes,
+        touchedShards,
+      );
+    }, signal);
+    await runBoundedParallel([...touchedShards], IO_CONCURRENCY, (dir) => syncDir(dir));
 
     await mkdir(sourcesDir, { recursive: true });
     const tmpDir = path.join(sourcesDir, `.tmp-src-${randomUUID()}`);
@@ -743,6 +1066,7 @@ export class LocalCasStore {
         canonicalJson({ schemaVersion: 2, storageMode: "blobs", sourceRev }),
       );
       await syncDirTree(tmpDir);
+      signal?.throwIfAborted();
 
       const maxPublishAttempts = process.platform === "win32" ? 5 : 1;
       let publishDelayMs = 25;
@@ -805,26 +1129,7 @@ export class LocalCasStore {
 
     const manifestPath = await this.checkStorePath(path.join(srcDir, "source-manifest.json"), "file");
     const manifestRaw = await readFile(manifestPath, "utf8");
-    const manifest = JSON.parse(manifestRaw) as SourceSnapshotManifest;
-    if (sha256Hex(canonicalJson(manifest)) !== sourceRev) {
-      throw new Error(`Source manifest digest mismatch for sourceRev ${sourceRev}`);
-    }
-
-    if (manifest.schemaVersion !== 1 || !Array.isArray(manifest.files) || manifest.files.some((entry) =>
-      !entry || typeof entry.path !== "string" || typeof entry.sha256Hex !== "string" ||
-      !isValidSha256Hex(entry.sha256Hex) || !Number.isSafeInteger(entry.bytes) || entry.bytes < 0,
-    )) {
-      throw new Error(`Invalid source manifest for sourceRev ${sourceRev}`);
-    }
-    const paths = new Set(manifest.files.map((entry) => assertTrackedSourcePath(entry.path)));
-    if (paths.size !== manifest.files.length) throw new Error("Duplicate paths in source manifest");
-    for (const rel of paths) {
-      for (let end = rel.indexOf("/"); end !== -1; end = rel.indexOf("/", end + 1)) {
-        if (paths.has(rel.slice(0, end))) {
-          throw new Error(`Conflicting file and directory in source manifest: ${rel}`);
-        }
-      }
-    }
+    const manifest = parseSourceSnapshotManifest(manifestRaw, sourceRev);
     return { manifest, isBlobBacked };
   }
 
@@ -856,9 +1161,33 @@ export class LocalCasStore {
     signal?.throwIfAborted();
     const { manifest, isBlobBacked } = await this.readSourceManifest(sourceRev);
     if (isBlobBacked) {
+      const safeBlobsDir = await this.checkStorePath(this.blobsDir, "directory");
+      const verifiedShards = new Map<string, Promise<string>>();
+      const uniqueEntries: SourceSnapshotManifest["files"] = [];
+      const seenKeys = new Set<string>();
       for (const entry of manifest.files) {
-        await this.verifyBlobFileStreaming(entry.sha256Hex, entry.bytes, `${sourceRev}:${entry.path}`, signal);
+        const key = `${entry.sha256Hex}:${entry.bytes}`;
+        if (!seenKeys.has(key)) {
+          seenKeys.add(key);
+          uniqueEntries.push(entry);
+        }
       }
+      await runBoundedParallel(
+        uniqueEntries,
+        IO_CONCURRENCY,
+        async (entry) => {
+          await this.verifyBlobUnderSafeBlobsDir(
+            safeBlobsDir,
+            verifiedShards,
+            entry.sha256Hex,
+            entry.bytes,
+            `${sourceRev}:${entry.path}`,
+            signal,
+          );
+        },
+        signal,
+      );
+      verifiedManifestBlobMode.set(manifest, true);
       return manifest;
     }
 
@@ -876,13 +1205,23 @@ export class LocalCasStore {
       if (!diskSet.has(entry.path)) {
         throw new Error(`Source snapshot missing file ${entry.path} in ${sourceRev}`);
       }
-      const checked = await this.checkStorePath(path.join(treeDir, entry.path), "file");
-      const actual = await sha256FileStreaming(checked, signal);
-      if (actual.bytes !== entry.bytes || actual.sha256Hex !== entry.sha256Hex) {
-        throw new Error(`Source snapshot integrity mismatch for ${entry.path} in ${sourceRev}`);
-      }
     }
 
+    await runBoundedParallel(
+      manifest.files,
+      IO_CONCURRENCY,
+      async (entry) => {
+        signal?.throwIfAborted();
+        const checked = await this.checkStorePath(path.join(treeDir, entry.path), "file");
+        const actual = await sha256FileStreaming(checked, signal);
+        if (actual.bytes !== entry.bytes || actual.sha256Hex !== entry.sha256Hex) {
+          throw new Error(`Source snapshot integrity mismatch for ${entry.path} in ${sourceRev}`);
+        }
+      },
+      signal,
+    );
+
+    verifiedManifestBlobMode.set(manifest, false);
     return manifest;
   }
 
@@ -922,16 +1261,16 @@ export class LocalCasStore {
 
   /**
    * Safely reads a single UTF-8 file from a verified sealed `sourceRev` snapshot (or returns null if absent).
+   * Verifies `sealed.json`, `source-manifest.json` SHA-256 === `sourceRev`, and ONLY the target entry's bytes.
    */
   async readSourceFile(sourceRev: string, relPath: string): Promise<string | null> {
     const safe = assertSafeRelativePosixPath(relPath);
-    const manifest = await this.verifySealedSource(sourceRev);
+    const { manifest, isBlobBacked } = await this.readSourceManifest(sourceRev);
     const entry = manifest.files.find((f) => f.path === safe);
     if (!entry) {
       return null;
     }
-    const blobBacked = await this.isBlobBackedSource(sourceRev);
-    const buf = await this.readSourceEntryBytes(sourceRev, blobBacked, entry, MAX_SOURCE_TEXT_BYTES);
+    const buf = await this.readSourceEntryBytes(sourceRev, isBlobBacked, entry, MAX_SOURCE_TEXT_BYTES);
     return buf.toString("utf8");
   }
 
@@ -940,17 +1279,45 @@ export class LocalCasStore {
     manifest: SourceSnapshotManifest,
     target: string,
     signal?: AbortSignal,
+    isBlobBackedHint?: boolean,
   ): Promise<"cow" | "copy"> {
-    const blobBacked = await this.isBlobBackedSource(sourceRev);
+    signal?.throwIfAborted();
+    const relPaths = manifest.files.map((entry) => entry.path);
+    assertNoCaseEquivalentPaths(relPaths);
+
+    const blobBacked =
+      isBlobBackedHint ?? verifiedManifestBlobMode.get(manifest) ?? await this.isBlobBackedSource(sourceRev);
+    const canonicalTarget = await verifyCanonicalWorkspaceRoot(target);
+    await ensureUniqueParentDirsNoSymlink(canonicalTarget, relPaths, signal);
+
+    const safeBlobsDir = blobBacked ? await this.checkStorePath(this.blobsDir, "directory") : undefined;
+    const safeTreeDir = blobBacked
+      ? undefined
+      : await this.checkStorePath(path.join(this.sourcesDir, sourceRev, "tree"), "directory");
+    const verifiedShards = new Map<string, Promise<string>>();
+    const destVolumeHint = await probeDarwinVolumeHint(canonicalTarget);
+
     let mode: "cow" | "copy" = "copy";
-    for (const entry of manifest.files) {
+    const copyEntry = async (entry: SourceSnapshotManifest["files"][number]): Promise<void> => {
       signal?.throwIfAborted();
-      const dest = await resolveWorkspacePath(target, entry.path, { allowMissingLeaf: true });
-      await ensureParentDirsNoSymlink(target, entry.path.split("/"));
+      const dest = path.join(canonicalTarget, entry.path);
       const src = blobBacked
-        ? await this.checkStorePath(this.blobPathFor(entry.sha256Hex), "file")
-        : await this.checkStorePath(path.join(this.sourcesDir, sourceRev, "tree", entry.path), "file");
-      if (await copyFileCowOrStream(src, dest, entry.bytes) === "cow") mode = "cow";
+        ? (await this.checkBlobUnderSafeBlobsDir(safeBlobsDir!, entry.sha256Hex, verifiedShards)).blobPath
+        : await this.checkStorePath(path.join(safeTreeDir!, entry.path), "file");
+      const entryMode = await copyFileCowOrStream(src, dest, entry.bytes, {
+        skipMkdir: true,
+        destVolumeHint,
+      });
+      if (entryMode === "cow") mode = "cow";
+    };
+
+    if (process.platform === "darwin") {
+      const cowEntries = manifest.files.filter((entry) => entry.bytes >= DARWIN_COW_MIN_BYTES);
+      const copyEntries = manifest.files.filter((entry) => entry.bytes < DARWIN_COW_MIN_BYTES);
+      await runBoundedParallel(copyEntries, IO_CONCURRENCY, copyEntry, signal);
+      await runBoundedParallel(cowEntries, DARWIN_COW_CONCURRENCY, copyEntry, signal);
+    } else {
+      await runBoundedParallel(manifest.files, IO_CONCURRENCY, copyEntry, signal);
     }
     signal?.throwIfAborted();
     return mode;
@@ -987,7 +1354,13 @@ export class LocalCasStore {
         const entry = manifest.files.find((file) => file.path === "design-constraints.json");
         if (!entry) throw new Error("Design constraints are missing from the sealed update");
         const replacement = path.join(staged, entry.path);
-        await this.materializeSource(sourceRev, { ...manifest, files: [entry] }, staged);
+        await this.materializeSource(
+          sourceRev,
+          { ...manifest, files: [entry] },
+          staged,
+          undefined,
+          verifiedManifestBlobMode.get(manifest),
+        );
         const actual = await hashRegularFileStreamingNoFollow(replacement);
         if (actual.sha256Hex !== entry.sha256Hex || actual.bytes !== entry.bytes) {
           throw new Error("Staged design constraints do not match the sealed update");
@@ -1130,18 +1503,22 @@ export class LocalCasStore {
     expectedArtifactDigestHex?: string;
   }): Promise<BuiltArtifact> {
     const relFiles = await collectTrackedFilesStrict(params.rawOutDir, false);
-    const files: ArtifactFileEntry[] = [];
+    const files: ArtifactFileEntry[] = await runBoundedParallel(
+      relFiles,
+      IO_CONCURRENCY,
+      async (rel) => {
+        const { sha256Hex: digest, bytes } = await hashRegularFileStreamingNoFollow(path.join(params.rawOutDir, rel));
+        return {
+          path: rel,
+          bytes,
+          sha256Hex: digest,
+          contentType: inferContentType(rel),
+        };
+      },
+    );
     let totalBytes = 0;
-
-    for (const rel of relFiles) {
-      const { sha256Hex: digest, bytes } = await hashRegularFileStreamingNoFollow(path.join(params.rawOutDir, rel));
-      totalBytes += bytes;
-      files.push({
-        path: rel,
-        bytes,
-        sha256Hex: digest,
-        contentType: inferContentType(rel),
-      });
+    for (const file of files) {
+      totalBytes += file.bytes;
     }
 
     const { canonicalManifest, canonicalBytes, artifactDigestHex, artifactDigestLabel } =
@@ -1191,15 +1568,33 @@ export class LocalCasStore {
     const tmpFilesDir = path.join(tmpDir, "files");
     try {
       await mkdir(tmpFilesDir, { recursive: true });
-      // Store each artifact file once in `blobs/` via streaming copy and hardlink into `files/`!
+      const artifactRelPaths = canonicalManifest.files.map((entry) => entry.path);
+      assertNoCaseEquivalentPaths(artifactRelPaths);
+      await ensureUniqueParentDirsNoSymlink(await verifyCanonicalWorkspaceRoot(tmpFilesDir), artifactRelPaths, undefined, false);
+      // Store each unique artifact blob once in `blobs/` via bounded-parallel streaming copy and hardlink into `files/`!
+      const uniqueArtifactBlobs: ArtifactFileEntry[] = [];
+      const seenArtifactDigests = new Set<string>();
       for (const entry of canonicalManifest.files) {
+        if (!seenArtifactDigests.has(entry.sha256Hex)) {
+          seenArtifactDigests.add(entry.sha256Hex);
+          uniqueArtifactBlobs.push(entry);
+        }
+      }
+      const touchedShards = new Set<string>();
+      const blobPathByDigest = new Map<string, string>();
+      await runBoundedParallel(uniqueArtifactBlobs, IO_CONCURRENCY, async (entry) => {
         const blobPath = await this.ensureBlobFromFile(
           entry.sha256Hex,
           path.join(params.rawOutDir, entry.path),
           entry.bytes,
+          touchedShards,
         );
-        await this.linkBlobIntoArtifact(blobPath, path.join(tmpFilesDir, entry.path));
-      }
+        blobPathByDigest.set(entry.sha256Hex, blobPath);
+      });
+      await runBoundedParallel([...touchedShards], IO_CONCURRENCY, (dir) => syncDir(dir));
+      await runBoundedParallel(canonicalManifest.files, IO_CONCURRENCY, async (entry) => {
+        await this.linkBlobIntoArtifact(blobPathByDigest.get(entry.sha256Hex)!, path.join(tmpFilesDir, entry.path), true);
+      });
       await writeFileDurable(path.join(tmpDir, "manifest.json"), canonicalBytes);
       await writeFileDurable(
         path.join(tmpDir, "sealed.json"),
@@ -1268,14 +1663,18 @@ export class LocalCasStore {
   }
 
   /**
-   * Re-verifies manifest digest, Base32 label, exact file set, byte sizes, and hashes via
-   * `@pressmake/protocol/node`'s authoritative `verifyBuiltArtifactOnDisk`.
+   * Re-verifies manifest digest, Base32 label, exact file set, symlink absence, byte sizes,
+   * and streaming SHA-256 hashes using bounded parallel I/O.
    */
-  async verifySealedArtifact(artifactDigestHex: string): Promise<{
+  async verifySealedArtifact(
+    artifactDigestHex: string,
+    signal?: AbortSignal,
+  ): Promise<{
     ok: true;
     manifest: ArtifactManifest;
     filesDir: string;
   }> {
+    signal?.throwIfAborted();
     if (!isValidSha256Hex(artifactDigestHex)) throw new Error(`Invalid artifact digest: ${artifactDigestHex}`);
     const sealedDir = path.join(this.artifactsDir, artifactDigestHex);
     const sealedPath = await this.checkStorePath(path.join(sealedDir, "sealed.json"), "file");
@@ -1296,15 +1695,72 @@ export class LocalCasStore {
     }
 
     const filesDir = await this.checkStorePath(path.join(sealedDir, "files"), "directory");
-    await verifyBuiltArtifactOnDisk({
-      manifest: rehashed.canonicalManifest,
-      artifactDigestHex: rehashed.artifactDigestHex,
-      artifactDigestLabel: rehashed.artifactDigestLabel,
-      outDir: filesDir,
-      durationMs: 0,
-      warnings: [],
-    });
+    const canonicalOutDir = await realpath(filesDir);
+    const diskFiles = new Set<string>();
+    const walk = async (dir: string): Promise<void> => {
+      const entries = await readdir(dir, { withFileTypes: true });
+      for (const entry of entries) {
+        signal?.throwIfAborted();
+        const full = path.join(dir, entry.name);
+        const st = await lstat(full);
+        if (st.isSymbolicLink()) {
+          throw new Error(`Symlink forbidden inside sealed artifact directory: ${full}`);
+        }
+        if (st.isDirectory()) {
+          await walk(full);
+        } else if (st.isFile()) {
+          const rel = path.relative(canonicalOutDir, full).split(path.sep).join("/");
+          assertSafeRelativePosixPath(rel);
+          diskFiles.add(rel);
+        } else {
+          throw new Error(`Unsupported special file inside sealed artifact directory: ${full}`);
+        }
+      }
+    };
+    await walk(canonicalOutDir);
 
+    if (diskFiles.size !== rehashed.canonicalManifest.files.length) {
+      throw new Error(
+        `Sealed artifact file count mismatch on disk: found ${diskFiles.size}, manifest declares ${rehashed.canonicalManifest.files.length}`,
+      );
+    }
+    for (const entry of rehashed.canonicalManifest.files) {
+      if (!diskFiles.has(entry.path)) {
+        throw new Error(`Manifest file missing on disk: ${entry.path}`);
+      }
+    }
+
+    await runBoundedParallel(
+      rehashed.canonicalManifest.files,
+      IO_CONCURRENCY,
+      async (entry) => {
+        signal?.throwIfAborted();
+        const full = path.join(canonicalOutDir, entry.path);
+        const st = await lstat(full);
+        if (!st.isFile() || st.isSymbolicLink()) {
+          throw new Error(`Manifest entry is not a regular file: ${entry.path}`);
+        }
+        if (st.size !== entry.bytes) {
+          throw new Error(
+            `Artifact file size mismatch for ${entry.path}: disk=${st.size}, manifest=${entry.bytes}`,
+          );
+        }
+        const { sha256Hex: actualHex, bytes: streamedBytes } = await sha256FileStreaming(full, signal);
+        if (streamedBytes !== entry.bytes) {
+          throw new Error(
+            `Artifact file size mismatch for ${entry.path}: disk=${streamedBytes}, manifest=${entry.bytes}`,
+          );
+        }
+        if (actualHex !== entry.sha256Hex) {
+          throw new Error(
+            `Artifact file SHA-256 mismatch for ${entry.path}: disk=${actualHex}, manifest=${entry.sha256Hex}`,
+          );
+        }
+      },
+      signal,
+    );
+
+    signal?.throwIfAborted();
     return { ok: true, manifest: rehashed.canonicalManifest, filesDir };
   }
 
@@ -1331,26 +1787,36 @@ export class LocalCasStore {
       );
     }
 
-    // Verify EVERY referenced blob hash & size via streaming SHA-256 before mutating sealed dir!
-    const verifiedEntries: Array<{ entry: ArtifactFileEntry; blobPath: string }> = [];
-    for (const entry of canonicalManifest.files) {
-      assertSafeRelativePosixPath(entry.path);
-      const blobPath = await this.verifyBlobFileStreaming(
-        entry.sha256Hex,
-        entry.bytes,
-        `repair:${artifactDigestHex}:${entry.path}`,
-      );
-      verifiedEntries.push({ entry, blobPath });
-    }
+    // Verify EVERY referenced blob hash & size via bounded-parallel streaming SHA-256 before mutating sealed dir!
+    const safeBlobsDir = await this.checkStorePath(this.blobsDir, "directory");
+    const verifiedShards = new Map<string, Promise<string>>();
+    const relPaths = canonicalManifest.files.map((entry) => assertSafeRelativePosixPath(entry.path));
+    assertNoCaseEquivalentPaths(relPaths);
+
+    const verifiedEntries = await runBoundedParallel(
+      canonicalManifest.files,
+      IO_CONCURRENCY,
+      async (entry) => {
+        const blobPath = await this.verifyBlobUnderSafeBlobsDir(
+          safeBlobsDir,
+          verifiedShards,
+          entry.sha256Hex,
+          entry.bytes,
+          `repair:${artifactDigestHex}:${entry.path}`,
+        );
+        return { entry, blobPath };
+      },
+    );
 
     const artifactsDir = path.dirname(artDir);
     const tmpDir = path.join(artifactsDir, `.tmp-heal-${randomUUID()}`);
     const tmpFilesDir = path.join(tmpDir, "files");
     try {
       await mkdir(tmpFilesDir, { recursive: true });
-      for (const { entry, blobPath } of verifiedEntries) {
-        await this.linkBlobIntoArtifact(blobPath, path.join(tmpFilesDir, entry.path));
-      }
+      await ensureUniqueParentDirsNoSymlink(await verifyCanonicalWorkspaceRoot(tmpFilesDir), relPaths, undefined, false);
+      await runBoundedParallel(verifiedEntries, IO_CONCURRENCY, async ({ entry, blobPath }) => {
+        await this.linkBlobIntoArtifact(blobPath, path.join(tmpFilesDir, entry.path), true);
+      });
       await writeFileDurable(path.join(tmpDir, "manifest.json"), canonicalBytes);
       await writeFileDurable(
         path.join(tmpDir, "sealed.json"),

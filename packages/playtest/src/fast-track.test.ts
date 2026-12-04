@@ -8,13 +8,16 @@ import {
   type PlaytestProfile,
 } from "@pressmake/protocol";
 import { normalizeAndHashManifest, sha256Hex } from "@pressmake/protocol/node";
-import { PlaywrightPlaytestRunner, assessNonBlankCanvasFrame } from "./runner.js";
+import { PlaywrightPlaytestRunner } from "./runner.js";
+import { assessNonBlankCanvasFrame } from "./kernel.js";
 
 function makeFastSmokeGameHtml(opts?: {
   includeHook?: boolean;
   blankCanvas?: boolean;
   throwOnBoot?: boolean;
   throwOnInput?: boolean;
+  inertStartButton?: boolean;
+  requireTouchInput?: boolean;
   logConsoleError?: boolean;
   ignoreSeedZero?: boolean;
 }): string {
@@ -65,17 +68,21 @@ function makeFastSmokeGameHtml(opts?: {
       }
     }
     const btnStart = document.getElementById("btn-start");
-    btnStart.addEventListener("click", () => {
+    let sawTouch = false;
+    window.addEventListener("touchstart", () => { sawTouch = true; }, { passive: true });
+    ${opts?.inertStartButton ? "" : `btnStart.addEventListener("click", () => {
       ${opts?.throwOnInput ? 'throw new Error("Crash on start click");' : ""}
       state.phase = "playing";
       btnStart.hidden = true;
       state.tick += 1;
       state.playerX += 20;
       draw();
-    });
+    });`}
+    ${opts?.requireTouchInput ? 'btnStart.hidden = true; state.phase = "playing";' : ""}
     window.addEventListener("keydown", (e) => {
       if (e.code === "Space") {
         ${opts?.throwOnInput ? 'throw new Error("Crash on smoke key");' : ""}
+        ${opts?.inertStartButton ? 'state.phase = "playing";' : ""}
         state.tick += 1;
         state.playerX += 10;
         draw();
@@ -92,7 +99,7 @@ function makeFastSmokeGameHtml(opts?: {
         sceneId: state.sceneId,
         tick: state.tick,
         seed: state.seed,
-        metrics: { playerX: state.playerX, playerY: state.playerY, score: 0, hull: 3, boostCharge: 1, upgradeCount: 0 },
+        metrics: { playerX: state.playerX, playerY: state.playerY, score: 0, hull: 3, boostCharge: 1, upgradeCount: 0, sawTouch },
         recentEvents: [],
         objects: [{ sceneId: state.sceneId, objectId: "hero", kind: "actor", label: "Hero" }],
       }),
@@ -264,7 +271,7 @@ describe("PlaywrightPlaytestRunner fastSmoke mode", () => {
     expect(evidence.contactSheetPaths[0]).toMatch(/01-desktop-smoke\.png$/);
     expect(evidence.assertions.map((a) => a.id)).toEqual([
       "boot_no_errors",
-      "canvas_renders_non_blank",
+      "fast_smoke_render",
     ]);
     expect(evidence.assertions.every((a) => a.passed)).toBe(true);
 
@@ -330,8 +337,17 @@ describe("PlaywrightPlaytestRunner fastSmoke mode", () => {
         name: "blank solid-black canvas",
         html: makeFastSmokeGameHtml({ blankCanvas: true }),
         verify: (ev) => {
-          const canvasAssertion = ev.assertions.find((a) => a.id === "canvas_renders_non_blank");
+          const canvasAssertion = ev.assertions.find((a) => a.id === "fast_smoke_render");
           expect(canvasAssertion?.passed).toBe(false);
+        },
+      },
+      {
+        name: "inert Start button with a working keyboard shortcut",
+        html: makeFastSmokeGameHtml({ inertStartButton: true }),
+        verify: (ev) => {
+          const bootAssertion = ev.assertions.find((a) => a.id === "boot_no_errors");
+          expect(bootAssertion?.passed).toBe(false);
+          expect(bootAssertion?.message).toMatch(/did not transition game out of 'menu'/i);
         },
       },
       {
@@ -373,4 +389,46 @@ describe("PlaywrightPlaytestRunner fastSmoke mode", () => {
       c.verify(ev);
     }
   }, 60_000);
+
+  it("selects mobile viewport and dispatches real CDP touch events for 9:16 portrait templates (gate-rush)", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "pm-fast-smoke-portrait-"));
+    tempDirs.push(root);
+    const html = makeFastSmokeGameHtml({ requireTouchInput: true }).replace(
+      'window.addEventListener("touchstart", () => { sawTouch = true; }, { passive: true });',
+      'window.addEventListener("touchstart", () => { sawTouch = true; state.tick += 1; }, { passive: true });',
+    );
+    const artifact = await buildSealedTestArtifact(root, html);
+    const evidenceDir = path.join(root, "cas", "evidence", "att-portrait");
+    const portraitProfile: PlaytestProfile = {
+      ...STRICT_DUAL_VIEWPORT_PROFILE,
+      skeletonId: "gate-rush",
+    };
+    const runner = new PlaywrightPlaytestRunner();
+    const evidence = await runner.run({
+      artifact,
+      profile: portraitProfile,
+      seed: 42,
+      startSceneId: "cove-main",
+      evidenceOutputDir: evidenceDir,
+      evidenceBaseDir: path.join(root, "cas"),
+      fastSmoke: true,
+    });
+    expect(evidence.promotable).toBe(true);
+    expect(evidence.environments).toHaveLength(1);
+    expect(evidence.environments[0]?.viewportId).toBe("mobile");
+    expect(evidence.environments[0]?.viewportWidth).toBe(390);
+    expect(evidence.environments[0]?.viewportHeight).toBe(844);
+    expect(evidence.contactSheetPaths[0]).toMatch(/01-mobile-smoke\.png$/);
+    // Real touchstart incremented state.tick from 0 -> 1!
+    expect(evidence.assertions.find((a) => a.id === "boot_no_errors")?.tick).toBeGreaterThanOrEqual(1);
+    expect(
+      evaluatePromotionGate(evidence, portraitProfile, {
+        artifactDigestHex: artifact.artifactDigestHex,
+        testSuiteVersion: runner.suiteVersion,
+        seed: 42,
+        startSceneId: "cove-main",
+        allowFastTrackSmoke: true,
+      }),
+    ).toEqual({ promotable: true, reasons: [] });
+  }, 30_000);
 });

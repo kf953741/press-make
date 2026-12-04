@@ -13,8 +13,9 @@ export interface RevisionShareReadiness {
   readyForInstantShare: boolean;
   recommendsFullShipCheck: boolean;
   verificationStatus: ShareVerificationStatus;
+  status: ShareVerificationStatus;
   reasonZh: string;
-} 
+}
 
 export interface EvaluateRevisionShareReadinessInput {
   revision?: number | null;
@@ -22,6 +23,12 @@ export interface EvaluateRevisionShareReadinessInput {
   promotable?: boolean | null;
   verificationTrack?: "fast_tweak" | "full_gate" | string | null;
   needsFullShipCheck?: boolean | null;
+  latestShipVerificationFailed?: boolean | null;
+  latestShipVerification?: {
+    promotable?: boolean | null;
+    verificationLevel?: PlaytestEvidence["verificationLevel"] | "full" | string | null;
+    verificationTrack?: "fast_tweak" | "full_gate" | string | null;
+  } | null;
   hasSealedArtifact?: boolean;
   isDraftOrSample?: boolean;
 }
@@ -41,6 +48,7 @@ export interface ShareLinkSummary {
   projectTitle: string;
   revision: number | null;
   verifiedLive: boolean;
+  verified: boolean;
   publishedAt?: string;
   deploymentId?: string;
   shareTextZh: string;
@@ -96,10 +104,8 @@ export interface BuildShareLinkSummaryInput {
 export interface BuildShareOptionsSummaryInput extends EvaluateRevisionShareReadinessInput {
   projectTitle?: string;
   configuredDeployProviders?: readonly string[];
-  latestReceipt?: Pick<
-    DeployReceipt,
-    "provider" | "liveUrl" | "verifiedLive" | "publishedAt" | "deploymentId" | "qrSvg"
-  > | null;
+  latestReceipt?: (Pick<DeployReceipt, "provider" | "liveUrl" | "verifiedLive"> &
+    Partial<Pick<DeployReceipt, "publishedAt" | "deploymentId" | "qrSvg">>) | null;
   activeLanPreview?: (Partial<Pick<LanPreviewSessionInfo, "url" | "qrSvg" | "revision" | "expiresAt">> & {
     primaryUrl?: string;
   }) | null;
@@ -159,38 +165,50 @@ export function evaluateRevisionShareReadiness(
       readyForInstantShare: false,
       recommendsFullShipCheck: true,
       verificationStatus: "unverified",
+      status: "unverified",
       reasonZh: "当前仍是预览草稿，请先生成并保存一个已封存版本后再对外分享。",
     };
   }
 
   const rawLevel = input.verificationLevel?.trim().toLowerCase() ?? "";
-  if (rawLevel === "failed" || input.promotable === false) {
+  const latestShipLevel = input.latestShipVerification?.verificationLevel?.trim().toLowerCase() ?? "";
+  const latestShipFailed =
+    input.latestShipVerificationFailed === true ||
+    (input.latestShipVerification != null &&
+      (input.latestShipVerification.promotable === false ||
+        latestShipLevel === "failed" ||
+        (input.latestShipVerification.verificationTrack === "full_gate" &&
+          latestShipLevel !== "gameplay_verified" &&
+          latestShipLevel !== "full")));
+  const failedFullGateTrack =
+    input.verificationTrack === "full_gate" && input.needsFullShipCheck === true;
+
+  if (rawLevel === "failed" || input.promotable === false || latestShipFailed || failedFullGateTrack) {
     return {
       readyForInstantShare: false,
       recommendsFullShipCheck: true,
       verificationStatus: "failed",
+      status: "failed",
       reasonZh: "当前版本未通过自动试玩验收，建议先修复并运行完整发布前检查后再分享。",
     };
   }
 
-  if (
-    rawLevel === "boot_smoke_only" ||
-    input.verificationTrack === "fast_tweak" ||
-    input.needsFullShipCheck === true
-  ) {
+  if (rawLevel === "boot_smoke_only") {
     return {
       readyForInstantShare: true,
       recommendsFullShipCheck: true,
       verificationStatus: "boot_smoke_only",
+      status: "boot_smoke_only",
       reasonZh: "该版本已通过快速微调冒烟验证，可直接分享试玩；公开发布前建议一键执行完整双端验收。",
     };
   }
 
-  if (rawLevel === "gameplay_verified" || rawLevel === "full") {
+  if ((rawLevel === "gameplay_verified" || rawLevel === "full") && input.needsFullShipCheck !== true) {
     return {
       readyForInstantShare: true,
       recommendsFullShipCheck: false,
       verificationStatus: "gameplay_verified",
+      status: "gameplay_verified",
       reasonZh: "已通过完整试玩与质量门禁验收，可直接一键分享给好友试玩。",
     };
   }
@@ -199,6 +217,7 @@ export function evaluateRevisionShareReadiness(
     readyForInstantShare: false,
     recommendsFullShipCheck: true,
     verificationStatus: "unverified",
+    status: "unverified",
     reasonZh: "尚未记录当前版本的试玩验收证据，建议先运行一次完整发布前检查。",
   };
 }
@@ -213,6 +232,10 @@ export function buildShareLinkSummary(input: BuildShareLinkSummaryInput): ShareL
     input.existingQrSvg ??
     (input.includeQrSvg !== false ? renderSVG(normalizedUrl) : undefined);
 
+  const verifiedLive = Boolean(input.verifiedLive);
+  const publishedAt = input.publishedAt?.trim() || undefined;
+  const deploymentId = input.deploymentId?.trim() || undefined;
+
   return {
     provider: input.provider,
     providerLabelZh: PROVIDER_LABELS_ZH[input.provider],
@@ -220,9 +243,10 @@ export function buildShareLinkSummary(input: BuildShareLinkSummaryInput): ShareL
     normalizedUrl,
     projectTitle,
     revision,
-    verifiedLive: Boolean(input.verifiedLive),
-    ...(input.publishedAt ? { publishedAt: input.publishedAt } : {}),
-    ...(input.deploymentId ? { deploymentId: input.deploymentId } : {}),
+    verifiedLive,
+    verified: verifiedLive,
+    ...(publishedAt ? { publishedAt } : {}),
+    ...(deploymentId ? { deploymentId } : {}),
     shareTextZh: `来试试我用 Press Make 做的小游戏《${projectTitle}》${revSuffixZh}：${normalizedUrl}`,
     shareTextEn: `Play "${projectTitle}"${revSuffixEn} made with Press Make: ${normalizedUrl}`,
     qrPayload: {
@@ -303,14 +327,19 @@ export function buildShareOptionsSummary(
   let latestPublishedLink: ShareLinkSummary | undefined;
   if (input.latestReceipt?.liveUrl) {
     try {
+      const realPublishedAt = input.latestReceipt.publishedAt?.trim() || undefined;
+      const realDeploymentId = input.latestReceipt.deploymentId?.trim() || undefined;
+      const receiptBacked = Boolean(
+        input.latestReceipt.verifiedLive === true && realPublishedAt && realDeploymentId,
+      );
       latestPublishedLink = buildShareLinkSummary({
         provider: input.latestReceipt.provider,
         liveUrl: input.latestReceipt.liveUrl,
         projectTitle,
         revision,
-        verifiedLive: input.latestReceipt.verifiedLive,
-        publishedAt: input.latestReceipt.publishedAt,
-        deploymentId: input.latestReceipt.deploymentId,
+        verifiedLive: receiptBacked,
+        ...(receiptBacked && realPublishedAt ? { publishedAt: realPublishedAt } : {}),
+        ...(receiptBacked && realDeploymentId ? { deploymentId: realDeploymentId } : {}),
         ...(input.latestReceipt.qrSvg ? { existingQrSvg: input.latestReceipt.qrSvg } : {}),
         ...(input.includeQrSvg !== undefined ? { includeQrSvg: input.includeQrSvg } : {}),
       });

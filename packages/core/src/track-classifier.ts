@@ -12,6 +12,11 @@ export interface TurnTrackClassificationInput {
   prompt: string;
   changedSourceFiles?: readonly string[];
   changedGameplayMode?: boolean;
+  changedProbes?: boolean;
+  consecutiveFastTweaks?: number;
+  cumulativeChangedFiles?: readonly string[];
+  maxConsecutiveFastTweaks?: number;
+  maxCumulativeFastFiles?: number;
 }
 
 export interface TurnTrackClassificationResult {
@@ -19,15 +24,24 @@ export interface TurnTrackClassificationResult {
   reason: string;
 }
 
-const MAX_FAST_TWEAK_CHANGED_FILES = 3;
+export const MAX_FAST_TWEAK_CHANGED_FILES = 3;
+export const DEFAULT_MAX_CONSECUTIVE_FAST_TWEAKS = 5;
+export const DEFAULT_MAX_CUMULATIVE_FAST_FILES = 6;
+
+/** Files whose changes can be verified as tuning, presentation, or metadata without replaying gameplay. */
+export function isFastTrackSourceFile(file: string): boolean {
+  return file === "src/config.json" || file === "src/assets.manifest.json" ||
+    file === "design-constraints.json" || /\.css$/i.test(file) ||
+    (file.startsWith("assets/") && /\.(?:avif|bmp|exr|gif|glb|gltf|hdr|ico|jpe?g|ktx2?|mp3|mp4|ogg|opus|png|svg|wav|webm|webp|woff2?)$/i.test(file));
+}
 
 const STRUCTURAL_CHANGE_PATTERNS: readonly RegExp[] = [
   /\b(rewrite|rebuild|redesign|overhaul|refactor|start\s+over|from\s+scratch|completely\s+(?:change|replace|redo|remake))\b/i,
   /\b(new\s+game|different\s+game|change\s+(?:the\s+)?genre|switch\s+(?:the\s+)?genre|turn\s+(?:this|it)\s+into\s+(?:a|an)\b|convert\s+(?:this|it)\s+into\s+(?:a|an)\b)/i,
   /\b(?:add|create|build|implement|make|introduce|design)\s+(?:a\s+|an\s+|the\s+|some\s+)?(?:new\s+|second\s+|another\s+)?(?:level|stage|world|map|biome|chapter|boss(?:\s+fight)?|mechanic|gameplay\s+loop|game\s+mode|mode|enemy\s+type|enemy|monster|weapon|ability|skill|power-?up|playable\s+character|character|inventory|shop|store|upgrade\s+system|skill\s+tree|save\s+system|multiplayer|co-?op|leaderboard|quest|dialogue|story|minigame|crafting|physics\s+engine)\b/i,
-  /\b(new\s+(?:level|stage|map|world|boss|mechanic|enemy|weapon|ability|character|mode|system|gameplay)|second\s+level|multiplayer|co-?op|boss\s+fight|inventory\s+system|save\s+system|skill\s+tree|upgrade\s+system|crafting\s+system|quest\s+system|physics\s+(?:rewrite|overhaul|engine)|collision\s+(?:rewrite|overhaul|system))\b/i,
+  /\b(new\s+(?:level|stage|map|world|boss|mechanic|enemy|weapon|ability|character|mode|system|gameplay)|second\s+level|multiplayer|co-?op|boss\s+fight|inventory\s+system|save\s+system|skill\s+tree|upgrade\s+system|crafting\s+system|quest\s+system|physics\s+(?:rewrite|overhaul|engine)|collision\s+(?:rewrite|overhaul|system|logic)|core\s+(?:gameplay|logic|mechanics?|rules?|loop)|scoring\s+(?:system|rules?|logic)|win\s*\/?\s*lose\s+(?:condition|rule|logic)|control\s+scheme|ai\s+(?:behavior|behaviour|logic|pathfinding)|spawn\s+(?:system|logic|waves?))\b/i,
   /(重写|重做|重新做|推倒重来|彻底重做|彻底改|大改|重构|做一款新游戏|换个游戏|换成.{0,6}游戏|改成.{0,6}类型)/,
-  /(新关卡|新增关卡|加一关|加个关卡|第二关|新地图|新场景|新世界|新模式|新增模式|新机制|新增机制|新玩法|新增玩法|新敌人|新增敌人|新武器|新增武器|新角色|新增角色|新增技能|加个\s*boss|boss\s*战|联机|多人模式|背包系统|商店系统|技能树|存档系统|任务系统|对话系统|升级系统|合成系统|重写物理|重做碰撞|重做操作)/i,
+  /(新关卡|新增关卡|加一关|加个关卡|第二关|新地图|新场景|新世界|新模式|新增模式|新机制|新增机制|新玩法|新增玩法|新敌人|新增敌人|新武器|新增武器|新角色|新增角色|新增技能|加个\s*boss|boss\s*战|联机|多人模式|背包系统|商店系统|道具系统|技能树|存档系统|任务系统|对话系统|升级系统|合成系统|重写物理|重做碰撞|重做操作|核心(?:玩法|逻辑|机制|规则|循环)|计分(?:系统|规则|逻辑)|胜负(?:条件|规则|逻辑)|操作(?:方式|方案|机制)|敌人\s*AI|刷怪(?:系统|逻辑|波次)|关卡(?:设计|结构|流程)|碰撞(?:检测|逻辑|规则))/i,
 ];
 
 const LOCALIZED_TWEAK_PATTERNS: readonly RegExp[] = [
@@ -95,27 +109,62 @@ export function classifyTurnTrack(
       reason: "Gameplay mode changed; full_gate verification required",
     };
   }
-  if (input.requestedTrack === "fast_tweak") {
+  if (input.changedProbes === true) {
     return {
-      track: "fast_tweak",
-      reason: "Explicit fast_tweak track requested on a verified playable parent",
+      track: "full_gate",
+      reason: "Playtest experienceProbe or regressionProbes changed; full_gate verification required",
     };
   }
-
-  // "auto" or omitted
-  const prompt = input.prompt.trim();
   if (input.changedSourceFiles && input.changedSourceFiles.length > MAX_FAST_TWEAK_CHANGED_FILES) {
     return {
       track: "full_gate",
       reason: `Changed ${input.changedSourceFiles.length} source files (>${MAX_FAST_TWEAK_CHANGED_FILES}); escalating to full_gate`,
     };
   }
+  if (input.changedSourceFiles?.some((file) => !isFastTrackSourceFile(file))) {
+    return {
+      track: "full_gate",
+      reason: "Sealed changes include executable or otherwise unclassified runtime files; full_gate is required",
+    };
+  }
+  const maxConsecutiveFastTweaks =
+    input.maxConsecutiveFastTweaks ?? DEFAULT_MAX_CONSECUTIVE_FAST_TWEAKS;
+  const consecutiveFastTweaks = input.consecutiveFastTweaks ?? 0;
+  if (consecutiveFastTweaks >= maxConsecutiveFastTweaks) {
+    return {
+      track: "full_gate",
+      reason: `Reached consecutive fast_tweak budget (${consecutiveFastTweaks}/${maxConsecutiveFastTweaks}); escalating to full_gate`,
+    };
+  }
+  const maxCumulativeFastFiles =
+    input.maxCumulativeFastFiles ?? DEFAULT_MAX_CUMULATIVE_FAST_FILES;
+  if (
+    input.cumulativeChangedFiles &&
+    input.cumulativeChangedFiles.length > maxCumulativeFastFiles
+  ) {
+    return {
+      track: "full_gate",
+      reason: `Cumulative drift reached ${input.cumulativeChangedFiles.length} changed files since last full_gate (>${maxCumulativeFastFiles}); escalating to full_gate`,
+    };
+  }
+  if (input.cumulativeChangedFiles?.some((file) => !isFastTrackSourceFile(file))) {
+    return { track: "full_gate", reason: "Unverified runtime file changes since the last full_gate require a replay" };
+  }
+  const prompt = input.prompt.trim();
   if (prompt && matchesAny(prompt, STRUCTURAL_CHANGE_PATTERNS)) {
     return {
       track: "full_gate",
       reason: "Prompt requests structural, level, or core mechanic changes; using full_gate",
     };
   }
+  if (input.requestedTrack === "fast_tweak") {
+    return {
+      track: "fast_tweak",
+      reason: "Explicit fast_tweak track requested within safety and drift budgets on a verified playable parent",
+    };
+  }
+
+  // "auto" or omitted
   if (input.effortMode === "fast") {
     return {
       track: "fast_tweak",

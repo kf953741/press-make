@@ -38,6 +38,7 @@ import {
   normalizeDirectorSpecExtensions,
   resolveArchetypeSkills,
   resolveEffectiveTurnEffort,
+  resolveFastSmokeViewport,
   scrubCredentialPatterns,
   type PlaytestEvidence,
   type PlaytestProfile,
@@ -1330,7 +1331,7 @@ describe("@pressmake/protocol — strict command payloads, Pi snapshot, config &
           screenshotPath: "frames/01-desktop-smoke.png",
         },
         {
-          id: "canvas_renders_non_blank",
+          id: "fast_smoke_render",
           viewportId: "desktop",
           name: "Canvas renders non-blank",
           mandatory: true,
@@ -1418,5 +1419,113 @@ describe("@pressmake/protocol — strict command payloads, Pi snapshot, config &
         { ...expected, allowFastTrackSmoke: true },
       ).promotable,
     ).toBe(false);
+
+    // Rejects missing fast_smoke_render even when another arbitrary assertion passes
+    const missingRenderGate = evaluatePromotionGate(
+      {
+        ...smokeEvidence,
+        assertions: [
+          smokeEvidence.assertions[0]!,
+          { id: "arbitrary_passing_check", viewportId: "desktop", name: "Dummy", mandatory: true, passed: true, screenshotPath: "frames/01-desktop-smoke.png" },
+        ],
+      },
+      strictProfile,
+      { ...expected, allowFastTrackSmoke: true },
+    );
+    expect(missingRenderGate.promotable).toBe(false);
+    expect(missingRenderGate.reasons.some((r) => r.includes("fast_smoke_render"))).toBe(true);
+
+    // Rejects missing boot_no_errors even when fast_smoke_render passes
+    const missingBootGate = evaluatePromotionGate(
+      {
+        ...smokeEvidence,
+        assertions: [smokeEvidence.assertions[1]!],
+      },
+      strictProfile,
+      { ...expected, allowFastTrackSmoke: true },
+    );
+    expect(missingBootGate.promotable).toBe(false);
+    expect(missingBootGate.reasons.some((r) => r.includes("boot_no_errors"))).toBe(true);
+
+    // Rejects fast_smoke_render without a listed .png screenshot bound to the smoke viewport
+    const unboundFrameGate = evaluatePromotionGate(
+      {
+        ...smokeEvidence,
+        assertions: smokeEvidence.assertions.map((a) => ({ ...a, screenshotPath: undefined })),
+      },
+      strictProfile,
+      { ...expected, allowFastTrackSmoke: true },
+    );
+    expect(unboundFrameGate.promotable).toBe(false);
+    expect(unboundFrameGate.reasons.some((r) => r.includes("Missing contact sheet frame"))).toBe(true);
+
+    // Portrait 9:16 template (gate-rush) resolves mobile as fast-smoke viewport; explicit smokeViewportId overrides
+    const portraitProfile: PlaytestProfile = {
+      ...strictProfile,
+      engineId: "phaser-2d",
+      skeletonId: "gate-rush",
+      requiresWebGL: false,
+    };
+    expect(resolveFastSmokeViewport(strictProfile).id).toBe("desktop");
+    expect(resolveFastSmokeViewport(portraitProfile).id).toBe("mobile");
+    expect(resolveFastSmokeViewport({ ...strictProfile, smokeViewportId: "mobile" }).id).toBe("mobile");
+    expect(resolveFastSmokeViewport({ ...portraitProfile, smokeViewportId: "desktop" }).id).toBe("desktop");
+
+    // Portrait 9:16 gate rejects desktop-only smoke evidence and accepts mobile smoke evidence
+    expect(
+      evaluatePromotionGate(smokeEvidence, portraitProfile, { ...expected, allowFastTrackSmoke: true }).promotable,
+    ).toBe(false);
+    const mobileSmokeEvidence: PlaytestEvidence = {
+      ...smokeEvidence,
+      environments: [
+        {
+          browserName: "chromium",
+          browserVersion: "131.0",
+          gpuBackend: "ANGLE",
+          renderMode: "hardware",
+          webgl2Available: true,
+          viewportId: "mobile",
+          viewportWidth: 390,
+          viewportHeight: 844,
+        },
+      ],
+      assertions: [
+        {
+          id: "boot_no_errors",
+          viewportId: "mobile",
+          name: "Boot cleanly",
+          mandatory: true,
+          passed: true,
+          screenshotPath: "frames/01-mobile-smoke.png",
+        },
+        {
+          id: "fast_smoke_render",
+          viewportId: "mobile",
+          name: "Canvas renders non-blank",
+          mandatory: true,
+          passed: true,
+          screenshotPath: "frames/01-mobile-smoke.png",
+        },
+      ],
+      contactSheetPaths: ["frames/01-mobile-smoke.png"],
+    };
+    expect(
+      evaluatePromotionGate(mobileSmokeEvidence, portraitProfile, { ...expected, allowFastTrackSmoke: true }),
+    ).toEqual({ promotable: true, reasons: [] });
+
+    // Diagnosis translates fast_smoke_render failures cleanly in Chinese
+    const smokeFailDiag = formatPlaytestFailureDiagnosisZh({
+      stage: "playtest",
+      reasons: ['Failed mandatory assertion "fast_smoke_render" on viewport "mobile"'],
+      evidence: {
+        ...mobileSmokeEvidence,
+        promotable: false,
+        verificationLevel: "failed",
+        assertions: mobileSmokeEvidence.assertions.map((a) =>
+          a.id === "fast_smoke_render" ? { ...a, passed: false, message: "Canvas blank" } : a,
+        ),
+      },
+    });
+    expect(smokeFailDiag.itemsZh.some((line) => line.includes("移动端画面渲染异常"))).toBe(true);
   });
 });

@@ -41,11 +41,20 @@ import {
 import { verifyBuiltArtifactOnDisk } from "@pressmake/protocol/node";
 import { adoptCandidateIntoSlot } from "./assets.js";
 import { createVisibleChatTurn } from "./chat-history.js";
-import { LedgerConflictError, LocalLedger, PromotionGateError } from "./ledger.js";
+import {
+  LedgerConflictError,
+  LocalLedger,
+  PromotionGateError,
+  buildPlaytestProfileWithDesignProbes,
+  canReuseParentEvidenceForDesignProbes,
+  computeProjectPolicyHash,
+} from "./ledger.js";
 import { isProcessAlive, withExclusiveWorkspaceLock } from "./lock.js";
 import { SandboxViolationError, assertNoSymlinkPath, createRestrictedWorkspaceOps, isOutsideRoot } from "./sandbox.js";
-import { LocalCasStore } from "./store.js";
+import { LocalCasStore, listChangedSourceEntries } from "./store.js";
 import { classifyTurnTrack } from "./track-classifier.js";
+
+export { buildPlaytestProfileWithDesignProbes, canReuseParentEvidenceForDesignProbes } from "./ledger.js";
 
 export class LockedRuleViolationError extends Error {
   readonly code = "LOCKED_RULE_VIOLATION" as const;
@@ -407,6 +416,7 @@ export interface ExecuteTurnOptions {
   maxAiRepairRounds?: number;
   approvedPlanContext?: string;
   recordVisibleChat?: boolean;
+  visibleUserPrompt?: string;
   signal?: AbortSignal;
   /** Check the active workspace before staging and again under the promotion lock. */
   verifyActiveWorkspace?: (baselineSourceRev: string) => Promise<void>;
@@ -416,6 +426,8 @@ export interface ExecuteTurnOptions {
   effortMode?: TurnEffortMode;
   /** Optional verification track override (`auto` | `fast_tweak` | `full_gate`). Overrides `command.verificationTrack`. */
   verificationTrack?: TurnVerificationTrack;
+  /** Active host tool catalog surface (`unified` | `legacy`) used to align system prompt tool instructions. */
+  toolSurface?: PromptToolSurface;
   /** Optional in-turn verified playtest evidence reuse hook (strictly bound to artifactDigestHex, profile, seed, sceneId & suiteVersion). */
   tryReuseVerifiedEvidence?: (params: {
     artifactDigestHex: string;
@@ -450,6 +462,15 @@ export interface FullShipVerificationResult {
   reasons: string[];
   alreadyFullVerified?: boolean;
   failedDiagnosis?: FailedPlaytestDiagnosis;
+}
+
+interface FullShipVerificationOptions {
+  revision?: number;
+  seed?: number;
+  startSceneId?: string;
+  skipIfAlreadyVerified?: boolean;
+  signal?: AbortSignal;
+  onEvent?: (event: RuntimeEvent) => void;
 }
 
 export class TurnOrchestrator {
@@ -843,9 +864,25 @@ export class TurnOrchestrator {
         const profile: PlaytestProfile = { ...policy.profile, gameplayMode: policy.profile.gameplayMode ?? "action" };
         const seed = command.abScenario?.seed ?? profile.defaultSeed;
         const startSceneId = command.abScenario?.sceneId ?? profile.defaultSceneId;
-        const parentPassedFullGate =
-          priorRev !== null &&
-          this.deps.ledger.hasFullGateVerifiedAncestor(command.projectId, priorRev.revision);
+        const currentPolicyHash = computeProjectPolicyHash(policy);
+        const drift =
+          priorRev !== null
+            ? this.deps.ledger.getFastTrackDriftStatus(
+                command.projectId,
+                priorRev.revision,
+                currentPolicyHash,
+              )
+            : {
+                hasVerifiedAncestor: false,
+                lastFullRevision: null,
+                lastFullSourceRev: null,
+                consecutiveFastTweaks: 0,
+              };
+        const parentPassedFullGate = priorRev !== null && drift.hasVerifiedAncestor;
+        const lastFullConstraints =
+          drift.lastFullSourceRev && drift.lastFullSourceRev !== baselineSourceRev
+            ? await readDesignConstraintsFromSourceRev(this.deps.store, drift.lastFullSourceRev)
+            : baselineConstraints;
         const baselinePlaytestMode = await readPlaytestModeFromSourceRev(this.deps.store, baselineSourceRev);
         const requestedTrack = options?.verificationTrack ?? command.verificationTrack;
         const classificationPrompt =
@@ -891,7 +928,12 @@ export class TurnOrchestrator {
             const constraintsContext = baselineConstraints
               ? formatDesignConstraintsPromptBlock(baselineConstraints)
               : "";
-            const systemPrompt = buildSystemPrompt(this.deps.project, constraintsContext, options?.extraSystemPromptBlocks);
+            const systemPrompt = buildSystemPrompt(
+              this.deps.project,
+              constraintsContext,
+              options?.extraSystemPromptBlocks,
+              options?.toolSurface ? { toolSurface: options.toolSurface } : undefined,
+            );
             const initialResumeFeedback: AiRepairFeedback | undefined =
               round === 0 && options?.resumeFailureContext
                 ? {
@@ -1039,7 +1081,7 @@ export class TurnOrchestrator {
 
           // P0-3: Snapshot private working copy ONCE into immutable sealed `sourceRev`,
           // then perform constraints check, validate, AND build ALL on THAT EXACT sealed `sourceRev`!
-          sourceRev = (await this.deps.store.snapshotSource(workDir)).sourceRev;
+          sourceRev = (await this.deps.store.snapshotSource(workDir, options?.signal)).sourceRev;
           const candidateDesign = await verifyDesignConstraintsPreserved({
             store: this.deps.store,
             sourceRev,
@@ -1052,18 +1094,40 @@ export class TurnOrchestrator {
           });
 
           const candidateProfile = buildPlaytestProfileWithDesignProbes(profile, candidateDesign);
+          const candidatePlaytestMode = await readPlaytestModeFromSourceRev(this.deps.store, sourceRev);
+          const changedSourceFiles = await listChangedSourceFiles(this.deps.store, baselineSourceRev, sourceRev);
+          const cumulativeChangedFiles = drift.lastFullSourceRev === baselineSourceRev
+            ? changedSourceFiles
+            : drift.lastFullSourceRev
+              ? await listChangedSourceFiles(this.deps.store, drift.lastFullSourceRev, sourceRev)
+              : undefined;
+          const unchangedParentProbes = canReuseParentEvidenceForDesignProbes(candidateDesign, baselineConstraints);
+          const trackDecision = classifyTurnTrack({
+            ...(requestedTrack ? { requestedTrack } : metadataEdit ? { requestedTrack: "fast_tweak" } : {}),
+            ...(options?.effortMode ? { effortMode: options.effortMode } : {}),
+            hasPlayableParent: priorRev !== null,
+            parentPassedFullGate,
+            prompt: classificationPrompt,
+            changedSourceFiles,
+            changedGameplayMode: candidatePlaytestMode !== baselinePlaytestMode,
+            changedProbes: !unchangedParentProbes || !canReuseParentEvidenceForDesignProbes(candidateDesign, lastFullConstraints),
+            consecutiveFastTweaks: drift.consecutiveFastTweaks,
+            ...(cumulativeChangedFiles ? { cumulativeChangedFiles } : {}),
+          });
           if (
             metadataEdit &&
             priorRev &&
-            canReuseParentEvidenceForDesignProbes(candidateDesign, baselineConstraints)
+            unchangedParentProbes
           ) {
             const parentEvidence = this.deps.ledger.getEvidence(priorRev.evidenceId);
             const parentFastSmoke = Boolean(
               parentEvidence?.verificationLevel === "boot_smoke_only" &&
                 parentEvidence.smokePromotionAuthorized &&
-                parentPassedFullGate,
+                trackDecision.track === "fast_tweak" &&
+                parentEvidence.assertions.some((a) => a.id === "fast_smoke_render" && a.screenshotSha256Hex),
             );
-            if (parentEvidence && evaluatePromotionGate(parentEvidence, candidateProfile, {
+            if (parentEvidence && (parentEvidence.verificationLevel === "gameplay_verified" || parentFastSmoke) &&
+                evaluatePromotionGate(parentEvidence, candidateProfile, {
               artifactDigestHex: priorRev.artifactDigestHex,
               testSuiteVersion: policy.expectedSuiteVersion,
               seed,
@@ -1094,7 +1158,6 @@ export class TurnOrchestrator {
             }
           }
 
-          const candidatePlaytestMode = await readPlaytestModeFromSourceRev(this.deps.store, sourceRev);
           const missingProbe = (options?.originalRequest || (options?.recordVisibleChat && baselineConstraints?.experienceProbe)) && !candidateDesign?.experienceProbe;
           if (missingProbe || (candidatePlaytestMode !== undefined && candidatePlaytestMode !== profile.gameplayMode)) {
             const modeErr = missingProbe
@@ -1127,7 +1190,10 @@ export class TurnOrchestrator {
             }
             throw new PromotionGateError(modeErr);
           }
-          const buildStaging = await this.deps.store.createIsolatedStagingFromSourceRev(sourceRev);
+          const buildStaging = await this.deps.store.createIsolatedStagingFromSourceRev(
+            sourceRev,
+            options?.signal ? { signal: options.signal } : undefined,
+          );
           let buildStageFailure: { stage: "validation" | "build"; message: string; details: string[] } | null = null;
           try {
             safeEmit({ type: "build_started", attemptId, timestamp: new Date().toISOString() });
@@ -1265,21 +1331,6 @@ export class TurnOrchestrator {
           // Bind sealed `(sourceRev, artifactDigestHex, seed, startSceneId)` onto DB attempt BEFORE playtest!
           bindCandidate();
 
-          const changedSourceFiles = await listChangedSourceFiles(
-            this.deps.store,
-            baselineSourceRev,
-            sourceRev,
-          );
-          const changedGameplayMode = candidatePlaytestMode !== baselinePlaytestMode;
-          const trackDecision = classifyTurnTrack({
-            ...(requestedTrack ? { requestedTrack } : {}),
-            ...(options?.effortMode ? { effortMode: options.effortMode } : {}),
-            hasPlayableParent: priorRev !== null,
-            parentPassedFullGate,
-            prompt: classificationPrompt,
-            changedSourceFiles,
-            changedGameplayMode,
-          });
           resolvedTrack = trackDecision.track;
           const isFastTweak = resolvedTrack === "fast_tweak";
 
@@ -1467,12 +1518,10 @@ export class TurnOrchestrator {
             artifactDigestLabel: sealedArtifact.artifactDigestLabel,
             evidence,
             ...(reuseParentEvidence ? { reuseParentEvidence: true } : {}),
-            ...(resolvedTrack === "fast_tweak" || evidence.verificationLevel === "boot_smoke_only"
-              ? { allowFastTrackSmoke: true }
-              : {}),
+            ...(resolvedTrack === "fast_tweak" ? { allowFastTrackSmoke: true } : {}),
             sessionSnapshot: nextSessionSnapshot,
             ...(options?.recordVisibleChat && (command.kind === "create" || command.kind === "edit")
-              ? { visibleChat: createVisibleChatTurn(command.prompt, assistantMessage ?? summary, nextSessionSnapshot.adapterKind) }
+              ? { visibleChat: createVisibleChatTurn(options.visibleUserPrompt ?? command.prompt, assistantMessage ?? summary, nextSessionSnapshot.adapterKind) }
               : {}),
             summary,
             expectedTestSuiteVersion: this.deps.playtest.suiteVersion,
@@ -1641,15 +1690,25 @@ export class TurnOrchestrator {
    * revision's sealed artifact (defaulting to current `previewRev`) so Share/Publish can upgrade a
    * fast-tracked (`boot_smoke_only`) build before distribution.
    */
-  async runFullShipVerification(options?: {
-    revision?: number;
-    seed?: number;
-    startSceneId?: string;
-    skipIfAlreadyVerified?: boolean;
-    signal?: AbortSignal;
-    onEvent?: (event: RuntimeEvent) => void;
-  }): Promise<FullShipVerificationResult> {
+  async runFullShipVerification(options: FullShipVerificationOptions = {}): Promise<FullShipVerificationResult> {
+    assertNotAborted(options?.signal, "before ship verification");
     this.ensureProjectPolicyRegistered();
+    const projectId = this.deps.project.projectId;
+    const lease = this.deps.ledger.acquireMaintenanceLease(projectId);
+    try {
+      return await withExclusiveWorkspaceLock(this.deps.store.locksDir, this.deps.workspaceDir, () => {
+        assertNotAborted(options.signal, "before ship verification");
+        return this.verifyShipUnderLease(lease, options);
+      }, options.signal ? { signal: options.signal } : undefined);
+    } finally {
+      this.deps.ledger.releaseMaintenanceLease(projectId, lease.leaseId);
+    }
+  }
+
+  private async verifyShipUnderLease(
+    lease: { leaseId: string; workerEpoch: number },
+    options: FullShipVerificationOptions,
+  ): Promise<FullShipVerificationResult> {
     const projectId = this.deps.project.projectId;
     const proj = this.deps.ledger.getProject(projectId);
     if (!proj) throw new Error(`Project not found: ${projectId}`);
@@ -1679,14 +1738,23 @@ export class TurnOrchestrator {
       if (
         existingEvidence &&
         existingEvidence.verificationLevel === "gameplay_verified" &&
+        rev.needsFullShipCheck !== true &&
         evaluatePromotionGate(existingEvidence, candidateProfile, {
           artifactDigestHex: rev.artifactDigestHex,
           testSuiteVersion: policy.expectedSuiteVersion,
-          seed: existingEvidence.seed,
-          startSceneId: existingEvidence.startSceneId,
+          seed: options.seed ?? existingEvidence.seed,
+          startSceneId: options.startSceneId ?? existingEvidence.startSceneId,
           allowFastTrackSmoke: false,
         }).promotable
       ) {
+        await ensureSealedArtifactForRevision({
+          store: this.deps.store,
+          engine: this.deps.engine,
+          revision: rev,
+          timeoutMs: this.buildTimeoutMs,
+          ...(options?.signal ? { signal: options.signal } : {}),
+        });
+        assertNotAborted(options?.signal, "after verifying sealed artifact");
         return {
           revision: rev,
           promotable: true,
@@ -1704,6 +1772,7 @@ export class TurnOrchestrator {
       timeoutMs: this.buildTimeoutMs,
       ...(options?.signal ? { signal: options.signal } : {}),
     });
+    assertNotAborted(options?.signal, "before full ship playtest");
     const sealedArtifact: BuiltArtifact = {
       manifest: ensured.manifest,
       artifactDigestHex: rev.artifactDigestHex,
@@ -1748,60 +1817,100 @@ export class TurnOrchestrator {
       startSceneId,
       allowFastTrackSmoke: false,
     });
-    const passed = gate.promotable && evidence.verificationLevel === "gameplay_verified";
+    let passed = gate.promotable && evidence.verificationLevel === "gameplay_verified";
     const reasons = passed
       ? []
       : gate.reasons.length
         ? gate.reasons
         : [`Full ship check requires gameplay_verified evidence (got ${evidence.verificationLevel})`];
+    let persistedEvidence: PlaytestEvidence = passed
+      ? { ...evidence, verificationTrack: "full_gate", needsFullShipCheck: false }
+      : {
+          ...evidence,
+          verificationLevel: "failed",
+          promotable: false,
+          verificationTrack: "full_gate",
+          needsFullShipCheck: true,
+        };
 
-    await this.deps.store.saveEvidenceBundle(evidence);
-    safeEmit({
-      type: "playtest_finished",
-      attemptId: verificationAttemptId,
-      promotable: passed,
-      passedCount: evidence.assertions.filter((a) => a.passed).length,
-      totalCount: evidence.assertions.length,
-      durationMs: evidence.durationMs,
-      timestamp: new Date().toISOString(),
-    });
+    assertNotAborted(options.signal, "before saving ship verification");
+    await this.deps.store.saveEvidenceBundle(persistedEvidence);
+    assertNotAborted(options?.signal, "before recording ship verification");
 
+    let updatedRevision: RevisionRecord | undefined;
+    if (passed) {
+      try {
+        updatedRevision = this.deps.ledger.recordFullShipVerification({
+          projectId,
+          revision: rev.revision,
+          evidence: persistedEvidence,
+          seed,
+          startSceneId,
+          attemptId: verificationAttemptId,
+          expectedTestSuiteVersion: this.deps.playtest.suiteVersion,
+          lease,
+        });
+      } catch (err) {
+        if (!(err instanceof PromotionGateError)) throw err;
+        passed = false;
+        reasons.push(err.message);
+        persistedEvidence = { ...evidence, verificationLevel: "failed", promotable: false, needsFullShipCheck: true };
+        await this.deps.store.saveEvidenceBundle(persistedEvidence);
+        assertNotAborted(options.signal, "before recording failed ship verification");
+      }
+    }
     if (!passed) {
+      updatedRevision = this.deps.ledger.recordFailedShipVerification({
+        projectId,
+        revision: rev.revision,
+        evidence: persistedEvidence,
+        attemptId: verificationAttemptId,
+        lease,
+      });
+      safeEmit({
+        type: "playtest_finished",
+        attemptId: verificationAttemptId,
+        promotable: false,
+        passedCount: persistedEvidence.assertions.filter((a) => a.passed).length,
+        totalCount: persistedEvidence.assertions.length,
+        durationMs: persistedEvidence.durationMs,
+        timestamp: new Date().toISOString(),
+      });
       const failedFrames = await readPlaytestFailedFrames(
-        evidence,
+        persistedEvidence,
         evidenceOutDir,
         this.deps.store.storeRoot,
       );
       const failedDiagnosis = formatPlaytestFailureDiagnosisZh({
         stage: "playtest",
         reasons,
-        evidence,
+        evidence: persistedEvidence,
         frames: failedFrames,
         candidateSourceRev: rev.sourceRev,
         candidateDigestHex: rev.artifactDigestHex,
       });
       return {
-        revision: rev,
+        revision: updatedRevision,
         promotable: false,
-        evidence,
+        evidence: persistedEvidence,
         reasons,
         failedDiagnosis,
       };
     }
 
-    const updatedRevision = this.deps.ledger.recordFullShipVerification({
-      projectId,
-      revision: rev.revision,
-      evidence,
-      seed,
-      startSceneId,
+    safeEmit({
+      type: "playtest_finished",
       attemptId: verificationAttemptId,
-      expectedTestSuiteVersion: this.deps.playtest.suiteVersion,
+      promotable: true,
+      passedCount: persistedEvidence.assertions.filter((a) => a.passed).length,
+      totalCount: persistedEvidence.assertions.length,
+      durationMs: persistedEvidence.durationMs,
+      timestamp: new Date().toISOString(),
     });
     return {
-      revision: updatedRevision,
+      revision: updatedRevision!,
       promotable: true,
-      evidence: { ...evidence, verificationTrack: "full_gate", needsFullShipCheck: false },
+      evidence: persistedEvidence,
       reasons: [],
     };
   }
@@ -1819,31 +1928,6 @@ async function applyTuningPatch(
       values: { ...config.values, ...patch },
     });
   });
-}
-
-export function buildPlaytestProfileWithDesignProbes(
-  profile: PlaytestProfile,
-  design?: Pick<DesignConstraints, "experienceProbe" | "regressionProbes"> | null,
-): PlaytestProfile {
-  const regressionProbes = design?.regressionProbes?.length ? design.regressionProbes : undefined;
-  if (!design?.experienceProbe && !regressionProbes) return profile;
-  return {
-    ...profile,
-    ...(design?.experienceProbe ? { experienceProbe: design.experienceProbe } : {}),
-    ...(regressionProbes ? { regressionProbes } : {}),
-  };
-}
-
-export function canReuseParentEvidenceForDesignProbes(
-  candidateDesign?: Pick<DesignConstraints, "experienceProbe" | "regressionProbes"> | null,
-  baselineConstraints?: Pick<DesignConstraints, "experienceProbe" | "regressionProbes"> | null,
-): boolean {
-  return (
-    canonicalJson(candidateDesign?.experienceProbe ?? null) ===
-      canonicalJson(baselineConstraints?.experienceProbe ?? null) &&
-    canonicalJson(candidateDesign?.regressionProbes ?? []) ===
-      canonicalJson(baselineConstraints?.regressionProbes ?? [])
-  );
 }
 
 async function readPlaytestModeFromSourceRev(store: LocalCasStore, sourceRev: string) {
@@ -1876,17 +1960,7 @@ async function listChangedSourceFiles(store: LocalCasStore, previous: string, ne
     store.openSourceSnapshot(previous),
     store.openSourceSnapshot(next),
   ]);
-  const beforeMap = new Map(before.files.map((entry) => [entry.path, `${entry.sha256Hex}:${entry.bytes}`]));
-  const afterMap = new Map(after.files.map((entry) => [entry.path, `${entry.sha256Hex}:${entry.bytes}`]));
-  const changed: string[] = [];
-  for (const [filePath, sig] of afterMap) {
-    if (beforeMap.get(filePath) !== sig) changed.push(filePath);
-  }
-  for (const filePath of beforeMap.keys()) {
-    if (!afterMap.has(filePath)) changed.push(filePath);
-  }
-  changed.sort();
-  return changed;
+  return listChangedSourceEntries(before.files, after.files);
 }
 
 async function changesOnlyDesignConstraints(store: LocalCasStore, previous: string, next: string): Promise<boolean> {
@@ -2067,22 +2141,58 @@ export function formatDesignConstraintsPromptBlock(parsed: DesignConstraints): s
     .join("\n");
 }
 
-const MODEL_ASSET_WORKFLOW = [
-  "3D asset production:",
-  "- When the requested work needs a new or redesigned player, vehicle, distinctive prop, or other important visible mesh, check the project and run pressmake_library_search with kind model3d. Reuse a fitting model when it meets the brief.",
-  "- When that search leaves a required asset missing or the creator wants an original design, call pressmake_generate_3d_model proactively if it is available. Use the configured default provider unless the creator picks another. Describe one isolated, game-ready subject, carry over the game's art direction, and save it to a stable path under assets/models/. Use image-to-3d for a suitable reference available in the workspace and text-to-3d otherwise.",
-  "- Keep generation scoped to the requested assets. Use a single job per required model and recover interrupted jobs with pressmake_resume_media_operation and their operation ID. If the provider explicitly rejects generation for maintenance, stop pursuing that asset for this turn and report the blocker. When service resumes, retry the same request with the same operation ID. Honor requests for existing assets, procedural art, or no generation.",
-  "- Use the returned SHA-256 to record the GLB in src/assets.manifest.json as a model3d slot with its actual provider and provenance. Load the local file through the game's existing scene or asset loader, fit its pivot, scale and orientation, and preserve gameplay and collision contracts.",
-  "- Verify the loaded model in a real candidate playtest, using pressmake_playtest_candidate when available. Check that it appears in the intended gameplay view. Report a pending or failed job accurately and distinguish an asset file from a model placed and verified in the scene.",
-].join("\n");
+export type PromptToolSurface = "unified" | "legacy";
 
-const IMAGE_ASSET_WORKFLOW = [
-  "2D asset production:",
-  "- When the requested work needs a new or upgraded hero sprite, character sheet, background, tileset, or UI icon, check the project and run `pressmake_library_search` (`sprite` / `spritesheet` / `background`) first, reusing fitting assets when they match the brief.",
-  "- When a required 2D asset is missing or needs original art, generate it with `pressmake_generate_image` (carrying over `artDirection` and palette; share a reference image across frames of the same character), and generate crisp audio cues/loops with `pressmake_generate_sfx` / `pressmake_generate_music` (or `pressmake_generate_audio`).",
-  "- Clean and align generated PNGs with `pressmake_image_process` before binding: run `op: \"bg_remove\"` (with `despill: true` to strip fringe halos and `removeInteriorHoles: true` to clear enclosed background pockets) + `op: \"trim\"`; use `op: \"fix_pixel_art\"` + `pressmake_check_pixel_art` for pixel art; use `op: \"normalize_frames\"` (union bounding box + `bottom-center` / `center` anchor alignment) so sprite sheets never jitter; use `op: \"make_tileable\"` for seamless repeating ground/sky tiles; and use `op: \"derive_pbr\"` for Phaser `Light2D` normal/roughness maps.",
-  "- Keep shipped media under `assets/` and register each slot's SHA-256, provenance, and license in `src/assets.manifest.json`. Verify every asset in `pressmake_playtest_candidate` on both desktop and 9:16 mobile viewports.",
-].join("\n");
+function resolvePromptToolSurface(explicit?: PromptToolSurface): PromptToolSurface {
+  if (explicit === "unified" || explicit === "legacy") return explicit;
+  const envVal =
+    typeof process !== "undefined" ? process.env?.PRESSMAKE_TOOL_SURFACE?.trim().toLowerCase() : undefined;
+  if (envVal === "unified") return "unified";
+  return "legacy";
+}
+
+function promptToolRef(
+  surface: PromptToolSurface,
+  legacyName: string,
+  unifiedName: string,
+  action?: string,
+): string {
+  if (surface === "legacy") return legacyName;
+  return action ? `${unifiedName} (action: "${action}")` : unifiedName;
+}
+
+function buildModelAssetWorkflow(surface: PromptToolSurface): string {
+  const libSearch = promptToolRef(surface, "pressmake_library_search", "pressmake_asset", "library_search");
+  const gen3d = promptToolRef(surface, "pressmake_generate_3d_model", "pressmake_asset", "generate_3d_model");
+  const resumeMedia = promptToolRef(surface, "pressmake_resume_media_operation", "pressmake_asset", "resume_media");
+  const playtestCand = promptToolRef(surface, "pressmake_playtest_candidate", "pressmake_verify", "playtest_candidate");
+  return [
+    "3D asset production:",
+    `- When the requested work needs a new or redesigned player, vehicle, distinctive prop, or other important visible mesh, check the project and run ${libSearch} with kind model3d. Reuse a fitting model when it meets the brief.`,
+    `- When that search leaves a required asset missing or the creator wants an original design, call ${gen3d} proactively if it is available. Use the configured default provider unless the creator picks another. Describe one isolated, game-ready subject, carry over the game's art direction, and save it to a stable path under assets/models/. Use image-to-3d for a suitable reference available in the workspace and text-to-3d otherwise.`,
+    `- Keep generation scoped to the requested assets. Use a single job per required model and recover interrupted jobs with ${resumeMedia} and their operation ID. If the provider explicitly rejects generation for maintenance, stop pursuing that asset for this turn and report the blocker. When service resumes, retry the same request with the same operation ID. Honor requests for existing assets, procedural art, or no generation.`,
+    "- Use the returned SHA-256 to record the GLB in src/assets.manifest.json as a model3d slot with its actual provider and provenance. Load the local file through the game's existing scene or asset loader, fit its pivot, scale and orientation, and preserve gameplay and collision contracts.",
+    `- Verify the loaded model in a real candidate playtest, using ${playtestCand} when available. Check that it appears in the intended gameplay view. Report a pending or failed job accurately and distinguish an asset file from a model placed and verified in the scene.`,
+  ].join("\n");
+}
+
+function buildImageAssetWorkflow(surface: PromptToolSurface): string {
+  const libSearch = promptToolRef(surface, "pressmake_library_search", "pressmake_asset", "library_search");
+  const genImage = promptToolRef(surface, "pressmake_generate_image", "pressmake_asset", "generate_image");
+  const genSfx = promptToolRef(surface, "pressmake_generate_sfx", "pressmake_audio", "sfx");
+  const genMusic = promptToolRef(surface, "pressmake_generate_music", "pressmake_audio", "music");
+  const genAudio = promptToolRef(surface, "pressmake_generate_audio", "pressmake_audio", "procedural");
+  const imgProcess = promptToolRef(surface, "pressmake_image_process", "pressmake_asset", "process_image");
+  const checkPixel = promptToolRef(surface, "pressmake_check_pixel_art", "pressmake_asset", "check_pixel_art");
+  const playtestCand = promptToolRef(surface, "pressmake_playtest_candidate", "pressmake_verify", "playtest_candidate");
+  return [
+    "2D asset production:",
+    `- When the requested work needs a new or upgraded hero sprite, character sheet, background, tileset, or UI icon, check the project and run \`${libSearch}\` (\`sprite\` / \`spritesheet\` / \`background\`) first, reusing fitting assets when they match the brief.`,
+    `- When a required 2D asset is missing or needs original art, generate it with \`${genImage}\` (carrying over \`artDirection\` and palette; share a reference image across frames of the same character), and generate crisp audio cues/loops with \`${genSfx}\` / \`${genMusic}\` (or \`${genAudio}\`).`,
+    `- Clean and align generated PNGs with \`${imgProcess}\` before binding: run \`op: "bg_remove"\` (with \`despill: true\` to strip fringe halos and \`removeInteriorHoles: true\` to clear enclosed background pockets) + \`op: "trim"\`; use \`op: "fix_pixel_art"\` + \`${checkPixel}\` for pixel art; use \`op: "normalize_frames"\` (union bounding box + \`bottom-center\` / \`center\` anchor alignment) so sprite sheets never jitter; use \`op: "make_tileable"\` for seamless repeating ground/sky tiles; and use \`op: "derive_pbr"\` for Phaser \`Light2D\` normal/roughness maps.`,
+    `- Keep shipped media under \`assets/\` and register each slot's SHA-256, provenance, and license in \`src/assets.manifest.json\`. Verify every asset in \`${playtestCand}\` on both desktop and 9:16 mobile viewports.`,
+  ].join("\n");
+}
 
 const TWO_D_CRAFT_GUIDANCE = [
   "High-Craft 2D Runtime & Feel Pipeline (for Phaser 2D):",
@@ -2092,27 +2202,46 @@ const TWO_D_CRAFT_GUIDANCE = [
   "- Layout, Touch & Direct Editing: keep HUD clear of safe-area insets with zero horizontal overflow at `390x844` and `1280x720`, keep touch buttons >=44x44px with `data-pm-action` IDs, and register editable scene entities via `createStageDirectEditBridge` (`@pressmake/game-sdk`) for depth-sorted picking and live `src/config.json` / slot patching.",
 ].join("\n");
 
-const THREE_RUNTIME_GUIDANCE = [
-  "High-Craft 3D Runtime & Studio Production Pipeline (MANDATORY for Three.js 3D):",
-  "- Import composable runtime kits from `@pressmake/three-runtime` instead of hand-coding flat WebGL boxes or naive physics:",
-  "  `createThreeGameShell`, `createActorAnimationGraph`, `createWorldPresentation`, `createTerrainSurface`, `createPathSurface`, `createKitbashDressing`, `createWindowFacadeMaterial`, `createHeroPresentation`, `createSignatureEffects`, `ContactBus`, `ProceduralHeightfield`, `SlopeGlideController`, `createTieredRenderer`, `createAtmosphericSkyRig`, `createSurfaceTrailSystem`, `createStylizedArticulatedRig`, `createHumanoidPoseController` (with `enforceFootLock`), `createFollowCamera3C`, `createThirdPersonOrbitCamera`, `createTopDownCamera`, `createContactVfxSystem`, `createLayeredAudioEngine`, `FrameTimeTracker`.",
-  "- Follow the 5-stage production flow inside your turn: (1) Lock the genre-native `coreLoop`, `genreAnchor`, `progressionArc`, `assetPlan`, and `signatureMoment` in `design-constraints.json` (tailor pacing, beats, and win/lose loop to the creator's genre — puzzle, rhythm, combat, deduction, builder, sim, platformer, or vehicle — never forcing a generic arcade timer or racing loop), (2) Set atmospheric lighting/sky/palette & layered audio direction, (3) Process any generated/imported 3D `.glb` through `pressmake_process_3d_actor` so pivots, metric scale, sockets, and humanoid rigs are verified (never drop static unrigged statues as hero characters) and drive GLB clips with `createActorAnimationGraph`, (4) Wire single-source `ContactBus` events to animation, persistent ground trails, VFX, camera (`addTrauma` / `occluders` / `autoPortraitFraming`), and audio, plus ensure every `src/config.json` slider measurably affects gameplay, (5) Run `pressmake_playtest_candidate` and inspect all returned multi-frame screenshots (up to 4 frames) + telemetry; fix top 1-3 highest-impact visual/feel flaws within at most 2 critique passes.",
-].join("\n");
+function buildThreeRuntimeGuidance(surface: PromptToolSurface): string {
+  const processActor = promptToolRef(surface, "pressmake_process_3d_actor", "pressmake_asset", "process_3d_actor");
+  const playtestCand = promptToolRef(surface, "pressmake_playtest_candidate", "pressmake_verify", "playtest_candidate");
+  return [
+    "High-Craft 3D Runtime & Studio Production Pipeline (MANDATORY for Three.js 3D):",
+    "- Import composable runtime kits from `@pressmake/three-runtime` instead of hand-coding flat WebGL boxes or naive physics:",
+    "  `createThreeGameShell`, `createActorAnimationGraph`, `createWorldPresentation`, `createTerrainSurface`, `createPathSurface`, `createKitbashDressing`, `createWindowFacadeMaterial`, `createHeroPresentation`, `createSignatureEffects`, `ContactBus`, `ProceduralHeightfield`, `SlopeGlideController`, `createTieredRenderer`, `createAtmosphericSkyRig`, `createSurfaceTrailSystem`, `createStylizedArticulatedRig`, `createHumanoidPoseController` (with `enforceFootLock`), `createFollowCamera3C`, `createThirdPersonOrbitCamera`, `createTopDownCamera`, `createContactVfxSystem`, `createLayeredAudioEngine`, `FrameTimeTracker`.",
+    `- Follow the 5-stage production flow inside your turn: (1) Lock the genre-native \`coreLoop\`, \`genreAnchor\`, \`progressionArc\`, \`assetPlan\`, and \`signatureMoment\` in \`design-constraints.json\` (tailor pacing, beats, and win/lose loop to the creator's genre — puzzle, rhythm, combat, deduction, builder, sim, platformer, or vehicle — never forcing a generic arcade timer or racing loop), (2) Set atmospheric lighting/sky/palette & layered audio direction, (3) Process any generated/imported 3D \`.glb\` through \`${processActor}\` so pivots, metric scale, sockets, and humanoid rigs are verified (never drop static unrigged statues as hero characters) and drive GLB clips with \`createActorAnimationGraph\`, (4) Wire single-source \`ContactBus\` events to animation, persistent ground trails, VFX, camera (\`addTrauma\` / \`occluders\` / \`autoPortraitFraming\`), and audio, plus ensure every \`src/config.json\` slider measurably affects gameplay, (5) Run \`${playtestCand}\` and inspect all returned multi-frame screenshots (up to 4 frames) + telemetry; fix top 1-3 highest-impact visual/feel flaws within at most 2 critique passes.`,
+  ].join("\n");
+}
 
-const THREE_BLANK_WORLD_CRAFT_GUIDANCE = [
-  "Three.js 3D World-Craft Runtime Kit (MANDATORY for original Three.js 3D games — compose your original layout, rules, and mechanics on top of these visual primitives):",
-  "- The bound <pressmake-look-spec> and creator-owned direction decide which kits apply. The driving, cel and neon examples below are NOT defaults for original non-driving games. For standard-pbr preserve authored material response and use neutral ACES; register the visible scene and its actionable focal object for the live gameplay audit.",
-  "- Start original 3D scenes with `createThreeGameShell` from `@pressmake/three-runtime` (auto-wires `WebGLRenderer`, `createWorldPresentation`, `registerSceneProbe`, and depth-sorted Raycaster stage picking for `userData.pressmakeSelectable` / `userData.pm`) or wire presentation, shadows, IBL, post-processing, and scene-graph probe via `@pressmake/three-runtime/world-presentation` (`createWorldPresentation` + `createCelSky`). Add lit stratified terrain/cliffs via `@pressmake/three-runtime/terrain-surface` (`createTerrainSurface`), PBR or stylized roads/paths via `@pressmake/three-runtime/path-surface` (`createPathSurface`), sculpted architecture & foliage dressing via `@pressmake/three-runtime/scene-dressing` (`createKitbashDressing`) and `@pressmake/three-runtime/facade-material` (`createWindowFacadeMaterial`), hero grounding, GLB animation clips (`createActorAnimationGraph` + `createHumanoidPoseController`), seated driver/fleet cloning (`createHeroPresentation`, `mountSeatedDriver`, `cloneHeroAssetForOpponent`, `createSignatureEffects`), and occlusion-aware 3C cameras (`createFollowCamera3C` with `framing: \"low-three-quarter-drift\"` for driving/drift chase games, `createThirdPersonOrbitCamera` for on-foot action, or `createTopDownCamera` for tactical/arena views — pass `occluders`, `autoPortraitFraming: true`, and `addTrauma(...)`).",
-  "- Offline Art Kit (ONE call to `pressmake_materialize_art_kit` using ONLY the exact `One-Call Materialize IDs` listed in `<pressmake-look-spec>`): follow the theme-specific IDs in `<pressmake-look-spec>` verbatim — NEVER force `models/coastal_kit`, `hdri/golden-coast`, or dark cracked `pbr/asphalt/diff` (`pbr/asphalt/*`) onto cartoon circuits, alpine, or non-coastal worlds (reserve `models/coastal_kit` strictly for coastal themes, and `hdri/night-city` + `models/city_kit` for wet-night `unbound-neon` worlds).",
-  "- Kart / Arcade-Drift Physics: for kart, KartRider (`跑跑卡丁车`), or arcade-drift games, use `KartDriftController` from `@pressmake/three-runtime/kart-drift-physics` (real free-plane drift, instant >=150ms tap-drift, counter-steer straightening, manual mini-turbo `小喷`, 2-slot N2O canisters, track boost pads, and dual PC keys `Arrows+Shift+Ctrl` & `WASD+Space+X`) — NEVER write rail-locked `(progress, lane)` auto-driving scripts.",
-  "- Genre-Faithful Original Character & Fleet Cohesion: generate the creator's original hero character, vehicle, or landmark with `pressmake_generate_3d_model` first when available, process it with `pressmake_process_3d_actor` (preserving PBR textures and baking `_SMOOTH_NORMAL`), inspect `.actor.json` (`wheelNodes` / `rigStatus`), and mount it with `createHeroPresentation` so original textures/contrast are preserved and vehicle wheels visibly spin and steer instead of freezing as a washed-out static mesh. When the creator asks for a named game's character style (e.g., KartRider chibi racers), create an original design faithful to that human/chibi archetype (e.g., cute big-head anime human driver with racing helmet, goggles, and racing suit gripping the wheel) — NEVER randomly turn human racers into animals/ducks unless requested. Mount a visible driver (`driver: true` / `mountSeatedDriver`), keep menu framing hero- and driver-unobstructed (never buried under title scrim or overlapped by rivals), and clone the shared vehicle GLB with distinct livery/numbers (`cloneHeroAssetForOpponent`) so AI opponents NEVER fall back to untextured ellipsoid/primitive blobs.",
-  "- Expanded `@pressmake/three-runtime` Visual Kits: for 3D pixel-art diorama / HD-2D looks (`look=\"pixel-diorama-3d\"`), use `createWorldPresentation(..., { look: \"pixel-diorama-3d\" })` or `@pressmake/three-runtime/pixel-diorama` (`createPixelDioramaPipeline` + `createCutawayController` for doll's-house near-wall cutaway) with merged-by-material voxel/pixel meshes; for poetic mirror water/lagoons, import `@pressmake/three-runtime/mirror-water` (`createMirrorWaterSurface` with planar reflections + ContactBus bootfall ripples); for comic cel punch, enable `createStylizedCelMaterial({ halftoneShadows: true })` and `@pressmake/three-runtime/stylized-vfx` (`createComicOnomatopoeiaSystem` for `WHOOSH! / ZAP! / POW!` bursts).",
-  "- Hard Anti-Slop Bans (enforced by Scene-Graph Craft Audit V2): NEVER ship shadowless sunlit land scenes (`SHADOWLESS_SUNLIT_WORLD`), NEVER use unlit `MeshBasicMaterial` for terrain, roads, walls, or buildings (`UNLIT_WORLD_MATERIALS`), NEVER spam repeated primitive `IcosahedronGeometry` / `SphereGeometry` / `ConeGeometry` / `BoxGeometry` bushes, trees, or foreground city blocks (`PRIMITIVE_DRESSING_SPAM`), NEVER leak off-brief `coastal_kit` props onto non-coastal worlds (`OFF_BRIEF_THEME_KIT`), NEVER ship empty driverless open-cockpit karts or primitive-blob rivals (`HERO_OR_FLEET_COHESION`), and NEVER overwrite Voxa3D PBR hero textures with flat monochrome cel paint.",
-].join("\n");
+function buildThreeBlankWorldCraftGuidance(surface: PromptToolSurface): string {
+  const matArtKit = promptToolRef(surface, "pressmake_materialize_art_kit", "pressmake_asset", "materialize_art_kit");
+  const gen3d = promptToolRef(surface, "pressmake_generate_3d_model", "pressmake_asset", "generate_3d_model");
+  const processActor = promptToolRef(surface, "pressmake_process_3d_actor", "pressmake_asset", "process_3d_actor");
+  return [
+    "Three.js 3D World-Craft Runtime Kit (MANDATORY for original Three.js 3D games — compose your original layout, rules, and mechanics on top of these visual primitives):",
+    "- The bound <pressmake-look-spec> and creator-owned direction decide which kits apply. The driving, cel and neon examples below are NOT defaults for original non-driving games. For standard-pbr preserve authored material response and use neutral ACES; register the visible scene and its actionable focal object for the live gameplay audit.",
+    "- Start original 3D scenes with `createThreeGameShell` from `@pressmake/three-runtime` (auto-wires `WebGLRenderer`, `createWorldPresentation`, `registerSceneProbe`, and depth-sorted Raycaster stage picking for `userData.pressmakeSelectable` / `userData.pm`) or wire presentation, shadows, IBL, post-processing, and scene-graph probe via `@pressmake/three-runtime/world-presentation` (`createWorldPresentation` + `createCelSky`). Add lit stratified terrain/cliffs via `@pressmake/three-runtime/terrain-surface` (`createTerrainSurface`), PBR or stylized roads/paths via `@pressmake/three-runtime/path-surface` (`createPathSurface`), sculpted architecture & foliage dressing via `@pressmake/three-runtime/scene-dressing` (`createKitbashDressing`) and `@pressmake/three-runtime/facade-material` (`createWindowFacadeMaterial`), hero grounding, GLB animation clips (`createActorAnimationGraph` + `createHumanoidPoseController`), seated driver/fleet cloning (`createHeroPresentation`, `mountSeatedDriver`, `cloneHeroAssetForOpponent`, `createSignatureEffects`), and occlusion-aware 3C cameras (`createFollowCamera3C` with `framing: \"low-three-quarter-drift\"` for driving/drift chase games, `createThirdPersonOrbitCamera` for on-foot action, or `createTopDownCamera` for tactical/arena views — pass `occluders`, `autoPortraitFraming: true`, and `addTrauma(...)`).",
+    `- Offline Art Kit (ONE call to \`${matArtKit}\` using ONLY the exact \`One-Call Materialize IDs\` listed in \`<pressmake-look-spec>\`): follow the theme-specific IDs in \`<pressmake-look-spec>\` verbatim — NEVER force \`models/coastal_kit\`, \`hdri/golden-coast\`, or dark cracked \`pbr/asphalt/diff\` (\`pbr/asphalt/*\`) onto cartoon circuits, alpine, or non-coastal worlds (reserve \`models/coastal_kit\` strictly for coastal themes, and \`hdri/night-city\` + \`models/city_kit\` for wet-night \`unbound-neon\` worlds).`,
+    "- Kart / Arcade-Drift Physics: for kart, KartRider (`跑跑卡丁车`), or arcade-drift games, use `KartDriftController` from `@pressmake/three-runtime/kart-drift-physics` (real free-plane drift, instant >=150ms tap-drift, counter-steer straightening, manual mini-turbo `小喷`, 2-slot N2O canisters, track boost pads, and dual PC keys `Arrows+Shift+Ctrl` & `WASD+Space+X`) — NEVER write rail-locked `(progress, lane)` auto-driving scripts.",
+    `- Genre-Faithful Original Character & Fleet Cohesion: generate the creator's original hero character, vehicle, or landmark with \`${gen3d}\` first when available, process it with \`${processActor}\` (preserving PBR textures and baking \`_SMOOTH_NORMAL\`), inspect \`.actor.json\` (\`wheelNodes\` / \`rigStatus\`), and mount it with \`createHeroPresentation\` so original textures/contrast are preserved and vehicle wheels visibly spin and steer instead of freezing as a washed-out static mesh. When the creator asks for a named game's character style (e.g., KartRider chibi racers), create an original design faithful to that human/chibi archetype (e.g., cute big-head anime human driver with racing helmet, goggles, and racing suit gripping the wheel) — NEVER randomly turn human racers into animals/ducks unless requested. Mount a visible driver (\`driver: true\` / \`mountSeatedDriver\`), keep menu framing hero- and driver-unobstructed (never buried under title scrim or overlapped by rivals), and clone the shared vehicle GLB with distinct livery/numbers (\`cloneHeroAssetForOpponent\`) so AI opponents NEVER fall back to untextured ellipsoid/primitive blobs.`,
+    "- Expanded `@pressmake/three-runtime` Visual Kits: for 3D pixel-art diorama / HD-2D looks (`look=\"pixel-diorama-3d\"`), use `createWorldPresentation(..., { look: \"pixel-diorama-3d\" })` or `@pressmake/three-runtime/pixel-diorama` (`createPixelDioramaPipeline` + `createCutawayController` for doll's-house near-wall cutaway) with merged-by-material voxel/pixel meshes; for poetic mirror water/lagoons, import `@pressmake/three-runtime/mirror-water` (`createMirrorWaterSurface` with planar reflections + ContactBus bootfall ripples); for comic cel punch, enable `createStylizedCelMaterial({ halftoneShadows: true })` and `@pressmake/three-runtime/stylized-vfx` (`createComicOnomatopoeiaSystem` for `WHOOSH! / ZAP! / POW!` bursts).",
+    "- Hard Anti-Slop Bans (enforced by Scene-Graph Craft Audit V2): NEVER ship shadowless sunlit land scenes (`SHADOWLESS_SUNLIT_WORLD`), NEVER use unlit `MeshBasicMaterial` for terrain, roads, walls, or buildings (`UNLIT_WORLD_MATERIALS`), NEVER spam repeated primitive `IcosahedronGeometry` / `SphereGeometry` / `ConeGeometry` / `BoxGeometry` bushes, trees, or foreground city blocks (`PRIMITIVE_DRESSING_SPAM`), NEVER leak off-brief `coastal_kit` props onto non-coastal worlds (`OFF_BRIEF_THEME_KIT`), NEVER ship empty driverless open-cockpit karts or primitive-blob rivals (`HERO_OR_FLEET_COHESION`), and NEVER overwrite Voxa3D PBR hero textures with flat monochrome cel paint.",
+  ].join("\n");
+}
 
 export function buildSystemPrompt(
-  project: ProjectMeta, constraintsBlock: string, extraSystemPromptBlocks: readonly string[] = [],
+  project: ProjectMeta,
+  constraintsBlock: string,
+  extraSystemPromptBlocks: readonly string[] = [],
+  options?: { toolSurface?: PromptToolSurface },
 ): string {
+  const toolSurface = resolvePromptToolSurface(options?.toolSurface);
+  const playtestCandTool = promptToolRef(
+    toolSurface,
+    "pressmake_playtest_candidate",
+    "pressmake_verify",
+    "playtest_candidate",
+  );
   const is3d = project.engineId === "three-3d" || project.engineId === "godot-4";
   const isThree3d = project.engineId === "three-3d";
   const isPhaser2d = project.engineId === "phaser-2d";
@@ -2132,7 +2261,7 @@ export function buildSystemPrompt(
         project.engineId === "godot-4" ? "The Godot export already provides the web hook and start/restart buttons. In GDScript, use JavaScriptBridge.get_interface('__PRESSMAKE_GODOT__'), getInitialSeedStr(), consumePendingCommand() and publishSnapshot(JSON.stringify(snapshot)) per physics tick. Keep native callbacks and actual game state authoritative." : "",
         "Write design-constraints.json.experienceProbe for a meaningful turn from a fresh playing state, and append verified mechanic probes to design-constraints.json.regressionProbes (later turns must preserve existing locked regressionProbes and only append new ones). Supply {action,expected,desktop:[...],mobile:[...],metric?:{name,equals},settleMs?:0..1500}. Both arrays have 1..6 native inputs. Examples of input syntax: {type:'tap',at:{target:'select-item'}}, {type:'drag',from:{target:'steering-stick'},to:{x:0.32,y:0.78},holdMs:650}, {type:'key',code:'Space',holdMs:100} (desktop only). Coordinates are normalized to the viewport. DOM targets are visible elements with data-pm-action IDs. Optional drag holdMs (0..1500) keeps the final finger position down for a real virtual stick; omit for a simple swipe. Choose your game's real controls and a persistent, gameplay-relevant metric transition. Capture what actually changes on screen. Omit a metric only if the result genuinely needs visual inspection.", 
         "Record 5-8 game-specific failure-mode QA checks in design-constraints.json.directorSpec.verificationChecklist (honoring any approved Director Spec) and inspect every check on desktop and mobile frames during playtest.",
-        "Call pressmake_playtest_candidate with both viewports after the core action works. Compare before/after frames to the creator's request. Identify the most damaging visible defect, correct it in the playable scene and verify that exact interaction again. Do not equate an engineering score or a poster with visual acceptance.",
+        `Call ${playtestCandTool} with both viewports after the core action works. Compare before/after frames to the creator's request. Identify the most damaging visible defect, correct it in the playable scene and verify that exact interaction again. Do not equate an engineering score or a poster with visual acceptance.`,
         "Use stable object IDs, deterministic restart and a working start control. Preserve the engine's native entry point, the existing Press Make hook contract and src/config.json. Place shipped media under assets/.",
       ].filter(Boolean).join("\n")
     : "";
@@ -2141,16 +2270,16 @@ export function buildSystemPrompt(
     blankGuidance,
     isThree3d
       ? project.skeletonId === "blank"
-        ? THREE_BLANK_WORLD_CRAFT_GUIDANCE
-        : THREE_RUNTIME_GUIDANCE
+        ? buildThreeBlankWorldCraftGuidance(toolSurface)
+        : buildThreeRuntimeGuidance(toolSurface)
       : isPhaser2d
         ? TWO_D_CRAFT_GUIDANCE
         : "",
     "Use ONLY the provided workspace tools to inspect and edit project files.",
     "Preserve fixed-timestep simulation determinism, stable scene/object IDs, src/config.json tuning schema, and window.__PRESSMAKE__ diagnostic hook.",
     "Preserve customInstructions, artDirection, locked rules, and locked regressionProbes in design-constraints.json. Never modify or weaken tests outside the workspace or break restart/state-reset behavior.",
-    is3d ? MODEL_ASSET_WORKFLOW : "",
-    is2dAssetCapable ? IMAGE_ASSET_WORKFLOW : "",
+    is3d ? buildModelAssetWorkflow(toolSurface) : "",
+    is2dAssetCapable ? buildImageAssetWorkflow(toolSurface) : "",
     project.sceneAuditPolicy ? [
       `The host requires a live scene audit on both viewports for the project's ${project.sceneAuditPolicy.lighting} ${project.sceneAuditPolicy.setting} look.`,
       "Register the renderer, scene and camera that draw the gameplay canvas. Keep the playable subject readable in the captured action frame.",

@@ -23,3 +23,4 @@ export type {
   StudioProjectSnapshot,
   StudioRollbackResult,
 } from "./host.js";
+export { normalizeDeployedUrl } from "./host/share-publisher.js";

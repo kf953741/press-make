@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, watch as watchDirectory } from "node:fs";
+import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, watch as watchDirectory } from "node:fs";
 import { copyFile, cp, mkdir, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -16,31 +16,59 @@ const bundleOutputs = ["app.js", "glb-webgl.js"];
 const INCLUDE_LINE_RE = /^([ \t]*)<!--\s*@include\s+([^>\s]+?)\s*-->[ \t]*$/gm;
 const INCLUDE_INLINE_RE = /<!--\s*@include\s+([^>\s]+?)\s*-->/g;
 
+function isStrictlyInsideDir(baseDir, candidatePath) {
+  const rel = path.relative(baseDir, candidatePath);
+  return (
+    rel !== "" &&
+    rel !== ".." &&
+    !rel.startsWith(`..${path.sep}`) &&
+    !path.isAbsolute(rel)
+  );
+}
+
 export function assembleHtmlEntry(
   entryPath = path.join(srcDir, "index.html"),
   { rootDir = srcDir } = {},
 ) {
   const resolvedRoot = path.resolve(rootDir);
+  if (!existsSync(resolvedRoot)) {
+    throw new Error(`HTML root directory not found: ${resolvedRoot}`);
+  }
+  const realRoot = realpathSync(resolvedRoot);
   const resolvedEntry = path.resolve(entryPath);
+  if (!isStrictlyInsideDir(resolvedRoot, resolvedEntry)) {
+    throw new Error(`HTML entry escapes root directory: ${entryPath}`);
+  }
+  if (!existsSync(resolvedEntry)) {
+    throw new Error(`HTML partial not found: ${resolvedEntry}`);
+  }
+  const realEntry = realpathSync(resolvedEntry);
+  if (!isStrictlyInsideDir(realRoot, realEntry)) {
+    throw new Error(`HTML entry symlink escapes root directory: ${entryPath}`);
+  }
 
-  function resolveFile(filePath, stack) {
-    if (stack.has(filePath)) {
-      const chain = [...stack, filePath].map((p) => path.relative(resolvedRoot, p)).join(" -> ");
+  function resolveFile(lexicalPath, realPath, stack) {
+    if (stack.has(realPath)) {
+      const chain = [...stack, realPath].map((p) => path.relative(realRoot, p)).join(" -> ");
       throw new Error(`Circular HTML @include detected: ${chain}`);
     }
-    if (!existsSync(filePath)) {
-      throw new Error(`HTML partial not found: ${filePath}`);
-    }
     const nextStack = new Set(stack);
-    nextStack.add(filePath);
-    const raw = readFileSync(filePath, "utf8");
+    nextStack.add(realPath);
+    const raw = readFileSync(realPath, "utf8");
 
     const includePartial = (relPath) => {
-      const targetPath = path.resolve(path.dirname(filePath), relPath);
-      if (targetPath !== resolvedRoot && !targetPath.startsWith(`${resolvedRoot}${path.sep}`)) {
+      const targetPath = path.resolve(path.dirname(lexicalPath), relPath);
+      if (!isStrictlyInsideDir(resolvedRoot, targetPath)) {
         throw new Error(`HTML @include escapes root directory: ${relPath}`);
       }
-      return resolveFile(targetPath, nextStack).replace(/\r?\n$/, "");
+      if (!existsSync(targetPath)) {
+        throw new Error(`HTML partial not found: ${targetPath}`);
+      }
+      const realTargetPath = realpathSync(targetPath);
+      if (!isStrictlyInsideDir(realRoot, realTargetPath)) {
+        throw new Error(`HTML @include symlink escapes root directory: ${relPath}`);
+      }
+      return resolveFile(targetPath, realTargetPath, nextStack).replace(/\r?\n$/, "");
     };
 
     const withLineIncludes = raw.replace(INCLUDE_LINE_RE, (_match, indent, relPath) => {
@@ -55,7 +83,7 @@ export function assembleHtmlEntry(
     return withLineIncludes.replace(INCLUDE_INLINE_RE, (_match, relPath) => includePartial(relPath));
   }
 
-  const output = resolveFile(resolvedEntry, new Set());
+  const output = resolveFile(resolvedEntry, realEntry, new Set());
   if (/<!--\s*@include\b/.test(output)) {
     throw new Error(`Unresolved HTML @include directive remained after assembling ${resolvedEntry}`);
   }
@@ -63,6 +91,104 @@ export function assembleHtmlEntry(
 }
 
 export { assembleHtmlEntry as renderHtmlEntry };
+
+export function watchPartialsTree(dir, onHtmlChange, { watchFn = watchDirectory } = {}) {
+  if (!existsSync(dir)) return null;
+
+  const handleEvent = (event, filename) => {
+    const name = typeof filename === "string" ? filename : filename ? String(filename) : "";
+    if (name && !name.endsWith(".html") && event !== "rename") return;
+    onHtmlChange(name || null);
+  };
+
+  try {
+    const watcher = watchFn(dir, { recursive: true }, handleEvent);
+    watcher.on?.("error", (error) => {
+      console.error("[workbench] partials watch stopped:", error);
+      watcher.close();
+    });
+    return {
+      mode: "recursive",
+      close: () => watcher.close(),
+    };
+  } catch (error) {
+    const code = error && typeof error === "object" ? error.code : undefined;
+    if (code && !["ERR_FEATURE_UNAVAILABLE_ON_PLATFORM", "ENOSYS", "EINVAL", "ENOTSUP"].includes(code)) {
+      throw error;
+    }
+  }
+
+  // Graceful fallback on platforms without recursive fs.watch: watch dir and all nested subdirectories.
+  const watchers = new Map();
+  const realRoot = realpathSync(dir);
+
+  const attachDir = (targetDir) => {
+    let realTarget;
+    try {
+      realTarget = realpathSync(targetDir);
+    } catch {
+      return;
+    }
+    if (realTarget !== realRoot && !isStrictlyInsideDir(realRoot, realTarget)) return;
+    if (watchers.has(realTarget)) return;
+
+    const onChange = (event, filename) => {
+      const name = typeof filename === "string" ? filename : filename ? String(filename) : "";
+      if (event === "rename" && name) {
+        const changedPath = path.resolve(realTarget, name);
+        for (const [watched, nested] of watchers) {
+          if (watched === changedPath || isStrictlyInsideDir(changedPath, watched)) {
+            nested.close();
+            watchers.delete(watched);
+          }
+        }
+        scanTree(path.join(targetDir, name));
+      }
+      handleEvent(event, filename);
+    };
+    let w;
+    try {
+      w = watchFn(targetDir, onChange);
+    } catch (err) {
+      if (err?.code === "ENOENT" || err?.code === "ENOTDIR") return;
+      throw err;
+    }
+    w.on?.("error", (err) => {
+      console.error("[workbench] partials watch stopped:", err);
+      w.close();
+      if (watchers.get(realTarget) === w) watchers.delete(realTarget);
+    });
+    watchers.set(realTarget, w);
+  };
+
+  const scanTree = (currentDir) => {
+    let entries;
+    try {
+      if (!lstatSync(currentDir).isDirectory()) return;
+      const realPath = realpathSync(currentDir);
+      if (realPath !== realRoot && !isStrictlyInsideDir(realRoot, realPath)) return;
+      entries = readdirSync(currentDir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    attachDir(currentDir);
+    for (const entry of entries) {
+      if (entry.isDirectory()) {
+        scanTree(path.join(currentDir, entry.name));
+      }
+    }
+  };
+
+  scanTree(dir);
+
+  return {
+    mode: "fallback",
+    close: () => {
+      for (const w of watchers.values()) w.close();
+      watchers.clear();
+    },
+  };
+}
 
 function buildOptions(outDir, sourcemap) {
   return {
@@ -166,13 +292,8 @@ export async function watchWorkbench({ outDir = distDir, sourcemap = false } = {
     });
 
     if (existsSync(partialsDir)) {
-      partialsWatcher = watchDirectory(partialsDir, (_event, filename) => {
-        if (filename && !filename.endsWith(".html")) return;
+      partialsWatcher = watchPartialsTree(partialsDir, () => {
         scheduleStaticCopy(["index.html"]);
-      });
-      partialsWatcher.on("error", (error) => {
-        console.error("[workbench] partials watch stopped:", error);
-        partialsWatcher.close();
       });
     }
 

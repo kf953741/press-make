@@ -122,5 +122,77 @@ describe("share-publisher", () => {
       "s3-r2",
       "byo-zip",
     ]);
+    expect(summary.latestPublishedLink?.verifiedLive).toBe(true);
+    expect(summary.latestPublishedLink?.verified).toBe(true);
+    expect(summary.latestPublishedLink?.publishedAt).toBe("2026-12-04T08:00:00.000Z");
+  });
+
+  it("never falls back to an earlier smoke pass after a failed ship verification and never fabricates receipt verification", () => {
+    const failedLatestFlag = evaluateRevisionShareReadiness({
+      revision: 4,
+      verificationLevel: "boot_smoke_only",
+      promotable: true,
+      verificationTrack: "fast_tweak",
+      needsFullShipCheck: true,
+      latestShipVerificationFailed: true,
+    });
+    expect(failedLatestFlag).toMatchObject({
+      readyForInstantShare: false,
+      recommendsFullShipCheck: true,
+      verificationStatus: "failed",
+      status: "failed",
+    });
+
+    const failedLatestEvidence = evaluateRevisionShareReadiness({
+      revision: 4,
+      verificationLevel: "boot_smoke_only",
+      promotable: true,
+      latestShipVerification: {
+        promotable: false,
+        verificationLevel: "failed",
+        verificationTrack: "full_gate",
+      },
+    });
+    expect(failedLatestEvidence).toMatchObject({
+      readyForInstantShare: false,
+      recommendsFullShipCheck: true,
+      verificationStatus: "failed",
+      status: "failed",
+    });
+
+    const failedFullTrack = evaluateRevisionShareReadiness({
+      revision: 4,
+      verificationLevel: "boot_smoke_only",
+      promotable: true,
+      verificationTrack: "full_gate",
+      needsFullShipCheck: true,
+    });
+    expect(failedFullTrack).toMatchObject({
+      readyForInstantShare: false,
+      recommendsFullShipCheck: true,
+      verificationStatus: "failed",
+      status: "failed",
+    });
+
+    // Receipt lacking persisted publishedAt / deploymentId is downgraded to unverified
+    const unverifiedSummary = buildShareOptionsSummary({
+      projectTitle: "像素迷宫",
+      revision: 4,
+      verificationLevel: "gameplay_verified",
+      promotable: true,
+      latestReceipt: {
+        provider: "cloudflare-pages",
+        liveUrl: "https://unverified.pages.dev/",
+        verifiedLive: true,
+      },
+      includeQrSvg: false,
+    });
+    expect(unverifiedSummary.latestPublishedLink).toMatchObject({
+      normalizedUrl: "https://unverified.pages.dev",
+      verifiedLive: false,
+      verified: false,
+    });
+    expect(unverifiedSummary.latestPublishedLink?.publishedAt).toBeUndefined();
+    expect(unverifiedSummary.latestPublishedLink?.deploymentId).toBeUndefined();
   });
 });

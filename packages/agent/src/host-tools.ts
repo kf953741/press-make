@@ -274,6 +274,7 @@ export interface UnifiedHostGenerateModel3dArgs {
 }
 
 export interface UnifiedHostToolCallbacks {
+  toolSurface?: HostToolSurface;
   godot?: GodotControlledToolsCallbacks & {
     exportWeb?: (opts?: { timeoutMs?: number }) => Promise<unknown>;
   };
@@ -671,6 +672,7 @@ type ToolAvailability = {
   callbacks?:
     | (Partial<Record<keyof UnifiedHostToolCallbacks, unknown>> & {
         godot?: { probeStatus?: unknown; runHeadless?: unknown; exportWeb?: unknown } | undefined;
+        toolSurface?: HostToolSurface | undefined;
       })
     | undefined;
 };
@@ -679,7 +681,8 @@ export function buildCodexDynamicToolSpecs<T extends ToolAvailability>(ctx: T): 
   if (ctx.mode === "text") {
     return [];
   }
-  if (resolveToolSurface(ctx.toolSurface, { defaultSurface: "legacy" }) === "unified") {
+  const requestedSurface = ctx.toolSurface ?? ctx.callbacks?.toolSurface;
+  if (resolveToolSurface(requestedSurface, { defaultSurface: "legacy" }) === "unified") {
     return buildUnifiedHostTools(ctx);
   }
   const tools: CodexDynamicToolSpec[] = [
@@ -2330,8 +2333,9 @@ export async function executeUnifiedHostTool(
  * multimodal playtest, media/audio, library, Godot, and Plan Mode capabilities as Codex CLI!
  */
 export function createUnifiedPiHostTools(ctx: UnifiedHostToolContext): ToolDefinition<any, any, any>[] {
-  const surface = resolveToolSurface(ctx.toolSurface, { defaultSurface: "legacy" });
-  const specs = buildCodexDynamicToolSpecs(ctx);
+  const requestedSurface = ctx.toolSurface ?? ctx.callbacks?.toolSurface;
+  const surface = resolveToolSurface(requestedSurface, { defaultSurface: "legacy" });
+  const specs = buildCodexDynamicToolSpecs({ ...ctx, toolSurface: surface });
   // In legacy surface, skip `pressmake_get_stage_context` and `pressmake_update_tuning_config` since Stage 1 Pi tools already expose `get_stage_context` / `update_tuning_config`.
   // In unified surface, keep the full high-cohesion intent catalog so Pi receives identical tool schemas.
   const piSpecs = surface === "unified"

@@ -318,6 +318,7 @@ export const SubmitAgentTurnRequestSchema = z
   .object({
     ...ProjectSessionFields,
     prompt: z.string().trim().min(1),
+    originalPrompt: z.string().trim().min(1).optional(),
     expectedRevision: z.number().int().nonnegative(),
     expectedCasVersion: SafeNonNegativeIntSchema,
     selectedObject: StableObjectRefSchema.optional(),
@@ -869,6 +870,7 @@ export const ReadSealedArtifactEntriesRequestSchema = z
   .object({
     ...ProjectSessionFields,
     revision: z.number().int().positive(),
+    publication: z.enum(["public", "preview"]).optional(),
   })
   .strict();
 export type ReadSealedArtifactEntriesRequest = z.infer<typeof ReadSealedArtifactEntriesRequestSchema>;

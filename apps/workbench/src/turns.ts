@@ -101,6 +101,9 @@ export function createTurnController(context: TurnControllerContext) {
     activeEnhanceOriginalDraft: null as string | null,
     activeEnhanceStreamText: "",
     activeEnhanceChars: 0,
+    activeEnhanceSilent: false,
+    silentEnhanceBannerActive: false,
+    silentEnhanceDisabledSend: false,
     enhanceUndoOriginal: null as string | null,
     autoEnhanceFirstTurn: readAutoEnhancePref(),
   };
@@ -363,14 +366,39 @@ export function createTurnController(context: TurnControllerContext) {
   function syncComposerEnhanceUi(): void {
     const t = context.settings.t;
     const busy = localState.enhancingPrompt;
+    const silentBusy = busy && localState.activeEnhanceSilent;
     // Keep button clickable while busy so the creator can cancel immediately!
     dom.btnComposerEnhance.disabled = false;
     dom.btnComposerEnhance.classList.toggle("is-busy", busy);
     dom.composerEnhanceLabel.textContent = busy
-      ? localState.activeEnhanceChars > 0
-        ? t("composer.enhanceStreaming", { chars: localState.activeEnhanceChars })
-        : t("composer.enhanceCancel")
+      ? silentBusy
+        ? "正在理解你的创意…"
+        : localState.activeEnhanceChars > 0
+          ? t("composer.enhanceStreaming", { chars: localState.activeEnhanceChars })
+          : t("composer.enhanceCancel")
       : t("composer.enhance");
+    if (silentBusy) {
+      if (!localState.silentEnhanceDisabledSend) {
+        localState.silentEnhanceDisabledSend = true;
+        dom.btnComposerSend.disabled = true;
+      }
+      if (dom.turnProgressBanner && !turnState.isMutatingTurn) {
+        dom.turnProgressBanner.classList.add("open");
+        if (dom.turnProgressLabel) dom.turnProgressLabel.textContent = "正在理解你的创意…";
+        localState.silentEnhanceBannerActive = true;
+      }
+    } else {
+      if (localState.silentEnhanceDisabledSend) {
+        localState.silentEnhanceDisabledSend = false;
+        dom.btnComposerSend.disabled = false;
+      }
+      if (localState.silentEnhanceBannerActive) {
+        localState.silentEnhanceBannerActive = false;
+        if (!turnState.isMutatingTurn && !shell.isAnyWriteRunning()) {
+          dom.turnProgressBanner?.classList.remove("open");
+        }
+      }
+    }
     const hasUndo = !busy && localState.enhanceUndoOriginal !== null;
     dom.btnComposerEnhanceUndo.classList.toggle("hidden", !hasUndo);
     dom.btnComposerEnhanceUndo.disabled = busy;
@@ -489,16 +517,18 @@ export function createTurnController(context: TurnControllerContext) {
     if (!localState.enhancingPrompt) return;
     const reqId = localState.activeEnhanceRequestId;
     const original = localState.activeEnhanceOriginalDraft;
+    const wasSilent = localState.activeEnhanceSilent;
     localState.enhanceRequestSeq += 1;
     localState.enhancingPrompt = false;
     localState.activeEnhanceRequestId = null;
     localState.activeEnhanceOriginalDraft = null;
     localState.activeEnhanceStreamText = "";
     localState.activeEnhanceChars = 0;
+    localState.activeEnhanceSilent = false;
     if (reqId) {
       void desktop.cancelEnhancePrompt?.({ requestId: reqId }).catch(() => {});
     }
-    if (original !== null) {
+    if (!wasSilent && original !== null) {
       dom.composerInput.value = original;
       autoResizeComposerInput();
       dom.composerInput.focus();
@@ -514,10 +544,12 @@ export function createTurnController(context: TurnControllerContext) {
     if (!localState.enhancingPrompt || requestId !== localState.activeEnhanceRequestId) return;
     localState.activeEnhanceStreamText += delta;
     localState.activeEnhanceChars = Math.max(totalChars, localState.activeEnhanceStreamText.length);
-    dom.composerInput.value = stripLeadingFence(localState.activeEnhanceStreamText);
-    autoResizeComposerInput();
-    if (typeof dom.composerInput.scrollTop === "number" && typeof dom.composerInput.scrollHeight === "number") {
-      dom.composerInput.scrollTop = dom.composerInput.scrollHeight;
+    if (!localState.activeEnhanceSilent) {
+      dom.composerInput.value = stripLeadingFence(localState.activeEnhanceStreamText);
+      autoResizeComposerInput();
+      if (typeof dom.composerInput.scrollTop === "number" && typeof dom.composerInput.scrollHeight === "number") {
+        dom.composerInput.scrollTop = dom.composerInput.scrollHeight;
+      }
     }
     syncComposerEnhanceUi();
   }
@@ -553,6 +585,7 @@ export function createTurnController(context: TurnControllerContext) {
     localState.activeEnhanceOriginalDraft = rawDraft;
     localState.activeEnhanceStreamText = "";
     localState.activeEnhanceChars = 0;
+    localState.activeEnhanceSilent = false;
     syncComposerEnhanceUi();
     try {
       const res = await desktop.enhancePrompt({
@@ -593,6 +626,7 @@ export function createTurnController(context: TurnControllerContext) {
         localState.activeEnhanceOriginalDraft = null;
         localState.activeEnhanceStreamText = "";
         localState.activeEnhanceChars = 0;
+        localState.activeEnhanceSilent = false;
         syncComposerEnhanceUi();
       }
     }
@@ -1219,6 +1253,7 @@ export function createTurnController(context: TurnControllerContext) {
         projectId: snap.project.projectId,
         projectSessionId: snap.projectSessionId,
         prompt,
+        ...(opts?.originalIntent ? { originalPrompt: opts.originalIntent } : {}),
         expectedRevision: snap.pointers.previewRev ?? 0,
         expectedCasVersion: snap.pointers.casVersion,
         ...(opts?.selectedObject ? { selectedObject: opts.selectedObject } : {}),
@@ -1465,6 +1500,7 @@ export function createTurnController(context: TurnControllerContext) {
   let localTuningPending = false;
 
   async function handleComposerSubmit(): Promise<void> {
+    if (localState.enhancingPrompt && localState.activeEnhanceSilent) return;
     const draft = dom.composerInput.value;
     const rawInput = draft.trim();
     const attachments = [...localState.composerAttachments];
@@ -1546,8 +1582,11 @@ export function createTurnController(context: TurnControllerContext) {
       localState.activeEnhanceOriginalDraft = draft;
       localState.activeEnhanceStreamText = "";
       localState.activeEnhanceChars = 0;
+      localState.activeEnhanceSilent = silentEnhance;
       syncComposerEnhanceUi();
-      if (!silentEnhance) {
+      if (silentEnhance) {
+        shell.showToast("正在理解你的创意…", 3200);
+      } else {
         shell.showToast(context.settings.t("composer.autoEnhanceRunning"), 3200);
       }
       let cancelledByUser = false;
@@ -1563,9 +1602,10 @@ export function createTurnController(context: TurnControllerContext) {
         if (reqSeq !== localState.enhanceRequestSeq || projectState.snapshot?.projectSessionId !== snap.projectSessionId) {
           cancelledByUser = true;
         } else {
-          promptToSend = res.enhancedPrompt;
+          const streamedFallback = stripLeadingFence(localState.activeEnhanceStreamText).trim();
+          promptToSend = res.enhancedPrompt?.trim() ? res.enhancedPrompt : (streamedFallback || raw);
           if (!silentEnhance) {
-            dom.composerInput.value = res.enhancedPrompt;
+            dom.composerInput.value = promptToSend;
             autoResizeComposerInput();
           }
         }
@@ -1576,9 +1616,9 @@ export function createTurnController(context: TurnControllerContext) {
         if (isAbort) {
           cancelledByUser = true;
         } else {
-          dom.composerInput.value = draft;
-          autoResizeComposerInput();
           if (!silentEnhance) {
+            dom.composerInput.value = draft;
+            autoResizeComposerInput();
             shell.showToast(context.settings.t("composer.autoEnhanceFallback"), 3200);
           }
         }
@@ -1589,6 +1629,7 @@ export function createTurnController(context: TurnControllerContext) {
           localState.activeEnhanceOriginalDraft = null;
           localState.activeEnhanceStreamText = "";
           localState.activeEnhanceChars = 0;
+          localState.activeEnhanceSilent = false;
           syncComposerEnhanceUi();
         }
       }
@@ -1598,10 +1639,11 @@ export function createTurnController(context: TurnControllerContext) {
     }
 
     let accepted = false;
+    const visibleUserPrompt = silentEnhance ? raw : promptToSend;
     const onStarted = () => {
       if (accepted || projectState.snapshot?.projectSessionId !== snap.projectSessionId) return;
       accepted = true;
-      if (dom.composerInput.value === draft || dom.composerInput.value === promptToSend) {
+      if (dom.composerInput.value === draft || (!silentEnhance && dom.composerInput.value === promptToSend)) {
         dom.composerInput.value = "";
         autoResizeComposerInput();
         clearComposerEnhanceUndo();
@@ -1611,7 +1653,7 @@ export function createTurnController(context: TurnControllerContext) {
       renderComposerAttachments();
       if (stageState.selectedObject === selectedObj && selectedObj) context.preview.clearSelectionUi();
       const ctxPrefix = selectedObj ? `[${selectedObj.label}] ` : "";
-      context.stream.addNote("user", `${ctxPrefix}${promptToSend}`, {
+      context.stream.addNote("user", `${ctxPrefix}${visibleUserPrompt}`, {
         ...(attachments.length ? { userAttachments: attachments } : {}),
       });
     };
@@ -1622,6 +1664,7 @@ export function createTurnController(context: TurnControllerContext) {
       const turnOpts = {
         ...(selectedRef ? { selectedObject: selectedRef } : {}),
         ...(attachments.length > 0 ? { userAttachments: attachments } : {}),
+        ...(silentEnhance && promptToSend !== raw ? { originalIntent: raw } : {}),
         onStarted,
       };
       if (localState.composerMode === "plan" && !creatorPolicies?.forceExecuteMode) {
@@ -1742,6 +1785,10 @@ export function createTurnController(context: TurnControllerContext) {
       }
     });
     dom.btnCancelTurn.addEventListener("click", () => {
+      if (localState.enhancingPrompt && localState.activeEnhanceSilent && !turnState.isMutatingTurn) {
+        cancelComposerEnhance(true);
+        return;
+      }
       turnState.activeTurnCancelledLocally = true;
       const snap = projectState.snapshot;
       if (!snap) return;
@@ -2182,6 +2229,7 @@ export function createTurnController(context: TurnControllerContext) {
     cancelComposerEnhance(false);
     localState.enhanceRequestSeq += 1;
     localState.enhancingPrompt = false;
+    localState.activeEnhanceSilent = false;
     localState.enhanceUndoOriginal = null;
     syncComposerEnhanceUi();
     resetContextPressure();

@@ -1,5 +1,4 @@
 import { randomUUID } from "node:crypto";
-import { chromium, type Browser, type BrowserContext, type Locator, type Page } from "playwright-core";
 import {
   GameSnapshotSchema,
   isConsoleErrorWaived,
@@ -9,8 +8,6 @@ import {
   type SceneAuditViewportReport,
   type ViewportPreset,
 } from "@pressmake/protocol";
-import { chromiumRenderingArgs, resolveChromiumBinary } from "./browser.js";
-import { IN_PAGE_INSTALL_GAMEPLAY_CANVAS_PROBE_FN } from "./core-assertions.js";
 import { decodeStandardPngRgba } from "./png.js";
 import {
   IN_PAGE_RUN_SCENE_AUDIT_FN,
@@ -23,7 +20,6 @@ import {
   type VisualFrameMetrics,
 } from "./quality-gate.js";
 import {
-  IN_PAGE_INSTALL_HOST_AUDIO_PROBE_FN,
   IN_PAGE_READ_HOST_AUDIO_PROBE_FN,
   parseHostAudioObservation,
   type HostAudioObservation,
@@ -207,32 +203,55 @@ export interface ClosePlaytestSessionResult {
   closed: boolean;
 }
 
-export interface PlaytestSessionManagerOptions {
+export interface PlaytestSessionLifecycleOptions {
+  openPage: (params: OpenInteractivePageParams) => Promise<PlaySessionPage>;
   maxSessions?: number;
   idleTtlMs?: number;
-  executablePath?: string;
-  headless?: boolean;
-  requireHardware3D?: boolean;
   signal?: AbortSignal;
   now?: () => number;
   onSessionClosed?: (sessionId: string) => void;
 }
 
+export interface OpenInteractivePageParams {
+  url: string;
+  port: number;
+  viewport: ViewportPreset;
+  bootTimeoutMs: number;
+  requiresWebGL: boolean;
+  engineId: BuiltArtifact["manifest"]["engineId"];
+  onConsoleError: (message: string) => void;
+  onPageError: (message: string) => void;
+  signal: AbortSignal;
+}
+
+export interface PlaySessionPoint { x: number; y: number }
+
+export interface PlaySessionClickOptions {
+  button: "left" | "right" | "middle";
+  doubleClick: boolean;
+  touch: boolean;
+}
+
+export interface PlaySessionPage {
+  evaluate<T, A = undefined>(script: string | ((arg: A) => T | Promise<T>), arg?: A): Promise<T>;
+  clickTarget(target: { selector: string } | { label: string }, options: PlaySessionClickOptions): Promise<void>;
+  click(point: PlaySessionPoint, options: PlaySessionClickOptions): Promise<void>;
+  drag(from: PlaySessionPoint, to: PlaySessionPoint, options: { steps: number; holdMs: number; touch: boolean; signal?: AbortSignal | undefined }): Promise<void>;
+  key(code: string, down: boolean): Promise<void>;
+  setViewport(viewport: ViewportPreset): Promise<void>;
+  capture(): Promise<Buffer>;
+  close(): Promise<void>;
+}
+
 interface ActivePlaySession {
   readonly sessionId: string;
-  readonly artifact: BuiltArtifact;
   readonly server: SealedArtifactServer;
-  readonly browser: Browser;
-  readonly context: BrowserContext;
-  readonly page: Page;
-  readonly allowedOrigin: string;
+  readonly page: PlaySessionPage;
   readonly url: string;
-  readonly waivedConsolePatterns?: readonly string[];
   readonly sceneAuditPolicy?: SceneAuditPolicy;
   readonly consoleErrors: string[];
   readonly pageErrors: string[];
   viewport: PlaySessionViewportId;
-  hasTouchEmulated: boolean;
   lastActivityAt: number;
   inFlight: number;
   closed: boolean;
@@ -243,14 +262,6 @@ interface ActivePlaySession {
 
 const MAX_CAPTURED_ERRORS = 80;
 const OPERATION_TIMEOUT_MS = 60_000;
-
-function isSameOrigin(rawUrl: string, origin: string): boolean {
-  try {
-    return new URL(rawUrl).origin === origin;
-  } catch {
-    return false;
-  }
-}
 
 function makeAbortError(message = "Playtest session aborted"): Error {
   const err = new Error(message);
@@ -284,7 +295,7 @@ function assertNormalizedCoord(raw: number | undefined, name: string): number {
   return raw;
 }
 
-function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
+export function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
   if (ms <= 0) {
     if (signal?.aborted) return Promise.reject(makeAbortError());
     return Promise.resolve();
@@ -418,7 +429,7 @@ export const IN_PAGE_SCAN_INTERACTIVE_ELEMENTS_FN = String.raw`(() => {
   }
 })()`;
 
-function parseInteractiveElements(raw: unknown): PlaySessionInteractiveElement[] {
+export function parseInteractiveElements(raw: unknown): PlaySessionInteractiveElement[] {
   if (!Array.isArray(raw)) return [];
   const out: PlaySessionInteractiveElement[] = [];
   for (const item of raw) {
@@ -471,7 +482,7 @@ function computeMotionDeltaSafe(pngA: Buffer, pngB: Buffer): number {
   return Number((count > 0 ? sumDiff / count : 0).toFixed(4));
 }
 
-async function readSnapshotNullable(page: Page): Promise<GameSnapshot | null> {
+async function readSnapshotNullable(page: Pick<PlaySessionPage, "evaluate">): Promise<GameSnapshot | null> {
   try {
     const raw = await page.evaluate(() => {
       const hook = (window as unknown as { __PRESSMAKE__?: { getSnapshot?: () => unknown } }).__PRESSMAKE__;
@@ -485,7 +496,7 @@ async function readSnapshotNullable(page: Page): Promise<GameSnapshot | null> {
   }
 }
 
-async function scanInteractiveElementsSafe(page: Page): Promise<PlaySessionInteractiveElement[]> {
+async function scanInteractiveElementsSafe(page: Pick<PlaySessionPage, "evaluate">): Promise<PlaySessionInteractiveElement[]> {
   try {
     const raw = await page.evaluate(IN_PAGE_SCAN_INTERACTIVE_ELEMENTS_FN);
     return parseInteractiveElements(raw);
@@ -494,7 +505,7 @@ async function scanInteractiveElementsSafe(page: Page): Promise<PlaySessionInter
   }
 }
 
-async function readHostAudioSafe(page: Page): Promise<HostAudioObservation | undefined> {
+async function readHostAudioSafe(page: Pick<PlaySessionPage, "evaluate">): Promise<HostAudioObservation | undefined> {
   try {
     const raw = await page.evaluate(IN_PAGE_READ_HOST_AUDIO_PROBE_FN);
     return parseHostAudioObservation(raw);
@@ -503,77 +514,7 @@ async function readHostAudioSafe(page: Page): Promise<HostAudioObservation | und
   }
 }
 
-async function dispatchTouchTapAtPoint(context: BrowserContext, page: Page, x: number, y: number): Promise<void> {
-  const cdp = await context.newCDPSession(page);
-  try {
-    await cdp.send("Input.dispatchTouchEvent", {
-      type: "touchStart",
-      touchPoints: [{ x, y, radiusX: 12, radiusY: 12, force: 1, id: 1 }],
-    });
-    await page.waitForTimeout(40);
-    await cdp.send("Input.dispatchTouchEvent", {
-      type: "touchEnd",
-      touchPoints: [],
-    });
-  } finally {
-    await cdp.detach().catch(() => {});
-  }
-}
-
-async function setTouchEmulationSafe(context: BrowserContext, page: Page, enabled: boolean): Promise<void> {
-  const cdp = await context.newCDPSession(page);
-  try {
-    await cdp.send("Emulation.setTouchEmulationEnabled", {
-      enabled,
-      ...(enabled ? { maxTouchPoints: 5 } : {}),
-    });
-  } catch {
-    // Best-effort when toggling viewport mid-session
-  } finally {
-    await cdp.detach().catch(() => {});
-  }
-}
-
-async function firstVisibleLocator(locator: Locator, maxScan = 12): Promise<Locator | null> {
-  const count = await locator.count().catch(() => 0);
-  const limit = Math.min(count, maxScan);
-  for (let i = 0; i < limit; i += 1) {
-    const item = locator.nth(i);
-    if (await item.isVisible().catch(() => false)) {
-      return item;
-    }
-  }
-  return null;
-}
-
-async function findVisibleLocatorByLabel(page: Page, label: string): Promise<Locator | null> {
-  const trimmed = label.trim();
-  if (!trimmed) return null;
-  const candidates: Locator[] = [
-    page.getByRole("button", { name: trimmed, exact: true }),
-    page.getByRole("link", { name: trimmed, exact: true }),
-    page.getByText(trimmed, { exact: true }),
-    page.getByRole("button", { name: trimmed }),
-    page.getByRole("link", { name: trimmed }),
-    page.getByText(trimmed),
-  ];
-  for (const cand of candidates) {
-    const visible = await firstVisibleLocator(cand);
-    if (visible) return visible;
-  }
-  const interactive = await scanInteractiveElementsSafe(page);
-  const lower = trimmed.toLowerCase();
-  const matched =
-    interactive.find((el) => el.label.trim().toLowerCase() === lower) ??
-    interactive.find((el) => el.label.toLowerCase().includes(lower));
-  if (matched) {
-    const loc = page.locator(matched.selector).first();
-    if (await loc.isVisible().catch(() => false)) return loc;
-  }
-  return null;
-}
-
-async function blurActiveButtonSafe(page: Page): Promise<void> {
+async function blurActiveButtonSafe(page: Pick<PlaySessionPage, "evaluate">): Promise<void> {
   await page
     .evaluate(() => {
       const active = document.activeElement as HTMLElement | null;
@@ -583,16 +524,14 @@ async function blurActiveButtonSafe(page: Page): Promise<void> {
 }
 
 /**
- * Interactive multi-turn Playwright Chromium session manager for deep gameplay QA.
+ * Interactive multi-turn browser session lifecycle for deep gameplay QA.
  * Hosts each session against a sealed `127.0.0.1` artifact server with zero outbound egress,
  * bounds concurrency & idle lifetime, and cleans up all Chromium & HTTP resources on abort or close.
  */
-export class PlaytestSessionManager {
+export class PlaytestSessionLifecycle {
   private readonly maxSessions: number;
   private readonly idleTtlMs: number;
-  private readonly executablePath?: string;
-  private readonly headless: boolean;
-  private readonly requireHardware3D: boolean;
+  private readonly openPage: PlaytestSessionLifecycleOptions["openPage"];
   private readonly managerSignal?: AbortSignal;
   private readonly now: () => number;
   private readonly onSessionClosed?: (sessionId: string) => void;
@@ -603,12 +542,10 @@ export class PlaytestSessionManager {
     void this.closeAll().catch(() => {});
   };
 
-  constructor(options: PlaytestSessionManagerOptions = {}) {
+  constructor(options: PlaytestSessionLifecycleOptions) {
     this.maxSessions = Math.max(1, Math.floor(options.maxSessions ?? DEFAULT_PLAY_SESSION_MAX_CONCURRENT));
     this.idleTtlMs = Math.max(100, Math.floor(options.idleTtlMs ?? DEFAULT_PLAY_SESSION_IDLE_TTL_MS));
-    if (options.executablePath) this.executablePath = options.executablePath;
-    this.headless = options.headless ?? true;
-    this.requireHardware3D = options.requireHardware3D ?? false;
+    this.openPage = options.openPage;
     if (options.signal) {
       this.managerSignal = options.signal;
       if (this.managerSignal.aborted) {
@@ -736,203 +673,68 @@ export class PlaytestSessionManager {
         await this.closeSessionInternal(oldestIdle.sessionId);
       }
 
-      const resolvedBin = await resolveChromiumBinary(this.executablePath);
-      if (combinedSignal?.aborted) throw makeAbortError();
-
       const server = await startSealedArtifactServer(args.artifact, {
         mode: "playtest",
         signal: combinedSignal,
       });
-      let browser: Browser | null = null;
-      let context: BrowserContext | null = null;
+      let page: PlaySessionPage | undefined;
+      let sessionState: ActivePlaySession | undefined;
       const onAbortDuringOpen = () => {
-        void context?.close().catch(() => {});
-        void browser?.close().catch(() => {});
+        void page?.close().catch(() => {});
         void server.close().catch(() => {});
       };
-      combinedSignal?.addEventListener("abort", onAbortDuringOpen, { once: true });
+      combinedSignal.addEventListener("abort", onAbortDuringOpen, { once: true });
 
       try {
-        if (combinedSignal?.aborted) throw makeAbortError();
-        const requiresWebGL =
-          args.requiresWebGL ??
-          (args.artifact.manifest.engineId === "three-3d" || args.artifact.manifest.engineId === "godot-4");
-        browser = await chromium.launch({
-          headless: this.headless,
-          chromiumSandbox: true,
-          ...(resolvedBin.executablePath ? { executablePath: resolvedBin.executablePath } : {}),
-          args: [
-            "--no-first-run",
-            "--no-default-browser-check",
-            "--no-pings",
-            "--mute-audio",
-            "--disable-extensions",
-            "--disable-background-timer-throttling",
-            "--disable-renderer-backgrounding",
-            "--disable-background-networking",
-            "--disable-component-update",
-            "--disable-domain-reliability",
-            "--disable-sync",
-            "--disable-client-side-phishing-detection",
-            "--disable-preconnect",
-            "--disable-features=AutofillServerCommunication,OptimizationHints,MediaRouter,DialMediaRouteProvider,CertificateTransparencyComponentUpdater",
-            "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
-            "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1",
-            `--proxy-server=http://127.0.0.1:${server.port}`,
-            `--proxy-bypass-list=<-loopback>;127.0.0.1:${server.port}`,
-            ...chromiumRenderingArgs(requiresWebGL, this.requireHardware3D),
-          ],
-        });
-
+        combinedSignal.throwIfAborted();
+        const targetUrl = new URL(`${server.baseUrl}/`);
+        if (args.seed !== undefined) targetUrl.searchParams.set("seed", String(args.seed));
+        if (args.sceneId?.trim()) targetUrl.searchParams.set("scene", args.sceneId.trim());
+        const url = targetUrl.toString();
         const consoleErrors: string[] = [];
         const pageErrors: string[] = [];
-        const allowedOrigin = new URL(server.baseUrl).origin;
-
-        context = await browser.newContext({
-          viewport: { width: vp.width, height: vp.height },
-          isMobile: vp.isMobile,
-          hasTouch: vp.hasTouch,
-          serviceWorkers: "block",
-          acceptDownloads: false,
+        page = await this.openPage({
+          url,
+          port: server.port,
+          viewport: vp,
+          bootTimeoutMs,
+          requiresWebGL: args.requiresWebGL ??
+            (args.artifact.manifest.engineId === "three-3d" || args.artifact.manifest.engineId === "godot-4"),
+          engineId: args.artifact.manifest.engineId,
+          onConsoleError: (message) => {
+            const text = `[${sessionState?.viewport ?? vp.id}] ${message}`;
+            if (!isConsoleErrorWaived(text, args.waivedConsolePatterns)) pushBounded(consoleErrors, text);
+          },
+          onPageError: (message) => pushBounded(pageErrors, `[${sessionState?.viewport ?? vp.id}] ${message}`),
+          signal: combinedSignal,
         });
-
-        await context.route("**/*", async (route) => {
-          const reqUrl = route.request().url();
-          if (reqUrl.startsWith("data:") || reqUrl.startsWith("blob:")) {
-            await route.continue();
-            return;
-          }
-          try {
-            if (isSameOrigin(reqUrl, allowedOrigin)) {
-              await route.continue();
-              return;
-            }
-          } catch {
-            // blocked below
-          }
-          pushBounded(consoleErrors, `[${vp.id}] Blocked external network request: ${reqUrl}`);
-          await route.abort("blockedbyclient");
-        });
-
-        await context.routeWebSocket(/.*/, (ws) => {
-          const wsUrl = ws.url();
-          let allowed = false;
-          try {
-            const parsed = new URL(wsUrl);
-            const httpEquivOrigin = `${parsed.protocol === "wss:" ? "https:" : "http:"}//${parsed.host}`;
-            allowed = httpEquivOrigin === allowedOrigin;
-          } catch {
-            allowed = false;
-          }
-          if (!allowed) {
-            pushBounded(consoleErrors, `[${vp.id}] Blocked external WebSocket egress: ${wsUrl}`);
-            ws.close({ code: 1008, reason: "Blocked external WebSocket egress" });
-            return;
-          }
-          ws.connectToServer();
-        });
-
-        await context.addInitScript(() => {
-          const blocked = function () {
-            throw new DOMException("WebRTC is disabled in the offline playtest", "SecurityError");
-          };
-          for (const key of ["RTCPeerConnection", "webkitRTCPeerConnection"]) {
-            Object.defineProperty(globalThis, key, { value: blocked, configurable: false });
-          }
-        });
-        await context.addInitScript(IN_PAGE_INSTALL_HOST_AUDIO_PROBE_FN);
-        await context.addInitScript(IN_PAGE_INSTALL_GAMEPLAY_CANVAS_PROBE_FN);
-        const page = await context.newPage();
-        context.on("page", (popup) => { void popup.close().catch(() => {}); });
-
-        const sessionState: ActivePlaySession = {
+        sessionState = {
           sessionId: `ps-${randomUUID().slice(0, 12)}`,
-          artifact: args.artifact,
           server,
-          browser,
-          context,
           page,
-          allowedOrigin,
-          url: "",
-          ...(args.waivedConsolePatterns ? { waivedConsolePatterns: args.waivedConsolePatterns } : {}),
+          url,
           ...(args.sceneAuditPolicy ? { sceneAuditPolicy: args.sceneAuditPolicy } : {}),
           consoleErrors,
           pageErrors,
           viewport: viewportId,
-          hasTouchEmulated: vp.hasTouch,
           lastActivityAt: this.now(),
           inFlight: 0,
           closed: false,
           queue: Promise.resolve(),
         };
 
-        page.on("pageerror", (err) => {
-          pushBounded(pageErrors, `[${sessionState.viewport}] ${err.message}`);
-        });
-        page.on("console", (msg) => {
-          if (msg.type() === "error") {
-            const text = `[${sessionState.viewport}] ${msg.text()}`;
-            if (!isConsoleErrorWaived(text, sessionState.waivedConsolePatterns)) {
-              pushBounded(consoleErrors, text);
-            }
-          }
-        });
-        page.on("framenavigated", (frame) => {
-          if (frame === page.mainFrame()) {
-            const u = frame.url();
-            if (u !== "about:blank" && !isSameOrigin(u, allowedOrigin)) {
-              pushBounded(
-                pageErrors,
-                `[${sessionState.viewport}] Forbidden main-frame navigation outside sealed origin: ${u}`,
-              );
-            }
-          }
-        });
-
-        const targetUrl = new URL(`${server.baseUrl}/`);
-        if (args.seed !== undefined) {
-          targetUrl.searchParams.set("seed", String(args.seed));
+        const bootDeadline = Date.now() + bootTimeoutMs;
+        while (Date.now() < bootDeadline) {
+          combinedSignal.throwIfAborted();
+          const ready = await page.evaluate(() => {
+            const hook = (window as unknown as { __PRESSMAKE__?: { isReady?: () => boolean } }).__PRESSMAKE__;
+            if (typeof hook?.isReady === "function") return hook.isReady();
+            return Boolean(hook || document.querySelector("canvas") || document.body?.children.length);
+          }).catch(() => false);
+          if (ready) break;
+          await sleepWithAbort(50, combinedSignal);
         }
-        if (args.sceneId !== undefined && args.sceneId.trim()) {
-          targetUrl.searchParams.set("scene", args.sceneId.trim());
-        }
-        const finalUrl = targetUrl.toString();
-        (sessionState as { url: string }).url = finalUrl;
-
-        const response = await page.goto(finalUrl, { waitUntil: "domcontentloaded", timeout: bootTimeoutMs });
-        if (!response?.ok() || !isSameOrigin(page.url(), allowedOrigin)) {
-          throw new Error("Playtest session failed to load the sealed artifact");
-        }
-
-        if (combinedSignal?.aborted) throw makeAbortError();
-
-        await page
-          .waitForFunction(
-            () =>
-              Boolean(
-                (window as unknown as { __PRESSMAKE__?: unknown }).__PRESSMAKE__ ||
-                  document.querySelector("canvas") ||
-                  document.body?.children.length,
-              ),
-            undefined,
-            { timeout: Math.min(bootTimeoutMs, 5000) },
-          )
-          .catch(() => {});
-
-        await page
-          .waitForFunction(
-            () => {
-              const hook = (window as unknown as { __PRESSMAKE__?: { isReady?: () => boolean } }).__PRESSMAKE__;
-              return !hook || typeof hook.isReady !== "function" || hook.isReady();
-            },
-            undefined,
-            { timeout: bootTimeoutMs },
-          )
-          .catch(() => {});
-
         await sleepWithAbort(150, combinedSignal);
-
-        if (combinedSignal?.aborted) throw makeAbortError();
 
         const [snapshot, interactiveElements] = await Promise.all([
           readSnapshotNullable(page),
@@ -941,10 +743,11 @@ export class PlaytestSessionManager {
 
         if (combinedSignal?.aborted) throw makeAbortError();
 
-        this.sessions.set(sessionState.sessionId, sessionState);
+        const sessionId = sessionState.sessionId;
+        this.sessions.set(sessionId, sessionState);
         if (args.signal) {
           const callerSignal = args.signal;
-          const closeOnAbort = () => { void this.closeSessionInternal(sessionState.sessionId).catch(() => {}); };
+          const closeOnAbort = () => { void this.closeSessionInternal(sessionId).catch(() => {}); };
           callerSignal.addEventListener("abort", closeOnAbort, { once: true });
           sessionState.removeOpenAbortListener = () => callerSignal.removeEventListener("abort", closeOnAbort);
         }
@@ -960,7 +763,7 @@ export class PlaytestSessionManager {
           pageErrors: [...sessionState.pageErrors],
         };
       } catch (err) {
-        await Promise.allSettled([browser?.close(), server.close()]);
+        await Promise.allSettled([page?.close(), server.close()]);
         if (deadline.aborted) throw new Error("Playtest session open timed out");
         throw err;
       } finally {
@@ -1010,92 +813,28 @@ export class PlaytestSessionManager {
     step: PlaySessionAction,
     signal?: AbortSignal,
   ): Promise<PlaySessionActionStepResult> {
-    const { page, context } = session;
+    const { page } = session;
     try {
       if (step.type === "click") {
         const button = step.button ?? "left";
         const doubleClick = step.doubleClick === true;
         const useTouch = session.viewport === "mobile" && button === "left" && !doubleClick;
 
-        if (typeof step.selector === "string" && step.selector.trim()) {
-          const selector = step.selector.trim();
-          const loc = await firstVisibleLocator(page.locator(selector));
-          if (!loc) {
-            return {
-              index,
-              type: "click",
-              ok: false,
-              error: `Visible element not found for selector: ${selector}`,
-            };
-          }
-          if (await loc.isDisabled().catch(() => false)) {
-            return {
-              index,
-              type: "click",
-              ok: false,
-              error: `Element is disabled for selector: ${selector}`,
-            };
-          }
-          if (useTouch) {
-            const box = await loc.boundingBox({ timeout: 5000 });
-            if (!box) {
-              return { index, type: "click", ok: false, error: `Element has no bounding box: ${selector}` };
-            }
-            await dispatchTouchTapAtPoint(context, page, Math.round(box.x + box.width / 2), Math.round(box.y + box.height / 2));
-          } else if (doubleClick) {
-            await loc.dblclick({ button, timeout: 5000 });
-          } else {
-            await loc.click({ button, timeout: 5000 });
-          }
+        const selector = step.selector?.trim();
+        const label = step.label?.trim();
+        if (selector || label) {
+          await page.clickTarget(selector ? { selector } : { label: label! }, { button, doubleClick, touch: useTouch });
           await blurActiveButtonSafe(page);
-          return { index, type: "click", ok: true, detail: `clicked selector ${selector}` };
-        }
-
-        if (typeof step.label === "string" && step.label.trim()) {
-          const label = step.label.trim();
-          const loc = await findVisibleLocatorByLabel(page, label);
-          if (!loc) {
-            return {
-              index,
-              type: "click",
-              ok: false,
-              error: `Visible element not found for label: ${label}`,
-            };
-          }
-          if (await loc.isDisabled().catch(() => false)) {
-            return {
-              index,
-              type: "click",
-              ok: false,
-              error: `Element is disabled for label: ${label}`,
-            };
-          }
-          if (useTouch) {
-            const box = await loc.boundingBox({ timeout: 5000 });
-            if (!box) {
-              return { index, type: "click", ok: false, error: `Element has no bounding box: ${label}` };
-            }
-            await dispatchTouchTapAtPoint(context, page, Math.round(box.x + box.width / 2), Math.round(box.y + box.height / 2));
-          } else if (doubleClick) {
-            await loc.dblclick({ button, timeout: 5000 });
-          } else {
-            await loc.click({ button, timeout: 5000 });
-          }
-          await blurActiveButtonSafe(page);
-          return { index, type: "click", ok: true, detail: `clicked label ${label}` };
+          return { index, type: "click", ok: true, detail: selector ? `clicked selector ${selector}` : `clicked label ${label}` };
         }
 
         if (step.x !== undefined || step.y !== undefined) {
           const nx = assertNormalizedCoord(step.x, "click.x");
           const ny = assertNormalizedCoord(step.y, "click.y");
-          const vpSize = page.viewportSize() ?? PLAY_SESSION_VIEWPORTS[session.viewport];
+          const vpSize = PLAY_SESSION_VIEWPORTS[session.viewport];
           const px = Math.max(0, Math.min(vpSize.width - 1, Math.round(nx * vpSize.width)));
           const py = Math.max(0, Math.min(vpSize.height - 1, Math.round(ny * vpSize.height)));
-          if (useTouch) {
-            await dispatchTouchTapAtPoint(context, page, px, py);
-          } else {
-            await page.mouse.click(px, py, { button, clickCount: doubleClick ? 2 : 1 });
-          }
+          await page.click({ x: px, y: py }, { button, doubleClick, touch: useTouch });
           await blurActiveButtonSafe(page);
           return { index, type: "click", ok: true, detail: `clicked (${px}, ${py})` };
         }
@@ -1114,11 +853,11 @@ export class PlaytestSessionManager {
           return { index, type: "key", ok: false, error: "key action requires non-empty code" };
         }
         const holdMs = clampInt(step.holdMs, 0, PLAY_SESSION_MAX_KEY_HOLD_MS, PLAY_SESSION_DEFAULT_KEY_HOLD_MS, "key.holdMs");
-        await page.keyboard.down(code);
+        await page.key(code, true);
         try {
           await sleepWithAbort(holdMs, signal);
         } finally {
-          await page.keyboard.up(code).catch(() => {});
+          await page.key(code, false).catch(() => {});
         }
         return { index, type: "key", ok: true, detail: `held ${code} for ${holdMs}ms` };
       }
@@ -1130,58 +869,18 @@ export class PlaytestSessionManager {
         const toY = assertNormalizedCoord(step.toY, "drag.toY");
         const steps = clampInt(step.steps, 1, 60, 8, "drag.steps");
         const holdMs = clampInt(step.holdMs, 0, PLAY_SESSION_MAX_KEY_HOLD_MS, 0, "drag.holdMs");
-        const vpSize = page.viewportSize() ?? PLAY_SESSION_VIEWPORTS[session.viewport];
+        const vpSize = PLAY_SESSION_VIEWPORTS[session.viewport];
         const sx = Math.max(0, Math.min(vpSize.width - 1, Math.round(fromX * vpSize.width)));
         const sy = Math.max(0, Math.min(vpSize.height - 1, Math.round(fromY * vpSize.height)));
         const ex = Math.max(0, Math.min(vpSize.width - 1, Math.round(toX * vpSize.width)));
         const ey = Math.max(0, Math.min(vpSize.height - 1, Math.round(toY * vpSize.height)));
 
-        if (session.viewport === "mobile") {
-          const cdp = await context.newCDPSession(page);
-          let touchStarted = false;
-          try {
-            await cdp.send("Input.dispatchTouchEvent", {
-              type: "touchStart",
-              touchPoints: [{ x: sx, y: sy, radiusX: 12, radiusY: 12, force: 1, id: 1 }],
-            });
-            touchStarted = true;
-            for (let s = 1; s <= steps; s += 1) {
-              if (signal?.aborted) throw makeAbortError();
-              const frac = s / steps;
-              await cdp.send("Input.dispatchTouchEvent", {
-                type: "touchMove",
-                touchPoints: [
-                  {
-                    x: Math.round(sx + (ex - sx) * frac),
-                    y: Math.round(sy + (ey - sy) * frac),
-                    radiusX: 12,
-                    radiusY: 12,
-                    force: 1,
-                    id: 1,
-                  },
-                ],
-              });
-              await sleepWithAbort(16, signal);
-            }
-            if (holdMs > 0) await sleepWithAbort(holdMs, signal);
-          } finally {
-            if (touchStarted) {
-              await cdp
-                .send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] })
-                .catch(() => {});
-            }
-            await cdp.detach().catch(() => {});
-          }
-        } else {
-          await page.mouse.move(sx, sy);
-          await page.mouse.down();
-          try {
-            await page.mouse.move(ex, ey, { steps });
-            if (holdMs > 0) await sleepWithAbort(holdMs, signal);
-          } finally {
-            await page.mouse.up().catch(() => {});
-          }
-        }
+        await page.drag({ x: sx, y: sy }, { x: ex, y: ey }, {
+          steps,
+          holdMs,
+          touch: session.viewport === "mobile",
+          signal,
+        });
         return {
           index,
           type: "drag",
@@ -1206,11 +905,7 @@ export class PlaytestSessionManager {
             error: `Unsupported viewport: ${String(step.viewport)}`,
           };
         }
-        await page.setViewportSize({ width: nextPreset.width, height: nextPreset.height });
-        if (nextPreset.hasTouch !== session.hasTouchEmulated) {
-          await setTouchEmulationSafe(context, page, nextPreset.hasTouch);
-          session.hasTouchEmulated = nextPreset.hasTouch;
-        }
+        await page.setViewport(nextPreset);
         session.viewport = nextPreset.id;
         await page
           .evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))))
@@ -1408,7 +1103,7 @@ export class PlaytestSessionManager {
           await sleepWithAbort(intervalMs, operationSignal);
         }
         if (operationSignal.aborted) throw makeAbortError();
-        const buffer = await session.page.screenshot({ type: "png" });
+        const buffer = await session.page.capture();
         const metrics = analyzePngVisualMetrics(buffer);
         frames.push({
           index: i,
@@ -1459,7 +1154,7 @@ export class PlaytestSessionManager {
     if (!session.closing) {
       session.closed = true;
       session.removeOpenAbortListener?.();
-      session.closing = Promise.allSettled([session.browser.close(), session.server.close()]).then(() => {
+      session.closing = Promise.allSettled([session.page.close(), session.server.close()]).then(() => {
         this.sessions.delete(sessionId);
         this.maybeStopIdleTimer();
         this.onSessionClosed?.(sessionId);
@@ -1475,4 +1170,11 @@ export class PlaytestSessionManager {
       await Promise.allSettled([...this.sessions.keys()].map((id) => this.closeSessionInternal(id)));
     });
   }
+}
+
+export type PlaySessionCaptureSummary = Omit<CapturePlaytestSessionResult, "buffer" | "dataUrl" | "frames"> & {
+  frames: Array<Pick<CapturePlaytestSessionFrame, "dataUrl">>;
+};
+export interface PlaySessionBackend extends Pick<PlaytestSessionLifecycle, "open" | "act" | "inspect" | "close" | "closeAll" | "listSessionIds"> {
+  capture(args: CapturePlaytestSessionArgs): Promise<PlaySessionCaptureSummary>;
 }
