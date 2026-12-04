@@ -1,8 +1,20 @@
 import { z } from "zod";
 import { SafeNonNegativeIntSchema } from "./artifact.js";
 import { assertSafeRelativePosixPath, canonicalJson, isValidSha256Hex } from "./codec.js";
-import { ExperienceProbeSchema, StableObjectRefSchema } from "./creative.js";
+import {
+  ExperienceProbeSchema,
+  MAX_REGRESSION_PROBES,
+  StableObjectRefSchema,
+  type ExperienceProbe,
+} from "./creative.js";
 import type { PlaytestProfile } from "./engine.js";
+
+declare module "./engine.js" {
+  interface PlaytestProfile {
+    /** Optional locked regression probes from design-constraints.json replayed on every required viewport. */
+    regressionProbes?: readonly ExperienceProbe[];
+  }
+}
 import {
   SceneAuditSummarySchema,
   SceneAuditViewportReportSchema,
@@ -371,6 +383,8 @@ export const PlaytestEvidenceSchema = z
     sceneAudit: SceneAuditSummarySchema.optional(),
     /** The authored intent and replay instructions. Actual outcomes are recorded per viewport in assertions. */
     experienceProbe: ExperienceProbeSchema.optional(),
+    /** Locked regression probes replayed per viewport to catch regressions across turns. */
+    regressionProbes: z.array(ExperienceProbeSchema).max(MAX_REGRESSION_PROBES).optional(),
     createdAt: z.string().datetime(),
   })
   .superRefine((ev, ctx) => {
@@ -568,8 +582,26 @@ export function evaluatePromotionGate(
       reasons.push("Evidence does not match the representative action in the sealed design");
     }
   }
+  const hasProfileRegressionProbes = Boolean(profile.regressionProbes && profile.regressionProbes.length > 0);
+  const hasEvidenceRegressionProbes = Boolean(ev.regressionProbes && ev.regressionProbes.length > 0);
+  if (hasProfileRegressionProbes) {
+    const expectedRegressionProbes = z
+      .array(ExperienceProbeSchema)
+      .max(MAX_REGRESSION_PROBES)
+      .safeParse(profile.regressionProbes);
+    if (
+      !expectedRegressionProbes.success ||
+      !ev.regressionProbes ||
+      canonicalJson(expectedRegressionProbes.data) !== canonicalJson(ev.regressionProbes)
+    ) {
+      reasons.push("Evidence does not match the locked regressionProbes in the sealed design");
+    }
+  }
   const requiredAssertions = new Set(profile.mandatoryAssertions);
   if (profile.experienceProbe || ev.experienceProbe) requiredAssertions.add("representative_action_replayed");
+  if (hasProfileRegressionProbes || hasEvidenceRegressionProbes) {
+    requiredAssertions.add("regression_probes_replayed");
+  }
   const frameOwners = new Map<string, Set<string>>();
   for (const assertion of ev.assertions) {
     const frame = assertion.screenshotPath;
@@ -804,6 +836,8 @@ function explainAssertionFailureZh(a: {
       return `${vp}界面排版或触控区异常：存在横向溢出、HUD 裁断、触控按钮过小或重叠${detail}`;
     case "game_self_tests":
       return `${vp}游戏内置自检（runSelfTests）未通过${detail}`;
+    case "regression_probes_replayed":
+      return `${vp}锁定回归探针未通过：既有游戏机制在自动重放中失效或未达预期${detail}`;
     default:
       return `${vp}断言「${a.name || a.id}」未通过${detail}`;
   }
@@ -817,6 +851,9 @@ function explainReasonZh(reason: string): string {
   if (/Missing contact sheet frame/i.test(reason)) return "缺少桌面端或移动端的有效试玩截图帧。";
   if (/Verification level is failed/i.test(reason)) return "自动试玩验证级别为失败（failed）。";
   if (/Visual assessment artifactDigestHex mismatch/i.test(reason)) return "视觉美术评审报告与当前构建产物摘要不匹配。";
+  if (/locked regressionProbes/i.test(reason) || /regression_probes_replayed/i.test(reason)) {
+    return `锁定回归探针验收未通过：${reason}`;
+  }
   if (/SHADOWLESS_SUNLIT_WORLD/.test(reason)) return `场景缺少真实日照投射阴影（SHADOWLESS_SUNLIT_WORLD）：${reason}`;
   if (/UNLIT_WORLD_MATERIALS/.test(reason)) return `场景中大量世界地形/建筑使用了无光照 MeshBasicMaterial（UNLIT_WORLD_MATERIALS）：${reason}`;
   if (/PRIMITIVE_DRESSING_SPAM/.test(reason)) return `场景存在大量重复低模几何体堆砌（PRIMITIVE_DRESSING_SPAM）：${reason}`;

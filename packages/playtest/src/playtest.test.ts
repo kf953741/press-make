@@ -7,6 +7,7 @@ import { chromium, type Page } from "playwright-core";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   evaluatePromotionGate,
+  formatPlaytestFailureDiagnosisZh,
   type BuiltArtifact,
   type PlaytestProfile,
 } from "@pressmake/protocol";
@@ -2512,5 +2513,226 @@ describe("@pressmake/playtest — exact same-tick differential, WS egress block,
       required: true, passed: false,
     });
     expect(tinyEv.promotable).toBe(false);
+  }, 60_000);
+
+  it("replays locked regressionProbes per viewport (deduping experienceProbe) and blocks promotion when a secondary mechanic regresses", async () => {
+    const buildRegressionFixture = async (dirName: string, opts: { breakShield: boolean }) => {
+      const html = `<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <link rel="icon" href="data:," />
+  <style>
+    html, body { margin: 0; padding: 0; overflow: hidden; background: #0f172a; color: #fff; font-family: sans-serif; }
+    canvas { display: block; width: 100vw; height: 100vh; }
+    #btn-start, #btn-hud-restart { position: fixed; z-index: 10; padding: 12px 18px; }
+    #btn-start { left: 20px; top: 20px; }
+    #btn-hud-restart { right: 20px; top: 20px; }
+    .action-btn {
+      position: fixed; z-index: 10; bottom: 24px; width: 64px; height: 52px;
+      touch-action: none; font-weight: bold;
+    }
+    [data-pm-action="primary-btn"] { left: 20px; }
+    [data-pm-action="shield-btn"] { right: 20px; }
+  </style>
+</head>
+<body>
+  <canvas id="c" width="640" height="360"></canvas>
+  <button id="btn-start">Start</button>
+  <button id="btn-hud-restart" hidden>Restart</button>
+  <button class="action-btn" data-pm-action="primary-btn" hidden>Beam</button>
+  <button class="action-btn" data-pm-action="shield-btn" hidden>Shield</button>
+  <script>
+    const qs = new URLSearchParams(window.location.search);
+    const seed = Number.parseInt(qs.get("seed") ?? "42", 10);
+    const sceneId = qs.get("scene") || "cove-main";
+    const state = {
+      phase: "menu", tick: 0, seed, sceneId,
+      score: 0, primaryActive: false, shieldActive: false, recentEvents: [],
+    };
+    const btnStart = document.getElementById("btn-start");
+    const btnRestart = document.getElementById("btn-hud-restart");
+    const btnPrimary = document.querySelector('[data-pm-action="primary-btn"]');
+    const btnShield = document.querySelector('[data-pm-action="shield-btn"]');
+
+    btnStart.addEventListener("click", () => {
+      state.phase = "playing";
+      btnStart.hidden = true;
+      btnRestart.hidden = false;
+      btnPrimary.hidden = false;
+      btnShield.hidden = false;
+    });
+    btnRestart.addEventListener("click", () => {
+      state.phase = "playing";
+      state.tick = 0;
+      state.score = 0;
+      state.primaryActive = false;
+      state.shieldActive = false;
+      state.recentEvents = ["game_restart"];
+    });
+    const activatePrimary = () => {
+      if (state.phase !== "playing") return;
+      state.primaryActive = true;
+      state.score += 10;
+      state.recentEvents.push("primary_beam");
+    };
+    const activateShield = () => {
+      if (state.phase !== "playing" || ${opts.breakShield}) return;
+      state.shieldActive = true;
+      state.score += 20;
+      state.recentEvents.push("shield_up");
+    };
+
+    window.addEventListener("keydown", (e) => {
+      if (!e.isTrusted) return;
+      if (e.code === "KeyE") activatePrimary();
+      if (e.code === "Space") activateShield();
+    });
+    btnPrimary.addEventListener("pointerdown", (e) => { if (e.isTrusted) activatePrimary(); });
+    btnShield.addEventListener("pointerdown", (e) => { if (e.isTrusted) activateShield(); });
+
+    const ctx = document.getElementById("c").getContext("2d");
+    function draw() {
+      const grad = ctx.createLinearGradient(0, 0, 0, 360);
+      grad.addColorStop(0, "#1d3557");
+      grad.addColorStop(1, "#e9c46a");
+      ctx.fillStyle = grad;
+      ctx.fillRect(0, 0, 640, 360);
+      ctx.fillStyle = "#264653";
+      ctx.fillRect(40, 220, 560, 80);
+      if (state.primaryActive) {
+        ctx.fillStyle = "#f43f5e";
+        ctx.fillRect(100, 60, 240, 140);
+      }
+      if (state.shieldActive) {
+        ctx.fillStyle = "#22d3ee";
+        ctx.fillRect(360, 60, 200, 140);
+      }
+    }
+    function loop() {
+      if (state.phase === "playing") state.tick += 1;
+      draw();
+      requestAnimationFrame(loop);
+    }
+    requestAnimationFrame(loop);
+
+    window.__PRESSMAKE__ = {
+      schemaVersion: 1,
+      getSnapshot() {
+        return {
+          schemaVersion: 1,
+          phase: state.phase,
+          sceneId: state.sceneId,
+          tick: state.tick,
+          seed: state.seed,
+          metrics: {
+            score: state.score,
+            primaryActive: state.primaryActive,
+            shieldActive: state.shieldActive,
+          },
+          recentEvents: [...state.recentEvents],
+          objects: [],
+        };
+      },
+    };
+  </script>
+</body>
+</html>`;
+      return buildArtifactFromHtml(path.join(tmpRoot, dirName), html);
+    };
+
+    const primaryProbe = {
+      action: "Activate primary beam",
+      expected: "Red beam panel lights up",
+      metric: { name: "primaryActive", equals: true },
+      desktop: [{ type: "key" as const, code: "KeyE" }],
+      mobile: [{ type: "tap" as const, at: { target: "primary-btn" } }],
+    };
+    const secondaryProbe = {
+      action: "Deploy shield",
+      expected: "Cyan shield panel lights up",
+      metric: { name: "shieldActive", equals: true },
+      desktop: [{ type: "key" as const, code: "Space", holdMs: 120 }],
+      mobile: [{ type: "tap" as const, at: { target: "shield-btn" } }],
+    };
+    const profile: PlaytestProfile = {
+      ...DUAL_PROFILE,
+      gameplayMode: "generic-interactive",
+      experienceProbe: primaryProbe,
+      regressionProbes: [primaryProbe, secondaryProbe],
+    };
+    const runner = new PlaywrightPlaytestRunner();
+
+    // 1. All locked regression probes pass (and primaryProbe is deduplicated without duplicate replay).
+    const goodArt = await buildRegressionFixture("reg-probes-good", { breakShield: false });
+    const goodOut = path.join(tmpRoot, "ev-reg-good");
+    const goodEv = await runner.run({
+      artifact: goodArt,
+      profile,
+      seed: 42,
+      startSceneId: "cove-main",
+      evidenceOutputDir: goodOut,
+    });
+    expect(goodEv.promotable).toBe(true);
+    expect(goodEv.regressionProbes).toEqual([primaryProbe, secondaryProbe]);
+    const goodRegAssertions = goodEv.assertions.filter((a) => a.id === "regression_probes_replayed");
+    expect(goodRegAssertions).toHaveLength(2);
+    for (const a of goodRegAssertions) {
+      expect(a).toMatchObject({
+        mandatory: true,
+        passed: true,
+        message: "2/2 locked regression probes passed",
+      });
+      expect(a.screenshotPath).toBeTruthy();
+    }
+    expect(goodEv.contactSheetPaths.some((p) => p.endsWith("05-desktop-reg-2-action.png"))).toBe(true);
+    expect(goodEv.contactSheetPaths.some((p) => p.endsWith("05-desktop-reg-1-action.png"))).toBe(false);
+    const goodTrace = JSON.parse(await readFile(path.join(goodOut, "trace.json"), "utf8")) as {
+      traceSteps: Array<{ viewportId: string; steps: Array<{ action: string; key?: string }> }>;
+    };
+    const desktopSteps = goodTrace.traceSteps.find((v) => v.viewportId === "desktop")?.steps ?? [];
+    expect(desktopSteps.filter((s) => s.action === "key_down" && s.key === "KeyE")).toHaveLength(1);
+    expect(desktopSteps.filter((s) => s.action === "key_down" && s.key === "Space")).toHaveLength(1);
+    expect(
+      evaluatePromotionGate(goodEv, profile, {
+        artifactDigestHex: goodArt.artifactDigestHex,
+        testSuiteVersion: runner.suiteVersion,
+        seed: 42,
+        startSceneId: "cove-main",
+      }),
+    ).toEqual({ promotable: true, reasons: [] });
+
+    // 2. When the 2nd regression probe's feature breaks while primary experienceProbe still passes, block promotion!
+    const brokenArt = await buildRegressionFixture("reg-probes-broken", { breakShield: true });
+    const brokenEv = await runner.run({
+      artifact: brokenArt,
+      profile,
+      seed: 42,
+      startSceneId: "cove-main",
+      evidenceOutputDir: path.join(tmpRoot, "ev-reg-broken"),
+    });
+    expect(brokenEv.promotable).toBe(false);
+    expect(brokenEv.verificationLevel).toBe("failed");
+    expect(brokenEv.assertions.filter((a) => a.id === "representative_action_replayed" && a.passed)).toHaveLength(2);
+    const brokenRegAssertions = brokenEv.assertions.filter((a) => a.id === "regression_probes_replayed");
+    expect(brokenRegAssertions).toHaveLength(2);
+    for (const a of brokenRegAssertions) {
+      expect(a.passed).toBe(false);
+      expect(a.message).toContain('[#2 "Deploy shield"]');
+    }
+    const brokenGate = evaluatePromotionGate(brokenEv, profile, {
+      artifactDigestHex: brokenArt.artifactDigestHex,
+      testSuiteVersion: runner.suiteVersion,
+      seed: 42,
+      startSceneId: "cove-main",
+    });
+    expect(brokenGate.promotable).toBe(false);
+    const diag = formatPlaytestFailureDiagnosisZh({
+      stage: "playtest",
+      reasons: brokenGate.reasons,
+      evidence: brokenEv,
+    });
+    expect(diag.itemsZh.some((line) => line.includes("锁定回归探针") && line.includes("Deploy shield"))).toBe(true);
   }, 60_000);
 });

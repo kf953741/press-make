@@ -1313,6 +1313,7 @@ interface QualityInputTarget {
   endX: number;
   endY: number;
   heldMovement?: boolean;
+  boostPoint?: { x: number; y: number };
 }
 
 export function inPageQualityInputTarget(hasTouch: boolean): string {
@@ -1321,21 +1322,43 @@ export function inPageQualityInputTarget(hasTouch: boolean): string {
       ? [
           ["[data-pm-action=move-forward], [data-control=forward], [data-dir=up], #touch-forward", true],
           ["[data-pm-action=move-right], [data-control=right], [data-dir=right], #touch-right", true],
-          ["#touch-boost, [data-control=boost]", false],
+          ["#touch-boost, [data-control=boost], [data-pm-action=boost], #touch-dash", false],
           ["canvas", false],
         ]
       : [["canvas", false]])};
+    const hitPoint = (el, canvas) => {
+      const r = el.getBoundingClientRect();
+      if (r.width < 2 || r.height < 2) return null;
+      const x = Math.round(r.left + r.width * (canvas ? .42 : .5));
+      const y = Math.round(r.top + r.height * .55);
+      const hit = document.elementFromPoint(x, y);
+      if (!hit || !el.contains(hit)) return null;
+      return { r, x, y };
+    };
+    const findBoostPoint = (primary) => {
+      if (!${JSON.stringify(hasTouch)}) return undefined;
+      for (const el of document.querySelectorAll("#touch-boost, [data-control=boost], [data-pm-action=boost], #touch-dash")) {
+        if (el === primary) continue;
+        const pt = hitPoint(el, false);
+        if (pt) return { x: pt.x, y: pt.y };
+      }
+      return undefined;
+    };
     for (const [selector, heldMovement] of groups) {
       for (const el of document.querySelectorAll(selector)) {
-        const r = el.getBoundingClientRect();
-        if (r.width < 2 || r.height < 2) continue;
         const canvas = el instanceof HTMLCanvasElement;
-        const x = Math.round(r.left + r.width * (canvas ? .42 : .5));
-        const y = Math.round(r.top + r.height * .55);
-        const hit = document.elementFromPoint(x, y);
-        if (!hit || !el.contains(hit)) continue;
-        if (!canvas) return { x, y, endX: x, endY: y, heldMovement };
-        return { x, y, endX: Math.min(innerWidth - 1, x + Math.round(r.width * .15)), endY: y };
+        const pt = hitPoint(el, canvas);
+        if (!pt) continue;
+        const boostPoint = findBoostPoint(el);
+        if (!canvas) {
+          return boostPoint
+            ? { x: pt.x, y: pt.y, endX: pt.x, endY: pt.y, heldMovement, boostPoint }
+            : { x: pt.x, y: pt.y, endX: pt.x, endY: pt.y, heldMovement };
+        }
+        const endX = Math.min(innerWidth - 1, pt.x + Math.round(pt.r.width * .15));
+        return boostPoint
+          ? { x: pt.x, y: pt.y, endX, endY: pt.y, boostPoint }
+          : { x: pt.x, y: pt.y, endX, endY: pt.y };
       }
     }
     return null;
@@ -1353,7 +1376,15 @@ export async function withQualityGameplayInput(
 ): Promise<void> {
   if (hasTouch) {
     if (!target) return;
-    const { x, y, endX, endY } = target;
+    const { x, y, endX, endY, boostPoint } = target;
+    if (boostPoint) {
+      await send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x: boostPoint.x, y: boostPoint.y, id: 1 }] });
+      try {
+        await new Promise<void>(resolve => setTimeout(resolve, 65));
+      } finally {
+        await send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] }).catch(() => {});
+      }
+    }
     await send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x, y, id: 1 }] });
     let release: Promise<unknown> | undefined;
     const endTouch = () => send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] }).catch(() => {});
@@ -1361,7 +1392,7 @@ export async function withQualityGameplayInput(
       if (x !== endX || y !== endY) {
         await send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x: endX, y: endY, id: 1 }] });
       }
-      release = new Promise<void>(resolve => setTimeout(resolve, target.heldMovement ? 340 : 100)).then(endTouch);
+      release = new Promise<void>(resolve => setTimeout(resolve, target.heldMovement ? 340 : 260)).then(endTouch);
       await observe();
     } finally {
       await (release ?? endTouch());

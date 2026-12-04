@@ -30,6 +30,7 @@ import {
   decodeBase32Sha256,
   evaluatePromotionGate,
   formatDirectorSpecPromptBlock,
+  formatPlaytestFailureDiagnosisZh,
   hexToBase32Digest,
   isValidBase32Digest,
   normalizeDirectorSpecExtensions,
@@ -426,6 +427,143 @@ describe("@pressmake/protocol — Playtest gate anti-bypass (P0-1)", () => {
     });
     expect(waiverDecision.promotable).toBe(false);
     expect(waiverDecision.reasons.some((r) => r.includes("waiver not authorized"))).toBe(true);
+  });
+
+  it("enforces locked regressionProbes consistency and per-viewport regression_probes_replayed gate", () => {
+    const probe1 = {
+      action: "Jump onto ledge",
+      expected: "Player lands on ledge",
+      metric: { name: "onLedge", equals: true },
+      desktop: [{ type: "key" as const, code: "Space", holdMs: 120 }],
+      mobile: [{ type: "tap" as const, at: { target: "jump-btn" } }],
+    };
+    const probe2 = {
+      action: "Open chest",
+      expected: "Chest opens and awards coins",
+      metric: { name: "chestOpened", equals: true },
+      desktop: [{ type: "key" as const, code: "KeyE" }],
+      mobile: [{ type: "tap" as const, at: { target: "interact-btn" } }],
+    };
+    const expected = {
+      artifactDigestHex: digest,
+      testSuiteVersion: "1.0.0",
+      seed: 42,
+      startSceneId: "cove-main",
+    };
+
+    const profileWithProbes: PlaytestProfile = {
+      ...profile,
+      regressionProbes: [probe1, probe2],
+    };
+
+    // Empty regressionProbes keeps legacy evidence 100% promotable.
+    expect(
+      evaluatePromotionGate(validEvidence, { ...profile, regressionProbes: [] }, expected),
+    ).toEqual({ promotable: true, reasons: [] });
+
+    const validWithProbes: PlaytestEvidence = {
+      ...validEvidence,
+      regressionProbes: [probe1, probe2],
+      assertions: [
+        ...validEvidence.assertions,
+        {
+          id: "regression_probes_replayed",
+          viewportId: "desktop",
+          name: "Replay 2 locked regression probe(s)",
+          mandatory: true,
+          passed: true,
+          message: "2/2 locked regression probes passed",
+          screenshotPath: "frames/desktop.png",
+        },
+        {
+          id: "regression_probes_replayed",
+          viewportId: "mobile",
+          name: "Replay 2 locked regression probe(s)",
+          mandatory: true,
+          passed: true,
+          message: "2/2 locked regression probes passed",
+          screenshotPath: "frames/mobile.png",
+        },
+      ],
+    };
+    expect(evaluatePromotionGate(validWithProbes, profileWithProbes, expected)).toEqual({
+      promotable: true,
+      reasons: [],
+    });
+
+    // Missing ev.regressionProbes blocks promotion.
+    const missingEvidenceProbes: PlaytestEvidence = {
+      ...validWithProbes,
+    };
+    delete missingEvidenceProbes.regressionProbes;
+    const missingFieldGate = evaluatePromotionGate(missingEvidenceProbes, profileWithProbes, expected);
+    expect(missingFieldGate.promotable).toBe(false);
+    expect(missingFieldGate.reasons.some((r) => r.includes("regressionProbes"))).toBe(true);
+
+    // Mutated or incomplete ev.regressionProbes blocks promotion.
+    const mismatchGate = evaluatePromotionGate(
+      { ...validWithProbes, regressionProbes: [probe1] },
+      profileWithProbes,
+      expected,
+    );
+    expect(mismatchGate.promotable).toBe(false);
+    expect(mismatchGate.reasons.some((r) => r.includes("regressionProbes"))).toBe(true);
+
+    // Missing regression_probes_replayed on mobile viewport blocks promotion.
+    const missingMobileAssertion: PlaytestEvidence = {
+      ...validWithProbes,
+      assertions: validWithProbes.assertions.filter(
+        (a) => !(a.id === "regression_probes_replayed" && a.viewportId === "mobile"),
+      ),
+    };
+    const missingMobileGate = evaluatePromotionGate(missingMobileAssertion, profileWithProbes, expected);
+    expect(missingMobileGate.promotable).toBe(false);
+    expect(missingMobileGate.reasons).toContain(
+      'Missing mandatory assertion "regression_probes_replayed" on viewport "mobile"',
+    );
+
+    // Also blocks when profile omits regressionProbes (e.g., DB policy profile) while ev.regressionProbes is present!
+    const dbPolicyMissingMobileGate = evaluatePromotionGate(missingMobileAssertion, profile, expected);
+    expect(dbPolicyMissingMobileGate.promotable).toBe(false);
+    expect(dbPolicyMissingMobileGate.reasons).toContain(
+      'Missing mandatory assertion "regression_probes_replayed" on viewport "mobile"',
+    );
+
+    // Failed regression_probes_replayed blocks promotion and generates Chinese diagnosis.
+    const failedMobileProbe: PlaytestEvidence = {
+      ...validWithProbes,
+      promotable: false,
+      verificationLevel: "failed",
+      assertions: validWithProbes.assertions.map((a) =>
+        a.id === "regression_probes_replayed" && a.viewportId === "mobile"
+          ? {
+              ...a,
+              passed: false,
+              message: '1/2 locked regression probes passed; failed: [#2 "Open chest"] chestOpened did not flip',
+            }
+          : a,
+      ),
+    };
+    const failedGate = evaluatePromotionGate(failedMobileProbe, profileWithProbes, expected);
+    expect(failedGate.promotable).toBe(false);
+    expect(
+      failedGate.reasons.some((r) => r.includes('Failed mandatory assertion "regression_probes_replayed" on viewport "mobile"')),
+    ).toBe(true);
+
+    const diagnosis = formatPlaytestFailureDiagnosisZh({
+      stage: "playtest",
+      reasons: failedGate.reasons,
+      evidence: failedMobileProbe,
+    });
+    expect(diagnosis.itemsZh.some((item) => item.includes("移动端锁定回归探针") && item.includes("Open chest"))).toBe(
+      true,
+    );
+
+    const mismatchDiagnosis = formatPlaytestFailureDiagnosisZh({
+      stage: "playtest",
+      reasons: mismatchGate.reasons,
+    });
+    expect(mismatchDiagnosis.itemsZh.some((item) => item.includes("锁定回归探针"))).toBe(true);
   });
 });
 

@@ -18,10 +18,14 @@ import { randomUUID } from "node:crypto";
 import { chromium, type Browser, type BrowserContext, type Locator, type Page } from "playwright-core";
 import {
   GameSnapshotSchema,
+  PlaytestEvidenceSchema,
   canonicalArtifactRoute,
+  canonicalJson,
+  evaluatePromotionGate,
   isConsoleErrorWaived,
   type AssertionResult,
   type BuiltArtifact,
+  type ExperienceProbe,
   type GameSnapshot,
   type InputTraceStep,
   type PlaytestEvidence,
@@ -264,11 +268,12 @@ export class PlaywrightPlaytestRunner {
       const tracePath = path.join(params.evidenceOutputDir, "trace.json");
       await writeFile(tracePath, JSON.stringify({ seed: params.seed, traceSteps }, null, 2), "utf8");
 
-      const finalEvidence = finalizeGatedEvidence({
+      const { regressionProbes: lockedRegressionProbes, ...baseProfile } = params.profile;
+      let finalEvidence = finalizeGatedEvidence({
         evidenceId,
         artifactDigestHex: params.artifact.artifactDigestHex,
         suiteVersion: this.suiteVersion,
-        profile: params.profile,
+        profile: baseProfile,
         seed: params.seed,
         startSceneId: params.startSceneId,
         environments,
@@ -283,6 +288,23 @@ export class PlaywrightPlaytestRunner {
         durationMs: Math.max(0, Date.now() - startMs),
         ...(params.evidenceBaseDir ? { evidenceBaseDir: params.evidenceBaseDir } : {}),
       });
+      if (lockedRegressionProbes?.length) {
+        const withRegression: PlaytestEvidence = {
+          ...finalEvidence,
+          regressionProbes: [...lockedRegressionProbes],
+        };
+        const regressionGate = evaluatePromotionGate(withRegression, params.profile, {
+          artifactDigestHex: params.artifact.artifactDigestHex,
+          testSuiteVersion: this.suiteVersion,
+          seed: params.seed,
+          startSceneId: params.startSceneId,
+        });
+        finalEvidence = PlaytestEvidenceSchema.parse({
+          ...withRegression,
+          promotable: regressionGate.promotable,
+          verificationLevel: regressionGate.promotable ? finalEvidence.verificationLevel : "failed",
+        });
+      }
 
       await writeFile(
         path.join(params.evidenceOutputDir, "evidence.json"),
@@ -486,7 +508,15 @@ export class PlaywrightPlaytestRunner {
     let earlySelfTestsAssertion: AssertionResult | undefined;
     let snapCtrlStart: GameSnapshot | null = null;
     let ctrlDrained: DrainedTrajectory = { points: [], violations: [] };
+    let fallbackScreenshot: string | undefined;
     const gameplayMode = params.profile.gameplayMode ?? "action";
+    const hasExtendedProbes = Boolean(
+      params.profile.experienceProbe || params.profile.regressionProbes?.length,
+    );
+    const maxProbeControlMs = [
+      ...(params.profile.experienceProbe ? [params.profile.experienceProbe] : []),
+      ...(params.profile.regressionProbes ?? []),
+    ].reduce((max, p) => Math.max(max, replayControlDuration(p, vp)), 0);
 
     // =========================================================================
     // Phase A: Cold-Start Zero-Input Control Run in Fresh Isolated Context A
@@ -604,6 +634,7 @@ export class PlaywrightPlaytestRunner {
       try {
         decodeStandardPngRgba(await page.screenshot({ path: frameMenu }));
         capturedMenu = true;
+        fallbackScreenshot = frameMenu;
         frames.push(frameMenu);
       } catch (err) {
         pageErrors.push(
@@ -661,7 +692,7 @@ export class PlaywrightPlaytestRunner {
       }
 
       if (!navigationError && probe.hasHook) {
-        await page.evaluate(inPageInstallRecorder(gameplayMode, Boolean(params.profile.experienceProbe)));
+        await page.evaluate(inPageInstallRecorder(gameplayMode, hasExtendedProbes));
       }
 
       let startInteractionError: string | undefined;
@@ -710,8 +741,8 @@ export class PlaywrightPlaytestRunner {
       startOk = !startInteractionError && Boolean(snapCtrlStart && snapCtrlStart.phase === "playing");
 
       if (startOk && probe.hasHook) {
-        if (params.profile.experienceProbe) {
-          await page.waitForTimeout(replayControlDuration(params.profile.experienceProbe, vp));
+        if (maxProbeControlMs > 0) {
+          await page.waitForTimeout(maxProbeControlMs);
         }
         const controlEnd = params.profile.experienceProbe ? 36 :
           gameplayMode === "action" ? ACTION_CONTROL_END_TICK :
@@ -729,6 +760,7 @@ export class PlaywrightPlaytestRunner {
       try {
         decodeStandardPngRgba(await page.screenshot({ path: framePlaying }));
         capturedPlaying = true;
+        fallbackScreenshot = framePlaying;
         frames.push(framePlaying);
       } catch (err) {
         pageErrors.push(
@@ -770,6 +802,9 @@ export class PlaywrightPlaytestRunner {
     // (Same cold boot + Start flow as Phase A -> eliminates any Restart-leak false positive!)
     // + Phase C: Real Restart Cleanliness & Post-Restart Determinism Verification
     // =========================================================================
+    let quality: ViewportQuality | undefined;
+    let baseControl: DrainedTrajectory = ctrlDrained;
+    let experienceAssertionIndex = -1;
     const inputContext = await this.createHardenedContext({
       browser: params.browser,
       viewport: vp,
@@ -822,7 +857,7 @@ export class PlaywrightPlaytestRunner {
             )
             .catch(() => {});
           await page.waitForTimeout(160);
-          await page.evaluate(inPageInstallRecorder(gameplayMode, Boolean(params.profile.experienceProbe)));
+          await page.evaluate(inPageInstallRecorder(gameplayMode, hasExtendedProbes));
 
           // Start via the EXACT same `#btn-start` cold path as Phase A!
           await triggerRealStart(inputContext, page, vp, trace);
@@ -1043,6 +1078,7 @@ export class PlaywrightPlaytestRunner {
       try {
         decodeStandardPngRgba(await page.screenshot({ path: frameAction }));
         capturedAction = true;
+        fallbackScreenshot = frameAction;
         frames.push(frameAction);
       } catch (err) {
         pageErrors.push(
@@ -1051,7 +1087,6 @@ export class PlaywrightPlaytestRunner {
       }
 
       // Assertion 5: real_input_moves_player (identical cold-start baseline + zero missing telemetry + exact same-tick!)
-      let experienceAssertionIndex = -1;
       if (params.profile.experienceProbe) {
         const outcome = await assessExperienceResult({
           probe: params.profile.experienceProbe, result: probeResult, error: probeError ?? inputInteractionError,
@@ -1188,7 +1223,7 @@ export class PlaywrightPlaytestRunner {
         ...(restartCheck.reason ? { message: restartCheck.reason } : {}),
       });
 
-      const quality = await collectViewportQuality({
+      quality = await collectViewportQuality({
         viewport: vp.id, profile: params.profile, seed: params.seed,
         representativeAudio,
         evaluate: script => page.evaluate(script),
@@ -1267,6 +1302,9 @@ export class PlaywrightPlaytestRunner {
         if (recoveredInput.reason) inputAssertion.message = recoveredInput.reason;
         else delete inputAssertion.message;
       }
+      if (recoveredInput.recoveredControl) {
+        baseControl = recoveredInput.recoveredControl;
+      }
       if (recoveredInput.recoveredControl && params.profile.experienceProbe && experienceAssertionIndex >= 0) {
         const expAssertion = assertions[experienceAssertionIndex]!;
         if (!expAssertion.passed) {
@@ -1287,18 +1325,430 @@ export class PlaywrightPlaytestRunner {
           }
         }
       }
-      return {
-        env, quality,
-        assertions,
+    } finally {
+      await inputContext.close().catch(() => {});
+    }
+
+    if (params.profile.regressionProbes?.length) {
+      const regressionAssertion = await this.replayRegressionProbesForViewport({
+        browser: params.browser,
+        viewport: vp,
+        allowedOrigin,
+        url,
+        profile: params.profile,
+        gameplayMode,
+        startOk,
+        hookDetected,
+        baseControl,
+        experienceProbe: params.profile.experienceProbe,
+        experienceAssertion: experienceAssertionIndex >= 0 ? assertions[experienceAssertionIndex] : undefined,
+        fallbackScreenshot,
+        framesDir: params.framesDir,
         frames,
+        trace,
         consoleErrors,
         waivedConsoleErrors,
         pageErrors,
-        trace,
-        hookDetected,
+        ...(params.signal ? { signal: params.signal } : {}),
+      });
+      assertions.push(regressionAssertion);
+    }
+
+    return {
+      env,
+      ...(quality ? { quality } : {}),
+      assertions,
+      frames,
+      consoleErrors,
+      waivedConsoleErrors,
+      pageErrors,
+      trace,
+      hookDetected,
+    };
+  }
+
+  private async replayRegressionProbesForViewport(params: {
+    browser: Browser;
+    viewport: ViewportPreset;
+    allowedOrigin: string;
+    url: string;
+    profile: PlaytestProfile;
+    gameplayMode: GameplayVerificationMode;
+    startOk: boolean;
+    hookDetected: boolean;
+    baseControl: DrainedTrajectory;
+    experienceProbe?: ExperienceProbe | undefined;
+    experienceAssertion?: AssertionResult | undefined;
+    fallbackScreenshot?: string | undefined;
+    framesDir: string;
+    frames: string[];
+    trace: InputTraceStep[];
+    consoleErrors: string[];
+    waivedConsoleErrors: string[];
+    pageErrors: string[];
+    signal?: AbortSignal;
+  }): Promise<AssertionResult> {
+    const probes = params.profile.regressionProbes ?? [];
+    const vp = params.viewport;
+    const cachedByCanonical = new Map<
+      string,
+      { passed: boolean; message: string; screenshotPath?: string | undefined }
+    >();
+    if (params.experienceProbe && params.experienceAssertion) {
+      cachedByCanonical.set(canonicalJson(params.experienceProbe), {
+        passed: params.experienceAssertion.passed,
+        message:
+          params.experienceAssertion.message ??
+          (params.experienceAssertion.passed
+            ? "Verified via primary experienceProbe"
+            : "Primary experienceProbe failed"),
+        screenshotPath: params.experienceAssertion.screenshotPath ?? params.fallbackScreenshot,
+      });
+    }
+
+    const outcomes: Array<{
+      index: number;
+      action: string;
+      passed: boolean;
+      message: string;
+      screenshotPath?: string | undefined;
+    }> = [];
+
+    for (let i = 0; i < probes.length; i++) {
+      if (params.signal?.aborted) {
+        throw new PlaytestInfraError(
+          "PLAYTEST_INFRA_ERROR",
+          "Playtest cancelled during regression probe replay",
+        );
+      }
+      const probe = probes[i]!;
+      const probeNum = i + 1;
+      const key = canonicalJson(probe);
+      const cached = cachedByCanonical.get(key);
+      if (cached) {
+        outcomes.push({
+          index: probeNum,
+          action: probe.action,
+          passed: cached.passed,
+          message: cached.message,
+          ...(cached.screenshotPath ? { screenshotPath: cached.screenshotPath } : {}),
+        });
+        continue;
+      }
+
+      const result = await this.replaySingleRegressionProbe({
+        browser: params.browser,
+        viewport: vp,
+        allowedOrigin: params.allowedOrigin,
+        url: params.url,
+        profile: params.profile,
+        gameplayMode: params.gameplayMode,
+        startOk: params.startOk,
+        hookDetected: params.hookDetected,
+        baseControl: params.baseControl,
+        probe,
+        probeNum,
+        framesDir: params.framesDir,
+        frames: params.frames,
+        trace: params.trace,
+        consoleErrors: params.consoleErrors,
+        waivedConsoleErrors: params.waivedConsoleErrors,
+        pageErrors: params.pageErrors,
+        ...(params.signal ? { signal: params.signal } : {}),
+      });
+      cachedByCanonical.set(key, result);
+      outcomes.push({
+        index: probeNum,
+        action: probe.action,
+        passed: result.passed,
+        message: result.message,
+        ...(result.screenshotPath ? { screenshotPath: result.screenshotPath } : {}),
+      });
+    }
+
+    const failures = outcomes.filter((o) => !o.passed);
+    const allPassed = failures.length === 0;
+    const passedCount = outcomes.length - failures.length;
+    const chosenScreenshot =
+      (allPassed
+        ? [...outcomes].reverse().find((o) => Boolean(o.screenshotPath))?.screenshotPath
+        : failures.find((o) => Boolean(o.screenshotPath))?.screenshotPath ??
+          [...outcomes].reverse().find((o) => Boolean(o.screenshotPath))?.screenshotPath) ??
+      params.fallbackScreenshot;
+
+    const message = allPassed
+      ? `${outcomes.length}/${outcomes.length} locked regression probes passed`
+      : `${passedCount}/${outcomes.length} locked regression probes passed; failed: ${failures
+          .map((f) => `[#${f.index} "${f.action}"] ${f.message}`)
+          .join(" | ")}`;
+
+    return {
+      id: "regression_probes_replayed",
+      viewportId: vp.id,
+      name: `Replay ${outcomes.length} locked regression probe(s)`,
+      mandatory: true,
+      passed: allPassed,
+      message,
+      ...(chosenScreenshot ? { screenshotPath: chosenScreenshot } : {}),
+    };
+  }
+
+  private async replaySingleRegressionProbe(params: {
+    browser: Browser;
+    viewport: ViewportPreset;
+    allowedOrigin: string;
+    url: string;
+    profile: PlaytestProfile;
+    gameplayMode: GameplayVerificationMode;
+    startOk: boolean;
+    hookDetected: boolean;
+    baseControl: DrainedTrajectory;
+    probe: ExperienceProbe;
+    probeNum: number;
+    framesDir: string;
+    frames: string[];
+    trace: InputTraceStep[];
+    consoleErrors: string[];
+    waivedConsoleErrors: string[];
+    pageErrors: string[];
+    signal?: AbortSignal;
+  }): Promise<{ passed: boolean; message: string; screenshotPath?: string | undefined }> {
+    const vp = params.viewport;
+    if (!params.startOk || !params.hookDetected) {
+      return {
+        passed: false,
+        message: !params.hookDetected
+          ? "window.__PRESSMAKE__ hook is unavailable to replay locked regression probe"
+          : "Game did not enter playing phase before regression probe replay",
       };
+    }
+
+    let probeResult: string | undefined;
+    let probeError: string | undefined;
+    let activeDrained: DrainedTrajectory = { points: [], violations: [] };
+    let delivery: InputDeliveryBoundary | null = null;
+    const beforePath = path.join(params.framesDir, `05-${vp.id}-reg-${params.probeNum}-before.png`);
+    const afterPath = path.join(params.framesDir, `05-${vp.id}-reg-${params.probeNum}-action.png`);
+    let capturedBefore = false;
+    let capturedAfter = false;
+
+    const probeContext = await this.createHardenedContext({
+      browser: params.browser,
+      viewport: vp,
+      allowedOrigin: params.allowedOrigin,
+      consoleErrors: params.consoleErrors,
+    });
+    try {
+      const page = await this.openObservedPage({
+        context: probeContext,
+        viewport: vp,
+        allowedOrigin: params.allowedOrigin,
+        profile: params.profile,
+        consoleErrors: params.consoleErrors,
+        waivedConsoleErrors: params.waivedConsoleErrors,
+        pageErrors: params.pageErrors,
+      });
+      await page.goto(params.url, { waitUntil: "domcontentloaded", timeout: params.profile.bootTimeoutMs });
+      await page
+        .waitForFunction(
+          () => Boolean((window as unknown as { __PRESSMAKE__?: unknown }).__PRESSMAKE__),
+          undefined,
+          { timeout: Math.min(params.profile.bootTimeoutMs, 5000) },
+        )
+        .catch(() => {});
+      await page
+        .waitForFunction(
+          () => {
+            const hook = (window as unknown as { __PRESSMAKE__?: { isReady?: () => boolean } }).__PRESSMAKE__;
+            return !hook || typeof hook.isReady !== "function" || hook.isReady();
+          },
+          undefined,
+          { timeout: params.profile.bootTimeoutMs },
+        )
+        .catch(() => {});
+      await page.waitForTimeout(160);
+      await page.evaluate(inPageInstallRecorder(params.gameplayMode, true));
+
+      await triggerRealStart(probeContext, page, vp, params.trace);
+      await page.waitForTimeout(60);
+
+      const startSnapRes = await readSnapshotSafe(page);
+      if (!startSnapRes.ok) {
+        activeDrained.violations.push(`regression probe start snapshot malformed: ${startSnapRes.error}`);
+      } else {
+        const missing = missingRequiredMetrics(startSnapRes.snapshot, params.gameplayMode);
+        if (missing.length > 0) {
+          activeDrained.violations.push(`regression probe start snapshot missing metrics: ${missing.join(", ")}`);
+        }
+      }
+
+      await page.evaluate(IN_PAGE_ARM_INPUT_DELIVERY_FN);
+      try {
+        decodeStandardPngRgba(await page.screenshot({ path: beforePath }));
+        capturedBefore = true;
+      } catch (err) {
+        if (params.signal?.aborted) throw err;
+      }
+
+      const cdp = await probeContext.newCDPSession(page);
+      try {
+        probeResult = await replayExperience(
+          params.probe,
+          vp,
+          {
+            send: (method, args) => cdp.send(method, args),
+            evaluate: (script) => page.evaluate(script),
+            readSnapshot: async () => {
+              const r = await readSnapshotSafe(page);
+              return r.ok ? r.snapshot : null;
+            },
+            pause: (ms) => page.waitForTimeout(ms),
+          },
+          params.trace,
+        );
+      } catch (err) {
+        if (params.signal?.aborted) throw err;
+        probeError = err instanceof Error ? err.message : String(err);
+      } finally {
+        await cdp.detach().catch(() => {});
+      }
+
+      const drained = await drainRecordedTrajectory(page, params.gameplayMode);
+      activeDrained = {
+        points: drained.points,
+        violations: [...activeDrained.violations, ...drained.violations],
+      };
+      delivery = await page
+        .evaluate<InputDeliveryBoundary | null>(IN_PAGE_READ_INPUT_DELIVERY_FN)
+        .catch(() => null);
+
+      try {
+        decodeStandardPngRgba(await page.screenshot({ path: afterPath }));
+        capturedAfter = true;
+        params.frames.push(afterPath);
+      } catch (err) {
+        if (params.signal?.aborted) throw err;
+      }
+    } catch (err) {
+      if (params.signal?.aborted) throw err;
+      probeError ??= err instanceof Error ? err.message : String(err);
     } finally {
-      await inputContext.close().catch(() => {});
+      await probeContext.close().catch(() => {});
+    }
+
+    let outcome = await assessExperienceResult({
+      probe: params.probe,
+      result: probeResult,
+      error: probeError,
+      control: params.baseControl,
+      active: activeDrained,
+      deliveryTick: delivery?.tick,
+      before: capturedBefore ? beforePath : undefined,
+      after: capturedAfter ? afterPath : undefined,
+    });
+
+    if (!outcome.passed && params.probe.metric && !probeError && probeResult && delivery !== null) {
+      const baseTicks = new Set(params.baseControl.points.map((p) => p.tick));
+      const uncoveredTicks = activeDrained.points
+        .filter(
+          (p) =>
+            p.tick >= delivery.tick &&
+            p.snapshot.metrics[params.probe.metric!.name] === params.probe.metric!.equals,
+        )
+        .map((p) => p.tick)
+        .filter((t) => !baseTicks.has(t));
+      if (uncoveredTicks.length > 0) {
+        const idleControl = await this.collectRegressionIdleControl({
+          browser: params.browser,
+          viewport: vp,
+          allowedOrigin: params.allowedOrigin,
+          url: params.url,
+          profile: params.profile,
+          gameplayMode: params.gameplayMode,
+          probe: params.probe,
+          targetTick: Math.max(...uncoveredTicks) + 4,
+          consoleErrors: params.consoleErrors,
+          waivedConsoleErrors: params.waivedConsoleErrors,
+          pageErrors: params.pageErrors,
+          ...(params.signal ? { signal: params.signal } : {}),
+        });
+        if (idleControl) {
+          outcome = await assessExperienceResult({
+            probe: params.probe,
+            result: probeResult,
+            error: probeError,
+            control: idleControl,
+            active: activeDrained,
+            deliveryTick: delivery.tick,
+            before: capturedBefore ? beforePath : undefined,
+            after: capturedAfter ? afterPath : undefined,
+          });
+        }
+      }
+    }
+
+    return {
+      ...outcome,
+      ...(capturedAfter ? { screenshotPath: afterPath } : capturedBefore ? { screenshotPath: beforePath } : {}),
+    };
+  }
+
+  private async collectRegressionIdleControl(params: {
+    browser: Browser;
+    viewport: ViewportPreset;
+    allowedOrigin: string;
+    url: string;
+    profile: PlaytestProfile;
+    gameplayMode: GameplayVerificationMode;
+    probe: ExperienceProbe;
+    targetTick: number;
+    consoleErrors: string[];
+    waivedConsoleErrors: string[];
+    pageErrors: string[];
+    signal?: AbortSignal;
+  }): Promise<DrainedTrajectory | null> {
+    const context = await this.createHardenedContext({
+      browser: params.browser,
+      viewport: params.viewport,
+      allowedOrigin: params.allowedOrigin,
+      consoleErrors: params.consoleErrors,
+    });
+    try {
+      const page = await this.openObservedPage({
+        context,
+        viewport: params.viewport,
+        allowedOrigin: params.allowedOrigin,
+        profile: params.profile,
+        consoleErrors: params.consoleErrors,
+        waivedConsoleErrors: params.waivedConsoleErrors,
+        pageErrors: params.pageErrors,
+      });
+      await page.goto(params.url, { waitUntil: "domcontentloaded", timeout: params.profile.bootTimeoutMs });
+      await page
+        .waitForFunction(
+          () => {
+            const hook = (window as unknown as { __PRESSMAKE__?: { getSnapshot?: unknown; isReady?: () => boolean } }).__PRESSMAKE__;
+            return typeof hook?.getSnapshot === "function" && (hook.isReady?.() ?? true);
+          },
+          undefined,
+          { timeout: params.profile.bootTimeoutMs },
+        )
+        .catch(() => {});
+      await page.waitForTimeout(160);
+      await page.evaluate(inPageInstallRecorder(params.gameplayMode, true));
+      await triggerRealStart(context, page, params.viewport, []);
+      await page.waitForTimeout(60);
+      await waitForRecordedTick(
+        page,
+        params.targetTick,
+        Math.max(4000, replayControlDuration(params.probe, params.viewport) + 2000),
+      );
+      return await drainRecordedTrajectory(page, params.gameplayMode);
+    } catch (err) {
+      if (params.signal?.aborted) throw err;
+      return null;
+    } finally {
+      await context.close().catch(() => {});
     }
   }
 }

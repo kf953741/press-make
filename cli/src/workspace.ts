@@ -440,6 +440,9 @@ export async function runCliCommand(
             ...evidence.assertions
               .filter((a) => !a.passed)
               .map((a) => `  FAIL [${a.viewportId}:${a.id}] ${a.message ?? a.name}`),
+            ...(!ok && qa?.rejectionReasons.length
+              ? qa.rejectionReasons.map((r) => `  FAIL [quality] ${r}`)
+              : []),
             ...(!qualityOk
               ? [`  FAIL [quality-gate] required=${minimumTier}, actual=${qa?.tier ?? "missing"}`]
               : []),

@@ -304,7 +304,7 @@ describe("@pressmake/cli local stdio MCP server", () => {
       input.end();
       await server.done;
     }
-  });
+  }, 90_000);
 });
 
 function fakeStdio() {

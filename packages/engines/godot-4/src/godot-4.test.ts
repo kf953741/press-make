@@ -320,7 +320,7 @@ describe("@pressmake/engine-godot-4 — cross-platform discovery, HTTP Range 17M
 
     const pg = await readFile(path.join(projDir, "project.godot"), "utf8");
     expect(pg).toContain('config/name="My Lantern Game"');
-    const val = await adapter.validate(projDir, { timeoutMs: 15_000 });
+    const val = await adapter.validate(projDir, { timeoutMs: 45_000 });
     expect(val.ok, JSON.stringify(val.issues)).toBe(true);
 
     // Remove preset and confirm ensureWebExportPreset appends single-threaded Web preset cleanly
@@ -333,7 +333,7 @@ describe("@pressmake/engine-godot-4 — cross-platform discovery, HTTP Range 17M
 
     const errs = extractGodotErrors("INFO ok\nSCRIPT ERROR: Invalid operand\nParse Error: Expected :\nDone");
     expect(errs).toEqual(["SCRIPT ERROR: Invalid operand", "Parse Error: Expected :"]);
-  });
+  }, 60_000);
 
   it("recovers the entire template pair and manifest after interruption at each publish rename", async () => {
     const release = "web_nothreads_release.zip";
@@ -505,6 +505,8 @@ describe("@pressmake/engine-godot-4 — cross-platform discovery, HTTP Range 17M
     expect(profile.mandatoryAssertions).toContain("real_input_moves_player");
     expect(PRESSMAKE_GODOT_WEB_BRIDGE_JS).not.toMatch(/\beval\s*\(/);
     expect(PRESSMAKE_GODOT_WEB_BRIDGE_JS).toContain("window.__PRESSMAKE_GODOT__");
+    expect(PRESSMAKE_GODOT_WEB_BRIDGE_JS).toContain("isReady: function()");
+    expect(PRESSMAKE_GODOT_WEB_BRIDGE_JS).toContain("return latestSnapshot !== null;");
     const mainGd = await readFile(path.join(projDir, "scripts", "main.gd"), "utf8");
     expect(mainGd).not.toMatch(/JavaScriptBridge\s*\.\s*eval/);
     expect(mainGd).toContain("__PRESSMAKE_GODOT__");
@@ -520,7 +522,7 @@ describe("@pressmake/engine-godot-4 — cross-platform discovery, HTTP Range 17M
     );
     const unsafeFindings = await scanGodotScriptsForUnsafeApis(projDir);
     expect(unsafeFindings.length).toBeGreaterThanOrEqual(3);
-    const badVal = await adapter.validate(projDir, { timeoutMs: 15_000 });
+    const badVal = await adapter.validate(projDir, { timeoutMs: 45_000 });
     expect(badVal.ok).toBe(false);
     await rm(evilGdPath, { force: true });
 

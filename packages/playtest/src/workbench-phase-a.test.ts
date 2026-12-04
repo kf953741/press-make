@@ -1,7 +1,7 @@
 import { readFile } from "node:fs/promises";
 import { chromium, type Browser, type Page } from "playwright-core";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
-import type { TuningParamSpec } from "@pressmake/protocol";
+import { CANONICAL_TEMPLATE_CATALOG, type TuningParamSpec } from "@pressmake/protocol";
 import { resolveChromiumBinary } from "./browser.js";
 
 const PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+j7ioAAAAASUVORK5CYII=";
@@ -684,19 +684,22 @@ describe("Phase B — Quiet Workbench and creator flow", () => {
     await page.locator("#btn-welcome-start").click();
     const modal = page.locator("#new-project-modal");
     const cards = modal.locator("[data-skeleton-id]");
-    await expect.poll(() => cards.count()).toBe(13);
-    expect(await modal.locator('[data-template-engine="all"]').textContent()).toBe("全部 (13)");
+    const totalTemplates = CANONICAL_TEMPLATE_CATALOG.length;
+    const phaserCount = CANONICAL_TEMPLATE_CATALOG.filter((t) => t.engineId === "phaser-2d").length;
+    const threeCount = CANONICAL_TEMPLATE_CATALOG.filter((t) => t.engineId === "three-3d").length;
+    await expect.poll(() => cards.count()).toBe(totalTemplates);
+    expect(await modal.locator('[data-template-engine="all"]').textContent()).toBe(`全部 (${totalTemplates})`);
     expect(await modal.locator('[data-template-engine="all"]').getAttribute("aria-pressed")).toBe("true");
-    expect(await cards.locator("text=Phaser 2D").count()).toBe(5);
-    expect(await cards.locator("text=Three.js 3D").count()).toBe(5);
+    expect(await cards.locator("text=Phaser 2D").count()).toBe(phaserCount);
+    expect(await cards.locator("text=Three.js 3D").count()).toBe(threeCount);
     expect(await modal.locator('[data-skeleton-id="lantern-hopper"]').textContent()).toContain("本机 Godot 4.3+");
     expect(await modal.locator('[data-skeleton-id="forward-plus-3d"]').textContent()).toContain("本机 Godot 4.7+");
     expect(await modal.locator('[data-starter-mode="blank"]').textContent()).not.toContain("推荐");
 
     await modal.locator('[data-template-engine="three-3d"]').click();
-    expect(await cards.count()).toBe(5);
+    expect(await cards.count()).toBe(threeCount);
     await modal.locator('[data-template-engine="all"]').click();
-    expect(await cards.count()).toBe(13);
+    expect(await cards.count()).toBe(totalTemplates);
     await modal.locator('[data-skeleton-id="lantern-hopper"]').click();
     expect(await modal.locator("#inp-new-proj-name").inputValue()).toBe("Lantern Hopper");
   });
@@ -1048,5 +1051,71 @@ describe("Phase B — Quiet Workbench and creator flow", () => {
       (window as FixtureWindow).qa.savedAiSettings.map((s) => (s.codex as { serviceTier?: string })?.serviceTier),
     );
     expect(savedTiers).toEqual(["priority", "ultrafast"]);
+  });
+
+  it("keeps all composer footer controls inside .chat-pane without overlapping #quick-tune-strip across viewports", async () => {
+    await openWorkbench({ aiReady: true, readyCli: "codex", tuning });
+    const controls = [
+      "#btn-composer-ai",
+      "#btn-composer-skills",
+      "#btn-composer-enhance",
+      "#btn-composer-auto-enhance",
+      "#btn-composer-attach",
+      "#btn-composer-effort",
+      "#btn-mode-execute",
+      "#btn-mode-plan",
+      "#btn-composer-send",
+    ];
+    for (const [width, height] of [[1440, 900], [1280, 720], [1024, 768], [960, 740]] as const) {
+      await page.setViewportSize({ width, height });
+      await page.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+      const chatPaneBox = await page.locator(".chat-pane").boundingBox();
+      const composerBox = await page.locator("#composer-box").boundingBox();
+      const quickTuneBox = await page.locator("#quick-tune-strip").boundingBox();
+      expect(chatPaneBox).not.toBeNull();
+      expect(composerBox).not.toBeNull();
+      expect(quickTuneBox).not.toBeNull();
+      expect(composerBox!.x + composerBox!.width).toBeLessThanOrEqual(chatPaneBox!.x + chatPaneBox!.width);
+
+      for (const selector of controls) {
+        const box = await page.locator(selector).boundingBox();
+        expect(box, `${selector} at ${width}x${height}`).not.toBeNull();
+        expect(box!.x, `${selector} left edge at ${width}x${height}`).toBeGreaterThanOrEqual(composerBox!.x);
+        expect(box!.x + box!.width, `${selector} right edge in composer at ${width}x${height}`).toBeLessThanOrEqual(
+          composerBox!.x + composerBox!.width + 0.5,
+        );
+        expect(box!.x + box!.width, `${selector} right edge in chat pane at ${width}x${height}`).toBeLessThanOrEqual(
+          chatPaneBox!.x + chatPaneBox!.width + 0.5,
+        );
+        const overlapsQuickTune =
+          box!.x < quickTuneBox!.x + quickTuneBox!.width &&
+          box!.x + box!.width > quickTuneBox!.x &&
+          box!.y < quickTuneBox!.y + quickTuneBox!.height &&
+          box!.y + box!.height > quickTuneBox!.y;
+        expect(overlapsQuickTune, `${selector} overlap with #quick-tune-strip at ${width}x${height}`).toBe(false);
+      }
+
+      const sendHit = await page.evaluate(() => {
+        const checkIds = ["btn-composer-skills", "btn-composer-effort", "btn-mode-plan", "btn-composer-send"];
+        return checkIds.every((id) => {
+          const el = document.getElementById(id);
+          if (!el) return false;
+          const rect = el.getBoundingClientRect();
+          const hit = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
+          return Boolean(hit && (hit === el || el.contains(hit)));
+        });
+      });
+      expect(sendHit, `hit-test at ${width}x${height}`).toBe(true);
+    }
+
+    // Verify direct clicking on #btn-mode-plan / #btn-composer-send and unclipped upward popover at tightest width
+    await page.locator("#btn-mode-plan").click();
+    expect(await page.locator("#btn-mode-plan").getAttribute("class")).toContain("active");
+    await page.locator("#btn-mode-execute").click();
+    await page.locator("#btn-composer-ai").click();
+    const popoverBox = await page.locator("#model-switcher-popover").boundingBox();
+    expect(popoverBox).not.toBeNull();
+    expect(popoverBox!.y).toBeGreaterThanOrEqual(0);
+    expect(popoverBox!.height).toBeGreaterThan(80);
   });
 });

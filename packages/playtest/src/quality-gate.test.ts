@@ -1074,4 +1074,170 @@ describe("Visual Craft Pipeline Gate & Authoritative VisualAssessment in finaliz
     expect(gateBlocked.tier).toBe("graybox_rejected");
     expect(gateBlocked.checks.find(c => c.id === "visual_scene_craft_audit")?.passed).toBe(false);
   });
+
+  it("calibrates perceptual RGB/dynamic-range contrast and localized motion while still rejecting grayboxes, frozen frames, and faint noise", () => {
+    // 1. Positive: bright sunlit chromatic daylight (turquoise water + azure sky + golden sandbar + coral boat; lumaStdDev ~0.05 but rich RGB spread & >=20 color bins)
+    const makeDaylightChromaticPng = (shift: number) => encodeSyntheticPng(96, 54, (x, y) => {
+      if (y < 20) {
+        const t = y / 20;
+        const sun = Math.hypot(x - 76, y - 8);
+        if (sun < 6) return [255, 224, 130];
+        return [Math.round(92 + t * 90), Math.round(162 + t * 48), Math.round(244 - t * 34)];
+      }
+      if (y >= 20 && y < 27 && x > 54) {
+        const t = (x - 54) / 42;
+        return [Math.round(212 + t * 30), Math.round(174 + t * 22), Math.round(112 + t * 28)];
+      }
+      const wave = Math.sin((x + shift) * 0.28 + y * 0.22) * 32;
+      const isBoat = Math.abs(x - (44 + shift)) < 6 && y >= 28 && y <= 40;
+      if (isBoat) return y < 34 ? [246, 236, 214] : [245, 118, 56];
+      const depth = (y - 20) / 34;
+      return [
+        Math.max(0, Math.min(255, Math.round(44 + depth * 32 + wave * 0.6))),
+        Math.max(0, Math.min(255, Math.round(176 - depth * 28 + wave))),
+        Math.max(0, Math.min(255, Math.round(196 - depth * 18 - wave * 0.5))),
+      ];
+    });
+    const daylightMetrics = analyzePngVisualMetrics(makeDaylightChromaticPng(0));
+    expect(daylightMetrics.distinctColorBins).toBeGreaterThanOrEqual(20);
+    expect(daylightMetrics.rgbStdDev).toBeGreaterThanOrEqual(0.075);
+    const daylightGate = evaluateDeliverableQuality({
+      artifactDigestHex: DIGEST, suiteVersion: "2.0.0", archetypeId: "custom-2d-runtime",
+      frames: { ...pair, playingPng: makeDaylightChromaticPng(0), actionPng: makeDaylightChromaticPng(8) },
+      runtime: { rendererBackend: "canvas2d", degraded: false, audioMuted: false, audioUnlocked: true, audioContextState: "running", audioCueCount: 2, audioPeakDelta: 0.2 },
+    });
+    expect(daylightGate.checks.find(c => c.id === "visual_non_graybox_variance")?.passed).toBe(true);
+    expect(daylightGate.tier).toBe("deliverable");
+
+    // 2. Positive: dark neon arena with smooth beacon glows and crisp moving focal actors (localized motion on steady dark backdrop)
+    const makeNeonArenaPng = (shift: number) => encodeSyntheticPng(96, 54, (x, y) => {
+      const heroDist = Math.hypot(x - (48 + shift), y - 28);
+      if (heroDist < 3.5) return [56, 242, 255];
+      if (heroDist < 9) {
+        const f = 1 - (heroDist - 3.5) / 5.5;
+        return [Math.round(18 + f * 60), Math.round(32 + f * 180), Math.round(64 + f * 180)];
+      }
+      const enemyDist = Math.hypot(x - (24 + shift), y - 20);
+      if (enemyDist < 3) return [251, 113, 133];
+      if (enemyDist < 8) {
+        const f = 1 - (enemyDist - 3) / 5;
+        return [Math.round(24 + f * 195), Math.round(20 + f * 75), Math.round(48 + f * 82)];
+      }
+      const gemDist = Math.hypot(x - 72, y - 34);
+      if (gemDist < 2.5) return [255, 212, 59];
+      if (gemDist < 7) {
+        const f = 1 - (gemDist - 2.5) / 4.5;
+        return [Math.round(28 + f * 200), Math.round(28 + f * 165), Math.round(42 + f * 35)];
+      }
+      const grid = (x % 12 === 0 || y % 12 === 0);
+      if (grid) return [42, 68, 128];
+      return [14 + Math.floor(x / 16) * 4, 18 + Math.floor(y / 12) * 5, 36 + Math.floor((x + y) / 14) * 6];
+    });
+    const neonGate = evaluateDeliverableQuality({
+      artifactDigestHex: DIGEST, suiteVersion: "2.0.0", archetypeId: "custom-2d-runtime",
+      frames: { ...pair, playingPng: makeNeonArenaPng(0), actionPng: makeNeonArenaPng(7) },
+      runtime: { rendererBackend: "canvas2d", degraded: false, audioMuted: false, audioUnlocked: true, audioContextState: "running", audioCueCount: 2, audioPeakDelta: 0.2 },
+    });
+    expect(neonGate.checks.find(c => c.id === "visual_non_graybox_variance")?.passed).toBe(true);
+
+    // 3. Negative: frozen neon frame still rejected as graybox_rejected
+    const frozenNeon = evaluateDeliverableQuality({
+      artifactDigestHex: DIGEST, suiteVersion: "2.0.0", archetypeId: "custom-2d-runtime",
+      frames: { ...pair, playingPng: makeNeonArenaPng(0), actionPng: makeNeonArenaPng(0) },
+      runtime: { rendererBackend: "canvas2d", degraded: false, audioMuted: false, audioUnlocked: true, audioContextState: "running", audioCueCount: 2, audioPeakDelta: 0.2 },
+    });
+    expect(frozenNeon.tier).toBe("graybox_rejected");
+
+    // 4. Negative: faint full-frame +2 RGB compression noise (changedPixelRatio === 0) still rejected
+    const noisyA = makeNeonArenaPng(0);
+    const noisyB = encodeSyntheticPng(96, 54, (x, y) => {
+      const hero = Math.abs(x - 48) <= 4 && Math.abs(y - 28) <= 4;
+      if (hero) return [58, 240, 253];
+      const enemy = Math.abs(x - 24) <= 3 && Math.abs(y - 20) <= 3;
+      if (enemy) return [249, 115, 131];
+      const gem = Math.abs(x - 72) <= 2 && Math.abs(y - 34) <= 2;
+      if (gem) return [253, 210, 61];
+      const grid = (x % 12 === 0 || y % 12 === 0);
+      if (grid) return [44, 70, 126];
+      const grad = Math.floor((x + y) / 6);
+      return [16 + (grad % 10), 20 + (grad % 12), 38 + (grad % 18)];
+    });
+    const faintNoiseGate = evaluateDeliverableQuality({
+      artifactDigestHex: DIGEST, suiteVersion: "2.0.0", archetypeId: "custom-2d-runtime",
+      frames: { ...pair, playingPng: noisyA, actionPng: noisyB },
+      runtime: { rendererBackend: "canvas2d", degraded: false, audioMuted: false, audioUnlocked: true, audioContextState: "running", audioCueCount: 2, audioPeakDelta: 0.2 },
+    });
+    expect(faintNoiseGate.tier).toBe("graybox_rejected");
+
+    // 5. Negative: low-contrast monochrome gray gradient still rejected even with motion
+    const makeMuddyGrayPng = (shift: number) => encodeSyntheticPng(96, 54, (x, y) => {
+      const v = Math.round(92 + (((x + shift) * 0.35 + y * 0.2) % 36));
+      return [v, v, v];
+    });
+    const muddyGrayGate = evaluateDeliverableQuality({
+      artifactDigestHex: DIGEST, suiteVersion: "2.0.0", archetypeId: "custom-2d-runtime",
+      frames: { ...pair, playingPng: makeMuddyGrayPng(0), actionPng: makeMuddyGrayPng(20) },
+      runtime: { rendererBackend: "canvas2d", degraded: false, audioMuted: false, audioUnlocked: true, audioContextState: "running", audioCueCount: 2, audioPeakDelta: 0.2 },
+    });
+    expect(muddyGrayGate.tier).toBe("graybox_rejected");
+  });
+
+  it("accounts for non-atomic playing screenshot tick drift and waits past slow-rAF frames under CPU load", async () => {
+    let tick = 10;
+    let waitCalls = 0;
+    const snapshot = (): GameSnapshot => ({
+      schemaVersion: 1,
+      phase: "playing",
+      tick,
+      seed: 0,
+      sceneId: "cove-routes",
+      recentEvents: [],
+      objects: [],
+      metrics: {
+        audioMuted: false,
+        audioUnlocked: true,
+        audioContextState: "running",
+        audioCueCount: tick > 16 ? 2 : 0,
+        audioOutputPeak: tick > 16 ? 0.2 : 0,
+      },
+    });
+    const run = await collectViewportQuality({
+      viewport: "desktop",
+      profile: {
+        ...BLANK_PROFILE,
+        engineId: "phaser-2d",
+        skeletonId: "sunlit-cove",
+        archetypeId: "sailing-action",
+        defaultSceneId: "cove-routes",
+        viewports: BLANK_PROFILE.viewports.slice(0, 1),
+      },
+      seed: 0,
+      evaluate: async (script) => {
+        if (script.includes("setTimeout(resolve, 16)")) {
+          waitCalls += 1;
+          // Simulate CPU-throttled rAF advancing only 1 tick every 2 polls
+          if (waitCalls % 2 === 0) tick += 1;
+          return undefined;
+        }
+        if (script.includes("getSnapshot")) return snapshot();
+        if (script.includes("__pmStopQualityWindow")) return [];
+        return null;
+      },
+      capture: async (label) => {
+        if (label === "playing") {
+          // Non-atomic screenshot takes long enough for live rAF to drift 6 ticks
+          tick += 6;
+          return makeRichScenePng(0);
+        }
+        // Only show visible scene change once enough post-capture ticks have accumulated
+        return makeRichScenePng(tick < 28 ? 0 : 12);
+      },
+      withGameplayInput: async (observe) => { await observe(); },
+    });
+    // playingTick must anchor to post-capture tick (16), never stale pre-capture tick (10)
+    expect(run.frames.playingTick).toBe(16);
+    expect(run.frames.actionTick).toBeGreaterThanOrEqual(28);
+    expect(waitCalls).toBeGreaterThan(18);
+    expect(computePngMotionDelta(run.frames.playingPng!, run.frames.actionPng!)).toBeGreaterThan(0.012);
+  });
 });

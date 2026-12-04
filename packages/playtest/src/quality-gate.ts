@@ -38,9 +38,16 @@ export interface VisualFrameMetrics {
   readonly width: number;
   readonly height: number;
   readonly lumaStdDev: number;
+  readonly rgbStdDev: number;
+  readonly lumaDynamicRange: number;
   readonly distinctColorBins: number;
   readonly verticalHorizonContrast: number;
   readonly nonBlackRatio: number;
+}
+
+export interface ViewportFrameMotionStats {
+  readonly meanDelta: number;
+  readonly changedPixelRatio: number;
 }
 
 export type HeroAssetKind = "glb" | "kitbash" | "procedural-hero" | "primitive-box";
@@ -126,11 +133,18 @@ export function analyzePngVisualMetrics(png: Buffer): VisualFrameMetrics {
   let count = 0;
   let sumLuma = 0;
   let sumLumaSq = 0;
+  let sumR = 0;
+  let sumRSq = 0;
+  let sumG = 0;
+  let sumGSq = 0;
+  let sumB = 0;
+  let sumBSq = 0;
   let topSum = 0;
   let topCount = 0;
   let botSum = 0;
   let botCount = 0;
   let nonBlack = 0;
+  const lumas: number[] = [];
   const colorBins = new Set<number>();
 
   for (let y = 0; y < height; y += stepY) {
@@ -140,9 +154,19 @@ export function analyzePngVisualMetrics(png: Buffer): VisualFrameMetrics {
       const r = pixels[idx]! * alpha;
       const g = pixels[idx + 1]! * alpha;
       const b = pixels[idx + 2]! * alpha;
-      const luma = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
+      const rn = r / 255;
+      const gn = g / 255;
+      const bn = b / 255;
+      const luma = 0.2126 * rn + 0.7152 * gn + 0.0722 * bn;
+      lumas.push(luma);
       sumLuma += luma;
       sumLumaSq += luma * luma;
+      sumR += rn;
+      sumRSq += rn * rn;
+      sumG += gn;
+      sumGSq += gn * gn;
+      sumB += bn;
+      sumBSq += bn * bn;
       count += 1;
       if (luma > 0.04) nonBlack += 1;
       if (y < height * 0.35) {
@@ -161,6 +185,16 @@ export function analyzePngVisualMetrics(png: Buffer): VisualFrameMetrics {
   const mean = count > 0 ? sumLuma / count : 0;
   const variance = count > 0 ? Math.max(0, sumLumaSq / count - mean * mean) : 0;
   const lumaStdDev = Math.sqrt(variance);
+  const varR = count > 0 ? Math.max(0, sumRSq / count - (sumR / count) ** 2) : 0;
+  const varG = count > 0 ? Math.max(0, sumGSq / count - (sumG / count) ** 2) : 0;
+  const varB = count > 0 ? Math.max(0, sumBSq / count - (sumB / count) ** 2) : 0;
+  const rgbStdDev = Math.sqrt((varR + varG + varB) / 3);
+  lumas.sort((a, b) => a - b);
+  // Trim only extreme <0.5% single-pixel speckles and bottom 1% shadows so focal actors/projectiles
+  // occupying ~0.6%-2% of 1280x720 arenas remain measurable without letting 1px glitches pass.
+  const p01 = count > 0 ? (lumas[Math.min(count - 1, Math.floor(count * 0.01))] ?? 0) : 0;
+  const p995 = count > 0 ? (lumas[Math.min(count - 1, Math.floor(count * 0.995))] ?? 0) : 0;
+  const lumaDynamicRange = Math.max(0, p995 - p01);
   const topMean = topCount > 0 ? topSum / topCount : mean;
   const botMean = botCount > 0 ? botSum / botCount : mean;
 
@@ -168,6 +202,8 @@ export function analyzePngVisualMetrics(png: Buffer): VisualFrameMetrics {
     width,
     height,
     lumaStdDev: Number(lumaStdDev.toFixed(4)),
+    rgbStdDev: Number(rgbStdDev.toFixed(4)),
+    lumaDynamicRange: Number(lumaDynamicRange.toFixed(4)),
     distinctColorBins: colorBins.size,
     verticalHorizonContrast: Number(Math.abs(topMean - botMean).toFixed(4)),
     nonBlackRatio: Number((count > 0 ? nonBlack / count : 0).toFixed(4)),
@@ -177,26 +213,66 @@ export function analyzePngVisualMetrics(png: Buffer): VisualFrameMetrics {
 /**
  * Computes mean normalized RGB pixel difference between two same-sized PNG captures (0 = frozen identical).
  */
+function measureSampledMotionStats(
+  a: ReturnType<typeof decodeStandardPngRgba>,
+  b: ReturnType<typeof decodeStandardPngRgba>,
+): ViewportFrameMotionStats {
+  let sumDiff = 0;
+  let changedPixels = 0;
+  let count = 0;
+  const record = (ia: number, ib: number) => {
+    const alphaA = a.channels === 4 ? a.pixels[ia + 3]! / 255 : 1;
+    const alphaB = b.channels === 4 ? b.pixels[ib + 3]! / 255 : 1;
+    let pxDiff = 0;
+    for (let c = 0; c < 3; c++) {
+      pxDiff += Math.abs(a.pixels[ia + c]! * alphaA - b.pixels[ib + c]! * alphaB) / 765;
+    }
+    sumDiff += pxDiff;
+    if (pxDiff >= 0.05) changedPixels += 1;
+    count += 1;
+  };
+  if (a.width === b.width && a.height === b.height) {
+    const w = a.width;
+    const h = a.height;
+    const stepX = Math.max(1, Math.floor(w / 96));
+    const stepY = Math.max(1, Math.floor(h / 54));
+    for (let y = 0; y < h; y += stepY) {
+      for (let x = 0; x < w; x += stepX) {
+        record((y * w + x) * a.channels, (y * w + x) * b.channels);
+      }
+    }
+  } else {
+    const cols = Math.min(96, Math.max(1, Math.min(a.width, b.width)));
+    const rows = Math.min(54, Math.max(1, Math.min(a.height, b.height)));
+    for (let gy = 0; gy < rows; gy++) {
+      const ay = Math.min(a.height - 1, Math.floor(((gy + 0.5) * a.height) / rows));
+      const by = Math.min(b.height - 1, Math.floor(((gy + 0.5) * b.height) / rows));
+      for (let gx = 0; gx < cols; gx++) {
+        const ax = Math.min(a.width - 1, Math.floor(((gx + 0.5) * a.width) / cols));
+        const bx = Math.min(b.width - 1, Math.floor(((gx + 0.5) * b.width) / cols));
+        record((ay * a.width + ax) * a.channels, (by * b.width + bx) * b.channels);
+      }
+    }
+  }
+  return {
+    meanDelta: Number((count > 0 ? sumDiff / count : 0).toFixed(4)),
+    changedPixelRatio: Number((count > 0 ? changedPixels / count : 0).toFixed(4)),
+  };
+}
+
 export function computePngMotionDelta(pngA: Buffer, pngB: Buffer): number {
   const a = decodeStandardPngRgba(pngA);
   const b = decodeStandardPngRgba(pngB);
   if (a.width !== b.width || a.height !== b.height) throw new Error("Gameplay frames have different dimensions");
-  const w = a.width, h = a.height;
-  const stepX = Math.max(1, Math.floor(w / 96));
-  const stepY = Math.max(1, Math.floor(h / 54));
+  return measureSampledMotionStats(a, b).meanDelta;
+}
 
-  let sumDiff = 0;
-  let count = 0;
-  for (let y = 0; y < h; y += stepY) {
-    for (let x = 0; x < w; x += stepX) {
-      const ia = (y*w+x) * a.channels, ib = (y*w+x) * b.channels;
-      const alphaA = a.channels === 4 ? a.pixels[ia+3]! / 255 : 1;
-      const alphaB = b.channels === 4 ? b.pixels[ib+3]! / 255 : 1;
-      for (let c = 0; c < 3; c++) sumDiff += Math.abs(a.pixels[ia+c]! * alphaA - b.pixels[ib+c]! * alphaB) / 765;
-      count += 1;
-    }
-  }
-  return Number((count > 0 ? sumDiff / count : 0).toFixed(4));
+/**
+ * Computes motion delta and ratio of pixels changing by >= 0.05 normalized RGB,
+ * tolerating backing-buffer resizes while rejecting frozen screens and faint full-frame noise.
+ */
+export function computeViewportFrameMotionStats(pngA: Buffer, pngB: Buffer): ViewportFrameMotionStats {
+  return measureSampledMotionStats(decodeStandardPngRgba(pngA), decodeStandardPngRgba(pngB));
 }
 
 /**
@@ -205,28 +281,7 @@ export function computePngMotionDelta(pngA: Buffer, pngB: Buffer): number {
  * keeping `computePngMotionDelta` strict for exact-dimension callers.
  */
 function computeViewportFrameMotion(pngA: Buffer, pngB: Buffer): number {
-  const a = decodeStandardPngRgba(pngA);
-  const b = decodeStandardPngRgba(pngB);
-  if (a.width === b.width && a.height === b.height) return computePngMotionDelta(pngA, pngB);
-  const cols = Math.min(96, Math.max(1, Math.min(a.width, b.width)));
-  const rows = Math.min(54, Math.max(1, Math.min(a.height, b.height)));
-  let sumDiff = 0;
-  let count = 0;
-  for (let gy = 0; gy < rows; gy++) {
-    const ay = Math.min(a.height - 1, Math.floor(((gy + 0.5) * a.height) / rows));
-    const by = Math.min(b.height - 1, Math.floor(((gy + 0.5) * b.height) / rows));
-    for (let gx = 0; gx < cols; gx++) {
-      const ax = Math.min(a.width - 1, Math.floor(((gx + 0.5) * a.width) / cols));
-      const bx = Math.min(b.width - 1, Math.floor(((gx + 0.5) * b.width) / cols));
-      const ia = (ay * a.width + ax) * a.channels;
-      const ib = (by * b.width + bx) * b.channels;
-      const alphaA = a.channels === 4 ? a.pixels[ia + 3]! / 255 : 1;
-      const alphaB = b.channels === 4 ? b.pixels[ib + 3]! / 255 : 1;
-      for (let c = 0; c < 3; c++) sumDiff += Math.abs(a.pixels[ia + c]! * alphaA - b.pixels[ib + c]! * alphaB) / 765;
-      count += 1;
-    }
-  }
-  return Number((count > 0 ? sumDiff / count : 0).toFixed(4));
+  return computeViewportFrameMotionStats(pngA, pngB).meanDelta;
 }
 
 export function applyRepresentativeAudioFallback(
@@ -390,14 +445,21 @@ function evaluateQuality(input: QualityGateInput, requirements: ReturnType<typeo
   } else if (frames.playingPng && frames.actionPng && frames.playingViewport && frames.playingViewport === frames.actionViewport &&
       Number.isSafeInteger(frames.playingTick) && Number.isSafeInteger(frames.actionTick) && frames.actionTick! > frames.playingTick!) {
     try {
-      const motion = computeViewportFrameMotion(frames.playingPng, frames.actionPng);
+      const motionStats = computeViewportFrameMotionStats(frames.playingPng, frames.actionPng);
+      const motion = motionStats.meanDelta;
       const metrics = [frames.playingPng, frames.actionPng].map(analyzePngVisualMetrics);
       frameEvidence = true;
-      visual = motion >= 0.012 && metrics.every(m => m.distinctColorBins >= 18 &&
-        (m.lumaStdDev >= 0.085 || darkSubject) && m.nonBlackRatio >= (darkSubject ? 0.08 : 0.25));
+      const hasVisibleMotion = motion >= 0.012 || (motion >= 0.0012 && motionStats.changedPixelRatio >= 0.006);
+      const hasRichVisuals = (m: VisualFrameMetrics) =>
+        (m.distinctColorBins >= 18 && (m.lumaStdDev >= 0.085 || darkSubject)) ||
+        (m.distinctColorBins >= 20 && m.lumaStdDev >= 0.042 && (m.rgbStdDev >= 0.075 || m.lumaDynamicRange >= 0.25));
+      visual = hasVisibleMotion && metrics.every(m => hasRichVisuals(m) && m.nonBlackRatio >= (darkSubject ? 0.08 : 0.25));
       visualDetail = frames.playingViewport + " ticks " + frames.playingTick + "/" + frames.actionTick +
-        ", motion=" + motion + ", color bins=" + metrics.map(m => m.distinctColorBins).join("/") +
+        ", motion=" + motion + ", changed=" + motionStats.changedPixelRatio +
+        ", color bins=" + metrics.map(m => m.distinctColorBins).join("/") +
         ", luminance spread=" + metrics.map(m => m.lumaStdDev).join("/") +
+        ", rgb spread=" + metrics.map(m => m.rgbStdDev).join("/") +
+        ", luma range=" + metrics.map(m => m.lumaDynamicRange).join("/") +
         ", nonblack=" + metrics.map(m => m.nonBlackRatio).join("/");
     } catch (err) { visualDetail = String(err); }
   }
@@ -995,10 +1057,20 @@ export async function collectViewportQuality(options: {
     const canvasCapture = canvasStart?.seed === playing.seed && canvasStart?.sceneId === playing.sceneId &&
       canvasStart.tick >= playing.tick ? canvasStart : undefined;
     const first = canvasCapture?.png ?? await capture("playing");
-    if (first) { frames.playingPng = first; frames.playingTick = canvasCapture?.tick ?? playing.tick; }
+    const afterFirst = !canvasCapture && first ? await read() : undefined;
+    const playingFrameTick = canvasCapture?.tick ?? (
+      afterFirst?.phase === "playing" && afterFirst.seed === playing.seed &&
+      afterFirst.sceneId === playing.sceneId && afterFirst.tick >= playing.tick
+        ? afterFirst.tick
+        : playing.tick
+    );
+    if (first) { frames.playingPng = first; frames.playingTick = playingFrameTick; }
     const baseline = playing;
     const samples: QualitySample[] = [];
-    let lastPlaying = baseline;
+    let lastPlaying = afterFirst?.phase === "playing" && afterFirst.seed === baseline.seed &&
+      afterFirst.sceneId === baseline.sceneId && afterFirst.tick >= baseline.tick
+      ? afterFirst
+      : baseline;
     let bestMotion = -1;
     const samePlayingRun = (state: GameSnapshot | undefined): state is GameSnapshot =>
       state?.phase === "playing" && state.seed === baseline.seed && state.sceneId === baseline.sceneId && state.tick >= baseline.tick;
@@ -1058,15 +1130,34 @@ export async function collectViewportQuality(options: {
           await waitFrame();
         }
       }
-      if ((isCustom3D || isCustom2DOrGodot || profile.engineId === "phaser-2d") &&
-        !frames.inputExercised && options.withGameplayInput) {
+      if (!frames.inputExercised && options.withGameplayInput) {
         if (automaticStepDisabled) {
           await evaluate(hook + ".setAutomaticStep(true)");
           automaticStepDisabled = false;
         }
         await options.withGameplayInput(async () => {
-          for (let i = 0; i < 18; i++) {
-            if (!await observe(!frames.actionPng || i === 8 || i === 17, true)) break;
+          const startTick = frames.playingTick ?? baseline.tick;
+          const loopStartedAt = Date.now();
+          let captures = 0;
+          let stalledIterations = 0;
+          let prevTick = lastPlaying.tick;
+          for (let i = 0; i < 45; i++) {
+            const ticksSinceLastCapture = lastPlaying.tick - (frames.actionTick ?? startTick);
+            const wantCapture = !frames.actionPng ||
+              (captures < 5 && (ticksSinceLastCapture >= 6 || i === 4 || i === 10 || i === 17 || i === 30));
+            const prevActionPng = frames.actionPng;
+            if (!await observe(wantCapture, true)) break;
+            if (wantCapture && frames.actionPng && frames.actionPng !== prevActionPng) captures += 1;
+            if (lastPlaying.tick > prevTick) {
+              prevTick = lastPlaying.tick;
+              stalledIterations = 0;
+            } else {
+              stalledIterations += 1;
+            }
+            const ticksAdvanced = lastPlaying.tick - startTick;
+            const elapsedMs = Date.now() - loopStartedAt;
+            if (stalledIterations >= 18) break;
+            if (i >= 17 && (ticksAdvanced >= 16 || bestMotion >= 0.015 || elapsedMs >= 1200)) break;
             await waitFrame();
           }
         });

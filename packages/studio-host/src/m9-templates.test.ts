@@ -357,7 +357,12 @@ describe("M9 — Multi-Genre Curated Playable Template Gallery", () => {
         const failures = evidence.assertions.filter((a) => !a.passed);
         expect(
           evidence.promotable,
-          `${target.skeletonId} playtest failures: ${JSON.stringify({ failures, console: evidence.consoleErrors, page: evidence.pageErrors })}`,
+          `${target.skeletonId} playtest failures: ${JSON.stringify({
+            failures,
+            console: evidence.consoleErrors,
+            page: evidence.pageErrors,
+            quality: evidence.qualityAssessment?.rejectionReasons,
+          })}`,
         ).toBe(true);
         expect(evidence.verificationLevel).toBe("gameplay_verified");
         expect(failures).toEqual([]);

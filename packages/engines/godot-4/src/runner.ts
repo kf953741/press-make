@@ -629,7 +629,7 @@ export async function readGodotExecutableVersion(
 ): Promise<string | null> {
   const res = await runGodotProcess(executable, ["--version"], {
     ...(signal ? { signal } : {}),
-    timeoutMs: 15_000,
+    timeoutMs: 30_000,
     sandbox: { writableDirs: [] },
     requireOsSandbox: false,
   });
@@ -1158,6 +1158,9 @@ export const PRESSMAKE_GODOT_WEB_BRIDGE_JS = `
 
   window.__PRESSMAKE__ = {
     schemaVersion: 1,
+    isReady: function(){
+      return latestSnapshot !== null;
+    },
     getSnapshot: function(){
       return latestSnapshot;
     },

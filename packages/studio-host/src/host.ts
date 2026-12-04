@@ -3683,6 +3683,9 @@ export class StudioHost {
       const profile = {
         ...baseProfile,
         ...(candidate.design.experienceProbe ? { experienceProbe: candidate.design.experienceProbe } : {}),
+        ...(candidate.design.regressionProbes?.length
+          ? { regressionProbes: candidate.design.regressionProbes }
+          : {}),
         gameplayMode: baseProfile.gameplayMode ?? "action",
         viewports: selectedVps.length > 0 ? selectedVps : baseProfile.viewports,
       };
@@ -3792,7 +3795,8 @@ export class StudioHost {
           ...(briefFidelityPolicy ? { briefFidelityPolicy } : {}),
           ...(briefFidelityChecklist.length > 0 ? { briefFidelityChecklist } : {}),
           frames: frames.map(frame => frame.name),
-          observedActions: evidence.assertions.filter(a => a.id === "representative_action_replayed")
+          observedActions: evidence.assertions
+            .filter(a => a.id === "representative_action_replayed" || a.id === "regression_probes_replayed")
             .map(a => ({ viewport: a.viewportId, passed: a.passed, detail: a.message ?? a.name })),
         },
       };

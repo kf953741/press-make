@@ -138,10 +138,30 @@ describe("@pressmake/cli — local zero-cloud-compute workflow, repeat-init guar
     const playRes = await runCliCommand(["playtest", projDir, "--seed", "0"]);
     expect(playRes.exitCode, `playtest failed:\nSTDOUT:\n${playRes.stdout}\nSTDERR:\n${playRes.stderr}`).toBe(0);
     expect(playRes.stdout).toContain("Playtest PASSED (gameplay_verified)");
-    for (const [extra, expectedCode] of [[[], 0], [["--require-quality=deliverable"], 1]] as const) {
+    for (const extra of [[], ["--require-quality=deliverable"]] as const) {
       const json = runCli(["playtest", projDir, "--seed", "0", "--json", ...extra]);
-      expect(json.status, json.stderr).toBe(expectedCode);
-      expect(JSON.parse(json.stdout)).toMatchObject({ ok: expectedCode === 0, promotable: true, verificationLevel: "gameplay_verified" });
+      expect(json.status, json.stderr).toBe(0);
+      expect(JSON.parse(json.stdout)).toMatchObject({
+        ok: true,
+        promotable: true,
+        verificationLevel: "gameplay_verified",
+        qualityAssessment: { tier: "deliverable" },
+      });
+    }
+    // Verify --require-quality=deliverable still exits 1 when a playable build lacks deliverable quality (e.g., muted audio -> unverified)
+    const audioPath = path.join(projDir, "src/game/audio.ts");
+    const origAudio = await readFile(audioPath, "utf8");
+    try {
+      await writeFile(audioPath, origAudio.replace("private muted = false;", "private muted = true;"), "utf8");
+      const unverifiedJson = runCli(["playtest", projDir, "--seed", "0", "--json", "--require-quality=deliverable"]);
+      expect(unverifiedJson.status, unverifiedJson.stderr).toBe(1);
+      expect(JSON.parse(unverifiedJson.stdout)).toMatchObject({
+        ok: false,
+        promotable: true,
+        verificationLevel: "gameplay_verified",
+      });
+    } finally {
+      await writeFile(audioPath, origAudio, "utf8");
     }
 
     // Commit verified v1 (picks up user's edited index.html!)

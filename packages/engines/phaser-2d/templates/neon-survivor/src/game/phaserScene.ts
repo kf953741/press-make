@@ -459,15 +459,19 @@ export class NeonSurvivorScene extends Phaser.Scene {
     }
 
     // Mid parallax (0.4x): floating cyber hex beacons for crisp speed sensation
-    const midSpan = 280;
+    const midSpan = 240;
     const midOffX = ((camX * 0.4) % midSpan + midSpan) % midSpan;
     const midOffY = ((camY * 0.4) % midSpan + midSpan) % midSpan;
-    this.midBgGfx.lineStyle(1.5, 0x263f73, 0.32);
-    for (let mx = -midOffX + 120; mx <= w + midSpan; mx += midSpan) {
-      for (let my = -midOffY + 110; my <= h + midSpan; my += midSpan) {
+    for (let mx = -midOffX + 110; mx <= w + midSpan; mx += midSpan) {
+      for (let my = -midOffY + 100; my <= h + midSpan; my += midSpan) {
+        this.midBgGfx.lineStyle(1.75, 0x38f2ff, 0.28);
         this.midBgGfx.strokeCircle(mx, my, 18);
-        this.midBgGfx.fillStyle(0x38f2ff, 0.08);
+        this.midBgGfx.fillStyle(0x38f2ff, 0.16);
         this.midBgGfx.fillCircle(mx, my, 12);
+        this.midBgGfx.fillStyle(0x8b5cf6, 0.36);
+        this.midBgGfx.fillCircle(mx, my, 5.5);
+        this.midBgGfx.fillStyle(0xbae6fd, 0.65);
+        this.midBgGfx.fillCircle(mx, my, 2.5);
       }
     }
   }
@@ -506,6 +510,20 @@ export class NeonSurvivorScene extends Phaser.Scene {
     }
     for (let y = startY; y <= s.player.y + h / 2 + gridStep; y += gridStep) {
       this.gfx.lineBetween(s.player.x - w / 2 - gridStep, y, s.player.x + w / 2 + gridStep, y);
+    }
+
+    // Tactical inner arena radar rings & energy pylons for immediate spatial landmarks
+    this.gfx.lineStyle(2, 0x38f2ff, 0.22);
+    this.gfx.strokeCircle(0, 0, 190);
+    this.gfx.lineStyle(1.5, 0x8b5cf6, 0.26);
+    this.gfx.strokeCircle(0, 0, 340);
+    for (const [px, py] of [[-240, -160], [240, -160], [-240, 160], [240, 160]] as const) {
+      this.gfx.fillStyle(0x38f2ff, 0.18);
+      this.gfx.fillCircle(px, py, 16);
+      this.gfx.lineStyle(1.5, 0x38f2ff, 0.52);
+      this.gfx.strokeCircle(px, py, 16);
+      this.gfx.fillStyle(0x7dd3fc, 0.85);
+      this.gfx.fillCircle(px, py, 4.5);
     }
 
     // Arena border & corner beacons

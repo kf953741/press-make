@@ -702,6 +702,9 @@ select:focus-visible {
 .composer-wrap {
   padding: 10px 14px 14px;
   flex-shrink: 0;
+  position: relative;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .composer {
@@ -712,6 +715,8 @@ select:focus-visible {
   display: flex;
   flex-direction: column;
   gap: 8px;
+  min-width: 0;
+  max-width: 100%;
   transition: border-color 160ms ease;
 }
 
@@ -778,25 +783,41 @@ select:focus-visible {
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 6px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .composer-foot-right {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
   gap: 6px;
   flex: 1 1 200px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .composer-tools-group {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  flex-wrap: wrap;
+  gap: 4px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.composer-tools-group:last-child {
+  margin-left: auto;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  flex-shrink: 0;
 }
 
 .composer-mode-seg {
   display: inline-flex;
   align-items: center;
+  flex-shrink: 0;
   border: 1px solid var(--pm-line-strong);
   border-radius: 999px;
   padding: 1px;
@@ -811,6 +832,7 @@ select:focus-visible {
   font-weight: 500;
   padding: 2px 7px;
   border-radius: 999px;
+  white-space: nowrap;
   cursor: pointer;
   transition: background 120ms ease, color 120ms ease;
 }
@@ -828,6 +850,7 @@ select:focus-visible {
 .send-circle {
   width: 26px;
   height: 26px;
+  flex-shrink: 0;
   border-radius: 50%;
   border: 0;
   background: var(--pm-accent);
@@ -1953,12 +1976,8 @@ select:focus-visible {
   align-items: center;
   gap: 6px;
   flex: 1 1 140px;
-  min-width: 110px;
-  overflow: hidden;
-}
-
-.composer-wrap {
-  position: relative;
+  min-width: min(110px, 100%);
+  max-width: 100%;
 }
 
 .composer-ai-btn {
@@ -1972,6 +1991,7 @@ select:focus-visible {
   color: var(--pm-text-2);
   font-size: 11px;
   cursor: pointer;
+  flex: 0 1 auto;
   min-width: 0;
   max-width: 100%;
   overflow: hidden;
@@ -2274,6 +2294,10 @@ select:focus-visible {
 .composer-cost {
   font-size: 10px;
   color: var(--pm-text-3);
+  flex: 0 2 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
   white-space: nowrap;
 }
 
@@ -3232,6 +3256,7 @@ select:focus-visible {
 .composer-skills-btn {
   height: 24px;
   padding: 0 7px;
+  gap: 4px;
   font-size: 11px;
   font-weight: 600;
   color: var(--pm-text-2);
@@ -4727,6 +4752,7 @@ select:focus-visible {
 .composer-attach-btn {
   width: 24px;
   height: 24px;
+  flex-shrink: 0;
 }
 
 .msg-user-body {

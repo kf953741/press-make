@@ -1013,14 +1013,14 @@ export class TurnOrchestrator {
             allowArtDirectionChange: options?.allowArtDirectionChange ?? false,
           });
 
+          const candidateProfile = buildPlaytestProfileWithDesignProbes(profile, candidateDesign);
           if (
             metadataEdit &&
             priorRev &&
-            JSON.stringify(candidateDesign?.experienceProbe) === JSON.stringify(baselineConstraints?.experienceProbe) &&
-            JSON.stringify(candidateDesign?.regressionProbes ?? []) === JSON.stringify(baselineConstraints?.regressionProbes ?? [])
+            canReuseParentEvidenceForDesignProbes(candidateDesign, baselineConstraints)
           ) {
             const parentEvidence = this.deps.ledger.getEvidence(priorRev.evidenceId);
-            if (parentEvidence && evaluatePromotionGate(parentEvidence, profile, {
+            if (parentEvidence && evaluatePromotionGate(parentEvidence, candidateProfile, {
               artifactDigestHex: priorRev.artifactDigestHex,
               testSuiteVersion: policy.expectedSuiteVersion,
               seed,
@@ -1221,7 +1221,6 @@ export class TurnOrchestrator {
             round === 0 ? attemptId : `${attemptId}-r${round}`,
           );
 
-          const candidateProfile = candidateDesign?.experienceProbe ? { ...profile, experienceProbe: candidateDesign.experienceProbe } : profile;
           const reusedEvidence = options?.tryReuseVerifiedEvidence
             ? await options
                 .tryReuseVerifiedEvidence({
@@ -1552,6 +1551,31 @@ async function applyTuningPatch(
       values: { ...config.values, ...patch },
     });
   });
+}
+
+export function buildPlaytestProfileWithDesignProbes(
+  profile: PlaytestProfile,
+  design?: Pick<DesignConstraints, "experienceProbe" | "regressionProbes"> | null,
+): PlaytestProfile {
+  const regressionProbes = design?.regressionProbes?.length ? design.regressionProbes : undefined;
+  if (!design?.experienceProbe && !regressionProbes) return profile;
+  return {
+    ...profile,
+    ...(design?.experienceProbe ? { experienceProbe: design.experienceProbe } : {}),
+    ...(regressionProbes ? { regressionProbes } : {}),
+  };
+}
+
+export function canReuseParentEvidenceForDesignProbes(
+  candidateDesign?: Pick<DesignConstraints, "experienceProbe" | "regressionProbes"> | null,
+  baselineConstraints?: Pick<DesignConstraints, "experienceProbe" | "regressionProbes"> | null,
+): boolean {
+  return (
+    canonicalJson(candidateDesign?.experienceProbe ?? null) ===
+      canonicalJson(baselineConstraints?.experienceProbe ?? null) &&
+    canonicalJson(candidateDesign?.regressionProbes ?? []) ===
+      canonicalJson(baselineConstraints?.regressionProbes ?? [])
+  );
 }
 
 async function readPlaytestModeFromSourceRev(store: LocalCasStore, sourceRev: string) {

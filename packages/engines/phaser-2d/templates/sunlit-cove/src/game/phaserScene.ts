@@ -317,22 +317,31 @@ export class SunlitCoveScene extends Phaser.Scene {
     const bands = 14;
     for (let i = 0; i < bands; i++) {
       const t = i / (bands - 1);
-      const r = Math.round(18 + (1 - t) * 44);
-      const gr = Math.round(62 + (1 - t) * 56);
-      const b = Math.round(86 + (1 - t) * 44);
+      const r = Math.round(14 + (1 - t) * 48);
+      const gr = Math.round(52 + (1 - t) * 66);
+      const b = Math.round(78 + (1 - t) * 52);
       const col = (r << 16) | (gr << 8) | b;
       g.fillStyle(col, 1);
       g.fillRect(0, (height / bands) * i, width, height / bands + 2);
     }
 
-    // Golden sunset path reflection down harbor center
+    // Golden sunset path reflection & coastal sunlit wave crests down harbor center
     for (let y = 120; y < height - 100; y += 36) {
-      const w = 130 + Math.sin(y * 0.015) * 42;
-      g.fillStyle(0xf4b67b, 0.11);
-      g.fillRoundedRect(width * 0.5 - w / 2, y, w, 10, 5);
+      const w = 136 + Math.sin(y * 0.015) * 44;
+      g.fillStyle(0xf4b67b, 0.14);
+      g.fillRoundedRect(width * 0.5 - w / 2, y, w, 12, 6);
+      g.fillStyle(0xffe9a8, 0.24);
+      g.fillRoundedRect(width * 0.5 - w * 0.34, y + 3, w * 0.68, 5, 3);
+      const waveX = 140 + ((y * 7) % (width - 280));
+      g.fillStyle(0xdcf6ff, 0.2);
+      g.fillRoundedRect(waveX, y + 16, 46, 3.5, 2);
     }
 
-    // Decorative outer cozy islands framing the harbor edges
+    // Decorative outer cozy islands with warm sandy shoreline rims framing the harbor edges
+    g.fillStyle(0xe5cfa0, 0.85);
+    g.fillEllipse(42, 2440, 186, 336);
+    g.fillEllipse(width - 42, 2320, 196, 316);
+    g.fillEllipse(545, 1600, 166, 536);
     g.fillStyle(0x285648, 1);
     g.fillEllipse(42, 2440, 170, 320);
     g.fillEllipse(width - 42, 2320, 180, 300);
@@ -394,9 +403,12 @@ export class SunlitCoveScene extends Phaser.Scene {
 
     // Reefs
     for (const reef of this.sim.level.reefs) {
-      g.fillStyle(0xffffff, 0.14);
-      g.fillCircle(reef.x, reef.y, reef.radius + 6 + Math.sin(t * 3 + reef.x) * 2);
-      g.fillStyle(0x3b4454, 1);
+      const foamR = reef.radius + 7 + Math.sin(t * 3 + reef.x) * 2;
+      g.fillStyle(0xe8fbff, 0.24);
+      g.fillCircle(reef.x, reef.y, foamR);
+      g.lineStyle(2, 0xf2fcff, 0.42);
+      g.strokeCircle(reef.x, reef.y, foamR - 1);
+      g.fillStyle(0x2d3646, 1);
       g.fillCircle(reef.x, reef.y, reef.radius);
       g.fillStyle(0x525d72, 1);
       g.fillCircle(reef.x - 5, reef.y - 5, reef.radius * 0.62);

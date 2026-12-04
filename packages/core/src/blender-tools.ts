@@ -293,7 +293,7 @@ export async function discoverBlenderCli(opts?: {
       const res = await runProcessCollect(real, args, {
         cwd: os.tmpdir(),
         env,
-        timeoutMs: 10_000,
+        timeoutMs: 25_000,
         ...(signal ? { signal } : {}),
       });
       signal?.throwIfAborted();

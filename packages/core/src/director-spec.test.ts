@@ -1,14 +1,34 @@
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { readFile, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import {
   DesignConstraintsSchema,
+  PlaytestEvidenceSchema,
+  type BuiltArtifact,
+  type CodingRunRequest,
+  type CodingRunResult,
+  type CodingSession,
+  type EngineAdapter,
   type ExecutionPlanProposal,
+  type PlaytestEvidence,
+  type PlaytestProfile,
   type ProjectMeta,
+  type SessionSnapshot,
 } from "@pressmake/protocol";
-import { LockedRuleViolationError, buildSystemPrompt, formatDesignConstraintsPromptBlock, verifyDesignConstraintsPreserved } from "./orchestrator.js";
+import { normalizeAndHashManifest, sha256Hex } from "@pressmake/protocol/node";
+import { LocalLedger } from "./ledger.js";
+import {
+  LockedRuleViolationError,
+  TurnOrchestrator,
+  buildPlaytestProfileWithDesignProbes,
+  buildSystemPrompt,
+  canReuseParentEvidenceForDesignProbes,
+  formatDesignConstraintsPromptBlock,
+  verifyDesignConstraintsPreserved,
+  type PlaytestExecutor,
+} from "./orchestrator.js";
 import { LocalCasStore } from "./store.js";
 import { createRestrictedWorkspaceOps } from "./sandbox.js";
 import { listAvailableSkills, resolveInvokedSkills } from "./skills.js";
@@ -381,6 +401,352 @@ describe("Director Production Spec prompt wiring, pixel-diorama skills, and pres
         allowArtDirectionChange: false,
       })).rejects.toThrow(/regressionProbes\[0\]/);
     } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("forwards regressionProbes from design-constraints.json to PlaytestProfile and invalidates metadata reuse when regressionProbes change", async () => {
+    const probe1 = {
+      action: "Strike primary bell",
+      expected: "Bell rings and score rises",
+      metric: { name: "bellsRung", equals: 1 },
+      desktop: [{ type: "key" as const, code: "KeyE" }],
+      mobile: [{ type: "tap" as const, at: { x: 0.4, y: 0.5 } }],
+    };
+    const probe2 = {
+      action: "Ring chime",
+      expected: "Chime echoes",
+      metric: { name: "chimeOn", equals: true },
+      desktop: [{ type: "key" as const, code: "Space" }],
+      mobile: [{ type: "tap" as const, at: { x: 0.7, y: 0.5 } }],
+    };
+
+    const baseProfile: PlaytestProfile = {
+      engineId: "phaser-2d",
+      viewports: [{ id: "desktop", width: 1280, height: 720, isMobile: false, hasTouch: false }],
+      bootTimeoutMs: 5000,
+      requiresWebGL: false,
+      requiresPressMakeHook: true,
+      mandatoryAssertions: ["boot_no_errors"],
+      defaultSeed: 42,
+      defaultSceneId: "main",
+    };
+
+    const withOne = buildPlaytestProfileWithDesignProbes(baseProfile, {
+      experienceProbe: probe1,
+      regressionProbes: [probe1],
+    });
+    expect(withOne.experienceProbe).toEqual(probe1);
+    expect(withOne.regressionProbes).toEqual([probe1]);
+    expect(buildPlaytestProfileWithDesignProbes(baseProfile, { regressionProbes: [] })).toBe(baseProfile);
+
+    expect(
+      canReuseParentEvidenceForDesignProbes(
+        { experienceProbe: probe1, regressionProbes: [probe1] },
+        { experienceProbe: probe1, regressionProbes: [probe1] },
+      ),
+    ).toBe(true);
+    expect(
+      canReuseParentEvidenceForDesignProbes(
+        { experienceProbe: probe1, regressionProbes: [probe1, probe2] },
+        { experienceProbe: probe1, regressionProbes: [probe1] },
+      ),
+    ).toBe(false);
+
+    const root = await mkdtemp(path.join(os.tmpdir(), "pm-orch-reg-probes-"));
+    const ledger = new LocalLedger(path.join(root, "ledger.sqlite"));
+    try {
+      const store = new LocalCasStore(path.join(root, "cas"));
+      await store.init();
+      const workspaceDir = path.join(root, "workspace");
+      await mkdir(workspaceDir, { recursive: true });
+
+      const baseDesign = DesignConstraintsSchema.parse({
+        schemaVersion: 1,
+        gameTitle: "Bell Sanctuary",
+        engineId: "phaser-2d",
+        coreFantasy: "Ring harmonic sanctuary bells",
+        coreLoop: "Strike bells in sequence",
+        keyChoices: ["Bell vs Chime"],
+        lockedRules: [],
+        visualDirection: {
+          palette: ["#1e293b", "#f59e0b"],
+          camera: "Fixed view",
+          readabilityHierarchy: ["Bells"],
+          uiSafeZones: "Top bar",
+        },
+        audioDirection: { mood: "Resonant", eventCues: ["bell"] },
+        experienceProbe: probe1,
+        regressionProbes: [probe1],
+      });
+
+      const engine: EngineAdapter = {
+        id: "phaser-2d",
+        displayName: "Phaser 2D",
+        async scaffold(dir) {
+          await mkdir(path.join(dir, "src"), { recursive: true });
+          await writeFile(path.join(dir, "src", "main.ts"), "export const v = 1;\n", "utf8");
+          await writeFile(path.join(dir, "design-constraints.json"), JSON.stringify(baseDesign, null, 2), "utf8");
+        },
+        async validate() {
+          return { ok: true, issues: [], durationMs: 1 };
+        },
+        async build(stagingDir, outDir): Promise<BuiltArtifact> {
+          const code = await readFile(path.join(stagingDir, "src", "main.ts"), "utf8");
+          const html = `<!doctype html><script>${code}</script>`;
+          await writeFile(path.join(outDir, "index.html"), html, "utf8");
+          const bytes = Buffer.byteLength(html, "utf8");
+          const hashed = normalizeAndHashManifest({
+            schemaVersion: 1,
+            engineId: "phaser-2d",
+            entry: "index.html",
+            servingProfile: "standard-static",
+            files: [{ path: "index.html", bytes, sha256Hex: sha256Hex(html), contentType: "text/html; charset=utf-8" }],
+            totalBytes: bytes,
+          });
+          return {
+            manifest: hashed.canonicalManifest,
+            artifactDigestHex: hashed.artifactDigestHex,
+            artifactDigestLabel: hashed.artifactDigestLabel,
+            outDir,
+            durationMs: 2,
+            warnings: [],
+          };
+        },
+        playtestProfile() {
+          return baseProfile;
+        },
+        skillsDir() {
+          return root;
+        },
+      };
+
+      await engine.scaffold(workspaceDir, "blank", "Bell Sanctuary");
+      const project: ProjectMeta = makeProject({
+        projectId: "proj-orch-reg-1",
+        name: "Bell Sanctuary",
+        engineId: "phaser-2d",
+        skeletonId: "blank",
+      });
+      ledger.createProject(project);
+      const workerEpoch = ledger.bumpWorkerEpoch(project.projectId);
+
+      let mutator: (dir: string) => Promise<void> = async () => {};
+      let leaf = "leaf-0";
+      const session: CodingSession = {
+        adapterKind: "mock",
+        async run(req: CodingRunRequest): Promise<CodingRunResult> {
+          await mutator(req.workspaceDir);
+          leaf = `leaf-${req.command.commandId}`;
+          return {
+            attemptId: req.attemptId,
+            disposition: "settled",
+            settled: true,
+            cancelled: false,
+            finalText: "ok",
+            inputTokens: 10,
+            outputTokens: 10,
+            costUsd: 0.001,
+            provider: "mock",
+            modelId: "mock-1",
+            snapshot: await this.exportSnapshot(),
+          };
+        },
+        async cancel() {},
+        async awaitSettled() {},
+        async exportSnapshot(): Promise<SessionSnapshot> {
+          return {
+            formatVersion: 1,
+            adapterKind: "mock",
+            provider: "mock",
+            modelId: "mock-1",
+            headerJson: JSON.stringify({ type: "session", id: "s1" }),
+            entriesJson: JSON.stringify([{ id: leaf }]),
+            activeLeafId: leaf,
+            savedAt: new Date().toISOString(),
+          };
+        },
+        async restore(snap) {
+          leaf = snap.activeLeafId ?? "leaf-0";
+        },
+      };
+
+      const seenProfiles: PlaytestProfile[] = [];
+      const playtest: PlaytestExecutor = {
+        suiteVersion: "1.0.0",
+        async run(params): Promise<PlaytestEvidence> {
+          seenProfiles.push(params.profile);
+          const frameDir = path.join(params.evidenceOutputDir, "frames");
+          await mkdir(frameDir, { recursive: true });
+          const framePath = path.join(frameDir, "desktop.png");
+          await writeFile(framePath, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), "binary");
+          return PlaytestEvidenceSchema.parse({
+            evidenceId: `ev-${seenProfiles.length}`,
+            artifactDigestHex: params.artifact.artifactDigestHex,
+            testSuiteVersion: "1.0.0",
+            seed: params.seed,
+            startSceneId: params.startSceneId,
+            gameplayMode: params.profile.gameplayMode ?? "action",
+            ...(params.profile.experienceProbe ? { experienceProbe: params.profile.experienceProbe } : {}),
+            ...(params.profile.regressionProbes?.length
+              ? { regressionProbes: [...params.profile.regressionProbes] }
+              : {}),
+            hookDetected: true,
+            smokePromotionAuthorized: false,
+            verificationLevel: "gameplay_verified",
+            promotable: true,
+            environments: [
+              {
+                browserName: "chromium",
+                browserVersion: "136",
+                gpuBackend: "angle-metal",
+                renderMode: "hardware",
+                webgl2Available: true,
+                viewportId: "desktop",
+                viewportWidth: 1280,
+                viewportHeight: 720,
+              },
+            ],
+            assertions: [
+              {
+                id: "boot_no_errors",
+                viewportId: "desktop",
+                name: "Boot",
+                mandatory: true,
+                passed: true,
+                screenshotPath: framePath,
+              },
+              ...(params.profile.experienceProbe
+                ? [
+                    {
+                      id: "representative_action_replayed",
+                      viewportId: "desktop" as const,
+                      name: params.profile.experienceProbe.action,
+                      mandatory: true,
+                      passed: true,
+                      screenshotPath: framePath,
+                    },
+                  ]
+                : []),
+              ...(params.profile.regressionProbes?.length
+                ? [
+                    {
+                      id: "regression_probes_replayed",
+                      viewportId: "desktop" as const,
+                      name: "Replay regression probes",
+                      mandatory: true,
+                      passed: true,
+                      message: `${params.profile.regressionProbes.length}/${params.profile.regressionProbes.length} locked regression probes passed`,
+                      screenshotPath: framePath,
+                    },
+                  ]
+                : []),
+            ],
+            contactSheetPaths: [framePath],
+            consoleErrors: [],
+            waivedConsoleErrors: [],
+            pageErrors: [],
+            durationMs: 5,
+            createdAt: new Date().toISOString(),
+          });
+        },
+      };
+
+      const orchestrator = new TurnOrchestrator({
+        project,
+        workspaceDir,
+        ledger,
+        store,
+        engine,
+        session,
+        playtest,
+      });
+
+      const reuseCandidateProfiles: PlaytestProfile[] = [];
+      const res1 = await orchestrator.execute(
+        {
+          commandId: "cmd-1",
+          projectId: project.projectId,
+          expectedRevision: 0,
+          expectedCasVersion: 0,
+          workerEpoch,
+          kind: "create",
+          prompt: "Create bell sanctuary",
+          createdAt: new Date().toISOString(),
+          expiresAt: new Date(Date.now() + 60_000).toISOString(),
+        },
+        () => {},
+        {
+          tryReuseVerifiedEvidence: async (req) => {
+            reuseCandidateProfiles.push(req.profile);
+            return null;
+          },
+        },
+      );
+      expect(res1.committed).toBe(true);
+      expect(seenProfiles).toHaveLength(1);
+      expect(seenProfiles[0]?.regressionProbes).toEqual([probe1]);
+      expect(reuseCandidateProfiles[0]?.regressionProbes).toEqual([probe1]);
+
+      // Metadata-only edit keeping regressionProbes unchanged reuses parent evidence (playtest NOT re-run).
+      const syncAfter1 = ledger.getProjectSyncState(project.projectId)!;
+      mutator = async (dir) => {
+        const raw = JSON.parse(await readFile(path.join(dir, "design-constraints.json"), "utf8"));
+        raw.visualDirection.palette = ["#0f172a", "#38bdf8"];
+        await writeFile(path.join(dir, "design-constraints.json"), JSON.stringify(raw, null, 2), "utf8");
+      };
+      const res2 = await orchestrator.execute(
+        {
+          commandId: "cmd-2",
+          projectId: project.projectId,
+          expectedRevision: syncAfter1.previewRev!,
+          expectedCasVersion: syncAfter1.casVersion,
+          workerEpoch,
+          kind: "edit",
+          prompt: "Update palette",
+          createdAt: new Date().toISOString(),
+          expiresAt: new Date(Date.now() + 60_000).toISOString(),
+        },
+        () => {},
+        {
+          metadataOnly: true,
+          verifyActiveWorkspace: async () => {},
+        },
+      );
+      expect(res2.committed).toBe(true);
+      expect(seenProfiles).toHaveLength(1);
+
+      // Metadata-only edit appending a new regressionProbe MUST invalidate evidence reuse and replay both probes!
+      const syncAfter2 = ledger.getProjectSyncState(project.projectId)!;
+      mutator = async (dir) => {
+        const raw = JSON.parse(await readFile(path.join(dir, "design-constraints.json"), "utf8"));
+        raw.regressionProbes = [probe1, probe2];
+        await writeFile(path.join(dir, "design-constraints.json"), JSON.stringify(raw, null, 2), "utf8");
+      };
+      const res3 = await orchestrator.execute(
+        {
+          commandId: "cmd-3",
+          projectId: project.projectId,
+          expectedRevision: syncAfter2.previewRev!,
+          expectedCasVersion: syncAfter2.casVersion,
+          workerEpoch,
+          kind: "edit",
+          prompt: "Append chime regression probe",
+          createdAt: new Date().toISOString(),
+          expiresAt: new Date(Date.now() + 60_000).toISOString(),
+        },
+        () => {},
+        {
+          metadataOnly: true,
+          verifyActiveWorkspace: async () => {},
+        },
+      );
+      expect(res3.committed).toBe(true);
+      expect(seenProfiles).toHaveLength(2);
+      expect(seenProfiles[1]?.regressionProbes).toEqual([probe1, probe2]);
+      expect(res3.evidence?.regressionProbes).toEqual([probe1, probe2]);
+    } finally {
+      ledger.close();
       await rm(root, { recursive: true, force: true });
     }
   });
