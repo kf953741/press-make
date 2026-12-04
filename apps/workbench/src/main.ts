@@ -15,6 +15,7 @@ import { createStreamView } from "./stream-view.js";
 import { createTuningPanel } from "./tuning.js";
 import { createTurnController } from "./turns.js";
 import type { PreviewSessionInfo, StudioProjectSnapshot, WorkbenchTab, WorkbenchTheme } from "./types.js";
+import { createUiModeController, type UiMode } from "./ui-mode.js";
 
 export {
   type ProviderCapabilityFilter,
@@ -88,6 +89,37 @@ function startWorkbench(): void {
     settings: settingsState,
   } = state;
 
+  let controllersReady = false;
+
+  function syncExportTopButtonLabel(): void {
+    if (!controllersReady) return;
+    const isCreator = uiMode.isCreatorMode();
+    dom.btnExportZip.textContent = settings.t(isCreator ? "titlebar.sharePublish" : "titlebar.export");
+    dom.btnExportZip.title = settings.t(isCreator ? "titlebar.sharePublishTitle" : "titlebar.exportTitle");
+  }
+
+  const uiMode = createUiModeController({
+    toggleButton: dom.btnUiModeToggle,
+    getActiveTab: () => shellState.activeTab,
+    onSwitchToSafeTab: (tab) => setActiveTab(tab),
+    getLocale: () => (controllersReady ? settings.getLocale() : "zh-CN"),
+    bindShortcutTarget: document,
+    onModeChange: (mode, policies) => {
+      if (!controllersReady) return;
+      if (policies.forceExecuteMode) {
+        turns.setComposerMode("execute");
+      }
+      syncExportTopButtonLabel();
+      updateStatusChrome();
+      showToast(
+        mode === "developer"
+          ? "已切换为开发者模式（显示代码、变更与专业参数）"
+          : "已切换为极简创作模式（专注试玩、改编与分享）",
+        2400,
+      );
+    },
+  });
+
   const shell: WorkbenchShell = {
     isAnyWriteRunning,
     showToast,
@@ -106,6 +138,7 @@ function startWorkbench(): void {
     stage,
     state,
     shell,
+    uiMode,
     get projects() { return projects; },
     get preview() { return preview; },
     get tuning() { return tuning; },
@@ -128,6 +161,7 @@ function startWorkbench(): void {
   const stream = createStreamView(context);
   const turns = createTurnController(context);
   const settings = createSettingsModal(context);
+  controllersReady = true;
 
   let toastTimer: ReturnType<typeof setTimeout> | undefined;
 
@@ -260,9 +294,10 @@ function startWorkbench(): void {
     dom.quickTuneStrip.classList.toggle("hidden", !hasProject);
     dom.topProjectName.textContent = snap ? snap.project.name : "Press Make";
     dom.topProjectEngine.textContent = snap ? engineDisplayName(snap.project.engineId) : "多引擎";
-    const isGodot = snap?.project.engineId === "godot-4";
-    dom.btnOpenInGodot.classList.toggle("hidden", !isGodot);
-    dom.btnGodotSetup.classList.toggle("hidden", !isGodot);
+    const showGodotStageControls = snap?.project.engineId === "godot-4" && settings.isGodotSurfaceVisible();
+    dom.btnOpenInGodot.classList.toggle("hidden", !showGodotStageControls);
+    dom.btnGodotSetup.classList.toggle("hidden", !showGodotStageControls);
+    syncExportTopButtonLabel();
 
     const isBlankPreV1 = isBlankUninitializedProject(snap);
     const chatOpsDisabled = !hasProject || isAnyWriteRunning() || projectState.projectSwitching;
@@ -271,9 +306,10 @@ function startWorkbench(): void {
     dom.verBtn.disabled = !hasProject || (snap?.revisions.length ?? 0) === 0;
     dom.verBtnLabel.textContent = !hasProject ? "历史" : mountedRev !== null ? `v${mountedRev}` : isBlankPreV1 ? "空白" : "草稿";
     const quickDisabled = projectState.projectSwitching || turnState.isBootstrapping;
-    for (const card of dom.welcomeQuickTemplates.querySelectorAll<HTMLButtonElement>("[data-quick-skeleton]")) {
+    for (const card of dom.welcomeQuickTemplates.querySelectorAll<HTMLButtonElement>("[data-quick-skeleton], [data-remix-action]")) {
       card.disabled = quickDisabled;
     }
+    dom.btnWelcomeHeroCreate.disabled = quickDisabled;
     dom.btnStageTitle.disabled = !currentPreview;
     dom.btnStageRestart.disabled = !currentPreview;
     dom.btnStageFullscreen.disabled = !currentPreview;
@@ -427,6 +463,7 @@ function startWorkbench(): void {
         const firstSlider = dom.quickSliders.querySelector<HTMLInputElement>("input[type='range']");
         return {
           theme: shellState.theme,
+          uiMode: uiMode.getMode(),
           platform: dom.appWindow.getAttribute("data-platform"),
           activeTab: shellState.activeTab,
           mobileAspect: stageState.mobileAspect,
@@ -448,6 +485,7 @@ function startWorkbench(): void {
         };
       },
       setTheme: (theme: WorkbenchTheme) => applyTheme(theme),
+      setUiMode: (mode: UiMode) => uiMode.setMode(mode),
       setActiveTab: (tab: WorkbenchTab) => setActiveTab(tab),
       setStageFullscreen: (enabled: boolean) => preview.setStageFullscreen(enabled),
       getConsoleEntries: () => [...stage.getConsoleEntries()],
@@ -535,7 +573,14 @@ function startWorkbench(): void {
     assets.initializeViewers();
       wireEvents();
       settings.applySavedLocale();
+      uiMode.refreshLabels();
+      if (uiMode.isCreatorMode()) {
+        turns.setComposerMode("execute");
+      }
+      syncExportTopButtonLabel();
+      settings.syncGodotPluginVisibility();
       projects.updateWelcomeTemplateCount();
+      projects.renderWelcomeRemixGallery();
       exposeTestHook();
 
       const savedTheme: WorkbenchTheme = (() => {
@@ -559,11 +604,19 @@ function startWorkbench(): void {
         dom.bridgePopBody.textContent = `Electron ${info.electronVersion} · Node ${info.nodeVersion} · 游戏运行在离线安全沙箱，API Key 仅存本机系统保险箱。`;
       }
 
-      await settings.refreshAiConfiguration();
+      await Promise.all([
+        settings.refreshAiConfiguration(),
+        settings.refreshEnginePlugins(),
+        settings.refreshOnboardingCapabilities(),
+      ]);
       projectState.engineCatalog = await desktop.listEngineCatalog().catch(() => []);
       projects.updateWelcomeTemplateCount();
+      projects.renderWelcomeRemixGallery();
       await projects.refreshManagedProjects();
       const existing = await projects.refreshSnapshot();
+      settings.syncGodotPluginVisibility();
+      projects.updateWelcomeTemplateCount();
+      projects.renderWelcomeRemixGallery();
       if (existing) {
         preview.applyStageAspectForSkeleton(existing.project.skeletonId);
         await stream.refreshChatHistory(existing);
@@ -642,6 +695,7 @@ function startWorkbench(): void {
     });
     // Global Escape modal dismiss & Cmd+Z / Ctrl+Z quick rollback to previous revision when not editing text
     window.addEventListener("beforeunload", () => {
+      uiMode.dispose();
       turns.disposePromptQueueAndRetry();
       settings.stopGodotInstallPolling();
       preview.cancelStageRecording();

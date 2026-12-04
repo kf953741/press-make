@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   ClaudeCodeCodingSession,
   PiCodingSession,
+  buildCodexDynamicToolSpecs,
   encodePngRgba,
   wrapPcm16LeToWav,
   type ClaudeCodeCodingSessionOptions,
@@ -30,7 +31,11 @@ vi.mock("@pressmake/agent", async (importOriginal) => {
   };
 });
 
-import { DesktopAiRuntime } from "./ai-runtime.js";
+import {
+  DesktopAiRuntime,
+  detectManagedCloudGateway,
+  resolveDesktopToolSurface,
+} from "./ai-runtime.js";
 
 function makeTinyPng(): Buffer {
   return encodePngRgba({
@@ -825,5 +830,162 @@ describe("DesktopAiRuntime — multi-provider BYOK profiles, Gemini image/TTS ro
     expect(cleared.customInstructions).toBeUndefined();
 
     await runtime.disposeAll();
+  });
+
+  it("defaults Desktop tool surface to unified 7-tool catalog during turns, respects PRESSMAKE_TOOL_SURFACE=legacy, and detects managed cloud gateway", async () => {
+    const prevSurface = process.env.PRESSMAKE_TOOL_SURFACE;
+    const prevGateway = process.env.PRESSMAKE_MANAGED_GATEWAY_URL;
+    delete process.env.PRESSMAKE_TOOL_SURFACE;
+    delete process.env.PRESSMAKE_MANAGED_GATEWAY_URL;
+    const runtime = new DesktopAiRuntime(secretStore, { settingsFilePath });
+    try {
+      expect(resolveDesktopToolSurface({})).toBe("unified");
+      expect(resolveDesktopToolSurface({ PRESSMAKE_TOOL_SURFACE: "legacy" })).toBe("legacy");
+      expect(runtime.getToolSurface({})).toBe("unified");
+
+      expect(detectManagedCloudGateway(undefined, {}).configured).toBe(false);
+      expect(
+        detectManagedCloudGateway(undefined, {
+          PRESSMAKE_MANAGED_GATEWAY_URL: "https://gateway.pressmake.example/v1",
+        }),
+      ).toMatchObject({
+        configured: true,
+        source: "env",
+        gatewayUrl: "https://gateway.pressmake.example/v1",
+      });
+      expect(
+        detectManagedCloudGateway(undefined, {
+          PRESSMAKE_CLOUD_API_URL: "http://evil.example.com/v1",
+        }).configured,
+      ).toBe(false);
+
+      // Keyless managed gateway custom preset detected cleanly and permitted during runAgentTurn
+      process.env.PRESSMAKE_MANAGED_GATEWAY_URL = "https://gateway.pressmake.example/v1";
+      await runtime.saveSettings({
+        activeEngine: "pi-byok",
+        customProviders: [
+          {
+            id: "pressmake-managed",
+            displayName: "PressMake Cloud",
+            baseUrl: "https://gateway.pressmake.example/v1",
+            enabled: true,
+            capabilities: ["llm"],
+            llmProtocol: "openai-completions",
+            llmModels: ["pm-cloud-1"],
+          },
+        ],
+        byok: {
+          presetId: "custom-openai",
+          providerId: "pressmake-managed",
+          modelId: "pm-cloud-1",
+          baseUrl: "https://gateway.pressmake.example/v1",
+          apiProtocol: "openai-completions",
+        },
+      });
+      const managedInfo = await runtime.getManagedCloudInfo();
+      expect(managedInfo.configured).toBe(true);
+
+      let webToolNames: string[] = [];
+      let godotToolNames: string[] = [];
+      vi.spyOn(PiCodingSession.prototype, "run").mockImplementationOnce(async function (this: PiCodingSession, req) {
+        webToolNames = buildCodexDynamicToolSpecs({
+          mode: "execute",
+          engineId: "three-3d",
+          callbacks: { playtestCandidate: async () => ({ ok: true, promotable: true, passedCount: 1, totalCount: 1, failedAssertions: [], consoleErrors: [], summary: "ok", screenshotDataUrls: [] }) },
+        }).map((s) => s.name);
+        godotToolNames = buildCodexDynamicToolSpecs({
+          mode: "execute",
+          engineId: "godot-4",
+          callbacks: { godot: { probeStatus: async () => ({}), runHeadless: async () => ({}) } },
+        }).map((s) => s.name);
+        return {
+          attemptId: req.attemptId,
+          disposition: "settled",
+          settled: true,
+          cancelled: false,
+          finalText: "ok",
+          inputTokens: 1,
+          outputTokens: 1,
+          costUsd: 0,
+          provider: "pressmake-managed",
+          modelId: "pm-cloud-1",
+          snapshot: await this.exportSnapshot(),
+        };
+      });
+      await runtime.runAgentTurn(
+        {
+          project: {
+            projectId: "proj-managed",
+            name: "Managed",
+            engineId: "three-3d",
+            skeletonId: "blank",
+            createdAt: "2026-01-01T00:00:00.000Z",
+            updatedAt: "2026-01-01T00:00:00.000Z",
+          },
+          request: {
+            attemptId: "att-managed-unified",
+            workspaceDir: tempDir,
+            mode: "execute",
+            systemPrompt: "sys",
+            userPrompt: "make it shine",
+          },
+        },
+        () => {},
+        new AbortController().signal,
+      );
+      expect(webToolNames.length).toBeLessThanOrEqual(5);
+      expect(webToolNames).not.toContain("pressmake_godot");
+      expect(godotToolNames).toContain("pressmake_godot");
+      expect(process.env.PRESSMAKE_TOOL_SURFACE).toBeUndefined();
+
+      // Explicit legacy override is respected
+      process.env.PRESSMAKE_TOOL_SURFACE = "legacy";
+      let legacyCount = 0;
+      vi.spyOn(PiCodingSession.prototype, "run").mockImplementationOnce(async function (this: PiCodingSession, req) {
+        legacyCount = buildCodexDynamicToolSpecs({ mode: "execute", engineId: "three-3d" }).length;
+        return {
+          attemptId: req.attemptId,
+          disposition: "settled",
+          settled: true,
+          cancelled: false,
+          finalText: "ok",
+          inputTokens: 1,
+          outputTokens: 1,
+          costUsd: 0,
+          provider: "pressmake-managed",
+          modelId: "pm-cloud-1",
+          snapshot: await this.exportSnapshot(),
+        };
+      });
+      await runtime.runAgentTurn(
+        {
+          project: {
+            projectId: "proj-managed",
+            name: "Managed",
+            engineId: "three-3d",
+            skeletonId: "blank",
+            createdAt: "2026-01-01T00:00:00.000Z",
+            updatedAt: "2026-01-01T00:00:00.000Z",
+          },
+          request: {
+            attemptId: "att-managed-legacy",
+            workspaceDir: tempDir,
+            mode: "execute",
+            systemPrompt: "sys",
+            userPrompt: "legacy check",
+          },
+        },
+        () => {},
+        new AbortController().signal,
+      );
+      expect(legacyCount).toBeGreaterThan(7);
+      expect(process.env.PRESSMAKE_TOOL_SURFACE).toBe("legacy");
+    } finally {
+      if (prevSurface === undefined) delete process.env.PRESSMAKE_TOOL_SURFACE;
+      else process.env.PRESSMAKE_TOOL_SURFACE = prevSurface;
+      if (prevGateway === undefined) delete process.env.PRESSMAKE_MANAGED_GATEWAY_URL;
+      else process.env.PRESSMAKE_MANAGED_GATEWAY_URL = prevGateway;
+      await runtime.disposeAll();
+    }
   });
 });

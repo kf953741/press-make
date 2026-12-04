@@ -54,6 +54,7 @@ import {
   recoverGenericControlCoverage,
   GENERIC_IDLE_REPLAY_BUDGET_MS,
   finalizeGatedEvidence,
+  formatStoredEvidencePath,
   inPageInstallRecorder,
   inPageQualityInputTarget,
   missingRequiredMetrics,
@@ -106,6 +107,128 @@ export interface PlaywrightPlaytestRunnerOptions {
   headless?: boolean;
 }
 
+export interface CanvasFrameRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  backingWidth: number;
+  backingHeight: number;
+}
+
+export interface NonBlankCanvasAssessment {
+  nonBlank: boolean;
+  distinctColorBins: number;
+  channelSpread: number;
+  sampledPixels: number;
+  reason?: string;
+}
+
+/**
+ * Inspects a decoded RGBA PNG screenshot within the primary `<canvas>` region to reject
+ * blank, unrendered, or uniform solid-color frames during fast smoke verification.
+ */
+export function assessNonBlankCanvasFrame(
+  decoded: { width: number; height: number; channels: number; pixels: Uint8Array },
+  canvasRect: CanvasFrameRect | null,
+  viewport: Pick<ViewportPreset, "width" | "height">,
+): NonBlankCanvasAssessment {
+  if (!canvasRect || canvasRect.width <= 0 || canvasRect.height <= 0) {
+    return {
+      nonBlank: false,
+      distinctColorBins: 0,
+      channelSpread: 0,
+      sampledPixels: 0,
+      reason: "No visible <canvas> element with positive CSS dimensions",
+    };
+  }
+  if (canvasRect.backingWidth <= 0 || canvasRect.backingHeight <= 0) {
+    return {
+      nonBlank: false,
+      distinctColorBins: 0,
+      channelSpread: 0,
+      sampledPixels: 0,
+      reason: "<canvas> backing store has zero dimensions",
+    };
+  }
+  if (decoded.width <= 0 || decoded.height <= 0 || decoded.channels < 3) {
+    return {
+      nonBlank: false,
+      distinctColorBins: 0,
+      channelSpread: 0,
+      sampledPixels: 0,
+      reason: "Decoded screenshot image has invalid dimensions",
+    };
+  }
+
+  const scaleX = viewport.width > 0 ? decoded.width / viewport.width : 1;
+  const scaleY = viewport.height > 0 ? decoded.height / viewport.height : 1;
+  const minX = Math.max(0, Math.min(decoded.width - 1, Math.floor(canvasRect.x * scaleX)));
+  const minY = Math.max(0, Math.min(decoded.height - 1, Math.floor(canvasRect.y * scaleY)));
+  const maxX = Math.max(
+    minX,
+    Math.min(decoded.width - 1, Math.ceil((canvasRect.x + canvasRect.width) * scaleX) - 1),
+  );
+  const maxY = Math.max(
+    minY,
+    Math.min(decoded.height - 1, Math.ceil((canvasRect.y + canvasRect.height) * scaleY) - 1),
+  );
+
+  const regionW = maxX - minX + 1;
+  const regionH = maxY - minY + 1;
+  if (regionW <= 0 || regionH <= 0) {
+    return {
+      nonBlank: false,
+      distinctColorBins: 0,
+      channelSpread: 0,
+      sampledPixels: 0,
+      reason: "<canvas> region falls completely outside the captured viewport",
+    };
+  }
+
+  const stepX = Math.max(1, Math.floor(regionW / 48));
+  const stepY = Math.max(1, Math.floor(regionH / 48));
+  const bins = new Set<number>();
+  let minR = 255;
+  let maxR = 0;
+  let minG = 255;
+  let maxG = 0;
+  let minB = 255;
+  let maxB = 0;
+  let sampledPixels = 0;
+
+  for (let y = minY; y <= maxY; y += stepY) {
+    for (let x = minX; x <= maxX; x += stepX) {
+      const idx = (y * decoded.width + x) * decoded.channels;
+      const r = decoded.pixels[idx] ?? 0;
+      const g = decoded.pixels[idx + 1] ?? 0;
+      const b = decoded.pixels[idx + 2] ?? 0;
+      sampledPixels += 1;
+      if (r < minR) minR = r;
+      if (r > maxR) maxR = r;
+      if (g < minG) minG = g;
+      if (g > maxG) maxG = g;
+      if (b < minB) minB = b;
+      if (b > maxB) maxB = b;
+      bins.add(((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3));
+    }
+  }
+
+  const channelSpread = (maxR - minR) + (maxG - minG) + (maxB - minB);
+  const nonBlank = sampledPixels > 0 && (bins.size >= 2 || channelSpread >= 12);
+  return {
+    nonBlank,
+    distinctColorBins: bins.size,
+    channelSpread,
+    sampledPixels,
+    ...(nonBlank
+      ? {}
+      : {
+          reason: `Canvas appears blank or uniform (distinctColorBins=${bins.size}, channelSpread=${channelSpread})`,
+        }),
+  };
+}
+
 export interface PlaytestRunParams {
   artifact: BuiltArtifact;
   profile: PlaytestProfile;
@@ -115,6 +238,8 @@ export interface PlaytestRunParams {
   /** Optional base directory (e.g. project `.pressmake`) to store portable relative POSIX evidence paths. */
   evidenceBaseDir?: string;
   measureFrameCadence?: boolean;
+  /** When true, runs fast single-viewport sandboxed Chromium smoke verification for authorized fast_tweak turns. */
+  fastSmoke?: boolean;
   signal?: AbortSignal;
 }
 
@@ -202,6 +327,17 @@ export class PlaywrightPlaytestRunner {
       }
 
       const browserVersion = browser.version();
+      if (params.fastSmoke) {
+        return await this.runFastSmoke({
+          params,
+          browser,
+          browserVersion,
+          server,
+          evidenceId,
+          framesDir,
+          startMs,
+        });
+      }
       const environments: RuntimeEnvironmentInfo[] = [];
       const qualityRuns: ViewportQuality[] = [];
       const assertions: AssertionResult[] = [];
@@ -318,6 +454,384 @@ export class PlaywrightPlaytestRunner {
       await browser?.close().catch(() => {});
       await server?.close().catch(() => {});
     }
+  }
+
+  /**
+   * Fast-track single-viewport smoke verification for authorized `fast_tweak` turns:
+   * - Runs ONLY `profile.viewports[0]` in real sandboxed Chromium against the sealed artifact server
+   * - Verifies boot readiness (`window.__PRESSMAKE__` when required), zero pageErrors, zero unwaived
+   *   consoleErrors, non-blank canvas render, and a brief single smoke input tick (1 click/key)
+   * - Captures 1 frame PNG into `evidenceOutputDir` and skips secondary viewport, slow same-tick
+   *   differential replay, audio cadence sweeps, and regression probes.
+   */
+  private async runFastSmoke(ctx: {
+    params: PlaytestRunParams;
+    browser: Browser;
+    browserVersion: string;
+    server: SealedArtifactServer;
+    evidenceId: string;
+    framesDir: string;
+    startMs: number;
+  }): Promise<PlaytestEvidence> {
+    const { params, browser, browserVersion, server, evidenceId, framesDir, startMs } = ctx;
+    const vp = params.profile.viewports[0];
+    if (!vp) {
+      throw new PlaytestInfraError("PLAYTEST_INFRA_ERROR", "PlaytestProfile has no viewports configured");
+    }
+    const allowedOrigin = new URL(server.baseUrl).origin;
+    const url = `${server.baseUrl}/?seed=${params.seed}&scene=${encodeURIComponent(params.startSceneId)}`;
+    const consoleErrors: string[] = [];
+    const waivedConsoleErrors: string[] = [];
+    const pageErrors: string[] = [];
+    const trace: InputTraceStep[] = [];
+
+    let env: RuntimeEnvironmentInfo = {
+      browserName: "chromium",
+      browserVersion,
+      gpuBackend: "unknown",
+      renderMode: "unknown",
+      webgl2Available: false,
+      viewportId: vp.id,
+      viewportWidth: vp.width,
+      viewportHeight: vp.height,
+    };
+    let hookDetected = false;
+    let navigationError: string | undefined;
+    let inputError: string | undefined;
+    let seedSceneMismatch: string | undefined;
+    let hasCanvas = false;
+    let smokeTick: number | undefined;
+    let capturedSmoke = false;
+    const frameSmoke = path.join(framesDir, `01-${vp.id}-smoke.png`);
+    let canvasCheck: NonBlankCanvasAssessment = {
+      nonBlank: false,
+      distinctColorBins: 0,
+      channelSpread: 0,
+      sampledPixels: 0,
+      reason: "Screenshot was not captured",
+    };
+
+    const smokeContext = await this.createHardenedContext({
+      browser,
+      viewport: vp,
+      allowedOrigin,
+      consoleErrors,
+    });
+    try {
+      const page = await this.openObservedPage({
+        context: smokeContext,
+        viewport: vp,
+        allowedOrigin,
+        profile: params.profile,
+        consoleErrors,
+        waivedConsoleErrors,
+        pageErrors,
+      });
+
+      try {
+        await page.goto(url, { waitUntil: "domcontentloaded", timeout: params.profile.bootTimeoutMs });
+      } catch (err) {
+        navigationError = err instanceof Error ? err.message : String(err);
+        pageErrors.push(`[${vp.id}] Navigation failed: ${navigationError}`);
+      }
+
+      if (!navigationError) {
+        await page
+          .waitForFunction(
+            (requireHook: boolean) => {
+              const hook = (window as unknown as { __PRESSMAKE__?: { isReady?: () => boolean; getSnapshot?: unknown } }).__PRESSMAKE__;
+              if (hook && typeof hook.isReady === "function" && !hook.isReady()) return false;
+              if (hook && typeof hook.getSnapshot === "function") return true;
+              return !requireHook && Boolean(document.querySelector("canvas"));
+            },
+            params.profile.requiresPressMakeHook,
+            { timeout: Math.min(params.profile.bootTimeoutMs, 6000) },
+          )
+          .catch(() => {});
+        await page.waitForTimeout(140);
+      }
+
+      const readCanvasRect = async (): Promise<CanvasFrameRect | null> =>
+        page
+          .evaluate(() => {
+            const canvases = Array.from(document.querySelectorAll("canvas"));
+            let best: CanvasFrameRect | null = null;
+            let bestArea = 0;
+            for (const c of canvases) {
+              const r = c.getBoundingClientRect();
+              const area = Math.max(0, r.width) * Math.max(0, r.height);
+              if (area > bestArea) {
+                bestArea = area;
+                best = {
+                  x: r.left,
+                  y: r.top,
+                  width: r.width,
+                  height: r.height,
+                  backingWidth: c.width,
+                  backingHeight: c.height,
+                };
+              }
+            }
+            return best;
+          })
+          .catch(() => null);
+
+      const probe = await page
+        .evaluate(() => {
+          const canvas = document.createElement("canvas");
+          const gl2 = canvas.getContext("webgl2");
+          const gl = gl2 ?? canvas.getContext("webgl");
+          let vendor: string | undefined;
+          let renderer: string | undefined;
+          if (gl) {
+            const dbg = gl.getExtension("WEBGL_debug_renderer_info");
+            if (dbg) {
+              vendor = String(gl.getParameter(dbg.UNMASKED_VENDOR_WEBGL) ?? "");
+              renderer = String(gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) ?? "");
+            } else {
+              vendor = String(gl.getParameter(gl.VENDOR) ?? "");
+              renderer = String(gl.getParameter(gl.RENDERER) ?? "");
+            }
+          }
+          return {
+            webgl2Available: Boolean(gl2),
+            vendor,
+            renderer,
+            hasCanvas: Boolean(document.querySelector("canvas")),
+            hasHook: Boolean(
+              (window as unknown as { __PRESSMAKE__?: { getSnapshot?: unknown } }).__PRESSMAKE__
+                ?.getSnapshot,
+            ),
+          };
+        })
+        .catch(() => ({
+          webgl2Available: false,
+          vendor: undefined,
+          renderer: undefined,
+          hasCanvas: false,
+          hasHook: false,
+        }));
+
+      hookDetected = probe.hasHook;
+      hasCanvas = probe.hasCanvas;
+      env = {
+        browserName: "chromium",
+        browserVersion,
+        gpuBackend: probe.renderer
+          ? probe.renderer.slice(0, 80)
+          : probe.webgl2Available
+            ? "webgl2"
+            : "canvas2d",
+        ...(probe.vendor ? { gpuVendor: probe.vendor } : {}),
+        ...(probe.renderer ? { gpuRenderer: probe.renderer } : {}),
+        renderMode: classifyRenderMode(probe.renderer),
+        webgl2Available: probe.webgl2Available,
+        viewportId: vp.id,
+        viewportWidth: vp.width,
+        viewportHeight: vp.height,
+      };
+
+      if (!navigationError && hookDetected) {
+        const bootSnap = await readSnapshotSafe(page);
+        if (!bootSnap.ok) {
+          pageErrors.push(`[${vp.id}] Malformed __PRESSMAKE__ snapshot on boot: ${bootSnap.error}`);
+        } else {
+          smokeTick = bootSnap.snapshot.tick;
+          if (
+            bootSnap.snapshot.seed !== params.seed ||
+            bootSnap.snapshot.sceneId !== params.startSceneId
+          ) {
+            seedSceneMismatch = `Seed/scene mismatch: runtime=(seed=${bootSnap.snapshot.seed}, scene=${bootSnap.snapshot.sceneId}), expected=(seed=${params.seed}, scene=${params.startSceneId})`;
+          }
+        }
+      }
+
+      // Brief single smoke input tick (1 start click or 1 key press) to confirm live interactivity without crashing
+      if (!navigationError) {
+        try {
+          const startBtn = page.locator("#btn-start");
+          const hasStartBtn = (await startBtn.count()) > 0 && (await startBtn.first().isVisible());
+          if (hasStartBtn) {
+            await triggerRealStart(smokeContext, page, vp, trace);
+            await page.waitForTimeout(80);
+            if (!vp.hasTouch) {
+              trace.push({ tick: smokeTick ?? 1, action: "key_down", key: "Space" });
+              await page.keyboard.press("Space");
+              await page.waitForTimeout(60);
+            }
+          } else if (vp.hasTouch) {
+            trace.push({ tick: smokeTick ?? 0, action: "pointer_tap", xRatio: 0.5, yRatio: 0.5 });
+            await page.mouse.click(Math.round(vp.width * 0.5), Math.round(vp.height * 0.5));
+            await page.waitForTimeout(100);
+          } else {
+            trace.push({ tick: smokeTick ?? 0, action: "key_down", key: "Space" });
+            await page.keyboard.press("Space");
+            await page.waitForTimeout(100);
+          }
+        } catch (err) {
+          inputError = err instanceof Error ? err.message : String(err);
+        }
+      }
+
+      if (!navigationError && hookDetected) {
+        const afterSnap = await readSnapshotSafe(page);
+        if (!afterSnap.ok) {
+          pageErrors.push(`[${vp.id}] Malformed __PRESSMAKE__ snapshot after smoke input: ${afterSnap.error}`);
+        } else {
+          smokeTick = afterSnap.snapshot.tick;
+          if (
+            !seedSceneMismatch &&
+            (afterSnap.snapshot.seed !== params.seed ||
+              afterSnap.snapshot.sceneId !== params.startSceneId)
+          ) {
+            seedSceneMismatch = `Seed/scene mismatch: runtime=(seed=${afterSnap.snapshot.seed}, scene=${afterSnap.snapshot.sceneId}), expected=(seed=${params.seed}, scene=${params.startSceneId})`;
+          }
+        }
+      }
+
+      if (params.profile.engineId === "three-3d" || params.profile.requiresWebGL || params.profile.requireHardware3D) {
+        const canvasProbe = await page
+          .evaluate<GameplayCanvasProbe | null>(IN_PAGE_READ_GAMEPLAY_CANVAS_FN)
+          .catch(() => null);
+        if (canvasProbe) {
+          env = withGameplayCanvasEnvironment(env, canvasProbe);
+        }
+      }
+
+      const canvasRect = await readCanvasRect();
+      if (canvasRect) hasCanvas = true;
+      try {
+        const pngBytes = await page.screenshot({ path: frameSmoke });
+        const decoded = decodeStandardPngRgba(pngBytes);
+        capturedSmoke = true;
+        canvasCheck = assessNonBlankCanvasFrame(decoded, canvasRect, vp);
+      } catch (err) {
+        pageErrors.push(
+          `[${vp.id}] Failed to capture fast smoke evidence screenshot: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    } finally {
+      await smokeContext.close().catch(() => {});
+    }
+
+    const PAGE_LEVEL_PROXY_EGRESS =
+      /Blocked WebSocket\/protocol upgrade|\b(?:127\.0\.0\.1|localhost|\[::1\])\b/i;
+    for (const blocked of server.getBlockedEgress()) {
+      if (PAGE_LEVEL_PROXY_EGRESS.test(blocked)) {
+        consoleErrors.push(`[egress-proxy] ${blocked}`);
+      }
+    }
+
+    const tracePath = path.join(params.evidenceOutputDir, "trace.json");
+    await writeFile(
+      tracePath,
+      JSON.stringify({ seed: params.seed, fastSmoke: true, traceSteps: [{ viewportId: vp.id, steps: trace }] }, null, 2),
+      "utf8",
+    );
+
+    const storedFrame = capturedSmoke
+      ? formatStoredEvidencePath(frameSmoke, params.evidenceBaseDir)
+      : undefined;
+    const storedTracePath = formatStoredEvidencePath(tracePath, params.evidenceBaseDir);
+    const bootPassed =
+      !navigationError &&
+      !inputError &&
+      !seedSceneMismatch &&
+      pageErrors.length === 0 &&
+      consoleErrors.length === 0 &&
+      hasCanvas &&
+      (!params.profile.requiresPressMakeHook || hookDetected) &&
+      (!params.profile.requiresWebGL || env.webgl2Available);
+
+    const bootFailureReasons: string[] = [];
+    if (navigationError) bootFailureReasons.push(`Navigation failed: ${navigationError}`);
+    if (inputError) bootFailureReasons.push(`Smoke input failed: ${inputError}`);
+    if (seedSceneMismatch) bootFailureReasons.push(seedSceneMismatch);
+    if (!hasCanvas) bootFailureReasons.push("No <canvas> element rendered on boot");
+    if (params.profile.requiresPressMakeHook && !hookDetected) {
+      bootFailureReasons.push("window.__PRESSMAKE__ hook not detected");
+    }
+    if (params.profile.requiresWebGL && !env.webgl2Available) {
+      bootFailureReasons.push("WebGL2 unavailable on primary viewport");
+    }
+    if (pageErrors.length > 0 || consoleErrors.length > 0) {
+      bootFailureReasons.push(`Runtime errors: ${[...pageErrors, ...consoleErrors].join(" | ")}`);
+    }
+
+    const assertions: AssertionResult[] = [
+      {
+        id: "boot_no_errors",
+        viewportId: vp.id,
+        name: "Fast smoke boot cleanly without runtime errors and handle initial input",
+        mandatory: true,
+        passed: bootPassed,
+        ...(storedFrame ? { screenshotPath: storedFrame } : {}),
+        ...(smokeTick !== undefined ? { tick: smokeTick } : {}),
+        ...(bootPassed ? {} : { message: bootFailureReasons.join("; ") }),
+      },
+      {
+        id: "canvas_renders_non_blank",
+        viewportId: vp.id,
+        name: "Primary viewport canvas renders non-blank frame",
+        mandatory: true,
+        passed: capturedSmoke && canvasCheck.nonBlank,
+        ...(storedFrame ? { screenshotPath: storedFrame } : {}),
+        ...(smokeTick !== undefined ? { tick: smokeTick } : {}),
+        message:
+          capturedSmoke && canvasCheck.nonBlank
+            ? `Canvas rendered non-blank (${canvasCheck.distinctColorBins} color bins, spread=${canvasCheck.channelSpread})`
+            : (canvasCheck.reason ?? "Canvas appears blank or uniform"),
+      },
+    ];
+
+    const provisionalOk =
+      bootPassed && capturedSmoke && canvasCheck.nonBlank && pageErrors.length === 0 && consoleErrors.length === 0;
+
+    const candidateEvidence: PlaytestEvidence = {
+      evidenceId,
+      artifactDigestHex: params.artifact.artifactDigestHex,
+      testSuiteVersion: this.suiteVersion,
+      seed: params.seed,
+      startSceneId: params.startSceneId,
+      gameplayMode: params.profile.gameplayMode ?? "action",
+      hookDetected,
+      smokePromotionAuthorized: true,
+      verificationLevel: provisionalOk ? "boot_smoke_only" : "failed",
+      verificationTrack: "fast_tweak",
+      needsFullShipCheck: true,
+      promotable: provisionalOk,
+      environments: [env],
+      assertions,
+      contactSheetPaths: storedFrame ? [storedFrame] : [],
+      tracePath: storedTracePath,
+      consoleErrors,
+      waivedConsoleErrors,
+      pageErrors,
+      durationMs: Math.max(0, Date.now() - startMs),
+      createdAt: new Date().toISOString(),
+    };
+
+    const gate = evaluatePromotionGate(candidateEvidence, params.profile, {
+      artifactDigestHex: params.artifact.artifactDigestHex,
+      testSuiteVersion: this.suiteVersion,
+      seed: params.seed,
+      startSceneId: params.startSceneId,
+      allowFastTrackSmoke: true,
+    });
+
+    const finalEvidence = PlaytestEvidenceSchema.parse({
+      ...candidateEvidence,
+      promotable: gate.promotable,
+      verificationLevel: gate.promotable ? "boot_smoke_only" : "failed",
+    });
+
+    await writeFile(
+      path.join(params.evidenceOutputDir, "evidence.json"),
+      JSON.stringify(finalEvidence, null, 2),
+      "utf8",
+    );
+
+    return finalEvidence;
   }
 
   private async measureViewportCadence(

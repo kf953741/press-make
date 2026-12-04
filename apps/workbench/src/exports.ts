@@ -2,6 +2,7 @@ import type { PlayableAdMode } from "@pressmake/protocol";
 import type { WorkbenchAppContext } from "./app-context.js";
 import { el } from "./dom.js";
 import { setLocalizedText, type I18nKey, type I18nParams } from "./i18n.js";
+import { formatQrSvgDataUrl } from "./preview-stage.js";
 import { engineDisplayName, formatBytes } from "./state.js";
 import { isPortraitSkeleton } from "./template-catalog.js";
 import { formatPlayableAdBudgetBadge, validatePlayableCtaUrlInput } from "./workshop-helpers.js";
@@ -52,7 +53,9 @@ export function createExportPopover(context: ExportPopoverContext) {
   const t = (key: I18nKey, params?: I18nParams) => context.settings.t(key, params);
   const localizedText = (node: HTMLElement, key?: I18nKey, params?: I18nParams) => setLocalizedText(node, t, key, params);
 
-  const requests = { factory: 0, cloud: 0, quick: 0 };
+  const requests = { factory: 0, cloud: 0, quick: 0, share: 0 };
+  let fullShipCheckBusy = false;
+  const shipCheckVerifiedKeys = new Set<string>();
   function beginExportRequest(kind: keyof typeof requests): () => boolean {
     const seq = ++requests[kind];
     const sessionId = projectState.snapshot?.projectSessionId;
@@ -62,6 +65,8 @@ export function createExportPopover(context: ExportPopoverContext) {
 
   function invalidateProjectOperations(): void {
     requests.quick++;
+    requests.share++;
+    fullShipCheckBusy = false;
     closeExportFactoryModal();
     closeCloudPublishModal();
   }
@@ -140,21 +145,172 @@ export function createExportPopover(context: ExportPopoverContext) {
     }
   }
 
+  function renderShipCheckBannerState(
+    stateInfo: {
+      tone: "pass" | "warn" | "fail";
+      message: string;
+      showRunButton: boolean;
+    } | null,
+    target?: ReturnType<typeof getExportTarget>,
+  ): void {
+    const banner = dom.exportShipCheckBanner;
+    if (!banner) return;
+    if (!stateInfo) {
+      banner.classList.add("hidden");
+      banner.classList.remove("is-pass", "is-warn", "is-fail");
+      banner.replaceChildren();
+      return;
+    }
+    banner.classList.remove("hidden", "is-pass", "is-warn", "is-fail");
+    banner.classList.add(`is-${stateInfo.tone}`);
+    const textSpan = document.createElement("span");
+    textSpan.textContent = stateInfo.message;
+    const nodes: HTMLElement[] = [textSpan];
+    if (stateInfo.showRunButton && target?.revision) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.id = "btn-run-full-ship-check";
+      btn.className = "export-ship-check-btn";
+      btn.disabled = fullShipCheckBusy;
+      btn.textContent = fullShipCheckBusy ? "正在运行发布前全量体检…" : "运行发布前全量体检";
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        void handleRunFullShipVerification(target);
+      });
+      nodes.push(btn);
+    }
+    banner.replaceChildren(...nodes);
+  }
+
+  async function handleRunFullShipVerification(
+    target: NonNullable<ReturnType<typeof getExportTarget>>,
+  ): Promise<void> {
+    if (fullShipCheckBusy || !target.revision) return;
+    if (typeof desktop.runFullShipVerification !== "function") {
+      shell.showToast("当前宿主版本暂不支持按需全量体检", 3200);
+      return;
+    }
+    const current = beginExportRequest("share");
+    fullShipCheckBusy = true;
+    renderShipCheckBannerState(
+      { tone: "warn", message: "当前版本经快轨微调生成", showRunButton: true },
+      target,
+    );
+    try {
+      const res = await desktop.runFullShipVerification({
+        ...target.scope,
+        revision: target.revision,
+      });
+      if (!current()) return;
+      fullShipCheckBusy = false;
+      if (res.ok && !res.needsFullShipCheck) {
+        shipCheckVerifiedKeys.add(`${target.scope.projectSessionId}:${target.revision}`);
+        renderShipCheckBannerState(
+          { tone: "pass", message: "✅ 已通过双视口发布体检，可直接在线分享", showRunButton: false },
+          target,
+        );
+        await context.projects.refreshSnapshot(target.scope.projectSessionId);
+        shell.updateStatusChrome();
+        shell.showToast("✅ 已通过双视口发布体检，可直接在线分享", 3600);
+      } else {
+        const detail = res.reasons?.length ? `（${res.reasons.join("；")}）` : "";
+        renderShipCheckBannerState(
+          { tone: "fail", message: `发布前全量体检未通过${detail}`, showRunButton: true },
+          target,
+        );
+        shell.showToast(`发布前全量体检未通过${detail}`, 4200);
+      }
+    } catch (err) {
+      if (!current()) return;
+      fullShipCheckBusy = false;
+      const msg = err instanceof Error ? err.message : String(err);
+      renderShipCheckBannerState(
+        { tone: "fail", message: `发布前体检异常：${msg}`, showRunButton: true },
+        target,
+      );
+      shell.showToast(`发布前体检失败：${msg}`, 4200);
+    }
+  }
+
+  function refreshExportShipReadiness(target: ReturnType<typeof getExportTarget>): void {
+    const snap = projectState.snapshot;
+    if (!snap || !target?.revision) {
+      renderShipCheckBannerState(null);
+      return;
+    }
+    const revKey = `${target.scope.projectSessionId}:${target.revision}`;
+    const revRecord = snap.revisions.find((r) => r.revision === target.revision);
+    const revVerificationLevel = (revRecord as { verificationLevel?: string } | undefined)?.verificationLevel;
+    const localFastTrack =
+      !shipCheckVerifiedKeys.has(revKey) &&
+      Boolean(
+        revRecord?.needsFullShipCheck ||
+        revRecord?.verificationTrack === "fast_tweak" ||
+        revVerificationLevel === "boot_smoke_only",
+      );
+    if (localFastTrack) {
+      renderShipCheckBannerState(
+        { tone: "warn", message: "当前版本经快轨微调生成", showRunButton: true },
+        target,
+      );
+    } else {
+      renderShipCheckBannerState(
+        { tone: "pass", message: "✅ 已通过双视口发布体检，可直接在线分享", showRunButton: false },
+        target,
+      );
+    }
+
+    if (typeof desktop.getShareSummary !== "function") return;
+    const current = beginExportRequest("share");
+    void desktop
+      .getShareSummary({
+        ...target.scope,
+        revision: target.revision,
+      })
+      .then((summary) => {
+        if (!current()) return;
+        if (summary.readiness.recommendsFullShipCheck) {
+          shipCheckVerifiedKeys.delete(revKey);
+          const isFail = summary.readiness.status === "failed" || !summary.readiness.readyForInstantShare;
+          renderShipCheckBannerState(
+            {
+              tone: isFail ? "fail" : "warn",
+              message: isFail ? (summary.readiness.reasonZh || "当前版本尚未通过发布体检") : "当前版本经快轨微调生成",
+              showRunButton: true,
+            },
+            target,
+          );
+        } else if (summary.readiness.readyForInstantShare) {
+          shipCheckVerifiedKeys.add(revKey);
+          renderShipCheckBannerState(
+            { tone: "pass", message: "✅ 已通过双视口发布体检，可直接在线分享", showRunButton: false },
+            target,
+          );
+        }
+      })
+      .catch(() => {
+        // Keep immediate snapshot fallback banner when host share summary is unavailable.
+      });
+  }
+
   function renderExportPopover(): void {
     const target = getExportTarget();
     const canExportBuilt = Boolean(target?.revision);
     const isGodot = projectState.snapshot?.project.engineId === "godot-4";
+    const snap = projectState.snapshot;
+    const canLanShare = Boolean(snap && (stage.getCurrentPreview() || snap.pointers.previewRev !== null));
 
     dom.exportTargetLabel.textContent = target ? `导出目标：${target.label}` : "当前无法导出";
-    const snap = projectState.snapshot;
+    refreshExportShipReadiness(target);
     dom.btnExportVerifyTemplate.hidden = !target || canExportBuilt || !snap ||
       snap.project.skeletonId === "blank" || snap.project.engineId === "godot-4" || snap.busyByOtherProcess ||
       snap.pointers.previewRev !== null;
+    if (dom.btnExportLanShare) dom.btnExportLanShare.disabled = !canLanShare;
     dom.btnExportItchZip.disabled = !canExportBuilt;
     dom.btnExportSingleHtml.disabled = !canExportBuilt || isGodot;
     dom.exportSingleHtmlSub.textContent = isGodot
-      ? "Godot 4 项目请使用上方 itch.io ZIP"
-      : "双击离线可玩单文件 .html（Phaser / Three.js）";
+      ? "Godot 4 项目请使用下方 itch.io ZIP"
+      : "用浏览器打开即可离线试玩（Phaser / Three.js）";
     dom.btnExportMraidHtml.disabled = !canExportBuilt || isGodot;
     dom.exportMraidCtaInput.disabled = !canExportBuilt || isGodot;
     dom.exportMraidHtmlSub.textContent = isGodot
@@ -224,6 +380,8 @@ export function createExportPopover(context: ExportPopoverContext) {
   function renderGodotDesktopSection(): void {
     const target = getExportTarget();
     const isGodot = target?.engineId === "godot-4";
+    const showGodotSection = isGodot || Boolean(context.settings.isGodotSurfaceVisible?.());
+    dom.exportFactoryGodotSection?.classList.toggle("hidden", !showGodotSection);
     const enabled = isGodot && Boolean(target?.revision) && !exportFactoryBusy;
     localizedText(dom.godotDesktopAvailBadge, isGodot ? "export.godotReady" : "export.godotOnly");
     localizedText(dom.godotDesktopHint, isGodot ? "export.godotHint" : "export.godotOtherHint");
@@ -765,24 +923,61 @@ export function createExportPopover(context: ExportPopoverContext) {
       }
 
       if (res.url) {
-        const urlEl = document.createElement("span");
-        urlEl.className = "agent-muted";
-        localizedText(urlEl, "cloud.liveUrl", { url: res.url });
-        summary.appendChild(urlEl);
+        const liveUrl = res.url;
+        const projectTitle = projectState.snapshot?.project.name ?? target.slug;
+        const shareCopy = `我刚用 Press Make 做了可玩游戏「${projectTitle}」，打开链接就能直接玩：${liveUrl}`;
 
-        const actions = document.createElement("div");
-        actions.className = "export-summary-actions";
-        const btnCopy = document.createElement("button");
-        btnCopy.type = "button";
-        btnCopy.className = "outline-btn";
-        localizedText(btnCopy, "cloud.copyLink");
-        btnCopy.addEventListener("click", () => void shell.copyTextWithToast(res.url!, t("cloud.link")));
-        actions.appendChild(btnCopy);
-        if (/^https:\/\//i.test(res.url)) {
-          const liveUrl = res.url;
+        const shareCard = document.createElement("div");
+        shareCard.className = "cloud-share-card";
+        shareCard.dataset.shareResultCard = "true";
+
+        const shareHead = document.createElement("div");
+        shareHead.className = "cloud-share-head";
+        const shareTitle = document.createElement("strong");
+        shareTitle.className = "cloud-share-title";
+        localizedText(shareTitle, "cloud.shareReadyTitle");
+        shareHead.appendChild(shareTitle);
+        shareCard.appendChild(shareHead);
+
+        const shareMain = document.createElement("div");
+        shareMain.className = "cloud-share-main";
+        if (res.qrSvg) {
+          const qrImg = document.createElement("img");
+          qrImg.className = "cloud-share-qr";
+          qrImg.alt = "在线试玩二维码";
+          qrImg.src = formatQrSvgDataUrl(res.qrSvg);
+          shareMain.appendChild(qrImg);
+        }
+        const shareInfo = document.createElement("div");
+        shareInfo.className = "cloud-share-info";
+        const urlCode = document.createElement("code");
+        urlCode.className = "cloud-share-url";
+        urlCode.textContent = liveUrl;
+        shareInfo.appendChild(urlCode);
+
+        const shareActions = document.createElement("div");
+        shareActions.className = "cloud-share-actions";
+        const btnCopyShareLink = document.createElement("button");
+        btnCopyShareLink.type = "button";
+        btnCopyShareLink.className = "primary-btn";
+        btnCopyShareLink.dataset.shareAction = "copy-link";
+        localizedText(btnCopyShareLink, "cloud.copyShareLink");
+        btnCopyShareLink.addEventListener("click", () => void shell.copyTextWithToast(liveUrl, t("cloud.link")));
+        shareActions.appendChild(btnCopyShareLink);
+
+        const btnCopyShareCopy = document.createElement("button");
+        btnCopyShareCopy.type = "button";
+        btnCopyShareCopy.className = "outline-btn";
+        btnCopyShareCopy.dataset.shareAction = "copy-copy";
+        localizedText(btnCopyShareCopy, "cloud.copyShareCopy");
+        btnCopyShareCopy.addEventListener("click", () => void shell.copyTextWithToast(shareCopy, t("cloud.shareCopyLabel")));
+        shareActions.appendChild(btnCopyShareCopy);
+
+        if (/^https:\/\//i.test(liveUrl)) {
           const btnOpen = document.createElement("button");
           btnOpen.type = "button";
-          btnOpen.className = "primary-btn";
+          btnOpen.className = "outline-btn";
+          btnOpen.dataset.shareAction = "open-live";
           localizedText(btnOpen, "cloud.openGame");
           btnOpen.addEventListener("click", () => {
             if (typeof desktop.openExternalUrl === "function") {
@@ -791,9 +986,12 @@ export function createExportPopover(context: ExportPopoverContext) {
               void shell.copyTextWithToast(liveUrl, t("cloud.link"));
             }
           });
-          actions.appendChild(btnOpen);
+          shareActions.appendChild(btnOpen);
         }
-        summary.appendChild(actions);
+        shareInfo.appendChild(shareActions);
+        shareMain.appendChild(shareInfo);
+        shareCard.appendChild(shareMain);
+        nodes.push(shareCard);
       }
       if (res.outZipPath) {
         const zipEl = document.createElement("span");
@@ -908,6 +1106,14 @@ export function createExportPopover(context: ExportPopoverContext) {
       if (!snap || dom.btnExportVerifyTemplate.hidden) return;
       dom.exportPopover.classList.remove("open");
       void context.projects.runBackgroundV1Bootstrap(snap);
+    });
+    dom.btnExportLanShare?.addEventListener("click", () => {
+      dom.exportPopover.classList.remove("open");
+      if (dom.btnLanPreview && !dom.btnLanPreview.disabled) {
+        dom.btnLanPreview.click();
+      } else {
+        shell.showToast("请先打开可试玩的游戏版本，再生成手机扫码二维码", 3200);
+      }
     });
     dom.btnExportItchZip.addEventListener("click", () => {
       dom.exportPopover.classList.remove("open");

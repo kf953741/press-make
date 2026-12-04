@@ -1,0 +1,162 @@
+<!-- Projects Management Hub Modal -->
+<div class="modal-backdrop" id="projects-hub-modal" aria-hidden="true">
+  <div class="modal-card modal-card-wide" role="dialog" aria-modal="true" aria-labelledby="hub-modal-title">
+    <div class="modal-head">
+      <div>
+        <h3 id="hub-modal-title">全部项目</h3>
+        <p class="modal-sub" id="hub-modal-sub">查看、新建、打开、重命名、清理缓存或安全移入废纸篓删除</p>
+      </div>
+      <div style="display:flex;align-items:center;gap:8px;">
+        <button class="outline-btn" id="btn-hub-home" type="button">返回开始界面</button>
+        <button class="outline-btn" id="btn-hub-open-folder" type="button">打开本地文件夹…</button>
+        <button class="primary-btn" id="btn-hub-new-project" type="button">+ 新建项目</button>
+        <button class="icon-btn" id="btn-close-hub-modal" type="button" title="关闭">×</button>
+      </div>
+    </div>
+
+    <div class="hub-toolbar">
+      <input id="hub-search-input" class="text-field hub-search" type="text" placeholder="搜索项目名称或路径…" />
+      <div class="hub-filter-pills" id="hub-filter-pills">
+        <button class="filter-pill active" data-engine-filter="all" type="button">全部</button>
+        <button class="filter-pill" data-engine-filter="phaser-2d" type="button">Phaser 2D</button>
+        <button class="filter-pill" data-engine-filter="three-3d" type="button">Three.js 3D</button>
+        <button class="filter-pill" data-engine-filter="godot-4" type="button">Godot 4</button>
+      </div>
+      <select id="hub-sort-select" class="text-field hub-sort">
+        <option value="updated">最近更新</option>
+        <option value="name">名称 A-Z</option>
+        <option value="size">磁盘占用</option>
+      </select>
+    </div>
+
+    <div class="modal-body hub-body">
+      <div class="hub-grid" id="hub-project-grid"></div>
+    </div>
+  </div>
+</div>
+
+<!-- New Project Modal (Multi-Engine + Template Gallery + Location Picker) -->
+<div class="modal-backdrop" id="new-project-modal" aria-hidden="true">
+  <div class="modal-card modal-card-new-proj" role="dialog" aria-modal="true" aria-labelledby="new-proj-modal-title">
+    <div class="modal-head">
+      <div>
+        <h3 id="new-proj-modal-title">新建游戏项目</h3>
+        <p class="modal-sub">支持从纯净空白项目零起步，或基于内置演示模板快速体验</p>
+      </div>
+      <button class="icon-btn" id="btn-close-new-proj-modal" type="button" title="关闭">×</button>
+    </div>
+
+    <div class="modal-body" id="new-proj-modal-body">
+      <label class="field-label">
+        <span>项目名称</span>
+        <input id="inp-new-proj-name" class="text-field" type="text" maxlength="80" placeholder="例如：My 2D Game" />
+      </label>
+      <div class="field-label">
+        <div class="new-proj-prompt-head">
+          <label for="inp-new-proj-prompt" data-i18n="newProj.ideaLabel">你的游戏创意（可选）</label>
+          <div class="new-proj-prompt-actions">
+            <label
+              class="new-proj-auto-enhance-toggle"
+              title="开启后，在空白项目首轮发送简短想法时自动扩写为导演级 Prompt；后续微调或长 Prompt 自动跳过"
+              data-i18n-title="composer.autoEnhanceTitle"
+            >
+              <input id="chk-new-proj-auto-enhance" type="checkbox" checked />
+              <span data-i18n="newProj.autoEnhance">首轮短句自动扩写</span>
+            </label>
+            <button
+              class="quiet-btn new-proj-enhance-btn"
+              id="btn-new-proj-enhance"
+              type="button"
+              title="把一句话创意扩写为可直接生成的完整导演级 Prompt（首帧镜头、配色、地标、角色、手感与自检清单），生成前可自由修改"
+              data-i18n="newProj.enhance"
+              data-i18n-title="newProj.enhanceTitle"
+            >
+              ✨ AI 扩写导演级 Prompt
+            </button>
+            <button
+              class="quiet-btn new-proj-enhance-undo-btn hidden"
+              id="btn-new-proj-enhance-undo"
+              type="button"
+              title="一键还原扩写前的原始文本"
+              data-i18n="newProj.enhanceUndo"
+              data-i18n-title="composer.enhanceUndoTitle"
+            >
+              撤销
+            </button>
+          </div>
+        </div>
+        <textarea
+          id="inp-new-proj-prompt"
+          class="text-field new-proj-prompt-textarea"
+          rows="3"
+          placeholder="例如：经营一家深夜修表铺，转动齿轮找出故障，听见怀表重新走动"
+        ></textarea>
+      </div>
+
+      <div class="field-label">
+        <span>起始方式</span>
+        <div class="starter-mode-grid" id="new-proj-starter-grid">
+          <button class="engine-card selected" type="button" data-starter-mode="blank">
+            <div class="engine-card-head">
+              <span class="engine-card-name">空白项目</span>
+              <span class="secret-badge">从零开始</span>
+            </div>
+            <span class="engine-card-desc">纯净最小引擎骨架，无预设玩法、素材或锁定规则，直接由 AI 或代码从 0 构建</span>
+          </button>
+          <button class="engine-card" type="button" data-starter-mode="template">
+            <div class="engine-card-head">
+              <span class="engine-card-name">演示模板</span>
+              <span class="secret-badge" id="new-proj-template-badge">推荐入门</span>
+            </div>
+            <span class="engine-card-desc">附带可试玩的示例游戏与调参滑条，适合免 Key 体验热调与 A/B 对比</span>
+          </button>
+        </div>
+      </div>
+
+      <div class="field-label">
+        <span id="new-proj-engine-label">选择游戏引擎</span>
+        <div class="engine-card-grid" id="new-proj-engine-grid"></div>
+      </div>
+
+      <div class="field-label hidden" id="new-proj-template-section">
+        <div class="template-section-head">
+          <span>选择可玩演示模板</span>
+          <span class="agent-muted" id="new-proj-template-count">开箱即玩 · 支持实时调参与 AI 二创</span>
+        </div>
+        <div class="template-gallery-grid" id="new-proj-template-grid"></div>
+      </div>
+
+      <details class="advanced-loc-details" id="new-proj-loc-details">
+        <summary>
+          <span>保存位置</span>
+          <span class="agent-muted" id="new-proj-loc-summary">默认项目目录（点击可修改）</span>
+        </summary>
+        <div class="field-label">
+          <div class="location-choice">
+            <label class="toggle-row">
+              <input type="radio" name="new-proj-loc" id="rad-loc-managed" value="managed" checked />
+              <span>默认项目目录</span>
+            </label>
+            <label class="toggle-row">
+              <input type="radio" name="new-proj-loc" id="rad-loc-custom" value="custom" />
+              <span>自定义空文件夹</span>
+            </label>
+          </div>
+          <div class="secret-row" id="new-proj-custom-dir-row">
+            <input id="inp-new-proj-dir" class="text-field" type="text" readonly placeholder="将保存在 PressMakeProjects 托管目录" />
+            <button class="outline-btn hidden" id="btn-pick-new-proj-dir" type="button">选择文件夹…</button>
+          </div>
+        </div>
+      </details>
+    </div>
+
+    <p class="new-proj-create-error hidden" id="new-proj-create-error" role="alert" tabindex="-1"></p>
+    <div class="modal-foot">
+      <span class="agent-muted" id="new-proj-foot-hint" role="status">纯净空白骨架，创建后直接用 AI 对话或代码标签从零开始创作</span>
+      <div style="display:flex;gap:8px;">
+        <button class="outline-btn" id="btn-cancel-new-proj" type="button">取消</button>
+        <button class="primary-btn" id="btn-confirm-new-proj" type="button">创建项目</button>
+      </div>
+    </div>
+  </div>
+</div>

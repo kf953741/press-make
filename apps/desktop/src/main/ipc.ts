@@ -41,6 +41,7 @@ import {
   GetProjectStorageStatsRequestSchema,
   GetRevisionEvidenceRequestSchema,
   GetRevisionSummaryRequestSchema,
+  GetShareSummaryRequestSchema,
   ImportLocalAssetRequestSchema,
   ListProjectSkillsRequestSchema,
   ListWorkspaceFilesRequestSchema,
@@ -52,8 +53,10 @@ import {
   RenameProjectRequestSchema,
   ResetChatSessionRequestSchema,
   ResolveExternalWorkspaceChangesRequestSchema,
+  RunFullShipVerificationRequestSchema,
   STUDIO_ENGINE_CATALOG,
   SaveProjectSkillRequestSchema,
+  SetEnginePluginEnabledRequestSchema,
   SetProviderSecretRequestSchema,
   SetDeploySecretRequestSchema,
   StartDraftPreviewRequestSchema,
@@ -73,19 +76,24 @@ import {
   GitHubPagesDeployAdapter,
   S3R2DeployAdapter,
   assertStrictHttpsUrl,
+  computeOnboardingCapabilities,
   criticalPublishAssetPaths,
   defaultSkeletonForEngine,
   getExportTargetProfile,
   inferEngineIdForSkeleton,
+  normalizeEnginePluginState,
   type BuildDraftPreviewResult,
   type DeployReceipt,
   type DeployCredentialProviderId,
+  type EnginePluginsResponse,
   type ReadSealedArtifactEntriesResult,
+  type RunFullShipVerificationRpcResult,
   type ExportTargetId,
   type PreviewSessionInfo,
   type CompactChatSessionResult,
   type SecretStore,
   type StudioProjectSnapshot,
+  type StudioShareSummaryResult,
 } from "@pressmake/studio-host/main";
 import {
   discoverBlenderCli,
@@ -149,7 +157,11 @@ import {
   type ManagedProjectSummary,
 } from "../shared/ipc-contract.js";
 import { StageFrameCaptureSession, type FrameSubscriptionWebContents } from "./stage-capture.js";
-import { redactStructuredStrings, type DesktopAiRuntime } from "./ai-runtime.js";
+import {
+  detectManagedCloudGateway,
+  redactStructuredStrings,
+  type DesktopAiRuntime,
+} from "./ai-runtime.js";
 import type { GameServicesBroker, GameServicesProjectGrant } from "./game-services.js";
 import { checkForAppUpdates } from "./release-check.js";
 import {
@@ -352,13 +364,17 @@ export function registerDesktopIpc(params: {
     string,
     { requestedKey: string; realPath: string }
   >();
+  const userDataDir =
+    typeof app.getPath === "function"
+      ? app.getPath("userData")
+      : path.dirname(params.managedProjectsRoot);
   const recentStore = new RecentProjectsStore(
-    params.recentProjectsFilePath ??
-      path.join(
-        typeof app.getPath === "function" ? app.getPath("userData") : path.dirname(params.managedProjectsRoot),
-        "recent-projects.json",
-      ),
+    params.recentProjectsFilePath ?? path.join(userDataDir, "recent-projects.json"),
   );
+  const enginePluginsStatePath = path.join(userDataDir, "engine-plugins.json");
+  let enginePluginsSynced = false;
+  const publishedUrlsByRevision = new Map<string, string>();
+  let cachedBlenderProbe: { checkedAt: number; installed: boolean } | null = null;
   let activePreviewOrigin: string | null = null;
   let activePreviewIsDraft = false;
   const inFlightMutatingTurns = new Set<symbol>();
@@ -1212,6 +1228,40 @@ export function registerDesktopIpc(params: {
     });
   });
 
+  handle(IPC_CHANNELS.runFullShipVerification, async (_ev, rawReq) => {
+    const req = RunFullShipVerificationRequestSchema.parse(rawReq);
+    const projectSessionId = currentSessionFor(req);
+    const res = await trackMutatingTurn(() =>
+      params.worker.call<RunFullShipVerificationRpcResult>(
+        "runFullShipVerification",
+        { ...req, projectSessionId },
+        300_000,
+      ),
+    );
+    const snap = res.snapshot as StudioProjectSnapshot | undefined;
+    if (snap && activeProject?.projectSessionId === snap.projectSessionId) {
+      activeProject = snap;
+    }
+    return res;
+  });
+
+  handle(IPC_CHANNELS.getShareSummary, async (_ev, rawReq) => {
+    const req = GetShareSummaryRequestSchema.parse(rawReq);
+    const projectSessionId = currentSessionFor(req);
+    const configuredDeployProviders = await listDeployCredentialIds();
+    const targetRevision = req.revision ?? activeProject?.pointers?.previewRev ?? null;
+    const rememberedUrl =
+      !req.deployedUrl && targetRevision !== null
+        ? publishedUrlsByRevision.get(`${projectSessionId}:${targetRevision}`)
+        : undefined;
+    return params.worker.call<StudioShareSummaryResult>("getShareSummary", {
+      ...req,
+      ...(rememberedUrl ? { deployedUrl: rememberedUrl } : {}),
+      projectSessionId,
+      configuredDeployProviders,
+    });
+  });
+
   handle(IPC_CHANNELS.getRevisionEvidence, async (_ev, rawReq) => {
     const req = GetRevisionEvidenceRequestSchema.parse(rawReq);
     const projectSessionId = currentSessionFor(req);
@@ -1437,6 +1487,9 @@ export function registerDesktopIpc(params: {
       }
 
       if (receipt.verifiedLive === true) {
+        if (receipt.liveUrl) {
+          publishedUrlsByRevision.set(`${projectSessionId}:${req.revision}`, receipt.liveUrl);
+        }
         if (activeProject?.projectSessionId === projectSessionId) {
           const updated = await params.worker.call<StudioProjectSnapshot>("markRevisionPublished", {
             projectId: req.projectId,
@@ -1929,7 +1982,124 @@ export function registerDesktopIpc(params: {
     return params.worker.call("pruneProjectCache", { ...req, projectSessionId });
   });
 
+  const readPersistedEnginePlugins = async (): Promise<string[]> => {
+    try {
+      const raw = await readFile(enginePluginsStatePath, "utf8");
+      return normalizeEnginePluginState(JSON.parse(raw)).enabledPlugins;
+    } catch {
+      return [];
+    }
+  };
+
+  const persistEnginePlugins = async (enabledPlugins: readonly string[]): Promise<void> => {
+    const normalized = normalizeEnginePluginState({ enabledPlugins });
+    await mkdir(path.dirname(enginePluginsStatePath), { recursive: true });
+    await writeFileAtomicBytes(
+      enginePluginsStatePath,
+      Buffer.from(JSON.stringify(normalized, null, 2), "utf8"),
+    );
+  };
+
+  const loadEnginePlugins = async (): Promise<EnginePluginsResponse> => {
+    let current = await params.worker.call<EnginePluginsResponse>("getEnginePlugins");
+    if (!enginePluginsSynced) {
+      enginePluginsSynced = true;
+      const persisted = await readPersistedEnginePlugins();
+      for (const pluginId of persisted) {
+        if (!current.enabledPlugins.includes(pluginId)) {
+          current = await params.worker.call<EnginePluginsResponse>("setEnginePluginEnabled", {
+            pluginId,
+            enabled: true,
+          });
+        }
+      }
+    }
+    return current;
+  };
+
+  const probeBlenderInstalledCached = async (): Promise<boolean> => {
+    const now = Date.now();
+    if (cachedBlenderProbe && now - cachedBlenderProbe.checkedAt < 60_000) {
+      return cachedBlenderProbe.installed;
+    }
+    try {
+      const status = await discoverBlenderCli({ signal: AbortSignal.timeout(4_000) });
+      const installed = Boolean(status.found && status.compatible);
+      cachedBlenderProbe = { checkedAt: now, installed };
+      return installed;
+    } catch {
+      cachedBlenderProbe = { checkedAt: now, installed: false };
+      return false;
+    }
+  };
+
   handle(IPC_CHANNELS.listEngineCatalog, () => [...STUDIO_ENGINE_CATALOG]);
+
+  handle(IPC_CHANNELS.getEnginePlugins, () => loadEnginePlugins());
+
+  handle(IPC_CHANNELS.setEnginePluginEnabled, async (_ev, rawReq) => {
+    const req = SetEnginePluginEnabledRequestSchema.parse(rawReq);
+    enginePluginsSynced = true;
+    const updated = await params.worker.call<EnginePluginsResponse>("setEnginePluginEnabled", req);
+    await persistEnginePlugins(updated.enabledPlugins).catch(() => {});
+    return updated;
+  });
+
+  handle(IPC_CHANNELS.getOnboardingCapabilities, async () => {
+    const [
+      aiSettings,
+      configuredAiProviders,
+      configuredDeployProviders,
+      codexStatus,
+      claudeStatus,
+      blenderInstalled,
+      godotStatus,
+      enginePlugins,
+    ] = await Promise.all([
+      params.aiRuntime
+        ? params.aiRuntime.getSettings().catch(() => AiSettingsSchema.parse({}))
+        : Promise.resolve(AiSettingsSchema.parse({})),
+      listAiCredentialIds().catch(() => [] as string[]),
+      listDeployCredentialIds().catch(() => [] as string[]),
+      params.aiRuntime ? params.aiRuntime.probeCodex().catch(() => null) : Promise.resolve(null),
+      params.aiRuntime ? params.aiRuntime.probeClaudeCode().catch(() => null) : Promise.resolve(null),
+      probeBlenderInstalledCached(),
+      params.godotService ? params.godotService.probeStatus().catch(() => null) : Promise.resolve(null),
+      loadEnginePlugins().catch(async () => ({
+        plugins: [],
+        enabledPlugins: await readPersistedEnginePlugins(),
+      })),
+    ]);
+    const managedCloud = detectManagedCloudGateway(aiSettings, process.env);
+    const activeProjectEngineId = activeProject?.project.engineId ?? null;
+    const godotEnabled =
+      enginePlugins.enabledPlugins.includes("godot-4") || activeProjectEngineId === "godot-4";
+    const capabilities = computeOnboardingCapabilities({
+      env: process.env,
+      activeEngine: aiSettings.activeEngine,
+      ...(managedCloud.gatewayUrl ? { managedGatewayUrl: managedCloud.gatewayUrl } : {}),
+      managedCloudConfigured: managedCloud.configured,
+      configuredCustomPresets: managedCloud.customPresets,
+      configuredAiProviders,
+      configuredDeployProviders,
+      codexCliDetected: Boolean(codexStatus?.found && codexStatus.compatible && codexStatus.signedIn),
+      claudeCodeDetected: Boolean(
+        claudeStatus?.found && claudeStatus.compatible && claudeStatus.signedIn,
+      ),
+      blenderInstalled,
+      godotInstalled: Boolean(godotStatus?.found),
+      godotEnabled,
+      activeProjectEngineId,
+    });
+    return {
+      ...capabilities,
+      quickStartSteps: capabilities.quickStartSteps.map((step) => ({
+        ...step,
+        detailZh: step.descriptionZh,
+        done: false,
+      })),
+    };
+  });
 
   handle(IPC_CHANNELS.probeGodotStatus, async (_ev, rawReq) => {
     const generation = ++godotStatusGeneration;

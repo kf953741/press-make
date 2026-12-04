@@ -136,7 +136,7 @@ it("binds skill drafts and Art Style Bible fields to the current project/session
         },
       });
     }, { previewOrigin });
-    await page.goto(origin);
+    await page.goto(`${origin}/?uiMode=developer`);
     await page.evaluate(() => (window as unknown as M10Window).__PM_WORKBENCH_TEST__.waitForInit());
 
     const composer = page.locator("#composer-input");

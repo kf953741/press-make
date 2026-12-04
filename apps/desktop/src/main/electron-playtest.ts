@@ -40,6 +40,7 @@ import {
   recoverGenericControlCoverage,
   GENERIC_IDLE_REPLAY_BUDGET_MS,
   finalizeGatedEvidence,
+  formatStoredEvidencePath,
   executeGameSelfTests,
   IN_PAGE_INSTALL_HOST_AUDIO_PROBE_FN,
   assessExperienceResult, replayControlDuration, replayExperience,
@@ -76,6 +77,119 @@ const TRACE_PLAYTEST = process.env.PRESSMAKE_SMOKE_TEST === "1";
 function tracePt(startMs: number, tag: string, msg: string): void {
   if (!TRACE_PLAYTEST) return;
   console.log(`[playtest +${Date.now() - startMs}ms] [${tag}] ${msg}`);
+}
+
+export interface ElectronCanvasFrameRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  backingWidth: number;
+  backingHeight: number;
+}
+
+export interface ElectronNonBlankCanvasAssessment {
+  nonBlank: boolean;
+  distinctColorBins: number;
+  channelSpread: number;
+  sampledPixels: number;
+  reason?: string;
+}
+
+export function assessFastSmokeCanvasFrame(
+  decoded: { width: number; height: number; channels: number; pixels: Uint8Array },
+  canvasRect: ElectronCanvasFrameRect | null,
+  viewport: Pick<ViewportPreset, "width" | "height">,
+): ElectronNonBlankCanvasAssessment {
+  if (!canvasRect || canvasRect.width <= 0 || canvasRect.height <= 0) {
+    return {
+      nonBlank: false,
+      distinctColorBins: 0,
+      channelSpread: 0,
+      sampledPixels: 0,
+      reason: "No visible <canvas> element with positive CSS dimensions",
+    };
+  }
+  if (canvasRect.backingWidth <= 0 || canvasRect.backingHeight <= 0) {
+    return {
+      nonBlank: false,
+      distinctColorBins: 0,
+      channelSpread: 0,
+      sampledPixels: 0,
+      reason: "<canvas> backing store has zero dimensions",
+    };
+  }
+  if (decoded.width <= 0 || decoded.height <= 0 || decoded.channels < 3) {
+    return {
+      nonBlank: false,
+      distinctColorBins: 0,
+      channelSpread: 0,
+      sampledPixels: 0,
+      reason: "Decoded screenshot image has invalid dimensions",
+    };
+  }
+  const scaleX = viewport.width > 0 ? decoded.width / viewport.width : 1;
+  const scaleY = viewport.height > 0 ? decoded.height / viewport.height : 1;
+  const minX = Math.max(0, Math.min(decoded.width - 1, Math.floor(canvasRect.x * scaleX)));
+  const minY = Math.max(0, Math.min(decoded.height - 1, Math.floor(canvasRect.y * scaleY)));
+  const maxX = Math.max(
+    minX,
+    Math.min(decoded.width - 1, Math.ceil((canvasRect.x + canvasRect.width) * scaleX) - 1),
+  );
+  const maxY = Math.max(
+    minY,
+    Math.min(decoded.height - 1, Math.ceil((canvasRect.y + canvasRect.height) * scaleY) - 1),
+  );
+  const regionW = maxX - minX + 1;
+  const regionH = maxY - minY + 1;
+  if (regionW <= 0 || regionH <= 0) {
+    return {
+      nonBlank: false,
+      distinctColorBins: 0,
+      channelSpread: 0,
+      sampledPixels: 0,
+      reason: "<canvas> region falls completely outside the captured viewport",
+    };
+  }
+  const stepX = Math.max(1, Math.floor(regionW / 48));
+  const stepY = Math.max(1, Math.floor(regionH / 48));
+  const bins = new Set<number>();
+  let minR = 255;
+  let maxR = 0;
+  let minG = 255;
+  let maxG = 0;
+  let minB = 255;
+  let maxB = 0;
+  let sampledPixels = 0;
+  for (let y = minY; y <= maxY; y += stepY) {
+    for (let x = minX; x <= maxX; x += stepX) {
+      const idx = (y * decoded.width + x) * decoded.channels;
+      const r = decoded.pixels[idx] ?? 0;
+      const g = decoded.pixels[idx + 1] ?? 0;
+      const b = decoded.pixels[idx + 2] ?? 0;
+      sampledPixels += 1;
+      if (r < minR) minR = r;
+      if (r > maxR) maxR = r;
+      if (g < minG) minG = g;
+      if (g > maxG) maxG = g;
+      if (b < minB) minB = b;
+      if (b > maxB) maxB = b;
+      bins.add(((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3));
+    }
+  }
+  const channelSpread = (maxR - minR) + (maxG - minG) + (maxB - minB);
+  const nonBlank = sampledPixels > 0 && (bins.size >= 2 || channelSpread >= 12);
+  return {
+    nonBlank,
+    distinctColorBins: bins.size,
+    channelSpread,
+    sampledPixels,
+    ...(nonBlank
+      ? {}
+      : {
+          reason: `Canvas appears blank or uniform (distinctColorBins=${bins.size}, channelSpread=${channelSpread})`,
+        }),
+  };
 }
 
 interface ElementCenterResult {
@@ -154,6 +268,7 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
     startSceneId: string;
     evidenceOutputDir: string;
     evidenceBaseDir?: string;
+    fastSmoke?: boolean;
     signal?: AbortSignal;
   }): Promise<PlaytestEvidence> {
     if (params.signal?.aborted) {
@@ -197,6 +312,17 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
       effectiveSignal.throwIfAborted();
 
       const browserVersion = process.versions.chrome || "unknown";
+      if (params.fastSmoke) {
+        return await this.runFastSmoke({
+          params,
+          browserVersion,
+          server,
+          framesDir,
+          startMs,
+          activeHandles,
+          signal: effectiveSignal,
+        });
+      }
       const environments: RuntimeEnvironmentInfo[] = [];
       const qualityRuns: ViewportQuality[] = [];
       const assertions: AssertionResult[] = [];
@@ -304,6 +430,382 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
       await Promise.allSettled([...activeHandles].map((handle) => handle.close()));
       await server?.close().catch(() => {});
     }
+  }
+
+  private async runFastSmoke(ctx: {
+    params: {
+      artifact: BuiltArtifact;
+      profile: PlaytestProfile;
+      seed: number;
+      startSceneId: string;
+      evidenceOutputDir: string;
+      evidenceBaseDir?: string;
+    };
+    browserVersion: string;
+    server: SealedArtifactServer;
+    framesDir: string;
+    startMs: number;
+    activeHandles: Set<ElectronPlaytestPageHandle>;
+    signal: AbortSignal;
+  }): Promise<PlaytestEvidence> {
+    const { params, browserVersion, server, framesDir, startMs, activeHandles, signal } = ctx;
+    const vp = params.profile.viewports[0];
+    if (!vp) {
+      throw new Error("PlaytestProfile has no viewports for fastSmoke");
+    }
+    const evidenceId = `ev-${randomUUID()}`;
+    const allowedOrigin = new URL(server.baseUrl).origin;
+    const url = `${server.baseUrl}/?seed=${params.seed}&scene=${encodeURIComponent(params.startSceneId)}`;
+    const consoleErrors: string[] = [];
+    const waivedConsoleErrors: string[] = [];
+    const pageErrors: string[] = [];
+    const trace: InputTraceStep[] = [];
+    const frameSmoke = path.join(framesDir, `01-${vp.id}-smoke.png`);
+    let navigationError: string | undefined;
+    let inputError: string | undefined;
+    let seedSceneMismatch: string | undefined;
+    let hookDetected = false;
+    let hasCanvas = false;
+    let smokeTick: number | undefined;
+    let capturedSmoke = false;
+    let env: RuntimeEnvironmentInfo = {
+      browserName: "chromium",
+      browserVersion,
+      gpuBackend: "unknown",
+      renderMode: "unknown",
+      webgl2Available: false,
+      viewportId: vp.id,
+      viewportWidth: vp.width,
+      viewportHeight: vp.height,
+    };
+    let canvasCheck: ElectronNonBlankCanvasAssessment = {
+      nonBlank: false,
+      distinctColorBins: 0,
+      channelSpread: 0,
+      sampledPixels: 0,
+      reason: "Screenshot was not captured",
+    };
+
+    const handle = await this.openIsolatedPage({
+      startMs,
+      tag: `${vp.id}:smoke`,
+      viewport: vp,
+      allowedOrigin,
+      profile: params.profile,
+      consoleErrors,
+      waivedConsoleErrors,
+      pageErrors,
+      activeHandles,
+      signal,
+    });
+    try {
+      try {
+        handle.resetPaintCache();
+        await navigateWithTimeout(handle, url, params.profile.bootTimeoutMs, signal);
+      } catch (err) {
+        if ((err as Error).name === "AbortError") throw err;
+        navigationError = err instanceof Error ? err.message : String(err);
+        pageErrors.push(`[${vp.id}] Navigation failed: ${navigationError}`);
+      }
+
+      if (!navigationError) {
+        await waitForBootReady(
+          handle,
+          Math.min(params.profile.bootTimeoutMs, 6_000),
+          params.profile.requiresPressMakeHook,
+          signal,
+        );
+        await sleep(140, signal);
+      }
+
+      const probe: RuntimeProbeResult = await evalJson<RuntimeProbeResult>(
+        handle,
+        IN_PAGE_PROBE_RUNTIME_FN,
+        signal,
+      ).catch((err) => {
+        if ((err as Error).name === "AbortError") throw err;
+        return {
+          webgl2Available: false,
+          scrollW: 0,
+          clientW: 0,
+          hasCanvas: false,
+          hasHook: false,
+        };
+      });
+
+      hookDetected = probe.hasHook;
+      hasCanvas = probe.hasCanvas;
+      env = {
+        browserName: "chromium",
+        browserVersion,
+        gpuBackend: probe.renderer
+          ? probe.renderer.slice(0, 80)
+          : probe.webgl2Available
+            ? "webgl2"
+            : "canvas2d",
+        ...(probe.vendor ? { gpuVendor: probe.vendor } : {}),
+        ...(probe.renderer ? { gpuRenderer: probe.renderer } : {}),
+        renderMode: classifyRenderMode(probe.renderer),
+        webgl2Available: probe.webgl2Available,
+        viewportId: vp.id,
+        viewportWidth: vp.width,
+        viewportHeight: vp.height,
+      };
+
+      if (!navigationError && hookDetected) {
+        const bootSnap = await readSnapshotSafe(handle, signal);
+        if (!bootSnap.ok) {
+          pageErrors.push(`[${vp.id}] Malformed __PRESSMAKE__ snapshot on boot: ${bootSnap.error}`);
+        } else {
+          smokeTick = bootSnap.snapshot.tick;
+          if (
+            bootSnap.snapshot.seed !== params.seed ||
+            bootSnap.snapshot.sceneId !== params.startSceneId
+          ) {
+            seedSceneMismatch = `Seed/scene mismatch: runtime=(seed=${bootSnap.snapshot.seed}, scene=${bootSnap.snapshot.sceneId}), expected=(seed=${params.seed}, scene=${params.startSceneId})`;
+          }
+        }
+      }
+
+      if (!navigationError) {
+        try {
+          const startLoc = await locateElementCenter(handle, "#btn-start", signal).catch(() => ({
+            found: false,
+            visible: false,
+            enabled: false,
+            x: 0,
+            y: 0,
+          }));
+          if (startLoc.found && startLoc.visible) {
+            await triggerRealStart(handle, vp, trace, signal);
+            await sleep(80, signal);
+            if (!vp.hasTouch) {
+              trace.push({ tick: smokeTick ?? 1, action: "key_down", key: "Space" });
+              await cdpKeyEvent(handle, "rawKeyDown", "Space", signal);
+              await sleep(40, signal);
+              await cdpKeyEvent(handle, "keyUp", "Space", signal);
+              trace.push({ tick: smokeTick ?? 1, action: "key_up", key: "Space" });
+              await sleep(40, signal);
+            }
+          } else if (vp.hasTouch) {
+            trace.push({ tick: smokeTick ?? 0, action: "pointer_tap", xRatio: 0.5, yRatio: 0.5 });
+            await cdpTouchHold(handle, Math.round(vp.width * 0.5), Math.round(vp.height * 0.5), 45, signal);
+            await sleep(80, signal);
+          } else {
+            trace.push({ tick: smokeTick ?? 0, action: "key_down", key: "Space" });
+            await cdpKeyEvent(handle, "rawKeyDown", "Space", signal);
+            await sleep(45, signal);
+            await cdpKeyEvent(handle, "keyUp", "Space", signal);
+            trace.push({ tick: smokeTick ?? 0, action: "key_up", key: "Space" });
+            await sleep(80, signal);
+          }
+        } catch (err) {
+          if ((err as Error).name === "AbortError") throw err;
+          inputError = err instanceof Error ? err.message : String(err);
+        }
+      }
+
+      if (!navigationError && hookDetected) {
+        const afterSnap = await readSnapshotSafe(handle, signal);
+        if (!afterSnap.ok) {
+          pageErrors.push(`[${vp.id}] Malformed __PRESSMAKE__ snapshot after smoke input: ${afterSnap.error}`);
+        } else {
+          smokeTick = afterSnap.snapshot.tick;
+          if (
+            !seedSceneMismatch &&
+            (afterSnap.snapshot.seed !== params.seed ||
+              afterSnap.snapshot.sceneId !== params.startSceneId)
+          ) {
+            seedSceneMismatch = `Seed/scene mismatch: runtime=(seed=${afterSnap.snapshot.seed}, scene=${afterSnap.snapshot.sceneId}), expected=(seed=${params.seed}, scene=${params.startSceneId})`;
+          }
+        }
+      }
+
+      if (
+        params.profile.engineId === "three-3d" ||
+        params.profile.requiresWebGL ||
+        params.profile.requireHardware3D
+      ) {
+        const canvasProbe = await evalJson<GameplayCanvasProbe | null>(
+          handle,
+          IN_PAGE_READ_GAMEPLAY_CANVAS_FN,
+          signal,
+        ).catch((err) => {
+          if ((err as Error).name === "AbortError") throw err;
+          return null;
+        });
+        if (canvasProbe) {
+          env = withGameplayCanvasEnvironment(env, canvasProbe);
+        }
+      }
+
+      const canvasRect = await evalJson<ElectronCanvasFrameRect | null>(
+        handle,
+        `(() => {
+          const canvases = Array.from(document.querySelectorAll("canvas"));
+          let best = null;
+          let bestArea = 0;
+          for (const c of canvases) {
+            const r = c.getBoundingClientRect();
+            const area = Math.max(0, r.width) * Math.max(0, r.height);
+            if (area > bestArea) {
+              bestArea = area;
+              best = { x: r.left, y: r.top, width: r.width, height: r.height, backingWidth: c.width, backingHeight: c.height };
+            }
+          }
+          return best;
+        })()`,
+        signal,
+      ).catch((err) => {
+        if ((err as Error).name === "AbortError") throw err;
+        return null;
+      });
+      if (canvasRect) hasCanvas = true;
+
+      try {
+        const pngBytes = await capturePngBytes(handle, startMs, "01-smoke", signal);
+        if (!pngBytes) {
+          pageErrors.push(`[${vp.id}] Failed to capture fast smoke evidence screenshot`);
+        } else {
+          await writeFile(frameSmoke, pngBytes, { signal });
+          const decoded = decodeStandardPngRgba(pngBytes);
+          capturedSmoke = true;
+          canvasCheck = assessFastSmokeCanvasFrame(decoded, canvasRect, vp);
+        }
+      } catch (err) {
+        if ((err as Error).name === "AbortError") throw err;
+        pageErrors.push(
+          `[${vp.id}] Failed to capture fast smoke evidence screenshot: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    } finally {
+      await handle.close().catch(() => {});
+    }
+
+    await server.close();
+    consoleErrors.push(...server.getBlockedEgress());
+    signal.throwIfAborted();
+
+    const writeOptions = { encoding: "utf8" as const, signal };
+    const tracePath = path.join(params.evidenceOutputDir, "trace.json");
+    await writeFile(
+      tracePath,
+      JSON.stringify(
+        { seed: params.seed, fastSmoke: true, traceSteps: [{ viewportId: vp.id, steps: trace }] },
+        null,
+        2,
+      ),
+      writeOptions,
+    );
+
+    const storedFrame = capturedSmoke
+      ? formatStoredEvidencePath(frameSmoke, params.evidenceBaseDir)
+      : undefined;
+    const storedTracePath = formatStoredEvidencePath(tracePath, params.evidenceBaseDir);
+    const bootPassed =
+      !navigationError &&
+      !inputError &&
+      !seedSceneMismatch &&
+      pageErrors.length === 0 &&
+      consoleErrors.length === 0 &&
+      hasCanvas &&
+      (!params.profile.requiresPressMakeHook || hookDetected) &&
+      (!params.profile.requiresWebGL || env.webgl2Available);
+
+    const bootFailureReasons: string[] = [];
+    if (navigationError) bootFailureReasons.push(`Navigation failed: ${navigationError}`);
+    if (inputError) bootFailureReasons.push(`Smoke input failed: ${inputError}`);
+    if (seedSceneMismatch) bootFailureReasons.push(seedSceneMismatch);
+    if (!hasCanvas) bootFailureReasons.push("No <canvas> element rendered on boot");
+    if (params.profile.requiresPressMakeHook && !hookDetected) {
+      bootFailureReasons.push("window.__PRESSMAKE__ hook not detected");
+    }
+    if (params.profile.requiresWebGL && !env.webgl2Available) {
+      bootFailureReasons.push("WebGL2 unavailable on primary viewport");
+    }
+    if (pageErrors.length > 0 || consoleErrors.length > 0) {
+      bootFailureReasons.push(`Runtime errors: ${[...pageErrors, ...consoleErrors].join(" | ")}`);
+    }
+
+    const assertions: AssertionResult[] = [
+      {
+        id: "boot_no_errors",
+        viewportId: vp.id,
+        name: "Fast smoke boot cleanly without runtime errors and handle initial input",
+        mandatory: true,
+        passed: bootPassed,
+        ...(storedFrame ? { screenshotPath: storedFrame } : {}),
+        ...(smokeTick !== undefined ? { tick: smokeTick } : {}),
+        ...(bootPassed ? {} : { message: bootFailureReasons.join("; ") }),
+      },
+      {
+        id: "canvas_renders_non_blank",
+        viewportId: vp.id,
+        name: "Primary viewport canvas renders non-blank frame",
+        mandatory: true,
+        passed: capturedSmoke && canvasCheck.nonBlank,
+        ...(storedFrame ? { screenshotPath: storedFrame } : {}),
+        ...(smokeTick !== undefined ? { tick: smokeTick } : {}),
+        message:
+          capturedSmoke && canvasCheck.nonBlank
+            ? `Canvas rendered non-blank (${canvasCheck.distinctColorBins} color bins, spread=${canvasCheck.channelSpread})`
+            : (canvasCheck.reason ?? "Canvas appears blank or uniform"),
+      },
+    ];
+
+    const provisionalOk =
+      bootPassed &&
+      capturedSmoke &&
+      canvasCheck.nonBlank &&
+      pageErrors.length === 0 &&
+      consoleErrors.length === 0;
+
+    const candidateEvidence: PlaytestEvidence = {
+      evidenceId,
+      artifactDigestHex: params.artifact.artifactDigestHex,
+      testSuiteVersion: this.suiteVersion,
+      seed: params.seed,
+      startSceneId: params.startSceneId,
+      gameplayMode: params.profile.gameplayMode ?? "action",
+      hookDetected,
+      smokePromotionAuthorized: true,
+      verificationLevel: provisionalOk ? "boot_smoke_only" : "failed",
+      verificationTrack: "fast_tweak",
+      needsFullShipCheck: true,
+      promotable: provisionalOk,
+      environments: [env],
+      assertions,
+      contactSheetPaths: storedFrame ? [storedFrame] : [],
+      tracePath: storedTracePath,
+      consoleErrors,
+      waivedConsoleErrors,
+      pageErrors,
+      durationMs: Math.max(0, Date.now() - startMs),
+      createdAt: new Date().toISOString(),
+    };
+
+    const gate = evaluatePromotionGate(candidateEvidence, params.profile, {
+      artifactDigestHex: params.artifact.artifactDigestHex,
+      testSuiteVersion: this.suiteVersion,
+      seed: params.seed,
+      startSceneId: params.startSceneId,
+      allowFastTrackSmoke: true,
+    });
+
+    const finalEvidence = PlaytestEvidenceSchema.parse({
+      ...candidateEvidence,
+      promotable: gate.promotable,
+      verificationLevel: gate.promotable ? "boot_smoke_only" : "failed",
+    });
+
+    await writeFile(
+      path.join(params.evidenceOutputDir, "evidence.json"),
+      JSON.stringify(finalEvidence, null, 2),
+      writeOptions,
+    );
+    signal.throwIfAborted();
+    tracePt(startMs, "runner", `fastSmoke done promotable=${finalEvidence.promotable} frames=${finalEvidence.contactSheetPaths.length}`);
+    return finalEvidence;
   }
 
   private async openIsolatedPage(params: {

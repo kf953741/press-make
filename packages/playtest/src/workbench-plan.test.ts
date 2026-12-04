@@ -173,7 +173,7 @@ it("keeps planning read-only without AI, retries questionnaires, refreshes stale
         },
       });
     });
-    await page.goto(origin);
+    await page.goto(`${origin}/?uiMode=developer`);
     await page.evaluate(() => (window as unknown as WorkbenchWindow).__PM_WORKBENCH_TEST__.waitForInit());
 
     await page.locator("#btn-mode-plan").click();
@@ -548,7 +548,7 @@ async function withM6Workbench(revisionCount: number, test: (page: Page) => Prom
         },
       });
     }, revisionCount);
-    await page.goto(origin);
+    await page.goto(`${origin}/?uiMode=developer`);
     await page.evaluate(() => (window as unknown as M6Window).__PM_WORKBENCH_TEST__.waitForInit());
     await test(page);
   } finally {

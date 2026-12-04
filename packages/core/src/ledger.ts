@@ -407,6 +407,8 @@ export class LocalLedger {
         evidence_id TEXT NOT NULL REFERENCES playtest_evidence(evidence_id),
         pi_active_leaf_id TEXT,
         summary TEXT NOT NULL,
+        verification_track TEXT,
+        needs_full_ship_check INTEGER,
         created_at TEXT NOT NULL,
         PRIMARY KEY (project_id, revision)
       );
@@ -541,6 +543,12 @@ export class LocalLedger {
       const revisionCols = this.db.prepare(`PRAGMA table_info(revisions)`).all();
       if (!revisionCols.some((column) => column.name === "artifact_source_rev")) {
         this.db.exec(`ALTER TABLE revisions ADD COLUMN artifact_source_rev TEXT`);
+      }
+      if (!revisionCols.some((column) => column.name === "verification_track")) {
+        this.db.exec(`ALTER TABLE revisions ADD COLUMN verification_track TEXT`);
+      }
+      if (!revisionCols.some((column) => column.name === "needs_full_ship_check")) {
+        this.db.exec(`ALTER TABLE revisions ADD COLUMN needs_full_ship_check INTEGER`);
       }
     });
 
@@ -1776,6 +1784,113 @@ export class LocalLedger {
    * - Commits revision + evidence + session snapshot while RETAINING `active_attempt_id` & setting
    *   `pending_sync_source_rev = sourceRev` until caller finishes lease-protected `completeWorkspaceSync`!
    */
+  /**
+   * Returns true iff `revision` (or an ancestor in its `parentRevision` chain) has
+   * SQLite-stored `gameplay_verified` promotable playtest evidence. Used as the DB-authoritative
+   * guard for fast-track smoke promotions so v1 and unverified lineages can NEVER weaken the gate.
+   */
+  hasFullGateVerifiedAncestor(projectId: string, revision: number | null): boolean {
+    const visited = new Set<number>();
+    let cur = revision;
+    while (cur !== null && cur > 0 && !visited.has(cur)) {
+      visited.add(cur);
+      const rev = this.getRevision(projectId, cur);
+      if (!rev) return false;
+      const evRow = this.db
+        .prepare(
+          `SELECT project_id, artifact_digest_hex, verification_level, promotable
+           FROM playtest_evidence WHERE evidence_id = ?`,
+        )
+        .get(rev.evidenceId) as
+        | { project_id: string; artifact_digest_hex: string; verification_level: string; promotable: number }
+        | undefined;
+      if (
+        evRow &&
+        evRow.project_id === projectId &&
+        evRow.artifact_digest_hex === rev.artifactDigestHex &&
+        evRow.promotable === 1 &&
+        evRow.verification_level === "gameplay_verified"
+      ) {
+        return true;
+      }
+      cur = rev.parentRevision;
+    }
+    return false;
+  }
+
+  /**
+   * Records an on-demand full-gate (`gameplay_verified`) ship check for an already committed
+   * revision's exact sealed artifact, clearing `needsFullShipCheck` once the DB-trusted strict
+   * promotion gate approves it.
+   */
+  recordFullShipVerification(params: {
+    projectId: string;
+    revision: number;
+    evidence: PlaytestEvidence;
+    seed: number;
+    startSceneId: string;
+    attemptId?: string;
+    expectedTestSuiteVersion?: string;
+  }): RevisionRecord {
+    const evidence = PlaytestEvidenceSchema.parse(params.evidence);
+    return this.runTransaction(() => {
+      const policy = this.getProjectPolicy(params.projectId);
+      if (!policy) {
+        throw new PromotionGateError(
+          `Project "${params.projectId}" has no trusted DB PlaytestPolicy registered; refusing ship verification`,
+        );
+      }
+      if (
+        params.expectedTestSuiteVersion &&
+        params.expectedTestSuiteVersion !== policy.expectedSuiteVersion
+      ) {
+        throw new PromotionGateError(
+          `Caller testSuiteVersion (${params.expectedTestSuiteVersion}) conflicts with DB-trusted policy (${policy.expectedSuiteVersion})`,
+        );
+      }
+      const rev = this.getRevision(params.projectId, params.revision);
+      if (!rev) {
+        throw new Error(`Revision v${params.revision} not found for project ${params.projectId}`);
+      }
+      const expectedGameplayMode = policy.profile.gameplayMode ?? "action";
+      const gate = evaluatePromotionGate(evidence, policy.profile, {
+        artifactDigestHex: rev.artifactDigestHex,
+        testSuiteVersion: policy.expectedSuiteVersion,
+        seed: params.seed,
+        startSceneId: params.startSceneId,
+        gameplayMode: expectedGameplayMode,
+        allowFastTrackSmoke: false,
+      });
+      if (!gate.promotable || evidence.verificationLevel !== "gameplay_verified") {
+        const detail = gate.reasons.length
+          ? gate.reasons.join("; ")
+          : `verificationLevel=${evidence.verificationLevel} does not satisfy full ship gate`;
+        throw new PromotionGateError(`Full ship verification rejected v${params.revision}: ${detail}`);
+      }
+      this.verifyVisualAssessmentFiles(evidence, params.attemptId);
+      const normalizedEvidence = PlaytestEvidenceSchema.parse({
+        ...evidence,
+        verificationTrack: "full_gate",
+        needsFullShipCheck: false,
+      });
+      this.insertEvidenceImmutable(
+        params.projectId,
+        params.attemptId ?? `ship-v${rev.revision}-${normalizedEvidence.evidenceId}`,
+        normalizedEvidence,
+      );
+      this.db
+        .prepare(
+          `UPDATE revisions
+           SET evidence_id = ?, verification_track = 'full_gate', needs_full_ship_check = 0
+           WHERE project_id = ? AND revision = ?`,
+        )
+        .run(normalizedEvidence.evidenceId, params.projectId, params.revision);
+      const updated = this.getRevision(params.projectId, params.revision);
+      if (!updated) throw new Error(`Revision v${params.revision} disappeared during ship verification`);
+      return updated;
+    });
+  }
+
   commitVerifiedRevision(params: {
     projectId: string;
     attemptId: string;
@@ -1788,6 +1903,8 @@ export class LocalLedger {
     artifactDigestLabel: string;
     evidence: PlaytestEvidence;
     reuseParentEvidence?: boolean;
+    /** Authorizes fast-track smoke promotion ONLY when SQLite confirms a gameplay_verified ancestor revision exists. */
+    allowFastTrackSmoke?: boolean;
     sessionSnapshot: SessionSnapshot;
     visibleChat?: readonly ChatHistoryItem[];
     summary: string;
@@ -1885,12 +2002,19 @@ export class LocalLedger {
         throw new PromotionGateError("Attempt gameplay mode is missing or conflicts with DB-trusted policy");
       }
 
+      const parentRev = sync.previewRev;
+      const dbFastTrackAuthorized = Boolean(
+        params.allowFastTrackSmoke === true &&
+          parentRev !== null &&
+          this.hasFullGateVerifiedAncestor(params.projectId, parentRev),
+      );
       const gate = evaluatePromotionGate(evidence, policy.profile, {
         artifactDigestHex: attRow.candidate_digest_hex,
         testSuiteVersion: policy.expectedSuiteVersion,
         seed: Number(attRow.expected_seed),
         startSceneId: attRow.expected_scene_id,
         gameplayMode: expectedGameplayMode,
+        ...(dbFastTrackAuthorized ? { allowFastTrackSmoke: true } : {}),
       });
       if (!gate.promotable) {
         throw new PromotionGateError(
@@ -1902,7 +2026,6 @@ export class LocalLedger {
 
       const nextRev = this.getNextRevision(params.projectId);
       const storedSnapshot = alignSnapshotRevision(snapshot, nextRev);
-      const parentRev = sync.previewRev;
       let artifactSourceRev: string | undefined;
       if (params.reuseParentEvidence) {
         const parent = parentRev === null ? null : this.getRevision(params.projectId, parentRev);
@@ -1914,6 +2037,15 @@ export class LocalLedger {
         artifactSourceRev = parent.artifactSourceRev ?? parent.sourceRev;
       }
       const now = new Date().toISOString();
+
+      const resolvedVerificationTrack =
+        evidence.verificationTrack ??
+        (evidence.verificationLevel === "boot_smoke_only" && dbFastTrackAuthorized
+          ? "fast_tweak"
+          : "full_gate");
+      const needsFullShipCheck =
+        evidence.needsFullShipCheck ??
+        (evidence.verificationLevel === "boot_smoke_only" || resolvedVerificationTrack === "fast_tweak");
 
       const candidateRecord: RevisionRecord = RevisionRecordSchema.parse({
         revision: nextRev,
@@ -1927,6 +2059,8 @@ export class LocalLedger {
         evidenceId: evidence.evidenceId,
         piActiveLeafId: snapshot.activeLeafId,
         summary: params.summary,
+        verificationTrack: resolvedVerificationTrack,
+        needsFullShipCheck,
         createdAt: now,
       });
 
@@ -1936,8 +2070,9 @@ export class LocalLedger {
         .prepare(
           `INSERT INTO revisions (
             project_id, revision, parent_revision, command_id, source_rev, artifact_source_rev,
-            artifact_digest_hex, artifact_digest_label, evidence_id, pi_active_leaf_id, summary, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            artifact_digest_hex, artifact_digest_label, evidence_id, pi_active_leaf_id, summary,
+            verification_track, needs_full_ship_check, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           candidateRecord.projectId,
@@ -1951,6 +2086,8 @@ export class LocalLedger {
           candidateRecord.evidenceId,
           candidateRecord.piActiveLeafId,
           candidateRecord.summary,
+          candidateRecord.verificationTrack ?? null,
+          candidateRecord.needsFullShipCheck === undefined ? null : candidateRecord.needsFullShipCheck ? 1 : 0,
           candidateRecord.createdAt,
         );
 
@@ -3104,6 +3241,12 @@ function mapRevisionRow(row: Record<string, unknown>): RevisionRecord {
     evidenceId: String(row.evidence_id),
     piActiveLeafId: row.pi_active_leaf_id === null ? null : String(row.pi_active_leaf_id),
     summary: String(row.summary),
+    ...(row.verification_track === "fast_tweak" || row.verification_track === "full_gate"
+      ? { verificationTrack: row.verification_track }
+      : {}),
+    ...(typeof row.needs_full_ship_check === "number"
+      ? { needsFullShipCheck: row.needs_full_ship_check !== 0 }
+      : {}),
     createdAt: String(row.created_at),
   };
 }

@@ -43,8 +43,64 @@ import type {
   ByokPresetDefinition,
   GodotEnvironmentStatus,
   GodotTemplateInstallStatus,
+  OnboardingCapabilitiesResponse,
 } from "./types.js";
+import type { UiModeController } from "./ui-mode.js";
 import { buildMcpSetupSnippets } from "./workshop-helpers.js";
+
+export const GODOT_PLUGIN_STORAGE_KEY = "pressmake.plugin.godot-4";
+
+export interface WelcomeOnboardingPillInput {
+  aiReady: boolean;
+  activeModelSummary?: string;
+  capabilities?: OnboardingCapabilitiesResponse | null;
+  localCodexSignedIn?: boolean;
+  localClaudeSignedIn?: boolean;
+}
+
+export interface WelcomeOnboardingPillDisplay {
+  ready: boolean;
+  dotClass: "status-dot" | "status-dot amber";
+  text: string;
+  title: string;
+}
+
+export function formatWelcomeOnboardingPill(
+  input: WelcomeOnboardingPillInput,
+): WelcomeOnboardingPillDisplay {
+  const caps = input.capabilities ?? null;
+  const ready = Boolean(input.aiReady || caps?.aiReady);
+  if (ready) {
+    const summary = input.activeModelSummary?.trim();
+    return {
+      ready: true,
+      dotClass: "status-dot",
+      text: "✨ AI 已就绪 · 本地 3D 管线开箱即用",
+      title: summary
+        ? `已连接 ${summary} · 本地 3D 管线开箱即用（点击查看或切换引擎）`
+        : "AI 已就绪 · 本地 3D 管线开箱即用（点击查看或切换引擎）",
+    };
+  }
+  const hasLocalOrManaged =
+    (caps?.detectedLocalAgents?.length ?? 0) > 0 ||
+    Boolean(caps?.managedCloudConfigured) ||
+    Boolean(input.localCodexSignedIn) ||
+    Boolean(input.localClaudeSignedIn);
+  if (hasLocalOrManaged) {
+    return {
+      ready: false,
+      dotClass: "status-dot amber",
+      text: "⚡ 检测到本机 AI / 云端引擎 · 一键连接",
+      title: "检测到可用本机 CLI 或云端引擎，点击一键连接即可开始创作",
+    };
+  }
+  return {
+    ready: false,
+    dotClass: "status-dot amber",
+    text: "🔗 1 步连接 AI 开始创作",
+    title: "点击 1 步连接 AI 引擎开始创作游戏",
+  };
+}
 
 export type SettingsModalTab = "agent" | "providers" | "godot-4" | "mcp" | "diagnostics" | "studio";
 
@@ -52,7 +108,9 @@ export type LegacySettingsModalTarget = SettingsModalTab | AiEngineMode;
 
 type SettingsModalContext = Pick<WorkbenchAppContext,
   "assets" | "desktop" | "dom" | "preview" | "projects" | "shell" | "stage" | "state" | "turns"
->;
+> & {
+  readonly uiMode?: UiModeController;
+};
 
 export function createSettingsModal(context: SettingsModalContext) {
   const { dom, desktop, stage, shell, state } = context;
@@ -88,6 +146,7 @@ export function createSettingsModal(context: SettingsModalContext) {
     godotInstall: { state: "idle", receivedBytes: 0, totalBytes: 0 } as GodotTemplateInstallStatus,
     diagnosticsExportBusy: false,
     gameServicesBusy: false,
+    godotPluginBusy: false,
     pluginsBusy: false,
     updateCheckBusy: false,
   };
@@ -118,8 +177,123 @@ export function createSettingsModal(context: SettingsModalContext) {
   function setLocale(next: WorkbenchLocale): WorkbenchLocale {
     const applied = i18n.setLocale(next, document);
     syncStudioLocaleUi();
+    context.uiMode?.refreshLabels();
     context.turns.renderPromptLocale();
     return applied;
+  }
+
+  function readStoredGodotPluginEnabled(): boolean {
+    try {
+      return globalThis.localStorage?.getItem(GODOT_PLUGIN_STORAGE_KEY) === "1";
+    } catch {
+      return false;
+    }
+  }
+
+  function writeStoredGodotPluginEnabled(enabled: boolean): void {
+    try {
+      globalThis.localStorage?.setItem(GODOT_PLUGIN_STORAGE_KEY, enabled ? "1" : "0");
+    } catch {
+      // Ignore storage errors in restricted environments.
+    }
+  }
+
+  settingsState.godotPluginEnabled = readStoredGodotPluginEnabled();
+
+  function isGodotPluginEnabled(): boolean {
+    return Boolean(settingsState.godotPluginEnabled);
+  }
+
+  function isGodotSurfaceVisible(): boolean {
+    return Boolean(settingsState.godotPluginEnabled || projectState.snapshot?.project.engineId === "godot-4");
+  }
+
+  function syncGodotPluginVisibility(): void {
+    const visible = isGodotSurfaceVisible();
+    const enabled = isGodotPluginEnabled();
+    const godotTabBtn = dom.aiModalTabs?.querySelector<HTMLButtonElement>('[data-settings-tab="godot-4"]');
+    if (godotTabBtn) {
+      godotTabBtn.classList.toggle("hidden", !visible);
+    }
+    dom.aiNavGroupLocalEngines?.classList.toggle("hidden", !visible);
+    dom.aiNavDividerLocalEngines?.classList.toggle("hidden", !visible);
+    if (dom.chkPluginGodot4) {
+      dom.chkPluginGodot4.checked = enabled;
+      dom.chkPluginGodot4.disabled = localState.godotPluginBusy;
+    }
+    if (dom.pluginGodot4Badge) {
+      studioText(dom.pluginGodot4Badge, enabled ? "studio.pluginEnabled" : "studio.pluginDisabled");
+      dom.pluginGodot4Badge.classList.toggle("is-ready", enabled);
+    }
+    if (!visible && localState.aiModalTab === "godot-4") {
+      setAiModalTab("studio");
+    }
+  }
+
+  async function refreshEnginePlugins(): Promise<void> {
+    let enabled = readStoredGodotPluginEnabled();
+    if (typeof desktop.getEnginePlugins === "function") {
+      try {
+        const res = await desktop.getEnginePlugins();
+        settingsState.enginePlugins = Array.isArray(res.plugins) ? res.plugins : [];
+        const fromHost =
+          (Array.isArray(res.enabledPlugins) && res.enabledPlugins.includes("godot-4")) ||
+          settingsState.enginePlugins.some((p) => (p.id === "godot-4" || p.engineId === "godot-4") && p.enabled);
+        enabled = fromHost;
+        writeStoredGodotPluginEnabled(enabled);
+      } catch {
+        // Fall back to stored preference.
+      }
+    }
+    settingsState.godotPluginEnabled = enabled;
+    syncGodotPluginVisibility();
+  }
+
+  async function handleToggleGodotPlugin(): Promise<void> {
+    if (localState.godotPluginBusy || !dom.chkPluginGodot4) return;
+    const targetEnabled = dom.chkPluginGodot4.checked;
+    const previousEnabled = settingsState.godotPluginEnabled;
+    localState.godotPluginBusy = true;
+    dom.chkPluginGodot4.disabled = true;
+    try {
+      if (typeof desktop.setEnginePluginEnabled === "function") {
+        const res = await desktop.setEnginePluginEnabled({ pluginId: "godot-4", enabled: targetEnabled });
+        settingsState.enginePlugins = Array.isArray(res.plugins) ? res.plugins : settingsState.enginePlugins;
+        const synced =
+          (Array.isArray(res.enabledPlugins) && res.enabledPlugins.includes("godot-4")) ||
+          settingsState.enginePlugins.some((p) => (p.id === "godot-4" || p.engineId === "godot-4") && p.enabled);
+        settingsState.godotPluginEnabled = synced;
+      } else {
+        settingsState.godotPluginEnabled = targetEnabled;
+      }
+      writeStoredGodotPluginEnabled(settingsState.godotPluginEnabled);
+      localState.godotPluginBusy = false;
+      syncGodotPluginVisibility();
+      context.projects.updateWelcomeTemplateCount?.();
+      context.projects.renderWelcomeRemixGallery?.();
+      shell.updateStatusChrome();
+      shell.showToast(
+        settingsState.godotPluginEnabled ? "已启用 Godot 4 原生引擎插件" : "已关闭 Godot 4 原生引擎插件",
+      );
+    } catch (err) {
+      settingsState.godotPluginEnabled = previousEnabled;
+      localState.godotPluginBusy = false;
+      syncGodotPluginVisibility();
+      shell.showToast(`切换 Godot 4 插件失败：${err instanceof Error ? err.message : String(err)}`, 4000);
+    }
+  }
+
+  async function refreshOnboardingCapabilities(): Promise<void> {
+    if (typeof desktop.getOnboardingCapabilities !== "function") {
+      updateAiFooterChrome();
+      return;
+    }
+    try {
+      settingsState.onboardingCapabilities = await desktop.getOnboardingCapabilities();
+    } catch {
+      // Preserve graceful local fallback if desktop bridge doesn't expose onboarding capabilities.
+    }
+    updateAiFooterChrome();
   }
 
   function createStudioKvRow(label: I18nKey, value: string, copy = false): HTMLDivElement {
@@ -583,10 +757,22 @@ export function createSettingsModal(context: SettingsModalContext) {
     dom.composerAiDot.className = ready ? "status-dot" : "status-dot amber";
     dom.composerAiCaret.classList.toggle("hidden", !canOpenSwitcher);
     dom.composerModeLabel.textContent = getActiveConversationModelSummary();
-    dom.welcomeAiDot.className = ready ? "status-dot" : "status-dot amber";
-    dom.welcomeAiText.textContent = ready
-      ? `AI 已就绪 · ${getActiveConversationModelSummary()}`
-      : "未连接 AI · 设置";
+    const welcomePill = formatWelcomeOnboardingPill({
+      aiReady: ready,
+      activeModelSummary: getActiveConversationModelSummary(),
+      capabilities: settingsState.onboardingCapabilities,
+      localCodexSignedIn: Boolean(
+        localState.codexStatus?.found && localState.codexStatus?.compatible && localState.codexStatus?.signedIn,
+      ),
+      localClaudeSignedIn: Boolean(
+        localState.claudeStatus?.found && localState.claudeStatus?.compatible && localState.claudeStatus?.signedIn,
+      ),
+    });
+    dom.welcomeAiDot.className = welcomePill.dotClass;
+    dom.welcomeAiText.textContent = welcomePill.text;
+    if (dom.btnWelcomeAiPill) {
+      dom.btnWelcomeAiPill.title = welcomePill.title;
+    }
 
     const cost = projectState.snapshot?.costSummary;
     if (!cost || (cost.totalInputTokens === 0 && cost.totalOutputTokens === 0 && cost.imageGenerations === 0)) {
@@ -1099,6 +1285,7 @@ export function createSettingsModal(context: SettingsModalContext) {
       renderDiagnosticsSettingsPanel();
     } else if (tab === "studio") {
       syncStudioLocaleUi();
+      syncGodotPluginVisibility();
       refreshStudioForProject();
     } else if (tab === "agent") {
       setAgentEngineTab(localState.agentEngineTab);
@@ -2424,7 +2611,8 @@ export function createSettingsModal(context: SettingsModalContext) {
     if (dom.aiSettingsModal.classList.contains("open")) {
       providersPanel.setSelection(opts?.providerFilter, opts?.expandProviderId || undefined);
       if (explicitEngine) localState.agentEngineTab = explicitEngine;
-      setAiModalTab(target);
+      syncGodotPluginVisibility();
+      setAiModalTab(target === "godot-4" && !isGodotSurfaceVisible() ? "studio" : target);
       return;
     }
     await refreshAiConfiguration();
@@ -2502,7 +2690,8 @@ export function createSettingsModal(context: SettingsModalContext) {
       modelId: settingsState.aiSettings.codex.modelId ?? "",
       allowedMcpServers: projectPermissions?.allowedMcpServers ?? [],
     });
-    setAiModalTab(target);
+    syncGodotPluginVisibility();
+    setAiModalTab(target === "godot-4" && !isGodotSurfaceVisible() ? "studio" : target);
     const interaction = aiSettingsInteraction;
     const selectReadyEngine = () => {
       if (request !== aiSettingsOpenSequence || explicitEngine || interaction !== aiSettingsInteraction || isAiReady()) return;
@@ -2863,6 +3052,7 @@ export function createSettingsModal(context: SettingsModalContext) {
       try {
         settingsState.aiSettings = await desktop.saveAiSettings(nextSettings);
         await refreshMediaCapabilities();
+        void refreshOnboardingCapabilities();
         updateAiFooterChrome();
         closeAiSettingsModal();
         shell.showToast(
@@ -2892,6 +3082,7 @@ export function createSettingsModal(context: SettingsModalContext) {
       shell.showToast(i18n.t("studio.localeChanged"));
     });
     dom.chkGameServicesOptIn.addEventListener("change", () => void handleToggleGameServicesOptIn());
+    dom.chkPluginGodot4?.addEventListener("change", () => void handleToggleGodotPlugin());
     dom.btnRefreshPlugins.addEventListener("click", () => void refreshInstalledPluginsUi());
     dom.btnCheckAppUpdates.addEventListener("click", () => void handleCheckForAppUpdates());
   }
@@ -2903,9 +3094,15 @@ export function createSettingsModal(context: SettingsModalContext) {
     closeAiSettingsModal,
     getEffectiveMediaCapabilities,
     getLocale: () => i18n.getLocale(),
+    handleToggleGodotPlugin,
     isAiReady,
+    isGodotPluginEnabled,
+    isGodotSurfaceVisible,
     openAiSettingsModal,
     refreshAiConfiguration,
+    refreshEnginePlugins,
+    refreshOnboardingCapabilities,
+    syncGodotPluginVisibility,
     refreshGameServicesUi,
     refreshStudioForProject,
     refreshGodotStatus,

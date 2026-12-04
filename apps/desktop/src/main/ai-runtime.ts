@@ -31,6 +31,7 @@ import {
   redactSessionSnapshot,
   resolveByokEndpointConfig,
   resolveMediaCapabilitiesStatus,
+  resolveToolSurface,
   testByokConnection,
   validateCustomProviders,
   type ByokConnectionTestResult,
@@ -38,6 +39,7 @@ import {
   type ByokPresetDefinition,
   type CandidatePlaytestToolOutput,
   type GodotControlledToolsCallbacks,
+  type HostToolSurface,
   type Model3dProviderConfig,
   type UnifiedHostToolCallbacks,
 } from "@pressmake/agent";
@@ -95,6 +97,80 @@ const BUILTIN_BYOK_PRESETS = new Set<string>([
   "deepseek",
   "openrouter",
 ]);
+
+export interface ManagedCloudGatewayInfo {
+  configured: boolean;
+  gatewayUrl?: string;
+  source?: "env" | "custom-preset";
+  presetId?: string;
+  customPresets: Array<{
+    id: string;
+    name: string;
+    baseUrl: string;
+    enabled: boolean;
+    managed: boolean;
+  }>;
+}
+
+function normalizeManagedGatewayUrl(raw: string | null | undefined): string | undefined {
+  const trimmed = raw?.trim();
+  if (!trimmed) return undefined;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === "https:" && parsed.hostname) return parsed.toString();
+    if (parsed.protocol === "http:" && isLoopbackBaseUrl(trimmed)) return parsed.toString();
+    return undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export function resolveDesktopToolSurface(
+  env: Record<string, string | undefined> = process.env,
+): HostToolSurface {
+  return resolveToolSurface(undefined, { env });
+}
+
+export function detectManagedCloudGateway(
+  settings?: Pick<AiSettings, "customProviders">,
+  env: Record<string, string | undefined> = process.env,
+): ManagedCloudGatewayInfo {
+  const customPresets = (settings?.customProviders ?? []).map((provider) => ({
+    id: provider.id,
+    name: provider.displayName,
+    baseUrl: provider.baseUrl,
+    enabled: provider.enabled !== false,
+    managed: /^pressmake[-_](managed|cloud)/i.test(provider.id.trim()),
+  }));
+  const envGatewayUrl =
+    normalizeManagedGatewayUrl(env.PRESSMAKE_MANAGED_GATEWAY_URL) ??
+    normalizeManagedGatewayUrl(env.PRESSMAKE_CLOUD_API_URL);
+  if (envGatewayUrl) {
+    return {
+      configured: true,
+      gatewayUrl: envGatewayUrl,
+      source: "env",
+      customPresets,
+    };
+  }
+  const matchedPreset = customPresets.find(
+    (preset) => preset.enabled && preset.managed && Boolean(normalizeManagedGatewayUrl(preset.baseUrl)),
+  );
+  if (matchedPreset) {
+    const normalized = normalizeManagedGatewayUrl(matchedPreset.baseUrl)!;
+    return {
+      configured: true,
+      gatewayUrl: normalized,
+      source: "custom-preset",
+      presetId: matchedPreset.id,
+      customPresets,
+    };
+  }
+  return {
+    configured: false,
+    customPresets,
+  };
+}
 
 export interface MainAgentTurnRequest {
   project: ProjectMeta;
@@ -298,6 +374,8 @@ export class DesktopAiRuntime {
   private candidatePlaytestProvider?: DesktopCandidatePlaytestProvider | undefined;
   private readonly fetchImpl?: typeof fetch | undefined;
   private mediaJobJournal: MediaJobJournal | null = null;
+  private activeToolSurfaceScopes = 0;
+  private scopedToolSurfaceAppliedValue: HostToolSurface | null = null;
 
   constructor(
     private readonly secretStore: SecretStore,
@@ -328,6 +406,40 @@ export class DesktopAiRuntime {
 
   getLibraryRoots(): readonly string[] {
     return this.libraryRoots;
+  }
+
+  getToolSurface(env: Record<string, string | undefined> = process.env): HostToolSurface {
+    return resolveDesktopToolSurface(env);
+  }
+
+  async getManagedCloudInfo(
+    settings?: AiSettings,
+    env: Record<string, string | undefined> = process.env,
+  ): Promise<ManagedCloudGatewayInfo> {
+    const effectiveSettings = settings ?? (await this.getSettings());
+    return detectManagedCloudGateway(effectiveSettings, env);
+  }
+
+  private acquireTurnToolSurface(): () => void {
+    const resolved = resolveDesktopToolSurface(process.env);
+    const explicitEnv = process.env.PRESSMAKE_TOOL_SURFACE?.trim().toLowerCase();
+    if (this.activeToolSurfaceScopes === 0 && explicitEnv !== "unified" && explicitEnv !== "legacy") {
+      process.env.PRESSMAKE_TOOL_SURFACE = resolved;
+      this.scopedToolSurfaceAppliedValue = resolved;
+    }
+    this.activeToolSurfaceScopes += 1;
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      this.activeToolSurfaceScopes = Math.max(0, this.activeToolSurfaceScopes - 1);
+      if (this.activeToolSurfaceScopes === 0 && this.scopedToolSurfaceAppliedValue !== null) {
+        if (process.env.PRESSMAKE_TOOL_SURFACE === this.scopedToolSurfaceAppliedValue) {
+          delete process.env.PRESSMAKE_TOOL_SURFACE;
+        }
+        this.scopedToolSurfaceAppliedValue = null;
+      }
+    };
   }
 
   private getOrOpenMediaJobJournal(): MediaJobJournal {
@@ -1027,7 +1139,16 @@ export class DesktopAiRuntime {
         throw new Error("服务商已停用，请在「设置 → 服务商」中启用后再使用。");
       }
       byokApiKey = (await this.getAiSecret(byokEffective.providerId))?.trim() || "";
-      const keylessAllowed = Boolean(byokEffective.baseUrl && isLoopbackBaseUrl(byokEffective.baseUrl));
+      const managedGateway = detectManagedCloudGateway(settings);
+      const matchesManagedGateway = Boolean(
+        managedGateway.configured &&
+          managedGateway.gatewayUrl &&
+          byokEffective.baseUrl &&
+          normalizeManagedGatewayUrl(byokEffective.baseUrl) === managedGateway.gatewayUrl,
+      );
+      const keylessAllowed =
+        Boolean(byokEffective.baseUrl && isLoopbackBaseUrl(byokEffective.baseUrl)) ||
+        matchesManagedGateway;
       if (!byokApiKey && !keylessAllowed) {
         throw new Error(
           `尚未配置 "${byokEffective.providerId}" 的 API Key：请打开「设置 → 服务商」填入 Key，或切换到本机 Codex / Claude Code / 本地免 Key 服务商。`,
@@ -1062,6 +1183,7 @@ export class DesktopAiRuntime {
       onEvent(redactRuntimeEvent(ev, allSecrets));
     };
 
+    const releaseToolSurface = this.acquireTurnToolSurface();
     try {
       const configuredProviders = await this.listAiCredentialIds();
       const mediaCaps = resolveMediaCapabilitiesStatus({ settings, configuredProviders });
@@ -1305,6 +1427,8 @@ export class DesktopAiRuntime {
       const sanitized = new Error(msg);
       if (err instanceof Error && err.name) sanitized.name = err.name;
       throw sanitized;
+    } finally {
+      releaseToolSurface();
     }
   }
 

@@ -213,6 +213,7 @@ export function attachStudioHost(
             startSceneId: params.startSceneId,
             evidenceOutputDir: params.evidenceOutputDir,
             ...(params.evidenceBaseDir ? { evidenceBaseDir: params.evidenceBaseDir } : {}),
+            ...(params.fastSmoke !== undefined ? { fastSmoke: params.fastSmoke } : {}),
           },
         });
       });
@@ -586,6 +587,32 @@ export function attachStudioHost(
       case "cancelActiveTurn":
         return host.cancelActiveTurn(
           req.params as Parameters<StudioHost["cancelActiveTurn"]>[0],
+        );
+      case "runFullShipVerification":
+        return host.runFullShipVerification(
+          req.params as Parameters<StudioHost["runFullShipVerification"]>[0],
+          { turnToken: req.id },
+        );
+      case "getShareSummary": {
+        const raw = (req.params ?? {}) as Record<string, unknown>;
+        const configuredDeployProviders = Array.isArray(raw.configuredDeployProviders)
+          ? raw.configuredDeployProviders.filter((id): id is string => typeof id === "string")
+          : undefined;
+        const { configuredDeployProviders: _omit, ...rest } = raw;
+        return host.getShareSummary(
+          rest as Parameters<StudioHost["getShareSummary"]>[0],
+          configuredDeployProviders ? { configuredDeployProviders } : undefined,
+        );
+      }
+      case "getEnginePlugins":
+        return host.getEnginePlugins();
+      case "setEnginePluginEnabled":
+        return host.setEnginePluginEnabled(
+          req.params as Parameters<StudioHost["setEnginePluginEnabled"]>[0],
+        );
+      case "getOnboardingCapabilities":
+        return host.getOnboardingCapabilities(
+          req.params as Parameters<StudioHost["getOnboardingCapabilities"]>[0],
         );
       case "getRevisionEvidence":
         return host.getRevisionEvidence(

@@ -457,6 +457,7 @@ export class StudioWorkerBridge {
       "useAssetFromLibrary",
       "adoptInlineGeneratedImage",
       "updateLockedRules",
+      "runFullShipVerification",
     ]);
     const id = randomUUID();
     const isTurnMethod = TURN_METHODS.has(method) || (

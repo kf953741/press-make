@@ -22,7 +22,7 @@ import {
   sceneAuditMatchesFrame,
   type SceneAuditViewportReport,
 } from "./scene-audit.js";
-import { FailedCandidateBaselineSchema } from "./turn.js";
+import { FailedCandidateBaselineSchema, ResolvedVerificationTrackSchema } from "./turn.js";
 
 export * from "./scene-audit.js";
 
@@ -369,6 +369,8 @@ export const PlaytestEvidenceSchema = z
     hookDetected: z.boolean(),
     smokePromotionAuthorized: z.boolean().default(false),
     verificationLevel: VerificationLevelSchema,
+    verificationTrack: ResolvedVerificationTrackSchema.optional(),
+    needsFullShipCheck: z.boolean().optional(),
     promotable: z.boolean(),
     environments: z.array(RuntimeEnvironmentInfoSchema).min(1),
     assertions: z.array(AssertionResultSchema),
@@ -490,6 +492,7 @@ export function evaluatePromotionGate(
     seed: number;
     startSceneId: string;
     gameplayMode?: GameplayMode;
+    allowFastTrackSmoke?: boolean;
   },
 ): PromotionGateDecision {
   const reasons: string[] = [];
@@ -558,10 +561,17 @@ export function evaluatePromotionGate(
     }
   }
 
+  const fastTrackSmokeAuthorized = Boolean(
+    expected.allowFastTrackSmoke === true &&
+      ev.verificationLevel === "boot_smoke_only" &&
+      ev.smokePromotionAuthorized === true,
+  );
+
   if (ev.verificationLevel === "failed") {
     reasons.push("Verification level is failed");
   } else if (ev.verificationLevel === "boot_smoke_only") {
-    if (!profile.allowSmokePromotion || !ev.smokePromotionAuthorized) {
+    const smokeAllowed = Boolean(profile.allowSmokePromotion || expected.allowFastTrackSmoke);
+    if (!smokeAllowed || !ev.smokePromotionAuthorized) {
       reasons.push("boot_smoke_only is not authorized by PlaytestProfile");
     }
   }
@@ -576,6 +586,58 @@ export function evaluatePromotionGate(
   // Older evidence remains readable. New promotions require a listed frame associated
   // with each required viewport and cannot use the same frame to cover two viewports.
   const listedFrames = new Set(ev.contactSheetPaths.filter((frame) => /\.png$/i.test(frame.trim())));
+  if (fastTrackSmokeAuthorized) {
+    const primaryVp = profile.viewports[0];
+    if (primaryVp) {
+      const env = envByViewport.get(primaryVp.id);
+      if (!env) {
+        reasons.push(`Missing required viewport environment: ${primaryVp.id}`);
+      } else {
+        if (env.viewportWidth !== primaryVp.width || env.viewportHeight !== primaryVp.height) {
+          reasons.push(
+            `Viewport "${primaryVp.id}" dimensions mismatch: got ${env.viewportWidth}x${env.viewportHeight}, expected ${primaryVp.width}x${primaryVp.height}`,
+          );
+        }
+        if (profile.requiresWebGL && !env.webgl2Available) {
+          reasons.push(`WebGL2 unavailable on required viewport: ${primaryVp.id}`);
+        }
+      }
+    }
+    if (listedFrames.size === 0) {
+      reasons.push(`Missing contact sheet frame for required viewport: ${primaryVp?.id ?? "primary"}`);
+    }
+    const primaryAssertions = primaryVp
+      ? ev.assertions.filter((a) => a.viewportId === primaryVp.id)
+      : ev.assertions;
+    const smokeAssertionIds = new Set([
+      "boot_no_errors",
+      "boot",
+      "boot_smoke",
+      "smoke_boot_render",
+      "fast_smoke_boot_render",
+      "canvas_renders_non_blank",
+      "non_blank_canvas",
+    ]);
+    for (const assertion of ev.assertions) {
+      if (assertion.mandatory && !assertion.passed) {
+        reasons.push(
+          `Failed mandatory assertion "${assertion.id}" on viewport "${assertion.viewportId}"${assertion.message ? `: ${assertion.message}` : ""}`,
+        );
+      }
+    }
+    for (const assertion of primaryAssertions) {
+      if (!assertion.mandatory && !assertion.passed && smokeAssertionIds.has(assertion.id)) {
+        reasons.push(
+          `Failed smoke assertion "${assertion.id}" on viewport "${assertion.viewportId}"${assertion.message ? `: ${assertion.message}` : ""}`,
+        );
+      }
+    }
+    if (!primaryAssertions.some((a) => a.passed)) {
+      reasons.push(
+        `Missing passing smoke boot/render assertion on viewport "${primaryVp?.id ?? "primary"}"`,
+      );
+    }
+  } else {
   if (profile.experienceProbe) {
     const expectedProbe = ExperienceProbeSchema.safeParse(profile.experienceProbe);
     if (!expectedProbe.success || !ev.experienceProbe || canonicalJson(expectedProbe.data) !== canonicalJson(ev.experienceProbe)) {
@@ -741,6 +803,7 @@ export function evaluatePromotionGate(
         }
       }
     }
+  }
   }
 
   if (reasons.length === 0 && !ev.promotable) {

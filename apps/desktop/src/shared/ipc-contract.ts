@@ -92,6 +92,8 @@ export const IPC_CHANNELS = {
   saveProjectSkill: "pressmake:saveProjectSkill",
   deleteProjectSkill: "pressmake:deleteProjectSkill",
   cancelActiveTurn: "pressmake:cancelActiveTurn",
+  runFullShipVerification: "pressmake:runFullShipVerification",
+  getShareSummary: "pressmake:getShareSummary",
   getRevisionEvidence: "pressmake:getRevisionEvidence",
   getRevisionSummary: "pressmake:getRevisionSummary",
   exportRevisionZip: "pressmake:exportRevisionZip",
@@ -122,6 +124,9 @@ export const IPC_CHANNELS = {
   getProjectStorageStats: "pressmake:getProjectStorageStats",
   pruneProjectCache: "pressmake:pruneProjectCache",
   listEngineCatalog: "pressmake:listEngineCatalog",
+  getEnginePlugins: "pressmake:getEnginePlugins",
+  setEnginePluginEnabled: "pressmake:setEnginePluginEnabled",
+  getOnboardingCapabilities: "pressmake:getOnboardingCapabilities",
   probeGodotStatus: "pressmake:probeGodotStatus",
   saveGodotPath: "pressmake:saveGodotPath",
   pickGodotExecutable: "pressmake:dialog:pickGodotExecutable",
@@ -497,6 +502,11 @@ export interface MainToWorkerRpcRequest {
     | "saveProjectSkill"
     | "deleteProjectSkill"
     | "cancelActiveTurn"
+    | "runFullShipVerification"
+    | "getShareSummary"
+    | "getEnginePlugins"
+    | "setEnginePluginEnabled"
+    | "getOnboardingCapabilities"
     | "getRevisionEvidence"
     | "getRevisionSummary"
     | "exportRevisionZip"
@@ -647,6 +657,7 @@ export interface WorkerToMainPlaytestRun {
     startSceneId: string;
     evidenceOutputDir: string;
     evidenceBaseDir?: string;
+    fastSmoke?: boolean;
   };
 }
 

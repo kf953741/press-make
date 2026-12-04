@@ -235,7 +235,7 @@ async function startFixture(page: Page) {
       },
     });
   }, { png: FRAME, gameOrigin: GAME });
-  await page.goto(WORKBENCH);
+  await page.goto(`${WORKBENCH}/?uiMode=developer`);
   await page.evaluate(() => (window as unknown as TestWindow).__PM_WORKBENCH_TEST__.waitForInit());
   await page.waitForFunction(() => !document.querySelector<HTMLButtonElement>("#btn-stage-annotate")?.disabled);
 }

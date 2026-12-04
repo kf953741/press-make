@@ -393,3 +393,99 @@ it("M5: bridges run_tts_gen, LAN preview RPCs, and chat session reset/compact be
     await rm(fixture.root, { recursive: true, force: true });
   }
 });
+
+it("Wave B: forwards fastSmoke across Worker<->Main playtest bridge and handles engine plugins, share summary, onboarding, and full ship verification RPCs", async () => {
+  fixture.root = await mkdtemp(path.join(os.tmpdir(), "pressmake-worker-waveb-"));
+  fixture.attach = attachStudioHost;
+  const recordedFastSmoke: Array<boolean | undefined> = [];
+  const playtest = vi.fn<PlaytestExecutor["run"]>(async (params) => {
+    recordedFastSmoke.push(params.fastSmoke);
+    const framesDir = path.join(params.evidenceOutputDir, "frames");
+    await mkdir(framesDir, { recursive: true });
+    const { writeFile } = await import("node:fs/promises");
+    const tracePath = path.join(params.evidenceOutputDir, "trace.json");
+    await writeFile(tracePath, "{}", "utf8");
+    const vp0 = params.profile.viewports[0]!;
+    const frames: string[] = [];
+    const environments = [];
+    const assertions = [];
+    const vps = params.fastSmoke ? [vp0] : params.profile.viewports;
+    for (const vp of vps) {
+      const framePath = path.join(framesDir, params.fastSmoke ? `01-${vp.id}-smoke.png` : `01-${vp.id}-action.png`);
+      await writeFile(framePath, Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]));
+      frames.push(framePath);
+      environments.push({
+        browserName: "chromium", browserVersion: "130", gpuBackend: "canvas2d", renderMode: "software" as const,
+        webgl2Available: true, viewportId: vp.id, viewportWidth: vp.width, viewportHeight: vp.height,
+      });
+      const ids = params.fastSmoke ? ["boot_no_errors", "canvas_renders_non_blank"] : params.profile.mandatoryAssertions;
+      for (const id of ids) {
+        assertions.push({ id, viewportId: vp.id, name: id, mandatory: true, passed: true, screenshotPath: framePath });
+      }
+    }
+    return {
+      evidenceId: `ev-${recordedFastSmoke.length}`,
+      artifactDigestHex: params.artifact.artifactDigestHex,
+      testSuiteVersion: "1.0.0",
+      seed: params.seed,
+      startSceneId: params.startSceneId,
+      gameplayMode: params.profile.gameplayMode ?? "action",
+      hookDetected: true,
+      smokePromotionAuthorized: Boolean(params.fastSmoke),
+      verificationLevel: params.fastSmoke ? "boot_smoke_only" : "gameplay_verified",
+      verificationTrack: params.fastSmoke ? "fast_tweak" : "full_gate",
+      needsFullShipCheck: Boolean(params.fastSmoke),
+      promotable: true,
+      environments,
+      assertions,
+      contactSheetPaths: frames,
+      tracePath,
+      consoleErrors: [],
+      waivedConsoleErrors: [],
+      pageErrors: [],
+      durationMs: 20,
+      createdAt: new Date().toISOString(),
+    };
+  });
+  const bridge = new StudioWorkerBridge({
+    workerEntryPath: "fixture",
+    engineOptions: {},
+    playtest: { suiteVersion: "1.0.0", run: playtest },
+  });
+  try {
+    await bridge.start();
+    expect(await bridge.call("getEnginePlugins")).toMatchObject({ enabledPlugins: [] });
+    expect(await bridge.call("setEnginePluginEnabled", { pluginId: "godot-4", enabled: true }))
+      .toMatchObject({ enabledPlugins: ["godot-4"] });
+    expect(await bridge.call("getOnboardingCapabilities")).toMatchObject({
+      optionalPlugins: { godotEnabled: true },
+      threeDAssetPipeline: { ready: true, needsSetup: false },
+    });
+
+    const project = await bridge.call<StudioProjectSnapshot>("createProject", {
+      targetDir: path.join(fixture.root, "project"),
+      name: "Wave B Bridge",
+      engineId: "phaser-2d",
+      autoBootstrapV1: false,
+    });
+    const ids = { projectId: project.project.projectId, projectSessionId: project.projectSessionId };
+    await bridge.call("ensureV1Bootstrapped", ids);
+    expect(recordedFastSmoke.at(-1)).toBe(false);
+
+    const share = await bridge.call("getShareSummary", {
+      ...ids,
+      configuredDeployProviders: ["cloudflare-pages"],
+    });
+    expect(share).toMatchObject({
+      revision: 1,
+      readiness: { readyForInstantShare: true, recommendsFullShipCheck: false, status: "gameplay_verified" },
+      options: { configuredProviders: ["cloudflare-pages"], oneClickCloudReady: true },
+    });
+
+    const ship = await bridge.call("runFullShipVerification", { ...ids, skipIfAlreadyVerified: true });
+    expect(ship).toMatchObject({ ok: true, revision: 1, alreadyFullVerified: true, needsFullShipCheck: false });
+  } finally {
+    await bridge.stop();
+    await rm(fixture.root, { recursive: true, force: true });
+  }
+});

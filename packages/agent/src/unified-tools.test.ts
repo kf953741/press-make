@@ -1,0 +1,688 @@
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createRestrictedWorkspaceOps, generateProceduralGlbBuffer } from "@pressmake/core";
+import type { ExecutionPlanProposal, TurnQuestionnaire } from "@pressmake/protocol";
+import {
+  LEGACY_TO_UNIFIED_TOOL_MAP,
+  READ_ONLY_TOOLS,
+  UNIFIED_TOOL_NAMES,
+  buildCodexDynamicToolSpecs,
+  buildUnifiedHostTools,
+  createUnifiedPiHostTools,
+  encodePngRgba,
+  executeUnifiedHostTool,
+  listRegisteredHostToolNames,
+  resolveToolSurface,
+  resolveUnifiedToolDispatch,
+  wrapPcm16LeToWav,
+  type UnifiedHostPlaySessionArgs,
+  type UnifiedHostPlaySessionOutput,
+  type UnifiedHostToolCallbacks,
+} from "./index.js";
+
+function makeTinyPng(w = 16, h = 16): Buffer {
+  const rgba = new Uint8Array(w * h * 4);
+  for (let y = 0; y < h; y += 1) {
+    for (let x = 0; x < w; x += 1) {
+      const idx = (y * w + x) * 4;
+      const center = x >= 4 && x < w - 4 && y >= 4 && y < h - 4;
+      rgba[idx] = center ? 220 : 255;
+      rgba[idx + 1] = center ? 60 : 255;
+      rgba[idx + 2] = center ? 60 : 255;
+      rgba[idx + 3] = 255;
+    }
+  }
+  return encodePngRgba({ width: w, height: h, rgba });
+}
+
+function makeTinyPngDataUrl(): string {
+  return `data:image/png;base64,${makeTinyPng(16, 16).toString("base64")}`;
+}
+
+function makeAllMockCallbacks() {
+  const pngBuf = makeTinyPng(16, 16);
+  const wavBuf = wrapPcm16LeToWav(Buffer.alloc(2400), 24000, 1);
+  const { glbBuffer } = generateProceduralGlbBuffer({ preset: "crate" });
+
+  const callbacks: UnifiedHostToolCallbacks = {
+    godot: {
+      probeStatus: vi.fn(async () => ({ available: true, version: "4.3.0" })),
+      runHeadless: vi.fn(async (opts) => ({ ok: true, frames: opts?.quitAfterFrames ?? 60 })),
+      exportWeb: vi.fn(async (opts) => ({ ok: true, timeoutMs: opts?.timeoutMs ?? 120_000 })),
+    },
+    playtestCandidate: vi.fn(async () => ({
+      ok: true,
+      promotable: true,
+      passedCount: 4,
+      totalCount: 4,
+      failedAssertions: [],
+      consoleErrors: [],
+      summary: "All playtest gates passed",
+      screenshotDataUrls: [makeTinyPngDataUrl()],
+    })),
+    playSession: vi.fn(async (args: UnifiedHostPlaySessionArgs): Promise<UnifiedHostPlaySessionOutput> => ({
+      ok: true,
+      action: args.action,
+      sessionId: args.sessionId ?? "ps-unified-1",
+      viewport: args.viewport ?? "desktop",
+      screenshotDataUrls: args.action === "capture" ? [makeTinyPngDataUrl()] : [],
+    })),
+    simulateGame: vi.fn(async () => ({
+      ok: true,
+      seedsRun: 2,
+      bootPassRate: 1,
+      startPassRate: 1,
+      inputDivergenceRate: 1,
+      meanScore: 10,
+      minScore: 8,
+      maxScore: 12,
+      meanTicks: 30,
+      perSeed: [],
+      summary: "Simulation passed",
+      durationMs: 250,
+    })),
+    generateImage: vi.fn(async () => ({
+      bytesBase64: pngBuf.toString("base64"),
+      mediaType: "image/png" as const,
+      provider: "google",
+      model: "gemini-2.5-flash-image",
+    })),
+    generateTts: vi.fn(async () => ({
+      bytesBase64: wavBuf.toString("base64"),
+      mediaType: "audio/wav" as const,
+      sampleRate: 24000,
+      durationSec: 0.1,
+      provider: "google",
+      model: "gemini-3.1-flash-tts-preview",
+      voice: "Sadaltager",
+      costUsd: 0,
+    })),
+    generateSfx: vi.fn(async () => ({
+      outcome: "completed" as const,
+      provider: "elevenlabs",
+      model: "sfx-v3",
+      mediaType: "audio/wav" as const,
+      bytesBase64: wavBuf.toString("base64"),
+      sampleRate: 24000,
+      durationSec: 0.1,
+      costUsd: 0,
+    })),
+    generateMusic: vi.fn(async () => ({
+      outcome: "completed" as const,
+      provider: "elevenlabs",
+      model: "music-v1",
+      mediaType: "audio/wav" as const,
+      bytesBase64: wavBuf.toString("base64"),
+      sampleRate: 24000,
+      durationSec: 0.1,
+      costUsd: 0,
+    })),
+    generateModel3d: vi.fn(async () => ({
+      outcome: "completed" as const,
+      provider: "voxa3d",
+      model: "textured",
+      providerJobId: "job-1",
+      mediaType: "model/gltf-binary" as const,
+      bytes: glbBuffer,
+    })),
+    resumeMediaOperation: vi.fn<NonNullable<UnifiedHostToolCallbacks["resumeMediaOperation"]>>(async (kind, operationId) => {
+      if (kind === "model3d") {
+        return {
+          kind,
+          operationId,
+          result: {
+            outcome: "completed",
+            provider: "voxa3d",
+            model: "textured",
+            providerJobId: "job-resumed",
+            mediaType: "model/gltf-binary",
+            bytes: glbBuffer,
+          },
+        };
+      }
+      return {
+        kind,
+        operationId,
+        result: {
+          outcome: "completed",
+          provider: "elevenlabs",
+          model: "sfx-v3",
+          mediaType: "audio/wav",
+          bytesBase64: wavBuf.toString("base64"),
+          sampleRate: 24000,
+          durationSec: 0.1,
+          costUsd: 0,
+        },
+      };
+    }),
+    onQuestionnaire: vi.fn(),
+    onPlanProposed: vi.fn(),
+  };
+  return { callbacks, pngBuf, wavBuf, glbBuffer };
+}
+
+function getActionEnum(spec: { inputSchema: Record<string, unknown> } | undefined): string[] {
+  const props = (spec?.inputSchema.properties ?? {}) as Record<string, { enum?: string[] }>;
+  return props.action?.enum ?? [];
+}
+
+describe("Cut 4 — Unified High-Cohesion Agent Tool Surface", () => {
+  let tempRoot: string;
+  let workspaceDir: string;
+
+  beforeEach(async () => {
+    tempRoot = await mkdtemp(path.join(os.tmpdir(), "pm-unified-tools-"));
+    workspaceDir = path.join(tempRoot, "ws");
+    await mkdir(path.join(workspaceDir, "src"), { recursive: true });
+    await mkdir(path.join(workspaceDir, "assets"), { recursive: true });
+    await writeFile(
+      path.join(workspaceDir, "src/config.json"),
+      JSON.stringify(
+        {
+          schemaVersion: 1,
+          specs: [
+            { key: "speed", label: "Speed", type: "number", min: 1, max: 20, step: 1, defaultValue: 8, category: "feel" },
+            { key: "turbo", label: "Turbo", type: "boolean", defaultValue: false, category: "feel" },
+          ],
+          values: { speed: 8, turbo: false },
+        },
+        null,
+        2,
+      ),
+    );
+  });
+
+  afterEach(async () => {
+    await rm(tempRoot, { recursive: true, force: true });
+  });
+
+  it("exposes <= 10 unified tools for Web 2D/3D projects (zero Godot leakage) and <= 11 for Godot 4 projects", () => {
+    const { callbacks } = makeAllMockCallbacks();
+
+    for (const engineId of ["phaser-2d", "three-3d"] as const) {
+      const webTools = buildUnifiedHostTools({ mode: "execute", engineId, callbacks });
+      const names = webTools.map((t) => t.name);
+      expect(webTools.length).toBeLessThanOrEqual(10);
+      expect(names).toEqual([
+        "pressmake_context",
+        "pressmake_asset",
+        "pressmake_audio",
+        "pressmake_tuning",
+        "pressmake_verify",
+      ]);
+      expect(names).not.toContain("pressmake_godot");
+      expect(names.some((n) => n.includes("godot"))).toBe(false);
+      expect(names).not.toContain("pressmake_plan");
+    }
+
+    const godotTools = buildUnifiedHostTools({ mode: "execute", engineId: "godot-4", callbacks });
+    const godotNames = godotTools.map((t) => t.name);
+    expect(godotTools.length).toBeLessThanOrEqual(11);
+    expect(godotNames).toEqual([
+      "pressmake_context",
+      "pressmake_asset",
+      "pressmake_audio",
+      "pressmake_tuning",
+      "pressmake_verify",
+      "pressmake_godot",
+    ]);
+    expect(getActionEnum(godotTools.find((t) => t.name === "pressmake_godot"))).toEqual([
+      "status",
+      "run_headless",
+      "export_web",
+    ]);
+
+    // Explicit Godot callback without engineId still exposes pressmake_godot; omitting both keeps Godot hidden
+    expect(buildUnifiedHostTools({ mode: "execute", callbacks: { godot: callbacks.godot } }).map((t) => t.name)).toContain(
+      "pressmake_godot",
+    );
+    expect(buildUnifiedHostTools({ mode: "execute", callbacks: {} }).map((t) => t.name)).not.toContain(
+      "pressmake_godot",
+    );
+  });
+
+  it("only lists wired callback actions in tool schemas and hides unavailable tools", () => {
+    const minimal = buildUnifiedHostTools({ mode: "execute", engineId: "three-3d", callbacks: {} });
+    expect(minimal.map((t) => t.name)).toEqual([
+      "pressmake_context",
+      "pressmake_asset",
+      "pressmake_audio",
+      "pressmake_tuning",
+    ]);
+
+    const assetSpec = minimal.find((t) => t.name === "pressmake_asset")!;
+    const assetActions = getActionEnum(assetSpec);
+    expect(assetActions).not.toContain("generate_image");
+    expect(assetActions).not.toContain("generate_3d_model");
+    expect(assetActions).not.toContain("resume_media");
+    expect(assetSpec.description).not.toContain("generate_image");
+    expect(assetSpec.description).not.toContain("generate_3d_model");
+    expect(assetSpec.description).not.toContain("resume_media");
+
+    const audioSpec = minimal.find((t) => t.name === "pressmake_audio")!;
+    expect(getActionEnum(audioSpec)).toEqual(["procedural"]);
+    expect(audioSpec.description).not.toContain("`sfx`");
+    expect(audioSpec.description).not.toContain("`music`");
+    expect(audioSpec.description).not.toContain("`tts`");
+
+    // Wiring specific callbacks selectively adds ONLY those actions
+    const { callbacks } = makeAllMockCallbacks();
+    const partial = buildUnifiedHostTools({
+      mode: "execute",
+      engineId: "three-3d",
+      callbacks: {
+        generateImage: callbacks.generateImage,
+        generateTts: callbacks.generateTts,
+        playtestCandidate: callbacks.playtestCandidate,
+      },
+    });
+    expect(getActionEnum(partial.find((t) => t.name === "pressmake_asset"))).toContain("generate_image");
+    expect(getActionEnum(partial.find((t) => t.name === "pressmake_asset"))).not.toContain("generate_3d_model");
+    expect(getActionEnum(partial.find((t) => t.name === "pressmake_audio"))).toEqual(["procedural", "tts"]);
+    expect(getActionEnum(partial.find((t) => t.name === "pressmake_verify"))).toEqual(["playtest_candidate"]);
+
+    // Godot without exportWeb omits export_web from schema
+    const godotNoExport = buildUnifiedHostTools({
+      mode: "execute",
+      engineId: "godot-4",
+      callbacks: { godot: { probeStatus: callbacks.godot!.probeStatus, runHeadless: callbacks.godot!.runHeadless } },
+    });
+    expect(getActionEnum(godotNoExport.find((t) => t.name === "pressmake_godot"))).toEqual([
+      "status",
+      "run_headless",
+    ]);
+  });
+
+  it("exposes strictly read-only unified surface in plan mode and zero tools in text mode", () => {
+    const { callbacks } = makeAllMockCallbacks();
+
+    const webPlan = buildUnifiedHostTools({ mode: "plan", engineId: "phaser-2d", callbacks });
+    expect(webPlan.map((t) => t.name)).toEqual(["pressmake_context", "pressmake_asset", "pressmake_plan"]);
+    expect(getActionEnum(webPlan.find((t) => t.name === "pressmake_asset"))).toEqual([
+      "library_search",
+      "check_pixel_art",
+      "inspect_glb",
+    ]);
+    expect(getActionEnum(webPlan.find((t) => t.name === "pressmake_plan"))).toEqual([
+      "ask_questionnaire",
+      "submit_plan",
+    ]);
+
+    const godotPlan = buildUnifiedHostTools({ mode: "plan", engineId: "godot-4", callbacks });
+    expect(godotPlan.map((t) => t.name)).toEqual([
+      "pressmake_context",
+      "pressmake_asset",
+      "pressmake_plan",
+      "pressmake_godot",
+    ]);
+    expect(getActionEnum(godotPlan.find((t) => t.name === "pressmake_godot"))).toEqual(["status"]);
+
+    expect(buildUnifiedHostTools({ mode: "text", engineId: "godot-4", callbacks })).toEqual([]);
+    expect(buildCodexDynamicToolSpecs({ mode: "text", toolSurface: "unified", engineId: "godot-4", callbacks })).toEqual([]);
+  });
+
+  it("resolves tool surfaces cleanly and keeps legacy callers & registry 100% compatible", () => {
+    expect(resolveToolSurface(undefined, { env: {} })).toBe("unified");
+    expect(resolveToolSurface("legacy", { env: {} })).toBe("legacy");
+    expect(resolveToolSurface("unified", { env: {} })).toBe("unified");
+    expect(resolveToolSurface(undefined, { env: { PRESSMAKE_TOOL_SURFACE: "legacy" } })).toBe("legacy");
+    expect(resolveToolSurface(undefined, { defaultSurface: "legacy", env: {} })).toBe("legacy");
+
+    const { callbacks } = makeAllMockCallbacks();
+    const ops = createRestrictedWorkspaceOps(workspaceDir);
+
+    const legacySpecs = buildCodexDynamicToolSpecs({ mode: "execute", engineId: "three-3d", callbacks });
+    expect(legacySpecs.length).toBeGreaterThan(20);
+    expect(legacySpecs.map((s) => s.name)).toContain("pressmake_generate_image");
+
+    const unifiedSpecs = buildCodexDynamicToolSpecs({
+      mode: "execute",
+      engineId: "three-3d",
+      toolSurface: "unified",
+      callbacks,
+    });
+    expect(unifiedSpecs.map((s) => s.name)).toEqual([
+      "pressmake_context",
+      "pressmake_asset",
+      "pressmake_audio",
+      "pressmake_tuning",
+      "pressmake_verify",
+    ]);
+
+    const piUnified = createUnifiedPiHostTools({
+      workspaceDir,
+      ops,
+      mode: "execute",
+      engineId: "three-3d",
+      toolSurface: "unified",
+      callbacks,
+    });
+    expect(piUnified.map((t) => t.name)).toEqual(unifiedSpecs.map((s) => s.name));
+
+    // Registry contains all 30 legacy tools AND all 7 unified tools
+    const registered = listRegisteredHostToolNames();
+    for (const unifiedName of UNIFIED_TOOL_NAMES) {
+      expect(registered).toContain(unifiedName);
+    }
+    expect(Object.keys(LEGACY_TO_UNIFIED_TOOL_MAP)).toHaveLength(30);
+    for (const legacyName of Object.keys(LEGACY_TO_UNIFIED_TOOL_MAP)) {
+      expect(registered).toContain(legacyName);
+    }
+  });
+
+  it("dispatches every unified intent action identically to underlying host handlers with full validation", async () => {
+    const ops = createRestrictedWorkspaceOps(workspaceDir);
+    const { callbacks, pngBuf } = makeAllMockCallbacks();
+    const libDir = path.join(tempRoot, "asset-lib");
+    await mkdir(libDir, { recursive: true });
+    await writeFile(path.join(libDir, "hero-badge.png"), pngBuf);
+    callbacks.libraryRoots = [libDir];
+
+    const ctx = {
+      workspaceDir,
+      ops,
+      mode: "execute" as const,
+      engineId: "three-3d",
+      callbacks,
+    };
+
+    // 1. pressmake_context (default stage_context, art_kit_list, blender_status, invalid)
+    const stageRes = await executeUnifiedHostTool(ctx, "pressmake_context", {});
+    expect(stageRes.ok).toBe(true);
+    expect(JSON.parse(stageRes.text).config.values.speed).toBe(8);
+
+    const kitRes = await executeUnifiedHostTool(ctx, "pressmake_context", { action: "art_kit_list" });
+    expect(kitRes.ok).toBe(true);
+
+    const badCtx = await executeUnifiedHostTool(ctx, "pressmake_context", { action: "unknown" });
+    expect(badCtx.ok).toBe(false);
+    expect(badCtx.text).toContain("Unsupported pressmake_context action");
+
+    // 2. pressmake_asset (library_search, library_use, library_import, generate_image, process_image, check_pixel_art, generate_3d_prop, inspect_glb, generate_3d_model, resume_media)
+    const searchRes = await executeUnifiedHostTool(ctx, "pressmake_asset", {
+      action: "library_search",
+      query: "hero-badge",
+      kind: "image",
+    });
+    expect(searchRes.ok).toBe(true);
+    const foundItems = JSON.parse(searchRes.text).items as Array<{ id: string }>;
+    expect(foundItems.length).toBeGreaterThanOrEqual(1);
+
+    const useRes = await executeUnifiedHostTool(ctx, "pressmake_asset", {
+      action: "library_use",
+      assetId: foundItems[0]!.id,
+      targetPath: "assets/badge-used.png",
+    });
+    expect(useRes.ok).toBe(true);
+
+    const importRes = await executeUnifiedHostTool(ctx, "pressmake_asset", {
+      action: "library_import",
+      assetId: foundItems[0]!.id,
+      targetPath: "assets/badge-imported.png",
+    });
+    expect(importRes.ok).toBe(true);
+
+    const checkPxRes = await executeUnifiedHostTool(ctx, "pressmake_asset", {
+      action: "check_pixel_art",
+      path: "assets/badge-used.png",
+    });
+    expect(checkPxRes.ok).toBe(true);
+
+    const procImgRes = await executeUnifiedHostTool(ctx, "pressmake_asset", {
+      action: "process_image",
+      op: "bg_remove",
+      inputPath: "assets/badge-used.png",
+      outputPath: "assets/badge-clean.png",
+    });
+    expect(procImgRes.ok).toBe(true);
+
+    const genImgRes = await executeUnifiedHostTool(ctx, "pressmake_asset", {
+      action: "generate_image",
+      prompt: "ruby crystal icon",
+      outputPath: "assets/ruby.png",
+      aspectRatio: "1:1",
+    });
+    expect(genImgRes.ok).toBe(true);
+    expect(genImgRes.images?.length).toBe(1);
+    expect(callbacks.generateImage).toHaveBeenCalledTimes(1);
+
+    const propRes = await executeUnifiedHostTool(ctx, "pressmake_asset", {
+      action: "generate_3d_prop",
+      preset: "crystal",
+      outputPath: "assets/crystal.glb",
+    });
+    expect(propRes.ok).toBe(true);
+
+    const glbRes = await executeUnifiedHostTool(ctx, "pressmake_asset", {
+      action: "inspect_glb",
+      path: "assets/crystal.glb",
+      assetProfile: "static",
+    });
+    expect(glbRes.ok).toBe(true);
+    expect(glbRes.details).toMatchObject({ valid: true, selfContained: true });
+
+    const model3dRes = await executeUnifiedHostTool(ctx, "pressmake_asset", {
+      action: "generate_3d_model",
+      prompt: "stylized wooden crate",
+      outputPath: "assets/crate.glb",
+      operationId: "op-crate-1",
+    });
+    expect(model3dRes.ok).toBe(true);
+    expect(callbacks.generateModel3d).toHaveBeenCalledTimes(1);
+
+    const resumeRes = await executeUnifiedHostTool(ctx, "pressmake_asset", {
+      action: "resume_media",
+      kind: "model3d",
+      operationId: "op-crate-1",
+      outputPath: "assets/crate-resumed.glb",
+    });
+    expect(resumeRes.ok).toBe(true);
+    expect(callbacks.resumeMediaOperation).toHaveBeenCalledWith("model3d", "op-crate-1", undefined);
+
+    // Validation errors propagate cleanly for asset actions
+    await expect(
+      executeUnifiedHostTool(ctx, "pressmake_asset", { action: "generate_kitbash", recipe: "nonexistent", outputPath: "assets/k.glb" }),
+    ).resolves.toMatchObject({ ok: false, text: expect.stringContaining("Unsupported kitbash recipe") });
+    await expect(
+      executeUnifiedHostTool(ctx, "pressmake_asset", { action: "materialize_art_kit", assetIds: [] }),
+    ).resolves.toMatchObject({ ok: false, text: expect.stringContaining("assetIds") });
+    await expect(
+      executeUnifiedHostTool(ctx, "pressmake_asset", { action: "blend_to_glb", inputPath: "", outputPath: "" }),
+    ).resolves.toMatchObject({ ok: false, text: expect.stringContaining("inputPath") });
+    await expect(
+      executeUnifiedHostTool(ctx, "pressmake_asset", { action: "process_3d_actor", inputPath: "assets/x.glb", budgetTier: "boss" }),
+    ).resolves.toMatchObject({ ok: false, text: expect.stringContaining("budgetTier") });
+    await expect(
+      executeUnifiedHostTool(ctx, "pressmake_asset", { action: "not_real" }),
+    ).resolves.toMatchObject({ ok: false, text: expect.stringContaining("Unsupported pressmake_asset action") });
+
+    // 3. pressmake_audio (procedural, sfx, music, tts)
+    const procWav = await executeUnifiedHostTool(ctx, "pressmake_audio", {
+      action: "procedural",
+      preset: "coin",
+      outputPath: "assets/coin.wav",
+    });
+    expect(procWav.ok).toBe(true);
+
+    const sfxRes = await executeUnifiedHostTool(ctx, "pressmake_audio", {
+      action: "sfx",
+      prompt: "laser zap",
+      outputPath: "assets/laser.wav",
+    });
+    expect(sfxRes.ok).toBe(true);
+    expect(callbacks.generateSfx).toHaveBeenCalledTimes(1);
+
+    const musicRes = await executeUnifiedHostTool(ctx, "pressmake_audio", {
+      action: "music",
+      prompt: "upbeat coastal synth",
+      outputPath: "assets/bgm.wav",
+    });
+    expect(musicRes.ok).toBe(true);
+    expect(callbacks.generateMusic).toHaveBeenCalledTimes(1);
+
+    const ttsRes = await executeUnifiedHostTool(ctx, "pressmake_audio", {
+      action: "tts",
+      text: "Ready, set, race!",
+      outputPath: "assets/announcer.wav",
+    });
+    expect(ttsRes.ok).toBe(true);
+    expect(callbacks.generateTts).toHaveBeenCalledTimes(1);
+
+    // 4. pressmake_tuning
+    const tuneRes = await executeUnifiedHostTool(ctx, "pressmake_tuning", {
+      patch: { speed: 14, turbo: true },
+    });
+    expect(tuneRes.ok).toBe(true);
+    const updatedCfg = JSON.parse(await readFile(path.join(workspaceDir, "src/config.json"), "utf8"));
+    expect(updatedCfg.values).toEqual({ speed: 14, turbo: true });
+
+    // 5. pressmake_verify (playtest_candidate, play_session, simulate)
+    const ptRes = await executeUnifiedHostTool(ctx, "pressmake_verify", {
+      action: "playtest_candidate",
+      seed: 42,
+      viewports: ["desktop"],
+    });
+    expect(ptRes.ok).toBe(true);
+    expect(ptRes.images?.length).toBe(1);
+    expect(callbacks.playtestCandidate).toHaveBeenCalledWith(expect.objectContaining({ seed: 42, viewports: ["desktop"] }));
+
+    const psOpen = await executeUnifiedHostTool(ctx, "pressmake_verify", {
+      action: "play_session",
+      sessionAction: "open",
+      viewport: "mobile",
+      seed: 7,
+    });
+    expect(psOpen.ok).toBe(true);
+    expect(callbacks.playSession).toHaveBeenCalledWith(
+      expect.objectContaining({ action: "open", viewport: "mobile", seed: 7, candidateWorkspaceDir: workspaceDir }),
+    );
+
+    const psMissing = await executeUnifiedHostTool(ctx, "pressmake_verify", {
+      action: "play_session",
+    });
+    expect(psMissing.ok).toBe(false);
+    expect(psMissing.text).toContain("sessionAction is required");
+
+    const simRes = await executeUnifiedHostTool(ctx, "pressmake_verify", {
+      action: "simulate",
+      seeds: [1, 2],
+      strategies: ["idle"],
+    });
+    expect(simRes.ok).toBe(true);
+    expect(callbacks.simulateGame).toHaveBeenCalledWith(
+      expect.objectContaining({ seeds: [1, 2], strategies: ["idle"], candidateWorkspaceDir: workspaceDir }),
+    );
+
+    // 6. pressmake_godot blocked on Web 3D engine even if callback exists, works on godot-4
+    const godotBlockedOnWeb = await executeUnifiedHostTool(ctx, "pressmake_godot", { action: "status" });
+    expect(godotBlockedOnWeb.ok).toBe(false);
+    expect(godotBlockedOnWeb.text).toContain("only available on godot-4 projects");
+
+    const godotCtx = { ...ctx, engineId: "godot-4" };
+    expect((await executeUnifiedHostTool(godotCtx, "pressmake_godot", { action: "status" })).ok).toBe(true);
+    expect((await executeUnifiedHostTool(godotCtx, "pressmake_godot", { action: "run_headless", quitAfterFrames: 30 })).ok).toBe(true);
+    expect((await executeUnifiedHostTool(godotCtx, "pressmake_godot", { action: "export_web", timeoutMs: 30_000 })).ok).toBe(true);
+    expect(callbacks.godot!.probeStatus).toHaveBeenCalledTimes(1);
+    expect(callbacks.godot!.runHeadless).toHaveBeenCalledWith({ quitAfterFrames: 30, timeoutMs: 20_000 });
+    expect(callbacks.godot!.exportWeb).toHaveBeenCalledWith({ timeoutMs: 30_000 });
+
+    // 7. pressmake_plan blocked in execute mode, works in plan mode
+    expect(
+      (await executeUnifiedHostTool(ctx, "pressmake_plan", {
+        action: "submit_plan",
+        title: "Should fail",
+        summary: "Execute mode",
+        steps: [{ id: "s1", title: "Step 1", detail: "Detail" }],
+      })).ok,
+    ).toBe(false);
+  });
+
+  it("enforces Plan Mode read-only boundary at action granularity and supports pressmake_plan", async () => {
+    const ops = createRestrictedWorkspaceOps(workspaceDir);
+    const { callbacks } = makeAllMockCallbacks();
+    let capturedQ: TurnQuestionnaire | undefined;
+    let capturedPlan: ExecutionPlanProposal | undefined;
+    callbacks.onQuestionnaire = (q) => { capturedQ = q; };
+    callbacks.onPlanProposed = (p) => { capturedPlan = p; };
+
+    const planCtx = {
+      workspaceDir,
+      ops,
+      mode: "plan" as const,
+      engineId: "godot-4",
+      baseSourceRev: "a".repeat(64),
+      baseRevision: 2,
+      userPrompt: "Design a lantern jumper",
+      callbacks,
+    };
+
+    // Allowed read-only unified calls in Plan Mode
+    expect((await executeUnifiedHostTool(planCtx, "pressmake_context", {})).ok).toBe(true);
+    expect((await executeUnifiedHostTool(planCtx, "pressmake_asset", { action: "library_search" })).ok).toBe(true);
+    expect((await executeUnifiedHostTool(planCtx, "pressmake_godot", { action: "status" })).ok).toBe(true);
+
+    const qRes = await executeUnifiedHostTool(planCtx, "pressmake_plan", {
+      action: "ask_questionnaire",
+      title: "Choose Style",
+      questions: [{ id: "q1", question: "Camera?", options: ["Side", "Top-down"] }],
+    });
+    expect(qRes.ok).toBe(true);
+    expect(capturedQ?.questions).toHaveLength(1);
+
+    const planRes = await executeUnifiedHostTool(planCtx, "pressmake_plan", {
+      action: "submit_plan",
+      title: "Lantern Plan",
+      summary: "Build 2D lantern platformer",
+      directorSpec: { openingShot: "Warm twilight rooftops", verificationChecklist: ["Jump feels crisp"] },
+      steps: [{ id: "s1", title: "Core loop", detail: "Implement jumping" }],
+    });
+    expect(planRes.ok).toBe(true);
+    expect(capturedPlan?.directorSpec?.openingShot).toBe("Warm twilight rooftops");
+
+    // Blocked mutating unified calls in Plan Mode
+    for (const [tool, args] of [
+      ["pressmake_asset", { action: "generate_image", prompt: "x", outputPath: "assets/x.png" }],
+      ["pressmake_asset", { action: "generate_3d_prop", preset: "crate", outputPath: "assets/c.glb" }],
+      ["pressmake_audio", { action: "procedural", preset: "coin", outputPath: "assets/c.wav" }],
+      ["pressmake_tuning", { patch: { speed: 12 } }],
+      ["pressmake_verify", { action: "playtest_candidate" }],
+      ["pressmake_godot", { action: "run_headless" }],
+      ["pressmake_godot", { action: "export_web" }],
+    ] as const) {
+      const res = await executeUnifiedHostTool(planCtx, tool, args as Record<string, unknown>);
+      expect(res.ok, `Expected ${tool} to be blocked in plan mode`).toBe(false);
+      expect(res.text).toMatch(/blocked in Plan Mode/i);
+    }
+    expect(callbacks.generateImage).not.toHaveBeenCalled();
+    expect(callbacks.playtestCandidate).not.toHaveBeenCalled();
+    expect(callbacks.godot!.runHeadless).not.toHaveBeenCalled();
+    expect(READ_ONLY_TOOLS.has("pressmake_audio")).toBe(false);
+    expect(READ_ONLY_TOOLS.has("pressmake_tuning")).toBe(false);
+    expect(READ_ONLY_TOOLS.has("pressmake_verify")).toBe(false);
+  });
+
+  it("continues executing all legacy tool aliases seamlessly alongside unified names", async () => {
+    const ops = createRestrictedWorkspaceOps(workspaceDir);
+    const { callbacks } = makeAllMockCallbacks();
+    const ctx = { workspaceDir, ops, mode: "execute" as const, engineId: "godot-4", callbacks };
+
+    expect((await executeUnifiedHostTool(ctx, "pressmake_get_stage_context", {})).ok).toBe(true);
+    expect((await executeUnifiedHostTool(ctx, "pressmake_update_tuning_config", { patch: { speed: 11 } })).ok).toBe(true);
+    expect((await executeUnifiedHostTool(ctx, "pressmake_generate_audio", { preset: "jump", outputPath: "assets/j.wav" })).ok).toBe(true);
+    expect((await executeUnifiedHostTool(ctx, "pressmake_playtest_candidate", { seed: 9 })).ok).toBe(true);
+    expect((await executeUnifiedHostTool(ctx, "pressmake_play_session", { action: "open" })).ok).toBe(true);
+    expect((await executeUnifiedHostTool(ctx, "godot_status", {})).ok).toBe(true);
+
+    // Direct dispatch helper returns null for legacy tool names
+    expect(resolveUnifiedToolDispatch("pressmake_generate_image", { prompt: "x" })).toBeNull();
+
+    // Pi unified wrapper executes unified tools cleanly
+    const piTools = createUnifiedPiHostTools({ ...ctx, toolSurface: "unified" });
+    const contextPiTool = piTools.find((t) => t.name === "pressmake_context")!;
+    const piOut = await contextPiTool.execute("call-1", { action: "stage_context" }, undefined, undefined, {} as never);
+    expect(piOut.details).toMatchObject({ ok: true });
+    expect(piOut.content[0]).toMatchObject({ type: "text", text: expect.stringContaining("\"speed\": 11") });
+  });
+});

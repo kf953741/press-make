@@ -18,6 +18,12 @@ export const TurnCommandKindSchema = z.enum([
 ]);
 export type TurnCommandKind = z.infer<typeof TurnCommandKindSchema>;
 
+export const TurnVerificationTrackSchema = z.enum(["auto", "fast_tweak", "full_gate"]);
+export type TurnVerificationTrack = z.infer<typeof TurnVerificationTrackSchema>;
+
+export const ResolvedVerificationTrackSchema = z.enum(["fast_tweak", "full_gate"]);
+export type ResolvedVerificationTrack = z.infer<typeof ResolvedVerificationTrackSchema>;
+
 export const FailedCandidateBaselineSchema = z.object({
   attemptId: z.string().min(1).max(128),
   baseSourceRev: z.string().refine(isValidSha256Hex),
@@ -58,6 +64,7 @@ const BaseCommandFields = {
   workerEpoch: SafePositiveIntSchema,
   expiresAt: z.string().datetime(),
   createdAt: z.string().datetime(),
+  verificationTrack: TurnVerificationTrackSchema.optional(),
 };
 
 const CreateCommandSchema = z
@@ -249,6 +256,8 @@ export const RevisionRecordSchema = z
     evidenceId: z.string().min(1),
     piActiveLeafId: z.string().nullable(),
     summary: z.string().min(1),
+    verificationTrack: ResolvedVerificationTrackSchema.optional(),
+    needsFullShipCheck: z.boolean().optional(),
     createdAt: z.string().datetime(),
   })
   .superRefine((rev, ctx) => {

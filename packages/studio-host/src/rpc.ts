@@ -1,5 +1,5 @@
 import { z } from "zod";
-import type { TurnExecutionResult } from "@pressmake/core";
+import type { FullShipVerificationResult, TurnExecutionResult } from "@pressmake/core";
 import {
   ArtDirectionSchema,
   DEPLOY_CREDENTIAL_PROVIDER_IDS,
@@ -20,22 +20,48 @@ import {
   TtsGenerationRequestSchema,
   TtsPreviewCandidateIdSchema,
   TurnEffortModeSchema,
+  TurnVerificationTrackSchema,
   UserPromptImageAttachmentSchema,
   isValidSha256Hex,
   type EngineId,
   type CancelEnhancePromptRequest,
   type EnhancePromptRequest,
   type EnhancePromptResult,
+  type PlaytestEvidence,
+  type ResolvedVerificationTrack,
+  type RevisionRecord,
+  type TurnVerificationTrack,
 } from "@pressmake/protocol";
 
 export {
   CancelEnhancePromptRequestSchema,
   EnhancePromptRequestSchema,
   EnhancePromptResultSchema,
+  TurnVerificationTrackSchema,
   type CancelEnhancePromptRequest,
   type EnhancePromptRequest,
   type EnhancePromptResult,
+  type TurnVerificationTrack,
 };
+export {
+  computeOnboardingCapabilities,
+  type ComputeOnboardingCapabilitiesInput,
+  type LocalAgentId,
+  type ManagedPresetCandidate,
+  type OnboardingQuickStartStep,
+  type OnboardingRecommendedEngine,
+  type OptionalPluginsCapability,
+  type ShareHostingCapability,
+  type StudioOnboardingCapabilities,
+  type ThreeDAssetPipelineCapability,
+} from "./host/onboarding-capabilities.js";
+import type { EnginePluginStatus } from "./engine-plugins.js";
+import type {
+  PrimaryShareOption,
+  RevisionShareReadiness,
+  ShareOptionsSummary,
+  ShareVerificationStatus,
+} from "./host/share-publisher.js";
 import type {
   ExportComplianceCheck,
   ExportTargetFormat,
@@ -305,10 +331,70 @@ export const SubmitAgentTurnRequestSchema = z
     approvedPlanId: z.string().min(1).max(128).optional(),
     expectedBaseSourceRev: z.string().min(1).max(128).optional(),
     effortMode: TurnEffortModeSchema.optional(),
+    verificationTrack: TurnVerificationTrackSchema.optional(),
     turnToken: z.string().min(1).max(128).optional(),
   })
   .strict();
 export type SubmitAgentTurnRequest = z.infer<typeof SubmitAgentTurnRequestSchema>;
+
+export const RunFullShipVerificationRequestSchema = z
+  .object({
+    ...ProjectSessionFields,
+    revision: z.number().int().positive().optional(),
+    skipIfAlreadyVerified: z.boolean().optional(),
+    turnToken: z.string().min(1).max(128).optional(),
+  })
+  .strict();
+export type RunFullShipVerificationRequest = z.infer<typeof RunFullShipVerificationRequestSchema>;
+
+export interface RunFullShipVerificationRpcResult {
+  ok: boolean;
+  promotable: boolean;
+  revision: number;
+  revisionRecord: RevisionRecord;
+  verificationLevel: PlaytestEvidence["verificationLevel"];
+  verificationTrack: ResolvedVerificationTrack;
+  needsFullShipCheck: boolean;
+  alreadyFullVerified?: boolean;
+  durationMs: number;
+  reasons: string[];
+  evidenceId: string;
+  failedDiagnosis?: FullShipVerificationResult["failedDiagnosis"];
+  snapshot?: unknown;
+}
+
+export const GetShareSummaryRequestSchema = z
+  .object({
+    ...ProjectSessionFields,
+    revision: z.number().int().positive().optional(),
+    deployedUrl: z.string().trim().min(1).max(2048).optional(),
+  })
+  .strict();
+export type GetShareSummaryRequest = z.infer<typeof GetShareSummaryRequestSchema>;
+
+export interface StudioShareSummaryResult extends ShareOptionsSummary {
+  readiness: RevisionShareReadiness & {
+    status: ShareVerificationStatus;
+  };
+  options: {
+    configuredProviders: string[];
+    oneClickCloudReady: boolean;
+    primary: Array<PrimaryShareOption & { labelZh: string }>;
+  };
+}
+
+export const SetEnginePluginEnabledRequestSchema = z
+  .object({
+    pluginId: z.string().trim().min(1).max(64),
+    enabled: z.boolean(),
+  })
+  .strict();
+export type SetEnginePluginEnabledRequest = z.infer<typeof SetEnginePluginEnabledRequestSchema>;
+
+export interface EnginePluginsResponse {
+  plugins: EnginePluginStatus[];
+  enabledPlugins: string[];
+}
 
 export const SubmitPlanTurnRequestSchema = z
   .object({

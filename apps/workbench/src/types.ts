@@ -30,7 +30,9 @@ import type {
   ImageAdapterProtocol,
   InterruptedTurnSummary,
   LockedRule,
+  ResolvedVerificationTrack,
   TurnEffortMode,
+  TurnVerificationTrack,
   MediaCapabilitiesStatus,
   MediaDefaults,
   MediaModelRef,
@@ -423,11 +425,83 @@ export interface TurnExecutionResult {
   workspaceConflict?: WorkspaceEditConflict;
   errorCode?: string;
   errorMessage?: string;
+  verificationTrack?: ResolvedVerificationTrack;
+  needsFullShipCheck?: boolean;
   rollbackTimingMs?: {
     sqlCommitMs: number;
     verifyAndSqlMs?: number;
     totalMs: number;
   };
+}
+
+export interface FullShipVerificationResult {
+  ok: boolean;
+  revision: number;
+  verificationLevel: string;
+  needsFullShipCheck: boolean;
+  durationMs?: number;
+  reasons?: string[];
+}
+
+export interface ShareSummaryResponse {
+  revision: number | null;
+  readiness: {
+    readyForInstantShare: boolean;
+    recommendsFullShipCheck: boolean;
+    reasonZh: string;
+    status: string;
+  };
+  options: {
+    configuredProviders: string[];
+    oneClickCloudReady: boolean;
+    primary: Array<{ id: string; labelZh: string; ready: boolean }>;
+  };
+}
+
+export interface EnginePluginItem {
+  id: string;
+  engineId: string;
+  name: string;
+  nameZh: string;
+  descriptionZh: string;
+  enabled: boolean;
+  defaultEnabled: boolean;
+  requiresLocalBinary: boolean;
+}
+
+export interface EnginePluginsResponse {
+  plugins: EnginePluginItem[];
+  enabledPlugins: string[];
+}
+
+export interface OnboardingCapabilitiesResponse {
+  aiReady: boolean;
+  recommendedEngine: string;
+  detectedLocalAgents: string[];
+  managedCloudConfigured: boolean;
+  threeDAssetPipeline: {
+    mode: string;
+    ready: boolean;
+    blenderInstalled: boolean;
+    needsSetup: boolean;
+    summaryZh: string;
+  };
+  optionalPlugins: {
+    godotInstalled: boolean;
+    godotEnabled: boolean;
+  };
+  shareHosting: {
+    configuredProviders: string[];
+    instantLanReady: boolean;
+    singleHtmlReady: boolean;
+    oneClickCloudReady: boolean;
+  };
+  quickStartSteps: Array<{
+    id: string;
+    titleZh: string;
+    detailZh: string;
+    done: boolean;
+  }>;
 }
 
 export interface StudioPlanTurnResult {
@@ -675,6 +749,7 @@ export interface PressMakeDesktopBridge {
     approvedPlanId?: string;
     expectedBaseSourceRev?: string;
     effortMode?: TurnEffortMode;
+    verificationTrack?: TurnVerificationTrack;
     turnToken?: string;
   }): Promise<TurnExecutionResult>;
   submitPlanTurn(req: {
@@ -1360,8 +1435,28 @@ export interface PressMakeDesktopBridge {
     message?: string;
     checkedAt?: string;
   }>;
+  runFullShipVerification?: (req: {
+    projectId: string;
+    projectSessionId?: string;
+    revision?: number;
+    skipIfAlreadyVerified?: boolean;
+  }) => Promise<FullShipVerificationResult>;
+  getShareSummary?: (req: {
+    projectId: string;
+    projectSessionId?: string;
+    revision?: number;
+    deployedUrl?: string;
+  }) => Promise<ShareSummaryResponse>;
+  getEnginePlugins?: () => Promise<EnginePluginsResponse>;
+  setEnginePluginEnabled?: (req: {
+    pluginId: string;
+    enabled: boolean;
+  }) => Promise<EnginePluginsResponse>;
+  getOnboardingCapabilities?: () => Promise<OnboardingCapabilitiesResponse>;
   onStudioEvent(callback: (ev: SequencedStudioEvent) => void): () => void;
 }
+
+export type PressMakeDesktopApi = PressMakeDesktopBridge;
 
 declare global {
   interface Window {

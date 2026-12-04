@@ -425,8 +425,19 @@ it("completes a creator journey through the built Workbench using Chromium UI an
     expect(quickBounds!.y + quickBounds!.height).toBeLessThanOrEqual(
       Math.min(620, welcomeBounds!.y + welcomeBounds!.height),
     );
+    const webTemplateCount = (id?: string) => STUDIO_ENGINE_CATALOG
+      .filter(engine => (id ? engine.engineId === id : engine.engineId !== "godot-4"))
+      .reduce((n, engine) => n + engine.templates.length, 0);
     const templateCount = (id?: string) => STUDIO_ENGINE_CATALOG
       .filter(engine => !id || engine.engineId === id).reduce((n, engine) => n + engine.templates.length, 0);
+    // In Creator Mode (default), Godot 4 is hidden as an optional plugin; Web 2D + 3D templates are shown first.
+    await welcome.getByRole("button", { name: `浏览全部 ${webTemplateCount()} 套可玩模板` }).waitFor();
+    // Enable Godot 4 optional plugin + switch to Developer Mode to exercise the full journey (incl. Godot & Code Explorer).
+    await page.locator("#btn-ui-mode-toggle").click();
+    await page.locator("#btn-rail-ai-settings").click();
+    await page.locator('[data-settings-tab="studio"]').click();
+    await page.locator("#chk-plugin-godot4").check();
+    await page.locator("#btn-close-ai-modal").click();
     const gallery = welcome.getByRole("button", { name: `浏览全部 ${templateCount()} 套可玩模板` });
     await gallery.waitFor();
     await gallery.click();

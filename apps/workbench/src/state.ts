@@ -12,9 +12,11 @@ import type {
 import { DEFAULT_AI_SETTINGS } from "./ai-config.js";
 import type {
   DesktopInfo,
+  EnginePluginItem,
   GodotEnvironmentStatus,
   LanPreviewSessionInfo,
   ManagedProjectSummary,
+  OnboardingCapabilitiesResponse,
   ProjectedStageObject,
   StudioEngineCatalogItem,
   StudioProjectSnapshot,
@@ -166,6 +168,9 @@ export function createWorkbenchState() {
       aiSettings: { ...DEFAULT_AI_SETTINGS } as AiSettings,
       mediaCaps: null as MediaCapabilitiesStatus | null,
       godotStatus: null as GodotEnvironmentStatus | null,
+      enginePlugins: [] as EnginePluginItem[],
+      godotPluginEnabled: false,
+      onboardingCapabilities: null as OnboardingCapabilitiesResponse | null,
     },
   };
 }

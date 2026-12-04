@@ -66,6 +66,9 @@ const api = {
   saveProjectSkill: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.saveProjectSkill, req),
   deleteProjectSkill: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.deleteProjectSkill, req),
   cancelActiveTurn: (req?: unknown) => ipcRenderer.invoke(IPC_CHANNELS.cancelActiveTurn, req),
+  runFullShipVerification: (req: unknown) =>
+    ipcRenderer.invoke(IPC_CHANNELS.runFullShipVerification, req),
+  getShareSummary: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.getShareSummary, req),
   getRevisionEvidence: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.getRevisionEvidence, req),
   getRevisionSummary: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.getRevisionSummary, req),
   exportRevisionZip: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.exportRevisionZip, req),
@@ -111,6 +114,10 @@ const api = {
     ipcRenderer.invoke(IPC_CHANNELS.getProjectStorageStats, req),
   pruneProjectCache: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.pruneProjectCache, req),
   listEngineCatalog: () => ipcRenderer.invoke(IPC_CHANNELS.listEngineCatalog),
+  getEnginePlugins: () => ipcRenderer.invoke(IPC_CHANNELS.getEnginePlugins),
+  setEnginePluginEnabled: (req: unknown) =>
+    ipcRenderer.invoke(IPC_CHANNELS.setEnginePluginEnabled, req),
+  getOnboardingCapabilities: () => ipcRenderer.invoke(IPC_CHANNELS.getOnboardingCapabilities),
   probeGodotStatus: (req?: unknown) => ipcRenderer.invoke(IPC_CHANNELS.probeGodotStatus, req),
   saveGodotPath: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.saveGodotPath, req),
   pickGodotExecutable: () => ipcRenderer.invoke(IPC_CHANNELS.pickGodotExecutable),

@@ -75,13 +75,20 @@ import {
   validateComposerAttachment,
   validateCustomProviderDraft,
 } from "./main.js";
+import { createExportPopover } from "./exports.js";
 import { createWorkbenchI18n } from "./i18n.js";
 import { createProjectsWorkspace } from "./projects-workspace.js";
 import { formatRollbackTiming, measureFirstInteractiveMs } from "./rollback-feedback.js";
+import {
+  GODOT_PLUGIN_STORAGE_KEY,
+  createSettingsModal,
+  formatWelcomeOnboardingPill,
+} from "./settings-modal.js";
 import { SingleStageController } from "./stage-controller.js";
 import { createWorkbenchState } from "./state.js";
 import { createPlanDirectorSpecElement, createStreamView } from "./stream-view.js";
 import { createTurnController } from "./turns.js";
+import { createUiModeController } from "./ui-mode.js";
 import type {
   ByokPresetDefinition,
   PreviewSessionInfo,
@@ -1952,6 +1959,9 @@ class MockDomNode {
   getAttribute(name: string) {
     return this.attrs.get(name) ?? null;
   }
+  removeAttribute(name: string) {
+    this.attrs.delete(name);
+  }
   addEventListener(type: string, fn: (ev: unknown) => void) {
     const list = this.listeners.get(type) ?? [];
     list.push(fn);
@@ -1964,7 +1974,12 @@ class MockDomNode {
   }
   click() {
     if (this.disabled) return;
-    this.dispatchEvent({ type: "click", target: this });
+    this.dispatchEvent({
+      type: "click",
+      target: this,
+      stopPropagation: () => {},
+      preventDefault: () => {},
+    });
   }
   focus() {
     this.focused = true;
@@ -1975,11 +1990,25 @@ class MockDomNode {
   }
   querySelectorAll(selector: string): MockDomNode[] {
     const out: MockDomNode[] = [];
+    const attrMatch = /^\[([^=\]]+)="([^"]*)"\]$/.exec(selector);
     const walk = (node: MockDomNode) => {
       for (const child of node.children) {
-        const matches =
-          (selector.startsWith(".") && child.classList.contains(selector.slice(1))) ||
-          child.tagName.toLowerCase() === selector.toLowerCase();
+        let matches = false;
+        if (selector.startsWith(".")) {
+          matches = child.classList.contains(selector.slice(1));
+        } else if (selector.startsWith("#")) {
+          matches = child.id === selector.slice(1);
+        } else if (attrMatch) {
+          const [, attrName, attrVal] = attrMatch;
+          const camel = attrName!.startsWith("data-")
+            ? attrName!.slice(5).replace(/-([a-z])/g, (_, c: string) => c.toUpperCase())
+            : null;
+          matches =
+            child.getAttribute(attrName!) === attrVal ||
+            (camel !== null && child.dataset[camel] === attrVal);
+        } else {
+          matches = child.tagName.toLowerCase() === selector.toLowerCase();
+        }
         if (matches) out.push(child);
         walk(child);
       }
@@ -1997,9 +2026,12 @@ describe("AI Enhance Prompt UI & Plan Mode DirectorSpec rendering", () => {
     vi.unstubAllGlobals();
   });
 
-  it("upgrades #inp-new-proj-prompt to a textarea with no maxlength and includes enhance/undo buttons in index.html", () => {
-    const htmlPath = path.join(path.dirname(fileURLToPath(import.meta.url)), "index.html");
-    const html = readFileSync(htmlPath, "utf8");
+  it("upgrades #inp-new-proj-prompt to a textarea with no maxlength and includes enhance/undo buttons in index.html", async () => {
+    const buildScriptUrl = new URL("../scripts/build.mjs", import.meta.url).href;
+    const { assembleHtmlEntry } = (await import(buildScriptUrl)) as {
+      assembleHtmlEntry: () => string;
+    };
+    const html = assembleHtmlEntry();
     expect(html).toContain('id="btn-composer-enhance"');
     expect(html).toContain('id="btn-composer-enhance-undo"');
     expect(html).toContain('id="btn-new-proj-enhance"');
@@ -2638,5 +2670,671 @@ describe("AI Enhance Prompt UI & Plan Mode DirectorSpec rendering", () => {
     expect(dom.btnComposerEffort.textContent).toBe("🧠 深度");
     dom.btnComposerEffort.click();
     expect(turns.getComposerEffortMode()).toBe("auto");
+  });
+});
+
+describe("Wave B Frontend Experience (Cut 1 / Cut 3 / Cut 4 / Cut 5)", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("verifies assembled HTML contains all Wave B IDs with zero @include leftovers", async () => {
+    const buildScriptUrl = new URL("../scripts/build.mjs", import.meta.url).href;
+    const { assembleHtmlEntry } = (await import(buildScriptUrl)) as {
+      assembleHtmlEntry: () => string;
+    };
+    const html = assembleHtmlEntry();
+    expect(html).not.toContain("@include");
+    for (const id of [
+      "btn-ui-mode-toggle",
+      "btn-export-zip",
+      "export-ship-check-banner",
+      "btn-export-lan-share",
+      "welcome-overlay",
+      "welcome-hero-form",
+      "inp-welcome-hero-idea",
+      "btn-welcome-hero-create",
+      "welcome-remix-filters",
+      "welcome-quick-templates",
+      "btn-welcome-ai-pill",
+      "welcome-recents",
+      "chk-plugin-godot4",
+      "plugin-godot4-badge",
+      "ai-nav-group-local-engines",
+    ]) {
+      expect(html).toContain(`id="${id}"`);
+    }
+  });
+
+  it("enforces Creator Mode background auto-policies (silent enhance, auto track/effort, execute mode, silent auto-compact at >=180k)", async () => {
+    const byId = new Map<string, MockDomNode>();
+    const makeEl = (tag: string, id: string, initialClass = "") => {
+      const node = new MockDomNode(tag, id);
+      if (initialClass) node.className = initialClass;
+      byId.set(id, node);
+      return node;
+    };
+    vi.stubGlobal("document", {
+      createElement: (tag: string) => new MockDomNode(tag),
+      getElementById: (id: string) => byId.get(id) ?? null,
+      documentElement: { dataset: {} as Record<string, string> },
+      body: { dataset: {} as Record<string, string> },
+    });
+    vi.stubGlobal("window", { setInterval, clearInterval, setTimeout, clearTimeout });
+
+    const dom = {
+      composerInput: makeEl("textarea", "composer-input"),
+      btnComposerEnhance: makeEl("button", "btn-composer-enhance"),
+      composerEnhanceLabel: makeEl("span", "composer-enhance-label"),
+      btnComposerAutoEnhance: makeEl("button", "btn-composer-auto-enhance"),
+      btnComposerEffort: makeEl("button", "btn-composer-effort"),
+      btnComposerEnhanceUndo: makeEl("button", "btn-composer-enhance-undo", "hidden"),
+      chkNewProjAutoEnhance: makeEl("input", "chk-new-proj-auto-enhance"),
+      btnModeExecute: makeEl("button", "btn-mode-execute", "active"),
+      btnModePlan: makeEl("button", "btn-mode-plan"),
+      composerPlanBanner: makeEl("div", "composer-plan-banner", "hidden"),
+      composerAttachmentsRow: makeEl("div", "composer-attachments-row", "hidden"),
+      composerBox: makeEl("div", "composer-box"),
+      btnCancelTurn: makeEl("button", "btn-cancel-turn"),
+      btnComposerSend: makeEl("button", "btn-composer-send"),
+      btnComposerAttach: makeEl("button", "btn-composer-attach"),
+      inpComposerFile: makeEl("input", "inp-composer-file"),
+      composerQueueBar: makeEl("div", "composer-queue-bar", "hidden"),
+      composerQueueTitle: makeEl("span", "composer-queue-title"),
+      composerQueueList: makeEl("div", "composer-queue-list"),
+      btnClearPromptQueue: makeEl("button", "btn-clear-prompt-queue"),
+      composerRetryBanner: makeEl("div", "composer-retry-banner", "hidden"),
+      composerRetryText: makeEl("span", "composer-retry-text"),
+      btnCancelAutoRetry: makeEl("button", "btn-cancel-auto-retry"),
+      btnChatCompact: makeEl("button", "btn-chat-compact"),
+      btnChatNew: makeEl("button", "btn-chat-new"),
+    };
+    const state = createWorkbenchState();
+    state.project.snapshot = {
+      projectSessionId: "44444444-4444-4444-8444-444444444444",
+      project: {
+        projectId: "proj-creator",
+        name: "Aurora Racer",
+        engineId: "three-3d",
+        skeletonId: "blank",
+        servingProfile: "standard-static",
+        createdAt: "2026-12-04T00:00:00.000Z",
+      },
+      workspaceDir: "/tmp/aurora-racer",
+      pointers: { projectId: "proj-creator", previewRev: null, casVersion: 1, workerEpoch: 1, publishedRev: null, publishedDigestLabel: null, updatedAt: "2026-12-04T00:00:00.000Z" },
+      syncState: { projectId: "proj-creator", syncedCasVersion: 1, activeAttemptId: null, updatedAt: "2026-12-04T00:00:00.000Z" },
+      bootstrapState: "uninitialized",
+      busyByOtherProcess: false,
+      needsRepair: false,
+      activeTurn: null,
+      revisions: [],
+      config: null,
+      assetsManifest: null,
+      preview: null,
+    };
+    const i18n = createWorkbenchI18n({ initialLocale: "zh-CN", storage: null });
+    const uiMode = createUiModeController({ initialMode: "creator", storage: null });
+    const addNote = vi.fn();
+    const showToast = vi.fn();
+    const enhancePrompt = vi.fn(async () => ({
+      originalPrompt: "做一个雪山机甲竞速",
+      enhancedPrompt: "# 导演级雪山机甲竞速规格书\n含首帧镜头、配色、地标与自检。",
+    }));
+    const submitAgentTurn = vi.fn(async () => ({
+      attemptId: "att-c1",
+      committed: true,
+      keptRevision: 1,
+      revision: { revision: 1, summary: "Initial build" },
+      assistantMessage: "首版已生成",
+      usage: {
+        provider: "openai",
+        modelId: "gpt-6.2-sol",
+        inputTokens: 210_000,
+        contextInputTokens: 195_000,
+        outputTokens: 2400,
+        costUsd: 0,
+      },
+    }));
+    const compactChatSession = vi.fn(async () => ({
+      ok: true,
+      adapterKind: "codex-cli",
+      beforeEntries: 12,
+      afterEntries: 2,
+      summary: "已静默压缩早期记忆",
+      estimatedTokensBefore: 195_000,
+      estimatedTokensAfter: 20_000,
+    }));
+
+    const turns = createTurnController({
+      dom: dom as never,
+      uiMode,
+      desktop: {
+        enhancePrompt,
+        submitAgentTurn,
+        compactChatSession,
+        onStudioEvent: () => () => {},
+      } as never,
+      stage: { getAbState: () => null, getCurrentPreview: () => null, getBridgeMode: () => "disconnected", getLastProjection: () => null } as never,
+      shell: {
+        isAnyWriteRunning: () => false,
+        showToast,
+        updateStatusChrome: vi.fn(),
+        isCurrentWorkspaceRevision: () => true,
+        setActiveTab: vi.fn(),
+        isSyncPendingSnapshot: () => false,
+        copyTextWithToast: vi.fn(),
+        writeClipboardText: vi.fn(),
+      },
+      state,
+      settings: { t: i18n.t, isAiReady: () => true, openAiSettingsModal: vi.fn() } as never,
+      skills: { closeSkillMentionPopover: vi.fn() } as never,
+      assets: { renderAssetsPanel: vi.fn() } as never,
+      preview: { hasUsableStageBox: () => false, mountPreviewRevision: vi.fn(async () => ({})) } as never,
+      projects: {
+        refreshSnapshot: vi.fn(async () => {
+          state.project.snapshot!.pointers.previewRev = 1;
+          return state.project.snapshot;
+        }),
+        refreshManagedProjects: vi.fn(async () => {}),
+        refreshStorageUsage: vi.fn(async () => {}),
+        renderBlankStageBanner: vi.fn(),
+      } as never,
+      revisions: { renderVersionPopover: vi.fn(), loadRevisionDiff: vi.fn(async () => {}), resetDiffComparison: vi.fn() } as never,
+      stream: {
+        addNote,
+        renderStream: vi.fn(),
+        renderLiveStream: vi.fn(),
+        expandLiveTimeline: vi.fn(),
+        refreshChatHistory: vi.fn(async () => {}),
+        getCurrentAiErrorContext: () => ({}),
+      } as never,
+      tuning: { renderTuningPanel: vi.fn(), syncDraftFromSnapshot: vi.fn(() => ({})), getDirtyPatch: () => ({}) } as never,
+    });
+    turns.bindEvents();
+
+    // Even if user previously disabled auto-enhance, selected deep effort, or plan mode:
+    turns.setAutoEnhanceFirstTurn(false);
+    turns.setComposerEffortMode("deep");
+    turns.setComposerMode("plan");
+    dom.composerInput.value = "做一个雪山机甲竞速";
+    await turns.handleComposerSubmit();
+
+    // Creator Mode silently auto-enhances blank first turn, forces execute, and passes auto effort + auto verificationTrack
+    expect(enhancePrompt).toHaveBeenCalledTimes(1);
+    expect(submitAgentTurn).toHaveBeenCalledWith(
+      expect.objectContaining({
+        prompt: "# 导演级雪山机甲竞速规格书\n含首帧镜头、配色、地标与自检。",
+        effortMode: "auto",
+        verificationTrack: "auto",
+      }),
+    );
+    // 195k context tokens in Creator Mode MUST NOT nag with "立即整理记忆"
+    expect(addNote).not.toHaveBeenCalledWith(
+      "agent",
+      expect.stringContaining("tokens"),
+      expect.objectContaining({ actionLabel: "立即整理记忆" }),
+    );
+
+    // Next turn in Creator Mode silently compacts chat history in the background before submitting
+    submitAgentTurn.mockClear();
+    dom.composerInput.value = "把雪山赛道改宽一点";
+    await turns.handleComposerSubmit();
+    expect(compactChatSession).toHaveBeenCalledTimes(1);
+    expect(submitAgentTurn).toHaveBeenCalledWith(
+      expect.objectContaining({
+        prompt: "把雪山赛道改宽一点",
+        effortMode: "auto",
+        verificationTrack: "auto",
+      }),
+    );
+  });
+
+  it("wires Share-First popover LAN QR button, Pre-Ship Full Check banner, and Cloud Share Link Result Card", async () => {
+    const byId = new Map<string, MockDomNode>();
+    const makeEl = (tag: string, id: string, initialClass = "") => {
+      const node = new MockDomNode(tag, id);
+      if (initialClass) node.className = initialClass;
+      byId.set(id, node);
+      return node;
+    };
+    vi.stubGlobal("document", {
+      createElement: (tag: string) => new MockDomNode(tag),
+      getElementById: (id: string) => byId.get(id) ?? null,
+    });
+    makeEl("details", "export-advanced-details");
+
+    const btnLanPreview = makeEl("button", "btn-lan-preview");
+    const lanClick = vi.fn();
+    btnLanPreview.addEventListener("click", lanClick);
+
+    const dom = {
+      btnExportZip: makeEl("button", "btn-export-zip"),
+      exportPopover: makeEl("div", "exportPopover"),
+      verPopover: makeEl("div", "verPopover"),
+      bridgePopover: makeEl("div", "bridgePopover"),
+      exportTargetLabel: makeEl("div", "export-target-label"),
+      exportShipCheckBanner: makeEl("div", "export-ship-check-banner", "hidden"),
+      btnExportVerifyTemplate: makeEl("button", "btn-export-verify-template"),
+      btnExportLanShare: makeEl("button", "btn-export-lan-share"),
+      btnLanPreview,
+      btnExportItchZip: makeEl("button", "btn-export-itch-zip"),
+      btnExportSingleHtml: makeEl("button", "btn-export-single-html"),
+      exportSingleHtmlSub: makeEl("span", "export-single-html-sub"),
+      btnExportMraidHtml: makeEl("button", "btn-export-mraid-html"),
+      exportMraidHtmlSub: makeEl("span", "export-mraid-html-sub"),
+      exportMraidCtaInput: makeEl("input", "export-mraid-cta-input"),
+      btnExportMenuSourceZip: makeEl("button", "btn-export-menu-source-zip"),
+      btnExportSourceZip: makeEl("button", "btn-export-source-zip"),
+      btnOpenExportFactory: makeEl("button", "btn-open-export-factory"),
+      btnOpenCloudPublish: makeEl("button", "btn-open-cloud-publish"),
+      exportFactoryModal: makeEl("div", "export-factory-modal"),
+      btnCloseExportFactory: makeEl("button", "btn-close-export-factory"),
+      btnExportFactoryDone: makeEl("button", "btn-export-factory-done"),
+      exportFactoryTargetMeta: makeEl("p", "export-factory-target-meta"),
+      exportFactoryFormatBadge: makeEl("span", "export-factory-format-badge"),
+      selExportFactoryTarget: makeEl("select", "sel-export-factory-target"),
+      exportFactoryProfileMeta: makeEl("p", "export-factory-profile-meta"),
+      selExportFactoryOrientation: makeEl("select", "sel-export-factory-orientation"),
+      inpExportFactoryAppId: makeEl("input", "inp-export-factory-appid"),
+      inpExportFactoryCta: makeEl("input", "inp-export-factory-cta"),
+      btnExportFactoryRun: makeEl("button", "btn-export-factory-run"),
+      exportFactoryStatus: makeEl("span", "export-factory-status"),
+      exportFactoryChecks: makeEl("div", "export-factory-checks"),
+      exportFactoryGodotSection: makeEl("section", "export-factory-godot-section"),
+      godotDesktopAvailBadge: makeEl("span", "godot-desktop-avail-badge"),
+      godotDesktopHint: makeEl("p", "godot-desktop-hint"),
+      selGodotDesktopPlatform: makeEl("select", "sel-godot-desktop-platform"),
+      selGodotDesktopArch: makeEl("select", "sel-godot-desktop-arch"),
+      inpGodotDesktopAppName: makeEl("input", "inp-godot-desktop-appname"),
+      inpGodotDesktopBundleId: makeEl("input", "inp-godot-desktop-bundleid"),
+      btnCheckGodotDesktopTpl: makeEl("button", "btn-check-godot-desktop-tpl"),
+      btnExportGodotDesktop: makeEl("button", "btn-export-godot-desktop"),
+      godotDesktopTplStatus: makeEl("div", "godot-desktop-tpl-status"),
+      cloudPublishModal: makeEl("div", "cloud-publish-modal"),
+      btnCloseCloudPublish: makeEl("button", "btn-close-cloud-publish"),
+      btnCloudPublishCancel: makeEl("button", "btn-cloud-publish-cancel"),
+      cloudPublishTargetMeta: makeEl("p", "cloud-publish-target-meta"),
+      selCloudProvider: makeEl("select", "sel-cloud-provider"),
+      cloudFieldsCloudflare: makeEl("div", "cloud-fields-cloudflare"),
+      inpCfAccountId: makeEl("input", "inp-cf-account-id"),
+      inpCfProjectName: makeEl("input", "inp-cf-project-name"),
+      inpCfBranch: makeEl("input", "inp-cf-branch"),
+      inpCfCustomUrl: makeEl("input", "inp-cf-custom-url"),
+      cloudFieldsS3: makeEl("div", "cloud-fields-s3"),
+      inpS3Bucket: makeEl("input", "inp-s3-bucket"),
+      inpS3Region: makeEl("input", "inp-s3-region"),
+      inpS3Endpoint: makeEl("input", "inp-s3-endpoint"),
+      inpS3Prefix: makeEl("input", "inp-s3-prefix"),
+      inpS3PublicUrl: makeEl("input", "inp-s3-public-url"),
+      inpS3AccessKeyId: makeEl("input", "inp-s3-access-key-id"),
+      cloudFieldsGithub: makeEl("div", "cloud-fields-github"),
+      inpGhOwner: makeEl("input", "inp-gh-owner"),
+      inpGhRepo: makeEl("input", "inp-gh-repo"),
+      inpGhBranch: makeEl("input", "inp-gh-branch"),
+      inpGhCname: makeEl("input", "inp-gh-cname"),
+      cloudFieldsByo: makeEl("div", "cloud-fields-byo"),
+      chkByoLaunchers: makeEl("input", "chk-byo-launchers"),
+      inpByoPlannedUrl: makeEl("input", "inp-byo-planned-url"),
+      cloudSecretSection: makeEl("section", "cloud-secret-section"),
+      cloudSecretLabel: makeEl("span", "cloud-secret-label"),
+      cloudSecretBadge: makeEl("span", "cloud-secret-badge"),
+      inpCloudSecret: makeEl("input", "inp-cloud-secret"),
+      btnCloudSaveSecret: makeEl("button", "btn-cloud-save-secret"),
+      btnCloudDeleteSecret: makeEl("button", "btn-cloud-delete-secret"),
+      cloudSecretHint: makeEl("p", "cloud-secret-hint"),
+      cloudVerifyLiveRow: makeEl("label", "cloud-verify-live-row"),
+      chkCloudVerifyLive: makeEl("input", "chk-cloud-verify-live"),
+      cloudPublishResult: makeEl("div", "cloud-publish-result", "hidden"),
+      cloudPublishStatus: makeEl("span", "cloud-publish-status"),
+      btnCloudPublishRun: makeEl("button", "btn-cloud-publish-run"),
+    };
+    dom.selCloudProvider.value = "cloudflare-pages";
+    dom.inpCfAccountId.value = "acct1234567890";
+    dom.inpCfProjectName.value = "aurora-drift";
+    dom.chkCloudVerifyLive.checked = true;
+
+    const state = createWorkbenchState();
+    state.project.snapshot = {
+      projectSessionId: "55555555-5555-4555-8555-555555555555",
+      project: {
+        projectId: "proj-share",
+        name: "极光漂移",
+        engineId: "three-3d",
+        skeletonId: "alpine-drift",
+        servingProfile: "standard-static",
+        createdAt: "2026-12-04T00:00:00.000Z",
+      },
+      workspaceDir: "/tmp/aurora-drift",
+      pointers: { projectId: "proj-share", previewRev: 2, casVersion: 3, workerEpoch: 1, publishedRev: null, publishedDigestLabel: null, updatedAt: "2026-12-04T00:00:00.000Z" },
+      syncState: { projectId: "proj-share", syncedCasVersion: 3, activeAttemptId: null, updatedAt: "2026-12-04T00:00:00.000Z" },
+      bootstrapState: "ready",
+      busyByOtherProcess: false,
+      needsRepair: false,
+      activeTurn: null,
+      revisions: [
+        {
+          revision: 2,
+          parentRevision: 1,
+          summary: "Fast tweak",
+          sourceRev: "a".repeat(64),
+          artifactDigestHex: "b".repeat(64),
+          artifactDigestLabel: "bbbbbbbb",
+          createdAt: "2026-12-04T00:00:00.000Z",
+          verificationTrack: "fast_tweak",
+          needsFullShipCheck: true,
+        } as never,
+      ],
+      config: null,
+      assetsManifest: null,
+      preview: null,
+    };
+
+    const i18n = createWorkbenchI18n({ initialLocale: "zh-CN", storage: null });
+    const copyTextWithToast = vi.fn(async () => {});
+    const runFullShipVerification = vi.fn(async () => ({
+      ok: true,
+      revision: 2,
+      verificationLevel: "gameplay_verified",
+      needsFullShipCheck: false,
+    }));
+    const getShareSummary = vi.fn(async () => ({
+      revision: 2,
+      readiness: {
+        readyForInstantShare: true,
+        recommendsFullShipCheck: true,
+        reasonZh: "当前版本经快轨微调生成",
+        status: "fast_track",
+      },
+      options: {
+        configuredProviders: ["cloudflare-pages"],
+        oneClickCloudReady: true,
+        primary: [{ id: "cloud-link", labelZh: "在线试玩链接", ready: true }],
+      },
+    }));
+    const publishProjectToCloud = vi.fn(async () => ({
+      ok: true,
+      providerId: "cloudflare-pages",
+      url: "https://aurora-drift.pages.dev",
+      verifiedLive: true,
+      uploadedFiles: 8,
+      totalBytes: 420_000,
+      qrSvg: "<svg xmlns='http://www.w3.org/2000/svg'></svg>",
+      warnings: [],
+    }));
+    const refreshSnapshot = vi.fn(async () => state.project.snapshot);
+
+    const exporter = createExportPopover({
+      dom: dom as never,
+      desktop: {
+        getShareSummary,
+        runFullShipVerification,
+        listDeploySecrets: vi.fn(async () => ["cloudflare-pages"]),
+        publishProjectToCloud,
+      } as never,
+      stage: { getAbState: () => null, getCurrentPreview: () => ({ projectSessionId: state.project.snapshot!.projectSessionId, revision: 2 }) } as never,
+      shell: {
+        isAnyWriteRunning: () => false,
+        showToast: vi.fn(),
+        updateStatusChrome: vi.fn(),
+        isCurrentWorkspaceRevision: () => true,
+        setActiveTab: vi.fn(),
+        isSyncPendingSnapshot: () => false,
+        copyTextWithToast,
+        writeClipboardText: vi.fn(),
+      },
+      state,
+      settings: { t: i18n.t, isGodotSurfaceVisible: () => false } as never,
+      preview: { setStageMoreOpen: vi.fn() } as never,
+      projects: { refreshSnapshot, runBackgroundV1Bootstrap: vi.fn() } as never,
+      stream: { addNote: vi.fn() } as never,
+    });
+    exporter.bindEvents();
+    exporter.renderExportPopover();
+
+    // Fast-track banner renders immediately with 1-click full ship check button
+    expect(dom.exportShipCheckBanner.classList.contains("hidden")).toBe(false);
+    expect(dom.exportShipCheckBanner.classList.contains("is-warn")).toBe(true);
+    expect(dom.exportShipCheckBanner.textContent).toContain("当前版本经快轨微调生成");
+    const runBtn = dom.exportShipCheckBanner.querySelector("#btn-run-full-ship-check");
+    expect(runBtn).not.toBeNull();
+    expect(runBtn!.textContent).toBe("运行发布前全量体检");
+
+    // Click pre-ship check -> calls desktop.runFullShipVerification and upgrades to green confirmed banner
+    runBtn!.click();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(runFullShipVerification).toHaveBeenCalledWith({
+      projectId: "proj-share",
+      projectSessionId: "55555555-5555-4555-8555-555555555555",
+      revision: 2,
+    });
+    expect(refreshSnapshot).toHaveBeenCalled();
+    expect(dom.exportShipCheckBanner.classList.contains("is-pass")).toBe(true);
+    expect(dom.exportShipCheckBanner.textContent).toContain("已通过双视口发布体检");
+
+    // Clicking #btn-export-lan-share closes exportPopover and opens LAN QR modal
+    dom.exportPopover.classList.add("open");
+    dom.btnExportLanShare.click();
+    expect(dom.exportPopover.classList.contains("open")).toBe(false);
+    expect(lanClick).toHaveBeenCalledTimes(1);
+
+    // Cloud Publish renders prominent Share Link Result Card with 1-click Copy Link & Copy Share Copy buttons
+    exporter.openCloudPublishModal();
+    await Promise.resolve();
+    dom.btnCloudPublishRun.click();
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    const shareCard = dom.cloudPublishResult.querySelector(".cloud-share-card");
+    expect(shareCard).not.toBeNull();
+    const btnCopyLink = shareCard!.querySelector('[data-share-action="copy-link"]');
+    const btnCopyCopy = shareCard!.querySelector('[data-share-action="copy-copy"]');
+    expect(btnCopyLink?.textContent).toBe("复制分享链接");
+    expect(btnCopyCopy?.textContent).toBe("复制分享文案");
+    btnCopyLink!.click();
+    btnCopyCopy!.click();
+    expect(copyTextWithToast).toHaveBeenCalledWith("https://aurora-drift.pages.dev", "线上试玩链接");
+    expect(copyTextWithToast).toHaveBeenCalledWith(
+      expect.stringContaining("https://aurora-drift.pages.dev"),
+      "分享文案",
+    );
+  });
+
+  it("gates Godot 4 optional plugin UI by default, toggles cleanly via #chk-plugin-godot4, and auto-surfaces for existing Godot projects", async () => {
+    const store = new Map<string, string>();
+    vi.stubGlobal("localStorage", {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => { store.set(k, v); },
+      removeItem: (k: string) => { store.delete(k); },
+    });
+    const byId = new Map<string, MockDomNode>();
+    const makeEl = (tag: string, id: string, initialClass = "") => {
+      const node = new MockDomNode(tag, id);
+      if (initialClass) node.className = initialClass;
+      byId.set(id, node);
+      return node;
+    };
+    vi.stubGlobal("document", {
+      createElement: (tag: string) => new MockDomNode(tag),
+      getElementById: (id: string) => byId.get(id) ?? null,
+      documentElement: { lang: "zh-CN" },
+      querySelectorAll: () => [],
+    });
+
+    const aiModalTabs = makeEl("div", "ai-modal-tabs");
+    const godotTabBtn = new MockDomNode("button");
+    godotTabBtn.dataset.settingsTab = "godot-4";
+    godotTabBtn.setAttribute("data-settings-tab", "godot-4");
+    aiModalTabs.appendChild(godotTabBtn);
+
+    const dom = {
+      aiSettingsModal: makeEl("div", "ai-settings-modal"),
+      aiModalTabs,
+      aiNavGroupLocalEngines: makeEl("div", "ai-nav-group-local-engines"),
+      aiNavDividerLocalEngines: makeEl("div", "ai-nav-divider-local-engines"),
+      chkPluginGodot4: makeEl("input", "chk-plugin-godot4"),
+      pluginGodot4Badge: makeEl("span", "plugin-godot4-badge"),
+      selStudioLocale: makeEl("select", "sel-studio-locale"),
+      studioLocaleBadge: makeEl("span", "studio-locale-badge"),
+      navBadgeStudio: makeEl("span", "nav-badge-studio"),
+      btnRefreshPlugins: makeEl("button", "btn-refresh-plugins"),
+      chkGameServicesOptIn: makeEl("input", "chk-game-services-optin"),
+      gameServicesStatusBadge: makeEl("span", "game-services-status-badge"),
+      gameServicesDetail: makeEl("div", "game-services-detail"),
+      pluginsInstalledList: makeEl("div", "plugins-installed-list"),
+      pluginsCountBadge: makeEl("span", "plugins-count-badge"),
+      pluginsStatusHint: makeEl("span", "plugins-status-hint"),
+      composerAiDot: makeEl("span", "composer-ai-dot"),
+      composerAiCaret: makeEl("span", "composer-ai-caret"),
+      composerModeLabel: makeEl("span", "composer-mode-label"),
+      composerCostLabel: makeEl("span", "composer-cost-label"),
+      btnWelcomeAiPill: makeEl("button", "btn-welcome-ai-pill"),
+      welcomeAiDot: makeEl("span", "welcome-ai-dot"),
+      welcomeAiText: makeEl("span", "welcome-ai-text"),
+    };
+
+    const state = createWorkbenchState();
+    const setEnginePluginEnabled = vi.fn(async (req: { pluginId: string; enabled: boolean }) => ({
+      plugins: [
+        {
+          id: "godot-4",
+          engineId: "godot-4",
+          name: "Godot 4",
+          nameZh: "Godot 4 原生引擎",
+          descriptionZh: "可选本机 Godot 4 原生引擎扩展",
+          enabled: req.enabled,
+          defaultEnabled: false,
+          requiresLocalBinary: true,
+        },
+      ],
+      enabledPlugins: req.enabled ? ["godot-4"] : [],
+    }));
+    const getEnginePlugins = vi.fn(async () => ({
+      plugins: [
+        {
+          id: "godot-4",
+          engineId: "godot-4",
+          name: "Godot 4",
+          nameZh: "Godot 4 原生引擎",
+          descriptionZh: "可选本机 Godot 4 原生引擎扩展",
+          enabled: false,
+          defaultEnabled: false,
+          requiresLocalBinary: true,
+        },
+      ],
+      enabledPlugins: [] as string[],
+    }));
+    const updateWelcomeTemplateCount = vi.fn();
+    const renderWelcomeRemixGallery = vi.fn();
+
+    const settings = createSettingsModal({
+      dom: dom as never,
+      desktop: { getEnginePlugins, setEnginePluginEnabled } as never,
+      stage: { getCurrentPreview: () => null } as never,
+      shell: {
+        isAnyWriteRunning: () => false,
+        showToast: vi.fn(),
+        updateStatusChrome: vi.fn(),
+        isCurrentWorkspaceRevision: () => true,
+        setActiveTab: vi.fn(),
+        isSyncPendingSnapshot: () => false,
+        copyTextWithToast: vi.fn(),
+        writeClipboardText: vi.fn(),
+      },
+      state,
+      assets: { renderMediaCapabilitiesUi: vi.fn() } as never,
+      preview: { reloadActivePreview: vi.fn() } as never,
+      projects: { updateWelcomeTemplateCount, renderWelcomeRemixGallery } as never,
+      turns: { renderPromptLocale: vi.fn() } as never,
+    });
+
+    await settings.refreshEnginePlugins();
+    expect(settings.isGodotPluginEnabled()).toBe(false);
+    expect(settings.isGodotSurfaceVisible()).toBe(false);
+    expect(godotTabBtn.classList.contains("hidden")).toBe(true);
+    expect(dom.chkPluginGodot4.checked).toBe(false);
+
+    // Enable Godot 4 plugin via Studio toggle
+    dom.chkPluginGodot4.checked = true;
+    await settings.handleToggleGodotPlugin();
+    expect(setEnginePluginEnabled).toHaveBeenCalledWith({ pluginId: "godot-4", enabled: true });
+    expect(store.get(GODOT_PLUGIN_STORAGE_KEY)).toBe("1");
+    expect(settings.isGodotPluginEnabled()).toBe(true);
+    expect(settings.isGodotSurfaceVisible()).toBe(true);
+    expect(godotTabBtn.classList.contains("hidden")).toBe(false);
+    expect(updateWelcomeTemplateCount).toHaveBeenCalled();
+    expect(renderWelcomeRemixGallery).toHaveBeenCalled();
+
+    // Turn plugin OFF again, then open an existing Godot 4 project -> controls auto-surface!
+    dom.chkPluginGodot4.checked = false;
+    await settings.handleToggleGodotPlugin();
+    expect(settings.isGodotPluginEnabled()).toBe(false);
+    expect(godotTabBtn.classList.contains("hidden")).toBe(true);
+
+    state.project.snapshot = {
+      projectSessionId: "66666666-6666-4666-8666-666666666666",
+      project: {
+        projectId: "proj-godot",
+        name: "Lantern Hopper",
+        engineId: "godot-4",
+        skeletonId: "lantern-hopper",
+        servingProfile: "standard-static",
+        createdAt: "2026-12-04T00:00:00.000Z",
+      },
+      workspaceDir: "/tmp/lantern-hopper",
+      pointers: { projectId: "proj-godot", previewRev: 1, casVersion: 1, workerEpoch: 1, publishedRev: null, publishedDigestLabel: null, updatedAt: "2026-12-04T00:00:00.000Z" },
+      syncState: { projectId: "proj-godot", syncedCasVersion: 1, activeAttemptId: null, updatedAt: "2026-12-04T00:00:00.000Z" },
+      bootstrapState: "ready",
+      busyByOtherProcess: false,
+      needsRepair: false,
+      activeTurn: null,
+      revisions: [],
+      config: null,
+      assetsManifest: null,
+      preview: null,
+    };
+    settings.syncGodotPluginVisibility();
+    expect(settings.isGodotSurfaceVisible()).toBe(true);
+    expect(godotTabBtn.classList.contains("hidden")).toBe(false);
+  });
+
+  it("formats Zero-Friction Onboarding Pill copy for AI-ready, detected local/cloud, and 1-step connect states without Blender/Godot nags", () => {
+    const readyPill = formatWelcomeOnboardingPill({
+      aiReady: true,
+      activeModelSummary: "Codex · gpt-6.2-sol",
+      capabilities: {
+        aiReady: true,
+        recommendedEngine: "codex-cli",
+        detectedLocalAgents: ["codex-cli"],
+        managedCloudConfigured: false,
+        threeDAssetPipeline: { mode: "node-native", ready: true, blenderInstalled: false, needsSetup: false, summaryZh: "内置 3D 管线就绪" },
+        optionalPlugins: { godotInstalled: false, godotEnabled: false },
+        shareHosting: { configuredProviders: [], instantLanReady: true, singleHtmlReady: true, oneClickCloudReady: false },
+        quickStartSteps: [],
+      },
+    });
+    expect(readyPill.dotClass).toBe("status-dot");
+    expect(readyPill.text).toBe("✨ AI 已就绪 · 本地 3D 管线开箱即用");
+    expect(readyPill.text).not.toMatch(/Blender|Godot/i);
+
+    const detectedPill = formatWelcomeOnboardingPill({
+      aiReady: false,
+      capabilities: {
+        aiReady: false,
+        recommendedEngine: "codex-cli",
+        detectedLocalAgents: ["codex-cli"],
+        managedCloudConfigured: false,
+        threeDAssetPipeline: { mode: "node-native", ready: true, blenderInstalled: false, needsSetup: false, summaryZh: "内置 3D 管线就绪" },
+        optionalPlugins: { godotInstalled: false, godotEnabled: false },
+        shareHosting: { configuredProviders: [], instantLanReady: true, singleHtmlReady: true, oneClickCloudReady: false },
+        quickStartSteps: [],
+      },
+    });
+    expect(detectedPill.dotClass).toBe("status-dot amber");
+    expect(detectedPill.text).toBe("⚡ 检测到本机 AI / 云端引擎 · 一键连接");
+
+    const unconfiguredPill = formatWelcomeOnboardingPill({ aiReady: false, capabilities: null });
+    expect(unconfiguredPill.dotClass).toBe("status-dot amber");
+    expect(unconfiguredPill.text).toBe("🔗 1 步连接 AI 开始创作");
   });
 });

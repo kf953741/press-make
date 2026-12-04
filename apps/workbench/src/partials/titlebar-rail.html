@@ -1,0 +1,84 @@
+<!-- Top Frameless Title Bar -->
+<header class="titlebar">
+  <div class="tb-left">
+    <button class="proj-trigger" id="btn-open-project-top" title="管理与切换全部项目">
+      <span id="top-project-name">Press Make</span>
+      <span class="proj-engine" id="top-project-engine">Phaser 2D</span>
+    </button>
+    <span class="state-pill" id="stage-state-pill">
+      <span class="status-dot" id="stage-state-dot"></span>
+      <span id="stage-state-text">准备就绪</span>
+    </span>
+  </div>
+
+  <div class="tb-right">
+    <button class="quiet-btn" id="btn-theme-toggle" title="切换暗色 / 暖白主题">暖白</button>
+    <button class="quiet-btn ui-mode-toggle-btn" id="btn-ui-mode-toggle" type="button" title="切换极简创作模式 / 开发者模式（⌘⇧D）">创作模式</button>
+    <button class="quiet-btn" id="verBtn" title="版本历史与一键撤销" disabled>
+      <span class="status-dot" id="verBtnDot"></span>
+      <span id="verBtnLabel">v0</span>
+    </button>
+    <button class="primary-btn" id="btn-export-zip" title="分享在线试玩链接、手机扫码或导出游戏" disabled>
+      分享 / 发布 ▾
+    </button>
+  </div>
+</header>
+
+<!-- Main 3-Zone Workspace -->
+<div class="workspace">
+  <!-- 1. Slim Project Rail -->
+  <aside class="rail">
+    <div class="rail-top">
+      <button class="rail-brand-btn" id="btn-rail-home" type="button" title="返回开始界面（首页）">
+        <svg class="brand-mark" viewBox="0 0 128 128" fill="none" aria-label="Press Make">
+          <defs>
+            <linearGradient id="pm-sh" x1="14" y1="6" x2="114" y2="122" gradientUnits="userSpaceOnUse">
+              <stop offset="0%" stop-color="#FFE047" />
+              <stop offset="55%" stop-color="#FFD026" />
+              <stop offset="100%" stop-color="#F0AC00" />
+            </linearGradient>
+          </defs>
+          <rect x="4" y="4" width="120" height="120" rx="28" fill="url(#pm-sh)" />
+          <rect x="5.5" y="5.5" width="117" height="117" rx="26.5" stroke="#14151A" stroke-width="3" />
+          <g transform="rotate(-14 64 64)">
+            <rect x="16" y="39" width="96" height="45" rx="22.5" fill="#181A20" />
+            <path d="M38 52.3C38 50.1 40.3 48.8 42.1 50L56.8 59.4C58.4 60.4 58.4 62.6 56.8 63.6L42.1 73C40.3 74.2 38 72.9 38 70.7V52.3Z" fill="#FFD633" />
+            <rect x="78.5" y="49.5" width="6.5" height="24" rx="2.6" fill="#FF5333" />
+            <rect x="69.75" y="58.25" width="24" height="6.5" rx="2.6" fill="#FF5333" />
+          </g>
+        </svg>
+      </button>
+      <button class="rail-icon rail-hub-btn" id="btn-rail-hub" title="全部项目（预览、新建、重命名、删除）">
+        <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+          <rect x="2" y="2" width="5" height="5" rx="1.2" />
+          <rect x="9" y="2" width="5" height="5" rx="1.2" />
+          <rect x="2" y="9" width="5" height="5" rx="1.2" />
+          <rect x="9" y="9" width="5" height="5" rx="1.2" />
+        </svg>
+      </button>
+      <div class="rail-projects" id="rail-projects"></div>
+      <button class="rail-add" id="btn-rail-new" title="新建游戏项目（Phaser 2D / Three.js 3D / Godot 4）">+</button>
+    </div>
+
+    <div class="rail-bottom">
+      <button class="rail-icon" id="btn-rail-ai-settings" title="设置（AI Agent、服务商与本地引擎）">
+        <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M8 2.2l1.2 2.9 2.9 1.2-2.9 1.2L8 10.4 6.8 7.5 3.9 6.3l2.9-1.2L8 2.2z" />
+          <path d="M12.2 10.6l.6 1.4 1.4.6-1.4.6-.6 1.4-.6-1.4-1.4-.6 1.4-.6.6-1.4z" />
+        </svg>
+      </button>
+      <button class="rail-icon" id="btn-rail-open" data-dev-only="true" title="打开本地项目文件夹">
+        <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M2 4.5A1.5 1.5 0 0 1 3.5 3h3l1.4 1.6h4.6A1.5 1.5 0 0 1 14 6.1v5.4A1.5 1.5 0 0 1 12.5 13h-9A1.5 1.5 0 0 1 2 11.5v-7z" />
+        </svg>
+      </button>
+      <button class="rail-icon" id="bridgeIcon" data-dev-only="true" title="本机运行环境与安全状态">
+        <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+          <rect x="2.5" y="3.5" width="11" height="7.5" rx="1.2" />
+          <path d="M1.2 12.5h13.6" />
+        </svg>
+        <span class="rail-badge-dot"></span>
+      </button>
+    </div>
+  </aside>
+<!-- .workspace stays open for chat-composer.html and stage-pane.html, closed in index.html -->

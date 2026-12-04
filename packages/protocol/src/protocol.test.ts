@@ -18,10 +18,12 @@ import {
   MediaReferenceImageSchema,
   PlaytestEvidenceSchema,
   ProgressionArcSchema,
+  ResolvedVerificationTrackSchema,
   RevisionCodeDiffSchema,
   RevisionRecordSchema,
   SessionSnapshotSchema,
   TurnCommandSchema,
+  TurnVerificationTrackSchema,
   assertSafeRelativePosixPath,
   base32DigestToHex,
   buildPlayOriginUrl,
@@ -1203,5 +1205,218 @@ describe("@pressmake/protocol — strict command payloads, Pi snapshot, config &
     expect(resolveArchetypeSkills({ engineId: "phaser-2d", prompt: "A cozy herbalist shop sim" }).skillSlugs).toContain("phaser-2d");
     expect(resolveArchetypeSkills({ engineId: "godot-4", prompt: "A 2D clockwork puzzle room" }).skillSlugs).toContain("godot-4-creator");
     expect(resolveArchetypeSkills({ engineId: "three-3d", prompt: "A 3D origami workshop" }).skillSlugs).toContain("three-3d-creator");
+  });
+
+  it("validates dual-track verification schemas, backward-compatible commands/records, and allowFastTrackSmoke promotion gate", () => {
+    expect(TurnVerificationTrackSchema.parse("auto")).toBe("auto");
+    expect(TurnVerificationTrackSchema.parse("fast_tweak")).toBe("fast_tweak");
+    expect(TurnVerificationTrackSchema.parse("full_gate")).toBe("full_gate");
+    expect(() => TurnVerificationTrackSchema.parse("invalid")).toThrow();
+
+    expect(ResolvedVerificationTrackSchema.parse("fast_tweak")).toBe("fast_tweak");
+    expect(ResolvedVerificationTrackSchema.parse("full_gate")).toBe("full_gate");
+    expect(() => ResolvedVerificationTrackSchema.parse("auto")).toThrow();
+
+    // Backward-compatible TurnCommand without verificationTrack AND with explicit verificationTrack
+    const baseEdit = {
+      commandId: "cmd-dual-1",
+      projectId: "proj-1",
+      workerEpoch: 1,
+      expiresAt: "2026-12-04T08:00:00.000Z",
+      createdAt: "2026-12-04T07:55:00.000Z",
+      kind: "edit" as const,
+      expectedRevision: 1,
+      expectedCasVersion: 1,
+      prompt: "Warm up the sky color",
+    };
+    const legacyCmd = TurnCommandSchema.parse(baseEdit);
+    expect(legacyCmd.verificationTrack).toBeUndefined();
+    const trackedCmd = TurnCommandSchema.parse({ ...baseEdit, verificationTrack: "fast_tweak" });
+    expect(trackedCmd.verificationTrack).toBe("fast_tweak");
+
+    // Backward-compatible RevisionRecord with and without dual-track metadata
+    const digest = "b".repeat(64);
+    const label = hexToBase32Digest(digest);
+    const legacyRev = RevisionRecordSchema.parse({
+      revision: 1,
+      projectId: "proj-1",
+      parentRevision: null,
+      commandId: "cmd-1",
+      sourceRev: "a".repeat(64),
+      artifactDigestHex: digest,
+      artifactDigestLabel: label,
+      evidenceId: "ev-1",
+      piActiveLeafId: null,
+      summary: "Initial build",
+      createdAt: "2026-12-04T07:55:00.000Z",
+    });
+    expect(legacyRev.verificationTrack).toBeUndefined();
+    expect(legacyRev.needsFullShipCheck).toBeUndefined();
+
+    const fastRev = RevisionRecordSchema.parse({
+      ...legacyRev,
+      revision: 2,
+      parentRevision: 1,
+      verificationTrack: "fast_tweak",
+      needsFullShipCheck: true,
+    });
+    expect(fastRev.verificationTrack).toBe("fast_tweak");
+    expect(fastRev.needsFullShipCheck).toBe(true);
+
+    // Strict profile with dual viewports, WebGL, hook, lookPreset, experienceProbe & regressionProbes
+    const strictProfile: PlaytestProfile = {
+      engineId: "three-3d",
+      lookPreset: "stylized-cel",
+      sceneAuditPolicy: { setting: "land", lighting: "daylight" },
+      viewports: [
+        { id: "desktop", width: 1280, height: 720, isMobile: false, hasTouch: false },
+        { id: "mobile", width: 390, height: 844, isMobile: true, hasTouch: true },
+      ],
+      bootTimeoutMs: 12000,
+      requiresWebGL: true,
+      requiresPressMakeHook: true,
+      allowSmokePromotion: false,
+      mandatoryAssertions: ["boot_no_errors", "real_input_moves_player", "restart_resets_state_cleanly"],
+      experienceProbe: {
+        action: "Boost forward",
+        expected: "Speed increases",
+        desktop: [{ type: "key", code: "Space", holdMs: 100 }],
+        mobile: [{ type: "tap", at: { x: 0.8, y: 0.8 } }],
+      },
+      regressionProbes: [
+        {
+          action: "Steer right",
+          expected: "Car turns right",
+          desktop: [{ type: "key", code: "ArrowRight", holdMs: 100 }],
+          mobile: [{ type: "tap", at: { x: 0.7, y: 0.8 } }],
+        },
+      ],
+      defaultSeed: 42,
+      defaultSceneId: "cove-main",
+    };
+
+    const smokeEvidence: PlaytestEvidence = {
+      evidenceId: "ev-fast-smoke-1",
+      artifactDigestHex: digest,
+      testSuiteVersion: "1.0.0",
+      seed: 42,
+      startSceneId: "cove-main",
+      gameplayMode: "action",
+      hookDetected: true,
+      smokePromotionAuthorized: true,
+      verificationLevel: "boot_smoke_only",
+      verificationTrack: "fast_tweak",
+      needsFullShipCheck: true,
+      promotable: true,
+      environments: [
+        {
+          browserName: "chromium",
+          browserVersion: "131.0",
+          gpuBackend: "ANGLE",
+          renderMode: "hardware",
+          webgl2Available: true,
+          viewportId: "desktop",
+          viewportWidth: 1280,
+          viewportHeight: 720,
+        },
+      ],
+      assertions: [
+        {
+          id: "boot_no_errors",
+          viewportId: "desktop",
+          name: "Boot cleanly",
+          mandatory: true,
+          passed: true,
+          screenshotPath: "frames/01-desktop-smoke.png",
+        },
+        {
+          id: "canvas_renders_non_blank",
+          viewportId: "desktop",
+          name: "Canvas renders non-blank",
+          mandatory: true,
+          passed: true,
+          screenshotPath: "frames/01-desktop-smoke.png",
+        },
+      ],
+      contactSheetPaths: ["frames/01-desktop-smoke.png"],
+      consoleErrors: [],
+      waivedConsoleErrors: [],
+      pageErrors: [],
+      durationMs: 320,
+      createdAt: "2026-12-04T07:56:00.000Z",
+    };
+
+    const expected = {
+      artifactDigestHex: digest,
+      testSuiteVersion: "1.0.0",
+      seed: 42,
+      startSceneId: "cove-main",
+    };
+
+    // Default allowFastTrackSmoke=false MUST still reject boot_smoke_only!
+    const defaultGate = evaluatePromotionGate(smokeEvidence, strictProfile, expected);
+    expect(defaultGate.promotable).toBe(false);
+    expect(defaultGate.reasons.some((r) => r.includes("boot_smoke_only"))).toBe(true);
+
+    // Explicit allowFastTrackSmoke=true authorizes fast_tweak smoke promotion
+    expect(
+      evaluatePromotionGate(smokeEvidence, strictProfile, { ...expected, allowFastTrackSmoke: true }),
+    ).toEqual({ promotable: true, reasons: [] });
+
+    // Still rejects when smokePromotionAuthorized is false
+    expect(
+      evaluatePromotionGate(
+        { ...smokeEvidence, smokePromotionAuthorized: false, promotable: false },
+        strictProfile,
+        { ...expected, allowFastTrackSmoke: true },
+      ).promotable,
+    ).toBe(false);
+
+    // Still enforces exact digest, suite, seed, scene, hookDetected, WebGL2, errors, primary viewport & PNG frame
+    expect(
+      evaluatePromotionGate(smokeEvidence, strictProfile, {
+        ...expected,
+        artifactDigestHex: "c".repeat(64),
+        allowFastTrackSmoke: true,
+      }).promotable,
+    ).toBe(false);
+    expect(
+      evaluatePromotionGate(
+        { ...smokeEvidence, hookDetected: false },
+        strictProfile,
+        { ...expected, allowFastTrackSmoke: true },
+      ).promotable,
+    ).toBe(false);
+    expect(
+      evaluatePromotionGate(
+        { ...smokeEvidence, environments: [{ ...smokeEvidence.environments[0]!, webgl2Available: false }] },
+        strictProfile,
+        { ...expected, allowFastTrackSmoke: true },
+      ).promotable,
+    ).toBe(false);
+    expect(
+      evaluatePromotionGate(
+        { ...smokeEvidence, contactSheetPaths: [] },
+        strictProfile,
+        { ...expected, allowFastTrackSmoke: true },
+      ).promotable,
+    ).toBe(false);
+    expect(
+      evaluatePromotionGate(
+        { ...smokeEvidence, pageErrors: ["ReferenceError: boom"], promotable: false },
+        strictProfile,
+        { ...expected, allowFastTrackSmoke: true },
+      ).promotable,
+    ).toBe(false);
+    expect(
+      evaluatePromotionGate(
+        {
+          ...smokeEvidence,
+          assertions: [{ id: "boot_no_errors", viewportId: "mobile", name: "Boot", mandatory: true, passed: true }],
+        },
+        strictProfile,
+        { ...expected, allowFastTrackSmoke: true },
+      ).promotable,
+    ).toBe(false);
   });
 });

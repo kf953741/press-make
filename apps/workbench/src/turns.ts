@@ -30,11 +30,14 @@ import {
   type TurnTimelineStep,
 } from "./state.js";
 import type { StudioProjectSnapshot } from "./types.js";
+import type { UiModeController } from "./ui-mode.js";
 
 type TurnControllerContext = Pick<WorkbenchAppContext,
   "assets" | "desktop" | "dom" | "preview" | "projects" | "revisions" | "settings" | "shell"
   | "skills" | "stage" | "state" | "stream" | "tuning"
->;
+> & {
+  readonly uiMode?: UiModeController;
+};
 
 export function createTurnController(context: TurnControllerContext) {
   const { dom, desktop, stage, shell, state } = context;
@@ -83,6 +86,7 @@ export function createTurnController(context: TurnControllerContext) {
     }
   };
   const stripLeadingFence = (raw: string): string => raw.replace(/^```[a-zA-Z0-9_-]*\r?\n/, "");
+  const getCreatorPolicies = () => context.uiMode?.getPolicies() ?? null;
 
   const localState = {
     composerAttachments: [] as UserPromptImageAttachment[],
@@ -444,17 +448,23 @@ export function createTurnController(context: TurnControllerContext) {
     }
     localState.latestContextTokens = Math.round(contextInputTokens);
     syncContextPressureUi();
-    if (localState.latestContextTokens >= CONTEXT_PRESSURE_WARN_TOKENS && !localState.contextPressureNotified) {
-      localState.contextPressureNotified = true;
-      const t = context.settings.t;
-      context.stream.addNote(
-        "agent",
-        t("stream.compactPressureTip", { tokens: formatCompactTokens(localState.latestContextTokens) }),
-        {
-          actionLabel: t("stream.compactPressureAction"),
-          onAction: () => void handleCompactChatSession(),
-        },
-      );
+    if (localState.latestContextTokens >= CONTEXT_PRESSURE_WARN_TOKENS) {
+      if (getCreatorPolicies()?.silentAutoCompact) {
+        // Creator Mode silently auto-compacts before the next turn instead of nagging.
+        return;
+      }
+      if (!localState.contextPressureNotified) {
+        localState.contextPressureNotified = true;
+        const t = context.settings.t;
+        context.stream.addNote(
+          "agent",
+          t("stream.compactPressureTip", { tokens: formatCompactTokens(localState.latestContextTokens) }),
+          {
+            actionLabel: t("stream.compactPressureAction"),
+            onAction: () => void handleCompactChatSession(),
+          },
+        );
+      }
     }
   }
 
@@ -1177,7 +1187,34 @@ export function createTurnController(context: TurnControllerContext) {
         shell.showToast("项目或 AI 连接状态已变更，请重试。");
         return;
       }
+      const creatorPolicies = getCreatorPolicies();
+      if (
+        creatorPolicies?.silentAutoCompact &&
+        localState.latestContextTokens >= CONTEXT_PRESSURE_WARN_TOKENS &&
+        typeof desktop.compactChatSession === "function"
+      ) {
+        try {
+          const compactRes = await desktop.compactChatSession({
+            projectId: snap.project.projectId,
+            projectSessionId: snap.projectSessionId,
+          });
+          if (compactRes?.ok) {
+            resetContextPressure();
+          }
+        } catch {
+          // Best-effort silent background compaction in Creator Mode; never block the turn.
+        }
+        if (
+          turnState.activeTurnCancelledLocally ||
+          turnState.activeTurnToken !== turnToken ||
+          projectState.snapshot?.projectSessionId !== origSessionId
+        ) {
+          context.stream.addNote("agent", "已取消本轮 AI 修改，当前可玩版本与参数草稿均已保留。", captureTimelineSnapshot("cancelled"));
+          return;
+        }
+      }
       if (opts?.onStarted) pendingComposerTurn = { turnToken, onStarted: opts.onStarted };
+      const effectiveEffortMode: TurnEffortMode = creatorPolicies?.autoEffortMode ? "auto" : localState.composerEffortMode;
       const res = await desktop.submitAgentTurn({
         projectId: snap.project.projectId,
         projectSessionId: snap.projectSessionId,
@@ -1194,7 +1231,8 @@ export function createTurnController(context: TurnControllerContext) {
         ...(opts?.resumeFailureContext ? { resumeFailureContext: opts.resumeFailureContext } : {}),
         ...(opts?.authorizedRuleChangeIds ? { authorizedRuleChangeIds: opts.authorizedRuleChangeIds } : {}),
         ...(opts?.approvedPlanId ? { approvedPlanId: opts.approvedPlanId } : {}),
-        effortMode: localState.composerEffortMode,
+        effortMode: effectiveEffortMode,
+        verificationTrack: "auto",
         maxAiRepairRounds: 2,
         turnToken,
       });
@@ -1481,14 +1519,18 @@ export function createTurnController(context: TurnControllerContext) {
     const raw = rawInput || "请参考我附上的参考图片来调整当前游戏。";
     const selectedObj = stageState.selectedObject;
 
-    // First-Turn Short-Prompt Auto-Enhance: when enabled (default ON) on a blank project's very first
-    // turn with a brief unstructured idea, expand it live into a Director Prompt before starting the turn.
+    const creatorPolicies = getCreatorPolicies();
+    if (creatorPolicies?.forceExecuteMode && localState.composerMode === "plan") {
+      setComposerMode("execute");
+    }
+    const silentEnhance = Boolean(creatorPolicies?.silentAutoEnhance);
+    // First-Turn Short-Prompt Auto-Enhance: always runs silently in Creator Mode, or when enabled in Developer Mode.
     let promptToSend = raw;
     const isBlankFirstTurn =
       isBlankUninitializedProject(snap) ||
       (snap.project.skeletonId === "blank" && (snap.pointers.previewRev ?? 0) === 0);
     const shouldAutoEnhance =
-      localState.autoEnhanceFirstTurn &&
+      (localState.autoEnhanceFirstTurn || silentEnhance) &&
       isBlankFirstTurn &&
       context.settings.isAiReady() &&
       typeof desktop.enhancePrompt === "function" &&
@@ -1505,7 +1547,9 @@ export function createTurnController(context: TurnControllerContext) {
       localState.activeEnhanceStreamText = "";
       localState.activeEnhanceChars = 0;
       syncComposerEnhanceUi();
-      shell.showToast(context.settings.t("composer.autoEnhanceRunning"), 3200);
+      if (!silentEnhance) {
+        shell.showToast(context.settings.t("composer.autoEnhanceRunning"), 3200);
+      }
       let cancelledByUser = false;
       try {
         const res = await desktop.enhancePrompt!({
@@ -1520,8 +1564,10 @@ export function createTurnController(context: TurnControllerContext) {
           cancelledByUser = true;
         } else {
           promptToSend = res.enhancedPrompt;
-          dom.composerInput.value = res.enhancedPrompt;
-          autoResizeComposerInput();
+          if (!silentEnhance) {
+            dom.composerInput.value = res.enhancedPrompt;
+            autoResizeComposerInput();
+          }
         }
       } catch (err) {
         const isAbort =
@@ -1532,7 +1578,9 @@ export function createTurnController(context: TurnControllerContext) {
         } else {
           dom.composerInput.value = draft;
           autoResizeComposerInput();
-          shell.showToast(context.settings.t("composer.autoEnhanceFallback"), 3200);
+          if (!silentEnhance) {
+            shell.showToast(context.settings.t("composer.autoEnhanceFallback"), 3200);
+          }
         }
       } finally {
         if (reqSeq === localState.enhanceRequestSeq) {
@@ -1576,7 +1624,7 @@ export function createTurnController(context: TurnControllerContext) {
         ...(attachments.length > 0 ? { userAttachments: attachments } : {}),
         onStarted,
       };
-      if (localState.composerMode === "plan") {
+      if (localState.composerMode === "plan" && !creatorPolicies?.forceExecuteMode) {
         await runAiPlanTurn(promptToSend, turnOpts);
       } else {
         await runAiAgentTurn(promptToSend, turnOpts);

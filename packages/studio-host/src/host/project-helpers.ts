@@ -1,0 +1,1006 @@
+import { renameSync } from "node:fs";
+import { lstat, realpath, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { randomUUID } from "node:crypto";
+import type {
+  ChatHistoryItem,
+  CodingSession,
+  PlaytestEvidence,
+  RevisionRecord,
+} from "@pressmake/protocol";
+import {
+  LedgerConflictError,
+  WorkspaceEditConflictError,
+  assertNoSymlinkPath,
+  createRestrictedWorkspaceOps,
+  discoverPluginManifests,
+  extractChatHistoryFromSnapshot,
+  extractEvidenceRetentionTopDir,
+  pruneOrphanedExternalStaging,
+  resolveWorkspacePath,
+  withExclusiveWorkspaceLock,
+  type CasPruneResult,
+  type CasStorageUsage,
+  type DiscoverPluginManifestsResult,
+  type TurnExecutionResult,
+  type VerifiedSourceSnapshot,
+} from "@pressmake/core";
+import { decodeUtf8, listTrackedSourceFiles, sha256Hex } from "@pressmake/protocol/node";
+import {
+  META_DIR_NAME,
+  PROJECT_JSON,
+  createDeterministicStudioSession,
+  makeInitialEmptySessionSnapshot,
+  readWorkspaceMetadataFiles,
+} from "../project-lifecycle.js";
+import {
+  CompactChatSessionRequestSchema,
+  GetChatHistoryRequestSchema,
+  GetProjectStorageStatsRequestSchema,
+  GetRevisionEvidenceRequestSchema,
+  GetRevisionSummaryRequestSchema,
+  ListInstalledPluginsRequestSchema,
+  ListWorkspaceFilesRequestSchema,
+  MAX_MANUAL_EDIT_BYTES,
+  PruneProjectCacheRequestSchema,
+  ReadWorkspaceFileRequestSchema,
+  RenameProjectRequestSchema,
+  ResetChatSessionRequestSchema,
+  ResolveExternalWorkspaceChangesRequestSchema,
+  SubmitManualFileEditRequestSchema,
+  type CompactChatSessionRequest,
+  type CompactChatSessionResult,
+  type GetChatHistoryRequest,
+  type GetProjectStorageStatsRequest,
+  type GetRevisionEvidenceRequest,
+  type GetRevisionSummaryRequest,
+  type ListInstalledPluginsRequest,
+  type ListWorkspaceFilesRequest,
+  type PruneProjectCacheRequest,
+  type ReadWorkspaceFileRequest,
+  type RenameProjectRequest,
+  type ResetChatSessionRequest,
+  type ResolveExternalWorkspaceChangesRequest,
+  type ResolveExternalWorkspaceChangesResult,
+  type SubmitManualFileEditRequest,
+} from "../rpc.js";
+import { diffSourceSnapshots } from "../revision-diff.js";
+import { isPureGodotEditorSideEffect } from "../godot-editor-noise.js";
+import { classifyWorkspaceFileKind } from "./asset-ops.js";
+import {
+  compactExternalCliSnapshot,
+  compactMockSessionSnapshot,
+  compactPiSessionSnapshot,
+} from "./turn-helpers.js";
+import {
+  EDITABLE_TEXT_EXTS,
+  type OpenProjectSession,
+  type PendingProjectWrite,
+  type RevisionDiffSummary,
+  type StudioHostOpsContext,
+  type StudioProjectSnapshot,
+  type WorkspaceFileContent,
+  type WorkspaceFileEntry,
+} from "./types.js";
+
+export function deriveProjectPreviewPort(projectId: string): number {
+  const digest = sha256Hex(`pressmake-preview-port:${projectId}`);
+  const num = Number.parseInt(digest.slice(0, 8), 16);
+  return 41000 + (num % 18000);
+}
+
+export function lanIpv4Priority(ip: string): number {
+  if (ip.startsWith("192.168.")) return 0;
+  if (ip.startsWith("10.")) return 1;
+  const parts = ip.split(".").map((n) => Number.parseInt(n, 10));
+  if (parts[0] === 172 && parts[1] !== undefined && parts[1] >= 16 && parts[1] <= 31) return 2;
+  if (!ip.startsWith("169.254.")) return 3;
+  return 4;
+}
+
+export function detectLanIpv4Addresses(): string[] {
+  const ifaces = os.networkInterfaces();
+  const candidates: string[] = [];
+  for (const entries of Object.values(ifaces)) {
+    if (!entries) continue;
+    for (const entry of entries) {
+      const fam = String(entry.family);
+      if ((fam === "IPv4" || fam === "4") && !entry.internal && entry.address) {
+        candidates.push(entry.address);
+      }
+    }
+  }
+  const unique = [...new Set(candidates)];
+  unique.sort((a, b) => lanIpv4Priority(a) - lanIpv4Priority(b) || a.localeCompare(b));
+  return unique.length > 0 ? unique : ["127.0.0.1"];
+}
+
+export async function renameProjectOp(
+  host: StudioHostOpsContext,
+  rawReq: RenameProjectRequest,
+): Promise<StudioProjectSnapshot> {
+  const req = RenameProjectRequestSchema.parse(rawReq);
+  const ctx = host.requireProject();
+  host.assertNotClosing(ctx);
+  host.assertMatchingProjectId(ctx, req.projectId, req.projectSessionId);
+  return host.trackMaintenanceOp(ctx, async () => {
+    const trimmedName = req.name.trim();
+    const lease = ctx.ledger.acquireMaintenanceLease(ctx.project.projectId);
+    const projectJsonPath = path.join(ctx.canonicalWorkspaceDir, META_DIR_NAME, PROJECT_JSON);
+    const tmpPath = `${projectJsonPath}.tmp-${randomUUID()}`;
+    try {
+      const previous = ctx.ledger.getProject(ctx.project.projectId);
+      if (!previous) throw new Error("Project missing from ledger");
+      const { pointers: _pointers, ...project } = previous;
+      const meta = await readWorkspaceMetadataFiles(ctx.canonicalWorkspaceDir);
+      await writeFile(tmpPath, `${JSON.stringify({ ...project, name: trimmedName }, null, 2)}\n`, {
+        encoding: "utf8",
+        flag: "wx",
+      });
+      host.assertNotClosing(ctx);
+
+      const updated = ctx.ledger.renameProject(ctx.project.projectId, trimmedName);
+      try {
+        renameSync(tmpPath, projectJsonPath);
+      } catch (err) {
+        ctx.ledger.renameProject(ctx.project.projectId, previous.name);
+        throw err;
+      }
+      ctx.project = updated;
+      const committed = host.buildProjectSnapshot(ctx, meta);
+      return {
+        ...committed,
+        syncState: { ...committed.syncState, activeAttemptId: null, activeOwnerPid: null },
+      };
+    } catch (err) {
+      await rm(tmpPath, { force: true }).catch(() => {});
+      throw err;
+    } finally {
+      host.safeReleaseMaintenanceLease(ctx, lease.leaseId);
+    }
+  });
+}
+
+export async function getProjectStorageStatsOp(
+  host: StudioHostOpsContext,
+  rawReq: GetProjectStorageStatsRequest,
+): Promise<CasStorageUsage> {
+  const req = GetProjectStorageStatsRequestSchema.parse(rawReq);
+  const ctx = host.requireProject();
+  host.assertNotClosing(ctx);
+  host.assertMatchingProjectId(ctx, req.projectId, req.projectSessionId);
+  const refs = ctx.ledger.collectCasRetentionRefs(ctx.project.projectId, req.keepRecentArtifacts);
+  await host.addProtectedFailedCandidates(ctx, refs.protectedSourceRevs);
+  const activePreview = host.getActivePreviewInfo();
+  if (activePreview?.projectSessionId === ctx.projectSessionId) {
+    refs.keepArtifactDigests.add(activePreview.artifactDigestHex);
+  }
+  const activeLan = host.getActiveLanPreviewInfo();
+  if (activeLan?.projectSessionId === ctx.projectSessionId) {
+    refs.keepArtifactDigests.add(activeLan.artifactDigestHex);
+  }
+  const keepStagingBasenames = ctx.draftPreview
+    ? new Set([path.basename(ctx.draftPreview.outDir)])
+    : undefined;
+  return ctx.store.getStorageUsage({
+    ...refs,
+    ...(keepStagingBasenames ? { keepStagingBasenames } : {}),
+    minAgeMs: 0,
+  });
+}
+
+export async function pruneProjectCacheOp(
+  host: StudioHostOpsContext,
+  rawReq: PruneProjectCacheRequest,
+): Promise<CasPruneResult> {
+  const req = PruneProjectCacheRequestSchema.parse(rawReq);
+  const ctx = host.requireProject();
+  host.assertNotClosing(ctx);
+  host.assertMatchingProjectId(ctx, req.projectId, req.projectSessionId);
+  if (host.getPruningCache() || host.getActiveTurnCtx() || host.pendingWrites.size > 0 || host.getBootstrapPromise()) {
+    throw new Error("Cannot prune project cache while an AI, build, or maintenance operation is running");
+  }
+  host.setPruningCache(true);
+  const abortController = new AbortController();
+  const runPromise = host.withPreviewLock(async () => {
+    host.assertNotClosing(ctx);
+    const lease = ctx.ledger.acquireMaintenanceLease(ctx.project.projectId);
+    try {
+      const refs = ctx.ledger.collectCasRetentionRefs(ctx.project.projectId, req.keepRecentArtifacts);
+      await host.addProtectedFailedCandidates(ctx, refs.protectedSourceRevs);
+      const activePreview = host.getActivePreviewInfo();
+      if (activePreview?.projectSessionId === ctx.projectSessionId) {
+        refs.keepArtifactDigests.add(activePreview.artifactDigestHex);
+      }
+      const activeLan = host.getActiveLanPreviewInfo();
+      if (activeLan?.projectSessionId === ctx.projectSessionId) {
+        refs.keepArtifactDigests.add(activeLan.artifactDigestHex);
+      }
+      const keepStagingBasenames = ctx.draftPreview
+        ? new Set([path.basename(ctx.draftPreview.outDir)])
+        : undefined;
+      if (host.externalStagingBaseDir) {
+        await pruneOrphanedExternalStaging(host.externalStagingBaseDir);
+      }
+      return await ctx.store.pruneCache({
+        ...refs,
+        ...(keepStagingBasenames ? { keepStagingBasenames } : {}),
+        minAgeMs: req.minAgeMs,
+      });
+    } finally {
+      host.safeReleaseMaintenanceLease(ctx, lease.leaseId);
+    }
+  });
+  const write: PendingProjectWrite = {
+    ctx,
+    turnToken: undefined,
+    abortController,
+    settledPromise: runPromise.then(() => undefined, () => undefined),
+  };
+  host.pendingWrites.add(write);
+  try {
+    return await runPromise;
+  } finally {
+    host.pendingWrites.delete(write);
+    host.setPruningCache(false);
+  }
+}
+
+export async function resetChatSessionOp(
+  host: StudioHostOpsContext,
+  rawReq: ResetChatSessionRequest,
+): Promise<{ ok: true }> {
+  const req = ResetChatSessionRequestSchema.parse(rawReq);
+  const ctx = host.requireProject();
+  host.assertNotClosing(ctx);
+  host.assertMatchingProjectId(ctx, req.projectId, req.projectSessionId);
+  if (host.getActiveTurnCtx() || host.pendingWrites.size > 0 || host.getPruningCache() || host.getBootstrapPromise()) {
+    throw new Error("Cannot reset chat session while a turn or maintenance operation is running");
+  }
+  if (host.refreshBusyFlag(ctx)) {
+    throw new Error(
+      `Project "${ctx.project.projectId}" is currently locked by another running Press Make process`,
+    );
+  }
+
+  const sync = ctx.ledger.getProjectSyncState(ctx.project.projectId)!;
+  const empty = makeInitialEmptySessionSnapshot();
+  ctx.ledger.updateSessionSnapshot(
+    ctx.project.projectId,
+    sync.previewRev ?? 0,
+    empty,
+    {
+      expectedCasVersion: sync.casVersion,
+      reset: true,
+      items: [{
+        id: randomUUID(), role: "reset", text: "已开启新对话，当前游戏版本已保留",
+        adapterKind: empty.adapterKind, timestamp: empty.savedAt,
+      }],
+    },
+  );
+  for (const [planId, pending] of host.pendingPlans) {
+    if (pending.projectId === ctx.project.projectId) host.pendingPlans.delete(planId);
+  }
+  return { ok: true };
+}
+
+export async function compactChatSessionOp(
+  host: StudioHostOpsContext,
+  rawReq: CompactChatSessionRequest,
+): Promise<CompactChatSessionResult> {
+  const req = CompactChatSessionRequestSchema.parse(rawReq);
+  const ctx = host.requireProject();
+  host.assertNotClosing(ctx);
+  host.assertMatchingProjectId(ctx, req.projectId, req.projectSessionId);
+  if (host.getActiveTurnCtx() || host.pendingWrites.size > 0 || host.getPruningCache() || host.getBootstrapPromise()) {
+    throw new Error("Cannot compact chat session while a turn or maintenance operation is running");
+  }
+  if (host.refreshBusyFlag(ctx)) {
+    throw new Error(
+      `Project "${ctx.project.projectId}" is currently locked by another running Press Make process`,
+    );
+  }
+
+  const sync = ctx.ledger.getProjectSyncState(ctx.project.projectId)!;
+  const targetRev = sync.previewRev ?? 0;
+  const currentSnap =
+    targetRev > 0
+      ? ctx.ledger.getSessionSnapshot(ctx.project.projectId, targetRev)
+      : sync.baselineSessionSnapshot;
+
+  if (!currentSnap) {
+    return {
+      ok: true,
+      adapterKind: "none",
+      beforeEntries: 0,
+      afterEntries: 0,
+      summary: "当前暂无可压缩的历史对话上下文。",
+      estimatedTokensBefore: 0,
+      estimatedTokensAfter: 0,
+    };
+  }
+
+  const { nextSnapshot, result } = currentSnap.adapterKind === "pi-sdk"
+    ? compactPiSessionSnapshot(currentSnap, req.customInstructions)
+    : currentSnap.adapterKind === "mock"
+      ? compactMockSessionSnapshot(currentSnap, req.customInstructions)
+      : compactExternalCliSnapshot(currentSnap, targetRev, req.customInstructions);
+  if (!nextSnapshot) return result;
+  if (result.afterEntries >= result.beforeEntries) {
+    return {
+      ...result,
+      afterEntries: result.beforeEntries,
+      ...(result.estimatedTokensBefore !== undefined ? { estimatedTokensAfter: result.estimatedTokensBefore } : {}),
+      summary: "当前对话上下文已经很精简，无需压缩。",
+    };
+  }
+  ctx.ledger.updateSessionSnapshot(ctx.project.projectId, targetRev, nextSnapshot, {
+    expectedCasVersion: sync.casVersion,
+    items: [{
+      id: randomUUID(), role: "compaction", text: result.summary,
+      timestamp: nextSnapshot.savedAt, adapterKind: nextSnapshot.adapterKind,
+    }],
+  });
+  return result;
+}
+
+export async function getChatHistoryOp(
+  host: StudioHostOpsContext,
+  rawReq: GetChatHistoryRequest,
+): Promise<{
+  items: ChatHistoryItem[];
+  adapterKind: string;
+  revision: number;
+  interruptedTurn?: {
+    attemptId: string;
+    kind: "create" | "edit";
+    status: "cancelled" | "failed" | "rejected";
+    baseRevision: number;
+    prompt: string;
+    errorCode?: string;
+    errorMessage?: string;
+    startedAt: string;
+    finishedAt?: string;
+  };
+}> {
+  const req = GetChatHistoryRequestSchema.parse(rawReq);
+  const ctx = host.requireProject();
+  host.assertNotClosing(ctx);
+  host.assertMatchingProjectId(ctx, req.projectId, req.projectSessionId);
+
+  const projectId = ctx.project.projectId;
+  const targetRev = req.revision ?? (ctx.ledger.getProject(projectId)?.pointers.previewRev ?? 0);
+  const interruptedTurn = req.revision === undefined ? (ctx.ledger.getLatestInterruptedTurn(projectId) ?? undefined) : undefined;
+  const visible = ctx.ledger.getVisibleChat(projectId, req.revision);
+  if (visible) {
+    return {
+      items: visible,
+      adapterKind: visible.at(-1)?.adapterKind ?? "none",
+      revision: targetRev,
+      ...(interruptedTurn ? { interruptedTurn } : {}),
+    };
+  }
+  const snap =
+    targetRev > 0
+      ? ctx.ledger.getSessionSnapshot(projectId, targetRev)
+      : ctx.ledger.getProjectSyncState(projectId)?.baselineSessionSnapshot;
+  const items = extractChatHistoryFromSnapshot(snap);
+  return {
+    items,
+    adapterKind: snap?.adapterKind ?? "none",
+    revision: targetRev,
+    ...(interruptedTurn ? { interruptedTurn } : {}),
+  };
+}
+
+export async function getRevisionEvidenceOp(
+  host: StudioHostOpsContext,
+  rawReq: GetRevisionEvidenceRequest,
+): Promise<{
+  revision: RevisionRecord;
+  evidence: PlaytestEvidence;
+  resolvedFramePaths: string[];
+  auditedActionFrames: { path: string; sha256Hex: string; tick: number }[];
+}> {
+  const req = GetRevisionEvidenceRequestSchema.parse(rawReq);
+  const ctx = host.requireProject();
+  host.assertMatchingProjectId(ctx, req.projectId, req.projectSessionId);
+  const rev = ctx.ledger.getRevision(ctx.project.projectId, req.revision);
+  if (!rev) {
+    throw new Error(`Revision v${req.revision} not found`);
+  }
+  const evidence = ctx.ledger.getEvidence(rev.evidenceId);
+  if (!evidence) {
+    throw new Error(`Evidence "${rev.evidenceId}" missing for revision v${req.revision}`);
+  }
+
+  await assertNoSymlinkPath(ctx.store.evidenceDir, { leaf: "directory" });
+  const evidenceRoot = await realpath(ctx.store.evidenceDir);
+  const isInsideEvidenceRoot = (candidate: string): boolean => {
+    const rel = path.relative(evidenceRoot, candidate);
+    return rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel);
+  };
+
+  const verifyNoSymlinksUnderEvidenceRoot = async (candidate: string): Promise<string> => {
+    await assertNoSymlinkPath(candidate, { allowMissing: true, leaf: "file" });
+    let real: string;
+    try {
+      real = await realpath(candidate);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+      return candidate;
+    }
+    if (!isInsideEvidenceRoot(real)) {
+      throw new Error(`Evidence frame canonical path escapes evidence directory: "${candidate}"`);
+    }
+    return real;
+  };
+
+  const resolveFrame = async (p: string) => {
+    const normalizedInput = p.replace(/\\/g, "/");
+    let chosen: string | null = null;
+    const sharedTop = extractEvidenceRetentionTopDir(p);
+    if (!path.isAbsolute(p) && !/^[a-zA-Z]:[\\/]/.test(p) && !normalizedInput.startsWith("/")) {
+      const fromStore = path.resolve(ctx.store.storeRoot, normalizedInput);
+      if (isInsideEvidenceRoot(fromStore)) {
+        chosen = fromStore;
+      } else {
+        const fromEvidence = path.resolve(evidenceRoot, normalizedInput);
+        if (isInsideEvidenceRoot(fromEvidence)) {
+          chosen = fromEvidence;
+        }
+      }
+    } else {
+      const directAbs = path.resolve(p);
+      if (isInsideEvidenceRoot(directAbs)) {
+        chosen = directAbs;
+      } else if (sharedTop) {
+        const legacyMarker = /\/\.pressmake\/cas\/evidence\/(.+)$/i.exec(normalizedInput);
+        if (legacyMarker?.[1]) {
+          const rerooted = path.resolve(evidenceRoot, legacyMarker[1]);
+          if (isInsideEvidenceRoot(rerooted)) {
+            chosen = rerooted;
+          }
+        }
+      }
+    }
+    if (!chosen) {
+      throw new Error(`Evidence frame path escapes project evidence directory: "${p}"`);
+    }
+    return verifyNoSymlinksUnderEvidenceRoot(chosen);
+  };
+  const resolvedFramePaths: string[] = [];
+  for (const p of evidence.contactSheetPaths) resolvedFramePaths.push(await resolveFrame(p));
+  const auditedActionFrames: { path: string; sha256Hex: string; tick: number }[] = [];
+  const assessment = evidence.visualAssessment;
+  if (
+    assessment?.artifactDigestHex === rev.artifactDigestHex &&
+    assessment.artifactDigestHex === evidence.artifactDigestHex
+  ) {
+    for (const sample of assessment.viewportEvidence ?? []) {
+      const action = sample.action;
+      const audit = sample.sceneAudit;
+      const proof = audit?.actionFrame;
+      if (
+        !action || !audit?.probeDetected || audit.viewportId !== sample.viewportId ||
+        action.sha256Hex !== proof?.sha256Hex || action.tick !== proof?.tick ||
+        path.basename(action.path) !== `quality-${sample.viewportId}-action.png`
+      ) continue;
+      try {
+        const file = await resolveFrame(action.path);
+        if (!auditedActionFrames.some((frame) => frame.path === file)) {
+          auditedActionFrames.push({ path: file, sha256Hex: action.sha256Hex, tick: action.tick });
+        }
+      } catch {
+        // A missing or invalid optional audit reference must not hide ordinary playtest evidence.
+      }
+    }
+  }
+
+  host.assertNotClosing(ctx);
+  return { revision: rev, evidence, resolvedFramePaths, auditedActionFrames };
+}
+
+export async function getRevisionSummaryOp(
+  host: StudioHostOpsContext,
+  rawReq: GetRevisionSummaryRequest,
+): Promise<RevisionDiffSummary> {
+  const req = GetRevisionSummaryRequestSchema.parse(rawReq);
+  const ctx = host.requireProject();
+  host.assertNotClosing(ctx);
+  host.assertMatchingProjectId(ctx, req.projectId, req.projectSessionId);
+  const rev = ctx.ledger.getRevision(ctx.project.projectId, req.revision);
+  if (!rev) {
+    throw new Error(`Revision v${req.revision} not found`);
+  }
+  let prevRev: RevisionRecord | null;
+  if (req.compareToRevision !== undefined) {
+    prevRev = ctx.ledger.getRevision(ctx.project.projectId, req.compareToRevision);
+    if (!prevRev) {
+      throw new Error(`Comparison revision v${req.compareToRevision} not found`);
+    }
+  } else {
+    prevRev =
+      rev.parentRevision !== null
+        ? ctx.ledger.getRevision(ctx.project.projectId, rev.parentRevision)
+        : req.revision > 1
+          ? ctx.ledger.getRevision(ctx.project.projectId, req.revision - 1)
+          : null;
+  }
+
+  const readConfigAndAssets = async (source: VerifiedSourceSnapshot, revLabel: string) => {
+    const maxMetadataBytes = 4 * 1024 * 1024;
+    const [rawCfg, rawAssets] = await Promise.all([
+      source.readFile("src/config.json", maxMetadataBytes),
+      source.readFile("src/assets.manifest.json", maxMetadataBytes),
+    ]);
+    if (rawCfg === null) {
+      throw new Error(`CAS source snapshot for ${revLabel} is missing src/config.json`);
+    }
+    const parsedCfg = JSON.parse(rawCfg.toString("utf8")) as { values?: Record<string, number | boolean> };
+    if (!parsedCfg?.values || typeof parsedCfg.values !== "object" || Array.isArray(parsedCfg.values)) {
+      throw new Error(`Invalid src/config.json in CAS snapshot for ${revLabel}`);
+    }
+    const configValues: Record<string, number | boolean> = parsedCfg.values;
+
+    if (rawAssets === null) {
+      throw new Error(`CAS source snapshot for ${revLabel} is missing src/assets.manifest.json`);
+    }
+    const parsedAssets = JSON.parse(rawAssets.toString("utf8")) as {
+      slots?: Array<{
+        slotId: string;
+        label: string;
+        adoptedPath: string;
+        adoptedHash: string;
+        provenance?: { source?: string };
+      }>;
+    };
+    if (!Array.isArray(parsedAssets?.slots)) {
+      throw new Error(`Invalid src/assets.manifest.json in CAS snapshot for ${revLabel}`);
+    }
+    const assetSlots: RevisionDiffSummary["assetSlots"] = parsedAssets.slots.map((s) => ({
+      slotId: s.slotId,
+      label: s.label,
+      adoptedPath: s.adoptedPath,
+      adoptedHash: s.adoptedHash,
+      source: s.provenance?.source ?? "procedural",
+    }));
+    return { configValues, assetSlots };
+  };
+
+  const currentSource = ctx.store.openSourceSnapshot(rev.sourceRev);
+  const previousSource = prevRev?.sourceRev === rev.sourceRev ? currentSource :
+    prevRev ? ctx.store.openSourceSnapshot(prevRev.sourceRev) : null;
+  const [target, base] = await Promise.all([currentSource, previousSource]);
+  const [current, previous, fileDiff] = await Promise.all([
+    readConfigAndAssets(target, `v${rev.revision}`),
+    base && prevRev ? readConfigAndAssets(base, `v${prevRev.revision}`) : null,
+    req.includeFileDiff !== false ? diffSourceSnapshots(base, target) : null,
+  ]);
+  host.assertNotClosing(ctx);
+  return {
+    revision: rev,
+    previousRevision: prevRev ?? null,
+    configValues: current.configValues,
+    previousConfigValues: previous ? previous.configValues : null,
+    assetSlots: current.assetSlots,
+    previousAssetSlots: previous ? previous.assetSlots : null,
+    ...(fileDiff ? { fileDiff } : {}),
+  };
+}
+
+export async function listInstalledPluginsOp(
+  host: StudioHostOpsContext,
+  rawReq?: ListInstalledPluginsRequest,
+): Promise<DiscoverPluginManifestsResult> {
+  const req = ListInstalledPluginsRequestSchema.parse(rawReq);
+  const roots: string[] = [];
+  const seenRoots = new Set<string>();
+  const addRoot = (dir: string): void => {
+    const resolved = path.resolve(dir);
+    if (!seenRoots.has(resolved)) {
+      seenRoots.add(resolved);
+      roots.push(resolved);
+    }
+  };
+  const ctx = host.getActiveProject();
+  if (ctx && !host.closingProjects.has(ctx)) {
+    if (req?.projectId !== undefined || req?.projectSessionId !== undefined) {
+      host.assertMatchingProjectId(
+        ctx,
+        req.projectId ?? ctx.project.projectId,
+        req.projectSessionId,
+      );
+    }
+    addRoot(path.join(ctx.canonicalWorkspaceDir, META_DIR_NAME, "plugins"));
+  }
+  for (const root of req?.userPluginRoots ?? []) {
+    addRoot(root);
+  }
+  return discoverPluginManifests(roots);
+}
+
+export async function listWorkspaceFilesOp(
+  host: StudioHostOpsContext,
+  rawReq: ListWorkspaceFilesRequest,
+): Promise<WorkspaceFileEntry[]> {
+  const req = ListWorkspaceFilesRequestSchema.parse(rawReq);
+  const ctx = host.requireProject();
+  host.assertNotClosing(ctx);
+  host.assertMatchingProjectId(ctx, req.projectId, req.projectSessionId);
+  await assertNoSymlinkPath(ctx.canonicalWorkspaceDir, { leaf: "directory" });
+  const relPaths = await listTrackedSourceFiles(ctx.canonicalWorkspaceDir, undefined, {
+    skipInvalidEntries: true,
+    ignoreNestedNodeModules: true,
+  });
+  const entries: WorkspaceFileEntry[] = [];
+  for (const rel of relPaths) {
+    try {
+      const full = await resolveWorkspacePath(ctx.canonicalWorkspaceDir, rel);
+      const st = await lstat(full);
+      if (!st.isFile() || st.isSymbolicLink()) continue;
+      const ext = path.posix.extname(rel).toLowerCase();
+      const kind = classifyWorkspaceFileKind(rel);
+      const editable = EDITABLE_TEXT_EXTS.has(ext) && st.size <= MAX_MANUAL_EDIT_BYTES;
+      entries.push({ path: rel, bytes: st.size, kind, editable });
+    } catch {
+      // skip transient or unreadable entry
+    }
+  }
+  return entries;
+}
+
+export async function readWorkspaceFileOp(
+  host: StudioHostOpsContext,
+  rawReq: ReadWorkspaceFileRequest,
+): Promise<WorkspaceFileContent> {
+  const req = ReadWorkspaceFileRequestSchema.parse(rawReq);
+  const ctx = host.requireProject();
+  host.assertNotClosing(ctx);
+  host.assertMatchingProjectId(ctx, req.projectId, req.projectSessionId);
+  const ops = createRestrictedWorkspaceOps(ctx.canonicalWorkspaceDir);
+  const buf = await ops.readBytes(req.relPath, { maxFileBytes: MAX_MANUAL_EDIT_BYTES });
+  if (buf.includes(0)) {
+    throw new Error(`File "${req.relPath}" appears to be binary and cannot be edited as text`);
+  }
+  let content: string;
+  try {
+    content = decodeUtf8(buf);
+  } catch (err) {
+    throw new Error(`File "${req.relPath}" is not valid UTF-8`, { cause: err });
+  }
+  return { path: req.relPath, content, bytes: buf.byteLength, sha256Hex: sha256Hex(buf) };
+}
+
+export async function verifyActiveWorkspaceOp(
+  ctx: OpenProjectSession,
+  baselineSourceRev: string,
+  signal: AbortSignal,
+  edits: SubmitManualFileEditRequest["edits"] = [],
+): Promise<void> {
+  signal.throwIfAborted();
+  const sync = ctx.ledger.getProjectSyncState(ctx.project.projectId);
+  if (!sync || sync.pendingSyncSourceRev !== null || sync.syncedCasVersion < sync.casVersion) {
+    throw new WorkspaceEditConflictError("Active workspace synchronization is pending.", {
+      reason: "sync_pending", changedFiles: [], changedFileCount: 0,
+    });
+  }
+  const ops = createRestrictedWorkspaceOps(ctx.canonicalWorkspaceDir);
+  for (const edit of edits) {
+    if (!edit.expectedSha256Hex) continue;
+    let bytes: Buffer;
+    try {
+      bytes = await ops.readBytes(edit.path, { maxFileBytes: MAX_MANUAL_EDIT_BYTES, signal });
+    } catch (err) {
+      signal.throwIfAborted();
+      throw new WorkspaceEditConflictError(`Cannot verify "${edit.path}" on disk. Reload the file before editing.`, {
+        reason: "unverifiable", changedFiles: [edit.path], changedFileCount: 1,
+      }, err);
+    }
+    if (sha256Hex(bytes) !== edit.expectedSha256Hex.toLowerCase()) {
+      throw new WorkspaceEditConflictError(`"${edit.path}" changed on disk. Reload the file before editing.`, {
+        reason: "changed", changedFiles: [edit.path], changedFileCount: 1,
+      });
+    }
+  }
+
+  const changes = await ctx.store.getWorkspaceSourceChanges(ctx.canonicalWorkspaceDir, baselineSourceRev, signal).catch((err: unknown) => {
+    signal.throwIfAborted();
+    throw new WorkspaceEditConflictError("Cannot verify the active source tree. Review external workspace changes.", {
+      reason: "unverifiable", changedFiles: [], changedFileCount: 0,
+    }, err);
+  });
+  if (changes) {
+    if (ctx.project.engineId === "godot-4") {
+      const baselineSnap = await ctx.store.openSourceSnapshot(baselineSourceRev).catch(() => null);
+      if (baselineSnap && await isPureGodotEditorSideEffect(ctx.canonicalWorkspaceDir, baselineSnap, signal)) {
+        return;
+      }
+    }
+    throw new WorkspaceEditConflictError("The active workspace differs from the committed source. External edits were preserved.", {
+      reason: "changed", ...changes,
+    });
+  }
+}
+
+export async function resolveExternalWorkspaceChangesOp(
+  host: StudioHostOpsContext,
+  rawReq: ResolveExternalWorkspaceChangesRequest,
+  turnOpts?: { turnToken?: string },
+): Promise<ResolveExternalWorkspaceChangesResult> {
+  const req = ResolveExternalWorkspaceChangesRequestSchema.parse(rawReq);
+  const ctx = host.requireProject();
+  host.assertNotClosing(ctx);
+  host.assertMatchingProjectId(ctx, req.projectId, req.projectSessionId);
+  if (ctx.needsRepair) {
+    throw new Error(`Project needs repair before resolving workspace changes: ${ctx.repairReason ?? "unknown"}`);
+  }
+
+  const turnToken = req.turnToken ?? turnOpts?.turnToken;
+  return host.trackProjectWrite(ctx, turnToken, async (abortController) => {
+    const signal = abortController.signal;
+    const sync = ctx.ledger.getProjectSyncState(ctx.project.projectId);
+    if (!sync) throw new Error("Project missing from ledger");
+    if (sync.casVersion !== req.expectedCasVersion) {
+      throw new LedgerConflictError("Project state changed while resolving external edits; please retry.");
+    }
+    if (sync.pendingSyncSourceRev !== null || sync.syncedCasVersion < sync.casVersion) {
+      throw new WorkspaceEditConflictError("Active workspace synchronization is pending.", {
+        reason: "sync_pending", changedFiles: [], changedFileCount: 0,
+      });
+    }
+
+    const baselineSourceRev =
+      sync.previewRev !== null
+        ? (ctx.ledger.getRevision(ctx.project.projectId, sync.previewRev)?.sourceRev ?? null)
+        : sync.baselineSourceRev;
+    if (!baselineSourceRev) {
+      throw new Error("Missing baseline source snapshot for active project");
+    }
+
+    if (req.mode === "restore") {
+      const { leaseId, workerEpoch } = ctx.ledger.acquireMaintenanceLease(ctx.project.projectId);
+      let backupDir: string | undefined;
+      try {
+        const liveDigest = await ctx.store.computeSourceDigest(ctx.canonicalWorkspaceDir, signal);
+        if (liveDigest === baselineSourceRev) {
+          return {
+            ok: true,
+            mode: "restore" as const,
+            unchanged: true,
+            snapshot: await host.getProjectState(),
+          };
+        }
+        await withExclusiveWorkspaceLock(ctx.store.locksDir, ctx.canonicalWorkspaceDir, async () => {
+          backupDir = await ctx.store.restoreSource(baselineSourceRev, ctx.canonicalWorkspaceDir, {
+            retainBackup: true,
+            beforeApply: async () => {
+              signal.throwIfAborted();
+              host.assertNotClosing(ctx);
+              ctx.ledger.assertActiveLease(ctx.project.projectId, leaseId, workerEpoch);
+            },
+          });
+        });
+        return {
+          ok: true,
+          mode: "restore" as const,
+          ...(backupDir ? { backupDir } : {}),
+          snapshot: await host.getProjectState(),
+        };
+      } finally {
+        host.safeReleaseMaintenanceLease(ctx, leaseId);
+      }
+    }
+
+    // mode === "adopt"
+    const { sourceRev: adoptedSourceRev } = await ctx.store.snapshotSource(ctx.canonicalWorkspaceDir);
+    if (adoptedSourceRev === baselineSourceRev) {
+      return {
+        ok: true,
+        mode: "adopt" as const,
+        unchanged: true,
+        snapshot: await host.getProjectState(),
+      };
+    }
+
+    if (sync.previewRev === null) {
+      const { leaseId, workerEpoch } = ctx.ledger.acquireMaintenanceLease(ctx.project.projectId);
+      try {
+        await withExclusiveWorkspaceLock(ctx.store.locksDir, ctx.canonicalWorkspaceDir, async () => {
+          signal.throwIfAborted();
+          host.assertNotClosing(ctx);
+          await verifyActiveWorkspaceOp(ctx, adoptedSourceRev, signal);
+          const committedVersion = ctx.ledger.commitUpdatedBaseline({
+            projectId: ctx.project.projectId,
+            leaseId,
+            workerEpoch,
+            expectedCasVersion: req.expectedCasVersion,
+            previousSourceRev: baselineSourceRev,
+            sourceRev: adoptedSourceRev,
+          });
+          ctx.ledger.completeWorkspaceSync({
+            projectId: ctx.project.projectId,
+            attemptId: leaseId,
+            expectedWorkerEpoch: workerEpoch,
+            expectedCasVersion: committedVersion,
+          });
+        });
+        return {
+          ok: true,
+          mode: "adopt" as const,
+          snapshot: await host.getProjectState(),
+        };
+      } finally {
+        host.safeReleaseMaintenanceLease(ctx, leaseId);
+      }
+    }
+
+    const latestProj = ctx.ledger.getProject(ctx.project.projectId);
+    if (!latestProj) throw new Error("Project missing from ledger");
+    const summary = req.summary?.trim() || "采纳外部编辑器修改";
+    const preservedSnap =
+      ctx.ledger.getSessionSnapshot(ctx.project.projectId, sync.previewRev) ??
+      (await (await createDeterministicStudioSession()).exportSnapshot());
+
+    const adoptSession: CodingSession = {
+      adapterKind:
+        preservedSnap.adapterKind === "codex-cli"
+          ? "codex-cli"
+          : preservedSnap.adapterKind === "pi-sdk"
+            ? "pi-sdk"
+            : "mock",
+      async run(runReq) {
+        signal.throwIfAborted();
+        await ctx.store.restoreSource(adoptedSourceRev, runReq.workspaceDir);
+        return {
+          attemptId: runReq.attemptId,
+          disposition: "settled",
+          settled: true,
+          cancelled: false,
+          finalText: summary,
+          inputTokens: 0,
+          outputTokens: 0,
+          costUsd: 0,
+          provider: "external-sync",
+          modelId: "external-workspace-adopt",
+          snapshot: preservedSnap,
+        };
+      },
+      async cancel() {},
+      async awaitSettled() {},
+      async exportSnapshot() {
+        return preservedSnap;
+      },
+      async restore() {},
+    };
+
+    const turnResult = await host.runOrchestratedTurn({
+      ctx,
+      kind: "edit",
+      turnToken,
+      abortController,
+      sessionOverride: adoptSession,
+      expectedLiveSourceRev: adoptedSourceRev,
+      allowCustomInstructionsChange: true,
+      allowArtDirectionChange: true,
+      maxAiRepairRounds: 0,
+      command: {
+        commandId: `studio-adopt-ext-${randomUUID().slice(0, 8)}`,
+        projectId: ctx.project.projectId,
+        expectedRevision: sync.previewRev,
+        expectedCasVersion: req.expectedCasVersion,
+        workerEpoch: latestProj.pointers.workerEpoch,
+        kind: "edit",
+        prompt: summary,
+        createdAt: new Date().toISOString(),
+        expiresAt: new Date(Date.now() + 30 * 60_000).toISOString(),
+      },
+    });
+
+    return {
+      ok: Boolean(turnResult.committed),
+      mode: "adopt" as const,
+      ...(turnResult.revision ? { revision: turnResult.revision.revision } : {}),
+      turnResult,
+      snapshot: await host.getProjectState(),
+    };
+  });
+}
+
+export async function submitManualFileEditOp(
+  host: StudioHostOpsContext,
+  rawReq: SubmitManualFileEditRequest,
+  turnOpts?: { turnToken?: string },
+): Promise<TurnExecutionResult> {
+  const req = SubmitManualFileEditRequestSchema.parse(rawReq);
+  const ctx = host.requireProject();
+  host.assertNotClosing(ctx);
+  host.assertMatchingProjectId(ctx, req.projectId, req.projectSessionId);
+  if (ctx.needsRepair) {
+    throw new Error(`Project needs repair before manual edit: ${ctx.repairReason ?? "unknown"}`);
+  }
+  const proj = ctx.ledger.getProject(ctx.project.projectId);
+  if (!proj) throw new Error("Project missing from ledger");
+
+  const turnToken = req.turnToken ?? turnOpts?.turnToken;
+  return host.trackProjectWrite(ctx, turnToken, async (abortController) => {
+    const latestProj = ctx.ledger.getProject(ctx.project.projectId);
+    if (!latestProj) throw new Error("Project missing from ledger");
+    const fileSummary =
+      req.summary?.trim() ||
+      `手动编辑 ${req.edits.map((e) => e.path).slice(0, 3).join("、")}${req.edits.length > 3 ? ` 等 ${req.edits.length} 个文件` : ""}`;
+
+    const sync = ctx.ledger.getProjectSyncState(ctx.project.projectId);
+    const preservedSnap =
+      (sync && sync.previewRev !== null
+        ? ctx.ledger.getSessionSnapshot(ctx.project.projectId, sync.previewRev)
+        : null) ?? (await (await createDeterministicStudioSession()).exportSnapshot());
+
+    const manualSession: CodingSession = {
+      adapterKind: preservedSnap.adapterKind === "codex-cli" ? "codex-cli" : preservedSnap.adapterKind === "pi-sdk" ? "pi-sdk" : "mock",
+      async run(runReq) {
+        const ops = createRestrictedWorkspaceOps(runReq.workspaceDir);
+        for (const edit of req.edits) {
+          abortController.signal.throwIfAborted();
+          await ops.writeBytes(edit.path, Buffer.from(edit.content, "utf8"), {
+            maxFileBytes: MAX_MANUAL_EDIT_BYTES,
+          });
+        }
+        return {
+          attemptId: runReq.attemptId,
+          disposition: "settled",
+          settled: true,
+          cancelled: false,
+          finalText: fileSummary,
+          inputTokens: 0,
+          outputTokens: 0,
+          costUsd: 0,
+          provider: "manual-editor",
+          modelId: "manual-edit",
+          snapshot: preservedSnap,
+        };
+      },
+      async cancel() {},
+      async awaitSettled() {},
+      async exportSnapshot() {
+        return preservedSnap;
+      },
+      async restore() {},
+    };
+
+    const isInitialCreate = req.expectedRevision === 0;
+    return host.runOrchestratedTurn({
+      ctx,
+      kind: isInitialCreate ? "create" : "edit",
+      turnToken,
+      abortController,
+      sessionOverride: manualSession,
+      manualEdits: req.edits,
+      maxAiRepairRounds: 0,
+      command: isInitialCreate
+        ? {
+            commandId: `studio-manual-${randomUUID().slice(0, 8)}`,
+            projectId: ctx.project.projectId,
+            expectedRevision: 0,
+            expectedCasVersion: req.expectedCasVersion,
+            workerEpoch: latestProj.pointers.workerEpoch,
+            kind: "create",
+            prompt: fileSummary,
+            createdAt: new Date().toISOString(),
+            expiresAt: new Date(Date.now() + 30 * 60_000).toISOString(),
+          }
+        : {
+            commandId: `studio-manual-${randomUUID().slice(0, 8)}`,
+            projectId: ctx.project.projectId,
+            expectedRevision: req.expectedRevision,
+            expectedCasVersion: req.expectedCasVersion,
+            workerEpoch: latestProj.pointers.workerEpoch,
+            kind: "edit",
+            prompt: fileSummary,
+            createdAt: new Date().toISOString(),
+            expiresAt: new Date(Date.now() + 30 * 60_000).toISOString(),
+          },
+    });
+  });
+}

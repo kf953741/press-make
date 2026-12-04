@@ -1,0 +1,967 @@
+<!-- 3. Right Hero Stage -->
+<main class="stage-pane" id="stage-pane" data-active-tab="game" data-has-project="false">
+  <div class="stage-tabs-bar">
+    <div class="tabs" id="stage-tabs">
+      <button class="tab active" data-tab="game">试玩</button>
+      <button class="tab" data-tab="tuning">手感</button>
+      <button class="tab" data-tab="assets">素材</button>
+      <button class="tab" data-tab="code" data-dev-only="true">代码</button>
+      <button class="tab" data-tab="diff" data-dev-only="true">变更</button>
+    </div>
+
+    <div class="stage-w3-tools" id="stage-w3-tools" role="group" aria-label="画圈标注、场景树与剪辑工具">
+      <button class="quiet-btn" id="btn-stage-annotate" type="button" title="冻结当前画面画圈标注并直接发给 AI 精修" disabled>画圈标注</button>
+      <button class="quiet-btn" id="btn-inspector-toggle" data-dev-only="true" type="button" title="展开实时场景对象层级树与属性检查器" disabled>场景树</button>
+      <button class="quiet-btn" id="btn-clip-studio" data-dev-only="true" type="button" title="裁剪实机录屏并合成带片头片尾的宣传预告片" disabled>剪辑预告</button>
+      <button class="quiet-btn" id="btn-theatre-toggle" data-dev-only="true" type="button" title="展开宽屏剧场试玩模式（折叠侧栏）" disabled>剧场</button>
+    </div>
+
+    <div class="stage-icons">
+      <button class="quiet-btn hidden" id="btn-open-in-godot" title="在本地 Godot 4 编辑器中打开当前项目">
+        Godot 编辑
+      </button>
+      <button class="quiet-btn hidden" id="btn-godot-setup" title="查看本机 Godot 4 状态与 17MB Web 模板">
+        Godot 环境
+      </button>
+      <button class="icon-btn" id="btn-aspect-toggle" title="切换电脑横屏 16:9 / 手机竖屏 9:16">
+        <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4">
+          <rect x="2" y="3" width="12" height="8.5" rx="1.2" />
+          <path d="M6 13.5h4" />
+        </svg>
+      </button>
+      <button class="quiet-btn" id="btn-pick-mode" title="点选画面中的角色/元素带入对话" disabled>
+        <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+          <circle cx="8" cy="8" r="4.6" />
+          <path d="M8 1.8v1.6M8 12.6v1.6M1.8 8h1.6M12.6 8h1.6" />
+        </svg>
+        <span>选元素</span>
+      </button>
+      <button class="icon-btn" id="btn-stage-fullscreen" type="button" title="全屏沉浸试玩 (按 Esc 退出)" disabled>
+        <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M2.5 6V2.5H6M10 2.5h3.5V6M13.5 10v3.5H10M6 13.5H2.5V10" />
+        </svg>
+      </button>
+      <button class="quiet-btn" id="btn-stage-title" data-dev-only="true" type="button" title="回到游戏开始界面（查看封面海报与标题画面）" disabled>开始界面</button>
+      <button class="icon-btn" id="btn-stage-restart" title="重开当前试玩关卡" disabled>
+        <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round">
+          <path d="M12.5 8a4.5 4.5 0 1 1-1.2-3.1" />
+          <path d="M12.8 2.8v2.5h-2.5" />
+        </svg>
+      </button>
+      <button class="quiet-btn" id="btn-ab-toggle" data-dev-only="true" title="用相同开局对比两个版本的手感与画面" disabled>对比</button>
+      <button class="quiet-btn" id="btn-stage-more" type="button" aria-controls="stage-more-popover" aria-expanded="false">
+        <span>更多 ▾</span>
+        <span class="console-badge err hidden" id="stage-more-err-badge" title="运行错误" aria-hidden="true"></span>
+        <span class="console-badge warn hidden" id="stage-more-warn-badge" title="运行警告" aria-hidden="true"></span>
+      </button>
+    </div>
+    <div class="popover stage-more-popover" id="stage-more-popover" popover="manual" role="group" aria-label="更多舞台工具">
+      <button class="quiet-btn" id="btn-lan-preview" type="button" title="生成局域网二维码，手机扫码直接试玩" disabled>
+        手机扫码
+      </button>
+      <button class="quiet-btn" id="btn-capture-cover" type="button" title="把当前舞台画面保存为项目封面" disabled>
+        抓拍封面
+      </button>
+      <button class="quiet-btn" id="btn-record-clip" type="button" title="录制实机试玩短视频（最长 30 秒）" disabled>
+        录制
+      </button>
+      <div class="stage-more-sep" aria-hidden="true" data-dev-only="true"></div>
+      <button class="quiet-btn console-toggle-btn" id="btn-console-toggle" data-dev-only="true" type="button" title="查看游戏运行日志或把报错一键发给 AI 修复">
+        <span>控制台</span>
+        <span class="console-badge err hidden" id="console-err-badge">0</span>
+        <span class="console-badge warn hidden" id="console-warn-badge">0</span>
+      </button>
+      <button class="quiet-btn" id="btn-diagnostics-toggle" data-dev-only="true" title="查看帧数、分数与场景状态等技术参数">诊断</button>
+    </div>
+  </div>
+
+  <!-- TAB 1: FULL-BLEED LIVE GAME -->
+  <div class="stage-view active" id="view-game">
+    <div class="ab-bar" id="ab-bar">
+      <div class="ab-group">
+        <span>同起点版本对比</span>
+        <div class="ab-seg">
+          <button id="btn-ab-a" class="active" type="button">A · v1</button>
+          <button id="btn-ab-b" type="button">B · v2</button>
+        </div>
+        <span id="ab-seed-label" style="color:var(--pm-text-3);">同随机起点</span>
+      </div>
+      <button class="outline-btn" id="btn-ab-close" style="height:21px;padding:0 8px;font-size:10px;">
+        退出对比
+      </button>
+    </div>
+
+    <div class="draft-preview-bar hidden" id="draft-preview-bar">
+      <span id="draft-preview-status" role="status">草稿预览</span>
+      <button class="outline-btn" id="btn-stop-draft-preview" type="button">退出预览</button>
+    </div>
+    <div class="stage-canvas-shell" id="stage-canvas-shell">
+      <div class="stage-frame-box" id="stage-frame-box" data-stage-preset="desktop-16x9">
+        <iframe
+          id="stage-frame"
+          title="Press Make Preview Stage"
+          sandbox="allow-scripts allow-same-origin"
+        ></iframe>
+        <img class="freeze-overlay" id="freeze-overlay" alt="" />
+        <div class="pick-overlay" id="pick-overlay" title="点击舞台上的对象带入对话或调参"></div>
+        <div class="pick-reticle" id="pick-reticle"></div>
+        <div class="selection-chip" id="selection-chip">
+          <span id="selection-chip-text">已选中：主角帆船</span>
+          <button id="btn-sel-tune" type="button">调手感</button>
+          <button id="btn-sel-asset" type="button">换素材</button>
+          <button id="btn-sel-clear" type="button">×</button>
+        </div>
+        <canvas class="stage-annotator-canvas hidden" id="stage-annotator-canvas" width="0" height="0" aria-label="舞台画圈标注画布"></canvas>
+        <div class="stage-annotator-toolbar hidden" id="stage-annotator-toolbar" role="toolbar" aria-label="舞台标注工具条">
+          <div class="ann-tool-group" id="ann-tool-group">
+            <button class="quiet-btn active" type="button" data-ann-tool="pen">画笔</button>
+            <button class="quiet-btn" type="button" data-ann-tool="rect">方框</button>
+            <button class="quiet-btn" type="button" data-ann-tool="circle">圆圈</button>
+            <button class="quiet-btn" type="button" data-ann-tool="arrow">箭头</button>
+          </div>
+          <div class="ann-color-group" id="ann-color-group">
+            <button class="ann-swatch active" type="button" data-ann-color="#ff4d4f" style="background:#ff4d4f" title="红色"></button>
+            <button class="ann-swatch" type="button" data-ann-color="#facc15" style="background:#facc15" title="黄色"></button>
+            <button class="ann-swatch" type="button" data-ann-color="#38bdf8" style="background:#38bdf8" title="蓝色"></button>
+            <button class="ann-swatch" type="button" data-ann-color="#22c55e" style="background:#22c55e" title="绿色"></button>
+          </div>
+          <div class="ann-action-group">
+            <button class="outline-btn" id="btn-ann-undo" type="button" disabled>撤销</button>
+            <button class="outline-btn" id="btn-ann-clear" type="button">清空</button>
+            <button class="outline-btn" id="btn-ann-attach" type="button">附加到对话</button>
+            <button class="primary-btn" id="btn-ann-send" type="button">发送给 AI</button>
+            <button class="quiet-btn" id="btn-ann-close" type="button">取消</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="godot-stage-banner hidden" id="godot-stage-banner">
+        <div class="godot-stage-card">
+          <div class="godot-stage-head">
+            <strong id="godot-stage-title">正在准备 Godot 4 运行环境</strong>
+            <span class="secret-badge" id="godot-stage-badge">Godot 4</span>
+          </div>
+          <p id="godot-stage-desc" class="agent-muted">
+            Press Make 复用你本机已安装的 Godot 4.3+，并按需下载约 17 MB 的 Web 导出模板。
+          </p>
+          <div class="progress-wrap hidden" id="godot-stage-progress-wrap">
+            <div class="progress-track">
+              <div class="progress-fill" id="godot-stage-progress-fill" style="width:0%"></div>
+            </div>
+            <span class="agent-muted" id="godot-stage-progress-text">正在下载…</span>
+          </div>
+          <div class="welcome-actions">
+            <button class="primary-btn" id="btn-godot-stage-install" type="button">一键下载 Web 模板（约 17 MB）</button>
+            <button class="outline-btn hidden" id="btn-godot-stage-cancel" type="button">取消下载</button>
+            <button class="outline-btn" id="btn-godot-stage-rebuild" type="button">构建并试玩 v1</button>
+            <button class="outline-btn" id="btn-godot-stage-config" type="button">配置 Godot 路径</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="godot-stage-banner hidden" id="blank-stage-banner">
+        <div class="godot-stage-card">
+          <div class="godot-stage-head">
+            <strong id="blank-stage-title">空白画布已准备好，今天想做什么游戏？</strong>
+            <span class="secret-badge" id="blank-stage-badge">Phaser 2D · 空白</span>
+          </div>
+          <p id="blank-stage-desc" class="agent-muted">
+            在左下角直接用大白话描述你的游戏想法（点下方灵感可直接填入），AI 会自动帮你写好并完成电脑与手机双端试玩验收，验收通过后立刻呈现在这里！
+          </p>
+          <div class="blank-idea-chips" id="blank-idea-chips">
+            <button class="blank-idea-chip" type="button" data-blank-idea="帮我做一个躲避陨石、收集能量水晶的太空街机小游戏，支持键盘和触屏，有连击得分和清脆音效">
+              <span>太空街机 · 躲陨石接水晶</span>
+              <span class="blank-idea-go">填入想法 →</span>
+            </button>
+            <button class="blank-idea-chip" type="button" data-blank-idea="帮我做一个俯视角像素割草生存小游戏，角色自动发射魔法弹，升级可三选一强化技能">
+              <span>像素肉鸽 · 自动射击割草</span>
+              <span class="blank-idea-go">填入想法 →</span>
+            </button>
+            <button class="blank-idea-chip" type="button" data-blank-idea="帮我做一个轻松治愈的接水果小游戏，支持手机竖屏单指拖动，接到金苹果触发狂热加倍时间">
+              <span>竖屏休闲 · 单指接水果</span>
+              <span class="blank-idea-go">填入想法 →</span>
+            </button>
+          </div>
+          <div class="welcome-actions">
+            <button class="primary-btn" id="btn-blank-start-ai" type="button">用 AI 从零生成游戏</button>
+            <button class="outline-btn" id="btn-blank-start-plan" data-dev-only="true" type="button">先让 AI 出规划方案</button>
+            <button class="outline-btn" id="btn-blank-open-code" data-dev-only="true" type="button">查看初始代码</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="welcome-overlay" id="welcome-overlay">
+        <div class="welcome-card">
+          <div class="welcome-hero-banner">
+            <img class="welcome-hero-art" src="./media/home-hero-cove.jpg" alt="" />
+            <div class="welcome-hero-copy">
+              <div class="welcome-hero-brand">
+                <svg class="welcome-brand-mark" viewBox="0 0 128 128" fill="none" aria-hidden="true">
+                  <defs>
+                    <linearGradient id="pm-w-sh" x1="14" y1="6" x2="114" y2="122" gradientUnits="userSpaceOnUse">
+                      <stop offset="0%" stop-color="#FFE047" />
+                      <stop offset="55%" stop-color="#FFD026" />
+                      <stop offset="100%" stop-color="#F0AC00" />
+                    </linearGradient>
+                  </defs>
+                  <rect x="4" y="4" width="120" height="120" rx="28" fill="url(#pm-w-sh)" />
+                  <rect x="5.5" y="5.5" width="117" height="117" rx="26.5" stroke="#14151A" stroke-width="3" />
+                  <g transform="rotate(-14 64 64)">
+                    <rect x="16" y="39" width="96" height="45" rx="22.5" fill="#181A20" />
+                    <path d="M38 52.3C38 50.1 40.3 48.8 42.1 50L56.8 59.4C58.4 60.4 58.4 62.6 56.8 63.6L42.1 73C40.3 74.2 38 72.9 38 70.7V52.3Z" fill="#FFD633" />
+                    <rect x="78.5" y="49.5" width="6.5" height="24" rx="2.6" fill="#FF5333" />
+                    <rect x="69.75" y="58.25" width="24" height="6.5" rx="2.6" fill="#FF5333" />
+                  </g>
+                </svg>
+                <span class="welcome-brand-name">Press Make</span>
+              </div>
+              <h2>先玩一分钟，亲手改一处</h2>
+              <p>说出一句话创意立即开做，或先试玩精选模板再一键 Remix 改造成你的专属游戏。</p>
+              <form class="welcome-hero-idea-form" id="welcome-hero-form">
+                <input
+                  id="inp-welcome-hero-idea"
+                  class="welcome-hero-idea-input"
+                  type="text"
+                  placeholder="一句话开始做游戏，例如「极光雪山夜路上的机甲竞速」…"
+                  aria-label="用一句话创意开始制作游戏"
+                />
+                <button class="primary-btn welcome-hero-idea-submit" id="btn-welcome-hero-create" type="submit">一句话生成</button>
+              </form>
+              <div class="welcome-hero-cta">
+                <button class="primary-btn" id="btn-welcome-start" type="button">浏览全部可玩模板</button>
+              </div>
+            </div>
+            <button class="welcome-ai-pill" id="btn-welcome-ai-pill" type="button" title="查看或连接 AI 引擎">
+              <span class="status-dot amber" id="welcome-ai-dot"></span>
+              <span id="welcome-ai-text">🔗 1 步连接 AI 开始创作</span>
+            </button>
+          </div>
+
+          <div class="welcome-quick-section welcome-remix-section">
+            <div class="welcome-remix-header">
+              <div class="welcome-section-label">
+                <span>精选可玩模板 · 先玩再一键改编</span>
+              </div>
+              <div class="welcome-remix-filters" id="welcome-remix-filters" role="group" aria-label="按引擎筛选精选模板"></div>
+            </div>
+            <div class="welcome-quick-grid welcome-remix-grid" id="welcome-quick-templates">
+              <button class="welcome-quick-card" type="button" data-quick-engine="phaser-2d" data-quick-skeleton="sunlit-cove" data-quick-name="Sunlit Cove">
+                <div class="welcome-quick-media">
+                  <img class="welcome-quick-thumb" src="./media/tpl-sunlit-cove.png" alt="阳光海湾实机画面" />
+                </div>
+                <div class="welcome-quick-meta">
+                  <div class="welcome-quick-meta-head">
+                    <strong>阳光海湾</strong>
+                    <span class="welcome-quick-play-cta">试玩 →</span>
+                  </div>
+                  <span class="welcome-quick-tag">航道竞速 · Phaser 2D</span>
+                  <span class="welcome-quick-desc">驾驶小帆船冲浪过环、收集星光，手感丝滑解压</span>
+                </div>
+              </button>
+              <button class="welcome-quick-card" type="button" data-quick-engine="phaser-2d" data-quick-skeleton="neon-survivor" data-quick-name="Neon Survivor">
+                <div class="welcome-quick-media">
+                  <img class="welcome-quick-thumb" src="./media/tpl-neon-survivor.png" alt="霓虹幸存者实机画面" />
+                </div>
+                <div class="welcome-quick-meta">
+                  <div class="welcome-quick-meta-head">
+                    <strong>霓虹幸存者</strong>
+                    <span class="welcome-quick-play-cta">试玩 →</span>
+                  </div>
+                  <span class="welcome-quick-tag">生存竞技 · Phaser 2D</span>
+                  <span class="welcome-quick-desc">自动射击割草弹幕，清屏脉冲与多波次升级</span>
+                </div>
+              </button>
+              <button class="welcome-quick-card" type="button" data-quick-engine="three-3d" data-quick-skeleton="voxel-arena" data-quick-name="Voxel Arena">
+                <div class="welcome-quick-media">
+                  <img class="welcome-quick-thumb" src="./media/tpl-voxel-arena.png" alt="方块竞技场实机画面" />
+                </div>
+                <div class="welcome-quick-meta">
+                  <div class="welcome-quick-meta-head">
+                    <strong>方块竞技场</strong>
+                    <span class="welcome-quick-play-cta">试玩 →</span>
+                  </div>
+                  <span class="welcome-quick-tag">机甲防守 · Three.js 3D</span>
+                  <span class="welcome-quick-desc">立体 3D 机甲双摇杆防御战，支持 3D 道具工坊</span>
+                </div>
+              </button>
+            </div>
+          </div>
+
+          <div class="welcome-actions">
+            <div class="welcome-actions-primary">
+              <button class="outline-btn" id="btn-welcome-new" type="button">+ 新建空白项目</button>
+              <button class="outline-btn" id="btn-welcome-open" type="button">打开文件夹…</button>
+              <button class="outline-btn hidden" id="btn-welcome-resume" type="button">← 返回当前项目</button>
+            </div>
+            <div class="welcome-actions-secondary">
+              <button class="text-link" id="btn-welcome-ai" type="button">连接 AI 引擎</button>
+              <button class="text-link" id="btn-welcome-hub" type="button">全部项目</button>
+            </div>
+          </div>
+
+          <div class="welcome-recents hidden" id="welcome-recents">
+            <div class="welcome-recents-head">
+              <span>最近项目</span>
+              <button class="text-link" id="btn-welcome-see-all" type="button">管理全部项目 →</button>
+            </div>
+            <div class="welcome-recents-list" id="welcome-recents-list"></div>
+          </div>
+        </div>
+      </div>
+      <button class="fullscreen-exit-pill hidden" id="btn-exit-fullscreen" type="button" title="退出全屏试玩 (Esc)">
+        退出全屏 · Esc
+      </button>
+      <button class="fullscreen-exit-pill hidden" id="btn-exit-theatre" type="button" title="退出剧场模式 (Esc)">
+        退出剧场 · Esc
+      </button>
+    </div>
+
+    <!-- M4.3 Collapsible Live Stage Telemetry Diagnostics Drawer -->
+    <div class="stage-diag-drawer hidden" id="stage-diag-drawer">
+      <div class="diag-grid" id="stage-diag-grid">
+        <span class="diag-kv"><span>版本</span><strong id="diag-revision">--</strong></span>
+        <span class="diag-kv"><span>阶段</span><strong id="diag-phase">--</strong></span>
+        <span class="diag-kv"><span>场景</span><strong id="diag-scene">--</strong></span>
+        <span class="diag-kv"><span>Tick</span><strong id="diag-tick">0</strong></span>
+        <span class="diag-kv"><span>Seed</span><strong id="diag-seed">--</strong></span>
+        <span class="diag-kv"><span>得分</span><strong id="diag-score">0</strong></span>
+        <span class="diag-kv"><span>对象</span><strong id="diag-objects">0</strong></span>
+        <span class="diag-kv"><span>帧率 / Tick 速率</span><strong class="diag-perf-val" id="diag-fps">--</strong></span>
+        <span class="diag-kv"><span>帧 / Tick 耗时</span><strong class="diag-perf-val" id="diag-frametime">--</strong></span>
+        <span class="diag-kv"><span>JS 堆</span><strong class="diag-perf-val" id="diag-memory" title="预览页面已使用的 JavaScript 堆内存">--</strong></span>
+        <span class="diag-kv"><span>视口</span><strong id="diag-viewport">--</strong></span>
+        <span class="diag-kv"><span>桥接</span><strong id="diag-bridge">idle</strong></span>
+        <label class="diag-preset-control" for="diag-stage-preset-select">
+          <span>预设</span>
+          <select
+            class="diag-preset-select"
+            id="diag-stage-preset-select"
+            aria-label="切换舞台视口预设"
+            title="切换舞台设备视口预设（A/B 对比期间锁定）"
+          >
+            <option value="desktop-16x9">16:9 桌面</option>
+            <option value="mobile-9x16">9:16 竖屏手机</option>
+            <option value="mobile-landscape">16:9 横屏手机 (667×375)</option>
+            <option value="square-1x1">1:1 方形</option>
+          </select>
+        </label>
+      </div>
+    </div>
+
+    <!-- M5 Collapsible Live Runtime Console / JS Error Drawer -->
+    <div class="stage-console-drawer hidden" id="stage-console-drawer">
+      <div class="console-drawer-head">
+        <div class="console-filter-pills" id="console-filter-pills" role="tablist" aria-label="控制台级别筛选">
+          <button class="filter-pill active" data-console-filter="all" type="button">全部</button>
+          <button class="filter-pill" data-console-filter="error" type="button">错误</button>
+          <button class="filter-pill" data-console-filter="warn" type="button">警告</button>
+          <button class="filter-pill" data-console-filter="log" type="button">日志</button>
+        </div>
+        <div class="console-drawer-actions">
+          <button class="outline-btn console-act-btn" id="btn-console-clear" type="button">清空</button>
+          <button class="outline-btn console-act-btn" id="btn-console-copy" type="button">复制</button>
+          <button class="primary-btn console-act-btn" id="btn-console-send-ai" type="button" disabled>
+            把报错发给 AI 修复
+          </button>
+        </div>
+      </div>
+      <div class="stage-console-list" id="stage-console-list">
+        <div class="console-empty">当前预览无运行期日志或报错。</div>
+      </div>
+    </div>
+
+    <!-- Wave 3 Collapsible Live Scene Hierarchy Inspector Drawer -->
+    <div class="stage-inspector-drawer hidden" id="stage-inspector-drawer">
+      <div class="inspector-drawer-head">
+        <span class="inspector-scene-meta" id="inspector-scene-meta">场景树 · 待连接</span>
+        <div class="inspector-head-controls">
+          <input id="inspector-filter-input" class="text-field inspector-filter-input" type="text" placeholder="按名称/类型筛选对象…" />
+          <button class="outline-btn console-act-btn" id="btn-inspector-refresh" type="button">刷新</button>
+          <button class="primary-btn console-act-btn" id="btn-inspector-ask-ai" type="button" disabled>让 AI 修改此对象</button>
+        </div>
+      </div>
+      <div class="inspector-drawer-body">
+        <div class="inspector-node-list" id="inspector-node-list"></div>
+        <div class="inspector-node-detail" id="inspector-node-detail"></div>
+      </div>
+    </div>
+
+    <!-- Dynamic Stage-Adjacent Live Tuning Strip -->
+    <div class="quick-tune-strip hidden" id="quick-tune-strip">
+      <div class="quick-sliders" id="quick-sliders">
+        <div class="quick-slider-item">
+          <label for="quick-turnRate">舵向灵敏度</label>
+          <input id="quick-turnRate" type="range" min="1.8" max="4.8" step="0.1" value="3.1" disabled />
+          <span class="val" id="quick-turnRate-val">3.1 rad/s</span>
+        </div>
+        <div class="quick-slider-item">
+          <label for="quick-boostMultiplier">冲刺倍率</label>
+          <input id="quick-boostMultiplier" type="range" min="1.25" max="2.2" step="0.05" value="1.65" disabled />
+          <span class="val" id="quick-boostMultiplier-val">1.65x</span>
+        </div>
+      </div>
+      <div class="quick-tune-actions">
+        <button class="outline-btn" id="btn-quick-reset" disabled>还原</button>
+        <button class="primary-btn" id="btn-quick-save" disabled>保存版本</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- TAB 2: TUNING & GUARDRAILS -->
+  <div class="stage-view" id="view-tuning">
+    <div class="clean-panel">
+      <div class="panel-head">
+        <h3>手感与关卡参数</h3>
+        <span>拖动即时生效，满意后保存为新版本</span>
+      </div>
+      <div class="tune-list" id="full-tune-list"></div>
+      <div class="guardrails-section" id="guardrails-section">
+        <div class="guardrails-head">
+          <h4>创作护栏与项目 AI 指令</h4>
+          <button class="filter-pill creator-guidance-link" id="btn-jump-art-bible" type="button">统一画风设定 →</button>
+        </div>
+        <div class="guardrails-list" id="guardrails-list"></div>
+        <div class="guardrails-add-row">
+          <input id="guardrail-new-input" class="text-field" type="text" placeholder="钉一条护栏，例如：保持方向键操作方式不变…" />
+          <button class="outline-btn" id="btn-add-guardrail" type="button">钉选护栏</button>
+        </div>
+        <div class="project-instructions-box" id="project-instructions-box">
+          <div class="guardrails-head">
+            <h4>项目级 AI 指令</h4>
+            <span>仅对当前项目生效，随版本快照持久化保存</span>
+          </div>
+          <textarea
+            id="inp-project-custom-instructions"
+            class="text-field custom-instructions-textarea"
+            rows="3"
+            maxlength="4000"
+            placeholder="例如：保持俯视角像素风格与清脆打击反馈；UI 尽量简洁，不要添加多余弹窗…"
+          ></textarea>
+          <div class="custom-instructions-foot">
+            <span class="agent-muted" id="project-instructions-count">0 / 4000</span>
+            <button class="outline-btn" id="btn-save-project-instructions" type="button">保存项目指令</button>
+          </div>
+        </div>
+      </div>
+      <div class="panel-foot">
+        <span id="tuning-foot-hint" style="font-size:11px;color:var(--pm-text-3);">
+          保存后将自动试玩检查并生成新版本
+        </span>
+        <div style="display:flex;gap:8px;">
+          <button class="outline-btn" id="btn-full-reset" disabled>还原修改</button>
+          <button class="primary-btn" id="btn-full-save" disabled>保存版本</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- TAB 3: ASSETS -->
+  <div class="stage-view" id="view-assets">
+    <div class="clean-panel">
+      <div class="assets-subnav">
+        <div class="assets-cat-pills" id="assets-cat-pills" role="tablist" aria-label="按素材类型筛选">
+          <button class="assets-cat-pill active" data-assets-cat="all" type="button" role="tab" aria-selected="true">全部素材</button>
+          <button class="assets-cat-pill" data-assets-cat="visual" type="button" role="tab" aria-selected="false">
+            <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><rect x="2" y="3" width="12" height="10" rx="1.6" /><circle cx="5.5" cy="6.5" r="1" /><path d="M2.5 11.2l3.1-3.1 2.2 2.2 2.5-2.7 3.2 3.6" /></svg>
+            <span>图片与画风</span>
+          </button>
+          <button class="assets-cat-pill" data-assets-cat="audio" type="button" role="tab" aria-selected="false">
+            <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" aria-hidden="true"><path d="M3 6.2h2.4L9 3.4v9.2L5.4 9.8H3V6.2z" /><path d="M11.4 5.6a3.4 3.4 0 0 1 0 4.8" /></svg>
+            <span>音效与配音</span>
+          </button>
+          <button class="assets-cat-pill" data-assets-cat="model3d" type="button" role="tab" aria-selected="false">
+            <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.2L13.2 5v6L8 13.8 2.8 11V5L8 2.2z" /><path d="M8 8v5.8M8 8L2.8 5M8 8l5.2-3" /></svg>
+            <span>3D 低模</span>
+          </button>
+        </div>
+        <button class="secret-badge media-cap-badge" id="assets-img-cap-badge" type="button" title="查看或配置 AI 生图服务商">
+          检测中…
+        </button>
+      </div>
+
+      <div id="assets-visual-section">
+        <div class="panel-head">
+          <div class="panel-head-title-row">
+            <h3>游戏图片与贴图（点击缩略图可放大或预览动画）</h3>
+          </div>
+          <span>支持直接替换本地图片、AI 生图，或一键去背景 / 像素画修复 / 切帧</span>
+        </div>
+        <div class="tts-unconfigured-banner hidden" id="assets-img-unconfigured-banner">
+          <span class="agent-muted">连接支持图片生成的 AI 服务商后，可直接在这里一键重绘角色和背景</span>
+          <button class="primary-btn" id="btn-assets-open-image-providers" type="button">去连接 AI 生图</button>
+        </div>
+
+        <div class="slot-grid" id="asset-slot-grid"></div>
+      </div>
+
+      <!-- M10: Project Art Style Bible (Injected into Coding Agent & Image Generation) -->
+      <section class="art-bible-card" id="assets-art-bible-section" style="margin-top:14px;">
+        <div class="art-bible-head">
+          <div class="panel-head-title-row">
+            <h4>统一画风设定</h4>
+            <span class="secret-badge" id="art-bible-status-badge">未设定</span>
+          </div>
+          <span class="agent-muted">保存后会自动注入 AI 对话与生图提示词，提升多轮视觉一致性</span>
+          <button class="filter-pill creator-guidance-link" id="btn-jump-creator-rules" type="button">创作护栏与项目 AI 指令 →</button>
+        </div>
+        <div class="art-preset-chips" id="art-bible-preset-chips" role="group" aria-label="画风预设"></div>
+        <label class="field-label">
+          <span>画风描述</span>
+          <textarea
+            id="art-bible-style-input"
+            class="text-field"
+            rows="2"
+            maxlength="800"
+            placeholder="例如：16-bit 像素复古，清晰深色描边，温暖夕阳色板，角色轮廓高对比易识别…"
+          ></textarea>
+        </label>
+        <div class="art-bible-grid">
+          <label class="field-label">
+            <span>主色板（十六进制颜色，逗号或空格分隔，最多 8 色）</span>
+            <div class="art-palette-input-row">
+              <input
+                id="art-bible-palette-input"
+                class="text-field"
+                type="text"
+                placeholder="#1A1C2C, #38B764, #FFCD75, #EF7D57"
+              />
+              <div class="art-palette-swatches" id="art-bible-palette-swatches"></div>
+            </div>
+          </label>
+          <label class="field-label">
+            <span>光照与材质</span>
+            <input
+              id="art-bible-lighting-input"
+              class="text-field"
+              type="text"
+              maxlength="240"
+              placeholder="例如：柔和暖光 + 清晰轮廓背光"
+            />
+          </label>
+          <label class="field-label">
+            <span>镜头与构图</span>
+            <input
+              id="art-bible-camera-input"
+              class="text-field"
+              type="text"
+              maxlength="240"
+              placeholder="例如：俯视角 2D 像素 / 等距 3D 低多边形"
+            />
+          </label>
+          <label class="field-label">
+            <span>避免出现的元素（逗号分隔）</span>
+            <input
+              id="art-bible-avoid-input"
+              class="text-field"
+              type="text"
+              placeholder="例如：写实照片, 模糊渐变, 水印, 画面内嵌文字"
+            />
+          </label>
+        </div>
+        <div class="art-bible-actions">
+          <span class="agent-muted" id="art-bible-foot-hint">保存后将随版本快照持久化，并对所有生图与对话引擎自动生效</span>
+          <div class="tts-btn-group">
+            <button class="outline-btn" id="btn-art-bible-clear" type="button">清除画风</button>
+            <button class="primary-btn" id="btn-art-bible-save" type="button">保存画风设定</button>
+          </div>
+        </div>
+      </section>
+
+      <div class="workspace-media-section" id="workspace-media-section">
+        <div class="panel-head" style="margin-top:14px;">
+          <h4>项目里的音效、音乐与 3D 模型</h4>
+          <button class="outline-btn" id="btn-refresh-media-assets" type="button" style="height:24px;font-size:11px;">刷新扫描</button>
+        </div>
+        <div class="workspace-media-list" id="workspace-media-list">
+          <span class="agent-muted">打开项目后将自动扫描音频与 3D 模型资产。</span>
+        </div>
+      </div>
+
+      <!-- Vendor-Agnostic AI Voiceover Studio -->
+      <div class="tts-studio-section" id="assets-tts-section">
+        <div class="panel-head" style="margin-top:14px;">
+          <div class="panel-head-title-row">
+            <h4>AI 配音</h4>
+            <button class="secret-badge media-cap-badge" id="tts-cap-badge" type="button" title="查看或配置 AI 配音服务商">
+              检测中…
+            </button>
+          </div>
+          <span>合成游戏旁白与角色台词（WAV / MP3），支持试听或一键导入项目</span>
+        </div>
+
+        <div class="tts-unconfigured-banner hidden" id="tts-unconfigured-banner">
+          <span class="agent-muted">先连接一个支持配音的服务商</span>
+          <button class="primary-btn" id="btn-tts-open-speech-settings" type="button">去设置连接服务商</button>
+        </div>
+
+        <div class="tts-controls-card" id="tts-controls-box">
+          <textarea
+            id="tts-script-input"
+            class="text-field tts-script-input"
+            rows="2"
+            placeholder="输入旁白、角色台词或系统提示语（例如：欢迎来到阳光海湾，准备扬帆起航！）…"
+          ></textarea>
+          <div class="tts-grid">
+            <label class="field-label">
+              <span>配音模型</span>
+              <select id="tts-model-select" class="text-field"></select>
+            </label>
+            <label class="field-label">
+              <span>音色</span>
+              <div class="tts-voice-field">
+                <select id="tts-voice-select" class="text-field"></select>
+                <input
+                  id="tts-voice-custom-input"
+                  class="text-field hidden"
+                  type="text"
+                  placeholder="输入自定义音色名（如 af_heart、coral）"
+                />
+              </div>
+            </label>
+            <label class="field-label">
+              <span>语气 / 表演指导（可选）</span>
+              <input id="tts-style-input" class="text-field" type="text" placeholder="如：热情轻快、沉稳旁白、低沉神秘…" />
+            </label>
+            <label class="field-label">
+              <span>项目内保存路径（.wav / .mp3）</span>
+              <input id="tts-output-path-input" class="text-field" type="text" value="assets/audio/voice_01.wav" placeholder="assets/audio/voice_01.wav" />
+            </label>
+          </div>
+          <div class="tts-actions-row">
+            <span class="agent-muted" id="tts-status-hint">支持任意已连接配音服务商，生成后可试听或直接导入项目</span>
+            <div class="tts-btn-group">
+              <button class="outline-btn" id="btn-tts-preview" type="button">生成试听</button>
+              <button class="primary-btn" id="btn-tts-adopt" type="button">导入项目</button>
+            </div>
+          </div>
+          <div class="tts-preview-box hidden" id="tts-preview-box">
+            <div class="tts-preview-meta" id="tts-preview-meta"></div>
+            <audio id="tts-preview-audio" controls></audio>
+          </div>
+        </div>
+      </div>
+
+      <!-- M7: 0-Cost Procedural SFX & BGM Synthesizer Studio -->
+      <div class="sfx-studio-section" id="assets-sfx-section">
+        <div class="panel-head">
+          <div class="panel-head-title-row">
+            <h4>零成本程序化音效 / BGM 合成台</h4>
+            <span class="secret-badge saved">免 API Key · 离线可用</span>
+          </div>
+          <span>纯本地波形实时合成 10 类游戏音效与复古/氛围 BGM，支持零写入即时试听或一键保存接入</span>
+        </div>
+        <div class="tts-controls-card" id="sfx-controls-box">
+          <div class="sfx-preset-chips" id="sfx-preset-chips" role="group" aria-label="程序化音效预设"></div>
+          <div class="tts-grid">
+            <label class="field-label">
+              <span>基频 (Hz)</span>
+              <input id="sfx-freq-input" class="text-field" type="number" min="60" max="4000" step="10" value="440" />
+            </label>
+            <label class="field-label">
+              <span>时长 (秒)</span>
+              <input id="sfx-duration-input" class="text-field" type="number" min="0.05" max="8" step="0.05" value="0.22" />
+            </label>
+            <label class="field-label">
+              <span>音量 (0.05 - 1.0)</span>
+              <input id="sfx-volume-input" class="text-field" type="number" min="0.05" max="1" step="0.05" value="0.65" />
+            </label>
+            <label class="field-label">
+              <span>随机种子 (Seed)</span>
+              <div class="secret-row">
+                <input id="sfx-seed-input" class="text-field" type="number" min="0" max="1000000" step="1" value="42" />
+                <button class="outline-btn" id="btn-sfx-random-seed" type="button" title="随机种子变化">随机</button>
+              </div>
+            </label>
+          </div>
+          <label class="field-label">
+            <span>项目内保存路径（.wav）</span>
+            <input id="sfx-output-path-input" class="text-field" type="text" value="assets/audio/sfx_jump.wav" placeholder="assets/audio/sfx_jump.wav" />
+          </label>
+          <div class="tts-actions-row">
+            <span class="agent-muted" id="sfx-status-hint">点击「即时试听」不会写入磁盘；满意后点击「保存并接入项目」自动验证入库</span>
+            <div class="tts-btn-group">
+              <button class="outline-btn" id="btn-sfx-preview" type="button">即时试听</button>
+              <button class="primary-btn" id="btn-sfx-adopt" type="button">保存并接入项目</button>
+            </div>
+          </div>
+          <div class="tts-preview-box hidden" id="sfx-preview-box">
+            <div class="tts-preview-meta" id="sfx-preview-meta"></div>
+            <audio id="sfx-preview-audio" controls></audio>
+          </div>
+        </div>
+      </div>
+
+      <!-- Wave 2: AI SFX & BGM Studio (ElevenLabs / Procedural) -->
+      <div class="tts-studio-section" id="assets-ai-audio-section">
+        <div class="panel-head">
+          <div class="panel-head-title-row">
+            <h4>AI 音效与背景音乐工坊（ElevenLabs）</h4>
+            <button class="cap-status-badge" id="ai-audio-cap-badge" type="button">按能力配置</button>
+          </div>
+          <span>通过 ElevenLabs SFX v3 / Music API 或程序化兜底生成游戏音效与 BGM，带体积预算体检</span>
+        </div>
+        <div class="tts-controls-card" id="ai-audio-controls-box">
+          <div class="tts-grid">
+            <label class="field-label">
+              <span>生成类型</span>
+              <select id="ai-audio-kind-select" class="text-field">
+                <option value="sfx">游戏音效（SFX）</option>
+                <option value="music">背景音乐（BGM）</option>
+              </select>
+            </label>
+            <label class="field-label">
+              <span>时长（秒）</span>
+              <input id="ai-audio-duration-input" class="text-field" type="number" min="0.5" max="30" step="0.5" value="2.5" />
+            </label>
+            <label class="checkbox-inline"><input id="ai-audio-loop-check" type="checkbox" /> 可循环 / 纯器乐</label>
+          </div>
+          <label class="field-label">
+            <span>提示词</span>
+            <input id="ai-audio-prompt-input" class="text-field" type="text" placeholder="例如：清脆的金币收集音效，带微弱金属共鸣" />
+          </label>
+          <div class="tts-actions-row">
+            <span class="agent-muted" id="ai-audio-status-hint">配置 ElevenLabs API Key 后自动启用 AI 音效与 BGM</span>
+            <div class="tts-btn-group">
+              <button class="primary-btn" id="btn-ai-audio-generate" type="button">生成新音频</button>
+            </div>
+          </div>
+          <div class="secret-row">
+            <label for="ai-audio-operation-id">任务 ID</label>
+            <input id="ai-audio-operation-id" class="text-field" type="text" maxlength="128" spellcheck="false" />
+            <button class="outline-btn" id="btn-ai-audio-resume" type="button">读取任务结果</button>
+          </div>
+          <div class="tts-preview-box hidden" id="ai-audio-preview-box">
+            <div class="tts-preview-meta" id="ai-audio-preview-meta"></div>
+            <audio id="ai-audio-preview-audio" controls></audio>
+          </div>
+        </div>
+      </div>
+
+      <!-- M11: 0-Cost Procedural Low-Poly 3D (.glb) Prop Workshop -->
+      <div class="prop3d-studio-section" id="assets-3d-section">
+        <div class="panel-head">
+          <div class="panel-head-title-row">
+            <h4>零成本程序化 3D 低模道具工坊（.glb）</h4>
+            <span class="secret-badge saved">glTF 2.0 · 免外部服务</span>
+          </div>
+          <span>纯本地实时生成 6 类自包含 PBR 低模 3D 道具，支持交互式 360° 旋转台预览或一键保存入库</span>
+        </div>
+        <div class="tts-controls-card" id="prop3d-controls-box">
+          <div class="sfx-preset-chips" id="prop3d-preset-chips" role="group" aria-label="3D 低模道具预设"></div>
+          <div class="tts-grid">
+            <label class="field-label">
+              <span>主色（Hex）</span>
+              <div class="prop3d-color-row">
+                <input id="prop3d-primary-picker" class="prop3d-color-picker" type="color" value="#B47B46" aria-label="选择主色" />
+                <input id="prop3d-primary-input" class="text-field" type="text" value="#B47B46" maxlength="7" />
+              </div>
+            </label>
+            <label class="field-label">
+              <span>点缀 / 发光色</span>
+              <div class="prop3d-color-row">
+                <input id="prop3d-accent-picker" class="prop3d-color-picker" type="color" value="#475569" aria-label="选择点缀色" />
+                <input id="prop3d-accent-input" class="text-field" type="text" value="#475569" maxlength="7" />
+              </div>
+            </label>
+            <label class="field-label">
+              <span>缩放倍率 (0.2 - 10)</span>
+              <input id="prop3d-scale-input" class="text-field" type="number" min="0.2" max="10" step="0.1" value="1" />
+            </label>
+            <label class="field-label">
+              <span>随机种子 (Seed)</span>
+              <div class="secret-row">
+                <input id="prop3d-seed-input" class="text-field" type="number" min="0" max="1000000" step="1" value="42" />
+                <button class="outline-btn" id="btn-prop3d-random-seed" type="button" title="随机造型变化">随机</button>
+              </div>
+            </label>
+          </div>
+          <label class="field-label">
+            <span>项目内保存路径（.glb）</span>
+            <input id="prop3d-output-path-input" class="text-field" type="text" value="assets/models/prop_crate.glb" placeholder="assets/models/prop_crate.glb" />
+          </label>
+          <div class="tts-actions-row">
+            <span class="agent-muted" id="prop3d-status-hint">点击「即时 3D 预览」直接打开 360° 旋转台；满意后一键保存并验证入库</span>
+            <div class="tts-btn-group">
+              <button class="outline-btn" id="btn-prop3d-preview" type="button">即时 3D 预览</button>
+              <button class="primary-btn" id="btn-prop3d-adopt" type="button">保存并接入项目</button>
+            </div>
+          </div>
+          <div class="tts-preview-box hidden" id="prop3d-preview-box">
+            <div class="prop3d-preview-row">
+              <div class="tts-preview-meta" id="prop3d-preview-meta"></div>
+              <button class="outline-btn" id="btn-prop3d-open-lightbox" type="button" style="height:24px;font-size:10.5px;">🧊 3D 旋转预览</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Wave 2: AI 3D Generation (Voxa 3D MCP / Tripo / Meshy) & Blender .blend -> .glb -->
+      <div class="prop3d-studio-section" id="assets-ai-3d-section">
+        <div class="panel-head">
+          <div class="panel-head-title-row">
+            <h4>AI 3D 建模（Voxa 3D MCP / Tripo / Meshy）与 Blender 转换</h4>
+            <button class="cap-status-badge" id="ai-3d-cap-badge" type="button">配置 3D 服务</button>
+          </div>
+          <span>文本生成 PBR glTF (.glb) 资产（内置防重复扣费任务日志），或调用本机 Blender 4.0+ 转换 .blend 文件</span>
+        </div>
+        <div class="tts-controls-card">
+          <div class="tts-grid">
+            <label class="field-label">
+              <span>3D 服务与模式</span>
+              <select id="ai-3d-model-select" class="text-field">
+                <option value="">默认（未配置 3D 服务）</option>
+              </select>
+            </label>
+            <label class="field-label">
+              <span>游戏用途</span>
+              <select id="ai-3d-profile-select" class="text-field">
+                <option value="static">静态外观（场景、道具、车壳）</option>
+                <option value="animated-humanoid">需骨骼动画的角色</option>
+                <option value="articulated-vehicle">需独立车轮的车辆</option>
+              </select>
+            </label>
+            <label class="field-label">
+              <span>面数预算预设</span>
+              <select id="ai-3d-poly-select" class="text-field">
+                <option value="5000">道具低模（~5,000 面）</option>
+                <option value="10000" selected>均衡主角（~10,000 面）</option>
+                <option value="18000">精细模型（~18,000 面）</option>
+              </select>
+            </label>
+          </div>
+          <label class="checkbox-inline"><input id="ai-3d-pbr-check" type="checkbox" checked /> 启用 PBR 材质贴图</label>
+          <label class="field-label">
+            <span>3D 资产描述</span>
+            <input id="ai-3d-prompt-input" class="text-field" type="text" aria-describedby="ai-3d-prompt-limit" placeholder="例如：卡通低多边形灯塔，红白条纹，温暖发光灯罩" />
+            <span class="agent-muted" id="ai-3d-prompt-limit" hidden></span>
+          </label>
+          <div class="tts-actions-row">
+            <span class="agent-muted" id="ai-3d-status-hint">支持 Voxa 3D MCP、Tripo V3 与 Meshy；生成后可直接在 WebGL PBR 预览台检查</span>
+            <div class="tts-btn-group">
+              <button class="outline-btn" id="btn-blender-probe" type="button">检测 Blender</button>
+              <button class="primary-btn" id="btn-ai-3d-generate" type="button">生成新 3D (.glb)</button>
+            </div>
+          </div>
+          <div class="secret-row">
+            <label for="ai-3d-operation-id">任务 ID</label>
+            <input id="ai-3d-operation-id" class="text-field" type="text" maxlength="128" spellcheck="false" />
+            <button class="outline-btn" id="btn-ai-3d-resume" type="button">读取任务结果</button>
+          </div>
+          <div class="tts-grid" style="margin-top:8px;">
+            <label class="field-label">
+              <span>工作区 .blend 输入路径</span>
+              <input id="blender-input-path" class="text-field" type="text" placeholder="assets/models/hero.blend" />
+            </label>
+            <label class="field-label">
+              <span>输出 .glb 路径</span>
+              <div class="secret-row">
+                <input id="blender-output-path" class="text-field" type="text" placeholder="assets/models/hero.glb" />
+                <button class="outline-btn" id="btn-blender-convert" type="button">转换 .glb</button>
+              </div>
+            </label>
+          </div>
+          <span class="agent-muted" id="blender-status-hint" role="status"></span>
+        </div>
+      </div>
+
+      <!-- Wave 2: Persistent Cross-Project Asset Library -->
+      <div class="tts-studio-section" id="assets-library-section">
+        <div class="panel-head">
+          <div class="panel-head-title-row">
+            <h4>跨项目本地资产库</h4>
+            <span class="secret-badge saved">SHA-256 去重 · 自动写 CREDITS.md</span>
+          </div>
+          <span>跨项目沉淀与复用 2D 贴图、音频与 3D 模型，导入时自动追踪署名与许可协议</span>
+        </div>
+        <div class="tts-controls-card">
+          <div class="tts-grid">
+            <label class="field-label">
+              <span>搜索资产库</span>
+              <input id="library-search-input" class="text-field" type="text" placeholder="按名称、路径或标签搜索…" />
+            </label>
+            <label class="field-label">
+              <span>类型筛选</span>
+              <select id="library-kind-select" class="text-field">
+                <option value="all">全部类型</option>
+                <option value="image">图片 / 贴图</option>
+                <option value="audio">音效 / 配音</option>
+                <option value="model3d">3D 模型 (.glb)</option>
+              </select>
+            </label>
+          </div>
+          <div class="tts-actions-row">
+            <span class="agent-muted" id="library-status-hint">点击「刷新检索」查看可用资产，或将本地素材加入全局资产库</span>
+            <div class="tts-btn-group">
+              <button class="outline-btn" id="btn-library-import-local" type="button">导入到资产库</button>
+              <button class="primary-btn" id="btn-library-refresh" type="button">刷新检索</button>
+            </div>
+          </div>
+          <div class="workspace-media-list" id="library-results-list"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- TAB 4: M4.1 BUILT-IN CODE EXPLORER & VERIFIED MANUAL EDIT -->
+  <div class="stage-view" id="view-code">
+    <div class="code-studio">
+      <aside class="code-tree-pane">
+        <div class="code-pane-head">
+          <strong>项目源码</strong>
+          <button class="outline-btn" id="btn-code-refresh" type="button" style="height:22px;font-size:10px;">刷新</button>
+        </div>
+        <div class="code-tree" id="code-file-tree"></div>
+      </aside>
+      <div class="code-editor-pane">
+        <div class="code-editor-head">
+          <div class="code-editor-title">
+            <strong id="code-active-path">请选择左侧源码文件</strong>
+            <span class="plan-rev-badge hidden" id="code-dirty-badge" role="status">未保存</span>
+          </div>
+          <div class="code-editor-actions">
+            <button class="outline-btn" id="btn-code-find" type="button" disabled title="在当前文件中查找与替换 (Cmd/Ctrl+F)">查找</button>
+            <button class="outline-btn" id="btn-export-source-zip" type="button" disabled title="导出不含 .pressmake 缓存的纯净引擎源码 ZIP">导出源码 ZIP</button>
+            <button class="outline-btn" id="btn-code-revert" type="button" disabled>还原</button>
+            <button class="outline-btn" id="btn-code-preview" type="button" disabled>预览草稿</button>
+            <button class="primary-btn" id="btn-code-save" type="button" disabled>验证并保存版本</button>
+          </div>
+        </div>
+        <div id="code-editor-host" class="code-editor-host"></div>
+        <div class="code-editor-statusbar" id="code-editor-statusbar">
+          <span id="code-lang-badge">未选择文件</span>
+          <span id="code-cursor-pos">Ln 1, Col 1</span>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- TAB 5: CODE-LEVEL REVISION DIFF -->
+  <div class="stage-view" id="view-diff">
+    <div class="clean-panel">
+      <div class="panel-head">
+        <h3 id="diff-heading">改动明细</h3>
+        <span id="diff-meta">对比任意两个已验证版本的代码、参数和素材变化</span>
+      </div>
+      <div class="diff-controls-bar hidden" id="diff-controls-bar">
+        <label class="diff-select-label">
+          <span>基准版本</span>
+          <select id="diff-from-select" class="text-field diff-rev-select"></select>
+        </label>
+        <span class="diff-arrow" aria-hidden="true">→</span>
+        <label class="diff-select-label">
+          <span>目标版本</span>
+          <select id="diff-to-select" class="text-field diff-rev-select"></select>
+        </label>
+        <span class="diff-stats-pill" id="diff-stats-pill"></span>
+      </div>
+      <div class="diff-filmstrip-section hidden" id="diff-filmstrip-section">
+        <div class="diff-filmstrip-head">
+          <strong>双端实机验收画面对照</strong>
+          <span class="agent-muted" id="diff-filmstrip-meta">点击任意验收关键帧可放大检视</span>
+        </div>
+        <div class="diff-filmstrip-grid" id="diff-filmstrip-grid"></div>
+      </div>
+      <div id="diff-body" class="diff-card">创建或打开项目后即可查看每个版本的代码与参数改动明细。</div>
+    </div>
+  </div>
+</main>

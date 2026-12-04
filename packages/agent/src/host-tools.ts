@@ -71,6 +71,16 @@ import {
   type AudioPresetId,
 } from "./media-tools.js";
 import type { GodotControlledToolsCallbacks } from "./tools.js";
+import {
+  UNIFIED_READ_ONLY_TOOLS,
+  UNIFIED_TOOL_NAMES,
+  UNIFIED_WRITE_ONLY_TOOLS,
+  buildUnifiedHostTools,
+  isUnifiedToolName,
+  resolveToolSurface,
+  resolveUnifiedToolDispatch,
+  type HostToolSurface,
+} from "./unified-tools.js";
 
 export interface CandidatePlaytestToolOutput {
   reviewContext?: {
@@ -296,6 +306,7 @@ export interface UnifiedHostToolContext {
   ops: RestrictedWorkspaceOps;
   mode: "execute" | "plan" | "text";
   engineId?: string;
+  toolSurface?: HostToolSurface;
   baseSourceRev?: string;
   baseRevision?: number;
   baselineArtDirection?: ArtDirection | null;
@@ -331,6 +342,7 @@ export const READ_ONLY_TOOLS: ReadonlySet<string> = new Set([
   "godot_status",
   "pressmake_ask_questionnaire",
   "pressmake_submit_plan",
+  ...UNIFIED_READ_ONLY_TOOLS,
 ]);
 
 function asRecord(val: unknown): Record<string, unknown> | undefined {
@@ -652,11 +664,23 @@ async function finishMediaTool(
  * Returns the exact Codex `dynamicTools` specification list for the current project & execution mode.
  * In `plan` mode, ONLY strictly read-only inspection + questionnaire + plan submission tools are exposed!
  */
-type ToolAvailability = { mode: UnifiedHostToolContext["mode"]; callbacks?: Partial<Record<keyof UnifiedHostToolCallbacks, unknown>> & { godot?: { exportWeb?: unknown } } | undefined };
+type ToolAvailability = {
+  mode: UnifiedHostToolContext["mode"];
+  engineId?: string | undefined;
+  toolSurface?: HostToolSurface | undefined;
+  callbacks?:
+    | (Partial<Record<keyof UnifiedHostToolCallbacks, unknown>> & {
+        godot?: { probeStatus?: unknown; runHeadless?: unknown; exportWeb?: unknown } | undefined;
+      })
+    | undefined;
+};
 
 export function buildCodexDynamicToolSpecs<T extends ToolAvailability>(ctx: T): CodexDynamicToolSpec[] {
   if (ctx.mode === "text") {
     return [];
+  }
+  if (resolveToolSurface(ctx.toolSurface, { defaultSurface: "legacy" }) === "unified") {
+    return buildUnifiedHostTools(ctx);
   }
   const tools: CodexDynamicToolSpec[] = [
     {
@@ -1412,8 +1436,9 @@ export function buildCodexDynamicToolSpecs<T extends ToolAvailability>(ctx: T): 
 export function listRegisteredHostToolNames(): string[] {
   const callbacks = { playtestCandidate: true, playSession: true, simulateGame: true, generateImage: true, generateTts: true,
     generateSfx: true, generateMusic: true, generateModel3d: true, resumeMediaOperation: true, godot: { exportWeb: true } };
-  return [...new Set((["plan", "execute"] as const).flatMap(mode =>
-    buildCodexDynamicToolSpecs({ mode, callbacks }).map(spec => spec.name)))];
+  const legacyNames = (["plan", "execute"] as const).flatMap(mode =>
+    buildCodexDynamicToolSpecs({ mode, toolSurface: "legacy", callbacks }).map(spec => spec.name));
+  return [...new Set([...legacyNames, ...UNIFIED_TOOL_NAMES])];
 }
 
 /**
@@ -1422,16 +1447,49 @@ export function listRegisteredHostToolNames(): string[] {
  */
 export async function executeUnifiedHostTool(
   ctx: UnifiedHostToolContext,
-  toolName: string,
-  rawArgs: Record<string, unknown>,
+  requestedToolName: string,
+  requestedArgs: Record<string, unknown>,
 ): Promise<UnifiedHostToolResult> {
   if (ctx.mode === "text") {
     return {
       ok: false,
-      text: `Error: Tool "${toolName}" is disabled in pure-text mode.`,
+      text: `Error: Tool "${requestedToolName}" is disabled in pure-text mode.`,
     };
   }
-  if (ctx.mode === "plan" && !READ_ONLY_TOOLS.has(toolName)) {
+
+  if (ctx.mode === "plan" && UNIFIED_WRITE_ONLY_TOOLS.has(requestedToolName)) {
+    return {
+      ok: false,
+      text: `Error: Tool "${requestedToolName}" is blocked in Plan Mode (read-only). Submit a plan via pressmake_plan (submit_plan) or pressmake_submit_plan for creator approval first.`,
+    };
+  }
+
+  let toolName = requestedToolName;
+  let rawArgs = requestedArgs;
+
+  if (isUnifiedToolName(requestedToolName)) {
+    if (requestedToolName === "pressmake_godot" && ctx.engineId !== undefined && ctx.engineId !== "godot-4") {
+      return {
+        ok: false,
+        text: `Error: Tool "pressmake_godot" is only available on godot-4 projects (current engine: ${ctx.engineId}).`,
+      };
+    }
+    try {
+      const dispatched = resolveUnifiedToolDispatch(requestedToolName, requestedArgs);
+      if (dispatched) {
+        if (ctx.mode === "plan" && !dispatched.readOnly) {
+          return {
+            ok: false,
+            text: `Error: Tool "${requestedToolName}" (action "${dispatched.action ?? "default"}") is blocked in Plan Mode (read-only). Submit a plan via pressmake_plan (submit_plan) or pressmake_submit_plan for creator approval first.`,
+          };
+        }
+        toolName = dispatched.legacyToolName;
+        rawArgs = dispatched.legacyArgs;
+      }
+    } catch (err) {
+      return { ok: false, text: `Error: ${err instanceof Error ? err.message : String(err)}` };
+    }
+  } else if (ctx.mode === "plan" && !READ_ONLY_TOOLS.has(toolName)) {
     return {
       ok: false,
       text: `Error: Tool "${toolName}" is blocked in Plan Mode (read-only). Submit a plan via pressmake_submit_plan for creator approval first.`,
@@ -2272,20 +2330,28 @@ export async function executeUnifiedHostTool(
  * multimodal playtest, media/audio, library, Godot, and Plan Mode capabilities as Codex CLI!
  */
 export function createUnifiedPiHostTools(ctx: UnifiedHostToolContext): ToolDefinition<any, any, any>[] {
+  const surface = resolveToolSurface(ctx.toolSurface, { defaultSurface: "legacy" });
   const specs = buildCodexDynamicToolSpecs(ctx);
-  // Skip `pressmake_get_stage_context` and `pressmake_update_tuning_config` since Stage 1 Pi tools already expose `get_stage_context` / `update_tuning_config`
-  const piSpecs = specs.filter(
-    (s) => s.name !== "pressmake_get_stage_context" && s.name !== "pressmake_update_tuning_config",
-  );
+  // In legacy surface, skip `pressmake_get_stage_context` and `pressmake_update_tuning_config` since Stage 1 Pi tools already expose `get_stage_context` / `update_tuning_config`.
+  // In unified surface, keep the full high-cohesion intent catalog so Pi receives identical tool schemas.
+  const piSpecs = surface === "unified"
+    ? specs
+    : specs.filter(
+        (s) => s.name !== "pressmake_get_stage_context" && s.name !== "pressmake_update_tuning_config",
+      );
   return piSpecs.map((spec) =>
     defineTool({
       name: spec.name,
       label: spec.name,
       description: spec.description,
       promptSnippet: spec.description,
-      parameters: spec.name === "pressmake_generate_image" || spec.name === "pressmake_submit_plan" || spec.name === "pressmake_play_session"
-        ? Type.Unsafe(spec.inputSchema)
-        : Type.Record(Type.String(), Type.Any()),
+      parameters:
+        surface === "unified" ||
+        spec.name === "pressmake_generate_image" ||
+        spec.name === "pressmake_submit_plan" ||
+        spec.name === "pressmake_play_session"
+          ? Type.Unsafe(spec.inputSchema)
+          : Type.Record(Type.String(), Type.Any()),
       async execute(_id, params) {
         const res = await executeUnifiedHostTool(ctx, spec.name, asRecord(params) ?? {});
         const content: Array<

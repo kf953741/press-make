@@ -1600,3 +1600,134 @@ it("fences paid media IPC, stages asset writes on the worker, and restricts work
     await rm(root, { recursive: true, force: true });
   }
 });
+
+it("wires Wave B IPC channels (verificationTrack, runFullShipVerification, getShareSummary, engine plugins persistence, onboarding capabilities)", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "pressmake-waveb-ipc-"));
+  const userDataDir = path.join(root, "userdata");
+  await mkdir(userDataDir, { recursive: true });
+  getAppPathMock.mockImplementation((name: string) => (name === "userData" ? userDataDir : root));
+  const frame = { url: WORKBENCH_ORIGIN + "/index.html" };
+  const sender = Object.assign(new EventEmitter(), {
+    mainFrame: frame,
+    isDestroyed: () => false,
+    beginFrameSubscription: vi.fn(),
+    endFrameSubscription: vi.fn(),
+  });
+  const invoke = (channel: string, args?: unknown) =>
+    handlers.get(channel)!({ sender, senderFrame: frame }, args);
+
+  const projectSessionId = "22222222-2222-4222-8222-222222222222";
+  const projectId = "proj-waveb";
+  const enabledPlugins = new Set<string>();
+  const call = vi.fn(async (method: string, req?: Record<string, unknown>) => {
+    if (method === "openProject") {
+      return {
+        project: { projectId, name: "WaveB", engineId: "three-3d", skeletonId: "blank", createdAt: "2026-01-01" },
+        projectSessionId,
+        workspaceDir: root,
+        pointers: { previewRev: 2, casVersion: 4 },
+      };
+    }
+    if (method === "submitAgentTurn") return { committed: true, verificationTrack: req?.verificationTrack };
+    if (method === "runFullShipVerification") {
+      return {
+        ok: true,
+        promotable: true,
+        revision: 2,
+        verificationLevel: "gameplay_verified",
+        verificationTrack: "full_gate",
+        needsFullShipCheck: false,
+        durationMs: 120,
+        reasons: [],
+      };
+    }
+    if (method === "getShareSummary") {
+      return {
+        revision: 2,
+        readiness: { readyForInstantShare: true, recommendsFullShipCheck: true, reasonZh: "fast", status: "boot_smoke_only" },
+        options: { configuredProviders: req?.configuredDeployProviders ?? [], oneClickCloudReady: true, primary: [] },
+      };
+    }
+    if (method === "getEnginePlugins") {
+      return {
+        plugins: [{ id: "godot-4", engineId: "godot-4", name: "Godot 4 Engine", nameZh: "Godot 4 原生引擎插件", descriptionZh: "opt", enabled: enabledPlugins.has("godot-4"), defaultEnabled: false, requiresLocalBinary: true }],
+        enabledPlugins: [...enabledPlugins],
+      };
+    }
+    if (method === "setEnginePluginEnabled") {
+      if (req?.enabled) enabledPlugins.add(String(req.pluginId));
+      else enabledPlugins.delete(String(req?.pluginId));
+      return {
+        plugins: [{ id: "godot-4", engineId: "godot-4", name: "Godot 4 Engine", nameZh: "Godot 4 原生引擎插件", descriptionZh: "opt", enabled: enabledPlugins.has("godot-4"), defaultEnabled: false, requiresLocalBinary: true }],
+        enabledPlugins: [...enabledPlugins],
+      };
+    }
+    throw new Error(`Unexpected worker RPC: ${method}`);
+  });
+
+  const secretStore = new InMemorySecretStore();
+  await secretStore.setSecret("deploy:cloudflare-pages", JSON.stringify({ secret: "tok-1" }));
+  const aiRuntime = new DesktopAiRuntime(secretStore, { settingsFilePath: path.join(userDataDir, "ai-settings.json") });
+  vi.spyOn(aiRuntime, "probeCodex").mockResolvedValue({
+    found: true, binaryPath: "/usr/local/bin/codex", realPath: "/usr/local/bin/codex",
+    source: "path", version: "0.1.0", compatible: true, signedIn: true, accountEmail: "a@b.c",
+    models: [], discoveredMcpServers: [], imageGenerationAvailable: false, diagnostic: null,
+    checkedAt: new Date().toISOString(),
+  });
+  vi.spyOn(aiRuntime, "probeClaudeCode").mockResolvedValue({
+    found: false, binaryPath: null, realPath: null, source: "none", version: null,
+    compatible: false, signedIn: false, accountEmail: null, models: [], diagnostic: null,
+    checkedAt: new Date().toISOString(),
+  });
+
+  const controller = registerDesktopIpc({
+    mainWindow: { isDestroyed: () => false, webContents: sender } as unknown as BrowserWindow,
+    worker: { call, onEvent: () => () => {} } as unknown as StudioWorkerBridge,
+    secretStore,
+    aiRuntime,
+    isPackaged: false,
+    managedProjectsRoot: root,
+  });
+  try {
+    await controller.authorizeProjectDir(root);
+    await invoke(IPC_CHANNELS.openProject, { projectDir: root });
+
+    await expect(invoke(IPC_CHANNELS.submitAgentTurn, {
+      projectId, projectSessionId, prompt: "微调速度", expectedRevision: 2, expectedCasVersion: 4,
+      verificationTrack: "fast_tweak",
+    })).resolves.toMatchObject({ committed: true, verificationTrack: "fast_tweak" });
+    await expect(invoke(IPC_CHANNELS.submitAgentTurn, {
+      projectId, projectSessionId, prompt: "bad", expectedRevision: 2, expectedCasVersion: 4,
+      verificationTrack: "invalid_track",
+    })).rejects.toThrow();
+
+    await expect(invoke(IPC_CHANNELS.runFullShipVerification, { projectId, projectSessionId }))
+      .resolves.toMatchObject({ ok: true, revision: 2, needsFullShipCheck: false });
+    expect(call).toHaveBeenCalledWith("runFullShipVerification", { projectId, projectSessionId }, 300_000);
+
+    await expect(invoke(IPC_CHANNELS.getShareSummary, { projectId, projectSessionId }))
+      .resolves.toMatchObject({ revision: 2, options: { configuredProviders: ["cloudflare-pages"] } });
+    expect(call).toHaveBeenCalledWith("getShareSummary", {
+      projectId, projectSessionId, configuredDeployProviders: ["cloudflare-pages"],
+    });
+
+    expect(await invoke(IPC_CHANNELS.getEnginePlugins)).toMatchObject({ enabledPlugins: [] });
+    expect(await invoke(IPC_CHANNELS.setEnginePluginEnabled, { pluginId: "godot-4", enabled: true }))
+      .toMatchObject({ enabledPlugins: ["godot-4"] });
+
+    const caps = await invoke(IPC_CHANNELS.getOnboardingCapabilities) as Record<string, unknown>;
+    expect(caps).toMatchObject({
+      aiReady: true,
+      recommendedEngine: "codex-cli",
+      detectedLocalAgents: ["codex-cli"],
+      optionalPlugins: { godotEnabled: true },
+      shareHosting: { configuredProviders: ["cloudflare-pages"], oneClickCloudReady: true },
+      threeDAssetPipeline: { ready: true, needsSetup: false },
+    });
+  } finally {
+    controller.dispose();
+    await aiRuntime.disposeAll();
+    getAppPathMock.mockReset();
+    await rm(root, { recursive: true, force: true });
+  }
+});

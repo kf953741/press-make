@@ -1238,24 +1238,24 @@ select:focus-visible {
   background: transparent;
   border: 0;
   border-radius: 0;
-  padding: 4px 0 8px;
+  padding: 2px 0 6px;
   display: flex;
   flex-direction: column;
-  gap: 16px;
+  gap: 12px;
   box-shadow: none;
 }
 
 .welcome-hero-banner {
   position: relative;
   isolation: isolate;
-  min-height: 204px;
+  min-height: 164px;
   border-radius: 12px;
   overflow: hidden;
   border: 1px solid var(--pm-line);
   background: #141414;
   display: flex;
   align-items: center;
-  padding: 22px 26px;
+  padding: 15px 22px;
 }
 
 [data-theme="light"] .welcome-hero-banner {
@@ -1290,10 +1290,10 @@ select:focus-visible {
 }
 
 .welcome-hero-copy {
-  max-width: 390px;
+  max-width: 440px;
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 6px;
 }
 
 .welcome-hero-brand {
@@ -1316,27 +1316,27 @@ select:focus-visible {
 }
 
 .welcome-card h2 {
-  font-size: 26px;
+  font-size: 22px;
   font-weight: 700;
   letter-spacing: -0.025em;
   color: var(--pm-text);
-  line-height: 1.24;
+  line-height: 1.2;
 }
 
 .welcome-card p {
-  font-size: 13px;
-  line-height: 1.6;
+  font-size: 12.5px;
+  line-height: 1.45;
   color: var(--pm-text-2);
 }
 
 .welcome-hero-cta {
-  margin-top: 4px;
+  margin-top: 2px;
 }
 
 .welcome-hero-cta .primary-btn {
-  height: 36px;
-  padding: 0 18px;
-  font-size: 13px;
+  height: 31px;
+  padding: 0 14px;
+  font-size: 12.5px;
   border-radius: 6px;
 }
 
@@ -7791,3 +7791,609 @@ select:focus-visible {
 .studio-optin-row {
   margin-top: 4px;
 }
+
+/* ============================================================================
+ * PressMake v2: Creator Mode vs Developer Mode, Share-First Popover & Remix Cards
+ * ========================================================================== */
+
+:root[data-ui-mode="creator"] [data-dev-only="true"],
+body[data-ui-mode="creator"] [data-dev-only="true"] {
+  display: none !important;
+}
+
+:root[data-ui-mode="creator"] .stage-more-sep,
+body[data-ui-mode="creator"] .stage-more-sep {
+  display: none !important;
+}
+
+/* Serene, zero-gap Creator Mode composer footer & stage bar layout */
+:root[data-ui-mode="creator"] .composer-foot,
+body[data-ui-mode="creator"] .composer-foot {
+  flex-wrap: nowrap;
+  gap: 10px;
+  padding-top: 2px;
+}
+
+:root[data-ui-mode="creator"] .composer-foot-left,
+body[data-ui-mode="creator"] .composer-foot-left {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+:root[data-ui-mode="creator"] .composer-foot-right,
+body[data-ui-mode="creator"] .composer-foot-right {
+  flex: 0 0 auto;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+:root[data-ui-mode="creator"] .composer-tools-group,
+body[data-ui-mode="creator"] .composer-tools-group {
+  gap: 6px;
+}
+
+:root[data-ui-mode="creator"] .composer-tools-group:last-child,
+body[data-ui-mode="creator"] .composer-tools-group:last-child {
+  margin-left: 0;
+}
+
+:root[data-ui-mode="creator"] .stage-tabs-bar,
+body[data-ui-mode="creator"] .stage-tabs-bar {
+  flex-wrap: nowrap;
+  gap: 12px;
+  padding: 0 18px;
+}
+
+:root[data-ui-mode="creator"] .tabs,
+body[data-ui-mode="creator"] .tabs {
+  gap: 18px;
+}
+
+:root[data-ui-mode="creator"] .stage-w3-tools,
+body[data-ui-mode="creator"] .stage-w3-tools {
+  flex: 0 0 auto;
+  margin-left: auto;
+  overflow-x: visible;
+}
+
+:root[data-ui-mode="creator"] .stage-icons,
+body[data-ui-mode="creator"] .stage-icons {
+  gap: 4px;
+}
+
+@media (max-width: 1100px) {
+  :root[data-ui-mode="creator"] .stage-tabs-bar,
+  body[data-ui-mode="creator"] .stage-tabs-bar {
+    flex-wrap: wrap;
+    padding: 4px 14px;
+  }
+}
+
+/* Titlebar Creator / Developer Mode toggle pill */
+.ui-mode-toggle-btn {
+  position: relative;
+  height: 26px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 1px solid var(--pm-line);
+  background: var(--pm-surface);
+  color: var(--pm-text-2);
+  font-size: 11.5px;
+  font-weight: 550;
+  letter-spacing: 0.01em;
+  gap: 6px;
+  transition: background 140ms ease, border-color 140ms ease, color 140ms ease;
+}
+
+.ui-mode-toggle-btn::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--pm-mint);
+  flex-shrink: 0;
+  transition: background 140ms ease;
+}
+
+.ui-mode-toggle-btn:hover:not(:disabled) {
+  background: var(--pm-hover);
+  border-color: var(--pm-line-strong);
+  color: var(--pm-text);
+}
+
+.ui-mode-toggle-btn.is-developer,
+.ui-mode-toggle-btn[aria-pressed="true"] {
+  background: var(--pm-accent-soft);
+  border-color: var(--pm-accent-border);
+  color: var(--pm-accent-text);
+}
+
+.ui-mode-toggle-btn.is-developer::before,
+.ui-mode-toggle-btn[aria-pressed="true"]::before {
+  background: var(--pm-accent);
+}
+
+.ui-mode-toggle-btn.is-developer:hover:not(:disabled),
+.ui-mode-toggle-btn[aria-pressed="true"]:hover:not(:disabled) {
+  background: rgba(255, 208, 38, 0.22);
+  border-color: var(--pm-accent);
+  color: var(--pm-text);
+}
+
+[data-theme="light"] .ui-mode-toggle-btn {
+  background: var(--pm-surface);
+  border-color: var(--pm-line-strong);
+  color: var(--pm-text-2);
+}
+
+[data-theme="light"] .ui-mode-toggle-btn:hover:not(:disabled) {
+  background: var(--pm-hover);
+  color: var(--pm-text);
+}
+
+[data-theme="light"] .ui-mode-toggle-btn.is-developer,
+[data-theme="light"] .ui-mode-toggle-btn[aria-pressed="true"] {
+  background: var(--pm-accent-soft);
+  border-color: var(--pm-accent-border);
+  color: var(--pm-accent-text);
+}
+
+[data-theme="light"] .ui-mode-toggle-btn.is-developer:hover:not(:disabled),
+[data-theme="light"] .ui-mode-toggle-btn[aria-pressed="true"]:hover:not(:disabled) {
+  background: rgba(242, 190, 0, 0.24);
+  color: #5c3d00;
+}
+
+/* Share-First Export Popover */
+.export-ship-check-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin: 0 2px 4px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--pm-line);
+  background: var(--pm-surface-2);
+  color: var(--pm-text-2);
+  font-size: 11px;
+  line-height: 1.45;
+}
+
+.export-ship-check-banner.is-pass {
+  border-color: rgba(82, 209, 151, 0.36);
+  background: rgba(82, 209, 151, 0.11);
+  color: var(--pm-mint);
+}
+
+.export-ship-check-banner.is-warn {
+  border-color: rgba(240, 185, 77, 0.42);
+  background: rgba(240, 185, 77, 0.12);
+  color: var(--pm-amber);
+}
+
+.export-ship-check-banner.is-fail {
+  border-color: rgba(234, 116, 110, 0.45);
+  background: rgba(234, 116, 110, 0.12);
+  color: var(--pm-rose);
+}
+
+[data-theme="light"] .export-ship-check-banner.is-pass {
+  border-color: rgba(22, 101, 52, 0.28);
+  background: rgba(22, 101, 52, 0.08);
+  color: var(--pm-mint);
+}
+
+[data-theme="light"] .export-ship-check-banner.is-warn {
+  border-color: rgba(133, 77, 14, 0.28);
+  background: rgba(242, 190, 0, 0.14);
+  color: var(--pm-amber);
+}
+
+[data-theme="light"] .export-ship-check-banner.is-fail {
+  border-color: rgba(199, 71, 64, 0.32);
+  background: rgba(199, 71, 64, 0.09);
+  color: var(--pm-rose);
+}
+
+.export-menu-item.is-primary-share {
+  padding: 9px 11px;
+  border-radius: 8px;
+  border: 1px solid var(--pm-line);
+  background: var(--pm-surface-2);
+  transition: background 140ms ease, border-color 140ms ease, transform 100ms ease;
+}
+
+.export-menu-item.is-primary-share:hover:not(:disabled) {
+  background: var(--pm-hover);
+  border-color: var(--pm-line-strong);
+}
+
+#btn-open-cloud-publish.export-menu-item.is-primary-share {
+  background: var(--pm-accent-soft);
+  border-color: var(--pm-accent-border);
+}
+
+#btn-open-cloud-publish.export-menu-item.is-primary-share strong {
+  color: var(--pm-accent-text);
+}
+
+#btn-open-cloud-publish.export-menu-item.is-primary-share:hover:not(:disabled) {
+  background: rgba(255, 208, 38, 0.22);
+  border-color: var(--pm-accent);
+}
+
+[data-theme="light"] #btn-open-cloud-publish.export-menu-item.is-primary-share:hover:not(:disabled) {
+  background: rgba(242, 190, 0, 0.24);
+  border-color: rgba(180, 128, 0, 0.56);
+}
+
+.export-menu-sep {
+  height: 1px;
+  background: var(--pm-line);
+  margin: 4px 6px;
+}
+
+/* Wave B Welcome Gallery: Clean Remix Cards */
+.welcome-remix-section {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.welcome-remix-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.welcome-remix-filters {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.welcome-remix-filter-pill {
+  height: 26px;
+  padding: 0 11px;
+  border-radius: 999px;
+  border: 1px solid var(--pm-line);
+  background: var(--pm-surface);
+  color: var(--pm-text-2);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 140ms ease, border-color 140ms ease, color 140ms ease;
+}
+
+.welcome-remix-filter-pill:hover {
+  background: var(--pm-hover);
+  color: var(--pm-text);
+}
+
+.welcome-remix-filter-pill.active {
+  background: var(--pm-accent-soft);
+  border-color: var(--pm-accent-border);
+  color: var(--pm-accent-text);
+  font-weight: 600;
+}
+
+.welcome-remix-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 14px;
+}
+
+.welcome-remix-card {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  border-radius: 12px;
+  border: 1px solid var(--pm-line);
+  background: var(--pm-surface);
+  overflow: hidden;
+  transition: border-color 160ms ease, transform 160ms ease, background 160ms ease;
+}
+
+.welcome-remix-card:hover {
+  border-color: var(--pm-line-strong);
+  transform: translateY(-2px);
+}
+
+.welcome-remix-media {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 16 / 8;
+  overflow: hidden;
+  background: var(--pm-stage-bg);
+  border-bottom: 1px solid var(--pm-line);
+}
+
+.welcome-remix-thumb {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+  transition: transform 240ms ease;
+}
+
+.welcome-remix-card:hover .welcome-remix-thumb {
+  transform: scale(1.03);
+}
+
+.welcome-remix-badge {
+  position: absolute;
+  top: 8px;
+  left: 8px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(17, 17, 17, 0.76);
+  backdrop-filter: blur(8px);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  color: #f4f4f2;
+  font-size: 10.5px;
+  font-weight: 550;
+}
+
+.welcome-remix-body {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 10px 9px;
+  flex: 1;
+}
+
+.welcome-remix-title-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.welcome-remix-title {
+  font-size: 13.5px;
+  font-weight: 630;
+  color: var(--pm-text);
+  line-height: 1.3;
+}
+
+.welcome-remix-tag {
+  font-size: 11px;
+  color: var(--pm-text-3);
+  white-space: nowrap;
+}
+
+.welcome-remix-desc {
+  font-size: 11.5px;
+  color: var(--pm-text-2);
+  line-height: 1.38;
+  display: -webkit-box;
+  -webkit-line-clamp: 1;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.welcome-remix-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 2px;
+}
+
+.welcome-remix-actions .welcome-remix-play-btn {
+  flex: 1;
+  height: 26px;
+  font-size: 11.5px;
+}
+
+.welcome-remix-actions .welcome-remix-cta {
+  height: 26px;
+  padding: 0 10px;
+  font-size: 11.5px;
+}
+
+@media (max-width: 780px) {
+  .welcome-remix-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 680px) {
+  .welcome-remix-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+/* Wave B: Welcome Hero One-Sentence Bar + Remix Card Details */
+.welcome-hero-idea-form {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  max-width: 540px;
+  margin-top: 10px;
+}
+
+.welcome-hero-idea-input {
+  flex: 1;
+  min-width: 0;
+  height: 36px;
+  padding: 0 13px;
+  border-radius: 9px;
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  background: rgba(16, 17, 22, 0.72);
+  backdrop-filter: blur(10px);
+  color: #f7f7f4;
+  font-size: 13px;
+  outline: none;
+  transition: border-color 140ms ease, background 140ms ease;
+}
+
+.welcome-hero-idea-input::placeholder {
+  color: rgba(244, 244, 240, 0.62);
+}
+
+.welcome-hero-idea-input:focus {
+  border-color: var(--pm-accent);
+  background: rgba(16, 17, 22, 0.88);
+}
+
+.welcome-hero-idea-submit {
+  height: 36px;
+  padding: 0 16px;
+  flex-shrink: 0;
+  font-weight: 600;
+}
+
+.welcome-remix-prompt-preview {
+  padding: 4px 7px;
+  border-radius: 6px;
+  background: var(--pm-surface-2);
+  border: 1px solid var(--pm-line);
+  color: var(--pm-text-2);
+  font-size: 11px;
+  line-height: 1.35;
+  display: -webkit-box;
+  -webkit-line-clamp: 1;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.welcome-remix-fallback-cover {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: flex-end;
+  padding: 12px;
+  gap: 3px;
+  color: #ffffff;
+  text-shadow: 0 1px 6px rgba(0, 0, 0, 0.4);
+}
+
+.welcome-remix-fallback-title {
+  font-size: 15px;
+  font-weight: 700;
+}
+
+.welcome-remix-fallback-genre {
+  font-size: 11px;
+  opacity: 0.9;
+}
+
+/* Wave B: Pre-Ship Check Banner Action */
+.export-ship-check-banner {
+  flex-direction: column;
+  gap: 6px;
+}
+
+.export-ship-check-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+}
+
+.export-ship-check-btn {
+  width: 100%;
+  height: 26px;
+  padding: 0 10px;
+  border-radius: 6px;
+  border: 1px solid currentColor;
+  background: transparent;
+  color: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 140ms ease, opacity 140ms ease;
+}
+
+.export-ship-check-btn:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.1);
+}
+
+.export-ship-check-btn:disabled {
+  opacity: 0.6;
+  cursor: wait;
+}
+
+/* Wave B: Cloud Publish Share Link Result Card */
+.cloud-share-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 13px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--pm-accent-border);
+  background: var(--pm-accent-soft);
+}
+
+.cloud-share-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.cloud-share-title {
+  font-size: 13px;
+  font-weight: 650;
+  color: var(--pm-text);
+}
+
+.cloud-share-main {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.cloud-share-qr {
+  width: 72px;
+  height: 72px;
+  border-radius: 8px;
+  background: #ffffff;
+  padding: 4px;
+  flex-shrink: 0;
+  border: 1px solid var(--pm-line);
+}
+
+.cloud-share-info {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  flex: 1;
+  min-width: 0;
+}
+
+.cloud-share-url {
+  display: block;
+  padding: 6px 9px;
+  border-radius: 7px;
+  background: var(--pm-surface);
+  border: 1px solid var(--pm-line);
+  color: var(--pm-text);
+  font-size: 11.5px;
+  font-family: var(--pm-mono);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  user-select: all;
+}
+
+.cloud-share-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+[data-theme="light"] .cloud-share-card {
+  background: rgba(242, 190, 0, 0.14);
+  border-color: rgba(180, 128, 0, 0.36);
+}
+
+

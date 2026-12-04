@@ -13,6 +13,12 @@ import {
   resolveTemplatesForEngine,
 } from "./template-catalog.js";
 import type { CasStorageUsage, StudioEngineCatalogItem, StudioProjectSnapshot } from "./types.js";
+import {
+  buildWelcomeRemixCards,
+  renderWelcomeRemixFilters,
+  renderWelcomeRemixGallery,
+  type WelcomeRemixFilter,
+} from "./welcome-remix.js";
 
 type ProjectsWorkspaceContext = Pick<WorkbenchAppContext,
   "assets" | "desktop" | "dom" | "exporter" | "preview" | "revisions" | "settings" | "shell" | "skills"
@@ -55,7 +61,12 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
     newProjEnhanceStreamText: "",
     newProjEnhanceChars: 0,
     newProjEnhanceUndoOriginal: null as string | null,
+    welcomeRemixFilter: "all" as WelcomeRemixFilter,
   };
+
+  function isGodotVisible(): boolean {
+    return Boolean(context.settings.isGodotSurfaceVisible?.());
+  }
 
   let managedProjectsRefreshSeq = 0;
 
@@ -191,7 +202,22 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
     dom.projectsHubModal.setAttribute("aria-hidden", "true");
   }
 
+  function syncProjectsHubEngineFilterPills(): void {
+    const showGodotFilter = isGodotVisible() || projectState.managedProjects.some((p) => p.engineId === "godot-4");
+    const godotPill = dom.hubFilterPills?.querySelector<HTMLButtonElement>('[data-engine-filter="godot-4"]');
+    if (godotPill) {
+      godotPill.classList.toggle("hidden", !showGodotFilter);
+    }
+    if (!showGodotFilter && localState.hubEngineFilter === "godot-4") {
+      localState.hubEngineFilter = "all";
+      for (const b of dom.hubFilterPills?.querySelectorAll<HTMLButtonElement>(".filter-pill") ?? []) {
+        b.classList.toggle("active", b.dataset.engineFilter === "all");
+      }
+    }
+  }
+
   function renderProjectsHubGrid(): void {
+    syncProjectsHubEngineFilterPills();
     const q = localState.hubSearch.trim().toLowerCase();
     const filtered = projectState.managedProjects
       .filter((p) => {
@@ -507,13 +533,57 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
   }
 
   function updateWelcomeTemplateCount(): void {
-    const count = (["phaser-2d", "three-3d", "godot-4"] as const)
-      .reduce((total, id) => total + resolveTemplatesForEngine(projectState.engineCatalog, id).length, 0);
+    const engines: ReadonlyArray<"phaser-2d" | "three-3d" | "godot-4"> = isGodotVisible()
+      ? ["phaser-2d", "three-3d", "godot-4"]
+      : ["phaser-2d", "three-3d"];
+    const count = engines.reduce((total, id) => total + resolveTemplatesForEngine(projectState.engineCatalog, id).length, 0);
     dom.btnWelcomeStart.textContent = `浏览全部 ${count} 套可玩模板`;
   }
 
+  function renderWelcomeRemixGalleryView(): void {
+    const godotVisible = isGodotVisible();
+    if (!godotVisible && localState.welcomeRemixFilter === "godot-4") {
+      localState.welcomeRemixFilter = "all";
+    }
+    renderWelcomeRemixFilters(
+      dom.welcomeRemixFilters,
+      localState.welcomeRemixFilter,
+      godotVisible,
+      (nextFilter) => {
+        if (localState.welcomeRemixFilter === nextFilter) return;
+        localState.welcomeRemixFilter = nextFilter;
+        renderWelcomeRemixGalleryView();
+      },
+    );
+    const cards = buildWelcomeRemixCards({
+      catalog: projectState.engineCatalog,
+      godotEnabled: godotVisible,
+      filter: localState.welcomeRemixFilter,
+    });
+    const disabled = projectState.projectSwitching || turnState.isBootstrapping;
+    renderWelcomeRemixGallery(dom.welcomeQuickTemplates, cards, {
+      disabled,
+      onPlay: (card) => {
+        void startZeroKeyQuickStart({
+          engineId: card.engineId,
+          skeletonId: card.skeletonId,
+          name: card.name,
+        });
+      },
+      onRemix: (card) => {
+        void startZeroKeyQuickStart({
+          engineId: card.engineId,
+          skeletonId: card.skeletonId,
+          name: card.name,
+          remixPrompt: card.remixPrompt,
+        });
+      },
+    });
+  }
+
   function availableEngines(): readonly StudioEngineCatalogItem[] {
-    return projectState.engineCatalog.length ? projectState.engineCatalog : STUDIO_ENGINE_CATALOG;
+    const full = projectState.engineCatalog.length ? projectState.engineCatalog : STUDIO_ENGINE_CATALOG;
+    return isGodotVisible() ? full : full.filter((item) => item.engineId !== "godot-4");
   }
 
   function defaultSkeleton(engineId: string): string {
@@ -522,6 +592,15 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
 
   function renderNewProjectEngineCards(): void {
     const catalog = availableEngines();
+    if (!isGodotVisible()) {
+      if (localState.newProjEngineId === "godot-4") {
+        localState.newProjEngineId = "phaser-2d";
+        localState.newProjSkeletonId = defaultSkeleton("phaser-2d");
+      }
+      if (localState.newProjTemplateFilter === "godot-4") {
+        localState.newProjTemplateFilter = "all";
+      }
+    }
 
     for (const btn of dom.newProjStarterGrid.querySelectorAll<HTMLButtonElement>("[data-starter-mode]")) {
       const selected = btn.dataset.starterMode === localState.newProjStarterMode;
@@ -932,9 +1011,11 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
     localState.newProjStarterMode = initialMode;
     localState.newProjStarterModeUserLocked = lockStarterMode;
     localState.newProjTemplatePicked = false;
-    localState.newProjEnginePicked = initialEngine !== undefined;
-    localState.newProjEngineId = initialEngine ?? "phaser-2d";
-    localState.newProjTemplateFilter = initialEngine ?? "all";
+    const effectiveInitialEngine =
+      initialEngine === "godot-4" && !isGodotVisible() ? "phaser-2d" : initialEngine;
+    localState.newProjEnginePicked = effectiveInitialEngine !== undefined;
+    localState.newProjEngineId = effectiveInitialEngine ?? "phaser-2d";
+    localState.newProjTemplateFilter = effectiveInitialEngine ?? "all";
     localState.newProjSkeletonId = defaultSkeleton(localState.newProjEngineId);
     dom.inpNewProjPrompt.value = "";
     dom.inpNewProjPrompt.style.height = "";
@@ -1021,6 +1102,7 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
     context.assets.syncArtBibleSnapshot(snap, syncChanged);
     if (sessionChanged) {
       context.exporter.invalidateProjectOperations();
+      context.settings.syncGodotPluginVisibility?.();
       context.settings.refreshStudioForProject();
       stageState.aiPreviewPending = false;
       stageState.aiRevisionDraft = null;
@@ -1273,6 +1355,7 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
     name?: string;
     engineId?: "phaser-2d" | "three-3d" | "godot-4";
     skeletonId?: string;
+    remixPrompt?: string;
   }): Promise<void> {
     if (shell.isAnyWriteRunning() || projectState.projectSwitching) return;
     projectState.projectSwitching = true;
@@ -1293,7 +1376,11 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
         autoBootstrapV1: false,
       });
       projectState.projectSwitching = false;
-      await activateNewProjectSnapshot(snap);
+      await activateNewProjectSnapshot(snap, opts?.remixPrompt);
+      if (opts?.remixPrompt) {
+        context.turns.setComposerPromptText?.(opts.remixPrompt, true);
+        shell.showToast("✨ 已加载可玩模板并填入改编灵感，直接按 Enter 即可一键 Remix！", 3400);
+      }
     } catch (err) {
       projectState.projectSwitching = false;
       void context.skills.refreshProjectSkills(await refreshSnapshot());
@@ -1457,12 +1544,63 @@ ${reason}`, 5400);
     dom.btnWelcomeNew.addEventListener("click", () => void openNewProjectModal(undefined, "blank", true));
     dom.btnWelcomeHub.addEventListener("click", () => openProjectsHub());
     dom.btnWelcomeSeeAll.addEventListener("click", () => openProjectsHub());
+    const handleWelcomeHeroSubmit = async () => {
+      const idea = dom.inpWelcomeHeroIdea?.value.trim() ?? "";
+      if (!idea) {
+        dom.inpWelcomeHeroIdea?.focus();
+        shell.showToast("先用一句话描述你想做的游戏，或点击下方精选模板立即试玩！", 2800);
+        return;
+      }
+      if (shell.isAnyWriteRunning() || projectState.projectSwitching) return;
+      const route = resolvePromptStart(idea);
+      const engineId =
+        route.engineId === "godot-4" && !isGodotVisible() ? "three-3d" : route.engineId;
+      const skeletonId =
+        route.engineId === "godot-4" && !isGodotVisible() ? "blank" : route.skeletonId;
+      const mode = skeletonId === "blank" ? "blank" : "template";
+      const name = getDefaultNewProjectName(engineId, mode, skeletonId);
+      projectState.projectSwitching = true;
+      context.turns.clearPromptQueueAndRetry("project_switch");
+      context.exporter.closeExportFactoryModal();
+      context.exporter.closeCloudPublishModal();
+      context.preview.closeClipStudioModal();
+      context.skills.resetProjectSkillContext();
+      try {
+        turnState.isBootstrapping = true;
+        turnState.activeTurnPhase = "创建项目";
+        shell.updateStatusChrome();
+        const snap = await desktop.createManagedProject({
+          name,
+          engineId,
+          skeletonId,
+          ...(skeletonId === "blank" ? { initialPrompt: idea } : {}),
+          autoBootstrapV1: false,
+        });
+        if (dom.inpWelcomeHeroIdea) dom.inpWelcomeHeroIdea.value = "";
+        projectState.projectSwitching = false;
+        await activateNewProjectSnapshot(snap, idea);
+        if (skeletonId !== "blank" || !context.settings.isAiReady()) {
+          context.turns.setComposerPromptText?.(idea, true);
+        }
+      } catch (err) {
+        projectState.projectSwitching = false;
+        turnState.isBootstrapping = false;
+        turnState.activeTurnPhase = null;
+        shell.updateStatusChrome();
+        shell.showToast(`创建失败：${err instanceof Error ? err.message : String(err)}`, 4200);
+      }
+    };
+    dom.welcomeHeroForm?.addEventListener("submit", (e) => {
+      e.preventDefault();
+      void handleWelcomeHeroSubmit();
+    });
     for (const card of dom.welcomeQuickTemplates.querySelectorAll<HTMLButtonElement>("[data-quick-skeleton]")) {
       card.addEventListener("click", () => {
         const engineId = (card.dataset.quickEngine as "phaser-2d" | "three-3d" | "godot-4" | undefined) ?? "phaser-2d";
         const skeletonId = card.dataset.quickSkeleton ?? "sunlit-cove";
         const name = card.dataset.quickName ?? "Sunlit Cove";
-        void startZeroKeyQuickStart({ engineId, skeletonId, name });
+        const remixPrompt = card.dataset.remixPrompt;
+        void startZeroKeyQuickStart({ engineId, skeletonId, name, ...(remixPrompt ? { remixPrompt } : {}) });
       });
     }
     for (const chip of dom.blankIdeaChips.querySelectorAll<HTMLButtonElement>("[data-blank-idea]")) {
@@ -1486,6 +1624,8 @@ ${reason}`, 5400);
       shell.setActiveTab("game");
       dom.welcomeOverlay.classList.remove("hidden");
       dom.welcomeOverlay.scrollTop = 0;
+      renderWelcomeRemixGalleryView();
+      void context.settings.refreshOnboardingCapabilities?.();
       void refreshManagedProjects();
       shell.updateStatusChrome();
     };
@@ -1554,7 +1694,10 @@ ${reason}`, 5400);
         renderNewProjectEngineCards();
         return;
       }
-      const route = resolvePromptStart(prompt, localState.newProjEnginePicked ? localState.newProjEngineId : undefined);
+      const rawRoute = resolvePromptStart(prompt, localState.newProjEnginePicked ? localState.newProjEngineId : undefined);
+      const route = rawRoute.engineId === "godot-4" && !isGodotVisible()
+        ? { engineId: "three-3d" as const, skeletonId: "blank" }
+        : rawRoute;
       if (!localState.newProjStarterModeUserLocked) {
         localState.newProjStarterMode = route.skeletonId === "blank" ? "blank" : "template";
       }
@@ -1638,6 +1781,7 @@ ${reason}`, 5400);
     refreshSnapshot,
     refreshStorageUsage,
     updateWelcomeTemplateCount,
+    renderWelcomeRemixGallery: renderWelcomeRemixGalleryView,
     renderBlankStageBanner,
     renderProjectsHubGrid,
     renderRail,

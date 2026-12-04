@@ -27,11 +27,13 @@ import {
   type PlaytestEvidence,
   type PlaytestProfile,
   type ProjectMeta,
+  type ResolvedVerificationTrack,
   type RevisionRecord,
   type RuntimeEvent,
   type SessionSnapshot,
   type TurnCommand,
   type TurnEffortMode,
+  type TurnVerificationTrack,
   type UserPromptImageAttachment,
   type ViewportId,
   type WorkspaceEditConflict,
@@ -43,6 +45,7 @@ import { LedgerConflictError, LocalLedger, PromotionGateError } from "./ledger.j
 import { isProcessAlive, withExclusiveWorkspaceLock } from "./lock.js";
 import { SandboxViolationError, assertNoSymlinkPath, createRestrictedWorkspaceOps, isOutsideRoot } from "./sandbox.js";
 import { LocalCasStore } from "./store.js";
+import { classifyTurnTrack } from "./track-classifier.js";
 
 export class LockedRuleViolationError extends Error {
   readonly code = "LOCKED_RULE_VIOLATION" as const;
@@ -138,6 +141,8 @@ export interface PlaytestExecutor {
     evidenceOutputDir: string;
     /** Optional base dir for storing portable relative POSIX frame paths in PlaytestEvidence. */
     evidenceBaseDir?: string;
+    /** When true, runs fast single-viewport smoke boot/render verification for authorized fast_tweak turns. */
+    fastSmoke?: boolean;
     turnToken?: string;
     signal?: AbortSignal;
   }): Promise<PlaytestEvidence>;
@@ -343,6 +348,10 @@ export interface TurnExecutionResult {
   };
   /** True when the final promotion gate reused a cryptographically matching in-turn candidate playtest bundle. */
   reusedCandidatePlaytest?: boolean;
+  /** Resolved dual-track verification mode executed for this turn (`fast_tweak` | `full_gate`). */
+  verificationTrack?: ResolvedVerificationTrack;
+  /** True when this build passed fast smoke verification and still recommends a full ship check before Share/Publish. */
+  needsFullShipCheck?: boolean;
   /** Structured Chinese failure diagnosis + desktop/mobile screenshots + failed candidate CAS snapshot ref. */
   failedDiagnosis?: FailedPlaytestDiagnosis;
   workspaceConflict?: WorkspaceEditConflict;
@@ -405,6 +414,8 @@ export interface ExecuteTurnOptions {
   metadataOnly?: boolean;
   /** Optional per-turn effort mode (`auto` | `fast` | `deep`). */
   effortMode?: TurnEffortMode;
+  /** Optional verification track override (`auto` | `fast_tweak` | `full_gate`). Overrides `command.verificationTrack`. */
+  verificationTrack?: TurnVerificationTrack;
   /** Optional in-turn verified playtest evidence reuse hook (strictly bound to artifactDigestHex, profile, seed, sceneId & suiteVersion). */
   tryReuseVerifiedEvidence?: (params: {
     artifactDigestHex: string;
@@ -414,6 +425,7 @@ export interface ExecuteTurnOptions {
     testSuiteVersion: string;
     evidenceOutDir: string;
     evidenceBaseDir: string;
+    fastSmoke?: boolean;
     signal?: AbortSignal;
   }) => Promise<PlaytestEvidence | null>;
   /** Check operation-specific requirements on the verified, sealed build before playtesting it. */
@@ -431,6 +443,15 @@ export interface ExecuteTurnOptions {
  * 4) Lease-protected live workspace sync (`assertActiveLease` -> `restoreSource` -> `completeWorkspaceSync`)
  *    and unified process-restart recovery (`recoverAfterProcessRestart`)!
  */
+export interface FullShipVerificationResult {
+  revision: RevisionRecord;
+  promotable: boolean;
+  evidence: PlaytestEvidence;
+  reasons: string[];
+  alreadyFullVerified?: boolean;
+  failedDiagnosis?: FailedPlaytestDiagnosis;
+}
+
 export class TurnOrchestrator {
   private readonly buildTimeoutMs: number;
 
@@ -611,6 +632,10 @@ export class TurnOrchestrator {
         committed,
         replayed: true,
         ...(begin.revision ? { revision: begin.revision } : {}),
+        ...(begin.revision?.verificationTrack ? { verificationTrack: begin.revision.verificationTrack } : {}),
+        ...(begin.revision?.needsFullShipCheck !== undefined
+          ? { needsFullShipCheck: begin.revision.needsFullShipCheck }
+          : {}),
         keptRevision: existing.committedRevision ?? proj?.pointers.previewRev ?? null,
         ...(existing.errorCode ? { errorCode: existing.errorCode } : {}),
         ...(existing.errorMessage ? { errorMessage: existing.errorMessage } : {}),
@@ -639,6 +664,8 @@ export class TurnOrchestrator {
     let sqlCommitMs: number | undefined;
     let repairAttempts = 0;
     let reusedCandidatePlaytest = false;
+    let resolvedTrack: ResolvedVerificationTrack | undefined;
+    let resolvedNeedsFullShipCheck: boolean | undefined;
     let assistantMessage: string | undefined;
     const generatedImages: GeneratedTurnImage[] = [];
     let turnUsage: TurnExecutionResult["usage"] | undefined;
@@ -816,6 +843,17 @@ export class TurnOrchestrator {
         const profile: PlaytestProfile = { ...policy.profile, gameplayMode: policy.profile.gameplayMode ?? "action" };
         const seed = command.abScenario?.seed ?? profile.defaultSeed;
         const startSceneId = command.abScenario?.sceneId ?? profile.defaultSceneId;
+        const parentPassedFullGate =
+          priorRev !== null &&
+          this.deps.ledger.hasFullGateVerifiedAncestor(command.projectId, priorRev.revision);
+        const baselinePlaytestMode = await readPlaytestModeFromSourceRev(this.deps.store, baselineSourceRev);
+        const requestedTrack = options?.verificationTrack ?? command.verificationTrack;
+        const classificationPrompt =
+          command.kind === "create" || command.kind === "edit"
+            ? command.prompt
+            : command.kind === "tune_apply"
+              ? "apply tuning patch"
+              : "adopt asset swap";
         const bindCandidate = () => this.deps.ledger.recordAttemptBuildCandidate({
           projectId: command.projectId,
           attemptId,
@@ -1020,11 +1058,17 @@ export class TurnOrchestrator {
             canReuseParentEvidenceForDesignProbes(candidateDesign, baselineConstraints)
           ) {
             const parentEvidence = this.deps.ledger.getEvidence(priorRev.evidenceId);
+            const parentFastSmoke = Boolean(
+              parentEvidence?.verificationLevel === "boot_smoke_only" &&
+                parentEvidence.smokePromotionAuthorized &&
+                parentPassedFullGate,
+            );
             if (parentEvidence && evaluatePromotionGate(parentEvidence, candidateProfile, {
               artifactDigestHex: priorRev.artifactDigestHex,
               testSuiteVersion: policy.expectedSuiteVersion,
               seed,
               startSceneId,
+              ...(parentFastSmoke ? { allowFastTrackSmoke: true } : {}),
             }).promotable && await changesOnlyDesignConstraints(this.deps.store, baselineSourceRev, sourceRev)) {
               const verified = await this.deps.store.verifySealedArtifact(priorRev.artifactDigestHex).catch(() => null);
               if (verified?.manifest.engineId === this.deps.engine.id) {
@@ -1038,6 +1082,12 @@ export class TurnOrchestrator {
                 };
                 evidence = parentEvidence;
                 reuseParentEvidence = true;
+                resolvedTrack =
+                  parentEvidence.verificationTrack ??
+                  (parentEvidence.verificationLevel === "boot_smoke_only" ? "fast_tweak" : "full_gate");
+                resolvedNeedsFullShipCheck =
+                  parentEvidence.needsFullShipCheck ??
+                  (parentEvidence.verificationLevel === "boot_smoke_only");
                 bindCandidate();
                 break;
               }
@@ -1215,6 +1265,24 @@ export class TurnOrchestrator {
           // Bind sealed `(sourceRev, artifactDigestHex, seed, startSceneId)` onto DB attempt BEFORE playtest!
           bindCandidate();
 
+          const changedSourceFiles = await listChangedSourceFiles(
+            this.deps.store,
+            baselineSourceRev,
+            sourceRev,
+          );
+          const changedGameplayMode = candidatePlaytestMode !== baselinePlaytestMode;
+          const trackDecision = classifyTurnTrack({
+            ...(requestedTrack ? { requestedTrack } : {}),
+            ...(options?.effortMode ? { effortMode: options.effortMode } : {}),
+            hasPlayableParent: priorRev !== null,
+            parentPassedFullGate,
+            prompt: classificationPrompt,
+            changedSourceFiles,
+            changedGameplayMode,
+          });
+          resolvedTrack = trackDecision.track;
+          const isFastTweak = resolvedTrack === "fast_tweak";
+
           safeEmit({ type: "playtest_started", attemptId, timestamp: new Date().toISOString() });
           const evidenceOutDir = path.join(
             this.deps.store.evidenceDir,
@@ -1231,11 +1299,12 @@ export class TurnOrchestrator {
                   testSuiteVersion: policy.expectedSuiteVersion,
                   evidenceOutDir,
                   evidenceBaseDir: this.deps.store.storeRoot,
+                  ...(isFastTweak ? { fastSmoke: true } : {}),
                   ...(options?.signal ? { signal: options.signal } : {}),
                 })
                 .catch(() => null)
             : null;
-          evidence =
+          const rawEvidence =
             reusedEvidence ??
             (await this.deps.playtest.run({
               artifact: sealedArtifact,
@@ -1244,15 +1313,28 @@ export class TurnOrchestrator {
               startSceneId,
               evidenceOutputDir: evidenceOutDir,
               evidenceBaseDir: this.deps.store.storeRoot,
+              fastSmoke: isFastTweak,
               ...(options?.signal ? { signal: options.signal } : {}),
             }));
           reusedCandidatePlaytest = Boolean(reusedEvidence);
+          const reusedFullVerified = Boolean(
+            reusedEvidence && reusedEvidence.verificationLevel === "gameplay_verified",
+          );
+          resolvedNeedsFullShipCheck = reusedFullVerified
+            ? false
+            : rawEvidence.needsFullShipCheck ?? isFastTweak;
+          evidence = {
+            ...rawEvidence,
+            verificationTrack: rawEvidence.verificationTrack ?? (reusedFullVerified ? "full_gate" : resolvedTrack),
+            needsFullShipCheck: resolvedNeedsFullShipCheck,
+          };
 
           const gate = evaluatePromotionGate(evidence, candidateProfile, {
             artifactDigestHex: sealedArtifact.artifactDigestHex,
             testSuiteVersion: policy.expectedSuiteVersion,
             seed,
             startSceneId,
+            allowFastTrackSmoke: isFastTweak,
           });
 
           const passedCount = evidence.assertions.filter((a) => a.passed).length;
@@ -1348,6 +1430,10 @@ export class TurnOrchestrator {
               artifact: sealedArtifact,
               evidence,
               keptRevision: priorRev?.revision ?? null,
+              ...(resolvedTrack ? { verificationTrack: resolvedTrack } : {}),
+              ...(resolvedNeedsFullShipCheck !== undefined
+                ? { needsFullShipCheck: resolvedNeedsFullShipCheck }
+                : {}),
               ...(repairAttempts > 0 ? { repairAttempts } : {}),
               ...(assistantMessage ? { assistantMessage } : {}),
               ...(generatedImages.length ? { generatedImages } : {}),
@@ -1381,6 +1467,9 @@ export class TurnOrchestrator {
             artifactDigestLabel: sealedArtifact.artifactDigestLabel,
             evidence,
             ...(reuseParentEvidence ? { reuseParentEvidence: true } : {}),
+            ...(resolvedTrack === "fast_tweak" || evidence.verificationLevel === "boot_smoke_only"
+              ? { allowFastTrackSmoke: true }
+              : {}),
             sessionSnapshot: nextSessionSnapshot,
             ...(options?.recordVisibleChat && (command.kind === "create" || command.kind === "edit")
               ? { visibleChat: createVisibleChatTurn(command.prompt, assistantMessage ?? summary, nextSessionSnapshot.adapterKind) }
@@ -1410,6 +1499,8 @@ export class TurnOrchestrator {
         } catch {
           // Lease was already released or fenced by a newer worker epoch
         }
+        const pendingTrack = resolvedTrack ?? committedRevision.verificationTrack;
+        const pendingNeedsShip = resolvedNeedsFullShipCheck ?? committedRevision.needsFullShipCheck;
         return {
           attemptId,
           committed: true,
@@ -1417,6 +1508,8 @@ export class TurnOrchestrator {
           revision: committedRevision,
           ...(committedArtifact ? { artifact: committedArtifact } : {}),
           ...(committedEvidence ? { evidence: committedEvidence } : {}),
+          ...(pendingTrack ? { verificationTrack: pendingTrack } : {}),
+          ...(pendingNeedsShip !== undefined ? { needsFullShipCheck: pendingNeedsShip } : {}),
           ...(sqlCommitMs !== undefined ? { sqlCommitMs } : {}),
           keptRevision: committedRevision.revision,
         };
@@ -1522,12 +1615,17 @@ export class TurnOrchestrator {
       timestamp: new Date().toISOString(),
     });
 
+    const finalTrack = resolvedTrack ?? committedRevision.verificationTrack;
+    const finalNeedsFullShipCheck =
+      resolvedNeedsFullShipCheck ?? committedRevision.needsFullShipCheck;
     return {
       attemptId,
       committed: true,
       revision: committedRevision,
       ...(committedArtifact ? { artifact: committedArtifact } : {}),
       ...(committedEvidence ? { evidence: committedEvidence } : {}),
+      ...(finalTrack ? { verificationTrack: finalTrack } : {}),
+      ...(finalNeedsFullShipCheck !== undefined ? { needsFullShipCheck: finalNeedsFullShipCheck } : {}),
       ...(sqlCommitMs !== undefined ? { sqlCommitMs } : {}),
       ...(repairAttempts > 0 ? { repairAttempts } : {}),
       ...(reusedCandidatePlaytest ? { reusedCandidatePlaytest: true } : {}),
@@ -1535,6 +1633,176 @@ export class TurnOrchestrator {
       ...(generatedImages.length ? { generatedImages } : {}),
       ...(turnUsage ? { usage: turnUsage } : {}),
       keptRevision: committedRevision.revision,
+    };
+  }
+
+  /**
+   * Runs an on-demand strict full-gate (`gameplay_verified`) playtest against an already committed
+   * revision's sealed artifact (defaulting to current `previewRev`) so Share/Publish can upgrade a
+   * fast-tracked (`boot_smoke_only`) build before distribution.
+   */
+  async runFullShipVerification(options?: {
+    revision?: number;
+    seed?: number;
+    startSceneId?: string;
+    skipIfAlreadyVerified?: boolean;
+    signal?: AbortSignal;
+    onEvent?: (event: RuntimeEvent) => void;
+  }): Promise<FullShipVerificationResult> {
+    this.ensureProjectPolicyRegistered();
+    const projectId = this.deps.project.projectId;
+    const proj = this.deps.ledger.getProject(projectId);
+    if (!proj) throw new Error(`Project not found: ${projectId}`);
+    const targetRevNum = options?.revision ?? proj.pointers.previewRev;
+    if (targetRevNum === null) {
+      throw new Error(`Project "${projectId}" has no committed revision to verify`);
+    }
+    const rev = this.deps.ledger.getRevision(projectId, targetRevNum);
+    if (!rev) {
+      throw new Error(`Revision v${targetRevNum} not found for project "${projectId}"`);
+    }
+    const policy = this.deps.ledger.getProjectPolicy(projectId);
+    if (!policy) {
+      throw new PromotionGateError(`Project "${projectId}" has no trusted DB PlaytestPolicy registered`);
+    }
+    const baseProfile: PlaytestProfile = {
+      ...policy.profile,
+      gameplayMode: policy.profile.gameplayMode ?? "action",
+    };
+    const design = await readDesignConstraintsFromSourceRev(this.deps.store, rev.sourceRev);
+    const candidateProfile = buildPlaytestProfileWithDesignProbes(baseProfile, design);
+    const seed = options?.seed ?? candidateProfile.defaultSeed;
+    const startSceneId = options?.startSceneId ?? candidateProfile.defaultSceneId;
+
+    if (options?.skipIfAlreadyVerified) {
+      const existingEvidence = this.deps.ledger.getEvidence(rev.evidenceId);
+      if (
+        existingEvidence &&
+        existingEvidence.verificationLevel === "gameplay_verified" &&
+        evaluatePromotionGate(existingEvidence, candidateProfile, {
+          artifactDigestHex: rev.artifactDigestHex,
+          testSuiteVersion: policy.expectedSuiteVersion,
+          seed: existingEvidence.seed,
+          startSceneId: existingEvidence.startSceneId,
+          allowFastTrackSmoke: false,
+        }).promotable
+      ) {
+        return {
+          revision: rev,
+          promotable: true,
+          evidence: existingEvidence,
+          reasons: [],
+          alreadyFullVerified: true,
+        };
+      }
+    }
+
+    const ensured = await ensureSealedArtifactForRevision({
+      store: this.deps.store,
+      engine: this.deps.engine,
+      revision: rev,
+      timeoutMs: this.buildTimeoutMs,
+      ...(options?.signal ? { signal: options.signal } : {}),
+    });
+    const sealedArtifact: BuiltArtifact = {
+      manifest: ensured.manifest,
+      artifactDigestHex: rev.artifactDigestHex,
+      artifactDigestLabel: rev.artifactDigestLabel,
+      outDir: ensured.filesDir,
+      durationMs: 0,
+      warnings: [],
+    };
+    const verificationAttemptId = `ship-v${rev.revision}-${randomUUID().slice(0, 8)}`;
+    const evidenceOutDir = path.join(this.deps.store.evidenceDir, verificationAttemptId);
+    const safeEmit = (ev: RuntimeEvent) => {
+      try {
+        options?.onEvent?.(ev);
+      } catch {
+        // isolate listener errors
+      }
+    };
+    safeEmit({
+      type: "playtest_started",
+      attemptId: verificationAttemptId,
+      timestamp: new Date().toISOString(),
+    });
+    const rawEvidence = await this.deps.playtest.run({
+      artifact: sealedArtifact,
+      profile: candidateProfile,
+      seed,
+      startSceneId,
+      evidenceOutputDir: evidenceOutDir,
+      evidenceBaseDir: this.deps.store.storeRoot,
+      fastSmoke: false,
+      ...(options?.signal ? { signal: options.signal } : {}),
+    });
+    const evidence: PlaytestEvidence = {
+      ...rawEvidence,
+      verificationTrack: "full_gate",
+      needsFullShipCheck: rawEvidence.verificationLevel !== "gameplay_verified",
+    };
+    const gate = evaluatePromotionGate(evidence, candidateProfile, {
+      artifactDigestHex: rev.artifactDigestHex,
+      testSuiteVersion: policy.expectedSuiteVersion,
+      seed,
+      startSceneId,
+      allowFastTrackSmoke: false,
+    });
+    const passed = gate.promotable && evidence.verificationLevel === "gameplay_verified";
+    const reasons = passed
+      ? []
+      : gate.reasons.length
+        ? gate.reasons
+        : [`Full ship check requires gameplay_verified evidence (got ${evidence.verificationLevel})`];
+
+    await this.deps.store.saveEvidenceBundle(evidence);
+    safeEmit({
+      type: "playtest_finished",
+      attemptId: verificationAttemptId,
+      promotable: passed,
+      passedCount: evidence.assertions.filter((a) => a.passed).length,
+      totalCount: evidence.assertions.length,
+      durationMs: evidence.durationMs,
+      timestamp: new Date().toISOString(),
+    });
+
+    if (!passed) {
+      const failedFrames = await readPlaytestFailedFrames(
+        evidence,
+        evidenceOutDir,
+        this.deps.store.storeRoot,
+      );
+      const failedDiagnosis = formatPlaytestFailureDiagnosisZh({
+        stage: "playtest",
+        reasons,
+        evidence,
+        frames: failedFrames,
+        candidateSourceRev: rev.sourceRev,
+        candidateDigestHex: rev.artifactDigestHex,
+      });
+      return {
+        revision: rev,
+        promotable: false,
+        evidence,
+        reasons,
+        failedDiagnosis,
+      };
+    }
+
+    const updatedRevision = this.deps.ledger.recordFullShipVerification({
+      projectId,
+      revision: rev.revision,
+      evidence,
+      seed,
+      startSceneId,
+      attemptId: verificationAttemptId,
+      expectedTestSuiteVersion: this.deps.playtest.suiteVersion,
+    });
+    return {
+      revision: updatedRevision,
+      promotable: true,
+      evidence: { ...evidence, verificationTrack: "full_gate", needsFullShipCheck: false },
+      reasons: [],
     };
   }
 }
@@ -1600,6 +1868,25 @@ export async function readDesignConstraintsFromSourceRev(
   const raw = await source.readFile("design-constraints.json", 1024 * 1024);
   if (raw === null) return null;
   return DesignConstraintsSchema.parse(JSON.parse(raw.toString("utf8")));
+}
+
+async function listChangedSourceFiles(store: LocalCasStore, previous: string, next: string): Promise<string[]> {
+  if (previous === next) return [];
+  const [before, after] = await Promise.all([
+    store.openSourceSnapshot(previous),
+    store.openSourceSnapshot(next),
+  ]);
+  const beforeMap = new Map(before.files.map((entry) => [entry.path, `${entry.sha256Hex}:${entry.bytes}`]));
+  const afterMap = new Map(after.files.map((entry) => [entry.path, `${entry.sha256Hex}:${entry.bytes}`]));
+  const changed: string[] = [];
+  for (const [filePath, sig] of afterMap) {
+    if (beforeMap.get(filePath) !== sig) changed.push(filePath);
+  }
+  for (const filePath of beforeMap.keys()) {
+    if (!afterMap.has(filePath)) changed.push(filePath);
+  }
+  changed.sort();
+  return changed;
 }
 
 async function changesOnlyDesignConstraints(store: LocalCasStore, previous: string, next: string): Promise<boolean> {

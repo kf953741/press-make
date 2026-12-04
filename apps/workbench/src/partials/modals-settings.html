@@ -1,0 +1,770 @@
+<!-- Capability-Driven Settings Modal: AI (Agent + Providers) & Local Engines -->
+<div class="modal-backdrop" id="ai-settings-modal" aria-hidden="true">
+  <div class="modal-card modal-card-settings" role="dialog" aria-modal="true" aria-labelledby="ai-modal-title">
+    <div class="modal-head">
+      <div>
+        <h3 id="ai-modal-title">设置</h3>
+        <p class="modal-sub" id="settings-context-hint">管理 AI 对话、生图、配音与本地游戏引擎</p>
+      </div>
+      <button class="icon-btn" id="btn-close-ai-modal" type="button" title="关闭">×</button>
+    </div>
+
+    <div class="settings-layout">
+      <aside class="settings-sidebar" id="ai-modal-tabs" aria-label="设置分类">
+        <div class="settings-nav-group">
+          <div class="settings-nav-label">AI</div>
+          <button class="modal-tab settings-nav-item active" data-settings-tab="agent" type="button">
+            <div class="settings-nav-top">
+              <span class="settings-nav-title">Agent</span>
+              <span class="settings-nav-badge" id="nav-badge-agent">未配置</span>
+            </div>
+            <span class="settings-nav-sub">对话引擎 · 模型 · 思考力度</span>
+          </button>
+          <button class="modal-tab settings-nav-item" data-settings-tab="providers" type="button">
+            <div class="settings-nav-top">
+              <span class="settings-nav-title">服务商</span>
+              <span class="settings-nav-badge" id="nav-badge-providers">0 已连接</span>
+            </div>
+            <span class="settings-nav-sub">默认模型 · 独立密钥 · 自定义网关</span>
+          </button>
+        </div>
+
+        <div class="settings-nav-divider" id="ai-nav-divider-local-engines"></div>
+
+        <div class="settings-nav-group" id="ai-nav-group-local-engines">
+          <div class="settings-nav-label">本地引擎</div>
+          <button class="modal-tab settings-nav-item" data-settings-tab="godot-4" type="button">
+            <div class="settings-nav-top">
+              <span class="settings-nav-title">Godot 4</span>
+              <span class="settings-nav-badge" id="nav-badge-godot">按需检测</span>
+            </div>
+            <span class="settings-nav-sub">本地路径与 Web 模板</span>
+          </button>
+          <p class="settings-sidebar-note">Phaser 2D 与 Three.js 3D 已内置于应用，无需额外安装或配置。</p>
+        </div>
+
+        <div class="settings-nav-divider"></div>
+
+        <div class="settings-nav-group">
+          <div class="settings-nav-label">工作流与维护</div>
+          <button class="modal-tab settings-nav-item" data-settings-tab="mcp" type="button">
+            <div class="settings-nav-top">
+              <span class="settings-nav-title">外部 Agent (MCP)</span>
+              <span class="settings-nav-badge" id="nav-badge-mcp">15 工具</span>
+            </div>
+            <span class="settings-nav-sub">Claude Code · Codex · Cursor</span>
+          </button>
+          <button class="modal-tab settings-nav-item" data-settings-tab="diagnostics" type="button">
+            <div class="settings-nav-top">
+              <span class="settings-nav-title">诊断与关于</span>
+              <span class="settings-nav-badge" id="nav-badge-diagnostics">v0.1.0</span>
+            </div>
+            <span class="settings-nav-sub">运行信息 · 脱敏诊断包</span>
+          </button>
+          <button class="modal-tab settings-nav-item" id="ai-tab-studio" data-settings-tab="studio" type="button">
+            <div class="settings-nav-top">
+              <span class="settings-nav-title" data-i18n="studio.nav">工坊设置 / 扩展</span>
+              <span class="settings-nav-badge" id="nav-badge-studio">zh-CN</span>
+            </div>
+            <span class="settings-nav-sub" data-i18n="studio.navDetail">语言 · 联机服务 · 插件 · 更新</span>
+          </button>
+        </div>
+      </aside>
+
+      <div class="settings-content">
+        <!-- Panel 1: Agent (Conversation Engine, Model, Thinking, Permissions) -->
+        <div class="modal-panel active" id="ai-panel-agent">
+          <div class="settings-pane-head">
+            <h4>Agent 对话引擎</h4>
+            <p>选择用于创作与改游的默认对话引擎、模型与思考力度；生图、配音等媒体能力可在「服务商」按能力独立指定。</p>
+          </div>
+
+          <div class="agent-engine-tabs" id="agent-engine-tabs" role="tablist" aria-label="对话引擎">
+            <button class="agent-engine-tab active" data-agent-engine="pi-byok" type="button" role="tab">
+              <span>API Key (BYOK)</span>
+              <span class="settings-nav-badge" id="nav-badge-byok">未配置</span>
+            </button>
+            <button class="agent-engine-tab" data-agent-engine="codex-cli" type="button" role="tab">
+              <span>本机 Codex CLI</span>
+              <span class="settings-nav-badge" id="nav-badge-codex">待检测</span>
+            </button>
+            <button class="agent-engine-tab" data-agent-engine="claude-code" type="button" role="tab">
+              <span>本机 Claude Code CLI</span>
+              <span class="settings-nav-badge" id="nav-badge-claude">待检测</span>
+            </button>
+          </div>
+
+          <!-- Sub-panel 1a: Local Codex CLI -->
+          <div class="agent-subpanel" id="ai-panel-codex">
+            <section class="settings-section-card">
+              <div class="codex-status-row" id="codex-status-box">
+                <strong id="codex-status-title">正在检测本机 Codex CLI…</strong>
+                <button class="outline-btn" id="btn-codex-recheck" type="button">重新检测</button>
+              </div>
+              <p id="codex-status-detail" class="agent-muted">自动复用你本机已登录的 Codex / ChatGPT 订阅，不读取也不会复制凭据。</p>
+              <div class="settings-divider"></div>
+              <div class="settings-toggle-stack">
+                <label class="toggle-row">
+                  <input type="checkbox" id="chk-codex-enabled" />
+                  <span>启用本机 Codex 作为对话改游引擎</span>
+                </label>
+                <label class="toggle-row">
+                  <input type="checkbox" id="chk-codex-image" checked />
+                  <span>启用 Codex 图片生成能力（可在「服务商 → 默认模型」中选用）</span>
+                </label>
+              </div>
+            </section>
+
+            <section class="settings-section-card">
+              <div class="settings-section-head">
+                <span class="settings-section-title">默认模型与思考深度</span>
+              </div>
+              <div class="field-grid">
+                <label class="field-label">
+                  <span>Codex 模型</span>
+                  <select id="sel-codex-model" class="text-field"></select>
+                </label>
+                <label class="field-label">
+                  <span>思考深度</span>
+                  <select id="sel-codex-effort" class="text-field">
+                    <option value="">默认</option>
+                    <option value="low">low（最快）</option>
+                    <option value="medium">medium</option>
+                    <option value="high">high</option>
+                    <option value="xhigh">xhigh</option>
+                    <option value="max">max</option>
+                  </select>
+                </label>
+                <label class="field-label">
+                  <span>响应速度（Codex Speed）</span>
+                  <select id="sel-codex-speed" class="text-field">
+                    <option value="">普通（默认）</option>
+                    <option value="priority">Fast（约 2x 速度，更高用量）</option>
+                    <option value="ultrafast">Ultra Fast（极速，视模型支持）</option>
+                  </select>
+                </label>
+              </div>
+            </section>
+
+            <details class="advanced-loc-details" id="codex-mcp-box">
+              <summary>
+                <span>高级权限与自定义路径</span>
+                <span class="secret-badge" id="codex-capabilities-badge">标准能力</span>
+              </summary>
+              <div class="advanced-settings-fields">
+                <div class="field-grid">
+                  <label class="field-label">
+                    <span>网页检索（web_search）</span>
+                    <select id="sel-codex-websearch" class="text-field">
+                      <option value="cached">cached（缓存检索，推荐）</option>
+                      <option value="live">live（实时联网搜索）</option>
+                      <option value="disabled">disabled（完全关闭）</option>
+                    </select>
+                  </label>
+                  <label class="field-label">
+                    <span>沙箱 Shell 网络权限</span>
+                    <select id="sel-codex-network" class="text-field">
+                      <option value="disabled">disabled（默认离线沙箱）</option>
+                      <option value="project-allowed">project-allowed（允许项目内网络）</option>
+                    </select>
+                  </label>
+                </div>
+
+                <div class="field-label">
+                  <span>外部 MCP 白名单（默认全关，递归挂载 Press Make 已被禁止）</span>
+                  <div class="codex-mcp-list" id="codex-mcp-list">
+                    <span class="agent-muted">检测本机 Codex 配置后显示可选外部 MCP 服务器…</span>
+                  </div>
+                </div>
+
+                <label class="field-label">
+                  <span>自定义 Codex 可执行路径（可选，留空自动发现）</span>
+                  <input id="inp-codex-binary" class="text-field" type="text" placeholder="/opt/homebrew/bin/codex" />
+                </label>
+              </div>
+            </details>
+          </div>
+
+          <!-- Sub-panel 1b: Dedicated API Key Management (BYOK) -->
+          <div class="agent-subpanel active" id="ai-panel-byok">
+            <section class="settings-section-card">
+              <div class="settings-section-head">
+                <span class="settings-section-title">1. 选择模型服务商</span>
+                <span class="settings-section-hint">各服务商 Key 独立保存，也可在「服务商」添加自定义网关</span>
+              </div>
+              <div class="byok-provider-grid" id="byok-provider-grid"></div>
+              <select id="sel-byok-preset" class="hidden" aria-hidden="true"></select>
+            </section>
+
+            <section class="settings-section-card">
+              <div class="settings-section-head">
+                <span class="settings-section-title" id="byok-secret-section-title">2. API Key</span>
+                <span class="secret-badge" id="byok-key-badge">未保存</span>
+              </div>
+              <div class="secret-row">
+                <input id="inp-byok-secret" class="text-field" type="password" autocomplete="off" placeholder="粘贴 API Key，点右侧保存并自动拉取模型…" />
+                <button class="primary-btn byok-inline-save-btn hidden" id="btn-byok-save-fetch" type="button">保存并拉取模型</button>
+                <button class="outline-btn hidden" id="btn-byok-delete-key" type="button">清除 Key</button>
+              </div>
+              <div class="byok-key-guide" id="byok-key-guide"></div>
+            </section>
+
+            <section class="settings-section-card">
+              <div class="settings-section-head">
+                <span class="settings-section-title">3. 选择模型</span>
+                <div class="byok-models-head-actions">
+                  <span class="secret-badge" id="byok-models-source">加载中…</span>
+                  <button class="outline-btn byok-refresh-btn" id="btn-byok-refresh-models" type="button">刷新模型</button>
+                </div>
+              </div>
+
+              <div class="field-grid hidden" id="byok-custom-endpoint-box">
+                <label class="field-label">
+                  <span>自定义 Base URL（兼容接口必填）</span>
+                  <input id="inp-byok-baseurl" class="text-field" type="text" placeholder="https://api.openai.com/v1" />
+                </label>
+                <label class="field-label">
+                  <span>接口协议</span>
+                  <select id="sel-byok-protocol" class="text-field">
+                    <option value="">跟随预设默认</option>
+                    <option value="openai-completions">OpenAI Chat Completions</option>
+                    <option value="openai-responses">OpenAI Responses</option>
+                    <option value="anthropic-messages">Anthropic Messages</option>
+                    <option value="google-generative-ai">Google Gemini</option>
+                  </select>
+                </label>
+              </div>
+
+              <div class="byok-selected-bar">
+                <div class="byok-selected-info">
+                  <span class="byok-selected-label">当前已选</span>
+                  <strong class="byok-selected-name" id="byok-selected-model-name">未选择</strong>
+                  <code class="byok-selected-id" id="byok-selected-model-id"></code>
+                </div>
+                <button class="outline-btn" id="btn-byok-test" type="button">测试连接</button>
+              </div>
+
+              <label class="byok-thinking-row">
+                <span>思考强度（按所选模型自动适配）</span>
+                <select id="sel-byok-thinking" class="text-field byok-thinking-select">
+                  <option value="">默认（自动）</option>
+                  <option value="off">关闭（off · 最快）</option>
+                  <option value="minimal">极低（minimal）</option>
+                  <option value="low">低（low · 较快）</option>
+                  <option value="medium">中（medium · 推荐）</option>
+                  <option value="high">高（high · 深度）</option>
+                  <option value="xhigh">极高（xhigh）</option>
+                  <option value="max">最大（max）</option>
+                </select>
+              </label>
+
+              <div class="byok-feedback-line hidden" id="byok-feedback-line">
+                <span id="byok-test-status" class="agent-muted"></span>
+                <span id="byok-models-warning" class="byok-models-warning"></span>
+              </div>
+
+              <input id="inp-byok-model" type="hidden" value="" />
+              <div class="byok-model-search-row">
+                <input
+                  id="inp-byok-model-search"
+                  class="text-field"
+                  type="text"
+                  autocomplete="off"
+                  placeholder="搜索模型名称或 ID（如 3.8、flash、pro、sonnet…），或直接输入自定义 ID"
+                />
+              </div>
+              <div class="byok-model-list" id="byok-model-list" role="listbox" aria-label="可选模型列表"></div>
+            </section>
+          </div>
+
+          <!-- Sub-panel 1c: Local Claude Code CLI -->
+          <div class="agent-subpanel" id="ai-panel-claude">
+            <section class="settings-section-card">
+              <div class="codex-status-row" id="claude-status-box">
+                <strong id="claude-status-title">正在检测本机 Claude Code CLI…</strong>
+                <button class="outline-btn" id="btn-claude-recheck" type="button">重新检测</button>
+              </div>
+              <p id="claude-status-detail" class="agent-muted">自动检测本机 `claude` CLI 版本与登录状态，不读取也不会复制凭据。</p>
+              <div class="settings-divider"></div>
+              <div class="settings-toggle-stack">
+                <label class="toggle-row">
+                  <input type="checkbox" id="chk-claude-enabled" />
+                  <span>启用本机 Claude Code CLI 作为对话改游引擎</span>
+                </label>
+              </div>
+            </section>
+
+            <section class="settings-section-card">
+              <div class="settings-section-head">
+                <span class="settings-section-title">模型与推理力度</span>
+              </div>
+              <div class="field-grid">
+                <label class="field-label">
+                  <span>Claude 模型</span>
+                  <select id="sel-claude-model" class="text-field"></select>
+                </label>
+                <div class="field-label">
+                  <span>推理力度（Effort）</span>
+                  <div class="effort-pill-row" id="claude-effort-pills" role="radiogroup" aria-label="Claude Code 推理力度">
+                    <button type="button" class="switcher-thinking-pill active" data-claude-effort="">默认</button>
+                    <button type="button" class="switcher-thinking-pill" data-claude-effort="low">low</button>
+                    <button type="button" class="switcher-thinking-pill" data-claude-effort="medium">medium</button>
+                    <button type="button" class="switcher-thinking-pill" data-claude-effort="high">high</button>
+                    <button type="button" class="switcher-thinking-pill" data-claude-effort="max">max</button>
+                  </div>
+                </div>
+              </div>
+            </section>
+
+            <details class="advanced-loc-details" id="claude-advanced-details">
+              <summary>高级权限与自定义路径</summary>
+              <div class="field-grid">
+                <label class="field-label">
+                  <span>权限模式（Permission Mode）</span>
+                  <select id="sel-claude-permission" class="text-field">
+                    <option value="acceptEdits">acceptEdits（自动接受工作区修改，推荐）</option>
+                    <option value="default">default（标准默认权限）</option>
+                    <option value="bypassPermissions">bypassPermissions（沙箱内跳过确认）</option>
+                  </select>
+                </label>
+                <label class="field-label">
+                  <span>自定义 Claude 可执行路径（可选）</span>
+                  <input id="inp-claude-binary" class="text-field" type="text" placeholder="留空自动发现，如 /opt/homebrew/bin/claude" />
+                </label>
+              </div>
+            </details>
+          </div>
+
+          <!-- Global Custom Instructions (applies to ALL engines & projects) -->
+          <section class="settings-section-card" id="agent-global-instructions-card">
+            <div class="settings-section-head">
+              <span class="settings-section-title">全局创作指令（Custom Instructions）</span>
+              <span class="settings-section-hint">对所有项目与所有对话引擎（BYOK / Codex / Claude Code）生效</span>
+            </div>
+            <textarea
+              id="inp-global-custom-instructions"
+              class="text-field custom-instructions-textarea"
+              rows="3"
+              maxlength="4000"
+              placeholder="例如：始终用简体中文交流；偏好干净高对比的街机美学与清脆音效反馈；修改代码前优先考虑触屏与键盘双端手感…"
+            ></textarea>
+            <div class="custom-instructions-foot">
+              <span class="agent-muted" id="global-instructions-count">0 / 4000</span>
+              <button class="outline-btn" id="btn-save-global-instructions" type="button">保存全局指令</button>
+            </div>
+          </section>
+        </div>
+
+        <!-- Panel 2: Capability-Driven Providers Registry (OhMyGame-style) -->
+        <div class="modal-panel" id="ai-panel-providers">
+          <div class="providers-topbar">
+            <div class="providers-topbar-title">
+              <h4>服务商</h4>
+            </div>
+            <div class="providers-topbar-actions">
+              <input
+                id="inp-provider-search"
+                class="text-field providers-search-input"
+                type="text"
+                autocomplete="off"
+                placeholder="搜索服务商"
+              />
+              <button class="primary-btn" id="btn-provider-add" type="button">+ 添加服务商</button>
+            </div>
+          </div>
+
+          <!-- Capability Filter Pills -->
+          <div class="providers-cap-pills" id="provider-cap-filters" role="tablist" aria-label="按能力筛选服务商">
+            <button class="filter-pill active" data-cap-filter="all" type="button" role="tab" aria-selected="true">全部</button>
+            <button class="filter-pill" data-cap-filter="llm" type="button" role="tab" aria-selected="false">语言</button>
+            <button class="filter-pill" data-cap-filter="image" type="button" role="tab" aria-selected="false">图片</button>
+            <button class="filter-pill" data-cap-filter="audio" type="button" role="tab" aria-selected="false">音频</button>
+          </div>
+
+          <!-- Add Custom Provider Panel (Collapsible) -->
+          <section class="settings-section-card provider-add-card hidden" id="provider-add-card">
+            <div class="settings-section-head">
+              <span class="settings-section-title">添加自定义服务商（OpenAI 兼容 / 本地开源网关）</span>
+              <button class="icon-btn" id="btn-provider-add-close" type="button" title="收起">×</button>
+            </div>
+            <div class="field-grid">
+              <label class="field-label">
+                <span>服务商名称 *</span>
+                <input id="inp-custom-prov-name" class="text-field" type="text" maxlength="80" placeholder="例如：本地 Kokoro / ComfyUI / SiliconFlow" />
+              </label>
+              <label class="field-label">
+                <span>服务商 ID（小写 slug）*</span>
+                <input id="inp-custom-prov-id" class="text-field" type="text" maxlength="48" placeholder="自动生成，例如 local-kokoro" />
+              </label>
+            </div>
+            <div class="field-grid">
+              <label class="field-label">
+                <span>Base URL *</span>
+                <input id="inp-custom-prov-baseurl" class="text-field" type="text" placeholder="https://api.example.com/v1 或 http://127.0.0.1:8880/v1" />
+              </label>
+              <label class="field-label">
+                <span>API Key（可选）</span>
+                <input id="inp-custom-prov-key" class="text-field" type="password" autocomplete="off" placeholder="本地 127.0.0.1 / localhost 网关可留空" />
+              </label>
+            </div>
+            <p class="agent-muted" id="custom-prov-key-hint">支持任意 OpenAI 兼容中转或本机开源推理服务（如 Ollama / vLLM / Kokoro / Fish Speech）；填写 Key 将独立加密存储于系统钥匙串。</p>
+            <div class="field-label">
+              <span>支持能力（至少选一项）</span>
+              <div class="provider-cap-checks" id="custom-prov-caps">
+                <label class="cap-check-pill"><input type="checkbox" value="llm" checked /><span>语言</span></label>
+                <label class="cap-check-pill"><input type="checkbox" value="image" /><span>图片</span></label>
+                <label class="cap-check-pill"><input type="checkbox" value="speech" /><span>配音</span></label>
+              </div>
+            </div>
+            <div class="provider-proto-section" id="custom-prov-llm-fields">
+              <div class="field-grid">
+                <label class="field-label">
+                  <span>语言协议</span>
+                  <select id="sel-custom-prov-llm-proto" class="text-field">
+                    <option value="openai-completions">OpenAI Chat Completions</option>
+                    <option value="openai-responses">OpenAI Responses</option>
+                    <option value="anthropic-messages">Anthropic Messages</option>
+                    <option value="google-generative-ai">Google Gemini</option>
+                  </select>
+                </label>
+                <label class="field-label">
+                  <span>语言模型 ID（逗号分隔）</span>
+                  <input id="inp-custom-prov-llm-models" class="text-field" type="text" placeholder="例如：qwen2.5-coder:32b, deepseek-chat" />
+                </label>
+              </div>
+            </div>
+            <div class="provider-proto-section hidden" id="custom-prov-image-fields">
+              <div class="field-grid">
+                <label class="field-label">
+                  <span>生图协议</span>
+                  <select id="sel-custom-prov-image-proto" class="text-field">
+                    <option value="openai-images">OpenAI Images (/images/generations)</option>
+                    <option value="gemini-image">Gemini Image (:generateContent)</option>
+                    <option value="openrouter-chat-image">OpenRouter Chat Image</option>
+                  </select>
+                </label>
+                <label class="field-label">
+                  <span>生图模型 ID（逗号分隔）</span>
+                  <input id="inp-custom-prov-image-models" class="text-field" type="text" placeholder="例如：gpt-image-1, flux-dev" />
+                </label>
+              </div>
+            </div>
+            <div class="provider-proto-section hidden" id="custom-prov-speech-fields">
+              <div class="field-grid">
+                <label class="field-label">
+                  <span>配音协议</span>
+                  <select id="sel-custom-prov-speech-proto" class="text-field">
+                    <option value="openai-speech">OpenAI Speech (/audio/speech)</option>
+                    <option value="gemini-tts">Gemini TTS (:generateContent)</option>
+                  </select>
+                </label>
+                <label class="field-label">
+                  <span>配音模型 ID（逗号分隔）</span>
+                  <input id="inp-custom-prov-speech-models" class="text-field" type="text" placeholder="例如：kokoro-v1, tts-1" />
+                </label>
+              </div>
+              <label class="field-label">
+                <span>默认音色（可选）</span>
+                <input id="inp-custom-prov-speech-voice" class="text-field" type="text" placeholder="例如：coral、af_heart、Sadaltager" />
+              </label>
+            </div>
+            <div class="provider-form-error hidden" id="custom-prov-error" role="alert"></div>
+            <div class="provider-form-actions">
+              <button class="outline-btn" id="btn-custom-prov-cancel" type="button">取消</button>
+              <button class="primary-btn" id="btn-custom-prov-submit" type="button">保存并添加</button>
+            </div>
+          </section>
+
+          <!-- Default Models Card (OhMyGame-style Capability Defaults) -->
+          <section class="settings-section-card provider-defaults-card" id="provider-defaults-card">
+            <div class="provider-defaults-head">
+              <span class="settings-section-title">默认模型</span>
+              <p class="provider-defaults-sub">生成图片和配音时默认使用的模型，每次生成时仍可单独切换。</p>
+            </div>
+            <div class="provider-defaults-rows" id="provider-defaults-rows"></div>
+          </section>
+
+          <!-- Connected Providers Group -->
+          <section class="providers-group" id="providers-connected-section">
+            <div class="providers-group-head">
+              <span class="providers-group-title">已连接的服务商</span>
+              <span class="providers-group-count" id="providers-connected-count">0</span>
+            </div>
+            <div class="providers-card-list" id="providers-connected-list"></div>
+          </section>
+
+          <!-- Available Providers Group -->
+          <section class="providers-group" id="providers-available-section">
+            <div class="providers-group-head">
+              <span class="providers-group-title">可添加的服务商</span>
+              <span class="providers-group-count" id="providers-available-count">0</span>
+            </div>
+            <div class="providers-card-list" id="providers-available-list"></div>
+          </section>
+
+          <div class="providers-empty-state hidden" id="providers-empty-state">
+            未找到匹配的服务商，试试调整关键词或点击右上角「+ 添加服务商」接入任意兼容接口。
+          </div>
+        </div>
+
+        <!-- Panel 3: Local Godot 4 Engine & 17 MB Web Templates -->
+        <div class="modal-panel" id="ai-panel-godot">
+          <div class="settings-pane-head">
+            <h4>Godot 4 游戏引擎</h4>
+            <p>仅用于本地构建和导出 Godot 4 项目，不会改动当前的 AI 创作模型或 API Key 设置。</p>
+          </div>
+
+          <section class="settings-section-card">
+            <div class="codex-status-row">
+              <strong id="godot-status-title">正在检测本机 Godot 4…</strong>
+              <button class="outline-btn" id="btn-godot-recheck" type="button">重新检测</button>
+            </div>
+            <p id="godot-status-detail" class="agent-muted">
+              自动扫描本机 Godot 4.3+ 标准版（应用目录 / Homebrew / WinGet / Scoop / Steam），零内置二进制体积。
+            </p>
+            <div class="settings-divider"></div>
+            <div class="field-label">
+              <span>自定义 Godot 可执行路径（可选，留空自动发现）</span>
+              <div class="secret-row">
+                <input id="inp-godot-path" class="text-field" type="text" placeholder="/Applications/Godot.app/Contents/MacOS/Godot" />
+                <button class="outline-btn" id="btn-godot-pick" type="button">浏览…</button>
+                <button class="outline-btn" id="btn-godot-save-path" type="button">应用路径</button>
+              </div>
+            </div>
+          </section>
+
+          <section class="settings-section-card">
+            <div class="secret-head">
+              <span class="settings-section-title">Godot Web 导出模板（HTTP Range 精简提取，仅约 17 MB）</span>
+              <span class="secret-badge" id="godot-tpl-badge">检测中</span>
+            </div>
+            <p class="agent-muted" id="godot-tpl-detail">仅提取单线程 Web 发布模板，比完整 1 GB 模板包节省 98% 流量与磁盘。</p>
+            <div class="progress-wrap hidden" id="godot-tpl-progress-wrap">
+              <div class="progress-track">
+                <div class="progress-fill" id="godot-tpl-progress-fill" style="width:0%"></div>
+              </div>
+              <span class="agent-muted" id="godot-tpl-progress-text">正在下载…</span>
+            </div>
+            <div class="test-conn-row">
+              <button class="outline-btn" id="btn-godot-install-tpl" type="button">一键下载 Web 模板（约 17 MB）</button>
+              <button class="outline-btn hidden" id="btn-godot-cancel-tpl" type="button">取消下载</button>
+            </div>
+          </section>
+        </div>
+
+        <!-- Panel 4: External Agent MCP Server (Zero-Daemon Local Stdio) -->
+        <div class="modal-panel" id="ai-panel-mcp">
+          <div class="settings-pane-head">
+            <h4>外部 Agent 接入（Press Make 本地 MCP Server）</h4>
+            <p>
+              通过零常驻进程本地 stdio MCP（<code>pressmake mcp</code>），让外部 Claude Code、Codex CLI、Cursor
+              等直接调用 Press Make 的 15 项工坊工具，所有代码与素材写入仍强制经过独立隔离沙箱与双端自动试玩验收门禁。
+            </p>
+          </div>
+
+          <section class="settings-section-card">
+            <div class="settings-section-head">
+              <span class="settings-section-title">当前目标项目目录</span>
+              <span class="secret-badge">15 项标准 MCP 工具</span>
+            </div>
+            <code class="mcp-snippet-pre" id="mcp-workspace-label">请先打开一个项目，或将命令中的路径替换为你的 Press Make 项目目录</code>
+          </section>
+
+          <p id="mcp-cli-prerequisite" class="settings-section-card hidden" role="status"></p>
+
+          <section class="mcp-snippet-card">
+            <div class="mcp-snippet-head">
+              <span class="settings-section-title">Claude Code CLI（一行接入）</span>
+              <button class="outline-btn" id="btn-copy-mcp-claude" type="button">复制命令</button>
+            </div>
+            <pre class="mcp-snippet-pre" id="mcp-claude-pre"></pre>
+          </section>
+
+          <section class="mcp-snippet-card">
+            <div class="mcp-snippet-head">
+              <span class="settings-section-title">Codex CLI（一行接入）</span>
+              <button class="outline-btn" id="btn-copy-mcp-codex" type="button">复制命令</button>
+            </div>
+            <pre class="mcp-snippet-pre" id="mcp-codex-pre"></pre>
+          </section>
+
+          <section class="mcp-snippet-card">
+            <div class="mcp-snippet-head">
+              <span class="settings-section-title">通用 mcp.json（Cursor / Windsurf / Cline 等）</span>
+              <button class="outline-btn" id="btn-copy-mcp-json" type="button">复制 JSON</button>
+            </div>
+            <pre class="mcp-snippet-pre" id="mcp-json-pre"></pre>
+          </section>
+        </div>
+
+        <!-- Panel 5: Diagnostics & About -->
+        <div class="modal-panel" id="ai-panel-diagnostics">
+          <div class="settings-pane-head">
+            <h4>诊断与关于</h4>
+            <p>查看本机 Electron / Chromium / Node 运行环境、加密钥匙串状态，并可一键导出不含任何密钥或源码的脱敏诊断包。</p>
+          </div>
+
+          <section class="diag-summary-card">
+            <div class="settings-section-head">
+              <span class="settings-section-title">本机运行摘要</span>
+            </div>
+            <div class="diag-kv-grid" id="diag-summary-grid"></div>
+          </section>
+
+          <section class="settings-section-card">
+            <div class="settings-section-head">
+              <span class="settings-section-title">脱敏问题排查诊断包</span>
+              <span class="secret-badge">零密钥 · 零源码 · 零聊天记录</span>
+            </div>
+            <p class="agent-muted">
+              诊断包仅包含应用版本、系统与架构、引擎与 CLI 可用性状态及当前项目引擎摘要，自动剥离所有 API Key、登录凭据、源码文件与绝对路径。
+            </p>
+            <div class="test-conn-row">
+              <button class="primary-btn" id="btn-export-diagnostics-zip" type="button">导出脱敏诊断包 (.zip)</button>
+              <span class="agent-muted" id="diag-export-status"></span>
+            </div>
+          </section>
+        </div>
+
+        <!-- Panel 6: Studio Productization (i18n, Game Services Opt-In, Plugins, Updates) -->
+        <div class="modal-panel" id="ai-panel-studio">
+          <div class="settings-pane-head">
+            <h4 data-i18n="studio.panelTitle">工坊设置与扩展</h4>
+            <p data-i18n="studio.panelDetail">管理界面语言、按项目开启的本地联机与云存档测试服务、声明式插件扩展以及应用版本更新检查。</p>
+          </div>
+
+          <section class="settings-section-card">
+            <div class="settings-section-head">
+              <span class="settings-section-title" data-i18n="settings.language">界面语言</span>
+              <span class="secret-badge" id="studio-locale-badge">zh-CN</span>
+            </div>
+            <label class="field-label">
+              <span data-i18n="studio.localeHint">选择工作台显示语言（默认简体中文，即时切换并记忆到本地偏好）</span>
+              <select id="sel-studio-locale" class="text-field">
+                <option value="zh-CN" data-i18n="settings.languageZh">简体中文 (zh-CN)</option>
+                <option value="en-US" data-i18n="settings.languageEn">English (en-US)</option>
+              </select>
+            </label>
+          </section>
+
+          <section class="settings-section-card">
+            <div class="settings-section-head">
+              <span class="settings-section-title" data-i18n="studio.gameTitle">联机与云存档本地服务（默认关闭）</span>
+              <span class="secret-badge" id="game-services-status-badge" data-i18n="studio.gameOff">默认关闭</span>
+            </div>
+            <p class="agent-muted" data-i18n="studio.gameHelp">
+              开启后仅为当前项目开放本机回环（127.0.0.1）联机房间与云存档测试代理，不访问任何公网服务；切换或关闭项目后自动撤销授权。
+            </p>
+            <label class="toggle-row studio-optin-row">
+              <input type="checkbox" id="chk-game-services-optin" />
+              <span data-i18n="studio.gameToggle">为当前项目启用本地联机与云存档服务</span>
+            </label>
+            <div class="studio-service-detail" id="game-services-detail"></div>
+          </section>
+
+          <section class="settings-section-card" id="studio-engine-plugins-card">
+            <div class="settings-section-head">
+              <span class="settings-section-title" data-i18n="studio.enginePluginsTitle">引擎扩展插件</span>
+              <span class="secret-badge" id="plugin-godot4-badge" data-i18n="studio.pluginDisabled">未启用</span>
+            </div>
+            <p class="agent-muted" id="plugin-godot4-detail" data-i18n="studio.enginePluginsHelp">
+              Phaser 2D 与 Three.js 3D 已内置开箱即用。如需本机 Godot 4 原生引擎，可按需开启此扩展。
+            </p>
+            <label class="toggle-row studio-optin-row">
+              <input type="checkbox" id="chk-plugin-godot4" />
+              <span data-i18n="studio.pluginGodot4Toggle">Godot 4 原生引擎插件</span>
+            </label>
+          </section>
+
+          <section class="settings-section-card">
+            <div class="settings-section-head">
+              <span class="settings-section-title" data-i18n="settings.plugins">插件扩展</span>
+              <span class="secret-badge" id="plugins-count-badge">0 个已加载</span>
+            </div>
+            <p class="agent-muted" data-i18n="studio.pluginsHelp">
+              扫描项目 .pressmake/plugins 与用户插件目录，展示声明式插件的权限与校验结果。
+            </p>
+            <div class="test-conn-row">
+              <button class="outline-btn" id="btn-refresh-plugins" type="button" data-i18n="studio.pluginsRefresh">刷新插件列表</button>
+              <span class="agent-muted" id="plugins-status-hint"></span>
+            </div>
+            <div class="plugins-installed-list" id="plugins-installed-list"></div>
+          </section>
+
+          <section class="settings-section-card">
+            <div class="settings-section-head">
+              <span class="settings-section-title" data-i18n="settings.updates">版本更新</span>
+              <span class="secret-badge" id="app-update-version-badge">v0.1.0</span>
+            </div>
+            <p class="agent-muted" data-i18n="studio.updateHelp">
+              仅在手动触发或允许检查时以只读方式查询官方发布版本元数据，不自动下载或静默覆盖可执行文件。
+            </p>
+            <div class="test-conn-row">
+              <button class="primary-btn" id="btn-check-app-updates" type="button" data-i18n="studio.updateCheck">检查新版本</button>
+              <span class="agent-muted" id="app-update-status"></span>
+            </div>
+            <div class="app-update-result hidden" id="app-update-result"></div>
+          </section>
+        </div>
+      </div>
+    </div>
+
+    <div class="modal-foot">
+      <span class="agent-muted" id="ai-modal-foot-hint">保存后立即应用当前设置</span>
+      <div style="display:flex;gap:8px;">
+        <button class="outline-btn" id="btn-ai-cancel" type="button">取消</button>
+        <button class="primary-btn" id="btn-ai-save-apply" type="button">保存并应用</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- M10: $skill Studio Modal (Inspect Built-in & Create/Edit Project Custom Skills) -->
+<div class="modal-backdrop" id="skills-studio-modal" aria-hidden="true">
+  <div class="modal-card modal-card-wide" role="dialog" aria-modal="true" aria-labelledby="skills-modal-title">
+    <div class="modal-head">
+      <div>
+        <h3 id="skills-modal-title">$skill 游戏制作技能工坊</h3>
+        <p class="modal-sub">在输入框键入 <code>$技能名</code> 即可按需注入专业游戏策划/手感/美术规范，也支持创建项目专属自定义技能</p>
+      </div>
+      <div style="display:flex;align-items:center;gap:8px;">
+        <button class="primary-btn" id="btn-skill-new" type="button">+ 新建项目技能</button>
+        <button class="icon-btn" id="btn-close-skills-modal" type="button" title="关闭">×</button>
+      </div>
+    </div>
+    <div class="modal-body skills-studio-body">
+      <aside class="skills-list-pane" id="skills-studio-list"></aside>
+      <div class="skills-detail-pane">
+        <div class="skills-detail-head">
+          <span class="secret-badge" id="skill-editor-scope-badge">内置工坊技能</span>
+          <div style="display:flex;gap:6px;">
+            <button class="outline-btn" id="btn-skill-insert-composer" type="button">插入到输入框</button>
+            <button class="danger-btn hidden" id="btn-skill-delete" type="button">删除技能</button>
+          </div>
+        </div>
+        <div class="field-grid">
+          <label class="field-label">
+            <span>技能短名（$slug，小写字母/数字/短横线）</span>
+            <input id="inp-skill-slug" class="text-field" type="text" maxlength="48" placeholder="例如：boss-pattern-design" />
+          </label>
+          <label class="field-label">
+            <span>显示名称</span>
+            <input id="inp-skill-name" class="text-field" type="text" maxlength="80" placeholder="例如：Boss 阶段与弹幕设计" />
+          </label>
+        </div>
+        <label class="field-label">
+          <span>一句话简介（用于 $ 自动补全检索）</span>
+          <input id="inp-skill-desc" class="text-field" type="text" maxlength="400" placeholder="例如：定义 Boss 多阶段血条、预警红圈与无敌帧节奏…" />
+        </label>
+        <label class="field-label">
+          <span>技能规范正文（Markdown）</span>
+          <textarea id="inp-skill-body" class="text-field skill-body-textarea" rows="10" placeholder="# 技能要点&#10;- 在此编写需要 AI 在调用该技能时严格遵循的设计与代码规范…"></textarea>
+        </label>
+        <div class="skills-detail-foot">
+          <span class="agent-muted" id="skill-editor-hint">项目自定义技能保存在 .pressmake/skills/&lt;slug&gt;/SKILL.md，即时生效且不干扰版本回退</span>
+          <button class="primary-btn hidden" id="btn-skill-save" type="button">保存项目技能</button>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>

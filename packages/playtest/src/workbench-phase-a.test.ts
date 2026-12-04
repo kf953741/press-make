@@ -72,6 +72,8 @@ afterAll(async () => { await browser?.close(); });
 
 async function openWorkbench(opts: {
   aiReady?: boolean;
+  uiMode?: "creator" | "developer";
+  godotEnabled?: boolean;
   history?: number;
   hasProject?: boolean;
   revision?: number;
@@ -299,7 +301,12 @@ async function openWorkbench(opts: {
       },
     });
   }, { opts, gameOrigin: GAME_ORIGIN, session: SESSION, png: `data:image/png;base64,${PNG}` });
-  await page.goto(WORKBENCH_ORIGIN);
+  await page.addInitScript(({ godotEnabled }) => {
+    if (godotEnabled) localStorage.setItem("pressmake.plugin.godot-4", "1");
+    else localStorage.removeItem("pressmake.plugin.godot-4");
+  }, { godotEnabled: Boolean(opts.godotEnabled) });
+  const targetUrl = opts.uiMode ? `${WORKBENCH_ORIGIN}/?uiMode=${opts.uiMode}` : WORKBENCH_ORIGIN;
+  await page.goto(targetUrl);
   await page.evaluate(() => (window as FixtureWindow).__PM_WORKBENCH_TEST__.waitForInit());
   return page;
 }
@@ -311,7 +318,7 @@ async function send(text: string): Promise<void> {
 }
 
 it("keeps composer text, image and object selection through blocked sends until the host starts the turn", async () => {
-  await openWorkbench();
+  await openWorkbench({ uiMode: "developer" });
   const composer = page.locator("#composer-input");
   const attachment = page.locator("#composer-attachments-row img");
   const chip = page.locator("#composer-selection-chip");
@@ -641,7 +648,7 @@ async function completeAiEdit(): Promise<void> {
 
 describe("Phase B — Quiet Workbench and creator flow", () => {
   it("keeps secondary stage tools in More and surfaces live errors and warnings in both themes", async () => {
-    await openWorkbench();
+    await openWorkbench({ uiMode: "developer" });
     const more = page.locator("#btn-stage-more");
     const popover = page.locator("#stage-more-popover");
     const secondary = ["lan-preview", "capture-cover", "record-clip", "console-toggle", "diagnostics-toggle"];
@@ -677,7 +684,7 @@ describe("Phase B — Quiet Workbench and creator flow", () => {
   });
 
   it("opens the full template gallery from the primary play-first action", async () => {
-    await openWorkbench({ hasProject: false });
+    await openWorkbench({ hasProject: false, godotEnabled: true });
     expect(await page.locator("#welcome-quick-templates .welcome-quick-card").count()).toBe(3);
     expect(await page.locator("#btn-welcome-start").getAttribute("class")).toBe("primary-btn");
     expect(await page.locator("#btn-welcome-new").getAttribute("class")).toBe("outline-btn");
@@ -862,7 +869,7 @@ describe("Phase B — Quiet Workbench and creator flow", () => {
   });
 
   it("returns to Welcome home and game title screen in one click and surfaces inline adopt errors", async () => {
-    await openWorkbench({ assets: true, imageReady: true });
+    await openWorkbench({ assets: true, imageReady: true, uiMode: "developer" });
     // 1. One-click return to Press Make Welcome home screen & resume current project
     await page.locator("#btn-rail-home").click();
     await expect.poll(() => page.locator("#welcome-overlay").isVisible()).toBe(true);
@@ -1053,8 +1060,39 @@ describe("Phase B — Quiet Workbench and creator flow", () => {
     expect(savedTiers).toEqual(["priority", "ultrafast"]);
   });
 
-  it("keeps all composer footer controls inside .chat-pane without overlapping #quick-tune-strip across viewports", async () => {
+  it("defaults to ultra-clean Creator Mode hiding dev-only controls and switches cleanly to Developer Mode", async () => {
     await openWorkbench({ aiReady: true, readyCli: "codex", tuning });
+    expect(await page.evaluate(() => document.documentElement.dataset.uiMode)).toBe("creator");
+    for (const devSel of [
+      "#btn-composer-skills",
+      "#btn-composer-enhance",
+      "#btn-composer-effort",
+      "#composer-mode-seg",
+      "#btn-chat-compact",
+      '[data-tab="code"]',
+      '[data-tab="diff"]',
+      "#btn-inspector-toggle",
+      "#btn-clip-studio",
+      "#btn-ab-toggle",
+    ]) {
+      expect(await page.locator(devSel).isVisible(), `${devSel} hidden in creator mode`).toBe(false);
+    }
+    expect(await page.locator("#btn-composer-send").isVisible()).toBe(true);
+    expect(await page.locator("#btn-composer-attach").isVisible()).toBe(true);
+    expect(await page.locator("#btn-export-zip").textContent()).toContain("分享");
+
+    await page.locator("#btn-ui-mode-toggle").click();
+    expect(await page.evaluate(() => document.documentElement.dataset.uiMode)).toBe("developer");
+    expect(await page.locator('[data-tab="code"]').isVisible()).toBe(true);
+    expect(await page.locator("#btn-composer-skills").isVisible()).toBe(true);
+    await page.locator('[data-tab="code"]').click();
+    await page.locator("#btn-ui-mode-toggle").click();
+    expect(await page.evaluate(() => document.documentElement.dataset.uiMode)).toBe("creator");
+    expect(await page.locator('[data-tab="game"]').getAttribute("class")).toContain("active");
+  });
+
+  it("keeps all composer footer controls inside .chat-pane without overlapping #quick-tune-strip across viewports", async () => {
+    await openWorkbench({ aiReady: true, readyCli: "codex", tuning, uiMode: "developer" });
     const controls = [
       "#btn-composer-ai",
       "#btn-composer-skills",

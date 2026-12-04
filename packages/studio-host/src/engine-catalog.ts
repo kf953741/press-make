@@ -26,3 +26,5 @@ export function inferEngineIdForSkeleton(skeletonId?: string): "phaser-2d" | "th
 export function defaultSkeletonForEngine(engineId: string): string {
   return (STUDIO_ENGINE_CATALOG.find(item => item.engineId === engineId) ?? STUDIO_ENGINE_CATALOG[0]!).defaultSkeletonId;
 }
+
+export * from "./engine-plugins.js";

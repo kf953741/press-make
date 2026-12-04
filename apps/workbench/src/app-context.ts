@@ -12,6 +12,7 @@ import type { createExportPopover } from "./exports.js";
 import type { createStreamView } from "./stream-view.js";
 import type { createTurnController } from "./turns.js";
 import type { createSettingsModal } from "./settings-modal.js";
+import type { UiModeController } from "./ui-mode.js";
 
 export interface WorkbenchShell {
   showToast(message: string, durationMs?: number): void;
@@ -30,6 +31,7 @@ export interface WorkbenchAppContext {
   readonly stage: SingleStageController;
   readonly state: WorkbenchState;
   readonly shell: WorkbenchShell;
+  readonly uiMode: UiModeController;
   readonly projects: ReturnType<typeof createProjectsWorkspace>;
   readonly preview: ReturnType<typeof createPreviewStage>;
   readonly tuning: ReturnType<typeof createTuningPanel>;

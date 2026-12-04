@@ -1,0 +1,198 @@
+<!-- 2. Quiet Creation Stream -->
+<section class="chat-pane">
+  <div class="pane-header">
+    <span class="pane-header-left">
+      <span data-i18n="stream.title">创作流</span>
+    </span>
+    <div class="pane-header-actions">
+      <button class="quiet-btn pane-header-btn" id="btn-chat-compact" data-dev-only="true" type="button" title="整理并压缩早期对话记忆，让 AI 更聚焦且省额度" data-i18n="stream.compact" disabled>
+        整理记忆
+      </button>
+      <button class="quiet-btn pane-header-btn" id="btn-chat-new" type="button" title="开启全新对话（当前游戏版本和成果会完整保留）" data-i18n="stream.newChat" disabled>
+        新对话
+      </button>
+    </div>
+  </div>
+
+  <div class="turn-progress-banner" id="turn-progress-banner">
+    <div class="turn-progress-text">
+      <span class="status-dot pulse"></span>
+      <span id="turn-progress-label" data-i18n="stream.turnRunning">正在准备更新，当前版本仍可继续试玩…</span>
+    </div>
+    <button class="outline-btn" id="btn-cancel-turn" data-i18n="stream.cancel" style="height:21px;padding:0 7px;font-size:10px;">
+      取消
+    </button>
+  </div>
+
+  <div class="chat-scroll" id="chat-scroll"></div>
+
+  <!-- Always Visible IME-Safe Bottom Composer -->
+  <div class="composer-wrap">
+    <!-- Quick Model Switcher Popover (anchored above composer) -->
+    <div class="model-switcher-popover hidden" id="model-switcher-popover" role="dialog" aria-label="快速切换模型">
+      <div class="model-switcher-head">
+        <input
+          id="inp-switcher-search"
+          class="text-field model-switcher-search"
+          type="text"
+          placeholder="搜索可用模型（如 3.8、flash、sonnet…）"
+          autocomplete="off"
+        />
+        <button class="icon-btn" id="btn-switcher-refresh" type="button" title="刷新在线模型列表">↻</button>
+        <button class="outline-btn model-switcher-settings-btn" id="btn-switcher-open-settings" type="button" title="管理 API Key 与本地引擎">设置</button>
+      </div>
+      <div class="model-switcher-list" id="model-switcher-list" role="menu"></div>
+      <div class="model-switcher-foot" id="model-switcher-foot">
+        <div class="model-switcher-foot-row">
+          <span class="model-switcher-foot-label">思考强度</span>
+          <div class="model-switcher-thinking-pills" id="model-switcher-thinking-pills" role="radiogroup" aria-label="思考强度"></div>
+        </div>
+        <div class="model-switcher-foot-row hidden" id="model-switcher-speed-row">
+          <span class="model-switcher-foot-label">响应速度</span>
+          <div class="model-switcher-thinking-pills" id="model-switcher-speed-pills" role="radiogroup" aria-label="Codex 响应速度"></div>
+        </div>
+      </div>
+    </div>
+
+    <!-- M10: $skill Autocomplete Popover (anchored above composer) -->
+    <div class="skill-mention-popover hidden" id="skill-mention-popover" role="listbox" aria-label="调用专业游戏技能 ($skill)">
+      <div class="skill-mention-head">
+        <span>调用游戏制作技能（↑↓ 选择 · Enter/Tab 插入）</span>
+        <button class="text-link" id="btn-mention-manage-skills" type="button">管理 / 新建</button>
+      </div>
+      <div class="skill-mention-list" id="skill-mention-list"></div>
+    </div>
+
+    <!-- Wave 4: Retry-After Countdown & Prompt Queue -->
+    <div class="composer-retry-banner hidden" id="composer-retry-banner" role="status" aria-live="polite">
+      <span class="composer-retry-text" id="composer-retry-text"></span>
+      <button class="outline-btn composer-retry-cancel-btn" id="btn-cancel-auto-retry" type="button" data-i18n="composer.retryCancel">取消自动重试</button>
+    </div>
+    <div class="composer-queue-bar hidden" id="composer-queue-bar" aria-label="待发送提示队列" data-i18n-aria-label="composer.queueAria">
+      <div class="composer-queue-head">
+        <span class="composer-queue-title" id="composer-queue-title">待发送队列 (0)</span>
+        <button class="text-link" id="btn-clear-prompt-queue" type="button" data-i18n="composer.queueClear">清空队列</button>
+      </div>
+      <div class="composer-queue-list" id="composer-queue-list"></div>
+    </div>
+
+    <div class="composer" id="composer-box">
+      <div class="composer-plan-banner hidden" id="composer-plan-banner" role="status">
+        <span data-i18n="composer.planBanner">规划模式：AI 会先整理修改方案并向你确认，批准前不会改动当前游戏</span>
+      </div>
+      <div class="composer-selection-chip" id="composer-selection-chip">
+        <span id="composer-selection-label">已选对象</span>
+        <button class="text-link" id="btn-clear-composer-selection" type="button">清除</button>
+      </div>
+      <div class="composer-attachments-row hidden" id="composer-attachments-row"></div>
+      <textarea
+        id="composer-input"
+        class="composer-input"
+        rows="2"
+        placeholder="说说你想怎么改游戏，例如「让角色跑更快、加一个双段跳」…（支持贴图或点选右侧画面元素）"
+        data-i18n-placeholder="composer.placeholderExecute"
+      ></textarea>
+      <div class="composer-foot">
+        <div class="composer-foot-left">
+          <button class="composer-ai-btn" id="btn-composer-ai" type="button" title="一键切换模型或配置 AI 引擎（BYOK / Codex / Claude Code）">
+            <span class="status-dot" id="composer-ai-dot"></span>
+            <span id="composer-mode-label">未连接 AI · 点击设置</span>
+            <span class="composer-ai-caret hidden" id="composer-ai-caret" aria-hidden="true">▾</span>
+          </button>
+          <span class="composer-cost" id="composer-cost-label"></span>
+        </div>
+        <div class="composer-foot-right">
+          <div class="composer-tools-group">
+            <button
+              class="quiet-btn composer-skills-btn"
+              id="btn-composer-skills"
+          data-dev-only="true"
+              type="button"
+              title="插入专业游戏制作技能（输入框键入 $技能名 也可快速唤起）"
+            >
+              <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M8 2l1.4 3.4L13 6.8l-3.6 1.4L8 11.6 6.6 8.2 3 6.8l3.6-1.4L8 2z" />
+              </svg>
+              <span>技能</span>
+            </button>
+            <button
+              class="quiet-btn composer-enhance-btn"
+              id="btn-composer-enhance"
+          data-dev-only="true"
+              type="button"
+              title="AI 扩写导演级 Prompt：将简短想法扩写为含首帧镜头、配色光影、地标生机、角色轮廓、物理手感与自检清单的完整制作规格（无字数限制）"
+              data-i18n-title="composer.enhanceTitle"
+            >
+              <span class="composer-enhance-icon" aria-hidden="true">✨</span>
+              <span id="composer-enhance-label" data-i18n="composer.enhance">扩写</span>
+            </button>
+            <button
+              class="quiet-btn composer-auto-enhance-btn is-active"
+              id="btn-composer-auto-enhance"
+          data-dev-only="true"
+              type="button"
+              aria-pressed="true"
+              title="开启后，在空白项目首轮发送简短想法时自动扩写为导演级 Prompt；后续微调或长 Prompt 自动跳过"
+              data-i18n="composer.autoEnhance"
+              data-i18n-title="composer.autoEnhanceTitle"
+            >
+              首轮自动扩写
+            </button>
+            <button
+              class="quiet-btn composer-enhance-undo-btn hidden"
+              id="btn-composer-enhance-undo"
+          data-dev-only="true"
+              type="button"
+              title="一键还原扩写前的原始文本"
+              data-i18n="composer.enhanceUndo"
+              data-i18n-title="composer.enhanceUndoTitle"
+            >
+              撤销扩写
+            </button>
+            <input
+              id="inp-composer-file"
+              type="file"
+              accept="image/png,image/jpeg,image/webp"
+              multiple
+              class="hidden"
+            />
+            <button
+              class="icon-btn composer-attach-btn"
+              id="btn-composer-attach"
+              type="button"
+              title="添加参考图片 / 截图（最多 4 张，也支持 Ctrl/Cmd+V 粘贴或拖拽）"
+            >
+              <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="2" y="3" width="12" height="10" rx="1.6" />
+                <circle cx="5.6" cy="6.4" r="1.1" />
+                <path d="M2.5 11.2l3.1-3.1 2.2 2.2 2.5-2.7 3.2 3.6" />
+              </svg>
+            </button>
+          </div>
+          <div class="composer-tools-group">
+            <button
+              class="quiet-btn composer-effort-btn"
+              id="btn-composer-effort"
+          data-dev-only="true"
+              type="button"
+              data-effort-mode="auto"
+              title="点击切换推理深度：智能（首版深度建游、后续微调提速） / 快速（极速迭代） / 深度（复杂重构与首版）"
+              data-i18n-title="composer.effortTitle"
+            >
+              ⚡ 智能
+            </button>
+            <div class="composer-mode-seg" id="composer-mode-seg" data-dev-only="true" role="group" aria-label="创作模式">
+              <button class="active" id="btn-mode-execute" type="button" title="直接修改代码、自动构建与试玩验收" data-i18n="composer.modeExecute">执行</button>
+              <button id="btn-mode-plan" type="button" title="只读规划与澄清短问卷，批准后再执行改动" data-i18n="composer.modePlan">规划</button>
+            </div>
+            <button class="send-circle" id="btn-composer-send" title="发送">
+              <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M8 12.5V3.5M4.2 7.2L8 3.4l3.8 3.8" />
+              </svg>
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>

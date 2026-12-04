@@ -8,4 +8,7 @@ export * from "./revision-diff.js";
 export * from "./dev-preview.js";
 export * from "./deploy/index.js";
 export * from "./export-targets/index.js";
+export * from "./engine-plugins.js";
+export * from "./host/onboarding-capabilities.js";
+export * from "./host/share-publisher.js";
 export * from "./host.js";
