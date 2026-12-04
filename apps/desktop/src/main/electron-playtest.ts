@@ -36,6 +36,8 @@ import {
   recoverGenericControlCoverage,
   GENERIC_IDLE_REPLAY_BUDGET_MS,
   finalizeGatedEvidence,
+  executeGameSelfTests,
+  IN_PAGE_INSTALL_HOST_AUDIO_PROBE_FN,
   assessExperienceResult, replayControlDuration, replayExperience,
   observeRepresentativeAudio, type RepresentativeAudio,
   applyRepresentativeAudioFallback, collectViewportQuality, persistViewportQualityFrames, type ViewportQuality,
@@ -480,6 +482,8 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
         await cdpSendWithTimeout(handle, "Page.addScriptToEvaluateOnNewDocument",
           { source: IN_PAGE_INSTALL_GAMEPLAY_CANVAS_PROBE_FN }, 8_000, params.signal);
       }
+      await cdpSendWithTimeout(handle, "Page.addScriptToEvaluateOnNewDocument",
+        { source: IN_PAGE_INSTALL_HOST_AUDIO_PROBE_FN }, 8_000, params.signal);
       // Defense-in-depth alongside CSP `worker-src 'none'`: explicitly block WebRTC peer
       // connections & ServiceWorker registrations before any game script executes!
       await cdpSendWithTimeout(
@@ -854,6 +858,11 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
                   : "Could not confirm playing phase transition via __PRESSMAKE__",
             }),
       });
+      if (!startOk && (hookDetected || isMandatory("game_self_tests"))) {
+        const selfTests = await executeGameSelfTests(script => evalJson(ctrlHandle, script, params.signal), vp.id,
+          { required: isMandatory("game_self_tests") });
+        if (selfTests) assertions.push(selfTests);
+      }
     } finally {
       tracePt(params.startMs, ctrlTag, "closing ctrlHandle");
       await ctrlHandle.close();
@@ -1312,7 +1321,7 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
         viewport: vp.id, profile: params.profile, seed: params.seed,
         representativeAudio,
         evaluate: script => evalJson(inputHandle, script, params.signal),
-        startGameplay: () => triggerRealStart(inputHandle, vp, [], params.signal),
+        ...(startOk ? { startGameplay: () => triggerRealStart(inputHandle, vp, [], params.signal) } : {}),
         capture: async label => {
           inputHandle.resetPaintCache();
           return capturePngBytes(inputHandle, params.startMs, "quality-" + label, params.signal);
@@ -1332,6 +1341,11 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
         },
       });
       await persistViewportQualityFrames(quality, params.framesDir, params.evidenceBaseDir, params.signal);
+      if (startOk && hookDetected) {
+        const selfTests = await executeGameSelfTests(script => evalJson(inputHandle, script, params.signal), vp.id,
+          { required: isMandatory("game_self_tests") });
+        if (selfTests) assertions.push(selfTests);
+      }
       const recoveredInput = await recoverGenericControlCoverage(
         inputCheck, gameplayMode, ctrlDrained, inputDrained, snapCtrlStart, snapInputStart, inputDelivery,
         async targetTick => {

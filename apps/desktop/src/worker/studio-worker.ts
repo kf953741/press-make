@@ -17,6 +17,8 @@ import {
   StudioHost,
   makeInitialEmptySessionSnapshot,
   type StudioEnginesOptions,
+  type StudioPlaySessionActionRequest,
+  type StudioPlaySessionActionResult,
 } from "@pressmake/studio-host";
 import type {
   MainToWorkerMessage,
@@ -147,6 +149,7 @@ export function attachStudioHost(
       resolve: (res: CodingRunResult) => void;
       reject: (err: Error) => void;
       onEvent?: (ev: RuntimeEvent) => void;
+      playSession?: (args: StudioPlaySessionActionRequest) => Promise<StudioPlaySessionActionResult>;
     }
   >();
   const pendingImages = new Map<
@@ -219,7 +222,7 @@ export function attachStudioHost(
   const host = new StudioHost({
     playtest: proxyPlaytest,
     ...(libraryRoots ? { libraryRoots } : {}),
-    codingSessionFactory: ({ project, workspaceDir, initialSnapshot, turnToken }) => {
+    codingSessionFactory: ({ project, workspaceDir, initialSnapshot, turnToken, playSession }) => {
       let currentSnapshot: SessionSnapshot = initialSnapshot ?? makeInitialEmptySessionSnapshot();
       const activeRunIds = new Map<string, string>();
       const proxySession: CodingSession = {
@@ -250,6 +253,12 @@ export function attachStudioHost(
             reqSignal?.addEventListener("abort", onAbort, { once: true });
             pendingAgents.set(runId, {
               ...(onEvent ? { onEvent } : {}),
+              ...(playSession && req.mode !== "plan" ? {
+                playSession: (args: StudioPlaySessionActionRequest) => playSession({
+                  ...args,
+                  ...(args.action === "open" ? { candidateWorkspaceDir: req.workspaceDir } : {}),
+                }),
+              } : {}),
               resolve: (result) => {
                 reqSignal?.removeEventListener("abort", onAbort);
                 activeRunIds.delete(req.attemptId);
@@ -265,6 +274,7 @@ export function attachStudioHost(
             post({
               type: "run_agent_turn",
               runId,
+              ...(playSession && req.mode !== "plan" ? { playSessionAvailable: true } : {}),
               ...(turnToken ? { turnToken } : {}),
               params: {
                 project,
@@ -489,6 +499,18 @@ export function attachStudioHost(
         return host.compactChatSession(req.params as Parameters<StudioHost["compactChatSession"]>[0]);
       case "getChatHistory":
         return host.getChatHistory(req.params as Parameters<StudioHost["getChatHistory"]>[0]);
+      case "playSessionAction": {
+        const { agentRunId, ...args } = req.params as Omit<StudioPlaySessionActionRequest, "signal"> & { agentRunId: string };
+        const playSession = pendingAgents.get(agentRunId)?.playSession;
+        if (!playSession) throw new Error("Interactive play session requires an active editing turn");
+        const controller = new AbortController();
+        candidatePlaytests.set(req.id, controller);
+        try {
+          return await playSession({ ...args, signal: controller.signal });
+        } finally {
+          candidatePlaytests.delete(req.id);
+        }
+      }
       case "playtestCandidateWorkspace": {
         const controller = new AbortController();
         candidatePlaytests.set(req.id, controller);

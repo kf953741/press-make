@@ -2275,6 +2275,8 @@ describe("@pressmake/playtest — exact same-tick differential, WS egress block,
     expect(parseGameSelfTestsResult({ present: false })).toEqual({ present: false, passed: true });
     expect(parseGameSelfTestsResult({ present: true, value: true })).toMatchObject({ present: true, passed: true });
     expect(parseGameSelfTestsResult({ present: true, value: false })).toMatchObject({ present: true, passed: false });
+    expect(parseGameSelfTestsResult({ present: true, value: [null, { name: "missing verdict" }] }))
+      .toMatchObject({ present: true, passed: false });
     expect(parseGameSelfTestsResult({
       present: true,
       value: [{ name: "collision", passed: true }, { name: "goal", passed: false, message: "missing trigger" }],
@@ -2497,6 +2499,8 @@ describe("@pressmake/playtest — exact same-tick differential, WS egress block,
     const fakeAudioDetail = fakeEv.qualityAssessment?.checks.find((c) => c.id === "audio_responsiveness")?.detail ?? "";
     expect(fakeAudioDetail).toContain("hostAudioVerified=false");
     expect(fakeAudioDetail).toMatch(/silent output/i);
+    expect(fakeEv.qualityAssessment?.checks.find(c => c.id === "audio_responsiveness")?.passed).toBe(false);
+    expect(fakeEv.promotable).toBe(false);
 
     const tinyTouchArt = await buildRichCustom2d("custom-2d-tiny-touch", { audioMode: "real", tinyTouchButton: true });
     const tinyEv = await runner.run({

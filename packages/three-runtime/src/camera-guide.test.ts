@@ -199,6 +199,21 @@ describe("follow camera wall occlusion, portrait framing and trauma (real Three.
     legacy.dispose();
   });
 
+  it("keeps the lens in front of a wall inside its former minimum distance, even during trauma", () => {
+    const camera = new THREE.PerspectiveCamera(60, 390 / 844, 0.1, 500);
+    const camera3c = createFollowCamera3C(camera, flatTerrain, new ContactBus(), {
+      occluders: [wallAt(0.45)], occlusionMargin: 0.1, autoPortraitFraming: true,
+    });
+    camera3c.reset(chaseTarget);
+    camera3c.addTrauma(1);
+    for (let i = 0; i < 10; i++) camera3c.update(chaseTarget, 1 / 60);
+    expect(camera.position.z).toBeLessThan(0.25);
+    const lastPosition = camera.position.clone();
+    camera3c.update({ ...chaseTarget, speed: Number.NaN }, 1 / 60);
+    expect(camera.position).toEqual(lastPosition);
+    camera3c.dispose();
+  });
+
   it("dollies back on portrait screens to fit the hero, but never through an occluder", () => {
     const hero = new THREE.Box3(new THREE.Vector3(-2.4, 0, -2.4), new THREE.Vector3(2.4, 2.2, 2.4));
     const viewport = { width: 390, height: 844 };

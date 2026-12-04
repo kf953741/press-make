@@ -216,6 +216,9 @@ describe("StudioHost interactive playSession routing & turn-scoped cleanup", () 
       projectSessionId: created.projectSessionId,
     });
     const snap = await host.getProjectState();
+    const manual = await host.handlePlaySessionAction({ action: "open" });
+    expect(manual.ok).toBe(true);
+    closeAllSpy.mockClear();
     const turn = await host.submitAgentTurn({
       projectId: created.project.projectId,
       projectSessionId: created.projectSessionId,
@@ -230,8 +233,8 @@ describe("StudioHost interactive playSession routing & turn-scoped cleanup", () 
     expect(actOut?.ok).toBe(true);
     expect(inspectOut?.ok).toBe(true);
     expect(captureOut?.ok).toBe(true);
-    expect(closeAllSpy).toHaveBeenCalled();
-    expect(manager.listSessionIds()).toEqual([]);
+    expect(closeAllSpy).not.toHaveBeenCalled();
+    expect(manager.listSessionIds()).toEqual([manual.sessionId]);
     expect(closedSessionIds).toContain(capturedSessionId);
     const leakedDirs = (await readdir(os.tmpdir())).filter(
       (n) => n.startsWith("pm-host-playsess-") && !tmpDirsBefore.includes(n),
@@ -309,6 +312,7 @@ describe("StudioHost interactive playSession routing & turn-scoped cleanup", () 
       autoBootstrapV1: false,
     });
     const snap = await host.getProjectState();
+    closeAllSpy.mockClear();
     const turnPromise = host.submitAgentTurn({
       projectId: created.project.projectId,
       projectSessionId: created.projectSessionId,
@@ -323,7 +327,7 @@ describe("StudioHost interactive playSession routing & turn-scoped cleanup", () 
     await host.cancelActiveTurn({ projectId: created.project.projectId, projectSessionId: created.projectSessionId });
     const result = await turnPromise;
     expect(result.committed).toBe(false);
-    expect(closeAllSpy).toHaveBeenCalled();
+    expect(closeAllSpy).not.toHaveBeenCalled();
     expect(manager.listSessionIds()).toEqual([]);
 
     // Cross-session isolation / missing sessionId returns structured error

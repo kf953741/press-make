@@ -83,6 +83,8 @@ describe("SealedArtifactServer transparent Brotli compression", () => {
       ["small.wasm", smallWasm],
       ["companion.pck", companionPck],
       ["companion.pck.br", companionPckBr],
+      ["small.wasm.br", brotliCompressSync(largeWasm)],
+      ["index.html.br", brotliCompressSync(indexHtml)],
     ];
 
     for (const [rel, buf] of diskFiles) {
@@ -164,6 +166,19 @@ describe("SealedArtifactServer transparent Brotli compression", () => {
       expect(rangeRes.status).toBe(206);
       expect(rangeRes.headers["content-encoding"]).toBeUndefined();
       expect(rangeRes.body.equals(largeWasm.subarray(0, 1024))).toBe(true);
+
+      const suffix = await httpGetRaw(`${server.baseUrl}/game.wasm`, { range: "bytes=-32", "accept-encoding": "br" });
+      expect(suffix.status).toBe(206);
+      expect(suffix.headers["content-range"]).toBe(`bytes ${largeWasm.length - 32}-${largeWasm.length - 1}/${largeWasm.length}`);
+      expect(suffix.body).toEqual(largeWasm.subarray(-32));
+      const outside = await httpGetRaw(`${server.baseUrl}/game.wasm`, { range: `bytes=${largeWasm.length}-` });
+      expect(outside.status).toBe(416);
+      expect(outside.headers["content-range"]).toBe(`bytes */${largeWasm.length}`);
+      const disabled = await httpGetRaw(`${server.baseUrl}/game.wasm`, { "accept-encoding": "br; q = 0" });
+      expect(disabled.headers["content-encoding"]).toBeUndefined();
+      const document = await httpGetRaw(`${server.baseUrl}/`, { "accept-encoding": "br" });
+      expect(document.headers["content-encoding"]).toBeUndefined();
+      expect(document.headers["content-security-policy"]).toContain("frame-ancestors");
 
       // 6. Small .wasm (< 512 KiB) and .js remain uncompressed even with Accept-Encoding: br
       const smallRes = await httpGetRaw(`${server.baseUrl}/small.wasm`, { "accept-encoding": "br" });

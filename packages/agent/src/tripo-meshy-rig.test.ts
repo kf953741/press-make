@@ -5,6 +5,7 @@ import {
   DEFAULT_MESHY_BASE_URL,
   DEFAULT_TRIPO_BASE_URL,
   generateModel3dWithJournal,
+  resumeModel3dWithJournal,
   rigMeshyModel3dTask,
   rigTripoModel3dTask,
 } from "./tripo-meshy.js";
@@ -78,6 +79,48 @@ describe("Cloud 3D auto-rigging & motion retargeting (Meshy & Tripo)", () => {
     });
     expect(resumeRig.rig).toBe(true);
     expect(resumeRig.animationPreset).toBe("preset:run");
+  });
+
+  it("claims paid rigging once across concurrent resumes and recovers the base after cancellation", async () => {
+    const journal = createJournal();
+    const cancel = new AbortController();
+    const baseGlb = makeNamedGlb("BASE_FOR_INTERRUPTED_RIG");
+    let rigPosts = 0;
+    let rigStarted!: () => void;
+    const started = new Promise<void>(resolve => { rigStarted = resolve; });
+    const fetchImpl: typeof fetch = vi.fn(async (input, init) => {
+      const url = String(input);
+      if (url.endsWith("/text-to-3d") && init?.method === "POST") return jsonResponse({ result: "preview-1" });
+      if (url.endsWith("/text-to-3d/preview-1")) {
+        return jsonResponse({ status: "SUCCEEDED", model_urls: { glb: "https://cdn.meshy.ai/base.glb" } });
+      }
+      if (url === "https://cdn.meshy.ai/base.glb") return new Response(new Uint8Array(baseGlb));
+      if (url.endsWith("/rigging") && init?.method === "POST") {
+        rigPosts++;
+        rigStarted();
+        return new Promise<Response>((_resolve, reject) => {
+          init.signal?.addEventListener("abort", () => reject(init.signal?.reason), { once: true });
+        });
+      }
+      throw new Error("Unexpected provider call");
+    });
+    const config = { protocol: "meshy-3d" as const, apiKey: "test-token", fetchImpl };
+    const request = {
+      idempotencyKey: "rig-once", providerAccountId: "default", prompt: "Character",
+      mode: "text-to-3d" as const, texture: true, pbr: true, rig: true,
+    };
+    const first = generateModel3dWithJournal({ projectId: "rig-journal", config, journal, request,
+      meshyRefine: false, signal: cancel.signal });
+    await started;
+    const job = journal.getJobByKey({ projectId: "rig-journal", kind: "model3d", idempotencyKey: request.idempotencyKey });
+    expect(job?.status).toBe("claimed");
+    const concurrent = await resumeModel3dWithJournal({ journal }, job!.jobId, config);
+    expect(concurrent.outcome.outcome).toBe("pending");
+    cancel.abort();
+    await expect(first).resolves.toMatchObject({ outcome: { outcome: "unknown_outcome" } });
+    const recovered = await resumeModel3dWithJournal({ journal }, job!.jobId, config);
+    expect(recovered.outcome).toMatchObject({ outcome: "completed", rigged: false, bytes: new Uint8Array(baseGlb) });
+    expect(rigPosts).toBe(1);
   });
 
   it("runs Meshy preview -> refine -> /v1/rigging and downloads rigged_character_glb_url", async () => {

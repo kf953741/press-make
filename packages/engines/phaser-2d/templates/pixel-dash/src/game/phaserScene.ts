@@ -347,28 +347,9 @@ export class PixelDashScene extends Phaser.Scene {
 
     while (this.accumMs >= stepMs) {
       this.accumMs -= stepMs;
-      const rawInput = this.readInput();
-      const snap = this.juice.step(stepDt);
-      this.lastJuiceSnap = snap;
-
-      if (snap.hitStop.combatFrozen && this.sim.state.phase === "playing") {
-        this.juice.hitStop.bufferInput(rawInput);
-        continue;
-      }
-
-      let effectiveInput = rawInput;
-      if (snap.hitStop.replayedInputs.length > 0) {
-        const lastBuf = snap.hitStop.replayedInputs[snap.hitStop.replayedInputs.length - 1]!;
-        const noDir = !rawInput.left && !rawInput.right;
-        effectiveInput = {
-          left: noDir ? lastBuf.left : rawInput.left,
-          right: noDir ? lastBuf.right : rawInput.right,
-          jump: rawInput.jump || snap.hitStop.replayedInputs.some((i) => i.jump),
-          dash: rawInput.dash || snap.hitStop.replayedInputs.some((i) => i.dash),
-        };
-      }
-
-      const evs = this.sim.step(effectiveInput);
+      this.lastJuiceSnap = this.juice.step(stepDt);
+      // Hit-stop affects presentation. The live and headless paths consume the same simulation inputs.
+      const evs = this.sim.step(this.readInput());
       if (evs.length > 0) {
         this.handleJuiceEvents(evs);
         this.onEvents(evs);
@@ -378,7 +359,7 @@ export class PixelDashScene extends Phaser.Scene {
       }
     }
 
-    this.particlePool.step(clamped / 1000);
+    if (!this.lastJuiceSnap?.hitStop.combatFrozen) this.particlePool.step(clamped / 1000);
     this.drawWorld();
   }
 

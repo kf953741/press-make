@@ -652,7 +652,8 @@ export function formatInvokedSkillsPromptResult(
   skills: readonly LoadedSkillEntry[],
   options?: FormatInvokedSkillsOptions,
 ): FormattedInvokedSkillsPrompt {
-  const maxChars = Math.max(0, options?.maxChars ?? MAX_INVOKED_SKILLS_PROMPT_CHARS);
+  const requestedMax = options?.maxChars ?? MAX_INVOKED_SKILLS_PROMPT_CHARS;
+  const maxChars = Number.isFinite(requestedMax) ? Math.max(0, Math.floor(requestedMax)) : MAX_INVOKED_SKILLS_PROMPT_CHARS;
   if (skills.length === 0) {
     return {
       block: "",
@@ -687,7 +688,13 @@ export function formatInvokedSkillsPromptResult(
   const truncatedSlugs: string[] = [];
   const attachedReferences: FormattedInvokedSkillsPrompt["attachedReferences"] = [];
 
-  if (fixedOverhead >= maxChars) {
+  if (preambleLen > maxChars) {
+    sections.length = 0;
+    for (const meta of metaBySkill) {
+      meta.dropped = true;
+      droppedSlugs.push(meta.slug);
+    }
+  } else if (fixedOverhead >= maxChars) {
     let used = preambleLen;
     for (let i = 0; i < skills.length; i++) {
       const skill = skills[i]!;

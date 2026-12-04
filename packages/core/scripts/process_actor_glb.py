@@ -175,6 +175,8 @@ def mesh_bounds_world(meshes):
         matrix = evaluated.matrix_world
         for vertex in evaluated.data.vertices:
             point = matrix @ vertex.co
+            if not all(math.isfinite(component) for component in point):
+                raise ValueError("Actor contains non-finite world-space vertices")
             for axis in range(3):
                 lo[axis] = min(lo[axis], point[axis])
                 hi[axis] = max(hi[axis], point[axis])
@@ -186,7 +188,7 @@ def normalize_meshes(meshes, target_height):
     height = hi.z - lo.z
     if not math.isfinite(height) or height <= 1e-6:
         raise ValueError("Actor has no measurable vertical extent")
-    origin = Vector(((lo.x + hi.x) / 2, (lo.y + hi.y) / 2, lo.z))
+    origin = Vector((lo.x / 2 + hi.x / 2, lo.y / 2 + hi.y / 2, lo.z))
     # Transform a common parent so animated roots, skins and their inverse binds stay together.
     roots = [obj for obj in bpy.context.scene.objects if obj.parent is None]
     frame = bpy.data.objects.new("PressMakeNormalization", None)
@@ -2089,7 +2091,7 @@ def main():
         canonical_hint_names = {"hand_item_l", "hand_item_r", "lowerarm_l", "hand_l", "hand_r"}
         body_points = []
         for m in meshes:
-            if len(meshes) > 1 and (
+            if rigid_attachments and len(meshes) > 1 and (
                 classify_rigid_attachment_bone(m.name, canonical_hint_names)
                 or classify_rigid_attachment_bone(m.data.name, canonical_hint_names)
             ):

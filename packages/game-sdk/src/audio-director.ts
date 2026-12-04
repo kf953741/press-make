@@ -108,7 +108,7 @@ export interface AudioFetchLike {
 /* ---------- Public API ---------- */
 
 export interface AudioDirectorOptions {
-  /** Inject a context (tests, shared engine context). `null` forces silent mode. */
+  /** Borrow a context (e.g. a shared engine context). `null` forces silent mode. */
   context?: AudioContextLike | null;
   /** Lazily create the context on first use. Defaults to globalThis.AudioContext / webkitAudioContext. */
   createContext?: () => AudioContextLike | null;
@@ -310,9 +310,11 @@ export function createAudioDirector(options: AudioDirectorOptions = {}): AudioDi
       graph = null;
       return graph;
     }
+    const nodes: Array<{ disconnect(): void }> = [];
     try {
       const t = ctx.currentTime;
       const limiter = ctx.createDynamicsCompressor();
+      nodes.push(limiter);
       limiter.threshold.setValueAtTime(limiterThresholdDb, t);
       limiter.knee.setValueAtTime(0, t);
       limiter.ratio.setValueAtTime(20, t);
@@ -320,20 +322,27 @@ export function createAudioDirector(options: AudioDirectorOptions = {}): AudioDi
       limiter.release.setValueAtTime(0.25, t);
       limiter.connect(ctx.destination);
       const master = ctx.createGain();
+      nodes.push(master);
       master.gain.setValueAtTime(muted ? 0 : 1, t);
       master.connect(limiter);
       const musicDuck = ctx.createGain();
+      nodes.push(musicDuck);
       musicDuck.gain.setValueAtTime(1, t);
       musicDuck.connect(master);
       const buses = {} as Record<AudioBusId, GainNodeLike>;
       for (const bus of AUDIO_BUS_IDS) {
         const node = ctx.createGain();
+        nodes.push(node);
         node.gain.setValueAtTime(dbToGain(busDb[bus]), t);
         node.connect(bus === "music" ? musicDuck : master);
         buses[bus] = node;
       }
       graph = { ctx, buses, musicDuck, master, limiter };
     } catch {
+      for (const node of nodes) {
+        try { node.disconnect(); } catch { /* graph may be partially connected */ }
+      }
+      if (options.context === undefined) void ctx.close?.().catch(() => {});
       graph = null;
     }
     return graph;
@@ -767,12 +776,19 @@ export function createAudioDirector(options: AudioDirectorOptions = {}): AudioDi
     },
 
     async dispose() {
+      if (disposed) return;
       api.stopAll();
       const g = graph;
       disposed = true;
       graph = null;
       clips.clear();
-      if (g?.ctx.close) {
+      noiseBuffer = null;
+      if (g) {
+        for (const node of [...Object.values(g.buses), g.musicDuck, g.master, g.limiter]) {
+          try { node.disconnect(); } catch { /* context may already be closed */ }
+        }
+      }
+      if (g?.ctx.close && options.context === undefined) {
         try {
           await g.ctx.close();
         } catch {

@@ -272,7 +272,6 @@ function createOcclusionSolver(config: {
   occluders: readonly THREE.Object3D[];
   margin: number;
   probeRadius: number;
-  minDistance: number;
   recoverRate: number;
 }) {
   let occluders = [...config.occluders];
@@ -327,7 +326,7 @@ function createOcclusionSolver(config: {
       const nearest = castMinHit(pivot, full);
       const occluded = nearest < full + config.margin;
       const allowed = occluded
-        ? clamp(nearest - config.margin, Math.min(config.minDistance, full), full)
+        ? clamp(nearest - config.margin, 0, full)
         : full;
       if (current < 0 || dt <= 0 || allowed < current) current = allowed;
       else current += (allowed - current) * (1 - Math.exp(-config.recoverRate * dt));
@@ -361,7 +360,7 @@ function createTraumaShake(config: { maxOffset: number; maxAngleRad: number; dec
     },
     clear() { trauma = 0; },
     /** Advance and apply to a camera whose base pose is already set. Returns the shake intensity. */
-    apply(camera: THREE.Camera, dt: number, reducedMotion: boolean): number {
+    apply(camera: THREE.Camera, dt: number, reducedMotion: boolean, collisionConstrained = false): number {
       if (reducedMotion) {
         trauma = 0;
         return 0;
@@ -372,9 +371,11 @@ function createTraumaShake(config: { maxOffset: number; maxAngleRad: number; dec
       camera.updateMatrixWorld();
       right.setFromMatrixColumn(camera.matrixWorld, 0);
       up.setFromMatrixColumn(camera.matrixWorld, 1);
-      camera.position
-        .addScaledVector(right, config.maxOffset * shake * smoothNoise(1, time))
-        .addScaledVector(up, config.maxOffset * shake * smoothNoise(2, time));
+      if (!collisionConstrained) {
+        camera.position
+          .addScaledVector(right, config.maxOffset * shake * smoothNoise(1, time))
+          .addScaledVector(up, config.maxOffset * shake * smoothNoise(2, time));
+      }
       camera.rotateY(config.maxAngleRad * shake * smoothNoise(3, time));
       camera.rotateX(config.maxAngleRad * shake * smoothNoise(4, time));
       camera.rotateZ(config.maxAngleRad * shake * smoothNoise(5, time));
@@ -444,19 +445,19 @@ export function createFollowCamera3C(
 
   const getProfile = () => {
     const isLowDrift = framing === "low-three-quarter-drift";
-    const baseFov = opts?.baseFov ?? (isLowDrift ? 52 : 60);
-    const boostKick = clamp(opts?.boostFovKick ?? 8, 4, 12);
-    const maxBoostFov = opts?.maxBoostFov ?? (isLowDrift ? baseFov + boostKick + 4 : 74);
+    const baseFov = clamp(finiteOr(opts?.baseFov, isLowDrift ? 52 : 60), 1, 175);
+    const boostKick = clamp(finiteOr(opts?.boostFovKick, 8), 4, 12);
+    const maxBoostFov = clamp(finiteOr(opts?.maxBoostFov, isLowDrift ? baseFov + boostKick + 4 : 74), baseFov, 179);
     return {
       isLowDrift,
-      distance: opts?.distance ?? (isLowDrift ? 6.1 : 8.2),
-      height: opts?.height ?? (isLowDrift ? 2.25 : 3.6),
-      lookAhead: opts?.lookAhead ?? (isLowDrift ? 9.5 : 6.5),
+      distance: finiteOr(opts?.distance, isLowDrift ? 6.1 : 8.2),
+      height: finiteOr(opts?.height, isLowDrift ? 2.25 : 3.6),
+      lookAhead: finiteOr(opts?.lookAhead, isLowDrift ? 9.5 : 6.5),
       baseFov,
       boostKick,
       maxBoostFov,
-      clearance: opts?.terrainClearance ?? (isLowDrift ? 1.25 : 1.45),
-      driftLateralOffset: opts?.driftLateralOffset ?? 2.85,
+      clearance: finiteOr(opts?.terrainClearance, isLowDrift ? 1.25 : 1.45),
+      driftLateralOffset: finiteOr(opts?.driftLateralOffset, 2.85),
       portraitPullbackMax:
         typeof opts?.portraitPullback === "number" && Number.isFinite(opts.portraitPullback) && opts.portraitPullback >= 0
           ? opts.portraitPullback
@@ -496,7 +497,6 @@ export function createFollowCamera3C(
     occluders: opts?.occluders ?? [],
     margin: occlusionMargin,
     probeRadius: 0.18,
-    minDistance: 0.6,
     recoverRate: 4.5,
   });
   const occlusionConfigured = (opts?.occluders?.length ?? 0) > 0;
@@ -533,13 +533,13 @@ export function createFollowCamera3C(
         lensPos.addScaledVector(viewDir, -pull);
       }
     }
+    const floor = terrain.heightAt(lensPos.x, lensPos.z) + clearance;
+    if (lensPos.y < floor) lensPos.y = floor;
     let wall = false;
     if (occlusion.enabled) {
       pivot.set(target.x, target.y + occlusionPivotHeight, target.z);
       wall = occlusion.resolve(pivot, lensPos, snap ? 0 : dt, lensPos).occluded;
     }
-    const floor = terrain.heightAt(lensPos.x, lensPos.z) + clearance;
-    if (lensPos.y < floor) lensPos.y = floor;
     camera.position.copy(lensPos);
     camera.lookAt(curLook);
     return wall;
@@ -660,6 +660,7 @@ export function createFollowCamera3C(
   }
 
   function reset(target: CameraTargetState): void {
+    if (![target.x, target.y, target.z, target.heading, target.speed, target.carveAngle].every(Number.isFinite)) return;
     const p = getProfile();
     landingDip = 0;
     curRoll = 0;
@@ -690,6 +691,7 @@ export function createFollowCamera3C(
       return lastTelemetry;
     }
 
+    if (![target.x, target.y, target.z, target.heading, target.speed, target.carveAngle].every(Number.isFinite)) return lastTelemetry;
     const p = getProfile();
     const step = Math.max(0, Number.isFinite(dt) ? dt : 0);
     landingDip *= Math.exp(-8.5 * step);
@@ -738,7 +740,7 @@ export function createFollowCamera3C(
       curRoll = -target.carveAngle * 0.045;
       camera.rotateZ(curRoll);
     }
-    shaker.apply(camera, step, reducedMotion);
+    shaker.apply(camera, step, reducedMotion, occlusion.enabled);
 
     lastTelemetry = {
       occluded,
@@ -913,7 +915,6 @@ export function createThirdPersonOrbitCamera(
     occluders: opts.occluders ?? [],
     margin: finiteOr(opts.occlusionMargin, 0.25, 0),
     probeRadius: finiteOr(opts.probeRadius, 0.18, 0),
-    minDistance: Math.min(0.5, minDistance),
     recoverRate: 5,
   });
   const framer = createPortraitFramer(camera, {
@@ -944,6 +945,7 @@ export function createThirdPersonOrbitCamera(
   }
 
   function solve(target: CameraFocusTarget, dt: number, snap: boolean): ThirdPersonOrbitCameraTelemetry {
+    if (![target.x, target.y, target.z].every(Number.isFinite)) return lastTelemetry;
     const step = snap ? 0 : Math.max(0, Number.isFinite(dt) ? dt : 0);
     const rotA = snap ? 1 : angleAlpha(step, rotationSharpness);
     yaw += (targetYaw - yaw) * rotA;
@@ -963,8 +965,7 @@ export function createThirdPersonOrbitCamera(
       new THREE.Vector3(target.x + heroRadius, target.y + heroHeight, target.z + heroRadius),
     ), snap);
     lens.copy(pivot).addScaledVector(offsetDir, distance + pull);
-    const result = occlusion.resolve(pivot, lens, step, lens);
-    let occluded = result.occluded;
+    let occluded = false;
     if (opts.terrain) {
       const floor = opts.terrain.heightAt(lens.x, lens.z) + clearance;
       if (lens.y < floor) {
@@ -972,9 +973,10 @@ export function createThirdPersonOrbitCamera(
         occluded = true;
       }
     }
+    occluded = occlusion.resolve(pivot, lens, step, lens).occluded || occluded;
     camera.position.copy(lens);
     camera.lookAt(pivot);
-    shaker.apply(camera, step, reducedMotion);
+    shaker.apply(camera, step, reducedMotion, occlusion.enabled);
     initialized = true;
     lastTelemetry = {
       occluded,
@@ -1137,7 +1139,6 @@ export function createTopDownCamera(
     occluders: opts.occluders ?? [],
     margin: finiteOr(opts.occlusionMargin, 0.35, 0),
     probeRadius: finiteOr(opts.probeRadius, 0.18, 0),
-    minDistance: Math.min(1.5, minDistance),
     recoverRate: 4,
   });
   const framer = createPortraitFramer(camera, {
@@ -1163,6 +1164,7 @@ export function createTopDownCamera(
   };
 
   function solve(target: TopDownCameraTarget, dt: number, snap: boolean): TopDownCameraTelemetry {
+    if (![target.x, target.y, target.z].every(Number.isFinite)) return lastTelemetry;
     const step = snap ? 0 : Math.max(0, Number.isFinite(dt) ? dt : 0);
     let vx = typeof target.vx === "number" && Number.isFinite(target.vx) ? target.vx : NaN;
     let vz = typeof target.vz === "number" && Number.isFinite(target.vz) ? target.vz : NaN;
@@ -1201,8 +1203,7 @@ export function createTopDownCamera(
       new THREE.Vector3(target.x + framingRadius, target.y + 2, target.z + framingRadius),
     ), snap);
     lens.copy(focus).addScaledVector(offsetDir, distance + pull);
-    const result = occlusion.resolve(focus, lens, step, lens);
-    let occluded = result.occluded;
+    let occluded = false;
     if (opts.terrain) {
       const floor = opts.terrain.heightAt(lens.x, lens.z) + clearance;
       if (lens.y < floor) {
@@ -1210,9 +1211,10 @@ export function createTopDownCamera(
         occluded = true;
       }
     }
+    occluded = occlusion.resolve(focus, lens, step, lens).occluded || occluded;
     camera.position.copy(lens);
     camera.lookAt(focus);
-    shaker.apply(camera, step, reducedMotion);
+    shaker.apply(camera, step, reducedMotion, occlusion.enabled);
     initialized = true;
     lastTelemetry = {
       occluded,

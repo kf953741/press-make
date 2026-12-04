@@ -26,6 +26,11 @@ import {
   validateBridgeHandshake,
 } from "../templates/sunlit-cove/src/game/previewBridge.js";
 
+import { NeonSurvivorScene } from "../templates/neon-survivor/src/game/phaserScene.js";
+import { PixelDashScene } from "../templates/pixel-dash/src/game/phaserScene.js";
+
+vi.mock("phaser", () => ({ default: { Scene: class {} } }));
+
 describe("@pressmake/engine-phaser-2d — Sunlit Cove scaffold, constrained build, sim.ts propagation & deterministic sim", () => {
   let tmpRoot: string;
 
@@ -501,6 +506,12 @@ describe("@pressmake/engine-phaser-2d — Sunlit Cove scaffold, constrained buil
       neonA.step(inp);
       neonB.step(inp);
     }
+    const neonScene = new NeonSurvivorScene(neonA, () => ({ left: false, right: true, up: false, down: false, boost: false }), () => {});
+    vi.spyOn(neonScene as unknown as { drawWorld(): void }, "drawWorld").mockImplementation(() => {});
+    neonScene.getJuice().hitStop.trigger(110);
+    neonScene.update(0, 17);
+    expect(neonScene.getJuiceSnapshot()?.hitStop.combatFrozen).toBe(true);
+    neonB.step({ left: false, right: true, up: false, down: false, boost: false });
     expect(neonA.state).toEqual(neonB.state);
     neonA.restart(42, true);
     expect(neonA.state.tick).toBe(0);
@@ -518,6 +529,12 @@ describe("@pressmake/engine-phaser-2d — Sunlit Cove scaffold, constrained buil
       dashA.step(inp);
       dashB.step(inp);
     }
+    const dashScene = new PixelDashScene(dashA, () => ({ left: false, right: true, jump: false, dash: false }), () => {});
+    vi.spyOn(dashScene as unknown as { drawWorld(): void }, "drawWorld").mockImplementation(() => {});
+    dashScene.getJuice().hitStop.trigger(110);
+    dashScene.update(0, 17);
+    expect(dashScene.getJuiceSnapshot()?.hitStop.combatFrozen).toBe(true);
+    dashB.step({ left: false, right: true, jump: false, dash: false });
     expect(dashA.state).toEqual(dashB.state);
     dashA.restart(42, true);
     expect(dashA.state.tick).toBe(0);

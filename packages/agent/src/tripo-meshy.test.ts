@@ -442,9 +442,9 @@ describe("downloadModel3dArtifact security & validation", () => {
     expect(downloaded.mediaType).toBe("model/gltf-binary");
     expect(downloaded.contentHash).toMatch(/^[0-9a-f]{64}$/);
 
-    // Loopback HTTP allowed for tests
+    await expect(downloadModel3dArtifact({ fetchImpl }, "http://127.0.0.1:8787/test.glb")).rejects.toThrow(/public HTTPS/);
     const localDownloaded = await downloadModel3dArtifact(
-      { apiKey: "tsk_never_send_to_cdn_999", fetchImpl },
+      { apiKey: "tsk_never_send_to_cdn_999", baseUrl: "http://127.0.0.1:8787", fetchImpl },
       "http://127.0.0.1:8787/test.glb",
     );
     expect(localDownloaded.bytes.byteLength).toBe(glb.byteLength);

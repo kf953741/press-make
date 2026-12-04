@@ -236,10 +236,21 @@ interface ActivePlaySession {
   lastActivityAt: number;
   inFlight: number;
   closed: boolean;
+  closing?: Promise<void>;
+  removeOpenAbortListener?: () => void;
   queue: Promise<void>;
 }
 
 const MAX_CAPTURED_ERRORS = 80;
+const OPERATION_TIMEOUT_MS = 60_000;
+
+function isSameOrigin(rawUrl: string, origin: string): boolean {
+  try {
+    return new URL(rawUrl).origin === origin;
+  } catch {
+    return false;
+  }
+}
 
 function makeAbortError(message = "Playtest session aborted"): Error {
   const err = new Error(message);
@@ -254,7 +265,7 @@ function combineSignals(a?: AbortSignal, b?: AbortSignal): AbortSignal | undefin
 
 function pushBounded(target: string[], msg: string): void {
   if (target.length < MAX_CAPTURED_ERRORS) {
-    target.push(msg);
+    target.push(msg.slice(0, 2048));
   }
 }
 
@@ -611,19 +622,21 @@ export class PlaytestSessionManager {
   }
 
   listSessionIds(): string[] {
-    return [...this.sessions.keys()];
+    return [...this.sessions.values()].filter((session) => !session.closed).map((session) => session.sessionId);
   }
 
   async pruneIdleSessions(): Promise<string[]> {
     const cutoff = this.now() - this.idleTtlMs;
     const expiredIds: string[] = [];
     for (const [id, session] of this.sessions) {
-      if (session.inFlight === 0 && session.lastActivityAt <= cutoff) {
+      if (!session.closed && session.inFlight === 0 && session.lastActivityAt <= cutoff) {
         expiredIds.push(id);
       }
     }
     const closedIds: string[] = [];
     for (const id of expiredIds) {
+      const session = this.sessions.get(id);
+      if (!session || session.inFlight !== 0 || session.lastActivityAt > cutoff) continue;
       const res = await this.closeSessionInternal(id);
       if (res.closed) closedIds.push(id);
     }
@@ -655,23 +668,36 @@ export class PlaytestSessionManager {
     return prev.then(fn).finally(() => release());
   }
 
-  private runExclusiveOnSession<T>(sessionId: string, fn: (session: ActivePlaySession) => Promise<T>): Promise<T> {
+  private runExclusiveOnSession<T>(
+    sessionId: string,
+    signal: AbortSignal | undefined,
+    fn: (session: ActivePlaySession, signal: AbortSignal) => Promise<T>,
+  ): Promise<T> {
     const session = this.sessions.get(sessionId);
     if (!session || session.closed) {
       return Promise.reject(new Error(`Unknown or closed playtest session: ${sessionId}`));
     }
+    session.inFlight += 1;
     const next = session.queue.then(async () => {
-      if (session.closed) {
-        throw new Error(`Playtest session closed: ${sessionId}`);
-      }
-      session.inFlight += 1;
-      session.lastActivityAt = this.now();
+      if (session.closed) throw new Error(`Playtest session closed: ${sessionId}`);
+      if (signal?.aborted) throw makeAbortError();
+      const deadline = AbortSignal.timeout(OPERATION_TIMEOUT_MS);
+      const operationSignal = combineSignals(signal, deadline)!;
+      const closeOnAbort = () => { void this.closeSessionInternal(sessionId).catch(() => {}); };
+      operationSignal.addEventListener("abort", closeOnAbort, { once: true });
       try {
-        return await fn(session);
+        return await fn(session, operationSignal);
       } finally {
-        session.inFlight = Math.max(0, session.inFlight - 1);
-        session.lastActivityAt = this.now();
+        operationSignal.removeEventListener("abort", closeOnAbort);
+        if (operationSignal.aborted) {
+          await this.closeSessionInternal(sessionId);
+          if (deadline.aborted) throw new Error(`Playtest session operation timed out after ${OPERATION_TIMEOUT_MS}ms`);
+          throw makeAbortError();
+        }
       }
+    }).finally(() => {
+      session.inFlight -= 1;
+      session.lastActivityAt = this.now();
     });
     session.queue = next.then(
       () => undefined,
@@ -681,13 +707,15 @@ export class PlaytestSessionManager {
   }
 
   async open(args: OpenPlaytestSessionArgs): Promise<OpenPlaytestSessionResult> {
-    const combinedSignal = combineSignals(this.managerSignal, args.signal);
-    if (combinedSignal?.aborted) {
+    const bootTimeoutMs = clampInt(args.bootTimeoutMs, 1000, 60_000, 15_000, "bootTimeoutMs");
+    const deadline = AbortSignal.timeout(bootTimeoutMs + 30_000);
+    const combinedSignal = combineSignals(combineSignals(this.managerSignal, args.signal), deadline)!;
+    if (combinedSignal.aborted) {
       throw makeAbortError("Playtest session open aborted");
     }
     const viewportId: PlaySessionViewportId = args.viewport ?? "desktop";
     const vp = PLAY_SESSION_VIEWPORTS[viewportId];
-    if (!vp) {
+    if (!Object.hasOwn(PLAY_SESSION_VIEWPORTS, viewportId) || !vp) {
       throw new Error(`Unsupported viewport: ${String(args.viewport)}`);
     }
 
@@ -698,7 +726,7 @@ export class PlaytestSessionManager {
       await this.pruneIdleSessions();
       while (this.sessions.size >= this.maxSessions) {
         const oldestIdle = [...this.sessions.values()]
-          .filter((s) => s.inFlight === 0)
+          .filter((s) => s.closed || s.inFlight === 0)
           .sort((a, b) => a.lastActivityAt - b.lastActivityAt)[0];
         if (!oldestIdle) {
           throw new Error(
@@ -713,7 +741,7 @@ export class PlaytestSessionManager {
 
       const server = await startSealedArtifactServer(args.artifact, {
         mode: "playtest",
-        ...(combinedSignal ? { signal: combinedSignal } : {}),
+        signal: combinedSignal,
       });
       let browser: Browser | null = null;
       let context: BrowserContext | null = null;
@@ -765,6 +793,7 @@ export class PlaytestSessionManager {
           isMobile: vp.isMobile,
           hasTouch: vp.hasTouch,
           serviceWorkers: "block",
+          acceptDownloads: false,
         });
 
         await context.route("**/*", async (route) => {
@@ -774,8 +803,7 @@ export class PlaytestSessionManager {
             return;
           }
           try {
-            const parsed = new URL(reqUrl);
-            if (parsed.origin === allowedOrigin) {
+            if (isSameOrigin(reqUrl, allowedOrigin)) {
               await route.continue();
               return;
             }
@@ -804,9 +832,18 @@ export class PlaytestSessionManager {
           ws.connectToServer();
         });
 
+        await context.addInitScript(() => {
+          const blocked = function () {
+            throw new DOMException("WebRTC is disabled in the offline playtest", "SecurityError");
+          };
+          for (const key of ["RTCPeerConnection", "webkitRTCPeerConnection"]) {
+            Object.defineProperty(globalThis, key, { value: blocked, configurable: false });
+          }
+        });
+        await context.addInitScript(IN_PAGE_INSTALL_HOST_AUDIO_PROBE_FN);
+        await context.addInitScript(IN_PAGE_INSTALL_GAMEPLAY_CANVAS_PROBE_FN);
         const page = await context.newPage();
-        await page.addInitScript(IN_PAGE_INSTALL_HOST_AUDIO_PROBE_FN);
-        await page.addInitScript(IN_PAGE_INSTALL_GAMEPLAY_CANVAS_PROBE_FN);
+        context.on("page", (popup) => { void popup.close().catch(() => {}); });
 
         const sessionState: ActivePlaySession = {
           sessionId: `ps-${randomUUID().slice(0, 12)}`,
@@ -843,7 +880,7 @@ export class PlaytestSessionManager {
         page.on("framenavigated", (frame) => {
           if (frame === page.mainFrame()) {
             const u = frame.url();
-            if (u !== "about:blank" && !u.startsWith(allowedOrigin)) {
+            if (u !== "about:blank" && !isSameOrigin(u, allowedOrigin)) {
               pushBounded(
                 pageErrors,
                 `[${sessionState.viewport}] Forbidden main-frame navigation outside sealed origin: ${u}`,
@@ -862,14 +899,9 @@ export class PlaytestSessionManager {
         const finalUrl = targetUrl.toString();
         (sessionState as { url: string }).url = finalUrl;
 
-        const bootTimeoutMs = clampInt(args.bootTimeoutMs, 1000, 60_000, 15_000, "bootTimeoutMs");
-        try {
-          await page.goto(finalUrl, { waitUntil: "domcontentloaded", timeout: bootTimeoutMs });
-        } catch (err) {
-          pushBounded(
-            pageErrors,
-            `[${viewportId}] Navigation failed: ${err instanceof Error ? err.message : String(err)}`,
-          );
+        const response = await page.goto(finalUrl, { waitUntil: "domcontentloaded", timeout: bootTimeoutMs });
+        if (!response?.ok() || !isSameOrigin(page.url(), allowedOrigin)) {
+          throw new Error("Playtest session failed to load the sealed artifact");
         }
 
         if (combinedSignal?.aborted) throw makeAbortError();
@@ -910,6 +942,12 @@ export class PlaytestSessionManager {
         if (combinedSignal?.aborted) throw makeAbortError();
 
         this.sessions.set(sessionState.sessionId, sessionState);
+        if (args.signal) {
+          const callerSignal = args.signal;
+          const closeOnAbort = () => { void this.closeSessionInternal(sessionState.sessionId).catch(() => {}); };
+          callerSignal.addEventListener("abort", closeOnAbort, { once: true });
+          sessionState.removeOpenAbortListener = () => callerSignal.removeEventListener("abort", closeOnAbort);
+        }
         this.ensureIdleTimer();
 
         return {
@@ -922,9 +960,8 @@ export class PlaytestSessionManager {
           pageErrors: [...sessionState.pageErrors],
         };
       } catch (err) {
-        await context?.close().catch(() => {});
-        await browser?.close().catch(() => {});
-        await server.close().catch(() => {});
+        await Promise.allSettled([browser?.close(), server.close()]);
+        if (deadline.aborted) throw new Error("Playtest session open timed out");
         throw err;
       } finally {
         combinedSignal?.removeEventListener("abort", onAbortDuringOpen);
@@ -939,12 +976,12 @@ export class PlaytestSessionManager {
       throw new Error("actions must be an array");
     }
 
-    return this.runExclusiveOnSession(args.sessionId, async (session) => {
+    return this.runExclusiveOnSession(args.sessionId, combinedSignal, async (session, operationSignal) => {
       const actionResults: PlaySessionActionStepResult[] = [];
       for (let i = 0; i < args.actions.length; i += 1) {
-        if (combinedSignal?.aborted) throw makeAbortError();
+        if (operationSignal.aborted) throw makeAbortError();
         const step = args.actions[i]!;
-        const stepRes = await this.executeActionStep(session, i, step, combinedSignal);
+        const stepRes = await this.executeActionStep(session, i, step, operationSignal);
         actionResults.push(stepRes);
       }
 
@@ -1252,9 +1289,11 @@ export class PlaytestSessionManager {
                 (resolved) => {
                   let safeResult: unknown = null;
                   try {
-                    safeResult = resolved === undefined ? null : JSON.parse(JSON.stringify(resolved));
+                    const json = JSON.stringify(resolved);
+                    safeResult = json === undefined ? null : json.length <= 64 * 1024
+                      ? JSON.parse(json) : "Debug result exceeds the 64 KiB result limit";
                   } catch {
-                    safeResult = String(resolved);
+                    safeResult = "Debug result could not be serialized";
                   }
                   return { debugSupported: true, ok: true, result: safeResult };
                 },
@@ -1306,7 +1345,7 @@ export class PlaytestSessionManager {
     const combinedSignal = combineSignals(this.managerSignal, args.signal);
     if (combinedSignal?.aborted) throw makeAbortError();
 
-    return this.runExclusiveOnSession(args.sessionId, async (session) => {
+    return this.runExclusiveOnSession(args.sessionId, combinedSignal, async (session) => {
       if (combinedSignal?.aborted) throw makeAbortError();
       const [snapshot, interactiveElements, rawUiAudit, hasSceneProbe, hostAudio] = await Promise.all([
         readSnapshotNullable(session.page),
@@ -1362,13 +1401,13 @@ export class PlaytestSessionManager {
       "intervalMs",
     );
 
-    return this.runExclusiveOnSession(args.sessionId, async (session) => {
+    return this.runExclusiveOnSession(args.sessionId, combinedSignal, async (session, operationSignal) => {
       const frames: CapturePlaytestSessionFrame[] = [];
       for (let i = 0; i < burstCount; i += 1) {
         if (i > 0) {
-          await sleepWithAbort(intervalMs, combinedSignal);
+          await sleepWithAbort(intervalMs, operationSignal);
         }
-        if (combinedSignal?.aborted) throw makeAbortError();
+        if (operationSignal.aborted) throw makeAbortError();
         const buffer = await session.page.screenshot({ type: "png" });
         const metrics = analyzePngVisualMetrics(buffer);
         frames.push({
@@ -1417,27 +1456,23 @@ export class PlaytestSessionManager {
     if (!session) {
       return { sessionId, closed: false };
     }
-    this.sessions.delete(sessionId);
-    this.maybeStopIdleTimer();
-    session.closed = true;
-    try {
-      await Promise.allSettled([
-        session.context.close().catch(() => {}),
-        session.browser.close().catch(() => {}),
-        session.server.close().catch(() => {}),
-      ]);
-    } finally {
-      this.onSessionClosed?.(sessionId);
+    if (!session.closing) {
+      session.closed = true;
+      session.removeOpenAbortListener?.();
+      session.closing = Promise.allSettled([session.browser.close(), session.server.close()]).then(() => {
+        this.sessions.delete(sessionId);
+        this.maybeStopIdleTimer();
+        this.onSessionClosed?.(sessionId);
+      });
     }
+    await session.closing;
     return { sessionId, closed: true };
   }
 
   async closeAll(): Promise<void> {
-    if (this.idleTimer) {
-      clearInterval(this.idleTimer);
-      this.idleTimer = null;
-    }
-    const ids = [...this.sessions.keys()];
-    await Promise.allSettled(ids.map((id) => this.closeSessionInternal(id)));
+    // Let any open in progress settle before taking the final session inventory.
+    await this.runWithOpenLock(async () => {
+      await Promise.allSettled([...this.sessions.keys()].map((id) => this.closeSessionInternal(id)));
+    });
   }
 }

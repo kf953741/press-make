@@ -481,6 +481,7 @@ export interface MainToWorkerRpcRequest {
     | "compactChatSession"
     | "getChatHistory"
     | "playtestCandidateWorkspace"
+    | "playSessionAction"
     | "generateAndAdoptAsset"
     | "generateTtsAsset"
     | "processWorkspaceImage"
@@ -657,6 +658,7 @@ export interface WorkerToMainPlaytestCancel {
 export interface WorkerToMainAgentRun {
   type: "run_agent_turn";
   runId: string;
+  playSessionAvailable?: true;
   turnToken?: string;
   params: {
     project: ProjectMeta;

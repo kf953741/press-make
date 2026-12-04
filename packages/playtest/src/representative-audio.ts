@@ -159,10 +159,12 @@ export const IN_PAGE_INSTALL_HOST_AUDIO_PROBE_FN = String.raw`(() => {
     const BaseCtor = w.BaseAudioContext || w.AudioContext || w.webkitAudioContext;
     if (!NodeCtor || !AnalyserCtor || !BaseCtor || typeof NodeCtor.prototype.connect !== "function") return;
     const origConnect = NodeCtor.prototype.connect;
+    const origDisconnect = NodeCtor.prototype.disconnect;
     const origCreateAnalyser = BaseCtor.prototype.createAnalyser;
     const origRead = AnalyserCtor.prototype.getFloatTimeDomainData;
     const setIntervalRef = w.setInterval.bind(w);
     const records = [];
+    let closedRenderedSeconds = 0;
     const tracked = new WeakMap();
     const stats = { contextsCreated: 0, destinationConnections: 0, runningSamples: 0, peak: 0, sumRms: 0, maxRms: 0, activeTriggers: 0 };
     const track = (ctx) => {
@@ -170,6 +172,7 @@ export const IN_PAGE_INSTALL_HOST_AUDIO_PROBE_FN = String.raw`(() => {
       if (typeof w.OfflineAudioContext === "function" && ctx instanceof w.OfflineAudioContext) return null;
       const known = tracked.get(ctx);
       if (known) return known;
+      if (records.length >= 16) return null;
       try {
         const analyser = origCreateAnalyser.call(ctx);
         analyser.fftSize = 2048;
@@ -207,9 +210,29 @@ export const IN_PAGE_INSTALL_HOST_AUDIO_PROBE_FN = String.raw`(() => {
       } catch {}
       return result;
     };
+    NodeCtor.prototype.disconnect = function (destination, output) {
+      const result = origDisconnect.apply(this, arguments);
+      try {
+        const ctx = this.context;
+        const rec = tracked.get(ctx);
+        if (rec && destination === ctx.destination) {
+          if (typeof output === "number") origDisconnect.call(this, rec.analyser, output);
+          else origDisconnect.call(this, rec.analyser);
+        }
+      } catch {}
+      return result;
+    };
+    const duration = (rec) => rec.firstTime !== null && rec.lastTime !== null
+      ? Math.max(0, rec.lastTime - rec.firstTime) : 0;
     const sample = () => {
-      for (const rec of records) {
+      for (let index = records.length - 1; index >= 0; index--) {
+        const rec = records[index];
         try {
+          if (rec.ctx.state === "closed") {
+            closedRenderedSeconds += duration(rec);
+            records.splice(index, 1);
+            continue;
+          }
           if (rec.ctx.state !== "running") continue;
           const t = rec.ctx.currentTime;
           if (rec.firstTime === null) rec.firstTime = t;
@@ -238,10 +261,8 @@ export const IN_PAGE_INSTALL_HOST_AUDIO_PROBE_FN = String.raw`(() => {
     setIntervalRef(sample, 25);
     const read = () => {
       sample();
-      let renderedSeconds = 0;
-      for (const rec of records) {
-        if (rec.firstTime !== null && rec.lastTime !== null) renderedSeconds += Math.max(0, rec.lastTime - rec.firstTime);
-      }
+      let renderedSeconds = closedRenderedSeconds;
+      for (const rec of records) renderedSeconds += duration(rec);
       return {
         contextsCreated: stats.contextsCreated,
         contextStates: records.map((rec) => { try { return String(rec.ctx.state); } catch { return "unknown"; } }),

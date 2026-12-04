@@ -260,6 +260,14 @@ export class StudioWorkerBridge {
                 this.safePost({ type: "agent_event", runId: msg.runId, event: ev });
               },
               ac.signal,
+              msg.playSessionAvailable
+                ? ({ signal, ...args }) => this.call(
+                    "playSessionAction",
+                    { ...args, agentRunId: msg.runId },
+                    300_000,
+                    signal ? AbortSignal.any([signal, ac.signal]) : ac.signal,
+                  )
+                : undefined,
             )
             .then((result) => {
               this.activeAgentRuns.delete(msg.runId);
@@ -476,7 +484,7 @@ export class StudioWorkerBridge {
 
     return new Promise<T>((resolve, reject) => {
       const cancelCandidate = () => {
-        if (method === "playtestCandidateWorkspace") {
+        if (method === "playtestCandidateWorkspace" || method === "playSessionAction") {
           this.safePost({ type: "cancel_candidate_playtest", playtestRunId: id });
         } else if (method === "enhancePrompt") {
           this.activeEnhanceRuns.delete(id);

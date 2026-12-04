@@ -356,13 +356,22 @@ describe("AudioDirector shared mixer", () => {
     expect(createAudioDirector({ createContext: () => { throw new Error("blocked"); } }).available).toBe(false);
   });
 
-  it("disposes by stopping voices and closing the context", async () => {
+  it("disposes owned contexts and only disconnects its graph from borrowed contexts", async () => {
     const ctx = new FakeContext();
-    const audio = createAudioDirector({ context: ctx });
+    const audio = createAudioDirector({ createContext: () => ctx });
     audio.playSynthCue("alarm", 1);
     await audio.dispose();
     expect(ctx.closed).toBe(true);
     expect(audio.getAudioMetrics()).toMatchObject({ available: false, activeVoices: 0, contextState: "closed" });
     expect(audio.playSynthCue("jump")).toBeNull();
+
+    const shared = new FakeContext();
+    const borrowed = createAudioDirector({ context: shared });
+    const other = createAudioDirector({ context: shared });
+    await other.unlock();
+    await borrowed.dispose();
+    expect(shared.closed).toBe(false);
+    expect(other.playSynthCue("jump")).not.toBeNull();
+    await other.dispose();
   });
 });

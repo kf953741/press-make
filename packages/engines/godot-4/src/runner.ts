@@ -1,14 +1,15 @@
 import { execFileSync, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, realpathSync } from "node:fs";
+import { constants as fsConstants, createWriteStream, existsSync, realpathSync } from "node:fs";
 import { GameConfigSchema, isIgnoredSourceEntry, isOfflineArtSourceEntry } from "@pressmake/protocol";
 import { computeTrackedSourceDigest, decodeStandardPngRgba } from "@pressmake/protocol/node";
-import { copyFile, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { copyFile, lstat, mkdir, mkdtemp, open, readdir, readFile, realpath, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { promisify, stripVTControlCharacters } from "node:util";
-import { brotliCompress, constants as zlibConstants } from "node:zlib";
+import { pipeline } from "node:stream/promises";
+import { stripVTControlCharacters } from "node:util";
+import { createBrotliCompress, constants as zlibConstants } from "node:zlib";
 import { parseGodotVersion } from "./discovery.js";
 
 export class GodotSandboxUnavailableError extends Error {
@@ -1452,7 +1453,6 @@ export async function exportGodotWeb(
   }
 }
 
-const brotliCompressAsync = promisify(brotliCompress);
 export const GODOT_WEB_BROTLI_MIN_BYTES = 1024 * 1024;
 export const CLOUDFLARE_PAGES_SINGLE_FILE_LIMIT_BYTES = 25 * 1024 * 1024;
 export const GODOT_WEB_BROTLI_DEFAULT_QUALITY = 5;
@@ -1537,22 +1537,48 @@ export async function precompressGodotWebArtifacts(
 
   for (const absPath of candidates) {
     opts.signal?.throwIfAborted();
-    const raw = await readFile(absPath, { signal: opts.signal });
-    if (raw.byteLength < minBytes) continue;
-    const compressed = await brotliCompressAsync(raw, {
-      params: {
-        [zlibConstants.BROTLI_PARAM_QUALITY]: quality,
-        [zlibConstants.BROTLI_PARAM_SIZE_HINT]: raw.byteLength,
-      },
-    });
-    opts.signal?.throwIfAborted();
+    const sourceStat = await lstat(absPath);
+    if (!sourceStat.isFile()) throw new Error("Godot Web binary is no longer a regular file");
+    const source = await open(absPath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0));
     const brAbsPath = `${absPath}.br`;
-    await writeFile(brAbsPath, compressed, { signal: opts.signal });
+    let originalBytes: number;
+    let compressedBytes: number;
+    let tmpDir: string | undefined;
+    try {
+      const opened = await source.stat();
+      if (!opened.isFile() || opened.ino !== sourceStat.ino || opened.dev !== sourceStat.dev) {
+        throw new Error("Godot Web binary changed during precompression");
+      }
+      originalBytes = opened.size;
+      if (originalBytes < minBytes) continue;
+      tmpDir = await mkdtemp(path.join(path.dirname(absPath), ".pm-brotli-"));
+      const temporary = path.join(tmpDir, "data.br");
+      await pipeline(
+        source.createReadStream({ autoClose: false }),
+        createBrotliCompress({
+          params: {
+            [zlibConstants.BROTLI_PARAM_QUALITY]: quality,
+            [zlibConstants.BROTLI_PARAM_SIZE_HINT]: originalBytes,
+          },
+        }),
+        createWriteStream(temporary, { flags: "wx" }),
+        { signal: opts.signal },
+      );
+      compressedBytes = (await stat(temporary)).size;
+      const current = await lstat(absPath);
+      if (current.ino !== opened.ino || current.dev !== opened.dev ||
+        current.size !== opened.size || current.mtimeMs !== opened.mtimeMs) {
+        throw new Error("Godot Web binary changed during precompression");
+      }
+      opts.signal?.throwIfAborted();
+      await rename(temporary, brAbsPath);
+    } finally {
+      await source.close();
+      if (tmpDir) await rm(tmpDir, { recursive: true, force: true });
+    }
 
     const relPath = path.relative(canonicalOutDir, absPath).split(path.sep).join("/");
     const brRelPath = `${relPath}.br`;
-    const originalBytes = raw.byteLength;
-    const compressedBytes = compressed.byteLength;
     const savedBytes = originalBytes - compressedBytes;
     const compressionRatio = originalBytes > 0 ? Number((compressedBytes / originalBytes).toFixed(4)) : 1;
     const savingsPercent = originalBytes > 0 ? Number(((savedBytes / originalBytes) * 100).toFixed(2)) : 0;

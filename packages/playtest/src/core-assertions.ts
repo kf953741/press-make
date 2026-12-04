@@ -1003,7 +1003,23 @@ export function finalizeGatedEvidence(params: {
   const hookDetected = params.allViewportsDetectedHook && params.environments.length > 0;
   const smokeAuthorized = Boolean(params.profile.allowSmokePromotion);
   const hasErrors = params.pageErrors.length > 0 || params.consoleErrors.length > 0;
-  const anyMandatoryFailed = params.assertions.some((a) => a.mandatory && !a.passed);
+  const qualityRuns = params.qualityRuns ?? [];
+  const assertions = [...params.assertions];
+  if (params.profile.requireAudioResponse !== false) {
+    for (const run of qualityRuns) {
+      if (run.runtime.hostAudioVerified === false && run.runtime.hostAudioDiscrepancy) {
+        assertions.push({
+          id: "host_audio_matches_report",
+          viewportId: run.viewport,
+          name: "Reported audible cues match the host audio measurement",
+          mandatory: true,
+          passed: false,
+          message: run.runtime.hostAudioDiscrepancy,
+        });
+      }
+    }
+  }
+  const anyMandatoryFailed = assertions.some((a) => a.mandatory && !a.passed);
   const missingEvidenceFrames =
     params.contactSheetPaths.length < Math.max(1, params.profile.viewports.length);
 
@@ -1018,7 +1034,7 @@ export function finalizeGatedEvidence(params: {
     verificationLevel === "gameplay_verified" ||
     (verificationLevel === "boot_smoke_only" && smokeAuthorized);
 
-  const storedAssertions = params.assertions.map((a) => ({
+  const storedAssertions = assertions.map((a) => ({
     ...a,
     ...(a.screenshotPath
       ? { screenshotPath: formatStoredEvidencePath(a.screenshotPath, params.evidenceBaseDir) }
@@ -1029,7 +1045,6 @@ export function finalizeGatedEvidence(params: {
   );
   const storedTracePath = formatStoredEvidencePath(params.tracePath, params.evidenceBaseDir);
 
-  const qualityRuns = params.qualityRuns ?? [];
   const qualityAssessment = assessViewportQuality(params.artifactDigestHex, params.suiteVersion, params.profile,
     params.environments, qualityRuns, verificationLevel === "gameplay_verified");
   const measuredVisual = assessVisualCraft(params.profile, qualityAssessment, qualityRuns);

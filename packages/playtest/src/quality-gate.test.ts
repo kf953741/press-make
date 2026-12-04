@@ -927,6 +927,19 @@ describe("Visual Craft Pipeline Gate & Authoritative VisualAssessment in finaliz
     expect(assessed2d.archetypeId).toBe("custom-2d-runtime");
     expect(assessed2d.tier).toBe("deliverable");
 
+    const templatePage = buildMockPage("phaser-2d", { hostPeak: 0.22 });
+    const withGameplayInput = vi.fn(async (observe: () => Promise<void>) => { await observe(); });
+    const templateRun = await collectViewportQuality({
+      viewport: "desktop", profile: { ...custom2dProfile, skeletonId: "sunlit-cove", archetypeId: "sailing-action" },
+      seed: 42,
+      evaluate: async script => runInContext(script, templatePage.context) as unknown,
+      capture: async label => makeRichScenePng(label === "playing" ? 0 : 12),
+      withGameplayInput,
+    });
+    expect(withGameplayInput).toHaveBeenCalledOnce();
+    expect(templateRun.frames.inputExercised).toBe(true);
+    expect(templateRun.frames.actionPng).toBeDefined();
+
     // Custom Godot with silent faked audio -> captures frames and records hostAudioVerified=false discrepancy warning
     const godot = buildMockPage("godot-4", { silentFakedAudio: true, hostPeak: 0 });
     const customGodotProfile: PlaytestProfile = {

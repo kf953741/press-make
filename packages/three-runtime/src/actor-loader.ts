@@ -203,7 +203,7 @@ function validateActorContract(value: unknown): ActorContract {
   const record = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === "object" && !Array.isArray(v);
   const finite = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
   if (!record(value) || value.schemaVersion !== 1 || typeof value.actorId !== "string" || !value.actorId.trim() ||
-      (value.role !== "humanoid_actor" && value.role !== "vehicle_prop" && value.role !== "environment_prop") ||
+      (value.role !== "humanoid_actor" && value.role !== "creature_actor" && value.role !== "vehicle_prop" && value.role !== "environment_prop") ||
       !finite(value.heightMeters) || value.heightMeters <= 0 ||
       !finite(value.recommendedScale) || value.recommendedScale <= 0 || !finite(value.pivotOffsetY) ||
       typeof value.pivotGrounded !== "boolean" || !finite(value.jointCount) ||

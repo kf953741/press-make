@@ -32,6 +32,7 @@ import {
   GodotSandboxUnavailableError,
   ensureWebExportPreset,
   exportGodotWeb,
+  precompressGodotWebArtifacts,
   readGodotExecutableVersion,
   runGodotHeadless,
   scanGodotScriptsForUnsafeApis,
@@ -354,6 +355,9 @@ export class Godot4EngineAdapter implements EngineAdapter {
       ...(env.templatesFolder ? { templatesFolder: env.templatesFolder } : {}),
     });
 
+    const compression = await precompressGodotWebArtifacts(outDir, {
+      ...(limits.signal ? { signal: limits.signal } : {}),
+    });
     const relFiles = await listRelativeFilesNoSymlinks(outDir);
     const files: ArtifactFileEntry[] = [];
     let totalBytes = 0;
@@ -378,7 +382,7 @@ export class Godot4EngineAdapter implements EngineAdapter {
       artifactDigestLabel: hashed.artifactDigestLabel,
       outDir,
       durationMs: Date.now() - start,
-      warnings: exportRes.errors,
+      warnings: [...exportRes.errors, ...compression.warnings],
       builtFromSourceRev: exportRes.builtFromSourceRev,
     };
   }

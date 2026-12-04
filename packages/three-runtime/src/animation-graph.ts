@@ -281,6 +281,7 @@ export function createActorAnimationGraph(
   let baseLoop = true;
   let baseTimeScale = 1;
   let oneShot: OneShotState | null = null;
+  let finishedShot: OneShotState | null = null;
   let heldState: string | null = null;
   let heldAction: THREE.AnimationAction | null = null;
   let firedEventCount = 0;
@@ -351,6 +352,7 @@ export function createActorAnimationGraph(
   const finishOneShot = (shot: OneShotState): void => {
     if (oneShot !== shot) return;
     fireCrossedEvents(shot, shot.lastNormalized, 1);
+    if (oneShot !== shot) return;
     oneShot = null;
     if (shot.returnTo === null) {
       heldState = shot.state;
@@ -368,22 +370,22 @@ export function createActorAnimationGraph(
       const clip = resolveClip(target);
       if (clip) {
         const action = actionFor(clip);
-        if (action !== shot.action) {
-          const loop = target === baseState ? baseLoop : isLoopingState(target);
-          const timeScale = target === baseState ? baseTimeScale : 1;
-          baseState = target;
-          baseAction = action;
-          baseLoop = loop;
-          baseTimeScale = timeScale;
-          startAction(action, loop, timeScale, fadeSec, false);
-        }
+        const loop = target === baseState ? baseLoop : isLoopingState(target);
+        const timeScale = target === baseState ? baseTimeScale : 1;
+        baseState = target;
+        baseAction = action;
+        baseLoop = loop;
+        baseTimeScale = timeScale;
+        const sameAction = action === shot.action;
+        startAction(action, loop, timeScale, sameAction ? 0 : fadeSec, sameAction);
+        if (sameAction) return;
       }
     }
     fadeOutAction(shot.action, fadeSec);
   };
 
   const onFinished = (event: { action: THREE.AnimationAction }): void => {
-    if (oneShot && event.action === oneShot.action) finishOneShot(oneShot);
+    if (oneShot && event.action === oneShot.action) finishedShot = oneShot;
   };
   mixer.addEventListener("finished", onFinished as never);
 
@@ -420,6 +422,8 @@ export function createActorAnimationGraph(
     baseLoop = loop;
     baseTimeScale = timeScale;
     if (sameAction && !opts.restart) {
+      action.setLoop(loop ? THREE.LoopRepeat : THREE.LoopOnce, loop ? Infinity : 1);
+      action.clampWhenFinished = !loop;
       action.setEffectiveTimeScale(timeScale);
       return true;
     }
@@ -490,15 +494,21 @@ export function createActorAnimationGraph(
     if (disposed) return getTelemetry();
     const step = Math.min(0.5, Math.max(0, Number.isFinite(dt) ? dt : 0));
     mixer.update(step);
+    const completed = finishedShot;
+    finishedShot = null;
+    if (completed) finishOneShot(completed);
     const shot = oneShot;
     if (shot) {
       const duration = shot.clip.duration;
       const normalized = Math.min(1, Math.max(0, shot.action.time / duration));
       fireCrossedEvents(shot, shot.lastNormalized, normalized);
+      if (oneShot !== shot) return getTelemetry();
       shot.lastNormalized = normalized;
       const scale = Math.abs(shot.action.getEffectiveTimeScale()) || 1;
       const remainingSec = (duration - shot.action.time) / scale;
-      if (!shot.returning && shot.returnTo !== null && (shot.returnTo ?? baseState) && remainingSec <= shot.fadeOut) {
+      const returnState = shot.returnTo ?? baseState;
+      if (!shot.returning && shot.returnTo !== null && returnState &&
+        resolveClip(returnState) !== shot.clip && remainingSec <= shot.fadeOut) {
         returnToBase(shot, Math.max(0.01, Math.min(shot.fadeOut, remainingSec)));
       }
       if (normalized >= 1 && oneShot === shot) finishOneShot(shot);
@@ -513,6 +523,7 @@ export function createActorAnimationGraph(
     has: state => resolveClip(state) !== null,
     getClip: state => resolveClip(state),
     getAction: state => {
+      if (disposed) return null;
       const clip = resolveClip(state);
       return clip ? actionFor(clip) : null;
     },
@@ -545,8 +556,11 @@ export function createActorAnimationGraph(
       for (const clip of usableClips) mixer.uncacheClip(clip);
       mixer.uncacheRoot(root);
       oneShot = null;
+      finishedShot = null;
       heldAction = null;
+      heldState = null;
       baseAction = null;
+      baseState = null;
     },
   };
 

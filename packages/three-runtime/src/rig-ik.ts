@@ -65,7 +65,7 @@ export interface TwoBoneIkSolution {
 export interface ActorContract {
   readonly schemaVersion: 1;
   readonly actorId: string;
-  readonly role: "humanoid_actor" | "vehicle_prop" | "environment_prop";
+  readonly role: "humanoid_actor" | "creature_actor" | "vehicle_prop" | "environment_prop";
   readonly heightMeters: number;
   readonly recommendedScale: number;
   readonly pivotOffsetY: number;

@@ -1,3 +1,8 @@
+import { lookup } from "node:dns/promises";
+import { get as httpGet } from "node:http";
+import { get as httpsGet } from "node:https";
+import { BlockList, isIP } from "node:net";
+import { Readable } from "node:stream";
 import {
   MAX_MODEL3D_FILE_BYTES,
   Model3dGenerationRequestSchema,
@@ -103,6 +108,7 @@ export interface MediaJobJournalLike {
     expectedVersion: number;
     ownerPid?: number;
   }): { claimed: boolean; job: MediaJobRecord };
+  claimModel3dRig(jobId: string, expectedVersion: number, ownerPid?: number): { claimed: boolean; job: MediaJobRecord };
   resumeJob(jobId: string): MediaJobClaimResultLike;
   recordRemoteSubmitted(
     jobId: string,
@@ -308,6 +314,7 @@ async function readBoundedResponseBytes(
   if (lenHeader) {
     const parsedLen = Number.parseInt(lenHeader, 10);
     if (Number.isFinite(parsedLen) && parsedLen > maxBytes) {
+      await response.body?.cancel().catch(() => {});
       throw makeRedactedError(
         `${label} size (${parsedLen}B) exceeds maximum allowed limit (${maxBytes}B)`,
         apiKey,
@@ -1474,7 +1481,7 @@ export async function rigTripoModel3dTask(
         rigFallbackReason: redactMediaProviderText(reason, cfg.apiKey ? [cfg.apiKey, ...(cfg.diagnosticSecrets ?? [])] : (cfg.diagnosticSecrets ?? [])),
       };
     }
-    const rawRigType = checkResult.output?.rig_type;
+    const rawRigType = checkResult.output?.topology ?? checkResult.output?.rig_type;
     const rigType = typeof rawRigType === "string" && rawRigType.trim() ? rawRigType.trim() : "biped";
     const { rigModel, preset } = resolveTripoRigModelAndPreset(rigType, opts?.animationPreset);
 
@@ -1631,29 +1638,105 @@ function hasValidGlbHeader(bytes: Uint8Array): boolean {
     header.getUint32(8, true) === bytes.byteLength;
 }
 
-function assertValidDownloadUrl(rawUrl: string): URL {
+const nonPublicV4 = new BlockList();
+for (const [address, prefix] of [
+  ["0.0.0.0", 8], ["10.0.0.0", 8], ["100.64.0.0", 10], ["127.0.0.0", 8],
+  ["169.254.0.0", 16], ["172.16.0.0", 12], ["192.0.0.0", 24], ["192.0.2.0", 24],
+  ["192.168.0.0", 16], ["198.18.0.0", 15], ["198.51.100.0", 24], ["203.0.113.0", 24], ["224.0.0.0", 3],
+] as const) nonPublicV4.addSubnet(address, prefix, "ipv4");
+const globalV6 = new BlockList();
+globalV6.addSubnet("2000::", 3, "ipv6");
+const specialV6 = new BlockList();
+for (const [address, prefix] of [["2001::", 23], ["2001:db8::", 32], ["2002::", 16], ["3fff::", 20]] as const) {
+  specialV6.addSubnet(address, prefix, "ipv6");
+}
+
+function isPublicDownloadAddress(address: string, family: number): boolean {
+  if (family === 4) return !nonPublicV4.check(address, "ipv4");
+  return family === 6 && globalV6.check(address, "ipv6") && !specialV6.check(address, "ipv6");
+}
+
+function downloadHostname(url: URL): string {
+  return url.hostname.replace(/^\[|\]$/g, "");
+}
+
+function assertValidDownloadUrl(rawUrl: string, loopbackOrigin?: string): URL {
+  let url: URL;
   try {
-    return parseMediaTransportUrl(rawUrl);
+    url = parseMediaTransportUrl(rawUrl);
   } catch {
-    throw new Error("3D artifact download URL must use HTTPS or loopback HTTP and contain no credentials");
+    throw new Error("3D artifact download URL must use HTTPS or the configured loopback origin and contain no credentials");
   }
+  if (url.origin === loopbackOrigin) return url;
+  const hostname = downloadHostname(url);
+  const family = isIP(hostname);
+  if (url.protocol !== "https:" || hostname === "localhost" ||
+    (family !== 0 && !isPublicDownloadAddress(hostname, family))) {
+    throw new Error("3D artifact download must use a public HTTPS address or the configured loopback origin");
+  }
+  return url;
+}
+
+async function requestPublicArtifact(url: URL, signal: AbortSignal, allowLoopback: boolean): Promise<Response> {
+  const hostname = downloadHostname(url);
+  const family = isIP(hostname);
+  const addresses = family ? [{ address: hostname, family }] : await lookup(hostname, { all: true });
+  const isLoopback = (address: string) => address === "127.0.0.1" || address === "::1";
+  const reachable = addresses.filter((entry) =>
+    allowLoopback ? isLoopback(entry.address) : isPublicDownloadAddress(entry.address, entry.family));
+  if (!reachable.length) throw new Error("3D artifact download host did not resolve to an allowed address");
+  signal.throwIfAborted();
+  // Use the checked IPs for this connection while preserving the original hostname for TLS and Host.
+  return new Promise<Response>((resolve, reject) => {
+    const get = url.protocol === "https:" ? httpsGet : httpGet;
+    const request = get(url, {
+      agent: false,
+      signal,
+      headers: { "Accept-Encoding": "identity" },
+      lookup: (_host, options, callback) => {
+        const candidates = options.family ? reachable.filter((entry) => entry.family === options.family) : reachable;
+        const first = candidates[0];
+        if (!first) callback(new Error("No allowed address for requested IP family"), "", 0);
+        else if (options.all) callback(null, candidates);
+        else callback(null, first.address, first.family);
+      },
+    }, (incoming) => {
+      try {
+        const headers = new Headers();
+        for (const [key, value] of Object.entries(incoming.headers)) {
+          if (value !== undefined) headers.set(key, Array.isArray(value) ? value.join(", ") : value);
+        }
+        const status = incoming.statusCode ?? 502;
+        if (status < 200 || status > 599) throw new Error("Unexpected artifact HTTP status");
+        const body = status === 204 || status === 205 || status === 304 ? null : Readable.toWeb(incoming) as ReadableStream<Uint8Array>;
+        if (!body) incoming.resume();
+        resolve(new Response(body, { headers, status }));
+      } catch (err) {
+        incoming.destroy();
+        reject(err);
+      }
+    });
+    request.once("error", reject);
+  });
 }
 
 /** Download a GLB over a bounded chain of unauthenticated, individually verified CDN requests. */
 export async function downloadModel3dArtifact(
-  cfg: Pick<Model3dProviderConfig, "apiKey" | "fetchImpl" | "timeoutMs">,
+  cfg: Pick<Model3dProviderConfig, "apiKey" | "baseUrl" | "fetchImpl" | "timeoutMs">,
   downloadUrl: string,
   opts?: DownloadModel3dOptions,
 ): Promise<DownloadedModel3dArtifact> {
-  let url = assertValidDownloadUrl(downloadUrl);
+  const loopbackOrigin = cfg.baseUrl && isLoopbackBaseUrl(cfg.baseUrl) ? new URL(cfg.baseUrl).origin : undefined;
+  let url = assertValidDownloadUrl(downloadUrl, loopbackOrigin);
   const maxBytes = Math.min(opts?.maxBytes ?? DEFAULT_MODEL3D_MAX_BYTES, DEFAULT_MODEL3D_MAX_BYTES);
   const signal = combineSignal(opts?.signal, opts?.timeoutMs ?? cfg.timeoutMs ?? DEFAULT_DOWNLOAD_TIMEOUT_MS);
-  const fetchFn = cfg.fetchImpl ?? fetch;
   let buf: Buffer;
   for (let redirects = 0; ; redirects++) {
     let response: Response;
     try {
-      response = await fetchFn(url.href, { method: "GET", redirect: "manual", signal });
+      response = cfg.fetchImpl
+        ? await cfg.fetchImpl(url.href, { method: "GET", redirect: "manual", signal })
+        : await requestPublicArtifact(url, signal, url.origin === loopbackOrigin);
     } catch (err) {
       throw makeRedactedError("Failed to download 3D GLB artifact", cfg.apiKey, err);
     }
@@ -1669,7 +1752,7 @@ export async function downloadModel3dArtifact(
       } catch {
         throw new Error("3D GLB artifact redirect has an invalid Location");
       }
-      url = assertValidDownloadUrl(nextUrl);
+      url = assertValidDownloadUrl(nextUrl, loopbackOrigin);
       continue;
     }
     if (!response.ok || response.redirected) {
@@ -1925,7 +2008,18 @@ async function continueModel3dJob(
         rigFallbackReason?: string;
         animationPresetApplied?: string;
       } = {};
-      if (settings.rig) {
+      if (settings.rig && job.model3dResume?.rigAttemptStarted) {
+        rigMeta = {
+          rigged: false,
+          rigFallbackReason: "An earlier cloud rigging attempt was interrupted; recovered the original GLB without resubmitting it",
+        };
+      } else if (settings.rig) {
+        signal?.throwIfAborted();
+        const claim = journal.claimModel3dRig(job.jobId, job.version, opts.ownerPid);
+        job = claim.job;
+        if (!claim.claimed) {
+          return job.status === "completed" ? await completedModel3d(opts, job, config) : currentJobResult(job, config);
+        }
         const rigResult = await rigCloudModel3dTask(config, {
           baseTaskId: providerJobId,
           ...(settings.animationPreset !== undefined ? { animationPreset: settings.animationPreset } : {}),

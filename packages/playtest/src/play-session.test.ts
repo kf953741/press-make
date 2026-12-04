@@ -417,6 +417,31 @@ describe("PlaytestSessionManager — interactive multi-turn Chromium QA", () => 
     expect(actRes.actionResults[1]?.ok).toBe(true);
   }, 30_000);
 
+  it("aborts a pending debug hook and releases its Chromium and HTTP session", async () => {
+    const artifact = await buildHtmlArtifact(path.join(tmpRoot, "pending-debug"), makeInteractiveTestHtml().replace(
+      "</body>",
+      '<script>window.__PRESSMAKE__.debug = { step: () => new Promise(() => {}) };</script></body>',
+    ));
+    const closed = vi.fn();
+    const manager = new PlaytestSessionManager({ maxSessions: 1, onSessionClosed: closed });
+    managers.push(manager);
+    const opened = await manager.open({ artifact });
+    const cancel = new AbortController();
+    const action = manager.act({
+      sessionId: opened.sessionId,
+      actions: [{ type: "debug", command: "step" }],
+      signal: cancel.signal,
+    });
+    const cancelled = expect(action).rejects.toMatchObject({ name: "AbortError" });
+    await new Promise(resolve => setTimeout(resolve, 100));
+    await expect(manager.open({ artifact })).rejects.toThrow(/currently busy/);
+    cancel.abort();
+    await cancelled;
+    expect(manager.listSessionIds()).toEqual([]);
+    expect(closed).toHaveBeenCalledExactlyOnceWith(opened.sessionId);
+    await expect(fetch(opened.url)).rejects.toThrow();
+  });
+
   it("enforces maxSessions LRU eviction, idle TTL pruning, and AbortSignal closeAll cleanup", async () => {
     const artifact = await buildHtmlArtifact(
       path.join(tmpRoot, "game-limits"),

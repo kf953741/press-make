@@ -194,7 +194,7 @@ export interface StageDirectEditBridge {
   applyObjectPatch(objectId: string, rawPatch: Readonly<Record<string, unknown>>): ObjectPatchResult;
   buildProjection(): StageProjectionPayload;
   /** Attach a Workbench `MessagePort` directly (usable in headless tests or custom transport). */
-  attachPort<TEvent extends StagePortMessageEvent = StagePortMessageEvent>(port: StagePortLike<TEvent>): () => void;
+  attachPort<TEvent extends StagePortMessageEvent = StagePortMessageEvent>(port: StagePortLike<TEvent>, onDetach?: () => void): () => void;
   /** Mount onto a browser `window` matching the `?pm_bridge=1` iframe handshake; returns a disposer. */
   mountPreviewBridge(): () => void;
   dispose(): void;
@@ -385,6 +385,7 @@ export function createStageDirectEditBridge(options: StageDirectEditBridgeOption
 
   let selectedObjectId: string | null = null;
   let disposed = false;
+  const portDisposers = new Set<() => void>();
   let activeCleanup: (() => void) | null = null;
 
   const findObject = (objectId: string | null): StageDirectEditObject | null => {
@@ -469,10 +470,7 @@ export function createStageDirectEditBridge(options: StageDirectEditBridgeOption
       }
       const targetId = patchOpts.objectId ?? selectedObjectId;
       const targetObj = patchOpts.scopeToObject ? findObject(targetId) : null;
-      const allowedByObject =
-        patchOpts.scopeToObject && targetObj?.tuningKeys && targetObj.tuningKeys.length > 0
-          ? new Set(targetObj.tuningKeys)
-          : null;
+      const allowedByObject = patchOpts.scopeToObject ? new Set(targetObj?.tuningKeys ?? []) : null;
 
       const clean: Record<string, number | boolean> = {};
       const rejectedKeys: string[] = [];
@@ -627,7 +625,11 @@ export function createStageDirectEditBridge(options: StageDirectEditBridgeOption
       };
     },
 
-    attachPort(port) {
+    attachPort(port, onDetach) {
+      if (disposed) {
+        port.close?.();
+        return () => {};
+      }
       let detached = false;
       const emitProjection = () => {
         if (detached || disposed) return;
@@ -731,21 +733,27 @@ export function createStageDirectEditBridge(options: StageDirectEditBridgeOption
           detach();
         }
       };
-      port.start?.();
       const detach = () => {
         if (detached) return;
         detached = true;
+        portDisposers.delete(detach);
         try {
           port.onmessage = null;
           port.close?.();
         } catch {
           /* ignore */
+        } finally {
+          onDetach?.();
         }
       };
+      portDisposers.add(detach);
+      port.start?.();
       return detach;
     },
 
     mountPreviewBridge() {
+      if (disposed) return () => {};
+      activeCleanup?.();
       const win = (globalThis as unknown as { window?: Window }).window;
       if (!win || typeof win.addEventListener !== "function") return () => {};
       const isFramed = Boolean(win.parent && win.parent !== win);
@@ -770,10 +778,9 @@ export function createStageDirectEditBridge(options: StageDirectEditBridgeOption
           clearInterval(projectionTimer);
           projectionTimer = undefined;
         }
-        if (detachPort) {
-          detachPort();
-          detachPort = null;
-        }
+        const detach = detachPort;
+        detachPort = null;
+        detach?.();
       };
 
       const cleanup = () => {
@@ -811,7 +818,7 @@ export function createStageDirectEditBridge(options: StageDirectEditBridgeOption
             }
             stopPort();
             const port = ev.ports[0]!;
-            detachPort = api.attachPort(port);
+            detachPort = api.attachPort(port, stopPort);
 
             const emitIfChanged = (force: boolean) => {
               if (!mounted || disposed) return;
@@ -860,6 +867,7 @@ export function createStageDirectEditBridge(options: StageDirectEditBridgeOption
       disposed = true;
       activeCleanup?.();
       activeCleanup = null;
+      for (const detach of portDisposers) detach();
       selectedObjectId = null;
     },
   };

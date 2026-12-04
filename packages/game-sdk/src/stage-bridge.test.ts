@@ -160,6 +160,9 @@ describe("createStageDirectEditBridge", () => {
       onLivePatch: (e) => events.push(e),
     });
 
+    expect(bridge.applyTuningPatch({ moveSpeed: 370 }, { objectId: "missing", scopeToObject: true }))
+      .toMatchObject({ ok: false, appliedKeys: [], rejectedKeys: ["moveSpeed"] });
+
     bridge.selectObject("hero");
 
     // Step snapping + bounds clamping + rejection of undeclared/prototype-polluting keys.
@@ -223,7 +226,8 @@ describe("createStageDirectEditBridge", () => {
     });
 
     const { hostPort, clientMessages, sendToHost } = createPortPair();
-    const detach = bridge.attachPort(hostPort);
+    const onDetach = vi.fn();
+    const detach = bridge.attachPort(hostPort, onDetach);
 
     sendToHost({ type: "pm:bridge:pick", reqId: "r1", normX: 0.45, normY: 0.45 });
     expect(clientMessages[0]).toMatchObject({
@@ -270,8 +274,13 @@ describe("createStageDirectEditBridge", () => {
     sendToHost({ type: "pm:bridge:teardown", reqId: "r6" });
     expect(clientMessages.at(-1)).toMatchObject({ type: "pm:bridge:torn_down", reqId: "r6" });
     detach();
+    expect(onDetach).toHaveBeenCalledOnce();
 
     // mountPreviewBridge is a safe no-op without browser window.
+    const { hostPort: unmountedPort } = createPortPair();
+    bridge.attachPort(unmountedPort);
+    bridge.dispose();
+    expect(unmountedPort.onmessage).toBeNull();
     expect(() => bridge.mountPreviewBridge()()).not.toThrow();
   });
 });

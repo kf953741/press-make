@@ -512,7 +512,9 @@ export class MediaJobJournal {
         return { action: "in_progress", job: existing };
       }
       const nextVersion = existing.version + 1;
-      const errorMessage = "Previous owner process exited before recording provider job ID";
+      const errorMessage = existing.model3dResume?.rigAttemptStarted
+        ? "Previous owner exited during cloud rigging; the base GLB can be recovered"
+        : "Previous owner process exited before recording provider job ID";
       const res = this.db
         .prepare(
           `UPDATE media_jobs
@@ -538,7 +540,7 @@ export class MediaJobJournal {
         version: nextVersion,
         updatedAt: now,
       });
-      return { action: "failed_terminal", job: updated };
+      return { action: updated.providerJobId && updated.model3dResume?.rigAttemptStarted ? "poll_remote" : "failed_terminal", job: updated };
     }
 
     // status === "failed"
@@ -601,6 +603,25 @@ export class MediaJobJournal {
           error_message = NULL, version = version + 1, updated_at = ?
         WHERE job_id = ? AND version = ?
       `).run(previewId, ownerPid, new Date().toISOString(), jobId, job.version);
+      return { claimed: true, job: this.requireExistingJob(jobId) };
+    });
+  }
+
+  /** Claim the paid rigging workflow once while retaining the completed generation task for recovery. */
+  claimModel3dRig(jobId: string, expectedVersion: number, ownerPid?: number): { claimed: boolean; job: MediaJobRecord } {
+    return this.runTransaction(() => {
+      const job = this.requireExistingJob(jobId);
+      const settings = job.model3dResume;
+      if (job.version !== expectedVersion || !settings?.rig || settings.rigAttemptStarted ||
+        !job.providerJobId || (job.status !== "submitted" && job.status !== "unknown_outcome")) {
+        return { claimed: false, job };
+      }
+      this.db.prepare(`
+        UPDATE media_jobs SET status = 'claimed', owner_pid = ?, model3d_resume = ?,
+          error_message = NULL, version = version + 1, updated_at = ?
+        WHERE job_id = ? AND version = ?
+      `).run(normalizeOwnerPid(ownerPid), JSON.stringify({ ...settings, rigAttemptStarted: true }),
+        new Date().toISOString(), jobId, job.version);
       return { claimed: true, job: this.requireExistingJob(jobId) };
     });
   }

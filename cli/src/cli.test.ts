@@ -560,10 +560,10 @@ describe("@pressmake/cli — local zero-cloud-compute workflow, repeat-init guar
       expect((ptOk.result as { isError: boolean }).isError).toBe(false);
       const simOk = await rpc2(2, "tools/call", {
         name: "pressmake_simulate_game",
-        arguments: { seeds: [7] },
+        arguments: { seeds: [7], strategies: ["weak", "idle"] },
       });
       expect((simOk.result as { isError: boolean }).isError).toBe(false);
-      expect(simulateRunner).toHaveBeenCalledTimes(1);
+      expect(simulateRunner).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ strategies: ["weak", "idle"] }));
     } finally {
       await server2.close();
       await server2.done;

@@ -140,6 +140,7 @@ import {
 import type { Phaser2DEngineOptions } from "@pressmake/engine-phaser-2d";
 import {
   PlaytestSessionManager,
+  DEFAULT_PLAY_SESSION_MAX_CONCURRENT,
   type PlaySessionAction,
 } from "@pressmake/playtest";
 import {
@@ -853,6 +854,7 @@ const MAX_IMAGE_PREVIEW_CANDIDATES = 16;
 export class StudioHost {
   private readonly playtest: PlaytestExecutor;
   private playSessionManager?: PlaytestSessionManager;
+  private playSessionBuildsInFlight = 0;
   private readonly playSessionTmpDirs = new Map<string, string>();
   private readonly playSessionTmpPendingCleanup = new Set<Promise<void>>();
   private readonly simulateGame?: StudioHostOptions["simulateGame"];
@@ -3616,6 +3618,7 @@ export class StudioHost {
         gameplayMode: policy.profile.gameplayMode ?? "action",
         ...(params.seeds ? { seeds: params.seeds } : {}),
         ...(params.durationMsPerSeed !== undefined ? { durationMsPerSeed: params.durationMsPerSeed } : {}),
+        ...(params.strategies ? { strategies: params.strategies } : {}),
         ...(signal ? { signal } : {}),
       });
     } finally {
@@ -3869,8 +3872,13 @@ export class StudioHost {
 
       if (params.action === "open") {
         const candidateWorkspaceDir = params.candidateWorkspaceDir ?? ctx.canonicalWorkspaceDir;
-        const tmpBase = await mkdtemp(path.join(os.tmpdir(), "pm-host-playsess-"));
+        if (this.playSessionBuildsInFlight >= DEFAULT_PLAY_SESSION_MAX_CONCURRENT) {
+          throw new Error("Too many play session candidates are being built; retry after an open completes");
+        }
+        this.playSessionBuildsInFlight += 1;
+        let tmpBase: string | undefined;
         try {
+          tmpBase = await mkdtemp(path.join(os.tmpdir(), "pm-host-playsess-"));
           const candidate = await this.buildCandidateInspection(ctx, candidateWorkspaceDir, tmpBase, signal);
           if ("errors" in candidate) {
             await rm(tmpBase, { recursive: true, force: true }).catch(() => {});
@@ -3882,6 +3890,7 @@ export class StudioHost {
               summary: `Candidate validation failed: ${errs.join("; ")}`,
             };
           }
+          this.assertNotClosing(ctx);
           const policy = ctx.ledger.getProjectPolicy(ctx.project.projectId);
           const usedSeed = params.seed ?? policy?.profile.defaultSeed;
           const usedSceneId = params.sceneId ?? policy?.profile.defaultSceneId;
@@ -3895,10 +3904,15 @@ export class StudioHost {
             ...(policy?.profile.sceneAuditPolicy ? { sceneAuditPolicy: policy.profile.sceneAuditPolicy } : {}),
             ...(signal ? { signal } : {}),
           });
-          if (signal?.aborted) {
+          try {
+            signal?.throwIfAborted();
+            this.assertNotClosing(ctx);
+          } catch (err) {
             await manager.close({ sessionId: opened.sessionId }).catch(() => {});
-            await rm(tmpBase, { recursive: true, force: true }).catch(() => {});
-            signal.throwIfAborted();
+            throw err;
+          }
+          if (!manager.listSessionIds().includes(opened.sessionId)) {
+            throw new Error("Play session closed before its build could be registered");
           }
           this.playSessionTmpDirs.set(opened.sessionId, tmpBase);
           turnContext?.sessionIds?.add(opened.sessionId);
@@ -3915,8 +3929,10 @@ export class StudioHost {
             summary: `Opened ${opened.viewport} play session ${opened.sessionId} (${opened.interactiveElements.length} interactive element(s))`,
           };
         } catch (err) {
-          await rm(tmpBase, { recursive: true, force: true }).catch(() => {});
+          if (tmpBase) await rm(tmpBase, { recursive: true, force: true }).catch(() => {});
           throw err;
+        } finally {
+          this.playSessionBuildsInFlight -= 1;
         }
       }
 
@@ -4528,21 +4544,16 @@ export class StudioHost {
       let inTurnVerifiedPlaytest: CachedVerifiedCandidatePlaytest | null = null;
       let inTurnPlaytestCacheRoot: string | null = null;
       const turnPlaySessionIds = new Set<string>();
-      let turnPlaySessionUsed = false;
-      let activePlaySessionCleanup: Promise<void> = Promise.resolve();
-      const cleanupTurnPlaySessions = () => {
-        activePlaySessionCleanup = activePlaySessionCleanup.then(async () => {
-          if (!turnPlaySessionUsed && turnPlaySessionIds.size === 0) return;
-          const ids = [...turnPlaySessionIds];
-          turnPlaySessionIds.clear();
-          if (this.playSessionManager) {
-            await Promise.allSettled(ids.map((id) => this.playSessionManager!.close({ sessionId: id })));
-            await this.playSessionManager.closeAll().catch(() => {});
-          }
-          await Promise.allSettled(ids.map((id) => this.cleanupPlaySessionTmpDir(id)));
-          await Promise.allSettled([...this.playSessionTmpPendingCleanup]);
-        });
-        return activePlaySessionCleanup;
+      const playSessionLifetime = new AbortController();
+      const pendingPlaySessionActions = new Set<Promise<StudioPlaySessionActionResult>>();
+      const cleanupTurnPlaySessions = async () => {
+        playSessionLifetime.abort();
+        await Promise.allSettled([...pendingPlaySessionActions]);
+        const ids = [...turnPlaySessionIds];
+        turnPlaySessionIds.clear();
+        await Promise.allSettled(ids.map((id) => this.playSessionManager?.close({ sessionId: id })));
+        await Promise.allSettled(ids.map((id) => this.cleanupPlaySessionTmpDir(id)));
+        await Promise.allSettled([...this.playSessionTmpPendingCleanup]);
       };
       const onAbortPlaySessions = () => {
         void cleanupTurnPlaySessions();
@@ -4599,8 +4610,7 @@ export class StudioHost {
               },
             }),
           playSession: (args) => {
-            turnPlaySessionUsed = true;
-            return this.handlePlaySessionAction(
+            const pending = this.handlePlaySessionAction(
               {
                 ...args,
                 ...(args.action === "open"
@@ -4609,9 +4619,11 @@ export class StudioHost {
               },
               {
                 sessionIds: turnPlaySessionIds,
-                signal: abortController.signal,
+                signal: playSessionLifetime.signal,
               },
             );
+            pendingPlaySessionActions.add(pending);
+            return pending.finally(() => { pendingPlaySessionActions.delete(pending); });
           },
         });
         if (initialApproved) {

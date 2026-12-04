@@ -542,15 +542,16 @@ export function createThreeGameShell(options: ThreeGameShellOptions = {}): Three
     if (typeof window !== "undefined" && typeof window.removeEventListener === "function") {
       window.removeEventListener("resize", onWindowResize);
     }
-    world.dispose();
-    if (createdCanvas && createdCanvas.parentElement) {
-      createdCanvas.parentElement.removeChild(createdCanvas);
-    }
-    if (options.disposeRenderer ?? shellOwnsRenderer) {
-      try {
-        renderer.dispose?.();
-      } catch {
-        // Ignore mock renderer disposal failures
+    try {
+      world.dispose();
+    } finally {
+      createdCanvas?.parentElement?.removeChild(createdCanvas);
+      if (options.disposeRenderer ?? shellOwnsRenderer) {
+        try {
+          renderer.dispose?.();
+        } catch {
+          // Ignore mock renderer disposal failures
+        }
       }
     }
   };

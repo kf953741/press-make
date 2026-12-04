@@ -455,6 +455,7 @@ export const Model3dResumeSettingsSchema = z.object({
   pbr: z.boolean(),
   targetPolycount: z.number().int().min(100).max(300_000).optional(),
   rig: z.boolean().optional(),
+  rigAttemptStarted: z.literal(true).optional(),
   animationPreset: z.string().trim().min(1).max(128).optional(),
 }).strict();
 export type Model3dResumeSettings = z.infer<typeof Model3dResumeSettingsSchema>;

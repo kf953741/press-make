@@ -180,6 +180,9 @@ describe("Project skill mutation and discovery", () => {
     const small2 = makeSkill("vfx-juice", "C".repeat(1_600));
     const small3 = makeSkill("playtest-qa", "D".repeat(1_400));
 
+    expect(formatInvokedSkillsPromptResult([huge], { maxChars: 0 })).toMatchObject({
+      block: "", totalChars: 0, truncated: true, droppedSlugs: ["giant-skill"],
+    });
     const formatted = formatInvokedSkillsPromptResult([huge, small1, small2, small3], { maxChars: 12_000 });
     expect(formatted.totalChars).toBeLessThanOrEqual(12_000);
     expect(formatted.droppedSlugs).toEqual([]);
@@ -219,9 +222,16 @@ describe("Project skill mutation and discovery", () => {
       "---\nname: Combat Ref\ntriggers: [sword, melee]\n---\nTelegraph enemy attacks for 250ms.",
     );
 
+    await writeFile(path.join(refDir, "oversized.md"), "R".repeat(MAX_SKILL_FILE_BYTES + 64));
+    const outside = path.join(projectDir, "external.md");
+    await writeFile(outside, "External material must not be loaded.");
+    await symlink(outside, path.join(refDir, "external.md"));
+
     const result = await listAvailableSkillsWithDiagnostics({ studioSkillsDir, workspaceDir: projectDir });
     expect(result.skills.map((s) => s.slug)).toEqual(["valid-skill"]);
     expect(result.diagnostics).toEqual(expect.arrayContaining([
+      expect.objectContaining({ slug: "valid-skill", scope: "studio", code: "reference_skipped",
+        filePath: path.join(refDir, "oversized.md") }),
       expect.objectContaining({ slug: "huge-skill", scope: "studio", code: "oversized" }),
       expect.objectContaining({ slug: "bad-yaml", scope: "project", code: "parse_error" }),
     ]));

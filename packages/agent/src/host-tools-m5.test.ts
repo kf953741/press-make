@@ -107,9 +107,9 @@ describe("M5 unified media host tools, userAttachments forwarding & enriched tim
         .resolves.toMatchObject({ ok: false });
       await expect(executeUnifiedHostTool(execute, "pressmake_simulate_game", { seeds: [1, 1] }))
         .resolves.toMatchObject({ ok: false });
-      await expect(executeUnifiedHostTool(execute, "pressmake_simulate_game", { seeds: [1, 2], sceneId: "arena" }))
+      await expect(executeUnifiedHostTool(execute, "pressmake_simulate_game", { seeds: [1, 2], sceneId: "arena", strategies: ["idle"] }))
         .resolves.toMatchObject({ ok: true, details: { seedsRun: 2 } });
-      expect(simulateGame).toHaveBeenCalledExactlyOnceWith({ candidateWorkspaceDir: workspaceDir, seeds: [1, 2], sceneId: "arena" });
+      expect(simulateGame).toHaveBeenCalledExactlyOnceWith({ candidateWorkspaceDir: workspaceDir, seeds: [1, 2], sceneId: "arena", strategies: ["idle"] });
     } finally {
       await rm(workspaceDir, { recursive: true, force: true });
     }

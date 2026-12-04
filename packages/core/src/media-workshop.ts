@@ -2681,7 +2681,7 @@ export async function processImageInWorkspace(
       await ops.writeBytes(roughnessPath, roughnessPng, { ...MEDIA_FILE_LIMIT, ...(signal ? { signal } : {}) });
       written.push(roughnessPath);
     } finally {
-      if (!signal?.aborted) await reconcileWrittenImages(ops, written, signal);
+      await reconcileWrittenImages(ops, written);
     }
     return {
       op: "derive_pbr",
@@ -2883,15 +2883,18 @@ export async function processImageInWorkspace(
   const encoded = encodePngRgba(resultImg);
   signal?.throwIfAborted();
   await ops.writeBytes(outPath, encoded, { ...MEDIA_FILE_LIMIT, ...(signal ? { signal } : {}) });
-  if (pendingAtlas) {
-    signal?.throwIfAborted();
-    await ops.writeBytes(
-      pendingAtlas.path,
-      Buffer.from(`${JSON.stringify(pendingAtlas.json, null, 2)}\n`, "utf8"),
-      { ...MEDIA_FILE_LIMIT, ...(signal ? { signal } : {}) },
-    );
+  try {
+    if (pendingAtlas) {
+      signal?.throwIfAborted();
+      await ops.writeBytes(
+        pendingAtlas.path,
+        Buffer.from(`${JSON.stringify(pendingAtlas.json, null, 2)}\n`, "utf8"),
+        { ...MEDIA_FILE_LIMIT, ...(signal ? { signal } : {}) },
+      );
+    }
+  } finally {
+    await reconcileWrittenImages(ops, [outPath]);
   }
-  await reconcileWrittenImages(ops, [outPath], signal);
   return {
     op: args.op,
     inputPath: safeInput,

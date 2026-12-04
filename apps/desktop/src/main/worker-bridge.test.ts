@@ -1,9 +1,10 @@
 import { mkdir, mkdtemp, lstat, rm, utimes } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import type { UnifiedHostToolCallbacks } from "@pressmake/agent";
 import type { PlaytestExecutor } from "@pressmake/core";
 import { Phaser2DEngineAdapter } from "@pressmake/engine-phaser-2d";
-import { makeInitialEmptySessionSnapshot, type StudioProjectSnapshot } from "@pressmake/studio-host";
+import { makeInitialEmptySessionSnapshot, StudioHost, type StudioProjectSnapshot } from "@pressmake/studio-host";
 import { expect, it, vi } from "vitest";
 import { attachStudioHost } from "../worker/studio-worker.js";
 import type { MainToWorkerRpcRequest } from "../shared/ipc-contract.js";
@@ -148,6 +149,45 @@ it("cancels the Worker build by candidate run ID and binds concurrent planning R
   } finally {
     finishSecondPlan();
     build.mockRestore();
+    await bridge.stop();
+    await rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
+it("routes an editing agent's play session through the worker using its staging workspace", async () => {
+  fixture.root = await mkdtemp(path.join(os.tmpdir(), "pressmake-worker-play-session-"));
+  fixture.attach = attachStudioHost;
+  const handle = vi.spyOn(StudioHost.prototype, "handlePlaySessionAction").mockResolvedValue({
+    ok: true, action: "open", sessionId: "ps-worker",
+  });
+  const run = vi.fn(async (
+    params: MainAgentTurnRequest, _emit: unknown, _signal: AbortSignal, playSession?: UnifiedHostToolCallbacks["playSession"],
+  ) => {
+    expect(playSession).toBeTypeOf("function");
+    const result = await playSession!({ action: "open", candidateWorkspaceDir: "/outside-the-staging-workspace" });
+    expect(result).toMatchObject({ ok: true, sessionId: "ps-worker" });
+    expect(handle.mock.calls[0]?.[0].candidateWorkspaceDir).toBe(params.request.workspaceDir);
+    expect(handle.mock.calls[0]?.[1]?.sessionIds).toBeInstanceOf(Set);
+    throw new Error("stop after exercising play session");
+  });
+  const bridge = new StudioWorkerBridge({
+    workerEntryPath: "fixture", engineOptions: {},
+    aiRuntime: { releaseTurnPin: vi.fn(), disposeAll: vi.fn(async () => {}), runAgentTurn: run } as unknown as DesktopAiRuntime,
+    playtest: { suiteVersion: "1.0.0", async run() { throw new Error("Unexpected Playtest"); } },
+  });
+  try {
+    await bridge.start();
+    const project = await bridge.call<StudioProjectSnapshot>("createProject", {
+      targetDir: path.join(fixture.root, "project"), name: "Session fixture", engineId: "phaser-2d", autoBootstrapV1: false,
+    });
+    await expect(bridge.call("submitAgentTurn", {
+      projectId: project.project.projectId, projectSessionId: project.projectSessionId,
+      expectedRevision: 0, expectedCasVersion: 0, prompt: "Test interaction",
+    })).resolves.toMatchObject({ committed: false, errorMessage: "stop after exercising play session" });
+    expect(run).toHaveBeenCalledOnce();
+    expect(handle).toHaveBeenCalledOnce();
+  } finally {
+    handle.mockRestore();
     await bridge.stop();
     await rm(fixture.root, { recursive: true, force: true });
   }

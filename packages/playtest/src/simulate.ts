@@ -734,7 +734,7 @@ async function runSingleSeed(params: {
   const wantReference = params.strategies.includes("reference");
   const wantWeak = params.strategies.includes("weak");
 
-  // Pass 2: Cold-start reference active input pass (also executed when only weak/reference needed for differential)
+  // Cold-start the requested active strategies against the same idle baseline.
   let snapActiveStart: GameSnapshot | null = null;
   let snapActiveEnd: GameSnapshot | null = null;
   let activeDrained: DrainedTrajectory = { points: [], violations: [] };
@@ -743,7 +743,7 @@ async function runSingleSeed(params: {
   let referenceResult: StrategySimulationResult | undefined;
   let weakResult: StrategySimulationResult | undefined;
 
-  if (bootOk && hookDetected && startOk && (wantReference || !wantWeak)) {
+  if (bootOk && hookDetected && startOk && wantReference) {
     const refPass = await runActiveStrategyPass({
       browser: params.browser,
       url,
@@ -804,7 +804,7 @@ async function runSingleSeed(params: {
   const scenarioErrors = [
     idleScenarioError,
     ...(referenceResult ? referenceResult.scenarioErrors : []),
-    ...(!referenceResult && weakResult ? weakResult.scenarioErrors : []),
+    ...(weakResult ? weakResult.scenarioErrors : []),
   ].filter((error): error is string => error !== undefined);
   const primaryRunActive = wantReference || wantWeak;
   startOk = startOk && (!primaryRunActive || snapActiveStart?.phase === "playing");
@@ -846,15 +846,8 @@ async function runSingleSeed(params: {
     ? computeFirstFeedbackTick(activeDrained.points, idleDrained.points, snapActiveStart, inputDelivery?.tick, snapActiveEnd, snapIdleEnd)
     : null;
   const idleDegradedOrFailed = didIdleDegradeOrFail(snapIdleStart, snapIdleEnd, idleDrained.points);
-  const referenceOutcome: StrategyOutcomeSummary = referenceResult ?? {
-    finalTick: finalSnap?.tick ?? 0,
-    finalPhase: finalSnap?.phase ?? "unknown",
-    score,
-    numericMetrics,
-  };
-  const referenceOutperformsIdle = primaryRunActive
-    ? doesStrategyOutperformBaseline(referenceOutcome, idleSummary)
-    : false;
+  const referenceOutperformsIdle = referenceResult !== undefined &&
+    doesStrategyOutperformBaseline(referenceResult, idleSummary);
   const strategies: Partial<Record<SimulationStrategy, StrategySimulationResult>> = {
     ...(params.strategies.includes("idle") ? { idle: idleSummary } : {}),
     ...(referenceResult ? { reference: referenceResult } : {}),
@@ -902,11 +895,13 @@ export function evaluateMultiStrategyBalance(params: {
   let weakBelowReference: boolean | undefined;
   let weakOutperformsIdle: boolean | undefined;
   if (hasWeak && validSeeds.length > 0) {
-    const weakSeeds = validSeeds.filter((s) => s.strategies?.weak && s.strategies?.reference);
-    if (weakSeeds.length > 0) {
-      weakBelowReference = weakSeeds.every((s) => doesStrategyOutperformBaseline(s.strategies!.reference!, s.strategies!.weak!));
-      weakOutperformsIdle = weakSeeds.every((s) =>
-        s.strategies?.idle ? doesStrategyOutperformBaseline(s.strategies!.weak!, s.strategies!.idle) : false);
+    const pairsWithReference = validSeeds.filter((s) => s.strategies?.weak && s.strategies?.reference);
+    if (pairsWithReference.length > 0) {
+      weakBelowReference = pairsWithReference.every((s) => doesStrategyOutperformBaseline(s.strategies!.reference!, s.strategies!.weak!));
+    }
+    const pairsWithIdle = validSeeds.filter((s) => s.strategies?.weak && s.strategies?.idle);
+    if (pairsWithIdle.length > 0) {
+      weakOutperformsIdle = pairsWithIdle.every((s) => doesStrategyOutperformBaseline(s.strategies!.weak!, s.strategies!.idle!));
     }
   }
   return {
@@ -1046,7 +1041,7 @@ export async function runMultiSeedSimulation(
       seedsRun > 0 &&
       bootPassed === seedsRun &&
       startPassed === seedsRun &&
-      divergedCount === seedsRun &&
+      (strategies.every(strategy => strategy === "idle") || divergedCount === seedsRun) &&
       perSeed.every((r) => r.pageErrors.length === 0 && r.consoleErrors.length === 0);
 
     const balance = evaluateMultiStrategyBalance({ strategiesEvaluated: strategies, perSeed });

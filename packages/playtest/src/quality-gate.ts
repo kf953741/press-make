@@ -269,7 +269,7 @@ export function applyHostAudioObservation(
   runtime: { -readonly [K in keyof RuntimeQualitySignal]: RuntimeQualitySignal[K] },
   host: HostAudioObservation | undefined,
 ): void {
-  if (!host || host.contextsCreated === 0) return;
+  if (!host || host.contextsCreated === 0 || host.destinationConnections === 0) return;
   if (host.runningSamples < 4 || host.renderedSeconds < 0.1) return;
   runtime.hostAudioPeak = host.peak;
   runtime.hostAudioMaxRms = host.maxRms;
@@ -469,11 +469,12 @@ function evaluateQuality(input: QualityGateInput, requirements: ReturnType<typeo
     "trail points=" + rt.surfaceTrailPoints + ", contacts=" + rt.contactEventsCount);
   check("audio_responsiveness", "Running audio responds to gameplay input", requirements.audio,
     typeof rt.audioMuted === "boolean" && typeof rt.audioUnlocked === "boolean" && !!rt.audioContextState && finite(rt.audioCueCount) && finite(rt.audioPeakDelta),
-    rt.audioMuted === false && rt.audioUnlocked === true && rt.audioContextState === "running" && (rt.audioCueCount ?? 0) > 0 && (rt.audioPeakDelta ?? 0) > 0,
+    rt.hostAudioVerified !== false && rt.audioMuted === false && rt.audioUnlocked === true &&
+      rt.audioContextState === "running" && (rt.audioCueCount ?? 0) > 0 && (rt.audioPeakDelta ?? 0) > 0,
     "context=" + rt.audioContextState + ", muted=" + rt.audioMuted + ", new cues=" + rt.audioCueCount + ", peak change=" + rt.audioPeakDelta +
       (rt.audioRepresentativeMatchedTicks ? " (verified action vs independent idle, " + rt.audioRepresentativeMatchedTicks + " matched ticks)" : "") +
       (rt.hostAudioVerified === true ? ", hostAudioVerified=true (peak=" + rt.hostAudioPeak + ", triggers=" + rt.hostAudioActiveTriggers + ")"
-        : rt.hostAudioVerified === false ? ", hostAudioVerified=false" + (rt.hostAudioDiscrepancy ? " [warning: " + rt.hostAudioDiscrepancy + "]" : "")
+        : rt.hostAudioVerified === false ? ", hostAudioVerified=false" + (rt.hostAudioDiscrepancy ? " [" + rt.hostAudioDiscrepancy + "]" : "")
         : ""));
   const { controls } = requirements;
   const tuning = rt.tuningDeltas ?? {};
@@ -1057,7 +1058,8 @@ export async function collectViewportQuality(options: {
           await waitFrame();
         }
       }
-      if ((isCustom3D || isCustom2DOrGodot) && !frames.inputExercised && options.withGameplayInput) {
+      if ((isCustom3D || isCustom2DOrGodot || profile.engineId === "phaser-2d") &&
+        !frames.inputExercised && options.withGameplayInput) {
         if (automaticStepDisabled) {
           await evaluate(hook + ".setAutomaticStep(true)");
           automaticStepDisabled = false;

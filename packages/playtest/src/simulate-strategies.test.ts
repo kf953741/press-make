@@ -261,6 +261,14 @@ describe("multi-strategy simulation & rhythm/balance diagnostics", () => {
     expect(seed1.strategies?.idle?.finalPhase).toBe("failed");
     expect(seed1.strategies?.reference?.score!).toBeGreaterThan(seed1.strategies?.weak?.score ?? 0);
 
+    const idleOnly = await runMultiSeedSimulation({
+      artifact: balanced,
+      seeds: [1], sceneId: "arena", durationMsPerSeed: 350, gameplayMode: "action", strategies: ["idle"],
+    });
+    expect(idleOnly.ok).toBe(true);
+    expect(idleOnly.inputDivergenceRate).toBe(0);
+    expect(Object.keys(idleOnly.perSeed[0]?.strategies ?? {})).toEqual(["idle"]);
+
     const autoWin = await buildStrategyTestArtifact("auto-win");
     const autoWinReport = await runMultiSeedSimulation({
       artifact: autoWin,

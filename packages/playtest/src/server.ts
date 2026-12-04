@@ -1,7 +1,8 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
-import { brotliCompressSync, brotliDecompressSync, constants as zlibConstants } from "node:zlib";
+import { promisify } from "node:util";
+import { brotliCompress, brotliDecompress, constants as zlibConstants } from "node:zlib";
 import {
   SERVING_PROFILE_HEADERS,
   canonicalArtifactRoute,
@@ -71,6 +72,8 @@ function validateExactFrameAncestorsOrigin(origin: string): string {
 
 const BROTLI_COMPRESS_MIN_BYTES = 512 * 1024;
 const BROTLI_QUALITY = 5;
+const compressBrotli = promisify(brotliCompress);
+const decompressBrotli = promisify(brotliDecompress);
 
 function clientAcceptsBrotli(rawHeader: string | string[] | undefined): boolean {
   if (!rawHeader) return false;
@@ -78,10 +81,10 @@ function clientAcceptsBrotli(rawHeader: string | string[] | undefined): boolean 
   for (const part of header.split(",")) {
     const segments = part.trim().toLowerCase().split(";");
     if (segments[0]?.trim() !== "br") continue;
-    const qParam = segments.slice(1).find((s) => s.trim().startsWith("q="));
+    const qParam = segments.slice(1).map((s) => s.trim()).find((s) => /^q\s*=/.test(s));
     if (!qParam) return true;
-    const qVal = Number.parseFloat(qParam.trim().slice(2));
-    if (Number.isFinite(qVal) && qVal > 0) return true;
+    const value = qParam.split("=")[1]?.trim() ?? "";
+    if (/^(?:0(?:\.\d{0,3})?|1(?:\.0{0,3})?)$/.test(value) && Number(value) > 0) return true;
   }
   return false;
 }
@@ -90,28 +93,25 @@ interface VerifiedCachedRoute {
   body: Buffer;
   contentType: string;
   bytes: number;
-  brBody?: Buffer;
+  brBody?: Promise<Buffer | undefined>;
 }
 
-function getOrCompressBrotli(target: VerifiedCachedRoute, companionBr?: VerifiedCachedRoute): Buffer {
-  if (target.brBody) return target.brBody;
-  if (companionBr) {
+async function getOrCompressBrotli(target: VerifiedCachedRoute, companionBr?: VerifiedCachedRoute): Promise<Buffer | undefined> {
+  if (companionBr && target.bytes > 0) {
     try {
-      if (brotliDecompressSync(companionBr.body).equals(target.body)) {
-        target.brBody = companionBr.body;
-        return target.brBody;
-      }
+      const decoded = await decompressBrotli(companionBr.body, { maxOutputLength: target.bytes });
+      if (decoded.equals(target.body)) return companionBr.body;
     } catch {
-      // Ignore malformed companion and fall back to compressing verified raw bytes.
+      // A companion can be malformed or represent different bytes.
     }
   }
-  target.brBody = brotliCompressSync(target.body, {
+  if (target.bytes < BROTLI_COMPRESS_MIN_BYTES) return undefined;
+  return compressBrotli(target.body, {
     params: {
       [zlibConstants.BROTLI_PARAM_QUALITY]: BROTLI_QUALITY,
       [zlibConstants.BROTLI_PARAM_SIZE_HINT]: target.bytes,
     },
-  });
-  return target.brBody;
+  }).catch(() => undefined);
 }
 
 /**
@@ -370,12 +370,15 @@ function injectPreviewRuntimeGuardHtml(rawHtml: Buffer): Buffer {
   const profileHeaders = SERVING_PROFILE_HEADERS[verified.canonicalManifest.servingProfile];
   const blockedEgress: string[] = [];
 
-  const server: Server = createServer((req: IncomingMessage, res: ServerResponse) => {
+  const recordBlockedEgress = (message: string) => {
+    if (blockedEgress.length < 80) blockedEgress.push(message.slice(0, 2048));
+  };
+  const server: Server = createServer(async (req: IncomingMessage, res: ServerResponse) => {
     try {
       const rawUrl = req.url ?? "/";
       // Reject any HTTP forward-proxy absolute-URI requests (routed here by Chromium --proxy-server for non-same-origin targets!)
       if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(rawUrl)) {
-        blockedEgress.push(`Blocked proxied outbound HTTP request: ${req.method ?? "GET"} ${rawUrl}`);
+        recordBlockedEgress(`Blocked proxied outbound HTTP request: ${req.method ?? "GET"} ${rawUrl}`);
         res.writeHead(403, {
           "content-type": "text/plain; charset=utf-8",
           "content-security-policy": STRICT_OFFLINE_CSP,
@@ -389,7 +392,7 @@ function injectPreviewRuntimeGuardHtml(rawHtml: Buffer): Buffer {
       const swHeader = req.headers["service-worker"];
       const swHeaderVal = Array.isArray(swHeader) ? swHeader.join(",") : String(swHeader ?? "");
       if (swHeaderVal.toLowerCase() === "script") {
-        blockedEgress.push(`Blocked ServiceWorker script fetch: ${rawUrl}`);
+        recordBlockedEgress(`Blocked ServiceWorker script fetch: ${rawUrl}`);
         res.writeHead(403, {
           "content-type": "text/plain; charset=utf-8",
           "content-security-policy": STRICT_OFFLINE_CSP,
@@ -511,13 +514,14 @@ Object.defineProperty(globalThis, "__PRESSMAKE_GAME_SERVICES__", { value: Object
         ? entryDocumentCsp.replace("connect-src 'self' data: blob:;", `connect-src 'self' data: blob: ${services.httpUrl} ${services.wsOrigin};`)
         : entryDocumentCsp;
       const lowerPath = pathname.toLowerCase();
-      const companionBr = !lowerPath.endsWith(".br") ? routeTable.get(`${pathname}.br`) : undefined;
-      const isCompressibleBinary =
-        ((lowerPath.endsWith(".wasm") || lowerPath.endsWith(".pck")) && target.bytes >= BROTLI_COMPRESS_MIN_BYTES) ||
-        Boolean(companionBr);
+      const isBinary = lowerPath.endsWith(".wasm") || lowerPath.endsWith(".pck");
+      const companionBr = isBinary ? routeTable.get(`${pathname}.br`) : undefined;
+      const isCompressibleBinary = isBinary && (target.bytes >= BROTLI_COMPRESS_MIN_BYTES || Boolean(companionBr));
       const rangeHeader = typeof req.headers.range === "string" ? req.headers.range : "";
-      const useBrotli = isCompressibleBinary && !rangeHeader && clientAcceptsBrotli(req.headers["accept-encoding"]);
-      const responseBody = useBrotli ? getOrCompressBrotli(target, companionBr) : target.body;
+      const compressed = isCompressibleBinary && !rangeHeader && clientAcceptsBrotli(req.headers["accept-encoding"])
+        ? await (target.brBody ??= getOrCompressBrotli(target, companionBr))
+        : undefined;
+      const responseBody = compressed ?? target.body;
 
       const headers: Record<string, string> = {
         ...profileHeaders,
@@ -527,7 +531,7 @@ Object.defineProperty(globalThis, "__PRESSMAKE_GAME_SERVICES__", { value: Object
         "cache-control": "no-store",
         "content-security-policy": isEntryDocument ? documentCsp : STRICT_OFFLINE_CSP,
         ...(isCompressibleBinary ? { vary: "Accept-Encoding" } : {}),
-        ...(useBrotli ? { "content-encoding": "br" } : {}),
+        ...(compressed ? { "content-encoding": "br" } : {}),
         ...(mode === "desktop-preview" ? { "permissions-policy": PREVIEW_PERMISSIONS_POLICY } : {}),
       };
 
@@ -538,12 +542,13 @@ Object.defineProperty(globalThis, "__PRESSMAKE_GAME_SERVICES__", { value: Object
       }
       if (rangeHeader) {
         const rangeMatch = /^bytes=(\d*)-(\d*)$/.exec(rangeHeader.trim());
-        if (rangeMatch && target.bytes > 0) {
-          const start = rangeMatch[1] ? Number.parseInt(rangeMatch[1], 10) : 0;
-          const end = rangeMatch[2]
-            ? Math.min(Number.parseInt(rangeMatch[2], 10), target.bytes - 1)
-            : target.bytes - 1;
-          if (Number.isFinite(start) && Number.isFinite(end) && start >= 0 && start <= end && end < target.bytes) {
+        if (rangeMatch && (rangeMatch[1] || rangeMatch[2])) {
+          const suffix = !rangeMatch[1];
+          const start = suffix ? Math.max(0, target.bytes - Number(rangeMatch[2])) : Number(rangeMatch[1]);
+          const end = suffix || !rangeMatch[2]
+            ? target.bytes - 1
+            : Math.min(Number(rangeMatch[2]), target.bytes - 1);
+          if (start <= end && start < target.bytes) {
             const slice = target.body.subarray(start, end + 1);
             res.writeHead(206, {
               ...headers,
@@ -551,8 +556,15 @@ Object.defineProperty(globalThis, "__PRESSMAKE_GAME_SERVICES__", { value: Object
               "content-length": String(slice.byteLength),
             });
             res.end(slice);
-            return;
+          } else {
+            res.writeHead(416, {
+              ...headers,
+              "content-range": `bytes */${target.bytes}`,
+              "content-length": "0",
+            });
+            res.end();
           }
+          return;
         }
       }
 
@@ -571,7 +583,7 @@ Object.defineProperty(globalThis, "__PRESSMAKE_GAME_SERVICES__", { value: Object
 
   // Deny ALL HTTP CONNECT proxy tunnels (HTTPS / WSS / WebTransport / raw tunnels)
   server.on("connect", (req, socket) => {
-    blockedEgress.push(`Blocked proxied outbound CONNECT tunnel: ${req.url ?? "<unknown>"}`);
+    recordBlockedEgress(`Blocked proxied outbound CONNECT tunnel: ${req.url ?? "<unknown>"}`);
     socket.write(
       `HTTP/1.1 403 Forbidden\r\nContent-Security-Policy: ${STRICT_OFFLINE_CSP}\r\nConnection: close\r\n\r\n`,
     );
@@ -580,7 +592,7 @@ Object.defineProperty(globalThis, "__PRESSMAKE_GAME_SERVICES__", { value: Object
 
   // Deny ALL WebSocket / protocol upgrades (even same-port)
   server.on("upgrade", (req, socket) => {
-    blockedEgress.push(`Blocked WebSocket/protocol upgrade: ${req.url ?? "<unknown>"}`);
+    recordBlockedEgress(`Blocked WebSocket/protocol upgrade: ${req.url ?? "<unknown>"}`);
     socket.write(
       `HTTP/1.1 403 Forbidden\r\nContent-Security-Policy: ${STRICT_OFFLINE_CSP}\r\nConnection: close\r\n\r\n`,
     );

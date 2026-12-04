@@ -123,6 +123,18 @@ describe("createActorAnimationGraph", () => {
     expect(graph.transitionTo("walk")).toBe(false);
   });
 
+  it("resumes the base loop when it shares the one-shot's clip", () => {
+    const { root, clips } = makeActor();
+    const graph = createActorAnimationGraph(root, clips, { clipMap: { attack: clips[0]!.name } });
+    expect(graph.playOneShot("attack", { fadeIn: 0 })).toBe(true);
+    for (let i = 0; i < 36; i++) graph.update(0.05);
+    expect(graph.getTelemetry()).toMatchObject({ activeState: "idle", isOneShotActive: false });
+    expect(graph.getAction("idle")?.isRunning()).toBe(true);
+    expect(graph.getAction("idle")?.getEffectiveWeight()).toBe(1);
+    graph.dispose();
+    expect(graph.getAction("idle")).toBeNull();
+  });
+
   it("supports explicit clip maps and single-clip idle fallback", () => {
     const { root, clips } = makeActor();
     const mapped = createActorAnimationGraph(root, clips, { clipMap: { idle: "Run_Back", sprint: "Run" }, initialState: null });

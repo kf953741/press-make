@@ -3,7 +3,8 @@ import os from "node:os";
 import path from "node:path";
 import { crc32, deflateSync } from "node:zlib";
 import { encode as encodeJpeg } from "jpeg-js";
-import { MAX_PIXEL_ART_TARGET_DIMENSION, PixelArtCheckReportSchema } from "@pressmake/protocol";
+import { MAX_PIXEL_ART_TARGET_DIMENSION, PixelArtCheckReportSchema, type AssetsManifest } from "@pressmake/protocol";
+import { sha256Hex } from "@pressmake/protocol/node";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   AUDIO_PRESETS,
@@ -870,6 +871,35 @@ describe("media-workshop sprite & PBR asset upgrades", () => {
     expect(gl.meanRoughness).toBeGreaterThan(0);
     expect(gl.meanRoughness).toBeLessThanOrEqual(1);
     expect(() => derivePbrMapsRgba(waves, { normalConvention: "metal" as never })).toThrow(/normalConvention/);
+  });
+
+  it("reconciles the adopted normal map when cancellation follows the first PBR write", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "pm-media-cancel-"));
+    dirs.push(dir);
+    const ops = createRestrictedWorkspaceOps(dir);
+    const input = "assets/stone.png";
+    const normal = "assets/stone_normal.png";
+    const manifestFile = "src/assets.manifest.json";
+    const original = encodePngRgba(solidImage(4, 4, [30, 100, 90]));
+    await ops.writeBytes(input, original);
+    await ops.writeBytes(normal, original);
+    await ops.writeText(manifestFile, JSON.stringify({
+      schemaVersion: 1,
+      slots: [{ slotId: "stone-normal", kind: "background", label: "Stone normal", adoptedHash: sha256Hex(original),
+        adoptedPath: normal, expectedWidth: 4, expectedHeight: 4, provenance: { source: "procedural", license: "CC0" } }],
+    }));
+    const abort = new AbortController();
+    const writeBytes = ops.writeBytes.bind(ops);
+    vi.spyOn(ops, "writeBytes").mockImplementation(async (name, bytes, options) => {
+      const written = await writeBytes(name, bytes, options);
+      if (name === normal) abort.abort();
+      return written;
+    });
+    await expect(processImageInWorkspace(ops, { op: "derive_pbr", inputPath: input }, abort.signal))
+      .rejects.toMatchObject({ name: "AbortError" });
+    const updated = JSON.parse(await ops.readText(manifestFile)) as AssetsManifest;
+    expect(updated.slots[0]?.adoptedHash).toBe(sha256Hex(await ops.readBytes(normal)));
+    await expect(ops.readBytes("assets/stone_roughness.png")).rejects.toThrow();
   });
 
   it("runs normalize_frames, make_tileable, derive_pbr and enhanced bg_remove through processImageInWorkspace", async () => {

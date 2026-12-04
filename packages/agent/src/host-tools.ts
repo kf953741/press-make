@@ -31,6 +31,7 @@ import {
   MediaOperationKindSchema,
   PROP_3D_PRESETS,
   SimulationScenarioSchema,
+  SimulationStrategySchema,
   TurnQuestionnaireSchema,
   TtsSpeakerSpecSchema,
   assertSafeRelativePosixPath,
@@ -841,6 +842,8 @@ export function buildCodexDynamicToolSpecs<T extends ToolAvailability>(ctx: T): 
           },
           sceneId: { type: "string", minLength: 1, maxLength: 128 },
           durationMsPerSeed: { type: "integer", minimum: 200, maximum: 15_000 },
+          strategies: { type: "array", minItems: 1, maxItems: 3, uniqueItems: true,
+            items: { type: "string", enum: [...SimulationStrategySchema.options] } },
         },
       },
     });
@@ -1137,7 +1140,7 @@ export function buildCodexDynamicToolSpecs<T extends ToolAvailability>(ctx: T): 
           inputPath: { type: "string", description: "Workspace-relative source .glb path (e.g. art-source/hero-raw.glb)" },
           outputPath: { type: "string", description: "Workspace-relative runtime .glb output path (required and must be outside art-source/ when inputPath is under art-source/)" },
           actorId: { type: "string", description: "Semantic actor identifier (e.g. 'dune-surfer')" },
-          role: { type: "string", enum: ["humanoid_actor", "vehicle_prop", "environment_prop"] },
+          role: { type: "string", enum: ["humanoid_actor", "creature_actor", "vehicle_prop", "environment_prop"] },
           budgetTier: {
             type: "string",
             enum: [...ACTOR_BUDGET_TIERS],
@@ -2135,7 +2138,8 @@ export async function executeUnifiedHostTool(
       const outputPath = typeof rawArgs.outputPath === "string" && rawArgs.outputPath.trim() ? rawArgs.outputPath.trim() : undefined;
       const actorId = typeof rawArgs.actorId === "string" && rawArgs.actorId.trim() ? rawArgs.actorId.trim() : undefined;
       const role =
-        rawArgs.role === "humanoid_actor" || rawArgs.role === "vehicle_prop" || rawArgs.role === "environment_prop"
+        rawArgs.role === "humanoid_actor" || rawArgs.role === "creature_actor" ||
+        rawArgs.role === "vehicle_prop" || rawArgs.role === "environment_prop"
           ? rawArgs.role
           : "humanoid_actor";
       const stylePreset = rawArgs.stylePreset === "cel-stylized" || rawArgs.stylePreset === "pbr" ? rawArgs.stylePreset : undefined;

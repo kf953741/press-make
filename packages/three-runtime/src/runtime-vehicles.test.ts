@@ -262,6 +262,15 @@ describe("@pressmake/three-runtime — Ocean Hydrofoil & Arcade Street Racing", 
     },
   );
 
+  it("loads the creature actor contract", async () => {
+    vi.stubGlobal("window", {});
+    const { gltf } = mockActorGltf();
+    vi.spyOn(GLTFLoader.prototype, "loadAsync").mockResolvedValue(gltf);
+    const actor = loadActorWithContract({ glbUrl: "creature.glb", contract: { ...contract, role: "creature_actor" } });
+    expect(await actor.ready).toMatchObject({ status: "loaded", contract: { role: "creature_actor" } });
+    actor.dispose();
+  });
+
   it("disposes a GLB that arrives after the actor has been removed", async () => {
     vi.stubGlobal("window", {});
     const { gltf, skeleton, texture } = mockActorGltf();
