@@ -24,7 +24,7 @@ Lock coordinates, state transitions and event schemas up front. One shared tunin
 
 ## 6. Probes, QA and regression lock
 1. `experienceProbe`: the representative action from a fresh playing state with real desktop and touch inputs plus a persistent metric.
-2. `directorSpec.verificationChecklist`: 5–8 failure modes specific to this game (clipping, unreadable clue, goal counting, foot grounding, portrait crop…).
+2. `directorSpec.verificationChecklist`: failure modes specific to the current scope (clipping, unreadable clue, goal counting, foot grounding, portrait crop…). Honor an approved checklist.
 3. `regressionProbes`: once a probe passes, append it. Never delete or edit a locked probe — the host rejects silent removal. Add new probes for new mechanics.
 
 Run `pressmake_playtest_candidate` on both viewports. Check every checklist item: what draws the eye, what the player can understand and do, what changed after the action. Fix the most damaging visible defect in the real scene and replay. Report observed evidence and remaining shortfall; engineering scores never replace visual inspection.

@@ -44,6 +44,8 @@ import {
   inPageBootReady,
   IN_PAGE_ARM_INPUT_DELIVERY_FN,
   IN_PAGE_READ_INPUT_DELIVERY_FN,
+  IN_PAGE_RELEASE_POINTER_LOCK_FN,
+  REAL_RESTART_SELECTORS,
   classifyRenderMode,
   decodeStandardPngRgba,
   evaluateRestartCleanliness,
@@ -2825,7 +2827,8 @@ async function triggerRealRestart(
   tick: number,
   signal?: AbortSignal,
 ): Promise<void> {
-  for (const sel of ["#btn-hud-restart", "#btn-restart"]) {
+  await evalVoid(handle, IN_PAGE_RELEASE_POINTER_LOCK_FN, signal);
+  for (const sel of REAL_RESTART_SELECTORS) {
     const loc = await locateElementCenter(handle, sel, signal);
     if (loc.found && loc.visible) {
       if (!loc.enabled) {

@@ -48,6 +48,8 @@ import {
   IN_PAGE_INSTALL_GAMEPLAY_CANVAS_PROBE_FN,
   IN_PAGE_READ_GAMEPLAY_CANVAS_FN,
   IN_PAGE_READ_INPUT_DELIVERY_FN,
+  IN_PAGE_RELEASE_POINTER_LOCK_FN,
+  REAL_RESTART_SELECTORS,
   classifyRenderMode,
   decodeStandardPngRgba,
   evaluateRestartCleanliness,
@@ -2323,29 +2325,22 @@ async function triggerRealRestart(
   trace: InputTraceStep[],
   tick: number,
 ): Promise<void> {
-  const hudRestart = page.locator("#btn-hud-restart");
-  const endRestart = page.locator("#btn-restart");
-  if (await isLocatorUnobscured(hudRestart)) {
-    trace.push({ tick, action: "click_selector", selector: "#btn-hud-restart" });
-    if (await hudRestart.first().isDisabled()) {
-      throw new Error("Restart control #btn-hud-restart is disabled");
-    }
+  await page.evaluate(IN_PAGE_RELEASE_POINTER_LOCK_FN);
+  let restartedViaControl = false;
+  for (const selector of REAL_RESTART_SELECTORS) {
+    const button = page.locator(selector).first();
+    if (!await isLocatorUnobscured(button)) continue;
+    if (await button.isDisabled()) throw new Error(`Restart control ${selector} is disabled`);
+    trace.push({ tick, action: "click_selector", selector });
     if (hasTouch) {
-      await nativeTouchTap(context, page, hudRestart.first());
+      await nativeTouchTap(context, page, button);
     } else {
-      await hudRestart.first().click({ timeout: 12_000 });
+      await button.click({ timeout: 12_000 });
     }
-  } else if (await isLocatorUnobscured(endRestart)) {
-    trace.push({ tick, action: "click_selector", selector: "#btn-restart" });
-    if (await endRestart.first().isDisabled()) {
-      throw new Error("Restart control #btn-restart is disabled");
-    }
-    if (hasTouch) {
-      await nativeTouchTap(context, page, endRestart.first());
-    } else {
-      await endRestart.first().click({ timeout: 12_000 });
-    }
-  } else {
+    restartedViaControl = true;
+    break;
+  }
+  if (!restartedViaControl) {
     trace.push({ tick, action: "key_down", key: "KeyR" });
     await page.keyboard.press("KeyR");
   }

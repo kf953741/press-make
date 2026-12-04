@@ -223,6 +223,7 @@ function throwVoxaHttpStatusError(
       category: "rate_limit",
       confirmedNotExecuted: true,
       retryable: true,
+      waitingForCapacity: errorCode === "no_more_concurrent_tasks",
       httpStatus: status,
       ...(apiKey !== undefined ? { apiKey } : {}),
     });

@@ -46,6 +46,7 @@ import {
   formatDesignConstraintsPromptBlock,
   readDesignConstraintsFromSourceRev,
   readPlaytestFailedFrames,
+  removeUnapprovedInitialLocks,
   resolveInvokedSkills,
   withExclusiveWorkspaceLock,
   type LoadedSkillEntry,
@@ -645,9 +646,11 @@ export async function buildCandidateInspectionOp(
   candidateWorkspaceDir: string,
   tmpBase: string,
   signal?: AbortSignal,
+  prepareSnapshot?: (workspaceDir: string) => Promise<void>,
 ): Promise<{ artifact: BuiltArtifact; design: DesignConstraints } | { errors: string[] }> {
   const workCopy = path.join(tmpBase, "work");
   await copyTrackedWorkspace(candidateWorkspaceDir, workCopy, signal);
+  await prepareSnapshot?.(workCopy);
   await ctx.engine.prepareCandidateWorkspace?.(workCopy);
   signal?.throwIfAborted();
   const limits = signal ? { signal } : {};
@@ -706,6 +709,7 @@ export async function playtestCandidateWorkspaceOp(
     approvedDirectorChecklist?: readonly string[];
     signal?: AbortSignal;
     playtestOverride?: PlaytestExecutor;
+    prepareSnapshot?: (workspaceDir: string) => Promise<void>;
     onVerifiedEvidence?: (verified: {
       artifactDigestHex: string;
       profile: PlaytestProfile;
@@ -727,7 +731,7 @@ export async function playtestCandidateWorkspaceOp(
   const tmpBase = await mkdtemp(path.join(os.tmpdir(), "pm-inturn-pt-"));
   const evDir = path.join(tmpBase, "evidence");
   try {
-    const candidate = await buildCandidateInspectionOp(ctx, params.candidateWorkspaceDir, tmpBase, params.signal);
+    const candidate = await buildCandidateInspectionOp(ctx, params.candidateWorkspaceDir, tmpBase, params.signal, params.prepareSnapshot);
     if ("errors" in candidate) {
       const errs = candidate.errors;
       return {
@@ -887,7 +891,7 @@ export async function playtestCandidateWorkspaceOp(
 export async function handlePlaySessionActionOp(
   host: StudioHostOpsContext,
   params: StudioPlaySessionActionRequest,
-  turnContext?: { sessionIds?: Set<string>; signal?: AbortSignal },
+  turnContext?: { sessionIds?: Set<string>; signal?: AbortSignal; beforeBuild?: (workspaceDir: string) => Promise<void> },
 ): Promise<StudioPlaySessionActionResult> {
   const ctx = host.requireProject();
   host.assertNotClosing(ctx);
@@ -907,7 +911,7 @@ export async function handlePlaySessionActionOp(
       let tmpBase: string | undefined;
       try {
         tmpBase = await mkdtemp(path.join(os.tmpdir(), "pm-host-playsess-"));
-        const candidate = await buildCandidateInspectionOp(ctx, candidateWorkspaceDir, tmpBase, signal);
+        const candidate = await buildCandidateInspectionOp(ctx, candidateWorkspaceDir, tmpBase, signal, turnContext?.beforeBuild);
         if ("errors" in candidate) {
           await rm(tmpBase, { recursive: true, force: true }).catch(() => {});
           const errs = candidate.errors;
@@ -1624,6 +1628,32 @@ export async function submitAgentTurnOp(
     if (ctx.needsRepair) {
       throw new Error(`Project needs repair before AI edit: ${ctx.repairReason ?? "unknown"}`);
     }
+    if (req.resumeFromCandidateSourceRev && req.resumeCandidateBaseline && req.authorizedRuleChangeIds?.length) {
+      const kind = req.expectedRevision === 0 ? "create" : "edit";
+      const now = Date.now();
+      return host.runOrchestratedTurn({
+        ctx,
+        kind,
+        turnToken,
+        abortController,
+        toolSurface,
+        recordVisibleChat: true,
+        visibleUserPrompt: req.originalPrompt ?? req.prompt,
+        resumeFromCandidateSourceRev: req.resumeFromCandidateSourceRev,
+        resumeCandidateBaseline: req.resumeCandidateBaseline,
+        authorizedRuleChangeIds: req.authorizedRuleChangeIds,
+        command: {
+          commandId: `studio-approve-${randomUUID()}`,
+          projectId: ctx.project.projectId,
+          expectedCasVersion: req.expectedCasVersion,
+          workerEpoch: ctx.ledger.getProjectSyncState(ctx.project.projectId)!.workerEpoch,
+          ...(kind === "create" ? { kind, expectedRevision: 0 } : { kind, expectedRevision: req.expectedRevision }),
+          prompt: req.prompt,
+          createdAt: new Date(now).toISOString(),
+          expiresAt: new Date(now + 120 * 60_000).toISOString(),
+        },
+      });
+    }
     if (!host.codingSessionFactory) {
       throw new Error("未配置 AI 引擎：请在设置中连接本机 Codex 或填写模型 API Key。");
     }
@@ -1693,6 +1723,9 @@ export async function submitAgentTurnOp(
       void cleanupTurnPlaySessions();
     };
     abortController.signal.addEventListener("abort", onAbortPlaySessions, { once: true });
+    const preparePreviewSnapshot = currentBase.revision === 0
+      ? (workspaceDir: string) => removeUnapprovedInitialLocks(workspaceDir, sealedConstraints, req.authorizedRuleChangeIds)
+      : undefined;
     try {
       const session = await host.codingSessionFactory!({
         project: ctx.project,
@@ -1718,6 +1751,7 @@ export async function submitAgentTurnOp(
               ? { approvedDirectorChecklist: initialApproved.plan.directorSpec.verificationChecklist }
               : {}),
             signal: opts?.signal ? AbortSignal.any([opts.signal, abortController.signal]) : abortController.signal,
+            ...(preparePreviewSnapshot ? { prepareSnapshot: preparePreviewSnapshot } : {}),
             onVerifiedEvidence: async (verified) => {
               const nextCacheRoot = await mkdtemp(path.join(os.tmpdir(), "pm-inturn-pt-cache-"));
               const nextEvDir = path.join(nextCacheRoot, "evidence");
@@ -1755,6 +1789,7 @@ export async function submitAgentTurnOp(
             {
               sessionIds: turnPlaySessionIds,
               signal: playSessionLifetime.signal,
+              ...(preparePreviewSnapshot ? { beforeBuild: preparePreviewSnapshot } : {}),
             },
           );
           pendingPlaySessionActions.add(pending);

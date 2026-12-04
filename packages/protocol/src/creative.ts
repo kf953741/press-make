@@ -739,6 +739,18 @@ export type GameplayEventPayload = z.infer<typeof GameplayEventPayloadSchema>;
  * Typed runtime tuning specification backed by `src/config.json`.
  * Enforces unique keys, valid min<=default<=max, exact spec<->values alignment, and finite values.
  */
+const TUNING_CATEGORY_ALIASES = new Map([
+  ["movement", "feel"],
+  ["combat", "difficulty"],
+  ["weapon", "feel"],
+  ["camera", "presentation"],
+  ["audio", "presentation"],
+]);
+const TuningCategorySchema = z.preprocess(
+  (value) => typeof value === "string" ? (TUNING_CATEGORY_ALIASES.get(value) ?? value) : value,
+  z.enum(["feel", "difficulty", "presentation", "accessibility"]),
+);
+
 export const NumberTuningParamSpecBaseSchema = z.object({
   key: z.string().min(1),
   label: z.string().min(1),
@@ -748,7 +760,7 @@ export const NumberTuningParamSpecBaseSchema = z.object({
   max: z.number().finite(),
   step: z.number().finite().positive(),
   defaultValue: z.number().finite(),
-  category: z.enum(["feel", "difficulty", "presentation", "accessibility"]),
+  category: TuningCategorySchema,
 });
 
 /**
@@ -798,7 +810,7 @@ export const BooleanTuningParamSpecSchema = z.object({
   label: z.string().min(1),
   type: z.literal("boolean"),
   defaultValue: z.boolean(),
-  category: z.enum(["feel", "difficulty", "presentation", "accessibility"]),
+  category: TuningCategorySchema,
 });
 
 export const TuningParamSpecSchema = z

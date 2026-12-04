@@ -12,7 +12,7 @@ description: Verify player actions, deep gameplay loops, upgrades, win/fail scre
 
 ## Deep-Play Session Protocol
 1. `open` on `desktop` or `mobile` (returns `sessionId`, `snapshot`, `interactiveElements`).
-2. `act` sequentially using real inputs (`click` by selector/label/normalized `[0,1]` coords, `key` with `holdMs <= 4000`, `drag`, `wait <= 5000`, `viewport`, or `debug`). Check `actionResults` and `debugSupported`.
+2. Send the real inputs for each verified milestone as one `act` batch (`click` by selector/label/normalized `[0,1]` coords, `key` with `holdMs <= 4000`, `drag`, `wait <= 5000`, `viewport`, or `debug`). Check `actionResults` and the returned snapshot before deciding what to do next. Use targeted seeded state and self-tests for distinct late-game outcomes that would otherwise require repeating the same controls. Verify representative desktop and touch controls through real input.
 3. `inspect` DOM `interactiveElements`, `uiLayoutAudit` (overflow/touch target size/clipping/overlap), `sceneAudit` (3D lighting/framing/occlusion), `hostAudio`, and `consoleErrors`/`pageErrors`.
 4. `capture` (`burstCount: 1..4`, `intervalMs: 100..1500`) to inspect actual rendered frames and `motionDeltas`.
 5. Always `close` the session when finished.
@@ -20,3 +20,5 @@ description: Verify player actions, deep gameplay loops, upgrades, win/fail scre
 ## Visual & Contract Standards
 - Judge composition, hero silhouette, legibility, visible payoff, and mobile reachability from real rendered frames—never rely on numeric scores alone.
 - Keep `window.__PRESSMAKE__` snapshot phases (`menu`, `playing`, `paused`, `upgrade`, `cleared`, `failed`), deterministic seed/restart, clean console, zero horizontal overflow, and post-input audio unlock intact. Fix the highest-impact defect and replay.
+- For pointer-locked games, expose the real pause-overlay restart button with `data-pm-action="restart"` and keep it reachable when the browser releases the pointer.
+- Use the host playtest tool to validate and build the candidate. Shell Node versions differ and can reject TypeScript loader flags or TypeScript-only syntax before the game runs.

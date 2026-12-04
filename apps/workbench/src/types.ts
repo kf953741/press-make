@@ -408,6 +408,7 @@ export interface TurnExecutionResult {
   workspaceSyncPending?: boolean;
   sqlCommitMs?: number;
   violatedRuleIds?: string[];
+  lockedRuleCandidate?: FailedCandidateBaseline & { candidateSourceRev: string };
   repairAttempts?: number;
   reusedCandidatePlaytest?: boolean;
   assistantMessage?: string;

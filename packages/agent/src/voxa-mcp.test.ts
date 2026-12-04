@@ -410,10 +410,11 @@ describe("Voxa 3D MCP adapter (voxa-mcp.ts)", () => {
     ).rejects.toMatchObject({ category: "server", httpStatus: 503, retryable: code !== "feature_disabled", confirmedNotExecuted });
   });
 
-  it("integrates with MediaJobJournal, falls back to raw GLB when create_export fails, strips auth on CDN, and resumes after restart", async () => {
+  it.each([false, true])("recovers a GLB without a duplicate job after a capacity rejection (%s)", async (capacityRejected) => {
     const glbBytes = makeTinyGlb(64);
     const journal = new InMemoryMediaJobJournal();
     let createCalls = 0;
+    const submissionKeys: unknown[] = [];
     let exportTargetSeen: number | undefined;
     let exportTextureSeen: number | undefined;
 
@@ -427,6 +428,13 @@ describe("Voxa 3D MCP adapter (voxa-mcp.ts)", () => {
         };
         if (body.params.name === "text_to_3d") {
           createCalls += 1;
+          submissionKeys.push(body.params.arguments.idempotency_key);
+          if (capacityRejected && createCalls === 1) {
+            return mcpJsonResponse(body.id, mcpToolResult({
+              http_status: 429,
+              error: { code: "no_more_concurrent_tasks", message: "Account active-task limit reached" },
+            }, true));
+          }
           return mcpJsonResponse(body.id, mcpToolResult({ id: "voxa_task_777", status: "PENDING" }));
         }
         if (body.params.name === "get_task") {
@@ -487,7 +495,7 @@ describe("Voxa 3D MCP adapter (voxa-mcp.ts)", () => {
     if (result.outcome.outcome === "completed") {
       expect(Buffer.from(result.outcome.bytes)).toEqual(glbBytes);
     }
-    expect(createCalls).toBe(1);
+    expect(submissionKeys).toEqual(Array(capacityRejected ? 2 : 1).fill("voxa-journal-op-1"));
     // Omitted targetPolycount defaults to DEFAULT_VOXA_EXPORT_POLYCOUNT, and mesh mode omits texture_size
     expect(exportTargetSeen).toBe(DEFAULT_VOXA_EXPORT_POLYCOUNT);
     expect(exportTextureSeen).toBeUndefined();
@@ -499,7 +507,7 @@ describe("Voxa 3D MCP adapter (voxa-mcp.ts)", () => {
       cfg,
     );
     expect(resumed.outcome.outcome).toBe("completed");
-    expect(createCalls).toBe(1);
+    expect(createCalls).toBe(capacityRejected ? 2 : 1);
   });
 
   it("rejects a long text prompt before any RPC, and sends the entire exact-limit prompt", async () => {

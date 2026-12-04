@@ -60,7 +60,7 @@ export { buildPlaytestProfileWithDesignProbes, canReuseParentEvidenceForDesignPr
 export class LockedRuleViolationError extends Error {
   readonly code = "LOCKED_RULE_VIOLATION" as const;
   readonly violatedRuleIds: readonly string[];
-  constructor(message: string, violatedRuleIds: readonly string[] = []) {
+  constructor(message: string, violatedRuleIds: readonly string[] = [], readonly canAuthorize = false) {
     super(message);
     this.name = "LockedRuleViolationError";
     this.violatedRuleIds = violatedRuleIds;
@@ -338,8 +338,9 @@ export interface TurnExecutionResult {
   workspaceSyncPending?: boolean;
   /** Exact synchronous SQLite commit duration in milliseconds (measured for warm rollback SLA). */
   sqlCommitMs?: number;
-  /** Locked rule IDs tripped by the candidate edit (enables explicit 1-click user unlock + retry). */
+  /** Locked rule IDs that require the creator's approval. */
   violatedRuleIds?: string[];
+  lockedRuleCandidate?: FailedCandidateBaseline & { candidateSourceRev: string };
   /** Number of in-turn automatic AI self-repair rounds executed before settling. */
   repairAttempts?: number;
   /** Final concise assistant reply text for agent turns. */
@@ -692,6 +693,7 @@ export class TurnOrchestrator {
     const generatedImages: GeneratedTurnImage[] = [];
     let turnUsage: TurnExecutionResult["usage"] | undefined;
     let failedDiagnosis: FailedPlaytestDiagnosis | undefined;
+    let lockedRuleCandidate: TurnExecutionResult["lockedRuleCandidate"];
     let turnBaselineSourceRev = priorRev?.sourceRev ?? null;
 
     try {
@@ -715,13 +717,15 @@ export class TurnOrchestrator {
         throw new Error(`Missing baseline sourceRev for revision v${attempt.baseRevision}`);
       }
       const resumeSourceRev = options?.resumeFromCandidateSourceRev;
+      const approvingLockedRules = Boolean(resumeSourceRev && options?.authorizedRuleChangeIds?.length);
       if (resumeSourceRev) {
         const requested = options?.resumeCandidateBaseline;
         const failed = requested && this.deps.ledger.getFailedCandidate(command.projectId, requested.attemptId);
         if (!requested || !failed || failed.candidateSourceRev !== resumeSourceRev ||
             failed.baseSourceRev !== requested.baseSourceRev || failed.baseSourceRev !== baselineSourceRev ||
             failed.baseRevision !== requested.baseRevision || failed.baseRevision !== attempt.baseRevision ||
-            failed.baseCasVersion !== requested.baseCasVersion || failed.baseCasVersion !== attempt.baseCasVersion) {
+            failed.baseCasVersion !== requested.baseCasVersion || failed.baseCasVersion !== attempt.baseCasVersion ||
+            (approvingLockedRules && failed.errorCode !== "LOCKED_RULE_VIOLATION")) {
           throw new StaleFailureCandidateError();
         }
         try {
@@ -863,11 +867,17 @@ export class TurnOrchestrator {
           }
         }
 
-        if (options?.originalRequest && baselineConstraints && !baselineConstraints.creatorRequest) {
+        if ((options?.originalRequest || (command.kind === "create" && resumeSourceRev)) &&
+            baselineConstraints && !baselineConstraints.creatorRequest) {
           const resumed = resumeSourceRev ? await readDesignConstraintsFromSourceRev(this.deps.store, resumeSourceRev) : null;
-          baselineConstraints.creatorRequest = resumed?.creatorRequest ?? options.originalRequest.trim();
-          const design = { ...(resumed ?? baselineConstraints), creatorRequest: baselineConstraints.creatorRequest };
-          await writeFile(path.join(workDir, "design-constraints.json"), JSON.stringify(design, null, 2) + "\n");
+          const creatorRequest = resumed?.creatorRequest ?? options?.originalRequest?.trim();
+          if (creatorRequest) {
+            baselineConstraints.creatorRequest = creatorRequest;
+            if (!resumed?.creatorRequest) {
+              const design = { ...(resumed ?? baselineConstraints), creatorRequest };
+              await writeFile(path.join(workDir, "design-constraints.json"), JSON.stringify(design, null, 2) + "\n");
+            }
+          }
         }
 
         const nextRevision = this.deps.ledger.getNextRevision(command.projectId);
@@ -875,7 +885,7 @@ export class TurnOrchestrator {
         let nextSessionSnapshot: SessionSnapshot;
 
         const maxAiRepairRounds =
-          command.kind === "create" || command.kind === "edit"
+          !approvingLockedRules && (command.kind === "create" || command.kind === "edit")
             ? Math.max(0, Math.min(2, Math.trunc(options?.maxAiRepairRounds ?? 0)))
             : 0;
         let repairFeedback: AiRepairFeedback | undefined;
@@ -925,7 +935,10 @@ export class TurnOrchestrator {
         });
 
         for (let round = 0; ; round++) {
-          if (command.kind === "tune_apply") {
+          if (approvingLockedRules && round === 0) {
+            summary = "Approved changes to locked rules";
+            nextSessionSnapshot = baselineSnapshot ?? (await this.deps.session.exportSnapshot());
+          } else if (command.kind === "tune_apply") {
             await applyTuningPatch(workDir, command.tuningPatch);
             summary = `Apply tuning: ${Object.entries(command.tuningPatch)
               .map(([k, v]) => `${k}=${String(v)}`)
@@ -1104,6 +1117,9 @@ export class TurnOrchestrator {
 
           // P0-3: Snapshot private working copy ONCE into immutable sealed `sourceRev`,
           // then perform constraints check, validate, AND build ALL on THAT EXACT sealed `sourceRev`!
+          if (command.kind === "create" && !approvingLockedRules) {
+            await removeUnapprovedInitialLocks(workDir, baselineConstraints, options?.authorizedRuleChangeIds);
+          }
           sourceRev = (await this.deps.store.snapshotSource(workDir, options?.signal)).sourceRev;
           const candidateDesign = await verifyDesignConstraintsPreserved({
             store: this.deps.store,
@@ -1114,6 +1130,11 @@ export class TurnOrchestrator {
               : {}),
             allowCustomInstructionsChange: options?.allowCustomInstructionsChange ?? false,
             allowArtDirectionChange: options?.allowArtDirectionChange ?? false,
+          }).catch((error: unknown) => {
+            if (error instanceof LockedRuleViolationError && error.canAuthorize) {
+              lockedRuleCandidate = { ...failureBaseline, candidateSourceRev: sourceRev };
+            }
+            throw error;
           });
 
           const candidateProfile = buildPlaytestProfileWithDesignProbes(profile, candidateDesign);
@@ -1627,7 +1648,8 @@ export class TurnOrchestrator {
           expectedCasVersion: command.expectedCasVersion,
           expectedWorkerEpoch: command.workerEpoch,
           status: terminalStatus,
-          ...(failedDiagnosis?.baseline && failedDiagnosis.candidateSourceRev ? {
+          ...(!isCancelled && lockedRuleCandidate ? { failureCandidate: lockedRuleCandidate } :
+              failedDiagnosis?.baseline && failedDiagnosis.candidateSourceRev ? {
             failureCandidate: {
               baseSourceRev: failedDiagnosis.baseline.baseSourceRev,
               candidateSourceRev: failedDiagnosis.candidateSourceRev,
@@ -1650,12 +1672,13 @@ export class TurnOrchestrator {
         timestamp: new Date().toISOString(),
       });
       const violatedRuleIds =
-        err instanceof LockedRuleViolationError ? [...err.violatedRuleIds] : undefined;
+        !isCancelled && err instanceof LockedRuleViolationError && err.canAuthorize ? [...err.violatedRuleIds] : undefined;
       return {
         attemptId,
         committed: false,
         keptRevision: priorRev?.revision ?? null,
         ...(violatedRuleIds?.length ? { violatedRuleIds } : {}),
+        ...(!isCancelled && lockedRuleCandidate ? { lockedRuleCandidate } : {}),
         ...(repairAttempts > 0 ? { repairAttempts } : {}),
         ...(assistantMessage ? { assistantMessage } : {}),
         ...(generatedImages.length ? { generatedImages } : {}),
@@ -1953,6 +1976,36 @@ async function applyTuningPatch(
   });
 }
 
+export async function removeUnapprovedInitialLocks(
+  workspaceDir: string,
+  baseline: DesignConstraints | null,
+  authorizedIds: readonly string[] = [],
+): Promise<void> {
+  const file = "design-constraints.json";
+  const exists = await lstat(path.join(workspaceDir, file)).catch((error: NodeJS.ErrnoException) => {
+    if (error.code !== "ENOENT") throw error;
+    return null;
+  });
+  if (!exists) return;
+  const ops = createRestrictedWorkspaceOps(workspaceDir, { maxFileBytes: 1024 * 1024 });
+  let raw: { lockedRules?: unknown[] } | null;
+  const contents = await ops.readText(file);
+  try {
+    raw = JSON.parse(contents);
+  } catch {
+    // Let validation report the original malformed document.
+    return;
+  }
+  if (!Array.isArray(raw?.lockedRules)) return;
+  const allowed = new Set([...authorizedIds, ...(baseline?.lockedRules.map((rule) => rule.id) ?? [])]);
+  const lockedRules = raw.lockedRules.filter((rule) =>
+    rule && typeof rule === "object" && "id" in rule && typeof rule.id === "string" && allowed.has(rule.id),
+  );
+  if (lockedRules.length !== raw.lockedRules.length) {
+    await ops.writeText(file, JSON.stringify({ ...raw, lockedRules }, null, 2) + "\n");
+  }
+}
+
 async function readPlaytestModeFromSourceRev(store: LocalCasStore, sourceRev: string) {
   const source = await store.openSourceSnapshot(sourceRev);
   const raw = await source.readFile("src/config.json", 1024 * 1024);
@@ -2082,6 +2135,7 @@ export async function verifyDesignConstraintsPreserved(params: {
     );
   }
 
+  const ruleViolationCount = violatedIds.length;
   const baseRegressionProbes = params.baseline.regressionProbes ?? [];
   if (baseRegressionProbes.length > 0) {
     const candidateRegressionProbes = candidate.regressionProbes ?? [];
@@ -2103,7 +2157,11 @@ export async function verifyDesignConstraintsPreserved(params: {
   }
 
   if (violatedIds.length > 0) {
-    throw new LockedRuleViolationError(messages.join("; "), [...new Set(violatedIds)]);
+    throw new LockedRuleViolationError(
+      messages.join("; "),
+      [...new Set(violatedIds)],
+      violatedIds.length === ruleViolationCount,
+    );
   }
   return candidate;
 }
@@ -2193,7 +2251,7 @@ function buildModelAssetWorkflow(surface: PromptToolSurface): string {
     "3D asset production:",
     `- When the requested work needs a new or redesigned player, vehicle, distinctive prop, or other important visible mesh, check the project and run ${libSearch} with kind model3d. Reuse a fitting model when it meets the brief.`,
     `- When that search leaves a required asset missing or the creator wants an original design, call ${gen3d} proactively if it is available. Use the configured default provider unless the creator picks another. Describe one isolated, game-ready subject, carry over the game's art direction, and save it to a stable path under assets/models/. Use image-to-3d for a suitable reference available in the workspace and text-to-3d otherwise.`,
-    `- Keep generation scoped to the requested assets. Use a single job per required model and recover interrupted jobs with ${resumeMedia} and their operation ID. If the provider explicitly rejects generation for maintenance, stop pursuing that asset for this turn and report the blocker. When service resumes, retry the same request with the same operation ID. Honor requests for existing assets, procedural art, or no generation.`,
+    `- Keep generation scoped to the requested assets. Use a single job per required model. A completed remote model with a download error is recoverable via ${resumeMedia} using its operation ID and output path. A confirmed capacity rejection has no remote task; if the tool's wait for a slot expires, continue other work and later retry ${gen3d} with the same operation ID and inputs. If the provider rejects generation for maintenance, report the blocker and keep the original request for later. Honor requests for existing assets, procedural art, or no generation.`,
     "- Use the returned SHA-256 to record the GLB in src/assets.manifest.json as a model3d slot with its actual provider and provenance. Load the local file through the game's existing scene or asset loader, fit its pivot, scale and orientation, and preserve gameplay and collision contracts.",
     `- Verify the loaded model in a real candidate playtest, using ${playtestCand} when available. Check that it appears in the intended gameplay view. Report a pending or failed job accurately and distinguish an asset file from a model placed and verified in the scene.`,
   ].join("\n");
@@ -2243,11 +2301,10 @@ function buildThreeBlankWorldCraftGuidance(surface: PromptToolSurface): string {
   return [
     "Three.js 3D World-Craft Runtime Kit (MANDATORY for original Three.js 3D games — compose your original layout, rules, and mechanics on top of these visual primitives):",
     "- `src/main.ts` ALREADY wires `createOriginalThreeGame` + `src/look-spec.json` + `window.__PRESSMAKE__` + `#btn-start`/`#btn-hud-restart` + `createStageDirectEditBridge` (powered by `createThreeGameShell` underneath). Build your original 3D rules, world geometry, camera, controls, and feel directly inside `createOriginalThreeGame` hooks instead of rewriting renderer/probe/hook/HUD boilerplate.",
-    "- The bound <pressmake-look-spec> and `src/look-spec.json` decide which kits apply. The driving, cel and neon examples below are NOT defaults for original non-driving games. For standard-pbr preserve authored material response and use neutral ACES; register the visible scene and its actionable focal object (`shell.setFocalObject(...)`) for the live gameplay audit.",
-    "- Compose genre-appropriate world primitives from `@pressmake/three-runtime` as needed: `createWorldPresentation` + `createCelSky` (`/world-presentation`), lit stratified terrain/cliffs (`createTerrainSurface`), PBR or stylized roads/paths (`createPathSurface`), sculpted architecture & foliage dressing (`createKitbashDressing`) and `createWindowFacadeMaterial`, hero grounding, GLB animation clips (`createActorAnimationGraph` + `createHumanoidPoseController`), seated driver/fleet cloning (`createHeroPresentation`, `mountSeatedDriver`, `cloneHeroAssetForOpponent`, `createSignatureEffects`), and occlusion-aware 3C cameras (`createFollowCamera3C` with `framing: \"low-three-quarter-drift\"` for driving/drift chase games, `createThirdPersonOrbitCamera` for on-foot action, or `createTopDownCamera` for tactical/arena views — pass `occluders`, `autoPortraitFraming: true`, and `addTrauma(...)`).",
+    "- The bound <pressmake-look-spec> and `src/look-spec.json` decide which kits apply. For standard-pbr preserve authored material response and use neutral ACES. Register the visible scene and the actionable focal object (`shell.setFocalObject(...)`) for the live gameplay audit.",
+    "- Compose world primitives from `@pressmake/three-runtime` as needed: `createWorldPresentation`, `createCelSky`, `createTerrainSurface`, `createPathSurface`, `createKitbashDressing`, `createWindowFacadeMaterial`, `createActorAnimationGraph`, `createHumanoidPoseController`, `createHeroPresentation` and `createSignatureEffects`. Choose `createFollowCamera3C`, `createThirdPersonOrbitCamera` or `createTopDownCamera` if it matches the player’s perspective. Follow the genre references selected for this brief.",
     `- Offline Art Kit (ONE call to \`${matArtKit}\` using ONLY the exact \`One-Call Materialize IDs\` listed in \`<pressmake-look-spec>\`): follow the theme-specific IDs in \`<pressmake-look-spec>\` verbatim — NEVER force \`models/coastal_kit\`, \`hdri/golden-coast\`, or dark cracked \`pbr/asphalt/diff\` (\`pbr/asphalt/*\`) onto cartoon circuits, alpine, or non-coastal worlds (reserve \`models/coastal_kit\` strictly for coastal themes, and \`hdri/night-city\` + \`models/city_kit\` for wet-night \`unbound-neon\` worlds).`,
-    "- Kart / Arcade-Drift Physics: for kart, KartRider (`跑跑卡丁车`), or arcade-drift games, use `KartDriftController` from `@pressmake/three-runtime/kart-drift-physics` (real free-plane drift, instant >=150ms tap-drift, counter-steer straightening, manual mini-turbo `小喷`, 2-slot N2O canisters, track boost pads, and dual PC keys `Arrows+Shift+Ctrl` & `WASD+Space+X`) — NEVER write rail-locked `(progress, lane)` auto-driving scripts.",
-    `- Genre-Faithful Original Character & Fleet Cohesion: generate the creator's original hero character, vehicle, or landmark with \`${gen3d}\` first when available, process it with \`${processActor}\` (preserving PBR textures and baking \`_SMOOTH_NORMAL\`), inspect \`.actor.json\` (\`wheelNodes\` / \`rigStatus\`), and mount it with \`createHeroPresentation\` so original textures/contrast are preserved and vehicle wheels visibly spin and steer instead of freezing as a washed-out static mesh. When the creator asks for a named game's character style (e.g., KartRider chibi racers), create an original design faithful to that human/chibi archetype (e.g., cute big-head anime human driver with racing helmet, goggles, and racing suit gripping the wheel) — NEVER randomly turn human racers into animals/ducks unless requested. Mount a visible driver (\`driver: true\` / \`mountSeatedDriver\`), keep menu framing hero- and driver-unobstructed (never buried under title scrim or overlapped by rivals), and clone the shared vehicle GLB with distinct livery/numbers (\`cloneHeroAssetForOpponent\`) so AI opponents NEVER fall back to untextured ellipsoid/primitive blobs.`,
+    `- Generate the original focal character, vehicle, or landmark with ${gen3d} where appropriate. Use ${processActor} to fit it and preserve approved materials. Inspect its actual mesh and articulation before binding it. Keep the focal silhouette legible in the title and from the real gameplay camera.`,
     "- Expanded `@pressmake/three-runtime` Visual Kits: for 3D pixel-art diorama / HD-2D looks (`look=\"pixel-diorama-3d\"`), use `createWorldPresentation(..., { look: \"pixel-diorama-3d\" })` or `@pressmake/three-runtime/pixel-diorama` (`createPixelDioramaPipeline` + `createCutawayController` for doll's-house near-wall cutaway) with merged-by-material voxel/pixel meshes; for poetic mirror water/lagoons, import `@pressmake/three-runtime/mirror-water` (`createMirrorWaterSurface` with planar reflections + ContactBus bootfall ripples); for comic cel punch, enable `createStylizedCelMaterial({ halftoneShadows: true })` and `@pressmake/three-runtime/stylized-vfx` (`createComicOnomatopoeiaSystem` for `WHOOSH! / ZAP! / POW!` bursts).",
     "- Hard Anti-Slop Bans (enforced by Scene-Graph Craft Audit V2): NEVER ship shadowless sunlit land scenes (`SHADOWLESS_SUNLIT_WORLD`), NEVER use unlit `MeshBasicMaterial` for terrain, roads, walls, or buildings (`UNLIT_WORLD_MATERIALS`), NEVER spam repeated primitive `IcosahedronGeometry` / `SphereGeometry` / `ConeGeometry` / `BoxGeometry` bushes, trees, or foreground city blocks (`PRIMITIVE_DRESSING_SPAM`), NEVER leak off-brief `coastal_kit` props onto non-coastal worlds (`OFF_BRIEF_THEME_KIT`), NEVER ship empty driverless open-cockpit karts or primitive-blob rivals (`HERO_OR_FLEET_COHESION`), and NEVER overwrite Voxa3D PBR hero textures with flat monochrome cel paint.",
   ].join("\n");
@@ -2305,7 +2362,7 @@ export function buildSystemPrompt(
         : "",
     "Use ONLY the provided workspace tools to inspect and edit project files.",
     "Preserve fixed-timestep simulation determinism, stable scene/object IDs, src/config.json tuning schema, and window.__PRESSMAKE__ diagnostic hook.",
-    "Preserve customInstructions, artDirection, locked rules, and locked regressionProbes in design-constraints.json. Never modify or weaken tests outside the workspace or break restart/state-reset behavior.",
+    "Preserve customInstructions, artDirection, lockedRules, and locked regressionProbes in design-constraints.json. lockedRules belong to the creator. Leave an empty list empty and put implementation decisions in coreLoop, keyChoices or code comments. Never modify or weaken tests outside the workspace or break restart/state-reset behavior.",
     is3d ? buildModelAssetWorkflow(toolSurface) : "",
     is2dAssetCapable ? buildImageAssetWorkflow(toolSurface) : "",
     project.sceneAuditPolicy ? [

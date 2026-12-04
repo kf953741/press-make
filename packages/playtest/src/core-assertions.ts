@@ -1555,3 +1555,21 @@ export const IN_PAGE_DRAIN_RECORDER_FN = `(() => {
   window.__pmRecorderErrors = [];
   return { samples, errors };
 })()`;
+export const REAL_RESTART_SELECTORS = ['[data-pm-action="restart"]', "#btn-hud-restart", "#btn-restart"] as const;
+
+// Return pointer control to the browser before clicking a restart control.
+// Pointer-locked games may expose that control in their pause overlay.
+export const IN_PAGE_RELEASE_POINTER_LOCK_FN = `(async () => {
+  if (!document.pointerLockElement) return;
+  await new Promise(resolve => {
+    const finish = () => {
+      document.removeEventListener("pointerlockchange", finish);
+      clearTimeout(timeout);
+      resolve();
+    };
+    const timeout = setTimeout(finish, 750);
+    document.addEventListener("pointerlockchange", finish);
+    document.exitPointerLock();
+  });
+  if (document.pointerLockElement) throw new Error("Pointer lock did not release before restart");
+})()`;

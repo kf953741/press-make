@@ -1536,11 +1536,13 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
   it("M2: executes AI turns with self-repair, rule unlock, idempotent generated asset adoption, inline image adoption & cost tracking", async () => {
     const projectDir = path.join(tmpRoot, "m2-studio-proj");
     let providerGenCalls = 0;
+    let codingSessionCalls = 0;
     const png64 = makeRealPng(64, 64, [240, 180, 60]);
 
     const host = new StudioHost({
       playtest: makePassingPlaytestExecutor(),
       codingSessionFactory: ({ initialSnapshot }) => {
+        codingSessionCalls++;
         let snap = initialSnapshot ?? {
           formatVersion: 1 as const,
           adapterKind: "mock" as const,
@@ -1561,6 +1563,8 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
               const dc = JSON.parse(await readFile(dcPath, "utf8"));
               dc.lockedRules = dc.lockedRules.filter((r: { id: string }) => r.id !== "lock-steering-feel");
               await writeFile(dcPath, JSON.stringify(dc, null, 2), "utf8");
+              cfg.values.turnRate = 4.5;
+              await writeFile(cfgPath, JSON.stringify(cfg, null, 2), "utf8");
             } else {
               cfg.values.turnRate = 4.4;
               await writeFile(cfgPath, JSON.stringify(cfg, null, 2), "utf8");
@@ -1664,8 +1668,11 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
       expect(blocked.committed).toBe(false);
       expect(blocked.errorCode).toBe("LOCKED_RULE_VIOLATION");
       expect(blocked.violatedRuleIds).toContain("lock-steering-feel");
+      expect(blocked.lockedRuleCandidate?.attemptId).toBe(blocked.attemptId);
 
       const st2After = await host.getProjectState();
+      const { candidateSourceRev, ...baseline } = blocked.lockedRuleCandidate!;
+      const callsBeforeApproval = codingSessionCalls;
       const unlocked = await host.submitAgentTurn({
         projectId: st2After.project.projectId,
         projectSessionId: st2After.projectSessionId,
@@ -1673,8 +1680,12 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
         expectedRevision: st2After.pointers.previewRev!,
         expectedCasVersion: st2After.pointers.casVersion,
         authorizedRuleChangeIds: blocked.violatedRuleIds,
+        resumeFromCandidateSourceRev: candidateSourceRev,
+        resumeCandidateBaseline: baseline,
       });
       expect(unlocked.committed, unlocked.errorMessage).toBe(true);
+      expect(codingSessionCalls).toBe(callsBeforeApproval);
+      expect((await host.getProjectState()).config?.values.turnRate).toBe(4.5);
 
       // 3. Stale CAS on generateAndAdoptAsset MUST reject BEFORE invoking external media provider!
       const st3 = await host.getProjectState();

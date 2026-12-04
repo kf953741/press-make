@@ -57,7 +57,7 @@ describe("Fresh Three.js blank turn prompt guidance & LookSpec wiring", () => {
     expect(prompt).toContain("createWindowFacadeMaterial");
     expect(prompt).toContain("createHeroPresentation");
     expect(prompt).toContain("createFollowCamera3C");
-    expect(prompt).toContain("low-three-quarter-drift");
+    expect(prompt).not.toContain("KartDriftController");
     expect(prompt).toContain("createSignatureEffects");
     expect(prompt).toContain("createThreeGameShell");
     expect(prompt).toContain("createActorAnimationGraph");
@@ -65,7 +65,7 @@ describe("Fresh Three.js blank turn prompt guidance & LookSpec wiring", () => {
     expect(prompt).toContain("createTopDownCamera");
     expect(prompt).not.toContain("Lock 30s core loop");
 
-    // Exact offline art-kit IDs + Voxa3D hero-first & wheel articulation check
+    // Exact offline art-kit IDs and runtime asset checks.
     expect(prompt).toContain("pressmake_materialize_art_kit");
     expect(prompt).toContain("hdri/golden-coast");
     expect(prompt).toContain("pbr/asphalt/diff");
@@ -74,7 +74,7 @@ describe("Fresh Three.js blank turn prompt guidance & LookSpec wiring", () => {
     expect(prompt).toContain("models/city_kit");
     expect(prompt).toContain("pressmake_generate_3d_model");
     expect(prompt).toContain("pressmake_process_3d_actor");
-    expect(prompt).toContain("wheelNodes");
+    expect(prompt).toContain("actual mesh and articulation");
 
     // Anti-slop bans
     expect(prompt).toContain("SHADOWLESS_SUNLIT_WORLD");

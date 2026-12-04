@@ -564,7 +564,7 @@ export interface StudioHostOpsContext {
   closeAllPlaySessions(): Promise<void>;
   handlePlaySessionAction(
     params: StudioPlaySessionActionRequest,
-    turnContext?: { sessionIds?: Set<string>; signal?: AbortSignal },
+    turnContext?: { sessionIds?: Set<string>; signal?: AbortSignal; beforeBuild?: (workspaceDir: string) => Promise<void> },
   ): Promise<StudioPlaySessionActionResult>;
   requireProject(): OpenProjectSession;
   assertNotClosing(ctx: OpenProjectSession): void;

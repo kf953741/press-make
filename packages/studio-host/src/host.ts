@@ -505,8 +505,11 @@ export class StudioHost {
     ctx: OpenProjectSession,
     protectedSourceRevs: Set<string>,
   ): Promise<void> {
-    const list = ctx.recentFailedCandidateSourceRevs;
-    if (!list?.length) return;
+    const list = new Set([
+      ...(ctx.recentFailedCandidateSourceRevs ?? []),
+      ...ctx.ledger.listRecentLockedCandidateSourceRevs(ctx.project.projectId),
+    ]);
+    if (!list.size) return;
     const surviving: string[] = [];
     for (const rev of list) {
       try {
@@ -1721,7 +1724,7 @@ export class StudioHost {
 
   handlePlaySessionAction(
     params: StudioPlaySessionActionRequest,
-    turnContext?: { sessionIds?: Set<string>; signal?: AbortSignal },
+    turnContext?: { sessionIds?: Set<string>; signal?: AbortSignal; beforeBuild?: (workspaceDir: string) => Promise<void> },
   ): Promise<StudioPlaySessionActionResult> {
     return handlePlaySessionActionOp(this.opsCtx, params, turnContext);
   }

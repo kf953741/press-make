@@ -1423,6 +1423,29 @@ describe("Three.js r174 scene audit in Chromium WebGL2", () => {
     expect(report.defects.map(f => f.code)).not.toContain("PRIMITIVE_DRESSING_SPAM");
   });
 
+  it("keeps the framing of a camera-mounted focal object stable as the camera turns", async () => {
+    await page.evaluate(`(() => {
+      const { THREE, renderer, scene, camera, hero, caster } = window.fixture;
+      camera.rotation.set(0, 0, 0);
+      camera.add(hero);
+      scene.add(camera);
+      hero.position.set(0.15, 0, -1.4);
+      caster.geometry = new THREE.BoxGeometry(0.32, 0.18, 1.8);
+      caster.position.set(0, 0, 0);
+      renderer.render(scene, camera);
+    })()`);
+    const front = await audit();
+    await page.evaluate(`(() => {
+      const { renderer, scene, camera } = window.fixture;
+      camera.rotation.y = Math.PI / 4;
+      renderer.render(scene, camera);
+    })()`);
+    const rotated = await audit();
+    expect(front.heroClipped).toBe(false);
+    expect(rotated.heroClipped).toBe(false);
+    expect(rotated.heroViewportWidthRatio).toBe(front.heroViewportWidthRatio);
+  });
+
   it("measures a moonlit subject against its surroundings and accepts visibly lit open water", async () => {
     await page.evaluate(`(() => {
       const { THREE, renderer, scene, camera, caster, receiver, sun, ambient } = window.fixture;

@@ -883,6 +883,15 @@ describe("@pressmake/protocol — strict command payloads, Pi snapshot, config &
   });
 
   it("enforces GameConfig cross-field validation, DesignConstraints uniqueness, and Media/Candidate guards", () => {
+    const aliases = { movement: "feel", combat: "difficulty", weapon: "feel", camera: "presentation", audio: "presentation" };
+    expect(GameConfigSchema.parse({
+      schemaVersion: 1,
+      specs: Object.keys(aliases).map(key => ({
+        key, label: key, type: "boolean", defaultValue: false, category: key,
+      })),
+      values: Object.fromEntries(Object.keys(aliases).map(key => [key, false])),
+    }).specs.map(spec => spec.category)).toEqual(Object.values(aliases));
+
     expect(() =>
       GameConfigSchema.parse({
         schemaVersion: 1,

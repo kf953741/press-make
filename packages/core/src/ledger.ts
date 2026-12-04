@@ -1701,9 +1701,12 @@ export class LocalLedger {
     };
   }
 
-  getFailedCandidate(projectId: string, attemptId: string): (FailedCandidateBaseline & { candidateSourceRev: string }) | null {
+  getFailedCandidate(projectId: string, attemptId: string): (FailedCandidateBaseline & {
+    candidateSourceRev: string;
+    errorCode: string | null;
+  }) | null {
     const row = this.db.prepare(`
-      SELECT base_revision, base_cas_version, failure_base_source_rev, candidate_source_rev
+      SELECT base_revision, base_cas_version, failure_base_source_rev, candidate_source_rev, error_code
       FROM attempts
       WHERE project_id = ? AND attempt_id = ? AND status IN ('failed', 'rejected')
         AND failure_base_source_rev IS NOT NULL AND candidate_source_rev IS NOT NULL
@@ -1714,7 +1717,18 @@ export class LocalLedger {
       baseCasVersion: Number(row.base_cas_version),
       baseSourceRev: String(row.failure_base_source_rev),
       candidateSourceRev: String(row.candidate_source_rev),
+      errorCode: row.error_code === null ? null : String(row.error_code),
     } : null;
+  }
+
+  listRecentLockedCandidateSourceRevs(projectId: string): string[] {
+    return this.db.prepare(`
+      SELECT DISTINCT candidate_source_rev
+      FROM attempts
+      WHERE project_id = ? AND error_code = 'LOCKED_RULE_VIOLATION'
+        AND failure_base_source_rev IS NOT NULL AND candidate_source_rev IS NOT NULL
+      ORDER BY finished_at DESC LIMIT 16
+    `).all(projectId).map((row) => String(row.candidate_source_rev));
   }
 
   finishAttemptUnsuccessful(params: {

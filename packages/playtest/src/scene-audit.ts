@@ -908,13 +908,37 @@ export const IN_PAGE_RUN_SCENE_AUDIT_FN = String.raw`(() => {
       const proj = camera.projectionMatrix && camera.projectionMatrix.elements;
       const inv = camera.matrixWorldInverse && camera.matrixWorldInverse.elements;
       if (proj && proj.length === 16 && inv && inv.length === 16) {
-        // Compute world AABB across visible meshes in heroObject.
+        // Project each mesh's oriented bounds. Projecting a single world AABB
+        // adds empty corners, which can clip a camera-mounted model as the camera turns.
+        const vp = new Float64Array(16);
+        for (let c = 0; c < 4; c++) {
+          for (let r = 0; r < 4; r++) {
+            vp[c * 4 + r] = proj[r] * inv[c * 4] + proj[4 + r] * inv[c * 4 + 1] +
+              proj[8 + r] * inv[c * 4 + 2] + proj[12 + r] * inv[c * 4 + 3];
+          }
+        }
         let minX = Infinity, minY = Infinity, minZ = Infinity;
         let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
+        let minNdcX = Infinity, maxNdcX = -Infinity;
+        let minNdcY = Infinity, maxNdcY = -Infinity;
+        let clipped = false;
+        let inFrontCount = 0;
         const expandPoint = (x, y, z) => {
           if (x < minX) minX = x; if (x > maxX) maxX = x;
           if (y < minY) minY = y; if (y > maxY) maxY = y;
           if (z < minZ) minZ = z; if (z > maxZ) maxZ = z;
+          const w = vp[3] * x + vp[7] * y + vp[11] * z + vp[15];
+          if (w <= 1e-4) {
+            clipped = true;
+            return;
+          }
+          inFrontCount += 1;
+          const nx = (vp[0] * x + vp[4] * y + vp[8] * z + vp[12]) / w;
+          const ny = (vp[1] * x + vp[5] * y + vp[9] * z + vp[13]) / w;
+          const nz = (vp[2] * x + vp[6] * y + vp[10] * z + vp[14]) / w;
+          if (nx < -1 || nx > 1 || ny < -1 || ny > 1 || nz < -1 || nz > 1) clipped = true;
+          minNdcX = Math.min(minNdcX, nx); maxNdcX = Math.max(maxNdcX, nx);
+          minNdcY = Math.min(minNdcY, ny); maxNdcY = Math.max(maxNdcY, ny);
         };
         const visitHero = (node) => {
           if (!node || !isVisible(node) || isVfx(node) || isOutline(node)) return;
@@ -944,46 +968,6 @@ export const IN_PAGE_RUN_SCENE_AUDIT_FN = String.raw`(() => {
         visitHero(heroObject);
         if (Number.isFinite(minX)) {
           heroWorldBox = { minX, minY, minZ, maxX, maxY, maxZ };
-          // Multiply column-major 4x4: vp = proj * inv
-          const vp = new Float64Array(16);
-          for (let c = 0; c < 4; c++) {
-            for (let r = 0; r < 4; r++) {
-              vp[c * 4 + r] =
-                proj[0 * 4 + r] * inv[c * 4 + 0] +
-                proj[1 * 4 + r] * inv[c * 4 + 1] +
-                proj[2 * 4 + r] * inv[c * 4 + 2] +
-                proj[3 * 4 + r] * inv[c * 4 + 3];
-            }
-          }
-          let minNdcX = Infinity, maxNdcX = -Infinity;
-          let minNdcY = Infinity, maxNdcY = -Infinity;
-          let clipped = false;
-          let inFrontCount = 0;
-          const xs = [minX, maxX], ys = [minY, maxY], zs = [minZ, maxZ];
-          for (let xi = 0; xi < 2; xi++) {
-            for (let yi = 0; yi < 2; yi++) {
-              for (let zi = 0; zi < 2; zi++) {
-                const wx = xs[xi], wy = ys[yi], wz = zs[zi];
-                const cx = vp[0] * wx + vp[4] * wy + vp[8] * wz + vp[12];
-                const cy = vp[1] * wx + vp[5] * wy + vp[9] * wz + vp[13];
-                const cz = vp[2] * wx + vp[6] * wy + vp[10] * wz + vp[14];
-                const cw = vp[3] * wx + vp[7] * wy + vp[11] * wz + vp[15];
-                if (cw <= 1e-4) {
-                  clipped = true;
-                  continue;
-                }
-                inFrontCount += 1;
-                const nx = cx / cw;
-                const ny = cy / cw;
-                const nz = cz / cw;
-                if (nx < -1 || nx > 1 || ny < -1 || ny > 1 || nz < -1 || nz > 1) clipped = true;
-                if (nx < minNdcX) minNdcX = nx;
-                if (nx > maxNdcX) maxNdcX = nx;
-                if (ny < minNdcY) minNdcY = ny;
-                if (ny > maxNdcY) maxNdcY = ny;
-              }
-            }
-          }
           heroClipped = clipped;
           if (inFrontCount > 0 && Number.isFinite(minNdcX) && Number.isFinite(maxNdcX)) {
             const visMin = Math.max(-1, minNdcX);

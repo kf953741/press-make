@@ -40,6 +40,8 @@ const DEFAULT_POLL_INTERVAL_MS = 2_500;
 const DEFAULT_MAX_WAIT_MS = 300_000;
 const DEFAULT_MAX_POLL_ATTEMPTS = 120;
 const MAX_JSON_RESPONSE_BYTES = 4 * 1024 * 1024; // 4 MiB
+const VOXA_ARTIFACT_CDN = "cdn.voxa3d.ai";
+const VOXA_CAPACITY_RETRY_LIMIT = 24;
 
 export type Model3dErrorCategory =
   | "auth"
@@ -55,6 +57,7 @@ export class Model3dProviderError extends Error {
   readonly retryable: boolean;
   readonly httpStatus?: number;
   readonly providerCode?: number;
+  readonly waitingForCapacity: boolean;
 
   constructor(
     message: string,
@@ -64,6 +67,7 @@ export class Model3dProviderError extends Error {
       retryable: boolean;
       httpStatus?: number;
       providerCode?: number;
+      waitingForCapacity?: boolean;
       apiKey?: string;
       cause?: unknown;
     },
@@ -76,6 +80,7 @@ export class Model3dProviderError extends Error {
     this.category = opts.category;
     this.confirmedNotExecuted = opts.confirmedNotExecuted;
     this.retryable = opts.retryable;
+    this.waitingForCapacity = opts.waitingForCapacity === true;
     if (opts.httpStatus !== undefined) this.httpStatus = opts.httpStatus;
     if (opts.providerCode !== undefined) this.providerCode = opts.providerCode;
   }
@@ -1677,14 +1682,44 @@ function assertValidDownloadUrl(rawUrl: string, loopbackOrigin?: string): URL {
   return url;
 }
 
-async function requestPublicArtifact(url: URL, signal: AbortSignal, allowLoopback: boolean): Promise<Response> {
+async function resolveBuiltinVoxaCdn(signal: AbortSignal): Promise<{ address: string; family: number }[]> {
+  const response = await fetch(`https://cloudflare-dns.com/dns-query?name=${VOXA_ARTIFACT_CDN}&type=A`, {
+    headers: { Accept: "application/dns-json" },
+    redirect: "error",
+    signal: combineSignal(signal, 5_000),
+  });
+  if (!response.ok) {
+    await response.body?.cancel().catch(() => {});
+    throw new Error("Public DNS lookup for the Voxa3D CDN failed");
+  }
+  const payload = JSON.parse((await readBoundedResponseBytes(response, 16_384)).toString("utf8")) as {
+    Answer?: { data?: unknown; name?: unknown; type?: unknown }[];
+  };
+  return (Array.isArray(payload.Answer) ? payload.Answer : [])
+    .filter((answer): answer is { data: string; name: string; type: 1 } =>
+      answer?.type === 1 && typeof answer.name === "string" &&
+      answer.name.toLowerCase().replace(/\.$/, "") === VOXA_ARTIFACT_CDN &&
+      typeof answer.data === "string" && isIP(answer.data) === 4,
+    )
+    .map((answer) => ({ address: answer.data, family: 4 }));
+}
+
+async function requestPublicArtifact(
+  url: URL, signal: AbortSignal, allowLoopback: boolean, allowVoxaCdnDnsRecovery: boolean,
+): Promise<Response> {
   const hostname = downloadHostname(url);
   const family = isIP(hostname);
   const addresses = family ? [{ address: hostname, family }] : await lookup(hostname, { all: true });
   const isLoopback = (address: string) => address === "127.0.0.1" || address === "::1";
-  const reachable = addresses.filter((entry) =>
+  let reachable = addresses.filter((entry) =>
     allowLoopback ? isLoopback(entry.address) : isPublicDownloadAddress(entry.address, entry.family));
-  if (!reachable.length) throw new Error("3D artifact download host did not resolve to an allowed address");
+  // Split DNS can hand the CDN a proxy-only address. Resolve this one built-in
+  // origin again and still pin the HTTPS connection to a checked public IP.
+  if (!reachable.length && allowVoxaCdnDnsRecovery && url.origin === `https://${VOXA_ARTIFACT_CDN}`) {
+    reachable = (await resolveBuiltinVoxaCdn(signal).catch(() => []))
+      .filter((entry) => isPublicDownloadAddress(entry.address, entry.family));
+  }
+  if (!reachable.length) throw new Error("3D artifact download host did not resolve to a public address");
   signal.throwIfAborted();
   // Use the checked IPs for this connection while preserving the original hostname for TLS and Host.
   return new Promise<Response>((resolve, reject) => {
@@ -1722,11 +1757,14 @@ async function requestPublicArtifact(url: URL, signal: AbortSignal, allowLoopbac
 
 /** Download a GLB over a bounded chain of unauthenticated, individually verified CDN requests. */
 export async function downloadModel3dArtifact(
-  cfg: Pick<Model3dProviderConfig, "apiKey" | "baseUrl" | "fetchImpl" | "timeoutMs">,
+  cfg: Pick<Model3dProviderConfig, "apiKey" | "baseUrl" | "fetchImpl" | "timeoutMs"> &
+    Partial<Pick<Model3dProviderConfig, "protocol">>,
   downloadUrl: string,
   opts?: DownloadModel3dOptions,
 ): Promise<DownloadedModel3dArtifact> {
   const loopbackOrigin = cfg.baseUrl && isLoopbackBaseUrl(cfg.baseUrl) ? new URL(cfg.baseUrl).origin : undefined;
+  const builtinVoxa = cfg.protocol === "voxa-3d-mcp" &&
+    (cfg.baseUrl ?? DEFAULT_VOXA_MCP_URL).trim().replace(/\/+$/, "") === DEFAULT_VOXA_MCP_URL;
   let url = assertValidDownloadUrl(downloadUrl, loopbackOrigin);
   const maxBytes = Math.min(opts?.maxBytes ?? DEFAULT_MODEL3D_MAX_BYTES, DEFAULT_MODEL3D_MAX_BYTES);
   const signal = combineSignal(opts?.signal, opts?.timeoutMs ?? cfg.timeoutMs ?? DEFAULT_DOWNLOAD_TIMEOUT_MS);
@@ -1736,9 +1774,12 @@ export async function downloadModel3dArtifact(
     try {
       response = cfg.fetchImpl
         ? await cfg.fetchImpl(url.href, { method: "GET", redirect: "manual", signal })
-        : await requestPublicArtifact(url, signal, url.origin === loopbackOrigin);
+        : await requestPublicArtifact(url, signal, url.origin === loopbackOrigin, builtinVoxa);
     } catch (err) {
-      throw makeRedactedError("Failed to download 3D GLB artifact", cfg.apiKey, err);
+      const detail = err instanceof Error && err.message === "3D artifact download host did not resolve to a public address"
+        ? "CDN DNS returned no usable public address"
+        : "Network connection to the artifact host failed";
+      throw makeRedactedError(`Failed to download 3D GLB artifact: ${detail}`, cfg.apiKey, err);
     }
     if ([301, 302, 303, 307, 308].includes(response.status)) {
       const location = response.headers.get("location");
@@ -2138,7 +2179,26 @@ export async function generateModel3dWithJournal(
 
   if (claim.action === "submit") {
     try {
-      const submitted = await submitModel3dJob(config, req, signal);
+      const wait = params.sleepImpl ?? defaultSleep;
+      let submitted: Model3dSubmitResult;
+      for (let retries = 0; ; retries++) {
+        try {
+          submitted = await submitModel3dJob(config, req, signal);
+          break;
+        } catch (error) {
+          if (!(error instanceof Model3dProviderError) || !error.waitingForCapacity ||
+              !error.confirmedNotExecuted || retries >= VOXA_CAPACITY_RETRY_LIMIT) throw error;
+          // Retain the journal claim and idempotency key. Only a confirmed
+          // rejection may be retried; a transport timeout can create a task.
+          const delay = Math.min(28_000, 4_000 * 2 ** retries) + Math.random() * 2_000;
+          try {
+            await wait(delay, signal);
+            signal?.throwIfAborted();
+          } catch {
+            throw error;
+          }
+        }
+      }
       job = journal.recordRemoteSubmitted(job.jobId, { providerJobId: submitted.providerJobId, expectedVersion: job.version });
     } catch (err) {
       const failure = { errorMessage: safeErrorMessage(err, config.apiKey, config.diagnosticSecrets), expectedVersion: job.version };

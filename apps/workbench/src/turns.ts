@@ -1176,7 +1176,8 @@ export function createTurnController(context: TurnControllerContext) {
     if (opts?.retryAttempt === undefined) retryAfter.cancel("manual_dispatch");
     const snap = getTurnReadyProject();
     if (!snap) return;
-    if (!context.settings.isAiReady()) {
+    const approvingLockedRules = Boolean(opts?.resumeFromCandidateSourceRev && opts?.authorizedRuleChangeIds?.length);
+    if (!approvingLockedRules && !context.settings.isAiReady()) {
       shell.showToast("请先连接 AI 引擎。");
       void context.settings.openAiSettingsModal();
       return;
@@ -1193,7 +1194,8 @@ export function createTurnController(context: TurnControllerContext) {
     turnState.isMutatingTurn = true;
     turnState.activeTurnToken = turnToken;
     turnState.activeTurnCancelledLocally = false;
-    turnState.activeTurnPhase = opts?.resumeFromCandidateSourceRev ? "定向续修候选版本" : "思考与修改代码";
+    turnState.activeTurnPhase = approvingLockedRules ? "继续验收已有候选" :
+      opts?.resumeFromCandidateSourceRev ? "定向续修候选版本" : "思考与修改代码";
     beginTurnTimeline(
       opts?.resumeFromCandidateSourceRev ? "载入失败候选快照并准备定向修复" : "准备隔离候选环境",
     );
@@ -1205,7 +1207,7 @@ export function createTurnController(context: TurnControllerContext) {
     try {
       // Capture current stage screenshot so multimodal models & Codex can visually inspect the game!
       const screenshot =
-        context.preview.hasUsableStageBox() && Boolean(stage.getCurrentPreview())
+        !approvingLockedRules && context.preview.hasUsableStageBox() && Boolean(stage.getCurrentPreview())
           ? await context.preview.captureStageFreezeUrl().catch(() => null)
           : null;
       // If the user clicked Cancel or switched projects while capturing screenshot, abort BEFORE submitting!
@@ -1217,13 +1219,14 @@ export function createTurnController(context: TurnControllerContext) {
         context.stream.addNote("agent", "已取消本轮 AI 修改，当前可玩版本与参数草稿均已保留。", captureTimelineSnapshot("cancelled"));
         return;
       }
-      if (!shell.isCurrentWorkspaceRevision(snap) || shell.isSyncPendingSnapshot(projectState.snapshot) || !context.settings.isAiReady()) {
+      if (!shell.isCurrentWorkspaceRevision(snap) || shell.isSyncPendingSnapshot(projectState.snapshot) ||
+          (!approvingLockedRules && !context.settings.isAiReady())) {
         shell.showToast("项目或 AI 连接状态已变更，请重试。");
         return;
       }
       const creatorPolicies = getCreatorPolicies();
       if (
-        creatorPolicies?.silentAutoCompact &&
+        !approvingLockedRules && creatorPolicies?.silentAutoCompact &&
         localState.latestContextTokens >= CONTEXT_PRESSURE_WARN_TOKENS &&
         typeof desktop.compactChatSession === "function"
       ) {
@@ -1369,19 +1372,24 @@ export function createTurnController(context: TurnControllerContext) {
           });
           if (preview) shell.showToast(`已更新至 v${revision}`);
         }
-      } else if (res.errorCode === "LOCKED_RULE_VIOLATION" && res.violatedRuleIds?.length) {
+      } else if (res.errorCode === "LOCKED_RULE_VIOLATION" && res.violatedRuleIds?.length && res.lockedRuleCandidate) {
+        const { candidateSourceRev, ...baseline } = res.lockedRuleCandidate;
+        const ruleIds = res.violatedRuleIds;
         const settledTimeline = captureTimelineSnapshot("error");
-        const ruleNames = res.violatedRuleIds
+        const ruleNames = ruleIds
           .map((id) => projectState.snapshot?.constraints?.lockedRules.find((r) => r.id === id)?.statement ?? id)
           .join("；");
-        context.stream.addNote("agent", `本次改动触及了你钉选的创作护栏：${ruleNames}`, {
+        context.stream.addNote("agent", `候选版本请求变更这些创作护栏：${ruleNames}`, {
           ...settledTimeline,
-          subtext: "你可以确认解锁该护栏并重试，或保持护栏不变。",
-          actionLabel: "解锁护栏并重试",
+          subtext: "确认后会继续验收已完成的候选版本，保留本轮进度。",
+          actionLabel: "确认变更并继续",
           onAction: () => {
+            if (projectState.snapshot?.projectSessionId !== origSessionId) return;
             void runAiAgentTurn(prompt, {
               ...opts,
-              authorizedRuleChangeIds: res.violatedRuleIds!,
+              authorizedRuleChangeIds: [...new Set([...(opts?.authorizedRuleChangeIds ?? []), ...ruleIds])],
+              resumeFromCandidateSourceRev: candidateSourceRev,
+              resumeCandidateBaseline: baseline,
             });
           },
         });
