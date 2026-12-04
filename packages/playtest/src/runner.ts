@@ -1607,6 +1607,22 @@ export class PlaywrightPlaytestRunner {
             env = withGameplayCanvasEnvironment(env, probe);
           }
         },
+        replayRepresentativeAction: async probe => {
+          const cdp = await inputContext.newCDPSession(page);
+          try {
+            await replayExperience(probe, vp, {
+              send: (method, args) => cdp.send(method, args),
+              evaluate: script => page.evaluate(script),
+              readSnapshot: async () => {
+                const result = await readSnapshotSafe(page);
+                return result.ok ? result.snapshot : null;
+              },
+              pause: ms => page.waitForTimeout(ms),
+            }, []);
+          } finally {
+            await cdp.detach().catch(() => {});
+          }
+        },
         withGameplayInput: async observe => {
           const target = await page.evaluate<Parameters<typeof withQualityGameplayInput>[1]>(inPageQualityInputTarget(vp.hasTouch));
           const cdp = await inputContext.newCDPSession(page);

@@ -85,6 +85,7 @@ export interface WorldPresentationOptions {
   readonly manageOutputSize?: boolean;
   readonly exposure?: number;
   readonly reducedMotion?: boolean;
+  readonly bloom?: boolean;
   readonly autoDowngrade?: boolean;
   readonly assets?: WorldPresentationAssets;
   readonly hdrUrl?: string;
@@ -114,6 +115,7 @@ export interface WorldPresentationOptions {
   readonly pixelDiorama?: PixelDioramaPipelineOptions;
   readonly getHeroObject?: () => THREE.Object3D | null | undefined;
   readonly registerProbe?: boolean;
+  readonly auditOriginalGeometry?: boolean;
 }
 
 export interface WorldPresentationTelemetry extends CinemaPostTelemetry {
@@ -746,6 +748,7 @@ export function createWorldPresentation(
     manageOutputSize: isPixelDiorama ? false : (opts.manageOutputSize ?? true),
     ...(opts.exposure !== undefined ? { exposure: opts.exposure } : {}),
     ...(opts.reducedMotion !== undefined ? { reducedMotion: opts.reducedMotion } : {}),
+    ...(opts.bloom !== undefined ? { bloom: opts.bloom } : {}),
     autoDowngrade: isPixelDiorama ? false : (opts.autoDowngrade ?? true),
   });
 
@@ -879,6 +882,11 @@ export function createWorldPresentation(
   let activeHero: THREE.Object3D | null = null;
   const resolveHero = (): THREE.Object3D | null | undefined =>
     opts.getHeroObject ? opts.getHeroObject() : activeHero;
+  const setHeroObject = (hero: THREE.Object3D | null): void => {
+    if (activeHero && activeHero !== hero && roleTags.get(activeHero) === "hero") roleTags.delete(activeHero);
+    activeHero = hero;
+    if (hero) roleTags.set(hero, "hero");
+  };
 
   let probeRegistered = opts.registerProbe !== false;
   const detachProbe = probeRegistered
@@ -890,6 +898,7 @@ export function createWorldPresentation(
         look,
         getHeroObject: resolveHero,
         roleTags,
+        ...(opts.auditOriginalGeometry ? { auditOriginalGeometry: true } : {}),
       })
     : null;
 
@@ -907,12 +916,7 @@ export function createWorldPresentation(
     ibl,
     sky,
     roleTags,
-    setHeroObject(hero: THREE.Object3D | null): void {
-      activeHero = hero;
-      if (hero) {
-        roleTags.set(hero, "hero");
-      }
-    },
+    setHeroObject,
     update(params: WorldPresentationUpdateParams = {}): void {
       if (disposed) return;
       if (typeof params.time === "number" && Number.isFinite(params.time)) {
@@ -923,10 +927,7 @@ export function createWorldPresentation(
       lighting.updateTime(elapsedTime);
 
       if (params.heroObject !== undefined) {
-        activeHero = params.heroObject;
-        if (params.heroObject) {
-          roleTags.set(params.heroObject, "hero");
-        }
+        setHeroObject(params.heroObject);
       }
       const hero = resolveHero();
       if (hero) {

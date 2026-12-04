@@ -14,7 +14,7 @@ import {
 } from "./core-assertions.js";
 import {
   IN_PAGE_RUN_UI_LAYOUT_AUDIT_FN,
-  analyzePngVisualMetrics, applyHostAudioObservation, assessViewportQuality, collectViewportQuality, computePngMotionDelta, evaluateDeliverableQuality, persistViewportQualityFrames,
+  analyzePngVisualMetrics, applyHostAudioObservation, assessViewportQuality, collectViewportQuality, computePngMotionDelta, computeViewportFrameMotionStats, evaluateDeliverableQuality, persistViewportQualityFrames,
   type ViewportQuality,
 } from "./quality-gate.js";
 
@@ -1239,5 +1239,276 @@ describe("Visual Craft Pipeline Gate & Authoritative VisualAssessment in finaliz
     expect(run.frames.actionTick).toBeGreaterThanOrEqual(28);
     expect(waitCalls).toBeGreaterThan(18);
     expect(computePngMotionDelta(run.frames.playingPng!, run.frames.actionPng!)).toBeGreaterThan(0.012);
+  });
+
+  it("accepts fixed-camera quiet 3D craft/puzzle localized interaction while strictly rejecting frozen, faint-noise, tiny-blink, and flat graybox frames", async () => {
+    const makeFixedCameraPotteryPng = (variant: "idle" | "sculpted" | "faint-noise" | "tiny-blink") =>
+      encodeSyntheticPng(96, 54, (x, y) => {
+        const jitter = variant === "faint-noise" ? 2 : 0;
+        const clamp = (v: number) => Math.max(0, Math.min(255, Math.round(v + jitter)));
+        // Warm daylight pottery studio backdrop + workbench + wooden wheel
+        let r = 214 - Math.floor(y * 1.1) + Math.floor(x * 0.2);
+        let g = 196 - Math.floor(y * 1.3) + Math.floor(x * 0.12);
+        let b = 172 - Math.floor(y * 1.5) + Math.floor(x * 0.08);
+        if (y >= 34) {
+          // Sunlit oak workbench surface with wood grain & soft cast shadow under wheel
+          const grain = Math.sin(x * 0.45 + y * 0.3) * 14;
+          const shadow = Math.hypot((x - 48) * 0.6, (y - 42) * 1.4) < 15 ? -44 : 0;
+          r = 148 + grain + shadow;
+          g = 104 + grain * 0.7 + shadow * 0.85;
+          b = 68 + grain * 0.4 + shadow * 0.7;
+        }
+        // Wooden potter wheel head
+        if (Math.hypot((x - 48) * 0.65, (y - 36) * 2.1) < 9.5) {
+          r = 122 + (x - 48) * 2.2;
+          g = 84 + (x - 48) * 1.4;
+          b = 52 + (x - 48) * 0.8;
+        }
+        // Terracotta clay vessel centered on the fixed wheel
+        if (x >= 42 && x <= 54 && y >= 21 && y <= 34) {
+          const shade = (x - 48) * 4.5;
+          r = 186 - shade;
+          g = 112 - shade * 0.7;
+          b = 78 - shade * 0.5;
+        }
+        // Crisp localized clay sculpt/glaze change on a focused 4x4 region of the vessel silhouette
+        if (variant === "sculpted" && x >= 46 && x <= 49 && y >= 24 && y <= 27) {
+          r = 52;
+          g = 166;
+          b = 158;
+        }
+        // Tiny 2-pixel cursor blink (too small to count as real interactive change)
+        if (variant === "tiny-blink" && (x === 48 || x === 49) && y === 25) {
+          r = 250;
+          g = 250;
+          b = 250;
+        }
+        return [clamp(r), clamp(g), clamp(b)];
+      });
+
+    const idlePng = makeFixedCameraPotteryPng("idle");
+    const sculptedPng = makeFixedCameraPotteryPng("sculpted");
+    const faintNoisePng = makeFixedCameraPotteryPng("faint-noise");
+    const tinyBlinkPng = makeFixedCameraPotteryPng("tiny-blink");
+    const experienceProbe = {
+      action: "Shape the clay",
+      expected: "The vessel widens",
+      desktop: [{ type: "key" as const, code: "ArrowRight" }],
+      mobile: [{ type: "tap" as const, at: { target: "sculpt" } }],
+      metric: { name: "vesselWidened", equals: true },
+    };
+
+    const stats = computeViewportFrameMotionStats(idlePng, sculptedPng);
+    const idleMetrics = analyzePngVisualMetrics(idlePng);
+    expect(idleMetrics.distinctColorBins).toBeGreaterThanOrEqual(24);
+    // Strictly exercise the focused localized quiet-craft regime (below legacy 0.0012 / 0.006 thresholds!)
+    expect(stats.meanDelta).toBeGreaterThanOrEqual(0.0005);
+    expect(stats.meanDelta).toBeLessThan(0.0012);
+    expect(stats.changedPixelRatio).toBeGreaterThanOrEqual(0.002);
+    expect(stats.changedPixelRatio).toBeLessThan(0.006);
+    expect(stats.maxPixelDelta).toBeGreaterThanOrEqual(0.08);
+
+    const craftRuntime = {
+      rendererBackend: "webgl2",
+      renderMode: "hardware",
+      gpuRenderer: "Apple GPU",
+      degraded: false,
+      audioUnlocked: true,
+      audioMuted: false,
+      audioContextState: "running",
+      audioCueCount: 2,
+      audioPeakDelta: 0.14,
+      postProcessActive: true,
+      iblLoaded: true,
+      lookPreset: "stylized-cel",
+      heroAssetKind: "procedural-hero",
+      foregroundBoxCityRatio: 0.08,
+      renderCapabilityTier: "high-desktop",
+    };
+
+    const quietCraftPass = evaluateDeliverableQuality({
+      artifactDigestHex: DIGEST,
+      suiteVersion: "2.0.0",
+      archetypeId: "custom-3d-runtime",
+      lookPreset: "stylized-cel",
+      gameplayMode: "generic-interactive",
+      localizedInteractionVerified: true,
+      frames: { ...pair, playingPng: idlePng, actionPng: sculptedPng },
+      runtime: craftRuntime,
+    });
+    expect(quietCraftPass.tier).toBe("deliverable");
+    expect(quietCraftPass.checks.find(c => c.id === "visual_non_graybox_variance")?.passed).toBe(true);
+
+    // 2. Positive: full dual-viewport visual assessment ships fixed-camera 3D craft without camera-shake hacks
+    const root = await mkdtemp(path.join(os.tmpdir(), "pm-quiet-craft-"));
+    try {
+      const profile: PlaytestProfile = {
+        ...BLANK_PROFILE,
+        lookPreset: "stylized-cel",
+        gameplayMode: "generic-interactive",
+        mandatoryAssertions: ["boot"],
+        experienceProbe,
+      };
+      const screenshots = ["frames/desktop.png", "frames/mobile.png"];
+      const qualityRuns: ViewportQuality[] = profile.viewports.map(({ id }) => ({
+        viewport: id,
+        frames: {
+          ...pair, playingViewport: id, actionViewport: id, playingPng: idlePng, actionPng: sculptedPng,
+          localizedInputExercised: true,
+        },
+        runtime: {
+          ...craftRuntime,
+          renderCapabilityTier: id === "desktop" ? "high-desktop" : "mobile-portrait",
+        },
+      }));
+      const framesDir = path.join(root, "frames");
+      await mkdir(framesDir);
+      for (const run of qualityRuns) await persistViewportQualityFrames(run, framesDir, root);
+      const params: Parameters<typeof finalizeGatedEvidence>[0] = {
+        evidenceId: "ev-quiet-craft",
+        artifactDigestHex: DIGEST,
+        suiteVersion: "2.0.0",
+        profile,
+        seed: 42,
+        startSceneId: "main",
+        environments,
+        assertions: profile.viewports.flatMap((vp, i) =>
+          ["boot", "real_input_moves_player", "representative_action_replayed"].map(id => ({
+            id, viewportId: vp.id, name: id, mandatory: true, passed: true, screenshotPath: screenshots[i]!,
+          }))),
+        contactSheetPaths: screenshots,
+        tracePath: "trace.json",
+        consoleErrors: [],
+        waivedConsoleErrors: [],
+        pageErrors: [],
+        allViewportsDetectedHook: true,
+        durationMs: 750,
+        qualityRuns,
+      };
+      const shipped = finalizeGatedEvidence(params);
+      expect(shipped.promotable).toBe(true);
+      expect(shipped.qualityAssessment?.tier).toBe("deliverable");
+      expect(shipped.visualAssessment?.verdict).toBe("ship");
+      expect(shipped.visualAssessment?.subscores.motionEffects).toBeGreaterThanOrEqual(75);
+      for (const assertions of [
+        params.assertions.filter(a => a.id !== "representative_action_replayed"),
+        params.assertions.filter(a => a.id !== "real_input_moves_player" || a.viewportId !== "mobile"),
+      ]) {
+        const unverified = finalizeGatedEvidence({ ...params, assertions });
+        expect(unverified.qualityAssessment?.checks.find(c => c.id === "visual_non_graybox_variance")?.passed).toBe(false);
+        expect(unverified.promotable).toBe(false);
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+
+    // Action mode uses the normal motion requirement even with a verified mechanic.
+    const actionModeStrict = evaluateDeliverableQuality({
+      artifactDigestHex: DIGEST,
+      suiteVersion: "2.0.0",
+      archetypeId: "custom-3d-runtime",
+      lookPreset: "stylized-cel",
+      gameplayMode: "action",
+      localizedInteractionVerified: true,
+      frames: { ...pair, playingPng: idlePng, actionPng: sculptedPng },
+      runtime: craftRuntime,
+    });
+    expect(actionModeStrict.tier).toBe("graybox_rejected");
+    const modeAlone = evaluateDeliverableQuality({
+      artifactDigestHex: DIGEST, suiteVersion: "2.0.0", archetypeId: "custom-3d-runtime",
+      lookPreset: "stylized-cel", gameplayMode: "generic-interactive",
+      frames: { ...pair, playingPng: idlePng, actionPng: sculptedPng }, runtime: craftRuntime,
+    });
+    expect(modeAlone.tier).toBe("graybox_rejected");
+
+    for (const sameChangeDuringIdle of [false, true]) {
+      let resets = 0;
+      let acted = false;
+      const run = await collectViewportQuality({
+        viewport: "desktop",
+        seed: 42,
+        profile: { ...BLANK_PROFILE, lookPreset: "stylized-cel", experienceProbe },
+        capture: async () => undefined,
+        replayRepresentativeAction: async () => { acted = true; },
+        evaluate: async script => {
+          if (script.includes(".restart?.(")) { resets++; acted = false; return null; }
+          if (script.startsWith("typeof window.__pmCaptureGameplayAuditFrame")) return true;
+          if (script.startsWith("window.__pmCaptureGameplayAuditFrame?.(")) {
+            const after = acted || resets === 2;
+            const png = acted || (resets === 2 && sameChangeDuringIdle) ? sculptedPng : idlePng;
+            return { phase: "playing", seed: 42, sceneId: "main", tick: after ? 40 : 2,
+              png: "data:image/png;base64," + png.toString("base64"),
+              audit: { probeDetected: true, worldLuminanceSpreadP95P10: 0.3 } };
+          }
+          if (script === "window.__PRESSMAKE__?.getSnapshot?.()") return {
+            schemaVersion: 1, phase: "playing", seed: 42, sceneId: "main", tick: 2,
+            metrics: { ...craftRuntime }, recentEvents: [], objects: [],
+          };
+          if (script.includes("const deadline = performance.now()")) return true;
+          return null;
+        },
+      });
+      expect(resets).toBe(2);
+      expect(run.frames.localizedInputExercised ?? false).toBe(!sameChangeDuringIdle);
+    }
+
+    // 4. Negative: truly frozen fixed-camera frame STILL strictly fails even with localizedInteractionVerified
+    const frozenCraft = evaluateDeliverableQuality({
+      artifactDigestHex: DIGEST,
+      suiteVersion: "2.0.0",
+      archetypeId: "custom-3d-runtime",
+      lookPreset: "stylized-cel",
+      gameplayMode: "generic-interactive",
+      localizedInteractionVerified: true,
+      frames: { ...pair, playingPng: idlePng, actionPng: idlePng },
+      runtime: craftRuntime,
+    });
+    expect(frozenCraft.tier).toBe("graybox_rejected");
+
+    // 5. Negative: faint full-frame +2 RGB compression noise STILL strictly fails
+    const noiseStats = computeViewportFrameMotionStats(idlePng, faintNoisePng);
+    expect(noiseStats.changedPixelRatio).toBe(0);
+    const faintNoiseCraft = evaluateDeliverableQuality({
+      artifactDigestHex: DIGEST,
+      suiteVersion: "2.0.0",
+      archetypeId: "custom-3d-runtime",
+      lookPreset: "stylized-cel",
+      gameplayMode: "generic-interactive",
+      localizedInteractionVerified: true,
+      frames: { ...pair, playingPng: idlePng, actionPng: faintNoisePng },
+      runtime: craftRuntime,
+    });
+    expect(faintNoiseCraft.tier).toBe("graybox_rejected");
+
+    // 6. Negative: tiny 2-pixel cursor blink STILL strictly fails
+    const blinkCraft = evaluateDeliverableQuality({
+      artifactDigestHex: DIGEST,
+      suiteVersion: "2.0.0",
+      archetypeId: "custom-3d-runtime",
+      lookPreset: "stylized-cel",
+      gameplayMode: "generic-interactive",
+      localizedInteractionVerified: true,
+      frames: { ...pair, playingPng: idlePng, actionPng: tinyBlinkPng },
+      runtime: craftRuntime,
+    });
+    expect(blinkCraft.tier).toBe("graybox_rejected");
+
+    // 7. Negative: flat graybox with localized patch change STILL strictly fails
+    const grayboxMoved = encodeSyntheticPng(96, 54, (x, y) => {
+      if (x >= 46 && x <= 49 && y >= 24 && y <= 27) return [220, 220, 220];
+      if (x >= 44 && x <= 52 && y >= 24 && y <= 32) return [120, 120, 120];
+      return [96, 96, 96];
+    });
+    const flatGrayboxCraft = evaluateDeliverableQuality({
+      artifactDigestHex: DIGEST,
+      suiteVersion: "2.0.0",
+      archetypeId: "custom-3d-runtime",
+      lookPreset: "stylized-cel",
+      gameplayMode: "generic-interactive",
+      localizedInteractionVerified: true,
+      frames: { ...pair, playingPng: makeFlatGrayboxPng(), actionPng: grayboxMoved },
+      runtime: craftRuntime,
+    });
+    expect(flatGrayboxCraft.tier).toBe("graybox_rejected");
   });
 });

@@ -395,6 +395,21 @@ export {
 export { inspectKartFleetPair, loadKartFleetRacer, type KartFleetRacerOptions } from "./kart-fleet-art.js";
 
 export {
+  coerceBoundThreeLookSpec,
+  resolveShellOptionsFromLookSpec,
+  resolveWebGlLookPreset,
+  type BoundArtMedium,
+  type BoundIblPresetId,
+  type BoundLookPresetId,
+  type BoundOutlineMode,
+  type BoundPostProcessGrade,
+  type BoundThreeLookSpec,
+  type BoundThreeLookSpecInput,
+  type BoundWetReflectionMode,
+  type BoundWorldThemeId,
+} from "./look-spec-adapter.js";
+
+export {
   createStagePicker,
   createThreeGameShell,
   markStageSelectable,
@@ -407,3 +422,25 @@ export {
   type ThreeGameShellHandle,
   type ThreeGameShellOptions,
 } from "./game-shell.js";
+
+export {
+  createOriginalThreeGame,
+  type OriginalGameConfigInput,
+  type OriginalGameNormalizedRect,
+  type OriginalGameObjectDescriptor,
+  type OriginalGameOutcomeDetail,
+  type OriginalGamePhase,
+  type OriginalGameProjectionObject,
+  type OriginalGameSelfTestEntry,
+  type OriginalGameSelfTestResult,
+  type OriginalGameSnapshot,
+  type OriginalGameSnapshotObject,
+  type OriginalGameStateContribution,
+  type OriginalGameStateSummary,
+  type OriginalGameTouchAction,
+  type OriginalGameTuningSpec,
+  type OriginalThreeGameContext,
+  type OriginalThreeGameHandle,
+  type OriginalThreeGameOptions,
+  type PressMakeOriginalGameHook,
+} from "./original-game.js";

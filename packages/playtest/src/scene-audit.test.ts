@@ -1207,6 +1207,36 @@ describe("Three.js r174 scene audit in Chromium WebGL2", () => {
     expect((await audit()).shadowReceiverDeltaRatio).toBe(report.shadowReceiverDeltaRatio);
   });
 
+  it("fails the craft check for real unlit box geometry despite favorable reported craft", async () => {
+    await page.evaluate(`(async () => {
+      const { THREE, renderer, scene, camera, hero, caster, receiver } = window.fixture;
+      const { registerSceneProbe } = await import("/runtime/scene-probe.js");
+      caster.material = new THREE.MeshBasicMaterial({ color: 0xe13128 });
+      receiver.material = new THREE.MeshBasicMaterial({ color: 0x4e69ee });
+      const wall = new THREE.Mesh(new THREE.BoxGeometry(35, 24, 1), new THREE.MeshBasicMaterial({ color: 0xf4dfa0 }));
+      wall.position.copy(camera.getWorldDirection(new THREE.Vector3())).multiplyScalar(19).add(camera.position);
+      wall.quaternion.copy(camera.quaternion);
+      wall.userData.pressmakeRole = "vfx";
+      scene.add(wall);
+      registerSceneProbe({ renderer, scene, camera, getHeroObject: () => hero, auditOriginalGeometry: true });
+      renderer.render(scene, camera);
+      window.__pmMarkGameplayCanvas();
+    })()`);
+    const report = await audit("standard-pbr");
+    expect(report.focalGeometry).toBe("plain-box");
+    expect(report.foregroundBoxScreenCoverage).toBeGreaterThan(0.35);
+    expect(report.unlitOpaqueWorldTriangleRatio).toBeGreaterThan(0.25);
+    const verified = await runFinalizedFixture({
+      profile: { ...PROFILE_CEL, lookPreset: "standard-pbr" },
+      sceneAudit: report,
+    });
+    const craft = verified.qualityAssessment?.checks.find(check => check.id === "visual_craft_pipeline");
+    expect(craft?.passed).toBe(false);
+    expect(craft?.detail).toContain("heroAssetKind=primitive-box");
+    expect(craft?.detail).toContain("UNLIT_WORLD_MATERIALS");
+    expect(verified.promotable).toBe(false);
+  });
+
   it("reports actual gameplay backing and CSS dimensions independently of viewport dimensions", async () => {
     await page.evaluate(`(() => {
       const { renderer, scene, camera } = window.fixture;

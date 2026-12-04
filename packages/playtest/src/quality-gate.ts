@@ -5,7 +5,7 @@ import {
   CANONICAL_TEMPLATE_CATALOG, findThreeRuntimeArchetype, GameSnapshotSchema, QualityAssessmentSchema,
   VISUAL_CRAFT_POLICY, checkVisualCraftTelemetry, evaluateSceneAuditFindings, normalizeSceneAuditViewportReport,
   requiresVisualCraft, sceneAuditContrast, sceneAuditMatchesFrame, summarizeSceneAudits,
-  type GameSnapshot, type LookPresetId, type PlaytestProfile, type RuntimeEnvironmentInfo, type SceneAuditPolicy,
+  type ExperienceProbe, type GameSnapshot, type LookPresetId, type PlaytestProfile, type RuntimeEnvironmentInfo, type SceneAuditPolicy,
   type SceneAuditViewportReport, type ViewportId,
   type QualityAssessment,
   type QualityCheckResult,
@@ -48,6 +48,7 @@ export interface VisualFrameMetrics {
 export interface ViewportFrameMotionStats {
   readonly meanDelta: number;
   readonly changedPixelRatio: number;
+  readonly maxPixelDelta: number;
 }
 
 export type HeroAssetKind = "glb" | "kitbash" | "procedural-hero" | "primitive-box";
@@ -90,6 +91,7 @@ export interface RuntimeQualitySignal {
   readonly hostAudioMaxRms?: number;
   readonly hostAudioActiveTriggers?: number;
   readonly uiLayoutAudit?: UiLayoutAuditReport;
+  readonly localizedInteractionVerified?: boolean;
 }
 
 interface GameplayFrames {
@@ -101,6 +103,7 @@ interface GameplayFrames {
   playingPng?: Buffer;
   actionPng?: Buffer;
   inputExercised?: boolean;
+  localizedInputExercised?: boolean;
 }
 
 export interface QualityGateInput {
@@ -111,6 +114,8 @@ export interface QualityGateInput {
   readonly lookPreset?: LookPresetId;
   readonly sceneAuditPolicy?: SceneAuditPolicy;
   readonly gameplayVerified?: boolean;
+  readonly gameplayMode?: PlaytestProfile["gameplayMode"];
+  readonly localizedInteractionVerified?: boolean;
   readonly requiresAnimatedRig?: boolean;
   readonly requiresSurfaceTrails?: boolean;
   readonly requireHardwareBackend?: boolean;
@@ -216,19 +221,31 @@ export function analyzePngVisualMetrics(png: Buffer): VisualFrameMetrics {
 function measureSampledMotionStats(
   a: ReturnType<typeof decodeStandardPngRgba>,
   b: ReturnType<typeof decodeStandardPngRgba>,
+  idle?: ReturnType<typeof decodeStandardPngRgba>,
 ): ViewportFrameMotionStats {
   let sumDiff = 0;
   let changedPixels = 0;
+  let maxPixelDelta = 0;
   let count = 0;
-  const record = (ia: number, ib: number) => {
+  const record = (ia: number, ib: number, idleIndex = 0) => {
     const alphaA = a.channels === 4 ? a.pixels[ia + 3]! / 255 : 1;
     const alphaB = b.channels === 4 ? b.pixels[ib + 3]! / 255 : 1;
     let pxDiff = 0;
+    let idleDiff = 0;
+    const idleAlpha = idle?.channels === 4 ? idle.pixels[idleIndex + 3]! / 255 : 1;
     for (let c = 0; c < 3; c++) {
-      pxDiff += Math.abs(a.pixels[ia + c]! * alphaA - b.pixels[ib + c]! * alphaB) / 765;
+      const actionColor = b.pixels[ib + c]! * alphaB;
+      const beforeDiff = actionColor - a.pixels[ia + c]! * alphaA;
+      pxDiff += Math.abs(beforeDiff) / 765;
+      if (idle) {
+        const againstIdle = actionColor - idle.pixels[idleIndex + c]! * idleAlpha;
+        if (beforeDiff * againstIdle > 0) idleDiff += Math.min(Math.abs(beforeDiff), Math.abs(againstIdle)) / 765;
+      }
     }
+    if (idle) pxDiff = idleDiff;
     sumDiff += pxDiff;
     if (pxDiff >= 0.05) changedPixels += 1;
+    if (pxDiff > maxPixelDelta) maxPixelDelta = pxDiff;
     count += 1;
   };
   if (a.width === b.width && a.height === b.height) {
@@ -238,7 +255,7 @@ function measureSampledMotionStats(
     const stepY = Math.max(1, Math.floor(h / 54));
     for (let y = 0; y < h; y += stepY) {
       for (let x = 0; x < w; x += stepX) {
-        record((y * w + x) * a.channels, (y * w + x) * b.channels);
+        record((y * w + x) * a.channels, (y * w + x) * b.channels, idle ? (y * w + x) * idle.channels : 0);
       }
     }
   } else {
@@ -257,6 +274,7 @@ function measureSampledMotionStats(
   return {
     meanDelta: Number((count > 0 ? sumDiff / count : 0).toFixed(4)),
     changedPixelRatio: Number((count > 0 ? changedPixels / count : 0).toFixed(4)),
+    maxPixelDelta: Number(maxPixelDelta.toFixed(4)),
   };
 }
 
@@ -273,6 +291,15 @@ export function computePngMotionDelta(pngA: Buffer, pngB: Buffer): number {
  */
 export function computeViewportFrameMotionStats(pngA: Buffer, pngB: Buffer): ViewportFrameMotionStats {
   return measureSampledMotionStats(decodeStandardPngRgba(pngA), decodeStandardPngRgba(pngB));
+}
+
+function measureMotionAgainstIdle(playingPng: Buffer, actionPng: Buffer, idlePng: Buffer): ViewportFrameMotionStats | undefined {
+  const before = decodeStandardPngRgba(playingPng);
+  const after = decodeStandardPngRgba(actionPng);
+  const idle = decodeStandardPngRgba(idlePng);
+  if (before.width !== after.width || before.height !== after.height ||
+      idle.width !== after.width || idle.height !== after.height) return undefined;
+  return measureSampledMotionStats(before, after, idle);
 }
 
 /**
@@ -417,6 +444,29 @@ function readableNocturnalSubjectContrast(policy: SceneAuditPolicy | undefined, 
   return spread !== undefined && spread >= sceneAuditContrast(audit, policy).warningMin ? spread : undefined;
 }
 
+function isFocusedLocalizedInteraction(params: {
+  inputExercised?: boolean | undefined;
+  localizedInteractionVerified?: boolean | undefined;
+  gameplayMode?: PlaytestProfile["gameplayMode"] | undefined;
+  motionStats: ViewportFrameMotionStats;
+  minDistinctColorBins: number;
+}): boolean {
+  const { inputExercised, localizedInteractionVerified, gameplayMode, motionStats, minDistinctColorBins } = params;
+  return (
+    inputExercised === true &&
+    localizedInteractionVerified === true &&
+    (gameplayMode === "generic-interactive" || gameplayMode === "sandbox-pointer") &&
+    motionStats.meanDelta >= 0.0005 &&
+    motionStats.changedPixelRatio >= 0.002 &&
+    motionStats.maxPixelDelta >= 0.08 &&
+    minDistinctColorBins >= 24
+  );
+}
+
+function hasGameplayMotion(stats: ViewportFrameMotionStats): boolean {
+  return stats.meanDelta >= 0.012 || (stats.meanDelta >= 0.0012 && stats.changedPixelRatio >= 0.006);
+}
+
 export function evaluateDeliverableQuality(input: QualityGateInput): QualityAssessment {
   return evaluateQuality(input, resolveQualityRequirements(input, [input.runtime]));
 }
@@ -449,13 +499,21 @@ function evaluateQuality(input: QualityGateInput, requirements: ReturnType<typeo
       const motion = motionStats.meanDelta;
       const metrics = [frames.playingPng, frames.actionPng].map(analyzePngVisualMetrics);
       frameEvidence = true;
-      const hasVisibleMotion = motion >= 0.012 || (motion >= 0.0012 && motionStats.changedPixelRatio >= 0.006);
+      const minDistinctColorBins = Math.min(...metrics.map(m => m.distinctColorBins));
+      const hasFocusedLocalizedMotion = isFocusedLocalizedInteraction({
+        inputExercised: frames.inputExercised,
+        localizedInteractionVerified: input.localizedInteractionVerified ?? rt.localizedInteractionVerified,
+        gameplayMode: input.gameplayMode,
+        motionStats,
+        minDistinctColorBins,
+      });
+      const hasVisibleMotion = hasGameplayMotion(motionStats) || hasFocusedLocalizedMotion;
       const hasRichVisuals = (m: VisualFrameMetrics) =>
         (m.distinctColorBins >= 18 && (m.lumaStdDev >= 0.085 || darkSubject)) ||
         (m.distinctColorBins >= 20 && m.lumaStdDev >= 0.042 && (m.rgbStdDev >= 0.075 || m.lumaDynamicRange >= 0.25));
       visual = hasVisibleMotion && metrics.every(m => hasRichVisuals(m) && m.nonBlackRatio >= (darkSubject ? 0.08 : 0.25));
       visualDetail = frames.playingViewport + " ticks " + frames.playingTick + "/" + frames.actionTick +
-        ", motion=" + motion + ", changed=" + motionStats.changedPixelRatio +
+        ", motion=" + motion + ", changed=" + motionStats.changedPixelRatio + ", maxDelta=" + motionStats.maxPixelDelta +
         ", color bins=" + metrics.map(m => m.distinctColorBins).join("/") +
         ", luminance spread=" + metrics.map(m => m.lumaStdDev).join("/") +
         ", rgb spread=" + metrics.map(m => m.rgbStdDev).join("/") +
@@ -464,17 +522,27 @@ function evaluateQuality(input: QualityGateInput, requirements: ReturnType<typeo
     } catch (err) { visualDetail = String(err); }
   }
   check("visual_non_graybox_variance", "Gameplay frame richness and motion", true, frameEvidence, visual, visualDetail);
-  const craft = checkVisualCraftTelemetry(input.lookPreset ?? "", rt);
-  check("visual_craft_pipeline", "3D post-process, IBL, and non-box craft pipeline",
-    requirements.requiresVisualCraftPipeline, craft.missing.length === 0 || craft.violations.length > 0,
-    craft.missing.length === 0 && craft.violations.length === 0,
-    [...craft.missing.map(key => "missing " + key), ...craft.violations].join(", ") ||
-      [rt.lookPreset, rt.renderCapabilityTier, rt.heroAssetKind, "foreground ratio=" + rt.foregroundBoxCityRatio].join(", "));
   const sceneAuditFindings = sceneAuditDetected && rawSceneAudit
     ? evaluateSceneAuditFindings(rawSceneAudit, input.lookPreset, input.sceneAuditPolicy)
     : [];
   const sceneAuditBlocking = sceneAuditFindings.filter(f => f.severity === "blocking");
   const sceneAuditWarnings = sceneAuditFindings.filter(f => f.severity === "warning");
+  const geometry = boundSceneAudit ? rawSceneAudit : undefined;
+  const craft = checkVisualCraftTelemetry(input.lookPreset ?? "", rt, geometry);
+  const craftViolations = [
+    ...craft.violations,
+    ...sceneAuditBlocking.filter(f => f.code === "UNLIT_WORLD_MATERIALS" || f.code === "PRIMITIVE_DRESSING_SPAM")
+      .map(f => `${f.code}: ${f.message}`),
+  ];
+  const missingCraft = [
+    ...craft.missing,
+    ...(input.sceneAuditPolicy && !boundSceneAudit ? ["live scene audit bound to the gameplay frame"] : []),
+  ];
+  check("visual_craft_pipeline", "3D post-process, IBL, and non-box craft pipeline",
+    requirements.requiresVisualCraftPipeline, missingCraft.length === 0 || craftViolations.length > 0,
+    missingCraft.length === 0 && craftViolations.length === 0,
+    [...missingCraft.map(key => "missing " + key), ...craftViolations].join(", ") ||
+      [rt.lookPreset, rt.renderCapabilityTier, geometry?.focalGeometry ?? rt.heroAssetKind, "foreground ratio=" + craft.foregroundBoxRatio].join(", "));
   const uiLayout = rt.uiLayoutAudit;
   const uiLayoutDetected = Boolean(uiLayout?.probeDetected);
   const uiLayoutFailed = uiLayoutDetected && uiLayout?.passed === false;
@@ -594,12 +662,16 @@ function craftTelemetry(runtime: RuntimeQualitySignal): VisualCraftTelemetry {
 
 function scoreVisualViewport(
   run: ViewportQuality | undefined, sample: VisualViewportEvidence, lookPreset: LookPresetId, policy?: SceneAuditPolicy,
+  gameplayMode?: PlaytestProfile["gameplayMode"],
 ): { scores: VisualAssessmentSubscores; issues: string[] } {
   const rt = sample.telemetry;
-  const craft = checkVisualCraftTelemetry(lookPreset, rt);
+  const rawAudit = sample.sceneAudit ?? run?.runtime.sceneAudit;
+  const boundGeometry = sceneAuditMatchesFrame(rawAudit, sample.viewportId, sample.action) ? rawAudit : undefined;
+  const craft = checkVisualCraftTelemetry(lookPreset, rt, boundGeometry);
   const issues = [...craft.missing.map(key => "missing " + key), ...craft.violations];
   const { playingPng, actionPng } = run?.frames ?? {};
   let contrast = 0, colors = 0, coverage = 0, motion = 0;
+  let motionStats: ViewportFrameMotionStats | undefined;
   if (!run || !playingPng || !actionPng || !sample.playing || !sample.action ||
       sample.playing.sha256Hex !== sha256Hex(playingPng) || sample.action.sha256Hex !== sha256Hex(actionPng) ||
       sample.playing.tick !== run?.frames.playingTick || sample.action.tick !== run?.frames.actionTick ||
@@ -612,7 +684,8 @@ function scoreVisualViewport(
       contrast = Math.min(playing.lumaStdDev, action.lumaStdDev);
       colors = Math.min(playing.distinctColorBins, action.distinctColorBins);
       coverage = Math.min(playing.nonBlackRatio, action.nonBlackRatio);
-      motion = computeViewportFrameMotion(playingPng, actionPng);
+      motionStats = computeViewportFrameMotionStats(playingPng, actionPng);
+      motion = motionStats.meanDelta;
     } catch (err) {
       issues.push(String(err));
     }
@@ -622,19 +695,34 @@ function scoreVisualViewport(
   // strictly penalize shadowless worlds, unlit MeshBasicMaterial terrain, primitive spam,
   // untextured surfaces, clipped heroes, and bright-HUD contrast spoofing.
   const score = (observed: number, baseline: number) => Math.round(Math.min(100, VISUAL_CRAFT_POLICY.minimumScore * observed / baseline));
-  const ratio = rt.foregroundBoxCityRatio;
+  const ratio = craft.foregroundBoxRatio;
   const colorScore = score(colors, 18);
-  const rawAudit = sample.sceneAudit ?? run?.runtime.sceneAudit;
-  const subjectContrast = sceneAuditMatchesFrame(rawAudit, sample.viewportId, sample.action)
-    ? readableNocturnalSubjectContrast(policy, rawAudit)
-    : undefined;
+  const subjectContrast = readableNocturnalSubjectContrast(policy, boundGeometry);
   const coverageScore = score(coverage, subjectContrast !== undefined ? 0.08 : 0.25);
   const contrastScore = subjectContrast !== undefined ? score(subjectContrast, 0.09) : score(contrast, 0.085);
-  let heroSilhouette = !rt.heroAssetKind || rt.heroAssetKind === "primitive-box" ? 0 : coverageScore;
+  const visibleFocal = boundGeometry?.focalGeometry === "detailed" ||
+    (boundGeometry?.focalGeometry === undefined && rt.heroAssetKind && rt.heroAssetKind !== "primitive-box");
+  let heroSilhouette = visibleFocal ? coverageScore : 0;
   let worldComposition = ratio === undefined || ratio < 0 || ratio > 1 ? 0 : score(1 - ratio, 1 - VISUAL_CRAFT_POLICY.maxForegroundBoxRatio);
   let lightingMaterials = rt.postProcessActive && rt.iblLoaded ? contrastScore : 0;
   let artCohesion = craft.missing.length || craft.violations.length ? 0 : colorScore;
   let motionEffects = score(motion, 0.012);
+  if (motionStats && isFocusedLocalizedInteraction({
+    inputExercised: run?.frames.inputExercised,
+    localizedInteractionVerified: run?.runtime.localizedInteractionVerified,
+    gameplayMode,
+    motionStats,
+    minDistinctColorBins: colors,
+  })) {
+    motionEffects = Math.max(
+      motionEffects,
+      Math.min(
+        score(motion, 0.0005),
+        score(motionStats.changedPixelRatio, 0.002),
+        score(motionStats.maxPixelDelta, 0.08),
+      ),
+    );
+  }
   let gameplayReadability = Math.min(colorScore, coverageScore, contrastScore);
 
   if (rawAudit?.probeDetected) {
@@ -776,7 +864,7 @@ export function assessVisualCraft(
       ...(normalizedSceneAudit ? { sceneAudit: normalizedSceneAudit } : {}),
     };
     viewportEvidence.push(sample);
-    const { scores, issues } = scoreVisualViewport(run, sample, lookPreset, policy);
+    const { scores, issues } = scoreVisualViewport(run, sample, lookPreset, policy, profile.gameplayMode);
     for (const key of Object.keys(scores) as (keyof VisualAssessmentSubscores)[]) {
       subscores[key] = Math.min(subscores[key], scores[key]);
     }
@@ -824,6 +912,7 @@ export function assessViewportQuality(digest: string, suite: string, profile: Pl
     ...(template ? { skeletonId: template.skeletonId } : {}),
     ...(profile.lookPreset ? { lookPreset: profile.lookPreset } : {}),
     ...(profile.sceneAuditPolicy ? { sceneAuditPolicy: profile.sceneAuditPolicy } : {}),
+    ...(profile.gameplayMode ? { gameplayMode: profile.gameplayMode } : {}),
     ...(profile.requiresAnimatedRig ? { requiresAnimatedRig: true } : {}),
     ...(profile.requiresSurfaceTrails ? { requiresSurfaceTrails: true } : {}),
     ...(profile.actorContact ? { actorContact: profile.actorContact } : {}),
@@ -987,6 +1076,7 @@ export async function collectViewportQuality(options: {
   capture: (label: "playing" | "action") => Promise<Buffer | undefined>;
   observeGameplayCanvas?: () => Promise<void>;
   withGameplayInput?: (observe: () => Promise<void>) => Promise<void>;
+  replayRepresentativeAction?: (probe: ExperienceProbe) => Promise<void>;
   startGameplay?: () => Promise<void>;
   representativeAudio?: import("./representative-audio.js").RepresentativeAudio | undefined;
 }): Promise<ViewportQuality> {
@@ -1180,6 +1270,64 @@ export async function collectViewportQuality(options: {
       const uiLayoutAudit = parseUiLayoutAuditReport(rawUiAudit);
       if (uiLayoutAudit?.probeDetected) {
         runtime.uiLayoutAudit = uiLayoutAudit;
+      }
+    }
+    const probe = profile.experienceProbe;
+    if (isCustom3D && hasAuditCapturer && probe?.metric && options.replayRepresentativeAction &&
+        (profile.gameplayMode === "generic-interactive" || profile.gameplayMode === "sandbox-pointer") &&
+        (!frames.playingPng || !frames.actionPng || !hasGameplayMotion(computeViewportFrameMotionStats(frames.playingPng, frames.actionPng)))) {
+      if (automaticStepDisabled) await evaluate(hook + ".setAutomaticStep(true)");
+      await evaluate(reset);
+      const before = await captureAuditFrame(false);
+      if (before && before.seed === baseline.seed && before.sceneId === baseline.sceneId) {
+        await options.replayRepresentativeAction(probe);
+        const action = await captureAuditFrame(true);
+        if (action && action.tick > before.tick && action.seed === before.seed && action.sceneId === before.sceneId) {
+          const audit = parseSceneAuditViewportReport(action.audit, viewport, profile.lookPreset, profile.sceneAuditPolicy);
+          if (audit?.probeDetected && audit.worldLuminanceSpreadP95P10 !== undefined) {
+            const normalMotion = hasGameplayMotion(computeViewportFrameMotionStats(before.png, action.png));
+            let localizedMotion = false;
+            if (!normalMotion) {
+              await evaluate(reset);
+              // Sample the same seeded playing state with no input, near the action frame's tick.
+              const targetTick = Math.max(0, action.tick - 2);
+              const reached = await evaluate(`new Promise(resolve => {
+                const deadline = performance.now() + 3500;
+                function check() {
+                  const state = window.__PRESSMAKE__?.getSnapshot?.();
+                  if (!state || state.phase !== "playing" || performance.now() > deadline) return resolve(false);
+                  if (state.tick >= ${targetTick}) return resolve(true);
+                  requestAnimationFrame(check);
+                }
+                check();
+              })`);
+              const idle = reached === true ? await captureAuditFrame(false) : undefined;
+              if (idle && idle.seed === action.seed && idle.sceneId === action.sceneId && Math.abs(idle.tick - action.tick) <= 5) {
+                const motionStats = measureMotionAgainstIdle(before.png, action.png, idle.png);
+                localizedMotion = motionStats !== undefined && isFocusedLocalizedInteraction({
+                  inputExercised: true,
+                  localizedInteractionVerified: true,
+                  gameplayMode: profile.gameplayMode,
+                  motionStats,
+                  minDistinctColorBins: Math.min(
+                    analyzePngVisualMetrics(before.png).distinctColorBins,
+                    analyzePngVisualMetrics(action.png).distinctColorBins,
+                  ),
+                });
+              }
+            }
+            if (normalMotion || localizedMotion) {
+              frames.playingPng = before.png;
+              frames.playingTick = before.tick;
+              frames.actionPng = action.png;
+              frames.actionTick = action.tick;
+              frames.inputExercised = true;
+              if (localizedMotion) frames.localizedInputExercised = true;
+              runtime.sceneAudit = { ...audit, actionFrame: { tick: action.tick, sha256Hex: sha256Hex(action.png) } };
+              await options.observeGameplayCanvas?.();
+            }
+          }
+        }
       }
     }
     if (replay) {

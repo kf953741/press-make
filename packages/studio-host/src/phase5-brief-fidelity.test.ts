@@ -147,7 +147,33 @@ describe("Phase 5 — P0 Blank-Project First-Turn Policy Binding & Brief Fidelit
         const session: CodingSession = {
           adapterKind: "mock",
           async run(req) {
+            const result = {
+              attemptId: req.attemptId,
+              disposition: "settled" as const,
+              settled: true,
+              cancelled: false,
+              finalText: "Attempted KartRider build",
+              inputTokens: 10,
+              outputTokens: 10,
+              costUsd: 0,
+              provider: "mock",
+              modelId: "mock-model",
+              snapshot: makeMockSnapshot(),
+            };
+            if (req.mode === "plan") {
+              return {
+                ...result,
+                plan: {
+                  planId: "kart-plan", title: "Cartoon circuit", summary: "Build a playable kart loop",
+                  steps: [{ id: "course", title: "Build a course", detail: "Add a drift turn" }],
+                  baseRevision: req.baseRevision!, baseSourceRev: req.baseSourceRev!,
+                  prompt: req.userPrompt, createdAt: new Date().toISOString(),
+                },
+              };
+            }
             capturedSystemPrompt = req.systemPrompt;
+            expect(JSON.parse(await readFile(path.join(req.workspaceDir, "src/look-spec.json"), "utf8")))
+              .toMatchObject({ presetId: "stylized-cel", iblPreset: "alpine-day", worldTheme: "cartoon-circuit" });
             // Stamp creatorRequest + KartRider chord/multiTap experienceProbe into design-constraints.json like an agent turn.
             const designPath = path.join(req.workspaceDir, "design-constraints.json");
             const design = DesignConstraintsSchema.parse(JSON.parse(await readFile(designPath, "utf8")));
@@ -165,19 +191,7 @@ describe("Phase 5 — P0 Blank-Project First-Turn Policy Binding & Brief Fidelit
               // Old 6/10 evidence without visualAssessment / V2 sceneAudit MUST be rejected in candidate playtest too!
               expect(candidateRes.promotable).toBe(false);
             }
-            return {
-              attemptId: req.attemptId,
-              disposition: "settled",
-              settled: true,
-              cancelled: false,
-              finalText: "Attempted KartRider build",
-              inputTokens: 10,
-              outputTokens: 10,
-              costUsd: 0,
-              provider: "mock",
-              modelId: "mock-model",
-              snapshot: makeMockSnapshot(),
-            };
+            return result;
           },
           async cancel() {},
           async awaitSettled() {},
@@ -204,18 +218,30 @@ describe("Phase 5 — P0 Blank-Project First-Turn Policy Binding & Brief Fidelit
     expect(created.project.worldTheme).toBeUndefined();
     expect(created.project.sceneAuditPolicy).toBeUndefined();
 
-    // 2. Submit the first KartRider prompt through the unified host path.
-    const turn = await host.submitAgentTurn({
+    const baseline = {
       projectId: created.project.projectId,
       projectSessionId: created.projectSessionId,
       expectedRevision: 0,
       expectedCasVersion: created.pointers.casVersion,
       prompt: KART_PROMPT,
+    };
+    const lookPath = path.join(projectDir, "src/look-spec.json");
+    const scaffoldLook = await readFile(lookPath, "utf8");
+    const proposal = await host.submitPlanTurn(baseline);
+    expect(proposal.plan).toBeDefined();
+    const approval = {
+      ...baseline,
+      approvedPlanId: proposal.plan!.planId,
+      expectedBaseSourceRev: proposal.baseSourceRev,
       maxAiRepairRounds: 0,
-    });
+    };
+    const turn = await host.submitAgentTurn(approval);
     // The stub playtest returned old 6/10 evidence without visualAssessment / V2 sceneAudit, so commit MUST be rejected!
     expect(turn.committed).toBe(false);
     expect(turn.errorMessage ?? "").toMatch(/visual-craft-v2|Missing host visual assessment/i);
+    expect(await readFile(lookPath, "utf8")).toBe(scaffoldLook);
+    expect((await host.getProjectState()).pointers.casVersion).toBe(baseline.expectedCasVersion);
+    await expect(host.submitAgentTurn(approval)).resolves.toMatchObject({ committed: false });
 
     // 3. Verify host bound the exact lookPreset, worldTheme, and briefFidelity policy BEFORE session & playtest.
     expect(sessionReceivedProject).toBeDefined();
@@ -318,6 +344,60 @@ describe("Phase 5 — P0 Blank-Project First-Turn Policy Binding & Brief Fidelit
     const diskMeta = JSON.parse(await readFile(path.join(projectDir, ".pressmake", "project.json"), "utf8"));
     expect(diskMeta.worldTheme).toBe("cartoon-circuit");
     expect(diskMeta.sceneAuditPolicy.briefFidelity.requiresVisibleDriver).toBe(true);
+  });
+
+  it("keeps a creator-edited LookSpec in the sealed blank baseline and first-turn candidate", async () => {
+    const root = await makeTempDir("pm-phase5-creator-look-");
+    const projectDir = path.join(root, "creator-look");
+    const playtest = makeStubPlaytest();
+    await initStudioProject({
+      targetDir: projectDir, name: "Creator Look", engineId: "three-3d", skeletonId: "blank",
+      playtestSuiteVersion: playtest.suiteVersion,
+    });
+    const { store, ledger, project } = await openStudioProject({ projectDir, playtest });
+    const lookPath = path.join(projectDir, "src/look-spec.json");
+    const look = JSON.parse(await readFile(lookPath, "utf8"));
+    look.postProcess.bloom = false;
+    const creatorLook = JSON.stringify(look, null, 2) + "\n";
+    const projectId = project.projectId;
+    const { leaseId, workerEpoch } = ledger.acquireMaintenanceLease(projectId);
+    try {
+      await writeFile(lookPath, creatorLook);
+      const baseline = ledger.getProjectSyncState(projectId)!;
+      const { sourceRev } = await store.snapshotSource(projectDir);
+      const version = ledger.commitUpdatedBaseline({
+        projectId, leaseId, workerEpoch, expectedCasVersion: baseline.casVersion,
+        previousSourceRev: baseline.baselineSourceRev!, sourceRev,
+      });
+      ledger.completeWorkspaceSync({ projectId, attemptId: leaseId, expectedWorkerEpoch: workerEpoch, expectedCasVersion: version });
+    } finally {
+      ledger.releaseMaintenanceLease(projectId, leaseId);
+      ledger.close();
+    }
+
+    const host = new StudioHost({
+      playtest,
+      codingSessionFactory: () => ({
+        adapterKind: "mock",
+        async run(req) {
+          expect(await readFile(path.join(req.workspaceDir, "src/look-spec.json"), "utf8")).toBe(creatorLook);
+          return {
+            attemptId: req.attemptId, disposition: "settled", settled: true, cancelled: false,
+            finalText: "", inputTokens: 0, outputTokens: 0, costUsd: 0, provider: "mock", modelId: "mock-model",
+            snapshot: makeMockSnapshot(), errorMessage: "Expected test stop",
+          };
+        },
+        async cancel() {}, async awaitSettled() {},
+        async exportSnapshot() { return makeMockSnapshot(); }, async restore() {},
+      }),
+    });
+    hosts.push(host);
+    const opened = await host.openProject({ projectDir, autoBootstrapV1: false });
+    await expect(host.submitAgentTurn({
+      projectId, projectSessionId: opened.projectSessionId, expectedRevision: 0,
+      expectedCasVersion: opened.pointers.casVersion, prompt: KART_PROMPT, maxAiRepairRounds: 0,
+    })).resolves.toMatchObject({ committed: false, errorMessage: "Expected test stop" });
+    expect(await readFile(lookPath, "utf8")).toBe(creatorLook);
   });
 
   it("matches create-with-prompt and blank-first-turn bindings via shared resolver, including artDirectionHint", async () => {

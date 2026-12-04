@@ -1003,7 +1003,15 @@ export function finalizeGatedEvidence(params: {
   const hookDetected = params.allViewportsDetectedHook && params.environments.length > 0;
   const smokeAuthorized = Boolean(params.profile.allowSmokePromotion);
   const hasErrors = params.pageErrors.length > 0 || params.consoleErrors.length > 0;
-  const qualityRuns = params.qualityRuns ?? [];
+  const qualityRuns = (params.qualityRuns ?? []).map(run => ({
+    ...run,
+    runtime: {
+      ...run.runtime,
+      localizedInteractionVerified: Boolean(params.profile.experienceProbe?.metric && run.frames.localizedInputExercised &&
+        ["real_input_moves_player", "representative_action_replayed"].every(id => params.assertions.some(assertion =>
+          assertion.id === id && assertion.viewportId === run.viewport && assertion.mandatory && assertion.passed))),
+    },
+  }));
   const assertions = [...params.assertions];
   if (params.profile.requireAudioResponse !== false) {
     for (const run of qualityRuns) {

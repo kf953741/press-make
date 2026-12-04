@@ -96,6 +96,8 @@ const THREE_RUNTIME_IMPORTS = new Set([
   `${THREE_RUNTIME_PACKAGE}/kart-drift-physics`,
   `${THREE_RUNTIME_PACKAGE}/pixel-diorama`,
   `${THREE_RUNTIME_PACKAGE}/mirror-water`,
+  `${THREE_RUNTIME_PACKAGE}/look-spec-adapter`,
+  `${THREE_RUNTIME_PACKAGE}/original-game`,
 ]);
 const RESERVED_STATIC_ASSET_NAMES_LOWER = new Set(["main.js", "style.css"]);
 const BUILD_IO_CONCURRENCY = 8;

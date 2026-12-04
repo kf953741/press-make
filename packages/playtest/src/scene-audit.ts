@@ -70,6 +70,12 @@ export function parseSceneAuditViewportReport(
     ...(typeof record.heroViewportWidthRatio === "number" && Number.isFinite(record.heroViewportWidthRatio)
       ? { heroViewportWidthRatio: Math.max(0, Math.min(1, record.heroViewportWidthRatio)) }
       : {}),
+    ...(record.focalGeometry === "detailed" || record.focalGeometry === "plain-box" || record.focalGeometry === "missing"
+      ? { focalGeometry: record.focalGeometry }
+      : {}),
+    ...(typeof record.foregroundBoxScreenCoverage === "number" && Number.isFinite(record.foregroundBoxScreenCoverage)
+      ? { foregroundBoxScreenCoverage: Math.max(0, Math.min(1, record.foregroundBoxScreenCoverage)) }
+      : {}),
     ...(typeof record.heroClipped === "boolean" ? { heroClipped: record.heroClipped } : {}),
     ...(typeof record.worldLuminanceSpreadP95P10 === "number" && Number.isFinite(record.worldLuminanceSpreadP95P10)
       ? { worldLuminanceSpreadP95P10: Math.max(0, Math.min(1, record.worldLuminanceSpreadP95P10)) }
@@ -349,11 +355,11 @@ export const IN_PAGE_RUN_SCENE_AUDIT_FN = String.raw`(() => {
         node.isSkinnedMesh === true ||
         /^(Mesh|InstancedMesh|SkinnedMesh)$/i.test(node.type || "")),
     );
-  const isMatrixBoxInCameraFrustum = (mw, localBox) => {
-    if (!camera || !localBox) return true;
+  const projectBox = (mw, localBox) => {
+    if (!camera || !localBox) return undefined;
     const proj = camera.projectionMatrix && camera.projectionMatrix.elements;
     const inv = camera.matrixWorldInverse && camera.matrixWorldInverse.elements;
-    if (!proj || proj.length !== 16 || !inv || inv.length !== 16 || !mw || mw.length !== 16) return true;
+    if (!proj || proj.length !== 16 || !inv || inv.length !== 16 || !mw || mw.length !== 16) return undefined;
     // getLocalBox normalizes Three.Box3, raw vertices, and primitives to flat extents.
     const bx = [localBox.minX, localBox.maxX];
     const by = [localBox.minY, localBox.maxY];
@@ -388,18 +394,24 @@ export const IN_PAGE_RUN_SCENE_AUDIT_FN = String.raw`(() => {
         }
       }
     }
-    if (!anyFront) return false;
-    return maxNdcX >= -1.05 && minNdcX <= 1.05 && maxNdcY >= -1.05 && minNdcY <= 1.05;
+    if (!anyFront || maxNdcX < -1.05 || minNdcX > 1.05 || maxNdcY < -1.05 || minNdcY > 1.05) return null;
+    return [minNdcX, minNdcY, maxNdcX, maxNdcY];
   };
+  const isMatrixBoxInCameraFrustum = (mw, localBox) => projectBox(mw, localBox) !== null;
   const isObjectInCameraFrustum = (obj, localBox) =>
     isMatrixBoxInCameraFrustum(obj && obj.matrixWorld && obj.matrixWorld.elements, localBox);
   const combinedInstanceMatrix = new Array(16);
-  const countVisibleInstancesInCameraFrustum = (obj, localBox, isInstanced, instances) => {
+  const countVisibleInstancesInCameraFrustum = (obj, localBox, isInstanced, instances, onProjection) => {
     const mw = obj.matrixWorld && obj.matrixWorld.elements;
-    if (!isInstanced) return isMatrixBoxInCameraFrustum(mw, localBox) ? 1 : 0;
+    const projects = matrix => {
+      const rect = projectBox(matrix, localBox);
+      if (rect && onProjection) onProjection(rect);
+      return rect !== null;
+    };
+    if (!isInstanced) return projects(mw) ? 1 : 0;
     const im = obj.instanceMatrix && obj.instanceMatrix.array;
     if (!im || typeof im.length !== "number" || im.length < 16 || !mw || mw.length !== 16) {
-      return isMatrixBoxInCameraFrustum(mw, localBox) ? instances : 0;
+      return projects(mw) ? instances : 0;
     }
     const maxCount = Math.min(instances, Math.floor(im.length / 16));
     let visible = 0;
@@ -415,7 +427,7 @@ export const IN_PAGE_RUN_SCENE_AUDIT_FN = String.raw`(() => {
         combinedInstanceMatrix[col * 4 + 2] = mw[2] * b0 + mw[6] * b1 + mw[10] * b2 + mw[14] * b3;
         combinedInstanceMatrix[col * 4 + 3] = mw[3] * b0 + mw[7] * b1 + mw[11] * b2 + mw[15] * b3;
       }
-      if (isMatrixBoxInCameraFrustum(combinedInstanceMatrix, localBox)) visible += 1;
+      if (projects(combinedInstanceMatrix)) visible += 1;
     }
     return visible;
   };
@@ -657,6 +669,80 @@ export const IN_PAGE_RUN_SCENE_AUDIT_FN = String.raw`(() => {
     try { scene.updateMatrixWorld(true); } catch {}
   }
   visit(scene);
+
+  let focalGeometry;
+  let foregroundBoxScreenCoverage;
+  if (entry.auditOriginalGeometry && renderList && camera) {
+    // Inspect the completed gameplay draw lists. Author role tags and snapshot telemetry
+    // do not establish the visible focal geometry or the amount of plain world boxes.
+    const gridSize = 48;
+    const boxCells = new Uint8Array(gridSize * gridSize);
+    const materialDetail = new WeakMap();
+    const hasDrawnSurfaceDetail = material => {
+      if (materialDetail.has(material)) return materialDetail.get(material);
+      const uniforms = renderer.properties?.get(material)?.currentProgram?.getUniforms()?.map;
+      const textured = ["map", "normalMap", "roughnessMap", "metalnessMap", "bumpMap", "aoMap", "emissiveMap"]
+        .some(key => {
+          const image = material[key]?.image;
+          return uniforms?.[key] && image && image.width > 1 && image.height > 1;
+        });
+      // The procedural facade has surface detail in its linked shader, even with no image maps.
+      const facade = uniforms?.uCellSize && uniforms?.uMullionTint && uniforms?.uLitThreshold;
+      const detailed = Boolean(textured || facade);
+      materialDetail.set(material, detailed);
+      return detailed;
+    };
+    let focalDetailArea = 0;
+    let focalBoxArea = 0;
+    let drawnOpaqueMeshes = 0, drawnOpaqueTris = 0, drawnUnlitMeshes = 0, drawnUnlitTris = 0;
+    for (const item of [...renderList.opaque, ...renderList.transmissive, ...renderList.transparent]) {
+      const { object: obj, geometry: geom, material: mat } = item;
+      if (!geom || !mat || mat.visible === false || mat.opacity <= 0.05 || item.group?.count === 0) continue;
+      const vCount = geom.attributes?.position?.count ?? 0;
+      const indexCount = geom.index?.count ?? 0;
+      const tris = Math.floor(Math.min(item.group?.count ?? Infinity, geom.drawRange?.count ?? Infinity, indexCount || vCount) / 3);
+      if (tris <= 0) continue;
+      const opaque = !isTransparentMaterial(mat) && mat.side !== 1;
+      const focal = heroNodes.has(obj);
+      if (!opaque && !focal) continue;
+      const plainBox = !hasDrawnSurfaceDetail(mat) &&
+        (/^Box(?:Buffer)?Geometry$/i.test(geom.type || "") || ((vCount === 8 || vCount === 24) && tris === 12));
+      const instances = obj.isInstancedMesh ? obj.count : 1;
+      const projected = (plainBox || focal) ? rect => {
+        const left = Math.max(-1, rect[0]), bottom = Math.max(-1, rect[1]);
+        const right = Math.min(1, rect[2]), top = Math.min(1, rect[3]);
+        if (left >= right || bottom >= top) return;
+        const area = (right - left) * (top - bottom) * 0.25;
+        if (focal) {
+          if (plainBox) focalBoxArea = Math.max(focalBoxArea, area);
+          else focalDetailArea = Math.max(focalDetailArea, area);
+        } else if (plainBox) {
+          const cell = coord => (coord + 1) * 0.5 * gridSize - 0.5;
+          const x0 = Math.ceil(cell(left)), x1 = Math.floor(cell(right));
+          const y0 = Math.ceil(cell(bottom)), y1 = Math.floor(cell(top));
+          for (let y = y0; y <= y1; y++) boxCells.fill(1, y * gridSize + x0, y * gridSize + x1 + 1);
+        }
+      } : undefined;
+      const visibleCount = countVisibleInstancesInCameraFrustum(obj, getLocalBox(geom), obj.isInstancedMesh, instances, projected);
+      if (opaque) {
+        drawnOpaqueMeshes += visibleCount;
+        drawnOpaqueTris += tris * visibleCount;
+        if (isBasicMaterial(mat)) {
+          drawnUnlitMeshes += visibleCount;
+          drawnUnlitTris += tris * visibleCount;
+        }
+      }
+    }
+    focalGeometry = focalDetailArea > 0 && focalDetailArea >= focalBoxArea * 0.12 ? "detailed"
+      : focalBoxArea > 0 ? "plain-box" : "missing";
+    foregroundBoxScreenCoverage = round4(boxCells.reduce((total, covered) => total + covered, 0) / boxCells.length);
+    if (drawnOpaqueMeshes > 0) {
+      totalOpaqueWorldMeshes = drawnOpaqueMeshes;
+      unlitOpaqueWorldMeshes = drawnUnlitMeshes;
+      totalOpaqueWorldTris = drawnOpaqueTris;
+      unlitOpaqueWorldTris = drawnUnlitTris;
+    }
+  }
 
   let repeatedPrimitiveDressingInstances = 0;
   for (const count of primitiveCounts.values()) {
@@ -1318,6 +1404,8 @@ export const IN_PAGE_RUN_SCENE_AUDIT_FN = String.raw`(() => {
     repeatedPrimitiveDressingInstances,
     texturedWorldSurfaceCount,
     ...(heroViewportWidthRatio !== undefined ? { heroViewportWidthRatio } : {}),
+    ...(focalGeometry !== undefined ? { focalGeometry } : {}),
+    ...(foregroundBoxScreenCoverage !== undefined ? { foregroundBoxScreenCoverage } : {}),
     ...(heroClipped !== undefined ? { heroClipped } : {}),
     ...(worldLuminanceSpreadP95P10 !== undefined ? { worldLuminanceSpreadP95P10 } : {}),
     ...(heroLuminanceSpreadP95P10 !== undefined ? { heroLuminanceSpreadP95P10 } : {}),

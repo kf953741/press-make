@@ -9,6 +9,7 @@ export interface PressMakeSceneProbeEntry {
   readonly look?: string;
   readonly getHeroObject?: () => THREE.Object3D | null | undefined;
   readonly roleTags?: WeakMap<THREE.Object3D, string>;
+  readonly auditOriginalGeometry?: boolean;
   readonly createAuditRenderTarget?: (width: number, height: number) => THREE.WebGLRenderTarget;
 }
 
@@ -42,6 +43,7 @@ export function registerSceneProbe(entry: PressMakeSceneProbeEntry): PressMakeSc
     ...(entry.sunLight !== undefined ? { sunLight: entry.sunLight } : {}),
     ...(entry.look !== undefined ? { look: entry.look } : {}),
     ...(entry.getHeroObject !== undefined ? { getHeroObject: entry.getHeroObject } : {}),
+    ...(entry.auditOriginalGeometry ? { auditOriginalGeometry: true } : {}),
     roleTags,
     createAuditRenderTarget: (width, height) => new WebGLRenderTarget(width, height),
   };

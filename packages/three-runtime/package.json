@@ -120,6 +120,14 @@
     "./mirror-water": {
       "types": "./dist/mirror-water.d.ts",
       "import": "./dist/mirror-water.js"
+    },
+    "./look-spec-adapter": {
+      "types": "./dist/look-spec-adapter.d.ts",
+      "import": "./dist/look-spec-adapter.js"
+    },
+    "./original-game": {
+      "types": "./dist/original-game.d.ts",
+      "import": "./dist/original-game.js"
     }
   },
   "scripts": {

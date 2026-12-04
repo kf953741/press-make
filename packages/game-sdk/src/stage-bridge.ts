@@ -823,10 +823,7 @@ export function createStageDirectEditBridge(options: StageDirectEditBridgeOption
             const emitIfChanged = (force: boolean) => {
               if (!mounted || disposed) return;
               const proj = api.buildProjection();
-              const key = [
-                proj.sceneId, proj.phase, proj.tick, proj.score, proj.hull,
-                proj.selectedObjectId, proj.objects.length, proj.viewport.cssWidth, proj.viewport.cssHeight,
-              ].join(":");
+              const key = JSON.stringify(proj);
               if (!force && key === lastKey) return;
               lastKey = key;
               port.postMessage(proj);

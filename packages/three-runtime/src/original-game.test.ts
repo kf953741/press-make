@@ -1,0 +1,866 @@
+import * as THREE from "three";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  coerceBoundThreeLookSpec,
+  createOriginalThreeGame,
+  createThreeGameShell,
+  getActiveSceneProbe,
+  markStageSelectable,
+  resolveShellOptionsFromLookSpec,
+  resolveWebGlLookPreset,
+  unregisterSceneProbe,
+  type BoundThreeLookSpec,
+  type PressMakeOriginalGameHook,
+} from "./index.js";
+
+function createMockWebGL2Renderer(opts?: { width?: number; height?: number; dpr?: number; domElement?: EventTarget }) {
+  let width = opts?.width ?? 1280;
+  let height = opts?.height ?? 720;
+  let pixelRatio = opts?.dpr ?? 1;
+  let currentRt: THREE.WebGLRenderTarget | null = null;
+  const renderCalls = vi.fn();
+  const disposeSpy = vi.fn();
+  const gl = {
+    RGBA16F: 0x881a,
+    RGBA: 0x1908,
+    HALF_FLOAT: 0x140b,
+    SAMPLES: 0x80a9,
+    MAX_SAMPLES: 0x8d57,
+    FRAMEBUFFER: 0x8d40,
+    READ_FRAMEBUFFER: 0x8ca8,
+    DRAW_FRAMEBUFFER: 0x8ca9,
+    DRAW_FRAMEBUFFER_BINDING: 0x8ca6,
+    READ_FRAMEBUFFER_BINDING: 0x8caa,
+    FRAMEBUFFER_COMPLETE: 0x8cd5,
+    RENDERBUFFER: 0x8d41,
+    RENDERBUFFER_BINDING: 0x8ca7,
+    TEXTURE_2D: 0x0de1,
+    TEXTURE_BINDING_2D: 0x8069,
+    COLOR_ATTACHMENT0: 0x8ce0,
+    DEPTH_ATTACHMENT: 0x8d00,
+    DEPTH_COMPONENT24: 0x81a6,
+    getExtension: (name: string) => (name === "EXT_color_buffer_float" ? {} : null),
+    getParameter: vi.fn((key: number) => (key === 0x8d57 ? 4 : null)),
+    getInternalformatParameter: vi.fn(() => Int32Array.from([4, 2])),
+    createFramebuffer: () => ({}),
+    createRenderbuffer: () => ({}),
+    createTexture: () => ({}),
+    bindFramebuffer: vi.fn(),
+    bindRenderbuffer: vi.fn(),
+    bindTexture: vi.fn(),
+    texImage2D: vi.fn(),
+    framebufferRenderbuffer: vi.fn(),
+    framebufferTexture2D: vi.fn(),
+    renderbufferStorage: vi.fn(),
+    renderbufferStorageMultisample: vi.fn(),
+    checkFramebufferStatus: vi.fn(() => 0x8cd5),
+    deleteFramebuffer: vi.fn(),
+    deleteRenderbuffer: vi.fn(),
+    deleteTexture: vi.fn(),
+  };
+
+  const mock = {
+    toneMapping: THREE.NoToneMapping,
+    toneMappingExposure: 1,
+    outputColorSpace: THREE.SRGBColorSpace,
+    autoClear: true,
+    shadowMap: { enabled: false, type: THREE.PCFShadowMap },
+    capabilities: { isWebGL2: true, maxSamples: 4, getMaxAnisotropy: () => 8 },
+    getContext: () => gl,
+    getPixelRatio: () => pixelRatio,
+    setPixelRatio: (v: number) => {
+      pixelRatio = v;
+    },
+    setDrawingBufferSize: vi.fn((w: number, h: number, dpr: number) => {
+      width = w;
+      height = h;
+      pixelRatio = dpr;
+    }),
+    getSize: (target: THREE.Vector2) => target.set(width, height),
+    getDrawingBufferSize: (target: THREE.Vector2) =>
+      target.set(Math.floor(width * pixelRatio), Math.floor(height * pixelRatio)),
+    getRenderTarget: () => currentRt,
+    setRenderTarget: vi.fn((rt: THREE.WebGLRenderTarget | null) => {
+      currentRt = rt;
+    }),
+    getClearColor: (target: THREE.Color) => target.set(0x000000),
+    getClearAlpha: () => 1,
+    setClearColor: vi.fn(),
+    clear: vi.fn(),
+    render: renderCalls,
+    dispose: disposeSpy,
+    domElement: opts?.domElement ?? new EventTarget(),
+  };
+
+  return { renderer: mock as unknown as THREE.WebGLRenderer, renderCalls, disposeSpy };
+}
+
+class MiniElement extends EventTarget {
+  readonly tagName: string;
+  readonly ownerDocument: MiniDocument;
+  id = "";
+  type = "";
+  className = "";
+  hidden = false;
+  textContent = "";
+  clientWidth = 0;
+  clientHeight = 0;
+  style: Record<string, string> = {};
+  parentNode: MiniElement | null = null;
+  parentElement: MiniElement | null = null;
+  readonly children: MiniElement[] = [];
+  readonly attributes = new Map<string, string>();
+  readonly blur = vi.fn();
+
+  constructor(tagName: string, ownerDocument: MiniDocument) {
+    super();
+    this.tagName = tagName.toUpperCase();
+    this.ownerDocument = ownerDocument;
+  }
+
+  setAttribute(name: string, value: string): void {
+    this.attributes.set(name, value);
+    if (name === "id") this.id = value;
+  }
+
+  getAttribute(name: string): string | null {
+    if (name === "id") return this.id || null;
+    return this.attributes.get(name) ?? null;
+  }
+
+  removeAttribute(name: string): void {
+    this.attributes.delete(name);
+    if (name === "id") this.id = "";
+  }
+
+  appendChild<T extends MiniElement>(child: T): T {
+    if (child.parentNode) child.parentNode.removeChild(child);
+    child.parentNode = this;
+    child.parentElement = this;
+    this.children.push(child);
+    return child;
+  }
+
+  removeChild<T extends MiniElement>(child: T): T {
+    const idx = this.children.indexOf(child);
+    if (idx >= 0) this.children.splice(idx, 1);
+    child.parentNode = null;
+    child.parentElement = null;
+    return child;
+  }
+
+  click(): void {
+    this.dispatchEvent(Object.assign(new Event("click", { bubbles: true, cancelable: true }), { detail: 0 }));
+  }
+
+  findAll(predicate: (el: MiniElement) => boolean, acc: MiniElement[] = []): MiniElement[] {
+    if (predicate(this)) acc.push(this);
+    for (const child of this.children) child.findAll(predicate, acc);
+    return acc;
+  }
+
+  findById(id: string): MiniElement | null {
+    return this.findAll((el) => el.id === id)[0] ?? null;
+  }
+
+  findByAttr(name: string, value?: string): MiniElement[] {
+    return this.findAll((el) => {
+      const actual = el.getAttribute(name);
+      return value === undefined ? actual !== null : actual === value;
+    });
+  }
+}
+
+class MiniDocument {
+  readonly head: MiniElement;
+  readonly body: MiniElement;
+
+  constructor() {
+    this.head = new MiniElement("head", this);
+    this.body = new MiniElement("body", this);
+  }
+
+  createElement(tag: string): MiniElement {
+    return new MiniElement(tag, this);
+  }
+
+  getElementById(id: string): MiniElement | null {
+    return this.head.findById(id) ?? this.body.findById(id);
+  }
+}
+
+function createMockBrowserEnv(opts?: { search?: string; width?: number; height?: number }) {
+  const doc = new MiniDocument();
+  const container = doc.createElement("div");
+  container.clientWidth = opts?.width ?? 1280;
+  container.clientHeight = opts?.height ?? 720;
+  doc.body.appendChild(container);
+
+  const winTarget = new EventTarget();
+  const win = Object.assign(winTarget, {
+    location: { search: opts?.search ?? "" },
+    innerWidth: opts?.width ?? 1280,
+    innerHeight: opts?.height ?? 720,
+    devicePixelRatio: 1,
+    __PRESSMAKE__: undefined as unknown,
+  });
+
+  const rafQueue = new Map<number, (ts: number) => void>();
+  let nextRafId = 1;
+  let clockMs = 1000;
+  const requestAnimationFrameMock = vi.fn((cb: (ts: number) => void) => {
+    const id = nextRafId++;
+    rafQueue.set(id, cb);
+    return id;
+  });
+  const cancelAnimationFrameMock = vi.fn((id: number) => {
+    rafQueue.delete(id);
+  });
+
+  const advanceRaf = (deltaMs: number) => {
+    clockMs += deltaMs;
+    const batch = [...rafQueue.entries()];
+    rafQueue.clear();
+    for (const [, cb] of batch) {
+      cb(clockMs);
+    }
+  };
+
+  vi.stubGlobal("document", doc);
+  vi.stubGlobal("window", win);
+  vi.stubGlobal("requestAnimationFrame", requestAnimationFrameMock);
+  vi.stubGlobal("cancelAnimationFrame", cancelAnimationFrameMock);
+
+  return {
+    doc,
+    container: container as unknown as HTMLElement,
+    containerEl: container,
+    win,
+    rafQueue,
+    advanceRaf,
+    requestAnimationFrameMock,
+    cancelAnimationFrameMock,
+  };
+}
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+  delete (globalThis as Record<string, unknown>).__PRESSMAKE__;
+  delete (globalThis as Record<string, unknown>).__pmSampleNow;
+  while (getActiveSceneProbe()) {
+    unregisterSceneProbe();
+  }
+});
+
+describe("resolveShellOptionsFromLookSpec & look-spec-adapter", () => {
+  it("maps every LookSpec presetId cleanly, falling back godot-forward-plus to standard-pbr on WebGL2", () => {
+    expect(resolveWebGlLookPreset({ presetId: "stylized-cel" })).toBe("stylized-cel");
+    expect(resolveWebGlLookPreset({ presetId: "pixel-diorama-3d" })).toBe("pixel-diorama-3d");
+    expect(resolveWebGlLookPreset({ presetId: "unbound-neon" })).toBe("unbound-neon");
+    expect(resolveWebGlLookPreset({ presetId: "standard-pbr" })).toBe("standard-pbr");
+    expect(resolveWebGlLookPreset({ presetId: "godot-forward-plus" })).toBe("standard-pbr");
+
+    const godotResolved = resolveShellOptionsFromLookSpec({
+      schemaVersion: 1,
+      presetId: "godot-forward-plus",
+      iblPreset: "alpine-day",
+      lighting: "daylight",
+    });
+    expect(godotResolved.look).toBe("standard-pbr");
+    expect(godotResolved.preset).toBe("alpine-day");
+    expect(godotResolved.enableShadows).toBe(true);
+  });
+
+  it("produces deep nocturnal sky/fog (#0b1222) and cool moonlight + warm fill contrast for nocturnal briefs", () => {
+    const rooftop = resolveShellOptionsFromLookSpec({
+      schemaVersion: 1,
+      presetId: "standard-pbr",
+      iblPreset: "night-city",
+      worldTheme: "urban-neon",
+      lighting: "nocturnal",
+      setting: "land",
+      postProcess: { bloom: true, grade: "aces-clean" },
+      outlines: "none",
+      wetReflections: "planar-coplanar",
+    });
+
+    expect(rooftop.look).toBe("standard-pbr");
+    expect(rooftop.preset).toBe("night-city");
+    expect(rooftop.enableShadows).toBe(true);
+    expect(rooftop.fogColor).toBe("#0b1222");
+    expect(rooftop.fogDensity).toBeGreaterThan(0.001);
+    expect(rooftop.sky).toMatchObject({ preset: "night-city" });
+    expect(rooftop.sunIntensity).toBeGreaterThan(1.0);
+    // Cool moonlight key + warm ground bounce fill contrast
+    expect(rooftop.sunColor).toBe("#b8d4ff");
+    expect(rooftop.hemiGroundColor).toBe("#4a3328");
+  });
+
+  it("produces warm tactile studio daylight for clay/paper/painterly and clean sky:false tabletop stage for diorama", () => {
+    const clay = resolveShellOptionsFromLookSpec({
+      presetId: "standard-pbr",
+      artMedium: "clay",
+      lighting: "daylight",
+    });
+    expect(clay.look).toBe("standard-pbr");
+    expect(clay.preset).toBe("golden-coast");
+    expect(clay.enableShadows).toBe(true);
+    expect(clay.shadowExtent).toBeLessThanOrEqual(20);
+    expect(clay.sky).toMatchObject({ preset: "golden-hour", cloudQuality: "off" });
+
+    const paper = resolveShellOptionsFromLookSpec({
+      presetId: "standard-pbr",
+      artMedium: "paper",
+      lighting: "daylight",
+    });
+    expect(paper.enableShadows).toBe(true);
+    expect(paper.sky).toMatchObject({ preset: "golden-hour", cloudQuality: "off" });
+
+    const diorama = resolveShellOptionsFromLookSpec({
+      presetId: "standard-pbr",
+      artMedium: "diorama",
+      lighting: "daylight",
+    });
+    expect(diorama.sky).toBe(false);
+    expect(diorama.enableShadows).toBe(true);
+
+    const pixelDiorama = resolveShellOptionsFromLookSpec({
+      presetId: "pixel-diorama-3d",
+      outlines: "depth-pixel",
+      lighting: "daylight",
+    });
+    expect(pixelDiorama.look).toBe("pixel-diorama-3d");
+    expect(pixelDiorama.sky).toBe(false);
+    expect(pixelDiorama.pixelDiorama).toMatchObject({ outline: true, dither: true });
+
+    const painterly = resolveShellOptionsFromLookSpec({
+      presetId: "stylized-cel",
+      artMedium: "painterly",
+      lighting: "daylight",
+    });
+    expect(painterly.preset).toBe("golden-coast");
+    expect(painterly.sky).toMatchObject({ preset: "golden-hour" });
+  });
+
+  it("safely coerces untyped JSON LookSpec objects and handles null/undefined", () => {
+    const coerced = coerceBoundThreeLookSpec({
+      schemaVersion: 1,
+      presetId: "stylized-cel",
+      lighting: "nocturnal",
+      artMedium: "unknown-medium",
+      postProcess: { bloom: false, grade: "warm-anime" },
+    });
+    expect(coerced).toEqual({
+      schemaVersion: 1,
+      presetId: "stylized-cel",
+      lighting: "nocturnal",
+      postProcess: { bloom: false, grade: "warm-anime" },
+    });
+
+    const fallback = resolveShellOptionsFromLookSpec(null);
+    expect(fallback.look).toBe("stylized-cel");
+    expect(fallback.enableShadows).toBe(true);
+  });
+});
+
+describe("createThreeGameShell LookSpec binding & focal/occluder tracking", () => {
+  it("merges LookSpec defaults underneath explicit world and top-level overrides, and tracks focal object + occluders", async () => {
+    const { renderer } = createMockWebGL2Renderer({ width: 800, height: 600, dpr: 1 });
+    const lookSpec: BoundThreeLookSpec = {
+      schemaVersion: 1,
+      presetId: "standard-pbr",
+      iblPreset: "night-city",
+      lighting: "nocturnal",
+      postProcess: { bloom: false, grade: "aces-clean" },
+    };
+
+    const shell = createThreeGameShell({
+      renderer,
+      lookSpec,
+      world: { fogDensity: 0.007 },
+      fogColor: "#112233",
+      autoResize: false,
+    });
+    await shell.world.ready;
+
+    expect(shell.world.look).toBe("standard-pbr");
+    expect(shell.world.ibl.preset).toBe("night-city");
+    expect(shell.getTelemetry().shadowsEnabled).toBe(true);
+    expect((shell.scene.fog as THREE.FogExp2).color.getHexString()).toBe("112233");
+    expect((shell.scene.fog as THREE.FogExp2).density).toBeCloseTo(0.007, 6);
+    shell.update({ actionIntensity: 1, boost: 1 });
+    shell.resize(720, 820);
+    expect(shell.world.post.bloomPass).toBeNull();
+    expect(shell.getTelemetry().bloomStrength).toBe(0);
+
+    const hero = new THREE.Mesh(new THREE.BoxGeometry(1, 2, 1), new THREE.MeshStandardMaterial());
+    const wallA = new THREE.Mesh(new THREE.BoxGeometry(4, 3, 0.5), new THREE.MeshStandardMaterial());
+    const wallB = new THREE.Mesh(new THREE.BoxGeometry(4, 3, 0.5), new THREE.MeshStandardMaterial());
+    shell.setFocalObject(hero, { occluders: [wallA, wallB] });
+
+    expect(shell.probe?.getHeroObject?.()).toBe(hero);
+    expect(shell.getOccluders()).toEqual([wallA, wallB]);
+
+    // Clearing hero without explicit occluders resets occluders cleanly
+    shell.setFocalObject(null);
+    expect(shell.probe?.getHeroObject?.()).toBeNull();
+    expect(shell.getOccluders()).toEqual([]);
+
+    shell.dispose();
+  });
+});
+
+describe("createOriginalThreeGame", () => {
+  it("parses ?seed=0 and ?scene= deterministically, re-seeds RNG identically on start and restart, and steps at 60 Hz only while playing", () => {
+    const env = createMockBrowserEnv({ search: "?seed=0&scene=rooftop-night" });
+    const { renderer } = createMockWebGL2Renderer({ width: 1280, height: 720, dpr: 1 });
+    const sampledTicks: number[] = [];
+    (globalThis as Record<string, unknown>).__pmSampleNow = () => {
+      sampledTicks.push(game.tick);
+    };
+
+    const initSpy = vi.fn();
+    const startSpy = vi.fn();
+    let frameCount = 0;
+    let fixedCount = 0;
+    let rngRolls: number[] = [];
+    let playerX = 0;
+
+    const game = createOriginalThreeGame({
+      container: env.container,
+      title: "Rainy Rooftop Post",
+      subtitle: "Leap across wet roofs to the glowing window.",
+      defaultSeed: 42,
+      defaultSceneId: "main",
+      lookSpec: {
+        schemaVersion: 1,
+        presetId: "standard-pbr",
+        iblPreset: "night-city",
+        lighting: "nocturnal",
+      },
+      shellOptions: { renderer, width: 1280, height: 720, autoResize: false },
+      onInit: () => {
+        initSpy();
+      },
+      onReset: (ctx, activeSeed) => {
+        expect(activeSeed).toBe(ctx.seed);
+        playerX = 0;
+        rngRolls = [ctx.rng(), ctx.rng(), ctx.rng()];
+      },
+      onStart: () => {
+        startSpy();
+      },
+      onFixedStep: (ctx, dt) => {
+        fixedCount += 1;
+        playerX += dt * (10 + ctx.rng());
+      },
+      onFrame: () => {
+        frameCount += 1;
+      },
+      getState: () => ({
+        metrics: { playerX: Number(playerX.toFixed(4)) },
+      }),
+    });
+
+    expect(initSpy).toHaveBeenCalledTimes(1);
+    expect(game.seed).toBe(0); // Must preserve seed=0 (never coerce 0 -> 42!)
+    expect(game.sceneId).toBe("rooftop-night");
+    expect(game.phase).toBe("menu");
+    expect(game.tick).toBe(0);
+
+    // Live attract-mode menu: onFrame runs, onFixedStep does NOT run
+    const framesAfterBoot = frameCount;
+    env.advanceRaf(34);
+    expect(frameCount).toBe(framesAfterBoot + 1);
+    expect(fixedCount).toBe(0);
+    expect(game.tick).toBe(0);
+
+    // Click #btn-start -> enters playing
+    const startBtn = env.doc.getElementById("btn-start");
+    expect(startBtn).not.toBeNull();
+    expect(startBtn!.getAttribute("data-pressmake-start")).toBe("true");
+    expect(Number.parseInt(startBtn!.style.minHeight ?? "0", 10)).toBeGreaterThanOrEqual(44);
+    startBtn!.click();
+
+    expect(game.phase).toBe("playing");
+    expect(startSpy).toHaveBeenCalledTimes(1);
+    const coldRolls = [...rngRolls];
+
+    // Step 3 fixed ticks (~51ms -> 3 x 16.666ms)
+    env.advanceRaf(51);
+    expect(game.tick).toBe(3);
+    expect(fixedCount).toBe(3);
+    const coldPosAtTick3 = game.getSnapshot().metrics.playerX;
+    expect(sampledTicks).toContain(3);
+
+    // Advance further, then click #btn-hud-restart -> exact bit-identical replay!
+    env.advanceRaf(51);
+    expect(game.tick).toBe(6);
+
+    const hudRestartBtn = env.doc.getElementById("btn-hud-restart");
+    expect(hudRestartBtn).not.toBeNull();
+    expect(Number.parseInt(hudRestartBtn!.style.minHeight ?? "0", 10)).toBeGreaterThanOrEqual(44);
+    hudRestartBtn!.click();
+
+    expect(game.phase).toBe("playing");
+    expect(game.tick).toBe(0);
+    expect(game.seed).toBe(0);
+    expect(rngRolls).toEqual(coldRolls);
+
+    env.advanceRaf(51);
+    expect(game.tick).toBe(3);
+    expect(game.getSnapshot().metrics.playerX).toBe(coldPosAtTick3);
+
+    // Changing seed via restart(99) updates seed and changes RNG sequence
+    game.restart(99, true);
+    expect(game.seed).toBe(99);
+    expect(rngRolls).not.toEqual(coldRolls);
+
+    game.dispose();
+  });
+
+  it("mounts floating HUD lifecycle states, status pill, outcome #btn-restart, and de-duplicated touchActions", () => {
+    const env = createMockBrowserEnv({ width: 390, height: 844 });
+    const { renderer } = createMockWebGL2Renderer({ width: 390, height: 844, dpr: 1 });
+    const touchLog: Array<[string, boolean]> = [];
+
+    const game = createOriginalThreeGame({
+      container: env.container,
+      title: "Clay Pottery Wheel",
+      subtitle: "Shape the clay and fire your glaze.",
+      controlsHintDesktop: "Drag clay · Press G to glaze",
+      controlsHintMobile: "拖动坯体塑形 · 点击上釉",
+      touchActions: [
+        { id: "sculpt-in", label: "收口", kind: "hold", side: "left" },
+        { id: "glaze", label: "上釉", kind: "button", side: "right", accent: true },
+      ],
+      shellOptions: { renderer, width: 390, height: 844, autoResize: false },
+      onTouchAction: (id, active) => {
+        touchLog.push([id, active]);
+      },
+    });
+
+    const menu = env.containerEl.findByAttr("data-pm-menu", "true")[0]!;
+    const topBar = env.doc.getElementById("btn-hud-restart")!.parentElement!;
+    const statusEl = env.containerEl.findByAttr("data-pm-status", "true")[0]!;
+    const outcomeEl = env.containerEl.findByAttr("data-pm-outcome", "true")[0]!;
+    const touchBar = env.containerEl.findByAttr("data-pm-touchbar", "true")[0]!;
+
+    // Menu phase visibility
+    expect(menu.hidden).toBe(false);
+    expect(topBar.hidden).toBe(true);
+    expect(outcomeEl.hidden).toBe(true);
+    expect(touchBar.hidden).toBe(true);
+
+    // Start playing
+    env.doc.getElementById("btn-start")!.click();
+    expect(menu.hidden).toBe(true);
+    expect(topBar.hidden).toBe(false);
+    expect(touchBar.hidden).toBe(false);
+
+    // Status pill updates and hides when empty
+    expect(statusEl.hidden).toBe(true);
+    game.setStatusText("已塑形 65%");
+    expect(statusEl.hidden).toBe(false);
+    expect(statusEl.textContent).toBe("已塑形 65%");
+
+    // Touch action buttons exist with >=44px dimensions
+    const sculptBtn = env.containerEl.findByAttr("data-pm-action", "sculpt-in")[0]!;
+    const glazeBtn = env.containerEl.findByAttr("data-pm-action", "glaze")[0]!;
+    expect(Number.parseInt(sculptBtn.style.minWidth ?? "0", 10)).toBeGreaterThanOrEqual(44);
+    expect(Number.parseInt(sculptBtn.style.minHeight ?? "0", 10)).toBeGreaterThanOrEqual(44);
+
+    const pointer = (type: string) => Object.assign(new Event(type), { pointerId: 4, button: 0 });
+    sculptBtn.dispatchEvent(pointer("pointerdown"));
+    expect(game.isTouchActionActive("sculpt-in")).toBe(true);
+    env.win.dispatchEvent(pointer("pointerup"));
+    sculptBtn.dispatchEvent(Object.assign(new Event("click"), { detail: 1 }));
+    expect(game.isTouchActionActive("sculpt-in")).toBe(false);
+    expect(touchLog).toEqual([
+      ["sculpt-in", true],
+      ["sculpt-in", false],
+    ]);
+
+    // Native touch pointer is released on a phase transition.
+    touchLog.length = 0;
+    sculptBtn.dispatchEvent(pointer("pointerdown"));
+    expect(game.isTouchActionActive("sculpt-in")).toBe(true);
+    game.setPhase("cleared", { title: "陶器出窑", summary: "青瓷釉色完成" });
+    expect(game.isTouchActionActive("sculpt-in")).toBe(false);
+    expect(touchLog).toEqual([
+      ["sculpt-in", true],
+      ["sculpt-in", false],
+    ]);
+
+    // Outcome card visible, touchbar hidden, #btn-restart restarts cleanly
+    expect(outcomeEl.hidden).toBe(false);
+    expect(touchBar.hidden).toBe(true);
+    expect(topBar.hidden).toBe(false);
+
+    env.doc.getElementById("btn-restart")!.click();
+    expect(game.phase).toBe("playing");
+    expect(outcomeEl.hidden).toBe(true);
+    expect(statusEl.hidden).toBe(true);
+
+    // Standalone synthetic click on button action triggers press + release cleanly
+    touchLog.length = 0;
+    glazeBtn.click();
+    expect(touchLog).toEqual([
+      ["glaze", true],
+      ["glaze", false],
+    ]);
+
+    sculptBtn.dispatchEvent(pointer("pointerdown"));
+    game.dispose();
+    expect(game.isTouchActionActive("sculpt-in")).toBe(false);
+    expect(touchLog.slice(-2)).toEqual([["sculpt-in", true], ["sculpt-in", false]]);
+  });
+
+  it("unlocks Web Audio once on first user gesture and invokes onAudioUnlock", () => {
+    const env = createMockBrowserEnv();
+    const { renderer } = createMockWebGL2Renderer({ width: 800, height: 600, dpr: 1 });
+    const resumeSpy = vi.fn(() => Promise.resolve());
+    const closeSpy = vi.fn(() => Promise.resolve());
+    class MockAudioContext {
+      state = "suspended";
+      resume = resumeSpy;
+      close = closeSpy;
+    }
+    vi.stubGlobal("AudioContext", MockAudioContext);
+
+    const onAudioUnlock = vi.fn();
+    const game = createOriginalThreeGame({
+      container: env.container,
+      title: "Audio Unlock Test",
+      shellOptions: { renderer, width: 800, height: 600, autoResize: false },
+      onAudioUnlock,
+    });
+
+    expect(onAudioUnlock).not.toHaveBeenCalled();
+    env.win.dispatchEvent(new Event("keydown"));
+    expect(onAudioUnlock).toHaveBeenCalledTimes(1);
+    expect(onAudioUnlock.mock.calls[0]?.[0]).toBeInstanceOf(MockAudioContext);
+    expect(resumeSpy).toHaveBeenCalledTimes(1);
+
+    // Subsequent gestures do not fire onAudioUnlock again
+    env.win.dispatchEvent(new Event("pointerdown"));
+    env.win.dispatchEvent(new Event("touchstart"));
+    expect(onAudioUnlock).toHaveBeenCalledTimes(1);
+
+    game.dispose();
+    expect(closeSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("installs window.__PRESSMAKE__, projects 3D bounds strictly into [0,1], preserves assetSlotId for projection & picking, validates tuning, runs self-tests, and cleans up on dispose", async () => {
+    const env = createMockBrowserEnv({ search: "?seed=7&scene=clock-bench" });
+    const { renderer } = createMockWebGL2Renderer({ width: 800, height: 600, dpr: 1 });
+    const previousHook = { legacy: true };
+    env.win.__PRESSMAKE__ = previousHook;
+
+    const tuningChanges: Array<{ values: Record<string, number | boolean>; keys: string[] }> = [];
+    let heroMesh!: THREE.Mesh;
+    let windowMesh!: THREE.Mesh;
+    let behindMesh!: THREE.Mesh;
+    let courierPickable = true;
+
+    const game = createOriginalThreeGame<{ speed: number; assist: boolean }>({
+      container: env.container,
+      title: "Brass Clock Bench",
+      lookSpec: {
+        schemaVersion: 1,
+        presetId: "stylized-cel",
+        iblPreset: "golden-coast",
+        lighting: "daylight",
+      },
+      config: {
+        specs: [
+          { key: "speed", type: "number", min: 0.5, max: 3, step: 0.5 },
+          { key: "assist", type: "boolean" },
+        ],
+        values: { speed: 1, assist: false },
+      },
+      shellOptions: {
+        renderer,
+        width: 800,
+        height: 600,
+        cameraPosition: [0, 0, 10],
+        cameraLookAt: [0, 0, 0],
+        autoResize: false,
+      },
+      onInit: (ctx) => {
+        heroMesh = new THREE.Mesh(new THREE.BoxGeometry(2, 2, 2), new THREE.MeshStandardMaterial());
+        heroMesh.position.set(0, 0, 0);
+        heroMesh.userData.assetSlotId = "hero-courier";
+        markStageSelectable(heroMesh, { objectId: "courier", label: "Courier", kind: "player" });
+        ctx.scene.add(heroMesh);
+        ctx.setFocalObject(heroMesh);
+
+        windowMesh = new THREE.Mesh(new THREE.BoxGeometry(1.5, 1.5, 1.5), new THREE.MeshStandardMaterial());
+        windowMesh.position.set(3, 0, -2);
+        ctx.scene.add(windowMesh);
+
+        behindMesh = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), new THREE.MeshStandardMaterial());
+        behindMesh.position.set(0, 0, 20); // Behind camera at z=10 looking toward -Z
+        ctx.scene.add(behindMesh);
+      },
+      onTuningChange: (values, changedKeys) => {
+        tuningChanges.push({ values, keys: changedKeys });
+      },
+      getState: () => ({
+        metrics: {
+          deliveries: 2,
+          badNaN: Number.NaN,
+          badInf: Number.POSITIVE_INFINITY,
+          rendererBackend: "canvas2d",
+          renderer: "webgpu",
+          lookPreset: "unbound-neon",
+          postProcessActive: false,
+          heroAssetKind: "glb",
+          foregroundBoxCityRatio: 0,
+        },
+        recentEvents: ["delivered_letter"],
+        objects: [
+          {
+            objectId: "courier",
+            kind: "player",
+            label: "Courier",
+            object3d: heroMesh,
+            tuningKeys: ["speed"],
+            pickable: courierPickable,
+          },
+          {
+            objectId: "goal-window",
+            kind: "goal",
+            label: "Lit Window",
+            object3d: windowMesh,
+            assetSlotId: "lit-window-slot",
+          },
+          {
+            objectId: "behind-prop",
+            kind: "prop",
+            label: "Behind Camera",
+            object3d: behindMesh,
+          },
+        ],
+      }),
+      runSelfTests: async () => ({
+        ok: true,
+        results: [{ name: "clock_gears_mesh", passed: true }],
+      }),
+    });
+
+    const hook = env.win.__PRESSMAKE__ as PressMakeOriginalGameHook<{ speed: number; assist: boolean }>;
+    expect(hook).toBeDefined();
+    expect(hook.schemaVersion).toBe(1);
+    expect(hook.isReady()).toBe(true);
+
+    // Snapshot contract matches strict GameSnapshotSchema
+    const snap = hook.getSnapshot();
+    expect(snap.schemaVersion).toBe(1);
+    expect(snap.sceneId).toBe("clock-bench");
+    expect(snap.seed).toBe(7);
+    expect(snap.phase).toBe("menu");
+    expect(snap.tick).toBe(0);
+    expect(snap.recentEvents).toEqual(["delivered_letter"]);
+    expect(snap.metrics.deliveries).toBe(2);
+    expect(snap.metrics.lookPreset).toBe("stylized-cel");
+    expect(snap.metrics.iblLoaded).toBe(true);
+    expect(snap.metrics.rendererBackend).toBe("webgl2");
+    expect(snap.metrics.renderer).toBeUndefined();
+    expect(snap.metrics.heroAssetKind).toBeUndefined();
+    expect(snap.metrics.foregroundBoxCityRatio).toBeUndefined();
+    expect("badNaN" in snap.metrics).toBe(false);
+    expect("badInf" in snap.metrics).toBe(false);
+
+    // Every snapshot object strictly conforms to StableObjectRefSchema (no extra keys, clamped [0,1] bounds)
+    const snapCourier = snap.objects.find((o) => o.objectId === "courier")!;
+    expect(Object.keys(snapCourier).sort()).toEqual(["kind", "label", "objectId", "sceneId", "screenBounds"]);
+    expect(snapCourier.screenBounds).toBeDefined();
+    expect(snapCourier.screenBounds!.x).toBeGreaterThanOrEqual(0);
+    expect(snapCourier.screenBounds!.y).toBeGreaterThanOrEqual(0);
+    expect(snapCourier.screenBounds!.w).toBeGreaterThan(0);
+    expect(snapCourier.screenBounds!.h).toBeGreaterThan(0);
+    expect(snapCourier.screenBounds!.x + snapCourier.screenBounds!.w).toBeLessThanOrEqual(1.0001);
+    expect(snapCourier.screenBounds!.y + snapCourier.screenBounds!.h).toBeLessThanOrEqual(1.0001);
+
+    const snapBehind = snap.objects.find((o) => o.objectId === "behind-prop")!;
+    expect(snapBehind.screenBounds).toBeUndefined();
+
+    // getProjectionObjects preserves explicit assetSlotId from both userData.assetSlotId and descriptor.assetSlotId
+    const projected = hook.getProjectionObjects();
+    expect(projected.find((p) => p.objectId === "courier")?.assetSlotId).toBe("hero-courier");
+    expect(projected.find((p) => p.objectId === "courier")?.tuningKeys).toEqual(["speed"]);
+    expect(projected.find((p) => p.objectId === "goal-window")?.assetSlotId).toBe("lit-window-slot");
+
+    // 3D raycast picking at screen center hits courier with assetSlotId preserved
+    const centerHit = hook.pickAtNormalized(0.5, 0.5);
+    expect(centerHit?.objectId).toBe("courier");
+    expect(centerHit?.assetSlotId).toBe("hero-courier");
+    courierPickable = false;
+    expect(hook.pickAtNormalized(0.5, 0.5)).toBeNull();
+    courierPickable = true;
+    heroMesh.visible = false;
+    expect(hook.pickAtNormalized(0.5, 0.5)).toBeNull();
+    heroMesh.visible = true;
+
+    // Tuning validation clamps to spec grid and invokes onTuningChange
+    const updated = hook.setTuning({ speed: 2.3, assist: true, unknownKey: 99, __proto__: { polluted: true } });
+    expect(updated).toEqual({ speed: 2.5, assist: true });
+    expect(tuningChanges).toEqual([{ values: { speed: 2.5, assist: true }, keys: ["speed", "assist"] }]);
+
+    // Self-tests
+    await expect(hook.runSelfTests()).resolves.toEqual({
+      ok: true,
+      results: [{ name: "clock_gears_mesh", passed: true }],
+    });
+
+    // Hook start / reset
+    hook.start();
+    expect(game.phase).toBe("playing");
+    game.step(5);
+    expect(game.tick).toBe(5);
+    hook.reset();
+    expect(game.phase).toBe("menu");
+    expect(game.tick).toBe(0);
+
+    // Clean idempotent dispose restores prior hook, removes DOM overlay & styles, clears scene probe
+    game.dispose();
+    game.dispose();
+    expect(env.win.__PRESSMAKE__).toBe(previousHook);
+    expect(env.containerEl.findByAttr("data-pm-original-hud")).toHaveLength(0);
+    expect(env.doc.getElementById("pm-original-game-styles")).toBeNull();
+    expect(getActiveSceneProbe()).toBeNull();
+  });
+
+  it("cleans up a failed initializer and never restores a disposed game hook", () => {
+    const env = createMockBrowserEnv();
+    const previous = { legacy: true };
+    env.win.__PRESSMAKE__ = previous;
+    const firstRenderer = createMockWebGL2Renderer();
+    const first = createOriginalThreeGame({ title: "First", shellOptions: { renderer: firstRenderer.renderer } });
+    const firstHook = env.win.__PRESSMAKE__;
+    const failed = createMockWebGL2Renderer();
+    const onAudioUnlock = vi.fn();
+    expect(() => createOriginalThreeGame({
+      title: "Broken",
+      onAudioUnlock,
+      onInit() { throw new Error("broken initialization"); },
+      shellOptions: { container: env.container, renderer: failed.renderer, disposeRenderer: true },
+    })).toThrow("broken initialization");
+    expect(env.win.__PRESSMAKE__).toBe(firstHook);
+    expect(failed.disposeSpy).toHaveBeenCalledTimes(1);
+    expect(env.containerEl.findByAttr("data-pm-original-hud")).toHaveLength(0);
+    env.win.dispatchEvent(new Event("pointerdown"));
+    expect(onAudioUnlock).not.toHaveBeenCalled();
+
+    const second = createOriginalThreeGame({
+      title: "Second", shellOptions: { renderer: createMockWebGL2Renderer().renderer },
+    });
+    const secondHook = env.win.__PRESSMAKE__;
+    first.dispose();
+    expect(env.win.__PRESSMAKE__).toBe(secondHook);
+    second.dispose();
+    expect(env.win.__PRESSMAKE__).toBe(previous);
+    expect(env.rafQueue.size).toBe(0);
+  });
+});

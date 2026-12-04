@@ -1834,6 +1834,17 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
             env = withGameplayCanvasEnvironment(env, probe);
           }
         },
+        replayRepresentativeAction: async probe => {
+          await replayExperience(probe, vp, {
+            send: (method, args) => cdpSendWithTimeout(inputHandle, method, args, 8_000, params.signal),
+            evaluate: script => evalJson(inputHandle, script, params.signal),
+            readSnapshot: async () => {
+              const result = await readSnapshotSafe(inputHandle, params.signal);
+              return result.ok ? result.snapshot : null;
+            },
+            pause: ms => sleep(ms, params.signal),
+          }, []);
+        },
         withGameplayInput: async observe => {
           const target = await evalJson<Parameters<typeof withQualityGameplayInput>[1]>(
             inputHandle, inPageQualityInputTarget(vp.hasTouch), params.signal);

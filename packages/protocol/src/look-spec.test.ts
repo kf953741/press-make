@@ -3,10 +3,12 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import {
+  BoundThreeLookSpecSchema,
   DirectorSpecSchema,
   ExecutionPlanProposalSchema,
   LookPresetIdSchema,
   LookSpecSchema,
+  buildBoundThreeLookSpec,
   PlaytestEvidenceSchema,
   VisualAssessmentSchema,
   ExperienceProbeSchema,
@@ -658,6 +660,101 @@ describe("Pixel Diorama 3D LookSpec routing & Director Production Specification"
     expect(shouldAutoEnhancePrompt("首帧镜头与活世界开场：镜头推近卡丁车")).toBe(false);
     expect(
       shouldAutoEnhancePrompt("详细需求：\n- 第一点\n- 第二点\n- 第三点\n- 第四点"),
+    ).toBe(false);
+  });
+});
+
+describe("BoundThreeLookSpecSchema & buildBoundThreeLookSpec for original 3D prompts", () => {
+  it.each([
+    "雨后晴天彩虹赛道",
+    "雨后彩虹花园",
+    "雨后在屋顶给亮灯的窗口送信，白天阳光灿烂",
+    "3D 月面日出，驾驶月球车送货",
+    "A sunny city after rain, deliver flowers past illuminated windows.",
+    "A lunar New Year arcade lantern puzzle",
+    "在亮灯的窗口边修理黄铜座钟",
+  ])("keeps daylight and daylight IBL for %s", prompt => {
+    const bound = buildBoundThreeLookSpec({ prompt });
+    expect(bound.lighting).toBe("daylight");
+    expect(bound.iblPreset).not.toBe("night-city");
+    expect(resolveLookSpecForPrompt(prompt, "three-3d").iblPreset).toBe(bound.iblPreset);
+  });
+
+  it("honors the creator's lighting direction and the trusted policy", () => {
+    expect(buildBoundThreeLookSpec({ prompt: "雨后彩虹花园", artDirectionHint: "月光夜景" }))
+      .toMatchObject({ lighting: "nocturnal", iblPreset: "night-city" });
+    expect(buildBoundThreeLookSpec({ prompt: "午夜屋顶送信", artDirectionHint: "晴天光照" }).lighting)
+      .toBe("daylight");
+    expect(buildBoundThreeLookSpec({
+      prompt: "midnight street racing",
+      sceneAuditPolicy: { lighting: "daylight", setting: "land" },
+    })).toMatchObject({ lighting: "daylight", iblPreset: "golden-coast" });
+  });
+
+  it("builds accurate BoundThreeLookSpec values for rooftop-post, clay-wheel, glass-clock, and moon-rover from evals/generation/cases.json", async () => {
+    const dir = path.dirname(fileURLToPath(import.meta.url));
+    const casesPath = path.resolve(dir, "../../../evals/generation/cases.json");
+    const cases = JSON.parse(await readFile(casesPath, "utf8")) as Array<{ id: string; prompt: string }>;
+    const promptById = (id: string) => {
+      const found = cases.find((entry) => entry.id === id);
+      expect(found, `Missing case ${id}`).toBeDefined();
+      return found!.prompt;
+    };
+
+    const clayWheel = buildBoundThreeLookSpec({ prompt: promptById("clay-wheel") });
+    expect(BoundThreeLookSpecSchema.parse(clayWheel)).toEqual(clayWheel);
+    expect(clayWheel).toMatchObject({
+      schemaVersion: 1,
+      presetId: "standard-pbr",
+      artMedium: "clay",
+      lighting: "daylight",
+      setting: "land",
+      worldTheme: "daylight-general",
+      outlines: "none",
+      postProcess: { bloom: true, grade: "aces-clean" },
+    });
+
+    const rooftopPost = buildBoundThreeLookSpec({ prompt: promptById("rooftop-post") });
+    expect(BoundThreeLookSpecSchema.parse(rooftopPost)).toEqual(rooftopPost);
+    expect(rooftopPost).toMatchObject({
+      schemaVersion: 1,
+      lighting: "nocturnal",
+      iblPreset: "night-city",
+      setting: "land",
+    });
+
+    const glassClock = buildBoundThreeLookSpec({ prompt: promptById("glass-clock") });
+    expect(BoundThreeLookSpecSchema.parse(glassClock)).toEqual(glassClock);
+    expect(glassClock).toMatchObject({
+      schemaVersion: 1,
+      presetId: "stylized-cel",
+      iblPreset: "golden-coast",
+      lighting: "daylight",
+      setting: "land",
+      worldTheme: "daylight-general",
+    });
+
+    const moonRover = buildBoundThreeLookSpec({ prompt: promptById("moon-rover") });
+    expect(BoundThreeLookSpecSchema.parse(moonRover)).toEqual(moonRover);
+    expect(moonRover).toMatchObject({
+      schemaVersion: 1,
+      lighting: "nocturnal",
+      iblPreset: "night-city",
+      setting: "land",
+    });
+
+    const blankDefault = buildBoundThreeLookSpec({});
+    expect(BoundThreeLookSpecSchema.parse(blankDefault)).toEqual(blankDefault);
+    expect(blankDefault).toMatchObject({
+      schemaVersion: 1,
+      presetId: "stylized-cel",
+      iblPreset: "golden-coast",
+      lighting: "daylight",
+      setting: "land",
+    });
+
+    expect(
+      BoundThreeLookSpecSchema.safeParse({ ...blankDefault, unexpectedKey: true }).success,
     ).toBe(false);
   });
 });

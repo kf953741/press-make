@@ -824,15 +824,9 @@ export function resolveInvokedSkills(
             ...(worldTheme ? { worldTheme } : {}),
             ...(artDirectionHint ? { artDirectionHint } : {}),
             ...(project.sceneAuditPolicy
-              ? { artMedium: project.sceneAuditPolicy.artMedium ?? null }
-              : {}),
-            ...((project.lookPreset === "standard-pbr" || project.lookPreset === "pixel-diorama-3d") && project.sceneAuditPolicy?.lighting
               ? {
-                  iblPreset: project.sceneAuditPolicy.lighting === "nocturnal"
-                    ? "night-city"
-                    : worldTheme === "coastal"
-                      ? "golden-coast"
-                      : "alpine-day",
+                  artMedium: project.sceneAuditPolicy.artMedium ?? null,
+                  lighting: project.sceneAuditPolicy.lighting,
                 }
               : {}),
           })

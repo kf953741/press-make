@@ -1322,6 +1322,20 @@ export async function enhancePromptOp(
   }
 }
 
+function resolveInitialTurnProject(
+  project: ProjectMeta, revision: number, prompt: string, artDirectionHint?: string,
+): ProjectMeta {
+  if (revision !== 0 || project.skeletonId !== "blank" ||
+      (project.engineId !== "three-3d" && project.engineId !== "godot-4") ||
+      project.lookPreset || project.sceneAuditPolicy) return project;
+  return {
+    ...project,
+    ...resolveBlank3dProjectPolicyBinding({
+      project, prompt, ...(artDirectionHint ? { artDirectionHint } : {}),
+    }),
+  };
+}
+
 export async function submitPlanTurnOp(
   host: StudioHostOpsContext,
   rawReq: SubmitPlanTurnRequest,
@@ -1343,11 +1357,12 @@ export async function submitPlanTurnOp(
     const attemptId = `plan-${randomUUID().slice(0, 8)}`;
     const constraints = await readDesignConstraintsFromSourceRev(ctx.store, baseSourceRev);
     const artDirectionHint = formatArtDirectionHint(constraints?.artDirection);
+    const planProject = resolveInitialTurnProject(ctx.project, baseRevision, req.prompt, artDirectionHint);
     const skills = await host.listSkillsForProject(ctx);
     const invoked = resolveInvokedSkills(
       req.prompt,
       skills,
-      ctx.project,
+      planProject,
       artDirectionHint ? { artDirectionHint } : undefined,
     );
 
@@ -1363,7 +1378,7 @@ export async function submitPlanTurnOp(
         ? (ctx.ledger.getSessionSnapshot(ctx.project.projectId, baseRevision) ?? undefined)
         : undefined;
       const session = await host.codingSessionFactory!({
-        project: ctx.project,
+        project: planProject,
         workspaceDir: ctx.canonicalWorkspaceDir,
         toolSurface,
         ...(turnToken ? { turnToken } : {}),
@@ -1406,6 +1421,9 @@ export async function submitPlanTurnOp(
               "- `verificationChecklist`: 5-8 game-specific failure-mode QA checks to inspect on desktop and mobile screenshots during candidate playtest.",
             ].join("\n"),
             ...(constraints ? [formatDesignConstraintsPromptBlock(constraints)] : []),
+            ...(planProject !== ctx.project && planProject.engineId === "three-3d" && planProject.lookPreset
+              ? ["Use the proposed LookSpec below for the plan. The first build applies it to an untouched starter src/look-spec.json."]
+              : []),
             invoked.block,
           ].filter(Boolean).join("\n\n"),
           userPrompt: req.prompt,
@@ -1518,13 +1536,16 @@ export async function bindInitialBlankProjectPolicyForTurnOp(
     opts?.signal?.throwIfAborted();
     const current = ctx.ledger.getProject(ctx.project.projectId);
     const existingPolicy = ctx.ledger.getProjectPolicy(ctx.project.projectId);
+    if (current?.lookPreset !== undefined || current?.sceneAuditPolicy !== undefined) {
+      const { pointers: _pointers, ...boundMeta } = current;
+      ctx.project = boundMeta;
+      return false;
+    }
     if (
       !current ||
       current.skeletonId !== "blank" ||
       current.pointers.previewRev !== null ||
       (opts?.expectedCasVersion !== undefined && current.pointers.casVersion !== opts.expectedCasVersion) ||
-      current.lookPreset !== undefined ||
-      current.sceneAuditPolicy !== undefined ||
       existingPolicy?.profile.lookPreset !== undefined ||
       existingPolicy?.profile.sceneAuditPolicy !== undefined
     ) {
@@ -1620,7 +1641,7 @@ export async function submitAgentTurnOp(
     let invoked = resolveInvokedSkills(
       turnPrompt,
       skills,
-      ctx.project,
+      resolveInitialTurnProject(ctx.project, currentBase.revision, turnPrompt, artDirectionHint),
       artDirectionHint ? { artDirectionHint } : undefined,
     );
     if (initialApproved && initialApproved.invokedSkillsFingerprint !== invoked.fingerprint) {
@@ -1639,21 +1660,19 @@ export async function submitAgentTurnOp(
       sync?.previewRev === null &&
       turnPrompt.trim().length > 0
     ) {
-      const bound = await bindInitialBlankProjectPolicyForTurnOp(
+      await bindInitialBlankProjectPolicyForTurnOp(
         host,
         ctx,
         turnPrompt,
         artDirectionHint,
         { expectedCasVersion: req.expectedCasVersion, signal: abortController.signal },
       );
-      if (bound) {
-        invoked = resolveInvokedSkills(
-          turnPrompt,
-          skills,
-          ctx.project,
-          artDirectionHint ? { artDirectionHint } : undefined,
-        );
-      }
+      invoked = resolveInvokedSkills(
+        turnPrompt,
+        skills,
+        ctx.project,
+        artDirectionHint ? { artDirectionHint } : undefined,
+      );
     }
     let inTurnVerifiedPlaytest: CachedVerifiedCandidatePlaytest | null = null;
     let inTurnPlaytestCacheRoot: string | null = null;
@@ -1750,7 +1769,7 @@ export async function submitAgentTurnOp(
           ctx.project,
           artDirectionHint ? { artDirectionHint } : undefined,
         );
-        if (rechecked.fingerprint !== invoked.fingerprint) throw new PlanStaleError();
+        if (rechecked.fingerprint !== initialApproved.invokedSkillsFingerprint) throw new PlanStaleError();
         invoked = rechecked;
       }
       abortController.signal.throwIfAborted();

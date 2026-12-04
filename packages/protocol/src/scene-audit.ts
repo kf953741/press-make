@@ -6,6 +6,7 @@ export const SCENE_AUDIT_THRESHOLDS = Object.freeze({
   maxUnlitOpaqueWorldTriangleRatio: 0.25,
   maxUnlitOpaqueWorldMeshRatio: 0.35,
   maxRepeatedPrimitiveDressingInstances: 24,
+  maxForegroundBoxRatio: 0.35,
   minHeroViewportWidthRatio: 0.08,
   maxHeroViewportWidthRatio: 0.72,
   blockingMinHeroViewportWidthRatio: 0.04,
@@ -63,6 +64,8 @@ export const SceneAuditViewportReportSchema = z
     repeatedPrimitiveDressingInstances: z.number().int().min(0),
     texturedWorldSurfaceCount: z.number().int().min(0),
     heroViewportWidthRatio: z.number().finite().min(0).max(1).optional(),
+    focalGeometry: z.enum(["detailed", "plain-box", "missing"]).optional(),
+    foregroundBoxScreenCoverage: z.number().finite().min(0).max(1).optional(),
     heroClipped: z.boolean().optional(),
     worldLuminanceSpreadP95P10: z.number().finite().min(0).max(1).optional(),
     heroLuminanceSpreadP95P10: z.number().finite().min(0).max(1).optional(),
@@ -196,6 +199,24 @@ export function evaluateSceneAuditFindings(
       severity: isPixelDiorama ? "warning" : "blocking",
       message: `Repeated low-poly primitive scenery spam detected (${audit.repeatedPrimitiveDressingInstances} instances >= ${SCENE_AUDIT_THRESHOLDS.maxRepeatedPrimitiveDressingInstances})`,
       metric: audit.repeatedPrimitiveDressingInstances,
+    });
+  }
+  if (isCraftPreset && audit.foregroundBoxScreenCoverage !== undefined &&
+      audit.foregroundBoxScreenCoverage > SCENE_AUDIT_THRESHOLDS.maxForegroundBoxRatio) {
+    findings.push({
+      code: "PRIMITIVE_DRESSING_SPAM",
+      severity: "blocking",
+      message: `Plain box geometry covers too much of the gameplay frame (coverage=${audit.foregroundBoxScreenCoverage})`,
+      metric: audit.foregroundBoxScreenCoverage,
+    });
+  }
+  if (isCraftPreset && (audit.focalGeometry === "missing" || audit.focalGeometry === "plain-box")) {
+    findings.push({
+      code: "HERO_OR_FLEET_COHESION",
+      severity: "blocking",
+      message: audit.focalGeometry === "missing"
+        ? "No registered focal object has rendered geometry in the gameplay frame"
+        : "The registered focal object is dominated by plain box geometry",
     });
   }
 
@@ -351,6 +372,8 @@ export function normalizeSceneAuditViewportReport(
     unlitOpaqueWorldTriangleRatio: audit.unlitOpaqueWorldTriangleRatio,
     repeatedPrimitiveDressingInstances: audit.repeatedPrimitiveDressingInstances,
     texturedWorldSurfaceCount: audit.texturedWorldSurfaceCount,
+    ...(audit.focalGeometry !== undefined ? { focalGeometry: audit.focalGeometry } : {}),
+    ...(audit.foregroundBoxScreenCoverage !== undefined ? { foregroundBoxScreenCoverage: audit.foregroundBoxScreenCoverage } : {}),
     ...(audit.heroViewportWidthRatio !== undefined
       ? { heroViewportWidthRatio: audit.heroViewportWidthRatio }
       : {}),

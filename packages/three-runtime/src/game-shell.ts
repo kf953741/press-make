@@ -1,4 +1,8 @@
 import * as THREE from "three";
+import {
+  resolveShellOptionsFromLookSpec,
+  type BoundThreeLookSpecInput,
+} from "./look-spec-adapter.js";
 import { getActiveSceneProbe, type PressMakeSceneProbeEntry } from "./scene-probe.js";
 import {
   createWorldPresentation,
@@ -90,6 +94,8 @@ export interface ThreeGameShellOptions extends Omit<WorldPresentationOptions, "w
   readonly autoResize?: boolean;
   /** Dispose the renderer on `dispose()` (defaults to true when the shell created it). */
   readonly disposeRenderer?: boolean;
+  /** Optional project LookSpec (`src/look-spec.json`) auto-bound underneath explicit overrides. */
+  readonly lookSpec?: BoundThreeLookSpecInput | null;
   /** Nested world options (top-level world options take precedence when both are supplied). */
   readonly world?: Omit<WorldPresentationOptions, "width" | "height" | "dpr">;
   /** Optional initial hero object passed to `world.setHeroObject`. */
@@ -104,6 +110,8 @@ export interface ThreeGameShellHandle extends StagePicker {
   readonly probe: PressMakeSceneProbeEntry | null;
   readonly domElement: HTMLCanvasElement | undefined;
   setHeroObject(hero: THREE.Object3D | null): void;
+  setFocalObject(hero: THREE.Object3D | null, opts?: { readonly occluders?: readonly THREE.Object3D[] }): void;
+  getOccluders(): readonly THREE.Object3D[];
   update(params?: WorldPresentationUpdateParams): void;
   render(dt?: number, params?: WorldPresentationUpdateParams): void;
   resize(width?: number, height?: number, dpr?: number): void;
@@ -317,6 +325,16 @@ function measureDimension(value: number | undefined, containerDim: number | unde
   return fallback;
 }
 
+function stripUndefinedFields<T extends Record<string, unknown>>(obj: T): Partial<T> {
+  const out: Partial<T> = {};
+  for (const [key, value] of Object.entries(obj)) {
+    if (value !== undefined) {
+      (out as Record<string, unknown>)[key] = value;
+    }
+  }
+  return out;
+}
+
 function extractWorldOptions(opts: ThreeGameShellOptions): Omit<WorldPresentationOptions, "width" | "height" | "dpr"> {
   const {
     container: _container,
@@ -337,11 +355,24 @@ function extractWorldOptions(opts: ThreeGameShellOptions): Omit<WorldPresentatio
     ariaLabel: _ariaLabel,
     autoResize: _autoResize,
     disposeRenderer: _disposeRenderer,
+    lookSpec,
     world,
     heroObject: _heroObject,
     ...topLevelWorld
   } = opts;
-  return { ...(world ?? {}), ...topLevelWorld };
+  const resolvedLook = lookSpec ? resolveShellOptionsFromLookSpec(lookSpec) : {};
+  const {
+    width: _rw,
+    height: _rh,
+    dpr: _rd,
+    ...lookWorldDefaults
+  } = resolvedLook;
+  return {
+    ...stripUndefinedFields(lookWorldDefaults),
+    ...(typeof lookSpec?.postProcess?.bloom === "boolean" ? { bloom: lookSpec.postProcess.bloom } : {}),
+    ...stripUndefinedFields((world ?? {}) as Record<string, unknown>),
+    ...stripUndefinedFields(topLevelWorld as Record<string, unknown>),
+  };
 }
 
 /**
@@ -441,6 +472,22 @@ export function createThreeGameShell(options: ThreeGameShellOptions = {}): Three
     height: currentHeight,
     dpr: currentDpr,
   });
+  if (!world.sky && !scene.background && worldOpts.fogColor !== undefined) {
+    scene.background = new THREE.Color(worldOpts.fogColor);
+  }
+  let occluders: readonly THREE.Object3D[] = Object.freeze([]);
+  const setFocalObject = (
+    hero: THREE.Object3D | null,
+    focalOpts?: { readonly occluders?: readonly THREE.Object3D[] },
+  ): void => {
+    world.setHeroObject(hero);
+    if (focalOpts && focalOpts.occluders !== undefined) {
+      occluders = Object.freeze([...focalOpts.occluders]);
+    } else if (hero === null) {
+      occluders = Object.freeze([]);
+    }
+  };
+  const getOccluders = (): readonly THREE.Object3D[] => occluders;
   if (options.heroObject) {
     world.setHeroObject(options.heroObject);
   }
@@ -536,6 +583,7 @@ export function createThreeGameShell(options: ThreeGameShellOptions = {}): Three
   const dispose = (): void => {
     if (disposed) return;
     disposed = true;
+    occluders = Object.freeze([]);
     stop();
     resizeObserver?.disconnect();
     resizeObserver = null;
@@ -564,6 +612,8 @@ export function createThreeGameShell(options: ThreeGameShellOptions = {}): Three
     probe,
     domElement: renderer.domElement,
     setHeroObject: (hero) => world.setHeroObject(hero),
+    setFocalObject,
+    getOccluders,
     update: (params) => world.update(params),
     render,
     resize,

@@ -19,6 +19,7 @@ declare module "./engine.js" {
   }
 }
 import {
+  SCENE_AUDIT_THRESHOLDS,
   SceneAuditSummarySchema,
   SceneAuditViewportReportSchema,
   evaluateSceneAuditFindings,
@@ -87,7 +88,7 @@ export const VISUAL_CRAFT_POLICY = Object.freeze({
   sceneAuditRubricVersion: "visual-craft-v2",
   acceptedRubricVersions: Object.freeze(["visual-craft-v1", "visual-craft-v2"] as const),
   minimumScore: 75,
-  maxForegroundBoxRatio: 0.35,
+  maxForegroundBoxRatio: SCENE_AUDIT_THRESHOLDS.maxForegroundBoxRatio,
 });
 
 export function requiresVisualCraft(profile: Pick<PlaytestProfile, "lookPreset">): boolean {
@@ -114,23 +115,33 @@ export type VisualCraftTelemetry = z.infer<typeof VisualCraftTelemetrySchema>;
 const CRAFT_RENDER_TIERS = new Set(["high-desktop", "balanced-laptop", "mobile-portrait"]);
 const CRAFT_HERO_KINDS = new Set(["glb", "kitbash", "procedural-hero"]);
 
-export function checkVisualCraftTelemetry(expectedPreset: string, telemetry: VisualCraftTelemetry) {
+export function checkVisualCraftTelemetry(
+  expectedPreset: string, telemetry: VisualCraftTelemetry,
+  geometry?: Pick<SceneAuditViewportReport, "focalGeometry" | "foregroundBoxScreenCoverage">,
+) {
   const missing: string[] = [];
   const violations: string[] = [];
-  function check(key: keyof VisualCraftTelemetry, passes: boolean) {
-    const value = telemetry[key];
+  function check(key: keyof VisualCraftTelemetry, passes: boolean, value = telemetry[key]) {
     if (value === undefined || value === "") missing.push(key);
     else if (!passes) violations.push(key + "=" + value);
   }
   check("lookPreset", telemetry.lookPreset === expectedPreset);
   check("postProcessActive", telemetry.postProcessActive === true);
   check("iblLoaded", telemetry.iblLoaded === true);
-  check("heroAssetKind", CRAFT_HERO_KINDS.has(telemetry.heroAssetKind ?? ""));
-  const ratio = telemetry.foregroundBoxCityRatio;
-  check("foregroundBoxCityRatio", ratio !== undefined && ratio >= 0 && ratio <= VISUAL_CRAFT_POLICY.maxForegroundBoxRatio);
+  if (geometry?.focalGeometry === "plain-box") violations.push("heroAssetKind=primitive-box (rendered focal geometry)");
+  else if (geometry?.focalGeometry === "missing") violations.push("Missing rendered focal object");
+  else if (geometry?.focalGeometry !== "detailed" || telemetry.heroAssetKind !== undefined) {
+    check("heroAssetKind", CRAFT_HERO_KINDS.has(telemetry.heroAssetKind ?? ""));
+  }
+  const claimedRatio = telemetry.foregroundBoxCityRatio;
+  const measuredRatio = geometry?.foregroundBoxScreenCoverage;
+  const ratio = measuredRatio === undefined || (claimedRatio !== undefined && claimedRatio < 0)
+    ? claimedRatio
+    : Math.max(claimedRatio ?? 0, measuredRatio);
+  check("foregroundBoxCityRatio", ratio !== undefined && ratio >= 0 && ratio <= VISUAL_CRAFT_POLICY.maxForegroundBoxRatio, ratio);
   check("renderCapabilityTier", CRAFT_RENDER_TIERS.has(telemetry.renderCapabilityTier ?? ""));
   if (telemetry.degraded) violations.push("degraded=true");
-  return { missing, violations };
+  return { missing, violations, foregroundBoxRatio: ratio };
 }
 
 export const VisualAssessmentVerdictSchema = z.enum(["ship", "fix_first", "needs_polish", "rejected"]);
@@ -823,7 +834,8 @@ export function evaluatePromotionGate(
         paths.add(sample.playing.path);
         paths.add(sample.action.path);
         if (craftRequired && profile.lookPreset) {
-          const { missing, violations } = checkVisualCraftTelemetry(profile.lookPreset, sample.telemetry);
+          const geometry = sceneAuditMatchesFrame(sample.sceneAudit, vp.id, sample.action) ? sample.sceneAudit : undefined;
+          const { missing, violations } = checkVisualCraftTelemetry(profile.lookPreset, sample.telemetry, geometry);
           if (missing.length || violations.length) {
             reasons.push(`Visual assessment telemetry failed on ${vp.id}: ${[...missing.map(key => "missing " + key), ...violations].join(", ")}`);
           }

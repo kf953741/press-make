@@ -112,6 +112,45 @@ describe("createStageDirectEditBridge", () => {
     expect(pickStageObjectsAt(tied, 1.2, 0.5)).toEqual([]);
   });
 
+  it("updates moving projection bounds while the menu stays on tick zero", async () => {
+    vi.useFakeTimers();
+    const parent = {};
+    const nonce = "fixture-stage-bridge-nonce";
+    const win = Object.assign(new EventTarget(), {
+      parent, location: { hostname: "localhost", search: "?pm_bridge=1" },
+    });
+    vi.stubGlobal("window", win);
+    vi.stubGlobal("fetch", async () => ({
+      ok: true, json: async () => ({ protocolVersion: 1, parentOrigin: "pressmake://workbench", nonce }),
+    }));
+    let x = 0.25;
+    const bridge = createStageDirectEditBridge({
+      getObjects: () => [{ objectId: "hero", kind: "hero", label: "Hero", screenBounds: { x, y: 0.25, w: 0.2, h: 0.2 } }],
+      getStateSummary: () => ({ sceneId: "main", seed: 0, phase: "menu", tick: 0 }),
+    });
+    try {
+      bridge.mountPreviewBridge();
+      await vi.advanceTimersByTimeAsync(0);
+      const { hostPort, clientMessages } = createPortPair();
+      win.dispatchEvent(Object.assign(new Event("message"), {
+        source: parent,
+        origin: "pressmake://workbench",
+        ports: [hostPort],
+        data: { type: "pm:bridge:connect", protocolVersion: 1, nonce },
+      }));
+      expect(clientMessages.at(-1)).toMatchObject({ type: "pm:bridge:projection",
+        phase: "menu", tick: 0, objects: [{ screenBounds: { x: 0.25 } }] });
+      x = 0.5;
+      await vi.advanceTimersByTimeAsync(80);
+      expect(clientMessages.at(-1)).toMatchObject({ type: "pm:bridge:projection",
+        phase: "menu", tick: 0, objects: [{ screenBounds: { x: 0.5 } }] });
+    } finally {
+      bridge.dispose();
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("exposes explicit tuningKeys, assetSlotId, and editableProps metadata via inspectObject", () => {
     const tuning = { moveSpeed: 240, gravity: 980, gateWidth: 120 };
     const bridge = createStageDirectEditBridge({

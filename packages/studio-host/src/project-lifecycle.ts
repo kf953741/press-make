@@ -24,6 +24,7 @@ import {
   LookPresetIdSchema,
   SceneAuditPolicySchema,
   WorldThemeIdSchema,
+  buildBoundThreeLookSpec,
   findThreeRuntimeArchetype,
   requiresVisualCraft,
   resolveLookSpecForPrompt,
@@ -215,10 +216,13 @@ export function resolveBlank3dProjectPolicyBinding(params: {
   const resolvedSpec = hasCue
     ? resolveLookSpecForPrompt(prompt, project.engineId, artDirectionHint)
     : undefined;
-  const lookPreset: LookPresetId | undefined =
+  const requestedLookPreset: LookPresetId | undefined =
     explicitLookPreset ??
     project.lookPreset ??
     (hasCue ? (resolvedSpec?.presetId ?? routed?.lookPreset) : undefined);
+  const lookPreset = project.engineId === "three-3d" && requestedLookPreset === "godot-forward-plus"
+    ? "standard-pbr"
+    : requestedLookPreset;
 
   if (!lookPreset) {
     return {
@@ -417,31 +421,6 @@ export async function initStudioProject(
 
     await mkdir(scaffoldTmp, { recursive: false });
     await engine.scaffold(scaffoldTmp, resolvedSkeletonId, params.name);
-    if (resolvedSkeletonId === "blank") {
-      if (prompt) {
-        const designPath = path.join(scaffoldTmp, "design-constraints.json");
-        const design = DesignConstraintsSchema.parse(JSON.parse(await readFile(designPath, "utf8")));
-        design.creatorRequest = prompt;
-        design.coreFantasy = prompt;
-        await writeFile(designPath, JSON.stringify(DesignConstraintsSchema.parse(design), null, 2) + "\n");
-      }
-      const configPath = path.join(scaffoldTmp, "src/config.json");
-      const config = GameConfigSchema.parse(JSON.parse(await readFile(configPath, "utf8")));
-      config.playtestMode = "generic-interactive";
-      await writeFile(configPath, JSON.stringify(config, null, 2) + "\n");
-    }
-
-    const prePromoteEntries = (await readdir(workspaceDir)).filter(
-      (e) => e !== ".DS_Store" && e !== META_DIR_NAME,
-    );
-    if (prePromoteEntries.length > 0) {
-      throw new Error(
-        `Directory "${workspaceDir}" is not empty (${prePromoteEntries.length} existing entry/entries); refusing to overwrite`,
-      );
-    }
-
-    await promoteScaffoldExclusively(scaffoldTmp, workspaceDir);
-    await rm(scaffoldTmp, { recursive: true, force: true });
 
     const resolvedArchetypeId = resolvedSkeletonId === "blank"
       ? (routed?.archetypeId ?? (engine.id === "three-3d" ? "custom-3d-runtime" : "custom-2d-runtime"))
@@ -455,6 +434,45 @@ export async function initStudioProject(
       ...(prompt ? { prompt } : {}),
       ...(params.lookPreset ? { explicitLookPreset: params.lookPreset } : {}),
     });
+
+    if (resolvedSkeletonId === "blank") {
+      if (prompt) {
+        const designPath = path.join(scaffoldTmp, "design-constraints.json");
+        const design = DesignConstraintsSchema.parse(JSON.parse(await readFile(designPath, "utf8")));
+        design.creatorRequest = prompt;
+        design.coreFantasy = prompt;
+        await writeFile(designPath, JSON.stringify(DesignConstraintsSchema.parse(design), null, 2) + "\n");
+      }
+      const configPath = path.join(scaffoldTmp, "src/config.json");
+      const config = GameConfigSchema.parse(JSON.parse(await readFile(configPath, "utf8")));
+      config.playtestMode = "generic-interactive";
+      await writeFile(configPath, JSON.stringify(config, null, 2) + "\n");
+      if (engine.id === "three-3d") {
+        const boundLookSpec = buildBoundThreeLookSpec({
+          ...(prompt ? { prompt } : {}),
+          ...(binding.lookPreset ? { lookPreset: binding.lookPreset } : {}),
+          ...(binding.worldTheme ? { worldTheme: binding.worldTheme } : {}),
+          ...(binding.sceneAuditPolicy ? { sceneAuditPolicy: binding.sceneAuditPolicy } : {}),
+        });
+        await writeFile(
+          path.join(scaffoldTmp, "src/look-spec.json"),
+          `${JSON.stringify(boundLookSpec, null, 2)}\n`,
+          "utf8",
+        );
+      }
+    }
+
+    const prePromoteEntries = (await readdir(workspaceDir)).filter(
+      (e) => e !== ".DS_Store" && e !== META_DIR_NAME,
+    );
+    if (prePromoteEntries.length > 0) {
+      throw new Error(
+        `Directory "${workspaceDir}" is not empty (${prePromoteEntries.length} existing entry/entries); refusing to overwrite`,
+      );
+    }
+
+    await promoteScaffoldExclusively(scaffoldTmp, workspaceDir);
+    await rm(scaffoldTmp, { recursive: true, force: true });
     const project: ProjectMeta = {
       projectId: `pm-${randomUUID().slice(0, 8)}`,
       name: params.name,

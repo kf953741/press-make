@@ -1,0 +1,15 @@
+{
+  "schemaVersion": 1,
+  "presetId": "stylized-cel",
+  "iblPreset": "golden-coast",
+  "worldTheme": "daylight-general",
+  "lighting": "daylight",
+  "setting": "land",
+  "postProcess": {
+    "bloom": true,
+    "grade": "warm-anime"
+  },
+  "outlines": "hero-and-landmarks",
+  "wetReflections": "ibl-only",
+  "directorBrief": "Route B (Stylized Cel): Pair createCinemaPostPipeline('stylized-cel') + createStudioIblEnvironment + createStylizedCelMaterial (3-step ramp + luminous colored shadows, never muddy black) + attachSmoothOutline on hero & landmarks + createMergedCelSmoke. Match scenery and materials to the creator's exact theme — do NOT default to Mediterranean coastal villas or gritty dark asphalt unless requested."
+}

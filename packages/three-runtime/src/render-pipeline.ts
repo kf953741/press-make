@@ -113,6 +113,7 @@ export interface CinemaPostPipelineOptions {
   readonly manageOutputSize?: boolean;
   readonly exposure?: number;
   readonly reducedMotion?: boolean;
+  readonly bloom?: boolean;
   readonly bloomStrength?: number;
   readonly bloomRadius?: number;
   readonly bloomThreshold?: number;
@@ -612,7 +613,7 @@ export function createCinemaPostPipeline(
     const motionGate = reducedMotion ? 0 : 1;
 
     let targetBloom = 0;
-    if (active && cfg.bloomEnabled) {
+    if (active && bloomPass && cfg.bloomEnabled) {
       if (preset === "unbound-neon") {
         targetBloom = (baseBloomStrength + boostAmount * 0.10 + driftAmount * 0.04) * cfg.bloomStrengthScale;
       } else if (preset === "stylized-cel") {
@@ -822,15 +823,17 @@ export function createCinemaPostPipeline(
       renderPass = new RenderPass(scene, camera);
       composer.addPass(renderPass);
 
-      const bloomW = Math.max(1, Math.floor(scaledW * effDpr * cfg.bloomScale));
-      const bloomH = Math.max(1, Math.floor(scaledH * effDpr * cfg.bloomScale));
-      bloomPass = new UnrealBloomPass(
-        new THREE.Vector2(bloomW * 2, bloomH * 2),
-        baseBloomStrength * cfg.bloomStrengthScale,
-        baseBloomRadius,
-        baseBloomThreshold,
-      );
-      composer.addPass(bloomPass);
+      if (opts?.bloom !== false) {
+        const bloomW = Math.max(1, Math.floor(scaledW * effDpr * cfg.bloomScale));
+        const bloomH = Math.max(1, Math.floor(scaledH * effDpr * cfg.bloomScale));
+        bloomPass = new UnrealBloomPass(
+          new THREE.Vector2(bloomW * 2, bloomH * 2),
+          baseBloomStrength * cfg.bloomStrengthScale,
+          baseBloomRadius,
+          baseBloomThreshold,
+        );
+        composer.addPass(bloomPass);
+      }
 
       if (preset === "stylized-cel") {
         gradePass = createStylizedCelGradePass();
