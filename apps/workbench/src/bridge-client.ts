@@ -1,6 +1,7 @@
 import { StagePatchAckSchema } from "@pressmake/protocol";
 import {
   isOnTuningStepGrid,
+  type ArtRecipeFamilyId,
   type EditCommandApplyPolicy,
   type EditPatchValue,
   type StagePatchAck,
@@ -748,6 +749,23 @@ export class PreviewBridgeClient {
     } catch {
       // ignore
     }
+  }
+
+  /**
+   * Pushes a live ArtRecipe visual family switch across the Stage Bridge as a standard
+   * `world-art-recipe` object patch so the running stage reflects the new family immediately
+   * and returns an authoritative `StagePatchAck` when supported.
+   */
+  async applyArtRecipe(
+    recipeId: ArtRecipeFamilyId,
+    palettePatch: Record<string, EditPatchValue>,
+    opts?: { documentRevision?: number; operationId?: string; applyPolicy?: EditCommandApplyPolicy },
+  ) {
+    return this.patchObject(
+      "world-art-recipe",
+      { artRecipeId: recipeId, ...palettePatch },
+      opts,
+    );
   }
 
   async teardown(): Promise<void> {

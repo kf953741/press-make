@@ -37,6 +37,19 @@ const api = {
     ipcRenderer.invoke(IPC_CHANNELS.createCreatorCheckpoint, req),
   resolveDeclaredNaturalLanguageEdit: (req: unknown) =>
     ipcRenderer.invoke(IPC_CHANNELS.resolveDeclaredNaturalLanguageEdit, req),
+  planFastFirstPlayable: (req: unknown) =>
+    ipcRenderer.invoke(IPC_CHANNELS.planFastFirstPlayable, req),
+  listArtRecipes: () => ipcRenderer.invoke(IPC_CHANNELS.listArtRecipes),
+  applyArtRecipe: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.applyArtRecipe, req),
+  runFeelABReplay: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.runFeelABReplay, req),
+  getQualificationReport: (req: unknown) =>
+    ipcRenderer.invoke(IPC_CHANNELS.getQualificationReport, req),
+  listExportTargetsGrouped: (req?: unknown) =>
+    ipcRenderer.invoke(IPC_CHANNELS.listExportTargetsGrouped, req),
+  createStatefulShareBundle: (req: unknown) =>
+    ipcRenderer.invoke(IPC_CHANNELS.createStatefulShareBundle, req),
+  importShareFeedback: (req: unknown) =>
+    ipcRenderer.invoke(IPC_CHANNELS.importShareFeedback, req),
   submitRollback: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.submitRollback, req),
   importAndAdoptLocalAsset: (req: unknown) =>
     ipcRenderer.invoke(IPC_CHANNELS.importAndAdoptLocalAsset, req),

@@ -856,6 +856,43 @@ export function attachStudioHost(
         return host.resolveDeclaredNaturalLanguageEdit(
           req.params as Parameters<StudioHost["resolveDeclaredNaturalLanguageEdit"]>[0],
         );
+      case "planFastFirstPlayable":
+        return host.planFastFirstPlayable(
+          req.params as Parameters<StudioHost["planFastFirstPlayable"]>[0],
+        );
+      case "listArtRecipes":
+        return host.listArtRecipes();
+      case "applyArtRecipe":
+        return host.applyArtRecipe(
+          req.params as Parameters<StudioHost["applyArtRecipe"]>[0],
+        );
+      case "runFeelABReplay":
+        return host.runFeelABReplay(
+          req.params as Parameters<StudioHost["runFeelABReplay"]>[0],
+        );
+      case "getQualificationReport":
+        return host.getQualificationReport(
+          req.params as Parameters<StudioHost["getQualificationReport"]>[0],
+        );
+      case "listExportTargetsGrouped":
+        return host.listExportTargetsGrouped(
+          req.params as Parameters<StudioHost["listExportTargetsGrouped"]>[0],
+        );
+      case "createStatefulShareBundle": {
+        const raw = (req.params ?? {}) as Record<string, unknown>;
+        const configuredDeployProviders = Array.isArray(raw.configuredDeployProviders)
+          ? raw.configuredDeployProviders.filter((id): id is string => typeof id === "string")
+          : undefined;
+        const { configuredDeployProviders: _omit, ...rest } = raw;
+        return host.createStatefulShareBundle(
+          rest as Parameters<StudioHost["createStatefulShareBundle"]>[0],
+          configuredDeployProviders ? { configuredDeployProviders } : undefined,
+        );
+      }
+      case "importShareFeedback":
+        return host.importShareFeedback(
+          req.params as Parameters<StudioHost["importShareFeedback"]>[0],
+        );
       case "auditEnvironment":
         return runEnvAndSqliteAudit();
       default:

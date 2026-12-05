@@ -2,6 +2,7 @@ import { z } from "zod";
 import type { FullShipVerificationResult, TurnExecutionResult } from "@pressmake/core";
 import {
   ArtDirectionSchema,
+  ArtRecipeFamilyIdSchema,
   DEPLOY_CREDENTIAL_PROVIDER_IDS,
   EditCommandApplyPolicySchema,
   EditCommandSchema,
@@ -17,17 +18,27 @@ import {
   MAX_PIXEL_ART_TARGET_DIMENSION,
   MAX_SKILL_FILE_BYTES,
   PlayableAdModeSchema,
+  PlaytestShareFeedbackSchema,
   Prop3DPresetIdSchema,
   SKILL_SLUG_PATTERN,
   SafeNonNegativeIntSchema,
+  ShareDistributionChannelSchema,
   StableObjectRefSchema,
+  TargetDeviceProfileIdSchema,
   TtsGenerationRequestSchema,
   TtsPreviewCandidateIdSchema,
   TurnEffortModeSchema,
   TurnVerificationTrackSchema,
   UserPromptImageAttachmentSchema,
   isValidSha256Hex,
+  type ArtRecipe,
+  type ArtRecipeFamilyId,
+  type CreatorSessionSnapshot,
+  type DevicePerformanceBudgetEvaluation,
+  type DispatchEditCommandResponse,
   type EngineId,
+  type FixedVersionSharePayload,
+  type ProjectedRuntimeArtRecipeBinding,
   type CancelEnhancePromptRequest,
   type EnhancePromptRequest,
   type EnhancePromptResult,
@@ -67,10 +78,16 @@ import type {
   ShareVerificationStatus,
 } from "./host/share-publisher.js";
 import type {
+  CoreWebExportTarget,
   ExportComplianceCheck,
   ExportTargetFormat,
   ExportTargetId,
+  ExportTargetProfile,
 } from "./export-targets/index.js";
+import type {
+  FeedbackEditableTargetHint,
+  StoredPlaytestShareFeedback,
+} from "./share/stateful-share-feedback.js";
 
 const TuningValueSchema = z.union([z.number().finite(), z.boolean()]);
 const ProjectSessionFields = {
@@ -1031,3 +1048,148 @@ export const ResolveDeclaredNaturalLanguageEditRequestSchema = z
 export type ResolveDeclaredNaturalLanguageEditRequest = z.input<
   typeof ResolveDeclaredNaturalLanguageEditRequestSchema
 >;
+
+// Phase 2/3 Workbench Thin UX RPC contracts
+export const PlanFastFirstPlayableRequestSchema = z
+  .object({
+    prompt: z.string().trim().min(1).max(4000),
+    engineId: z.enum(["phaser-2d", "three-3d", "godot-4"]).optional(),
+    artDirectionHint: z.string().trim().max(400).optional(),
+    preferredArtRecipeFamily: ArtRecipeFamilyIdSchema.optional(),
+    projectName: z.string().trim().max(80).optional(),
+  })
+  .strict();
+export type PlanFastFirstPlayableRequest = z.input<typeof PlanFastFirstPlayableRequestSchema>;
+
+export interface ListArtRecipesResult {
+  readonly defaultFamilyId: ArtRecipeFamilyId;
+  readonly recipes: readonly ArtRecipe[];
+}
+
+export const ApplyArtRecipeRequestSchema = z
+  .object({
+    ...ProjectSessionFields,
+    recipeId: ArtRecipeFamilyIdSchema,
+    operationId: z.string().trim().min(1).max(128).optional(),
+  })
+  .strict();
+export type ApplyArtRecipeRequest = z.input<typeof ApplyArtRecipeRequestSchema>;
+
+export interface ApplyArtRecipeResult extends DispatchEditCommandResponse {
+  readonly recipe: ArtRecipe;
+  readonly runtimeBinding: ProjectedRuntimeArtRecipeBinding;
+  readonly entityId: "world-art-recipe";
+}
+
+export const FeelVariantParamsSchema = z
+  .record(z.string().trim().min(1).max(80), z.union([z.number().finite(), z.boolean()]))
+  .refine((v) => Object.keys(v).length > 0, "Variant parameter map must be non-empty");
+
+export const RunFeelABReplayRequestSchema = z
+  .object({
+    ...ProjectSessionFields,
+    bookmarkId: z.string().trim().min(1).max(128),
+    variantA: FeelVariantParamsSchema,
+    variantB: FeelVariantParamsSchema,
+    seed: z.number().int().optional(),
+    capabilityPack: z
+      .enum(["action-driving", "tactile-object-studio", "rule-puzzle-mechanics"])
+      .optional(),
+  })
+  .strict();
+export type RunFeelABReplayRequest = z.input<typeof RunFeelABReplayRequestSchema>;
+
+export interface FeelMetricComparison {
+  readonly key: string;
+  readonly labelZh: string;
+  readonly unit: string;
+  readonly valueA: number;
+  readonly valueB: number;
+  readonly delta: number;
+  readonly betterDirection: "lower" | "higher" | "neutral";
+}
+
+export interface FeelABReplayResult {
+  readonly projectId: string;
+  readonly bookmarkId: string;
+  readonly bookmarkLabel: string;
+  readonly capabilityPack: "action-driving" | "tactile-object-studio" | "rule-puzzle-mechanics";
+  readonly seed: number;
+  readonly totalTicks: number;
+  readonly wallClockMs: number;
+  readonly deterministic: true;
+  readonly variantA: Record<string, number | boolean>;
+  readonly variantB: Record<string, number | boolean>;
+  readonly metrics: readonly FeelMetricComparison[];
+  readonly summaryZh: string;
+}
+
+export const GetQualificationReportRequestSchema = z
+  .object({
+    ...ProjectSessionFields,
+    revision: z.number().int().positive().optional(),
+  })
+  .strict();
+export type GetQualificationReportRequest = z.input<typeof GetQualificationReportRequestSchema>;
+
+export const ListExportTargetsGroupedRequestSchema = z
+  .object({
+    engineId: z.enum(["phaser-2d", "three-3d", "godot-4"]).optional(),
+  })
+  .strict()
+  .optional();
+export type ListExportTargetsGroupedRequest = z.input<typeof ListExportTargetsGroupedRequestSchema>;
+
+export interface ExportTargetsGroupedResult {
+  readonly coreWeb: readonly CoreWebExportTarget[];
+  readonly advancedExtensions: {
+    readonly playableAds: readonly ExportTargetProfile[];
+    readonly platformScaffolds: readonly ExportTargetProfile[];
+    readonly desktopScaffolds: readonly ExportTargetProfile[];
+    readonly all: readonly ExportTargetProfile[];
+  };
+  readonly defaultExpandedGroups: readonly ["core_web"];
+  readonly defaultCollapsedGroups: readonly ["advanced_extensions"];
+}
+
+export const CreateStatefulShareBundleRequestSchema = z
+  .object({
+    ...ProjectSessionFields,
+    channel: ShareDistributionChannelSchema,
+    revision: z.number().int().positive().optional(),
+    targetDeviceProfile: TargetDeviceProfileIdSchema.optional(),
+  })
+  .strict();
+export type CreateStatefulShareBundleRequest = z.input<
+  typeof CreateStatefulShareBundleRequestSchema
+>;
+
+export interface CreateStatefulShareBundleResult {
+  readonly sharePayload: FixedVersionSharePayload;
+  readonly existingFeedbacks: readonly StoredPlaytestShareFeedback[];
+}
+
+export const ImportShareFeedbackRequestSchema = z
+  .object({
+    ...ProjectSessionFields,
+    feedback: z.union([
+      PlaytestShareFeedbackSchema,
+      z.string().trim().min(2).max(128 * 1024),
+    ]),
+  })
+  .strict();
+export type ImportShareFeedbackRequest = z.input<typeof ImportShareFeedbackRequestSchema>;
+
+export interface ImportShareFeedbackResult {
+  readonly stored: StoredPlaytestShareFeedback;
+  readonly shareBindingStatus: "matched_registered_share" | "unregistered_share_external";
+  readonly focusedSceneId: string;
+  readonly focusedEntityId: string | null;
+  readonly bookmarkId: string;
+  readonly bookmarkTick: number;
+  readonly bookmarkLabel: string;
+  readonly candidateEditableTargets: readonly FeedbackEditableTargetHint[];
+  readonly telemetryEvaluation?: DevicePerformanceBudgetEvaluation;
+  readonly sessionSnapshot: CreatorSessionSnapshot;
+  readonly allFeedbacks: readonly StoredPlaytestShareFeedback[];
+}
