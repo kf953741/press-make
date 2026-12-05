@@ -9,9 +9,13 @@ import {
   InMemorySecretStore,
   StudioHost,
   makeInitialEmptySessionSnapshot,
+  type SequencedStudioEvent,
 } from "./index.js";
 
-async function makeFakePlaytest(calls: Array<{ fastSmoke: boolean | undefined; digest: string }>): Promise<PlaytestExecutor> {
+async function makeFakePlaytest(
+  calls: Array<{ fastSmoke: boolean | undefined; digest: string }>,
+  opts?: { fastSmokeWidth: number | undefined },
+): Promise<PlaytestExecutor> {
   return {
     suiteVersion: "1.0.0",
     async run(params): Promise<PlaytestEvidence> {
@@ -24,7 +28,8 @@ async function makeFakePlaytest(calls: Array<{ fastSmoke: boolean | undefined; d
       if (params.fastSmoke) {
         const absoluteFrame = path.join(framesDir, `01-${vp0.id}-smoke.png`);
         const framePath = path.relative(params.evidenceBaseDir!, absoluteFrame).split(path.sep).join("/");
-        const png = encodePngRgba({ width: vp0.width, height: vp0.height, rgba: Buffer.alloc(vp0.width * vp0.height * 4, 255) });
+        const width = opts?.fastSmokeWidth ?? vp0.width;
+        const png = encodePngRgba({ width, height: vp0.height, rgba: Buffer.alloc(width * vp0.height * 4, 255) });
         await writeFile(absoluteFrame, png);
         return {
           evidenceId: `ev-smoke-${calls.length}`,
@@ -120,6 +125,54 @@ async function makeFakePlaytest(calls: Array<{ fastSmoke: boolean | undefined; d
 }
 
 describe("Wave B StudioHost wiring — Dual-Track, Share Summary, Godot Plugin Registry & Onboarding", () => {
+  it("keeps v1 when a promotable fast smoke returns a clipped PNG and commits v2 after a correctly sized capture", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "pm-tune-frame-"));
+    const capture: { fastSmokeWidth: number | undefined } = { fastSmokeWidth: 1024 };
+    const host = new StudioHost({
+      playtest: await makeFakePlaytest([], capture),
+      secretStore: new InMemorySecretStore(),
+    });
+    try {
+      const created = await host.createProject({
+        targetDir: path.join(root, "cove"),
+        name: "Window Size Regression",
+        engineId: "phaser-2d",
+        skeletonId: "sunlit-cove",
+        autoBootstrapV1: false,
+      });
+      const ids = { projectId: created.project.projectId, projectSessionId: created.projectSessionId };
+      expect((await host.ensureV1Bootstrapped(ids))?.committed).toBe(true);
+      const baseline = await host.getProjectState();
+      const submit = () => host.submitTuningSave({
+        ...ids, expectedRevision: 1, expectedCasVersion: baseline.pointers.casVersion,
+        tuningPatch: { turnRate: 4.1, cruiseSpeed: 260, boostMultiplier: 1.75 },
+      });
+      const events: SequencedStudioEvent["event"][] = [];
+      const unsubscribe = host.subscribe(({ event }) => events.push(event));
+      try {
+        const failed = await submit();
+        expect(events.filter((event) => event.type === "playtest_finished" || event.type === "turn_failed"))
+          .toMatchObject([
+            { type: "playtest_finished", promotable: true },
+            { type: "turn_failed", code: "PROMOTION_GATE_FAILED" },
+          ]);
+        expect(failed).toMatchObject({ committed: false, keptRevision: 1, errorCode: "PROMOTION_GATE_FAILED" });
+        expect(failed.errorMessage).toContain("PNG dimensions 1024x720 do not match 1280x720");
+        const afterFailure = await host.getProjectState();
+        expect(afterFailure.pointers).toMatchObject({ previewRev: 1, casVersion: baseline.pointers.casVersion });
+        expect(afterFailure.revisions.map((revision) => revision.revision)).toEqual([1]);
+
+        capture.fastSmokeWidth = undefined;
+        expect(await submit()).toMatchObject({ committed: true, revision: { revision: 2 }, verificationTrack: "fast_tweak" });
+      } finally {
+        unsubscribe();
+      }
+    } finally {
+      await host.closeProject();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   it("forwards verificationTrack, upgrades fast-track revisions via runFullShipVerification, and builds share readiness summaries", async () => {
     const root = await mkdtemp(path.join(os.tmpdir(), "pressmake-waveb-host-"));
     const playtestCalls: Array<{ fastSmoke: boolean | undefined; digest: string }> = [];

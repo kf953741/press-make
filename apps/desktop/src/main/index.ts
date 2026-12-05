@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { deflateSync } from "node:zlib";
 import { BrowserWindow, app, dialog, protocol, session, type Session } from "electron";
-import { resolveHealthyTempDir } from "@pressmake/agent";
+import { redactMediaProviderText, resolveHealthyTempDir } from "@pressmake/agent";
 import { inferArtifactContentType, type BuiltArtifact, type PlaytestProfile } from "@pressmake/protocol";
 import { normalizeAndHashManifest, sha256Hex } from "@pressmake/protocol/node";
 import {
@@ -710,6 +710,10 @@ async function runPackagedSmokeVerification(params: {
   const traceStep = (msg: string) => {
     console.log(`[smoke +${Date.now() - smokeStartMs}ms] ${msg}`);
   };
+  const smokeSecrets = Object.entries(process.env)
+    .filter(([name]) => /key|token|secret|password|credential/i.test(name))
+    .flatMap(([, value]) => value ? [value] : []);
+  const redactSmokeError = (message: string) => redactMediaProviderText(message, smokeSecrets);
 
   const checks: Record<string, { ok: boolean; detail: string }> = {};
   const record = (name: string, ok: boolean, detail: string) => {
@@ -720,8 +724,11 @@ async function runPackagedSmokeVerification(params: {
     }
   };
 
-  const unsubSmokeEvents = params.worker.onEvent((ev) => {
-    traceStep(`[worker-event] ${ev.event.type}`);
+  const unsubSmokeEvents = params.worker.onEvent(({ event }) => {
+    const detail = event.type === "turn_failed"
+      ? ` ${JSON.stringify({ code: redactSmokeError(event.code), message: redactSmokeError(event.message) })}`
+      : "";
+    traceStep(`[worker-event] ${event.type}${detail}`);
   });
 
   try {
@@ -1322,6 +1329,11 @@ async function runPackagedSmokeVerification(params: {
         tuningPatch: { turnRate: 4.1, cruiseSpeed: 260, boostMultiplier: 1.75 }
       })`,
     )) as TurnExecutionResult;
+    if (!tuneRes.committed || tuneRes.revision?.revision !== 2) {
+      throw new Error(redactSmokeError(
+        `submitTuningSave failed to commit v2 (${tuneRes.errorCode ?? "unknown"}): ${tuneRes.errorMessage ?? "no error returned"}`,
+      ));
+    }
     const stateAfterV2 = (await params.win.webContents.executeJavaScript(
       `window.pressmakeDesktop.getProjectState()`,
     )) as StudioProjectSnapshot;
@@ -1655,10 +1667,15 @@ async function runPackagedSmokeVerification(params: {
       );
       const itchProbe = itchChild
         ? ((await itchChild.executeJavaScript(`(async () => {
-            document.getElementById("btn-start")?.click();
+            let clickedStart = false;
             let snap = window.__PRESSMAKE__?.getSnapshot?.();
             const deadline = Date.now() + 8000;
             while (Date.now() < deadline && (!snap || snap.phase !== "playing" || (snap.tick ?? 0) < 3)) {
+              const start = document.getElementById("btn-start");
+              if (!clickedStart && snap?.phase === "menu" && start && !start.disabled) {
+                clickedStart = true;
+                start.click();
+              }
               await new Promise((r) => setTimeout(r, 80));
               snap = window.__PRESSMAKE__?.getSnapshot?.();
             }
@@ -1887,6 +1904,7 @@ async function runPackagedSmokeVerification(params: {
     // IPC responses, SQLite attempts.error_message, credentials.enc.json, ai-settings.json, worker env, & ZIP!
     const canarySecret = `sk-pressmake-canary-${Date.now().toString(36)}-DO-NOT-LEAK`;
     const crossPresetCanary = `sk-ant-cross-preset-${Date.now().toString(36)}-NEVER-FORWARD`;
+    smokeSecrets.push(canarySecret, crossPresetCanary);
     let echo401SawCrossPresetKey = false;
     let echo401HitCount = 0;
     const echo401Server = createServer((req, res) => {
@@ -1982,6 +2000,8 @@ async function runPackagedSmokeVerification(params: {
       path.join(app.getPath("userData"), "ai-settings.json"),
       "utf8",
     ).catch(() => "");
+    // Close the only ledger connection so SQLite checkpoints the audited attempts out of WAL.
+    await params.win.webContents.executeJavaScript(`window.pressmakeDesktop.closeProject()`);
     const sqliteRawBytes = await readFile(
       path.join(createdSnap.workspaceDir, ".pressmake", "ledger.sqlite"),
     );
@@ -2017,6 +2037,7 @@ async function runPackagedSmokeVerification(params: {
       canaryRes.hasCustomConfigured &&
         canaryRes.presetCount >= 5 &&
         echo401HitCount >= 2 &&
+        encFileRaw.length > 0 &&
         !canaryLeaked &&
         !listedAfterDelete.includes("custom-openai") &&
         !listedAfterDelete.includes("anthropic"),
@@ -2353,7 +2374,7 @@ async function runPackagedSmokeVerification(params: {
       ok: false,
       platform: process.platform,
       arch: process.arch,
-      error: err instanceof Error ? err.stack || err.message : String(err),
+      error: redactSmokeError(err instanceof Error ? err.stack || err.message : String(err)),
       checks,
     };
     if (outPath) {

@@ -296,6 +296,7 @@ async function createElectronOffscreenPage(params: {
     width: viewport.width,
     height: viewport.height,
     useContentSize: true,
+    enableLargerThanScreen: true,
     paintWhenInitiallyHidden: true,
     backgroundColor: "#0c131d",
     webPreferences: {
@@ -411,6 +412,8 @@ async function createElectronOffscreenPage(params: {
   };
 
   try {
+    // Restore the offscreen viewport after Electron centers and clamps the native window.
+    win.setContentSize(viewport.width, viewport.height);
     // The sandboxed render frame must exist before attaching the debugger.
     await goto("about:blank", 8_000, params.signal);
     cdp.attach("1.3");

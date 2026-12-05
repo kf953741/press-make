@@ -704,8 +704,11 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
         if (!pngBytes) {
           pageErrors.push(`[${vp.id}] Failed to capture fast smoke evidence screenshot`);
         } else {
-          await writeFile(frameSmoke, pngBytes, { signal });
           const decoded = decodeStandardPngRgba(pngBytes);
+          if (decoded.width !== vp.width || decoded.height !== vp.height) {
+            throw new Error(`PNG dimensions ${decoded.width}x${decoded.height} do not match ${vp.width}x${vp.height}`);
+          }
+          await writeFile(frameSmoke, pngBytes, { signal });
           frameSha256Hex = sha256Hex(pngBytes);
           capturedSmoke = true;
           canvasCheck = assessNonBlankCanvasFrame(decoded, canvasRect, vp);
@@ -842,6 +845,7 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
       width: vp.width,
       height: vp.height,
       useContentSize: true,
+      enableLargerThanScreen: true,
       paintWhenInitiallyHidden: true,
       backgroundColor: "#0c131d",
       webPreferences: {
@@ -974,6 +978,9 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
     params.activeHandles.add(handle);
 
     try {
+      // Electron centers the native window during construction, clipping it to the
+      // display work area on Windows. Restore the OSR surface before loading a page.
+      win.setContentSize(vp.width, vp.height);
       tracePt(params.startMs, params.tag, "openIsolatedPage: load about:blank");
       // Commit an initial blank document first (with bounded timeout) so the sandboxed
       // RenderFrameHost exists before attaching CDP and enabling domains!

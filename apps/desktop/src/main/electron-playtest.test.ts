@@ -6,8 +6,12 @@ import { encodePngRgba } from "@pressmake/core";
 import { evaluatePromotionGate, type BuiltArtifact, type PlaytestProfile } from "@pressmake/protocol";
 import { normalizeAndHashManifest, sha256Hex } from "@pressmake/protocol/node";
 
-const mockPngBytes = vi.hoisted(() => ({ bytes: Buffer.alloc(0) }));
-const browserWindowInstances = vi.hoisted(() => ({ count: 0, viewports: [] as Array<{ w: number; h: number }> }));
+const mockPngBytes = vi.hoisted(() => ({ bytes: Buffer.alloc(0), clamped: undefined as Buffer | undefined }));
+const browserWindowInstances = vi.hoisted(() => ({
+  count: 0,
+  viewports: [] as Array<{ w: number; h: number }>,
+  restoredViewports: [] as Array<{ w: number; h: number }>,
+}));
 const mockBehavior = vi.hoisted(() => ({
   phase: "playing" as "menu" | "playing",
   startVisible: false,
@@ -62,25 +66,19 @@ vi.mock("electron", async () => {
 
   class MockWebContents extends EventEmitter {
     debugger = new MockDebugger();
+    useClampedSurface = true;
     setFrameRate() {}
     setAudioMuted() {}
     setWebRTCIPHandlingPolicy() {}
     setWindowOpenHandler() {}
-    async loadURL() {
-      queueMicrotask(() => {
-        this.emit("paint", {}, {}, {
-          isEmpty: () => false,
-          getSize: () => ({ width: 64, height: 64 }),
-          toPNG: () => mockPngBytes.bytes,
-        });
-      });
-    }
+    async loadURL() { this.invalidate(); }
     invalidate() {
       queueMicrotask(() => {
+        const png = this.useClampedSurface ? mockPngBytes.clamped ?? mockPngBytes.bytes : mockPngBytes.bytes;
         this.emit("paint", {}, {}, {
           isEmpty: () => false,
-          getSize: () => ({ width: 64, height: 64 }),
-          toPNG: () => mockPngBytes.bytes,
+          getSize: () => ({ width: png.readUInt32BE(16), height: png.readUInt32BE(20) }),
+          toPNG: () => png,
         });
       });
     }
@@ -92,9 +90,15 @@ vi.mock("electron", async () => {
   class MockBrowserWindow {
     webContents = new MockWebContents();
     private destroyed = false;
-    constructor(opts: { width: number; height: number }) {
+    constructor(private readonly opts: { width: number; height: number; enableLargerThanScreen?: boolean }) {
       browserWindowInstances.count += 1;
       browserWindowInstances.viewports.push({ w: opts.width, h: opts.height });
+    }
+    setContentSize(w: number, h: number) {
+      browserWindowInstances.restoredViewports.push({ w, h });
+      if (this.opts.enableLargerThanScreen && w === this.opts.width && h === this.opts.height) {
+        this.webContents.useClampedSurface = false;
+      }
     }
     loadURL() { return this.webContents.loadURL(); }
     isDestroyed() { return this.destroyed; }
@@ -162,10 +166,12 @@ describe("ElectronPlaytestRunner fastSmoke mode", () => {
     expect(richRes.distinctColorBins).toBeGreaterThanOrEqual(2);
   });
 
-  it("runs only profile.viewports[0] and emits gate-passing fastSmoke PlaytestEvidence", async () => {
-    mockPngBytes.bytes = makeRichPng(64, 64);
+  it("restores a clamped Windows surface and emits exact-size, digest-bound evidence for the first viewport", async () => {
+    mockPngBytes.bytes = makeRichPng(1280, 720);
+    mockPngBytes.clamped = makeRichPng(1024, 720);
     browserWindowInstances.count = 0;
     browserWindowInstances.viewports = [];
+    browserWindowInstances.restoredViewports = [];
     const root = await mkdtemp(path.join(os.tmpdir(), "pressmake-electron-smoke-"));
     const outDir = path.join(root, "artifact");
     const evidenceDir = path.join(root, "evidence");
@@ -210,7 +216,7 @@ describe("ElectronPlaytestRunner fastSmoke mode", () => {
         defaultSeed: 42,
         defaultSceneId: "main",
         viewports: [
-          { id: "desktop", width: 64, height: 64, hasTouch: false, deviceScaleFactor: 1 },
+          { id: "desktop", width: 1280, height: 720, hasTouch: false, deviceScaleFactor: 1 },
           { id: "mobile", width: 390, height: 844, hasTouch: true, deviceScaleFactor: 1 },
         ],
         mandatoryAssertions: ["boot_no_errors", "start_enters_playing"],
@@ -218,18 +224,20 @@ describe("ElectronPlaytestRunner fastSmoke mode", () => {
       };
 
       const runner = new ElectronPlaytestRunner();
-      const evidence = await runner.run({
+      const run = (evidenceOutputDir: string) => runner.run({
         artifact,
         profile,
         seed: 42,
         startSceneId: "main",
-        evidenceOutputDir: evidenceDir,
+        evidenceOutputDir,
         evidenceBaseDir: root,
         fastSmoke: true,
       });
+      const evidence = await run(evidenceDir);
 
       expect(browserWindowInstances.count).toBe(1);
-      expect(browserWindowInstances.viewports).toEqual([{ w: 64, h: 64 }]);
+      expect(browserWindowInstances.viewports).toEqual([{ w: 1280, h: 720 }]);
+      expect(browserWindowInstances.restoredViewports).toEqual([{ w: 1280, h: 720 }]);
       expect(evidence.verificationLevel).toBe("boot_smoke_only");
       expect(evidence.smokePromotionAuthorized).toBe(true);
       expect(evidence.verificationTrack).toBe("fast_tweak");
@@ -237,6 +245,9 @@ describe("ElectronPlaytestRunner fastSmoke mode", () => {
       expect(evidence.promotable).toBe(true);
       expect(evidence.assertions.map((a) => a.id)).toEqual(["boot_no_errors", "fast_smoke_render"]);
       expect(evidence.contactSheetPaths).toEqual(["evidence/frames/01-desktop-smoke.png"]);
+      const frame = await readFile(path.join(root, evidence.contactSheetPaths[0]!));
+      expect(frame.equals(mockPngBytes.bytes)).toBe(true);
+      expect(evidence.assertions.find((a) => a.id === "fast_smoke_render")?.screenshotSha256Hex).toBe(sha256Hex(frame));
       const gate = evaluatePromotionGate(evidence, profile, {
         artifactDigestHex,
         testSuiteVersion: runner.suiteVersion,
@@ -247,13 +258,21 @@ describe("ElectronPlaytestRunner fastSmoke mode", () => {
       expect(gate.promotable).toBe(true);
       const saved = JSON.parse(await readFile(path.join(evidenceDir, "evidence.json"), "utf8")) as { needsFullShipCheck?: boolean };
       expect(saved.needsFullShipCheck).toBe(true);
+
+      // A wrongly sized compositor frame must fail before the ledger can see it.
+      mockPngBytes.bytes = mockPngBytes.clamped;
+      const clipped = await run(path.join(root, "evidence-clipped"));
+      expect(clipped.promotable).toBe(false);
+      expect(clipped.contactSheetPaths).toEqual([]);
+      expect(clipped.pageErrors.join("\n")).toContain("PNG dimensions 1024x720 do not match 1280x720");
     } finally {
+      mockPngBytes.clamped = undefined;
       await rm(root, { recursive: true, force: true });
     }
   });
 
   it("selects mobile viewport for 9:16 portrait templates and rejects inert Start buttons stuck on menu", async () => {
-    mockPngBytes.bytes = makeRichPng(64, 64);
+    mockPngBytes.bytes = makeRichPng(390, 844);
     browserWindowInstances.count = 0;
     browserWindowInstances.viewports = [];
     mockBehavior.phase = "playing";
