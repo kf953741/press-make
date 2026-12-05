@@ -7,7 +7,7 @@
 </p>
 
 <p align="center">
-  <strong>Local-first desktop AI game studio</strong> for building, playtesting, and shipping <strong>Phaser 2D</strong>, <strong>Three.js 3D</strong>, and <strong>Godot 4</strong> games in one window — using your choice of AI tools.
+  <strong>Local-first desktop AI game studio</strong> for building, playtesting, and shipping <strong>Phaser 2D</strong>, <strong>Three.js 3D</strong>, and optional <strong>Godot 4</strong> games in one window — using your choice of AI tools.
 </p>
 
 <p align="center">
@@ -26,7 +26,7 @@
 
 - **Edit on the stage.** Pause any frame to circle what needs changing, pick objects from the live scene tree, or tune movement with live feel sliders.
 - **Keep the last playable build.** AI edits build and run automated desktop and simulated phone checks in a separate copy first, so failed updates never overwrite your game.
-- **Keep projects local and bring your own AI.** Projects stay on your computer, work across Phaser 2D, Three.js 3D, and Godot 4, and connect to Codex CLI, Claude Code, API keys, or local models.
+- **Keep projects local and bring your own AI.** Projects stay on your computer, work across Phaser 2D, Three.js 3D, and optional Godot 4, and connect to Codex CLI, Claude Code, Antigravity (ACP) CLI, API keys, or local models.
 
 ## How it works
 
@@ -48,10 +48,10 @@ Press Make builds an AI edit in a separate copy and runs automated playtests in 
 
 ## What's inside the studio
 
-- **Plan Mode and phone testing.** Use Plan Mode to review larger edits before they start, or scan a QR code to playtest on a phone on the same network.
-- **Three engines.** Work in Phaser 2D, Three.js 3D, or Godot 4. Sync Godot projects with your local Godot editor (standard Godot 4.3+). Remix one of nine starter projects or start from a blank project.
-- **Built-in asset workshop.** Cut out images, repair pixel art, and preview sprite animations. Generate `.glb` models with Tripo or Meshy, convert files with local Blender, and inspect models on a WebGL turntable. Make sound effects with the offline synth, use ElevenLabs for audio, or use Gemini TTS for voice. Keep a style bible for each game and reuse assets across projects.
-- **Your own AI, your own machine.** Projects and version history live on your machine. Use your Codex CLI or Claude Code login, bring a key for OpenAI, Anthropic, Gemini, DeepSeek, or OpenRouter, or connect a compatible local server like Ollama or LM Studio. A remote provider receives the prompts, project context, or media sent with its request. External agents can work through the built-in local MCP server with 16 tools.
+- **Creator Mode, Developer Mode, and phone testing.** Start in a quiet Creator Mode focused on playing, live feel tuning, assets, and sharing, or switch to Developer Mode (`⌘⇧D` / `Ctrl+Shift+D`) for code explorer, revision diffs, Plan Mode, and advanced export targets. Scan a QR code to playtest on a phone on the same network.
+- **Engines and templates.** Phaser 2D and Three.js 3D work out of the box; Godot 4 is an optional engine plugin (off by default in **Settings → Plugins**, auto-enabled for existing Godot projects, and synced with local standard Godot 4.3+ / 4.7+). Remix one of **14 curated starter projects** (5 Phaser 2D, 6 Three.js 3D, and 3 Godot 4) or start from **3 blank templates**.
+- **Built-in asset workshop.** Cut out images, repair pixel art, and preview sprite animations. Generate `.glb` models in the background with Voxa3D, Tripo, or Meshy, convert files with local Blender, and inspect models on a WebGL turntable. Make sound effects with the offline synth, use ElevenLabs for audio, or use Gemini TTS for voice. Keep a style bible for each game and reuse assets across projects.
+- **Your own AI, your own machine.** Projects and version history live on your machine. Use your Codex CLI, Claude Code, or Antigravity (ACP) CLI login, bring a key for OpenAI, Anthropic, Gemini, DeepSeek, or OpenRouter, or connect a compatible local server like Ollama or LM Studio. A remote provider receives the prompts, project context, or media sent with its request. External agents can work through the built-in local MCP server with 16 tools.
 - **Publish and export.** Publish a web build to Cloudflare Pages, GitHub Pages, or S3/R2 and check the live deployment. Export an itch.io web ZIP, a desktop launcher that opens the web build in a local browser, a native Godot 4 desktop build with matching export templates, or clean project source. Record gameplay and export 30 fps trailers in the studio.
 
   Phaser and Three.js also export single-file offline HTML, WeChat and Douyin integration scaffolds, and nine playable-ad formats (MRAID 3.0, AppLovin, Unity Ads, Google Ads, Meta, TikTok/Pangle, Mintegral, Moloco, and Liftoff). Integration scaffolds are also available for Telegram and Discord. The optional multiplayer and saves SDK is off by default.

@@ -7,7 +7,7 @@
 </p>
 
 <p align="center">
-  <strong>本地优先的桌面 AI 游戏工作室</strong>——在同一个窗口里，用你自己的 AI 创作、自动试玩并发布 <strong>Phaser 2D</strong>、<strong>Three.js 3D</strong> 与 <strong>Godot 4</strong> 游戏。
+  <strong>本地优先的桌面 AI 游戏工作室</strong>——在同一个窗口里，用你自己的 AI 创作、自动试玩并发布 <strong>Phaser 2D</strong>、<strong>Three.js 3D</strong> 与可选的 <strong>Godot 4</strong> 游戏。
 </p>
 
 <p align="center">
@@ -26,7 +26,7 @@
 
 - **在舞台上圈选修改。** 暂停任意画面圈出想改的地方、点场景树选对象，或边玩边拖滑条调整手感。
 - **检查失败时保留上一版。** AI 改动先在独立副本构建并跑桌面与模拟手机自动试玩，没通过不会覆盖当前舞台。
-- **项目留在本机，AI 自己选。** 文件保存在自己电脑上，支持 Phaser 2D、Three.js 3D 与 Godot 4，可接 Codex CLI、Claude Code、自有密钥或本地模型。
+- **项目留在本机，AI 自己选。** 文件保存在自己电脑上，内置 Phaser 2D 与 Three.js 3D（按需启用 Godot 4 插件），可接 Codex CLI、Claude Code、Antigravity（ACP）CLI、自有密钥或本地模型。
 
 ## 如何工作
 
@@ -48,10 +48,10 @@ Press Make 先在独立副本里构建 AI 的改动，再用浏览器自动试�
 
 ## 工作室里有什么
 
-- **规划模式与手机试玩。** 大改动可以先在规划模式里审阅方案，也可以用同一局域网里的手机扫码试玩。
-- **三款引擎。** 支持 Phaser 2D、Three.js 3D 和 Godot 4。Godot 项目可与本机的标准版 Godot 4.3+ 编辑器同步。可以挑九个起步项目之一接着做，也可以从空白项目开始。
-- **内置素材工坊。** 抠图、修像素图、预览精灵动画。用 Tripo 或 Meshy 生成 `.glb` 模型，用本机 Blender 转换文件，或在 WebGL 转台上查看模型。用离线合成器做音效，用 ElevenLabs 生成音频，或用 Gemini TTS 配音。每个项目都能保存美术风格指南，素材也可以跨项目复用。
-- **用自己的 AI，项目存在本机。** 项目文件和版本历史保存在你的电脑上。可以沿用 Codex CLI 或 Claude Code 的登录，也可以接入 OpenAI、Anthropic、Gemini、DeepSeek、OpenRouter 的密钥，或连接 Ollama、LM Studio 等兼容的本地服务。使用远程服务时，随请求发送的提示词、项目上下文或素材会交给该服务处理。外部 Agent 可以通过内置的本地 MCP 服务使用 16 项工具。
+- **创作者 / 开发者双模式与手机试玩。** 默认进入简洁的创作者模式，专注试玩、手感滑条、素材与分享；按 `⌘⇧D` / `Ctrl+Shift+D` 可随时切换开发者模式，打开代码浏览、版本差异、规划模式与专业投放渠道。支持同一局域网里的手机扫码试玩。
+- **引擎与起步模板。** Phaser 2D 与 Three.js 3D 开箱即用；Godot 4 已调整为默认关闭的可选引擎插件（可在 **设置 → 插件** 按需开启，打开已有 Godot 项目时自动呈现，支持与本机标准版 Godot 4.3+ / 4.7+ 双向同步）。内置 **14 个精选起步模板**（Phaser 2D 5 个、Three.js 3D 6 个、Godot 4 3 个）与 **3 个空白模板**。
+- **内置素材工坊。** 抠图、修像素图、预览精灵动画。用 Voxa3D、Tripo 或 Meshy 后台异步生成 `.glb` 模型，用本机 Blender 转换文件，或在 WebGL 转台上查看模型。用离线合成器做音效，用 ElevenLabs 生成音频，或用 Gemini TTS 配音。每个项目都能保存美术风格指南，素材也可以跨项目复用。
+- **用自己的 AI，项目存在本机。** 项目文件和版本历史保存在你的电脑上。可以沿用 Codex CLI、Claude Code 或 Antigravity（ACP）CLI 的登录，也可以接入 OpenAI、Anthropic、Gemini、DeepSeek、OpenRouter 的密钥，或连接 Ollama、LM Studio 等兼容的本地服务。使用远程服务时，随请求发送的提示词、项目上下文或素材会交给该服务处理。外部 Agent 可以通过内置的本地 MCP 服务使用 16 项工具。
 - **发布与导出。** 可以将网页构建发布到 Cloudflare Pages、GitHub Pages 或 S3/R2，并检查上线结果。可以导出 itch.io 网页 ZIP、在本地浏览器运行网页构建的桌面启动器、使用匹配导出模板的 Godot 4 原生桌面构建，或干净的项目源码。也可以录制游戏画面，在工作室里导出 30 fps 预告片。
 
   Phaser 和 Three.js 还支持导出离线单文件 HTML、微信和抖音接入脚手架，以及九种试玩广告格式（MRAID 3.0、AppLovin、Unity Ads、Google Ads、Meta、TikTok/Pangle、Mintegral、Moloco、Liftoff）。也提供 Telegram 和 Discord 接入脚手架。联机与存档 SDK 默认关闭，可按项目启用。

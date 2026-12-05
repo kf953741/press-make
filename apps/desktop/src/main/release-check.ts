@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { lstat, mkdir, readdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 
-export const DEFAULT_GITHUB_REPO_SLUG = "whitetowerai/pressmake";
+export const DEFAULT_GITHUB_REPO_SLUG = "kf953741/press-make";
 export const DEFAULT_UPDATE_CACHE_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours
 export const DEFAULT_UPDATE_TIMEOUT_MS = 8_000;
 export const MAX_STAGED_ART_KIT_BYTES = 12 * 1024 * 1024;
