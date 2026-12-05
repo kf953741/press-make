@@ -18,6 +18,7 @@ import {
 import { sha256Hex } from "@pressmake/protocol/node";
 import {
   createRuntimeSession,
+  type RuntimeDeclaredParameterSpec,
   type RuntimeGameDocument,
   type RuntimeInputActionFrameEvent,
   type RuntimeInputActionTrace,
@@ -386,52 +387,83 @@ function clampFinite(value: number, min: number, max: number): number {
 function mapVariantToPackParams(
   pack: FeelCapabilityPack,
   variant: Record<string, number | boolean>,
-  declaredKeys: ReadonlySet<string>,
+  declaredSpecs: ReadonlyMap<string, RuntimeDeclaredParameterSpec>,
+  projectSpecs?: ReadonlyMap<string, { min: number; max: number; defaultValue: number }>,
 ): Record<string, number | boolean> {
   const out: Record<string, number | boolean> = {};
+  const normalizeIntoTarget = (
+    sourceKey: string,
+    raw: number,
+    targetSpec: RuntimeDeclaredParameterSpec,
+  ): number => {
+    const lo = targetSpec.min ?? -1e6;
+    const hi = targetSpec.max ?? 1e6;
+    const proj = projectSpecs?.get(sourceKey);
+    if (proj && proj.max > proj.min && Number.isFinite(lo) && Number.isFinite(hi)) {
+      const ratio = clampFinite((raw - proj.min) / (proj.max - proj.min), 0, 1);
+      return clampFinite(lo + ratio * (hi - lo), lo, hi);
+    }
+    if (raw >= lo && raw <= hi) return clampFinite(raw, lo, hi);
+    // Smooth fallback projection when raw value uses a wider scale than a [0.5..2.0] multiplier
+    const def = typeof targetSpec.defaultValue === "number" ? targetSpec.defaultValue : (lo + hi) / 2;
+    const scaled = raw > hi ? def + ((raw - hi) / (raw + hi)) * (hi - def) : lo + (Math.max(0, raw) / Math.max(1, lo)) * (def - lo);
+    return clampFinite(scaled, lo, hi);
+  };
+
+  const setMapped = (sourceKey: string, targetKey: string, raw: number | boolean, exact = false) => {
+    const spec = declaredSpecs.get(targetKey);
+    if (!spec || spec.applyPolicy === "next_restart") return;
+    if (spec.type === "number" && typeof raw === "number" && Number.isFinite(raw)) {
+      const lo = spec.min ?? -1e6;
+      const hi = spec.max ?? 1e6;
+      const mapped = exact ? clampFinite(raw, lo, hi) : normalizeIntoTarget(sourceKey, raw, spec);
+      out[targetKey] = spec.step && spec.step >= 1 ? Math.round(mapped) : mapped;
+    } else if (spec.type === "boolean" && typeof raw === "boolean") {
+      out[targetKey] = raw;
+    }
+  };
+
   for (const [key, value] of Object.entries(variant)) {
-    if (declaredKeys.has(key)) {
-      out[key] = value;
+    if (declaredSpecs.has(key)) {
+      setMapped(key, key, value, true);
       continue;
     }
     if (typeof value !== "number") continue;
     const lower = key.toLowerCase();
     if (pack === "action-driving") {
       if (/turn|steer|yaw|sensitivity/.test(lower)) {
-        out.steerResponsiveness = clampFinite(value * 0.55, 0.5, 4.0);
+        setMapped(key, "gripSteerRate", value);
+        setMapped(key, "driftTurnRate", value);
       } else if (/boost|turbo|dash|sprint/.test(lower)) {
-        out.miniBoostThrust = clampFinite(value * 11, 4, 40);
-      } else if (/speed|velocity|accel|thrust/.test(lower)) {
-        out.topSpeed = clampFinite(value > 6 ? value : value * 12, 10, 80);
-      } else if (/brake|decel|stop/.test(lower)) {
-        out.brakeDecel = clampFinite(value > 4 ? value : value * 10, 6, 60);
-      } else if (/grip|drag|friction|drift|slip/.test(lower)) {
-        out.driftGrip = clampFinite(value > 1 ? value / 5 : value, 0.15, 1.5);
+        setMapped(key, "miniBoostThrust", value);
+      } else if (/speed|velocity/.test(lower)) {
+        setMapped(key, "topSpeed", value);
+      } else if (/accel|thrust/.test(lower)) {
+        setMapped(key, "accelRate", value);
+      } else if (/grip|drag|friction|drift|slip|brake/.test(lower)) {
+        setMapped(key, "driftGrip", value);
       } else if (/damp|camera|smooth|follow/.test(lower)) {
-        out.cameraDamping = clampFinite(value > 2 ? value : value * 6, 1.5, 20);
+        setMapped(key, "cameraDamping", value);
       } else {
-        // Generic numeric feel parameter: modulate steer & topSpeed deterministically
-        out.steerResponsiveness = clampFinite(1.1 + (value % 2.4), 0.5, 4.0);
+        setMapped(key, "gripSteerRate", value);
       }
     } else if (pack === "tactile-object-studio") {
       if (/damp|smooth|inertia|drag/.test(lower)) {
-        out.orbitDamping = clampFinite(value > 1 ? value : value * 8, 1, 20);
+        setMapped(key, "orbitDamping", value);
       } else if (/sens|speed|turn|orbit/.test(lower)) {
-        out.orbitSensitivity = clampFinite(value > 2 ? value / 2 : value, 0.2, 3.0);
+        setMapped(key, "dragSensitivity", value);
       } else if (/rough|glaze|gloss/.test(lower)) {
-        out.surfaceRoughness = clampFinite(value > 1 ? value / 10 : value, 0.05, 0.98);
+        setMapped(key, "surfaceRoughness", value);
       } else if (/dist|zoom|cam/.test(lower)) {
-        out.orbitDistance = clampFinite(value, 1.8, 12);
+        setMapped(key, "orbitDistance", value);
       } else {
-        out.orbitDamping = clampFinite(2 + Math.abs(value), 1, 20);
+        setMapped(key, "orbitDamping", value);
       }
     } else {
       if (/budget|move|step|limit/.test(lower)) {
-        out.moveBudget = Math.round(clampFinite(value, 3, 40));
-      } else if (/cool|delay|chain|tick/.test(lower)) {
-        out.cascadeCooldownTicks = Math.round(clampFinite(value, 0, 12));
+        setMapped(key, "moveBudget", value);
       } else {
-        out.cascadeCooldownTicks = Math.round(clampFinite(Math.abs(value), 0, 12));
+        setMapped(key, "cascadeCooldownTicks", value);
       }
     }
   }
@@ -450,13 +482,14 @@ function runCapabilityReplayPair(params: {
   readonly seed: number;
   readonly variantA: Record<string, number | boolean>;
   readonly variantB: Record<string, number | boolean>;
+  readonly projectSpecs?: ReadonlyMap<string, { min: number; max: number; defaultValue: number }>;
 }): {
   readonly totalTicks: number;
   readonly replayA: RuntimeReplayResult;
   readonly replayB: RuntimeReplayResult;
   readonly metrics: FeelMetricComparison[];
 } {
-  const { projectId, pack, bookmarkId, seed, variantA, variantB } = params;
+  const { projectId, pack, bookmarkId, seed, variantA, variantB, projectSpecs } = params;
   const session = createRuntimeSession({ projectSessionEpoch: 1 });
 
   if (pack === "action-driving") {
@@ -485,9 +518,9 @@ function runCapabilityReplayPair(params: {
       session.step([{ tick: t, actionId: "throttle", pressed: true, value: 1 }], 1 / 60);
     }
     const bookmark = session.createBookmark("core_action", BOOKMARK_LABELS[bookmarkId] ?? bookmarkId, bookmarkId);
-    const declaredKeys = new Set(session.getDeclaredParameters().map((p) => p.key));
-    const overridesA = mapVariantToPackParams(pack, variantA, declaredKeys);
-    const overridesB = mapVariantToPackParams(pack, variantB, declaredKeys);
+    const declaredSpecs = new Map(session.getDeclaredParameters().map((p) => [p.key, p]));
+    const overridesA = mapVariantToPackParams(pack, variantA, declaredSpecs, projectSpecs);
+    const overridesB = mapVariantToPackParams(pack, variantB, declaredSpecs, projectSpecs);
 
     const events: RuntimeInputActionFrameEvent[] = [];
     const totalTicks = bookmarkId === "bm-brake-recovery" ? 95 : 110;
@@ -592,9 +625,9 @@ function runCapabilityReplayPair(params: {
     session.load(doc, [orbit, craft, sculpt]);
     session.step([], 1 / 60);
     const bookmark = session.createBookmark("core_action", BOOKMARK_LABELS[bookmarkId] ?? bookmarkId, bookmarkId);
-    const declaredKeys = new Set(session.getDeclaredParameters().map((p) => p.key));
-    const overridesA = mapVariantToPackParams(pack, variantA, declaredKeys);
-    const overridesB = mapVariantToPackParams(pack, variantB, declaredKeys);
+    const declaredSpecs = new Map(session.getDeclaredParameters().map((p) => [p.key, p]));
+    const overridesA = mapVariantToPackParams(pack, variantA, declaredSpecs, projectSpecs);
+    const overridesB = mapVariantToPackParams(pack, variantB, declaredSpecs, projectSpecs);
 
     const totalTicks = 80;
     const events: RuntimeInputActionFrameEvent[] = [];
@@ -677,9 +710,9 @@ function runCapabilityReplayPair(params: {
   session.load(doc, [mech.module, turnCtrl]);
   session.step([], 1 / 60);
   const bookmark = session.createBookmark("core_action", BOOKMARK_LABELS[bookmarkId] ?? bookmarkId, bookmarkId);
-  const declaredKeys = new Set(session.getDeclaredParameters().map((p) => p.key));
-  const overridesA = mapVariantToPackParams(pack, variantA, declaredKeys);
-  const overridesB = mapVariantToPackParams(pack, variantB, declaredKeys);
+  const declaredSpecs = new Map(session.getDeclaredParameters().map((p) => [p.key, p]));
+  const overridesA = mapVariantToPackParams(pack, variantA, declaredSpecs, projectSpecs);
+  const overridesB = mapVariantToPackParams(pack, variantB, declaredSpecs, projectSpecs);
 
   const totalTicks = 40;
   const trace: RuntimeInputActionTrace = {
@@ -756,6 +789,17 @@ export async function runFeelABReplayOp(
     ctx.project.name,
     ctx.project.skeletonId,
   );
+  const projectSpecs = new Map<string, { min: number; max: number; defaultValue: number }>();
+  try {
+    const snap = deps.creatorSessionBridge.requireCreatorSession().getSnapshot();
+    for (const s of snap.documentView.specs) {
+      if (s.type === "number") {
+        projectSpecs.set(s.key, { min: s.min, max: s.max, defaultValue: s.defaultValue });
+      }
+    }
+  } catch {
+    // Project may not have a loaded CreatorSession yet
+  }
   const seed = req.seed ?? 101;
   const { totalTicks, metrics } = runCapabilityReplayPair({
     projectId: ctx.project.projectId,
@@ -764,6 +808,7 @@ export async function runFeelABReplayOp(
     seed,
     variantA: req.variantA,
     variantB: req.variantB,
+    projectSpecs,
   });
 
   const wallClockMs = Number((performance.now() - started).toFixed(2));
