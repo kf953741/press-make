@@ -14,4 +14,5 @@ export * from "./host/share-publisher.js";
 export * from "./director/index.js";
 export * from "./session/index.js";
 export * from "./verification/index.js";
+export * from "./share/index.js";
 export * from "./host.js";

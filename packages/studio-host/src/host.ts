@@ -77,6 +77,11 @@ import {
   type StudioOnboardingCapabilities,
 } from "./host/onboarding-capabilities.js";
 import {
+  StatefulShareFeedbackService,
+  createFixedVersionSharePayload,
+  type CreateFixedVersionSharePayloadInput,
+} from "./share/stateful-share-feedback.js";
+import {
   createDeterministicStudioSession,
   createStudioEngineAdapter,
   duplicateStudioProject,
@@ -1654,6 +1659,17 @@ export class StudioHost {
       opts?.configuredDeployProviders ??
       (await this.secretStore.listConfiguredProviders()).filter((id) => isDeployCredentialId(id));
     return getShareSummaryOp(this.opsCtx, rawReq, { configuredDeployProviders });
+  }
+
+  createFixedVersionSharePayload(input: CreateFixedVersionSharePayloadInput) {
+    return createFixedVersionSharePayload(input);
+  }
+
+  createShareFeedbackService(): StatefulShareFeedbackService {
+    const ctx = this.activeProject;
+    return new StatefulShareFeedbackService(
+      ctx ? { workspaceDir: ctx.canonicalWorkspaceDir } : undefined,
+    );
   }
 
   exportRevisionZip(

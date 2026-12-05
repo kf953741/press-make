@@ -409,3 +409,19 @@ export function buildShareOptionsSummary(
     advancedExportAvailable: true,
   };
 }
+
+export {
+  StatefulShareFeedbackService,
+  createFixedVersionSharePayload,
+  toQualificationDeviceBudgetEvidence,
+  type ApplyFeedbackEditRoundOptions,
+  type CreateFixedVersionSharePayloadInput,
+  type CreateLanQrSharePayloadInput,
+  type CreatePublicStaticSharePayloadInput,
+  type FeedbackEditRoundResult,
+  type FeedbackResolutionReceipt,
+  type FeedbackResolutionStatus,
+  type ImportedFeedbackContext,
+  type PublicStaticDeploymentReceipt,
+  type StoredPlaytestShareFeedback,
+} from "../share/stateful-share-feedback.js";
