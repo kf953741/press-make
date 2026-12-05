@@ -1,7 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { GameSnapshotSchema } from "../protocol/src/playtest.js";
 import { clippedScreenBounds } from "./three-3d/templates/sand-kite-rescue/src/game/view.js";
-import { webGpuPhysicsTuning } from "./three-3d/templates/alpine-drift/src/game/liveTuning.js";
 import { PreviewBridgeClient } from "../../apps/workbench/src/bridge-client.js";
 import { GameConfigSchema, type TuningParamSpec } from "../protocol/src/creative.js";
 import gateConfig from "./phaser-2d/templates/gate-rush/src/config.json";
@@ -19,9 +18,6 @@ import { SkywardDriftSim } from "./three-3d/templates/skyward-drift/src/game/sim
 import kiteConfig from "./three-3d/templates/sand-kite-rescue/src/config.json";
 import { SandKiteRescueSim } from "./three-3d/templates/sand-kite-rescue/src/game/sim.js";
 import { initDormantPreviewBridge as initKiteBridge } from "./three-3d/templates/sand-kite-rescue/src/game/previewBridge.js";
-import alpineConfig from "./three-3d/templates/alpine-drift/src/config.json";
-import { initDormantPreviewBridge as initAlpineBridge } from "./three-3d/templates/alpine-drift/src/game/previewBridge.js";
-import { AlpineDriftSim } from "./three-3d/templates/alpine-drift/src/game/sim.js";
 import voxelConfig from "./three-3d/templates/voxel-arena/src/config.json";
 import { initDormantPreviewBridge as initVoxelBridge } from "./three-3d/templates/voxel-arena/src/game/previewBridge.js";
 import { VoxelArenaSim } from "./three-3d/templates/voxel-arena/src/game/sim.js";
@@ -173,7 +169,6 @@ describe("M9 live template bridges", () => {
   testBridge("Voxel Arena", voxelConfig, () => new VoxelArenaSim(voxelConfig.values, 0), initVoxelBridge);
   testBridge("Skyward Drift", skywardConfig, () => new SkywardDriftSim(skywardConfig.values, 0), initSkywardBridge);
   testBridge("Sand Kite Rescue", kiteConfig, () => new SandKiteRescueSim(kiteConfig.values, 0), initKiteBridge);
-  testBridge("Alpine Drift", alpineConfig, () => new AlpineDriftSim(alpineConfig.values, 0), initAlpineBridge, { expectRings: false });
 });
 
 describe("M9 simulation regressions", () => {
@@ -258,22 +253,6 @@ describe("M9 simulation regressions", () => {
     sim.restart(42);
     expect(sim.state).toMatchObject({ squad: 10, maxSquadSeen: 10 });
   });
-});
-
-it("maintains Alpine default WebGPU units and makes the speed endpoints change the riding trajectory", () => {
-  expect(webGpuPhysicsTuning(alpineConfig.values)).toMatchObject({ speedCapFlat:27, speedCapDescent:42,
-    jetYawRate:150, carveGain:1.75, jetAccel:46 });
-  const pathAt = (carveSpeed: number) => {
-    const sim = new AlpineDriftSim({ ...alpineConfig.values, carveSpeed }, 5);
-    sim.restart(5,true);
-    for (let n=0;n<120;n++) sim.step({ left:false, right:false, brake:false, boost:false, jump:false });
-    return sim.state.player.z;
-  };
-  expect(Math.abs(pathAt(52)-pathAt(18))).toBeGreaterThan(2);
-  const slow = webGpuPhysicsTuning({ ...alpineConfig.values, carveSpeed:18, turnGrip:.6 });
-  const fast = webGpuPhysicsTuning({ ...alpineConfig.values, carveSpeed:52, turnGrip:2 });
-  expect(fast.speedCapFlat / slow.speedCapFlat).toBeCloseTo(52/18);
-  expect(fast.jetYawRate / slow.jetYawRate).toBeCloseTo(2/.6);
 });
 
 it("clips every projected edge and reports both desert endings through GameSnapshotSchema", () => {

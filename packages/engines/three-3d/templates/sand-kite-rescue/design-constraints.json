@@ -14,7 +14,7 @@
   "lockedRules": [
     {
       "id": "runtime-independence",
-      "statement": "Must run 100% independently on @pressmake/three-runtime + three with zero external network calls or Frostburn dependencies.",
+      "statement": "Must run 100% independently on @pressmake/three-runtime + three with zero external network calls or third-party runtime dependencies.",
       "category": "rule",
       "lockedAtRevision": 1
     },

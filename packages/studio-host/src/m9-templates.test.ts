@@ -147,54 +147,6 @@ async function exerciseSandFallback(artifact: Parameters<typeof startSealedArtif
   } finally { await server.close(); }
 }
 
-async function exerciseAlpineControls(artifact: Parameters<typeof startSealedArtifactServer>[0]) {
-  const server = await startSealedArtifactServer(artifact);
-  try {
-    const { executablePath } = await resolveChromiumBinary();
-    const browser = await chromium.launch({ ...(executablePath ? { executablePath } : {}), chromiumSandbox: true });
-    try {
-      const page = await browser.newPage({ viewport: { width: 960, height: 540 } });
-      await page.goto(server.baseUrl + "/?seed=42&scene=alpine-ridge");
-      await page.waitForFunction(() => (window as unknown as { __PRESSMAKE__?: { isReady(): boolean } }).__PRESSMAKE__?.isReady(), undefined, { timeout: 30_000 });
-      const live = await page.evaluate("!!window.__fb?.ready");
-      if (!live) {
-        expect(process.env.PRESSMAKE_REQUIRE_HARDWARE_3D).not.toBe("1");
-        return;
-      }
-      const sample = await page.evaluate(async () => {
-        type State = { x: number; z: number; seed: number; sceneId: string; started: boolean; playTick: number; surfaceTrailPoints: number };
-        const { __fb: fb, __PRESSMAKE__: hook } = window as unknown as {
-          __fb: { state(): State; down(key: string): void; up(key: string): void;
-            sim: { tuning: Record<string,number>; setJetHold(on: boolean): void; debug: { fastForward(seconds: number): Promise<void> } } };
-          __PRESSMAKE__: { restart(seed: number, play: boolean): void; setSceneId(scene: string): void;
-            applyConfigPatch(patch: Record<string,number>): void };
-        };
-        const defaults = { ...fb.sim.tuning };
-        const fly = async (carveSpeed: number, turnGrip: number, jetpackThrust: number) => {
-          hook.restart(17, true);
-          hook.applyConfigPatch({ carveSpeed, turnGrip, jetpackThrust });
-          fb.down("ArrowRight");
-          fb.sim.setJetHold(true);
-          await fb.sim.debug.fastForward(0.75);
-          fb.up("ArrowRight");
-          fb.sim.setJetHold(false);
-          return { state:fb.state(), caps:{ ...fb.sim.tuning } };
-        };
-        const slow = await fly(18, .6, .6), fast = await fly(52, 2, 2.2);
-        hook.restart(0, false);
-        hook.setSceneId("changed-scene");
-        return { defaults, slow, fast, menu: fb.state() };
-      });
-      expect(sample.defaults).toMatchObject({ speedCapFlat:27, speedCapDescent:42, jetYawRate:150, jetAccel:46 });
-      expect(sample.slow.caps.speedCapFlat).toBeCloseTo(27 * 18 / 32);
-      expect(sample.fast.caps.speedCapDescent).toBeCloseTo(42 * 52 / 32);
-      expect(sample.fast.caps.jetYawRate).toBe(300);
-      expect(Math.hypot(sample.fast.state.x-sample.slow.state.x, sample.fast.state.z-sample.slow.state.z)).toBeGreaterThan(0.25);
-      expect(sample.menu).toMatchObject({ started:false, playTick:0, seed:0, sceneId:"changed-scene", surfaceTrailPoints:0 });
-    } finally { await browser.close(); }
-  } finally { await server.close(); }
-}
-
 describe("M9 — Multi-Genre Curated Playable Template Gallery", () => {
   it("exposes the curated playable templates across Phaser 2D, Three.js 3D, and Godot 4", () => {
     const ids = STUDIO_TEMPLATE_CATALOG.map((t) => t.skeletonId);
@@ -207,7 +159,6 @@ describe("M9 — Multi-Genre Curated Playable Template Gallery", () => {
       "skyward-drift",
       "voxel-arena",
       "reedlight-post",
-      "alpine-drift",
       "sand-kite-rescue",
       "toy-warehouse-night-race",
       "lantern-hopper",
@@ -221,7 +172,6 @@ describe("M9 — Multi-Genre Curated Playable Template Gallery", () => {
     expect(inferEngineIdForSkeleton("cozy-garden")).toBe("phaser-2d");
     expect(inferEngineIdForSkeleton("voxel-arena")).toBe("three-3d");
     expect(inferEngineIdForSkeleton("reedlight-post")).toBe("three-3d");
-    expect(inferEngineIdForSkeleton("alpine-drift")).toBe("three-3d");
     expect(inferEngineIdForSkeleton("sand-kite-rescue")).toBe("three-3d");
     expect(inferEngineIdForSkeleton("skyward-drift")).toBe("three-3d");
     expect(inferEngineIdForSkeleton("lantern-hopper")).toBe("godot-4");
@@ -235,10 +185,6 @@ describe("M9 — Multi-Genre Curated Playable Template Gallery", () => {
       defaultSceneId: "main",
       coverImage: "./media/tpl-reedlight-post.webp",
     });
-    expect(findStudioTemplate("alpine-drift")).toMatchObject({
-      defaultSceneId: "alpine-ridge",
-      coverImage: "./media/tpl-alpine-drift.webp",
-    });
     expect(findStudioTemplate("sand-kite-rescue")).toMatchObject({
       defaultSceneId: "dune-basin",
       archetypeId: "slope-glide-3d",
@@ -248,7 +194,7 @@ describe("M9 — Multi-Genre Curated Playable Template Gallery", () => {
     const threeCatalog = STUDIO_ENGINE_CATALOG.find((e) => e.engineId === "three-3d");
     const godotCatalog = STUDIO_ENGINE_CATALOG.find((e) => e.engineId === "godot-4");
     expect(phaserCatalog?.templates.length).toBe(5);
-    expect(threeCatalog?.templates.length).toBe(6);
+    expect(threeCatalog?.templates.length).toBe(5);
     expect(godotCatalog?.templates.map(template => template.skeletonId)).toEqual(["lantern-hopper", "puzzle-room-3d", "forward-plus-3d"]);
     for (const tpl of STUDIO_TEMPLATE_CATALOG) {
       expect(tpl.starterPromptRecipes.length).toBeGreaterThanOrEqual(3);
@@ -269,7 +215,6 @@ describe("M9 — Multi-Genre Curated Playable Template Gallery", () => {
         { skeletonId: "gate-rush", expectedEngine: "phaser-2d", expectedSceneId: "gate-highway" },
         { skeletonId: "voxel-arena", expectedEngine: "three-3d", expectedSceneId: "voxel-bastion" },
         { skeletonId: "reedlight-post", expectedEngine: "three-3d", expectedSceneId: "main" },
-        { skeletonId: "alpine-drift", expectedEngine: "three-3d", expectedSceneId: "alpine-ridge" },
         { skeletonId: "sand-kite-rescue", expectedEngine: "three-3d", expectedSceneId: "dune-basin" },
       ])("scaffolds, validates, builds, playtests and exports $skeletonId", async (target) => {
       const playtest = new PlaywrightPlaytestRunner();
@@ -311,25 +256,6 @@ describe("M9 — Multi-Genre Curated Playable Template Gallery", () => {
               sha256Hex: capybara?.adoptedHash,
             }));
           }
-          if (target.skeletonId === "alpine-drift") {
-            const assets = AssetsManifestSchema.parse(JSON.parse(
-              await readFile(path.join(staging.stagingWorkspace, "src/assets.manifest.json"), "utf8"),
-            ));
-            const modelSlots = assets.slots.filter((slot) => slot.kind === "model3d");
-            expect(modelSlots.length).toBeGreaterThanOrEqual(12);
-            const rider = assets.slots.find((slot) => slot.slotId === "rider-corvus-x");
-            const board = assets.slots.find((slot) => slot.slotId === "board-corvus-x");
-            expect(rider).toMatchObject({ kind: "model3d", adoptedPath: "assets/fb/riders/corvus-x/drifter.glb" });
-            expect(board).toMatchObject({ kind: "model3d", adoptedPath: "assets/fb/riders/corvus-x/board.glb" });
-            expect(built.manifest.files).toContainEqual(expect.objectContaining({
-              path: rider?.adoptedPath,
-              sha256Hex: rider?.adoptedHash,
-            }));
-            expect(built.manifest.files).toContainEqual(expect.objectContaining({
-              path: board?.adoptedPath,
-              sha256Hex: board?.adoptedHash,
-            }));
-          }
           sealed = await store.sealBuiltOutput({
             rawOutDir: built.outDir,
             engineId: engine.id,
@@ -368,7 +294,6 @@ describe("M9 — Multi-Genre Curated Playable Template Gallery", () => {
         expect(failures).toEqual([]);
 
         if (target.skeletonId === "sand-kite-rescue") await exerciseSandFallback(sealed);
-        if (target.skeletonId === "alpine-drift") await exerciseAlpineControls(sealed);
         if (target.skeletonId === "pixel-dash") await exercisePixelDashControls(sealed);
 
         if (["gate-rush", "voxel-arena", "reedlight-post"].includes(target.skeletonId)) {
@@ -383,7 +308,7 @@ describe("M9 — Multi-Genre Curated Playable Template Gallery", () => {
   );
 
   it(
-    "builds and gates the explicitly requested Sand Kite Rescue template without Frostburn files",
+    "builds and gates the explicitly requested Sand Kite Rescue template on standalone runtime assets",
     async () => {
       const playtest = new PlaywrightPlaytestRunner();
       const root = await makeTempDir("pm-one-sentence-kite-");
@@ -410,8 +335,8 @@ describe("M9 — Multi-Genre Curated Playable Template Gallery", () => {
         const val = await engine.validate(staging.stagingWorkspace, { timeoutMs: 45_000 });
         expect(val.ok, `validation issues: ${JSON.stringify(val.issues)}`).toBe(true);
         const built = await engine.build(staging.stagingWorkspace, staging.stagingOutDir, { timeoutMs: 45_000 });
-        // Prove 100% independent of Frostburn / Shopify reference files
-        expect(built.manifest.files.some((f) => f.path.includes("fb/play.js") || f.path.includes("shopifycloud"))).toBe(false);
+        // Prove 100% standalone bundle with no external CDN mirror assets
+        expect(built.manifest.files.some((f) => f.path.includes("assets/cdn/"))).toBe(false);
         sealed = await store.sealBuiltOutput({
           rawOutDir: built.outDir,
           engineId: engine.id,

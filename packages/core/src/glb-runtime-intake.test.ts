@@ -1,5 +1,5 @@
 import { buildFourWheelGlb } from "./vehicle-glb.fixture.js";
-import { readFile } from "node:fs/promises";
+import { buildSkinnedHumanoidGlb } from "./humanoid-glb.fixture.js";
 import { expect, it } from "vitest";
 import { assessGlbRuntimeIntake } from "./glb-runtime-intake.js";
 import { buildMinimalValidGlb, readGlbDocument } from "./glb.js";
@@ -17,13 +17,13 @@ it("classifies the same GLB by intended use rather than equating a successful do
   });
 });
 
-it("admits an articulated test platform and a separate skinned Alpine rider for scene review", async () => {
+it("admits an articulated test platform and a separate skinned humanoid fixture for scene review", () => {
   const kart = buildFourWheelGlb();
-  const alpine = await readFile(new URL("../../engines/three-3d/templates/alpine-drift/assets/fb/riders/corvus-x/drifter.glb", import.meta.url));
+  const humanoid = buildSkinnedHumanoidGlb();
   expect(assessGlbRuntimeIntake(kart, { profile: "articulated-vehicle" })).toMatchObject({
     status: "eligible-for-scene-review", actual: { wheelNodes: 4 }, sceneReviewRequired: true,
   });
-  const result = assessGlbRuntimeIntake(alpine, { profile: "animated-humanoid" });
+  const result = assessGlbRuntimeIntake(humanoid, { profile: "animated-humanoid" });
   expect(result.actual).toMatchObject({ hasUsableHumanoidRig: true, jointCount: 36 });
   expect(result.issues).not.toContain("missing-humanoid-rig");
   expect(result.sceneReviewRequired).toBe(true);

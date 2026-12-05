@@ -56,7 +56,6 @@ const ALLOWED_SKELETONS = new Set([
   "skyward-drift",
   "voxel-arena",
   "reedlight-post",
-  "alpine-drift",
   "sand-kite-rescue",
   "toy-warehouse-night-race",
 ]);
@@ -109,7 +108,6 @@ const DEFAULT_SCENE_BY_SKELETON: Record<string, string> = {
   "skyward-drift": "sky-archipelago",
   "voxel-arena": "voxel-bastion",
   "reedlight-post": "main",
-  "alpine-drift": "alpine-ridge",
   "sand-kite-rescue": "dune-basin",
   "toy-warehouse-night-race": "main",
 };

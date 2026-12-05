@@ -1469,14 +1469,14 @@ describe("@pressmake/workbench M5R — Capability-driven Providers Registry, Def
       "cozy-garden",
     ]);
     const threeTemplates = resolveTemplatesForEngine([], "three-3d");
-    expect(threeTemplates.map((t) => t.skeletonId)).toEqual(["skyward-drift", "voxel-arena", "reedlight-post", "alpine-drift", "sand-kite-rescue", "toy-warehouse-night-race"]);
+    expect(threeTemplates.map((t) => t.skeletonId)).toEqual(["skyward-drift", "voxel-arena", "reedlight-post", "sand-kite-rescue", "toy-warehouse-night-race"]);
     const godotTemplates = resolveTemplatesForEngine([], "godot-4");
     expect(godotTemplates.map((t) => t.skeletonId)).toEqual(["lantern-hopper", "puzzle-room-3d", "forward-plus-3d"]);
 
     expect(isPortraitSkeleton([], "gate-rush")).toBe(true);
     expect(isPortraitSkeleton([], "neon-survivor")).toBe(false);
     expect(isPortraitSkeleton([], "voxel-arena")).toBe(false);
-    expect(isPortraitSkeleton([], "alpine-drift")).toBe(false);
+    expect(isPortraitSkeleton([], "sand-kite-rescue")).toBe(false);
     expect(isPortraitSkeleton([], "blank")).toBe(false);
 
     expect(findCatalogTemplateBySkeleton([], "voxel-arena")?.defaultSceneId).toBe("voxel-bastion");
@@ -1484,9 +1484,8 @@ describe("@pressmake/workbench M5R — Capability-driven Providers Registry, Def
       defaultSceneId: "main",
       coverImage: "./media/tpl-reedlight-post.webp",
     });
-    expect(findCatalogTemplateBySkeleton([], "alpine-drift")).toMatchObject({
-      defaultSceneId: "alpine-ridge",
-      coverImage: "./media/tpl-alpine-drift.webp",
+    expect(findCatalogTemplateBySkeleton([], "sand-kite-rescue")).toMatchObject({
+      defaultSceneId: "dune-basin",
     });
     expect(resolveStarterPromptRecipes([], "pixel-dash").length).toBeGreaterThanOrEqual(3);
     expect(resolveStarterPromptRecipes([], "blank").length).toBeGreaterThanOrEqual(3);
@@ -3085,7 +3084,7 @@ describe("Wave B Frontend Experience (Cut 1 / Cut 3 / Cut 4 / Cut 5)", () => {
         projectId: "proj-share",
         name: "极光漂移",
         engineId: "three-3d",
-        skeletonId: "alpine-drift",
+        skeletonId: "sand-kite-rescue",
         servingProfile: "standard-static",
         createdAt: "2026-12-04T00:00:00.000Z",
       },
@@ -3525,7 +3524,7 @@ describe("Wave B Frontend Experience (Cut 1 / Cut 3 / Cut 4 / Cut 5)", () => {
         projectId,
         name: "Race Test",
         engineId: "three-3d" as const,
-        skeletonId: "alpine-drift",
+        skeletonId: "sand-kite-rescue",
         servingProfile: "standard-static" as const,
         createdAt: "2026-12-04T00:00:00.000Z",
       },

@@ -35,7 +35,6 @@ export interface RenderWelcomeRemixCallbacks {
 
 export const KNOWN_TEMPLATE_COVER_IMAGES: Readonly<Record<string, string>> = {
   "toy-warehouse-night-race": "./media/tpl-toy-warehouse-night-race.webp",
-  "alpine-drift": "./media/tpl-alpine-drift.webp",
   "reedlight-post": "./media/tpl-reedlight-post.webp",
   "voxel-arena": "./media/tpl-voxel-arena.png",
   "sunlit-cove": "./media/tpl-sunlit-cove.png",
@@ -44,7 +43,6 @@ export const KNOWN_TEMPLATE_COVER_IMAGES: Readonly<Record<string, string>> = {
 
 const FEATURED_SKELETON_ORDER: readonly string[] = [
   "sunlit-cove",
-  "alpine-drift",
   "toy-warehouse-night-race",
   "reedlight-post",
   "neon-survivor",

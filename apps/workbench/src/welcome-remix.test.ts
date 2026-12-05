@@ -115,8 +115,8 @@ describe("Welcome Remix-First Playable Gallery", () => {
   });
 
   it("pairs featured Web 3D and 2D templates with real cover thumbnails and curated Chinese remix prompts", () => {
-    const featured = buildWelcomeRemixCards({ godotEnabled: false, filter: "all", maxFeaturedAll: 6 });
-    expect(featured).toHaveLength(6);
+    const featured = buildWelcomeRemixCards({ godotEnabled: false, filter: "all", maxFeaturedAll: 5 });
+    expect(featured).toHaveLength(5);
     expect(featured.some((c) => c.engineId === "three-3d")).toBe(true);
     expect(featured.some((c) => c.engineId === "phaser-2d")).toBe(true);
     for (const card of featured) {

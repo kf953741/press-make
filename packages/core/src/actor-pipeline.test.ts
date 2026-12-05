@@ -1,4 +1,5 @@
 import { buildFourWheelGlb } from "./vehicle-glb.fixture.js";
+import { buildSkinnedHumanoidGlb } from "./humanoid-glb.fixture.js";
 import { execFile } from "node:child_process";
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { promisify } from "node:util";
@@ -27,7 +28,7 @@ afterEach(async () => {
 });
 
 describe("Layer 2 — 3D Actor Inspection & Normalization Pipeline", () => {
-  it("reports skeletal readiness metrics on procedural unrigged GLBs and real 36-bone Alpine hero GLBs", async () => {
+  it("reports skeletal readiness metrics on procedural unrigged GLBs and skinned 36-bone humanoid GLBs", async () => {
     const rawCrate = generateProceduralGlbBuffer({ preset: "crate" }).glbBuffer;
     const crateReport = inspectGlbBuffer(rawCrate);
     expect(crateReport.valid).toBe(true);
@@ -47,12 +48,8 @@ describe("Layer 2 — 3D Actor Inspection & Normalization Pipeline", () => {
     expect(contract.readyForAnimation).toBe(false);
     expect(contract.warnings.some((w: string) => w.includes("animation-ready skinning"))).toBe(true);
 
-    // Inspect a real 36-bone hero GLB shipped inside PressMake's alpine-drift template
-    const heroPath = path.resolve(
-      process.cwd(),
-      "packages/engines/three-3d/templates/alpine-drift/assets/fb/riders/corvus-x/drifter.glb",
-    );
-    const heroBytes = await readFile(heroPath);
+    // Inspect a deterministic 36-bone skinned humanoid GLB fixture
+    const heroBytes = buildSkinnedHumanoidGlb();
     const heroReport = inspectGlbBuffer(heroBytes);
     expect(heroReport.valid).toBe(true);
     expect(heroReport.skinCount).toBeGreaterThanOrEqual(1);
@@ -179,7 +176,7 @@ it("honors explicit unpacked processor paths and cancels running conversions", a
 });
 
 it("rejects detached and unweighted skins and scores joints beyond the display range", async () => {
-  const hero = await readFile("packages/engines/three-3d/templates/alpine-drift/assets/fb/riders/corvus-x/drifter.glb");
+  const hero = buildSkinnedHumanoidGlb();
   const detached = withDocument(hero, d => { for (const n of d.nodes) delete n.skin; });
   expect(inspectGlbBuffer(detached).hasSkinningAttributes).toBe(false);
   const zero = withDocument(hero, (d, bin) => {
@@ -219,7 +216,7 @@ it("requires a separate output before reducing an oversized source or touching a
   await expect(processActorGlbInWorkspace({ ...f, role:"vehicle_prop", maxTriangles:12000 }))
     .rejects.toThrow(/separate output path/);
   expect(sha256Hex(await readFile(path.join(f.workspaceDir,"actor.glb")))).toBe(sha256Hex(car));
-  const rider = await readFile("packages/engines/three-3d/templates/alpine-drift/assets/fb/riders/corvus-x/drifter.glb");
+  const rider = buildSkinnedHumanoidGlb();
   const r = await fixture(rider);
   await expect(processActorGlbInWorkspace({ ...r, outputRelPath:"assets/reduced.glb", maxTriangles:100 }))
     .rejects.toThrow(/skinned actor/);

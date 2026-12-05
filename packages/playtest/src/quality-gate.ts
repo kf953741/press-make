@@ -389,12 +389,11 @@ interface ControlProbe {
   key: string; low: number | boolean; high: number | boolean; metric: string; threshold: number;
 }
 
-function slopeControls(skeletonId?: string): ControlProbe[] {
-  const alpine = skeletonId === "alpine-drift";
+function slopeControls(): ControlProbe[] {
   return [
-    { key: "carveSpeed", low: alpine ? 18 : 0.6, high: alpine ? 52 : 1.8, metric: "speed", threshold: 0.5 },
-    { key: "turnGrip", low: alpine ? 0.6 : 0.5, high: 2, metric: "playerX", threshold: 1 },
-    { key: alpine ? "jetpackThrust" : "kiteLift", low: 0.6, high: 2, metric: "altitude", threshold: 0.15 },
+    { key: "carveSpeed", low: 0.6, high: 1.8, metric: "speed", threshold: 0.5 },
+    { key: "turnGrip", low: 0.5, high: 2, metric: "playerX", threshold: 1 },
+    { key: "kiteLift", low: 0.6, high: 2, metric: "altitude", threshold: 0.15 },
     { key: "vfxIntensity", low: 0.1, high: 1.4, metric: "vfxSpawnedCount", threshold: 2 },
     { key: "reducedMotion", low: false, high: true, metric: "cameraFov", threshold: 0.1 },
   ];
@@ -430,7 +429,7 @@ function resolveQualityRequirements(contract: QualityContract, observations: rea
       contract.requiresSurfaceTrails || (isCustom3D &&
         observations.some(rt => rt.surfaceTrailPoints !== undefined || rt.contactEventsCount !== undefined))),
     audio: contract.requireAudioResponse ?? true,
-    controls: slope ? slopeControls(contract.skeletonId) : [],
+    controls: slope ? slopeControls() : [],
     tuning: slope || Boolean(contract.requireTuningSensitivity),
     requiresVisualCraftPipeline: requiresVisualCraft(contract),
   };
@@ -1340,7 +1339,7 @@ export async function collectViewportQuality(options: {
     }
     if (replay) {
       runtime.tuningDeltas = {};
-      const controls = slopeControls(template.skeletonId);
+      const controls = slopeControls();
       const initial = await evaluate(hook + ".applyConfigPatch?.({})") as Record<string, unknown> | undefined;
       const baseline: Record<string, ProbeValue> = {};
       for (const { key } of controls) {

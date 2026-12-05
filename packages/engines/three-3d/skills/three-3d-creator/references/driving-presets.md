@@ -1,7 +1,7 @@
 ---
 name: driving-presets
 description: Full typed recipes for coastal drive (stylized-cel), cartoon kart circuit (KartDriftController) and wet-night street (unbound-neon) worlds built on @pressmake/three-runtime.
-triggers: [drive, driving, drift, racing, racer, race, kart, car, road, street, circuit, rally, nitro, highway, coastal, neon, 赛车, 漂移, 卡丁车, 飙车, 公路, 驾驶, street-racer-3d, ocean-skiff-3d, alpine-drift, unbound-neon]
+triggers: [drive, driving, drift, racing, racer, race, kart, car, road, street, circuit, rally, nitro, highway, coastal, neon, 赛车, 漂移, 卡丁车, 飙车, 公路, 驾驶, street-racer-3d, ocean-skiff-3d, unbound-neon]
 ---
 
 # three-3d-creator reference — Driving presets
