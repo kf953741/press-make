@@ -828,6 +828,34 @@ export function attachStudioHost(
         host.setGodotPath(p.godotPath ?? undefined, p.templatesFolder ?? undefined);
         return { ok: true };
       }
+      case "getCreatorSessionState":
+        return host.getCreatorSessionState(
+          req.params as Parameters<StudioHost["getCreatorSessionState"]>[0],
+        );
+      case "dispatchEditCommand":
+        return host.dispatchEditCommand(
+          req.params as Parameters<StudioHost["dispatchEditCommand"]>[0],
+        );
+      case "ackStageRevision":
+        return host.ackStageRevision(
+          req.params as Parameters<StudioHost["ackStageRevision"]>[0],
+        );
+      case "undoEditCommand":
+        return host.undoEditCommand(
+          req.params as Parameters<StudioHost["undoEditCommand"]>[0],
+        );
+      case "redoEditCommand":
+        return host.redoEditCommand(
+          req.params as Parameters<StudioHost["redoEditCommand"]>[0],
+        );
+      case "createCreatorCheckpoint":
+        return host.createCreatorCheckpoint(
+          req.params as Parameters<StudioHost["createCreatorCheckpoint"]>[0],
+        );
+      case "resolveDeclaredNaturalLanguageEdit":
+        return host.resolveDeclaredNaturalLanguageEdit(
+          req.params as Parameters<StudioHost["resolveDeclaredNaturalLanguageEdit"]>[0],
+        );
       case "auditEnvironment":
         return runEnvAndSqliteAudit();
       default:

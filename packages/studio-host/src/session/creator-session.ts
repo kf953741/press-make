@@ -1,0 +1,1226 @@
+import { randomUUID } from "node:crypto";
+import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import path from "node:path";
+import {
+  AssetsManifestSchema,
+  CreatorCheckpointResultSchema,
+  CreatorSessionSnapshotSchema,
+  EditCommandResultSchema,
+  EditCommandSchema,
+  EditableDocumentViewSchema,
+  EditableEntityBindingSchema,
+  GameConfigSchema,
+  StagePatchAckSchema,
+  type AssetsManifest,
+  type CreatorCheckpointResult,
+  type CreatorSessionSnapshot,
+  type DispatchEditCommandResponse,
+  type EditCommand,
+  type EditCommandApplyPolicy,
+  type EditCommandInput,
+  type EditCommandRejectionCode,
+  type EditCommandResult,
+  type EditCommandTarget,
+  type EditImpactScope,
+  type EditPatchRecord,
+  type EditPatchValue,
+  type EditableAssetSlotBinding,
+  type EditableDocumentView,
+  type EditableEntityBinding,
+  type EditablePropSpec,
+  type GameConfig,
+  type StagePatchAck,
+  type TuningParamSpec,
+} from "@pressmake/protocol";
+
+const SESSION_SUBDIR = path.join(".pressmake", "creator-session");
+const JOURNAL_FILE = "journal.json";
+const CONFIG_DRAFT_FILE = "config.draft.json";
+const ENTITY_PATCHES_FILE = "entity-patches.json";
+const CHECKPOINTS_FILE = "checkpoints.json";
+const MAX_UNDO_ENTRIES = 200;
+const HEX_COLOR_RE = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/;
+
+interface UndoStackEntry {
+  readonly forwardCommand: EditCommand;
+  readonly inverseCommand: EditCommand;
+  readonly coalesceKey?: string;
+  readonly targetKey: string;
+}
+
+interface PersistedCreatorSessionJournal {
+  readonly schemaVersion: 1;
+  readonly projectId: string;
+  readonly documentRevision: number;
+  readonly activeRuntimeRevision: number;
+  readonly lastStageAckRevision: number;
+  readonly dirty: boolean;
+  readonly lastCheckpointId: string | null;
+  readonly documentView: EditableDocumentView;
+  readonly undoStack: UndoStackEntry[];
+  readonly redoStack: UndoStackEntry[];
+  readonly entityPatchOverlay: Record<string, Record<string, EditPatchValue>>;
+  readonly updatedAt: string;
+}
+
+export interface CreatorCheckpointRecord {
+  readonly checkpointId: string;
+  readonly projectId: string;
+  readonly documentRevision: number;
+  readonly sourceRev?: string;
+  readonly committedRevision: number | null;
+  readonly label?: string;
+  readonly createdAt: string;
+}
+
+export interface RuntimeProjectedEntityInput {
+  readonly objectId: string;
+  readonly sceneId?: string | undefined;
+  readonly label: string;
+  readonly kind: string;
+  readonly parentId?: string | undefined;
+  readonly tuningKeys?: readonly string[] | undefined;
+  readonly assetSlotId?: string | null | undefined;
+  readonly editableProps?:
+    | readonly {
+        readonly key: string;
+        readonly label?: string | undefined;
+        readonly group?: "prop" | "camera" | "material" | "transform" | undefined;
+        readonly type: "number" | "boolean" | "string" | "color";
+        readonly min?: number | undefined;
+        readonly max?: number | undefined;
+        readonly step?: number | undefined;
+        readonly unit?: string | undefined;
+        readonly options?: readonly string[] | undefined;
+        readonly defaultValue?: EditPatchValue | undefined;
+        readonly applyPolicy?: EditCommandApplyPolicy | undefined;
+        readonly aliases?: readonly string[] | undefined;
+      }[]
+    | undefined;
+  readonly props?: Readonly<Record<string, EditPatchValue>> | undefined;
+  readonly aliases?: readonly string[] | undefined;
+}
+
+export interface CreatorSessionOpenOptions {
+  readonly workspaceDir: string;
+  readonly projectId: string;
+  readonly projectSessionId?: string;
+  readonly projectSessionEpoch: number;
+  readonly engineId: string;
+  readonly skeletonId?: string;
+  /** Optional explicit initial entities when no `src/editable-document.json` exists yet. */
+  readonly initialEntities?: readonly EditableEntityBinding[];
+  readonly cameraEntityId?: string;
+  /** Keep false under StudioHost so sealed CAS workspace files remain untouched until checkpoint promotion. */
+  readonly syncWorkspaceConfig?: boolean;
+}
+
+export interface AckStageRevisionInput {
+  readonly projectSessionEpoch: number;
+  readonly appliedRevision: number;
+  readonly ok: boolean;
+  readonly operationId?: string | undefined;
+  readonly entityId?: string | undefined;
+  readonly appliedProps?: Record<string, EditPatchValue> | undefined;
+  readonly applyPolicy?: EditCommandApplyPolicy | undefined;
+  readonly error?: string | undefined;
+}
+
+export interface AckStageRevisionResult {
+  readonly accepted: boolean;
+  readonly reason?: string;
+  readonly ack: StagePatchAck;
+  readonly snapshot: CreatorSessionSnapshot;
+}
+
+export interface CreateCheckpointOptions {
+  readonly projectSessionEpoch?: number;
+  readonly label?: string;
+  readonly persistToCas?: (draft: {
+    readonly configDraft: GameConfig;
+    readonly entityPatchOverlay: Record<string, Record<string, EditPatchValue>>;
+    readonly documentView: EditableDocumentView;
+  }) => Promise<{ readonly sourceRev?: string; readonly committedRevision: number | null }>;
+}
+
+function snapToGrid(value: number, min?: number, max?: number, step?: number): number {
+  let clamped = value;
+  if (typeof min === "number" && Number.isFinite(min)) clamped = Math.max(min, clamped);
+  if (typeof max === "number" && Number.isFinite(max)) clamped = Math.min(max, clamped);
+  if (typeof step === "number" && Number.isFinite(step) && step > 0) {
+    const origin = typeof min === "number" && Number.isFinite(min) ? min : 0;
+    clamped = Number((origin + Math.round((clamped - origin) / step) * step).toFixed(6));
+    if (typeof min === "number" && Number.isFinite(min)) clamped = Math.max(min, clamped);
+    if (typeof max === "number" && Number.isFinite(max)) clamped = Math.min(max, clamped);
+  }
+  return clamped;
+}
+
+function targetIdentityKey(target: EditCommandTarget): string {
+  switch (target.kind) {
+    case "param":
+      return `param:${target.key ?? "*"}`;
+    case "entity_prop":
+      return `entity_prop:${target.entityId}`;
+    case "asset_slot":
+      return `asset_slot:${target.slotId}:${target.entityId ?? ""}`;
+    case "camera":
+      return `camera:${target.entityId ?? target.cameraId ?? "main-camera"}`;
+    case "material":
+      return `material:${target.entityId}:${target.materialSlot ?? ""}`;
+    case "transform":
+      return `transform:${target.entityId}`;
+  }
+}
+
+function impactScopeForTarget(target: EditCommandTarget): EditImpactScope {
+  switch (target.kind) {
+    case "param":
+      return "declared_param";
+    case "asset_slot":
+      return "asset_slot";
+    case "entity_prop":
+    case "camera":
+    case "material":
+    case "transform":
+      return "object_prop";
+  }
+}
+
+function sanitizePropAgainstSpec(
+  spec: EditablePropSpec,
+  raw: EditPatchValue,
+): { ok: true; value: EditPatchValue } | { ok: false; reason: string } {
+  if (spec.type === "boolean") {
+    return typeof raw === "boolean"
+      ? { ok: true, value: raw }
+      : { ok: false, reason: `Property "${spec.key}" requires a boolean value` };
+  }
+  if (spec.type === "number") {
+    if (typeof raw !== "number" || !Number.isFinite(raw)) {
+      return { ok: false, reason: `Property "${spec.key}" requires a finite number` };
+    }
+    return { ok: true, value: snapToGrid(raw, spec.min, spec.max, spec.step) };
+  }
+  if (spec.type === "color") {
+    if (typeof raw !== "string" || !HEX_COLOR_RE.test(raw.trim())) {
+      return { ok: false, reason: `Property "${spec.key}" requires a valid hex color` };
+    }
+    return { ok: true, value: raw.trim().toLowerCase() };
+  }
+  if (spec.type === "string") {
+    if (typeof raw !== "string") {
+      return { ok: false, reason: `Property "${spec.key}" requires a string value` };
+    }
+    if (spec.options && spec.options.length > 0 && !spec.options.includes(raw)) {
+      return {
+        ok: false,
+        reason: `Property "${spec.key}" must be one of: ${spec.options.join(", ")}`,
+      };
+    }
+    return { ok: true, value: raw };
+  }
+  return { ok: false, reason: `Unsupported prop type for "${spec.key}"` };
+}
+
+function sanitizeParamAgainstSpec(
+  spec: TuningParamSpec,
+  raw: EditPatchValue,
+): { ok: true; value: number | boolean } | { ok: false; reason: string } {
+  if (spec.type === "boolean") {
+    return typeof raw === "boolean"
+      ? { ok: true, value: raw }
+      : { ok: false, reason: `Parameter "${spec.key}" requires a boolean value` };
+  }
+  if (typeof raw !== "number" || !Number.isFinite(raw)) {
+    return { ok: false, reason: `Parameter "${spec.key}" requires a finite number` };
+  }
+  return { ok: true, value: snapToGrid(raw, spec.min, spec.max, spec.step) };
+}
+
+async function atomicWriteJson(filePath: string, data: unknown): Promise<void> {
+  await mkdir(path.dirname(filePath), { recursive: true });
+  const tmpPath = `${filePath}.tmp-${process.pid}-${randomUUID()}`;
+  const content = `${JSON.stringify(data, null, 2)}\n`;
+  try {
+    await writeFile(tmpPath, content, "utf8");
+    await rename(tmpPath, filePath);
+  } catch (err) {
+    await rm(tmpPath, { force: true }).catch(() => {});
+    throw err;
+  }
+}
+
+async function tryReadJson<T>(filePath: string): Promise<T | null> {
+  try {
+    const raw = await readFile(filePath, "utf8");
+    return JSON.parse(raw) as T;
+  } catch {
+    return null;
+  }
+}
+
+function toAssetSlotBindings(manifest: AssetsManifest | null): EditableAssetSlotBinding[] {
+  if (!manifest) return [];
+  return manifest.slots.map((slot) => ({
+    slotId: slot.slotId,
+    kind: slot.kind,
+    label: slot.label,
+    adoptedPath: slot.adoptedPath,
+    adoptedHash: slot.adoptedHash,
+  }));
+}
+
+function cloneDocumentView(doc: EditableDocumentView): EditableDocumentView {
+  return structuredClone(doc);
+}
+
+/**
+ * Single authoritative Phase 1 creator state machine.
+ * Owns projectSessionEpoch, documentRevision, activeRuntimeRevision, lastStageAckRevision,
+ * undo/redo stack (with slider coalescing), fast atomic draft journal persistence (<300ms),
+ * and CAS/ledger-backed checkpointing.
+ */
+export class CreatorSession {
+  private readonly workspaceDir: string;
+  private readonly sessionDir: string;
+  private readonly syncWorkspaceConfig: boolean;
+  private readonly projectId: string;
+  private readonly projectSessionId?: string;
+  private readonly projectSessionEpoch: number;
+
+  private baseConfig: GameConfig;
+  private documentView: EditableDocumentView;
+  private documentRevision: number;
+  private activeRuntimeRevision: number;
+  private lastStageAckRevision: number;
+  private dirty: boolean;
+  private lastCheckpointId: string | null;
+  private undoStack: UndoStackEntry[] = [];
+  private redoStack: UndoStackEntry[] = [];
+  private entityPatchOverlay: Record<string, Record<string, EditPatchValue>> = {};
+  private readonly processedOpResults = new Map<string, EditCommandResult>();
+  private readonly listeners = new Set<(snapshot: CreatorSessionSnapshot) => void>();
+  private persistChain: Promise<void> = Promise.resolve();
+  private closed = false;
+
+  private constructor(params: {
+    workspaceDir: string;
+    projectId: string;
+    projectSessionId?: string;
+    projectSessionEpoch: number;
+    syncWorkspaceConfig: boolean;
+    baseConfig: GameConfig;
+    documentView: EditableDocumentView;
+    documentRevision: number;
+    activeRuntimeRevision: number;
+    lastStageAckRevision: number;
+    dirty: boolean;
+    lastCheckpointId: string | null;
+    undoStack: UndoStackEntry[];
+    redoStack: UndoStackEntry[];
+    entityPatchOverlay: Record<string, Record<string, EditPatchValue>>;
+  }) {
+    this.workspaceDir = params.workspaceDir;
+    this.sessionDir = path.join(params.workspaceDir, SESSION_SUBDIR);
+    this.syncWorkspaceConfig = params.syncWorkspaceConfig;
+    this.projectId = params.projectId;
+    if (params.projectSessionId) this.projectSessionId = params.projectSessionId;
+    this.projectSessionEpoch = params.projectSessionEpoch;
+    this.baseConfig = structuredClone(params.baseConfig);
+    this.documentView = cloneDocumentView(params.documentView);
+    this.documentRevision = params.documentRevision;
+    this.activeRuntimeRevision = params.activeRuntimeRevision;
+    this.lastStageAckRevision = params.lastStageAckRevision;
+    this.dirty = params.dirty;
+    this.lastCheckpointId = params.lastCheckpointId;
+    this.undoStack = structuredClone(params.undoStack);
+    this.redoStack = structuredClone(params.redoStack);
+    this.entityPatchOverlay = structuredClone(params.entityPatchOverlay);
+  }
+
+  static async open(options: CreatorSessionOpenOptions): Promise<CreatorSession> {
+    const rawConfig = await tryReadJson<unknown>(path.join(options.workspaceDir, "src", "config.json"));
+    const parsedConfig = rawConfig
+      ? GameConfigSchema.parse(rawConfig)
+      : GameConfigSchema.parse({ schemaVersion: 1, specs: [], values: {} });
+
+    const rawManifest = await tryReadJson<unknown>(
+      path.join(options.workspaceDir, "src", "assets.manifest.json"),
+    );
+    let parsedManifest: AssetsManifest | null = null;
+    if (rawManifest) {
+      const res = AssetsManifestSchema.safeParse(rawManifest);
+      if (res.success) parsedManifest = res.data;
+    }
+
+    const rawEditableDoc = await tryReadJson<Record<string, unknown>>(
+      path.join(options.workspaceDir, "src", "editable-document.json"),
+    );
+    const declaredEntities: EditableEntityBinding[] = [];
+    let cameraEntityId = options.cameraEntityId;
+
+    if (rawEditableDoc && Array.isArray(rawEditableDoc.entities)) {
+      for (const rawEnt of rawEditableDoc.entities) {
+        const parsed = EditableEntityBindingSchema.safeParse(rawEnt);
+        if (parsed.success) declaredEntities.push(parsed.data);
+      }
+      if (!cameraEntityId && typeof rawEditableDoc.cameraEntityId === "string" && rawEditableDoc.cameraEntityId.trim()) {
+        cameraEntityId = rawEditableDoc.cameraEntityId.trim();
+      }
+    } else if (options.initialEntities && options.initialEntities.length > 0) {
+      for (const ent of options.initialEntities) {
+        declaredEntities.push(EditableEntityBindingSchema.parse(ent));
+      }
+    }
+
+    if (!cameraEntityId) {
+      cameraEntityId = declaredEntities.find((e) => e.kind === "camera")?.entityId;
+    }
+
+    const defaultDoc = EditableDocumentViewSchema.parse({
+      schemaVersion: 1,
+      projectId: options.projectId,
+      engineId: options.engineId,
+      ...(options.skeletonId ? { skeletonId: options.skeletonId } : {}),
+      documentRevision: 0,
+      specs: parsedConfig.specs,
+      values: { ...parsedConfig.values },
+      entities: declaredEntities,
+      assetSlots: toAssetSlotBindings(parsedManifest),
+      ...(cameraEntityId ? { cameraEntityId } : {}),
+      updatedAt: new Date().toISOString(),
+    });
+
+    const journalPath = path.join(options.workspaceDir, SESSION_SUBDIR, JOURNAL_FILE);
+    const persisted = await tryReadJson<PersistedCreatorSessionJournal>(journalPath);
+    if (
+      persisted &&
+      persisted.schemaVersion === 1 &&
+      persisted.projectId === options.projectId
+    ) {
+      const parsedView = EditableDocumentViewSchema.safeParse(persisted.documentView);
+      if (parsedView.success) {
+        const restoredView = parsedView.data;
+        // Ensure latest asset slots and specs stay coherent while preserving draft values/entities
+        const mergedView = EditableDocumentViewSchema.parse({
+          ...restoredView,
+          engineId: options.engineId,
+          ...(options.skeletonId ? { skeletonId: options.skeletonId } : {}),
+          assetSlots:
+            restoredView.assetSlots.length > 0 ? restoredView.assetSlots : defaultDoc.assetSlots,
+        });
+        return new CreatorSession({
+          workspaceDir: options.workspaceDir,
+          projectId: options.projectId,
+          ...(options.projectSessionId ? { projectSessionId: options.projectSessionId } : {}),
+          projectSessionEpoch: options.projectSessionEpoch,
+          syncWorkspaceConfig: options.syncWorkspaceConfig === true,
+          baseConfig: parsedConfig,
+          documentView: mergedView,
+          documentRevision: Math.max(0, persisted.documentRevision),
+          activeRuntimeRevision: Math.max(0, persisted.activeRuntimeRevision),
+          lastStageAckRevision: Math.max(0, persisted.lastStageAckRevision),
+          dirty: Boolean(persisted.dirty),
+          lastCheckpointId: persisted.lastCheckpointId ?? null,
+          undoStack: Array.isArray(persisted.undoStack) ? persisted.undoStack : [],
+          redoStack: Array.isArray(persisted.redoStack) ? persisted.redoStack : [],
+          entityPatchOverlay:
+            persisted.entityPatchOverlay && typeof persisted.entityPatchOverlay === "object"
+              ? persisted.entityPatchOverlay
+              : {},
+        });
+      }
+    }
+
+    const session = new CreatorSession({
+      workspaceDir: options.workspaceDir,
+      projectId: options.projectId,
+      ...(options.projectSessionId ? { projectSessionId: options.projectSessionId } : {}),
+      projectSessionEpoch: options.projectSessionEpoch,
+      syncWorkspaceConfig: options.syncWorkspaceConfig === true,
+      baseConfig: parsedConfig,
+      documentView: defaultDoc,
+      documentRevision: 0,
+      activeRuntimeRevision: 0,
+      lastStageAckRevision: 0,
+      dirty: false,
+      lastCheckpointId: null,
+      undoStack: [],
+      redoStack: [],
+      entityPatchOverlay: {},
+    });
+    return session;
+  }
+
+  getEpoch(): number {
+    return this.projectSessionEpoch;
+  }
+
+  getProjectId(): string {
+    return this.projectId;
+  }
+
+  getDocumentRevision(): number {
+    return this.documentRevision;
+  }
+
+  isClosed(): boolean {
+    return this.closed;
+  }
+
+  close(): void {
+    this.closed = true;
+    this.listeners.clear();
+  }
+
+  subscribe(listener: (snapshot: CreatorSessionSnapshot) => void): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  private emitSnapshot(): void {
+    if (this.closed || this.listeners.size === 0) return;
+    const snap = this.getSnapshot();
+    for (const listener of this.listeners) {
+      try {
+        listener(snap);
+      } catch {
+        // Listener errors never corrupt session state.
+      }
+    }
+  }
+
+  getSnapshot(): CreatorSessionSnapshot {
+    return CreatorSessionSnapshotSchema.parse({
+      projectId: this.projectId,
+      ...(this.projectSessionId ? { projectSessionId: this.projectSessionId } : {}),
+      projectSessionEpoch: this.projectSessionEpoch,
+      documentRevision: this.documentRevision,
+      activeRuntimeRevision: this.activeRuntimeRevision,
+      lastStageAckRevision: this.lastStageAckRevision,
+      dirty: this.dirty,
+      canUndo: this.undoStack.length > 0,
+      canRedo: this.redoStack.length > 0,
+      undoCount: this.undoStack.length,
+      redoCount: this.redoStack.length,
+      lastCheckpointId: this.lastCheckpointId,
+      documentView: cloneDocumentView(this.documentView),
+    });
+  }
+
+  getEntityPatchOverlay(): Record<string, Record<string, EditPatchValue>> {
+    return structuredClone(this.entityPatchOverlay);
+  }
+
+  getConfigDraft(): GameConfig {
+    return GameConfigSchema.parse({
+      ...this.baseConfig,
+      specs: this.documentView.specs,
+      values: { ...this.documentView.values },
+    });
+  }
+
+  /**
+   * Merges runtime-projected entities (from `stage-bridge`) into the document view
+   * while preserving persisted draft overrides on top.
+   */
+  async syncRuntimeEntities(
+    entities: readonly RuntimeProjectedEntityInput[],
+    projectSessionEpoch = this.projectSessionEpoch,
+  ): Promise<CreatorSessionSnapshot> {
+    if (this.closed || projectSessionEpoch !== this.projectSessionEpoch) {
+      return this.getSnapshot();
+    }
+    const existingById = new Map(this.documentView.entities.map((e) => [e.entityId, e]));
+    let changed = false;
+
+    for (const raw of entities) {
+      const entityId = raw.objectId.trim();
+      if (!entityId) continue;
+      const existing = existingById.get(entityId);
+      const overlay = this.entityPatchOverlay[entityId] ?? {};
+      const incomingProps = raw.props ?? {};
+      const mergedProps: Record<string, EditPatchValue> = {
+        ...(existing?.props ?? {}),
+        ...incomingProps,
+        ...overlay,
+      };
+      const incomingEditableProps = raw.editableProps
+        ? raw.editableProps.map((spec) => ({
+            ...spec,
+            group: spec.group ?? (raw.kind === "camera" ? "camera" : "prop"),
+            applyPolicy: spec.applyPolicy ?? "live",
+            ...(spec.options ? { options: [...spec.options] } : {}),
+            ...(spec.aliases ? { aliases: [...spec.aliases] } : {}),
+          }))
+        : existing?.editableProps ?? [];
+
+      const binding = EditableEntityBindingSchema.parse({
+        entityId,
+        sceneId: raw.sceneId ?? existing?.sceneId ?? "main",
+        label: raw.label || existing?.label || entityId,
+        kind: raw.kind || existing?.kind || "prop",
+        ...(raw.parentId ?? existing?.parentId ? { parentId: raw.parentId ?? existing?.parentId } : {}),
+        tuningKeys: raw.tuningKeys?.length ? [...raw.tuningKeys] : existing?.tuningKeys ?? [],
+        assetSlotId: raw.assetSlotId !== undefined ? raw.assetSlotId : (existing?.assetSlotId ?? null),
+        editableProps: incomingEditableProps,
+        props: mergedProps,
+        ...(raw.aliases?.length
+          ? { aliases: [...raw.aliases] }
+          : existing?.aliases?.length
+            ? { aliases: [...existing.aliases] }
+            : {}),
+      });
+      existingById.set(entityId, binding);
+      changed = true;
+    }
+
+    if (changed) {
+      const mergedEntities = [...existingById.values()];
+      const cameraEntityId =
+        this.documentView.cameraEntityId ??
+        mergedEntities.find((e) => e.kind === "camera")?.entityId;
+      this.documentView = EditableDocumentViewSchema.parse({
+        ...this.documentView,
+        entities: mergedEntities,
+        ...(cameraEntityId ? { cameraEntityId } : {}),
+        updatedAt: new Date().toISOString(),
+      });
+      await this.persistAtomic();
+      this.emitSnapshot();
+    }
+    return this.getSnapshot();
+  }
+
+  private reject(
+    operationId: string,
+    rejectionCode: EditCommandRejectionCode,
+    reason: string,
+    impactScope: EditImpactScope,
+    applyPolicy: EditCommandApplyPolicy = "live",
+  ): DispatchEditCommandResponse {
+    const result = EditCommandResultSchema.parse({
+      status: "rejected",
+      operationId,
+      rejectionCode,
+      reason,
+      impactScope,
+      documentRevision: this.documentRevision,
+      requiresBuild: false,
+      applyPolicy,
+    });
+    return { result, snapshot: this.getSnapshot() };
+  }
+
+  async dispatchEditCommand(rawCmd: EditCommandInput): Promise<DispatchEditCommandResponse> {
+    const startMs = performance.now();
+    const parsed = EditCommandSchema.safeParse(rawCmd);
+    if (!parsed.success) {
+      const fallbackOpId =
+        rawCmd && typeof rawCmd === "object" && typeof (rawCmd as { operationId?: unknown }).operationId === "string"
+          ? ((rawCmd as { operationId: string }).operationId.trim() || "invalid-op")
+          : "invalid-op";
+      return this.reject(
+        fallbackOpId,
+        "INVALID_PATCH_VALUE",
+        parsed.error.issues.map((i) => i.message).join("; "),
+        "unknown",
+      );
+    }
+
+    const cmd = parsed.data;
+    const scope = impactScopeForTarget(cmd.target);
+
+    if (this.closed) {
+      return this.reject(cmd.operationId, "SESSION_CLOSED", "CreatorSession is closed", scope, cmd.applyPolicy);
+    }
+    if (cmd.projectSessionEpoch !== this.projectSessionEpoch) {
+      return this.reject(
+        cmd.operationId,
+        "STALE_EPOCH",
+        `Stale projectSessionEpoch=${cmd.projectSessionEpoch}; active epoch is ${this.projectSessionEpoch}`,
+        scope,
+        cmd.applyPolicy,
+      );
+    }
+
+    const existing = this.processedOpResults.get(cmd.operationId);
+    if (existing) {
+      return { result: existing, snapshot: this.getSnapshot() };
+    }
+
+    if (cmd.expectedDocumentRevision !== this.documentRevision) {
+      return this.reject(
+        cmd.operationId,
+        "REVISION_CONFLICT",
+        `Expected documentRevision=${cmd.expectedDocumentRevision}, actual=${this.documentRevision}`,
+        scope,
+        cmd.applyPolicy,
+      );
+    }
+
+    return this.applyValidatedCommand(cmd, { recordHistory: true, startMs });
+  }
+
+  private async applyValidatedCommand(
+    cmd: EditCommand,
+    opts: {
+      recordHistory: boolean;
+      startMs: number;
+    },
+  ): Promise<DispatchEditCommandResponse> {
+    const scope = impactScopeForTarget(cmd.target);
+    const normalizedPatch: EditPatchRecord = {};
+    const inversePatch: EditPatchRecord = {};
+    let effectivePolicy: EditCommandApplyPolicy = cmd.applyPolicy;
+
+    const nextValues = { ...this.documentView.values };
+    const nextEntities = this.documentView.entities.map((e) => ({
+      ...e,
+      props: { ...e.props },
+    }));
+    const nextSlots = this.documentView.assetSlots.map((s) => ({ ...s }));
+    const nextOverlay = structuredClone(this.entityPatchOverlay);
+
+    if (cmd.target.kind === "param") {
+      const specByKey = new Map(this.documentView.specs.map((s) => [s.key, s]));
+      for (const [key, rawVal] of Object.entries(cmd.patch)) {
+        if (cmd.target.key && key !== cmd.target.key) {
+          return this.reject(
+            cmd.operationId,
+            "UNDECLARED_PROP",
+            `Patch key "${key}" does not match targeted parameter "${cmd.target.key}"`,
+            "unknown",
+            cmd.applyPolicy,
+          );
+        }
+        const spec = specByKey.get(key);
+        if (!spec) {
+          return this.reject(
+            cmd.operationId,
+            "UNDECLARED_PROP",
+            `Undeclared tuning parameter "${key}"`,
+            "unknown",
+            cmd.applyPolicy,
+          );
+        }
+        const sanitized = sanitizeParamAgainstSpec(spec, rawVal);
+        if (!sanitized.ok) {
+          return this.reject(cmd.operationId, "INVALID_PATCH_VALUE", sanitized.reason, scope, cmd.applyPolicy);
+        }
+        const prevVal = nextValues[key] ?? spec.defaultValue;
+        normalizedPatch[key] = sanitized.value;
+        inversePatch[key] = prevVal;
+        nextValues[key] = sanitized.value;
+
+        // Keep any camera/entity mirrored prop synchronized when a tuning key changes.
+        for (const ent of nextEntities) {
+          if (ent.tuningKeys.includes(key) && ent.editableProps.some((p) => p.key === key)) {
+            ent.props[key] = sanitized.value;
+            nextOverlay[ent.entityId] = { ...(nextOverlay[ent.entityId] ?? {}), [key]: sanitized.value };
+          }
+        }
+      }
+    } else if (cmd.target.kind === "asset_slot") {
+      const slotTarget = cmd.target;
+      const slotIdx = nextSlots.findIndex((s) => s.slotId === slotTarget.slotId);
+      const boundEntity = slotTarget.entityId
+        ? nextEntities.find((e) => e.entityId === slotTarget.entityId)
+        : nextEntities.find((e) => e.assetSlotId === slotTarget.slotId);
+      if (slotIdx < 0 && !boundEntity) {
+        return this.reject(
+          cmd.operationId,
+          "UNDECLARED_TARGET",
+          `Undeclared asset slot "${slotTarget.slotId}"`,
+          "unknown",
+          cmd.applyPolicy,
+        );
+      }
+      const allowedSlotFields = new Set(["adoptedPath", "adoptedHash", "label"]);
+      const slot = slotIdx >= 0 ? nextSlots[slotIdx]! : null;
+      for (const [key, rawVal] of Object.entries(cmd.patch)) {
+        if (!allowedSlotFields.has(key) || typeof rawVal !== "string" || !rawVal.trim()) {
+          return this.reject(
+            cmd.operationId,
+            "INVALID_PATCH_VALUE",
+            `Invalid asset_slot patch field "${key}"`,
+            scope,
+            cmd.applyPolicy,
+          );
+        }
+        const cleanVal = rawVal.trim();
+        if (slot) {
+          const prev = (slot as Record<string, string>)[key] ?? "";
+          inversePatch[key] = prev;
+          (slot as Record<string, string>)[key] = cleanVal;
+        } else {
+          inversePatch[key] = null;
+        }
+        normalizedPatch[key] = cleanVal;
+      }
+    } else {
+      // entity_prop | camera | material | transform
+      const resolvedEntityId =
+        cmd.target.kind === "camera"
+          ? (cmd.target.entityId ?? cmd.target.cameraId ?? this.documentView.cameraEntityId ??
+              nextEntities.find((e) => e.kind === "camera")?.entityId)
+          : cmd.target.entityId;
+      const entity = resolvedEntityId
+        ? nextEntities.find((e) => e.entityId === resolvedEntityId)
+        : undefined;
+      if (!entity) {
+        return this.reject(
+          cmd.operationId,
+          "UNDECLARED_TARGET",
+          `Unknown entity target "${resolvedEntityId ?? "(none)"}"`,
+          "unknown",
+          cmd.applyPolicy,
+        );
+      }
+
+      const propSpecByKey = new Map(entity.editableProps.map((p) => [p.key, p]));
+      const paramSpecByKey = new Map(this.documentView.specs.map((s) => [s.key, s]));
+
+      for (const [key, rawVal] of Object.entries(cmd.patch)) {
+        const propSpec = propSpecByKey.get(key);
+        if (propSpec) {
+          const sanitized = sanitizePropAgainstSpec(propSpec, rawVal);
+          if (!sanitized.ok) {
+            return this.reject(cmd.operationId, "INVALID_PATCH_VALUE", sanitized.reason, scope, cmd.applyPolicy);
+          }
+          const prevVal =
+            Object.hasOwn(entity.props, key)
+              ? entity.props[key]!
+              : (propSpec.defaultValue ?? (propSpec.type === "boolean" ? false : propSpec.type === "number" ? (propSpec.min ?? 0) : ""));
+          normalizedPatch[key] = sanitized.value;
+          inversePatch[key] = prevVal;
+          entity.props[key] = sanitized.value;
+          nextOverlay[entity.entityId] = {
+            ...(nextOverlay[entity.entityId] ?? {}),
+            [key]: sanitized.value,
+          };
+          if (propSpec.applyPolicy === "next_restart") {
+            effectivePolicy = "next_restart";
+          }
+          // Mirror into config values when the key is also a declared tuning spec.
+          const mirroredParam = paramSpecByKey.get(key);
+          if (mirroredParam && (typeof sanitized.value === "number" || typeof sanitized.value === "boolean")) {
+            nextValues[key] = sanitized.value;
+          }
+          continue;
+        }
+
+        // Allow camera target to patch declared tuningKeys bound to the camera entity
+        if (cmd.target.kind === "camera" && entity.tuningKeys.includes(key)) {
+          const paramSpec = paramSpecByKey.get(key);
+          if (paramSpec) {
+            const sanitized = sanitizeParamAgainstSpec(paramSpec, rawVal);
+            if (!sanitized.ok) {
+              return this.reject(cmd.operationId, "INVALID_PATCH_VALUE", sanitized.reason, scope, cmd.applyPolicy);
+            }
+            const prevVal = nextValues[key] ?? paramSpec.defaultValue;
+            normalizedPatch[key] = sanitized.value;
+            inversePatch[key] = prevVal;
+            nextValues[key] = sanitized.value;
+            entity.props[key] = sanitized.value;
+            nextOverlay[entity.entityId] = {
+              ...(nextOverlay[entity.entityId] ?? {}),
+              [key]: sanitized.value,
+            };
+            continue;
+          }
+        }
+
+        return this.reject(
+          cmd.operationId,
+          "UNDECLARED_PROP",
+          `Property "${key}" is not declared on entity "${entity.entityId}"`,
+          "unknown",
+          cmd.applyPolicy,
+        );
+      }
+    }
+
+    // Check if any value actually changed
+    let hasChange = false;
+    for (const [key, nextVal] of Object.entries(normalizedPatch)) {
+      if (!Object.is(inversePatch[key], nextVal)) {
+        hasChange = true;
+        break;
+      }
+    }
+
+    if (!hasChange) {
+      const noOpInverse: EditCommand = EditCommandSchema.parse({
+        operationId: `inv-${cmd.operationId}`,
+        projectSessionEpoch: this.projectSessionEpoch,
+        expectedDocumentRevision: this.documentRevision,
+        target: cmd.target,
+        patch: inversePatch,
+        applyPolicy: effectivePolicy,
+        source: "undo_redo",
+        ...(cmd.label ? { label: cmd.label } : {}),
+      });
+      const result = EditCommandResultSchema.parse({
+        status: "accepted",
+        operationId: cmd.operationId,
+        normalizedPatch,
+        inverseCommand: noOpInverse,
+        impactScope: scope,
+        documentRevision: this.documentRevision,
+        requiresBuild: false,
+        applyPolicy: effectivePolicy,
+        coalesced: true,
+        persistedMs: Math.round((performance.now() - opts.startMs) * 100) / 100,
+      });
+      this.processedOpResults.set(cmd.operationId, result);
+      return { result, snapshot: this.getSnapshot() };
+    }
+
+    const nextRevision = this.documentRevision + 1;
+    this.documentRevision = nextRevision;
+    this.dirty = true;
+    this.entityPatchOverlay = nextOverlay;
+    this.documentView = EditableDocumentViewSchema.parse({
+      ...this.documentView,
+      documentRevision: nextRevision,
+      values: nextValues,
+      entities: nextEntities,
+      assetSlots: nextSlots,
+      updatedAt: new Date().toISOString(),
+    });
+
+    const normalizedForward: EditCommand = EditCommandSchema.parse({
+      ...cmd,
+      patch: normalizedPatch,
+      applyPolicy: effectivePolicy,
+    });
+    const inverseCommand: EditCommand = EditCommandSchema.parse({
+      operationId: `inv-${cmd.operationId}`,
+      projectSessionEpoch: this.projectSessionEpoch,
+      expectedDocumentRevision: nextRevision,
+      target: cmd.target,
+      patch: inversePatch,
+      applyPolicy: effectivePolicy,
+      source: "undo_redo",
+      ...(cmd.label ? { label: `Undo: ${cmd.label}` } : {}),
+    });
+
+    let coalesced = false;
+    if (opts.recordHistory) {
+      const targetKey = targetIdentityKey(cmd.target);
+      const top = this.undoStack.at(-1);
+      if (
+        cmd.coalesceKey &&
+        top &&
+        top.coalesceKey === cmd.coalesceKey &&
+        top.targetKey === targetKey
+      ) {
+        // Coalesce rapid drags into 1 undo step: keep original pre-drag inverse patch for touched keys!
+        const mergedInversePatch: EditPatchRecord = { ...inversePatch, ...top.inverseCommand.patch };
+        const mergedForwardPatch: EditPatchRecord = { ...top.forwardCommand.patch, ...normalizedPatch };
+        this.undoStack[this.undoStack.length - 1] = {
+          coalesceKey: cmd.coalesceKey,
+          targetKey,
+          forwardCommand: EditCommandSchema.parse({
+            ...normalizedForward,
+            patch: mergedForwardPatch,
+          }),
+          inverseCommand: EditCommandSchema.parse({
+            ...top.inverseCommand,
+            expectedDocumentRevision: nextRevision,
+            patch: mergedInversePatch,
+          }),
+        };
+        coalesced = true;
+      } else {
+        this.undoStack.push({
+          ...(cmd.coalesceKey ? { coalesceKey: cmd.coalesceKey } : {}),
+          targetKey,
+          forwardCommand: normalizedForward,
+          inverseCommand,
+        });
+        if (this.undoStack.length > MAX_UNDO_ENTRIES) {
+          this.undoStack.splice(0, this.undoStack.length - MAX_UNDO_ENTRIES);
+        }
+      }
+      this.redoStack = [];
+    }
+
+    await this.persistAtomic();
+    const persistedMs = Math.round((performance.now() - opts.startMs) * 100) / 100;
+
+    const result = EditCommandResultSchema.parse({
+      status: "accepted",
+      operationId: cmd.operationId,
+      normalizedPatch,
+      inverseCommand,
+      impactScope: scope,
+      documentRevision: nextRevision,
+      requiresBuild: false,
+      applyPolicy: effectivePolicy,
+      ...(coalesced ? { coalesced: true } : {}),
+      persistedMs,
+    });
+    this.processedOpResults.set(cmd.operationId, result);
+    this.emitSnapshot();
+    return { result, snapshot: this.getSnapshot() };
+  }
+
+  async undo(
+    projectSessionEpoch = this.projectSessionEpoch,
+  ): Promise<DispatchEditCommandResponse & { appliedCommand?: EditCommand }> {
+    const startMs = performance.now();
+    const opId = `undo-${randomUUID().slice(0, 8)}`;
+    if (this.closed) {
+      return this.reject(opId, "SESSION_CLOSED", "CreatorSession is closed", "unknown");
+    }
+    if (projectSessionEpoch !== this.projectSessionEpoch) {
+      return this.reject(
+        opId,
+        "STALE_EPOCH",
+        `Stale projectSessionEpoch=${projectSessionEpoch}; active epoch is ${this.projectSessionEpoch}`,
+        "unknown",
+      );
+    }
+    const entry = this.undoStack.pop();
+    if (!entry) {
+      return this.reject(opId, "NO_OP", "Nothing to undo", "unknown");
+    }
+    const commandToRun: EditCommand = EditCommandSchema.parse({
+      ...entry.inverseCommand,
+      operationId: opId,
+      projectSessionEpoch: this.projectSessionEpoch,
+      expectedDocumentRevision: this.documentRevision,
+      source: "undo_redo",
+    });
+    const outcome = await this.applyValidatedCommand(commandToRun, { recordHistory: false, startMs });
+    if (outcome.result.status !== "accepted") {
+      this.undoStack.push(entry);
+      return outcome;
+    }
+    this.redoStack.push(entry);
+    await this.persistAtomic();
+    this.emitSnapshot();
+    return {
+      result: outcome.result,
+      snapshot: this.getSnapshot(),
+      appliedCommand: commandToRun,
+    };
+  }
+
+  async redo(
+    projectSessionEpoch = this.projectSessionEpoch,
+  ): Promise<DispatchEditCommandResponse & { appliedCommand?: EditCommand }> {
+    const startMs = performance.now();
+    const opId = `redo-${randomUUID().slice(0, 8)}`;
+    if (this.closed) {
+      return this.reject(opId, "SESSION_CLOSED", "CreatorSession is closed", "unknown");
+    }
+    if (projectSessionEpoch !== this.projectSessionEpoch) {
+      return this.reject(
+        opId,
+        "STALE_EPOCH",
+        `Stale projectSessionEpoch=${projectSessionEpoch}; active epoch is ${this.projectSessionEpoch}`,
+        "unknown",
+      );
+    }
+    const entry = this.redoStack.pop();
+    if (!entry) {
+      return this.reject(opId, "NO_OP", "Nothing to redo", "unknown");
+    }
+    const commandToRun: EditCommand = EditCommandSchema.parse({
+      ...entry.forwardCommand,
+      operationId: opId,
+      projectSessionEpoch: this.projectSessionEpoch,
+      expectedDocumentRevision: this.documentRevision,
+      source: "undo_redo",
+    });
+    const outcome = await this.applyValidatedCommand(commandToRun, { recordHistory: false, startMs });
+    if (outcome.result.status !== "accepted") {
+      this.redoStack.push(entry);
+      return outcome;
+    }
+    this.undoStack.push(entry);
+    await this.persistAtomic();
+    this.emitSnapshot();
+    return {
+      result: outcome.result,
+      snapshot: this.getSnapshot(),
+      appliedCommand: commandToRun,
+    };
+  }
+
+  async ackStageRevision(input: AckStageRevisionInput): Promise<AckStageRevisionResult> {
+    const ack = StagePatchAckSchema.parse({
+      ok: input.ok,
+      ...(input.operationId ? { operationId: input.operationId } : {}),
+      appliedRevision: input.appliedRevision,
+      ...(input.entityId ? { entityId: input.entityId } : {}),
+      appliedProps: input.appliedProps ?? {},
+      applyPolicy: input.applyPolicy ?? "live",
+      ...(input.error ? { error: input.error } : {}),
+    });
+
+    if (this.closed) {
+      return { accepted: false, reason: "SESSION_CLOSED", ack, snapshot: this.getSnapshot() };
+    }
+    if (input.projectSessionEpoch !== this.projectSessionEpoch) {
+      return { accepted: false, reason: "STALE_EPOCH", ack, snapshot: this.getSnapshot() };
+    }
+    if (!ack.ok) {
+      return {
+        accepted: false,
+        reason: ack.error ?? "STAGE_PATCH_REJECTED",
+        ack,
+        snapshot: this.getSnapshot(),
+      };
+    }
+    if (ack.appliedRevision > this.documentRevision) {
+      return {
+        accepted: false,
+        reason: `Stage ACK revision ${ack.appliedRevision} exceeds documentRevision ${this.documentRevision}`,
+        ack,
+        snapshot: this.getSnapshot(),
+      };
+    }
+    if (ack.appliedRevision < this.lastStageAckRevision) {
+      return {
+        accepted: false,
+        reason: `Ignored late/out-of-order stage ACK revision ${ack.appliedRevision} < ${this.lastStageAckRevision}`,
+        ack,
+        snapshot: this.getSnapshot(),
+      };
+    }
+
+    const changed =
+      ack.appliedRevision !== this.lastStageAckRevision ||
+      (ack.applyPolicy === "live" && ack.appliedRevision !== this.activeRuntimeRevision);
+
+    this.lastStageAckRevision = ack.appliedRevision;
+    if (ack.applyPolicy === "live") {
+      this.activeRuntimeRevision = ack.appliedRevision;
+    }
+    if (changed) {
+      await this.persistAtomic();
+      this.emitSnapshot();
+    }
+    return { accepted: true, ack, snapshot: this.getSnapshot() };
+  }
+
+  async createCheckpoint(opts: CreateCheckpointOptions = {}): Promise<CreatorCheckpointResult> {
+    const startMs = performance.now();
+    if (this.closed) {
+      return CreatorCheckpointResultSchema.parse({
+        ok: false,
+        documentRevision: this.documentRevision,
+        committedRevision: null,
+        persistedMs: Math.round((performance.now() - startMs) * 100) / 100,
+        snapshot: this.getSnapshot(),
+        reason: "CreatorSession is closed",
+      });
+    }
+    if (
+      opts.projectSessionEpoch !== undefined &&
+      opts.projectSessionEpoch !== this.projectSessionEpoch
+    ) {
+      return CreatorCheckpointResultSchema.parse({
+        ok: false,
+        documentRevision: this.documentRevision,
+        committedRevision: null,
+        persistedMs: Math.round((performance.now() - startMs) * 100) / 100,
+        snapshot: this.getSnapshot(),
+        reason: `Stale projectSessionEpoch=${opts.projectSessionEpoch}`,
+      });
+    }
+
+    const configDraft = this.getConfigDraft();
+    const overlay = this.getEntityPatchOverlay();
+    let sourceRev: string | undefined;
+    let committedRevision: number | null = null;
+    if (opts.persistToCas) {
+      const casOutcome = await opts.persistToCas({
+        configDraft,
+        entityPatchOverlay: overlay,
+        documentView: cloneDocumentView(this.documentView),
+      });
+      sourceRev = casOutcome.sourceRev;
+      committedRevision = casOutcome.committedRevision;
+    }
+
+    const checkpointId = `chk-${this.documentRevision}-${randomUUID().slice(0, 8)}`;
+    const checkpointsPath = path.join(this.sessionDir, CHECKPOINTS_FILE);
+    const existing = (await tryReadJson<CreatorCheckpointRecord[]>(checkpointsPath)) ?? [];
+    const record: CreatorCheckpointRecord = {
+      checkpointId,
+      projectId: this.projectId,
+      documentRevision: this.documentRevision,
+      ...(sourceRev ? { sourceRev } : {}),
+      committedRevision,
+      ...(opts.label ? { label: opts.label } : {}),
+      createdAt: new Date().toISOString(),
+    };
+    existing.push(record);
+
+    this.lastCheckpointId = checkpointId;
+    this.dirty = false;
+    this.baseConfig = structuredClone(configDraft);
+
+    await this.enqueuePersist(async () => {
+      await atomicWriteJson(checkpointsPath, existing);
+      await this.writeJournalFilesLocked();
+    });
+    this.emitSnapshot();
+
+    return CreatorCheckpointResultSchema.parse({
+      ok: true,
+      checkpointId,
+      documentRevision: this.documentRevision,
+      committedRevision,
+      persistedMs: Math.round((performance.now() - startMs) * 100) / 100,
+      snapshot: this.getSnapshot(),
+    });
+  }
+
+  private enqueuePersist(task: () => Promise<void>): Promise<void> {
+    const next = this.persistChain.then(task, task);
+    this.persistChain = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  }
+
+  private async writeJournalFilesLocked(): Promise<void> {
+    const journal: PersistedCreatorSessionJournal = {
+      schemaVersion: 1,
+      projectId: this.projectId,
+      documentRevision: this.documentRevision,
+      activeRuntimeRevision: this.activeRuntimeRevision,
+      lastStageAckRevision: this.lastStageAckRevision,
+      dirty: this.dirty,
+      lastCheckpointId: this.lastCheckpointId,
+      documentView: cloneDocumentView(this.documentView),
+      undoStack: structuredClone(this.undoStack),
+      redoStack: structuredClone(this.redoStack),
+      entityPatchOverlay: structuredClone(this.entityPatchOverlay),
+      updatedAt: new Date().toISOString(),
+    };
+    const configDraft = this.getConfigDraft();
+    await Promise.all([
+      atomicWriteJson(path.join(this.sessionDir, JOURNAL_FILE), journal),
+      atomicWriteJson(path.join(this.sessionDir, CONFIG_DRAFT_FILE), configDraft),
+      atomicWriteJson(path.join(this.sessionDir, ENTITY_PATCHES_FILE), this.entityPatchOverlay),
+      ...(this.syncWorkspaceConfig
+        ? [atomicWriteJson(path.join(this.workspaceDir, "src", "config.json"), configDraft)]
+        : []),
+    ]);
+  }
+
+  private persistAtomic(): Promise<void> {
+    return this.enqueuePersist(() => this.writeJournalFilesLocked());
+  }
+}

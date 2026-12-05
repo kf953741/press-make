@@ -2078,3 +2078,136 @@ it("eliminates engine plugin hydration startup races, re-hydrates across worker 
     await rm(root, { recursive: true, force: true });
   }
 });
+
+it("routes all Phase 1 CreatorSession IPC channels with active session fencing and subframe rejection", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "pressmake-creator-session-ipc-"));
+  const frame = { url: WORKBENCH_ORIGIN + "/index.html" };
+  const sender = Object.assign(new EventEmitter(), {
+    mainFrame: frame,
+    isDestroyed: () => false,
+    beginFrameSubscription: vi.fn(),
+    endFrameSubscription: vi.fn(),
+  });
+  const projectSessionId = "33333333-3333-4333-8333-333333333333";
+  const staleSessionId = "44444444-4444-4444-8444-444444444444";
+  const baseReq = { projectId: "proj-session", projectSessionId };
+  const invoke = (channel: string, args: unknown) => handlers.get(channel)!({ sender, senderFrame: frame }, args);
+
+  const call = vi.fn(async (method: string, payload?: unknown, timeoutMs?: number) => {
+    if (method === "openProject") {
+      return {
+        project: {
+          projectId: baseReq.projectId,
+          name: "Session Test",
+          engineId: "three-3d",
+          skeletonId: "skyward-drift",
+          createdAt: "2026-01-01",
+        },
+        projectSessionId,
+        workspaceDir: root,
+      };
+    }
+    return { ok: true, method, payload, timeoutMs };
+  });
+
+  const controller = registerDesktopIpc({
+    mainWindow: { isDestroyed: () => false, webContents: sender } as unknown as BrowserWindow,
+    worker: { call, onEvent: () => () => {} } as unknown as StudioWorkerBridge,
+    secretStore: new InMemorySecretStore(),
+    isPackaged: false,
+    managedProjectsRoot: root,
+  });
+
+  try {
+    await controller.authorizeProjectDir(root);
+    await invoke(IPC_CHANNELS.openProject, { projectDir: root });
+
+    // Stale projectSessionId and non-main subframes MUST be rejected across CreatorSession IPCs
+    await expect(
+      invoke(IPC_CHANNELS.getCreatorSessionState, { projectId: baseReq.projectId, projectSessionId: staleSessionId }),
+    ).rejects.toThrow(/session has changed/i);
+    await expect(
+      handlers.get(IPC_CHANNELS.dispatchEditCommand)!({ sender, senderFrame: { ...frame } }, {
+        ...baseReq,
+        command: {
+          operationId: "op-subframe",
+          projectSessionEpoch: 1,
+          expectedDocumentRevision: 0,
+          target: { kind: "param", key: "topSpeed" },
+          patch: { topSpeed: 42 },
+          applyPolicy: "live",
+          source: "slider",
+        },
+      }),
+    ).rejects.toThrow(/non-main subframe/i);
+
+    // Happy paths forward cleanly to worker with authoritative projectSessionId
+    await expect(invoke(IPC_CHANNELS.getCreatorSessionState, baseReq)).resolves.toMatchObject({
+      ok: true,
+      method: "getCreatorSessionState",
+    });
+
+    const editCommand = {
+      operationId: "op-1",
+      projectSessionEpoch: 1,
+      expectedDocumentRevision: 0,
+      target: { kind: "camera", entityId: "main-camera" },
+      patch: { chaseDistance: 5.0 },
+      applyPolicy: "live",
+      source: "inspector",
+    };
+    await expect(
+      invoke(IPC_CHANNELS.dispatchEditCommand, { ...baseReq, command: editCommand }),
+    ).resolves.toMatchObject({ ok: true, method: "dispatchEditCommand" });
+
+    await expect(
+      invoke(IPC_CHANNELS.ackStageRevision, {
+        ...baseReq,
+        projectSessionEpoch: 1,
+        appliedRevision: 1,
+        ok: true,
+        operationId: "op-1",
+        entityId: "main-camera",
+        appliedProps: { chaseDistance: 5.0 },
+        applyPolicy: "live",
+      }),
+    ).resolves.toMatchObject({ ok: true, method: "ackStageRevision" });
+
+    await expect(
+      invoke(IPC_CHANNELS.undoEditCommand, { ...baseReq, projectSessionEpoch: 1 }),
+    ).resolves.toMatchObject({ ok: true, method: "undoEditCommand" });
+
+    await expect(
+      invoke(IPC_CHANNELS.redoEditCommand, { ...baseReq, projectSessionEpoch: 1 }),
+    ).resolves.toMatchObject({ ok: true, method: "redoEditCommand" });
+
+    await expect(
+      invoke(IPC_CHANNELS.createCreatorCheckpoint, { ...baseReq, label: "Save draft", promoteToRevision: false }),
+    ).resolves.toMatchObject({ ok: true, method: "createCreatorCheckpoint", timeoutMs: 30_000 });
+
+    await expect(
+      invoke(IPC_CHANNELS.createCreatorCheckpoint, { ...baseReq, label: "Promote", promoteToRevision: true }),
+    ).resolves.toMatchObject({ ok: true, method: "createCreatorCheckpoint", timeoutMs: 180_000 });
+
+    await expect(
+      invoke(IPC_CHANNELS.resolveDeclaredNaturalLanguageEdit, {
+        ...baseReq,
+        text: "把追尾镜头拉近一点",
+        selectedEntityId: "main-camera",
+      }),
+    ).resolves.toMatchObject({ ok: true, method: "resolveDeclaredNaturalLanguageEdit", timeoutMs: 15_000 });
+
+    expect(call).toHaveBeenCalledWith("getCreatorSessionState", { ...baseReq }, 30_000);
+    expect(call).toHaveBeenCalledWith("dispatchEditCommand", { ...baseReq, command: editCommand }, 30_000);
+    expect(call).toHaveBeenCalledWith("undoEditCommand", { ...baseReq, projectSessionEpoch: 1 }, 30_000);
+    expect(call).toHaveBeenCalledWith("redoEditCommand", { ...baseReq, projectSessionEpoch: 1 }, 30_000);
+    expect(call).toHaveBeenCalledWith(
+      "resolveDeclaredNaturalLanguageEdit",
+      { ...baseReq, text: "把追尾镜头拉近一点", selectedEntityId: "main-camera" },
+      15_000,
+    );
+  } finally {
+    controller.dispose();
+    await rm(root, { recursive: true, force: true });
+  }
+});

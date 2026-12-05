@@ -22,6 +22,7 @@ import {
   type RestrictedWorkspaceOps,
 } from "@pressmake/core";
 import { startSealedArtifactServer, type SealedArtifactServer } from "@pressmake/playtest/kernel";
+import type { CompilationReceiptCache } from "./session/compilation-receipt-cache.js";
 
 export interface DraftPreviewEdit {
   path: string;
@@ -45,6 +46,7 @@ export interface BuildDraftPreviewParams {
   preferredPort?: number;
   edits?: readonly DraftPreviewEdit[];
   tuningPatch?: Record<string, number | boolean>;
+  compilationCache?: CompilationReceiptCache;
   buildTimeoutMs?: number;
   signal?: AbortSignal;
 }
@@ -296,24 +298,46 @@ export class DraftPreviewManager {
       await params.engine.prepareCandidateWorkspace?.(staging.stagingWorkspace);
       buildController.signal.throwIfAborted();
 
-      const validation = await params.engine.validate(staging.stagingWorkspace, limits);
-      if (isSuperseded()) {
-        return supersededResult();
-      }
-      if (!validation.ok) {
-        const errDetails = validation.issues
-          .filter((i) => i.severity === "error")
-          .map((i) => `${i.code}: ${i.message}`);
-        throw new Error(`Draft validation failed: ${errDetails.join("; ") || "unknown validation error"}`);
-      }
+      let validation;
+      let rawBuilt: BuiltArtifact;
+      if (params.compilationCache) {
+        const compiled = await params.compilationCache.validateAndBuildWithReceipt(
+          params.engine,
+          staging.stagingWorkspace,
+          staging.stagingOutDir,
+          limits,
+        );
+        if (isSuperseded()) {
+          return supersededResult();
+        }
+        validation = compiled.validation;
+        if (!validation.ok || !compiled.artifact) {
+          const errDetails = validation.issues
+            .filter((i) => i.severity === "error")
+            .map((i) => `${i.code}: ${i.message}`);
+          throw new Error(`Draft validation failed: ${errDetails.join("; ") || "unknown validation error"}`);
+        }
+        rawBuilt = compiled.artifact;
+      } else {
+        validation = await params.engine.validate(staging.stagingWorkspace, limits);
+        if (isSuperseded()) {
+          return supersededResult();
+        }
+        if (!validation.ok) {
+          const errDetails = validation.issues
+            .filter((i) => i.severity === "error")
+            .map((i) => `${i.code}: ${i.message}`);
+          throw new Error(`Draft validation failed: ${errDetails.join("; ") || "unknown validation error"}`);
+        }
 
-      const rawBuilt = await params.engine.build(
-        staging.stagingWorkspace,
-        staging.stagingOutDir,
-        limits,
-      );
-      if (isSuperseded()) {
-        return supersededResult();
+        rawBuilt = await params.engine.build(
+          staging.stagingWorkspace,
+          staging.stagingOutDir,
+          limits,
+        );
+        if (isSuperseded()) {
+          return supersededResult();
+        }
       }
 
       // Cryptographically verify raw build output and seal into isolated temp draft dir (never mutating CAS!).

@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { startDirectorArtwork } from "./director-artwork.js";
+import type { CompilationReceiptCache } from "../session/compilation-receipt-cache.js";
 import {
   DesignConstraintsSchema,
   EnhancePromptRequestSchema,
@@ -655,6 +656,7 @@ export async function buildCandidateInspectionOp(
   tmpBase: string,
   signal?: AbortSignal,
   prepareSnapshot?: (workspaceDir: string) => Promise<void>,
+  compilationCache?: CompilationReceiptCache,
 ): Promise<{ artifact: BuiltArtifact; design: DesignConstraints } | { errors: string[] }> {
   const workCopy = path.join(tmpBase, "work");
   await copyTrackedWorkspace(candidateWorkspaceDir, workCopy, signal);
@@ -662,6 +664,26 @@ export async function buildCandidateInspectionOp(
   await ctx.engine.prepareCandidateWorkspace?.(workCopy);
   signal?.throwIfAborted();
   const limits = signal ? { signal } : {};
+  const outDir = path.join(tmpBase, "out");
+  if (compilationCache) {
+    const compiled = await compilationCache.validateAndBuildWithReceipt(
+      ctx.engine,
+      workCopy,
+      outDir,
+      { timeoutMs: 120_000, ...limits },
+    );
+    if (!compiled.validation.ok || !compiled.artifact) {
+      return {
+        errors: compiled.validation.issues
+          .filter((i) => i.severity === "error")
+          .map((i) => `${i.code}: ${i.message}`),
+      };
+    }
+    return {
+      design: DesignConstraintsSchema.parse(JSON.parse(await readFile(path.join(workCopy, "design-constraints.json"), "utf8"))),
+      artifact: compiled.artifact,
+    };
+  }
   const validation = await ctx.engine.validate(workCopy, { timeoutMs: 30_000, ...limits });
   if (!validation.ok) {
     return {
@@ -670,7 +692,7 @@ export async function buildCandidateInspectionOp(
   }
   return {
     design: DesignConstraintsSchema.parse(JSON.parse(await readFile(path.join(workCopy, "design-constraints.json"), "utf8"))),
-    artifact: await ctx.engine.build(workCopy, path.join(tmpBase, "out"), { timeoutMs: 120_000, ...limits }),
+    artifact: await ctx.engine.build(workCopy, outDir, { timeoutMs: 120_000, ...limits }),
   };
 }
 
@@ -688,7 +710,7 @@ export async function simulateCandidateWorkspaceOp(
   signal?.throwIfAborted();
   const tmpBase = await mkdtemp(path.join(os.tmpdir(), "pm-inturn-sim-"));
   try {
-    const built = await buildCandidateInspectionOp(ctx, params.candidateWorkspaceDir, tmpBase, signal);
+    const built = await buildCandidateInspectionOp(ctx, params.candidateWorkspaceDir, tmpBase, signal, undefined, host.compilationCache);
     if ("errors" in built) throw new Error(`Candidate validation failed: ${built.errors.join("; ")}`);
     signal?.throwIfAborted();
     return await simulator({
@@ -741,7 +763,7 @@ export async function playtestCandidateWorkspaceOp(
   const evDir = path.join(tmpBase, "evidence");
   let retained = false;
   try {
-    const candidate = await buildCandidateInspectionOp(ctx, params.candidateWorkspaceDir, tmpBase, params.signal, params.prepareSnapshot);
+    const candidate = await buildCandidateInspectionOp(ctx, params.candidateWorkspaceDir, tmpBase, params.signal, params.prepareSnapshot, host.compilationCache);
     if ("errors" in candidate) {
       const errs = candidate.errors;
       return {
@@ -928,7 +950,7 @@ export async function handlePlaySessionActionOp(
       let tmpBase: string | undefined;
       try {
         tmpBase = await mkdtemp(path.join(os.tmpdir(), "pm-host-playsess-"));
-        const candidate = await buildCandidateInspectionOp(ctx, candidateWorkspaceDir, tmpBase, signal, turnContext?.beforeBuild);
+        const candidate = await buildCandidateInspectionOp(ctx, candidateWorkspaceDir, tmpBase, signal, turnContext?.beforeBuild, host.compilationCache);
         if ("errors" in candidate) {
           await rm(tmpBase, { recursive: true, force: true }).catch(() => {});
           const errs = candidate.errors;

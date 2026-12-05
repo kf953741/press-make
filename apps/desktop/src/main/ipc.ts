@@ -18,16 +18,19 @@ import {
   withExclusiveWorkspaceLock,
 } from "@pressmake/core";
 import {
+  AckStageRevisionRequestSchema,
   AdoptInlineGeneratedImageRequestSchema,
   CancelActiveTurnRequestSchema,
   CheckWorkspacePixelArtRequestSchema,
   CompactChatSessionRequestSchema,
   ConvertBlendToGlbRequestSchema,
+  CreateCreatorCheckpointRequestSchema,
   UseAssetFromLibraryRequestSchema,
   CreateProjectRequestSchema,
   DeleteProjectSkillRequestSchema,
   DeleteProviderSecretRequestSchema,
   DeleteDeploySecretRequestSchema,
+  DispatchEditCommandRequestSchema,
   DEPLOY_CREDENTIAL_PROVIDER_IDS,
   DEFAULT_CLOUDFLARE_API_BASE,
   DEFAULT_GITHUB_API_BASE,
@@ -39,6 +42,7 @@ import {
   GenerateProcedural3DPropRequestSchema,
   GenerateTtsAssetRequestSchema,
   GetChatHistoryRequestSchema,
+  GetCreatorSessionStateRequestSchema,
   GetProjectStorageStatsRequestSchema,
   GetRevisionEvidenceRequestSchema,
   GetRevisionSummaryRequestSchema,
@@ -52,8 +56,10 @@ import {
   PruneProjectCacheRequestSchema,
   ReadWorkspaceFileRequestSchema,
   ReadWorkspaceMediaAssetRequestSchema,
+  RedoEditCommandRequestSchema,
   RenameProjectRequestSchema,
   ResetChatSessionRequestSchema,
+  ResolveDeclaredNaturalLanguageEditRequestSchema,
   ResolveExternalWorkspaceChangesRequestSchema,
   RunFullShipVerificationRequestSchema,
   STUDIO_ENGINE_CATALOG,
@@ -70,6 +76,7 @@ import {
   SubmitRollbackRequestSchema,
   SubmitTuningSaveRequestSchema,
   SynthesizeProceduralAudioRequestSchema,
+  UndoEditCommandRequestSchema,
   UpdateArtDirectionRequestSchema,
   UpdateLockedRulesRequestSchema,
   ByoZipDeployAdapter,
@@ -831,6 +838,48 @@ export function registerDesktopIpc(params: {
     const req = SubmitTuningSaveRequestSchema.parse(rawReq);
     const projectSessionId = currentSessionFor(req);
     return params.worker.call("submitTuningSave", { ...req, projectSessionId });
+  });
+
+  handle(IPC_CHANNELS.getCreatorSessionState, (_ev, rawReq) => {
+    const req = GetCreatorSessionStateRequestSchema.parse(rawReq);
+    const projectSessionId = currentSessionFor(req);
+    return params.worker.call("getCreatorSessionState", { ...req, projectSessionId }, 30_000);
+  });
+
+  handle(IPC_CHANNELS.dispatchEditCommand, (_ev, rawReq) => {
+    const req = DispatchEditCommandRequestSchema.parse(rawReq);
+    const projectSessionId = currentSessionFor(req);
+    return params.worker.call("dispatchEditCommand", { ...req, projectSessionId }, 30_000);
+  });
+
+  handle(IPC_CHANNELS.ackStageRevision, (_ev, rawReq) => {
+    const req = AckStageRevisionRequestSchema.parse(rawReq);
+    const projectSessionId = currentSessionFor(req);
+    return params.worker.call("ackStageRevision", { ...req, projectSessionId }, 30_000);
+  });
+
+  handle(IPC_CHANNELS.undoEditCommand, (_ev, rawReq) => {
+    const req = UndoEditCommandRequestSchema.parse(rawReq);
+    const projectSessionId = currentSessionFor(req);
+    return params.worker.call("undoEditCommand", { ...req, projectSessionId }, 30_000);
+  });
+
+  handle(IPC_CHANNELS.redoEditCommand, (_ev, rawReq) => {
+    const req = RedoEditCommandRequestSchema.parse(rawReq);
+    const projectSessionId = currentSessionFor(req);
+    return params.worker.call("redoEditCommand", { ...req, projectSessionId }, 30_000);
+  });
+
+  handle(IPC_CHANNELS.createCreatorCheckpoint, (_ev, rawReq) => {
+    const req = CreateCreatorCheckpointRequestSchema.parse(rawReq);
+    const projectSessionId = currentSessionFor(req);
+    return params.worker.call("createCreatorCheckpoint", { ...req, projectSessionId }, req.promoteToRevision ? 180_000 : 30_000);
+  });
+
+  handle(IPC_CHANNELS.resolveDeclaredNaturalLanguageEdit, (_ev, rawReq) => {
+    const req = ResolveDeclaredNaturalLanguageEditRequestSchema.parse(rawReq);
+    const projectSessionId = currentSessionFor(req);
+    return params.worker.call("resolveDeclaredNaturalLanguageEdit", { ...req, projectSessionId }, 15_000);
   });
 
   handle(IPC_CHANNELS.submitRollback, (_ev, rawReq) => {

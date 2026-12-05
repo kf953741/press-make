@@ -27,6 +27,16 @@ const api = {
   stopLanPreview: () => ipcRenderer.invoke(IPC_CHANNELS.stopLanPreview),
   getLanPreviewStatus: () => ipcRenderer.invoke(IPC_CHANNELS.getLanPreviewStatus),
   submitTuningSave: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.submitTuningSave, req),
+  getCreatorSessionState: (req: unknown) =>
+    ipcRenderer.invoke(IPC_CHANNELS.getCreatorSessionState, req),
+  dispatchEditCommand: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.dispatchEditCommand, req),
+  ackStageRevision: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.ackStageRevision, req),
+  undoEditCommand: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.undoEditCommand, req),
+  redoEditCommand: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.redoEditCommand, req),
+  createCreatorCheckpoint: (req: unknown) =>
+    ipcRenderer.invoke(IPC_CHANNELS.createCreatorCheckpoint, req),
+  resolveDeclaredNaturalLanguageEdit: (req: unknown) =>
+    ipcRenderer.invoke(IPC_CHANNELS.resolveDeclaredNaturalLanguageEdit, req),
   submitRollback: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.submitRollback, req),
   importAndAdoptLocalAsset: (req: unknown) =>
     ipcRenderer.invoke(IPC_CHANNELS.importAndAdoptLocalAsset, req),

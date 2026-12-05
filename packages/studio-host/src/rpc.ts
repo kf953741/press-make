@@ -3,6 +3,10 @@ import type { FullShipVerificationResult, TurnExecutionResult } from "@pressmake
 import {
   ArtDirectionSchema,
   DEPLOY_CREDENTIAL_PROVIDER_IDS,
+  EditCommandApplyPolicySchema,
+  EditCommandSchema,
+  EditPatchValueSchema,
+  EditablePropSpecSchema,
   isDeployCredentialId,
   AudioPresetIdSchema,
   CancelEnhancePromptRequestSchema,
@@ -940,3 +944,88 @@ export interface ResolveExternalWorkspaceChangesResult {
   turnResult?: TurnExecutionResult;
   snapshot: unknown;
 }
+
+// Phase 1: Unified CreatorSession EditCommand RPC contracts
+const RuntimeProjectedEntityRpcSchema = z
+  .object({
+    objectId: z.string().trim().min(1).max(128),
+    sceneId: z.string().trim().min(1).max(128).optional(),
+    label: z.string().trim().min(1).max(160),
+    kind: z.string().trim().min(1).max(64),
+    parentId: z.string().trim().min(1).max(128).optional(),
+    tuningKeys: z.array(z.string().trim().min(1).max(80)).max(64).optional(),
+    assetSlotId: z.string().trim().min(1).max(128).nullable().optional(),
+    editableProps: z.array(EditablePropSpecSchema).max(64).optional(),
+    props: z.record(z.string().trim().min(1).max(80), EditPatchValueSchema).optional(),
+    aliases: z.array(z.string().trim().min(1).max(64)).max(16).optional(),
+  })
+  .strict();
+
+export const GetCreatorSessionStateRequestSchema = z
+  .object({
+    ...ProjectSessionFields,
+    syncEntities: z.array(RuntimeProjectedEntityRpcSchema).max(128).optional(),
+  })
+  .strict();
+export type GetCreatorSessionStateRequest = z.input<typeof GetCreatorSessionStateRequestSchema>;
+
+export const DispatchEditCommandRequestSchema = z
+  .object({
+    ...ProjectSessionFields,
+    command: EditCommandSchema,
+  })
+  .strict();
+export type DispatchEditCommandRequest = z.input<typeof DispatchEditCommandRequestSchema>;
+
+export const AckStageRevisionRequestSchema = z
+  .object({
+    ...ProjectSessionFields,
+    projectSessionEpoch: SafeNonNegativeIntSchema,
+    appliedRevision: SafeNonNegativeIntSchema,
+    ok: z.boolean(),
+    operationId: z.string().trim().min(1).max(128).optional(),
+    entityId: z.string().trim().min(1).max(128).optional(),
+    appliedProps: z.record(z.string().trim().min(1).max(80), EditPatchValueSchema).optional(),
+    applyPolicy: EditCommandApplyPolicySchema.optional(),
+    error: z.string().min(1).max(400).optional(),
+  })
+  .strict();
+export type AckStageRevisionRequest = z.input<typeof AckStageRevisionRequestSchema>;
+
+export const UndoEditCommandRequestSchema = z
+  .object({
+    ...ProjectSessionFields,
+    projectSessionEpoch: SafeNonNegativeIntSchema.optional(),
+  })
+  .strict();
+export type UndoEditCommandRequest = z.input<typeof UndoEditCommandRequestSchema>;
+
+export const RedoEditCommandRequestSchema = z
+  .object({
+    ...ProjectSessionFields,
+    projectSessionEpoch: SafeNonNegativeIntSchema.optional(),
+  })
+  .strict();
+export type RedoEditCommandRequest = z.input<typeof RedoEditCommandRequestSchema>;
+
+export const CreateCreatorCheckpointRequestSchema = z
+  .object({
+    ...ProjectSessionFields,
+    projectSessionEpoch: SafeNonNegativeIntSchema.optional(),
+    label: z.string().trim().min(1).max(200).optional(),
+    promoteToRevision: z.boolean().optional(),
+  })
+  .strict();
+export type CreateCreatorCheckpointRequest = z.input<typeof CreateCreatorCheckpointRequestSchema>;
+
+export const ResolveDeclaredNaturalLanguageEditRequestSchema = z
+  .object({
+    ...ProjectSessionFields,
+    text: z.string().trim().min(1).max(1000),
+    selectedEntityId: z.string().trim().min(1).max(128).nullable().optional(),
+    operationId: z.string().trim().min(1).max(128).optional(),
+  })
+  .strict();
+export type ResolveDeclaredNaturalLanguageEditRequest = z.input<
+  typeof ResolveDeclaredNaturalLanguageEditRequestSchema
+>;
