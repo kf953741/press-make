@@ -23,7 +23,8 @@ import {
 } from "./game-shell.js";
 import type { BoundThreeLookSpecInput } from "./look-spec-adapter.js";
 import { FIXED_DT, createSeededRng } from "./physics.js";
-import type { RuntimeInputActionFrameEvent, RuntimeSession } from "./runtime-session.js";
+import type { RuntimeSession } from "./runtime-session.js";
+import { createRuntimeShellInput } from "./runtime-shell-input.js";
 
 export type OriginalGamePhase = "menu" | "playing" | "paused" | "upgrade" | "cleared" | "failed";
 
@@ -758,6 +759,9 @@ export function createOriginalThreeGame<
 
   // --- Touch Action State ---
   const activeTouchActions = new Set<string>();
+  const runtimeInput = options.runtimeSession
+    ? createRuntimeShellInput(options.runtimeSession, typeof window === "undefined" ? undefined : window)
+    : null;
   const touchButtonById = new Map<string, HTMLButtonElement>();
   const touchPointerById = new Map<string, number>();
 
@@ -850,6 +854,7 @@ export function createOriginalThreeGame<
   const setTuning = (patch: Partial<TConfig> | Record<string, unknown>): TConfig => {
     if (disposed || !patch || typeof patch !== "object" || Array.isArray(patch)) return getTuning();
     const changedKeys: string[] = [];
+    const runtimePatch: Record<string, number | boolean> = {};
     const hasSpecs = specByKey.size > 0;
     const hasInitialValues = Object.keys(tuningValues).length > 0;
     for (const [key, raw] of Object.entries(patch as Record<string, unknown>)) {
@@ -872,31 +877,30 @@ export function createOriginalThreeGame<
         if (typeof raw === "boolean" || (typeof raw === "number" && Number.isFinite(raw))) next = raw;
       }
       if (next !== undefined && !Object.is(tuningValues[key], next)) {
-        tuningValues[key] = next;
+        if (options.runtimeSession) runtimePatch[key] = next;
+        else tuningValues[key] = next;
         changedKeys.push(key);
       }
     }
-    const snapshot = getTuning();
     if (changedKeys.length > 0) {
       if (options.runtimeSession) {
-        const runtimePatch: Record<string, number | boolean> = {};
-        for (const k of changedKeys) {
-          const val = tuningValues[k];
-          if (val !== undefined) runtimePatch[k] = val;
-        }
-        options.runtimeSession.applyEditCommand({
+        const outcome = options.runtimeSession.applyEditCommand({
           operationId: `orig-tuning-${tick}-${changedKeys.join(",")}`,
-          projectSessionEpoch: 1,
+          projectSessionEpoch: options.runtimeSession.getProjectSessionEpoch(),
           expectedDocumentRevision: options.runtimeSession.getDocumentRevision(),
           target: { kind: "param" },
           patch: runtimePatch,
           applyPolicy: "live",
           source: "slider",
         });
+        if (!outcome.ack.ok || outcome.ack.applyPolicy !== "live") return getTuning();
+        for (const [key, value] of Object.entries(outcome.ack.appliedProps)) {
+          if (typeof value === "number" || typeof value === "boolean") tuningValues[key] = value;
+        }
       }
-      options.onTuningChange?.(snapshot, changedKeys);
+      options.onTuningChange?.(getTuning(), changedKeys);
     }
-    return snapshot;
+    return getTuning();
   };
 
   // --- Floating Responsive HUD Overlay ---
@@ -1382,7 +1386,7 @@ export function createOriginalThreeGame<
 
     const specs = targetProjected.editableProps ?? [];
     const { clean, rejectedKeys, effectivePolicy } = sanitizeRuntimePropPatch(rawPatch, specs);
-    const applyPolicy: RuntimeEditApplyPolicy =
+    let applyPolicy: RuntimeEditApplyPolicy =
       requestedPolicy === "next_restart" || effectivePolicy === "next_restart" ? "next_restart" : "live";
     const appliedKeys = Object.keys(clean);
 
@@ -1402,6 +1406,19 @@ export function createOriginalThreeGame<
       };
     }
 
+    if (options.runtimeSession) {
+      const outcome = options.runtimeSession.applyEditCommand({
+        operationId: operationId ?? `orig-obj-${entityId}-${tick}`,
+        projectSessionEpoch: options.runtimeSession.getProjectSessionEpoch(),
+        expectedDocumentRevision: requestedRev !== undefined ? requestedRev - 1 : options.runtimeSession.getDocumentRevision(),
+        target: isSyntheticCamera ? { kind: "camera", entityId } : { kind: "entity_prop", entityId },
+        patch: clean, applyPolicy, source: "stage_direct",
+      });
+      if (!outcome.ack.ok) return { ...outcome.ack, entityId, props: { ...(targetProjected.props ?? {}) } };
+      applyPolicy = outcome.ack.applyPolicy;
+      lastAppliedRevision = outcome.ack.appliedRevision;
+      Object.assign(clean, outcome.ack.appliedProps);
+    }
     const prevOverrides = entityPropOverrides.get(entityId) ?? {};
     const nextOverrides: Record<string, RuntimeEditablePropValue> = { ...prevOverrides, ...clean };
     entityPropOverrides.set(entityId, nextOverrides);
@@ -1423,7 +1440,8 @@ export function createOriginalThreeGame<
       }
     }
     if (Object.keys(tuningMirror).length > 0) {
-      setTuning(tuningMirror);
+      if (options.runtimeSession) Object.assign(tuningValues, tuningMirror);
+      else setTuning(tuningMirror);
     }
 
     const customReturned = applyPolicy === "live" ? options.onObjectPatch?.(entityId, clean, ctx, {
@@ -1431,19 +1449,6 @@ export function createOriginalThreeGame<
       ...(operationId ? { operationId } : {}),
       applyPolicy,
     }) : undefined;
-    if (options.runtimeSession) {
-      options.runtimeSession.applyEditCommand({
-        operationId: operationId ?? `orig-obj-${entityId}-${tick}`,
-        projectSessionEpoch: 1,
-        expectedDocumentRevision: options.runtimeSession.getDocumentRevision(),
-        target: isSyntheticCamera
-          ? { kind: "camera", entityId }
-          : { kind: "entity_prop", entityId },
-        patch: clean,
-        applyPolicy,
-        source: "stage_direct",
-      });
-    }
     if (customReturned && typeof customReturned === "object") {
       entityPropOverrides.set(entityId, { ...nextOverrides, ...customReturned });
     }
@@ -1727,6 +1732,11 @@ export function createOriginalThreeGame<
     rng = createSeededRng(seed);
     phase = autoPlay ? "playing" : "menu";
     options.runtimeSession?.restart({ seed });
+    runtimeInput?.reset();
+    if (options.runtimeSession) for (const key of Object.keys(tuningValues)) {
+      const value = options.runtimeSession.getParam(key);
+      if (typeof value === "number" || typeof value === "boolean") tuningValues[key] = value;
+    }
     options.onReset?.(ctx, seed);
     // Reapply declared overrides after reset; queued patches must not affect the old run.
     applyPersistedOverridesToScene();
@@ -1780,13 +1790,7 @@ export function createOriginalThreeGame<
       if (phase !== "playing" || disposed) break;
       tick += 1;
       playElapsed += FIXED_DT;
-      if (options.runtimeSession) {
-        const touchFrames: RuntimeInputActionFrameEvent[] = [];
-        for (const actionId of activeTouchActions) {
-          touchFrames.push({ tick, actionId, value: 1, sourceDevice: "touch" });
-        }
-        options.runtimeSession.step(touchFrames, FIXED_DT);
-      }
+      if (options.runtimeSession) options.runtimeSession.step(runtimeInput?.sample(activeTouchActions), FIXED_DT);
       options.onFixedStep?.(ctx, FIXED_DT, playElapsed);
       samplePlaytestTick();
     }
@@ -1875,6 +1879,7 @@ export function createOriginalThreeGame<
   const dispose = (): void => {
     if (disposed) return;
     disposed = true;
+    runtimeInput?.dispose();
     ready = false;
     touchPointerById.clear();
     for (const id of activeTouchActions) {
@@ -1945,13 +1950,7 @@ export function createOriginalThreeGame<
           accumSec -= FIXED_DT;
           tick += 1;
           playElapsed += FIXED_DT;
-          if (options.runtimeSession) {
-            const touchFrames: RuntimeInputActionFrameEvent[] = [];
-            for (const actionId of activeTouchActions) {
-              touchFrames.push({ tick, actionId, value: 1, sourceDevice: "touch" });
-            }
-            options.runtimeSession.step(touchFrames, FIXED_DT);
-          }
+          if (options.runtimeSession) options.runtimeSession.step(runtimeInput?.sample(activeTouchActions), FIXED_DT);
           options.onFixedStep?.(ctx, FIXED_DT, playElapsed);
           samplePlaytestTick();
           subSteps += 1;

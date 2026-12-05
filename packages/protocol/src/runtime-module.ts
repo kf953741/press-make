@@ -1,7 +1,10 @@
 import { z } from "zod";
 import { SafeNonNegativeIntSchema } from "./artifact.js";
+import type { ProjectedRuntimeArtRecipeBinding } from "./art-recipe.js";
+type DeepReadonly<T> = T extends object ? { readonly [K in keyof T]: DeepReadonly<T[K]> } : T;
 import {
   EditCommandApplyPolicySchema,
+  EditCommandSchema,
   EditImpactScopeSchema,
   EditPatchValueSchema,
   EditableAssetSlotBindingSchema,
@@ -81,6 +84,10 @@ export const DeclaredParameterSpecSchema = z
           message: `Parameter "${spec.key}": defaultValue (${spec.defaultValue}) outside [${spec.min ?? "-inf"}, ${spec.max ?? "+inf"}]`,
         });
       }
+      if (typeof spec.defaultValue === "number" && spec.step !== undefined) {
+        const grid = (spec.defaultValue - (spec.min ?? 0)) / spec.step;
+        if (Math.abs(grid - Math.round(grid)) > 1e-7) ctx.addIssue({ code: z.ZodIssueCode.custom, message: `Parameter "${spec.key}": defaultValue must lie on its step grid` });
+      }
     } else if (spec.type === "boolean") {
       if (typeof spec.defaultValue !== "boolean") {
         ctx.addIssue({
@@ -100,6 +107,7 @@ export const DeclaredParameterSpecSchema = z
           message: `Parameter "${spec.key}": defaultValue "${spec.defaultValue}" not in declared options`,
         });
       }
+      if (spec.type === "color" && typeof spec.defaultValue === "string" && !/^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/.test(spec.defaultValue)) ctx.addIssue({ code: z.ZodIssueCode.custom, message: "Invalid color defaultValue" });
     }
   });
 export type DeclaredParameterSpec = z.infer<typeof DeclaredParameterSpecSchema>;
@@ -107,7 +115,7 @@ export type DeclaredParameterSpecInput = z.input<typeof DeclaredParameterSpecSch
 
 export const BehaviorModuleContractSchema = z
   .object({
-    id: z.string().trim().min(1).max(128),
+    id: z.string().trim().min(1).max(128).refine((key) => !FORBIDDEN_RUNTIME_KEYS.has(key), "Forbidden module id"),
     version: z.string().trim().min(1).max(64),
     stateSchemaVersion: z.number().int().min(1).max(10_000),
     capabilityMode: CapabilityModeSchema,
@@ -165,7 +173,7 @@ export type ModuleVerificationPolicy = z.infer<typeof ModuleVerificationPolicySc
  * it can NEVER masquerade as a controlled deterministic module.
  */
 export function classifyModuleVerificationPolicy(
-  contract: BehaviorModuleContract,
+  contract: DeepReadonly<BehaviorModuleContractInput>,
 ): ModuleVerificationPolicy {
   const parsed = BehaviorModuleContractSchema.parse(contract);
   if (parsed.capabilityMode === "opaque_unknown") {
@@ -202,7 +210,7 @@ export function classifyModuleVerificationPolicy(
  * Fails closed: if ANY module is `opaque_unknown`, the aggregate session enters conservative mode.
  */
 export function resolveSessionVerificationPolicy(
-  contracts: readonly BehaviorModuleContract[],
+  contracts: readonly DeepReadonly<BehaviorModuleContractInput>[],
 ): ModuleVerificationPolicy {
   const opaqueIds: string[] = [];
   const reasons: string[] = [];
@@ -308,7 +316,7 @@ export const InputActionTraceSchema = z
     schemaVersion: z.literal(1),
     seed: z.number().int(),
     fixedDt: z.number().finite().positive().max(0.1).default(1 / 60),
-    totalTicks: SafeNonNegativeIntSchema,
+    totalTicks: SafeNonNegativeIntSchema.refine((ticks) => ticks <= 100_000, "Replay tick budget exceeded"),
     events: z.array(InputActionFrameEventSchema).max(20_000),
   })
   .strict();
@@ -317,12 +325,17 @@ export type InputActionTraceInput = z.input<typeof InputActionTraceSchema>;
 
 // --- Versioned State, Migration & Replay Bookmarks ---
 
+export type RuntimeJsonValue = null | boolean | number | string | RuntimeJsonValue[] | { [key: string]: RuntimeJsonValue };
+export const RuntimeJsonValueSchema: z.ZodType<RuntimeJsonValue> = z.lazy(() => z.union([
+  z.null(), z.boolean(), z.number().finite(), z.string(), z.array(RuntimeJsonValueSchema), z.record(z.string(), RuntimeJsonValueSchema),
+]));
+
 export const VersionedModuleStateSchema = z
   .object({
     moduleId: z.string().trim().min(1).max(128),
     schemaVersion: z.number().int().min(1).max(10_000),
     tick: SafeNonNegativeIntSchema,
-    data: z.unknown(),
+    data: RuntimeJsonValueSchema,
   })
   .strict();
 export type VersionedModuleState<TData = unknown> = {
@@ -365,6 +378,34 @@ export const ReplayMilestoneKindSchema = z.enum([
 ]);
 export type ReplayMilestoneKind = z.infer<typeof ReplayMilestoneKindSchema>;
 
+const PropMapSchema = z.record(z.string(), EditPatchValueSchema);
+const EntityPropMapSchema = z.record(z.string(), PropMapSchema);
+const UndoRecordSchema = z.object({ inverseCommand: EditCommandSchema, forwardCommand: EditCommandSchema, applyPolicy: EditCommandApplyPolicySchema }).strict();
+
+/** JSON-only execution checkpoint carried by a replay bookmark. */
+export const RuntimeSessionCheckpointSchema = z.object({
+  schemaVersion: z.literal(1), projectId: z.string().min(1), tick: SafeNonNegativeIntSchema,
+  elapsedSec: z.number().finite().nonnegative(), seed: z.number().int(), rngState: z.number().int(),
+  documentRevision: SafeNonNegativeIntSchema, activeRuntimeRevision: SafeNonNegativeIntSchema,
+  artRecipeId: z.string().min(1).optional(),
+  paramValues: PropMapSchema, entityProps: EntityPropMapSchema,
+  pendingRestartParams: PropMapSchema, pendingRestartEntities: EntityPropMapSchema,
+  bufferedActions: z.record(z.string(), InputActionFrameEventSchema),
+  moduleSnapshots: z.record(z.string(), VersionedModuleStateSchema),
+  effectsState: z.object({
+    totalEmitted: SafeNonNegativeIntSchema, eventCounts: z.record(z.string(), SafeNonNegativeIntSchema),
+    latencySamples: SafeNonNegativeIntSchema, latencySum: SafeNonNegativeIntSchema,
+    latencyMax: SafeNonNegativeIntSchema, mispressCount: SafeNonNegativeIntSchema,
+    bufferedInputHits: SafeNonNegativeIntSchema, pendingInputTick: SafeNonNegativeIntSchema.nullable(),
+  }).strict(),
+  documentParams: PropMapSchema.optional(), documentEntityProps: EntityPropMapSchema.optional(),
+  assetSlots: z.array(EditableAssetSlotBindingSchema).optional(),
+  pendingRestartAssetSlots: z.array(EditableAssetSlotBindingSchema).optional(),
+  moduleContracts: z.array(BehaviorModuleContractSchema).optional(),
+  pendingModuleContracts: z.array(BehaviorModuleContractSchema).optional(),
+  undoStack: z.array(UndoRecordSchema).optional(), redoStack: z.array(UndoRecordSchema).optional(),
+}).strict();
+
 export const ReplayBookmarkSchema = z
   .object({
     schemaVersion: z.literal(1),
@@ -386,6 +427,7 @@ export const ReplayBookmarkSchema = z
       .default({}),
     moduleSnapshots: z.record(z.string().trim().min(1).max(128), VersionedModuleStateSchema),
     createdAt: z.string().datetime().optional(),
+    sessionSnapshot: RuntimeSessionCheckpointSchema.optional(),
   })
   .strict();
 export type ReplayBookmark = z.infer<typeof ReplayBookmarkSchema>;
@@ -425,6 +467,7 @@ export const RuntimeSimulationEventSchema = z
   })
   .strict();
 export type RuntimeSimulationEvent = z.infer<typeof RuntimeSimulationEventSchema>;
+export type RuntimeSimulationEventInput = z.input<typeof RuntimeSimulationEventSchema>;
 
 export const FeelDiagnosticsSnapshotSchema = z
   .object({
@@ -459,7 +502,8 @@ export interface RuntimeInitContext {
   getParam(key: string): EditPatchValue | undefined;
   getAllParams(): Readonly<Record<string, EditPatchValue>>;
   getEntityProps(entityId: string): Readonly<Record<string, EditPatchValue>>;
-  getModuleState?<TState = unknown>(moduleId: string): Readonly<TState> | undefined;
+  getModuleState<TState = unknown>(moduleId: string): Readonly<TState> | undefined;
+  getArtRecipe(): DeepReadonly<ProjectedRuntimeArtRecipeBinding> | null;
 }
 
 export interface RuntimeStepContext {
@@ -469,7 +513,10 @@ export interface RuntimeStepContext {
   readonly rng: () => number;
   getParam(key: string): EditPatchValue | undefined;
   getEntityProps(entityId: string): Readonly<Record<string, EditPatchValue>>;
-  getModuleState?<TState = unknown>(moduleId: string): Readonly<TState> | undefined;
+  getModuleState<TState = unknown>(moduleId: string): Readonly<TState> | undefined;
+  getArtRecipe(): DeepReadonly<ProjectedRuntimeArtRecipeBinding> | null;
+  consumeBufferedAction(actionId: string): InputActionFrameEventInput | null;
+  hasBufferedAction(actionId: string): boolean;
   recordMispress(reason?: string): void;
 }
 
@@ -478,12 +525,13 @@ export interface RuntimeViewContext {
   readonly elapsedSec: number;
   readonly interpolation: number;
   readonly artRecipeId?: string;
-  readonly emitPresenterCue?: (cue: RuntimeSimulationEvent) => void;
+  readonly artRecipe: DeepReadonly<ProjectedRuntimeArtRecipeBinding> | null;
+  readonly emitPresenterCue: (cue: RuntimeSimulationEventInput) => void;
 }
 
 export interface BehaviorStepOutput<TState> {
   readonly state: TState;
-  readonly events: readonly RuntimeSimulationEvent[];
+  readonly events: readonly RuntimeSimulationEventInput[];
 }
 
 /**
@@ -496,11 +544,11 @@ export interface BehaviorModule<
   TDoc = RuntimeGameDocument,
   TViewContext extends RuntimeViewContext = RuntimeViewContext,
 > {
-  readonly contract: BehaviorModuleContract;
+  readonly contract: DeepReadonly<BehaviorModuleContractInput & Required<Pick<BehaviorModuleContractInput, "declaredCapabilities" | "declaredEditableProps" | "declaredParameters">>>;
   init(context: RuntimeInitContext, document: TDoc): TState;
   step(
     state: TState,
-    actionsAtTick: readonly InputActionFrameEvent[],
+    actionsAtTick: readonly InputActionFrameEventInput[],
     fixedDt: number,
     context: RuntimeStepContext,
   ): BehaviorStepOutput<TState>;

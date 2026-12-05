@@ -126,6 +126,7 @@ function damp(current: number, target: number, lambda: number, dt: number): numb
 export function createOrbitShowcaseCameraCapability(
   options: OrbitShowcaseCameraOptions = {},
 ): RuntimeBehaviorModule<OrbitShowcaseCameraState> {
+  options = { ...options, ...(options.focusPoint ? { focusPoint: [...options.focusPoint] } : {}) };
   const moduleId = options.moduleId?.trim() || "cap.tactile-studio.orbit-camera";
   const focus = options.focusPoint ?? [0, 0.9, 0];
   const minPitch = options.minPitch ?? 0.08;
@@ -175,12 +176,11 @@ export function createOrbitShowcaseCameraCapability(
       const damping = (ctx.getParam("orbitDamping") as number | undefined) ?? 8.5;
       const sensitivity = (ctx.getParam("dragSensitivity") as number | undefined) ?? 1.1;
       const turntableSpeed = (ctx.getParam("turntableSpeed") as number | undefined) ?? 0.25;
-      const paramDist = (ctx.getParam("orbitDistance") as number | undefined) ?? state.targetDistance;
       const fov = (ctx.getParam("showcaseFov") as number | undefined) ?? state.fov;
 
       let targetYaw = state.targetYaw;
       let targetPitch = state.targetPitch;
-      let targetDistance = paramDist;
+      let targetDistance = state.targetDistance;
       let turntableActive = state.turntableActive;
       let draggedThisTick = false;
       const events: RuntimeSimulationEvent[] = [];
@@ -260,6 +260,10 @@ export function createOrbitShowcaseCameraCapability(
 
     snapshot(state): RuntimeVersionedModuleState {
       return { moduleId, schemaVersion: 1, tick: state.tick, data: { ...state } };
+    },
+
+    onParamChange(state, patch) {
+      return { ...state, ...(typeof patch.orbitDistance === "number" ? { targetDistance: patch.orbitDistance } : {}) };
     },
 
     restore(snap): OrbitShowcaseCameraState {

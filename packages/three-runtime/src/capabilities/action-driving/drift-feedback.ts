@@ -1,4 +1,5 @@
 import type { KartDriftState } from "../../kart-drift-physics.js";
+import { markOpaqueRuntimeModule } from "../../runtime-session.js";
 import type {
   RuntimeBehaviorModule,
   RuntimeBehaviorStepOutput,
@@ -81,15 +82,16 @@ export interface DriftFeedbackCapabilityOptions {
 export function createDriftFeedbackCapability(
   options: DriftFeedbackCapabilityOptions,
 ): RuntimeBehaviorModule<DriftFeedbackState> {
+  options = { ...options };
   const moduleId = options.moduleId?.trim() || "cap.action-driving.drift-feedback";
   const drivingModuleId = options.drivingModuleId?.trim() || "cap.action-driving.physics";
 
-  return {
+  const module: RuntimeBehaviorModule<DriftFeedbackState> = {
     contract: {
       id: moduleId,
       version: "1.0.0",
       stateSchemaVersion: 1,
-      capabilityMode: "controlled",
+      capabilityMode: options.drivingStateProvider ? "opaque_unknown" : "controlled",
       declaredCapabilities: ["effects.drift_sparks", "audio.tire_scrub", "haptic.impact_feedback"],
       declaredEditableProps: [],
       declaredParameters: DRIFT_FEEDBACK_PARAMETERS,
@@ -220,4 +222,5 @@ export function createDriftFeedbackCapability(
       };
     },
   };
+  return options.drivingStateProvider ? markOpaqueRuntimeModule(module) : module;
 }

@@ -177,6 +177,13 @@ export interface KartDriftControllerSnapshot {
   readonly miniBoostChainWindow: number;
   readonly activeMiniBoostTag: "mini-turbo" | "double-boost";
   readonly autoSecondBoostTimer: number;
+  readonly boostPads: readonly KartBoostPad[];
+  readonly spawnS: number;
+  readonly spawnLateral: number;
+  readonly initialNitroSlots: number;
+  readonly finishLineS: number;
+  readonly checkpointCount: number;
+  readonly vehicleHalfWidth: number;
 }
 
 export interface KartKeyBindings {
@@ -412,7 +419,7 @@ export class KartDriftController {
     this.checkpointCount = Math.max(3, Math.floor(opts.checkpointCount ?? 4));
     this.finishLineS = this.normalizeTrackS(opts.finishLineS ?? 0);
     this.initialNitroSlots = clamp(Math.floor(opts.initialNitroSlots ?? 0), 0, MAX_NITRO_SLOTS);
-    this.boostPads = opts.boostPads ? [...opts.boostPads] : [];
+    this.boostPads = opts.boostPads ? opts.boostPads.map((pad) => ({ ...pad })) : [];
     this.padCooldowns = this.boostPads.map(() => 0);
 
     const r0 = this.track.sampleAtS(this.spawnS, this.spawnLateral);
@@ -537,12 +544,12 @@ export class KartDriftController {
   }
 
   setBoostPads(pads: readonly KartBoostPad[]): void {
-    this.boostPads = [...pads];
+    this.boostPads = pads.map((pad) => ({ ...pad }));
     this.padCooldowns = this.boostPads.map(() => 0);
   }
 
   getBoostPads(): readonly KartBoostPad[] {
-    return this.boostPads;
+    return this.boostPads.map((pad) => ({ ...pad }));
   }
 
   setTuning(patch: Partial<KartDriftTuning>): KartDriftTuning {
@@ -581,6 +588,13 @@ export class KartDriftController {
       miniBoostChainWindow: this.miniBoostChainWindow,
       activeMiniBoostTag: this.activeMiniBoostTag,
       autoSecondBoostTimer: this.autoSecondBoostTimer,
+      boostPads: this.boostPads.map((pad) => ({ ...pad })),
+      spawnS: this.spawnS,
+      spawnLateral: this.spawnLateral,
+      initialNitroSlots: this.initialNitroSlots,
+      finishLineS: this.finishLineS,
+      checkpointCount: this.checkpointCount,
+      vehicleHalfWidth: this.vehicleHalfWidth,
     };
   }
 
@@ -589,6 +603,13 @@ export class KartDriftController {
       normal: [snap.state.normal[0], snap.state.normal[1], snap.state.normal[2]] as Vec3Tuple,
     });
     this.tuning = { ...DEFAULT_KART_DRIFT_TUNING, ...snap.tuning };
+    this.boostPads = snap.boostPads.map((pad) => ({ ...pad }));
+    this.spawnS = snap.spawnS;
+    this.spawnLateral = snap.spawnLateral;
+    this.initialNitroSlots = snap.initialNitroSlots;
+    this.finishLineS = snap.finishLineS;
+    this.checkpointCount = snap.checkpointCount;
+    this.vehicleHalfWidth = snap.vehicleHalfWidth;
     this.padCooldowns = this.boostPads.map((_, i) => snap.padCooldowns[i] ?? 0);
     this.prevDrift = snap.prevDrift;
     this.recoveryTimer = snap.recoveryTimer;

@@ -548,10 +548,76 @@ export interface BoundArtRecipe {
   readonly lightingRig: BoundArtRecipeLightingRig;
   readonly cameraComposition: BoundArtRecipeCameraComposition;
   readonly hudTypography: BoundArtRecipeHudTypography;
+  readonly shapeLanguage: {
+    readonly silhouetteStyle: string;
+    readonly bevelProfile: "soft-organic" | "crisp-chamfer" | "precision-machined" | "sculpted-wedge";
+    readonly proportionScale: "tabletop-intimate" | "heroic-stylized" | "miniature-diorama" | "cinematic-grounded";
+    readonly detailDensity: "restrained" | "balanced" | "intricate";
+    readonly primaryMotifs: readonly string[];
+  };
+  readonly motionAndAudioCues: {
+    readonly primaryImpulseCurve: "tactile-ease" | "snappy-arcade" | "escapement-step" | "cinematic-swell";
+    readonly secondaryMotionLagSec: number;
+    readonly audioPalette: string;
+    readonly impactSoundSignature: string;
+    readonly ambientBed: string;
+  };
+  readonly assetFamilyConstraints: {
+    readonly scaleUnitMeters: number;
+    readonly maxForegroundBoxRatio: number;
+    readonly allowedAssetRoles: readonly string[];
+    readonly heroSilhouetteRatioRange: readonly [number, number];
+    readonly recommendedArtKit: readonly string[];
+    readonly forbiddenArtKits: readonly string[];
+    readonly materialCohesionRule: string;
+  };
 }
 
 export const RUNTIME_ART_RECIPE_BINDINGS: Readonly<Record<BoundArtRecipeFamilyId, BoundArtRecipe>> = {
   "sunlit-craft-ceramic": {
+    shapeLanguage: {
+      "silhouetteStyle": "Wheel-thrown organic curves, hand-pinched rims, and grounded kiln pedestals",
+      "bevelProfile": "soft-organic",
+      "proportionScale": "tabletop-intimate",
+      "detailDensity": "restrained",
+      "primaryMotifs": [
+        "lathe-rib-rings",
+        "terracotta-chamfer",
+        "linen-workbench",
+        "ceramic-glaze-lip"
+      ]
+    },
+    motionAndAudioCues: {
+      "primaryImpulseCurve": "tactile-ease",
+      "secondaryMotionLagSec": 0.12,
+      "audioPalette": "Wheel hum, wet-clay palm swish, wooden rib scrape, resonant kiln ceramic chime",
+      "impactSoundSignature": "Soft damped terracotta knock with short woody tail",
+      "ambientBed": "Quiet sunlit studio room tone with distant ceramic shelf settle"
+    },
+    assetFamilyConstraints: {
+      "scaleUnitMeters": 0.1,
+      "maxForegroundBoxRatio": 0.15,
+      "allowedAssetRoles": [
+        "hero-vessel",
+        "turntable-wheel",
+        "sculpt-tool",
+        "glaze-swatch",
+        "workbench-prop"
+      ],
+      "heroSilhouetteRatioRange": [
+        0.22,
+        0.56
+      ],
+      "recommendedArtKit": [
+        "hdri/golden-coast.hdr"
+      ],
+      "forbiddenArtKits": [
+        "models/coastal_kit.glb",
+        "models/city_kit.glb",
+        "models/hero_coupe.glb"
+      ],
+      "materialCohesionRule": "All props share warm stoneware/ash-wood roughness discipline; avoid harsh black outlines or neon bloom."
+    },
     schemaVersion: 1,
     id: "sunlit-craft-ceramic",
     family: "sunlit-craft-ceramic",
@@ -654,6 +720,47 @@ export const RUNTIME_ART_RECIPE_BINDINGS: Readonly<Record<BoundArtRecipeFamilyId
     },
   },
   "kinetic-arcade-coastal": {
+    shapeLanguage: {
+      "silhouetteStyle": "Chunky aerodynamic wedges, expressive bold arcs, and crisp horizon sightlines",
+      "bevelProfile": "sculpted-wedge",
+      "proportionScale": "heroic-stylized",
+      "detailDensity": "balanced",
+      "primaryMotifs": [
+        "racing-chevrons",
+        "banded-kerbs",
+        "sweeping-arches",
+        "luminous-cel-smoke"
+      ]
+    },
+    motionAndAudioCues: {
+      "primaryImpulseCurve": "snappy-arcade",
+      "secondaryMotionLagSec": 0.09,
+      "audioPalette": "Bright pitch-tracked motor hum, pitched drift scrub, crisp dual-harmonic boost snap",
+      "impactSoundSignature": "Punchy elastic bumper thump with quick recovery sweep",
+      "ambientBed": "Breezy sunlit open-air wind rush scaled to forward velocity"
+    },
+    assetFamilyConstraints: {
+      "scaleUnitMeters": 1,
+      "maxForegroundBoxRatio": 0.25,
+      "allowedAssetRoles": [
+        "hero-actor",
+        "rival-actor",
+        "track-surface",
+        "boost-pad",
+        "landmark-arch"
+      ],
+      "heroSilhouetteRatioRange": [
+        0.16,
+        0.36
+      ],
+      "recommendedArtKit": [
+        "hdri/alpine-day.hdr"
+      ],
+      "forbiddenArtKits": [
+        "models/city_kit.glb"
+      ],
+      "materialCohesionRule": "Maintain saturated focal actors against slightly cooler, higher-value ground surfaces for instant corner readability."
+    },
     schemaVersion: 1,
     id: "kinetic-arcade-coastal",
     family: "kinetic-arcade-coastal",
@@ -755,6 +862,49 @@ export const RUNTIME_ART_RECIPE_BINDINGS: Readonly<Record<BoundArtRecipeFamilyId
     },
   },
   "tactile-clockwork-diorama": {
+    shapeLanguage: {
+      "silhouetteStyle": "Precision interlocking cogs, beveled hardwood frames, and clear mechanical pointers",
+      "bevelProfile": "precision-machined",
+      "proportionScale": "miniature-diorama",
+      "detailDensity": "intricate",
+      "primaryMotifs": [
+        "brass-cog-teeth",
+        "dovetail-box-frame",
+        "enamel-dial-ticks",
+        "cutaway-cross-section"
+      ]
+    },
+    motionAndAudioCues: {
+      "primaryImpulseCurve": "escapement-step",
+      "secondaryMotionLagSec": 0.05,
+      "audioPalette": "Crisp brass detent click, synchronized gear whirr, clear jam clack, warm music-box chime chord",
+      "impactSoundSignature": "Tight metallic click-stop with distinct dissonance on jammed state",
+      "ambientBed": "Soft horology workbench tick cadence"
+    },
+    assetFamilyConstraints: {
+      "scaleUnitMeters": 0.25,
+      "maxForegroundBoxRatio": 0.2,
+      "allowedAssetRoles": [
+        "gear-node",
+        "switch-lever",
+        "relay-arm",
+        "diorama-case",
+        "chime-goal"
+      ],
+      "heroSilhouetteRatioRange": [
+        0.3,
+        0.72
+      ],
+      "recommendedArtKit": [
+        "hdri/alpine-day.hdr"
+      ],
+      "forbiddenArtKits": [
+        "models/coastal_kit.glb",
+        "models/city_kit.glb",
+        "models/hero_coupe.glb"
+      ],
+      "materialCohesionRule": "Interactive brass/enamel elements pop with high specular clarity against matte walnut housing."
+    },
     schemaVersion: 1,
     id: "tactile-clockwork-diorama",
     family: "tactile-clockwork-diorama",
@@ -857,6 +1007,48 @@ export const RUNTIME_ART_RECIPE_BINDINGS: Readonly<Record<BoundArtRecipeFamilyId
     },
   },
   "atmospheric-twilight-noir": {
+    shapeLanguage: {
+      "silhouetteStyle": "Long dramatic silhouettes, crisp rim-lit architectural edges, and luminous destination beacons",
+      "bevelProfile": "crisp-chamfer",
+      "proportionScale": "cinematic-grounded",
+      "detailDensity": "balanced",
+      "primaryMotifs": [
+        "wet-reflection-planes",
+        "amber-window-beacons",
+        "cyan-rim-silhouettes",
+        "rain-streaks"
+      ]
+    },
+    motionAndAudioCues: {
+      "primaryImpulseCurve": "cinematic-swell",
+      "secondaryMotionLagSec": 0.16,
+      "audioPalette": "Deep warm synth sub-pulse, crisp rain patter, resonant metallic echo on objective beacons",
+      "impactSoundSignature": "Low-passed cinematic thud with subtle wet-space reverb tail",
+      "ambientBed": "Soft nocturnal rain and distant low city breeze"
+    },
+    assetFamilyConstraints: {
+      "scaleUnitMeters": 1,
+      "maxForegroundBoxRatio": 0.25,
+      "allowedAssetRoles": [
+        "hero-silhouette",
+        "beacon-landmark",
+        "wet-surface",
+        "atmospheric-prop"
+      ],
+      "heroSilhouetteRatioRange": [
+        0.16,
+        0.38
+      ],
+      "recommendedArtKit": [
+        "hdri/night-city.hdr",
+        "pbr/asphalt_diff.jpg",
+        "pbr/dark_metal_diff.jpg"
+      ],
+      "forbiddenArtKits": [
+        "models/coastal_kit.glb"
+      ],
+      "materialCohesionRule": "Reserve high-intensity emissive accents exclusively for interactive goals, beacons, and active state cues."
+    },
     schemaVersion: 1,
     id: "atmospheric-twilight-noir",
     family: "atmospheric-twilight-noir",
@@ -963,13 +1155,20 @@ export function isBoundArtRecipeFamilyId(value: unknown): value is BoundArtRecip
   return typeof value === "string" && ART_RECIPE_FAMILY_SET.has(value);
 }
 
+function freezeRecipeTree(value: unknown): void {
+  if (!value || typeof value !== "object") return;
+  for (const child of Object.values(value)) freezeRecipeTree(child);
+  Object.freeze(value);
+}
+freezeRecipeTree(RUNTIME_ART_RECIPE_BINDINGS);
+
 export function getRuntimeArtRecipeBinding(family: BoundArtRecipeFamilyId): BoundArtRecipe {
-  return RUNTIME_ART_RECIPE_BINDINGS[family];
+  return structuredClone(RUNTIME_ART_RECIPE_BINDINGS[family]);
 }
 
 export function coerceBoundArtRecipe(raw: unknown): BoundArtRecipe | null {
   if (typeof raw === "string" && isBoundArtRecipeFamilyId(raw)) {
-    return RUNTIME_ART_RECIPE_BINDINGS[raw];
+    return getRuntimeArtRecipeBinding(raw);
   }
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const r = raw as Record<string, unknown>;
@@ -989,7 +1188,7 @@ export function coerceBoundArtRecipe(raw: unknown): BoundArtRecipe | null {
     r.palette && typeof r.palette === "object" && !Array.isArray(r.palette)
       ? (r.palette as Partial<BoundArtRecipePalette>)
       : undefined;
-  return {
+  const result = {
     ...fallback,
     id: typeof r.id === "string" && r.id.trim() ? r.id.trim() : fallback.id,
     displayName:
@@ -998,6 +1197,15 @@ export function coerceBoundArtRecipe(raw: unknown): BoundArtRecipe | null {
     palette: { ...fallback.palette, ...(rawPalette ?? {}) },
     lightingRig: { ...fallback.lightingRig, ...(rawLighting ?? {}) },
   };
+  // Preserve every field of the authoritative protocol projection, including
+  // custom composition/material overrides; never retain caller-owned arrays.
+  for (const field of ["materialRules", "cameraComposition", "hudTypography", "shapeLanguage", "motionAndAudioCues", "assetFamilyConstraints"] as const) {
+    const rawField = r[field];
+    if (rawField && typeof rawField === "object" && !Array.isArray(rawField)) {
+      Object.assign(result, { [field]: { ...fallback[field], ...rawField } });
+    }
+  }
+  return structuredClone(result);
 }
 
 /**
@@ -1039,6 +1247,7 @@ export function resolveShellOptionsFromArtRecipe(
     fogCoolColor: rig.fogCoolColor,
     iblIntensity: rig.iblIntensity,
     exposure: rig.exposure,
+    bloom: rig.bloom,
     sky: rig.useSkyDome
       ? {
           preset: skyMood,

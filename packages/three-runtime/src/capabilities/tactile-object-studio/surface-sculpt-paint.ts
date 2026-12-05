@@ -1,4 +1,5 @@
 import * as THREE from "three";
+import { markOpaqueRuntimeModule } from "../../runtime-session.js";
 import type {
   RuntimeBehaviorModule,
   RuntimeBehaviorStepOutput,
@@ -142,17 +143,18 @@ function computeProfileSmoothness(radii: readonly number[]): number {
 export function createSurfaceSculptPaintCapability(
   options: SurfaceSculptPaintOptions = {},
 ): RuntimeBehaviorModule<SurfaceSculptPaintState> {
+  options = { ...options };
   const moduleId = options.moduleId?.trim() || "cap.tactile-studio.sculpt-paint";
   const baseRadius = options.initialRadius ?? 0.55;
   const minWall = options.minWallRadius ?? 0.18;
   const maxWall = options.maxWallRadius ?? 1.15;
 
-  return {
+  const module: RuntimeBehaviorModule<SurfaceSculptPaintState> = {
     contract: {
       id: moduleId,
       version: "1.0.0",
       stateSchemaVersion: 1,
-      capabilityMode: "controlled",
+      capabilityMode: options.activeGlazeColorProvider ? "opaque_unknown" : "controlled",
       declaredCapabilities: [
         "tactile.surface_deform",
         "tactile.glaze_paint",
@@ -364,4 +366,5 @@ export function createSurfaceSculptPaintCapability(
       };
     },
   };
+  return options.activeGlazeColorProvider ? markOpaqueRuntimeModule(module) : module;
 }

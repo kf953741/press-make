@@ -16,6 +16,27 @@ describe("@pressmake/engine-three-3d — Skyward Drift scaffold, constrained Thr
     await rm(root, { recursive: true, force: true });
   });
 
+  it("bundles the public RuntimeSession and all capability subpaths through the sealed resolver", async () => {
+    const engine = new Three3DEngineAdapter();
+    const ws = path.join(root, "capability-imports");
+    await engine.scaffold(ws, "skyward-drift", "Capability Imports");
+    await writeFile(path.join(ws, "src", "main.ts"), [
+      'import { RuntimeSession } from "@pressmake/three-runtime/runtime-session";',
+      'import { createDrivingPhysicsCapability } from "@pressmake/three-runtime/capabilities/action-driving";',
+      'import { createSurfaceSculptPaintCapability } from "@pressmake/three-runtime/capabilities/tactile-object-studio";',
+      'import { createMechanismGraphCapability } from "@pressmake/three-runtime/capabilities/rule-puzzle-mechanics";',
+      'import * as capabilities from "@pressmake/three-runtime/capabilities";',
+      'console.log(RuntimeSession, createDrivingPhysicsCapability, createSurfaceSculptPaintCapability, createMechanismGraphCapability, capabilities);',
+    ].join("\n"));
+    const built = await engine.build(ws, path.join(root, "capability-bundle"), { timeoutMs: 30_000 });
+    expect(built.manifest.engineId).toBe("three-3d");
+    const js = await readFile(path.join(root, "capability-bundle", "assets", "main.js"), "utf8");
+    expect(js).toContain("cap.action-driving.physics");
+    expect(js).toContain("cap.tactile-studio.sculpt-paint");
+    expect(js).toContain("cap.rule-puzzle.mechanism-graph");
+    expect(js).not.toMatch(/(?:from|import\s*\()\s*["'](?:node:|@pressmake\/)/);
+  });
+
   it("scaffolds Skyward Drift 3D, builds sealed Three.js bundle, rejects node:* and unknown packages", async () => {
     const engine = new Three3DEngineAdapter();
     const env = await engine.detectEnvironment();

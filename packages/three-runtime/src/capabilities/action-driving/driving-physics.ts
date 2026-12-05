@@ -29,8 +29,8 @@ export const DRIVING_PHYSICS_PARAMETERS: readonly RuntimeDeclaredParameterSpec[]
     ownerComponent: "driving-physics",
     type: "number",
     unit: "x",
-    min: 0.5,
-    max: 2.0,
+    min: 0.55,
+    max: 1.8,
     step: 0.05,
     defaultValue: 1.0,
     applyPolicy: "live",
@@ -58,8 +58,8 @@ export const DRIVING_PHYSICS_PARAMETERS: readonly RuntimeDeclaredParameterSpec[]
     ownerComponent: "driving-physics",
     type: "number",
     unit: "x",
-    min: 0.4,
-    max: 2.2,
+    min: 0.5,
+    max: 2.0,
     step: 0.05,
     defaultValue: 1.0,
     applyPolicy: "live",
@@ -73,8 +73,8 @@ export const DRIVING_PHYSICS_PARAMETERS: readonly RuntimeDeclaredParameterSpec[]
     ownerComponent: "driving-physics",
     type: "number",
     unit: "x",
-    min: 0.4,
-    max: 2.2,
+    min: 0.5,
+    max: 2.0,
     step: 0.05,
     defaultValue: 1.0,
     applyPolicy: "live",
@@ -87,7 +87,7 @@ export const DRIVING_PHYSICS_PARAMETERS: readonly RuntimeDeclaredParameterSpec[]
     ownerComponent: "driving-physics",
     type: "number",
     unit: "x",
-    min: 0.35,
+    min: 0.45,
     max: 2.0,
     step: 0.05,
     defaultValue: 1.0,
@@ -188,6 +188,7 @@ export interface DrivingPhysicsState {
   readonly prevCheckpointIndex: number;
   readonly prevDrifting: boolean;
   readonly feel: DrivingFeelTelemetry;
+  readonly contacts: readonly ContactEvent[];
 }
 
 export const DEFAULT_CIRCUIT_CONTROL_POINTS: readonly RoadControlPoint[] = [
@@ -310,6 +311,11 @@ export function createDrivingPhysicsCapability(
   readonly contactBus: ContactBus;
   readonly getControllerState: (state: Readonly<DrivingPhysicsState>) => Readonly<KartDriftState>;
 } {
+  options = { ...options,
+    ...(options.trackPoints ? { trackPoints: structuredClone(options.trackPoints) } : {}),
+    ...(options.boostPads ? { boostPads: structuredClone(options.boostPads) } : {}),
+    ...(options.initialTuning ? { initialTuning: { ...options.initialTuning } } : {}),
+  };
   const moduleId = options.moduleId?.trim() || "cap.action-driving.physics";
   const track =
     options.track ??
@@ -321,9 +327,11 @@ export function createDrivingPhysicsCapability(
   const contactBus = options.contactBus ?? new ContactBus(128);
   const baseTuning: KartDriftTuning = { ...DEFAULT_KART_DRIFT_TUNING, ...options.initialTuning };
 
-  const controller = new KartDriftController({
+  // Each simulation call owns its controller and private bus. Replay cannot reset
+  // a live controller or publish contact feedback to the live renderer.
+  const createController = (bus: ContactBus) => new KartDriftController({
     track,
-    bus: contactBus,
+    bus,
     objectId: "hero-vehicle",
     tuning: baseTuning,
     ...(options.spawnS !== undefined ? { spawnS: options.spawnS } : {}),
@@ -332,6 +340,7 @@ export function createDrivingPhysicsCapability(
     ...(options.boostPads ? { boostPads: options.boostPads } : {}),
     initialNitroSlots: 1,
   });
+  let lastPresentedTick = -1;
 
   const module: RuntimeBehaviorModule<DrivingPhysicsState> = {
     contract: {
@@ -350,7 +359,7 @@ export function createDrivingPhysicsCapability(
     },
 
     init(ctx) {
-      contactBus.reset();
+      const controller = createController(new ContactBus(128));
       const tuning = readTuningFromParams((k) => ctx.getParam(k), baseTuning);
       const startNitro = ctx.getParam("startingNitroSlots");
       controller.setTuning(tuning);
@@ -365,6 +374,7 @@ export function createDrivingPhysicsCapability(
         prevLap: snap.state.lap,
         prevCheckpointIndex: snap.state.checkpointIndex,
         prevDrifting: false,
+        contacts: [],
         feel: {
           peakSpeedKmh: 0,
           peakAbsSlipRad: 0,
@@ -383,6 +393,8 @@ export function createDrivingPhysicsCapability(
     },
 
     step(state, actions, fixedDt, ctx): RuntimeBehaviorStepOutput<DrivingPhysicsState> {
+      const simulationBus = new ContactBus(128);
+      const controller = createController(simulationBus);
       controller.restoreSnapshot(state.controllerSnapshot);
       const liveTuning = readTuningFromParams((k) => ctx.getParam(k), state.controllerSnapshot.tuning);
       controller.setTuning(liveTuning);
@@ -392,7 +404,7 @@ export function createDrivingPhysicsCapability(
           : state.autoMiniBoost;
 
       const capturedContacts: ContactEvent[] = [];
-      const unsub = contactBus.subscribe((ev) => capturedContacts.push(ev));
+      const unsub = simulationBus.subscribe((ev) => capturedContacts.push(ev));
 
       const { input, miniBoostRequested } = extractDrivingInput(actions, ctx, autoMiniBoost);
       const prevSpeed = controller.state.speed;
@@ -501,6 +513,7 @@ export function createDrivingPhysicsCapability(
         prevLap: nextCtrlState.lap,
         prevCheckpointIndex: nextCtrlState.checkpointIndex,
         prevDrifting: nextCtrlState.drifting,
+        contacts: capturedContacts,
         feel: {
           peakSpeedKmh: Math.max(state.feel.peakSpeedKmh, nextCtrlState.speedKmh),
           peakAbsSlipRad: Math.max(state.feel.peakAbsSlipRad, Math.abs(nextCtrlState.slipAngle)),
@@ -531,7 +544,6 @@ export function createDrivingPhysicsCapability(
 
     restore(snap): DrivingPhysicsState {
       const restored = structuredClone(snap.data) as DrivingPhysicsState;
-      controller.restoreSnapshot(restored.controllerSnapshot);
       return restored;
     },
 
@@ -546,6 +558,10 @@ export function createDrivingPhysicsCapability(
     },
 
     present(readonlyState, interpolation, viewContext) {
+      if (readonlyState.controllerSnapshot.state.tick !== lastPresentedTick) {
+        lastPresentedTick = readonlyState.controllerSnapshot.state.tick;
+        for (const contact of readonlyState.contacts ?? []) contactBus.emit(structuredClone(contact));
+      }
       options.onPresent?.(readonlyState, interpolation, viewContext);
     },
 
@@ -560,7 +576,6 @@ export function createDrivingPhysicsCapability(
         ...(typeof patch.miniBoostThrust === "number" ? { miniBoostThrust: patch.miniBoostThrust } : {}),
         ...(typeof patch.nitroThrust === "number" ? { nitroThrust: patch.nitroThrust } : {}),
       };
-      controller.setTuning(nextTuning);
       return {
         ...state,
         ...(typeof patch.autoMiniBoost === "boolean" ? { autoMiniBoost: patch.autoMiniBoost } : {}),

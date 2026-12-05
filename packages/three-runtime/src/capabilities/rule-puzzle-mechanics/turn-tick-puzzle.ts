@@ -8,6 +8,7 @@ import type {
   RuntimeVersionedModuleState,
   RuntimeViewContext,
 } from "../../runtime-session.js";
+import { markOpaqueRuntimeModule } from "../../runtime-session.js";
 import type { MechanismGraphState } from "./mechanism-graph.js";
 
 export type PuzzleRunOutcome = "playing" | "jammed" | "cleared" | "failed";
@@ -78,15 +79,16 @@ export interface TurnOrTickPuzzleOptions {
 export function createTurnOrTickPuzzleCapability(
   options: TurnOrTickPuzzleOptions,
 ): RuntimeBehaviorModule<TurnOrTickPuzzleState> {
+  options = { ...options };
   const moduleId = options.moduleId?.trim() || "cap.rule-puzzle.turn-controller";
   const mechanismModuleId = options.mechanismModuleId?.trim() || "cap.rule-puzzle.mechanism-graph";
 
-  return {
+  const module: RuntimeBehaviorModule<TurnOrTickPuzzleState> = {
     contract: {
       id: moduleId,
       version: "1.0.0",
       stateSchemaVersion: 1,
-      capabilityMode: "controlled",
+      capabilityMode: options.mechanismStateProvider ? "opaque_unknown" : "controlled",
       declaredCapabilities: [
         "puzzle.turn_lifecycle",
         "puzzle.move_budget",
@@ -129,7 +131,7 @@ export function createTurnOrTickPuzzleCapability(
       let starsEarned = state.starsEarned;
       let clearedAtTick = state.clearedAtTick;
 
-      if (mech.solved) {
+      if (mech.solved && movesUsed <= state.moveBudget) {
         if (outcome !== "cleared") {
           outcome = "cleared";
           clearedAtTick = ctx.tick;
@@ -144,7 +146,7 @@ export function createTurnOrTickPuzzleCapability(
         }
       } else if (mech.jammed) {
         outcome = "jammed";
-      } else if (movesRemaining <= 0 && !mech.solved) {
+      } else if (movesRemaining <= 0) {
         if (outcome !== "failed") {
           outcome = "failed";
           events.push({
@@ -202,4 +204,5 @@ export function createTurnOrTickPuzzleCapability(
       };
     },
   };
+  return options.mechanismStateProvider ? markOpaqueRuntimeModule(module) : module;
 }
