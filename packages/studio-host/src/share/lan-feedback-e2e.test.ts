@@ -582,12 +582,24 @@ describe("Real HTTP LAN Feedback Server & Mobile Playwright E2E Closed Loop", ()
         const created = await host.createProject({
           targetDir: projDir,
           name: "LAN Production Smoke",
-          engineId: "three-3d",
+          engineId: "phaser-2d",
+          skeletonId: "sunlit-cove",
           autoBootstrapV1: false,
         });
         const projectId = created.project.projectId;
         const v1 = await host.ensureV1Bootstrapped({ projectId });
         expect(v1?.committed).toBe(true);
+        const draft = await host.getCreatorSessionState({ projectId });
+        const toggle = draft.documentView.specs.find((spec) => spec.type === "boolean")!;
+        expect(toggle).toBeDefined();
+        const changed = await host.dispatchEditCommand({ projectId, command: {
+          operationId: "lan-production-toggle", projectSessionEpoch: draft.projectSessionEpoch,
+          expectedDocumentRevision: draft.documentRevision, target: { kind: "param", key: toggle.key },
+          patch: { [toggle.key]: !draft.documentView.values[toggle.key] }, source: "inspector",
+        } });
+        expect(changed.result.status).toBe("accepted");
+        const checkpoint = await host.createCreatorCheckpoint({ projectId, promoteToRevision: true });
+        expect(checkpoint.ok, checkpoint.reason).toBe(true);
 
         const lan = await host.startLanPreview({
           projectId,
@@ -602,6 +614,11 @@ describe("Real HTTP LAN Feedback Server & Mobile Playwright E2E Closed Loop", ()
         expect(fbCtx).not.toBeNull();
         expect(fbCtx!.allowedSceneIds).toContain("cove-main");
         expect(fbCtx!.runtimeSession.getBookmark(fbCtx!.baseBookmarkId)).not.toBeNull();
+        const fixed = await host.createFixedVersionSharePayload({ channel: "lan_qr", projectId,
+          projectTitle: created.project.name, shareCheckpointId: checkpoint.checkpointId!,
+          documentRevision: checkpoint.documentRevision, artifactDigest: fbCtx!.handle.sharePayload.artifactDigest,
+          lanUrl: lan.url });
+        expect(fixed.shareId).toBe(fbCtx!.handle.sharePayload.shareId);
 
         // Wrong/missing session token must return 403 (preserving lan-preview security contract)
         expect((await fetch(`http://127.0.0.1:${lan.port}/`)).status).toBe(403);
@@ -684,6 +701,10 @@ describe("Real HTTP LAN Feedback Server & Mobile Playwright E2E Closed Loop", ()
         });
         expect(badScene.status).toBe(403);
 
+        const replaced = await host.startLanPreview({ projectId, seed: 77, sceneId: "unlisted-scene" });
+        expect(new URL(replaced.url).searchParams.get("scene")).toBe("unlisted-scene");
+        expect(host.getActiveLanFeedbackContext()?.allowedSceneIds).not.toContain("unlisted-scene");
+        await expect(fetch(`http://127.0.0.1:${lan.port}/s/${token}/`)).rejects.toThrow();
         await host.stopLanPreview();
         expect(host.getActiveLanFeedbackContext()).toBeNull();
         await expect(fetch(`http://127.0.0.1:${lan.port}/s/${token}/`)).rejects.toThrow();

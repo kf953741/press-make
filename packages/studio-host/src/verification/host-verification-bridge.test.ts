@@ -1,4 +1,6 @@
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -338,6 +340,9 @@ describe("StudioHost.runFullShipVerification -> VerificationScheduler + Playwrig
         });
         expect(editRes.committed).toBe(true);
         const rev2 = editRes.revision!.revision;
+        expect((await host.getShareSummary({ projectId, revision: rev2 })).readiness.readyForInstantShare).toBe(false);
+        await expect(host.markRevisionPublished({ projectId, revision: rev2 })).rejects.toThrow(/signed shared browser/);
+        await expect(host.readSealedArtifactEntries({ projectId, revision: rev2, publication: "public" })).rejects.toThrow(/signed shared browser/);
 
         // 1. Production entry: StudioHost.runFullShipVerification executes real Playwright VerificationScheduler + CAS persistence!
         const firstRun = await host.runFullShipVerification({
@@ -354,6 +359,8 @@ describe("StudioHost.runFullShipVerification -> VerificationScheduler + Playwrig
         expect(shared1!.schedulerResult.cacheMisses).toBe(1);
         expect(shared1!.schedulerResult.cacheHits).toBe(0);
         expect(shared1!.compilationReceipt.validation.ok).toBe(true);
+        expect(shared1!.compilationReceipt.sourceRev).toBe(editRes.revision!.sourceRev);
+        expect(shared1!.compilationReceipt.artifactDigestHex).toBe(editRes.revision!.artifactDigestHex);
         expect(shared1!.contentIdentity.artifactDigest).toBe(shared1!.artifactDigestHex);
         expect(shared1!.contentIdentity.requirementVersion).toBe("req-v1-controlled");
 
@@ -377,9 +384,21 @@ describe("StudioHost.runFullShipVerification -> VerificationScheduler + Playwrig
         expect(qual.layers.human_preference.status).toBe("unverified");
         expect(qual.highQualityBadge.eligible).toBe(false);
 
-        // 3. Cross-process verification from a fresh CasVerificationEvidenceStore instance
+        // An independent process verifies the signed evidence before a fresh StudioHost reuses it.
+        const moduleUrl = new URL("../../dist/verification/browser-verification-adapter.js", import.meta.url).href;
+        const storeRoot = path.join(projectDir, ".pressmake", "cas");
+        const { stdout } = await promisify(execFile)(process.execPath, ["--input-type=module", "-e", `
+          const [url, storeRoot, projectId, cacheKey] = process.argv.slice(1);
+          const { CasVerificationEvidenceStore } = await import(url);
+          const loaded = await new CasVerificationEvidenceStore({storeRoot, projectId}).loadVerifiedByCacheKey(cacheKey);
+          if (!loaded.valid) throw new Error(loaded.reason);
+          process.stdout.write(JSON.stringify({ id: loaded.evidence.evidenceId, seal: loaded.evidence.evidenceSeal }));
+        `, moduleUrl, storeRoot, projectId, browserEv.cacheKey], { timeout: 10_000 });
+        const child = JSON.parse(stdout) as { id: string; seal: string };
+        expect(child.id).toBe(browserEv.evidenceId);
+        expect(child.seal).not.toBe(browserEv.evidenceSeal);
         const freshCasStore = new CasVerificationEvidenceStore({
-          storeRoot: path.join(projectDir, ".pressmake", "cas"),
+          storeRoot,
           projectId,
         });
         const reloaded = await freshCasStore.loadVerifiedByCacheKey(browserEv.cacheKey);
@@ -387,6 +406,8 @@ describe("StudioHost.runFullShipVerification -> VerificationScheduler + Playwrig
         expect(reloaded.evidence?.evidenceId).toBe(browserEv.evidenceId);
         expect(reloaded.evidence?.keyInput.artifactDigest).toBe(shared1!.artifactDigestHex);
         expect(reloaded.evidence?.keyInput.requirementVersion).toBe("req-v1-controlled");
+        expect(reloaded.evidence?.keyInput.compilationReceiptId).toBe(shared1!.compilationReceipt.receiptId);
+        expect(reloaded.evidence?.keyInput.sourceRev).toBe(editRes.revision!.sourceRev);
 
         // 4. Reopening project in a brand-new StudioHost reuses persisted verified CAS evidence (cacheHit = 1!)
         await host.closeProject();
@@ -404,6 +425,21 @@ describe("StudioHost.runFullShipVerification -> VerificationScheduler + Playwrig
           expect(shared2!.schedulerResult.cacheHits).toBe(1);
           expect(shared2!.schedulerResult.cacheMisses).toBe(0);
           expect(shared2!.schedulerResult.browserEvidence?.evidenceId).toBe(browserEv.evidenceId);
+          expect((await host2.getShareSummary({ projectId, revision: rev2 })).readiness.readyForInstantShare).toBe(true);
+          const state = await host2.getProjectState();
+          const failedContract = structuredClone(contract);
+          failedContract.suite.milestones[0]!.assertions[0]!.expected = 999_999;
+          const next = await host2.submitManualFileEdit({ projectId, expectedRevision: rev2,
+            expectedCasVersion: state.pointers.casVersion,
+            edits: [{ path: "src/verification-suite.json", content: JSON.stringify(failedContract) }],
+            summary: "Inject a failing shared ship assertion" });
+          expect(next.committed).toBe(true);
+          const failed = await host2.runFullShipVerification({ projectId, revision: next.revision!.revision, skipIfAlreadyVerified: true });
+          expect(failed.promotable).toBe(false);
+          expect(failed.verificationLevel).toBe("failed");
+          expect(failed.revisionRecord.needsFullShipCheck).toBe(true);
+          expect(failed.reasons.join(" ")).toMatch(/shared-ship-verification|shared_verification/);
+          await expect(host2.markRevisionPublished({ projectId, revision: next.revision!.revision })).rejects.toThrow(/signed shared browser/);
         } finally {
           await host2.closeProject().catch(() => {});
         }

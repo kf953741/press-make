@@ -1962,10 +1962,12 @@ export interface AdoptVerifiedAssetToSessionRequest {
 export async function adoptVerifiedAssetToSessionOp(
   host: StudioHostOpsContext,
   req: AdoptVerifiedAssetToSessionRequest,
+  signal?: AbortSignal,
 ): Promise<DispatchEditCommandResponse & { readonly assetId: string; readonly adoptedPath: string; readonly contentHash: string }> {
   const ctx = host.requireProject();
   host.assertNotClosing(ctx);
   host.assertMatchingProjectId(ctx, req.projectId, req.projectSessionId);
+  if (host.refreshBusyFlag(ctx)) throw new Error("The active project is busy in another process");
   if (ctx.needsRepair) {
     throw new Error(`Project needs repair before adopting asset: ${ctx.repairReason ?? "unknown"}`);
   }
@@ -1978,10 +1980,8 @@ export async function adoptVerifiedAssetToSessionOp(
     throw new Error("Media adoption verifier context is unavailable for the active project");
   }
 
-  const providedSources = [req.sourceFilePath, req.mediaJobId, req.candidateId].filter(
-    (value) => typeof value === "string" && value.trim().length > 0,
-  );
-  if (providedSources.length !== 1) {
+  const providedSources = [req.sourceFilePath, req.mediaJobId, req.candidateId].filter((value) => value !== undefined);
+  if (providedSources.length !== 1 || typeof providedSources[0] !== "string" || !providedSources[0].trim()) {
     throw new Error("adoptVerifiedAssetToSession requires exactly one of sourceFilePath, mediaJobId, or candidateId");
   }
 
@@ -1995,6 +1995,35 @@ export async function adoptVerifiedAssetToSessionOp(
   const defaultTargetPath = assertSafeRelativePosixPath(
     (req.adoptedPath ?? declaredSlot?.adoptedPath ?? `assets/${req.slotId}.bin`).replace(/^\.\//, ""),
   );
+  const checkDestination = (target: string) => {
+    if (!target.startsWith("assets/")) throw new Error("Asset slot destinations must be under assets/");
+    if (snap.documentView.assetSlots.some((item) => item.slotId !== req.slotId &&
+      item.adoptedPath.replace(/^\.\//, "").toLowerCase() === target.toLowerCase())) {
+      throw new Error("Asset destination is used by another slot");
+    }
+  };
+  checkDestination(defaultTargetPath);
+  const checkBytes = async (bytes: Buffer, targetPath: string) => {
+    signal?.throwIfAborted();
+    if (!declaredSlot) return;
+    checkDestination(targetPath);
+    if (declaredSlot.kind === "model3d") {
+      if (!/\.glb$/i.test(targetPath)) throw new Error("A 3D asset slot requires a GLB destination");
+      const old = await mediaContext.readVerifiedSlotBytes(declaredSlot.adoptedPath, declaredSlot.adoptedHash);
+      assertModelSlotFit(inspectGlbBuffer(old), inspectGlbBuffer(bytes));
+    } else if (["sprite", "spritesheet", "background", "poster"].includes(declaredSlot.kind)) {
+      if (probeImageBytes(bytes).mediaType !== inferMediaTypeFromPath(targetPath)) {
+        throw new Error("Verified image format does not match the destination extension");
+      }
+    } else if (declaredSlot.kind === "audio") {
+      if (!(/\.wav$/i.test(targetPath) && hasWavChunks(bytes) || /\.mp3$/i.test(targetPath) && hasMp3Header(bytes))) {
+        throw new Error("Verified audio bytes do not match a supported WAV or MP3 destination");
+      }
+    } else {
+      throw new Error(`Verified adoption is unsupported for slot kind or media format: ${declaredSlot.kind}`);
+    }
+    signal?.throwIfAborted();
+  };
 
   if (req.mediaJobId) {
     const job = mediaContext.mediaJobJournal.getJob(req.mediaJobId);
@@ -2002,9 +2031,15 @@ export async function adoptVerifiedAssetToSessionOp(
       ? assertSafeRelativePosixPath(job.collectionOptions.outputPath.replace(/^\.\//, ""))
       : defaultTargetPath;
     const expectedHash = job?.contentHash?.toLowerCase() ?? "0".repeat(64);
-    if (declaredSlot && job && job.projectId === ctx.project.projectId && job.status === "completed" && job.contentHash && job.localPath) {
-      const bytes = await readRegularFileBounded(path.resolve(job.localPath), MAX_LOCAL_IMPORT_BYTES);
-      if (sha256Hex(bytes) === job.contentHash.toLowerCase()) {
+    checkDestination(effectivePath);
+    if (declaredSlot && job && job.projectId === ctx.project.projectId && job.status === "completed" && job.contentHash) {
+      const bytes = await mediaContext.readVerifiedSlotBytes(effectivePath, expectedHash).catch(async (error) => {
+        if (!job.localPath) throw error;
+        return readRegularFileBounded(path.resolve(job.localPath), MAX_LOCAL_IMPORT_BYTES, signal);
+      });
+      if (sha256Hex(bytes) !== expectedHash) throw new Error("Media job asset SHA-256 does not match its receipt");
+      await checkBytes(bytes, effectivePath);
+      if (job.localPath) {
         await mediaContext.stageVerifiedAssetBytes(effectivePath, bytes, {
           source: "generated",
           provider: job.providerId,
@@ -2012,6 +2047,7 @@ export async function adoptVerifiedAssetToSessionOp(
         });
       }
     }
+    signal?.throwIfAborted();
     const response = await session.dispatchVerifiedAssetAdoption({
       operationId,
       projectSessionEpoch,
@@ -2030,10 +2066,11 @@ export async function adoptVerifiedAssetToSessionOp(
   }
 
   if (req.sourceFilePath) {
-    const bytes = await readRegularFileBounded(path.resolve(req.sourceFilePath), MAX_LOCAL_IMPORT_BYTES);
+    const bytes = declaredSlot ? await readRegularFileBounded(path.resolve(req.sourceFilePath), MAX_LOCAL_IMPORT_BYTES, signal) : Buffer.alloc(0);
     const contentHash = sha256Hex(bytes);
     const assetId = `intake-local-${randomUUID().slice(0, 12)}`;
     if (declaredSlot) {
+      await checkBytes(bytes, defaultTargetPath);
       await mediaContext.stageVerifiedAssetBytes(defaultTargetPath, bytes, {
         source: "user-upload",
         license: "user-supplied",
@@ -2046,6 +2083,7 @@ export async function adoptVerifiedAssetToSessionOp(
         contentHash,
       });
     }
+    signal?.throwIfAborted();
     const response = await session.dispatchVerifiedAssetAdoption({
       operationId,
       projectSessionEpoch,
@@ -2078,7 +2116,7 @@ export async function adoptVerifiedAssetToSessionOp(
   }
   const bytes = await createRestrictedWorkspaceOps(ctx.store.candidatesDir).readBytes(
     path.basename(candidate.localPath),
-    { maxFileBytes: MAX_LOCAL_IMPORT_BYTES },
+    { maxFileBytes: MAX_LOCAL_IMPORT_BYTES, ...(signal ? { signal } : {}) },
   );
   const contentHash = sha256Hex(bytes);
   if (contentHash !== candidate.contentHash.toLowerCase()) {
@@ -2087,6 +2125,7 @@ export async function adoptVerifiedAssetToSessionOp(
   let assetId = candidate.candidateId;
   let verificationSource: "media_job_journal" | "asset_service_intake" = "asset_service_intake";
   if (declaredSlot) {
+    await checkBytes(bytes, defaultTargetPath);
     const isGenerated = candidate.provider !== "local-upload";
     await mediaContext.stageVerifiedAssetBytes(defaultTargetPath, bytes, {
       source: isGenerated ? "generated" : "user-upload",
@@ -2117,6 +2156,7 @@ export async function adoptVerifiedAssetToSessionOp(
       });
     }
   }
+  signal?.throwIfAborted();
   const response = await session.dispatchVerifiedAssetAdoption({
     operationId,
     projectSessionEpoch,

@@ -802,6 +802,7 @@ export class HostMcpBridge {
           if (this.closing || !this.isDispatchActive() || this.signal.aborted) {
             return { ok: false, text: "Error: Operation aborted", images: undefined, notices: undefined };
           }
+          combinedSignal.throwIfAborted();
           const text = this.redactToken(result.text);
           let boundedText = text;
           if (text.length > MAX_RESPONSE_TEXT_CHARS) {
@@ -819,7 +820,9 @@ export class HostMcpBridge {
             durationMs: Math.max(0, Date.now() - startedAt),
             text: boundedText,
           });
-          return { ...result, text: boundedText };
+          return combinedSignal.aborted || this.closing || !this.isDispatchActive()
+            ? { ok: false, text: "Error: Operation aborted", images: undefined, notices: undefined }
+            : { ...result, text: boundedText };
         } catch (err) {
           const message = timedOut
             ? `Host tool ${toolName} timed out after ${Math.round(timeoutMs / 1000)}s`

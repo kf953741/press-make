@@ -970,9 +970,10 @@ export class OperationRegistry {
     const signal = ctx.signal;
     let onAbort: (() => void) | undefined;
     try {
-      const execPromise = Promise.resolve().then(() =>
-        executor(ctx, invocation.normalizedArgs, invocation),
-      );
+      const execPromise = Promise.resolve().then(() => {
+        signal?.throwIfAborted();
+        return executor(ctx, invocation.normalizedArgs, invocation);
+      });
       let rawResult: UnifiedHostToolResult;
       if (signal) {
         // Prevent late rejections from becoming unhandledRejection after AbortSignal cancellation.

@@ -649,6 +649,15 @@ describe("Canonical OperationRegistry Authoritative Schemas & Multi-Transport Co
     };
 
     const ac1 = new AbortController();
+    const beforeDispatch = new AbortController();
+    const neverStarted = vi.fn(async () => ({ ok: true, text: "should not start" }));
+    const queued = DEFAULT_OPERATION_REGISTRY.executeOperation(
+      { workspaceDir: ws, ops, mode: "execute", engineId: "three-3d", callbacks, signal: beforeDispatch.signal },
+      "pressmake_verify", { action: "playtest_candidate" }, neverStarted,
+    );
+    beforeDispatch.abort();
+    expect(await queued).toMatchObject({ cancelled: true, errorCode: "ABORTED" });
+    expect(neverStarted).not.toHaveBeenCalled();
     const call1Promise = DEFAULT_OPERATION_REGISTRY.executeOperation(
       { workspaceDir: ws, ops, mode: "execute", engineId: "three-3d", callbacks, signal: ac1.signal },
       "pressmake_verify",

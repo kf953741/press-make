@@ -27,7 +27,6 @@ import type {
   RuntimeInputActionFrameEvent,
   RuntimeReplayBookmark,
   RuntimeSession,
-  RuntimeSessionSnapshot,
 } from "./runtime-session.js";
 import { createRuntimeShellInput } from "./runtime-shell-input.js";
 
@@ -260,7 +259,9 @@ export interface PressMakeOriginalGameHook<
   start(): void;
   reset(seed?: number): void;
   restart(seed?: number, autoPlay?: boolean): OriginalGameSnapshot;
-  /** Controlled deterministic tick stepping; explicitly throws on legacy games without `runtimeSession` or `onFixedStep`. */
+  /** Pause automatic simulation ticks for an isolated verification page. */
+  beginDeterministicVerification?(): void;
+  /** Controlled deterministic tick stepping explicitly rejects undeclared legacy games. */
   step(ticks?: number, actions?: readonly RuntimeInputActionFrameEvent[]): OriginalGameSnapshot;
   /** Controlled bookmark restore; returns `false` on legacy games without `runtimeSession` or `onRestoreBookmark`. */
   restoreBookmark(bookmark: RuntimeReplayBookmark | Record<string, unknown>): boolean;
@@ -778,6 +779,7 @@ export function createOriginalThreeGame<
   let playElapsed = 0;
   let frameElapsed = 0;
   let accumSec = 0;
+  let manualVerificationClock = false;
   let disposed = false;
   let ready = false;
   let statusText = "";
@@ -1825,7 +1827,8 @@ export function createOriginalThreeGame<
   const reset = (nextSeed?: number, autoPlay = false): OriginalGameSnapshot =>
     performReset(nextSeed, autoPlay);
 
-  const supportsDeterministicStep = Boolean(options.runtimeSession || options.onFixedStep);
+  const supportsDeterministicStep = Boolean(options.runtimeSession || options.onFixedStep &&
+    (options.onDeterministicActions || options.onRestoreBookmark));
   const supportsBookmarkRestore = Boolean(options.runtimeSession || options.onRestoreBookmark);
 
   const normalizeStepActions = (
@@ -1894,14 +1897,15 @@ export function createOriginalThreeGame<
         typeof rec.bookmarkId === "string" && rec.bookmarkId.trim().length > 0
           ? options.runtimeSession.getBookmark(rec.bookmarkId.trim())
           : undefined;
-      const rawSessionSnapshot =
-        rec.sessionSnapshot && typeof rec.sessionSnapshot === "object" && !Array.isArray(rec.sessionSnapshot)
-          ? (rec.sessionSnapshot as RuntimeSessionSnapshot)
-          : registered?.sessionSnapshot;
+      if (registered && (registered.tick !== targetTick || registered.seed !== seed ||
+        registered.documentRevision !== options.runtimeSession.getDocumentRevision())) return false;
+      const rawSessionSnapshot = registered?.sessionSnapshot;
       if (!rawSessionSnapshot) {
         if (!options.onRestoreBookmark) return false;
       } else {
         try {
+          options.runtimeSession.forkFromBookmark(registered!);
+          if (options.onRestoreBookmark?.(bookmark, ctx) === false) return false;
           options.runtimeSession.restore(rawSessionSnapshot);
         } catch {
           return false;
@@ -1922,9 +1926,6 @@ export function createOriginalThreeGame<
         for (const key of Object.keys(tuningValues)) {
           const val = options.runtimeSession.getParam(key);
           if (typeof val === "number" || typeof val === "boolean") tuningValues[key] = val;
-        }
-        if (options.onRestoreBookmark?.(bookmark, ctx) === false) {
-          return false;
         }
         syncHudDom();
         options.runtimeSession.present(1);
@@ -2016,9 +2017,10 @@ export function createOriginalThreeGame<
   const hookStep = (ticks = 1, rawActions?: readonly RuntimeInputActionFrameEvent[]): OriginalGameSnapshot => {
     if (!supportsDeterministicStep) {
       throw new Error(
-        "Deterministic window.__PRESSMAKE__.step() is unsupported for legacy games without runtimeSession or onFixedStep",
+        "Deterministic window.__PRESSMAKE__.step() is unsupported for legacy games without a controlled runtime declaration",
       );
     }
+    manualVerificationClock = true;
     return step(ticks, rawActions);
   };
 
@@ -2032,6 +2034,7 @@ export function createOriginalThreeGame<
       reset(nextSeed, false);
     },
     restart,
+    ...(supportsDeterministicStep ? { beginDeterministicVerification: () => { manualVerificationClock = true; } } : {}),
     step: hookStep,
     restoreBookmark,
     setTuning,
@@ -2107,6 +2110,7 @@ export function createOriginalThreeGame<
 
     shell.start((dt) => {
       if (disposed) return false;
+      if (manualVerificationClock) return undefined;
       frameElapsed += dt;
       if (phase === "playing") {
         accumSec += Math.min(0.1, Math.max(0, dt));

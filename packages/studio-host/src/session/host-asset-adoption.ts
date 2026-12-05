@@ -1,10 +1,12 @@
-import { mkdir, rename, rm, writeFile } from "node:fs/promises";
+import { mkdir, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import {
   AssetsManifestSchema,
+  AssetProvenanceSchema,
   assertSafeRelativePosixPath,
   type AssetsManifest,
+  type AssetProvenance,
   type EditableAssetSlotBinding,
   type MediaJobKind,
 } from "@pressmake/protocol";
@@ -14,6 +16,7 @@ import {
   assertNoSymlinkPath,
   createRestrictedWorkspaceOps,
   readRegularFileBounded,
+  renameWithWindowsRetry,
 } from "@pressmake/core";
 import type { OpenProjectSession } from "../host/types.js";
 import {
@@ -26,13 +29,8 @@ import {
 
 const MAX_STAGED_ASSET_BYTES = 64 * 1024 * 1024;
 
-export interface StagedSlotProvenance {
-  readonly source: AssetsManifest["slots"][number]["provenance"]["source"];
-  readonly license?: string;
-  readonly provider?: string;
-  readonly model?: string;
-  readonly prompt?: string;
-}
+export type StagedSlotProvenance = Readonly<Pick<AssetProvenance, "source"> &
+  Partial<Pick<AssetProvenance, "license" | "provider" | "model" | "prompt">>>;
 
 export interface HostProjectMediaContext {
   readonly projectId: string;
@@ -50,7 +48,7 @@ export interface HostProjectMediaContext {
     contentHash: string,
     maxBytes?: number,
   ): Promise<Buffer>;
-  getStagedProvenance(adoptedPath: string, contentHash: string): StagedSlotProvenance | undefined;
+  getStagedProvenance(adoptedPath: string, contentHash: string): Promise<StagedSlotProvenance | undefined>;
   registerIntakeRecord(record: VerifiedAssetIntakeRecord): void;
   recordCompletedMediaJob(params: {
     readonly kind: MediaJobKind;
@@ -74,7 +72,6 @@ export function createHostProjectMediaContext(
   const projectId = ctx.project.projectId;
   const mediaJobJournal = new MediaJobJournal(path.join(ctx.metaDir, "media-jobs.sqlite"));
   const verifiedIntakeRegistry = new Map<string, VerifiedAssetIntakeRecord>();
-  const stagedProvenance = new Map<string, StagedSlotProvenance>();
   const stagingAssetRootDir = path.join(ctx.metaDir, "staged-assets");
   const assetAdoptionVerifier = createMediaJobAndIntakeAssetVerifier({
     projectId,
@@ -84,7 +81,8 @@ export function createHostProjectMediaContext(
     stagingAssetRootDir,
   });
 
-  const provenanceKey = (safePath: string, hash: string): string => `${hash.toLowerCase()}:${safePath}`;
+  const provenanceFile = (safePath: string, hash: string): string =>
+    path.join(stagingAssetRootDir, "provenance", `${sha256Hex(JSON.stringify([hash.toLowerCase(), safePath]))}.json`);
 
   return {
     projectId,
@@ -97,22 +95,36 @@ export function createHostProjectMediaContext(
         throw new Error(`Asset size (${bytes.byteLength}B) exceeds allowed limit`);
       }
       const safePath = assertSafeRelativePosixPath(adoptedPath.replace(/^\.\//, ""));
+      if (!safePath.startsWith("assets/")) throw new Error("Asset slot destinations must be under assets/");
       const contentHash = sha256Hex(bytes);
       const destFile = path.join(stagingAssetRootDir, contentHash, safePath);
       const destDir = path.dirname(destFile);
+      await assertNoSymlinkPath(destDir, { leaf: "directory", allowMissing: true });
       await mkdir(destDir, { recursive: true });
       await assertNoSymlinkPath(destDir, { leaf: "directory" });
       await assertNoSymlinkPath(destFile, { leaf: "file", allowMissing: true });
       const tmpFile = path.join(destDir, `.tmp-${randomUUID().slice(0, 8)}`);
       try {
-        await writeFile(tmpFile, bytes);
-        await rename(tmpFile, destFile);
+        await writeFile(tmpFile, bytes, { flag: "wx" });
+        await renameWithWindowsRetry(tmpFile, destFile);
       } catch (err) {
         await rm(tmpFile, { force: true }).catch(() => {});
         throw err;
       }
       if (provenance) {
-        stagedProvenance.set(provenanceKey(safePath, contentHash), provenance);
+        const file = provenanceFile(safePath, contentHash);
+        const directory = path.dirname(file);
+        await assertNoSymlinkPath(directory, { leaf: "directory", allowMissing: true });
+        await mkdir(directory, { recursive: true });
+        await assertNoSymlinkPath(file, { leaf: "file", allowMissing: true });
+        const temporary = path.join(directory, `.tmp-${randomUUID()}`);
+        try {
+          const metadata = AssetProvenanceSchema.parse({ ...provenance, license: provenance.license ?? "Unspecified" });
+          await writeFile(temporary, JSON.stringify(metadata), { flag: "wx" });
+          await renameWithWindowsRetry(temporary, file);
+        } finally {
+          await rm(temporary, { force: true }).catch(() => {});
+        }
       }
       return { safePath, contentHash, stagedFilePath: destFile };
     },
@@ -137,9 +149,15 @@ export function createHostProjectMediaContext(
       }
       throw new Error(`Verified asset "${safePath}" (${normalizedHash.slice(0, 12)}) unavailable: ${lastError}`);
     },
-    getStagedProvenance(adoptedPath, contentHash) {
+    async getStagedProvenance(adoptedPath, contentHash) {
       const safePath = assertSafeRelativePosixPath(adoptedPath.replace(/^\.\//, ""));
-      return stagedProvenance.get(provenanceKey(safePath, contentHash));
+      try {
+        const raw = await readRegularFileBounded(provenanceFile(safePath, contentHash), 16 * 1024);
+        return AssetProvenanceSchema.parse(JSON.parse(raw.toString("utf8")));
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+        throw error;
+      }
     },
     registerIntakeRecord(record) {
       verifiedIntakeRegistry.set(record.assetId, {
@@ -171,7 +189,6 @@ export function createHostProjectMediaContext(
     },
     close() {
       verifiedIntakeRegistry.clear();
-      stagedProvenance.clear();
       if (mediaJobJournal.isOpen()) {
         mediaJobJournal.close();
       }
@@ -219,9 +236,8 @@ async function applyVerifiedAssetSlotsToWorkspaceDir(
     if (!update) return existing;
     const nextProvenance = update.provenance
       ? {
-          ...existing.provenance,
           source: update.provenance.source,
-          ...(update.provenance.license ? { license: update.provenance.license } : {}),
+          license: update.provenance.license ?? "Unspecified",
           ...(update.provenance.provider ? { provider: update.provenance.provider } : {}),
           ...(update.provenance.model ? { model: update.provenance.model } : {}),
           ...(update.provenance.prompt ? { prompt: update.provenance.prompt } : {}),
@@ -290,7 +306,7 @@ export async function preparePromotedAssetSlotSync(params: {
     }
     const safePath = assertSafeRelativePosixPath(slot.adoptedPath.replace(/^\.\//, ""));
     const bytes = await params.mediaContext.readVerifiedSlotBytes(safePath, slot.adoptedHash);
-    const provenance = params.mediaContext.getStagedProvenance(safePath, slot.adoptedHash);
+    const provenance = await params.mediaContext.getStagedProvenance(safePath, slot.adoptedHash);
     stagedUpdates.push({
       slot,
       safePath,
@@ -329,7 +345,7 @@ export async function syncStagedAssetsIntoCheckpointDir(params: {
       await assertNoSymlinkPath(stagedPath, { leaf: "file" });
       const bytes = await readRegularFileBounded(stagedPath, MAX_STAGED_ASSET_BYTES);
       if (sha256Hex(bytes) === normalizedHash) {
-        const provenance = params.mediaContext.getStagedProvenance(safePath, normalizedHash);
+        const provenance = await params.mediaContext.getStagedProvenance(safePath, normalizedHash);
         updates.push({ slot, safePath, bytes, ...(provenance ? { provenance } : {}) });
       }
     } catch {

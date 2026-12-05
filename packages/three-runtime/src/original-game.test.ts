@@ -1143,6 +1143,10 @@ describe("createOriginalThreeGame", () => {
     hook.step(4, [{ tick: 7, actionId: "sculpt_pull", value: 1, sourceDevice: "replay" }]);
     expect(hook.getSnapshot().tick).toBe(9);
     expect(session.getTick()).toBe(9);
+    expect(hook.restoreBookmark({ ...bmAt5, tick: 8 })).toBe(false);
+    expect(session.getTick()).toBe(9);
+    expect(hook.restoreBookmark({ ...bmAt5, bookmarkId: "unregistered" })).toBe(false);
+    expect(session.getTick()).toBe(9);
 
     expect(hook.restoreBookmark(bmAt5)).toBe(true);
     expect(hook.getSnapshot().tick).toBe(5);
@@ -1163,6 +1167,7 @@ describe("createOriginalThreeGame", () => {
       title: "Legacy Static Scene",
       container: env.containerEl as unknown as HTMLElement,
       shellOptions: { renderer },
+      onFixedStep() {},
     });
 
     try {

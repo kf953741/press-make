@@ -83,6 +83,8 @@ export interface VerificationContentIdentity {
   readonly assetSetHash: string;
   readonly artifactDigest?: string | undefined;
   readonly requirementVersion?: string | undefined;
+  readonly compilationReceiptId?: string | undefined;
+  readonly sourceRev?: string | undefined;
 }
 
 export interface InstantSchemaCheckResult {
@@ -504,6 +506,10 @@ export class VerificationScheduler {
       ...(params.contentIdentity.requirementVersion !== undefined
         ? { requirementVersion: params.contentIdentity.requirementVersion }
         : {}),
+      ...(params.contentIdentity.compilationReceiptId !== undefined
+        ? { compilationReceiptId: params.contentIdentity.compilationReceiptId }
+        : {}),
+      ...(params.contentIdentity.sourceRev !== undefined ? { sourceRev: params.contentIdentity.sourceRev } : {}),
       testVersion,
       seed: params.seed,
       actionTraceHash,

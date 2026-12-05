@@ -36,6 +36,7 @@ import {
 } from "../rpc.js";
 import type { DeployProviderId } from "../deploy/types.js";
 import { buildShareOptionsSummary, normalizeDeployedUrl } from "./share-publisher.js";
+import { hasVerifiedSharedShipEvidence } from "../verification/host-verification-bridge.js";
 import {
   buildDeterministicZip,
   exportSealedArtifactToZip,
@@ -262,14 +263,15 @@ export async function getShareSummaryOp(
       latestShipVerificationFailed = true;
     }
   }
+  const sharedShipMissing = rev ? !(await hasVerifiedSharedShipEvidence(ctx, rev, evidence)) : false;
 
   const summary = buildShareOptionsSummary({
     projectTitle: ctx.project.name,
     revision: rev?.revision ?? null,
-    verificationLevel: evidence?.verificationLevel ?? null,
+    verificationLevel: sharedShipMissing && !latestShipVerificationFailed ? null : evidence?.verificationLevel ?? null,
     promotable: evidence?.promotable ?? null,
-    verificationTrack: rev?.verificationTrack ?? evidence?.verificationTrack ?? null,
-    needsFullShipCheck: rev?.needsFullShipCheck ?? evidence?.needsFullShipCheck ?? null,
+    verificationTrack: sharedShipMissing && !latestShipVerificationFailed ? null : rev?.verificationTrack ?? evidence?.verificationTrack ?? null,
+    needsFullShipCheck: sharedShipMissing ? true : rev?.needsFullShipCheck ?? evidence?.needsFullShipCheck ?? null,
     latestShipVerificationFailed,
     hasSealedArtifact: Boolean(rev?.artifactDigestHex),
     isDraftOrSample: !rev,
@@ -456,6 +458,9 @@ export async function readSealedArtifactEntriesOp(
           })
         : ctx.ledger.getRevision(ctx.project.projectId, req.revision);
       if (!rev) throw new Error(`Revision v${req.revision} not found`);
+      if (req.publication && !(await hasVerifiedSharedShipEvidence(ctx, rev, ctx.ledger.getEvidence(rev.evidenceId)))) {
+        throw new PromotionGateError("The sealed revision requires signed shared browser verification before publishing");
+      }
       await host.loadVerifiedBuiltArtifact(ctx, rev, {
         alreadyHoldingMaintenanceLease: true,
         signal: ac.signal,
@@ -530,6 +535,11 @@ export async function markRevisionPublishedOp(
     try {
       ac.signal.throwIfAborted();
       await ctx.store.verifySealedArtifact(rev.artifactDigestHex);
+      const currentRevision = ctx.ledger.getRevision(ctx.project.projectId, req.revision);
+      if (!currentRevision || !(await hasVerifiedSharedShipEvidence(ctx, currentRevision,
+        ctx.ledger.getEvidence(currentRevision.evidenceId)))) {
+        throw new PromotionGateError("The sealed revision requires signed shared browser verification before publishing");
+      }
       host.assertNotClosing(ctx);
       const meta = await readWorkspaceMetadataFiles(ctx.canonicalWorkspaceDir);
       host.assertNotClosing(ctx);

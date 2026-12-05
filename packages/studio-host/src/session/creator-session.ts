@@ -778,6 +778,13 @@ export class CreatorSession {
     return records.find((record) => record.checkpointId === checkpointId && record.projectId === this.projectId) ?? null;
   }
 
+  async findCommittedCheckpointRecord(revision: number, sourceRev: string): Promise<CreatorCheckpointRecord | null> {
+    await this.drain();
+    const records = (await tryReadJson<CreatorCheckpointRecord[]>(path.join(this.sessionDir, CHECKPOINTS_FILE))) ?? [];
+    return records.findLast((record) => record.projectId === this.projectId &&
+      record.committedRevision === revision && record.sourceRev === sourceRev) ?? null;
+  }
+
   /** Capture after earlier edits persist; start the host write before releasing the queue.
    * Return the turn promise inside an object so promotion never waits on its own drain. */
   captureForPromotion<T>(start: (draft: {
@@ -962,6 +969,7 @@ export class CreatorSession {
     let safePath: string;
     try {
       safePath = assertSafeRelativePosixPath(cmd.adoptedPath);
+      if (!safePath.startsWith("assets/")) throw new Error("Asset slot destinations must be under assets/");
     } catch (err) {
       return this.reject(
         cmd.operationId,

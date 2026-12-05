@@ -171,6 +171,12 @@ describe("StudioHost Production Verified Asset Adoption -> CreatorSession -> CAS
         const stateV2 = await host.getCreatorSessionState({ projectId });
         const heroSlotV2 = stateV2.documentView.assetSlots.find((s) => s.slotId === "hero-boat")!;
         expect(heroSlotV2.adoptedHash).toBe(sha256Hex(boatBasePng));
+        await expect(host.adoptVerifiedAssetToSession({ projectId, slotId: "hero-boat", sourceFilePath: boatBasePath,
+          adoptedPath: "src/main.ts" })).rejects.toThrow(/assets\//);
+        const invalidPngPath = path.join(root, "invalid.png");
+        await writeFile(invalidPngPath, "not an image");
+        await expect(host.adoptVerifiedAssetToSession({ projectId, slotId: "hero-boat", sourceFilePath: invalidPngPath })).rejects.toThrow();
+        expect((await host.getCreatorSessionState({ projectId })).documentRevision).toBe(stateV2.documentRevision);
 
         // 3. Adopt a verified local replacement through StudioHost -> CreatorSession.dispatchVerifiedAssetAdoption!
         const boatRedPng = makeSolidPng(32, 32, [220, 60, 40]);

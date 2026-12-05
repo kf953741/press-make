@@ -49,6 +49,7 @@ export const VerificationEvidenceProvenanceSchema = z
     assetSetHash: z.string().refine(isValidSha256Hex, "assetSetHash must be 64-char SHA-256 hex"),
     artifactDigest: z.string().refine(isValidSha256Hex, "artifactDigest must be 64-char SHA-256 hex").optional(),
     requirementVersion: z.string().trim().min(1).max(128).optional(),
+    compilationReceiptId: z.string().refine(isValidSha256Hex).optional(),
     driverKind: VerificationDriverKindSchema,
     driverVersion: z.string().trim().min(1).max(160),
     testVersion: z.string().trim().min(1).max(128),
@@ -247,6 +248,9 @@ export class CasVerificationEvidenceStore implements VerificationEvidencePersist
       ...(record.keyInput.requirementVersion !== undefined
         ? { requirementVersion: record.keyInput.requirementVersion }
         : {}),
+      ...(record.keyInput.compilationReceiptId !== undefined
+        ? { compilationReceiptId: record.keyInput.compilationReceiptId }
+        : {}),
       driverKind: record.driverKind,
       driverVersion: metadata?.driverVersion ?? `${record.driverKind}@persisted`,
       testVersion: record.keyInput.testVersion,
@@ -366,6 +370,7 @@ export class CasVerificationEvidenceStore implements VerificationEvidencePersist
       prov.assetSetHash !== ki.assetSetHash ||
       prov.artifactDigest !== ki.artifactDigest ||
       prov.requirementVersion !== ki.requirementVersion ||
+      prov.compilationReceiptId !== ki.compilationReceiptId ||
       prov.driverKind !== envelope.record.driverKind ||
       prov.testVersion !== ki.testVersion ||
       canonicalJson(prov.environmentProfile) !== canonicalJson(ki.environmentProfile)
@@ -966,6 +971,10 @@ export function createPlaywrightVerificationDriver(
                 undefined,
                 { timeout: bootTimeoutMs },
               );
+              await page.evaluate(() => {
+                const host = globalThis as unknown as { __PRESSMAKE__?: { beginDeterministicVerification?: () => void } };
+                host.__PRESSMAKE__?.beginDeterministicVerification?.();
+              });
 
               // Optional bookmark restore before milestone inputs
               const bookmarkPayload = options.bookmarksByMilestone?.[spec.milestone];

@@ -91,7 +91,6 @@ import {
 } from "./share/host-lan-feedback-bridge.js";
 import {
   CasVerificationEvidenceStore,
-  runHostSharedVerificationIfDeclared,
   type HostSharedVerificationResult,
 } from "./verification/index.js";
 import {
@@ -898,19 +897,18 @@ export class StudioHost {
     });
     this.enginePluginRegistry.ensureEnabledForProject(opened.project.engineId);
     this.activeProject = { ...opened, projectSessionId: randomUUID() };
-    this.activeMediaContext = createHostProjectMediaContext(this.activeProject);
-    this.activeCreatorSession = await openHostCreatorSession({
-      workspaceDir: opened.canonicalWorkspaceDir,
-      projectId: opened.project.projectId,
-      projectSessionId: this.activeProject.projectSessionId,
-      projectSessionEpoch: ++this.sessionEpochCounter,
-      engineId: opened.project.engineId,
-      skeletonId: opened.project.skeletonId,
-      syncWorkspaceConfig: false,
-      mediaContext: this.activeMediaContext,
-    });
-
     try {
+      this.activeMediaContext = createHostProjectMediaContext(this.activeProject);
+      this.activeCreatorSession = await openHostCreatorSession({
+        workspaceDir: opened.canonicalWorkspaceDir,
+        projectId: opened.project.projectId,
+        projectSessionId: this.activeProject.projectSessionId,
+        projectSessionEpoch: ++this.sessionEpochCounter,
+        engineId: opened.project.engineId,
+        skeletonId: opened.project.skeletonId,
+        syncWorkspaceConfig: false,
+        mediaContext: this.activeMediaContext,
+      });
       const projRow = opened.ledger.getProject(opened.project.projectId);
       if (
         req.autoBootstrapV1 &&
@@ -949,18 +947,16 @@ export class StudioHost {
 
   private async closeProjectUnlocked(): Promise<void> {
     const ctx = this.activeProject;
+    if (ctx) this.closingProjects.add(ctx);
     const previewStopped = this.stopPreview();
+    const lanStopped = this.stopLanPreview();
     this.pendingPlans.clear();
     this.ttsPreviewCandidates.clear();
     this.imagePreviewCandidates.clear();
     this.activeCreatorSession?.close();
     await this.activeCreatorSession?.drain();
     this.activeCreatorSession = null;
-    this.activeMediaContext?.close();
-    this.activeMediaContext = null;
-    this.latestSharedVerificationByRev.clear();
     if (ctx) {
-      this.closingProjects.add(ctx);
       const active = this.activeTurnCtx;
       const pending = [...this.pendingWrites].filter((write) => write.ctx === ctx);
       for (const write of pending) {
@@ -974,11 +970,14 @@ export class StudioHost {
         ...(this.bootstrapPromise ? [this.bootstrapPromise] : []),
       ]);
     }
+    this.activeMediaContext?.close();
+    this.activeMediaContext = null;
+    this.latestSharedVerificationByRev.clear();
 
     try {
       await Promise.allSettled([
         previewStopped,
-        this.stopLanPreview(),
+        lanStopped,
         this.closeAllPlaySessions(),
         this.compilationCache.dispose(),
       ]);
@@ -1713,8 +1712,12 @@ export class StudioHost {
           !lan.info.allUrls.includes(input.lanUrl) || Date.parse(lan.info.expiresAt) <= Date.now()) {
         throw new Error("The checkpoint has no matching active LAN preview");
       }
-      const payload = createFixedVersionSharePayload({ ...input, expiresAt: lan.info.expiresAt });
-      return (await this.createShareFeedbackService()).registerSharePayload(payload);
+      const served = lan.context.handle.sharePayload;
+      if (served.shareCheckpointId !== input.shareCheckpointId || served.documentRevision !== input.documentRevision ||
+        (input.targetDeviceProfile && served.targetDeviceProfile !== input.targetDeviceProfile)) {
+        throw new Error("The active LAN feedback link does not serve this checkpoint or device profile");
+      }
+      return structuredClone(served);
     }
 
     const link = summary.latestPublishedLink;
@@ -2080,31 +2083,13 @@ export class StudioHost {
     return submitAgentTurnOp(this.opsCtx, rawReq, turnOpts);
   }
 
-  async runFullShipVerification(
+  runFullShipVerification(
     rawReq: RunFullShipVerificationRequest,
     turnOpts?: { turnToken?: string },
   ): Promise<RunFullShipVerificationRpcResult> {
-    const base = await runFullShipVerificationOp(this.opsCtx, rawReq, turnOpts);
-    const ctx = this.activeProject;
-    if (!ctx || this.closingProjects.has(ctx)) return base;
-    const shared = await runHostSharedVerificationIfDeclared({
-      ctx,
-      revision: base.revisionRecord,
-      compilationCache: this.compilationCache,
-      loadVerifiedBuiltArtifact: (c, rev) => this.loadVerifiedBuiltArtifact(c, rev),
+    return runFullShipVerificationOp(this.opsCtx, rawReq, turnOpts, (shared) => {
+      this.latestSharedVerificationByRev.set(shared.revision, shared);
     });
-    if (!shared.declared) return base;
-    this.latestSharedVerificationByRev.set(base.revision, shared);
-    if (!shared.passed) {
-      return {
-        ...base,
-        ok: false,
-        promotable: false,
-        needsFullShipCheck: true,
-        reasons: [...base.reasons, ...shared.reasons],
-      };
-    }
-    return base;
   }
 
   getLatestSharedVerification(revision?: number): HostSharedVerificationResult | null {
@@ -2190,7 +2175,10 @@ export class StudioHost {
   adoptVerifiedAssetToSession(
     req: AdoptVerifiedAssetToSessionRequest,
   ): Promise<DispatchEditCommandResponse & { readonly assetId: string; readonly adoptedPath: string; readonly contentHash: string }> {
-    return adoptVerifiedAssetToSessionOp(this.opsCtx, req);
+    const ctx = this.requireProject();
+    this.assertMatchingProjectId(ctx, req.projectId, req.projectSessionId);
+    return this.trackProjectWrite(ctx, undefined, (controller) =>
+      adoptVerifiedAssetToSessionOp(this.opsCtx, req, controller.signal));
   }
 
   getMediaJobJournal() {

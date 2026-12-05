@@ -4,6 +4,7 @@ import {
   type BehaviorModuleContractInput,
   type BuiltArtifact,
   type CompilationReceipt,
+  type PlaytestEvidence,
   type RevisionRecord,
 } from "@pressmake/protocol";
 import { sha256Hex } from "@pressmake/protocol/node";
@@ -30,7 +31,8 @@ import {
   type VerificationSchedulerExecuteResult,
 } from "./verification-scheduler.js";
 
-const VERIFICATION_SUITE_REL_PATH = "src/verification-suite.json";
+export const VERIFICATION_SUITE_REL_PATH = "src/verification-suite.json";
+export const SHARED_SHIP_ASSERTION_ID = "pressmake.shared-ship-verification";
 
 const BrowserActionBindingSchema = z
   .object({
@@ -102,21 +104,7 @@ async function resolveCompilationReceiptForSealedSource(
     maxOutputBytes: 64 * 1024 * 1024,
     ...(signal ? { signal } : {}),
   };
-  const workspaceMatches = await ctx.store
-    .getWorkspaceSourceChanges(ctx.canonicalWorkspaceDir, sourceRev, signal)
-    .then((changes) => changes === null)
-    .catch(() => false);
-
-  if (workspaceMatches) {
-    const validated = await compilationCache.validateWithReceipt(
-      ctx.engine,
-      ctx.canonicalWorkspaceDir,
-      limits,
-    );
-    return validated.receipt;
-  }
-
-  const staging = await ctx.store.createIsolatedStagingFromSourceRev(sourceRev);
+  const staging = await ctx.store.createIsolatedStagingFromSourceRev(sourceRev, signal ? { signal } : undefined);
   try {
     const validated = await compilationCache.validateWithReceipt(
       ctx.engine,
@@ -195,6 +183,11 @@ export async function runHostSharedVerificationIfDeclared(
     resolveCompilationReceiptForSealedSource(ctx, revision.sourceRev, compilationCache, signal),
     ctx.store.readSourceFile(revision.sourceRev, "design-constraints.json"),
   ]);
+  if (compilationReceipt.sourceRev !== revision.sourceRev ||
+      artifact.artifactDigestHex !== revision.artifactDigestHex ||
+      compilationReceipt.artifactDigestHex !== artifact.artifactDigestHex) {
+    throw new Error("Shared ship verification compilation receipt does not match the sealed revision and artifact");
+  }
 
   const requirementVersion =
     contract.requirementVersion ??
@@ -207,6 +200,8 @@ export async function runHostSharedVerificationIfDeclared(
     assetSetHash: compilationReceipt.inputIdentity.assetSetHash,
     artifactDigest: artifact.artifactDigestHex,
     requirementVersion,
+    compilationReceiptId: compilationReceipt.receiptId,
+    sourceRev: revision.sourceRev,
   };
 
   const profile = ctx.engine.playtestProfile(ctx.project);
@@ -369,4 +364,21 @@ export async function runHostSharedVerificationIfDeclared(
     passed: schedulerResult.passed && compilationReceipt.validation.ok,
     reasons,
   };
+}
+
+export async function hasVerifiedSharedShipEvidence(
+  ctx: OpenProjectSession,
+  revision: RevisionRecord,
+  evidence: PlaytestEvidence | null,
+): Promise<boolean> {
+  const raw = await ctx.store.readSourceFile(revision.sourceRev, VERIFICATION_SUITE_REL_PATH);
+  if (raw === null) return true;
+  const assertion = evidence?.assertions.find((item) => item.id === SHARED_SHIP_ASSERTION_ID);
+  if (!assertion?.passed || !assertion.message || evidence?.verificationLevel !== "gameplay_verified") return false;
+  const store = new CasVerificationEvidenceStore({ store: ctx.store, projectId: ctx.project.projectId });
+  const verified = await store.loadAndVerifyEvidence(assertion.message);
+  const record = verified.evidence;
+  return Boolean(verified.valid && record?.passed && record.driverKind === "browser_playwright" &&
+    record.keyInput.artifactDigest === revision.artifactDigestHex && record.keyInput.sourceRev === revision.sourceRev &&
+    record.keyInput.compilationReceiptId);
 }

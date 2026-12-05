@@ -1,7 +1,7 @@
-import { readFile } from "node:fs/promises";
-import path from "node:path";
+import { isIPv4 } from "node:net";
 import { renderSVG } from "uqr";
 import {
+  ReplayBookmarkSchema,
   type BuiltArtifact,
   type TargetDeviceProfileId,
 } from "@pressmake/protocol";
@@ -48,23 +48,17 @@ export interface HostLanFeedbackPreviewContext {
   readonly defaultEntityId?: string;
 }
 
-async function readSealedOrWorkspaceJson(
+async function readSealedJson(
   ctx: OpenProjectSession,
   sourceRev: string | null,
   relPath: string,
 ): Promise<Record<string, unknown> | null> {
-  try {
-    const raw = sourceRev
-      ? await ctx.store.readSourceFile(sourceRev, relPath)
-      : await readFile(path.join(ctx.canonicalWorkspaceDir, relPath), "utf8");
-    if (!raw) return null;
-    const parsed: unknown = JSON.parse(raw);
-    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
-      ? (parsed as Record<string, unknown>)
-      : null;
-  } catch {
-    return null;
-  }
+  if (!sourceRev) return null;
+  const raw = await ctx.store.readSourceFile(sourceRev, relPath);
+  if (!raw) return null;
+  const parsed: unknown = JSON.parse(raw);
+  return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+    ? (parsed as Record<string, unknown>) : null;
 }
 
 function isEditablePropValue(value: unknown): value is RuntimeEditablePropValue {
@@ -263,37 +257,10 @@ function extractDeclaredParameters(
 
 function extractBookmarks(raw: unknown): RuntimeReplayBookmark[] {
   if (!Array.isArray(raw)) return [];
-  const out: RuntimeReplayBookmark[] = [];
-  for (const item of raw) {
-    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
-    const rec = item as Record<string, unknown>;
-    if (
-      rec.schemaVersion === 1 &&
-      typeof rec.bookmarkId === "string" &&
-      rec.bookmarkId.trim().length > 0 &&
-      typeof rec.label === "string" &&
-      typeof rec.milestone === "string" &&
-      typeof rec.seed === "number" &&
-      Number.isSafeInteger(rec.seed) &&
-      typeof rec.rngState === "number" &&
-      Number.isSafeInteger(rec.rngState) &&
-      typeof rec.tick === "number" &&
-      Number.isSafeInteger(rec.tick) &&
-      rec.tick >= 0 &&
-      typeof rec.elapsedSec === "number" &&
-      Number.isFinite(rec.elapsedSec) &&
-      rec.elapsedSec >= 0 &&
-      typeof rec.documentRevision === "number" &&
-      Number.isSafeInteger(rec.documentRevision) &&
-      rec.documentRevision >= 0 &&
-      rec.paramValues && typeof rec.paramValues === "object" && !Array.isArray(rec.paramValues) &&
-      rec.entityProps && typeof rec.entityProps === "object" && !Array.isArray(rec.entityProps) &&
-      rec.moduleSnapshots && typeof rec.moduleSnapshots === "object" && !Array.isArray(rec.moduleSnapshots)
-    ) {
-      out.push(rec as unknown as RuntimeReplayBookmark);
-    }
-  }
-  return out;
+  return raw.flatMap((item) => {
+    const parsed = ReplayBookmarkSchema.safeParse(item);
+    return parsed.success ? [parsed.data as RuntimeReplayBookmark] : [];
+  });
 }
 
 /**
@@ -307,7 +274,9 @@ function extractBookmarks(raw: unknown): RuntimeReplayBookmark[] {
 export async function startHostLanFeedbackPreview(
   input: StartHostLanFeedbackPreviewInput,
 ): Promise<HostLanFeedbackPreviewContext> {
-  if (input.lanIps.length === 0) {
+  const lanIps = input.lanIps.filter((ip) => isIPv4(ip) && ip !== "0.0.0.0" &&
+    !ip.startsWith("127.") && !ip.startsWith("169.254."));
+  if (lanIps.length === 0) {
     throw new Error("LAN preview requires a non-loopback IPv4 network interface");
   }
 
@@ -315,12 +284,15 @@ export async function startHostLanFeedbackPreview(
     input.targetRevNum !== null
       ? input.ctx.ledger.getRevision(input.ctx.project.projectId, input.targetRevNum)
       : null;
+  if (input.targetRevNum !== null && (!rev || rev.artifactDigestHex !== input.artifact.artifactDigestHex)) {
+    throw new Error("The requested LAN revision does not match the sealed artifact");
+  }
   const sourceRev = rev?.sourceRev ?? null;
 
   const [editableDoc, configDoc, assetsManifestDoc] = await Promise.all([
-    readSealedOrWorkspaceJson(input.ctx, sourceRev, "src/editable-document.json"),
-    readSealedOrWorkspaceJson(input.ctx, sourceRev, "src/config.json"),
-    readSealedOrWorkspaceJson(input.ctx, sourceRev, "src/assets.manifest.json"),
+    readSealedJson(input.ctx, sourceRev, "src/editable-document.json"),
+    readSealedJson(input.ctx, sourceRev, "src/config.json"),
+    readSealedJson(input.ctx, sourceRev, "src/assets.manifest.json"),
   ]);
 
   const entities = extractEntities(editableDoc?.entities);
@@ -329,14 +301,13 @@ export async function startHostLanFeedbackPreview(
   const parameters = extractDeclaredParameters(editableDoc, configDoc, paramValues);
   const savedBookmarks = extractBookmarks(editableDoc?.bookmarks);
 
-  // Derive allowedSceneIds from requested scene, engine profile, editable entities, and config scenes
+  // The preview URL may carry a scene hint. Only sealed declarations authorize feedback scenes.
   const sceneCandidates = new Set<string>();
   const addScene = (candidate: unknown): void => {
     if (typeof candidate === "string" && candidate.trim().length > 0) {
       sceneCandidates.add(candidate.trim());
     }
   };
-  addScene(input.sceneId);
   addScene(input.defaultProfileSceneId);
   for (const entity of entities) addScene(entity.sceneId);
   if (Array.isArray(editableDoc?.sceneIds)) {
@@ -346,13 +317,14 @@ export async function startHostLanFeedbackPreview(
     for (const s of configDoc.scenes) addScene(s);
   }
   const allowedSceneIds = Array.from(sceneCandidates).sort();
+  const defaultSceneId = sceneCandidates.has(input.sceneId) ? input.sceneId : input.defaultProfileSceneId;
 
   const cameraEntityId =
     typeof editableDoc?.cameraEntityId === "string" && editableDoc.cameraEntityId.trim().length > 0
       ? editableDoc.cameraEntityId.trim()
       : undefined;
-  const matchingSceneEntity = entities.find((e) => e.sceneId === input.sceneId);
-  const defaultEntityId = cameraEntityId ?? matchingSceneEntity?.entityId ?? entities[0]?.entityId;
+  const sceneEntities = entities.filter((entity) => entity.sceneId === defaultSceneId);
+  const defaultEntityId = (sceneEntities.find((entity) => entity.entityId === cameraEntityId) ?? sceneEntities[0])?.entityId;
 
   // Bind to matching committed CreatorSession checkpoint when available, else deterministic revision checkpoint
   let shareCheckpointId = `lan-rev-${input.targetRevNum ?? 0}-${input.artifact.artifactDigestHex.slice(0, 12)}`;
@@ -363,19 +335,11 @@ export async function startHostLanFeedbackPreview(
       ? editableDoc.documentRevision
       : Math.max(0, input.targetRevNum ?? 0);
 
-  if (input.creatorSession && !input.creatorSession.isClosed()) {
-    const snap = input.creatorSession.getSnapshot();
-    if (snap.lastCheckpointId) {
-      const record = await input.creatorSession.getCheckpointRecord(snap.lastCheckpointId);
-      if (
-        record &&
-        input.targetRevNum !== null &&
-        record.committedRevision === input.targetRevNum &&
-        (!rev || record.sourceRev === rev.sourceRev)
-      ) {
-        shareCheckpointId = record.checkpointId;
-        documentRevision = record.documentRevision;
-      }
+  if (rev && input.creatorSession && !input.creatorSession.isClosed()) {
+    const record = await input.creatorSession.findCommittedCheckpointRecord(rev.revision, rev.sourceRev);
+    if (record) {
+      shareCheckpointId = record.checkpointId;
+      documentRevision = record.documentRevision;
     }
   }
 
@@ -415,22 +379,32 @@ export async function startHostLanFeedbackPreview(
     ...(assetSlots.length > 0 ? { assetSlots } : {}),
     ...(parameters.length > 0 ? { parameters } : {}),
     ...(Object.keys(paramValues).length > 0 ? { paramValues } : {}),
-    ...(savedBookmarks.length > 0 ? { bookmarks: savedBookmarks } : {}),
   };
 
-  const runtimeSession = createRuntimeSession({ projectSessionEpoch: 1 });
+  let runtimeSession = createRuntimeSession({ projectSessionEpoch: 1 });
   runtimeSession.load(runtimeDoc, []);
 
-  const matchingBookmark =
-    savedBookmarks.find((bm) => bm.seed === input.seed && runtimeSession.getBookmark(bm.bookmarkId)) ??
-    savedBookmarks.find((bm) => runtimeSession.getBookmark(bm.bookmarkId));
-  const baseBookmarkId = matchingBookmark
-    ? matchingBookmark.bookmarkId
-    : runtimeSession.createBookmark("initial", `LAN preview r${input.targetRevNum ?? 0} (${input.sceneId})`).bookmarkId;
+  const matchingBookmark = savedBookmarks.find((bookmark) => {
+    const snapshot = bookmark.sessionSnapshot;
+    if (!snapshot || bookmark.seed !== input.seed || snapshot.seed !== input.seed ||
+        snapshot.projectId !== input.ctx.project.projectId || bookmark.documentRevision !== documentRevision ||
+        snapshot.documentRevision !== documentRevision || snapshot.activeRuntimeRevision !== documentRevision) return false;
+    try {
+      return runtimeSession.forkFromBookmark(bookmark).getTick() === bookmark.tick;
+    } catch {
+      return false;
+    }
+  });
+  if (matchingBookmark) {
+    runtimeSession = createRuntimeSession({ projectSessionEpoch: 1 });
+    runtimeSession.load({ ...runtimeDoc, bookmarks: [matchingBookmark] }, []);
+  }
+  const baseBookmarkId = matchingBookmark?.bookmarkId ??
+    runtimeSession.createBookmark("initial", `LAN preview r${input.targetRevNum ?? 0} (${defaultSceneId})`).bookmarkId;
 
   const queryString = `seed=${input.seed}&scene=${encodeURIComponent(input.sceneId)}`;
   const ttlMs = input.ttlMs ?? 30 * 60_000;
-  const hostIp = input.lanIps[0]!;
+  const hostIp = lanIps[0]!;
 
   const handle = await startLanFeedbackServer({
     artifact: input.artifact,
@@ -441,22 +415,28 @@ export async function startHostLanFeedbackPreview(
     trustedSession: runtimeSession,
     baseBookmarkId,
     allowedSceneIds,
-    defaultSceneId: input.sceneId,
+    defaultSceneId,
     ...(defaultEntityId ? { defaultEntityId } : {}),
     feedbackService: input.feedbackService,
     ...(input.targetDeviceProfile ? { targetDeviceProfile: input.targetDeviceProfile } : {}),
     lanHost: hostIp,
-    additionalLanHosts: input.lanIps.slice(1),
+    additionalLanHosts: lanIps.slice(1),
     bindHost: "0.0.0.0",
     queryString,
     ttlMs,
   });
 
-  const allUrls = input.lanIps.map(
+  const allUrls = lanIps.map(
     (ip) => `http://${ip}:${handle.port}/s/${handle.sessionToken}/?${queryString}`,
   );
   const url = allUrls[0]!;
-  const qrSvg = renderSVG(url, { ecc: "M", border: 2 });
+  let qrSvg: string;
+  try {
+    qrSvg = renderSVG(url, { ecc: "M", border: 2 });
+  } catch (error) {
+    await handle.close();
+    throw error;
+  }
 
   const info: LanPreviewSessionInfo = {
     active: true,

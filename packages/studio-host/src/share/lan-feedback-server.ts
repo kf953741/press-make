@@ -1,6 +1,7 @@
 import { createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { createServer, request as httpRequest, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import os from "node:os";
+import { isIPv4 } from "node:net";
 import { z } from "zod";
 import {
   DevicePerformanceTelemetryReportSchema,
@@ -451,8 +452,10 @@ export async function startLanFeedbackServer(
   if (allowedSceneIds.length === 0) {
     throw new Error("startLanFeedbackServer requires at least one allowedSceneId");
   }
+  const validLanHost = (host: string): boolean => isIPv4(host) && host !== "0.0.0.0" &&
+    !host.startsWith("127.") && !host.startsWith("169.254.");
   const lanHost = options.lanHost?.trim() || detectFirstNonLoopbackIpv4();
-  if (!lanHost) {
+  if (!lanHost || !validLanHost(lanHost)) {
     throw new Error("No non-loopback LAN IPv4 address available for LAN QR share");
   }
 
@@ -466,7 +469,7 @@ export async function startLanFeedbackServer(
   }
   const sessionToken = rawSessionToken ? rawSessionToken.toLowerCase() : randomBytes(16).toString("hex");
   const extraLanHosts = Array.from(
-    new Set((options.additionalLanHosts ?? []).map((h) => h.trim()).filter((h) => h.length > 0 && h !== lanHost)),
+    new Set((options.additionalLanHosts ?? []).map((h) => h.trim()).filter((h) => validLanHost(h) && h !== lanHost)),
   );
   const normalizedQuery = options.queryString?.replace(/^\?+/, "").trim() ?? "";
   const defaultSceneId =
