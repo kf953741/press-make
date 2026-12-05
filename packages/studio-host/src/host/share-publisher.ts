@@ -434,3 +434,8 @@ export {
   type LanFeedbackTokenClaims,
   type StartLanFeedbackServerOptions,
 } from "../share/lan-feedback-server.js";
+export {
+  startHostLanFeedbackPreview,
+  type HostLanFeedbackPreviewContext,
+  type StartHostLanFeedbackPreviewInput,
+} from "../share/host-lan-feedback-bridge.js";

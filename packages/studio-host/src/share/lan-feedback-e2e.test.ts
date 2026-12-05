@@ -1,12 +1,17 @@
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { chromium } from "playwright-core";
-import { afterEach, describe, expect, it } from "vitest";
-import { LocalCasStore } from "@pressmake/core";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { LocalCasStore, type PlaytestExecutor } from "@pressmake/core";
 import { resolveChromiumBinary } from "@pressmake/playtest";
 import { sha256Hex } from "@pressmake/protocol/node";
-import { EditableEntityBindingSchema, type BuiltArtifact } from "@pressmake/protocol";
+import {
+  EditableEntityBindingSchema,
+  PlaytestEvidenceSchema,
+  type BuiltArtifact,
+} from "@pressmake/protocol";
+import { StudioHost } from "../host.js";
 import {
   createRuntimeSession,
   type RuntimeGameDocument,
@@ -488,6 +493,204 @@ describe("Real HTTP LAN Feedback Server & Mobile Playwright E2E Closed Loop", ()
       await Promise.all([lanServer.close(), lanServer.close()]);
       await expect(fetch(lanServer.localUrl)).rejects.toThrow();
       creator.close();
+    },
+    60_000,
+  );
+
+  it(
+    "wires StudioHost.startLanPreview production entry to startLanFeedbackServer with overlay injection and inbox persistence",
+    async () => {
+      const projDir = await mkdtemp(path.join(os.tmpdir(), "pm-host-lan-e2e-"));
+      tempDirs.push(projDir);
+
+      const passPlaytest: PlaytestExecutor = {
+        suiteVersion: "1.0.0",
+        async run(params) {
+          const frameDir = path.join(params.evidenceOutputDir, "frames");
+          await mkdir(frameDir, { recursive: true });
+          const frameFor = (id: string) => path.join(frameDir, `${id}.png`);
+          await Promise.all(
+            params.profile.viewports.map((vp) => writeFile(frameFor(vp.id), Buffer.from("png-placeholder"))),
+          );
+          return PlaytestEvidenceSchema.parse({
+            evidenceId: `ev-${Date.now().toString(36)}`,
+            artifactDigestHex: params.artifact.artifactDigestHex,
+            testSuiteVersion: "1.0.0",
+            seed: params.seed,
+            startSceneId: params.startSceneId,
+            gameplayMode: params.profile.gameplayMode ?? "action",
+            hookDetected: true,
+            smokePromotionAuthorized: false,
+            verificationLevel: "gameplay_verified",
+            promotable: true,
+            environments: params.profile.viewports.map((vp) => ({
+              browserName: "chromium",
+              browserVersion: "136.0.0.0",
+              gpuBackend: "angle-metal",
+              renderMode: "hardware",
+              webgl2Available: true,
+              viewportId: vp.id,
+              viewportWidth: vp.width,
+              viewportHeight: vp.height,
+            })),
+            assertions: params.profile.viewports.flatMap((vp) =>
+              params.profile.mandatoryAssertions.map((id) => ({
+                id,
+                viewportId: vp.id,
+                name: id,
+                mandatory: true,
+                passed: true,
+                screenshotPath: frameFor(vp.id),
+              })),
+            ),
+            contactSheetPaths: params.profile.viewports.map((vp) => frameFor(vp.id)),
+            consoleErrors: [],
+            waivedConsoleErrors: [],
+            pageErrors: [],
+            durationMs: 12,
+            createdAt: new Date().toISOString(),
+          });
+        },
+      };
+
+      const hasLanIpv4 = Object.values(os.networkInterfaces()).some((entries) =>
+        (entries ?? []).some(
+          (addr) =>
+            addr.family === "IPv4" &&
+            !addr.internal &&
+            !addr.address.startsWith("127.") &&
+            !addr.address.startsWith("169.254."),
+        ),
+      );
+      const netSpy = !hasLanIpv4
+        ? vi.spyOn(os, "networkInterfaces").mockReturnValue({
+            en0: [
+              {
+                address: "192.168.50.12",
+                netmask: "255.255.255.0",
+                family: "IPv4",
+                mac: "aa:bb:cc:dd:ee:ff",
+                internal: false,
+                cidr: "192.168.50.12/24",
+              },
+            ],
+          })
+        : null;
+
+      const host = new StudioHost({ playtest: passPlaytest });
+      try {
+        const created = await host.createProject({
+          targetDir: projDir,
+          name: "LAN Production Smoke",
+          engineId: "three-3d",
+          autoBootstrapV1: false,
+        });
+        const projectId = created.project.projectId;
+        const v1 = await host.ensureV1Bootstrapped({ projectId });
+        expect(v1?.committed).toBe(true);
+
+        const lan = await host.startLanPreview({
+          projectId,
+          seed: 77,
+          sceneId: "cove-main",
+        });
+        expect(lan.active).toBe(true);
+        expect(lan.url).toMatch(new RegExp(`:${lan.port}/s/[a-f0-9]{32}/\\?seed=77&scene=cove-main$`));
+        expect(lan.qrSvg).toContain("<svg");
+
+        const fbCtx = host.getActiveLanFeedbackContext();
+        expect(fbCtx).not.toBeNull();
+        expect(fbCtx!.allowedSceneIds).toContain("cove-main");
+        expect(fbCtx!.runtimeSession.getBookmark(fbCtx!.baseBookmarkId)).not.toBeNull();
+
+        // Wrong/missing session token must return 403 (preserving lan-preview security contract)
+        expect((await fetch(`http://127.0.0.1:${lan.port}/`)).status).toBe(403);
+        expect((await fetch(`http://127.0.0.1:${lan.port}/s/deadbeef/`)).status).toBe(403);
+
+        // Production LAN page injects the non-blocking mobile feedback overlay script
+        const token = fbCtx!.handle.sessionToken;
+        const pageRes = await fetch(`http://127.0.0.1:${lan.port}/s/${token}/?seed=77&scene=cove-main`);
+        expect(pageRes.status).toBe(200);
+        const pageHtml = await pageRes.text();
+        expect(pageHtml).toContain(`/s/${token}/__pm_lan_feedback.js`);
+
+        const overlayRes = await fetch(`http://127.0.0.1:${lan.port}/s/${token}/__pm_lan_feedback.js`);
+        expect(overlayRes.status).toBe(200);
+        const overlayJs = await overlayRes.text();
+        expect(overlayJs).toContain(fbCtx!.handle.sharePayload.shareCheckpointId);
+
+        // Signed feedback POST lands directly in the project's real StatefulShareFeedbackService inbox
+        const submitRes = await fetch(fbCtx!.handle.localFeedbackEndpoint, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-PressMake-Feedback-Token": fbCtx!.handle.feedbackToken,
+          },
+          body: JSON.stringify({
+            schemaVersion: 1,
+            projectId,
+            shareId: fbCtx!.handle.sharePayload.shareId,
+            shareCheckpointId: fbCtx!.handle.sharePayload.shareCheckpointId,
+            artifactDigest: fbCtx!.handle.sharePayload.artifactDigest,
+            sceneId: "cove-main",
+            deviceProfile: "ios_safari_min",
+            category: "feel_issue",
+            note: "Steering felt slightly twitchy on mobile LAN test",
+          }),
+        });
+        expect(submitRes.status).toBe(201);
+        const submitJson = (await submitRes.json()) as { ok: boolean; feedbackId: string };
+        expect(submitJson.ok).toBe(true);
+        expect(submitJson.feedbackId).toBeTruthy();
+
+        const inbox = await host.createShareFeedbackService();
+        const stored = inbox.getFeedback(submitJson.feedbackId);
+        expect(stored).not.toBeNull();
+        expect(stored?.feedback.sceneId).toBe("cove-main");
+        expect(stored?.feedback.note).toContain("Steering felt slightly twitchy");
+
+        // Fresh disk reload verifies atomic inbox durability + import into trusted RuntimeSession
+        const reloaded = new StatefulShareFeedbackService({
+          storeDir: path.join(projDir, ".pressmake", "cas", "share-feedback"),
+          projectId,
+        });
+        await reloaded.loadFromDisk();
+        expect(reloaded.getFeedback(submitJson.feedbackId)).not.toBeNull();
+        const imported = await reloaded.importFeedbackToSession(
+          submitJson.feedbackId,
+          fbCtx!.runtimeSession,
+          fbCtx!.handle.sharePayload.shareCheckpointId,
+        );
+        expect(imported.focusedSceneId).toBe("cove-main");
+
+        // Security checks remain enforced on the production StudioHost LAN server
+        const badScene = await fetch(fbCtx!.handle.localFeedbackEndpoint, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-PressMake-Feedback-Token": fbCtx!.handle.feedbackToken,
+          },
+          body: JSON.stringify({
+            schemaVersion: 1,
+            projectId,
+            shareId: fbCtx!.handle.sharePayload.shareId,
+            shareCheckpointId: fbCtx!.handle.sharePayload.shareCheckpointId,
+            artifactDigest: fbCtx!.handle.sharePayload.artifactDigest,
+            sceneId: "unlisted-scene",
+            deviceProfile: "ios_safari_min",
+            category: "bug",
+            note: "Should be rejected",
+          }),
+        });
+        expect(badScene.status).toBe(403);
+
+        await host.stopLanPreview();
+        expect(host.getActiveLanFeedbackContext()).toBeNull();
+        await expect(fetch(`http://127.0.0.1:${lan.port}/s/${token}/`)).rejects.toThrow();
+      } finally {
+        netSpy?.mockRestore();
+        await host.closeProject().catch(() => {});
+      }
     },
     60_000,
   );

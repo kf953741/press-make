@@ -321,11 +321,18 @@ export interface StartLanFeedbackServerOptions {
   readonly trustedSession: RuntimeSession;
   readonly baseBookmarkId: string;
   readonly allowedSceneIds: readonly string[];
+  readonly defaultSceneId?: string;
   readonly defaultEntityId?: string;
   readonly feedbackService: StatefulShareFeedbackService;
   readonly targetDeviceProfile?: TargetDeviceProfileId;
   /** Non-loopback LAN IPv4 address used to construct the share QR URL (defaults to first local LAN IPv4 or 192.168.1.50 fallback if specified). */
   readonly lanHost?: string;
+  /** Additional local LAN IPv4 addresses allowed in the HTTP Host header for multi-NIC machines. */
+  readonly additionalLanHosts?: readonly string[];
+  /** Optional explicit hex session token for the `/s/<token>/` route prefix. */
+  readonly sessionToken?: string;
+  /** Optional query string (without leading `?`, e.g. `seed=77&scene=cove-main`) preserved on served share URLs. */
+  readonly queryString?: string;
   /** Bind host for HTTP listener (default "127.0.0.1" for safe local/CI binding, or "0.0.0.0" for real LAN Wi-Fi). */
   readonly bindHost?: "127.0.0.1" | "0.0.0.0";
   readonly preferredPort?: number;
@@ -453,7 +460,19 @@ export async function startLanFeedbackServer(
   const ttlMs = Math.max(1000, options.ttlMs ?? 30 * 60 * 1000);
   const expiresAt = new Date(nowFn() + ttlMs).toISOString();
   const maxBodyBytes = Math.max(1024, options.maxBodyBytes ?? DEFAULT_MAX_FEEDBACK_BODY_BYTES);
-  const sessionToken = randomBytes(16).toString("hex");
+  const rawSessionToken = options.sessionToken?.trim();
+  if (rawSessionToken !== undefined && !/^[a-f0-9]{16,64}$/i.test(rawSessionToken)) {
+    throw new Error("startLanFeedbackServer sessionToken must be 16-64 hexadecimal characters");
+  }
+  const sessionToken = rawSessionToken ? rawSessionToken.toLowerCase() : randomBytes(16).toString("hex");
+  const extraLanHosts = Array.from(
+    new Set((options.additionalLanHosts ?? []).map((h) => h.trim()).filter((h) => h.length > 0 && h !== lanHost)),
+  );
+  const normalizedQuery = options.queryString?.replace(/^\?+/, "").trim() ?? "";
+  const defaultSceneId =
+    options.defaultSceneId && allowedSceneIds.includes(options.defaultSceneId.trim())
+      ? options.defaultSceneId.trim()
+      : allowedSceneIds[0]!;
   const signingSecret = randomBytes(32);
   const targetDeviceProfile: TargetDeviceProfileId = options.targetDeviceProfile ?? "ios_safari_min";
 
@@ -694,9 +713,17 @@ export async function startLanFeedbackServer(
         return;
       }
       const host = req.headers.host;
-      const localHost = `127.0.0.1:${server?.address() && (server.address() as { port: number }).port}`;
+      const boundPort = server?.address() && typeof server.address() !== "string"
+        ? (server.address() as { port: number }).port
+        : undefined;
+      const localHost = boundPort !== undefined ? `127.0.0.1:${boundPort}` : "";
       const lan = sharePayload ? new URL(sharePayload.shareUrl).host : "";
-      if (!sharePayload || (host !== lan && host !== localHost) ||
+      const allowedHostSet = new Set<string>([
+        ...(localHost ? [localHost] : []),
+        ...(lan ? [lan] : []),
+        ...(boundPort !== undefined ? extraLanHosts.map((h) => `${h}:${boundPort}`) : []),
+      ]);
+      if (!sharePayload || !host || !allowedHostSet.has(host) ||
           (req.headers.origin && req.headers.origin !== `http://${host}`)) {
         writeJsonResponse(res, 403, { ok: false, error: "Unrecognized LAN share host or origin" });
         return;
@@ -739,7 +766,7 @@ export async function startLanFeedbackServer(
         return;
       }
       if (!pathname.startsWith(`${sessionPrefix}/`) && pathname !== sessionPrefix) {
-        writeJsonResponse(res, 404, { ok: false, error: "Not Found" });
+        writeJsonResponse(res, 403, { ok: false, error: "Forbidden: valid LAN preview session token required" });
         return;
       }
       const normalizedPath = pathname === sessionPrefix ? `${sessionPrefix}/` : pathname;
@@ -760,7 +787,8 @@ export async function startLanFeedbackServer(
       throw new Error("Failed to resolve LAN feedback server port");
     }
     const port = addr.port;
-    const lanUrl = `http://${lanHost}:${port}${sessionPrefix}/`;
+    const querySuffix = normalizedQuery ? `?${normalizedQuery}` : "";
+    const lanUrl = `http://${lanHost}:${port}${sessionPrefix}/${querySuffix}`;
 
     sharePayload = createFixedVersionSharePayload({
       channel: "lan_qr",
@@ -797,7 +825,7 @@ export async function startLanFeedbackServer(
         shareId: sharePayload.shareId,
         shareCheckpointId: options.shareCheckpointId,
         artifactDigest: options.artifact.artifactDigestHex.toLowerCase(),
-        defaultSceneId: allowedSceneIds[0]!,
+        defaultSceneId,
         ...(options.defaultEntityId ? { defaultEntityId: options.defaultEntityId } : {}),
         defaultDeviceProfile: targetDeviceProfile,
       }),
@@ -809,7 +837,9 @@ export async function startLanFeedbackServer(
     expiryTimer.unref();
 
     const localOrigin = `http://127.0.0.1:${port}`;
-    const localUrl = `${localOrigin}${sessionPrefix}/?pm_share_chk=${encodeURIComponent(options.shareCheckpointId)}`;
+    const localUrlObj = new URL(`${localOrigin}${sessionPrefix}/${querySuffix}`);
+    localUrlObj.searchParams.set("pm_share_chk", options.shareCheckpointId);
+    const localUrl = localUrlObj.toString();
 
     return {
       port,

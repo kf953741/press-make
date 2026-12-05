@@ -4,7 +4,6 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { randomBytes, randomUUID } from "node:crypto";
 import { performance } from "node:perf_hooks";
-import { renderSVG } from "uqr";
 import {
   isDeployCredentialId,
   type BuiltArtifact,
@@ -82,6 +81,10 @@ import {
   createFixedVersionSharePayload,
   type CreateFixedVersionSharePayloadInput,
 } from "./share/stateful-share-feedback.js";
+import {
+  startHostLanFeedbackPreview,
+  type HostLanFeedbackPreviewContext,
+} from "./share/host-lan-feedback-bridge.js";
 import {
   createDeterministicStudioSession,
   createStudioEngineAdapter,
@@ -369,7 +372,7 @@ export class StudioHost {
   } | null = null;
   private readonly draftPreviewManager = new DraftPreviewManager();
   private activeLanPreview: {
-    server: SealedArtifactServer;
+    context: HostLanFeedbackPreviewContext;
     info: LanPreviewSessionInfo;
     projectSessionId: string;
     artifactDigestHex: string;
@@ -1399,11 +1402,22 @@ export class StudioHost {
 
       const ips = detectLanIpv4Addresses();
       if (ips.length === 0) throw new Error("LAN preview requires a non-loopback IPv4 network interface");
-      const sessionToken = randomBytes(16).toString("hex");
-      const server = await startSealedArtifactServer(artifact, {
-        mode: "lan-preview",
-        bindHost: "0.0.0.0",
-        sessionToken,
+      const profile = ctx.engine.playtestProfile(ctx.project);
+      const seed = req.seed ?? profile.defaultSeed;
+      const sceneId = req.sceneId ?? profile.defaultSceneId;
+      const ttlMs = 30 * 60_000;
+      const feedbackService = await this.createShareFeedbackService();
+      const context = await startHostLanFeedbackPreview({
+        ctx,
+        artifact,
+        targetRevNum,
+        seed,
+        sceneId,
+        defaultProfileSceneId: profile.defaultSceneId,
+        lanIps: ips,
+        creatorSession: this.activeCreatorSession,
+        feedbackService,
+        ttlMs,
       });
 
       if (
@@ -1411,49 +1425,24 @@ export class StudioHost {
         this.activeProject !== ctx ||
         this.closingProjects.has(ctx)
       ) {
-        await server.close().catch(() => {});
+        await context.handle.close().catch(() => {});
         throw new Error("LAN preview start was superseded by a newer preview or project lifecycle operation");
       }
 
-      const profile = ctx.engine.playtestProfile(ctx.project);
-      const seed = req.seed ?? profile.defaultSeed;
-      const sceneId = req.sceneId ?? profile.defaultSceneId;
-      const hostIp = ips[0]!;
-      const allUrls = ips.map(
-        (ip) => `http://${ip}:${server.port}/s/${sessionToken}/?seed=${seed}&scene=${encodeURIComponent(sceneId)}`,
-      );
-      const url = allUrls[0]!;
-      const qrSvg = renderSVG(url, { ecc: "M", border: 2 });
-      const ttlMs = 30 * 60_000;
-      const expiresAt = new Date(Date.now() + ttlMs).toISOString();
-
-      const info: LanPreviewSessionInfo = {
-        active: true,
-        url,
-        allUrls,
-        hostIp,
-        port: server.port,
-        revision: targetRevNum,
-        artifactDigestLabel: artifact.artifactDigestLabel,
-        seed,
-        sceneId,
-        qrSvg,
-        expiresAt,
-      };
       const expiryTimer = setTimeout(() => {
-        if (this.activeLanPreview?.server === server) {
+        if (this.activeLanPreview?.context.handle === context.handle) {
           void this.stopLanPreview().catch(() => {});
         }
       }, ttlMs);
       expiryTimer.unref?.();
       this.activeLanPreview = {
-        server,
-        info,
+        context,
+        info: context.info,
         projectSessionId: ctx.projectSessionId,
         artifactDigestHex: artifact.artifactDigestHex,
         expiryTimer,
       };
-      return { ...info, allUrls: [...info.allUrls] };
+      return { ...context.info, allUrls: [...context.info.allUrls] };
     });
   }
 
@@ -1467,7 +1456,7 @@ export class StudioHost {
     const prev = this.activeLanPreview;
     this.activeLanPreview = null;
     if (prev.expiryTimer) clearTimeout(prev.expiryTimer);
-    await prev.server.close().catch(() => {});
+    await prev.context.handle.close().catch(() => {});
   }
 
   getLanPreviewStatus(): LanPreviewSessionInfo | null {
@@ -1476,6 +1465,10 @@ export class StudioHost {
       ...this.activeLanPreview.info,
       allUrls: [...this.activeLanPreview.info.allUrls],
     };
+  }
+
+  getActiveLanFeedbackContext(): HostLanFeedbackPreviewContext | null {
+    return this.activeLanPreview?.context ?? null;
   }
 
   resetChatSession(rawReq: ResetChatSessionRequest): Promise<{ ok: true }> {
