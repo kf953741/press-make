@@ -2148,6 +2148,7 @@ export class StudioHost {
       ledger: ctx.ledger,
       store: ctx.store,
       engine: ctx.engine,
+      compilationProvider: this.compilationCache.asOrchestratorProvider(),
       session: params.sessionOverride ?? createDeterministicStudioSession(existingSnap),
       ...(this.externalStagingBaseDir ? { externalStagingBaseDir: this.externalStagingBaseDir } : {}),
       playtest: {

@@ -1,5 +1,5 @@
 import { cp, mkdir, mkdtemp, rm } from "node:fs/promises";
-import { copyTrackedWorkspace } from "@pressmake/core";
+import { copyTrackedWorkspace, type OrchestratorCompilationProvider } from "@pressmake/core";
 import os from "node:os";
 import path from "node:path";
 import {
@@ -224,7 +224,7 @@ export class CompilationReceiptCache {
           const outDir = await mkdtemp(path.join(root, "artifact-"));
           try {
             // Waiter cancellation must not cancel another consumer of the same compilation.
-            const compileLimits = { timeoutMs: 60_000 };
+            const compileLimits = { timeoutMs: Math.max(60_000, limits.timeoutMs) };
             let validation: ValidationReport;
             let artifact: BuiltArtifact | undefined;
             if (engine.validateAndBuild) {
@@ -311,6 +311,20 @@ export class CompilationReceiptCache {
     if (cacheHit) this.combinedCacheHits++;
     return { validation: structuredClone(entry.receipt.validation), ...(artifact ? { artifact } : {}),
       receipt: structuredClone(entry.receipt), cacheHit };
+  }
+
+  asOrchestratorProvider(): OrchestratorCompilationProvider {
+    return {
+      validateAndBuild: async ({ engine, workspaceDir, outDir, limits }) => {
+        const res = await this.validateAndBuildWithReceipt(engine, workspaceDir, outDir, limits);
+        return {
+          validation: res.validation,
+          ...(res.artifact ? { artifact: res.artifact } : {}),
+          cacheHit: res.cacheHit,
+          receiptId: res.receipt.receiptId,
+        };
+      },
+    };
   }
 
   async dispose(): Promise<void> {

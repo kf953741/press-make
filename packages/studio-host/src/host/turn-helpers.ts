@@ -2058,6 +2058,7 @@ export async function runFullShipVerificationOp(
       ledger: ctx.ledger,
       store: ctx.store,
       engine: ctx.engine,
+      compilationProvider: host.compilationCache.asOrchestratorProvider(),
       session: createDeterministicStudioSession(),
       ...(host.externalStagingBaseDir ? { externalStagingBaseDir: host.externalStagingBaseDir } : {}),
       playtest: {
