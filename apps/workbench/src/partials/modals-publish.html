@@ -9,10 +9,18 @@
       <button class="icon-btn" id="btn-close-export-factory" type="button" title="关闭" data-i18n-title="export.close">×</button>
     </div>
     <div class="modal-body export-factory-body">
-      <section class="settings-section-card">
+      <section class="pm-qual-panel" id="export-modal-qualification" aria-label="四层诚实资格状态"></section>
+      <section class="pm-export-grouped-panel" id="export-grouped-panel" aria-label="Web 核心出口与高级扩展脚手架"></section>
+      <section class="pm-share-feedback-section" id="studio-share-feedback-panel" aria-label="固定版本分享与带状态反馈回流"></section>
+
+      <details class="pm-export-adv-details" id="export-factory-legacy-config">
+        <summary class="pm-export-adv-summary">
+          <span>高级扩展参数配置与打包执行</span>
+          <span class="secret-badge" id="export-factory-format-badge">HTML / ZIP</span>
+        </summary>
+      <section class="settings-section-card" style="margin-top:8px;">
         <div class="settings-section-head">
           <span class="settings-section-title" data-i18n="export.packaging">网页、小游戏与离线打包</span>
-          <span class="secret-badge" id="export-factory-format-badge">HTML / ZIP</span>
         </div>
         <label class="field-label">
           <span data-i18n="export.target">选择发布渠道</span>
@@ -62,6 +70,7 @@
         </div>
         <div class="export-checks-box" id="export-factory-checks"></div>
       </section>
+      </details>
 
       <section class="settings-section-card" id="export-factory-godot-section">
         <div class="settings-section-head">
@@ -126,6 +135,7 @@
     </div>
     <div class="modal-body cloud-publish-body">
       <div class="export-ship-check-banner hidden" id="cloud-publish-readiness-banner" role="status" aria-live="polite"></div>
+      <div class="pm-qual-popover-host hidden" id="cloud-publish-qualification" aria-live="polite"></div>
       <section class="settings-section-card">
         <label class="field-label">
           <span data-i18n="cloud.provider">选择发布方式</span>

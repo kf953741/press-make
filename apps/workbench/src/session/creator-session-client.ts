@@ -93,6 +93,11 @@ export class CreatorSessionClient {
     return this.snapshot;
   }
 
+  acceptSnapshot(next: CreatorSessionSnapshot): void {
+    this.boundSessionId = next.projectSessionId ?? null;
+    this.setSnapshot(next);
+  }
+
   async flushPendingEdits(): Promise<void> {
     await this.mutationChain;
   }

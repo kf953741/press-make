@@ -14,6 +14,7 @@ import { createSkillsStudio } from "./skills-studio.js";
 import { SingleStageController } from "./stage-controller.js";
 import { createWorkbenchState, engineDisplayName, isBlankUninitializedProject } from "./state.js";
 import { createStreamView } from "./stream-view.js";
+import { createStudioUxCoordinator } from "./studio-ux/index.js";
 import { createTuningPanel } from "./tuning.js";
 import { createTurnController } from "./turns.js";
 import type { PreviewSessionInfo, StudioProjectSnapshot, WorkbenchTab, WorkbenchTheme } from "./types.js";
@@ -214,6 +215,7 @@ function startWorkbench(): void {
       if (baseValues[key] !== value) tuningState.dirtyKeys.add(key);
     }
     tuning.renderTuningPanel();
+    studioUx.renderAll();
     updateStatusChrome();
   });
 
@@ -227,6 +229,32 @@ function startWorkbench(): void {
   const stream = createStreamView(context);
   const turns = createTurnController(context);
   const settings = createSettingsModal(context);
+  const studioUx = createStudioUxCoordinator({
+    desktop,
+    creatorSession,
+    objectInspector,
+    stage,
+    getProjectSnapshot: () => projectState.snapshot,
+    getEffectiveParamValue: (key, fallback) =>
+      creatorSession.getEffectiveParamValue(
+        key,
+        tuningState.draftValues[key] ?? projectState.snapshot?.config?.values?.[key] ?? fallback,
+      ),
+    setActiveTab: (tab) => setActiveTab(tab),
+    closePublishModals: () => {
+      exporter.closeExportFactoryModal();
+      exporter.closeCloudPublishModal();
+    },
+    onStatusChange: () => {
+      tuning.renderTuningPanel();
+      updateStatusChrome();
+    },
+    onQualificationDirty: () => {
+      exporter.refreshStudioUxPublishSurfaces();
+    },
+    copyText: (text) => writeClipboardText(text),
+    showToast,
+  });
   controllersReady = true;
 
   let toastTimer: ReturnType<typeof setTimeout> | undefined;
@@ -697,6 +725,7 @@ function startWorkbench(): void {
     }
 
     projects.renderBlankStageBanner();
+    studioUx.syncProjectState(snap);
     settings.updateAiFooterChrome();
   }
 
