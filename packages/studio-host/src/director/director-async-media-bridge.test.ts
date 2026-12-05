@@ -202,12 +202,46 @@ describe("DirectorAsyncMediaBridge — project-level async jobs, provenance & un
     const revertedManifest = JSON.parse(await readFile(path.join(stagedWorkspace, manifestRel), "utf8"));
     expect(revertedManifest.slots.some((s: { slotId: string }) => s.slotId === adoption.slotId)).toBe(false);
     expect(bridge.getJob(jobId)?.status).toBe("reverted");
+    expect((await bridge.undoSlotAdoption(adoption.adoptionId)).undone).toBe(false);
 
     // 6. Redo slot adoption -> restores verified candidate with ZERO extra provider call!
     const redone = await bridge.redoSlotAdoption(adoption.adoptionId);
     expect(redone.state).toBe("adopted");
     expect(await readFile(path.join(stagedWorkspace, adoption.targetPath))).toEqual(Buffer.from(pngBytes));
     expect(generateImage).toHaveBeenCalledTimes(1);
+
+    // Later user edits are never overwritten by a stale undo or redo.
+    const newerBytes = Buffer.from(pngBytes); newerBytes[newerBytes.length - 1] = newerBytes[newerBytes.length - 1]! ^ 1;
+    await writeFile(path.join(stagedWorkspace, adoption.targetPath), newerBytes);
+    await expect(bridge.undoSlotAdoption(adoption.adoptionId)).rejects.toThrow("stale undo");
+    expect(await readFile(path.join(stagedWorkspace, adoption.targetPath))).toEqual(newerBytes);
+    const newer = bridge.enqueuePlannedArtwork({
+      projectId: opened.project.projectId, ledger: opened.ledger, store: opened.store,
+      mediaProviderFactory, assetPlan: [{ ...assetPlan[0]!, role: "New user-approved backdrop plan" }],
+    });
+    await bridge.waitForJob(newer.jobs[0]!.jobId);
+    await expect(bridge.adoptReadyCandidate({ jobId, workspaceDir: stagedWorkspace })).rejects.toThrow("superseded");
+
+    // A provider completing after teardown begins must remain collectable and never be billed again.
+    let releaseLate!: () => void;
+    let markStarted!: () => void;
+    const lateGate = new Promise<void>((r) => { releaseLate = r; });
+    const lateStarted = new Promise<void>((r) => { markStarted = r; });
+    const late = bridge.enqueuePlannedArtwork({
+      projectId: opened.project.projectId, ledger: opened.ledger, store: opened.store,
+      mediaProviderFactory: () => {
+        const handle = mediaProviderFactory();
+        return { ...handle, provider: { ...handle.provider, async generateImage() {
+          markStarted(); await lateGate;
+          return { outcome: "completed", bytes: pngBytes, mediaType: "image/png", provider: "mock-studio-art", model: "ceramic-v1" };
+        } } };
+      },
+      assetPlan: [{ ...assetPlan[0]!, targetPath: "assets/director/late.png" }],
+    });
+    await lateStarted;
+    const closing = bridge.close(); releaseLate(); await closing;
+    expect(bridge.getJob(late.jobs[0]!.jobId)?.status).toBe("candidate_ready");
+    expect(bridge.listJournalRecords(opened.project.projectId).find((r) => r.collectionOptions?.outputPath === "assets/director/late.png")?.status).toBe("completed");
   });
 
   it("handles missing provider gracefully with explicit fallback and never blocks first playable", async () => {

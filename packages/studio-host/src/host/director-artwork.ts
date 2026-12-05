@@ -1,4 +1,5 @@
 import type { DesignConstraints } from "@pressmake/protocol";
+import path from "node:path";
 import { DirectorAsyncMediaBridge } from "../director/director-async-media-bridge.js";
 import type { OpenProjectSession, StudioHostOpsContext } from "./types.js";
 
@@ -18,8 +19,9 @@ export function startDirectorArtwork(params: {
   const assetPlan = constraints.directorSpec?.assetPlan ?? [];
   if (assetPlan.length === 0) return undefined;
 
-  const bridge = new DirectorAsyncMediaBridge({
-    detachFromTurnCancellation: false,
+  const bridge = ctx.directorMediaBridge ??= new DirectorAsyncMediaBridge({
+    journalDbPath: path.join(ctx.metaDir, "director-media.sqlite"),
+    detachFromTurnCancellation: true,
   });
   const enqueued = bridge.enqueuePlannedArtwork({
     projectId: ctx.project.projectId,
@@ -36,7 +38,6 @@ export function startDirectorArtwork(params: {
 
   const job = enqueued.jobs[0];
   if (!job) {
-    void bridge.close();
     return undefined;
   }
 
@@ -51,15 +52,14 @@ export function startDirectorArtwork(params: {
       if (closed || params.signal.aborted) return;
       const current = bridge.getJob(job.jobId);
       if (!current?.candidate || current.candidate.status !== "ready") return;
-      await bridge.adoptReadyCandidate({
-        jobId: job.jobId,
-        workspaceDir,
-        signal: params.signal,
-      }).catch(() => {});
+      try {
+        await bridge.adoptReadyCandidate({ jobId: job.jobId, workspaceDir, signal: params.signal });
+      } catch {
+        // Optional artwork never blocks a build; the declared fallback stays authoritative.
+      }
     },
     close() {
       closed = true;
-      void bridge.close();
     },
   };
 }

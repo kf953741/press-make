@@ -1,3 +1,7 @@
+import { readFileSync } from "node:fs";
+const frozenCases = JSON.parse(readFileSync(new URL("./phase2-matrix.json", import.meta.url), "utf8")).cases;
+const canonicalCases = new Map(frozenCases.map((c) => [c.id, c]));
+
 // Deterministic Phase 2 three-lane cross-genre evaluation harness & anti-mixing aggregator.
 // Zero LLM or network calls. Strictly separates machine timings from human blind preference.
 
@@ -53,7 +57,16 @@ export function createBlindEvalRubric(overrides = {}) {
   if (base.automatedScoreCannotSubstituteHumanPreference !== true) {
     throw new Error("blindEvalRubric invariant violated: automated scores can never substitute human preference.");
   }
+  if (!["awaiting_human_raters", "completed"].includes(base.status)) throw new Error("Invalid blindEvalRubric status");
+  if (!Number.isInteger(base.minHumanRatersPerPair) || base.minHumanRatersPerPair < 3 ||
+      !nonNegFinite(base.minBlindWinOrTieRate) || base.minBlindWinOrTieRate > 1) throw new Error("Invalid blind rubric thresholds");
   if (base.status === "completed") {
+    if (!Array.isArray(base.ratings) || base.ratings.length !== base.humanRaterCount ||
+        new Set(base.ratings.map((r) => r.raterId)).size !== base.humanRaterCount ||
+        base.ratings.some((r) => !nonblank(r.raterId) || !nonblank(r.blindedPairId) || r.source !== "human" || !["before", "after", "tie"].includes(r.verdict)) ||
+        new Set(base.ratings.map((r) => r.blindedPairId)).size !== 1) throw new Error("Completed rubric requires unique human ratings for one blinded pair");
+    const observedRate = base.ratings.filter((r) => r.verdict !== "before").length / base.ratings.length;
+    if (Math.abs(observedRate - base.blindWinOrTieRate) > 1e-9) throw new Error("Blind preference rate differs from recorded human ratings");
     if (!Number.isInteger(base.humanRaterCount) || base.humanRaterCount <= 0) {
       throw new Error("Completed blindEvalRubric requires positive integer humanRaterCount.");
     }
@@ -65,6 +78,7 @@ export function createBlindEvalRubric(overrides = {}) {
   if (base.automatedVisualScoreUsedAsPreference === true) {
     throw new Error("Refusing blindEvalRubric: automated visual score masquerading as human preference.");
   }
+  if (base.status !== "completed" && (base.humanRaterCount !== 0 || base.blindWinOrTieRate !== null || base.humanVerdict !== null)) throw new Error("Pending rubric cannot contain completed human results");
   return base;
 }
 
@@ -214,6 +228,14 @@ export function normalizePhase2Report(raw) {
     throw new Error(`Report "${caseId}" has invalid or missing split "${String(split)}".`);
   }
 
+  if ((caseObj?.id && caseObj.id !== caseId) || (caseObj?.lane && caseObj.lane !== lane) || (caseObj?.split && caseObj.split !== split)) throw new Error("Conflicting case identity, lane or split");
+  const canonicalCase = canonicalCases.get(caseId);
+  if (!canonicalCase || canonicalCase.lane !== lane || canonicalCase.split !== split) throw new Error("Report differs from frozen matrix case identity");
+  if (caseObj?.prompt && caseObj.prompt !== canonicalCase.prompt) throw new Error("Report prompt differs from frozen matrix");
+  if (!Number.isInteger(raw.repeatIndex) || raw.repeatIndex < 1) throw new Error("repeatIndex must be a positive integer");
+  const measurementKind = raw.measurementKind ?? "unverified";
+  if (!["measured", "planning_only", "synthetic", "unverified"].includes(measurementKind)) throw new Error("Invalid measurementKind");
+
   let externalMediaMode = raw.externalMediaMode;
   if (externalMediaMode === undefined && typeof raw.externalMedia === "boolean") {
     externalMediaMode = raw.externalMedia ? "on" : "off";
@@ -249,12 +271,19 @@ export function normalizePhase2Report(raw) {
     humanAcceptanceMs: readTiming("humanAcceptanceMs", null),
   };
 
+  if (stageTimingsMs.firstPlayableMs !== null && stageTimingsMs.fullCommitMs !== null &&
+      stageTimingsMs.firstPlayableMs > stageTimingsMs.fullCommitMs) throw new Error("First playable cannot follow full commit");
+  const evidence = raw.evidence;
+  const evidenceBound = isRecord(evidence) && /^[a-f0-9]{64}$/.test(raw.artifact ?? "") &&
+    evidence.artifactDigestHex === raw.artifact && evidence.verificationLevel === "gameplay_verified" &&
+    evidence.promotable === true && Array.isArray(evidence.assertions) && evidence.assertions.length > 0 &&
+    evidence.assertions.every((a) => a.mandatory !== true || a.passed === true);
   const milestonesRaw = isRecord(raw.milestonesCompleted) ? raw.milestonesCompleted : null;
   const milestonesCompleted = Object.fromEntries(
     REQUIRED_MILESTONES.map((key) => [key, milestonesRaw ? milestonesRaw[key] === true : false]),
   );
   const functionalComplete =
-    raw.status === "playable" &&
+    measurementKind === "measured" && evidenceBound && raw.status === "playable" &&
     REQUIRED_MILESTONES.every((key) => milestonesCompleted[key] === true);
 
   let phase1ZeroAgentEditRatio = null;
@@ -278,7 +307,9 @@ export function normalizePhase2Report(raw) {
     caseId,
     lane,
     split,
-    repeatIndex: Number.isInteger(raw.repeatIndex) && raw.repeatIndex >= 1 ? raw.repeatIndex : 1,
+    repeatIndex: raw.repeatIndex,
+    measurementKind,
+    evidenceBound,
     status: nonblank(raw.status) ? raw.status : "unknown",
     externalMediaMode,
     stageTimingsMs,
@@ -293,8 +324,12 @@ function summarizeBucket(lane, externalMediaMode, records, thresholds) {
   const sampleCount = records.length;
   const uniqueCases = new Set(records.map((r) => r.caseId));
   const repeatsByCase = new Map();
+  const repeatSets = new Map();
   for (const r of records) {
-    repeatsByCase.set(r.caseId, (repeatsByCase.get(r.caseId) ?? 0) + 1);
+    const indices = repeatSets.get(r.caseId) ?? new Set();
+    indices.add(r.repeatIndex);
+    repeatSets.set(r.caseId, indices);
+    repeatsByCase.set(r.caseId, indices.size);
   }
   const minRepeatsPerCase = repeatsByCase.size > 0 ? Math.min(...repeatsByCase.values()) : 0;
 
@@ -359,8 +394,13 @@ function summarizeBucket(lane, externalMediaMode, records, thresholds) {
 
   const isCompositionLane = lane === "capability_composition";
   const latencySloApplied = isCompositionLane;
+  const pooledAcrossSplits = splitBreakdown.dev > 0 && splitBreakdown.holdout > 0;
+  const measurementComplete = !pooledAcrossSplits && sampleCount > 0 && functionalCompleteRecords.length === sampleCount &&
+    firstPlayableMs.sampleCount === sampleCount && fullCommitMs.sampleCount === sampleCount;
+  const expectedCases = frozenCases.filter((c) => c.lane === lane && (splitBreakdown.dev > 0 && c.split === "dev" || splitBreakdown.holdout > 0 && c.split === "holdout"));
+  const coverageComplete = expectedCases.length > 0 && expectedCases.every((c) => (repeatsByCase.get(c.id) ?? 0) >= c.repeatsRequired);
   const latencySloPassed = isCompositionLane
-    ? firstPlayableMs.p50 !== null &&
+    ? measurementComplete && coverageComplete && firstPlayableMs.p50 !== null &&
       firstPlayableMs.p90 !== null &&
       firstPlayableMs.p50 <= thresholds.capabilityCompositionFirstPlayableP50Ms &&
       firstPlayableMs.p90 <= thresholds.capabilityCompositionFirstPlayableP90Ms
@@ -370,6 +410,9 @@ function summarizeBucket(lane, externalMediaMode, records, thresholds) {
     lane,
     externalMediaMode,
     sampleCount,
+    measurementComplete,
+    pooledAcrossSplits,
+    coverageComplete,
     uniqueCaseCount: uniqueCases.size,
     uniqueCaseIds: [...uniqueCases].sort(),
     minRepeatsPerCase,
@@ -389,15 +432,15 @@ function summarizeBucket(lane, externalMediaMode, records, thresholds) {
       mean: ratioMean,
       min: ratioMin,
       passes80PctTarget:
-        ratioMean !== null && ratioMean >= thresholds.minPhase1ZeroAgentEditRatio,
+        measurementComplete && coverageComplete && ratioValues.length === sampleCount && ratioMean !== null && ratioMean >= thresholds.minPhase1ZeroAgentEditRatio,
     },
     stopLineChecks: {
       latencySloApplied,
       latencySloPassed,
       allPlayableFunctionallyComplete:
-        playableRecords.length > 0 && functionalCompleteRecords.length === playableRecords.length,
+        sampleCount > 0 && functionalCompleteRecords.length === sampleCount,
       phase1ZeroAgentBarPassed:
-        ratioMean !== null && ratioMean >= thresholds.minPhase1ZeroAgentEditRatio,
+        measurementComplete && coverageComplete && ratioValues.length === sampleCount && ratioMean !== null && ratioMean >= thresholds.minPhase1ZeroAgentEditRatio,
       humanBlindEval: {
         status: humanBlindEvalPassed
           ? "passed"
@@ -408,7 +451,7 @@ function summarizeBucket(lane, externalMediaMode, records, thresholds) {
         minRatersObserved,
         meanBlindWinOrTieRate,
         automatedScoreCannotSubstituteHumanPreference: true,
-        qualityImprovementClaimAllowed: humanBlindEvalPassed,
+        qualityImprovementClaimAllowed: humanBlindEvalPassed && measurementComplete && coverageComplete,
       },
     },
   };
@@ -426,9 +469,16 @@ export function aggregatePhase2Reports(rawReports, options = {}) {
     ...DEFAULT_PRE_REGISTERED_THRESHOLDS,
     ...(options.thresholds ?? {}),
   };
+  if (Object.values(thresholds).some((v) => !nonNegFinite(v)) || !Number.isInteger(thresholds.minHumanRatersPerPair) || thresholds.minHumanRatersPerPair < 3 || thresholds.minPhase1ZeroAgentEditRatio > 1 || thresholds.minBlindWinOrTieRate > 1) throw new Error("Invalid evaluation thresholds");
   const normalized = rawReports.map((r) => normalizePhase2Report(r));
 
   const blockers = [];
+  const identities = new Set();
+  for (const record of normalized) {
+    const identity = JSON.stringify([record.caseId, record.lane, record.split, record.externalMediaMode, record.repeatIndex]);
+    if (identities.has(identity)) blockers.push({ code: "duplicate_repeat", detail: identity });
+    identities.add(identity);
+  }
   const observedLanes = [...new Set(normalized.map((r) => r.lane))].sort();
   const observedMediaModes = [...new Set(normalized.map((r) => r.externalMediaMode))].sort();
   const observedSplits = [...new Set(normalized.map((r) => r.split))].sort();
@@ -505,6 +555,18 @@ export function aggregatePhase2Reports(rawReports, options = {}) {
     };
   }
 
+  if (blockers.length > 0) {
+    for (const lane of Object.values(lanes)) for (const bucket of [
+      ...Object.values(lane.byExternalMediaMode),
+      ...Object.values(lane.bySplit.dev), ...Object.values(lane.bySplit.holdout),
+    ]) {
+      bucket.stopLineChecks.latencySloPassed = bucket.stopLineChecks.latencySloApplied ? false : null;
+      bucket.stopLineChecks.phase1ZeroAgentBarPassed = false;
+      bucket.stopLineChecks.humanBlindEval.qualityImprovementClaimAllowed = false;
+      bucket.phase1ZeroAgentEditRatio.passes80PctTarget = false;
+    }
+  }
+
   return {
     schemaVersion: 1,
     pooledAcrossLanesForbidden: true,
@@ -548,7 +610,13 @@ export function comparePhase2LaneBatches(beforeReports, afterReports, options = 
           detail: `Lane "${lane}" (${mode}) mixes mismatched dev/holdout splits between before (${JSON.stringify(b.splitBreakdown)}) and after (${JSON.stringify(a.splitBreakdown)}).`,
         });
       }
-      const comparable = b.sampleCount > 0 && a.sampleCount > 0 && !splitMismatch;
+      const signature = (reports) => reports.filter((r) => (r.lane ?? r.case?.lane) === lane && (r.externalMediaMode ?? (r.externalMedia ? "on" : "off")) === mode)
+        .map((r) => JSON.stringify([r.caseId ?? r.case?.id, r.split ?? r.case?.split, r.repeatIndex, r.model ?? null, r.effort ?? null, r.timeoutMinutes ?? null, r.maxRepairRounds ?? null, r.directionHash ?? null, r.creationFlow ?? null, r.usage?.provider ?? null, r.start ?? null, r.evidence?.environments ?? null])).sort();
+      const distributionMismatch = b.sampleCount > 0 && a.sampleCount > 0 && JSON.stringify(signature(beforeReports)) !== JSON.stringify(signature(afterReports));
+      if (distributionMismatch) blockers.push({ code: "case_repeat_distribution_mismatch", detail: `Lane "${lane}" (${mode}) has mismatched cases, repeats or execution settings.` });
+      const mixedSplits = b.pooledAcrossSplits || a.pooledAcrossSplits;
+      if (mixedSplits) blockers.push({ code: "pooled_split_comparison_forbidden", detail: "Compare dev and holdout batches separately" });
+      const comparable = b.sampleCount > 0 && a.sampleCount > 0 && !mixedSplits && !splitMismatch && !distributionMismatch && beforeAgg.valid && afterAgg.valid;
       const p50Delta =
         comparable && b.timingsMs.firstPlayableMs.p50 !== null && a.timingsMs.firstPlayableMs.p50 !== null
           ? a.timingsMs.firstPlayableMs.p50 - b.timingsMs.firstPlayableMs.p50
@@ -577,7 +645,7 @@ export function comparePhase2LaneBatches(beforeReports, afterReports, options = 
         fullCommitP50DeltaMs: commitP50Delta,
         failureRateDelta,
         afterStopLineChecks: a.stopLineChecks,
-        qualityImprovementClaimAllowed: a.stopLineChecks.humanBlindEval.qualityImprovementClaimAllowed,
+        qualityImprovementClaimAllowed: comparable && a.stopLineChecks.humanBlindEval.qualityImprovementClaimAllowed,
       };
     }
   }

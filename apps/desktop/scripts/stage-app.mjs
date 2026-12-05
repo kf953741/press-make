@@ -180,6 +180,16 @@ await cp(subPkgDir, path.join(workerStageDir, "node_modules", subPkgName), {
   dereference: true,
 });
 
+// The isolated behavior compiler uses bundled QuickJS glue with an explicit WASM
+// resource. Keep it adjacent to either bundled host entry instead of relying on
+// repository node_modules at runtime.
+const hostRequire = createRequire(path.join(repoRoot, "packages", "studio-host", "package.json"));
+const behaviorWasm = hostRequire.resolve("quickjs-wasi/quickjs.wasm");
+await Promise.all([
+  cp(behaviorWasm, path.join(workerStageDir, "behavior-module-quickjs.wasm")),
+  cp(behaviorWasm, path.join(stageDir, "dist", "behavior-module-quickjs.wasm")),
+]);
+
 // 2. Copy static Quiet Workbench renderer (`apps/workbench/dist`)
 const workbenchDistDir = path.join(repoRoot, "apps", "workbench", "dist");
 if (!existsSync(path.join(workbenchDistDir, "index.html")) || !existsSync(path.join(workbenchDistDir, "glb-webgl.js"))) {

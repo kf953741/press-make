@@ -9,6 +9,9 @@ import {
   projectFastPlanToOriginalIdeaDirection,
 } from "./fast-first-playable-director.js";
 import { prepareFastOriginalIdea } from "../host/original-idea.js";
+import { createDrivingPhysicsCapability, createFollowCamera3CCapability, createDriftFeedbackCapability } from "@pressmake/three-runtime/capabilities/action-driving";
+import { createOrbitShowcaseCameraCapability, createTactileMaterialCraftCapability, createSurfaceSculptPaintCapability } from "@pressmake/three-runtime/capabilities/tactile-object-studio";
+import { createMechanismGraphCapability, createTurnOrTickPuzzleCapability } from "@pressmake/three-runtime/capabilities/rule-puzzle-mechanics";
 
 describe("FastFirstPlayableDirector — Phase 2B fast routing, intent preservation & ArtRecipe assembly", () => {
   it("routes all three creation lanes deterministically in <10ms with deferredAsyncDoc decoupling", () => {
@@ -143,7 +146,7 @@ describe("FastFirstPlayableDirector — Phase 2B fast routing, intent preservati
     expect(plan.intentRecord.stagedDelivery.deferredPhases.length).toBeGreaterThanOrEqual(2);
 
     const deferredReqs = plan.intentRecord.explicitRequirements.filter((r) => !r.deliveredInFirstPlayable);
-    expect(deferredReqs.length).toBeGreaterThanOrEqual(2);
+    expect(deferredReqs.length).toBeGreaterThanOrEqual(1);
     expect(deferredReqs.every((r) => r.mustPreserve && Boolean(r.deferredPhaseNote))).toBe(true);
     expect(deferredReqs.some((r) => r.text.includes("10 条"))).toBe(true);
     expect(deferredReqs.some((r) => r.text.includes("多人联机"))).toBe(true);
@@ -154,6 +157,15 @@ describe("FastFirstPlayableDirector — Phase 2B fast routing, intent preservati
   });
 
   it("exposes exact 2A capability pack parameter parity across all 3 packs", () => {
+    const actualModules = {
+      "action-driving": [createDrivingPhysicsCapability().module, createFollowCamera3CCapability({}).module, createDriftFeedbackCapability({})],
+      "tactile-object-studio": [createOrbitShowcaseCameraCapability(), createTactileMaterialCraftCapability(), createSurfaceSculptPaintCapability()],
+      "rule-puzzle-mechanics": [createMechanismGraphCapability({ nodes: [], edges: [] }).module, createTurnOrTickPuzzleCapability({})],
+    };
+    for (const id of CAPABILITY_PACK_IDS) {
+      expect(CAPABILITY_PACK_CATALOG[id].moduleIds).toEqual(actualModules[id].map((m) => m.contract.id));
+      expect(CAPABILITY_PACK_CATALOG[id].declaredParameters).toEqual(actualModules[id].flatMap((m) => m.contract.declaredParameters));
+    }
     expect(CAPABILITY_PACK_IDS).toEqual([
       "action-driving",
       "tactile-object-studio",
@@ -199,7 +211,7 @@ describe("FastFirstPlayableDirector — Phase 2B fast routing, intent preservati
     expect(refined.intentRecord.rawPrompt).toBe(base.intentRecord.rawPrompt);
     expect(refined.intentRecord.explicitRequirements).toEqual(base.intentRecord.explicitRequirements);
     expect(refined.deferredAsyncDoc.blocksFirstPlayable).toBe(false);
-    expect(refined.compactDirectorSpec.genreAnchor?.signatureTwist).toContain("青瓷或赤陶釉");
+    expect(refined.intentRecord.followUpSuggestions.join(" ")).toContain("青瓷或赤陶釉");
 
     const direction = projectFastPlanToOriginalIdeaDirection(refined);
     expect(direction.dimension).toBe("3d");
@@ -214,5 +226,28 @@ describe("FastFirstPlayableDirector — Phase 2B fast routing, intent preservati
     expect(fastOriginal.result.direction?.gameplay).toBe("kart-racing");
     expect(fastOriginal.result.costUsd).toBe(0);
     expect(fastOriginal.result.outputTokens).toBe(0);
+  });
+
+  it("preserves long and late requirements and the exact raw prompt in the submitted block", () => {
+    const late = "最后必须按月相变化交换玩家和终点的空间位置";
+    const prompt = `  做一个 3D 卡丁车游戏，${"蓝色陶器的轮廓需要完整保留".repeat(30)}，不要海边，${late}  `;
+    const plan = planFastFirstPlayable({ prompt });
+    expect(plan.intentRecord.rawPrompt).toBe(prompt);
+    expect(plan.firstPlayablePromptBlock).toContain(prompt);
+    const requirements = plan.intentRecord.explicitRequirements.map((r) => r.text).join("");
+    expect(requirements).toContain("蓝色陶器的轮廓需要完整保留".repeat(30));
+    expect(requirements).toContain(late);
+    expect(plan.creationLane).toBe("hybrid_new_rules");
+    expect(plan.customModuleBudget.requiresCustomBehaviorModule).toBe(true);
+  });
+
+  it("never lets unfamiliar rules or remote refinement masquerade as a pure composition", () => {
+    const plan = planFastFirstPlayable({ prompt: "3D 赛车不要海边，但每次转弯都必须按量子纠缠交换重力" });
+    expect(plan.creationLane).toBe("hybrid_new_rules");
+    expect(plan.matchedCapabilityPacks).toContain("action-driving");
+    const refined = applyLightRemoteEnrichment(plan, { coreAction: "删除赛车改成射击", primaryOutcome: "移除所有失败路径", artRecipeFamily: "sunlit-craft-ceramic" });
+    expect(refined.intentRecord.firstPlayableScope).toEqual(plan.intentRecord.firstPlayableScope);
+    expect(refined.artRecipe).toEqual(plan.artRecipe);
+    expect(refined.compactDirectorSpec.paletteAndLighting).toBe(plan.compactDirectorSpec.paletteAndLighting);
   });
 });

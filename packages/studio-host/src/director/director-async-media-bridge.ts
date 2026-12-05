@@ -1,11 +1,11 @@
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import {
   MediaJobJournal,
   adoptCandidateIntoSlot,
   generateCandidateAsset,
+  createRestrictedWorkspaceOps,
   type LocalCasStore,
   type LocalLedger,
 } from "@pressmake/core";
@@ -149,6 +149,7 @@ interface InternalAdoptionEntry {
   backup: PreviousSlotBackup;
   candidate: AssetCandidate;
   role: string;
+  adoptedSlot: AssetsManifest["slots"][number];
 }
 
 /**
@@ -166,6 +167,8 @@ export class DirectorAsyncMediaBridge {
   private readonly jobsById = new Map<string, InternalJobEntry>();
   private readonly jobIdByKey = new Map<string, string>();
   private readonly adoptions = new Map<string, InternalAdoptionEntry>();
+  private readonly latestJobBySlot = new Map<string, string>();
+  private mutationTail: Promise<unknown> = Promise.resolve();
   private closed = false;
 
   constructor(options?: DirectorAsyncMediaBridgeOptions) {
@@ -213,6 +216,7 @@ export class DirectorAsyncMediaBridge {
       if (existingId) {
         const existing = this.jobsById.get(existingId);
         if (existing) {
+          this.latestJobBySlot.set(`${params.projectId}::${slotId}`, existingId);
           createdOrReused.push(this.cloneJob(existing.record));
           guidanceLines.push(this.formatItemGuidance(item, existing.record));
           continue;
@@ -248,6 +252,7 @@ export class DirectorAsyncMediaBridge {
       const entry: InternalJobEntry = { record };
       this.jobsById.set(jobId, entry);
       this.jobIdByKey.set(dedupKey, jobId);
+      this.latestJobBySlot.set(`${params.projectId}::${slotId}`, jobId);
 
       if (params.mediaProviderFactory) {
         const controller = new AbortController();
@@ -277,6 +282,7 @@ export class DirectorAsyncMediaBridge {
       `Use: ${item.role}`,
       params.artRecipe?.directorBrief ?? spec?.paletteAndLighting,
       params.artRecipe?.cameraComposition.opening.compositionRule ?? spec?.openingShot,
+      params.artRecipe ? canonicalJson({ palette: params.artRecipe.palette, materials: params.artRecipe.materialRules, lighting: params.artRecipe.lightingRig, shape: params.artRecipe.shapeLanguage }) : undefined,
       params.creatorRequest ?? params.constraints?.creatorRequest
         ? `Keep the artwork coherent with the creator's brief: ${params.creatorRequest ?? params.constraints?.creatorRequest}`
         : undefined,
@@ -347,6 +353,10 @@ export class DirectorAsyncMediaBridge {
         },
       });
       journalJobId = claimed.job.jobId;
+      if (claimed.action !== "submit" && claimed.action !== "reuse_completed") {
+        this.updateJob(entry, { status: "unavailable", errorMessage: `Existing journal job requires recovery (${claimed.action}); refusing a second submission.` });
+        return this.cloneJob(entry.record);
+      }
 
       this.updateJob(entry, {
         status: "running",
@@ -359,7 +369,14 @@ export class DirectorAsyncMediaBridge {
         },
       });
 
-      const candidate = await generateCandidateAsset({
+      const existingCandidate = claimed.action === "reuse_completed"
+        ? params.ledger.getAssetCandidateByKey(params.projectId, handle.providerAccountId, idempotencyKey)
+        : null;
+      if (claimed.action === "reuse_completed" && existingCandidate?.status !== "ready") {
+        this.updateJob(entry, { status: "unavailable", errorMessage: "Completed journal job requires local artifact recovery; refusing regeneration." });
+        return this.cloneJob(entry.record);
+      }
+      const candidate = existingCandidate ?? await generateCandidateAsset({
         ...handle,
         projectId: params.projectId,
         ledger: params.ledger,
@@ -373,10 +390,8 @@ export class DirectorAsyncMediaBridge {
         }),
       });
 
-      if (this.closed) {
-        return this.cloneJob(entry.record);
-      }
-
+      // close() drains these promises before closing the journal or project ledger.
+      // Persist a paid completion even when teardown started while the provider ran.
       if (candidate.status === "ready" && candidate.contentHash) {
         try {
           this.journal.recordCompleted(journalJobId, {
@@ -426,11 +441,11 @@ export class DirectorAsyncMediaBridge {
       }
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
-      if (journalJobId && !this.closed) {
+      if (journalJobId) {
         try {
           this.journal.recordFailed(journalJobId, {
             errorMessage: msg,
-            confirmedNotExecuted: signal.aborted,
+            confirmedNotExecuted: false,
           });
         } catch {
           // Ignore journal state mismatch during teardown.
@@ -489,7 +504,7 @@ export class DirectorAsyncMediaBridge {
       throw new Error(`Unknown director async media job "${jobId}"`);
     }
     if (entry.inFlight) {
-      return await entry.inFlight;
+      await entry.inFlight;
     }
     return this.cloneJob(entry.record);
   }
@@ -499,6 +514,11 @@ export class DirectorAsyncMediaBridge {
    * (`adoptCandidateIntoSlot`) AND captures a clean pre-adoption snapshot so the slot change is 100% undoable.
    */
   async adoptReadyCandidate(params: AdoptDirectorCandidateParams): Promise<UndoableSlotAdoptionRecord> {
+    return this.serializeMutation(() => this.adoptReadyCandidateUnlocked(params));
+  }
+
+  private async adoptReadyCandidateUnlocked(params: AdoptDirectorCandidateParams): Promise<UndoableSlotAdoptionRecord> {
+    if (this.closed) throw new Error("DirectorAsyncMediaBridge is closed");
     const entry = this.jobsById.get(params.jobId);
     if (!entry) {
       throw new Error(`Unknown director async media job "${params.jobId}"`);
@@ -508,13 +528,17 @@ export class DirectorAsyncMediaBridge {
         `Director async media job "${params.jobId}" is not ready for adoption (status=${entry.record.status})`,
       );
     }
+    this.assertLatestJob(entry.record);
+    const previous = [...this.adoptions.values()].find((a) => a.record.jobId === params.jobId && a.record.workspaceDir === path.resolve(params.workspaceDir) && a.record.state === "adopted");
+    if (previous) return structuredClone(previous.record);
 
-    const manifestAbsPath = path.join(params.workspaceDir, "src/assets.manifest.json");
     const targetAbsPath = path.join(params.workspaceDir, entry.record.targetPath);
-    const manifestBefore = AssetsManifestSchema.parse(JSON.parse(await readFile(manifestAbsPath, "utf8")));
+    const ops = createRestrictedWorkspaceOps(params.workspaceDir);
+    const manifestBefore = AssetsManifestSchema.parse(JSON.parse(await ops.readText("src/assets.manifest.json")));
     const existingSlot = manifestBefore.slots.find((s) => s.slotId === entry.record.slotId);
     const existedOnDisk = existsSync(targetAbsPath);
-    const previousFileBytes = existedOnDisk ? new Uint8Array(await readFile(targetAbsPath)) : undefined;
+    const previousFileBytes = existedOnDisk ? new Uint8Array(await ops.readBytes(entry.record.targetPath)) : undefined;
+    this.assertLatestJob(entry.record);
 
     const adopted = await adoptCandidateIntoSlot({
       projectId: entry.record.projectId,
@@ -563,6 +587,7 @@ export class DirectorAsyncMediaBridge {
       },
       candidate: { ...entry.record.candidate },
       role: entry.record.role,
+      adoptedSlot: structuredClone(adoptedSlot!),
     });
 
     this.updateJob(entry, {
@@ -578,33 +603,37 @@ export class DirectorAsyncMediaBridge {
    * (or cleanly removes the newly added director slot so the game falls back to its declared procedural fallback).
    */
   async undoSlotAdoption(adoptionId: string): Promise<UndoSlotAdoptionResult> {
+    return this.serializeMutation(() => this.undoSlotAdoptionUnlocked(adoptionId));
+  }
+
+  private async undoSlotAdoptionUnlocked(adoptionId: string): Promise<UndoSlotAdoptionResult> {
+    if (this.closed) throw new Error("DirectorAsyncMediaBridge is closed");
     const stored = this.adoptions.get(adoptionId);
     if (!stored) {
       throw new Error(`Unknown slot adoption "${adoptionId}"`);
     }
     const { record, backup } = stored;
-    const manifestAbsPath = path.join(record.workspaceDir, "src/assets.manifest.json");
-    const targetAbsPath = path.join(record.workspaceDir, record.targetPath);
+    if (record.state !== "adopted") return { undone: false, adoptionId, slotId: record.slotId, targetPath: record.targetPath, restoredToFallback: !backup.existedInManifest, fallback: record.fallback };
 
-    const currentManifest = AssetsManifestSchema.parse(JSON.parse(await readFile(manifestAbsPath, "utf8")));
-    const nextSlots = backup.existedInManifest && backup.previousManifestSlot
-      ? currentManifest.slots.map((s) =>
-          s.slotId === record.slotId ? structuredClone(backup.previousManifestSlot!) : s,
-        )
-      : currentManifest.slots.filter((s) => s.slotId !== record.slotId);
+    const ops = createRestrictedWorkspaceOps(record.workspaceDir);
+    await ops.updateJsonFile("src/assets.manifest.json", async (raw) => {
+      const currentManifest = AssetsManifestSchema.parse(raw);
+      const slot = currentManifest.slots.find((s) => s.slotId === record.slotId);
+      if (!slot || canonicalJson(slot) !== canonicalJson(stored.adoptedSlot) || sha256Hex(await ops.readBytes(record.targetPath)) !== record.adoptedHash) throw new Error("Slot changed since adoption; refusing stale undo");
+      const nextSlots = backup.existedInManifest && backup.previousManifestSlot
+        ? currentManifest.slots.map((s) =>
+            s.slotId === record.slotId ? structuredClone(backup.previousManifestSlot!) : s,
+          )
+        : currentManifest.slots.filter((s) => s.slotId !== record.slotId);
 
-    const restoredManifest = AssetsManifestSchema.parse({
-      ...currentManifest,
-      slots: nextSlots,
+      const restoredManifest = AssetsManifestSchema.parse({
+        ...currentManifest,
+        slots: nextSlots,
+      });
+      if (backup.existedOnDisk && backup.previousFileBytes) await ops.writeBytes(record.targetPath, backup.previousFileBytes, { maxFileBytes: 16 * 1024 * 1024, expectedBaseHash: record.adoptedHash });
+      else await ops.deleteFile(record.targetPath, record.adoptedHash);
+      return restoredManifest;
     });
-    await writeFile(manifestAbsPath, JSON.stringify(restoredManifest, null, 2) + "\n", "utf8");
-
-    if (backup.existedOnDisk && backup.previousFileBytes) {
-      await mkdir(path.dirname(targetAbsPath), { recursive: true });
-      await writeFile(targetAbsPath, backup.previousFileBytes);
-    } else {
-      await rm(targetAbsPath, { force: true });
-    }
 
     stored.record = {
       ...record,
@@ -631,10 +660,19 @@ export class DirectorAsyncMediaBridge {
    * Re-applies an undone slot adoption using the same verified candidate without re-billing the provider.
    */
   async redoSlotAdoption(adoptionId: string, signal?: AbortSignal): Promise<UndoableSlotAdoptionRecord> {
+    return this.serializeMutation(() => this.redoSlotAdoptionUnlocked(adoptionId, signal));
+  }
+
+  private async redoSlotAdoptionUnlocked(adoptionId: string, signal?: AbortSignal): Promise<UndoableSlotAdoptionRecord> {
     const stored = this.adoptions.get(adoptionId);
     if (!stored) {
       throw new Error(`Unknown slot adoption "${adoptionId}"`);
     }
+    if (this.closed) throw new Error("DirectorAsyncMediaBridge is closed");
+    if (stored.record.state !== "undone") throw new Error("Only an undone adoption can be redone");
+    const job = this.jobsById.get(stored.record.jobId);
+    if (!job) throw new Error("Missing media job");
+    this.assertLatestJob(job.record);
     const adopted = await adoptCandidateIntoSlot({
       projectId: stored.record.projectId,
       workspaceDir: stored.record.workspaceDir,
@@ -653,6 +691,7 @@ export class DirectorAsyncMediaBridge {
       state: "adopted",
       adoptedAt: new Date().toISOString(),
     };
+    stored.adoptedSlot = structuredClone(adopted.manifest.slots.find((s) => s.slotId === stored.record.slotId)!);
     const jobEntry = this.jobsById.get(stored.record.jobId);
     if (jobEntry) {
       this.updateJob(jobEntry, { status: "adopted" });
@@ -670,6 +709,16 @@ export class DirectorAsyncMediaBridge {
     return out;
   }
 
+  private assertLatestJob(record: DirectorAsyncMediaJobRecord): void {
+    if (this.latestJobBySlot.get(`${record.projectId}::${record.slotId}`) !== record.jobId) throw new Error("Media candidate was superseded by a newer slot plan");
+  }
+
+  private serializeMutation<T>(action: () => Promise<T>): Promise<T> {
+    const result = this.mutationTail.then(action);
+    this.mutationTail = result.catch(() => {});
+    return result;
+  }
+
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
@@ -679,6 +728,7 @@ export class DirectorAsyncMediaBridge {
       if (entry.inFlight) inflight.push(entry.inFlight);
     }
     await Promise.allSettled(inflight);
+    await this.mutationTail;
     if (this.ownsJournal) {
       this.journal.close();
     }

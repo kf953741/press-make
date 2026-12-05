@@ -14,6 +14,7 @@ const { values } = parseArgs({ options: {
   "plan-only": { type: "boolean" },
   "original-flow": { type: "boolean" },
   "external-media": { type: "string" },
+  "repeat-index": { type: "string", default: "1" },
 } });
 const rawCasesJson = JSON.parse(await readFile(values["cases-file"] ?? new URL("./cases.json", import.meta.url), "utf8"));
 const cases = Array.isArray(rawCasesJson)
@@ -23,6 +24,14 @@ const matches = Array.isArray(cases) ? cases.filter(entry => entry?.id === value
 const item = matches.length === 1 ? matches[0] : undefined;
 const minutes = Number(values["timeout-minutes"]);
 const planOnly = values["plan-only"] === true;
+const phase2Case = typeof item?.lane === "string";
+const repeatIndex = Number(values["repeat-index"]);
+if (!Number.isInteger(repeatIndex) || repeatIndex < 1) throw new Error("--repeat-index must be a positive integer");
+if (phase2Case) {
+  const { validatePhase2Matrix } = await import("./phase2-eval-harness.mjs");
+  const validation = validatePhase2Matrix(rawCasesJson);
+  if (!validation.valid) throw new Error(validation.errors.join("; "));
+}
 const originalFlow = values["original-flow"] === true;
 const externalMediaArg = values["external-media"];
 if (externalMediaArg !== undefined && externalMediaArg !== "off" && externalMediaArg !== "on") {
@@ -73,7 +82,7 @@ const identity = {
   directionHash: direction ? sha256(direction) : null,
   caseHash: sha256(canonicalJson(item)),
   promptHash: sha256(prompt),
-  ...(originalFlow ? { creationFlow: "prepare-original" } : {}),
+  ...(originalFlow ? { creationFlow: "prepare-original" } : phase2Case ? { creationFlow: "fast-first-playable" } : {}),
 };
 const inputHash = sha256(canonicalJson(identity));
 if (planOnly) {
@@ -87,7 +96,7 @@ if (planOnly) {
 }
 
 // Keep plan-only usable on an unbuilt checkout with no app or provider dependencies.
-const [{ CodexCodingSession }, { PlaywrightPlaytestRunner }, { StudioHost }] = await Promise.all([
+const [{ CodexCodingSession }, { PlaywrightPlaytestRunner }, { StudioHost, planFastFirstPlayable }] = await Promise.all([
   import("@pressmake/agent"), import("@pressmake/playtest"), import("@pressmake/studio-host"),
 ]);
 const root = path.resolve(values.out);
@@ -115,6 +124,7 @@ const startedPerf = performance.now();
 const elapsedSinceStartMs = () => Math.max(0, Math.round(performance.now() - startedPerf));
 const report = {
   case: item, ...identity, inputHash,
+  measurementKind: "measured", repeatIndex,
   ...(typeof item.lane === "string" ? { lane: item.lane } : {}),
   ...(typeof item.split === "string" ? { split: item.split } : {}),
   externalMediaMode,
@@ -160,6 +170,7 @@ host.subscribe(({ event }) => {
     console.log("stage", event.type, Math.round(elapsed / 1000));
   }
   if (event.type === "candidate_preview_ready") report.firstCandidateReadyMs ??= elapsed;
+  if (event.type === "playtest_finished" && event.promotable === true) report.lastVerifiedPlayableMs = elapsed;
 });
 const measure = async (phase, fn) => {
   const start = performance.now();
@@ -169,12 +180,18 @@ const measure = async (phase, fn) => {
 let timer;
 let expired = false;
 try {
+  const localPlan = phase2Case && !originalFlow ? await measure("directorPlan", async () => planFastFirstPlayable({ prompt })) : null;
+  if (localPlan && localPlan.creationLane !== item.lane) throw new Error("Director routing differs from frozen evaluation lane");
+  report.observedLane = localPlan?.creationLane ?? null;
+  const submittedPrompt = localPlan?.firstPlayablePromptBlock ?? prompt;
+  report.submittedPromptHash = sha256(submittedPrompt);
   const preparedIdea = originalFlow ? await measure("prepareOriginal", () => host.enhancePrompt(
     { prompt, scope: "prepare-original" }, { signal: AbortSignal.timeout(minutes * 60_000) },
   )) : null;
   let state = await measure("createProject", () => host.createProject({
     targetDir: path.join(root, "game"), name: item.id,
     initialPrompt: preparedIdea ? prompt : item.prompt, autoBootstrapV1: false,
+    ...(localPlan ? { engineId: localPlan.engineId, skeletonId: "blank" } : {}),
     ...(preparedIdea ? {
       preparationId: preparedIdea.preparationId, engineId: preparedIdea.engineId, skeletonId: "blank",
     } : {}),
@@ -196,7 +213,7 @@ try {
   const result = await measure("submitTurn", () => host.submitAgentTurn({
     projectId: state.project.projectId, projectSessionId: state.projectSessionId,
     expectedRevision: state.pointers.previewRev ?? 0, expectedCasVersion: state.pointers.casVersion,
-    prompt, turnToken: token, maxAiRepairRounds: 2,
+    prompt: submittedPrompt, turnToken: token, maxAiRepairRounds: 2,
   }));
   measuringTurn = false;
   report.status = result.committed ? "playable" : expired ? "timeout" : "failed";
@@ -221,11 +238,11 @@ try {
     .reduce((sum, entry) => sum + entry.durationMs, 0);
   const settledMilestone = report.milestones.find((entry) => entry.event === "turn_settled");
   report.stageTimingsMs = {
-    directorPlanMs: report.phaseElapsedMs.prepareOriginal ?? null,
-    compileMs: buildSum > 0 ? Math.round(buildSum) : null,
-    replayVerifyMs: playtestSum > 0 ? Math.round(playtestSum) : null,
-    firstPlayableMs: report.firstCandidateReadyMs ?? settledMilestone?.elapsedMs ?? null,
-    fullCommitMs: settledMilestone?.elapsedMs ?? report.elapsedMs,
+    directorPlanMs: report.phaseElapsedMs.directorPlan ?? report.phaseElapsedMs.prepareOriginal ?? null,
+    compileMs: report.runtimePhaseDurations.some((e) => e.event === "build_finished") ? Math.round(buildSum) : null,
+    replayVerifyMs: report.runtimePhaseDurations.some((e) => e.event === "playtest_finished") ? Math.round(playtestSum) : null,
+    firstPlayableMs: report.status === "playable" ? report.lastVerifiedPlayableMs ?? null : null,
+    fullCommitMs: report.status === "playable" ? settledMilestone?.elapsedMs ?? null : null,
     humanAcceptanceMs: null,
   };
   await writeFile(path.join(root, "report.json"), JSON.stringify(report, null, 2) + "\n");

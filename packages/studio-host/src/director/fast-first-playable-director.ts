@@ -24,6 +24,10 @@ import {
   type ProjectedRuntimeArtRecipeBinding,
 } from "@pressmake/protocol";
 
+import { DRIVING_PHYSICS_PARAMETERS, FOLLOW_CAMERA_3C_PARAMETERS, DRIFT_FEEDBACK_PARAMETERS } from "@pressmake/three-runtime/capabilities/action-driving";
+import { ORBIT_SHOWCASE_CAMERA_PARAMETERS, TACTILE_MATERIAL_CRAFT_PARAMETERS, SURFACE_SCULPT_PAINT_PARAMETERS } from "@pressmake/three-runtime/capabilities/tactile-object-studio";
+import { MECHANISM_GRAPH_PARAMETERS, TURN_TICK_PUZZLE_PARAMETERS } from "@pressmake/three-runtime/capabilities/rule-puzzle-mechanics";
+
 // --- Core Phase 2B Schemas & Types ---
 
 export const CreationLaneSchema = z.enum([
@@ -58,7 +62,7 @@ export const ExplicitRequirementSchema = z
   .object({
     id: z.string().trim().min(1).max(64),
     category: ExplicitRequirementCategorySchema,
-    text: z.string().trim().min(1).max(240),
+    text: z.string().min(1).max(240),
     mustPreserve: z.literal(true),
     deliveredInFirstPlayable: z.boolean(),
     deferredPhaseNote: z.string().trim().min(1).max(320).optional(),
@@ -201,586 +205,17 @@ export type LightRemoteEnrichmentPatch = z.infer<typeof LightRemoteEnrichmentPat
 
 // --- Canonical 2A Capability Pack Catalog (Parameter-Parity with @pressmake/three-runtime) ---
 
-function parseParams(specs: readonly z.input<typeof DeclaredParameterSpecSchema>[]): readonly DeclaredParameterSpec[] {
-  return Object.freeze(specs.map((s) => Object.freeze(DeclaredParameterSpecSchema.parse(s))));
+function parseParams(specs: readonly unknown[]): readonly DeclaredParameterSpec[] {
+  return Object.freeze(specs.map((s) => {
+    const parsed = DeclaredParameterSpecSchema.parse(s);
+    for (const value of Object.values(parsed)) if (Array.isArray(value)) Object.freeze(value);
+    return Object.freeze(parsed);
+  }));
 }
 
-const ACTION_DRIVING_PARAMETERS = parseParams([
-  {
-    key: "topSpeed",
-    label: "最高速度倍率",
-    ownerComponent: "driving-physics",
-    type: "number",
-    unit: "x",
-    min: 0.55,
-    max: 1.8,
-    step: 0.05,
-    defaultValue: 1.0,
-    applyPolicy: "live",
-    dependencyDomains: ["simulation", "camera", "audio"],
-    impactScope: "declared_param",
-    aliases: ["速度", "maxSpeed"],
-  },
-  {
-    key: "accelRate",
-    label: "加速响应倍率",
-    ownerComponent: "driving-physics",
-    type: "number",
-    unit: "x",
-    min: 0.5,
-    max: 2.0,
-    step: 0.05,
-    defaultValue: 1.0,
-    applyPolicy: "live",
-    dependencyDomains: ["simulation", "audio"],
-    impactScope: "declared_param",
-  },
-  {
-    key: "gripSteerRate",
-    label: "抓地转向灵敏度",
-    ownerComponent: "driving-physics",
-    type: "number",
-    unit: "x",
-    min: 0.5,
-    max: 2.0,
-    step: 0.05,
-    defaultValue: 1.0,
-    applyPolicy: "live",
-    dependencyDomains: ["simulation", "input"],
-    impactScope: "declared_param",
-    aliases: ["turnRate", "转向"],
-  },
-  {
-    key: "driftTurnRate",
-    label: "漂移甩尾转向率",
-    ownerComponent: "driving-physics",
-    type: "number",
-    unit: "x",
-    min: 0.5,
-    max: 2.0,
-    step: 0.05,
-    defaultValue: 1.0,
-    applyPolicy: "live",
-    dependencyDomains: ["simulation", "camera"],
-    impactScope: "declared_param",
-  },
-  {
-    key: "driftGrip",
-    label: "漂移侧向抓地力",
-    ownerComponent: "driving-physics",
-    type: "number",
-    unit: "x",
-    min: 0.45,
-    max: 2.0,
-    step: 0.05,
-    defaultValue: 1.0,
-    applyPolicy: "live",
-    dependencyDomains: ["simulation", "effects"],
-    impactScope: "declared_param",
-    aliases: ["抓地力"],
-  },
-  {
-    key: "miniBoostThrust",
-    label: "小喷推力倍率",
-    ownerComponent: "driving-physics",
-    type: "number",
-    unit: "x",
-    min: 0.5,
-    max: 2.0,
-    step: 0.05,
-    defaultValue: 1.0,
-    applyPolicy: "live",
-    dependencyDomains: ["simulation", "camera", "effects"],
-    impactScope: "declared_param",
-  },
-  {
-    key: "nitroThrust",
-    label: "氮气推力倍率",
-    ownerComponent: "driving-physics",
-    type: "number",
-    unit: "x",
-    min: 0.5,
-    max: 2.0,
-    step: 0.05,
-    defaultValue: 1.0,
-    applyPolicy: "live",
-    dependencyDomains: ["simulation", "camera", "effects"],
-    impactScope: "declared_param",
-  },
-  {
-    key: "autoMiniBoost",
-    label: "出弯自动小喷",
-    ownerComponent: "driving-physics",
-    type: "boolean",
-    defaultValue: false,
-    applyPolicy: "live",
-    dependencyDomains: ["input", "simulation"],
-    impactScope: "declared_param",
-  },
-  {
-    key: "startingNitroSlots",
-    label: "开局氮气罐数",
-    ownerComponent: "driving-physics",
-    type: "number",
-    unit: "slots",
-    min: 0,
-    max: 2,
-    step: 1,
-    defaultValue: 1,
-    applyPolicy: "next_restart",
-    dependencyDomains: ["simulation"],
-    impactScope: "declared_param",
-  },
-  {
-    key: "chaseDistance",
-    label: "追尾镜头距离",
-    ownerComponent: "follow-camera-3c",
-    type: "number",
-    unit: "m",
-    min: 3.0,
-    max: 14.0,
-    step: 0.2,
-    defaultValue: 5.8,
-    applyPolicy: "live",
-    dependencyDomains: ["camera"],
-    impactScope: "declared_param",
-    aliases: ["镜头距离", "cameraDistance"],
-  },
-  {
-    key: "chaseHeight",
-    label: "追尾镜头高度",
-    ownerComponent: "follow-camera-3c",
-    type: "number",
-    unit: "m",
-    min: 1.0,
-    max: 7.0,
-    step: 0.1,
-    defaultValue: 2.4,
-    applyPolicy: "live",
-    dependencyDomains: ["camera"],
-    impactScope: "declared_param",
-    aliases: ["镜头高度"],
-  },
-  {
-    key: "baseFov",
-    label: "基础视野角",
-    ownerComponent: "follow-camera-3c",
-    type: "number",
-    unit: "deg",
-    min: 38,
-    max: 85,
-    step: 1,
-    defaultValue: 60,
-    applyPolicy: "live",
-    dependencyDomains: ["camera"],
-    impactScope: "declared_param",
-    aliases: ["fov"],
-  },
-  {
-    key: "boostFovKick",
-    label: "加速视野扩张",
-    ownerComponent: "follow-camera-3c",
-    type: "number",
-    unit: "deg",
-    min: 0,
-    max: 18,
-    step: 0.5,
-    defaultValue: 8,
-    applyPolicy: "live",
-    dependencyDomains: ["camera", "effects"],
-    impactScope: "declared_param",
-  },
-  {
-    key: "driftLateralOffset",
-    label: "漂移横向摆幅",
-    ownerComponent: "follow-camera-3c",
-    type: "number",
-    unit: "m",
-    min: 0,
-    max: 3.0,
-    step: 0.05,
-    defaultValue: 1.15,
-    applyPolicy: "live",
-    dependencyDomains: ["camera"],
-    impactScope: "declared_param",
-  },
-  {
-    key: "cameraDamping",
-    label: "镜头阻尼系数",
-    ownerComponent: "follow-camera-3c",
-    type: "number",
-    unit: "1/s",
-    min: 2.0,
-    max: 18.0,
-    step: 0.5,
-    defaultValue: 9.0,
-    applyPolicy: "live",
-    dependencyDomains: ["camera"],
-    impactScope: "declared_param",
-  },
-  {
-    key: "reducedMotion",
-    label: "减弱动态晃动",
-    ownerComponent: "follow-camera-3c",
-    type: "boolean",
-    defaultValue: false,
-    applyPolicy: "live",
-    dependencyDomains: ["camera", "ui"],
-    impactScope: "declared_param",
-  },
-  {
-    key: "feedbackIntensity",
-    label: "漂移反馈强度",
-    ownerComponent: "drift-feedback",
-    type: "number",
-    unit: "x",
-    min: 0,
-    max: 2.0,
-    step: 0.1,
-    defaultValue: 1.0,
-    applyPolicy: "live",
-    dependencyDomains: ["effects", "audio"],
-    impactScope: "declared_param",
-  },
-  {
-    key: "sparkThresholdSlip",
-    label: "火花触发滑移角",
-    ownerComponent: "drift-feedback",
-    type: "number",
-    unit: "rad",
-    min: 0.08,
-    max: 0.65,
-    step: 0.02,
-    defaultValue: 0.18,
-    applyPolicy: "live",
-    dependencyDomains: ["effects"],
-    impactScope: "declared_param",
-  },
-  {
-    key: "hapticTraumaScale",
-    label: "碰撞触觉震感",
-    ownerComponent: "drift-feedback",
-    type: "number",
-    unit: "x",
-    min: 0,
-    max: 2.0,
-    step: 0.1,
-    defaultValue: 1.0,
-    applyPolicy: "live",
-    dependencyDomains: ["effects", "camera"],
-    impactScope: "declared_param",
-  },
-]);
-
-const TACTILE_OBJECT_STUDIO_PARAMETERS = parseParams([
-  {
-    key: "orbitDistance",
-    label: "展台镜头距离",
-    ownerComponent: "orbit-showcase-camera",
-    type: "number",
-    unit: "m",
-    min: 1.8,
-    max: 12.0,
-    step: 0.1,
-    defaultValue: 3.9,
-    applyPolicy: "live",
-    dependencyDomains: ["camera"],
-    impactScope: "declared_param",
-    aliases: ["镜头距离", "distance"],
-  },
-  {
-    key: "orbitDamping",
-    label: "旋转阻尼手感",
-    ownerComponent: "orbit-showcase-camera",
-    type: "number",
-    unit: "1/s",
-    min: 1.5,
-    max: 20.0,
-    step: 0.5,
-    defaultValue: 8.5,
-    applyPolicy: "live",
-    dependencyDomains: ["camera", "input"],
-    impactScope: "declared_param",
-  },
-  {
-    key: "dragSensitivity",
-    label: "拖拽旋转灵敏度",
-    ownerComponent: "orbit-showcase-camera",
-    type: "number",
-    unit: "rad/u",
-    min: 0.2,
-    max: 3.0,
-    step: 0.1,
-    defaultValue: 1.1,
-    applyPolicy: "live",
-    dependencyDomains: ["input", "camera"],
-    impactScope: "declared_param",
-  },
-  {
-    key: "turntableSpeed",
-    label: "转台自动旋转速度",
-    ownerComponent: "orbit-showcase-camera",
-    type: "number",
-    unit: "rad/s",
-    min: -2.0,
-    max: 2.0,
-    step: 0.05,
-    defaultValue: 0.25,
-    applyPolicy: "live",
-    dependencyDomains: ["camera", "scene"],
-    impactScope: "declared_param",
-  },
-  {
-    key: "showcaseFov",
-    label: "展台镜头视野角",
-    ownerComponent: "orbit-showcase-camera",
-    type: "number",
-    unit: "deg",
-    min: 24,
-    max: 65,
-    step: 1,
-    defaultValue: 38,
-    applyPolicy: "live",
-    dependencyDomains: ["camera"],
-    impactScope: "declared_param",
-    aliases: ["fov"],
-  },
-  {
-    key: "materialFinish",
-    label: "材质工艺族群",
-    ownerComponent: "tactile-material-craft",
-    type: "string",
-    options: ["ceramic", "ash-wood", "brushed-brass", "matte-stone"],
-    defaultValue: "ceramic",
-    applyPolicy: "live",
-    dependencyDomains: ["material", "audio"],
-    impactScope: "declared_param",
-  },
-  {
-    key: "surfaceColor",
-    label: "主材质颜色",
-    ownerComponent: "tactile-material-craft",
-    type: "color",
-    defaultValue: "#d97a54",
-    applyPolicy: "live",
-    dependencyDomains: ["material"],
-    impactScope: "declared_param",
-    aliases: ["color", "颜色"],
-  },
-  {
-    key: "surfaceRoughness",
-    label: "表面粗糙度",
-    ownerComponent: "tactile-material-craft",
-    type: "number",
-    min: 0.08,
-    max: 0.96,
-    step: 0.02,
-    defaultValue: 0.56,
-    applyPolicy: "live",
-    dependencyDomains: ["material"],
-    impactScope: "declared_param",
-    aliases: ["roughness", "粗糙度"],
-  },
-  {
-    key: "surfaceMetalness",
-    label: "金属质感",
-    ownerComponent: "tactile-material-craft",
-    type: "number",
-    min: 0,
-    max: 0.95,
-    step: 0.01,
-    defaultValue: 0.04,
-    applyPolicy: "live",
-    dependencyDomains: ["material"],
-    impactScope: "declared_param",
-    aliases: ["metalness"],
-  },
-  {
-    key: "glazeSheen",
-    label: "釉面微光泽",
-    ownerComponent: "tactile-material-craft",
-    type: "number",
-    min: 0,
-    max: 1.0,
-    step: 0.05,
-    defaultValue: 0.35,
-    applyPolicy: "live",
-    dependencyDomains: ["material"],
-    impactScope: "declared_param",
-  },
-  {
-    key: "turntableRimLight",
-    label: "展台轮廓光强度",
-    ownerComponent: "tactile-material-craft",
-    type: "number",
-    min: 0,
-    max: 2.5,
-    step: 0.05,
-    defaultValue: 1.05,
-    applyPolicy: "live",
-    dependencyDomains: ["material", "scene"],
-    impactScope: "declared_param",
-  },
-  {
-    key: "clayResistance",
-    label: "泥料阻力手感",
-    ownerComponent: "surface-sculpt-paint",
-    type: "number",
-    unit: "x",
-    min: 0.25,
-    max: 2.5,
-    step: 0.05,
-    defaultValue: 1.0,
-    applyPolicy: "live",
-    dependencyDomains: ["tactile_craft", "simulation"],
-    impactScope: "declared_param",
-  },
-  {
-    key: "brushRadius",
-    label: "推塑笔刷范围",
-    ownerComponent: "surface-sculpt-paint",
-    type: "number",
-    unit: "band",
-    min: 0.08,
-    max: 0.45,
-    step: 0.02,
-    defaultValue: 0.2,
-    applyPolicy: "live",
-    dependencyDomains: ["tactile_craft", "input"],
-    impactScope: "declared_param",
-  },
-  {
-    key: "brushStrength",
-    label: "推塑力度",
-    ownerComponent: "surface-sculpt-paint",
-    type: "number",
-    unit: "m/s",
-    min: 0.05,
-    max: 0.65,
-    step: 0.05,
-    defaultValue: 0.25,
-    applyPolicy: "live",
-    dependencyDomains: ["tactile_craft", "simulation"],
-    impactScope: "declared_param",
-  },
-  {
-    key: "wheelSpinRpm",
-    label: "陶轮转速",
-    ownerComponent: "surface-sculpt-paint",
-    type: "number",
-    unit: "rpm",
-    min: 0,
-    max: 120,
-    step: 5,
-    defaultValue: 45,
-    applyPolicy: "live",
-    dependencyDomains: ["tactile_craft", "audio"],
-    impactScope: "declared_param",
-  },
-  {
-    key: "profileRingCount",
-    label: "纵截面环数",
-    ownerComponent: "surface-sculpt-paint",
-    type: "number",
-    unit: "rings",
-    min: 6,
-    max: 24,
-    step: 2,
-    defaultValue: 12,
-    applyPolicy: "next_restart",
-    dependencyDomains: ["tactile_craft", "scene"],
-    impactScope: "declared_param",
-  },
-]);
-
-const RULE_PUZZLE_MECHANICS_PARAMETERS = parseParams([
-  {
-    key: "detentSteps",
-    label: "齿轮分度齿数",
-    ownerComponent: "mechanism-graph",
-    type: "number",
-    unit: "steps",
-    min: 4,
-    max: 12,
-    step: 1,
-    defaultValue: 4,
-    applyPolicy: "next_restart",
-    dependencyDomains: ["puzzle_logic", "simulation"],
-    impactScope: "declared_param",
-  },
-  {
-    key: "cascadeCooldownTicks",
-    label: "连锁棘轮冷却帧",
-    ownerComponent: "mechanism-graph",
-    type: "number",
-    unit: "ticks",
-    min: 0,
-    max: 12,
-    step: 1,
-    defaultValue: 3,
-    applyPolicy: "live",
-    dependencyDomains: ["puzzle_logic", "input", "effects"],
-    impactScope: "declared_param",
-  },
-  {
-    key: "jamPenaltyEnabled",
-    label: "启用卡死互锁检测",
-    ownerComponent: "mechanism-graph",
-    type: "boolean",
-    defaultValue: true,
-    applyPolicy: "live",
-    dependencyDomains: ["puzzle_logic", "audio"],
-    impactScope: "declared_param",
-  },
-  {
-    key: "hintGlowEnabled",
-    label: "启用对齐提示微光",
-    ownerComponent: "mechanism-graph",
-    type: "boolean",
-    defaultValue: true,
-    applyPolicy: "live",
-    dependencyDomains: ["ui", "material"],
-    impactScope: "declared_param",
-  },
-  {
-    key: "moveBudget",
-    label: "步数上限",
-    ownerComponent: "turn-tick-puzzle",
-    type: "number",
-    unit: "moves",
-    min: 3,
-    max: 40,
-    step: 1,
-    defaultValue: 12,
-    applyPolicy: "next_restart",
-    dependencyDomains: ["puzzle_logic", "ui"],
-    impactScope: "declared_param",
-  },
-  {
-    key: "allowUndoRecovery",
-    label: "允许一步撤销恢复",
-    ownerComponent: "turn-tick-puzzle",
-    type: "boolean",
-    defaultValue: true,
-    applyPolicy: "live",
-    dependencyDomains: ["puzzle_logic", "input"],
-    impactScope: "declared_param",
-  },
-  {
-    key: "parMoves",
-    label: "星级参考步数",
-    ownerComponent: "turn-tick-puzzle",
-    type: "number",
-    unit: "moves",
-    min: 1,
-    max: 25,
-    step: 1,
-    defaultValue: 5,
-    applyPolicy: "live",
-    dependencyDomains: ["puzzle_logic", "ui"],
-    impactScope: "declared_param",
-  },
-]);
+const ACTION_DRIVING_PARAMETERS = parseParams([...DRIVING_PHYSICS_PARAMETERS, ...FOLLOW_CAMERA_3C_PARAMETERS, ...DRIFT_FEEDBACK_PARAMETERS]);
+const TACTILE_OBJECT_STUDIO_PARAMETERS = parseParams([...ORBIT_SHOWCASE_CAMERA_PARAMETERS, ...TACTILE_MATERIAL_CRAFT_PARAMETERS, ...SURFACE_SCULPT_PAINT_PARAMETERS]);
+const RULE_PUZZLE_MECHANICS_PARAMETERS = parseParams([...MECHANISM_GRAPH_PARAMETERS, ...TURN_TICK_PUZZLE_PARAMETERS]);
 
 const BRAND_NEW_RULES_BASELINE_PARAMETERS = parseParams([
   {
@@ -834,7 +269,7 @@ export const CAPABILITY_PACK_CATALOG: Readonly<Record<CapabilityPackId, Capabili
     displayName: "动作驾驶能力包 (Action & Driving)",
     summary: "固定步长漂移/抓地驾驶物理、3C 低视角追尾镜头与事件驱动火花/氮气视听反馈。",
     defaultArtRecipeFamily: "kinetic-arcade-coastal",
-    moduleIds: Object.freeze(["driving-physics", "follow-camera-3c", "drift-feedback"]),
+    moduleIds: Object.freeze(["cap.action-driving.physics", "cap.action-driving.follow-camera", "cap.action-driving.drift-feedback"]),
     inputActions: Object.freeze(["throttle", "brake", "steer", "drift", "nitro", "restart"]),
     declaredParameters: ACTION_DRIVING_PARAMETERS,
   }),
@@ -843,8 +278,8 @@ export const CAPABILITY_PACK_CATALOG: Readonly<Record<CapabilityPackId, Capabili
     displayName: "静物手作工坊能力包 (Tactile Object Studio)",
     summary: "阻尼展台环绕镜头、陶土/木材/拉丝黄铜材质工艺切换与表面推塑/上釉/撤销交互。",
     defaultArtRecipeFamily: "sunlit-craft-ceramic",
-    moduleIds: Object.freeze(["orbit-showcase-camera", "tactile-material-craft", "surface-sculpt-paint"]),
-    inputActions: Object.freeze(["orbit_drag", "sculpt_stroke", "select_glaze", "fire_kiln", "undo_stroke", "restart"]),
+    moduleIds: Object.freeze(["cap.tactile-studio.orbit-camera", "cap.tactile-studio.material-craft", "cap.tactile-studio.sculpt-paint"]),
+    inputActions: Object.freeze(["orbit_drag", "orbit_x", "orbit_y", "zoom_delta", "turntable_toggle", "sculpt_push", "sculpt_smooth", "paint_glaze", "undo_stroke", "restart"]),
     declaredParameters: TACTILE_OBJECT_STUDIO_PARAMETERS,
   }),
   "rule-puzzle-mechanics": Object.freeze({
@@ -852,8 +287,8 @@ export const CAPABILITY_PACK_CATALOG: Readonly<Record<CapabilityPackId, Capabili
     displayName: "机关与规则解谜能力包 (Rule & Puzzle Mechanics)",
     summary: "齿轮/杠杆/棘轮耦合状态图、卡死检测、步数与撤回恢复闭环以及 2D/3D 统一投影。",
     defaultArtRecipeFamily: "tactile-clockwork-diorama",
-    moduleIds: Object.freeze(["mechanism-graph", "turn-tick-puzzle"]),
-    inputActions: Object.freeze(["interact_node", "rotate_cw", "rotate_ccw", "undo_move", "hint_pulse", "restart"]),
+    moduleIds: Object.freeze(["cap.rule-puzzle.mechanism-graph", "cap.rule-puzzle.turn-controller"]),
+    inputActions: Object.freeze(["select_next", "select_prev", "actuate_primary", "actuate:<nodeId>", "undo_move", "restart"]),
     declaredParameters: RULE_PUZZLE_MECHANICS_PARAMETERS,
   }),
 });
@@ -922,7 +357,8 @@ const MULTI_STAGE_SCOPE_PATTERNS: ReadonlyArray<{
 
 function splitClauses(prompt: string): string[] {
   return prompt
-    .split(/[，。；！？,;!?\n]+/u)
+    .replace(/明确不要|不要|禁止|\bwithout\b/giu, (match) => `，${match}`)
+    .split(/[，。；！？,;!?\n]+|(?:但是|但要|但|而且|\bbut\b)/iu)
     .map((c) => c.trim())
     .filter((c) => c.length > 0);
 }
@@ -966,101 +402,30 @@ function extractExplicitRequirements(
   const requirements: ExplicitRequirement[] = [];
   const deferredPhases: StagedDeliveryPhase[] = [];
   let seq = 1;
-  const nextId = (prefix: string) => `${prefix}-${seq++}`;
-
-  if (explicitEngine) {
-    requirements.push({
-      id: nextId("engine"),
-      category: "engine",
-      text: `明确指定引擎：${explicitEngine}`,
-      mustPreserve: true,
-      deliveredInFirstPlayable: true,
-    });
-  }
-
-  // Extract exclusions verbatim so nothing ever overrides negative constraints (e.g. "不要海边", "不要车队")
+  if (explicitEngine) requirements.push({ id: "engine-" + seq++, category: "engine", text: explicitEngine, mustPreserve: true, deliveredInFirstPlayable: true });
   for (const clause of clauses) {
-    if (NEGATION_RE.test(clause)) {
+    const scope = !NEGATION_RE.test(clause) ? MULTI_STAGE_SCOPE_PATTERNS.filter((rule) => rule.regex.test(clause)) : [];
+    const ids: string[] = [];
+    // Split schema-sized chunks without truncating any part of a requirement.
+    for (let offset = 0; offset < clause.length; offset += 220) {
+      const id = "req-" + seq++;
+      ids.push(id);
       requirements.push({
-        id: nextId("excl"),
-        category: "exclusion",
-        text: clause.slice(0, 220),
-        mustPreserve: true,
-        deliveredInFirstPlayable: true,
+        id, category: NEGATION_RE.test(clause) ? "exclusion" : scope[0]?.category ?? "action",
+        text: clause.slice(offset, offset + 220), mustPreserve: true,
+        deliveredInFirstPlayable: scope.length === 0,
+        ...(scope.length ? { deferredPhaseNote: "保留全部原始范围；在完整核心切片后按阶段兑现。" } : {}),
       });
     }
-  }
-
-  // Extract explicit control requirements (keyboard / mobile touch / drag / chord)
-  if (/键盘|触屏|手机|竖屏|鼠标|拖拽|\b(?:keyboard|touch|mobile|mouse|drag|gamepad)\b/iu.test(prompt)) {
-    const controlClauses = clauses.filter(
-      (c) => !NEGATION_RE.test(c) && /键盘|触屏|手机|竖屏|鼠标|拖拽|\b(?:keyboard|touch|mobile|mouse|drag|gamepad)\b/iu.test(c),
-    );
-    if (controlClauses.length > 0) {
-      requirements.push({
-        id: nextId("ctrl"),
-        category: "control",
-        text: controlClauses[0]!.slice(0, 220),
-        mustPreserve: true,
-        deliveredInFirstPlayable: true,
+    for (const rule of scope) {
+      const existing = deferredPhases.find((p) => p.title === rule.phaseTitle);
+      if (existing) {
+        existing.preservedRequirementIds.push(...ids);
+        existing.deliverables.push(...ids.map((id) => "兑现原始需求 " + id));
+      } else deferredPhases.push({
+      phase: 2 + deferredPhases.length, title: rule.phaseTitle, preservedRequirementIds: ids,
+      deliverables: ids.map((id) => "兑现原始需求 " + id), reason: rule.reason,
       });
-    }
-  }
-
-  // Extract explicit art style cues
-  const artClauses = clauses.filter(
-    (c) =>
-      !NEGATION_RE.test(c) &&
-      /赛璐璐|水墨|剪纸|像素|版画|彩铅|写实|暮光|雨夜|陶艺|黄铜|微缩|霓虹|纸雕|\b(?:cel|ink|paper|pixel|noir|ceramic|brass|diorama|watercolor|neon)\b/iu.test(
-        c,
-      ),
-  );
-  if (artClauses.length > 0) {
-    requirements.push({
-      id: nextId("art"),
-      category: "art_style",
-      text: artClauses[0]!.slice(0, 220),
-      mustPreserve: true,
-      deliveredInFirstPlayable: true,
-    });
-  }
-
-  // Extract primary genre / action clauses (non-negated)
-  const coreClauses = clauses.filter((c) => !NEGATION_RE.test(c) && !BACKGROUND_REFERENCE_RE.test(c));
-  if (coreClauses.length > 0) {
-    requirements.push({
-      id: nextId("action"),
-      category: "action",
-      text: coreClauses.slice(0, 2).join("；").slice(0, 220),
-      mustPreserve: true,
-      deliveredInFirstPlayable: true,
-    });
-  }
-
-  // Detect explicit content counts / large scope that exceed fast first-playable budget -> honest staged delivery!
-  let phaseNum = 2;
-  for (const rule of MULTI_STAGE_SCOPE_PATTERNS) {
-    for (const clause of clauses) {
-      if (NEGATION_RE.test(clause)) continue;
-      if (!rule.regex.test(clause)) continue;
-      const reqId = nextId("scope");
-      requirements.push({
-        id: reqId,
-        category: rule.category,
-        text: clause.slice(0, 220),
-        mustPreserve: true,
-        deliveredInFirstPlayable: false,
-        deferredPhaseNote: `已保留原始需求并排入阶段 ${phaseNum}（${rule.phaseTitle}），首版先交付完整核心切片。`,
-      });
-      deferredPhases.push({
-        phase: phaseNum,
-        title: rule.phaseTitle,
-        preservedRequirementIds: [reqId],
-        deliverables: [`完整兑现用户原始要求：${clause.slice(0, 180)}`],
-        reason: rule.reason,
-      });
-      phaseNum += 1;
-      break;
     }
   }
 
@@ -1112,6 +477,25 @@ function routeCreationLane(
   const hasDrivingCore = DRIVING_CORE_CUE.test(positiveText);
   const hasTactileCore = TACTILE_CORE_CUE.test(positiveText);
   const hasPuzzleCore = PUZZLE_CORE_CUE.test(positiveText);
+
+  const hasPackCore = hasDrivingCore || hasTactileCore || hasPuzzleCore;
+  // Composition is a positive allowlist. Unrecognized rules require a module,
+  // even when a familiar pack keyword appears elsewhere in the same sentence.
+  const compositionVocabulary = /(?:3d|2d|q版|一键|一个|一款|小游戏|游戏|做|制作|原创|卡通|微缩|黄铜|海滨|海边|海岸|海岛|雨夜|雨后|暮光|高架|公路|赛璐璐|画风|阳光|工作室|手作|青瓷|茶杯|陶轮|陶艺|黏土|粘土|陶器|瓷器|转盘|展示台|工作台|固定|前|拖动|拖拽|坯体|改变|花瓶|轮廓|选择|釉色|入窑|烧制|观察|出窑|成品|再做|下一件|旋转|上釉|塑形|上|推塑|杯壁|弧度|切换|哑光|釉面|质感|细看|卡丁车|竞速|赛车|漂移|积攒|攒|氮气|松漂|后|触发|小喷|加速|键盘|和|手机|触屏|都能|跑完|完成|一圈|立即|重开|重来|赛道|计时赛|计时|单圈|支持|湿滑|反光|路面|与|琥珀|路灯|引导|弯道|冲过|终点|座钟|机关盒|修复|修钟|第一人称|点击|耦合|齿轮|棘轮|杠杆|限定|步数|内|对齐|所有|齿位|解锁|钟声|啮合|检验|连动|撤销|恢复|上釉|拉坯|在|并|的|有|用|为|能|让|把|从|到|将|三维|3|d|a|make|game|kart|racing|pottery|ceramic|clay|clockwork|drift|and|with|the|one|lap|restart)/giu;
+  const uncovered = positiveText.replace(compositionVocabulary, "").replace(/[\s\p{P}\p{N}]/gu, "");
+  const extraRule = uncovered.length > 0;
+  if (dimension === "3d" && hasPackCore && (isBrandNewNovel || extraRule)) {
+    return {
+      creationLane: "hybrid_new_rules",
+      matchedCapabilityPacks: [hasDrivingCore ? "action-driving" : hasTactileCore ? "tactile-object-studio" : "rule-puzzle-mechanics"],
+      customModuleIds: [deriveCustomModuleSlug(fullPrompt)], capabilityMode: "controlled",
+      laneReason: "用户包含能力包之外的独立规则，必须新增模块并逐项实现，不能按纯能力组合宣称完成。",
+      coreAction: "逐项实现原始需求中的核心操作和新增规则",
+      primaryOutcome: "按用户原句指定条件完成明确结算",
+      errorRecoveryPath: "错误规则路径可验证并可恢复", restartPath: "一键重开并清零状态",
+      estimatedFirstPlayableSec: 115, confidence: 0.65,
+    };
+  }
 
   // Hybrid checks first so specialized rules atop capability packs are NEVER misclassified as pure composition!
   if (dimension === "3d" && hasDrivingHybrid) {
@@ -1379,6 +763,7 @@ function buildCompactFirstPlayablePromptBlock(params: {
   return [
     `[Fast First-Playable Director Plan]`,
     `Title: ${intentRecord.normalizedTitle}`,
+    `Original Creator Prompt (verbatim; authoritative):\n${intentRecord.rawPrompt}`,
     `Creation Lane: ${creationLane}`,
     `Matched Capability Packs: ${matchedPacks.length > 0 ? matchedPacks.join(", ") : "none (brand-new controlled module)"}`,
     ...(customModuleIds.length > 0 ? [`Custom Behavior Modules: ${customModuleIds.join(", ")}`] : []),
@@ -1406,8 +791,8 @@ function buildCompactFirstPlayablePromptBlock(params: {
  */
 export function planFastFirstPlayable(input: FastFirstPlayableDirectorInput): FastFirstPlayablePlan {
   const started = performance.now();
-  const rawPrompt = input.prompt.trim();
-  if (!rawPrompt) {
+  const rawPrompt = input.prompt;
+  if (!rawPrompt.trim()) {
     throw new Error("FastFirstPlayableDirector requires a non-empty prompt.");
   }
 
@@ -1619,26 +1004,18 @@ export function applyLightRemoteEnrichment(
   rawPatch: unknown,
 ): FastFirstPlayablePlan {
   const patch = LightRemoteEnrichmentPatchSchema.parse(rawPatch);
-  const nextRecipe =
-    patch.artRecipeFamily && patch.artRecipeFamily !== basePlan.artRecipeFamily
-      ? resolveCuratedArtRecipe({
-          prompt: basePlan.intentRecord.rawPrompt,
-          positiveText: positiveGameplayText(basePlan.intentRecord.rawPrompt),
-          preferredFamily: patch.artRecipeFamily,
-          matchedPacks: basePlan.matchedCapabilityPacks,
-        })
-      : basePlan.artRecipe;
+  const nextRecipe = basePlan.artRecipe;
 
   const nextIntent = IntentRecordSchema.parse({
     ...basePlan.intentRecord,
     normalizedTitle: patch.title ?? basePlan.intentRecord.normalizedTitle,
     firstPlayableScope: {
       ...basePlan.intentRecord.firstPlayableScope,
-      coreAction: patch.coreAction ?? basePlan.intentRecord.firstPlayableScope.coreAction,
-      primaryOutcome: patch.primaryOutcome ?? basePlan.intentRecord.firstPlayableScope.primaryOutcome,
-      errorRecoveryPath: patch.errorRecoveryPath ?? basePlan.intentRecord.firstPlayableScope.errorRecoveryPath,
+      coreAction: basePlan.intentRecord.firstPlayableScope.coreAction,
+      primaryOutcome: basePlan.intentRecord.firstPlayableScope.primaryOutcome,
+      errorRecoveryPath: basePlan.intentRecord.firstPlayableScope.errorRecoveryPath,
     },
-    followUpSuggestions: patch.followUpSuggestions ?? basePlan.intentRecord.followUpSuggestions,
+    followUpSuggestions: [...(patch.followUpSuggestions ?? []), ...(patch.signatureTwist ? [patch.signatureTwist] : []), ...(patch.coreAction ? [patch.coreAction] : []), ...(patch.primaryOutcome ? [patch.primaryOutcome] : []), ...(patch.errorRecoveryPath ? [patch.errorRecoveryPath] : []), ...basePlan.intentRecord.followUpSuggestions].slice(0, 12),
   });
 
   const nextDirectorSpec = DirectorSpecSchema.parse({
@@ -1647,7 +1024,6 @@ export function applyLightRemoteEnrichment(
       ...basePlan.compactDirectorSpec.genreAnchor,
       nativeFun: nextIntent.firstPlayableScope.coreAction,
       outcome: nextIntent.firstPlayableScope.primaryOutcome,
-      ...(patch.signatureTwist ? { signatureTwist: patch.signatureTwist } : {}),
     },
   });
 

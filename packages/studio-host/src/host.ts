@@ -949,6 +949,7 @@ export class StudioHost {
           delete ctx.draftPreview;
         }
         try {
+          await ctx.directorMediaBridge?.close();
           ctx.ledger.close();
         } finally {
           this.activeProject = null;

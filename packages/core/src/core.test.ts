@@ -425,6 +425,17 @@ it.runIf(process.platform === "win32")("queries fixed drives with the built nati
 });
 
 describe("@pressmake/core — hardened sandbox security & serialized edits", () => {
+  it("refuses stale hash-guarded file deletion and preserves newer bytes", async () => {
+    const root = await makeTempDir();
+    const ops = createRestrictedWorkspaceOps(root);
+    try {
+      await ops.writeText("asset.txt", "new user content");
+      await expect(ops.deleteFile("asset.txt", sha256Hex("old content"))).rejects.toThrow("changed before deletion");
+      expect(await ops.readText("asset.txt")).toBe("new user content");
+      await ops.deleteFile("asset.txt", sha256Hex("new user content"));
+      await expect(ops.readText("asset.txt")).rejects.toThrow();
+    } finally { await rm(root, { recursive: true, force: true }); }
+  });
   it("preserves an out-of-process JSON edit during a locked manifest update", async () => {
     const root = await makeTempDir();
     const ops = createRestrictedWorkspaceOps(root);

@@ -161,8 +161,9 @@ describe("Phase 2 review regressions", () => {
     session.load({ schemaVersion: 1, projectId: "migration" }, [mod]);
     session.step();
     const before = session.snapshot();
+    let validPending = before.pendingModuleContracts;
     for (const throws of [false, true]) {
-      const outcome = session.hotSwapModule({ ...mod, contract: { ...mod.contract, version: "2" }, migrate(snap) {
+      const outcome = session.hotSwapModule({ ...mod, contract: { ...mod.contract, version: throws ? "broken" : "2" }, migrate(snap) {
         (snap.data as { nested: { value: number } }).nested.value = -1000;
         if (throws) { session.step(); throw new Error("unreachable"); }
         return { kind: "restart_required", reason: "cannot migrate" };
@@ -173,6 +174,8 @@ describe("Phase 2 review regressions", () => {
       expect(after.rngState).toBe(before.rngState);
       expect(after.documentRevision).toBe(before.documentRevision);
       expect(after.activeRuntimeRevision).toBe(before.activeRuntimeRevision);
+      if (throws) expect(after.pendingModuleContracts).toEqual(validPending);
+      else validPending = after.pendingModuleContracts;
     }
     const twin = new RuntimeSession();
     twin.load({ schemaVersion: 1, projectId: "migration" }, [mod]);

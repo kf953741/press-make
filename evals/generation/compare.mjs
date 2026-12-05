@@ -74,6 +74,7 @@ function provenanceOf(report) {
     // across the sides: effort is intentionally one of its fields.
     const keys = ["sourceHead", "sourceDirty", "model", "effort", "externalMedia", "maxRepairRounds",
       "timeoutMinutes", "directionHash", "caseHash", "promptHash"];
+    if (owned(report, "creationFlow")) keys.push("creationFlow");
     if (!hex(declared.inputHash, 64) || !keys.every(k => owned(report, k)) ||
         hash(canon(Object.fromEntries(keys.map(k => [k, report[k]])))) !== declared.inputHash)
       inconsistent.push("inputHash");
@@ -189,6 +190,11 @@ export function compareGenerationReports(before, after) {
     add("report_provenance_inconsistent", "A reported input, case or prompt fingerprint does not validate against its report.");
   if (hex(before.promptHash, 64) && hex(after.promptHash, 64) && before.promptHash !== after.promptHash)
     add("effective_prompt_not_equal", "Recorded effective prompt fingerprints differ.");
+  if ((before.creationFlow ?? "legacy") !== (after.creationFlow ?? "legacy"))
+    add("creation_flow_not_equal", "Creation flows must match on both sides.");
+  if ((owned(before, "submittedPromptHash") || owned(after, "submittedPromptHash")) &&
+      (!hex(before.submittedPromptHash, 64) || before.submittedPromptHash !== after.submittedPromptHash))
+    add("submitted_prompt_not_equal", "Actual submitted prompt fingerprints must match.");
   if (![before.directionHash, after.directionHash].every(x => x === null || hex(x, 64)) || before.directionHash !== after.directionHash)
     add("direction_not_equal", "Optional extra direction must be explicitly absent on both or use the same digest.");
   if (!a.model || a.model !== b.model ||
@@ -200,6 +206,10 @@ export function compareGenerationReports(before, after) {
     add("media_not_equal", "External media setting must be known and equal.");
   if ((a.lane || b.lane) && a.lane !== b.lane)
     add("lane_not_equal", "Refusing cross-lane comparison: capability_composition, hybrid_new_rules, and brand_new_rules must never be mixed.");
+  if ([before, after].some((r) => (r.lane !== undefined && (!PHASE2_LANES.includes(r.lane) || (r.case?.lane && r.lane !== r.case.lane))) ||
+      (r.split !== undefined && r.case?.split && r.split !== r.case.split))) {
+    add("phase2_identity_inconsistent", "Phase 2 lane and split must match the embedded frozen case.");
+  }
   if ((owned(before, "externalMediaMode") || owned(after, "externalMediaMode")) &&
       (a.externalMediaMode !== b.externalMediaMode ||
         (typeof before.externalMedia === "boolean" && before.externalMediaMode !== (before.externalMedia ? "on" : "off")) ||

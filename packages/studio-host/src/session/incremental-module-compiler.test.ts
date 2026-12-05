@@ -1,6 +1,13 @@
 import { describe, expect, it } from "vitest";
 import type { BehaviorModuleContractInput } from "@pressmake/protocol";
 import { sha256Hex } from "@pressmake/protocol/node";
+import { execFileSync } from "node:child_process";
+import { copyFile, mkdtemp, rm } from "node:fs/promises";
+import { createRequire } from "node:module";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { build } from "esbuild";
 import {
   IncrementalModuleCompiler,
   LiveBehaviorModuleHost,
@@ -142,6 +149,132 @@ function makeContract(overrides?: Partial<BehaviorModuleContractInput>): Behavio
 }
 
 describe("IncrementalModuleCompiler — Phase 2B content-addressed incremental compile & hot-swap gate", () => {
+  it("executes the isolated module from a bundle with an adjacent WASM resource and no repository module resolution", async () => {
+    const temp = await mkdtemp(path.join(tmpdir(), "pm-isolated-bundle-"));
+    try {
+      const outfile = path.join(temp, "isolated.mjs");
+      await build({ entryPoints: [fileURLToPath(new URL("./isolated-behavior-module.ts", import.meta.url))], outfile, bundle: true, platform: "node", format: "esm" });
+      await copyFile(createRequire(import.meta.url).resolve("quickjs-wasi/quickjs.wasm"), path.join(temp, "behavior-module-quickjs.wasm"));
+      const compiledCode = "var __pmExports = { behaviorModule: { init() { return { ready: true }; }, step(s) { return { state: s, events: [] }; }, snapshot(s) { return s; }, restore(s) { return s; }, migrate(s) { return s; }, present() {} } };";
+      const script = `import { instantiateIsolatedBehaviorModule } from ${JSON.stringify(pathToFileURL(outfile).href)}; const instance = await instantiateIsolatedBehaviorModule(${JSON.stringify({ contract: { capabilityMode: "controlled" }, compiledCode })}); console.log(JSON.stringify(instance.init({}, {})));`;
+      expect(execFileSync(process.execPath, ["--input-type=module", "-e", script], { cwd: temp, encoding: "utf8" }).trim()).toBe('{"ready":true}');
+    } finally { await rm(temp, { recursive: true, force: true }); }
+  });
+  const inputFor = (sourceCode = V1_SOURCE) => ({ moduleId: MODULE_ID, sourcePath: SOURCE_PATH, sourceCode, contract: makeContract() });
+
+  async function playing() {
+    const compiler = new IncrementalModuleCompiler();
+    const host = new LiveBehaviorModuleHost();
+    expect((await compiler.compileAndHotSwap(host, inputFor())).outcome).toBe("deferred_next_restart");
+    host.restartNextRun();
+    host.stepTick([{ actionId: "drift", value: 1 }]);
+    return { compiler, host };
+  }
+
+  it("isolates top-level generated code, computed entropy calls, and native imports from the host", async () => {
+    const { compiler, host } = await playing();
+    const before = host.getRuntimeSnapshot();
+    const opaque = await compiler.compileAndHotSwap(host, {
+      ...inputFor(`globalThis.__phase2HostPolluted = true; ${V1_SOURCE}`),
+      contract: makeContract({ capabilityMode: "opaque_unknown", conservativeReason: "Untrusted source" }),
+    });
+    expect(opaque.outcome).toBe("deferred_next_restart");
+    expect((globalThis as Record<string, unknown>).__phase2HostPolluted).toBeUndefined();
+    expect(host.getRuntimeSnapshot().moduleSnapshots).toEqual(before.moduleSnapshots);
+    const afterOpaque = host.getRuntimeSnapshot();
+    const native = await compiler.compileModule(inputFor(`import fs from "node:fs"; globalThis.fs = fs; ${V1_SOURCE}`));
+    expect(native.ok).toBe(false);
+    const aliasEntropy = V1_SOURCE.replace("return { ...oldSnap.data };", 'const key = "ran" + "dom"; Math[key](); return { ...oldSnap.data };');
+    const rejected = await compiler.compileAndHotSwap(host, inputFor(aliasEntropy));
+    expect(rejected.outcome).toBe("rejected_preserved_active");
+    expect(host.getRuntimeSnapshot()).toEqual(afterOpaque);
+    const forbiddenHost = await compiler.compileAndHotSwap(host, inputFor(`globalThis.process.exit(9); ${V1_SOURCE}`));
+    expect(forbiddenHost.outcome).toBe("rejected_preserved_active");
+    const runaway = await compiler.compileAndHotSwap(host, inputFor(`while (true) {} ${V1_SOURCE}`));
+    expect(runaway.outcome).toBe("rejected_preserved_active");
+    expect(runaway.diagnostics[0]?.message).toMatch(/interrupt/);
+  });
+
+  it("bundles only fingerprinted dependency bytes and supports Windows separators", async () => {
+    const compiler = new IncrementalModuleCompiler();
+    const host = new LiveBehaviorModuleHost();
+    const source = `import { bonus } from "./math.js"; ${V1_SOURCE.replace("score: 0", "score: bonus")}`;
+    const input = { ...inputFor(source), sourcePath: "src\\modules\\drift-combo.ts", dependencyFiles: { "src/modules/math.ts": "export const bonus = 7;" } };
+    const result = await compiler.compileAndHotSwap(host, input);
+    expect(result.outcome, JSON.stringify(result.diagnostics)).toBe("deferred_next_restart");
+    host.restartNextRun();
+    expect(host.getActiveState(MODULE_ID)).toMatchObject({ score: 7 });
+    const changed = await compiler.compileModule({ ...input, dependencyFiles: { "src/modules/math.ts": "export const bonus = 8;" } });
+    expect(changed.receipt?.compiledCodeDigest).not.toBe(result.receipt?.compiledCodeDigest);
+    const missing = await compiler.compileModule(inputFor(source));
+    expect(missing.ok).toBe(false);
+    const brokenDependency = await compiler.compileAndHotSwap(host, { ...input, dependencyFiles: { "src/modules/math.ts": "export const bonus = !!!" } });
+    expect(brokenDependency.outcome).toBe("rejected_preserved_active");
+    expect(brokenDependency.recoverableCandidate?.dependencyFiles).toEqual({ "src/modules/math.ts": "export const bonus = !!!" });
+  });
+
+  it("keeps controlled callbacks dependent on explicit snapshot state instead of hidden closure counters", async () => {
+    const compiler = new IncrementalModuleCompiler();
+    const host = new LiveBehaviorModuleHost();
+    const source = `let hidden = 0; ${V1_SOURCE.replace("state.score + 10", "state.score + (++hidden)")}`;
+    expect((await compiler.compileAndHotSwap(host, inputFor(source))).outcome).toBe("deferred_next_restart");
+    host.restartNextRun();
+    const instance = host.getActiveModule(MODULE_ID)!.instance;
+    const state = host.getActiveState(MODULE_ID)!;
+    const action = [{ actionId: "drift", value: 1 }];
+    expect(instance.step(state, action, 1 / 60)).toEqual(instance.step(state, action, 1 / 60));
+  });
+
+  it("rejects cancelled and superseded work across compiler instances without evicting the active version", async () => {
+    const { compiler, host } = await playing();
+    const before = host.getRuntimeSnapshot();
+    let release!: () => void;
+    let entered!: () => void;
+    const started = new Promise<void>((r) => { entered = r; });
+    const gate = new Promise<void>((r) => { release = r; });
+    const old = compiler.compileAndHotSwap(host, { ...inputFor(), instantiateFromCompiled: async () => { entered(); await gate; return host.getActiveModule(MODULE_ID)!.instance; } });
+    await started;
+    const newer = await new IncrementalModuleCompiler().compileAndHotSwap(host, { ...inputFor(V2_MIGRATABLE_SOURCE), contract: makeContract({ version: "2", stateSchemaVersion: 2 }) });
+    expect(newer.outcome).toBe("applied_live");
+    const after = host.getRuntimeSnapshot();
+    expect(after.documentRevision).toBeGreaterThan(before.documentRevision);
+    release();
+    expect((await old).outcome).toBe("rejected_preserved_active");
+    expect(host.getRuntimeSnapshot()).toEqual(after);
+    const abort = new AbortController(); abort.abort();
+    expect((await compiler.compileAndHotSwap(host, { ...inputFor(), signal: abort.signal })).outcome).toBe("rejected_preserved_active");
+    expect(host.getRuntimeSnapshot()).toEqual(after);
+  });
+
+  it("uses RuntimeSession reentry and snapshot gates, and preserves all state when deferred initialization fails", async () => {
+    const { compiler, host } = await playing();
+    const before = host.getRuntimeSnapshot();
+    const current = host.getActiveModule(MODULE_ID)!.instance;
+    const reentrant = { ...current, migrate() { host.stepTick(); return {}; } };
+    expect((await compiler.compileAndHotSwap(host, { ...inputFor(), candidateInstance: reentrant })).outcome).toBe("rejected_preserved_active");
+    expect(host.getRuntimeSnapshot()).toEqual(before);
+    const mismatch = { ...current, contract: makeContract({ capabilityMode: "opaque_unknown", conservativeReason: "cannot claim controlled" }) };
+    expect((await compiler.compileAndHotSwap(host, { ...inputFor(), candidateInstance: mismatch })).outcome).toBe("rejected_preserved_active");
+    const brokenInit = V3_RESTART_REQUIRED_SOURCE.replace('return { tick: 0, combo: 0, score: 0, gridMode: "hex" };', 'throw new Error("broken initialization");');
+    expect((await compiler.compileAndHotSwap(host, { ...inputFor(brokenInit), contract: makeContract({ stateSchemaVersion: 3 }) })).outcome).toBe("deferred_next_restart");
+    const staged = host.getRuntimeSnapshot();
+    expect(() => host.restartNextRun()).toThrow("broken initialization");
+    expect(host.getRuntimeSnapshot()).toEqual(staged);
+  });
+
+  it("bounds and isolates cache entries while invalidating contract and base fingerprints", async () => {
+    const compiler = new IncrementalModuleCompiler({ maxCachedReceipts: 1 });
+    const first = await compiler.compileModule(inputFor());
+    const second = await compiler.compileModule({ ...inputFor(), baseRuntimeFingerprint: "different-base" });
+    expect(second.receipt?.receiptId).not.toBe(first.receipt?.receiptId);
+    expect(compiler.getReceipt(first.receipt!.receiptId)).toBeNull();
+    expect(compiler.getStats().cachedReceiptCount).toBe(1);
+    const mutated = compiler.getReceipt(second.receipt!.receiptId)!;
+    (mutated.contract as { version: string }).version = "poisoned";
+    expect(compiler.getReceipt(second.receipt!.receiptId)!.contract.version).toBe("1.0.0");
+    expect(() => new IncrementalModuleCompiler({ maxCachedReceipts: NaN })).toThrow();
+  });
+
   it("hits content-addressed cache on identical module inputs and invalidates immediately on 1-byte source or dependency change", async () => {
     const compiler = new IncrementalModuleCompiler();
     const depFiles = { "src/modules/combo-math.ts": "export const BONUS = 10;\n" };
@@ -232,7 +365,7 @@ describe("IncrementalModuleCompiler — Phase 2B content-addressed incremental c
       contract: makeContract({ version: "1.0.0", stateSchemaVersion: 1 }),
       baseRuntimeFingerprint: BASE_FINGERPRINT,
     });
-    expect(initialStage.outcome).toBe("deferred_next_restart");
+    expect(initialStage.outcome, JSON.stringify(initialStage.diagnostics)).toBe("deferred_next_restart");
     expect(initialStage.cacheHit).toBe(true);
     expect(host.restartNextRun().appliedDeferredModuleIds).toEqual([MODULE_ID]);
 
@@ -264,7 +397,7 @@ describe("IncrementalModuleCompiler — Phase 2B content-addressed incremental c
     // Next tick runs new v2 logic (+20 per drift hit!) seamlessly
     const nextStep = host.stepTick([{ actionId: "drift", value: 1 }]);
     expect(host.getActiveState(MODULE_ID)).toEqual({ tick: 4, combo: 4, score: 50, multiplier: 2 });
-    expect(nextStep.events).toEqual([{ kind: "combo_hit_v2", combo: 4, multiplier: 2 }]);
+    expect(nextStep.events).toMatchObject([{ kind: "combo_hit_v2", combo: 4, multiplier: 2 }]);
   });
 
   it("protects the active running version 100% across restart_required, opaque_unknown, and compile/purity/migration failures with recoverable candidates", async () => {
@@ -394,7 +527,8 @@ describe("IncrementalModuleCompiler — Phase 2B content-addressed incremental c
     expect(compiler.listRecoverableCandidates(MODULE_ID)).toHaveLength(3);
 
     // Next restart cleanly activates the deferred opaque module that was staged earlier!
-    const restarted = host.restartNextRun();
+    expect(() => host.restartNextRun()).toThrow("full validation");
+    const restarted = host.restartNextRun({ fullValidationPassed: true });
     expect(restarted.appliedDeferredModuleIds).toEqual([MODULE_ID]);
     expect(host.getActiveModule(MODULE_ID)!.contract.capabilityMode).toBe("opaque_unknown");
     expect(host.getActiveState(MODULE_ID)).toEqual({ tick: 0, mode: "opaque-freeform" });

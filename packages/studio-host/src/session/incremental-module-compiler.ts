@@ -2,6 +2,8 @@ import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
 import * as esbuild from "esbuild";
+import { RuntimeSession, type RuntimeBehaviorModule, type RuntimeGameDocument, type RuntimeHotSwapResult, type RuntimeInputActionFrameEvent } from "@pressmake/three-runtime/runtime-session";
+import { instantiateIsolatedBehaviorModule } from "./isolated-behavior-module.js";
 import {
   BehaviorModuleContractSchema,
   canonicalJson,
@@ -22,6 +24,7 @@ export type IncrementalCompileFailureStage =
   | "esbuild_compile"
   | "static_purity_check"
   | "runtime_export_validation"
+  | "cancelled_or_superseded"
   | "migration_error";
 
 export interface IncrementalCompileDiagnostic {
@@ -59,6 +62,8 @@ export interface RecoverableModuleCandidate {
   readonly sourceCode: string;
   readonly sourceDigest: string;
   readonly contract: BehaviorModuleContractInput;
+  readonly dependencyFiles: Readonly<Record<string, string>>;
+  readonly baseRuntimeFingerprint: string;
   readonly failureStage: IncrementalCompileFailureStage;
   readonly diagnostics: readonly IncrementalCompileDiagnostic[];
   readonly preservedActiveModuleDigest: string | null;
@@ -89,24 +94,14 @@ export interface ActiveBehaviorModuleRecord {
 
 export interface LiveModuleSessionHost {
   getCurrentTick(): number;
+  hotSwapCompiledModule(record: ActiveBehaviorModuleRecord, receipt: IncrementalModuleCompilationReceipt): RuntimeHotSwapResult;
   getActiveModule(moduleId: string): ActiveBehaviorModuleRecord | undefined;
   listActiveContracts(): readonly BehaviorModuleContract[];
   snapshotActiveModule(moduleId: string): VersionedModuleState | undefined;
-  commitLiveModuleSwap(
-    moduleId: string,
-    nextRecord: ActiveBehaviorModuleRecord,
-    migratedState: unknown,
-    receipt: IncrementalModuleCompilationReceipt,
-  ): void;
-  stageModuleForNextRestart(
-    moduleId: string,
-    nextRecord: ActiveBehaviorModuleRecord,
-    receipt: IncrementalModuleCompilationReceipt,
-    reason: string,
-  ): void;
 }
 
 export interface IncrementalModuleCompileInput {
+  readonly signal?: AbortSignal;
   readonly moduleId: string;
   readonly sourcePath: string;
   readonly sourceCode: string;
@@ -117,7 +112,7 @@ export interface IncrementalModuleCompileInput {
   readonly baseRuntimeFingerprint?: string;
   /** Optional Stage 1 full-workspace `CompilationReceipt` used to anchor the unchanged base fingerprint. */
   readonly baseCompilationReceipt?: CompilationReceipt;
-  /** Optional direct runtime instance or factory override (otherwise dynamically imports compiled ESM). */
+  /** Trusted host adapters only; generated source always runs inside the isolated WASM VM. */
   readonly candidateInstance?: IncrementalBehaviorModuleInstance;
   readonly instantiateFromCompiled?: (
     compiledCode: string,
@@ -183,6 +178,7 @@ const REQUIRED_MODULE_METHODS = [
   "migrate",
   "present",
 ] as const;
+const hostGenerations = new WeakMap<LiveModuleSessionHost, Map<string, number>>();
 
 const FORBIDDEN_CONTROLLED_APIS: ReadonlyArray<{ readonly pattern: RegExp; readonly label: string }> = [
   { pattern: /\bwindow\s*\./, label: "DOM global `window` access" },
@@ -205,7 +201,10 @@ function resolveEsbuildLoader(sourcePath: string): esbuild.Loader {
 
 function deepCloneJsonSafe<T>(value: T): T {
   if (value === undefined) return value;
-  return JSON.parse(JSON.stringify(value)) as T;
+  return JSON.parse(JSON.stringify(value, (_key, v: unknown) => {
+    if ((typeof v === "number" && !Number.isFinite(v)) || typeof v === "function" || typeof v === "symbol" || typeof v === "bigint") throw new Error("Module state must be finite JSON data");
+    return v;
+  })) as T;
 }
 
 function computeBaseRuntimeFingerprint(input: IncrementalModuleCompileInput): string {
@@ -309,26 +308,10 @@ function validateBehaviorModuleInstance(
   return { ok: true, instance: candidate as IncrementalBehaviorModuleInstance };
 }
 
-async function importCompiledModuleFromEsm(
-  compiledCode: string,
-  receipt: IncrementalModuleCompilationReceipt,
-): Promise<unknown> {
-  const payload = `${compiledCode}\n//# sourceURL=${receipt.sourcePath}?digest=${receipt.compiledCodeDigest.slice(0, 12)}\n`;
-  const url = `data:text/javascript;base64,${Buffer.from(payload, "utf8").toString("base64")}`;
-  const mod = (await import(url)) as Record<string, unknown>;
-  if (typeof mod.createBehaviorModule === "function") {
-    return (mod.createBehaviorModule as () => unknown)();
-  }
-  if (mod.behaviorModule && typeof mod.behaviorModule === "object") {
-    return mod.behaviorModule;
-  }
-  if (typeof mod.default === "function") {
-    return (mod.default as () => unknown)();
-  }
-  if (mod.default && typeof mod.default === "object") {
-    return mod.default;
-  }
-  return mod;
+function normalizedSourcePath(value: string): string {
+  const normalized = path.posix.normalize(value.replaceAll("\\", "/"));
+  if (normalized.startsWith("../") || normalized.startsWith("/") || normalized.includes(":")) throw new Error("Module paths must be relative workspace paths");
+  return normalized;
 }
 
 /**
@@ -354,8 +337,11 @@ export class IncrementalModuleCompiler {
   private failedCompileCount = 0;
 
   constructor(options?: IncrementalModuleCompilerOptions) {
-    this.maxCachedReceipts = Math.max(4, options?.maxCachedReceipts ?? 64);
-    this.maxRecoverableCandidates = Math.max(4, options?.maxRecoverableCandidates ?? 32);
+    for (const limit of [options?.maxCachedReceipts, options?.maxRecoverableCandidates]) {
+      if (limit !== undefined && (!Number.isSafeInteger(limit) || limit < 1)) throw new Error("Compiler cache limits must be positive integers");
+    }
+    this.maxCachedReceipts = options?.maxCachedReceipts ?? 64;
+    this.maxRecoverableCandidates = options?.maxRecoverableCandidates ?? 32;
     this.compilerVersion = options?.compilerVersion ?? `esbuild@${esbuild.version}`;
   }
 
@@ -404,6 +390,9 @@ export class IncrementalModuleCompiler {
     failureStage: IncrementalCompileFailureStage;
     diagnostics: readonly IncrementalCompileDiagnostic[];
     preservedActiveModuleDigest: string | null;
+    dependencyFiles?: Readonly<Record<string, string>>;
+    baseRuntimeFingerprint?: string;
+    baseCompilationReceipt?: CompilationReceipt;
   }): RecoverableModuleCandidate {
     const candidate: RecoverableModuleCandidate = {
       candidateId: `modcand-${randomUUID().slice(0, 12)}`,
@@ -412,6 +401,8 @@ export class IncrementalModuleCompiler {
       sourceCode: params.sourceCode,
       sourceDigest: params.sourceDigest,
       contract: structuredClone(params.contract),
+      dependencyFiles: structuredClone(params.dependencyFiles ?? {}),
+      baseRuntimeFingerprint: computeBaseRuntimeFingerprint(params as IncrementalModuleCompileInput),
       failureStage: params.failureStage,
       diagnostics: [...params.diagnostics],
       preservedActiveModuleDigest: params.preservedActiveModuleDigest,
@@ -427,8 +418,10 @@ export class IncrementalModuleCompiler {
   }
 
   async compileModule(input: IncrementalModuleCompileInput): Promise<IncrementalModuleCompileResult> {
+    input = { ...input, contract: structuredClone(input.contract), ...(input.dependencyFiles ? { dependencyFiles: { ...input.dependencyFiles } } : {}) };
     const started = performance.now();
     this.compileCalls += 1;
+    if (input.signal?.aborted) return { ok: false, cacheHit: false, skippedFullBaseRebuild: true, receipt: null, failureStage: "cancelled_or_superseded", diagnostics: [{ stage: "cancelled_or_superseded", severity: "error", message: "Compilation cancelled" }], compileMs: 0 };
 
     const sourceDigest = sha256Hex(input.sourceCode);
     const parsedContractResult = BehaviorModuleContractSchema.safeParse({
@@ -510,13 +503,28 @@ export class IncrementalModuleCompiler {
 
     let compiledCode: string;
     try {
-      const transformed = await esbuild.transform(input.sourceCode, {
-        loader: resolveEsbuildLoader(input.sourcePath),
-        format: "esm",
+      input.signal?.throwIfAborted();
+      const entryPath = normalizedSourcePath(input.sourcePath);
+      const files = new Map(Object.entries(input.dependencyFiles ?? {}).map(([key, value]) => [normalizedSourcePath(key), value]));
+      if (files.has(entryPath)) throw new Error("Dependency cannot replace the entry source");
+      files.set(entryPath, input.sourceCode);
+      const transformed = await esbuild.build({
+        entryPoints: [entryPath], bundle: true, write: false, logLevel: "silent",
+        format: "iife", globalName: "__pmExports", platform: "neutral",
         target: "es2022",
-        sourcefile: input.sourcePath,
+        plugins: [{ name: "isolated-dependencies", setup(build) {
+          build.onResolve({ filter: /.*/ }, (args) => {
+            const requested = args.kind === "entry-point" ? args.path
+              : args.path.startsWith(".") ? path.posix.join(path.posix.dirname(args.importer), args.path) : "";
+            const found = [requested, requested.replace(/\.js$/, ".ts"), `${requested}.ts`, `${requested}/index.ts`].find((p) => files.has(p));
+            if (!found) return { errors: [{ text: `Import ${args.path} is outside the declared dependency fingerprint` }] };
+            return { path: found, namespace: "module-input" };
+          });
+          build.onLoad({ filter: /.*/, namespace: "module-input" }, (args) => ({ contents: files.get(args.path)!, loader: resolveEsbuildLoader(args.path) }));
+        } }],
       });
-      compiledCode = transformed.code;
+      input.signal?.throwIfAborted();
+      compiledCode = transformed.outputFiles![0]!.text;
     } catch (error) {
       this.failedCompileCount += 1;
       const esbuildErr = error as esbuild.TransformFailure;
@@ -619,6 +627,15 @@ export class IncrementalModuleCompiler {
     host: LiveModuleSessionHost,
     input: IncrementalModuleCompileInput,
   ): Promise<ModuleHotSwapResult> {
+    input = { ...input, contract: structuredClone(input.contract), ...(input.dependencyFiles ? { dependencyFiles: { ...input.dependencyFiles } } : {}) };
+    const versions = hostGenerations.get(host) ?? new Map<string, number>();
+    hostGenerations.set(host, versions);
+    const generation = (versions.get(input.moduleId) ?? 0) + 1;
+    versions.set(input.moduleId, generation);
+    const assertCurrent = () => {
+      input.signal?.throwIfAborted();
+      if (versions.get(input.moduleId) !== generation) throw new Error("Module candidate was superseded");
+    };
     const started = performance.now();
     const activeBefore = host.getActiveModule(input.moduleId);
     const activeModuleDigestBefore = activeBefore?.sourceDigest ?? null;
@@ -643,6 +660,7 @@ export class IncrementalModuleCompiler {
       })();
 
       const recoverableCandidate = this.saveRecoverableCandidate({
+        ...input,
         moduleId: input.moduleId,
         sourcePath: input.sourcePath,
         sourceCode: input.sourceCode,
@@ -673,13 +691,15 @@ export class IncrementalModuleCompiler {
     const receipt = compiled.receipt;
     let rawInstance: unknown;
     try {
+      assertCurrent();
       if (input.candidateInstance) {
         rawInstance = input.candidateInstance;
       } else if (input.instantiateFromCompiled) {
-        rawInstance = await input.instantiateFromCompiled(receipt.compiledCode, receipt);
+        rawInstance = await input.instantiateFromCompiled(receipt.compiledCode, structuredClone(receipt));
       } else {
-        rawInstance = await importCompiledModuleFromEsm(receipt.compiledCode, receipt);
+        rawInstance = await instantiateIsolatedBehaviorModule(receipt);
       }
+      assertCurrent();
     } catch (error) {
       const diagnostics: IncrementalCompileDiagnostic[] = [
         {
@@ -690,6 +710,7 @@ export class IncrementalModuleCompiler {
         },
       ];
       const recoverableCandidate = this.saveRecoverableCandidate({
+        ...input,
         moduleId: input.moduleId,
         sourcePath: input.sourcePath,
         sourceCode: input.sourceCode,
@@ -717,8 +738,15 @@ export class IncrementalModuleCompiler {
     }
 
     const validated = validateBehaviorModuleInstance(rawInstance, input.moduleId, input.sourcePath);
+    if (validated.ok && validated.instance.contract) {
+      const exported = BehaviorModuleContractSchema.safeParse({ ...validated.instance.contract, codeDigest: receipt.sourceDigest });
+      if (!exported.success || canonicalJson(exported.data) !== canonicalJson(receipt.contract)) {
+        return this.rejectRuntimeCandidate(input, receipt, compiled.cacheHit, activeModuleDigestBefore, "Exported module contract differs from the compiled receipt");
+      }
+    }
     if (!validated.ok) {
       const recoverableCandidate = this.saveRecoverableCandidate({
+        ...input,
         moduleId: input.moduleId,
         sourcePath: input.sourcePath,
         sourceCode: input.sourceCode,
@@ -746,229 +774,42 @@ export class IncrementalModuleCompiler {
     }
 
     const nextRecord: ActiveBehaviorModuleRecord = {
-      moduleId: input.moduleId,
-      contract: receipt.contract,
-      sourceDigest: receipt.sourceDigest,
-      instance: validated.instance,
+      moduleId: input.moduleId, contract: receipt.contract,
+      sourceDigest: receipt.sourceDigest, instance: validated.instance,
     };
-
-    // Aggregate session policy across existing active modules + candidate module (fails closed on any opaque_unknown).
-    const otherActiveContracts = host
-      .listActiveContracts()
-      .filter((c) => c.id !== input.moduleId);
     const aggregatePolicy = resolveSessionVerificationPolicy([
-      ...otherActiveContracts,
-      receipt.contract,
+      ...host.listActiveContracts().filter((c) => c.id !== input.moduleId), receipt.contract,
     ]);
-
-    // Case 1: opaque_unknown escape hatch OR session policy disallows hot-swap -> conservative deferred_next_restart!
-    if (receipt.contract.capabilityMode === "opaque_unknown" || !aggregatePolicy.allowHotSwap) {
-      const reason =
-        receipt.contract.conservativeReason ??
-        aggregatePolicy.reasons[0] ??
-        `Module "${input.moduleId}" is in opaque_unknown mode and requires conservative restart.`;
-      host.stageModuleForNextRestart(input.moduleId, nextRecord, receipt, reason);
+    try {
+      assertCurrent();
+      // RuntimeSession owns the tick-boundary lock, snapshot isolation, parameter
+      // registry and monotonic revisions. Never maintain a second migration engine.
+      const result = host.hotSwapCompiledModule(nextRecord, receipt);
+      if (result.status !== "migrated" && result.reason?.startsWith("Migration threw:")) {
+        return this.rejectRuntimeCandidate(input, receipt, compiled.cacheHit, activeModuleDigestBefore, result.reason, "migration_error");
+      }
       return {
-        outcome: "deferred_next_restart",
-        moduleId: input.moduleId,
-        receipt,
-        cacheHit: compiled.cacheHit,
-        skippedFullBaseRebuild: true,
-        activeVersionPreserved: true,
+        outcome: result.status === "migrated" ? "applied_live" : "deferred_next_restart",
+        moduleId: input.moduleId, receipt, cacheHit: compiled.cacheHit, skippedFullBaseRebuild: true,
+        activeVersionPreserved: result.activeVersionPreserved,
         activeModuleDigestBefore,
-        activeModuleDigestAfter: activeModuleDigestBefore,
+        activeModuleDigestAfter: result.status === "migrated" ? receipt.sourceDigest : activeModuleDigestBefore,
         ...(activeBefore ? { fromSchemaVersion: activeBefore.contract.stateSchemaVersion } : {}),
         toSchemaVersion: receipt.contract.stateSchemaVersion,
-        verificationPolicy: aggregatePolicy,
-        requiresFullValidation: true,
-        deferredReason: reason,
-        diagnostics: [],
-        compileMs: Number((performance.now() - started).toFixed(3)),
+        verificationPolicy: aggregatePolicy, requiresFullValidation: aggregatePolicy.requiresFullValidation,
+        ...(result.status !== "migrated" ? { deferredReason: result.reason } : {}),
+        diagnostics: [], compileMs: Number((performance.now() - started).toFixed(3)),
       };
-    }
-
-    // Case 2: Module is not currently loaded in active session -> stage cleanly for next restart.
-    if (!activeBefore) {
-      const reason = `Module "${input.moduleId}" is not currently loaded in active runtime; staged for next restart.`;
-      host.stageModuleForNextRestart(input.moduleId, nextRecord, receipt, reason);
-      return {
-        outcome: "deferred_next_restart",
-        moduleId: input.moduleId,
-        receipt,
-        cacheHit: compiled.cacheHit,
-        skippedFullBaseRebuild: true,
-        activeVersionPreserved: true,
-        activeModuleDigestBefore: null,
-        activeModuleDigestAfter: null,
-        toSchemaVersion: receipt.contract.stateSchemaVersion,
-        verificationPolicy: aggregatePolicy,
-        requiresFullValidation: aggregatePolicy.requiresFullValidation,
-        deferredReason: reason,
-        diagnostics: [],
-        compileMs: Number((performance.now() - started).toFixed(3)),
-      };
-    }
-
-    // Case 3: Active controlled module -> snapshot isolated copy & execute tick-boundary `migrate()`!
-    const fromSchemaVersion = activeBefore.contract.stateSchemaVersion;
-    const toSchemaVersion = receipt.contract.stateSchemaVersion;
-    const rawSnapshot = host.snapshotActiveModule(input.moduleId);
-    if (!rawSnapshot) {
-      const reason = `Active module "${input.moduleId}" produced no restorable snapshot; staged for next restart.`;
-      host.stageModuleForNextRestart(input.moduleId, nextRecord, receipt, reason);
-      return {
-        outcome: "deferred_next_restart",
-        moduleId: input.moduleId,
-        receipt,
-        cacheHit: compiled.cacheHit,
-        skippedFullBaseRebuild: true,
-        activeVersionPreserved: true,
-        activeModuleDigestBefore,
-        activeModuleDigestAfter: activeModuleDigestBefore,
-        fromSchemaVersion,
-        toSchemaVersion,
-        verificationPolicy: aggregatePolicy,
-        requiresFullValidation: aggregatePolicy.requiresFullValidation,
-        deferredReason: reason,
-        diagnostics: [],
-        compileMs: Number((performance.now() - started).toFixed(3)),
-      };
-    }
-
-    const isolatedSnapshot = deepCloneJsonSafe(rawSnapshot);
-    let migrated: ModuleMigrationResult<unknown>;
-    try {
-      migrated = validated.instance.migrate(isolatedSnapshot, fromSchemaVersion);
     } catch (error) {
-      const diagnostics: IncrementalCompileDiagnostic[] = [
-        {
-          stage: "migration_error",
-          severity: "error",
-          file: input.sourcePath,
-          message: `BehaviorModule.migrate() threw at tick ${host.getCurrentTick()}: ${error instanceof Error ? error.message : String(error)}`,
-        },
-      ];
-      const recoverableCandidate = this.saveRecoverableCandidate({
-        moduleId: input.moduleId,
-        sourcePath: input.sourcePath,
-        sourceCode: input.sourceCode,
-        sourceDigest,
-        contract: input.contract,
-        failureStage: "migration_error",
-        diagnostics,
-        preservedActiveModuleDigest: activeModuleDigestBefore,
-      });
-      return {
-        outcome: "rejected_preserved_active",
-        moduleId: input.moduleId,
-        receipt,
-        cacheHit: compiled.cacheHit,
-        skippedFullBaseRebuild: true,
-        activeVersionPreserved: true,
-        activeModuleDigestBefore,
-        activeModuleDigestAfter: activeModuleDigestBefore,
-        fromSchemaVersion,
-        toSchemaVersion,
-        verificationPolicy: aggregatePolicy,
-        requiresFullValidation: aggregatePolicy.requiresFullValidation,
-        diagnostics,
-        recoverableCandidate,
-        compileMs: Number((performance.now() - started).toFixed(3)),
-      };
+      return this.rejectRuntimeCandidate(input, receipt, compiled.cacheHit, activeModuleDigestBefore, error instanceof Error ? error.message : String(error));
     }
+  }
 
-    if (isMigrationRestartRequired(migrated)) {
-      host.stageModuleForNextRestart(input.moduleId, nextRecord, receipt, migrated.reason);
-      return {
-        outcome: "deferred_next_restart",
-        moduleId: input.moduleId,
-        receipt,
-        cacheHit: compiled.cacheHit,
-        skippedFullBaseRebuild: true,
-        activeVersionPreserved: true,
-        activeModuleDigestBefore,
-        activeModuleDigestAfter: activeModuleDigestBefore,
-        fromSchemaVersion,
-        toSchemaVersion,
-        verificationPolicy: aggregatePolicy,
-        requiresFullValidation: aggregatePolicy.requiresFullValidation,
-        deferredReason: migrated.reason,
-        diagnostics: [],
-        compileMs: Number((performance.now() - started).toFixed(3)),
-      };
-    }
-
-    // Verify migrated state is cleanly serializable and accepted by nextModule.snapshot/restore before committing live swap!
-    let verifiedMigratedState: unknown;
-    try {
-      if (migrated === undefined) {
-        throw new Error(`BehaviorModule.migrate() returned undefined for module "${input.moduleId}".`);
-      }
-      verifiedMigratedState = deepCloneJsonSafe(migrated);
-      const sanitySnap = validated.instance.snapshot(verifiedMigratedState);
-      if (!sanitySnap || typeof sanitySnap !== "object" || sanitySnap.moduleId !== input.moduleId) {
-        throw new Error(`Migrated snapshot verification failed for module "${input.moduleId}".`);
-      }
-      const restoredCheck = validated.instance.restore(deepCloneJsonSafe(sanitySnap));
-      if (restoredCheck === undefined) {
-        throw new Error(`Migrated restore round-trip returned undefined for module "${input.moduleId}".`);
-      }
-    } catch (error) {
-      const diagnostics: IncrementalCompileDiagnostic[] = [
-        {
-          stage: "migration_error",
-          severity: "error",
-          file: input.sourcePath,
-          message: `Migrated state validation failed: ${error instanceof Error ? error.message : String(error)}`,
-        },
-      ];
-      const recoverableCandidate = this.saveRecoverableCandidate({
-        moduleId: input.moduleId,
-        sourcePath: input.sourcePath,
-        sourceCode: input.sourceCode,
-        sourceDigest,
-        contract: input.contract,
-        failureStage: "migration_error",
-        diagnostics,
-        preservedActiveModuleDigest: activeModuleDigestBefore,
-      });
-      return {
-        outcome: "rejected_preserved_active",
-        moduleId: input.moduleId,
-        receipt,
-        cacheHit: compiled.cacheHit,
-        skippedFullBaseRebuild: true,
-        activeVersionPreserved: true,
-        activeModuleDigestBefore,
-        activeModuleDigestAfter: activeModuleDigestBefore,
-        fromSchemaVersion,
-        toSchemaVersion,
-        verificationPolicy: aggregatePolicy,
-        requiresFullValidation: aggregatePolicy.requiresFullValidation,
-        diagnostics,
-        recoverableCandidate,
-        compileMs: Number((performance.now() - started).toFixed(3)),
-      };
-    }
-
-    host.commitLiveModuleSwap(input.moduleId, nextRecord, verifiedMigratedState, receipt);
-
-    return {
-      outcome: "applied_live",
-      moduleId: input.moduleId,
-      receipt,
-      cacheHit: compiled.cacheHit,
-      skippedFullBaseRebuild: true,
-      activeVersionPreserved: false,
-      activeModuleDigestBefore,
-      activeModuleDigestAfter: receipt.sourceDigest,
-      fromSchemaVersion,
-      toSchemaVersion,
-      verificationPolicy: aggregatePolicy,
-      requiresFullValidation: aggregatePolicy.requiresFullValidation,
-      diagnostics: [],
-      compileMs: Number((performance.now() - started).toFixed(3)),
-    };
+  private rejectRuntimeCandidate(input: IncrementalModuleCompileInput, receipt: IncrementalModuleCompilationReceipt, cacheHit: boolean, digest: string | null, message: string, stage: IncrementalCompileFailureStage = "runtime_export_validation"): ModuleHotSwapResult {
+    const diagnostics: IncrementalCompileDiagnostic[] = [{ stage, severity: "error", message }];
+    return { outcome: "rejected_preserved_active", moduleId: input.moduleId, receipt, cacheHit, skippedFullBaseRebuild: true, activeVersionPreserved: true,
+      activeModuleDigestBefore: digest, activeModuleDigestAfter: digest, verificationPolicy: receipt.verificationPolicy, requiresFullValidation: receipt.verificationPolicy.requiresFullValidation, diagnostics, compileMs: receipt.compileMs,
+      recoverableCandidate: this.saveRecoverableCandidate({ ...input, sourceDigest: receipt.sourceDigest, failureStage: stage, diagnostics, preservedActiveModuleDigest: digest }) };
   }
 }
 
@@ -984,112 +825,119 @@ export interface PendingRestartModuleEntry {
  * isolated state snapshots, live hot-swap commit, and deferred next-restart activation.
  */
 export class LiveBehaviorModuleHost implements LiveModuleSessionHost {
-  private tick = 0;
+  private busy = false;
+  private runtime: RuntimeSession;
   private readonly activeModules = new Map<string, ActiveBehaviorModuleRecord>();
-  private readonly activeStates = new Map<string, unknown>();
   private readonly pendingRestart = new Map<string, PendingRestartModuleEntry>();
-  private readonly initContext: unknown;
-  private readonly document: unknown;
+  private readonly document: RuntimeGameDocument;
 
   constructor(options?: { readonly initContext?: unknown; readonly document?: unknown }) {
-    this.initContext = options?.initContext ?? { seed: 42, fixedDt: 1 / 60 };
-    this.document = options?.document ?? { schemaVersion: 1, projectId: "live-session" };
+    this.document = deepCloneJsonSafe(options?.document ?? { schemaVersion: 1, projectId: "live-session" }) as RuntimeGameDocument;
+    this.runtime = new RuntimeSession();
+    this.runtime.load(this.document, []);
+  }
+
+  private runtimeModule(record: ActiveBehaviorModuleRecord): RuntimeBehaviorModule {
+    const instance = record.instance;
+    const contract = BehaviorModuleContractSchema.parse(record.contract);
+    if (contract.id !== record.moduleId) throw new Error("Module record ID mismatch");
+    const checkedSnapshot = (state: unknown) => {
+      const snap = deepCloneJsonSafe(instance.snapshot(deepCloneJsonSafe(state)));
+      if (!snap || snap.moduleId !== record.moduleId || snap.schemaVersion !== contract.stateSchemaVersion ||
+          !Number.isSafeInteger(snap.tick) || snap.tick < 0 || snap.data === undefined) throw new Error("Invalid migrated module snapshot");
+      return snap;
+    };
+    return {
+      contract: JSON.parse(JSON.stringify(contract)) as RuntimeBehaviorModule["contract"],
+      init: (ctx, doc) => {
+        const state = instance.init(ctx, doc);
+        if (state === undefined) throw new Error("Module init returned undefined");
+        return deepCloneJsonSafe(state);
+      },
+      step: (state, actions, dt, ctx) => instance.step(state, actions, dt, ctx) as ReturnType<RuntimeBehaviorModule["step"]>,
+      snapshot: checkedSnapshot,
+      restore: (snap) => instance.restore(snap),
+      migrate: (snap, version) => {
+        const state = instance.migrate(deepCloneJsonSafe(snap), version);
+        if (isMigrationRestartRequired(state)) return state;
+        if (state === undefined) throw new Error("Migration returned undefined");
+        const captured = deepCloneJsonSafe(state);
+        const roundTrip = instance.restore(checkedSnapshot(captured));
+        if (roundTrip === undefined || canonicalJson(deepCloneJsonSafe(roundTrip)) !== canonicalJson(captured)) throw new Error("Migration snapshot/restore round-trip failed");
+        return captured;
+      },
+      present: (state, alpha, view) => instance.present(state, alpha, view),
+    };
   }
 
   mountModule(record: ActiveBehaviorModuleRecord): void {
-    const parsed = BehaviorModuleContractSchema.parse(record.contract);
-    const normalized: ActiveBehaviorModuleRecord = {
-      ...record,
-      contract: parsed,
-    };
-    const initialState = deepCloneJsonSafe(normalized.instance.init(this.initContext, this.document));
-    this.activeModules.set(normalized.moduleId, normalized);
-    this.activeStates.set(normalized.moduleId, initialState);
-    this.pendingRestart.delete(normalized.moduleId);
+    if (this.busy) throw new Error("Cannot mount during a runtime callback");
+    if (this.getCurrentTick() !== 0) throw new Error("Mount modules before starting playback");
+    const records = [...this.activeModules.values()].filter((m) => m.moduleId !== record.moduleId).concat(record);
+    const next = new RuntimeSession();
+    this.busy = true;
+    try { next.load(this.document, records.map((r) => this.runtimeModule(r))); }
+    finally { this.busy = false; }
+    this.runtime = next;
+    this.activeModules.set(record.moduleId, Object.freeze({ ...record, contract: structuredClone(record.contract) }));
   }
 
-  getCurrentTick(): number {
-    return this.tick;
-  }
-
+  getCurrentTick(): number { return this.runtime.snapshot().tick; }
+  getRuntimeSnapshot() { return this.runtime.snapshot(); }
   getActiveModule(moduleId: string): ActiveBehaviorModuleRecord | undefined {
-    return this.activeModules.get(moduleId);
+    const found = this.activeModules.get(moduleId);
+    return found ? { ...found, contract: structuredClone(found.contract) } : undefined;
   }
-
   getActiveState<TState = unknown>(moduleId: string): TState | undefined {
-    const st = this.activeStates.get(moduleId);
-    return st === undefined ? undefined : (deepCloneJsonSafe(st) as TState);
+    return this.runtime.getModuleState<TState>(moduleId) as TState | undefined;
   }
-
   listActiveContracts(): readonly BehaviorModuleContract[] {
-    return [...this.activeModules.values()].map((m) => m.contract);
+    return [...this.activeModules.values()].map((m) => structuredClone(m.contract));
   }
-
   listPendingRestartModules(): readonly PendingRestartModuleEntry[] {
-    return [...this.pendingRestart.values()];
+    return [...this.pendingRestart.values()].map((p) => ({ ...p, record: { ...p.record, contract: structuredClone(p.record.contract) }, receipt: structuredClone(p.receipt) }));
   }
-
   snapshotActiveModule(moduleId: string): VersionedModuleState | undefined {
-    const mod = this.activeModules.get(moduleId);
-    if (!mod) return undefined;
-    const state = this.activeStates.get(moduleId);
-    return deepCloneJsonSafe(mod.instance.snapshot(deepCloneJsonSafe(state)));
+    return this.runtime.snapshot().moduleSnapshots[moduleId];
   }
-
-  stepTick(actionsAtTick: readonly unknown[] = [], fixedDt = 1 / 60): {
-    readonly tick: number;
-    readonly events: readonly unknown[];
-  } {
-    this.tick += 1;
-    const events: unknown[] = [];
-    for (const [moduleId, mod] of this.activeModules) {
-      const prevState = deepCloneJsonSafe(this.activeStates.get(moduleId));
-      const out = mod.instance.step(prevState, actionsAtTick, fixedDt, { tick: this.tick, fixedDt });
-      this.activeStates.set(moduleId, deepCloneJsonSafe(out.state));
-      events.push(...out.events);
+  stepTick(actionsAtTick: readonly unknown[] = [], fixedDt = 1 / 60) {
+    if (this.busy) throw new Error("Cannot step during a runtime callback");
+    const tick = this.getCurrentTick() + 1;
+    return this.runtime.step(actionsAtTick.map((a) => ({ ...(a as RuntimeInputActionFrameEvent), tick })), fixedDt);
+  }
+  private stageModuleForNextRestart(moduleId: string, record: ActiveBehaviorModuleRecord, receipt: IncrementalModuleCompilationReceipt, reason: string): void {
+    this.pendingRestart.set(moduleId, { moduleId, record, receipt: structuredClone(receipt), reason });
+  }
+  hotSwapCompiledModule(record: ActiveBehaviorModuleRecord, receipt: IncrementalModuleCompilationReceipt): RuntimeHotSwapResult {
+    if (this.busy) throw new Error("Cannot hot swap during a runtime callback");
+    this.busy = true;
+    let result: RuntimeHotSwapResult;
+    try { result = this.runtime.hotSwapModule(this.runtimeModule(record)); }
+    finally { this.busy = false; }
+    if (result.status === "migrated") {
+      this.activeModules.set(record.moduleId, { ...record, contract: structuredClone(record.contract) });
+      this.pendingRestart.delete(record.moduleId);
+    } else if (!result.reason?.startsWith("Migration threw:")) {
+      this.stageModuleForNextRestart(record.moduleId, record, receipt, result.reason ?? "Restart required");
     }
-    return { tick: this.tick, events };
+    return result;
   }
 
-  commitLiveModuleSwap(
-    moduleId: string,
-    nextRecord: ActiveBehaviorModuleRecord,
-    migratedState: unknown,
-  ): void {
-    this.activeModules.set(moduleId, nextRecord);
-    this.activeStates.set(moduleId, deepCloneJsonSafe(migratedState));
-    this.pendingRestart.delete(moduleId);
-  }
-
-  stageModuleForNextRestart(
-    moduleId: string,
-    nextRecord: ActiveBehaviorModuleRecord,
-    receipt: IncrementalModuleCompilationReceipt,
-    reason: string,
-  ): void {
-    this.pendingRestart.set(moduleId, {
-      moduleId,
-      record: nextRecord,
-      receipt,
-      reason,
-    });
-  }
-
-  /**
-   * Starts the next play run cleanly, applying any modules previously staged as `deferred_next_restart`.
-   */
-  restartNextRun(): { readonly appliedDeferredModuleIds: readonly string[]; readonly tick: number } {
-    this.tick = 0;
-    const appliedDeferredModuleIds: string[] = [];
-    for (const [moduleId, pending] of this.pendingRestart) {
-      this.activeModules.set(moduleId, pending.record);
-      appliedDeferredModuleIds.push(moduleId);
-    }
+  restartNextRun(options?: { readonly fullValidationPassed?: boolean }): { readonly appliedDeferredModuleIds: readonly string[]; readonly tick: number } {
+    if (this.busy) throw new Error("Cannot restart during a runtime callback");
+    if ([...this.pendingRestart.values()].some((p) => p.receipt.verificationPolicy.requiresFullValidation) && !options?.fullValidationPassed) throw new Error("Deferred opaque modules require full validation before restart");
+    const records = new Map(this.activeModules);
+    for (const [id, pending] of this.pendingRestart) records.set(id, pending.record);
+    // Build all fresh states before touching the current running session.
+    const next = new RuntimeSession();
+    this.busy = true;
+    try { next.load({ ...this.document, documentRevision: this.runtime.snapshot().documentRevision + 1 }, [...records.values()].map((r) => this.runtimeModule(r))); }
+    finally { this.busy = false; }
+    const appliedDeferredModuleIds = [...this.pendingRestart.keys()];
+    this.runtime = next;
+    this.activeModules.clear();
+    for (const [id, record] of records) this.activeModules.set(id, record);
     this.pendingRestart.clear();
-    for (const [moduleId, mod] of this.activeModules) {
-      const freshState = deepCloneJsonSafe(mod.instance.init(this.initContext, this.document));
-      this.activeStates.set(moduleId, freshState);
-    }
-    return { appliedDeferredModuleIds, tick: this.tick };
+    return { appliedDeferredModuleIds, tick: this.getCurrentTick() };
   }
 }

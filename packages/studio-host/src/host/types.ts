@@ -388,6 +388,7 @@ export interface StudioHostOptions {
 }
 
 export type OpenProjectSession = OpenedStudioProject & {
+  directorMediaBridge?: import("../director/director-async-media-bridge.js").DirectorAsyncMediaBridge;
   projectSessionId: string;
   draftPreview?: { artifact: BuiltArtifact; outDir: string };
   recentFailedCandidateSourceRevs?: string[];

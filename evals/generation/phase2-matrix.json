@@ -37,7 +37,7 @@
         "camera.chaseDistance",
         "param.driftGrip",
         "param.boostFovKick",
-        "material.heroColor",
+        "param.sparkThresholdSlip",
         "undo.lastEdit"
       ],
       "prompt": "做一个原创 3D 卡通海滨卡丁车竞速游戏，Q版赛璐璐画风，漂移积攒氮气并在松漂后触发小喷加速，键盘和手机触屏都能跑完一圈并立即重开。",

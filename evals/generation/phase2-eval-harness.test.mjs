@@ -23,6 +23,9 @@ function makeReport(caseItem, overrides = {}) {
   const externalMediaMode = overrides.externalMediaMode ?? "off";
   const externalMedia = externalMediaMode === "on";
   return {
+    measurementKind: "measured",
+    artifact: "b".repeat(64),
+    evidence: { artifactDigestHex: "b".repeat(64), verificationLevel: "gameplay_verified", promotable: true, assertions: [{ id: "full-loop", mandatory: true, passed: true }] },
     case: caseItem,
     caseId: caseItem.id,
     lane: caseItem.lane,
@@ -118,8 +121,9 @@ test("computePercentile and split-stage per-lane aggregation calculate exact p50
   assert.equal(compOff.timingsMs.firstPlayableMs.p90, 56_000);
   assert.equal(compOff.timingsMs.fullCommitMs.p50, 62_000);
   assert.equal(compOff.stopLineChecks.latencySloApplied, true);
-  assert.equal(compOff.stopLineChecks.latencySloPassed, true);
-  assert.equal(compOff.stopLineChecks.phase1ZeroAgentBarPassed, true);
+  assert.equal(compOff.stopLineChecks.latencySloPassed, false);
+  assert.equal(compOff.stopLineChecks.phase1ZeroAgentBarPassed, false);
+  assert.equal(agg.lanes.capability_composition.bySplit.holdout.off.stopLineChecks.latencySloPassed, true);
   // Machine SLO passing NEVER allows claiming human quality improvement!
   assert.equal(compOff.stopLineChecks.humanBlindEval.status, "awaiting_human_raters");
   assert.equal(compOff.stopLineChecks.humanBlindEval.qualityImprovementClaimAllowed, false);
@@ -194,7 +198,8 @@ test("enforces anti-mixing blockers, 5-milestone functional completeness, and hu
     blindEvalRubric: createBlindEvalRubric({
       status: "completed",
       humanRaterCount: 5,
-      blindWinOrTieRate: 0.72,
+      blindWinOrTieRate: 0.8,
+      ratings: Array.from({ length: 5 }, (_, i) => ({ raterId: "rater-" + i, blindedPairId: "pair-1", source: "human", verdict: i < 4 ? "after" : "before" })),
       humanVerdict: "after_preferred",
     }),
   });
@@ -202,7 +207,7 @@ test("enforces anti-mixing blockers, 5-milestone functional completeness, and hu
   assert.equal(
     humanAgg.lanes.capability_composition.byExternalMediaMode.off.stopLineChecks.humanBlindEval
       .qualityImprovementClaimAllowed,
-    true,
+    false,
   );
 
   // 7. Pairwise comparator blocks cross-lane reports & externalMediaMode mismatch
@@ -265,6 +270,30 @@ test("enforces anti-mixing blockers, 5-milestone functional completeness, and hu
   assert.equal(devVsHoldoutCmp.laneComparisons.capability_composition.off.comparable, false);
 });
 
+test("rejects duplicate repeats, forged matrix identities, missing measurements and partial comparisons", () => {
+  const dev = matrix.cases.find((c) => c.lane === "capability_composition" && c.split === "dev");
+  const other = matrix.cases.find((c) => c.lane === dev.lane && c.split === "dev" && c.id !== dev.id);
+  const report = makeReport(dev);
+  const duplicated = aggregatePhase2Reports([report, report, report]);
+  assert.equal(duplicated.valid, false);
+  assert.ok(duplicated.blockers.some((b) => b.code === "duplicate_repeat"));
+  assert.equal(duplicated.lanes.capability_composition.bySplit.dev.off.stopLineChecks.latencySloPassed, false);
+  assert.throws(() => normalizePhase2Report({ ...report, lane: "hybrid_new_rules" }), /identity|matrix/);
+  assert.throws(() => normalizePhase2Report({ ...report, repeatIndex: 0 }), /repeatIndex/);
+  assert.throws(() => normalizePhase2Report({ ...report, stageTimingsMs: { firstPlayableMs: 20, fullCommitMs: 10 } }), /First playable/);
+  const estimated = normalizePhase2Report({ ...report, measurementKind: "synthetic" });
+  assert.equal(estimated.functionalComplete, false);
+  const unbound = normalizePhase2Report({ ...report, artifact: "c".repeat(64) });
+  assert.equal(unbound.functionalComplete, false);
+  const missingTimings = aggregatePhase2Reports([{ ...report, stageTimingsMs: {} }]);
+  assert.equal(missingTimings.lanes.capability_composition.bySplit.dev.off.stopLineChecks.latencySloPassed, false);
+  const mismatch = comparePhase2LaneBatches([report], [makeReport(other)]);
+  assert.equal(mismatch.valid, false);
+  assert.equal(mismatch.laneComparisons.capability_composition.off.comparable, false);
+  assert.throws(() => createBlindEvalRubric({ status: "completed", humanRaterCount: 3, blindWinOrTieRate: 1 }), /human ratings/);
+  assert.throws(() => aggregatePhase2Reports([report], { thresholds: { minBlindWinOrTieRate: NaN } }), /thresholds/);
+});
+
 test("run.mjs --plan-only reads phase2-matrix.json and tags lane & externalMediaMode cleanly without touching model", (t) => {
   const root = mkdtempSync(path.join(os.tmpdir(), "pm-p2-matrix-plan-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -273,6 +302,7 @@ test("run.mjs --plan-only reads phase2-matrix.json and tags lane & externalMedia
   mkdirSync(dir, { recursive: true });
   copyFileSync(new URL("./run.mjs", import.meta.url), path.join(dir, "run.mjs"));
   copyFileSync(matrixPath, path.join(dir, "phase2-matrix.json"));
+  copyFileSync(new URL("./phase2-eval-harness.mjs", import.meta.url), path.join(dir, "phase2-eval-harness.mjs"));
 
   const git = (...args) => {
     const proc = spawnSync("git", args, { cwd: repo, encoding: "utf8" });

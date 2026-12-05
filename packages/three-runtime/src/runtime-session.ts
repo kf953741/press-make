@@ -1943,7 +1943,8 @@ export class RuntimeSession {
       };
     } catch (error) {
       // Migration threw: fail safely and preserve the active running version untouched!
-      this.pendingRestartModules.set(modId, nextModule);
+      // A failed candidate must not replace a previously valid deferred candidate.
+      // The host retains the failed source for repair; restart never activates it implicitly.
       return {
         status: "restart_required",
         moduleId: modId,
