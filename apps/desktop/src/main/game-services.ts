@@ -453,6 +453,8 @@ export class GameServicesBroker {
   private server: Server | null = null;
   private db: DatabaseSync | null = null;
   private startInfo: GameServicesStartInfo | null = null;
+  private startPromise: Promise<GameServicesStartInfo> | null = null;
+  private stopPromise: Promise<void> | null = null;
 
   private grantGeneration = 0;
   private readonly grantsBySession = new Map<string, InternalGrant>();
@@ -479,41 +481,78 @@ export class GameServicesBroker {
   }
 
   async start(): Promise<GameServicesStartInfo> {
-    if (this.startInfo) return this.startInfo;
-    this.initDatabase();
-
-    const server = createServer((req, res) => {
-      void this.handleHttpRequest(req, res);
-    });
-    server.on("upgrade", (req, socket, head) => {
-      this.handleUpgrade(req, socket as Socket, head);
-    });
-
-    await new Promise<void>((resolve, reject) => {
-      server.once("error", reject);
-      server.listen(0, "127.0.0.1", () => {
-        server.off("error", reject);
-        resolve();
-      });
-    });
-
-    const addr = server.address() as AddressInfo | null;
-    if (!addr || typeof addr.port !== "number") {
-      server.close();
-      throw new Error("GameServicesBroker failed to bind 127.0.0.1:0");
+    if (this.stopPromise) {
+      await this.stopPromise;
+      return this.start();
     }
+    if (this.startInfo) return this.startInfo;
+    if (this.startPromise) return this.startPromise;
+    const pending = (async (): Promise<GameServicesStartInfo> => {
+      let openingServer: Server | undefined;
+      try {
+        this.initDatabase();
+        const server = createServer((req, res) => {
+          void this.handleHttpRequest(req, res);
+        });
+        openingServer = server;
+        server.on("upgrade", (req, socket, head) => {
+          this.handleUpgrade(req, socket as Socket, head);
+        });
+        await new Promise<void>((resolve, reject) => {
+          server.once("error", reject);
+          server.listen(0, "127.0.0.1", () => {
+            server.off("error", reject);
+            resolve();
+          });
+        });
 
-    this.server = server;
-    this.startInfo = {
-      host: "127.0.0.1",
-      port: addr.port,
-      baseUrl: `http://127.0.0.1:${addr.port}`,
-      wsUrl: `ws://127.0.0.1:${addr.port}/ws`,
-    };
-    return this.startInfo;
+        const addr = server.address() as AddressInfo | null;
+        if (!addr || typeof addr.port !== "number") {
+          throw new Error("GameServicesBroker failed to bind 127.0.0.1:0");
+        }
+
+        this.server = server;
+        this.startInfo = {
+          host: "127.0.0.1",
+          port: addr.port,
+          baseUrl: `http://127.0.0.1:${addr.port}`,
+          wsUrl: `ws://127.0.0.1:${addr.port}/ws`,
+        };
+        return this.startInfo;
+      } catch (err) {
+        try {
+          openingServer?.close();
+        } catch {
+          // ignore
+        }
+        const db = this.db;
+        this.db = null;
+        if (db) {
+          try {
+            db.close();
+          } catch {
+            // ignore
+          }
+        }
+        throw err;
+      }
+    })();
+    this.startPromise = pending;
+    try {
+      return await pending;
+    } finally {
+      if (this.startPromise === pending) {
+        this.startPromise = null;
+      }
+    }
   }
 
-  async stop(): Promise<void> {
+  stop(): Promise<void> {
+    return this.stopPromise ??= this.stopServer().finally(() => { this.stopPromise = null; });
+  }
+
+  private async stopServer(): Promise<void> {
+    if (this.startPromise) await this.startPromise.catch(() => {});
     for (const conn of [...this.connections]) {
       conn.close(1001, "Server shutting down");
       conn.destroy();
@@ -527,9 +566,9 @@ export class GameServicesBroker {
     this.server = null;
     this.startInfo = null;
     if (server) {
-      server.closeAllConnections?.();
       await new Promise<void>((resolve) => {
         server.close(() => resolve());
+        server.closeAllConnections?.();
       });
     }
 
@@ -680,6 +719,9 @@ export class GameServicesBroker {
   }
 
   private handleUpgrade(req: IncomingMessage, socket: Socket, head: Buffer): void {
+    socket.on("error", () => {
+      socket.destroy();
+    });
     const upgradeHeader = String(req.headers.upgrade ?? "").toLowerCase();
     const version = String(req.headers["sec-websocket-version"] ?? "");
     const key = String(req.headers["sec-websocket-key"] ?? "").trim();

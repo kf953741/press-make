@@ -226,7 +226,11 @@ export function resolveByokEndpointConfig(params: {
   if (rawProviderId && isDeployCredentialId(rawProviderId)) throw new Error("Deployment credentials are reserved");
   const presetId: ByokPresetId =
     params.presetId ??
-    (rawProviderId && !BUILTIN_BYOK_PRESET_IDS.has(rawProviderId) ? "custom-openai" : "openai");
+    (rawProviderId
+      ? BUILTIN_BYOK_PRESET_IDS.has(rawProviderId)
+        ? (rawProviderId as ByokPresetId)
+        : "custom-openai"
+      : "openai");
   const preset = getByokPreset(presetId);
   const modelId = params.modelId?.trim() || preset.defaultModelId;
   if (presetId !== "custom-openai") {

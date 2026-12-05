@@ -218,6 +218,10 @@ export class PlaywrightPlaytestRunner {
         );
       }
 
+      if (params.signal?.aborted) {
+        throw new PlaytestInfraError("PLAYTEST_INFRA_ERROR", "Playtest cancelled during browser launch");
+      }
+
       const browserVersion = browser.version();
       if (params.fastSmoke) {
         return await this.runFastSmoke({

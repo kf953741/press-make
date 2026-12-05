@@ -431,4 +431,44 @@ describe("GameServicesBroker (zero-dep RFC 6455 WS + SQLite)", () => {
     expect(transferred.players[0]?.isHost).toBe(true);
     await bob.close();
   });
+
+  it("coalesces concurrent GameServicesBroker.start() calls onto a single bound server", async () => {
+    const broker = new GameServicesBroker();
+    try {
+      const [info1, info2, info3] = await Promise.all([
+        broker.start(),
+        broker.start(),
+        broker.start(),
+      ]);
+      expect(info1.port).toBeGreaterThan(0);
+      expect(info2).toEqual(info1);
+      expect(info3).toEqual(info1);
+    } finally {
+      await broker.stop();
+    }
+  });
+
+  it("drains a pending broker start on stop and serializes a restart against database shutdown", async () => {
+    const broker = new GameServicesBroker();
+    try {
+      const firstStart = broker.start();
+      await broker.stop();
+      const first = await firstStart;
+      expect(broker.address).toBeNull();
+      await expect(fetch(first.baseUrl)).rejects.toThrow();
+
+      await broker.start();
+      const stopping = broker.stop();
+      const restarting = broker.start();
+      await stopping;
+      const active = await restarting;
+      const grant = broker.grantProjectAccess("game", "session");
+      const response = await fetch(active.baseUrl + "/v1/saves", {
+        headers: { Authorization: "Bearer " + grant.token },
+      });
+      expect(response.status).toBe(200);
+    } finally {
+      await broker.stop();
+    }
+  });
 });

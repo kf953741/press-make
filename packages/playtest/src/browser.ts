@@ -1,4 +1,5 @@
-import { access, readdir } from "node:fs/promises";
+import { constants as fsConstants } from "node:fs";
+import { access, readdir, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { chromium } from "playwright-core";
@@ -10,7 +11,9 @@ export interface ResolvedBrowserBinary {
 
 async function isExecutable(filePath: string): Promise<boolean> {
   try {
-    await access(filePath);
+    const st = await stat(filePath);
+    if (!st.isFile()) return false;
+    await access(filePath, process.platform === "win32" ? fsConstants.F_OK : fsConstants.X_OK);
     return true;
   } catch {
     return false;

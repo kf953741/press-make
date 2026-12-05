@@ -1,4 +1,4 @@
-import { lstat, mkdir, readdir, readFile, realpath, rename, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readdir, readFile, realpath, rename, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
@@ -61,8 +61,13 @@ export class RecentProjectsStore {
     await mkdir(path.dirname(this.filePath), { recursive: true });
     const payload: RecentProjectsFile = { schemaVersion: 1, entries: entries.slice(0, 64) };
     const tmp = `${this.filePath}.tmp-${randomUUID()}`;
-    await writeFile(tmp, `${JSON.stringify(payload, null, 2)}\n`, "utf8");
-    await rename(tmp, this.filePath);
+    try {
+      await writeFile(tmp, `${JSON.stringify(payload, null, 2)}\n`, "utf8");
+      await rename(tmp, this.filePath);
+    } catch (err) {
+      await unlink(tmp).catch(() => {});
+      throw err;
+    }
   }
 
   record(entry: RecentProjectRecord): Promise<void> {
@@ -276,14 +281,25 @@ export async function listAllProjects(params: {
   const byDir = new Map<string, ManagedProjectSummary>();
   const validExternalDirs: string[] = [];
 
-  // 1. Scan all managed projects
+  // 1. Scan all managed projects with bounded concurrency
   const managedEntries = await readdir(params.canonicalManagedRoot, { withFileTypes: true }).catch(
     () => [],
   );
-  for (const entry of managedEntries) {
-    if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
-    const dir = path.join(params.canonicalManagedRoot, entry.name);
-    const summary = await inspectProjectDir(dir, false);
+  const candidateDirs = managedEntries
+    .filter((entry) => entry.isDirectory() && !entry.isSymbolicLink())
+    .map((entry) => path.join(params.canonicalManagedRoot, entry.name));
+  const managedSummaries: Array<ManagedProjectSummary | null> = new Array(candidateDirs.length).fill(null);
+  const SCAN_CONCURRENCY = 6;
+  let nextIdx = 0;
+  await Promise.all(
+    Array.from({ length: Math.min(SCAN_CONCURRENCY, candidateDirs.length) }, async () => {
+      while (nextIdx < candidateDirs.length) {
+        const idx = nextIdx++;
+        managedSummaries[idx] = await inspectProjectDir(candidateDirs[idx]!, false);
+      }
+    }),
+  );
+  for (const summary of managedSummaries) {
     if (summary) {
       byDir.set(normKey(summary.workspaceDir), summary);
     }

@@ -474,4 +474,93 @@ describe("LoopbackWsGameSdkAdapter & RemoteGameSdkAdapter security and framing",
     expect(ws1Closed).toBe(true);
     expect(wsAdapter.connected).toBe(false);
   });
+
+  it("coalesces concurrent LoopbackWsGameSdkAdapter connect() calls and cancels cleanly if disconnect() races handshake", async () => {
+    const sockets: MockWebSocket[] = [];
+    const adapter = new LoopbackWsGameSdkAdapter({
+      wsUrl: "ws://127.0.0.1:43210/ws",
+      token: "session-token-race-test",
+      gameId: "g1",
+      wsFactory: (url) => {
+        const ws = new MockWebSocket(url);
+        sockets.push(ws);
+        return ws;
+      },
+    });
+
+    const p1 = adapter.connect();
+    const p2 = adapter.connect();
+    expect(sockets).toHaveLength(1);
+    sockets[0]!.emitOpen();
+    await Promise.all([p1, p2]);
+    expect(adapter.connected).toBe(true);
+    await adapter.disconnect();
+    expect(adapter.connected).toBe(false);
+
+    // Disconnect during handshake settles immediately with "cancelled" and ignores late open
+    const p3 = adapter.connect();
+    expect(sockets).toHaveLength(2);
+    await adapter.disconnect();
+    await expectGameSdkError(p3, "cancelled");
+    sockets[1]!.emitOpen();
+    expect(adapter.connected).toBe(false);
+
+    const beforeDisconnect = expectGameSdkError(adapter.connect(), "cancelled");
+    const coalesced = expectGameSdkError(adapter.connect(), "cancelled");
+    sockets[2]!.emitOpen();
+    await adapter.disconnect();
+    await Promise.all([beforeDisconnect, coalesced]);
+  });
+
+  it("cancels a remote handshake even without a close event and keeps auth on its original socket", async () => {
+    const sockets: MockWebSocket[] = [];
+    const adapter = new RemoteGameSdkAdapter({
+      baseUrl: "https://games.pressmake.example",
+      token: "fixture-token",
+      gameId: "g1",
+      timeoutMs: 1_000,
+      wsFactory: (url) => {
+        const ws = new MockWebSocket(url);
+        sockets.push(ws);
+        return ws;
+      },
+    });
+    try {
+      const cancelledBeforeOpen = expectGameSdkError(adapter.rooms.create(), "cancelled");
+      vi.spyOn(sockets[0]!, "close").mockImplementation(() => {});
+      await adapter.disconnect();
+      await cancelledBeforeOpen;
+
+      const staleRequest = expectGameSdkError(adapter.rooms.create(), "cancelled");
+      sockets[1]!.emitOpen();
+      const disconnect = adapter.disconnect();
+      const ongoing = adapter.rooms.create();
+      const connect = adapter.connect();
+      const joined = adapter.rooms.join({ roomId: "room" });
+      const completed = Promise.all([ongoing, connect, joined]);
+      void completed.catch(() => {});
+      expect(adapter.connected).toBe(false);
+      expect(sockets).toHaveLength(3);
+      const current = sockets[2]!;
+      current.emitOpen();
+      await disconnect;
+      await staleRequest;
+      expect(sockets[1]!.sent).toEqual([]);
+      expect(current.sent).toHaveLength(1);
+      const auth = JSON.parse(current.sent[0]!);
+      expect(auth.op).toBe("auth");
+      current.emitJson({ kind: "res", id: auth.id, ok: true });
+
+      await vi.waitFor(() => expect(current.sent).toHaveLength(3));
+      for (const raw of current.sent.slice(1)) {
+        const { id, op } = JSON.parse(raw);
+        expect(["create_room", "join_room"]).toContain(op);
+        current.emitJson({ kind: "res", id, ok: true, data: { roomId: "room" } });
+      }
+      await completed;
+      expect(adapter.connected).toBe(true);
+    } finally {
+      await adapter.disconnect();
+    }
+  });
 });

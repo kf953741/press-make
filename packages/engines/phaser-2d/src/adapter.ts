@@ -800,11 +800,14 @@ async function runEsbuildCancellable(
   let contextPromise: Promise<esbuild.BuildContext> | null = null;
   try {
     contextPromise = esbuild.context(options);
+    contextPromise.catch(() => {});
     ctx = await Promise.race([contextPromise, interruptPromise]);
     if (cancelled) throw makeAbort();
     if (timedOut) throw makeTimeout();
 
-    const result = await Promise.race([ctx.rebuild(), interruptPromise]);
+    const rebuildPromise = ctx.rebuild();
+    rebuildPromise.catch(() => {});
+    const result = await Promise.race([rebuildPromise, interruptPromise]);
     if (cancelled) throw makeAbort();
     if (timedOut) throw makeTimeout();
     return result;
@@ -820,7 +823,18 @@ async function runEsbuildCancellable(
     } else if (contextPromise) {
       // Dispose a late context as soon as it exists, even after staging cleanup has begun.
       const cleanup = contextPromise.then(dispose).catch(() => {});
-      await Promise.race([cleanup, new Promise<void>((resolve) => setTimeout(resolve, 500))]);
+      let disposeTimer: NodeJS.Timeout | undefined;
+      try {
+        await Promise.race([
+          cleanup,
+          new Promise<void>((resolve) => {
+            disposeTimer = setTimeout(resolve, 500);
+            disposeTimer.unref?.();
+          }),
+        ]);
+      } finally {
+        if (disposeTimer) clearTimeout(disposeTimer);
+      }
     }
   }
 }

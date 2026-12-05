@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { access, lstat, readdir, realpath, rm } from "node:fs/promises";
+import { constants as fsConstants } from "node:fs";
+import { access, lstat, readdir, realpath, rm, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { inspectGlbFile, type GlbInspectionReport } from "./glb.js";
@@ -83,10 +84,10 @@ export function parseBlenderVersionOutput(output: string): { version: string; ma
 
 async function isExecutableFile(p: string): Promise<boolean> {
   try {
-    await access(p);
-    const real = await realpath(p);
-    const st = await lstat(real);
-    return st.isFile();
+    const st = await stat(p);
+    if (!st.isFile()) return false;
+    await access(p, process.platform === "win32" ? fsConstants.F_OK : fsConstants.X_OK);
+    return true;
   } catch {
     return false;
   }

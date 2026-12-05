@@ -2045,9 +2045,31 @@ export async function launchGodotEditor(
     });
   });
   await new Promise<void>((resolve, reject) => {
-    child.once("spawn", () => resolve());
-    child.once("error", reject);
+    const onSpawn = () => {
+      child.off("error", onError);
+      resolve();
+    };
+    const onError = (err: Error) => {
+      child.off("spawn", onSpawn);
+      reject(err);
+    };
+    child.once("spawn", onSpawn);
+    child.once("error", onError);
   });
+  const waitForExitWithTimeout = async (timeoutMs: number): Promise<void> => {
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      await Promise.race([
+        exitPromise,
+        new Promise<void>((r) => {
+          timer = setTimeout(r, timeoutMs);
+          timer.unref?.();
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  };
   return {
     pid: child.pid,
     stop: async () => {
@@ -2063,16 +2085,10 @@ export async function launchGodotEditor(
       } catch {
         // ignore
       }
-      await Promise.race([
-        exitPromise,
-        new Promise<void>((r) => setTimeout(r, 2500)),
-      ]);
+      await waitForExitWithTimeout(2500);
       if (!exited) {
         killProcessTree(child.pid, "SIGKILL");
-        await Promise.race([
-          exitPromise,
-          new Promise<void>((r) => setTimeout(r, 1500)),
-        ]);
+        await waitForExitWithTimeout(1500);
       }
       if (!exited) {
         throw new Error(

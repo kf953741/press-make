@@ -142,10 +142,15 @@ export class CodexAppServer {
     number,
     { resolve: (v: unknown) => void; reject: (e: Error) => void; timer: NodeJS.Timeout }
   >();
-  private stdoutBuffer = "";
+  private readonly stdoutParts: string[] = [];
+  private stdoutBytes = 0;
   private stderrTail = "";
   private closed = false;
+  private spawnFailed = false;
+  private exitDrainTimer: NodeJS.Timeout | null = null;
+  private stdoutEofTimer: NodeJS.Timeout | null = null;
   private stopPromise: Promise<void> | null = null;
+  private static readonly MAX_STDOUT_FRAME_BYTES = 16 * 1024 * 1024;
 
   constructor(
     binaryPath: string,
@@ -174,16 +179,30 @@ export class CodexAppServer {
       detached: process.platform !== "win32",
     });
 
+    this.child.stdin.on("error", (err) => {
+      if (this.closed || !this.child.pid) return;
+      this.failAll(`Codex app-server stdin error: ${err.message}`);
+      void this.stop();
+    });
+
     this.child.stdout.setEncoding("utf8");
     this.child.stdout.on("data", (chunk: string) => {
-      this.stdoutBuffer += chunk;
-      const lines = this.stdoutBuffer.split("\n");
-      this.stdoutBuffer = lines.pop() ?? "";
-      for (const rawLine of lines) {
-        const line = rawLine.trim();
-        if (!line) continue;
-        this.handleLine(line);
-      }
+      this.consumeStdout(chunk);
+    });
+    this.child.stdout.once("end", () => {
+      if (this.closed) return;
+      this.stdoutEofTimer = setTimeout(() => {
+        this.stdoutEofTimer = null;
+        if (!this.closed) {
+          this.flushTrailingStdout();
+          this.failAll("Codex app-server protocol stdout closed unexpectedly");
+        }
+      }, 150);
+      this.stdoutEofTimer.unref?.();
+    });
+    this.child.stdout.once("error", (err) => {
+      if (this.closed) return;
+      this.failAll(`Codex app-server stdout error: ${err.message}`);
     });
 
     this.child.stderr.setEncoding("utf8");
@@ -191,15 +210,61 @@ export class CodexAppServer {
       this.stderrTail = (this.stderrTail + chunk).slice(-2000);
     });
 
-    this.child.once("error", (err) => {
-      this.failAll(`Codex app-server spawn error: ${err.message}`);
+    this.child.on("error", (err) => {
+      this.spawnFailed = this.child.pid === undefined;
+      this.failAll(`Codex app-server ${this.spawnFailed ? "spawn" : "process"} error: ${err.message}`);
     });
 
-    this.child.once("close", (code, signal) => {
+    const finalizeExit = (code: number | null, signal: NodeJS.Signals | null) => {
+      if (this.closed) return;
+      this.flushTrailingStdout();
       const detail = signal ? `signal ${signal}` : `exit code ${code ?? "unknown"}`;
       const suffix = this.stderrTail.trim() ? ` (${this.stderrTail.trim().slice(-240)})` : "";
       this.failAll(`Codex app-server exited with ${detail}${suffix}`);
+    };
+
+    this.child.once("exit", (code, signal) => {
+      if (this.closed) return;
+      // Descendant processes may hold inherited stdio pipes open; drain briefly then settle once.
+      this.exitDrainTimer = setTimeout(() => {
+        this.exitDrainTimer = null;
+        finalizeExit(code, signal);
+      }, 250);
+      this.exitDrainTimer.unref?.();
     });
+
+    this.child.once("close", (code, signal) => {
+      finalizeExit(code, signal);
+    });
+  }
+
+  private flushTrailingStdout(): void {
+    if (this.stdoutParts.length === 0) return;
+    const line = this.stdoutParts.join("").trim();
+    this.stdoutParts.length = 0;
+    this.stdoutBytes = 0;
+    if (line) this.handleLine(line);
+  }
+
+  private consumeStdout(chunk: string): void {
+    const parts = chunk.split("\n");
+    for (const [index, part] of parts.entries()) {
+      if (this.closed) return;
+      this.stdoutBytes += Buffer.byteLength(part);
+      if (this.stdoutBytes > CodexAppServer.MAX_STDOUT_FRAME_BYTES) {
+        this.stdoutParts.length = 0;
+        this.stdoutBytes = 0;
+        this.failAll("Codex app-server stdout frame exceeded 16 MiB limit");
+        void this.stop();
+        return;
+      }
+      if (part) this.stdoutParts.push(part);
+      if (index === parts.length - 1) break;
+      const line = this.stdoutParts.join("").trim();
+      this.stdoutParts.length = 0;
+      this.stdoutBytes = 0;
+      if (line) this.handleLine(line);
+    }
   }
 
   private handleLine(line: string): void {
@@ -281,6 +346,14 @@ export class CodexAppServer {
   private failAll(message: string): void {
     if (this.closed) return;
     this.closed = true;
+    if (this.exitDrainTimer) {
+      clearTimeout(this.exitDrainTimer);
+      this.exitDrainTimer = null;
+    }
+    if (this.stdoutEofTimer) {
+      clearTimeout(this.stdoutEofTimer);
+      this.stdoutEofTimer = null;
+    }
     for (const [, waiter] of this.pending) {
       clearTimeout(waiter.timer);
       waiter.reject(new Error(message));
@@ -328,6 +401,7 @@ export class CodexAppServer {
         this.pending.delete(id);
         reject(new Error(`Codex RPC "${method}" timed out after ${timeoutMs}ms`));
       }, timeoutMs);
+      timer.unref?.();
       this.pending.set(id, {
         resolve: resolve as (v: unknown) => void,
         reject,
@@ -360,9 +434,10 @@ export class CodexAppServer {
         // ignore
       }
       const pid = this.child.pid;
+      if (this.spawnFailed) return;
       const waitForClose = (timeoutMs: number) =>
         new Promise<boolean>((resolve) => {
-          if (this.child.exitCode !== null || this.child.signalCode !== null) {
+          if (this.spawnFailed || this.child.exitCode !== null || this.child.signalCode !== null) {
             resolve(true);
             return;
           }
@@ -374,6 +449,7 @@ export class CodexAppServer {
             this.child.off("close", onClose);
             resolve(false);
           }, timeoutMs);
+          timer.unref?.();
           this.child.once("close", onClose);
         });
       try {

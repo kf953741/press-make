@@ -709,20 +709,30 @@ Object.defineProperty(globalThis, "__PRESSMAKE_GAME_SERVICES__", { value: Object
 
   // Deny ALL HTTP CONNECT proxy tunnels (HTTPS / WSS / WebTransport / raw tunnels)
   server.on("connect", (req, socket) => {
+    socket.on("error", () => {
+      socket.destroy();
+    });
     recordBlockedEgress(`Blocked proxied outbound CONNECT tunnel: ${req.url ?? "<unknown>"}`);
-    socket.write(
-      `HTTP/1.1 403 Forbidden\r\nContent-Security-Policy: ${STRICT_OFFLINE_CSP}\r\nConnection: close\r\n\r\n`,
-    );
-    socket.destroy();
+    if (!socket.destroyed) {
+      socket.write(
+        `HTTP/1.1 403 Forbidden\r\nContent-Security-Policy: ${STRICT_OFFLINE_CSP}\r\nConnection: close\r\n\r\n`,
+      );
+      socket.destroy();
+    }
   });
 
   // Deny ALL WebSocket / protocol upgrades (even same-port)
   server.on("upgrade", (req, socket) => {
+    socket.on("error", () => {
+      socket.destroy();
+    });
     recordBlockedEgress(`Blocked WebSocket/protocol upgrade: ${req.url ?? "<unknown>"}`);
-    socket.write(
-      `HTTP/1.1 403 Forbidden\r\nContent-Security-Policy: ${STRICT_OFFLINE_CSP}\r\nConnection: close\r\n\r\n`,
-    );
-    socket.destroy();
+    if (!socket.destroyed) {
+      socket.write(
+        `HTTP/1.1 403 Forbidden\r\nContent-Security-Policy: ${STRICT_OFFLINE_CSP}\r\nConnection: close\r\n\r\n`,
+      );
+      socket.destroy();
+    }
   });
 
   let closePromise: Promise<void> | undefined;

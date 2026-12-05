@@ -156,9 +156,11 @@ export function extractZipEntries(zipBuf: Buffer): Map<string, Buffer> {
     );
   }
 
+  const MAX_ZIP_TOTAL_EXTRACTED_BYTES = 512 * 1024 * 1024;
   const out = new Map<string, Buffer>();
   let cdPos = cdOffset;
   let parsedCentralCount = 0;
+  let totalExtractedBytes = 0;
 
   while (cdPos < cdOffset + cdSize) {
     if (cdPos + 46 > cdOffset + cdSize) {
@@ -226,15 +228,35 @@ export function extractZipEntries(zipBuf: Buffer): Map<string, Buffer> {
       throw new Error(`ZIP Local vs Central Directory header mismatch for ${safeName}`);
     }
 
+    if (
+      cdUncompSize > MAX_ZIP_TOTAL_EXTRACTED_BYTES ||
+      totalExtractedBytes + cdUncompSize > MAX_ZIP_TOTAL_EXTRACTED_BYTES
+    ) {
+      throw new Error(
+        `ZIP extracted payload exceeds maximum allowed size (${MAX_ZIP_TOTAL_EXTRACTED_BYTES} bytes) at ${safeName}`,
+      );
+    }
+
     const raw = zipBuf.subarray(dataStart, dataEnd);
-    const data =
-      cdMethod === 0
-        ? Buffer.from(raw)
-        : cdMethod === 8
-          ? inflateRawSync(raw)
-          : (() => {
-              throw new Error(`Unsupported ZIP compression method ${cdMethod} for ${safeName}`);
-            })();
+    let data: Buffer;
+    if (cdMethod === 0) {
+      if (cdCompSize !== cdUncompSize) {
+        throw new Error(`ZIP stored size mismatch for ${safeName}`);
+      }
+      data = Buffer.from(raw);
+    } else if (cdMethod === 8) {
+      try {
+        data = inflateRawSync(raw, { maxOutputLength: Math.max(1, cdUncompSize) });
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException | null)?.code;
+        if (code === "ERR_BUFFER_TOO_LARGE") {
+          throw new Error(`ZIP entry ${safeName} exceeded declared uncompressed size (${cdUncompSize} bytes)`);
+        }
+        throw err;
+      }
+    } else {
+      throw new Error(`Unsupported ZIP compression method ${cdMethod} for ${safeName}`);
+    }
     if (data.byteLength !== cdUncompSize) {
       throw new Error(`ZIP uncompressed size mismatch for ${safeName}`);
     }
@@ -242,6 +264,7 @@ export function extractZipEntries(zipBuf: Buffer): Map<string, Buffer> {
       throw new Error(`ZIP CRC-32 mismatch for ${safeName}`);
     }
 
+    totalExtractedBytes += data.byteLength;
     out.set(safeName, data);
     parsedCentralCount++;
     cdPos = cdNext;

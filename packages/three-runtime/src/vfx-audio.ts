@@ -501,7 +501,13 @@ export function createLayeredAudioEngine(
     },
     reset() {
       transientCount = peakDelta = previousPeak = lastWind = lastSurf = 0;
-      for (const oscillator of scheduled) oscillator.stop();
+      for (const oscillator of scheduled) {
+        try {
+          oscillator.stop();
+        } catch {
+          // Oscillator may have already ended or its AudioContext closed.
+        }
+      }
       scheduled.clear();
       if (ctx) for (const layer of [windGain, surfGain, boostGain]) {
         layer?.gain.cancelScheduledValues(ctx.currentTime);
@@ -515,6 +521,21 @@ export function createLayeredAudioEngine(
     },
     dispose() {
       unsubscribe();
+      for (const oscillator of scheduled) {
+        try {
+          oscillator.stop();
+        } catch {
+          // ignore
+        }
+      }
+      scheduled.clear();
+      master = null;
+      windGain = null;
+      windFilter = null;
+      surfGain = null;
+      surfFilter = null;
+      boostGain = null;
+      analyser = null;
       if (ctx) {
         void ctx.close().catch(() => {});
         ctx = null;

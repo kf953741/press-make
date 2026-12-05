@@ -134,6 +134,7 @@ async function openPlaywrightSessionPage(
         ...chromiumRenderingArgs(params.requiresWebGL, options.requireHardware3D),
       ],
     });
+    signal.throwIfAborted();
 
     const context = await browser.newContext({
       viewport: { width: vp.width, height: vp.height },
@@ -142,6 +143,7 @@ async function openPlaywrightSessionPage(
       serviceWorkers: "block",
       acceptDownloads: false,
     });
+    signal.throwIfAborted();
 
     await context.route("**/*", async (route) => {
       const reqUrl = route.request().url();

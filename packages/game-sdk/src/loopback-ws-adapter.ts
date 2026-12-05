@@ -97,6 +97,8 @@ export class LoopbackWsGameSdkAdapter implements GameSdkTransportAdapter {
 
   private ws: WebSocketLike | null = null;
   private _connected = false;
+  private connectPromise: Promise<void> | null = null;
+  private abortPendingConnect: (() => void) | null = null;
   private reqCounter = 0;
   private readonly pending = new Map<string, PendingRpc>();
   private currentRoomState: RoomState | null = null;
@@ -284,6 +286,7 @@ export class LoopbackWsGameSdkAdapter implements GameSdkTransportAdapter {
   }
 
   async connect(): Promise<void> {
+    if (this.connectPromise) return this.connectPromise;
     if (this._connected && this.ws) return;
     const connectUrl = new URL(this.validatedUrl.toString());
     if (this.token) connectUrl.searchParams.set("token", this.token);
@@ -294,13 +297,18 @@ export class LoopbackWsGameSdkAdapter implements GameSdkTransportAdapter {
     const ws = this.wsFactory(connectUrl.toString());
     this.ws = ws;
 
-    await new Promise<void>((resolve, reject) => {
+    const pending = new Promise<void>((resolve, reject) => {
       let settled = false;
       const timer = setTimeout(() => {
         if (settled) return;
         settled = true;
         cleanupHandshake();
-        ws.close(1000, "connect timeout");
+        if (this.ws === ws) this.ws = null;
+        try {
+          ws.close(1000, "connect timeout");
+        } catch {
+          // Ignore close errors on timeout.
+        }
         reject(new PressMakeGameSdkError("timeout", "Timed out connecting to loopback WebSocket"));
       }, this.timeoutMs);
 
@@ -309,6 +317,17 @@ export class LoopbackWsGameSdkAdapter implements GameSdkTransportAdapter {
         settled = true;
         clearTimeout(timer);
         cleanupHandshake();
+        if (this.ws !== ws) {
+          try {
+            ws.close(1000, "stale connect");
+          } catch {
+            // Ignore close errors on stale socket.
+          }
+          reject(
+            new PressMakeGameSdkError("cancelled", "Loopback WebSocket client disconnected during connect"),
+          );
+          return;
+        }
         this._connected = true;
         ws.addEventListener("message", this.handleMessage);
         ws.addEventListener("close", this.handleClose);
@@ -320,6 +339,12 @@ export class LoopbackWsGameSdkAdapter implements GameSdkTransportAdapter {
         settled = true;
         clearTimeout(timer);
         cleanupHandshake();
+        if (this.ws === ws) this.ws = null;
+        try {
+          ws.close(1000, "connection failed");
+        } catch {
+          // The transport may already have closed.
+        }
         reject(
           new PressMakeGameSdkError("connection_closed", "Failed to connect to loopback WebSocket", {
             cause: err,
@@ -332,6 +357,7 @@ export class LoopbackWsGameSdkAdapter implements GameSdkTransportAdapter {
         settled = true;
         clearTimeout(timer);
         cleanupHandshake();
+        if (this.ws === ws) this.ws = null;
         const code: GameSdkErrorCode = ev.code === 4001 ? "unauthorized" : "connection_closed";
         reject(
           new PressMakeGameSdkError(
@@ -341,26 +367,54 @@ export class LoopbackWsGameSdkAdapter implements GameSdkTransportAdapter {
         );
       };
 
+      const onDisconnectAbort = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        cleanupHandshake();
+        reject(new PressMakeGameSdkError("cancelled", "Loopback WebSocket client disconnected"));
+      };
+
       const cleanupHandshake = () => {
+        if (this.abortPendingConnect === onDisconnectAbort) {
+          this.abortPendingConnect = null;
+        }
         ws.removeEventListener("open", onOpen);
         ws.removeEventListener("error", onError);
         ws.removeEventListener("close", onEarlyClose);
       };
 
+      this.abortPendingConnect = onDisconnectAbort;
       ws.addEventListener("open", onOpen);
       ws.addEventListener("error", onError);
       ws.addEventListener("close", onEarlyClose);
+    }).then(() => {
+      if (this.ws !== ws) {
+        throw new PressMakeGameSdkError("cancelled", "Loopback WebSocket client disconnected during connect");
+      }
     });
+
+    this.connectPromise = pending;
+    try {
+      await pending;
+    } finally {
+      if (this.connectPromise === pending) {
+        this.connectPromise = null;
+      }
+    }
   }
 
   async disconnect(): Promise<void> {
     const ws = this.ws;
     this.ws = null;
     this._connected = false;
+    this.connectPromise = null;
+    const abortConnect = this.abortPendingConnect;
+    this.abortPendingConnect = null;
+    abortConnect?.();
     this.rejectAllPending(
       new PressMakeGameSdkError("cancelled", "Loopback WebSocket client disconnected"),
     );
-    this.setCurrentRoom(null);
     if (ws) {
       ws.removeEventListener("message", this.handleMessage);
       ws.removeEventListener("close", this.handleClose);
@@ -370,6 +424,7 @@ export class LoopbackWsGameSdkAdapter implements GameSdkTransportAdapter {
         // Ignore already-closed sockets.
       }
     }
+    this.setCurrentRoom(null);
   }
 
   private readonly handleMessage = (event: WebSocketMessageEventLike): void => {
@@ -420,6 +475,8 @@ export class LoopbackWsGameSdkAdapter implements GameSdkTransportAdapter {
   };
 
   private readonly handleClose = (event: WebSocketCloseEventLike): void => {
+    this.ws?.removeEventListener("message", this.handleMessage);
+    this.ws?.removeEventListener("close", this.handleClose);
     this._connected = false;
     this.ws = null;
     const code: GameSdkErrorCode = event.code === 4001 ? "unauthorized" : "connection_closed";

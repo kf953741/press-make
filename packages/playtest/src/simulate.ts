@@ -995,6 +995,7 @@ export async function runMultiSeedSimulation(
         `Failed to launch sandboxed Chromium for multi-seed simulation: ${err instanceof Error ? err.message : String(err)}`,
       );
     }
+    params.signal?.throwIfAborted();
 
     const perSeed: SeedSimulationResult[] = [];
     for (const seed of seeds) {

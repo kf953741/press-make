@@ -1,4 +1,4 @@
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import {
@@ -36,6 +36,7 @@ export class DesktopGodotService {
   private saveSettingsQueue: Promise<unknown> = Promise.resolve();
   private installController: AbortController | null = null;
   private activeInstallPromise: Promise<void> | null = null;
+  private startingInstallPromise: Promise<GodotTemplateInstallStatus> | null = null;
   private installStatus: GodotTemplateInstallStatus = {
     state: "idle",
     receivedBytes: 0,
@@ -44,6 +45,7 @@ export class DesktopGodotService {
   private readonly openEditors = new Map<string, GodotEditorHandle>();
   private readonly editorOperations = new Map<string, Promise<unknown>>();
   private disposed = false;
+  private disposal: Promise<void> | null = null;
 
   constructor(private readonly settingsFilePath: string) {}
 
@@ -78,8 +80,13 @@ export class DesktopGodotService {
     const save = this.saveSettingsQueue.catch(() => {}).then(async () => {
       await mkdir(path.dirname(this.settingsFilePath), { recursive: true });
       const tmp = `${this.settingsFilePath}.tmp-${randomUUID()}`;
-      await writeFile(tmp, `${JSON.stringify(payload, null, 2)}\n`, "utf8");
-      await rename(tmp, this.settingsFilePath);
+      try {
+        await writeFile(tmp, `${JSON.stringify(payload, null, 2)}\n`, "utf8");
+        await rename(tmp, this.settingsFilePath);
+      } catch (err) {
+        await unlink(tmp).catch(() => {});
+        throw err;
+      }
     });
     this.saveSettingsQueue = save;
     await save;
@@ -98,110 +105,137 @@ export class DesktopGodotService {
   }
 
   async cancelInstall(): Promise<GodotTemplateInstallStatus> {
-    if (this.installController && this.installStatus.state === "running") {
-      const ac = this.installController;
-      const pending = this.activeInstallPromise;
+    const starting = this.startingInstallPromise;
+    const active = this.activeInstallPromise;
+    const ac = this.installController;
+    if (ac) {
       this.installController = null;
-      ac.abort();
       this.installStatus = {
         ...this.installStatus,
         state: "cancelled",
       };
-      if (pending) {
-        await pending.catch(() => {});
-      }
+      ac.abort();
     }
+    await Promise.allSettled([starting, active]);
     return this.getInstallStatus();
   }
 
   async startWebTemplatesInstall(overridePath?: string): Promise<GodotTemplateInstallStatus> {
+    if (this.disposed) {
+      throw new Error("Godot service is shutting down");
+    }
     if (this.installStatus.state === "running") {
       return this.getInstallStatus();
     }
-    if (this.activeInstallPromise) {
-      await this.activeInstallPromise.catch(() => {});
+    if (this.startingInstallPromise) {
+      return this.startingInstallPromise;
     }
-    const status = await this.probeStatus(overridePath);
-    if (!status.found || !status.version) {
-      throw new Error(status.details ?? "未检测到本机 Godot 4，无法下载 Web 导出模板。");
-    }
-    if (status.problem !== null) {
-      throw new Error(status.details ?? `当前 Godot 构建不支持自动下载 Web 模板（${status.problem}）。`);
-    }
-    if (status.webTemplatesInstalled) {
+    const ac = new AbortController();
+    this.installController = ac;
+    const startTask = (async (): Promise<GodotTemplateInstallStatus> => {
+      if (this.activeInstallPromise) {
+        await this.activeInstallPromise.catch(() => {});
+      }
+      if (this.disposed) {
+        throw new Error("Godot service is shutting down");
+      }
+      if (ac.signal.aborted) return this.getInstallStatus();
+      const status = await this.probeStatus(overridePath);
+      if (this.disposed) {
+        throw new Error("Godot service is shutting down");
+      }
+      if (ac.signal.aborted) return this.getInstallStatus();
+      if (!status.found || !status.version) {
+        throw new Error(status.details ?? "未检测到本机 Godot 4，无法下载 Web 导出模板。");
+      }
+      if (status.problem !== null) {
+        throw new Error(status.details ?? `当前 Godot 构建不支持自动下载 Web 模板（${status.problem}）。`);
+      }
+      if (status.webTemplatesInstalled) {
+        this.installController = null;
+        this.installStatus = {
+          state: "done",
+          version: status.version,
+          receivedBytes: 0,
+          totalBytes: 0,
+        };
+        return this.getInstallStatus();
+      }
+      if (!status.templatesFolder) {
+        throw new Error("无法确定 Godot Web 导出模板安装目录。");
+      }
+
       this.installStatus = {
-        state: "done",
+        state: "running",
         version: status.version,
         receivedBytes: 0,
         totalBytes: 0,
       };
-      return this.getInstallStatus();
-    }
-    if (!status.templatesFolder) {
-      throw new Error("无法确定 Godot Web 导出模板安装目录。");
-    }
 
-    const ac = new AbortController();
-    this.installController = ac;
-    this.installStatus = {
-      state: "running",
-      version: status.version,
-      receivedBytes: 0,
-      totalBytes: 0,
-    };
-
-    const targetVersion = status.version;
-    const targetFolder = status.templatesFolder;
-    const task = installGodotWebTemplates(targetVersion, {
-      folder: targetFolder,
-      signal: ac.signal,
-      onProgress: (p) => {
-        if (this.installController !== ac) return;
-        this.installStatus = {
-          state: "running",
-          version: targetVersion,
-          receivedBytes: p.receivedBytes,
-          totalBytes: p.totalBytes,
-          ...(p.currentFile ? { currentFile: p.currentFile } : {}),
-        };
-      },
-    })
-      .then(
-        (res) => {
+      const targetVersion = status.version;
+      const targetFolder = status.templatesFolder;
+      const task = installGodotWebTemplates(targetVersion, {
+        folder: targetFolder,
+        signal: ac.signal,
+        onProgress: (p) => {
           if (this.installController !== ac) return;
-          this.installController = null;
           this.installStatus = {
-            state: "done",
+            state: "running",
             version: targetVersion,
-            receivedBytes: res.totalBytes,
-            totalBytes: res.totalBytes,
+            receivedBytes: p.receivedBytes,
+            totalBytes: p.totalBytes,
+            ...(p.currentFile ? { currentFile: p.currentFile } : {}),
           };
         },
-        (err) => {
-          if (this.installController !== ac) return;
-          this.installController = null;
-          if (ac.signal.aborted) {
+      })
+        .then(
+          (res) => {
+            if (this.installController !== ac) return;
+            this.installController = null;
+            this.installStatus = {
+              state: "done",
+              version: targetVersion,
+              receivedBytes: res.totalBytes,
+              totalBytes: res.totalBytes,
+            };
+          },
+          (err) => {
+            if (this.installController !== ac) return;
+            this.installController = null;
+            if (ac.signal.aborted) {
+              this.installStatus = {
+                ...this.installStatus,
+                state: "cancelled",
+              };
+              return;
+            }
             this.installStatus = {
               ...this.installStatus,
-              state: "cancelled",
+              state: "failed",
+              error: (err instanceof Error ? err.message : String(err)).slice(0, 300),
             };
-            return;
+          },
+        )
+        .finally(() => {
+          if (this.activeInstallPromise === task) {
+            this.activeInstallPromise = null;
           }
-          this.installStatus = {
-            ...this.installStatus,
-            state: "failed",
-            error: (err instanceof Error ? err.message : String(err)).slice(0, 300),
-          };
-        },
-      )
-      .finally(() => {
-        if (this.activeInstallPromise === task) {
-          this.activeInstallPromise = null;
-        }
-      });
-    this.activeInstallPromise = task;
+        });
+      this.activeInstallPromise = task;
 
-    return this.getInstallStatus();
+      return this.getInstallStatus();
+    })();
+    this.startingInstallPromise = startTask;
+    try {
+      return await startTask;
+    } finally {
+      if (this.startingInstallPromise === startTask) {
+        this.startingInstallPromise = null;
+      }
+      if (this.installController === ac && !this.activeInstallPromise) {
+        this.installController = null;
+      }
+    }
   }
 
   private editorKey(projectDir: string): string {
@@ -236,7 +270,12 @@ export class DesktopGodotService {
         throw new Error("未检测到本机 Godot 4，请先安装或指定 Godot 可执行文件路径。");
       }
       await this.stopEditor(key);
+      if (this.disposed) throw new Error("Godot service is shutting down");
       const handle = await launchGodotEditor(status.executablePath, projectDir);
+      if (this.disposed) {
+        await handle.stop().catch(() => {});
+        throw new Error("Godot service is shutting down");
+      }
       this.openEditors.set(key, handle);
       return {
         started: true,
@@ -258,9 +297,9 @@ export class DesktopGodotService {
     ));
   }
 
-  dispose(): void {
+  dispose(): Promise<void> {
     this.disposed = true;
-    void this.cancelInstall();
-    void this.stopEditorsForProject();
+    return this.disposal ??= Promise.allSettled([this.cancelInstall(), this.stopEditorsForProject()])
+      .then(() => {});
   }
 }

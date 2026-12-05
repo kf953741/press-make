@@ -811,12 +811,14 @@ export async function exportGodotDesktop(
       const buildWorkDir = await mkdtemp(
         path.join(os.tmpdir(), `pm-godot-native-build-${randomUUID().slice(0, 8)}-`),
       );
-      const stageOutDir = await mkdtemp(
-        path.join(outParent, `.pm-godot-native-out-${randomUUID().slice(0, 8)}-`),
-      );
+      let stageOutDir: string | undefined;
       let stagePromoted = false;
 
       try {
+        const stagedOut = await mkdtemp(
+          path.join(outParent, `.pm-godot-native-out-${randomUUID().slice(0, 8)}-`),
+        );
+        stageOutDir = stagedOut;
         await copyWorkspaceNoSymlinks(canonicalSourceDir, buildWorkDir, opts.signal);
 
         const projectFileStat = await lstat(path.join(buildWorkDir, "project.godot")).catch(() => null);
@@ -963,7 +965,7 @@ export async function exportGodotDesktop(
         };
       } finally {
         await rm(buildWorkDir, { recursive: true, force: true }).catch(() => {});
-        if (!stagePromoted) {
+        if (!stagePromoted && stageOutDir) {
           await rm(stageOutDir, { recursive: true, force: true }).catch(() => {});
         }
       }

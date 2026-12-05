@@ -93,7 +93,8 @@ export class RemoteGameSdkAdapter implements GameSdkTransportAdapter {
 
   private _connected = false;
   private ws: WebSocketLike | null = null;
-  private wsReadyPromise: Promise<void> | null = null;
+  private wsReadyPromise: Promise<WebSocketLike> | null = null;
+  private abortPendingConnect: (() => void) | null = null;
   private reqCounter = 0;
   private readonly pending = new Map<string, PendingRpc>();
   private currentRoomState: RoomState | null = null;
@@ -147,29 +148,23 @@ export class RemoteGameSdkAdapter implements GameSdkTransportAdapter {
         return adapter.playerId;
       },
       async create(opts?: CreateRoomOptions): Promise<RoomState> {
-        await adapter.ensureWsConnected();
         const maxPlayers = validateMaxPlayers(opts?.maxPlayers);
-        const room = (await adapter.wsRequest("create_room", {
+        return adapter.requestRoom("create_room", {
           maxPlayers,
           playerName: validatePlayerName(opts?.playerName, adapter.playerName),
           ...(opts?.metadata !== undefined ? { metadata: opts.metadata } : {}),
-        })) as RoomState;
-        adapter.setCurrentRoom(room);
-        return room;
+        });
       },
       async join(opts: JoinRoomOptions): Promise<RoomState> {
         if (!opts.roomId && !opts.code) {
           throw new PressMakeGameSdkError("invalid_option", "join requires either roomId or code");
         }
-        await adapter.ensureWsConnected();
-        const room = (await adapter.wsRequest("join_room", {
+        return adapter.requestRoom("join_room", {
           ...(opts.roomId !== undefined ? { roomId: opts.roomId } : {}),
           ...(opts.code !== undefined ? { code: opts.code.trim().toUpperCase() } : {}),
           playerName: validatePlayerName(opts.playerName, adapter.playerName),
           ...(opts.metadata !== undefined ? { metadata: opts.metadata } : {}),
-        })) as RoomState;
-        adapter.setCurrentRoom(room);
-        return room;
+        });
       },
       async leave(): Promise<void> {
         if (!adapter.currentRoomState) return;
@@ -308,6 +303,10 @@ export class RemoteGameSdkAdapter implements GameSdkTransportAdapter {
   }
 
   async connect(): Promise<void> {
+    if (this.wsReadyPromise) {
+      await this.wsReadyPromise;
+      return;
+    }
     this._connected = true;
   }
 
@@ -316,8 +315,8 @@ export class RemoteGameSdkAdapter implements GameSdkTransportAdapter {
     this.wsReadyPromise = null;
     const ws = this.ws;
     this.ws = null;
+    this.abortPendingConnect?.();
     this.rejectAllPending(new PressMakeGameSdkError("cancelled", "Remote client disconnected"));
-    this.setCurrentRoom(null);
     if (ws) {
       ws.removeEventListener("message", this.handleWsMessage);
       ws.removeEventListener("close", this.handleWsClose);
@@ -327,6 +326,7 @@ export class RemoteGameSdkAdapter implements GameSdkTransportAdapter {
         // Ignore already-closed sockets.
       }
     }
+    this.setCurrentRoom(null);
   }
 
   private buildEndpoint(relativePath: string): string {
@@ -501,9 +501,17 @@ export class RemoteGameSdkAdapter implements GameSdkTransportAdapter {
     return parsed as T;
   }
 
-  private async ensureWsConnected(): Promise<void> {
-    if (this.ws && this._connected) return;
+  private async requestRoom(op: "create_room" | "join_room", payload: Record<string, unknown>): Promise<RoomState> {
+    const ws = await this.ensureWsConnected();
+    const room = (await this.wsRequest(op, payload, ws)) as RoomState;
+    if (this.ws !== ws) throw this.createError("cancelled", "Remote client disconnected during room request");
+    this.setCurrentRoom(room);
+    return room;
+  }
+
+  private async ensureWsConnected(): Promise<WebSocketLike> {
     if (this.wsReadyPromise) return this.wsReadyPromise;
+    if (this.ws && this._connected) return this.ws;
 
     const factory: WebSocketFactory =
       this.wsFactory ??
@@ -519,7 +527,7 @@ export class RemoteGameSdkAdapter implements GameSdkTransportAdapter {
       });
 
     this._connected = false;
-    this.wsReadyPromise = (async () => {
+    const pendingReady = (async () => {
       const ws = factory(this.wsUrl.toString());
       this.ws = ws;
       try {
@@ -542,6 +550,10 @@ export class RemoteGameSdkAdapter implements GameSdkTransportAdapter {
             settled = true;
             clearTimeout(timer);
             cleanup();
+            if (this.ws !== ws) {
+              reject(this.createError("cancelled", "Remote client disconnected during connect"));
+              return;
+            }
             ws.addEventListener("message", this.handleWsMessage);
             ws.addEventListener("close", this.handleWsClose);
             resolve();
@@ -553,12 +565,27 @@ export class RemoteGameSdkAdapter implements GameSdkTransportAdapter {
             cleanup();
             reject(this.createError("offline", "Remote WebSocket connection failed", { cause: err }));
           };
+          const rejectHandshake = (error: PressMakeGameSdkError) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            cleanup();
+            reject(error);
+          };
+          const onEarlyClose = (event: WebSocketCloseEventLike) => rejectHandshake(
+            this.createError(event.code === 4001 ? "unauthorized" : "connection_closed", "Remote WebSocket closed before opening"),
+          );
+          const onDisconnect = () => rejectHandshake(this.createError("cancelled", "Remote client disconnected during connect"));
           const cleanup = () => {
+            if (this.abortPendingConnect === onDisconnect) this.abortPendingConnect = null;
             ws.removeEventListener("open", onOpen);
             ws.removeEventListener("error", onError);
+            ws.removeEventListener("close", onEarlyClose);
           };
+          this.abortPendingConnect = onDisconnect;
           ws.addEventListener("open", onOpen);
           ws.addEventListener("error", onError);
+          ws.addEventListener("close", onEarlyClose);
         });
 
         await this.wsRequest("auth", {
@@ -566,19 +593,23 @@ export class RemoteGameSdkAdapter implements GameSdkTransportAdapter {
           gameId: this.gameId,
           playerId: this.playerId,
           playerName: this.playerName,
-        });
-        this._connected = true;
-      } catch (err) {
-        this._connected = false;
-        if (this.ws === ws) {
-          this.ws = null;
+        }, ws);
+        if (this.ws !== ws) {
+          throw this.createError("cancelled", "Remote client disconnected during authentication");
         }
-        ws.removeEventListener("message", this.handleWsMessage);
-        ws.removeEventListener("close", this.handleWsClose);
-        try {
-          ws.close(1000, "auth failed");
-        } catch {
-          // Ignore close errors.
+        this._connected = true;
+        return ws;
+      } catch (err) {
+        if (this.ws === ws) {
+          this._connected = false;
+          this.ws = null;
+          ws.removeEventListener("message", this.handleWsMessage);
+          ws.removeEventListener("close", this.handleWsClose);
+          try {
+            ws.close(1000, "auth failed");
+          } catch {
+            // Ignore close errors.
+          }
         }
         if (err instanceof PressMakeGameSdkError) {
           throw this.createError(err.code, err.message, {
@@ -590,11 +621,13 @@ export class RemoteGameSdkAdapter implements GameSdkTransportAdapter {
       }
     })();
 
+    this.wsReadyPromise = pendingReady;
     try {
-      await this.wsReadyPromise;
-    } catch (err) {
-      this.wsReadyPromise = null;
-      throw err;
+      return await pendingReady;
+    } finally {
+      if (this.wsReadyPromise === pendingReady) {
+        this.wsReadyPromise = null;
+      }
     }
   }
 
@@ -652,6 +685,8 @@ export class RemoteGameSdkAdapter implements GameSdkTransportAdapter {
   };
 
   private readonly handleWsClose = (event: WebSocketCloseEventLike): void => {
+    this.ws?.removeEventListener("message", this.handleWsMessage);
+    this.ws?.removeEventListener("close", this.handleWsClose);
     this._connected = false;
     this.ws = null;
     this.wsReadyPromise = null;
@@ -662,8 +697,12 @@ export class RemoteGameSdkAdapter implements GameSdkTransportAdapter {
     this.setCurrentRoom(null);
   };
 
-  private wsRequest(op: string, payload: Record<string, unknown>): Promise<unknown> {
-    if (!this.ws) {
+  private wsRequest(op: string, payload: Record<string, unknown>, expectedSocket?: WebSocketLike): Promise<unknown> {
+    const ws = this.ws;
+    if (expectedSocket && ws !== expectedSocket) {
+      return Promise.reject(this.createError("cancelled", "Remote client disconnected during request"));
+    }
+    if (!ws) {
       return Promise.reject(this.createError("not_connected", "Remote WebSocket is not connected"));
     }
     const id = `rem_${++this.reqCounter}`;
@@ -675,7 +714,7 @@ export class RemoteGameSdkAdapter implements GameSdkTransportAdapter {
       }, this.timeoutMs);
       this.pending.set(id, { resolve, reject, timer });
       try {
-        this.ws!.send(frame);
+        ws.send(frame);
       } catch (err) {
         clearTimeout(timer);
         this.pending.delete(id);

@@ -1,7 +1,7 @@
 import { execFile, execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { closeSync, mkdirSync, openSync, readdirSync, statSync, unlinkSync } from "node:fs";
-import { access, lstat, readFile, realpath } from "node:fs/promises";
+import { closeSync, constants as fsConstants, mkdirSync, openSync, readdirSync, statSync, unlinkSync } from "node:fs";
+import { access, readFile, realpath, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -234,9 +234,9 @@ function compareSemver(a: string | null, b: string | null): number {
 
 async function isExecutableFile(filePath: string): Promise<boolean> {
   try {
-    const st = await lstat(filePath);
-    if (st.isDirectory()) return false;
-    await access(filePath);
+    const st = await stat(filePath);
+    if (!st.isFile()) return false;
+    await access(filePath, process.platform === "win32" ? fsConstants.F_OK : fsConstants.X_OK);
     return true;
   } catch {
     return false;

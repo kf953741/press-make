@@ -13,8 +13,9 @@ import {
 import { defineTool, loadSkills, ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { listAvailableSkills } from "@pressmake/core";
 import type { RuntimeEvent, TurnCommand } from "@pressmake/protocol";
-import { CodexCodingSession, IsolatedPressMakeResourceLoader, PiCodingSession } from "./index.js";
+import { CodexCodingSession, IsolatedPressMakeResourceLoader, PiCodingSession, resolveByokEndpointConfig } from "./index.js";
 import { stageCodingSkills } from "./coding-skills.js";
+import { CodexAppServer } from "./codex/app-server.js";
 import { createStage1WorkspaceTools } from "./tools.js";
 
 function makeCmd(commandId: string, expectedRevision: number, prompt: string): TurnCommand {
@@ -46,6 +47,29 @@ describe("@pressmake/agent — Pi SDK 1.3.0 isolated resources, tools, cancel, 5
 
   afterEach(async () => {
     await rm(workspaceDir, { recursive: true, force: true });
+  });
+
+  it.each([false, true])("enforces the Codex frame limit in UTF-8 bytes (oversized: %s)", async (oversized) => {
+    const program = [
+      "process.stdin.once('data', () => {",
+      "  const ok = JSON.stringify({ id: 1, result: { ok: true } });",
+      oversized
+        ? "  const line = JSON.stringify({ id: 1, result: '界'.repeat(6_000_000) });"
+        : "  const line = ok.padEnd(16 * 1024 * 1024, ' ');",
+      "  process.stdout.write(line + '\\n' + JSON.stringify({ id: 2, result: {} }) + '\\n');",
+      "});",
+    ].join("\n");
+    const server = new CodexAppServer(process.execPath, workspaceDir, {}, {}, {
+      command: process.execPath,
+      args: ["-e", program],
+    });
+    try {
+      const result = server.request("fixture");
+      if (oversized) await expect(result).rejects.toThrow(/stdout frame exceeded 16 MiB/);
+      else await expect(result).resolves.toEqual({ ok: true });
+    } finally {
+      await server.stop();
+    }
   });
 
   it("loads all ten built-in YAML skills and exposes only the staged catalog to Pi", async () => {
@@ -397,5 +421,32 @@ describe("@pressmake/agent — Pi SDK 1.3.0 isolated resources, tools, cancel, 5
     const codex = await new CodexCodingSession({ initialSnapshot: pi }).exportSnapshot();
     if (codex.adapterKind !== "codex-cli") throw new Error("Expected a Codex snapshot");
     expect(JSON.parse(codex.payloadJson)).toEqual({ transcript: [] });
+  });
+
+  it("resolves built-in BYOK providerId to its canonical preset when presetId is omitted", () => {
+    expect(resolveByokEndpointConfig({ providerId: "anthropic", modelId: "claude-sonnet-5-5" })).toMatchObject({
+      presetId: "anthropic",
+      providerId: "anthropic",
+      apiProtocol: "anthropic-messages",
+      modelId: "claude-sonnet-5-5",
+    });
+    expect(resolveByokEndpointConfig({ providerId: "google" })).toMatchObject({
+      presetId: "google",
+      providerId: "google",
+      apiProtocol: "google-generative-ai",
+    });
+    expect(resolveByokEndpointConfig({ providerId: "deepseek" })).toMatchObject({
+      presetId: "deepseek",
+      providerId: "deepseek",
+    });
+    expect(resolveByokEndpointConfig({ providerId: "openrouter" })).toMatchObject({
+      presetId: "openrouter",
+      providerId: "openrouter",
+    });
+    expect(resolveByokEndpointConfig({ providerId: "my-local-gw", baseUrl: "http://127.0.0.1:8000/v1" })).toMatchObject({
+      presetId: "custom-openai",
+      providerId: "my-local-gw",
+      baseUrl: "http://127.0.0.1:8000/v1",
+    });
   });
 });

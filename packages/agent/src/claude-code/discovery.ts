@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
-import { access, lstat, realpath } from "node:fs/promises";
+import { constants as fsConstants } from "node:fs";
+import { access, realpath, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -147,9 +148,9 @@ export function buildClaudeExecSpec(
 
 async function defaultIsExecutableFile(filePath: string): Promise<boolean> {
   try {
-    const st = await lstat(filePath);
-    if (st.isDirectory()) return false;
-    await access(filePath);
+    const st = await stat(filePath);
+    if (!st.isFile()) return false;
+    await access(filePath, process.platform === "win32" ? fsConstants.F_OK : fsConstants.X_OK);
     return true;
   } catch {
     return false;

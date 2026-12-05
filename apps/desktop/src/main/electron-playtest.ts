@@ -860,7 +860,7 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
 
     let paintSeq = 0;
     let latestPaintImage: Electron.NativeImage | null = null;
-    const paintWaiters = new Set<(img: Electron.NativeImage) => void>();
+    const paintWaiters = new Set<(img: Electron.NativeImage | null) => void>();
     win.webContents.on("paint", (_ev, _dirty, image) => {
       if (image && !image.isEmpty()) {
         paintSeq += 1;
@@ -906,7 +906,7 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
         latestPaintImage = null;
       },
       waitForNextPaint(sinceSeq, timeoutMs, signal) {
-        if (signal?.aborted) return Promise.resolve(null);
+        if (closePromise || signal?.aborted) return Promise.resolve(null);
         if (paintSeq > sinceSeq && latestPaintImage && !latestPaintImage.isEmpty()) {
           return Promise.resolve(latestPaintImage);
         }
@@ -920,7 +920,11 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
             signal?.removeEventListener("abort", onAbort);
             resolve(img);
           };
-          const onPaint = (img: Electron.NativeImage) => {
+          const onPaint = (img: Electron.NativeImage | null) => {
+            if (!img) {
+              finish(null);
+              return;
+            }
             if (paintSeq > sinceSeq) finish(img);
           };
           const onAbort = () => finish(null);
@@ -938,7 +942,9 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
             // The renderer can exit before the debugger detaches.
           }
           if (!win.isDestroyed()) win.destroy();
+          const pendingWaiters = [...paintWaiters];
           paintWaiters.clear();
+          for (const fn of pendingWaiters) fn(null);
           sess.webRequest.onBeforeRequest(null);
           sess.webRequest.onBeforeSendHeaders(null);
           let timeout: NodeJS.Timeout | undefined;

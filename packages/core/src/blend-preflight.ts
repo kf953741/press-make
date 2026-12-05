@@ -1,6 +1,8 @@
 import { createGunzip, createZstdDecompress } from "node:zlib";
 import { openVerifiedRegularFile } from "./sandbox.js";
 
+const MAX_BLEND_DECOMPRESSED_BYTES = 512 * 1024 * 1024;
+
 /**
  * Blender releases predating library metadata inspection can only open standalone files safely.
  * Walk their on-disk block headers without opening the scene or following Library datablocks.
@@ -24,7 +26,12 @@ export async function assertBlendHasNoLinkedLibraries(filePath: string, signal?:
       const iterator = stream[Symbol.asyncIterator]();
       let chunk: Buffer = Buffer.alloc(0);
       let offset = 0;
+      let totalDecompressedBytes = 0;
       const consume = async (size: number, output?: Buffer) => {
+        totalDecompressedBytes += size;
+        if (totalDecompressedBytes > MAX_BLEND_DECOMPRESSED_BYTES) {
+          throw new Error("Blender file exceeded maximum decompressed preflight size limit");
+        }
         let total = 0;
         while (total < size) {
           signal?.throwIfAborted();
