@@ -1,5 +1,22 @@
 import type { WebGLRenderer } from "three";
 
+/** Detect CPU software WebGL rasterizers (SwiftShader / llvmpipe / lavapipe) without affecting hardware GPUs or mock renderers. */
+export function isSoftwareWebGlContext(gl: unknown): boolean {
+  if (!gl || typeof gl !== "object" || typeof (gl as WebGLRenderingContext).getParameter !== "function") {
+    return false;
+  }
+  try {
+    const ctx = gl as WebGLRenderingContext;
+    const dbg = typeof ctx.getExtension === "function" ? ctx.getExtension("WEBGL_debug_renderer_info") : null;
+    const raw =
+      (dbg ? ctx.getParameter(dbg.UNMASKED_RENDERER_WEBGL) : null) ??
+      (typeof ctx.RENDERER === "number" ? ctx.getParameter(ctx.RENDERER) : null);
+    return typeof raw === "string" && /swiftshader|llvmpipe|lavapipe|softpipe|software/i.test(raw);
+  } catch {
+    return false;
+  }
+}
+
 interface HalfFloatTargetSupport {
   supported: boolean;
   samples: number[];

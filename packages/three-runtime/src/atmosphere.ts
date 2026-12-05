@@ -1,5 +1,6 @@
 import * as THREE from "three";
 import { ContactBus } from "./contact-bus.js";
+import { isSoftwareWebGlContext } from "./half-float-targets.js";
 
 export type AtmospherePresetId =
   | "alpine-sun"
@@ -146,12 +147,13 @@ export function createTieredRenderer(
       const canvas = document.createElement("canvas");
       const context = canvas.getContext("webgl2", { alpha: false, antialias: !lowCore, powerPreference: "high-performance" });
       if (context) {
+        const softwareRasterizer = isSoftwareWebGlContext(context);
         renderer = new THREE.WebGLRenderer({ canvas, context });
-        renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, maxDpr));
+        renderer.setPixelRatio(softwareRasterizer ? 0.5 : Math.min(window.devicePixelRatio || 1, maxDpr));
         renderer.toneMapping = THREE.ACESFilmicToneMapping;
         renderer.toneMappingExposure = exposure;
         renderer.shadowMap.enabled = true;
-        renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+        renderer.shadowMap.type = softwareRasterizer ? THREE.BasicShadowMap : THREE.PCFSoftShadowMap;
         renderer.outputColorSpace = THREE.SRGBColorSpace;
       } else degradedReason = "webgl2-context-unavailable";
     } catch (err) {

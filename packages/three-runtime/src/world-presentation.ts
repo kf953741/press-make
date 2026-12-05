@@ -10,6 +10,7 @@ import {
   type CelLightingController,
   type Vec3Like,
 } from "./cel-material.js";
+import { isSoftwareWebGlContext } from "./half-float-targets.js";
 import { createSeededRng } from "./physics.js";
 import {
   createPixelDioramaPipeline,
@@ -724,8 +725,12 @@ export function createWorldPresentation(
     ...(opts.width !== undefined ? { width: opts.width } : {}),
     ...(opts.height !== undefined ? { height: opts.height } : {}),
   });
+  const softwareRasterizer = isSoftwareWebGlContext(
+    typeof renderer.getContext === "function" ? renderer.getContext() : null,
+  );
   const shadowsEnabled = opts.enableShadows ?? true;
-  const shadowMapSize = resolveShadowMapSize(tier, opts.shadowMapSize);
+  const resolvedShadowMapSize = resolveShadowMapSize(tier, opts.shadowMapSize);
+  const shadowMapSize = softwareRasterizer ? Math.min(resolvedShadowMapSize, 512) : resolvedShadowMapSize;
   const shadowExtent = resolveShadowExtent(opts);
   const sunDistance = Math.max(30, opts.sunDistance ?? 95);
   const texelWorldSize = (shadowExtent * 2) / shadowMapSize;
@@ -735,7 +740,7 @@ export function createWorldPresentation(
   const previousBackground = scene.background;
   if (renderer.shadowMap) {
     renderer.shadowMap.enabled = shadowsEnabled;
-    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    renderer.shadowMap.type = softwareRasterizer ? THREE.BasicShadowMap : THREE.PCFSoftShadowMap;
   }
 
   const isPixelDiorama = look === "pixel-diorama-3d";

@@ -5,7 +5,7 @@ import { UnrealBloomPass } from "three/addons/postprocessing/UnrealBloomPass.js"
 import { ShaderPass } from "three/addons/postprocessing/ShaderPass.js";
 import { OutputPass } from "three/addons/postprocessing/OutputPass.js";
 import { FXAAShader } from "three/addons/shaders/FXAAShader.js";
-import { probeHalfFloatTargets } from "./half-float-targets.js";
+import { isSoftwareWebGlContext, probeHalfFloatTargets } from "./half-float-targets.js";
 
 export type CinemaLookPreset = "stylized-cel" | "unbound-neon" | "standard-pbr" | "pixel-diorama-3d";
 
@@ -523,6 +523,10 @@ export function createCinemaPostPipeline(
   }
 
   let caps = probePostCapabilities(renderer);
+  const softwareRasterizer = isSoftwareWebGlContext(
+    typeof renderer.getContext === "function" ? renderer.getContext() : null,
+  );
+  const softwareScale = softwareRasterizer ? 0.5 : 1;
   let tier: RenderCapabilityTier = opts?.tier ?? preferredTier({
     ...(opts?.width !== undefined ? { width: opts.width } : {}),
     ...(opts?.height !== undefined ? { height: opts.height } : {}),
@@ -600,11 +604,13 @@ export function createCinemaPostPipeline(
   };
 
   const getActiveConfig = (): RenderTierConfig => RENDER_TIER_CONFIGS[tier];
-  const samplesForTier = () => caps.samples.find(count => count <= getActiveConfig().msaaSamples) ?? 0;
+  const samplesForTier = () =>
+    softwareRasterizer ? 0 : (caps.samples.find(count => count <= getActiveConfig().msaaSamples) ?? 0);
 
   const computeEffectiveDpr = (): number => {
     const cfg = getActiveConfig();
-    return Math.max(0.5, Math.min(rawDpr, cfg.maxDpr));
+    const maxDpr = softwareRasterizer ? Math.min(cfg.maxDpr, 1) : cfg.maxDpr;
+    return Math.max(0.5, Math.min(rawDpr, maxDpr));
   };
 
   const syncUniformsAndBloom = (): void => {
@@ -657,7 +663,7 @@ export function createCinemaPostPipeline(
     const cfg = getActiveConfig();
     // The compositor's scene target is scaled independently. Keep its final canvas
     // sharp; for direct rendering honor the tier's rendering budget on the canvas.
-    const scale = composer ? 1 : cfg.renderScale;
+    const scale = (composer ? 1 : cfg.renderScale) * softwareScale;
     const width = Math.max(1, Math.floor(viewportWidth * scale));
     const height = Math.max(1, Math.floor(viewportHeight * scale));
     const dpr = computeEffectiveDpr();
@@ -670,8 +676,8 @@ export function createCinemaPostPipeline(
   const applySizes = (): void => {
     const cfg = getActiveConfig();
     const effDpr = computeEffectiveDpr();
-    const scaledW = Math.max(1, Math.floor(viewportWidth * cfg.renderScale));
-    const scaledH = Math.max(1, Math.floor(viewportHeight * cfg.renderScale));
+    const scaledW = Math.max(1, Math.floor(viewportWidth * cfg.renderScale * softwareScale));
+    const scaledH = Math.max(1, Math.floor(viewportHeight * cfg.renderScale * softwareScale));
 
     resizeOutput();
     if (composer) {
@@ -799,8 +805,8 @@ export function createCinemaPostPipeline(
 
     try {
       const effDpr = computeEffectiveDpr();
-      const scaledW = Math.max(1, Math.floor(viewportWidth * cfg.renderScale));
-      const scaledH = Math.max(1, Math.floor(viewportHeight * cfg.renderScale));
+      const scaledW = Math.max(1, Math.floor(viewportWidth * cfg.renderScale * softwareScale));
+      const scaledH = Math.max(1, Math.floor(viewportHeight * cfg.renderScale * softwareScale));
       const samples = samplesForTier();
 
       const rt = new THREE.WebGLRenderTarget(
@@ -850,7 +856,7 @@ export function createCinemaPostPipeline(
       outputPass = new OutputPass();
       composer.addPass(outputPass);
       activeMsaaSamples = samples;
-      const enableAaFallback = samples === 0 && (opts?.antialiasFallback ?? preset !== "pixel-diorama-3d");
+      const enableAaFallback = !softwareRasterizer && samples === 0 && (opts?.antialiasFallback ?? preset !== "pixel-diorama-3d");
       if (enableAaFallback) {
         aaPass = new ShaderPass(FXAAShader);
         composer.addPass(aaPass);

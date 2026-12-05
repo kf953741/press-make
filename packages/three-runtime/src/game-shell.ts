@@ -427,8 +427,12 @@ export function createThreeGameShell(options: ThreeGameShellOptions = {}): Three
       canvas.style.display = "block";
       createdCanvas = canvas;
     }
+    const lowCore =
+      typeof navigator !== "undefined" &&
+      typeof navigator.hardwareConcurrency === "number" &&
+      navigator.hardwareConcurrency <= 2;
     const attrs: THREE.WebGLRendererParameters = {
-      antialias: true,
+      antialias: !lowCore,
       alpha: false,
       powerPreference: "high-performance",
       ...(options.rendererOptions ?? {}),

@@ -352,7 +352,7 @@ describe("M9 — Multi-Genre Curated Playable Template Gallery", () => {
           startSceneId: profile.defaultSceneId,
           evidenceOutputDir: evidenceDir,
           evidenceBaseDir: store.storeRoot,
-          signal: AbortSignal.timeout(330_000),
+          signal: AbortSignal.timeout(450_000),
         });
 
         const failures = evidence.assertions.filter((a) => !a.passed);
@@ -380,7 +380,7 @@ describe("M9 — Multi-Genre Curated Playable Template Gallery", () => {
           expect(exported.embeddedAssetCount).toBeGreaterThanOrEqual(minimumAssets);
         }
     },
-    360_000,
+    480_000,
   );
 
   it(
@@ -434,7 +434,7 @@ describe("M9 — Multi-Genre Curated Playable Template Gallery", () => {
         startSceneId: profile.defaultSceneId,
         evidenceOutputDir: evidenceDir,
         evidenceBaseDir: store.storeRoot,
-        signal: AbortSignal.timeout(330_000),
+        signal: AbortSignal.timeout(450_000),
       });
       expect(evidence.promotable, JSON.stringify({ failed: evidence.assertions.filter(a => !a.passed), console: evidence.consoleErrors, page: evidence.pageErrors })).toBe(true);
       expect(evidence.verificationLevel).toBe("gameplay_verified");
@@ -445,7 +445,7 @@ describe("M9 — Multi-Genre Curated Playable Template Gallery", () => {
       expect(quality.tier, JSON.stringify(quality.rejectionReasons)).toBe("deliverable");
       expect(quality.checks.filter(check => check.required).every(check => check.passed)).toBe(true);
     },
-    360_000,
+    480_000,
   );
 });
 

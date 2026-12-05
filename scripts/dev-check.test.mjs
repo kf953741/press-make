@@ -69,10 +69,11 @@ test("direct provider edit gets real local tests; a simultaneous shared-audit ed
 test("lockfile and unusual untracked path require full without auto-running it", (t) => {
   const { edit, plan, run, head, root } = makeRepo(t);
   edit(lockfile);
-  writeFileSync(path.join(root, "unknown module\nline.ts"), "");
+  const unusualPath = process.platform === "win32" ? "unknown module (draft).ts" : "unknown module\nline.ts";
+  writeFileSync(path.join(root, unusualPath), "");
   const result = plan();
   assert.equal(result.status, "full");
-  assert.ok(result.changes.some((c) => c.layer === "untracked" && c.paths[0].includes("\n")));
+  assert.ok(result.changes.some((c) => c.layer === "untracked" && c.paths[0] === unusualPath));
   const applied = run("--base", head, "--apply");
   assert.notEqual(applied.status, 0);
   assert.match(applied.stderr, /nothing ran/);

@@ -239,6 +239,7 @@ export class PlaywrightPlaytestRunner {
           evidenceId,
           framesDir,
           startMs,
+          softwareWebgl,
         });
       }
       const environments: RuntimeEnvironmentInfo[] = [];
@@ -276,7 +277,7 @@ export class PlaywrightPlaytestRunner {
         if (params.measureFrameCadence && vpResult.hookDetected && vpResult.assertions.some(
           result => result.id === "start_transitions_to_playing" && result.passed,
         )) {
-          const frameCadence = await this.measureViewportCadence(params, browser, vp, server.baseUrl);
+          const frameCadence = await this.measureViewportCadence(params, browser, vp, server.baseUrl, softwareWebgl);
           if (frameCadence) vpResult.env.frameCadence = frameCadence;
         }
         environments.push(vpResult.env);
@@ -379,8 +380,9 @@ export class PlaywrightPlaytestRunner {
     evidenceId: string;
     framesDir: string;
     startMs: number;
+    softwareWebgl?: boolean;
   }): Promise<PlaytestEvidence> {
-    const { params, browser, browserVersion, server, evidenceId, framesDir, startMs } = ctx;
+    const { params, browser, browserVersion, server, evidenceId, framesDir, startMs, softwareWebgl } = ctx;
     let vp: ViewportPreset;
     try {
       vp = resolveFastSmokeViewport(params.profile);
@@ -433,6 +435,7 @@ export class PlaywrightPlaytestRunner {
       viewport: vp,
       allowedOrigin,
       consoleErrors,
+      ...(softwareWebgl ? { softwareWebgl: true } : {}),
     });
     try {
       const page = await this.openObservedPage({
@@ -710,13 +713,19 @@ export class PlaywrightPlaytestRunner {
   }
 
   private async measureViewportCadence(
-    params: PlaytestRunParams, browser: Browser, viewport: ViewportPreset, baseUrl: string,
+    params: PlaytestRunParams, browser: Browser, viewport: ViewportPreset, baseUrl: string, softwareWebgl?: boolean,
   ) {
     const allowedOrigin = new URL(baseUrl).origin;
     const consoleErrors: string[] = [];
     let context: BrowserContext | undefined;
     try {
-      context = await this.createHardenedContext({ browser, viewport, allowedOrigin, consoleErrors });
+      context = await this.createHardenedContext({
+        browser,
+        viewport,
+        allowedOrigin,
+        consoleErrors,
+        ...(softwareWebgl ? { softwareWebgl: true } : {}),
+      });
       const page = await this.openObservedPage({
         context, viewport, allowedOrigin, profile: params.profile,
         consoleErrors, waivedConsoleErrors: [], pageErrors: [],
@@ -753,12 +762,14 @@ export class PlaywrightPlaytestRunner {
     viewport: ViewportPreset;
     allowedOrigin: string;
     consoleErrors: string[];
+    softwareWebgl?: boolean;
   }): Promise<BrowserContext> {
     const vp = params.viewport;
     const context = await params.browser.newContext({
       viewport: { width: vp.width, height: vp.height },
       isMobile: vp.isMobile,
       hasTouch: vp.hasTouch,
+      ...(params.softwareWebgl ? { deviceScaleFactor: 1 } : {}),
       // P0-4: Completely disable Service Workers so no SW can intercept or cache outside sandbox routes!
       serviceWorkers: "block",
     });
@@ -920,6 +931,7 @@ export class PlaywrightPlaytestRunner {
       viewport: vp,
       allowedOrigin,
       consoleErrors,
+      ...(params.softwareWebgl ? { softwareWebgl: true } : {}),
     });
     try {
       const page = await this.openObservedPage({
@@ -1184,6 +1196,7 @@ export class PlaywrightPlaytestRunner {
       viewport: vp,
       allowedOrigin,
       consoleErrors,
+      ...(params.softwareWebgl ? { softwareWebgl: true } : {}),
     });
     try {
       const page = await this.openObservedPage({
@@ -1652,7 +1665,13 @@ export class PlaywrightPlaytestRunner {
           const budget = AbortSignal.timeout(GENERIC_IDLE_REPLAY_BUDGET_MS);
           const timeout = Math.min(params.profile.bootTimeoutMs, GENERIC_IDLE_REPLAY_BUDGET_MS);
           try {
-            const context = await this.createHardenedContext({ browser: params.browser, viewport: vp, allowedOrigin, consoleErrors });
+            const context = await this.createHardenedContext({
+              browser: params.browser,
+              viewport: vp,
+              allowedOrigin,
+              consoleErrors,
+              ...(params.softwareWebgl ? { softwareWebgl: true } : {}),
+            });
             const onTimeout = () => { void context.close().catch(() => {}); };
             budget.addEventListener("abort", onTimeout, { once: true });
             try {
@@ -1934,6 +1953,7 @@ export class PlaywrightPlaytestRunner {
       viewport: vp,
       allowedOrigin: params.allowedOrigin,
       consoleErrors: params.consoleErrors,
+      ...(params.softwareWebgl ? { softwareWebgl: true } : {}),
     });
     try {
       const page = await this.openObservedPage({
@@ -2051,6 +2071,7 @@ export class PlaywrightPlaytestRunner {
           consoleErrors: params.consoleErrors,
           waivedConsoleErrors: params.waivedConsoleErrors,
           pageErrors: params.pageErrors,
+          ...(params.softwareWebgl ? { softwareWebgl: true } : {}),
           ...(params.signal ? { signal: params.signal } : {}),
         });
         if (idleControl) {
@@ -2086,6 +2107,7 @@ export class PlaywrightPlaytestRunner {
     consoleErrors: string[];
     waivedConsoleErrors: string[];
     pageErrors: string[];
+    softwareWebgl?: boolean;
     signal?: AbortSignal;
   }): Promise<DrainedTrajectory | null> {
     const context = await this.createHardenedContext({
@@ -2093,6 +2115,7 @@ export class PlaywrightPlaytestRunner {
       viewport: params.viewport,
       allowedOrigin: params.allowedOrigin,
       consoleErrors: params.consoleErrors,
+      ...(params.softwareWebgl ? { softwareWebgl: true } : {}),
     });
     try {
       const page = await this.openObservedPage({

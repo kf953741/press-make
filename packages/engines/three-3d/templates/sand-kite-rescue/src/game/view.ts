@@ -107,8 +107,12 @@ export function createSandKiteView(stageEl: HTMLElement, sim: SandKiteRescueSim)
   });
 
   // Procedural shaded sand dune sea mesh
+  const lowCore =
+    typeof navigator !== "undefined" &&
+    typeof navigator.hardwareConcurrency === "number" &&
+    navigator.hardwareConcurrency <= 2;
   const sandRipple = rt.renderer ? createSandRippleTexture() : null;
-  if (sandRipple && rt.renderer) sandRipple.anisotropy = Math.min(8, rt.renderer.capabilities.getMaxAnisotropy());
+  if (sandRipple && rt.renderer) sandRipple.anisotropy = lowCore ? 1 : Math.min(8, rt.renderer.capabilities.getMaxAnisotropy());
   let duneMesh: THREE.Mesh | null = null;
   let builtWorldSeed: number | null = null;
   function rebuildTerrainMesh(s: SandKiteRescueSim): void {
@@ -119,8 +123,8 @@ export function createSandKiteView(stageEl: HTMLElement, sim: SandKiteRescueSim)
     }
     const width = 220;
     const depth = 620;
-    const segX = 76;
-    const segZ = 140;
+    const segX = lowCore ? 48 : 76;
+    const segZ = lowCore ? 88 : 140;
     const geo = new THREE.PlaneGeometry(width, depth, segX, segZ);
     geo.rotateX(-Math.PI / 2);
     const pos = geo.attributes.position as THREE.BufferAttribute;

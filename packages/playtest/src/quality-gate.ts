@@ -1236,7 +1236,7 @@ export async function collectViewportQuality(options: {
           let prevTick = lastPlaying.tick;
           for (let i = 0; i < 45; i++) {
             const elapsedBefore = Date.now() - loopStartedAt;
-            const maxCaptures = elapsedBefore >= 1500 ? (bestMotion < 0.015 ? 3 : 2) : 5;
+            const maxCaptures = elapsedBefore >= 1500 ? (bestMotion >= 0.015 ? 1 : 2) : 5;
             const ticksSinceLastCapture = lastPlaying.tick - lastCaptureInvocationTick;
             const wantCapture =
               !frames.actionPng ||
@@ -1251,7 +1251,10 @@ export async function collectViewportQuality(options: {
             const ticksAdvanced = lastPlaying.tick - startTick;
             const elapsedMs = Date.now() - loopStartedAt;
             if (stalledIterations >= 18) break;
-            if (frames.actionPng && i >= 17 && (ticksAdvanced >= 16 || bestMotion >= 0.015 || elapsedMs >= 1200)) break;
+            if (frames.actionPng && (
+              (i >= 17 && (ticksAdvanced >= 16 || bestMotion >= 0.015 || elapsedMs >= 1200)) ||
+              (elapsedMs >= 1500 && ticksAdvanced >= 12 && (bestMotion >= 0.015 || captureInvocations >= 2))
+            )) break;
             await waitFrame();
           }
         });

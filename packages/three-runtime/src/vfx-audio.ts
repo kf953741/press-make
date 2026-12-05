@@ -310,6 +310,7 @@ export function createLayeredAudioEngine(
   const scheduled = new Set<OscillatorNode>();
   let peakDelta = 0;
   let previousPeak = 0;
+  let resetQuietUntilAudioTime = 0;
   let lastWind = 0;
   let lastSurf = 0;
   let transientCount = 0;
@@ -426,6 +427,7 @@ export function createLayeredAudioEngine(
       osc.stop(now + durationSec + 0.02);
       scheduled.add(osc);
       transientCount += 1;
+      resetQuietUntilAudioTime = 0;
     } catch {
       // ignore audio node errors in headless environments
     }
@@ -469,6 +471,7 @@ export function createLayeredAudioEngine(
       lastWind = Number((spdNorm * (boosting ? 0.38 : 0.24)).toFixed(4));
       lastSurf = Number((grounded ? spdNorm * Math.max(0.12, carveIntensity) * 0.28 : 0).toFixed(4));
       if (!ctx || !windGain || !windFilter || !surfGain || !surfFilter || !boostGain) return;
+      if (lastWind > 0 || lastSurf > 0 || boosting) resetQuietUntilAudioTime = 0;
       const now = ctx.currentTime;
       windGain.gain.setTargetAtTime(muted ? 0 : lastWind, now, 0.08);
       windFilter.frequency.setTargetAtTime(240 + spdNorm * 820, now, 0.08);
@@ -482,7 +485,7 @@ export function createLayeredAudioEngine(
     },
     getTelemetry() {
       const unlocked = ctx?.state === "running" && !!analyser;
-      if (unlocked && !muted && analyser) {
+      if (unlocked && !muted && analyser && ctx && ctx.currentTime >= resetQuietUntilAudioTime) {
         analyser.getFloatTimeDomainData(samples);
         let peak = 0;
         for (const sample of samples) peak = Math.max(peak, Math.abs(sample));
@@ -501,6 +504,7 @@ export function createLayeredAudioEngine(
     },
     reset() {
       transientCount = peakDelta = previousPeak = lastWind = lastSurf = 0;
+      resetQuietUntilAudioTime = ctx ? ctx.currentTime + 0.12 : 0;
       for (const oscillator of scheduled) {
         try {
           oscillator.stop();
