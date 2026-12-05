@@ -312,21 +312,27 @@ export async function checkForAppUpdates(
       controller.abort(timeoutError);
       reject(timeoutError);
     }, options.timeoutMs ?? DEFAULT_UPDATE_TIMEOUT_MS);
+    timer.unref?.();
   });
+  timeout.catch(() => {});
   const failure = (error: string): AppUpdateCheckResult => ({
     status: "error", currentVersion, updateAvailable: false, fromCache: false, checkedAtMs: nowMs, error,
   });
   let body: unknown;
   try {
-    const response = await Promise.race([fetchFn(endpoint.toString(), {
-      method: "GET",
-      redirect: "manual",
-      signal: controller.signal,
-      headers: {
-        Accept: "application/vnd.github+json",
-        "User-Agent": `PressMake/${currentVersion}`,
-      },
-    }), timeout]);
+    const fetchPromise = Promise.resolve().then(() =>
+      fetchFn(endpoint.toString(), {
+        method: "GET",
+        redirect: "manual",
+        signal: controller.signal,
+        headers: {
+          Accept: "application/vnd.github+json",
+          "User-Agent": `PressMake/${currentVersion}`,
+        },
+      }),
+    );
+    fetchPromise.catch(() => {});
+    const response = await Promise.race([fetchPromise, timeout]);
     if (response.status >= 300 && response.status < 400) {
       void response.body?.cancel().catch(() => {});
       return failure(`Blocked redirect response (${response.status}) from update endpoint`);
@@ -336,7 +342,9 @@ export async function checkForAppUpdates(
       return failure(`GitHub Releases API returned HTTP ${response.status}`);
     }
     try {
-      body = await Promise.race([response.json(), timeout]);
+      const jsonPromise = Promise.resolve().then(() => response.json());
+      jsonPromise.catch(() => {});
+      body = await Promise.race([jsonPromise, timeout]);
     } catch {
       return failure(controller.signal.aborted ? timeoutError.message : "Invalid JSON payload from GitHub Releases API");
     }
@@ -562,6 +570,7 @@ export async function runDesktopReleaseCheck(
       "renderer/glb-webgl.js",
       "extra-runtime/worker/studio-worker.mjs",
       "extra-runtime/worker/pressmake-mcp.mjs",
+      "extra-runtime/worker/acp-stdio-relay.mjs",
       "extra-runtime/engine-libs/@pressmake/game-sdk/dist/index.js",
       "extra-runtime/engine-libs/@pressmake/three-runtime/dist/index.js",
       "extra-runtime/scripts/process_actor_glb.py",

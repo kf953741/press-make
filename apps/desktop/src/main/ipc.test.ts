@@ -4,7 +4,7 @@ import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node
 import os from "node:os";
 import path from "node:path";
 import type { BrowserWindow } from "electron";
-import { CodexCodingSession, type CodexCodingSessionOptions } from "@pressmake/agent";
+import { CodexCodingSession, type CodexCodingSessionOptions, type MediaJobReadyNotice } from "@pressmake/agent";
 import { encodePngRgba, extractChatHistoryFromSnapshot } from "@pressmake/core";
 import type { CodingRunRequest, RuntimeEvent } from "@pressmake/protocol";
 import { CloudflarePagesDeployAdapter, DEFAULT_CLOUDFLARE_API_BASE, InMemorySecretStore, extractZipEntries } from "@pressmake/studio-host/main";
@@ -1504,7 +1504,7 @@ it("fences paid media IPC, stages asset writes on the worker, and restricts work
   const secondSession = "22222222-2222-4222-8222-222222222222";
   const ids = { projectId, projectSessionId: firstSession };
   const frame = { url: WORKBENCH_ORIGIN + "/index.html" };
-  const sender = { mainFrame: frame };
+  const sender = { mainFrame: frame, send: vi.fn() };
   const invoke = (channel: string, args?: unknown) => handlers.get(channel)!({ sender, senderFrame: frame }, args);
   await mkdir(path.join(firstDir, "assets"), { recursive: true });
   await mkdir(secondDir);
@@ -1521,6 +1521,8 @@ it("fences paid media IPC, stages asset writes on the worker, and restricts work
   const generateMusic = vi.fn(async () => { await delayed.promise; return reply; });
   const generateModel3d = vi.fn(async () => { await delayed.promise; return { ...reply, providerJobId: "fixture-job" }; });
   const resumeMediaOperation = vi.fn(async () => ({ result: reply, kind: "sfx", operationId: "operation-1" }));
+  let deliverNotice!: (notice: MediaJobReadyNotice) => void;
+  const unsubscribeNotice = vi.fn();
   const call = vi.fn(async (method: string, req?: unknown) => {
     if (method === "openProject") {
       const workspaceDir = (req as { projectDir: string }).projectDir;
@@ -1534,6 +1536,7 @@ it("fences paid media IPC, stages asset writes on the worker, and restricts work
     worker: { call, onEvent: () => () => {} } as unknown as StudioWorkerBridge,
     aiRuntime: {
       generateSfx, generateMusic, generateModel3d, resumeMediaOperation,
+      subscribeMediaJobReady: (listener: typeof deliverNotice) => { deliverNotice = listener; return unsubscribeNotice; },
       invalidateCodexProject: vi.fn(async () => {}), getLibraryRoots: () => [path.join(userData, "library")],
     } as unknown as DesktopAiRuntime,
     secretStore: new InMemorySecretStore(), managedProjectsRoot: root, isPackaged: false,
@@ -1576,10 +1579,21 @@ it("fences paid media IPC, stages asset writes on the worker, and restricts work
     const resume = { ...ids, kind: "sfx", operationId: "operation-1" };
     await expect(invoke(IPC_CHANNELS.resumeMediaOperation, resume)).resolves.toMatchObject({ kind: "sfx", operationId: "operation-1" });
     expect(resumeMediaOperation).toHaveBeenCalledWith(projectId, "sfx", "operation-1", expect.any(AbortSignal));
+    await expect(invoke(IPC_CHANNELS.resumeMediaOperation, { ...resume, waitSeconds: 0 })).resolves.toMatchObject({ kind: "sfx" });
+    expect(resumeMediaOperation).toHaveBeenLastCalledWith(projectId, "sfx", "operation-1", expect.any(AbortSignal), { waitBudgetMs: 0 });
+    const notice = {
+      jobId: "job-1", projectId, operationId: "operation-1", kind: "sfx", outcome: "completed",
+      provider: "fixture", model: "fixture", settledAt: new Date().toISOString(), version: 1,
+    } as const;
+    deliverNotice({ ...notice, projectId: "other-project" });
+    expect(sender.send).not.toHaveBeenCalledWith(IPC_CHANNELS.mediaJobReadyPush, expect.any(Object));
+    deliverNotice(notice);
+    expect(sender.send).toHaveBeenCalledWith(IPC_CHANNELS.mediaJobReadyPush, { ...notice, projectSessionId: firstSession });
 
     const pending = [];
     for (const channel of [IPC_CHANNELS.generateSfxAsset, IPC_CHANNELS.generateMusicAsset, IPC_CHANNELS.generateModel3dAsset]) {
       await expect(invoke(channel, { ...ids, prompt: "fixture" })).rejects.toThrow(/idempotencyKey/);
+      await expect(invoke(channel, { ...ids, prompt: "fixture", idempotencyKey: "bad-wait", waitSeconds: -1 })).rejects.toThrow();
       pending.push(expect(invoke(channel, { ...ids, prompt: "fixture", idempotencyKey: "operation-1" }))
         .rejects.toThrow(/Project session has changed/));
     }
@@ -1595,6 +1609,7 @@ it("fences paid media IPC, stages asset writes on the worker, and restricts work
   } finally {
     delayed.release();
     controller.dispose();
+    expect(unsubscribeNotice).toHaveBeenCalledOnce();
     getAppPathMock.mockReset();
     showOpenDialogMock.mockReset();
     await rm(root, { recursive: true, force: true });
@@ -1679,6 +1694,13 @@ it("wires Wave B IPC channels (verificationTrack, runFullShipVerification, getSh
     compatible: false, signedIn: false, accountEmail: null, models: [], diagnostic: null,
     checkedAt: new Date().toISOString(),
   });
+  vi.spyOn(aiRuntime, "probeAcpAgent").mockResolvedValue({
+    agentId: "antigravity", displayName: "Antigravity CLI",
+    found: false, binaryPath: null, realPath: null, source: "none", version: null,
+    compatible: false, signedIn: false, authStatus: "unknown", tierName: null,
+    supportsHttpMcp: false, supportsFork: false, supportsImages: false,
+    models: [], modes: [], diagnostic: null, checkedAt: new Date().toISOString(),
+  });
 
   const controller = registerDesktopIpc({
     mainWindow: { isDestroyed: () => false, webContents: sender } as unknown as BrowserWindow,
@@ -1724,6 +1746,9 @@ it("wires Wave B IPC channels (verificationTrack, runFullShipVerification, getSh
       shareHosting: { configuredProviders: ["cloudflare-pages"], oneClickCloudReady: true },
       threeDAssetPipeline: { ready: true, needsSetup: false },
     });
+
+    const acpProbe = await invoke(IPC_CHANNELS.probeAcpAgentStatus, { agentId: "antigravity" }) as Record<string, unknown>;
+    expect(acpProbe).toMatchObject({ agentId: "antigravity", found: false });
   } finally {
     controller.dispose();
     await aiRuntime.disposeAll();

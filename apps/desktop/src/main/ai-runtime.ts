@@ -3,16 +3,24 @@ import { mkdir, readFile, realpath, rename, rm, writeFile } from "node:fs/promis
 import path from "node:path";
 import { app } from "electron";
 import {
+  AcpCodingSession,
+  BackgroundMediaJobManager,
+  BUILTIN_PROVIDER_DEFINITIONS,
+  assertMediaWaitBudget,
   BYOK_PRESETS,
   ClaudeCodeCodingSession,
   CodexCodingSession,
   CodexServerPool,
+  claimModel3dSubmission,
   codexProjectPoolKey,
+  executeClaimedModel3dSubmission,
+  getAcpAgentProfile,
   PiCodingSession,
   StreamingSecretRedactor,
   DEFAULT_VOXA_MCP_URL,
   DEFAULT_VOXA_MODEL,
   ElevenLabsPreExecutionError,
+  MediaGenerationHttpError,
   testVoxaMcpConnection,
   discoverByokModels,
   estimateAudioBudgetSummary,
@@ -24,6 +32,8 @@ import {
   generateSfxViaProtocol,
   generateSpeechViaProtocol,
   isLoopbackBaseUrl,
+  matchesModel3dResumeEndpoint,
+  probeAcpAgentStatus,
   probeClaudeCodeStatus,
   probeCodexStatus,
   redactSecrets,
@@ -35,16 +45,20 @@ import {
   resolveToolSurface,
   testByokConnection,
   validateCustomProviders,
+  type BackgroundMediaJobSnapshot,
   type ByokConnectionTestResult,
   type ByokModelDiscoveryResult,
   type ByokPresetDefinition,
-  type CandidatePlaytestToolOutput,
   type GodotControlledToolsCallbacks,
   type HostToolSurface,
+  type MediaJobReadyNotice,
+  type MediaJobSettledClassification,
   type Model3dProviderConfig,
   type UnifiedHostToolCallbacks,
 } from "@pressmake/agent";
 import {
+  MediaJobConflictError,
+  MediaJobFingerprintMismatchError,
   MediaJobJournal,
   assertNoSymlinkPath,
   createRestrictedWorkspaceOps,
@@ -55,6 +69,8 @@ import {
   AiSettingsSchema,
   isDeployCredentialId,
   CodexProjectPermissionsSchema,
+  DEFAULT_ACP_AGENT_SETTINGS,
+  DEFAULT_ACP_SETTINGS,
   DEFAULT_CLAUDE_CODE_SETTINGS,
   DEFAULT_MEDIA_GENERATION_SETTINGS,
   MAX_MEDIA_FILE_BYTES,
@@ -64,6 +80,9 @@ import {
   MusicGenerationRequestSchema,
   SfxGenerationRequestSchema,
   SfxGenerationResultSchema,
+  TtsGenerationResultSchema,
+  type AcpAgentSettings,
+  type AcpDiscoveryStatus,
   type AiSettings,
   type AudioAssetGenerationOutcome,
   type BuiltinProviderOverride,
@@ -75,15 +94,18 @@ import {
   type CodingRunResult,
   type CodexDiscoveryStatus,
   type CustomProviderConfig,
+  type ImageAssetGenerationOutcome,
   type MediaCapabilitiesStatus,
   type Model3dGenerationOutcome,
   type MediaAssetOperationResult,
+  type MediaJobCollectionOptions,
   type MediaJobRecord,
   type MediaOperationKind,
   type ProjectMeta,
   type ProviderCatalogEntry,
   type RuntimeEvent,
   type SessionSnapshot,
+  type SpeechAssetGenerationOutcome,
   type MusicGenerationRequest,
   type SfxGenerationRequest,
   type SfxGenerationResult,
@@ -110,6 +132,7 @@ export interface ManagedCloudGatewayInfo {
     baseUrl: string;
     enabled: boolean;
     managed: boolean;
+    capabilities: CustomProviderConfig["capabilities"];
   }>;
 }
 
@@ -142,6 +165,7 @@ export function detectManagedCloudGateway(
     baseUrl: provider.baseUrl,
     enabled: provider.enabled !== false,
     managed: /^pressmake[-_](managed|cloud)/i.test(provider.id.trim()),
+    capabilities: provider.capabilities,
   }));
   const envGatewayUrl =
     normalizeManagedGatewayUrl(env.PRESSMAKE_MANAGED_GATEWAY_URL) ??
@@ -155,7 +179,8 @@ export function detectManagedCloudGateway(
     };
   }
   const matchedPreset = customPresets.find(
-    (preset) => preset.enabled && preset.managed && Boolean(normalizeManagedGatewayUrl(preset.baseUrl)),
+    (preset) => preset.enabled && preset.managed && preset.capabilities.includes("llm") &&
+      Boolean(normalizeManagedGatewayUrl(preset.baseUrl)),
   );
   if (matchedPreset) {
     const normalized = normalizeManagedGatewayUrl(matchedPreset.baseUrl)!;
@@ -183,6 +208,7 @@ export interface MainAgentTurnRequest {
 }
 
 export interface MainImageGenRequest {
+  projectId?: string;
   prompt: string;
   providerId?: string;
   modelId?: string;
@@ -191,8 +217,10 @@ export interface MainImageGenRequest {
   referenceImages?: Array<{
     dataBase64: string;
     mediaType?: "image/png" | "image/jpeg" | "image/webp";
+    role?: "style-reference" | "concept-mockup" | "character-sheet" | "edit-source";
   }>;
   idempotencyKey?: string;
+  collectionOptions?: MediaJobCollectionOptions;
 }
 
 export interface MainImageGenResult {
@@ -201,9 +229,11 @@ export interface MainImageGenResult {
   provider: string;
   model: string;
   costUsd: number;
+  providerJobId?: string;
 }
 
 export interface MainTtsGenRequest {
+  projectId?: string;
   text: string;
   providerId?: string;
   voice?: string;
@@ -211,6 +241,7 @@ export interface MainTtsGenRequest {
   model?: string;
   speakers?: TtsSpeakerSpec[];
   idempotencyKey?: string;
+  collectionOptions?: MediaJobCollectionOptions;
 }
 
 export interface MainTtsGenResult {
@@ -227,6 +258,7 @@ export interface MainTtsGenResult {
 interface MainMediaOperation {
   projectId: string;
   idempotencyKey: string;
+  collectionOptions?: MediaJobCollectionOptions;
 }
 
 export type MainSfxGenRequest = Omit<SfxGenerationRequest, "idempotencyKey"> & MainMediaOperation;
@@ -258,8 +290,39 @@ function audioWithBudget(result: AudioAssetGenerationOutcome): MainAudioGenerati
 }
 
 function artifactFilename(job: MediaJobRecord, contentHash: string, mediaType: string): string {
-  const ext = mediaType === "model/gltf-binary" ? "glb" : mediaType === "audio/wav" ? "wav" : "mp3";
+  const ext =
+    mediaType === "model/gltf-binary"
+      ? "glb"
+      : mediaType === "image/png"
+        ? "png"
+        : mediaType === "image/jpeg"
+          ? "jpg"
+          : mediaType === "image/webp"
+            ? "webp"
+            : mediaType === "audio/wav"
+              ? "wav"
+              : "mp3";
   return `${job.jobId}-${contentHash}.${ext}`;
+}
+
+function classifyMediaOutcome(outcome: { outcome: string; errorMessage?: string }): MediaJobSettledClassification | null {
+  if (outcome.outcome === "completed") return { outcome: "completed" };
+  if (outcome.outcome === "failed") {
+    return { outcome: "failed", ...(outcome.errorMessage ? { errorMessage: outcome.errorMessage } : {}) };
+  }
+  if (outcome.outcome === "unknown_outcome") {
+    return { outcome: "unknown_outcome", ...(outcome.errorMessage ? { errorMessage: outcome.errorMessage } : {}) };
+  }
+  return null;
+}
+
+function makeModel3dPending(snapshot: BackgroundMediaJobSnapshot): Model3dGenerationOutcome {
+  const { operationId: _operationId, ...pending } = snapshot;
+  return { outcome: "pending", ...pending };
+}
+
+function isConfirmedNotExecutedMediaError(err: unknown): boolean {
+  return err instanceof MediaGenerationHttpError && [400, 401, 403, 422].includes(err.httpStatus);
 }
 
 interface ResolvedDesktopLlmEndpoint {
@@ -271,6 +334,27 @@ interface ResolvedDesktopLlmEndpoint {
   allowBaseUrlOverride: boolean;
   isCustomProvider: boolean;
   suggestedModels?: readonly string[];
+}
+
+interface CliProbeState<T> {
+  cached?: T;
+  pending?: Promise<T>;
+}
+
+function probeCli<T>(
+  state: CliProbeState<T>,
+  forceRefresh: boolean | undefined,
+  probe: () => Promise<T>,
+): Promise<T> {
+  if (state.pending) return state.pending;
+  if (!forceRefresh && state.cached) return Promise.resolve(state.cached);
+  state.pending = probe()
+    .then((status) => {
+      state.cached = status;
+      return status;
+    })
+    .finally(() => { delete state.pending; });
+  return state.pending;
 }
 
 export function redactStructuredStrings<T>(value: T, secrets: readonly string[]): T {
@@ -348,20 +432,12 @@ export type DesktopGodotToolsProvider = (
   exportWeb?: (opts?: { timeoutMs?: number }) => Promise<unknown>;
 };
 
-export type DesktopCandidatePlaytestProvider = (params: {
-  candidateWorkspaceDir: string;
-  turnToken?: string;
-  seed?: number;
-  sceneId?: string;
-  viewports?: Array<"desktop" | "mobile">;
-  signal?: AbortSignal;
-}) => Promise<CandidatePlaytestToolOutput>;
-
 export class DesktopAiRuntime {
   private readonly settingsPath: string;
   private cachedSettings: AiSettings | null = null;
-  private cachedCodexStatus: CodexDiscoveryStatus | null = null;
-  private cachedClaudeCodeStatus: ClaudeCodeDiscoveryStatus | null = null;
+  private codexProbe: CliProbeState<CodexDiscoveryStatus> = {};
+  private claudeProbe: CliProbeState<ClaudeCodeDiscoveryStatus> = {};
+  private readonly acpProbes = new Map<string, CliProbeState<AcpDiscoveryStatus>>();
   private readonly byokModelsCache = new Map<
     string,
     { expiresAt: number; result: ByokModelDiscoveryResult }
@@ -370,12 +446,13 @@ export class DesktopAiRuntime {
   private readonly pinnedTurnSettings = new Map<string, { projectKey: string; settings: AiSettings; toolSurface: HostToolSurface }>();
   private readonly codexAttempts = new Map<string, { session: CodexCodingSession; turnToken?: string }>();
   private readonly codexPool = new CodexServerPool();
+  private readonly backgroundMediaJobs = new BackgroundMediaJobManager();
 
   private readonly libraryRoots: readonly string[];
   private readonly godotToolsProvider?: DesktopGodotToolsProvider | undefined;
-  private candidatePlaytestProvider?: DesktopCandidatePlaytestProvider | undefined;
   private readonly fetchImpl?: typeof fetch | undefined;
   private mediaJobJournal: MediaJobJournal | null = null;
+  private disposal?: Promise<void>;
 
   constructor(
     private readonly secretStore: SecretStore,
@@ -383,7 +460,6 @@ export class DesktopAiRuntime {
       settingsFilePath?: string;
       libraryRoots?: readonly string[];
       godotToolsProvider?: DesktopGodotToolsProvider;
-      candidatePlaytestProvider?: DesktopCandidatePlaytestProvider;
       fetchImpl?: typeof fetch;
     },
   ) {
@@ -391,12 +467,7 @@ export class DesktopAiRuntime {
       opts?.settingsFilePath ?? path.join(app.getPath("userData"), "ai-settings.json");
     this.libraryRoots = opts?.libraryRoots ?? [];
     this.godotToolsProvider = opts?.godotToolsProvider;
-    this.candidatePlaytestProvider = opts?.candidatePlaytestProvider;
     this.fetchImpl = opts?.fetchImpl;
-  }
-
-  setCandidatePlaytestProvider(provider: DesktopCandidatePlaytestProvider): void {
-    this.candidatePlaytestProvider = provider;
   }
 
   async invalidateCodexProject(projectId: string, workspaceDir: string): Promise<void> {
@@ -421,6 +492,7 @@ export class DesktopAiRuntime {
   }
 
   private getOrOpenMediaJobJournal(): MediaJobJournal {
+    if (this.disposal) throw new Error("Media runtime is shutting down");
     if (!this.mediaJobJournal) {
       const journalPath = path.join(path.dirname(this.settingsPath), "media-jobs.sqlite");
       this.mediaJobJournal = new MediaJobJournal(journalPath);
@@ -472,18 +544,56 @@ export class DesktopAiRuntime {
     };
   }
 
-  async disposeAll(): Promise<void> {
-    await this.codexPool.disposeAll();
-    this.pinnedTurnSettings.clear();
-    this.codexAttempts.clear();
-    if (this.mediaJobJournal) {
-      try {
-        this.mediaJobJournal.close();
-      } catch {
-        // ignore close errors during shutdown
+  subscribeMediaJobReady(listener: (notice: MediaJobReadyNotice) => void): () => void {
+    return this.backgroundMediaJobs.subscribe(listener);
+  }
+
+  private formatCrossTurnMediaReceipts(projectId: string, toolSurface: HostToolSurface): string {
+    try {
+      const journal = this.getOrOpenMediaJobJournal();
+      const jobs = journal.listJobs({ projectId, limit: 16 });
+      const now = Date.now();
+      const recentWindowMs = 30 * 60_000;
+      const relevant = jobs.filter((job) => {
+        if (job.status === "queued" || job.status === "claimed" || job.status === "submitted") return true;
+        if (job.status === "unknown_outcome" && job.providerJobId) return true;
+        if (job.collectionOptions?.outputPath) {
+          const updatedAtMs = Date.parse(job.updatedAt);
+          return Number.isFinite(updatedAtMs) && now - updatedAtMs <= recentWindowMs;
+        }
+        return false;
+      });
+      if (relevant.length === 0) return "";
+      const lines = [
+        "[Background Media Receipts for Current Project]",
+        "Existing background/recent media operations recorded in PressMake host journal (reuse operationId via resume_media; do NOT resubmit duplicates):",
+      ];
+      for (const job of relevant.slice(0, 8)) {
+        const out = job.collectionOptions?.outputPath
+          ? `, outputPath=${JSON.stringify(job.collectionOptions.outputPath)}`
+          : ", outputPath=<new workspace path matching the media format>";
+        const resumeHint =
+          toolSurface === "legacy"
+            ? `pressmake_resume_media_operation(kind="${job.kind}", operationId="${job.idempotencyKey}"${out}, waitSeconds=0)`
+            : `pressmake_asset(action="resume_media", kind="${job.kind}", operationId="${job.idempotencyKey}"${out}, waitSeconds=0)`;
+        lines.push(`- [${job.status}] ${job.kind}${out} (${job.providerId}/${job.model}) -> ${resumeHint}`);
       }
-      this.mediaJobJournal = null;
+      return lines.join("\n");
+    } catch {
+      return "";
     }
+  }
+
+  disposeAll(): Promise<void> {
+    return this.disposal ??= Promise.allSettled([
+      this.backgroundMediaJobs.disposeAll(),
+      this.codexPool.disposeAll(),
+    ]).then(() => {
+      this.pinnedTurnSettings.clear();
+      this.codexAttempts.clear();
+      this.mediaJobJournal?.close();
+      this.mediaJobJournal = null;
+    });
   }
 
   getByokPresets(): readonly ByokPresetDefinition[] {
@@ -752,6 +862,18 @@ export class DesktopAiRuntime {
     const { customInstructions: rawCustomInstructions, ...parsedRest } = parsed;
     const trimmedCustomInstructions = rawCustomInstructions?.trim();
 
+    const rawAcp = parsed.acp ?? DEFAULT_ACP_SETTINGS;
+    const normalizedAcpAgents: Record<string, AcpAgentSettings> = {};
+    for (const [id, cfg] of Object.entries(rawAcp.agents ?? {})) {
+      normalizedAcpAgents[id] = {
+        ...DEFAULT_ACP_AGENT_SETTINGS,
+        ...(cfg ?? {}),
+      };
+    }
+    if (!normalizedAcpAgents.antigravity) {
+      normalizedAcpAgents.antigravity = { ...DEFAULT_ACP_AGENT_SETTINGS };
+    }
+
     return {
       ...parsedRest,
       ...(trimmedCustomInstructions ? { customInstructions: trimmedCustomInstructions } : {}),
@@ -767,6 +889,10 @@ export class DesktopAiRuntime {
       claudeCode: {
         ...DEFAULT_CLAUDE_CODE_SETTINGS,
         ...(parsed.claudeCode ?? {}),
+      },
+      acp: {
+        activeAgentId: rawAcp.activeAgentId || "antigravity",
+        agents: normalizedAcpAgents,
       },
       ...(normalizedProviders ? { providers: normalizedProviders } : {}),
       ...(parsed.customProviders !== undefined ? { customProviders: parsed.customProviders } : {}),
@@ -802,9 +928,9 @@ export class DesktopAiRuntime {
     if (this.cachedSettings) return this.cachedSettings;
     try {
       const raw = await readFile(this.settingsPath, "utf8");
-      this.cachedSettings = this.normalizeSettings(AiSettingsSchema.parse(JSON.parse(raw)));
+      this.cachedSettings ??= this.normalizeSettings(AiSettingsSchema.parse(JSON.parse(raw)));
     } catch {
-      this.cachedSettings = this.normalizeSettings(AiSettingsSchema.parse({}));
+      this.cachedSettings ??= this.normalizeSettings(AiSettingsSchema.parse({}));
     }
     return this.cachedSettings;
   }
@@ -818,6 +944,7 @@ export class DesktopAiRuntime {
     const hasCodex = Object.hasOwn(rawObj, "codex") && rawObj.codex && typeof rawObj.codex === "object";
     const hasClaudeCode =
       Object.hasOwn(rawObj, "claudeCode") && rawObj.claudeCode && typeof rawObj.claudeCode === "object";
+    const hasAcp = Object.hasOwn(rawObj, "acp") && rawObj.acp && typeof rawObj.acp === "object";
     const hasMedia =
       Object.hasOwn(rawObj, "media") && rawObj.media && typeof rawObj.media === "object";
     const hasProviders = Object.hasOwn(rawObj, "providers");
@@ -931,6 +1058,34 @@ export class DesktopAiRuntime {
         : saved.customInstructions;
       const { customInstructions: _ignoredCustomInstructions, ...parsedInputRest } = parsedInput;
 
+      const savedAcp = saved.acp ?? DEFAULT_ACP_SETTINGS;
+      let nextAcp = savedAcp;
+      if (hasAcp) {
+        const rawAcpObj = rawObj.acp as Record<string, unknown>;
+        const rawAgentsObj =
+          rawAcpObj.agents && typeof rawAcpObj.agents === "object" && !Array.isArray(rawAcpObj.agents)
+            ? (rawAcpObj.agents as Record<string, unknown>)
+            : null;
+        const mergedAgents: Record<string, AcpAgentSettings> = { ...(savedAcp.agents ?? {}) };
+        if (rawAgentsObj && parsedInput.acp?.agents) {
+          for (const id of Object.keys(rawAgentsObj)) {
+            const parsedAgent = parsedInput.acp.agents[id];
+            if (parsedAgent) {
+              mergedAgents[id] = {
+                ...DEFAULT_ACP_AGENT_SETTINGS,
+                ...parsedAgent,
+              };
+            }
+          }
+        }
+        nextAcp = {
+          activeAgentId: Object.hasOwn(rawAcpObj, "activeAgentId")
+            ? (parsedInput.acp?.activeAgentId ?? savedAcp.activeAgentId)
+            : savedAcp.activeAgentId,
+          agents: mergedAgents,
+        };
+      }
+
       const mergedRaw: AiSettings = {
         ...parsedInputRest,
         activeEngine: hasActiveEngine ? parsedInput.activeEngine : saved.activeEngine,
@@ -940,6 +1095,7 @@ export class DesktopAiRuntime {
         claudeCode: hasClaudeCode
           ? { ...DEFAULT_CLAUDE_CODE_SETTINGS, ...(parsedInput.claudeCode ?? {}) }
           : (saved.claudeCode ?? { ...DEFAULT_CLAUDE_CODE_SETTINGS }),
+        acp: nextAcp,
         ...(nextProviders !== undefined ? { providers: nextProviders } : {}),
         ...(nextCustomProviders !== undefined ? { customProviders: nextCustomProviders } : {}),
         ...(nextMediaDefaults !== undefined ? { mediaDefaults: nextMediaDefaults } : {}),
@@ -958,8 +1114,9 @@ export class DesktopAiRuntime {
         await rm(tmpPath, { force: true }).catch(() => {});
       }
       this.cachedSettings = next;
-      this.cachedCodexStatus = null;
-      this.cachedClaudeCodeStatus = null;
+      this.codexProbe = {};
+      this.claudeProbe = {};
+      this.acpProbes.clear();
       if (hasProviders || hasCustomProviders) {
         this.byokModelsCache.clear();
       }
@@ -986,14 +1143,12 @@ export class DesktopAiRuntime {
   }
 
   async probeCodex(opts?: { binaryPath?: string; forceRefresh?: boolean }): Promise<CodexDiscoveryStatus> {
-    if (!opts?.forceRefresh && !opts?.binaryPath && this.cachedCodexStatus) {
-      return this.cachedCodexStatus;
-    }
-    const settings = await this.getSettings();
-    const binaryPath = opts?.binaryPath ?? settings.codex.binaryPath;
-    const status = await probeCodexStatus(binaryPath ? { binaryPath } : undefined);
-    this.cachedCodexStatus = status;
-    return status;
+    const loaded = await this.getSettings();
+    const savedPath = (this.cachedSettings ?? loaded).codex.binaryPath;
+    const binaryPath = opts?.binaryPath ?? savedPath;
+    const probe = () => probeCodexStatus(binaryPath ? { binaryPath } : undefined);
+    if (binaryPath !== savedPath) return probe();
+    return probeCli(this.codexProbe, opts?.forceRefresh || Boolean(opts?.binaryPath), probe);
   }
 
   async testByok(overrides?: {
@@ -1052,6 +1207,29 @@ export class DesktopAiRuntime {
       };
     }
 
+    const llmProviderId = requestedId || (!overrides?.presetId ? settings.byok.providerId : "");
+    const builtinMediaOnly = llmProviderId
+      ? BUILTIN_PROVIDER_DEFINITIONS.find(
+          (def) => def.id === llmProviderId && !def.capabilities.includes("llm"),
+        )
+      : undefined;
+    if (builtinMediaOnly) {
+      const modelId =
+        overrides?.modelId?.trim() ||
+        builtinMediaOnly.model3dModels?.[0] ||
+        builtinMediaOnly.speechModels[0] ||
+        builtinMediaOnly.sfxModels?.[0] ||
+        builtinMediaOnly.musicModels?.[0] ||
+        builtinMediaOnly.id;
+      return {
+        ok: false,
+        latencyMs: 0,
+        providerId: builtinMediaOnly.id,
+        modelId,
+        errorMessage: `服务商「${builtinMediaOnly.displayName}」仅用于媒体素材生成，不支持对话接口连通性测试；保存 API Key 后可直接用于对应素材生成。`,
+      };
+    }
+
     const effective = this.resolveLlmEndpoint(settings, overrides);
 
     const apiKey = (await this.getAiSecret(effective.providerId))?.trim() || "";
@@ -1096,6 +1274,7 @@ export class DesktopAiRuntime {
     onEvent: (event: RuntimeEvent) => void,
     signal: AbortSignal,
     playSession?: UnifiedHostToolCallbacks["playSession"],
+    playtestCandidate?: UnifiedHostToolCallbacks["playtestCandidate"],
   ): Promise<CodingRunResult> {
     const projectKey = codexProjectPoolKey(params.project.projectId, params.workspaceDir ?? params.request.workspaceDir);
     const token = params.turnToken;
@@ -1131,7 +1310,7 @@ export class DesktopAiRuntime {
         matchesManagedGateway;
       if (!byokApiKey && !keylessAllowed) {
         throw new Error(
-          `尚未配置 "${byokEffective.providerId}" 的 API Key：请打开「设置 → 服务商」填入 Key，或切换到本机 Codex / Claude Code / 本地免 Key 服务商。`,
+          `尚未配置 "${byokEffective.providerId}" 的 API Key：请打开「设置 → 服务商」填入 Key，或切换到本机 Codex / Claude Code / Antigravity / 本地免 Key 服务商。`,
         );
       }
       if (byokApiKey && !allSecrets.includes(byokApiKey)) allSecrets.push(byokApiKey);
@@ -1167,35 +1346,35 @@ export class DesktopAiRuntime {
       const configuredProviders = await this.listAiCredentialIds();
       const mediaCaps = resolveMediaCapabilitiesStatus({ settings, configuredProviders });
 
+      const noticeScope = params.request.attemptId;
       const hostToolCallbacks: UnifiedHostToolCallbacks = {
         toolSurface,
         libraryRoots: this.libraryRoots,
         mediaOperationScope: token ?? params.request.attemptId,
-        resumeMediaOperation: (kind, operationId, resumeSignal) =>
-          this.resumeMediaOperation(params.project.projectId, kind, operationId, resumeSignal ?? signal),
+        getMediaCollectionOptions: (kind, operationId) =>
+          this.getOrOpenMediaJobJournal().getJobByOperationId(params.project.projectId, kind, operationId)?.collectionOptions ?? null,
+        drainMediaReadyNotices: () =>
+          this.backgroundMediaJobs.drainNotices({
+            projectId: params.project.projectId,
+          }),
+        resumeMediaOperation: (kind, operationId, resumeSignal, opts) =>
+          this.resumeMediaOperation(params.project.projectId, kind, operationId, resumeSignal ?? signal, {
+            ...(opts?.waitBudgetMs !== undefined ? { waitBudgetMs: opts.waitBudgetMs } : {}),
+            noticeScope,
+          }),
         ...(params.project.engineId === "godot-4" && this.godotToolsProvider
           ? { godot: this.godotToolsProvider(params.request.workspaceDir, signal) }
           : {}),
-        ...(this.candidatePlaytestProvider
-          ? {
-              playtestCandidate: (opts) =>
-                this.candidatePlaytestProvider!({
-                  candidateWorkspaceDir: opts?.candidateWorkspaceDir ?? params.request.workspaceDir,
-                  ...(token ? { turnToken: token } : {}),
-                  ...(opts?.seed !== undefined ? { seed: opts.seed } : {}),
-                  ...(opts?.sceneId ? { sceneId: opts.sceneId } : {}),
-                  ...(opts?.viewports ? { viewports: opts.viewports } : {}),
-                  signal: opts?.signal ?? signal,
-                }),
-            }
-          : {}),
+        ...(playtestCandidate ? { playtestCandidate } : {}),
         ...(playSession ? { playSession } : {}),
         ...(mediaCaps.imageAvailable
           ? {
               generateImage: (args) =>
-                this.generateImageWithSettings(
+                this.generateImageOperationWithSettings(
                   settings,
                   {
+                    projectId: params.project.projectId,
+                    ...(args.operationId ? { idempotencyKey: args.operationId } : {}),
                     prompt: args.prompt,
                     ...(args.providerId ? { providerId: args.providerId } : {}),
                     ...(args.modelId ? { modelId: args.modelId } : {}),
@@ -1204,25 +1383,37 @@ export class DesktopAiRuntime {
                       ? { transparentBackground: args.transparentBackground }
                       : {}),
                     ...(args.referenceImages ? { referenceImages: args.referenceImages } : {}),
+                    ...(args.collectionOptions ? { collectionOptions: args.collectionOptions } : {}),
                   },
                   args.signal ?? signal,
+                  {
+                    ...(args.waitBudgetMs !== undefined ? { waitBudgetMs: args.waitBudgetMs } : {}),
+                    noticeScope,
+                  },
                 ),
             }
           : {}),
         ...(mediaCaps.speechAvailable
           ? {
               generateTts: (args) =>
-                this.generateTtsWithSettings(
+                this.generateTtsOperationWithSettings(
                   settings,
                   {
+                    projectId: params.project.projectId,
+                    ...(args.operationId ? { idempotencyKey: args.operationId } : {}),
                     text: args.text,
                     ...(args.providerId ? { providerId: args.providerId } : {}),
                     ...(args.voice ? { voice: args.voice } : {}),
                     ...(args.stylePrompt ? { stylePrompt: args.stylePrompt } : {}),
                     ...(args.model ? { model: args.model } : {}),
                     ...(args.speakers ? { speakers: args.speakers } : {}),
+                    ...(args.collectionOptions ? { collectionOptions: args.collectionOptions } : {}),
                   },
                   args.signal ?? signal,
+                  {
+                    ...(args.waitBudgetMs !== undefined ? { waitBudgetMs: args.waitBudgetMs } : {}),
+                    noticeScope,
+                  },
                 ),
             }
           : {}),
@@ -1242,8 +1433,13 @@ export class DesktopAiRuntime {
                     ...(args.promptInfluence !== undefined ? { promptInfluence: args.promptInfluence } : {}),
                     ...(args.loop !== undefined ? { loop: args.loop } : {}),
                     ...(args.preset ? { preset: args.preset } : {}),
+                    ...(args.collectionOptions ? { collectionOptions: args.collectionOptions } : {}),
                   },
                   args.signal ?? signal,
+                  {
+                    ...(args.waitBudgetMs !== undefined ? { waitBudgetMs: args.waitBudgetMs } : {}),
+                    noticeScope,
+                  },
                 ),
             }
           : {}),
@@ -1262,8 +1458,13 @@ export class DesktopAiRuntime {
                     ...(args.durationSec !== undefined ? { durationSec: args.durationSec } : {}),
                     ...(args.instrumental !== undefined ? { instrumental: args.instrumental } : {}),
                     ...(args.loop !== undefined ? { loop: args.loop } : {}),
+                    ...(args.collectionOptions ? { collectionOptions: args.collectionOptions } : {}),
                   },
                   args.signal ?? signal,
+                  {
+                    ...(args.waitBudgetMs !== undefined ? { waitBudgetMs: args.waitBudgetMs } : {}),
+                    noticeScope,
+                  },
                 ),
             }
           : {}),
@@ -1284,8 +1485,13 @@ export class DesktopAiRuntime {
                     ...(args.texture !== undefined ? { texture: args.texture } : {}),
                     ...(args.pbr !== undefined ? { pbr: args.pbr } : {}),
                     ...(args.rig !== undefined ? { rig: args.rig } : {}),
+                    ...(args.collectionOptions ? { collectionOptions: args.collectionOptions } : {}),
                   },
                   args.signal ?? signal,
+                  {
+                    ...(args.waitBudgetMs !== undefined ? { waitBudgetMs: args.waitBudgetMs } : {}),
+                    noticeScope,
+                  },
                 ),
             }
           : {}),
@@ -1303,10 +1509,14 @@ export class DesktopAiRuntime {
               callbacks: effectiveHostToolCallbacks,
             })
           : "";
+      const pendingMediaContext = isExecuteMode
+        ? this.formatCrossTurnMediaReceipts(params.project.projectId, toolSurface)
+        : "";
       const globalInstructions = settings.customInstructions?.trim();
       const effectiveSystemPrompt = [
         params.request.systemPrompt,
         unifiedToolGuidance,
+        pendingMediaContext,
         globalInstructions ? `[Global Creator Custom Instructions]\n${globalInstructions}` : "",
       ]
         .filter(Boolean)
@@ -1319,7 +1529,7 @@ export class DesktopAiRuntime {
       let result: CodingRunResult;
       if (settings.activeEngine === "codex-cli") {
         if (!settings.codex.enabled) {
-          throw new Error("本机 Codex CLI 尚未启用，请在「设置 → Agent / 服务商」中先开启连接。");
+          throw new Error("本机 Codex CLI 尚未启用，请在「设置 → 对话大脑」中先开启连接。");
         }
         const sandboxBaseDir = path.join(app.getPath("userData"), "codex-work");
         const allPermissions = settings.codex.projectPermissions;
@@ -1367,7 +1577,7 @@ export class DesktopAiRuntime {
           ...(settings.claudeCode ?? {}),
         };
         if (!claudeCfg.enabled) {
-          throw new Error("本机 Claude Code CLI 尚未启用，请在「设置 → Agent / 服务商」中先开启连接。");
+          throw new Error("本机 Claude Code CLI 尚未启用，请在「设置 → 对话大脑」中先开启连接。");
         }
         const session = new ClaudeCodeCodingSession({
           ...(claudeCfg.binaryPath ? { binaryPath: claudeCfg.binaryPath } : {}),
@@ -1375,6 +1585,38 @@ export class DesktopAiRuntime {
           ...(claudeCfg.effort ? { effort: claudeCfg.effort } : {}),
           permissionMode: claudeCfg.permissionMode,
           engineId: params.project.engineId,
+          ...(effectiveHostToolCallbacks ? { hostToolCallbacks: effectiveHostToolCallbacks } : {}),
+          ...(params.initialSnapshot ? { initialSnapshot: params.initialSnapshot } : {}),
+        });
+        result = await session.run(effectiveRequest, safeOnEvent, effectiveHostToolCallbacks);
+      } else if (settings.activeEngine === "acp-cli") {
+        const acpSettings = settings.acp ?? DEFAULT_ACP_SETTINGS;
+        const agentId = acpSettings.activeAgentId || "antigravity";
+        const profile = getAcpAgentProfile(agentId);
+        if (!profile) {
+          throw new Error(`未找到 ACP 编程代理配置 "${agentId}"。`);
+        }
+        const agentCfg: AcpAgentSettings = {
+          ...DEFAULT_ACP_AGENT_SETTINGS,
+          ...(acpSettings.agents?.[agentId] ?? {}),
+        };
+        if (!agentCfg.enabled) {
+          throw new Error(
+            `本机 ${profile.displayName} 尚未启用，请在「设置 → 对话大脑」中先开启连接。`,
+          );
+        }
+        const runtimeStateDir = path.join(path.dirname(this.settingsPath), "acp-runtime");
+        const session = new AcpCodingSession({
+          agentId: profile.id,
+          ...(agentCfg.binaryPath ? { binaryPath: agentCfg.binaryPath } : {}),
+          ...(agentCfg.modelId ? { modelId: agentCfg.modelId } : {}),
+          ...(agentCfg.effort ? { effort: agentCfg.effort } : {}),
+          permissionMode: agentCfg.permissionMode,
+          sandbox: agentCfg.sandbox,
+          engineId: params.project.engineId,
+          toolSurface,
+          runtimeStateDir,
+          projectId: params.project.projectId,
           ...(effectiveHostToolCallbacks ? { hostToolCallbacks: effectiveHostToolCallbacks } : {}),
           ...(params.initialSnapshot ? { initialSnapshot: params.initialSnapshot } : {}),
         });
@@ -1430,16 +1672,36 @@ export class DesktopAiRuntime {
     binaryPath?: string;
     forceRefresh?: boolean;
   }): Promise<ClaudeCodeDiscoveryStatus> {
-    if (!opts?.forceRefresh && !opts?.binaryPath && this.cachedClaudeCodeStatus) {
-      return this.cachedClaudeCodeStatus;
+    const loaded = await this.getSettings();
+    const savedPath = (this.cachedSettings ?? loaded).claudeCode?.binaryPath;
+    const binaryPath = opts?.binaryPath ?? savedPath;
+    const probe = () => probeClaudeCodeStatus(binaryPath ? { binaryPath } : undefined);
+    if (binaryPath !== savedPath) return probe();
+    return probeCli(this.claudeProbe, opts?.forceRefresh || Boolean(opts?.binaryPath), probe);
+  }
+
+  async probeAcpAgent(opts?: {
+    agentId?: string;
+    binaryPath?: string;
+    forceRefresh?: boolean;
+  }): Promise<AcpDiscoveryStatus> {
+    const loaded = await this.getSettings();
+    const settings = this.cachedSettings ?? loaded;
+    const agentId = opts?.agentId?.trim() || settings.acp?.activeAgentId || "antigravity";
+    const profile = getAcpAgentProfile(agentId);
+    if (!profile) {
+      throw new Error(`不支持的 ACP 代理：${agentId}`);
     }
-    const settings = await this.getSettings();
-    const binaryPath = opts?.binaryPath ?? settings.claudeCode?.binaryPath;
-    const status = await probeClaudeCodeStatus(binaryPath ? { binaryPath } : undefined);
-    if (!opts?.binaryPath || opts.binaryPath === settings.claudeCode?.binaryPath) {
-      this.cachedClaudeCodeStatus = status;
+    const savedPath = settings.acp?.agents?.[profile.id]?.binaryPath;
+    const binaryPath = opts?.binaryPath ?? savedPath;
+    const probe = () => probeAcpAgentStatus(profile, binaryPath ? { binaryPath } : {});
+    if (binaryPath !== savedPath) return probe();
+    let state = this.acpProbes.get(profile.id);
+    if (!state) {
+      state = {};
+      this.acpProbes.set(profile.id, state);
     }
-    return status;
+    return probeCli(state, opts?.forceRefresh || Boolean(opts?.binaryPath), probe);
   }
 
   async getMediaCapabilities(): Promise<MediaCapabilitiesStatus> {
@@ -1591,11 +1853,123 @@ export class DesktopAiRuntime {
     );
   }
 
-  private async generateImageWithSettings(
+  private async readImageJob(job: MediaJobRecord): Promise<ImageAssetGenerationOutcome> {
+    const provider = job.providerId;
+    const model = job.model;
+    if (job.status !== "completed") {
+      if (job.status === "failed") {
+        return {
+          outcome: "failed",
+          provider,
+          model,
+          retryable: job.confirmedNotExecuted,
+          errorMessage: job.errorMessage ?? "Image generation failed",
+          ...(job.providerJobId ? { providerJobId: job.providerJobId } : {}),
+        };
+      }
+      if (job.status === "unknown_outcome") {
+        return {
+          outcome: "unknown_outcome",
+          provider,
+          model,
+          errorMessage: job.errorMessage ?? "Image generation outcome is pending reconciliation",
+          ...(job.providerJobId ? { providerJobId: job.providerJobId } : {}),
+        };
+      }
+      return {
+        outcome: "pending",
+        provider,
+        model,
+        jobId: job.jobId,
+        ...(job.providerJobId ? { providerJobId: job.providerJobId } : {}),
+      };
+    }
+    const bytes = await this.readPersistedMediaArtifact(job);
+    const meta = JSON.parse(job.resultJson ?? "{}") as {
+      appliedArtDirection?: boolean;
+      transparentBackground?: boolean;
+    };
+    const mediaType =
+      job.mediaType === "image/jpeg" || job.mediaType === "image/webp" ? job.mediaType : "image/png";
+    return {
+      outcome: "completed",
+      bytesBase64: bytes.toString("base64"),
+      mediaType,
+      provider,
+      model,
+      costUsd: job.costUsd,
+      ...(job.providerJobId ? { providerJobId: job.providerJobId } : {}),
+      ...(meta.appliedArtDirection !== undefined ? { appliedArtDirection: meta.appliedArtDirection } : {}),
+      ...(meta.transparentBackground !== undefined ? { transparentBackground: meta.transparentBackground } : {}),
+    };
+  }
+
+  private async readSpeechJob(job: MediaJobRecord): Promise<SpeechAssetGenerationOutcome> {
+    const provider = job.providerId;
+    const model = job.model;
+    if (job.status !== "completed") {
+      if (job.status === "failed") {
+        return {
+          outcome: "failed",
+          provider,
+          model,
+          retryable: job.confirmedNotExecuted,
+          errorMessage: job.errorMessage ?? "Speech synthesis failed",
+          ...(job.providerJobId ? { providerJobId: job.providerJobId } : {}),
+        };
+      }
+      if (job.status === "unknown_outcome") {
+        return {
+          outcome: "unknown_outcome",
+          provider,
+          model,
+          errorMessage: job.errorMessage ?? "Speech synthesis outcome is pending reconciliation",
+          ...(job.providerJobId ? { providerJobId: job.providerJobId } : {}),
+        };
+      }
+      return {
+        outcome: "pending",
+        provider,
+        model,
+        jobId: job.jobId,
+        ...(job.providerJobId ? { providerJobId: job.providerJobId } : {}),
+      };
+    }
+    const bytes = await this.readPersistedMediaArtifact(job);
+    const meta = JSON.parse(job.resultJson ?? "{}") as {
+      voice?: string;
+      sampleRate?: number;
+      durationSec?: number;
+    };
+    const parsed = TtsGenerationResultSchema.parse({
+      provider,
+      model,
+      voice: meta.voice || "default",
+      mediaType: job.mediaType,
+      costUsd: job.costUsd,
+      bytesBase64: bytes.toString("base64"),
+      sampleRate: meta.sampleRate ?? 24000,
+      durationSec: meta.durationSec ?? 0,
+    });
+    return {
+      outcome: "completed",
+      ...parsed,
+      ...(job.providerJobId ? { providerJobId: job.providerJobId } : {}),
+    };
+  }
+
+  private async generateImageOperationWithSettings(
     settings: AiSettings,
     params: MainImageGenRequest,
     signal: AbortSignal,
-  ): Promise<MainImageGenResult> {
+    opts?: { waitBudgetMs?: number; noticeScope?: string },
+  ): Promise<ImageAssetGenerationOutcome> {
+    assertMediaWaitBudget(opts?.waitBudgetMs);
+    if (signal.aborted) {
+      const err = new Error("Image generation cancelled");
+      err.name = "AbortError";
+      throw err;
+    }
     const configuredProviders = await this.listAiCredentialIds();
     const caps = resolveMediaCapabilitiesStatus({ settings, configuredProviders });
     const { provider, modelId } = this.resolveTargetImageProvider(
@@ -1615,37 +1989,215 @@ export class DesktopAiRuntime {
     }
 
     const allSecrets = await this.collectAllStoredSecrets(apiKey);
-    try {
-      const res = await generateImageViaProtocol({
-        protocol,
-        providerId: provider.id,
-        ...(provider.baseUrl ? { baseUrl: provider.baseUrl } : {}),
-        ...(apiKey ? { apiKey } : {}),
-        prompt: params.prompt,
-        ...(modelId ? { model: modelId } : {}),
-        ...(params.aspectRatio ? { aspectRatio: params.aspectRatio } : {}),
-        ...(params.transparentBackground !== undefined
-          ? { transparentBackground: params.transparentBackground }
-          : {}),
-        ...(params.referenceImages ? { referenceImages: params.referenceImages } : {}),
-        ...(settings.codex.binaryPath ? { codexBinaryPath: settings.codex.binaryPath } : {}),
-        codexImageImpl: generateImageWithCodex,
-        signal,
-        ...(this.fetchImpl ? { fetchImpl: this.fetchImpl } : {}),
-      });
-      return {
-        bytesBase64: res.bytesBase64,
-        mediaType: res.mediaType,
-        provider: res.provider,
-        model: res.model,
-        costUsd: res.costUsd,
-      };
-    } catch (err) {
-      const msg = redactSecrets(err instanceof Error ? err.message : String(err), allSecrets);
-      const sanitized = new Error(msg);
-      if (err instanceof Error && err.name) sanitized.name = err.name;
-      throw sanitized;
+    const safeText = (text: string) => redactMediaProviderText(redactSecrets(text, allSecrets), allSecrets);
+
+    const runUnjournaled = async (execSignal: AbortSignal): Promise<ImageAssetGenerationOutcome> => {
+      try {
+        const res = await generateImageViaProtocol({
+          protocol,
+          providerId: provider.id,
+          ...(provider.baseUrl ? { baseUrl: provider.baseUrl } : {}),
+          ...(apiKey ? { apiKey } : {}),
+          prompt: params.prompt,
+          ...(modelId ? { model: modelId } : {}),
+          ...(params.aspectRatio ? { aspectRatio: params.aspectRatio } : {}),
+          ...(params.transparentBackground !== undefined
+            ? { transparentBackground: params.transparentBackground }
+            : {}),
+          ...(params.referenceImages ? { referenceImages: params.referenceImages } : {}),
+          ...(settings.codex.binaryPath ? { codexBinaryPath: settings.codex.binaryPath } : {}),
+          codexImageImpl: generateImageWithCodex,
+          signal: execSignal,
+          ...(this.fetchImpl ? { fetchImpl: this.fetchImpl } : {}),
+        });
+        return {
+          outcome: "completed",
+          bytesBase64: res.bytesBase64,
+          mediaType: res.mediaType,
+          provider: res.provider,
+          model: res.model,
+          costUsd: res.costUsd,
+          ...(params.collectionOptions?.appliedArtDirection !== undefined
+            ? { appliedArtDirection: params.collectionOptions.appliedArtDirection }
+            : {}),
+          ...(params.transparentBackground !== undefined
+            ? { transparentBackground: params.transparentBackground }
+            : {}),
+        };
+      } catch (err) {
+        const msg = safeText(err instanceof Error ? err.message : String(err));
+        const sanitized = new Error(msg);
+        if (err instanceof Error && err.name) sanitized.name = err.name;
+        throw sanitized;
+      }
+    };
+
+    if (!params.projectId || !params.idempotencyKey) {
+      return runUnjournaled(signal);
     }
+
+    const operationId = MediaOperationIdSchema.parse(params.idempotencyKey);
+    const referenceDigests = (params.referenceImages ?? []).map((ref) => ({
+      sha256: sha256Hex(Buffer.from(ref.dataBase64, "base64")),
+      mediaType: ref.mediaType ?? null,
+      role: ref.role ?? null,
+    }));
+    const requestFingerprint = computeCanonicalFingerprint({
+      provider: provider.id,
+      modelId: modelId ?? null,
+      protocol,
+      baseUrl: provider.baseUrl ?? null,
+      prompt: params.prompt,
+      aspectRatio: params.aspectRatio ?? null,
+      transparentBackground: params.transparentBackground ?? false,
+      references: referenceDigests,
+    });
+    signal.throwIfAborted();
+    const journal = this.getOrOpenMediaJobJournal();
+    const claim = journal.enqueueSubmission({
+      projectId: params.projectId,
+      kind: "image",
+      providerId: safeText(provider.id),
+      providerAccountId: provider.id,
+      model: safeText(modelId || provider.id),
+      idempotencyKey: operationId,
+      operationScoped: true,
+      requestFingerprint,
+      ...(params.collectionOptions ? { collectionOptions: params.collectionOptions } : {}),
+    });
+
+    const makeImagePending = ({
+      jobId,
+      provider: p,
+      model: m,
+      providerJobId,
+      progressPct,
+      elapsedMs,
+    }: BackgroundMediaJobSnapshot): ImageAssetGenerationOutcome => ({
+      outcome: "pending",
+      provider: p,
+      model: m,
+      jobId,
+      ...(providerJobId ? { providerJobId } : {}),
+      ...(progressPct !== undefined ? { progressPct } : {}),
+      elapsedMs,
+    });
+
+    if (claim.action === "in_progress") {
+      const attached = await this.backgroundMediaJobs.attachIfActive<ImageAssetGenerationOutcome>(claim.job.jobId, {
+        ...(opts?.waitBudgetMs !== undefined ? { waitBudgetMs: opts.waitBudgetMs } : {}),
+        waitSignal: signal,
+        makePending: makeImagePending,
+      });
+      if (attached.found) return attached.result;
+      return this.readImageJob(journal.resumeJob(claim.job.jobId).job);
+    }
+    if (claim.action !== "submit") {
+      return this.readImageJob(claim.job);
+    }
+
+    let job = claim.job;
+    const runJournaledImage = async (execSignal: AbortSignal): Promise<ImageAssetGenerationOutcome> => {
+      if (job.status === "queued") {
+        const transitioned = journal.transitionQueuedToClaimed(job.jobId, { expectedVersion: job.version });
+        job = transitioned.job;
+        if (!transitioned.claimed) return this.readImageJob(job);
+      }
+      try {
+        const res = await generateImageViaProtocol({
+          protocol,
+          providerId: provider.id,
+          ...(provider.baseUrl ? { baseUrl: provider.baseUrl } : {}),
+          ...(apiKey ? { apiKey } : {}),
+          prompt: params.prompt,
+          ...(modelId ? { model: modelId } : {}),
+          ...(params.aspectRatio ? { aspectRatio: params.aspectRatio } : {}),
+          ...(params.transparentBackground !== undefined
+            ? { transparentBackground: params.transparentBackground }
+            : {}),
+          ...(params.referenceImages ? { referenceImages: params.referenceImages } : {}),
+          ...(settings.codex.binaryPath ? { codexBinaryPath: settings.codex.binaryPath } : {}),
+          codexImageImpl: generateImageWithCodex,
+          signal: execSignal,
+          ...(this.fetchImpl ? { fetchImpl: this.fetchImpl } : {}),
+        });
+        const bytes = Buffer.from(res.bytesBase64, "base64");
+        const contentHash = sha256Hex(bytes);
+        const localPath = await this.persistMediaArtifact({ job, bytes, mediaType: res.mediaType, contentHash });
+        const appliedArtDirection = params.collectionOptions?.appliedArtDirection;
+        const transparentBackground = params.transparentBackground ?? params.collectionOptions?.transparentBackground;
+        job = journal.recordCompleted(job.jobId, {
+          localPath,
+          contentHash,
+          mediaType: res.mediaType,
+          costUsd: res.costUsd,
+          resultJson: JSON.stringify({
+            ...(appliedArtDirection !== undefined ? { appliedArtDirection } : {}),
+            ...(transparentBackground !== undefined ? { transparentBackground } : {}),
+          }),
+          expectedVersion: job.version,
+        });
+        return {
+          outcome: "completed",
+          bytesBase64: res.bytesBase64,
+          mediaType: res.mediaType,
+          provider: job.providerId,
+          model: job.model,
+          costUsd: res.costUsd,
+          ...(appliedArtDirection !== undefined ? { appliedArtDirection } : {}),
+          ...(transparentBackground !== undefined ? { transparentBackground } : {}),
+        };
+      } catch (err) {
+        const failure = {
+          errorMessage: safeText(err instanceof Error ? err.message : String(err)),
+          expectedVersion: job.version,
+        };
+        const updated = isConfirmedNotExecutedMediaError(err)
+          ? journal.recordFailed(job.jobId, { ...failure, confirmedNotExecuted: true })
+          : journal.recordUnknownOutcome(job.jobId, failure);
+        return this.readImageJob(updated);
+      }
+    };
+
+    return this.backgroundMediaJobs.runOrAttach<ImageAssetGenerationOutcome>({
+      key: job.jobId,
+      projectId: params.projectId,
+      kind: "image",
+      operationId,
+      provider: job.providerId,
+      model: job.model,
+      providerAccountId: job.providerAccountId,
+      ...(job.collectionOptions?.outputPath ? { outputPath: job.collectionOptions.outputPath } : {}),
+      ...(opts?.noticeScope ? { noticeScope: opts.noticeScope } : {}),
+      ...(opts?.waitBudgetMs !== undefined ? { waitBudgetMs: opts.waitBudgetMs } : {}),
+      waitSignal: signal,
+      start: ({ signal: jobSignal }) => runJournaledImage(jobSignal),
+      makePending: makeImagePending,
+      classifyOutcome: classifyMediaOutcome,
+    });
+  }
+
+  private async generateImageWithSettings(
+    settings: AiSettings,
+    params: MainImageGenRequest,
+    signal: AbortSignal,
+  ): Promise<MainImageGenResult> {
+    const outcome = await this.generateImageOperationWithSettings(settings, params, signal);
+    if (outcome.outcome !== "completed") {
+      throw new Error(
+        "errorMessage" in outcome && outcome.errorMessage
+          ? outcome.errorMessage
+          : `Image generation ended with status "${outcome.outcome}"`,
+      );
+    }
+    return {
+      bytesBase64: outcome.bytesBase64,
+      mediaType: outcome.mediaType,
+      provider: outcome.provider,
+      model: outcome.model,
+      costUsd: outcome.costUsd ?? 0,
+      ...(outcome.providerJobId ? { providerJobId: outcome.providerJobId } : {}),
+    };
   }
 
   async generateImage(
@@ -1656,11 +2208,38 @@ export class DesktopAiRuntime {
     return this.generateImageWithSettings(settings, params, signal);
   }
 
-  private async generateTtsWithSettings(
+  async generateImageOperation(
+    params: MainImageGenRequest,
+    signal: AbortSignal,
+    opts?: { waitBudgetMs?: number; noticeScope?: string },
+  ): Promise<ImageAssetGenerationOutcome> {
+    const settings = await this.getSettings();
+    return this.generateImageOperationWithSettings(settings, params, signal, opts);
+  }
+
+  async recoverWorkerImage(projectId: string, operationId: string, signal: AbortSignal): Promise<ImageAssetGenerationOutcome> {
+    signal.throwIfAborted();
+    const journal = this.getOrOpenMediaJobJournal();
+    const job = journal.getJobByOperationId(projectId, "image", MediaOperationIdSchema.parse(operationId));
+    if (job) return this.readImageJob(journal.resumeJob(job.jobId).job);
+    return {
+      outcome: "unknown_outcome", provider: "media-router", model: "auto-image",
+      errorMessage: "No image receipt is available in the media journal",
+    };
+  }
+
+  private async generateTtsOperationWithSettings(
     settings: AiSettings,
     params: MainTtsGenRequest,
     signal: AbortSignal,
-  ): Promise<MainTtsGenResult> {
+    opts?: { waitBudgetMs?: number; noticeScope?: string },
+  ): Promise<SpeechAssetGenerationOutcome> {
+    assertMediaWaitBudget(opts?.waitBudgetMs);
+    if (signal.aborted) {
+      const err = new Error("TTS generation cancelled");
+      err.name = "AbortError";
+      throw err;
+    }
     const configuredProviders = await this.listAiCredentialIds();
     const caps = resolveMediaCapabilitiesStatus({ settings, configuredProviders });
     const { provider, modelId } = this.resolveTargetSpeechProvider(
@@ -1688,26 +2267,181 @@ export class DesktopAiRuntime {
       (protocol === "gemini-tts" ? "Sadaltager" : "coral");
 
     const allSecrets = await this.collectAllStoredSecrets(apiKey);
-    try {
-      return await generateSpeechViaProtocol({
-        protocol,
-        providerId: provider.id,
-        ...(provider.baseUrl ? { baseUrl: provider.baseUrl } : {}),
-        ...(apiKey ? { apiKey } : {}),
-        text: params.text,
-        voice: effectiveVoice,
-        ...(params.stylePrompt ? { stylePrompt: params.stylePrompt } : {}),
-        ...(modelId ? { model: modelId } : {}),
-        ...(params.speakers ? { speakers: params.speakers } : {}),
-        signal,
-        ...(this.fetchImpl ? { fetchImpl: this.fetchImpl } : {}),
-      });
-    } catch (err) {
-      const msg = redactSecrets(err instanceof Error ? err.message : String(err), allSecrets);
-      const sanitized = new Error(msg);
-      if (err instanceof Error && err.name) sanitized.name = err.name;
-      throw sanitized;
+    const safeText = (text: string) => redactMediaProviderText(redactSecrets(text, allSecrets), allSecrets);
+
+    const runUnjournaled = async (execSignal: AbortSignal): Promise<SpeechAssetGenerationOutcome> => {
+      try {
+        const res = await generateSpeechViaProtocol({
+          protocol,
+          providerId: provider.id,
+          ...(provider.baseUrl ? { baseUrl: provider.baseUrl } : {}),
+          ...(apiKey ? { apiKey } : {}),
+          text: params.text,
+          voice: effectiveVoice,
+          ...(params.stylePrompt ? { stylePrompt: params.stylePrompt } : {}),
+          ...(modelId ? { model: modelId } : {}),
+          ...(params.speakers ? { speakers: params.speakers } : {}),
+          signal: execSignal,
+          ...(this.fetchImpl ? { fetchImpl: this.fetchImpl } : {}),
+        });
+        return { outcome: "completed", ...res };
+      } catch (err) {
+        const msg = safeText(err instanceof Error ? err.message : String(err));
+        const sanitized = new Error(msg);
+        if (err instanceof Error && err.name) sanitized.name = err.name;
+        throw sanitized;
+      }
+    };
+
+    if (!params.projectId || !params.idempotencyKey) {
+      return runUnjournaled(signal);
     }
+
+    const operationId = MediaOperationIdSchema.parse(params.idempotencyKey);
+    const requestFingerprint = computeCanonicalFingerprint({
+      provider: provider.id,
+      modelId: modelId ?? null,
+      protocol,
+      baseUrl: provider.baseUrl ?? null,
+      text: params.text,
+      voice: effectiveVoice,
+      stylePrompt: params.stylePrompt ?? null,
+      speakers: params.speakers ?? null,
+    });
+    signal.throwIfAborted();
+    const journal = this.getOrOpenMediaJobJournal();
+    const claim = journal.enqueueSubmission({
+      projectId: params.projectId,
+      kind: "speech",
+      providerId: safeText(provider.id),
+      providerAccountId: provider.id,
+      model: safeText(modelId || provider.id),
+      idempotencyKey: operationId,
+      operationScoped: true,
+      requestFingerprint,
+      ...(params.collectionOptions ? { collectionOptions: params.collectionOptions } : {}),
+    });
+
+    const makeSpeechPending = ({
+      jobId,
+      provider: p,
+      model: m,
+      providerJobId,
+      progressPct,
+      elapsedMs,
+    }: BackgroundMediaJobSnapshot): SpeechAssetGenerationOutcome => ({
+      outcome: "pending",
+      provider: p,
+      model: m,
+      jobId,
+      ...(providerJobId ? { providerJobId } : {}),
+      ...(progressPct !== undefined ? { progressPct } : {}),
+      elapsedMs,
+    });
+
+    if (claim.action === "in_progress") {
+      const attached = await this.backgroundMediaJobs.attachIfActive<SpeechAssetGenerationOutcome>(claim.job.jobId, {
+        ...(opts?.waitBudgetMs !== undefined ? { waitBudgetMs: opts.waitBudgetMs } : {}),
+        waitSignal: signal,
+        makePending: makeSpeechPending,
+      });
+      if (attached.found) return attached.result;
+      return this.readSpeechJob(journal.resumeJob(claim.job.jobId).job);
+    }
+    if (claim.action !== "submit") {
+      return this.readSpeechJob(claim.job);
+    }
+
+    let job = claim.job;
+    const runJournaledSpeech = async (execSignal: AbortSignal): Promise<SpeechAssetGenerationOutcome> => {
+      if (job.status === "queued") {
+        const transitioned = journal.transitionQueuedToClaimed(job.jobId, { expectedVersion: job.version });
+        job = transitioned.job;
+        if (!transitioned.claimed) return this.readSpeechJob(job);
+      }
+      try {
+        const res = await generateSpeechViaProtocol({
+          protocol,
+          providerId: provider.id,
+          ...(provider.baseUrl ? { baseUrl: provider.baseUrl } : {}),
+          ...(apiKey ? { apiKey } : {}),
+          text: params.text,
+          voice: effectiveVoice,
+          ...(params.stylePrompt ? { stylePrompt: params.stylePrompt } : {}),
+          ...(modelId ? { model: modelId } : {}),
+          ...(params.speakers ? { speakers: params.speakers } : {}),
+          signal: execSignal,
+          ...(this.fetchImpl ? { fetchImpl: this.fetchImpl } : {}),
+        });
+        const bytes = Buffer.from(res.bytesBase64, "base64");
+        const contentHash = sha256Hex(bytes);
+        const localPath = await this.persistMediaArtifact({ job, bytes, mediaType: res.mediaType, contentHash });
+        job = journal.recordCompleted(job.jobId, {
+          localPath,
+          contentHash,
+          mediaType: res.mediaType,
+          costUsd: res.costUsd,
+          resultJson: JSON.stringify({
+            voice: safeText(res.voice),
+            sampleRate: res.sampleRate,
+            durationSec: res.durationSec,
+          }),
+          expectedVersion: job.version,
+        });
+        return { outcome: "completed", ...res, voice: safeText(res.voice), provider: job.providerId, model: job.model };
+      } catch (err) {
+        const failure = {
+          errorMessage: safeText(err instanceof Error ? err.message : String(err)),
+          expectedVersion: job.version,
+        };
+        const updated = isConfirmedNotExecutedMediaError(err)
+          ? journal.recordFailed(job.jobId, { ...failure, confirmedNotExecuted: true })
+          : journal.recordUnknownOutcome(job.jobId, failure);
+        return this.readSpeechJob(updated);
+      }
+    };
+
+    return this.backgroundMediaJobs.runOrAttach<SpeechAssetGenerationOutcome>({
+      key: job.jobId,
+      projectId: params.projectId,
+      kind: "speech",
+      operationId,
+      provider: job.providerId,
+      model: job.model,
+      providerAccountId: job.providerAccountId,
+      ...(job.collectionOptions?.outputPath ? { outputPath: job.collectionOptions.outputPath } : {}),
+      ...(opts?.noticeScope ? { noticeScope: opts.noticeScope } : {}),
+      ...(opts?.waitBudgetMs !== undefined ? { waitBudgetMs: opts.waitBudgetMs } : {}),
+      waitSignal: signal,
+      start: ({ signal: jobSignal }) => runJournaledSpeech(jobSignal),
+      makePending: makeSpeechPending,
+      classifyOutcome: classifyMediaOutcome,
+    });
+  }
+
+  private async generateTtsWithSettings(
+    settings: AiSettings,
+    params: MainTtsGenRequest,
+    signal: AbortSignal,
+  ): Promise<MainTtsGenResult> {
+    const outcome = await this.generateTtsOperationWithSettings(settings, params, signal);
+    if (outcome.outcome !== "completed") {
+      throw new Error(
+        "errorMessage" in outcome && outcome.errorMessage
+          ? outcome.errorMessage
+          : `TTS synthesis ended with status "${outcome.outcome}"`,
+      );
+    }
+    return {
+      bytesBase64: outcome.bytesBase64,
+      mediaType: outcome.mediaType,
+      sampleRate: outcome.sampleRate,
+      durationSec: outcome.durationSec,
+      provider: outcome.provider,
+      model: outcome.model,
+      voice: outcome.voice,
+      costUsd: outcome.costUsd,
+    };
   }
 
   async generateTts(
@@ -1716,6 +2450,15 @@ export class DesktopAiRuntime {
   ): Promise<MainTtsGenResult> {
     const settings = await this.getSettings();
     return this.generateTtsWithSettings(settings, params, signal);
+  }
+
+  async generateTtsOperation(
+    params: MainTtsGenRequest,
+    signal: AbortSignal,
+    opts?: { waitBudgetMs?: number; noticeScope?: string },
+  ): Promise<SpeechAssetGenerationOutcome> {
+    const settings = await this.getSettings();
+    return this.generateTtsOperationWithSettings(settings, params, signal, opts);
   }
 
   private resolveTargetSfxProvider(
@@ -1813,7 +2556,12 @@ export class DesktopAiRuntime {
     const model = job.model;
     if (job.status !== "completed") {
       const outcome = job.status === "failed" || job.status === "unknown_outcome" ? job.status : "pending";
-      return { outcome, provider, model, ...(job.errorMessage ? { errorMessage: job.errorMessage } : {}) };
+      return {
+        outcome, provider, model, jobId: job.jobId,
+        ...(job.providerJobId ? { providerJobId: job.providerJobId } : {}),
+        ...(job.errorMessage ? { errorMessage: job.errorMessage } : {}),
+        ...(job.status === "failed" ? { retryable: job.confirmedNotExecuted } : {}),
+      };
     }
     const bytes = await this.readPersistedMediaArtifact(job);
     const metadata = JSON.parse(job.resultJson ?? "{}") as { sampleRate?: number; durationSec?: number };
@@ -1830,9 +2578,28 @@ export class DesktopAiRuntime {
     settings: AiSettings,
     params: MainSfxGenRequest | MainMusicGenRequest,
     signal: AbortSignal,
+    opts?: { waitBudgetMs?: number; noticeScope?: string },
   ): Promise<MainAudioGenerationOutcome> {
-    const { projectId, ...rawRequest } = params;
+    assertMediaWaitBudget(opts?.waitBudgetMs);
+    if (signal.aborted) {
+      const err = new Error("Audio generation cancelled");
+      err.name = "AbortError";
+      throw err;
+    }
+    const { projectId, collectionOptions, ...rawRequest } = params;
     const operationId = MediaOperationIdSchema.parse(rawRequest.idempotencyKey);
+    const makeAudioPending = ({
+      jobId,
+      provider: p,
+      model: m,
+      elapsedMs,
+    }: BackgroundMediaJobSnapshot): MainAudioGenerationOutcome => ({
+      outcome: "pending",
+      provider: p,
+      model: m,
+      jobId,
+      elapsedMs,
+    });
     const request = kind === "sfx" ? SfxGenerationRequestSchema.parse(rawRequest) : MusicGenerationRequestSchema.parse(rawRequest);
     const configuredProviders = await this.listAiCredentialIds();
     const caps = resolveMediaCapabilitiesStatus({ settings, configuredProviders });
@@ -1845,9 +2612,10 @@ export class DesktopAiRuntime {
     const apiKey = (await this.getAiSecret(provider.id))?.trim() || "";
     const allSecrets = await this.collectAllStoredSecrets(apiKey);
     const safeText = (text: string) => redactMediaProviderText(text, allSecrets);
+    signal.throwIfAborted();
     const journal = this.getOrOpenMediaJobJournal();
-    const claim = journal.claimSubmission({
-      projectId, kind, providerId: safeText(provider.id), providerAccountId: safeText(provider.id),
+    const claim = journal.enqueueSubmission({
+      projectId, kind, providerId: safeText(provider.id), providerAccountId: provider.id,
       model: safeText(modelId), idempotencyKey: operationId,
       operationScoped: true,
       requestFingerprint: computeCanonicalFingerprint({
@@ -1857,59 +2625,102 @@ export class DesktopAiRuntime {
         preset: "preset" in request ? request.preset ?? null : null,
         instrumental: "instrumental" in request ? request.instrumental ?? null : null,
       }),
+      ...(collectionOptions ? { collectionOptions } : {}),
     });
+    if (claim.action === "in_progress") {
+      if (opts?.waitBudgetMs === undefined) return this.readAudioJob(claim.job);
+      const attached = await this.backgroundMediaJobs.attachIfActive<MainAudioGenerationOutcome>(claim.job.jobId, {
+        ...(opts?.waitBudgetMs !== undefined ? { waitBudgetMs: opts.waitBudgetMs } : {}),
+        waitSignal: signal,
+        makePending: makeAudioPending,
+      });
+      if (attached.found) return attached.result;
+      return this.readAudioJob(journal.resumeJob(claim.job.jobId).job);
+    }
     if (claim.action !== "submit") return this.readAudioJob(claim.job);
 
-    const args = {
-      prompt: request.prompt,
-      providerId: provider.id,
-      model: modelId,
-      ...(request.durationSec !== undefined ? { durationSec: request.durationSec } : {}),
-      ...(request.loop !== undefined ? { loop: request.loop } : {}),
-      ...("promptInfluence" in request && request.promptInfluence !== undefined ? { promptInfluence: request.promptInfluence } : {}),
-      ...("preset" in request && request.preset !== undefined ? { preset: request.preset } : {}),
-      ...("instrumental" in request && request.instrumental !== undefined ? { instrumental: request.instrumental } : {}),
-      ...(provider.baseUrl ? { baseUrl: provider.baseUrl } : {}),
-      ...(apiKey ? { apiKey } : {}),
-      signal,
-      ...(this.fetchImpl ? { fetchImpl: this.fetchImpl } : {}),
-    };
-    const { job } = claim;
-    try {
-      let audio: SfxGenerationResult;
-      if (kind === "sfx" && sfxProtocol) {
-        audio = await generateSfxViaProtocol({ ...args, protocol: sfxProtocol });
-      } else if (kind === "music" && musicProtocol) {
-        audio = await generateMusicViaProtocol({ ...args, protocol: musicProtocol });
-      } else {
-        throw new ElevenLabsPreExecutionError("No audio protocol is configured for this operation");
+    let job = claim.job;
+    const runAudio = async (execSignal: AbortSignal): Promise<MainAudioGenerationOutcome> => {
+      if (job.status === "queued") {
+        const transitioned = journal.transitionQueuedToClaimed(job.jobId, { expectedVersion: job.version });
+        job = transitioned.job;
+        if (!transitioned.claimed) return this.readAudioJob(job);
       }
-      const bytes = Buffer.from(audio.bytesBase64, "base64");
-      const contentHash = sha256Hex(bytes);
-      const localPath = await this.persistMediaArtifact({ job, bytes, mediaType: audio.mediaType, contentHash });
-      journal.recordCompleted(job.jobId, {
-        localPath, contentHash, mediaType: audio.mediaType, costUsd: audio.costUsd,
-        resultJson: JSON.stringify({ sampleRate: audio.sampleRate, durationSec: audio.durationSec }),
-        expectedVersion: job.version,
-      });
-      return audioWithBudget({ ...audio, provider: job.providerId, model: job.model, outcome: "completed" });
-    } catch (err) {
-      const failure = { errorMessage: safeText(err instanceof Error ? err.message : String(err)), expectedVersion: job.version };
-      const updated = protocol === "procedural-wav" || err instanceof ElevenLabsPreExecutionError
-        ? journal.recordFailed(job.jobId, { ...failure, confirmedNotExecuted: true })
-        : journal.recordUnknownOutcome(job.jobId, failure);
-      return this.readAudioJob(updated);
-    }
+      const args = {
+        prompt: request.prompt,
+        providerId: provider.id,
+        model: modelId,
+        ...(request.durationSec !== undefined ? { durationSec: request.durationSec } : {}),
+        ...(request.loop !== undefined ? { loop: request.loop } : {}),
+        ...("promptInfluence" in request && request.promptInfluence !== undefined ? { promptInfluence: request.promptInfluence } : {}),
+        ...("preset" in request && request.preset !== undefined ? { preset: request.preset } : {}),
+        ...("instrumental" in request && request.instrumental !== undefined ? { instrumental: request.instrumental } : {}),
+        ...(provider.baseUrl ? { baseUrl: provider.baseUrl } : {}),
+        ...(apiKey ? { apiKey } : {}),
+        signal: execSignal,
+        ...(this.fetchImpl ? { fetchImpl: this.fetchImpl } : {}),
+      };
+      try {
+        let audio: SfxGenerationResult;
+        if (kind === "sfx" && sfxProtocol) {
+          audio = await generateSfxViaProtocol({ ...args, protocol: sfxProtocol });
+        } else if (kind === "music" && musicProtocol) {
+          audio = await generateMusicViaProtocol({ ...args, protocol: musicProtocol });
+        } else {
+          throw new ElevenLabsPreExecutionError("No audio protocol is configured for this operation");
+        }
+        const bytes = Buffer.from(audio.bytesBase64, "base64");
+        const contentHash = sha256Hex(bytes);
+        const localPath = await this.persistMediaArtifact({ job, bytes, mediaType: audio.mediaType, contentHash });
+        job = journal.recordCompleted(job.jobId, {
+          localPath, contentHash, mediaType: audio.mediaType, costUsd: audio.costUsd,
+          resultJson: JSON.stringify({ sampleRate: audio.sampleRate, durationSec: audio.durationSec }),
+          expectedVersion: job.version,
+        });
+        return audioWithBudget({ ...audio, provider: job.providerId, model: job.model, outcome: "completed" });
+      } catch (err) {
+        const failure = { errorMessage: safeText(err instanceof Error ? err.message : String(err)), expectedVersion: job.version };
+        const updated = protocol === "procedural-wav" || err instanceof ElevenLabsPreExecutionError
+          ? journal.recordFailed(job.jobId, { ...failure, confirmedNotExecuted: true })
+          : journal.recordUnknownOutcome(job.jobId, failure);
+        return this.readAudioJob(updated);
+      }
+    };
+
+    return this.backgroundMediaJobs.runOrAttach<MainAudioGenerationOutcome>({
+      key: job.jobId,
+      projectId,
+      kind,
+      operationId,
+      provider: job.providerId,
+      model: job.model,
+      providerAccountId: job.providerAccountId,
+      ...(job.collectionOptions?.outputPath ? { outputPath: job.collectionOptions.outputPath } : {}),
+      ...(opts?.noticeScope ? { noticeScope: opts.noticeScope } : {}),
+      ...(opts?.waitBudgetMs !== undefined ? { waitBudgetMs: opts.waitBudgetMs } : {}),
+      waitSignal: signal,
+      start: ({ signal: jobSignal }) => runAudio(jobSignal),
+      makePending: makeAudioPending,
+      classifyOutcome: classifyMediaOutcome,
+    });
   }
 
-  async generateSfx(params: MainSfxGenRequest, signal: AbortSignal): Promise<MainAudioGenerationOutcome> {
+  async generateSfx(
+    params: MainSfxGenRequest,
+    signal: AbortSignal,
+    opts?: { waitBudgetMs?: number; noticeScope?: string },
+  ): Promise<MainAudioGenerationOutcome> {
     return this.withSafeMediaDiagnostics(async () =>
-      this.generateAudioWithSettings("sfx", await this.getSettings(), params, signal));
+      this.generateAudioWithSettings("sfx", await this.getSettings(), params, signal, opts));
   }
 
-  async generateMusic(params: MainMusicGenRequest, signal: AbortSignal): Promise<MainAudioGenerationOutcome> {
+  async generateMusic(
+    params: MainMusicGenRequest,
+    signal: AbortSignal,
+    opts?: { waitBudgetMs?: number; noticeScope?: string },
+  ): Promise<MainAudioGenerationOutcome> {
     return this.withSafeMediaDiagnostics(async () =>
-      this.generateAudioWithSettings("music", await this.getSettings(), params, signal));
+      this.generateAudioWithSettings("music", await this.getSettings(), params, signal, opts));
   }
 
   private async model3dProviderConfig(provider: ProviderCatalogEntry, model: string): Promise<Model3dProviderConfig | undefined> {
@@ -1931,7 +2742,18 @@ export class DesktopAiRuntime {
     try {
       return await operation(secrets);
     } catch (err) {
-      throw new Error(redactMediaProviderText(err instanceof Error ? err.message : String(err), secrets));
+      const safeMsg = redactMediaProviderText(err instanceof Error ? err.message : String(err), secrets);
+      if (err instanceof MediaJobFingerprintMismatchError) {
+        throw new MediaJobFingerprintMismatchError(redactMediaProviderText(err.idempotencyKey, secrets), safeMsg);
+      }
+      if (err instanceof MediaJobConflictError) {
+        throw new MediaJobConflictError(safeMsg);
+      }
+      const wrapped = new Error(safeMsg);
+      if (err instanceof Error && err.name && err.name !== "Error") {
+        wrapped.name = err.name;
+      }
+      throw wrapped;
     }
   }
 
@@ -1939,15 +2761,23 @@ export class DesktopAiRuntime {
     settings: AiSettings,
     params: MainModel3dGenRequest,
     signal: AbortSignal,
+    opts?: { waitBudgetMs?: number; noticeScope?: string },
   ): Promise<Model3dGenerationOutcome> {
+    assertMediaWaitBudget(opts?.waitBudgetMs);
+    if (signal.aborted) {
+      const err = new Error("3D generation cancelled");
+      err.name = "AbortError";
+      throw err;
+    }
     return this.withSafeMediaDiagnostics(async (secrets) => {
       const configuredProviders = await this.listAiCredentialIds();
       const caps = resolveMediaCapabilitiesStatus({ settings, configuredProviders });
       const { provider, modelId } = this.resolveTargetModel3dProvider(caps, params.providerId, params.modelId);
       const config = await this.model3dProviderConfig(provider, modelId);
       if (!config) throw new Error(`服务商「${provider.displayName}」尚未保存 API Key。`);
+      const idempotencyKey = MediaOperationIdSchema.parse(params.idempotencyKey);
       const request = Model3dGenerationRequestSchema.parse({
-        idempotencyKey: MediaOperationIdSchema.parse(params.idempotencyKey),
+        idempotencyKey,
         providerAccountId: provider.id,
         prompt: params.prompt,
         providerId: provider.id,
@@ -1965,43 +2795,228 @@ export class DesktopAiRuntime {
         pbr: params.pbr ?? true,
         rig: params.rig ?? false,
       });
-      const result = await generateModel3dWithJournal({
-        ...this.mediaArtifactOptions(),
-        config: { ...config, diagnosticSecrets: secrets },
-        request,
+
+      signal.throwIfAborted();
+      const artifactOpts = this.mediaArtifactOptions();
+      const diagnosticConfig = { ...config, diagnosticSecrets: secrets };
+      let claimed = claimModel3dSubmission({
         projectId: params.projectId,
-        signal,
+        config: diagnosticConfig,
+        request,
+        journal: artifactOpts.journal,
+        initialStatus: "queued",
+        ...(params.collectionOptions ? { collectionOptions: params.collectionOptions } : {}),
       });
-      return result.outcome;
+      if (claimed.claim.action === "in_progress") {
+        if (opts?.waitBudgetMs !== undefined) {
+          const attached = await this.backgroundMediaJobs.attachIfActive<Model3dGenerationOutcome>(claimed.claim.job.jobId, {
+            waitBudgetMs: opts.waitBudgetMs,
+            waitSignal: signal,
+            makePending: makeModel3dPending,
+          });
+          if (attached.found) return attached.result;
+          claimed = { ...claimed, claim: artifactOpts.journal.resumeJob(claimed.claim.job.jobId) };
+        }
+      }
+
+      const execute = (jobSignal: AbortSignal, onProgress?: Parameters<typeof executeClaimedModel3dSubmission>[0]["onProgress"]) =>
+        executeClaimedModel3dSubmission({
+          ...artifactOpts,
+          config: diagnosticConfig,
+          request,
+          projectId: params.projectId,
+          signal: jobSignal,
+          ...(onProgress ? { onProgress } : {}),
+        }, claimed);
+
+      const job = claimed.claim.job;
+      if (claimed.claim.action !== "submit" && claimed.claim.action !== "poll_remote") {
+        return (await execute(signal)).outcome;
+      }
+      return this.backgroundMediaJobs.runOrAttach<Model3dGenerationOutcome>({
+        key: job.jobId,
+        projectId: params.projectId,
+        kind: "model3d",
+        operationId: idempotencyKey,
+        provider: job.providerId,
+        model: job.model,
+        providerAccountId: job.providerAccountId,
+        ...(job.providerJobId ? { providerJobId: job.providerJobId } : {}),
+        ...(job.collectionOptions?.outputPath ? { outputPath: job.collectionOptions.outputPath } : {}),
+        ...(opts?.noticeScope ? { noticeScope: opts.noticeScope } : {}),
+        ...(opts?.waitBudgetMs !== undefined ? { waitBudgetMs: opts.waitBudgetMs } : {}),
+        waitSignal: signal,
+        start: async ({ signal: jobSignal, update }) => (await execute(jobSignal, ({ job: progressJob, poll }) => {
+          update({
+            ...(progressJob.providerJobId ? { providerJobId: progressJob.providerJobId } : {}),
+            ...(poll.progressPct !== undefined ? { progressPct: poll.progressPct } : {}),
+          });
+        })).outcome,
+        makePending: makeModel3dPending,
+        classifyOutcome: classifyMediaOutcome,
+      });
     });
   }
 
-  async generateModel3d(params: MainModel3dGenRequest, signal: AbortSignal): Promise<Model3dGenerationOutcome> {
-    return this.generateModel3dWithSettings(await this.getSettings(), params, signal);
+  async generateModel3d(
+    params: MainModel3dGenRequest,
+    signal: AbortSignal,
+    opts?: { waitBudgetMs?: number; noticeScope?: string },
+  ): Promise<Model3dGenerationOutcome> {
+    return this.generateModel3dWithSettings(await this.getSettings(), params, signal, opts);
   }
 
   async resumeMediaOperation(
-    projectId: string, kind: MediaOperationKind, operationId: string, signal: AbortSignal,
+    projectId: string,
+    kind: MediaOperationKind,
+    operationId: string,
+    signal: AbortSignal,
+    opts?: { waitBudgetMs?: number; noticeScope?: string },
   ): Promise<MediaAssetOperationResult> {
+    assertMediaWaitBudget(opts?.waitBudgetMs);
+    if (signal.aborted) {
+      const err = new Error("Media resume cancelled");
+      err.name = "AbortError";
+      throw err;
+    }
     return this.withSafeMediaDiagnostics(async (secrets) => {
+      const normalizedOperationId = MediaOperationIdSchema.parse(operationId);
+      // Look up durable journal receipt FIRST so provider/setting changes never strand a completed or active job.
       const options = this.mediaArtifactOptions();
-      const job = options.journal.getJobByOperationId(projectId, kind, MediaOperationIdSchema.parse(operationId));
+      const job = options.journal.getJobByOperationId(projectId, kind, normalizedOperationId);
       if (!job) throw new Error("No media operation with this ID was found in the current project");
-      if (kind !== "model3d") {
-        return { kind, operationId, result: await this.readAudioJob(options.journal.resumeJob(job.jobId).job) };
+      const collectionOptions = () => options.journal.getJob(job.jobId)?.collectionOptions ?? null;
+
+      if (kind === "image") {
+        const attached = await this.backgroundMediaJobs.attachIfActive<ImageAssetGenerationOutcome>(job.jobId, {
+          ...(opts?.waitBudgetMs !== undefined ? { waitBudgetMs: opts.waitBudgetMs } : {}),
+          waitSignal: signal,
+          makePending: ({ jobId, provider: p, model: m, providerJobId, progressPct, elapsedMs }) => ({
+            outcome: "pending",
+            provider: p,
+            model: m,
+            jobId,
+            ...(providerJobId ? { providerJobId } : {}),
+            ...(progressPct !== undefined ? { progressPct } : {}),
+            elapsedMs,
+          }),
+        });
+        if (attached.found) {
+          return { kind: "image", operationId: normalizedOperationId, result: attached.result, collectionOptions: collectionOptions() };
+        }
+        this.backgroundMediaJobs.acknowledgeNotice(projectId, job.jobId);
+        return {
+          kind: "image",
+          operationId: normalizedOperationId,
+          result: await this.readImageJob(options.journal.resumeJob(job.jobId).job),
+          collectionOptions: collectionOptions(),
+        };
       }
+
+      if (kind === "speech") {
+        const attached = await this.backgroundMediaJobs.attachIfActive<SpeechAssetGenerationOutcome>(job.jobId, {
+          ...(opts?.waitBudgetMs !== undefined ? { waitBudgetMs: opts.waitBudgetMs } : {}),
+          waitSignal: signal,
+          makePending: ({ jobId, provider: p, model: m, providerJobId, progressPct, elapsedMs }) => ({
+            outcome: "pending",
+            provider: p,
+            model: m,
+            jobId,
+            ...(providerJobId ? { providerJobId } : {}),
+            ...(progressPct !== undefined ? { progressPct } : {}),
+            elapsedMs,
+          }),
+        });
+        if (attached.found) {
+          return { kind: "speech", operationId: normalizedOperationId, result: attached.result, collectionOptions: collectionOptions() };
+        }
+        this.backgroundMediaJobs.acknowledgeNotice(projectId, job.jobId);
+        return {
+          kind: "speech",
+          operationId: normalizedOperationId,
+          result: await this.readSpeechJob(options.journal.resumeJob(job.jobId).job),
+          collectionOptions: collectionOptions(),
+        };
+      }
+
+      if (kind === "sfx" || kind === "music") {
+        const attached = await this.backgroundMediaJobs.attachIfActive<MainAudioGenerationOutcome>(job.jobId, {
+          ...(opts?.waitBudgetMs !== undefined ? { waitBudgetMs: opts.waitBudgetMs } : {}),
+          waitSignal: signal,
+          makePending: ({ jobId, provider: p, model: m, elapsedMs }) => ({
+            outcome: "pending",
+            provider: p,
+            model: m,
+            jobId,
+            elapsedMs,
+          }),
+        });
+        if (attached.found) {
+          return { kind, operationId: normalizedOperationId, result: attached.result, collectionOptions: collectionOptions() };
+        }
+        this.backgroundMediaJobs.acknowledgeNotice(projectId, job.jobId);
+        return {
+          kind,
+          operationId: normalizedOperationId,
+          result: await this.readAudioJob(options.journal.resumeJob(job.jobId).job),
+          collectionOptions: collectionOptions(),
+        };
+      }
+
+      const attached = await this.backgroundMediaJobs.attachIfActive<Model3dGenerationOutcome>(job.jobId, {
+        ...(opts?.waitBudgetMs !== undefined ? { waitBudgetMs: opts.waitBudgetMs } : {}),
+        waitSignal: signal,
+        makePending: makeModel3dPending,
+      });
+      if (attached.found) {
+        return { kind: "model3d", operationId: normalizedOperationId, result: attached.result, collectionOptions: collectionOptions() };
+      }
+
+      const observed = options.journal.resumeJob(job.jobId);
+      const latest = observed.job;
       let config: Model3dProviderConfig | undefined;
-      if (!job.localPath && job.providerJobId) {
+      const needsProvider = observed.action === "poll_remote" ||
+        (observed.action === "reuse_completed" && !latest.localPath && latest.providerJobId !== null);
+      if (needsProvider) {
         const settings = await this.getSettings();
         const configuredProviders = await this.listAiCredentialIds();
         const caps = resolveMediaCapabilitiesStatus({ settings, configuredProviders });
-        const provider = caps.providers.find((item) => item.id === job.providerAccountId && item.enabled);
-        if (provider) config = await this.model3dProviderConfig(provider, job.model);
+        const provider = caps.providers.find((item) => item.id === latest.providerAccountId && item.enabled);
+        if (provider) config = await this.model3dProviderConfig(provider, latest.model);
+        if (config && !matchesModel3dResumeEndpoint(config, latest)) config = undefined;
       }
-      const result = await resumeModel3dWithJournal(
-        { ...options, signal }, job.jobId, config ? { ...config, diagnosticSecrets: secrets } : undefined,
-      );
-      return { kind, operationId, result: result.outcome };
+      signal.throwIfAborted();
+      const diagnosticConfig = config ? { ...config, diagnosticSecrets: secrets } : undefined;
+      const execute = (jobSignal: AbortSignal, onProgress?: Parameters<typeof resumeModel3dWithJournal>[0]["onProgress"]) =>
+        resumeModel3dWithJournal({ ...options, signal: jobSignal, ...(onProgress ? { onProgress } : {}) }, latest.jobId, diagnosticConfig);
+      if (needsProvider && config) {
+        const result = await this.backgroundMediaJobs.runOrAttach<Model3dGenerationOutcome>({
+          key: latest.jobId,
+          projectId,
+          kind: "model3d",
+          operationId: normalizedOperationId,
+          provider: latest.providerId,
+          model: latest.model,
+          providerAccountId: latest.providerAccountId,
+          ...(latest.providerJobId ? { providerJobId: latest.providerJobId } : {}),
+          ...(latest.collectionOptions?.outputPath ? { outputPath: latest.collectionOptions.outputPath } : {}),
+          ...(opts?.noticeScope ? { noticeScope: opts.noticeScope } : {}),
+          ...(opts?.waitBudgetMs !== undefined ? { waitBudgetMs: opts.waitBudgetMs } : {}),
+          waitSignal: signal,
+          start: async ({ signal: jobSignal, update }) => (await execute(jobSignal, ({ job: progressJob, poll }) => {
+            update({
+              ...(progressJob.providerJobId ? { providerJobId: progressJob.providerJobId } : {}),
+              ...(poll.progressPct !== undefined ? { progressPct: poll.progressPct } : {}),
+            });
+          })).outcome,
+          makePending: makeModel3dPending,
+          classifyOutcome: classifyMediaOutcome,
+        });
+        return { kind: "model3d", operationId: normalizedOperationId, result, collectionOptions: collectionOptions() };
+      }
+      const result = await execute(signal);
+      if (result.outcome.outcome !== "pending") this.backgroundMediaJobs.acknowledgeNotice(projectId, job.jobId);
+      return { kind: "model3d", operationId: normalizedOperationId, result: result.outcome, collectionOptions: collectionOptions() };
     });
   }
 }

@@ -2,8 +2,8 @@ import { mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
-import { generateProceduralGlbBuffer, MediaJobJournal, synthesizeProceduralWavBuffer } from "@pressmake/core";
-import { MAX_MEDIA_FILE_BYTES, MAX_MODEL3D_FILE_BYTES } from "@pressmake/protocol";
+import { encodePngRgba, generateProceduralGlbBuffer, MediaJobFingerprintMismatchError, MediaJobJournal, synthesizeProceduralWavBuffer } from "@pressmake/core";
+import { MAX_MEDIA_FILE_BYTES, MAX_MODEL3D_FILE_BYTES, type MediaOperationKind } from "@pressmake/protocol";
 import { sha256Hex } from "@pressmake/protocol/node";
 import { InMemorySecretStore } from "@pressmake/studio-host/main";
 import { DesktopAiRuntime } from "./ai-runtime.js";
@@ -24,12 +24,13 @@ async function fixture() {
   await secretStore.setSecret("elevenlabs", "test-elevenlabs-api-key");
   await secretStore.setSecret("tripo", "test-tripo-api-key");
   await secretStore.setSecret("voxa3d", "vx_live_test_runtime_secret_9876");
+  await secretStore.setSecret("openai", "sk-test-openai-runtime-key");
   const openRuntime = (fetchImpl: typeof fetch, store = secretStore) => {
     const runtime = new DesktopAiRuntime(store, { settingsFilePath, fetchImpl });
     runtimes.push(runtime);
     return runtime;
   };
-  const job = (kind: "sfx" | "music" | "model3d", operationId: string) => {
+  const job = (kind: MediaOperationKind, operationId: string) => {
     const journal = new MediaJobJournal(journalPath);
     try { return journal.getJobByOperationId(projectId, kind, operationId); }
     finally { journal.close(); }
@@ -40,6 +41,51 @@ async function fixture() {
 afterEach(async () => {
   await Promise.all(runtimes.splice(0).map((runtime) => runtime.disposeAll()));
   await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
+});
+
+it.each([400, 503])("classifies image rejection using HTTP status %s instead of the provider error body", async (status) => {
+  const { openRuntime, job } = await fixture();
+  const fetchImpl = vi.fn<typeof fetch>(async () => Response.json({ error: { message: "Worker returned HTTP 400" } }, { status }));
+  const runtime = openRuntime(fetchImpl);
+  const operationId = "failed-image-receipt";
+  const request = { projectId, idempotencyKey: operationId, providerId: "openai", prompt: "A red sprite" };
+  const expected = status === 400 ? "failed" : "unknown_outcome";
+  await expect(runtime.generateImageOperation(request, signal)).resolves.toMatchObject({ outcome: expected });
+  await expect(runtime.generateImageOperation(request, signal)).resolves.toMatchObject({ outcome: expected });
+  expect(job("image", operationId)?.confirmedNotExecuted).toBe(status === 400);
+  expect(fetchImpl).toHaveBeenCalledTimes(status === 400 ? 2 : 1);
+});
+
+it("returns a terminal 3D receipt on a zero wait and recovers older completed GLBs without a local artifact", async () => {
+  const { root, openRuntime, job } = await fixture();
+  const bytes = generateProceduralGlbBuffer({ preset: "crate" }).glbBuffer;
+  const journal = new MediaJobJournal(path.join(root, "media-jobs.sqlite"));
+  const claim = (operationId: string) => journal.claimSubmission({
+    projectId, kind: "model3d", idempotencyKey: operationId, providerId: "tripo", providerAccountId: "tripo",
+    model: "v3.0-20250812", requestFingerprint: sha256Hex(Buffer.from(operationId)),
+  }).job;
+  const failed = claim("failed-3d");
+  const historical = claim("historical-3d");
+  try {
+    journal.recordFailed(failed.jobId, { errorMessage: "Bad prompt", confirmedNotExecuted: true });
+    journal.recordRemoteSubmitted(historical.jobId, { providerJobId: "historical-task" });
+    journal.recordCompleted(historical.jobId, { contentHash: sha256Hex(bytes), mediaType: "model/gltf-binary" });
+  } finally {
+    journal.close();
+  }
+  const fetchImpl = vi.fn<typeof fetch>(async (input, init) => {
+    expect(init?.method).not.toBe("POST");
+    if (String(input).startsWith("https://cdn.example.test/")) return new Response(new Uint8Array(bytes));
+    return Response.json({ code: 0, data: { status: "success", output: { model_url: "https://cdn.example.test/old.glb" } } });
+  });
+  const runtime = openRuntime(fetchImpl);
+  await expect(runtime.resumeMediaOperation(projectId, "model3d", "failed-3d", signal, { waitBudgetMs: 0 }))
+    .resolves.toMatchObject({ result: { outcome: "failed", retryable: true } });
+  expect(fetchImpl).not.toHaveBeenCalled();
+  await expect(runtime.resumeMediaOperation(projectId, "model3d", "historical-3d", signal))
+    .resolves.toMatchObject({ result: { outcome: "completed" } });
+  expect(job("model3d", "historical-3d")?.localPath).toBeTruthy();
+  expect(fetchImpl).toHaveBeenCalledTimes(2);
 });
 
 it.each(["sfx", "music"] as const)("journals paid %s before POST, deduplicates concurrent calls, and replays verified bytes after reopening", async (kind) => {
@@ -185,7 +231,7 @@ it("tests Voxa 3D MCP connection (tools/list + get_balance) and generates + cach
       if (name === "get_balance") return wrap({ balance_exact: "180" });
       if (name === "text_to_3d") {
         expect(job("model3d", operationId)).toMatchObject({ status: "claimed", idempotencyKey: operationId });
-        expect(rpc.params?.arguments?.idempotency_key).toBe(operationId);
+        expect(rpc.params?.arguments?.idempotency_key).toBe(job("model3d", operationId)?.jobId);
         return wrap({ id: "voxa_rt_task_01", status: "PENDING" });
       }
       if (name === "get_task") {
@@ -251,4 +297,384 @@ it("tests Voxa 3D MCP connection (tools/list + get_balance) and generates + cach
     expect.fail("Expected cached Voxa3D GLB after restart");
   }
   expect(noNetwork).not.toHaveBeenCalled();
+});
+
+it("keeps slow Voxa 3D generation running in host background across bounded waitBudgetMs and collects via resumeMediaOperation", async () => {
+  const { openRuntime } = await fixture();
+  const glb = generateProceduralGlbBuffer({ preset: "crate" }).glbBuffer;
+  const hash = sha256Hex(glb);
+  const operationId = "voxa-bounded-bg";
+  let textTo3dCalls = 0;
+  let releaseReady!: () => void;
+  let ready = false;
+  const gate = new Promise<void>((resolve) => {
+    releaseReady = () => {
+      ready = true;
+      resolve();
+    };
+  });
+
+  const fetchImpl = vi.fn<typeof fetch>(async (input, init) => {
+    const url = String(input);
+    if (url === "https://voxa3d.ai/mcp") {
+      const rpc = JSON.parse(String(init?.body)) as {
+        id: number;
+        method: string;
+        params?: { name?: string };
+      };
+      const wrap = (payload: unknown) =>
+        Response.json({
+          jsonrpc: "2.0",
+          id: rpc.id,
+          result: { content: [{ type: "text", text: JSON.stringify(payload) }], structuredContent: payload },
+        });
+      const name = rpc.params?.name ?? "";
+      if (name === "text_to_3d") {
+        textTo3dCalls += 1;
+        return wrap({ id: "voxa_slow_01", status: "PENDING" });
+      }
+      if (name === "get_task") {
+        if (!ready) {
+          await new Promise((r) => setTimeout(r, 15));
+          return wrap({ id: "voxa_slow_01", mode: "textured", status: "IN_PROGRESS", progress: 45, model_urls: {} });
+        }
+        return wrap({
+          id: "voxa_slow_01",
+          mode: "textured",
+          status: "SUCCEEDED",
+          progress: 100,
+          model_urls: { glb: "https://cdn.voxa3d.ai/slow.glb" },
+        });
+      }
+      if (name === "create_export") {
+        return wrap({ id: "exp_slow_01", status: "ready", model_url: "https://cdn.voxa3d.ai/slow.glb" });
+      }
+    }
+    if (url === "https://cdn.voxa3d.ai/slow.glb") {
+      return new Response(new Uint8Array(glb), { status: 200, headers: { "Content-Type": "model/gltf-binary" } });
+    }
+    throw new Error(`Unexpected URL: ${url}`);
+  });
+
+  const runtime = openRuntime(fetchImpl);
+  const first = await runtime.generateModel3d(
+    {
+      projectId,
+      idempotencyKey: operationId,
+      providerId: "voxa3d",
+      modelId: "textured",
+      prompt: "Slow soldier",
+      targetPolycount: 10000,
+    },
+    signal,
+    { waitBudgetMs: 60 },
+  );
+  expect(first).toMatchObject({
+    outcome: "pending",
+    provider: "voxa3d",
+    model: "textured",
+    providerJobId: "voxa_slow_01",
+    progressPct: 45,
+  });
+  expect(textTo3dCalls).toBe(1);
+
+  releaseReady();
+  await gate;
+  const collected = await runtime.resumeMediaOperation(projectId, "model3d", operationId, signal, {
+    waitBudgetMs: 10_000,
+  });
+  expect(collected.kind).toBe("model3d");
+  if (collected.kind === "model3d" && collected.result.outcome === "completed") {
+    expect(sha256Hex(collected.result.bytes)).toBe(hash);
+  } else {
+    expect.fail(`Expected completed background 3D model, got ${JSON.stringify(collected)}`);
+  }
+  expect(textTo3dCalls).toBe(1);
+});
+
+it("keeps pure synchronous blocking media requests running in background across bounded waitBudgetMs without progress APIs", async () => {
+  const { openRuntime } = await fixture();
+  const audio = synthesizeProceduralWavBuffer({ preset: "coin" }).wavBuffer;
+  const operationId = "blocking-music-bg";
+  let postCount = 0;
+  let releaseHttp!: () => void;
+  const httpGate = new Promise<void>((resolve) => {
+    releaseHttp = resolve;
+  });
+
+  const fetchImpl = vi.fn<typeof fetch>(async (_input, init) => {
+    postCount += 1;
+    expect(init?.method).toBe("POST");
+    await httpGate;
+    return new Response(new Uint8Array(audio), { status: 200, headers: { "Content-Type": "audio/wav" } });
+  });
+
+  const runtime = openRuntime(fetchImpl);
+  const first = await runtime.generateMusic(
+    { projectId, idempotencyKey: operationId, providerId: "elevenlabs", prompt: "tactical synth loop", durationSec: 12 },
+    signal,
+    { waitBudgetMs: 45 },
+  );
+  expect(first).toMatchObject({
+    outcome: "pending",
+    provider: "elevenlabs",
+  });
+  expect(postCount).toBe(1);
+
+  setTimeout(() => releaseHttp(), 20);
+  const collected = await runtime.resumeMediaOperation(projectId, "music", operationId, signal, {
+    waitBudgetMs: 5_000,
+  });
+  expect(collected).toMatchObject({
+    kind: "music",
+    operationId,
+    result: { outcome: "completed", bytesBase64: audio.toString("base64") },
+  });
+  expect(postCount).toBe(1);
+});
+
+it("commits 3D locally in queued state for instant 0-wait return, rejects fingerprint collision on active job, and recovers after provider/key removal", async () => {
+  const { openRuntime, job } = await fixture();
+  const glb = generateProceduralGlbBuffer({ preset: "crate" }).glbBuffer;
+  const hash = sha256Hex(glb);
+  const operationId = "voxa-zero-wait-collision";
+  let releaseSubmit!: () => void;
+  const submitGate = new Promise<void>((resolve) => {
+    releaseSubmit = resolve;
+  });
+
+  const fetchImpl = vi.fn<typeof fetch>(async (input, init) => {
+    const url = String(input);
+    if (url === "https://voxa3d.ai/mcp") {
+      const rpc = JSON.parse(String(init?.body)) as { id: number; params?: { name?: string } };
+      const wrap = (payload: unknown) =>
+        Response.json({
+          jsonrpc: "2.0",
+          id: rpc.id,
+          result: { content: [{ type: "text", text: JSON.stringify(payload) }], structuredContent: payload },
+        });
+      const name = rpc.params?.name ?? "";
+      if (name === "text_to_3d") {
+        await submitGate;
+        return wrap({ id: "voxa_zero_task_01", status: "PENDING" });
+      }
+      if (name === "get_task") {
+        return wrap({
+          id: "voxa_zero_task_01",
+          mode: "textured",
+          status: "SUCCEEDED",
+          progress: 100,
+          model_urls: { glb: "https://cdn.voxa3d.ai/zero.glb" },
+        });
+      }
+      if (name === "create_export") {
+        return wrap({ id: "exp_zero_01", status: "ready", model_url: "https://cdn.voxa3d.ai/zero.glb" });
+      }
+    }
+    if (url === "https://cdn.voxa3d.ai/zero.glb") {
+      return new Response(new Uint8Array(glb), { status: 200, headers: { "Content-Type": "model/gltf-binary" } });
+    }
+    throw new Error(`Unexpected URL: ${url}`);
+  });
+
+  const runtime = openRuntime(fetchImpl);
+  const readyNotices: Array<{ kind: string; operationId: string; outcome: string }> = [];
+  const unsub = runtime.subscribeMediaJobReady((notice) => {
+    readyNotices.push({ kind: notice.kind, operationId: notice.operationId, outcome: notice.outcome });
+  });
+  try {
+    const t0 = Date.now();
+    const accepted = await runtime.generateModel3d(
+      {
+        projectId,
+        idempotencyKey: operationId,
+        providerId: "voxa3d",
+        modelId: "textured",
+        prompt: "Armored turret",
+        collectionOptions: { outputPath: "assets/turret.glb", assetProfile: "static" },
+      },
+      signal,
+      { waitBudgetMs: 0 },
+    );
+    expect(Date.now() - t0).toBeLessThan(100);
+    expect(accepted).toMatchObject({
+      outcome: "pending",
+      provider: "voxa3d",
+      model: "textured",
+    });
+    if (accepted.outcome === "pending") {
+      // Never fabricate providerJobId before remote submit returns!
+      expect(accepted.providerJobId).toBeUndefined();
+      expect(accepted.jobId).toBeTruthy();
+    }
+    expect(job("model3d", operationId)?.status).toBe("queued");
+
+    // Different prompt reusing the same active operationId MUST fail fingerprint check before attaching!
+    await expect(
+      runtime.generateModel3d(
+        {
+          projectId,
+          idempotencyKey: operationId,
+          providerId: "voxa3d",
+          modelId: "textured",
+          prompt: "Completely different helicopter",
+        },
+        signal,
+        { waitBudgetMs: 0 },
+      ),
+    ).rejects.toBeInstanceOf(MediaJobFingerprintMismatchError);
+
+    releaseSubmit();
+    await vi.waitFor(() => expect(readyNotices).toContainEqual({ kind: "model3d", operationId, outcome: "completed" }));
+    const collected = await runtime.resumeMediaOperation(projectId, "model3d", operationId, signal, {
+      waitBudgetMs: 10_000,
+    });
+    expect(collected).toMatchObject({
+      kind: "model3d",
+      operationId,
+      collectionOptions: { outputPath: "assets/turret.glb", assetProfile: "static" },
+    });
+    if (collected.kind === "model3d" && collected.result.outcome === "completed") {
+      expect(sha256Hex(collected.result.bytes)).toBe(hash);
+    } else {
+      expect.fail(`Expected completed 3D outcome, got ${JSON.stringify(collected)}`);
+    }
+    expect(readyNotices).toHaveLength(1);
+  } finally {
+    unsub();
+    releaseSubmit();
+  }
+
+  // Reopen with ZERO credentials configured: cached receipt MUST still be recoverable!
+  await runtime.disposeAll();
+  const emptyRuntime = openRuntime(vi.fn<typeof fetch>(), new InMemorySecretStore());
+  const resumed = await emptyRuntime.resumeMediaOperation(projectId, "model3d", operationId, signal, {
+    waitBudgetMs: 0,
+  });
+  expect(resumed.kind).toBe("model3d");
+  if (resumed.kind === "model3d" && resumed.result.outcome === "completed") {
+    expect(sha256Hex(resumed.result.bytes)).toBe(hash);
+  } else {
+    expect.fail("Expected completed receipt recovery without credentials");
+  }
+});
+
+it("journals async image and speech operations with reference-byte fingerprinting, 0-wait queuing, and restart resume", async () => {
+  const { openRuntime, job } = await fixture();
+  const pngBytes = encodePngRgba({
+    width: 2,
+    height: 2,
+    rgba: new Uint8Array(2 * 2 * 4).fill(180),
+  });
+  const refA = Buffer.from([1, 2, 3, 4]).toString("base64");
+  const refB = Buffer.from([9, 8, 7, 6]).toString("base64");
+  const wavBytes = synthesizeProceduralWavBuffer({ preset: "coin" }).wavBuffer;
+
+  let releaseImage!: () => void;
+  const imgGate = new Promise<void>((resolve) => {
+    releaseImage = resolve;
+  });
+
+  const fetchImpl = vi.fn<typeof fetch>(async (input) => {
+    const url = String(input);
+    if (url.includes("/images/")) {
+      await imgGate;
+      return Response.json({
+        data: [{ b64_json: pngBytes.toString("base64") }],
+      });
+    }
+    if (url.includes("/audio/speech")) {
+      return new Response(new Uint8Array(wavBytes), {
+        status: 200,
+        headers: { "Content-Type": "audio/wav" },
+      });
+    }
+    throw new Error(`Unexpected URL: ${url}`);
+  });
+
+  const runtime = openRuntime(fetchImpl);
+  try {
+    const imgAccepted = await runtime.generateImageOperation(
+      {
+        projectId,
+        idempotencyKey: "op-img-async-1",
+        providerId: "openai",
+        modelId: "gpt-image-1",
+        prompt: "Isometric mech icon",
+        transparentBackground: true,
+        referenceImages: [{ dataBase64: refA, mediaType: "image/png", role: "style-reference" }],
+        collectionOptions: {
+          outputPath: "assets/mech.png",
+          transparentBackground: true,
+          appliedArtDirection: true,
+        },
+      },
+      signal,
+      { waitBudgetMs: 0 },
+    );
+    expect(imgAccepted).toMatchObject({ outcome: "pending", provider: "openai", model: "gpt-image-1" });
+
+    // Different reference bytes with same operationId MUST be rejected by fingerprint!
+    await expect(
+      runtime.generateImageOperation(
+        {
+          projectId,
+          idempotencyKey: "op-img-async-1",
+          providerId: "openai",
+          modelId: "gpt-image-1",
+          prompt: "Isometric mech icon",
+          transparentBackground: true,
+          referenceImages: [{ dataBase64: refB, mediaType: "image/png", role: "style-reference" }],
+        },
+        signal,
+        { waitBudgetMs: 0 },
+      ),
+    ).rejects.toBeInstanceOf(MediaJobFingerprintMismatchError);
+
+    releaseImage();
+    const imgDone = await runtime.resumeMediaOperation(projectId, "image", "op-img-async-1", signal, {
+      waitBudgetMs: 5_000,
+    });
+    expect(imgDone).toMatchObject({
+      kind: "image",
+      operationId: "op-img-async-1",
+      collectionOptions: { outputPath: "assets/mech.png", transparentBackground: true, appliedArtDirection: true },
+      result: { outcome: "completed", bytesBase64: pngBytes.toString("base64") },
+    });
+    expect(job("image", "op-img-async-1")?.status).toBe("completed");
+
+    // Journaled speech operation
+    const ttsDone = await runtime.generateTtsOperation(
+      {
+        projectId,
+        idempotencyKey: "op-speech-async-1",
+        providerId: "openai",
+        text: "Objective secured!",
+        voice: "alloy",
+        collectionOptions: { outputPath: "assets/vo/win.wav" },
+      },
+      signal,
+      { waitBudgetMs: 5_000 },
+    );
+    expect(ttsDone).toMatchObject({
+      outcome: "completed",
+      provider: "openai",
+      bytesBase64: wavBytes.toString("base64"),
+    });
+    expect(job("speech", "op-speech-async-1")?.status).toBe("completed");
+  } finally {
+    releaseImage();
+  }
+
+  // Reopen with zero credentials -> both image and speech recover from disk cache
+  await runtime.disposeAll();
+  const offline = openRuntime(vi.fn<typeof fetch>(), new InMemorySecretStore());
+  await expect(offline.resumeMediaOperation(projectId, "image", "op-img-async-1", signal, { waitBudgetMs: 0 })).resolves.toMatchObject({
+    kind: "image",
+    result: { outcome: "completed", bytesBase64: pngBytes.toString("base64") },
+  });
+  await expect(offline.resumeMediaOperation(projectId, "speech", "op-speech-async-1", signal, { waitBudgetMs: 0 })).resolves.toMatchObject({
+    kind: "speech",
+    result: { outcome: "completed", bytesBase64: wavBytes.toString("base64") },
+  });
 });

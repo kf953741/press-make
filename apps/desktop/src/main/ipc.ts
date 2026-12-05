@@ -215,6 +215,14 @@ const ProbeClaudeCodeRequestSchema = z
   })
   .strict()
   .optional();
+const ProbeAcpAgentRequestSchema = z
+  .object({
+    agentId: z.string().trim().min(1).max(64).optional(),
+    binaryPath: z.string().trim().max(1024).optional(),
+    forceRefresh: z.boolean().optional(),
+  })
+  .strict()
+  .optional();
 
 export interface DesktopIpcController {
   getActivePreviewOrigin(): string | null;
@@ -675,12 +683,13 @@ export function registerDesktopIpc(params: {
         ? defaultSkeletonForEngine(req.engineId)
         : req.skeletonId
       : defaultSkeletonForEngine(resolvedEngine);
-    const stamp = Date.now().toString(36);
+    const stamp = req.preparationId ?? Date.now().toString(36);
     const targetDir = path.join(managedRootFs, `${sanitizeSlug(req.name)}-${stamp}`);
     authorizedProjectDirs.add(await canonicalize(targetDir));
     return switchProject(() => params.worker.call<StudioProjectSnapshot>("createProject", {
       targetDir,
       name: req.name,
+      ...(req.preparationId ? { preparationId: req.preparationId } : {}),
       ...(req.initialPrompt && !req.skeletonId
         ? { initialPrompt: req.initialPrompt, ...(req.engineId ? { engineId: req.engineId } : {}) }
         : { engineId: resolvedEngine, skeletonId: resolvedSkeleton, ...(req.initialPrompt ? { initialPrompt: req.initialPrompt } : {}) }),
@@ -851,7 +860,7 @@ export function registerDesktopIpc(params: {
       throw err;
     }
     return trackMutatingTurn(() =>
-      params.worker.call("submitAgentTurn", { ...req, projectSessionId, toolSurface: resolveDesktopToolSurface() }, 7_200_000),
+      params.worker.call("submitAgentTurn", { ...req, projectSessionId, toolSurface: resolveDesktopToolSurface() }, Infinity),
     );
   });
 
@@ -859,7 +868,7 @@ export function registerDesktopIpc(params: {
     const req = SubmitPlanTurnRequestSchema.parse(rawReq);
     const projectSessionId = currentSessionFor(req);
     return trackMutatingTurn(() =>
-      params.worker.call("submitPlanTurn", { ...req, projectSessionId, toolSurface: resolveDesktopToolSurface() }, 900_000),
+      params.worker.call("submitPlanTurn", { ...req, projectSessionId, toolSurface: resolveDesktopToolSurface() }, Infinity),
     );
   });
 
@@ -1096,8 +1105,11 @@ export function registerDesktopIpc(params: {
     projectSessionId: z.string().uuid(),
   };
   const assetOperationFields = { ...assetSessionFields, idempotencyKey: MediaOperationIdSchema };
-  const sfxRequestSchema = SfxGenerationRequestSchema.extend(assetOperationFields).strict();
-  const musicRequestSchema = MusicGenerationRequestSchema.extend(assetOperationFields).strict();
+  const mediaWaitSeconds = z.number().finite().min(0).max(90).optional();
+  const mediaWait = (seconds: number | undefined): [] | [{ waitBudgetMs: number }] =>
+    seconds === undefined ? [] : [{ waitBudgetMs: Math.round(seconds * 1000) }];
+  const sfxRequestSchema = SfxGenerationRequestSchema.extend({ ...assetOperationFields, waitSeconds: mediaWaitSeconds }).strict();
+  const musicRequestSchema = MusicGenerationRequestSchema.extend({ ...assetOperationFields, waitSeconds: mediaWaitSeconds }).strict();
   const model3dRequestSchema = z.object({
     ...assetOperationFields,
     prompt: z.string().trim().min(1).max(1024),
@@ -1108,6 +1120,7 @@ export function registerDesktopIpc(params: {
     targetPolycount: z.number().int().min(100).max(300_000).optional(),
     texture: z.boolean().optional(),
     pbr: z.boolean().optional(),
+    waitSeconds: mediaWaitSeconds,
   }).strict();
 
   const requireAiRuntime = () => {
@@ -1128,21 +1141,22 @@ export function registerDesktopIpc(params: {
   };
 
   handle(IPC_CHANNELS.generateSfxAsset, (_ev, rawReq) => {
-    const { projectSessionId, ...req } = sfxRequestSchema.parse(rawReq);
+    const { projectSessionId, waitSeconds, ...req } = sfxRequestSchema.parse(rawReq);
     return withActiveSession({ projectId: req.projectId, projectSessionId }, () =>
-      requireAiRuntime().generateSfx(req, new AbortController().signal));
+      requireAiRuntime().generateSfx(req, new AbortController().signal, ...mediaWait(waitSeconds)));
   });
 
   handle(IPC_CHANNELS.generateMusicAsset, (_ev, rawReq) => {
-    const { projectSessionId, ...req } = musicRequestSchema.parse(rawReq);
+    const { projectSessionId, waitSeconds, ...req } = musicRequestSchema.parse(rawReq);
     return withActiveSession({ projectId: req.projectId, projectSessionId }, () =>
-      requireAiRuntime().generateMusic(req, new AbortController().signal));
+      requireAiRuntime().generateMusic(req, new AbortController().signal, ...mediaWait(waitSeconds)));
   });
 
   handle(IPC_CHANNELS.generateModel3dAsset, async (_ev, rawReq) => {
-    const { projectSessionId, assetProfile, ...req } = model3dRequestSchema.parse(rawReq);
+    const { projectSessionId, assetProfile, waitSeconds, ...req } = model3dRequestSchema.parse(rawReq);
     const result = await withActiveSession({ projectId: req.projectId, projectSessionId }, () =>
-      requireAiRuntime().generateModel3d(req, new AbortController().signal));
+      requireAiRuntime().generateModel3d({ ...req, ...(assetProfile ? { collectionOptions: { assetProfile } } : {}) },
+        new AbortController().signal, ...mediaWait(waitSeconds)));
     return serializeModel3d(result, assetProfile);
   });
 
@@ -1150,10 +1164,19 @@ export function registerDesktopIpc(params: {
     const req = z.object({
       ...assetSessionFields, kind: MediaOperationKindSchema, operationId: MediaOperationIdSchema,
       assetProfile: z.enum(GLB_RUNTIME_PROFILES).optional(),
+      waitSeconds: mediaWaitSeconds,
     }).strict().parse(rawReq);
     const result = await withActiveSession(req, () =>
-      requireAiRuntime().resumeMediaOperation(req.projectId, req.kind, req.operationId, new AbortController().signal));
-    return result.kind === "model3d" ? { ...result, result: serializeModel3d(result.result, req.assetProfile) } : result;
+      requireAiRuntime().resumeMediaOperation(
+        req.projectId,
+        req.kind,
+        req.operationId,
+        new AbortController().signal,
+        ...mediaWait(req.waitSeconds),
+      ));
+    return result.kind === "model3d"
+      ? { ...result, result: serializeModel3d(result.result, req.assetProfile ?? result.collectionOptions?.assetProfile) }
+      : result;
   });
 
   handle(IPC_CHANNELS.probeBlenderStatus, () => discoverBlenderCli());
@@ -1783,6 +1806,10 @@ export function registerDesktopIpc(params: {
       params.aiRuntime && typeof params.aiRuntime.probeClaudeCode === "function"
         ? await params.aiRuntime.probeClaudeCode().catch(() => null)
         : null;
+    const antigravityRaw =
+      params.aiRuntime && typeof params.aiRuntime.probeAcpAgent === "function"
+        ? await params.aiRuntime.probeAcpAgent({ agentId: "antigravity" }).catch(() => null)
+        : null;
     const godotRaw =
       params.godotService && typeof params.godotService.probeStatus === "function"
         ? await params.godotService.probeStatus().catch(() => null)
@@ -1813,6 +1840,14 @@ export function registerDesktopIpc(params: {
             compatible: claudeRaw.compatible,
             signedIn: claudeRaw.signedIn,
             version: claudeRaw.version,
+          }
+        : null,
+      antigravityStatus: antigravityRaw
+        ? {
+            found: antigravityRaw.found,
+            compatible: antigravityRaw.compatible,
+            signedIn: antigravityRaw.signedIn,
+            version: antigravityRaw.version,
           }
         : null,
       godotStatus: godotRaw
@@ -2245,6 +2280,7 @@ export function registerDesktopIpc(params: {
       configuredDeployProviders,
       codexStatus,
       claudeStatus,
+      antigravityStatus,
       blenderInstalled,
       godotStatus,
       enginePlugins,
@@ -2256,6 +2292,9 @@ export function registerDesktopIpc(params: {
       listDeployCredentialIds().catch(() => [] as string[]),
       params.aiRuntime ? params.aiRuntime.probeCodex().catch(() => null) : Promise.resolve(null),
       params.aiRuntime ? params.aiRuntime.probeClaudeCode().catch(() => null) : Promise.resolve(null),
+      params.aiRuntime && typeof params.aiRuntime.probeAcpAgent === "function"
+        ? params.aiRuntime.probeAcpAgent({ agentId: "antigravity" }).catch(() => null)
+        : Promise.resolve(null),
       probeBlenderInstalledCached(),
       params.godotService ? params.godotService.probeStatus().catch(() => null) : Promise.resolve(null),
       loadEnginePlugins().catch(async () => ({
@@ -2278,6 +2317,9 @@ export function registerDesktopIpc(params: {
       codexCliDetected: Boolean(codexStatus?.found && codexStatus.compatible && codexStatus.signedIn),
       claudeCodeDetected: Boolean(
         claudeStatus?.found && claudeStatus.compatible && claudeStatus.signedIn,
+      ),
+      antigravityDetected: Boolean(
+        antigravityStatus?.found && antigravityStatus.compatible && antigravityStatus.signedIn,
       ),
       blenderInstalled,
       godotInstalled: Boolean(godotStatus?.found),
@@ -2644,6 +2686,19 @@ export function registerDesktopIpc(params: {
     return params.aiRuntime.probeClaudeCode(opts);
   });
 
+  handle(IPC_CHANNELS.probeAcpAgentStatus, (_ev, rawReq) => {
+    if (!params.aiRuntime) throw new Error("AI runtime is unavailable");
+    const parsed = ProbeAcpAgentRequestSchema.parse(rawReq);
+    const opts = parsed
+      ? {
+          ...(parsed.agentId !== undefined ? { agentId: parsed.agentId } : {}),
+          ...(parsed.binaryPath !== undefined ? { binaryPath: parsed.binaryPath } : {}),
+          ...(parsed.forceRefresh !== undefined ? { forceRefresh: parsed.forceRefresh } : {}),
+        }
+      : undefined;
+    return params.aiRuntime.probeAcpAgent(opts);
+  });
+
   handle(IPC_CHANNELS.getMediaCapabilities, () => {
     if (!params.aiRuntime) {
       return resolveMediaCapabilitiesStatus({
@@ -2824,6 +2879,15 @@ export function registerDesktopIpc(params: {
     }
   });
 
+  const unsubscribeMediaReady = params.aiRuntime?.subscribeMediaJobReady?.((notice) => {
+    if (!params.mainWindow.isDestroyed() && activeProject?.project.projectId === notice.projectId &&
+        activeProject.projectSessionId !== closingProjectSessionId) {
+      params.mainWindow.webContents.send(IPC_CHANNELS.mediaJobReadyPush, {
+        ...notice, projectSessionId: activeProject.projectSessionId,
+      });
+    }
+  });
+
   const onMainWindowClosed = () => {
     stopActiveStageCapture();
   };
@@ -2855,6 +2919,7 @@ export function registerDesktopIpc(params: {
         params.mainWindow.removeListener("closed", onMainWindowClosed);
       }
       unsubscribeEvents();
+      unsubscribeMediaReady?.();
       authorizedExportPaths.clear();
       authorizedDiagnosticsExportPaths.clear();
       for (const ch of registeredChannels) {

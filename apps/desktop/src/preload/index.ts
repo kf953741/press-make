@@ -154,6 +154,8 @@ const api = {
   probeCodexStatus: (req?: unknown) => ipcRenderer.invoke(IPC_CHANNELS.probeCodexStatus, req),
   probeClaudeCodeStatus: (req?: unknown) =>
     ipcRenderer.invoke(IPC_CHANNELS.probeClaudeCodeStatus, req),
+  probeAcpAgentStatus: (req?: unknown) =>
+    ipcRenderer.invoke(IPC_CHANNELS.probeAcpAgentStatus, req),
   getMediaCapabilities: () => ipcRenderer.invoke(IPC_CHANNELS.getMediaCapabilities),
   pickProjectDirectory: () => ipcRenderer.invoke(IPC_CHANNELS.pickProjectDirectory),
   pickLocalImage: () => ipcRenderer.invoke(IPC_CHANNELS.pickLocalImage),
@@ -178,6 +180,13 @@ const api = {
     ipcRenderer.on(IPC_CHANNELS.stageFramePush, handler);
     return () => {
       ipcRenderer.removeListener(IPC_CHANNELS.stageFramePush, handler);
+    };
+  },
+  onMediaJobReady: (callback: (notice: unknown) => void) => {
+    const handler = (_event: Electron.IpcRendererEvent, payload: unknown) => callback(payload);
+    ipcRenderer.on(IPC_CHANNELS.mediaJobReadyPush, handler);
+    return () => {
+      ipcRenderer.removeListener(IPC_CHANNELS.mediaJobReadyPush, handler);
     };
   },
 };

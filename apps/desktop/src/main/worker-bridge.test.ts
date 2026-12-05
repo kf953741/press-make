@@ -1,15 +1,16 @@
-import { mkdir, mkdtemp, lstat, rm, utimes } from "node:fs/promises";
+import { mkdir, mkdtemp, lstat, rm, utimes, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import type { UnifiedHostToolCallbacks } from "@pressmake/agent";
-import type { PlaytestExecutor } from "@pressmake/core";
+import { encodePngRgba, type PlaytestExecutor } from "@pressmake/core";
 import { Phaser2DEngineAdapter } from "@pressmake/engine-phaser-2d";
+import { PlaytestEvidenceSchema } from "@pressmake/protocol";
 import { makeInitialEmptySessionSnapshot, StudioHost, type StudioProjectSnapshot } from "@pressmake/studio-host";
 import { expect, it, vi } from "vitest";
 import { attachStudioHost } from "../worker/studio-worker.js";
 import type { MainToWorkerRpcRequest } from "../shared/ipc-contract.js";
 import type { DesktopAiRuntime, MainAgentTurnRequest } from "./ai-runtime.js";
-import { StudioWorkerBridge } from "./worker-bridge.js";
+import { StudioWorkerBridge, resolveExternalStagingBaseDir } from "./worker-bridge.js";
 
 const fixture = vi.hoisted(() => ({
   root: "",
@@ -70,7 +71,10 @@ it("cancels the Worker build by candidate run ID and binds concurrent planning R
     disposeAll: vi.fn(async () => {}),
     runAgentTurn: async (
       params: MainAgentTurnRequest, _emit: unknown, signal: AbortSignal,
+      _playSession?: UnifiedHostToolCallbacks["playSession"],
+      playtestCandidate?: UnifiedHostToolCallbacks["playtestCandidate"],
     ) => {
+      expect(playtestCandidate).toBeUndefined();
       runs.set(params.turnToken!, signal);
       if (params.request.userPrompt === "first plan") await untilAborted(signal);
       else await holdSecondPlan;
@@ -188,6 +192,92 @@ it("routes an editing agent's play session through the worker using its staging 
     expect(handle).toHaveBeenCalledOnce();
   } finally {
     handle.mockRestore();
+    await bridge.stop();
+    await rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
+it("reuses the desktop agent's full candidate playtest when committing the same artifact", async () => {
+  fixture.root = await mkdtemp(path.join(os.tmpdir(), "pressmake-worker-verify-reuse-"));
+  fixture.attach = attachStudioHost;
+  const playtest = vi.fn<PlaytestExecutor["run"]>(async (params) => {
+    await mkdir(params.evidenceOutputDir, { recursive: true });
+    const tracePath = path.join(params.evidenceOutputDir, "trace.json");
+    await writeFile(tracePath, "{}");
+    const relative = (file: string) => path.relative(params.evidenceBaseDir!, file).split(path.sep).join("/");
+    const frame = encodePngRgba({ width: 1, height: 1, rgba: new Uint8Array([30, 170, 240, 255]) });
+    const frames = await Promise.all(params.profile.viewports.map(async ({ id }) => {
+      const file = path.join(params.evidenceOutputDir, `${id}-frame.png`);
+      await writeFile(file, frame);
+      return relative(file);
+    }));
+    return PlaytestEvidenceSchema.parse({
+      evidenceId: "ev-desktop-fixture",
+      artifactDigestHex: params.artifact.artifactDigestHex,
+      testSuiteVersion: "1.0.0",
+      seed: params.seed,
+      startSceneId: params.startSceneId,
+      gameplayMode: params.profile.gameplayMode ?? "action",
+      hookDetected: true,
+      verificationLevel: "gameplay_verified",
+      promotable: true,
+      environments: params.profile.viewports.map((vp) => ({
+        browserName: "chromium",
+        browserVersion: "136.0.0.0",
+        gpuBackend: "angle-metal",
+        renderMode: "hardware",
+        webgl2Available: true,
+        viewportId: vp.id,
+        viewportWidth: vp.width,
+        viewportHeight: vp.height,
+      })),
+      assertions: params.profile.viewports.flatMap((vp, index) => params.profile.mandatoryAssertions.map((id) => ({
+        id, viewportId: vp.id, name: id, mandatory: true, passed: true, screenshotPath: frames[index]!,
+      }))),
+      contactSheetPaths: frames,
+      tracePath: relative(tracePath),
+      consoleErrors: [],
+      pageErrors: [],
+      durationMs: 25,
+      createdAt: new Date().toISOString(),
+    });
+  });
+  const run = vi.fn(async (
+    params: MainAgentTurnRequest, _emit: unknown, _signal: AbortSignal,
+    _playSession?: UnifiedHostToolCallbacks["playSession"],
+    playtestCandidate?: UnifiedHostToolCallbacks["playtestCandidate"],
+  ) => {
+    const evidence = await playtestCandidate?.({
+      candidateWorkspaceDir: path.join(fixture.root, "nonexistent"),
+      viewports: ["desktop", "mobile"],
+    });
+    expect(evidence?.promotable, evidence?.gateReasons?.join("\n") || evidence?.summary).toBe(true);
+    return {
+      attemptId: params.request.attemptId, disposition: "settled", settled: true, cancelled: false,
+      finalText: "Verified", provider: "mock", modelId: "mock", inputTokens: 0, outputTokens: 0,
+      costUsd: 0, snapshot: makeInitialEmptySessionSnapshot(),
+    };
+  });
+  const bridge = new StudioWorkerBridge({
+    workerEntryPath: "fixture", engineOptions: {},
+    aiRuntime: { releaseTurnPin: vi.fn(), disposeAll: vi.fn(async () => {}), runAgentTurn: run } as unknown as DesktopAiRuntime,
+    playtest: { suiteVersion: "1.0.0", run: playtest },
+  });
+  try {
+    await bridge.start();
+    const project = await bridge.call<StudioProjectSnapshot>("createProject", {
+      targetDir: path.join(fixture.root, "project"), name: "Desktop evidence", engineId: "phaser-2d",
+      skeletonId: "sunlit-cove", autoBootstrapV1: false,
+    });
+    const result = await bridge.call<{ committed: boolean; errorMessage?: string; reusedCandidatePlaytest?: boolean }>("submitAgentTurn", {
+      projectId: project.project.projectId, projectSessionId: project.projectSessionId,
+      expectedRevision: 0, expectedCasVersion: 0, prompt: "Verify the game and save the first version",
+    });
+    expect(result.committed, result.errorMessage).toBe(true);
+    expect(result.reusedCandidatePlaytest).toBe(true);
+    expect(run).toHaveBeenCalledOnce();
+    expect(playtest).toHaveBeenCalledOnce();
+  } finally {
     await bridge.stop();
     await rm(fixture.root, { recursive: true, force: true });
   }
@@ -398,6 +488,12 @@ it("Wave B: forwards fastSmoke across Worker<->Main playtest bridge and handles 
   fixture.root = await mkdtemp(path.join(os.tmpdir(), "pressmake-worker-waveb-"));
   fixture.attach = attachStudioHost;
   const recordedFastSmoke: Array<boolean | undefined> = [];
+  const generateImage = vi.fn(async () => { throw new Error("Image response timed out"); });
+  const png = encodePngRgba({ width: 1, height: 1, rgba: Uint8Array.of(255, 120, 22, 255) });
+  const recoverWorkerImage = vi.fn(async () => ({
+    outcome: "completed", mediaType: "image/png", bytesBase64: png.toString("base64"),
+    provider: "original-provider", model: "original-model", costUsd: 0.01,
+  }));
   const playtest = vi.fn<PlaytestExecutor["run"]>(async (params) => {
     recordedFastSmoke.push(params.fastSmoke);
     const framesDir = path.join(params.evidenceOutputDir, "frames");
@@ -451,6 +547,7 @@ it("Wave B: forwards fastSmoke across Worker<->Main playtest bridge and handles 
     workerEntryPath: "fixture",
     engineOptions: {},
     playtest: { suiteVersion: "1.0.0", run: playtest },
+    aiRuntime: { generateImage, recoverWorkerImage, releaseTurnPin: vi.fn(), disposeAll: vi.fn(async () => {}) } as unknown as DesktopAiRuntime,
   });
   try {
     await bridge.start();
@@ -466,6 +563,7 @@ it("Wave B: forwards fastSmoke across Worker<->Main playtest bridge and handles 
       targetDir: path.join(fixture.root, "project"),
       name: "Wave B Bridge",
       engineId: "phaser-2d",
+      skeletonId: "sunlit-cove",
       autoBootstrapV1: false,
     });
     const ids = { projectId: project.project.projectId, projectSessionId: project.projectSessionId };
@@ -484,8 +582,65 @@ it("Wave B: forwards fastSmoke across Worker<->Main playtest bridge and handles 
 
     const ship = await bridge.call("runFullShipVerification", { ...ids, skipIfAlreadyVerified: true });
     expect(ship).toMatchObject({ ok: true, revision: 1, alreadyFullVerified: true, needsFullShipCheck: false });
+
+    const afterBootstrap = await bridge.call<StudioProjectSnapshot>("getProjectState");
+    const request = {
+      ...ids, slotId: "hero-boat", expectedRevision: 1, expectedCasVersion: afterBootstrap.syncState!.casVersion,
+      prompt: "an orange sailboat", previewOnly: true, idempotencyKey: "recover-workshop-image",
+    };
+    await expect(bridge.call("generateAndAdoptAsset", request)).rejects.toThrow(/timed out/);
+    await expect(bridge.call("generateAndAdoptAsset", request)).resolves.toMatchObject({
+      previewDataUrl: `data:image/png;base64,${png.toString("base64")}`,
+    });
+    expect(generateImage).toHaveBeenCalledOnce();
+    expect(recoverWorkerImage).toHaveBeenCalledWith(ids.projectId, request.idempotencyKey, expect.any(AbortSignal));
   } finally {
     await bridge.stop();
     await rm(fixture.root, { recursive: true, force: true });
   }
+});
+
+it("redirects desktop candidate-staging outside OS user-config folders blocked by CLI sandboxes", async () => {
+  await expect(
+    resolveExternalStagingBaseDir("/Users/alice/Library/Application Support/Press Make", {
+      platform: "darwin",
+      homeDir: "/Users/alice",
+      tmpDir: "/private/var/folders/ab/cd/T",
+    }),
+  ).resolves.toBe("/private/var/folders/ab/cd/T/pressmake-staging");
+
+  await expect(
+    resolveExternalStagingBaseDir("/Users/alice/Library/Application Support/Press Make", {
+      platform: "darwin",
+      homeDir: "/Users/alice",
+      tmpDir: "/tmp",
+    }),
+  ).resolves.toBe("/Users/alice/.pressmake-runtime/candidate-staging");
+
+  await expect(
+    resolveExternalStagingBaseDir("/var/folders/ab/cd/T/pressmake-test-123", {
+      platform: "darwin",
+      homeDir: "/Users/alice",
+      tmpDir: "/private/var/folders/ab/cd/T",
+    }),
+  ).resolves.toBe("/var/folders/ab/cd/T/pressmake-test-123/candidate-staging");
+
+  await expect(
+    resolveExternalStagingBaseDir("C:\\Users\\alice\\AppData\\Roaming\\Press Make", {
+      platform: "win32",
+      homeDir: "C:\\Users\\alice",
+      env: {
+        APPDATA: "C:\\Users\\alice\\AppData\\Roaming",
+        LOCALAPPDATA: "C:\\Users\\alice\\AppData\\Local",
+      },
+    }),
+  ).resolves.toBe("C:\\Users\\alice\\AppData\\Local\\PressMake\\candidate-staging");
+
+  await expect(
+    resolveExternalStagingBaseDir("/home/alice/.config/Press Make", {
+      platform: "linux",
+      homeDir: "/home/alice",
+      env: {},
+    }),
+  ).resolves.toBe("/home/alice/.cache/pressmake/candidate-staging");
 });

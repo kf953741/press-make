@@ -178,6 +178,38 @@ describe("checkForAppUpdates", () => {
     }
     expect(fetchSpy).not.toHaveBeenCalled();
   });
+
+  it("handles timeout aborts without leaking unhandled promise rejections", async () => {
+    const dir = await makeTempDir();
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      const res = await checkForAppUpdates({
+        currentVersion: "0.1.0",
+        cacheFilePath: path.join(dir, "c-timeout.json"),
+        timeoutMs: 25,
+        fetchImpl: (_url, init) =>
+          new Promise((_resolve, reject) => {
+            init?.signal?.addEventListener(
+              "abort",
+              () => {
+                setTimeout(() => reject(new Error("late abort failure")), 10);
+              },
+              { once: true },
+            );
+          }),
+      });
+      expect(res.status).toBe("error");
+      expect(res.error).toMatch(/Timed out/i);
+      await new Promise((r) => setTimeout(r, 40));
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+  });
 });
 
 describe("runDesktopReleaseCheck", () => {
@@ -231,6 +263,7 @@ describe("runDesktopReleaseCheck", () => {
     await writeFile(path.join(stageDir, "renderer", "glb-webgl.js"), "// webgl");
     await writeFile(path.join(stageDir, "extra-runtime", "worker", "pressmake-mcp.mjs"), "// mcp");
     await writeFile(path.join(stageDir, "extra-runtime", "worker", "studio-worker.mjs"), "// studio worker");
+    await writeFile(path.join(stageDir, "extra-runtime", "worker", "acp-stdio-relay.mjs"), "// acp relay");
 
     const okReport = await runDesktopReleaseCheck({
       appVersion: "1.0.0",

@@ -1,4 +1,5 @@
-import { mkdir } from "node:fs/promises";
+import { mkdir, realpath } from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import {
@@ -24,6 +25,69 @@ import type {
 } from "../shared/ipc-contract.js";
 import type { DesktopAiRuntime } from "./ai-runtime.js";
 
+function isSubpath(parent: string, child: string, caseInsensitive: boolean): boolean {
+  const norm = (p: string) => {
+    const cleaned = p.replace(/[\\/]+$/, "");
+    return caseInsensitive ? cleaned.toLowerCase() : cleaned;
+  };
+  const p = norm(parent);
+  const c = norm(child);
+  if (!p || !c) return false;
+  return c === p || c.startsWith(`${p}/`) || c.startsWith(`${p}\\`);
+}
+
+/**
+ * Resolves the external candidate-staging root outside OS user-config directories
+ * (`~/Library/Application Support`, `AppData\Roaming`, `~/.config`) which agent terminal
+ * sandboxes (such as Antigravity CLI `--sandbox`) block shell writes to by default.
+ * Preserves `path.join(userDataDir, "candidate-staging")` for custom/isolated test dirs.
+ */
+export async function resolveExternalStagingBaseDir(
+  userDataDir: string,
+  opts?: {
+    platform?: NodeJS.Platform;
+    homeDir?: string;
+    tmpDir?: string;
+    env?: NodeJS.ProcessEnv;
+  },
+): Promise<string> {
+  const platform = opts?.platform ?? process.platform;
+  const homeDir = opts?.homeDir ?? os.homedir();
+  const env = opts?.env ?? process.env;
+  const pathMod = platform === "win32" ? path.win32 : path.posix;
+
+  if (platform === "darwin") {
+    const appSupportDir = pathMod.join(homeDir, "Library", "Application Support");
+    if (isSubpath(appSupportDir, userDataDir, true)) {
+      const rawTmp = opts?.tmpDir ?? os.tmpdir();
+      const realTmp = opts?.tmpDir ? rawTmp : await realpath(rawTmp).catch(() => rawTmp);
+      if (realTmp.startsWith("/private/var/folders/") || realTmp.startsWith("/var/folders/")) {
+        return pathMod.join(realTmp, "pressmake-staging");
+      }
+      return pathMod.join(homeDir, ".pressmake-runtime", "candidate-staging");
+    }
+    return pathMod.join(userDataDir, "candidate-staging");
+  }
+
+  if (platform === "win32") {
+    const roamingDir = env.APPDATA || pathMod.join(homeDir, "AppData", "Roaming");
+    if (isSubpath(roamingDir, userDataDir, true)) {
+      const localAppData = env.LOCALAPPDATA?.trim();
+      return localAppData
+        ? pathMod.join(localAppData, "PressMake", "candidate-staging")
+        : pathMod.join(homeDir, ".pressmake-runtime", "candidate-staging");
+    }
+    return pathMod.join(userDataDir, "candidate-staging");
+  }
+
+  const xdgConfig = env.XDG_CONFIG_HOME?.trim() || pathMod.join(homeDir, ".config");
+  if (isSubpath(xdgConfig, userDataDir, false)) {
+    const xdgCache = env.XDG_CACHE_HOME?.trim() || pathMod.join(homeDir, ".cache");
+    return pathMod.join(xdgCache, "pressmake", "candidate-staging");
+  }
+  return pathMod.join(userDataDir, "candidate-staging");
+}
+
 /**
  * Main-process supervisor for the trusted Press Make Studio UtilityProcess:
  * - Spawns the worker with `buildMinimalChildEnv()` so NO API keys, `NODE_OPTIONS`,
@@ -37,6 +101,7 @@ export class StudioWorkerBridge {
   private port: MessagePortMain | null = null;
   private workerGeneration = 0;
   private startup: Promise<{ pid: number }> | undefined;
+  private shutdown?: Promise<void>;
   private readonly activePlaySessionOperations = new Map<string, AbortController>();
   private playSessions?: PlaySessionBackend;
   private readonly pendingRpc = new Map<
@@ -104,6 +169,7 @@ export class StudioWorkerBridge {
   }
 
   start(): Promise<{ pid: number }> {
+    if (this.shutdown) return Promise.reject(new Error("Studio UtilityProcess is stopping"));
     return this.startup ??= this.startWorker().finally(() => { this.startup = undefined; });
   }
 
@@ -112,11 +178,17 @@ export class StudioWorkerBridge {
       return { pid: this.child.pid ?? 0 };
     }
 
-    const workerTempDir = path.join(app.getPath("userData"), "worker-tmp");
-    const externalStagingBaseDir = path.join(app.getPath("userData"), "candidate-staging");
+    const userDataDir = app.getPath("userData");
+    const workerTempDir = path.join(userDataDir, "worker-tmp");
+    const externalStagingBaseDir = await resolveExternalStagingBaseDir(userDataDir);
     await mkdir(workerTempDir, { recursive: true });
     await mkdir(externalStagingBaseDir, { recursive: true, mode: 0o700 });
     await pruneOrphanedExternalStaging(externalStagingBaseDir);
+    const legacyStagingDir = path.join(userDataDir, "candidate-staging");
+    if (legacyStagingDir !== externalStagingBaseDir) {
+      await pruneOrphanedExternalStaging(legacyStagingDir).catch(() => {});
+    }
+    if (this.shutdown) throw new Error("Studio UtilityProcess is stopping");
 
     const minimalEnv = buildMinimalChildEnv({
       controlledTempDir: workerTempDir,
@@ -181,6 +253,7 @@ export class StudioWorkerBridge {
       });
 
       mainPort.on("message", (event) => {
+        if (this.port !== mainPort) return;
         const msg = event.data as WorkerToMainMessage;
         if (!msg || typeof msg !== "object") return;
 
@@ -310,6 +383,19 @@ export class StudioWorkerBridge {
                     signal ? AbortSignal.any([signal, ac.signal]) : ac.signal,
                   )
                 : undefined,
+              msg.playtestCandidateAvailable
+                ? (opts) => this.call(
+                    "playtestCandidateWorkspace",
+                    {
+                      agentRunId: msg.runId,
+                      seed: opts?.seed,
+                      sceneId: opts?.sceneId,
+                      viewports: opts?.viewports,
+                    },
+                    180_000,
+                    opts?.signal ? AbortSignal.any([opts.signal, ac.signal]) : ac.signal,
+                  )
+                : undefined,
             )
             .then((result) => {
               this.activeAgentRuns.delete(msg.runId);
@@ -353,6 +439,7 @@ export class StudioWorkerBridge {
           void this.opts.aiRuntime
             .generateImage(
               {
+                ...(msg.params.projectId !== undefined ? { projectId: msg.params.projectId } : {}),
                 prompt: msg.params.prompt,
                 ...(msg.params.providerId !== undefined ? { providerId: msg.params.providerId } : {}),
                 ...(msg.params.modelId !== undefined ? { modelId: msg.params.modelId } : {}),
@@ -389,6 +476,21 @@ export class StudioWorkerBridge {
                 message: e.message,
               });
             });
+          return;
+        }
+
+        if (msg.type === "recover_image_gen") {
+          const ac = new AbortController();
+          this.activeImageRuns.set(msg.runId, { ac, ...(msg.turnToken ? { turnToken: msg.turnToken } : {}) });
+          void Promise.resolve().then(() => {
+            if (!this.opts.aiRuntime) throw new Error("Main image generator is not configured");
+            return this.opts.aiRuntime.recoverWorkerImage(msg.projectId, msg.operationId, ac.signal);
+          }).then((result) => {
+            if (this.port === mainPort) this.safePost({ type: "image_gen_recovered", runId: msg.runId, result });
+          }, (err: unknown) => {
+            const e = err instanceof Error ? err : new Error(String(err));
+            if (this.port === mainPort) this.safePost({ type: "image_gen_error", runId: msg.runId, ok: false, name: e.name, message: e.message });
+          }).finally(() => { this.activeImageRuns.delete(msg.runId); });
           return;
         }
 
@@ -568,35 +670,38 @@ export class StudioWorkerBridge {
           cancel: cancelCandidate,
         });
       }
-      const timer = setTimeout(() => {
-        this.pendingRpc.delete(id);
-        signal?.removeEventListener("abort", cancelCandidate);
-        cancelCandidate();
-        // On turn RPC timeout, abort playtests/agents/images scoped to the EXACT unified `effectiveTurnToken`!
-        if (isTurnMethod && effectiveTurnToken) {
-          this.opts.aiRuntime?.releaseTurnPin(effectiveTurnToken);
-          for (const map of [this.activePlaytests, this.activeAgentRuns, this.activeImageRuns, this.activeTtsRuns]) {
-            for (const [, entry] of map) {
-              if (entry.turnToken === effectiveTurnToken) {
-                entry.ac.abort();
+      const timer =
+        Number.isFinite(timeoutMs) && timeoutMs > 0
+          ? setTimeout(() => {
+              this.pendingRpc.delete(id);
+              signal?.removeEventListener("abort", cancelCandidate);
+              cancelCandidate();
+              // On turn RPC timeout, abort playtests/agents/images scoped to the EXACT unified `effectiveTurnToken`!
+              if (isTurnMethod && effectiveTurnToken) {
+                this.opts.aiRuntime?.releaseTurnPin(effectiveTurnToken);
+                for (const map of [this.activePlaytests, this.activeAgentRuns, this.activeImageRuns, this.activeTtsRuns]) {
+                  for (const [, entry] of map) {
+                    if (entry.turnToken === effectiveTurnToken) {
+                      entry.ac.abort();
+                    }
+                  }
+                }
+                if (this.port && this.child) {
+                  this.safePost({
+                    type: "rpc_request",
+                    id: `timeout-cancel-${randomUUID()}`,
+                    method: "cancelActiveTurn",
+                    params: { turnToken: effectiveTurnToken },
+                  });
+                }
               }
-            }
-          }
-          if (this.port && this.child) {
-            this.safePost({
-              type: "rpc_request",
-              id: `timeout-cancel-${randomUUID()}`,
-              method: "cancelActiveTurn",
-              params: { turnToken: effectiveTurnToken },
-            });
-          }
-        }
-        reject(new Error(`Studio worker RPC "${method}" timed out after ${timeoutMs}ms`));
-      }, timeoutMs);
+              reject(new Error(`Studio worker RPC "${method}" timed out after ${timeoutMs}ms`));
+            }, timeoutMs)
+          : undefined;
 
       this.pendingRpc.set(id, {
         resolve: (val) => {
-          clearTimeout(timer);
+          if (timer) clearTimeout(timer);
           signal?.removeEventListener("abort", cancelCandidate);
           if (enhanceToken) this.activeEnhanceRuns.delete(id);
           if (effectiveTurnToken) this.opts.aiRuntime?.releaseTurnPin(effectiveTurnToken);
@@ -605,7 +710,7 @@ export class StudioWorkerBridge {
           else resolve(val as T);
         },
         reject: (err) => {
-          clearTimeout(timer);
+          if (timer) clearTimeout(timer);
           signal?.removeEventListener("abort", cancelCandidate);
           if (enhanceToken) this.activeEnhanceRuns.delete(id);
           if (effectiveTurnToken) this.opts.aiRuntime?.releaseTurnPin(effectiveTurnToken);
@@ -625,7 +730,11 @@ export class StudioWorkerBridge {
     });
   }
 
-  async stop(): Promise<void> {
+  stop(): Promise<void> {
+    return this.shutdown ??= this.stopWorker();
+  }
+
+  private async stopWorker(): Promise<void> {
     for (const [, entry] of this.activePlaytests) entry.ac.abort();
     this.activePlaytests.clear();
     for (const ac of this.activePlaySessionOperations.values()) ac.abort();
@@ -636,11 +745,14 @@ export class StudioWorkerBridge {
     this.activeImageRuns.clear();
     for (const [, entry] of this.activeTtsRuns) entry.ac.abort();
     this.activeTtsRuns.clear();
-    await this.opts.aiRuntime?.disposeAll().catch(() => {});
-    if (this.port && this.child) {
-      await this.call("closeProject", undefined, 5000).catch(() => {});
-    }
-    await this.playSessions?.closeAll().catch(() => {});
+    this.cancelEnhancePrompt();
+    await Promise.allSettled([
+      this.opts.aiRuntime?.disposeAll(),
+      this.port && this.child ? this.call("closeProject", undefined, 5000) : undefined,
+      this.playSessions?.closeAll(),
+    ]);
+    for (const [, pending] of this.pendingRpc) pending.reject(new Error("Studio UtilityProcess stopped"));
+    this.pendingRpc.clear();
     if (this.port) {
       try {
         this.port.close();

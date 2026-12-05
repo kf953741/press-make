@@ -46,7 +46,7 @@ await mkdir(workerStageDir, { recursive: true });
 
 // 1. Bundle Main (ESM) & Preload (CJS) into ASAR app, and Studio UtilityProcess Worker (ESM)
 //    into unpacked `extra-runtime/worker/` so esbuild's native binary NEVER lives inside `app.asar`!
-const [mainBuild, preloadBuild, workerBuild, mcpBuild] = await Promise.all([
+const [mainBuild, preloadBuild, workerBuild, mcpBuild, acpRelayBuild] = await Promise.all([
   build({
     entryPoints: [path.join(desktopDir, "src", "main", "index.ts")],
     outfile: path.join(stageDir, "dist", "main.mjs"),
@@ -96,6 +96,15 @@ const [mainBuild, preloadBuild, workerBuild, mcpBuild] = await Promise.all([
       js: 'import { createRequire as __pmCreateRequire } from "node:module"; const require = __pmCreateRequire(import.meta.url);',
     },
   }),
+  build({
+    entryPoints: [path.join(repoRoot, "packages", "agent", "src", "mcp", "stdio-relay.ts")],
+    outfile: path.join(workerStageDir, "acp-stdio-relay.mjs"),
+    bundle: true,
+    metafile: true,
+    platform: "node",
+    format: "esm",
+    target: "node22",
+  }),
 ]);
 
 // Check the dependency graph esbuild can resolve at bundle time. Installed-app smoke checks
@@ -137,6 +146,7 @@ assertAllowedMetafileBundle(
 assertAllowedMetafileBundle("preload.cjs", preloadBuild, new Set(["electron"]));
 assertAllowedMetafileBundle("studio-worker.mjs", workerBuild, new Set(["esbuild"]));
 assertAllowedMetafileBundle("pressmake-mcp.mjs", mcpBuild, new Set(["esbuild"]));
+assertAllowedMetafileBundle("acp-stdio-relay.mjs", acpRelayBuild, new Set());
 
 if (targetPlatform === "win32") {
   const helper = buildWindowsDriveHelper(targetArch);

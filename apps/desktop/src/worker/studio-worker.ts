@@ -12,6 +12,7 @@ import type {
 import type {
   CodingRunResult,
   CodingSession,
+  ImageAssetGenerationOutcome,
   PlaytestEvidence,
   RuntimeEvent,
   SessionSnapshot,
@@ -20,6 +21,7 @@ import type {
 import {
   StudioHost,
   makeInitialEmptySessionSnapshot,
+  type StudioCodingSessionFactoryParams,
   type StudioEnginesOptions,
   type StudioPlaySessionActionRequest,
   type StudioPlaySessionActionResult,
@@ -158,6 +160,7 @@ export function attachStudioHost(
       reject: (err: Error) => void;
       onEvent?: (ev: RuntimeEvent) => void;
       playSession?: (args: StudioPlaySessionActionRequest) => Promise<StudioPlaySessionActionResult>;
+      playtestCandidate?: StudioCodingSessionFactoryParams["playtestCandidate"];
     }
   >();
   const pendingImages = new Map<
@@ -169,6 +172,7 @@ export function attachStudioHost(
         provider: string;
         model: string;
         costUsd: number;
+        providerJobId?: string;
       }) => void;
       reject: (err: Error) => void;
     }
@@ -180,6 +184,37 @@ export function attachStudioHost(
       reject: (err: Error) => void;
     }
   >();
+  const pendingImageRecovery = new Map<string, {
+    resolve: (result: ImageAssetGenerationOutcome) => void;
+    reject: (err: Error) => void;
+  }>();
+  async function recoverImage(projectId: string, operationId: string | undefined, turnToken: string | undefined, signal?: AbortSignal) {
+    if (!operationId) throw new Error("Image recovery requires an operation ID");
+    signal?.throwIfAborted();
+    const runId = randomUUID();
+    return new Promise<ImageAssetGenerationOutcome>((resolve, reject) => {
+      const settle = () => {
+        signal?.removeEventListener("abort", onAbort);
+        pendingImageRecovery.delete(runId);
+      };
+      const onAbort = () => {
+        settle();
+        reject(signal?.reason ?? new DOMException("Image recovery cancelled", "AbortError"));
+        try { post({ type: "cancel_image_gen", runId }); } catch { /* bridge closed */ }
+      };
+      pendingImageRecovery.set(runId, {
+        resolve: (result) => { settle(); resolve(result); },
+        reject: (err) => { settle(); reject(err); },
+      });
+      signal?.addEventListener("abort", onAbort, { once: true });
+      try {
+        post({ type: "recover_image_gen", runId, projectId, operationId, ...(turnToken ? { turnToken } : {}) });
+      } catch (err) {
+        settle();
+        reject(err);
+      }
+    });
+  }
 
   const candidatePlaytests = new Map<string, AbortController>();
   const activeEnhancePrompts = new Map<string, AbortController>();
@@ -269,7 +304,7 @@ export function attachStudioHost(
     playtest: proxyPlaytest,
     ...(hasNativePlaySessions ? { playSessionManager: proxyPlaySessions } : {}),
     ...(libraryRoots ? { libraryRoots } : {}),
-    codingSessionFactory: ({ project, workspaceDir, initialSnapshot, turnToken, playSession, toolSurface }) => {
+    codingSessionFactory: ({ project, workspaceDir, initialSnapshot, turnToken, playSession, playtestCandidate, toolSurface }) => {
       let currentSnapshot: SessionSnapshot = initialSnapshot ?? makeInitialEmptySessionSnapshot();
       const activeRunIds = new Map<string, string>();
       const proxySession: CodingSession = {
@@ -306,6 +341,12 @@ export function attachStudioHost(
                   ...(args.action === "open" ? { candidateWorkspaceDir: req.workspaceDir } : {}),
                 }),
               } : {}),
+              ...(playtestCandidate && req.mode === "execute" ? {
+                playtestCandidate: (opts) => playtestCandidate({
+                  ...opts,
+                  candidateWorkspaceDir: req.workspaceDir,
+                }),
+              } : {}),
               resolve: (result) => {
                 reqSignal?.removeEventListener("abort", onAbort);
                 activeRunIds.delete(req.attemptId);
@@ -322,6 +363,7 @@ export function attachStudioHost(
               type: "run_agent_turn",
               runId,
               ...(playSession && req.mode !== "plan" ? { playSessionAvailable: true } : {}),
+              ...(playtestCandidate && req.mode === "execute" ? { playtestCandidateAvailable: true } : {}),
               ...(turnToken ? { turnToken } : {}),
               params: {
                 project,
@@ -347,7 +389,7 @@ export function attachStudioHost(
       };
       return proxySession;
     },
-    mediaProviderFactory: ({ turnToken }) => ({
+    mediaProviderFactory: ({ turnToken, projectId }) => ({
       providerAccountId: "media-default",
       modelName: "auto-image",
       provider: {
@@ -358,6 +400,27 @@ export function attachStudioHost(
         async isAvailable() {
           return true;
         },
+        ...(projectId ? {
+          async checkJobStatus(query: { idempotencyKey?: string }, signal?: AbortSignal) {
+            const result = await recoverImage(projectId, query.idempotencyKey, turnToken, signal);
+            return {
+              status: result.outcome,
+              ...(result.providerJobId ? { providerJobId: result.providerJobId } : {}),
+              ...(result.outcome === "failed" ? { confirmedNotExecuted: result.retryable } : {}),
+              ...("errorMessage" in result ? { errorMessage: result.errorMessage } : {}),
+            };
+          },
+          async fetchJobArtifact(query: { idempotencyKey?: string }, signal?: AbortSignal) {
+            const result = await recoverImage(projectId, query.idempotencyKey, turnToken, signal);
+            if (result.outcome !== "completed") throw new Error("Image artifact is not ready to collect");
+            return {
+              bytes: Buffer.from(result.bytesBase64, "base64"), mediaType: result.mediaType,
+              provider: result.provider, model: result.model,
+              ...(result.costUsd !== undefined ? { costUsd: result.costUsd } : {}),
+              ...(result.providerJobId ? { providerJobId: result.providerJobId } : {}),
+            };
+          },
+        } : {}),
         generateImage(req, signal) {
           if (signal?.aborted) {
             const err = new Error("Image generation cancelled");
@@ -366,7 +429,11 @@ export function attachStudioHost(
           }
           const runId = randomUUID();
           return new Promise((resolve, reject) => {
-            const onAbort = () => post({ type: "cancel_image_gen", runId });
+            const onAbort = () => {
+              pendingImages.delete(runId);
+              reject(signal?.reason ?? new DOMException("Image generation cancelled", "AbortError"));
+              try { post({ type: "cancel_image_gen", runId }); } catch { /* bridge closed */ }
+            };
             signal?.addEventListener("abort", onAbort, { once: true });
             pendingImages.set(runId, {
               resolve: (res) => {
@@ -377,7 +444,7 @@ export function attachStudioHost(
                   mediaType: res.mediaType,
                   provider: res.provider,
                   model: res.model,
-                  providerJobId: runId,
+                  ...(res.providerJobId ? { providerJobId: res.providerJobId } : {}),
                   costUsd: res.costUsd,
                 });
               },
@@ -391,6 +458,7 @@ export function attachStudioHost(
               runId,
               ...(turnToken ? { turnToken } : {}),
               params: {
+                ...(projectId ? { projectId } : {}),
                 prompt: req.prompt,
                 ...(req.providerId ? { providerId: req.providerId } : {}),
                 ...(req.modelId ? { modelId: req.modelId } : {}),
@@ -411,7 +479,7 @@ export function attachStudioHost(
         },
       },
     }),
-    ttsProviderFactory: ({ turnToken }) => ({
+    ttsProviderFactory: ({ turnToken, projectId }) => ({
       generateTts(req, signal) {
         if (signal?.aborted) {
           const err = new Error("TTS generation cancelled");
@@ -420,7 +488,11 @@ export function attachStudioHost(
         }
         const runId = randomUUID();
         return new Promise<TtsGenerationResult>((resolve, reject) => {
-          const onAbort = () => post({ type: "cancel_tts_gen", runId });
+          const onAbort = () => {
+            pendingTts.delete(runId);
+            reject(signal?.reason ?? new DOMException("TTS generation cancelled", "AbortError"));
+            try { post({ type: "cancel_tts_gen", runId }); } catch { /* bridge closed */ }
+          };
           signal?.addEventListener("abort", onAbort, { once: true });
           pendingTts.set(runId, {
             resolve: (res) => {
@@ -437,6 +509,7 @@ export function attachStudioHost(
             runId,
             ...(turnToken ? { turnToken } : {}),
             params: {
+              ...(projectId ? { projectId } : {}),
               text: req.text,
               ...(req.providerId ? { providerId: req.providerId } : {}),
               ...(req.voice ? { voice: req.voice } : {}),
@@ -558,13 +631,22 @@ export function attachStudioHost(
         }
       }
       case "playtestCandidateWorkspace": {
+        const { agentRunId, ...args } = req.params as Omit<
+          Parameters<StudioHost["playtestCandidateWorkspace"]>[0], "signal" | "onVerifiedEvidence"
+        > & { agentRunId?: string };
+        const playtestCandidate = agentRunId === undefined
+          ? undefined
+          : pendingAgents.get(agentRunId)?.playtestCandidate;
+        if (agentRunId !== undefined && !playtestCandidate) {
+          throw new Error("Candidate playtest requires an active editing turn");
+        }
         const controller = new AbortController();
         candidatePlaytests.set(req.id, controller);
         try {
-          return await host.playtestCandidateWorkspace({
-            ...(req.params as Omit<Parameters<StudioHost["playtestCandidateWorkspace"]>[0], "signal">),
-            signal: controller.signal,
-          });
+          const options = { ...args, signal: controller.signal };
+          return await (playtestCandidate
+            ? playtestCandidate(options)
+            : host.playtestCandidateWorkspace(options));
         } finally {
           candidatePlaytests.delete(req.id);
         }
@@ -838,13 +920,19 @@ export function attachStudioHost(
           provider: msg.provider,
           model: msg.model,
           costUsd: msg.costUsd,
+          ...(msg.providerJobId ? { providerJobId: msg.providerJobId } : {}),
         });
       }
       return;
     }
 
+    if (msg.type === "image_gen_recovered") {
+      pendingImageRecovery.get(msg.runId)?.resolve(msg.result);
+      return;
+    }
+
     if (msg.type === "image_gen_error") {
-      const p = pendingImages.get(msg.runId);
+      const p = pendingImages.get(msg.runId) ?? pendingImageRecovery.get(msg.runId);
       if (p) {
         pendingImages.delete(msg.runId);
         const err = new Error(msg.message);

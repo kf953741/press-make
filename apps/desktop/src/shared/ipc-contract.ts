@@ -5,6 +5,7 @@ import type {
   CodingRunResult,
   EnhancePromptRequest,
   EnhancePromptResult,
+  ImageAssetGenerationOutcome,
   PlaytestEvidence,
   PlaytestProfile,
   ProjectMeta,
@@ -162,6 +163,7 @@ export const IPC_CHANNELS = {
   testByokConnection: "pressmake:testByokConnection",
   probeCodexStatus: "pressmake:probeCodexStatus",
   probeClaudeCodeStatus: "pressmake:probeClaudeCodeStatus",
+  probeAcpAgentStatus: "pressmake:probeAcpAgentStatus",
   getMediaCapabilities: "pressmake:getMediaCapabilities",
   pickProjectDirectory: "pressmake:dialog:pickProjectDirectory",
   pickLocalImage: "pressmake:dialog:pickLocalImage",
@@ -172,6 +174,7 @@ export const IPC_CHANNELS = {
   pickExportDiagnosticsPath: "pressmake:dialog:pickExportDiagnosticsPath",
   studioEventPush: "pressmake:event",
   stageFramePush: "pressmake:stageFrame",
+  mediaJobReadyPush: "pressmake:mediaJobReady",
 } as const;
 
 export const SetWindowThemeRequestSchema = z
@@ -382,6 +385,7 @@ export const CreateManagedProjectRequestSchema = z
     engineId: z.enum(["phaser-2d", "three-3d", "godot-4"]).optional(),
     skeletonId: z.string().trim().min(1).max(64).optional(),
     initialPrompt: z.string().trim().min(1).optional(),
+    preparationId: z.string().uuid().optional(),
     autoBootstrapV1: z.boolean().default(false),
   })
   .strict();
@@ -584,6 +588,7 @@ export interface MainToWorkerImageGenResult {
   provider: string;
   model: string;
   costUsd: number;
+  providerJobId?: string;
 }
 
 export interface MainToWorkerImageGenError {
@@ -640,6 +645,7 @@ export type MainToWorkerMessage =
   | MainToWorkerAgentError
   | MainToWorkerImageGenResult
   | MainToWorkerImageGenError
+  | { type: "image_gen_recovered"; runId: string; result: ImageAssetGenerationOutcome }
   | MainToWorkerTtsGenResult
   | MainToWorkerTtsGenError;
 
@@ -688,6 +694,7 @@ export interface WorkerToMainAgentRun {
   type: "run_agent_turn";
   runId: string;
   playSessionAvailable?: true;
+  playtestCandidateAvailable?: true;
   turnToken?: string;
   params: {
     toolSurface?: "unified" | "legacy";
@@ -708,6 +715,7 @@ export interface WorkerToMainImageGenRun {
   runId: string;
   turnToken?: string;
   params: {
+    projectId?: string;
     prompt: string;
     providerId?: string;
     modelId?: string;
@@ -728,6 +736,7 @@ export interface WorkerToMainTtsGenRun {
   runId: string;
   turnToken?: string;
   params: {
+    projectId?: string;
     text: string;
     providerId?: string;
     voice?: string;
@@ -760,5 +769,6 @@ export type WorkerToMainMessage =
   | WorkerToMainAgentCancel
   | WorkerToMainImageGenRun
   | WorkerToMainImageGenCancel
+  | { type: "recover_image_gen"; runId: string; projectId: string; operationId: string; turnToken?: string }
   | WorkerToMainTtsGenRun
   | WorkerToMainTtsGenCancel;

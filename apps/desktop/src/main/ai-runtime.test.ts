@@ -4,12 +4,14 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  AcpCodingSession,
   ClaudeCodeCodingSession,
   CodexCodingSession,
   PiCodingSession,
   buildCodexDynamicToolSpecs,
   encodePngRgba,
   wrapPcm16LeToWav,
+  type AcpCodingSessionOptions,
   type ClaudeCodeCodingSessionOptions,
   type CodexCodingSessionOptions,
   type PiCodingSessionOptions,
@@ -17,7 +19,9 @@ import {
 import { ExternalCliSnapshotSchema, type RuntimeEvent } from "@pressmake/protocol";
 import { InMemorySecretStore } from "@pressmake/studio-host/main";
 
+const probeCodexStatusMock = vi.hoisted(() => vi.fn());
 const probeClaudeCodeStatusMock = vi.hoisted(() => vi.fn());
+const probeAcpAgentStatusMock = vi.hoisted(() => vi.fn());
 const generateImageWithCodexMock = vi.hoisted(() => vi.fn());
 
 vi.mock("electron", () => ({
@@ -28,7 +32,9 @@ vi.mock("@pressmake/agent", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@pressmake/agent")>();
   return {
     ...actual,
+    probeCodexStatus: probeCodexStatusMock,
     probeClaudeCodeStatus: probeClaudeCodeStatusMock,
+    probeAcpAgentStatus: probeAcpAgentStatusMock,
     generateImageWithCodex: generateImageWithCodexMock,
   };
 });
@@ -38,6 +44,7 @@ import {
   detectManagedCloudGateway,
   resolveDesktopToolSurface,
 } from "./ai-runtime.js";
+import { DesktopGodotService } from "./godot-service.js";
 
 function makeTinyPng(): Buffer {
   return encodePngRgba({
@@ -56,7 +63,9 @@ describe("DesktopAiRuntime — multi-provider BYOK profiles, Gemini image/TTS ro
     tempDir = await mkdtemp(path.join(os.tmpdir(), "pressmake-ai-runtime-test-"));
     settingsFilePath = path.join(tempDir, "ai-settings.json");
     secretStore = new InMemorySecretStore();
+    probeCodexStatusMock.mockReset();
     probeClaudeCodeStatusMock.mockReset();
+    probeAcpAgentStatusMock.mockReset();
     generateImageWithCodexMock.mockReset();
   });
 
@@ -65,7 +74,7 @@ describe("DesktopAiRuntime — multi-provider BYOK profiles, Gemini image/TTS ro
     vi.restoreAllMocks();
   });
 
-  it.each(["codex-cli", "claude-code"] as const)("preserves %s when updating or clearing instructions with a partial save", async (activeEngine) => {
+  it.each(["codex-cli", "claude-code", "acp-cli"] as const)("preserves %s when updating or clearing instructions with a partial save", async (activeEngine) => {
     const runtime = new DesktopAiRuntime(secretStore, { settingsFilePath });
     try {
       await runtime.saveSettings({ activeEngine, customInstructions: "original" });
@@ -1073,6 +1082,325 @@ describe("DesktopAiRuntime — multi-provider BYOK profiles, Gemini image/TTS ro
       if (prevGateway === undefined) delete process.env.PRESSMAKE_MANAGED_GATEWAY_URL;
       else process.env.PRESSMAKE_MANAGED_GATEWAY_URL = prevGateway;
       await runtime.disposeAll();
+    }
+  });
+
+  it("caches probeAcpAgent, gates disabled Antigravity, dispatches AcpCodingSession, and redacts secrets", async () => {
+    const runtime = new DesktopAiRuntime(secretStore, { settingsFilePath });
+    try {
+      const ts = new Date().toISOString();
+      probeAcpAgentStatusMock
+        .mockResolvedValueOnce({
+          agentId: "antigravity",
+          displayName: "Antigravity CLI",
+          found: true,
+          binaryPath: "/opt/homebrew/bin/agy",
+          realPath: "/opt/homebrew/bin/agy",
+          source: "path",
+          version: "1.5.24",
+          compatible: true,
+          signedIn: true,
+          authStatus: "signed-in",
+          tierName: "Google AI Ultra",
+          supportsHttpMcp: true,
+          supportsFork: true,
+          supportsImages: true,
+          models: [{ id: "gemini-4-neon", displayName: "Gemini 4 Neon", reasoningEfforts: ["low", "high", "xhigh"] }],
+          modes: ["accept-edits", "auto", "plan"],
+          diagnostic: null,
+          checkedAt: ts,
+        })
+        .mockResolvedValueOnce({
+          agentId: "antigravity",
+          displayName: "Antigravity CLI",
+          found: true,
+          binaryPath: "/opt/homebrew/bin/agy",
+          realPath: "/opt/homebrew/bin/agy",
+          source: "path",
+          version: "1.5.25",
+          compatible: true,
+          signedIn: true,
+          authStatus: "signed-in",
+          tierName: "Google AI Ultra",
+          supportsHttpMcp: true,
+          supportsFork: true,
+          supportsImages: true,
+          models: [],
+          modes: [],
+          diagnostic: null,
+          checkedAt: ts,
+        });
+
+      const first = await runtime.probeAcpAgent({ agentId: "antigravity" });
+      const second = await runtime.probeAcpAgent({ agentId: "antigravity" });
+      expect(first.version).toBe("1.5.24");
+      expect(second.version).toBe("1.5.24");
+      expect(probeAcpAgentStatusMock).toHaveBeenCalledTimes(1);
+
+      const refreshed = await runtime.probeAcpAgent({ agentId: "antigravity", forceRefresh: true });
+      expect(refreshed.version).toBe("1.5.25");
+      expect(probeAcpAgentStatusMock).toHaveBeenCalledTimes(2);
+
+      // Disabled Antigravity rejects with localized guidance
+      await runtime.saveSettings({
+        activeEngine: "acp-cli",
+        acp: {
+          activeAgentId: "antigravity",
+          agents: { antigravity: { enabled: false, permissionMode: "accept-edits", sandbox: true } },
+        },
+      });
+      const makeParams = (attemptId: string) => ({
+        project: {
+          projectId: "proj-agy",
+          name: "AGY Game",
+          engineId: "phaser-2d",
+          skeletonId: "sunlit-cove",
+          servingProfile: "standard-static" as const,
+          createdAt: ts,
+        },
+        workspaceDir: tempDir,
+        request: {
+          attemptId,
+          workspaceDir: tempDir,
+          userPrompt: "Tighten controls",
+          systemPrompt: "Studio system",
+          command: {
+            commandId: attemptId,
+            kind: "edit" as const,
+            projectId: "proj-agy",
+            expectedCasVersion: 1,
+            expectedRevision: 1,
+            workerEpoch: 1,
+            createdAt: ts,
+            expiresAt: "2099-01-01T00:00:00.000Z",
+            prompt: "Tighten controls",
+          },
+        },
+      });
+      await expect(
+        runtime.runAgentTurn(makeParams("att-agy-off"), () => {}, new AbortController().signal),
+      ).rejects.toThrow(/Antigravity CLI 尚未启用/);
+
+      // Enable Antigravity -> dispatches AcpCodingSession and redacts stored keys
+      const secret = "sk-ant-agy-secret-9999999999";
+      await secretStore.setSecret("anthropic", secret);
+      await runtime.saveSettings({
+        activeEngine: "acp-cli",
+        acp: {
+          activeAgentId: "antigravity",
+          agents: {
+            antigravity: {
+              enabled: true,
+              binaryPath: "/opt/homebrew/bin/agy",
+              modelId: "gemini-4-neon",
+              effort: "xhigh",
+              permissionMode: "accept-edits",
+              sandbox: true,
+            },
+          },
+        },
+      });
+
+      let seenOpts: AcpCodingSessionOptions | undefined;
+      vi.spyOn(AcpCodingSession.prototype, "run").mockImplementationOnce(async function (
+        this: AcpCodingSession,
+        req,
+      ) {
+        seenOpts = (this as unknown as { options: AcpCodingSessionOptions }).options;
+        return {
+          attemptId: req.attemptId,
+          disposition: "settled",
+          settled: true,
+          cancelled: false,
+          finalText: `Updated cleanly without leaking ${secret}`,
+          inputTokens: 50,
+          outputTokens: 20,
+          costUsd: 0,
+          provider: "antigravity-cli",
+          modelId: "gemini-4-neon",
+          snapshot: ExternalCliSnapshotSchema.parse({
+            formatVersion: 1,
+            adapterKind: "acp-cli",
+            provider: "antigravity-cli",
+            modelId: "gemini-4-neon",
+            restoreCapability: "full",
+            cliSessionId: "agy-sess-9",
+            payloadJson: JSON.stringify({ agentId: "antigravity", transcript: [] }),
+            activeLeafId: "agy-sess-9",
+            savedAt: ts,
+          }),
+        };
+      });
+
+      const out = await runtime.runAgentTurn(makeParams("att-agy-ok"), () => {}, new AbortController().signal);
+      expect(seenOpts).toMatchObject({
+        agentId: "antigravity",
+        binaryPath: "/opt/homebrew/bin/agy",
+        modelId: "gemini-4-neon",
+        effort: "xhigh",
+        permissionMode: "accept-edits",
+        sandbox: true,
+      });
+      expect(out.settled).toBe(true);
+      expect(out.finalText).not.toContain(secret);
+      expect(out.finalText).toContain("[REDACTED_SECRET]");
+    } finally {
+      await runtime.disposeAll();
+    }
+  });
+
+  it("coalesces concurrent CLI probes, isolates probeCodex override path from cache, and guards non-LLM media providers in testByok", async () => {
+    const runtime = new DesktopAiRuntime(secretStore, { settingsFilePath });
+    try {
+      let releaseCodex!: () => void;
+      const codexGate = new Promise<void>((r) => { releaseCodex = r; });
+      const defaultCodexStatus = {
+        found: true,
+        binaryPath: "/usr/local/bin/codex",
+        source: "path",
+        version: "0.99.0",
+        compatible: true,
+        signedIn: true,
+        authStatus: "signed-in",
+        diagnostic: null,
+      };
+      const overrideCodexStatus = {
+        ...defaultCodexStatus,
+        binaryPath: "/tmp/alt-codex",
+        found: false,
+      };
+      probeCodexStatusMock.mockImplementation(async (opts?: { binaryPath?: string }) => {
+        if (opts?.binaryPath === "/tmp/alt-codex") return overrideCodexStatus;
+        await codexGate;
+        return defaultCodexStatus;
+      });
+
+      const pA = runtime.probeCodex();
+      const pB = runtime.probeCodex();
+      releaseCodex();
+      const [resA, resB] = await Promise.all([pA, pB]);
+      expect(resA).toEqual(defaultCodexStatus);
+      expect(resB).toEqual(defaultCodexStatus);
+      expect(probeCodexStatusMock).toHaveBeenCalledTimes(1);
+
+      // Probing an override binaryPath MUST NOT overwrite the cached default Codex status
+      const alt = await runtime.probeCodex({ binaryPath: "/tmp/alt-codex" });
+      expect(alt.binaryPath).toBe("/tmp/alt-codex");
+      const cachedAgain = await runtime.probeCodex();
+      expect(cachedAgain).toEqual(defaultCodexStatus);
+      expect(probeCodexStatusMock).toHaveBeenCalledTimes(2);
+
+      // Non-LLM built-in media providers return a clear media-only diagnostic instead of falling through to OpenAI chat test
+      const tripoTest = await runtime.testByok({ providerId: "tripo" });
+      expect(tripoTest.ok).toBe(false);
+      expect(tripoTest.providerId).toBe("tripo");
+      expect(tripoTest.errorMessage).toContain("媒体素材生成");
+
+      const elevenTest = await runtime.testByok({ providerId: "elevenlabs" });
+      expect(elevenTest.ok).toBe(false);
+      expect(elevenTest.providerId).toBe("elevenlabs");
+      expect(elevenTest.errorMessage).toContain("媒体素材生成");
+    } finally {
+      await runtime.disposeAll();
+    }
+  });
+
+  it("coalesces fresh CLI probes after changing paths and discards late cache updates for old paths", async () => {
+    const runtime = new DesktopAiRuntime(secretStore, { settingsFilePath });
+    let releaseOld!: () => void;
+    const oldGate = new Promise<void>((resolve) => { releaseOld = resolve; });
+    const probeMocks = [probeCodexStatusMock, probeClaudeCodeStatusMock, probeAcpAgentStatusMock];
+    const probePath = async ({ binaryPath }: { binaryPath: string }) => {
+      if (path.basename(binaryPath).startsWith("old-")) await oldGate;
+      return { binaryPath, found: true };
+    };
+    probeCodexStatusMock.mockImplementation(probePath);
+    probeClaudeCodeStatusMock.mockImplementation(probePath);
+    probeAcpAgentStatusMock.mockImplementation((_profile, options) => probePath(options));
+    const paths = (prefix: string) => ["codex", "claude", "agy"].map((name) => path.join(tempDir, prefix + "-" + name));
+    const savePaths = ([codex, claude, agy]: string[]) => runtime.saveSettings({
+      codex: { binaryPath: codex },
+      claudeCode: { binaryPath: claude },
+      acp: { agents: { antigravity: { binaryPath: agy } } },
+    });
+    const probes = (forceRefresh = false) => Promise.all([
+      runtime.probeCodex({ forceRefresh }),
+      runtime.probeClaudeCode({ forceRefresh }),
+      runtime.probeAcpAgent({ forceRefresh }),
+    ]).then((statuses) => statuses.map((status) => status.binaryPath));
+
+    try {
+      const previousPaths = paths("old");
+      const latestPaths = paths("new");
+      await savePaths(previousPaths);
+      const old = probes();
+      await vi.waitFor(() => {
+        for (const mock of probeMocks) expect(mock).toHaveBeenCalledTimes(1);
+      });
+      await savePaths(latestPaths);
+      const current = probes();
+      const force = probes(true);
+      await expect(force).resolves.toEqual(latestPaths);
+      releaseOld();
+      await expect(current).resolves.toEqual(latestPaths);
+      await expect(old).resolves.toEqual(previousPaths);
+      await expect(probes()).resolves.toEqual(latestPaths);
+      for (const mock of probeMocks) expect(mock).toHaveBeenCalledTimes(2);
+    } finally {
+      releaseOld();
+      await runtime.disposeAll();
+    }
+  });
+
+  it("keeps a custom speech-only provider out of managed AI readiness", async () => {
+    const runtime = new DesktopAiRuntime(secretStore, { settingsFilePath });
+    try {
+      const settings = await runtime.saveSettings({
+        customProviders: [{
+          id: "pressmake-cloud-audio",
+          displayName: "Cloud Speech",
+          baseUrl: "https://audio.example.invalid/v1",
+          capabilities: ["speech"],
+          speechProtocol: "openai-speech",
+          speechModels: ["speech-v1"],
+        }],
+      });
+      expect(detectManagedCloudGateway(settings, {})).toMatchObject({
+        configured: false,
+        customPresets: [{ id: "pressmake-cloud-audio", capabilities: ["speech"] }],
+      });
+    } finally {
+      await runtime.disposeAll();
+    }
+  });
+
+  it("cancels a coalesced Godot template install while its environment probe is pending", async () => {
+    const service = new DesktopGodotService(path.join(tempDir, "godot.json"));
+    const installed = {
+      found: true,
+      available: true,
+      version: "4.7.2.stable.official",
+      configuredPath: "",
+      problem: null,
+      webTemplatesInstalled: true,
+      selfContained: false,
+    };
+    let resolveProbe!: (status: typeof installed) => void;
+    const probeGate = new Promise<typeof installed>((resolve) => { resolveProbe = resolve; });
+    const probe = vi.spyOn(service, "probeStatus").mockReturnValueOnce(probeGate).mockResolvedValue(installed);
+    try {
+      const first = service.startWebTemplatesInstall();
+      const second = service.startWebTemplatesInstall();
+      expect(probe).toHaveBeenCalledTimes(1);
+      const cancelled = service.cancelInstall();
+      resolveProbe(installed);
+      const statuses = await Promise.all([first, second, cancelled]);
+      expect(statuses.map((status) => status.state)).toEqual(["cancelled", "cancelled", "cancelled"]);
+      await expect(service.startWebTemplatesInstall()).resolves.toMatchObject({ state: "done" });
+      expect(probe).toHaveBeenCalledTimes(2);
+    } finally {
+      resolveProbe(installed);
+      await service.dispose();
     }
   });
 });

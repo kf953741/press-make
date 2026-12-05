@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { createServer } from "node:http";
 import { DatabaseSync } from "node:sqlite";
 import { mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
@@ -147,6 +148,7 @@ const WORKBENCH_CSP = [
 let mainWindow: BrowserWindow | null = null;
 let workerBridge: StudioWorkerBridge | null = null;
 let ipcController: DesktopIpcController | null = null;
+let activeGodotService: DesktopGodotService | null = null;
 let gameServicesBroker: GameServicesBroker | null = null;
 let gameServicesBrokerStartPromise: Promise<GameServicesBroker> | null = null;
 
@@ -2388,6 +2390,7 @@ async function bootstrapDesktopApp(): Promise<void> {
   const godotService = new DesktopGodotService(
     path.join(app.getPath("userData"), "engine-settings.json"),
   );
+  activeGodotService = godotService;
   const userLibraryDir = path.join(app.getPath("userData"), "library");
   const aiRuntime = new DesktopAiRuntime(secretStore, {
     libraryRoots: [
@@ -2423,7 +2426,7 @@ async function bootstrapDesktopApp(): Promise<void> {
             errors: [status.details || "Godot 4 Web export environment not ready"],
           };
         }
-        const tmpOut = path.join(os.tmpdir(), `pm-godot-tool-exp-${Date.now()}`);
+        const tmpOut = path.join(os.tmpdir(), `pm-godot-tool-exp-${randomUUID()}`);
         try {
           const res = await exportGodotWeb(status.executablePath, workspaceDir, tmpOut, {
             ...(status.templatesFolder ? { templatesFolder: status.templatesFolder } : {}),
@@ -2462,20 +2465,6 @@ async function bootstrapDesktopApp(): Promise<void> {
     libraryRoots: aiRuntime.getLibraryRoots(),
     aiRuntime,
   });
-  aiRuntime.setCandidatePlaytestProvider((req) =>
-    worker.call(
-      "playtestCandidateWorkspace",
-      {
-        candidateWorkspaceDir: req.candidateWorkspaceDir,
-        ...(req.turnToken ? { turnToken: req.turnToken } : {}),
-        ...(req.seed !== undefined ? { seed: req.seed } : {}),
-        ...(req.sceneId ? { sceneId: req.sceneId } : {}),
-        ...(req.viewports ? { viewports: req.viewports } : {}),
-      },
-      180_000,
-      req.signal,
-    ),
-  );
   workerBridge = worker;
   await worker.start();
 
@@ -2495,8 +2484,10 @@ async function bootstrapDesktopApp(): Promise<void> {
   // shuts down its preview server, stops any launched Godot editor, and cleans up draft staging!
   let cleaningUpClose = false;
   win.on("close", (ev) => {
-    if (cleaningUpClose || quittingAppConfirmed || IS_SMOKE_TEST || IS_GPU_PROBE_SMOKE) return;
+    if (quittingAppConfirmed || IS_SMOKE_TEST || IS_GPU_PROBE_SMOKE) return;
     ev.preventDefault();
+    if (cleaningUpClose) return;
+    cleaningUpClose = true;
     void (async () => {
       if (ipcController?.hasActiveMutatingTurn() && !win.isDestroyed()) {
         const { response } = await dialog.showMessageBox(win, {
@@ -2508,15 +2499,19 @@ async function bootstrapDesktopApp(): Promise<void> {
           message: "当前有正在生成的游戏修改任务",
           detail: "现在关闭将中断本轮修改。已保存的版本不会丢失，下次打开项目可一键重试原提示词。",
         });
-        if (response !== 1) return;
+        if (response !== 1) {
+          cleaningUpClose = false;
+          return;
+        }
       }
-      cleaningUpClose = true;
       ipcController?.dispose();
-      godotService.dispose();
-      await worker.call("closeProject").catch(() => {});
-      await stopGameServicesBroker();
+      await Promise.allSettled([
+        godotService.dispose(),
+        worker.call("closeProject"),
+        stopGameServicesBroker(),
+      ]);
       if (!win.isDestroyed()) win.destroy();
-    })();
+    })().catch(() => { cleaningUpClose = false; });
   });
 
   ipcController = registerDesktopIpc({
@@ -2589,39 +2584,55 @@ app.on("second-instance", () => {
 });
 
 let quittingAppConfirmed = false;
+let quittingAppInProgress = false;
 app.on("before-quit", (ev) => {
   if (quittingAppConfirmed || IS_SMOKE_TEST || IS_GPU_PROBE_SMOKE) {
     ipcController?.dispose();
+    void activeGodotService?.dispose().catch(() => {});
     void stopGameServicesBroker();
     void workerBridge?.stop().catch(() => {});
     return;
   }
-  if (ipcController?.hasActiveMutatingTurn() && mainWindow && !mainWindow.isDestroyed()) {
-    ev.preventDefault();
-    void (async () => {
-      const { response } = await dialog.showMessageBox(mainWindow!, {
-        type: "warning",
-        buttons: ["继续等待完成", "中止任务并退出"],
-        defaultId: 0,
-        cancelId: 0,
-        title: "AI 修改任务仍在运行",
-        message: "当前有正在生成的游戏修改任务",
-        detail: "现在退出将中断本轮修改。已保存的版本不会丢失，下次打开项目可一键重试原提示词。",
-      });
-      if (response !== 1) return;
-      quittingAppConfirmed = true;
+  ev.preventDefault();
+  if (quittingAppInProgress) return;
+  quittingAppInProgress = true;
+  void (async () => {
+    try {
+      if (ipcController?.hasActiveMutatingTurn() && mainWindow && !mainWindow.isDestroyed()) {
+        const { response } = await dialog.showMessageBox(mainWindow, {
+          type: "warning",
+          buttons: ["继续等待完成", "中止任务并退出"],
+          defaultId: 0,
+          cancelId: 0,
+          title: "AI 修改任务仍在运行",
+          message: "当前有正在生成的游戏修改任务",
+          detail: "现在退出将中断本轮修改。已保存的版本不会丢失，下次打开项目可一键重试原提示词。",
+        });
+        if (response !== 1) {
+          quittingAppInProgress = false;
+          return;
+        }
+      }
       ipcController?.dispose();
-      await workerBridge?.call("closeProject").catch(() => {});
-      await stopGameServicesBroker();
-      await workerBridge?.stop().catch(() => {});
+      let deadline: NodeJS.Timeout | undefined;
+      try {
+        await Promise.allSettled([
+          activeGodotService?.dispose(),
+          Promise.race([
+            Promise.allSettled([workerBridge?.stop(), stopGameServicesBroker()]),
+            new Promise<void>((resolve) => { deadline = setTimeout(resolve, 3_000); }),
+          ]),
+        ]);
+      } finally {
+        clearTimeout(deadline);
+      }
+      quittingAppConfirmed = true;
       app.quit();
-    })();
-    return;
-  }
-  quittingAppConfirmed = true;
-  ipcController?.dispose();
-  void stopGameServicesBroker();
-  void workerBridge?.stop().catch(() => {});
+    } catch {
+      quittingAppConfirmed = true;
+      app.quit();
+    }
+  })();
 });
 
 app.on("window-all-closed", () => {

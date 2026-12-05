@@ -163,6 +163,7 @@ export interface DiagnosticsBundleInput {
   speechDefaultConfigured: boolean;
   codexStatus: CliDiagnosticStatus | null;
   claudeStatus: CliDiagnosticStatus | null;
+  antigravityStatus?: CliDiagnosticStatus | null;
   godotStatus: {
     available: boolean;
     found: boolean;
@@ -237,6 +238,7 @@ export function buildRedactedDiagnosticsZip(input: DiagnosticsBundleInput): {
       },
       codex: cliStatus(input.codexStatus),
       claudeCode: cliStatus(input.claudeStatus),
+      antigravity: cliStatus(input.antigravityStatus ?? null),
     },
     engines: {
       godot: godot ? {
