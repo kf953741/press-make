@@ -964,6 +964,7 @@ const RuntimeProjectedEntityRpcSchema = z
 export const GetCreatorSessionStateRequestSchema = z
   .object({
     ...ProjectSessionFields,
+    projectSessionEpoch: SafeNonNegativeIntSchema.optional(),
     syncEntities: z.array(RuntimeProjectedEntityRpcSchema).max(128).optional(),
   })
   .strict();

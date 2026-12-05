@@ -1,4 +1,5 @@
 import { cp, mkdir, mkdtemp, rm } from "node:fs/promises";
+import { copyTrackedWorkspace } from "@pressmake/core";
 import os from "node:os";
 import path from "node:path";
 import {
@@ -59,7 +60,7 @@ export interface WorkspaceCompilationIdentityResult {
  */
 export async function computeWorkspaceCompilationIdentity(
   workspaceDir: string,
-  engine: Pick<EngineAdapter, "id" | "compilerVersion" | "runtimePackVersion">,
+  engine: Pick<EngineAdapter, "id" | "compilerVersion" | "runtimePackVersion" | "getCompilationFingerprint">,
   signal?: AbortSignal,
 ): Promise<WorkspaceCompilationIdentityResult> {
   const relFiles = await listTrackedSourceFiles(workspaceDir, signal);
@@ -84,7 +85,9 @@ export async function computeWorkspaceCompilationIdentity(
 
   const documentHash = sha256Hex(canonicalJson({ schemaVersion: 1, bucket: "document", files: docEntries }));
   const assetSetHash = sha256Hex(canonicalJson({ schemaVersion: 1, bucket: "assets", files: assetEntries }));
-  const codeHash = sha256Hex(canonicalJson({ schemaVersion: 1, bucket: "code", files: codeEntries }));
+  const dependencyFingerprint = await engine.getCompilationFingerprint?.();
+  const codeHash = sha256Hex(canonicalJson({ schemaVersion: 1, bucket: "code", files: codeEntries,
+    ...(dependencyFingerprint ? { dependencyFingerprint } : {}) }));
   const sourceRev = sha256Hex(canonicalJson({ schemaVersion: 1, files: allEntries }));
 
   const inputIdentity = CompilationInputIdentitySchema.parse({
@@ -109,6 +112,9 @@ export class CompilationReceiptCache {
   private readonly entries = new Map<string, CachedCompilationEntry>();
   private readonly maxEntries: number;
   private cacheRootDir: string | null = null;
+  private cacheRootPromise: Promise<string> | null = null;
+  private readonly snapshots = new Map<string, Promise<string>>();
+  private readonly inFlight = new Map<string, Promise<CachedCompilationEntry>>();
   private validateCalls = 0;
   private validateCacheHits = 0;
   private buildCalls = 0;
@@ -133,14 +139,16 @@ export class CompilationReceiptCache {
   }
 
   getReceipt(receiptId: string): CompilationReceipt | null {
-    return this.entries.get(receiptId)?.receipt ?? null;
+    const receipt = this.entries.get(receiptId)?.receipt;
+    return receipt ? structuredClone(receipt) : null;
   }
 
   private async ensureCacheRoot(): Promise<string> {
-    if (!this.cacheRootDir) {
-      this.cacheRootDir = await mkdtemp(path.join(os.tmpdir(), "pm-compile-receipts-"));
-    }
-    return this.cacheRootDir;
+    this.cacheRootPromise ??= mkdtemp(path.join(os.tmpdir(), "pm-compile-receipts-")).then(dir => {
+      this.cacheRootDir = dir;
+      return dir;
+    });
+    return this.cacheRootPromise;
   }
 
   private async evictIfNeeded(): Promise<void> {
@@ -153,27 +161,6 @@ export class CompilationReceiptCache {
         await rm(evicted.cachedArtifactDir, { recursive: true, force: true }).catch(() => {});
       }
     }
-  }
-
-  private async storeVerifiedArtifact(
-    receiptId: string,
-    artifact: BuiltArtifact,
-    signal?: AbortSignal,
-  ): Promise<{ cachedArtifactDir: string; cachedArtifact: BuiltArtifact }> {
-    // Cryptographically verify built output BEFORE caching!
-    await verifyBuiltArtifactOnDisk(artifact, signal);
-    const root = await this.ensureCacheRoot();
-    const cachedArtifactDir = path.join(root, `${receiptId.slice(0, 24)}-${Date.now().toString(36)}`);
-    await mkdir(cachedArtifactDir, { recursive: true });
-    await cp(artifact.outDir, cachedArtifactDir, { recursive: true });
-    const cachedArtifact: BuiltArtifact = {
-      ...artifact,
-      manifest: structuredClone(artifact.manifest),
-      warnings: [...artifact.warnings],
-      outDir: cachedArtifactDir,
-    };
-    await verifyBuiltArtifactOnDisk(cachedArtifact, signal);
-    return { cachedArtifactDir, cachedArtifact };
   }
 
   private async materializeCachedArtifact(
@@ -196,193 +183,142 @@ export class CompilationReceiptCache {
     return materialized;
   }
 
-  async validateWithReceipt(
-    engine: EngineAdapter,
-    workspaceDir: string,
-    limits: RunLimits,
-  ): Promise<{ validation: ValidationReport; receipt: CompilationReceipt; cacheHit: boolean }> {
-    this.validateCalls += 1;
+  private async compile(
+    engine: EngineAdapter, workspaceDir: string, limits: RunLimits,
+  ): Promise<{ entry: CachedCompilationEntry; cacheHit: boolean }> {
+    limits.signal?.throwIfAborted();
     const identity = await computeWorkspaceCompilationIdentity(workspaceDir, engine, limits.signal);
-    const hit = this.entries.get(identity.receiptId);
-    if (hit && hit.receipt.sourceRev === identity.sourceRev) {
-      this.validateCacheHits += 1;
-      return {
-        validation: structuredClone(hit.receipt.validation),
-        receipt: structuredClone(hit.receipt),
-        cacheHit: true,
-      };
+    // Output limits affect eligibility even when a compiled artifact is reused.
+    const key = identity.receiptId;
+    let entry = this.entries.get(key);
+    let cacheHit = Boolean(entry);
+    if (entry?.cachedArtifact) {
+      try { await verifyBuiltArtifactOnDisk(entry.cachedArtifact, limits.signal); }
+      catch (error) {
+        limits.signal?.throwIfAborted();
+        this.entries.delete(key);
+        entry = undefined;
+        cacheHit = false;
+      }
     }
-
-    const validation = await engine.validate(workspaceDir, limits);
-    const receipt = CompilationReceiptSchema.parse({
-      schemaVersion: 1,
-      receiptId: identity.receiptId,
-      inputIdentity: identity.inputIdentity,
-      sourceRev: identity.sourceRev,
-      validation,
-      warnings: [],
-      diagnostics: validation.issues,
-      createdAt: new Date().toISOString(),
-    });
-    this.entries.set(identity.receiptId, { receipt });
-    await this.evictIfNeeded();
-    return { validation, receipt, cacheHit: false };
+    if (!entry) {
+      let pending = this.inFlight.get(key);
+      cacheHit = Boolean(pending);
+      if (!pending) {
+        const snapshotReady = (async () => {
+          const root = await this.ensureCacheRoot();
+          const snapshotDir = await mkdtemp(path.join(root, "source-"));
+          try {
+            await copyTrackedWorkspace(workspaceDir, snapshotDir);
+            const copied = await computeWorkspaceCompilationIdentity(snapshotDir, engine);
+            if (copied.receiptId !== key || copied.sourceRev !== identity.sourceRev) {
+              throw new Error("Compilation inputs changed while capturing snapshot");
+            }
+            return snapshotDir;
+          } catch (error) { await rm(snapshotDir, { recursive: true, force: true }); throw error; }
+        })();
+        this.snapshots.set(key, snapshotReady);
+        pending = (async () => {
+          const snapshotDir = await snapshotReady;
+          const root = await this.ensureCacheRoot();
+          const outDir = await mkdtemp(path.join(root, "artifact-"));
+          try {
+            // Waiter cancellation must not cancel another consumer of the same compilation.
+            const compileLimits = { timeoutMs: 60_000 };
+            let validation: ValidationReport;
+            let artifact: BuiltArtifact | undefined;
+            if (engine.validateAndBuild) {
+              ({ validation, artifact } = await engine.validateAndBuild(snapshotDir, outDir, compileLimits));
+            } else {
+              validation = await engine.validate(snapshotDir, compileLimits);
+              if (validation.ok) artifact = await engine.build(snapshotDir, outDir, compileLimits);
+            }
+            const after = await computeWorkspaceCompilationIdentity(snapshotDir, engine);
+            if (after.receiptId !== key || after.sourceRev !== identity.sourceRev ||
+                (artifact?.builtFromSourceRev && artifact.builtFromSourceRev !== identity.sourceRev)) {
+              throw new Error("Compilation inputs changed during build; receipt discarded");
+            }
+            if (validation.ok && !artifact) throw new Error("Successful compilation produced no artifact");
+            if (artifact) await verifyBuiltArtifactOnDisk(artifact);
+            const receipt = CompilationReceiptSchema.parse({
+              schemaVersion: 1, receiptId: key, inputIdentity: identity.inputIdentity,
+              sourceRev: identity.sourceRev, validation,
+              ...(artifact ? { artifactDigestHex: artifact.artifactDigestHex,
+                artifactDigestLabel: artifact.artifactDigestLabel, artifactManifest: artifact.manifest,
+                buildDurationMs: artifact.durationMs } : {}),
+              warnings: artifact?.warnings ?? [], diagnostics: validation.issues,
+              createdAt: new Date().toISOString(),
+            });
+            const compiled: CachedCompilationEntry = { receipt,
+              ...(artifact ? { cachedArtifact: artifact, cachedArtifactDir: outDir } : {}) };
+            // Transient failures are retryable and never become durable negative cache entries.
+            if (validation.ok) {
+              this.entries.set(key, compiled);
+              await this.evictIfNeeded();
+            } else await rm(outDir, { recursive: true, force: true });
+            return compiled;
+          } catch (error) {
+            await rm(outDir, { recursive: true, force: true });
+            throw error;
+          } finally { await rm(snapshotDir, { recursive: true, force: true }); }
+        })();
+        this.inFlight.set(key, pending);
+        void pending.finally(() => { this.inFlight.delete(key); this.snapshots.delete(key); }).catch(() => {});
+      }
+      // Do not return cancellation until our snapshot is independent of caller-owned staging.
+      await this.snapshots.get(key);
+      entry = await new Promise<CachedCompilationEntry>((resolve, reject) => {
+        const finish = () => { clearTimeout(timer); limits.signal?.removeEventListener("abort", abort); };
+        const abort = () => { finish(); reject(limits.signal?.reason ?? new Error("Compilation waiter cancelled")); };
+        const timer = setTimeout(() => { finish(); reject(new Error("Compilation waiter timed out")); }, limits.timeoutMs);
+        limits.signal?.addEventListener("abort", abort, { once: true });
+        pending.then(value => { finish(); resolve(value); }, error => { finish(); reject(error); });
+        if (limits.signal?.aborted) abort();
+      });
+    }
+    limits.signal?.throwIfAborted();
+    if (entry.cachedArtifact && limits.maxOutputBytes !== undefined &&
+        entry.cachedArtifact.manifest.files.reduce((sum, file) => sum + file.bytes, 0) > limits.maxOutputBytes) {
+      throw new Error("Compiled artifact exceeds maxOutputBytes");
+    }
+    return { entry, cacheHit };
   }
 
-  async buildWithReceipt(
-    engine: EngineAdapter,
-    stagingDir: string,
-    outDir: string,
-    limits: RunLimits,
-  ): Promise<{ artifact: BuiltArtifact; receipt: CompilationReceipt; cacheHit: boolean }> {
-    this.buildCalls += 1;
-    const identity = await computeWorkspaceCompilationIdentity(stagingDir, engine, limits.signal);
-    const hit = this.entries.get(identity.receiptId);
-    if (hit?.cachedArtifact && hit.receipt.sourceRev === identity.sourceRev) {
-      try {
-        const artifact = await this.materializeCachedArtifact(hit.cachedArtifact, outDir, limits.signal);
-        this.buildCacheHits += 1;
-        return { artifact, receipt: structuredClone(hit.receipt), cacheHit: true };
-      } catch {
-        // Cached dir corrupted or pruned externally: fall through to fresh build.
-      }
-    }
-
-    const artifact = await engine.build(stagingDir, outDir, limits);
-    const { cachedArtifactDir, cachedArtifact } = await this.storeVerifiedArtifact(
-      identity.receiptId,
-      artifact,
-      limits.signal,
-    );
-    const validation: ValidationReport = hit?.receipt.validation ?? {
-      ok: true,
-      issues: [],
-      durationMs: artifact.durationMs,
-    };
-    const receipt = CompilationReceiptSchema.parse({
-      schemaVersion: 1,
-      receiptId: identity.receiptId,
-      inputIdentity: identity.inputIdentity,
-      sourceRev: artifact.builtFromSourceRev ?? identity.sourceRev,
-      validation,
-      artifactDigestHex: artifact.artifactDigestHex,
-      artifactDigestLabel: artifact.artifactDigestLabel,
-      artifactManifest: artifact.manifest,
-      buildDurationMs: artifact.durationMs,
-      warnings: [...artifact.warnings],
-      diagnostics: validation.issues,
-      createdAt: new Date().toISOString(),
-    });
-    this.entries.set(identity.receiptId, { receipt, cachedArtifactDir, cachedArtifact });
-    await this.evictIfNeeded();
-    return { artifact, receipt, cacheHit: false };
+  async validateWithReceipt(engine: EngineAdapter, workspaceDir: string, limits: RunLimits):
+    Promise<{ validation: ValidationReport; receipt: CompilationReceipt; cacheHit: boolean }> {
+    this.validateCalls++;
+    const { entry, cacheHit } = await this.compile(engine, workspaceDir, limits);
+    if (cacheHit) this.validateCacheHits++;
+    return { validation: structuredClone(entry.receipt.validation), receipt: structuredClone(entry.receipt), cacheHit };
   }
 
-  /**
-   * Unified validate+build sharing one receipt and (on supported engines) one compiler pass.
-   */
-  async validateAndBuildWithReceipt(
-    engine: EngineAdapter,
-    workspaceDir: string,
-    outDir: string,
-    limits: RunLimits,
-  ): Promise<{
-    validation: ValidationReport;
-    artifact?: BuiltArtifact;
-    receipt: CompilationReceipt;
-    cacheHit: boolean;
-  }> {
-    this.combinedCalls += 1;
-    const identity = await computeWorkspaceCompilationIdentity(workspaceDir, engine, limits.signal);
-    const hit = this.entries.get(identity.receiptId);
-    if (hit && hit.receipt.sourceRev === identity.sourceRev) {
-      if (!hit.receipt.validation.ok) {
-        this.combinedCacheHits += 1;
-        return {
-          validation: structuredClone(hit.receipt.validation),
-          receipt: structuredClone(hit.receipt),
-          cacheHit: true,
-        };
-      }
-      if (hit.cachedArtifact) {
-        try {
-          const artifact = await this.materializeCachedArtifact(hit.cachedArtifact, outDir, limits.signal);
-          this.combinedCacheHits += 1;
-          return {
-            validation: structuredClone(hit.receipt.validation),
-            artifact,
-            receipt: structuredClone(hit.receipt),
-            cacheHit: true,
-          };
-        } catch {
-          // Fall through to clean rebuild if cache artifact disappeared.
-        }
-      }
-    }
+  async buildWithReceipt(engine: EngineAdapter, workspaceDir: string, outDir: string, limits: RunLimits):
+    Promise<{ artifact: BuiltArtifact; receipt: CompilationReceipt; cacheHit: boolean }> {
+    this.buildCalls++;
+    const { entry, cacheHit } = await this.compile(engine, workspaceDir, limits);
+    if (!entry.cachedArtifact || !entry.receipt.validation.ok) throw new Error("Cannot build invalid workspace");
+    const artifact = await this.materializeCachedArtifact(entry.cachedArtifact, outDir, limits.signal);
+    if (cacheHit) this.buildCacheHits++;
+    return { artifact, receipt: structuredClone(entry.receipt), cacheHit };
+  }
 
-    let validation: ValidationReport;
-    let artifact: BuiltArtifact | undefined;
-
-    if (typeof engine.validateAndBuild === "function") {
-      const compiled = await engine.validateAndBuild(workspaceDir, outDir, limits);
-      validation = compiled.validation;
-      artifact = compiled.artifact;
-    } else {
-      validation = await engine.validate(workspaceDir, limits);
-      if (validation.ok) {
-        artifact = await engine.build(workspaceDir, outDir, limits);
-      }
-    }
-
-    let cachedArtifactDir: string | undefined;
-    let cachedArtifact: BuiltArtifact | undefined;
-    if (validation.ok && artifact) {
-      ({ cachedArtifactDir, cachedArtifact } = await this.storeVerifiedArtifact(
-        identity.receiptId,
-        artifact,
-        limits.signal,
-      ));
-    }
-
-    const receipt = CompilationReceiptSchema.parse({
-      schemaVersion: 1,
-      receiptId: identity.receiptId,
-      inputIdentity: identity.inputIdentity,
-      sourceRev: artifact?.builtFromSourceRev ?? identity.sourceRev,
-      validation,
-      ...(artifact
-        ? {
-            artifactDigestHex: artifact.artifactDigestHex,
-            artifactDigestLabel: artifact.artifactDigestLabel,
-            artifactManifest: artifact.manifest,
-            buildDurationMs: artifact.durationMs,
-            warnings: [...artifact.warnings],
-          }
-        : { warnings: [] }),
-      diagnostics: validation.issues,
-      createdAt: new Date().toISOString(),
-    });
-    this.entries.set(identity.receiptId, {
-      receipt,
-      ...(cachedArtifactDir ? { cachedArtifactDir } : {}),
-      ...(cachedArtifact ? { cachedArtifact } : {}),
-    });
-    await this.evictIfNeeded();
-
-    return {
-      validation,
-      ...(artifact ? { artifact } : {}),
-      receipt,
-      cacheHit: false,
-    };
+  async validateAndBuildWithReceipt(engine: EngineAdapter, workspaceDir: string, outDir: string, limits: RunLimits):
+    Promise<{ validation: ValidationReport; artifact?: BuiltArtifact; receipt: CompilationReceipt; cacheHit: boolean }> {
+    this.combinedCalls++;
+    const { entry, cacheHit } = await this.compile(engine, workspaceDir, limits);
+    const artifact = entry.cachedArtifact
+      ? await this.materializeCachedArtifact(entry.cachedArtifact, outDir, limits.signal) : undefined;
+    if (cacheHit) this.combinedCacheHits++;
+    return { validation: structuredClone(entry.receipt.validation), ...(artifact ? { artifact } : {}),
+      receipt: structuredClone(entry.receipt), cacheHit };
   }
 
   async dispose(): Promise<void> {
+    await Promise.allSettled([...this.inFlight.values()]);
     this.entries.clear();
-    if (this.cacheRootDir) {
-      const dir = this.cacheRootDir;
-      this.cacheRootDir = null;
-      await rm(dir, { recursive: true, force: true }).catch(() => {});
-    }
+    if (this.cacheRootPromise) await this.cacheRootPromise;
+    if (this.cacheRootDir) await rm(this.cacheRootDir, { recursive: true, force: true });
+    this.cacheRootDir = null;
+    this.cacheRootPromise = null;
   }
 }

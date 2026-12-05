@@ -32,9 +32,11 @@ import { resolveDeclaredNaturalLanguageEdit } from "./natural-language-edit-rout
 
 export interface HostCreatorSessionBridge {
   requireProject(): OpenProjectSession;
+  assertWritable(ctx: OpenProjectSession): void;
   assertNotClosing(ctx: OpenProjectSession): void;
   assertMatchingProjectId(ctx: OpenProjectSession, projectId: string, sessionId?: string): void;
   requireCreatorSession(): CreatorSession;
+  runCheckpoint(ctx: OpenProjectSession, task: () => Promise<CreatorCheckpointResult>): Promise<CreatorCheckpointResult>;
   submitTuningSave(req: SubmitTuningSaveRequest): Promise<{ committed: boolean; revision?: { revision: number } }>;
 }
 
@@ -48,7 +50,7 @@ export async function getCreatorSessionStateOp(
   bridge.assertMatchingProjectId(ctx, req.projectId, req.projectSessionId);
   const session = bridge.requireCreatorSession();
   if (req.syncEntities && req.syncEntities.length > 0) {
-    return session.syncRuntimeEntities(req.syncEntities, session.getEpoch());
+    return session.syncRuntimeEntities(req.syncEntities, req.projectSessionEpoch ?? -1);
   }
   return session.getSnapshot();
 }
@@ -60,6 +62,7 @@ export async function dispatchEditCommandOp(
   const req = DispatchEditCommandRequestSchema.parse(rawReq);
   const ctx = bridge.requireProject();
   bridge.assertNotClosing(ctx);
+  bridge.assertWritable(ctx);
   bridge.assertMatchingProjectId(ctx, req.projectId, req.projectSessionId);
   const session = bridge.requireCreatorSession();
   return session.dispatchEditCommand(req.command);
@@ -93,6 +96,7 @@ export async function undoEditCommandOp(
   const req = UndoEditCommandRequestSchema.parse(rawReq);
   const ctx = bridge.requireProject();
   bridge.assertNotClosing(ctx);
+  bridge.assertWritable(ctx);
   bridge.assertMatchingProjectId(ctx, req.projectId, req.projectSessionId);
   const session = bridge.requireCreatorSession();
   return session.undo(req.projectSessionEpoch ?? session.getEpoch());
@@ -105,6 +109,7 @@ export async function redoEditCommandOp(
   const req = RedoEditCommandRequestSchema.parse(rawReq);
   const ctx = bridge.requireProject();
   bridge.assertNotClosing(ctx);
+  bridge.assertWritable(ctx);
   bridge.assertMatchingProjectId(ctx, req.projectId, req.projectSessionId);
   const session = bridge.requireCreatorSession();
   return session.redo(req.projectSessionEpoch ?? session.getEpoch());
@@ -117,10 +122,17 @@ export async function createCreatorCheckpointOp(
   const req = CreateCreatorCheckpointRequestSchema.parse(rawReq);
   const ctx = bridge.requireProject();
   bridge.assertNotClosing(ctx);
+  bridge.assertWritable(ctx);
   bridge.assertMatchingProjectId(ctx, req.projectId, req.projectSessionId);
   const session = bridge.requireCreatorSession();
 
-  return session.createCheckpoint({
+  if (req.promoteToRevision) {
+    return { ok: false, documentRevision: session.getDocumentRevision(), committedRevision: null,
+      persistedMs: 0, snapshot: session.getSnapshot(),
+      reason: "Revision promotion is not implemented for complete creator documents; save a draft checkpoint without promotion" };
+  }
+
+  return bridge.runCheckpoint(ctx, () => session.createCheckpoint({
     ...(req.projectSessionEpoch !== undefined ? { projectSessionEpoch: req.projectSessionEpoch } : {}),
     ...(req.label ? { label: req.label } : {}),
     persistToCas: async ({ configDraft, entityPatchOverlay, documentView }) => {
@@ -156,25 +168,9 @@ export async function createCreatorCheckpointOp(
         await rm(tmpDir, { recursive: true, force: true }).catch(() => {});
       }
 
-      let committedRevision: number | null = null;
-      if (req.promoteToRevision) {
-        const proj = ctx.ledger.getProject(ctx.project.projectId);
-        if (proj && Object.keys(configDraft.values).length > 0) {
-          const turnRes = await bridge.submitTuningSave({
-            projectId: ctx.project.projectId,
-            projectSessionId: ctx.projectSessionId,
-            expectedRevision: proj.pointers.previewRev ?? 0,
-            expectedCasVersion: proj.pointers.casVersion,
-            tuningPatch: configDraft.values,
-          });
-          if (turnRes.committed && turnRes.revision) {
-            committedRevision = turnRes.revision.revision;
-          }
-        }
-      }
-      return { ...(sourceRev ? { sourceRev } : {}), committedRevision };
+      return { ...(sourceRev ? { sourceRev } : {}), committedRevision: null };
     },
-  });
+  }));
 }
 
 export async function resolveDeclaredNaturalLanguageEditOp(

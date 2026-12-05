@@ -65,6 +65,58 @@ function makeSessionSnapshot(overrides?: Partial<CreatorSessionSnapshot>): Creat
 }
 
 describe("Workbench Phase 1 CreatorSessionClient & explicit stage bindings", () => {
+  it("does not dispatch a resolved old-project intent into the newly opened project", async () => {
+    let project = { project: { projectId: "proj-1" }, projectSessionId: "sess-1" } as StudioProjectSnapshot;
+    let finish!: (resolution: NaturalLanguageEditResolution) => void;
+    const desktop = {
+      getCreatorSessionState: vi.fn(async () => makeSessionSnapshot()),
+      resolveDeclaredNaturalLanguageEdit: vi.fn(() => new Promise<NaturalLanguageEditResolution>(resolve => { finish = resolve; })),
+      dispatchEditCommand: vi.fn(),
+    } as unknown as PressMakeDesktopBridge;
+    const stage = { getBridgeMode: () => "connected", bridge: { patchObject: vi.fn() } } as unknown as SingleStageController;
+    const client = new CreatorSessionClient({ desktop, stage, getProjectSnapshot: () => project });
+    await client.syncFromProject(project);
+    const pending = client.resolveAndDispatchNaturalLanguage("把卡丁车改成天蓝色");
+    project = { project: { projectId: "proj-2" }, projectSessionId: "sess-2" } as StudioProjectSnapshot;
+    client.reset();
+    finish({ kind: "edit_command", command: { operationId: "late", projectSessionEpoch: 3,
+      expectedDocumentRevision: 1, target: { kind: "material", entityId: "hero-kart" },
+      patch: { color: "#38bdf8" }, source: "chat", applyPolicy: "live" },
+      summary: "late", matchedField: "hero-kart.color", confidence: "exact", usedRemoteModel: false });
+    expect((await pending).handled).toBe(true);
+    expect(desktop.dispatchEditCommand).not.toHaveBeenCalled();
+    expect(client.getSnapshot()).toBeNull();
+  });
+
+  it("serializes slider input and does not overwrite a revision conflict", async () => {
+    let snap = makeSessionSnapshot();
+    const revisions: number[] = [];
+    let conflict = false;
+    const desktop = {
+      getCreatorSessionState: vi.fn(async () => snap),
+      dispatchEditCommand: vi.fn(async ({ command }: { command: EditCommand }) => {
+        revisions.push(command.expectedDocumentRevision);
+        await Promise.resolve();
+        if (conflict) return { result: { status: "rejected", operationId: command.operationId,
+          rejectionCode: "REVISION_CONFLICT", reason: "Concurrent edit", impactScope: "declared_param",
+          documentRevision: snap.documentRevision, requiresBuild: false, applyPolicy: "live" }, snapshot: snap };
+        snap = { ...snap, documentRevision: snap.documentRevision + 1 };
+        return { result: { status: "accepted", operationId: command.operationId, normalizedPatch: command.patch,
+          impactScope: "declared_param", documentRevision: snap.documentRevision, requiresBuild: false,
+          applyPolicy: "live" }, snapshot: snap };
+      }),
+    } as unknown as PressMakeDesktopBridge;
+    const project = { project: { projectId: "proj-1" }, projectSessionId: "sess-1" } as StudioProjectSnapshot;
+    const client = new CreatorSessionClient({ desktop, stage: { getBridgeMode: () => "disconnected" } as unknown as SingleStageController,
+      getProjectSnapshot: () => project });
+    await client.syncFromProject(project);
+    const options = { target: { kind: "param" as const, key: "turnRate" }, source: "slider" as const, coalesceKey: "one-drag" };
+    await Promise.all([client.dispatchEdit({ ...options, patch: { turnRate: 3.5 } }), client.dispatchEdit({ ...options, patch: { turnRate: 4 } })]);
+    expect(revisions).toEqual([1, 2]);
+    conflict = true;
+    expect((await client.dispatchEdit({ ...options, patch: { turnRate: 4.5 } })).ok).toBe(false);
+    expect(desktop.dispatchEditCommand).toHaveBeenCalledTimes(3);
+  });
   it("prefers explicit stage-bridge tuningKeys and assetSlotId over name-similarity guessing", () => {
     const annotatedObj: ProjectedStageObject = {
       objectId: "opaque-node-42",

@@ -25,8 +25,8 @@ afterEach(async () => {
   }
 });
 
-describe("CreatorSession 100-op mixed fault-injection consistency suite", () => {
-  it("maintains 100% document, undo/redo stack, Stage ACK, and restart-reload consistency across 100 mixed ops and injected faults", async () => {
+describe("CreatorSession journal model: 100 mixed operations with an in-process stage mirror", () => {
+  it("persists document and history across close/open and rejects injected conflicts (stage is an in-process model)", async () => {
     const dirA = await makeTempDir("pm-fault-a-");
     const dirB = await makeTempDir("pm-fault-b-");
     const casRootA = await makeTempDir("pm-fault-cas-a-");
@@ -139,7 +139,7 @@ describe("CreatorSession 100-op mixed fault-injection consistency suite", () => 
         });
         const afterRestart = sessionA.getSnapshot();
         expect(afterRestart.documentRevision).toBe(beforeRestart.documentRevision);
-        expect(afterRestart.lastStageAckRevision).toBe(beforeRestart.lastStageAckRevision);
+        expect(afterRestart.lastStageAckRevision).toBe(0);
         expect(afterRestart.undoCount).toBe(beforeRestart.undoCount);
         expect(afterRestart.redoCount).toBe(beforeRestart.redoCount);
         expect(afterRestart.documentView.values).toEqual(beforeRestart.documentView.values);
@@ -197,6 +197,8 @@ describe("CreatorSession 100-op mixed fault-injection consistency suite", () => 
         const ackRes = await sessionA.ackStageRevision({
           projectSessionEpoch: activeEpoch,
           appliedRevision: ack.appliedRevision,
+          operationId: ack.operationId,
+          entityId: ack.entityId,
           ok: ack.ok,
           appliedProps: ack.appliedProps,
           applyPolicy: ack.applyPolicy,
@@ -211,6 +213,8 @@ describe("CreatorSession 100-op mixed fault-injection consistency suite", () => 
         const ackRes = await sessionA.ackStageRevision({
           projectSessionEpoch: activeEpoch,
           appliedRevision: ack.appliedRevision,
+          operationId: ack.operationId,
+          entityId: ack.entityId,
           ok: ack.ok,
           appliedProps: ack.appliedProps,
           applyPolicy: ack.applyPolicy,
@@ -247,6 +251,8 @@ describe("CreatorSession 100-op mixed fault-injection consistency suite", () => 
         await sessionA.ackStageRevision({
           projectSessionEpoch: activeEpoch,
           appliedRevision: ack.appliedRevision,
+          operationId: ack.operationId,
+          entityId: ack.entityId,
           ok: ack.ok,
           appliedProps: ack.appliedProps,
           applyPolicy: ack.applyPolicy,
@@ -279,6 +285,7 @@ describe("CreatorSession 100-op mixed fault-injection consistency suite", () => 
         await sessionA.ackStageRevision({
           projectSessionEpoch: activeEpoch,
           appliedRevision: ack.appliedRevision,
+          operationId: ack.operationId,
           ok: ack.ok,
           entityId: "hero-kart",
           appliedProps: ack.appliedProps,
@@ -304,6 +311,7 @@ describe("CreatorSession 100-op mixed fault-injection consistency suite", () => 
           await sessionA.ackStageRevision({
             projectSessionEpoch: activeEpoch,
             appliedRevision: ack.appliedRevision,
+          operationId: ack.operationId,
             ok: ack.ok,
             entityId: ack.entityId,
             appliedProps: ack.appliedProps,
@@ -338,6 +346,7 @@ describe("CreatorSession 100-op mixed fault-injection consistency suite", () => 
         await sessionA.ackStageRevision({
           projectSessionEpoch: activeEpoch,
           appliedRevision: ack.appliedRevision,
+          operationId: ack.operationId,
           ok: ack.ok,
           entityId: "main-camera",
           appliedProps: ack.appliedProps,
@@ -371,8 +380,8 @@ describe("CreatorSession 100-op mixed fault-injection consistency suite", () => 
     const afterReload = reloaded.getSnapshot();
 
     expect(afterReload.documentRevision).toBe(finalBeforeReload.documentRevision);
-    expect(afterReload.activeRuntimeRevision).toBe(finalBeforeReload.activeRuntimeRevision);
-    expect(afterReload.lastStageAckRevision).toBe(finalBeforeReload.lastStageAckRevision);
+    expect(afterReload.activeRuntimeRevision).toBe(0);
+    expect(afterReload.lastStageAckRevision).toBe(0);
     expect(afterReload.undoCount).toBe(finalBeforeReload.undoCount);
     expect(afterReload.redoCount).toBe(finalBeforeReload.redoCount);
     expect(afterReload.documentView.values).toEqual(finalBeforeReload.documentView.values);

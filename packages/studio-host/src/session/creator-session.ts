@@ -3,6 +3,7 @@ import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import {
   AssetsManifestSchema,
+  canonicalJson,
   CreatorCheckpointResultSchema,
   CreatorSessionSnapshotSchema,
   EditCommandResultSchema,
@@ -33,6 +34,8 @@ import {
   type TuningParamSpec,
 } from "@pressmake/protocol";
 
+import { computeTrackedSourceDigest } from "@pressmake/protocol/node";
+
 const SESSION_SUBDIR = path.join(".pressmake", "creator-session");
 const JOURNAL_FILE = "journal.json";
 const CONFIG_DRAFT_FILE = "config.draft.json";
@@ -51,6 +54,7 @@ interface UndoStackEntry {
 interface PersistedCreatorSessionJournal {
   readonly schemaVersion: 1;
   readonly projectId: string;
+  readonly baseSourceRev?: string;
   readonly documentRevision: number;
   readonly activeRuntimeRevision: number;
   readonly lastStageAckRevision: number;
@@ -60,6 +64,8 @@ interface PersistedCreatorSessionJournal {
   readonly undoStack: UndoStackEntry[];
   readonly redoStack: UndoStackEntry[];
   readonly entityPatchOverlay: Record<string, Record<string, EditPatchValue>>;
+  readonly processedOpFingerprints?: Array<[string, string]>;
+  readonly processedOpResults?: Array<[string, EditCommandResult]>;
   readonly updatedAt: string;
 }
 
@@ -255,8 +261,9 @@ async function tryReadJson<T>(filePath: string): Promise<T | null> {
   try {
     const raw = await readFile(filePath, "utf8");
     return JSON.parse(raw) as T;
-  } catch {
-    return null;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw error;
   }
 }
 
@@ -289,6 +296,7 @@ export class CreatorSession {
   private readonly projectSessionId?: string;
   private readonly projectSessionEpoch: number;
 
+  private baseSourceRev: string;
   private baseConfig: GameConfig;
   private documentView: EditableDocumentView;
   private documentRevision: number;
@@ -299,10 +307,33 @@ export class CreatorSession {
   private undoStack: UndoStackEntry[] = [];
   private redoStack: UndoStackEntry[] = [];
   private entityPatchOverlay: Record<string, Record<string, EditPatchValue>> = {};
+  private readonly processedOpFingerprints = new Map<string, string>();
   private readonly processedOpResults = new Map<string, EditCommandResult>();
   private readonly listeners = new Set<(snapshot: CreatorSessionSnapshot) => void>();
   private persistChain: Promise<void> = Promise.resolve();
   private closed = false;
+  private mutationChain: Promise<unknown> = Promise.resolve();
+
+  private serialize<T>(task: () => Promise<T>): Promise<T> {
+    const run = this.mutationChain.then(async () => {
+      const saved = { documentView: structuredClone(this.documentView), documentRevision: this.documentRevision,
+        activeRuntimeRevision: this.activeRuntimeRevision, lastStageAckRevision: this.lastStageAckRevision,
+        dirty: this.dirty, lastCheckpointId: this.lastCheckpointId, baseConfig: structuredClone(this.baseConfig),
+        undoStack: structuredClone(this.undoStack), redoStack: structuredClone(this.redoStack),
+        entityPatchOverlay: structuredClone(this.entityPatchOverlay), processed: new Map(this.processedOpResults), fingerprints: new Map(this.processedOpFingerprints) };
+      try { return await task(); } catch (error) {
+        const { processed, fingerprints, ...state } = saved;
+        Object.assign(this, state);
+        this.processedOpFingerprints.clear();
+        for (const [key, value] of fingerprints) this.processedOpFingerprints.set(key, value);
+        this.processedOpResults.clear();
+        for (const [key, value] of saved.processed) this.processedOpResults.set(key, value);
+        throw error;
+      }
+    });
+    this.mutationChain = run.catch(() => {});
+    return run;
+  }
 
   private constructor(params: {
     workspaceDir: string;
@@ -310,6 +341,7 @@ export class CreatorSession {
     projectSessionId?: string;
     projectSessionEpoch: number;
     syncWorkspaceConfig: boolean;
+    baseSourceRev: string;
     baseConfig: GameConfig;
     documentView: EditableDocumentView;
     documentRevision: number;
@@ -320,6 +352,8 @@ export class CreatorSession {
     undoStack: UndoStackEntry[];
     redoStack: UndoStackEntry[];
     entityPatchOverlay: Record<string, Record<string, EditPatchValue>>;
+    processedOpResults?: Array<[string, EditCommandResult]>;
+    processedOpFingerprints?: Array<[string, string]>;
   }) {
     this.workspaceDir = params.workspaceDir;
     this.sessionDir = path.join(params.workspaceDir, SESSION_SUBDIR);
@@ -327,6 +361,7 @@ export class CreatorSession {
     this.projectId = params.projectId;
     if (params.projectSessionId) this.projectSessionId = params.projectSessionId;
     this.projectSessionEpoch = params.projectSessionEpoch;
+    this.baseSourceRev = params.baseSourceRev;
     this.baseConfig = structuredClone(params.baseConfig);
     this.documentView = cloneDocumentView(params.documentView);
     this.documentRevision = params.documentRevision;
@@ -337,9 +372,14 @@ export class CreatorSession {
     this.undoStack = structuredClone(params.undoStack);
     this.redoStack = structuredClone(params.redoStack);
     this.entityPatchOverlay = structuredClone(params.entityPatchOverlay);
+    for (const [key, fingerprint] of params.processedOpFingerprints ?? []) this.processedOpFingerprints.set(key, fingerprint);
+    for (const [key, result] of params.processedOpResults ?? []) {
+      this.processedOpResults.set(key, EditCommandResultSchema.parse(result));
+    }
   }
 
   static async open(options: CreatorSessionOpenOptions): Promise<CreatorSession> {
+    const baseSourceRev = await computeTrackedSourceDigest(options.workspaceDir);
     const rawConfig = await tryReadJson<unknown>(path.join(options.workspaceDir, "src", "config.json"));
     const parsedConfig = rawConfig
       ? GameConfigSchema.parse(rawConfig)
@@ -397,7 +437,8 @@ export class CreatorSession {
     if (
       persisted &&
       persisted.schemaVersion === 1 &&
-      persisted.projectId === options.projectId
+      persisted.projectId === options.projectId &&
+      persisted.baseSourceRev === baseSourceRev
     ) {
       const parsedView = EditableDocumentViewSchema.safeParse(persisted.documentView);
       if (parsedView.success) {
@@ -416,13 +457,17 @@ export class CreatorSession {
           ...(options.projectSessionId ? { projectSessionId: options.projectSessionId } : {}),
           projectSessionEpoch: options.projectSessionEpoch,
           syncWorkspaceConfig: options.syncWorkspaceConfig === true,
+          baseSourceRev,
           baseConfig: parsedConfig,
           documentView: mergedView,
           documentRevision: Math.max(0, persisted.documentRevision),
-          activeRuntimeRevision: Math.max(0, persisted.activeRuntimeRevision),
-          lastStageAckRevision: Math.max(0, persisted.lastStageAckRevision),
+          // A new epoch has no attached runtime. Historical ACKs cannot certify a new stage instance.
+          activeRuntimeRevision: 0,
+          lastStageAckRevision: 0,
           dirty: Boolean(persisted.dirty),
           lastCheckpointId: persisted.lastCheckpointId ?? null,
+          processedOpResults: persisted.processedOpResults ?? [],
+          processedOpFingerprints: persisted.processedOpFingerprints ?? [],
           undoStack: Array.isArray(persisted.undoStack) ? persisted.undoStack : [],
           redoStack: Array.isArray(persisted.redoStack) ? persisted.redoStack : [],
           entityPatchOverlay:
@@ -433,12 +478,17 @@ export class CreatorSession {
       }
     }
 
+    if (persisted) {
+      // Preserve old drafts for recovery when a legacy turn/rollback changes their baseline.
+      await rename(journalPath, path.join(path.dirname(journalPath), `journal-before-source-change-${randomUUID()}.json`));
+    }
     const session = new CreatorSession({
       workspaceDir: options.workspaceDir,
       projectId: options.projectId,
       ...(options.projectSessionId ? { projectSessionId: options.projectSessionId } : {}),
       projectSessionEpoch: options.projectSessionEpoch,
       syncWorkspaceConfig: options.syncWorkspaceConfig === true,
+      baseSourceRev,
       baseConfig: parsedConfig,
       documentView: defaultDoc,
       documentRevision: 0,
@@ -467,6 +517,10 @@ export class CreatorSession {
 
   isClosed(): boolean {
     return this.closed;
+  }
+
+  async drain(): Promise<void> {
+    await this.mutationChain;
   }
 
   close(): void {
@@ -527,7 +581,11 @@ export class CreatorSession {
    * Merges runtime-projected entities (from `stage-bridge`) into the document view
    * while preserving persisted draft overrides on top.
    */
-  async syncRuntimeEntities(
+  syncRuntimeEntities(entities: readonly RuntimeProjectedEntityInput[], projectSessionEpoch = this.projectSessionEpoch): Promise<CreatorSessionSnapshot> {
+    return this.serialize(() => this.syncRuntimeEntitiesLocked(entities, projectSessionEpoch));
+  }
+
+  private async syncRuntimeEntitiesLocked(
     entities: readonly RuntimeProjectedEntityInput[],
     projectSessionEpoch = this.projectSessionEpoch,
   ): Promise<CreatorSessionSnapshot> {
@@ -615,7 +673,11 @@ export class CreatorSession {
     return { result, snapshot: this.getSnapshot() };
   }
 
-  async dispatchEditCommand(rawCmd: EditCommandInput): Promise<DispatchEditCommandResponse> {
+  dispatchEditCommand(rawCmd: EditCommandInput): Promise<DispatchEditCommandResponse> {
+    return this.serialize(() => this.dispatchEditCommandLocked(rawCmd));
+  }
+
+  private async dispatchEditCommandLocked(rawCmd: EditCommandInput): Promise<DispatchEditCommandResponse> {
     const startMs = performance.now();
     const parsed = EditCommandSchema.safeParse(rawCmd);
     if (!parsed.success) {
@@ -649,6 +711,9 @@ export class CreatorSession {
 
     const existing = this.processedOpResults.get(cmd.operationId);
     if (existing) {
+      if (this.processedOpFingerprints.get(cmd.operationId) !== this.commandFingerprint(cmd)) {
+        return this.reject(cmd.operationId, "INVALID_PATCH_VALUE", "operationId was already used for a different command", scope, cmd.applyPolicy);
+      }
       return { result: existing, snapshot: this.getSnapshot() };
     }
 
@@ -663,6 +728,10 @@ export class CreatorSession {
     }
 
     return this.applyValidatedCommand(cmd, { recordHistory: true, startMs });
+  }
+
+  private commandFingerprint(cmd: EditCommand): string {
+    return canonicalJson({ target: cmd.target, patch: cmd.patch, applyPolicy: cmd.applyPolicy });
   }
 
   private async applyValidatedCommand(
@@ -725,42 +794,9 @@ export class CreatorSession {
         }
       }
     } else if (cmd.target.kind === "asset_slot") {
-      const slotTarget = cmd.target;
-      const slotIdx = nextSlots.findIndex((s) => s.slotId === slotTarget.slotId);
-      const boundEntity = slotTarget.entityId
-        ? nextEntities.find((e) => e.entityId === slotTarget.entityId)
-        : nextEntities.find((e) => e.assetSlotId === slotTarget.slotId);
-      if (slotIdx < 0 && !boundEntity) {
-        return this.reject(
-          cmd.operationId,
-          "UNDECLARED_TARGET",
-          `Undeclared asset slot "${slotTarget.slotId}"`,
-          "unknown",
-          cmd.applyPolicy,
-        );
-      }
-      const allowedSlotFields = new Set(["adoptedPath", "adoptedHash", "label"]);
-      const slot = slotIdx >= 0 ? nextSlots[slotIdx]! : null;
-      for (const [key, rawVal] of Object.entries(cmd.patch)) {
-        if (!allowedSlotFields.has(key) || typeof rawVal !== "string" || !rawVal.trim()) {
-          return this.reject(
-            cmd.operationId,
-            "INVALID_PATCH_VALUE",
-            `Invalid asset_slot patch field "${key}"`,
-            scope,
-            cmd.applyPolicy,
-          );
-        }
-        const cleanVal = rawVal.trim();
-        if (slot) {
-          const prev = (slot as Record<string, string>)[key] ?? "";
-          inversePatch[key] = prev;
-          (slot as Record<string, string>)[key] = cleanVal;
-        } else {
-          inversePatch[key] = null;
-        }
-        normalizedPatch[key] = cleanVal;
-      }
+      // Asset adoption must verify bytes, provenance and slot contracts through the existing pipeline.
+      return this.reject(cmd.operationId, "UNDECLARED_TARGET",
+        "Asset slots require verified asset adoption; raw path/hash patches are unsupported", "asset_slot", cmd.applyPolicy);
     } else {
       // entity_prop | camera | material | transform
       const resolvedEntityId =
@@ -807,7 +843,7 @@ export class CreatorSession {
           }
           // Mirror into config values when the key is also a declared tuning spec.
           const mirroredParam = paramSpecByKey.get(key);
-          if (mirroredParam && (typeof sanitized.value === "number" || typeof sanitized.value === "boolean")) {
+          if (mirroredParam && entity.tuningKeys.includes(key) && (typeof sanitized.value === "number" || typeof sanitized.value === "boolean")) {
             nextValues[key] = sanitized.value;
           }
           continue;
@@ -876,7 +912,10 @@ export class CreatorSession {
         coalesced: true,
         persistedMs: Math.round((performance.now() - opts.startMs) * 100) / 100,
       });
+      this.processedOpFingerprints.set(cmd.operationId, this.commandFingerprint(cmd));
       this.processedOpResults.set(cmd.operationId, result);
+      if (opts.recordHistory) await this.persistAtomic();
+      result.persistedMs = Math.round((performance.now() - opts.startMs) * 100) / 100;
       return { result, snapshot: this.getSnapshot() };
     }
 
@@ -950,7 +989,6 @@ export class CreatorSession {
       this.redoStack = [];
     }
 
-    await this.persistAtomic();
     const persistedMs = Math.round((performance.now() - opts.startMs) * 100) / 100;
 
     const result = EditCommandResultSchema.parse({
@@ -965,12 +1003,21 @@ export class CreatorSession {
       ...(coalesced ? { coalesced: true } : {}),
       persistedMs,
     });
+    this.processedOpFingerprints.set(cmd.operationId, this.commandFingerprint(cmd));
     this.processedOpResults.set(cmd.operationId, result);
-    this.emitSnapshot();
+    if (opts.recordHistory) {
+      await this.persistAtomic();
+      result.persistedMs = Math.round((performance.now() - opts.startMs) * 100) / 100;
+      this.emitSnapshot();
+    }
     return { result, snapshot: this.getSnapshot() };
   }
 
-  async undo(
+  undo(projectSessionEpoch = this.projectSessionEpoch): Promise<DispatchEditCommandResponse & { appliedCommand?: EditCommand }> {
+    return this.serialize(() => this.undoLocked(projectSessionEpoch));
+  }
+
+  private async undoLocked(
     projectSessionEpoch = this.projectSessionEpoch,
   ): Promise<DispatchEditCommandResponse & { appliedCommand?: EditCommand }> {
     const startMs = performance.now();
@@ -1012,7 +1059,11 @@ export class CreatorSession {
     };
   }
 
-  async redo(
+  redo(projectSessionEpoch = this.projectSessionEpoch): Promise<DispatchEditCommandResponse & { appliedCommand?: EditCommand }> {
+    return this.serialize(() => this.redoLocked(projectSessionEpoch));
+  }
+
+  private async redoLocked(
     projectSessionEpoch = this.projectSessionEpoch,
   ): Promise<DispatchEditCommandResponse & { appliedCommand?: EditCommand }> {
     const startMs = performance.now();
@@ -1054,7 +1105,11 @@ export class CreatorSession {
     };
   }
 
-  async ackStageRevision(input: AckStageRevisionInput): Promise<AckStageRevisionResult> {
+  ackStageRevision(input: AckStageRevisionInput): Promise<AckStageRevisionResult> {
+    return this.serialize(() => this.ackStageRevisionLocked(input));
+  }
+
+  private async ackStageRevisionLocked(input: AckStageRevisionInput): Promise<AckStageRevisionResult> {
     const ack = StagePatchAckSchema.parse({
       ok: input.ok,
       ...(input.operationId ? { operationId: input.operationId } : {}),
@@ -1096,6 +1151,17 @@ export class CreatorSession {
       };
     }
 
+    const accepted = ack.operationId ? this.processedOpResults.get(ack.operationId) : undefined;
+    const target = accepted?.inverseCommand?.target;
+    const expectedEntity = target && target.kind !== "param" && target.kind !== "asset_slot"
+      ? (target.kind === "camera" ? target.entityId ?? target.cameraId ?? this.documentView.cameraEntityId : target.entityId) : undefined;
+    if ((expectedEntity && expectedEntity !== ack.entityId) || !accepted || accepted.status !== "accepted" || accepted.documentRevision !== ack.appliedRevision ||
+        accepted.applyPolicy !== ack.applyPolicy ||
+        Object.keys(accepted.normalizedPatch ?? {}).length !== Object.keys(ack.appliedProps).length ||
+        Object.entries(accepted.normalizedPatch ?? {}).some(([key, value]) => !Object.is(value, ack.appliedProps[key]))) {
+      return { accepted: false, reason: "ACK_COMMAND_MISMATCH", ack, snapshot: this.getSnapshot() };
+    }
+
     const changed =
       ack.appliedRevision !== this.lastStageAckRevision ||
       (ack.applyPolicy === "live" && ack.appliedRevision !== this.activeRuntimeRevision);
@@ -1111,7 +1177,11 @@ export class CreatorSession {
     return { accepted: true, ack, snapshot: this.getSnapshot() };
   }
 
-  async createCheckpoint(opts: CreateCheckpointOptions = {}): Promise<CreatorCheckpointResult> {
+  createCheckpoint(opts: CreateCheckpointOptions = {}): Promise<CreatorCheckpointResult> {
+    return this.serialize(() => this.createCheckpointLocked(opts));
+  }
+
+  private async createCheckpointLocked(opts: CreateCheckpointOptions): Promise<CreatorCheckpointResult> {
     const startMs = performance.now();
     if (this.closed) {
       return CreatorCheckpointResultSchema.parse({
@@ -1198,6 +1268,7 @@ export class CreatorSession {
     const journal: PersistedCreatorSessionJournal = {
       schemaVersion: 1,
       projectId: this.projectId,
+      baseSourceRev: this.baseSourceRev,
       documentRevision: this.documentRevision,
       activeRuntimeRevision: this.activeRuntimeRevision,
       lastStageAckRevision: this.lastStageAckRevision,
@@ -1207,17 +1278,21 @@ export class CreatorSession {
       undoStack: structuredClone(this.undoStack),
       redoStack: structuredClone(this.redoStack),
       entityPatchOverlay: structuredClone(this.entityPatchOverlay),
+      processedOpResults: [...this.processedOpResults],
+      processedOpFingerprints: [...this.processedOpFingerprints],
       updatedAt: new Date().toISOString(),
     };
     const configDraft = this.getConfigDraft();
+    // Derived files are not recovery authority. Commit the complete journal last so
+    // a failed auxiliary write cannot leave a durable command that was reported failed.
     await Promise.all([
-      atomicWriteJson(path.join(this.sessionDir, JOURNAL_FILE), journal),
       atomicWriteJson(path.join(this.sessionDir, CONFIG_DRAFT_FILE), configDraft),
       atomicWriteJson(path.join(this.sessionDir, ENTITY_PATCHES_FILE), this.entityPatchOverlay),
       ...(this.syncWorkspaceConfig
         ? [atomicWriteJson(path.join(this.workspaceDir, "src", "config.json"), configDraft)]
         : []),
     ]);
+    await atomicWriteJson(path.join(this.sessionDir, JOURNAL_FILE), journal);
   }
 
   private persistAtomic(): Promise<void> {

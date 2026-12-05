@@ -977,6 +977,16 @@ describe("createOriginalThreeGame", () => {
     expect(badAck.ok).toBe(false);
     expect(badAck.appliedRevision).toBe(4);
 
+    const staleAck = game.applyObjectPatch("ceramic-vase", { scale: 0.5 }, { documentRevision: 2 });
+    expect(staleAck.ok).toBe(false);
+    expect(vaseMesh.scale.x).toBeCloseTo(1.4);
+    const queued = game.applyObjectPatch("ceramic-vase", { scale: 2 }, { documentRevision: 5, applyPolicy: "next_restart" });
+    expect(queued).toMatchObject({ ok: true, applyPolicy: "next_restart" });
+    expect(vaseMesh.scale.x).toBeCloseTo(1.4);
+    expect(game.tick).toBe(10);
+    game.restart();
+    expect(vaseMesh.scale.x).toBeCloseTo(2);
+
     game.dispose();
   });
 });

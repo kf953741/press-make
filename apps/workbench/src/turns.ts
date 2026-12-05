@@ -1751,22 +1751,24 @@ export function createTurnController(context: TurnControllerContext) {
         raw,
         selectedObj?.objectId ?? null,
       );
+      if (projectState.snapshot?.projectSessionId !== snap.projectSessionId) return;
       if (nlOutcome.handled) {
         onStarted();
         shell.updateStatusChrome();
         context.tuning.renderTuningPanel();
         const rev = nlOutcome.outcome?.snapshot?.documentRevision ?? 0;
         const acked = nlOutcome.outcome?.stageAck?.ok;
-        context.stream.addNote("agent", `已实时应用：${nlOutcome.summary ?? raw}。`, {
+        context.stream.addNote("agent", `${nlOutcome.outcome?.ok ? "已保存实时编辑" : "实时编辑未应用"}：${nlOutcome.summary ?? raw}。`, {
           subtext: acked
             ? `零编码回合 · 舞台已实时确认 r${nlOutcome.outcome?.stageAck?.appliedRevision ?? rev}（⌘Z 可即时撤销）。`
-            : `零编码回合 · 已持久化草稿 r${rev}（⌘Z 可即时撤销）。`,
+            : nlOutcome.outcome?.ok ? `零编码回合 · 已持久化草稿 r${rev}（⌘Z 可即时撤销）。`
+              : nlOutcome.outcome?.reason ?? "编辑未应用，请重试。",
         });
         return;
       }
     }
 
-    const directTuning = localState.composerMode === "execute" && snap.config && !selectedObj && attachments.length === 0
+    const directTuning = !context.creatorSession?.isSupported() && localState.composerMode === "execute" && snap.config && !selectedObj && attachments.length === 0
       ? parseDirectTuning(raw, snap.config.specs, tuningState.draftValues)
       : undefined;
     if (context.settings.isAiReady() && !directTuning) {
@@ -1790,7 +1792,7 @@ export function createTurnController(context: TurnControllerContext) {
       return;
     }
 
-    if (snap.config && attachments.length === 0 && !selectedObj) {
+    if (!context.creatorSession?.isSupported() && snap.config && attachments.length === 0 && !selectedObj) {
       const specs = snap.config.specs;
       const patch = directTuning ?? parseZeroKeyTuning(raw, specs, tuningState.draftValues);
       const keys = Object.keys(patch);

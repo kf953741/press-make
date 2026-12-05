@@ -82,9 +82,13 @@ export class StageObjectInspectorPanel {
   }
 
   render(obj: ProjectedStageObject | null): void {
+    const sameObject = this.currentObject?.objectId === obj?.objectId;
     this.currentObject = obj;
     const root = this.opts.container;
     if (!root) return;
+    const focused = document.activeElement;
+    if (sameObject && obj && focused instanceof HTMLInputElement && root.contains(focused) &&
+        (focused.type === "range" || focused.type === "color")) return;
 
     if (!obj) {
       root.classList.add("hidden");

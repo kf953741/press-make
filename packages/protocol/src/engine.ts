@@ -83,6 +83,8 @@ export interface EngineAdapter {
   readonly id: EngineId;
   readonly displayName: string;
   readonly compilerVersion?: string;
+  /** Content identity of installed compiler adapter and runtime dependencies. */
+  getCompilationFingerprint?(): Promise<string>;
   readonly runtimePackVersion?: string;
   detectEnvironment?(): Promise<EngineEnvironmentStatus>;
   scaffold(targetDir: string, skeletonId: string, projectName: string): Promise<void>;

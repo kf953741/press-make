@@ -19,6 +19,7 @@ import type {
 
 export interface CreatorSessionClientOptions {
   readonly desktop: PressMakeDesktopBridge;
+  readonly canEdit?: () => boolean;
   readonly stage: SingleStageController;
   readonly getProjectSnapshot: () => StudioProjectSnapshot | null;
 }
@@ -31,6 +32,8 @@ export interface ClientDispatchEditOptions {
   readonly coalesceKey?: string;
   readonly label?: string;
   readonly operationId?: string;
+  readonly expectedDocumentRevision?: number;
+  readonly projectSessionEpoch?: number;
 }
 
 export interface ClientDispatchEditOutcome {
@@ -66,6 +69,22 @@ export class CreatorSessionClient {
   private boundSessionId: string | null = null;
   private lastSyncedEntitySig = "";
   private syncSeq = 0;
+  private mutationChain: Promise<unknown> = Promise.resolve();
+
+  private serialize(task: () => Promise<ClientDispatchEditOutcome>): Promise<ClientDispatchEditOutcome> {
+    const next = this.mutationChain.then(task).catch((error: unknown) => ({
+      ok: false, reason: error instanceof Error ? error.message : String(error),
+    }));
+    this.mutationChain = next.catch(() => {});
+    return next;
+  }
+
+  private isCurrent(project: StudioProjectSnapshot, epoch?: number): boolean {
+    const current = this.opts.getProjectSnapshot();
+    return current?.projectSessionId === project.projectSessionId &&
+      current.project.projectId === project.project.projectId &&
+      (epoch === undefined || this.snapshot?.projectSessionEpoch === epoch);
+  }
   private readonly listeners = new Set<(snap: CreatorSessionSnapshot | null) => void>();
 
   constructor(private readonly opts: CreatorSessionClientOptions) {}
@@ -82,6 +101,9 @@ export class CreatorSessionClient {
   }
 
   private setSnapshot(next: CreatorSessionSnapshot | null): void {
+    if (next && this.snapshot && next.projectSessionId === this.snapshot.projectSessionId &&
+        (next.projectSessionEpoch < this.snapshot.projectSessionEpoch ||
+        (next.projectSessionEpoch === this.snapshot.projectSessionEpoch && next.documentRevision < this.snapshot.documentRevision))) return;
     this.snapshot = next;
     for (const listener of this.listeners) {
       try {
@@ -144,6 +166,7 @@ export class CreatorSessionClient {
     const seq = ++this.syncSeq;
     const sessionId = projectSnap.projectSessionId;
     if (this.boundSessionId !== sessionId) {
+      this.setSnapshot(null);
       this.boundSessionId = sessionId;
       this.lastSyncedEntitySig = "";
     }
@@ -152,7 +175,7 @@ export class CreatorSessionClient {
         projectId: projectSnap.project.projectId,
         projectSessionId: sessionId,
       });
-      if (seq !== this.syncSeq || this.boundSessionId !== sessionId) return this.snapshot;
+      if (seq !== this.syncSeq || this.boundSessionId !== sessionId || !this.isCurrent(projectSnap)) return this.snapshot;
       this.setSnapshot(next);
       return next;
     } catch {
@@ -163,6 +186,8 @@ export class CreatorSessionClient {
   async syncStageProjection(projection: StageProjectionSnapshot): Promise<CreatorSessionSnapshot | null> {
     const projectSnap = this.opts.getProjectSnapshot();
     if (!projectSnap || !this.isSupported() || projection.objects.length === 0) return this.snapshot;
+    if (!this.snapshot || this.boundSessionId !== projectSnap.projectSessionId) await this.syncFromProject(projectSnap);
+    if (!this.isCurrent(projectSnap) || !this.snapshot) return this.snapshot;
 
     const annotated = projection.objects.filter(
       (o) =>
@@ -185,12 +210,12 @@ export class CreatorSessionClient {
     if (sig === this.lastSyncedEntitySig && this.snapshot) {
       return this.snapshot;
     }
-    this.lastSyncedEntitySig = sig;
-
+    const epoch = this.snapshot?.projectSessionEpoch;
     try {
       const next = await this.opts.desktop.getCreatorSessionState!({
         projectId: projectSnap.project.projectId,
         projectSessionId: projectSnap.projectSessionId,
+        ...(epoch !== undefined ? { projectSessionEpoch: epoch } : {}),
         syncEntities: annotated.map((o) => ({
           objectId: o.objectId,
           ...(o.sceneId ? { sceneId: o.sceneId } : {}),
@@ -204,9 +229,8 @@ export class CreatorSessionClient {
           ...(o.aliases ? { aliases: o.aliases } : {}),
         })),
       });
-      if (this.opts.getProjectSnapshot()?.projectSessionId !== projectSnap.projectSessionId) {
-        return this.snapshot;
-      }
+      if (!this.isCurrent(projectSnap, epoch)) return this.snapshot;
+      this.lastSyncedEntitySig = sig;
       this.setSnapshot(next);
       return next;
     } catch {
@@ -221,7 +245,8 @@ export class CreatorSessionClient {
     normalizedPatch: Record<string, EditPatchValue>,
     meta: { documentRevision: number; operationId: string; applyPolicy: EditCommandApplyPolicy },
   ): Promise<StagePatchAck | null> {
-    if (this.opts.stage.getBridgeMode() !== "connected") return null;
+    if (!this.isCurrent(projectSnap, sessionSnap.projectSessionEpoch) ||
+        this.opts.stage.getBridgeMode() !== "connected") return null;
 
     let stageAck: StagePatchAck | null = null;
     if (target.kind === "param") {
@@ -233,15 +258,6 @@ export class CreatorSessionClient {
         const res = await this.opts.stage.bridge.tune(tuningPatch, meta);
         if (res?.ack) {
           stageAck = res.ack;
-        } else if (res && res.appliedKeys.length > 0) {
-          stageAck = {
-            ok: true,
-            operationId: meta.operationId,
-            appliedRevision: meta.documentRevision,
-            entityId: "__tuning__",
-            appliedProps: Object.fromEntries(res.appliedKeys.map((k) => [k, res.tuning?.[k] ?? tuningPatch[k]!])),
-            applyPolicy: meta.applyPolicy,
-          };
         }
       }
     } else if (
@@ -270,7 +286,7 @@ export class CreatorSessionClient {
       }
     }
 
-    if (stageAck && typeof this.opts.desktop.ackStageRevision === "function") {
+    if (stageAck && this.isCurrent(projectSnap, sessionSnap.projectSessionEpoch) && typeof this.opts.desktop.ackStageRevision === "function") {
       try {
         const acked = await this.opts.desktop.ackStageRevision({
           projectId: projectSnap.project.projectId,
@@ -284,7 +300,7 @@ export class CreatorSessionClient {
           applyPolicy: stageAck.applyPolicy,
           ...(stageAck.error ? { error: stageAck.error } : {}),
         });
-        if (this.opts.getProjectSnapshot()?.projectSessionId === projectSnap.projectSessionId) {
+        if (this.isCurrent(projectSnap, sessionSnap.projectSessionEpoch)) {
           this.setSnapshot(acked.snapshot);
         }
       } catch {
@@ -295,16 +311,22 @@ export class CreatorSessionClient {
     return stageAck;
   }
 
-  async dispatchEdit(options: ClientDispatchEditOptions): Promise<ClientDispatchEditOutcome> {
+  dispatchEdit(options: ClientDispatchEditOptions): Promise<ClientDispatchEditOutcome> {
+    const project = this.opts.getProjectSnapshot();
+    return this.serialize(() => project && this.isCurrent(project)
+      ? this.dispatchEditLocked(options) : Promise.resolve({ ok: false, reason: "Project session changed" }));
+  }
+
+  private async dispatchEditLocked(options: ClientDispatchEditOptions): Promise<ClientDispatchEditOutcome> {
     const projectSnap = this.opts.getProjectSnapshot();
-    if (!projectSnap || !this.isSupported()) {
+    if (!projectSnap || !this.isSupported() || this.opts.canEdit?.() === false) {
       return { ok: false, reason: "CreatorSession unavailable" };
     }
     if (!this.snapshot || this.boundSessionId !== projectSnap.projectSessionId) {
       await this.syncFromProject(projectSnap);
     }
     const current = this.snapshot;
-    if (!current) {
+    if (!current || !this.isCurrent(projectSnap)) {
       return { ok: false, reason: "CreatorSession not initialized" };
     }
 
@@ -314,8 +336,8 @@ export class CreatorSessionClient {
         projectSessionId: projectSnap.projectSessionId,
         command: {
           operationId: options.operationId ?? makeOpId(options.source),
-          projectSessionEpoch: snap.projectSessionEpoch,
-          expectedDocumentRevision: snap.documentRevision,
+          projectSessionEpoch: options.projectSessionEpoch ?? snap.projectSessionEpoch,
+          expectedDocumentRevision: options.expectedDocumentRevision ?? snap.documentRevision,
           target: options.target,
           patch: options.patch,
           applyPolicy: options.applyPolicy ?? "live",
@@ -325,12 +347,8 @@ export class CreatorSessionClient {
         },
       });
 
-    let response = await sendWithRev(current);
-    if (response.result.status === "rejected" && response.result.rejectionCode === "REVISION_CONFLICT") {
-      this.setSnapshot(response.snapshot);
-      response = await sendWithRev(response.snapshot);
-    }
-    if (this.opts.getProjectSnapshot()?.projectSessionId !== projectSnap.projectSessionId) {
+    const response = await sendWithRev(current);
+    if (!this.isCurrent(projectSnap, current.projectSessionEpoch)) {
       return { ok: false, reason: "Project session changed" };
     }
     this.setSnapshot(response.snapshot);
@@ -364,8 +382,15 @@ export class CreatorSessionClient {
     };
   }
 
-  async undo(): Promise<ClientDispatchEditOutcome> {
+  undo(): Promise<ClientDispatchEditOutcome> {
+    const project = this.opts.getProjectSnapshot();
+    return this.serialize(() => project && this.isCurrent(project)
+      ? this.undoLocked() : Promise.resolve({ ok: false, reason: "Project session changed" }));
+  }
+
+  private async undoLocked(): Promise<ClientDispatchEditOutcome> {
     const projectSnap = this.opts.getProjectSnapshot();
+    if (this.opts.canEdit?.() === false) return { ok: false, reason: "Editing is currently read-only" };
     if (!projectSnap || typeof this.opts.desktop.undoEditCommand !== "function" || !this.snapshot) {
       return { ok: false, reason: "Nothing to undo" };
     }
@@ -400,8 +425,15 @@ export class CreatorSessionClient {
     return { ok: true, result: response.result, snapshot: this.snapshot ?? response.snapshot, stageAck };
   }
 
-  async redo(): Promise<ClientDispatchEditOutcome> {
+  redo(): Promise<ClientDispatchEditOutcome> {
+    const project = this.opts.getProjectSnapshot();
+    return this.serialize(() => project && this.isCurrent(project)
+      ? this.redoLocked() : Promise.resolve({ ok: false, reason: "Project session changed" }));
+  }
+
+  private async redoLocked(): Promise<ClientDispatchEditOutcome> {
     const projectSnap = this.opts.getProjectSnapshot();
+    if (this.opts.canEdit?.() === false) return { ok: false, reason: "Editing is currently read-only" };
     if (!projectSnap || typeof this.opts.desktop.redoEditCommand !== "function" || !this.snapshot) {
       return { ok: false, reason: "Nothing to redo" };
     }
@@ -451,22 +483,24 @@ export class CreatorSessionClient {
     if (!this.snapshot || this.boundSessionId !== projectSnap.projectSessionId) {
       await this.syncFromProject(projectSnap);
     }
+    const epoch = this.snapshot?.projectSessionEpoch;
     const resolution = await this.opts.desktop.resolveDeclaredNaturalLanguageEdit({
       projectId: projectSnap.project.projectId,
       projectSessionId: projectSnap.projectSessionId,
       text,
       ...(selectedEntityId !== undefined ? { selectedEntityId } : {}),
     });
+    if (!this.isCurrent(projectSnap, epoch)) return { handled: true, kind: "not_declared" };
     if (resolution.kind === "not_declared") {
       return { handled: false, kind: "not_declared", resolution };
     }
     if (resolution.kind === "undo") {
       const outcome = await this.undo();
-      return { handled: outcome.ok, kind: "undo", summary: resolution.summary, outcome, resolution };
+      return { handled: true, kind: "undo", summary: resolution.summary, outcome, resolution };
     }
     if (resolution.kind === "redo") {
       const outcome = await this.redo();
-      return { handled: outcome.ok, kind: "redo", summary: resolution.summary, outcome, resolution };
+      return { handled: true, kind: "redo", summary: resolution.summary, outcome, resolution };
     }
     const outcome = await this.dispatchEdit({
       target: resolution.command.target,
@@ -474,10 +508,12 @@ export class CreatorSessionClient {
       source: "chat",
       applyPolicy: resolution.command.applyPolicy,
       operationId: resolution.command.operationId,
+      expectedDocumentRevision: resolution.command.expectedDocumentRevision,
+      projectSessionEpoch: resolution.command.projectSessionEpoch,
       ...(resolution.command.label ? { label: resolution.command.label } : {}),
     });
     return {
-      handled: outcome.ok,
+      handled: true,
       kind: "edit_command",
       summary: resolution.summary,
       outcome,

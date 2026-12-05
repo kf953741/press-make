@@ -1,3 +1,4 @@
+import { StagePatchAckSchema } from "@pressmake/protocol";
 import {
   isOnTuningStepGrid,
   type EditCommandApplyPolicy,
@@ -611,28 +612,11 @@ export class PreviewBridgeClient {
       ) return null;
       appliedKeys.add(key);
     }
-    const appliedRevision =
-      typeof res.appliedRevision === "number" &&
-      Number.isSafeInteger(res.appliedRevision) &&
-      res.appliedRevision >= 0
-        ? res.appliedRevision
-        : opts?.documentRevision;
-    const rawAck = res.ack && typeof res.ack === "object" && !Array.isArray(res.ack)
-      ? (res.ack as Record<string, unknown>)
-      : null;
-    const ack: StagePatchAck | undefined =
-      appliedRevision !== undefined
-        ? {
-            ok: rawAck && typeof rawAck.ok === "boolean" ? rawAck.ok : appliedKeys.size > 0,
-            ...(opts?.operationId ? { operationId: opts.operationId } : {}),
-            appliedRevision,
-            entityId: typeof rawAck?.entityId === "string" ? rawAck.entityId : "__tuning__",
-            appliedProps: Object.fromEntries([...appliedKeys].map((k) => [k, tuning[k]!])),
-            applyPolicy:
-              rawAck?.applyPolicy === "next_restart" ? "next_restart" : (opts?.applyPolicy ?? "live"),
-            ...(typeof rawAck?.error === "string" ? { error: rawAck.error } : {}),
-          }
-        : undefined;
+    const parsedAck = StagePatchAckSchema.safeParse(res.ack);
+    const ack = parsedAck.success &&
+      parsedAck.data.operationId === opts?.operationId &&
+      parsedAck.data.appliedRevision === opts?.documentRevision ? parsedAck.data : undefined;
+    const appliedRevision = ack?.appliedRevision;
     return {
       appliedKeys: [...appliedKeys],
       tuning,
@@ -690,29 +674,14 @@ export class PreviewBridgeClient {
         }
       }
     }
-    const appliedRevision =
-      typeof res.appliedRevision === "number" &&
-      Number.isSafeInteger(res.appliedRevision) &&
-      res.appliedRevision >= 0
-        ? res.appliedRevision
-        : (opts?.documentRevision ?? 0);
-    const applyPolicy: EditCommandApplyPolicy =
-      res.applyPolicy === "next_restart" ? "next_restart" : (opts?.applyPolicy ?? "live");
-    const error = typeof res.error === "string" ? res.error : undefined;
-    const appliedProps: Record<string, EditPatchValue> = {};
-    for (const key of appliedKeys) {
-      if (Object.hasOwn(props, key)) appliedProps[key] = props[key]!;
-      else if (Object.hasOwn(patch, key)) appliedProps[key] = patch[key]!;
-    }
-    const ack: StagePatchAck = {
-      ok: res.ok,
-      ...(opts?.operationId ? { operationId: opts.operationId } : {}),
-      appliedRevision,
-      entityId: typeof res.objectId === "string" ? res.objectId : objectId,
-      appliedProps,
-      applyPolicy,
-      ...(error ? { error } : {}),
-    };
+    const parsedAck = StagePatchAckSchema.safeParse(res.ack);
+    if (!parsedAck.success || parsedAck.data.operationId !== opts?.operationId ||
+        parsedAck.data.appliedRevision !== opts?.documentRevision ||
+        parsedAck.data.entityId !== objectId) return null;
+    const ack = parsedAck.data;
+    const appliedRevision = ack.appliedRevision;
+    const applyPolicy = ack.applyPolicy;
+    const error = ack.error;
     return {
       ok: res.ok,
       objectId: ack.entityId ?? objectId,

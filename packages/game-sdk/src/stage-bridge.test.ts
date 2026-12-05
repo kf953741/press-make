@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { MessageChannel } from "node:worker_threads";
 import {
   createStageDirectEditBridge,
   pickStageObjectsAt,
@@ -88,6 +89,39 @@ function createPortPair() {
 }
 
 describe("createStageDirectEditBridge", () => {
+  it("returns real ACKs over MessageChannel and rejects stale or partially invalid revision commands", async () => {
+    const objects = makeObjects();
+    const applied = vi.fn((id: string, patch: Record<string, StageEditablePropValue>) => {
+      const target = objects.find(object => object.objectId === id)!;
+      Object.assign(target.props!, patch);
+      return target.props!;
+    });
+    const bridge = createStageDirectEditBridge({ getObjects: () => objects, onLiveObjectPatch: applied });
+    const { port1, port2 } = new MessageChannel();
+    const detach = bridge.attachPort(port2);
+    let req = 0;
+    const patch = (value: Record<string, unknown>, revision: number) => new Promise<Record<string, unknown>>(resolve => {
+      const reqId = `channel-${++req}`;
+      const receive = (message: Record<string, unknown>) => {
+        if (message.reqId !== reqId) return;
+        port1.off("message", receive);
+        resolve(message);
+      };
+      port1.on("message", receive);
+      port1.postMessage({ type: "pm:bridge:patch_object", reqId, objectId: "hero", patch: value,
+        operationId: reqId, documentRevision: revision, applyPolicy: "live" });
+    });
+    try {
+      expect(await patch({ scale: 2 }, 2)).toMatchObject({ ok: true, ack: {
+        operationId: "channel-1", appliedRevision: 2, appliedProps: { scale: 2 }, ok: true,
+      } });
+      expect(objects.find(object => object.objectId === "hero")?.props?.scale).toBe(2);
+      expect(await patch({ scale: 1 }, 1)).toMatchObject({ ok: false });
+      expect(await patch({ scale: 3, undeclared: 1 }, 3)).toMatchObject({ ok: false });
+      expect(applied).toHaveBeenCalledTimes(1);
+      expect(objects.find(object => object.objectId === "hero")?.props?.scale).toBe(2);
+    } finally { detach(); port1.close(); port2.close(); }
+  });
   it("picks frontmost overlapping object by zIndex / depth order, skipping hidden and unpickable objects", () => {
     const objects = makeObjects();
     // At (0.45, 0.45), bg-sky (z=0), hero (z=10, smaller area), foreground-gate (z=25, larger area),

@@ -753,6 +753,7 @@ export interface PressMakeDesktopBridge {
   getCreatorSessionState?(req: {
     projectId: string;
     projectSessionId?: string;
+    projectSessionEpoch?: number;
     syncEntities?: Array<{
       objectId: string;
       sceneId?: string;

@@ -141,8 +141,6 @@ function resolveDefaultNonCameraEntity(
 ): EditableEntityBinding | undefined {
   const candidates = entities.filter((e) => e.kind !== "camera" && predicate(e));
   if (candidates.length === 1) return candidates[0];
-  const primary = candidates.filter((e) => /^(?:player|hero|vehicle|vase|focal|mechanism)$/.test(e.kind));
-  if (primary.length === 1) return primary[0];
   return undefined;
 }
 
@@ -644,7 +642,7 @@ function tryResolveDeclaredParamOrEntityProp(
  * Strictly honest: any request touching undeclared properties, new rules, or behavior code
  * explicitly returns `kind: "not_declared"` so it falls through to the legacy coding-agent path.
  */
-export function resolveDeclaredNaturalLanguageEdit(
+function resolveNaturalLanguageEditUnchecked(
   input: ResolveNaturalLanguageEditInput,
 ): NaturalLanguageEditResolution {
   const text = input.text.trim();
@@ -672,6 +670,14 @@ export function resolveDeclaredNaturalLanguageEdit(
     });
   }
 
+  // This local grammar handles one complete imperative only. Compound, conditional,
+  // negative, or interrogative requests require a planner; never execute a useful prefix.
+  if (/[，,；;\n?？]|同时|并且|并|以及|然后|顺便|另外|而且|或者|还是|不要|别|不想|能否|是否|如果|\b(?:and|also|then|but|or|not|without|if|could|would|should)\b/i.test(text)) {
+    return NaturalLanguageEditResolutionSchema.parse({ kind: "not_declared",
+      reason: "Request is compound or ambiguous; the complete request requires the coding agent.",
+      impactScope: "unknown", suggestedPath: "coding_agent" });
+  }
+
   for (const pattern of BEHAVIOR_CODE_PATTERNS) {
     if (pattern.test(text)) {
       return NaturalLanguageEditResolutionSchema.parse({
@@ -681,6 +687,11 @@ export function resolveDeclaredNaturalLanguageEdit(
         suggestedPath: "coding_agent",
       });
     }
+  }
+
+  const numeric = EXACT_NUMBER_RE.exec(text);
+  if (numeric && /[eE%％\d.]/.test(text.slice(numeric.index + numeric[0].length, numeric.index + numeric[0].length + 1))) {
+    return NaturalLanguageEditResolutionSchema.parse({ kind: "not_declared", reason: "Unsupported numeric expression", impactScope: "unknown", suggestedPath: "coding_agent" });
   }
 
   const cameraHit = tryResolveCameraEdit(
@@ -724,4 +735,80 @@ export function resolveDeclaredNaturalLanguageEdit(
     impactScope: "unknown",
     suggestedPath: "coding_agent",
   });
+}
+
+export function resolveDeclaredNaturalLanguageEdit(input: ResolveNaturalLanguageEditInput): NaturalLanguageEditResolution {
+  const rejectAmbiguous = () => NaturalLanguageEditResolutionSchema.parse({ kind: "not_declared",
+    reason: "Ambiguous entities, values or material instructions require the coding agent", impactScope: "unknown", suggestedPath: "coding_agent" });
+  const norm = compact(input.text);
+  const mentionedEntities = input.documentView.entities.filter(entity =>
+    [entity.label, entity.entityId, ...(entity.aliases ?? [])].some(word => compact(word).length >= 2 && norm.includes(compact(word))));
+  if (mentionedEntities.length > 1) return rejectAmbiguous();
+  if (/磨砂|哑光|粗陶|\bmatte\b/i.test(input.text) && /亮面|抛光|釉面|光泽|\b(?:glossy|shiny|polished)\b/i.test(input.text)) return rejectAmbiguous();
+  let colorText = input.text;
+  let colorCount = (colorText.match(/#[a-f\d]{3,6}\b/gi) ?? []).length;
+  for (const [color] of COLOR_LEXICON) {
+    if (color.test(colorText)) { colorCount++; colorText = colorText.replace(color, ""); }
+  }
+  if (colorCount > 1) return rejectAmbiguous();
+  const result = resolveNaturalLanguageEditUnchecked(input);
+  if (result.kind !== "edit_command") return result;
+  // Consume the entire sentence using only the selected declaration and this small
+  // imperative grammar. Unknown suffixes must not disappear after a keyword hit.
+  const target = result.command.target;
+  const entityId = target.kind !== "param" && target.kind !== "asset_slot" ? target.entityId : undefined;
+  const entity = input.documentView.entities.find(e => e.entityId === entityId);
+  const declarations = Object.keys(result.command.patch).flatMap(key => {
+    const spec = target.kind === "param" ? input.documentView.specs.find(s => s.key === key)
+      : entity?.editableProps.find(s => s.key === key);
+    return [key, spec?.label ?? "", spec?.type === "number" ? spec.unit ?? "" : "", ...("aliases" in (spec ?? {}) ? (spec as EditablePropSpec).aliases ?? [] : [])];
+  });
+  const words = [
+    ...declarations, entity?.label ?? "", entity?.entityId ?? "", ...(entity?.aliases ?? []),
+    "请帮我", "帮我", "请", "把", "的", "一下", "一点", "一些", "稍微", "一小点", "一小些",
+    "设置为", "设定为", "调整为", "调整到", "调整至", "调到", "调至", "调成", "改为", "改成", "设为", "设成",
+    "提高", "提升", "调高", "增大", "增加", "降低", "调低", "减小", "减少", "拉近", "拉远", "调近", "调远",
+    "放大", "缩小", "往左移", "往右移", "往左", "往右", "向左", "向右", "左移", "右移", "上移", "下移", "抬高",
+    "逆时针", "顺时针", "旋转", "隐藏", "显示", "关闭", "关掉", "开启", "打开", "启用", "禁用", "锁定", "解锁",
+    "更快", "更慢", "更高", "更低", "更大", "更小", "更强", "更弱", "更近", "更远", "角度",
+  ];
+  if (target.kind === "camera") words.push("追尾镜头", "主镜头", "镜头", "相机", "视角", "视野", "广角", "焦距", "缩放", "距离", "高度", "阻尼", "平滑", "俯仰", "倾角");
+  if (target.kind === "material") words.push("色", "颜色", "涂装", "材质", "粗糙度", "金属度", "透明度", "不透明度", "磨砂", "哑光", "亮面", "光泽", "釉面", "抛光");
+  if (target.kind === "param") {
+    for (const [keyPattern, alias] of PARAM_SEMANTIC_ALIASES) {
+      if (Object.keys(result.command.patch).some(key => keyPattern.test(compact(key)))) {
+        const matched = alias.exec(input.text)?.[0];
+        if (matched) words.push(matched);
+      }
+    }
+  }
+  let remaining = input.text.toLowerCase();
+  if (target.kind === "material") {
+    for (const [color] of COLOR_LEXICON) remaining = remaining.replace(color, "");
+  }
+  remaining = remaining.replace(/#[a-f0-9]{3,6}\b/g, "");
+  for (const word of words.filter(Boolean).sort((a, b) => b.length - a.length)) {
+    remaining = /^[a-z]+$/i.test(word)
+      ? remaining.replace(new RegExp(`\\b${word}\\b`, "gi"), "")
+      : remaining.split(word.toLowerCase()).join("");
+  }
+  if ((remaining.match(/[+-]?(?:\d+(?:\.\d+)?|\.\d+)/g) ?? []).length > 1) return rejectAmbiguous();
+  remaining = remaining.replace(/\b(?:please|set|make|move|the|a|little|slightly|to|at|increase|decrease|raise|lower|more|less|closer|nearer|farther|back|up|down|left|right|bigger|smaller|faster|slower|camera|zoom|color|matte|glossy|hide|show|enable|disable)\b/g, "")
+    .replace(/[\s。.!！=＝+-\d]/g, "");
+  if (remaining) return NaturalLanguageEditResolutionSchema.parse({ kind: "not_declared",
+    reason: "The complete request is not covered by a declared single-edit grammar", impactScope: "unknown", suggestedPath: "coding_agent" });
+  if ((input.text.match(/拉近|拉远|调高|调低|放大|缩小|提高|降低|改成|改为|设置为|调到/g)?.length ?? 0) > 1) {
+    return NaturalLanguageEditResolutionSchema.parse({ kind: "not_declared", reason: "Multiple edit actions require the coding agent", impactScope: "unknown", suggestedPath: "coding_agent" });
+  }
+  const numeric = EXACT_NUMBER_RE.exec(input.text);
+  if (numeric) {
+    const requested = Number(numeric[1]);
+    for (const key of Object.keys(result.command.patch)) {
+      const spec = target.kind === "param" ? input.documentView.specs.find(s => s.key === key) : entity?.editableProps.find(s => s.key === key);
+      if (spec?.type === "number" && ((spec.min !== undefined && requested < spec.min) || (spec.max !== undefined && requested > spec.max))) {
+        return NaturalLanguageEditResolutionSchema.parse({ kind: "not_declared", reason: "Requested value is outside the declared range", impactScope: "unknown", suggestedPath: "coding_agent" });
+      }
+    }
+  }
+  return result;
 }

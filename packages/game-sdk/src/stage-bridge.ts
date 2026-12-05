@@ -626,6 +626,14 @@ export function createStageDirectEditBridge(options: StageDirectEditBridgeOption
         }
       }
 
+      if (requestedRev !== undefined && (requestedRev < lastAppliedRevision || rejectedKeys.length > 0 || !options.onLiveTuningPatch)) {
+        const ack: StagePatchAck = { ok: false, ...(operationId ? { operationId } : {}),
+          appliedRevision: lastAppliedRevision, entityId: "__tuning__", appliedProps: {}, applyPolicy,
+          error: "Stale, partially invalid, or unsupported revision-bearing tuning command" };
+        return { ok: false, appliedKeys: [], rejectedKeys: Object.keys(rawPatch), tuning: options.getTuning?.() ?? {},
+          appliedRevision: lastAppliedRevision, ...(operationId ? { operationId } : {}), ack };
+      }
+
       const appliedKeys = Object.keys(clean);
       let nextTuning = options.getTuning?.() ?? {};
       let appliedRevision = lastAppliedRevision;
@@ -752,6 +760,14 @@ export function createStageDirectEditBridge(options: StageDirectEditBridgeOption
         if (spec.applyPolicy === "next_restart") {
           effectivePolicy = "next_restart";
         }
+      }
+
+      if (requestedRev !== undefined && (requestedRev < lastAppliedRevision || rejectedKeys.length > 0 || !options.onLiveObjectPatch)) {
+        const error = "Stale, partially invalid, or unsupported revision-bearing object command";
+        const ack: StagePatchAck = { ok: false, ...(operationId ? { operationId } : {}),
+          appliedRevision: lastAppliedRevision, entityId: objectId, appliedProps: {}, applyPolicy: effectivePolicy, error };
+        return { ok: false, objectId, appliedKeys: [], rejectedKeys: Object.keys(rawPatch), props: { ...(obj.props ?? {}) },
+          appliedRevision: lastAppliedRevision, applyPolicy: effectivePolicy, ...(operationId ? { operationId } : {}), ack, error };
       }
 
       const appliedKeys = Object.keys(clean);

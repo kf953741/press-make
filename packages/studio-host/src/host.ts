@@ -488,6 +488,17 @@ export class StudioHost {
     };
 
     this.creatorSessionBridge = {
+      assertWritable: (ctx) => {
+        if (this.pruningCache || ctx.needsRepair || this.refreshBusyFlag(ctx) || this.activeTurnCtx ||
+            [...this.pendingWrites].some(write => write.ctx === ctx && write.writesProject)) {
+          throw new Error("CreatorSession is read-only while project repair or another write is pending");
+        }
+      },
+      runCheckpoint: (ctx, task) => this.trackProjectWrite(ctx, undefined, async () => {
+        const lease = ctx.ledger.acquireMaintenanceLease(ctx.project.projectId);
+        try { return await task(); }
+        finally { this.safeReleaseMaintenanceLease(ctx, lease.leaseId); }
+      }),
       requireProject: () => this.requireProject(),
       assertNotClosing: (ctx) => this.assertNotClosing(ctx),
       assertMatchingProjectId: (ctx, projectId, sessionId) =>
@@ -879,6 +890,7 @@ export class StudioHost {
     this.ttsPreviewCandidates.clear();
     this.imagePreviewCandidates.clear();
     this.activeCreatorSession?.close();
+    await this.activeCreatorSession?.drain();
     this.activeCreatorSession = null;
     if (ctx) {
       this.closingProjects.add(ctx);
@@ -2206,7 +2218,25 @@ export class StudioHost {
           toolSurface: resolveHostToolSurface(params.toolSurface),
         },
       )
-      .then((res) => {
+      .then(async (res) => {
+        if (res.committed && !res.workspaceSyncPending && this.activeProject === ctx && !this.closingProjects.has(ctx)) {
+          const previousSession = this.activeCreatorSession;
+          previousSession?.close();
+          await previousSession?.drain();
+          try {
+            const nextSession = await CreatorSession.open({
+              workspaceDir: ctx.canonicalWorkspaceDir, projectId: ctx.project.projectId,
+              projectSessionId: ctx.projectSessionId, projectSessionEpoch: ++this.sessionEpochCounter,
+              engineId: ctx.project.engineId, skeletonId: ctx.project.skeletonId, syncWorkspaceConfig: false,
+            });
+            if (this.activeProject === ctx && !this.closingProjects.has(ctx)) this.activeCreatorSession = nextSession;
+            else nextSession.close();
+          } catch {
+            // The revision already committed. Fail the optional editor closed without
+            // reporting a successful SQLite transaction as an uncommitted turn.
+            if (this.activeCreatorSession === previousSession) this.activeCreatorSession = null;
+          }
+        }
         if (!res.committed) {
           const candidateRev =
             res.failedDiagnosis?.candidateSourceRev ??

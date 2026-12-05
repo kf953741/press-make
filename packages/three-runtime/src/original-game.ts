@@ -1334,6 +1334,10 @@ export function createOriginalThreeGame<
       };
     }
 
+    if (requestedRev !== undefined && requestedRev < lastAppliedRevision) {
+      return { ok: false, ...(operationId ? { operationId } : {}), appliedRevision: lastAppliedRevision,
+        entityId, appliedProps: {}, props: {}, applyPolicy: requestedPolicy, error: "Stale runtime revision" };
+    }
     const entries = collectProjectedEntries(options.getState?.(ctx)?.objects);
     const matchedEntry = entries.find((entry) => entry.projected.objectId === entityId);
     const isSyntheticCamera = !matchedEntry && exposeCameraEntity && entityId === cameraEntityId;
@@ -1390,7 +1394,7 @@ export function createOriginalThreeGame<
     // Mirror any patch keys that are also declared tuning parameters without restarting.
     const tuningMirror: Record<string, number | boolean> = {};
     for (const [k, v] of Object.entries(clean)) {
-      if (specByKey.has(k) && (typeof v === "number" || typeof v === "boolean")) {
+      if (applyPolicy === "live" && targetProjected.tuningKeys?.includes(k) && specByKey.has(k) && (typeof v === "number" || typeof v === "boolean")) {
         tuningMirror[k] = v;
       }
     }
@@ -1398,11 +1402,11 @@ export function createOriginalThreeGame<
       setTuning(tuningMirror);
     }
 
-    const customReturned = options.onObjectPatch?.(entityId, clean, ctx, {
+    const customReturned = applyPolicy === "live" ? options.onObjectPatch?.(entityId, clean, ctx, {
       ...(requestedRev !== undefined ? { documentRevision: requestedRev } : {}),
       ...(operationId ? { operationId } : {}),
       applyPolicy,
-    });
+    }) : undefined;
     if (customReturned && typeof customReturned === "object") {
       entityPropOverrides.set(entityId, { ...nextOverrides, ...customReturned });
     }
@@ -1652,6 +1656,20 @@ export function createOriginalThreeGame<
     rng = createSeededRng(seed);
     phase = autoPlay ? "playing" : "menu";
     options.onReset?.(ctx, seed);
+    // Reapply declared overrides after reset; queued patches must not affect the old run.
+    const resetEntries = collectProjectedEntries(options.getState?.(ctx)?.objects);
+    for (const [entityId, patch] of entityPropOverrides) {
+      const entry = resetEntries.find(item => item.projected.objectId === entityId);
+      if (entityId === cameraEntityId) applyCameraEditablePatch(shell.camera, patch);
+      else if (entry?.desc.object3d) applyObject3dEditablePatch(entry.desc.object3d, patch);
+      const keys = entityId === cameraEntityId ? buildCameraProjectionObject().tuningKeys : entry?.projected.tuningKeys;
+      const tuningPatch: Record<string, number | boolean> = {};
+      for (const [key, value] of Object.entries(patch)) {
+        if (keys?.includes(key) && specByKey.has(key) && (typeof value === "number" || typeof value === "boolean")) tuningPatch[key] = value;
+      }
+      if (Object.keys(tuningPatch).length) setTuning(tuningPatch);
+      options.onObjectPatch?.(entityId, patch, ctx, { applyPolicy: "live" });
+    }
     if (autoPlay && phase === "playing") {
       options.onStart?.(ctx);
     }

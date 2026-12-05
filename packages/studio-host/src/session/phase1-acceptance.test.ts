@@ -68,10 +68,8 @@ type AcceptanceTask =
       readonly expectValueCheck: (session: CreatorSession) => void;
     };
 
-describe("Phase 1 Acceptance Suite: 30 real editing tasks across 3 distinct fixtures + control group + CompilationReceipt reuse", () => {
-  it("executes all 30 declared editing tasks across Racing 3D, Ceramic Studio 3D, and Clockwork Puzzle 2D within Phase 1 stop-line budgets", async () => {
-    const codingAgentSpy = vi.fn();
-    const fullBundleBuildSpy = vi.fn();
+describe("Phase 1 contract models: 30 edit commands over 3 document schemas, journal persistence and compiler receipts", () => {
+  it("executes 30 declared edits using an in-process stage model (not browser or gameplay acceptance)", async () => {
 
     const fixtureIds: readonly Phase1FixtureId[] = [
       "coastal-kart-3d",
@@ -494,7 +492,7 @@ describe("Phase 1 Acceptance Suite: 30 real editing tasks across 3 distinct fixt
           operationId: task.id,
         });
         nlResolveLatenciesMs.push(performance.now() - tNl0);
-        expect(resolved.kind).not.toBe("not_declared");
+        expect(resolved.kind, task.id).not.toBe("not_declared");
         if (resolved.kind === "undo") {
           const tPersist0 = performance.now();
           const undone = await session.undo(snapBefore.projectSessionEpoch);
@@ -592,8 +590,7 @@ describe("Phase 1 Acceptance Suite: 30 real editing tasks across 3 distinct fixt
     }
 
     // === Phase 1 Stop-Line Budget Assertions ===
-    expect(codingAgentSpy).not.toHaveBeenCalled();
-    expect(fullBundleBuildSpy).not.toHaveBeenCalled();
+    // This model suite does not invoke StudioHost/coding agents. It cannot establish end-to-end invocation counts.
 
     const stageAckP95 = percentile(stageAckLatenciesMs, 95);
     const persistP95 = percentile(persistLatenciesMs, 95);
@@ -606,8 +603,8 @@ describe("Phase 1 Acceptance Suite: 30 real editing tasks across 3 distinct fixt
     expect(checkpointP95).toBeLessThan(2000);
 
     console.info(
-      `[Phase1-Acceptance] 30/30 declared tasks passed | codingAgent=0 fullBuilds=0 | ` +
-        `stageAck_p95=${stageAckP95}ms (<100ms) | persist_p95=${persistP95}ms (<300ms) | ` +
+      `[Phase1-Acceptance] 30/30 document model tasks passed | end-to-end Agent/build counts unmeasured | ` +
+        `modelAck_p95=${stageAckP95}ms (<100ms) | persist_p95=${persistP95}ms (<300ms) | ` +
         `nlResolve_p95=${nlResolveP95}ms (<2000ms) | checkpoint_p95=${checkpointP95}ms (<2000ms) | ` +
         `control_not_declared=${controlPrompts.length}/${controlPrompts.length}`,
     );

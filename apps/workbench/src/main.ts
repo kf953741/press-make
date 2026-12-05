@@ -186,6 +186,10 @@ function startWorkbench(): void {
     desktop,
     stage,
     getProjectSnapshot: () => projectState.snapshot,
+    canEdit: () => !isAnyWriteRunning() && !projectState.projectSwitching &&
+      !stageState.aiPreviewPending && !stage.getAbState()?.active &&
+      !isSyncPendingSnapshot(projectState.snapshot) && Boolean(projectState.snapshot && isCurrentWorkspaceRevision(projectState.snapshot)) &&
+      (!stage.getCurrentPreview() || (!stage.getCurrentPreview()?.isDraft && stage.getCurrentPreview()?.revision === projectState.snapshot?.pointers.previewRev)),
   });
   const objectInspector = new StageObjectInspectorPanel({
     container: document.getElementById("stage-object-inspector"),

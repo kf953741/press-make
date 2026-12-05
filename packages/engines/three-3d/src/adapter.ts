@@ -22,6 +22,9 @@ import {
 } from "@pressmake/protocol";
 import {
   normalizeAndHashManifest,
+  computeTrackedSourceDigest,
+  sha256FileStreaming,
+  sha256Hex,
   captureBuildSourceSinglePass,
   assertNoPortablePathCollisions,
   listCapturedBuildOutputs,
@@ -298,6 +301,19 @@ export class Three3DEngineAdapter implements EngineAdapter {
     this.skillsRoot = options?.skillsDir ?? DEFAULT_SKILLS_DIR;
     this.engineNodeModules = options?.nodeModulesDir ?? DEFAULT_ENGINE_NODE_MODULES;
     this.resolveBaseDir = path.dirname(this.engineNodeModules);
+  }
+
+  async getCompilationFingerprint(): Promise<string> {
+    const entries = await Promise.all([
+      sha256FileStreaming(fileURLToPath(import.meta.url)),
+      computeTrackedSourceDigest(path.join(this.engineNodeModules, "three", "build")),
+      computeTrackedSourceDigest(path.join(this.engineNodeModules, "three")),
+      computeTrackedSourceDigest(path.join(this.engineNodeModules, "@pressmake/game-sdk", "dist")),
+      computeTrackedSourceDigest(path.join(this.engineNodeModules, "@pressmake/game-sdk")),
+      computeTrackedSourceDigest(path.join(this.engineNodeModules, "@pressmake/three-runtime", "dist")),
+      computeTrackedSourceDigest(path.join(this.engineNodeModules, "@pressmake/three-runtime")),
+    ]);
+    return sha256Hex(JSON.stringify(entries));
   }
 
   async detectEnvironment(): Promise<EngineEnvironmentStatus> {

@@ -371,6 +371,9 @@ export function createTuningPanel(context: TuningPanelContext) {
   }
 
   function renderTuningPanel(): void {
+    const focused = document.activeElement;
+    if (focused instanceof HTMLInputElement && focused.type === "range" &&
+        dom.fullTuneList.contains(focused)) return;
     syncFloatingTuningLayout();
     dom.fullTuneList.innerHTML = "";
     const specs = projectState.snapshot?.config?.specs ?? [];
@@ -512,6 +515,11 @@ export function createTuningPanel(context: TuningPanelContext) {
   }
 
   async function handleResetDraft(): Promise<void> {
+    if (context.creatorSession?.isSupported() && projectState.snapshot?.config) {
+      await context.creatorSession.dispatchEdit({ target: { kind: "param" },
+        patch: projectState.snapshot.config.values, source: "slider", label: "恢复已保存参数" });
+      return;
+    }
     if (stage.getAbState()?.active || turnState.isMutatingTurn || stageState.aiPreviewPending) return;
     syncDraftFromSnapshot();
     renderTuningPanel();
