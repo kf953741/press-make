@@ -90,6 +90,11 @@ import {
   type HostLanFeedbackPreviewContext,
 } from "./share/host-lan-feedback-bridge.js";
 import {
+  CasVerificationEvidenceStore,
+  runHostSharedVerificationIfDeclared,
+  type HostSharedVerificationResult,
+} from "./verification/index.js";
+import {
   createDeterministicStudioSession,
   createStudioEngineAdapter,
   duplicateStudioProject,
@@ -404,6 +409,7 @@ export class StudioHost {
   private activeCreatorSession: CreatorSession | null = null;
   private activeMediaContext: HostProjectMediaContext | null = null;
   private readonly shareFeedbackServices = new WeakMap<object, Promise<StatefulShareFeedbackService>>();
+  private readonly latestSharedVerificationByRev = new Map<number, HostSharedVerificationResult>();
   private readonly compilationCache = new CompilationReceiptCache();
   private readonly listeners = new Set<(ev: SequencedStudioEvent) => void>();
   private readonly opsCtx: StudioHostOpsContext;
@@ -952,6 +958,7 @@ export class StudioHost {
     this.activeCreatorSession = null;
     this.activeMediaContext?.close();
     this.activeMediaContext = null;
+    this.latestSharedVerificationByRev.clear();
     if (ctx) {
       this.closingProjects.add(ctx);
       const active = this.activeTurnCtx;
@@ -2073,11 +2080,51 @@ export class StudioHost {
     return submitAgentTurnOp(this.opsCtx, rawReq, turnOpts);
   }
 
-  runFullShipVerification(
+  async runFullShipVerification(
     rawReq: RunFullShipVerificationRequest,
     turnOpts?: { turnToken?: string },
   ): Promise<RunFullShipVerificationRpcResult> {
-    return runFullShipVerificationOp(this.opsCtx, rawReq, turnOpts);
+    const base = await runFullShipVerificationOp(this.opsCtx, rawReq, turnOpts);
+    const ctx = this.activeProject;
+    if (!ctx || this.closingProjects.has(ctx)) return base;
+    const shared = await runHostSharedVerificationIfDeclared({
+      ctx,
+      revision: base.revisionRecord,
+      compilationCache: this.compilationCache,
+      loadVerifiedBuiltArtifact: (c, rev) => this.loadVerifiedBuiltArtifact(c, rev),
+    });
+    if (!shared.declared) return base;
+    this.latestSharedVerificationByRev.set(base.revision, shared);
+    if (!shared.passed) {
+      return {
+        ...base,
+        ok: false,
+        promotable: false,
+        needsFullShipCheck: true,
+        reasons: [...base.reasons, ...shared.reasons],
+      };
+    }
+    return base;
+  }
+
+  getLatestSharedVerification(revision?: number): HostSharedVerificationResult | null {
+    if (revision !== undefined) {
+      return this.latestSharedVerificationByRev.get(revision) ?? null;
+    }
+    let latest: HostSharedVerificationResult | null = null;
+    for (const entry of this.latestSharedVerificationByRev.values()) {
+      if (!latest || entry.revision >= latest.revision) latest = entry;
+    }
+    return latest;
+  }
+
+  createCasVerificationEvidenceStore(): CasVerificationEvidenceStore {
+    const ctx = this.requireProject();
+    this.assertNotClosing(ctx);
+    return new CasVerificationEvidenceStore({
+      store: ctx.store,
+      projectId: ctx.project.projectId,
+    });
   }
 
   generateTtsAsset(

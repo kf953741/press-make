@@ -23,7 +23,12 @@ import {
 } from "./game-shell.js";
 import { coerceBoundArtRecipe, resolveShellOptionsFromArtRecipe, type BoundThreeLookSpecInput } from "./look-spec-adapter.js";
 import { FIXED_DT, createSeededRng } from "./physics.js";
-import type { RuntimeSession } from "./runtime-session.js";
+import type {
+  RuntimeInputActionFrameEvent,
+  RuntimeReplayBookmark,
+  RuntimeSession,
+  RuntimeSessionSnapshot,
+} from "./runtime-session.js";
 import { createRuntimeShellInput } from "./runtime-shell-input.js";
 
 export type OriginalGamePhase = "menu" | "playing" | "paused" | "upgrade" | "cleared" | "failed";
@@ -108,10 +113,15 @@ export interface OriginalGameSnapshot {
   readonly phase: OriginalGamePhase;
   readonly sceneId: string;
   readonly tick: number;
+  readonly elapsedSec?: number;
   readonly seed: number;
   readonly metrics: Record<string, number | string | boolean>;
   readonly recentEvents: string[];
   readonly objects: OriginalGameSnapshotObject[];
+  readonly paramValues?: Readonly<Record<string, RuntimeEditablePropValue>>;
+  readonly entityProps?: Readonly<Record<string, Readonly<Record<string, RuntimeEditablePropValue>>>>;
+  readonly assetSlots?: Readonly<Record<string, Readonly<Record<string, unknown>>>>;
+  readonly events?: readonly Readonly<Record<string, unknown>>[];
 }
 
 export interface OriginalGameStateContribution {
@@ -222,6 +232,16 @@ export interface OriginalThreeGameOptions<
   readonly editableDocument?: RuntimeEditableDocumentLike | null;
   /** Optional Phase 2 RuntimeSession bound to this shell for decoupled simulation & EditCommand bridge. */
   readonly runtimeSession?: RuntimeSession;
+  /** Optional controlled handler invoked when `window.__PRESSMAKE__.step(ticks, actions)` supplies deterministic actions. */
+  readonly onDeterministicActions?: (
+    actions: readonly RuntimeInputActionFrameEvent[],
+    ctx: OriginalThreeGameContext<TConfig>,
+  ) => void;
+  /** Optional controlled handler invoked by `window.__PRESSMAKE__.restoreBookmark(bookmark)` (return `false` to reject). */
+  readonly onRestoreBookmark?: (
+    bookmark: RuntimeReplayBookmark | Record<string, unknown>,
+    ctx: OriginalThreeGameContext<TConfig>,
+  ) => boolean | void;
   readonly onTouchAction?: (actionId: string, active: boolean) => void;
   readonly onAudioUnlock?: (audioCtx?: AudioContext) => void;
   readonly getState?: (ctx: OriginalThreeGameContext<TConfig>) => OriginalGameStateContribution | void;
@@ -240,6 +260,10 @@ export interface PressMakeOriginalGameHook<
   start(): void;
   reset(seed?: number): void;
   restart(seed?: number, autoPlay?: boolean): OriginalGameSnapshot;
+  /** Controlled deterministic tick stepping; explicitly throws on legacy games without `runtimeSession` or `onFixedStep`. */
+  step(ticks?: number, actions?: readonly RuntimeInputActionFrameEvent[]): OriginalGameSnapshot;
+  /** Controlled bookmark restore; returns `false` on legacy games without `runtimeSession` or `onRestoreBookmark`. */
+  restoreBookmark(bookmark: RuntimeReplayBookmark | Record<string, unknown>): boolean;
   setTuning(patch: Partial<TConfig> | Record<string, unknown>): TConfig;
   applyConfigPatch(patch: Partial<TConfig> | Record<string, unknown>): TConfig;
   applyObjectPatch(
@@ -270,7 +294,8 @@ export interface OriginalThreeGameHandle<
   resume(): void;
   restart(seed?: number, autoPlay?: boolean): OriginalGameSnapshot;
   reset(seed?: number, autoPlay?: boolean): OriginalGameSnapshot;
-  step(ticks?: number): OriginalGameSnapshot;
+  step(ticks?: number, actions?: readonly RuntimeInputActionFrameEvent[]): OriginalGameSnapshot;
+  restoreBookmark(bookmark: RuntimeReplayBookmark | Record<string, unknown>): boolean;
   setPhase(phase: OriginalGamePhase, detail?: OriginalGameOutcomeDetail): void;
   setStatusText(text: string): void;
   setFocalObject(hero: THREE.Object3D | null, opts?: { readonly occluders?: readonly THREE.Object3D[] }): void;
@@ -1609,15 +1634,26 @@ export function createOriginalThreeGame<
       ...(projected.screenBounds ? { screenBounds: projected.screenBounds } : {}),
     }));
 
+    const rtSnap = options.runtimeSession?.snapshot();
+    const assetSlotsMap: Record<string, Record<string, unknown>> | undefined = rtSnap?.assetSlots
+      ? Object.fromEntries(Object.entries(rtSnap.assetSlots).map(([k, v]) => [k, { ...v }]))
+      : undefined;
+
     return {
       schemaVersion: 1,
       phase,
       sceneId,
       tick,
+      elapsedSec: Number(playElapsed.toFixed(4)),
       seed,
       metrics,
       recentEvents: trimmedEvents,
       objects,
+      ...(rtSnap ? {
+        paramValues: rtSnap.paramValues,
+        entityProps: rtSnap.entityProps,
+        ...(assetSlotsMap ? { assetSlots: assetSlotsMap } : {}),
+      } : {}),
     };
   };
 
@@ -1789,15 +1825,50 @@ export function createOriginalThreeGame<
   const reset = (nextSeed?: number, autoPlay = false): OriginalGameSnapshot =>
     performReset(nextSeed, autoPlay);
 
-  const step = (ticks = 1): OriginalGameSnapshot => {
+  const supportsDeterministicStep = Boolean(options.runtimeSession || options.onFixedStep);
+  const supportsBookmarkRestore = Boolean(options.runtimeSession || options.onRestoreBookmark);
+
+  const normalizeStepActions = (
+    rawActions?: readonly RuntimeInputActionFrameEvent[],
+  ): RuntimeInputActionFrameEvent[] => {
+    if (!Array.isArray(rawActions) || rawActions.length === 0) return [];
+    const out: RuntimeInputActionFrameEvent[] = [];
+    for (const item of rawActions) {
+      if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+      if (typeof item.actionId !== "string" || item.actionId.trim().length === 0) continue;
+      if (typeof item.value !== "number" || !Number.isFinite(item.value)) continue;
+      out.push({
+        tick: typeof item.tick === "number" && Number.isSafeInteger(item.tick) ? item.tick : tick + 1,
+        actionId: item.actionId.trim(),
+        value: item.value,
+        ...(typeof item.pressed === "boolean" ? { pressed: item.pressed } : {}),
+        ...(typeof item.released === "boolean" ? { released: item.released } : {}),
+        ...(typeof item.x === "number" && Number.isFinite(item.x) ? { x: item.x } : {}),
+        ...(typeof item.y === "number" && Number.isFinite(item.y) ? { y: item.y } : {}),
+        ...(item.sourceDevice ? { sourceDevice: item.sourceDevice } : { sourceDevice: "replay" as const }),
+      });
+    }
+    return out;
+  };
+
+  const step = (ticks = 1, rawActions?: readonly RuntimeInputActionFrameEvent[]): OriginalGameSnapshot => {
     if (disposed) return getSnapshot();
     const count = Number.isFinite(ticks) ? Math.max(0, Math.min(600, Math.floor(ticks))) : 0;
+    const normalizedActions = normalizeStepActions(rawActions);
     let advanced = 0;
     for (; advanced < count; advanced++) {
       if (phase !== "playing" || disposed) break;
       tick += 1;
       playElapsed += FIXED_DT;
-      if (options.runtimeSession) options.runtimeSession.step(runtimeInput?.sample(activeTouchActions), FIXED_DT);
+      const tickActions = normalizedActions.filter((a) => a.tick === tick);
+      if (options.runtimeSession) {
+        const liveSample = runtimeInput?.sample(activeTouchActions) ?? [];
+        const merged = tickActions.length > 0 ? [...liveSample, ...tickActions] : liveSample;
+        options.runtimeSession.step(merged, FIXED_DT);
+      }
+      if (tickActions.length > 0) {
+        options.onDeterministicActions?.(tickActions, ctx);
+      }
       options.onFixedStep?.(ctx, FIXED_DT, playElapsed);
       samplePlaytestTick();
     }
@@ -1807,6 +1878,84 @@ export function createOriginalThreeGame<
     options.onFrame?.(ctx, frameDelta, frameElapsed);
     shell.render(frameDelta);
     return getSnapshot();
+  };
+
+  const restoreBookmark = (bookmark: RuntimeReplayBookmark | Record<string, unknown>): boolean => {
+    if (disposed || !supportsBookmarkRestore) return false;
+    if (!bookmark || typeof bookmark !== "object" || Array.isArray(bookmark)) return false;
+    const rec = bookmark as Record<string, unknown>;
+    const targetTick = rec.tick;
+    if (typeof targetTick !== "number" || !Number.isSafeInteger(targetTick) || targetTick < 0) {
+      return false;
+    }
+
+    if (options.runtimeSession) {
+      const registered =
+        typeof rec.bookmarkId === "string" && rec.bookmarkId.trim().length > 0
+          ? options.runtimeSession.getBookmark(rec.bookmarkId.trim())
+          : undefined;
+      const rawSessionSnapshot =
+        rec.sessionSnapshot && typeof rec.sessionSnapshot === "object" && !Array.isArray(rec.sessionSnapshot)
+          ? (rec.sessionSnapshot as RuntimeSessionSnapshot)
+          : registered?.sessionSnapshot;
+      if (!rawSessionSnapshot) {
+        if (!options.onRestoreBookmark) return false;
+      } else {
+        try {
+          options.runtimeSession.restore(rawSessionSnapshot);
+        } catch {
+          return false;
+        }
+        const restored = options.runtimeSession.snapshot();
+        if (restored.tick !== targetTick) {
+          return false;
+        }
+        releaseAllTouchActions();
+        runtimeInput?.reset();
+        tick = restored.tick;
+        playElapsed = restored.elapsedSec;
+        seed = restored.seed;
+        rng = createSeededRng(seed);
+        accumSec = 0;
+        outcomeDetail = null;
+        phase = "playing";
+        for (const key of Object.keys(tuningValues)) {
+          const val = options.runtimeSession.getParam(key);
+          if (typeof val === "number" || typeof val === "boolean") tuningValues[key] = val;
+        }
+        if (options.onRestoreBookmark?.(bookmark, ctx) === false) {
+          return false;
+        }
+        syncHudDom();
+        options.runtimeSession.present(1);
+        options.onFrame?.(ctx, 0, frameElapsed);
+        shell.render(0);
+        return true;
+      }
+    }
+
+    if (!options.onRestoreBookmark) return false;
+    if (options.onRestoreBookmark(bookmark, ctx) === false) {
+      return false;
+    }
+    releaseAllTouchActions();
+    runtimeInput?.reset();
+    tick = targetTick;
+    playElapsed =
+      typeof rec.elapsedSec === "number" && Number.isFinite(rec.elapsedSec) && rec.elapsedSec >= 0
+        ? rec.elapsedSec
+        : targetTick * FIXED_DT;
+    if (typeof rec.seed === "number" && Number.isSafeInteger(rec.seed)) {
+      seed = rec.seed;
+      rng = createSeededRng(seed);
+    }
+    accumSec = 0;
+    outcomeDetail = null;
+    phase = "playing";
+    syncHudDom();
+    options.onFrame?.(ctx, 0, frameElapsed);
+    shell.render(0);
+    return true;
   };
 
   const ctx: OriginalThreeGameContext<TConfig> = {
@@ -1864,6 +2013,15 @@ export function createOriginalThreeGame<
     disposed: false,
   };
 
+  const hookStep = (ticks = 1, rawActions?: readonly RuntimeInputActionFrameEvent[]): OriginalGameSnapshot => {
+    if (!supportsDeterministicStep) {
+      throw new Error(
+        "Deterministic window.__PRESSMAKE__.step() is unsupported for legacy games without runtimeSession or onFixedStep",
+      );
+    }
+    return step(ticks, rawActions);
+  };
+
   const installedHook: PressMakeOriginalGameHook<TConfig> = {
     schemaVersion: 1,
     getSnapshot,
@@ -1874,6 +2032,8 @@ export function createOriginalThreeGame<
       reset(nextSeed, false);
     },
     restart,
+    step: hookStep,
+    restoreBookmark,
     setTuning,
     applyConfigPatch: setTuning,
     applyObjectPatch,
@@ -1996,6 +2156,7 @@ export function createOriginalThreeGame<
     restart,
     reset,
     step,
+    restoreBookmark,
     setPhase,
     setStatusText,
     setFocalObject: (hero, opts) => shell.setFocalObject(hero, opts),
