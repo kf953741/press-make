@@ -15,8 +15,10 @@ import {
   MediaJobJournal,
   assertNoSymlinkPath,
   createRestrictedWorkspaceOps,
+  probeImageBytes,
   readRegularFileBounded,
   renameWithWindowsRetry,
+  upsertCreditsMarkdown,
 } from "@pressmake/core";
 import type { OpenProjectSession } from "../host/types.js";
 import {
@@ -231,9 +233,15 @@ async function applyVerifiedAssetSlotsToWorkspaceDir(
   const parsed = AssetsManifestSchema.safeParse(JSON.parse(manifestText));
   if (!parsed.success) return;
   const bySlotId = new Map(stagedUpdates.map((u) => [u.slot.slotId, u]));
+  const pathReplacements: Array<{ prevPath: string; nextPath: string }> = [];
+  const modelCredits: Array<{ targetPath: string; sha256: string; license: string }> = [];
   const updatedSlots: AssetsManifest["slots"] = parsed.data.slots.map((existing) => {
     const update = bySlotId.get(existing.slotId);
     if (!update) return existing;
+    const prevPath = existing.adoptedPath.replace(/^\.?\//, "");
+    if (prevPath && prevPath !== update.safePath) {
+      pathReplacements.push({ prevPath, nextPath: update.safePath });
+    }
     const nextProvenance = update.provenance
       ? {
           source: update.provenance.source,
@@ -243,8 +251,25 @@ async function applyVerifiedAssetSlotsToWorkspaceDir(
           ...(update.provenance.prompt ? { prompt: update.provenance.prompt } : {}),
         }
       : existing.provenance;
+    let posterDims: { expectedWidth: number; expectedHeight: number } | undefined;
+    if (existing.kind === "poster") {
+      try {
+        const probed = probeImageBytes(update.bytes);
+        posterDims = { expectedWidth: probed.width, expectedHeight: probed.height };
+      } catch {
+        // Keep existing dimensions if bytes are non-raster
+      }
+    }
+    if (existing.kind === "model3d" && nextProvenance.source === "user-upload") {
+      modelCredits.push({
+        targetPath: update.safePath,
+        sha256: update.slot.adoptedHash.toLowerCase(),
+        license: nextProvenance.license,
+      });
+    }
     return {
       ...existing,
+      ...(posterDims ?? {}),
       adoptedPath: update.safePath,
       adoptedHash: update.slot.adoptedHash.toLowerCase(),
       provenance: nextProvenance,
@@ -254,6 +279,47 @@ async function applyVerifiedAssetSlotsToWorkspaceDir(
     "src/assets.manifest.json",
     `${JSON.stringify({ ...parsed.data, slots: updatedSlots }, null, 2)}\n`,
   );
+
+  if (pathReplacements.length > 0) {
+    const files = await ops.listFiles();
+    for (const relPath of files) {
+      if (relPath === "src/assets.manifest.json" || relPath === "src/editable-document.json") continue;
+      if (relPath !== "index.html" && !relPath.startsWith("src/")) continue;
+      if (!/\.(?:html|css|js|mjs|ts|tsx|jsx|json)$/i.test(relPath)) continue;
+      const st = await ops.statFile(relPath).catch(() => null);
+      if (!st || st.bytes <= 0 || st.bytes > 2 * 1024 * 1024) continue;
+      const original = await ops.readText(relPath);
+      let updated = original;
+      for (const { prevPath, nextPath } of pathReplacements) {
+        if (updated.includes(prevPath)) {
+          updated = updated.replaceAll(prevPath, nextPath);
+        }
+      }
+      if (updated !== original) {
+        await ops.writeText(relPath, updated);
+      }
+    }
+  }
+
+  for (const credit of modelCredits) {
+    let credits: string | null = null;
+    try {
+      credits = await ops.readText("CREDITS.md");
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+    }
+    await ops.writeBytes(
+      "CREDITS.md",
+      Buffer.from(
+        upsertCreditsMarkdown(credits, {
+          targetPath: credit.targetPath,
+          sourceId: `local-model:${credit.sha256.slice(0, 12)}`,
+          attribution: { license: credit.license },
+        }),
+      ),
+      { maxFileBytes: 2 * 1024 * 1024 },
+    );
+  }
 }
 
 /**

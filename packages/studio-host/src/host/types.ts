@@ -50,6 +50,7 @@ import type { EnginePluginRegistry } from "../engine-plugins.js";
 import type { CompilationReceiptCache } from "../session/compilation-receipt-cache.js";
 import type { CreatorSession } from "../session/creator-session.js";
 import type { HostProjectMediaContext } from "../session/host-asset-adoption.js";
+import type { SharedBrowserVerificationTransport } from "../verification/desktop-browser-transport.js";
 import type {
   OpenedStudioProject,
   StudioEnginesOptions,
@@ -356,6 +357,8 @@ export interface StudioProcedural3DPropResult {
 export interface StudioHostOptions {
   /** Pluggable Playtest executor: CLI/tests inject PlaywrightPlaytestRunner; Desktop injects ElectronPlaytestRunner! */
   playtest: PlaytestExecutor;
+  /** Optional injected browser transport for shared ship verification (Desktop Electron offscreen runner without playwright-core). */
+  browserVerificationTransport?: SharedBrowserVerificationTransport;
   playSessionManager?: PlaySessionBackend;
   simulateGame?: (params: MultiSeedSimulationParams) => Promise<MultiSeedSimulationReport>;
   /** Pluggable AI CodingSession factory (Main-proxied in Desktop so secrets never enter UtilityProcess!). */
@@ -553,6 +556,7 @@ export interface RunOrchestratedTurnParams {
 
 export interface StudioHostOpsContext {
   readonly playtest: PlaytestExecutor;
+  readonly browserVerificationTransport?: SharedBrowserVerificationTransport;
   readonly simulateGame?: StudioHostOptions["simulateGame"];
   readonly codingSessionFactory?: StudioHostOptions["codingSessionFactory"];
   readonly mediaProviderFactory?: StudioHostOptions["mediaProviderFactory"];

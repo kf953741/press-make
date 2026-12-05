@@ -496,6 +496,9 @@ export async function runFullShipVerificationOp(
               revision,
               compilationCache: host.compilationCache,
               loadVerifiedBuiltArtifact: async () => p.artifact,
+              ...(host.browserVerificationTransport
+                ? { browserVerificationTransport: host.browserVerificationTransport }
+                : {}),
               signal: ac.signal,
             });
             if (!shared.declared) throw new Error("Sealed verification contract disappeared");

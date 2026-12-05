@@ -225,10 +225,38 @@ export const ImportLocalAssetRequestSchema = z
     sourceFilePath: z.string().min(1).max(1024),
     expectedRevision: z.number().int().positive(),
     expectedCasVersion: SafeNonNegativeIntSchema,
+    promoteToRevision: z.boolean().optional(),
     turnToken: z.string().min(1).max(128).optional(),
   })
   .strict();
 export type ImportLocalAssetRequest = z.infer<typeof ImportLocalAssetRequestSchema>;
+
+export const AdoptVerifiedAssetToSessionRequestSchema = z
+  .object({
+    ...ProjectSessionFields,
+    slotId: z.string().trim().min(1).max(128),
+    entityId: z.string().trim().min(1).max(128).optional(),
+    sourceFilePath: z.string().trim().min(1).max(1024).optional(),
+    mediaJobId: z.string().trim().min(1).max(160).optional(),
+    candidateId: z.string().trim().min(1).max(160).optional(),
+    adoptedPath: z.string().trim().min(1).max(512).optional(),
+    operationId: z.string().trim().min(1).max(160).optional(),
+    expectedDocumentRevision: SafeNonNegativeIntSchema.optional(),
+    projectSessionEpoch: SafeNonNegativeIntSchema.optional(),
+    applyPolicy: z.enum(["live", "next_restart"]).optional(),
+    source: z.enum(["chat", "slider", "stage_direct", "inspector", "undo_redo"]).optional(),
+    label: z.string().trim().min(1).max(200).optional(),
+  })
+  .strict()
+  .refine(
+    (req) =>
+      [req.sourceFilePath, req.mediaJobId, req.candidateId].filter((value) => value !== undefined)
+        .length === 1,
+    "adoptVerifiedAssetToSession requires exactly one of sourceFilePath, mediaJobId, or candidateId",
+  );
+export type AdoptVerifiedAssetToSessionRequest = z.infer<
+  typeof AdoptVerifiedAssetToSessionRequestSchema
+>;
 
 export const CancelActiveTurnRequestSchema = z
   .object({
@@ -461,10 +489,12 @@ export const GenerateAndAdoptAssetRequestSchema = z.union([
     referenceImageBase64: z.string().max(16 * 1024 * 1024).optional(),
     idempotencyKey: z.string().min(1).max(128).optional(),
     previewOnly: z.literal(true).optional(),
+    promoteToRevision: z.boolean().optional(),
   }).strict(),
   z.object({
     ...AssetGenerationSlotFields,
     previewCandidateId: z.string().uuid(),
+    promoteToRevision: z.boolean().optional(),
   }).strict(),
 ]);
 export type GenerateAndAdoptAssetRequest = z.infer<typeof GenerateAndAdoptAssetRequestSchema>;
@@ -477,6 +507,7 @@ export const AdoptInlineGeneratedImageRequestSchema = z
     prompt: z.string().max(4000).optional(),
     expectedRevision: z.number().int().positive(),
     expectedCasVersion: SafeNonNegativeIntSchema,
+    promoteToRevision: z.boolean().optional(),
     turnToken: z.string().min(1).max(128).optional(),
   })
   .strict();

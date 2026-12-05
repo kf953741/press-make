@@ -1,0 +1,902 @@
+import { randomUUID } from "node:crypto";
+import { BrowserWindow, session } from "electron";
+import { canonicalJson } from "@pressmake/protocol";
+import { sha256Hex } from "@pressmake/protocol/node";
+import { startSealedArtifactServer, type SealedArtifactServer } from "@pressmake/playtest/kernel";
+import {
+  VerificationEnvironmentProfileSchema,
+  type BrowserActionBinding,
+  type SharedBrowserVerificationTransport,
+  type SharedBrowserVerificationTransportRequest,
+  type VerificationEnvironmentProfile,
+  type VerificationMilestoneObservation,
+  type VerificationObservedEvent,
+} from "@pressmake/studio-host/main";
+
+export const ELECTRON_SHARED_VERIFICATION_DRIVER_VERSION =
+  "electron-shared-verification@1.0.0";
+
+const DUAL_VIEWPORTS = [
+  { id: "desktop" as const, width: 1280, height: 720, isMobile: false, hasTouch: false, dpr: 1 },
+  { id: "mobile" as const, width: 390, height: 844, isMobile: true, hasTouch: true, dpr: 2 },
+] as const;
+
+const DEFAULT_ACTION_KEYS: Readonly<Record<string, string>> = {
+  act: "Space",
+  action: "Space",
+  primary: "Space",
+  jump: "Space",
+  boost: "Space",
+  fire: "Space",
+  steer_left: "ArrowLeft",
+  left: "ArrowLeft",
+  steer_right: "ArrowRight",
+  right: "ArrowRight",
+  up: "ArrowUp",
+  down: "ArrowDown",
+  wrong: "KeyX",
+  error: "KeyX",
+  recover: "KeyR",
+  reset_run: "KeyN",
+  restart: "KeyN",
+};
+
+const PAGE_LEVEL_PROXY_EGRESS =
+  /Blocked WebSocket\/protocol upgrade|\b(?:127\.0\.0\.1|localhost|\[::1\])\b/i;
+
+export interface ElectronSharedVerificationViewport {
+  readonly id: "desktop" | "mobile";
+  readonly width: number;
+  readonly height: number;
+  readonly isMobile: boolean;
+  readonly hasTouch: boolean;
+  readonly dpr: number;
+}
+
+export interface ElectronSharedVerificationPageCallbacks {
+  readonly onConsoleError: (message: string) => void;
+  readonly onPageError: (message: string) => void;
+  readonly onMissingAsset: (message: string) => void;
+  readonly onOfflineBlocked: (message: string) => void;
+}
+
+export interface ElectronSharedVerificationPageLike {
+  goto(url: string, timeoutMs: number, signal?: AbortSignal): Promise<void>;
+  evaluate<T>(expression: string, timeoutMs?: number, signal?: AbortSignal): Promise<T>;
+  dispatchKey(key: string, signal?: AbortSignal): Promise<void>;
+  dispatchMouseClick(x: number, y: number, signal?: AbortSignal): Promise<void>;
+  dispatchTouchTap(x: number, y: number, signal?: AbortSignal): Promise<void>;
+  close(): Promise<void>;
+}
+
+export interface ElectronSharedVerificationOptions {
+  readonly forceCanvas2d?: boolean;
+  readonly createPage?: (params: {
+    readonly viewport: ElectronSharedVerificationViewport;
+    readonly allowedOrigin: string;
+    readonly requiresWebGL: boolean;
+    readonly requireHardware3D?: boolean;
+    readonly callbacks: ElectronSharedVerificationPageCallbacks;
+    readonly signal?: AbortSignal;
+  }) => Promise<ElectronSharedVerificationPageLike>;
+}
+
+interface InPageObservationPayload {
+  readonly tick: number;
+  readonly elapsedSec: number;
+  readonly phase?: string;
+  readonly metrics: Record<string, unknown>;
+  readonly events: VerificationObservedEvent[];
+  readonly paramValues?: Record<string, unknown>;
+  readonly entityProps?: Record<string, Record<string, unknown>>;
+  readonly assetSlots?: Record<string, Record<string, unknown>>;
+}
+
+function makeAbortError(): Error {
+  const err = new Error("Shared Electron browser verification cancelled");
+  err.name = "AbortError";
+  return err;
+}
+
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.reject(makeAbortError());
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(makeAbortError());
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+function isSameOriginUrl(rawUrl: string, allowedOrigin: string): boolean {
+  if (rawUrl.startsWith("data:") || rawUrl.startsWith("blob:") || rawUrl.startsWith("about:")) {
+    return true;
+  }
+  try {
+    return new URL(rawUrl).origin === allowedOrigin;
+  } catch {
+    return false;
+  }
+}
+
+function resolveCdpKeySpec(rawKey: string): {
+  readonly key: string;
+  readonly code: string;
+  readonly windowsVirtualKeyCode: number;
+  readonly text?: string;
+} {
+  switch (rawKey) {
+    case "Space":
+    case " ":
+      return { key: " ", code: "Space", windowsVirtualKeyCode: 32, text: " " };
+    case "Enter":
+      return { key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, text: "\r" };
+    case "Escape":
+      return { key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 };
+    case "Tab":
+      return { key: "Tab", code: "Tab", windowsVirtualKeyCode: 9 };
+    case "ArrowLeft":
+      return { key: "ArrowLeft", code: "ArrowLeft", windowsVirtualKeyCode: 37 };
+    case "ArrowUp":
+      return { key: "ArrowUp", code: "ArrowUp", windowsVirtualKeyCode: 38 };
+    case "ArrowRight":
+      return { key: "ArrowRight", code: "ArrowRight", windowsVirtualKeyCode: 39 };
+    case "ArrowDown":
+      return { key: "ArrowDown", code: "ArrowDown", windowsVirtualKeyCode: 40 };
+    default: {
+      const keyMatch = /^Key([A-Z])$/.exec(rawKey);
+      if (keyMatch) {
+        const ch = keyMatch[1]!;
+        return {
+          key: ch.toLowerCase(),
+          code: rawKey,
+          windowsVirtualKeyCode: ch.charCodeAt(0),
+          text: ch.toLowerCase(),
+        };
+      }
+      const digitMatch = /^Digit([0-9])$/.exec(rawKey);
+      if (digitMatch) {
+        const digit = digitMatch[1]!;
+        return {
+          key: digit,
+          code: rawKey,
+          windowsVirtualKeyCode: digit.charCodeAt(0),
+          text: digit,
+        };
+      }
+      const single = rawKey.length === 1 ? rawKey : rawKey.slice(0, 1);
+      return {
+        key: rawKey,
+        code: rawKey,
+        windowsVirtualKeyCode: single ? single.toUpperCase().charCodeAt(0) : 0,
+        ...(rawKey.length === 1 ? { text: rawKey } : {}),
+      };
+    }
+  }
+}
+
+const IN_PAGE_BOOT_READY_EXPR = `(() => {
+  const hook = globalThis.__PRESSMAKE__;
+  if (!hook || typeof hook.getSnapshot !== "function") return false;
+  if (typeof hook.isReady === "function" && !hook.isReady()) return false;
+  return true;
+})()`;
+
+const IN_PAGE_READ_OBSERVATION_EXPR = `(() => {
+  const hook = globalThis.__PRESSMAKE__;
+  const snap = (hook && typeof hook.getSnapshot === "function" ? hook.getSnapshot() : {}) || {};
+  const diag = (hook && typeof hook.getDiagnostics === "function" ? hook.getDiagnostics() : {}) || {};
+  const rawEvents =
+    hook && typeof hook.getEvents === "function"
+      ? hook.getEvents()
+      : Array.isArray(snap.events)
+        ? snap.events
+        : [];
+  const metricsBase =
+    snap.metrics && typeof snap.metrics === "object" && !Array.isArray(snap.metrics)
+      ? Object.assign({}, snap.metrics)
+      : {};
+  for (const [k, v] of Object.entries(diag)) {
+    if (!(k in metricsBase)) metricsBase[k] = v;
+  }
+  const tick = typeof snap.tick === "number" && Number.isFinite(snap.tick) ? Math.max(0, Math.floor(snap.tick)) : 0;
+  const elapsedSec =
+    typeof snap.elapsedSec === "number" && Number.isFinite(snap.elapsedSec)
+      ? Math.max(0, snap.elapsedSec)
+      : tick / 60;
+  const events = [];
+  for (const ev of rawEvents) {
+    if (ev && typeof ev === "object" && typeof ev.kind === "string") {
+      const entry = {
+        kind: String(ev.kind),
+        tick: typeof ev.tick === "number" && Number.isFinite(ev.tick) ? Math.max(0, Math.floor(ev.tick)) : tick,
+      };
+      if (typeof ev.channel === "string") entry.channel = ev.channel;
+      if (typeof ev.sourceModuleId === "string") entry.sourceModuleId = ev.sourceModuleId;
+      events.push(entry);
+    }
+  }
+  const out = { tick, elapsedSec, metrics: metricsBase, events };
+  if (typeof snap.phase === "string") out.phase = snap.phase;
+  if (snap.paramValues && typeof snap.paramValues === "object") out.paramValues = snap.paramValues;
+  if (snap.entityProps && typeof snap.entityProps === "object") out.entityProps = snap.entityProps;
+  if (snap.assetSlots && typeof snap.assetSlots === "object") out.assetSlots = snap.assetSlots;
+  return out;
+})()`;
+
+async function createElectronOffscreenPage(params: {
+  readonly viewport: ElectronSharedVerificationViewport;
+  readonly allowedOrigin: string;
+  readonly requiresWebGL: boolean;
+  readonly requireHardware3D?: boolean;
+  readonly forceCanvas2d?: boolean;
+  readonly callbacks: ElectronSharedVerificationPageCallbacks;
+  readonly signal?: AbortSignal;
+}): Promise<ElectronSharedVerificationPageLike> {
+  params.signal?.throwIfAborted();
+  const { viewport, allowedOrigin, callbacks } = params;
+  const partition = `pm-shared-verify-${randomUUID()}`;
+  const sess = session.fromPartition(partition, { cache: false });
+
+  sess.setPermissionRequestHandler((_wc, _perm, cb) => cb(false));
+  sess.setPermissionCheckHandler(() => false);
+
+  sess.webRequest.onBeforeRequest((details, callback) => {
+    if (isSameOriginUrl(details.url, allowedOrigin)) {
+      callback({ cancel: false });
+      return;
+    }
+    callbacks.onOfflineBlocked(`blocked external request: ${details.url}`);
+    callback({ cancel: true });
+  });
+
+  sess.webRequest.onBeforeSendHeaders((details, callback) => {
+    const headers = details.requestHeaders ?? {};
+    const isSwScript = Object.entries(headers).some(
+      ([k, v]) => k.toLowerCase() === "service-worker" && String(v).toLowerCase() === "script",
+    );
+    if (isSwScript) {
+      callbacks.onOfflineBlocked(`blocked ServiceWorker script fetch: ${details.url}`);
+      callback({ cancel: true });
+      return;
+    }
+    callback({ cancel: false });
+  });
+
+  sess.webRequest.onCompleted((details) => {
+    if (details.statusCode >= 400 && isSameOriginUrl(details.url, allowedOrigin)) {
+      callbacks.onMissingAsset(`HTTP ${details.statusCode} ${details.url}`);
+    }
+  });
+
+  const disableWebgl =
+    !params.requiresWebGL &&
+    !params.requireHardware3D &&
+    (Boolean(params.forceCanvas2d) || (process.platform === "win32" && process.env.CI === "true"));
+
+  const win = new BrowserWindow({
+    show: false,
+    width: viewport.width,
+    height: viewport.height,
+    useContentSize: true,
+    paintWhenInitiallyHidden: true,
+    backgroundColor: "#0c131d",
+    webPreferences: {
+      session: sess,
+      offscreen: {
+        useSharedTexture: false,
+        deviceScaleFactor: viewport.dpr,
+      },
+      webgl: !disableWebgl,
+      sandbox: true,
+      contextIsolation: true,
+      nodeIntegration: false,
+      webSecurity: true,
+      webviewTag: false,
+      backgroundThrottling: false,
+      allowRunningInsecureContent: false,
+      spellcheck: false,
+    },
+  });
+  win.webContents.setFrameRate(60);
+  win.webContents.setAudioMuted(true);
+  win.webContents.setWebRTCIPHandlingPolicy("disable_non_proxied_udp");
+  win.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
+  win.webContents.on("will-attach-webview", (ev) => ev.preventDefault());
+  win.webContents.on("will-navigate", (ev, navUrl) => {
+    if (!isSameOriginUrl(navUrl, allowedOrigin)) {
+      ev.preventDefault();
+      callbacks.onOfflineBlocked(`blocked navigation outside sealed origin: ${navUrl}`);
+    }
+  });
+  win.webContents.on("console-message", (_ev, level, message) => {
+    if (level >= 3) {
+      callbacks.onConsoleError(message);
+    }
+  });
+
+  const cdp = win.webContents.debugger;
+  let closed = false;
+  const close = async (): Promise<void> => {
+    if (closed) return;
+    closed = true;
+    try {
+      if (cdp.isAttached()) cdp.detach();
+    } catch {
+      // ignore detach errors during close
+    }
+    try {
+      if (!win.isDestroyed()) win.destroy();
+    } catch {
+      // ignore destroy errors
+    }
+    await sess.clearStorageData().catch(() => {});
+  };
+
+  const cdpSend = async <T = unknown>(
+    method: string,
+    cdpParams?: Record<string, unknown>,
+    timeoutMs = 10_000,
+    signal?: AbortSignal,
+  ): Promise<T> => {
+    if (signal?.aborted) throw makeAbortError();
+    if (closed || win.isDestroyed()) throw new Error(`CDP "${method}" aborted: verification window closed`);
+    return new Promise<T>((resolve, reject) => {
+      let settled = false;
+      const finish = (err: Error | null, value?: T) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", onAbort);
+        if (err) reject(err);
+        else resolve(value as T);
+      };
+      const timer = setTimeout(
+        () => finish(new Error(`CDP "${method}" timed out after ${timeoutMs}ms`)),
+        timeoutMs,
+      );
+      const onAbort = () => finish(makeAbortError());
+      signal?.addEventListener("abort", onAbort, { once: true });
+      cdp
+        .sendCommand(method, cdpParams)
+        .then((res) => finish(null, res as T))
+        .catch((err) => finish(err instanceof Error ? err : new Error(String(err))));
+    });
+  };
+
+  try {
+    cdp.attach("1.3");
+    cdp.on("message", (_ev, method, payload) => {
+      if (method === "Runtime.exceptionThrown") {
+        const desc =
+          payload?.exceptionDetails?.exception?.description ||
+          payload?.exceptionDetails?.text ||
+          "Uncaught page exception";
+        callbacks.onPageError(String(desc));
+      }
+    });
+    await cdpSend("Runtime.enable", undefined, 8_000, params.signal);
+    if (viewport.isMobile) {
+      await cdpSend(
+        "Emulation.setDeviceMetricsOverride",
+        {
+          width: viewport.width,
+          height: viewport.height,
+          deviceScaleFactor: viewport.dpr,
+          mobile: true,
+        },
+        8_000,
+        params.signal,
+      );
+      await cdpSend(
+        "Emulation.setTouchEmulationEnabled",
+        { enabled: true, maxTouchPoints: 5 },
+        8_000,
+        params.signal,
+      );
+    }
+  } catch (err) {
+    await close();
+    throw err;
+  }
+
+  return {
+    async goto(url, timeoutMs, signal) {
+      if (signal?.aborted) throw makeAbortError();
+      await new Promise<void>((resolve, reject) => {
+        let settled = false;
+        const finish = (err?: Error) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          signal?.removeEventListener("abort", onAbort);
+          if (err) reject(err);
+          else resolve();
+        };
+        const timer = setTimeout(
+          () => finish(new Error(`Electron shared verification navigation timeout after ${timeoutMs}ms`)),
+          timeoutMs,
+        );
+        const onAbort = () => finish(makeAbortError());
+        signal?.addEventListener("abort", onAbort, { once: true });
+        win
+          .loadURL(url)
+          .then(() => finish())
+          .catch((err) => finish(err instanceof Error ? err : new Error(String(err))));
+      });
+    },
+    async evaluate<T>(expression: string, timeoutMs = 10_000, signal?: AbortSignal): Promise<T> {
+      const res = await cdpSend<{
+        exceptionDetails?: { exception?: { description?: string }; text?: string };
+        result?: { value?: unknown };
+      }>(
+        "Runtime.evaluate",
+        { expression, returnByValue: true, awaitPromise: true },
+        timeoutMs,
+        signal,
+      );
+      if (res?.exceptionDetails) {
+        throw new Error(
+          res.exceptionDetails.exception?.description ||
+            res.exceptionDetails.text ||
+            "Runtime.evaluate exception",
+        );
+      }
+      return res?.result?.value as T;
+    },
+    async dispatchKey(rawKey, signal) {
+      const spec = resolveCdpKeySpec(rawKey);
+      await cdpSend(
+        "Input.dispatchKeyEvent",
+        {
+          type: "rawKeyDown",
+          key: spec.key,
+          code: spec.code,
+          windowsVirtualKeyCode: spec.windowsVirtualKeyCode,
+          nativeVirtualKeyCode: spec.windowsVirtualKeyCode,
+          ...(spec.text ? { text: spec.text, unmodifiedText: spec.text } : {}),
+        },
+        8_000,
+        signal,
+      );
+      await sleep(20, signal);
+      await cdpSend(
+        "Input.dispatchKeyEvent",
+        {
+          type: "keyUp",
+          key: spec.key,
+          code: spec.code,
+          windowsVirtualKeyCode: spec.windowsVirtualKeyCode,
+          nativeVirtualKeyCode: spec.windowsVirtualKeyCode,
+        },
+        8_000,
+        signal,
+      );
+    },
+    async dispatchMouseClick(x, y, signal) {
+      await cdpSend("Input.dispatchMouseEvent", { type: "mouseMoved", x, y }, 8_000, signal);
+      await cdpSend(
+        "Input.dispatchMouseEvent",
+        { type: "mousePressed", x, y, button: "left", clickCount: 1 },
+        8_000,
+        signal,
+      );
+      await cdpSend(
+        "Input.dispatchMouseEvent",
+        { type: "mouseReleased", x, y, button: "left", clickCount: 1 },
+        8_000,
+        signal,
+      );
+    },
+    async dispatchTouchTap(x, y, signal) {
+      await cdpSend(
+        "Input.dispatchTouchEvent",
+        {
+          type: "touchStart",
+          touchPoints: [{ x, y, radiusX: 10, radiusY: 10, force: 1, id: 1 }],
+        },
+        8_000,
+        signal,
+      );
+      await sleep(25, signal);
+      await cdpSend(
+        "Input.dispatchTouchEvent",
+        { type: "touchEnd", touchPoints: [] },
+        8_000,
+        signal,
+      );
+    },
+    close,
+  };
+}
+
+async function waitForPageReady(
+  page: ElectronSharedVerificationPageLike,
+  bootTimeoutMs: number,
+  signal?: AbortSignal,
+): Promise<void> {
+  const deadline = Date.now() + bootTimeoutMs;
+  while (Date.now() < deadline) {
+    signal?.throwIfAborted();
+    const ready = await page
+      .evaluate<boolean>(IN_PAGE_BOOT_READY_EXPR, Math.min(3_000, Math.max(250, deadline - Date.now())), signal)
+      .catch((err) => {
+        if ((err as Error).name === "AbortError") throw err;
+        return false;
+      });
+    if (ready) return;
+    await sleep(30, signal);
+  }
+  throw new Error(`Timed out waiting ${bootTimeoutMs}ms for window.__PRESSMAKE__ boot readiness`);
+}
+
+async function advanceElectronPageTicks(
+  page: ElectronSharedVerificationPageLike,
+  count: number,
+  signal?: AbortSignal,
+): Promise<void> {
+  const advanced = await page.evaluate<boolean>(
+    `(async () => {
+      const game = globalThis.__PRESSMAKE__;
+      if (!game || typeof game.step !== "function" || typeof game.getSnapshot !== "function") return false;
+      const before = game.getSnapshot().tick;
+      let remaining = ${JSON.stringify(count)};
+      while (remaining > 0) {
+        const batch = Math.min(remaining, 240);
+        await game.step(batch);
+        remaining -= batch;
+      }
+      return typeof before === "number" && game.getSnapshot().tick === before + ${JSON.stringify(count)};
+    })()`,
+    15_000,
+    signal,
+  );
+  if (!advanced) {
+    throw new Error("Game did not acknowledge deterministic tick advancement");
+  }
+}
+
+async function locateSelectorCenter(
+  page: ElectronSharedVerificationPageLike,
+  selector: string,
+  signal?: AbortSignal,
+): Promise<{ readonly visible: boolean; readonly x: number; readonly y: number }> {
+  return page.evaluate<{ readonly visible: boolean; readonly x: number; readonly y: number }>(
+    `(() => {
+      const el = document.querySelector(${JSON.stringify(selector)});
+      if (!el) return { visible: false, x: 0, y: 0 };
+      const style = window.getComputedStyle(el);
+      const rect = el.getBoundingClientRect();
+      const visible =
+        style.display !== "none" &&
+        style.visibility !== "hidden" &&
+        Number(style.opacity) > 0 &&
+        rect.width > 0 &&
+        rect.height > 0;
+      return {
+        visible,
+        x: Math.round(rect.left + rect.width / 2),
+        y: Math.round(rect.top + rect.height / 2),
+      };
+    })()`,
+    5_000,
+    signal,
+  );
+}
+
+async function dispatchRealElectronAction(params: {
+  readonly page: ElectronSharedVerificationPageLike;
+  readonly viewport: ElectronSharedVerificationViewport;
+  readonly actionId: string;
+  readonly binding?: BrowserActionBinding;
+  readonly signal?: AbortSignal;
+}): Promise<void> {
+  const { page, viewport, actionId, binding, signal } = params;
+  const selector = binding?.selector ?? `[data-action="${actionId}"]`;
+  const loc = await locateSelectorCenter(page, selector, signal).catch(() => ({
+    visible: false,
+    x: 0,
+    y: 0,
+  }));
+
+  if (viewport.isMobile) {
+    let tapPoint: { x: number; y: number } | null = loc.visible ? { x: loc.x, y: loc.y } : null;
+    if (!tapPoint && binding?.normalizedPoint) {
+      tapPoint = {
+        x: Math.round(binding.normalizedPoint[0] * viewport.width),
+        y: Math.round(binding.normalizedPoint[1] * viewport.height),
+      };
+    }
+    if (tapPoint) {
+      await page.dispatchTouchTap(tapPoint.x, tapPoint.y, signal);
+      return;
+    }
+    throw new Error(`No touch target for browser action "${actionId}"`);
+  }
+
+  const explicitKey = binding?.key ?? DEFAULT_ACTION_KEYS[actionId];
+  if (explicitKey) {
+    await page.dispatchKey(explicitKey, signal);
+    return;
+  }
+  if (loc.visible) {
+    await page.dispatchMouseClick(loc.x, loc.y, signal);
+    return;
+  }
+  if (binding?.normalizedPoint) {
+    await page.dispatchMouseClick(
+      Math.round(binding.normalizedPoint[0] * viewport.width),
+      Math.round(binding.normalizedPoint[1] * viewport.height),
+      signal,
+    );
+    return;
+  }
+  throw new Error(`No desktop binding for browser action "${actionId}"`);
+}
+
+/**
+ * Production shared browser verification transport backed directly by Electron's
+ * offscreen `BrowserWindow` + CDP (ZERO `playwright-core` dependency), wired into
+ * `StudioWorkerBridge` -> `StudioHost.runFullShipVerification` for packaged Desktop builds.
+ */
+export function createElectronSharedVerificationTransport(
+  options: ElectronSharedVerificationOptions = {},
+): SharedBrowserVerificationTransport {
+  const createPage =
+    options.createPage ??
+    ((params) =>
+      createElectronOffscreenPage({
+        ...params,
+        ...(options.forceCanvas2d !== undefined ? { forceCanvas2d: options.forceCanvas2d } : {}),
+      }));
+
+  return {
+    driverKind: "browser_electron",
+    driverVersion: ELECTRON_SHARED_VERIFICATION_DRIVER_VERSION,
+
+    async resolveEnvironmentProfile(input, signal): Promise<VerificationEnvironmentProfile> {
+      signal?.throwIfAborted();
+      const electronVer = process.versions.electron || "unknown";
+      const chromeVer = process.versions.chrome || "unknown";
+      const fingerprint = sha256Hex(
+        canonicalJson({
+          arch: process.arch,
+          electron: electronVer,
+          chrome: chromeVer,
+          forceCanvas2d: Boolean(options.forceCanvas2d),
+          requiresWebGL: input.requiresWebGL,
+          requireHardware3D: Boolean(input.requireHardware3D),
+        }),
+      );
+      return VerificationEnvironmentProfileSchema.parse({
+        driverKind: "browser_electron",
+        os: process.platform,
+        browserVersion: `electron-${electronVer}/chromium-${chromeVer}`,
+        deviceClass: "desktop_viewport_emulation",
+        viewport: "desktop_and_mobile",
+        renderMode: "unknown",
+        gpuRenderer: `electron-osr;${fingerprint}`,
+        inputMode: "keyboard_mouse_and_touch",
+        isRealTargetDevice: false,
+      });
+    },
+
+    async runMilestones(
+      request: SharedBrowserVerificationTransportRequest,
+      signal?: AbortSignal,
+    ): Promise<readonly VerificationMilestoneObservation[]> {
+      signal?.throwIfAborted();
+      const bootTimeoutMs = Math.max(2_000, request.bootTimeoutMs ?? 12_000);
+      let server: SealedArtifactServer | null = null;
+      const activePages = new Set<ElectronSharedVerificationPageLike>();
+      const onAbort = () => {
+        for (const p of activePages) {
+          void p.close().catch(() => {});
+        }
+        void server?.close().catch(() => {});
+      };
+      signal?.addEventListener("abort", onAbort, { once: true });
+
+      try {
+        server = await startSealedArtifactServer(request.artifact, {
+          mode: "playtest",
+          ...(signal ? { signal } : {}),
+        });
+        signal?.throwIfAborted();
+
+        const allowedOrigin = new URL(server.baseUrl).origin;
+        const observations: VerificationMilestoneObservation[] = [];
+
+        for (const spec of request.milestones) {
+          signal?.throwIfAborted();
+          if (!spec.applicable) continue;
+
+          const consoleErrors: string[] = [];
+          const pageErrors: string[] = [];
+          const missingAssets: string[] = [];
+          let offlineBlocked = false;
+          let primaryObs: InPageObservationPayload | null = null;
+          let idleMetrics: Record<string, unknown> | undefined;
+          let mobileObservation: VerificationMilestoneObservation | undefined;
+          let viewportCountOk = 0;
+
+          for (const vp of DUAL_VIEWPORTS) {
+            signal?.throwIfAborted();
+            const runSinglePass = async (replayEvents: boolean): Promise<InPageObservationPayload> => {
+              const page = await createPage({
+                viewport: vp,
+                allowedOrigin,
+                requiresWebGL: request.requiresWebGL,
+                ...(request.requireHardware3D !== undefined
+                  ? { requireHardware3D: request.requireHardware3D }
+                  : {}),
+                callbacks: {
+                  onConsoleError: (msg) => consoleErrors.push(`[${vp.id}] ${msg}`),
+                  onPageError: (msg) => pageErrors.push(`[${vp.id}] ${msg}`),
+                  onMissingAsset: (msg) => missingAssets.push(`[${vp.id}] ${msg}`),
+                  onOfflineBlocked: (msg) => {
+                    offlineBlocked = true;
+                    consoleErrors.push(`[${vp.id}] ${msg}`);
+                  },
+                },
+                ...(signal ? { signal } : {}),
+              });
+              activePages.add(page);
+              try {
+                const scene = spec.sceneId ?? request.startSceneId;
+                const navUrl = `${server!.baseUrl}/?seed=${request.seed}&scene=${encodeURIComponent(scene)}`;
+                await page.goto(navUrl, bootTimeoutMs, signal);
+                await waitForPageReady(page, bootTimeoutMs, signal);
+                await page.evaluate(
+                  `(() => { globalThis.__PRESSMAKE__?.beginDeterministicVerification?.(); })()`,
+                  5_000,
+                  signal,
+                );
+
+                const bookmarkPayload = request.bookmarksByMilestone?.[spec.milestone];
+                if (spec.bookmarkId && bookmarkPayload?.bookmarkId !== spec.bookmarkId) {
+                  throw new Error(`Missing browser bookmark "${spec.bookmarkId}"`);
+                }
+                if (bookmarkPayload) {
+                  await page.evaluate(
+                    `(async () => {
+                      const bm = ${JSON.stringify(bookmarkPayload)};
+                      const game = globalThis.__PRESSMAKE__;
+                      if (!game || typeof game.restoreBookmark !== "function" || !Number.isSafeInteger(bm.tick)) {
+                        throw new Error("Browser bookmark restore is unavailable");
+                      }
+                      const ok = await game.restoreBookmark(bm);
+                      if (ok === false || game.getSnapshot?.().tick !== bm.tick) {
+                        throw new Error("Browser bookmark restore failed");
+                      }
+                    })()`,
+                    8_000,
+                    signal,
+                  );
+                }
+
+                const sortedEvents = replayEvents
+                  ? [...spec.actionTrace.events].sort((a, b) => a.tick - b.tick)
+                  : [];
+                const initialObs = await page.evaluate<InPageObservationPayload>(
+                  IN_PAGE_READ_OBSERVATION_EXPR,
+                  8_000,
+                  signal,
+                );
+                const startTick = initialObs.tick;
+                const endTick = startTick + spec.actionTrace.totalTicks;
+                let currentTick = startTick;
+                for (const ev of sortedEvents) {
+                  if (ev.tick <= startTick || ev.tick > endTick || ev.released || ev.value !== 1) {
+                    throw new Error(
+                      `Unsupported browser action or action outside replay window: "${ev.actionId}" at tick ${ev.tick}`,
+                    );
+                  }
+                  if (ev.tick > currentTick) {
+                    await advanceElectronPageTicks(page, ev.tick - currentTick, signal);
+                    currentTick = ev.tick;
+                  }
+                  const binding = request.actionBindings?.[ev.actionId];
+                  await dispatchRealElectronAction({
+                    page,
+                    viewport: vp,
+                    actionId: ev.actionId,
+                    ...(binding ? { binding } : {}),
+                    ...(signal ? { signal } : {}),
+                  });
+                }
+
+                const remainingTicks = endTick - currentTick;
+                if (remainingTicks > 0) {
+                  await advanceElectronPageTicks(page, remainingTicks, signal);
+                }
+                return page.evaluate<InPageObservationPayload>(
+                  IN_PAGE_READ_OBSERVATION_EXPR,
+                  8_000,
+                  signal,
+                );
+              } finally {
+                activePages.delete(page);
+                await page.close().catch(() => {});
+              }
+            };
+
+            const baseline = spec.assertions.some((a) => a.operator === "changed_from_idle")
+              ? await runSinglePass(false)
+              : undefined;
+            const obs = await runSinglePass(true);
+            viewportCountOk += 1;
+            const existingPrimary = primaryObs as InPageObservationPayload | null;
+            if (vp.id === "desktop") {
+              primaryObs = obs;
+              idleMetrics = baseline?.metrics;
+            } else if (existingPrimary) {
+              mobileObservation = {
+                ...obs,
+                driverKind: "browser_electron",
+                milestone: spec.milestone,
+                ...(baseline ? { idleMetrics: baseline.metrics } : {}),
+              };
+              primaryObs = {
+                ...existingPrimary,
+                metrics: {
+                  ...existingPrimary.metrics,
+                  mobileViewportVerified: true,
+                  mobileTick: obs.tick,
+                  mobileMetrics: obs.metrics,
+                  viewportsVerified: viewportCountOk,
+                },
+              };
+            }
+          }
+
+          const blockedProxyEgress = server
+            .getBlockedEgress()
+            .filter((entry) => PAGE_LEVEL_PROXY_EGRESS.test(entry));
+          if (blockedProxyEgress.length > 0) {
+            offlineBlocked = true;
+            for (const entry of blockedProxyEgress) {
+              consoleErrors.push(`[egress-proxy] ${entry}`);
+            }
+          }
+
+          const obsData = primaryObs ?? {
+            tick: 0,
+            elapsedSec: 0,
+            metrics: {},
+            events: [],
+          };
+          observations.push({
+            driverKind: "browser_electron",
+            milestone: spec.milestone,
+            tick: obsData.tick,
+            elapsedSec: obsData.elapsedSec,
+            ...(obsData.phase ? { phase: obsData.phase } : {}),
+            metrics: obsData.metrics,
+            ...(idleMetrics ? { idleMetrics } : {}),
+            events: obsData.events,
+            ...(obsData.paramValues ? { paramValues: obsData.paramValues } : {}),
+            ...(obsData.entityProps ? { entityProps: obsData.entityProps } : {}),
+            ...(obsData.assetSlots ? { assetSlots: obsData.assetSlots } : {}),
+            ...(consoleErrors.length > 0 ? { consoleErrors } : {}),
+            ...(pageErrors.length > 0 ? { pageErrors } : {}),
+            ...(missingAssets.length > 0 ? { missingAssets } : {}),
+            ...(offlineBlocked ? { offlineBlocked: true } : {}),
+            ...(mobileObservation ? { mobileObservation } : {}),
+          });
+        }
+
+        return observations;
+      } finally {
+        signal?.removeEventListener("abort", onAbort);
+        await Promise.allSettled([...activePages].map((p) => p.close()));
+        await server?.close().catch(() => {});
+      }
+    },
+  };
+}

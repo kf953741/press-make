@@ -644,6 +644,73 @@ export class CreatorSessionClient {
     };
   }
 
+  async adoptVerifiedAsset(opts: {
+    readonly slotId: string;
+    readonly entityId?: string;
+    readonly sourceFilePath?: string;
+    readonly mediaJobId?: string;
+    readonly candidateId?: string;
+    readonly adoptedPath?: string;
+    readonly applyPolicy?: EditCommandApplyPolicy;
+    readonly source?: EditCommandSource;
+    readonly label?: string;
+  }): Promise<
+    ClientDispatchEditOutcome & {
+      readonly assetId?: string;
+      readonly adoptedPath?: string;
+      readonly contentHash?: string;
+    }
+  > {
+    const project = this.opts.getProjectSnapshot();
+    const pending = this.mutationChain.then(async () => {
+      if (!project || !this.isCurrent(project)) {
+        return { ok: false, reason: "No active project session" };
+      }
+      if (typeof this.opts.desktop.adoptVerifiedAssetToSession !== "function") {
+        return { ok: false, reason: "Verified asset session adoption is unavailable" };
+      }
+      if (!this.snapshot || this.boundSessionId !== project.projectSessionId) {
+        await this.syncFromProject(project);
+      }
+      if (!this.isCurrent(project) || !this.snapshot) {
+        return { ok: false, reason: "CreatorSession is unavailable" };
+      }
+      const res = await this.opts.desktop.adoptVerifiedAssetToSession({
+        projectId: project.project.projectId,
+        projectSessionId: project.projectSessionId,
+        slotId: opts.slotId,
+        ...(opts.entityId ? { entityId: opts.entityId } : {}),
+        ...(opts.sourceFilePath ? { sourceFilePath: opts.sourceFilePath } : {}),
+        ...(opts.mediaJobId ? { mediaJobId: opts.mediaJobId } : {}),
+        ...(opts.candidateId ? { candidateId: opts.candidateId } : {}),
+        ...(opts.adoptedPath ? { adoptedPath: opts.adoptedPath } : {}),
+        operationId: makeOpId(`asset-${opts.slotId}`),
+        expectedDocumentRevision: this.snapshot.documentRevision,
+        projectSessionEpoch: this.snapshot.projectSessionEpoch,
+        applyPolicy: opts.applyPolicy ?? "live",
+        source: opts.source ?? "inspector",
+        ...(opts.label ? { label: opts.label } : {}),
+      });
+      if (this.isCurrent(project)) {
+        this.setSnapshot(res.snapshot);
+      }
+      return {
+        ok: res.result.status === "accepted",
+        result: res.result,
+        snapshot: res.snapshot,
+        assetId: res.assetId,
+        adoptedPath: res.adoptedPath,
+        contentHash: res.contentHash,
+        ...(res.result.status !== "accepted" && res.result.reason ? { reason: res.result.reason } : {}),
+      };
+    });
+    this.mutationChain = pending.catch(() => {});
+    return pending.catch((error: unknown) => ({
+      ok: false,
+      reason: error instanceof Error ? error.message : String(error),
+    }));
+  }
+
   async createCheckpoint(opts?: {
     label?: string;
     promoteToRevision?: boolean;

@@ -1573,13 +1573,43 @@ it("fences paid media IPC, stages asset writes on the worker, and restricts work
     showOpenDialogMock.mockResolvedValueOnce({ filePaths: [modelFile], canceled: false });
     const localModel = { ...ids, ...fence, slotId: "hero-prop", sourceFilePath: modelFile };
     await expect(invoke(IPC_CHANNELS.importAndAdoptLocalAsset, localModel)).rejects.toThrow(/native file picker/);
+    await expect(
+      invoke(IPC_CHANNELS.adoptVerifiedAssetToSession, {
+        ...ids,
+        slotId: "hero-prop",
+        sourceFilePath: modelFile,
+      }),
+    ).rejects.toThrow(/native file picker/);
     await expect(invoke(IPC_CHANNELS.pickLocalAssetFile, "model3d")).resolves.toMatchObject({ path: modelFile });
     expect(showOpenDialogMock.mock.lastCall?.[1]).toMatchObject({ filters: [{ extensions: ["glb"] }] });
     await invoke(IPC_CHANNELS.importAndAdoptLocalAsset, localModel);
     const expectedModelFile = await realpath(modelFile);
+    const normalizedModelFile = process.platform === "win32" ? expectedModelFile.toLowerCase() : expectedModelFile;
     expect(call).toHaveBeenCalledWith("importAndAdoptLocalAsset", {
       ...localModel,
-      sourceFilePath: process.platform === "win32" ? expectedModelFile.toLowerCase() : expectedModelFile,
+      sourceFilePath: normalizedModelFile,
+    });
+    await invoke(IPC_CHANNELS.adoptVerifiedAssetToSession, {
+      ...ids,
+      slotId: "hero-prop",
+      sourceFilePath: modelFile,
+      label: "Swap model via verified session IPC",
+    });
+    expect(call).toHaveBeenCalledWith("adoptVerifiedAssetToSession", {
+      ...ids,
+      slotId: "hero-prop",
+      sourceFilePath: normalizedModelFile,
+      label: "Swap model via verified session IPC",
+    });
+    await invoke(IPC_CHANNELS.adoptVerifiedAssetToSession, {
+      ...ids,
+      slotId: "hero-prop",
+      mediaJobId: "job-verified-1",
+    });
+    expect(call).toHaveBeenCalledWith("adoptVerifiedAssetToSession", {
+      ...ids,
+      slotId: "hero-prop",
+      mediaJobId: "job-verified-1",
     });
     const resume = { ...ids, kind: "sfx", operationId: "operation-1" };
     await expect(invoke(IPC_CHANNELS.resumeMediaOperation, resume)).resolves.toMatchObject({ kind: "sfx", operationId: "operation-1" });

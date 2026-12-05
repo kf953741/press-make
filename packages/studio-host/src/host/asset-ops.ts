@@ -52,6 +52,7 @@ import { listTrackedSourceFiles, sha256Hex } from "@pressmake/protocol/node";
 import { makeInitialEmptySessionSnapshot } from "../project-lifecycle.js";
 import {
   AdoptInlineGeneratedImageRequestSchema,
+  AdoptVerifiedAssetToSessionRequestSchema,
   CheckWorkspacePixelArtRequestSchema,
   ConvertBlendToGlbRequestSchema,
   GenerateAndAdoptAssetRequestSchema,
@@ -64,6 +65,7 @@ import {
   SynthesizeProceduralAudioRequestSchema,
   UseAssetFromLibraryRequestSchema,
   type AdoptInlineGeneratedImageRequest,
+  type AdoptVerifiedAssetToSessionRequest,
   type CheckWorkspacePixelArtRequest,
   type ConvertBlendToGlbRequest,
   type GenerateAndAdoptAssetRequest,
@@ -75,6 +77,13 @@ import {
   type SynthesizeProceduralAudioRequest,
   type UseAssetFromLibraryRequest,
 } from "../rpc.js";
+import {
+  adoptAndPromoteViaCreatorSessionOp,
+  prepareVerifiedRasterSlotTarget,
+  resolveEligibleSessionAssetSlot,
+  stageBaselineSlotBytesForUndo,
+  type SessionAssetAdoptionOutcome,
+} from "../session/session-asset-adoption-router.js";
 import {
   AUDIO_EXTS,
   CODE_EXTS,
@@ -367,7 +376,7 @@ export async function importAndAdoptLocalAssetOp(
   host: StudioHostOpsContext,
   rawReq: ImportLocalAssetRequest,
   turnOpts?: { turnToken?: string },
-): Promise<TurnExecutionResult> {
+): Promise<SessionAssetAdoptionOutcome> {
   const req = ImportLocalAssetRequestSchema.parse(rawReq);
   const ctx = host.requireProject();
   host.assertNotClosing(ctx);
@@ -375,13 +384,48 @@ export async function importAndAdoptLocalAssetOp(
   if (ctx.needsRepair) {
     throw new Error(`Project needs repair before adopting asset: ${ctx.repairReason ?? "unknown"}`);
   }
+  const turnToken = req.turnToken ?? turnOpts?.turnToken;
   if (/\.glb$/i.test(req.sourceFilePath)) {
-    return importLocalModelForSlotOp(host, req, req.turnToken ?? turnOpts?.turnToken);
+    const eligibleGlb = resolveEligibleSessionAssetSlot(host, req.slotId, req.expectedRevision);
+    if (
+      eligibleGlb &&
+      eligibleGlb.declaredSlot.kind === "model3d" &&
+      /^assets\/.+\.glb$/i.test(eligibleGlb.declaredSlot.adoptedPath)
+    ) {
+      return host.trackProjectWrite(ctx, turnToken, async (abortController) =>
+        adoptAndPromoteViaCreatorSessionOp({
+          host,
+          ctx,
+          eligible: eligibleGlb,
+          expectedRevision: req.expectedRevision,
+          expectedCasVersion: req.expectedCasVersion,
+          turnToken,
+          abortController,
+          ...(req.promoteToRevision !== undefined ? { promoteToRevision: req.promoteToRevision } : {}),
+          label: `替换 3D 模型槽位 ${req.slotId}`,
+          adoptRequest: {
+            projectId: ctx.project.projectId,
+            projectSessionId: ctx.projectSessionId,
+            slotId: req.slotId,
+            sourceFilePath: req.sourceFilePath,
+            adoptedPath: eligibleGlb.declaredSlot.adoptedPath,
+            source: "inspector",
+            label: `替换 3D 模型槽位 ${req.slotId}`,
+          },
+          adoptViaSession: (adoptReq, sig) => adoptVerifiedAssetToSessionOp(host, adoptReq, sig),
+          verifyCandidateArtifact: (artifact, targetPath, sha256) => {
+            if (artifact.manifest.files.find((f) => f.path === targetPath)?.sha256Hex !== sha256) {
+              throw new Error(`构建结果没有包含新模型 ${targetPath}，原版本不变`);
+            }
+          },
+        }),
+      );
+    }
+    return importLocalModelForSlotOp(host, req, turnToken);
   }
   const proj = ctx.ledger.getProject(ctx.project.projectId);
   if (!proj) throw new Error("Project missing from ledger");
 
-  const turnToken = req.turnToken ?? turnOpts?.turnToken;
   return host.trackProjectWrite(ctx, turnToken, async (abortController) => {
     const { signal } = abortController;
     const absSrc = path.resolve(req.sourceFilePath);
@@ -406,6 +450,56 @@ export async function importAndAdoptLocalAssetOp(
       store: ctx.store,
     });
     signal.throwIfAborted();
+
+    const eligible = resolveEligibleSessionAssetSlot(host, req.slotId, req.expectedRevision);
+    if (eligible) {
+      const latestProj = ctx.ledger.getProject(ctx.project.projectId);
+      if (!latestProj) throw new Error("Project missing from ledger");
+      if (
+        latestProj.pointers.previewRev !== req.expectedRevision ||
+        latestProj.pointers.casVersion !== req.expectedCasVersion
+      ) {
+        throw new LedgerConflictError(
+          `Stale revision/CAS before asset adoption (expected rev=${req.expectedRevision}/cas=${req.expectedCasVersion}, current rev=${String(latestProj.pointers.previewRev)}/cas=${latestProj.pointers.casVersion})`,
+        );
+      }
+      const baselineSourceRev =
+        ctx.ledger.getRevision(ctx.project.projectId, req.expectedRevision)?.sourceRev ??
+        host.resolveCurrentSourceRev(ctx).sourceRev;
+      const targetAdoptedPath =
+        eligible.declaredSlot.kind === "audio"
+          ? eligible.declaredSlot.adoptedPath
+          : (
+              await prepareVerifiedRasterSlotTarget({
+                ctx,
+                baselineSourceRev,
+                slotId: req.slotId,
+                declaredSlot: eligible.declaredSlot,
+                bytes,
+              })
+            ).adoptedPath;
+      return adoptAndPromoteViaCreatorSessionOp({
+        host,
+        ctx,
+        eligible,
+        expectedRevision: req.expectedRevision,
+        expectedCasVersion: req.expectedCasVersion,
+        turnToken,
+        abortController,
+        ...(req.promoteToRevision !== undefined ? { promoteToRevision: req.promoteToRevision } : {}),
+        label: `采用本地资产 ${req.slotId}`,
+        adoptRequest: {
+          projectId: ctx.project.projectId,
+          projectSessionId: ctx.projectSessionId,
+          slotId: req.slotId,
+          candidateId: candidate.candidateId,
+          adoptedPath: targetAdoptedPath,
+          source: "inspector",
+          label: `采用本地资产 ${req.slotId}`,
+        },
+        adoptViaSession: (adoptReq, sig) => adoptVerifiedAssetToSessionOp(host, adoptReq, sig),
+      });
+    }
 
     const res = await host.runOrchestratedTurn({
       ctx,
@@ -1443,14 +1537,14 @@ async function commitGeneratedSlotCandidateOp(
   host: StudioHostOpsContext,
   params: {
     ctx: OpenProjectSession;
-    req: Pick<GenerateAndAdoptAssetRequest, "slotId" | "expectedRevision" | "expectedCasVersion">;
+    req: Pick<GenerateAndAdoptAssetRequest, "slotId" | "expectedRevision" | "expectedCasVersion" | "promoteToRevision">;
     candidate: AssetCandidate;
     logicalFingerprint: string;
     turnToken: string | undefined;
     abortController: AbortController;
     workerEpoch: number;
   },
-): Promise<TurnExecutionResult> {
+): Promise<SessionAssetAdoptionOutcome> {
   const { ctx, req, candidate, turnToken, abortController, workerEpoch, logicalFingerprint } = params;
   const projectId = ctx.project.projectId;
   const { providerAccountId, idempotencyKey, candidateId, provider, model } = candidate;
@@ -1458,20 +1552,71 @@ async function commitGeneratedSlotCandidateOp(
   const commandId = ctx.ledger.getAttemptByCommandId(adoptCommandBase)
     ? `${adoptCommandBase}-r${randomUUID().slice(0, 8)}`
     : adoptCommandBase;
-  const res = await host.runOrchestratedTurn({
-    ctx, kind: "adopt_asset", turnToken, abortController,
-    command: {
-      commandId,
-      projectId,
+
+  const eligible = resolveEligibleSessionAssetSlot(host, req.slotId, req.expectedRevision);
+  let res: SessionAssetAdoptionOutcome;
+  if (eligible && candidate.localPath && path.dirname(candidate.localPath) === ctx.store.candidatesDir && candidate.contentHash) {
+    const bytes = await createRestrictedWorkspaceOps(ctx.store.candidatesDir).readBytes(
+      path.basename(candidate.localPath),
+      { maxFileBytes: MAX_LOCAL_IMPORT_BYTES, signal: abortController.signal },
+    );
+    if (sha256Hex(bytes) !== candidate.contentHash.toLowerCase()) {
+      throw new Error(`Candidate "${candidateId}" SHA-256 verification failed on disk`);
+    }
+    const baselineSourceRev =
+      ctx.ledger.getRevision(projectId, req.expectedRevision)?.sourceRev ??
+      host.resolveCurrentSourceRev(ctx).sourceRev;
+    const { adoptedPath } = await prepareVerifiedRasterSlotTarget({
+      ctx,
+      baselineSourceRev,
+      slotId: req.slotId,
+      declaredSlot: eligible.declaredSlot,
+      bytes,
+    });
+    res = await adoptAndPromoteViaCreatorSessionOp({
+      host,
+      ctx,
+      eligible,
       expectedRevision: req.expectedRevision,
       expectedCasVersion: req.expectedCasVersion,
-      workerEpoch,
-      kind: "adopt_asset",
-      adoptAsset: { slotId: req.slotId, candidateId },
-      createdAt: new Date().toISOString(),
-      expiresAt: new Date(Date.now() + 30 * 60_000).toISOString(),
-    },
-  });
+      turnToken,
+      abortController,
+      commandId,
+      ...(req.promoteToRevision !== undefined ? { promoteToRevision: req.promoteToRevision } : {}),
+      label: `采用生成贴图 ${req.slotId}`,
+      adoptRequest: {
+        projectId,
+        projectSessionId: ctx.projectSessionId,
+        slotId: req.slotId,
+        candidateId,
+        adoptedPath,
+        source: "inspector",
+        label: `采用生成贴图 ${req.slotId}`,
+      },
+      adoptViaSession: (adoptReq, sig) => adoptVerifiedAssetToSessionOp(host, adoptReq, sig),
+    });
+    if (req.promoteToRevision === false) {
+      return res;
+    }
+  } else {
+    res = await host.runOrchestratedTurn({
+      ctx, kind: "adopt_asset", turnToken, abortController,
+      command: {
+        commandId,
+        projectId,
+        expectedRevision: req.expectedRevision,
+        expectedCasVersion: req.expectedCasVersion,
+        workerEpoch,
+        kind: "adopt_asset",
+        adoptAsset: { slotId: req.slotId, candidateId },
+        createdAt: new Date().toISOString(),
+        expiresAt: new Date(Date.now() + 30 * 60_000).toISOString(),
+      },
+    });
+    if (res.committed && !res.workspaceSyncPending) {
+      await recordCommittedSlotIntoMediaContext(host, ctx, req.slotId, candidate, "generated");
+    }
+  }
 
   ctx.ledger.recordAssetOpCompletion({
     projectId, providerAccountId, idempotencyKey, logicalFingerprint,
@@ -1491,9 +1636,6 @@ async function commitGeneratedSlotCandidateOp(
     },
     completedResultJson: res.committed ? JSON.stringify(res) : null,
   });
-  if (res.committed && !res.workspaceSyncPending) {
-    await recordCommittedSlotIntoMediaContext(host, ctx, req.slotId, candidate, "generated");
-  }
   return res;
 }
 
@@ -1804,7 +1946,7 @@ export async function adoptInlineGeneratedImageOp(
   host: StudioHostOpsContext,
   rawReq: AdoptInlineGeneratedImageRequest,
   turnOpts?: { turnToken?: string },
-): Promise<TurnExecutionResult> {
+): Promise<SessionAssetAdoptionOutcome> {
   const req = AdoptInlineGeneratedImageRequestSchema.parse(rawReq);
   const ctx = host.requireProject();
   host.assertNotClosing(ctx);
@@ -1843,6 +1985,51 @@ export async function adoptInlineGeneratedImageOp(
       store: ctx.store,
     });
     signal.throwIfAborted();
+
+    const eligible = resolveEligibleSessionAssetSlot(host, req.slotId, req.expectedRevision);
+    if (eligible) {
+      const latestProj = ctx.ledger.getProject(ctx.project.projectId);
+      if (!latestProj) throw new Error("Project missing from ledger");
+      if (
+        latestProj.pointers.previewRev !== req.expectedRevision ||
+        latestProj.pointers.casVersion !== req.expectedCasVersion
+      ) {
+        throw new LedgerConflictError(
+          `Stale revision/CAS before asset adoption (expected rev=${req.expectedRevision}/cas=${req.expectedCasVersion}, current rev=${String(latestProj.pointers.previewRev)}/cas=${latestProj.pointers.casVersion})`,
+        );
+      }
+      const baselineSourceRev =
+        ctx.ledger.getRevision(ctx.project.projectId, req.expectedRevision)?.sourceRev ??
+        host.resolveCurrentSourceRev(ctx).sourceRev;
+      const { adoptedPath } = await prepareVerifiedRasterSlotTarget({
+        ctx,
+        baselineSourceRev,
+        slotId: req.slotId,
+        declaredSlot: eligible.declaredSlot,
+        bytes,
+      });
+      return adoptAndPromoteViaCreatorSessionOp({
+        host,
+        ctx,
+        eligible,
+        expectedRevision: req.expectedRevision,
+        expectedCasVersion: req.expectedCasVersion,
+        turnToken,
+        abortController,
+        ...(req.promoteToRevision !== undefined ? { promoteToRevision: req.promoteToRevision } : {}),
+        label: `采用对话生成贴图 ${req.slotId}`,
+        adoptRequest: {
+          projectId: ctx.project.projectId,
+          projectSessionId: ctx.projectSessionId,
+          slotId: req.slotId,
+          candidateId: candidate.candidateId,
+          adoptedPath,
+          source: "chat",
+          label: `采用对话生成贴图 ${req.slotId}`,
+        },
+        adoptViaSession: (adoptReq, sig) => adoptVerifiedAssetToSessionOp(host, adoptReq, sig),
+      });
+    }
 
     const res = await host.runOrchestratedTurn({
       ctx,
@@ -1935,22 +2122,7 @@ async function recordCommittedSlotIntoMediaContext(
   }
 }
 
-export interface AdoptVerifiedAssetToSessionRequest {
-  readonly projectId: string;
-  readonly projectSessionId?: string;
-  readonly slotId: string;
-  readonly entityId?: string;
-  readonly sourceFilePath?: string;
-  readonly mediaJobId?: string;
-  readonly candidateId?: string;
-  readonly adoptedPath?: string;
-  readonly operationId?: string;
-  readonly expectedDocumentRevision?: number;
-  readonly projectSessionEpoch?: number;
-  readonly applyPolicy?: "live" | "next_restart";
-  readonly source?: "chat" | "slider" | "stage_direct" | "inspector" | "undo_redo";
-  readonly label?: string;
-}
+export type { AdoptVerifiedAssetToSessionRequest } from "../rpc.js";
 
 /**
  * Production media adoption path wired directly into `CreatorSession.dispatchVerifiedAssetAdoption`:
@@ -1961,9 +2133,10 @@ export interface AdoptVerifiedAssetToSessionRequest {
  */
 export async function adoptVerifiedAssetToSessionOp(
   host: StudioHostOpsContext,
-  req: AdoptVerifiedAssetToSessionRequest,
+  rawReq: AdoptVerifiedAssetToSessionRequest,
   signal?: AbortSignal,
 ): Promise<DispatchEditCommandResponse & { readonly assetId: string; readonly adoptedPath: string; readonly contentHash: string }> {
+  const req = AdoptVerifiedAssetToSessionRequestSchema.parse(rawReq);
   const ctx = host.requireProject();
   host.assertNotClosing(ctx);
   host.assertMatchingProjectId(ctx, req.projectId, req.projectSessionId);
@@ -1980,13 +2153,18 @@ export async function adoptVerifiedAssetToSessionOp(
     throw new Error("Media adoption verifier context is unavailable for the active project");
   }
 
-  const providedSources = [req.sourceFilePath, req.mediaJobId, req.candidateId].filter((value) => value !== undefined);
-  if (providedSources.length !== 1 || typeof providedSources[0] !== "string" || !providedSources[0].trim()) {
-    throw new Error("adoptVerifiedAssetToSession requires exactly one of sourceFilePath, mediaJobId, or candidateId");
-  }
-
   const snap = session.getSnapshot();
   const declaredSlot = snap.documentView.assetSlots.find((s) => s.slotId === req.slotId);
+  if (declaredSlot) {
+    const baselineSourceRev = host.resolveCurrentSourceRev(ctx).sourceRev;
+    await stageBaselineSlotBytesForUndo({
+      ctx,
+      mediaContext,
+      baselineSourceRev,
+      declaredSlot,
+      ...(signal ? { signal } : {}),
+    });
+  }
   const operationId = req.operationId ?? `adopt-slot-${req.slotId}-${randomUUID().slice(0, 8)}`;
   const expectedDocumentRevision = req.expectedDocumentRevision ?? snap.documentRevision;
   const projectSessionEpoch = req.projectSessionEpoch ?? snap.projectSessionEpoch;
@@ -2073,7 +2251,7 @@ export async function adoptVerifiedAssetToSessionOp(
       await checkBytes(bytes, defaultTargetPath);
       await mediaContext.stageVerifiedAssetBytes(defaultTargetPath, bytes, {
         source: "user-upload",
-        license: "user-supplied",
+        license: declaredSlot.kind === "model3d" ? "Unspecified; user-supplied model" : "user-supplied",
       });
       mediaContext.registerIntakeRecord({
         assetId,
@@ -2126,10 +2304,12 @@ export async function adoptVerifiedAssetToSessionOp(
   let verificationSource: "media_job_journal" | "asset_service_intake" = "asset_service_intake";
   if (declaredSlot) {
     await checkBytes(bytes, defaultTargetPath);
-    const isGenerated = candidate.provider !== "local-upload";
+    const isGenerated = candidate.provider !== "local-upload" && candidate.provider !== "local-import";
     await mediaContext.stageVerifiedAssetBytes(defaultTargetPath, bytes, {
       source: isGenerated ? "generated" : "user-upload",
-      ...(isGenerated ? { provider: candidate.provider, model: candidate.model } : { license: "user-supplied" }),
+      ...(isGenerated
+        ? { license: "ai-generated", provider: candidate.provider, model: candidate.model }
+        : { license: "user-supplied" }),
     });
     if (isGenerated) {
       assetId = mediaContext.recordCompletedMediaJob({

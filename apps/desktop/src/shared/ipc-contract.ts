@@ -17,7 +17,10 @@ import type {
   CompactChatSessionResult,
   LanPreviewSessionInfo,
   SequencedStudioEvent,
-} from "@pressmake/studio-host";
+  SharedBrowserVerificationTransportRequest,
+  VerificationEnvironmentProfile,
+  VerificationMilestoneObservation,
+} from "@pressmake/studio-host/main";
 import type {
   ActPlaytestSessionArgs,
   CapturePlaytestSessionArgs,
@@ -85,6 +88,7 @@ export const IPC_CHANNELS = {
   importShareFeedback: "pressmake:importShareFeedback",
   submitRollback: "pressmake:submitRollback",
   importAndAdoptLocalAsset: "pressmake:importAndAdoptLocalAsset",
+  adoptVerifiedAssetToSession: "pressmake:adoptVerifiedAssetToSession",
   submitAgentTurn: "pressmake:submitAgentTurn",
   submitPlanTurn: "pressmake:submitPlanTurn",
   enhancePrompt: "pressmake:enhancePrompt",
@@ -520,6 +524,7 @@ export interface MainToWorkerRpcRequest {
     | "importShareFeedback"
     | "submitRollback"
     | "importAndAdoptLocalAsset"
+    | "adoptVerifiedAssetToSession"
     | "submitAgentTurn"
     | "submitPlanTurn"
     | "enhancePrompt"
@@ -582,6 +587,28 @@ export interface MainToWorkerPlaytestResult {
 
 export interface MainToWorkerPlaytestError {
   type: "playtest_error";
+  runId: string;
+  ok: false;
+  name: string;
+  message: string;
+}
+
+export interface MainToWorkerSharedVerificationEnvResult {
+  type: "shared_verification_env_result";
+  runId: string;
+  ok: true;
+  profile: VerificationEnvironmentProfile;
+}
+
+export interface MainToWorkerSharedVerificationResult {
+  type: "shared_verification_result";
+  runId: string;
+  ok: true;
+  observations: readonly VerificationMilestoneObservation[];
+}
+
+export interface MainToWorkerSharedVerificationError {
+  type: "shared_verification_error";
   runId: string;
   ok: false;
   name: string;
@@ -670,6 +697,9 @@ export type MainToWorkerMessage =
   | MainToWorkerEnhancePromptCancel
   | MainToWorkerPlaytestResult
   | MainToWorkerPlaytestError
+  | MainToWorkerSharedVerificationEnvResult
+  | MainToWorkerSharedVerificationResult
+  | MainToWorkerSharedVerificationError
   | MainToWorkerAgentEvent
   | MainToWorkerAgentResult
   | MainToWorkerAgentError
@@ -709,6 +739,24 @@ export interface WorkerToMainPlaytestRun {
 
 export interface WorkerToMainPlaytestCancel {
   type: "cancel_playtest";
+  runId: string;
+}
+
+export interface WorkerToMainSharedVerificationEnv {
+  type: "run_shared_verification_env";
+  runId: string;
+  params: Pick<SharedBrowserVerificationTransportRequest, "requiresWebGL" | "requireHardware3D">;
+}
+
+export interface WorkerToMainSharedVerificationRun {
+  type: "run_shared_verification";
+  runId: string;
+  turnToken?: string;
+  request: SharedBrowserVerificationTransportRequest;
+}
+
+export interface WorkerToMainSharedVerificationCancel {
+  type: "cancel_shared_verification";
   runId: string;
 }
 
@@ -793,6 +841,9 @@ export type WorkerToMainMessage =
   | WorkerToMainEventPush
   | WorkerToMainPlaytestRun
   | WorkerToMainPlaytestCancel
+  | WorkerToMainSharedVerificationEnv
+  | WorkerToMainSharedVerificationRun
+  | WorkerToMainSharedVerificationCancel
   | { type: "run_play_session"; runId: string; operation: PlaySessionOperation }
   | { type: "cancel_play_session"; runId: string }
   | WorkerToMainAgentRun

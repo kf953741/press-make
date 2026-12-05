@@ -21,10 +21,13 @@ import type {
 import {
   StudioHost,
   makeInitialEmptySessionSnapshot,
+  type SharedBrowserVerificationTransport,
   type StudioCodingSessionFactoryParams,
   type StudioEnginesOptions,
   type StudioPlaySessionActionRequest,
   type StudioPlaySessionActionResult,
+  type VerificationEnvironmentProfile,
+  type VerificationMilestoneObservation,
 } from "@pressmake/studio-host";
 import type {
   MainToWorkerMessage,
@@ -120,6 +123,10 @@ function startWorker(): void {
       studioSkillsDir?: string;
       libraryRoots?: readonly string[];
       hasNativePlaySessions?: boolean;
+      sharedVerification?: {
+        driverKind: "browser_electron" | "browser_playwright";
+        driverVersion: string;
+      };
     } | undefined;
     const port = event.ports?.[0] as MessagePortLike | undefined;
     if (msg?.type !== "init" || !port) return;
@@ -133,6 +140,7 @@ function startWorker(): void {
       msg.studioSkillsDir,
       msg.libraryRoots,
       msg.hasNativePlaySessions,
+      msg.sharedVerification,
     );
   });
 }
@@ -146,12 +154,24 @@ export function attachStudioHost(
   studioSkillsDir?: string,
   libraryRoots?: readonly string[],
   hasNativePlaySessions = false,
+  sharedVerification?: {
+    driverKind: "browser_electron" | "browser_playwright";
+    driverVersion: string;
+  },
 ): void {
   const post = (msg: WorkerToMainMessage) => port.postMessage(msg);
 
   const pendingPlaytests = new Map<
     string,
     { resolve: (ev: PlaytestEvidence) => void; reject: (err: Error) => void }
+  >();
+  const pendingSharedVerificationEnv = new Map<
+    string,
+    { resolve: (profile: VerificationEnvironmentProfile) => void; reject: (err: Error) => void }
+  >();
+  const pendingSharedVerificationRuns = new Map<
+    string,
+    { resolve: (obs: readonly VerificationMilestoneObservation[]) => void; reject: (err: Error) => void }
   >();
   const pendingAgents = new Map<
     string,
@@ -300,8 +320,65 @@ export function attachStudioHost(
     },
   };
 
+  const proxySharedVerificationTransport: SharedBrowserVerificationTransport | undefined =
+    sharedVerification
+      ? {
+          driverKind: sharedVerification.driverKind,
+          driverVersion: sharedVerification.driverVersion,
+          resolveEnvironmentProfile(params, signal) {
+            if (signal?.aborted) {
+              const err = new Error("Shared browser verification cancelled");
+              err.name = "AbortError";
+              return Promise.reject(err);
+            }
+            const runId = randomUUID();
+            return new Promise<VerificationEnvironmentProfile>((resolve, reject) => {
+              const onAbort = () => post({ type: "cancel_shared_verification", runId });
+              signal?.addEventListener("abort", onAbort, { once: true });
+              pendingSharedVerificationEnv.set(runId, {
+                resolve: (profile) => {
+                  signal?.removeEventListener("abort", onAbort);
+                  resolve(profile);
+                },
+                reject: (err) => {
+                  signal?.removeEventListener("abort", onAbort);
+                  reject(err);
+                },
+              });
+              post({ type: "run_shared_verification_env", runId, params });
+            });
+          },
+          runMilestones(request, signal) {
+            if (signal?.aborted) {
+              const err = new Error("Shared browser verification cancelled");
+              err.name = "AbortError";
+              return Promise.reject(err);
+            }
+            const runId = randomUUID();
+            return new Promise<readonly VerificationMilestoneObservation[]>((resolve, reject) => {
+              const onAbort = () => post({ type: "cancel_shared_verification", runId });
+              signal?.addEventListener("abort", onAbort, { once: true });
+              pendingSharedVerificationRuns.set(runId, {
+                resolve: (observations) => {
+                  signal?.removeEventListener("abort", onAbort);
+                  resolve(observations);
+                },
+                reject: (err) => {
+                  signal?.removeEventListener("abort", onAbort);
+                  reject(err);
+                },
+              });
+              post({ type: "run_shared_verification", runId, request });
+            });
+          },
+        }
+      : undefined;
+
   const host = new StudioHost({
     playtest: proxyPlaytest,
+    ...(proxySharedVerificationTransport
+      ? { browserVerificationTransport: proxySharedVerificationTransport }
+      : {}),
     ...(hasNativePlaySessions ? { playSessionManager: proxyPlaySessions } : {}),
     ...(libraryRoots ? { libraryRoots } : {}),
     codingSessionFactory: ({ project, workspaceDir, initialSnapshot, turnToken, playSession, playtestCandidate, toolSurface }) => {
@@ -584,6 +661,10 @@ export function attachStudioHost(
         return host.importAndAdoptLocalAsset(
           req.params as Parameters<StudioHost["importAndAdoptLocalAsset"]>[0],
           { turnToken: req.id },
+        );
+      case "adoptVerifiedAssetToSession":
+        return host.adoptVerifiedAssetToSession(
+          req.params as Parameters<StudioHost["adoptVerifiedAssetToSession"]>[0],
         );
       case "submitAgentTurn": {
         const { toolSurface, ...turn } = req.params as Parameters<StudioHost["submitAgentTurn"]>[0] & { toolSurface?: "unified" | "legacy" };
@@ -946,6 +1027,43 @@ export function attachStudioHost(
         const err = new Error(msg.message);
         err.name = msg.name || "Error";
         p.reject(err);
+      }
+      return;
+    }
+
+    if (msg.type === "shared_verification_env_result") {
+      const p = pendingSharedVerificationEnv.get(msg.runId);
+      if (p) {
+        pendingSharedVerificationEnv.delete(msg.runId);
+        p.resolve(msg.profile);
+      }
+      return;
+    }
+
+    if (msg.type === "shared_verification_result") {
+      const p = pendingSharedVerificationRuns.get(msg.runId);
+      if (p) {
+        pendingSharedVerificationRuns.delete(msg.runId);
+        p.resolve(msg.observations);
+      }
+      return;
+    }
+
+    if (msg.type === "shared_verification_error") {
+      const envPending = pendingSharedVerificationEnv.get(msg.runId);
+      if (envPending) {
+        pendingSharedVerificationEnv.delete(msg.runId);
+        const err = new Error(msg.message);
+        err.name = msg.name || "Error";
+        envPending.reject(err);
+        return;
+      }
+      const runPending = pendingSharedVerificationRuns.get(msg.runId);
+      if (runPending) {
+        pendingSharedVerificationRuns.delete(msg.runId);
+        const err = new Error(msg.message);
+        err.name = msg.name || "Error";
+        runPending.reject(err);
       }
       return;
     }

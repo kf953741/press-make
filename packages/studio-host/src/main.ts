@@ -24,3 +24,14 @@ export type {
   StudioRollbackResult,
 } from "./host.js";
 export { normalizeDeployedUrl } from "./host/share-publisher.js";
+export {
+  VerificationEnvironmentProfileSchema,
+  type VerificationEnvironmentProfile,
+  type VerificationMilestoneObservation,
+  type VerificationObservedEvent,
+} from "./verification/verification-contract.js";
+export type { BrowserActionBinding } from "./verification/browser-verification-adapter.js";
+export type {
+  SharedBrowserVerificationTransport,
+  SharedBrowserVerificationTransportRequest,
+} from "./verification/desktop-browser-transport.js";

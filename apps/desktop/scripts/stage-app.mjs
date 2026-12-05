@@ -109,7 +109,12 @@ const [mainBuild, preloadBuild, workerBuild, mcpBuild, acpRelayBuild] = await Pr
 
 // Check the dependency graph esbuild can resolve at bundle time. Installed-app smoke checks
 // also inspect the shipped files and exercise the resolved runtime paths.
-function assertAllowedMetafileBundle(bundleName, buildResult, allowedExternals) {
+function assertAllowedMetafileBundle(
+  bundleName,
+  buildResult,
+  allowedExternals,
+  options = {},
+) {
   const metafile = buildResult.metafile;
   if (!metafile) {
     throw new Error(`Missing esbuild metafile for ${bundleName}`);
@@ -128,7 +133,8 @@ function assertAllowedMetafileBundle(bundleName, buildResult, allowedExternals) 
       `Bundle ${bundleName} contains unexpected external imports: ${unexpected.join(", ")} (allowed: ${[...allowedExternals].join(", ")})`,
     );
   }
-  const forbiddenInputs = Object.keys(metafile.inputs).filter((inputPath) =>
+  const inputPaths = Object.keys(metafile.inputs);
+  const forbiddenInputs = inputPaths.filter((inputPath) =>
     /(^|[\\/])playwright(-core)?([\\/]|$)/i.test(inputPath),
   );
   if (forbiddenInputs.length > 0) {
@@ -136,15 +142,28 @@ function assertAllowedMetafileBundle(bundleName, buildResult, allowedExternals) 
       `Bundle ${bundleName} pulled forbidden playwright input(s): ${forbiddenInputs.join(", ")}`,
     );
   }
+  for (const requiredSubstr of options.requiredInputSubstrings ?? []) {
+    if (!inputPaths.some((inputPath) => inputPath.replace(/\\/g, "/").includes(requiredSubstr))) {
+      throw new Error(
+        `Bundle ${bundleName} is missing required input matching "${requiredSubstr}"`,
+      );
+    }
+  }
 }
 
 assertAllowedMetafileBundle(
   "main.mjs",
   mainBuild,
   new Set(["electron", "bufferutil", "utf-8-validate"]),
+  { requiredInputSubstrings: ["electron-shared-verification"] },
 );
 assertAllowedMetafileBundle("preload.cjs", preloadBuild, new Set(["electron"]));
-assertAllowedMetafileBundle("studio-worker.mjs", workerBuild, new Set(["esbuild"]));
+assertAllowedMetafileBundle(
+  "studio-worker.mjs",
+  workerBuild,
+  new Set(["esbuild"]),
+  { requiredInputSubstrings: ["desktop-browser-transport"] },
+);
 assertAllowedMetafileBundle("pressmake-mcp.mjs", mcpBuild, new Set(["esbuild"]));
 assertAllowedMetafileBundle("acp-stdio-relay.mjs", acpRelayBuild, new Set());
 
@@ -393,6 +412,7 @@ const releaseCheck = await runDesktopReleaseCheck({
   repoRoot,
   stageDir,
   platform: targetPlatform,
+  verifySharedVerificationBundle: true,
 });
 if (!releaseCheck.ok) {
   throw new Error(`Desktop release check failed:\n${releaseCheck.errors.join("\n")}`);

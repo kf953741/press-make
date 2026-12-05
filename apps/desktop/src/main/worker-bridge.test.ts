@@ -5,7 +5,16 @@ import type { UnifiedHostToolCallbacks } from "@pressmake/agent";
 import { encodePngRgba, type PlaytestExecutor } from "@pressmake/core";
 import { Phaser2DEngineAdapter } from "@pressmake/engine-phaser-2d";
 import { PlaytestEvidenceSchema } from "@pressmake/protocol";
-import { makeInitialEmptySessionSnapshot, StudioHost, type StudioProjectSnapshot } from "@pressmake/studio-host";
+import {
+  CasVerificationEvidenceStore,
+  makeInitialEmptySessionSnapshot,
+  StudioHost,
+  VERIFICATION_SUITE_REL_PATH,
+  type SharedBrowserVerificationTransport,
+  type StudioProjectSnapshot,
+} from "@pressmake/studio-host";
+import { LocalCasStore } from "@pressmake/core";
+import { sha256Hex } from "@pressmake/protocol/node";
 import { expect, it, vi } from "vitest";
 import { attachStudioHost } from "../worker/studio-worker.js";
 import type { MainToWorkerRpcRequest } from "../shared/ipc-contract.js";
@@ -38,10 +47,26 @@ vi.mock("electron", async () => {
   class Process extends EventEmitter {
     pid = process.pid;
     postMessage(
-      input: { externalStagingBaseDir?: string },
+      input: {
+        externalStagingBaseDir?: string;
+        sharedVerification?: {
+          driverKind: "browser_electron" | "browser_playwright";
+          driverVersion: string;
+        };
+      },
       [port]: [Port],
     ) {
-      fixture.attach!(port, undefined, undefined, undefined, input.externalStagingBaseDir);
+      fixture.attach!(
+        port,
+        undefined,
+        undefined,
+        undefined,
+        input.externalStagingBaseDir,
+        undefined,
+        undefined,
+        undefined,
+        input.sharedVerification,
+      );
     }
     kill() { this.emit("exit", 0); }
   }
@@ -644,3 +669,346 @@ it("redirects desktop candidate-staging outside OS user-config folders blocked b
     }),
   ).resolves.toBe("/home/alice/.cache/pressmake/candidate-staging");
 });
+
+it("wires Electron shared verification transport and CreatorSession verified asset adoption end-to-end through StudioWorkerBridge and studio-worker", async () => {
+  fixture.root = await mkdtemp(path.join(os.tmpdir(), "pressmake-worker-phase3-e2e-"));
+  fixture.attach = attachStudioHost;
+  const projectDir = path.join(fixture.root, "desktop-e2e-project");
+
+  const playtestRun: PlaytestExecutor["run"] = async (params) => {
+    const frameDir = path.join(params.evidenceOutputDir, "frames");
+    await mkdir(frameDir, { recursive: true });
+    const png = encodePngRgba({ width: 2, height: 2, rgba: new Uint8Array(16).fill(180) });
+    const frameFor = (id: string) => path.join(frameDir, `${id}.png`);
+    await Promise.all(params.profile.viewports.map((vp) => writeFile(frameFor(vp.id), png)));
+    return PlaytestEvidenceSchema.parse({
+      evidenceId: `ev-${Math.random().toString(36).slice(2)}`,
+      artifactDigestHex: params.artifact.artifactDigestHex,
+      testSuiteVersion: "1.0.0",
+      seed: params.seed,
+      startSceneId: params.startSceneId,
+      gameplayMode: params.profile.gameplayMode ?? "action",
+      hookDetected: true,
+      smokePromotionAuthorized: false,
+      verificationLevel: "gameplay_verified",
+      promotable: true,
+      environments: params.profile.viewports.map((vp) => ({
+        browserName: "chromium",
+        browserVersion: "136.0.0.0",
+        gpuBackend: "angle-metal",
+        renderMode: "hardware",
+        webgl2Available: true,
+        viewportId: vp.id,
+        viewportWidth: vp.width,
+        viewportHeight: vp.height,
+      })),
+      assertions: params.profile.viewports.flatMap((vp) =>
+        params.profile.mandatoryAssertions.map((id) => ({
+          id,
+          viewportId: vp.id,
+          name: id,
+          mandatory: true,
+          passed: true,
+          screenshotPath: frameFor(vp.id),
+        })),
+      ),
+      contactSheetPaths: params.profile.viewports.map((vp) => frameFor(vp.id)),
+      consoleErrors: [],
+      waivedConsoleErrors: [],
+      pageErrors: [],
+      durationMs: 12,
+      createdAt: new Date().toISOString(),
+    });
+  };
+
+  const resolveEnvSpy = vi.fn(async () => ({
+    driverKind: "browser_electron" as const,
+    os: process.platform,
+    browserVersion: "electron-35/chromium-134",
+    deviceClass: "desktop_viewport_emulation" as const,
+    viewport: "desktop_and_mobile" as const,
+    renderMode: "unknown" as const,
+    gpuRenderer: "electron-osr;worker-e2e",
+    inputMode: "keyboard_mouse_and_touch" as const,
+    isRealTargetDevice: false,
+  }));
+  const runMilestonesSpy = vi.fn(async (req: Parameters<SharedBrowserVerificationTransport["runMilestones"]>[0]) =>
+    req.milestones
+      .filter((m) => m.applicable)
+      .map((m) => ({
+        driverKind: "browser_electron" as const,
+        milestone: m.milestone,
+        tick: m.actionTrace.totalTicks,
+        elapsedSec: m.actionTrace.totalTicks / 60,
+        metrics: { mobileViewportVerified: true, score: 42, viewportsVerified: 2 },
+        events: [],
+        mobileObservation: {
+          driverKind: "browser_electron" as const,
+          milestone: m.milestone,
+          tick: m.actionTrace.totalTicks,
+          elapsedSec: m.actionTrace.totalTicks / 60,
+          metrics: { mobileViewportVerified: true, score: 42 },
+          events: [],
+        },
+      })),
+  );
+
+  const sharedVerificationTransport: SharedBrowserVerificationTransport = {
+    driverKind: "browser_electron",
+    driverVersion: "electron-shared-verification@1.0.0",
+    resolveEnvironmentProfile: resolveEnvSpy,
+    runMilestones: runMilestonesSpy,
+  };
+
+  const bridge = new StudioWorkerBridge({
+    workerEntryPath: "unused-in-mock",
+    engineOptions: {},
+    playtest: { suiteVersion: "1.0.0", run: playtestRun },
+    sharedVerificationTransport,
+  });
+
+  try {
+    await bridge.start();
+    const created = await bridge.call<StudioProjectSnapshot>("createProject", {
+      targetDir: projectDir,
+      name: "Worker Phase3 E2E",
+      engineId: "phaser-2d",
+      skeletonId: "sunlit-cove",
+      autoBootstrapV1: false,
+    });
+    const ids = { projectId: created.project.projectId, projectSessionId: created.projectSessionId };
+
+    const v1 = await bridge.call<{ committed: boolean }>("ensureV1Bootstrapped", ids);
+    expect(v1.committed).toBe(true);
+
+    const snapAfterV1 = await bridge.call<StudioProjectSnapshot>("getProjectState");
+    const v2Suite = await bridge.call<{ committed: boolean; errorMessage?: string }>("submitManualFileEdit", {
+      ...ids,
+      expectedRevision: 1,
+      expectedCasVersion: snapAfterV1.pointers.casVersion,
+      summary: "Declare shared verification suite",
+      edits: [
+        {
+          path: VERIFICATION_SUITE_REL_PATH,
+          content: JSON.stringify(
+            {
+              schemaVersion: 1,
+              requirementVersion: "req-worker-e2e",
+              suite: {
+                schemaVersion: 1,
+                suiteId: "worker-shared-suite",
+                suiteVersion: "1.0.0",
+                projectId: ids.projectId,
+                milestones: [
+                  {
+                    milestone: "first_impression",
+                    label: "Dual viewport ready",
+                    applicable: true,
+                    entityIds: [],
+                    requirementIds: ["REQ-BOOT"],
+                    actionTrace: { schemaVersion: 1, seed: 42, fixedDt: 1 / 60, totalTicks: 8, events: [] },
+                    assertions: [
+                      {
+                        assertionId: "dual_vp",
+                        milestone: "first_impression",
+                        label: "Mobile viewport verified",
+                        requirementId: "REQ-BOOT",
+                        metricPath: "metrics.mobileViewportVerified",
+                        operator: "eq",
+                        expected: true,
+                        severity: "hard_defect",
+                      },
+                    ],
+                  },
+                  {
+                    milestone: "core_action",
+                    label: "Core action",
+                    applicable: false,
+                    notApplicableReason: "Boot-only worker fixture",
+                    entityIds: [],
+                    requirementIds: [],
+                    actionTrace: { schemaVersion: 1, seed: 42, fixedDt: 1 / 60, totalTicks: 1, events: [] },
+                    assertions: [],
+                  },
+                  {
+                    milestone: "intentional_error",
+                    label: "Intentional error",
+                    applicable: false,
+                    notApplicableReason: "Boot-only worker fixture",
+                    entityIds: [],
+                    requirementIds: [],
+                    actionTrace: { schemaVersion: 1, seed: 42, fixedDt: 1 / 60, totalTicks: 1, events: [] },
+                    assertions: [],
+                  },
+                  {
+                    milestone: "success",
+                    label: "Success",
+                    applicable: false,
+                    notApplicableReason: "Boot-only worker fixture",
+                    entityIds: [],
+                    requirementIds: [],
+                    actionTrace: { schemaVersion: 1, seed: 42, fixedDt: 1 / 60, totalTicks: 1, events: [] },
+                    assertions: [],
+                  },
+                  {
+                    milestone: "failure_recovery",
+                    label: "Failure recovery",
+                    applicable: false,
+                    notApplicableReason: "Boot-only worker fixture",
+                    entityIds: [],
+                    requirementIds: [],
+                    actionTrace: { schemaVersion: 1, seed: 42, fixedDt: 1 / 60, totalTicks: 1, events: [] },
+                    assertions: [],
+                  },
+                  {
+                    milestone: "restart_continue",
+                    label: "Restart continue",
+                    applicable: false,
+                    notApplicableReason: "Boot-only worker fixture",
+                    entityIds: [],
+                    requirementIds: [],
+                    actionTrace: { schemaVersion: 1, seed: 42, fixedDt: 1 / 60, totalTicks: 1, events: [] },
+                    assertions: [],
+                  },
+                ],
+              },
+            },
+            null,
+            2,
+          ),
+        },
+      ],
+    });
+    expect(v2Suite.committed, v2Suite.errorMessage).toBe(true);
+
+    // 1. runFullShipVerification routes through StudioWorkerBridge -> sharedVerificationTransport (browser_electron)
+    const ship = await bridge.call<{ ok: boolean; promotable: boolean; revision: number }>(
+      "runFullShipVerification",
+      { ...ids, revision: 2 },
+    );
+    expect(ship).toMatchObject({ ok: true, promotable: true, revision: 2 });
+    expect(resolveEnvSpy).toHaveBeenCalledTimes(1);
+    expect(runMilestonesSpy).toHaveBeenCalledTimes(1);
+
+    const evSummary = await bridge.call<{ evidence: { assertions: Array<{ id: string; passed: boolean; message?: string }> } }>(
+      "getRevisionEvidence",
+      { ...ids, revision: 2 },
+    );
+    const sharedAssertion = evSummary.evidence.assertions.find((a) => a.id === "pressmake.shared-ship-verification");
+    expect(sharedAssertion?.passed).toBe(true);
+    const cas = new LocalCasStore(path.join(projectDir, ".pressmake", "cas"));
+    await cas.init();
+    const evStore = new CasVerificationEvidenceStore({ store: cas, projectId: ids.projectId });
+    const verifiedCas = await evStore.loadAndVerifyEvidence(sharedAssertion!.message!);
+    expect(verifiedCas.valid).toBe(true);
+    expect(verifiedCas.evidence?.driverKind).toBe("browser_electron");
+
+    // 2. Desktop asset adoption routes through CreatorSession undo stack & matches promoteToRevision CAS sealing!
+    const snapV2 = await bridge.call<StudioProjectSnapshot>("getProjectState");
+    const v2BoatHash = snapV2.assetsManifest!.slots.find((s) => s.slotId === "hero-boat")!.adoptedHash;
+
+    // Raw hash patch via dispatchEditCommand MUST still be rejected!
+    const creatorBefore = await bridge.call<{
+      projectSessionEpoch: number;
+      documentRevision: number;
+      undoCount: number;
+    }>("getCreatorSessionState", ids);
+    const forged = await bridge.call<{ result: { status: string; rejectionCode?: string } }>(
+      "dispatchEditCommand",
+      {
+        ...ids,
+        command: {
+          operationId: "forged-asset-hash",
+          projectSessionEpoch: creatorBefore.projectSessionEpoch,
+          expectedDocumentRevision: creatorBefore.documentRevision,
+          target: { kind: "asset_slot", slotId: "hero-boat" },
+          patch: { adoptedHash: sha256Hex("forged"), adoptedPath: "assets/hero-boat.png" },
+          applyPolicy: "live",
+          source: "inspector",
+        },
+      },
+    );
+    expect(forged.result.status).toBe("rejected");
+    expect(forged.result.rejectionCode).toBe("UNDECLARED_TARGET");
+
+    // Local desktop upload routed via importAndAdoptLocalAsset(promoteToRevision: false) enters unified undo stack
+    const crimsonBoat = encodePngRgba({ width: 64, height: 64, rgba: new Uint8Array(64 * 64 * 4).fill(210) });
+    const crimsonHash = sha256Hex(crimsonBoat);
+    const crimsonFile = path.join(fixture.root, "boat-crimson.png");
+    await writeFile(crimsonFile, crimsonBoat);
+
+    const stagedAdopt = await bridge.call<{
+      committed: boolean;
+      sessionAdoption?: {
+        result: { status: string };
+        contentHash: string;
+        snapshot: { canUndo: boolean; undoCount: number; documentView: { assetSlots: Array<{ slotId: string; adoptedHash: string }> } };
+      };
+    }>("importAndAdoptLocalAsset", {
+      ...ids,
+      slotId: "hero-boat",
+      sourceFilePath: crimsonFile,
+      expectedRevision: 2,
+      expectedCasVersion: snapV2.pointers.casVersion,
+      promoteToRevision: false,
+    });
+    expect(stagedAdopt.committed).toBe(false);
+    expect(stagedAdopt.sessionAdoption?.result.status).toBe("accepted");
+    expect(stagedAdopt.sessionAdoption?.contentHash).toBe(crimsonHash);
+    expect(stagedAdopt.sessionAdoption?.snapshot.canUndo).toBe(true);
+    expect(stagedAdopt.sessionAdoption?.snapshot.undoCount).toBe(1);
+
+    // Undo restores v2 verified boat hash; Redo restores crimson boat hash
+    const undone = await bridge.call<{
+      result: { status: string };
+      snapshot: { undoCount: number; documentView: { assetSlots: Array<{ slotId: string; adoptedHash: string }> } };
+    }>("undoEditCommand", ids);
+    expect(undone.result.status).toBe("accepted");
+    expect(undone.snapshot.documentView.assetSlots.find((s) => s.slotId === "hero-boat")?.adoptedHash).toBe(v2BoatHash);
+
+    const redone = await bridge.call<{
+      result: { status: string };
+      snapshot: { documentView: { assetSlots: Array<{ slotId: string; adoptedHash: string }> } };
+    }>("redoEditCommand", ids);
+    expect(redone.result.status).toBe("accepted");
+    expect(redone.snapshot.documentView.assetSlots.find((s) => s.slotId === "hero-boat")?.adoptedHash).toBe(crimsonHash);
+
+    // promoteToRevision seals the verified crimson boat atomically into CAS revision v3
+    const promoted = await bridge.call<{ ok: boolean; committedRevision: number | null }>(
+      "createCreatorCheckpoint",
+      { ...ids, promoteToRevision: true, label: "Promote desktop verified boat" },
+    );
+    expect(promoted).toMatchObject({ ok: true, committedRevision: 3 });
+
+    // Direct desktop adoptVerifiedAssetToSession RPC also works over studio-worker
+    const emeraldBoat = encodePngRgba({ width: 64, height: 64, rgba: new Uint8Array(64 * 64 * 4).fill(90) });
+    const emeraldHash = sha256Hex(emeraldBoat);
+    const emeraldFile = path.join(fixture.root, "boat-emerald.png");
+    await writeFile(emeraldFile, emeraldBoat);
+    const directAdopt = await bridge.call<{
+      result: { status: string };
+      contentHash: string;
+      snapshot: { canUndo: boolean; undoCount: number };
+    }>("adoptVerifiedAssetToSession", {
+      ...ids,
+      slotId: "hero-boat",
+      sourceFilePath: emeraldFile,
+      label: "Direct session verified adoption",
+    });
+    expect(directAdopt.result.status).toBe("accepted");
+    expect(directAdopt.contentHash).toBe(emeraldHash);
+    expect(directAdopt.snapshot.canUndo).toBe(true);
+    expect(directAdopt.snapshot.undoCount).toBe(1);
+
+    // Undo restores v3 crimson boat cleanly
+    const undoneToV3 = await bridge.call<{
+      result: { status: string };
+      snapshot: { documentView: { assetSlots: Array<{ slotId: string; adoptedHash: string }> } };
+    }>("undoEditCommand", ids);
+    expect(undoneToV3.result.status).toBe("accepted");
+    expect(undoneToV3.snapshot.documentView.assetSlots.find((s) => s.slotId === "hero-boat")?.adoptedHash).toBe(crimsonHash);
+  } finally {
+    await bridge.stop();
+    await rm(fixture.root, { recursive: true, force: true });
+  }
+}, 60_000);

@@ -425,6 +425,7 @@ export interface DesktopReleaseCheckOptions {
   desktopDir: string;
   repoRoot?: string;
   stageDir?: string;
+  verifySharedVerificationBundle?: boolean;
   maxArtKitBytes?: number;
   requiredFiles?: readonly string[];
   platform?: NodeJS.Platform;
@@ -585,6 +586,39 @@ export async function runDesktopReleaseCheck(
         status: present ? "pass" : "fail",
         message: present ? `Found staged file ${rel}` : `Missing staged file: ${rel}`,
       });
+    }
+
+    if (options.verifySharedVerificationBundle) {
+      const bundleSpecs: ReadonlyArray<{
+        readonly rel: string;
+        readonly requiredMarker: string;
+      }> = [
+        { rel: "dist/main.mjs", requiredMarker: "electron-shared-verification@" },
+        { rel: "extra-runtime/worker/studio-worker.mjs", requiredMarker: "run_shared_verification" },
+      ];
+      for (const spec of bundleSpecs) {
+        const abs = path.join(options.stageDir, spec.rel);
+        if (!(await fileExists(abs))) {
+          checks.push({
+            id: `staged_shared_verification:${spec.rel}`,
+            status: "fail",
+            message: `Missing staged bundle for shared verification check: ${spec.rel}`,
+          });
+          continue;
+        }
+        const source = await readFile(abs, "utf8");
+        const hasPlaywrightImport = /(?:from|require\s*\(|import\s*\()\s*["']playwright(?:-core)?["']/.test(source);
+        const hasRequiredMarker = source.includes(spec.requiredMarker);
+        checks.push({
+          id: `staged_shared_verification:${spec.rel}`,
+          status: !hasPlaywrightImport && hasRequiredMarker ? "pass" : "fail",
+          message: hasPlaywrightImport
+            ? `Staged ${spec.rel} illegally imports playwright-core`
+            : !hasRequiredMarker
+              ? `Staged ${spec.rel} is missing required shared verification marker "${spec.requiredMarker}"`
+              : `Staged ${spec.rel} bundles shared verification transport with zero playwright-core imports`,
+        });
+      }
     }
 
     // Byte-for-byte parity between source and staged offline Art Kit manifest & Kitbash builder

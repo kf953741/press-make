@@ -16,6 +16,10 @@ import {
   type BrowserActionBinding,
 } from "./browser-verification-adapter.js";
 import {
+  createTransportBrowserVerificationDriver,
+  type SharedBrowserVerificationTransport,
+} from "./desktop-browser-transport.js";
+import {
   buildFourLayerQualificationReport,
   type ExplicitRequirementEvidenceItem,
   type FourLayerQualificationReport,
@@ -90,6 +94,7 @@ export interface RunHostSharedVerificationInput {
   ) => Promise<BuiltArtifact>;
   readonly executablePath?: string;
   readonly headless?: boolean;
+  readonly browserVerificationTransport?: SharedBrowserVerificationTransport;
   readonly signal?: AbortSignal;
 }
 
@@ -233,15 +238,24 @@ export async function runHostSharedVerificationIfDeclared(
       ? (contract.bookmarksByMilestone as Partial<Record<VerificationMilestoneKind, Readonly<Record<string, unknown>>>>)
       : undefined;
 
-  const browserDriver = createPlaywrightVerificationDriver({
-    artifact,
-    startSceneId,
-    requiresWebGL,
-    ...(bookmarksByMilestone ? { bookmarksByMilestone } : {}),
-    ...(actionBindings ? { actionBindings } : {}),
-    ...(input.executablePath ? { executablePath: input.executablePath } : {}),
-    ...(input.headless !== undefined ? { headless: input.headless } : {}),
-  });
+  const browserDriver = input.browserVerificationTransport
+    ? createTransportBrowserVerificationDriver({
+        transport: input.browserVerificationTransport,
+        artifact,
+        startSceneId,
+        requiresWebGL,
+        ...(bookmarksByMilestone ? { bookmarksByMilestone } : {}),
+        ...(actionBindings ? { actionBindings } : {}),
+      })
+    : createPlaywrightVerificationDriver({
+        artifact,
+        startSceneId,
+        requiresWebGL,
+        ...(bookmarksByMilestone ? { bookmarksByMilestone } : {}),
+        ...(actionBindings ? { actionBindings } : {}),
+        ...(input.executablePath ? { executablePath: input.executablePath } : {}),
+        ...(input.headless !== undefined ? { headless: input.headless } : {}),
+      });
 
   const moduleContracts: readonly BehaviorModuleContractInput[] =
     contract.moduleContracts && contract.moduleContracts.length > 0
@@ -378,7 +392,9 @@ export async function hasVerifiedSharedShipEvidence(
   const store = new CasVerificationEvidenceStore({ store: ctx.store, projectId: ctx.project.projectId });
   const verified = await store.loadAndVerifyEvidence(assertion.message);
   const record = verified.evidence;
-  return Boolean(verified.valid && record?.passed && record.driverKind === "browser_playwright" &&
+  const isRealBrowserDriver =
+    record?.driverKind === "browser_playwright" || record?.driverKind === "browser_electron";
+  return Boolean(verified.valid && record?.passed && isRealBrowserDriver &&
     record.keyInput.artifactDigest === revision.artifactDigestHex && record.keyInput.sourceRev === revision.sourceRev &&
     record.keyInput.compilationReceiptId);
 }

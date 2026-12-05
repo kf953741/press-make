@@ -15,6 +15,7 @@ import type { PlaySessionBackend } from "@pressmake/playtest/kernel";
 import {
   buildMinimalChildEnv,
   type SequencedStudioEvent,
+  type SharedBrowserVerificationTransport,
   type StudioEnginesOptions,
 } from "@pressmake/studio-host/main";
 import type {
@@ -112,6 +113,10 @@ export class StudioWorkerBridge {
     string,
     { ac: AbortController; turnToken?: string }
   >();
+  private readonly activeSharedVerifications = new Map<
+    string,
+    { ac: AbortController; turnToken?: string }
+  >();
   private readonly activeAgentRuns = new Map<
     string,
     { ac: AbortController; turnToken?: string }
@@ -139,6 +144,7 @@ export class StudioWorkerBridge {
       engineOptions: Phaser2DEngineOptions;
       enginesOptions?: StudioEnginesOptions;
       playtest: PlaytestExecutor;
+      sharedVerificationTransport?: SharedBrowserVerificationTransport;
       createPlaySessionManager?: (onClosed: (sessionId: string) => void) => PlaySessionBackend;
       aiRuntime?: DesktopAiRuntime;
     },
@@ -237,6 +243,8 @@ export class StudioWorkerBridge {
         this.pendingRpc.clear();
         for (const [, entry] of this.activePlaytests) entry.ac.abort();
         this.activePlaytests.clear();
+        for (const [, entry] of this.activeSharedVerifications) entry.ac.abort();
+        this.activeSharedVerifications.clear();
         for (const ac of this.activePlaySessionOperations.values()) ac.abort();
         this.activePlaySessionOperations.clear();
         void playSessions?.closeAll().catch(() => {});
@@ -330,6 +338,70 @@ export class StudioWorkerBridge {
           if (entry) {
             entry.ac.abort();
           }
+          return;
+        }
+
+        if (msg.type === "run_shared_verification_env") {
+          const transport = this.opts.sharedVerificationTransport;
+          if (!transport) {
+            this.safePost({
+              type: "shared_verification_error",
+              runId: msg.runId,
+              ok: false,
+              name: "Error",
+              message: "Shared browser verification transport is unavailable",
+            });
+            return;
+          }
+          const ac = new AbortController();
+          this.activeSharedVerifications.set(msg.runId, { ac });
+          void transport
+            .resolveEnvironmentProfile(msg.params, ac.signal)
+            .then((profile) => {
+              this.activeSharedVerifications.delete(msg.runId);
+              this.safePost({ type: "shared_verification_env_result", runId: msg.runId, ok: true, profile });
+            })
+            .catch((err) => {
+              this.activeSharedVerifications.delete(msg.runId);
+              const e = err instanceof Error ? err : new Error(String(err));
+              this.safePost({ type: "shared_verification_error", runId: msg.runId, ok: false, name: e.name, message: e.message });
+            });
+          return;
+        }
+
+        if (msg.type === "run_shared_verification") {
+          const transport = this.opts.sharedVerificationTransport;
+          if (!transport) {
+            this.safePost({
+              type: "shared_verification_error",
+              runId: msg.runId,
+              ok: false,
+              name: "Error",
+              message: "Shared browser verification transport is unavailable",
+            });
+            return;
+          }
+          const ac = new AbortController();
+          this.activeSharedVerifications.set(msg.runId, {
+            ac,
+            ...(msg.turnToken ? { turnToken: msg.turnToken } : {}),
+          });
+          void transport
+            .runMilestones(msg.request, ac.signal)
+            .then((observations) => {
+              this.activeSharedVerifications.delete(msg.runId);
+              this.safePost({ type: "shared_verification_result", runId: msg.runId, ok: true, observations });
+            })
+            .catch((err) => {
+              this.activeSharedVerifications.delete(msg.runId);
+              const e = err instanceof Error ? err : new Error(String(err));
+              this.safePost({ type: "shared_verification_error", runId: msg.runId, ok: false, name: e.name, message: e.message });
+            });
+          return;
+        }
+
+        if (msg.type === "cancel_shared_verification") {
+          this.activeSharedVerifications.get(msg.runId)?.ac.abort();
           return;
         }
 
@@ -555,6 +627,14 @@ export class StudioWorkerBridge {
         studioSkillsDir: this.opts.studioSkillsDir,
         libraryRoots: this.opts.libraryRoots,
         hasNativePlaySessions: Boolean(playSessions),
+        ...(this.opts.sharedVerificationTransport
+          ? {
+              sharedVerification: {
+                driverKind: this.opts.sharedVerificationTransport.driverKind,
+                driverVersion: this.opts.sharedVerificationTransport.driverVersion,
+              },
+            }
+          : {}),
       }, [workerPort]);
     });
 
@@ -679,7 +759,7 @@ export class StudioWorkerBridge {
               // On turn RPC timeout, abort playtests/agents/images scoped to the EXACT unified `effectiveTurnToken`!
               if (isTurnMethod && effectiveTurnToken) {
                 this.opts.aiRuntime?.releaseTurnPin(effectiveTurnToken);
-                for (const map of [this.activePlaytests, this.activeAgentRuns, this.activeImageRuns, this.activeTtsRuns]) {
+                for (const map of [this.activePlaytests, this.activeSharedVerifications, this.activeAgentRuns, this.activeImageRuns, this.activeTtsRuns]) {
                   for (const [, entry] of map) {
                     if (entry.turnToken === effectiveTurnToken) {
                       entry.ac.abort();
@@ -737,6 +817,8 @@ export class StudioWorkerBridge {
   private async stopWorker(): Promise<void> {
     for (const [, entry] of this.activePlaytests) entry.ac.abort();
     this.activePlaytests.clear();
+    for (const [, entry] of this.activeSharedVerifications) entry.ac.abort();
+    this.activeSharedVerifications.clear();
     for (const ac of this.activePlaySessionOperations.values()) ac.abort();
     this.activePlaySessionOperations.clear();
     for (const [, entry] of this.activeAgentRuns) entry.ac.abort();

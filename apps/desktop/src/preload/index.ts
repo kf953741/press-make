@@ -53,6 +53,8 @@ const api = {
   submitRollback: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.submitRollback, req),
   importAndAdoptLocalAsset: (req: unknown) =>
     ipcRenderer.invoke(IPC_CHANNELS.importAndAdoptLocalAsset, req),
+  adoptVerifiedAssetToSession: (req: unknown) =>
+    ipcRenderer.invoke(IPC_CHANNELS.adoptVerifiedAssetToSession, req),
   submitAgentTurn: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.submitAgentTurn, req),
   submitPlanTurn: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.submitPlanTurn, req),
   enhancePrompt: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.enhancePrompt, req),

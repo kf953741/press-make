@@ -327,4 +327,99 @@ describe("runDesktopReleaseCheck", () => {
     expect(badReport.errors.some((e) => e.includes("Smoke test"))).toBe(true);
     expect(badReport.errors.some((e) => e.includes("Code signing"))).toBe(true);
   });
+
+  it("verifies staged Desktop bundles include Electron shared verification transport without playwright-core", async () => {
+    const root = await makeTempDir();
+    const desktopDir = path.join(root, "apps", "desktop");
+    const stageDir = path.join(root, "stage");
+
+    await mkdir(path.join(desktopDir, "dist", "main"), { recursive: true });
+    await mkdir(path.join(desktopDir, "dist", "preload"), { recursive: true });
+    await mkdir(path.join(stageDir, "renderer"), { recursive: true });
+    await mkdir(path.join(stageDir, "dist"), { recursive: true });
+    await mkdir(path.join(stageDir, "extra-runtime", "worker"), { recursive: true });
+    await mkdir(path.join(stageDir, "extra-runtime", "engine-libs", "@pressmake", "game-sdk", "dist"), { recursive: true });
+    await mkdir(path.join(stageDir, "extra-runtime", "engine-libs", "@pressmake", "three-runtime", "dist"), { recursive: true });
+    await mkdir(path.join(stageDir, "extra-runtime", "scripts"), { recursive: true });
+    await mkdir(path.join(root, "packages", "core", "assets", "art-kit", "hdri"), { recursive: true });
+    await mkdir(path.join(stageDir, "extra-runtime", "art-kit", "hdri"), { recursive: true });
+    await mkdir(path.join(root, "packages", "core", "scripts", "kitbash"), { recursive: true });
+    await mkdir(path.join(stageDir, "extra-runtime", "kitbash"), { recursive: true });
+
+    const payloadBytes = Buffer.from("art-kit-bytes");
+    const manifestFixture = JSON.stringify({
+      schemaVersion: 1,
+      generator: "fixture",
+      totalBytes: payloadBytes.length,
+      maxBudgetBytes: 1024,
+      entries: [{ id: "h", kind: "hdri", relativePath: "hdri/a.hdr", bytes: payloadBytes.length, sha256: sha256Hex(payloadBytes), format: "hdr" }],
+    });
+    for (const dir of [path.join(root, "packages", "core", "assets", "art-kit"), path.join(stageDir, "extra-runtime", "art-kit")]) {
+      await writeFile(path.join(dir, "manifest.json"), manifestFixture);
+      await writeFile(path.join(dir, "hdri/a.hdr"), payloadBytes);
+    }
+    for (const f of [
+      path.join(root, "packages", "core", "scripts", "kitbash", "build_kitbash.py"),
+      path.join(stageDir, "extra-runtime", "kitbash", "build_kitbash.py"),
+    ]) {
+      await writeFile(f, "print('ok')\n");
+    }
+    await writeFile(path.join(desktopDir, "package.json"), JSON.stringify({ version: "1.0.0" }));
+    await writeFile(path.join(desktopDir, "dist", "main", "index.js"), "// main");
+    await writeFile(path.join(desktopDir, "dist", "preload", "index.cjs"), "// preload");
+    await writeFile(path.join(stageDir, "renderer", "index.html"), "<!doctype html>");
+    await writeFile(path.join(stageDir, "renderer", "app.js"), "// app");
+    await writeFile(path.join(stageDir, "renderer", "glb-webgl.js"), "// webgl");
+    await writeFile(path.join(stageDir, "extra-runtime", "engine-libs", "@pressmake", "game-sdk", "dist", "index.js"), "// sdk");
+    await writeFile(path.join(stageDir, "extra-runtime", "engine-libs", "@pressmake", "three-runtime", "dist", "index.js"), "// 3d");
+    await writeFile(path.join(stageDir, "extra-runtime", "scripts", "process_actor_glb.py"), "# py");
+    await writeFile(path.join(stageDir, "extra-runtime", "worker", "pressmake-mcp.mjs"), "// mcp");
+    await writeFile(path.join(stageDir, "extra-runtime", "worker", "acp-stdio-relay.mjs"), "// acp");
+    await writeFile(path.join(stageDir, "dist", "main.mjs"), 'const DRIVER = "electron-shared-verification@1.0.0";');
+    await writeFile(path.join(stageDir, "dist", "preload.cjs"), "// preload");
+    await writeFile(path.join(stageDir, "extra-runtime", "worker", "studio-worker.mjs"), 'const MSG = "run_shared_verification";');
+
+    const okReport = await runDesktopReleaseCheck({
+      appVersion: "1.0.0",
+      desktopDir,
+      repoRoot: root,
+      stageDir,
+      platform: "darwin",
+      env: {},
+      verifySharedVerificationBundle: true,
+    });
+    expect(okReport.ok, JSON.stringify(okReport.errors)).toBe(true);
+
+    // Injecting playwright-core into studio-worker.mjs MUST fail release check
+    await writeFile(
+      path.join(stageDir, "extra-runtime", "worker", "studio-worker.mjs"),
+      'import pw from "playwright-core"; const MSG = "run_shared_verification";',
+    );
+    const pwFail = await runDesktopReleaseCheck({
+      appVersion: "1.0.0",
+      desktopDir,
+      repoRoot: root,
+      stageDir,
+      platform: "darwin",
+      env: {},
+      verifySharedVerificationBundle: true,
+    });
+    expect(pwFail.ok).toBe(false);
+    expect(pwFail.errors.join(" ")).toContain("illegally imports playwright-core");
+
+    // Missing shared verification marker in main.mjs MUST fail release check
+    await writeFile(path.join(stageDir, "extra-runtime", "worker", "studio-worker.mjs"), 'const MSG = "run_shared_verification";');
+    await writeFile(path.join(stageDir, "dist", "main.mjs"), "// stripped main");
+    const missingMarker = await runDesktopReleaseCheck({
+      appVersion: "1.0.0",
+      desktopDir,
+      repoRoot: root,
+      stageDir,
+      platform: "darwin",
+      env: {},
+      verifySharedVerificationBundle: true,
+    });
+    expect(missingMarker.ok).toBe(false);
+    expect(missingMarker.errors.join(" ")).toContain("electron-shared-verification@");
+  });
 });

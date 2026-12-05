@@ -116,6 +116,7 @@ import {
   type StudioEnginesOptions,
 } from "./project-lifecycle.js";
 import {
+  AdoptVerifiedAssetToSessionRequestSchema,
   CancelActiveTurnRequestSchema,
   CreateProjectRequestSchema,
   DeleteProjectSkillRequestSchema,
@@ -362,6 +363,7 @@ export type {
  */
 export class StudioHost {
   private readonly playtest: PlaytestExecutor;
+  private readonly browserVerificationTransport?: StudioHostOptions["browserVerificationTransport"];
   private playSessionManager?: PlaySessionBackend;
   private playSessionManagerPromise: Promise<PlaySessionBackend> | undefined;
   private playSessionBuildsInFlight = 0;
@@ -442,6 +444,9 @@ export class StudioHost {
 
   constructor(options: StudioHostOptions) {
     this.playtest = options.playtest;
+    if (options.browserVerificationTransport) {
+      this.browserVerificationTransport = options.browserVerificationTransport;
+    }
     if (options.playSessionManager) this.playSessionManager = options.playSessionManager;
     if (options.simulateGame) this.simulateGame = options.simulateGame;
     if (options.codingSessionFactory) this.codingSessionFactory = options.codingSessionFactory;
@@ -470,6 +475,9 @@ export class StudioHost {
 
     this.opsCtx = {
       playtest: this.playtest,
+      ...(this.browserVerificationTransport
+        ? { browserVerificationTransport: this.browserVerificationTransport }
+        : {}),
       ...(this.simulateGame ? { simulateGame: this.simulateGame } : {}),
       ...(this.codingSessionFactory ? { codingSessionFactory: this.codingSessionFactory } : {}),
       ...(this.mediaProviderFactory ? { mediaProviderFactory: this.mediaProviderFactory } : {}),
@@ -2199,8 +2207,9 @@ export class StudioHost {
   }
 
   adoptVerifiedAssetToSession(
-    req: AdoptVerifiedAssetToSessionRequest,
+    rawReq: AdoptVerifiedAssetToSessionRequest,
   ): Promise<DispatchEditCommandResponse & { readonly assetId: string; readonly adoptedPath: string; readonly contentHash: string }> {
+    const req = AdoptVerifiedAssetToSessionRequestSchema.parse(rawReq);
     const ctx = this.requireProject();
     this.assertMatchingProjectId(ctx, req.projectId, req.projectSessionId);
     return this.trackProjectWrite(ctx, undefined, (controller) =>

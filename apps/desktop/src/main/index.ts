@@ -32,6 +32,7 @@ import {
 import { resolveDesktopRuntimePaths } from "../shared/runtime-paths.js";
 import { DesktopAiRuntime } from "./ai-runtime.js";
 import { ElectronPlaytestRunner } from "./electron-playtest.js";
+import { createElectronSharedVerificationTransport } from "./electron-shared-verification.js";
 import { GameServicesBroker } from "./game-services.js";
 import { DesktopGodotService } from "./godot-service.js";
 import { registerDesktopIpc, type DesktopIpcController } from "./ipc.js";
@@ -2454,6 +2455,9 @@ async function bootstrapDesktopApp(): Promise<void> {
     },
   };
   const playtest = new ElectronPlaytestRunner({ forceCanvas2d: FORCE_CANVAS2D });
+  const sharedVerificationTransport = createElectronSharedVerificationTransport({
+    forceCanvas2d: FORCE_CANVAS2D,
+  });
   const worker = new StudioWorkerBridge({
     workerEntryPath: paths.workerEntryPath,
     ...(paths.driveHelperPath ? { driveHelperPath: paths.driveHelperPath } : {}),
@@ -2461,6 +2465,7 @@ async function bootstrapDesktopApp(): Promise<void> {
     engineOptions: paths.engineOptions,
     enginesOptions: effectiveEnginesOptions,
     playtest,
+    sharedVerificationTransport,
     createPlaySessionManager: (onClosed) => playtest.createPlaySessionManager(onClosed),
     libraryRoots: aiRuntime.getLibraryRoots(),
     aiRuntime,

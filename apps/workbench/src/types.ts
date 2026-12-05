@@ -890,8 +890,31 @@ export interface PressMakeDesktopBridge {
     sourceFilePath: string;
     expectedRevision: number;
     expectedCasVersion: number;
+    promoteToRevision?: boolean;
     turnToken?: string;
   }): Promise<TurnExecutionResult>;
+  adoptVerifiedAssetToSession?(req: {
+    projectId: string;
+    projectSessionId?: string;
+    slotId: string;
+    entityId?: string;
+    sourceFilePath?: string;
+    mediaJobId?: string;
+    candidateId?: string;
+    adoptedPath?: string;
+    operationId?: string;
+    expectedDocumentRevision?: number;
+    projectSessionEpoch?: number;
+    applyPolicy?: "live" | "next_restart";
+    source?: "chat" | "slider" | "stage_direct" | "inspector" | "undo_redo";
+    label?: string;
+  }): Promise<
+    DispatchEditCommandResponse & {
+      readonly assetId: string;
+      readonly adoptedPath: string;
+      readonly contentHash: string;
+    }
+  >;
   submitAgentTurn(req: {
     projectId: string;
     projectSessionId: string;
@@ -957,6 +980,7 @@ export interface PressMakeDesktopBridge {
     slotId: string;
     expectedRevision: number;
     expectedCasVersion: number;
+    promoteToRevision?: boolean;
     turnToken?: string;
   } & ({
     prompt: string;
@@ -1188,6 +1212,7 @@ export interface PressMakeDesktopBridge {
     prompt?: string;
     expectedRevision: number;
     expectedCasVersion: number;
+    promoteToRevision?: boolean;
     turnToken?: string;
   }): Promise<TurnExecutionResult>;
   updateLockedRules(req: {

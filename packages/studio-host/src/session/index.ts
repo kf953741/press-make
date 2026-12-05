@@ -28,6 +28,15 @@ export {
 } from "./natural-language-edit-router.js";
 
 export {
+  adoptAndPromoteViaCreatorSessionOp,
+  prepareVerifiedRasterSlotTarget,
+  resolveEligibleSessionAssetSlot,
+  stageBaselineSlotBytesForUndo,
+  type EligibleSessionSlotContext,
+  type SessionAssetAdoptionOutcome,
+} from "./session-asset-adoption-router.js";
+
+export {
   CompilationReceiptCache,
   computeWorkspaceCompilationIdentity,
   type CompilationCacheStats,

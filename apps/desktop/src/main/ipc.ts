@@ -20,6 +20,7 @@ import {
 import {
   AckStageRevisionRequestSchema,
   AdoptInlineGeneratedImageRequestSchema,
+  AdoptVerifiedAssetToSessionRequestSchema,
   ApplyArtRecipeRequestSchema,
   CancelActiveTurnRequestSchema,
   CheckWorkspacePixelArtRequestSchema,
@@ -951,6 +952,24 @@ export function registerDesktopIpc(params: {
     }
     currentSessionFor({ ...req, projectSessionId });
     return params.worker.call("importAndAdoptLocalAsset", { ...req, sourceFilePath: canonicalFile, projectSessionId });
+  });
+
+  handle(IPC_CHANNELS.adoptVerifiedAssetToSession, async (_ev, rawReq) => {
+    const req = AdoptVerifiedAssetToSessionRequestSchema.parse(rawReq);
+    const projectSessionId = currentSessionFor(req);
+    let canonicalFile: string | undefined;
+    if (req.sourceFilePath) {
+      canonicalFile = await canonicalize(req.sourceFilePath);
+      if (!authorizedImportFiles.has(canonicalFile)) {
+        throw new Error("Asset file path was not authorized via native file picker");
+      }
+      currentSessionFor({ ...req, projectSessionId });
+    }
+    return params.worker.call("adoptVerifiedAssetToSession", {
+      ...req,
+      ...(canonicalFile ? { sourceFilePath: canonicalFile } : {}),
+      projectSessionId,
+    });
   });
 
   handle(IPC_CHANNELS.submitAgentTurn, (_ev, rawReq) => {
