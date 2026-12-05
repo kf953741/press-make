@@ -11,7 +11,7 @@ import { build as bundle } from "esbuild";
 import { chromium, type Browser, type Frame, type Page } from "playwright-core";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import type { PlaytestExecutor } from "@pressmake/core";
-import { chromiumRenderingArgs, resolveChromiumBinary } from "@pressmake/playtest";
+import { chromiumPlatformArgs, chromiumRenderingArgs, resolveChromiumBinary } from "@pressmake/playtest";
 import {
   PlaytestEvidenceSchema,
   type EditCommandApplyPolicy,
@@ -134,6 +134,7 @@ const HARNESS_HTML = `<!doctype html>
         activePort = null;
       }
       if (activeFrame) {
+        try { activeFrame.src = "about:blank"; } catch {}
         activeFrame.remove();
         activeFrame = null;
       }
@@ -421,7 +422,50 @@ async function sendEditOverRealBridge(
   );
 }
 
+async function destroyStageInBrowser(page: Page): Promise<void> {
+  await page.evaluate(() => {
+    (window as unknown as { __HARNESS__?: { destroyStage(): void } }).__HARNESS__?.destroyStage();
+  }).catch(() => {});
+}
+
 let replayBindingSequence = 0;
+let cachedWorkbenchReplayBundle: Promise<string> | null = null;
+function getWorkbenchReplayBundle(): Promise<string> {
+  if (!cachedWorkbenchReplayBundle) {
+    const clientPath = fileURLToPath(new URL("../../../../apps/workbench/src/session/creator-session-client.ts", import.meta.url));
+    const bridgePath = fileURLToPath(new URL("../../../../apps/workbench/src/bridge-client.ts", import.meta.url));
+    cachedWorkbenchReplayBundle = bundle({
+      stdin: {
+        contents: `
+          import { CreatorSessionClient } from ${JSON.stringify(clientPath)};
+          import { PreviewBridgeClient } from ${JSON.stringify(bridgePath)};
+          window.__replayWorkbenchDraft = async (project, nonce, rpcName) => {
+            const iframe = document.getElementById("stage-frame");
+            const bridge = new PreviewBridgeClient();
+            const connected = await bridge.connect({ targetWindow: iframe.contentWindow,
+              targetOrigin: new URL(iframe.src).origin, nonce, tuningSpecs: project.config?.specs,
+              timeoutMs: ${browserTimeoutMs} });
+            if (connected.mode !== "connected") throw new Error("Workbench PreviewBridgeClient handshake failed");
+            const stage = { bridge, getBridgeMode: () => bridge.getMode(), getMountGeneration: () => 1 };
+            const desktop = Object.fromEntries(["getCreatorSessionState", "dispatchEditCommand", "ackStageRevision"]
+              .map(method => [method, request => window[rpcName](method, request)]));
+            const client = new CreatorSessionClient({ desktop, stage, getProjectSnapshot: () => project });
+            return client.replayDraftStateToStage(project);
+          };`,
+        resolveDir: fileURLToPath(new URL("../../../../apps/workbench", import.meta.url)),
+        loader: "ts",
+      },
+      bundle: true,
+      write: false,
+      platform: "browser",
+      format: "iife",
+      target: "es2022",
+      logLevel: "silent",
+    }).then((out) => out.outputFiles[0]!.text);
+  }
+  return cachedWorkbenchReplayBundle;
+}
+
 async function replayWithWorkbenchClient(page: Page, host: StudioHost, project: Awaited<ReturnType<StudioHost["getProjectState"]>>, nonce: string) {
   const rpcName = `__creatorSessionRpc${++replayBindingSequence}`;
   await page.exposeBinding(rpcName, async (_source, method: string, request: unknown) => {
@@ -430,29 +474,13 @@ async function replayWithWorkbenchClient(page: Page, host: StudioHost, project: 
     if (method === "ackStageRevision") return host.ackStageRevision(request as Parameters<StudioHost["ackStageRevision"]>[0]);
     throw new Error(`Unexpected Workbench RPC: ${method}`);
   });
-  const clientPath = fileURLToPath(new URL("../../../../apps/workbench/src/session/creator-session-client.ts", import.meta.url));
-  const bridgePath = fileURLToPath(new URL("../../../../apps/workbench/src/bridge-client.ts", import.meta.url));
-  const bundled = await bundle({ stdin: { contents: `
-    import { CreatorSessionClient } from ${JSON.stringify(clientPath)};
-    import { PreviewBridgeClient } from ${JSON.stringify(bridgePath)};
-    window.__replayWorkbenchDraft = async (project, nonce) => {
-      const iframe = document.getElementById("stage-frame");
-      const bridge = new PreviewBridgeClient();
-      const connected = await bridge.connect({ targetWindow: iframe.contentWindow,
-        targetOrigin: new URL(iframe.src).origin, nonce, tuningSpecs: project.config?.specs,
-        timeoutMs: ${browserTimeoutMs} });
-      if (connected.mode !== "connected") throw new Error("Workbench PreviewBridgeClient handshake failed");
-      const stage = { bridge, getBridgeMode: () => bridge.getMode(), getMountGeneration: () => 1 };
-      const desktop = Object.fromEntries(["getCreatorSessionState", "dispatchEditCommand", "ackStageRevision"]
-        .map(method => [method, request => window[${JSON.stringify(rpcName)}](method, request)]));
-      const client = new CreatorSessionClient({ desktop, stage, getProjectSnapshot: () => project });
-      return client.replayDraftStateToStage(project);
-    };`, resolveDir: fileURLToPath(new URL("../../../../apps/workbench", import.meta.url)), loader: "ts" },
-    bundle: true, write: false, platform: "browser", format: "iife", target: "es2022", logLevel: "silent" });
-  await page.addScriptTag({ content: bundled.outputFiles[0]!.text });
-  return page.evaluate(async ({ project, nonce }) =>
-    (window as unknown as { __replayWorkbenchDraft(p: unknown, n: string): Promise<{ allAcked: boolean; replayedEntities: number }> }).__replayWorkbenchDraft(project, nonce),
-  { project, nonce });
+  const hasHelper = await page.evaluate(() => typeof (window as unknown as { __replayWorkbenchDraft?: unknown }).__replayWorkbenchDraft === "function");
+  if (!hasHelper) {
+    await page.addScriptTag({ content: await getWorkbenchReplayBundle() });
+  }
+  return page.evaluate(async ({ project, nonce, rpcName }) =>
+    (window as unknown as { __replayWorkbenchDraft(p: unknown, n: string, rpc: string): Promise<{ allAcked: boolean; replayedEntities: number }> }).__replayWorkbenchDraft(project, nonce, rpcName),
+  { project, nonce, rpcName });
 }
 
 describe("Phase 1 Real Browser & Real StudioHost E2E Acceptance (3 Playable Genres + Remount + Faults)", () => {
@@ -473,11 +501,15 @@ describe("Phase 1 Real Browser & Real StudioHost E2E Acceptance (3 Playable Genr
     harnessUrl = `${harnessOrigin}/`;
 
     const { executablePath } = await resolveChromiumBinary();
+    const softwareGlArgs = forceSoftwareGL
+      ? process.platform === "linux"
+        ? ["--enable-unsafe-swiftshader", "--use-gl=angle", "--use-angle=swiftshader"]
+        : ["--use-angle=swiftshader", "--enable-unsafe-swiftshader"]
+      : [];
     browser = await chromium.launch({
       headless: true,
       chromiumSandbox: true,
-      args: [...new Set([...chromiumRenderingArgs(true),
-        ...(forceSoftwareGL ? ["--use-angle=swiftshader", "--enable-unsafe-swiftshader"] : [])])],
+      args: [...new Set([...chromiumPlatformArgs(), ...chromiumRenderingArgs(true), ...softwareGlArgs])],
       ...(executablePath ? { executablePath } : {}),
     });
   }, 60_000);
@@ -499,6 +531,15 @@ describe("Phase 1 Real Browser & Real StudioHost E2E Acceptance (3 Playable Genr
     const page = await browser.newPage({ viewport: { width: 1024, height: 640 } });
     const pageErrors: string[] = [];
     const consoleLogs: string[] = [];
+    const stageAckLatenciesMs: number[] = [];
+    const persistLatenciesMs: number[] = [];
+    const nlResolveLatenciesMs: number[] = [];
+    let promoteToRevisionMs = 0;
+    let completedTasks = 0;
+    let totalAgentCallsDuringEdits = 0;
+    let totalBuildCallsDuringEdits = 0;
+
+    try {
     page.on("pageerror", (err) => pageErrors.push(err.message));
     page.on("console", (msg) => {
       if (msg.type() === "error" || msg.type() === "warning") {
@@ -508,11 +549,6 @@ describe("Phase 1 Real Browser & Real StudioHost E2E Acceptance (3 Playable Genr
     page.on("requestfailed", (req) => {
       consoleLogs.push(`[reqfailed] ${req.url()} (${req.failure()?.errorText ?? ""})`);
     });
-
-    const stageAckLatenciesMs: number[] = [];
-    const persistLatenciesMs: number[] = [];
-    const nlResolveLatenciesMs: number[] = [];
-    let promoteToRevisionMs = 0;
 
     const projectDirs: Record<Phase1FixtureId, string> = {
       "coastal-kart-3d": path.join(root, "coastal-kart-3d"),
@@ -810,10 +846,6 @@ describe("Phase 1 Real Browser & Real StudioHost E2E Acceptance (3 Playable Genr
       ],
     };
 
-    let completedTasks = 0;
-    let totalAgentCallsDuringEdits = 0;
-    let totalBuildCallsDuringEdits = 0;
-
     // 1. Run all 30 real editing tasks across the 3 real playable games in Chromium!
     for (const fixtureId of ["coastal-kart-3d", "ceramic-studio-3d", "clockwork-puzzle-2d"] as const) {
       const host = new StudioHost({ playtest: createFastPassPlaytest("phase1-real-e2e-v1") });
@@ -1061,10 +1093,9 @@ describe("Phase 1 Real Browser & Real StudioHost E2E Acceptance (3 Playable Genr
         expect(buildSpy).toHaveBeenCalledTimes(0);
         expect(compileSpy).toHaveBeenCalledTimes(0);
 
-        await page.evaluate(() => {
-          (window as unknown as { __HARNESS__: { destroyStage(): void } }).__HARNESS__.destroyStage();
-        });
+        await destroyStageInBrowser(page);
       } finally {
+        await destroyStageInBrowser(page);
         await host.closeProject();
       }
     }
@@ -1102,6 +1133,8 @@ describe("Phase 1 Real Browser & Real StudioHost E2E Acceptance (3 Playable Genr
         };
         verifyRestored(await inspectStageFrame(page));
         expect((await host.getCreatorSessionState(req)).undoCount).toBe(draft.undoCount);
+        // Tear down active WebGL/Canvas iframe before checkpoint build so software rendering does not starve CPU.
+        await destroyStageInBrowser(page);
         const promoted = await host.createCreatorCheckpoint({ ...req, promoteToRevision: true });
         expect(promoted.ok, `${id} checkpoint promotion: ${promoted.reason}`).toBe(true);
         await host.pruneProjectCache({ ...req, minAgeMs: 0 });
@@ -1113,7 +1146,11 @@ describe("Phase 1 Real Browser & Real StudioHost E2E Acceptance (3 Playable Genr
         await mountRealStageInBrowser(page, harnessUrl, coldPreview.baseUrl, coldPreview.bridgeNonce!);
         await startGameInStageFrame(page);
         verifyRestored(await inspectStageFrame(page)); // No Workbench replay in this new iframe.
-      } finally { await host.closeProject(); }
+        await destroyStageInBrowser(page);
+      } finally {
+        await destroyStageInBrowser(page);
+        await host.closeProject();
+      }
     }
 
     // 2A. Reopen ceramic-studio-3d in a brand-new StudioHost (process restart simulation) ->
@@ -1146,6 +1183,9 @@ describe("Phase 1 Real Browser & Real StudioHost E2E Acceptance (3 Playable Genr
       expect((afterRemount.runtime as { cameraFov: number }).cameraFov).toBe(38);
       expect(afterRemount.tuning.wheelSpinSpeed).toBe(90);
 
+      // Tear down the Three.js iframe before building the promoted revision so software WebGL does not starve CPU.
+      await destroyStageInBrowser(page);
+
       // 2B. Save unpromoted CAS draft checkpoint + promote complete document to official v2 + aggressive GC!
       const draftCkpt = await hostRestarted.createCreatorCheckpoint({ ...req, label: "Pre-v2 draft" });
       expect(draftCkpt.ok).toBe(true);
@@ -1162,10 +1202,8 @@ describe("Phase 1 Real Browser & Real StudioHost E2E Acceptance (3 Playable Genr
 
       // Aggressive CAS GC with minAgeMs: 0 MUST retain both checkpoint and v2!
       await hostRestarted.pruneProjectCache({ ...req, minAgeMs: 0 });
-      await page.evaluate(() => {
-        (window as unknown as { __HARNESS__: { destroyStage(): void } }).__HARNESS__.destroyStage();
-      });
     } finally {
+      await destroyStageInBrowser(page);
       await hostRestarted.closeProject();
     }
 
@@ -1191,6 +1229,7 @@ describe("Phase 1 Real Browser & Real StudioHost E2E Acceptance (3 Playable Genr
       expect((coldBooted.runtime as { cameraFov: number }).cameraFov).toBe(38);
       expect((coldBooted.runtime as { lampIntensity: number }).lampIntensity).toBeCloseTo(2.8, 2);
       expect(coldBooted.tuning.wheelSpinSpeed).toBe(90);
+      await destroyStageInBrowser(page);
 
       // 2D. Switch project + verify stale epoch & forged ACK are strictly rejected!
       const switched = await hostColdBoot.openProject({
@@ -1225,10 +1264,13 @@ describe("Phase 1 Real Browser & Real StudioHost E2E Acceptance (3 Playable Genr
       expect(forgedAck.accepted).toBe(false);
       expect(forgedAck.reason).toBe("ACK_COMMAND_MISMATCH");
     } finally {
+      await destroyStageInBrowser(page);
       await hostColdBoot.closeProject();
     }
-
-    await page.close();
+    } finally {
+      await destroyStageInBrowser(page);
+      await page.close().catch(() => {});
+    }
 
     // Final stop-line assertions & exact measured report!
     expect(pageErrors).toEqual([]);

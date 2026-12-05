@@ -250,20 +250,25 @@ export class CozyGardenScene extends Phaser.Scene {
     foliage.clear();
     fx.clear();
 
-    // Soft sunlit meadow contours & dappled hills
-    ground.fillStyle(0x528250, 0.36);
-    ground.fillEllipse(WORLD_WIDTH * 0.5, WORLD_HEIGHT * 0.52, 920, 520);
-    ground.fillStyle(0x699a5d, 0.26);
-    ground.fillEllipse(WORLD_WIDTH * 0.48, WORLD_HEIGHT * 0.46, 620, 350);
+    // Soft sunlit meadow contours & golden-hour dappled clearing
+    ground.fillStyle(0x528250, 0.42);
+    ground.fillEllipse(WORLD_WIDTH * 0.5, WORLD_HEIGHT * 0.52, 940, 540);
+    ground.fillStyle(0x74a862, 0.34);
+    ground.fillEllipse(WORLD_WIDTH * 0.49, WORLD_HEIGHT * 0.47, 650, 365);
+    ground.fillStyle(0x9ec474, 0.22);
+    ground.fillEllipse(WORLD_WIDTH * 0.52, WORLD_HEIGHT * 0.45, 380, 215);
 
-    // Perimeter woodland bush vignette framing the sunny glade
-    ground.fillStyle(0x284730, 0.62);
+    // Perimeter woodland canopy vignette framing the sunny glade with layered foliage depth
     const borderClusters = [
-      [60, 70, 95], [170, 48, 82], [1110, 56, 92], [1225, 110, 88],
-      [55, 650, 96], [190, 685, 84], [1085, 680, 90], [1220, 625, 92],
+      [60, 70, 108], [175, 48, 92], [1105, 56, 102], [1225, 112, 98],
+      [55, 650, 108], [190, 685, 94], [1085, 680, 100], [1220, 625, 102],
+      [30, 355, 76], [1252, 365, 78],
     ] as const;
     for (const [bx, by, br] of borderClusters) {
+      ground.fillStyle(0x1d3826, 0.78);
       ground.fillCircle(bx, by, br);
+      ground.fillStyle(0x2d5438, 0.72);
+      ground.fillCircle(bx + (bx < WORLD_WIDTH / 2 ? 12 : -12), by + (by < WORLD_HEIGHT / 2 ? 10 : -10), br * 0.68);
     }
 
     // Cobblestone paths (baseline + player-painted)
@@ -385,12 +390,21 @@ export class CozyGardenScene extends Phaser.Scene {
       foliage.fillEllipse(b.x + flap * 0.7, b.y, flap, 5);
     }
 
-    // Golden-hour sun warmth atmosphere overlay
+    // Golden-hour sun warmth atmosphere & gentle sunlit breeze motes
     if (warmth > 0.02) {
-      fx.fillStyle(0xffbe55, warmth * 0.16);
+      fx.fillStyle(0xffbe55, warmth * 0.14);
       fx.fillRect(0, 0, WORLD_WIDTH, WORLD_HEIGHT);
-      fx.fillStyle(0xffe194, warmth * 0.18);
-      fx.fillCircle(WORLD_WIDTH * 0.85, WORLD_HEIGHT * 0.12, 260);
+      const beamDrift = Math.sin(this.animTime * (0.7 + wind * 0.4)) * 28;
+      fx.fillStyle(0xffe7a8, warmth * 0.24);
+      fx.fillCircle(WORLD_WIDTH * 0.84 + beamDrift * 0.4, WORLD_HEIGHT * 0.13, 270);
+      fx.fillStyle(0xfff4cc, warmth * 0.14);
+      fx.fillEllipse(WORLD_WIDTH * 0.66 + beamDrift, WORLD_HEIGHT * 0.34, 340, 140);
+      for (let i = 0; i < 14; i++) {
+        const mx = ((i * 97 + this.animTime * (14 + wind * 18)) % (WORLD_WIDTH - 120)) + 60;
+        const my = ((i * 61 + Math.sin(this.animTime * 1.4 + i) * 26) % (WORLD_HEIGHT - 120)) + 60;
+        fx.fillStyle(0xfff6cf, warmth * 0.55);
+        fx.fillCircle(mx, my, 2.6 + (i % 2));
+      }
     }
 
     // Placement puffs
