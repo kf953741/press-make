@@ -1,4 +1,9 @@
 import type * as THREE from "three";
+import {
+  computeCraftCameraSafeFrame,
+  type CraftCameraStagerHandle,
+} from "../../craft/camera-staging.js";
+import { RUNTIME_ART_RECIPE_BINDINGS } from "../../look-spec-adapter.js";
 import type {
   RuntimeBehaviorModule,
   RuntimeBehaviorStepOutput,
@@ -107,6 +112,10 @@ export interface OrbitShowcaseCameraOptions {
   readonly minPitch?: number;
   readonly maxPitch?: number;
   readonly camera?: THREE.PerspectiveCamera;
+  /** Optional 3-shot cinematic camera stager (`opening` / `core_action` / `climax_result`). */
+  readonly cameraStager?: CraftCameraStagerHandle;
+  /** Automatically apply 9:16 portrait safe-frame pullback when camera aspect < 1 (default true). */
+  readonly portraitSafeFrame?: boolean;
   readonly onPresent?: (state: Readonly<OrbitShowcaseCameraState>, view: RuntimeViewContext) => void;
 }
 
@@ -277,16 +286,34 @@ export function createOrbitShowcaseCameraCapability(
 
     present(readonlyState, _interpolation, viewContext) {
       if (options.camera) {
-        const horiz = Math.cos(readonlyState.pitch) * readonlyState.distance;
+        if (options.cameraStager && options.cameraStager.getState().targetShot !== "core_action") {
+          options.cameraStager.applyToCamera(options.camera);
+          options.onPresent?.(readonlyState, viewContext);
+          return;
+        }
+        let dist = readonlyState.distance;
+        let fov = readonlyState.fov;
+        let lookY = focus[1];
+        if (options.portraitSafeFrame !== false && options.camera.aspect > 0 && options.camera.aspect < 0.99) {
+          const baseShot = RUNTIME_ART_RECIPE_BINDINGS["sunlit-craft-ceramic"].cameraComposition.coreAction;
+          const safe = computeCraftCameraSafeFrame(
+            { ...baseShot, distance: dist, fov },
+            { width: Math.round(options.camera.aspect * 1000), height: 1000 },
+          );
+          dist = safe.effectiveDistance;
+          fov = safe.effectiveFov;
+          lookY = focus[1] + safe.verticalLookBiasMeters;
+        }
+        const horiz = Math.cos(readonlyState.pitch) * dist;
         const x = focus[0] + Math.sin(readonlyState.yaw) * horiz;
-        const y = focus[1] + Math.sin(readonlyState.pitch) * readonlyState.distance;
+        const y = focus[1] + Math.sin(readonlyState.pitch) * dist;
         const z = focus[2] + Math.cos(readonlyState.yaw) * horiz;
         options.camera.position.set(x, y, z);
-        if (Math.abs(options.camera.fov - readonlyState.fov) > 0.05) {
-          options.camera.fov = readonlyState.fov;
+        if (Math.abs(options.camera.fov - fov) > 0.05) {
+          options.camera.fov = fov;
           options.camera.updateProjectionMatrix();
         }
-        options.camera.lookAt(focus[0], focus[1], focus[2]);
+        options.camera.lookAt(focus[0], lookY, focus[2]);
       }
       options.onPresent?.(readonlyState, viewContext);
     },

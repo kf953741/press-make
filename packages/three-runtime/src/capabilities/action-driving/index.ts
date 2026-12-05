@@ -22,6 +22,12 @@ export {
 } from "./drift-feedback.js";
 
 export {
+  createActionDrivingCraftSuite,
+  type ActionDrivingCraftSuiteHandle,
+  type ActionDrivingCraftSuiteOptions,
+} from "./driving-craft.js";
+
+export {
   buildFallbackRimAccents,
   buildFallbackVehicleModel,
   buildHeadlightHazeCones,

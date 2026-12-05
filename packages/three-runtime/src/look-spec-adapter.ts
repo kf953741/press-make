@@ -1257,3 +1257,17 @@ export function resolveShellOptionsFromArtRecipe(
       : false,
   };
 }
+
+export type BoundArtRecipeShotAlias = "opening" | "core_action" | "climax" | "climax_result";
+
+/** Resolves any of the 3 ArtRecipe camera shots (`opening` | `core_action` | `climax_result`) cleanly in browser runtime. */
+export function getBoundArtRecipeCameraShot(
+  recipeOrFamily: BoundArtRecipe | BoundArtRecipeFamilyId,
+  shotRole: BoundArtRecipeShotAlias,
+): BoundArtRecipeCameraShot {
+  const recipe =
+    typeof recipeOrFamily === "string" ? RUNTIME_ART_RECIPE_BINDINGS[recipeOrFamily] : recipeOrFamily;
+  if (shotRole === "opening") return recipe.cameraComposition.opening;
+  if (shotRole === "climax" || shotRole === "climax_result") return recipe.cameraComposition.climax;
+  return recipe.cameraComposition.coreAction;
+}

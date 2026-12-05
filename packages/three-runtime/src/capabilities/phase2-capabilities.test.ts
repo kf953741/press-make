@@ -36,12 +36,17 @@ import {
   type RuntimeVersionedModuleState,
 } from "../runtime-session.js";
 import {
+  createActionDrivingCraftSuite,
   createDriftFeedbackCapability,
   createDrivingPhysicsCapability,
   createFollowCamera3CCapability,
+  createSignatureEffects as capCreateSignatureEffects,
+  createStylizedChibiDriver as capCreateStylizedChibiDriver,
+  cloneHeroAssetForOpponent as capCloneHeroAssetForOpponent,
   type DrivingPhysicsState,
 } from "./action-driving/index.js";
 import {
+  createClockworkPuzzleCraftSuite,
   createMechanismGraphCapability,
   createTurnOrTickPuzzleCapability,
   projectMechanism3DTransforms,
@@ -53,9 +58,25 @@ import {
   createOrbitShowcaseCameraCapability,
   createSurfaceSculptPaintCapability,
   createTactileMaterialCraftCapability,
+  createTactileStudioCraftSuite,
   getTactileMaterialFinishPatch,
   type SurfaceSculptPaintState,
 } from "./tactile-object-studio/index.js";
+import {
+  createKitbashDressing as capCreateKitbashDressing,
+  createWhirlpoolVortex as capCreateWhirlpoolVortex,
+  scatterInstancedOceanProps as capScatterInstancedOceanProps,
+} from "./world-dressing/index.js";
+import {
+  cloneHeroAssetForOpponent,
+  createSignatureEffects,
+  createStylizedChibiDriver,
+} from "../hero-presentation.js";
+import {
+  createKitbashDressing,
+  createWhirlpoolVortex,
+  scatterInstancedOceanProps,
+} from "../scene-dressing.js";
 import { ContactBus } from "../contact-bus.js";
 import { KartDriftController } from "../kart-drift-physics.js";
 import { createRuntimeShellInput } from "../runtime-shell-input.js";
@@ -1220,5 +1241,129 @@ describe("Phase 2A: ArtRecipe single-source-of-truth parity & RuntimeSession + 3
     const replayed = session.replayFromBookmark(bm, recordedTrace);
     expect(replayed.finalSnapshot.moduleSnapshots).toEqual(liveSnap.moduleSnapshots);
     expect(replayed.diagnostics.moduleMetrics["cap.rule-puzzle.turn-controller"]!.starsEarned).toBe(3);
+  });
+
+  it("decouples genre hardcoding out of hero-presentation & scene-dressing while keeping 100% compatible re-exports", async () => {
+    const dir = path.dirname(fileURLToPath(import.meta.url));
+    const heroSrc = await readFile(path.resolve(dir, "../hero-presentation.ts"), "utf8");
+    const dressingSrc = await readFile(path.resolve(dir, "../scene-dressing.ts"), "utf8");
+
+    // Thin decoupled generic presentation & beacon kernels
+    expect(heroSrc.split("\n").length).toBeLessThan(850);
+    expect(dressingSrc.split("\n").length).toBeLessThan(260);
+    expect(heroSrc).not.toContain("ChibiDriver_Helmet");
+    expect(heroSrc).not.toContain("OpponentNumberPlates");
+    expect(dressingSrc).not.toContain("Mediterranean_Villa");
+    expect(dressingSrc).not.toContain("Cartoon_Town_House");
+    expect(dressingSrc).not.toContain("createWhirlpoolVortex(");
+
+    // Exact backward-compatible re-export identity
+    expect(createStylizedChibiDriver).toBe(capCreateStylizedChibiDriver);
+    expect(cloneHeroAssetForOpponent).toBe(capCloneHeroAssetForOpponent);
+    expect(createSignatureEffects).toBe(capCreateSignatureEffects);
+    expect(createKitbashDressing).toBe(capCreateKitbashDressing);
+    expect(createWhirlpoolVortex).toBe(capCreateWhirlpoolVortex);
+    expect(scatterInstancedOceanProps).toBe(capScatterInstancedOceanProps);
+  });
+
+  it("wires local procedural craft materials, 3-shot camera staging, and juice synth cleanly across all 3 capability packs", () => {
+    // 1. Action-Driving craft suite + portrait safe pullback + drift juice cues
+    const drivingScene = new THREE.Scene();
+    const drivingGame = buildActionDrivingGame();
+    const drivingCraft = createActionDrivingCraftSuite({
+      scene: drivingScene,
+      session: drivingGame.session,
+      contactBus: drivingGame.driving.contactBus,
+      viewport: { width: 390, height: 844 },
+      quality: "low-capability",
+    });
+    const portraitCam = new THREE.PerspectiveCamera(60, 390 / 844, 0.1, 400);
+    const followPortrait = createFollowCamera3CCapability({
+      drivingModuleId: drivingGame.driving.module.contract.id,
+      camera: portraitCam,
+      cameraStager: drivingCraft.cameraStager,
+    });
+    const feedbackWithJuice = createDriftFeedbackCapability({
+      drivingModuleId: drivingGame.driving.module.contract.id,
+      juiceController: drivingCraft.juice,
+    });
+    const drivingSession2 = createRuntimeSession();
+    drivingSession2.load(drivingGame.doc, [drivingGame.driving.module, followPortrait.module, feedbackWithJuice]);
+    drivingCraft.cameraStager.setShot("core_action", { immediate: true });
+    for (let t = 1; t <= 45; t++) {
+      drivingSession2.step([
+        { tick: t, actionId: "throttle", value: 1 },
+        ...(t >= 20 ? [{ tick: t, actionId: "steer", value: 0.9 }, { tick: t, actionId: "drift", value: 1, pressed: t === 20 }] : []),
+      ]);
+    }
+    drivingSession2.present();
+    expect(portraitCam.position.length()).toBeGreaterThan(5.8);
+    expect(drivingCraft.juice.getStats().cueCount).toBeGreaterThan(0);
+    expect(drivingCraft.heroMaterial.textures.resolution).toBe(64);
+    drivingCraft.dispose();
+    expect(drivingScene.children).toHaveLength(0);
+
+    // 2. Tactile Object Studio craft suite + procedural texture binding on ceramic mesh
+    const studioScene = new THREE.Scene();
+    const studioMesh = new THREE.Mesh(
+      new THREE.LatheGeometry(buildSculptLathePoints(Array.from({ length: 12 }, () => 0.55)), 16),
+      new THREE.MeshStandardMaterial({ color: "#d97a54" }),
+    );
+    const studioSession = createRuntimeSession();
+    const studioCraft = createTactileStudioCraftSuite({
+      scene: studioScene,
+      session: studioSession,
+      viewport: { width: 1280, height: 720 },
+    });
+    const craftMatMod = createTactileMaterialCraftCapability({
+      targetObjectProvider: () => studioMesh,
+      enableProceduralTextures: true,
+      quality: "balanced",
+      seed: 202,
+    });
+    const sculptMod = createSurfaceSculptPaintCapability({ initialRadius: 0.55 });
+    studioSession.load(
+      { schemaVersion: 1, projectId: "studio-craft-int", artRecipeId: "sunlit-craft-ceramic" },
+      [craftMatMod, sculptMod],
+    );
+    studioSession.step([{ tick: 1, actionId: "sculpt_push", value: 0.7, y: 0.5, pressed: true }]);
+    studioSession.present();
+    const stdMat = studioMesh.material as THREE.MeshStandardMaterial;
+    expect(stdMat.map).not.toBeNull();
+    expect(stdMat.roughnessMap).not.toBeNull();
+    expect(studioCraft.juice.getStats().lastCue).toBe("clay_sculpt_tick");
+    studioCraft.dispose();
+    studioMesh.geometry.dispose();
+    stdMat.dispose();
+    expect(studioScene.children).toHaveLength(0);
+
+    // 3. Rule-Puzzle Mechanics craft suite + auto climax_result camera transition on solve
+    const puzzleScene = new THREE.Scene();
+    const puzzleSession = createRuntimeSession();
+    const puzzleCraft = createClockworkPuzzleCraftSuite({
+      scene: puzzleScene,
+      session: puzzleSession,
+      initialShot: "core_action",
+      viewport: { width: 1280, height: 720 },
+    });
+    const mech = createMechanismGraphCapability({
+      nodes: [{ id: "g1", label: "Gear 1", kind: "gear", initialStep: 0, targetStep: 1 }],
+      edges: [],
+    });
+    const turn = createTurnOrTickPuzzleCapability({
+      mechanismModuleId: mech.module.contract.id,
+      cameraStager: puzzleCraft.cameraStager,
+      juiceController: puzzleCraft.juice,
+    });
+    puzzleSession.load(
+      { schemaVersion: 1, projectId: "puzzle-craft-int", artRecipeId: "tactile-clockwork-diorama" },
+      [mech.module, turn],
+    );
+    puzzleSession.step([{ tick: 1, actionId: "actuate:g1", value: 1, pressed: true }]);
+    puzzleSession.present();
+    expect(puzzleCraft.cameraStager.getState().targetShot).toBe("climax_result");
+    expect(puzzleCraft.juice.getStats().lastCue).toBe("puzzle_solve_chime");
+    puzzleCraft.dispose();
+    expect(puzzleScene.children).toHaveLength(0);
   });
 });

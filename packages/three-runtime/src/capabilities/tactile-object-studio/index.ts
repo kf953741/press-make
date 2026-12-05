@@ -24,3 +24,9 @@ export {
   type SurfaceSculptPaintState,
   type SurfaceSculptStrokeBackup,
 } from "./surface-sculpt-paint.js";
+
+export {
+  createTactileStudioCraftSuite,
+  type TactileStudioCraftSuiteHandle,
+  type TactileStudioCraftSuiteOptions,
+} from "./studio-craft.js";

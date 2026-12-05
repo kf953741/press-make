@@ -407,6 +407,7 @@ export {
   RUNTIME_ART_RECIPE_BINDINGS,
   coerceBoundArtRecipe,
   coerceBoundThreeLookSpec,
+  getBoundArtRecipeCameraShot,
   getRuntimeArtRecipeBinding,
   isBoundArtRecipeFamilyId,
   resolveShellOptionsFromArtRecipe,
@@ -421,6 +422,7 @@ export {
   type BoundArtRecipeLightingRig,
   type BoundArtRecipeMaterialRules,
   type BoundArtRecipePalette,
+  type BoundArtRecipeShotAlias,
   type BoundIblPresetId,
   type BoundLookPresetId,
   type BoundOutlineMode,
@@ -520,6 +522,7 @@ export {
 } from "./runtime-session.js";
 
 export * from "./capabilities/index.js";
+export * from "./craft/index.js";
 
 export {
   createOriginalThreeGame,

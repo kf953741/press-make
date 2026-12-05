@@ -1,3 +1,4 @@
+import type { CraftJuiceControllerHandle } from "../../craft/juice-synth.js";
 import type { KartDriftState } from "../../kart-drift-physics.js";
 import { markOpaqueRuntimeModule } from "../../runtime-session.js";
 import type {
@@ -73,6 +74,8 @@ export interface DriftFeedbackCapabilityOptions {
   readonly moduleId?: string;
   readonly drivingModuleId?: string;
   readonly drivingStateProvider?: (ctx: RuntimeStepContext) => Readonly<KartDriftState>;
+  /** Optional local Web Audio + micro-particle + hitstop juice controller fed during present(). */
+  readonly juiceController?: CraftJuiceControllerHandle;
   readonly onPresentCue?: (state: Readonly<DriftFeedbackState>, view: RuntimeViewContext) => void;
 }
 
@@ -85,6 +88,9 @@ export function createDriftFeedbackCapability(
   options = { ...options };
   const moduleId = options.moduleId?.trim() || "cap.action-driving.drift-feedback";
   const drivingModuleId = options.drivingModuleId?.trim() || "cap.action-driving.physics";
+  let presentedSparks = 0;
+  let presentedBoosts = 0;
+  let presentedImpacts = 0;
 
   const module: RuntimeBehaviorModule<DriftFeedbackState> = {
     contract: {
@@ -209,6 +215,26 @@ export function createDriftFeedbackCapability(
     },
 
     present(readonlyState, _interpolation, viewContext) {
+      if (options.juiceController) {
+        if (readonlyState.totalSparkBursts < presentedSparks) presentedSparks = readonlyState.totalSparkBursts;
+        if (readonlyState.totalBoostCues < presentedBoosts) presentedBoosts = readonlyState.totalBoostCues;
+        if (readonlyState.totalImpactCues < presentedImpacts) presentedImpacts = readonlyState.totalImpactCues;
+
+        if (readonlyState.totalSparkBursts > presentedSparks) {
+          presentedSparks = readonlyState.totalSparkBursts;
+          options.juiceController.triggerCue("drift_start", {
+            intensity: Math.max(0.4, readonlyState.scrubIntensity),
+          });
+        }
+        if (readonlyState.totalBoostCues > presentedBoosts) {
+          presentedBoosts = readonlyState.totalBoostCues;
+          options.juiceController.triggerCue("boost_burst", { intensity: 1.0 });
+        }
+        if (readonlyState.totalImpactCues > presentedImpacts) {
+          presentedImpacts = readonlyState.totalImpactCues;
+          options.juiceController.triggerCue("collision_thud", { intensity: 0.9 });
+        }
+      }
       options.onPresentCue?.(readonlyState, viewContext);
     },
 

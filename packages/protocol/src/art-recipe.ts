@@ -899,6 +899,81 @@ export function resolveArtRecipeForPrompt(prompt: string, artDirectionHint?: str
   return ART_RECIPE_PRESETS["kinetic-arcade-coastal"];
 }
 
+export type ArtRecipeCameraShotRoleAlias = "opening" | "core_action" | "climax" | "climax_result";
+
+export interface ArtRecipeCraftSurfacePreset {
+  readonly family: ArtRecipeFamilyId;
+  readonly surfacePattern:
+    | "ceramic-wheel-glaze"
+    | "arcade-livery-track"
+    | "clockwork-brushed-brass"
+    | "twilight-wet-slate";
+  readonly rimColor: string;
+  readonly rimStrength: number;
+  readonly skyBackdropStyle: "studio-loft" | "coastal-azure" | "horology-box" | "twilight-gradient";
+  readonly defaultJuiceCue: "clay_sculpt_tick" | "drift_start" | "gear_lock_click" | "collision_thud";
+  readonly lowCapabilityTextureSize: 64;
+}
+
+export const ART_RECIPE_CRAFT_SURFACE_PRESETS: Readonly<Record<ArtRecipeFamilyId, ArtRecipeCraftSurfacePreset>> = {
+  "sunlit-craft-ceramic": {
+    family: "sunlit-craft-ceramic",
+    surfacePattern: "ceramic-wheel-glaze",
+    rimColor: "#fff1dc",
+    rimStrength: 0.28,
+    skyBackdropStyle: "studio-loft",
+    defaultJuiceCue: "clay_sculpt_tick",
+    lowCapabilityTextureSize: 64,
+  },
+  "kinetic-arcade-coastal": {
+    family: "kinetic-arcade-coastal",
+    surfacePattern: "arcade-livery-track",
+    rimColor: "#fff5da",
+    rimStrength: 0.42,
+    skyBackdropStyle: "coastal-azure",
+    defaultJuiceCue: "drift_start",
+    lowCapabilityTextureSize: 64,
+  },
+  "tactile-clockwork-diorama": {
+    family: "tactile-clockwork-diorama",
+    surfacePattern: "clockwork-brushed-brass",
+    rimColor: "#fff4e0",
+    rimStrength: 0.34,
+    skyBackdropStyle: "horology-box",
+    defaultJuiceCue: "gear_lock_click",
+    lowCapabilityTextureSize: 64,
+  },
+  "atmospheric-twilight-noir": {
+    family: "atmospheric-twilight-noir",
+    surfacePattern: "twilight-wet-slate",
+    rimColor: "#38bdf8",
+    rimStrength: 0.62,
+    skyBackdropStyle: "twilight-gradient",
+    defaultJuiceCue: "collision_thud",
+    lowCapabilityTextureSize: 64,
+  },
+};
+freezePresetTree(ART_RECIPE_CRAFT_SURFACE_PRESETS);
+
+/** Resolves any 3-shot camera role alias (`opening` | `core_action` | `climax` | `climax_result`) deterministically. */
+export function getArtRecipeCameraShot(
+  recipeOrFamily: ArtRecipe | ArtRecipeFamilyId,
+  shotRole: ArtRecipeCameraShotRoleAlias,
+): ArtRecipeCameraShot {
+  const recipe = typeof recipeOrFamily === "string" ? ART_RECIPE_PRESETS[recipeOrFamily] : recipeOrFamily;
+  if (shotRole === "opening") return recipe.cameraComposition.opening;
+  if (shotRole === "climax" || shotRole === "climax_result") return recipe.cameraComposition.climax;
+  return recipe.cameraComposition.coreAction;
+}
+
+/** Returns the local zero-network procedural material & rim preset for any ArtRecipe or visual family. */
+export function getArtRecipeCraftSurfacePreset(
+  recipeOrFamily: ArtRecipe | ArtRecipeFamilyId,
+): ArtRecipeCraftSurfacePreset {
+  const family = typeof recipeOrFamily === "string" ? recipeOrFamily : recipeOrFamily.family;
+  return ART_RECIPE_CRAFT_SURFACE_PRESETS[family];
+}
+
 export type {
   ArtMedium,
   IblPresetId,

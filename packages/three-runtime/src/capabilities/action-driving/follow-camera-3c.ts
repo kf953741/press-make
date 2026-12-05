@@ -2,6 +2,11 @@ import type * as THREE from "three";
 import { markOpaqueRuntimeModule } from "../../runtime-session.js";
 import { createFollowCamera3C, type CameraTargetState, type FollowCamera3C } from "../../camera-3c.js";
 import type { ContactBus } from "../../contact-bus.js";
+import {
+  computeCraftCameraSafeFrame,
+  type CraftCameraStagerHandle,
+} from "../../craft/camera-staging.js";
+import { RUNTIME_ART_RECIPE_BINDINGS } from "../../look-spec-adapter.js";
 import type { TerrainSampler } from "../../physics.js";
 import type {
   RuntimeBehaviorModule,
@@ -140,6 +145,10 @@ export interface FollowCamera3CCapabilityOptions {
   readonly terrain?: TerrainSampler;
   readonly contactBus?: ContactBus;
   readonly occluders?: readonly THREE.Object3D[];
+  /** Optional 3-shot cinematic camera stager (`opening` / `core_action` / `climax_result`). */
+  readonly cameraStager?: CraftCameraStagerHandle;
+  /** Automatically apply 9:16 portrait safe-frame pullback when camera aspect < 1 (default true). */
+  readonly portraitSafeFrame?: boolean;
 }
 
 function damp(current: number, target: number, lambda: number, dt: number): number {
@@ -345,10 +354,41 @@ export function createFollowCamera3CCapability(
       // The simulation solver is authoritative in both rig and plain-camera modes.
       // Updating the legacy rig here would run a second, frame-rate-dependent solver.
       if (options.camera) {
-        options.camera.position.set(readonlyState.posX, readonlyState.posY, readonlyState.posZ);
-        options.camera.fov = readonlyState.currentFov;
+        if (options.cameraStager) {
+          const stagerState = options.cameraStager.getState();
+          if (stagerState.targetShot !== "core_action") {
+            options.cameraStager.applyToCamera(options.camera);
+            return;
+          }
+        }
+        let px = readonlyState.posX;
+        let py = readonlyState.posY;
+        let pz = readonlyState.posZ;
+        let ly = readonlyState.lookY;
+        let fov = readonlyState.currentFov;
+
+        if (options.portraitSafeFrame !== false && options.camera.aspect > 0 && options.camera.aspect < 0.99) {
+          const shot = RUNTIME_ART_RECIPE_BINDINGS["kinetic-arcade-coastal"].cameraComposition.coreAction;
+          const dx = px - readonlyState.lookX;
+          const dy = py - readonlyState.lookY;
+          const dz = pz - readonlyState.lookZ;
+          const baseDist = Math.max(0.5, Math.hypot(dx, dy, dz));
+          const safe = computeCraftCameraSafeFrame(
+            { ...shot, distance: baseDist, fov },
+            { width: Math.round(options.camera.aspect * 1000), height: 1000 },
+          );
+          const scale = safe.effectiveDistance / baseDist;
+          px = readonlyState.lookX + dx * scale;
+          py = readonlyState.lookY + dy * (1 + (scale - 1) * 0.45);
+          pz = readonlyState.lookZ + dz * scale;
+          ly = readonlyState.lookY + safe.verticalLookBiasMeters;
+          fov = safe.effectiveFov;
+        }
+
+        options.camera.position.set(px, py, pz);
+        options.camera.fov = fov;
         options.camera.updateProjectionMatrix();
-        options.camera.lookAt(readonlyState.lookX, readonlyState.lookY, readonlyState.lookZ);
+        options.camera.lookAt(readonlyState.lookX, ly, readonlyState.lookZ);
       }
     },
 
