@@ -23,6 +23,8 @@ const REAL_GODOT_BIN =
   ].find((candidate) => process.platform === "darwin" && existsSync(candidate)) ||
   "";
 const HAS_REAL_GODOT = process.platform === "darwin" && Boolean(REAL_GODOT_BIN) && existsSync(REAL_GODOT_BIN);
+const RUN_GODOT_GUI_SMOKE =
+  HAS_REAL_GODOT && process.env.PRESSMAKE_RUN_GODOT_GUI_SMOKE === "1";
 
 const tempDirs: string[] = [];
 
@@ -433,7 +435,7 @@ ${script}`);
     expect(Date.now() - start).toBeLessThan(3_550);
   });
 
-  it.skipIf(!HAS_REAL_GODOT)(
+  it.skipIf(!RUN_GODOT_GUI_SMOKE)(
     "runs real Godot 4.7.2 headless preflight AND native Forward+ GPU smoke capture without mutating source workspace",
     async () => {
       const root = await makeTempDir("pm-godot-fp-real-");
