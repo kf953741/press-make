@@ -21,12 +21,9 @@ import {
   type UnifiedHostToolContext,
 } from "../host-tools.js";
 import {
-  ASSET_READ_ONLY_ACTIONS,
-  CONTEXT_TOOL_ACTIONS,
-  UNIFIED_READ_ONLY_TOOLS,
-  resolveUnifiedToolDispatch,
-  type HostToolSurface,
-} from "../unified-tools.js";
+  DEFAULT_OPERATION_REGISTRY,
+} from "../operation-registry.js";
+import type { HostToolSurface } from "../unified-tools.js";
 
 const MCP_ENDPOINT_PATH = "/mcp";
 const MCP_DEFAULT_PROTOCOL_VERSION = "2025-03-26";
@@ -44,24 +41,6 @@ const MAX_BODY_BYTES = 8 * 1024 * 1024;
 const MAX_RESPONSE_TEXT_CHARS = 512 * 1024;
 const DEFAULT_TOOL_CALL_TIMEOUT_MS = 180_000;
 const LONG_TOOL_CALL_TIMEOUT_MS = 600_000;
-const LONG_RUNNING_TOOL_NAMES = new Set([
-  "pressmake_verify",
-  "pressmake_asset",
-  "pressmake_audio",
-  "pressmake_godot",
-  "pressmake_playtest_candidate",
-  "pressmake_play_session",
-  "pressmake_generate_3d_model",
-  "pressmake_generate_image",
-  "pressmake_generate_sfx",
-  "pressmake_generate_music",
-  "pressmake_generate_tts",
-  "pressmake_process_3d_actor",
-  "pressmake_generate_kitbash",
-  "pressmake_blend_to_glb",
-  "godot_run_headless",
-  "godot_export_web",
-]);
 const PRIVATE_DIR_PATTERN = /^pressmake-(?:claude|acp|mcp)-(?:turn|mcp|run)-(\d+)-[A-Za-z0-9]+$/;
 const LEGACY_CONFIG_PATTERN = /^pressmake-claude-mcp-[\da-f-]{36}\.json$/;
 const LEGACY_CONFIG_MAX_AGE_MS = 24 * 60 * 60_000;
@@ -302,50 +281,7 @@ function validateToolArgumentsAgainstSpec(
   args: Record<string, unknown>,
   mode: "execute" | "plan",
 ): string | null {
-  const schema = asRecord(spec.inputSchema);
-  const props = asRecord(schema?.properties);
-  const required = Array.isArray(schema?.required) ? schema.required : [];
-  for (const key of required) {
-    if (typeof key === "string" && (args[key] === undefined || args[key] === null)) {
-      return `Missing required argument "${key}" for ${spec.name}`;
-    }
-  }
-  if (props && Object.hasOwn(props, "action")) {
-    const actionProp = asRecord(props.action);
-    const allowedEnum = Array.isArray(actionProp?.enum) ? actionProp.enum : null;
-    if (allowedEnum && args.action !== undefined) {
-      if (typeof args.action !== "string" || !allowedEnum.includes(args.action)) {
-        return `Action "${String(args.action)}" is not permitted on ${spec.name} in ${mode} mode`;
-      }
-    }
-  }
-  // Defense-in-depth action-level read-only gate in plan mode
-  if (mode === "plan") {
-    if (UNIFIED_READ_ONLY_TOOLS.has(spec.name)) {
-      if (spec.name === "pressmake_asset") {
-        const action = typeof args.action === "string" ? args.action : "";
-        if (!(ASSET_READ_ONLY_ACTIONS as readonly string[]).includes(action)) {
-          return `Action "${action || "(missing)"}" on pressmake_asset is blocked in Plan Mode (read-only)`;
-        }
-      } else if (spec.name === "pressmake_godot") {
-        const action = typeof args.action === "string" ? args.action : "";
-        if (action !== "status") {
-          return `Action "${action || "(missing)"}" on pressmake_godot is blocked in Plan Mode (read-only)`;
-        }
-      } else if (spec.name === "pressmake_context" && args.action !== undefined) {
-        const action = typeof args.action === "string" ? args.action : "";
-        if (!(CONTEXT_TOOL_ACTIONS as readonly string[]).includes(action)) {
-          return `Action "${action}" on pressmake_context is invalid`;
-        }
-      }
-    } else {
-      const dispatched = resolveUnifiedToolDispatch(spec.name, args);
-      if (dispatched && !dispatched.readOnly) {
-        return `Tool ${spec.name} is blocked in Plan Mode (read-only)`;
-      }
-    }
-  }
-  return null;
+  return DEFAULT_OPERATION_REGISTRY.validateTransportToolCall(spec, mode, args);
 }
 
 /**
@@ -836,7 +772,7 @@ export class HostMcpBridge {
       const startedAt = Date.now();
       const timeoutMs =
         this.options.toolCallTimeoutMs ??
-        (LONG_RUNNING_TOOL_NAMES.has(toolName)
+        (DEFAULT_OPERATION_REGISTRY.isLongRunningTool(toolName)
           ? LONG_TOOL_CALL_TIMEOUT_MS
           : DEFAULT_TOOL_CALL_TIMEOUT_MS);
 

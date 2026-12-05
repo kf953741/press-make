@@ -13,20 +13,18 @@ import type {
   UnifiedHostToolCallbacks,
   UnifiedHostToolContext,
 } from "./host-tools.js";
+import {
+  DEFAULT_TOOL_SURFACE,
+  LEGACY_TO_UNIFIED_TOOL_MAP,
+  QUARANTINED_UNIFIED_TOOL_NAMES,
+  resolveToolSurface,
+  type HostToolSurface,
+} from "./legacy-compat-quarantine.js";
+import { DEFAULT_OPERATION_REGISTRY } from "./operation-registry.js";
 
-export type HostToolSurface = "unified" | "legacy";
+export { DEFAULT_TOOL_SURFACE, LEGACY_TO_UNIFIED_TOOL_MAP, resolveToolSurface, type HostToolSurface };
 
-export const DEFAULT_TOOL_SURFACE: HostToolSurface = "unified";
-
-export const UNIFIED_TOOL_NAMES = [
-  "pressmake_context",
-  "pressmake_asset",
-  "pressmake_audio",
-  "pressmake_tuning",
-  "pressmake_verify",
-  "pressmake_plan",
-  "pressmake_godot",
-] as const;
+export const UNIFIED_TOOL_NAMES = QUARANTINED_UNIFIED_TOOL_NAMES;
 
 export type UnifiedToolName = (typeof UNIFIED_TOOL_NAMES)[number];
 
@@ -90,39 +88,6 @@ export const UNIFIED_WRITE_ONLY_TOOLS: ReadonlySet<string> = new Set<UnifiedTool
 
 const UNIFIED_TOOL_NAME_SET: ReadonlySet<string> = new Set<string>(UNIFIED_TOOL_NAMES);
 
-export const LEGACY_TO_UNIFIED_TOOL_MAP: Readonly<Record<string, { tool: UnifiedToolName; action?: string }>> = {
-  pressmake_get_stage_context: { tool: "pressmake_context", action: "stage_context" },
-  pressmake_blender_status: { tool: "pressmake_context", action: "blender_status" },
-  pressmake_list_art_kit: { tool: "pressmake_context", action: "art_kit_list" },
-  pressmake_library_search: { tool: "pressmake_asset", action: "library_search" },
-  pressmake_library_use: { tool: "pressmake_asset", action: "library_use" },
-  pressmake_library_import: { tool: "pressmake_asset", action: "library_import" },
-  pressmake_generate_image: { tool: "pressmake_asset", action: "generate_image" },
-  pressmake_image_process: { tool: "pressmake_asset", action: "process_image" },
-  pressmake_check_pixel_art: { tool: "pressmake_asset", action: "check_pixel_art" },
-  pressmake_generate_3d_model: { tool: "pressmake_asset", action: "generate_3d_model" },
-  pressmake_generate_3d_prop: { tool: "pressmake_asset", action: "generate_3d_prop" },
-  pressmake_generate_kitbash: { tool: "pressmake_asset", action: "generate_kitbash" },
-  pressmake_materialize_art_kit: { tool: "pressmake_asset", action: "materialize_art_kit" },
-  pressmake_process_3d_actor: { tool: "pressmake_asset", action: "process_3d_actor" },
-  pressmake_blend_to_glb: { tool: "pressmake_asset", action: "blend_to_glb" },
-  pressmake_inspect_glb: { tool: "pressmake_asset", action: "inspect_glb" },
-  pressmake_resume_media_operation: { tool: "pressmake_asset", action: "resume_media" },
-  pressmake_generate_audio: { tool: "pressmake_audio", action: "procedural" },
-  pressmake_generate_sfx: { tool: "pressmake_audio", action: "sfx" },
-  pressmake_generate_music: { tool: "pressmake_audio", action: "music" },
-  pressmake_generate_tts: { tool: "pressmake_audio", action: "tts" },
-  pressmake_update_tuning_config: { tool: "pressmake_tuning" },
-  pressmake_playtest_candidate: { tool: "pressmake_verify", action: "playtest_candidate" },
-  pressmake_play_session: { tool: "pressmake_verify", action: "play_session" },
-  pressmake_simulate_game: { tool: "pressmake_verify", action: "simulate" },
-  pressmake_ask_questionnaire: { tool: "pressmake_plan", action: "ask_questionnaire" },
-  pressmake_submit_plan: { tool: "pressmake_plan", action: "submit_plan" },
-  godot_status: { tool: "pressmake_godot", action: "status" },
-  godot_run_headless: { tool: "pressmake_godot", action: "run_headless" },
-  godot_export_web: { tool: "pressmake_godot", action: "export_web" },
-};
-
 export type UnifiedToolAvailability = {
   mode: UnifiedHostToolContext["mode"];
   engineId?: string | undefined;
@@ -149,24 +114,6 @@ export function isUnifiedToolName(name: string): name is UnifiedToolName {
 
 export function listUnifiedHostToolNames(): string[] {
   return [...UNIFIED_TOOL_NAMES];
-}
-
-export function resolveToolSurface(
-  requested?: HostToolSurface | string | null,
-  options?: {
-    defaultSurface?: HostToolSurface;
-    env?: Record<string, string | undefined>;
-  },
-): HostToolSurface {
-  if (requested === "unified" || requested === "legacy") {
-    return requested;
-  }
-  const envSource = options?.env ?? (typeof process !== "undefined" ? process.env : undefined);
-  const envVal = envSource?.PRESSMAKE_TOOL_SURFACE?.trim().toLowerCase();
-  if (envVal === "unified" || envVal === "legacy") {
-    return envVal;
-  }
-  return options?.defaultSurface ?? DEFAULT_TOOL_SURFACE;
 }
 
 /**
@@ -834,205 +781,24 @@ export function formatUnifiedToolGuidance<T extends UnifiedToolAvailability>(ctx
   return lines.join("\n");
 }
 
-const CONTEXT_ACTION_TO_LEGACY: Record<ContextToolAction, string> = {
-  stage_context: "pressmake_get_stage_context",
-  blender_status: "pressmake_blender_status",
-  art_kit_list: "pressmake_list_art_kit",
-};
-
-const ASSET_ACTION_TO_LEGACY: Record<AssetToolAction, { legacy: string; readOnly: boolean }> = {
-  library_search: { legacy: "pressmake_library_search", readOnly: true },
-  check_pixel_art: { legacy: "pressmake_check_pixel_art", readOnly: true },
-  inspect_glb: { legacy: "pressmake_inspect_glb", readOnly: true },
-  library_use: { legacy: "pressmake_library_use", readOnly: false },
-  library_import: { legacy: "pressmake_library_import", readOnly: false },
-  generate_image: { legacy: "pressmake_generate_image", readOnly: false },
-  process_image: { legacy: "pressmake_image_process", readOnly: false },
-  generate_3d_model: { legacy: "pressmake_generate_3d_model", readOnly: false },
-  generate_3d_prop: { legacy: "pressmake_generate_3d_prop", readOnly: false },
-  generate_kitbash: { legacy: "pressmake_generate_kitbash", readOnly: false },
-  materialize_art_kit: { legacy: "pressmake_materialize_art_kit", readOnly: false },
-  process_3d_actor: { legacy: "pressmake_process_3d_actor", readOnly: false },
-  blend_to_glb: { legacy: "pressmake_blend_to_glb", readOnly: false },
-  resume_media: { legacy: "pressmake_resume_media_operation", readOnly: false },
-};
-
-const AUDIO_ACTION_TO_LEGACY: Record<AudioToolAction, string> = {
-  procedural: "pressmake_generate_audio",
-  sfx: "pressmake_generate_sfx",
-  music: "pressmake_generate_music",
-  tts: "pressmake_generate_tts",
-};
-
-const PLAN_ACTION_TO_LEGACY: Record<PlanToolAction, string> = {
-  ask_questionnaire: "pressmake_ask_questionnaire",
-  submit_plan: "pressmake_submit_plan",
-};
-
-const GODOT_ACTION_TO_LEGACY: Record<GodotToolAction, { legacy: string; readOnly: boolean }> = {
-  status: { legacy: "godot_status", readOnly: true },
-  run_headless: { legacy: "godot_run_headless", readOnly: false },
-  export_web: { legacy: "godot_export_web", readOnly: false },
-};
-
-function readActionString(rawArgs: Record<string, unknown>): string {
-  return typeof rawArgs.action === "string" ? rawArgs.action.trim() : "";
-}
-
 /**
- * Resolves a unified intent tool invocation into its canonical underlying legacy tool name,
- * stripped arguments, and read-only boundary classification.
- * Returns `null` when `toolName` is not one of the unified intent tools (allowing transparent legacy dispatch).
+ * Resolves a unified intent tool invocation directly through the canonical `OperationRegistry`,
+ * returning its underlying handler name, normalized arguments, and read-only boundary classification.
+ * Returns `null` when `toolName` is not one of the unified intent tools (allowing quarantined legacy compat).
  */
 export function resolveUnifiedToolDispatch(
   toolName: string,
   rawArgs: Record<string, unknown>,
 ): ResolvedHostToolDispatch | null {
-  if (!isUnifiedToolName(toolName)) {
+  const resolved = DEFAULT_OPERATION_REGISTRY.resolveUnifiedInvocation(toolName, rawArgs);
+  if (!resolved || !resolved.legacyToolName) {
     return null;
   }
-
-  const { action: _rawAction, ...rest } = rawArgs;
-
-  if (toolName === "pressmake_context") {
-    const action = rawArgs.action === undefined ? "stage_context" : readActionString(rawArgs);
-    const legacyToolName = CONTEXT_ACTION_TO_LEGACY[action as ContextToolAction];
-    if (!legacyToolName) {
-      throw new Error(
-        `Unsupported pressmake_context action "${String(rawArgs.action ?? "")}". Expected one of: ${CONTEXT_TOOL_ACTIONS.join(", ")}`,
-      );
-    }
-    return {
-      unifiedToolName: "pressmake_context",
-      action,
-      legacyToolName,
-      legacyArgs: rest,
-      readOnly: true,
-    };
-  }
-
-  if (toolName === "pressmake_asset") {
-    const action = readActionString(rawArgs);
-    const entry = ASSET_ACTION_TO_LEGACY[action as AssetToolAction];
-    if (!entry) {
-      throw new Error(
-        `Unsupported pressmake_asset action "${action}". Expected one of: ${Object.keys(ASSET_ACTION_TO_LEGACY).join(", ")}`,
-      );
-    }
-    return {
-      unifiedToolName: "pressmake_asset",
-      action,
-      legacyToolName: entry.legacy,
-      legacyArgs: rest,
-      readOnly: entry.readOnly,
-    };
-  }
-
-  if (toolName === "pressmake_audio") {
-    const action = readActionString(rawArgs);
-    const legacyToolName = AUDIO_ACTION_TO_LEGACY[action as AudioToolAction];
-    if (!legacyToolName) {
-      throw new Error(
-        `Unsupported pressmake_audio action "${action}". Expected one of: ${Object.keys(AUDIO_ACTION_TO_LEGACY).join(", ")}`,
-      );
-    }
-    return {
-      unifiedToolName: "pressmake_audio",
-      action,
-      legacyToolName,
-      legacyArgs: rest,
-      readOnly: false,
-    };
-  }
-
-  if (toolName === "pressmake_tuning") {
-    if (rawArgs.action !== undefined && readActionString(rawArgs) !== "update") {
-      throw new Error(`Unsupported pressmake_tuning action "${String(rawArgs.action)}". Omit action or pass "update".`);
-    }
-    return {
-      unifiedToolName: "pressmake_tuning",
-      legacyToolName: "pressmake_update_tuning_config",
-      legacyArgs: rest,
-      readOnly: false,
-    };
-  }
-
-  if (toolName === "pressmake_verify") {
-    const action = readActionString(rawArgs);
-    if (action === "playtest_candidate") {
-      return {
-        unifiedToolName: "pressmake_verify",
-        action,
-        legacyToolName: "pressmake_playtest_candidate",
-        legacyArgs: rest,
-        readOnly: false,
-      };
-    }
-    if (action === "simulate") {
-      return {
-        unifiedToolName: "pressmake_verify",
-        action,
-        legacyToolName: "pressmake_simulate_game",
-        legacyArgs: rest,
-        readOnly: false,
-      };
-    }
-    if (action === "play_session") {
-      const sessionAction =
-        typeof rest.sessionAction === "string" && rest.sessionAction.trim()
-          ? rest.sessionAction.trim()
-          : typeof rest.playAction === "string" && rest.playAction.trim()
-            ? rest.playAction.trim()
-            : "";
-      if (!sessionAction) {
-        throw new Error(
-          'sessionAction is required for pressmake_verify action "play_session" (one of: open, act, inspect, capture, close)',
-        );
-      }
-      const { sessionAction: _sa, playAction: _pa, ...sessionRest } = rest;
-      return {
-        unifiedToolName: "pressmake_verify",
-        action,
-        legacyToolName: "pressmake_play_session",
-        legacyArgs: { ...sessionRest, action: sessionAction },
-        readOnly: false,
-      };
-    }
-    throw new Error(
-      `Unsupported pressmake_verify action "${action}". Expected one of: playtest_candidate, play_session, simulate`,
-    );
-  }
-
-  if (toolName === "pressmake_plan") {
-    const action = readActionString(rawArgs);
-    const legacyToolName = PLAN_ACTION_TO_LEGACY[action as PlanToolAction];
-    if (!legacyToolName) {
-      throw new Error(
-        `Unsupported pressmake_plan action "${action}". Expected one of: ask_questionnaire, submit_plan`,
-      );
-    }
-    return {
-      unifiedToolName: "pressmake_plan",
-      action,
-      legacyToolName,
-      legacyArgs: rest,
-      readOnly: true,
-    };
-  }
-
-  // pressmake_godot
-  const action = readActionString(rawArgs);
-  const entry = GODOT_ACTION_TO_LEGACY[action as GodotToolAction];
-  if (!entry) {
-    throw new Error(
-      `Unsupported pressmake_godot action "${action}". Expected one of: status, run_headless, export_web`,
-    );
-  }
   return {
-    unifiedToolName: "pressmake_godot",
-    action,
-    legacyToolName: entry.legacy,
-    legacyArgs: rest,
-    readOnly: entry.readOnly,
+    unifiedToolName: resolved.unifiedToolName,
+    ...(resolved.action !== undefined ? { action: resolved.action } : {}),
+    legacyToolName: resolved.legacyToolName,
+    legacyArgs: resolved.normalizedArgs,
+    readOnly: resolved.readOnly,
   };
 }

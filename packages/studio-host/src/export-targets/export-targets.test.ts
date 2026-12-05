@@ -14,6 +14,10 @@ import {
   assertNoXhrOrNetworkCalls,
   buildDoubleClickLauncherFiles,
   buildExportTargetPackage,
+  isQuarantinedExtensionTarget,
+  listCoreExportTargetProfiles,
+  listCoreExportTargets,
+  listQuarantinedExtensionTargets,
   resolveMolocoNoXhrHtml,
   rewriteJsForMolocoNoXhr,
   type ExportTargetId,
@@ -629,5 +633,48 @@ describe("Wave 4 vendor runtime contracts", () => {
         expect(files.get("game.js")!.toString()).toContain("api.createCanvas()");
       }
     }
+  });
+
+  it("tiers default core_web targets separately from the 14 quarantined extensions with honest maturity labels (ADR-006)", () => {
+    const coreTargets = listCoreExportTargets();
+    expect(coreTargets.map((t) => t.id)).toEqual(["fixed-link-qr", "itch-zip", "single-file-html"]);
+    for (const target of coreTargets) {
+      expect(target.surfaceTier).toBe("core_web");
+      expect(target.maturity).toBe("production");
+    }
+
+    const coreProfiles = listCoreExportTargetProfiles();
+    expect(coreProfiles.map((p) => p.id)).toEqual(["itch-zip"]);
+
+    const quarantined = listQuarantinedExtensionTargets();
+    expect(quarantined).toHaveLength(14);
+    expect(coreProfiles.length + quarantined.length).toBe(15);
+
+    const adTargets = quarantined.filter((p) => p.category === "playable-ad");
+    expect(adTargets).toHaveLength(9);
+    for (const ad of adTargets) {
+      expect(ad.surfaceTier).toBe("quarantined_extension");
+      expect(ad.maturity).toBe("production");
+      expect(ad.quarantineReason).toContain("ADR-006");
+      expect(isQuarantinedExtensionTarget(ad.id)).toBe(true);
+    }
+
+    for (const scaffoldId of [
+      "wechat-minigame",
+      "douyin-minigame",
+      "telegram-miniapp",
+      "discord-activity",
+      "desktop-launcher-zip",
+    ] as const) {
+      const profile = EXPORT_TARGET_PROFILES[scaffoldId];
+      expect(profile.surfaceTier).toBe("quarantined_extension");
+      expect(profile.maturity).toBe("scaffold");
+      expect(profile.quarantineReason).toContain("ADR-006");
+      expect(isQuarantinedExtensionTarget(scaffoldId)).toBe(true);
+    }
+
+    expect(isQuarantinedExtensionTarget("itch-zip")).toBe(false);
+    expect(EXPORT_TARGET_PROFILES["itch-zip"].surfaceTier).toBe("core_web");
+    expect(EXPORT_TARGET_PROFILES["itch-zip"].maturity).toBe("production");
   });
 });

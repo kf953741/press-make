@@ -81,13 +81,15 @@ import {
 } from "./media-tools.js";
 import type { GodotControlledToolsCallbacks } from "./tools.js";
 import {
+  DEFAULT_OPERATION_REGISTRY,
+} from "./operation-registry.js";
+import {
   UNIFIED_READ_ONLY_TOOLS,
   UNIFIED_TOOL_NAMES,
   UNIFIED_WRITE_ONLY_TOOLS,
   buildUnifiedHostTools,
   isUnifiedToolName,
   resolveToolSurface,
-  resolveUnifiedToolDispatch,
   type HostToolSurface,
 } from "./unified-tools.js";
 
@@ -1930,25 +1932,39 @@ async function executeUnifiedHostToolInner(
       };
     }
     try {
-      const dispatched = resolveUnifiedToolDispatch(requestedToolName, requestedArgs);
-      if (dispatched) {
-        if (ctx.mode === "plan" && !dispatched.readOnly) {
+      const invocation = DEFAULT_OPERATION_REGISTRY.resolveUnifiedInvocation(requestedToolName, requestedArgs);
+      if (invocation) {
+        const perm = DEFAULT_OPERATION_REGISTRY.checkPermission(ctx, invocation);
+        if (!perm.allowed) {
           return {
             ok: false,
-            text: `Error: Tool "${requestedToolName}" (action "${dispatched.action ?? "default"}") is blocked in Plan Mode (read-only). Submit a plan via pressmake_plan (submit_plan) or pressmake_submit_plan for creator approval first.`,
+            text: `Error: ${perm.reason}`,
           };
         }
-        toolName = dispatched.legacyToolName;
-        rawArgs = dispatched.legacyArgs;
+        toolName = invocation.legacyToolName ?? requestedToolName;
+        rawArgs = invocation.normalizedArgs;
       }
     } catch (err) {
       return { ok: false, text: `Error: ${err instanceof Error ? err.message : String(err)}` };
     }
-  } else if (ctx.mode === "plan" && !READ_ONLY_TOOLS.has(toolName)) {
-    return {
-      ok: false,
-      text: `Error: Tool "${toolName}" is blocked in Plan Mode (read-only). Submit a plan via pressmake_submit_plan for creator approval first.`,
-    };
+  } else {
+    const legacyInvocation = DEFAULT_OPERATION_REGISTRY.resolveAnyInvocation(requestedToolName, requestedArgs);
+    if (legacyInvocation) {
+      const perm = DEFAULT_OPERATION_REGISTRY.checkPermission(ctx, legacyInvocation);
+      if (!perm.allowed) {
+        return {
+          ok: false,
+          text: `Error: ${perm.reason}`,
+        };
+      }
+      toolName = legacyInvocation.legacyToolName ?? requestedToolName;
+      rawArgs = legacyInvocation.normalizedArgs;
+    } else if (ctx.mode === "plan" && !READ_ONLY_TOOLS.has(toolName)) {
+      return {
+        ok: false,
+        text: `Error: Tool "${toolName}" is blocked in Plan Mode (read-only). Submit a plan via pressmake_submit_plan for creator approval first.`,
+      };
+    }
   }
 
   const abortSignal = ctx.signal;
