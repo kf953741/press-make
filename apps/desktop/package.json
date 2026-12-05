@@ -2,6 +2,12 @@
   "name": "@pressmake/desktop",
   "version": "0.1.0",
   "private": true,
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/kf953741/press-make.git",
+    "directory": "apps/desktop"
+  },
   "type": "module",
   "description": "Press Make local-first desktop shell (Electron 45.5.0)",
   "main": "./dist/main/index.js",

@@ -2,6 +2,12 @@
   "name": "@pressmake/core",
   "version": "0.1.0",
   "private": true,
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/kf953741/press-make.git",
+    "directory": "packages/core"
+  },
   "type": "module",
   "exports": {
     ".": {

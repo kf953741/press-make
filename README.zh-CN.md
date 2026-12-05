@@ -120,3 +120,7 @@ pnpm build && pnpm typecheck && pnpm test
 </details>
 
 [架构设计](./docs/ARCHITECTURE-MVP.md) · [签名与发布](./docs/RELEASE-SIGNING.md) · [参与贡献](./CONTRIBUTING.md)
+
+## 开源协议
+
+本项目基于 [Apache License 2.0](./LICENSE) 开源，版权与归属信息见 [NOTICE](./NOTICE)。

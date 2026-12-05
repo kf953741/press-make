@@ -2,6 +2,11 @@
   "name": "press-make",
   "version": "0.1.0",
   "private": true,
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/kf953741/press-make.git"
+  },
   "type": "module",
   "packageManager": "pnpm@10.33.0",
   "engines": {

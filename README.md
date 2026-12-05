@@ -120,3 +120,7 @@ pnpm build && pnpm typecheck && pnpm test
 </details>
 
 [Architecture](./docs/ARCHITECTURE-MVP.md) · [Release and signing](./docs/RELEASE-SIGNING.md) · [Contributing](./CONTRIBUTING.md)
+
+## License
+
+Licensed under the [Apache License, Version 2.0](./LICENSE). See [NOTICE](./NOTICE) for attribution details.

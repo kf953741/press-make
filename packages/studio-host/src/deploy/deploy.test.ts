@@ -610,7 +610,7 @@ describe("deploy/github-pages", () => {
       const receipt = await adapter.deploy(
         { artifactDir: dir, fetchImpl: mockFetch },
         {
-          owner: "whitetowerai",
+          owner: "example-studio",
           repo: "sunlit-cove",
           token,
           cname: "play.sunlit.example",
@@ -688,7 +688,7 @@ describe("deploy/github-pages", () => {
       await adapter.deploy(
         { artifactDir: dir, fetchImpl: makeMockFetch("https://new.example.com") },
         {
-          owner: "WhiteTowerAI",
+          owner: "ExampleStudio",
           repo: "sunlit-cove",
           token,
           cname: "new.example.com",
@@ -701,16 +701,16 @@ describe("deploy/github-pages", () => {
       // 2) User/org Pages repo <owner>.github.io omits /<repo>/ in defaultLiveUrl
       await rm(path.join(dir, "CNAME"));
       const userSiteReceipt = await adapter.deploy(
-        { artifactDir: dir, fetchImpl: makeMockFetch("https://whitetowerai.github.io") },
+        { artifactDir: dir, fetchImpl: makeMockFetch("https://examplestudio.github.io") },
         {
-          owner: "WhiteTowerAI",
-          repo: "WhiteTowerAI.github.io",
+          owner: "ExampleStudio",
+          repo: "ExampleStudio.github.io",
           token,
           verifyMaxAttempts: 1,
           verifyRetryDelayMs: 0,
         },
       );
-      expect(userSiteReceipt.liveUrl).toBe("https://whitetowerai.github.io/");
+      expect(userSiteReceipt.liveUrl).toBe("https://examplestudio.github.io/");
     } finally {
       await rm(dir, { recursive: true, force: true });
     }

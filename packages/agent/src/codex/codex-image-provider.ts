@@ -29,7 +29,7 @@ export interface CodexImageGenerateRequest {
 }
 
 /**
- * Dedicated ephemeral locked-down Codex image generator inspired by OhMyGame's CodexImageProvider:
+ * Dedicated ephemeral locked-down Codex image generator:
  * - Spawns an isolated temporary `codex app-server` thread on demand and destroys it in `finally`
  * - Enables ONLY `features.image_generation`
  * - Disables shell, unified_exec, multi_agent, plugins, code_mode, web_search, external MCP, dynamicTools

@@ -15,8 +15,14 @@ import {
 
 const PKG_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const FORWARD_PLUS_TEMPLATE_DIR = path.join(PKG_ROOT, "templates", "forward-plus-3d");
-const REAL_GODOT_BIN = "/Users/kf/Applications/Godot.app/Contents/MacOS/Godot";
-const HAS_REAL_GODOT = process.platform === "darwin" && existsSync(REAL_GODOT_BIN);
+const REAL_GODOT_BIN =
+  process.env.PRESSMAKE_GODOT_BIN?.trim() ||
+  [
+    path.join(os.homedir(), "Applications", "Godot.app", "Contents", "MacOS", "Godot"),
+    "/Applications/Godot.app/Contents/MacOS/Godot",
+  ].find((candidate) => process.platform === "darwin" && existsSync(candidate)) ||
+  "";
+const HAS_REAL_GODOT = process.platform === "darwin" && Boolean(REAL_GODOT_BIN) && existsSync(REAL_GODOT_BIN);
 
 const tempDirs: string[] = [];
 

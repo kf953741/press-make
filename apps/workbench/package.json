@@ -2,6 +2,12 @@
   "name": "@pressmake/workbench",
   "version": "0.1.0",
   "private": true,
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/kf953741/press-make.git",
+    "directory": "apps/workbench"
+  },
   "type": "module",
   "description": "Press Make Quiet Workbench UI renderer (zero-framework TypeScript + esbuild)",
   "scripts": {
