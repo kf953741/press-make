@@ -1,4 +1,6 @@
 import { performance } from "node:perf_hooks";
+import { randomUUID } from "node:crypto";
+import { sealVerificationEvidence } from "./evidence-auth.js";
 import {
   canonicalJson,
   resolveSessionVerificationPolicy,
@@ -143,8 +145,7 @@ function selectSuiteMilestones(
   requested: readonly VerificationMilestoneKind[],
 ): readonly VerificationMilestoneSpec[] {
   const wanted = new Set(requested);
-  const selected = suite.milestones.filter((m) => wanted.has(m.milestone));
-  return selected.length > 0 ? selected : suite.milestones;
+  return suite.milestones.filter((m) => wanted.has(m.milestone));
 }
 
 function buildEvidenceRecord(params: {
@@ -166,6 +167,7 @@ function buildEvidenceRecord(params: {
   ];
   const passed =
     hardDefects.length === 0 &&
+    params.milestoneResults.some((m) => m.status === "passed" && m.assertionResults.some((a) => a.severity !== "diagnostic")) &&
     params.milestoneResults.every((m) => m.status === "passed" || m.status === "not_applicable") &&
     assertionResults.filter((a) => a.severity !== "diagnostic").every((a) => a.passed);
   const createdAt = new Date().toISOString();
@@ -202,6 +204,7 @@ function buildEvidenceRecord(params: {
     reusedFromCache: false,
     durationMs: Math.max(0, Number(params.durationMs.toFixed(3))),
     evidenceDigest,
+    evidenceSeal: sealVerificationEvidence(evidenceDigest),
   });
 }
 
@@ -218,6 +221,7 @@ function buildEvidenceRecord(params: {
 export class VerificationScheduler {
   private readonly maxCacheEntries: number;
   private readonly cache = new Map<string, VerificationEvidenceRecord>();
+  private readonly inFlight = new Map<string, Promise<VerificationEvidenceRecord>>();
   private hits = 0;
   private misses = 0;
   private rejectedTampered = 0;
@@ -252,7 +256,7 @@ export class VerificationScheduler {
   }
 
   /**
-   * Seed an externally persisted immutable evidence record ONLY if it passes cryptographic integrity checks.
+   * Reuse an immutable record authenticated by this host process.
    */
   putVerifiedEvidence(record: VerificationEvidenceRecord): boolean {
     const integrity = verifyEvidenceIntegrity(record);
@@ -315,8 +319,7 @@ export class VerificationScheduler {
     if (
       input.forceFullIntegration === true ||
       scopes.size === 0 ||
-      scopes.has("behavior_code") ||
-      scopes.has("unknown")
+      [...scopes].some((scope) => scope !== "declared_param" && scope !== "object_prop" && scope !== "asset_slot")
     ) {
       const reasonText = input.forceFullIntegration
         ? "Full integration explicitly requested (e.g., checkpoint release or ship check)."
@@ -448,14 +451,23 @@ export class VerificationScheduler {
     readonly signal?: AbortSignal;
   }): Promise<{ readonly evidence: VerificationEvidenceRecord; readonly cacheHit: boolean }> {
     const selectedSpecs = selectSuiteMilestones(params.suite, params.task.milestones);
+    const prepared = params.driver.prepareRun?.(selectedSpecs);
     const actionTraceHash = computeActionTraceHash(
       selectedSpecs.map((m) => m.actionTrace),
-      params.bookmarkDigest,
+      sha256Hex(canonicalJson([params.bookmarkDigest ?? null, prepared?.bookmarkDigest ?? null])),
     );
-    const testVersion = `${params.suite.suiteId}@${params.suite.suiteVersion}+${params.driver.driverKind}@${params.driver.driverVersion}`;
+    const testVersion = sha256Hex(canonicalJson({
+      suite: params.suite,
+      driverVersion: params.driver.driverVersion,
+      missingCoverage: params.missingCoverage,
+    }));
     const envProfile = VerificationEnvironmentProfileSchema.parse(params.driver.environmentProfile);
+    if (envProfile.driverKind !== params.driver.driverKind) {
+      throw new Error("Verification driver does not match its environment profile");
+    }
 
     const { cacheKey, normalizedInput } = computeVerificationCacheKey({
+      projectId: params.suite.projectId,
       documentHash: params.contentIdentity.documentHash,
       codeHash: params.contentIdentity.codeHash,
       runtimePackVersion: params.contentIdentity.runtimePackVersion,
@@ -468,7 +480,9 @@ export class VerificationScheduler {
       milestones: selectedSpecs.map((m) => m.milestone),
     });
 
-    const cached = this.getCachedEvidence(cacheKey);
+    const inFlight = params.signal ? undefined : this.inFlight.get(cacheKey);
+    const cached = this.getCachedEvidence(cacheKey) ?? (inFlight ? await inFlight : undefined);
+    params.signal?.throwIfAborted();
     if (cached) {
       this.hits += 1;
       const reused: VerificationEvidenceRecord = VerificationEvidenceRecordSchema.parse({
@@ -481,13 +495,34 @@ export class VerificationScheduler {
     }
 
     this.misses += 1;
+    const run = this.runDriver(params, selectedSpecs, cacheKey, normalizedInput, prepared?.runMilestones);
+    if (!params.signal) this.inFlight.set(cacheKey, run);
+    try {
+      return { evidence: await run, cacheHit: false };
+    } finally {
+      if (this.inFlight.get(cacheKey) === run) this.inFlight.delete(cacheKey);
+    }
+  }
+
+  private async runDriver(
+    params: Parameters<VerificationScheduler["runDriverWithCache"]>[0],
+    selectedSpecs: readonly VerificationMilestoneSpec[],
+    cacheKey: string,
+    normalizedInput: VerificationCacheKeyInput,
+    preparedRun?: VerificationDriver["runMilestones"],
+  ): Promise<VerificationEvidenceRecord> {
     const startedAt = performance.now();
-    const observations = await params.driver.runMilestones({
+    const observations = await (preparedRun ?? params.driver.runMilestones.bind(params.driver))({
       suite: params.suite,
       milestones: selectedSpecs,
       seed: params.seed,
       ...(params.signal ? { signal: params.signal } : {}),
     });
+    params.signal?.throwIfAborted();
+    if (observations.some((o) => o.driverKind !== params.driver.driverKind || !selectedSpecs.some((m) => m.milestone === o.milestone)) ||
+        new Set(observations.map((o) => o.milestone)).size !== observations.length) {
+      throw new Error("Verification driver returned unexpected, duplicate or mismatched observations");
+    }
     const obsByMilestone = new Map<VerificationMilestoneKind, VerificationMilestoneObservation>(
       observations.map((o) => [o.milestone, o]),
     );
@@ -545,12 +580,19 @@ export class VerificationScheduler {
     });
 
     this.storeCacheEntry(cacheKey, evidence);
-    return { evidence, cacheHit: false };
+    return evidence;
   }
 
   async executePlan(input: VerificationSchedulerExecuteInput): Promise<VerificationSchedulerExecuteResult> {
     const suite = SharedVerificationSuiteSchema.parse(input.suite);
     const plan = this.planTasks(input.planInput);
+    input.signal?.throwIfAborted();
+    if (input.simulationDriver && input.simulationDriver.driverKind !== "simulation") {
+      throw new Error("The simulation slot requires a simulation driver");
+    }
+    if (input.browserDriver?.driverKind === "simulation") {
+      throw new Error("Browser integration requires a Playwright or Electron driver");
+    }
 
     const instantCheck: InstantSchemaCheckResult = input.instantChecker
       ? await input.instantChecker()
@@ -563,8 +605,13 @@ export class VerificationScheduler {
     let cacheMisses = 0;
     const missingCoverage: string[] = [];
 
-    if (!instantCheck.ok) {
-      missingCoverage.push("instant_schema_check_failed");
+    if (!input.instantChecker) missingCoverage.push("instant_schema_check_not_executed");
+    const requestedMilestones = new Set(plan.tasks.flatMap((task) => task.milestones));
+    for (const milestone of requestedMilestones) {
+      if (!suite.milestones.some((spec) => spec.milestone === milestone)) missingCoverage.push(`missing_milestone:${milestone}`);
+    }
+    if (!instantCheck.ok || instantCheck.hardDefects.length || instantCheck.missingAssets?.length || missingCoverage.some((m) => m.startsWith("missing_milestone:"))) {
+      if (!instantCheck.ok || instantCheck.hardDefects.length || instantCheck.missingAssets?.length) missingCoverage.push("instant_schema_check_failed");
       return {
         plan,
         instantCheck,
@@ -622,6 +669,7 @@ export class VerificationScheduler {
           continue;
         }
         const taskMissing: string[] = [];
+        if (!input.instantChecker) taskMissing.push("instant_schema_check_not_executed");
         if (!input.browserDriver.environmentProfile.isRealTargetDevice) {
           taskMissing.push("real_target_device_unverified");
         }
@@ -653,7 +701,7 @@ export class VerificationScheduler {
       ? browserEvidence
         ? browserEvidence.passed
         : true
-      : Boolean(browserEvidence?.passed);
+      : Boolean(browserEvidence?.passed && input.instantChecker);
 
     return {
       plan,
@@ -722,120 +770,80 @@ export function createRuntimeSessionVerificationDriver(
     isRealTargetDevice: false,
   });
 
-  return {
+  const driver: VerificationDriver = {
     driverKind: "simulation",
-    driverVersion: options.driverVersion ?? "runtime-session-sim@3.0.0",
+    driverVersion: options.driverVersion ?? (options.extractMetrics ? `runtime-session-custom@${randomUUID()}` : "runtime-session-sim@3.1.0"),
     environmentProfile: envProfile,
-    async runMilestones({ milestones, signal }) {
-      const observations: VerificationMilestoneObservation[] = [];
-      const savedBefore = options.session.snapshot();
+    prepareRun(milestones) {
+      const bookmarks = new Map<VerificationMilestoneKind, RuntimeReplayBookmark>();
+      for (const spec of milestones) {
+        if (!spec.applicable) continue;
+        const bookmark = options.bookmarksByMilestone?.[spec.milestone] ??
+          (spec.bookmarkId
+            ? options.session.getBookmark(spec.bookmarkId)
+            : options.session.captureBookmark("custom", "Verification start"));
+        if (!bookmark || (spec.bookmarkId && bookmark.bookmarkId !== spec.bookmarkId)) {
+          throw new Error(`Missing verification bookmark "${spec.bookmarkId}"`);
+        }
+        bookmarks.set(spec.milestone, structuredClone(bookmark));
+      }
+      return {
+        bookmarkDigest: sha256Hex(canonicalJson([...bookmarks])),
+        async runMilestones({ signal }) {
+          const observations: VerificationMilestoneObservation[] = [];
+          for (const spec of milestones) {
+            signal?.throwIfAborted();
+            const bookmark = bookmarks.get(spec.milestone);
+            if (!bookmark) continue;
+            const { actionTrace } = spec;
+            if (actionTrace.seed !== bookmark.seed || actionTrace.events.some((event) =>
+              event.tick <= bookmark.tick || event.tick > bookmark.tick + actionTrace.totalTicks)) {
+              observations.push({ driverKind: "simulation", milestone: spec.milestone, tick: bookmark.tick,
+                elapsedSec: 0, metrics: {}, events: [], pageErrors: ["Action trace seed or tick range does not match its replay bookmark"] });
+              continue;
+            }
 
-      try {
-        for (const spec of milestones) {
-          signal?.throwIfAborted();
-          if (!spec.applicable) {
+            const readMetrics = (replayedSession: RuntimeSession) => ({
+              ...flattenRuntimeMetrics(replayedSession),
+              ...options.extractMetrics?.(replayedSession, spec.milestone),
+            });
+            let idleMetrics: Record<string, unknown> | undefined;
+            if (spec.assertions.some((a) => a.operator === "changed_from_idle")) {
+              options.session.replayFromBookmark(bookmark, { ...spec.actionTrace, events: [] }, {
+                inspectFinalSession: (session) => { idleMetrics = readMetrics(session); },
+              });
+            }
+            let metrics: Record<string, unknown> = {};
+            const trace = { ...spec.actionTrace, events: spec.actionTrace.events.map(({ pressed, released, x, y, ...event }) => ({
+              ...event,
+              ...(pressed !== undefined ? { pressed } : {}),
+              ...(released !== undefined ? { released } : {}),
+              ...(x !== undefined ? { x } : {}),
+              ...(y !== undefined ? { y } : {}),
+            })) };
+            const replay = options.session.replayFromBookmark(bookmark, trace, {
+              inspectFinalSession: (session) => { metrics = readMetrics(session); },
+            });
             observations.push({
               driverKind: "simulation",
               milestone: spec.milestone,
-              tick: 0,
-              elapsedSec: 0,
-              metrics: {},
-              events: [],
+              tick: replay.finalTick,
+              elapsedSec: replay.elapsedSec,
+              metrics,
+              ...(idleMetrics ? { idleMetrics } : {}),
+              events: replay.events,
+              paramValues: replay.finalSnapshot.paramValues,
+              entityProps: replay.finalSnapshot.entityProps,
+              assetSlots: Object.fromEntries((replay.finalSnapshot.assetSlots ?? []).map((slot) => [slot.slotId, { ...slot }])),
             });
-            continue;
           }
-
-          // Resolve starting bookmark (explicit map -> session lookup -> current snapshot bookmark)
-          const bookmark =
-            options.bookmarksByMilestone?.[spec.milestone] ??
-            (spec.bookmarkId ? options.session.getBookmark(spec.bookmarkId) : undefined);
-
-          // Always restore live session before each milestone replay so milestones stay independent.
-          options.session.restore(savedBefore);
-
-          let baseBookmark: RuntimeReplayBookmark;
-          if (bookmark) {
-            baseBookmark = bookmark;
-          } else {
-            baseBookmark = options.session.createBookmark("custom", `auto-${spec.milestone}`);
-          }
-
-          // Compute idle baseline over same tick count with empty events for `changed_from_idle` assertions
-          const needsIdle = spec.assertions.some((a) => a.operator === "changed_from_idle");
-          let idleMetrics: Record<string, unknown> | undefined;
-          if (needsIdle) {
-            const idleReplay = options.session.replayFromBookmark(baseBookmark, {
-              schemaVersion: 1,
-              seed: spec.actionTrace.seed,
-              fixedDt: spec.actionTrace.fixedDt,
-              totalTicks: spec.actionTrace.totalTicks,
-              events: [],
-            });
-            options.session.restore(idleReplay.finalSnapshot);
-            idleMetrics = {
-              ...flattenRuntimeMetrics(options.session),
-              ...(options.extractMetrics ? options.extractMetrics(options.session, spec.milestone) : {}),
-            };
-          }
-
-          // Execute active action trace replay from the exact same bookmark
-          const normalizedTrace = {
-            schemaVersion: 1 as const,
-            seed: spec.actionTrace.seed,
-            fixedDt: spec.actionTrace.fixedDt,
-            totalTicks: spec.actionTrace.totalTicks,
-            events: spec.actionTrace.events.map((ev) => ({
-              tick: ev.tick,
-              actionId: ev.actionId,
-              value: ev.value,
-              ...(ev.pressed !== undefined ? { pressed: ev.pressed } : {}),
-              ...(ev.released !== undefined ? { released: ev.released } : {}),
-              ...(ev.x !== undefined ? { x: ev.x } : {}),
-              ...(ev.y !== undefined ? { y: ev.y } : {}),
-              ...(ev.sourceDevice !== undefined ? { sourceDevice: ev.sourceDevice } : {}),
-            })),
-          };
-          const replay = options.session.replayFromBookmark(baseBookmark, normalizedTrace);
-          options.session.restore(replay.finalSnapshot);
-
-          const customMetrics = options.extractMetrics
-            ? options.extractMetrics(options.session, spec.milestone)
-            : {};
-          const mergedMetrics = {
-            ...flattenRuntimeMetrics(options.session),
-            ...customMetrics,
-          };
-
-          const assetSlotsObj: Record<string, Record<string, unknown>> = {};
-          for (const slot of replay.finalSnapshot.assetSlots ?? []) {
-            assetSlotsObj[slot.slotId] = { ...slot };
-          }
-
-          observations.push({
-            driverKind: "simulation",
-            milestone: spec.milestone,
-            tick: replay.finalTick,
-            elapsedSec: replay.elapsedSec,
-            metrics: mergedMetrics,
-            ...(idleMetrics ? { idleMetrics } : {}),
-            events: replay.events.map((ev) => ({
-              kind: ev.kind,
-              tick: ev.tick,
-              ...(ev.channel ? { channel: ev.channel } : {}),
-              ...(ev.sourceModuleId ? { sourceModuleId: ev.sourceModuleId } : {}),
-              ...(ev.payload ? { payload: ev.payload } : {}),
-            })),
-            paramValues: structuredClone(replay.finalSnapshot.paramValues),
-            entityProps: structuredClone(replay.finalSnapshot.entityProps),
-            assetSlots: assetSlotsObj,
-          });
-        }
-      } finally {
-        // Restore creator's active session state cleanly so verification NEVER pollutes active gameplay!
-        options.session.restore(savedBefore);
-      }
-
-      return observations;
+          return observations;
+        },
+      };
+    },
+    async runMilestones(input) {
+      return driver.prepareRun!(input.milestones).runMilestones(input);
     },
   };
+  return driver;
 }

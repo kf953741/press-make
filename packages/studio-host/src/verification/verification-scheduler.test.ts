@@ -9,6 +9,7 @@ import {
   VERIFICATION_MILESTONE_KINDS,
   VerificationScheduler,
   computeActionTraceHash,
+  computeEvidenceDigest,
   computeVerificationCacheKey,
   createRuntimeSessionVerificationDriver,
   evaluateSharedMilestoneAssertions,
@@ -373,6 +374,7 @@ describe("VerificationScheduler & Shared Milestone Contract", () => {
       },
       simulationDriver: simDriver,
       browserDriver,
+      instantChecker: () => ({ ok: true, hardDefects: [] }),
     });
 
     expect(result.passed).toBe(true);
@@ -390,6 +392,7 @@ describe("VerificationScheduler & Shared Milestone Contract", () => {
 
   it("invalidates content-addressed verification cache on ANY change across all 8 dimensions and rejects tampered records", async () => {
     const baseInput = {
+      projectId: "proj-verify",
       documentHash: sha256Hex("doc-1"),
       codeHash: sha256Hex("code-1"),
       runtimePackVersion: "three@2.0.0",
@@ -444,7 +447,12 @@ describe("VerificationScheduler & Shared Milestone Contract", () => {
     const session = createRuntimeSession({ projectSessionEpoch: 1 });
     session.load({ schemaVersion: 1, projectId: "proj-verify", seed: 42 }, [mod]);
     const simDriver = createRuntimeSessionVerificationDriver({ session });
-    const simSpy = vi.spyOn(simDriver, "runMilestones");
+    const prepare = simDriver.prepareRun!.bind(simDriver);
+    const simSpy = vi.fn();
+    simDriver.prepareRun = (milestones) => {
+      const run = prepare(milestones);
+      return { ...run, async runMilestones(input) { simSpy(); return run.runMilestones(input); } };
+    };
     const scheduler = new VerificationScheduler();
     const suite = makeSixMilestoneSuite();
     const contentIdentity = {
@@ -525,7 +533,84 @@ describe("VerificationScheduler & Shared Milestone Contract", () => {
         events: [],
       },
     );
-    expect(result.status).toBe("passed");
+    expect(result.status).toBe("failed");
     expect(result.assertionResults[0]?.actual).toBeUndefined();
+  });
+
+  it("binds real runs to assertion bytes and bookmark state, deduplicates concurrent work, and rejects rehashed evidence", async () => {
+    const mod = makeControlledModule();
+    const session = createRuntimeSession();
+    session.load({ schemaVersion: 1, projectId: "proj-verify", seed: 42 }, [mod]);
+    const scheduler = new VerificationScheduler();
+    const input = {
+      suite: makeSixMilestoneSuite(),
+      contentIdentity: { documentHash: sha256Hex("doc"), codeHash: sha256Hex("code"), runtimePackVersion: "runtime", assetSetHash: sha256Hex("assets") },
+      seed: 42,
+      planInput: { impactScopes: ["declared_param"] as const, moduleContracts: [mod.contract] },
+      simulationDriver: createRuntimeSessionVerificationDriver({ session }),
+    };
+    const [first, concurrent] = await Promise.all([scheduler.executePlan(input), scheduler.executePlan(input)]);
+    expect(first.passed).toBe(true);
+    expect(first.cacheMisses + concurrent.cacheMisses).toBe(1);
+    expect(first.simulationEvidence?.evidenceId).toBe(concurrent.simulationEvidence?.evidenceId);
+
+    const changedAssertions = structuredClone(input.suite);
+    changedAssertions.milestones[0]!.assertions[0]!.expected = 999;
+    const changed = await scheduler.executePlan({ ...input, suite: changedAssertions });
+    expect(changed.cacheMisses).toBe(1);
+    expect(changed.passed).toBe(false);
+    expect(changed.simulationEvidence?.keyInput.testVersion).not.toBe(first.simulationEvidence?.keyInput.testVersion);
+
+    session.input.startRecording(42, 1 / 60);
+    session.step([{ tick: 1, actionId: "act", value: 1, pressed: true, sourceDevice: "replay" }]);
+    const beforeReplay = session.snapshot();
+    const advanced = await scheduler.executePlan(input);
+    expect(advanced.cacheMisses).toBe(1);
+    expect(advanced.simulationEvidence?.keyInput.actionTraceHash).not.toBe(first.simulationEvidence?.keyInput.actionTraceHash);
+    expect(session.snapshot()).toEqual(beforeReplay);
+    expect(session.getBookmark("bm-custom-t1")).toBeUndefined();
+    const recent = session.effects.recent();
+    expect(recent.length).toBeGreaterThan(0);
+    session.step();
+    session.restore(beforeReplay);
+    expect(session.effects.recent()).toEqual(recent);
+    expect(session.input.stopRecording(session.getTick()).events).toEqual(beforeReplay.inputRecording?.events);
+
+    const forged = structuredClone(first.simulationEvidence!);
+    forged.createdAt = "2026-12-06T08:00:00.000Z";
+    forged.evidenceDigest = computeEvidenceDigest(forged);
+    expect(verifyEvidenceIntegrity(forged)).toMatchObject({ valid: false, reason: expect.stringContaining("trusted verifier") });
+    expect(scheduler.putVerifiedEvidence(forged)).toBe(false);
+  });
+
+  it("requires browser integration for opaque and code edits and refuses missing or contradictory coverage", async () => {
+    const mod = makeControlledModule();
+    const session = createRuntimeSession();
+    session.load({ schemaVersion: 1, projectId: "proj-verify", seed: 42 }, [mod]);
+    const simulationDriver = createRuntimeSessionVerificationDriver({ session });
+    const scheduler = new VerificationScheduler();
+    const input = {
+      suite: makeSixMilestoneSuite(),
+      contentIdentity: { documentHash: sha256Hex("doc"), codeHash: sha256Hex("code"), runtimePackVersion: "runtime", assetSetHash: sha256Hex("assets") },
+      seed: 42,
+      planInput: { impactScopes: ["behavior_code"] as const, moduleContracts: [mod.contract] },
+      simulationDriver,
+    };
+    const missing = await scheduler.executePlan(input);
+    expect(missing.passed).toBe(false);
+    expect(missing.missingCoverage).toContain("missing_browser_integration_driver");
+    const opaque = await scheduler.executePlan({ ...input, planInput: {
+      impactScopes: ["declared_param"], moduleContracts: [{ ...mod.contract, capabilityMode: "opaque_unknown" }],
+    } });
+    expect(opaque.passed).toBe(false);
+    expect(opaque.simulationEvidence).toBeNull();
+    await expect(scheduler.executePlan({ ...input, browserDriver: simulationDriver })).rejects.toThrow(/requires a Playwright or Electron/);
+    const browserDriver = makeMockBrowserDriver(simulationDriver).driver;
+    const incomplete = await scheduler.executePlan({ ...input, browserDriver, suite: { ...input.suite, milestones: input.suite.milestones.slice(0, 1) } });
+    expect(incomplete.passed).toBe(false);
+    expect(incomplete.missingCoverage).toContain("missing_milestone:restart_continue");
+    const invalidPreflight = await scheduler.executePlan({ ...input, browserDriver, instantChecker: () => ({ ok: true, hardDefects: ["corrupt"] }) });
+    expect(invalidPreflight.passed).toBe(false);
+    expect(invalidPreflight.allEvidence).toEqual([]);
   });
 });

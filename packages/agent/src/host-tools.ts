@@ -82,13 +82,12 @@ import {
 import type { GodotControlledToolsCallbacks } from "./tools.js";
 import {
   DEFAULT_OPERATION_REGISTRY,
+  type ResolvedOperationInvocation,
 } from "./operation-registry.js";
 import {
   UNIFIED_READ_ONLY_TOOLS,
   UNIFIED_TOOL_NAMES,
-  UNIFIED_WRITE_ONLY_TOOLS,
   buildUnifiedHostTools,
-  isUnifiedToolName,
   resolveToolSurface,
   type HostToolSurface,
 } from "./unified-tools.js";
@@ -1907,70 +1906,20 @@ async function executeUnifiedHostToolInner(
   requestedToolName: string,
   requestedArgs: Record<string, unknown>,
 ): Promise<UnifiedHostToolResult> {
-  if (ctx.mode === "text") {
-    return {
-      ok: false,
-      text: `Error: Tool "${requestedToolName}" is disabled in pure-text mode.`,
-    };
-  }
+  const { operationId: _, impactScope: _scope, permission: _permission, idempotent: _idempotent, viaQuarantinedLegacySurface: _legacy, ...result } =
+    await DEFAULT_OPERATION_REGISTRY.executeOperation(ctx, requestedToolName, requestedArgs, executeHostOperation);
+  return result;
+}
 
-  if (ctx.mode === "plan" && UNIFIED_WRITE_ONLY_TOOLS.has(requestedToolName)) {
-    return {
-      ok: false,
-      text: `Error: Tool "${requestedToolName}" is blocked in Plan Mode (read-only). Submit a plan via pressmake_plan (submit_plan) or pressmake_submit_plan for creator approval first.`,
-    };
-  }
-
-  let toolName = requestedToolName;
-  let rawArgs = requestedArgs;
-
-  if (isUnifiedToolName(requestedToolName)) {
-    if (requestedToolName === "pressmake_godot" && ctx.engineId !== undefined && ctx.engineId !== "godot-4") {
-      return {
-        ok: false,
-        text: `Error: Tool "pressmake_godot" is only available on godot-4 projects (current engine: ${ctx.engineId}).`,
-      };
-    }
-    try {
-      const invocation = DEFAULT_OPERATION_REGISTRY.resolveUnifiedInvocation(requestedToolName, requestedArgs);
-      if (invocation) {
-        const perm = DEFAULT_OPERATION_REGISTRY.checkPermission(ctx, invocation);
-        if (!perm.allowed) {
-          return {
-            ok: false,
-            text: `Error: ${perm.reason}`,
-          };
-        }
-        toolName = invocation.legacyToolName ?? requestedToolName;
-        rawArgs = invocation.normalizedArgs;
-      }
-    } catch (err) {
-      return { ok: false, text: `Error: ${err instanceof Error ? err.message : String(err)}` };
-    }
-  } else {
-    const legacyInvocation = DEFAULT_OPERATION_REGISTRY.resolveAnyInvocation(requestedToolName, requestedArgs);
-    if (legacyInvocation) {
-      const perm = DEFAULT_OPERATION_REGISTRY.checkPermission(ctx, legacyInvocation);
-      if (!perm.allowed) {
-        return {
-          ok: false,
-          text: `Error: ${perm.reason}`,
-        };
-      }
-      toolName = legacyInvocation.legacyToolName ?? requestedToolName;
-      rawArgs = legacyInvocation.normalizedArgs;
-    } else if (ctx.mode === "plan" && !READ_ONLY_TOOLS.has(toolName)) {
-      return {
-        ok: false,
-        text: `Error: Tool "${toolName}" is blocked in Plan Mode (read-only). Submit a plan via pressmake_submit_plan for creator approval first.`,
-      };
-    }
-  }
-
+async function executeHostOperation(
+  ctx: UnifiedHostToolContext,
+  rawArgs: Record<string, unknown>,
+  { operationId: canonicalOperationId }: ResolvedOperationInvocation,
+): Promise<UnifiedHostToolResult> {
   const abortSignal = ctx.signal;
   try {
     abortSignal?.throwIfAborted();
-    if (toolName === "pressmake_get_stage_context") {
+    if (canonicalOperationId === "context.stage_context") {
       const readOpt = async (rel: string) => {
         try {
           return JSON.parse(await ctx.ops.readText(rel));
@@ -1990,7 +1939,7 @@ async function executeUnifiedHostToolInner(
       };
     }
 
-    if (toolName === "pressmake_update_tuning_config") {
+    if (canonicalOperationId === "tuning.update") {
       const patch = asRecord(rawArgs.patch) as Record<string, number | boolean> | undefined;
       if (!patch || Object.keys(patch).length === 0) {
         throw new Error("patch must be a non-empty object");
@@ -2005,7 +1954,7 @@ async function executeUnifiedHostToolInner(
       return { ok: true, text: `Updated src/config.json keys: ${Object.keys(patch).join(", ")}` };
     }
 
-    if (toolName === "pressmake_playtest_candidate") {
+    if (canonicalOperationId === "verify.playtest_candidate") {
       if (!ctx.callbacks?.playtestCandidate) {
         throw new Error("In-turn candidate playtest is not enabled for this session");
       }
@@ -2050,7 +1999,7 @@ async function executeUnifiedHostToolInner(
       };
     }
 
-    if (toolName === "pressmake_play_session") {
+    if (canonicalOperationId === "verify.play_session") {
       if (!ctx.callbacks?.playSession) {
         throw new Error("Interactive play session is not enabled for this session");
       }
@@ -2118,7 +2067,7 @@ async function executeUnifiedHostToolInner(
       };
     }
 
-    if (toolName === "pressmake_simulate_game") {
+    if (canonicalOperationId === "verify.simulate") {
       if (!ctx.callbacks?.simulateGame) throw new Error("Game simulation is not enabled for this session");
       const scenario = SimulationScenarioSchema.parse(rawArgs);
       const report = await ctx.callbacks.simulateGame({
@@ -2130,7 +2079,7 @@ async function executeUnifiedHostToolInner(
       return { ok: report.ok, text: JSON.stringify(report, null, 2), details: { ...report } };
     }
 
-    if (toolName === "pressmake_check_pixel_art") {
+    if (canonicalOperationId === "asset.check_pixel_art") {
       const relPath = String(rawArgs.path ?? "").trim();
       if (!relPath) throw new Error("path is required");
       const report = await checkPixelArtInWorkspace(ctx.ops, relPath, {
@@ -2145,7 +2094,7 @@ async function executeUnifiedHostToolInner(
       return { ok: true, text: JSON.stringify(report, null, 2), details: report as unknown as Record<string, unknown> };
     }
 
-    if (toolName === "pressmake_image_process") {
+    if (canonicalOperationId === "asset.process_image") {
       const res = await processImageInWorkspace(
         ctx.ops,
         rawArgs as unknown as Parameters<typeof processImageInWorkspace>[1],
@@ -2154,7 +2103,7 @@ async function executeUnifiedHostToolInner(
       return { ok: true, text: JSON.stringify(res, null, 2), details: res };
     }
 
-    if (toolName === "pressmake_library_search") {
+    if (canonicalOperationId === "asset.library_search") {
       const items = await searchAssetLibrary(ctx.ops, {
         ...(typeof rawArgs.query === "string" ? { query: rawArgs.query } : {}),
         ...(rawArgs.kind === "image" || rawArgs.kind === "audio" || rawArgs.kind === "model3d"
@@ -2165,7 +2114,7 @@ async function executeUnifiedHostToolInner(
       return { ok: true, text: JSON.stringify({ count: items.length, items }, null, 2), details: { count: items.length } };
     }
 
-    if (toolName === "pressmake_library_use" || toolName === "pressmake_library_import") {
+    if (canonicalOperationId === "asset.library_use" || canonicalOperationId === "asset.library_import") {
       const assetId = String(rawArgs.assetId ?? "").trim();
       const targetPath = String(rawArgs.targetPath ?? "").trim();
       if (!assetId || !targetPath) throw new Error("assetId and targetPath are required");
@@ -2178,7 +2127,7 @@ async function executeUnifiedHostToolInner(
       return { ok: true, text: JSON.stringify(res, null, 2), details: res };
     }
 
-    if (toolName === "pressmake_generate_audio") {
+    if (canonicalOperationId === "audio.procedural") {
       const preset = String(rawArgs.preset ?? "") as AudioPresetId;
       const outputPath = String(rawArgs.outputPath ?? "").trim();
       if (!preset || !outputPath) throw new Error("preset and outputPath are required");
@@ -2193,7 +2142,7 @@ async function executeUnifiedHostToolInner(
       return { ok: true, text: JSON.stringify(res, null, 2), details: res };
     }
 
-    if (toolName === "pressmake_generate_image") {
+    if (canonicalOperationId === "asset.generate_image") {
       if (!ctx.callbacks?.generateImage) {
         throw new Error("Image generation is not configured for this session");
       }
@@ -2322,7 +2271,7 @@ async function executeUnifiedHostToolInner(
       );
     }
 
-    if (toolName === "pressmake_generate_tts") {
+    if (canonicalOperationId === "audio.tts") {
       if (!ctx.callbacks?.generateTts) {
         throw new Error("TTS generation is not configured for this session");
       }
@@ -2385,7 +2334,7 @@ async function executeUnifiedHostToolInner(
       });
     }
 
-    if (toolName === "pressmake_resume_media_operation") {
+    if (canonicalOperationId === "asset.resume_media") {
       const resume = ctx.callbacks?.resumeMediaOperation;
       if (!resume) throw new Error("Media operation recovery is not available for this session");
       const kind = MediaOperationKindSchema.parse(rawArgs.kind);
@@ -2415,8 +2364,8 @@ async function executeUnifiedHostToolInner(
       });
     }
 
-    if (toolName === "pressmake_generate_sfx" || toolName === "pressmake_generate_music") {
-      const kind = toolName === "pressmake_generate_sfx" ? "sfx" : "music";
+    if (canonicalOperationId === "audio.sfx" || canonicalOperationId === "audio.music") {
+      const kind = canonicalOperationId === "audio.sfx" ? "sfx" : "music";
       const generate = kind === "sfx" ? ctx.callbacks?.generateSfx : ctx.callbacks?.generateMusic;
       if (!generate) throw new Error(`AI ${kind} generation is not configured for this session`);
       const prompt = String(rawArgs.prompt ?? "").trim();
@@ -2456,7 +2405,7 @@ async function executeUnifiedHostToolInner(
       }));
     }
 
-    if (toolName === "pressmake_generate_3d_model") {
+    if (canonicalOperationId === "asset.generate_3d_model") {
       const generate = ctx.callbacks?.generateModel3d;
       if (!generate) throw new Error("3D AI model generation is not configured for this session");
       const prompt = String(rawArgs.prompt ?? "").trim();
@@ -2525,7 +2474,7 @@ async function executeUnifiedHostToolInner(
       );
     }
 
-    if (toolName === "pressmake_generate_3d_prop") {
+    if (canonicalOperationId === "asset.generate_3d_prop") {
       const preset = String(rawArgs.preset ?? "").trim() as Prop3DPresetId;
       const rawOutputPath = String(rawArgs.outputPath ?? "").trim();
       if (!preset || !PROP_3D_PRESETS.includes(preset)) {
@@ -2610,7 +2559,7 @@ async function executeUnifiedHostToolInner(
       return { ok: true, text: JSON.stringify(summary, null, 2), details: summary };
     }
 
-    if (toolName === "pressmake_inspect_glb") {
+    if (canonicalOperationId === "asset.inspect_glb") {
       const relPath = String(rawArgs.path ?? "").trim();
       if (!relPath) throw new Error("path is required");
       const intake = modelIntakeOptions(rawArgs, relPath);
@@ -2628,12 +2577,12 @@ async function executeUnifiedHostToolInner(
       return { ok: true, text: JSON.stringify(report, null, 2), details: report as unknown as Record<string, unknown> };
     }
 
-    if (toolName === "pressmake_blender_status") {
+    if (canonicalOperationId === "context.blender_status") {
       const st = await discoverBlenderCli(ctx.signal ? { signal: ctx.signal } : undefined);
       return { ok: true, text: JSON.stringify(st, null, 2), details: st as unknown as Record<string, unknown> };
     }
 
-    if (toolName === "pressmake_list_art_kit") {
+    if (canonicalOperationId === "context.art_kit_list") {
       const manifest = await loadOfflineArtKitManifest();
       return {
         ok: true,
@@ -2642,7 +2591,7 @@ async function executeUnifiedHostToolInner(
       };
     }
 
-    if (toolName === "pressmake_materialize_art_kit") {
+    if (canonicalOperationId === "asset.materialize_art_kit") {
       const rawIds = Array.isArray(rawArgs.assetIds)
         ? rawArgs.assetIds.filter((item): item is string => typeof item === "string" && item.trim().length > 0).map((s) => s.trim())
         : [];
@@ -2661,7 +2610,7 @@ async function executeUnifiedHostToolInner(
       return { ok: true, text: JSON.stringify(res, null, 2), details: res as unknown as Record<string, unknown> };
     }
 
-    if (toolName === "pressmake_generate_kitbash") {
+    if (canonicalOperationId === "asset.generate_kitbash") {
       const recipe = String(rawArgs.recipe ?? "").trim() as KitbashRecipe;
       if (!KITBASH_RECIPES.includes(recipe)) {
         throw new Error(`Unsupported kitbash recipe "${recipe}". Supported: ${KITBASH_RECIPES.join(", ")}`);
@@ -2691,7 +2640,7 @@ async function executeUnifiedHostToolInner(
       return { ok: true, text: JSON.stringify(res, null, 2), details: res as unknown as Record<string, unknown> };
     }
 
-    if (toolName === "pressmake_blend_to_glb") {
+    if (canonicalOperationId === "asset.blend_to_glb") {
       const inputPath = String(rawArgs.inputPath ?? "").trim();
       const outputPath = String(rawArgs.outputPath ?? "").trim();
       if (!inputPath || !outputPath) throw new Error("inputPath and outputPath are required");
@@ -2709,7 +2658,7 @@ async function executeUnifiedHostToolInner(
       return { ok: true, text: JSON.stringify(res, null, 2), details: res as unknown as Record<string, unknown> };
     }
 
-    if (toolName === "pressmake_process_3d_actor") {
+    if (canonicalOperationId === "asset.process_3d_actor") {
       const inputPath = String(rawArgs.inputPath ?? "").trim();
       if (!inputPath) throw new Error("inputPath is required");
       const outputPath = typeof rawArgs.outputPath === "string" && rawArgs.outputPath.trim() ? rawArgs.outputPath.trim() : undefined;
@@ -2762,13 +2711,13 @@ async function executeUnifiedHostToolInner(
       return { ok: true, text: JSON.stringify(res, null, 2), details: res as unknown as Record<string, unknown> };
     }
 
-    if (toolName === "godot_status") {
+    if (canonicalOperationId === "godot.status") {
       if (!ctx.callbacks?.godot) throw new Error("godot_status is only available on godot-4 projects");
       const status = await ctx.callbacks.godot.probeStatus();
       return { ok: true, text: JSON.stringify(status, null, 2) };
     }
 
-    if (toolName === "godot_run_headless") {
+    if (canonicalOperationId === "godot.run_headless") {
       if (!ctx.callbacks?.godot) throw new Error("godot_run_headless is only available on godot-4 projects");
       const quitAfterFrames =
         typeof rawArgs.quitAfterFrames === "number" && Number.isFinite(rawArgs.quitAfterFrames)
@@ -2782,7 +2731,7 @@ async function executeUnifiedHostToolInner(
       return { ok: true, text: JSON.stringify(res, null, 2) };
     }
 
-    if (toolName === "godot_export_web") {
+    if (canonicalOperationId === "godot.export_web") {
       if (!ctx.callbacks?.godot?.exportWeb) throw new Error("godot_export_web is not available");
       const timeoutMs =
         typeof rawArgs.timeoutMs === "number" && Number.isFinite(rawArgs.timeoutMs)
@@ -2792,7 +2741,7 @@ async function executeUnifiedHostToolInner(
       return { ok: true, text: JSON.stringify(res, null, 2) };
     }
 
-    if (toolName === "pressmake_ask_questionnaire") {
+    if (canonicalOperationId === "plan.ask_questionnaire") {
       if (ctx.mode !== "plan") {
         throw new Error("pressmake_ask_questionnaire is only available in Plan Mode");
       }
@@ -2811,7 +2760,7 @@ async function executeUnifiedHostToolInner(
       };
     }
 
-    if (toolName === "pressmake_submit_plan") {
+    if (canonicalOperationId === "plan.submit_plan") {
       if (ctx.mode !== "plan") {
         throw new Error("pressmake_submit_plan is only available in Plan Mode");
       }
@@ -2838,7 +2787,7 @@ async function executeUnifiedHostToolInner(
       };
     }
 
-    return { ok: false, text: `Error: Unsupported dynamic tool: ${toolName}` };
+    return { ok: false, text: `Error: Unsupported operation: ${canonicalOperationId}` };
   } catch (err) {
     return { ok: false, text: `Error: ${err instanceof Error ? err.message : String(err)}` };
   }

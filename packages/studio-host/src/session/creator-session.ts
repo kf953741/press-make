@@ -600,6 +600,12 @@ export class CreatorSession {
     return { ...this.baseConfig.values };
   }
 
+  async getCheckpointRecord(checkpointId: string): Promise<CreatorCheckpointRecord | null> {
+    await this.drain();
+    const records = (await tryReadJson<CreatorCheckpointRecord[]>(path.join(this.sessionDir, CHECKPOINTS_FILE))) ?? [];
+    return records.find((record) => record.checkpointId === checkpointId && record.projectId === this.projectId) ?? null;
+  }
+
   /** Capture after earlier edits persist; start the host write before releasing the queue.
    * Return the turn promise inside an object so promotion never waits on its own drain. */
   captureForPromotion<T>(start: (draft: {
@@ -738,7 +744,21 @@ export class CreatorSession {
     return this.serialize(() => this.dispatchEditCommandLocked(rawCmd));
   }
 
-  private async dispatchEditCommandLocked(rawCmd: EditCommandInput): Promise<DispatchEditCommandResponse> {
+  dispatchEditCommandsAtomically(commands: readonly EditCommandInput[]): Promise<void> {
+    return this.serialize(async () => {
+      for (const command of commands) {
+        const expectedNext = this.documentRevision + 1;
+        const { result } = await this.dispatchEditCommandLocked(command, true);
+        if (result.status !== "accepted" || this.documentRevision !== expectedNext) {
+          throw new Error(`Edit "${command.operationId}" rejected: ${result.reason ?? "command was already applied"}`);
+        }
+      }
+      await this.persistAtomic();
+      this.emitSnapshot();
+    });
+  }
+
+  private async dispatchEditCommandLocked(rawCmd: EditCommandInput, deferPersistence = false): Promise<DispatchEditCommandResponse> {
     const startMs = performance.now();
     const parsed = EditCommandSchema.safeParse(rawCmd);
     if (!parsed.success) {
@@ -788,7 +808,7 @@ export class CreatorSession {
       );
     }
 
-    return this.applyValidatedCommand(cmd, { recordHistory: true, startMs });
+    return this.applyValidatedCommand(cmd, { recordHistory: true, startMs, deferPersistence });
   }
 
   private commandFingerprint(cmd: EditCommand): string {
@@ -800,6 +820,7 @@ export class CreatorSession {
     opts: {
       recordHistory: boolean;
       startMs: number;
+      deferPersistence?: boolean;
     },
   ): Promise<DispatchEditCommandResponse> {
     const scope = impactScopeForTarget(cmd.target);
@@ -1066,7 +1087,7 @@ export class CreatorSession {
     });
     this.processedOpFingerprints.set(cmd.operationId, this.commandFingerprint(cmd));
     this.processedOpResults.set(cmd.operationId, result);
-    if (opts.recordHistory) {
+    if (opts.recordHistory && !opts.deferPersistence) {
       await this.persistAtomic();
       result.persistedMs = Math.round((performance.now() - opts.startMs) * 100) / 100;
       this.emitSnapshot();

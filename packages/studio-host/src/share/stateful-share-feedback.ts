@@ -1,11 +1,13 @@
 import { randomUUID } from "node:crypto";
-import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { renderSVG } from "uqr";
+import { assertNoSymlinkPath, renameWithWindowsRetry } from "@pressmake/core";
 import {
   EditCommandSchema,
   FixedVersionSharePayloadSchema,
   PlaytestShareFeedbackSchema,
+  ReplayBookmarkSchema,
   canonicalJson,
   evaluateDevicePerformanceBudget,
   type DevicePerformanceBudgetEvaluation,
@@ -183,16 +185,18 @@ export function createFixedVersionSharePayload(
  */
 export function toQualificationDeviceBudgetEvidence(
   report: DevicePerformanceTelemetryReport,
+  contentIdentity?: VerificationContentIdentity,
 ): DeviceBudgetEvidenceInput {
   const evaluated = evaluateDevicePerformanceBudget(report);
   return {
     profileId: report.profileId,
     captureEnvironment: report.captureEnvironment.kind,
-    isRealTargetDevice: report.captureEnvironment.kind === "real_target_device",
+    isRealTargetDevice: evaluated.isRealTargetDevice,
+    ...(contentIdentity ? { contentIdentity: structuredClone(contentIdentity) } : {}),
     targetHz: 60,
     rafCadence: {
       p95Ms: report.rafCadence.p95Ms,
-      frameOver50msRatio: report.rafCadence.frameOver50msRatio,
+      frameOver50msRatio: report.rafCadence.over50msCount / report.rafCadence.intervals,
       intervals: report.rafCadence.intervals,
     },
     ...(report.gpuFps
@@ -213,8 +217,13 @@ export function toQualificationDeviceBudgetEvidence(
           },
         }
       : {}),
-    sustainedPlaytestMinutes: report.sustainedMemory.durationMinutes,
+    sustainedPlaytestMinutes: report.sustainedMemory.heapSnapshotsMb.at(-1)!.minute - report.sustainedMemory.heapSnapshotsMb[0]!.minute,
     memoryMonotonicLeakDetected: evaluated.monotonicHeapLeakDetected,
+    memoryBudgetExceeded: evaluated.memoryBudgetExceeded,
+    audioUnlockSucceeded: report.lifecycle.audioUnlockSucceeded,
+    ...(report.lifecycle.initialLoadSucceeded !== undefined ? { initialLoadSucceeded: report.lifecycle.initialLoadSucceeded } : {}),
+    ...(report.lifecycle.inputActionsTested !== undefined ? { inputActionsTested: report.lifecycle.inputActionsTested } : {}),
+    pauseResumeCyclesTested: report.lifecycle.pauseResumeCyclesTested,
     inputBlockedCount: report.lifecycle.inputBlockedCount,
     audioBlockedCount: report.lifecycle.audioBlockedCount,
     pauseResumeBlockedCount: report.lifecycle.pauseResumeBlockedCount,
@@ -267,6 +276,7 @@ export interface ImportedFeedbackContext {
 
 export interface ApplyFeedbackEditRoundOptions {
   readonly feedbackId: string;
+  readonly expectedShareCheckpointId: string;
   readonly session: RuntimeSession;
   readonly creatorSession?: CreatorSession;
   readonly projectSessionEpoch?: number;
@@ -297,7 +307,14 @@ interface PersistedShareFeedbackStore {
   readonly schemaVersion: 1;
   readonly shares: FixedVersionSharePayload[];
   readonly feedbacks: StoredPlaytestShareFeedback[];
+  readonly bookmarks?: TrustedShareBookmark[];
   readonly updatedAt: string;
+}
+
+interface TrustedShareBookmark {
+  readonly shareId: string;
+  readonly sceneId: string;
+  readonly bookmark: PlaytestShareFeedback["replayBookmark"];
 }
 
 const SHARE_FEEDBACK_SUBDIR = path.join(".pressmake", "share-feedback");
@@ -308,8 +325,8 @@ async function atomicWriteJson(filePath: string, data: unknown): Promise<void> {
   const tmpPath = `${filePath}.tmp-${process.pid}-${randomUUID()}`;
   const content = `${JSON.stringify(data, null, 2)}\n`;
   try {
-    await writeFile(tmpPath, content, "utf8");
-    await rename(tmpPath, filePath);
+    await writeFile(tmpPath, content, { encoding: "utf8", flag: "wx", mode: 0o600, flush: true });
+    await renameWithWindowsRetry(tmpPath, filePath);
   } catch (err) {
     await rm(tmpPath, { force: true }).catch(() => {});
     throw err;
@@ -372,34 +389,22 @@ function deriveEditableTargetHints(
   return hints;
 }
 
-function buildRestorableSnapshotFromBookmark(
-  session: RuntimeSession,
-  bookmark: PlaytestShareFeedback["replayBookmark"],
-): RuntimeSessionSnapshot {
-  if (bookmark.sessionSnapshot) {
-    return structuredClone(bookmark.sessionSnapshot) as unknown as RuntimeSessionSnapshot;
-  }
-  const current = session.snapshot();
-  const mergedEntityProps: Record<string, Record<string, any>> = structuredClone(current.entityProps);
-  for (const [entId, props] of Object.entries(bookmark.entityProps)) {
-    mergedEntityProps[entId] = { ...(mergedEntityProps[entId] ?? {}), ...props };
-  }
-  const mergedModules =
-    Object.keys(bookmark.moduleSnapshots).length > 0
-      ? structuredClone(bookmark.moduleSnapshots)
-      : structuredClone(current.moduleSnapshots);
-
+function documentState(snapshot: RuntimeSessionSnapshot | NonNullable<PlaytestShareFeedback["replayBookmark"]["sessionSnapshot"]>): unknown {
   return {
-    ...current,
-    tick: bookmark.tick,
-    elapsedSec: bookmark.elapsedSec,
-    seed: bookmark.seed,
-    rngState: bookmark.rngState,
-    documentRevision: bookmark.documentRevision,
-    ...(bookmark.artRecipeId ? { artRecipeId: bookmark.artRecipeId } : {}),
-    paramValues: { ...current.paramValues, ...bookmark.paramValues },
-    entityProps: mergedEntityProps,
-    moduleSnapshots: mergedModules as RuntimeSessionSnapshot["moduleSnapshots"],
+    projectId: snapshot.projectId,
+    documentRevision: snapshot.documentRevision,
+    activeRuntimeRevision: snapshot.activeRuntimeRevision,
+    artRecipeId: snapshot.artRecipeId ?? null,
+    paramValues: snapshot.paramValues,
+    entityProps: snapshot.entityProps,
+    documentParams: snapshot.documentParams ?? snapshot.paramValues,
+    documentEntityProps: snapshot.documentEntityProps ?? snapshot.entityProps,
+    pendingRestartParams: snapshot.pendingRestartParams,
+    pendingRestartEntities: snapshot.pendingRestartEntities,
+    assetSlots: snapshot.assetSlots ?? [],
+    pendingRestartAssetSlots: snapshot.pendingRestartAssetSlots ?? [],
+    moduleContracts: snapshot.moduleContracts ?? [],
+    pendingModuleContracts: snapshot.pendingModuleContracts ?? [],
   };
 }
 
@@ -410,14 +415,7 @@ function computeIdentityFromSession(
 ): VerificationContentIdentity {
   const snap = session.snapshot();
   return {
-    documentHash: sha256Hex(
-      canonicalJson({
-        documentRevision: snap.documentRevision,
-        artRecipeId: snap.artRecipeId ?? null,
-        paramValues: snap.paramValues,
-        entityProps: snap.entityProps,
-      }),
-    ),
+    documentHash: sha256Hex(canonicalJson(documentState(snap))),
     codeHash,
     runtimePackVersion,
     assetSetHash: sha256Hex(canonicalJson(snap.assetSlots ?? [])),
@@ -433,24 +431,48 @@ export class StatefulShareFeedbackService {
   private readonly storePath: string | null;
   private readonly shares = new Map<string, FixedVersionSharePayload>();
   private readonly feedbacks = new Map<string, StoredPlaytestShareFeedback>();
+  private readonly bookmarks = new Map<string, TrustedShareBookmark>();
+  private writeQueue: Promise<unknown> = Promise.resolve();
 
-  constructor(options?: { readonly workspaceDir?: string }) {
-    this.storePath = options?.workspaceDir
-      ? path.join(options.workspaceDir, SHARE_FEEDBACK_SUBDIR, STORE_FILENAME)
+  constructor(options?: { readonly workspaceDir?: string; readonly storeDir?: string; readonly projectId?: string }) {
+    this.projectId = options?.projectId ?? null;
+    const storeDir = options?.storeDir ?? (options?.workspaceDir ? path.join(options.workspaceDir, SHARE_FEEDBACK_SUBDIR) : undefined);
+    this.storePath = storeDir
+      ? path.join(storeDir, STORE_FILENAME)
       : null;
   }
 
+  private readonly projectId: string | null;
+
   async loadFromDisk(): Promise<void> {
+    return this.serialize(() => this.readStore());
+  }
+
+  private serialize<T>(action: () => Promise<T>): Promise<T> {
+    const run = this.writeQueue.then(action);
+    this.writeQueue = run.catch(() => {});
+    return run;
+  }
+
+  private async readStore(): Promise<void> {
     if (!this.storePath) return;
     try {
+      await assertNoSymlinkPath(this.storePath, { leaf: "file", allowMissing: true });
       const raw = await readFile(this.storePath, "utf8");
       const parsed = JSON.parse(raw) as PersistedShareFeedbackStore;
       if (parsed?.schemaVersion !== 1) return;
       this.shares.clear();
       this.feedbacks.clear();
+      this.bookmarks.clear();
       for (const s of parsed.shares ?? []) {
         const validShare = FixedVersionSharePayloadSchema.safeParse(s);
-        if (validShare.success) this.shares.set(validShare.data.shareId, validShare.data);
+        if (validShare.success && (!this.projectId || validShare.data.projectId === this.projectId)) this.shares.set(validShare.data.shareId, validShare.data);
+      }
+      for (const entry of parsed.bookmarks ?? []) {
+        const bookmark = ReplayBookmarkSchema.safeParse(entry.bookmark);
+        if (bookmark.success && this.shares.has(entry.shareId) && typeof entry.sceneId === "string") {
+          this.bookmarks.set(this.bookmarkKey(entry.shareId, bookmark.data.bookmarkId), { ...entry, bookmark: bookmark.data });
+        }
       }
       for (const fb of parsed.feedbacks ?? []) {
         const validFb = PlaytestShareFeedbackSchema.safeParse(fb.feedback);
@@ -469,10 +491,12 @@ export class StatefulShareFeedbackService {
 
   private async persistIfConfigured(): Promise<void> {
     if (!this.storePath) return;
+    await assertNoSymlinkPath(this.storePath, { leaf: "file", allowMissing: true });
     const payload: PersistedShareFeedbackStore = {
       schemaVersion: 1,
       shares: [...this.shares.values()],
       feedbacks: [...this.feedbacks.values()],
+      bookmarks: [...this.bookmarks.values()],
       updatedAt: new Date().toISOString(),
     };
     await atomicWriteJson(this.storePath, payload);
@@ -480,9 +504,44 @@ export class StatefulShareFeedbackService {
 
   async registerSharePayload(payload: FixedVersionSharePayload): Promise<FixedVersionSharePayload> {
     const parsed = FixedVersionSharePayloadSchema.parse(payload);
-    this.shares.set(parsed.shareId, structuredClone(parsed));
-    await this.persistIfConfigured();
-    return structuredClone(parsed);
+    if (this.projectId && parsed.projectId !== this.projectId) throw new Error("Share payload belongs to a different project");
+    return this.serialize(async () => {
+      await this.insertImmutable(this.shares, parsed.shareId, parsed);
+      return structuredClone(parsed);
+    });
+  }
+
+  private async insertImmutable<T>(records: Map<string, T>, id: string, value: T): Promise<void> {
+    const existing = records.get(id);
+    if (existing) {
+      if (canonicalJson(existing) !== canonicalJson(value)) throw new Error(`Conflicting immutable record "${id}"`);
+      return;
+    }
+    records.set(id, value);
+    try {
+      await this.persistIfConfigured();
+    } catch (error) {
+      records.delete(id);
+      throw error;
+    }
+  }
+
+  private bookmarkKey(shareId: string, bookmarkId: string): string {
+    return JSON.stringify([shareId, bookmarkId]);
+  }
+
+  /** Capture on the trusted fixed-version runtime, before accepting a player reference to this state. */
+  async registerShareBookmark(shareId: string, sceneId: string, bookmarkId: string, session: RuntimeSession): Promise<void> {
+    const bookmark = ReplayBookmarkSchema.parse(session.getBookmark(bookmarkId));
+    await this.serialize(async () => {
+      const share = this.shares.get(shareId);
+      if (!share || bookmark.sessionSnapshot?.projectId !== share.projectId ||
+          bookmark.documentRevision !== share.documentRevision || bookmark.sessionSnapshot.activeRuntimeRevision !== share.documentRevision ||
+          !session.hasScene(sceneId)) {
+        throw new Error("Trusted bookmark must belong to the fixed share project, scene and revision");
+      }
+      await this.insertImmutable(this.bookmarks, this.bookmarkKey(shareId, bookmarkId), { shareId, sceneId, bookmark });
+    });
   }
 
   getSharePayload(shareId: string): FixedVersionSharePayload | null {
@@ -496,6 +555,10 @@ export class StatefulShareFeedbackService {
 
   async submitFeedback(rawFeedback: PlaytestShareFeedbackInput): Promise<StoredPlaytestShareFeedback> {
     const parsed = PlaytestShareFeedbackSchema.parse(rawFeedback);
+    return this.serialize(() => this.submitParsedFeedback(parsed));
+  }
+
+  private validateFeedback(parsed: PlaytestShareFeedback): { share: FixedVersionSharePayload; trusted: TrustedShareBookmark } {
     const share = this.shares.get(parsed.shareId);
     if (!share) {
       throw new Error(`Unknown shareId "${parsed.shareId}"; register fixed-version share payload first.`);
@@ -510,6 +573,26 @@ export class StatefulShareFeedbackService {
         `Feedback artifactDigest "${parsed.artifactDigest}" does not match registered share artifactDigest "${share.artifactDigest}".`,
       );
     }
+    if (share.expiresAt && Date.parse(share.expiresAt) <= Date.now()) throw new Error("Share checkpoint link has expired");
+    const trusted = this.bookmarks.get(this.bookmarkKey(share.shareId, parsed.replayBookmark.bookmarkId));
+    if (!trusted || trusted.sceneId !== parsed.sceneId ||
+        canonicalJson(trusted.bookmark) !== canonicalJson(parsed.replayBookmark) ||
+        trusted.bookmark.sessionSnapshot?.projectId !== share.projectId || trusted.bookmark.documentRevision !== share.documentRevision) {
+      throw new Error("Feedback bookmark and scene do not match the trusted fixed-share capture");
+    }
+    if (parsed.entityId && !Object.hasOwn(trusted.bookmark.entityProps, parsed.entityId)) {
+      throw new Error("Feedback entity is not declared in the shared checkpoint");
+    }
+    return { share, trusted };
+  }
+
+  private async submitParsedFeedback(parsed: PlaytestShareFeedback): Promise<StoredPlaytestShareFeedback> {
+    const { share } = this.validateFeedback(parsed);
+    const existing = this.feedbacks.get(parsed.feedbackId);
+    if (existing) {
+      if (canonicalJson(existing.feedback) !== canonicalJson(parsed)) throw new Error(`Conflicting feedback ID "${parsed.feedbackId}"`);
+      return structuredClone(existing);
+    }
 
     const telemetryEvaluation = parsed.telemetrySample
       ? evaluateDevicePerformanceBudget(parsed.telemetrySample)
@@ -521,8 +604,7 @@ export class StatefulShareFeedbackService {
       status: "open",
       ...(telemetryEvaluation ? { telemetryEvaluation } : {}),
     };
-    this.feedbacks.set(parsed.feedbackId, structuredClone(record));
-    await this.persistIfConfigured();
+    await this.insertImmutable(this.feedbacks, parsed.feedbackId, record);
     return structuredClone(record);
   }
 
@@ -549,37 +631,55 @@ export class StatefulShareFeedbackService {
   }
 
   /**
-   * Imports a player's stateful playtest feedback directly into the creator's RuntimeSession,
-   * restoring the exact replayBookmark state and focusing the reported sceneId/entityId context.
+   * Restore the fixed-share state in an isolated preview and return its edit context.
    */
   async importFeedbackToSession(
     feedbackId: string,
     session: RuntimeSession,
+    expectedShareCheckpointId: string,
   ): Promise<ImportedFeedbackContext> {
+    return this.serialize(async () => {
+      const { context } = this.prepareFeedback(feedbackId, session, expectedShareCheckpointId);
+      const record = this.feedbacks.get(feedbackId)!;
+      if (record.status === "open") await this.updateFeedback(feedbackId, { ...record, status: "imported" });
+      return context;
+    });
+  }
+
+  private async updateFeedback(feedbackId: string, updated: StoredPlaytestShareFeedback): Promise<void> {
+    const previous = this.feedbacks.get(feedbackId)!;
+    this.feedbacks.set(feedbackId, structuredClone(updated));
+    try {
+      await this.persistIfConfigured();
+    } catch (error) {
+      this.feedbacks.set(feedbackId, previous);
+      throw error;
+    }
+  }
+
+  private prepareFeedback(feedbackId: string, session: RuntimeSession, expectedShareCheckpointId: string): {
+    context: ImportedFeedbackContext;
+    preview: RuntimeSession;
+  } {
     const record = this.feedbacks.get(feedbackId);
     if (!record) {
       throw new Error(`Feedback "${feedbackId}" not found.`);
     }
-    const sharePayload = this.shares.get(record.feedback.shareId);
-    if (!sharePayload) {
-      throw new Error(`Share payload "${record.feedback.shareId}" missing for feedback "${feedbackId}".`);
+    const { share: sharePayload, trusted } = this.validateFeedback(record.feedback);
+    const currentSnapshot = session.snapshot();
+    const checkpoint = trusted.bookmark.sessionSnapshot;
+    if (sharePayload.shareCheckpointId !== expectedShareCheckpointId || !checkpoint ||
+        canonicalJson(documentState(currentSnapshot)) !== canonicalJson(documentState(checkpoint))) {
+      throw new Error("Feedback does not match the active project and fixed share checkpoint revision");
     }
-
-    const restorableSnap = buildRestorableSnapshotFromBookmark(session, record.feedback.replayBookmark);
-    session.restore(restorableSnap);
-
-    const restoredSnap = session.snapshot();
-    const candidateEditableTargets = deriveEditableTargetHints(session, record.feedback);
-
-    if (record.status === "open") {
-      this.feedbacks.set(feedbackId, {
-        ...record,
-        status: "imported",
-      });
-      await this.persistIfConfigured();
+    if (!session.hasScene(record.feedback.sceneId, record.feedback.entityId)) {
+      throw new Error("Feedback scene or entity is not declared in the active checkpoint");
     }
+    const preview = session.forkFromBookmark(trusted.bookmark as RuntimeReplayBookmark);
+    const restoredSnap = preview.snapshot();
+    const candidateEditableTargets = deriveEditableTargetHints(preview, record.feedback);
 
-    return {
+    return { preview, context: {
       feedback: structuredClone(record.feedback),
       sharePayload: structuredClone(sharePayload),
       restoredTick: restoredSnap.tick,
@@ -589,7 +689,7 @@ export class StatefulShareFeedbackService {
       restoredBookmarkId: record.feedback.replayBookmark.bookmarkId,
       candidateEditableTargets,
       ...(record.telemetryEvaluation ? { telemetryEvaluation: structuredClone(record.telemetryEvaluation) } : {}),
-    };
+    } };
   }
 
   /**
@@ -598,24 +698,48 @@ export class StatefulShareFeedbackService {
   async applyFeedbackEditRound(
     options: ApplyFeedbackEditRoundOptions,
   ): Promise<FeedbackEditRoundResult> {
+    return this.serialize(() => this.applyFeedbackEditRoundLocked(options));
+  }
+
+  private async applyFeedbackEditRoundLocked(options: ApplyFeedbackEditRoundOptions): Promise<FeedbackEditRoundResult> {
     if (options.editCommands.length === 0) {
       throw new Error("applyFeedbackEditRound requires at least one targeted EditCommand.");
     }
-    const importedContext = await this.importFeedbackToSession(options.feedbackId, options.session);
-    const beforeDocumentRevision = options.session.getDocumentRevision();
-    const epoch = options.projectSessionEpoch ?? 1;
+    const { context: importedContext, preview } = this.prepareFeedback(options.feedbackId, options.session, options.expectedShareCheckpointId);
+    const projectId = importedContext.sharePayload.projectId;
+    const beforeDocumentRevision = preview.getDocumentRevision();
+    const epoch = options.session.getProjectSessionEpoch();
+    const creator = options.creatorSession;
+    const creatorEpoch = creator?.getEpoch();
+    if (options.verificationSuite.projectId !== projectId ||
+        (options.projectSessionEpoch !== undefined && options.projectSessionEpoch !== epoch) ||
+        (creator && (creator.getProjectId() !== projectId || creator.getDocumentRevision() !== beforeDocumentRevision || creator.getSnapshot().lastCheckpointId !== options.expectedShareCheckpointId))) {
+      throw new Error("Feedback edit session or verification suite does not match the fixed share project and revision");
+    }
 
     const dispatchedOutcomes: RuntimeEditDispatchOutcome[] = [];
     const impactScopes = new Set<EditImpactScope>();
     const appliedOperationIds: string[] = [];
+    const runtimeCommands: RuntimeEditCommand[] = [];
+    const creatorCommands: EditCommandInput[] = [];
 
     for (const rawCmd of options.editCommands) {
-      const currentRev = options.session.getDocumentRevision();
+      const currentRev = preview.getDocumentRevision();
       const parsedCmd = EditCommandSchema.parse({
         ...rawCmd,
         projectSessionEpoch: rawCmd.projectSessionEpoch ?? epoch,
         expectedDocumentRevision: rawCmd.expectedDocumentRevision ?? currentRev,
       });
+      const target = parsedCmd.target;
+      const entityId = "entityId" in target ? target.entityId : undefined;
+      const reportedEntity = importedContext.focusedEntityId;
+      if (appliedOperationIds.includes(parsedCmd.operationId) || target.kind === "asset_slot" ||
+          ("sceneId" in target && target.sceneId !== undefined && target.sceneId !== importedContext.focusedSceneId) ||
+          (target.kind !== "param" && (!reportedEntity || (entityId ?? (target.kind === "camera" ? target.cameraId : undefined)) !== reportedEntity)) ||
+          (target.kind === "param" && Object.keys(parsedCmd.patch).some((key) =>
+            !importedContext.candidateEditableTargets.some((hint) => hint.kind === "param" && hint.key === key)))) {
+        throw new Error(`Edit "${parsedCmd.operationId}" is outside the declared feedback targets`);
+      }
 
       const runtimeTarget: RuntimeEditCommand["target"] = (() => {
         const t = parsedCmd.target;
@@ -655,7 +779,7 @@ export class StatefulShareFeedbackService {
         ...(parsedCmd.label ? { label: parsedCmd.label } : {}),
       };
 
-      const outcome = options.session.applyEditCommand(runtimeCmd);
+      const outcome = preview.applyEditCommand(runtimeCmd);
       dispatchedOutcomes.push(outcome);
       if (outcome.result.status !== "accepted" || !outcome.ack.ok) {
         throw new Error(
@@ -663,31 +787,26 @@ export class StatefulShareFeedbackService {
         );
       }
 
-      if (options.creatorSession) {
-        const creatorRev = options.creatorSession.getDocumentRevision();
-        const creatorRes = await options.creatorSession.dispatchEditCommand({
+      if (creatorEpoch !== undefined) {
+        creatorCommands.push({
           ...parsedCmd,
-          projectSessionEpoch: options.creatorSession.getEpoch(),
-          expectedDocumentRevision: creatorRev,
+          projectSessionEpoch: creatorEpoch,
+          applyPolicy: outcome.result.applyPolicy,
         });
-        if (creatorRes.result.status !== "accepted") {
-          throw new Error(
-            `CreatorSession rejected mirrored feedback edit "${parsedCmd.operationId}": ${creatorRes.result.reason ?? "rejected"}`,
-          );
-        }
       }
 
+      runtimeCommands.push(runtimeCmd);
       impactScopes.add(outcome.result.impactScope);
       appliedOperationIds.push(parsedCmd.operationId);
     }
 
-    const afterDocumentRevision = options.session.getDocumentRevision();
+    const afterDocumentRevision = preview.getDocumentRevision();
     const affectedMilestones =
       options.affectedMilestones && options.affectedMilestones.length > 0
         ? options.affectedMilestones
         : defaultMilestonesForFeedback(importedContext.feedback);
 
-    const feedbackBookmark = options.session.createBookmark(
+    const feedbackBookmark = preview.captureBookmark(
       importedContext.feedback.replayBookmark.milestone,
       `post-fix-${importedContext.feedback.feedbackId}`,
     );
@@ -697,13 +816,13 @@ export class StatefulShareFeedbackService {
     }
 
     const simDriver = createRuntimeSessionVerificationDriver({
-      session: options.session,
+      session: preview,
       bookmarksByMilestone,
       ...(options.extractMetrics ? { extractMetrics: options.extractMetrics } : {}),
     });
 
     const contentIdentity = computeIdentityFromSession(
-      options.session,
+      preview,
       options.codeHash,
       options.runtimePackVersion ?? "three-runtime@2.0.0-phase3",
     );
@@ -714,20 +833,28 @@ export class StatefulShareFeedbackService {
       seed: importedContext.feedback.replayBookmark.seed,
       planInput: {
         impactScopes: [...impactScopes],
-        moduleContracts: options.session.snapshot().moduleContracts ?? [],
+        moduleContracts: preview.snapshot().moduleContracts ?? [],
         affectedMilestones,
       },
       simulationDriver: simDriver,
+      instantChecker: () => ({ ok: true, hardDefects: [] }),
       ...(options.browserDriver ? { browserDriver: options.browserDriver } : {}),
     });
 
-    const status: FeedbackResolutionStatus = verification.passed ? "resolved" : "needs_followup";
+    if (options.session.getProjectSessionEpoch() !== epoch || options.session.getDocumentRevision() !== beforeDocumentRevision) {
+      throw new Error("Active project session changed during feedback verification");
+    }
+    if (creator) await creator.dispatchEditCommandsAtomically(creatorCommands);
+    else options.session.applyEditCommandsAtomically(runtimeCommands);
+
+    const status: FeedbackResolutionStatus = verification.passed && preview.getActiveRuntimeRevision() === afterDocumentRevision
+      ? "resolved" : "needs_followup";
     const receipt: FeedbackResolutionReceipt = {
       resolvedAt: new Date().toISOString(),
       beforeDocumentRevision,
       afterDocumentRevision,
       appliedOperationIds,
-      reverifiedMilestones: [...affectedMilestones],
+      reverifiedMilestones: [...new Set(verification.allEvidence.flatMap((e) => e.milestoneResults.filter((m) => m.applicable).map((m) => m.milestone)))],
       verificationPassed: verification.passed,
       evidenceIds: verification.allEvidence.map((e) => e.evidenceId),
     };
@@ -738,8 +865,7 @@ export class StatefulShareFeedbackService {
       status,
       resolution: receipt,
     };
-    this.feedbacks.set(options.feedbackId, structuredClone(updatedRecord));
-    await this.persistIfConfigured();
+    await this.updateFeedback(options.feedbackId, updatedRecord);
 
     return {
       feedbackId: options.feedbackId,

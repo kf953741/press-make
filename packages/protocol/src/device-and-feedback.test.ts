@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
   DevicePerformanceTelemetryReportSchema,
+  EndToEndInputLatencyMeasurementSchema,
+  GpuFpsMeasurementSchema,
   FixedVersionSharePayloadSchema,
   MINIMUM_SUPPORTED_DEVICE_PROFILES,
   PlaytestShareFeedbackSchema,
@@ -50,6 +52,8 @@ function makeRealDeviceReport(overrides?: Partial<Parameters<typeof evaluateDevi
       monotonicGrowthDetected: false,
     },
     lifecycle: {
+      inputActionsTested: 20,
+      initialLoadSucceeded: true,
       inputBlockedCount: 0,
       audioUnlockSucceeded: true,
       audioBlockedCount: 0,
@@ -241,5 +245,21 @@ describe("protocol/device-and-feedback", () => {
     });
     expect(fb.category).toBe("camera_blocked");
     expect(fb.entityId).toBe("main-camera");
+  });
+
+  it("rejects desktop-labelled-as-mobile, incomplete memory/lifecycle tests and rendering/input proxies", () => {
+    const report = makeRealDeviceReport();
+    expect(evaluateDevicePerformanceBudget({ ...report, captureEnvironment: { ...report.captureEnvironment, osName: "Windows", browserName: "Chrome" } }).verdict).toBe("unverified_on_target_device");
+    expect(evaluateDevicePerformanceBudget({ ...report, sustainedMemory: {
+      ...report.sustainedMemory, heapSnapshotsMb: [{ minute: 8, usedHeapMb: 40 }, { minute: 9, usedHeapMb: 41 }],
+    } }).sustainedMemoryPassed).toBe(false);
+    expect(evaluateDevicePerformanceBudget({ ...report, sustainedMemory: {
+      ...report.sustainedMemory, heapSnapshotsMb: [{ minute: 0, usedHeapMb: 40 }, { minute: 10, usedHeapMb: 67 }],
+    } }).memoryBudgetExceeded).toBe(true);
+    expect(evaluateDevicePerformanceBudget({ ...report, lifecycle: {
+      ...report.lifecycle, audioUnlockSucceeded: false, pauseResumeCyclesTested: 0,
+    } }).lifecycleZeroBlockingPassed).toBe(false);
+    expect(GpuFpsMeasurementSchema.safeParse({ measurementMethod: "webgl_timer_query", averageGpuFps: 60, p05GpuFps: 50, renderMode: "hardware" }).success).toBe(false);
+    expect(EndToEndInputLatencyMeasurementSchema.safeParse({ measurementMethod: "platform_event_timing", medianMs: 10, p95Ms: 20 }).success).toBe(false);
   });
 });

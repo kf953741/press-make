@@ -117,6 +117,7 @@ export interface DeviceBudgetEvidenceInput {
   readonly profileId: QualificationDeviceProfileId;
   readonly captureEnvironment: DeviceCaptureEnvironmentKind;
   readonly isRealTargetDevice: boolean;
+  readonly contentIdentity?: VerificationContentIdentity;
   readonly targetHz?: number;
   readonly rafCadence?: {
     readonly p95Ms: number;
@@ -137,6 +138,11 @@ export interface DeviceBudgetEvidenceInput {
   };
   readonly sustainedPlaytestMinutes: number;
   readonly memoryMonotonicLeakDetected: boolean;
+  readonly memoryBudgetExceeded?: boolean;
+  readonly audioUnlockSucceeded?: boolean;
+  readonly initialLoadSucceeded?: boolean;
+  readonly inputActionsTested?: number;
+  readonly pauseResumeCyclesTested?: number;
   readonly inputBlockedCount: number;
   readonly audioBlockedCount: number;
   readonly pauseResumeBlockedCount: number;
@@ -194,6 +200,8 @@ export interface HumanPreferenceEvaluationInput {
   readonly evaluationProtocolId: string;
   readonly blindProtocol: boolean;
   readonly includedFullCoreLoopPlaytest: boolean;
+  readonly contentIdentity?: VerificationContentIdentity;
+  readonly pairedSamePlayState?: boolean;
   readonly participantCount: number;
   readonly comprehensionPassRate: number;
   readonly visualPreferenceRate: number;
@@ -283,6 +291,7 @@ export interface BuildFourLayerQualificationInput {
 function validateBoundEvidenceRecords(
   records: readonly VerificationEvidenceRecord[],
   expectedContent: VerificationContentIdentity,
+  projectId: string,
 ): { readonly valid: readonly VerificationEvidenceRecord[]; readonly rejectedReasons: readonly string[] } {
   const valid: VerificationEvidenceRecord[] = [];
   const rejectedReasons: string[] = [];
@@ -295,7 +304,7 @@ function validateBoundEvidenceRecords(
     }
     const id = record.keyInput;
     if (
-      id.documentHash !== expectedContent.documentHash ||
+      id.projectId !== projectId || id.documentHash !== expectedContent.documentHash ||
       id.codeHash !== expectedContent.codeHash ||
       id.assetSetHash !== expectedContent.assetSetHash ||
       id.runtimePackVersion !== expectedContent.runtimePackVersion
@@ -313,8 +322,9 @@ function validateBoundEvidenceRecords(
 function evaluateEngineeringLayer(
   input: EngineeringRunnableInput,
   expectedContent: VerificationContentIdentity,
+  projectId: string,
 ): { readonly report: EngineeringRunnableLayerReport; readonly validEvidence: readonly VerificationEvidenceRecord[] } {
-  const { valid, rejectedReasons } = validateBoundEvidenceRecords(input.evidenceRecords, expectedContent);
+  const { valid, rejectedReasons } = validateBoundEvidenceRecords(input.evidenceRecords, expectedContent, projectId);
   const hardDefects: string[] = [...(input.hardDefects ?? [])];
   if (!input.buildSucceeded) hardDefects.push("build_failed");
   if (!input.assetIntegrityOk) hardDefects.push("asset_integrity_failed");
@@ -338,7 +348,7 @@ function evaluateEngineeringLayer(
   else if (hasSimulation) coverageScope = "simulation_only";
   else if (hasBootSmoke) coverageScope = "boot_smoke_only";
 
-  const anyEvidenceFailed = valid.some((ev) => !ev.passed);
+  const anyEvidenceFailed = valid.some((ev) => ev.assertionResults.some((assertion) => assertion.severity === "hard_defect" && !assertion.passed));
 
   let status: "passed" | "failed" | "unverified";
   if (hardDefects.length > 0 || anyEvidenceFailed) {
@@ -349,7 +359,12 @@ function evaluateEngineeringLayer(
     status = "passed";
   }
 
-  const fullBrowserIntegrationVerified = status === "passed" && hasBrowser;
+  const fullBrowserIntegrationVerified = status === "passed" && valid.some((ev) =>
+    ev.taskScope === "full_integration" && ev.driverKind !== "simulation" &&
+    ev.passed && !ev.missingCoverage.includes("instant_schema_check_not_executed") &&
+    ev.keyInput.environmentProfile.viewport === "desktop_and_mobile" &&
+    VERIFICATION_MILESTONE_KINDS.every((m) => ev.keyInput.milestones.includes(m)),
+  );
   const summary =
     status === "failed"
       ? `Engineering verification failed (${hardDefects.length} hard defect(s)).`
@@ -380,9 +395,10 @@ function evaluateEngineeringLayer(
 function evaluateExplicitRequirementsLayer(
   input: ExplicitRequirementsInput,
   expectedContent: VerificationContentIdentity,
+  projectId: string,
   fallbackValidEvidence: readonly VerificationEvidenceRecord[],
 ): ExplicitRequirementsLayerReport {
-  const ownValidated = validateBoundEvidenceRecords(input.evidenceRecords, expectedContent).valid;
+  const ownValidated = validateBoundEvidenceRecords(input.evidenceRecords, expectedContent, projectId).valid;
   const byId = new Map<string, VerificationEvidenceRecord>();
   for (const ev of fallbackValidEvidence) byId.set(ev.evidenceId, ev);
   for (const ev of ownValidated) byId.set(ev.evidenceId, ev);
@@ -414,14 +430,13 @@ function evaluateExplicitRequirementsLayer(
     }
     if (runs.some((r) => r.status === "failed")) {
       milestonesFailed.push(m);
-    } else if (runs.some((r) => r.status === "passed" || r.status === "not_applicable")) {
+    } else if (runs.some((r) => r.status === "passed" && r.assertionResults.some((a) => a.severity !== "diagnostic"))) {
       milestonesCovered.push(m);
     } else {
       milestonesMissing.push(m);
     }
   }
 
-  const allAssertions = validEvidence.flatMap((ev) => ev.assertionResults);
   const rejectedSelfReportClaims: string[] = [];
 
   const requirementItems: ExplicitRequirementEvidenceItem[] = input.requirements
@@ -457,8 +472,10 @@ function evaluateExplicitRequirementsLayer(
       continue;
     }
 
-    const linkedAssertions = allAssertions.filter((a) => a.requirementId === req.requirementId);
-    const linkedMilestoneRuns = validEvidence
+    const requirementEvidence = req.verifiedByEvidenceId ? validEvidence.filter((ev) => ev.evidenceId === req.verifiedByEvidenceId) : validEvidence;
+    const linkedAssertions = requirementEvidence.flatMap((ev) => ev.assertionResults)
+      .filter((a) => a.severity !== "diagnostic" && a.requirementId === req.requirementId);
+    const linkedMilestoneRuns = requirementEvidence
       .flatMap((ev) => ev.milestoneResults)
       .filter((mr) => mr.requirementIds.includes(req.requirementId));
 
@@ -471,8 +488,7 @@ function evaluateExplicitRequirementsLayer(
       });
     } else if (
       (linkedAssertions.length > 0 && linkedAssertions.every((a) => a.passed)) ||
-      (linkedMilestoneRuns.length > 0 && linkedMilestoneRuns.every((m) => m.status === "passed")) ||
-      req.humanConfirmed === true
+      (req.source === "human_confirmation" && req.humanConfirmed === true)
     ) {
       requirements.push({
         requirementId: req.requirementId,
@@ -523,6 +539,7 @@ function evaluateExplicitRequirementsLayer(
 
 function evaluateTargetDeviceBudgetLayer(
   input: TargetDeviceBudgetInput,
+  expectedContent: VerificationContentIdentity,
 ): TargetDeviceBudgetLayerReport {
   const requiredProfiles =
     input.requiredProfiles && input.requiredProfiles.length > 0
@@ -557,7 +574,7 @@ function evaluateTargetDeviceBudgetLayer(
 
     // Prefer the latest real_target_device entry; desktop dual-viewport emulation NEVER certifies real target devices!
     const realMeasurements = candidates.filter(
-      (m) => m.isRealTargetDevice && m.captureEnvironment === "real_target_device",
+      (m) => m.isRealTargetDevice && m.captureEnvironment === "real_target_device" && contentMatches(m.contentIdentity, expectedContent),
     );
     const realMeasurement = realMeasurements.at(-1);
     if (!realMeasurement) {
@@ -574,7 +591,7 @@ function evaluateTargetDeviceBudgetLayer(
         sustainedMemoryPassed: null,
         lifecycleZeroBlockingPassed: null,
         reasons: [
-          `desktop_dual_viewport_cannot_certify_target_device: "${emulated.captureEnvironment}" on "${profileId}" cannot substitute for real target device GPU/touch/thermal/memory evidence.`,
+          `No content-bound real-device capture for "${profileId}". Capture environment: "${emulated.captureEnvironment}".`,
         ],
       });
       continue;
@@ -608,8 +625,9 @@ function evaluateTargetDeviceBudgetLayer(
     }
 
     const sustainedMemoryPassed =
+      Number.isFinite(realMeasurement.sustainedPlaytestMinutes) &&
       realMeasurement.sustainedPlaytestMinutes >= minSustainedMinutes &&
-      !realMeasurement.memoryMonotonicLeakDetected;
+      !realMeasurement.memoryMonotonicLeakDetected && realMeasurement.memoryBudgetExceeded === false;
     if (realMeasurement.sustainedPlaytestMinutes < minSustainedMinutes) {
       reasons.push(
         `Sustained playtest duration (${realMeasurement.sustainedPlaytestMinutes} min) < required ${minSustainedMinutes} min.`,
@@ -618,9 +636,14 @@ function evaluateTargetDeviceBudgetLayer(
     if (realMeasurement.memoryMonotonicLeakDetected) {
       reasons.push("Monotonic heap memory growth detected during sustained playtest.");
     }
+    if (realMeasurement.memoryBudgetExceeded !== false) reasons.push("Sustained memory budget failed or was not measured.");
 
     const lifecycleZeroBlockingPassed =
       realMeasurement.inputBlockedCount === 0 &&
+      realMeasurement.initialLoadSucceeded === true &&
+      Number.isSafeInteger(realMeasurement.inputActionsTested) && realMeasurement.inputActionsTested! > 0 &&
+      realMeasurement.audioUnlockSucceeded === true &&
+      Number.isSafeInteger(realMeasurement.pauseResumeCyclesTested) && realMeasurement.pauseResumeCyclesTested! > 0 &&
       realMeasurement.audioBlockedCount === 0 &&
       realMeasurement.pauseResumeBlockedCount === 0;
     if (!lifecycleZeroBlockingPassed) {
@@ -671,7 +694,13 @@ function evaluateTargetDeviceBudgetLayer(
   };
 }
 
+function contentMatches(identity: VerificationContentIdentity | undefined, expected: VerificationContentIdentity): boolean {
+  return identity?.documentHash === expected.documentHash && identity.codeHash === expected.codeHash &&
+    identity.assetSetHash === expected.assetSetHash && identity.runtimePackVersion === expected.runtimePackVersion;
+}
+
 function evaluateHumanPreferenceLayer(
+  expectedContent: VerificationContentIdentity,
   input?: HumanPreferenceEvaluationInput | null,
 ): HumanPreferenceLayerReport {
   if (!input) {
@@ -692,6 +721,13 @@ function evaluateHumanPreferenceLayer(
   }
 
   const reasons: string[] = [];
+  const thresholds = input.preregisteredThresholds;
+  const validProtocol = Boolean(input.evaluationProtocolId.trim()) &&
+    input.pairedSamePlayState === true && contentMatches(input.contentIdentity, expectedContent) &&
+    Number.isSafeInteger(input.participantCount) && Number.isSafeInteger(thresholds.minParticipants) && thresholds.minParticipants >= 1 &&
+    [input.comprehensionPassRate, input.visualPreferenceRate, input.replayIntentRate, thresholds.minComprehensionRate,
+      thresholds.minVisualPreferenceRate, thresholds.minReplayIntentRate].every((rate) => Number.isFinite(rate) && rate >= 0 && rate <= 1);
+  if (!validProtocol) reasons.push("Missing or invalid content-bound evaluation protocol, paired play state or sample data.");
   if (!input.blindProtocol) {
     reasons.push("Evaluation was not run under a blind protocol.");
   }
@@ -720,6 +756,7 @@ function evaluateHumanPreferenceLayer(
   }
 
   const sufficientProtocol =
+    validProtocol &&
     input.blindProtocol &&
     input.includedFullCoreLoopPlaytest &&
     input.participantCount >= input.preregisteredThresholds.minParticipants;
@@ -798,14 +835,16 @@ export function buildFourLayerQualificationReport(
   const { report: engineering_runnable, validEvidence } = evaluateEngineeringLayer(
     input.engineering,
     input.contentIdentity,
+    input.projectId,
   );
   const explicit_requirements = evaluateExplicitRequirementsLayer(
     input.explicitRequirements,
     input.contentIdentity,
+    input.projectId,
     validEvidence,
   );
-  const target_device_budget = evaluateTargetDeviceBudgetLayer(input.targetDeviceBudget);
-  const human_preference = evaluateHumanPreferenceLayer(input.humanPreference);
+  const target_device_budget = evaluateTargetDeviceBudgetLayer(input.targetDeviceBudget, input.contentIdentity);
+  const human_preference = evaluateHumanPreferenceLayer(input.contentIdentity, input.humanPreference);
   const craftDiagnostics = buildCraftDiagnostics(input.craftDiagnostics, input.creatorArtisticChoices);
 
   const blockingLayers: string[] = [];
@@ -819,7 +858,10 @@ export function buildFourLayerQualificationReport(
   if (explicit_requirements.status !== "passed") {
     blockingLayers.push(`explicit_requirements(${explicit_requirements.status})`);
   }
-  if (target_device_budget.status !== "passed") {
+  if (target_device_budget.status === "passed" && !DEFAULT_REQUIRED_DEVICE_PROFILES.every((profile) =>
+    target_device_budget.perDevice.some((device) => device.profileId === profile && device.status === "passed"))) {
+    blockingLayers.push("target_device_budget(incomplete_minimum_profile_coverage)");
+  } else if (target_device_budget.status !== "passed") {
     blockingLayers.push(`target_device_budget(${target_device_budget.status})`);
   }
   if (human_preference.status !== "passed") {

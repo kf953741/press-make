@@ -235,5 +235,17 @@ describe("OperationRegistry & Legacy Compat Quarantine (ADR-006)", () => {
     };
     reg.register(spec);
     expect(() => reg.register(spec)).toThrow(/Duplicate canonical operationId/);
+    expect(() => DEFAULT_OPERATION_REGISTRY.register(spec)).toThrow(/sealed/);
+    expect(() => reg.register({ ...spec, operationId: "context.stage_context" })).toThrow(/frozen compatibility binding/);
+  });
+
+  it("blocks unavailable callbacks and plan operations in execute mode before dispatch", async () => {
+    const ctx = { mode: "execute" as const, engineId: "three-3d", workspaceDir: "/tmp/registry", ops: {} as UnifiedHostToolContext["ops"] };
+    const exec = vi.fn(async () => ({ ok: true, text: "executed" }));
+    const unavailable = await DEFAULT_OPERATION_REGISTRY.executeOperation(ctx, "pressmake_generate_image", {}, exec);
+    expect(unavailable).toMatchObject({ ok: false, permission: "denied", operationId: "asset.generate_image" });
+    const plan = await DEFAULT_OPERATION_REGISTRY.executeOperation(ctx, "pressmake_plan", { action: "ask_questionnaire" }, exec);
+    expect(plan).toMatchObject({ ok: false, permission: "denied", operationId: "plan.ask_questionnaire" });
+    expect(exec).not.toHaveBeenCalled();
   });
 });

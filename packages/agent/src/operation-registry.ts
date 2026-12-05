@@ -8,8 +8,8 @@ import type {
 import {
   QUARANTINED_UNIFIED_TOOL_NAMES,
   assertNoNewLegacyDualWrite,
+  getQuarantinedAliasForOperation,
   isQuarantinedLegacyToolName,
-  resolveQuarantinedLegacyAlias,
   type HostToolSurface,
   type QuarantinedUnifiedToolTarget,
 } from "./legacy-compat-quarantine.js";
@@ -101,6 +101,7 @@ export type OperationPermissionCheckResult =
       readonly code:
         | "TEXT_MODE_DISABLED"
         | "PLAN_MODE_READ_ONLY"
+        | "PLAN_MODE_REQUIRED"
         | "ENGINE_MISMATCH"
         | "CALLBACK_UNAVAILABLE";
       readonly reason: string;
@@ -169,12 +170,19 @@ export class OperationRegistry {
   private readonly byUnifiedKey = new Map<string, CanonicalOperationSpec>();
   private readonly byLegacyAlias = new Map<string, CanonicalOperationSpec>();
   private readonly byUnifiedTool = new Map<QuarantinedUnifiedToolTarget, CanonicalOperationSpec[]>();
+  private sealed = false;
+
+  seal(): this {
+    this.sealed = true;
+    return this;
+  }
 
   private static unifiedLookupKey(tool: string, action?: string): string {
     return `${tool}::${action ?? ""}`;
   }
 
   register(rawSpec: CanonicalOperationSpec): void {
+    if (this.sealed) throw new Error("The host OperationRegistry is sealed");
     const operationId = rawSpec.operationId.trim();
     if (!operationId) {
       throw new Error("Canonical operationId must be non-empty");
@@ -183,6 +191,7 @@ export class OperationRegistry {
       throw new Error(`Duplicate canonical operationId "${operationId}"`);
     }
     assertNoNewLegacyDualWrite(operationId, rawSpec.legacyAlias);
+    const legacyAlias = getQuarantinedAliasForOperation(operationId, rawSpec.unifiedTool, rawSpec.action);
 
     const lookupKey = OperationRegistry.unifiedLookupKey(rawSpec.unifiedTool, rawSpec.action);
     if (this.byUnifiedKey.has(lookupKey)) {
@@ -194,6 +203,7 @@ export class OperationRegistry {
     const frozen: CanonicalOperationSpec = Object.freeze({
       ...rawSpec,
       operationId,
+      ...(legacyAlias ? { legacyAlias } : {}),
       allowedInModes: Object.freeze([...rawSpec.allowedInModes]),
       ...(rawSpec.requiredArgs ? { requiredArgs: Object.freeze([...rawSpec.requiredArgs]) } : {}),
     });
@@ -228,6 +238,20 @@ export class OperationRegistry {
         isEngineAllowed(ctx, op.engineConstraint) &&
         hasRequiredCallback(ctx, op.requiredCallback),
     );
+  }
+
+  projectUnifiedSpecs(specs: readonly CodexDynamicToolSpec[], ctx: OperationAvailabilityContext): CodexDynamicToolSpec[] {
+    const available = this.listAvailable(ctx);
+    return specs.flatMap((spec) => {
+      const operations = available.filter((op) => op.unifiedTool === spec.name);
+      if (operations.length === 0) return [];
+      const properties = asRecord(spec.inputSchema.properties);
+      const action = asRecord(properties?.action);
+      if (!action) return [spec];
+      return [{ ...spec, inputSchema: { ...spec.inputSchema, properties: {
+        ...properties, action: { ...action, enum: operations.flatMap((op) => op.action ?? []) },
+      } } }];
+    });
   }
 
   isLongRunningTool(toolName: string): boolean {
@@ -332,29 +356,7 @@ export class OperationRegistry {
     if (unified) return unified;
 
     const op = this.byLegacyAlias.get(toolName);
-    if (!op) {
-      if (isQuarantinedLegacyToolName(toolName)) {
-        const quarantined = resolveQuarantinedLegacyAlias(toolName);
-        if (quarantined) {
-          const fallbackOp = this.byId.get(quarantined.canonicalOperationId);
-          if (fallbackOp) {
-            return {
-              operation: fallbackOp,
-              operationId: fallbackOp.operationId,
-              unifiedToolName: fallbackOp.unifiedTool,
-              ...(fallbackOp.action ? { action: fallbackOp.action } : {}),
-              legacyToolName: toolName,
-              normalizedArgs: { ...rawArgs },
-              readOnly: fallbackOp.readOnly,
-              permission: fallbackOp.permission,
-              impactScope: fallbackOp.impactScope,
-              viaQuarantinedLegacySurface: true,
-            };
-          }
-        }
-      }
-      return null;
-    }
+    if (!op) return null;
 
     return {
       operation: op,
@@ -397,6 +399,9 @@ export class OperationRegistry {
       };
     }
 
+    if (ctx.mode === "execute" && !invocation.operation.allowedInModes.includes("execute")) {
+      return { allowed: false, code: "PLAN_MODE_REQUIRED", reason: `Operation "${invocation.operationId}" is only available in Plan Mode.` };
+    }
     if (ctx.mode === "plan" && !invocation.operation.allowedInModes.includes("plan")) {
       const displayName = invocation.viaQuarantinedLegacySurface
         ? (invocation.legacyToolName ?? invocation.unifiedToolName)
@@ -412,6 +417,9 @@ export class OperationRegistry {
       };
     }
 
+    if (!hasRequiredCallback(ctx, invocation.operation.requiredCallback)) {
+      return { allowed: false, code: "CALLBACK_UNAVAILABLE", reason: `Operation "${invocation.operationId}" is unavailable in this session.` };
+    }
     return { allowed: true };
   }
 
@@ -532,7 +540,7 @@ export class OperationRegistry {
         permission: "denied",
         idempotent: false,
         viaQuarantinedLegacySurface: false,
-        text: `Error: Unsupported dynamic tool: ${toolName}`,
+        text: ctx.mode === "plan" ? `Error: Tool "${toolName}" is blocked in Plan Mode (read-only).` : `Error: Unsupported dynamic tool: ${toolName}`,
       };
     }
 
@@ -568,7 +576,6 @@ const CANONICAL_CORE_OPERATIONS: readonly CanonicalOperationSpec[] = [
     operationId: "context.stage_context",
     unifiedTool: "pressmake_context",
     action: "stage_context",
-    legacyAlias: "pressmake_get_stage_context",
     permission: "read_only",
     readOnly: true,
     allowedInModes: ["execute", "plan"],
@@ -582,7 +589,6 @@ const CANONICAL_CORE_OPERATIONS: readonly CanonicalOperationSpec[] = [
     operationId: "context.blender_status",
     unifiedTool: "pressmake_context",
     action: "blender_status",
-    legacyAlias: "pressmake_blender_status",
     permission: "read_only",
     readOnly: true,
     allowedInModes: ["execute", "plan"],
@@ -596,7 +602,6 @@ const CANONICAL_CORE_OPERATIONS: readonly CanonicalOperationSpec[] = [
     operationId: "context.art_kit_list",
     unifiedTool: "pressmake_context",
     action: "art_kit_list",
-    legacyAlias: "pressmake_list_art_kit",
     permission: "read_only",
     readOnly: true,
     allowedInModes: ["execute", "plan"],
@@ -612,7 +617,6 @@ const CANONICAL_CORE_OPERATIONS: readonly CanonicalOperationSpec[] = [
     operationId: "asset.library_search",
     unifiedTool: "pressmake_asset",
     action: "library_search",
-    legacyAlias: "pressmake_library_search",
     permission: "read_only",
     readOnly: true,
     allowedInModes: ["execute", "plan"],
@@ -626,7 +630,6 @@ const CANONICAL_CORE_OPERATIONS: readonly CanonicalOperationSpec[] = [
     operationId: "asset.check_pixel_art",
     unifiedTool: "pressmake_asset",
     action: "check_pixel_art",
-    legacyAlias: "pressmake_check_pixel_art",
     permission: "read_only",
     readOnly: true,
     allowedInModes: ["execute", "plan"],
@@ -640,7 +643,6 @@ const CANONICAL_CORE_OPERATIONS: readonly CanonicalOperationSpec[] = [
     operationId: "asset.inspect_glb",
     unifiedTool: "pressmake_asset",
     action: "inspect_glb",
-    legacyAlias: "pressmake_inspect_glb",
     permission: "read_only",
     readOnly: true,
     allowedInModes: ["execute", "plan"],
@@ -654,7 +656,6 @@ const CANONICAL_CORE_OPERATIONS: readonly CanonicalOperationSpec[] = [
     operationId: "asset.library_use",
     unifiedTool: "pressmake_asset",
     action: "library_use",
-    legacyAlias: "pressmake_library_use",
     permission: "workspace_write",
     readOnly: false,
     allowedInModes: ["execute"],
@@ -668,7 +669,6 @@ const CANONICAL_CORE_OPERATIONS: readonly CanonicalOperationSpec[] = [
     operationId: "asset.library_import",
     unifiedTool: "pressmake_asset",
     action: "library_import",
-    legacyAlias: "pressmake_library_import",
     permission: "workspace_write",
     readOnly: false,
     allowedInModes: ["execute"],
@@ -682,7 +682,6 @@ const CANONICAL_CORE_OPERATIONS: readonly CanonicalOperationSpec[] = [
     operationId: "asset.generate_image",
     unifiedTool: "pressmake_asset",
     action: "generate_image",
-    legacyAlias: "pressmake_generate_image",
     permission: "external_media",
     readOnly: false,
     allowedInModes: ["execute"],
@@ -697,7 +696,6 @@ const CANONICAL_CORE_OPERATIONS: readonly CanonicalOperationSpec[] = [
     operationId: "asset.process_image",
     unifiedTool: "pressmake_asset",
     action: "process_image",
-    legacyAlias: "pressmake_image_process",
     permission: "workspace_write",
     readOnly: false,
     allowedInModes: ["execute"],
@@ -711,7 +709,6 @@ const CANONICAL_CORE_OPERATIONS: readonly CanonicalOperationSpec[] = [
     operationId: "asset.generate_3d_model",
     unifiedTool: "pressmake_asset",
     action: "generate_3d_model",
-    legacyAlias: "pressmake_generate_3d_model",
     permission: "external_media",
     readOnly: false,
     allowedInModes: ["execute"],
@@ -726,7 +723,6 @@ const CANONICAL_CORE_OPERATIONS: readonly CanonicalOperationSpec[] = [
     operationId: "asset.generate_3d_prop",
     unifiedTool: "pressmake_asset",
     action: "generate_3d_prop",
-    legacyAlias: "pressmake_generate_3d_prop",
     permission: "workspace_write",
     readOnly: false,
     allowedInModes: ["execute"],
@@ -740,7 +736,6 @@ const CANONICAL_CORE_OPERATIONS: readonly CanonicalOperationSpec[] = [
     operationId: "asset.generate_kitbash",
     unifiedTool: "pressmake_asset",
     action: "generate_kitbash",
-    legacyAlias: "pressmake_generate_kitbash",
     permission: "workspace_write",
     readOnly: false,
     allowedInModes: ["execute"],
@@ -754,7 +749,6 @@ const CANONICAL_CORE_OPERATIONS: readonly CanonicalOperationSpec[] = [
     operationId: "asset.materialize_art_kit",
     unifiedTool: "pressmake_asset",
     action: "materialize_art_kit",
-    legacyAlias: "pressmake_materialize_art_kit",
     permission: "workspace_write",
     readOnly: false,
     allowedInModes: ["execute"],
@@ -768,7 +762,6 @@ const CANONICAL_CORE_OPERATIONS: readonly CanonicalOperationSpec[] = [
     operationId: "asset.process_3d_actor",
     unifiedTool: "pressmake_asset",
     action: "process_3d_actor",
-    legacyAlias: "pressmake_process_3d_actor",
     permission: "workspace_write",
     readOnly: false,
     allowedInModes: ["execute"],
@@ -782,7 +775,6 @@ const CANONICAL_CORE_OPERATIONS: readonly CanonicalOperationSpec[] = [
     operationId: "asset.blend_to_glb",
     unifiedTool: "pressmake_asset",
     action: "blend_to_glb",
-    legacyAlias: "pressmake_blend_to_glb",
     permission: "workspace_write",
     readOnly: false,
     allowedInModes: ["execute"],
@@ -796,7 +788,6 @@ const CANONICAL_CORE_OPERATIONS: readonly CanonicalOperationSpec[] = [
     operationId: "asset.resume_media",
     unifiedTool: "pressmake_asset",
     action: "resume_media",
-    legacyAlias: "pressmake_resume_media_operation",
     permission: "external_media",
     readOnly: false,
     allowedInModes: ["execute"],
@@ -813,7 +804,6 @@ const CANONICAL_CORE_OPERATIONS: readonly CanonicalOperationSpec[] = [
     operationId: "audio.procedural",
     unifiedTool: "pressmake_audio",
     action: "procedural",
-    legacyAlias: "pressmake_generate_audio",
     permission: "workspace_write",
     readOnly: false,
     allowedInModes: ["execute"],
@@ -827,7 +817,6 @@ const CANONICAL_CORE_OPERATIONS: readonly CanonicalOperationSpec[] = [
     operationId: "audio.sfx",
     unifiedTool: "pressmake_audio",
     action: "sfx",
-    legacyAlias: "pressmake_generate_sfx",
     permission: "external_media",
     readOnly: false,
     allowedInModes: ["execute"],
@@ -842,7 +831,6 @@ const CANONICAL_CORE_OPERATIONS: readonly CanonicalOperationSpec[] = [
     operationId: "audio.music",
     unifiedTool: "pressmake_audio",
     action: "music",
-    legacyAlias: "pressmake_generate_music",
     permission: "external_media",
     readOnly: false,
     allowedInModes: ["execute"],
@@ -857,7 +845,6 @@ const CANONICAL_CORE_OPERATIONS: readonly CanonicalOperationSpec[] = [
     operationId: "audio.tts",
     unifiedTool: "pressmake_audio",
     action: "tts",
-    legacyAlias: "pressmake_generate_tts",
     permission: "external_media",
     readOnly: false,
     allowedInModes: ["execute"],
@@ -873,7 +860,6 @@ const CANONICAL_CORE_OPERATIONS: readonly CanonicalOperationSpec[] = [
   {
     operationId: "tuning.update",
     unifiedTool: "pressmake_tuning",
-    legacyAlias: "pressmake_update_tuning_config",
     permission: "workspace_write",
     readOnly: false,
     allowedInModes: ["execute"],
@@ -889,7 +875,6 @@ const CANONICAL_CORE_OPERATIONS: readonly CanonicalOperationSpec[] = [
     operationId: "verify.playtest_candidate",
     unifiedTool: "pressmake_verify",
     action: "playtest_candidate",
-    legacyAlias: "pressmake_playtest_candidate",
     permission: "verification",
     readOnly: false,
     allowedInModes: ["execute"],
@@ -904,7 +889,6 @@ const CANONICAL_CORE_OPERATIONS: readonly CanonicalOperationSpec[] = [
     operationId: "verify.play_session",
     unifiedTool: "pressmake_verify",
     action: "play_session",
-    legacyAlias: "pressmake_play_session",
     permission: "verification",
     readOnly: false,
     allowedInModes: ["execute"],
@@ -919,7 +903,6 @@ const CANONICAL_CORE_OPERATIONS: readonly CanonicalOperationSpec[] = [
     operationId: "verify.simulate",
     unifiedTool: "pressmake_verify",
     action: "simulate",
-    legacyAlias: "pressmake_simulate_game",
     permission: "verification",
     readOnly: false,
     allowedInModes: ["execute"],
@@ -936,7 +919,6 @@ const CANONICAL_CORE_OPERATIONS: readonly CanonicalOperationSpec[] = [
     operationId: "plan.ask_questionnaire",
     unifiedTool: "pressmake_plan",
     action: "ask_questionnaire",
-    legacyAlias: "pressmake_ask_questionnaire",
     permission: "plan_workflow",
     readOnly: true,
     allowedInModes: ["plan"],
@@ -950,7 +932,6 @@ const CANONICAL_CORE_OPERATIONS: readonly CanonicalOperationSpec[] = [
     operationId: "plan.submit_plan",
     unifiedTool: "pressmake_plan",
     action: "submit_plan",
-    legacyAlias: "pressmake_submit_plan",
     permission: "plan_workflow",
     readOnly: true,
     allowedInModes: ["plan"],
@@ -966,7 +947,6 @@ const CANONICAL_CORE_OPERATIONS: readonly CanonicalOperationSpec[] = [
     operationId: "godot.status",
     unifiedTool: "pressmake_godot",
     action: "status",
-    legacyAlias: "godot_status",
     permission: "engine_plugin",
     readOnly: true,
     allowedInModes: ["execute", "plan"],
@@ -980,7 +960,6 @@ const CANONICAL_CORE_OPERATIONS: readonly CanonicalOperationSpec[] = [
     operationId: "godot.run_headless",
     unifiedTool: "pressmake_godot",
     action: "run_headless",
-    legacyAlias: "godot_run_headless",
     permission: "engine_plugin",
     readOnly: false,
     allowedInModes: ["execute"],
@@ -994,7 +973,6 @@ const CANONICAL_CORE_OPERATIONS: readonly CanonicalOperationSpec[] = [
     operationId: "godot.export_web",
     unifiedTool: "pressmake_godot",
     action: "export_web",
-    legacyAlias: "godot_export_web",
     permission: "engine_plugin",
     readOnly: false,
     allowedInModes: ["execute"],
@@ -1015,4 +993,4 @@ export function createDefaultOperationRegistry(): OperationRegistry {
   return registry;
 }
 
-export const DEFAULT_OPERATION_REGISTRY: OperationRegistry = createDefaultOperationRegistry();
+export const DEFAULT_OPERATION_REGISTRY: OperationRegistry = createDefaultOperationRegistry().seal();

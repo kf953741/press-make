@@ -152,7 +152,7 @@ export const RafCadenceMeasurementSchema = z
       });
     }
     const expectedRatio = m.over50msCount / m.intervals;
-    if (Math.abs(m.frameOver50msRatio - expectedRatio) > 0.002) {
+    if (Math.abs(m.frameOver50msRatio - expectedRatio) > 0.000001) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
         message: `frameOver50msRatio (${m.frameOver50msRatio}) is inconsistent with over50msCount/intervals (${expectedRatio.toFixed(6)})`,
@@ -175,7 +175,6 @@ export const GpuFpsMeasurementSchema = z
     measurementMethod: z.enum([
       "metal_hud",
       "android_gpu_profiler",
-      "webgl_timer_query",
       "external_high_speed_camera",
     ]),
     averageGpuFps: z.number().finite().positive().max(240),
@@ -191,7 +190,6 @@ export const EndToEndInputLatencyMeasurementSchema = z
     metricKind: z.literal("end_to_end_input_latency").default("end_to_end_input_latency"),
     measurementMethod: z.enum([
       "high_speed_camera",
-      "platform_event_timing",
       "hardware_probe",
     ]),
     medianMs: z.number().finite().nonnegative().max(5000),
@@ -225,12 +223,17 @@ export const SustainedPlaytestMemorySampleSchema = z
         break;
       }
     }
+    if (sample.heapSnapshotsMb.at(-1)!.minute > sample.durationMinutes) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, message: "Heap sample occurs after the session ended" });
+    }
   });
 export type SustainedPlaytestMemorySample = z.infer<typeof SustainedPlaytestMemorySampleSchema>;
 
 export const LifecycleIntegritySampleSchema = z
   .object({
+    inputActionsTested: SafeNonNegativeIntSchema.optional(),
     inputBlockedCount: SafeNonNegativeIntSchema,
+    initialLoadSucceeded: z.boolean().optional(),
     audioUnlockSucceeded: z.boolean(),
     audioBlockedCount: SafeNonNegativeIntSchema,
     pauseResumeCyclesTested: SafeNonNegativeIntSchema,
@@ -289,6 +292,7 @@ export interface DevicePerformanceBudgetEvaluation {
   readonly sustainedMemoryPassed: boolean;
   readonly monotonicHeapLeakDetected: boolean;
   readonly netHeapDeltaMb: number;
+  readonly memoryBudgetExceeded: boolean;
   readonly lifecycleZeroBlockingPassed: boolean;
   readonly reasons: readonly string[];
   readonly metricSeparationDisclaimers: readonly string[];
@@ -307,7 +311,7 @@ export function detectMonotonicHeapLeak(
   }
   const first = snapshots[0]!.usedHeapMb;
   const last = snapshots[snapshots.length - 1]!.usedHeapMb;
-  const netDeltaMb = Number((last - first).toFixed(3));
+  const netDeltaMb = last - first;
   let nonDecreasingSteps = 0;
   let strictIncreaseSteps = 0;
   for (let i = 1; i < snapshots.length; i += 1) {
@@ -349,21 +353,32 @@ export function evaluateDevicePerformanceBudget(
     budget.maxHeapGrowthMbOverSession,
   );
   const monotonicHeapLeakDetected = report.sustainedMemory.monotonicGrowthDetected || computedLeak;
+  const memoryBudgetExceeded = netDeltaMb > budget.maxHeapGrowthMbOverSession;
+  const memorySampleSpan = report.sustainedMemory.heapSnapshotsMb.at(-1)!.minute - report.sustainedMemory.heapSnapshotsMb[0]!.minute;
 
   const rafCadencePassed =
     report.rafCadence.p95Ms <= budget.maxRafP95Ms &&
-    report.rafCadence.frameOver50msRatio < budget.maxFrameOver50msRatio;
+    report.rafCadence.over50msCount / report.rafCadence.intervals < budget.maxFrameOver50msRatio;
   const sustainedMemoryPassed =
-    report.sustainedMemory.durationMinutes >= budget.sustainedPlaytestMinMinutes &&
+    memorySampleSpan >= budget.sustainedPlaytestMinMinutes && !memoryBudgetExceeded &&
     !monotonicHeapLeakDetected;
   const lifecycleZeroBlockingPassed =
+    (report.lifecycle.inputActionsTested ?? 0) > 0 && report.lifecycle.initialLoadSucceeded === true &&
     report.lifecycle.inputBlockedCount === 0 &&
     report.lifecycle.audioUnlockSucceeded &&
     report.lifecycle.audioBlockedCount === 0 &&
     report.lifecycle.pauseResumeCyclesTested >= 1 &&
     report.lifecycle.pauseResumeBlockedCount === 0;
 
-  if (report.captureEnvironment.kind !== "real_target_device") {
+  const capture = report.captureEnvironment;
+  const os = capture.osName.toLowerCase();
+  const browser = capture.browserName.toLowerCase();
+  const compatible = profile.platformFamily === "ios_safari"
+    ? os === "ios" && browser === "safari" && capture.isTouchCapable
+    : profile.platformFamily === "android_chrome"
+      ? os === "android" && browser === "chrome" && capture.isTouchCapable
+      : ["macos", "windows", "linux"].includes(os) && ["chrome", "edge", "safari"].includes(browser);
+  if (capture.kind !== "real_target_device" || !compatible) {
     return {
       profileId: report.profileId,
       verdict: "unverified_on_target_device",
@@ -376,6 +391,7 @@ export function evaluateDevicePerformanceBudget(
       sustainedMemoryPassed,
       monotonicHeapLeakDetected,
       netHeapDeltaMb: netDeltaMb,
+      memoryBudgetExceeded,
       lifecycleZeroBlockingPassed,
       reasons: [
         `Capture environment "${report.captureEnvironment.kind}" cannot certify real target device "${report.profileId}".`,
@@ -388,22 +404,25 @@ export function evaluateDevicePerformanceBudget(
   if (report.rafCadence.p95Ms > budget.maxRafP95Ms) {
     reasons.push(`rAF p95 (${report.rafCadence.p95Ms}ms) exceeds budget (${budget.maxRafP95Ms}ms).`);
   }
-  if (report.rafCadence.frameOver50msRatio >= budget.maxFrameOver50msRatio) {
+  if (report.rafCadence.over50msCount / report.rafCadence.intervals >= budget.maxFrameOver50msRatio) {
     reasons.push(
       `frameOver50msRatio (${report.rafCadence.frameOver50msRatio}) must be strictly < ${budget.maxFrameOver50msRatio}.`,
     );
   }
-  if (report.sustainedMemory.durationMinutes < budget.sustainedPlaytestMinMinutes) {
+  if (memorySampleSpan < budget.sustainedPlaytestMinMinutes) {
     reasons.push(
-      `Sustained playtest (${report.sustainedMemory.durationMinutes} min) < required ${budget.sustainedPlaytestMinMinutes} min.`,
+      `Sustained playtest memory sample span (${memorySampleSpan} min) < required ${budget.sustainedPlaytestMinMinutes} min.`,
     );
   }
   if (monotonicHeapLeakDetected) {
     reasons.push(`Monotonic heap growth detected (netDeltaMb=${netDeltaMb} MB).`);
   }
+  if (memoryBudgetExceeded) reasons.push(`Net heap growth (${netDeltaMb} MB) exceeds budget (${budget.maxHeapGrowthMbOverSession} MB).`);
   if (!report.lifecycle.audioUnlockSucceeded) {
     reasons.push("Audio unlock did not succeed on target device.");
   }
+  if (!(report.lifecycle.inputActionsTested && report.lifecycle.inputActionsTested > 0)) reasons.push("No target-device input action was tested.");
+  if (report.lifecycle.initialLoadSucceeded !== true) reasons.push("Target-device load was unsuccessful or unmeasured.");
   if (report.lifecycle.pauseResumeCyclesTested < 1) {
     reasons.push("Pause/resume lifecycle recovery was not tested.");
   }
@@ -430,6 +449,7 @@ export function evaluateDevicePerformanceBudget(
     sustainedMemoryPassed,
     monotonicHeapLeakDetected,
     netHeapDeltaMb: netDeltaMb,
+    memoryBudgetExceeded,
     lifecycleZeroBlockingPassed,
     reasons,
     metricSeparationDisclaimers: disclaimers,
@@ -442,6 +462,14 @@ export function evaluateDevicePerformanceBudget(
 
 export const ShareDistributionChannelSchema = z.enum(["lan_qr", "public_static"]);
 export type ShareDistributionChannel = z.infer<typeof ShareDistributionChannelSchema>;
+
+function isPrivateShareHost(host: string): boolean {
+  const [first, second] = host.split(".").map(Number);
+  return host.endsWith(".local") || host.endsWith(".localhost") || host === "localhost" ||
+    first === 0 || first === 10 || first === 127 || (first === 169 && second === 254) ||
+    (first === 192 && second === 168) || (first === 172 && second! >= 16 && second! <= 31) ||
+    /^\[(?:::|f[cd]|fe[89ab])/i.test(host);
+}
 
 export const FixedVersionSharePayloadSchema = z
   .object({
@@ -471,6 +499,11 @@ export const FixedVersionSharePayloadSchema = z
   })
   .strict()
   .superRefine((payload, ctx) => {
+    const url = URL.canParse(payload.shareUrl) ? new URL(payload.shareUrl) : null;
+    if (!url || url.username || url.password || url.searchParams.getAll("pm_share_chk").length !== 1 ||
+        url.searchParams.get("pm_share_chk") !== payload.shareCheckpointId) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, message: "Share URL must bind exactly one matching checkpoint and omit URL credentials" });
+    }
     if (payload.channel === "lan_qr") {
       if (payload.requiresCredentials !== false) {
         ctx.addIssue({ code: z.ZodIssueCode.custom, message: "lan_qr must have requiresCredentials=false" });
@@ -483,6 +516,12 @@ export const FixedVersionSharePayloadSchema = z
       }
       if (payload.hostingProvider !== "lan-preview") {
         ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'lan_qr must use hostingProvider="lan-preview"' });
+      }
+      if (payload.deploymentId || payload.publishedAt) {
+        ctx.addIssue({ code: z.ZodIssueCode.custom, message: "LAN share cannot carry a public deployment receipt" });
+      }
+      if (url && (!isPrivateShareHost(url.hostname) || /^(?:localhost|0\.|127\.|\[::)/i.test(url.hostname))) {
+        ctx.addIssue({ code: z.ZodIssueCode.custom, message: "LAN QR requires a LAN-reachable address" });
       }
     } else if (payload.channel === "public_static") {
       if (payload.requiresCredentials !== true) {
@@ -497,11 +536,14 @@ export const FixedVersionSharePayloadSchema = z
           message: "public_static cannot use lan-preview as hostingProvider",
         });
       }
-      if (!payload.deploymentId || !payload.publishedAt) {
+      if (!payload.deploymentId || !payload.publishedAt || !payload.isPubliclyReachable) {
         ctx.addIssue({
           code: z.ZodIssueCode.custom,
           message: "public_static requires verified deploymentId and publishedAt receipt metadata",
         });
+      }
+      if (url && (isPrivateShareHost(url.hostname) || !url.hostname.includes("."))) {
+        ctx.addIssue({ code: z.ZodIssueCode.custom, message: "Public static share requires a public host" });
       }
     }
   });
@@ -533,6 +575,8 @@ export const PlaytestShareFeedbackSchema = z
     submittedBy: z.string().trim().min(1).max(80).optional(),
     submittedAt: z.string().datetime(),
   })
-  .strict();
+  .strict()
+  .refine((feedback) => !feedback.telemetrySample || feedback.telemetrySample.profileId === feedback.deviceProfile,
+    "Feedback device profile must match attached telemetry");
 export type PlaytestShareFeedback = z.infer<typeof PlaytestShareFeedbackSchema>;
 export type PlaytestShareFeedbackInput = z.input<typeof PlaytestShareFeedbackSchema>;

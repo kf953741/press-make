@@ -9,6 +9,7 @@ import {
   type ReplayMilestoneKind,
 } from "@pressmake/protocol";
 import { sha256Hex } from "@pressmake/protocol/node";
+import { isVerificationEvidenceSealValid } from "./evidence-auth.js";
 
 const FORBIDDEN_PATH_SEGMENTS = new Set(["__proto__", "constructor", "prototype"]);
 
@@ -152,6 +153,9 @@ export const SharedVerificationSuiteSchema = z
   .superRefine((suite, ctx) => {
     const seen = new Set<string>();
     for (const m of suite.milestones) {
+      if (!m.applicable && !m.notApplicableReason) {
+        ctx.addIssue({ code: z.ZodIssueCode.custom, message: `Milestone "${m.milestone}" needs a reason for exclusion` });
+      }
       if (seen.has(m.milestone)) {
         ctx.addIssue({
           code: z.ZodIssueCode.custom,
@@ -199,6 +203,7 @@ export type VerificationEnvironmentProfileInput = z.input<typeof VerificationEnv
 export const VerificationCacheKeyInputSchema = z
   .object({
     documentHash: z.string().refine(isValidSha256Hex, "documentHash must be 64-char SHA-256 hex"),
+    projectId: z.string().trim().min(1).max(128),
     codeHash: z.string().refine(isValidSha256Hex, "codeHash must be 64-char SHA-256 hex"),
     runtimePackVersion: z.string().trim().min(1).max(128),
     assetSetHash: z.string().refine(isValidSha256Hex, "assetSetHash must be 64-char SHA-256 hex"),
@@ -241,6 +246,7 @@ export function computeVerificationCacheKey(
   };
   const canonicalPayload = canonicalJson({
     schemaVersion: 1,
+    projectId: normalizedInput.projectId,
     documentHash: normalizedInput.documentHash,
     codeHash: normalizedInput.codeHash,
     runtimePackVersion: normalizedInput.runtimePackVersion,
@@ -337,12 +343,13 @@ export const VerificationEvidenceRecordSchema = z
     durationMs: z.number().finite().nonnegative(),
     createdAt: z.string().datetime(),
     evidenceDigest: z.string().refine(isValidSha256Hex, "evidenceDigest must be 64-char SHA-256 hex"),
+    evidenceSeal: z.string().refine(isValidSha256Hex),
   })
   .strict();
 export type VerificationEvidenceRecord = z.infer<typeof VerificationEvidenceRecordSchema>;
 
 export function computeEvidenceDigest(
-  record: Omit<VerificationEvidenceRecord, "evidenceDigest" | "reusedFromCache" | "reusedSourceEvidenceId" | "durationMs">,
+  record: Omit<VerificationEvidenceRecord, "evidenceDigest" | "evidenceSeal" | "reusedFromCache" | "reusedSourceEvidenceId" | "durationMs">,
 ): string {
   return sha256Hex(
     canonicalJson({
@@ -374,7 +381,14 @@ export function verifyEvidenceIntegrity(record: unknown): { readonly valid: bool
       reason: `Schema validation failed: ${parsed.error.issues.map((i) => i.message).join("; ")}`,
     };
   }
-  const ev = parsed.data;
+  try {
+    return verifyParsedEvidence(parsed.data);
+  } catch {
+    return { valid: false, reason: "Evidence contains non-canonical result data" };
+  }
+}
+
+function verifyParsedEvidence(ev: VerificationEvidenceRecord): { readonly valid: boolean; readonly reason?: string } {
   const recomputedKey = computeVerificationCacheKey(ev.keyInput).cacheKey;
   if (recomputedKey !== ev.cacheKey) {
     return { valid: false, reason: "Evidence cacheKey does not match its declared keyInput dimensions" };
@@ -389,8 +403,17 @@ export function verifyEvidenceIntegrity(record: unknown): { readonly valid: bool
   if (recomputedDigest !== ev.evidenceDigest) {
     return { valid: false, reason: "Evidence digest mismatch: record was modified or forged" };
   }
+  if (!isVerificationEvidenceSealValid(recomputedDigest, ev.evidenceSeal)) {
+    return { valid: false, reason: "Evidence was not issued by this trusted verifier" };
+  }
+  if (ev.milestoneResults.some((m) => m.driverKind !== ev.driverKind) ||
+      canonicalJson(ev.milestoneResults.map((m) => m.milestone).sort()) !== canonicalJson([...ev.keyInput.milestones].sort()) ||
+      canonicalJson(ev.milestoneResults.flatMap((m) => m.assertionResults)) !== canonicalJson(ev.assertionResults)) {
+    return { valid: false, reason: "Evidence results do not match declared driver, milestones or assertions" };
+  }
   const expectedPassed =
     ev.hardDefects.length === 0 &&
+    ev.milestoneResults.some((m) => m.status === "passed" && m.assertionResults.some((a) => a.severity !== "diagnostic")) &&
     ev.milestoneResults.every((m) => m.status === "passed" || m.status === "not_applicable") &&
     ev.assertionResults
       .filter((a) => a.severity !== "diagnostic")
@@ -492,13 +515,13 @@ export function evaluateSharedMilestoneAssertions(
 
   const hardDefects: string[] = [];
   for (const err of observation.consoleErrors ?? []) {
-    hardDefects.push(`console_error: ${err}`);
+    hardDefects.push(`console_error: ${err}`.slice(0, 400));
   }
   for (const err of observation.pageErrors ?? []) {
-    hardDefects.push(`page_error: ${err}`);
+    hardDefects.push(`page_error: ${err}`.slice(0, 400));
   }
   for (const missing of observation.missingAssets ?? []) {
-    hardDefects.push(`missing_asset: ${missing}`);
+    hardDefects.push(`missing_asset: ${missing}`.slice(0, 400));
   }
   if (observation.offlineBlocked) {
     hardDefects.push("offline_blocked: artifact attempted external network access or failed offline load");
@@ -600,8 +623,12 @@ export function evaluateSharedMilestoneAssertions(
       }
     }
 
+    if (actual === undefined && assertion.operator !== "contains_event") {
+      passed = false;
+      message = `${assertion.label}: missing observation for "${assertion.metricPath}"`;
+    }
     if (!passed && assertion.severity === "hard_defect") {
-      hardDefects.push(`assertion_hard_defect(${assertion.assertionId}): ${message}`);
+      hardDefects.push(`assertion_hard_defect(${assertion.assertionId}): ${message}`.slice(0, 400));
     }
 
     assertionResults.push(
@@ -614,7 +641,7 @@ export function evaluateSharedMilestoneAssertions(
         ...(assertion.requirementId ? { requirementId: assertion.requirementId } : {}),
         ...(actual !== undefined ? { actual } : {}),
         ...(assertion.expected !== undefined ? { expected: assertion.expected } : {}),
-        message,
+        message: message.slice(0, 400),
       }),
     );
   }
@@ -627,7 +654,7 @@ export function evaluateSharedMilestoneAssertions(
     milestone: parsedSpec.milestone,
     label: parsedSpec.label,
     applicable: true,
-    status: allBlockingPassed ? "passed" : "failed",
+    status: !allBlockingPassed ? "failed" : assertionResults.some((a) => a.severity !== "diagnostic") ? "passed" : "skipped",
     driverKind: observation.driverKind,
     tick: observation.tick,
     elapsedSec: observation.elapsedSec,
@@ -651,5 +678,9 @@ export interface VerificationDriver {
   readonly driverKind: VerificationDriverKind;
   readonly driverVersion: string;
   readonly environmentProfile: VerificationEnvironmentProfile;
+  prepareRun?(milestones: readonly VerificationMilestoneSpec[]): {
+    readonly bookmarkDigest: string;
+    readonly runMilestones: VerificationDriver["runMilestones"];
+  };
   runMilestones(input: VerificationDriverRunInput): Promise<readonly VerificationMilestoneObservation[]>;
 }

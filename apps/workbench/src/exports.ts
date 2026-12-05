@@ -11,18 +11,6 @@ type ExportPopoverContext = Pick<WorkbenchAppContext,
   "desktop" | "dom" | "preview" | "projects" | "settings" | "shell" | "stage" | "state" | "stream"
 > & { uiMode?: WorkbenchAppContext["uiMode"] };
 
-const PLAYABLE_AD_TARGET_IDS = new Set([
-  "mraid",
-  "applovin",
-  "unity-ads",
-  "google-ads",
-  "meta",
-  "tiktok-pangle",
-  "mintegral",
-  "moloco",
-  "liftoff",
-]);
-
 interface ExportTargetProfileMeta {
   id: string;
   label: string;
@@ -31,6 +19,8 @@ interface ExportTargetProfileMeta {
   maxBytes: number;
   description?: string;
   outputKind?: "scaffold";
+  surfaceTier?: "core_web" | "quarantined_extension";
+  maturity?: "production" | "scaffold";
 }
 
 const MB = 1024 * 1024;
@@ -541,8 +531,11 @@ export function createExportPopover(context: ExportPopoverContext) {
 
   function renderExportFactoryProfileMeta(): void {
     const creatorMode = isCreatorUiMode();
+    for (const option of dom.selExportFactoryTarget.querySelectorAll?.<HTMLOptionElement>("option") ?? []) {
+      if (option.value && !isCoreExportProfile(option.value)) option.setAttribute("data-dev-only", "true");
+    }
     syncSelectDevOnlyOptions(dom.selExportFactoryTarget, creatorMode);
-    if (creatorMode && PLAYABLE_AD_TARGET_IDS.has(dom.selExportFactoryTarget.value)) {
+    if (creatorMode && !isCoreExportProfile(dom.selExportFactoryTarget.value)) {
       dom.selExportFactoryTarget.value = "itch-zip";
     }
     dom.selExportFactoryTarget.disabled = exportFactoryBusy;
@@ -566,12 +559,22 @@ export function createExportPopover(context: ExportPopoverContext) {
       description.textContent = profile.description ?? profile.label;
     }
     dom.exportFactoryProfileMeta.replaceChildren(description);
+    if (!isCoreExportProfile(targetId)) {
+      const label = document.createElement("span");
+      localizedText(label, "export.extensionUnverified");
+      dom.exportFactoryProfileMeta.appendChild(label);
+    }
     if (incompatibleGodot) {
       const hint = document.createElement("span");
       localizedText(hint, "export.godotIncompatible");
       dom.exportFactoryProfileMeta.appendChild(hint);
     }
     dom.btnExportFactoryRun.disabled = exportFactoryBusy || !target?.revision || incompatibleGodot;
+  }
+
+  function isCoreExportProfile(targetId: string): boolean {
+    const tier = exportProfiles.get(targetId)?.surfaceTier;
+    return tier ? tier === "core_web" : targetId === "itch-zip";
   }
 
   function renderGodotDesktopSection(): void {
@@ -614,6 +617,8 @@ export function createExportPopover(context: ExportPopoverContext) {
           maxBytes: typeof item.maxBytes === "number" ? item.maxBytes : existing?.maxBytes ?? 5 * MB,
           ...(item.description ? { description: item.description } : {}),
           ...((item.outputKind ?? existing?.outputKind) === "scaffold" ? { outputKind: "scaffold" } : {}),
+          ...(item.surfaceTier ? { surfaceTier: item.surfaceTier } : {}),
+          ...(item.maturity ? { maturity: item.maturity } : {}),
         });
       }
       renderExportFactoryProfileMeta();
@@ -667,7 +672,8 @@ export function createExportPopover(context: ExportPopoverContext) {
       shell.showToast(t("export.unavailable"), 3600);
       return;
     }
-    const targetId = dom.selExportFactoryTarget.value || "mraid";
+    const selectedId = dom.selExportFactoryTarget.value || "mraid";
+    const targetId = isCreatorUiMode() && !isCoreExportProfile(selectedId) ? "itch-zip" : selectedId;
     const profile = exportProfiles.get(targetId) ?? FALLBACK_EXPORT_PROFILES[0]!;
     const ctaCheck = validatePlayableCtaUrlInput(dom.inpExportFactoryCta.value);
     if (!ctaCheck.ok) {
@@ -712,7 +718,8 @@ export function createExportPopover(context: ExportPopoverContext) {
       banner.className = "export-summary-banner";
       const headline = document.createElement("strong");
       const label = document.createElement("strong");
-      localizedText(label, profile.outputKind ? "export.scaffold" : res.compliant ? "export.pass" : "export.warn");
+      localizedText(label, profile.outputKind ? "export.scaffold" : profile.maturity === "scaffold" || !isCoreExportProfile(targetId)
+        ? "export.extensionUnverified" : res.compliant ? "export.pass" : "export.warn");
       headline.append(label, ` · ${profile.label} (${res.format.toUpperCase()})`);
       const stats = document.createElement("span");
       stats.className = "agent-muted";

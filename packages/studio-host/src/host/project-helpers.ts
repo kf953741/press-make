@@ -113,7 +113,7 @@ export function detectLanIpv4Addresses(): string[] {
   }
   const unique = [...new Set(candidates)];
   unique.sort((a, b) => lanIpv4Priority(a) - lanIpv4Priority(b) || a.localeCompare(b));
-  return unique.length > 0 ? unique : ["127.0.0.1"];
+  return unique;
 }
 
 export async function renameProjectOp(

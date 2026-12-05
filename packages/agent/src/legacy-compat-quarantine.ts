@@ -11,7 +11,7 @@ export type HostToolSurface = "unified" | "legacy";
 
 export const DEFAULT_TOOL_SURFACE: HostToolSurface = "unified";
 
-export const QUARANTINED_UNIFIED_TOOL_NAMES = [
+export const QUARANTINED_UNIFIED_TOOL_NAMES = Object.freeze([
   "pressmake_context",
   "pressmake_asset",
   "pressmake_audio",
@@ -19,7 +19,7 @@ export const QUARANTINED_UNIFIED_TOOL_NAMES = [
   "pressmake_verify",
   "pressmake_plan",
   "pressmake_godot",
-] as const;
+] as const);
 
 export type QuarantinedUnifiedToolTarget = (typeof QUARANTINED_UNIFIED_TOOL_NAMES)[number];
 
@@ -106,6 +106,18 @@ export const LEGACY_TO_UNIFIED_TOOL_MAP: Readonly<Record<string, LegacyToolQuara
 export const QUARANTINED_LEGACY_TOOL_NAMES: readonly string[] = Object.freeze(
   Object.keys(LEGACY_TO_UNIFIED_TOOL_MAP),
 );
+
+const aliasByOperationId = new Map(Object.entries(LEGACY_TO_UNIFIED_TOOL_MAP).map(([alias, entry]) =>
+  [entry.canonicalOperationId, { alias, entry }] as const,
+));
+
+export function getQuarantinedAliasForOperation(operationId: string, tool: QuarantinedUnifiedToolTarget, action?: string): string | undefined {
+  const binding = aliasByOperationId.get(operationId);
+  if (binding && (binding.entry.tool !== tool || binding.entry.action !== action)) {
+    throw new Error(`ADR-006 violation: operation "${operationId}" changes the frozen compatibility binding`);
+  }
+  return binding?.alias;
+}
 
 const QUARANTINED_LEGACY_NAME_SET: ReadonlySet<string> = new Set(QUARANTINED_LEGACY_TOOL_NAMES);
 

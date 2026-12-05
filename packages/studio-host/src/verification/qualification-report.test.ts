@@ -8,8 +8,10 @@ import {
   computeVerificationCacheKey,
   type VerificationEvidenceRecord,
 } from "./index.js";
+import { sealVerificationEvidence } from "./evidence-auth.js";
 
 function makeValidEvidence(params: {
+  projectId?: string;
   contentIdentity: {
     documentHash: string;
     codeHash: string;
@@ -31,6 +33,7 @@ function makeValidEvidence(params: {
     events: [],
   });
   const { cacheKey, normalizedInput } = computeVerificationCacheKey({
+    projectId: params.projectId ?? "proj-honest",
     ...params.contentIdentity,
     testVersion: `suite@1.0+${params.driverKind}@1.0`,
     seed: 42,
@@ -92,11 +95,13 @@ function makeValidEvidence(params: {
     passed,
     createdAt,
   };
+  const evidenceDigest = computeEvidenceDigest(base);
   return {
     ...base,
     reusedFromCache: false,
     durationMs: 12,
-    evidenceDigest: computeEvidenceDigest(base),
+    evidenceDigest,
+    evidenceSeal: sealVerificationEvidence(evidenceDigest),
   };
 }
 
@@ -221,6 +226,7 @@ describe("Four-Layer Independent Qualification Report (ADR-004)", () => {
 
     const realDeviceMeasure = (profileId: "desktop_baseline" | "ios_safari_min" | "android_chrome_min") => ({
       profileId,
+      contentIdentity,
       captureEnvironment: "real_target_device" as const,
       isRealTargetDevice: true,
       rafCadence: { p95Ms: 18.2, frameOver50msRatio: 0.002, intervals: 1200 },
@@ -228,13 +234,18 @@ describe("Four-Layer Independent Qualification Report (ADR-004)", () => {
       endToEndInputLatencyMs: { medianMs: 28, p95Ms: 41, measurementMethod: "high_speed_camera" },
       sustainedPlaytestMinutes: 10.5,
       memoryMonotonicLeakDetected: false,
+      memoryBudgetExceeded: false,
+      audioUnlockSucceeded: true,
+      initialLoadSucceeded: true,
+      inputActionsTested: 20,
+      pauseResumeCyclesTested: 2,
       inputBlockedCount: 0,
       audioBlockedCount: 0,
       pauseResumeBlockedCount: 0,
     });
 
     const report = buildFourLayerQualificationReport({
-      projectId: "proj-qualified",
+      projectId: "proj-honest",
       checkpointId: "chk-final",
       contentIdentity,
       engineering: {
@@ -255,6 +266,8 @@ describe("Four-Layer Independent Qualification Report (ADR-004)", () => {
         ],
       },
       humanPreference: {
+        contentIdentity,
+        pairedSamePlayState: true,
         evaluationProtocolId: "blind-eval-2026-12",
         blindProtocol: true,
         includedFullCoreLoopPlaytest: true,

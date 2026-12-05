@@ -2,6 +2,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { ReplayBookmarkSchema } from "@pressmake/protocol";
 import { sha256Hex } from "@pressmake/protocol/node";
 import {
   createRuntimeSession,
@@ -105,7 +106,7 @@ function makeDrivingSessionAndSuite() {
           fixedDt: 1 / 60,
           totalTicks: 10,
           events: Array.from({ length: 10 }, (_, i) => ({
-            tick: i + 1,
+            tick: bookmark.tick + i + 1,
             actionId: "throttle",
             value: 1,
             sourceDevice: "replay" as const,
@@ -137,7 +138,7 @@ function makeDrivingSessionAndSuite() {
           fixedDt: 1 / 60,
           totalTicks: 8,
           events: Array.from({ length: 8 }, (_, i) => ({
-            tick: i + 1,
+            tick: bookmark.tick + i + 1,
             actionId: "throttle",
             value: 1,
             sourceDevice: "replay" as const,
@@ -274,6 +275,8 @@ describe("Stateful Share Feedback Closed Loop (Phase 3)", () => {
       }),
     );
 
+    await service.registerShareBookmark(sharePayload.shareId, "coastal-turn-2", bookmark.bookmarkId, session);
+
     // Reject feedback bound to wrong checkpoint!
     await expect(
       service.submitFeedback({
@@ -343,6 +346,8 @@ describe("Stateful Share Feedback Closed Loop (Phase 3)", () => {
           monotonicGrowthDetected: false,
         },
         lifecycle: {
+          inputActionsTested: 20,
+          initialLoadSucceeded: true,
           inputBlockedCount: 0,
           audioUnlockSucceeded: true,
           audioBlockedCount: 0,
@@ -372,6 +377,7 @@ describe("Stateful Share Feedback Closed Loop (Phase 3)", () => {
     // 3. Creator imports feedback & executes a targeted EditCommand round + reverification!
     const roundResult = await reloadedService.applyFeedbackEditRound({
       feedbackId: "fb-ios-cam-1",
+      expectedShareCheckpointId: "chk-v5-turn2",
       session,
       editCommands: [
         {
@@ -397,6 +403,7 @@ describe("Stateful Share Feedback Closed Loop (Phase 3)", () => {
     // Edit applied live & reverified through fast controlled simulation replay!
     expect(session.getParam("chaseDistance")).toBe(7.4);
     expect(session.getParam("baseFov")).toBe(68);
+    expect(session.getTick()).toBe(32);
     expect(roundResult.verification.plan.routingMode).toBe("fast_controlled_replay");
     expect(roundResult.verification.passed).toBe(true);
     expect(roundResult.status).toBe("resolved");
@@ -428,7 +435,7 @@ describe("Stateful Share Feedback Closed Loop (Phase 3)", () => {
         measurements: [iosDeviceEvidence],
       },
     });
-    expect(qualification.layers.target_device_budget.status).toBe("passed");
+    expect(qualification.layers.target_device_budget.status).toBe("unverified_on_target_device");
     expect(qualification.layers.target_device_budget.perDevice[0]?.profileId).toBe("ios_safari_min");
     // Still not eligible for High-Quality badge because browser integration & blind human preference are unverified!
     expect(qualification.highQualityBadge.eligible).toBe(false);
@@ -452,6 +459,8 @@ describe("Stateful Share Feedback Closed Loop (Phase 3)", () => {
       }),
     );
 
+    await service.registerShareBookmark(share.shareId, "coastal-turn-2", bookmark.bookmarkId, session);
+
     await service.submitFeedback({
       schemaVersion: 1,
       feedbackId: "fb-cam-insufficient",
@@ -470,6 +479,7 @@ describe("Stateful Share Feedback Closed Loop (Phase 3)", () => {
     // Only pull camera to 6.2 (< 7.0 required by milestone assertion!)
     const result = await service.applyFeedbackEditRound({
       feedbackId: "fb-cam-insufficient",
+      expectedShareCheckpointId: "chk-v5-turn2",
       session,
       editCommands: [
         {
@@ -488,5 +498,50 @@ describe("Stateful Share Feedback Closed Loop (Phase 3)", () => {
     expect(result.verification.passed).toBe(false);
     expect(result.status).toBe("needs_followup");
     expect(service.getFeedback("fb-cam-insufficient")?.status).toBe("needs_followup");
+  });
+
+  it("isolates the shared bookmark and rejects stale, cross-project or modified feedback and partially invalid edit rounds", async () => {
+    const { session, doc, bookmark, suite } = makeDrivingSessionAndSuite();
+    const service = new StatefulShareFeedbackService();
+    const share = await service.registerSharePayload(createFixedVersionSharePayload({
+      channel: "lan_qr", projectId: doc.projectId, projectTitle: "Driving", shareCheckpointId: "fixed",
+      documentRevision: session.getDocumentRevision(), artifactDigest: ARTIFACT_DIGEST, lanUrl: "http://192.168.1.99:41234/s/turn2/",
+    }));
+    await service.registerShareBookmark(share.shareId, "coastal-turn-2", bookmark.bookmarkId, session);
+    const raw = {
+      schemaVersion: 1 as const, feedbackId: "feedback", shareId: share.shareId, shareCheckpointId: share.shareCheckpointId,
+      artifactDigest: share.artifactDigest, replayBookmark: ReplayBookmarkSchema.parse(bookmark),
+      sceneId: "coastal-turn-2", entityId: "main-camera", deviceProfile: "ios_safari_min" as const,
+      category: "camera_blocked" as const, note: "Camera clipped", submittedAt: "2026-12-06T00:00:00.000Z",
+    };
+    await expect(service.submitFeedback({ ...raw, sceneId: "foreign-scene" })).rejects.toThrow(/trusted fixed-share capture/);
+    await expect(service.submitFeedback({ ...raw, entityId: "constructor" })).rejects.toThrow(/entity is not declared/);
+    await expect(service.submitFeedback({ ...raw, replayBookmark: { ...raw.replayBookmark, paramValues: { undeclared: 10 } } })).rejects.toThrow(/trusted fixed-share capture/);
+    await expect(service.submitFeedback({ ...raw, replayBookmark: { ...raw.replayBookmark, tick: 25 } })).rejects.toThrow(/trusted fixed-share capture/);
+    await Promise.all([service.submitFeedback(raw), service.submitFeedback(raw)]);
+    await expect(service.submitFeedback({ ...raw, note: "replace existing feedback" })).rejects.toThrow(/Conflicting feedback ID/);
+
+    session.step();
+    const before = session.snapshot();
+    await expect(service.importFeedbackToSession(raw.feedbackId, session, "old-checkpoint")).rejects.toThrow(/fixed share checkpoint revision/);
+    const other = createRuntimeSession();
+    other.load({ schemaVersion: 1, projectId: "different-project" }, []);
+    const otherBefore = other.snapshot();
+    await expect(service.importFeedbackToSession(raw.feedbackId, other, share.shareCheckpointId)).rejects.toThrow(/active project/);
+    expect(other.snapshot()).toEqual(otherBefore);
+
+    const options = {
+      feedbackId: raw.feedbackId, session, expectedShareCheckpointId: share.shareCheckpointId, verificationSuite: suite,
+      verificationScheduler: new VerificationScheduler(), codeHash: CODE_HASH,
+      editCommands: [
+        { operationId: "valid", target: { kind: "camera" as const, entityId: "main-camera" }, patch: { chaseDistance: 7.4 }, applyPolicy: "live" as const, source: "inspector" as const },
+        { operationId: "bad", target: { kind: "camera" as const, entityId: "main-camera" }, patch: { undeclared: 10 }, applyPolicy: "live" as const, source: "inspector" as const },
+      ],
+    };
+    await expect(service.applyFeedbackEditRound(options)).rejects.toThrow(/undeclared/i);
+    expect(session.snapshot()).toEqual(before);
+    expect(service.getFeedback(raw.feedbackId)?.status).toBe("open");
+    expect((await service.importFeedbackToSession(raw.feedbackId, session, share.shareCheckpointId)).restoredTick).toBe(bookmark.tick);
+    expect(session.snapshot()).toEqual(before);
   });
 });

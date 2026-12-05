@@ -716,7 +716,7 @@ export function buildUnifiedHostTools<T extends UnifiedToolAvailability>(ctx: T)
     if (isGodotToolEnabled(ctx)) {
       tools.push(buildGodotToolSpec(ctx));
     }
-    return tools;
+    return DEFAULT_OPERATION_REGISTRY.projectUnifiedSpecs(tools, ctx);
   }
 
   // Execute mode
@@ -729,7 +729,7 @@ export function buildUnifiedHostTools<T extends UnifiedToolAvailability>(ctx: T)
     tools.push(buildGodotToolSpec(ctx));
   }
 
-  return tools;
+  return DEFAULT_OPERATION_REGISTRY.projectUnifiedSpecs(tools, ctx);
 }
 
 function extractRegisteredActionEnum(spec: CodexDynamicToolSpec): string[] {

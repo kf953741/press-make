@@ -1,5 +1,9 @@
-import { describe, expect, it } from "vitest";
-import { canonicalJson } from "@pressmake/protocol";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { LocalCasStore, generateProceduralGlbBuffer, inspectGlbBuffer } from "@pressmake/core";
+import { EditableEntityBindingSchema, TuningParamSpecSchema, canonicalJson } from "@pressmake/protocol";
 import { sha256Hex } from "@pressmake/protocol/node";
 import {
   createRuntimeSession,
@@ -27,6 +31,7 @@ import {
   type MechanismGraphState,
 } from "@pressmake/three-runtime/capabilities/rule-puzzle-mechanics";
 import { IncrementalModuleCompiler } from "../session/incremental-module-compiler.js";
+import { CreatorSession } from "../session/creator-session.js";
 import {
   VERIFICATION_MILESTONE_KINDS,
   VerificationScheduler,
@@ -34,9 +39,7 @@ import {
   createRuntimeSessionVerificationDriver,
   type SharedVerificationSuite,
   type VerificationContentIdentity,
-  type VerificationDriver,
   type VerificationMilestoneKind,
-  type VerificationMilestoneObservation,
 } from "./index.js";
 
 // ============================================================================
@@ -70,9 +73,12 @@ interface SealedEvolutionCheckpoint {
   readonly checkpointId: string;
   readonly round: number;
   readonly documentRevision: number;
-  readonly sessionSnapshot: RuntimeSessionSnapshot;
-  readonly ruleModule: RuntimeBehaviorModule<any>;
+  readonly sourceRev: string;
   readonly codeDigest: string;
+}
+
+function visualVariant(version: number): Buffer {
+  return generateProceduralGlbBuffer({ preset: "coin", seed: 1, primaryHex: ["#A3A3A3", "#F59E0B", "#38BDF8"][version - 1]! }).glbBuffer;
 }
 
 function computeContentIdentityFromSession(
@@ -92,35 +98,6 @@ function computeContentIdentityFromSession(
     codeHash: codeDigest,
     runtimePackVersion: "three-runtime@2.0.0-phase3",
     assetSetHash: sha256Hex(canonicalJson(snap.assetSlots ?? [])),
-  };
-}
-
-function createEmulatedDualViewportBrowserDriver(
-  simDriver: VerificationDriver,
-): VerificationDriver {
-  return {
-    driverKind: "browser_playwright",
-    driverVersion: "playwright-chromium@1.65-emulated",
-    environmentProfile: {
-      driverKind: "browser_playwright",
-      os: process.platform,
-      browserVersion: "Chromium 135",
-      deviceClass: "desktop_viewport_emulation",
-      viewport: "desktop_and_mobile",
-      renderMode: "hardware",
-      gpuRenderer: "ANGLE Metal (host desktop)",
-      inputMode: "keyboard_mouse_and_touch",
-      isRealTargetDevice: false,
-    },
-    async runMilestones(input) {
-      const obs = await simDriver.runMilestones(input);
-      return obs.map(
-        (item): VerificationMilestoneObservation => ({
-          ...item,
-          driverKind: "browser_playwright",
-        }),
-      );
-    },
   };
 }
 
@@ -280,7 +257,7 @@ function buildDrivingWork() {
         kind: "model3d",
         label: "Hero Kart Mesh",
         adoptedPath: "assets/kart-v1.glb",
-        adoptedHash: sha256Hex("kart-v1-glb"),
+        adoptedHash: sha256Hex(visualVariant(1)),
       },
     ],
     entities: [
@@ -594,7 +571,7 @@ function buildCeramicWork() {
         kind: "model3d",
         label: "Ceramic Pedestal",
         adoptedPath: "assets/pedestal-v1.glb",
-        adoptedHash: sha256Hex("pedestal-v1-glb"),
+        adoptedHash: sha256Hex(visualVariant(1)),
       },
     ],
     entities: [
@@ -944,7 +921,7 @@ function buildPuzzleWork() {
         kind: "model3d",
         label: "Brass Gear A",
         adoptedPath: "assets/gear-v1.glb",
-        adoptedHash: sha256Hex("gear-v1-glb"),
+        adoptedHash: sha256Hex(visualVariant(1)),
       },
     ],
     entities: [
@@ -1161,6 +1138,11 @@ interface WorkEvolutionConfig {
   readonly assetSlotId: string;
   readonly makeHotSwapRuleV2: () => RuntimeBehaviorModule<any>;
   readonly makeRegressedRuleV3: () => RuntimeBehaviorModule<any>;
+  readonly ruleSource: (regressed: boolean) => string;
+}
+
+function moduleSource<T extends object>(factory: (options?: T) => RuntimeBehaviorModule<any>, options: T): string {
+  return `export const behaviorModule = (${factory.toString()})(${JSON.stringify(options)});`;
 }
 
 const WORK_CONFIGS: readonly WorkEvolutionConfig[] = [
@@ -1185,6 +1167,9 @@ const WORK_CONFIGS: readonly WorkEvolutionConfig[] = [
     assetSlotId: "hero-kart",
     makeHotSwapRuleV2: () => createDrivingRuleModule({ version: "2.0.0", schemaVersion: 2, scoreScale: 1.15 }),
     makeRegressedRuleV3: () => createDrivingRuleModule({ version: "3.0.0-regressed", schemaVersion: 3, brokenScoring: true }),
+    ruleSource: (regressed) => moduleSource(createDrivingRuleModule, regressed
+      ? { version: "3.0.0-regressed", schemaVersion: 3, brokenScoring: true }
+      : { version: "2.0.0", schemaVersion: 2, scoreScale: 1.15 }),
   },
   {
     name: "Work 2 — 手作陶艺静物 (Tactile Ceramic Studio)",
@@ -1207,6 +1192,9 @@ const WORK_CONFIGS: readonly WorkEvolutionConfig[] = [
     assetSlotId: "hero-vessel-base",
     makeHotSwapRuleV2: () => createCeramicRuleModule({ version: "2.0.0", schemaVersion: 2 }),
     makeRegressedRuleV3: () => createCeramicRuleModule({ version: "3.0.0-regressed", schemaVersion: 3, brokenKiln: true }),
+    ruleSource: (regressed) => moduleSource(createCeramicRuleModule, regressed
+      ? { version: "3.0.0-regressed", schemaVersion: 3, brokenKiln: true }
+      : { version: "2.0.0", schemaVersion: 2 }),
   },
   {
     name: "Work 3 — 机关解谜 (Clockwork Puzzle Box)",
@@ -1229,29 +1217,99 @@ const WORK_CONFIGS: readonly WorkEvolutionConfig[] = [
     assetSlotId: "hero-gear-a",
     makeHotSwapRuleV2: () => createPuzzleRuleModule({ version: "2.0.0", schemaVersion: 2 }),
     makeRegressedRuleV3: () => createPuzzleRuleModule({ version: "3.0.0-regressed", schemaVersion: 3, brokenChime: true }),
+    ruleSource: (regressed) => moduleSource(createPuzzleRuleModule, regressed
+      ? { version: "3.0.0-regressed", schemaVersion: 3, brokenChime: true }
+      : { version: "2.0.0", schemaVersion: 2 }),
   },
 ];
 
 describe("Phase 3 — 25-Round Long-Evolution Mixed-Edit Regression Defense", () => {
+  const workspaces: string[] = [];
+  afterEach(async () => {
+    await Promise.all(workspaces.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
+  });
+
   for (const workCfg of WORK_CONFIGS) {
     it(`${workCfg.name}: survives 25 mixed edit rounds, pinpoints & recovers injected regression 100%, and produces honest 4-layer qualification`, async () => {
       const { session, doc, suite, rule: initialRule, requirements } = workCfg.setup();
       const scheduler = new VerificationScheduler();
       const compiler = new IncrementalModuleCompiler();
       const simDriver = createRuntimeSessionVerificationDriver({ session });
-      const emulatedBrowserDriver = createEmulatedDualViewportBrowserDriver(simDriver);
+      const root = await mkdtemp(path.join(tmpdir(), "pm-evolution-"));
+      workspaces.push(root);
+      const workspaceDir = path.join(root, "work");
+      const srcDir = path.join(workspaceDir, "src");
+      const assetRoot = path.join(root, "runtime-assets");
+      await mkdir(srcDir, { recursive: true });
+      await mkdir(path.join(assetRoot, "assets"), { recursive: true });
+      const initialSlot = session.getAssetSlot(workCfg.assetSlotId)!;
+      await writeFile(path.join(assetRoot, initialSlot.adoptedPath), visualVariant(1));
+      const specs = session.getDeclaredParameters().flatMap((spec) => {
+        const tuning = TuningParamSpecSchema.safeParse({ ...spec, category: "feel" });
+        return tuning.success ? [tuning.data] : [];
+      });
+      const values = Object.fromEntries(specs.map((spec) => [spec.key, session.getParam(spec.key)]));
+      await writeFile(path.join(srcDir, "config.json"), canonicalJson({ schemaVersion: 1, specs, values }));
+      const openCreator = () => CreatorSession.open({ workspaceDir, projectId: doc.projectId, projectSessionEpoch: 1,
+        engineId: "three-3d", initialEntities: (doc.entities ?? []).map((entity) => EditableEntityBindingSchema.parse(entity)) });
+      const creator = await openCreator();
+      const cas = new LocalCasStore(path.join(root, "cas"));
+      await cas.init();
 
       let activeRule = initialRule;
       let activeCodeDigest = sha256Hex(`${activeRule.contract.id}@${activeRule.contract.version}`);
+      let activeCompiledCode: string | null = null;
       const ledger: EvolutionRoundRecord[] = [];
       const checkpoints = new Map<string, SealedEvolutionCheckpoint>();
+
+      const sealCheckpoint = async (round: number) => {
+        const state = session.snapshot();
+        const filename = "src/runtime-checkpoint.json";
+        const sealed = await creator.createCheckpoint({ label: `Evolution round ${round}`, async persistToCas({ configDraft, documentView }) {
+          const staging = path.join(root, `checkpoint-${round}`);
+          await mkdir(path.join(staging, "src"), { recursive: true });
+          await writeFile(path.join(staging, filename), canonicalJson({ state, configDraft, documentView, activeCodeDigest, activeCompiledCode }));
+          for (const slot of state.assetSlots ?? []) {
+            const bytes = await readFile(path.join(assetRoot, slot.adoptedPath));
+            expect(sha256Hex(bytes)).toBe(slot.adoptedHash);
+            const target = path.join(staging, slot.adoptedPath);
+            await mkdir(path.dirname(target), { recursive: true });
+            await writeFile(target, bytes);
+          }
+          const { sourceRev } = await cas.snapshotSource(staging);
+          return { sourceRev, committedRevision: null };
+        } });
+        expect(sealed.ok).toBe(true);
+        const record = await creator.getCheckpointRecord(sealed.checkpointId!);
+        expect(record?.sourceRev).toMatch(/^[0-9a-f]{64}$/);
+        checkpoints.set(sealed.checkpointId!, {
+          checkpointId: sealed.checkpointId!, round, documentRevision: state.documentRevision,
+          sourceRev: record!.sourceRev!, codeDigest: activeCodeDigest,
+        });
+        return sealed.checkpointId!;
+      };
+
+      const loadCompiledRule = async (regressed: boolean) => {
+        const expected = regressed ? workCfg.makeRegressedRuleV3() : workCfg.makeHotSwapRuleV2();
+        const { ok, receipt, diagnostics } = await compiler.compileModule({
+          moduleId: expected.contract.id, sourcePath: `src/modules/${expected.contract.id}.ts`,
+          sourceCode: workCfg.ruleSource(regressed), contract: expected.contract as any,
+        });
+        expect(ok, JSON.stringify(diagnostics)).toBe(true);
+        // Execute the bundled fixture bytes that the receipt actually attests.
+        const rule = new Function(`${receipt!.compiledCode}\nreturn __pmExports.behaviorModule;`)() as RuntimeBehaviorModule<any>;
+        expect(rule.contract).toEqual(expected.contract);
+        return { rule, receipt: receipt! };
+      };
 
       const runRoundVerification = async (
         impactScope: EvolutionRoundRecord["impactScope"],
         forceFull = false,
       ) => {
         const contentIdentity = computeContentIdentityFromSession(session, activeCodeDigest);
-        return scheduler.executePlan({
+        const slot = session.getAssetSlot(workCfg.assetSlotId)!;
+        const bytes = await readFile(path.join(assetRoot, slot.adoptedPath));
+        const result = await scheduler.executePlan({
           suite,
           contentIdentity,
           seed: doc.seed ?? 42,
@@ -1262,11 +1320,27 @@ describe("Phase 3 — 25-Round Long-Evolution Mixed-Edit Regression Defense", ()
             forceFullIntegration: forceFull,
           },
           simulationDriver: simDriver,
-          browserDriver: emulatedBrowserDriver,
+          instantChecker: () => sha256Hex(bytes) === slot.adoptedHash
+            ? { ok: true, hardDefects: [] }
+            : { ok: false, hardDefects: ["Asset slot bytes differ from the document"] },
         });
+        if (result.plan.requiresFullBrowserIntegration) {
+          expect(result.passed).toBe(false);
+          expect(result.missingCoverage).toContain("missing_browser_integration_driver");
+        }
+        return { ...result, simulationPassed: result.simulationEvidence?.passed === true };
       };
 
-      const dispatchEdit = (
+      const prepareAsset = async (version: number) => {
+        const bytes = visualVariant(version);
+        const inspection = inspectGlbBuffer(bytes);
+        expect(inspection.triangleCount).toBe(inspectGlbBuffer(visualVariant(1)).triangleCount);
+        const adoptedPath = `assets/${workCfg.assetSlotId}-v${version}.glb`;
+        await writeFile(path.join(assetRoot, adoptedPath), bytes);
+        return { adoptedPath, adoptedHash: sha256Hex(bytes) };
+      };
+
+      const dispatchEdit = async (
         round: number,
         target: any,
         patch: Record<string, number | string | boolean>,
@@ -1274,17 +1348,37 @@ describe("Phase 3 — 25-Round Long-Evolution Mixed-Edit Regression Defense", ()
       ) => {
         const revBefore = session.getDocumentRevision();
         const opId = `evo-r${round}-${target.kind}`;
+        const goesThroughCreator = target.kind !== "asset_slot" && !Object.hasOwn(patch, "artRecipeId");
+        const applyPolicy = target.kind === "param" && session.getDeclaredParameters().some((param) =>
+          Object.hasOwn(patch, param.key) && param.applyPolicy === "next_restart") ? "next_restart" : "live";
+        let normalizedPatch = patch;
+        if (goesThroughCreator) {
+          const { result } = await creator.dispatchEditCommand({ operationId: opId, projectSessionEpoch: 1,
+            expectedDocumentRevision: creator.getDocumentRevision(), target, patch, applyPolicy, source });
+          expect(result.status, `CreatorSession round ${round}: ${result.reason}`).toBe("accepted");
+          normalizedPatch = result.normalizedPatch as typeof patch;
+          if (target.kind === "param") {
+            expect(creator.getSnapshot().documentView.values).toMatchObject(result.normalizedPatch!);
+          }
+        }
         const out = session.applyEditCommand({
           operationId: opId,
           projectSessionEpoch: 1,
           expectedDocumentRevision: revBefore,
           target,
-          patch,
-          applyPolicy: "live",
+          patch: normalizedPatch,
+          applyPolicy,
           source,
         });
         expect(out.result.status, `Round ${round} edit rejected: ${out.result.reason}`).toBe("accepted");
         expect(out.ack.ok).toBe(true);
+        if (goesThroughCreator) {
+          const ack = await creator.ackStageRevision({ projectSessionEpoch: 1, operationId: opId, ok: out.ack.ok,
+            ...(out.ack.entityId ? { entityId: out.ack.entityId } : {}), appliedRevision: creator.getDocumentRevision(),
+            appliedProps: out.ack.appliedProps, applyPolicy: out.ack.applyPolicy });
+          expect(ack.accepted, `Round ${round}: ${ack.reason} (${JSON.stringify(normalizedPatch)}, ${JSON.stringify(out.ack.appliedProps)})`).toBe(true);
+        }
+        if (applyPolicy === "next_restart") session.restart();
         return { opId, revBefore, revAfter: session.getDocumentRevision() };
       };
 
@@ -1318,202 +1412,177 @@ describe("Phase 3 — 25-Round Long-Evolution Mixed-Edit Regression Defense", ()
 
       let regressionDetectedRound: EvolutionRoundRecord | null = null;
       let assetHashBeforeRound17 = "";
+      let preRegressionCheckpointId = "";
 
       for (let round = 1; round <= 25; round += 1) {
         const revBefore = session.getDocumentRevision();
 
         if (round === 1) {
-          const { opId, revAfter } = dispatchEdit(round, { kind: "param" }, workCfg.paramSequence[0]!, "slider");
+          const { opId, revAfter } = await dispatchEdit(round, { kind: "param" }, workCfg.paramSequence[0]!, "slider");
           const ver = await runRoundVerification("declared_param");
           expect(ver.plan.routingMode).toBe("fast_controlled_replay");
-          expect(ver.passed).toBe(true);
-          ledger.push({ round, kind: "declared_param", operationId: opId, documentRevisionBefore: revBefore, documentRevisionAfter: revAfter, impactScope: "declared_param", verificationPassed: ver.passed, failedMilestones: [] });
+          expect(ver.simulationPassed).toBe(true);
+          ledger.push({ round, kind: "declared_param", operationId: opId, documentRevisionBefore: revBefore, documentRevisionAfter: revAfter, impactScope: "declared_param", verificationPassed: ver.simulationPassed, failedMilestones: [] });
         } else if (round === 2) {
           const edit = workCfg.entityEditSequence[0]!;
-          const { opId, revAfter } = dispatchEdit(round, edit.target, edit.patch, "stage_direct");
+          const { opId, revAfter } = await dispatchEdit(round, edit.target, edit.patch, "stage_direct");
           const ver = await runRoundVerification("object_prop");
           expect(ver.plan.routingMode).toBe("fast_controlled_replay");
-          expect(ver.passed).toBe(true);
-          ledger.push({ round, kind: "object_prop", operationId: opId, documentRevisionBefore: revBefore, documentRevisionAfter: revAfter, impactScope: "object_prop", verificationPassed: ver.passed, failedMilestones: [] });
+          expect(ver.simulationPassed).toBe(true);
+          ledger.push({ round, kind: "object_prop", operationId: opId, documentRevisionBefore: revBefore, documentRevisionAfter: revAfter, impactScope: "object_prop", verificationPassed: ver.simulationPassed, failedMilestones: [] });
         } else if (round === 3) {
           const recipeId = workCfg.artRecipes[0]!;
-          const { opId, revAfter } = dispatchEdit(round, { kind: "param" }, { artRecipeId: recipeId }, "inspector");
+          const { opId, revAfter } = await dispatchEdit(round, { kind: "param" }, { artRecipeId: recipeId }, "inspector");
           expect(session.getArtRecipe()?.id).toBe(recipeId);
           const ver = await runRoundVerification("declared_param");
-          expect(ver.passed).toBe(true);
-          ledger.push({ round, kind: "art_recipe_switch", operationId: opId, documentRevisionBefore: revBefore, documentRevisionAfter: revAfter, impactScope: "declared_param", verificationPassed: ver.passed, failedMilestones: [] });
+          expect(ver.simulationPassed).toBe(true);
+          ledger.push({ round, kind: "art_recipe_switch", operationId: opId, documentRevisionBefore: revBefore, documentRevisionAfter: revAfter, impactScope: "declared_param", verificationPassed: ver.simulationPassed, failedMilestones: [] });
         } else if (round === 4) {
-          const { opId, revAfter } = dispatchEdit(round, { kind: "param" }, workCfg.paramSequence[1]!, "slider");
+          const { opId, revAfter } = await dispatchEdit(round, { kind: "param" }, workCfg.paramSequence[1]!, "slider");
           const ver = await runRoundVerification("declared_param");
-          expect(ver.passed).toBe(true);
-          ledger.push({ round, kind: "declared_param", operationId: opId, documentRevisionBefore: revBefore, documentRevisionAfter: revAfter, impactScope: "declared_param", verificationPassed: ver.passed, failedMilestones: [] });
+          expect(ver.simulationPassed).toBe(true);
+          ledger.push({ round, kind: "declared_param", operationId: opId, documentRevisionBefore: revBefore, documentRevisionAfter: revAfter, impactScope: "declared_param", verificationPassed: ver.simulationPassed, failedMilestones: [] });
         } else if (round === 5) {
+          expect((await creator.undo()).result.status).toBe("accepted");
           const undone = session.undo();
           expect(undone?.result.status).toBe("accepted");
           const ver = await runRoundVerification("declared_param");
-          expect(ver.passed).toBe(true);
-          ledger.push({ round, kind: "undo", operationId: undone!.result.operationId, documentRevisionBefore: revBefore, documentRevisionAfter: session.getDocumentRevision(), impactScope: "declared_param", verificationPassed: ver.passed, failedMilestones: [] });
+          expect(ver.simulationPassed).toBe(true);
+          ledger.push({ round, kind: "undo", operationId: undone!.result.operationId, documentRevisionBefore: revBefore, documentRevisionAfter: session.getDocumentRevision(), impactScope: "declared_param", verificationPassed: ver.simulationPassed, failedMilestones: [] });
         } else if (round === 6) {
+          expect((await creator.redo()).result.status).toBe("accepted");
           const redone = session.redo();
           expect(redone?.result.status).toBe("accepted");
           const ver = await runRoundVerification("declared_param");
-          expect(ver.passed).toBe(true);
-          ledger.push({ round, kind: "redo", operationId: redone!.result.operationId, documentRevisionBefore: revBefore, documentRevisionAfter: session.getDocumentRevision(), impactScope: "declared_param", verificationPassed: ver.passed, failedMilestones: [] });
+          expect(ver.simulationPassed).toBe(true);
+          ledger.push({ round, kind: "redo", operationId: redone!.result.operationId, documentRevisionBefore: revBefore, documentRevisionAfter: session.getDocumentRevision(), impactScope: "declared_param", verificationPassed: ver.simulationPassed, failedMilestones: [] });
         } else if (round === 7) {
-          const hashV2 = sha256Hex(`${workCfg.assetSlotId}-v2`);
-          const { opId, revAfter } = dispatchEdit(
+          const patch = await prepareAsset(2);
+          const trace = suite.milestones.find((milestone) => milestone.milestone === "core_action")!.actionTrace;
+          const replay = async () => (await simDriver.runMilestones({ suite, milestones: suite.milestones.filter((milestone) => milestone.milestone === "core_action"), seed: trace.seed }))[0];
+          const beforeVisualAdoption = await replay();
+          const { opId, revAfter } = await dispatchEdit(
             round,
             { kind: "asset_slot", slotId: workCfg.assetSlotId },
-            { adoptedPath: `assets/${workCfg.assetSlotId}-v2.glb`, adoptedHash: hashV2 },
+            patch,
             "inspector",
           );
-          expect(session.getAssetSlot(workCfg.assetSlotId)?.adoptedHash).toBe(hashV2);
-          assetHashBeforeRound17 = hashV2;
+          expect(session.getAssetSlot(workCfg.assetSlotId)?.adoptedHash).toBe(patch.adoptedHash);
+          assetHashBeforeRound17 = patch.adoptedHash;
+          const afterVisualAdoption = await replay();
+          expect(afterVisualAdoption?.events).toEqual(beforeVisualAdoption?.events);
+          expect(afterVisualAdoption?.metrics.moduleMetrics).toEqual(beforeVisualAdoption?.metrics.moduleMetrics);
           const ver = await runRoundVerification("asset_slot");
           expect(ver.plan.routingMode).toBe("controlled_asset_contract");
-          expect(ver.passed).toBe(true);
-          ledger.push({ round, kind: "asset_slot_adopt", operationId: opId, documentRevisionBefore: revBefore, documentRevisionAfter: revAfter, impactScope: "asset_slot", verificationPassed: ver.passed, failedMilestones: [] });
+          expect(ver.simulationPassed).toBe(true);
+          ledger.push({ round, kind: "asset_slot_adopt", operationId: opId, documentRevisionBefore: revBefore, documentRevisionAfter: revAfter, impactScope: "asset_slot", verificationPassed: ver.simulationPassed, failedMilestones: [] });
         } else if (round === 8) {
-          const checkpointId = `chk-r8-${doc.projectId}`;
-          checkpoints.set(checkpointId, {
-            checkpointId,
-            round,
-            documentRevision: session.getDocumentRevision(),
-            sessionSnapshot: session.snapshot(),
-            ruleModule: activeRule,
-            codeDigest: activeCodeDigest,
-          });
+          const checkpointId = await sealCheckpoint(round);
           const ver = await runRoundVerification("declared_param");
-          expect(ver.passed).toBe(true);
-          ledger.push({ round, kind: "checkpoint_seal", operationId: checkpointId, documentRevisionBefore: revBefore, documentRevisionAfter: session.getDocumentRevision(), impactScope: "declared_param", checkpointId, verificationPassed: ver.passed, failedMilestones: [] });
+          expect(ver.simulationPassed).toBe(true);
+          ledger.push({ round, kind: "checkpoint_seal", operationId: checkpointId, documentRevisionBefore: revBefore, documentRevisionAfter: session.getDocumentRevision(), impactScope: "declared_param", checkpointId, verificationPassed: ver.simulationPassed, failedMilestones: [] });
         } else if (round === 9) {
           const edit = workCfg.entityEditSequence[1]!;
-          const { opId, revAfter } = dispatchEdit(round, edit.target, edit.patch, "stage_direct");
+          const { opId, revAfter } = await dispatchEdit(round, edit.target, edit.patch, "stage_direct");
           const ver = await runRoundVerification("object_prop");
-          expect(ver.passed).toBe(true);
-          ledger.push({ round, kind: "object_prop", operationId: opId, documentRevisionBefore: revBefore, documentRevisionAfter: revAfter, impactScope: "object_prop", verificationPassed: ver.passed, failedMilestones: [] });
+          expect(ver.simulationPassed).toBe(true);
+          ledger.push({ round, kind: "object_prop", operationId: opId, documentRevisionBefore: revBefore, documentRevisionAfter: revAfter, impactScope: "object_prop", verificationPassed: ver.simulationPassed, failedMilestones: [] });
         } else if (round === 10) {
-          const nextRule = workCfg.makeHotSwapRuleV2();
-          const compiled = await compiler.compileModule({
-            moduleId: nextRule.contract.id,
-            sourcePath: `src/modules/${nextRule.contract.id}.ts`,
-            sourceCode: `export const version = "${nextRule.contract.version}";`,
-            contract: nextRule.contract as any,
-          });
-          expect(compiled.ok).toBe(true);
+          const { rule: nextRule, receipt } = await loadCompiledRule(false);
           const swap = session.hotSwapModule(nextRule);
           expect(swap.status).toBe("migrated");
           activeRule = nextRule;
-          activeCodeDigest = compiled.receipt!.sourceDigest;
+          activeCodeDigest = receipt.compiledCodeDigest;
+          activeCompiledCode = receipt.compiledCode;
           const ver = await runRoundVerification("behavior_code");
           expect(ver.plan.routingMode).toBe("full_integration");
-          expect(ver.passed).toBe(true);
-          ledger.push({ round, kind: "behavior_hot_swap", operationId: `hotswap-r10`, documentRevisionBefore: revBefore, documentRevisionAfter: session.getDocumentRevision(), impactScope: "behavior_code", moduleReceiptId: compiled.receipt!.receiptId, verificationPassed: ver.passed, failedMilestones: [] });
+          expect(ver.simulationPassed).toBe(true);
+          ledger.push({ round, kind: "behavior_hot_swap", operationId: `hotswap-r10`, documentRevisionBefore: revBefore, documentRevisionAfter: session.getDocumentRevision(), impactScope: "behavior_code", moduleReceiptId: receipt.receiptId, verificationPassed: ver.simulationPassed, failedMilestones: [] });
         } else if (round === 11) {
-          const { opId, revAfter } = dispatchEdit(round, { kind: "param" }, workCfg.paramSequence[2]!, "slider");
+          const { opId, revAfter } = await dispatchEdit(round, { kind: "param" }, workCfg.paramSequence[2]!, "slider");
           const ver = await runRoundVerification("declared_param");
-          expect(ver.passed).toBe(true);
-          ledger.push({ round, kind: "declared_param", operationId: opId, documentRevisionBefore: revBefore, documentRevisionAfter: revAfter, impactScope: "declared_param", verificationPassed: ver.passed, failedMilestones: [] });
+          expect(ver.simulationPassed).toBe(true);
+          ledger.push({ round, kind: "declared_param", operationId: opId, documentRevisionBefore: revBefore, documentRevisionAfter: revAfter, impactScope: "declared_param", verificationPassed: ver.simulationPassed, failedMilestones: [] });
         } else if (round === 12) {
           const edit = workCfg.entityEditSequence[2]!;
-          const { opId, revAfter } = dispatchEdit(round, edit.target, edit.patch, "chat");
+          const { opId, revAfter } = await dispatchEdit(round, edit.target, edit.patch, "chat");
           const ver = await runRoundVerification("object_prop");
-          expect(ver.passed).toBe(true);
-          ledger.push({ round, kind: "object_prop", operationId: opId, documentRevisionBefore: revBefore, documentRevisionAfter: revAfter, impactScope: "object_prop", verificationPassed: ver.passed, failedMilestones: [] });
+          expect(ver.simulationPassed).toBe(true);
+          ledger.push({ round, kind: "object_prop", operationId: opId, documentRevisionBefore: revBefore, documentRevisionAfter: revAfter, impactScope: "object_prop", verificationPassed: ver.simulationPassed, failedMilestones: [] });
         } else if (round === 13) {
+          expect((await creator.undo()).result.status).toBe("accepted");
           const undone = session.undo();
           expect(undone?.result.status).toBe("accepted");
           const ver = await runRoundVerification("object_prop");
-          expect(ver.passed).toBe(true);
-          ledger.push({ round, kind: "undo", operationId: undone!.result.operationId, documentRevisionBefore: revBefore, documentRevisionAfter: session.getDocumentRevision(), impactScope: "object_prop", verificationPassed: ver.passed, failedMilestones: [] });
+          expect(ver.simulationPassed).toBe(true);
+          ledger.push({ round, kind: "undo", operationId: undone!.result.operationId, documentRevisionBefore: revBefore, documentRevisionAfter: session.getDocumentRevision(), impactScope: "object_prop", verificationPassed: ver.simulationPassed, failedMilestones: [] });
         } else if (round === 14) {
           const recipeId = workCfg.artRecipes[1]!;
-          const { opId, revAfter } = dispatchEdit(round, { kind: "param" }, { artRecipeId: recipeId }, "inspector");
+          const { opId, revAfter } = await dispatchEdit(round, { kind: "param" }, { artRecipeId: recipeId }, "inspector");
           expect(session.getArtRecipe()?.id).toBe(recipeId);
           const ver = await runRoundVerification("declared_param");
-          expect(ver.passed).toBe(true);
-          ledger.push({ round, kind: "art_recipe_switch", operationId: opId, documentRevisionBefore: revBefore, documentRevisionAfter: revAfter, impactScope: "declared_param", verificationPassed: ver.passed, failedMilestones: [] });
+          expect(ver.simulationPassed).toBe(true);
+          ledger.push({ round, kind: "art_recipe_switch", operationId: opId, documentRevisionBefore: revBefore, documentRevisionAfter: revAfter, impactScope: "declared_param", verificationPassed: ver.simulationPassed, failedMilestones: [] });
         } else if (round === 15) {
-          const { opId, revAfter } = dispatchEdit(round, { kind: "param" }, workCfg.paramSequence[3]!, "slider");
+          const { opId, revAfter } = await dispatchEdit(round, { kind: "param" }, workCfg.paramSequence[3]!, "slider");
           const ver = await runRoundVerification("declared_param");
-          expect(ver.passed).toBe(true);
-          ledger.push({ round, kind: "declared_param", operationId: opId, documentRevisionBefore: revBefore, documentRevisionAfter: revAfter, impactScope: "declared_param", verificationPassed: ver.passed, failedMilestones: [] });
+          expect(ver.simulationPassed).toBe(true);
+          ledger.push({ round, kind: "declared_param", operationId: opId, documentRevisionBefore: revBefore, documentRevisionAfter: revAfter, impactScope: "declared_param", verificationPassed: ver.simulationPassed, failedMilestones: [] });
         } else if (round === 16) {
-          const checkpointId = `chk-r16-${doc.projectId}`;
-          checkpoints.set(checkpointId, {
-            checkpointId,
-            round,
-            documentRevision: session.getDocumentRevision(),
-            sessionSnapshot: session.snapshot(),
-            ruleModule: activeRule,
-            codeDigest: activeCodeDigest,
-          });
+          const checkpointId = await sealCheckpoint(round);
           const ver = await runRoundVerification("declared_param");
-          expect(ver.passed).toBe(true);
-          ledger.push({ round, kind: "checkpoint_seal", operationId: checkpointId, documentRevisionBefore: revBefore, documentRevisionAfter: session.getDocumentRevision(), impactScope: "declared_param", checkpointId, verificationPassed: ver.passed, failedMilestones: [] });
+          expect(ver.simulationPassed).toBe(true);
+          ledger.push({ round, kind: "checkpoint_seal", operationId: checkpointId, documentRevisionBefore: revBefore, documentRevisionAfter: session.getDocumentRevision(), impactScope: "declared_param", checkpointId, verificationPassed: ver.simulationPassed, failedMilestones: [] });
         } else if (round === 17) {
-          const hashV3 = sha256Hex(`${workCfg.assetSlotId}-v3`);
-          const { opId, revAfter } = dispatchEdit(
+          const patch = await prepareAsset(3);
+          const { opId, revAfter } = await dispatchEdit(
             round,
             { kind: "asset_slot", slotId: workCfg.assetSlotId },
-            { adoptedPath: `assets/${workCfg.assetSlotId}-v3.glb`, adoptedHash: hashV3 },
+            patch,
             "inspector",
           );
-          expect(session.getAssetSlot(workCfg.assetSlotId)?.adoptedHash).toBe(hashV3);
+          expect(session.getAssetSlot(workCfg.assetSlotId)?.adoptedHash).toBe(patch.adoptedHash);
           const ver = await runRoundVerification("asset_slot");
-          expect(ver.passed).toBe(true);
-          ledger.push({ round, kind: "asset_slot_adopt", operationId: opId, documentRevisionBefore: revBefore, documentRevisionAfter: revAfter, impactScope: "asset_slot", verificationPassed: ver.passed, failedMilestones: [] });
+          expect(ver.simulationPassed).toBe(true);
+          ledger.push({ round, kind: "asset_slot_adopt", operationId: opId, documentRevisionBefore: revBefore, documentRevisionAfter: revAfter, impactScope: "asset_slot", verificationPassed: ver.simulationPassed, failedMilestones: [] });
         } else if (round === 18) {
           const undone = session.undo();
           expect(undone?.result.status).toBe("accepted");
           expect(session.getAssetSlot(workCfg.assetSlotId)?.adoptedHash).toBe(assetHashBeforeRound17);
           const ver = await runRoundVerification("asset_slot");
-          expect(ver.passed).toBe(true);
-          ledger.push({ round, kind: "undo", operationId: undone!.result.operationId, documentRevisionBefore: revBefore, documentRevisionAfter: session.getDocumentRevision(), impactScope: "asset_slot", verificationPassed: ver.passed, failedMilestones: [] });
+          expect(ver.simulationPassed).toBe(true);
+          ledger.push({ round, kind: "undo", operationId: undone!.result.operationId, documentRevisionBefore: revBefore, documentRevisionAfter: session.getDocumentRevision(), impactScope: "asset_slot", verificationPassed: ver.simulationPassed, failedMilestones: [] });
         } else if (round === 19) {
-          const { opId, revAfter } = dispatchEdit(round, { kind: "param" }, workCfg.paramSequence[4]!, "slider");
+          const { opId, revAfter } = await dispatchEdit(round, { kind: "param" }, workCfg.paramSequence[4]!, "slider");
           const ver = await runRoundVerification("declared_param");
-          expect(ver.passed).toBe(true);
-          ledger.push({ round, kind: "declared_param", operationId: opId, documentRevisionBefore: revBefore, documentRevisionAfter: revAfter, impactScope: "declared_param", verificationPassed: ver.passed, failedMilestones: [] });
+          expect(ver.simulationPassed).toBe(true);
+          ledger.push({ round, kind: "declared_param", operationId: opId, documentRevisionBefore: revBefore, documentRevisionAfter: revAfter, impactScope: "declared_param", verificationPassed: ver.simulationPassed, failedMilestones: [] });
         } else if (round === 20) {
           const edit = workCfg.entityEditSequence[3]!;
-          const { opId, revAfter } = dispatchEdit(round, edit.target, edit.patch, "stage_direct");
+          const { opId, revAfter } = await dispatchEdit(round, edit.target, edit.patch, "stage_direct");
           const ver = await runRoundVerification("object_prop");
-          expect(ver.passed).toBe(true);
-          ledger.push({ round, kind: "object_prop", operationId: opId, documentRevisionBefore: revBefore, documentRevisionAfter: revAfter, impactScope: "object_prop", verificationPassed: ver.passed, failedMilestones: [] });
+          expect(ver.simulationPassed).toBe(true);
+          ledger.push({ round, kind: "object_prop", operationId: opId, documentRevisionBefore: revBefore, documentRevisionAfter: revAfter, impactScope: "object_prop", verificationPassed: ver.simulationPassed, failedMilestones: [] });
         } else if (round === 21) {
-          const checkpointId = `chk-r21-safe-${doc.projectId}`;
-          checkpoints.set(checkpointId, {
-            checkpointId,
-            round,
-            documentRevision: session.getDocumentRevision(),
-            sessionSnapshot: session.snapshot(),
-            ruleModule: activeRule,
-            codeDigest: activeCodeDigest,
-          });
+          const checkpointId = await sealCheckpoint(round);
+          preRegressionCheckpointId = checkpointId;
           const ver = await runRoundVerification("declared_param");
-          expect(ver.passed).toBe(true);
-          ledger.push({ round, kind: "checkpoint_seal", operationId: checkpointId, documentRevisionBefore: revBefore, documentRevisionAfter: session.getDocumentRevision(), impactScope: "declared_param", checkpointId, verificationPassed: ver.passed, failedMilestones: [] });
+          expect(ver.simulationPassed).toBe(true);
+          ledger.push({ round, kind: "checkpoint_seal", operationId: checkpointId, documentRevisionBefore: revBefore, documentRevisionAfter: session.getDocumentRevision(), impactScope: "declared_param", checkpointId, verificationPassed: ver.simulationPassed, failedMilestones: [] });
         } else if (round === 22) {
           // Deliberate regression injection via behavior module hot-swap!
-          const brokenRule = workCfg.makeRegressedRuleV3();
-          const compiled = await compiler.compileModule({
-            moduleId: brokenRule.contract.id,
-            sourcePath: `src/modules/${brokenRule.contract.id}.ts`,
-            sourceCode: `export const version = "${brokenRule.contract.version}"; /* regressed */`,
-            contract: brokenRule.contract as any,
-          });
-          expect(compiled.ok).toBe(true);
+          const { rule: brokenRule, receipt } = await loadCompiledRule(true);
           const swap = session.hotSwapModule(brokenRule);
           expect(swap.status).toBe("migrated");
           activeRule = brokenRule;
-          activeCodeDigest = compiled.receipt!.sourceDigest;
+          activeCodeDigest = receipt.compiledCodeDigest;
+          activeCompiledCode = receipt.compiledCode;
 
           const ver = await runRoundVerification("behavior_code");
           const failedMilestones = (ver.simulationEvidence?.milestoneResults ?? [])
             .filter((m) => m.status === "failed")
             .map((m) => m.milestone);
-          expect(ver.passed).toBe(false);
+          expect(ver.simulationPassed).toBe(false);
           expect(failedMilestones).toContain("success");
 
           const regressedReport = buildFourLayerQualificationReport({
@@ -1540,24 +1609,35 @@ describe("Phase 3 — 25-Round Long-Evolution Mixed-Edit Regression Defense", ()
             documentRevisionBefore: revBefore,
             documentRevisionAfter: session.getDocumentRevision(),
             impactScope: "behavior_code",
-            moduleReceiptId: compiled.receipt!.receiptId,
-            verificationPassed: ver.passed,
+            moduleReceiptId: receipt.receiptId,
+            verificationPassed: ver.simulationPassed,
             failedMilestones,
           };
           regressionDetectedRound = record;
           ledger.push(record);
         } else if (round === 23) {
           // Roll back cleanly to the sealed pre-regression checkpoint!
-          const safe = checkpoints.get(`chk-r21-safe-${doc.projectId}`)!;
+          const safe = checkpoints.get(preRegressionCheckpointId)!;
           expect(safe).toBeDefined();
-          const revertSwap = session.hotSwapModule(safe.ruleModule);
-          expect(revertSwap.status).toBe("migrated");
-          session.restore(safe.sessionSnapshot);
-          activeRule = safe.ruleModule;
+          session.step();
+          await cas.verifySealedSource(safe.sourceRev);
+          const checkpointBytes = await cas.readSourceFile(safe.sourceRev, "src/runtime-checkpoint.json");
+          expect(checkpointBytes).not.toBeNull();
+          const checkpoint = JSON.parse(checkpointBytes!) as { state: RuntimeSessionSnapshot; activeCodeDigest: string; activeCompiledCode: string };
+          expect(checkpoint.activeCodeDigest).toBe(safe.codeDigest);
+          expect(sha256Hex(checkpoint.activeCompiledCode)).toBe(safe.codeDigest);
+          activeRule = new Function(`${checkpoint.activeCompiledCode}\nreturn __pmExports.behaviorModule;`)() as RuntimeBehaviorModule<any>;
+          expect(session.hotSwapModule(activeRule).status).toBe("migrated");
+          session.restore(checkpoint.state);
+          const { documentRevision, activeRuntimeRevision, ...restored } = session.snapshot();
+          expect({ ...restored, documentRevision: checkpoint.state.documentRevision, activeRuntimeRevision: checkpoint.state.activeRuntimeRevision }).toEqual(checkpoint.state);
+          expect(documentRevision).toBeGreaterThan(revBefore);
+          expect(activeRuntimeRevision).toBe(documentRevision);
           activeCodeDigest = safe.codeDigest;
+          activeCompiledCode = checkpoint.activeCompiledCode;
 
           const ver = await runRoundVerification("behavior_code", true);
-          expect(ver.passed).toBe(true);
+          expect(ver.simulationPassed).toBe(true);
           ledger.push({
             round,
             kind: "checkpoint_rollback",
@@ -1566,27 +1646,19 @@ describe("Phase 3 — 25-Round Long-Evolution Mixed-Edit Regression Defense", ()
             documentRevisionAfter: session.getDocumentRevision(),
             impactScope: "behavior_code",
             checkpointId: safe.checkpointId,
-            verificationPassed: ver.passed,
+            verificationPassed: ver.simulationPassed,
             failedMilestones: [],
           });
         } else if (round === 24) {
-          const { opId, revAfter } = dispatchEdit(round, { kind: "param" }, workCfg.paramSequence[5]!, "slider");
+          const { opId, revAfter } = await dispatchEdit(round, { kind: "param" }, workCfg.paramSequence[5]!, "slider");
           const ver = await runRoundVerification("declared_param");
-          expect(ver.passed).toBe(true);
-          ledger.push({ round, kind: "declared_param", operationId: opId, documentRevisionBefore: revBefore, documentRevisionAfter: revAfter, impactScope: "declared_param", verificationPassed: ver.passed, failedMilestones: [] });
+          expect(ver.simulationPassed).toBe(true);
+          ledger.push({ round, kind: "declared_param", operationId: opId, documentRevisionBefore: revBefore, documentRevisionAfter: revAfter, impactScope: "declared_param", verificationPassed: ver.simulationPassed, failedMilestones: [] });
         } else if (round === 25) {
-          const checkpointId = `chk-r25-final-${doc.projectId}`;
-          checkpoints.set(checkpointId, {
-            checkpointId,
-            round,
-            documentRevision: session.getDocumentRevision(),
-            sessionSnapshot: session.snapshot(),
-            ruleModule: activeRule,
-            codeDigest: activeCodeDigest,
-          });
+          const checkpointId = await sealCheckpoint(round);
           const ver = await runRoundVerification("behavior_code", true);
-          expect(ver.passed).toBe(true);
-          ledger.push({ round, kind: "checkpoint_seal", operationId: checkpointId, documentRevisionBefore: revBefore, documentRevisionAfter: session.getDocumentRevision(), impactScope: "behavior_code", checkpointId, verificationPassed: ver.passed, failedMilestones: [] });
+          expect(ver.simulationPassed).toBe(true);
+          ledger.push({ round, kind: "checkpoint_seal", operationId: checkpointId, documentRevisionBefore: revBefore, documentRevisionAfter: session.getDocumentRevision(), impactScope: "behavior_code", checkpointId, verificationPassed: ver.simulationPassed, failedMilestones: [] });
         }
 
         assertDocumentInvariants(session, 0);
@@ -1598,13 +1670,13 @@ describe("Phase 3 — 25-Round Long-Evolution Mixed-Edit Regression Defense", ()
       expect(regressionDetectedRound!.round).toBe(22);
       expect(regressionDetectedRound!.operationId).toBe("inject-regressed-rule-r22");
       expect(regressionDetectedRound!.moduleReceiptId).toMatch(/^[0-9a-f]{64}$/);
+      expect(regressionDetectedRound!.documentRevisionBefore).toBe(checkpoints.get(preRegressionCheckpointId)!.documentRevision);
+      expect(regressionDetectedRound!.documentRevisionAfter).toBe(regressionDetectedRound!.documentRevisionBefore + 1);
       expect(regressionDetectedRound!.verificationPassed).toBe(false);
       // Every round other than the deliberate injection at Round 22 passed!
       expect(ledger.filter((r) => r.round !== 22).every((r) => r.verificationPassed)).toBe(true);
 
-      // Final 4-layer qualification report with desktop dual-viewport emulation ONLY:
-      // MUST accurately report engineering + explicit_requirements passed while target_device_budget is
-      // unverified_on_target_device and human_preference is unverified (never falsely claiming real-device pass)!
+      // The fixture provides deterministic simulation evidence; browser and device coverage remain unverified.
       const finalIdentity = computeContentIdentityFromSession(session, activeCodeDigest);
       const finalVer = await scheduler.executePlan({
         suite,
@@ -1616,15 +1688,21 @@ describe("Phase 3 — 25-Round Long-Evolution Mixed-Edit Regression Defense", ()
           forceFullIntegration: true,
         },
         simulationDriver: simDriver,
-        browserDriver: emulatedBrowserDriver,
       });
-      expect(finalVer.passed).toBe(true);
+      expect(finalVer.passed).toBe(false);
+      expect(finalVer.missingCoverage).toContain("missing_browser_integration_driver");
+      expect(finalVer.simulationEvidence?.passed).toBe(true);
+      const reopened = await openCreator();
+      expect(reopened.getSnapshot().documentView).toEqual(creator.getSnapshot().documentView);
+      expect(reopened.getSnapshot().undoCount).toBe(creator.getSnapshot().undoCount);
+      reopened.close();
+      creator.close();
       // Identical inputs from Round 25 hit the content-addressed verification cache!
       expect(finalVer.cacheHits).toBeGreaterThanOrEqual(1);
 
       const finalQualification = buildFourLayerQualificationReport({
         projectId: doc.projectId,
-        checkpointId: `chk-r25-final-${doc.projectId}`,
+        checkpointId: ledger.at(-1)!.checkpointId!,
         contentIdentity: finalIdentity,
         engineering: {
           buildSucceeded: true,
@@ -1665,7 +1743,8 @@ describe("Phase 3 — 25-Round Long-Evolution Mixed-Edit Regression Defense", ()
         humanPreference: null,
       });
 
-      expect(finalQualification.layers.engineering_runnable.status).toBe("passed");
+      expect(finalQualification.layers.engineering_runnable.coverageScope).toBe("simulation_only");
+      expect(finalQualification.layers.engineering_runnable.fullBrowserIntegrationVerified).toBe(false);
       expect(finalQualification.layers.explicit_requirements.status).toBe("passed");
       expect(finalQualification.layers.target_device_budget.status).toBe("unverified_on_target_device");
       expect(finalQualification.layers.human_preference.status).toBe("unverified");

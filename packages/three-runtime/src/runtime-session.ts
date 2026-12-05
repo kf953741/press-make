@@ -409,6 +409,7 @@ export interface RuntimeSessionSnapshot {
   readonly pendingRestartParams: Record<string, RuntimeEditablePropValue>;
   readonly pendingRestartEntities: Record<string, Record<string, RuntimeEditablePropValue>>;
   readonly bufferedActions: Record<string, RuntimeInputActionFrameEvent>;
+  readonly inputRecording?: RuntimeInputRecording;
   readonly moduleSnapshots: Record<string, RuntimeVersionedModuleState>;
   readonly effectsState: {
     readonly totalEmitted: number;
@@ -419,6 +420,7 @@ export interface RuntimeSessionSnapshot {
     readonly mispressCount: number;
     readonly bufferedInputHits: number;
     readonly pendingInputTick: number | null;
+    readonly history?: readonly RuntimeSimulationEvent[];
   };
   readonly documentParams?: Record<string, RuntimeEditablePropValue>;
   readonly documentEntityProps?: Record<string, Record<string, RuntimeEditablePropValue>>;
@@ -428,6 +430,14 @@ export interface RuntimeSessionSnapshot {
   readonly pendingModuleContracts?: readonly RuntimeBehaviorModuleContract[];
   readonly undoStack?: readonly SessionUndoRecord[];
   readonly redoStack?: readonly SessionUndoRecord[];
+}
+
+interface RuntimeInputRecording {
+  readonly active: boolean;
+  readonly events: readonly RuntimeInputActionFrameEvent[];
+  readonly seed: number;
+  readonly fixedDt: number;
+  readonly startTick: number;
 }
 
 export interface RuntimeStepResult {
@@ -441,6 +451,7 @@ export interface RuntimeReplayOptions {
   readonly paramOverrides?: Readonly<Record<string, RuntimeEditablePropValue>>;
   readonly entityPropOverrides?: Readonly<Record<string, Readonly<Record<string, RuntimeEditablePropValue>>>>;
   readonly artRecipeId?: string;
+  readonly inspectFinalSession?: (session: RuntimeSession) => void;
 }
 
 export interface RuntimeReplayResult {
@@ -648,6 +659,20 @@ export class SemanticInputController {
     }
   }
 
+  captureRecording(): RuntimeInputRecording | undefined {
+    if (!this.recording && this.recordedEvents.length === 0) return undefined;
+    return { active: this.recording, events: deepCloneJson(this.recordedEvents), seed: this.traceSeed,
+      fixedDt: this.traceFixedDt, startTick: this.recordingStartTick };
+  }
+
+  restoreRecording(snapshot: RuntimeInputRecording): void {
+    this.recording = snapshot.active;
+    this.recordedEvents = snapshot.events.map((event) => ({ ...event }));
+    this.traceSeed = snapshot.seed;
+    this.traceFixedDt = snapshot.fixedDt;
+    this.recordingStartTick = snapshot.startTick;
+  }
+
   startRecording(seed: number, fixedDt: number): void {
     this.recording = true;
     this.traceSeed = seed;
@@ -773,11 +798,12 @@ export class RuntimeEffectsBus {
       latencyMax: this.latencyMax,
       mispressCount: this.mispressCount,
       pendingInputTick: this.pendingInputTick,
+      history: deepCloneJson(this.history),
     };
   }
 
   restoreState(state: RuntimeSessionSnapshot["effectsState"]): void {
-    this.history.length = 0;
+    this.history.splice(0, this.history.length, ...deepCloneJson(state.history?.slice(-this.maxHistory) ?? []));
     this.eventCounts.clear();
     for (const [k, v] of Object.entries(state.eventCounts)) {
       this.eventCounts.set(k, v);
@@ -1323,6 +1349,11 @@ export class RuntimeSession {
     return this.documentRevision;
   }
 
+  hasScene(sceneId: string, entityId?: string): boolean {
+    return this.document?.entities?.some((entity) => entity.sceneId === sceneId &&
+      (entityId === undefined || entity.entityId === entityId)) ?? false;
+  }
+
   getProjectSessionEpoch(): number {
     return this.projectSessionEpoch;
   }
@@ -1389,6 +1420,23 @@ export class RuntimeSession {
         ack: { ok: false, operationId: command.operationId, appliedRevision: this.documentRevision, appliedProps: {}, applyPolicy: command.applyPolicy ?? "live", error: String(error) },
       };
     } finally { this.busy = false; }
+  }
+
+  applyEditCommandsAtomically(commands: readonly RuntimeEditCommand[]): RuntimeEditDispatchOutcome[] {
+    if (this.busy) throw new Error("Cannot apply an edit batch during a runtime callback");
+    const before = this.snapshot();
+    try {
+      return commands.map((command) => {
+        const outcome = this.applyEditCommand(command);
+        if (outcome.result.status !== "accepted" || !outcome.ack.ok) {
+          throw new Error(`Edit "${command.operationId}" rejected: ${outcome.result.reason ?? outcome.ack.error}`);
+        }
+        return outcome;
+      });
+    } catch (error) {
+      this.restoreCheckpoint(before, true);
+      throw error;
+    }
   }
 
   private dispatchEditCommand(command: RuntimeEditCommand, internal = false): RuntimeEditDispatchOutcome {
@@ -2071,6 +2119,7 @@ export class RuntimeSession {
       pendingRestartEntities[eid] = Object.fromEntries(map.entries());
     }
     const effectsState = this.effects.captureState();
+    const inputRecording = this.input.captureRecording();
 
     return {
       schemaVersion: 1,
@@ -2087,6 +2136,7 @@ export class RuntimeSession {
       pendingRestartParams: Object.fromEntries(this.pendingRestartParams.entries()),
       pendingRestartEntities,
       bufferedActions: this.input.captureBuffer(),
+      ...(inputRecording ? { inputRecording } : {}),
       moduleSnapshots,
       effectsState: {
         ...effectsState,
@@ -2158,6 +2208,7 @@ export class RuntimeSession {
       this.pendingRestartEntities.set(eid, new Map(Object.entries(props)));
     }
     this.input.restoreBuffer(snapshot.bufferedActions, snapshot.tick);
+    if (snapshot.inputRecording) this.input.restoreRecording(snapshot.inputRecording);
     this.input.setBufferedInputHits(snapshot.effectsState.bufferedInputHits);
     this.effects.restoreState(snapshot.effectsState);
 
@@ -2249,6 +2300,16 @@ export class RuntimeSession {
     label: string = milestone,
     bookmarkId?: string,
   ): RuntimeReplayBookmark {
+    const bookmark = this.captureBookmark(milestone, label, bookmarkId);
+    this.bookmarks.set(bookmark.bookmarkId, deepCloneJson(bookmark));
+    return bookmark;
+  }
+
+  captureBookmark(
+    milestone: RuntimeReplayMilestoneKind,
+    label: string = milestone,
+    bookmarkId?: string,
+  ): RuntimeReplayBookmark {
     const snap = this.snapshot();
     const id = bookmarkId ?? `bm-${milestone}-t${snap.tick}`;
     const bookmark: RuntimeReplayBookmark = {
@@ -2267,7 +2328,6 @@ export class RuntimeSession {
       moduleSnapshots: deepCloneJson(snap.moduleSnapshots),
       sessionSnapshot: deepCloneJson(snap),
     };
-    this.bookmarks.set(id, deepCloneJson(bookmark));
     return deepCloneJson(bookmark);
   }
 
@@ -2291,48 +2351,7 @@ export class RuntimeSession {
         actionTrace.events.length > 20_000 || !Number.isFinite(actionTrace.fixedDt) || actionTrace.fixedDt <= 0 || actionTrace.fixedDt > 0.1 || actionTrace.seed !== bookmark.seed) throw new Error("Invalid replay trace or seed mismatch");
     if (!this.getVerificationPolicy().allowDeterministicReplay) throw new Error("opaque_unknown modules cannot be deterministically replayed");
 
-    // Run replay in a fresh isolated twin session using the exact same document and modules.
-    const twin = new RuntimeSession({
-      projectSessionEpoch: this.projectSessionEpoch,
-      enforceEpoch: false,
-      enforceRevision: false,
-      freezePresenterState: false,
-    });
-    const loadedModules = this.moduleOrder.map((id) => this.modules.get(id)!);
-    // Initialize registries without invoking module init (which can own presentation resources).
-    const registryModules = loadedModules.map((mod) => ({ ...mod, init: () => mod.restore(deepCloneJson(bookmark.moduleSnapshots[mod.contract.id]!)) }));
-    twin.load({ ...this.document!, paramValues: {}, behaviorModules: [] }, registryModules);
-    for (const mod of loadedModules) twin.modules.set(mod.contract.id, mod);
-    for (const [id, mod] of this.pendingRestartModules) twin.pendingRestartModules.set(id, mod);
-
-    const bookmarkSnapshot: RuntimeSessionSnapshot = {
-      schemaVersion: 1,
-      projectId: this.document!.projectId,
-      tick: bookmark.tick,
-      elapsedSec: bookmark.elapsedSec,
-      seed: bookmark.seed,
-      rngState: bookmark.rngState,
-      documentRevision: bookmark.documentRevision,
-      activeRuntimeRevision: bookmark.documentRevision,
-      ...(bookmark.artRecipeId ? { artRecipeId: bookmark.artRecipeId } : {}),
-      paramValues: deepCloneJson(bookmark.paramValues),
-      entityProps: deepCloneJson(bookmark.entityProps),
-      pendingRestartParams: {},
-      pendingRestartEntities: {},
-      bufferedActions: {},
-      moduleSnapshots: deepCloneJson(bookmark.moduleSnapshots),
-      effectsState: {
-        totalEmitted: 0,
-        eventCounts: {},
-        latencySamples: 0,
-        latencySum: 0,
-        latencyMax: 0,
-        mispressCount: 0,
-        bufferedInputHits: 0,
-        pendingInputTick: null,
-      },
-    };
-    twin.restoreCheckpoint(bookmark.sessionSnapshot ?? bookmarkSnapshot, true);
+    const twin = this.forkFromBookmark(bookmark);
 
     if (options.artRecipeId) {
       const outcome = twin.applyEditCommand({
@@ -2396,7 +2415,7 @@ export class RuntimeSession {
       }
     }
 
-    return {
+    const result: RuntimeReplayResult = {
       bookmarkId: bookmark.bookmarkId,
       startTick: bookmark.tick,
       finalTick: twin.getTick(),
@@ -2405,6 +2424,36 @@ export class RuntimeSession {
       finalSnapshot: twin.snapshot(),
       diagnostics: twin.getDiagnostics(),
     };
+    options.inspectFinalSession?.(twin);
+    return result;
+  }
+
+  /** Fork a trusted bookmark without changing the live document, playhead or edit history. */
+  forkFromBookmark(bookmark: RuntimeReplayBookmark): RuntimeSession {
+    this.assertLoaded();
+    const twin = new RuntimeSession({ projectSessionEpoch: this.projectSessionEpoch });
+    const loadedModules = this.moduleOrder.map((id) => this.modules.get(id)!);
+    // Initialize registries without invoking module init, which can own presentation resources.
+    const registryModules = loadedModules.map((mod) => ({ ...mod, init: () => mod.restore(deepCloneJson(bookmark.moduleSnapshots[mod.contract.id]!)) }));
+    twin.load({ ...this.document!, paramValues: {}, behaviorModules: [], bookmarks: [] }, registryModules);
+    for (const mod of loadedModules) twin.modules.set(mod.contract.id, mod);
+    for (const [id, mod] of this.pendingRestartModules) twin.pendingRestartModules.set(id, mod);
+    twin.restoreCheckpoint(bookmark.sessionSnapshot ?? {
+      ...twin.snapshot(),
+      tick: bookmark.tick,
+      elapsedSec: bookmark.elapsedSec,
+      seed: bookmark.seed,
+      rngState: bookmark.rngState,
+      documentRevision: bookmark.documentRevision,
+      activeRuntimeRevision: bookmark.documentRevision,
+      ...(bookmark.artRecipeId ? { artRecipeId: bookmark.artRecipeId } : {}),
+      paramValues: bookmark.paramValues,
+      entityProps: bookmark.entityProps,
+      documentParams: bookmark.paramValues,
+      documentEntityProps: bookmark.entityProps,
+      moduleSnapshots: bookmark.moduleSnapshots,
+    }, true);
+    return twin;
   }
 
   // --- Structured Feel & Runtime Diagnostics ---

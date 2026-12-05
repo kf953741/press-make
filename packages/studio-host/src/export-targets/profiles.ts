@@ -66,11 +66,11 @@ export interface CoreWebExportTarget {
 }
 
 const MB = 1024 * 1024;
-const WEB_JS_ENGINES: readonly EngineId[] = ["phaser-2d", "three-3d"];
-const ALL_WEB_ENGINES: readonly EngineId[] = ["phaser-2d", "three-3d", "godot-4"];
+const WEB_JS_ENGINES: readonly EngineId[] = Object.freeze(["phaser-2d", "three-3d"]);
+const ALL_WEB_ENGINES: readonly EngineId[] = Object.freeze(["phaser-2d", "three-3d", "godot-4"]);
 
 const AD_EXTENSION_QUARANTINE_REASON =
-  "Frozen playable-ad network extension isolated in advanced tier per ADR-006 (backward-compatible export ID preserved).";
+  "Frozen playable-ad formatter under ADR-006. Network acceptance remains unverified.";
 const PLATFORM_SCAFFOLD_QUARANTINE_REASON =
   "Platform scaffold isolated in advanced extension tier per ADR-006; requires platform runtime, input/audio, bundle budget, and review verification before store submission.";
 const DESKTOP_LAUNCHER_QUARANTINE_REASON =
@@ -84,7 +84,7 @@ export const EXPORT_TARGET_PROFILES: Readonly<Record<ExportTargetId, ExportTarge
     category: "playable-ad",
     format: "html",
     surfaceTier: "quarantined_extension",
-    maturity: "production",
+    maturity: "scaffold",
     quarantineReason: AD_EXTENSION_QUARANTINE_REASON,
     maxBytes: 5 * MB,
     allowWasmOrPck: false,
@@ -102,7 +102,7 @@ export const EXPORT_TARGET_PROFILES: Readonly<Record<ExportTargetId, ExportTarge
     category: "playable-ad",
     format: "html",
     surfaceTier: "quarantined_extension",
-    maturity: "production",
+    maturity: "scaffold",
     quarantineReason: AD_EXTENSION_QUARANTINE_REASON,
     maxBytes: 5 * MB,
     allowWasmOrPck: false,
@@ -120,7 +120,7 @@ export const EXPORT_TARGET_PROFILES: Readonly<Record<ExportTargetId, ExportTarge
     category: "playable-ad",
     format: "html",
     surfaceTier: "quarantined_extension",
-    maturity: "production",
+    maturity: "scaffold",
     quarantineReason: AD_EXTENSION_QUARANTINE_REASON,
     maxBytes: 5 * MB,
     allowWasmOrPck: false,
@@ -138,7 +138,7 @@ export const EXPORT_TARGET_PROFILES: Readonly<Record<ExportTargetId, ExportTarge
     category: "playable-ad",
     format: "zip",
     surfaceTier: "quarantined_extension",
-    maturity: "production",
+    maturity: "scaffold",
     quarantineReason: AD_EXTENSION_QUARANTINE_REASON,
     maxBytes: 5 * MB,
     allowWasmOrPck: false,
@@ -156,7 +156,7 @@ export const EXPORT_TARGET_PROFILES: Readonly<Record<ExportTargetId, ExportTarge
     category: "playable-ad",
     format: "html",
     surfaceTier: "quarantined_extension",
-    maturity: "production",
+    maturity: "scaffold",
     quarantineReason: AD_EXTENSION_QUARANTINE_REASON,
     maxBytes: 2 * MB,
     allowWasmOrPck: false,
@@ -174,7 +174,7 @@ export const EXPORT_TARGET_PROFILES: Readonly<Record<ExportTargetId, ExportTarge
     category: "playable-ad",
     format: "zip",
     surfaceTier: "quarantined_extension",
-    maturity: "production",
+    maturity: "scaffold",
     quarantineReason: AD_EXTENSION_QUARANTINE_REASON,
     maxBytes: 5 * MB,
     allowWasmOrPck: false,
@@ -192,7 +192,7 @@ export const EXPORT_TARGET_PROFILES: Readonly<Record<ExportTargetId, ExportTarge
     category: "playable-ad",
     format: "html",
     surfaceTier: "quarantined_extension",
-    maturity: "production",
+    maturity: "scaffold",
     quarantineReason: AD_EXTENSION_QUARANTINE_REASON,
     maxBytes: 5 * MB,
     allowWasmOrPck: false,
@@ -210,7 +210,7 @@ export const EXPORT_TARGET_PROFILES: Readonly<Record<ExportTargetId, ExportTarge
     category: "playable-ad",
     format: "html",
     surfaceTier: "quarantined_extension",
-    maturity: "production",
+    maturity: "scaffold",
     quarantineReason: AD_EXTENSION_QUARANTINE_REASON,
     maxBytes: 5 * MB,
     allowWasmOrPck: false,
@@ -228,7 +228,7 @@ export const EXPORT_TARGET_PROFILES: Readonly<Record<ExportTargetId, ExportTarge
     category: "playable-ad",
     format: "html",
     surfaceTier: "quarantined_extension",
-    maturity: "production",
+    maturity: "scaffold",
     quarantineReason: AD_EXTENSION_QUARANTINE_REASON,
     maxBytes: 5 * MB,
     allowWasmOrPck: false,
@@ -358,8 +358,13 @@ export const EXPORT_TARGET_PROFILES: Readonly<Record<ExportTargetId, ExportTarge
   },
 };
 
-export const EXPORT_TARGET_PROFILE_LIST: readonly ExportTargetProfile[] =
-  Object.values(EXPORT_TARGET_PROFILES);
+export const EXPORT_TARGET_PROFILE_LIST: readonly ExportTargetProfile[] = Object.freeze(
+  Object.values(EXPORT_TARGET_PROFILES).map((profile) => {
+    Object.freeze(profile.requiredManifestFiles);
+    return Object.freeze(profile);
+  }),
+);
+Object.freeze(EXPORT_TARGET_PROFILES);
 
 /**
  * Default Web-first core delivery options per ADR-006:

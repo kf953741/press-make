@@ -654,7 +654,8 @@ describe("Wave 4 vendor runtime contracts", () => {
     expect(adTargets).toHaveLength(9);
     for (const ad of adTargets) {
       expect(ad.surfaceTier).toBe("quarantined_extension");
-      expect(ad.maturity).toBe("production");
+      expect(ad.maturity).toBe("scaffold");
+      expect(Object.isFrozen(ad)).toBe(true);
       expect(ad.quarantineReason).toContain("ADR-006");
       expect(isQuarantinedExtensionTarget(ad.id)).toBe(true);
     }

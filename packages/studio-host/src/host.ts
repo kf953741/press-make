@@ -392,6 +392,7 @@ export class StudioHost {
   private eventSeq = 0;
   private sessionEpochCounter = 0;
   private activeCreatorSession: CreatorSession | null = null;
+  private readonly shareFeedbackServices = new WeakMap<object, Promise<StatefulShareFeedbackService>>();
   private readonly compilationCache = new CompilationReceiptCache();
   private readonly listeners = new Set<(ev: SequencedStudioEvent) => void>();
   private readonly opsCtx: StudioHostOpsContext;
@@ -1392,6 +1393,8 @@ export class StudioHost {
       await this.stopLanPreviewUnlocked();
       this.assertNotClosing(ctx);
 
+      const ips = detectLanIpv4Addresses();
+      if (ips.length === 0) throw new Error("LAN preview requires a non-loopback IPv4 network interface");
       const sessionToken = randomBytes(16).toString("hex");
       const server = await startSealedArtifactServer(artifact, {
         mode: "lan-preview",
@@ -1411,7 +1414,6 @@ export class StudioHost {
       const profile = ctx.engine.playtestProfile(ctx.project);
       const seed = req.seed ?? profile.defaultSeed;
       const sceneId = req.sceneId ?? profile.defaultSceneId;
-      const ips = detectLanIpv4Addresses();
       const hostIp = ips[0]!;
       const allUrls = ips.map(
         (ip) => `http://${ip}:${server.port}/s/${sessionToken}/?seed=${seed}&scene=${encodeURIComponent(sceneId)}`,
@@ -1661,15 +1663,64 @@ export class StudioHost {
     return getShareSummaryOp(this.opsCtx, rawReq, { configuredDeployProviders });
   }
 
-  createFixedVersionSharePayload(input: CreateFixedVersionSharePayloadInput) {
-    return createFixedVersionSharePayload(input);
+  async createFixedVersionSharePayload(input: CreateFixedVersionSharePayloadInput) {
+    const ctx = this.requireProject();
+    this.assertNotClosing(ctx);
+    this.assertMatchingProjectId(ctx, input.projectId);
+    const checkpoint = await this.activeCreatorSession?.getCheckpointRecord(input.shareCheckpointId);
+    if (this.activeProject !== ctx || !checkpoint?.committedRevision || checkpoint.documentRevision !== input.documentRevision) {
+      throw new Error("Sharing requires a committed checkpoint from the active project");
+    }
+    const revision = ctx.ledger.getRevision(input.projectId, checkpoint.committedRevision);
+    if (!revision || revision.sourceRev !== checkpoint.sourceRev || revision.artifactDigestHex !== input.artifactDigest.toLowerCase()) {
+      throw new Error("Share checkpoint does not match its sealed source and artifact");
+    }
+    await ctx.store.verifySealedArtifact(revision.artifactDigestHex);
+    const summary = await this.getShareSummary({ projectId: input.projectId, projectSessionId: ctx.projectSessionId, revision: revision.revision,
+      ...(input.channel === "public_static" && input.deploymentReceipt ? { deployedUrl: input.deploymentReceipt.liveUrl } : {}) });
+    this.assertNotClosing(ctx);
+    if (this.activeProject !== ctx || !summary.readiness.readyForInstantShare) {
+      throw new Error("The sealed revision is not ready for sharing");
+    }
+
+    if (input.channel === "lan_qr") {
+      const lan = this.activeLanPreview;
+      if (!lan?.info.expiresAt || lan.projectSessionId !== ctx.projectSessionId || lan.artifactDigestHex !== revision.artifactDigestHex ||
+          !lan.info.allUrls.includes(input.lanUrl) || Date.parse(lan.info.expiresAt) <= Date.now()) {
+        throw new Error("The checkpoint has no matching active LAN preview");
+      }
+      const payload = createFixedVersionSharePayload({ ...input, expiresAt: lan.info.expiresAt });
+      return (await this.createShareFeedbackService()).registerSharePayload(payload);
+    }
+
+    const link = summary.latestPublishedLink;
+    const receipt = input.deploymentReceipt;
+    if (!link?.verifiedLive || !receipt || link.provider !== receipt.provider || link.deploymentId !== receipt.deploymentId ||
+        link.publishedAt !== receipt.publishedAt || link.liveUrl !== receipt.liveUrl ||
+        !summary.configuredCloudProviders.includes(receipt.provider)) {
+      throw new Error("Public static sharing requires configured hosting and the matching persisted deployment receipt");
+    }
+    return (await this.createShareFeedbackService()).registerSharePayload(createFixedVersionSharePayload(input));
   }
 
-  createShareFeedbackService(): StatefulShareFeedbackService {
-    const ctx = this.activeProject;
-    return new StatefulShareFeedbackService(
-      ctx ? { workspaceDir: ctx.canonicalWorkspaceDir } : undefined,
-    );
+  async createShareFeedbackService(): Promise<StatefulShareFeedbackService> {
+    const ctx = this.requireProject();
+    this.assertNotClosing(ctx);
+    let pending = this.shareFeedbackServices.get(ctx);
+    if (!pending) {
+      const service = new StatefulShareFeedbackService({
+        storeDir: path.join(ctx.store.storeRoot, "share-feedback"), projectId: ctx.project.projectId,
+      });
+      pending = service.loadFromDisk().then(() => service).catch((error) => {
+        this.shareFeedbackServices.delete(ctx);
+        throw error;
+      });
+      this.shareFeedbackServices.set(ctx, pending);
+    }
+    const service = await pending;
+    this.assertNotClosing(ctx);
+    if (this.activeProject !== ctx) throw new Error("Share feedback service belongs to an inactive project session");
+    return service;
   }
 
   exportRevisionZip(
