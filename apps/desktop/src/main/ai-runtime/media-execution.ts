@@ -1,0 +1,1445 @@
+import { mkdir } from "node:fs/promises";
+import path from "node:path";
+import {
+  DEFAULT_VOXA_MODEL,
+  ElevenLabsPreExecutionError,
+  MediaGenerationHttpError,
+  assertMediaWaitBudget,
+  claimModel3dSubmission,
+  estimateAudioBudgetSummary,
+  executeClaimedModel3dSubmission,
+  generateImageViaProtocol,
+  generateImageWithCodex,
+  generateMusicViaProtocol,
+  generateSfxViaProtocol,
+  generateSpeechViaProtocol,
+  isLoopbackBaseUrl,
+  matchesModel3dResumeEndpoint,
+  redactMediaProviderText,
+  redactSecrets,
+  resolveMediaCapabilitiesStatus,
+  resumeModel3dWithJournal,
+  type BackgroundMediaJobSnapshot,
+  type HostToolSurface,
+  type MediaJobSettledClassification,
+  type Model3dProviderConfig,
+} from "@pressmake/agent";
+import {
+  assertNoSymlinkPath,
+  createRestrictedWorkspaceOps,
+  syncDir,
+} from "@pressmake/core";
+import { computeCanonicalFingerprint, sha256Hex } from "@pressmake/protocol/node";
+import {
+  MAX_MEDIA_FILE_BYTES,
+  MAX_MODEL3D_FILE_BYTES,
+  MediaOperationIdSchema,
+  Model3dGenerationRequestSchema,
+  MusicGenerationRequestSchema,
+  SfxGenerationRequestSchema,
+  SfxGenerationResultSchema,
+  TtsGenerationResultSchema,
+  type AiSettings,
+  type AudioAssetGenerationOutcome,
+  type ImageAssetGenerationOutcome,
+  type MediaAssetOperationResult,
+  type MediaCapabilitiesStatus,
+  type MediaJobRecord,
+  type MediaOperationKind,
+  type Model3dGenerationOutcome,
+  type ProviderCatalogEntry,
+  type SfxGenerationResult,
+  type SpeechAssetGenerationOutcome,
+} from "@pressmake/protocol";
+import { withSafeMediaDiagnostics } from "./probe-and-diagnostics.js";
+import type {
+  MainAudioGenerationOutcome,
+  MainImageGenRequest,
+  MainImageGenResult,
+  MainModel3dGenRequest,
+  MainMusicGenRequest,
+  MainSfxGenRequest,
+  MainTtsGenRequest,
+  MainTtsGenResult,
+  MediaExecutionHost,
+} from "./types.js";
+
+function audioWithBudget(result: AudioAssetGenerationOutcome): MainAudioGenerationOutcome {
+  if (result.outcome !== "completed") return result;
+  const bytes = Buffer.from(result.bytesBase64, "base64");
+  return { ...result, budget: estimateAudioBudgetSummary(bytes, result.mediaType, result.durationSec) };
+}
+
+function artifactFilename(job: MediaJobRecord, contentHash: string, mediaType: string): string {
+  const ext =
+    mediaType === "model/gltf-binary"
+      ? "glb"
+      : mediaType === "image/png"
+        ? "png"
+        : mediaType === "image/jpeg"
+          ? "jpg"
+          : mediaType === "image/webp"
+            ? "webp"
+            : mediaType === "audio/wav"
+              ? "wav"
+              : "mp3";
+  return `${job.jobId}-${contentHash}.${ext}`;
+}
+
+function classifyMediaOutcome(outcome: { outcome: string; errorMessage?: string }): MediaJobSettledClassification | null {
+  if (outcome.outcome === "completed") return { outcome: "completed" };
+  if (outcome.outcome === "failed") {
+    return { outcome: "failed", ...(outcome.errorMessage ? { errorMessage: outcome.errorMessage } : {}) };
+  }
+  if (outcome.outcome === "unknown_outcome") {
+    return { outcome: "unknown_outcome", ...(outcome.errorMessage ? { errorMessage: outcome.errorMessage } : {}) };
+  }
+  return null;
+}
+
+function makeModel3dPending(snapshot: BackgroundMediaJobSnapshot): Model3dGenerationOutcome {
+  const { operationId: _operationId, ...pending } = snapshot;
+  return { outcome: "pending", ...pending };
+}
+
+function isConfirmedNotExecutedMediaError(err: unknown): boolean {
+  return err instanceof MediaGenerationHttpError && [400, 401, 403, 422].includes(err.httpStatus);
+}
+
+export class DesktopMediaExecutor {
+  constructor(private readonly host: MediaExecutionHost) {}
+
+  private async persistMediaArtifact({
+    job, bytes, mediaType, contentHash,
+  }: { job: MediaJobRecord; bytes: Uint8Array; mediaType: string; contentHash: string }): Promise<string> {
+    const maxBytes = job.kind === "model3d" ? MAX_MODEL3D_FILE_BYTES : MAX_MEDIA_FILE_BYTES;
+    if (bytes.byteLength === 0 || bytes.byteLength > maxBytes || sha256Hex(bytes) !== contentHash) {
+      throw new Error("Media artifact failed size or SHA-256 verification");
+    }
+    const root = this.host.artifactCacheRoot();
+    await assertNoSymlinkPath(root, { leaf: "directory", allowMissing: true });
+    const createdRoot = await mkdir(root, { recursive: true, mode: 0o700 });
+    if (createdRoot) await syncDir(path.dirname(root));
+    await assertNoSymlinkPath(root, { leaf: "directory" });
+    const filename = artifactFilename(job, contentHash, mediaType);
+    await createRestrictedWorkspaceOps(root).writeBytes(filename, bytes, { maxFileBytes: maxBytes });
+    await syncDir(root);
+    return path.join(root, filename);
+  }
+
+  private async readPersistedMediaArtifact(job: MediaJobRecord): Promise<Buffer> {
+    if (!job.contentHash || !job.mediaType) throw new Error("The media operation has no verified artifact");
+    const root = this.host.artifactCacheRoot();
+    const filename = artifactFilename(job, job.contentHash, job.mediaType);
+    if (job.localPath !== path.join(root, filename)) throw new Error("The cached media artifact has an invalid path");
+    await assertNoSymlinkPath(root, { leaf: "directory" });
+    const maxBytes = job.kind === "model3d" ? MAX_MODEL3D_FILE_BYTES : MAX_MEDIA_FILE_BYTES;
+    const bytes = await createRestrictedWorkspaceOps(root).readBytes(filename, { maxFileBytes: maxBytes });
+    if (!bytes.byteLength || sha256Hex(bytes) !== job.contentHash) {
+      throw new Error("The cached media artifact failed SHA-256 verification");
+    }
+    return bytes;
+  }
+
+  private mediaArtifactOptions() {
+    return {
+      journal: this.host.getOrOpenMediaJobJournal(),
+      persistArtifact: this.persistMediaArtifact.bind(this),
+      readPersistedArtifact: this.readPersistedMediaArtifact.bind(this),
+    };
+  }
+
+  formatCrossTurnMediaReceipts(projectId: string, toolSurface: HostToolSurface): string {
+    try {
+      const journal = this.host.getOrOpenMediaJobJournal();
+      const jobs = journal.listJobs({ projectId, limit: 16 });
+      const now = Date.now();
+      const recentWindowMs = 30 * 60_000;
+      const relevant = jobs.filter((job) => {
+        if (job.status === "queued" || job.status === "claimed" || job.status === "submitted") return true;
+        if (job.status === "unknown_outcome" && job.providerJobId) return true;
+        if (job.collectionOptions?.outputPath) {
+          const updatedAtMs = Date.parse(job.updatedAt);
+          return Number.isFinite(updatedAtMs) && now - updatedAtMs <= recentWindowMs;
+        }
+        return false;
+      });
+      if (relevant.length === 0) return "";
+      const lines = [
+        "[Background Media Receipts for Current Project]",
+        "Existing background/recent media operations recorded in PressMake host journal (reuse operationId via resume_media; do NOT resubmit duplicates):",
+      ];
+      for (const job of relevant.slice(0, 8)) {
+        const out = job.collectionOptions?.outputPath
+          ? `, outputPath=${JSON.stringify(job.collectionOptions.outputPath)}`
+          : ", outputPath=<new workspace path matching the media format>";
+        const resumeHint =
+          toolSurface === "legacy"
+            ? `pressmake_resume_media_operation(kind="${job.kind}", operationId="${job.idempotencyKey}"${out}, waitSeconds=0)`
+            : `pressmake_asset(action="resume_media", kind="${job.kind}", operationId="${job.idempotencyKey}"${out}, waitSeconds=0)`;
+        lines.push(`- [${job.status}] ${job.kind}${out} (${job.providerId}/${job.model}) -> ${resumeHint}`);
+      }
+      return lines.join("\n");
+    } catch {
+      return "";
+    }
+  }
+
+  private resolveTargetImageProvider(
+    settings: AiSettings,
+    caps: MediaCapabilitiesStatus,
+    requestedProviderId?: string,
+    requestedModelId?: string,
+  ): { provider: ProviderCatalogEntry; modelId: string } {
+    const providersById = new Map(caps.providers.map((p) => [p.id, p]));
+    const cleanProviderId = requestedProviderId?.trim() || undefined;
+    const cleanModelId = requestedModelId?.trim() || undefined;
+
+    if (cleanProviderId) {
+      const provider = providersById.get(cleanProviderId);
+      if (!provider) {
+        throw new Error(`未找到生图服务商 "${cleanProviderId}"，请先在「设置 → 服务商」中添加。`);
+      }
+      if (!provider.capabilities.includes("image") || !provider.imageProtocol) {
+        throw new Error(`服务商「${provider.displayName}」不支持图片生成能力。`);
+      }
+      if (
+        !provider.connected ||
+        !provider.enabled ||
+        (provider.id === "codex-cli" && !settings.codex.imageGenerationEnabled)
+      ) {
+        throw new Error(
+          `服务商「${provider.displayName}」尚未连接或已停用，请先在「设置 → 服务商」中检查配置。`,
+        );
+      }
+      const modelId = cleanModelId || provider.imageModels[0] || "";
+      if (!modelId) {
+        throw new Error(`服务商「${provider.displayName}」未配置可用生图模型 ID，请先在设置中填写。`);
+      }
+      return { provider, modelId };
+    }
+
+    if (cleanModelId) {
+      const matched = caps.availableModels.image.find((m) => m.modelId === cleanModelId);
+      if (matched) {
+        const provider = providersById.get(matched.providerId);
+        if (provider) return { provider, modelId: matched.modelId };
+      }
+    }
+
+    const configuredImage = caps.configuredDefaults.image;
+    if (configuredImage) {
+      const configuredProvider = providersById.get(configuredImage.providerId);
+      const configuredReady = Boolean(
+        configuredProvider &&
+          configuredProvider.connected &&
+          configuredProvider.enabled &&
+          configuredProvider.imageProtocol &&
+          (configuredProvider.id !== "codex-cli" || settings.codex.imageGenerationEnabled),
+      );
+      if (configuredReady && configuredProvider) {
+        return {
+          provider: configuredProvider,
+          modelId: cleanModelId || configuredImage.modelId || configuredProvider.imageModels[0] || "",
+        };
+      }
+    }
+
+    if (caps.resolvedDefaults.image) {
+      const resolvedProvider = providersById.get(caps.resolvedDefaults.image.providerId);
+      if (resolvedProvider) {
+        return {
+          provider: resolvedProvider,
+          modelId: cleanModelId || caps.resolvedDefaults.image.modelId,
+        };
+      }
+    }
+
+    throw new Error(
+      "尚未连接支持图片生成的服务商：请先在「设置 → 服务商」连接支持图片能力的服务商（如 OpenAI、Google Gemini、OpenRouter、本机 Codex 或自定义生图网关）。",
+    );
+  }
+
+  private resolveTargetSpeechProvider(
+    caps: MediaCapabilitiesStatus,
+    requestedProviderId?: string,
+    requestedModelId?: string,
+  ): { provider: ProviderCatalogEntry; modelId: string } {
+    const providersById = new Map(caps.providers.map((p) => [p.id, p]));
+    const cleanProviderId = requestedProviderId?.trim() || undefined;
+    const cleanModelId = requestedModelId?.trim() || undefined;
+
+    if (cleanProviderId) {
+      const provider = providersById.get(cleanProviderId);
+      if (!provider) {
+        throw new Error(`未找到配音服务商 "${cleanProviderId}"，请先在「设置 → 服务商」中添加。`);
+      }
+      if (!provider.capabilities.includes("speech") || !provider.speechProtocol) {
+        throw new Error(`服务商「${provider.displayName}」不支持语音合成（配音）能力。`);
+      }
+      if (!provider.connected || !provider.enabled) {
+        throw new Error(
+          `服务商「${provider.displayName}」尚未连接或已停用，请先在「设置 → 服务商」中检查配置。`,
+        );
+      }
+      const modelId = cleanModelId || provider.speechModels[0] || "";
+      if (!modelId) {
+        throw new Error(`服务商「${provider.displayName}」未配置可用配音模型 ID，请先在设置中填写。`);
+      }
+      return { provider, modelId };
+    }
+
+    if (cleanModelId) {
+      const matched = caps.availableModels.speech.find((m) => m.modelId === cleanModelId);
+      if (matched) {
+        const provider = providersById.get(matched.providerId);
+        if (provider) return { provider, modelId: matched.modelId };
+      }
+    }
+
+    const configuredSpeech = caps.configuredDefaults.speech;
+    if (configuredSpeech) {
+      const configuredProvider = providersById.get(configuredSpeech.providerId);
+      if (
+        configuredProvider &&
+        configuredProvider.connected &&
+        configuredProvider.enabled &&
+        configuredProvider.speechProtocol
+      ) {
+        return {
+          provider: configuredProvider,
+          modelId: cleanModelId || configuredSpeech.modelId || configuredProvider.speechModels[0] || "",
+        };
+      }
+    }
+
+    if (caps.resolvedDefaults.speech) {
+      const resolvedProvider = providersById.get(caps.resolvedDefaults.speech.providerId);
+      if (resolvedProvider) {
+        return {
+          provider: resolvedProvider,
+          modelId: cleanModelId || caps.resolvedDefaults.speech.modelId,
+        };
+      }
+    }
+
+    throw new Error(
+      "尚未连接支持配音的服务商：请先在「设置 → 服务商」连接支持语音合成能力的服务商（如 OpenAI、Google Gemini 或自定义 TTS 网关）。",
+    );
+  }
+
+  private resolveTargetSfxProvider(
+    caps: MediaCapabilitiesStatus,
+    requestedProviderId?: string,
+    requestedModelId?: string,
+  ): { provider: ProviderCatalogEntry; modelId: string } {
+    const providersById = new Map(caps.providers.map((p) => [p.id, p]));
+    const cleanProviderId = requestedProviderId?.trim() || undefined;
+    const cleanModelId = requestedModelId?.trim() || undefined;
+    if (cleanProviderId) {
+      const provider = providersById.get(cleanProviderId);
+      if (!provider || !provider.sfxProtocol) {
+        throw new Error(`服务商「${cleanProviderId}」不支持音效（SFX）能力。`);
+      }
+      if (!provider.connected || !provider.enabled) {
+        throw new Error(`服务商「${provider.displayName}」未连接或已禁用。`);
+      }
+      return { provider, modelId: cleanModelId || provider.sfxModels[0] || "eleven_text_to_sound_v3" };
+    }
+    const def = caps.resolvedDefaults.sfx ?? caps.availableModels.sfx[0];
+    if (def) {
+      const provider = providersById.get(def.providerId);
+      if (provider && provider.sfxProtocol) {
+        return { provider, modelId: cleanModelId || def.modelId };
+      }
+    }
+    throw new Error("当前没有可用的音效（SFX）服务商，请先在「设置 → 服务商」连接 ElevenLabs 或启用内置程序化音频。");
+  }
+
+  private resolveTargetMusicProvider(
+    caps: MediaCapabilitiesStatus,
+    requestedProviderId?: string,
+    requestedModelId?: string,
+  ): { provider: ProviderCatalogEntry; modelId: string } {
+    const providersById = new Map(caps.providers.map((p) => [p.id, p]));
+    const cleanProviderId = requestedProviderId?.trim() || undefined;
+    const cleanModelId = requestedModelId?.trim() || undefined;
+    if (cleanProviderId) {
+      const provider = providersById.get(cleanProviderId);
+      if (!provider || !provider.musicProtocol) {
+        throw new Error(`服务商「${cleanProviderId}」不支持音乐（BGM）能力。`);
+      }
+      if (!provider.connected || !provider.enabled) {
+        throw new Error(`服务商「${provider.displayName}」未连接或已禁用。`);
+      }
+      return { provider, modelId: cleanModelId || provider.musicModels[0] || "music_v2_5" };
+    }
+    const def = caps.resolvedDefaults.music ?? caps.availableModels.music[0];
+    if (def) {
+      const provider = providersById.get(def.providerId);
+      if (provider && provider.musicProtocol) {
+        return { provider, modelId: cleanModelId || def.modelId };
+      }
+    }
+    throw new Error("当前没有可用的音乐（BGM）服务商，请先在「设置 → 服务商」连接 ElevenLabs 或启用内置程序化音频。");
+  }
+
+  private resolveTargetModel3dProvider(
+    caps: MediaCapabilitiesStatus,
+    requestedProviderId?: string,
+    requestedModelId?: string,
+  ): { provider: ProviderCatalogEntry; modelId: string } {
+    const providersById = new Map(caps.providers.map((p) => [p.id, p]));
+    const cleanProviderId = requestedProviderId?.trim() || undefined;
+    const cleanModelId = requestedModelId?.trim() || undefined;
+    if (cleanProviderId) {
+      const provider = providersById.get(cleanProviderId);
+      if (!provider || !provider.model3dProtocol) {
+        throw new Error(`服务商「${cleanProviderId}」不支持 3D 模型生成能力。`);
+      }
+      if (!provider.connected || !provider.enabled) {
+        throw new Error(`服务商「${provider.displayName}」未连接或已禁用。`);
+      }
+      const fallbackModel =
+        provider.model3dProtocol === "voxa-3d-mcp"
+          ? DEFAULT_VOXA_MODEL
+          : provider.model3dProtocol === "meshy-3d"
+            ? "meshy-6"
+            : "v3.0-20250812";
+      return { provider, modelId: cleanModelId || provider.model3dModels[0] || fallbackModel };
+    }
+    const def = caps.resolvedDefaults.model3d ?? caps.availableModels.model3d[0];
+    if (def) {
+      const provider = providersById.get(def.providerId);
+      if (provider && provider.model3dProtocol) {
+        return { provider, modelId: cleanModelId || def.modelId };
+      }
+    }
+    throw new Error("尚未连接支持 3D 生成的服务商：请先在「设置 → 服务商」配置 Voxa 3D (MCP)、Tripo 3D 或 Meshy API Key。");
+  }
+
+  private async readImageJob(job: MediaJobRecord): Promise<ImageAssetGenerationOutcome> {
+    const provider = job.providerId;
+    const model = job.model;
+    if (job.status !== "completed") {
+      if (job.status === "failed") {
+        return {
+          outcome: "failed",
+          provider,
+          model,
+          retryable: job.confirmedNotExecuted,
+          errorMessage: job.errorMessage ?? "Image generation failed",
+          ...(job.providerJobId ? { providerJobId: job.providerJobId } : {}),
+        };
+      }
+      if (job.status === "unknown_outcome") {
+        return {
+          outcome: "unknown_outcome",
+          provider,
+          model,
+          errorMessage: job.errorMessage ?? "Image generation outcome is pending reconciliation",
+          ...(job.providerJobId ? { providerJobId: job.providerJobId } : {}),
+        };
+      }
+      return {
+        outcome: "pending",
+        provider,
+        model,
+        jobId: job.jobId,
+        ...(job.providerJobId ? { providerJobId: job.providerJobId } : {}),
+      };
+    }
+    const bytes = await this.readPersistedMediaArtifact(job);
+    const meta = JSON.parse(job.resultJson ?? "{}") as {
+      appliedArtDirection?: boolean;
+      transparentBackground?: boolean;
+    };
+    const mediaType =
+      job.mediaType === "image/jpeg" || job.mediaType === "image/webp" ? job.mediaType : "image/png";
+    return {
+      outcome: "completed",
+      bytesBase64: bytes.toString("base64"),
+      mediaType,
+      provider,
+      model,
+      costUsd: job.costUsd,
+      ...(job.providerJobId ? { providerJobId: job.providerJobId } : {}),
+      ...(meta.appliedArtDirection !== undefined ? { appliedArtDirection: meta.appliedArtDirection } : {}),
+      ...(meta.transparentBackground !== undefined ? { transparentBackground: meta.transparentBackground } : {}),
+    };
+  }
+
+  private async readSpeechJob(job: MediaJobRecord): Promise<SpeechAssetGenerationOutcome> {
+    const provider = job.providerId;
+    const model = job.model;
+    if (job.status !== "completed") {
+      if (job.status === "failed") {
+        return {
+          outcome: "failed",
+          provider,
+          model,
+          retryable: job.confirmedNotExecuted,
+          errorMessage: job.errorMessage ?? "Speech synthesis failed",
+          ...(job.providerJobId ? { providerJobId: job.providerJobId } : {}),
+        };
+      }
+      if (job.status === "unknown_outcome") {
+        return {
+          outcome: "unknown_outcome",
+          provider,
+          model,
+          errorMessage: job.errorMessage ?? "Speech synthesis outcome is pending reconciliation",
+          ...(job.providerJobId ? { providerJobId: job.providerJobId } : {}),
+        };
+      }
+      return {
+        outcome: "pending",
+        provider,
+        model,
+        jobId: job.jobId,
+        ...(job.providerJobId ? { providerJobId: job.providerJobId } : {}),
+      };
+    }
+    const bytes = await this.readPersistedMediaArtifact(job);
+    const meta = JSON.parse(job.resultJson ?? "{}") as {
+      voice?: string;
+      sampleRate?: number;
+      durationSec?: number;
+    };
+    const parsed = TtsGenerationResultSchema.parse({
+      provider,
+      model,
+      voice: meta.voice || "default",
+      mediaType: job.mediaType,
+      costUsd: job.costUsd,
+      bytesBase64: bytes.toString("base64"),
+      sampleRate: meta.sampleRate ?? 24000,
+      durationSec: meta.durationSec ?? 0,
+    });
+    return {
+      outcome: "completed",
+      ...parsed,
+      ...(job.providerJobId ? { providerJobId: job.providerJobId } : {}),
+    };
+  }
+
+  private async readAudioJob(job: MediaJobRecord): Promise<MainAudioGenerationOutcome> {
+    const provider = job.providerId;
+    const model = job.model;
+    if (job.status !== "completed") {
+      const outcome = job.status === "failed" || job.status === "unknown_outcome" ? job.status : "pending";
+      return {
+        outcome, provider, model, jobId: job.jobId,
+        ...(job.providerJobId ? { providerJobId: job.providerJobId } : {}),
+        ...(job.errorMessage ? { errorMessage: job.errorMessage } : {}),
+        ...(job.status === "failed" ? { retryable: job.confirmedNotExecuted } : {}),
+      };
+    }
+    const bytes = await this.readPersistedMediaArtifact(job);
+    const metadata = JSON.parse(job.resultJson ?? "{}") as { sampleRate?: number; durationSec?: number };
+    const result = SfxGenerationResultSchema.parse({
+      provider, model, mediaType: job.mediaType, costUsd: job.costUsd,
+      bytesBase64: bytes.toString("base64"),
+      sampleRate: metadata.sampleRate, durationSec: metadata.durationSec,
+    });
+    return audioWithBudget({ outcome: "completed", ...result });
+  }
+
+  private async model3dProviderConfig(provider: ProviderCatalogEntry, model: string): Promise<Model3dProviderConfig | undefined> {
+    if (!provider.model3dProtocol) return undefined;
+    const apiKey = (await this.host.getAiSecret(provider.id))?.trim() || "";
+    if (!apiKey && provider.requiresSecret && !isLoopbackBaseUrl(provider.baseUrl)) return undefined;
+    return {
+      protocol: provider.model3dProtocol,
+      providerId: provider.id,
+      model,
+      ...(provider.baseUrl ? { baseUrl: provider.baseUrl } : {}),
+      ...(apiKey ? { apiKey } : {}),
+      ...(this.host.fetchImpl ? { fetchImpl: this.host.fetchImpl } : {}),
+    };
+  }
+
+  async generateImageOperationWithSettings(
+    settings: AiSettings,
+    params: MainImageGenRequest,
+    signal: AbortSignal,
+    opts?: { waitBudgetMs?: number; noticeScope?: string },
+  ): Promise<ImageAssetGenerationOutcome> {
+    assertMediaWaitBudget(opts?.waitBudgetMs);
+    if (signal.aborted) {
+      const err = new Error("Image generation cancelled");
+      err.name = "AbortError";
+      throw err;
+    }
+    const configuredProviders = await this.host.listAiCredentialIds();
+    const caps = resolveMediaCapabilitiesStatus({ settings, configuredProviders });
+    const { provider, modelId } = this.resolveTargetImageProvider(
+      settings,
+      caps,
+      params.providerId,
+      params.modelId,
+    );
+    const protocol = provider.imageProtocol!;
+    const apiKey = (await this.host.getAiSecret(provider.id))?.trim() || "";
+    const keylessAllowed =
+      !provider.requiresSecret || Boolean(provider.baseUrl && isLoopbackBaseUrl(provider.baseUrl));
+    if (!apiKey && !keylessAllowed) {
+      throw new Error(
+        `服务商「${provider.displayName}」尚未保存 API Key，请先在「设置 → 服务商」中填写并保存。`,
+      );
+    }
+
+    const allSecrets = await this.host.collectAllStoredSecrets(apiKey);
+    const safeText = (text: string) => redactMediaProviderText(redactSecrets(text, allSecrets), allSecrets);
+
+    const runUnjournaled = async (execSignal: AbortSignal): Promise<ImageAssetGenerationOutcome> => {
+      try {
+        const res = await generateImageViaProtocol({
+          protocol,
+          providerId: provider.id,
+          ...(provider.baseUrl ? { baseUrl: provider.baseUrl } : {}),
+          ...(apiKey ? { apiKey } : {}),
+          prompt: params.prompt,
+          ...(modelId ? { model: modelId } : {}),
+          ...(params.aspectRatio ? { aspectRatio: params.aspectRatio } : {}),
+          ...(params.transparentBackground !== undefined
+            ? { transparentBackground: params.transparentBackground }
+            : {}),
+          ...(params.referenceImages ? { referenceImages: params.referenceImages } : {}),
+          ...(settings.codex.binaryPath ? { codexBinaryPath: settings.codex.binaryPath } : {}),
+          codexImageImpl: generateImageWithCodex,
+          signal: execSignal,
+          ...(this.host.fetchImpl ? { fetchImpl: this.host.fetchImpl } : {}),
+        });
+        return {
+          outcome: "completed",
+          bytesBase64: res.bytesBase64,
+          mediaType: res.mediaType,
+          provider: res.provider,
+          model: res.model,
+          costUsd: res.costUsd,
+          ...(params.collectionOptions?.appliedArtDirection !== undefined
+            ? { appliedArtDirection: params.collectionOptions.appliedArtDirection }
+            : {}),
+          ...(params.transparentBackground !== undefined
+            ? { transparentBackground: params.transparentBackground }
+            : {}),
+        };
+      } catch (err) {
+        const msg = safeText(err instanceof Error ? err.message : String(err));
+        const sanitized = new Error(msg);
+        if (err instanceof Error && err.name) sanitized.name = err.name;
+        throw sanitized;
+      }
+    };
+
+    if (!params.projectId || !params.idempotencyKey) {
+      return runUnjournaled(signal);
+    }
+
+    const operationId = MediaOperationIdSchema.parse(params.idempotencyKey);
+    const referenceDigests = (params.referenceImages ?? []).map((ref) => ({
+      sha256: sha256Hex(Buffer.from(ref.dataBase64, "base64")),
+      mediaType: ref.mediaType ?? null,
+      role: ref.role ?? null,
+    }));
+    const requestFingerprint = computeCanonicalFingerprint({
+      provider: provider.id,
+      modelId: modelId ?? null,
+      protocol,
+      baseUrl: provider.baseUrl ?? null,
+      prompt: params.prompt,
+      aspectRatio: params.aspectRatio ?? null,
+      transparentBackground: params.transparentBackground ?? false,
+      references: referenceDigests,
+    });
+    signal.throwIfAborted();
+    const journal = this.host.getOrOpenMediaJobJournal();
+    const claim = journal.enqueueSubmission({
+      projectId: params.projectId,
+      kind: "image",
+      providerId: safeText(provider.id),
+      providerAccountId: provider.id,
+      model: safeText(modelId || provider.id),
+      idempotencyKey: operationId,
+      operationScoped: true,
+      requestFingerprint,
+      ...(params.collectionOptions ? { collectionOptions: params.collectionOptions } : {}),
+    });
+
+    const makeImagePending = ({
+      jobId,
+      provider: p,
+      model: m,
+      providerJobId,
+      progressPct,
+      elapsedMs,
+    }: BackgroundMediaJobSnapshot): ImageAssetGenerationOutcome => ({
+      outcome: "pending",
+      provider: p,
+      model: m,
+      jobId,
+      ...(providerJobId ? { providerJobId } : {}),
+      ...(progressPct !== undefined ? { progressPct } : {}),
+      elapsedMs,
+    });
+
+    if (claim.action === "in_progress") {
+      const attached = await this.host.backgroundMediaJobs.attachIfActive<ImageAssetGenerationOutcome>(claim.job.jobId, {
+        ...(opts?.waitBudgetMs !== undefined ? { waitBudgetMs: opts.waitBudgetMs } : {}),
+        waitSignal: signal,
+        makePending: makeImagePending,
+      });
+      if (attached.found) return attached.result;
+      return this.readImageJob(journal.resumeJob(claim.job.jobId).job);
+    }
+    if (claim.action !== "submit") {
+      return this.readImageJob(claim.job);
+    }
+
+    let job = claim.job;
+    const runJournaledImage = async (execSignal: AbortSignal): Promise<ImageAssetGenerationOutcome> => {
+      if (job.status === "queued") {
+        const transitioned = journal.transitionQueuedToClaimed(job.jobId, { expectedVersion: job.version });
+        job = transitioned.job;
+        if (!transitioned.claimed) return this.readImageJob(job);
+      }
+      try {
+        const res = await generateImageViaProtocol({
+          protocol,
+          providerId: provider.id,
+          ...(provider.baseUrl ? { baseUrl: provider.baseUrl } : {}),
+          ...(apiKey ? { apiKey } : {}),
+          prompt: params.prompt,
+          ...(modelId ? { model: modelId } : {}),
+          ...(params.aspectRatio ? { aspectRatio: params.aspectRatio } : {}),
+          ...(params.transparentBackground !== undefined
+            ? { transparentBackground: params.transparentBackground }
+            : {}),
+          ...(params.referenceImages ? { referenceImages: params.referenceImages } : {}),
+          ...(settings.codex.binaryPath ? { codexBinaryPath: settings.codex.binaryPath } : {}),
+          codexImageImpl: generateImageWithCodex,
+          signal: execSignal,
+          ...(this.host.fetchImpl ? { fetchImpl: this.host.fetchImpl } : {}),
+        });
+        const bytes = Buffer.from(res.bytesBase64, "base64");
+        const contentHash = sha256Hex(bytes);
+        const localPath = await this.persistMediaArtifact({ job, bytes, mediaType: res.mediaType, contentHash });
+        const appliedArtDirection = params.collectionOptions?.appliedArtDirection;
+        const transparentBackground = params.transparentBackground ?? params.collectionOptions?.transparentBackground;
+        job = journal.recordCompleted(job.jobId, {
+          localPath,
+          contentHash,
+          mediaType: res.mediaType,
+          costUsd: res.costUsd,
+          resultJson: JSON.stringify({
+            ...(appliedArtDirection !== undefined ? { appliedArtDirection } : {}),
+            ...(transparentBackground !== undefined ? { transparentBackground } : {}),
+          }),
+          expectedVersion: job.version,
+        });
+        return {
+          outcome: "completed",
+          bytesBase64: res.bytesBase64,
+          mediaType: res.mediaType,
+          provider: job.providerId,
+          model: job.model,
+          costUsd: res.costUsd,
+          ...(appliedArtDirection !== undefined ? { appliedArtDirection } : {}),
+          ...(transparentBackground !== undefined ? { transparentBackground } : {}),
+        };
+      } catch (err) {
+        const failure = {
+          errorMessage: safeText(err instanceof Error ? err.message : String(err)),
+          expectedVersion: job.version,
+        };
+        const updated = isConfirmedNotExecutedMediaError(err)
+          ? journal.recordFailed(job.jobId, { ...failure, confirmedNotExecuted: true })
+          : journal.recordUnknownOutcome(job.jobId, failure);
+        return this.readImageJob(updated);
+      }
+    };
+
+    return this.host.backgroundMediaJobs.runOrAttach<ImageAssetGenerationOutcome>({
+      key: job.jobId,
+      projectId: params.projectId,
+      kind: "image",
+      operationId,
+      provider: job.providerId,
+      model: job.model,
+      providerAccountId: job.providerAccountId,
+      ...(job.collectionOptions?.outputPath ? { outputPath: job.collectionOptions.outputPath } : {}),
+      ...(opts?.noticeScope ? { noticeScope: opts.noticeScope } : {}),
+      ...(opts?.waitBudgetMs !== undefined ? { waitBudgetMs: opts.waitBudgetMs } : {}),
+      waitSignal: signal,
+      start: ({ signal: jobSignal }) => runJournaledImage(jobSignal),
+      makePending: makeImagePending,
+      classifyOutcome: classifyMediaOutcome,
+    });
+  }
+
+  async generateImageWithSettings(
+    settings: AiSettings,
+    params: MainImageGenRequest,
+    signal: AbortSignal,
+  ): Promise<MainImageGenResult> {
+    const outcome = await this.generateImageOperationWithSettings(settings, params, signal);
+    if (outcome.outcome !== "completed") {
+      throw new Error(
+        "errorMessage" in outcome && outcome.errorMessage
+          ? outcome.errorMessage
+          : `Image generation ended with status "${outcome.outcome}"`,
+      );
+    }
+    return {
+      bytesBase64: outcome.bytesBase64,
+      mediaType: outcome.mediaType,
+      provider: outcome.provider,
+      model: outcome.model,
+      costUsd: outcome.costUsd ?? 0,
+      ...(outcome.providerJobId ? { providerJobId: outcome.providerJobId } : {}),
+    };
+  }
+
+  async recoverWorkerImage(projectId: string, operationId: string, signal: AbortSignal): Promise<ImageAssetGenerationOutcome> {
+    signal.throwIfAborted();
+    const journal = this.host.getOrOpenMediaJobJournal();
+    const job = journal.getJobByOperationId(projectId, "image", MediaOperationIdSchema.parse(operationId));
+    if (job) return this.readImageJob(journal.resumeJob(job.jobId).job);
+    return {
+      outcome: "unknown_outcome", provider: "media-router", model: "auto-image",
+      errorMessage: "No image receipt is available in the media journal",
+    };
+  }
+
+  async generateTtsOperationWithSettings(
+    settings: AiSettings,
+    params: MainTtsGenRequest,
+    signal: AbortSignal,
+    opts?: { waitBudgetMs?: number; noticeScope?: string },
+  ): Promise<SpeechAssetGenerationOutcome> {
+    assertMediaWaitBudget(opts?.waitBudgetMs);
+    if (signal.aborted) {
+      const err = new Error("TTS generation cancelled");
+      err.name = "AbortError";
+      throw err;
+    }
+    const configuredProviders = await this.host.listAiCredentialIds();
+    const caps = resolveMediaCapabilitiesStatus({ settings, configuredProviders });
+    const { provider, modelId } = this.resolveTargetSpeechProvider(
+      caps,
+      params.providerId,
+      params.model,
+    );
+    const protocol = provider.speechProtocol!;
+    const apiKey = (await this.host.getAiSecret(provider.id))?.trim() || "";
+    const keylessAllowed =
+      !provider.requiresSecret || Boolean(provider.baseUrl && isLoopbackBaseUrl(provider.baseUrl));
+    if (!apiKey && !keylessAllowed) {
+      throw new Error(
+        `服务商「${provider.displayName}」尚未保存 API Key，请先在「设置 → 服务商」中填写并保存。`,
+      );
+    }
+
+    const legacyGeminiVoice =
+      protocol === "gemini-tts" ? settings.media?.geminiTtsVoice?.trim() || undefined : undefined;
+    const effectiveVoice =
+      params.voice?.trim() ||
+      settings.mediaDefaults?.defaultSpeechVoice?.trim() ||
+      legacyGeminiVoice ||
+      provider.defaultSpeechVoice?.trim() ||
+      (protocol === "gemini-tts" ? "Sadaltager" : "coral");
+
+    const allSecrets = await this.host.collectAllStoredSecrets(apiKey);
+    const safeText = (text: string) => redactMediaProviderText(redactSecrets(text, allSecrets), allSecrets);
+
+    const runUnjournaled = async (execSignal: AbortSignal): Promise<SpeechAssetGenerationOutcome> => {
+      try {
+        const res = await generateSpeechViaProtocol({
+          protocol,
+          providerId: provider.id,
+          ...(provider.baseUrl ? { baseUrl: provider.baseUrl } : {}),
+          ...(apiKey ? { apiKey } : {}),
+          text: params.text,
+          voice: effectiveVoice,
+          ...(params.stylePrompt ? { stylePrompt: params.stylePrompt } : {}),
+          ...(modelId ? { model: modelId } : {}),
+          ...(params.speakers ? { speakers: params.speakers } : {}),
+          signal: execSignal,
+          ...(this.host.fetchImpl ? { fetchImpl: this.host.fetchImpl } : {}),
+        });
+        return { outcome: "completed", ...res };
+      } catch (err) {
+        const msg = safeText(err instanceof Error ? err.message : String(err));
+        const sanitized = new Error(msg);
+        if (err instanceof Error && err.name) sanitized.name = err.name;
+        throw sanitized;
+      }
+    };
+
+    if (!params.projectId || !params.idempotencyKey) {
+      return runUnjournaled(signal);
+    }
+
+    const operationId = MediaOperationIdSchema.parse(params.idempotencyKey);
+    const requestFingerprint = computeCanonicalFingerprint({
+      provider: provider.id,
+      modelId: modelId ?? null,
+      protocol,
+      baseUrl: provider.baseUrl ?? null,
+      text: params.text,
+      voice: effectiveVoice,
+      stylePrompt: params.stylePrompt ?? null,
+      speakers: params.speakers ?? null,
+    });
+    signal.throwIfAborted();
+    const journal = this.host.getOrOpenMediaJobJournal();
+    const claim = journal.enqueueSubmission({
+      projectId: params.projectId,
+      kind: "speech",
+      providerId: safeText(provider.id),
+      providerAccountId: provider.id,
+      model: safeText(modelId || provider.id),
+      idempotencyKey: operationId,
+      operationScoped: true,
+      requestFingerprint,
+      ...(params.collectionOptions ? { collectionOptions: params.collectionOptions } : {}),
+    });
+
+    const makeSpeechPending = ({
+      jobId,
+      provider: p,
+      model: m,
+      providerJobId,
+      progressPct,
+      elapsedMs,
+    }: BackgroundMediaJobSnapshot): SpeechAssetGenerationOutcome => ({
+      outcome: "pending",
+      provider: p,
+      model: m,
+      jobId,
+      ...(providerJobId ? { providerJobId } : {}),
+      ...(progressPct !== undefined ? { progressPct } : {}),
+      elapsedMs,
+    });
+
+    if (claim.action === "in_progress") {
+      const attached = await this.host.backgroundMediaJobs.attachIfActive<SpeechAssetGenerationOutcome>(claim.job.jobId, {
+        ...(opts?.waitBudgetMs !== undefined ? { waitBudgetMs: opts.waitBudgetMs } : {}),
+        waitSignal: signal,
+        makePending: makeSpeechPending,
+      });
+      if (attached.found) return attached.result;
+      return this.readSpeechJob(journal.resumeJob(claim.job.jobId).job);
+    }
+    if (claim.action !== "submit") {
+      return this.readSpeechJob(claim.job);
+    }
+
+    let job = claim.job;
+    const runJournaledSpeech = async (execSignal: AbortSignal): Promise<SpeechAssetGenerationOutcome> => {
+      if (job.status === "queued") {
+        const transitioned = journal.transitionQueuedToClaimed(job.jobId, { expectedVersion: job.version });
+        job = transitioned.job;
+        if (!transitioned.claimed) return this.readSpeechJob(job);
+      }
+      try {
+        const res = await generateSpeechViaProtocol({
+          protocol,
+          providerId: provider.id,
+          ...(provider.baseUrl ? { baseUrl: provider.baseUrl } : {}),
+          ...(apiKey ? { apiKey } : {}),
+          text: params.text,
+          voice: effectiveVoice,
+          ...(params.stylePrompt ? { stylePrompt: params.stylePrompt } : {}),
+          ...(modelId ? { model: modelId } : {}),
+          ...(params.speakers ? { speakers: params.speakers } : {}),
+          signal: execSignal,
+          ...(this.host.fetchImpl ? { fetchImpl: this.host.fetchImpl } : {}),
+        });
+        const bytes = Buffer.from(res.bytesBase64, "base64");
+        const contentHash = sha256Hex(bytes);
+        const localPath = await this.persistMediaArtifact({ job, bytes, mediaType: res.mediaType, contentHash });
+        job = journal.recordCompleted(job.jobId, {
+          localPath,
+          contentHash,
+          mediaType: res.mediaType,
+          costUsd: res.costUsd,
+          resultJson: JSON.stringify({
+            voice: safeText(res.voice),
+            sampleRate: res.sampleRate,
+            durationSec: res.durationSec,
+          }),
+          expectedVersion: job.version,
+        });
+        return { outcome: "completed", ...res, voice: safeText(res.voice), provider: job.providerId, model: job.model };
+      } catch (err) {
+        const failure = {
+          errorMessage: safeText(err instanceof Error ? err.message : String(err)),
+          expectedVersion: job.version,
+        };
+        const updated = isConfirmedNotExecutedMediaError(err)
+          ? journal.recordFailed(job.jobId, { ...failure, confirmedNotExecuted: true })
+          : journal.recordUnknownOutcome(job.jobId, failure);
+        return this.readSpeechJob(updated);
+      }
+    };
+
+    return this.host.backgroundMediaJobs.runOrAttach<SpeechAssetGenerationOutcome>({
+      key: job.jobId,
+      projectId: params.projectId,
+      kind: "speech",
+      operationId,
+      provider: job.providerId,
+      model: job.model,
+      providerAccountId: job.providerAccountId,
+      ...(job.collectionOptions?.outputPath ? { outputPath: job.collectionOptions.outputPath } : {}),
+      ...(opts?.noticeScope ? { noticeScope: opts.noticeScope } : {}),
+      ...(opts?.waitBudgetMs !== undefined ? { waitBudgetMs: opts.waitBudgetMs } : {}),
+      waitSignal: signal,
+      start: ({ signal: jobSignal }) => runJournaledSpeech(jobSignal),
+      makePending: makeSpeechPending,
+      classifyOutcome: classifyMediaOutcome,
+    });
+  }
+
+  async generateTtsWithSettings(
+    settings: AiSettings,
+    params: MainTtsGenRequest,
+    signal: AbortSignal,
+  ): Promise<MainTtsGenResult> {
+    const outcome = await this.generateTtsOperationWithSettings(settings, params, signal);
+    if (outcome.outcome !== "completed") {
+      throw new Error(
+        "errorMessage" in outcome && outcome.errorMessage
+          ? outcome.errorMessage
+          : `TTS synthesis ended with status "${outcome.outcome}"`,
+      );
+    }
+    return {
+      bytesBase64: outcome.bytesBase64,
+      mediaType: outcome.mediaType,
+      sampleRate: outcome.sampleRate,
+      durationSec: outcome.durationSec,
+      provider: outcome.provider,
+      model: outcome.model,
+      voice: outcome.voice,
+      costUsd: outcome.costUsd,
+    };
+  }
+
+  async generateAudioWithSettings(
+    kind: "sfx" | "music",
+    settings: AiSettings,
+    params: MainSfxGenRequest | MainMusicGenRequest,
+    signal: AbortSignal,
+    opts?: { waitBudgetMs?: number; noticeScope?: string },
+  ): Promise<MainAudioGenerationOutcome> {
+    assertMediaWaitBudget(opts?.waitBudgetMs);
+    if (signal.aborted) {
+      const err = new Error("Audio generation cancelled");
+      err.name = "AbortError";
+      throw err;
+    }
+    const { projectId, collectionOptions, ...rawRequest } = params;
+    const operationId = MediaOperationIdSchema.parse(rawRequest.idempotencyKey);
+    const makeAudioPending = ({
+      jobId,
+      provider: p,
+      model: m,
+      elapsedMs,
+    }: BackgroundMediaJobSnapshot): MainAudioGenerationOutcome => ({
+      outcome: "pending",
+      provider: p,
+      model: m,
+      jobId,
+      elapsedMs,
+    });
+    const request = kind === "sfx" ? SfxGenerationRequestSchema.parse(rawRequest) : MusicGenerationRequestSchema.parse(rawRequest);
+    const configuredProviders = await this.host.listAiCredentialIds();
+    const caps = resolveMediaCapabilitiesStatus({ settings, configuredProviders });
+    const { provider, modelId } = kind === "sfx"
+      ? this.resolveTargetSfxProvider(caps, request.providerId, request.model)
+      : this.resolveTargetMusicProvider(caps, request.providerId, request.model);
+    const sfxProtocol = provider.sfxProtocol;
+    const musicProtocol = provider.musicProtocol;
+    const protocol = kind === "sfx" ? sfxProtocol : musicProtocol;
+    const apiKey = (await this.host.getAiSecret(provider.id))?.trim() || "";
+    const allSecrets = await this.host.collectAllStoredSecrets(apiKey);
+    const safeText = (text: string) => redactMediaProviderText(text, allSecrets);
+    signal.throwIfAborted();
+    const journal = this.host.getOrOpenMediaJobJournal();
+    const claim = journal.enqueueSubmission({
+      projectId, kind, providerId: safeText(provider.id), providerAccountId: provider.id,
+      model: safeText(modelId), idempotencyKey: operationId,
+      operationScoped: true,
+      requestFingerprint: computeCanonicalFingerprint({
+        provider: provider.id, modelId, protocol: protocol ?? null, baseUrl: provider.baseUrl ?? null,
+        prompt: request.prompt, durationSec: request.durationSec ?? null, loop: request.loop ?? false,
+        promptInfluence: "promptInfluence" in request ? request.promptInfluence ?? null : null,
+        preset: "preset" in request ? request.preset ?? null : null,
+        instrumental: "instrumental" in request ? request.instrumental ?? null : null,
+      }),
+      ...(collectionOptions ? { collectionOptions } : {}),
+    });
+    if (claim.action === "in_progress") {
+      if (opts?.waitBudgetMs === undefined) return this.readAudioJob(claim.job);
+      const attached = await this.host.backgroundMediaJobs.attachIfActive<MainAudioGenerationOutcome>(claim.job.jobId, {
+        ...(opts?.waitBudgetMs !== undefined ? { waitBudgetMs: opts.waitBudgetMs } : {}),
+        waitSignal: signal,
+        makePending: makeAudioPending,
+      });
+      if (attached.found) return attached.result;
+      return this.readAudioJob(journal.resumeJob(claim.job.jobId).job);
+    }
+    if (claim.action !== "submit") return this.readAudioJob(claim.job);
+
+    let job = claim.job;
+    const runAudio = async (execSignal: AbortSignal): Promise<MainAudioGenerationOutcome> => {
+      if (job.status === "queued") {
+        const transitioned = journal.transitionQueuedToClaimed(job.jobId, { expectedVersion: job.version });
+        job = transitioned.job;
+        if (!transitioned.claimed) return this.readAudioJob(job);
+      }
+      const args = {
+        prompt: request.prompt,
+        providerId: provider.id,
+        model: modelId,
+        ...(request.durationSec !== undefined ? { durationSec: request.durationSec } : {}),
+        ...(request.loop !== undefined ? { loop: request.loop } : {}),
+        ...("promptInfluence" in request && request.promptInfluence !== undefined ? { promptInfluence: request.promptInfluence } : {}),
+        ...("preset" in request && request.preset !== undefined ? { preset: request.preset } : {}),
+        ...("instrumental" in request && request.instrumental !== undefined ? { instrumental: request.instrumental } : {}),
+        ...(provider.baseUrl ? { baseUrl: provider.baseUrl } : {}),
+        ...(apiKey ? { apiKey } : {}),
+        signal: execSignal,
+        ...(this.host.fetchImpl ? { fetchImpl: this.host.fetchImpl } : {}),
+      };
+      try {
+        let audio: SfxGenerationResult;
+        if (kind === "sfx" && sfxProtocol) {
+          audio = await generateSfxViaProtocol({ ...args, protocol: sfxProtocol });
+        } else if (kind === "music" && musicProtocol) {
+          audio = await generateMusicViaProtocol({ ...args, protocol: musicProtocol });
+        } else {
+          throw new ElevenLabsPreExecutionError("No audio protocol is configured for this operation");
+        }
+        const bytes = Buffer.from(audio.bytesBase64, "base64");
+        const contentHash = sha256Hex(bytes);
+        const localPath = await this.persistMediaArtifact({ job, bytes, mediaType: audio.mediaType, contentHash });
+        job = journal.recordCompleted(job.jobId, {
+          localPath, contentHash, mediaType: audio.mediaType, costUsd: audio.costUsd,
+          resultJson: JSON.stringify({ sampleRate: audio.sampleRate, durationSec: audio.durationSec }),
+          expectedVersion: job.version,
+        });
+        return audioWithBudget({ ...audio, provider: job.providerId, model: job.model, outcome: "completed" });
+      } catch (err) {
+        const failure = { errorMessage: safeText(err instanceof Error ? err.message : String(err)), expectedVersion: job.version };
+        const updated = protocol === "procedural-wav" || err instanceof ElevenLabsPreExecutionError
+          ? journal.recordFailed(job.jobId, { ...failure, confirmedNotExecuted: true })
+          : journal.recordUnknownOutcome(job.jobId, failure);
+        return this.readAudioJob(updated);
+      }
+    };
+
+    return this.host.backgroundMediaJobs.runOrAttach<MainAudioGenerationOutcome>({
+      key: job.jobId,
+      projectId,
+      kind,
+      operationId,
+      provider: job.providerId,
+      model: job.model,
+      providerAccountId: job.providerAccountId,
+      ...(job.collectionOptions?.outputPath ? { outputPath: job.collectionOptions.outputPath } : {}),
+      ...(opts?.noticeScope ? { noticeScope: opts.noticeScope } : {}),
+      ...(opts?.waitBudgetMs !== undefined ? { waitBudgetMs: opts.waitBudgetMs } : {}),
+      waitSignal: signal,
+      start: ({ signal: jobSignal }) => runAudio(jobSignal),
+      makePending: makeAudioPending,
+      classifyOutcome: classifyMediaOutcome,
+    });
+  }
+
+  async generateSfx(
+    params: MainSfxGenRequest,
+    signal: AbortSignal,
+    opts?: { waitBudgetMs?: number; noticeScope?: string },
+  ): Promise<MainAudioGenerationOutcome> {
+    return withSafeMediaDiagnostics(
+      (extra) => this.host.collectAllStoredSecrets(extra),
+      async () => this.generateAudioWithSettings("sfx", await this.host.getSettings(), params, signal, opts),
+    );
+  }
+
+  async generateMusic(
+    params: MainMusicGenRequest,
+    signal: AbortSignal,
+    opts?: { waitBudgetMs?: number; noticeScope?: string },
+  ): Promise<MainAudioGenerationOutcome> {
+    return withSafeMediaDiagnostics(
+      (extra) => this.host.collectAllStoredSecrets(extra),
+      async () => this.generateAudioWithSettings("music", await this.host.getSettings(), params, signal, opts),
+    );
+  }
+
+  async generateModel3dWithSettings(
+    settings: AiSettings,
+    params: MainModel3dGenRequest,
+    signal: AbortSignal,
+    opts?: { waitBudgetMs?: number; noticeScope?: string },
+  ): Promise<Model3dGenerationOutcome> {
+    assertMediaWaitBudget(opts?.waitBudgetMs);
+    if (signal.aborted) {
+      const err = new Error("3D generation cancelled");
+      err.name = "AbortError";
+      throw err;
+    }
+    return withSafeMediaDiagnostics(
+      (extra) => this.host.collectAllStoredSecrets(extra),
+      async (secrets) => {
+        const configuredProviders = await this.host.listAiCredentialIds();
+        const caps = resolveMediaCapabilitiesStatus({ settings, configuredProviders });
+        const { provider, modelId } = this.resolveTargetModel3dProvider(caps, params.providerId, params.modelId);
+        const config = await this.model3dProviderConfig(provider, modelId);
+        if (!config) throw new Error(`服务商「${provider.displayName}」尚未保存 API Key。`);
+        const idempotencyKey = MediaOperationIdSchema.parse(params.idempotencyKey);
+        const request = Model3dGenerationRequestSchema.parse({
+          idempotencyKey,
+          providerAccountId: provider.id,
+          prompt: params.prompt,
+          providerId: provider.id,
+          modelId,
+          mode: params.mode ?? (params.referenceImage ? "image-to-3d" : "text-to-3d"),
+          ...(params.referenceImage ? {
+            referenceImage: {
+              mediaType: params.referenceImage.mediaType,
+              bytesBase64: params.referenceImage.dataBase64,
+              role: "concept-mockup" as const,
+            },
+          } : {}),
+          ...(params.targetPolycount !== undefined ? { targetPolycount: params.targetPolycount } : {}),
+          texture: params.texture ?? true,
+          pbr: params.pbr ?? true,
+          rig: params.rig ?? false,
+        });
+
+        signal.throwIfAborted();
+        const artifactOpts = this.mediaArtifactOptions();
+        const diagnosticConfig = { ...config, diagnosticSecrets: secrets };
+        let claimed = claimModel3dSubmission({
+          projectId: params.projectId,
+          config: diagnosticConfig,
+          request,
+          journal: artifactOpts.journal,
+          initialStatus: "queued",
+          ...(params.collectionOptions ? { collectionOptions: params.collectionOptions } : {}),
+        });
+        if (claimed.claim.action === "in_progress") {
+          if (opts?.waitBudgetMs !== undefined) {
+            const attached = await this.host.backgroundMediaJobs.attachIfActive<Model3dGenerationOutcome>(claimed.claim.job.jobId, {
+              waitBudgetMs: opts.waitBudgetMs,
+              waitSignal: signal,
+              makePending: makeModel3dPending,
+            });
+            if (attached.found) return attached.result;
+            claimed = { ...claimed, claim: artifactOpts.journal.resumeJob(claimed.claim.job.jobId) };
+          }
+        }
+
+        const execute = (jobSignal: AbortSignal, onProgress?: Parameters<typeof executeClaimedModel3dSubmission>[0]["onProgress"]) =>
+          executeClaimedModel3dSubmission({
+            ...artifactOpts,
+            config: diagnosticConfig,
+            request,
+            projectId: params.projectId,
+            signal: jobSignal,
+            ...(onProgress ? { onProgress } : {}),
+          }, claimed);
+
+        const job = claimed.claim.job;
+        if (claimed.claim.action !== "submit" && claimed.claim.action !== "poll_remote") {
+          return (await execute(signal)).outcome;
+        }
+        return this.host.backgroundMediaJobs.runOrAttach<Model3dGenerationOutcome>({
+          key: job.jobId,
+          projectId: params.projectId,
+          kind: "model3d",
+          operationId: idempotencyKey,
+          provider: job.providerId,
+          model: job.model,
+          providerAccountId: job.providerAccountId,
+          ...(job.providerJobId ? { providerJobId: job.providerJobId } : {}),
+          ...(job.collectionOptions?.outputPath ? { outputPath: job.collectionOptions.outputPath } : {}),
+          ...(opts?.noticeScope ? { noticeScope: opts.noticeScope } : {}),
+          ...(opts?.waitBudgetMs !== undefined ? { waitBudgetMs: opts.waitBudgetMs } : {}),
+          waitSignal: signal,
+          start: async ({ signal: jobSignal, update }) => (await execute(jobSignal, ({ job: progressJob, poll }) => {
+            update({
+              ...(progressJob.providerJobId ? { providerJobId: progressJob.providerJobId } : {}),
+              ...(poll.progressPct !== undefined ? { progressPct: poll.progressPct } : {}),
+            });
+          })).outcome,
+          makePending: makeModel3dPending,
+          classifyOutcome: classifyMediaOutcome,
+        });
+      },
+    );
+  }
+
+  async resumeMediaOperation(
+    projectId: string,
+    kind: MediaOperationKind,
+    operationId: string,
+    signal: AbortSignal,
+    opts?: { waitBudgetMs?: number; noticeScope?: string },
+  ): Promise<MediaAssetOperationResult> {
+    assertMediaWaitBudget(opts?.waitBudgetMs);
+    if (signal.aborted) {
+      const err = new Error("Media resume cancelled");
+      err.name = "AbortError";
+      throw err;
+    }
+    return withSafeMediaDiagnostics(
+      (extra) => this.host.collectAllStoredSecrets(extra),
+      async (secrets) => {
+        const normalizedOperationId = MediaOperationIdSchema.parse(operationId);
+        // Look up durable journal receipt FIRST so provider/setting changes never strand a completed or active job.
+        const options = this.mediaArtifactOptions();
+        const job = options.journal.getJobByOperationId(projectId, kind, normalizedOperationId);
+        if (!job) throw new Error("No media operation with this ID was found in the current project");
+        const collectionOptions = () => options.journal.getJob(job.jobId)?.collectionOptions ?? null;
+
+        if (kind === "image") {
+          const attached = await this.host.backgroundMediaJobs.attachIfActive<ImageAssetGenerationOutcome>(job.jobId, {
+            ...(opts?.waitBudgetMs !== undefined ? { waitBudgetMs: opts.waitBudgetMs } : {}),
+            waitSignal: signal,
+            makePending: ({ jobId, provider: p, model: m, providerJobId, progressPct, elapsedMs }) => ({
+              outcome: "pending",
+              provider: p,
+              model: m,
+              jobId,
+              ...(providerJobId ? { providerJobId } : {}),
+              ...(progressPct !== undefined ? { progressPct } : {}),
+              elapsedMs,
+            }),
+          });
+          if (attached.found) {
+            return { kind: "image", operationId: normalizedOperationId, result: attached.result, collectionOptions: collectionOptions() };
+          }
+          this.host.backgroundMediaJobs.acknowledgeNotice(projectId, job.jobId);
+          return {
+            kind: "image",
+            operationId: normalizedOperationId,
+            result: await this.readImageJob(options.journal.resumeJob(job.jobId).job),
+            collectionOptions: collectionOptions(),
+          };
+        }
+
+        if (kind === "speech") {
+          const attached = await this.host.backgroundMediaJobs.attachIfActive<SpeechAssetGenerationOutcome>(job.jobId, {
+            ...(opts?.waitBudgetMs !== undefined ? { waitBudgetMs: opts.waitBudgetMs } : {}),
+            waitSignal: signal,
+            makePending: ({ jobId, provider: p, model: m, providerJobId, progressPct, elapsedMs }) => ({
+              outcome: "pending",
+              provider: p,
+              model: m,
+              jobId,
+              ...(providerJobId ? { providerJobId } : {}),
+              ...(progressPct !== undefined ? { progressPct } : {}),
+              elapsedMs,
+            }),
+          });
+          if (attached.found) {
+            return { kind: "speech", operationId: normalizedOperationId, result: attached.result, collectionOptions: collectionOptions() };
+          }
+          this.host.backgroundMediaJobs.acknowledgeNotice(projectId, job.jobId);
+          return {
+            kind: "speech",
+            operationId: normalizedOperationId,
+            result: await this.readSpeechJob(options.journal.resumeJob(job.jobId).job),
+            collectionOptions: collectionOptions(),
+          };
+        }
+
+        if (kind === "sfx" || kind === "music") {
+          const attached = await this.host.backgroundMediaJobs.attachIfActive<MainAudioGenerationOutcome>(job.jobId, {
+            ...(opts?.waitBudgetMs !== undefined ? { waitBudgetMs: opts.waitBudgetMs } : {}),
+            waitSignal: signal,
+            makePending: ({ jobId, provider: p, model: m, elapsedMs }) => ({
+              outcome: "pending",
+              provider: p,
+              model: m,
+              jobId,
+              elapsedMs,
+            }),
+          });
+          if (attached.found) {
+            return { kind, operationId: normalizedOperationId, result: attached.result, collectionOptions: collectionOptions() };
+          }
+          this.host.backgroundMediaJobs.acknowledgeNotice(projectId, job.jobId);
+          return {
+            kind,
+            operationId: normalizedOperationId,
+            result: await this.readAudioJob(options.journal.resumeJob(job.jobId).job),
+            collectionOptions: collectionOptions(),
+          };
+        }
+
+        const attached = await this.host.backgroundMediaJobs.attachIfActive<Model3dGenerationOutcome>(job.jobId, {
+          ...(opts?.waitBudgetMs !== undefined ? { waitBudgetMs: opts.waitBudgetMs } : {}),
+          waitSignal: signal,
+          makePending: makeModel3dPending,
+        });
+        if (attached.found) {
+          return { kind: "model3d", operationId: normalizedOperationId, result: attached.result, collectionOptions: collectionOptions() };
+        }
+
+        const observed = options.journal.resumeJob(job.jobId);
+        const latest = observed.job;
+        let config: Model3dProviderConfig | undefined;
+        const needsProvider = observed.action === "poll_remote" ||
+          (observed.action === "reuse_completed" && !latest.localPath && latest.providerJobId !== null);
+        if (needsProvider) {
+          const settings = await this.host.getSettings();
+          const configuredProviders = await this.host.listAiCredentialIds();
+          const caps = resolveMediaCapabilitiesStatus({ settings, configuredProviders });
+          const provider = caps.providers.find((item) => item.id === latest.providerAccountId && item.enabled);
+          if (provider) config = await this.model3dProviderConfig(provider, latest.model);
+          if (config && !matchesModel3dResumeEndpoint(config, latest)) config = undefined;
+        }
+        signal.throwIfAborted();
+        const diagnosticConfig = config ? { ...config, diagnosticSecrets: secrets } : undefined;
+        const execute = (jobSignal: AbortSignal, onProgress?: Parameters<typeof resumeModel3dWithJournal>[0]["onProgress"]) =>
+          resumeModel3dWithJournal({ ...options, signal: jobSignal, ...(onProgress ? { onProgress } : {}) }, latest.jobId, diagnosticConfig);
+        if (needsProvider && config) {
+          const result = await this.host.backgroundMediaJobs.runOrAttach<Model3dGenerationOutcome>({
+            key: latest.jobId,
+            projectId,
+            kind: "model3d",
+            operationId: normalizedOperationId,
+            provider: latest.providerId,
+            model: latest.model,
+            providerAccountId: latest.providerAccountId,
+            ...(latest.providerJobId ? { providerJobId: latest.providerJobId } : {}),
+            ...(latest.collectionOptions?.outputPath ? { outputPath: latest.collectionOptions.outputPath } : {}),
+            ...(opts?.noticeScope ? { noticeScope: opts.noticeScope } : {}),
+            ...(opts?.waitBudgetMs !== undefined ? { waitBudgetMs: opts.waitBudgetMs } : {}),
+            waitSignal: signal,
+            start: async ({ signal: jobSignal, update }) => (await execute(jobSignal, ({ job: progressJob, poll }) => {
+              update({
+                ...(progressJob.providerJobId ? { providerJobId: progressJob.providerJobId } : {}),
+                ...(poll.progressPct !== undefined ? { progressPct: poll.progressPct } : {}),
+              });
+            })).outcome,
+            makePending: makeModel3dPending,
+            classifyOutcome: classifyMediaOutcome,
+          });
+          return { kind: "model3d", operationId: normalizedOperationId, result, collectionOptions: collectionOptions() };
+        }
+        const result = await execute(signal);
+        if (result.outcome.outcome !== "pending") this.host.backgroundMediaJobs.acknowledgeNotice(projectId, job.jobId);
+        return { kind: "model3d", operationId: normalizedOperationId, result: result.outcome, collectionOptions: collectionOptions() };
+      },
+    );
+  }
+}
