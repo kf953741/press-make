@@ -1,3 +1,7 @@
+> **历史交付记录｜自 2026-12-05 起归档**
+>
+> 本文保留原始计划、历史交付与验收证据；其中“定稿”“完成”“签发”等仅适用于记录中的版本，不再作为当前路线或新增实现的约束。当前有效架构与路线请看 [docs/ARCHITECTURE-MVP.md](ARCHITECTURE-MVP.md) 与 [docs/adr/README.md](adr/README.md)。
+
 # Press Make — Stage 1.5 · M3 实施计划（项目管理 + 存储瘦身 + 多引擎 + AI 产线与 Codex 重构）
 
 > 前置基线：Stage 1.5 M0（`d5ca149`）/ M1（`9ea225a`）/ M2（`8ea38dd`，Windows x64 CI Run `46164453600` & macOS arm64 DMG 23/23 全绿）均已正式签发。

@@ -1,3 +1,7 @@
+> **定位更新｜历史实测与样本记录，2026-12-05**
+>
+> 下文全部历史样本、数据与当时判断原样保留，不代表新架构已验收。其“主要在同一 coding 回合内缩短路径”的旧中心判断，已由 [ADR-001](../adr/001-work-document-and-runtime-ownership.md) / [ADR-002](../adr/002-edit-command-and-creator-session.md) 更新为：**将高频编辑移出 coding 回合，以 `EditCommand` + `CreatorSession` 为核心**。当前架构与三阶段目标以 [架构主文档](../ARCHITECTURE-MVP.md) 与 [ADR 索引](../adr/README.md) 为准。
+
 # Press Make 普通创作者架构复审
 
 审查基线为本地 `81d0ab3`。本报告用于决定普通用户的创作主线和验收标准。

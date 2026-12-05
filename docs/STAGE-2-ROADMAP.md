@@ -1,3 +1,7 @@
+> **历史交付记录｜自 2026-12-05 起归档**
+>
+> 本文保留原始计划、历史交付与验收证据；其中“定稿”“完成”“签发”等仅适用于记录中的版本，不再作为当前路线或新增实现的约束。当前有效架构与路线请看 [docs/ARCHITECTURE-MVP.md](ARCHITECTURE-MVP.md) 与 [docs/adr/README.md](adr/README.md)。
+
 # Press Make — Stage 2 自我迭代路线图（M6 · M7 · M8）
 
 > 基于对 **OhMyGame**、**OpenGame**、**Rosebud AI**、**Summer Engine** 与 **ThreeDog.js** 的深度竞品调研，以及 Press Make Stage 1.5（M0–M5 + Capability Provider Registry）代码基线 `493c217` 制定。
