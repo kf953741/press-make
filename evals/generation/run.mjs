@@ -12,12 +12,14 @@ const { values } = parseArgs({ options: {
   effort: { type: "string" }, direction: { type: "string" }, "timeout-minutes": { type: "string", default: "12" },
   "cases-file": { type: "string" }, "expect-source-head": { type: "string" },
   "plan-only": { type: "boolean" },
+  "original-flow": { type: "boolean" },
 } });
 const cases = JSON.parse(await readFile(values["cases-file"] ?? new URL("./cases.json", import.meta.url), "utf8"));
 const matches = Array.isArray(cases) ? cases.filter(entry => entry?.id === values.case) : [];
 const item = matches.length === 1 ? matches[0] : undefined;
 const minutes = Number(values["timeout-minutes"]);
 const planOnly = values["plan-only"] === true;
+const originalFlow = values["original-flow"] === true;
 const model = values.model ?? "gpt-6.2-sol";
 const effort = values.effort ?? "xhigh";
 if ((!planOnly && !values.out) || !item || ![item.id, item.prompt, item.watchFor].every(value => typeof value === "string" && value.trim()) ||
@@ -61,6 +63,7 @@ const identity = {
   directionHash: direction ? sha256(direction) : null,
   caseHash: sha256(canonicalJson(item)),
   promptHash: sha256(prompt),
+  ...(originalFlow ? { creationFlow: "prepare-original" } : {}),
 };
 const inputHash = sha256(canonicalJson(identity));
 if (planOnly) {
@@ -89,7 +92,10 @@ const host = new StudioHost({
     engineId: options.project.engineId, projectDir: options.workspaceDir,
     initialSnapshot: options.initialSnapshot, sandboxBaseDir: staging,
     webSearchMode: "disabled", imageGenerationEnabled: false,
-    hostToolCallbacks: { playtestCandidate: options.playtestCandidate },
+    hostToolCallbacks: {
+      playtestCandidate: options.playtestCandidate,
+      ...(originalFlow && options.playSession ? { playSession: options.playSession } : {}),
+    },
   }),
 });
 const startedPerf = performance.now();
@@ -113,10 +119,11 @@ host.subscribe(({ event }) => {
     report.runtimePhaseDurations.push({ event: event.type, durationMs: event.durationMs });
   }
   if (["turn_started", "build_finished", "playtest_finished",
-    "ai_repair_started", "turn_failed", "turn_settled"].includes(event.type)) {
+    "ai_repair_started", "turn_failed", "turn_settled", "candidate_preview_ready"].includes(event.type)) {
     report.milestones.push({ event: event.type, elapsedMs: elapsed });
     console.log("stage", event.type, Math.round(elapsed / 1000));
   }
+  if (event.type === "candidate_preview_ready") report.firstCandidateReadyMs ??= elapsed;
 });
 const measure = async (phase, fn) => {
   const start = performance.now();
@@ -126,9 +133,15 @@ const measure = async (phase, fn) => {
 let timer;
 let expired = false;
 try {
+  const preparedIdea = originalFlow ? await measure("prepareOriginal", () => host.enhancePrompt(
+    { prompt, scope: "prepare-original" }, { signal: AbortSignal.timeout(minutes * 60_000) },
+  )) : null;
   let state = await measure("createProject", () => host.createProject({
     targetDir: path.join(root, "game"), name: item.id,
-    initialPrompt: item.prompt, autoBootstrapV1: false,
+    initialPrompt: preparedIdea ? prompt : item.prompt, autoBootstrapV1: false,
+    ...(preparedIdea ? {
+      preparationId: preparedIdea.preparationId, engineId: preparedIdea.engineId, skeletonId: "blank",
+    } : {}),
   }));
   report.start = { engine: state.project.engineId, skeleton: state.project.skeletonId,
     lookPreset: state.project.lookPreset ?? null, worldTheme: state.project.worldTheme ?? null,

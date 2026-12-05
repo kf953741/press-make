@@ -599,8 +599,15 @@ describe("M4 — Code Explorer/Manual Edit Gate, Project Duplication, Clean Sour
         expect(snap.project.engineId).toBe(engineId);
         expect(snap.project.skeletonId).toBe("blank");
         expect(snap.pointers.previewRev).toBeNull();
-        expect(snap.config?.specs).toEqual([]);
-        expect(snap.config?.values).toEqual({});
+        if (engineId === "three-3d") {
+          expect(snap.config?.specs).toEqual([expect.objectContaining({
+            key: "reducedMotion", type: "boolean", defaultValue: false, category: "accessibility",
+          })]);
+          expect(snap.config?.values).toEqual({ reducedMotion: false });
+        } else {
+          expect(snap.config?.specs).toEqual([]);
+          expect(snap.config?.values).toEqual({});
+        }
         expect(snap.assetsManifest?.slots).toEqual([]);
         expect(snap.constraints?.lockedRules).toEqual([]);
         expect(snap.constraints?.gameTitle).toBe(`Blank ${engineId}`);

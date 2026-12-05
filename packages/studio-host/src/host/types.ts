@@ -154,6 +154,11 @@ export interface SequencedStudioEvent {
         requestId: string;
         delta: string;
         totalChars: number;
+      }
+    | {
+        type: "candidate_preview_ready";
+        candidateId: string;
+        artifactDigestHex: string;
       };
 }
 
@@ -206,6 +211,20 @@ export type SimulateGameRequest = SimulationScenario & {
   candidateWorkspaceDir: string;
   signal?: AbortSignal;
 };
+
+export interface BuiltInteractiveCandidate {
+  artifact: BuiltArtifact;
+  tmpDir: string;
+  seed?: number;
+  sceneId?: string;
+}
+
+export interface InteractiveTurnContext {
+  sessionIds?: Set<string>;
+  signal?: AbortSignal;
+  onCandidate?: (candidate: BuiltInteractiveCandidate) => void;
+  beforeBuild?: (workspaceDir: string) => Promise<void>;
+}
 
 export interface StudioPlaySessionActionRequest {
   action: "open" | "act" | "inspect" | "capture" | "close";
@@ -341,12 +360,12 @@ export interface StudioHostOptions {
     params: StudioCodingSessionFactoryParams,
   ) => Promise<CodingSession> | CodingSession;
   /** Pluggable MediaProvider factory for idempotent AI image generation. */
-  mediaProviderFactory?: (params: { turnToken: string | undefined }) =>
+  mediaProviderFactory?: (params: { turnToken: string | undefined; projectId?: string }) =>
     | Promise<StudioMediaProviderHandle | null>
     | StudioMediaProviderHandle
     | null;
   /** Pluggable speech/TTS provider factory for voiceover/dialogue audio synthesis (.wav / .mp3). */
-  ttsProviderFactory?: (params: { turnToken: string | undefined }) =>
+  ttsProviderFactory?: (params: { turnToken: string | undefined; projectId?: string }) =>
     | Promise<StudioTtsProvider | null>
     | StudioTtsProvider
     | null;
@@ -503,6 +522,7 @@ export interface RunOrchestratedTurnParams {
   manualEdits?: SubmitManualFileEditRequest["edits"];
   expectedLiveSourceRev?: string;
   verifyCandidateArtifact?: (artifact: BuiltArtifact) => void;
+  applyReadyDirectorArtwork?: (workspaceDir: string) => Promise<void>;
   metadataOnly?: boolean;
   authorizedRuleChangeIds?: readonly string[];
   allowCustomInstructionsChange?: boolean;
@@ -564,8 +584,13 @@ export interface StudioHostOpsContext {
   closeAllPlaySessions(): Promise<void>;
   handlePlaySessionAction(
     params: StudioPlaySessionActionRequest,
-    turnContext?: { sessionIds?: Set<string>; signal?: AbortSignal; beforeBuild?: (workspaceDir: string) => Promise<void> },
+    turnContext?: InteractiveTurnContext,
   ): Promise<StudioPlaySessionActionResult>;
+  offerInteractiveCandidate(
+    ctx: OpenProjectSession,
+    candidate: BuiltInteractiveCandidate & { turnToken: string; order: number; casVersion: number; workerEpoch: number },
+  ): boolean;
+  discardInteractiveCandidate(turnToken: string): void;
   requireProject(): OpenProjectSession;
   assertNotClosing(ctx: OpenProjectSession): void;
   assertMatchingProjectId(

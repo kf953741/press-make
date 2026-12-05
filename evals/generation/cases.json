@@ -1,5 +1,12 @@
 [
   {
+    "id": "coastal-kart",
+    "split": "dev",
+    "family": "racing",
+    "prompt": "做一个原创 3D 卡丁车竞速游戏。Q版赛璐璐风格，带可爱的车手和海滨卡通赛道。漂移积攒氮气，松开后加速。键盘和手机触屏都能跑完一圈并立即重开。",
+    "watchFor": "可以用键盘和触屏起跑、漂移充能、退出漂移后加速、完成一圈和重开。车手与赛道风格一致，手机开局视野清晰。"
+  },
+  {
     "id": "evidence-desk",
     "split": "dev",
     "family": "deduction",

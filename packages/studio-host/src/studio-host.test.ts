@@ -2,7 +2,7 @@ import { cp, lstat, mkdir, mkdtemp, readFile, rm, symlink, utimes, writeFile } f
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { deflateSync } from "node:zlib";
+import { deflateRawSync, deflateSync, gzipSync } from "node:zlib";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   PiSessionSnapshotSchema,
@@ -1132,6 +1132,50 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
       await host.closeProject();
     }
   }, 60_000);
+
+  it.each(["draft", "sealed"] as const)("supersedes a %s preview while the previous draft server is closing", async (mode) => {
+    const host = new StudioHost({ playtest: makePassingPlaytestExecutor() });
+    const closing = latch();
+    const allowClose = latch();
+    try {
+      const snap = await host.createProject({
+        targetDir: path.join(tmpRoot, "preview-close-race"),
+        name: "Preview Race",
+        skeletonId: "sunlit-cove",
+        autoBootstrapV1: false,
+      });
+      const request = {
+        projectId: snap.project.projectId,
+        projectSessionId: snap.projectSessionId,
+        frameAncestorsOrigin: "pressmake://workbench",
+      };
+      const first = await host.startDraftPreview(request);
+      if (first.superseded) throw new Error("Initial draft preview was unexpectedly superseded");
+      const internal = host as unknown as {
+        draftPreviewManager: { activeDraft: { server: { close: () => Promise<void> } } };
+      };
+      const previousServer = internal.draftPreviewManager.activeDraft.server;
+      const close = previousServer.close.bind(previousServer);
+      previousServer.close = async () => {
+        closing.resolve();
+        await allowClose.promise;
+        await close();
+      };
+
+      const replacement = mode === "draft"
+        ? expect(host.startDraftPreview(request)).resolves.toMatchObject({ superseded: true })
+        : expect(host.startPreview(request)).rejects.toThrow(/superseded/i);
+      await closing.promise;
+      const stop = host.stopPreview();
+      allowClose.resolve();
+      await stop;
+      await replacement;
+      await expect(fetch(first.baseUrl)).rejects.toThrow();
+    } finally {
+      allowClose.resolve();
+      await host.closeProject();
+    }
+  });
 
   it("supports M1 instant draft preview, warm rollback <100ms timing, revision diff summaries, and itch.io ZIP subpath verification", async () => {
     const dir = path.join(tmpRoot, "m1-host-proj");
@@ -3916,7 +3960,7 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
     }
   }, 60_000);
 
-  it.each(["codex-cli", "claude-code"] as const)("preserves visible %s history across context trimming, reopen, compaction, reset and rollback", async (engine) => {
+  it.each(["codex-cli", "claude-code", "acp-cli"] as const)("preserves visible %s history across context trimming, reopen, compaction, reset and rollback", async (engine) => {
     const targetDir = path.join(tmpRoot, `m6-visible-${engine}`);
     const host = new StudioHost({
       playtest: makePassingPlaytestExecutor(),
@@ -4000,4 +4044,52 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
       await host.closeProject();
     }
   }, 60_000);
+
+  it("blocks ZIP decompression bombs whose deflate payload exceeds declared uncompressed size", () => {
+    const realPayload = Buffer.alloc(64 * 1024, 0x41);
+    const validZip = buildDeterministicZip([{ path: "bomb.txt", data: realPayload }]);
+    const tampered = Buffer.from(validZip);
+
+    // Patch declared uncompressed size (64 KiB -> 16 bytes) in both Local File Header and Central Directory Header
+    const lfhSig = tampered.indexOf(Buffer.from([0x50, 0x4b, 0x03, 0x04]));
+    const cdSig = tampered.indexOf(Buffer.from([0x50, 0x4b, 0x01, 0x02]));
+    expect(lfhSig).toBeGreaterThanOrEqual(0);
+    expect(cdSig).toBeGreaterThan(lfhSig);
+    tampered.writeUInt32LE(16, lfhSig + 22);
+    tampered.writeUInt32LE(16, cdSig + 24);
+
+    expect(() => extractZipEntries(tampered)).toThrow(/exceeded declared uncompressed size/i);
+  });
+
+  it("accepts empty deflated ZIP entries and rejects mismatched stored sizes before copying", () => {
+    const emptyZip = buildDeterministicZip([{ path: "empty.txt", data: Buffer.alloc(0) }]);
+    const originalCentralOffset = emptyZip.readUInt32LE(emptyZip.length - 6);
+    const compressed = deflateRawSync(Buffer.alloc(0));
+    const deflatedZip = Buffer.concat([
+      emptyZip.subarray(0, originalCentralOffset), compressed, emptyZip.subarray(originalCentralOffset),
+    ]);
+    const centralOffset = originalCentralOffset + compressed.length;
+    deflatedZip.writeUInt32LE(centralOffset, deflatedZip.length - 6);
+    deflatedZip.writeUInt16LE(8, 8);
+    deflatedZip.writeUInt16LE(8, centralOffset + 10);
+    deflatedZip.writeUInt32LE(compressed.length, 18);
+    deflatedZip.writeUInt32LE(compressed.length, centralOffset + 20);
+    expect(extractZipEntries(deflatedZip).get("empty.txt")).toEqual(Buffer.alloc(0));
+
+    const storedZip = buildDeterministicZip([{ path: "stored.txt", data: Buffer.from("small") }]);
+    const storedCentralOffset = storedZip.readUInt32LE(storedZip.length - 6);
+    storedZip.writeUInt32LE(0, 22);
+    storedZip.writeUInt32LE(0, storedCentralOffset + 24);
+    expect(() => extractZipEntries(storedZip)).toThrow(/ZIP stored size mismatch/);
+  });
+
+  it("rejects a Blender block whose declared size exceeds the remaining preflight budget", async () => {
+    const file = path.join(tmpRoot, "large-block.blend");
+    const header = Buffer.alloc(12 + 24);
+    header.write("BLENDER-v500");
+    header.write("DATA", 12);
+    header.writeInt32LE(512 * 1024 * 1024, 16);
+    await writeFile(file, gzipSync(header));
+    await expect(core.assertBlendHasNoLinkedLibraries(file)).rejects.toThrow(/decompressed preflight size/);
+  });
 });

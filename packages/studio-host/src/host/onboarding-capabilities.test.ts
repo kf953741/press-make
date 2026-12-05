@@ -123,4 +123,48 @@ describe("computeOnboardingCapabilities", () => {
     expect(localDev.managedCloudConfigured).toBe(true);
     expect(localDev.aiReady).toBe(true);
   });
+
+  it("detects local Antigravity CLI (acp-cli) and respects explicit activeEngine preference", () => {
+    const onlyAntigravity = computeOnboardingCapabilities({
+      env: {},
+      antigravityDetected: true,
+    });
+    expect(onlyAntigravity.aiReady).toBe(true);
+    expect(onlyAntigravity.detectedLocalAgents).toEqual(["antigravity-cli"]);
+    expect(onlyAntigravity.recommendedEngine).toBe("acp-cli");
+    expect(onlyAntigravity.summaryZh).toContain("Antigravity");
+
+    const preferAcp = computeOnboardingCapabilities({
+      env: {},
+      activeEngine: "acp-cli",
+      codexCliDetected: true,
+      localAgents: { antigravity: true },
+    });
+    expect(preferAcp.detectedLocalAgents).toEqual(["codex-cli", "antigravity-cli"]);
+    expect(preferAcp.recommendedEngine).toBe("acp-cli");
+  });
+
+  it("does not mark chat/coding AI ready when only non-LLM media providers are configured", () => {
+    const mediaOnly = computeOnboardingCapabilities({
+      env: {},
+      configuredAiProviders: ["elevenlabs", "voxa3d", "tripo", "meshy", "pressmake-procedural", "pressmake-cloud-audio"],
+      configuredCustomPresets: [{
+        id: "pressmake-cloud-audio",
+        managed: true,
+        baseUrl: "https://audio.example.invalid/v1",
+        capabilities: ["speech"],
+      }],
+    });
+    expect(mediaOnly.aiReady).toBe(false);
+    expect(mediaOnly.recommendedEngine).toBe("none");
+    expect(mediaOnly.quickStartSteps).toHaveLength(1);
+    expect(mediaOnly.quickStartSteps[0]?.id).toBe("connect-ai");
+
+    const withLlm = computeOnboardingCapabilities({
+      env: {},
+      configuredAiProviders: ["voxa3d", "anthropic"],
+    });
+    expect(withLlm.aiReady).toBe(true);
+    expect(withLlm.recommendedEngine).toBe("pi-byok");
+  });
 });

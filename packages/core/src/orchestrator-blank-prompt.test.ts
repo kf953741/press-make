@@ -85,7 +85,10 @@ describe("Fresh Three.js blank turn prompt guidance & LookSpec wiring", () => {
 
     // Original ca9e057 blank brief & ExperienceProbe instructions preserved 100%
     expect(prompt).toContain("Develop an original game around the creator's idea.");
+    expect(prompt).toContain("one polished, replayable slice");
+    expect(prompt).toContain("Explicit creator requirements and approved plans");
     expect(prompt).toContain("Write design-constraints.json.experienceProbe");
+    expect(prompt).toContain("Assert its player-visible consequence");
     expect(prompt).toContain("Call pressmake_playtest_candidate with both viewports after the core action works.");
     expect(prompt).toContain("3D asset production:");
     expect(prompt).toContain("## Versioned Design Constraints (Amalfi Sunset Drift)");

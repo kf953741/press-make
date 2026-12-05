@@ -39,6 +39,7 @@ import {
   type EngineAdapter,
   type GameConfig,
   type LookPresetId,
+  type OriginalIdeaDirection,
   type ProjectMeta,
   type SceneAuditPolicy,
   type SessionSnapshot,
@@ -122,6 +123,7 @@ const ProjectMetaFileSchema = z
     lookPreset: LookPresetIdSchema.optional(),
     worldTheme: WorldThemeIdSchema.optional(),
     sceneAuditPolicy: SceneAuditPolicySchema.optional(),
+    preparedOriginal: z.literal(true).optional(),
     servingProfile: z.enum(["standard-static", "cross-origin-isolated"]),
     createdAt: z.string().datetime(),
   })
@@ -165,6 +167,7 @@ export function resolveBlank3dProjectPolicyBinding(params: {
   prompt?: string;
   artDirectionHint?: string;
   explicitLookPreset?: LookPresetId;
+  useProjectArchetype?: true;
 }): Blank3dProjectPolicyBinding {
   const { project, explicitLookPreset } = params;
   const prompt = params.prompt?.trim() ?? "";
@@ -187,7 +190,7 @@ export function resolveBlank3dProjectPolicyBinding(params: {
         : project.engineId === "phaser-2d"
           ? "phaser-2d"
           : undefined;
-  const routed = prompt
+  const routed = prompt && !params.useProjectArchetype
     ? routePromptToArchetype(prompt, preferredEngineId ? { preferredEngineId } : {})
     : undefined;
   const routedRuntimeArchetype = routed ? findThreeRuntimeArchetype(routed.archetypeId)?.archetypeId : undefined;
@@ -301,6 +304,7 @@ export interface InitStudioProjectParams {
   skeletonId?: string;
   /** Optional one-sentence prompt used to auto-route to a matching gameplay archetype when skeletonId is omitted. */
   initialPrompt?: string;
+  preparedOriginal?: { expandedPrompt: string; direction?: OriginalIdeaDirection };
   /** Optional versioned 3D art-direction preset; inferred deterministically from initialPrompt for blank 3D briefs when omitted. */
   lookPreset?: LookPresetId;
   engineOptions?: Phaser2DEngineOptions;
@@ -371,7 +375,7 @@ export async function initStudioProject(
   const prompt = params.initialPrompt?.trim();
   const preferred = params.engineId === "phaser-2d" || params.engineId === "three-3d" || params.engineId === "godot-4"
     ? params.engineId : undefined;
-  const routed = prompt && (!params.skeletonId || params.skeletonId === "blank")
+  const routed = !params.preparedOriginal && prompt && (!params.skeletonId || params.skeletonId === "blank")
     ? resolvePromptStart(prompt, preferred) : undefined;
   const resolvedEngineId = params.engineId ?? routed?.engineId ?? inferEngineIdForSkeleton(params.skeletonId);
   const resolvedSkeletonId = params.skeletonId ?? routed?.skeletonId ?? defaultSkeletonForEngine(resolvedEngineId);
@@ -422,8 +426,15 @@ export async function initStudioProject(
     await mkdir(scaffoldTmp, { recursive: false });
     await engine.scaffold(scaffoldTmp, resolvedSkeletonId, params.name);
 
+    const direction = params.preparedOriginal?.direction;
+    const is3d = engine.id === "three-3d" || (engine.id === "godot-4" && direction?.dimension === "3d");
+    const runtimeArchetype = engine.id !== "three-3d" ? undefined
+      : direction?.gameplay === "kart-racing" || direction?.gameplay === "road-racing" ? "street-racer-3d"
+      : direction?.gameplay === "water-racing" ? "ocean-skiff-3d" : undefined;
+    const policyCue = params.preparedOriginal && !runtimeArchetype ? undefined : prompt;
+    const visualDirection = runtimeArchetype ? undefined : direction?.directorSpec.paletteAndLighting;
     const resolvedArchetypeId = resolvedSkeletonId === "blank"
-      ? (routed?.archetypeId ?? (engine.id === "three-3d" ? "custom-3d-runtime" : "custom-2d-runtime"))
+      ? (runtimeArchetype ?? routed?.archetypeId ?? (is3d ? "custom-3d-runtime" : "custom-2d-runtime"))
       : undefined;
     const binding = resolveBlank3dProjectPolicyBinding({
       project: {
@@ -431,9 +442,21 @@ export async function initStudioProject(
         skeletonId: resolvedSkeletonId,
         ...(resolvedArchetypeId ? { archetypeId: resolvedArchetypeId } : {}),
       },
-      ...(prompt ? { prompt } : {}),
+      ...(policyCue ? { prompt: policyCue } : {}),
       ...(params.lookPreset ? { explicitLookPreset: params.lookPreset } : {}),
+      ...(visualDirection ? { artDirectionHint: visualDirection } : {}),
+      ...(params.preparedOriginal ? { useProjectArchetype: true } : {}),
     });
+    const fidelity = binding.sceneAuditPolicy?.briefFidelity;
+    if (params.preparedOriginal && fidelity) {
+      const explicit = (prompt ?? "").split(/[，,。.;；\n]/u)
+        .filter(clause => !/不要|不需|无需|不设|没有|无(?:人驾|驾驶员|车手|对手|车队)|\b(?:no|without|avoid|driverless)\b/i.test(clause))
+        .join("\n");
+      fidelity.requiresVisibleDriver = runtimeArchetype === "street-racer-3d" &&
+        /车手|驾驶员|\b(?:driver|pilot)\b/i.test(explicit);
+      fidelity.requiresCohesiveFleet = runtimeArchetype === "street-racer-3d" &&
+        /车队|对手车|对手|\b(?:rival|opponent|fleet)s?\b/i.test(explicit);
+    }
 
     if (resolvedSkeletonId === "blank") {
       if (prompt) {
@@ -441,6 +464,13 @@ export async function initStudioProject(
         const design = DesignConstraintsSchema.parse(JSON.parse(await readFile(designPath, "utf8")));
         design.creatorRequest = prompt;
         design.coreFantasy = prompt;
+        if (params.preparedOriginal) {
+          design.firstPlayablePrompt = params.preparedOriginal.expandedPrompt;
+          if (direction) {
+            design.directorSpec = direction.directorSpec;
+            design.coreLoop = direction.playerAction + " → " + direction.outcome;
+          }
+        }
         await writeFile(designPath, JSON.stringify(DesignConstraintsSchema.parse(design), null, 2) + "\n");
       }
       const configPath = path.join(scaffoldTmp, "src/config.json");
@@ -449,7 +479,8 @@ export async function initStudioProject(
       await writeFile(configPath, JSON.stringify(config, null, 2) + "\n");
       if (engine.id === "three-3d") {
         const boundLookSpec = buildBoundThreeLookSpec({
-          ...(prompt ? { prompt } : {}),
+          ...(policyCue ? { prompt: policyCue } : {}),
+          ...(visualDirection ? { artDirectionHint: visualDirection } : {}),
           ...(binding.lookPreset ? { lookPreset: binding.lookPreset } : {}),
           ...(binding.worldTheme ? { worldTheme: binding.worldTheme } : {}),
           ...(binding.sceneAuditPolicy ? { sceneAuditPolicy: binding.sceneAuditPolicy } : {}),
@@ -478,6 +509,7 @@ export async function initStudioProject(
       name: params.name,
       engineId: engine.id,
       skeletonId: resolvedSkeletonId,
+      ...(params.preparedOriginal ? { preparedOriginal: true } : {}),
       ...(binding.archetypeId ? { archetypeId: binding.archetypeId } : {}),
       ...(binding.lookPreset ? { lookPreset: binding.lookPreset } : {}),
       ...(binding.worldTheme ? { worldTheme: binding.worldTheme } : {}),

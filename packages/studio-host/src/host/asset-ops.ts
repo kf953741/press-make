@@ -504,7 +504,7 @@ async function synthesizeTtsOp(
   turnToken: string | undefined,
   signal: AbortSignal,
 ): Promise<TtsGenerationResult> {
-  const provider = await host.ttsProviderFactory?.({ turnToken });
+  const provider = await host.ttsProviderFactory?.({ turnToken, projectId: ctx.project.projectId });
   if (!provider) {
     throw new Error("当前未启用语音合成引擎：请先在「设置 → 服务商」连接支持配音能力的服务商。");
   }
@@ -552,10 +552,14 @@ export async function generateTtsAssetOp(
     ...(req.speakers?.length ? { speakers: req.speakers } : {}),
   };
   const requestKey = sha256Hex(JSON.stringify(ttsRequest));
+  const journaledTtsRequest: TtsGenerationRequest = {
+    ...ttsRequest,
+    idempotencyKey: `tts-${requestKey.slice(0, 48)}`,
+  };
 
   if (!req.adoptIntoProject) {
     return host.trackMaintenanceOp(ctx, async ({ signal }) => {
-      const tts = await synthesizeTtsOp(host, ctx, ttsRequest, turnToken, signal);
+      const tts = await synthesizeTtsOp(host, ctx, journaledTtsRequest, turnToken, signal);
       const previewCandidateId = randomUUID();
       const now = Date.now();
       host.ttsPreviewCandidates.set(previewCandidateId, {
@@ -607,7 +611,7 @@ export async function generateTtsAssetOp(
       host.ttsPreviewCandidates.set(id, cached);
     }
     const tts = reusePreview ? { ...cached.tts }
-      : await synthesizeTtsOp(host, ctx, ttsRequest, turnToken, abortController.signal);
+      : await synthesizeTtsOp(host, ctx, journaledTtsRequest, turnToken, abortController.signal);
     const audioBytes = Buffer.from(tts.bytesBase64, "base64");
 
     const outputPath = resolveSafeTtsOutputPath(
@@ -1535,7 +1539,7 @@ export async function generateAndAdoptAssetOp(
 
   const turnRes = await host.trackProjectWrite(ctx, turnToken, async (abortController) => {
     const { signal } = abortController;
-    const handle = await host.mediaProviderFactory!({ turnToken });
+    const handle = await host.mediaProviderFactory!({ turnToken, projectId: ctx.project.projectId });
     if (!handle) {
       throw new Error("当前未启用生图引擎：请先在「设置 → 服务商」连接支持图片能力的服务商。");
     }

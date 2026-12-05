@@ -242,7 +242,7 @@ describe("StudioHost interactive playSession routing & turn-scoped cleanup", () 
     expect(leakedDirs).toEqual([]);
   }, 45_000);
 
-  it("auto-cleans active play sessions via abortController when a turn is cancelled", async () => {
+  it.each([false, true])("retains a booted candidate and clears it on cancel (verify before opening: %s)", async (verifyFirst) => {
     const projectDir = await makeTempDir("pm-host-ps-abort-");
     const manager = new PlaytestSessionManager();
     const closeAllSpy = vi.spyOn(manager, "closeAll");
@@ -259,9 +259,13 @@ describe("StudioHost interactive playSession routing & turn-scoped cleanup", () 
     const host = new StudioHost({
       playtest: makePassingPlaytestExecutor(),
       playSessionManager: manager,
-      codingSessionFactory: ({ playSession }) => ({
+      codingSessionFactory: ({ playSession, playtestCandidate }) => ({
         adapterKind: "mock",
         async run(req: CodingRunRequest) {
+          if (verifyFirst) {
+            const verified = await playtestCandidate?.({ candidateWorkspaceDir: req.workspaceDir });
+            expect(verified?.ok).toBe(true);
+          }
           const opened = await playSession!({
             action: "open",
             candidateWorkspaceDir: req.workspaceDir,
@@ -308,25 +312,44 @@ describe("StudioHost interactive playSession routing & turn-scoped cleanup", () 
       targetDir: projectDir,
       name: "PlaySession Abort Demo",
       engineId: "phaser-2d",
-      skeletonId: "blank",
+      skeletonId: "sunlit-cove",
       autoBootstrapV1: false,
     });
     const snap = await host.getProjectState();
     closeAllSpy.mockClear();
+    const candidateIds: string[] = [];
+    host.subscribe(({ event }) => {
+      if (event.type === "candidate_preview_ready") candidateIds.push(event.candidateId);
+    });
     const turnPromise = host.submitAgentTurn({
       projectId: created.project.projectId,
       projectSessionId: created.projectSessionId,
       expectedRevision: snap.pointers.previewRev ?? 0,
       expectedCasVersion: snap.pointers.casVersion,
       prompt: "Long session",
+      turnToken: "interactive-preview-test",
     });
     await waitOpened;
     expect(openedId).toMatch(/^ps-/);
     expect(manager.listSessionIds()).toContain(openedId);
+    expect(candidateIds).toHaveLength(1);
+    const previewRequest = {
+      projectId: created.project.projectId, projectSessionId: created.projectSessionId,
+      expectedBaseRevision: 0, expectedBaseCasVersion: snap.pointers.casVersion,
+      frameAncestorsOrigin: "http://127.0.0.1:5173", candidateId: candidateIds[0]!,
+    };
+    const preview = await host.startDraftPreview(previewRequest);
+    expect(preview.superseded).toBeFalsy();
+    if (preview.superseded) throw new Error("Candidate preview was superseded");
+    const response = await fetch(preview.baseUrl);
+    expect(response.ok).toBe(true);
+    expect(response.headers.get("content-security-policy")).toContain(previewRequest.frameAncestorsOrigin);
+    expect((await host.getProjectState()).pointers.casVersion).toBe(snap.pointers.casVersion);
 
     await host.cancelActiveTurn({ projectId: created.project.projectId, projectSessionId: created.projectSessionId });
     const result = await turnPromise;
     expect(result.committed).toBe(false);
+    await expect(host.startDraftPreview(previewRequest)).rejects.toThrow(/不可用/);
     expect(closeAllSpy).not.toHaveBeenCalled();
     expect(manager.listSessionIds()).toEqual([]);
 

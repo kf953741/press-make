@@ -132,6 +132,46 @@ describe("Phase 5 — P0 Blank-Project First-Turn Policy Binding & Brief Fidelit
   const KART_PROMPT =
     "我想要一个类似跑跑卡丁车一样的游戏，Q版卡通赛璐璐画风，漂移攒氮气加速，要有可爱车手和卡通赛道";
 
+  it("pins blank kart policy and creatorRequest to the original brief when executing AI-expanded text", async () => {
+    const projectDir = await makeTempDir("pm-kart-original-intent-");
+    const expanded = "制作一条卡丁车计时赛道，使用卡通角色。可选后续：写实海岸公路拉力赛。";
+    let receivedProject: ProjectMeta | undefined;
+    let receivedPrompt: string | undefined;
+    let candidateCreatorRequest: string | undefined;
+    const host = new StudioHost({
+      playtest: makeStubPlaytest(),
+      codingSessionFactory: ({ project }) => {
+        receivedProject = project;
+        return {
+          adapterKind: "mock",
+          async run(req) {
+            receivedPrompt = req.userPrompt;
+            const content = await readFile(path.join(req.workspaceDir, "design-constraints.json"), "utf8");
+            candidateCreatorRequest = DesignConstraintsSchema.parse(JSON.parse(content)).creatorRequest;
+            throw new Error("Stop after inspecting the first-turn inputs");
+          },
+          async cancel() {},
+          async awaitSettled() {},
+          async exportSnapshot() { return makeMockSnapshot(); },
+          async restore() {},
+        };
+      },
+    });
+    hosts.push(host);
+    const created = await host.createProject({
+      targetDir: projectDir, name: "Original Kart", engineId: "three-3d",
+      skeletonId: "blank", autoBootstrapV1: false,
+    });
+    await expect(host.submitAgentTurn({
+      projectId: created.project.projectId, projectSessionId: created.projectSessionId,
+      expectedRevision: 0, expectedCasVersion: created.pointers.casVersion,
+      originalPrompt: KART_PROMPT, prompt: expanded, maxAiRepairRounds: 0,
+    })).resolves.toMatchObject({ committed: false, errorMessage: "Stop after inspecting the first-turn inputs" });
+    expect(candidateCreatorRequest).toBe(KART_PROMPT);
+    expect(receivedProject).toMatchObject({ lookPreset: "stylized-cel", worldTheme: "cartoon-circuit" });
+    expect(receivedPrompt).toContain(expanded);
+  });
+
   it("binds KartRider lookPreset, worldTheme, and briefFidelity on blank three-3d first turn and rejects legacy 6/10 evidence", async () => {
     const root = await makeTempDir("pm-phase5-kart-");
     const projectDir = path.join(root, "kart-blank");

@@ -84,7 +84,11 @@ export function mountCoastalDrive(
 
 ## B. Cartoon Kart Circuit (`theme="cartoon-circuit"`)
 
-Pair `surfaceStyle: "stylized-circuit"` + `KartDriftController` (free-plane tap-drift `>=150ms`, counter-steer straightening, manual `小喷`, 2-slot N2O, dual keys `Arrows+Shift+Ctrl` & `WASD+Space+X`), a visible chibi driver (`driver: true` / `mountSeatedDriver`), and shared-GLB opponents (`cloneHeroAssetForOpponent`, zero primitive blobs). Never write rail-locked `(progress, lane)` auto-driving.
+On a blank project, keep the existing `createOriginalThreeGame` shell and its bound LookSpec. Use the relevant controller, track and presentation pieces below inside that shell. The world settings and rivals in this standalone example are optional scene choices.
+
+Pair `surfaceStyle: "stylized-circuit"` and `KartDriftController` with a driver visible from the chase camera. Use free steering, drift entry, counter-steer recovery and manual boost. In a first playable practice event, place a bend within reach of the normal start and verify an earned drift charge and actual boost on desktop and touch. Wire chase height or distance and at least one meaningful handling value to the existing live tuning path. Where rivals are in scope, share GLB parts with `cloneHeroAssetForOpponent`. Keep the player kart freely steered.
+
+Check that the start grid and finish seam share the direction of travel, and that the car actually reaches the first bend from the grid. Keep the countdown and approach short enough to replay the core action within the native input budget. Validate a real lap through every checkpoint and a restart from the result screen.
 
 ```ts
 import type * as THREE from "three";

@@ -5,6 +5,8 @@ import type { DrainedTrajectory, QualityInputCommand } from "./core-assertions.j
 
 type Input = ExperienceProbe["desktop"][number];
 type Point = Extract<Input, { type: "tap" }>["at"];
+type ConditionalInput = Extract<Input, { until?: unknown }>;
+type ReplayUntil = NonNullable<ConditionalInput["until"]>;
 
 interface ReplayDriver {
   send: (...args: QualityInputCommand) => Promise<unknown>;
@@ -78,6 +80,35 @@ function keyEvent(code: string, modifiers?: number) {
   };
 }
 
+async function waitForReplayCondition(
+  until: ReplayUntil,
+  driver: ReplayDriver,
+  initial: GameSnapshot,
+  afterInputTick?: number,
+): Promise<void> {
+  const { condition, timeoutMs } = until;
+  const deadline = performance.now() + timeoutMs;
+  for (let elapsed = 0; ; ) {
+    const state = await driver.readSnapshot();
+    if (state && state.seed !== initial.seed) throw new Error("Replay switched to a different game run");
+    if (state && (afterInputTick === undefined || state.tick > afterInputTick)) {
+      if (condition.operator === "phase") {
+        if (state.phase === condition.value) return;
+      } else if (Object.hasOwn(state.metrics, condition.metric)) {
+        const actual = state.metrics[condition.metric];
+        if (condition.operator === "eq" && actual === condition.value) return;
+        if (typeof actual === "number" && (condition.operator === "gte" ? actual >= condition.value :
+          condition.operator === "lte" && actual <= condition.value)) return;
+      }
+    }
+    const delay = Math.min(50, timeoutMs - elapsed, deadline - performance.now());
+    if (delay <= 0) break;
+    await driver.pause(delay);
+    elapsed += delay;
+  }
+  throw new Error("Replay condition timed out after " + timeoutMs + " ms: " + JSON.stringify(condition));
+}
+
 /** Send real, bounded browser inputs. The project supplies data only, never an evaluation script. */
 export async function replayExperience(
   probe: ExperienceProbe, view: ViewportPreset, driver: ReplayDriver, trace: InputTraceStep[],
@@ -86,12 +117,15 @@ export async function replayExperience(
   if (!before || before.phase !== "playing") throw new Error("Representative action requires a playing frame");
   for (const input of probe[view.id]) {
     const tick = (await driver.readSnapshot())?.tick ?? before.tick;
-    if (input.type === "key") {
+    if (input.type === "wait") {
+      await waitForReplayCondition(input.until, driver, before);
+    } else if (input.type === "key") {
       const key = keyEvent(input.code, keyModifierBits[input.code]);
       await driver.send("Input.dispatchKeyEvent", { type: "rawKeyDown", ...key });
       trace.push({ tick, action: "key_down", key: key.code });
       try {
-        await driver.pause(input.holdMs ?? 90);
+        if (input.until) await waitForReplayCondition(input.until, driver, before, tick);
+        else await driver.pause(input.holdMs ?? 90);
       } finally {
         await driver.send("Input.dispatchKeyEvent", { type: "keyUp", ...keyEvent(input.code) });
         trace.push({ tick: (await driver.readSnapshot())?.tick ?? tick, action: "key_up", key: key.code });
@@ -117,7 +151,8 @@ export async function replayExperience(
           await driver.send("Input.dispatchKeyEvent", { type: "rawKeyDown", ...key });
           trace.push({ tick: (await driver.readSnapshot())?.tick ?? tick, action: "key_down", key: key.code });
         }
-        await driver.pause(input.holdMs ?? 120);
+        if (input.until) await waitForReplayCondition(input.until, driver, before, tick);
+        else await driver.pause(input.holdMs ?? 120);
       } finally {
         while (pressed.length > 0) {
           const code = pressed.pop()!;
@@ -153,7 +188,8 @@ export async function replayExperience(
           touchPoints,
         });
         try {
-          await driver.pause(input.holdMs ?? 120);
+          if (input.until) await waitForReplayCondition(input.until, driver, before, tick);
+          else await driver.pause(input.holdMs ?? 120);
         } finally {
           await driver.send("Input.dispatchTouchEvent", {
             type: "touchEnd",
@@ -164,7 +200,8 @@ export async function replayExperience(
         const pos = coords[0]!;
         await driver.send("Input.dispatchMouseEvent", { type: "mousePressed", ...pos, button: "left", buttons: 1, clickCount: 1 });
         try {
-          await driver.pause(input.holdMs ?? 120);
+          if (input.until) await waitForReplayCondition(input.until, driver, before, tick);
+          else await driver.pause(input.holdMs ?? 120);
         } finally {
           await driver.send("Input.dispatchMouseEvent", { type: "mouseReleased", ...pos, button: "left", buttons: 0, clickCount: 1 });
         }
@@ -187,7 +224,8 @@ export async function replayExperience(
           }
           // A real virtual stick stays deflected until the finger comes up.
           // Hold the end of the same native gesture, without re-sending events.
-          if (input.holdMs) await driver.pause(input.holdMs);
+          if (input.until) await waitForReplayCondition(input.until, driver, before, tick);
+          else if (input.holdMs) await driver.pause(input.holdMs);
         }
       } finally {
         if (view.hasTouch) await driver.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
@@ -228,7 +266,9 @@ function outcomeWaitAllowance(probe: ExperienceProbe): number {
 export function replayControlDuration(probe: ExperienceProbe, view: ViewportPreset): number {
   const gestures = probe[view.id].reduce((ms, input) =>
     ms + 150 + (
-      input.type === "key"
+      "until" in input && input.until
+        ? input.until.timeoutMs + (input.type === "drag" ? 280 : 0)
+        : input.type === "key"
         ? input.holdMs ?? 90
         : input.type === "chord" || input.type === "multiTap"
           ? input.holdMs ?? 120

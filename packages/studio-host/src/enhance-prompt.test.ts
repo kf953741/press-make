@@ -2,7 +2,7 @@ import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   DesignConstraintsSchema,
   PlaytestEvidenceSchema,
@@ -16,6 +16,9 @@ import {
 } from "@pressmake/protocol";
 import { encodePngRgba, type PlaytestExecutor } from "@pressmake/core";
 import { StudioHost, type StudioCandidatePlaytestResult } from "./host.js";
+import { startDirectorArtwork } from "./host/director-artwork.js";
+import { initStudioProject, openStudioProject } from "./project-lifecycle.js";
+import type { StudioHostOpsContext } from "./host/types.js";
 
 const tempDirs: string[] = [];
 const hosts: StudioHost[] = [];
@@ -100,6 +103,150 @@ afterEach(async () => {
 });
 
 describe("StudioHost.enhancePrompt & Plan Mode directorSpec wiring", () => {
+  it("routes one planned image through media storage and applies it only to staged copies", async () => {
+    const playtest = makeStubPlaytest();
+    const projectDir = await makeTempDir("pressmake-director-artwork-");
+    const workspace = await makeTempDir("pressmake-director-artwork-candidate-");
+    await initStudioProject({
+      targetDir: projectDir, name: "Original Art", engineId: "phaser-2d", skeletonId: "blank",
+      playtestSuiteVersion: playtest.suiteVersion,
+    });
+    const opened = await openStudioProject({ projectDir, playtest });
+    const manifestPath = "src/assets.manifest.json";
+    const directorPath = "assets/director/track.png";
+    await mkdir(path.join(workspace, "src"));
+    const emptyManifest = await readFile(path.join(projectDir, manifestPath));
+    await writeFile(path.join(workspace, manifestPath), emptyManifest);
+    const png = encodePngRgba({ width: 1, height: 1, rgba: new Uint8Array([46, 143, 185, 255]) });
+    const generateImage = vi.fn(async () => ({
+      outcome: "completed" as const, bytes: png, mediaType: "image/png" as const,
+      provider: "art-mock", model: "art-mock",
+    }));
+    const mediaProviderFactory: NonNullable<StudioHostOpsContext["mediaProviderFactory"]> = () => ({
+      providerAccountId: "test-artwork-account", modelName: "art-mock",
+      provider: {
+        id: "art-mock", displayName: "ArtMock", kind: "local-library", guaranteesIdempotencyKeyDedup: true,
+        async isAvailable() { return true; },
+        generateImage,
+      },
+    });
+    const constraints = DesignConstraintsSchema.parse({
+      ...JSON.parse(await readFile(path.join(projectDir, "design-constraints.json"), "utf8")),
+      creatorRequest: "原创海滨卡丁车",
+      directorSpec: { assetPlan: [{ id: "track", kind: "image", role: "circuit backdrop", targetPath: directorPath, fallback: "Procedural coastline" }] },
+    });
+    const arm = new AbortController();
+    const artwork = startDirectorArtwork({
+      host: { mediaProviderFactory } as StudioHostOpsContext,
+      ctx: { ...opened, projectSessionId: "test-artwork-session" },
+      constraints, turnToken: "test-artwork", signal: arm.signal,
+    });
+    const extraPath = "assets/director/sky.png";
+    const extraArtwork = startDirectorArtwork({
+      host: { mediaProviderFactory } as StudioHostOpsContext,
+      ctx: { ...opened, projectSessionId: "test-artwork-session" },
+      constraints: DesignConstraintsSchema.parse({
+        ...constraints,
+        directorSpec: { assetPlan: [{ id: "sky", kind: "image", role: "sky", targetPath: extraPath, fallback: "Flat sky" }] },
+      }),
+      turnToken: "test-artwork", signal: arm.signal,
+    });
+    try {
+      expect(artwork?.guidance).toContain(directorPath);
+      await vi.waitFor(async () => {
+        await Promise.all([artwork?.apply(workspace), extraArtwork?.apply(workspace)]);
+        expect(await readFile(path.join(workspace, directorPath))).toEqual(Buffer.from(png));
+        expect(await readFile(path.join(workspace, extraPath))).toEqual(Buffer.from(png));
+      });
+      expect(generateImage).toHaveBeenCalledTimes(2);
+      expect(JSON.parse(await readFile(path.join(workspace, manifestPath), "utf8")).slots).toEqual(expect.arrayContaining([
+        expect.objectContaining({ adoptedPath: directorPath, provenance: expect.objectContaining({ source: "generated" }) }),
+        expect.objectContaining({ adoptedPath: extraPath }),
+      ]));
+      await expect(readFile(path.join(projectDir, directorPath))).rejects.toMatchObject({ code: "ENOENT" });
+    } finally {
+      artwork?.close();
+      extraArtwork?.close();
+      opened.ledger.close();
+    }
+  });
+
+  it.each([
+    ["3D 第一人称修钟，墙上贴着卡丁车海报", "other", "custom-3d-runtime"],
+    ["3D 海底摄影，明确不要水翼竞速", "other", "custom-3d-runtime"],
+    ["制作原创3D卡丁车竞速，漂移加速后完成一圈", "kart-racing", "street-racer-3d"],
+    ["制作原创 3D 海滨卡丁车竞速，有车手，单圈计时不要车队", "kart-racing", "street-racer-3d"],
+  ])("uses actual player intent before scaffolding %s", async (prompt, gameplay, archetypeId) => {
+    const projectDir = await makeTempDir("pressmake-prepared-original-");
+    const expandedPrompt = "让玩家早早完成一次有反馈的互动。保留开场镜头、光照、操作和结果。";
+    let textRuns = 0;
+    let editingPrompt = "";
+    const host = new StudioHost({
+      playtest: makeStubPlaytest(),
+      codingSessionFactory: () => ({
+        adapterKind: "mock",
+        async run(req) {
+          if (req.mode !== "text") {
+            editingPrompt = req.userPrompt;
+            throw new Error("Inspected the resumed brief");
+          }
+          textRuns++;
+          expect(req.systemPrompt).toContain("before a runtime is selected");
+          expect(req.userPrompt).not.toContain("Engine: three-3d");
+          return {
+            attemptId: req.attemptId, disposition: "settled", settled: true, cancelled: false,
+            finalText: JSON.stringify({
+              expandedPrompt,
+              direction: {
+                title: "原创试玩", dimension: "3d", gameplay, playerAction: "perform primary action",
+                outcome: "see the result", requirements: [], references: [],
+                directorSpec: {
+                  openingShot: "Frame the control and the subject",
+                  paletteAndLighting: "Crisp cel shading and clear daylight",
+                  extraModelNotes: ["This must not invalidate the classification"],
+                  assetPlan: [
+                    { id: "main", kind: "image", role: "Backdrop", path: "assets/hero.png", fallback: "Procedural backdrop" },
+                    { id: "bad", kind: "image", role: "Reject an invalid path", targetPath: "../x.png" },
+                  ],
+                },
+              },
+            }),
+            snapshot: makeMockSnapshot(), inputTokens: 1, outputTokens: 1, costUsd: 0,
+            provider: "mock", modelId: "director",
+          };
+        },
+        async cancel() {}, async awaitSettled() {}, async restore() {},
+        async exportSnapshot() { return makeMockSnapshot(); },
+      }),
+    });
+    hosts.push(host);
+    const prepared = await host.enhancePrompt({ prompt, scope: "prepare-original" });
+    const request = {
+      targetDir: projectDir, name: "原创试玩", engineId: "three-3d" as const, skeletonId: "blank",
+      initialPrompt: prompt, preparationId: prepared.preparationId!, autoBootstrapV1: false,
+    };
+    await expect(host.createProject({ ...request, initialPrompt: "other input" })).rejects.toThrow(/不匹配/);
+    const created = await host.createProject(request);
+    expect(created.project).toMatchObject({ archetypeId, preparedOriginal: true });
+    if (gameplay === "other") expect(created.project.sceneAuditPolicy?.briefFidelity?.requiresVisibleDriver).toBeFalsy();
+    if (prompt.includes("海滨卡丁车")) {
+      expect(created.project.sceneAuditPolicy?.briefFidelity).toMatchObject({
+        worldTheme: "coastal", requiresVisibleDriver: true, requiresCohesiveFleet: false,
+      });
+    }
+    expect(created.constraints).toMatchObject({ creatorRequest: prompt, firstPlayablePrompt: expandedPrompt });
+    expect(created.constraints?.directorSpec?.assetPlan?.map(item => item.id)).toEqual(["main"]);
+    expect((await host.createProject(request)).project.projectId).toBe(created.project.projectId);
+    await host.closeProject();
+    const reopened = await host.openProject({ projectDir, autoBootstrapV1: false });
+    await expect(host.submitAgentTurn({
+      projectId: reopened.project.projectId, projectSessionId: reopened.projectSessionId,
+      expectedRevision: 0, expectedCasVersion: reopened.pointers.casVersion, prompt,
+    })).resolves.toMatchObject({ committed: false, errorMessage: "Inspected the resumed brief" });
+    expect(editingPrompt).toContain(expandedPrompt);
+    expect(textRuns).toBe(1);
+  });
+
   it("rejects clearly when codingSessionFactory is not configured", async () => {
     const host = new StudioHost({ playtest: makeStubPlaytest() });
     hosts.push(host);
@@ -108,6 +255,7 @@ describe("StudioHost.enhancePrompt & Plan Mode directorSpec wiring", () => {
 
   it("enhances prompts without an active project (New Project Modal flow), infers lookPreset/worldTheme, strips outer fence, and preserves >12k chars", async () => {
     const capturedRuns: Array<{ project: ProjectMeta; workspaceDir: string; req: CodingRunRequest }> = [];
+    let completed = true;
     const hugeEnhancedBody = [
       "# 导演级制作规格：像素微缩 3D 网球场",
       "## 首帧镜头与活世界开场",
@@ -141,8 +289,8 @@ describe("StudioHost.enhancePrompt & Plan Mode directorSpec wiring", () => {
             });
             return {
               attemptId: req.attemptId,
-              disposition: "settled",
-              settled: true,
+              disposition: completed ? "settled" : "failed",
+              settled: completed,
               cancelled: false,
               finalText: `\`\`\`markdown\n${hugeEnhancedBody}\n\`\`\``,
               inputTokens: 420,
@@ -203,18 +351,27 @@ describe("StudioHost.enhancePrompt & Plan Mode directorSpec wiring", () => {
     expect(firstRun.req.userPrompt).toContain("Bound Look Preset: pixel-diorama-3d");
     expect(firstRun.req.userPrompt).toContain("Project Name: Pixel Court");
     expect(firstRun.req.systemPrompt).toContain("NO ARTIFICIAL LENGTH LIMIT");
+    expect(firstRun.req.systemPrompt).not.toContain("FIRST PLAYABLE SCOPE");
     // Temp workspace directory must be cleaned up after completion
     expect(existsSync(firstRun.workspaceDir)).toBe(false);
 
     // 2. Cartoon kart circuit cue (no engineId supplied -> defaults to three-3d, infers cartoon-circuit)
     const kartRes = await host.enhancePrompt({
       prompt: "做一个3D卡通卡丁车赛道漂移游戏，不要海边",
+      scope: "first-playable",
     });
     expect(kartRes.enhancedPrompt).toBe(hugeEnhancedBody);
     const secondRun = capturedRuns[1]!;
     expect(secondRun.project.engineId).toBe("three-3d");
     expect(secondRun.project.worldTheme).toBe("cartoon-circuit");
     expect(secondRun.req.userPrompt).toContain("Detected World Theme: cartoon-circuit");
+    expect(secondRun.req.systemPrompt).toContain("KART FIRST PLAYABLE");
+    expect(secondRun.req.systemPrompt).toContain("drift → charge → exit boost");
+    expect(secondRun.req.userPrompt).toContain("不要海边");
+
+    completed = false;
+    await expect(host.enhancePrompt({ prompt: "做个卡丁车小游戏", scope: "first-playable" }))
+      .rejects.toThrow(/扩写未完整结束/);
 
     // 3. AbortSignal cancellation works cleanly
     const ac = new AbortController();

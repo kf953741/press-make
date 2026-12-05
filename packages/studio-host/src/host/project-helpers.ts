@@ -357,6 +357,9 @@ export async function getChatHistoryOp(
     kind: "create" | "edit";
     status: "cancelled" | "failed" | "rejected";
     baseRevision: number;
+    baseCasVersion?: number;
+    baseSourceRev?: string;
+    candidateSourceRev?: string;
     prompt: string;
     errorCode?: string;
     errorMessage?: string;
@@ -371,7 +374,17 @@ export async function getChatHistoryOp(
 
   const projectId = ctx.project.projectId;
   const targetRev = req.revision ?? (ctx.ledger.getProject(projectId)?.pointers.previewRev ?? 0);
-  const interruptedTurn = req.revision === undefined ? (ctx.ledger.getLatestInterruptedTurn(projectId) ?? undefined) : undefined;
+  let interruptedTurn =
+    req.revision === undefined ? (ctx.ledger.getLatestInterruptedTurn(projectId) ?? undefined) : undefined;
+  if (interruptedTurn?.candidateSourceRev) {
+    try {
+      await ctx.store.verifySealedSource(interruptedTurn.candidateSourceRev);
+    } catch {
+      // Candidate snapshot was pruned or unavailable; keep the prompt retry without stale resume metadata.
+      const { baseCasVersion: _cas, baseSourceRev: _base, candidateSourceRev: _cand, ...rest } = interruptedTurn;
+      interruptedTurn = rest;
+    }
+  }
   const visible = ctx.ledger.getVisibleChat(projectId, req.revision);
   if (visible) {
     return {
@@ -844,12 +857,7 @@ export async function resolveExternalWorkspaceChangesOp(
       (await (await createDeterministicStudioSession()).exportSnapshot());
 
     const adoptSession: CodingSession = {
-      adapterKind:
-        preservedSnap.adapterKind === "codex-cli"
-          ? "codex-cli"
-          : preservedSnap.adapterKind === "pi-sdk"
-            ? "pi-sdk"
-            : "mock",
+      adapterKind: preservedSnap.adapterKind,
       async run(runReq) {
         signal.throwIfAborted();
         await ctx.store.restoreSource(adoptedSourceRev, runReq.workspaceDir);
@@ -938,7 +946,7 @@ export async function submitManualFileEditOp(
         : null) ?? (await (await createDeterministicStudioSession()).exportSnapshot());
 
     const manualSession: CodingSession = {
-      adapterKind: preservedSnap.adapterKind === "codex-cli" ? "codex-cli" : preservedSnap.adapterKind === "pi-sdk" ? "pi-sdk" : "mock",
+      adapterKind: preservedSnap.adapterKind,
       async run(runReq) {
         const ops = createRestrictedWorkspaceOps(runReq.workspaceDir);
         for (const edit of req.edits) {

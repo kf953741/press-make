@@ -1,13 +1,14 @@
-import { DEPLOY_CREDENTIAL_PROVIDER_IDS, isDeployCredentialId } from "@pressmake/protocol";
+import { DEPLOY_CREDENTIAL_PROVIDER_IDS, isDeployCredentialId, type ProviderCapability } from "@pressmake/protocol";
 
 export type OnboardingRecommendedEngine =
   | "managed-cloud"
   | "codex-cli"
   | "claude-code"
+  | "acp-cli"
   | "pi-byok"
   | "none";
 
-export type LocalAgentId = "codex-cli" | "claude-code";
+export type LocalAgentId = "codex-cli" | "claude-code" | "antigravity-cli";
 
 export interface ManagedPresetCandidate {
   id?: string;
@@ -15,6 +16,7 @@ export interface ManagedPresetCandidate {
   baseUrl?: string;
   managed?: boolean;
   enabled?: boolean;
+  capabilities?: readonly ProviderCapability[];
 }
 
 export interface OnboardingQuickStartStep {
@@ -77,10 +79,13 @@ export interface ComputeOnboardingCapabilitiesInput {
   codexCliDetected?: boolean;
   /** Whether local Claude Code CLI is installed and ready to use. */
   claudeCodeDetected?: boolean;
+  /** Whether local Antigravity CLI (ACP) is installed and ready to use. */
+  antigravityDetected?: boolean;
   /** Alternative structured local agent detection flags. */
   localAgents?: {
     codexCli?: boolean;
     claudeCode?: boolean;
+    antigravity?: boolean;
   };
   /** Whether local Blender 4+ binary is available (strictly optional enhancement). */
   blenderInstalled?: boolean;
@@ -127,7 +132,7 @@ function isValidGatewayUrl(raw: string | null | undefined): boolean {
 function hasManagedPreset(presets?: readonly ManagedPresetCandidate[]): boolean {
   if (!presets?.length) return false;
   return presets.some((preset) => {
-    if (preset.enabled === false) return false;
+    if (preset.enabled === false || preset.capabilities?.includes("llm") === false) return false;
     if (preset.managed === true) {
       return preset.baseUrl === undefined || isValidGatewayUrl(preset.baseUrl);
     }
@@ -149,6 +154,14 @@ function normalizeDeployProviderId(raw: string): string | null {
   return null;
 }
 
+const NON_LLM_MEDIA_ONLY_PROVIDER_IDS = new Set([
+  "elevenlabs",
+  "voxa3d",
+  "tripo",
+  "meshy",
+  "pressmake-procedural",
+]);
+
 export function computeOnboardingCapabilities(
   input: ComputeOnboardingCapabilitiesInput = {},
 ): StudioOnboardingCapabilities {
@@ -164,18 +177,23 @@ export function computeOnboardingCapabilities(
   const detectedLocalAgents: LocalAgentId[] = [];
   const codexReady = Boolean(input.codexCliDetected ?? input.localAgents?.codexCli);
   const claudeReady = Boolean(input.claudeCodeDetected ?? input.localAgents?.claudeCode);
+  const antigravityReady = Boolean(input.antigravityDetected ?? input.localAgents?.antigravity);
   if (codexReady) detectedLocalAgents.push("codex-cli");
   if (claudeReady) detectedLocalAgents.push("claude-code");
+  if (antigravityReady) detectedLocalAgents.push("antigravity-cli");
 
-  const validAiProviders = (input.configuredAiProviders ?? [])
-    .map((id) => id.trim())
-    .filter((id) => id.length > 0 && !isDeployCredentialId(id));
-  const byokReady = validAiProviders.length > 0;
+  const byokReady = (input.configuredAiProviders ?? []).some((rawId) => {
+    const id = rawId.trim();
+    if (!id || isDeployCredentialId(id) || NON_LLM_MEDIA_ONLY_PROVIDER_IDS.has(id.toLowerCase())) return false;
+    const preset = input.configuredCustomPresets?.find((entry) => entry.id === id);
+    return preset?.enabled !== false && preset?.capabilities?.includes("llm") !== false;
+  });
 
   const isEngineReady = (engine: OnboardingRecommendedEngine): boolean => {
     if (engine === "managed-cloud") return managedCloudConfigured;
     if (engine === "codex-cli") return codexReady;
     if (engine === "claude-code") return claudeReady;
+    if (engine === "acp-cli") return antigravityReady;
     if (engine === "pi-byok") return byokReady;
     return false;
   };
@@ -184,6 +202,7 @@ export function computeOnboardingCapabilities(
     input.activeEngine === "managed-cloud" ||
     input.activeEngine === "codex-cli" ||
     input.activeEngine === "claude-code" ||
+    input.activeEngine === "acp-cli" ||
     input.activeEngine === "pi-byok"
       ? input.activeEngine
       : null;
@@ -197,6 +216,8 @@ export function computeOnboardingCapabilities(
     recommendedEngine = "codex-cli";
   } else if (claudeReady) {
     recommendedEngine = "claude-code";
+  } else if (antigravityReady) {
+    recommendedEngine = "acp-cli";
   } else if (byokReady) {
     recommendedEngine = "pi-byok";
   } else {
@@ -265,7 +286,7 @@ export function computeOnboardingCapabilities(
     quickStartSteps.push({
       id: "connect-ai",
       titleZh: "连接一个创作引擎",
-      descriptionZh: "自动登录本机 Codex / Claude Code，或粘贴一个常用模型密钥，即可一句话开始创作。",
+      descriptionZh: "自动登录本机 Codex / Claude Code / Antigravity，或粘贴一个常用模型密钥，即可一句话开始创作。",
       actionId: "configure-ai",
       required: true,
     });
@@ -287,6 +308,8 @@ export function computeOnboardingCapabilities(
     summaryZh = "已自动检测到本机 Codex，免填密钥即可直接开始创作 2D / 3D 游戏。";
   } else if (recommendedEngine === "claude-code") {
     summaryZh = "已自动检测到本机 Claude Code，免填密钥即可直接开始创作 2D / 3D 游戏。";
+  } else if (recommendedEngine === "acp-cli") {
+    summaryZh = "已自动检测到本机 Antigravity CLI，免填密钥即可直接开始创作 2D / 3D 游戏。";
   } else if (recommendedEngine === "pi-byok") {
     summaryZh = "AI 创作引擎已连接，2D / 3D 创作与即时试玩均已就绪。";
   } else {

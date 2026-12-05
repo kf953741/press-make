@@ -3,6 +3,7 @@ import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
+import { startDirectorArtwork } from "./director-artwork.js";
 import {
   DesignConstraintsSchema,
   EnhancePromptRequestSchema,
@@ -78,6 +79,7 @@ import {
 import {
   DEFAULT_PLAY_SESSION_MAX_CONCURRENT,
   PlanStaleError,
+  type BuiltInteractiveCandidate,
   type CachedVerifiedCandidatePlaytest,
   type OpenProjectSession,
   type PendingPlan,
@@ -87,6 +89,7 @@ import {
   type StudioHostOptions,
   type StudioPlanTurnResult,
   type StudioPlaySessionActionRequest,
+  type InteractiveTurnContext,
   type StudioPlaySessionActionResult,
 } from "./types.js";
 
@@ -347,17 +350,21 @@ export function compactPiSessionSnapshot(
 }
 
 export function compactExternalCliSnapshot(
-  snap: Extract<SessionSnapshot, { adapterKind: "claude-code" | "codex-cli" | "opencode" }>,
+  snap: Extract<SessionSnapshot, { adapterKind: "claude-code" | "codex-cli" | "acp-cli" | "opencode" }>,
   targetRev: number,
   customInstructions?: string,
 ): { nextSnapshot: SessionSnapshot; result: CompactChatSessionResult } {
   const estimatedTokensBefore = estimateTokensFromText(snap.payloadJson);
   let beforeEntries = snap.cliSessionId ? 1 : 0;
   const snippets: string[] = [];
+  let preservedAgentId: string | undefined;
 
   try {
     const parsed = JSON.parse(snap.payloadJson) as Record<string, unknown>;
     if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      if (typeof parsed.agentId === "string" && parsed.agentId.trim()) {
+        preservedAgentId = parsed.agentId.trim();
+      }
       if (typeof parsed.summary === "string" && parsed.summary.trim()) {
         snippets.push(parsed.summary.trim().slice(0, 320));
       }
@@ -414,6 +421,7 @@ export function compactExternalCliSnapshot(
   const nextPayloadJson = JSON.stringify({
     compacted: true,
     compactedAt: now,
+    ...(preservedAgentId ? { agentId: preservedAgentId } : {}),
     ...(targetRev > 0 ? { revision: targetRev } : {}),
     ...(customInstructions?.trim() ? { customInstructions: customInstructions.trim() } : {}),
     summary,
@@ -710,6 +718,7 @@ export async function playtestCandidateWorkspaceOp(
     signal?: AbortSignal;
     playtestOverride?: PlaytestExecutor;
     prepareSnapshot?: (workspaceDir: string) => Promise<void>;
+    retainBootedCandidate?: (candidate: BuiltInteractiveCandidate) => boolean;
     onVerifiedEvidence?: (verified: {
       artifactDigestHex: string;
       profile: PlaytestProfile;
@@ -730,6 +739,7 @@ export async function playtestCandidateWorkspaceOp(
   const baseProfile = policy.profile;
   const tmpBase = await mkdtemp(path.join(os.tmpdir(), "pm-inturn-pt-"));
   const evDir = path.join(tmpBase, "evidence");
+  let retained = false;
   try {
     const candidate = await buildCandidateInspectionOp(ctx, params.candidateWorkspaceDir, tmpBase, params.signal, params.prepareSnapshot);
     if ("errors" in candidate) {
@@ -772,7 +782,6 @@ export async function playtestCandidateWorkspaceOp(
       ...(params.turnToken ? { turnToken: params.turnToken } : {}),
       ...(params.signal ? { signal: params.signal } : {}),
     });
-
     const gate = evaluatePromotionGate(evidence, profile, {
       artifactDigestHex: built.artifactDigestHex,
       testSuiteVersion: runner.suiteVersion,
@@ -842,6 +851,14 @@ export async function playtestCandidateWorkspaceOp(
       ...(directorVerificationChecklist.length > 0 ? { directorVerificationChecklist } : {}),
     });
 
+    if (params.retainBootedCandidate && !params.signal?.aborted && evidence.hookDetected &&
+        !consoleErrors.length && !pageErrors.length &&
+        profile.viewports.every(viewport => evidence.assertions.some(
+          item => item.id === "boot_no_errors" && item.viewportId === viewport.id && item.passed,
+        ))) {
+      retained = params.retainBootedCandidate({ artifact: built, tmpDir: tmpBase, seed: usedSeed, sceneId: usedSceneId });
+    }
+
     return {
       ok: true,
       promotable,
@@ -884,14 +901,14 @@ export async function playtestCandidateWorkspaceOp(
       screenshotDataUrls: [],
     };
   } finally {
-    await rm(tmpBase, { recursive: true, force: true }).catch(() => {});
+    if (!retained) await rm(tmpBase, { recursive: true, force: true }).catch(() => {});
   }
 }
 
 export async function handlePlaySessionActionOp(
   host: StudioHostOpsContext,
   params: StudioPlaySessionActionRequest,
-  turnContext?: { sessionIds?: Set<string>; signal?: AbortSignal; beforeBuild?: (workspaceDir: string) => Promise<void> },
+  turnContext?: InteractiveTurnContext,
 ): Promise<StudioPlaySessionActionResult> {
   const ctx = host.requireProject();
   host.assertNotClosing(ctx);
@@ -948,6 +965,13 @@ export async function handlePlaySessionActionOp(
         }
         host.playSessionTmpDirs.set(opened.sessionId, tmpBase);
         turnContext?.sessionIds?.add(opened.sessionId);
+        if (opened.snapshot && !opened.consoleErrors.length && !opened.pageErrors.length) {
+          turnContext?.onCandidate?.({
+            artifact: candidate.artifact, tmpDir: tmpBase,
+            ...(usedSeed !== undefined ? { seed: usedSeed } : {}),
+            ...(usedSceneId !== undefined ? { sceneId: usedSceneId } : {}),
+          });
+        }
         return {
           ok: true,
           action: "open",
@@ -1181,14 +1205,15 @@ export async function enhancePromptOp(
   const artDirectionHint = formatArtDirectionHint(artDirection);
 
   const is3dOrGodot = engineId === "three-3d" || engineId === "godot-4";
-  const inferredLookSpec = is3dOrGodot
+  const preparingOriginal = req.scope === "prepare-original";
+  const inferredLookSpec = is3dOrGodot && !preparingOriginal
     ? resolveLookSpecForPrompt(req.prompt, engineId, artDirectionHint)
     : undefined;
   const lookPreset = matchedCtx?.project.lookPreset ?? inferredLookSpec?.presetId;
   const worldTheme =
     matchedCtx?.project.worldTheme ??
     inferredLookSpec?.worldTheme ??
-    (is3dOrGodot ? resolveWorldThemeForPrompt(req.prompt, lookPreset, artDirectionHint) : undefined);
+    (is3dOrGodot && !preparingOriginal ? resolveWorldThemeForPrompt(req.prompt, lookPreset, artDirectionHint) : undefined);
 
   const summaryLines: string[] = [];
   if (constraints?.gameTitle) summaryLines.push(`Game Title: ${constraints.gameTitle}`);
@@ -1205,6 +1230,8 @@ export async function enhancePromptOp(
   const { systemPrompt, userPrompt } = buildDirectorPromptEnhancerMessages({
     rawPrompt: req.prompt,
     engineId,
+    ...(req.scope ? { scope: "first-playable" as const } : {}),
+    ...(preparingOriginal ? { preparingOriginal: true } : {}),
     ...(projectName ? { projectName } : {}),
     ...(lookPreset ? { lookPreset } : {}),
     ...(worldTheme ? { worldTheme } : {}),
@@ -1300,6 +1327,9 @@ export async function enhancePromptOp(
     if (res.errorMessage) {
       throw new Error(res.errorMessage);
     }
+    if (!res.settled || res.disposition !== "settled") {
+      throw new Error("AI 扩写未完整结束。");
+    }
 
     const enhancedPrompt = stripOuterMarkdownFence(res.finalText);
     if (!enhancedPrompt) {
@@ -1329,7 +1359,7 @@ export async function enhancePromptOp(
 function resolveInitialTurnProject(
   project: ProjectMeta, revision: number, prompt: string, artDirectionHint?: string,
 ): ProjectMeta {
-  if (revision !== 0 || project.skeletonId !== "blank" ||
+  if (revision !== 0 || project.preparedOriginal || project.skeletonId !== "blank" ||
       (project.engineId !== "three-3d" && project.engineId !== "godot-4") ||
       project.lookPreset || project.sceneAuditPolicy) return project;
   return {
@@ -1663,9 +1693,12 @@ export async function submitAgentTurnOp(
       sync && sync.previewRev !== null
         ? (ctx.ledger.getSessionSnapshot(ctx.project.projectId, sync.previewRev) ?? undefined)
         : undefined;
-    const turnPrompt = initialApproved?.plan.prompt ?? req.prompt;
     const currentBase = host.resolveCurrentSourceRev(ctx);
     const sealedConstraints = await readDesignConstraintsFromSourceRev(ctx.store, currentBase.sourceRev);
+    const originalCreateRequest = req.originalPrompt ?? initialApproved?.plan.prompt ?? req.prompt;
+    const preparedPrompt = ctx.project.preparedOriginal && currentBase.revision === 0 &&
+      sealedConstraints?.creatorRequest === originalCreateRequest ? sealedConstraints.firstPlayablePrompt : undefined;
+    const turnPrompt = initialApproved?.plan.prompt ?? preparedPrompt ?? req.prompt;
     const artDirectionHint = formatArtDirectionHint(sealedConstraints?.artDirection);
     let skills = await host.listSkillsForProject(ctx);
     let invoked = resolveInvokedSkills(
@@ -1683,17 +1716,18 @@ export async function submitAgentTurnOp(
     if (
       revisionMatches &&
       casMatches &&
+      !ctx.project.preparedOriginal &&
       ctx.project.skeletonId === "blank" &&
       (ctx.project.engineId === "three-3d" || ctx.project.engineId === "godot-4") &&
       !ctx.project.lookPreset &&
       !ctx.project.sceneAuditPolicy &&
       sync?.previewRev === null &&
-      turnPrompt.trim().length > 0
+      originalCreateRequest.trim().length > 0
     ) {
       await bindInitialBlankProjectPolicyForTurnOp(
         host,
         ctx,
-        turnPrompt,
+        originalCreateRequest,
         artDirectionHint,
         { expectedCasVersion: req.expectedCasVersion, signal: abortController.signal },
       );
@@ -1708,6 +1742,16 @@ export async function submitAgentTurnOp(
     let inTurnPlaytestCacheRoot: string | null = null;
     const turnPlaySessionIds = new Set<string>();
     const playSessionLifetime = new AbortController();
+    let interactiveOrder = 0;
+    const retainCandidate = (workspaceDir: string | undefined) => {
+      if (!turnToken || !sync || req.expectedRevision !== 0 || !workspaceDir || workspaceDir === ctx.canonicalWorkspaceDir) {
+        return undefined;
+      }
+      const order = ++interactiveOrder;
+      return (candidate: BuiltInteractiveCandidate) => host.offerInteractiveCandidate(ctx, {
+        ...candidate, order, turnToken, casVersion: currentBase.casVersion, workerEpoch: sync.workerEpoch,
+      });
+    };
     const pendingPlaySessionActions = new Set<Promise<StudioPlaySessionActionResult>>();
     const cleanupTurnPlaySessions = async () => {
       playSessionLifetime.abort();
@@ -1720,12 +1764,19 @@ export async function submitAgentTurnOp(
       await Promise.allSettled([...host.playSessionTmpPendingCleanup]);
     };
     const onAbortPlaySessions = () => {
+      if (turnToken) host.discardInteractiveCandidate(turnToken);
       void cleanupTurnPlaySessions();
     };
     abortController.signal.addEventListener("abort", onAbortPlaySessions, { once: true });
-    const preparePreviewSnapshot = currentBase.revision === 0
-      ? (workspaceDir: string) => removeUnapprovedInitialLocks(workspaceDir, sealedConstraints, req.authorizedRuleChangeIds)
+    const artwork = preparedPrompt && sealedConstraints && revisionMatches && casMatches
+      ? startDirectorArtwork({ host, ctx, constraints: sealedConstraints, turnToken, signal: abortController.signal })
       : undefined;
+    const preparePreviewSnapshot = currentBase.revision === 0
+      ? async (workspaceDir: string) => {
+          await artwork?.apply(workspaceDir);
+          await removeUnapprovedInitialLocks(workspaceDir, sealedConstraints, req.authorizedRuleChangeIds);
+        }
+      : artwork?.apply;
     try {
       const session = await host.codingSessionFactory!({
         project: ctx.project,
@@ -1739,19 +1790,21 @@ export async function submitAgentTurnOp(
             signal: opts.signal ? AbortSignal.any([opts.signal, abortController.signal]) : abortController.signal,
           }),
         } : {}),
-        playtestCandidate: (opts) =>
-          playtestCandidateWorkspaceOp(host, {
+        playtestCandidate: (opts) => {
+          const retainBootedCandidate = retainCandidate(opts?.candidateWorkspaceDir);
+          return playtestCandidateWorkspaceOp(host, {
             candidateWorkspaceDir: opts?.candidateWorkspaceDir ?? ctx.canonicalWorkspaceDir,
             ...(opts?.seed !== undefined ? { seed: opts.seed } : {}),
             ...(opts?.sceneId ? { sceneId: opts.sceneId } : {}),
             ...(opts?.viewports ? { viewports: opts.viewports } : {}),
             ...(turnToken ? { turnToken } : {}),
-            trustedCreatorRequest: sealedConstraints?.creatorRequest ?? turnPrompt,
+            trustedCreatorRequest: sealedConstraints?.creatorRequest ?? originalCreateRequest,
             ...(initialApproved?.plan.directorSpec?.verificationChecklist?.length
               ? { approvedDirectorChecklist: initialApproved.plan.directorSpec.verificationChecklist }
               : {}),
             signal: opts?.signal ? AbortSignal.any([opts.signal, abortController.signal]) : abortController.signal,
             ...(preparePreviewSnapshot ? { prepareSnapshot: preparePreviewSnapshot } : {}),
+            ...(retainBootedCandidate ? { retainBootedCandidate } : {}),
             onVerifiedEvidence: async (verified) => {
               const nextCacheRoot = await mkdtemp(path.join(os.tmpdir(), "pm-inturn-pt-cache-"));
               const nextEvDir = path.join(nextCacheRoot, "evidence");
@@ -1777,8 +1830,10 @@ export async function submitAgentTurnOp(
                 await rm(nextCacheRoot, { recursive: true, force: true }).catch(() => {});
               }
             },
-          }),
+          });
+        },
         playSession: (args) => {
+          const onCandidate = args.action === "open" ? retainCandidate(args.candidateWorkspaceDir) : undefined;
           const pending = host.handlePlaySessionAction(
             {
               ...args,
@@ -1790,6 +1845,7 @@ export async function submitAgentTurnOp(
               sessionIds: turnPlaySessionIds,
               signal: playSessionLifetime.signal,
               ...(preparePreviewSnapshot ? { beforeBuild: preparePreviewSnapshot } : {}),
+              ...(onCandidate ? { onCandidate } : {}),
             },
           );
           pendingPlaySessionActions.add(pending);
@@ -1853,9 +1909,16 @@ export async function submitAgentTurnOp(
           );
         },
         ...(isInitialCreate && ctx.project.skeletonId === "blank" && ctx.project.archetypeId
-          ? { originalRequest: turnPrompt } : {}),
+          ? { originalRequest: originalCreateRequest } : {}),
         skills: toCodingSkills(skills),
-        ...(invoked.block ? { extraSystemPromptBlocks: [invoked.block] } : {}),
+        ...(invoked.block || artwork || preparedPrompt ? { extraSystemPromptBlocks: [
+          invoked.block,
+          preparedPrompt ? 'Once a small complete gameplay loop runs, use pressmake_verify with action "play_session" and sessionAction "open" (or pressmake_play_session with action "open") before adding optional polish. After opening, use real controls to exercise the primary action and restart. This makes the same build available for the creator to try.' : undefined,
+          artwork?.guidance,
+        ].filter(
+          (block): block is string => Boolean(block),
+        ) } : {}),
+        ...(artwork ? { applyReadyDirectorArtwork: artwork.apply } : {}),
         ...(approvedPlanContext ? { approvedPlanContext } : {}),
         ...(req.approvedPlanId ? { consumePlanId: req.approvedPlanId } : {}),
         ...(req.authorizedRuleChangeIds ? { authorizedRuleChangeIds: req.authorizedRuleChangeIds } : {}),
@@ -1925,6 +1988,7 @@ export async function submitAgentTurnOp(
       return res;
     } finally {
       abortController.signal.removeEventListener("abort", onAbortPlaySessions);
+      artwork?.close();
       await cleanupTurnPlaySessions();
       if (inTurnPlaytestCacheRoot) {
         await rm(inTurnPlaytestCacheRoot, { recursive: true, force: true }).catch(() => {});

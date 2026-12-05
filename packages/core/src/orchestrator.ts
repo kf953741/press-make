@@ -341,6 +341,8 @@ export interface TurnExecutionResult {
   /** Locked rule IDs that require the creator's approval. */
   violatedRuleIds?: string[];
   lockedRuleCandidate?: FailedCandidateBaseline & { candidateSourceRev: string };
+  /** Sealed CAS candidate snapshot preserved when an agent turn was cancelled or interrupted mid-run. */
+  resumableCandidate?: FailedCandidateBaseline & { candidateSourceRev: string };
   /** Number of in-turn automatic AI self-repair rounds executed before settling. */
   repairAttempts?: number;
   /** Final concise assistant reply text for agent turns. */
@@ -444,6 +446,7 @@ export interface ExecuteTurnOptions {
   }) => Promise<PlaytestEvidence | null>;
   /** Check operation-specific requirements on the verified, sealed build before playtesting it. */
   verifyCandidateArtifact?: (artifact: BuiltArtifact) => void;
+  applyReadyDirectorArtwork?: (workspaceDir: string) => Promise<void>;
 }
 
 /**
@@ -695,6 +698,37 @@ export class TurnOrchestrator {
     let failedDiagnosis: FailedPlaytestDiagnosis | undefined;
     let lockedRuleCandidate: TurnExecutionResult["lockedRuleCandidate"];
     let turnBaselineSourceRev = priorRev?.sourceRev ?? null;
+    let failureBaselineRef: FailedCandidateBaseline | undefined;
+    let attemptWorkDirForResume: string | null = null;
+    let preAgentWorkspaceRev: string | null = null;
+    let agentStarted = false;
+    let agentStopped = false;
+    let resumeSourceRevRef: string | undefined;
+
+    const sealPartialCandidateIfChanged = async (): Promise<
+      (FailedCandidateBaseline & { candidateSourceRev: string }) | undefined
+    > => {
+      if (!agentStarted || !agentStopped || !attemptWorkDirForResume || !turnBaselineSourceRev || !failureBaselineRef) {
+        return undefined;
+      }
+      const sealAc = new AbortController();
+      const sealTimer = setTimeout(() => sealAc.abort(), 15_000);
+      sealTimer.unref?.();
+      try {
+        const snap = await this.deps.store.snapshotSource(attemptWorkDirForResume, sealAc.signal);
+        if (!snap.sourceRev || snap.sourceRev === turnBaselineSourceRev) {
+          return undefined;
+        }
+        if (!resumeSourceRevRef && preAgentWorkspaceRev && snap.sourceRev === preAgentWorkspaceRev) {
+          return undefined;
+        }
+        return { ...failureBaselineRef, candidateSourceRev: snap.sourceRev };
+      } catch {
+        return undefined;
+      } finally {
+        clearTimeout(sealTimer);
+      }
+    };
 
     try {
       // Preserve initial scaffold & empty session baseline inside lease-protected try block!
@@ -743,6 +777,8 @@ export class TurnOrchestrator {
         baseCasVersion: attempt.baseCasVersion,
         baseSourceRev: baselineSourceRev,
       };
+      failureBaselineRef = failureBaseline;
+      resumeSourceRevRef = resumeSourceRev;
       safeEmit({
         type: "turn_started",
         commandId: command.commandId,
@@ -838,6 +874,7 @@ export class TurnOrchestrator {
             : undefined,
         );
         const workDir = attemptWork.stagingWorkspace;
+        attemptWorkDirForResume = workDir;
         if (!metadataEdit) await this.deps.engine.prepareCandidateWorkspace?.(workDir);
 
         const baselineConstraints = await readDesignConstraintsFromSourceRev(
@@ -845,6 +882,7 @@ export class TurnOrchestrator {
           baselineSourceRev,
         );
 
+        let preAgentHostMutated = false;
         const { engineId, skeletonId, lookPreset, worldTheme, sceneAuditPolicy } = this.deps.project;
         if (command.kind === "create" && options?.originalRequest && !resumeSourceRev &&
             engineId === "three-3d" && skeletonId === "blank" && lookPreset) {
@@ -864,6 +902,7 @@ export class TurnOrchestrator {
               ...(sceneAuditPolicy ? { sceneAuditPolicy } : {}),
             });
             await writeFile(lookPath, `${JSON.stringify(look, null, 2)}\n`, "utf8");
+            preAgentHostMutated = true;
           }
         }
 
@@ -876,9 +915,13 @@ export class TurnOrchestrator {
             if (!resumed?.creatorRequest) {
               const design = { ...(resumed ?? baselineConstraints), creatorRequest };
               await writeFile(path.join(workDir, "design-constraints.json"), JSON.stringify(design, null, 2) + "\n");
+              preAgentHostMutated = true;
             }
           }
         }
+        preAgentWorkspaceRev = preAgentHostMutated
+          ? (await this.deps.store.snapshotSource(workDir, options?.signal)).sourceRev
+          : (resumeSourceRev ?? baselineSourceRev);
 
         const nextRevision = this.deps.ledger.getNextRevision(command.projectId);
         let summary = `${command.kind} update`;
@@ -991,12 +1034,16 @@ export class TurnOrchestrator {
                     initialResumeFeedback,
                     options?.resumeFromCandidateSourceRev,
                   )
-                : buildUserPrompt(command);
+                : round === 0 && options?.resumeFromCandidateSourceRev && !approvingLockedRules
+                  ? buildResumeInterruptedPrompt(command, options.resumeFromCandidateSourceRev)
+                  : buildUserPrompt(command);
             const userPrompt = [
               baseUserPrompt,
               options?.approvedPlanContext,
             ].filter(Boolean).join("\n\n");
 
+            agentStarted = true;
+            agentStopped = false;
             const runResult = await this.deps.session.run(
               {
                 attemptId,
@@ -1027,6 +1074,7 @@ export class TurnOrchestrator {
               safeEmit,
             );
             await this.deps.session.awaitSettled(attemptId);
+            agentStopped = true;
 
             this.deps.ledger.recordCost({
               entryId: randomUUID(),
@@ -1075,6 +1123,11 @@ export class TurnOrchestrator {
             }
 
             if (runResult.cancelled) {
+              const resumableCandidate =
+                (await sealPartialCandidateIfChanged()) ??
+                (failedDiagnosis?.candidateSourceRev && failureBaselineRef
+                  ? { ...failureBaselineRef, candidateSourceRev: failedDiagnosis.candidateSourceRev }
+                  : undefined);
               if (baselineSnapshot) {
                 await this.deps.session.restore(baselineSnapshot);
               }
@@ -1086,6 +1139,14 @@ export class TurnOrchestrator {
                 expectedCasVersion: command.expectedCasVersion,
                 expectedWorkerEpoch: command.workerEpoch,
                 status: "cancelled",
+                ...(resumableCandidate
+                  ? {
+                      failureCandidate: {
+                        baseSourceRev: resumableCandidate.baseSourceRev,
+                        candidateSourceRev: resumableCandidate.candidateSourceRev,
+                      },
+                    }
+                  : {}),
                 errorCode: "CANCELLED",
                 errorMessage: "Turn was cancelled",
               });
@@ -1094,6 +1155,7 @@ export class TurnOrchestrator {
                 attemptId,
                 committed: false,
                 keptRevision: priorRev?.revision ?? null,
+                ...(resumableCandidate ? { resumableCandidate } : {}),
                 ...(repairAttempts > 0 ? { repairAttempts } : {}),
                 ...(turnUsage ? { usage: turnUsage } : {}),
                 errorCode: "CANCELLED",
@@ -1117,6 +1179,7 @@ export class TurnOrchestrator {
 
           // P0-3: Snapshot private working copy ONCE into immutable sealed `sourceRev`,
           // then perform constraints check, validate, AND build ALL on THAT EXACT sealed `sourceRev`!
+          await options?.applyReadyDirectorArtwork?.(workDir);
           if (command.kind === "create" && !approvingLockedRules) {
             await removeUnapprovedInitialLocks(workDir, baselineConstraints, options?.authorizedRuleChangeIds);
           }
@@ -1622,12 +1685,35 @@ export class TurnOrchestrator {
       const terminalStatus = isCancelled ? "cancelled" : "failed";
       const workspaceConflict = !isCancelled && err instanceof WorkspaceEditConflictError
         ? err.workspaceConflict : undefined;
+      if (agentStarted && !agentStopped) {
+        let settleTimer: NodeJS.Timeout | undefined;
+        try {
+          await this.deps.session.cancel(attemptId).catch(() => {});
+          const settled = await Promise.race([
+            this.deps.session.awaitSettled(attemptId).then(() => true, () => false),
+            new Promise<boolean>((resolve) => {
+              settleTimer = setTimeout(() => resolve(false), 10_000);
+              settleTimer.unref?.();
+            }),
+          ]);
+          if (settled) agentStopped = true;
+        } finally {
+          if (settleTimer) clearTimeout(settleTimer);
+        }
+      }
       if (!isCancelled && failedDiagnosis?.candidateSourceRev && turnBaselineSourceRev) {
         failedDiagnosis.baseline = {
           attemptId, baseRevision: attempt.baseRevision, baseCasVersion: attempt.baseCasVersion,
           baseSourceRev: turnBaselineSourceRev,
         };
       }
+      const resumableCandidate =
+        !lockedRuleCandidate && (!failedDiagnosis?.candidateSourceRev || isCancelled)
+          ? (await sealPartialCandidateIfChanged()) ??
+            (failedDiagnosis?.candidateSourceRev && failureBaselineRef
+              ? { ...failureBaselineRef, candidateSourceRev: failedDiagnosis.candidateSourceRev }
+              : undefined)
+          : undefined;
 
       // NEVER mutate live workspaceDir on failure/fencing/cancel — only restore in-memory session if we still hold lease!
       try {
@@ -1648,13 +1734,23 @@ export class TurnOrchestrator {
           expectedCasVersion: command.expectedCasVersion,
           expectedWorkerEpoch: command.workerEpoch,
           status: terminalStatus,
-          ...(!isCancelled && lockedRuleCandidate ? { failureCandidate: lockedRuleCandidate } :
-              failedDiagnosis?.baseline && failedDiagnosis.candidateSourceRev ? {
-            failureCandidate: {
-              baseSourceRev: failedDiagnosis.baseline.baseSourceRev,
-              candidateSourceRev: failedDiagnosis.candidateSourceRev,
-            },
-          } : {}),
+          ...(!isCancelled && lockedRuleCandidate
+            ? { failureCandidate: lockedRuleCandidate }
+            : failedDiagnosis?.baseline && failedDiagnosis.candidateSourceRev
+              ? {
+                  failureCandidate: {
+                    baseSourceRev: failedDiagnosis.baseline.baseSourceRev,
+                    candidateSourceRev: failedDiagnosis.candidateSourceRev,
+                  },
+                }
+              : resumableCandidate
+                ? {
+                    failureCandidate: {
+                      baseSourceRev: resumableCandidate.baseSourceRev,
+                      candidateSourceRev: resumableCandidate.candidateSourceRev,
+                    },
+                  }
+                : {}),
           errorCode: typedCode,
           errorMessage: message,
         });
@@ -1679,6 +1775,7 @@ export class TurnOrchestrator {
         keptRevision: priorRev?.revision ?? null,
         ...(violatedRuleIds?.length ? { violatedRuleIds } : {}),
         ...(!isCancelled && lockedRuleCandidate ? { lockedRuleCandidate } : {}),
+        ...(resumableCandidate ? { resumableCandidate } : {}),
         ...(repairAttempts > 0 ? { repairAttempts } : {}),
         ...(assistantMessage ? { assistantMessage } : {}),
         ...(generatedImages.length ? { generatedImages } : {}),
@@ -2251,7 +2348,7 @@ function buildModelAssetWorkflow(surface: PromptToolSurface): string {
     "3D asset production:",
     `- When the requested work needs a new or redesigned player, vehicle, distinctive prop, or other important visible mesh, check the project and run ${libSearch} with kind model3d. Reuse a fitting model when it meets the brief.`,
     `- When that search leaves a required asset missing or the creator wants an original design, call ${gen3d} proactively if it is available. Use the configured default provider unless the creator picks another. Describe one isolated, game-ready subject, carry over the game's art direction, and save it to a stable path under assets/models/. Use image-to-3d for a suitable reference available in the workspace and text-to-3d otherwise.`,
-    `- Keep generation scoped to the requested assets. Use a single job per required model. A completed remote model with a download error is recoverable via ${resumeMedia} using its operation ID and output path. A confirmed capacity rejection has no remote task; if the tool's wait for a slot expires, continue other work and later retry ${gen3d} with the same operation ID and inputs. If the provider rejects generation for maintenance, report the blocker and keep the original request for later. Honor requests for existing assets, procedural art, or no generation.`,
+    `- Keep generation scoped to the requested assets. Use a single job per required model. ${gen3d} defaults to waitSeconds=0 (queues durably in host background and returns outcome="pending" immediately) so you can write game code, levels, UI, and clean procedural fallbacks in parallel instead of waiting idle. Save the returned operationId, NEVER spin-loop ${resumeMedia}, and call ${resumeMedia} (waitSeconds: 0 to check/collect immediately, or 30..90 only once nothing else blocks progress) before loading the GLB and before ${playtestCand}. If still pending at handoff, report the receipt and which fallback is active. A completed remote model with a download error is recoverable via ${resumeMedia} using its operation ID and output path. A confirmed capacity rejection has no remote task; continue other work and later retry ${gen3d} with the same operation ID and inputs. If the provider rejects generation for maintenance, report the blocker and keep the original request for later. Honor requests for existing assets, procedural art, or no generation.`,
     "- Use the returned SHA-256 to record the GLB in src/assets.manifest.json as a model3d slot with its actual provider and provenance. Load the local file through the game's existing scene or asset loader, fit its pivot, scale and orientation, and preserve gameplay and collision contracts.",
     `- Verify the loaded model in a real candidate playtest, using ${playtestCand} when available. Check that it appears in the intended gameplay view. Report a pending or failed job accurately and distinguish an asset file from a model placed and verified in the scene.`,
   ].join("\n");
@@ -2269,7 +2366,7 @@ function buildImageAssetWorkflow(surface: PromptToolSurface): string {
   return [
     "2D asset production:",
     `- When the requested work needs a new or upgraded hero sprite, character sheet, background, tileset, or UI icon, check the project and run \`${libSearch}\` (\`sprite\` / \`spritesheet\` / \`background\`) first, reusing fitting assets when they match the brief.`,
-    `- When a required 2D asset is missing or needs original art, generate it with \`${genImage}\` (carrying over \`artDirection\` and palette; share a reference image across frames of the same character), and generate crisp audio cues/loops with \`${genSfx}\` / \`${genMusic}\` (or \`${genAudio}\`).`,
+    `- When a required 2D asset is missing or needs original art, generate it with \`${genImage}\` (carrying over \`artDirection\` and palette; share a reference image across frames of the same character; pass \`waitSeconds: 0\` to batch multiple sprites in host background while coding), and generate crisp audio cues/loops with \`${genSfx}\` / \`${genMusic}\` (or \`${genAudio}\`). If any media tool returns \`outcome: "pending"\`, save the \`operationId\`, keep coding independent logic/fallbacks, and collect via \`${promptToolRef(surface, "pressmake_resume_media_operation", "pressmake_asset", "resume_media")}\` (\`waitSeconds: 0\`) before processing or verifying.`,
     `- Clean and align generated PNGs with \`${imgProcess}\` before binding: run \`op: "bg_remove"\` (with \`despill: true\` to strip fringe halos and \`removeInteriorHoles: true\` to clear enclosed background pockets) + \`op: "trim"\`; use \`op: "fix_pixel_art"\` + \`${checkPixel}\` for pixel art; use \`op: "normalize_frames"\` (union bounding box + \`bottom-center\` / \`center\` anchor alignment) so sprite sheets never jitter; use \`op: "make_tileable"\` for seamless repeating ground/sky tiles; and use \`op: "derive_pbr"\` for Phaser \`Light2D\` normal/roughness maps.`,
     `- Keep shipped media under \`assets/\` and register each slot's SHA-256, provenance, and license in \`src/assets.manifest.json\`. Verify every asset in \`${playtestCand}\` on both desktop and 9:16 mobile viewports.`,
   ].join("\n");
@@ -2281,6 +2378,7 @@ const TWO_D_CRAFT_GUIDANCE = [
   "- Shared Mix & Loudness (`@pressmake/game-sdk`): route audio through `AudioDirector` (`createAudioDirector`) with `music` (-18 dBFS), `sfx` (-10 dBFS), `ui` (-12 dBFS), and `voice` (-6 dBFS) buses into a master compressor, `unlock()` on first user gesture, `duckMusic(...)` on heavy hits, `playSynthCue(...)` procedural fallback, and real telemetry via `getAudioMetrics()`.",
   "- Tactile Feel (`@pressmake/game-sdk`): wire `Juice2D` (`createJuice2D` / `FEEL_PRESETS` light/medium/heavy, `HitStopController` selective combatant freeze with input buffering, `CameraShake2D` squared trauma decay respecting `reducedMotion`, `SquashStretchSpring`, `HitFlashTimer`, and `createParticleBurst`) driven by single-source gameplay events.",
   "- Layout, Touch & Direct Editing: keep HUD clear of safe-area insets with zero horizontal overflow at `390x844` and `1280x720`, keep touch buttons >=44x44px with `data-pm-action` IDs, and register editable scene entities via `createStageDirectEditBridge` (`@pressmake/game-sdk`) for depth-sorted picking and live `src/config.json` / slot patching.",
+  "- Live tuning: src/config.json spec categories are feel, difficulty, presentation and accessibility. Use presentation for camera and feel for steering. A numeric default and its configured value must be inside the declared range and on its step grid.",
 ].join("\n");
 
 function buildThreeRuntimeGuidance(surface: PromptToolSurface): string {
@@ -2333,6 +2431,7 @@ export function buildSystemPrompt(
         "First-2-seconds opening shot & live world menu: frame the opening shot intentionally for the genre on both desktop and 9:16 mobile (open worlds establish foreground hero, mid-ground landmark, and horizon depth; tabletop, craft, puzzle, and interior scenes use crisp hero workbench framing, tactile surface lighting, and readable interactive components instead of forcing a distant horizon). Float a crisp lightweight title over a live moving attract-mode scene rather than burying a frozen model under a heavy dark scrim, while keeping post-Start gameplay strictly player-controlled with zero auto-driving.",
         "Camera-facing detail & distinct silhouettes: invest detail and secondary motion budget where the player's camera actually looks (such as third-person hero back, shoulders, tail, and scarf/cloak inertia) and give rivals or enemies distinct, readable silhouettes instead of generic blobs.",
         "Contract-first & single-table coupling: lock coordinate, state, and event conventions up front and drive physics response, surface dust/VFX particles, audio cues, and UI indicators from one shared surface/tuning parameter table.",
+        "For a brief idea, keep the first release to one polished, replayable slice: a clear start, one genre-defining decision with visible feedback, a result and replay. Choose one scenario and the smallest cast and asset set that make it work. Explicit creator requirements and approved plans determine any larger scope. When the director brief marks ideas as optional follow-up, keep them out of the current build and acceptance checks.",
         "Identify the hardest thing this particular game must do well. Choose or write the missing production method (e.g. a clue graph, timing map, material, layout tool or animation). Build and inspect that interaction at the player camera before expanding content. Use project-specific modules when the library has no fit.",
         "Make the first playable action discoverable in the scene, show what a valid action changed, and explain why a blocked action did not work without silently consuming progress. Match control hints to the active input; avoid desktop-only instructions on touch. Check the core action and objective visibility at the actual portrait and desktop camera sizes, not only the title screen.",
         "If a failed action sends the player to a checkpoint, retain a short explanation of what failed, what progress was kept, and the next actual control until a deliberate retry starts. On browser games use createCheckpointRetryNotice(host) from @pressmake/game-sdk with a visible HUD status element. Reproduce the missed path, wait while doing nothing, then retry; never replace the explanation with a generic start hint on a timer.",
@@ -2344,8 +2443,8 @@ export function buildSystemPrompt(
             : "The trusted playtest mode is generic-interactive and the initial scene is main. Read seed and scene from the launch URL (?seed=0&scene=main); report scene as sceneId and start in menu. Provide a real #btn-start, a reachable #btn-hud-restart or #btn-restart on touch and desktop, and restart to the same initial state. window.__PRESSMAKE__.getSnapshot() returns {schemaVersion:1,phase,sceneId,tick,seed,metrics,recentEvents,objects}. Optional window.__PRESSMAKE__.runSelfTests() may return synchronous or async rule-invariant check results. Phases are menu, playing, paused, upgrade, cleared or failed. metrics is a flat map of numbers/strings/booleans; recentEvents contains strings; each object has sceneId,objectId,kind,label and optional normalized screenBounds {x,y,w,h}. Render the game on a canvas. Respect src/config.json.playtestMode."
           : "",
         project.engineId === "godot-4" ? "The Godot export already provides the web hook and start/restart buttons. In GDScript, use JavaScriptBridge.get_interface('__PRESSMAKE_GODOT__'), getInitialSeedStr(), consumePendingCommand() and publishSnapshot(JSON.stringify(snapshot)) per physics tick. Keep native callbacks and actual game state authoritative." : "",
-        "Write design-constraints.json.experienceProbe for a meaningful turn from a fresh playing state, and append verified mechanic probes to design-constraints.json.regressionProbes (later turns must preserve existing locked regressionProbes and only append new ones). Supply {action,expected,desktop:[...],mobile:[...],metric?:{name,equals},settleMs?:0..1500}. Both arrays have 1..6 native inputs. Examples of input syntax: {type:'tap',at:{target:'select-item'}}, {type:'drag',from:{target:'steering-stick'},to:{x:0.32,y:0.78},holdMs:650}, {type:'key',code:'Space',holdMs:100} (desktop only). Coordinates are normalized to the viewport. DOM targets are visible elements with data-pm-action IDs. Optional drag holdMs (0..1500) keeps the final finger position down for a real virtual stick; omit for a simple swipe. Choose your game's real controls and a persistent, gameplay-relevant metric transition. Capture what actually changes on screen. Omit a metric only if the result genuinely needs visual inspection.", 
-        "Record 5-8 game-specific failure-mode QA checks in design-constraints.json.directorSpec.verificationChecklist (honoring any approved Director Spec) and inspect every check on desktop and mobile frames during playtest.",
+        "Write design-constraints.json.experienceProbe for the genre-defining interaction from a fresh playing state. Assert its player-visible consequence (e.g. a drift earns charge, a clue connects, a shape changes); basic movement or button presses alone only test control wiring. Append verified mechanic probes to design-constraints.json.regressionProbes and preserve existing ones. Supply {action,expected,desktop:[...],mobile:[...],metric?:{name,equals},settleMs?:0..1500}. Each array has 1..6 steps and at least one native input. Use tap or drag for touch, key for desktop, and chord or multiTap for simultaneous controls. Each item includes type. Coordinates are normalized to the viewport; use {target:'action-id'} for a visible data-pm-action target. Key, chord, drag and multiTap can have holdMs up to 1500 or until:{condition:{operator:'gte',metric:'checkpointCount',value:1},timeoutMs:3000}. Conditions also support eq, lte and phase. Use type:'wait' with until for observation after release. Each timeout is at most 5000 ms and the sum per viewport at most 12000 ms. Choose a persistent gameplay metric; omit it only when the result needs visual inspection.",
+        "Record the relevant game-specific failure modes in design-constraints.json.directorSpec.verificationChecklist and inspect those checks on desktop and mobile. Preserve any approved checklist, and keep first-playable checks focused on the current scenario and its failure, completion and restart states.",
         `Call ${playtestCandTool} with both viewports after the core action works. Compare before/after frames to the creator's request. Identify the most damaging visible defect, correct it in the playable scene and verify that exact interaction again. Do not equate an engineering score or a poster with visual acceptance.`,
         "Use stable object IDs, deterministic restart and a working start control. Preserve the engine's native entry point, the existing Press Make hook contract and src/config.json. Place shipped media under assets/.",
       ].filter(Boolean).join("\n")
@@ -2361,6 +2460,7 @@ export function buildSystemPrompt(
         ? TWO_D_CRAFT_GUIDANCE
         : "",
     "Use ONLY the provided workspace tools to inspect and edit project files.",
+    "Make edits in small, coherent steps. Write at most one substantial file or two small related files per step. Wait for the write result before generating the next batch. For a large file, write a valid skeleton first, then add functionality in focused patches. Finish the requested work in the same turn.",
     "Preserve fixed-timestep simulation determinism, stable scene/object IDs, src/config.json tuning schema, and window.__PRESSMAKE__ diagnostic hook.",
     "Preserve customInstructions, artDirection, lockedRules, and locked regressionProbes in design-constraints.json. lockedRules belong to the creator. Leave an empty list empty and put implementation decisions in coreLoop, keyChoices or code comments. Never modify or weaken tests outside the workspace or break restart/state-reset behavior.",
     is3d ? buildModelAssetWorkflow(toolSurface) : "",
@@ -2409,6 +2509,17 @@ function buildRepairPrompt(
   ]
     .filter(Boolean)
     .join("\n\n");
+}
+
+function buildResumeInterruptedPrompt(
+  command: Extract<TurnCommand, { kind: "create" | "edit" }>,
+  resumeFromCandidateSourceRev: string,
+): string {
+  return [
+    buildUserPrompt(command),
+    `[Resumed Interrupted Progress From Candidate Snapshot ${resumeFromCandidateSourceRev.slice(0, 12)}]`,
+    "The workspace is pre-populated with files already written before the previous run was stopped or interrupted. Inspect existing files first, preserve valid work already on disk, and continue finishing the requested changes without rewriting completed files from scratch.",
+  ].join("\n\n");
 }
 
 function buildResumeRepairPrompt(

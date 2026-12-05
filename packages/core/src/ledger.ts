@@ -52,7 +52,7 @@ import { listChangedSourceEntries, openSourceSnapshotForCommit, readBoundedCasFi
 const LIVE_CHAT_REVISION = -1;
 
 function alignSnapshotRevision(snapshot: SessionSnapshot, revision: number): SessionSnapshot {
-  if (snapshot.adapterKind !== "codex-cli") return snapshot;
+  if (snapshot.adapterKind !== "codex-cli" && snapshot.adapterKind !== "acp-cli") return snapshot;
   try {
     const payload = JSON.parse(snapshot.payloadJson);
     if (payload && typeof payload === "object" && !Array.isArray(payload) && payload.revision !== revision) {
@@ -364,6 +364,7 @@ export class LocalLedger {
     this.dbPath = dbPath;
     this.db = new DatabaseSync(dbPath);
     try {
+      this.db.exec("PRAGMA busy_timeout = 5000;");
       const mode = this.db.prepare("PRAGMA journal_mode = WAL").get()?.journal_mode;
       if (dbPath !== ":memory:" && mode !== "wal") {
         throw new Error(`SQLite ledger requires WAL journal mode (got ${String(mode)}): ${dbPath}`);
@@ -371,7 +372,6 @@ export class LocalLedger {
       this.db.exec(`
         PRAGMA synchronous = FULL;
         PRAGMA foreign_keys = ON;
-        PRAGMA busy_timeout = 5000;
       `);
       this.migrate();
     } catch (err) {
@@ -1663,6 +1663,9 @@ export class LocalLedger {
     kind: "create" | "edit";
     status: "cancelled" | "failed" | "rejected";
     baseRevision: number;
+    baseCasVersion?: number;
+    baseSourceRev?: string;
+    candidateSourceRev?: string;
     prompt: string;
     errorCode?: string;
     errorMessage?: string;
@@ -1671,7 +1674,9 @@ export class LocalLedger {
   } | null {
     const row = this.db
       .prepare(
-        `SELECT attempt_id, kind, status, base_revision, prompt, error_code, error_message, started_at, finished_at
+        `SELECT attempt_id, kind, status, base_revision, base_cas_version,
+                failure_base_source_rev, candidate_source_rev,
+                prompt, error_code, error_message, started_at, finished_at
          FROM attempts
          WHERE project_id = ? AND kind IN ('create', 'edit')
          ORDER BY started_at DESC, rowid DESC
@@ -1682,15 +1687,33 @@ export class LocalLedger {
     const status = String(row.status);
     const prompt = typeof row.prompt === "string" ? row.prompt.trim() : "";
     const errorCode = typeof row.error_code === "string" ? row.error_code : undefined;
+    const baseSourceRev =
+      typeof row.failure_base_source_rev === "string" && row.failure_base_source_rev.trim()
+        ? row.failure_base_source_rev.trim()
+        : undefined;
+    const candidateSourceRev =
+      typeof row.candidate_source_rev === "string" && row.candidate_source_rev.trim()
+        ? row.candidate_source_rev.trim()
+        : undefined;
+    const hasSavedCandidate = Boolean(baseSourceRev && candidateSourceRev);
     const isInterrupted =
       status === "cancelled" ||
-      (status === "failed" && errorCode !== undefined && /cancel|interrupt|crash|stale|recover|abort/i.test(errorCode));
+      (status === "failed" &&
+        ((errorCode !== undefined && /cancel|interrupt|crash|stale|recover|abort/i.test(errorCode)) ||
+          (hasSavedCandidate && errorCode === "TURN_ERROR")));
     if (!isInterrupted || !prompt) return null;
     return {
       attemptId: String(row.attempt_id),
       kind: String(row.kind) === "create" ? "create" : "edit",
       status: status === "cancelled" ? "cancelled" : "failed",
       baseRevision: Number(row.base_revision),
+      ...(baseSourceRev && candidateSourceRev
+        ? {
+            baseCasVersion: Number(row.base_cas_version),
+            baseSourceRev,
+            candidateSourceRev,
+          }
+        : {}),
       prompt,
       ...(errorCode ? { errorCode } : {}),
       ...(typeof row.error_message === "string" && row.error_message.trim()
@@ -1708,7 +1731,7 @@ export class LocalLedger {
     const row = this.db.prepare(`
       SELECT base_revision, base_cas_version, failure_base_source_rev, candidate_source_rev, error_code
       FROM attempts
-      WHERE project_id = ? AND attempt_id = ? AND status IN ('failed', 'rejected')
+      WHERE project_id = ? AND attempt_id = ? AND status IN ('failed', 'rejected', 'cancelled')
         AND failure_base_source_rev IS NOT NULL AND candidate_source_rev IS NOT NULL
     `).get(projectId, attemptId);
     return row ? {
@@ -1726,6 +1749,16 @@ export class LocalLedger {
       SELECT DISTINCT candidate_source_rev
       FROM attempts
       WHERE project_id = ? AND error_code = 'LOCKED_RULE_VIOLATION'
+        AND failure_base_source_rev IS NOT NULL AND candidate_source_rev IS NOT NULL
+      ORDER BY finished_at DESC LIMIT 16
+    `).all(projectId).map((row) => String(row.candidate_source_rev));
+  }
+
+  listRecentResumableCandidateSourceRevs(projectId: string): string[] {
+    return this.db.prepare(`
+      SELECT DISTINCT candidate_source_rev
+      FROM attempts
+      WHERE project_id = ? AND status IN ('failed', 'rejected', 'cancelled')
         AND failure_base_source_rev IS NOT NULL AND candidate_source_rev IS NOT NULL
       ORDER BY finished_at DESC LIMIT 16
     `).all(projectId).map((row) => String(row.candidate_source_rev));

@@ -425,6 +425,32 @@ it.runIf(process.platform === "win32")("queries fixed drives with the built nati
 });
 
 describe("@pressmake/core — hardened sandbox security & serialized edits", () => {
+  it("preserves an out-of-process JSON edit during a locked manifest update", async () => {
+    const root = await makeTempDir();
+    const ops = createRestrictedWorkspaceOps(root);
+    let entered!: () => void;
+    const started = new Promise<void>((resolve) => { entered = resolve; });
+    let release!: () => void;
+    const updateGate = new Promise<void>((resolve) => { release = resolve; });
+    try {
+      await ops.writeText("manifest.json", '{"slots":[]}');
+      const pending = ops.updateJsonFile("manifest.json", async () => {
+        entered();
+        await updateGate;
+        return { slots: ["optional artwork"] };
+      });
+      const conflict = expect(pending).rejects.toMatchObject({ name: "WorkspaceFileHashConflictError" });
+      await started;
+      await writeFile(path.join(root, "manifest.json"), '{"slots":["external edit"]}');
+      release();
+      await conflict;
+      expect(await ops.readText("manifest.json")).toBe('{"slots":["external edit"]}');
+    } finally {
+      release();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   let root: string;
   let outside: string;
 
@@ -4237,6 +4263,203 @@ describe("@pressmake/core — fenced old-worker workspace isolation, DB-trusted 
         expect(unauthorizedSwitch.errorCode).toBe("PROMOTION_GATE_FAILED");
       } finally {
         sandboxLedger.close();
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("seals partial candidate progress on user cancel and resumes cleanly from saved files, rejecting stale baselines", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "pressmake-cancel-resume-"));
+    try {
+      const wsDir = path.join(root, "proj");
+      await mkdir(wsDir, { recursive: true });
+      const engine = makeFakeEngine();
+      await engine.scaffold(wsDir, "sunlit-cove", "Cancel Resume Demo");
+
+      const store = new LocalCasStore(path.join(wsDir, ".pressmake", "cas"));
+      await store.init();
+      const ledger = new LocalLedger(path.join(wsDir, ".pressmake", "ledger.sqlite"));
+      const meta: ProjectMeta = {
+        projectId: "proj-cancel-resume",
+        name: "Cancel Resume Demo",
+        engineId: "phaser-2d",
+        skeletonId: "sunlit-cove",
+        servingProfile: "standard-static",
+        createdAt: new Date().toISOString(),
+      };
+      ledger.createProject(meta);
+      const epoch = ledger.bumpWorkerEpoch(meta.projectId);
+
+      let mode: "cancel-no-write" | "cancel-after-write" | "resume-finish" = "cancel-no-write";
+      let observedResumeFile = "";
+      let observedResumePrompt = "";
+      const makeSnap = (): SessionSnapshot => ({
+        formatVersion: 1,
+        adapterKind: "mock",
+        provider: "mock",
+        modelId: "mock-v1",
+        headerJson: "{}",
+        entriesJson: "[]",
+        activeLeafId: null,
+        savedAt: new Date().toISOString(),
+      });
+      const session: CodingSession = {
+        adapterKind: "mock",
+        async run(req) {
+          if (mode === "cancel-no-write") {
+            return {
+              attemptId: req.attemptId,
+              disposition: "cancelled",
+              settled: false,
+              cancelled: true,
+              finalText: "",
+              inputTokens: 1,
+              outputTokens: 0,
+              costUsd: 0,
+              provider: "mock",
+              modelId: "mock",
+              snapshot: makeSnap(),
+            };
+          }
+          if (mode === "cancel-after-write") {
+            await writeFile(path.join(req.workspaceDir, "src", "partial-progress.ts"), "export const partialStep = 42;\n", "utf8");
+            return {
+              attemptId: req.attemptId,
+              disposition: "cancelled",
+              settled: false,
+              cancelled: true,
+              finalText: "",
+              inputTokens: 10,
+              outputTokens: 20,
+              costUsd: 0,
+              provider: "mock",
+              modelId: "mock",
+              snapshot: makeSnap(),
+            };
+          }
+          observedResumePrompt = req.userPrompt;
+          observedResumeFile = await readFile(path.join(req.workspaceDir, "src", "partial-progress.ts"), "utf8");
+          await writeFile(path.join(req.workspaceDir, "src", "main.ts"), "export const resumed = 1;\n", "utf8");
+          return {
+            attemptId: req.attemptId,
+            disposition: "settled",
+            settled: true,
+            cancelled: false,
+            finalText: "Finished from resumed draft",
+            inputTokens: 12,
+            outputTokens: 18,
+            costUsd: 0,
+            provider: "mock",
+            modelId: "mock",
+            snapshot: makeSnap(),
+          };
+        },
+        async cancel() {},
+        async awaitSettled() {},
+        async exportSnapshot() { return makeSnap(); },
+        async restore() {},
+      };
+
+      const playtest: PlaytestExecutor = {
+        suiteVersion: "1.0.0",
+        async run(params) {
+          return makeEvidence(params.artifact.artifactDigestHex, true, "1.0.0");
+        },
+      };
+
+      const orch = new TurnOrchestrator({ project: meta, workspaceDir: wsDir, ledger, store, engine, session, playtest });
+      try {
+        // 1. Cancel before writing any file -> no resumableCandidate
+        const emptyCancel = await orch.execute({
+          commandId: "cmd-cancel-empty",
+          projectId: meta.projectId,
+          kind: "create",
+          prompt: "先取消一下",
+          expectedRevision: 0,
+          expectedCasVersion: 0,
+          workerEpoch: epoch,
+          expiresAt: "2099-01-01T00:00:00.000Z",
+          createdAt: "2026-12-05T00:00:00.000Z",
+        });
+        expect(emptyCancel.committed).toBe(false);
+        expect(emptyCancel.errorCode).toBe("CANCELLED");
+        expect(emptyCancel.resumableCandidate).toBeUndefined();
+        expect(ledger.getLatestInterruptedTurn(meta.projectId)?.candidateSourceRev).toBeUndefined();
+
+        // 2. Cancel AFTER writing partial progress -> sealed into CAS & discoverable in ledger
+        mode = "cancel-after-write";
+        const savedCancel = await orch.execute({
+          commandId: "cmd-cancel-saved",
+          projectId: meta.projectId,
+          kind: "create",
+          prompt: "做一个完整射击关卡",
+          expectedRevision: 0,
+          expectedCasVersion: 0,
+          workerEpoch: epoch,
+          expiresAt: "2099-01-01T00:00:00.000Z",
+          createdAt: "2026-12-05T00:01:00.000Z",
+        });
+        expect(savedCancel.committed).toBe(false);
+        expect(savedCancel.errorCode).toBe("CANCELLED");
+        expect(savedCancel.resumableCandidate?.candidateSourceRev).toBeTruthy();
+        const interrupted = ledger.getLatestInterruptedTurn(meta.projectId);
+        expect(interrupted?.candidateSourceRev).toBe(savedCancel.resumableCandidate?.candidateSourceRev);
+        expect(interrupted?.baseCasVersion).toBe(0);
+        expect(ledger.listRecentResumableCandidateSourceRevs(meta.projectId)).toContain(
+          savedCancel.resumableCandidate!.candidateSourceRev,
+        );
+
+        // 3. Resume from saved candidate -> starts with partial-progress.ts already on disk and commits v1!
+        mode = "resume-finish";
+        const { candidateSourceRev, ...baseline } = savedCancel.resumableCandidate!;
+        const resumed = await orch.execute(
+          {
+            commandId: "cmd-resume-finish",
+            projectId: meta.projectId,
+            kind: "create",
+            prompt: "做一个完整射击关卡",
+            expectedRevision: 0,
+            expectedCasVersion: 0,
+            workerEpoch: epoch,
+            expiresAt: "2099-01-01T00:00:00.000Z",
+            createdAt: "2026-12-05T00:02:00.000Z",
+          },
+          undefined,
+          {
+            resumeFromCandidateSourceRev: candidateSourceRev,
+            resumeCandidateBaseline: baseline,
+          },
+        );
+        expect(resumed.committed).toBe(true);
+        expect(resumed.revision?.revision).toBe(1);
+        expect(observedResumeFile).toBe("export const partialStep = 42;\n");
+        expect(observedResumePrompt).toContain("Resumed Interrupted Progress");
+
+        // 4. Attempting to reuse that old candidate after v1 committed is rejected as stale
+        const ptrV1 = ledger.getProject(meta.projectId)!.pointers;
+        const staleRes = await orch.execute(
+          {
+            commandId: "cmd-resume-stale",
+            projectId: meta.projectId,
+            kind: "edit",
+            prompt: "重复恢复旧草稿",
+            expectedRevision: ptrV1.previewRev!,
+            expectedCasVersion: ptrV1.casVersion,
+            workerEpoch: epoch,
+            expiresAt: "2099-01-01T00:00:00.000Z",
+            createdAt: "2026-12-05T00:03:00.000Z",
+          },
+          undefined,
+          {
+            resumeFromCandidateSourceRev: candidateSourceRev,
+            resumeCandidateBaseline: baseline,
+          },
+        );
+        expect(staleRes.committed).toBe(false);
+        expect(staleRes.errorCode).toBe("STALE_FAILURE_CANDIDATE");
+      } finally {
+        ledger.close();
       }
     } finally {
       await rm(root, { recursive: true, force: true });

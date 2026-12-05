@@ -12,6 +12,8 @@ Run the first command against the baseline build and the second against the prop
 
 Run each side in a separate clean worktree and build it first. `--expect-source-head <sha>` refuses a dirty checkout or wrong commit before opening a project or making model calls. `--cases-file <shared.json>` lets both sides read exactly the same briefs without editing either checkout. The report records the look preset and bound scene policy chosen before generation.
 
+Pass `--original-flow` to exercise the homepage's StudioHost sequence with a director call before scaffolding. The report records director time and, when the Agent opens a bootable candidate, time to the candidate offer. Record the first successful player interaction separately. This lane disables external media like the legacy lane.
+
 ## Fast iteration without lowering the quality bar
 
 Use `--plan-only` with the same case/model/effort settings and expected source commit as a future run. It checks the frozen inputs and prints their fingerprints without creating a game directory, opening StudioHost, or calling a model. Preflight each lane before spending time on generation.

@@ -791,7 +791,9 @@ export function resolveInvokedSkills(
   const bySlug = new Map(skills.map((skill) => [skill.slug, skill]));
   const explicitSkills = parseSkillMentions(prompt, [...bySlug.keys()]);
   const engineId = project.engineId;
-  const selection = resolveArchetypeSkills({ prompt, skeletonId: project.skeletonId, explicitSkills,
+  const selection = resolveArchetypeSkills({
+    prompt: project.preparedOriginal ? (project.archetypeId === "custom-3d-runtime" ? "3D" : "") : prompt,
+    skeletonId: project.skeletonId, explicitSkills,
     ...(project.archetypeId ? { archetypeId: project.archetypeId } : {}),
     ...(project.lookPreset ? { lookPreset: project.lookPreset } : {}),
     ...(engineId === "three-3d" || engineId === "godot-4" || engineId === "phaser-2d" ? { engineId: engineId as "three-3d" | "godot-4" | "phaser-2d" } : {}) });

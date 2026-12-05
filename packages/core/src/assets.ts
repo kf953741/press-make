@@ -192,6 +192,8 @@ export async function generateCandidateAsset(params: {
       return await persistCompletedRemoteBytes({
         candidate: claimed.candidate,
         bytes: fetched.bytes,
+        ...(fetched.provider ? { provider: fetched.provider } : {}),
+        ...(fetched.model ? { model: fetched.model } : {}),
         ...(fetched.providerJobId !== undefined ? { providerJobId: fetched.providerJobId } : {}),
         ...(fetched.costUsd !== undefined ? { costUsd: fetched.costUsd } : {}),
         ledger: params.ledger,
@@ -269,6 +271,8 @@ export async function generateCandidateAsset(params: {
         return await persistCompletedRemoteBytes({
           candidate: markedFetching,
           bytes: fetched.bytes,
+          ...(fetched.provider ? { provider: fetched.provider } : {}),
+          ...(fetched.model ? { model: fetched.model } : {}),
           ...(fetched.providerJobId !== undefined ? { providerJobId: fetched.providerJobId } : {}),
           ...(fetched.costUsd !== undefined ? { costUsd: fetched.costUsd } : {}),
           ledger: params.ledger,
@@ -476,6 +480,9 @@ export async function adoptCandidateIntoSlot(params: {
   candidate: AssetCandidate;
   manifestRelPath?: string;
   provenanceOverride?: Partial<AssetProvenance>;
+  /** A new director-planned raster slot with an optional, stable runtime URL. */
+  directorSlot?: { label: string; targetPath: string };
+  signal?: AbortSignal;
 }): Promise<AdoptAssetResult> {
   if (params.candidate.projectId !== params.projectId) {
     throw new AssetAdoptionError(
@@ -497,7 +504,7 @@ export async function adoptCandidateIntoSlot(params: {
     );
   }
 
-  const candidateBytes = await readFile(params.candidate.localPath);
+  const candidateBytes = await readFile(params.candidate.localPath, { signal: params.signal });
   const actualHash = sha256Hex(candidateBytes);
   if (actualHash !== params.candidate.contentHash) {
     throw new AssetAdoptionError(
@@ -512,6 +519,39 @@ export async function adoptCandidateIntoSlot(params: {
   const ops = createRestrictedWorkspaceOps(params.workspaceDir, {
     maxFileBytes: 16 * 1024 * 1024,
   });
+  if (params.directorSlot) {
+    const { label, targetPath } = params.directorSlot;
+    if (!/^assets\/(?:[a-z0-9_-]+\/)*[a-z0-9_-]+\.png$/.test(targetPath) || probed.mediaType !== "image/png") {
+      throw new AssetAdoptionError("Director artwork requires a safe PNG path and PNG content");
+    }
+    let existingManifest: AssetsManifest | undefined;
+    const updatedManifest = await ops.updateJsonFile(manifestRel, async (raw) => {
+      const manifest = AssetsManifestSchema.parse(raw);
+      const existing = manifest.slots.find((slot) => slot.slotId === params.slotId);
+      if (existing?.adoptedHash === actualHash && existing.adoptedPath === targetPath) {
+        existingManifest = manifest;
+        return undefined;
+      }
+      if (existing || manifest.slots.some(item => item.adoptedPath.toLowerCase() === targetPath)) {
+        throw new AssetAdoptionError("Director artwork would replace an existing asset");
+      }
+      const nextManifest = AssetsManifestSchema.parse({
+        ...manifest,
+        slots: [...manifest.slots, {
+          slotId: params.slotId, kind: "background", label,
+          adoptedHash: actualHash, adoptedPath: targetPath,
+          expectedWidth: probed.width, expectedHeight: probed.height,
+          provenance: { source: "generated", license: "ai-generated", provider: params.candidate.provider, model: params.candidate.model },
+        }],
+      });
+      await ops.writeBytes(targetPath, candidateBytes, {
+        maxFileBytes: 16 * 1024 * 1024, expectedBaseHash: null,
+        ...(params.signal ? { signal: params.signal } : {}),
+      });
+      return nextManifest;
+    });
+    return { slotId: params.slotId, adoptedPath: targetPath, adoptedHash: actualHash, manifest: (updatedManifest ?? existingManifest)! };
+  }
   const raw = await ops.readText(manifestRel);
   const manifest = AssetsManifestSchema.parse(JSON.parse(raw));
   const slotIdx = manifest.slots.findIndex((s) => s.slotId === params.slotId);

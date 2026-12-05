@@ -81,6 +81,7 @@ export const CreateProjectRequestSchema = z
     engineId: z.enum(["phaser-2d", "three-3d", "godot-4"]).optional(),
     skeletonId: z.string().trim().min(1).max(64).optional(),
     initialPrompt: z.string().trim().min(1).optional(),
+    preparationId: z.string().uuid().optional(),
     autoBootstrapV1: z.boolean().default(false),
   })
   .strict();
@@ -144,6 +145,7 @@ export const StartDraftPreviewRequestSchema = z
     projectSessionId: z.string().uuid(),
     expectedBaseRevision: z.number().int().nonnegative().optional(),
     expectedBaseCasVersion: z.number().int().nonnegative().optional(),
+    candidateId: z.string().uuid().optional(),
     frameAncestorsOrigin: z.string().min(1).max(256),
     seed: z.number().int().refine(Number.isSafeInteger).optional(),
     sceneId: z.string().min(1).max(128).optional(),

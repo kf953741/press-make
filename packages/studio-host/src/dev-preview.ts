@@ -54,6 +54,8 @@ export interface DraftPreviewSessionInfo {
   draftId: string;
   draftGeneration: number;
   isDraft: true;
+  candidateId?: string;
+  turnToken?: string;
   projectId: string;
   baseRevision: number | null;
   baseSourceRev: string;
@@ -166,6 +168,57 @@ export class DraftPreviewManager {
 
   getCurrentGeneration(): number {
     return this.draftGeneration;
+  }
+
+  async startBuiltCandidate(params: Pick<BuildDraftPreviewParams,
+    "projectId" | "projectSessionId" | "baseRevision" | "baseSourceRev" | "frameAncestorsOrigin" | "canPublish"
+  > & { candidateId: string; turnToken: string; artifact: BuiltArtifact; seed: number; sceneId: string }): Promise<BuildDraftPreviewResult> {
+    this.cancelPending();
+    const draftGeneration = ++this.draftGeneration;
+    const superseded = { superseded: true as const, draftId: params.candidateId, draftGeneration };
+    const canPublish = () => draftGeneration === this.draftGeneration && params.canPublish?.() !== false;
+    return this.withServerLock(async () => {
+      if (!canPublish()) return superseded;
+      const { artifact } = params;
+      const bridgeNonce = randomBytes(24).toString("hex");
+      const server = await startSealedArtifactServer(artifact, {
+        mode: "desktop-preview",
+        frameAncestorsOrigin: params.frameAncestorsOrigin,
+        bridgeNonce,
+      });
+      if (!canPublish()) {
+        await server.close();
+        return superseded;
+      }
+      const info: DraftPreviewSessionInfo = {
+        draftId: params.candidateId,
+        candidateId: params.candidateId,
+        turnToken: params.turnToken,
+        draftGeneration,
+        isDraft: true,
+        projectId: params.projectId,
+        projectSessionId: params.projectSessionId,
+        baseRevision: params.baseRevision,
+        baseSourceRev: params.baseSourceRev,
+        frameAncestorsOrigin: params.frameAncestorsOrigin,
+        baseUrl: server.baseUrl,
+        origin: new URL(server.baseUrl).origin,
+        bridgeNonce,
+        artifactDigestHex: artifact.artifactDigestHex,
+        artifactDigestLabel: artifact.artifactDigestLabel,
+        seed: params.seed,
+        sceneId: params.sceneId,
+        buildDurationMs: artifact.durationMs,
+        warnings: [...artifact.warnings],
+      };
+      await this.closeActiveLocked();
+      if (!canPublish()) {
+        await server.close().catch(() => {});
+        return superseded;
+      }
+      this.activeDraft = { server, info };
+      return info;
+    });
   }
 
   async buildAndStartDraftPreview(params: BuildDraftPreviewParams): Promise<BuildDraftPreviewResult> {
@@ -385,7 +438,12 @@ export class DraftPreviewManager {
           buildDurationMs,
           warnings: [...warnings],
         };
-        void this.closeActive();
+        await this.closeActiveLocked();
+        if (isSuperseded() || params.signal?.aborted) {
+          await server.close().catch(() => {});
+          if (isSuperseded()) return supersededResult();
+          throw makeAbortError("Draft preview build aborted during server replacement");
+        }
         this.activeDraft = { server, info };
         params.onPublish?.();
         return { ...info, warnings: [...info.warnings] };
@@ -412,15 +470,26 @@ export class DraftPreviewManager {
   }
 
   async invalidate(projectSessionId?: string): Promise<boolean> {
+    ++this.draftGeneration;
     this.cancelPending(projectSessionId);
-    return this.withServerLock(() => this.closeActive(projectSessionId));
+    return this.closeActive(projectSessionId);
   }
 
   async stop(): Promise<void> {
     await this.invalidate();
   }
 
-  async closeActive(projectSessionId?: string): Promise<boolean> {
+  async closeTurnCandidate(turnToken: string): Promise<void> {
+    await this.withServerLock(async () => {
+      if (this.activeDraft?.info.turnToken === turnToken) await this.closeActiveLocked();
+    });
+  }
+
+  closeActive(projectSessionId?: string): Promise<boolean> {
+    return this.withServerLock(() => this.closeActiveLocked(projectSessionId));
+  }
+
+  private async closeActiveLocked(projectSessionId?: string): Promise<boolean> {
     const prev = this.activeDraft;
     if (!prev || (projectSessionId !== undefined && prev.info.projectSessionId !== projectSessionId)) return false;
     this.activeDraft = null;

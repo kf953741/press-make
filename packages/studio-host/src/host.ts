@@ -48,6 +48,7 @@ import {
 } from "@pressmake/playtest/kernel";
 import { InMemorySecretStore, type SecretStore } from "./credentials.js";
 import { DraftPreviewManager, type BuildDraftPreviewResult } from "./dev-preview.js";
+import { prepareOriginalIdea } from "./host/original-idea.js";
 import { createEnginePluginRegistry, type EnginePluginRegistry } from "./engine-plugins.js";
 import {
   computeOnboardingCapabilities,
@@ -229,6 +230,8 @@ import type {
   StudioMediaProviderHandle,
   StudioPlanTurnResult,
   StudioPlaySessionActionRequest,
+  InteractiveTurnContext,
+  BuiltInteractiveCandidate,
   StudioPlaySessionActionResult,
   StudioProcedural3DPropResult,
   StudioProceduralAudioResult,
@@ -289,6 +292,20 @@ export class StudioHost {
   private playSessionManager?: PlaySessionBackend;
   private playSessionManagerPromise: Promise<PlaySessionBackend> | undefined;
   private playSessionBuildsInFlight = 0;
+  private interactiveCandidate?: BuiltInteractiveCandidate & {
+    ctx: OpenProjectSession;
+    id: string;
+    turnToken: string;
+    order: number;
+    casVersion: number;
+    workerEpoch: number;
+  };
+  private readonly preparedIdeas = new Map<string, {
+    brief: ReturnType<typeof prepareOriginalIdea>;
+    expiresAt: number;
+    targetDir?: string;
+    workspaceDir?: string;
+  }>();
   private readonly playSessionTmpDirs = new Map<string, string>();
   private readonly playSessionTmpPendingCleanup = new Set<Promise<void>>();
   private readonly simulateGame?: StudioHostOptions["simulateGame"];
@@ -413,6 +430,8 @@ export class StudioHost {
       closeAllPlaySessions: () => this.closeAllPlaySessions(),
       handlePlaySessionAction: (params, turnContext) =>
         this.handlePlaySessionAction(params, turnContext),
+      offerInteractiveCandidate: (ctx, candidate) => this.offerInteractiveCandidate(ctx, candidate),
+      discardInteractiveCandidate: (turnToken) => this.discardInteractiveCandidate(turnToken),
       requireProject: () => this.requireProject(),
       assertNotClosing: (ctx) => this.assertNotClosing(ctx),
       assertMatchingProjectId: (ctx, projectId, sessionId) =>
@@ -508,6 +527,7 @@ export class StudioHost {
     const list = new Set([
       ...(ctx.recentFailedCandidateSourceRevs ?? []),
       ...ctx.ledger.listRecentLockedCandidateSourceRevs(ctx.project.projectId),
+      ...ctx.ledger.listRecentResumableCandidateSourceRevs(ctx.project.projectId),
     ]);
     if (!list.size) return;
     const surviving: string[] = [];
@@ -666,10 +686,31 @@ export class StudioHost {
 
   async createProject(rawReq: CreateProjectRequest): Promise<StudioProjectSnapshot> {
     const req = CreateProjectRequestSchema.parse(rawReq);
-    if (!this.lifecycleChain && this.activeProject) {
+    const preparation = req.preparationId ? this.preparedIdeas.get(req.preparationId) : undefined;
+    if (req.preparationId && (!preparation || preparation.expiresAt <= Date.now() ||
+        preparation.brief.originalPrompt !== req.initialPrompt || req.engineId !== preparation.brief.engineId ||
+        req.skeletonId !== "blank" || req.autoBootstrapV1)) {
+      throw new Error("游戏方案已过期或与当前创意不匹配，请重新准备。");
+    }
+    if (preparation?.brief.engineId === "godot-4" && !preparation.workspaceDir) {
+      const engine = createStudioEngineAdapter("godot-4", this.enginesOptions ? { enginesOptions: this.enginesOptions } : {});
+      const status = await engine.detectEnvironment?.();
+      if (!status?.available) throw new Error("当前创意指定了 Godot，安装或配置 Godot 后即可继续。");
+    }
+    if (!preparation?.workspaceDir && !this.lifecycleChain && this.activeProject) {
       this.closingProjects.add(this.activeProject);
     }
     return this.withLifecycleLock(async () => {
+      if (preparation?.workspaceDir) {
+        if (req.targetDir === preparation.targetDir) {
+          if (this.activeProject?.canonicalWorkspaceDir === preparation.workspaceDir) return this.getProjectState();
+          if (!this.activeProject) {
+            return this.openProjectUnlocked({ projectDir: preparation.workspaceDir, autoBootstrapV1: false });
+          }
+        }
+        throw new Error("这份方案已用于创建项目。");
+      }
+      if (preparation && preparation.expiresAt <= Date.now()) throw new Error("游戏方案已过期，请重新准备。");
       await this.closeProjectUnlocked();
 
       const created = await initStudioProject({
@@ -678,12 +719,20 @@ export class StudioHost {
         ...(req.engineId ? { engineId: req.engineId } : {}),
         ...(req.skeletonId ? { skeletonId: req.skeletonId } : {}),
         ...(req.initialPrompt ? { initialPrompt: req.initialPrompt } : {}),
+        ...(preparation ? { preparedOriginal: {
+          expandedPrompt: preparation.brief.enhancedPrompt,
+          ...(preparation.brief.direction ? { direction: preparation.brief.direction } : {}),
+        } } : {}),
         playtestSuiteVersion: this.playtest.suiteVersion,
         ...(this.driveHelperPath ? { driveHelperPath: this.driveHelperPath } : {}),
         ...(this.engineOptions ? { engineOptions: this.engineOptions } : {}),
         ...(this.enginesOptions ? { enginesOptions: this.enginesOptions } : {}),
       });
 
+      if (preparation) {
+        preparation.targetDir = req.targetDir;
+        preparation.workspaceDir = created.canonicalWorkspaceDir;
+      }
       return this.openProjectUnlocked({
         projectDir: created.canonicalWorkspaceDir,
         autoBootstrapV1: req.autoBootstrapV1,
@@ -937,7 +986,7 @@ export class StudioHost {
     const costSummary = ctx.ledger.getProjectCostSummary(ctx.project.projectId);
     return {
       projectSessionId: ctx.projectSessionId,
-      project: projectMeta,
+      project: { ...projectMeta, ...(ctx.project.preparedOriginal ? { preparedOriginal: true } : {}) },
       workspaceDir: ctx.canonicalWorkspaceDir,
       pointers,
       syncState: sync,
@@ -1121,14 +1170,22 @@ export class StudioHost {
         seed: req.seed ?? profile.defaultSeed,
         sceneId: req.sceneId ?? profile.defaultSceneId,
       };
-      void this.draftPreviewManager.closeActive();
+      await this.draftPreviewManager.closeActive();
+      if (!canPublish()) {
+        await server.close().catch(() => {});
+        throw new Error("Preview start was superseded by a newer preview or project lifecycle operation");
+      }
       this.activePreview = { server, info };
+      if (targetRevNum !== null && this.interactiveCandidate) {
+        this.discardInteractiveCandidate(this.interactiveCandidate.turnToken);
+      }
       return { ...info };
     });
   }
 
   async stopPreview(): Promise<void> {
     ++this.previewGeneration;
+    if (this.interactiveCandidate) this.discardInteractiveCandidate(this.interactiveCandidate.turnToken);
     const draftStopped = this.draftPreviewManager.stop();
     await Promise.all([draftStopped, this.withPreviewLock(() => this.closeActivePreview())]);
   }
@@ -1154,6 +1211,36 @@ export class StudioHost {
     const policy = ctx.ledger.getProjectPolicy(ctx.project.projectId);
     const profile = policy?.profile ?? ctx.engine.playtestProfile(ctx.project);
     const myGen = ++this.previewGeneration;
+    if (req.candidateId) {
+      const candidate = this.interactiveCandidate;
+      const canPublish = () => {
+        if (!candidate || this.interactiveCandidate !== candidate || candidate.id !== req.candidateId ||
+            candidate.ctx !== ctx || myGen !== this.previewGeneration || this.activeProject !== ctx ||
+            this.closingProjects.has(ctx)) return false;
+        const sync = ctx.ledger.getProjectSyncState(ctx.project.projectId);
+        return sync?.casVersion === candidate.casVersion && sync.workerEpoch === candidate.workerEpoch;
+      };
+      if (!candidate || !canPublish() || req.edits || req.tuningPatch || req.seed !== undefined || req.sceneId !== undefined) {
+        throw new Error("这个试玩候选已不可用。");
+      }
+      return this.withPreviewLock(async () => {
+        const preview = await this.draftPreviewManager.startBuiltCandidate({
+          projectId: ctx.project.projectId,
+          projectSessionId: ctx.projectSessionId,
+          candidateId: candidate.id,
+          turnToken: candidate.turnToken,
+          artifact: candidate.artifact,
+          baseRevision: revision === 0 ? null : revision,
+          baseSourceRev: sourceRev,
+          frameAncestorsOrigin: req.frameAncestorsOrigin,
+          seed: candidate.seed ?? profile.defaultSeed,
+          sceneId: candidate.sceneId ?? profile.defaultSceneId,
+          canPublish,
+        });
+        if (!preview.superseded) await this.closeActivePreview();
+        return preview;
+      });
+    }
     return this.draftPreviewManager.buildAndStartDraftPreview({
       projectId: ctx.project.projectId,
       projectSessionId: ctx.projectSessionId,
@@ -1293,6 +1380,9 @@ export class StudioHost {
       kind: "create" | "edit";
       status: "cancelled" | "failed" | "rejected";
       baseRevision: number;
+      baseCasVersion?: number;
+      baseSourceRev?: string;
+      candidateSourceRev?: string;
       prompt: string;
       errorCode?: string;
       errorMessage?: string;
@@ -1696,10 +1786,7 @@ export class StudioHost {
   }
 
   schedulePlaySessionTmpCleanup(sessionId: string): void {
-    const tmpDir = this.playSessionTmpDirs.get(sessionId);
-    if (!tmpDir) return;
-    this.playSessionTmpDirs.delete(sessionId);
-    const p = rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+    const p = this.cleanupPlaySessionTmpDir(sessionId);
     this.playSessionTmpPendingCleanup.add(p);
     void p.finally(() => {
       this.playSessionTmpPendingCleanup.delete(p);
@@ -1710,7 +1797,42 @@ export class StudioHost {
     const tmpDir = this.playSessionTmpDirs.get(sessionId);
     if (!tmpDir) return;
     this.playSessionTmpDirs.delete(sessionId);
+    if (this.interactiveCandidate?.tmpDir === tmpDir) return;
     await rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+  }
+
+  private offerInteractiveCandidate(
+    ctx: OpenProjectSession,
+    candidate: BuiltInteractiveCandidate & { turnToken: string; order: number; casVersion: number; workerEpoch: number },
+  ): boolean {
+    const active = this.activeTurnCtx;
+    const current = this.interactiveCandidate;
+    if (this.activeProject !== ctx || this.closingProjects.has(ctx) ||
+        active?.turnToken !== candidate.turnToken || active.abortController.signal.aborted ||
+        (current?.turnToken === candidate.turnToken &&
+          (current.order >= candidate.order || current.artifact.artifactDigestHex === candidate.artifact.artifactDigestHex))) return false;
+    const id = randomUUID();
+    this.interactiveCandidate = { ...candidate, ctx, id };
+    if (current) this.releaseInteractiveCandidate(current.tmpDir);
+    this.emit({ type: "candidate_preview_ready", candidateId: id, artifactDigestHex: candidate.artifact.artifactDigestHex },
+      undefined, candidate.turnToken);
+    return true;
+  }
+
+  private releaseInteractiveCandidate(tmpDir: string): void {
+    void this.withPreviewLock(async () => {
+      if (![...this.playSessionTmpDirs.values()].includes(tmpDir)) {
+        await rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+      }
+    });
+  }
+
+  private discardInteractiveCandidate(turnToken: string): void {
+    const candidate = this.interactiveCandidate;
+    if (!candidate || candidate.turnToken !== turnToken) return;
+    delete this.interactiveCandidate;
+    this.releaseInteractiveCandidate(candidate.tmpDir);
+    void this.draftPreviewManager.closeTurnCandidate(turnToken);
   }
 
   private async closeAllPlaySessions(): Promise<void> {
@@ -1724,16 +1846,29 @@ export class StudioHost {
 
   handlePlaySessionAction(
     params: StudioPlaySessionActionRequest,
-    turnContext?: { sessionIds?: Set<string>; signal?: AbortSignal; beforeBuild?: (workspaceDir: string) => Promise<void> },
+    turnContext?: InteractiveTurnContext,
   ): Promise<StudioPlaySessionActionResult> {
     return handlePlaySessionActionOp(this.opsCtx, params, turnContext);
   }
 
-  enhancePrompt(
+  async enhancePrompt(
     rawReq: EnhancePromptRequest,
     opts?: { signal?: AbortSignal; turnToken?: string },
   ): Promise<EnhancePromptResult> {
-    return enhancePromptOp(this.opsCtx, rawReq, opts);
+    if (rawReq.scope !== "prepare-original") return enhancePromptOp(this.opsCtx, rawReq, opts);
+    if (rawReq.projectId || rawReq.projectSessionId || rawReq.engineId) throw new Error("原创游戏方案必须在建项前准备。");
+    const brief = prepareOriginalIdea(await enhancePromptOp(this.opsCtx, rawReq, opts));
+    opts?.signal?.throwIfAborted();
+    const preparationId = randomUUID();
+    for (const [id, preparation] of this.preparedIdeas) {
+      if (preparation.expiresAt <= Date.now()) this.preparedIdeas.delete(id);
+    }
+    if (this.preparedIdeas.size >= 8) {
+      const oldest = this.preparedIdeas.keys().next().value;
+      if (oldest) this.preparedIdeas.delete(oldest);
+    }
+    this.preparedIdeas.set(preparationId, { brief, expiresAt: Date.now() + 15 * 60_000 });
+    return { ...brief, preparationId };
   }
 
   submitPlanTurn(
@@ -1922,6 +2057,7 @@ export class StudioHost {
             ),
           ...(params.metadataOnly ? { metadataOnly: true } : {}),
           ...(params.verifyCandidateArtifact ? { verifyCandidateArtifact: params.verifyCandidateArtifact } : {}),
+          ...(params.applyReadyDirectorArtwork ? { applyReadyDirectorArtwork: params.applyReadyDirectorArtwork } : {}),
           ...(params.approvedPlanContext ? { approvedPlanContext: params.approvedPlanContext } : {}),
           ...(params.authorizedRuleChangeIds
             ? { authorizedRuleChangeIds: params.authorizedRuleChangeIds }
@@ -1969,8 +2105,14 @@ export class StudioHost {
         },
       )
       .then((res) => {
-        if (!res.committed && res.failedDiagnosis?.candidateSourceRev) {
-          this.recordFailedCandidateSourceRev(ctx, res.failedDiagnosis.candidateSourceRev);
+        if (!res.committed) {
+          const candidateRev =
+            res.failedDiagnosis?.candidateSourceRev ??
+            res.resumableCandidate?.candidateSourceRev ??
+            res.lockedRuleCandidate?.candidateSourceRev;
+          if (candidateRev) {
+            this.recordFailedCandidateSourceRev(ctx, candidateRev);
+          }
         }
         if (res.committed && res.workspaceSyncPending && res.revision) {
           this.emit(
