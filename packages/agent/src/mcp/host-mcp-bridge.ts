@@ -14,7 +14,6 @@ import type {
 import { resolveHealthyTempDir } from "../codex/discovery.js";
 import {
   DEFAULT_AGENT_MEDIA_WAIT_BUDGET_MS,
-  buildCodexDynamicToolSpecs,
   executeUnifiedHostTool,
   type UnifiedHostToolCallbacks,
   type CodexDynamicToolSpec,
@@ -342,7 +341,9 @@ export class HostMcpBridge {
         },
       },
     };
-    this.toolSpecs = buildCodexDynamicToolSpecs(this.toolCtx);
+    this.toolSpecs = DEFAULT_OPERATION_REGISTRY.buildToolSpecsForSurface(this.toolCtx, {
+      defaultSurface: "legacy",
+    });
     this.toolSpecsByName = new Map(this.toolSpecs.map((spec) => [spec.name, spec]));
     this.advertisedTools = new Set(this.toolSpecs.map((spec) => spec.name));
   }

@@ -185,6 +185,132 @@ export function inspectToolSurfaceResolution(
   };
 }
 
+export interface LegacyMigrationCompatBoundary {
+  readonly scope: "saved_legacy_session_replay" | "legacy_env_surface" | "new_business_operations" | "transport_projection";
+  readonly allowed: boolean;
+  readonly summary: string;
+  readonly enforcementMechanism: string;
+}
+
+export interface LegacyRetirementChecklistItem {
+  readonly id: string;
+  readonly title: string;
+  readonly satisfied: boolean;
+  readonly evidence: string;
+}
+
+export const LEGACY_MIGRATION_COMPAT_BOUNDARIES: readonly LegacyMigrationCompatBoundary[] = Object.freeze([
+  Object.freeze({
+    scope: "saved_legacy_session_replay" as const,
+    allowed: true,
+    summary:
+      "Saved sessions or external fixtures referencing any of the 30 frozen legacy tool names may be translated via translateLegacySessionToolCall() or executed through OperationRegistry with identical permission, validation, and cancellation rules.",
+    enforcementMechanism: "OperationRegistry.resolveAnyInvocation() + LEGACY_TO_UNIFIED_TOOL_MAP (frozen 30 entries)",
+  }),
+  Object.freeze({
+    scope: "legacy_env_surface" as const,
+    allowed: true,
+    summary:
+      "PRESSMAKE_TOOL_SURFACE=legacy remains available strictly as a quarantined deprecation compatibility toggle projected from OperationRegistry.",
+    enforcementMechanism: "OperationRegistry.buildLegacyToolSpecs() + inspectToolSurfaceResolution() deprecation audit",
+  }),
+  Object.freeze({
+    scope: "new_business_operations" as const,
+    allowed: false,
+    summary:
+      "New business operations are strictly forbidden from adding new legacy tool names or dual-writing separate legacy schemas.",
+    enforcementMechanism: "assertNoNewLegacyDualWrite() enforced inside OperationRegistry.register()",
+  }),
+  Object.freeze({
+    scope: "transport_projection" as const,
+    allowed: false,
+    summary:
+      "Transports (Unified, Codex, MCP, Pi/BYOK, ACP) must never maintain independent hand-written tool catalogs or permission branches.",
+    enforcementMechanism: "OperationRegistry.buildToolSpecsForSurface() + OperationRegistry.validateTransportToolCall()",
+  }),
+]);
+
+export const LEGACY_RETIREMENT_CHECKLIST: readonly LegacyRetirementChecklistItem[] = Object.freeze([
+  Object.freeze({
+    id: "registry-single-source-schemas",
+    title: "All 30 canonical operations define authoritative inputSchema and resultSchema inside OperationRegistry",
+    satisfied: true,
+    evidence: "operation-registry.ts CANONICAL_CORE_OPERATIONS + operation-registry-conformance.test.ts",
+  }),
+  Object.freeze({
+    id: "transport-catalog-deduped",
+    title: "unified-tools.ts, host-tools.ts, and host-mcp-bridge.ts project tool catalogs directly from OperationRegistry",
+    satisfied: true,
+    evidence: "OperationRegistry.buildUnifiedToolSpecs / buildLegacyToolSpecs / buildToolSpecsForSurface",
+  }),
+  Object.freeze({
+    id: "forbid-legacy-dual-write",
+    title: "Frozen 30-entry legacy alias table rejects any new business operation dual-write",
+    satisfied: true,
+    evidence: "Object.freeze(LEGACY_TO_UNIFIED_TOOL_MAP) + assertNoNewLegacyDualWrite()",
+  }),
+  Object.freeze({
+    id: "legacy-session-migration-helper",
+    title: "Deterministic saved-session translator migrates all 30 legacy tool calls to canonical unified calls",
+    satisfied: true,
+    evidence: "translateLegacySessionToolCall() verified across all 30 aliases in operation-registry-conformance.test.ts",
+  }),
+  Object.freeze({
+    id: "external-callers-off-legacy-env",
+    title: "External scripts and saved sessions no longer require PRESSMAKE_TOOL_SURFACE=legacy",
+    satisfied: false,
+    evidence: "Pending deprecation window completion before removing PRESSMAKE_TOOL_SURFACE=legacy",
+  }),
+]);
+
+export interface TranslatedLegacySessionToolCall {
+  readonly originalToolName: string;
+  readonly canonicalOperationId: string;
+  readonly unifiedToolName: QuarantinedUnifiedToolTarget;
+  readonly unifiedArgs: Record<string, unknown>;
+  readonly wasMigrated: boolean;
+  readonly deprecationNotice?: string;
+}
+
+/**
+ * Deterministically translates a saved legacy session tool call (any of the 30 frozen legacy tool names)
+ * into its canonical unified tool call `(unifiedToolName, unifiedArgs)` for migration & recovery.
+ */
+export function translateLegacySessionToolCall(
+  toolName: string,
+  rawArgs: Record<string, unknown>,
+): TranslatedLegacySessionToolCall | null {
+  const entry = resolveQuarantinedLegacyAlias(toolName);
+  if (!entry) return null;
+
+  const argsCopy: Record<string, unknown> = { ...rawArgs };
+  let unifiedArgs: Record<string, unknown>;
+  if (entry.tool === "pressmake_tuning") {
+    unifiedArgs = argsCopy;
+  } else if (entry.tool === "pressmake_verify" && entry.action === "play_session") {
+    const { action: legacySessionAction, ...rest } = argsCopy;
+    unifiedArgs = {
+      action: "play_session",
+      ...(legacySessionAction !== undefined ? { sessionAction: legacySessionAction } : {}),
+      ...rest,
+    };
+  } else {
+    unifiedArgs = {
+      ...(entry.action ? { action: entry.action } : {}),
+      ...argsCopy,
+    };
+  }
+
+  return {
+    originalToolName: toolName,
+    canonicalOperationId: entry.canonicalOperationId,
+    unifiedToolName: entry.tool,
+    unifiedArgs,
+    wasMigrated: true,
+    deprecationNotice: `Migrated quarantined legacy tool "${toolName}" to canonical "${entry.replacement}" (${entry.canonicalOperationId}).`,
+  };
+}
+
 /**
  * Guard enforced by `OperationRegistry.register()`: forbids new business operations from
  * dual-writing into new legacy tool names outside the frozen 30-entry quarantine map.

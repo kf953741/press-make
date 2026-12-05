@@ -1,4 +1,14 @@
-import type { EditImpactScope } from "@pressmake/protocol";
+import { KITBASH_RECIPES } from "@pressmake/core";
+import {
+  ACTOR_BUDGET_TIERS,
+  GLB_RUNTIME_PROFILES,
+  MAX_PIXEL_ART_TARGET_DIMENSION,
+  MediaOperationKindSchema,
+  PROP_3D_PRESETS,
+  SimulationStrategySchema,
+  type EditImpactScope,
+} from "@pressmake/protocol";
+import { AUDIO_PRESETS } from "./media-tools.js";
 import type {
   CodexDynamicToolSpec,
   UnifiedHostToolCallbacks,
@@ -10,15 +20,17 @@ import {
   assertNoNewLegacyDualWrite,
   getQuarantinedAliasForOperation,
   isQuarantinedLegacyToolName,
+  resolveToolSurface,
   type HostToolSurface,
   type QuarantinedUnifiedToolTarget,
 } from "./legacy-compat-quarantine.js";
 
 // ============================================================================
 // Canonical OperationRegistry (ADR-006)
-// Single authoritative source of truth for schema metadata, permission
-// boundaries, impactScope, idempotency, execution routing, and transport
-// projections across Unified Tools, MCP, Pi/BYOK, Codex, and ACP.
+// Single authoritative source of truth for input/result JSON schemas,
+// permission boundaries, impactScope, idempotency, cancellation/error
+// normalization, execution routing, and transport projections across
+// Unified Tools, MCP, Pi/BYOK, Codex, ACP, and Quarantined Legacy Surface.
 // ============================================================================
 
 export type OperationPermissionBoundary =
@@ -57,13 +69,20 @@ export type OperationAvailabilityContext = {
     | undefined;
 };
 
+export type OperationJsonSchema = Readonly<{
+  type: "object";
+  properties: Readonly<Record<string, Record<string, unknown>>>;
+  required?: readonly string[];
+  additionalProperties?: boolean;
+}>;
+
 export type OperationExecutor = (
   ctx: UnifiedHostToolContext,
   args: Record<string, unknown>,
   invocation: ResolvedOperationInvocation,
 ) => Promise<UnifiedHostToolResult>;
 
-export interface CanonicalOperationSpec {
+export interface CanonicalOperationSpecInput {
   readonly operationId: string;
   readonly unifiedTool: QuarantinedUnifiedToolTarget;
   readonly action?: string;
@@ -77,8 +96,18 @@ export interface CanonicalOperationSpec {
   readonly longRunning: boolean;
   readonly requiredCallback?: OperationCallbackRequirement;
   readonly description: string;
+  readonly unifiedActionDoc?: string;
+  readonly legacyDescription?: string;
   readonly requiredArgs?: readonly string[];
+  readonly inputSchema?: OperationJsonSchema;
+  readonly legacyInputSchema?: OperationJsonSchema;
+  readonly resultSchema?: OperationJsonSchema;
   readonly executor?: OperationExecutor;
+}
+
+export interface CanonicalOperationSpec extends CanonicalOperationSpecInput {
+  readonly inputSchema: OperationJsonSchema;
+  readonly resultSchema: OperationJsonSchema;
 }
 
 export interface ResolvedOperationInvocation {
@@ -107,12 +136,25 @@ export type OperationPermissionCheckResult =
       readonly reason: string;
     };
 
+export type OperationErrorCode =
+  | "ABORTED"
+  | "TEXT_MODE_DISABLED"
+  | "PLAN_MODE_READ_ONLY"
+  | "PLAN_MODE_REQUIRED"
+  | "ENGINE_MISMATCH"
+  | "CALLBACK_UNAVAILABLE"
+  | "UNSUPPORTED_TOOL"
+  | "INVALID_ARGUMENTS"
+  | "EXECUTION_ERROR";
+
 export interface OperationExecutionResult extends UnifiedHostToolResult {
   readonly operationId: string | null;
   readonly impactScope: OperationImpactScope | "unknown";
   readonly permission: OperationPermissionBoundary | "denied";
   readonly idempotent: boolean;
   readonly viaQuarantinedLegacySurface: boolean;
+  readonly cancelled?: boolean;
+  readonly errorCode?: OperationErrorCode;
 }
 
 export interface TransportProjectedToolDescriptor {
@@ -127,6 +169,73 @@ export interface TransportProjectedToolDescriptor {
 
 const UNIFIED_TOOL_SET: ReadonlySet<string> = new Set<string>(QUARANTINED_UNIFIED_TOOL_NAMES);
 
+const DEFAULT_EMPTY_INPUT_SCHEMA: OperationJsonSchema = Object.freeze({
+  type: "object" as const,
+  properties: Object.freeze({}),
+});
+
+const DEFAULT_RESULT_SCHEMA: OperationJsonSchema = Object.freeze({
+  type: "object" as const,
+  properties: Object.freeze({
+    ok: { type: "boolean", description: "Whether the canonical operation succeeded." },
+    text: { type: "string", description: "Structured JSON or concise human-readable operation output." },
+    images: {
+      type: "array",
+      items: {
+        type: "object",
+        properties: {
+          dataUrl: { type: "string" },
+          mimeType: { type: "string" },
+        },
+        required: ["dataUrl", "mimeType"],
+      },
+    },
+    details: { type: "object", additionalProperties: true },
+    notices: { type: "array", items: { type: "string" } },
+  }),
+  required: Object.freeze(["ok", "text"]),
+});
+
+function makeResultSchema(
+  summary: string,
+  detailProperties?: Record<string, Record<string, unknown>>,
+): OperationJsonSchema {
+  return deepFreeze({
+    type: "object" as const,
+    properties: {
+      ok: { type: "boolean", description: "Whether the operation succeeded." },
+      text: { type: "string", description: summary },
+      ...(detailProperties
+        ? {
+            details: {
+              type: "object",
+              properties: detailProperties,
+              additionalProperties: true,
+            },
+          }
+        : { details: { type: "object", additionalProperties: true } }),
+      images: {
+        type: "array",
+        items: {
+          type: "object",
+          properties: { dataUrl: { type: "string" }, mimeType: { type: "string" } },
+          required: ["dataUrl", "mimeType"],
+        },
+      },
+      notices: { type: "array", items: { type: "string" } },
+    },
+    required: ["ok", "text"],
+  });
+}
+
+function deepFreeze<T>(value: T): T {
+  if (!value || typeof value !== "object") return value;
+  for (const child of Object.values(value as Record<string, unknown>)) {
+    deepFreeze(child);
+  }
+  return Object.freeze(value);
+}
+
 function readActionString(rawArgs: Record<string, unknown>): string {
   return typeof rawArgs.action === "string" ? rawArgs.action.trim() : "";
 }
@@ -135,6 +244,18 @@ function asRecord(value: unknown): Record<string, unknown> | null {
   return value && typeof value === "object" && !Array.isArray(value)
     ? (value as Record<string, unknown>)
     : null;
+}
+
+function isAbortLikeError(err: unknown, signal?: AbortSignal): boolean {
+  if (signal?.aborted) return true;
+  if (err && typeof err === "object") {
+    const name = (err as { name?: unknown }).name;
+    if (name === "AbortError") return true;
+    const code = (err as { code?: unknown }).code;
+    if (code === "ABORT_ERR") return true;
+  }
+  const msg = err instanceof Error ? err.message : String(err ?? "");
+  return /\b(?:aborted|cancelled|canceled)\b/i.test(msg);
 }
 
 function hasRequiredCallback(
@@ -159,11 +280,90 @@ function isEngineAllowed(
   return Boolean(ctx.callbacks?.godot);
 }
 
+// ============================================================================
+// Shared Authoritative JSON Schema Building Blocks (Single Source of Truth)
+// ============================================================================
+
+const mediaOperationProperty: Record<string, unknown> = {
+  type: "string",
+  description: "Stable operation ID from a previous response. Reuse it for the same request after a verified rejection.",
+};
+
+const mediaWaitSecondsProperty: Record<string, unknown> = {
+  type: "number",
+  minimum: 0,
+  maximum: 90,
+  description: "Optional wait window in seconds (0..90). 0 queues/peeks without blocking.",
+};
+
+const assetProfileProperty: Record<string, unknown> = {
+  type: "string",
+  enum: [...GLB_RUNTIME_PROFILES],
+  description: "Intended runtime capability: static visual, skinned humanoid, or vehicle with four independent wheels.",
+};
+
+const playSessionActionItemsSchema: Record<string, unknown> = {
+  type: "object",
+  properties: {
+    type: { type: "string", enum: ["click", "key", "drag", "wait", "viewport", "debug"] },
+    selector: { type: "string" },
+    label: { type: "string" },
+    x: { type: "number", minimum: 0, maximum: 1 },
+    y: { type: "number", minimum: 0, maximum: 1 },
+    button: { type: "string", enum: ["left", "right", "middle"] },
+    doubleClick: { type: "boolean" },
+    code: { type: "string", description: "KeyboardEvent.code e.g. ArrowRight, Space, KeyW" },
+    holdMs: { type: "number", minimum: 0, maximum: 4000 },
+    fromX: { type: "number", minimum: 0, maximum: 1 },
+    fromY: { type: "number", minimum: 0, maximum: 1 },
+    toX: { type: "number", minimum: 0, maximum: 1 },
+    toY: { type: "number", minimum: 0, maximum: 1 },
+    steps: { type: "integer", minimum: 1, maximum: 60 },
+    ms: { type: "number", minimum: 0, maximum: 5000 },
+    viewport: { type: "string", enum: ["desktop", "mobile"] },
+    command: { type: "string", enum: ["reset", "setSeed", "step", "warp"] },
+    seed: { type: "number" },
+    ticks: { type: "integer", minimum: 1, maximum: 1000 },
+    input: { type: "object", additionalProperties: true },
+    target: { type: "string", description: "Optional target ID or scene for debug.warp" },
+    level: { type: "string", description: "Optional level identifier for debug.warp" },
+    phase: { type: "string", description: "Optional target phase for debug.warp" },
+  },
+  required: ["type"],
+};
+
+const playSessionSharedProps: Record<string, Record<string, unknown>> = {
+  sessionId: { type: "string", description: "play_session: session ID returned by open." },
+  viewport: { type: "string", enum: ["desktop", "mobile"], description: "play_session (open): viewport preset." },
+  seed: { type: "number", description: "Optional deterministic seed for open." },
+  sceneId: { type: "string", description: "Optional scene ID for open." },
+  actions: {
+    type: "array",
+    minItems: 1,
+    maxItems: 25,
+    description: "play_session (act): sequential input steps.",
+    items: playSessionActionItemsSchema,
+  },
+  burstCount: { type: "integer", minimum: 1, maximum: 4 },
+  intervalMs: { type: "integer", minimum: 100, maximum: 1500 },
+};
+
+const UNIFIED_TOOL_ORDER: readonly QuarantinedUnifiedToolTarget[] = [
+  "pressmake_context",
+  "pressmake_asset",
+  "pressmake_audio",
+  "pressmake_tuning",
+  "pressmake_verify",
+  "pressmake_plan",
+  "pressmake_godot",
+];
+
 /**
  * Authoritative canonical operation registry (ADR-006).
- * Every host capability is registered ONCE with its permission boundary, impactScope,
- * idempotency, long-running classification, and optional executor; all transports
- * (Unified Tools, MCP, Pi/BYOK, Codex, ACP) project from this single registry.
+ * Every host capability is registered ONCE with its inputSchema, resultSchema, permission
+ * boundary, impactScope, idempotency, long-running classification, and optional executor;
+ * all transports (Unified Tools, MCP, Pi/BYOK, Codex, ACP, and Quarantined Legacy Surface)
+ * project directly from this single registry.
  */
 export class OperationRegistry {
   private readonly byId = new Map<string, CanonicalOperationSpec>();
@@ -181,7 +381,7 @@ export class OperationRegistry {
     return `${tool}::${action ?? ""}`;
   }
 
-  register(rawSpec: CanonicalOperationSpec): void {
+  register(rawSpec: CanonicalOperationSpecInput): void {
     if (this.sealed) throw new Error("The host OperationRegistry is sealed");
     const operationId = rawSpec.operationId.trim();
     if (!operationId) {
@@ -200,12 +400,21 @@ export class OperationRegistry {
       );
     }
 
+    const inputSchema = deepFreeze(structuredClone(rawSpec.inputSchema ?? DEFAULT_EMPTY_INPUT_SCHEMA));
+    const resultSchema = deepFreeze(structuredClone(rawSpec.resultSchema ?? DEFAULT_RESULT_SCHEMA));
+    const legacyInputSchema = rawSpec.legacyInputSchema
+      ? deepFreeze(structuredClone(rawSpec.legacyInputSchema))
+      : undefined;
+
     const frozen: CanonicalOperationSpec = Object.freeze({
       ...rawSpec,
       operationId,
       ...(legacyAlias ? { legacyAlias } : {}),
       allowedInModes: Object.freeze([...rawSpec.allowedInModes]),
       ...(rawSpec.requiredArgs ? { requiredArgs: Object.freeze([...rawSpec.requiredArgs]) } : {}),
+      inputSchema,
+      ...(legacyInputSchema ? { legacyInputSchema } : {}),
+      resultSchema,
     });
 
     this.byId.set(operationId, frozen);
@@ -240,6 +449,147 @@ export class OperationRegistry {
     );
   }
 
+  /**
+   * Projects unified tool specs (`pressmake_context`, `pressmake_asset`, `pressmake_audio`,
+   * `pressmake_tuning`, `pressmake_verify`, `pressmake_plan`, `pressmake_godot`) directly
+   * from registered canonical operation `inputSchema`s — zero duplicated transport catalogs!
+   */
+  buildUnifiedToolSpecs(ctx: OperationAvailabilityContext): CodexDynamicToolSpec[] {
+    if (ctx.mode === "text") return [];
+    const available = this.listAvailable(ctx);
+    const byTool = new Map<QuarantinedUnifiedToolTarget, CanonicalOperationSpec[]>();
+    for (const op of available) {
+      const list = byTool.get(op.unifiedTool) ?? [];
+      list.push(op);
+      byTool.set(op.unifiedTool, list);
+    }
+
+    const specs: CodexDynamicToolSpec[] = [];
+    for (const toolName of UNIFIED_TOOL_ORDER) {
+      const ops = byTool.get(toolName);
+      if (!ops || ops.length === 0) continue;
+
+      if (toolName === "pressmake_tuning") {
+        const op = ops[0]!;
+        specs.push({
+          type: "function",
+          name: toolName,
+          description: op.description,
+          inputSchema: structuredClone(op.inputSchema) as Record<string, unknown>,
+        });
+        continue;
+      }
+
+      const actions = ops.map((op) => op.action).filter((a): a is string => Boolean(a));
+      const actionDocs = ops.map((op) => op.unifiedActionDoc ?? `\`${op.action ?? op.operationId}\` (${op.description})`);
+      const mergedProps: Record<string, Record<string, unknown>> = {
+        action: {
+          type: "string",
+          enum: actions,
+          description:
+            toolName === "pressmake_context"
+              ? "Inspection action to run (default: stage_context)."
+              : toolName === "pressmake_asset"
+                ? "Asset pipeline action to execute."
+                : toolName === "pressmake_audio"
+                  ? "Audio generation mode to execute."
+                  : toolName === "pressmake_verify"
+                    ? "Verification workflow to execute."
+                    : toolName === "pressmake_plan"
+                      ? "Planning workflow action to execute."
+                      : "Godot 4 plugin action to execute.",
+        },
+      };
+
+      for (const op of ops) {
+        for (const [propKey, propSchema] of Object.entries(op.inputSchema.properties)) {
+          if (propKey === "action") continue;
+          const existing = mergedProps[propKey];
+          if (!existing) {
+            mergedProps[propKey] = structuredClone(propSchema);
+          } else if (Array.isArray(existing.enum) && Array.isArray(propSchema.enum)) {
+            mergedProps[propKey] = {
+              ...existing,
+              enum: Array.from(new Set([...(existing.enum as unknown[]), ...(propSchema.enum as unknown[])])),
+            };
+          }
+        }
+      }
+
+      const required: string[] = [];
+      if (toolName === "pressmake_audio") {
+        required.push("action", "outputPath");
+      } else if (toolName !== "pressmake_context") {
+        required.push("action");
+      }
+
+      const description =
+        toolName === "pressmake_context"
+          ? `Inspect project state and local offline creative tooling. Actions: ${actionDocs.join(", ")}.`
+          : toolName === "pressmake_asset"
+            ? `${ctx.mode === "plan" ? "Read-only 2D/3D asset & library inspection." : "Unified 2D/3D/library asset pipeline."} Enabled actions: ${actionDocs.join("; ")}.`
+            : toolName === "pressmake_audio"
+              ? `Unified game audio synthesis tool. Enabled actions: ${actionDocs.join("; ")}.`
+              : toolName === "pressmake_verify"
+                ? `Unified candidate verification and playtest tool. Enabled actions: ${actionDocs.join("; ")}.`
+                : toolName === "pressmake_plan"
+                  ? `Planning-mode workflow tool (read-only). Actions: ${actionDocs.join(" and ")}.`
+                  : `Optional Godot 4 engine plugin tool. Enabled actions: ${actionDocs.join("; ")}.`;
+
+      specs.push({
+        type: "function",
+        name: toolName,
+        description,
+        inputSchema: {
+          type: "object",
+          properties: mergedProps,
+          ...(required.length > 0 ? { required } : {}),
+        },
+      });
+    }
+    return specs;
+  }
+
+  /**
+   * Projects quarantined legacy tool specs directly from registered canonical operations
+   * (eliminating hand-written duplicate schemas in `host-tools.ts`).
+   */
+  buildLegacyToolSpecs(ctx: OperationAvailabilityContext): CodexDynamicToolSpec[] {
+    if (ctx.mode === "text") return [];
+    const available = this.listAvailable(ctx);
+    const specs: CodexDynamicToolSpec[] = [];
+    for (const op of available) {
+      if (!op.legacyAlias) continue;
+      const schema = op.legacyInputSchema ?? op.inputSchema;
+      specs.push({
+        type: "function",
+        name: op.legacyAlias,
+        description: op.legacyDescription ?? op.description,
+        inputSchema: structuredClone(schema) as Record<string, unknown>,
+      });
+    }
+    return specs;
+  }
+
+  /**
+   * Authoritative single entry point for projecting tool specs for the resolved surface
+   * (`"unified"` vs quarantined `"legacy"`).
+   */
+  buildToolSpecsForSurface(
+    ctx: OperationAvailabilityContext,
+    options?: { readonly defaultSurface?: HostToolSurface },
+  ): CodexDynamicToolSpec[] {
+    if (ctx.mode === "text") return [];
+    const requestedSurface = ctx.toolSurface ?? ctx.callbacks?.toolSurface;
+    const surface = resolveToolSurface(
+      requestedSurface,
+      options?.defaultSurface ? { defaultSurface: options.defaultSurface } : undefined,
+    );
+    return surface === "unified"
+      ? this.buildUnifiedToolSpecs(ctx)
+      : this.buildLegacyToolSpecs(ctx);
+  }
+
   projectUnifiedSpecs(specs: readonly CodexDynamicToolSpec[], ctx: OperationAvailabilityContext): CodexDynamicToolSpec[] {
     const available = this.listAvailable(ctx);
     return specs.flatMap((spec) => {
@@ -261,6 +611,44 @@ export class OperationRegistry {
     }
     const legacyOp = this.byLegacyAlias.get(toolName);
     return Boolean(legacyOp?.longRunning);
+  }
+
+  /**
+   * Validates an execution result object against the canonical operation's registered `resultSchema`.
+   */
+  validateOperationResult(
+    operationId: string,
+    result: unknown,
+  ): { readonly valid: boolean; readonly reason?: string } {
+    const op = this.byId.get(operationId);
+    if (!op) {
+      return { valid: false, reason: `Unknown canonical operationId "${operationId}"` };
+    }
+    const rec = asRecord(result);
+    if (!rec) {
+      return { valid: false, reason: `Operation "${operationId}" result must be an object` };
+    }
+    for (const reqKey of op.resultSchema.required ?? []) {
+      if (rec[reqKey] === undefined || rec[reqKey] === null) {
+        return { valid: false, reason: `Operation "${operationId}" result missing required field "${reqKey}"` };
+      }
+    }
+    if (typeof rec.ok !== "boolean") {
+      return { valid: false, reason: `Operation "${operationId}" result.ok must be a boolean` };
+    }
+    if (typeof rec.text !== "string") {
+      return { valid: false, reason: `Operation "${operationId}" result.text must be a string` };
+    }
+    if (rec.details !== undefined && !asRecord(rec.details)) {
+      return { valid: false, reason: `Operation "${operationId}" result.details must be an object when present` };
+    }
+    if (rec.images !== undefined && !Array.isArray(rec.images)) {
+      return { valid: false, reason: `Operation "${operationId}" result.images must be an array when present` };
+    }
+    if (rec.notices !== undefined && (!Array.isArray(rec.notices) || rec.notices.some((n) => typeof n !== "string"))) {
+      return { valid: false, reason: `Operation "${operationId}" result.notices must be a string array when present` };
+    }
+    return { valid: true };
   }
 
   /**
@@ -496,8 +884,8 @@ export class OperationRegistry {
   }
 
   /**
-   * Executes a canonical (or quarantined legacy) invocation through unified permission checks
-   * and returns structured metadata (`operationId`, `impactScope`, `permission`, `idempotent`).
+   * Executes a canonical (or quarantined legacy) invocation through unified permission checks,
+   * AbortSignal cancellation guards, and normalized error handling.
    */
   async executeOperation(
     ctx: UnifiedHostToolContext,
@@ -513,6 +901,7 @@ export class OperationRegistry {
         permission: "denied",
         idempotent: false,
         viaQuarantinedLegacySurface: isQuarantinedLegacyToolName(toolName),
+        errorCode: "TEXT_MODE_DISABLED",
         text: `Error: Tool "${toolName}" is disabled in pure-text mode.`,
       };
     }
@@ -528,6 +917,7 @@ export class OperationRegistry {
         permission: "denied",
         idempotent: false,
         viaQuarantinedLegacySurface: false,
+        errorCode: "INVALID_ARGUMENTS",
         text: `Error: ${err instanceof Error ? err.message : String(err)}`,
       };
     }
@@ -540,6 +930,7 @@ export class OperationRegistry {
         permission: "denied",
         idempotent: false,
         viaQuarantinedLegacySurface: false,
+        errorCode: ctx.mode === "plan" ? "PLAN_MODE_READ_ONLY" : "UNSUPPORTED_TOOL",
         text: ctx.mode === "plan" ? `Error: Tool "${toolName}" is blocked in Plan Mode (read-only).` : `Error: Unsupported dynamic tool: ${toolName}`,
       };
     }
@@ -553,25 +944,63 @@ export class OperationRegistry {
         permission: "denied",
         idempotent: invocation.operation.idempotent,
         viaQuarantinedLegacySurface: invocation.viaQuarantinedLegacySurface,
+        errorCode: perm.code,
         text: `Error: ${perm.reason}`,
       };
     }
 
+    if (ctx.signal?.aborted) {
+      const reason = ctx.signal.reason instanceof Error ? ctx.signal.reason.message : "Operation aborted";
+      return {
+        ok: false,
+        operationId: invocation.operationId,
+        impactScope: invocation.impactScope,
+        permission: invocation.permission,
+        idempotent: invocation.operation.idempotent,
+        viaQuarantinedLegacySurface: invocation.viaQuarantinedLegacySurface,
+        cancelled: true,
+        errorCode: "ABORTED",
+        text: `Error: ${reason}`,
+      };
+    }
+
     const executor = invocation.operation.executor ?? defaultExecutor;
-    const rawResult = await executor(ctx, invocation.normalizedArgs, invocation);
-    return {
-      ...rawResult,
-      operationId: invocation.operationId,
-      impactScope: invocation.impactScope,
-      permission: invocation.permission,
-      idempotent: invocation.operation.idempotent,
-      viaQuarantinedLegacySurface: invocation.viaQuarantinedLegacySurface,
-    };
+    try {
+      const rawResult = await executor(ctx, invocation.normalizedArgs, invocation);
+      const cancelled = !rawResult.ok && Boolean(ctx.signal?.aborted);
+      return {
+        ...rawResult,
+        operationId: invocation.operationId,
+        impactScope: invocation.impactScope,
+        permission: invocation.permission,
+        idempotent: invocation.operation.idempotent,
+        viaQuarantinedLegacySurface: invocation.viaQuarantinedLegacySurface,
+        ...(cancelled ? { cancelled: true, errorCode: "ABORTED" as const } : {}),
+        ...(!rawResult.ok && !cancelled ? { errorCode: "EXECUTION_ERROR" as const } : {}),
+      };
+    } catch (err) {
+      const aborted = isAbortLikeError(err, ctx.signal);
+      const message = err instanceof Error ? err.message : String(err);
+      return {
+        ok: false,
+        operationId: invocation.operationId,
+        impactScope: invocation.impactScope,
+        permission: invocation.permission,
+        idempotent: invocation.operation.idempotent,
+        viaQuarantinedLegacySurface: invocation.viaQuarantinedLegacySurface,
+        ...(aborted ? { cancelled: true, errorCode: "ABORTED" as const } : { errorCode: "EXECUTION_ERROR" as const }),
+        text: `Error: ${message}`,
+      };
+    }
   }
 }
 
-const CANONICAL_CORE_OPERATIONS: readonly CanonicalOperationSpec[] = [
-  // --- pressmake_context (read-only) ---
+// ============================================================================
+// All 30 Canonical Core Operations (Authoritative Input & Result Schemas)
+// ============================================================================
+
+const CANONICAL_CORE_OPERATIONS: readonly CanonicalOperationSpecInput[] = [
+  // --- pressmake_context (3 read-only operations) ---
   {
     operationId: "context.stage_context",
     unifiedTool: "pressmake_context",
@@ -584,6 +1013,10 @@ const CANONICAL_CORE_OPERATIONS: readonly CanonicalOperationSpec[] = [
     idempotent: true,
     longRunning: false,
     description: "Read src/config.json, src/assets.manifest.json, and design-constraints.json.",
+    unifiedActionDoc: "`stage_context` (default — reads src/config.json, src/assets.manifest.json, design-constraints.json)",
+    legacyDescription: "Read src/config.json, src/assets.manifest.json, and design-constraints.json from the Press Make project.",
+    inputSchema: { type: "object", properties: {} },
+    resultSchema: makeResultSchema("JSON payload containing config, assets, constraints, mode, and engineId."),
   },
   {
     operationId: "context.blender_status",
@@ -597,6 +1030,10 @@ const CANONICAL_CORE_OPERATIONS: readonly CanonicalOperationSpec[] = [
     idempotent: true,
     longRunning: false,
     description: "Check local Blender 4.0+ CLI availability.",
+    unifiedActionDoc: "`blender_status` (check local Blender 4.0+ CLI)",
+    legacyDescription: "Check if local Blender 4.0+ CLI is installed and available for headless .blend -> .glb conversion.",
+    inputSchema: { type: "object", properties: {} },
+    resultSchema: makeResultSchema("JSON payload reporting Blender availability, binary path, and version."),
   },
   {
     operationId: "context.art_kit_list",
@@ -610,9 +1047,14 @@ const CANONICAL_CORE_OPERATIONS: readonly CanonicalOperationSpec[] = [
     idempotent: true,
     longRunning: false,
     description: "List bundled offline HDRIs, PBR textures, and fallback GLBs.",
+    unifiedActionDoc: "`art_kit_list` (list bundled offline HDRIs, PBR textures, and fallback GLBs)",
+    legacyDescription:
+      "List Press Make's bundled offline Art Kit (512x256 RGBE HDRIs, CC0 PBR textures, and sculpted fallback starter GLBs) with IDs, sizes, and material metadata. Zero network required.",
+    inputSchema: { type: "object", properties: {} },
+    resultSchema: makeResultSchema("JSON catalog of offline Art Kit asset IDs, sizes, and material metadata."),
   },
 
-  // --- pressmake_asset (read-only + workspace/external writes) ---
+  // --- pressmake_asset (14 operations: 3 read-only + 11 writes/media) ---
   {
     operationId: "asset.library_search",
     unifiedTool: "pressmake_asset",
@@ -625,6 +1067,21 @@ const CANONICAL_CORE_OPERATIONS: readonly CanonicalOperationSpec[] = [
     idempotent: true,
     longRunning: false,
     description: "Search workspace and local asset libraries by query and kind.",
+    unifiedActionDoc: "`library_search` (search workspace & local libraries by query/kind)",
+    legacyDescription:
+      "Search existing images, sprites, audio files, and 3D models in the workspace and local asset libraries.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        query: { type: "string", description: "library_search: optional substring filter." },
+        kind: {
+          type: "string",
+          enum: ["all", "image", "audio", "model3d"],
+          description: "library_search: asset kind filter (all|image|audio|model3d).",
+        },
+      },
+    },
+    resultSchema: makeResultSchema("JSON list of matching verified workspace and local library asset entries."),
   },
   {
     operationId: "asset.check_pixel_art",
@@ -638,6 +1095,23 @@ const CANONICAL_CORE_OPERATIONS: readonly CanonicalOperationSpec[] = [
     idempotent: true,
     longRunning: false,
     description: "Inspect PNG pixel-art grid, palette, alpha, and outline.",
+    unifiedActionDoc: "`check_pixel_art` (inspect PNG pixel-art grid/palette/alpha/outline)",
+    legacyDescription:
+      "Read-only quality inspection on a workspace PNG pixel-art sprite: detects logical grid resolution, integer upscale factor, semi-transparent fringe pixels, palette count, isolated noise pixels, outline coverage, and feet baseline row.",
+    requiredArgs: ["path"],
+    inputSchema: {
+      type: "object",
+      properties: {
+        path: { type: "string", description: "check_pixel_art / inspect_glb: workspace-relative file path." },
+        expectedWidth: { type: "number", description: "check_pixel_art: expected logical width." },
+        expectedHeight: { type: "number", description: "check_pixel_art: expected logical height." },
+        maxColors: { type: "number", description: "check_pixel_art: max allowed color count." },
+        outlineHex: { type: "string", description: "check_pixel_art: expected 6-digit hex outline color." },
+        baselineRow: { type: "number", description: "check_pixel_art: expected feet baseline row." },
+      },
+      required: ["path"],
+    },
+    resultSchema: makeResultSchema("JSON pixel-art inspection report (grid size, palette count, alpha/outline checks)."),
   },
   {
     operationId: "asset.inspect_glb",
@@ -651,6 +1125,25 @@ const CANONICAL_CORE_OPERATIONS: readonly CanonicalOperationSpec[] = [
     idempotent: true,
     longRunning: false,
     description: "Inspect .glb meshes, triangles, bounds, and runtime readiness.",
+    unifiedActionDoc: "`inspect_glb` (inspect .glb meshes/triangles/bounds/runtime readiness)",
+    legacyDescription:
+      "Inspect a glTF 2.0 binary (.glb) 3D model inside the workspace: reports mesh/material/animation/triangle counts, bounding box size, and self-contained offline compliance.",
+    requiredArgs: ["path"],
+    inputSchema: {
+      type: "object",
+      properties: {
+        path: { type: "string", description: "check_pixel_art / inspect_glb: workspace-relative file path." },
+        assetProfile: assetProfileProperty,
+        maxGameTriangles: {
+          type: "integer",
+          minimum: 100,
+          maximum: 300000,
+          description: "Maximum realtime triangle budget.",
+        },
+      },
+      required: ["path"],
+    },
+    resultSchema: makeResultSchema("JSON GLB structural inspection report (triangles, bounds, animations, offline compliance)."),
   },
   {
     operationId: "asset.library_use",
@@ -664,6 +1157,20 @@ const CANONICAL_CORE_OPERATIONS: readonly CanonicalOperationSpec[] = [
     idempotent: true,
     longRunning: false,
     description: "Copy verified library asset into workspace and record attribution.",
+    unifiedActionDoc: "`library_use` (copy verified library asset into workspace & CREDITS.md)",
+    legacyDescription:
+      "Copy an existing verified asset found via pressmake_library_search into a candidate workspace path (and update CREDITS.md when attribution metadata is present).",
+    requiredArgs: ["assetId", "targetPath"],
+    inputSchema: {
+      type: "object",
+      properties: {
+        assetId: { type: "string", description: "library_use / library_import: verified asset ID from library_search." },
+        targetPath: { type: "string", description: "library_use / library_import: destination workspace path." },
+        writeCredits: { type: "boolean", description: "library_use / library_import: record attribution in CREDITS.md." },
+      },
+      required: ["assetId", "targetPath"],
+    },
+    resultSchema: makeResultSchema("JSON receipt of copied asset targetPath, sha256, bytes, and CREDITS update."),
   },
   {
     operationId: "asset.library_import",
@@ -677,6 +1184,240 @@ const CANONICAL_CORE_OPERATIONS: readonly CanonicalOperationSpec[] = [
     idempotent: true,
     longRunning: false,
     description: "Import verified library asset into workspace and record attribution.",
+    unifiedActionDoc: "`library_import` (import verified library asset into workspace & CREDITS.md)",
+    legacyDescription:
+      "Import a verified cross-project library asset (found via pressmake_library_search) into isolated candidate staging and record license/attribution in CREDITS.md.",
+    requiredArgs: ["assetId", "targetPath"],
+    inputSchema: {
+      type: "object",
+      properties: {
+        assetId: { type: "string", description: "library_use / library_import: verified asset ID from library_search." },
+        targetPath: { type: "string", description: "library_use / library_import: destination workspace path." },
+        writeCredits: { type: "boolean", description: "library_use / library_import: record attribution in CREDITS.md." },
+      },
+      required: ["assetId", "targetPath"],
+    },
+    resultSchema: makeResultSchema("JSON receipt of imported cross-project asset path, hash, and attribution."),
+  },
+  {
+    operationId: "asset.process_image",
+    unifiedTool: "pressmake_asset",
+    action: "process_image",
+    permission: "workspace_write",
+    readOnly: false,
+    allowedInModes: ["execute"],
+    engineConstraint: "all",
+    impactScope: "asset_slot",
+    idempotent: true,
+    longRunning: false,
+    description: "Process workspace image (bg_remove, trim, crop, resize, grid_split, PBR derivation).",
+    unifiedActionDoc:
+      "`process_image` (bg_remove, trim, crop, resize, grid_split, fix_pixel_art, normalize_frames, make_tileable, derive_pbr)",
+    legacyDescription:
+      "Process candidate PNG sprites/textures: bg_remove, trim, crop, resize, grid_split, fix_pixel_art, normalize_frames, make_tileable, or derive_pbr.",
+    requiredArgs: ["op", "inputPath"],
+    inputSchema: {
+      type: "object",
+      properties: {
+        op: {
+          type: "string",
+          enum: [
+            "bg_remove", "trim", "crop", "resize", "grid_split", "fix_pixel_art",
+            "normalize_frames", "make_tileable", "derive_pbr",
+          ],
+          description: "process_image: image processing operation.",
+        },
+        inputPath: { type: "string", description: "process_image / blend_to_glb / process_3d_actor: workspace-relative input path." },
+        outputPath: { type: "string", description: "Workspace-relative output path (.png/.jpg/.webp/.glb or recovered media path)." },
+        outputDir: { type: "string", description: "process_image (grid_split): output directory." },
+        prefix: { type: "string", description: "process_image (grid_split): frame filename prefix." },
+        tolerance: { type: "number" },
+        keyColorHex: { type: "string" },
+        feather: { type: "number" },
+        padding: { type: "number" },
+        x: { type: "number" },
+        y: { type: "number" },
+        width: { type: "number" },
+        height: { type: "number" },
+        interpolation: { type: "string", enum: ["nearest", "bilinear"] },
+        cols: { type: "number" },
+        rows: { type: "number" },
+        skipEmpty: { type: "boolean" },
+        emitAtlasJson: { type: "boolean" },
+        atlasPath: { type: "string" },
+        targetWidth: { type: "integer", minimum: 1, maximum: MAX_PIXEL_ART_TARGET_DIMENSION },
+        targetHeight: { type: "integer", minimum: 1, maximum: MAX_PIXEL_ART_TARGET_DIMENSION },
+        mergeDistance: { type: "number" },
+        preserveScale: { type: "boolean" },
+        despill: { type: "boolean" },
+        removeInteriorHoles: { type: "boolean" },
+        anchor: { type: "string", enum: ["bottom-center", "center"] },
+        alphaThreshold: { type: "number", minimum: 0, maximum: 254 },
+        blendFraction: { type: "number", minimum: 0.02, maximum: 0.5 },
+        normalOutputPath: { type: "string" },
+        roughnessOutputPath: { type: "string" },
+        normalStrength: { type: "number", minimum: 0, maximum: 32 },
+        normalConvention: { type: "string", enum: ["opengl", "directx"] },
+      },
+      required: ["op", "inputPath"],
+    },
+    resultSchema: makeResultSchema("JSON receipt of processed image output path(s), dimensions, and metrics."),
+  },
+  {
+    operationId: "asset.generate_3d_prop",
+    unifiedTool: "pressmake_asset",
+    action: "generate_3d_prop",
+    permission: "workspace_write",
+    readOnly: false,
+    allowedInModes: ["execute"],
+    engineConstraint: "all",
+    impactScope: "asset_slot",
+    idempotent: true,
+    longRunning: false,
+    description: "Generate zero-cost procedural low-poly .glb prop.",
+    unifiedActionDoc: "`generate_3d_prop` (zero-cost procedural low-poly .glb prop)",
+    legacyDescription:
+      "Generate a zero-cost, self-contained procedural low-poly glTF 2.0 binary (.glb) 3D prop (crate, crystal, tree, spaceship, tower, coin) directly into the candidate workspace.",
+    requiredArgs: ["preset", "outputPath"],
+    inputSchema: {
+      type: "object",
+      properties: {
+        preset: { type: "string", enum: [...PROP_3D_PRESETS], description: "generate_3d_prop: procedural prop preset." },
+        outputPath: { type: "string", description: "Workspace-relative tracked .glb output path." },
+        primaryHex: { type: "string" },
+        accentHex: { type: "string" },
+        scale: { type: "number", minimum: 0.2, maximum: 10 },
+        seed: { type: "integer", minimum: 0, maximum: 1_000_000 },
+      },
+      required: ["preset", "outputPath"],
+    },
+    resultSchema: makeResultSchema("JSON receipt of procedural GLB outputPath, sha256, triangles, and bounds."),
+  },
+  {
+    operationId: "asset.generate_kitbash",
+    unifiedTool: "pressmake_asset",
+    action: "generate_kitbash",
+    permission: "workspace_write",
+    readOnly: false,
+    allowedInModes: ["execute"],
+    engineConstraint: "all",
+    impactScope: "asset_slot",
+    idempotent: true,
+    longRunning: true,
+    description: "Generate parametric Blender 4.0+ multi-material kitbash .glb.",
+    unifiedActionDoc: "`generate_kitbash` (parametric Blender 4.0+ multi-material kitbash .glb)",
+    legacyDescription:
+      "Generate a custom-seeded multi-material Blender 4.0+ kitbash .glb (city-pack, coastal-pack, hero-coupe, landmark-arch) with baked _SMOOTH_NORMAL and grounded Y=0 / -Z forward pivot directly into the workspace.",
+    requiredArgs: ["recipe", "outputPath"],
+    inputSchema: {
+      type: "object",
+      properties: {
+        recipe: { type: "string", enum: [...KITBASH_RECIPES], description: "generate_kitbash: Blender kitbash recipe." },
+        outputPath: { type: "string", description: "Workspace-relative tracked .glb output path." },
+        seed: { type: "integer", minimum: 0, maximum: 1_000_000 },
+        palette: { type: "string", description: "generate_kitbash: optional palette preset." },
+        timeoutMs: { type: "number", description: "generate_kitbash / blend_to_glb: timeout in ms." },
+      },
+      required: ["recipe", "outputPath"],
+    },
+    resultSchema: makeResultSchema("JSON receipt of generated Blender kitbash GLB path and inspection summary."),
+  },
+  {
+    operationId: "asset.materialize_art_kit",
+    unifiedTool: "pressmake_asset",
+    action: "materialize_art_kit",
+    permission: "workspace_write",
+    readOnly: false,
+    allowedInModes: ["execute"],
+    engineConstraint: "all",
+    impactScope: "asset_slot",
+    idempotent: true,
+    longRunning: false,
+    description: "Copy requested offline Art Kit files into workspace.",
+    unifiedActionDoc: "`materialize_art_kit` (copy requested offline Art Kit IDs into workspace)",
+    legacyDescription:
+      "Copy ONLY requested asset IDs from Press Make's verified offline Art Kit into assets/art-kit/.",
+    requiredArgs: ["assetIds"],
+    inputSchema: {
+      type: "object",
+      properties: {
+        assetIds: {
+          type: "array",
+          minItems: 1,
+          maxItems: 24,
+          items: { type: "string" },
+          description: "materialize_art_kit: exact asset IDs from pressmake_context(action='art_kit_list').",
+        },
+        targetSubdir: { type: "string", description: "materialize_art_kit: target directory (default assets/art-kit)." },
+      },
+      required: ["assetIds"],
+    },
+    resultSchema: makeResultSchema("JSON list of materialized offline Art Kit workspace paths and hashes."),
+  },
+  {
+    operationId: "asset.process_3d_actor",
+    unifiedTool: "pressmake_asset",
+    action: "process_3d_actor",
+    permission: "workspace_write",
+    readOnly: false,
+    allowedInModes: ["execute"],
+    engineConstraint: "all",
+    impactScope: "asset_slot",
+    idempotent: true,
+    longRunning: true,
+    description: "Normalize/decimate/auto-rig/WebP-optimize .glb actor and emit .actor.json.",
+    unifiedActionDoc: "`process_3d_actor` (normalize/decimate/auto-rig/WebP-optimize .glb + emit .actor.json)",
+    legacyDescription:
+      "Normalize and optimize a workspace 3D .glb asset and emit a verified .actor.json contract sidecar.",
+    requiredArgs: ["inputPath"],
+    inputSchema: {
+      type: "object",
+      properties: {
+        inputPath: { type: "string", description: "Workspace-relative source .glb path." },
+        outputPath: { type: "string", description: "Workspace-relative runtime .glb output path." },
+        actorId: { type: "string", description: "process_3d_actor: semantic actor identifier." },
+        role: { type: "string", enum: ["humanoid_actor", "creature_actor", "vehicle_prop", "environment_prop"] },
+        budgetTier: { type: "string", enum: [...ACTOR_BUDGET_TIERS] },
+        stylePreset: { type: "string", enum: ["pbr", "cel-stylized"] },
+        styleMode: { type: "string", enum: ["stylized-cel", "unbound-neon", "pbr"] },
+        bakeSmoothNormals: { type: "boolean" },
+        targetHeightMeters: { type: "number" },
+        maxTriangles: { type: "integer", minimum: 100, maximum: 300000 },
+        maxTextureDimension: { type: "integer", minimum: 256, maximum: 4096 },
+        textureEncoding: { type: "string", enum: ["webp", "preserve"] },
+        preserveOriginalGeometry: { type: "boolean" },
+        autoRig: { type: "boolean" },
+      },
+      required: ["inputPath"],
+    },
+    resultSchema: makeResultSchema("JSON receipt with normalized runtime GLB path, actor contract sidecar, and triangle/texture budgets."),
+  },
+  {
+    operationId: "asset.blend_to_glb",
+    unifiedTool: "pressmake_asset",
+    action: "blend_to_glb",
+    permission: "workspace_write",
+    readOnly: false,
+    allowedInModes: ["execute"],
+    engineConstraint: "all",
+    impactScope: "asset_slot",
+    idempotent: true,
+    longRunning: true,
+    description: "Convert workspace .blend to .glb via Blender 4.0+.",
+    unifiedActionDoc: "`blend_to_glb` (convert workspace .blend to .glb via Blender 4.0+)",
+    legacyDescription:
+      "Safely convert a workspace .blend source file into a verified self-contained .glb via local Blender 4.0+ CLI.",
+    requiredArgs: ["inputPath", "outputPath"],
+    inputSchema: {
+      type: "object",
+      properties: {
+        inputPath: { type: "string", description: "Workspace-relative .blend path." },
+        outputPath: { type: "string", description: "Workspace-relative .glb output path." },
+        timeoutMs: { type: "number" },
+      },
+      required: ["inputPath", "outputPath"],
+    },
+    resultSchema: makeResultSchema("JSON receipt of converted GLB path, byte length, and inspection summary."),
   },
   {
     operationId: "asset.generate_image",
@@ -691,19 +1432,34 @@ const CANONICAL_CORE_OPERATIONS: readonly CanonicalOperationSpec[] = [
     longRunning: true,
     requiredCallback: "generateImage",
     description: "Generate 2D sprite/tile/background via configured image provider.",
-  },
-  {
-    operationId: "asset.process_image",
-    unifiedTool: "pressmake_asset",
-    action: "process_image",
-    permission: "workspace_write",
-    readOnly: false,
-    allowedInModes: ["execute"],
-    engineConstraint: "all",
-    impactScope: "asset_slot",
-    idempotent: true,
-    longRunning: false,
-    description: "Process workspace image (bg_remove, trim, crop, resize, grid_split, PBR derivation).",
+    unifiedActionDoc:
+      "`generate_image` (generate 2D sprite/tile/background via configured image provider; supports waitSeconds 0..90, default 15s—pass 0 to batch in background)",
+    legacyDescription:
+      "Generate a 2D game sprite, icon, tile, or background via the configured image provider. The project's Art Style Bible applies by default. Set ignoreArtDirection=true to opt out. When transparentBackground=true on PNG output, applies alpha background removal.",
+    requiredArgs: ["prompt", "outputPath"],
+    inputSchema: {
+      type: "object",
+      properties: {
+        prompt: { type: "string", description: "Visual description for generate_image / generate_3d_model." },
+        slotId: { type: "string", description: "generate_image: existing manifest slot ID." },
+        assetKind: { type: "string", enum: ["sprite", "spritesheet", "background", "poster"] },
+        outputPath: { type: "string", description: "Workspace-relative image path (.png/.jpg/.jpeg/.webp)." },
+        operationId: mediaOperationProperty,
+        waitSeconds: mediaWaitSecondsProperty,
+        providerId: { type: "string" },
+        modelId: { type: "string" },
+        aspectRatio: { type: "string", enum: ["1:1", "16:9", "9:16", "4:3", "3:4"] },
+        transparentBackground: { type: "boolean" },
+        ignoreArtDirection: { type: "boolean" },
+        referencePaths: { type: "array", maxItems: 6, items: { type: "string" } },
+      },
+      required: ["prompt", "outputPath"],
+    },
+    resultSchema: makeResultSchema("JSON media operation outcome (completed/pending/failed), operationId, outputPath, and hash.", {
+      operationId: { type: "string" },
+      outcome: { type: "string", enum: ["completed", "pending", "failed", "unknown_outcome"] },
+      kind: { type: "string" },
+    }),
   },
   {
     operationId: "asset.generate_3d_model",
@@ -718,71 +1474,37 @@ const CANONICAL_CORE_OPERATIONS: readonly CanonicalOperationSpec[] = [
     longRunning: true,
     requiredCallback: "generateModel3d",
     description: "Queue PBR .glb 3D model generation in host background.",
-  },
-  {
-    operationId: "asset.generate_3d_prop",
-    unifiedTool: "pressmake_asset",
-    action: "generate_3d_prop",
-    permission: "workspace_write",
-    readOnly: false,
-    allowedInModes: ["execute"],
-    engineConstraint: "all",
-    impactScope: "asset_slot",
-    idempotent: true,
-    longRunning: false,
-    description: "Generate zero-cost procedural low-poly .glb prop.",
-  },
-  {
-    operationId: "asset.generate_kitbash",
-    unifiedTool: "pressmake_asset",
-    action: "generate_kitbash",
-    permission: "workspace_write",
-    readOnly: false,
-    allowedInModes: ["execute"],
-    engineConstraint: "all",
-    impactScope: "asset_slot",
-    idempotent: true,
-    longRunning: true,
-    description: "Generate parametric Blender 4.0+ multi-material kitbash .glb.",
-  },
-  {
-    operationId: "asset.materialize_art_kit",
-    unifiedTool: "pressmake_asset",
-    action: "materialize_art_kit",
-    permission: "workspace_write",
-    readOnly: false,
-    allowedInModes: ["execute"],
-    engineConstraint: "all",
-    impactScope: "asset_slot",
-    idempotent: true,
-    longRunning: false,
-    description: "Copy requested offline Art Kit files into workspace.",
-  },
-  {
-    operationId: "asset.process_3d_actor",
-    unifiedTool: "pressmake_asset",
-    action: "process_3d_actor",
-    permission: "workspace_write",
-    readOnly: false,
-    allowedInModes: ["execute"],
-    engineConstraint: "all",
-    impactScope: "asset_slot",
-    idempotent: true,
-    longRunning: true,
-    description: "Normalize/decimate/auto-rig/WebP-optimize .glb actor and emit .actor.json.",
-  },
-  {
-    operationId: "asset.blend_to_glb",
-    unifiedTool: "pressmake_asset",
-    action: "blend_to_glb",
-    permission: "workspace_write",
-    readOnly: false,
-    allowedInModes: ["execute"],
-    engineConstraint: "all",
-    impactScope: "asset_slot",
-    idempotent: true,
-    longRunning: true,
-    description: "Convert workspace .blend to .glb via Blender 4.0+.",
+    unifiedActionDoc:
+      "`generate_3d_model` (queue PBR .glb 3D model in host background; defaults to waitSeconds=0 so you can write code immediately and collect later via resume_media)",
+    legacyDescription:
+      "Generate a PBR glTF 2.0 binary (.glb) 3D model via the configured 3D provider with durable host-managed background execution.",
+    requiredArgs: ["prompt", "outputPath"],
+    inputSchema: {
+      type: "object",
+      properties: {
+        prompt: { type: "string", description: "Visual description for generate_image / generate_3d_model." },
+        outputPath: { type: "string", description: "Workspace-relative .glb output path." },
+        operationId: mediaOperationProperty,
+        waitSeconds: mediaWaitSecondsProperty,
+        providerId: { type: "string" },
+        modelId: { type: "string" },
+        mode: { type: "string", enum: ["text-to-3d", "image-to-3d"] },
+        referencePath: { type: "string", description: "generate_3d_model: workspace-relative reference image path." },
+        targetPolycount: { type: "integer", minimum: 100, maximum: 300000 },
+        assetProfile: assetProfileProperty,
+        maxGameTriangles: { type: "integer", minimum: 100, maximum: 300000 },
+        assetUsage: { type: "string", enum: ["realtime", "source"] },
+        texture: { type: "boolean" },
+        pbr: { type: "boolean" },
+        rig: { type: "boolean" },
+      },
+      required: ["prompt", "outputPath"],
+    },
+    resultSchema: makeResultSchema("JSON durable 3D media job receipt (operationId, outcome, outputPath, polycount).", {
+      operationId: { type: "string" },
+      outcome: { type: "string", enum: ["completed", "pending", "failed", "unknown_outcome"] },
+      kind: { type: "string" },
+    }),
   },
   {
     operationId: "asset.resume_media",
@@ -797,9 +1519,36 @@ const CANONICAL_CORE_OPERATIONS: readonly CanonicalOperationSpec[] = [
     longRunning: true,
     requiredCallback: "resumeMediaOperation",
     description: "Collect or check a durable background media operation.",
+    unifiedActionDoc:
+      "`resume_media` (collect or check a background media operation by operationId/kind/outputPath; defaults to waitSeconds=0 for instant collect/peek, or up to 90s when waiting)",
+    legacyDescription:
+      "Check status, wait (optional waitSeconds 0..90, default 0), or collect a background/recorded media operation by operation ID and write verified bytes to the candidate workspace.",
+    requiredArgs: ["operationId", "kind", "outputPath"],
+    inputSchema: {
+      type: "object",
+      properties: {
+        operationId: mediaOperationProperty,
+        kind: {
+          type: "string",
+          enum: [...MediaOperationKindSchema.options],
+          description: "resume_media kind (image|speech|sfx|music|model3d).",
+        },
+        waitSeconds: mediaWaitSecondsProperty,
+        assetProfile: assetProfileProperty,
+        assetUsage: { type: "string", enum: ["realtime", "source"] },
+        maxGameTriangles: { type: "integer", minimum: 100, maximum: 300000 },
+        outputPath: { type: "string", description: "Workspace-relative path matching the media format." },
+      },
+      required: ["operationId", "kind", "outputPath"],
+    },
+    resultSchema: makeResultSchema("JSON status/collection receipt for durable background media operation.", {
+      operationId: { type: "string" },
+      outcome: { type: "string", enum: ["completed", "pending", "failed", "unknown_outcome"] },
+      kind: { type: "string" },
+    }),
   },
 
-  // --- pressmake_audio ---
+  // --- pressmake_audio (4 operations) ---
   {
     operationId: "audio.procedural",
     unifiedTool: "pressmake_audio",
@@ -812,6 +1561,23 @@ const CANONICAL_CORE_OPERATIONS: readonly CanonicalOperationSpec[] = [
     idempotent: true,
     longRunning: false,
     description: "Generate deterministic 16-bit PCM WAV SFX/BGM.",
+    unifiedActionDoc: "`procedural` (deterministic 16-bit PCM WAV SFX/BGM using preset + outputPath)",
+    legacyDescription:
+      "Synthesize a deterministic Web-ready 16-bit PCM WAV sound effect or looping BGM into the candidate workspace.",
+    requiredArgs: ["preset", "outputPath"],
+    inputSchema: {
+      type: "object",
+      properties: {
+        outputPath: { type: "string", description: "Workspace-relative .wav or .mp3 output path." },
+        preset: { type: "string", enum: [...AUDIO_PRESETS], description: "procedural / sfx: audio synthesis preset." },
+        durationSec: { type: "number", description: "Target duration in seconds." },
+        frequencyHz: { type: "number", description: "procedural: base frequency in Hz." },
+        volume: { type: "number", description: "procedural: output gain." },
+        seed: { type: "number", description: "procedural: deterministic synthesis seed." },
+      },
+      required: ["preset", "outputPath"],
+    },
+    resultSchema: makeResultSchema("JSON receipt of generated WAV outputPath, sampleRate, and durationSec."),
   },
   {
     operationId: "audio.sfx",
@@ -826,6 +1592,30 @@ const CANONICAL_CORE_OPERATIONS: readonly CanonicalOperationSpec[] = [
     longRunning: true,
     requiredCallback: "generateSfx",
     description: "Generate AI sound effect via configured audio provider.",
+    unifiedActionDoc: "`sfx` (AI sound effect generation; default waitSeconds=15, pass 0 for background)",
+    legacyDescription:
+      "Generate a high-fidelity Web-ready game sound effect (.mp3 or .wav) via the configured SFX provider.",
+    requiredArgs: ["prompt", "outputPath"],
+    inputSchema: {
+      type: "object",
+      properties: {
+        prompt: { type: "string", description: "sfx / music: sound effect or music description." },
+        outputPath: { type: "string", description: "Workspace-relative .mp3 or .wav output path." },
+        operationId: mediaOperationProperty,
+        waitSeconds: mediaWaitSecondsProperty,
+        providerId: { type: "string" },
+        modelId: { type: "string" },
+        durationSec: { type: "number", minimum: 0.5, maximum: 30 },
+        promptInfluence: { type: "number", minimum: 0, maximum: 1 },
+        loop: { type: "boolean" },
+        preset: { type: "string", enum: [...AUDIO_PRESETS] },
+      },
+      required: ["prompt", "outputPath"],
+    },
+    resultSchema: makeResultSchema("JSON SFX media operation receipt (operationId, outcome, outputPath, durationSec).", {
+      operationId: { type: "string" },
+      outcome: { type: "string" },
+    }),
   },
   {
     operationId: "audio.music",
@@ -840,6 +1630,29 @@ const CANONICAL_CORE_OPERATIONS: readonly CanonicalOperationSpec[] = [
     longRunning: true,
     requiredCallback: "generateMusic",
     description: "Generate AI background music track.",
+    unifiedActionDoc: "`music` (AI background music track; default waitSeconds=5, runs in background if slower)",
+    legacyDescription:
+      "Generate a Web-ready background music track (.mp3 or .wav) via the configured Music provider.",
+    requiredArgs: ["prompt", "outputPath"],
+    inputSchema: {
+      type: "object",
+      properties: {
+        prompt: { type: "string", description: "sfx / music: sound effect or music description." },
+        outputPath: { type: "string", description: "Workspace-relative .mp3 or .wav output path." },
+        operationId: mediaOperationProperty,
+        waitSeconds: mediaWaitSecondsProperty,
+        providerId: { type: "string" },
+        modelId: { type: "string" },
+        durationSec: { type: "number", minimum: 3, maximum: 180 },
+        instrumental: { type: "boolean" },
+        loop: { type: "boolean" },
+      },
+      required: ["prompt", "outputPath"],
+    },
+    resultSchema: makeResultSchema("JSON music media operation receipt (operationId, outcome, outputPath, durationSec).", {
+      operationId: { type: "string" },
+      outcome: { type: "string" },
+    }),
   },
   {
     operationId: "audio.tts",
@@ -854,9 +1667,44 @@ const CANONICAL_CORE_OPERATIONS: readonly CanonicalOperationSpec[] = [
     longRunning: true,
     requiredCallback: "generateTts",
     description: "Synthesize voiceover/dialogue speech.",
+    unifiedActionDoc: "`tts` (voiceover/dialogue speech synthesis; default waitSeconds=15, pass 0 for background)",
+    legacyDescription:
+      "Synthesize natural voiceover, character dialogue, or announcer lines as a Web-ready .wav or .mp3 audio file via the configured speech provider.",
+    requiredArgs: ["text", "outputPath"],
+    inputSchema: {
+      type: "object",
+      properties: {
+        text: { type: "string", description: "tts: spoken script text (1-4000 chars)." },
+        outputPath: { type: "string", description: "Workspace-relative .wav or .mp3 output path." },
+        operationId: mediaOperationProperty,
+        waitSeconds: mediaWaitSecondsProperty,
+        providerId: { type: "string" },
+        modelId: { type: "string" },
+        model: { type: "string", description: "tts: alias for modelId." },
+        voice: { type: "string", description: "tts: provider voice name." },
+        stylePrompt: { type: "string", description: "tts: performance tone or delivery direction." },
+        speakers: {
+          type: "array",
+          maxItems: 4,
+          items: {
+            type: "object",
+            properties: {
+              label: { type: "string" },
+              voice: { type: "string" },
+            },
+            required: ["label", "voice"],
+          },
+        },
+      },
+      required: ["text", "outputPath"],
+    },
+    resultSchema: makeResultSchema("JSON speech synthesis receipt (operationId, outcome, outputPath, voice).", {
+      operationId: { type: "string" },
+      outcome: { type: "string" },
+    }),
   },
 
-  // --- pressmake_tuning ---
+  // --- pressmake_tuning (1 operation) ---
   {
     operationId: "tuning.update",
     unifiedTool: "pressmake_tuning",
@@ -867,10 +1715,26 @@ const CANONICAL_CORE_OPERATIONS: readonly CanonicalOperationSpec[] = [
     impactScope: "declared_param",
     idempotent: true,
     longRunning: false,
-    description: "Atomically update declared gameplay tuning parameters in src/config.json.",
+    description:
+      "Atomically update numeric/boolean gameplay tuning values in src/config.json with schema range and step validation.",
+    legacyDescription:
+      "Atomically update numeric/boolean values in src/config.json with range & step validation.",
+    requiredArgs: ["patch"],
+    inputSchema: {
+      type: "object",
+      properties: {
+        patch: {
+          type: "object",
+          additionalProperties: true,
+          description: "Key-value patch for src/config.json values.",
+        },
+      },
+      required: ["patch"],
+    },
+    resultSchema: makeResultSchema("Confirmation text listing updated src/config.json tuning keys."),
   },
 
-  // --- pressmake_verify ---
+  // --- pressmake_verify (3 operations) ---
   {
     operationId: "verify.playtest_candidate",
     unifiedTool: "pressmake_verify",
@@ -884,6 +1748,23 @@ const CANONICAL_CORE_OPERATIONS: readonly CanonicalOperationSpec[] = [
     longRunning: true,
     requiredCallback: "playtestCandidate",
     description: "Build and run authoritative Chromium playtest gate.",
+    unifiedActionDoc:
+      "`playtest_candidate` (authoritative build + Chromium playtest gate returning assertions, console/page errors, and compact screenshots; use viewports=['desktop'] while iterating and ['desktop','mobile'] for final check)",
+    legacyDescription:
+      "Build and run Press Make's authoritative Playtest gate on the current candidate game, returning exact promotion gate reasons, page/console errors, assertion results, and compact rendered screenshots.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        seed: { type: "number", description: "Optional deterministic seed (omit for canonical defaultSeed)." },
+        sceneId: { type: "string", description: "Optional target scene ID." },
+        viewports: {
+          type: "array",
+          items: { type: "string", enum: ["desktop", "mobile"] },
+          description: "playtest_candidate: viewports to evaluate.",
+        },
+      },
+    },
+    resultSchema: makeResultSchema("Playtest gate summary with assertion results, console errors, and optional screenshot images."),
   },
   {
     operationId: "verify.play_session",
@@ -898,6 +1779,37 @@ const CANONICAL_CORE_OPERATIONS: readonly CanonicalOperationSpec[] = [
     longRunning: true,
     requiredCallback: "playSession",
     description: "Stateful multi-turn browser playtest session.",
+    unifiedActionDoc:
+      "`play_session` (stateful multi-turn Chromium session: pass sessionAction='open'|'act'|'inspect'|'capture'|'close')",
+    legacyDescription:
+      "Run a stateful multi-turn Chromium playtest session on the candidate workspace (`open` -> `act` -> `inspect` -> `capture` -> `close`).",
+    requiredArgs: ["sessionAction"],
+    inputSchema: {
+      type: "object",
+      properties: {
+        sessionAction: {
+          type: "string",
+          enum: ["open", "act", "inspect", "capture", "close"],
+          description: "play_session lifecycle action (required when action='play_session').",
+        },
+        ...playSessionSharedProps,
+      },
+      required: ["sessionAction"],
+    },
+    legacyInputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        action: {
+          type: "string",
+          enum: ["open", "act", "inspect", "capture", "close"],
+          description: "Session lifecycle action to execute.",
+        },
+        ...playSessionSharedProps,
+      },
+      required: ["action"],
+    },
+    resultSchema: makeResultSchema("JSON play session state (sessionId, viewport, snapshot, and optional burst screenshots)."),
   },
   {
     operationId: "verify.simulate",
@@ -912,9 +1824,35 @@ const CANONICAL_CORE_OPERATIONS: readonly CanonicalOperationSpec[] = [
     longRunning: true,
     requiredCallback: "simulateGame",
     description: "Multi-seed idle vs active simulation report.",
+    unifiedActionDoc: "`simulate` (multi-seed idle vs active gameplay simulation report)",
+    legacyDescription:
+      "Build the current candidate in isolation and compare idle and active gameplay across seeds. Returns observed scenarios, input divergence, and score summaries.",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        seeds: {
+          type: "array",
+          minItems: 1,
+          maxItems: 10,
+          uniqueItems: true,
+          items: { type: "integer", minimum: Number.MIN_SAFE_INTEGER, maximum: Number.MAX_SAFE_INTEGER },
+        },
+        sceneId: { type: "string", minLength: 1, maxLength: 128 },
+        durationMsPerSeed: { type: "integer", minimum: 200, maximum: 15_000 },
+        strategies: {
+          type: "array",
+          minItems: 1,
+          maxItems: 3,
+          uniqueItems: true,
+          items: { type: "string", enum: [...SimulationStrategySchema.options] },
+        },
+      },
+    },
+    resultSchema: makeResultSchema("JSON multi-seed idle vs active simulation metrics and divergence report."),
   },
 
-  // --- pressmake_plan ---
+  // --- pressmake_plan (2 plan-mode read-only operations) ---
   {
     operationId: "plan.ask_questionnaire",
     unifiedTool: "pressmake_plan",
@@ -927,6 +1865,34 @@ const CANONICAL_CORE_OPERATIONS: readonly CanonicalOperationSpec[] = [
     idempotent: false,
     longRunning: false,
     description: "Ask 1-3 crisp multiple-choice questions during planning.",
+    unifiedActionDoc: "`ask_questionnaire` (ask 1-3 crisp multiple-choice questions before finalizing a plan)",
+    legacyDescription:
+      "Ask the creator 1-3 crisp multiple-choice questions to resolve major gameplay or art direction choices before finalizing a plan.",
+    requiredArgs: ["questions"],
+    inputSchema: {
+      type: "object",
+      properties: {
+        title: { type: "string", description: "Questionnaire or execution plan title." },
+        questions: {
+          type: "array",
+          minItems: 1,
+          maxItems: 3,
+          description: "ask_questionnaire: 1-3 multiple-choice questions.",
+          items: {
+            type: "object",
+            properties: {
+              id: { type: "string" },
+              question: { type: "string" },
+              options: { type: "array", items: { type: "string" }, minItems: 2, maxItems: 6 },
+              multiSelect: { type: "boolean" },
+            },
+            required: ["id", "question", "options"],
+          },
+        },
+      },
+      required: ["questions"],
+    },
+    resultSchema: makeResultSchema("Confirmation that structured planning questionnaire was captured for creator input."),
   },
   {
     operationId: "plan.submit_plan",
@@ -940,9 +1906,52 @@ const CANONICAL_CORE_OPERATIONS: readonly CanonicalOperationSpec[] = [
     idempotent: false,
     longRunning: false,
     description: "Submit structured revision-bound execution plan for creator approval.",
+    unifiedActionDoc:
+      "`submit_plan` (submit a structured revision-bound execution plan; populate directorSpec thoroughly for new games or major redesigns)",
+    legacyDescription:
+      "Submit a structured, step-by-step execution plan bound to the current project revision for creator approval before any files are modified.",
+    requiredArgs: ["title", "summary", "steps"],
+    inputSchema: {
+      type: "object",
+      properties: {
+        title: { type: "string", description: "Questionnaire or execution plan title." },
+        summary: { type: "string", description: "submit_plan: concise execution plan summary." },
+        directorSpec: {
+          type: "object",
+          description:
+            "submit_plan: Game Director Production Specification (openingShot, paletteAndLighting, landmarksAndLife, distinctSilhouettes, feelAndSecondaryMotion, moduleContract, verificationChecklist).",
+          properties: {
+            openingShot: { type: "string" },
+            paletteAndLighting: { type: "string" },
+            landmarksAndLife: { type: "array", items: { type: "string" } },
+            distinctSilhouettes: { type: "array", items: { type: "string" } },
+            feelAndSecondaryMotion: { type: "string" },
+            moduleContract: { type: "string" },
+            verificationChecklist: { type: "array", items: { type: "string" } },
+          },
+        },
+        steps: {
+          type: "array",
+          minItems: 1,
+          maxItems: 16,
+          description: "submit_plan: ordered implementation steps.",
+          items: {
+            type: "object",
+            properties: {
+              id: { type: "string" },
+              title: { type: "string" },
+              detail: { type: "string" },
+            },
+            required: ["id", "title", "detail"],
+          },
+        },
+      },
+      required: ["title", "summary", "steps"],
+    },
+    resultSchema: makeResultSchema("Confirmation that revision-bound execution plan was submitted for creator approval."),
   },
 
-  // --- pressmake_godot (optional plugin) ---
+  // --- pressmake_godot (3 optional engine plugin operations) ---
   {
     operationId: "godot.status",
     unifiedTool: "pressmake_godot",
@@ -955,6 +1964,10 @@ const CANONICAL_CORE_OPERATIONS: readonly CanonicalOperationSpec[] = [
     idempotent: true,
     longRunning: false,
     description: "Inspect Godot 4.3+ binary and Web export template readiness.",
+    unifiedActionDoc: "`status` (inspect installed Godot 4.3+ binary, version, and Web export template readiness)",
+    legacyDescription: "Inspect installed Godot 4.3+ executable, version, diagnostics, and Web export template readiness.",
+    inputSchema: { type: "object", properties: {} },
+    resultSchema: makeResultSchema("JSON Godot 4 binary availability, version, and export template status."),
   },
   {
     operationId: "godot.run_headless",
@@ -968,6 +1981,17 @@ const CANONICAL_CORE_OPERATIONS: readonly CanonicalOperationSpec[] = [
     idempotent: true,
     longRunning: true,
     description: "Run Godot 4 project headless for GDScript parse/runtime verification.",
+    unifiedActionDoc: "`run_headless` (run candidate project headless to catch GDScript parse/runtime errors)",
+    legacyDescription:
+      "Run the candidate Godot 4 project headless (--headless --quit-after N) to catch GDScript parse/runtime errors.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        quitAfterFrames: { type: "number", description: "run_headless: bounded frame count (1..180)." },
+        timeoutMs: { type: "number", description: "run_headless / export_web: timeout in ms." },
+      },
+    },
+    resultSchema: makeResultSchema("JSON headless Godot run exit status, frame count, and captured stderr/errors."),
   },
   {
     operationId: "godot.export_web",
@@ -982,6 +2006,15 @@ const CANONICAL_CORE_OPERATIONS: readonly CanonicalOperationSpec[] = [
     longRunning: true,
     requiredCallback: "godot.exportWeb",
     description: "Run isolated Godot 4 single-threaded Web export verification.",
+    unifiedActionDoc: "`export_web` (run isolated Godot 4 single-threaded Web export verification check)",
+    legacyDescription: "Run an isolated Godot 4 single-threaded Web export verification check on the candidate project.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        timeoutMs: { type: "number", description: "run_headless / export_web: timeout in ms." },
+      },
+    },
+    resultSchema: makeResultSchema("JSON Godot 4 Web export verification result and emitted files."),
   },
 ];
 
