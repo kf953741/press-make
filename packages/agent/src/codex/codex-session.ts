@@ -1300,9 +1300,12 @@ export class CodexCodingSession implements CodingSession {
             ? "[Plan Mode — Strictly Read-Only] Do NOT attempt to edit files. Read the project, optionally ask 1-3 clarifying questions via pressmake_plan (action: \"ask_questionnaire\"), and submit a step-by-step plan via pressmake_plan (action: \"submit_plan\")."
             : "[Plan Mode — Strictly Read-Only] Do NOT attempt to edit files. Read the project, optionally ask 1-3 clarifying questions via pressmake_ask_questionnaire, and submit a step-by-step plan via pressmake_submit_plan."
           : "";
+      const zshPathGuard =
+        "The macOS candidate shell uses zsh. In shell commands, never use the reserved name path as a variable or loop variable: zsh ties it to PATH, so `for path in ...` can hide cp, sed, node and rg. Write `for candidate_dir in ...` instead. If several commands suddenly become unavailable, retry with the renamed variable in a fresh command; do not reinstall tools or change the workspace sandbox.";
       const macosRuntimeNote = process.platform === "darwin" && mode === "execute"
         ? isUnifiedSurface
           ? [
+              zshPathGuard,
               candidatePlaytestAvailable ? "Run browser validation through pressmake_verify (action: \"playtest_candidate\"). Set the project's experienceProbe to exercise the interaction you need to verify." : "",
               hostToolCallbacks?.simulateGame ? "Use pressmake_verify (action: \"simulate\") for seed comparisons." : "",
               "Use pressmake_asset (action: \"blend_to_glb\") for Blender conversion when available.",
@@ -1311,6 +1314,7 @@ export class CodexCodingSession implements CodingSession {
               "Do not spawn Chrome, Chromium, Playwright browsers, Blender or Godot from the candidate shell or its scripts. This macOS workspace sandbox cannot initialize the required system services even with headless flags. If the host tool is unavailable or fails to launch, report which validation is blocked and continue with applicable source-level checks.",
             ].filter(Boolean).join("\n")
           : [
+              zshPathGuard,
               "Run browser validation through pressmake_playtest_candidate. Set the project's experienceProbe to exercise the interaction you need to verify. Use pressmake_simulate_game for seed comparisons when available.",
               "Use pressmake_blend_to_glb for Blender conversion and godot_run_headless for native Godot checks when those tools are available.",
               "Do not spawn Chrome, Chromium, Playwright browsers, Blender or Godot from the candidate shell or its scripts. This macOS workspace sandbox cannot initialize the required system services even with headless flags. If the host tool is unavailable or fails to launch, report which validation is blocked and continue with applicable source-level checks.",

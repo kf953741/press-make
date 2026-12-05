@@ -1,4 +1,5 @@
 import { randomFillSync } from "node:crypto";
+import { spawnSync } from "node:child_process";
 import { createServer } from "node:http";
 import { lstat, mkdir, mkdtemp, readFile, realpath, rm, symlink, truncate, writeFile } from "node:fs/promises";
 import os from "node:os";
@@ -37,6 +38,26 @@ import {
   testByokConnection,
   useAssetFromLibrary,
 } from "./index.js";
+
+it.skipIf(process.platform !== "darwin")("reproduces the zsh path loop failure and verifies the renamed variable", async () => {
+  const fixture = await mkdtemp(path.join(os.tmpdir(), "pressmake-zsh-path-"));
+  try {
+    await writeFile(path.join(fixture, "input"), "kart fixture\n");
+    const run = (variable: string) => spawnSync("/bin/zsh", [
+      "-fc", `for ${variable} in /not-a-command-search-dir; do cp input output && command -v sed; done`,
+    ], { cwd: fixture, encoding: "utf8", env: { PATH: "/usr/bin:/bin" } });
+    const before = run("path");
+    expect(before.status).toBe(127);
+    expect(before.stderr).toMatch(/command not found: cp/);
+    await expect(lstat(path.join(fixture, "output"))).rejects.toMatchObject({ code: "ENOENT" });
+    const after = run("candidate_dir");
+    expect(after.status).toBe(0);
+    expect(after.stdout.trim()).toBe("/usr/bin/sed");
+    await expect(readFile(path.join(fixture, "output"), "utf8")).resolves.toBe("kart fixture\n");
+  } finally {
+    await rm(fixture, { recursive: true, force: true });
+  }
+});
 
 function crc32(buf: Buffer): number {
   let c = 0xffffffff;
@@ -1598,7 +1619,9 @@ rl.on("line", (line) => {
       expect(m1.method).toBe("thread/start");
       const shellLaunchRule = "Do not spawn Chrome, Chromium, Playwright browsers, Blender or Godot";
       expect(m1.developerInstructions.includes(shellLaunchRule)).toBe(process.platform === "darwin");
+      expect(m1.developerInstructions.includes("zsh ties it to PATH")).toBe(process.platform === "darwin");
       if (process.platform === "darwin") {
+        expect(m1.developerInstructions).toContain("for candidate_dir in ...");
         expect(m1.developerInstructions).toContain("Run browser validation through pressmake_playtest_candidate.");
       }
       expect(m1.memoryIsolation).toEqual({
