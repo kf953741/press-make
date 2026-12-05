@@ -2,7 +2,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { LocalCasStore, generateProceduralGlbBuffer, inspectGlbBuffer } from "@pressmake/core";
+import { LocalCasStore, MediaJobJournal, generateProceduralGlbBuffer, inspectGlbBuffer } from "@pressmake/core";
 import { EditableEntityBindingSchema, TuningParamSpecSchema, canonicalJson } from "@pressmake/protocol";
 import { sha256Hex } from "@pressmake/protocol/node";
 import {
@@ -30,8 +30,9 @@ import {
   createTurnOrTickPuzzleCapability,
   type MechanismGraphState,
 } from "@pressmake/three-runtime/capabilities/rule-puzzle-mechanics";
+import { StudioHost } from "../host.js";
 import { IncrementalModuleCompiler } from "../session/incremental-module-compiler.js";
-import { CreatorSession } from "../session/creator-session.js";
+import { CreatorSession, createMediaJobAndIntakeAssetVerifier } from "../session/creator-session.js";
 import {
   VERIFICATION_MILESTONE_KINDS,
   VerificationScheduler,
@@ -1250,11 +1251,27 @@ describe("Phase 3 — 25-Round Long-Evolution Mixed-Edit Regression Defense", ()
       });
       const values = Object.fromEntries(specs.map((spec) => [spec.key, session.getParam(spec.key)]));
       await writeFile(path.join(srcDir, "config.json"), canonicalJson({ schemaVersion: 1, specs, values }));
-      const openCreator = () => CreatorSession.open({ workspaceDir, projectId: doc.projectId, projectSessionEpoch: 1,
-        engineId: "three-3d", initialEntities: (doc.entities ?? []).map((entity) => EditableEntityBindingSchema.parse(entity)) });
+      const mediaJobJournal = new MediaJobJournal(path.join(root, "media-jobs.sqlite"));
+      const assetAdoptionVerifier = createMediaJobAndIntakeAssetVerifier({
+        projectId: doc.projectId,
+        mediaJobJournal,
+        assetRootDir: assetRoot,
+      });
+      const openCreator = () =>
+        CreatorSession.open({
+          workspaceDir,
+          projectId: doc.projectId,
+          projectSessionEpoch: 1,
+          engineId: "three-3d",
+          ...(doc.artRecipeId ? { initialArtRecipeId: doc.artRecipeId } : {}),
+          initialAssetSlots: doc.assetSlots ?? [],
+          initialEntities: (doc.entities ?? []).map((entity) => EditableEntityBindingSchema.parse(entity)),
+          assetAdoptionVerifier,
+        });
       const creator = await openCreator();
       const cas = new LocalCasStore(path.join(root, "cas"));
       await cas.init();
+      try {
 
       let activeRule = initialRule;
       let activeCodeDigest = sha256Hex(`${activeRule.contract.id}@${activeRule.contract.version}`);
@@ -1336,8 +1353,23 @@ describe("Phase 3 — 25-Round Long-Evolution Mixed-Edit Regression Defense", ()
         const inspection = inspectGlbBuffer(bytes);
         expect(inspection.triangleCount).toBe(inspectGlbBuffer(visualVariant(1)).triangleCount);
         const adoptedPath = `assets/${workCfg.assetSlotId}-v${version}.glb`;
-        await writeFile(path.join(assetRoot, adoptedPath), bytes);
-        return { adoptedPath, adoptedHash: sha256Hex(bytes) };
+        const absPath = path.join(assetRoot, adoptedPath);
+        await writeFile(absPath, bytes);
+        const adoptedHash = sha256Hex(bytes);
+        const claim = mediaJobJournal.claimSubmission({
+          projectId: doc.projectId,
+          kind: "model3d",
+          providerId: "procedural-test",
+          model: "glb-variant",
+          idempotencyKey: `${workCfg.assetSlotId}-v${version}`,
+          requestFingerprint: sha256Hex(`${doc.projectId}:${workCfg.assetSlotId}:v${version}`),
+        });
+        const completed = mediaJobJournal.recordCompleted(claim.job.jobId, {
+          localPath: absPath,
+          contentHash: adoptedHash,
+          mediaType: "model/gltf-binary",
+        });
+        return { assetId: completed.jobId, adoptedPath, adoptedHash };
       };
 
       const dispatchEdit = async (
@@ -1345,20 +1377,77 @@ describe("Phase 3 — 25-Round Long-Evolution Mixed-Edit Regression Defense", ()
         target: any,
         patch: Record<string, number | string | boolean>,
         source: "slider" | "inspector" | "stage_direct" | "chat" = "inspector",
+        verifiedAsset?: { readonly assetId: string },
       ) => {
         const revBefore = session.getDocumentRevision();
         const opId = `evo-r${round}-${target.kind}`;
-        const goesThroughCreator = target.kind !== "asset_slot" && !Object.hasOwn(patch, "artRecipeId");
         const applyPolicy = target.kind === "param" && session.getDeclaredParameters().some((param) =>
           Object.hasOwn(patch, param.key) && param.applyPolicy === "next_restart") ? "next_restart" : "live";
         let normalizedPatch = patch;
-        if (goesThroughCreator) {
-          const { result } = await creator.dispatchEditCommand({ operationId: opId, projectSessionEpoch: 1,
-            expectedDocumentRevision: creator.getDocumentRevision(), target, patch, applyPolicy, source });
+        if (target.kind === "asset_slot") {
+          // Raw unverified asset_slot path/hash patches MUST remain strictly rejected!
+          const rawAttempt = await creator.dispatchEditCommand({
+            operationId: `${opId}-raw-rejected`,
+            projectSessionEpoch: 1,
+            expectedDocumentRevision: creator.getDocumentRevision(),
+            target,
+            patch,
+            applyPolicy,
+            source,
+          });
+          expect(rawAttempt.result.status).toBe("rejected");
+          expect(rawAttempt.result.reason).toContain("verified asset adoption");
+
+          // Forged/unknown assetId MUST also be rejected by MediaJobJournal verifier!
+          const forgedAttempt = await creator.dispatchVerifiedAssetAdoption({
+            operationId: `${opId}-forged-rejected`,
+            projectSessionEpoch: 1,
+            expectedDocumentRevision: creator.getDocumentRevision(),
+            slotId: target.slotId,
+            assetId: "forged-unregistered-job",
+            adoptedPath: String(patch.adoptedPath),
+            contentHash: String(patch.adoptedHash),
+            verificationSource: "media_job_journal",
+            applyPolicy,
+            source,
+          });
+          expect(forgedAttempt.result.status).toBe("rejected");
+
+          const adopted = await creator.dispatchVerifiedAssetAdoption({
+            operationId: opId,
+            projectSessionEpoch: 1,
+            expectedDocumentRevision: creator.getDocumentRevision(),
+            slotId: target.slotId,
+            assetId: verifiedAsset!.assetId,
+            adoptedPath: String(patch.adoptedPath),
+            contentHash: String(patch.adoptedHash),
+            verificationSource: "media_job_journal",
+            applyPolicy,
+            source,
+          });
+          expect(adopted.result.status, `CreatorSession verified adoption round ${round}: ${adopted.result.reason}`).toBe("accepted");
+          normalizedPatch = adopted.result.normalizedPatch as typeof patch;
+          expect(
+            creator.getSnapshot().documentView.assetSlots.find((s) => s.slotId === target.slotId)?.adoptedHash,
+          ).toBe(patch.adoptedHash);
+        } else {
+          const { result } = await creator.dispatchEditCommand({
+            operationId: opId,
+            projectSessionEpoch: 1,
+            expectedDocumentRevision: creator.getDocumentRevision(),
+            target,
+            patch,
+            applyPolicy,
+            source,
+          });
           expect(result.status, `CreatorSession round ${round}: ${result.reason}`).toBe("accepted");
           normalizedPatch = result.normalizedPatch as typeof patch;
           if (target.kind === "param") {
-            expect(creator.getSnapshot().documentView.values).toMatchObject(result.normalizedPatch!);
+            if (Object.hasOwn(patch, "artRecipeId")) {
+              expect(creator.getSnapshot().documentView.artRecipeId).toBe(patch.artRecipeId);
+            } else {
+              expect(creator.getSnapshot().documentView.values).toMatchObject(result.normalizedPatch!);
+            }
           }
         }
         const out = session.applyEditCommand({
@@ -1372,12 +1461,19 @@ describe("Phase 3 — 25-Round Long-Evolution Mixed-Edit Regression Defense", ()
         });
         expect(out.result.status, `Round ${round} edit rejected: ${out.result.reason}`).toBe("accepted");
         expect(out.ack.ok).toBe(true);
-        if (goesThroughCreator) {
-          const ack = await creator.ackStageRevision({ projectSessionEpoch: 1, operationId: opId, ok: out.ack.ok,
-            ...(out.ack.entityId ? { entityId: out.ack.entityId } : {}), appliedRevision: creator.getDocumentRevision(),
-            appliedProps: out.ack.appliedProps, applyPolicy: out.ack.applyPolicy });
-          expect(ack.accepted, `Round ${round}: ${ack.reason} (${JSON.stringify(normalizedPatch)}, ${JSON.stringify(out.ack.appliedProps)})`).toBe(true);
-        }
+        const ack = await creator.ackStageRevision({
+          projectSessionEpoch: 1,
+          operationId: opId,
+          ok: out.ack.ok,
+          ...(out.ack.entityId ? { entityId: out.ack.entityId } : {}),
+          appliedRevision: creator.getDocumentRevision(),
+          appliedProps: out.ack.appliedProps,
+          applyPolicy: out.ack.applyPolicy,
+        });
+        expect(
+          ack.accepted,
+          `Round ${round}: ${ack.reason} (${JSON.stringify(normalizedPatch)}, ${JSON.stringify(out.ack.appliedProps)})`,
+        ).toBe(true);
         if (applyPolicy === "next_restart") session.restart();
         return { opId, revBefore, revAfter: session.getDocumentRevision() };
       };
@@ -1457,7 +1553,7 @@ describe("Phase 3 — 25-Round Long-Evolution Mixed-Edit Regression Defense", ()
           expect(ver.simulationPassed).toBe(true);
           ledger.push({ round, kind: "redo", operationId: redone!.result.operationId, documentRevisionBefore: revBefore, documentRevisionAfter: session.getDocumentRevision(), impactScope: "declared_param", verificationPassed: ver.simulationPassed, failedMilestones: [] });
         } else if (round === 7) {
-          const patch = await prepareAsset(2);
+          const { assetId, ...patch } = await prepareAsset(2);
           const trace = suite.milestones.find((milestone) => milestone.milestone === "core_action")!.actionTrace;
           const replay = async () => (await simDriver.runMilestones({ suite, milestones: suite.milestones.filter((milestone) => milestone.milestone === "core_action"), seed: trace.seed }))[0];
           const beforeVisualAdoption = await replay();
@@ -1466,6 +1562,7 @@ describe("Phase 3 — 25-Round Long-Evolution Mixed-Edit Regression Defense", ()
             { kind: "asset_slot", slotId: workCfg.assetSlotId },
             patch,
             "inspector",
+            { assetId },
           );
           expect(session.getAssetSlot(workCfg.assetSlotId)?.adoptedHash).toBe(patch.adoptedHash);
           assetHashBeforeRound17 = patch.adoptedHash;
@@ -1534,18 +1631,24 @@ describe("Phase 3 — 25-Round Long-Evolution Mixed-Edit Regression Defense", ()
           expect(ver.simulationPassed).toBe(true);
           ledger.push({ round, kind: "checkpoint_seal", operationId: checkpointId, documentRevisionBefore: revBefore, documentRevisionAfter: session.getDocumentRevision(), impactScope: "declared_param", checkpointId, verificationPassed: ver.simulationPassed, failedMilestones: [] });
         } else if (round === 17) {
-          const patch = await prepareAsset(3);
+          const { assetId, ...patch } = await prepareAsset(3);
           const { opId, revAfter } = await dispatchEdit(
             round,
             { kind: "asset_slot", slotId: workCfg.assetSlotId },
             patch,
             "inspector",
+            { assetId },
           );
           expect(session.getAssetSlot(workCfg.assetSlotId)?.adoptedHash).toBe(patch.adoptedHash);
           const ver = await runRoundVerification("asset_slot");
           expect(ver.simulationPassed).toBe(true);
           ledger.push({ round, kind: "asset_slot_adopt", operationId: opId, documentRevisionBefore: revBefore, documentRevisionAfter: revAfter, impactScope: "asset_slot", verificationPassed: ver.simulationPassed, failedMilestones: [] });
         } else if (round === 18) {
+          const creatorUndone = await creator.undo();
+          expect(creatorUndone.result.status).toBe("accepted");
+          expect(
+            creator.getSnapshot().documentView.assetSlots.find((s) => s.slotId === workCfg.assetSlotId)?.adoptedHash,
+          ).toBe(assetHashBeforeRound17);
           const undone = session.undo();
           expect(undone?.result.status).toBe("accepted");
           expect(session.getAssetSlot(workCfg.assetSlotId)?.adoptedHash).toBe(assetHashBeforeRound17);
@@ -1623,7 +1726,14 @@ describe("Phase 3 — 25-Round Long-Evolution Mixed-Edit Regression Defense", ()
           await cas.verifySealedSource(safe.sourceRev);
           const checkpointBytes = await cas.readSourceFile(safe.sourceRev, "src/runtime-checkpoint.json");
           expect(checkpointBytes).not.toBeNull();
-          const checkpoint = JSON.parse(checkpointBytes!) as { state: RuntimeSessionSnapshot; activeCodeDigest: string; activeCompiledCode: string };
+          const checkpoint = JSON.parse(checkpointBytes!) as {
+            state: RuntimeSessionSnapshot;
+            documentView: ReturnType<CreatorSession["getSnapshot"]>["documentView"];
+            activeCodeDigest: string;
+            activeCompiledCode: string;
+          };
+          expect(checkpoint.documentView.artRecipeId).toBe(checkpoint.state.artRecipeId);
+          expect(checkpoint.documentView.assetSlots).toEqual(checkpoint.state.assetSlots);
           expect(checkpoint.activeCodeDigest).toBe(safe.codeDigest);
           expect(sha256Hex(checkpoint.activeCompiledCode)).toBe(safe.codeDigest);
           activeRule = new Function(`${checkpoint.activeCompiledCode}\nreturn __pmExports.behaviorModule;`)() as RuntimeBehaviorModule<any>;
@@ -1694,6 +1804,8 @@ describe("Phase 3 — 25-Round Long-Evolution Mixed-Edit Regression Defense", ()
       expect(finalVer.simulationEvidence?.passed).toBe(true);
       const reopened = await openCreator();
       expect(reopened.getSnapshot().documentView).toEqual(creator.getSnapshot().documentView);
+      expect(reopened.getSnapshot().documentView.artRecipeId).toBe(session.getArtRecipe()?.id);
+      expect(reopened.getSnapshot().documentView.assetSlots).toEqual(session.snapshot().assetSlots);
       expect(reopened.getSnapshot().undoCount).toBe(creator.getSnapshot().undoCount);
       reopened.close();
       creator.close();
@@ -1749,6 +1861,9 @@ describe("Phase 3 — 25-Round Long-Evolution Mixed-Edit Regression Defense", ()
       expect(finalQualification.layers.target_device_budget.status).toBe("unverified_on_target_device");
       expect(finalQualification.layers.human_preference.status).toBe("unverified");
       expect(finalQualification.highQualityBadge.eligible).toBe(false);
+      } finally {
+        mediaJobJournal.close();
+      }
     });
   }
 
@@ -1823,5 +1938,174 @@ describe("Phase 3 — 25-Round Long-Evolution Mixed-Edit Regression Defense", ()
       simulationDriver: simDriver,
     });
     expect(recoveredVer.passed).toBe(true);
+  });
+
+  it("persists ArtRecipe switches and verified asset adoptions through CreatorSession, StudioHost CAS checkpoint, GC, and reopen while rejecting tampered bytes", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "pm-gap3-cas-gc-"));
+    workspaces.push(root);
+
+    // 1. StudioHost ArtRecipe EditCommand -> draft checkpoint -> CAS GC -> reopen persistence
+    const host = new StudioHost({
+      playtest: {
+        suiteVersion: "gap3-test",
+        run: async () => {
+          throw new Error("Draft checkpoint must not invoke browser gate");
+        },
+      },
+    });
+    try {
+      const created = await host.createProject({
+        targetDir: path.join(root, "art-recipe-game"),
+        name: "ArtRecipe GC Persistence",
+        engineId: "three-3d",
+        skeletonId: "blank",
+        autoBootstrapV1: false,
+      });
+      const req = { projectId: created.project.projectId, projectSessionId: created.projectSessionId };
+      const initial = await host.getCreatorSessionState(req);
+      const switched = await host.dispatchEditCommand({
+        ...req,
+        command: {
+          operationId: "op-art-recipe-switch",
+          projectSessionEpoch: initial.projectSessionEpoch,
+          expectedDocumentRevision: initial.documentRevision,
+          target: { kind: "param", key: "artRecipeId" },
+          patch: { artRecipeId: "atmospheric-twilight-noir" },
+          source: "inspector",
+        },
+      });
+      expect(switched.result.status).toBe("accepted");
+      expect(switched.snapshot.documentView.artRecipeId).toBe("atmospheric-twilight-noir");
+
+      // Invalid ArtRecipe ID rejected cleanly
+      const invalidSwitch = await host.dispatchEditCommand({
+        ...req,
+        command: {
+          operationId: "op-art-recipe-invalid",
+          projectSessionEpoch: initial.projectSessionEpoch,
+          expectedDocumentRevision: switched.snapshot.documentRevision,
+          target: { kind: "param", key: "artRecipeId" },
+          patch: { artRecipeId: "non-existent-recipe" },
+          source: "inspector",
+        },
+      });
+      expect(invalidSwitch.result.status).toBe("rejected");
+
+      const checkpoint = await host.createCreatorCheckpoint({ ...req, label: "art-recipe-chk" });
+      expect(checkpoint.ok).toBe(true);
+      await host.pruneProjectCache({ ...req, minAgeMs: 0 });
+
+      const records = JSON.parse(
+        await readFile(path.join(created.workspaceDir, ".pressmake/creator-session/checkpoints.json"), "utf8"),
+      ) as Array<{ sourceRev: string }>;
+      const cas = new LocalCasStore(path.join(created.workspaceDir, ".pressmake/cas"));
+      await cas.init();
+      const persistedDoc = JSON.parse((await cas.readSourceFile(records[0]!.sourceRev, "src/editable-document.json"))!);
+      expect(persistedDoc.artRecipeId).toBe("atmospheric-twilight-noir");
+
+      await host.closeProject();
+      const reopened = await host.openProject({ projectDir: created.workspaceDir, autoBootstrapV1: false });
+      const recovered = await host.getCreatorSessionState({
+        projectId: reopened.project.projectId,
+        projectSessionId: reopened.projectSessionId,
+      });
+      expect(recovered.documentView.artRecipeId).toBe("atmospheric-twilight-noir");
+      expect(recovered.undoCount).toBe(1);
+    } finally {
+      await host.closeProject();
+    }
+
+    // 2. Verified asset intake adoption + tampered on-disk byte rejection + undo/redo across reopen
+    const intakeWs = path.join(root, "intake-ws");
+    const assetRoot = path.join(root, "intake-assets");
+    await mkdir(path.join(intakeWs, "src"), { recursive: true });
+    await mkdir(path.join(assetRoot, "assets"), { recursive: true });
+    await writeFile(path.join(intakeWs, "src", "config.json"), canonicalJson({ schemaVersion: 1, specs: [], values: {} }));
+
+    const v1Bytes = visualVariant(1);
+    const v2Bytes = visualVariant(2);
+    const v1Hash = sha256Hex(v1Bytes);
+    const v2Hash = sha256Hex(v2Bytes);
+    await writeFile(path.join(assetRoot, "assets/prop-v1.glb"), v1Bytes);
+    await writeFile(path.join(assetRoot, "assets/prop-v2.glb"), v2Bytes);
+
+    const intakeRegistry = new Map([
+      [
+        "intake-prop-v2",
+        {
+          assetId: "intake-prop-v2",
+          projectId: "proj-intake",
+          adoptedPath: "assets/prop-v2.glb",
+          contentHash: v2Hash,
+        },
+      ],
+    ]);
+    const verifier = createMediaJobAndIntakeAssetVerifier({
+      projectId: "proj-intake",
+      verifiedIntakeRegistry: intakeRegistry,
+      assetRootDir: assetRoot,
+    });
+    const openIntakeSession = () =>
+      CreatorSession.open({
+        workspaceDir: intakeWs,
+        projectId: "proj-intake",
+        projectSessionEpoch: 1,
+        engineId: "three-3d",
+        initialAssetSlots: [
+          {
+            slotId: "hero-prop",
+            kind: "model3d",
+            label: "Hero Prop",
+            adoptedPath: "assets/prop-v1.glb",
+            adoptedHash: v1Hash,
+          },
+        ],
+        assetAdoptionVerifier: verifier,
+      });
+
+    const cs1 = await openIntakeSession();
+    // Tamper 1 byte on disk before adoption -> verifier MUST reject!
+    const tamperedBytes = Buffer.from(v2Bytes);
+    tamperedBytes[tamperedBytes.length - 1] = tamperedBytes[tamperedBytes.length - 1]! ^ 0xff;
+    await writeFile(path.join(assetRoot, "assets/prop-v2.glb"), tamperedBytes);
+    const tamperedAdopt = await cs1.dispatchVerifiedAssetAdoption({
+      operationId: "op-adopt-tampered",
+      projectSessionEpoch: 1,
+      expectedDocumentRevision: 0,
+      slotId: "hero-prop",
+      assetId: "intake-prop-v2",
+      adoptedPath: "assets/prop-v2.glb",
+      contentHash: v2Hash,
+      verificationSource: "asset_service_intake",
+    });
+    expect(tamperedAdopt.result.status).toBe("rejected");
+    expect(tamperedAdopt.result.reason).toMatch(/SHA-256 mismatch/i);
+
+    // Restore authentic bytes -> verified adoption succeeds!
+    await writeFile(path.join(assetRoot, "assets/prop-v2.glb"), v2Bytes);
+    const validAdopt = await cs1.dispatchVerifiedAssetAdoption({
+      operationId: "op-adopt-valid",
+      projectSessionEpoch: 1,
+      expectedDocumentRevision: 0,
+      slotId: "hero-prop",
+      assetId: "intake-prop-v2",
+      adoptedPath: "assets/prop-v2.glb",
+      contentHash: v2Hash,
+      verificationSource: "asset_service_intake",
+    });
+    expect(validAdopt.result.status).toBe("accepted");
+    expect(validAdopt.snapshot.documentView.assetSlots[0]?.adoptedHash).toBe(v2Hash);
+    cs1.close();
+
+    // Reopen session from disk -> undo & redo verified adoption works across restart!
+    const cs2 = await openIntakeSession();
+    expect(cs2.getSnapshot().documentView.assetSlots[0]?.adoptedHash).toBe(v2Hash);
+    const undone = await cs2.undo(1);
+    expect(undone.result.status).toBe("accepted");
+    expect(undone.snapshot.documentView.assetSlots[0]?.adoptedHash).toBe(v1Hash);
+    const redone = await cs2.redo(1);
+    expect(redone.result.status).toBe("accepted");
+    expect(redone.snapshot.documentView.assetSlots[0]?.adoptedHash).toBe(v2Hash);
+    cs2.close();
   });
 });

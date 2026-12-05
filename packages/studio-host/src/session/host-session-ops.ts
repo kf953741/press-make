@@ -176,10 +176,20 @@ export async function createCreatorCheckpointOp(
         for (const [key, value] of Object.entries(configDraft.values)) {
           if (baseValues[key] !== value) tuningPatch[key] = value;
         }
-        const editableDocument = snapshot.documentView.entities.length
-          ? PersistedEditableDocumentSchema.parse({ schemaVersion: 1,
+        const hasEditableDocPayload =
+          snapshot.documentView.entities.length > 0 ||
+          Boolean(snapshot.documentView.artRecipeId) ||
+          snapshot.documentView.assetSlots.length > 0;
+        const editableDocument = hasEditableDocPayload
+          ? PersistedEditableDocumentSchema.parse({
+              schemaVersion: 1,
               ...(snapshot.documentView.cameraEntityId ? { cameraEntityId: snapshot.documentView.cameraEntityId } : {}),
-              entities: snapshot.documentView.entities, entityPatchOverlay: {} }) : undefined;
+              ...(snapshot.documentView.artRecipeId ? { artRecipeId: snapshot.documentView.artRecipeId } : {}),
+              entities: snapshot.documentView.entities,
+              ...(snapshot.documentView.assetSlots.length > 0 ? { assetSlots: snapshot.documentView.assetSlots } : {}),
+              entityPatchOverlay: {},
+            })
+          : undefined;
         if (!Object.keys(tuningPatch).length && !editableDocument) throw new Error("No declared parameter or object changes to promote");
         return { snapshot, turn: bridge.promoteDocumentToRevision({ ctx, tuningPatch,
           ...(editableDocument ? { editableDocument } : {}), ...(req.label ? { label: req.label } : {}),
@@ -247,14 +257,21 @@ export async function createCreatorCheckpointOp(
           `${JSON.stringify(configDraft, null, 2)}\n`,
           "utf8",
         );
-        if (Object.keys(entityPatchOverlay).length > 0 || documentView.entities.length > 0) {
+        if (
+          Object.keys(entityPatchOverlay).length > 0 ||
+          documentView.entities.length > 0 ||
+          Boolean(documentView.artRecipeId) ||
+          documentView.assetSlots.length > 0
+        ) {
           await writeFile(
             path.join(tmpDir, "src", "editable-document.json"),
             `${JSON.stringify(
               {
                 schemaVersion: 1,
-                cameraEntityId: documentView.cameraEntityId,
+                ...(documentView.cameraEntityId ? { cameraEntityId: documentView.cameraEntityId } : {}),
+                ...(documentView.artRecipeId ? { artRecipeId: documentView.artRecipeId } : {}),
                 entities: documentView.entities,
+                ...(documentView.assetSlots.length > 0 ? { assetSlots: documentView.assetSlots } : {}),
                 entityPatchOverlay,
               },
               null,
