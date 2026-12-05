@@ -284,7 +284,7 @@ export class DesktopAiRuntime {
       {
         getSettings: () => this.getSettings(),
         getCachedSettings: () => this.cachedSettings,
-        codexProbe: this.codexProbe,
+        getProbeState: () => this.codexProbe,
       },
       opts,
     );
@@ -356,7 +356,7 @@ export class DesktopAiRuntime {
       {
         getSettings: () => this.getSettings(),
         getCachedSettings: () => this.cachedSettings,
-        claudeProbe: this.claudeProbe,
+        getProbeState: () => this.claudeProbe,
       },
       opts,
     );

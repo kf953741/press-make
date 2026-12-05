@@ -365,7 +365,7 @@ export async function probeCodexWithCache(
   deps: {
     getSettings: () => Promise<AiSettings>;
     getCachedSettings: () => AiSettings | null;
-    codexProbe: CliProbeState<CodexDiscoveryStatus>;
+    getProbeState: () => CliProbeState<CodexDiscoveryStatus>;
   },
   opts?: { binaryPath?: string; forceRefresh?: boolean },
 ): Promise<CodexDiscoveryStatus> {
@@ -374,14 +374,14 @@ export async function probeCodexWithCache(
   const binaryPath = opts?.binaryPath ?? savedPath;
   const probe = () => probeCodexStatus(binaryPath ? { binaryPath } : undefined);
   if (binaryPath !== savedPath) return probe();
-  return probeCli(deps.codexProbe, opts?.forceRefresh || Boolean(opts?.binaryPath), probe);
+  return probeCli(deps.getProbeState(), opts?.forceRefresh || Boolean(opts?.binaryPath), probe);
 }
 
 export async function probeClaudeCodeWithCache(
   deps: {
     getSettings: () => Promise<AiSettings>;
     getCachedSettings: () => AiSettings | null;
-    claudeProbe: CliProbeState<ClaudeCodeDiscoveryStatus>;
+    getProbeState: () => CliProbeState<ClaudeCodeDiscoveryStatus>;
   },
   opts?: { binaryPath?: string; forceRefresh?: boolean },
 ): Promise<ClaudeCodeDiscoveryStatus> {
@@ -390,7 +390,7 @@ export async function probeClaudeCodeWithCache(
   const binaryPath = opts?.binaryPath ?? savedPath;
   const probe = () => probeClaudeCodeStatus(binaryPath ? { binaryPath } : undefined);
   if (binaryPath !== savedPath) return probe();
-  return probeCli(deps.claudeProbe, opts?.forceRefresh || Boolean(opts?.binaryPath), probe);
+  return probeCli(deps.getProbeState(), opts?.forceRefresh || Boolean(opts?.binaryPath), probe);
 }
 
 export async function probeAcpAgentWithCache(
