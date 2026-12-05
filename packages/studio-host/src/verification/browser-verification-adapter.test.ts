@@ -510,6 +510,11 @@ describe("Production Playwright Verification Adapter & CAS Persistent Signed Evi
       expect(cachedRun.browserEvidence?.reusedFromCache).toBe(true);
       expect(spyDriver.runMilestones).not.toHaveBeenCalled();
       await expect(scheduler.executePlan({
+        suite, contentIdentity, seed: 43,
+        planInput: { impactScopes: ["behavior_code"], moduleContracts: [] },
+        browserDriver,
+      })).rejects.toThrow(/trace seed does not match/);
+      await expect(scheduler.executePlan({
         suite,
         contentIdentity: { ...contentIdentity, artifactDigest: sha256Hex("different artifact") },
         seed: 42,

@@ -166,11 +166,13 @@ function buildLanFeedbackOverlayScript(config: {
     const entityId = (typeof snap.focusedEntityId === "string" && snap.focusedEntityId.trim())
       ? snap.focusedEntityId.trim()
       : ((typeof snap.entityId === "string" && snap.entityId.trim()) ? snap.entityId.trim() : CFG.defaultEntityId);
-    const tick = (typeof snap.tick === "number" && Number.isFinite(snap.tick)) ? Math.max(0, Math.floor(snap.tick)) : 0;
-    const elapsedSec = (typeof snap.elapsedSec === "number" && Number.isFinite(snap.elapsedSec))
-      ? Math.max(0, snap.elapsedSec)
-      : Number((tick / 60).toFixed(4));
-    const phase = (typeof snap.phase === "string" && snap.phase.trim()) ? snap.phase.trim() : "playing";
+    const replayBookmark = {
+      ...(Number.isSafeInteger(snap.tick) && snap.tick >= 0 ? { tick: snap.tick } : {}),
+      ...(Number.isFinite(snap.elapsedSec) && snap.elapsedSec >= 0 && snap.elapsedSec <= 86400
+        ? { elapsedSec: snap.elapsedSec } : {}),
+      ...(typeof snap.phase === "string" && snap.phase.trim() && snap.phase.trim().length <= 64
+        ? { phase: snap.phase.trim() } : {}),
+    };
     const deviceProfile = CFG.defaultDeviceProfile;
     return {
       projectId: CFG.projectId,
@@ -179,12 +181,7 @@ function buildLanFeedbackOverlayScript(config: {
       artifactDigest: CFG.artifactDigest,
       sceneId,
       ...(entityId ? { entityId } : {}),
-      replayBookmark: {
-        tick,
-        elapsedSec,
-        milestone: "core_action",
-        phase,
-      },
+      ...(Object.keys(replayBookmark).length ? { replayBookmark } : {}),
       deviceProfile,
     };
   }
@@ -199,7 +196,7 @@ function buildLanFeedbackOverlayScript(config: {
       artifactDigest: live.artifactDigest,
       sceneId: (opts && opts.sceneId) || live.sceneId,
       ...((opts && opts.entityId) || live.entityId ? { entityId: (opts && opts.entityId) || live.entityId } : {}),
-      replayBookmark: live.replayBookmark,
+      ...(live.replayBookmark ? { replayBookmark: live.replayBookmark } : {}),
       deviceProfile: (opts && opts.deviceProfile) || live.deviceProfile,
       category: (opts && opts.category) || "feel_issue",
       note: String((opts && opts.note) || "").trim(),

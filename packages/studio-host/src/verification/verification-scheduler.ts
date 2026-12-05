@@ -466,6 +466,9 @@ export class VerificationScheduler {
     readonly signal?: AbortSignal;
   }): Promise<{ readonly evidence: VerificationEvidenceRecord; readonly cacheHit: boolean }> {
     const selectedSpecs = selectSuiteMilestones(params.suite, params.task.milestones);
+    if (selectedSpecs.some((spec) => spec.applicable && spec.actionTrace.seed !== params.seed)) {
+      throw new Error("Verification action trace seed does not match the requested run seed");
+    }
     if (params.driver.artifactDigest && (
       params.contentIdentity.artifactDigest?.toLowerCase() !== params.driver.artifactDigest.toLowerCase() ||
       !params.contentIdentity.requirementVersion?.trim()

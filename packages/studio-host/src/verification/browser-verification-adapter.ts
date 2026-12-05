@@ -951,7 +951,7 @@ export function createPlaywrightVerificationDriver(
               });
 
               const scene = spec.sceneId ?? startSceneId;
-              const navUrl = `${server!.baseUrl}/?seed=${spec.actionTrace.seed}&scene=${encodeURIComponent(scene)}`;
+              const navUrl = `${server!.baseUrl}/?seed=${seed}&scene=${encodeURIComponent(scene)}`;
               await page.goto(navUrl, { waitUntil: "domcontentloaded", timeout: bootTimeoutMs });
               await page.waitForFunction(
                 () => {

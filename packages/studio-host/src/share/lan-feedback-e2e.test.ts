@@ -308,6 +308,21 @@ describe("Real HTTP LAN Feedback Server & Mobile Playwright E2E Closed Loop", ()
           entityId: "main-camera",
         });
         expect((liveCaptured?.replayBookmark as { tick?: number })?.tick).toBe(6);
+        expect(liveCaptured?.replayBookmark).not.toHaveProperty("milestone");
+        const uncaptured = await page.evaluate(() => {
+          const host = window as unknown as {
+            __PRESSMAKE__?: unknown;
+            __PRESSMAKE_FEEDBACK__?: { captureState: () => Record<string, unknown> };
+          };
+          const game = host.__PRESSMAKE__;
+          delete host.__PRESSMAKE__;
+          try {
+            return host.__PRESSMAKE_FEEDBACK__?.captureState();
+          } finally {
+            host.__PRESSMAKE__ = game;
+          }
+        });
+        expect(uncaptured).not.toHaveProperty("replayBookmark");
 
         // Open non-blocking mobile feedback overlay and submit via real UI click -> real HTTP POST!
         await page.click('[data-pm-feedback-trigger="true"]');
