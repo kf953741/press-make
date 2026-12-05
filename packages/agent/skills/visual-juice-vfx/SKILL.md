@@ -1,6 +1,6 @@
 ---
 name: visual-juice-vfx
-description: Design and verify event-driven game feedback through surface effects, animation, camera, sound, and HUD cues with reduced-motion support.
+description: Design and verify event-driven game feedback through surface effects, zero-network procedural juice/audio, 3-shot camera staging, animation, and HUD cues with reduced-motion support.
 ---
 
 # Visual Juice & Event-Driven Contact VFX
@@ -22,16 +22,18 @@ const landingContact = {
 } as const;
 ```
 
+- **Zero-network craft juice baseline**: Route canonical simulation/contact events (`drift_start`, `boost_burst`, `collision_thud`, `clay_sculpt_tick`, `gear_lock_click`, `puzzle_solve_chime`, `error_jam_buzz`) into procedural audio synthesis, pooled micro-particles, damped trauma shake, and selective hit-stop so v1 feels alive offline with zero external audio assets.
+- **3-shot camera staging**: Transition deterministically across `opening` → `core_action` → `climax_result` shots with desktop 16:9 and portrait 9:16 HUD safe frames so bursts and focal silhouettes never clip under UI overlays.
 - **Carving or sliding** leaves a surface-aligned trail and produces spray and sound proportional to speed and slip. Let continuous effects decay when contact ends.
 - **Boosting** adds a short ignition cue and a speed-dependent trail. Leave the target and the path ahead visible throughout the action.
 - **Landing** drives pose compression, a brief surface burst, and a low-frequency impact scaled to vertical impact speed.
 - **Heavy hits** can use a brief pause and a damped camera impulse when the cue helps the player read the outcome.
 - **Goals and rescues** use a clear HUD change, a local burst, and a distinct audio cue.
 
-Reuse bounded pools for particles and trails. Reset their state on restart and detach subscriptions when a scene ends.
+Reuse bounded pools for particles and trails. Reset state on restart, detach subscriptions, and strictly dispose GPU resources and Web Audio nodes when a scene ends.
 
 ## Inspect the action frame
 
 Run `pressmake_playtest_candidate` and compare the before and after frames at desktop and portrait sizes. Check the subject silhouette, the active goal, hazard telegraphs, and the sightline through the center of the screen. Adjust placement, timing, and size until effects read at the gameplay camera. Keep background and effect contrast subordinate to interactive objects.
 
-Match effects to the project's `artDirection` palette. Honor reduced-motion settings by removing camera roll, rapid field-of-view changes, motion blur, and screen shake. Honor reduced-flash settings and preserve essential feedback through color, shape, position, and sound.
+Match effects to the project's `artDirection` / `ArtRecipe` palette. Honor reduced-motion settings by removing camera roll, rapid field-of-view changes, motion blur, and screen shake. Honor reduced-flash settings and preserve essential feedback through color, shape, position, and sound.

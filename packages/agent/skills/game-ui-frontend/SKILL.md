@@ -7,7 +7,8 @@ description: Game UI, HUD hierarchy, typography, desktop 16:9 and mobile 9:16 re
 
 ## Visual Hierarchy & Restraint
 - Let the game canvas dominate 85%+ of the viewport. Keep HUD elements compact, high-contrast, and anchored cleanly to screen edges with safe padding (`>= 12px`).
-- Establish a deliberate typography pairing and cohesive color palette (dark translucent backing pills with crisp light text, or sunlit parchment badges matching the world theme). Never let raw unstyled browser buttons float over gameplay.
+- Establish a deliberate typography pairing and cohesive color palette aligned with the active `ArtRecipe.hudTypography` and `ArtRecipe.palette` (dark translucent backing pills with crisp light text, or sunlit ceramic parchment badges matching the world theme). Never let raw unstyled browser buttons float over gameplay.
+- Keep HUD overlays strictly inside the safe top/bottom insets declared for `createCraftCameraStager` (`computeCraftCameraSafeFrame`) so neither desktop 16:9 nor mobile 9:16 HUD pills ever occlude the focal subject or `opening` / `core_action` / `climax_result` shots.
 - Title overlay must show: game title, 1-line objective/controls hint, and a clear, large, clickable **Start / Play** button (`data-pressmake-start` or clear `Start` label) centered cleanly with zero horizontal overflow. For new games when image generation is available, back the title screen with a generated atmospheric key-art poster (`./assets/title-backdrop.png`) behind a tasteful gradient scrim so the entry screen feels like a finished indie release rather than a bare CSS box.
 
 ## Dual-Viewport Guarantee (`1280x720` Desktop & `390x844` Mobile)

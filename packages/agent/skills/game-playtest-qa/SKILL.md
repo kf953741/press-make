@@ -18,7 +18,8 @@ description: Verify player actions, deep gameplay loops, upgrades, win/fail scre
 5. Always `close` the session when finished.
 
 ## Visual & Contract Standards
-- Judge composition, hero silhouette, legibility, visible payoff, and mobile reachability from real rendered frames—never rely on numeric scores alone.
+- Judge composition, hero silhouette, legibility, visible payoff, and mobile reachability from real rendered frames across `opening`, `core_action`, and `climax_result` shots—never rely on numeric scores alone.
+- When the game uses `RuntimeSession`, confirm fixed `ReplayBookmark`s (`initial`, `core_action`, `success`) replay deterministically and that live `editableProps` / `tuningKeys` / `assetSlotId` edits stay intact without breaking colliders or feel.
 - Keep `window.__PRESSMAKE__` snapshot phases (`menu`, `playing`, `paused`, `upgrade`, `cleared`, `failed`), deterministic seed/restart, clean console, zero horizontal overflow, and post-input audio unlock intact. Fix the highest-impact defect and replay.
 - For pointer-locked games, expose the real pause-overlay restart button with `data-pm-action="restart"` and keep it reachable when the browser releases the pointer.
 - Use the host playtest tool to validate and build the candidate. Shell Node versions differ and can reject TypeScript loader flags or TypeScript-only syntax before the game runs.

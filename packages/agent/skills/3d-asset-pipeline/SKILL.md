@@ -1,9 +1,13 @@
 ---
 name: 3d-asset-pipeline
-description: Normalize, rig, light and verify 3D actors and props using grounded pivots, named sockets and GLB checks.
+description: Normalize, rig, light and verify 3D actors and props using ArtRecipe craft v1, reversible assetSlotId slots, grounded pivots, named sockets and GLB checks.
 ---
 
 # 3D Scene, Lighting & Actor Normalization Pipeline
+
+## 0. Visual Reference → Local Craft v1 → Reversible `assetSlotId` Stage Slots
+- **Ship authored v1 before waiting on 3D generation**: Align with visual references and pick one of the 4 `ArtRecipe` families (`sunlit-craft-ceramic`, `kinetic-arcade-coastal`, `tactile-clockwork-diorama`, `atmospheric-twilight-noir`), dressing initial playable silhouettes with zero-network local procedural materials (micro-grain, roughness variation, rim accent, sky backdrop, and low-capability software fallback) instead of flat grayboxes.
+- **Async Hero adoption without breaking gameplay**: Queue `pressmake_generate_3d_model` (`waitSeconds: 0`) while finishing gameplay, collect via `resume_media` (`waitSeconds: 0`), run `pressmake_inspect_glb` + `pressmake_process_3d_actor`, and bind the runtime GLB to a stable `assetSlotId` in `src/assets.manifest.json` and the stage document. Swapping or undoing a Hero visual slot must keep colliders, physics tuning, sockets, and gameplay feel untouched.
 
 ## 1. Never Drop Unrigged Statues as Hero Characters
 - Verify humanoid motion with the authored bone contract, the engine's pose controls and inverse kinematics for grounded feet.
@@ -29,7 +33,7 @@ description: Normalize, rig, light and verify 3D actors and props using grounded
   - **Driver species & archetype**: state human chibi racer (cute anime human face, racing helmet with stripe, goggles/visor, racing suit, gloved hands) vs. animal/mascot ONLY when the creator explicitly requests a mascot — never silently turn human racers into animals or ducks.
   - **Head-to-body ratio & silhouette**: use an expressive chibi proportion (~`1:2` to `1:2.5` head-to-body) with bold helmet/visor color contrast so the racer reads clearly at gameplay camera distance.
   - **Seated pose & rear chase visibility**: seat the driver upright in the open cockpit with hands gripping the steering wheel and head, helmet, and shoulders rising cleanly above the backrest so the driver is unmistakably visible from BOTH the 3/4 menu view and the rear chase camera (never hidden behind an oversized wing, seatback, or UI title scrim).
-- **Shared-Asset Opponent Fleet Reuse (Zero Primitive-Blob Rivals)**: Clone and reuse the processed shared vehicle GLB (or a dedicated processed rival GLB of matching material craft) across AI opponents with distinct racing numbers, livery trim, or helmet colors while preserving baked PBR textures. Never fall back to untextured ellipsoids, capsules, or primitive-blob opponents.
+- **Shared-Asset Opponent Fleet Reuse (Zero Primitive-Blob Rivals)**: Clone and reuse the processed shared vehicle GLB (or a dedicated processed rival GLB of matching material craft) across AI opponents with distinct racing numbers, livery trim, or helmet colors while preserving baked PBR textures via the engine's decoupled driving/world-dressing capability helpers. Never fall back to untextured ellipsoids, capsules, or primitive-blob opponents.
 
 ## 5. Humanoid Fighters, Rigid Handheld Gear & Melee Combat Feel
 - **Rigid Weapon & Shield Bone Binding (Zero Rubberizing)**: During humanoid auto-rigging (`process_actor_glb.py --rigid-attachments`, enabled by default for `humanoid_actor` auto-rigging), bind handheld weapons (sword/mace/axe/spear/staff/wand/hammer/dagger/club/gun/rifle/bow) **100% rigidly** to `hand_item_r` (`hand_r` fallback) and shields/bucklers/aegises **100% rigidly** to `hand_item_l` / `lowerarm_l`, recording bindings in `.actor.json` (`rigidAttachments`). At runtime, mount swappable gear via `controller.attachRigidEquipment("hand_item_r" | "hand_item_l" | "lowerarm_l" | "backpack_socket", mesh, offset)` so blades and shields never bend or stretch during swings.

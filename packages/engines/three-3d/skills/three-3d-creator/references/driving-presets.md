@@ -8,6 +8,8 @@ triggers: [drive, driving, drift, racing, racer, race, kart, car, road, street, 
 
 Use only when the brief is actually about vehicles. These are NOT defaults for non-driving games.
 
+> **New architecture preference**: Prefer composing driving works with `createRuntimeSession` + `@pressmake/three-runtime/capabilities/action-driving` (`createDrivingPhysicsCapability`, `createFollowCamera3CCapability`, `createDriftFeedbackCapability`, `createActionDrivingCraftSuite`, `mountSeatedDriver`, `cloneHeroAssetForOpponent`, `createStylizedChibiDriver`, `createSignatureEffects`) and `@pressmake/three-runtime/capabilities` (`createKitbashDressing` / world-dressing) so vehicles, rivals, and coastal/circuit props stay cleanly decoupled from generic presentation kernels and gain automatic local procedural materials, 3-shot `opening`/`core_action`/`climax_result` framing, and Web Audio juice. Legacy `/hero-presentation` and `/scene-dressing` re-exports in the reference recipes below remain 100% supported.
+
 ## A. Coastal Drive (`stylized-cel`, `theme="coastal"`)
 
 ```ts
