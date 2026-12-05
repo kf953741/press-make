@@ -1,3 +1,7 @@
+> **历史交付记录｜自 2026-12-05 起归档**
+>
+> 本文保留原始计划、历史交付与验收证据；其中“定稿”“完成”“签发”等仅适用于记录中的版本，不再作为当前路线或新增实现的约束。当前有效架构与路线请看 [docs/ARCHITECTURE-MVP.md](ARCHITECTURE-MVP.md) 与 [docs/adr/README.md](adr/README.md)。
+
 # Press Make — Stage 3 自我迭代路线图（M9 · M10 · M11）
 
 > 在 Stage 2（M6 / M7 / M8，commit `17c3210`）完成持久化对话、CAS 代码级 Diff、纯 Node 素材工坊、单文件离线 HTML 导出与本地 stdio MCP Server 之后，基于对 **OhMyGame**、**OpenGame**、**Makko AI**、**Rosebud AI** 与 **Ludo.ai** 的进一步深度对比分析，制定 Stage 3 三大超越里程碑。

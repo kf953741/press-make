@@ -1,3 +1,7 @@
+> **历史交付记录｜自 2026-12-05 起归档**
+>
+> 本文保留原始计划、历史交付与验收证据；其中“定稿”“完成”“签发”等仅适用于记录中的版本，不再作为当前路线或新增实现的约束。当前有效架构与路线请看 [docs/ARCHITECTURE-MVP.md](ARCHITECTURE-MVP.md) 与 [docs/adr/README.md](adr/README.md)。
+
 # Press Make — Stage 1.5 · M2 实施清单（第一性原理升级版）
 
 > 基线：Stage 1.5 M1 已签发（`main@9ea225a` / 文档 `1bbfa56`；Windows x64 Run `46144078661` 62/62 单测 + 22/22 冒烟全绿；macOS arm64 61/61 单测 + 22/22 DMG 冒烟全绿）。

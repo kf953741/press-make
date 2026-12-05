@@ -1,3 +1,7 @@
+> **历史交付记录｜自 2026-12-05 起归档**
+>
+> 本文保留原始计划、历史交付与验收证据；其中“定稿”“完成”“签发”等仅适用于记录中的版本，不再作为当前路线或新增实现的约束。当前有效架构与路线请看 [docs/ARCHITECTURE-MVP.md](ARCHITECTURE-MVP.md) 与 [docs/adr/README.md](adr/README.md)。
+
 # Press Make — Stage 1.5 双平台（macOS + Windows）实施计划（定稿）
 
 > 审定记录：与 Codex GPT（`gpt-6.2-sol`, `xhigh`）联合审定通过，基于 Stage 1 工程基线 `0e632ff`。
