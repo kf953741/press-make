@@ -1,0 +1,343 @@
+import { randomUUID } from "node:crypto";
+import {
+  formatDirectorSpecPromptBlock,
+  formatQuestionnaireAnswers,
+} from "@pressmake/protocol";
+import {
+  LedgerConflictError,
+  readDesignConstraintsFromSourceRev,
+  removeUnapprovedInitialLocks,
+  resolveInvokedSkills,
+  type TurnExecutionResult,
+} from "@pressmake/core";
+import { startDirectorArtwork } from "../director-artwork.js";
+import { formatArtDirectionHint } from "../../project-lifecycle.js";
+import {
+  SubmitAgentTurnRequestSchema,
+  type SubmitAgentTurnRequest,
+} from "../../rpc.js";
+import {
+  PlanStaleError,
+  type BuiltInteractiveCandidate,
+  type SimulateGameRequest,
+  type StudioHostOpsContext,
+  type StudioPlaySessionActionResult,
+} from "../types.js";
+import {
+  bindInitialBlankProjectPolicyForTurnOp,
+  requireApprovedPlanOp,
+  resolveInitialTurnProject,
+  simulateCandidateWorkspaceOp,
+} from "./candidate-build.js";
+import {
+  createInTurnEvidenceCache,
+  recordVerifiedInlineImages,
+} from "./director-and-media.js";
+import { playtestCandidateWorkspaceOp } from "./playtest-evidence.js";
+import {
+  resolveHostToolSurface,
+  toCodingSkills,
+} from "./session-compaction.js";
+
+export async function submitAgentTurnOp(
+  host: StudioHostOpsContext,
+  rawReq: SubmitAgentTurnRequest,
+  turnOpts?: { turnToken?: string; toolSurface?: "unified" | "legacy" },
+): Promise<TurnExecutionResult> {
+  const toolSurface = resolveHostToolSurface(turnOpts?.toolSurface);
+  const req = SubmitAgentTurnRequestSchema.parse(rawReq);
+  if (req.approvedPlanId && !host.getActiveProject()) throw new PlanStaleError();
+  const ctx = host.requireProject();
+  host.assertNotClosing(ctx);
+  if (!req.approvedPlanId) host.assertMatchingProjectId(ctx, req.projectId, req.projectSessionId);
+  const turnToken = req.turnToken ?? turnOpts?.turnToken;
+  if (
+    req.approvedPlanId &&
+    turnToken &&
+    [...host.pendingWrites].some((write) => write.turnToken === turnToken)
+  ) {
+    throw new PlanStaleError();
+  }
+  return host.trackProjectWrite(ctx, turnToken, async (abortController) => {
+    const initialApproved = req.approvedPlanId ? requireApprovedPlanOp(host, ctx, req) : undefined;
+    if (
+      !req.approvedPlanId &&
+      req.expectedBaseSourceRev &&
+      req.expectedBaseSourceRev !== host.resolveCurrentSourceRev(ctx).sourceRev
+    ) {
+      throw new PlanStaleError();
+    }
+    if (ctx.needsRepair) {
+      throw new Error(`Project needs repair before AI edit: ${ctx.repairReason ?? "unknown"}`);
+    }
+    if (req.resumeFromCandidateSourceRev && req.resumeCandidateBaseline && req.authorizedRuleChangeIds?.length) {
+      const kind = req.expectedRevision === 0 ? "create" : "edit";
+      const now = Date.now();
+      return host.runOrchestratedTurn({
+        ctx,
+        kind,
+        turnToken,
+        abortController,
+        toolSurface,
+        recordVisibleChat: true,
+        visibleUserPrompt: req.originalPrompt ?? req.prompt,
+        resumeFromCandidateSourceRev: req.resumeFromCandidateSourceRev,
+        resumeCandidateBaseline: req.resumeCandidateBaseline,
+        authorizedRuleChangeIds: req.authorizedRuleChangeIds,
+        command: {
+          commandId: `studio-approve-${randomUUID()}`,
+          projectId: ctx.project.projectId,
+          expectedCasVersion: req.expectedCasVersion,
+          workerEpoch: ctx.ledger.getProjectSyncState(ctx.project.projectId)!.workerEpoch,
+          ...(kind === "create" ? { kind, expectedRevision: 0 } : { kind, expectedRevision: req.expectedRevision }),
+          prompt: req.prompt,
+          createdAt: new Date(now).toISOString(),
+          expiresAt: new Date(now + 120 * 60_000).toISOString(),
+        },
+      });
+    }
+    if (!host.codingSessionFactory) {
+      throw new Error("未配置 AI 引擎：请在设置中连接本机 Codex 或填写模型 API Key。");
+    }
+
+    const sync = ctx.ledger.getProjectSyncState(ctx.project.projectId);
+    const existingSnap =
+      sync && sync.previewRev !== null
+        ? (ctx.ledger.getSessionSnapshot(ctx.project.projectId, sync.previewRev) ?? undefined)
+        : undefined;
+    const currentBase = host.resolveCurrentSourceRev(ctx);
+    const sealedConstraints = await readDesignConstraintsFromSourceRev(ctx.store, currentBase.sourceRev);
+    const originalCreateRequest = req.originalPrompt ?? initialApproved?.plan.prompt ?? req.prompt;
+    const preparedPrompt = ctx.project.preparedOriginal && currentBase.revision === 0 &&
+      sealedConstraints?.creatorRequest === originalCreateRequest ? sealedConstraints.firstPlayablePrompt : undefined;
+    const turnPrompt = initialApproved?.plan.prompt ?? preparedPrompt ?? req.prompt;
+    const artDirectionHint = formatArtDirectionHint(sealedConstraints?.artDirection);
+    let skills = await host.listSkillsForProject(ctx);
+    let invoked = resolveInvokedSkills(
+      turnPrompt,
+      skills,
+      resolveInitialTurnProject(ctx.project, currentBase.revision, turnPrompt, artDirectionHint),
+      artDirectionHint ? { artDirectionHint } : undefined,
+    );
+    if (initialApproved && initialApproved.invokedSkillsFingerprint !== invoked.fingerprint) {
+      throw new PlanStaleError();
+    }
+    const revisionMatches = sync !== null && (sync.previewRev ?? 0) === req.expectedRevision;
+    const casMatches = sync !== null && sync.casVersion === req.expectedCasVersion;
+    abortController.signal.throwIfAborted();
+    if (
+      revisionMatches &&
+      casMatches &&
+      !ctx.project.preparedOriginal &&
+      ctx.project.skeletonId === "blank" &&
+      (ctx.project.engineId === "three-3d" || ctx.project.engineId === "godot-4") &&
+      !ctx.project.lookPreset &&
+      !ctx.project.sceneAuditPolicy &&
+      sync?.previewRev === null &&
+      originalCreateRequest.trim().length > 0
+    ) {
+      await bindInitialBlankProjectPolicyForTurnOp(
+        host,
+        ctx,
+        originalCreateRequest,
+        artDirectionHint,
+        { expectedCasVersion: req.expectedCasVersion, signal: abortController.signal },
+      );
+      invoked = resolveInvokedSkills(
+        turnPrompt,
+        skills,
+        ctx.project,
+        artDirectionHint ? { artDirectionHint } : undefined,
+      );
+    }
+
+    const evidenceCache = createInTurnEvidenceCache();
+    const turnPlaySessionIds = new Set<string>();
+    const playSessionLifetime = new AbortController();
+    let interactiveOrder = 0;
+    const retainCandidate = (workspaceDir: string | undefined) => {
+      if (!turnToken || !sync || req.expectedRevision !== 0 || !workspaceDir || workspaceDir === ctx.canonicalWorkspaceDir) {
+        return undefined;
+      }
+      const order = ++interactiveOrder;
+      return (candidate: BuiltInteractiveCandidate) => host.offerInteractiveCandidate(ctx, {
+        ...candidate, order, turnToken, casVersion: currentBase.casVersion, workerEpoch: sync.workerEpoch,
+      });
+    };
+    const pendingPlaySessionActions = new Set<Promise<StudioPlaySessionActionResult>>();
+    const cleanupTurnPlaySessions = async () => {
+      playSessionLifetime.abort();
+      await Promise.allSettled([...pendingPlaySessionActions]);
+      const ids = [...turnPlaySessionIds];
+      turnPlaySessionIds.clear();
+      const manager = host.getPlaySessionManager();
+      await Promise.allSettled(ids.map((id) => manager?.close({ sessionId: id })));
+      await Promise.allSettled(ids.map((id) => host.cleanupPlaySessionTmpDir(id)));
+      await Promise.allSettled([...host.playSessionTmpPendingCleanup]);
+    };
+    const onAbortPlaySessions = () => {
+      if (turnToken) host.discardInteractiveCandidate(turnToken);
+      void cleanupTurnPlaySessions();
+    };
+    abortController.signal.addEventListener("abort", onAbortPlaySessions, { once: true });
+    const artwork = preparedPrompt && sealedConstraints && revisionMatches && casMatches
+      ? startDirectorArtwork({ host, ctx, constraints: sealedConstraints, turnToken, signal: abortController.signal })
+      : undefined;
+    const preparePreviewSnapshot = currentBase.revision === 0
+      ? async (workspaceDir: string) => {
+          await artwork?.apply(workspaceDir);
+          await removeUnapprovedInitialLocks(workspaceDir, sealedConstraints, req.authorizedRuleChangeIds);
+        }
+      : artwork?.apply;
+    try {
+      const session = await host.codingSessionFactory!({
+        project: ctx.project,
+        workspaceDir: ctx.canonicalWorkspaceDir,
+        toolSurface,
+        ...(turnToken ? { turnToken } : {}),
+        ...(existingSnap ? { initialSnapshot: existingSnap } : {}),
+        ...(host.simulateGame ? {
+          simulateGame: (opts: SimulateGameRequest) => simulateCandidateWorkspaceOp(host, {
+            ...opts,
+            signal: opts.signal ? AbortSignal.any([opts.signal, abortController.signal]) : abortController.signal,
+          }),
+        } : {}),
+        playtestCandidate: (opts) => {
+          const retainBootedCandidate = retainCandidate(opts?.candidateWorkspaceDir);
+          return playtestCandidateWorkspaceOp(host, {
+            candidateWorkspaceDir: opts?.candidateWorkspaceDir ?? ctx.canonicalWorkspaceDir,
+            ...(opts?.seed !== undefined ? { seed: opts.seed } : {}),
+            ...(opts?.sceneId ? { sceneId: opts.sceneId } : {}),
+            ...(opts?.viewports ? { viewports: opts.viewports } : {}),
+            ...(turnToken ? { turnToken } : {}),
+            trustedCreatorRequest: sealedConstraints?.creatorRequest ?? originalCreateRequest,
+            ...(initialApproved?.plan.directorSpec?.verificationChecklist?.length
+              ? { approvedDirectorChecklist: initialApproved.plan.directorSpec.verificationChecklist }
+              : {}),
+            signal: opts?.signal ? AbortSignal.any([opts.signal, abortController.signal]) : abortController.signal,
+            ...(preparePreviewSnapshot ? { prepareSnapshot: preparePreviewSnapshot } : {}),
+            ...(retainBootedCandidate ? { retainBootedCandidate } : {}),
+            onVerifiedEvidence: (verified) => evidenceCache.recordVerifiedEvidence(verified),
+          });
+        },
+        playSession: (args) => {
+          const onCandidate = args.action === "open" ? retainCandidate(args.candidateWorkspaceDir) : undefined;
+          const pending = host.handlePlaySessionAction(
+            {
+              ...args,
+              ...(args.action === "open"
+                ? { candidateWorkspaceDir: args.candidateWorkspaceDir ?? ctx.canonicalWorkspaceDir }
+                : {}),
+            },
+            {
+              sessionIds: turnPlaySessionIds,
+              signal: playSessionLifetime.signal,
+              ...(preparePreviewSnapshot ? { beforeBuild: preparePreviewSnapshot } : {}),
+              ...(onCandidate ? { onCandidate } : {}),
+            },
+          );
+          pendingPlaySessionActions.add(pending);
+          return pending.finally(() => { pendingPlaySessionActions.delete(pending); });
+        },
+      });
+      if (initialApproved) {
+        skills = await host.listSkillsForProject(ctx);
+        const rechecked = resolveInvokedSkills(
+          turnPrompt,
+          skills,
+          ctx.project,
+          artDirectionHint ? { artDirectionHint } : undefined,
+        );
+        if (rechecked.fingerprint !== initialApproved.invokedSkillsFingerprint) throw new PlanStaleError();
+        invoked = rechecked;
+      }
+      abortController.signal.throwIfAborted();
+      host.assertNotClosing(ctx);
+      const approved = req.approvedPlanId ? requireApprovedPlanOp(host, ctx, req) : undefined;
+      const selectedObject = approved ? approved.selectedObject : req.selectedObject;
+      const approvedPlanContext = approved
+        ? [
+            "Implement this creator-approved plan.",
+            approved.plan.title,
+            approved.plan.summary,
+            formatDirectorSpecPromptBlock(approved.plan.directorSpec),
+            ...approved.plan.steps.map((step, index) => `${index + 1}. ${step.title} — ${step.detail}`),
+            formatQuestionnaireAnswers(approved.questionnaireAnswers, approved.questionnaireQuestions),
+          ].filter(Boolean).join("\n")
+        : undefined;
+      const isInitialCreate = req.expectedRevision === 0;
+      const workerEpoch = ctx.ledger.getProjectSyncState(ctx.project.projectId)!.workerEpoch;
+      const res = await host.runOrchestratedTurn({
+        ctx,
+        kind: isInitialCreate ? "create" : "edit",
+        turnToken,
+        abortController,
+        sessionOverride: session,
+        recordVisibleChat: true,
+        ...(req.originalPrompt ? { visibleUserPrompt: req.originalPrompt } : {}),
+        ...(req.effortMode ? { effortMode: req.effortMode } : {}),
+        ...(req.verificationTrack ? { verificationTrack: req.verificationTrack } : {}),
+        toolSurface,
+        tryReuseVerifiedEvidence: (reuseReq) => evidenceCache.tryReuseVerifiedEvidence(reuseReq),
+        ...(isInitialCreate && ctx.project.skeletonId === "blank" && ctx.project.archetypeId
+          ? { originalRequest: originalCreateRequest } : {}),
+        skills: toCodingSkills(skills),
+        ...(invoked.block || artwork || preparedPrompt ? { extraSystemPromptBlocks: [
+          invoked.block,
+          preparedPrompt ? 'Once a small complete gameplay loop runs, use pressmake_verify with action "play_session" and sessionAction "open" (or pressmake_play_session with action "open") before adding optional polish. After opening, use real controls to exercise the primary action and restart. This makes the same build available for the creator to try.' : undefined,
+          artwork?.guidance,
+        ].filter(
+          (block): block is string => Boolean(block),
+        ) } : {}),
+        ...(artwork ? { applyReadyDirectorArtwork: artwork.apply } : {}),
+        ...(approvedPlanContext ? { approvedPlanContext } : {}),
+        ...(req.approvedPlanId ? { consumePlanId: req.approvedPlanId } : {}),
+        ...(req.authorizedRuleChangeIds ? { authorizedRuleChangeIds: req.authorizedRuleChangeIds } : {}),
+        ...(req.stageScreenshotDataUrl ? { stageScreenshotDataUrl: req.stageScreenshotDataUrl } : {}),
+        ...(req.userAttachments?.length ? { userAttachments: req.userAttachments } : {}),
+        ...(req.resumeFromCandidateSourceRev
+          ? { resumeFromCandidateSourceRev: req.resumeFromCandidateSourceRev }
+          : {}),
+        ...(req.resumeCandidateBaseline ? { resumeCandidateBaseline: req.resumeCandidateBaseline } : {}),
+        ...(req.resumeFailureContext ? { resumeFailureContext: req.resumeFailureContext } : {}),
+        maxAiRepairRounds: Math.min(2, req.maxAiRepairRounds ?? 2),
+        command: isInitialCreate
+          ? {
+              commandId: `studio-agent-${randomUUID().slice(0, 8)}`,
+              projectId: ctx.project.projectId,
+              expectedRevision: 0,
+              expectedCasVersion: req.expectedCasVersion,
+              workerEpoch,
+              kind: "create",
+              prompt: turnPrompt,
+              ...(req.verificationTrack ? { verificationTrack: req.verificationTrack } : {}),
+              createdAt: new Date().toISOString(),
+              expiresAt: new Date(Date.now() + 120 * 60_000).toISOString(),
+            }
+          : {
+              commandId: `studio-agent-${randomUUID().slice(0, 8)}`,
+              projectId: ctx.project.projectId,
+              expectedRevision: req.expectedRevision,
+              expectedCasVersion: req.expectedCasVersion,
+              workerEpoch,
+              kind: "edit",
+              prompt: turnPrompt,
+              ...(selectedObject ? { selectedObject } : {}),
+              ...(req.verificationTrack ? { verificationTrack: req.verificationTrack } : {}),
+              createdAt: new Date().toISOString(),
+              expiresAt: new Date(Date.now() + 120 * 60_000).toISOString(),
+            },
+      }).catch((err) => {
+        if (approved && err instanceof LedgerConflictError) throw new PlanStaleError();
+        throw err;
+      });
+      recordVerifiedInlineImages(host, res.generatedImages);
+      return res;
+    } finally {
+      abortController.signal.removeEventListener("abort", onAbortPlaySessions);
+      artwork?.close();
+      await cleanupTurnPlaySessions();
+      await evidenceCache.cleanup();
+    }
+  });
+}
