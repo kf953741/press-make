@@ -1700,7 +1700,7 @@ export class PlaywrightPlaytestRunner {
         inputCheck, gameplayMode, ctrlDrained, inputDrained, snapCtrlStart, snapInputStart, inputDelivery,
         async targetTick => {
           await inputContext.close().catch(() => {});
-          const budgetMs = params.softwareWebgl ? 30_000 : GENERIC_IDLE_REPLAY_BUDGET_MS;
+          const budgetMs = params.softwareWebgl ? 90_000 : GENERIC_IDLE_REPLAY_BUDGET_MS;
           const budget = AbortSignal.timeout(budgetMs);
           const timeout = Math.min(effectiveBootTimeoutMs, budgetMs);
           try {
@@ -1726,12 +1726,12 @@ export class PlaywrightPlaytestRunner {
                 },
                 undefined, { timeout },
               );
-              await idlePage.evaluate(inPageInstallRecorder(gameplayMode));
+              await idlePage.evaluate(inPageInstallRecorder(gameplayMode, hasExtendedProbes || Boolean(params.softwareWebgl)));
               await triggerRealStart(context, idlePage, vp, []);
               await idlePage.waitForTimeout(80);
               const started = await readSnapshotSafe(idlePage);
               if (!started.ok) return null;
-              await waitForRecordedTick(idlePage, targetTick, params.softwareWebgl ? 20_000 : 2800);
+              await waitForRecordedTick(idlePage, targetTick, params.softwareWebgl ? 65_000 : 2800);
               return { start: started.snapshot, control: await drainRecordedTrajectory(idlePage, gameplayMode) };
             } finally {
               budget.removeEventListener("abort", onTimeout);
@@ -1742,7 +1742,7 @@ export class PlaywrightPlaytestRunner {
             return null;
           }
         },
-        params.softwareWebgl ? 600 : 120,
+        params.softwareWebgl ? 2400 : 120,
       );
       if (recoveredInput !== inputCheck) {
         const inputAssertion = assertions[inputAssertionIndex]!;

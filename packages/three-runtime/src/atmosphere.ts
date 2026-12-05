@@ -116,7 +116,6 @@ export interface TieredRendererHandle {
   readonly backend: "webgl2" | "canvas2d";
   readonly degraded: boolean;
   readonly degradedReason: string | null;
-  readonly software?: boolean;
   readonly renderer: THREE.WebGLRenderer | null;
   readonly canvas: HTMLCanvasElement;
   readonly ctx2d: CanvasRenderingContext2D | null;
@@ -137,7 +136,6 @@ export function createTieredRenderer(
   const exposure = opts?.exposure ?? 1.12;
   let renderer: THREE.WebGLRenderer | null = null;
   let degradedReason: string | null = null;
-  let software = false;
 
   const lowCore =
     typeof navigator !== "undefined" &&
@@ -149,13 +147,13 @@ export function createTieredRenderer(
       const canvas = document.createElement("canvas");
       const context = canvas.getContext("webgl2", { alpha: false, antialias: !lowCore, powerPreference: "high-performance" });
       if (context) {
-        software = isSoftwareWebGlContext(context);
+        const softwareRasterizer = isSoftwareWebGlContext(context);
         renderer = new THREE.WebGLRenderer({ canvas, context });
-        renderer.setPixelRatio(software ? 0.5 : Math.min(window.devicePixelRatio || 1, maxDpr));
+        renderer.setPixelRatio(softwareRasterizer ? 0.5 : Math.min(window.devicePixelRatio || 1, maxDpr));
         renderer.toneMapping = THREE.ACESFilmicToneMapping;
         renderer.toneMappingExposure = exposure;
         renderer.shadowMap.enabled = true;
-        renderer.shadowMap.type = software ? THREE.BasicShadowMap : THREE.PCFSoftShadowMap;
+        renderer.shadowMap.type = softwareRasterizer ? THREE.BasicShadowMap : THREE.PCFSoftShadowMap;
         renderer.outputColorSpace = THREE.SRGBColorSpace;
       } else degradedReason = "webgl2-context-unavailable";
     } catch (err) {
@@ -196,7 +194,6 @@ export function createTieredRenderer(
     backend: renderer ? "webgl2" : "canvas2d",
     degraded: !renderer,
     degradedReason,
-    software,
     renderer,
     canvas,
     ctx2d,

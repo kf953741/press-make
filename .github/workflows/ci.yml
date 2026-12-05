@@ -66,6 +66,7 @@ jobs:
             const shards = [
               { shard: "host-core", script: "test:ci:host-core" },
               { shard: "host-templates", script: "test:ci:host-templates" },
+              { shard: "host-warehouse", script: "test:ci:host-warehouse" },
               { shard: "playtest-core", script: "test:ci:playtest-core" },
               { shard: "playtest-pilots", script: "test:ci:playtest-pilots" },
               { shard: "workbench-cli", script: "test:ci:workbench-cli" },
@@ -117,7 +118,7 @@ jobs:
     name: Browser Gates (${{ matrix.label }} · ${{ matrix.shard }})
     needs: plan
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix:

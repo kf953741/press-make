@@ -1524,7 +1524,7 @@ export function inPageInstallRecorder(gameplayMode: GameplayVerificationMode, ex
           const prev = arr.length > 0 ? arr[arr.length - 1] : null;
           if (!prev || prev.tick !== s.tick || prev.phase !== s.phase) {
             arr.push(structuredClone(s));
-            if (arr.length > ${extendedReplay ? 1800 : 400}) arr.shift();
+            if (arr.length > ${extendedReplay ? 3000 : 400}) arr.shift();
           }
         }
       }

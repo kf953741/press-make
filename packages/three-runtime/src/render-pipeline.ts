@@ -1074,10 +1074,6 @@ export function createCinemaPostPipeline(
         restoreScreenTarget(originalAutoClear);
         renderer.render(scene, camera);
       }
-      if (softwareRasterizer && !contextLost) {
-        const gl = typeof renderer.getContext === "function" ? renderer.getContext() : null;
-        if (gl && typeof gl.finish === "function") gl.finish();
-      }
 
       // The simulation/shader dt may be fixed or clamped. Only an explicit
       // un-clamped sample or the interval between actual renders describes pacing.

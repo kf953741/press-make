@@ -271,7 +271,6 @@ describe("M9 — Multi-Genre Curated Playable Template Gallery", () => {
         { skeletonId: "reedlight-post", expectedEngine: "three-3d", expectedSceneId: "main" },
         { skeletonId: "alpine-drift", expectedEngine: "three-3d", expectedSceneId: "alpine-ridge" },
         { skeletonId: "sand-kite-rescue", expectedEngine: "three-3d", expectedSceneId: "dune-basin" },
-        { skeletonId: "toy-warehouse-night-race", expectedEngine: "three-3d", expectedSceneId: "main" },
       ])("scaffolds, validates, builds, playtests and exports $skeletonId", async (target) => {
       const playtest = new PlaywrightPlaytestRunner();
         const root = await makeTempDir(`pm-m9-${target.skeletonId}-`);

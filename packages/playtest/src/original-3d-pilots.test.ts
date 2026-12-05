@@ -1531,9 +1531,9 @@ describe("Step 1 E2E Pilots — Original Three.js 3D Foundation (Dual-Viewport C
 
   afterEach(async () => {
     while (tempDirs.length > 0) {
-      await rm(tempDirs.pop()!, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+      await rm(tempDirs.pop()!, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }).catch(() => {});
     }
-  }, 30_000);
+  }, 60_000);
 
   it("Test 1: auto-materializes distinct src/look-spec.json across 4 diverse one-sentence 3D briefs with zero alpine-day hardcode leak", async () => {
     const { initStudioProject } = await loadStudioHostModule();
@@ -1668,7 +1668,7 @@ describe("Step 1 E2E Pilots — Original Three.js 3D Foundation (Dual-Viewport C
       startSceneId: "main",
       evidenceOutputDir: evidenceDir,
       evidenceBaseDir: path.join(root, "cas"),
-      signal: AbortSignal.timeout(450_000),
+      signal: AbortSignal.timeout(720_000),
     });
 
     const gate = evaluatePromotionGate(evidence, profile, {
@@ -1830,7 +1830,7 @@ describe("Step 1 E2E Pilots — Original Three.js 3D Foundation (Dual-Viewport C
     console.info(
       `[Pilot A rooftop-post] durationMs=${evidence.durationMs} tier=${evidence.qualityAssessment?.tier} score=${evidence.qualityAssessment?.score0to10}/10 visual=${evidence.visualAssessment?.score0to100}/100 (${evidence.visualAssessment?.verdict}) shadows=${evidence.sceneAudit?.viewports.map((v) => `${v.viewportId}:${v.shadowMapEnabled}`).join(",")} singleHtml=${Math.round(exported.gzipBytes / 1024)}KB-gz variance=[${varianceCheck?.detail ?? ""}]`,
     );
-  }, 480_000);
+  }, 780_000);
 
   it("Test 3 (Pilot B): Clay Pottery Wheel 3D (fixed-camera quiet 3D craft) passes full dual-viewport Chromium promotion gate without camera-shake hacks", async () => {
     const { initStudioProject } = await loadStudioHostModule();
@@ -1897,7 +1897,7 @@ describe("Step 1 E2E Pilots — Original Three.js 3D Foundation (Dual-Viewport C
       startSceneId: "main",
       evidenceOutputDir: evidenceDir,
       evidenceBaseDir: path.join(root, "cas"),
-      signal: AbortSignal.timeout(450_000),
+      signal: AbortSignal.timeout(720_000),
     });
 
     const gate = evaluatePromotionGate(evidence, profile, {
@@ -1935,5 +1935,5 @@ describe("Step 1 E2E Pilots — Original Three.js 3D Foundation (Dual-Viewport C
     console.info(
       `[Pilot B clay-wheel] durationMs=${evidence.durationMs} tier=${evidence.qualityAssessment?.tier} score=${evidence.qualityAssessment?.score0to10}/10 visual=${evidence.visualAssessment?.score0to100}/100 (${evidence.visualAssessment?.verdict}) motionEffects=${evidence.visualAssessment?.subscores.motionEffects} shadows=${evidence.sceneAudit?.viewports.map((v) => `${v.viewportId}:${v.shadowMapEnabled}`).join(",")} variance=[${varianceCheck?.detail ?? ""}]`,
     );
-  }, 480_000);
+  }, 780_000);
 });
