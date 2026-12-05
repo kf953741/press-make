@@ -33,6 +33,7 @@ import {
 import { StudioHost } from "../host.js";
 import { IncrementalModuleCompiler } from "../session/incremental-module-compiler.js";
 import { CreatorSession, createMediaJobAndIntakeAssetVerifier } from "../session/creator-session.js";
+import { verifyCheckpointAssetBindings } from "../session/host-session-ops.js";
 import {
   VERIFICATION_MILESTONE_KINDS,
   VerificationScheduler,
@@ -2015,19 +2016,23 @@ describe("Phase 3 — 25-Round Long-Evolution Mixed-Edit Regression Defense", ()
       await host.closeProject();
     }
 
-    // 2. Verified asset intake adoption + tampered on-disk byte rejection + undo/redo across reopen
+    // 2. Verify adoption, undo/redo, and a cold start from the sealed source without a session journal.
     const intakeWs = path.join(root, "intake-ws");
-    const assetRoot = path.join(root, "intake-assets");
     await mkdir(path.join(intakeWs, "src"), { recursive: true });
-    await mkdir(path.join(assetRoot, "assets"), { recursive: true });
+    await mkdir(path.join(intakeWs, "assets"), { recursive: true });
     await writeFile(path.join(intakeWs, "src", "config.json"), canonicalJson({ schemaVersion: 1, specs: [], values: {} }));
 
     const v1Bytes = visualVariant(1);
     const v2Bytes = visualVariant(2);
     const v1Hash = sha256Hex(v1Bytes);
     const v2Hash = sha256Hex(v2Bytes);
-    await writeFile(path.join(assetRoot, "assets/prop-v1.glb"), v1Bytes);
-    await writeFile(path.join(assetRoot, "assets/prop-v2.glb"), v2Bytes);
+    await writeFile(path.join(intakeWs, "assets/prop-v1.glb"), v1Bytes);
+    await writeFile(path.join(intakeWs, "assets/prop-v2.glb"), v2Bytes);
+    await writeFile(path.join(intakeWs, "src/assets.manifest.json"), canonicalJson({
+      schemaVersion: 1,
+      slots: [{ slotId: "hero-prop", kind: "model3d", label: "Hero Prop", adoptedPath: "assets/prop-v1.glb", adoptedHash: v1Hash,
+        provenance: { source: "procedural", license: "MIT" } }],
+    }));
 
     const intakeRegistry = new Map([
       [
@@ -2043,7 +2048,7 @@ describe("Phase 3 — 25-Round Long-Evolution Mixed-Edit Regression Defense", ()
     const verifier = createMediaJobAndIntakeAssetVerifier({
       projectId: "proj-intake",
       verifiedIntakeRegistry: intakeRegistry,
-      assetRootDir: assetRoot,
+      assetRootDir: intakeWs,
     });
     const openIntakeSession = () =>
       CreatorSession.open({
@@ -2051,15 +2056,6 @@ describe("Phase 3 — 25-Round Long-Evolution Mixed-Edit Regression Defense", ()
         projectId: "proj-intake",
         projectSessionEpoch: 1,
         engineId: "three-3d",
-        initialAssetSlots: [
-          {
-            slotId: "hero-prop",
-            kind: "model3d",
-            label: "Hero Prop",
-            adoptedPath: "assets/prop-v1.glb",
-            adoptedHash: v1Hash,
-          },
-        ],
         assetAdoptionVerifier: verifier,
       });
 
@@ -2067,7 +2063,7 @@ describe("Phase 3 — 25-Round Long-Evolution Mixed-Edit Regression Defense", ()
     // Tamper 1 byte on disk before adoption -> verifier MUST reject!
     const tamperedBytes = Buffer.from(v2Bytes);
     tamperedBytes[tamperedBytes.length - 1] = tamperedBytes[tamperedBytes.length - 1]! ^ 0xff;
-    await writeFile(path.join(assetRoot, "assets/prop-v2.glb"), tamperedBytes);
+    await writeFile(path.join(intakeWs, "assets/prop-v2.glb"), tamperedBytes);
     const tamperedAdopt = await cs1.dispatchVerifiedAssetAdoption({
       operationId: "op-adopt-tampered",
       projectSessionEpoch: 1,
@@ -2082,7 +2078,7 @@ describe("Phase 3 — 25-Round Long-Evolution Mixed-Edit Regression Defense", ()
     expect(tamperedAdopt.result.reason).toMatch(/SHA-256 mismatch/i);
 
     // Restore authentic bytes -> verified adoption succeeds!
-    await writeFile(path.join(assetRoot, "assets/prop-v2.glb"), v2Bytes);
+    await writeFile(path.join(intakeWs, "assets/prop-v2.glb"), v2Bytes);
     const validAdopt = await cs1.dispatchVerifiedAssetAdoption({
       operationId: "op-adopt-valid",
       projectSessionEpoch: 1,
@@ -2103,9 +2099,29 @@ describe("Phase 3 — 25-Round Long-Evolution Mixed-Edit Regression Defense", ()
     const undone = await cs2.undo(1);
     expect(undone.result.status).toBe("accepted");
     expect(undone.snapshot.documentView.assetSlots[0]?.adoptedHash).toBe(v1Hash);
+    await writeFile(path.join(intakeWs, "assets/prop-v2.glb"), tamperedBytes);
+    const tamperedRedo = await cs2.redo(1);
+    expect(tamperedRedo.result.status).toBe("rejected");
+    expect(tamperedRedo.snapshot.documentView.assetSlots[0]?.adoptedHash).toBe(v1Hash);
+    expect(tamperedRedo.snapshot.canRedo).toBe(true);
+    await writeFile(path.join(intakeWs, "assets/prop-v2.glb"), v2Bytes);
     const redone = await cs2.redo(1);
     expect(redone.result.status).toBe("accepted");
-    expect(redone.snapshot.documentView.assetSlots[0]?.adoptedHash).toBe(v2Hash);
+    const assetSlots = redone.snapshot.documentView.assetSlots;
+    expect(assetSlots[0]?.adoptedHash).toBe(v2Hash);
     cs2.close();
+
+    const store = new LocalCasStore(path.join(root, "intake-cas"));
+    await store.init();
+    await writeFile(path.join(intakeWs, "src/editable-document.json"), canonicalJson({ schemaVersion: 1, entities: [], assetSlots }));
+    const { sourceRev } = await store.snapshotSource(intakeWs);
+    await verifyCheckpointAssetBindings({ store }, sourceRev, assetSlots, sourceRev);
+    await expect(verifyCheckpointAssetBindings({ store }, sourceRev,
+      [{ ...assetSlots[0]!, adoptedHash: v1Hash }], sourceRev)).rejects.toThrow(/digest differs/);
+    const coldWorkspace = path.join(root, "intake-cold-ws");
+    await store.restoreSource(sourceRev, coldWorkspace);
+    const cold = await CreatorSession.open({ workspaceDir: coldWorkspace, projectId: "proj-intake", projectSessionEpoch: 2, engineId: "three-3d" });
+    expect(cold.getSnapshot().documentView.assetSlots).toEqual(assetSlots);
+    cold.close();
   });
 });

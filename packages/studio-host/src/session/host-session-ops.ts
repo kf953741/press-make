@@ -4,14 +4,17 @@ import os from "node:os";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
 import {
+  AssetsManifestSchema,
   CreatorCheckpointResultSchema,
   PersistedEditableDocumentSchema,
+  assertSafeRelativePosixPath,
   type CreatorCheckpointResult,
   type CreatorSessionSnapshot,
   type DispatchEditCommandResponse,
   type EditCommand,
   type NaturalLanguageEditResolution,
   type PersistedEditableDocument,
+  type EditableAssetSlotBinding,
 } from "@pressmake/protocol";
 import { copyTrackedWorkspace, type TurnExecutionResult } from "@pressmake/core";
 import type { OpenProjectSession } from "../host/types.js";
@@ -34,6 +37,32 @@ import {
 } from "../rpc.js";
 import type { AckStageRevisionResult, CreatorSession } from "./creator-session.js";
 import { resolveDeclaredNaturalLanguageEdit } from "./natural-language-edit-router.js";
+
+export async function verifyCheckpointAssetBindings(
+  ctx: Pick<OpenProjectSession, "store">,
+  sourceRev: string,
+  slots: readonly EditableAssetSlotBinding[],
+  legacySourceRev?: string,
+): Promise<void> {
+  if (slots.length === 0) return;
+  const source = await ctx.store.openSourceSnapshot(sourceRev);
+  const byPath = new Map(source.files.map((file) => [file.path, file.sha256Hex]));
+  const unmatched = slots.filter((slot) => {
+    const file = assertSafeRelativePosixPath(slot.adoptedPath.replace(/^\.\//, ""));
+    return byPath.get(file) !== slot.adoptedHash.toLowerCase();
+  });
+  if (unmatched.length === 0) return;
+  // Old manifests may contain placeholder references. Preserve those exact declarations during unrelated edits.
+  const legacyRaw = legacySourceRev ? await ctx.store.readSourceFile(legacySourceRev, "src/assets.manifest.json") : null;
+  const legacyManifest = legacyRaw ? AssetsManifestSchema.safeParse(JSON.parse(legacyRaw)) : null;
+  const legacySlots = new Map(legacyManifest?.success ? legacyManifest.data.slots.map((slot) => [slot.slotId, slot]) : []);
+  for (const slot of unmatched) {
+    const legacy = legacySlots.get(slot.slotId);
+    if (!legacy || legacy.kind !== slot.kind || legacy.adoptedPath !== slot.adoptedPath || legacy.adoptedHash !== slot.adoptedHash) {
+      throw new Error(`Checkpoint asset "${slot.slotId}" is missing from the sealed source or its digest differs`);
+    }
+  }
+}
 
 export interface HostCreatorSessionBridge {
   requireProject(): OpenProjectSession;
@@ -281,6 +310,9 @@ export async function createCreatorCheckpointOp(
           );
         }
         const snap = await ctx.store.snapshotSource(tmpDir);
+        const previewRevision = ctx.ledger.getProject(ctx.project.projectId)?.pointers.previewRev;
+        const legacySourceRev = previewRevision == null ? undefined : ctx.ledger.getRevision(ctx.project.projectId, previewRevision)?.sourceRev;
+        await verifyCheckpointAssetBindings(ctx, snap.sourceRev, documentView.assetSlots, legacySourceRev);
         sourceRev = snap.sourceRev;
       } finally {
         await rm(tmpDir, { recursive: true, force: true }).catch(() => {});

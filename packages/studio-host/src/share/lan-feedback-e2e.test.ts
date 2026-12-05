@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { LocalCasStore } from "@pressmake/core";
 import { resolveChromiumBinary } from "@pressmake/playtest";
 import { sha256Hex } from "@pressmake/protocol/node";
-import type { BuiltArtifact } from "@pressmake/protocol";
+import { EditableEntityBindingSchema, type BuiltArtifact } from "@pressmake/protocol";
 import {
   createRuntimeSession,
   type RuntimeGameDocument,
@@ -22,6 +22,7 @@ import {
   type LanFeedbackServerHandle,
 } from "./index.js";
 import { VerificationScheduler, type SharedVerificationSuite } from "../verification/index.js";
+import { CreatorSession } from "../session/creator-session.js";
 
 const tempDirs: string[] = [];
 const activeServers: LanFeedbackServerHandle[] = [];
@@ -90,6 +91,7 @@ async function createSealedMobileLanGame(store: LocalCasStore): Promise<BuiltArt
 </html>
 `;
   await writeFile(path.join(stagingDir, "index.html"), html, "utf8");
+  await writeFile(path.join(stagingDir, "asset.bin"), "0123456789");
   return store.sealBuiltOutput({
     rawOutDir: stagingDir,
     engineId: "three-3d",
@@ -226,6 +228,13 @@ describe("Real HTTP LAN Feedback Server & Mobile Playwright E2E Closed Loop", ()
       await cas.init();
       const artifact = await createSealedMobileLanGame(cas);
       const { doc, session, baseBookmark, suite } = makeDrivingRuntimeAndSuite();
+      const creator = await CreatorSession.open({
+        workspaceDir, projectId: doc.projectId, projectSessionEpoch: 1, engineId: "three-3d",
+        initialEntities: (doc.entities ?? []).map((entity) => EditableEntityBindingSchema.parse(entity)),
+      });
+      const checkpoint = await creator.createCheckpoint();
+      expect(checkpoint.ok).toBe(true);
+      const shareCheckpointId = checkpoint.checkpointId!;
 
       const feedbackService = new StatefulShareFeedbackService({
         workspaceDir,
@@ -237,7 +246,7 @@ describe("Real HTTP LAN Feedback Server & Mobile Playwright E2E Closed Loop", ()
         artifact,
         projectId: doc.projectId,
         projectTitle: "Coastal Drift",
-        shareCheckpointId: "chk-lan-v1",
+        shareCheckpointId,
         documentRevision: session.getDocumentRevision(),
         trustedSession: session,
         baseBookmarkId: baseBookmark.bookmarkId,
@@ -257,6 +266,13 @@ describe("Real HTTP LAN Feedback Server & Mobile Playwright E2E Closed Loop", ()
       expect(lanServer.sharePayload.isPubliclyReachable).toBe(false);
       expect(lanServer.sharePayload.shareUrl).toContain("192.168.1.88");
       expect(lanServer.sharePayload.qrSvg).toContain("<svg");
+      const assetUrl = new URL("asset.bin", lanServer.localUrl);
+      const head = await fetch(assetUrl, { method: "HEAD" });
+      expect(head.headers.get("content-length")).toBe("10");
+      const range = await fetch(assetUrl, { headers: { Range: "bytes=2-4" } });
+      expect(range.status).toBe(206);
+      expect(range.headers.get("content-range")).toBe("bytes 2-4/10");
+      expect(await range.text()).toBe("234");
 
       // 1. Open real LAN share page in Playwright mobile viewport, play, and submit live-state feedback via overlay UI!
       const resolvedBin = await resolveChromiumBinary();
@@ -287,7 +303,7 @@ describe("Real HTTP LAN Feedback Server & Mobile Playwright E2E Closed Loop", ()
         });
         expect(liveCaptured).toMatchObject({
           projectId: doc.projectId,
-          shareCheckpointId: "chk-lan-v1",
+          shareCheckpointId,
           sceneId: "coastal-turn-2",
           entityId: "main-camera",
         });
@@ -324,15 +340,15 @@ describe("Real HTTP LAN Feedback Server & Mobile Playwright E2E Closed Loop", ()
       expect(storedFeedback?.feedback.sceneId).toBe("coastal-turn-2");
       expect(storedFeedback?.feedback.entityId).toBe("main-camera");
       expect(storedFeedback?.feedback.category).toBe("camera_blocked");
-      expect(storedFeedback?.feedback.telemetrySample).toBeDefined();
-      // Honest telemetry: headless Chromium mobile emulation NEVER claims real target device!
-      expect(storedFeedback?.telemetryEvaluation?.verdict).toBe("unverified_on_target_device");
+      expect(storedFeedback?.feedback.telemetrySample).toBeUndefined();
+      expect(storedFeedback?.feedback.reportedPlayState?.tick).toBe(6);
+      expect(storedFeedback?.feedback.replayBookmark.tick).toBe(baseBookmark.tick);
 
       // 3. Complete the closed loop: import -> targeted EditCommand -> Scheduler re-verification -> resolved!
       const imported = await reloadedInbox.importFeedbackToSession(
         capturedFeedbackId,
         session,
-        "chk-lan-v1",
+        shareCheckpointId,
       );
       expect(imported.focusedSceneId).toBe("coastal-turn-2");
       expect(imported.focusedEntityId).toBe("main-camera");
@@ -340,8 +356,9 @@ describe("Real HTTP LAN Feedback Server & Mobile Playwright E2E Closed Loop", ()
       const scheduler = new VerificationScheduler();
       const round = await reloadedInbox.applyFeedbackEditRound({
         feedbackId: capturedFeedbackId,
-        expectedShareCheckpointId: "chk-lan-v1",
+        expectedShareCheckpointId: shareCheckpointId,
         session,
+        creatorSession: creator,
         editCommands: [
           {
             operationId: "op-lan-fix-cam",
@@ -358,6 +375,15 @@ describe("Real HTTP LAN Feedback Server & Mobile Playwright E2E Closed Loop", ()
       });
       expect(round.verification.passed).toBe(true);
       expect(round.status).toBe("resolved");
+      const props = creator.getSnapshot().documentView.entities.find((entity) => entity.entityId === "main-camera")?.props;
+      expect(props).toMatchObject({ chaseDistance: 7.4, baseFov: 68 });
+      expect(session.getDocumentRevision()).toBe(checkpoint.documentRevision);
+      const stage = session.applyEditCommand({
+        operationId: "op-lan-fix-cam", projectSessionEpoch: 1, expectedDocumentRevision: checkpoint.documentRevision,
+        target: { kind: "camera", entityId: "main-camera" }, patch: { chaseDistance: 7.4, baseFov: 68 },
+        applyPolicy: "live", source: "inspector",
+      });
+      expect((await creator.ackStageRevision({ ...stage.ack, projectSessionEpoch: 1 })).accepted).toBe(true);
       expect(session.snapshot().entityProps["main-camera"]?.chaseDistance).toBe(7.4);
       expect(session.snapshot().entityProps["main-camera"]?.baseFov).toBe(68);
 
@@ -366,7 +392,7 @@ describe("Real HTTP LAN Feedback Server & Mobile Playwright E2E Closed Loop", ()
         schemaVersion: 1,
         projectId: doc.projectId,
         shareId: lanServer.sharePayload.shareId,
-        shareCheckpointId: "chk-lan-v1",
+        shareCheckpointId,
         artifactDigest: artifact.artifactDigestHex,
         sceneId: "coastal-turn-2",
         entityId: "main-camera",
@@ -444,6 +470,9 @@ describe("Real HTTP LAN Feedback Server & Mobile Playwright E2E Closed Loop", ()
       expect(expiredRes.status).toBe(403);
       const expiredJson = (await expiredRes.json()) as { code?: string };
       expect(expiredJson.code).toBe("expired_checkpoint");
+      await Promise.all([lanServer.close(), lanServer.close()]);
+      await expect(fetch(lanServer.localUrl)).rejects.toThrow();
+      creator.close();
     },
     60_000,
   );

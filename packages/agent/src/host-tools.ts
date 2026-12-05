@@ -2029,13 +2029,7 @@ export function createUnifiedPiHostTools(ctx: UnifiedHostToolContext): ToolDefin
       label: spec.name,
       description: spec.description,
       promptSnippet: spec.description,
-      parameters:
-        surface === "unified" ||
-        spec.name === "pressmake_generate_image" ||
-        spec.name === "pressmake_submit_plan" ||
-        spec.name === "pressmake_play_session"
-          ? Type.Unsafe(spec.inputSchema)
-          : Type.Record(Type.String(), Type.Any()),
+      parameters: Type.Unsafe(spec.inputSchema),
       async execute(_id, params, signal) {
         const executionContext = signal
           ? { ...ctx, signal: ctx.signal ? AbortSignal.any([ctx.signal, signal]) : signal }

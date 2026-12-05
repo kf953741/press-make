@@ -16,7 +16,7 @@ import {
   type PlaytestEvidence,
   type PlaytestProfile,
 } from "@pressmake/protocol";
-import { sha256Hex } from "@pressmake/protocol/node";
+import { sha256FileStreaming, sha256Hex } from "@pressmake/protocol/node";
 import { startSealedArtifactServer, type SealedArtifactServer } from "@pressmake/playtest/kernel";
 import {
   isVerificationEvidenceSealValid,
@@ -340,7 +340,7 @@ export class CasVerificationEvidenceStore implements VerificationEvidencePersist
 
     // Exact serialized-byte comparison ensures even a 1-byte tamper anywhere in the file (including whitespace) is rejected.
     const expectedText = `${JSON.stringify(envelope, null, 2)}\n`;
-    if (rawText !== expectedText) {
+    if (!rawBuf.equals(Buffer.from(expectedText, "utf8"))) {
       return { valid: false, reason: "Persisted evidence envelope byte mismatch: file was tampered with" };
     }
 
@@ -682,20 +682,22 @@ async function readPageObservation(page: PlaywrightPageLike): Promise<InPageObse
 }
 
 async function advancePageTicks(page: PlaywrightPageLike, count: number): Promise<void> {
-  const safeCount = Math.max(1, Math.min(240, Math.floor(count)));
-  const steppedViaHook = await page.evaluate((ticks: number) => {
+  const advanced = await page.evaluate(async (ticks: number) => {
     const win = globalThis as unknown as {
-      __PRESSMAKE__?: { step?: (n?: number) => unknown };
+      __PRESSMAKE__?: { step?: (n?: number) => unknown; getSnapshot?: () => { tick?: number } };
     };
-    if (win.__PRESSMAKE__ && typeof win.__PRESSMAKE__.step === "function") {
-      win.__PRESSMAKE__.step(ticks);
-      return true;
+    const game = win.__PRESSMAKE__;
+    if (!game?.step || !game.getSnapshot) return false;
+    const before = game.getSnapshot().tick;
+    let remaining = ticks;
+    while (remaining > 0) {
+      const batch = Math.min(remaining, 240);
+      await game.step(batch);
+      remaining -= batch;
     }
-    return false;
-  }, safeCount);
-  if (!steppedViaHook) {
-    await page.waitForTimeout(Math.min(350, Math.max(30, safeCount * 16)));
-  }
+    return typeof before === "number" && game.getSnapshot().tick === before + ticks;
+  }, count);
+  if (!advanced) throw new Error("Game did not acknowledge deterministic tick advancement");
 }
 
 async function dispatchRealBrowserAction(params: {
@@ -745,10 +747,7 @@ async function dispatchRealBrowserAction(params: {
       }
       return;
     }
-    // Fallback to keyboard event when mobile viewport has no explicit button bound
-    const key = binding?.key ?? DEFAULT_ACTION_KEYS[actionId] ?? "Space";
-    await page.keyboard.press(key);
-    return;
+    throw new Error(`No touch target for browser action "${actionId}"`);
   }
 
   // Desktop viewport: genuine keyboard press when key binding exists, else genuine mouse click
@@ -770,7 +769,7 @@ async function dispatchRealBrowserAction(params: {
     );
     return;
   }
-  await page.keyboard.press("Space");
+  throw new Error(`No desktop binding for browser action "${actionId}"`);
 }
 
 /**
@@ -787,6 +786,12 @@ async function dispatchRealBrowserAction(params: {
 export function createPlaywrightVerificationDriver(
   options: PlaywrightVerificationDriverOptions,
 ): VerificationDriver {
+  options = {
+    ...options,
+    artifact: structuredClone(options.artifact),
+    ...(options.actionBindings ? { actionBindings: structuredClone(options.actionBindings) } : {}),
+    ...(options.bookmarksByMilestone ? { bookmarksByMilestone: structuredClone(options.bookmarksByMilestone) } : {}),
+  };
   const startSceneId = options.startSceneId ?? "main";
   const bootTimeoutMs = Math.max(2000, options.bootTimeoutMs ?? 12000);
   const envProfile: VerificationEnvironmentProfile = VerificationEnvironmentProfileSchema.parse({
@@ -795,11 +800,21 @@ export function createPlaywrightVerificationDriver(
     browserVersion: options.browserVersion ?? "playwright-chromium",
     deviceClass: "desktop_viewport_emulation",
     viewport: "desktop_and_mobile",
-    renderMode: options.requiresWebGL ? "software" : "none",
-    gpuRenderer: options.requiresWebGL ? "chromium-webgl" : "chromium-2d",
+    renderMode: "unknown",
+    gpuRenderer: "unmeasured",
     inputMode: "keyboard_mouse_and_touch",
     isRealTargetDevice: false,
   });
+
+  const resolveBinary = async () => {
+    const pkg = "@pressmake/" + "playtest";
+    const playtest = (await import(pkg)) as PlaytestPackageLike;
+    const resolved = await playtest.resolveChromiumBinary(options.executablePath);
+    if (!resolved.executablePath) throw new Error("No Chromium binary available for browser verification");
+    return { playtest, executablePath: resolved.executablePath, args: playtest.chromiumRenderingArgs(
+      Boolean(options.requiresWebGL), Boolean(options.requireHardware3D),
+    ) };
+  };
 
   const executeMilestones = async (
     milestones: readonly VerificationMilestoneSpec[],
@@ -808,9 +823,8 @@ export function createPlaywrightVerificationDriver(
   ): Promise<readonly VerificationMilestoneObservation[]> => {
     signal?.throwIfAborted();
     // Dynamic imports keep playwright-core out of packaged Electron studio-worker bundles.
-    const playtestPkg = "@pressmake/" + "playtest";
     const playwrightPkg = "playwright-" + "core";
-    const playtestMod = (await import(playtestPkg)) as PlaytestPackageLike;
+    const { playtest: playtestMod, executablePath, args: renderingArgs } = await resolveBinary();
     const pwMod = (await import(playwrightPkg)) as PlaywrightModuleLike;
 
     if (options.playtestProfile && options.playtestEvidenceDir) {
@@ -841,13 +855,12 @@ export function createPlaywrightVerificationDriver(
         mode: "playtest",
         ...(signal ? { signal } : {}),
       });
-      const resolvedBin = await playtestMod.resolveChromiumBinary(options.executablePath);
       signal?.throwIfAborted();
 
       browser = await pwMod.chromium.launch({
         headless: options.headless ?? true,
         chromiumSandbox: true,
-        ...(resolvedBin.executablePath ? { executablePath: resolvedBin.executablePath } : {}),
+        executablePath,
         args: [
           "--no-first-run",
           "--no-default-browser-check",
@@ -866,10 +879,7 @@ export function createPlaywrightVerificationDriver(
           "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1",
           `--proxy-server=http://127.0.0.1:${server.port}`,
           `--proxy-bypass-list=<-loopback>;127.0.0.1:${server.port}`,
-          ...playtestMod.chromiumRenderingArgs(
-            Boolean(options.requiresWebGL),
-            Boolean(options.requireHardware3D),
-          ),
+          ...renderingArgs,
         ],
       });
 
@@ -886,6 +896,7 @@ export function createPlaywrightVerificationDriver(
         let offlineBlocked = false;
         let primaryObs: InPageObservationPayload | null = null;
         let idleMetrics: Record<string, unknown> | undefined;
+        let mobileObservation: VerificationMilestoneObservation | undefined;
         let viewportCountOk = 0;
 
         for (const vp of DUAL_VIEWPORTS) {
@@ -895,6 +906,7 @@ export function createPlaywrightVerificationDriver(
             isMobile: vp.isMobile,
             hasTouch: vp.hasTouch,
             deviceScaleFactor: vp.isMobile ? 2 : 1,
+            serviceWorkers: "block",
           });
           await context.route("**/*", async (route) => {
             const reqUrl = route.request().url();
@@ -957,20 +969,32 @@ export function createPlaywrightVerificationDriver(
 
               // Optional bookmark restore before milestone inputs
               const bookmarkPayload = options.bookmarksByMilestone?.[spec.milestone];
+              if (spec.bookmarkId && bookmarkPayload?.bookmarkId !== spec.bookmarkId) {
+                throw new Error(`Missing browser bookmark "${spec.bookmarkId}"`);
+              }
               if (bookmarkPayload) {
-                await page.evaluate((bm: Record<string, unknown>) => {
+                await page.evaluate(async (bm: Record<string, unknown>) => {
                   const win = globalThis as unknown as {
-                    __PRESSMAKE__?: { restoreBookmark?: (payload: Record<string, unknown>) => void };
+                    __PRESSMAKE__?: { restoreBookmark?: (payload: Record<string, unknown>) => unknown; getSnapshot?: () => { tick?: number } };
                   };
-                  win.__PRESSMAKE__?.restoreBookmark?.(bm);
+                  const game = win.__PRESSMAKE__;
+                  if (!game?.restoreBookmark || !Number.isSafeInteger(bm.tick)) throw new Error("Browser bookmark restore is unavailable");
+                  if (await game.restoreBookmark(bm) === false || game.getSnapshot?.().tick !== bm.tick) {
+                    throw new Error("Browser bookmark restore failed");
+                  }
                 }, bookmarkPayload as Record<string, unknown>);
               }
 
               const sortedEvents = replayEvents
                 ? [...spec.actionTrace.events].sort((a, b) => a.tick - b.tick)
                 : [];
-              let currentTick = 0;
+              const startTick = (await readPageObservation(page)).tick;
+              const endTick = startTick + spec.actionTrace.totalTicks;
+              let currentTick = startTick;
               for (const ev of sortedEvents) {
+                if (ev.tick <= startTick || ev.tick > endTick || ev.released || ev.value !== 1) {
+                  throw new Error(`Unsupported browser action or action outside replay window: "${ev.actionId}" at tick ${ev.tick}`);
+                }
                 if (ev.tick > currentTick) {
                   await advancePageTicks(page, ev.tick - currentTick);
                   currentTick = ev.tick;
@@ -985,23 +1009,23 @@ export function createPlaywrightVerificationDriver(
                 });
               }
 
-              const remainingTicks = Math.max(0, spec.actionTrace.totalTicks - currentTick);
+              const remainingTicks = endTick - currentTick;
               if (remainingTicks > 0) {
                 await advancePageTicks(page, remainingTicks);
               }
               return readPageObservation(page);
             };
 
-            if (vp.id === "desktop" && spec.assertions.some((a) => a.operator === "changed_from_idle")) {
-              const idleObs = await runSinglePass(false);
-              idleMetrics = { ...idleObs.metrics };
-            }
+            const baseline = spec.assertions.some((a) => a.operator === "changed_from_idle") ? await runSinglePass(false) : undefined;
             const obs = await runSinglePass(true);
             viewportCountOk += 1;
             const existingPrimary = primaryObs as InPageObservationPayload | null;
             if (vp.id === "desktop") {
               primaryObs = obs;
+              idleMetrics = baseline?.metrics;
             } else if (existingPrimary) {
+              mobileObservation = { ...obs, driverKind: "browser_playwright", milestone: spec.milestone,
+                ...(baseline ? { idleMetrics: baseline.metrics } : {}) };
               // Record mobile viewport verification metrics alongside desktop observations
               primaryObs = {
                 ...existingPrimary,
@@ -1052,6 +1076,7 @@ export function createPlaywrightVerificationDriver(
           ...(pageErrors.length > 0 ? { pageErrors } : {}),
           ...(missingAssets.length > 0 ? { missingAssets } : {}),
           ...(offlineBlocked ? { offlineBlocked: true } : {}),
+          ...(mobileObservation ? { mobileObservation } : {}),
         });
       }
 
@@ -1065,8 +1090,18 @@ export function createPlaywrightVerificationDriver(
 
   return {
     driverKind: "browser_playwright",
-    driverVersion: options.driverVersion ?? `playwright-chromium-adapter@3.1.0+${options.artifact.artifactDigestHex.slice(0, 12)}`,
+    artifactDigest: options.artifact.artifactDigestHex,
+    driverVersion: options.driverVersion ?? "playwright-chromium-adapter@3.2.0",
     environmentProfile: envProfile,
+    async resolveEnvironmentProfile(signal) {
+      const { executablePath, args } = await resolveBinary();
+      const { sha256Hex: digest } = await sha256FileStreaming(executablePath, signal);
+      return VerificationEnvironmentProfileSchema.parse({
+        ...envProfile,
+        browserVersion: `chromium-binary@${digest}`,
+        gpuRenderer: `unmeasured;${sha256Hex(canonicalJson({ args, arch: process.arch, headless: options.headless ?? true }))}`,
+      });
+    },
     prepareRun(milestones) {
       const bmDigest = sha256Hex(
         canonicalJson({

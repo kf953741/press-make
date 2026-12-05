@@ -582,6 +582,7 @@ export class StatefulShareFeedbackService {
       readonly tick?: number;
       readonly elapsedSec?: number;
       readonly milestone?: ReplayMilestoneKind;
+      readonly phase?: string;
     };
   }): Promise<StoredPlaytestShareFeedback> {
     return this.serialize(async () => {
@@ -619,16 +620,10 @@ export class StatefulShareFeedbackService {
         throw new Error("Trusted base bookmark does not match the fixed LAN share revision");
       }
 
-      const liveTickNote =
-        params.clientLiveCapture?.tick !== undefined
-          ? ` (client live tick=${params.clientLiveCapture.tick})`
-          : "";
-      const trustedBookmark = ReplayBookmarkSchema.parse({
-        ...structuredClone(baseBookmark),
-        bookmarkId: `lan-bm-${params.feedbackId}`.slice(0, 128),
-        milestone: params.clientLiveCapture?.milestone ?? baseBookmark.milestone,
-        label: `LAN mobile feedback @ ${params.sceneId}${liveTickNote}`.slice(0, 160),
-      });
+      const trustedBookmark = {
+        ...baseBookmark,
+        bookmarkId: `lan-bm-${sha256Hex(canonicalJson([baseBookmark.bookmarkId, params.sceneId]))}`,
+      };
 
       await this.insertImmutable(
         this.bookmarks,
@@ -649,6 +644,7 @@ export class StatefulShareFeedbackService {
         sceneId: params.sceneId,
         ...(params.entityId ? { entityId: params.entityId } : {}),
         replayBookmark: trustedBookmark,
+        ...(params.clientLiveCapture ? { reportedPlayState: params.clientLiveCapture } : {}),
         deviceProfile: params.deviceProfile,
         category: params.category,
         note: params.note,

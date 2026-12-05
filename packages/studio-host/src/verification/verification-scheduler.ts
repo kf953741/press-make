@@ -466,6 +466,12 @@ export class VerificationScheduler {
     readonly signal?: AbortSignal;
   }): Promise<{ readonly evidence: VerificationEvidenceRecord; readonly cacheHit: boolean }> {
     const selectedSpecs = selectSuiteMilestones(params.suite, params.task.milestones);
+    if (params.driver.artifactDigest && (
+      params.contentIdentity.artifactDigest?.toLowerCase() !== params.driver.artifactDigest.toLowerCase() ||
+      !params.contentIdentity.requirementVersion?.trim()
+    )) {
+      throw new Error("Browser verification requires the served artifact digest and requirement version");
+    }
     const prepared = params.driver.prepareRun?.(selectedSpecs);
     const actionTraceHash = computeActionTraceHash(
       selectedSpecs.map((m) => m.actionTrace),
@@ -476,7 +482,9 @@ export class VerificationScheduler {
       driverVersion: params.driver.driverVersion,
       missingCoverage: params.missingCoverage,
     }));
-    const envProfile = VerificationEnvironmentProfileSchema.parse(params.driver.environmentProfile);
+    const envProfile = VerificationEnvironmentProfileSchema.parse(params.driver.resolveEnvironmentProfile
+      ? await params.driver.resolveEnvironmentProfile(params.signal)
+      : params.driver.environmentProfile);
     if (envProfile.driverKind !== params.driver.driverKind) {
       throw new Error("Verification driver does not match its environment profile");
     }
@@ -506,14 +514,20 @@ export class VerificationScheduler {
     if (!cached && this.evidenceStore) {
       const persisted = await this.evidenceStore.loadVerifiedByCacheKey(cacheKey);
       if (persisted.valid && persisted.evidence) {
-        if (this.putVerifiedEvidence(persisted.evidence)) {
+        if (persisted.evidence.cacheKey === cacheKey && this.putVerifiedEvidence(persisted.evidence)) {
           cached = persisted.evidence;
+        } else if (persisted.evidence.cacheKey !== cacheKey) {
+          this.rejectedTampered += 1;
         }
       } else if (persisted.reason && persisted.reason !== "not_found") {
         this.rejectedTampered += 1;
       }
     }
     params.signal?.throwIfAborted();
+    if (!cached && !params.signal) {
+      const pending = this.inFlight.get(cacheKey);
+      cached = this.getCachedEvidence(cacheKey) ?? (pending ? await pending : undefined);
+    }
     if (cached) {
       this.hits += 1;
       const reused: VerificationEvidenceRecord = VerificationEvidenceRecordSchema.parse({
@@ -596,7 +610,26 @@ export class VerificationScheduler {
         }
         continue;
       }
-      milestoneResults.push(evaluateSharedMilestoneAssertions(spec, obs));
+      const desktop = evaluateSharedMilestoneAssertions(spec, obs);
+      if (!obs.mobileObservation) {
+        milestoneResults.push(desktop);
+        continue;
+      }
+      // Cross-viewport aggregate metrics are evaluated once. Gameplay checks must pass in both viewports.
+      const mobile = evaluateSharedMilestoneAssertions({
+        ...spec,
+        assertions: spec.assertions.filter(({ metricPath }) => !/^(?:metrics\.)?(?:mobileMetrics\.|mobileViewportVerified$|mobileTick$|viewportsVerified$)/.test(metricPath)),
+      }, obs.mobileObservation);
+      milestoneResults.push({
+        ...desktop,
+        status: desktop.status === "failed" || mobile.status === "failed" ? "failed" : desktop.status,
+        assertionResults: [
+          ...desktop.assertionResults,
+          ...mobile.assertionResults.map((assertion) => ({ ...assertion, message: `[mobile] ${assertion.message}`.slice(0, 400) })),
+        ],
+        hardDefects: [...desktop.hardDefects, ...mobile.hardDefects],
+        eventCount: desktop.eventCount + mobile.eventCount,
+      });
     }
 
     const evidence = buildEvidenceRecord({
@@ -610,12 +643,12 @@ export class VerificationScheduler {
       durationMs: performance.now() - startedAt,
     });
 
-    this.storeCacheEntry(cacheKey, evidence);
     if (this.evidenceStore) {
       await this.evidenceStore.saveEvidence(evidence, {
         driverVersion: params.driver.driverVersion,
       });
     }
+    this.storeCacheEntry(cacheKey, evidence);
     return evidence;
   }
 

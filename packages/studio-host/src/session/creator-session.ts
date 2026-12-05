@@ -61,6 +61,7 @@ interface UndoStackEntry {
 export interface VerifiedAssetAdoptionCheckInput {
   readonly projectId: string;
   readonly slotId: string;
+  readonly slotKind: EditableAssetSlotBinding["kind"];
   readonly assetId: string;
   readonly adoptedPath: string;
   readonly contentHash: string;
@@ -72,31 +73,46 @@ export interface VerifiedAssetAdoptionCheckResult {
   readonly reason?: string;
 }
 
-export type VerifiedAssetAdoptionVerifier = (
-  input: VerifiedAssetAdoptionCheckInput,
-) => Promise<VerifiedAssetAdoptionCheckResult> | VerifiedAssetAdoptionCheckResult;
+export interface VerifiedAssetAdoptionVerifier {
+  (input: VerifiedAssetAdoptionCheckInput): Promise<VerifiedAssetAdoptionCheckResult> | VerifiedAssetAdoptionCheckResult;
+  verifyReference(adoptedPath: string, contentHash: string): Promise<VerifiedAssetAdoptionCheckResult>;
+}
 
 export interface VerifiedAssetIntakeRecord {
   readonly assetId: string;
   readonly projectId: string;
   readonly adoptedPath: string;
   readonly contentHash: string;
+  readonly slotId?: string;
 }
 
 /**
  * Production asset adoption verifier backed by a project's `MediaJobJournal` and/or
- * verified asset-service intake registry (plus optional byte-level SHA-256 verification on disk).
+ * verified asset-service intake registry, with byte-level SHA-256 verification on disk.
  */
 export function createMediaJobAndIntakeAssetVerifier(options: {
   readonly projectId: string;
   readonly mediaJobJournal?: Pick<MediaJobJournal, "getJob">;
   readonly verifiedIntakeRegistry?: ReadonlyMap<string, VerifiedAssetIntakeRecord>;
-  readonly assetRootDir?: string;
+  readonly assetRootDir: string;
   readonly maxAssetBytes?: number;
 }): VerifiedAssetAdoptionVerifier {
   const maxAssetBytes = Math.max(1024, options.maxAssetBytes ?? 64 * 1024 * 1024);
 
-  return async (input) => {
+  const verifyReference = async (adoptedPath: string, contentHash: string): Promise<VerifiedAssetAdoptionCheckResult> => {
+    try {
+      const file = path.join(options.assetRootDir, assertSafeRelativePosixPath(adoptedPath.replace(/^\.\//, "")));
+      await assertNoSymlinkPath(file, { leaf: "file" });
+      const actualHash = sha256Hex(await readRegularFileBounded(file, maxAssetBytes));
+      return actualHash === contentHash.toLowerCase() ? { verified: true } : {
+        verified: false, reason: `Adopted asset file SHA-256 mismatch on disk (expected ${contentHash}, got ${actualHash})`,
+      };
+    } catch (err) {
+      return { verified: false, reason: `Adopted asset file missing or unreadable: ${err instanceof Error ? err.message : String(err)}` };
+    }
+  };
+
+  return Object.assign(async (input: VerifiedAssetAdoptionCheckInput): Promise<VerifiedAssetAdoptionCheckResult> => {
     if (input.projectId !== options.projectId) {
       return { verified: false, reason: `Cross-project asset adoption rejected ("${input.projectId}")` };
     }
@@ -119,6 +135,11 @@ export function createMediaJobAndIntakeAssetVerifier(options: {
       if (!job.contentHash || job.contentHash.toLowerCase() !== normalizedHash) {
         return { verified: false, reason: `Media job "${input.assetId}" contentHash does not match requested hash` };
       }
+      const expectedKind = input.slotKind === "model3d" ? "model3d" : input.slotKind === "audio" ? "audio" : "image";
+      const jobKind = job.kind === "speech" || job.kind === "sfx" || job.kind === "music" ? "audio" : job.kind;
+      if (jobKind !== expectedKind || (job.collectionOptions?.outputPath && job.collectionOptions.outputPath !== input.adoptedPath)) {
+        return { verified: false, reason: "Media job kind or recorded destination does not match the target slot" };
+      }
     } else if (input.verificationSource === "asset_service_intake") {
       const intake = options.verifiedIntakeRegistry?.get(input.assetId);
       if (!intake) {
@@ -127,41 +148,15 @@ export function createMediaJobAndIntakeAssetVerifier(options: {
       if (intake.projectId !== options.projectId) {
         return { verified: false, reason: `Asset intake record "${input.assetId}" belongs to a different project` };
       }
-      if (intake.adoptedPath !== input.adoptedPath || intake.contentHash.toLowerCase() !== normalizedHash) {
+      if ((intake.slotId && intake.slotId !== input.slotId) || intake.adoptedPath !== input.adoptedPath || intake.contentHash.toLowerCase() !== normalizedHash) {
         return { verified: false, reason: `Asset intake record "${input.assetId}" path or contentHash mismatch` };
       }
     } else {
       return { verified: false, reason: `Unsupported verificationSource "${String(input.verificationSource)}"` };
     }
 
-    if (options.assetRootDir) {
-      const safeRel = assertSafeRelativePosixPath(input.adoptedPath);
-      const resolvedRoot = path.resolve(options.assetRootDir);
-      const absAssetPath = path.resolve(resolvedRoot, safeRel);
-      const relCheck = path.relative(resolvedRoot, absAssetPath);
-      if (relCheck.startsWith("..") || path.isAbsolute(relCheck)) {
-        return { verified: false, reason: `Adopted asset path escapes asset root: "${input.adoptedPath}"` };
-      }
-      try {
-        await assertNoSymlinkPath(absAssetPath, { leaf: "file" });
-        const bytes = await readRegularFileBounded(absAssetPath, maxAssetBytes);
-        const actualHash = sha256Hex(bytes);
-        if (actualHash !== normalizedHash) {
-          return {
-            verified: false,
-            reason: `Adopted asset file SHA-256 mismatch on disk (expected ${normalizedHash}, got ${actualHash})`,
-          };
-        }
-      } catch (err) {
-        return {
-          verified: false,
-          reason: `Adopted asset file missing or unreadable: ${err instanceof Error ? err.message : String(err)}`,
-        };
-      }
-    }
-
-    return { verified: true };
-  };
+    return verifyReference(input.adoptedPath, normalizedHash);
+  }, { verifyReference });
 }
 
 interface PersistedCreatorSessionJournal {
@@ -577,9 +572,13 @@ export class CreatorSession {
     }
 
     const manifestSlots = toAssetSlotBindings(parsedManifest);
+    const persistedSlotsById = new Map(persistedEditableSlots.map((slot) => [slot.slotId, slot]));
     const defaultAssetSlots =
       manifestSlots.length > 0
-        ? manifestSlots
+        ? manifestSlots.map((slot) => {
+            const saved = persistedSlotsById.get(slot.slotId);
+            return saved?.kind === slot.kind ? saved : slot;
+          })
         : persistedEditableSlots.length > 0
           ? persistedEditableSlots
           : (options.initialAssetSlots ?? []).map((slot) => EditableAssetSlotBindingSchema.parse(slot));
@@ -993,7 +992,8 @@ export class CreatorSession {
       );
     }
 
-    if (!this.documentView.assetSlots.some((s) => s.slotId === cmd.slotId)) {
+    const slot = this.documentView.assetSlots.find((s) => s.slotId === cmd.slotId);
+    if (!slot) {
       return this.reject(
         cmd.operationId,
         "UNDECLARED_TARGET",
@@ -1001,6 +1001,9 @@ export class CreatorSession {
         "asset_slot",
         cmd.applyPolicy,
       );
+    }
+    if (cmd.entityId && !this.documentView.entities.some((entity) => entity.entityId === cmd.entityId && entity.assetSlotId === cmd.slotId)) {
+      return this.reject(cmd.operationId, "UNDECLARED_TARGET", "Entity is not bound to the requested asset slot", "asset_slot", cmd.applyPolicy);
     }
 
     if (!this.assetAdoptionVerifier) {
@@ -1016,11 +1019,13 @@ export class CreatorSession {
     const verification = await this.assetAdoptionVerifier({
       projectId: this.projectId,
       slotId: cmd.slotId,
+      slotKind: slot.kind,
       assetId: cmd.assetId,
       adoptedPath: safePath,
       contentHash: normalizedHash,
       verificationSource: cmd.verificationSource,
     });
+    if (this.closed) return this.reject(cmd.operationId, "SESSION_CLOSED", "CreatorSession closed during asset verification", "asset_slot", cmd.applyPolicy);
     if (!verification.verified) {
       return this.reject(
         cmd.operationId,
@@ -1084,6 +1089,10 @@ export class CreatorSession {
       );
     }
 
+    if (cmd.target.kind === "asset_slot") {
+      return this.reject(cmd.operationId, "UNDECLARED_TARGET",
+        "Asset slots require verified asset adoption; raw path/hash patches are unsupported", scope, cmd.applyPolicy);
+    }
     const existing = this.processedOpResults.get(cmd.operationId);
     if (existing) {
       if (this.processedOpFingerprints.get(cmd.operationId) !== this.commandFingerprint(cmd)) {
@@ -1207,7 +1216,7 @@ export class CreatorSession {
       }
       const nextPath = cmd.patch.adoptedPath;
       const nextHash = cmd.patch.adoptedHash;
-      if (typeof nextPath !== "string" || typeof nextHash !== "string") {
+      if (typeof nextPath !== "string" || typeof nextHash !== "string" || Object.keys(cmd.patch).length !== 2) {
         return this.reject(
           cmd.operationId,
           "INVALID_PATCH_VALUE",
@@ -1215,6 +1224,13 @@ export class CreatorSession {
           "asset_slot",
           cmd.applyPolicy,
         );
+      }
+      if (!opts.recordHistory) {
+        const reference = await this.assetAdoptionVerifier?.verifyReference(nextPath, nextHash);
+        if (this.closed || !reference?.verified) {
+          return this.reject(cmd.operationId, this.closed ? "SESSION_CLOSED" : "INVALID_PATCH_VALUE",
+            reference?.reason ?? "Verified asset reference cannot be restored", "asset_slot", cmd.applyPolicy);
+        }
       }
       const prevSlot = nextSlots[slotIdx]!;
       normalizedPatch.adoptedPath = nextPath;
@@ -1343,7 +1359,7 @@ export class CreatorSession {
       });
       this.processedOpFingerprints.set(cmd.operationId, this.commandFingerprint(cmd));
       this.processedOpResults.set(cmd.operationId, result);
-      if (opts.recordHistory) await this.persistAtomic();
+      if (opts.recordHistory && !opts.deferPersistence) await this.persistAtomic();
       result.persistedMs = Math.round((performance.now() - opts.startMs) * 100) / 100;
       return { result, snapshot: this.getSnapshot() };
     }
@@ -1482,7 +1498,7 @@ export class CreatorSession {
     });
     if (outcome.result.status !== "accepted") {
       this.undoStack.push(entry);
-      return outcome;
+      return { ...outcome, snapshot: this.getSnapshot() };
     }
     this.redoStack.push(entry);
     await this.persistAtomic();
@@ -1532,7 +1548,7 @@ export class CreatorSession {
     });
     if (outcome.result.status !== "accepted") {
       this.redoStack.push(entry);
-      return outcome;
+      return { ...outcome, snapshot: this.getSnapshot() };
     }
     this.undoStack.push(entry);
     await this.persistAtomic();

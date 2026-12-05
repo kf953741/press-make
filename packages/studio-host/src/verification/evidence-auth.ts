@@ -1,6 +1,6 @@
-import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import { createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { constants as fsConstants } from "node:fs";
-import { chmod, mkdir, open } from "node:fs/promises";
+import { link, mkdir, open, rm } from "node:fs/promises";
 import path from "node:path";
 import { assertNoSymlinkPath, readRegularFileBounded } from "@pressmake/core";
 import { isValidSha256Hex } from "@pressmake/protocol";
@@ -73,9 +73,10 @@ export async function loadOrCreatePersistentEvidenceSigningKey(
 
   const generated = randomBytes(32);
   const generatedHex = `${generated.toString("hex")}\n`;
+  const temporaryKey = path.join(evidenceDir, `.signing-key-${randomUUID()}.tmp`);
   try {
     const handle = await open(
-      keyPath,
+      temporaryKey,
       fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | O_NOFOLLOW,
       0o600,
     );
@@ -85,9 +86,8 @@ export async function loadOrCreatePersistentEvidenceSigningKey(
     } finally {
       await handle.close();
     }
-    if (process.platform !== "win32") {
-      await chmod(keyPath, 0o600).catch(() => {});
-    }
+    // Publish only a complete key and never replace a concurrently created key.
+    await link(temporaryKey, keyPath);
     return {
       keyId: sha256Hex(generated).slice(0, 16),
       key: generated,
@@ -100,5 +100,7 @@ export async function loadOrCreatePersistentEvidenceSigningKey(
       return parseHexKey(raced);
     }
     throw err;
+  } finally {
+    await rm(temporaryKey, { force: true }).catch(() => {});
   }
 }

@@ -40,6 +40,8 @@ export interface RuntimeObjectPatchAck {
 export interface RuntimeEditableDocumentLike {
   readonly schemaVersion?: number;
   readonly cameraEntityId?: string;
+  readonly artRecipeId?: string;
+  readonly assetSlots?: readonly { readonly slotId: string; readonly adoptedPath: string; readonly adoptedHash: string }[];
   readonly entities?: readonly {
     readonly entityId?: string;
     readonly props?: Readonly<Record<string, unknown>>;

@@ -240,6 +240,7 @@ export interface CraftDiagnosticsReport {
 export interface HumanPreferenceLayerReport {
   readonly layer: "human_preference";
   readonly status: "passed" | "failed" | "unverified";
+  readonly verificationState?: "pending_human_eval";
   readonly evaluationProtocolId: string | null;
   readonly blindProtocolVerified: boolean;
   readonly includedFullCoreLoopPlaytest: boolean;
@@ -710,6 +711,7 @@ function evaluateHumanPreferenceLayer(
     return {
       layer: "human_preference",
       status: "unverified",
+      verificationState: "pending_human_eval",
       evaluationProtocolId: null,
       blindProtocolVerified: false,
       includedFullCoreLoopPlaytest: false,

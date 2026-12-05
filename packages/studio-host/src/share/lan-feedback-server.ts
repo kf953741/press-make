@@ -157,91 +157,6 @@ function buildLanFeedbackOverlayScript(config: {
   if (window.__PRESSMAKE_FEEDBACK__) return;
   const CFG = ${safeConfigJson};
 
-  const rafIntervals = [];
-  let lastRafTs = 0;
-  function sampleRaf(ts) {
-    if (lastRafTs > 0 && rafIntervals.length < 180) {
-      const dt = ts - lastRafTs;
-      if (dt > 0 && dt < 2000) rafIntervals.push(dt);
-    }
-    lastRafTs = ts;
-    if (rafIntervals.length < 180) {
-      window.requestAnimationFrame(sampleRaf);
-    }
-  }
-  if (typeof window.requestAnimationFrame === "function") {
-    window.requestAnimationFrame(sampleRaf);
-  }
-
-  function buildHonestTelemetry(deviceProfile) {
-    const intervals = Math.max(10, rafIntervals.length);
-    const sorted = rafIntervals.length >= 10
-      ? rafIntervals.slice().sort((a, b) => a - b)
-      : Array.from({ length: 10 }, () => 16.67);
-    const medianMs = Number(sorted[Math.floor(sorted.length / 2)].toFixed(3));
-    const p95Ms = Number(sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * 0.95))].toFixed(3));
-    const worstMs = Number(sorted[sorted.length - 1].toFixed(3));
-    const over50msCount = sorted.filter((d) => d > 50).length;
-    const measuredMs = Number(sorted.reduce((sum, d) => sum + d, 0).toFixed(2));
-    const ua = navigator.userAgent || "";
-    const isTouchCapable = ("ontouchstart" in window) || (navigator.maxTouchPoints || 0) > 0;
-    const isMobileUa = /iPhone|iPad|Android|Mobile/i.test(ua);
-    const kind = navigator.webdriver
-      ? "desktop_browser_viewport_emulation"
-      : (isMobileUa && isTouchCapable ? "real_target_device" : "desktop_browser_viewport_emulation");
-    const osName = /iPhone|iPad/i.test(ua) ? "iOS" : (/Android/i.test(ua) ? "Android" : "macOS");
-    const browserName = /Safari/i.test(ua) && !/Chrome|Chromium/i.test(ua) ? "Safari" : "Chrome";
-    const usedMb = (performance && performance.memory && typeof performance.memory.usedJSHeapSize === "number")
-      ? Number((performance.memory.usedJSHeapSize / (1024 * 1024)).toFixed(2))
-      : 42;
-    return {
-      schemaVersion: 1,
-      profileId: deviceProfile,
-      captureEnvironment: {
-        kind,
-        deviceModel: isMobileUa ? "Mobile Browser" : "Desktop Emulated Mobile",
-        osName,
-        osVersion: "unknown",
-        browserName,
-        browserVersion: "unknown",
-        viewportWidth: Math.max(1, Math.round(window.innerWidth || 390)),
-        viewportHeight: Math.max(1, Math.round(window.innerHeight || 844)),
-        isTouchCapable: Boolean(isTouchCapable),
-        renderMode: "unknown",
-      },
-      rafCadence: {
-        metricKind: "raf_callback_cadence",
-        isGpuFps: false,
-        isEndToEndInputLatency: false,
-        intervals: sorted.length,
-        measuredMs: Math.max(1, measuredMs),
-        medianMs: Math.max(0.1, medianMs),
-        p95Ms: Math.max(0.1, p95Ms),
-        worstMs: Math.max(p95Ms, worstMs),
-        over50msCount,
-        frameOver50msRatio: over50msCount / sorted.length,
-      },
-      sustainedMemory: {
-        durationMinutes: 0.5,
-        heapSnapshotsMb: [
-          { minute: 0, usedHeapMb: usedMb },
-          { minute: 0.5, usedHeapMb: usedMb },
-        ],
-        monotonicGrowthDetected: false,
-      },
-      lifecycle: {
-        inputActionsTested: 1,
-        inputBlockedCount: 0,
-        initialLoadSucceeded: true,
-        audioUnlockSucceeded: true,
-        audioBlockedCount: 0,
-        pauseResumeCyclesTested: 0,
-        pauseResumeBlockedCount: 0,
-      },
-      capturedAt: new Date().toISOString(),
-    };
-  }
-
   function captureLiveState() {
     const hook = window.__PRESSMAKE__;
     const snap = (hook && typeof hook.getSnapshot === "function") ? (hook.getSnapshot() || {}) : {};
@@ -271,7 +186,6 @@ function buildLanFeedbackOverlayScript(config: {
         phase,
       },
       deviceProfile,
-      telemetrySample: buildHonestTelemetry(deviceProfile),
     };
   }
 
@@ -289,7 +203,6 @@ function buildLanFeedbackOverlayScript(config: {
       deviceProfile: (opts && opts.deviceProfile) || live.deviceProfile,
       category: (opts && opts.category) || "feel_issue",
       note: String((opts && opts.note) || "").trim(),
-      telemetrySample: live.telemetrySample,
       ...((opts && opts.submittedBy) ? { submittedBy: String(opts.submittedBy).trim() } : {}),
       submittedAt: new Date().toISOString(),
     };
@@ -484,7 +397,6 @@ async function readBoundedBody(req: IncomingMessage, maxBytes: number): Promise<
       total += chunk.byteLength;
       if (total > maxBytes) {
         settled = true;
-        req.pause();
         resolve({ ok: false, statusCode: 413, error: `Feedback payload exceeds ${maxBytes}-byte limit` });
         return;
       }
@@ -499,6 +411,11 @@ async function readBoundedBody(req: IncomingMessage, maxBytes: number): Promise<
       if (settled) return;
       settled = true;
       reject(err);
+    });
+    req.once("close", () => {
+      if (settled) return;
+      settled = true;
+      reject(new Error("Feedback request closed before the body was received"));
     });
   });
 }
@@ -553,6 +470,24 @@ export async function startLanFeedbackServer(
 
   const receivedFeedbackIds: string[] = [];
   let server: Server | null = null;
+  let expiryTimer: NodeJS.Timeout | undefined;
+  let closing: Promise<void> | undefined;
+  const close = () => {
+    if (!closing) {
+      options.signal?.removeEventListener("abort", onAbort);
+      clearTimeout(expiryTimer);
+      const listener = server;
+      closing = Promise.allSettled([
+        listener ? new Promise<void>((resolve) => {
+          listener.close(() => resolve());
+          listener.closeAllConnections();
+        }) : Promise.resolve(),
+        upstream.close(),
+      ]).then(() => {});
+    }
+    return closing;
+  };
+  const onAbort = () => { void close(); };
 
   try {
     let sharePayload!: FixedVersionSharePayload;
@@ -571,6 +506,7 @@ export async function startLanFeedbackServer(
 
       const rawRead = await readBoundedBody(req, maxBodyBytes);
       if (!rawRead.ok) {
+        res.shouldKeepAlive = false;
         writeJsonResponse(res, rawRead.statusCode, { ok: false, error: rawRead.error });
         return;
       }
@@ -657,7 +593,6 @@ export async function startLanFeedbackServer(
           category: sub.category,
           note: sub.note,
           deviceProfile: sub.deviceProfile,
-          ...(sub.telemetrySample ? { telemetrySample: sub.telemetrySample } : {}),
           ...(sub.submittedBy ? { submittedBy: sub.submittedBy } : {}),
           ...(sub.submittedAt ? { submittedAt: sub.submittedAt } : {}),
           trustedSession: options.trustedSession,
@@ -672,6 +607,7 @@ export async function startLanFeedbackServer(
                   ...(sub.replayBookmark.milestone !== undefined
                     ? { milestone: sub.replayBookmark.milestone }
                     : {}),
+                  ...(sub.replayBookmark.phase !== undefined ? { phase: sub.replayBookmark.phase } : {}),
                 },
               }
             : {}),
@@ -684,7 +620,10 @@ export async function startLanFeedbackServer(
         return;
       }
 
-      receivedFeedbackIds.push(stored.feedback.feedbackId);
+      if (!receivedFeedbackIds.includes(stored.feedback.feedbackId)) {
+        receivedFeedbackIds.push(stored.feedback.feedbackId);
+        if (receivedFeedbackIds.length > 1024) receivedFeedbackIds.shift();
+      }
       writeJsonResponse(res, 201, {
         ok: true,
         feedbackId: stored.feedback.feedbackId,
@@ -697,6 +636,8 @@ export async function startLanFeedbackServer(
     };
 
     const proxyUpstreamGet = (req: IncomingMessage, res: ServerResponse, pathname: string, search: string): void => {
+      const relativePath = pathname.slice(sessionPrefix.length) || "/";
+      const isEntryRequest = relativePath === "/" || relativePath === entryRoute;
       const upstreamReq = httpRequest(
         {
           hostname: "127.0.0.1",
@@ -705,42 +646,35 @@ export async function startLanFeedbackServer(
           method: req.method === "HEAD" ? "HEAD" : "GET",
           headers: {
             accept: req.headers.accept ?? "*/*",
+            ...(!isEntryRequest && req.headers.range ? { range: req.headers.range } : {}),
+            ...(!isEntryRequest && req.headers["accept-encoding"] ? { "accept-encoding": req.headers["accept-encoding"] } : {}),
           },
         },
         (upstreamRes) => {
           const status = upstreamRes.statusCode ?? 500;
-          const relPath = pathname.startsWith(sessionPrefix)
-            ? pathname.slice(sessionPrefix.length) || "/"
-            : pathname;
           const isEntryHtml =
-            status === 200 &&
-            req.method !== "HEAD" &&
-            (relPath === "/" || relPath === entryRoute) &&
+            status === 200 && isEntryRequest &&
             String(upstreamRes.headers["content-type"] ?? "").toLowerCase().includes("text/html");
-
+          const { connection: _connection, "keep-alive": _keepAlive, "transfer-encoding": _transferEncoding, ...headers } = upstreamRes.headers;
+          upstreamRes.once("error", (error) => res.destroy(error));
+          if (!isEntryHtml || req.method === "HEAD") {
+            if (isEntryHtml) {
+              delete headers["content-length"];
+              delete headers["accept-ranges"];
+            }
+            res.writeHead(status, headers);
+            upstreamRes.pipe(res);
+            return;
+          }
           const chunks: Buffer[] = [];
           upstreamRes.on("data", (chunk: Buffer) => chunks.push(chunk));
           upstreamRes.on("end", () => {
-            const rawBody = Buffer.concat(chunks);
-            const headers: Record<string, string | string[]> = {};
-            for (const [k, v] of Object.entries(upstreamRes.headers)) {
-              if (v !== undefined && k.toLowerCase() !== "content-length" && k.toLowerCase() !== "content-encoding") {
-                headers[k] = v;
-              }
-            }
-            if (isEntryHtml) {
-              const injected = Buffer.from(
-                injectOverlayScriptIntoHtml(rawBody.toString("utf8"), `${sessionPrefix}/__pm_lan_feedback.js`),
-                "utf8",
-              );
-              headers["content-length"] = String(injected.byteLength);
-              res.writeHead(status, headers);
-              res.end(injected);
-              return;
-            }
-            headers["content-length"] = String(rawBody.byteLength);
+            const injected = Buffer.from(injectOverlayScriptIntoHtml(Buffer.concat(chunks).toString("utf8"),
+              `${sessionPrefix}/__pm_lan_feedback.js`), "utf8");
+            delete headers["accept-ranges"];
+            headers["content-length"] = String(injected.byteLength);
             res.writeHead(status, headers);
-            res.end(req.method === "HEAD" ? undefined : rawBody);
+            res.end(injected);
           });
         },
       );
@@ -749,11 +683,27 @@ export async function startLanFeedbackServer(
           writeJsonResponse(res, 502, { ok: false, error: "Upstream sealed artifact server unavailable" });
         }
       });
+      res.once("close", () => upstreamReq.destroy());
       upstreamReq.end();
     };
 
-    server = createServer((req, res) => {
-      const parsedUrl = new URL(req.url ?? "/", "http://127.0.0.1");
+    server = createServer({ requestTimeout: 30_000, headersTimeout: 10_000 }, (req, res) => {
+      let parsedUrl: URL;
+      try {
+        if (!req.url?.startsWith("/") || req.url.startsWith("//")) throw new Error("Invalid request target");
+        parsedUrl = new URL(req.url, "http://127.0.0.1");
+      } catch {
+        writeJsonResponse(res, 400, { ok: false, error: "Invalid request URL" });
+        return;
+      }
+      const host = req.headers.host;
+      const localHost = `127.0.0.1:${server?.address() && (server.address() as { port: number }).port}`;
+      const lan = sharePayload ? new URL(sharePayload.shareUrl).host : "";
+      if (!sharePayload || (host !== lan && host !== localHost) ||
+          (req.headers.origin && req.headers.origin !== `http://${host}`)) {
+        writeJsonResponse(res, 403, { ok: false, error: "Unrecognized LAN share host or origin" });
+        return;
+      }
       const pathname = parsedUrl.pathname;
 
       if (pathname === "/__pressmake/feedback" || pathname === `${sessionPrefix}/__pressmake/feedback`) {
@@ -799,7 +749,7 @@ export async function startLanFeedbackServer(
       proxyUpstreamGet(req, res, normalizedPath, parsedUrl.search);
     });
 
-    const bindHost = options.bindHost ?? "127.0.0.1";
+    const bindHost = options.bindHost ?? "0.0.0.0";
     await new Promise<void>((resolve, reject) => {
       server!.once("error", reject);
       server!.listen(options.preferredPort ?? 0, bindHost, () => {
@@ -856,6 +806,10 @@ export async function startLanFeedbackServer(
       }),
       "utf8",
     );
+    options.signal?.throwIfAborted();
+    options.signal?.addEventListener("abort", onAbort, { once: true });
+    expiryTimer = setTimeout(onAbort, Math.max(0, Date.parse(expiresAt) - nowFn()));
+    expiryTimer.unref();
 
     const localOrigin = `http://127.0.0.1:${port}`;
     const localUrl = `${localOrigin}${sessionPrefix}/?pm_share_chk=${encodeURIComponent(options.shareCheckpointId)}`;
@@ -872,22 +826,10 @@ export async function startLanFeedbackServer(
       get receivedFeedbackIds() {
         return [...receivedFeedbackIds];
       },
-      async close() {
-        await new Promise<void>((resolve) => {
-          if (!server) {
-            resolve();
-            return;
-          }
-          server.close(() => resolve());
-        });
-        await upstream.close().catch(() => {});
-      },
+      close,
     };
   } catch (err) {
-    if (server) {
-      await new Promise<void>((resolve) => server!.close(() => resolve()));
-    }
-    await upstream.close().catch(() => {});
+    await close();
     throw err;
   }
 }

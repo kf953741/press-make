@@ -68,6 +68,7 @@ import {
   redoEditCommandOp,
   resolveDeclaredNaturalLanguageEditOp,
   undoEditCommandOp,
+  verifyCheckpointAssetBindings,
   type HostCreatorSessionBridge,
 } from "./session/host-session-ops.js";
 import { createEnginePluginRegistry, type EnginePluginRegistry } from "./engine-plugins.js";
@@ -522,8 +523,11 @@ export class StudioHost {
           throw new Error("Cannot promote revision before initial v1 exists");
         }
         const expectedRevision = proj.pointers.previewRev;
-        return this.trackProjectWrite(ctx, turnToken, (abortController) =>
-          this.runOrchestratedTurn({
+        return this.trackProjectWrite(ctx, turnToken, async (abortController) => {
+          const revision = ctx.ledger.getRevision(ctx.project.projectId, expectedRevision);
+          if (!revision) throw new Error("Cannot resolve source for checkpoint promotion");
+          await verifyCheckpointAssetBindings(ctx, revision.sourceRev, editableDocument?.assetSlots ?? [], revision.sourceRev);
+          return this.runOrchestratedTurn({
             ctx,
             kind: "tune_apply",
             turnToken,
@@ -540,8 +544,8 @@ export class StudioHost {
               createdAt: new Date().toISOString(),
               expiresAt: new Date(Date.now() + 30 * 60_000).toISOString(),
             },
-          }),
-        );
+          });
+        });
       },
     };
   }

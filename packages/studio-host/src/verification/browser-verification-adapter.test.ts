@@ -1,6 +1,8 @@
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { execFile } from "node:child_process";
 import os from "node:os";
 import path from "node:path";
+import { promisify } from "node:util";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { LocalCasStore } from "@pressmake/core";
 import { sha256Hex } from "@pressmake/protocol/node";
@@ -318,7 +320,7 @@ function makeBrowserSuite(projectId: string): SharedVerificationSuite {
           seed: 42,
           fixedDt: 1 / 60,
           totalTicks: 3,
-          events: [{ tick: 1, actionId: "recover", value: 1, pressed: true, sourceDevice: "keyboard" }],
+          events: [{ tick: 2, actionId: "recover", value: 1, pressed: true, sourceDevice: "keyboard" }],
         },
         assertions: [
           {
@@ -435,7 +437,21 @@ describe("Production Playwright Verification Adapter & CAS Persistent Signed Evi
       expect(evidence.milestoneResults.map((m) => m.milestone)).toEqual([...VERIFICATION_MILESTONE_KINDS]);
       expect(verifyEvidenceIntegrity(evidence).valid).toBe(true);
 
-      // 2. Simulate host restart: brand-new CasVerificationEvidenceStore & brand-new VerificationScheduler
+      // A fresh Node process has never seen the process-local evidence signing key.
+      const moduleUrl = new URL("../../dist/verification/browser-verification-adapter.js", import.meta.url).href;
+      const { stdout } = await promisify(execFile)(process.execPath, ["--input-type=module", "-e", `
+        const [url, storeRoot, projectId, evidenceId] = process.argv.slice(1);
+        const { CasVerificationEvidenceStore } = await import(url);
+        const result = await new CasVerificationEvidenceStore({ storeRoot, projectId }).loadAndVerifyEvidence(evidenceId);
+        if (!result.valid) throw new Error(result.reason);
+        process.stdout.write(JSON.stringify({ pid: process.pid, id: result.evidence.evidenceId, seal: result.evidence.evidenceSeal }));
+      `, moduleUrl, storeRoot, projectId, evidence.evidenceId], { timeout: 10_000 });
+      const child = JSON.parse(stdout);
+      expect(child.pid).not.toBe(process.pid);
+      expect(child.id).toBe(evidence.evidenceId);
+      expect(child.seal).not.toBe(evidence.evidenceSeal);
+
+      // The cache also works with fresh store/scheduler instances.
       const restartedStore = new CasVerificationEvidenceStore({ storeRoot, projectId });
       const loaded = await restartedStore.loadAndVerifyEvidence(evidence.evidenceId);
       expect(loaded.valid).toBe(true);
@@ -493,6 +509,13 @@ describe("Production Playwright Verification Adapter & CAS Persistent Signed Evi
       expect(cachedRun.cacheMisses).toBe(0);
       expect(cachedRun.browserEvidence?.reusedFromCache).toBe(true);
       expect(spyDriver.runMilestones).not.toHaveBeenCalled();
+      await expect(scheduler.executePlan({
+        suite,
+        contentIdentity: { ...contentIdentity, artifactDigest: sha256Hex("different artifact") },
+        seed: 42,
+        planInput: { impactScopes: ["behavior_code"], moduleContracts: [] },
+        browserDriver,
+      })).rejects.toThrow(/served artifact digest/);
 
       // 3. Honest Four-Layer Qualification from CAS-verified real Chromium evidence
       const report = buildFourLayerQualificationReport({
@@ -525,7 +548,23 @@ describe("Production Playwright Verification Adapter & CAS Persistent Signed Evi
       expect(report.layers.explicit_requirements.status).toBe("passed");
       expect(report.layers.target_device_budget.status).toBe("unverified_on_target_device");
       expect(report.layers.human_preference.status).toBe("unverified");
+      expect(report.layers.human_preference.verificationState).toBe("pending_human_eval");
       expect(report.highQualityBadge.eligible).toBe(false);
+
+      const desktopOnlySuite = structuredClone(suite);
+      desktopOnlySuite.milestones.find((spec) => spec.milestone === "core_action")!.assertions.push({
+        assertionId: "desktop-only", milestone: "core_action", label: "Desktop-only assertion",
+        metricPath: "metrics.lastInputDevice", operator: "eq", expected: "keyboard", severity: "requirement",
+      });
+      const viewportRegression = await scheduler.executePlan({
+        suite: desktopOnlySuite, contentIdentity, seed: 42,
+        planInput: { impactScopes: ["declared_param"], moduleContracts: [], forceFullIntegration: true },
+        instantChecker: () => ({ ok: true, hardDefects: [] }),
+        browserDriver,
+      });
+      expect(viewportRegression.browserEvidence?.assertionResults.filter((a) => a.assertionId === "desktop-only")
+        .map((a) => a.passed)).toEqual([true, false]);
+      expect(viewportRegression.browserEvidence?.passed).toBe(false);
 
       // Mismatched requirementVersion is rejected by Four-Layer Qualification
       const staleReqReport = buildFourLayerQualificationReport({

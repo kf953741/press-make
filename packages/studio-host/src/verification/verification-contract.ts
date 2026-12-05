@@ -295,6 +295,7 @@ export interface VerificationMilestoneObservation {
   readonly pageErrors?: readonly string[];
   readonly missingAssets?: readonly string[];
   readonly offlineBlocked?: boolean;
+  readonly mobileObservation?: Omit<VerificationMilestoneObservation, "mobileObservation">;
 }
 
 export const VerificationAssertionResultSchema = z
@@ -701,6 +702,8 @@ export interface VerificationDriver {
   readonly driverKind: VerificationDriverKind;
   readonly driverVersion: string;
   readonly environmentProfile: VerificationEnvironmentProfile;
+  readonly artifactDigest?: string;
+  resolveEnvironmentProfile?(signal?: AbortSignal): Promise<VerificationEnvironmentProfile>;
   prepareRun?(milestones: readonly VerificationMilestoneSpec[]): {
     readonly bookmarkDigest: string;
     readonly runMilestones: VerificationDriver["runMilestones"];

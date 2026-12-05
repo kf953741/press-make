@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { SafeNonNegativeIntSchema } from "./artifact.js";
 import { isValidSha256Hex } from "./codec.js";
-import { ReplayBookmarkSchema } from "./runtime-module.js";
+import { ReplayBookmarkSchema, ReplayMilestoneKindSchema } from "./runtime-module.js";
 
 // ============================================================================
 // 1. Minimum Supported Target Device Profiles & Provisional Budgets (ADR-004)
@@ -568,6 +568,12 @@ export const PlaytestShareFeedbackSchema = z
     sceneId: z.string().trim().min(1).max(128),
     entityId: z.string().trim().min(1).max(128).optional(),
     replayBookmark: ReplayBookmarkSchema,
+    reportedPlayState: z.object({
+      tick: SafeNonNegativeIntSchema.optional(),
+      elapsedSec: z.number().finite().nonnegative().max(86_400).optional(),
+      milestone: ReplayMilestoneKindSchema.optional(),
+      phase: z.string().trim().min(1).max(64).optional(),
+    }).strict().optional(),
     deviceProfile: TargetDeviceProfileIdSchema,
     category: PlaytestFeedbackCategorySchema,
     note: z.string().trim().min(1).max(1000),

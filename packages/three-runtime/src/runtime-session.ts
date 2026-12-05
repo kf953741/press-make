@@ -2,6 +2,7 @@ import type {
   RuntimeEditApplyPolicy,
   RuntimeEditablePropSpec,
   RuntimeEditablePropValue,
+  RuntimeEditableDocumentLike,
 } from "./editable-props.js";
 import {
   coerceBoundArtRecipe,
@@ -1381,6 +1382,38 @@ export class RuntimeSession {
   getAssetSlot(slotId: string): RuntimeAssetSlotEntry | undefined {
     const slot = this.assetSlots.get(slotId);
     return slot ? { ...slot } : undefined;
+  }
+
+  /** Hydrate the verified presentation bindings embedded in a sealed document at boot. */
+  hydratePersistedPresentation(document: RuntimeEditableDocumentLike): void {
+    this.assertLoaded();
+    if (this.busy || this.tick !== 0 || this.undoStack.length || this.redoStack.length) {
+      throw new Error("Persisted presentation bindings may only be hydrated at boot");
+    }
+    const recipe = document.artRecipeId === undefined ? this.artRecipe : coerceBoundArtRecipe(document.artRecipeId);
+    if (document.artRecipeId !== undefined && !recipe) throw new Error("Invalid persisted ArtRecipe");
+    const slots = new Map(this.assetSlots);
+    for (const reference of document.assetSlots ?? []) {
+      const declared = slots.get(reference.slotId);
+      if (!declared) continue;
+      const adoptedPath = reference.adoptedPath.replace(/^\.\//, "");
+      if (!adoptedPath.startsWith("assets/") || adoptedPath.split("/").some((part) =>
+        !/^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$/.test(part) || part.endsWith(".")) ||
+        !/^[0-9a-f]{64}$/i.test(reference.adoptedHash)) throw new Error("Invalid persisted asset reference");
+      slots.set(reference.slotId, { ...declared, adoptedPath, adoptedHash: reference.adoptedHash.toLowerCase() });
+    }
+    if (recipe) {
+      this.artRecipe = recipe;
+      this.activeParams.set("artRecipeId", recipe.id);
+      this.documentParams.set("artRecipeId", recipe.id);
+    }
+    this.assetSlots.clear();
+    for (const [id, slot] of slots) this.assetSlots.set(id, slot);
+    this.document = {
+      ...this.document!,
+      ...(recipe ? { artRecipeId: recipe.id } : {}),
+      assetSlots: deepCloneJson([...slots.values()]),
+    };
   }
 
   canUndo(): boolean {

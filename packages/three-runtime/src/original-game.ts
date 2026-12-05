@@ -21,7 +21,7 @@ import {
   type ThreeGameShellHandle,
   type ThreeGameShellOptions,
 } from "./game-shell.js";
-import type { BoundThreeLookSpecInput } from "./look-spec-adapter.js";
+import { coerceBoundArtRecipe, resolveShellOptionsFromArtRecipe, type BoundThreeLookSpecInput } from "./look-spec-adapter.js";
 import { FIXED_DT, createSeededRng } from "./physics.js";
 import type { RuntimeSession } from "./runtime-session.js";
 import { createRuntimeShellInput } from "./runtime-shell-input.js";
@@ -722,6 +722,12 @@ export function createOriginalThreeGame<
   const search = typeof window !== "undefined" ? window.location?.search : undefined;
   let seed = parseUrlSeed(search, options.defaultSeed ?? 42);
   const sceneId = parseUrlSceneId(search, options.defaultSceneId ?? "main");
+  const initialDoc =
+    options.editableDocument !== undefined ? options.editableDocument : readInitialEditableDocument();
+  const persistedRecipe = initialDoc?.artRecipeId ? coerceBoundArtRecipe(initialDoc.artRecipeId) : null;
+  if (initialDoc && (initialDoc.artRecipeId !== undefined || initialDoc.assetSlots?.length)) {
+    options.runtimeSession?.hydratePersistedPresentation(initialDoc);
+  }
   let rng = createSeededRng(seed);
   const random = () => rng();
 
@@ -737,6 +743,7 @@ export function createOriginalThreeGame<
   const shell = createThreeGameShell({
     ...(options.lookSpec !== undefined ? { lookSpec: options.lookSpec } : {}),
     ...(options.shellOptions ?? {}),
+    ...(persistedRecipe ? resolveShellOptionsFromArtRecipe(persistedRecipe) : {}),
     container,
     auditOriginalGeometry: true,
   });
@@ -1928,8 +1935,6 @@ export function createOriginalThreeGame<
     rng = createSeededRng(seed);
     options.onReset?.(ctx, seed);
     // Hydrate persisted src/editable-document.json overrides on cold boot before the first rendered frame.
-    const initialDoc =
-      options.editableDocument !== undefined ? options.editableDocument : readInitialEditableDocument();
     const initialOverrides = extractInitialEntityOverrides(initialDoc);
     for (const [entityId, patch] of initialOverrides) {
       entityPropOverrides.set(entityId, { ...(entityPropOverrides.get(entityId) ?? {}), ...patch });

@@ -127,8 +127,7 @@ describe("Canonical OperationRegistry Authoritative Schemas & Multi-Transport Co
       expect(op.resultSchema.properties.text).toMatchObject({ type: "string" });
       expect(Object.isFrozen(op.resultSchema)).toBe(true);
 
-      // Every required arg declared on the spec must exist in inputSchema.properties
-      for (const reqKey of op.requiredArgs ?? []) {
+      for (const reqKey of op.inputSchema.required ?? []) {
         expect(Object.hasOwn(op.inputSchema.properties, reqKey), `${op.operationId} missing required prop ${reqKey}`).toBe(true);
       }
 
@@ -266,6 +265,27 @@ describe("Canonical OperationRegistry Authoritative Schemas & Multi-Transport Co
     } finally {
       await bridge.close();
     }
+  });
+
+  it("enforces the operation schema at dispatch and rejects malformed executor output", async () => {
+    const ctx = {
+      workspaceDir: "/tmp/schema-test", ops: {} as UnifiedHostToolContext["ops"],
+      mode: "execute" as const, engineId: "three-3d", callbacks: makeAllCallbacks(),
+    };
+    const execute = vi.fn(async () => ({ ok: true, text: "executed" }));
+    for (const [name, args] of [
+      ["pressmake_asset", { action: "generate_image", prompt: "asset", outputPath: 12 }],
+      ["pressmake_generate_image", { prompt: "asset", outputPath: 12 }],
+    ] as const) {
+      const result = await DEFAULT_OPERATION_REGISTRY.executeOperation(ctx, name, args, execute);
+      expect(result).toMatchObject({ ok: false, errorCode: "INVALID_ARGUMENTS" });
+      expect(result.text).toContain("outputPath");
+    }
+    expect(execute).not.toHaveBeenCalled();
+    const malformed = await DEFAULT_OPERATION_REGISTRY.executeOperation(ctx, "pressmake_context", {},
+      async () => ({ ok: true, text: "bad image", images: [{ dataUrl: "data:invalid" }] } as unknown as Awaited<ReturnType<typeof execute>>));
+    expect(malformed).toMatchObject({ ok: false, errorCode: "EXECUTION_ERROR" });
+    expect(malformed.text).toContain("mediaType");
   });
 
   it("normalizes pre-aborted cancellation, mid-flight abort, and thrown executor errors consistently across all 30 operations", async () => {
