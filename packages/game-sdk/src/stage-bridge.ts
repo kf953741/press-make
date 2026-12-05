@@ -17,16 +17,35 @@ export interface StageNormalizedRect {
 
 export type StageEditablePropType = "number" | "boolean" | "string" | "color";
 
+export type StageEditablePropGroup = "prop" | "camera" | "material" | "transform";
+
+export type StageEditApplyPolicy = "live" | "next_restart";
+
 export type StageEditablePropValue = string | number | boolean | null;
 
 export interface StageEditablePropSpec {
   readonly key: string;
   readonly label?: string;
+  readonly group?: StageEditablePropGroup;
   readonly type: StageEditablePropType;
   readonly min?: number;
   readonly max?: number;
   readonly step?: number;
+  readonly unit?: string;
   readonly options?: readonly string[];
+  readonly defaultValue?: StageEditablePropValue;
+  readonly applyPolicy?: StageEditApplyPolicy;
+  readonly aliases?: readonly string[];
+}
+
+export interface StagePatchAck {
+  readonly ok: boolean;
+  readonly operationId?: string;
+  readonly appliedRevision: number;
+  readonly entityId: string;
+  readonly appliedProps: Record<string, StageEditablePropValue>;
+  readonly applyPolicy: StageEditApplyPolicy;
+  readonly error?: string;
 }
 
 export interface StageTuningParamSpec {
@@ -59,11 +78,16 @@ export interface StageDirectEditObject {
   readonly editableProps?: readonly StageEditablePropSpec[];
   /** Current property values shown in the inspector. */
   readonly props?: Readonly<Record<string, StageEditablePropValue>>;
+  /** Optional natural-language aliases for this entity. */
+  readonly aliases?: readonly string[];
 }
 
 export interface StageLivePatchEvent {
   readonly target: "tuning" | "object";
   readonly objectId?: string;
+  readonly operationId?: string;
+  readonly appliedRevision?: number;
+  readonly applyPolicy?: StageEditApplyPolicy;
   readonly appliedKeys: readonly string[];
   readonly patch: Readonly<Record<string, StageEditablePropValue>>;
   readonly tuning?: Readonly<Record<string, number | boolean>>;
@@ -106,6 +130,15 @@ export interface ApplyTuningPatchOptions {
   /** When true and `objectId` (or selected object) declares `tuningKeys`, restrict accepted keys to that set. */
   scopeToObject?: boolean;
   objectId?: string;
+  documentRevision?: number;
+  operationId?: string;
+  applyPolicy?: StageEditApplyPolicy;
+}
+
+export interface ApplyObjectPatchOptions {
+  documentRevision?: number;
+  operationId?: string;
+  applyPolicy?: StageEditApplyPolicy;
 }
 
 export interface TuningPatchResult {
@@ -113,6 +146,9 @@ export interface TuningPatchResult {
   readonly appliedKeys: string[];
   readonly rejectedKeys: string[];
   readonly tuning: Record<string, number | boolean>;
+  readonly appliedRevision: number;
+  readonly operationId?: string;
+  readonly ack: StagePatchAck;
 }
 
 export interface ObjectPatchResult {
@@ -121,6 +157,18 @@ export interface ObjectPatchResult {
   readonly appliedKeys: string[];
   readonly rejectedKeys: string[];
   readonly props: Record<string, StageEditablePropValue>;
+  readonly appliedRevision: number;
+  readonly applyPolicy: StageEditApplyPolicy;
+  readonly operationId?: string;
+  readonly ack: StagePatchAck;
+  readonly error?: string;
+}
+
+export interface LiveObjectPatchCallbackResult {
+  readonly ok?: boolean;
+  readonly props?: Record<string, StageEditablePropValue>;
+  readonly appliedRevision?: number;
+  readonly applyPolicy?: StageEditApplyPolicy;
   readonly error?: string;
 }
 
@@ -141,13 +189,25 @@ export interface StageDirectEditBridgeOptions {
   getTuning?: () => Record<string, number | boolean>;
   onLiveTuningPatch?: (
     patch: Record<string, number | boolean>,
-    meta: { readonly appliedKeys: readonly string[]; readonly objectId: string | null },
+    meta: {
+      readonly appliedKeys: readonly string[];
+      readonly objectId: string | null;
+      readonly documentRevision?: number;
+      readonly operationId?: string;
+      readonly applyPolicy?: StageEditApplyPolicy;
+    },
   ) => void | Record<string, number | boolean>;
   onLiveObjectPatch?: (
     objectId: string,
     patch: Record<string, StageEditablePropValue>,
-    meta: { readonly appliedKeys: readonly string[]; readonly object: StageDirectEditObject },
-  ) => void | Record<string, StageEditablePropValue>;
+    meta: {
+      readonly appliedKeys: readonly string[];
+      readonly object: StageDirectEditObject;
+      readonly documentRevision?: number;
+      readonly operationId?: string;
+      readonly applyPolicy: StageEditApplyPolicy;
+    },
+  ) => void | Record<string, StageEditablePropValue> | LiveObjectPatchCallbackResult;
   onLivePatch?: (event: StageLivePatchEvent) => void;
   onSelectObject?: (objectId: string | null, object: StageDirectEditObject | null) => void;
   onRestart?: (seed?: number, autoPlay?: boolean) => void;
@@ -176,6 +236,7 @@ export interface StageProjectionPayload {
   readonly maxHull: number;
   readonly boostCharge: number;
   readonly selectedObjectId: string | null;
+  readonly appliedRevision: number;
   readonly viewport: { readonly cssWidth: number; readonly cssHeight: number; readonly dpr: number };
   readonly objects: StageDirectEditObject[];
 }
@@ -183,6 +244,7 @@ export interface StageProjectionPayload {
 export interface StageDirectEditBridge {
   getObjects(): StageDirectEditObject[];
   getSelectedObjectId(): string | null;
+  getAppliedRevision(): number;
   selectObject(objectId: string | null): StageDirectEditObject | null;
   pickAt(normX: number, normY: number, options?: StagePickOptions): StageDirectEditObject | null;
   pickAllAt(normX: number, normY: number, options?: StagePickOptions): StageDirectEditObject[];
@@ -191,7 +253,11 @@ export interface StageDirectEditBridge {
     rawPatch: Readonly<Record<string, unknown>>,
     options?: ApplyTuningPatchOptions,
   ): TuningPatchResult;
-  applyObjectPatch(objectId: string, rawPatch: Readonly<Record<string, unknown>>): ObjectPatchResult;
+  applyObjectPatch(
+    objectId: string,
+    rawPatch: Readonly<Record<string, unknown>>,
+    options?: ApplyObjectPatchOptions,
+  ): ObjectPatchResult;
   buildProjection(): StageProjectionPayload;
   /** Attach a Workbench `MessagePort` directly (usable in headless tests or custom transport). */
   attachPort<TEvent extends StagePortMessageEvent = StagePortMessageEvent>(port: StagePortLike<TEvent>, onDetach?: () => void): () => void;
@@ -287,11 +353,30 @@ function cloneObject(obj: StageDirectEditObject): StageDirectEditObject {
           editableProps: obj.editableProps.map((p) => ({
             ...p,
             ...(p.options ? { options: [...p.options] } : {}),
+            ...(p.aliases ? { aliases: [...p.aliases] } : {}),
           })),
         }
       : {}),
     ...(obj.props ? { props: { ...obj.props } } : {}),
+    ...(obj.aliases ? { aliases: [...obj.aliases] } : {}),
   };
+}
+
+function isLiveObjectPatchCallbackResult(value: unknown): value is LiveObjectPatchCallbackResult {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const v = value as Record<string, unknown>;
+  return (
+    typeof v.ok === "boolean" ||
+    typeof v.appliedRevision === "number" ||
+    v.applyPolicy === "live" ||
+    v.applyPolicy === "next_restart" ||
+    typeof v.error === "string" ||
+    (v.props !== undefined && typeof v.props === "object" && v.props !== null && !Array.isArray(v.props))
+  );
+}
+
+function normalizeRevision(rev: unknown): number | undefined {
+  return typeof rev === "number" && Number.isSafeInteger(rev) && rev >= 0 ? rev : undefined;
 }
 
 function isLocalPreviewHost(hostname: string): boolean {
@@ -384,9 +469,17 @@ export function createStageDirectEditBridge(options: StageDirectEditBridgeOption
   const trustedOrigins = new Set([TRUSTED_WORKBENCH_ORIGIN, ...(options.trustedOrigins ?? [])]);
 
   let selectedObjectId: string | null = null;
+  let lastAppliedRevision = 0;
   let disposed = false;
   const portDisposers = new Set<() => void>();
   let activeCleanup: (() => void) | null = null;
+
+  const commitRevision = (candidate: number | undefined): number => {
+    if (candidate !== undefined && candidate > lastAppliedRevision) {
+      lastAppliedRevision = candidate;
+    }
+    return lastAppliedRevision;
+  };
 
   const findObject = (objectId: string | null): StageDirectEditObject | null => {
     if (!objectId) return null;
@@ -403,6 +496,10 @@ export function createStageDirectEditBridge(options: StageDirectEditBridgeOption
 
     getSelectedObjectId() {
       return selectedObjectId;
+    },
+
+    getAppliedRevision() {
+      return lastAppliedRevision;
     },
 
     selectObject(objectId) {
@@ -465,8 +562,32 @@ export function createStageDirectEditBridge(options: StageDirectEditBridgeOption
     },
 
     applyTuningPatch(rawPatch, patchOpts = {}) {
+      const requestedRev = normalizeRevision(patchOpts.documentRevision);
+      const operationId =
+        typeof patchOpts.operationId === "string" && patchOpts.operationId.trim()
+          ? patchOpts.operationId.trim()
+          : undefined;
+      const applyPolicy: StageEditApplyPolicy = patchOpts.applyPolicy ?? "live";
       if (!rawPatch || typeof rawPatch !== "object" || Array.isArray(rawPatch)) {
-        return { ok: false, appliedKeys: [], rejectedKeys: [], tuning: options.getTuning?.() ?? {} };
+        const tuning = options.getTuning?.() ?? {};
+        const ack: StagePatchAck = {
+          ok: false,
+          ...(operationId ? { operationId } : {}),
+          appliedRevision: lastAppliedRevision,
+          entityId: patchOpts.objectId ?? selectedObjectId ?? "__tuning__",
+          appliedProps: {},
+          applyPolicy,
+          error: "Tuning patch must be a plain object",
+        };
+        return {
+          ok: false,
+          appliedKeys: [],
+          rejectedKeys: [],
+          tuning,
+          appliedRevision: lastAppliedRevision,
+          ...(operationId ? { operationId } : {}),
+          ack,
+        };
       }
       const targetId = patchOpts.objectId ?? selectedObjectId;
       const targetObj = patchOpts.scopeToObject ? findObject(targetId) : null;
@@ -507,50 +628,110 @@ export function createStageDirectEditBridge(options: StageDirectEditBridgeOption
 
       const appliedKeys = Object.keys(clean);
       let nextTuning = options.getTuning?.() ?? {};
+      let appliedRevision = lastAppliedRevision;
       if (appliedKeys.length > 0) {
-        const returned = options.onLiveTuningPatch?.(clean, { appliedKeys, objectId: targetId });
+        const returned = options.onLiveTuningPatch?.(clean, {
+          appliedKeys,
+          objectId: targetId,
+          ...(requestedRev !== undefined ? { documentRevision: requestedRev } : {}),
+          ...(operationId ? { operationId } : {}),
+          applyPolicy,
+        });
         nextTuning = returned ?? options.getTuning?.() ?? { ...nextTuning, ...clean };
+        appliedRevision = commitRevision(requestedRev);
         options.onLivePatch?.({
           target: "tuning",
           ...(targetId ? { objectId: targetId } : {}),
+          ...(operationId ? { operationId } : {}),
+          appliedRevision,
+          applyPolicy,
           appliedKeys,
           patch: { ...clean },
           tuning: { ...nextTuning },
         });
       }
+      const ok = rejectedKeys.length === 0 || appliedKeys.length > 0;
+      const ack: StagePatchAck = {
+        ok,
+        ...(operationId ? { operationId } : {}),
+        appliedRevision,
+        entityId: targetId ?? "__tuning__",
+        appliedProps: { ...clean },
+        applyPolicy,
+        ...(!ok ? { error: `Rejected tuning keys: ${rejectedKeys.join(", ")}` } : {}),
+      };
       return {
-        ok: rejectedKeys.length === 0 || appliedKeys.length > 0,
+        ok,
         appliedKeys,
         rejectedKeys,
         tuning: { ...nextTuning },
+        appliedRevision,
+        ...(operationId ? { operationId } : {}),
+        ack,
       };
     },
 
-    applyObjectPatch(objectId, rawPatch) {
+    applyObjectPatch(objectId, rawPatch, patchOpts = {}) {
+      const requestedRev = normalizeRevision(patchOpts.documentRevision);
+      const operationId =
+        typeof patchOpts.operationId === "string" && patchOpts.operationId.trim()
+          ? patchOpts.operationId.trim()
+          : undefined;
+      const requestedPolicy: StageEditApplyPolicy = patchOpts.applyPolicy ?? "live";
       const obj = findObject(objectId);
       if (!obj) {
+        const error = `Unknown stage object: ${objectId}`;
+        const ack: StagePatchAck = {
+          ok: false,
+          ...(operationId ? { operationId } : {}),
+          appliedRevision: lastAppliedRevision,
+          entityId: objectId,
+          appliedProps: {},
+          applyPolicy: requestedPolicy,
+          error,
+        };
         return {
           ok: false,
           objectId,
           appliedKeys: [],
           rejectedKeys: Object.keys(rawPatch ?? {}),
           props: {},
-          error: `Unknown stage object: ${objectId}`,
+          appliedRevision: lastAppliedRevision,
+          applyPolicy: requestedPolicy,
+          ...(operationId ? { operationId } : {}),
+          ack,
+          error,
         };
       }
       if (!rawPatch || typeof rawPatch !== "object" || Array.isArray(rawPatch)) {
+        const error = "Patch must be a plain object";
+        const props = { ...(obj.props ?? {}) };
+        const ack: StagePatchAck = {
+          ok: false,
+          ...(operationId ? { operationId } : {}),
+          appliedRevision: lastAppliedRevision,
+          entityId: objectId,
+          appliedProps: {},
+          applyPolicy: requestedPolicy,
+          error,
+        };
         return {
           ok: false,
           objectId,
           appliedKeys: [],
           rejectedKeys: [],
-          props: { ...(obj.props ?? {}) },
-          error: "Patch must be a plain object",
+          props,
+          appliedRevision: lastAppliedRevision,
+          applyPolicy: requestedPolicy,
+          ...(operationId ? { operationId } : {}),
+          ack,
+          error,
         };
       }
       const specByKey = new Map((obj.editableProps ?? []).map((spec) => [spec.key, spec]));
       const clean: Record<string, StageEditablePropValue> = {};
       const rejectedKeys: string[] = [];
+      let effectivePolicy: StageEditApplyPolicy = requestedPolicy;
 
       for (const [key, value] of Object.entries(rawPatch)) {
         if (!isSafeKey(key)) {
@@ -568,28 +749,80 @@ export function createStageDirectEditBridge(options: StageDirectEditBridgeOption
           continue;
         }
         clean[key] = parsed.value;
+        if (spec.applyPolicy === "next_restart") {
+          effectivePolicy = "next_restart";
+        }
       }
 
       const appliedKeys = Object.keys(clean);
       let nextProps: Record<string, StageEditablePropValue> = { ...(obj.props ?? {}) };
+      let callbackOk = true;
+      let callbackError: string | undefined;
+      let appliedRevision = lastAppliedRevision;
+
       if (appliedKeys.length > 0) {
-        const returned = options.onLiveObjectPatch?.(objectId, clean, { appliedKeys, object: cloneObject(obj) });
-        nextProps = returned ?? { ...nextProps, ...clean };
-        options.onLivePatch?.({
-          target: "object",
-          objectId,
+        const returned = options.onLiveObjectPatch?.(objectId, clean, {
           appliedKeys,
-          patch: { ...clean },
-          props: { ...nextProps },
+          object: cloneObject(obj),
+          ...(requestedRev !== undefined ? { documentRevision: requestedRev } : {}),
+          ...(operationId ? { operationId } : {}),
+          applyPolicy: effectivePolicy,
         });
+        if (isLiveObjectPatchCallbackResult(returned)) {
+          if (returned.ok === false) callbackOk = false;
+          if (returned.error) callbackError = returned.error;
+          if (returned.applyPolicy) effectivePolicy = returned.applyPolicy;
+          if (returned.props) nextProps = { ...returned.props };
+          else if (callbackOk) nextProps = { ...nextProps, ...clean };
+          if (callbackOk) {
+            appliedRevision = commitRevision(normalizeRevision(returned.appliedRevision) ?? requestedRev);
+          }
+        } else {
+          nextProps = returned ?? { ...nextProps, ...clean };
+          appliedRevision = commitRevision(requestedRev);
+        }
+        if (callbackOk) {
+          options.onLivePatch?.({
+            target: "object",
+            objectId,
+            ...(operationId ? { operationId } : {}),
+            appliedRevision,
+            applyPolicy: effectivePolicy,
+            appliedKeys,
+            patch: { ...clean },
+            props: { ...nextProps },
+          });
+        }
       }
 
+      const ok = callbackOk && appliedKeys.length > 0 && rejectedKeys.length === 0;
+      const error =
+        callbackError ??
+        (!ok && rejectedKeys.length > 0
+          ? `Rejected object patch keys on "${objectId}": ${rejectedKeys.join(", ")}`
+          : !ok && appliedKeys.length === 0
+            ? `No editable properties applied on "${objectId}"`
+            : undefined);
+      const ack: StagePatchAck = {
+        ok,
+        ...(operationId ? { operationId } : {}),
+        appliedRevision,
+        entityId: objectId,
+        appliedProps: callbackOk ? { ...clean } : {},
+        applyPolicy: effectivePolicy,
+        ...(error ? { error } : {}),
+      };
       return {
-        ok: appliedKeys.length > 0 && rejectedKeys.length === 0,
+        ok,
         objectId,
-        appliedKeys,
+        appliedKeys: callbackOk ? appliedKeys : [],
         rejectedKeys,
         props: nextProps,
+        appliedRevision,
+        applyPolicy: effectivePolicy,
+        ...(operationId ? { operationId } : {}),
+        ack,
+        ...(error ? { error } : {}),
       };
     },
 
@@ -620,6 +853,7 @@ export function createStageDirectEditBridge(options: StageDirectEditBridgeOption
         maxHull: summary.maxHull ?? 100,
         boostCharge: summary.boostCharge ?? 0,
         selectedObjectId,
+        appliedRevision: lastAppliedRevision,
         viewport,
         objects: api.getObjects(),
       };
@@ -643,18 +877,35 @@ export function createStageDirectEditBridge(options: StageDirectEditBridgeOption
         const withReq = reqId ? { reqId } : {};
 
         if (msg.type === "pm:bridge:tune") {
-          const res = api.applyTuningPatch((msg.patch ?? {}) as Record<string, unknown>);
+          const documentRevision = normalizeRevision(msg.documentRevision);
+          const operationId = typeof msg.operationId === "string" && msg.operationId.trim() ? msg.operationId.trim() : undefined;
+          const applyPolicy = msg.applyPolicy === "live" || msg.applyPolicy === "next_restart" ? msg.applyPolicy : undefined;
+          const res = api.applyTuningPatch((msg.patch ?? {}) as Record<string, unknown>, {
+            ...(documentRevision !== undefined ? { documentRevision } : {}),
+            ...(operationId ? { operationId } : {}),
+            ...(applyPolicy ? { applyPolicy } : {}),
+          });
           port.postMessage({
             type: "pm:bridge:tuned",
             ...withReq,
             appliedKeys: res.appliedKeys,
             tuning: res.tuning,
+            appliedRevision: res.appliedRevision,
+            ...(res.operationId ? { operationId: res.operationId } : {}),
+            ack: res.ack,
           });
           return;
         }
         if (msg.type === "pm:bridge:patch_object") {
           const objectId = typeof msg.objectId === "string" ? msg.objectId : "";
-          const res = api.applyObjectPatch(objectId, (msg.patch ?? {}) as Record<string, unknown>);
+          const documentRevision = normalizeRevision(msg.documentRevision);
+          const operationId = typeof msg.operationId === "string" && msg.operationId.trim() ? msg.operationId.trim() : undefined;
+          const applyPolicy = msg.applyPolicy === "live" || msg.applyPolicy === "next_restart" ? msg.applyPolicy : undefined;
+          const res = api.applyObjectPatch(objectId, (msg.patch ?? {}) as Record<string, unknown>, {
+            ...(documentRevision !== undefined ? { documentRevision } : {}),
+            ...(operationId ? { operationId } : {}),
+            ...(applyPolicy ? { applyPolicy } : {}),
+          });
           port.postMessage({
             type: "pm:bridge:object_patched",
             ...withReq,
@@ -663,6 +914,11 @@ export function createStageDirectEditBridge(options: StageDirectEditBridgeOption
             appliedKeys: res.appliedKeys,
             rejectedKeys: res.rejectedKeys,
             props: res.props,
+            appliedRevision: res.appliedRevision,
+            applyPolicy: res.applyPolicy,
+            ...(res.operationId ? { operationId: res.operationId } : {}),
+            ...(res.error ? { error: res.error } : {}),
+            ack: res.ack,
           });
           emitProjection();
           return;

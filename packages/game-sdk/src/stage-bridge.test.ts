@@ -215,7 +215,7 @@ describe("createStageDirectEditBridge", () => {
     expect(tuning.moveSpeed).toBe(310);
     expect(onLiveTuningPatch).toHaveBeenCalledWith(
       { moveSpeed: 310 },
-      { appliedKeys: ["moveSpeed"], objectId: "hero" },
+      expect.objectContaining({ appliedKeys: ["moveSpeed"], objectId: "hero" }),
     );
 
     // Live object editableProps patching (type/enum/color/range validation).
@@ -321,5 +321,77 @@ describe("createStageDirectEditBridge", () => {
     bridge.dispose();
     expect(unmountedPort.onmessage).toBeNull();
     expect(() => bridge.mountPreviewBridge()()).not.toThrow();
+  });
+
+  it("propagates documentRevision and operationId into structured Stage ACK for object and tuning patches", () => {
+    const objects = makeObjects();
+    const tuning: Record<string, number | boolean> = { moveSpeed: 200 };
+    const bridge = createStageDirectEditBridge({
+      getObjects: () => objects,
+      tuningSpecs: [{ key: "moveSpeed", type: "number", min: 50, max: 500, step: 10 }],
+      getTuning: () => tuning,
+      onLiveTuningPatch: (p) => Object.assign(tuning, p),
+      onLiveObjectPatch: (id, p) => {
+        const obj = objects.find((o) => o.objectId === id)!;
+        const next = { ...obj.props, ...p };
+        (obj as { props?: Record<string, StageEditablePropValue> }).props = next;
+        return next;
+      },
+    });
+
+    const { hostPort, clientMessages, sendToHost } = createPortPair();
+    bridge.attachPort(hostPort);
+
+    sendToHost({
+      type: "pm:bridge:patch_object",
+      reqId: "ack-1",
+      objectId: "hero",
+      patch: { tint: "#22aaff", scale: 1.5 },
+      documentRevision: 7,
+      operationId: "op-7",
+      applyPolicy: "live",
+    });
+
+    expect(clientMessages[0]).toMatchObject({
+      type: "pm:bridge:object_patched",
+      reqId: "ack-1",
+      ok: true,
+      objectId: "hero",
+      appliedRevision: 7,
+      operationId: "op-7",
+      applyPolicy: "live",
+      ack: {
+        ok: true,
+        operationId: "op-7",
+        appliedRevision: 7,
+        entityId: "hero",
+        appliedProps: { tint: "#22aaff", scale: 1.5 },
+        applyPolicy: "live",
+      },
+    });
+    expect(bridge.getAppliedRevision()).toBe(7);
+
+    sendToHost({
+      type: "pm:bridge:tune",
+      reqId: "ack-2",
+      patch: { moveSpeed: 260 },
+      documentRevision: 8,
+      operationId: "op-8",
+    });
+
+    expect(clientMessages[2]).toMatchObject({
+      type: "pm:bridge:tuned",
+      reqId: "ack-2",
+      appliedRevision: 8,
+      operationId: "op-8",
+      ack: {
+        ok: true,
+        operationId: "op-8",
+        appliedRevision: 8,
+        appliedProps: { moveSpeed: 260 },
+        applyPolicy: "live",
+      },
+    });
+    expect(bridge.buildProjection().appliedRevision).toBe(8);
   });
 });
