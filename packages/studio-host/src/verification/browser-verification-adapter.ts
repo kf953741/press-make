@@ -622,7 +622,7 @@ function isSameOriginUrl(rawUrl: string, allowedOrigin: string): boolean {
 
 async function readPageObservation(page: PlaywrightPageLike): Promise<InPageObservationPayload> {
   return page.evaluate(() => {
-    const win = window as unknown as {
+    const win = globalThis as unknown as {
       __PRESSMAKE__?: {
         getSnapshot?: () => Record<string, unknown>;
         getEvents?: () => unknown[];
@@ -684,7 +684,7 @@ async function readPageObservation(page: PlaywrightPageLike): Promise<InPageObse
 async function advancePageTicks(page: PlaywrightPageLike, count: number): Promise<void> {
   const safeCount = Math.max(1, Math.min(240, Math.floor(count)));
   const steppedViaHook = await page.evaluate((ticks: number) => {
-    const win = window as unknown as {
+    const win = globalThis as unknown as {
       __PRESSMAKE__?: { step?: (n?: number) => unknown };
     };
     if (win.__PRESSMAKE__ && typeof win.__PRESSMAKE__.step === "function") {
@@ -943,7 +943,7 @@ export function createPlaywrightVerificationDriver(
               await page.goto(navUrl, { waitUntil: "domcontentloaded", timeout: bootTimeoutMs });
               await page.waitForFunction(
                 () => {
-                  const win = window as unknown as {
+                  const win = globalThis as unknown as {
                     __PRESSMAKE__?: { isReady?: () => boolean; getSnapshot?: () => unknown };
                   };
                   const hook = win.__PRESSMAKE__;
@@ -959,7 +959,7 @@ export function createPlaywrightVerificationDriver(
               const bookmarkPayload = options.bookmarksByMilestone?.[spec.milestone];
               if (bookmarkPayload) {
                 await page.evaluate((bm: Record<string, unknown>) => {
-                  const win = window as unknown as {
+                  const win = globalThis as unknown as {
                     __PRESSMAKE__?: { restoreBookmark?: (payload: Record<string, unknown>) => void };
                   };
                   win.__PRESSMAKE__?.restoreBookmark?.(bm);
