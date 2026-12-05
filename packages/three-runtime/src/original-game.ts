@@ -260,9 +260,9 @@ export interface PressMakeOriginalGameHook<
   reset(seed?: number): void;
   restart(seed?: number, autoPlay?: boolean): OriginalGameSnapshot;
   /** Pause automatic simulation ticks for an isolated verification page. */
-  beginDeterministicVerification?(): void;
-  /** Controlled deterministic tick stepping explicitly rejects undeclared legacy games. */
-  step(ticks?: number, actions?: readonly RuntimeInputActionFrameEvent[]): OriginalGameSnapshot;
+  beginDeterministicVerification(): void;
+  /** Available after selecting the controlled verification clock. */
+  readonly step?: ((ticks?: number, actions?: readonly RuntimeInputActionFrameEvent[]) => OriginalGameSnapshot) | undefined;
   /** Controlled bookmark restore; returns `false` on legacy games without `runtimeSession` or `onRestoreBookmark`. */
   restoreBookmark(bookmark: RuntimeReplayBookmark | Record<string, unknown>): boolean;
   setTuning(patch: Partial<TConfig> | Record<string, unknown>): TConfig;
@@ -2014,14 +2014,13 @@ export function createOriginalThreeGame<
     disposed: false,
   };
 
-  const hookStep = (ticks = 1, rawActions?: readonly RuntimeInputActionFrameEvent[]): OriginalGameSnapshot => {
+  const beginDeterministicVerification = (): void => {
     if (!supportsDeterministicStep) {
       throw new Error(
         "Deterministic window.__PRESSMAKE__.step() is unsupported for legacy games without a controlled runtime declaration",
       );
     }
     manualVerificationClock = true;
-    return step(ticks, rawActions);
   };
 
   const installedHook: PressMakeOriginalGameHook<TConfig> = {
@@ -2034,8 +2033,8 @@ export function createOriginalThreeGame<
       reset(nextSeed, false);
     },
     restart,
-    ...(supportsDeterministicStep ? { beginDeterministicVerification: () => { manualVerificationClock = true; } } : {}),
-    step: hookStep,
+    beginDeterministicVerification,
+    get step() { return manualVerificationClock ? step : undefined; },
     restoreBookmark,
     setTuning,
     applyConfigPatch: setTuning,

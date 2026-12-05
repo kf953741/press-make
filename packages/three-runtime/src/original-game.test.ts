@@ -1140,7 +1140,9 @@ describe("createOriginalThreeGame", () => {
     // Controlled hook exposes deterministic step(ticks, actions?) and restoreBookmark(bookmark)
     const hook = env.win.__PRESSMAKE__ as PressMakeOriginalGameHook;
     const bmAt5 = session.createBookmark("core_action", "At tick 5");
-    hook.step(4, [{ tick: 7, actionId: "sculpt_pull", value: 1, sourceDevice: "replay" }]);
+    expect(hook.step).toBeUndefined();
+    hook.beginDeterministicVerification();
+    hook.step!(4, [{ tick: 7, actionId: "sculpt_pull", value: 1, sourceDevice: "replay" }]);
     expect(hook.getSnapshot().tick).toBe(9);
     expect(session.getTick()).toBe(9);
     expect(hook.restoreBookmark({ ...bmAt5, tick: 8 })).toBe(false);
@@ -1174,7 +1176,8 @@ describe("createOriginalThreeGame", () => {
       const hook = env.win.__PRESSMAKE__ as PressMakeOriginalGameHook;
       hook.start();
       expect(hook.getSnapshot().tick).toBe(0);
-      expect(() => hook.step(5)).toThrow(/unsupported for legacy games/i);
+      expect(hook.step).toBeUndefined();
+      expect(() => hook.beginDeterministicVerification()).toThrow(/unsupported for legacy games/i);
       expect(hook.getSnapshot().tick).toBe(0);
       expect(hook.restoreBookmark({ bookmarkId: "fake", tick: 12 })).toBe(false);
       expect(hook.getSnapshot().tick).toBe(0);
