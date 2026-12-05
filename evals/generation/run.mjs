@@ -13,13 +13,23 @@ const { values } = parseArgs({ options: {
   "cases-file": { type: "string" }, "expect-source-head": { type: "string" },
   "plan-only": { type: "boolean" },
   "original-flow": { type: "boolean" },
+  "external-media": { type: "string" },
 } });
-const cases = JSON.parse(await readFile(values["cases-file"] ?? new URL("./cases.json", import.meta.url), "utf8"));
+const rawCasesJson = JSON.parse(await readFile(values["cases-file"] ?? new URL("./cases.json", import.meta.url), "utf8"));
+const cases = Array.isArray(rawCasesJson)
+  ? rawCasesJson
+  : (rawCasesJson && typeof rawCasesJson === "object" && Array.isArray(rawCasesJson.cases) ? rawCasesJson.cases : null);
 const matches = Array.isArray(cases) ? cases.filter(entry => entry?.id === values.case) : [];
 const item = matches.length === 1 ? matches[0] : undefined;
 const minutes = Number(values["timeout-minutes"]);
 const planOnly = values["plan-only"] === true;
 const originalFlow = values["original-flow"] === true;
+const externalMediaArg = values["external-media"];
+if (externalMediaArg !== undefined && externalMediaArg !== "off" && externalMediaArg !== "on") {
+  throw new Error('--external-media must be "off" or "on".');
+}
+const externalMedia = externalMediaArg === "on";
+const externalMediaMode = externalMedia ? "on" : "off";
 const model = values.model ?? "gpt-6.2-sol";
 const effort = values.effort ?? "xhigh";
 if ((!planOnly && !values.out) || !item || ![item.id, item.prompt, item.watchFor].every(value => typeof value === "string" && value.trim()) ||
@@ -59,7 +69,7 @@ const canonicalJson = (value) => {
   return JSON.stringify(value);
 };
 const identity = {
-  sourceHead, sourceDirty, model, effort, externalMedia: false, maxRepairRounds: 2, timeoutMinutes: minutes,
+  sourceHead, sourceDirty, model, effort, externalMedia, maxRepairRounds: 2, timeoutMinutes: minutes,
   directionHash: direction ? sha256(direction) : null,
   caseHash: sha256(canonicalJson(item)),
   promptHash: sha256(prompt),
@@ -69,6 +79,9 @@ const inputHash = sha256(canonicalJson(identity));
 if (planOnly) {
   console.log(JSON.stringify({
     schemaVersion: 1, status: "plan-only", providerInvoked: false, case: item.id, ...identity, inputHash,
+    ...(typeof item.lane === "string" ? { lane: item.lane } : {}),
+    ...(typeof item.split === "string" && typeof item.lane === "string" ? { split: item.split } : {}),
+    ...(externalMediaArg !== undefined || typeof item.lane === "string" ? { externalMediaMode } : {}),
   }, null, 2));
   process.exit(0);
 }
@@ -91,7 +104,7 @@ const host = new StudioHost({
     modelId: model, reasoningEffort: effort,
     engineId: options.project.engineId, projectDir: options.workspaceDir,
     initialSnapshot: options.initialSnapshot, sandboxBaseDir: staging,
-    webSearchMode: "disabled", imageGenerationEnabled: false,
+    webSearchMode: "disabled", imageGenerationEnabled: externalMedia,
     hostToolCallbacks: {
       playtestCandidate: options.playtestCandidate,
       ...(originalFlow && options.playSession ? { playSession: options.playSession } : {}),
@@ -102,9 +115,32 @@ const startedPerf = performance.now();
 const elapsedSinceStartMs = () => Math.max(0, Math.round(performance.now() - startedPerf));
 const report = {
   case: item, ...identity, inputHash,
+  ...(typeof item.lane === "string" ? { lane: item.lane } : {}),
+  ...(typeof item.split === "string" ? { split: item.split } : {}),
+  externalMediaMode,
   toolCalls: {},
   status: "running", milestones: [], humanVerdict: null,
   phaseElapsedMs: {},
+  stageTimingsMs: {
+    directorPlanMs: null,
+    compileMs: null,
+    replayVerifyMs: null,
+    firstPlayableMs: null,
+    fullCommitMs: null,
+    humanAcceptanceMs: null,
+  },
+  phase1ZeroAgentEditRatio: null,
+  blindEvalRubric: {
+    schemaVersion: 1,
+    status: "awaiting_human_raters",
+    automatedScoreCannotSubstituteHumanPreference: true,
+    dimensions: ["visual_preference", "gameplay_comprehension", "willingness_to_replay"],
+    minHumanRatersPerPair: 3,
+    minBlindWinOrTieRate: 0.6,
+    humanRaterCount: 0,
+    blindWinOrTieRate: null,
+    humanVerdict: null,
+  },
   runtimePhaseDurations: [],
 };
 let measuringTurn = false;
@@ -177,6 +213,21 @@ try {
   clearTimeout(timer);
   await measure("closeProject", () => host.closeProject());
   report.elapsedMs = elapsedSinceStartMs();
+  const buildSum = report.runtimePhaseDurations
+    .filter((entry) => entry.event === "build_finished")
+    .reduce((sum, entry) => sum + entry.durationMs, 0);
+  const playtestSum = report.runtimePhaseDurations
+    .filter((entry) => entry.event === "playtest_finished")
+    .reduce((sum, entry) => sum + entry.durationMs, 0);
+  const settledMilestone = report.milestones.find((entry) => entry.event === "turn_settled");
+  report.stageTimingsMs = {
+    directorPlanMs: report.phaseElapsedMs.prepareOriginal ?? null,
+    compileMs: buildSum > 0 ? Math.round(buildSum) : null,
+    replayVerifyMs: playtestSum > 0 ? Math.round(playtestSum) : null,
+    firstPlayableMs: report.firstCandidateReadyMs ?? settledMilestone?.elapsedMs ?? null,
+    fullCommitMs: settledMilestone?.elapsedMs ?? report.elapsedMs,
+    humanAcceptanceMs: null,
+  };
   await writeFile(path.join(root, "report.json"), JSON.stringify(report, null, 2) + "\n");
 }
 console.log(JSON.stringify({ case: item.id, status: report.status, elapsedMs: report.elapsedMs, report: path.join(root, "report.json") }));
