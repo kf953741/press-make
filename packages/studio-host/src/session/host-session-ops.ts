@@ -36,6 +36,10 @@ import {
   type UndoEditCommandRequest,
 } from "../rpc.js";
 import type { AckStageRevisionResult, CreatorSession } from "./creator-session.js";
+import {
+  syncStagedAssetsIntoCheckpointDir,
+  type HostProjectMediaContext,
+} from "./host-asset-adoption.js";
 import { resolveDeclaredNaturalLanguageEdit } from "./natural-language-edit-router.js";
 
 export async function verifyCheckpointAssetBindings(
@@ -70,6 +74,7 @@ export interface HostCreatorSessionBridge {
   assertNotClosing(ctx: OpenProjectSession): void;
   assertMatchingProjectId(ctx: OpenProjectSession, projectId: string, sessionId?: string): void;
   requireCreatorSession(): CreatorSession;
+  getMediaContext?(): HostProjectMediaContext | null;
   runCheckpoint(ctx: OpenProjectSession, task: () => Promise<CreatorCheckpointResult>): Promise<CreatorCheckpointResult>;
   submitTuningSave(req: SubmitTuningSaveRequest): Promise<{ committed: boolean; revision?: { revision: number } }>;
   promoteDocumentToRevision(params: {
@@ -309,6 +314,11 @@ export async function createCreatorCheckpointOp(
             "utf8",
           );
         }
+        await syncStagedAssetsIntoCheckpointDir({
+          tmpDir,
+          slots: documentView.assetSlots,
+          mediaContext: bridge.getMediaContext?.() ?? null,
+        });
         const snap = await ctx.store.snapshotSource(tmpDir);
         const previewRevision = ctx.ledger.getProject(ctx.project.projectId)?.pointers.previewRev;
         const legacySourceRev = previewRevision == null ? undefined : ctx.ledger.getRevision(ctx.project.projectId, previewRevision)?.sourceRev;

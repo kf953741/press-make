@@ -95,21 +95,44 @@ export function createMediaJobAndIntakeAssetVerifier(options: {
   readonly mediaJobJournal?: Pick<MediaJobJournal, "getJob">;
   readonly verifiedIntakeRegistry?: ReadonlyMap<string, VerifiedAssetIntakeRecord>;
   readonly assetRootDir: string;
+  /** Optional content-addressed staging root (`.pressmake/staged-assets/<sha256>/<adoptedPath>`) for uncommitted CreatorSession adoptions. */
+  readonly stagingAssetRootDir?: string;
   readonly maxAssetBytes?: number;
 }): VerifiedAssetAdoptionVerifier {
   const maxAssetBytes = Math.max(1024, options.maxAssetBytes ?? 64 * 1024 * 1024);
 
-  const verifyReference = async (adoptedPath: string, contentHash: string): Promise<VerifiedAssetAdoptionCheckResult> => {
+  const checkFileHash = async (filePath: string, expectedHash: string): Promise<VerifiedAssetAdoptionCheckResult> => {
     try {
-      const file = path.join(options.assetRootDir, assertSafeRelativePosixPath(adoptedPath.replace(/^\.\//, "")));
-      await assertNoSymlinkPath(file, { leaf: "file" });
-      const actualHash = sha256Hex(await readRegularFileBounded(file, maxAssetBytes));
-      return actualHash === contentHash.toLowerCase() ? { verified: true } : {
-        verified: false, reason: `Adopted asset file SHA-256 mismatch on disk (expected ${contentHash}, got ${actualHash})`,
+      await assertNoSymlinkPath(filePath, { leaf: "file" });
+      const actualHash = sha256Hex(await readRegularFileBounded(filePath, maxAssetBytes));
+      return actualHash === expectedHash ? { verified: true } : {
+        verified: false, reason: `Adopted asset file SHA-256 mismatch on disk (expected ${expectedHash}, got ${actualHash})`,
       };
     } catch (err) {
       return { verified: false, reason: `Adopted asset file missing or unreadable: ${err instanceof Error ? err.message : String(err)}` };
     }
+  };
+
+  const verifyReference = async (adoptedPath: string, contentHash: string): Promise<VerifiedAssetAdoptionCheckResult> => {
+    const normalizedHash = contentHash.toLowerCase();
+    let safeRelPath: string;
+    try {
+      safeRelPath = assertSafeRelativePosixPath(adoptedPath.replace(/^\.\//, ""));
+    } catch (err) {
+      return { verified: false, reason: `Invalid adoptedPath: ${err instanceof Error ? err.message : String(err)}` };
+    }
+    const workspaceCheck = await checkFileHash(path.join(options.assetRootDir, safeRelPath), normalizedHash);
+    if (workspaceCheck.verified) return workspaceCheck;
+    if (options.stagingAssetRootDir) {
+      const stagedPath = path.join(options.stagingAssetRootDir, normalizedHash, safeRelPath);
+      const stagedCheck = await checkFileHash(stagedPath, normalizedHash);
+      if (stagedCheck.verified) return stagedCheck;
+      return {
+        verified: false,
+        reason: `${workspaceCheck.reason ?? "Workspace file mismatch"}; staged asset check failed: ${stagedCheck.reason ?? "mismatch"}`,
+      };
+    }
+    return workspaceCheck;
   };
 
   return Object.assign(async (input: VerifiedAssetAdoptionCheckInput): Promise<VerifiedAssetAdoptionCheckResult> => {

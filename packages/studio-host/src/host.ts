@@ -56,8 +56,12 @@ import { prepareOriginalIdea } from "./host/original-idea.js";
 import {
   CompilationReceiptCache,
   CreatorSession,
+  createHostProjectMediaContext,
+  openHostCreatorSession,
+  preparePromotedAssetSlotSync,
   type AckStageRevisionResult,
   type CompilationCacheStats,
+  type HostProjectMediaContext,
 } from "./session/index.js";
 import {
   ackStageRevisionOp,
@@ -202,6 +206,7 @@ import {
 } from "./host/export-ops.js";
 import {
   adoptInlineGeneratedImageOp,
+  adoptVerifiedAssetToSessionOp,
   checkWorkspacePixelArtOp,
   convertBlendToGlbOp,
   generateAndAdoptAssetOp,
@@ -212,6 +217,7 @@ import {
   readWorkspaceMediaAssetOp,
   synthesizeProceduralAudioOp,
   useAssetFromLibraryOp,
+  type AdoptVerifiedAssetToSessionRequest,
 } from "./host/asset-ops.js";
 import {
   enhancePromptOp,
@@ -396,6 +402,7 @@ export class StudioHost {
   private eventSeq = 0;
   private sessionEpochCounter = 0;
   private activeCreatorSession: CreatorSession | null = null;
+  private activeMediaContext: HostProjectMediaContext | null = null;
   private readonly shareFeedbackServices = new WeakMap<object, Promise<StatefulShareFeedbackService>>();
   private readonly compilationCache = new CompilationReceiptCache();
   private readonly listeners = new Set<(ev: SequencedStudioEvent) => void>();
@@ -449,6 +456,8 @@ export class StudioHost {
       playSessionTmpPendingCleanup: this.playSessionTmpPendingCleanup,
       compilationCache: this.compilationCache,
       getActiveProject: () => this.activeProject,
+      getCreatorSession: () => this.activeCreatorSession,
+      getMediaContext: () => this.activeMediaContext,
       getActiveTurnCtx: () => this.activeTurnCtx,
       getActivePreviewInfo: () => this.activePreview?.info ?? null,
       getActiveLanPreviewInfo: () =>
@@ -519,6 +528,7 @@ export class StudioHost {
         }
         return this.activeCreatorSession;
       },
+      getMediaContext: () => this.activeMediaContext,
       submitTuningSave: (req) => this.submitTuningSave(req),
       promoteDocumentToRevision: async ({ ctx, tuningPatch, editableDocument, turnToken }) => {
         const proj = ctx.ledger.getProject(ctx.project.projectId);
@@ -529,12 +539,18 @@ export class StudioHost {
         return this.trackProjectWrite(ctx, turnToken, async (abortController) => {
           const revision = ctx.ledger.getRevision(ctx.project.projectId, expectedRevision);
           if (!revision) throw new Error("Cannot resolve source for checkpoint promotion");
-          await verifyCheckpointAssetBindings(ctx, revision.sourceRev, editableDocument?.assetSlots ?? [], revision.sourceRev);
+          const { applyVerifiedAssets } = await preparePromotedAssetSlotSync({
+            ctx,
+            baselineSourceRev: revision.sourceRev,
+            slots: editableDocument?.assetSlots ?? [],
+            mediaContext: this.activeMediaContext,
+          });
           return this.runOrchestratedTurn({
             ctx,
             kind: "tune_apply",
             turnToken,
             abortController,
+            ...(applyVerifiedAssets ? { applyReadyDirectorArtwork: applyVerifiedAssets } : {}),
             command: {
               commandId: `studio-doc-promote-${randomUUID().slice(0, 8)}`,
               projectId: ctx.project.projectId,
@@ -876,7 +892,8 @@ export class StudioHost {
     });
     this.enginePluginRegistry.ensureEnabledForProject(opened.project.engineId);
     this.activeProject = { ...opened, projectSessionId: randomUUID() };
-    this.activeCreatorSession = await CreatorSession.open({
+    this.activeMediaContext = createHostProjectMediaContext(this.activeProject);
+    this.activeCreatorSession = await openHostCreatorSession({
       workspaceDir: opened.canonicalWorkspaceDir,
       projectId: opened.project.projectId,
       projectSessionId: this.activeProject.projectSessionId,
@@ -884,6 +901,7 @@ export class StudioHost {
       engineId: opened.project.engineId,
       skeletonId: opened.project.skeletonId,
       syncWorkspaceConfig: false,
+      mediaContext: this.activeMediaContext,
     });
 
     try {
@@ -932,6 +950,8 @@ export class StudioHost {
     this.activeCreatorSession?.close();
     await this.activeCreatorSession?.drain();
     this.activeCreatorSession = null;
+    this.activeMediaContext?.close();
+    this.activeMediaContext = null;
     if (ctx) {
       this.closingProjects.add(ctx);
       const active = this.activeTurnCtx;
@@ -2120,6 +2140,16 @@ export class StudioHost {
     return adoptInlineGeneratedImageOp(this.opsCtx, rawReq, turnOpts);
   }
 
+  adoptVerifiedAssetToSession(
+    req: AdoptVerifiedAssetToSessionRequest,
+  ): Promise<DispatchEditCommandResponse & { readonly assetId: string; readonly adoptedPath: string; readonly contentHash: string }> {
+    return adoptVerifiedAssetToSessionOp(this.opsCtx, req);
+  }
+
+  getMediaJobJournal() {
+    return this.activeMediaContext?.mediaJobJournal ?? null;
+  }
+
   updateLockedRules(
     rawReq: UpdateLockedRulesRequest,
     turnOpts?: { turnToken?: string },
@@ -2317,10 +2347,11 @@ export class StudioHost {
           previousSession?.close();
           await previousSession?.drain();
           try {
-            const nextSession = await CreatorSession.open({
+            const nextSession = await openHostCreatorSession({
               workspaceDir: ctx.canonicalWorkspaceDir, projectId: ctx.project.projectId,
               projectSessionId: ctx.projectSessionId, projectSessionEpoch: ++this.sessionEpochCounter,
               engineId: ctx.project.engineId, skeletonId: ctx.project.skeletonId, syncWorkspaceConfig: false,
+              mediaContext: this.activeMediaContext,
             });
             if (this.activeProject === ctx && !this.closingProjects.has(ctx)) this.activeCreatorSession = nextSession;
             else nextSession.close();

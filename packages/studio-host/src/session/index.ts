@@ -1,12 +1,26 @@
 export {
   CreatorSession,
+  createMediaJobAndIntakeAssetVerifier,
   type AckStageRevisionInput,
   type AckStageRevisionResult,
   type CreateCheckpointOptions,
   type CreatorCheckpointRecord,
   type CreatorSessionOpenOptions,
   type RuntimeProjectedEntityInput,
+  type VerifiedAssetAdoptionCheckInput,
+  type VerifiedAssetAdoptionCheckResult,
+  type VerifiedAssetAdoptionVerifier,
+  type VerifiedAssetIntakeRecord,
 } from "./creator-session.js";
+
+export {
+  createHostProjectMediaContext,
+  openHostCreatorSession,
+  preparePromotedAssetSlotSync,
+  syncStagedAssetsIntoCheckpointDir,
+  type HostProjectMediaContext,
+  type StagedSlotProvenance,
+} from "./host-asset-adoption.js";
 
 export {
   resolveDeclaredNaturalLanguageEdit,
