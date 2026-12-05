@@ -18,6 +18,7 @@ import {
   type PlaytestFeedbackCategory,
   type PlaytestShareFeedback,
   type PlaytestShareFeedbackInput,
+  type ReplayMilestoneKind,
   type TargetDeviceProfileId,
 } from "@pressmake/protocol";
 import { sha256Hex } from "@pressmake/protocol/node";
@@ -556,6 +557,108 @@ export class StatefulShareFeedbackService {
   async submitFeedback(rawFeedback: PlaytestShareFeedbackInput): Promise<StoredPlaytestShareFeedback> {
     const parsed = PlaytestShareFeedbackSchema.parse(rawFeedback);
     return this.serialize(() => this.submitParsedFeedback(parsed));
+  }
+
+  /**
+   * Server-authenticated LAN feedback intake: binds a verified live player report
+   * (captured from `window.__PRESSMAKE__` and authenticated by a per-share HMAC token)
+   * onto the host's trusted fixed-checkpoint `RuntimeSession` bookmark, never trusting
+   * client-supplied snapshot bytes to alter host document/revision state.
+   */
+  async acceptAuthenticatedLanFeedback(params: {
+    readonly shareId: string;
+    readonly feedbackId: string;
+    readonly sceneId: string;
+    readonly entityId?: string;
+    readonly category: PlaytestFeedbackCategory;
+    readonly note: string;
+    readonly deviceProfile: TargetDeviceProfileId;
+    readonly telemetrySample?: DevicePerformanceTelemetryReport;
+    readonly submittedBy?: string;
+    readonly submittedAt?: string;
+    readonly trustedSession: RuntimeSession;
+    readonly baseBookmarkId: string;
+    readonly clientLiveCapture?: {
+      readonly tick?: number;
+      readonly elapsedSec?: number;
+      readonly milestone?: ReplayMilestoneKind;
+    };
+  }): Promise<StoredPlaytestShareFeedback> {
+    return this.serialize(async () => {
+      const share = this.shares.get(params.shareId);
+      if (!share) {
+        throw new Error(`Unknown shareId "${params.shareId}"; register fixed-version share payload first.`);
+      }
+      if (share.channel !== "lan_qr") {
+        throw new Error(`Share "${params.shareId}" is not a LAN QR feedback share.`);
+      }
+      if (share.expiresAt && Date.parse(share.expiresAt) <= Date.now()) {
+        throw new Error("Share checkpoint link has expired");
+      }
+      const sessionSnap = params.trustedSession.snapshot();
+      if (
+        sessionSnap.projectId !== share.projectId ||
+        sessionSnap.documentRevision !== share.documentRevision ||
+        sessionSnap.activeRuntimeRevision !== share.documentRevision
+      ) {
+        throw new Error("Trusted runtime session does not match the active LAN share project and revision");
+      }
+      if (!params.trustedSession.hasScene(params.sceneId, params.entityId)) {
+        throw new Error(
+          `Scene "${params.sceneId}"${params.entityId ? ` / entity "${params.entityId}"` : ""} is not declared in the shared checkpoint`,
+        );
+      }
+
+      const rawBase = params.trustedSession.getBookmark(params.baseBookmarkId);
+      const baseBookmark = ReplayBookmarkSchema.parse(rawBase);
+      if (
+        baseBookmark.sessionSnapshot?.projectId !== share.projectId ||
+        baseBookmark.documentRevision !== share.documentRevision ||
+        baseBookmark.sessionSnapshot.activeRuntimeRevision !== share.documentRevision
+      ) {
+        throw new Error("Trusted base bookmark does not match the fixed LAN share revision");
+      }
+
+      const liveTickNote =
+        params.clientLiveCapture?.tick !== undefined
+          ? ` (client live tick=${params.clientLiveCapture.tick})`
+          : "";
+      const trustedBookmark = ReplayBookmarkSchema.parse({
+        ...structuredClone(baseBookmark),
+        bookmarkId: `lan-bm-${params.feedbackId}`.slice(0, 128),
+        milestone: params.clientLiveCapture?.milestone ?? baseBookmark.milestone,
+        label: `LAN mobile feedback @ ${params.sceneId}${liveTickNote}`.slice(0, 160),
+      });
+
+      await this.insertImmutable(
+        this.bookmarks,
+        this.bookmarkKey(share.shareId, trustedBookmark.bookmarkId),
+        {
+          shareId: share.shareId,
+          sceneId: params.sceneId,
+          bookmark: trustedBookmark,
+        },
+      );
+
+      const feedback = PlaytestShareFeedbackSchema.parse({
+        schemaVersion: 1,
+        feedbackId: params.feedbackId,
+        shareId: share.shareId,
+        shareCheckpointId: share.shareCheckpointId,
+        artifactDigest: share.artifactDigest,
+        sceneId: params.sceneId,
+        ...(params.entityId ? { entityId: params.entityId } : {}),
+        replayBookmark: trustedBookmark,
+        deviceProfile: params.deviceProfile,
+        category: params.category,
+        note: params.note,
+        ...(params.telemetrySample ? { telemetrySample: params.telemetrySample } : {}),
+        ...(params.submittedBy ? { submittedBy: params.submittedBy } : {}),
+        submittedAt: params.submittedAt ?? new Date().toISOString(),
+      });
+
+      return this.submitParsedFeedback(feedback);
+    });
   }
 
   private validateFeedback(parsed: PlaytestShareFeedback): { share: FixedVersionSharePayload; trusted: TrustedShareBookmark } {

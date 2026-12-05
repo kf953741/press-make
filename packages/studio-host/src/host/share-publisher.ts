@@ -425,3 +425,12 @@ export {
   type PublicStaticDeploymentReceipt,
   type StoredPlaytestShareFeedback,
 } from "../share/stateful-share-feedback.js";
+export {
+  issueLanFeedbackToken,
+  verifyLanFeedbackToken,
+  startLanFeedbackServer,
+  type LanFeedbackClientSubmission,
+  type LanFeedbackServerHandle,
+  type LanFeedbackTokenClaims,
+  type StartLanFeedbackServerOptions,
+} from "../share/lan-feedback-server.js";
