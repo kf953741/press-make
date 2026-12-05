@@ -992,6 +992,34 @@ describe("createOriginalThreeGame", () => {
     game.dispose();
   });
 
+  it("applies each live visual family to scene lighting and fog and restores the authored look", () => {
+    const { renderer } = createMockWebGL2Renderer({ width: 960, height: 540, dpr: 1 });
+    const game = createOriginalThreeGame({
+      lookSpec: { presetId: "standard-pbr" },
+      shellOptions: { renderer, width: 960, height: 540, autoResize: false },
+    });
+    try {
+      game.restart(42, true);
+      const original = game.scene.fog?.color.getHexString();
+      const art = "world-art-recipe";
+      expect(game.getProjectionObjects().find((item) => item.objectId === art)?.props?.artRecipeId).toBe("original");
+      const families = [
+        "sunlit-craft-ceramic", "kinetic-arcade-coastal", "tactile-clockwork-diorama", "atmospheric-twilight-noir",
+      ];
+      const colors = families.map((artRecipeId, index) => {
+        const ack = game.applyObjectPatch(art, { artRecipeId }, { documentRevision: index + 1 });
+        expect(ack).toMatchObject({ ok: true, appliedProps: { artRecipeId } });
+        expect(game.getSnapshot().phase).toBe("playing");
+        return game.scene.fog?.color.getHexString();
+      });
+      expect(new Set(colors).size).toBe(4);
+      expect(game.applyObjectPatch(art, { artRecipeId: "original" }, { documentRevision: 5 }).ok).toBe(true);
+      expect(game.scene.fog?.color.getHexString()).toBe(original);
+    } finally {
+      game.dispose();
+    }
+  });
+
   it("cold-boots Three.js scene objects and camera from persisted editableDocument before first frame", () => {
     const env = createMockBrowserEnv();
     const { renderer } = createMockWebGL2Renderer({ width: 960, height: 540, dpr: 1 });

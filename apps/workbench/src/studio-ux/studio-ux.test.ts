@@ -13,6 +13,7 @@ import { CreatorSessionClient } from "../session/creator-session-client.js";
 import type { SingleStageController } from "../stage-controller.js";
 import type {
   ExportTargetsGroupedResponse,
+  FastFirstPlayablePlanResponse,
   FeelABReplayResponse,
   FourLayerQualificationReportResponse,
   ImportShareFeedbackResponse,
@@ -338,7 +339,7 @@ describe("Workbench Phase 2/3 Modular Studio UX", () => {
     const text = container.allText();
     expect(text).toContain("能力包组合");
     expect(text).toContain("动作驾驶");
-    expect(text).toContain("保真 3 条需求");
+    expect(text).toContain("识别 3 条需求");
     expect(text).toContain("首版范围 vs 后续扩展");
 
     // Details section is collapsed by default (zero modal questionnaires!)
@@ -354,6 +355,32 @@ describe("Workbench Phase 2/3 Modular Studio UX", () => {
     expect(planSpy).toHaveBeenLastCalledWith(
       expect.objectContaining({ preferredArtRecipeFamily: "atmospheric-twilight-noir" }),
     );
+  });
+
+  it("discards a prior brief while the next input is still debouncing and after cancellation", async () => {
+    const container = new FakeElement("div");
+    const input = new FakeElement("textarea");
+    let finish!: (plan: FastFirstPlayablePlanResponse) => void;
+    const onPlanReady = vi.fn();
+    const brief = createFastBriefBar({
+      container: container as unknown as HTMLElement,
+      inputEl: input as unknown as HTMLTextAreaElement,
+      desktop: { planFastFirstPlayable: () => new Promise((resolve) => { finish = resolve; }) },
+      onPlanReady,
+    });
+    input.value = "做海岸赛车";
+    const old = brief.updateForPrompt(input.value);
+    input.value = "做陶艺展台";
+    input.dispatch("input");
+    finish(buildLocalFallbackFastPlan("做海岸赛车"));
+    await expect(old).resolves.toBeNull();
+    expect(onPlanReady).not.toHaveBeenCalled();
+
+    const cancelled = brief.updateForPrompt(input.value);
+    brief.dispose();
+    finish(buildLocalFallbackFastPlan(input.value));
+    await expect(cancelled).resolves.toBeNull();
+    expect(input.value).toBe("做陶艺展台");
   });
 
   it("2. ArtRecipeSwitcher renders 4 curated visual family cards with swatches, applies via EditCommand, and supports undo", async () => {
@@ -446,7 +473,9 @@ describe("Workbench Phase 2/3 Modular Studio UX", () => {
     const stage = {
       getBridgeMode: () => "connected",
       bridge: {
-        applyArtRecipe: vi.fn(async (recipeId: string, _patch: unknown, opts?: { documentRevision?: number }) => {
+        patchObject: vi.fn(async (entityId: string, patch: Record<string, string>, opts?: { documentRevision?: number }) => {
+          expect(entityId).toBe("world-art-recipe");
+          const recipeId = patch.artRecipeId!;
           stageApplied.push({ recipeId, ...(opts?.documentRevision !== undefined ? { rev: opts.documentRevision } : {}) });
           return {
             ok: true,
@@ -465,7 +494,6 @@ describe("Workbench Phase 2/3 Modular Studio UX", () => {
             },
           };
         }),
-        patchObject: vi.fn(async () => null),
       },
     } as unknown as SingleStageController;
 
@@ -497,7 +525,7 @@ describe("Workbench Phase 2/3 Modular Studio UX", () => {
     expect(desktop.applyArtRecipe).toHaveBeenCalledWith(
       expect.objectContaining({ projectId: "proj-ux-1", recipeId: "sunlit-craft-ceramic" }),
     );
-    expect(stageApplied.some((a) => a.recipeId === "sunlit-craft-ceramic")).toBe(true);
+    await vi.waitFor(() => expect(stageApplied.map((a) => a.recipeId)).toEqual(["sunlit-craft-ceramic"]));
     expect(creatorSession.canUndoDraft()).toBe(true);
 
     // Undo restores kinetic-arcade-coastal!
@@ -506,6 +534,9 @@ describe("Workbench Phase 2/3 Modular Studio UX", () => {
     undoBtn.click();
     await vi.waitFor(() => expect(switcher.getActiveFamilyId()).toBe("kinetic-arcade-coastal"));
     expect(desktop.undoEditCommand).toHaveBeenCalledTimes(1);
+    await vi.waitFor(() => expect(stageApplied.map((a) => a.recipeId)).toEqual([
+      "sunlit-craft-ceramic", "kinetic-arcade-coastal",
+    ]));
   });
 
   it("3. FeelABPanel runs zero-wall-clock replay from fixed bookmark and adopts variant B via EditCommand", async () => {
@@ -554,7 +585,8 @@ describe("Workbench Phase 2/3 Modular Studio UX", () => {
           snapshot: currentSnap,
         };
       }),
-      runFeelABReplay: vi.fn(async () => replayMock),
+      runFeelABReplay: vi.fn(async (req: { variantB: Record<string, number> }) =>
+        ({ ...replayMock, variantB: req.variantB })),
     } as unknown as PressMakeDesktopBridge;
 
     const creatorSession = new CreatorSessionClient({
@@ -588,7 +620,16 @@ describe("Workbench Phase 2/3 Modular Studio UX", () => {
     expect(dispatched[0]).toMatchObject({
       target: { kind: "param", key: "steerResponsiveness" },
       source: "slider",
+      projectSessionEpoch: 2,
+      expectedDocumentRevision: 1,
     });
+
+    await panel.runComparison();
+    expect(panel.getLastResult()).not.toBeNull();
+    currentSnap = makeCreatorSnap({ documentRevision: currentSnap.documentRevision + 1 });
+    await creatorSession.syncFromProject(projectSnap);
+    await expect(panel.adoptVariantB()).resolves.toBe(false);
+    expect(dispatched).toHaveLength(1);
   });
 
   it("4. Qualification badges report 4 honest layers without fake 100-score, and grouped exports default-expand 3 core Web targets while collapsing scaffolds", () => {
@@ -643,7 +684,7 @@ describe("Workbench Phase 2/3 Modular Studio UX", () => {
   it("5. ShareFeedbackPanel generates honest LAN share bundle, imports stateful feedback, locates entity, and dispatches targeted EditCommand fix", async () => {
     const container = new FakeElement("section");
     let currentSnap = makeCreatorSnap();
-    const projectSnap = makeProjectSnapshot();
+    let projectSnap = makeProjectSnapshot();
     const sharePayload: FixedVersionSharePayload = {
       schemaVersion: 1,
       shareId: "share-lan-1",
@@ -687,7 +728,7 @@ describe("Workbench Phase 2/3 Modular Studio UX", () => {
       },
       deviceProfile: "ios_safari_min",
       category: "feel_issue",
-      note: "2号弯车身太暗且转向略重",
+      note: "2号弯 <em>转向重</em> & 车身颜色偏暗",
       submittedAt: "2026-12-01T00:10:00.000Z",
     };
 
@@ -764,6 +805,8 @@ describe("Workbench Phase 2/3 Modular Studio UX", () => {
     await panel.importFeedbackText(JSON.stringify(feedback));
     const renderedText = container.allText();
     expect(renderedText).toContain("手感问题");
+    expect(renderedText).toContain(feedback.note);
+    expect(container.findAll((node) => node.tagName === "EM")).toHaveLength(0);
     expect(renderedText).toContain("场景 track-1");
     expect(renderedText).toContain("对象 hero-kart");
     expect(renderedText).toContain("书签 bm-turn-2 @t42");
@@ -785,5 +828,16 @@ describe("Workbench Phase 2/3 Modular Studio UX", () => {
       patch: { color: "#ff6b35" },
       source: "inspector",
     });
+
+    let finishShare!: (response: { sharePayload: FixedVersionSharePayload; existingFeedbacks: [] }) => void;
+    vi.mocked(desktop.createStatefulShareBundle!).mockImplementationOnce(() =>
+      new Promise((resolve) => { finishShare = resolve; }));
+    const previous = panel.generateShareBundle();
+    projectSnap = { ...projectSnap, projectSessionId: "replacement-session" };
+    panel.reset();
+    finishShare({ sharePayload, existingFeedbacks: [] });
+    await expect(previous).resolves.toBeNull();
+    expect(panel.getActiveShare()).toBeNull();
+    expect(panel.getFeedbacks()).toHaveLength(0);
   });
 });

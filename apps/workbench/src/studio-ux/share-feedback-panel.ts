@@ -47,6 +47,7 @@ export interface ShareFeedbackPanelOptions {
   >;
   readonly creatorSession: CreatorSessionClient;
   readonly getProjectSnapshot: () => StudioProjectSnapshot | null;
+  readonly getShareRevision?: () => number | null;
   readonly onLocateFeedbackTarget?: (ctx: LocateFeedbackTargetContext) => void;
   readonly onQualificationDirty?: () => void;
   readonly copyText?: (text: string) => Promise<void> | void;
@@ -78,6 +79,8 @@ export class ShareFeedbackPanel {
   private candidateHintsByFeedbackId = new Map<string, readonly FeedbackEditableTargetHintItem[]>();
   private draftFeedbackJson = "";
   private shareBusy = false;
+  private generation = 0;
+  private activeShareRevision: number | null = null;
   private importBusy = false;
   private shareError = "";
   private importError = "";
@@ -94,6 +97,11 @@ export class ShareFeedbackPanel {
   }
 
   reset(): void {
+    this.generation += 1;
+    this.shareBusy = false;
+    this.importBusy = false;
+    this.selectedChannel = "lan_qr";
+    this.activeShareRevision = null;
     this.activeShare = null;
     this.feedbacks = [];
     this.candidateHintsByFeedbackId.clear();
@@ -104,15 +112,28 @@ export class ShareFeedbackPanel {
     this.render();
   }
 
-  async generateShareBundle(): Promise<FixedVersionSharePayload | null> {
+  private shareRevision(): number | null {
+    return this.opts.getShareRevision
+      ? this.opts.getShareRevision()
+      : this.opts.getProjectSnapshot()?.pointers.previewRev ?? null;
+  }
+
+  async generateShareBundle(channel = this.selectedChannel): Promise<FixedVersionSharePayload | null> {
     const projectSnap = this.opts.getProjectSnapshot();
-    if (!projectSnap || this.shareBusy) return null;
+    const revision = this.shareRevision();
+    if (!projectSnap || !revision || this.shareBusy || this.importBusy) return null;
+    const generation = this.generation;
+    const currentSession = () => generation === this.generation &&
+      this.opts.getProjectSnapshot()?.projectSessionId === projectSnap.projectSessionId;
+    const current = () => currentSession() && this.shareRevision() === revision;
     if (typeof this.opts.desktop.createStatefulShareBundle !== "function") {
       this.shareError = "当前运行环境暂未接入固定版本分享凭证通道";
       this.render();
       return null;
     }
 
+    this.selectedChannel = channel;
+    this.activeShare = null;
     this.shareBusy = true;
     this.shareError = "";
     this.render();
@@ -120,11 +141,14 @@ export class ShareFeedbackPanel {
       const res = await this.opts.desktop.createStatefulShareBundle({
         projectId: projectSnap.project.projectId,
         projectSessionId: projectSnap.projectSessionId,
-        channel: this.selectedChannel,
-        ...(projectSnap.pointers.previewRev ? { revision: projectSnap.pointers.previewRev } : {}),
+        channel,
+        revision,
         targetDeviceProfile: this.selectedDeviceProfile,
       });
+      if (!current() || res.sharePayload.projectId !== projectSnap.project.projectId ||
+          res.sharePayload.channel !== channel) return null;
       this.activeShare = res.sharePayload;
+      this.activeShareRevision = revision;
       if (Array.isArray(res.existingFeedbacks)) {
         this.feedbacks = [...res.existingFeedbacks];
       }
@@ -137,19 +161,23 @@ export class ShareFeedbackPanel {
       this.render();
       return res.sharePayload;
     } catch (err) {
-      this.shareError = err instanceof Error ? err.message : String(err);
-      this.render();
+      if (current()) this.shareError = err instanceof Error ? err.message : String(err);
       return null;
     } finally {
-      this.shareBusy = false;
-      this.render();
+      if (currentSession()) {
+        this.shareBusy = false;
+        this.render();
+      }
     }
   }
 
   async importFeedbackText(rawText?: string): Promise<ImportShareFeedbackResponse | null> {
     const projectSnap = this.opts.getProjectSnapshot();
     const payloadText = (rawText ?? this.draftFeedbackJson).trim();
-    if (!projectSnap || this.importBusy) return null;
+    if (!projectSnap || this.importBusy || this.shareBusy) return null;
+    const generation = this.generation;
+    const current = () => generation === this.generation &&
+      this.opts.getProjectSnapshot()?.projectSessionId === projectSnap.projectSessionId;
     if (!payloadText) {
       this.importError = "请先粘贴玩家提交的带状态反馈 JSON。";
       this.render();
@@ -171,6 +199,10 @@ export class ShareFeedbackPanel {
         projectSessionId: projectSnap.projectSessionId,
         feedback: payloadText,
       });
+      if (!current()) return null;
+      if (res.shareBindingStatus !== "matched_registered_share") {
+        throw new Error("反馈的分享凭证未在当前项目登记。");
+      }
       this.feedbacks = [...res.allFeedbacks];
       this.candidateHintsByFeedbackId.set(
         res.stored.feedback.feedbackId,
@@ -183,12 +215,13 @@ export class ShareFeedbackPanel {
       this.render();
       return res;
     } catch (err) {
-      this.importError = err instanceof Error ? err.message : String(err);
-      this.render();
+      if (current()) this.importError = err instanceof Error ? err.message : String(err);
       return null;
     } finally {
-      this.importBusy = false;
-      this.render();
+      if (current()) {
+        this.importBusy = false;
+        this.render();
+      }
     }
   }
 
@@ -197,6 +230,11 @@ export class ShareFeedbackPanel {
     hint: FeedbackEditableTargetHintItem,
     rawValue: string,
   ): Promise<boolean> {
+    if (!this.opts.creatorSession.canEditLive() || !this.feedbacks.includes(entry) ||
+        !this.candidateHintsByFeedbackId.get(entry.feedback.feedbackId)?.includes(hint)) return false;
+    const generation = this.generation;
+    const session = this.opts.creatorSession.getSnapshot();
+    if (!session) return false;
     let parsedVal: EditPatchValue = rawValue.trim();
     if (parsedVal === "true") parsedVal = true;
     else if (parsedVal === "false") parsedVal = false;
@@ -209,8 +247,12 @@ export class ShareFeedbackPanel {
       patch: { [hint.key]: parsedVal },
       source: "inspector",
       applyPolicy: "live",
+      projectSessionEpoch: session.projectSessionEpoch,
+      expectedDocumentRevision: session.documentRevision,
       label: `反馈修复(${entry.feedback.feedbackId.slice(0, 8)}): ${hint.label}`,
     });
+    if (generation !== this.generation ||
+        this.opts.getProjectSnapshot()?.projectSessionId !== session.projectSessionId) return false;
     if (!outcome.ok) {
       this.opts.showToast?.(`定向修复被拒绝：${outcome.reason ?? "未知原因"}`, 2800);
       return false;
@@ -260,6 +302,7 @@ export class ShareFeedbackPanel {
     for (const ch of channels) {
       const btn = document.createElement("button");
       btn.type = "button";
+      btn.disabled = this.shareBusy;
       btn.className = `pm-share-channel-pill${this.selectedChannel === ch.id ? " is-active" : ""}`;
       btn.dataset.shareChannel = ch.id;
       btn.setAttribute("aria-pressed", String(this.selectedChannel === ch.id));
@@ -297,8 +340,10 @@ export class ShareFeedbackPanel {
     genBtn.type = "button";
     genBtn.className = "primary-btn";
     genBtn.dataset.shareAction = "generate";
-    genBtn.disabled = this.shareBusy;
-    genBtn.textContent = this.shareBusy ? "生成中…" : "生成固定版本分享凭证";
+    genBtn.disabled = this.shareBusy || this.importBusy || !this.shareRevision();
+    genBtn.textContent = this.shareBusy
+      ? "生成中…"
+      : this.selectedChannel === "lan_qr" ? "生成固定版本扫码凭证" : "获取已发布版本的公网凭证";
     genBtn.addEventListener("click", () => {
       void this.generateShareBundle();
     });
@@ -313,7 +358,7 @@ export class ShareFeedbackPanel {
       shareBox.appendChild(err);
     }
 
-    if (this.activeShare) {
+    if (this.activeShare && this.activeShareRevision === this.shareRevision()) {
       const s = this.activeShare;
       const card = document.createElement("div");
       card.className = "pm-share-receipt-card";
@@ -331,7 +376,7 @@ export class ShareFeedbackPanel {
 
       const chkLine = document.createElement("div");
       chkLine.className = "pm-share-receipt-kv";
-      chkLine.textContent = `检查点 ${s.shareCheckpointId} · 文档 r${s.documentRevision} · 摘要 ${s.artifactDigest.slice(0, 12)}`;
+      chkLine.textContent = `检查点 ${s.shareCheckpointId} · 摘要 ${s.artifactDigest.slice(0, 12)}`;
 
       const urlRow = document.createElement("div");
       urlRow.className = "pm-share-url-row";
@@ -344,17 +389,36 @@ export class ShareFeedbackPanel {
       copyBtn.type = "button";
       copyBtn.className = "outline-btn";
       copyBtn.textContent = "复制链接";
+      copyBtn.disabled = !this.opts.copyText;
       copyBtn.addEventListener("click", () => {
-        void this.opts.copyText?.(s.shareUrl);
-        this.opts.showToast?.("已复制固定版本试玩链接", 1800);
+        void Promise.resolve(this.opts.copyText?.(s.shareUrl)).then(
+          () => this.opts.showToast?.("已复制固定版本试玩链接", 1800),
+          () => this.opts.showToast?.("复制链接失败", 1800),
+        );
       });
       urlRow.append(urlInput, copyBtn);
 
       const notice = document.createElement("p");
       notice.className = "pm-studio-muted";
-      notice.textContent = s.honestChannelNotice;
+      notice.textContent = s.channel === "lan_qr"
+        ? "同一局域网内试玩，关闭或替换预览后链接失效。"
+        : "凭证记录已验收的部署版本。托管地址上的后续发布可能替换页面。";
+      const binding = document.createElement("button");
+      binding.type = "button";
+      binding.className = "outline-btn";
+      binding.textContent = "复制反馈绑定信息";
+      binding.disabled = !this.opts.copyText;
+      binding.addEventListener("click", () => {
+        const { shareId, shareCheckpointId, artifactDigest, targetDeviceProfile } = s;
+        void Promise.resolve(this.opts.copyText?.(JSON.stringify({
+          shareId, shareCheckpointId, artifactDigest, deviceProfile: targetDeviceProfile,
+        }, null, 2))).then(
+          () => this.opts.showToast?.("已复制供反馈采集工具使用的版本凭证", 1800),
+          () => this.opts.showToast?.("复制反馈凭证失败", 1800),
+        );
+      });
 
-      metaCol.append(channelTag, chkLine, urlRow, notice);
+      metaCol.append(channelTag, chkLine, urlRow, notice, binding);
       card.appendChild(metaCol);
 
       if (s.qrSvg) {
@@ -377,7 +441,7 @@ export class ShareFeedbackPanel {
     const fbLabel = document.createElement("label");
     fbLabel.className = "pm-ux-field";
     const fbTitle = document.createElement("span");
-    fbTitle.textContent = "粘贴玩家提交的带状态反馈（含 scene / entity / replayBookmark JSON）";
+    fbTitle.textContent = "导入外部采集的玩家反馈（须匹配此项目登记的分享凭证）";
     const textarea = document.createElement("textarea");
     textarea.id = "inp-share-feedback-json";
     textarea.className = "text-field pm-feedback-textarea";
@@ -448,10 +512,8 @@ export class ShareFeedbackPanel {
 
       if (entry.telemetryEvaluation) {
         const tel = document.createElement("span");
-        const v = entry.telemetryEvaluation.verdict;
-        tel.className = `pm-qual-status-pill is-${v === "passed" ? "pass" : v === "failed" ? "fail" : "warn"}`;
-        tel.textContent =
-          v === "passed" ? "真机预算通过" : v === "failed" ? "真机预算未达标" : "待真机验证";
+        tel.className = "pm-qual-status-pill is-warn";
+        tel.textContent = "玩家提供的遥测 · 待核验";
         itemTop.appendChild(tel);
       }
 
@@ -470,6 +532,7 @@ export class ShareFeedbackPanel {
         ? `定位对象 ${fb.entityId} 并打开检查器`
         : "定位到对应场景与调参";
       locateBtn.addEventListener("click", () => {
+        if (!this.feedbacks.includes(entry) || !this.opts.creatorSession.canEditLive()) return;
         this.opts.onLocateFeedbackTarget?.({
           sceneId: fb.sceneId,
           entityId: fb.entityId ?? null,
@@ -480,6 +543,7 @@ export class ShareFeedbackPanel {
           candidateEditableTargets: hints,
         });
       });
+      locateBtn.disabled = !this.opts.creatorSession.canEditLive();
       btnRow.appendChild(locateBtn);
 
       if (hints.length > 0) {
@@ -495,6 +559,7 @@ export class ShareFeedbackPanel {
         fixBtn.className = "primary-btn";
         fixBtn.dataset.feedbackQuickFix = fb.feedbackId;
         fixBtn.textContent = "定向 EditCommand 修复";
+        fixBtn.disabled = !this.opts.creatorSession.canEditLive();
         fixBtn.addEventListener("click", () => {
           if (!fixInput.value.trim()) {
             fixInput.focus();

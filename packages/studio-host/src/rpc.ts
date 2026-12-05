@@ -1071,6 +1071,8 @@ export const ApplyArtRecipeRequestSchema = z
     ...ProjectSessionFields,
     recipeId: ArtRecipeFamilyIdSchema,
     operationId: z.string().trim().min(1).max(128).optional(),
+    projectSessionEpoch: SafeNonNegativeIntSchema.optional(),
+    expectedDocumentRevision: SafeNonNegativeIntSchema.optional(),
   })
   .strict();
 export type ApplyArtRecipeRequest = z.input<typeof ApplyArtRecipeRequestSchema>;

@@ -1,9 +1,10 @@
 import type { ProjectedStageObject, PressMakeDesktopBridge, StudioProjectSnapshot } from "../types.js";
+import type { ArtRecipeFamilyId } from "@pressmake/protocol";
 import type { CreatorSessionClient } from "../session/creator-session-client.js";
 import type { StageObjectInspectorPanel } from "../session/object-inspector.js";
 import type { SingleStageController } from "../stage-controller.js";
 import { createArtRecipeSwitcher, type ArtRecipeSwitcherPanel } from "./art-recipe-switcher.js";
-import { createFastBriefBar, type FastBriefBarController } from "./fast-brief-bar.js";
+import { ART_RECIPE_SHORT_NAMES, createFastBriefBar, type FastBriefBarController } from "./fast-brief-bar.js";
 import { createFeelABPanel, type FeelABPanel } from "./feel-ab-panel.js";
 import {
   createShareFeedbackPanel,
@@ -23,6 +24,7 @@ export interface StudioUxCoordinatorOptions {
   readonly objectInspector: StageObjectInspectorPanel;
   readonly stage: SingleStageController;
   readonly getProjectSnapshot: () => StudioProjectSnapshot | null;
+  readonly getShareRevision: () => number | null;
   readonly getEffectiveParamValue: (key: string, fallback: number | boolean) => number | boolean;
   readonly setActiveTab: (tab: "game" | "tuning" | "assets") => void;
   readonly closePublishModals: () => void;
@@ -40,23 +42,37 @@ export interface StudioUxCoordinator {
   readonly shareFeedbackPanel: ShareFeedbackPanel;
   syncProjectState(snap: StudioProjectSnapshot | null): void;
   renderAll(): void;
+  syncEditAvailability(): void;
   dispose(): void;
 }
 
 export function createStudioUxCoordinator(
   opts: StudioUxCoordinatorOptions,
 ): StudioUxCoordinator {
+  const welcomeInput = document.getElementById("inp-welcome-hero-idea") as HTMLInputElement | null;
+  const composerInputEl = document.getElementById("composer-input") as HTMLTextAreaElement | null;
+  function applyBriefPreference(input: HTMLInputElement | HTMLTextAreaElement | null, family: ArtRecipeFamilyId): void {
+    if (!input || input.disabled || input.readOnly) return;
+    const cue = "视觉偏好：";
+    const value = input.value.trim().replace(/(?:\n|；)视觉偏好：[^\n；。]+。$/, "");
+    const next = value + "；" + cue + ART_RECIPE_SHORT_NAMES[family] + "。";
+    if (input.maxLength > 0 && next.length > input.maxLength) return;
+    input.value = next;
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  }
+
   const welcomeBrief = createFastBriefBar({
     container: document.getElementById("welcome-fast-brief-bar"),
-    inputEl: document.getElementById("inp-welcome-hero-idea") as HTMLInputElement | null,
+    inputEl: welcomeInput,
     desktop: opts.desktop,
+    onSelectRecipeFamily: (family) => applyBriefPreference(welcomeInput, family),
   });
 
-  const composerInputEl = document.getElementById("composer-input") as HTMLTextAreaElement | null;
   const composerBrief = createFastBriefBar({
     container: document.getElementById("composer-fast-brief-bar"),
     inputEl: composerInputEl,
     desktop: opts.desktop,
+    onSelectRecipeFamily: (family) => applyBriefPreference(composerInputEl, family),
   });
 
   const welcomeFormEl = document.getElementById("welcome-hero-form");
@@ -82,6 +98,9 @@ export function createStudioUxCoordinator(
     desktop: opts.desktop,
     creatorSession: opts.creatorSession,
     stage: opts.stage,
+    isStageBindingLive: () => Boolean(opts.stage.getLastProjection()?.objects.some((object) =>
+      object.objectId === "world-art-recipe" &&
+      object.editableProps?.some((spec) => spec.key === "artRecipeId"))),
     getProjectSnapshot: opts.getProjectSnapshot,
     onApplied: () => opts.onStatusChange(),
     ...(opts.showToast ? { showToast: opts.showToast } : {}),
@@ -99,16 +118,14 @@ export function createStudioUxCoordinator(
 
   const handleLocateFeedback = (ctx: LocateFeedbackTargetContext): void => {
     opts.closePublishModals();
-    const sessionSnap = opts.creatorSession.getSnapshot();
+    const projection = opts.stage.getLastProjection();
     const targetEntity = ctx.entityId
-      ? sessionSnap?.documentView.entities.find((e) => e.entityId === ctx.entityId)
+      ? projection?.objects.find((e) => e.objectId === ctx.entityId && (e.sceneId ?? projection.sceneId) === ctx.sceneId)
       : undefined;
 
-    if (ctx.entityId) {
+    if (ctx.entityId && targetEntity && opts.stage.getBridgeMode() === "connected") {
       opts.setActiveTab("game");
-      if (opts.stage.getBridgeMode() === "connected") {
-        void opts.stage.bridge.select(ctx.entityId);
-      }
+      void opts.stage.bridge.select(ctx.entityId);
       const projected: ProjectedStageObject = {
         objectId: ctx.entityId,
         sceneId: targetEntity?.sceneId ?? ctx.sceneId,
@@ -129,7 +146,7 @@ export function createStudioUxCoordinator(
 
     opts.setActiveTab("tuning");
     opts.showToast?.(
-      `已切换至调手感（场景 ${ctx.sceneId} · 书签 ${ctx.bookmarkId}）`,
+      `反馈场景 ${ctx.sceneId} · 书签 ${ctx.bookmarkId} · 已打开调参`,
       2600,
     );
   };
@@ -139,6 +156,7 @@ export function createStudioUxCoordinator(
     desktop: opts.desktop,
     creatorSession: opts.creatorSession,
     getProjectSnapshot: opts.getProjectSnapshot,
+    getShareRevision: opts.getShareRevision,
     onLocateFeedbackTarget: handleLocateFeedback,
     ...(opts.onQualificationDirty ? { onQualificationDirty: opts.onQualificationDirty } : {}),
     ...(opts.copyText ? { copyText: opts.copyText } : {}),
@@ -148,6 +166,7 @@ export function createStudioUxCoordinator(
   void artRecipeSwitcher.loadCatalog();
 
   let lastSessionId: string | null = null;
+  let lastAvailability = "";
 
   return {
     welcomeBrief,
@@ -162,6 +181,7 @@ export function createStudioUxCoordinator(
         welcomeBrief.clear();
         composerBrief.clear();
         feelAbPanel.reset();
+        artRecipeSwitcher.reset();
         shareFeedbackPanel.reset();
       } else {
         welcomeBrief.syncWithInput();
@@ -176,6 +196,16 @@ export function createStudioUxCoordinator(
       feelAbPanel.render();
       shareFeedbackPanel.render();
     },
+    syncEditAvailability() {
+      const key = JSON.stringify([
+        opts.creatorSession.canEditLive(),
+        opts.stage.getBridgeMode(),
+        opts.getShareRevision(),
+      ]);
+      if (key === lastAvailability) return;
+      lastAvailability = key;
+      this.renderAll();
+    },
     dispose() {
       welcomeFormEl?.removeEventListener("submit", onWelcomeSubmit);
       composerSendBtn?.removeEventListener("click", onComposerSend);
@@ -184,6 +214,8 @@ export function createStudioUxCoordinator(
       welcomeBrief.dispose();
       composerBrief.dispose();
       artRecipeSwitcher.dispose();
+      feelAbPanel.reset();
+      shareFeedbackPanel.reset();
     },
   };
 }

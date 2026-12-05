@@ -3,7 +3,6 @@ import {
   ART_RECIPE_PRESETS,
   type ArtRecipe,
   type ArtRecipeFamilyId,
-  type EditPatchValue,
 } from "@pressmake/protocol";
 import type { CreatorSessionClient } from "../session/creator-session-client.js";
 import type { SingleStageController } from "../stage-controller.js";
@@ -38,10 +37,11 @@ const SHORT_TITLES: Readonly<Record<ArtRecipeFamilyId, { title: string; subtitle
 
 export interface ArtRecipeSwitcherOptions {
   readonly container: HTMLElement | null;
-  readonly desktop: Pick<PressMakeDesktopBridge, "listArtRecipes" | "applyArtRecipe" | "ackStageRevision">;
+  readonly desktop: Pick<PressMakeDesktopBridge, "listArtRecipes">;
   readonly creatorSession: CreatorSessionClient;
-  readonly stage: Pick<SingleStageController, "getBridgeMode" | "bridge">;
+  readonly stage: Pick<SingleStageController, "getBridgeMode">;
   readonly getProjectSnapshot: () => StudioProjectSnapshot | null;
+  readonly isStageBindingLive?: () => boolean;
   readonly onApplied?: (recipe: ArtRecipe) => void;
   readonly showToast?: (msg: string, durationMs?: number) => void;
 }
@@ -67,28 +67,13 @@ export class ArtRecipeSwitcherPanel {
   private cards: ArtRecipeCardMeta[] = buildDefaultArtRecipeCards();
   private activeFamilyId: ArtRecipeFamilyId | null = null;
   private busy = false;
+  private request = 0;
   private statusText = "";
+  private statusRevision: number | undefined;
   private readonly unsubscribe: () => void;
 
   constructor(private readonly opts: ArtRecipeSwitcherOptions) {
-    this.unsubscribe = this.opts.creatorSession.subscribe((snap) => {
-      const entity = snap?.documentView.entities.find((e) => e.entityId === "world-art-recipe");
-      const rawId = entity?.props?.artRecipeId;
-      if (
-        typeof rawId === "string" &&
-        (ART_RECIPE_FAMILY_IDS as readonly string[]).includes(rawId)
-      ) {
-        const nextId = rawId as ArtRecipeFamilyId;
-        if (nextId !== this.activeFamilyId) {
-          this.activeFamilyId = nextId;
-          const card = this.cards.find((c) => c.id === nextId);
-          if (card && snap) {
-            void this.pushRecipeToStage(card.recipe, snap.documentRevision, "session-sync");
-          }
-        }
-      }
-      this.render();
-    });
+    this.unsubscribe = this.opts.creatorSession.subscribe(() => this.render());
   }
 
   async loadCatalog(): Promise<void> {
@@ -125,142 +110,52 @@ export class ArtRecipeSwitcherPanel {
   }
 
   dispose(): void {
+    this.reset();
     this.unsubscribe();
   }
 
-  private async pushRecipeToStage(
-    recipe: ArtRecipe,
-    documentRevision: number,
-    operationId: string,
-  ): Promise<boolean> {
-    if (this.opts.stage.getBridgeMode() !== "connected") return false;
-    const bridge = this.opts.stage.bridge as SingleStageController["bridge"] & {
-      applyArtRecipe?: (
-        recipeId: ArtRecipeFamilyId,
-        patch: Record<string, EditPatchValue>,
-        opts?: { documentRevision?: number; operationId?: string; applyPolicy?: "live" | "next_restart" },
-      ) => Promise<{ ack: { ok: boolean; appliedRevision: number; entityId?: string; appliedProps?: Record<string, EditPatchValue>; applyPolicy?: "live" | "next_restart"; operationId?: string; error?: string } } | null>;
-    };
-    const palettePatch: Record<string, EditPatchValue> = {
-      primaryColor: recipe.palette.primary,
-      secondaryColor: recipe.palette.secondary,
-      accentColor: recipe.palette.accent,
-      skyZenith: recipe.palette.skyZenith,
-      fogColor: recipe.palette.fogColor,
-      lighting: recipe.lightingRig.lighting,
-      shadingModel: recipe.materialRules.shadingModel,
-    };
-    const res =
-      typeof bridge.applyArtRecipe === "function"
-        ? await bridge.applyArtRecipe(recipe.family, palettePatch, {
-            documentRevision,
-            operationId,
-            applyPolicy: "live",
-          })
-        : await bridge.patchObject(
-            "world-art-recipe",
-            { artRecipeId: recipe.family, ...palettePatch },
-            { documentRevision, operationId, applyPolicy: "live" },
-          );
-    const projectSnap = this.opts.getProjectSnapshot();
-    const sessionSnap = this.opts.creatorSession.getSnapshot();
-    if (
-      res?.ack &&
-      projectSnap &&
-      sessionSnap &&
-      typeof this.opts.desktop.ackStageRevision === "function"
-    ) {
-      try {
-        await this.opts.desktop.ackStageRevision({
-          projectId: projectSnap.project.projectId,
-          projectSessionId: projectSnap.projectSessionId,
-          projectSessionEpoch: sessionSnap.projectSessionEpoch,
-          appliedRevision: res.ack.appliedRevision,
-          ok: res.ack.ok,
-          ...(res.ack.operationId ? { operationId: res.ack.operationId } : {}),
-          ...(res.ack.entityId ? { entityId: res.ack.entityId } : {}),
-          ...(res.ack.appliedProps ? { appliedProps: res.ack.appliedProps } : {}),
-          ...(res.ack.applyPolicy ? { applyPolicy: res.ack.applyPolicy } : {}),
-        });
-      } catch {
-        // Best-effort stage ack
-      }
-    }
-    return Boolean(res?.ack?.ok);
+  reset(): void {
+    this.request += 1;
+    this.busy = false;
+    this.statusText = "";
+    this.activeFamilyId = null;
+  }
+
+  private canSwitch(): boolean {
+    return this.opts.creatorSession.canEditLive() &&
+      this.opts.stage.getBridgeMode() === "connected" &&
+      (this.opts.isStageBindingLive?.() ?? true);
   }
 
   async applyRecipe(recipeId: ArtRecipeFamilyId): Promise<boolean> {
-    const projectSnap = this.opts.getProjectSnapshot();
-    if (!projectSnap || this.busy) return false;
-    const card = this.cards.find((c) => c.id === recipeId);
-    if (!card) return false;
+    const project = this.opts.getProjectSnapshot();
+    const card = this.cards.find((item) => item.id === recipeId);
+    if (!project || !card || this.busy || !this.canSwitch()) return false;
+    const request = ++this.request;
+    const current = () => request === this.request &&
+      this.opts.getProjectSnapshot()?.projectSessionId === project.projectSessionId;
 
     this.busy = true;
     this.render();
     try {
-      if (typeof this.opts.desktop.applyArtRecipe === "function") {
-        const res = await this.opts.desktop.applyArtRecipe({
-          projectId: projectSnap.project.projectId,
-          projectSessionId: projectSnap.projectSessionId,
-          recipeId,
-        });
-        if (res.result.status !== "accepted") {
-          this.statusText = res.result.reason ?? "视觉家族切换被拒绝";
-          this.opts.showToast?.(`切换失败：${this.statusText}`, 2600);
-          return false;
-        }
-        this.activeFamilyId = res.recipe.family;
-        if (res.snapshot) {
-          this.opts.creatorSession.acceptSnapshot(res.snapshot);
-        } else {
-          await this.opts.creatorSession.syncFromProject(projectSnap);
-        }
-        const stageAcked = await this.pushRecipeToStage(
-          res.recipe,
-          res.result.documentRevision,
-          res.result.operationId,
-        );
-        this.statusText = stageAcked
-          ? `已切换「${card.shortName}」· 舞台已确认 · ⌘Z 可撤销`
-          : `已切换「${card.shortName}」· 草稿 r${res.result.documentRevision} · ⌘Z 可撤销`;
-        this.opts.onApplied?.(res.recipe);
-        this.opts.showToast?.(`已应用视觉家族：${card.shortName}（⌘Z 可撤销）`, 2200);
-        return true;
-      }
-
-      // Direct Phase 1 EditCommand fallback when desktop.applyArtRecipe is not mocked
-      const outcome = await this.opts.creatorSession.dispatchEdit({
-        target: { kind: "material", entityId: "world-art-recipe" },
-        patch: {
-          artRecipeId: card.recipe.id,
-          primaryColor: card.recipe.palette.primary,
-          secondaryColor: card.recipe.palette.secondary,
-          accentColor: card.recipe.palette.accent,
-          skyZenith: card.recipe.palette.skyZenith,
-          fogColor: card.recipe.palette.fogColor,
-          lighting: card.recipe.lightingRig.lighting,
-          shadingModel: card.recipe.materialRules.shadingModel,
-        },
-        source: "inspector",
-        applyPolicy: "live",
-        label: `切换视觉家族：${card.shortName}`,
-      });
+      const outcome = await this.opts.creatorSession.applyArtRecipe(recipeId);
+      if (!current()) return false;
+      this.statusRevision = this.opts.creatorSession.getSnapshot()?.documentRevision;
       if (!outcome.ok) {
-        this.statusText = outcome.reason ?? "当前项目尚未声明视觉家族实体";
-        this.opts.showToast?.(`切换失败：${this.statusText}`, 2600);
+        this.statusText = outcome.reason ?? "视觉家族切换被拒绝";
+        this.opts.showToast?.(this.statusText, 2600);
         return false;
       }
-      this.activeFamilyId = card.id;
-      this.statusText = `已切换「${card.shortName}」· 草稿 r${outcome.result?.documentRevision ?? 0} · ⌘Z 可撤销`;
+      this.statusText = outcome.stageAck?.ok
+        ? "舞台已确认 · ⌘Z 可撤销"
+        : "已保存草稿 · 舞台尚未确认";
       this.opts.onApplied?.(card.recipe);
       return true;
-    } catch (err) {
-      this.statusText = err instanceof Error ? err.message : String(err);
-      this.opts.showToast?.(`切换视觉家族失败：${this.statusText}`, 2800);
-      return false;
     } finally {
-      this.busy = false;
-      this.render();
+      if (current()) {
+        this.busy = false;
+        this.render();
+      }
     }
   }
 
@@ -268,7 +163,7 @@ export class ArtRecipeSwitcherPanel {
     const root = this.opts.container;
     if (!root) return;
     const projectSnap = this.opts.getProjectSnapshot();
-    if (!projectSnap) {
+    if (!projectSnap || this.opts.isStageBindingLive?.() === false) {
       root.classList.add("hidden");
       root.replaceChildren();
       return;
@@ -281,12 +176,10 @@ export class ArtRecipeSwitcherPanel {
     const entityArtId = sessionSnap?.documentView.entities.find(
       (e) => e.entityId === "world-art-recipe",
     )?.props?.artRecipeId;
-    if (
-      typeof entityArtId === "string" &&
-      (ART_RECIPE_FAMILY_IDS as readonly string[]).includes(entityArtId)
-    ) {
-      this.activeFamilyId = entityArtId as ArtRecipeFamilyId;
-    }
+    this.activeFamilyId = (ART_RECIPE_FAMILY_IDS as readonly unknown[]).includes(entityArtId)
+      ? entityArtId as ArtRecipeFamilyId
+      : null;
+    const canSwitch = this.canSwitch();
 
     const head = document.createElement("div");
     head.className = "pm-art-switcher-head";
@@ -298,7 +191,8 @@ export class ArtRecipeSwitcherPanel {
     title.textContent = "视觉家族 (ArtRecipe)";
     const status = document.createElement("span");
     status.className = "pm-art-switcher-status";
-    status.textContent = this.statusText || "一键切换整体色板、光照与材质 · ⌘Z 随时撤销";
+    const currentStatus = this.statusRevision === sessionSnap?.documentRevision ? this.statusText : "";
+    status.textContent = canSwitch ? currentStatus || "切换舞台色调与光照" : "当前舞台未开放视觉家族编辑";
     titleWrap.append(title, status);
 
     const actions = document.createElement("div");
@@ -310,14 +204,10 @@ export class ArtRecipeSwitcherPanel {
     undoBtn.dataset.artAction = "undo";
     undoBtn.textContent = "撤销";
     undoBtn.title = "撤销上一次实时编辑（⌘Z）";
-    undoBtn.disabled = this.busy || !this.opts.creatorSession.canUndoDraft();
+    undoBtn.disabled = this.busy || !canSwitch || !this.opts.creatorSession.canUndoDraft();
     undoBtn.addEventListener("click", () => {
-      void this.opts.creatorSession.undo().then((out) => {
-        if (out.ok) {
-          this.statusText = `已撤销视觉切换 · r${out.snapshot?.documentRevision ?? 0}`;
-          this.render();
-        }
-      });
+      this.statusText = "";
+      void this.opts.creatorSession.undo();
     });
 
     const redoBtn = document.createElement("button");
@@ -326,14 +216,10 @@ export class ArtRecipeSwitcherPanel {
     redoBtn.dataset.artAction = "redo";
     redoBtn.textContent = "重做";
     redoBtn.title = "重做视觉编辑（⌘⇧Z）";
-    redoBtn.disabled = this.busy || !this.opts.creatorSession.canRedoDraft();
+    redoBtn.disabled = this.busy || !canSwitch || !this.opts.creatorSession.canRedoDraft();
     redoBtn.addEventListener("click", () => {
-      void this.opts.creatorSession.redo().then((out) => {
-        if (out.ok) {
-          this.statusText = `已重做视觉切换 · r${out.snapshot?.documentRevision ?? 0}`;
-          this.render();
-        }
-      });
+      this.statusText = "";
+      void this.opts.creatorSession.redo();
     });
 
     actions.append(undoBtn, redoBtn);
@@ -351,7 +237,7 @@ export class ArtRecipeSwitcherPanel {
       btn.className = `pm-art-card${isActive ? " is-active" : ""}`;
       btn.dataset.artRecipeId = card.id;
       btn.setAttribute("aria-pressed", String(isActive));
-      btn.disabled = this.busy;
+      btn.disabled = this.busy || !canSwitch;
       btn.title = `${card.shortName} · ${card.recipe.summary}`;
 
       const swatches = document.createElement("div");

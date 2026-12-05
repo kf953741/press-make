@@ -834,6 +834,8 @@ export interface PressMakeDesktopBridge {
     projectSessionId?: string;
     recipeId: ArtRecipeFamilyId;
     operationId?: string;
+    projectSessionEpoch?: number;
+    expectedDocumentRevision?: number;
   }): Promise<
     DispatchEditCommandResponse & {
       recipe: ArtRecipe;

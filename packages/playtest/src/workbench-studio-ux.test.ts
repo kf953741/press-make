@@ -86,7 +86,7 @@ async function openStudioUxWorkbench(opts: { hasProject: boolean }): Promise<{
     const url = new URL(route.request().url());
     if (url.origin === GAME_ORIGIN) {
       return route.fulfill({
-        contentType: "text/html",
+        contentType: "text/html; charset=utf-8",
         body: `<!doctype html><script>
           window.addEventListener("message", ({ data, ports }) => {
             if (data.type !== "pm:bridge:connect") return;
@@ -117,6 +117,16 @@ async function openStudioUxWorkbench(opts: { hasProject: boolean }): Promise<{
                     { key: "color", label: "车身主色", group: "material", type: "color", defaultValue: "#2563eb", applyPolicy: "live" }
                   ],
                   props: { color: "#2563eb" }
+                }, {
+                  sceneId: "track-1",
+                  objectId: "world-art-recipe",
+                  label: "视觉家族",
+                  kind: "art_recipe",
+                  pickable: false,
+                  editableProps: [
+                    { key: "artRecipeId", group: "material", type: "string", defaultValue: "kinetic-arcade-coastal", applyPolicy: "live" }
+                  ],
+                  props: { artRecipeId: "kinetic-arcade-coastal" }
                 }
               ],
               viewport: { cssWidth: 960, cssHeight: 540, dpr: 1 }
@@ -216,6 +226,7 @@ async function openStudioUxWorkbench(opts: { hasProject: boolean }): Promise<{
 
       let currentRecipeId: ArtRecipeFamilyId = "kinetic-arcade-coastal";
       const recipeHistory: ArtRecipeFamilyId[] = [];
+      const redoRecipes: ArtRecipeFamilyId[] = [];
       let docRevision = 1;
       const paramValues: Record<string, number | boolean> = { steerResponsiveness: 1.8 };
       const now = () => new Date().toISOString();
@@ -229,9 +240,9 @@ async function openStudioUxWorkbench(opts: { hasProject: boolean }): Promise<{
         lastStageAckRevision: docRevision,
         dirty: docRevision > 1,
         canUndo: recipeHistory.length > 0,
-        canRedo: false,
+        canRedo: redoRecipes.length > 0,
         undoCount: recipeHistory.length,
-        redoCount: 0,
+        redoCount: redoRecipes.length,
         lastCheckpointId: "chk-v1-ux",
         documentView: {
           schemaVersion: 1,
@@ -298,6 +309,38 @@ async function openStudioUxWorkbench(opts: { hasProject: boolean }): Promise<{
           cameraEntityId: "main-camera",
         },
       });
+
+      function changeRecipeHistory(redo: boolean) {
+        const from = redo ? redoRecipes : recipeHistory;
+        const to = redo ? recipeHistory : redoRecipes;
+        if (!redo) uxQa.artUndos += 1;
+        const prev = from.pop() ?? "kinetic-arcade-coastal";
+        to.push(currentRecipeId);
+        currentRecipeId = prev;
+        docRevision += 1;
+        const opId = (redo ? "redo-" : "undo-") + docRevision;
+        return {
+          result: {
+            status: "accepted",
+            operationId: opId,
+            normalizedPatch: { artRecipeId: prev },
+            impactScope: "object_prop",
+            documentRevision: docRevision,
+            requiresBuild: false,
+            applyPolicy: "live",
+          },
+          snapshot: makeCreatorSnapshot(),
+          appliedCommand: {
+            operationId: opId,
+            projectSessionEpoch: 1,
+            expectedDocumentRevision: docRevision - 1,
+            target: { kind: "material", entityId: "world-art-recipe" },
+            patch: { artRecipeId: prev },
+            applyPolicy: "live",
+            source: "undo_redo",
+          },
+        };
+      }
 
       const makeProjectSnap = () => ({
         projectSessionId: session,
@@ -412,33 +455,8 @@ async function openStudioUxWorkbench(opts: { hasProject: boolean }): Promise<{
             ack: { ok: true, appliedRevision: req.appliedRevision, appliedProps: {}, applyPolicy: "live" },
             snapshot: makeCreatorSnapshot(),
           }),
-          undoEditCommand: async () => {
-            uxQa.artUndos += 1;
-            const prev = recipeHistory.pop() ?? "kinetic-arcade-coastal";
-            currentRecipeId = prev;
-            docRevision += 1;
-            return {
-              result: {
-                status: "accepted",
-                operationId: `undo-${docRevision}`,
-                normalizedPatch: { artRecipeId: prev },
-                impactScope: "object_prop",
-                documentRevision: docRevision,
-                requiresBuild: false,
-                applyPolicy: "live",
-              },
-              snapshot: makeCreatorSnapshot(),
-              appliedCommand: {
-                operationId: `undo-${docRevision}`,
-                projectSessionEpoch: 1,
-                expectedDocumentRevision: docRevision - 1,
-                target: { kind: "material", entityId: "world-art-recipe" },
-                patch: { artRecipeId: prev },
-                applyPolicy: "live",
-                source: "undo_redo",
-              },
-            };
-          },
+          undoEditCommand: async () => changeRecipeHistory(false),
+          redoEditCommand: async () => changeRecipeHistory(true),
           listArtRecipes: async () => ({
             defaultFamilyId: "sunlit-craft-ceramic",
             recipes,
@@ -446,6 +464,7 @@ async function openStudioUxWorkbench(opts: { hasProject: boolean }): Promise<{
           applyArtRecipe: async ({ recipeId }: { recipeId: ArtRecipeFamilyId }) => {
             uxQa.artApplies.push(recipeId);
             recipeHistory.push(currentRecipeId);
+            redoRecipes.length = 0;
             currentRecipeId = recipeId;
             docRevision += 1;
             const recipe = recipes.find((r) => r.family === recipeId) ?? recipes[0]!;
@@ -659,7 +678,7 @@ describe("Workbench Phase 2/3 Studio UX — Real Chromium Regression", () => {
     const briefText = await briefBar.textContent();
     expect(briefText).toContain("能力包组合");
     expect(briefText).toContain("动作驾驶");
-    expect(briefText).toContain("保真 3 条需求");
+    expect(briefText).toContain("识别 3 条需求");
     expect(briefText).toContain("首版范围 vs 后续扩展");
 
     // Scope details starts collapsed
@@ -670,6 +689,7 @@ describe("Workbench Phase 2/3 Studio UX — Real Chromium Regression", () => {
     await expect.poll(() =>
       briefBar.locator(".pm-fast-brief-inner").getAttribute("data-art-recipe-family"),
     ).toBe("atmospheric-twilight-noir");
+    expect(await page.locator("#inp-welcome-hero-idea").inputValue()).toContain("视觉偏好：氛围暮光剪影");
 
     // Expand scope details cleanly
     await briefBar.locator("summary.pm-fast-brief-scope-summary").click();
@@ -678,6 +698,30 @@ describe("Workbench Phase 2/3 Studio UX — Real Chromium Regression", () => {
 
     expect(pageErrors).toEqual([]);
     expect(consoleErrors).toEqual([]);
+  });
+
+  it("keeps the stage and all four visual presets reachable at a narrow dark viewport", async () => {
+    const { page: p } = await openStudioUxWorkbench({ hasProject: true });
+    await p.setViewportSize({ width: 560, height: 760 });
+    await p.emulateMedia({ colorScheme: "dark" });
+    const dock = p.locator("#stage-art-recipe-bar");
+    await dock.waitFor({ state: "visible" });
+    const layout = await dock.evaluate((node) => {
+      const grid = node.querySelector(".pm-art-switcher-grid")!;
+      const stage = document.querySelector("iframe")!;
+      return {
+        dockWidth: node.clientWidth,
+        gridWidth: grid.clientWidth,
+        dockHeight: node.clientHeight,
+        stageHeight: stage.getBoundingClientRect().height,
+      };
+    });
+    expect(layout.gridWidth).toBeLessThanOrEqual(layout.dockWidth);
+    expect(layout.dockHeight).toBeLessThan(100);
+    expect(layout.stageHeight).toBeGreaterThan(0);
+    const lastPreset = dock.locator(".pm-art-card").last();
+    await lastPreset.scrollIntoViewIfNeeded();
+    expect(await lastPreset.isVisible()).toBe(true);
   });
 
   it("mounts ArtRecipe switcher, Feel A/B replay, 4-layer honest qualification, grouped exports, and share feedback reflow cleanly in Creator Mode", async () => {
@@ -695,15 +739,22 @@ describe("Workbench Phase 2/3 Studio UX — Real Chromium Regression", () => {
     ).toBe("true");
     await expect.poll(() =>
       p.evaluate(() => (window as UxFixtureWindow).uxQa.stageArtPatches.length),
-    ).toBeGreaterThanOrEqual(1);
+    ).toBe(1);
 
     // Undo restores previous visual family
     const undoBtn = artBar.locator('[data-art-action="undo"]');
     expect(await undoBtn.isEnabled()).toBe(true);
-    await undoBtn.click();
+    await p.keyboard.press("ControlOrMeta+z");
     await expect.poll(() =>
       artBar.locator('[data-art-recipe-id="kinetic-arcade-coastal"]').getAttribute("aria-pressed"),
     ).toBe("true");
+    await expect.poll(() =>
+      p.evaluate(() => (window as UxFixtureWindow).uxQa.stageArtPatches.map((patch) => patch.artRecipeId)),
+    ).toEqual(["sunlit-craft-ceramic", "kinetic-arcade-coastal"]);
+    await p.keyboard.press("ControlOrMeta+Shift+z");
+    await expect.poll(() =>
+      p.evaluate(() => (window as UxFixtureWindow).uxQa.stageArtPatches.map((patch) => patch.artRecipeId)),
+    ).toEqual(["sunlit-craft-ceramic", "kinetic-arcade-coastal", "sunlit-craft-ceramic"]);
 
     // 2. Feel A/B zero-wall-clock replay inside 调手感 tab + EditCommand adoption
     await p.locator('#stage-tabs [data-tab="tuning"]').click();
@@ -750,6 +801,13 @@ describe("Workbench Phase 2/3 Studio UX — Real Chromium Regression", () => {
     await advDetails.locator("summary").click();
     expect(await advDetails.evaluate((el: HTMLDetailsElement) => el.open)).toBe(true);
     expect(await advDetails.locator(".pm-scaffold-tag").count()).toBeGreaterThanOrEqual(4);
+    expect(await advDetails.locator("[data-extension-target-id]").count()).toBe(14);
+    await advDetails.locator('[data-extension-target-id="mraid"]').click();
+    const selectedProfile = modal.locator("#sel-export-factory-target");
+    expect(await selectedProfile.inputValue()).toBe("mraid");
+    expect(await selectedProfile.evaluate((el: HTMLSelectElement) => getComputedStyle(el.selectedOptions[0]!).display))
+      .not.toBe("none");
+    expect(await modal.locator("#btn-export-factory-run").isEnabled()).toBe(true);
 
     // 4. Stateful share bundle (LAN zero-config vs honest public_static credential requirement)
     const fbPanel = p.locator("#studio-share-feedback-panel");

@@ -4,7 +4,7 @@
   margin: 0;
   font-size: 11.5px;
   line-height: 1.45;
-  color: var(--pm-text-3, #8b949e);
+  color: var(--pm-text-2, #a1a1aa);
 }
 
 .pm-studio-pill {
@@ -285,6 +285,7 @@
   border-top: 1px solid var(--pm-line, rgba(255, 255, 255, 0.08));
   background: var(--pm-pane, #141416);
   flex: 0 0 auto;
+  min-width: 0;
 }
 
 .pm-art-recipe-dock.hidden {
@@ -319,7 +320,7 @@
 
 .pm-art-switcher-status {
   font-size: 11px;
-  color: var(--pm-text-3, #71717a);
+  color: var(--pm-text-2, #a1a1aa);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -339,9 +340,33 @@
 }
 
 @media (max-width: 980px) {
-  .pm-art-switcher-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
+  .pm-art-recipe-dock {
+    padding-block: 4px;
+    gap: 4px;
   }
+
+  .pm-art-switcher-grid .pm-art-card-meta span {
+    display: none;
+  }
+
+  .pm-art-switcher-grid {
+    display: flex;
+    overflow-x: auto;
+    padding-block: 2px;
+  }
+
+  .pm-art-switcher-grid > .pm-art-card {
+    flex: 0 0 auto;
+    white-space: nowrap;
+  }
+}
+
+.pm-share-feedback-section,
+.pm-export-grouped-panel,
+.pm-feel-ab-section,
+.pm-studio-ux-fast-brief {
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .pm-art-card {
@@ -675,6 +700,10 @@
   display: flex;
   flex-direction: column;
   gap: 10px;
+}
+
+#sel-export-factory-target option[data-grouped-export-selection="true"] {
+  display: block !important;
 }
 
 .pm-export-core-section {

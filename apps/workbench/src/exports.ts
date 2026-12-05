@@ -64,7 +64,10 @@ type CloudProviderId = "cloudflare-pages" | "s3-r2" | "github-pages" | "byo-zip"
 type GodotDesktopPlatform = "macOS" | "Windows Desktop" | "Linux";
 type GodotDesktopArch = "x86_64" | "arm64" | "universal" | "x86_32";
 
-export function createExportPopover(context: ExportPopoverContext) {
+export function createExportPopover(
+  context: ExportPopoverContext,
+  generateLanShare?: () => Promise<unknown>,
+) {
   const { dom, desktop, stage, shell, state } = context;
 
   const { project: projectState } = state;
@@ -93,6 +96,10 @@ export function createExportPopover(context: ExportPopoverContext) {
   const requests = { factory: 0, cloudSecrets: 0, cloudPublish: 0, quick: 0, shareSummary: 0, shipCheck: 0, qualification: 0 };
   let latestGroupedTargets: ExportTargetsGroupedResponse = buildFallbackExportTargetsGrouped();
   let latestQualificationReport: FourLayerQualificationReportResponse | null = null;
+  let qualificationKey: string | null = null;
+  const groupedEngines = new Set<string>();
+  let groupedExtensionSelection: string | null = null;
+  let visibleGroupedOption: HTMLOptionElement | null = null;
   let fullShipCheckBusy = false;
   let shipCheckOwnerSeq: number | null = null;
   let shipCheckOwnerKey: string | null = null;
@@ -116,6 +123,9 @@ export function createExportPopover(context: ExportPopoverContext) {
     requests.quick++;
     requests.shareSummary++;
     requests.shipCheck++;
+    requests.qualification++;
+    qualificationKey = null;
+    latestQualificationReport = null;
     requests.cloudSecrets++;
     requests.cloudPublish++;
     fullShipCheckBusy = false;
@@ -504,7 +514,9 @@ export function createExportPopover(context: ExportPopoverContext) {
   }
 
   function renderStudioUxPublishPanels(target: ReturnType<typeof getExportTarget>): void {
-    const report = latestQualificationReport ?? buildFallbackQualificationReport(projectState.snapshot);
+    const report = target && publishTargetKey(target) === qualificationKey && latestQualificationReport
+      ? latestQualificationReport
+      : buildFallbackQualificationReport(projectState.snapshot, target?.revision);
     const engineId = narrowEngineId(target?.engineId);
     renderQualificationBadges(
       typeof document !== "undefined" ? document.getElementById("export-popover-qualification") : null,
@@ -532,8 +544,7 @@ export function createExportPopover(context: ExportPopoverContext) {
           if (coreId === "fixed-link-qr") {
             const feedbackSection = document.getElementById("studio-share-feedback-panel");
             feedbackSection?.scrollIntoView?.({ behavior: "smooth", block: "nearest" });
-            const genBtn = feedbackSection?.querySelector<HTMLButtonElement>('[data-share-action="generate"]');
-            if (genBtn && !genBtn.disabled) genBtn.click();
+            void generateLanShare?.();
           } else if (coreId === "itch-zip") {
             void handleExportZip();
           } else if (coreId === "single-file-html") {
@@ -541,44 +552,53 @@ export function createExportPopover(context: ExportPopoverContext) {
           }
         },
         onSelectExtensionTarget: (profileId) => {
+          if (exportFactoryBusy) return;
           if (dom.selExportFactoryTarget) {
+            groupedExtensionSelection = profileId;
             dom.selExportFactoryTarget.value = profileId;
             renderExportFactoryProfileMeta();
           }
           const legacyDetails = document.getElementById("export-factory-legacy-config") as HTMLDetailsElement | null;
-          if (legacyDetails) legacyDetails.open = true;
+          if (legacyDetails) {
+            legacyDetails.open = true;
+            legacyDetails.scrollIntoView({ block: "nearest" });
+          }
           renderStudioUxPublishPanels(getExportTarget());
         },
       },
     );
   }
 
+  function publishTargetKey(target: ReturnType<typeof getExportTarget>): string | null {
+    return target ? JSON.stringify([target.scope.projectSessionId, target.revision, target.engineId]) : null;
+  }
+
   function refreshStudioUxPublishSurfaces(target = getExportTarget()): void {
+    const key = publishTargetKey(target);
     renderStudioUxPublishPanels(target);
-    const current = beginExportRequest("qualification");
-    if (typeof desktop.listExportTargetsGrouped === "function") {
-      const engineId = narrowEngineId(target?.engineId);
-      void desktop
-        .listExportTargetsGrouped(engineId ? { engineId } : undefined)
-        .then((grouped) => {
-          if (!current()) return;
-          latestGroupedTargets = grouped;
-          renderStudioUxPublishPanels(getExportTarget());
-        })
-        .catch(() => {});
+    if (key === qualificationKey) return;
+    qualificationKey = key;
+    latestQualificationReport = null;
+    if (!target) return;
+    const ownsRequest = beginExportRequest("qualification");
+    const current = () => ownsRequest() && publishTargetKey(getExportTarget()) === key;
+    const engineId = narrowEngineId(target.engineId);
+
+    if (engineId && !groupedEngines.has(engineId) && desktop.listExportTargetsGrouped) {
+      void desktop.listExportTargetsGrouped({ engineId }).then((grouped) => {
+        if (!current()) return;
+        groupedEngines.add(engineId);
+        latestGroupedTargets = grouped;
+        renderStudioUxPublishPanels(getExportTarget());
+      }).catch(() => {});
     }
-    if (target && typeof desktop.getQualificationReport === "function") {
-      void desktop
-        .getQualificationReport({
-          ...target.scope,
-          ...(target.revision > 0 ? { revision: target.revision } : {}),
-        })
-        .then((report) => {
-          if (!current()) return;
-          latestQualificationReport = report;
-          renderStudioUxPublishPanels(getExportTarget());
-        })
-        .catch(() => {});
+    if (target.revision > 0 && desktop.getQualificationReport) {
+      void desktop.getQualificationReport({ ...target.scope, revision: target.revision }).then((report) => {
+        if (!current() || report.projectId !== target.scope.projectId ||
+            report.checkpointId !== "v" + target.revision) return;
+        latestQualificationReport = report;
+        renderStudioUxPublishPanels(getExportTarget());
+      }).catch(() => {});
     }
   }
 
@@ -596,7 +616,7 @@ export function createExportPopover(context: ExportPopoverContext) {
       typeof document !== "undefined"
         ? (document.getElementById("btn-open-share-feedback") as HTMLButtonElement | null)
         : null;
-    if (shareFeedbackBtn) shareFeedbackBtn.disabled = !target;
+    if (shareFeedbackBtn) shareFeedbackBtn.disabled = !target?.revision;
     dom.btnExportVerifyTemplate.hidden = !target || canExportBuilt || !snap ||
       snap.project.skeletonId === "blank" || snap.project.engineId === "godot-4" || snap.busyByOtherProcess ||
       snap.pointers.previewRev !== null;
@@ -644,8 +664,19 @@ export function createExportPopover(context: ExportPopoverContext) {
 
   function renderExportFactoryProfileMeta(): void {
     const creatorMode = isCreatorUiMode();
+    visibleGroupedOption?.removeAttribute("data-grouped-export-selection");
+    visibleGroupedOption = null;
     syncSelectDevOnlyOptions(dom.selExportFactoryTarget, creatorMode);
-    if (creatorMode && PLAYABLE_AD_TARGET_IDS.has(dom.selExportFactoryTarget.value)) {
+    if (creatorMode && groupedExtensionSelection === dom.selExportFactoryTarget.value &&
+        PLAYABLE_AD_TARGET_IDS.has(dom.selExportFactoryTarget.value)) {
+      const selected = dom.selExportFactoryTarget.selectedOptions[0];
+      if (selected) {
+        selected.hidden = false;
+        selected.disabled = false;
+        selected.dataset.groupedExportSelection = "true";
+        visibleGroupedOption = selected;
+      }
+    } else if (creatorMode && PLAYABLE_AD_TARGET_IDS.has(dom.selExportFactoryTarget.value)) {
       dom.selExportFactoryTarget.value = "itch-zip";
     }
     dom.selExportFactoryTarget.disabled = exportFactoryBusy;
@@ -727,6 +758,7 @@ export function createExportPopover(context: ExportPopoverContext) {
 
   function openExportFactoryModal(): void {
     dom.exportPopover.classList.remove("open");
+    groupedExtensionSelection = null;
     const target = getExportTarget();
     const snap = projectState.snapshot;
     renderConfirmedTargetMeta(dom.exportFactoryTargetMeta, target, "export.noRevision");
@@ -754,6 +786,9 @@ export function createExportPopover(context: ExportPopoverContext) {
         ? (document.getElementById("export-factory-legacy-config") as HTMLDetailsElement | null)
         : null;
     if (legacyDetails) legacyDetails.open = false;
+    const extensionDetails = document.getElementById("export-extensions-details") as HTMLDetailsElement | null;
+    if (extensionDetails) extensionDetails.open = false;
+    qualificationKey = null;
     refreshStudioUxPublishSurfaces(target);
     void refreshExportTargetProfiles();
   }

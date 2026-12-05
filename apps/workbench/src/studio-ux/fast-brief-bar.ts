@@ -207,10 +207,7 @@ export class FastBriefBarController {
   }
 
   dispose(): void {
-    if (this.debounceTimer) {
-      clearTimeout(this.debounceTimer);
-      this.debounceTimer = null;
-    }
+    this.clear();
     if (this.opts.inputEl && this.inputHandler) {
       this.opts.inputEl.removeEventListener("input", this.inputHandler);
     }
@@ -225,6 +222,11 @@ export class FastBriefBarController {
     if (trimmed.length < 3) {
       this.clear();
       return;
+    }
+    this.reqSeq += 1;
+    if (trimmed !== this.lastPrompt) {
+      this.lastPlan = null;
+      this.opts.container?.classList.add("hidden");
     }
     const delay = this.opts.debounceMs ?? 120;
     this.debounceTimer = setTimeout(() => {
@@ -244,12 +246,7 @@ export class FastBriefBarController {
       this.clear();
       return null;
     }
-    if (this.opts.inputEl && this.opts.inputEl.value.trim() !== trimmed) {
-      if (this.opts.inputEl.value.trim().length < 3) {
-        this.clear();
-        return null;
-      }
-    }
+    if (this.opts.inputEl && this.opts.inputEl.value.trim() !== trimmed) return null;
     if (trimmed !== this.lastPrompt) {
       this.lastPrompt = trimmed;
     }
@@ -269,11 +266,7 @@ export class FastBriefBarController {
     } catch {
       plan = buildLocalFallbackFastPlan(trimmed, this.selectedRecipeOverride ?? undefined);
     }
-    if (seq !== this.reqSeq) return this.lastPlan;
-    if (this.opts.inputEl && this.opts.inputEl.value.trim().length < 3) {
-      this.clear();
-      return null;
-    }
+    if (seq !== this.reqSeq || (this.opts.inputEl && this.opts.inputEl.value.trim() !== trimmed)) return null;
     this.lastPlan = plan;
     this.render(plan);
     this.opts.onPlanReady?.(plan);
@@ -283,8 +276,9 @@ export class FastBriefBarController {
   selectRecipeFamily(family: ArtRecipeFamilyId): void {
     this.selectedRecipeOverride = family;
     this.opts.onSelectRecipeFamily?.(family);
-    if (this.lastPrompt.length >= 3) {
-      void this.updateForPrompt(this.lastPrompt);
+    const prompt = this.opts.inputEl?.value.trim() ?? this.lastPrompt;
+    if (prompt.length >= 3) {
+      void this.updateForPrompt(prompt);
     } else if (this.lastPlan) {
       const recipe = ART_RECIPE_PRESETS[family];
       this.lastPlan = { ...this.lastPlan, artRecipeFamily: family, artRecipe: recipe };
@@ -332,8 +326,8 @@ export class FastBriefBarController {
     reqChip.dataset.explicitCount = String(reqCount);
     reqChip.textContent =
       deferredCount > 0
-        ? `保真 ${reqCount} 条需求（${deferredCount} 条后续扩展）`
-        : `保真 ${reqCount} 条显式需求`;
+        ? `识别 ${reqCount} 条需求（建议 ${deferredCount} 条后续扩展）`
+        : `识别 ${reqCount} 条显式需求`;
     laneWrap.appendChild(reqChip);
 
     topRow.appendChild(laneWrap);
@@ -383,7 +377,7 @@ export class FastBriefBarController {
       : "首版范围 vs 后续扩展";
     const summaryRight = document.createElement("span");
     summaryRight.className = "pm-fast-brief-async-tag";
-    summaryRight.textContent = "直出首玩 · 长文档异步补全";
+    summaryRight.textContent = "创作前规划";
     summary.append(summaryLeft, summaryRight);
     details.appendChild(summary);
 
@@ -393,7 +387,7 @@ export class FastBriefBarController {
     const firstCol = document.createElement("div");
     firstCol.className = "pm-fast-brief-col";
     const firstTitle = document.createElement("strong");
-    firstTitle.textContent = "首版直出范围";
+    firstTitle.textContent = "建议首版范围";
     const firstDesc = document.createElement("p");
     firstDesc.textContent = plan.intentRecord.firstPlayableScope.summary;
     const reqList = document.createElement("ul");

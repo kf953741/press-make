@@ -188,6 +188,8 @@ function startWorkbench(): void {
     stage,
     getProjectSnapshot: () => projectState.snapshot,
     canEdit: () => !isAnyWriteRunning() && !projectState.projectSwitching &&
+      !projectState.snapshot?.busyByOtherProcess && !projectState.snapshot?.needsRepair &&
+      !projectState.snapshot?.activeTurn &&
       !stageState.aiPreviewPending && !stage.getAbState()?.active &&
       !isSyncPendingSnapshot(projectState.snapshot) && Boolean(projectState.snapshot && isCurrentWorkspaceRevision(projectState.snapshot)) &&
       (!stage.getCurrentPreview() || (!stage.getCurrentPreview()?.isDraft && stage.getCurrentPreview()?.revision === projectState.snapshot?.pointers.previewRev)),
@@ -225,7 +227,7 @@ function startWorkbench(): void {
   const assets = createAssetsWorkshop(context);
   const skills = createSkillsStudio(context);
   const revisions = createCodeDiff(context);
-  const exporter = createExportPopover(context);
+  const exporter = createExportPopover(context, () => studioUx.shareFeedbackPanel.generateShareBundle("lan_qr"));
   const stream = createStreamView(context);
   const turns = createTurnController(context);
   const settings = createSettingsModal(context);
@@ -235,6 +237,7 @@ function startWorkbench(): void {
     objectInspector,
     stage,
     getProjectSnapshot: () => projectState.snapshot,
+    getShareRevision: () => exporter.getExportTarget()?.revision || null,
     getEffectiveParamValue: (key, fallback) =>
       creatorSession.getEffectiveParamValue(
         key,
@@ -531,6 +534,7 @@ function startWorkbench(): void {
 
   let promptDispatchWasBusy = false;
   function updateStatusChrome(): void {
+    if (controllersReady) studioUx.syncEditAvailability();
     syncRedoStackWithSnapshot();
     const promptDispatchBusy = isAnyWriteRunning() || projectState.projectSwitching ||
       Boolean(projectState.snapshot?.activeTurn || projectState.snapshot?.busyByOtherProcess) ||

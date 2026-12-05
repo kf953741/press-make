@@ -134,17 +134,12 @@ export function extractQualificationLayerViews(
  */
 export function buildFallbackQualificationReport(
   snap: StudioProjectSnapshot | null,
+  revision?: number,
 ): FourLayerQualificationReportResponse {
-  const rev = snap?.revisions.find((r) => r.revision === snap.pointers.previewRev) ?? null;
+  const rev = snap?.revisions.find((item) => item.revision === revision) ?? null;
   const hasRev = Boolean(rev);
-  const fullVerified =
-    hasRev && rev?.verificationTrack !== "fast_tweak" && !rev?.needsFullShipCheck;
   const failed = Boolean(snap?.needsRepair);
-  const l1Status: "passed" | "failed" | "unverified" = failed
-    ? "failed"
-    : fullVerified
-      ? "passed"
-      : "unverified";
+  const l1Status = failed ? "failed" : "unverified";
 
   return {
     schemaVersion: 1,
@@ -154,30 +149,22 @@ export function buildFallbackQualificationReport(
       engineering_runnable: {
         layer: "engineering_runnable",
         status: l1Status,
-        coverageScope: fullVerified
-          ? "browser_integration"
-          : hasRev
-            ? "boot_smoke_only"
-            : "unverified",
-        fullBrowserIntegrationVerified: Boolean(fullVerified),
+        coverageScope: "unverified",
+        fullBrowserIntegrationVerified: false,
         buildSucceeded: hasRev,
         assetIntegrityOk: hasRev && !snap?.needsRepair,
-        offlineCompliant: hasRev && !failed,
+        offlineCompliant: false,
         hardDefects: failed ? ["verification_gate_failed"] : [],
-        summary: fullVerified
-          ? "已通过浏览器集成可运行检查。"
-          : failed
-            ? "当前版本存在未修复的验证缺陷。"
-            : "尚未完成完整浏览器可运行验证。",
+        summary: failed ? "项目需要修复。" : "尚未加载此版本的浏览器验证证据。",
       },
       explicit_requirements: {
         layer: "explicit_requirements",
-        status: fullVerified ? "passed" : failed ? "failed" : "unverified",
+        status: "unverified",
         requirements: [],
-        milestonesCovered: fullVerified ? ["first_impression", "core_action", "restart_continue"] : [],
-        milestonesFailed: failed ? ["core_action"] : [],
-        milestonesMissing: fullVerified ? [] : ["first_impression", "core_action", "restart_continue"],
-        summary: fullVerified ? "核心玩法节点已覆盖。" : "尚有显式需求或关键节点待验证。",
+        milestonesCovered: [],
+        milestonesFailed: [],
+        milestonesMissing: ["first_impression", "core_action", "restart_continue"],
+        summary: "尚有显式需求或关键节点待验证。",
       },
       target_device_budget: {
         layer: "target_device_budget",
@@ -188,7 +175,7 @@ export function buildFallbackQualificationReport(
             profileId: "desktop_baseline",
             status: "unverified_on_target_device",
             isRealTargetDevice: false,
-            captureEnvironment: hasRev ? "desktop_dual_viewport" : "none",
+            captureEnvironment: "none",
             reasons: ["桌面模拟视口不可替代目标真机持续试玩预算验证。"],
           },
           {
@@ -227,8 +214,8 @@ export function buildFallbackQualificationReport(
       eligible: false,
       label: "not_eligible",
       blockingLayers: [
-        ...(l1Status !== "passed" ? ["engineering_runnable"] : []),
-        ...(!fullVerified ? ["explicit_requirements"] : []),
+        "engineering_runnable",
+        "explicit_requirements",
         "target_device_budget",
         "human_preference",
       ],
@@ -435,6 +422,7 @@ export function renderGroupedExportTargets(
   options: RenderGroupedExportTargetsOptions,
 ): void {
   if (!container) return;
+  const wasOpen = container.querySelector?.<HTMLDetailsElement>("#export-extensions-details")?.open ?? false;
   container.replaceChildren();
 
   const coreSection = document.createElement("div");
@@ -463,7 +451,7 @@ export function renderGroupedExportTargets(
     card.className = "pm-export-core-card";
     card.dataset.coreExportId = item.id;
     card.disabled =
-      engineUnsupported || (item.id !== "fixed-link-qr" && !options.canExportBuilt);
+      engineUnsupported || !options.canExportBuilt;
 
     const cardTop = document.createElement("div");
     cardTop.className = "pm-export-core-top";
@@ -497,7 +485,7 @@ export function renderGroupedExportTargets(
   details.className = "pm-export-adv-details";
   details.id = "export-extensions-details";
   details.dataset.exportGroup = "advanced_extensions";
-  // Explicitly NOT open by default!
+  details.open = wasOpen;
 
   const summary = document.createElement("summary");
   summary.className = "pm-export-adv-summary";
@@ -505,7 +493,8 @@ export function renderGroupedExportTargets(
   sumLabel.textContent = "高级扩展与脚手架（实验）";
   const sumCount = document.createElement("span");
   sumCount.className = "pm-studio-pill";
-  sumCount.textContent = `${grouped.advancedExtensions.playableAds.length} 广告网络 · ${grouped.advancedExtensions.platformScaffolds.length} 平台脚手架`;
+  const { playableAds, platformScaffolds, desktopScaffolds } = grouped.advancedExtensions;
+  sumCount.textContent = [playableAds.length + " 广告", platformScaffolds.length + " 平台", desktopScaffolds.length + " 桌面"].join(" · ");
   summary.append(sumLabel, sumCount);
   details.appendChild(summary);
 
@@ -532,7 +521,9 @@ export function renderGroupedExportTargets(
       btn.className = `pm-export-ext-chip${options.selectedExtensionId === prof.id ? " is-selected" : ""}`;
       btn.dataset.extensionTargetId = prof.id;
       btn.dataset.maturity = prof.maturity;
-      btn.title = prof.quarantineReason ?? prof.label;
+      const unsupported = Boolean(options.engineId && !prof.supportedEngines.includes(options.engineId));
+      btn.disabled = unsupported || !options.canExportBuilt;
+      btn.title = unsupported ? "当前引擎不支持此扩展" : prof.quarantineReason ?? prof.label;
 
       const labelSpan = document.createElement("span");
       labelSpan.textContent = prof.label;

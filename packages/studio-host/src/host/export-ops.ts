@@ -182,8 +182,19 @@ export async function getShareSummaryOp(
   const matchingLan =
     activeLan && activeLan.projectSessionId === ctx.projectSessionId ? activeLan.info : null;
 
+  // A later deployment can reuse a mutable Pages or bucket URL. Never offer an
+  // earlier artifact's receipt for an address the local deployment log has replaced.
+  const latestReceiptsByUrl = new Map<string, PersistedDeploymentReceipt>();
+  if (rev) {
+    for (const receipt of await readPersistedDeploymentReceipts(ctx.canonicalWorkspaceDir)) {
+      const previous = latestReceiptsByUrl.get(receipt.liveUrl);
+      if (!previous || previous.publishedAt <= receipt.publishedAt) {
+        latestReceiptsByUrl.set(receipt.liveUrl, receipt);
+      }
+    }
+  }
   const persistedReceipts = rev
-    ? (await readPersistedDeploymentReceipts(ctx.canonicalWorkspaceDir)).filter(
+    ? [...latestReceiptsByUrl.values()].filter(
         (r) =>
           r.revision === rev.revision &&
           r.artifactDigestHex === rev.artifactDigestHex.toLowerCase() &&

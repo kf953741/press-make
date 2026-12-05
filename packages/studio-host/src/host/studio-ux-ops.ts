@@ -2,20 +2,20 @@ import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
+import { z } from "zod";
 import {
   ART_RECIPE_FAMILY_IDS,
   ART_RECIPE_PRESETS,
+  DesignConstraintsSchema,
   PlaytestShareFeedbackSchema,
   canonicalJson,
-  evaluateDevicePerformanceBudget,
   getArtRecipePreset,
   projectArtRecipeToRuntimeBinding,
-  resolveArtRecipeForPrompt,
-  type ArtRecipeFamilyId,
   type PlaytestFeedbackCategory,
   type PlaytestShareFeedback,
 } from "@pressmake/protocol";
 import { sha256Hex } from "@pressmake/protocol/node";
+import { assertNoSymlinkPath } from "@pressmake/core";
 import {
   createRuntimeSession,
   type RuntimeDeclaredParameterSpec,
@@ -50,21 +50,13 @@ import {
 import {
   StatefulShareFeedbackService,
   createFixedVersionSharePayload,
-  toQualificationDeviceBudgetEvidence,
   type FeedbackEditableTargetHint,
-  type StoredPlaytestShareFeedback,
 } from "../share/stateful-share-feedback.js";
 import {
   buildFourLayerQualificationReport,
-  computeActionTraceHash,
-  computeEvidenceDigest,
-  computeVerificationCacheKey,
-  type DeviceBudgetEvidenceInput,
   type ExplicitRequirementEvidenceItem,
   type FourLayerQualificationReport,
   type HumanPreferenceEvaluationInput,
-  type VerificationEvidenceRecord,
-  type VerificationMilestoneResult,
 } from "../verification/index.js";
 import type { HostCreatorSessionBridge } from "../session/host-session-ops.js";
 import type { StudioHostOpsContext } from "./types.js";
@@ -97,7 +89,6 @@ import {
 } from "../rpc.js";
 
 const ART_RECIPE_ENTITY_ID = "world-art-recipe" as const;
-const ART_RECIPE_OPTIONS = [...ART_RECIPE_FAMILY_IDS];
 
 export interface StudioUxHostDeps {
   readonly opsCtx: StudioHostOpsContext;
@@ -148,129 +139,6 @@ export function listExportTargetsGroupedOp(
   };
 }
 
-async function detectInitialProjectArtRecipeFamily(
-  workspaceDir: string,
-  projectName: string,
-  skeletonId?: string,
-): Promise<ArtRecipeFamilyId> {
-  try {
-    const raw = await readFile(path.join(workspaceDir, "src", "look-spec.json"), "utf8");
-    const parsed = JSON.parse(raw) as Record<string, unknown>;
-    const candidateId = parsed.artRecipeId ?? parsed.family;
-    if (
-      typeof candidateId === "string" &&
-      (ART_RECIPE_FAMILY_IDS as readonly string[]).includes(candidateId)
-    ) {
-      return candidateId as ArtRecipeFamilyId;
-    }
-    if (parsed.lighting === "nocturnal") return "atmospheric-twilight-noir";
-    if (parsed.artMedium === "clay") return "sunlit-craft-ceramic";
-  } catch {
-    // Fall back to skeleton/project heuristic when src/look-spec.json is absent.
-  }
-  const combined = `${skeletonId ?? ""} ${projectName}`.toLowerCase();
-  if (/reedlight|noir|night|midnight|twilight|neon/.test(combined)) {
-    return "atmospheric-twilight-noir";
-  }
-  if (/puzzle|clockwork|gear|diorama/.test(combined)) {
-    return "tactile-clockwork-diorama";
-  }
-  if (/ceramic|clay|pottery|craft|cozy|garden/.test(combined)) {
-    return "sunlit-craft-ceramic";
-  }
-  return resolveArtRecipeForPrompt(combined).family;
-}
-
-function buildArtRecipeEntityInput(initialFamilyId: ArtRecipeFamilyId) {
-  const initialRecipe = getArtRecipePreset(initialFamilyId);
-  return {
-    objectId: ART_RECIPE_ENTITY_ID,
-    sceneId: "main",
-    label: "视觉家族 (ArtRecipe)",
-    kind: "art_recipe",
-    editableProps: [
-      {
-        key: "artRecipeId",
-        label: "视觉家族",
-        group: "material" as const,
-        type: "string" as const,
-        options: ART_RECIPE_OPTIONS,
-        defaultValue: initialRecipe.id,
-        applyPolicy: "live" as const,
-      },
-      {
-        key: "primaryColor",
-        label: "主色",
-        group: "material" as const,
-        type: "color" as const,
-        defaultValue: initialRecipe.palette.primary,
-        applyPolicy: "live" as const,
-      },
-      {
-        key: "secondaryColor",
-        label: "辅色",
-        group: "material" as const,
-        type: "color" as const,
-        defaultValue: initialRecipe.palette.secondary,
-        applyPolicy: "live" as const,
-      },
-      {
-        key: "accentColor",
-        label: "强调色",
-        group: "material" as const,
-        type: "color" as const,
-        defaultValue: initialRecipe.palette.accent,
-        applyPolicy: "live" as const,
-      },
-      {
-        key: "skyZenith",
-        label: "天顶色",
-        group: "material" as const,
-        type: "color" as const,
-        defaultValue: initialRecipe.palette.skyZenith,
-        applyPolicy: "live" as const,
-      },
-      {
-        key: "fogColor",
-        label: "雾色",
-        group: "material" as const,
-        type: "color" as const,
-        defaultValue: initialRecipe.palette.fogColor,
-        applyPolicy: "live" as const,
-      },
-      {
-        key: "lighting",
-        label: "光照氛围",
-        group: "material" as const,
-        type: "string" as const,
-        options: ["daylight", "nocturnal"],
-        defaultValue: initialRecipe.lightingRig.lighting,
-        applyPolicy: "live" as const,
-      },
-      {
-        key: "shadingModel",
-        label: "着色风格",
-        group: "material" as const,
-        type: "string" as const,
-        options: ["pbr-matte-craft", "stylized-cel", "miniature-lacquer", "wet-noir-pbr"],
-        defaultValue: initialRecipe.materialRules.shadingModel,
-        applyPolicy: "live" as const,
-      },
-    ],
-    props: {
-      artRecipeId: initialRecipe.id,
-      primaryColor: initialRecipe.palette.primary,
-      secondaryColor: initialRecipe.palette.secondary,
-      accentColor: initialRecipe.palette.accent,
-      skyZenith: initialRecipe.palette.skyZenith,
-      fogColor: initialRecipe.palette.fogColor,
-      lighting: initialRecipe.lightingRig.lighting,
-      shadingModel: initialRecipe.materialRules.shadingModel,
-    },
-    aliases: ["视觉家族", "画风", "art recipe", "配色"],
-  };
-}
-
 export async function applyArtRecipeOp(
   deps: StudioUxHostDeps,
   rawReq: ApplyArtRecipeRequest,
@@ -283,50 +151,19 @@ export async function applyArtRecipeOp(
 
   const session = deps.creatorSessionBridge.requireCreatorSession();
   const snapBefore = session.getSnapshot();
-  const hasArtEntity = snapBefore.documentView.entities.some(
-    (e) => e.entityId === ART_RECIPE_ENTITY_ID,
-  );
-  if (!hasArtEntity) {
-    const initialFamily = await detectInitialProjectArtRecipeFamily(
-      ctx.canonicalWorkspaceDir,
-      ctx.project.name,
-      ctx.project.skeletonId,
-    );
-    const existingSync = snapBefore.documentView.entities.map((e) => ({
-      objectId: e.entityId,
-      sceneId: e.sceneId,
-      label: e.label,
-      kind: e.kind,
-      ...(e.parentId ? { parentId: e.parentId } : {}),
-      tuningKeys: e.tuningKeys,
-      assetSlotId: e.assetSlotId,
-      editableProps: e.editableProps,
-      props: e.props,
-      ...(e.aliases ? { aliases: e.aliases } : {}),
-    }));
-    await session.syncRuntimeEntities(
-      [...existingSync, buildArtRecipeEntityInput(initialFamily)],
-      session.getEpoch(),
-    );
+  const artBinding = snapBefore.documentView.entities.find((entity) => entity.entityId === ART_RECIPE_ENTITY_ID);
+  if (!artBinding?.editableProps.some((spec) => spec.key === "artRecipeId")) {
+    throw new Error("当前舞台未声明可实时编辑的视觉家族。");
   }
 
   const recipe = getArtRecipePreset(req.recipeId);
   const runtimeBinding = projectArtRecipeToRuntimeBinding(recipe);
   const response = await session.dispatchEditCommand({
     operationId: req.operationId ?? `art-recipe-${randomUUID().slice(0, 8)}`,
-    projectSessionEpoch: session.getEpoch(),
-    expectedDocumentRevision: session.getDocumentRevision(),
+    projectSessionEpoch: req.projectSessionEpoch ?? snapBefore.projectSessionEpoch,
+    expectedDocumentRevision: req.expectedDocumentRevision ?? snapBefore.documentRevision,
     target: { kind: "material", entityId: ART_RECIPE_ENTITY_ID },
-    patch: {
-      artRecipeId: recipe.id,
-      primaryColor: recipe.palette.primary,
-      secondaryColor: recipe.palette.secondary,
-      accentColor: recipe.palette.accent,
-      skyZenith: recipe.palette.skyZenith,
-      fogColor: recipe.palette.fogColor,
-      lighting: recipe.lightingRig.lighting,
-      shadingModel: recipe.materialRules.shadingModel,
-    },
+    patch: { artRecipeId: recipe.id },
     applyPolicy: "live",
     source: "inspector",
     label: `切换视觉家族：${recipe.displayName}`,
@@ -352,33 +189,25 @@ const BOOKMARK_LABELS: Readonly<Record<string, string>> = {
   "bm-mechanism-recover": "齿轮耦合与卡死撤销恢复片段",
 };
 
-function inferFeelCapabilityPack(
-  explicit: FeelCapabilityPack | undefined,
-  variantKeys: readonly string[],
-  bookmarkId: string,
-  projectName: string,
-  skeletonId?: string,
-): FeelCapabilityPack {
-  if (explicit) return explicit;
-  const keyJoined = variantKeys.join(" ").toLowerCase();
-  if (
-    bookmarkId.includes("orbit") ||
-    /orbit|roughness|sculpt|glaze|metallic|turntable/.test(keyJoined)
-  ) {
-    return "tactile-object-studio";
-  }
-  if (
-    bookmarkId.includes("mechanism") ||
-    bookmarkId.includes("puzzle") ||
-    /detent|movebudget|chain|jam|escapement|gear/.test(keyJoined)
-  ) {
-    return "rule-puzzle-mechanics";
-  }
-  const meta = `${skeletonId ?? ""} ${projectName}`.toLowerCase();
-  if (/ceramic|clay|pottery|craft/.test(meta)) return "tactile-object-studio";
-  if (/puzzle|clockwork|gear|mechanism/.test(meta)) return "rule-puzzle-mechanics";
-  return "action-driving";
-}
+const BOOKMARK_PACKS: Readonly<Record<string, FeelCapabilityPack>> = {
+  "bm-core-action": "action-driving",
+  "bm-corner-drift": "action-driving",
+  "bm-brake-recovery": "action-driving",
+  "bm-orbit-settle": "tactile-object-studio",
+  "bm-mechanism-recover": "rule-puzzle-mechanics",
+};
+
+const PARAM_ALIASES: Readonly<Record<FeelCapabilityPack, Readonly<Record<string, string>>>> = {
+  "action-driving": {
+    turnRate: "gripSteerRate",
+    steerResponsiveness: "gripSteerRate",
+    steerRate: "gripSteerRate",
+    maxSpeed: "topSpeed",
+    acceleration: "accelRate",
+  },
+  "tactile-object-studio": {},
+  "rule-puzzle-mechanics": {},
+};
 
 function clampFinite(value: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, Number(value.toFixed(4))));
@@ -403,11 +232,7 @@ function mapVariantToPackParams(
       const ratio = clampFinite((raw - proj.min) / (proj.max - proj.min), 0, 1);
       return clampFinite(lo + ratio * (hi - lo), lo, hi);
     }
-    if (raw >= lo && raw <= hi) return clampFinite(raw, lo, hi);
-    // Smooth fallback projection when raw value uses a wider scale than a [0.5..2.0] multiplier
-    const def = typeof targetSpec.defaultValue === "number" ? targetSpec.defaultValue : (lo + hi) / 2;
-    const scaled = raw > hi ? def + ((raw - hi) / (raw + hi)) * (hi - def) : lo + (Math.max(0, raw) / Math.max(1, lo)) * (def - lo);
-    return clampFinite(scaled, lo, hi);
+    return clampFinite(raw, lo, hi);
   };
 
   const setMapped = (sourceKey: string, targetKey: string, raw: number | boolean, exact = false) => {
@@ -424,55 +249,36 @@ function mapVariantToPackParams(
   };
 
   for (const [key, value] of Object.entries(variant)) {
-    if (declaredSpecs.has(key)) {
-      setMapped(key, key, value, true);
-      continue;
-    }
-    if (typeof value !== "number") continue;
-    const lower = key.toLowerCase();
-    if (pack === "action-driving") {
-      if (/turn|steer|yaw|sensitivity/.test(lower)) {
-        setMapped(key, "gripSteerRate", value);
-        setMapped(key, "driftTurnRate", value);
-      } else if (/boost|turbo|dash|sprint/.test(lower)) {
-        setMapped(key, "miniBoostThrust", value);
-      } else if (/speed|velocity/.test(lower)) {
-        setMapped(key, "topSpeed", value);
-      } else if (/accel|thrust/.test(lower)) {
-        setMapped(key, "accelRate", value);
-      } else if (/grip|drag|friction|drift|slip|brake/.test(lower)) {
-        setMapped(key, "driftGrip", value);
-      } else if (/damp|camera|smooth|follow/.test(lower)) {
-        setMapped(key, "cameraDamping", value);
-      } else {
-        setMapped(key, "gripSteerRate", value);
-      }
-    } else if (pack === "tactile-object-studio") {
-      if (/damp|smooth|inertia|drag/.test(lower)) {
-        setMapped(key, "orbitDamping", value);
-      } else if (/sens|speed|turn|orbit/.test(lower)) {
-        setMapped(key, "dragSensitivity", value);
-      } else if (/rough|glaze|gloss/.test(lower)) {
-        setMapped(key, "surfaceRoughness", value);
-      } else if (/dist|zoom|cam/.test(lower)) {
-        setMapped(key, "orbitDistance", value);
-      } else {
-        setMapped(key, "orbitDamping", value);
-      }
-    } else {
-      if (/budget|move|step|limit/.test(lower)) {
-        setMapped(key, "moveBudget", value);
-      } else {
-        setMapped(key, "cascadeCooldownTicks", value);
-      }
-    }
+    const exact = declaredSpecs.has(key);
+    const alias = Object.hasOwn(PARAM_ALIASES[pack], key) ? PARAM_ALIASES[pack][key] : undefined;
+    const target = exact ? key : alias;
+    if (!target) throw new Error("该参数没有与书签能力基准对应的声明：" + key);
+    setMapped(key, target, value, exact);
+    if (!Object.hasOwn(out, target)) throw new Error("该参数无法在选定书签中实时重放：" + key);
   }
   return out;
 }
 
-function readNum(obj: Record<string, unknown> | undefined, key: string): number {
-  const v = obj?.[key];
-  return typeof v === "number" && Number.isFinite(v) ? Number(v.toFixed(4)) : 0;
+function readNum(obj: Record<string, unknown> | undefined, key: string): number | undefined {
+  const value = obj?.[key];
+  return typeof value === "number" && Number.isFinite(value) ? Number(value.toFixed(4)) : undefined;
+}
+
+function pair(
+  key: string,
+  labelZh: string,
+  unit: string,
+  valueA: number | undefined,
+  valueB: number | undefined,
+  betterDirection: FeelMetricComparison["betterDirection"],
+): FeelMetricComparison | null {
+  if (valueA === undefined || valueB === undefined) return null;
+  return { key, labelZh, unit, valueA, valueB, delta: Number((valueB - valueA).toFixed(4)), betterDirection };
+}
+
+function inputLatency(replay: RuntimeReplayResult): number | undefined {
+  const sample = replay.diagnostics.inputToEventLatencyTicks;
+  return sample.samples > 0 ? sample.mean : undefined;
 }
 
 function runCapabilityReplayPair(params: {
@@ -525,7 +331,10 @@ function runCapabilityReplayPair(params: {
     const events: RuntimeInputActionFrameEvent[] = [];
     const totalTicks = bookmarkId === "bm-brake-recovery" ? 95 : 110;
     for (let t = 0; t < totalTicks; t += 1) {
-      if (bookmarkId === "bm-brake-recovery") {
+      if (bookmarkId === "bm-core-action") {
+        events.push({ tick: t, actionId: "throttle", pressed: true, value: 1 });
+        if (t >= 15 && t < 55) events.push({ tick: t, actionId: "steer", pressed: true, value: 0.55 });
+      } else if (bookmarkId === "bm-brake-recovery") {
         if (t < 35) {
           events.push({ tick: t, actionId: "throttle", pressed: true, value: 1 });
         } else if (t < 75) {
@@ -566,30 +375,13 @@ function runCapabilityReplayPair(params: {
     const cA = replayA.diagnostics.moduleMetrics[followCam.module.contract.id];
     const cB = replayB.diagnostics.moduleMetrics[followCam.module.contract.id];
 
-    const pair = (
-      key: string,
-      labelZh: string,
-      unit: string,
-      a: number,
-      b: number,
-      betterDirection: FeelMetricComparison["betterDirection"],
-    ): FeelMetricComparison => ({
-      key,
-      labelZh,
-      unit,
-      valueA: a,
-      valueB: b,
-      delta: Number((b - a).toFixed(4)),
-      betterDirection,
-    });
-
     return {
       totalTicks,
       replayA,
       replayB,
       metrics: [
         pair("meanTurnRadiusMeters", "平均过弯半径", "m", readNum(dA, "meanTurnRadiusMeters"), readNum(dB, "meanTurnRadiusMeters"), "lower"),
-        pair("brakingDistanceMeters", "制动距离", "m", readNum(dA, "brakingDistanceMeters"), readNum(dB, "brakingDistanceMeters"), "lower"),
+        bookmarkId === "bm-core-action" ? null : pair("brakingDistanceMeters", "制动距离", "m", readNum(dA, "brakingDistanceMeters"), readNum(dB, "brakingDistanceMeters"), "lower"),
         pair("peakSpeedKmh", "峰值速度", "km/h", readNum(dA, "peakSpeedKmh"), readNum(dB, "peakSpeedKmh"), "higher"),
         pair("peakAbsSlipRad", "峰值漂移滑角", "rad", readNum(dA, "peakAbsSlipRad"), readNum(dB, "peakAbsSlipRad"), "neutral"),
         pair("cameraLagMeters", "镜头阻尼滞后", "m", readNum(cA, "cameraLagMeters"), readNum(cB, "cameraLagMeters"), "lower"),
@@ -597,11 +389,11 @@ function runCapabilityReplayPair(params: {
           "inputResponseLatencyTicks",
           "输入反馈延迟",
           "ticks",
-          replayA.diagnostics.inputToEventLatencyTicks.mean,
-          replayB.diagnostics.inputToEventLatencyTicks.mean,
+          inputLatency(replayA),
+          inputLatency(replayB),
           "lower",
         ),
-      ],
+      ].filter((metric) => metric !== null),
     };
   }
 
@@ -646,23 +438,6 @@ function runCapabilityReplayPair(params: {
     const oA = replayA.diagnostics.moduleMetrics[orbit.contract.id];
     const oB = replayB.diagnostics.moduleMetrics[orbit.contract.id];
 
-    const pair = (
-      key: string,
-      labelZh: string,
-      unit: string,
-      a: number,
-      b: number,
-      betterDirection: FeelMetricComparison["betterDirection"],
-    ): FeelMetricComparison => ({
-      key,
-      labelZh,
-      unit,
-      valueA: a,
-      valueB: b,
-      delta: Number((b - a).toFixed(4)),
-      betterDirection,
-    });
-
     return {
       totalTicks,
       replayA,
@@ -675,11 +450,11 @@ function runCapabilityReplayPair(params: {
           "inputResponseLatencyTicks",
           "输入反馈延迟",
           "ticks",
-          replayA.diagnostics.inputToEventLatencyTicks.mean,
-          replayB.diagnostics.inputToEventLatencyTicks.mean,
+          inputLatency(replayA),
+          inputLatency(replayB),
           "lower",
         ),
-      ],
+      ].filter((metric) => metric !== null),
     };
   }
 
@@ -734,40 +509,25 @@ function runCapabilityReplayPair(params: {
   const tA = replayA.diagnostics.moduleMetrics[turnCtrl.contract.id];
   const tB = replayB.diagnostics.moduleMetrics[turnCtrl.contract.id];
 
-  const pair = (
-    key: string,
-    labelZh: string,
-    unit: string,
-    a: number,
-    b: number,
-    betterDirection: FeelMetricComparison["betterDirection"],
-  ): FeelMetricComparison => ({
-    key,
-    labelZh,
-    unit,
-    valueA: a,
-    valueB: b,
-    delta: Number((b - a).toFixed(4)),
-    betterDirection,
-  });
-
   return {
     totalTicks,
     replayA,
     replayB,
     metrics: [
       pair("alignedRatio", "机关啮合对齐率", "", readNum(mA, "alignedRatio"), readNum(mB, "alignedRatio"), "higher"),
-      pair("lastRecoveryDurationTicks", "误操作撤回耗时", "ticks", readNum(mA, "lastRecoveryDurationTicks"), readNum(mB, "lastRecoveryDurationTicks"), "lower"),
+      (readNum(mA, "recoveryCount") ?? 0) > 0 && (readNum(mB, "recoveryCount") ?? 0) > 0
+        ? pair("lastRecoveryDurationTicks", "误操作撤回耗时", "ticks", readNum(mA, "lastRecoveryDurationTicks"), readNum(mB, "lastRecoveryDurationTicks"), "lower")
+        : null,
       pair("movesRemaining", "剩余步数余量", "步", readNum(tA, "movesRemaining"), readNum(tB, "movesRemaining"), "higher"),
       pair(
         "inputResponseLatencyTicks",
         "输入反馈延迟",
         "ticks",
-        replayA.diagnostics.inputToEventLatencyTicks.mean,
-        replayB.diagnostics.inputToEventLatencyTicks.mean,
+        inputLatency(replayA),
+        inputLatency(replayB),
         "lower",
       ),
-    ],
+    ].filter((metric) => metric !== null),
   };
 }
 
@@ -781,14 +541,12 @@ export async function runFeelABReplayOp(
   deps.opsCtx.assertNotClosing(ctx);
   deps.opsCtx.assertMatchingProjectId(ctx, req.projectId, req.projectSessionId);
 
-  const variantKeys = [...new Set([...Object.keys(req.variantA), ...Object.keys(req.variantB)])];
-  const pack = inferFeelCapabilityPack(
-    req.capabilityPack,
-    variantKeys,
-    req.bookmarkId,
-    ctx.project.name,
-    ctx.project.skeletonId,
-  );
+  const pack = Object.hasOwn(BOOKMARK_PACKS, req.bookmarkId) ? BOOKMARK_PACKS[req.bookmarkId] : undefined;
+  if (!pack || (req.capabilityPack && req.capabilityPack !== pack)) throw new Error("书签与能力基准不匹配。");
+  if (Object.keys(req.variantA).length !== Object.keys(req.variantB).length ||
+      Object.keys(req.variantA).some((key) => !Object.hasOwn(req.variantB, key))) {
+    throw new Error("A/B 两组必须比较同一组声明参数。");
+  }
   const projectSpecs = new Map<string, { min: number; max: number; defaultValue: number }>();
   try {
     const snap = deps.creatorSessionBridge.requireCreatorSession().getSnapshot();
@@ -836,128 +594,48 @@ export async function runFeelABReplayOp(
 
 // --- Honest Four-Layer Qualification Report ---
 
+const rate = z.number().min(0).max(1);
+const humanPreferenceRecord = z.object({
+  projectId: z.string().min(1),
+  artifactDigest: z.string().regex(/^[a-f0-9]{64}$/i),
+  evaluationProtocolId: z.string().trim().min(1),
+  blindProtocol: z.boolean(),
+  includedFullCoreLoopPlaytest: z.boolean(),
+  participantCount: z.number().int().positive(),
+  comprehensionPassRate: rate,
+  visualPreferenceRate: rate,
+  replayIntentRate: rate,
+  disagreements: z.array(z.object({
+    topic: z.string().min(1),
+    dissentingParticipants: z.number().int().nonnegative(),
+    notes: z.string(),
+  })),
+  preregisteredThresholds: z.object({
+    minParticipants: z.number().int().positive(),
+    minComprehensionRate: rate,
+    minVisualPreferenceRate: rate,
+    minReplayIntentRate: rate,
+  }),
+  budgetUsd: z.number().nonnegative().optional(),
+});
+
 async function readOptionalHumanPreference(
   workspaceDir: string,
+  projectId: string,
+  artifactDigest: string,
 ): Promise<HumanPreferenceEvaluationInput | null> {
   try {
-    const raw = await readFile(
-      path.join(workspaceDir, ".pressmake", "verification", "human-preference.json"),
-      "utf8",
-    );
-    const parsed = JSON.parse(raw) as HumanPreferenceEvaluationInput | null;
-    if (
-      parsed &&
-      typeof parsed === "object" &&
-      typeof parsed.evaluationProtocolId === "string" &&
-      typeof parsed.participantCount === "number"
-    ) {
-      return parsed;
-    }
-    return null;
+    const file = path.join(workspaceDir, ".pressmake", "verification", "human-preference.json");
+    await assertNoSymlinkPath(file, { leaf: "file" });
+    const raw = await readFile(file, "utf8");
+    const parsed = humanPreferenceRecord.safeParse(JSON.parse(raw));
+    if (!parsed.success || parsed.data.projectId !== projectId ||
+        parsed.data.artifactDigest.toLowerCase() !== artifactDigest.toLowerCase()) return null;
+    const { budgetUsd, ...record } = parsed.data;
+    return { ...record, ...(budgetUsd !== undefined ? { budgetUsd } : {}) };
   } catch {
     return null;
   }
-}
-
-function buildBoundEvidenceFromLedger(params: {
-  readonly contentIdentity: {
-    readonly documentHash: string;
-    readonly codeHash: string;
-    readonly runtimePackVersion: string;
-    readonly assetSetHash: string;
-  };
-  readonly passed: boolean;
-  readonly verificationLevel: string;
-  readonly hardDefects: readonly string[];
-  readonly durationMs: number;
-  readonly createdAt: string;
-}): VerificationEvidenceRecord {
-  const taskScope =
-    params.verificationLevel === "gameplay_verified"
-      ? ("browser_integration" as const)
-      : ("instant_schema" as const);
-  const driverKind =
-    params.verificationLevel === "gameplay_verified"
-      ? ("browser_playwright" as const)
-      : ("simulation" as const);
-  const actionTraceHash = computeActionTraceHash({
-    schemaVersion: 1,
-    seed: 1,
-    fixedDt: 1 / 60,
-    totalTicks: 1,
-    events: [],
-  });
-  const milestones =
-    params.verificationLevel === "gameplay_verified"
-      ? (["first_impression", "core_action", "restart_continue"] as const)
-      : (["first_impression"] as const);
-  const { normalizedInput: keyInput, cacheKey } = computeVerificationCacheKey({
-    documentHash: params.contentIdentity.documentHash,
-    codeHash: params.contentIdentity.codeHash,
-    runtimePackVersion: params.contentIdentity.runtimePackVersion,
-    assetSetHash: params.contentIdentity.assetSetHash,
-    testVersion: "ledger-projection@1",
-    seed: 1,
-    actionTraceHash,
-    taskScope,
-    milestones,
-    environmentProfile: {
-      driverKind,
-      os: process.platform,
-      browserVersion: "playwright-chromium",
-      deviceClass: "desktop_viewport_emulation",
-      viewport: "desktop_and_mobile",
-      renderMode: "unknown",
-      gpuRenderer: "unknown",
-      inputMode: "keyboard_mouse_and_touch",
-      isRealTargetDevice: false,
-    },
-  });
-
-  const milestoneStatus = params.passed ? ("passed" as const) : ("failed" as const);
-  const milestoneResults: VerificationMilestoneResult[] = milestones.map((milestone, idx) => ({
-    milestone,
-    label: milestone,
-    applicable: true,
-    status: milestoneStatus,
-    driverKind,
-    tick: idx * 10,
-    elapsedSec: Number(((idx * 10) / 60).toFixed(3)),
-    requirementIds: [],
-    assertionResults: [],
-    hardDefects: [],
-    eventCount: 1,
-  }));
-
-  const evidenceId = sha256Hex(canonicalJson({ cacheKey, createdAt: params.createdAt }));
-  const normalizedDefects =
-    params.hardDefects.length > 0
-      ? [...params.hardDefects]
-      : params.passed
-        ? []
-        : ["playtest_verification_failed"];
-  const passed = params.passed && normalizedDefects.length === 0;
-  const baseRecord = {
-    schemaVersion: 1 as const,
-    evidenceId,
-    cacheKey,
-    keyInput,
-    taskScope,
-    driverKind,
-    reusedFromCache: false,
-    milestoneResults,
-    assertionResults: [],
-    hardDefects: normalizedDefects,
-    missingCoverage:
-      params.verificationLevel === "gameplay_verified"
-        ? []
-        : ["Full browser integration playtest has not been executed for this revision"],
-    passed,
-    durationMs: Math.max(0, params.durationMs),
-    createdAt: params.createdAt,
-  };
-  const evidenceDigest = computeEvidenceDigest(baseRecord);
-  return { ...baseRecord, evidenceDigest };
 }
 
 export async function getQualificationReportOp(
@@ -969,136 +647,119 @@ export async function getQualificationReportOp(
   deps.opsCtx.assertNotClosing(ctx);
   deps.opsCtx.assertMatchingProjectId(ctx, req.projectId, req.projectSessionId);
 
-  const proj = ctx.ledger.getProject(ctx.project.projectId);
-  const targetRevNum = req.revision ?? proj?.pointers.previewRev ?? null;
-  const rev =
-    targetRevNum !== null && targetRevNum > 0
-      ? ctx.ledger.getRevision(ctx.project.projectId, targetRevNum)
-      : null;
-  const ledgerEvidence = rev ? ctx.ledger.getEvidence(rev.evidenceId) : null;
-
-  const sessionSnap = (() => {
-    try {
-      return deps.creatorSessionBridge.requireCreatorSession().getSnapshot();
-    } catch {
-      return null;
-    }
-  })();
-
-  const codeHash = rev?.sourceRev ?? sha256Hex(`workspace:${ctx.project.projectId}`);
-  const documentHash = sha256Hex(
-    canonicalJson({
-      revision: rev?.revision ?? 0,
-      documentRevision: sessionSnap?.documentRevision ?? 0,
-      values: sessionSnap?.documentView.values ?? {},
-    }),
-  );
-  const assetSetHash = rev?.artifactDigestHex ?? sha256Hex(canonicalJson(sessionSnap?.documentView.assetSlots ?? []));
-  const contentIdentity = {
-    documentHash,
-    codeHash,
-    runtimePackVersion: `${ctx.project.engineId}@phase3`,
-    assetSetHash,
-  };
-
+  const revision = req.revision ?? ctx.ledger.getProject(ctx.project.projectId)?.pointers.previewRev;
+  const rev = revision ? ctx.ledger.getRevision(ctx.project.projectId, revision) : null;
+  if (revision && !rev) throw new Error("Selected revision no longer exists.");
+  const evidence = rev ? ctx.ledger.getEvidence(rev.evidenceId) : null;
+  const artifactDigest = rev?.artifactDigestHex;
+  const boundEvidence = evidence && evidence.artifactDigestHex === artifactDigest ? evidence : null;
   const hardDefects: string[] = [];
-  if (ledgerEvidence) {
-    if (ledgerEvidence.pageErrors.length > 0) {
-      hardDefects.push(`page_errors(${ledgerEvidence.pageErrors.length})`);
+  if (ctx.needsRepair) hardDefects.push("project_needs_repair");
+  if (evidence && !boundEvidence) hardDefects.push("playtest_artifact_mismatch");
+  if (boundEvidence && !boundEvidence.promotable) hardDefects.push("verification_gate_failed");
+  let constraints = null;
+  if (rev) {
+    try {
+      const raw = await ctx.store.readSourceFile(rev.sourceRev, "design-constraints.json");
+      if (raw) constraints = DesignConstraintsSchema.parse(JSON.parse(raw));
+    } catch {
+      // Retention and checkout state can make historical source unavailable.
     }
-    if (ledgerEvidence.consoleErrors.length > 0) {
-      hardDefects.push(`console_errors(${ledgerEvidence.consoleErrors.length})`);
-    }
-    if (ledgerEvidence.verificationLevel === "failed" || ledgerEvidence.promotable === false) {
-      hardDefects.push("verification_gate_failed");
-    }
+  } else {
+    constraints = (await readWorkspaceMetadataFiles(ctx.canonicalWorkspaceDir)).constraints;
   }
+  const assetIntegrityOk = Boolean(artifactDigest && !ctx.needsRepair &&
+    await ctx.store.verifySealedArtifact(artifactDigest).catch(() => null));
+  const passed = Boolean(boundEvidence?.promotable && assetIntegrityOk && hardDefects.length === 0);
+  const fullBrowser = passed && boundEvidence?.verificationLevel === "gameplay_verified";
+  const explicitItems: ExplicitRequirementEvidenceItem[] = (constraints?.lockedRules ?? [])
+    .map((rule) => ({ requirementId: rule.id, text: rule.statement, mustPreserve: true }));
 
-  const evidenceRecords: VerificationEvidenceRecord[] = [];
-  if (rev && ledgerEvidence) {
-    const passed =
-      hardDefects.length === 0 &&
-      ledgerEvidence.promotable === true &&
-      ledgerEvidence.verificationLevel !== "failed";
-    evidenceRecords.push(
-      buildBoundEvidenceFromLedger({
-        contentIdentity,
-        passed,
-        verificationLevel: ledgerEvidence.verificationLevel,
-        hardDefects,
-        durationMs: ledgerEvidence.durationMs ?? 0,
-        createdAt: ledgerEvidence.createdAt ?? rev.createdAt,
-      }),
-    );
-  }
-
-  // Layer 2: Explicit requirements from locked rules / prompt context (no fake agent self-reports)
-  const explicitItems: ExplicitRequirementEvidenceItem[] = [];
-  const workspaceMeta = await readWorkspaceMetadataFiles(ctx.canonicalWorkspaceDir);
-  const lockedRules = workspaceMeta.constraints?.lockedRules ?? [];
-  for (const rule of lockedRules) {
-    explicitItems.push({
-      requirementId: rule.id,
-      text: rule.statement,
-      mustPreserve: true,
-      ...(evidenceRecords.length > 0 && evidenceRecords[0]!.passed
-        ? { source: "verification_evidence" as const, verifiedByEvidenceId: evidenceRecords[0]!.evidenceId }
-        : {}),
-    });
-  }
-
-  // Layer 3: Target device budgets — strictly honest:
-  // Desktop Playwright playtest NEVER masquerades as real_target_device!
-  const measurements: DeviceBudgetEvidenceInput[] = [];
-  if (ledgerEvidence) {
-    measurements.push({
-      profileId: "desktop_baseline",
-      captureEnvironment: "desktop_dual_viewport",
-      isRealTargetDevice: false,
-      sustainedPlaytestMinutes: Math.max(0, (ledgerEvidence.durationMs ?? 0) / 60_000),
-      memoryMonotonicLeakDetected: false,
-      inputBlockedCount: 0,
-      audioBlockedCount: 0,
-      pauseResumeBlockedCount: 0,
-      deviceLabel: "Desktop Playwright Dual-Viewport Emulation",
-    });
-  }
-
-  const shareService = new StatefulShareFeedbackService({ workspaceDir: ctx.canonicalWorkspaceDir });
-  await shareService.loadFromDisk();
-  for (const item of shareService.listFeedback()) {
-    if (item.feedback.telemetrySample) {
-      measurements.push(toQualificationDeviceBudgetEvidence(item.feedback.telemetrySample));
-    }
-  }
-
-  // Layer 4: Human blind evaluation (honestly unverified unless real blind record exists)
-  const humanPreference = await readOptionalHumanPreference(ctx.canonicalWorkspaceDir);
-
-  return buildFourLayerQualificationReport({
+  const built = Boolean(rev);
+  const report = buildFourLayerQualificationReport({
     projectId: ctx.project.projectId,
     ...(rev ? { checkpointId: `v${rev.revision}` } : {}),
-    contentIdentity,
+    contentIdentity: {
+      documentHash: rev?.sourceRev ?? sha256Hex("unsealed"),
+      codeHash: rev?.artifactSourceRev ?? rev?.sourceRev ?? sha256Hex("unsealed"),
+      runtimePackVersion: boundEvidence?.testSuiteVersion ?? "unverified",
+      assetSetHash: artifactDigest ?? sha256Hex("unsealed"),
+    },
     engineering: {
-      buildSucceeded: Boolean(rev),
-      assetIntegrityOk: Boolean(rev) && !ctx.needsRepair,
-      offlineCompliant: Boolean(rev) && hardDefects.length === 0,
-      hardDefects,
-      evidenceRecords,
+      buildSucceeded: built,
+      assetIntegrityOk,
+      offlineCompliant: Boolean(boundEvidence?.promotable),
+      evidenceRecords: [],
     },
     explicitRequirements: {
       requirements: explicitItems,
-      evidenceRecords,
+      evidenceRecords: [],
       applicableMilestones: ["first_impression", "core_action", "restart_continue"],
     },
-    targetDeviceBudget: {
-      measurements,
-    },
-    humanPreference,
+    // Pasted player telemetry is self-reported. It cannot certify a device or release.
+    targetDeviceBudget: { measurements: [] },
+    humanPreference: artifactDigest
+      ? await readOptionalHumanPreference(ctx.canonicalWorkspaceDir, ctx.project.projectId, artifactDigest)
+      : null,
   });
+
+  // The older promotion ledger stores browser outcomes for the artifact, but no
+  // independently replayable requirement assertions or semantic milestone traces.
+  const engineeringStatus = passed ? "passed" : hardDefects.length ? "failed" : "unverified";
+  const blockingLayers = report.highQualityBadge.blockingLayers.filter((layer) =>
+    !layer.startsWith("engineering_runnable("));
+  if (!fullBrowser) {
+    blockingLayers.unshift(passed ? "engineering_runnable(browser_integration_missing)" : "engineering_runnable(" + engineeringStatus + ")");
+  }
+  return {
+    ...report,
+    layers: {
+      ...report.layers,
+      engineering_runnable: {
+        ...report.layers.engineering_runnable,
+        status: engineeringStatus,
+        coverageScope: fullBrowser ? "browser_integration" : passed ? "boot_smoke_only" : "unverified",
+        fullBrowserIntegrationVerified: fullBrowser,
+        hardDefects,
+        verifiedEvidenceIds: boundEvidence ? [boundEvidence.evidenceId] : [],
+        summary: fullBrowser
+          ? "The sealed artifact passed the browser gameplay gate."
+          : passed
+            ? "The sealed artifact passed browser boot smoke."
+            : "Current qualification requires both a verified artifact and passing browser evidence.",
+      },
+    },
+    highQualityBadge: {
+      ...report.highQualityBadge,
+      blockingLayers,
+      honestSummary: "Pending qualification: " + blockingLayers.join(", "),
+    },
+  };
 }
 
 // --- Stateful Share Bundle & Feedback Reflow ---
+
+const shareWrites = new Map<string, Promise<unknown>>();
+
+async function withShareService<T>(
+  workspaceDir: string,
+  task: (service: StatefulShareFeedbackService) => Promise<T>,
+): Promise<T> {
+  const prior = shareWrites.get(workspaceDir) ?? Promise.resolve();
+  const write = prior.catch(() => {}).then(async () => {
+    const storePath = path.join(workspaceDir, ".pressmake", "share-feedback", "store.json");
+    await assertNoSymlinkPath(storePath, { leaf: "file", allowMissing: true });
+    const service = new StatefulShareFeedbackService({ workspaceDir });
+    await service.loadFromDisk();
+    return task(service);
+  });
+  shareWrites.set(workspaceDir, write);
+  try {
+    return await write;
+  } finally {
+    if (shareWrites.get(workspaceDir) === write) shareWrites.delete(workspaceDir);
+  }
+}
 
 export async function createStatefulShareBundleOp(
   deps: StudioUxHostDeps,
@@ -1116,35 +777,23 @@ export async function createStatefulShareBundleOp(
     targetRevNum !== null && targetRevNum > 0
       ? ctx.ledger.getRevision(ctx.project.projectId, targetRevNum)
       : null;
-  const sessionSnap = (() => {
-    try {
-      return deps.creatorSessionBridge.requireCreatorSession().getSnapshot();
-    } catch {
-      return null;
-    }
-  })();
-
-  const documentRevision = sessionSnap?.documentRevision ?? 0;
-  const shareCheckpointId =
-    sessionSnap?.lastCheckpointId ??
-    (rev ? `chk-v${rev.revision}-r${documentRevision}` : `chk-draft-r${documentRevision}`);
-  const artifactDigest = (
-    rev?.artifactDigestHex ??
-    sha256Hex(`draft:${ctx.project.projectId}:${documentRevision}`)
-  ).toLowerCase();
-
-  const service = new StatefulShareFeedbackService({ workspaceDir: ctx.canonicalWorkspaceDir });
-  await service.loadFromDisk();
+  if (!rev) {
+    throw new Error(req.channel === "public_static"
+      ? "public_static sharing requires a verified deployment receipt for a sealed revision."
+      : "请先生成可试玩版本，再创建局域网扫码分享。");
+  }
+  const shareCheckpointId = `v${rev.revision}`;
+  // The sealed revision ledger has no CreatorSession draft revision binding.
+  const documentRevision = 0;
+  const artifactDigest = rev.artifactDigestHex.toLowerCase();
 
   let sharePayload;
   if (req.channel === "lan_qr") {
     let lanInfo = deps.opsCtx.getActiveLanPreviewInfo();
-    if (!lanInfo || lanInfo.projectSessionId !== ctx.projectSessionId) {
-      if (!rev) {
-        throw new Error(
-          "当前项目尚未生成可试玩版本（v1），请先生成或验收版本后再创建局域网扫码分享凭证。",
-        );
-      }
+    if (!lanInfo || lanInfo.projectSessionId !== ctx.projectSessionId ||
+        lanInfo.info.revision !== rev.revision ||
+        lanInfo.artifactDigestHex.toLowerCase() !== artifactDigest ||
+        (lanInfo.info.expiresAt && Date.parse(lanInfo.info.expiresAt) <= Date.now())) {
       const started = await deps.startLanPreview({
         projectId: ctx.project.projectId,
         projectSessionId: ctx.projectSessionId,
@@ -1163,7 +812,7 @@ export async function createStatefulShareBundleOp(
       projectTitle: ctx.project.name,
       shareCheckpointId,
       documentRevision,
-      artifactDigest: (lanInfo.artifactDigestHex || artifactDigest).toLowerCase(),
+      artifactDigest,
       lanUrl: lanInfo.info.url,
       targetDeviceProfile: req.targetDeviceProfile ?? "ios_safari_min",
       ...(lanInfo.info.expiresAt ? { expiresAt: lanInfo.info.expiresAt } : {}),
@@ -1174,7 +823,7 @@ export async function createStatefulShareBundleOp(
       {
         projectId: ctx.project.projectId,
         projectSessionId: ctx.projectSessionId,
-        ...(rev ? { revision: rev.revision } : {}),
+        revision: rev.revision,
       },
       opts,
     );
@@ -1191,7 +840,7 @@ export async function createStatefulShareBundleOp(
       shareCheckpointId,
       documentRevision,
       artifactDigest,
-      credentialsConfigured: shareSummary.hasCloudHostingConfigured,
+      credentialsConfigured: Boolean(validProvider && shareSummary.configuredCloudProviders.includes(validProvider)),
       deploymentReceipt:
         publishedLink &&
         validProvider &&
@@ -1212,11 +861,26 @@ export async function createStatefulShareBundleOp(
     });
   }
 
-  const registered = await service.registerSharePayload(sharePayload);
-  return {
-    sharePayload: registered,
-    existingFeedbacks: service.listFeedback(),
-  };
+  return withShareService(ctx.canonicalWorkspaceDir, async (service) => {
+    deps.opsCtx.assertNotClosing(ctx);
+    deps.opsCtx.assertMatchingProjectId(deps.opsCtx.requireProject(), req.projectId, ctx.projectSessionId);
+    if (req.channel === "lan_qr") {
+      const active = deps.opsCtx.getActiveLanPreviewInfo();
+      const receiptUrl = new URL(sharePayload.shareUrl);
+      const activeUrl = active ? new URL(active.info.url) : null;
+      if (!active || active.projectSessionId !== ctx.projectSessionId || active.info.revision !== rev.revision ||
+          active.artifactDigestHex.toLowerCase() !== artifactDigest ||
+          activeUrl?.origin !== receiptUrl.origin || activeUrl.pathname !== receiptUrl.pathname) {
+        throw new Error("局域网预览已切换，请重新生成扫码凭证。");
+      }
+    }
+    const registered = await service.registerSharePayload(sharePayload);
+    return {
+      sharePayload: registered,
+      existingFeedbacks: service.listFeedback().filter((entry) =>
+        service.getSharePayload(entry.feedback.shareId)?.projectId === ctx.project.projectId),
+    };
+  });
 }
 
 function deriveCreatorSessionEditableHints(
@@ -1301,47 +965,36 @@ export async function importShareFeedbackOp(
   const session = deps.creatorSessionBridge.requireCreatorSession();
   const sessionSnapshot = session.getSnapshot();
 
-  const service = new StatefulShareFeedbackService({ workspaceDir: ctx.canonicalWorkspaceDir });
-  await service.loadFromDisk();
-
-  let stored: StoredPlaytestShareFeedback;
-  let shareBindingStatus: "matched_registered_share" | "unregistered_share_external";
-  const matchedShare = service.getSharePayload(parsed.shareId);
-
-  if (matchedShare) {
-    // Strictly enforces matching shareCheckpointId and artifactDigest (fails closed on mismatch!)
-    stored = await service.submitFeedback(parsed);
-    shareBindingStatus = "matched_registered_share";
-  } else {
-    const telemetryEvaluation = parsed.telemetrySample
-      ? evaluateDevicePerformanceBudget(parsed.telemetrySample)
-      : undefined;
-    stored = {
-      feedback: parsed,
-      shareChannel: "lan_qr",
-      status: "imported",
-      ...(telemetryEvaluation ? { telemetryEvaluation } : {}),
+  return withShareService(ctx.canonicalWorkspaceDir, async (service) => {
+    deps.opsCtx.assertNotClosing(ctx);
+    deps.opsCtx.assertMatchingProjectId(deps.opsCtx.requireProject(), req.projectId, ctx.projectSessionId);
+    const share = service.getSharePayload(parsed.shareId);
+    if (!share || share.projectId !== ctx.project.projectId) {
+      throw new Error("反馈的分享凭证未在当前项目登记。");
+    }
+    if (parsed.deviceProfile !== share.targetDeviceProfile ||
+        (parsed.telemetrySample && parsed.telemetrySample.profileId !== parsed.deviceProfile)) {
+      throw new Error("反馈的目标设备与登记的分享凭证不一致。");
+    }
+    const existing = service.getFeedback(parsed.feedbackId);
+    if (existing && canonicalJson(existing.feedback) !== canonicalJson(parsed)) {
+      throw new Error("此反馈编号已用于另一份载荷。");
+    }
+    const stored = existing ?? await service.submitFeedback(parsed);
+    const allFeedbacks = service.listFeedback().filter((entry) =>
+      service.getSharePayload(entry.feedback.shareId)?.projectId === ctx.project.projectId);
+    return {
+      stored,
+      shareBindingStatus: "matched_registered_share",
+      focusedSceneId: parsed.sceneId,
+      focusedEntityId: parsed.entityId ?? null,
+      bookmarkId: parsed.replayBookmark.bookmarkId,
+      bookmarkTick: parsed.replayBookmark.tick,
+      bookmarkLabel: parsed.replayBookmark.label,
+      candidateEditableTargets: deriveCreatorSessionEditableHints(sessionSnapshot, parsed),
+      ...(stored.telemetryEvaluation ? { telemetryEvaluation: stored.telemetryEvaluation } : {}),
+      sessionSnapshot,
+      allFeedbacks,
     };
-    shareBindingStatus = "unregistered_share_external";
-  }
-
-  const candidateEditableTargets = deriveCreatorSessionEditableHints(sessionSnapshot, parsed);
-  const allFeedbacks =
-    shareBindingStatus === "matched_registered_share"
-      ? service.listFeedback()
-      : [...service.listFeedback(), stored];
-
-  return {
-    stored,
-    shareBindingStatus,
-    focusedSceneId: parsed.sceneId,
-    focusedEntityId: parsed.entityId ?? null,
-    bookmarkId: parsed.replayBookmark.bookmarkId,
-    bookmarkTick: parsed.replayBookmark.tick,
-    bookmarkLabel: parsed.replayBookmark.label,
-    candidateEditableTargets,
-    ...(stored.telemetryEvaluation ? { telemetryEvaluation: stored.telemetryEvaluation } : {}),
-    sessionSnapshot,
-    allFeedbacks,
-  };
+  });
 }

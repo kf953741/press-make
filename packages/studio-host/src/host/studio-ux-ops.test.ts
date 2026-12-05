@@ -4,6 +4,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { ART_RECIPE_FAMILY_IDS } from "@pressmake/protocol";
 import { StudioHost } from "../host.js";
+import { createFixedVersionSharePayload, StatefulShareFeedbackService } from "../share/index.js";
 
 describe("StudioHost Phase 2/3 thin Studio UX RPCs", () => {
   const tmpDirs: string[] = [];
@@ -76,9 +77,32 @@ describe("StudioHost Phase 2/3 thin Studio UX RPCs", () => {
       };
 
       // 1. Apply ArtRecipe via Phase 1 EditCommand + verify real Undo!
+      await expect(host.applyArtRecipe({ ...scope, recipeId: "sunlit-craft-ceramic" }))
+        .rejects.toThrow(/未声明/);
+      const initial = await host.getCreatorSessionState(scope);
+      const declared = await host.getCreatorSessionState({
+        ...scope,
+        projectSessionEpoch: initial.projectSessionEpoch,
+        syncEntities: [{
+          objectId: "world-art-recipe",
+          kind: "art_recipe",
+          label: "视觉家族",
+          editableProps: [{
+            key: "artRecipeId",
+            type: "string",
+            group: "material",
+            defaultValue: "kinetic-arcade-coastal",
+            options: [...ART_RECIPE_FAMILY_IDS],
+            applyPolicy: "live",
+          }],
+          props: { artRecipeId: "kinetic-arcade-coastal" },
+        }],
+      });
       const applied = await host.applyArtRecipe({
         ...scope,
         recipeId: "sunlit-craft-ceramic",
+        projectSessionEpoch: declared.projectSessionEpoch,
+        expectedDocumentRevision: declared.documentRevision,
       });
       expect(applied.result.status).toBe("accepted");
       expect(applied.recipe.family).toBe("sunlit-craft-ceramic");
@@ -87,13 +111,22 @@ describe("StudioHost Phase 2/3 thin Studio UX RPCs", () => {
         (e) => e.entityId === "world-art-recipe",
       );
       expect(artEntityAfter?.props.artRecipeId).toBe("sunlit-craft-ceramic");
+      const stale = await host.applyArtRecipe({
+        ...scope,
+        recipeId: "atmospheric-twilight-noir",
+        projectSessionEpoch: declared.projectSessionEpoch,
+        expectedDocumentRevision: declared.documentRevision,
+      });
+      expect(stale.result.rejectionCode).toBe("REVISION_CONFLICT");
 
       const undone = await host.undoEditCommand({ ...scope });
       expect(undone.result.status).toBe("accepted");
       const artEntityUndone = undone.snapshot.documentView.entities.find(
         (e) => e.entityId === "world-art-recipe",
       );
-      expect(artEntityUndone?.props.artRecipeId).not.toBe("sunlit-craft-ceramic");
+      expect(artEntityUndone?.props.artRecipeId).toBe("kinetic-arcade-coastal");
+      const redone = await host.redoEditCommand(scope);
+      expect(redone.result.normalizedPatch?.artRecipeId).toBe("sunlit-craft-ceramic");
 
       // 2. Zero-wall-clock deterministic Feel A/B replay from fixed bookmark
       const replay = await host.runFeelABReplay({
@@ -106,6 +139,19 @@ describe("StudioHost Phase 2/3 thin Studio UX RPCs", () => {
       expect(replay.totalTicks).toBeGreaterThan(50);
       expect(replay.metrics.length).toBeGreaterThanOrEqual(4);
       expect(replay.metrics.some((m) => Math.abs(m.delta) > 0)).toBe(true);
+      const replayAgain = await host.runFeelABReplay({
+        ...scope,
+        bookmarkId: "bm-corner-drift",
+        variantA: { turnRate: 2.0 },
+        variantB: { turnRate: 4.5 },
+      });
+      expect(replayAgain.metrics).toEqual(replay.metrics);
+      await expect(host.runFeelABReplay({
+        ...scope,
+        bookmarkId: "bm-corner-drift",
+        variantA: { enemySpawnBudget: 1 },
+        variantB: { enemySpawnBudget: 2 },
+      })).rejects.toThrow(/没有与书签能力基准对应的声明/);
 
       // 3. Honest Four-Layer Qualification report (never claims real target device or blind human passed)
       const qual = await host.getQualificationReport({ ...scope });
@@ -119,21 +165,31 @@ describe("StudioHost Phase 2/3 thin Studio UX RPCs", () => {
       ).rejects.toThrow(/public_static sharing requires/i);
 
       // 5. Stateful feedback import maps directly to CreatorSession context & editable targets
-      const imported = await host.importShareFeedback({
-        ...scope,
-        feedback: {
-          schemaVersion: 1,
+      const service = new StatefulShareFeedbackService({ workspaceDir: projectDir });
+      await service.loadFromDisk();
+      const share = await service.registerSharePayload(createFixedVersionSharePayload({
+        channel: "lan_qr",
+        projectId: scope.projectId,
+        projectTitle: "Coastal Kart",
+        shareCheckpointId: "v1",
+        documentRevision: 0,
+        artifactDigest: "a".repeat(64),
+        lanUrl: "http://192.0.2.20/preview/",
+        targetDeviceProfile: "ios_safari_min",
+      }));
+      const feedback = {
+          schemaVersion: 1 as const,
           feedbackId: "fb-host-1",
-          shareId: "share-ext-1",
-          shareCheckpointId: "chk-draft-r0",
-          artifactDigest: "a".repeat(64),
+          shareId: share.shareId,
+          shareCheckpointId: share.shareCheckpointId,
+          artifactDigest: share.artifactDigest,
           sceneId: "main",
           entityId: "world-art-recipe",
           replayBookmark: {
-            schemaVersion: 1,
+            schemaVersion: 1 as const,
             bookmarkId: "bm-turn-1",
             label: "1号弯",
-            milestone: "core_action",
+            milestone: "core_action" as const,
             seed: 101,
             rngState: 7,
             tick: 15,
@@ -143,16 +199,27 @@ describe("StudioHost Phase 2/3 thin Studio UX RPCs", () => {
             entityProps: {},
             moduleSnapshots: {},
           },
-          deviceProfile: "ios_safari_min",
-          category: "feel_issue",
-          note: "转向响应稍微慢了一点",
+          deviceProfile: "ios_safari_min" as const,
+          category: "feel_issue" as const,
+          note: "转向响应 <em>稍慢</em> & 回正生硬。",
           submittedAt: "2026-12-01T00:00:00.000Z",
-        },
-      });
+      };
+      await expect(host.importShareFeedback({ ...scope, feedback: "{broken" })).rejects.toThrow(/JSON/);
+      await expect(host.importShareFeedback({ ...scope, feedback: { ...feedback, shareId: "foreign-project-share" } }))
+        .rejects.toThrow(/未在当前项目登记/);
+      await expect(host.importShareFeedback({ ...scope, feedback: { ...feedback, artifactDigest: "b".repeat(64) } }))
+        .rejects.toThrow(/does not match registered share artifactDigest/);
+      const imported = await host.importShareFeedback({ ...scope, feedback });
       expect(imported.focusedSceneId).toBe("main");
       expect(imported.focusedEntityId).toBe("world-art-recipe");
       expect(imported.bookmarkId).toBe("bm-turn-1");
       expect(imported.candidateEditableTargets.length).toBeGreaterThan(0);
+      expect(imported.stored.feedback.note).toBe(feedback.note);
+      await expect(host.importShareFeedback({ ...scope, feedback: { ...feedback, note: "changed" } }))
+        .rejects.toThrow(/此反馈编号已用于另一份载荷/);
+      const parallel = await Promise.all(["parallel-1", "parallel-2"].map((feedbackId) =>
+        host.importShareFeedback({ ...scope, feedback: { ...feedback, feedbackId } })));
+      expect(parallel.at(-1)?.allFeedbacks).toHaveLength(3);
     } finally {
       await host.closeProject().catch(() => {});
     }
