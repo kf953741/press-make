@@ -613,7 +613,7 @@ async function createFakeAcpExecutable(dir: string): Promise<{ scriptPath: strin
   await writeFile(scriptPath, FAKE_ACP_SERVER_SCRIPT, "utf8");
   const binPath = path.join(dir, process.platform === "win32" ? "agy.cmd" : "agy");
   if (process.platform === "win32") {
-    await writeFile(binPath, `@echo off\r\n"${process.execPath}" "${scriptPath}" %*\r\n`, "utf8");
+    await writeFile(binPath, `@echo off\r\n"${process.execPath}" "%~dp0\\fake-acp.mjs" %*\r\n`, "utf8");
   } else {
     await writeFile(binPath, `#!/bin/sh\nexec "${process.execPath}" "${scriptPath}" "$@"\n`, "utf8");
     await chmod(binPath, 0o755);

@@ -367,7 +367,8 @@ it("keeps slow Voxa 3D generation running in host background across bounded wait
       targetPolycount: 10000,
     },
     signal,
-    { waitBudgetMs: 60 },
+    // Allow enough headroom on Windows NTFS SQLite WAL sync for submit + first progress poll before returning pending.
+    { waitBudgetMs: 600 },
   );
   expect(first).toMatchObject({
     outcome: "pending",

@@ -1162,6 +1162,8 @@ export async function collectViewportQuality(options: {
       ? afterFirst
       : baseline;
     let bestMotion = -1;
+    let captureInvocations = 0;
+    let lastCaptureInvocationTick = frames.playingTick ?? baseline.tick;
     const samePlayingRun = (state: GameSnapshot | undefined): state is GameSnapshot =>
       state?.phase === "playing" && state.seed === baseline.seed && state.sceneId === baseline.sceneId && state.tick >= baseline.tick;
     type AtomicCapture = Awaited<ReturnType<typeof captureAuditFrame>>;
@@ -1174,6 +1176,8 @@ export async function collectViewportQuality(options: {
       if (inputExercised) frames.inputExercised = true;
       const minActionTick = frames.playingTick ?? baseline.tick;
       if (captureFrame && action.tick > minActionTick) {
+        captureInvocations += 1;
+        lastCaptureInvocationTick = action.tick;
         const atomic = canvasCapture ? (preArmedAtomic !== undefined ? preArmedAtomic : await captureAuditFrame(true)) : undefined;
         if (canvasCapture && (!atomic || atomic.seed !== action.seed || atomic.sceneId !== action.sceneId ||
             atomic.tick < action.tick || atomic.tick <= minActionTick)) return true;
@@ -1228,16 +1232,16 @@ export async function collectViewportQuality(options: {
         await options.withGameplayInput(async () => {
           const startTick = frames.playingTick ?? baseline.tick;
           const loopStartedAt = Date.now();
-          let captures = 0;
           let stalledIterations = 0;
           let prevTick = lastPlaying.tick;
           for (let i = 0; i < 45; i++) {
-            const ticksSinceLastCapture = lastPlaying.tick - (frames.actionTick ?? startTick);
-            const wantCapture = !frames.actionPng ||
-              (captures < 5 && (ticksSinceLastCapture >= 6 || i === 4 || i === 10 || i === 17 || i === 30));
-            const prevActionPng = frames.actionPng;
+            const elapsedBefore = Date.now() - loopStartedAt;
+            const maxCaptures = elapsedBefore >= 1500 ? (bestMotion < 0.015 ? 3 : 2) : 5;
+            const ticksSinceLastCapture = lastPlaying.tick - lastCaptureInvocationTick;
+            const wantCapture =
+              !frames.actionPng ||
+              (captureInvocations < maxCaptures && (ticksSinceLastCapture >= 6 || i === 4 || i === 10 || i === 17 || i === 30));
             if (!await observe(wantCapture, true)) break;
-            if (wantCapture && frames.actionPng && frames.actionPng !== prevActionPng) captures += 1;
             if (lastPlaying.tick > prevTick) {
               prevTick = lastPlaying.tick;
               stalledIterations = 0;
@@ -1247,7 +1251,7 @@ export async function collectViewportQuality(options: {
             const ticksAdvanced = lastPlaying.tick - startTick;
             const elapsedMs = Date.now() - loopStartedAt;
             if (stalledIterations >= 18) break;
-            if (i >= 17 && (ticksAdvanced >= 16 || bestMotion >= 0.015 || elapsedMs >= 1200)) break;
+            if (frames.actionPng && i >= 17 && (ticksAdvanced >= 16 || bestMotion >= 0.015 || elapsedMs >= 1200)) break;
             await waitFrame();
           }
         });

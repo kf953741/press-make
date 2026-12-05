@@ -136,10 +136,15 @@ export function createTieredRenderer(
   let renderer: THREE.WebGLRenderer | null = null;
   let degradedReason: string | null = null;
 
+  const lowCore =
+    typeof navigator !== "undefined" &&
+    typeof navigator.hardwareConcurrency === "number" &&
+    navigator.hardwareConcurrency <= 2;
+
   if (!opts?.forceCanvas2d) {
     try {
       const canvas = document.createElement("canvas");
-      const context = canvas.getContext("webgl2", { alpha: false, antialias: true, powerPreference: "high-performance" });
+      const context = canvas.getContext("webgl2", { alpha: false, antialias: !lowCore, powerPreference: "high-performance" });
       if (context) {
         renderer = new THREE.WebGLRenderer({ canvas, context });
         renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, maxDpr));
@@ -269,10 +274,15 @@ export function createAtmosphericSkyRig(
   const hemiLight = new THREE.HemisphereLight(palette.hemiSky, palette.hemiGround, 1.05);
   scene.add(hemiLight);
 
+  const lowCore =
+    typeof navigator !== "undefined" &&
+    typeof navigator.hardwareConcurrency === "number" &&
+    navigator.hardwareConcurrency <= 2;
   const sunLight = new THREE.DirectionalLight(palette.sunColor, 2.3);
   sunLight.position.copy(sunDir).multiplyScalar(90);
   sunLight.castShadow = true;
-  sunLight.shadow.mapSize.set(1024, 1024);
+  const shadowSize = lowCore ? 512 : 1024;
+  sunLight.shadow.mapSize.set(shadowSize, shadowSize);
   sunLight.shadow.camera.near = 10;
   sunLight.shadow.camera.far = 260;
   const sBound = 65;

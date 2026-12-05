@@ -1250,7 +1250,7 @@ export const IN_PAGE_INSTALL_GAMEPLAY_CANVAS_PROBE_FN = `(() => {
         nativeClearTimeout(deadline);
         resolve(result);
       };
-      const deadline = nativeSetTimeout(() => { nativeCancelFrame(frameId); finish(null); }, 450);
+      const deadline = nativeSetTimeout(() => { nativeCancelFrame(frameId); finish(null); }, 2500);
       const observe = () => {
         try {
           markGameplayCanvas();

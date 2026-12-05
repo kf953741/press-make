@@ -16,7 +16,7 @@ import type { ObjectRef, QualityRuntimeMetrics, SandKiteRescueSim, SandKiteTunin
 export interface SandKiteViewHandle {
   readonly audio: LayeredAudioEngine;
   render(sim: SandKiteRescueSim, dt: number, tuning: SandKiteTuning, present?: boolean): void;
-  reset(sim: SandKiteRescueSim): void;
+  reset(sim: SandKiteRescueSim, present?: boolean): void;
   setTuning(tuning: SandKiteTuning): void;
   objects(sim: SandKiteRescueSim): ObjectRef[];
   pickAtNormalized(nx: number, ny: number, sim: SandKiteRescueSim): ObjectRef | null;
@@ -110,6 +110,7 @@ export function createSandKiteView(stageEl: HTMLElement, sim: SandKiteRescueSim)
   const sandRipple = rt.renderer ? createSandRippleTexture() : null;
   if (sandRipple && rt.renderer) sandRipple.anisotropy = Math.min(8, rt.renderer.capabilities.getMaxAnisotropy());
   let duneMesh: THREE.Mesh | null = null;
+  let builtWorldSeed: number | null = null;
   function rebuildTerrainMesh(s: SandKiteRescueSim): void {
     if (duneMesh) {
       duneMesh.geometry.dispose();
@@ -599,7 +600,7 @@ export function createSandKiteView(stageEl: HTMLElement, sim: SandKiteRescueSim)
   return {
     audio, setTuning,
     render,
-    reset(s: SandKiteRescueSim) {
+    reset(s: SandKiteRescueSim, present = true) {
       trails.reset();
       elapsed = paintedTrailPoints = 0;
       selectedObjectId = null;
@@ -609,8 +610,16 @@ export function createSandKiteView(stageEl: HTMLElement, sim: SandKiteRescueSim)
       cam3c.setTerrain(s.terrain);
       pose.reset();
       lastPoseTel = pose.getTelemetry();
-      rebuildTerrainMesh(s);
-      rebuildWorldProps(s);
+      if (builtWorldSeed !== s.seed) {
+        rebuildTerrainMesh(s);
+        rebuildWorldProps(s);
+        builtWorldSeed = s.seed;
+      } else {
+        for (const tr of s.travelers) {
+          const mesh = travelerMeshes.get(tr.id);
+          if (mesh) mesh.visible = !tr.rescued;
+        }
+      }
       cam3c.reset({
         x: s.state.x,
         y: s.state.y,
@@ -620,7 +629,7 @@ export function createSandKiteView(stageEl: HTMLElement, sim: SandKiteRescueSim)
         carveAngle: s.state.carveAngle,
         boosting: s.state.boosting,
       });
-      render(s, 0, s.getTuning());
+      render(s, 0, s.getTuning(), present);
       frameTracker.reset();
     },
     objects,

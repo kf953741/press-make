@@ -150,7 +150,7 @@ function restart(start?: StartOpt | number, autoPlay = true) {
   toastEl.hidden = true;
   accumulator = 0;
   clearControls();
-  view.reset(sim);
+  view.reset(sim, automaticStep);
   if (autoPlay) view.audio.unlock(); else view.audio.suspend();
   syncUi(true);
   return snapshot();
@@ -330,6 +330,7 @@ function loop(now: number): void {
     const input = readInput();
     while (accumulator >= STEP && sim.phase === "playing") {
       sim.step(input);
+      (globalThis as typeof globalThis & { __pmSampleNow?: () => void }).__pmSampleNow?.();
       accumulator -= STEP;
     }
   }

@@ -148,7 +148,8 @@ export async function resolveChromiumBinary(
 export function chromiumRenderingArgs(requiresWebGL: boolean, requireHardware3D = false): string[] {
   if (requireHardware3D) return [];
   if (requiresWebGL) {
-    return process.env.CI === "true" || process.platform === "win32" ? ["--enable-unsafe-swiftshader"] : [];
+    if (process.platform === "win32") return ["--enable-unsafe-swiftshader", "--use-angle=swiftshader"];
+    return process.env.CI === "true" ? ["--enable-unsafe-swiftshader"] : [];
   }
   return process.platform === "win32" || process.env.PRESSMAKE_DISABLE_WEBGL === "1"
     ? ["--disable-gpu", "--disable-webgl", "--disable-webgl2"]
