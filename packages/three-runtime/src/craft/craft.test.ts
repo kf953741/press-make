@@ -1,0 +1,600 @@
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { createRequire } from "node:module";
+import os from "node:os";
+import path from "node:path";
+import * as THREE from "three";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { ContactBus } from "../contact-bus.js";
+import { BOUND_ART_RECIPE_FAMILY_IDS, RUNTIME_ART_RECIPE_BINDINGS } from "../look-spec-adapter.js";
+import { createRuntimeSession } from "../runtime-session.js";
+import {
+  CRAFT_JUICE_CUE_IDS,
+  applyCraftFinishToObject,
+  computeCraftCameraSafeFrame,
+  createCraftAudioSynth,
+  createCraftCameraStager,
+  createCraftJuiceController,
+  createCraftMaterial,
+  createCraftProceduralTextures,
+  createCraftSkyBackdrop,
+  resolveJuiceCueFromEvent,
+  type CraftAudioContextLike,
+  type CraftAudioNodeLike,
+  type CraftAudioParamLike,
+  type CraftBufferSourceNodeLike,
+  type CraftOscillatorNodeLike,
+} from "./index.js";
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+});
+
+function createMockAudioContext(initialState: AudioContextState = "suspended") {
+  const allNodes: Array<{ kind: string; disconnected: boolean; stopped?: boolean }> = [];
+  const sources: Array<CraftOscillatorNodeLike | CraftBufferSourceNodeLike> = [];
+  let closed = false;
+  let resumed = false;
+  let state = initialState;
+  let currentTime = 1.5;
+
+  const makeParam = (initial = 0): CraftAudioParamLike => ({
+    value: initial,
+    setValueAtTime: vi.fn(),
+    linearRampToValueAtTime: vi.fn(),
+    exponentialRampToValueAtTime: vi.fn(),
+  });
+
+  const makeBaseNode = (kind: string): CraftAudioNodeLike & { __rec: (typeof allNodes)[number] } => {
+    const rec = { kind, disconnected: false };
+    allNodes.push(rec);
+    return {
+      __rec: rec,
+      connect: vi.fn(),
+      disconnect: vi.fn(() => {
+        rec.disconnected = true;
+      }),
+    };
+  };
+
+  const ctx: CraftAudioContextLike = {
+    get currentTime() { return currentTime; },
+    sampleRate: 44100,
+    get state() { return state; },
+    destination: makeBaseNode("destination"),
+    resume: vi.fn(async () => {
+      resumed = true;
+      state = "running";
+    }),
+    close: vi.fn(async () => {
+      closed = true;
+      state = "closed";
+    }),
+    createOscillator() {
+      const base = makeBaseNode("oscillator");
+      const osc: CraftOscillatorNodeLike = {
+        type: "sine",
+        frequency: makeParam(440),
+        onended: null,
+        connect: base.connect,
+        disconnect: base.disconnect,
+        start: vi.fn(),
+        stop: vi.fn(() => {
+          base.__rec.stopped = true;
+        }),
+      };
+      sources.push(osc);
+      return osc;
+    },
+    createGain() {
+      const base = makeBaseNode("gain");
+      return {
+        gain: makeParam(1),
+        connect: base.connect,
+        disconnect: base.disconnect,
+      };
+    },
+    createBiquadFilter() {
+      const base = makeBaseNode("biquad");
+      return {
+        type: "lowpass",
+        frequency: makeParam(1000),
+        Q: makeParam(1),
+        connect: base.connect,
+        disconnect: base.disconnect,
+      };
+    },
+    createBuffer(_channels: number, length: number) {
+      const buf = new Float32Array(length);
+      return {
+        length,
+        getChannelData: () => buf,
+      } as unknown as AudioBuffer;
+    },
+    createBufferSource() {
+      const base = makeBaseNode("bufferSource");
+      const src: CraftBufferSourceNodeLike = {
+        buffer: null,
+        onended: null,
+        connect: base.connect,
+        disconnect: base.disconnect,
+        start: vi.fn(),
+        stop: vi.fn(() => {
+          base.__rec.stopped = true;
+        }),
+      };
+      sources.push(src);
+      return src;
+    },
+    createDynamicsCompressor() {
+      return makeBaseNode("compressor");
+    },
+  };
+
+  return {
+    ctx,
+    sources,
+    getCreatedVoiceAndBusNodes: () => allNodes.filter((n) => n.kind !== "destination"),
+    isClosed: () => closed,
+    isResumed: () => resumed,
+    advanceTime: (seconds: number) => { currentTime += seconds; },
+  };
+}
+
+describe("Craft Foundation: Zero-Network Procedural Materials, 3-Shot Staging & Juice Synth", () => {
+  it("generates deterministic, zero-network procedural materials and sky domes differentiated across all 4 ArtRecipe families", () => {
+    const fetchSpy = vi.fn(() => {
+      throw new Error("External network call forbidden in craft modules!");
+    });
+    vi.stubGlobal("fetch", fetchSpy);
+
+    const digests = new Set<string>();
+    const rimColors = new Set<string>();
+    const scene = new THREE.Scene();
+
+    for (const family of BOUND_ART_RECIPE_FAMILY_IDS) {
+      const texA = createCraftProceduralTextures(family, { role: "primary", seed: 2026, quality: "balanced" });
+      const texB = createCraftProceduralTextures(family, { role: "primary", seed: 2026, quality: "balanced" });
+      const texOtherSeed = createCraftProceduralTextures(family, { role: "primary", seed: 9999, quality: "balanced" });
+      const texLow = createCraftProceduralTextures(family, { role: "primary", seed: 2026, quality: "low-capability" });
+
+      // Deterministic seeded output
+      expect(texA.pixelDigest).toBe(texB.pixelDigest);
+      expect(texA.pixelDigest).not.toBe(texOtherSeed.pixelDigest);
+      expect(texA.resolution).toBe(128);
+      expect(texA.normalMap).not.toBeNull();
+
+      // Lightweight 2-core software render degradation
+      expect(texLow.resolution).toBe(64);
+      expect(texLow.normalMap).toBeNull();
+
+      digests.add(texA.pixelDigest);
+
+      const matHandle = createCraftMaterial({ recipe: family, role: "hero", seed: 42, quality: "balanced" });
+      expect(matHandle.material.map).toBe(matHandle.textures.albedoMap);
+      expect(matHandle.material.roughnessMap).toBe(matHandle.textures.roughnessMap);
+      expect(matHandle.material.normalMap).toBe(matHandle.textures.normalMap);
+      rimColors.add(matHandle.rimColor);
+
+      const sky = createCraftSkyBackdrop(scene, family, { quality: "low-capability" });
+      expect(sky.family).toBe(family);
+      expect(sky.mesh.parent).toBe(scene);
+      sky.update([10, 5, -20]);
+      expect(sky.mesh.position.x).toBe(10);
+
+      // Apply finish to a raw mesh and verify clean restoration on dispose
+      const mesh = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), new THREE.MeshStandardMaterial({ color: 0x808080 }));
+      const origMat = mesh.material;
+      const finish = applyCraftFinishToObject(mesh, family, { scene, seed: 77 });
+      expect(mesh.material).not.toBe(origMat);
+      expect(mesh.castShadow).toBe(true);
+      expect(mesh.receiveShadow).toBe(true);
+      finish.dispose();
+      expect(mesh.material).toBe(origMat);
+
+      sky.dispose();
+      matHandle.dispose();
+      texA.dispose();
+      texB.dispose();
+      texOtherSeed.dispose();
+      texLow.dispose();
+      mesh.geometry.dispose();
+      (origMat as THREE.Material).dispose();
+    }
+
+    expect(digests.size).toBe(4);
+    expect(rimColors.size).toBeGreaterThanOrEqual(3);
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(scene.children).toHaveLength(0);
+  });
+
+  it("creates CanvasTexture in browser DOM environments and falls back cleanly in headless Node", () => {
+    const fakeCtx = {
+      fillStyle: "",
+      fillRect: vi.fn(),
+      createImageData: vi.fn((w: number, h: number) => ({ data: new Uint8ClampedArray(w * h * 4) })),
+      putImageData: vi.fn(),
+    };
+    vi.stubGlobal("document", {
+      createElement: vi.fn(() => ({
+        width: 0,
+        height: 0,
+        getContext: () => fakeCtx,
+      })),
+    });
+
+    const texSet = createCraftProceduralTextures("tactile-clockwork-diorama", { quality: "high", seed: 55 });
+    expect(texSet.resolution).toBe(256);
+    expect(texSet.albedoMap).toBeInstanceOf(THREE.CanvasTexture);
+    expect(texSet.roughnessMap).toBeInstanceOf(THREE.CanvasTexture);
+    expect(texSet.normalMap).toBeInstanceOf(THREE.CanvasTexture);
+    expect(fakeCtx.putImageData).toHaveBeenCalledTimes(3);
+    texSet.dispose();
+  });
+
+  it("stages opening, core_action, and climax_result shots deterministically with desktop 16:9 and portrait 9:16 safe frames", () => {
+    for (const family of BOUND_ART_RECIPE_FAMILY_IDS) {
+      const shot = RUNTIME_ART_RECIPE_BINDINGS[family].cameraComposition.coreAction;
+      const desktop = computeCraftCameraSafeFrame(shot, { width: 1280, height: 720 }, { subjectRadius: 0.9 });
+      const portrait = computeCraftCameraSafeFrame(shot, { width: 390, height: 844 }, { subjectRadius: 0.9 });
+
+      expect(desktop.isPortrait).toBe(false);
+      expect(portrait.isPortrait).toBe(true);
+      expect(desktop.insideSafeFrame).toBe(true);
+      expect(portrait.insideSafeFrame).toBe(true);
+      // Mobile portrait automatically pulls back and reserves larger bottom touch-control clearance
+      expect(portrait.effectiveDistance).toBeGreaterThan(desktop.effectiveDistance);
+      expect(portrait.portraitPullbackApplied).toBeGreaterThan(0);
+      expect(portrait.safeInsets.bottomRatio).toBeGreaterThan(desktop.safeInsets.bottomRatio);
+      // Subject NDC Y shifts slightly upward on portrait so bottom controls never overlap the hero
+      expect(portrait.subjectNdcY).toBeGreaterThan(desktop.subjectNdcY);
+    }
+
+    const stagerA = createCraftCameraStager({
+      recipe: "kinetic-arcade-coastal",
+      initialShot: "opening",
+      viewport: { width: 1280, height: 720 },
+      anchor: { position: [0, 0, 0], headingRad: 0, subjectRadius: 1.0 },
+    });
+    const stagerB = createCraftCameraStager({
+      recipe: "kinetic-arcade-coastal",
+      initialShot: "opening",
+      viewport: { width: 1280, height: 720 },
+      anchor: { position: [0, 0, 0], headingRad: 0, subjectRadius: 1.0 },
+    });
+
+    const openingPose = stagerA.evaluatePose();
+    stagerA.setShot("core_action", { durationSec: 0.6 });
+    stagerB.setShot("core_action", { durationSec: 0.6 });
+    stagerA.step(0.15);
+    const midPoseA = stagerA.step(0.15);
+    stagerB.step(0.15);
+    const midPoseB = stagerB.step(0.15);
+    expect(midPoseA).toEqual(midPoseB);
+    expect(midPoseA.transitionProgress).toBeCloseTo(0.5, 4);
+
+    // Snapshot / restore reproduces exact remaining transition
+    const snap = stagerA.getState();
+    stagerA.step(0.2);
+    const settledA = stagerA.step(0.2);
+    expect(settledA.transitionProgress).toBe(1);
+    expect(settledA.position).not.toEqual(openingPose.position);
+
+    stagerA.restoreState(snap);
+    stagerA.step(0.2);
+    expect(stagerA.step(0.2)).toEqual(settledA);
+
+    // Transition to climax_result + portrait viewport applies cleanly to Three.js PerspectiveCamera
+    stagerA.setViewport(390, 844);
+    stagerA.setShot("climax_result", { durationSec: 0.4 });
+    stagerA.addTrauma(0.5);
+    stagerA.step(0.2);
+    const climaxPose = stagerA.step(0.2);
+    expect(climaxPose.shot).toBe("climax_result");
+    expect(climaxPose.safeFrame.isPortrait).toBe(true);
+    expect(climaxPose.safeFrame.insideSafeFrame).toBe(true);
+
+    const camera = new THREE.PerspectiveCamera(50, 16 / 9, 0.1, 200);
+    stagerA.applyToCamera(camera, climaxPose);
+    expect(camera.aspect).toBeCloseTo(390 / 844, 4);
+    expect(camera.fov).toBeCloseTo(climaxPose.fov, 3);
+
+    // Reduced motion zeroes trauma roll/shake
+    stagerA.setReducedMotion(true);
+    stagerA.addTrauma(0.8);
+    expect(stagerA.step(0.016).rollRad).toBe(0);
+  });
+
+  it("fits the projected subject through asymmetric insets, opposite shots and an interrupted transition", () => {
+    const recipe = structuredClone(RUNTIME_ART_RECIPE_BINDINGS["tactile-clockwork-diorama"]);
+    const shot = { ...recipe.cameraComposition.coreAction, distance: 0.4, height: 0.4, fov: 55 };
+    const cameraRecipe = {
+      ...recipe,
+      cameraComposition: {
+        opening: { ...shot, shotRole: "opening" as const, yawOffsetDeg: 0 },
+        coreAction: { ...shot, yawOffsetDeg: 180 },
+        climax: { ...shot, shotRole: "climax" as const, yawOffsetDeg: -30 },
+      },
+    };
+    const subject = new THREE.Vector3(3, 1, -5);
+    const stager = createCraftCameraStager({
+      recipe: cameraRecipe,
+      viewport: { width: 540, height: 960, safeInsets: { leftRatio: 0.3, bottomRatio: 0.42 } },
+      anchor: { position: subject.toArray(), subjectRadius: 2 },
+      maxSubjectOccupancy: 0.92,
+    });
+    const camera = new THREE.PerspectiveCamera(50, 1, 0.01, 1000);
+    stager.setShot("core_action", { durationSec: 1, easing: "linear" });
+    stager.addTrauma(1);
+    const assertProjectedSphere = () => {
+      const { safeFrame } = stager.applyToCamera(camera);
+      const centre = subject.clone().project(camera);
+      expect(centre.x).toBeCloseTo(safeFrame.subjectNdcX, 9);
+      expect(centre.y).toBeCloseTo(safeFrame.subjectNdcY, 9);
+      const box = safeFrame.safeRect;
+      for (let latitude = -90; latitude <= 90; latitude += 15) {
+        const polar = THREE.MathUtils.degToRad(latitude);
+        for (let longitude = 0; longitude < 360; longitude += 15) {
+          const azimuth = THREE.MathUtils.degToRad(longitude);
+          const point = subject.clone().add(new THREE.Vector3(
+            2 * Math.cos(polar) * Math.cos(azimuth), 2 * Math.sin(polar), 2 * Math.cos(polar) * Math.sin(azimuth),
+          )).project(camera);
+          const x = (point.x + 1) / 2;
+          const y = (1 - point.y) / 2;
+          if (!(x >= box.minX && x <= box.maxX && y >= box.minY && y <= box.maxY && Math.abs(point.z) <= 1)) {
+            throw new Error(`Projected subject escapes the safe frame at ${latitude}, ${longitude}: ${point.toArray()}`);
+          }
+        }
+      }
+    };
+    for (let frame = 0; frame < 5; frame++) {
+      stager.step(0.1);
+      assertProjectedSphere();
+    }
+    const mid = stager.evaluatePose();
+    stager.setShot("climax_result", { durationSec: NaN, easing: "linear" });
+    expect(stager.evaluatePose().position).toEqual(mid.position);
+    const saved = stager.getState();
+    const next = stager.step(0.1);
+    stager.restoreState(saved);
+    expect(stager.step(0.1)).toEqual(next);
+    stager.setViewport(1280, 720);
+    assertProjectedSphere();
+    stager.restoreState({ ...saved, viewportWidth: NaN, viewportHeight: Infinity, trauma: NaN, anchorHeadingRad: NaN });
+    expect(stager.applyToCamera(camera).position.every(Number.isFinite)).toBe(true);
+  });
+
+  it("keeps map bytes and orientation through canvas fallback and releases all old and active material maps", () => {
+    const recipe = "sunlit-craft-ceramic";
+    const options = { recipe, seed: 7, baseColor: "#808080", rimColor: "#00ff00", rimStrength: 0 } as const;
+    const raw = createCraftProceduralTextures(recipe, options);
+    const pixelWrites: Uint8Array[] = [];
+    vi.stubGlobal("document", {
+      createElement: () => ({
+        getContext: () => ({
+          createImageData: (w: number, h: number) => ({ data: new Uint8Array(w * h * 4) }),
+          putImageData: ({ data }: { data: Uint8Array }) => pixelWrites.push(data),
+        }),
+      }),
+    });
+    const finished = createCraftMaterial(options);
+    expect(finished.textures.albedoMap).toBeInstanceOf(THREE.CanvasTexture);
+    expect(finished.textures.albedoMap.flipY).toBe(raw.albedoMap.flipY);
+    expect(pixelWrites).toEqual([raw.albedoMap.image.data, raw.roughnessMap.image.data, raw.normalMap!.image.data]);
+    const oldMaps = [finished.textures.albedoMap, finished.textures.roughnessMap, finished.textures.normalMap!];
+    const releaseOld = oldMaps.map((map) => vi.spyOn(map, "dispose"));
+    vi.stubGlobal("document", { createElement: () => { throw new Error("Canvas unavailable"); } });
+    finished.applyRecipe("atmospheric-twilight-noir");
+    expect(finished.textures.albedoMap).toBeInstanceOf(THREE.DataTexture);
+    expect(finished.rimColor).toBe("#00ff00");
+    const currentMaps = [finished.textures.albedoMap, finished.textures.roughnessMap, finished.textures.normalMap!];
+    const releaseCurrent = [...currentMaps, finished.material].map((resource) => vi.spyOn(resource, "dispose"));
+    finished.dispose();
+    finished.dispose();
+    for (const release of [...releaseOld, ...releaseCurrent]) expect(release).toHaveBeenCalledTimes(1);
+    raw.dispose();
+  });
+
+  it("synthesizes all 7 semantic cues with zero leaks in Web Audio AND zero crashes in headless Node", () => {
+    // 1. Headless Node mode (no AudioContext): zero crashes, full hitstop + trauma + micro-particles
+    const scene = new THREE.Scene();
+    const bus = new ContactBus();
+    const session = createRuntimeSession();
+    session.load({ schemaVersion: 1, projectId: "juice-headless", artRecipeId: "tactile-clockwork-diorama" }, []);
+
+    const headlessJuice = createCraftJuiceController({
+      recipe: "tactile-clockwork-diorama",
+      scene,
+      contactBus: bus,
+      session,
+      seed: 404,
+    });
+    expect(headlessJuice.particleMesh?.parent).toBe(scene);
+
+    for (const cue of CRAFT_JUICE_CUE_IDS) {
+      headlessJuice.triggerCue(cue, { intensity: 0.9, position: [1, 0.5, -2] });
+    }
+    const afterCues = headlessJuice.getStats();
+    expect(afterCues.cueCount).toBe(CRAFT_JUICE_CUE_IDS.length);
+    expect(afterCues.audio.activeNodeCount).toBe(0);
+    expect(afterCues.activeParticles).toBeGreaterThan(0);
+    expect(afterCues.trauma).toBeGreaterThan(0);
+    expect(afterCues.hitstopRemainingSec).toBeGreaterThan(0);
+
+    // Selective Hitstop freezes simDt while keeping vfxDt active until timer finishes
+    const frozenStep = headlessJuice.consumeFrameDt(0.016);
+    expect(frozenStep.frozen).toBe(true);
+    expect(frozenStep.simDt).toBe(0);
+    expect(frozenStep.vfxDt).toBeCloseTo(0.016, 5);
+    expect(Math.hypot(...frozenStep.shakeOffset)).toBeGreaterThan(0);
+
+    let resumedStep = frozenStep;
+    for (let i = 0; i < 10; i++) resumedStep = headlessJuice.consumeFrameDt(0.016);
+    expect(resumedStep.frozen).toBe(false);
+    expect(resumedStep.simDt).toBeCloseTo(0.016, 5);
+
+    // ContactBus & semantic event mapping works automatically
+    expect(resolveJuiceCueFromEvent("vfx_drift_sparks")).toBe("drift_start");
+    expect(resolveJuiceCueFromEvent("audio_boost_burst")).toBe("boost_burst");
+    expect(resolveJuiceCueFromEvent("haptic_wall_bump")).toBe("collision_thud");
+    expect(resolveJuiceCueFromEvent("sculpt_deform")).toBe("clay_sculpt_tick");
+    expect(resolveJuiceCueFromEvent("mechanism_actuated")).toBe("gear_lock_click");
+    expect(resolveJuiceCueFromEvent("puzzle_cleared")).toBe("puzzle_solve_chime");
+    expect(resolveJuiceCueFromEvent("mechanism_jammed")).toBe("error_jam_buzz");
+
+    const beforeBusCount = headlessJuice.getStats().cueCount;
+    bus.emit({
+      kind: "boost_ignite",
+      tick: 1,
+      position: [0, 0, 0],
+      normal: [0, 1, 0],
+      velocity: [0, 0, -20],
+      speed: 20,
+      surface: "asphalt",
+      intensity: 1,
+    });
+    expect(headlessJuice.getStats().cueCount).toBe(beforeBusCount + 1);
+    expect(headlessJuice.getStats().lastCue).toBe("boost_burst");
+
+    headlessJuice.dispose();
+    expect(scene.children).toHaveLength(0);
+
+    // 2. Mocked Web Audio AudioContext: strict AudioNode tracking, onended cleanup, voice capping, and 0-leak dispose
+    const mock = createMockAudioContext();
+    const synth = createCraftAudioSynth({
+      seed: 123,
+      maxVoices: 4,
+      audioContextFactory: () => mock.ctx,
+    });
+    synth.unlock();
+    expect(mock.isResumed()).toBe(true);
+
+    // Play every semantic cue
+    for (const cue of CRAFT_JUICE_CUE_IDS) {
+      expect(synth.playCue(cue, { intensity: 0.85 })).toBe(true);
+    }
+    // Voice cap enforced strictly (<= 4 active voices despite 7 plays)
+    expect(synth.getStats().activeVoiceCount).toBeLessThanOrEqual(4);
+    expect(synth.getStats().createdNodeCount).toBeGreaterThan(20);
+    expect(synth.getStats().disconnectedNodeCount).toBeGreaterThan(0);
+
+    // Firing onended on remaining active sources auto-releases their voice nodes
+    for (const src of [...mock.sources]) {
+      src.onended?.();
+    }
+    expect(synth.getStats().activeVoiceCount).toBe(0);
+    // Only masterGain + compressor bus nodes remain active before dispose
+    expect(synth.getStats().activeNodeCount).toBe(2);
+
+    // Play one more live voice and immediately dispose to confirm forced stop + 100% node cleanup
+    mock.advanceTime(0.05);
+    synth.playCue("puzzle_solve_chime");
+    expect(synth.getStats().activeVoiceCount).toBe(1);
+    synth.dispose();
+
+    const finalStats = synth.getStats();
+    expect(finalStats.activeVoiceCount).toBe(0);
+    expect(finalStats.activeNodeCount).toBe(0);
+    expect(finalStats.disconnectedNodeCount).toBe(finalStats.createdNodeCount);
+    expect(mock.isClosed()).toBe(true);
+    expect(mock.getCreatedVoiceAndBusNodes().every((n) => n.disconnected)).toBe(true);
+  });
+
+  it("drops suspended and burst cues and cleans up partial Web Audio graphs", async () => {
+    const mock = createMockAudioContext();
+    let rejectResume: (error: Error) => void = () => {};
+    const resume = vi.spyOn(mock.ctx, "resume").mockImplementationOnce(() => new Promise((_, reject) => {
+      rejectResume = reject;
+    }));
+    const synth = createCraftAudioSynth({ audioContext: mock.ctx });
+    synth.unlock();
+    synth.unlock();
+    expect(resume).toHaveBeenCalledTimes(1);
+    expect(synth.getStats().unlocked).toBe(false);
+    for (let i = 0; i < 1000; i++) expect(synth.playCue("boost_burst")).toBe(false);
+    expect(synth.getStats().createdNodeCount).toBe(0);
+    rejectResume(new Error("Autoplay denied"));
+    await Promise.resolve();
+    await Promise.resolve();
+    synth.unlock();
+    expect(synth.getStats().unlocked).toBe(true);
+    expect(synth.playCue("boost_burst")).toBe(true);
+    const created = synth.getStats().createdNodeCount;
+    for (let i = 0; i < 1000; i++) expect(synth.playCue("boost_burst")).toBe(false);
+    expect(synth.getStats().createdNodeCount).toBe(created);
+    expect(synth.getStats().activeVoiceCount).toBe(1);
+    vi.spyOn(mock.ctx, "createBufferSource").mockImplementationOnce(() => {
+      throw new Error("BufferSource unavailable");
+    });
+    expect(synth.playCue("collision_thud")).toBe(false);
+    expect(synth.getStats().activeVoiceCount).toBe(1);
+    expect(synth.getStats().disconnectedNodeCount).toBe(2);
+    expect(resolveJuiceCueFromEvent("constructor")).toBeNull();
+    synth.dispose();
+    expect(synth.getStats().createdNodeCount).toBe(synth.getStats().disconnectedNodeCount);
+    expect(mock.getCreatedVoiceAndBusNodes().every((node) => node.disconnected)).toBe(true);
+    expect(mock.isClosed()).toBe(false);
+  });
+
+  it("bundles cleanly with real esbuild for browser targets with zero Node built-ins", async () => {
+    const req = createRequire(new URL("../../../engines/three-3d/package.json", import.meta.url));
+    const esbuild = req("esbuild") as {
+      build(opts: Record<string, unknown>): Promise<{
+        errors: unknown[];
+        warnings: unknown[];
+        outputFiles: Array<{ text: string }>;
+      }>;
+    };
+
+    const dir = await mkdtemp(path.join(os.tmpdir(), "pm-craft-esbuild-"));
+    try {
+      const entry = path.join(dir, "game.ts");
+      const runtimeIndex = path.resolve(path.dirname(new URL(import.meta.url).pathname), "../index.ts");
+      await writeFile(
+        entry,
+        `import {
+  RUNTIME_ART_RECIPE_BINDINGS,
+  createActionDrivingCraftSuite,
+  createClockworkPuzzleCraftSuite,
+  createCraftCameraStager,
+  createCraftJuiceController,
+  createCraftMaterial,
+  createCraftSkyBackdrop,
+  createTactileStudioCraftSuite,
+} from ${JSON.stringify(runtimeIndex)};
+
+export const bundleSmoke = {
+  recipes: Object.keys(RUNTIME_ART_RECIPE_BINDINGS),
+  createCraftMaterial,
+  createCraftSkyBackdrop,
+  createCraftCameraStager,
+  createCraftJuiceController,
+  createActionDrivingCraftSuite,
+  createTactileStudioCraftSuite,
+  createClockworkPuzzleCraftSuite,
+};
+`,
+      );
+
+      const result = await esbuild.build({
+        entryPoints: [entry],
+        bundle: true,
+        platform: "browser",
+        format: "esm",
+        write: false,
+        external: ["three", "three/*"],
+      });
+
+      expect(result.errors).toEqual([]);
+      expect(result.warnings).toEqual([]);
+      const output = result.outputFiles[0]?.text ?? "";
+      expect(output.length).toBeGreaterThan(2000);
+      expect(output).toContain("createCraftMaterial");
+      expect(output).toContain("createCraftCameraStager");
+      expect(output).toContain("createCraftJuiceController");
+      expect(output).not.toMatch(/["']node:/);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});

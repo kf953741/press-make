@@ -1,5 +1,12 @@
 import type * as THREE from "three";
+import {
+  createCraftProceduralTextures,
+  type CraftProceduralTextureSet,
+  type CraftRenderQuality,
+  type CraftSurfaceRole,
+} from "../../craft/procedural-materials.js";
 import { collectObjectMaterials } from "../../editable-props.js";
+import type { BoundArtRecipeFamilyId } from "../../look-spec-adapter.js";
 import type {
   RuntimeBehaviorModule,
   RuntimeBehaviorStepOutput,
@@ -165,6 +172,10 @@ export interface TactileMaterialCraftOptions {
   readonly moduleId?: string;
   readonly targetObjectProvider?: () => THREE.Object3D | null;
   readonly rimLight?: THREE.Light;
+  /** Synthesize and bind deterministic procedural micro-textures (ceramic/wood/brass/stone) in present(). */
+  readonly enableProceduralTextures?: boolean;
+  readonly quality?: CraftRenderQuality;
+  readonly seed?: number;
   readonly onPresent?: (state: Readonly<TactileMaterialCraftState>, view: RuntimeViewContext) => void;
 }
 
@@ -172,16 +183,63 @@ function isFinishId(v: unknown): v is TactileMaterialFinishId {
   return v === "ceramic" || v === "ash-wood" || v === "brushed-brass" || v === "matte-stone";
 }
 
+function finishToCraftSpec(finish: TactileMaterialFinishId): {
+  readonly family: BoundArtRecipeFamilyId;
+  readonly role: CraftSurfaceRole;
+} {
+  switch (finish) {
+    case "brushed-brass":
+      return { family: "tactile-clockwork-diorama", role: "primary" };
+    case "ash-wood":
+      return { family: "tactile-clockwork-diorama", role: "secondary" };
+    case "matte-stone":
+      return { family: "sunlit-craft-ceramic", role: "ground" };
+    default:
+      return { family: "sunlit-craft-ceramic", role: "primary" };
+  }
+}
+
 /**
  * Composable PBR craft material & micro-lighting capability for tactile tabletop/studio objects.
- * Supports ceramic/wood/metal/stone material response, live ArtRecipe palette synchronization, and Three.js material patching.
+ * Supports ceramic/wood/metal/stone material response, procedural micro-textures, live ArtRecipe palette
+ * synchronization, and Three.js material patching.
  */
 export function createTactileMaterialCraftCapability(
   options: TactileMaterialCraftOptions = {},
-): RuntimeBehaviorModule<TactileMaterialCraftState> {
+): RuntimeBehaviorModule<TactileMaterialCraftState> & { dispose(): void } {
   const moduleId = options.moduleId?.trim() || "cap.tactile-studio.material-craft";
+  let activeProcedural: CraftProceduralTextureSet | null = null;
+  let activeProceduralKey = "";
+  let disposed = false;
+  const originalMaps = new Map<THREE.MeshStandardMaterial,
+    Pick<THREE.MeshStandardMaterial, "map" | "roughnessMap" | "normalMap" | "color">>();
+
+  const restoreMaps = (material: THREE.MeshStandardMaterial) => {
+    const original = originalMaps.get(material);
+    if (!original || !activeProcedural) return;
+    if (material.map === activeProcedural.albedoMap) {
+      material.map = original.map;
+      if (material.color.getHex() === 0xffffff) material.color.copy(original.color);
+    }
+    if (material.roughnessMap === activeProcedural.roughnessMap) material.roughnessMap = original.roughnessMap;
+    if (material.normalMap === activeProcedural.normalMap) material.normalMap = original.normalMap;
+    material.needsUpdate = true;
+    originalMaps.delete(material);
+  };
+
+  const releaseProcedural = () => {
+    for (const material of originalMaps.keys()) restoreMaps(material);
+    activeProcedural?.dispose();
+    activeProcedural = null;
+    activeProceduralKey = "";
+  };
 
   return {
+    dispose() {
+      if (disposed) return;
+      disposed = true;
+      releaseProcedural();
+    },
     contract: {
       id: moduleId,
       version: "1.0.0",
@@ -315,12 +373,48 @@ export function createTactileMaterialCraftCapability(
     },
 
     present(readonlyState, _interpolation, viewContext) {
+      if (disposed) return;
       const target = options.targetObjectProvider?.();
+      if (!target) releaseProcedural();
       if (target) {
+        if (options.enableProceduralTextures) {
+          const procKey = `${readonlyState.finish}|${readonlyState.color}|${options.quality ?? "balanced"}|${options.seed ?? 202}`;
+          if (procKey !== activeProceduralKey) {
+            const spec = finishToCraftSpec(readonlyState.finish);
+            const nextProcedural = createCraftProceduralTextures(spec.family, {
+              role: spec.role,
+              baseColor: readonlyState.color,
+              quality: options.quality ?? "balanced",
+              seed: options.seed ?? 202,
+            });
+            releaseProcedural();
+            activeProcedural = nextProcedural;
+            activeProceduralKey = procKey;
+          }
+        }
         const mats = collectObjectMaterials(target);
+        const currentMaterials = new Set(mats);
+        for (const material of originalMaps.keys()) {
+          if (!currentMaterials.has(material)) restoreMaps(material);
+        }
         for (const mat of mats) {
+          const standard = mat as THREE.MeshStandardMaterial;
+          const textured = standard.isMeshStandardMaterial ? activeProcedural : null;
+          if (textured) {
+            if (!originalMaps.has(standard)) {
+              originalMaps.set(standard, {
+                map: standard.map,
+                roughnessMap: standard.roughnessMap,
+                normalMap: standard.normalMap,
+                color: standard.color.clone(),
+              });
+            }
+            standard.map = textured.albedoMap;
+            standard.roughnessMap = textured.roughnessMap;
+            standard.normalMap = textured.normalMap;
+          }
           if (mat.color && typeof mat.color.set === "function") {
-            mat.color.set(readonlyState.color);
+            mat.color.set(textured ? "#ffffff" : readonlyState.color);
           }
           if (typeof mat.roughness === "number") {
             mat.roughness = readonlyState.effectiveRoughness;

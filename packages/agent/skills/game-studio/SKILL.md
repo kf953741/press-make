@@ -1,30 +1,33 @@
 ---
 name: game-studio
-description: Produce and review an original playable game from the creator's brief — genre anchor, progression arc, asset plan, opening shot, contract-first coupling, experience/regression probes and failure-mode QA.
+description: Produce and review an original playable game — genre anchor, capability-first composition, ArtRecipe craft v1, 0-token live refinement, progression arc, and playtest QA.
 ---
 
 # Making a game from a brief
 
-Read the stage context and `design-constraints.json`. Keep `creatorRequest`, locked rules, references, `customInstructions`, `artDirection` and any approved `directorSpec`. A named template remix may reuse its rules; an original game gets its own.
+Read stage context and `design-constraints.json`. Keep `creatorRequest`, locked rules, references, `customInstructions`, `artDirection`, and any approved `directorSpec`. Remixes may reuse template rules; originals define their own.
 
-## 1. Genre anchor (decide before code)
-Fill `directorSpec.genreAnchor`: `firstGlance` (what a viewer recognizes in 1 s), `nativeFun` (the verb loop players of this genre expect), `outcome` (win/finish payoff), `rejectedCliche` (the stock version you will NOT build), `signatureTwist` (one mechanic only this game has), `peakMoment` (the screenshot moment). Puzzle, rhythm, deduction, sim, sports and builder games are first-class — never default to racing or a 30-second arcade loop.
+## 1. Genre anchor & progression arc (before code)
+- `directorSpec.genreAnchor`: `firstGlance` (1 s read), `nativeFun` (genre verb loop), `outcome` (win payoff), `rejectedCliche` (what NOT to build), `signatureTwist`, `peakMoment`. Puzzle, rhythm, deduction, tactile craft, sim, sports, and builder games are first-class — never default to racing or a 30 s loop.
+- `directorSpec.progressionArc`: `beats` (onboarding → escalation → twist → climax → resolution), `difficultyCurve`, `contentInventory` (real counts), `winLoseLoop`. Ship a complete small arc, not an endless loop.
 
-## 2. Progression arc
-Fill `directorSpec.progressionArc`: `beats` (onboarding → escalation → twist → climax → resolution), `difficultyCurve` (what scales and by how much), `contentInventory` (levels, enemies, cards, rooms — real counts), `winLoseLoop` (fail state, retry cost, what persists). Ship a complete arc at small scale rather than an endless loop.
+## 2. Architecture-first composition
+Compose capability packs with small deterministic modules. Build a coherent offline baseline using the active `ArtRecipe` palette, procedural materials and event-driven feedback.
 
-## 3. Asset plan
-List visible assets in `directorSpec.assetPlan` (`id`, `role`, `kind`, `targetPath` under `assets/`, `fallback`). Produce gameplay-visible assets first; search `pressmake_library_search` before generating; when queuing slow media (`generate_3d_model`, `music`, or batched `waitSeconds: 0` images/audio), keep coding independent gameplay and fallbacks immediately, then collect pending receipts via `resume_media` (`waitSeconds: 0`) before loading and before `pressmake_playtest_candidate`; record provenance, license and SHA-256 in `src/assets.manifest.json`; close every item (produced, reused, or explicit procedural fallback, reporting any still-pending receipt accurately at handoff).
+## 3. Visual reference → craft v1 → reversible `assetSlotId` stage slots
+List visible assets in `directorSpec.assetPlan` (`id`, `role`, `kind`, `targetPath` under `assets/`, `fallback`):
+1. **Authored playable v1 first**: Pair visual references with an `ArtRecipe`, procedural craft materials/sky/audio, and locked colliders so v1 feels finished immediately (no flat grayboxes).
+2. **Async Hero production**: Search `pressmake_asset` (`action: "library_search"`) before generating; queue slow media (`pressmake_asset` (`action: "generate_3d_model"`), `pressmake_audio` (`action: "music"`), or `waitSeconds: 0` batches), keep coding rules immediately, then collect via `pressmake_asset` with `action: "resume_media"` (`waitSeconds: 0`) before loading and playtesting.
+3. **Reversible stage slots**: Record valid `provenance.source` (`"generated" | "procedural" | "user-upload" | "library-cc0"`), `provenance.license`, and SHA-256 in `slots[].adoptedHash` in `src/assets.manifest.json`, binding every Hero/prop to a stable `assetSlotId` so swapping or undoing art preserves colliders, sockets, and feel. Close every item accurately at handoff.
 
-## 4. Opening shot & sensory anchors
-First 2 seconds: frame a readable focal subject on desktop and 9:16. Use a moving landmark and distant silhouette where an open world benefits from depth. For fixed-camera play, frame the object being manipulated and the cues the player uses. Lightweight title over the live scene; gameplay strictly player-controlled. Specify the palette, lighting and detail visible from the actual player camera. Distinct silhouettes for rivals, hazards and interactables.
+## 4. Three-shot framing & 0-token real-time refinement
+- Stage `opening` → `core_action` → `climax_result` shots with 16:9 desktop and 9:16 portrait HUD safe frames so focal subjects and distinct silhouettes stay unclipped. Lightweight title over live scene; gameplay strictly player-controlled.
+- Agree on coordinates, state transitions, and single-source events up front. Declare `editableProps`, `tuningKeys`, `declaredParameters` (`applyPolicy: "live" | "next_restart"`), `assetSlotId`, and, for a `RuntimeSession`, fixed `RuntimeReplayBookmark`s (`initial`, `core_action`, `error_recovery`, `success`) so creators tune visuals, camera, layout, and feel live at 0 tokens while code edits stay inside small versioned modules with state migrations. Match the stage entity’s `assetSlotId` to the manifest’s `slots[].slotId`.
+- Wire every `src/config.json` slider live (`feel`, `difficulty`, `presentation`, `accessibility`); only creator-approved protections go in `lockedRules`.
 
-## 5. Contract-first coupling
-Agree on coordinates, state transitions and event schemas up front. Document these implementation decisions in `coreLoop`, `keyChoices` or code comments. Only creator-approved protections belong in `lockedRules`. One shared tuning table drives physics, VFX, camera kick, audio and HUD from single-source events. Each `src/config.json` slider is wired live and uses `feel`, `difficulty`, `presentation` or `accessibility` as its category.
+## 5. Probes, QA & regression lock
+1. `experienceProbe`: representative action from fresh play with real desktop + touch inputs and a persistent metric.
+2. `directorSpec.verificationChecklist`: scope-specific failure modes (clipping, unreadable clue, goal counting, grounding, portrait crop).
+3. `regressionProbes`: append once passing; never delete or edit a locked probe.
 
-## 6. Probes, QA and regression lock
-1. `experienceProbe`: the representative action from a fresh playing state with real desktop and touch inputs plus a persistent metric.
-2. `directorSpec.verificationChecklist`: failure modes specific to the current scope (clipping, unreadable clue, goal counting, foot grounding, portrait crop…). Honor an approved checklist.
-3. `regressionProbes`: once a probe passes, append it. Never delete or edit a locked probe — the host rejects silent removal. Add new probes for new mechanics.
-
-Run `pressmake_playtest_candidate` on both viewports. Check every checklist item: what draws the eye, what the player can understand and do, what changed after the action. Fix the most damaging visible defect in the real scene and replay. Report observed evidence and remaining shortfall; engineering scores never replace visual inspection.
+Run `pressmake_verify` with `action: "playtest_candidate"` on both viewports. Inspect real frames, fix the worst visible defect, and replay; scores never replace visual inspection.

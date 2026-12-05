@@ -3,12 +3,15 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import {
+  ART_RECIPE_CRAFT_SURFACE_PRESETS,
   ART_RECIPE_FAMILY_IDS,
   ART_RECIPE_PRESETS,
   ArtRecipeSchema,
   BoundThreeLookSpecSchema,
   LookSpecSchema,
   PROTOCOL_LOOK_ENUM_CATALOG,
+  getArtRecipeCameraShot,
+  getArtRecipeCraftSurfacePreset,
   getArtRecipePreset,
   projectArtRecipeToBoundThreeLookSpec,
   projectArtRecipeToLookSpec,
@@ -97,5 +100,22 @@ describe("ArtRecipe visual family contracts & deterministic LookSpec projection"
     expect(src).not.toMatch(/from\s+["']node:/);
     expect(PROTOCOL_LOOK_ENUM_CATALOG.lookPresets).toContain("standard-pbr");
     expect(PROTOCOL_LOOK_ENUM_CATALOG.artMedia).toContain("clay");
+  });
+
+  it("exposes backward-compatible 3-shot camera alias lookup and local procedural craft surface presets", () => {
+    const patterns = new Set<string>();
+    for (const familyId of ART_RECIPE_FAMILY_IDS) {
+      const recipe = getArtRecipePreset(familyId);
+      expect(getArtRecipeCameraShot(recipe, "opening")).toEqual(recipe.cameraComposition.opening);
+      expect(getArtRecipeCameraShot(recipe, "core_action")).toEqual(recipe.cameraComposition.coreAction);
+      expect(getArtRecipeCameraShot(recipe, "climax")).toEqual(recipe.cameraComposition.climax);
+      expect(getArtRecipeCameraShot(recipe, "climax_result")).toEqual(recipe.cameraComposition.climax);
+
+      const craftPreset = getArtRecipeCraftSurfacePreset(familyId);
+      expect(craftPreset).toEqual(ART_RECIPE_CRAFT_SURFACE_PRESETS[familyId]);
+      expect(craftPreset.lowCapabilityTextureSize).toBe(64);
+      patterns.add(craftPreset.surfacePattern);
+    }
+    expect(patterns.size).toBe(4);
   });
 });

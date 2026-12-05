@@ -21,3 +21,9 @@ export {
   type TurnOrTickPuzzleOptions,
   type TurnOrTickPuzzleState,
 } from "./turn-tick-puzzle.js";
+
+export {
+  createClockworkPuzzleCraftSuite,
+  type ClockworkPuzzleCraftSuiteHandle,
+  type ClockworkPuzzleCraftSuiteOptions,
+} from "./puzzle-craft.js";

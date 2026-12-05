@@ -1,6 +1,7 @@
 import { mkdir, mkdtemp, readFile, rm, truncate, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { computeTrackedSourceDigest, sha256FileStreaming } from "@pressmake/protocol/node";
 import { Three3DEngineAdapter } from "./index.js";
@@ -26,15 +27,50 @@ describe("@pressmake/engine-three-3d — Skyward Drift scaffold, constrained Thr
       'import { createSurfaceSculptPaintCapability } from "@pressmake/three-runtime/capabilities/tactile-object-studio";',
       'import { createMechanismGraphCapability } from "@pressmake/three-runtime/capabilities/rule-puzzle-mechanics";',
       'import * as capabilities from "@pressmake/three-runtime/capabilities";',
-      'console.log(RuntimeSession, createDrivingPhysicsCapability, createSurfaceSculptPaintCapability, createMechanismGraphCapability, capabilities);',
+      'import { createCraftMaterial } from "@pressmake/three-runtime/craft";',
+      'import { createKitbashDressing } from "@pressmake/three-runtime/capabilities/world-dressing";',
+      'import { collectObjectMaterials } from "@pressmake/three-runtime/editable-props";',
+      'import { mountSeatedDriver } from "@pressmake/three-runtime/hero-presentation";',
+      'import { createVolumetricBeacon, createKitbashDressing as legacyDressing } from "@pressmake/three-runtime/scene-dressing";',
+      'console.log(RuntimeSession, createDrivingPhysicsCapability, createSurfaceSculptPaintCapability, createMechanismGraphCapability, capabilities, createCraftMaterial, createKitbashDressing === legacyDressing, collectObjectMaterials, mountSeatedDriver, createVolumetricBeacon);',
     ].join("\n"));
+    const validated = await engine.validate(ws, { timeoutMs: 30_000 });
+    expect(validated.ok, JSON.stringify(validated.issues)).toBe(true);
     const built = await engine.build(ws, path.join(root, "capability-bundle"), { timeoutMs: 30_000 });
     expect(built.manifest.engineId).toBe("three-3d");
     const js = await readFile(path.join(root, "capability-bundle", "assets", "main.js"), "utf8");
     expect(js).toContain("cap.action-driving.physics");
     expect(js).toContain("cap.tactile-studio.sculpt-paint");
     expect(js).toContain("cap.rule-puzzle.mechanism-graph");
+    expect(js).toContain("PressMakeCraft_");
+    expect(js).not.toMatch(/require\(["'](?:node:|@pressmake\/)/);
     expect(js).not.toMatch(/(?:from|import\s*\()\s*["'](?:node:|@pressmake\/)/);
+  });
+
+  it("builds and runs the Three.js creator skill examples through public imports", async () => {
+    const engine = new Three3DEngineAdapter();
+    const skill = await readFile(path.join(engine.skillsDir(), "three-3d-creator", "SKILL.md"), "utf8");
+    const snippets = Array.from(skill.matchAll(/\x60\x60\x60ts\n([\s\S]*?)\x60\x60\x60/g), (match) => match[1]!);
+    expect(snippets).toHaveLength(2);
+    const ws = path.join(root, "skill-example");
+    await engine.scaffold(ws, "blank", "Skill Example");
+    await writeFile(path.join(ws, "src", "main.ts"), [
+      ...snippets,
+      'import { Scene, PerspectiveCamera } from "three";',
+      'const scene = new Scene();',
+      'const game = mountClockwork(scene, new PerspectiveCamera());',
+      'game.startFromGesture();',
+      'const edit = game.setGearColor("#ff0044", "skill-edit");',
+      'game.turnGear(); game.stepFrame(1/60);',
+      'game.dispose();',
+      'export const proof = { edit: edit.ack.ok, remaining: scene.children.length, bookmark: game.bm.milestone, tick: game.session.snapshot().tick };',
+    ].join("\n"));
+    const out = path.join(root, "built-skill");
+    await engine.build(ws, out, { timeoutMs: 30_000 });
+    const modulePath = path.join(out, "skill.mjs");
+    await writeFile(modulePath, await readFile(path.join(out, "assets", "main.js")));
+    const { proof } = await import(pathToFileURL(modulePath).href);
+    expect(proof).toEqual({ edit: true, remaining: 0, bookmark: "initial", tick: 1 });
   });
 
   it("scaffolds Skyward Drift 3D, builds sealed Three.js bundle, rejects node:* and unknown packages", async () => {

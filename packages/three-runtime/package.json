@@ -139,6 +139,14 @@
       "types": "./dist/runtime-session.d.ts",
       "import": "./dist/runtime-session.js"
     },
+    "./editable-props": {
+      "types": "./dist/editable-props.d.ts",
+      "import": "./dist/editable-props.js"
+    },
+    "./craft": {
+      "types": "./dist/craft/index.d.ts",
+      "import": "./dist/craft/index.js"
+    },
     "./capabilities": {
       "types": "./dist/capabilities/index.d.ts",
       "import": "./dist/capabilities/index.js"
@@ -154,6 +162,10 @@
     "./capabilities/rule-puzzle-mechanics": {
       "types": "./dist/capabilities/rule-puzzle-mechanics/index.d.ts",
       "import": "./dist/capabilities/rule-puzzle-mechanics/index.js"
+    },
+    "./capabilities/world-dressing": {
+      "types": "./dist/capabilities/world-dressing/index.d.ts",
+      "import": "./dist/capabilities/world-dressing/index.js"
     }
   },
   "scripts": {

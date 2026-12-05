@@ -1257,3 +1257,85 @@ export function resolveShellOptionsFromArtRecipe(
       : false,
   };
 }
+
+// Keep this browser-only projection in parity with protocol/src/art-recipe.ts.
+export interface BoundArtRecipeCraftSurfacePreset {
+  readonly family: BoundArtRecipeFamilyId;
+  readonly surfacePattern:
+    | "ceramic-wheel-glaze"
+    | "arcade-livery-track"
+    | "clockwork-brushed-brass"
+    | "twilight-wet-slate";
+  readonly rimColor: string;
+  readonly rimStrength: number;
+  readonly skyBackdropStyle: "studio-loft" | "coastal-azure" | "horology-box" | "twilight-gradient";
+  readonly defaultJuiceCue: "clay_sculpt_tick" | "drift_start" | "gear_lock_click" | "collision_thud";
+  readonly lowCapabilityTextureSize: 64;
+}
+
+export const RUNTIME_ART_RECIPE_CRAFT_SURFACE_PRESETS: Readonly<Record<BoundArtRecipeFamilyId, BoundArtRecipeCraftSurfacePreset>> = {
+  "sunlit-craft-ceramic": {
+    family: "sunlit-craft-ceramic",
+    surfacePattern: "ceramic-wheel-glaze",
+    rimColor: "#fff1dc",
+    rimStrength: 0.28,
+    skyBackdropStyle: "studio-loft",
+    defaultJuiceCue: "clay_sculpt_tick",
+    lowCapabilityTextureSize: 64,
+  },
+  "kinetic-arcade-coastal": {
+    family: "kinetic-arcade-coastal",
+    surfacePattern: "arcade-livery-track",
+    rimColor: "#fff5da",
+    rimStrength: 0.42,
+    skyBackdropStyle: "coastal-azure",
+    defaultJuiceCue: "drift_start",
+    lowCapabilityTextureSize: 64,
+  },
+  "tactile-clockwork-diorama": {
+    family: "tactile-clockwork-diorama",
+    surfacePattern: "clockwork-brushed-brass",
+    rimColor: "#fff4e0",
+    rimStrength: 0.34,
+    skyBackdropStyle: "horology-box",
+    defaultJuiceCue: "gear_lock_click",
+    lowCapabilityTextureSize: 64,
+  },
+  "atmospheric-twilight-noir": {
+    family: "atmospheric-twilight-noir",
+    surfacePattern: "twilight-wet-slate",
+    rimColor: "#38bdf8",
+    rimStrength: 0.62,
+    skyBackdropStyle: "twilight-gradient",
+    defaultJuiceCue: "collision_thud",
+    lowCapabilityTextureSize: 64,
+  },
+};
+freezeRecipeTree(RUNTIME_ART_RECIPE_CRAFT_SURFACE_PRESETS);
+
+export function getBoundArtRecipeCraftSurfacePreset(
+  recipeOrFamily: BoundArtRecipe | BoundArtRecipeFamilyId,
+): BoundArtRecipeCraftSurfacePreset {
+  if (typeof recipeOrFamily === "string") return RUNTIME_ART_RECIPE_CRAFT_SURFACE_PRESETS[recipeOrFamily];
+  const preset = RUNTIME_ART_RECIPE_CRAFT_SURFACE_PRESETS[recipeOrFamily.family];
+  return {
+    ...preset,
+    rimColor: recipeOrFamily.family === "atmospheric-twilight-noir"
+      ? recipeOrFamily.palette.primary
+      : recipeOrFamily.palette.highlightWarmth,
+  };
+}
+
+export type BoundArtRecipeShotAlias = "opening" | "core_action" | "climax" | "climax_result";
+
+/** Resolves any of the 3 ArtRecipe camera shots (`opening` | `core_action` | `climax_result`) cleanly in browser runtime. */
+export function getBoundArtRecipeCameraShot(
+  recipeOrFamily: BoundArtRecipe | BoundArtRecipeFamilyId,
+  shotRole: BoundArtRecipeShotAlias,
+): BoundArtRecipeCameraShot {
+  const recipe =
+    typeof recipeOrFamily === "string" ? RUNTIME_ART_RECIPE_BINDINGS[recipeOrFamily] : recipeOrFamily;
+  if (shotRole === "opening") return recipe.cameraComposition.opening;
+  if (shotRole === "climax" || shotRole === "climax_result") return recipe.cameraComposition.climax;
+  return recipe.cameraComposition.coreAction;
+}

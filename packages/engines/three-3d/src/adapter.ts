@@ -147,10 +147,13 @@ const THREE_RUNTIME_IMPORTS = new Set([
   `${THREE_RUNTIME_PACKAGE}/look-spec-adapter`,
   `${THREE_RUNTIME_PACKAGE}/original-game`,
   `${THREE_RUNTIME_PACKAGE}/runtime-session`,
+  `${THREE_RUNTIME_PACKAGE}/editable-props`,
+  `${THREE_RUNTIME_PACKAGE}/craft`,
   `${THREE_RUNTIME_PACKAGE}/capabilities`,
   `${THREE_RUNTIME_PACKAGE}/capabilities/action-driving`,
   `${THREE_RUNTIME_PACKAGE}/capabilities/tactile-object-studio`,
   `${THREE_RUNTIME_PACKAGE}/capabilities/rule-puzzle-mechanics`,
+  `${THREE_RUNTIME_PACKAGE}/capabilities/world-dressing`,
 ]);
 const RESERVED_STATIC_ASSET_NAMES_LOWER = new Set(["main.js", "style.css"]);
 const BUILD_IO_CONCURRENCY = 8;

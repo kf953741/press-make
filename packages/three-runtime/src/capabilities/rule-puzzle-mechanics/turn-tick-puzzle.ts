@@ -1,3 +1,5 @@
+import type { CraftCameraStagerHandle } from "../../craft/camera-staging.js";
+import type { CraftJuiceControllerHandle } from "../../craft/juice-synth.js";
 import type {
   RuntimeBehaviorModule,
   RuntimeBehaviorStepOutput,
@@ -69,6 +71,10 @@ export interface TurnOrTickPuzzleOptions {
   readonly moduleId?: string;
   readonly mechanismModuleId?: string;
   readonly mechanismStateProvider?: (ctx: RuntimeStepContext) => Readonly<MechanismGraphState>;
+  /** Optional 3-shot camera stager automatically transitioned to `climax_result` on puzzle clear. */
+  readonly cameraStager?: CraftCameraStagerHandle;
+  /** Optional procedural juice synth triggered cleanly during present() on jam/clear transitions. */
+  readonly juiceController?: CraftJuiceControllerHandle;
   readonly onPresent?: (state: Readonly<TurnOrTickPuzzleState>, view: RuntimeViewContext) => void;
 }
 
@@ -82,6 +88,7 @@ export function createTurnOrTickPuzzleCapability(
   options = { ...options };
   const moduleId = options.moduleId?.trim() || "cap.rule-puzzle.turn-controller";
   const mechanismModuleId = options.mechanismModuleId?.trim() || "cap.rule-puzzle.mechanism-graph";
+  let lastPresentedOutcome: PuzzleRunOutcome = "playing";
 
   const module: RuntimeBehaviorModule<TurnOrTickPuzzleState> = {
     contract: {
@@ -190,6 +197,17 @@ export function createTurnOrTickPuzzleCapability(
     },
 
     present(readonlyState, _interpolation, viewContext) {
+      if (readonlyState.outcome !== lastPresentedOutcome) {
+        if (readonlyState.outcome === "cleared") {
+          options.cameraStager?.setShot("climax_result", { durationSec: 0.9 });
+          options.juiceController?.triggerCue("puzzle_solve_chime", { intensity: 1.0 });
+        } else if (readonlyState.outcome === "jammed" || readonlyState.outcome === "failed") {
+          options.juiceController?.triggerCue("error_jam_buzz", { intensity: 0.95 });
+        } else if (readonlyState.outcome === "playing" && lastPresentedOutcome === "cleared") {
+          options.cameraStager?.setShot("core_action", { durationSec: 0.6 });
+        }
+        lastPresentedOutcome = readonlyState.outcome;
+      }
       options.onPresent?.(readonlyState, viewContext);
     },
 

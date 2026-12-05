@@ -405,8 +405,11 @@ export {
   BOUND_WET_REFLECTION_MODES,
   BOUND_WORLD_THEME_IDS,
   RUNTIME_ART_RECIPE_BINDINGS,
+  RUNTIME_ART_RECIPE_CRAFT_SURFACE_PRESETS,
   coerceBoundArtRecipe,
   coerceBoundThreeLookSpec,
+  getBoundArtRecipeCameraShot,
+  getBoundArtRecipeCraftSurfacePreset,
   getRuntimeArtRecipeBinding,
   isBoundArtRecipeFamilyId,
   resolveShellOptionsFromArtRecipe,
@@ -416,11 +419,13 @@ export {
   type BoundArtRecipe,
   type BoundArtRecipeCameraComposition,
   type BoundArtRecipeCameraShot,
+  type BoundArtRecipeCraftSurfacePreset,
   type BoundArtRecipeFamilyId,
   type BoundArtRecipeHudTypography,
   type BoundArtRecipeLightingRig,
   type BoundArtRecipeMaterialRules,
   type BoundArtRecipePalette,
+  type BoundArtRecipeShotAlias,
   type BoundIblPresetId,
   type BoundLookPresetId,
   type BoundOutlineMode,
@@ -520,6 +525,7 @@ export {
 } from "./runtime-session.js";
 
 export * from "./capabilities/index.js";
+export * from "./craft/index.js";
 
 export {
   createOriginalThreeGame,

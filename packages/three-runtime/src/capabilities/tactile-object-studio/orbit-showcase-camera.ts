@@ -1,4 +1,10 @@
-import type * as THREE from "three";
+import * as THREE from "three";
+import {
+  computeCraftCameraSafeFrame,
+  frameCraftCameraAtAnchor,
+  type CraftCameraStagerHandle,
+} from "../../craft/camera-staging.js";
+import { RUNTIME_ART_RECIPE_BINDINGS } from "../../look-spec-adapter.js";
 import type {
   RuntimeBehaviorModule,
   RuntimeBehaviorStepOutput,
@@ -107,6 +113,10 @@ export interface OrbitShowcaseCameraOptions {
   readonly minPitch?: number;
   readonly maxPitch?: number;
   readonly camera?: THREE.PerspectiveCamera;
+  /** Optional staged camera for all shots. The owner advances it and sets its subject anchor. */
+  readonly cameraStager?: CraftCameraStagerHandle;
+  /** Automatically apply 9:16 portrait safe-frame pullback when camera aspect < 1 (opt-in). */
+  readonly portraitSafeFrame?: boolean;
   readonly onPresent?: (state: Readonly<OrbitShowcaseCameraState>, view: RuntimeViewContext) => void;
 }
 
@@ -277,16 +287,32 @@ export function createOrbitShowcaseCameraCapability(
 
     present(readonlyState, _interpolation, viewContext) {
       if (options.camera) {
-        const horiz = Math.cos(readonlyState.pitch) * readonlyState.distance;
-        const x = focus[0] + Math.sin(readonlyState.yaw) * horiz;
-        const y = focus[1] + Math.sin(readonlyState.pitch) * readonlyState.distance;
-        const z = focus[2] + Math.cos(readonlyState.yaw) * horiz;
-        options.camera.position.set(x, y, z);
-        if (Math.abs(options.camera.fov - readonlyState.fov) > 0.05) {
-          options.camera.fov = readonlyState.fov;
-          options.camera.updateProjectionMatrix();
+        if (options.cameraStager) {
+          options.cameraStager.applyToCamera(options.camera);
+        } else {
+          const horiz = Math.cos(readonlyState.pitch) * readonlyState.distance;
+          const dx = Math.sin(readonlyState.yaw) * horiz;
+          const dy = Math.sin(readonlyState.pitch) * readonlyState.distance;
+          const dz = Math.cos(readonlyState.yaw) * horiz;
+          let position = [focus[0] + dx, focus[1] + dy, focus[2] + dz] as readonly [number, number, number];
+          let lookAt = focus;
+          let fov = readonlyState.fov;
+          if (options.portraitSafeFrame === true && options.camera.aspect > 0 && options.camera.aspect < 1) {
+            const shot = RUNTIME_ART_RECIPE_BINDINGS["sunlit-craft-ceramic"].cameraComposition.coreAction;
+            const safe = computeCraftCameraSafeFrame(
+              { ...shot, distance: readonlyState.distance, fov },
+              { width: options.camera.aspect * 1000, height: 1000 },
+            );
+            ({ position, lookAt } = frameCraftCameraAtAnchor(focus, new THREE.Vector3(dx, dy, dz), safe));
+            fov = safe.effectiveFov;
+          }
+          options.camera.position.set(...position);
+          if (Math.abs(options.camera.fov - fov) > 0.05) {
+            options.camera.fov = fov;
+            options.camera.updateProjectionMatrix();
+          }
+          options.camera.lookAt(...lookAt);
         }
-        options.camera.lookAt(focus[0], focus[1], focus[2]);
       }
       options.onPresent?.(readonlyState, viewContext);
     },

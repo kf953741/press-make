@@ -20,3 +20,38 @@ export {
   type DriftFeedbackCapabilityOptions,
   type DriftFeedbackState,
 } from "./drift-feedback.js";
+
+export {
+  createActionDrivingCraftSuite,
+  type ActionDrivingCraftSuiteHandle,
+  type ActionDrivingCraftSuiteOptions,
+} from "./driving-craft.js";
+
+export {
+  buildFallbackRimAccents,
+  buildFallbackVehicleModel,
+  buildHeadlightHazeCones,
+  buildTaillightGlowGroup,
+  classifyVerifiedMaterialRole,
+  cloneHeroAssetForOpponent,
+  createSignatureEffects,
+  createStylizedChibiDriver,
+  createVerifiedRoleMaterial,
+  disposeClonedOpponent,
+  findWheelHubs,
+  isWheelName,
+  mountSeatedDriver,
+  type ChibiDriverOptions,
+  type OpponentLiveryOptions,
+  type SeatedDriverHandle,
+  type SeatedDriverMountOptions,
+  type SeatedDriverOptions,
+  type SignatureEffectsHandle,
+  type SignatureEffectsHeroState,
+  type SignatureEffectsOptions,
+  type SignatureEffectsStats,
+  type VehicleHeadlightBundle,
+  type VehicleTaillightBundle,
+  type VehicleWheelHub,
+  type VerifiedVehicleMaterialRole,
+} from "./vehicle-presentation.js";
