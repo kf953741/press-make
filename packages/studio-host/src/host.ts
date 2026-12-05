@@ -85,6 +85,19 @@ import {
   createFixedVersionSharePayload,
   type CreateFixedVersionSharePayloadInput,
 } from "./share/stateful-share-feedback.js";
+import type { FastFirstPlayablePlan } from "./director/fast-first-playable-director.js";
+import type { FourLayerQualificationReport } from "./verification/qualification-report.js";
+import {
+  applyArtRecipeOp,
+  createStatefulShareBundleOp,
+  getQualificationReportOp,
+  importShareFeedbackOp,
+  listArtRecipesOp,
+  listExportTargetsGroupedOp,
+  planFastFirstPlayableOp,
+  runFeelABReplayOp,
+  type StudioUxHostDeps,
+} from "./host/studio-ux-ops.js";
 import {
   startHostLanFeedbackPreview,
   type HostLanFeedbackPreviewContext,
@@ -122,6 +135,8 @@ import {
   SubmitTuningSaveRequestSchema,
   type AdoptInlineGeneratedImageRequest,
   type AckStageRevisionRequest,
+  type ApplyArtRecipeRequest,
+  type ApplyArtRecipeResult,
   type CancelActiveTurnRequest,
   type CheckGodotDesktopTemplatesRequest,
   type CheckWorkspacePixelArtRequest,
@@ -130,11 +145,22 @@ import {
   type ConvertBlendToGlbRequest,
   type CreateCreatorCheckpointRequest,
   type CreateProjectRequest,
+  type CreateStatefulShareBundleRequest,
+  type CreateStatefulShareBundleResult,
   type DeleteProjectSkillRequest,
   type DeleteProviderSecretRequest,
   type DispatchEditCommandRequest,
   type DuplicateProjectRequest,
   type EnginePluginsResponse,
+  type ExportTargetsGroupedResult,
+  type FeelABReplayResult,
+  type GetQualificationReportRequest,
+  type ImportShareFeedbackRequest,
+  type ImportShareFeedbackResult,
+  type ListArtRecipesResult,
+  type ListExportTargetsGroupedRequest,
+  type PlanFastFirstPlayableRequest,
+  type RunFeelABReplayRequest,
   type EnsureV1BootstrappedRequest,
   type ExportGodotDesktopRequest,
   type ExportGodotDesktopRpcResult,
@@ -2235,6 +2261,59 @@ export class StudioHost {
     rawReq: ResolveDeclaredNaturalLanguageEditRequest,
   ): Promise<NaturalLanguageEditResolution> {
     return resolveDeclaredNaturalLanguageEditOp(this.creatorSessionBridge, rawReq);
+  }
+
+  private getStudioUxDeps(): StudioUxHostDeps {
+    return {
+      opsCtx: this.opsCtx,
+      creatorSessionBridge: this.creatorSessionBridge,
+      startLanPreview: (req) => this.startLanPreview(req),
+      getShareSummary: (req, opts) => this.getShareSummary(req, opts),
+    };
+  }
+
+  planFastFirstPlayable(rawReq: PlanFastFirstPlayableRequest): FastFirstPlayablePlan {
+    return planFastFirstPlayableOp(rawReq);
+  }
+
+  listArtRecipes(): ListArtRecipesResult {
+    return listArtRecipesOp();
+  }
+
+  applyArtRecipe(rawReq: ApplyArtRecipeRequest): Promise<ApplyArtRecipeResult> {
+    return applyArtRecipeOp(this.getStudioUxDeps(), rawReq);
+  }
+
+  runFeelABReplay(rawReq: RunFeelABReplayRequest): Promise<FeelABReplayResult> {
+    return runFeelABReplayOp(this.getStudioUxDeps(), rawReq);
+  }
+
+  getQualificationReport(
+    rawReq: GetQualificationReportRequest,
+  ): Promise<FourLayerQualificationReport> {
+    return getQualificationReportOp(this.getStudioUxDeps(), rawReq);
+  }
+
+  listExportTargetsGrouped(
+    rawReq?: ListExportTargetsGroupedRequest,
+  ): ExportTargetsGroupedResult {
+    return listExportTargetsGroupedOp(rawReq);
+  }
+
+  async createStatefulShareBundle(
+    rawReq: CreateStatefulShareBundleRequest,
+    opts?: { configuredDeployProviders?: readonly string[] },
+  ): Promise<CreateStatefulShareBundleResult> {
+    const configuredDeployProviders =
+      opts?.configuredDeployProviders ??
+      (await this.secretStore.listConfiguredProviders()).filter((id) => isDeployCredentialId(id));
+    return createStatefulShareBundleOp(this.getStudioUxDeps(), rawReq, {
+      configuredDeployProviders,
+    });
+  }
+
+  importShareFeedback(rawReq: ImportShareFeedbackRequest): Promise<ImportShareFeedbackResult> {
+    return importShareFeedbackOp(this.getStudioUxDeps(), rawReq);
   }
 
   private async runOrchestratedTurn(params: RunOrchestratedTurnParams): Promise<TurnExecutionResult> {

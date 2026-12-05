@@ -2212,3 +2212,137 @@ it("routes all Phase 1 CreatorSession IPC channels with active session fencing a
     await rm(root, { recursive: true, force: true });
   }
 });
+
+it("wires Phase 2/3 Studio UX IPC channels with origin guard, Zod validation, and project session binding", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "pressmake-ipc-studio-ux-"));
+  const projDir = path.join(root, "studio-ux-proj");
+  await mkdir(projDir, { recursive: true });
+  const projectSessionId = "88888888-8888-4888-8888-888888888888";
+  const projectId = "studio-ux-proj";
+  const frame = { url: `${WORKBENCH_ORIGIN}/index.html` };
+  const sender = { mainFrame: frame, send: vi.fn() };
+  const invoke = (channel: string, ...args: unknown[]) =>
+    handlers.get(channel)!({ sender, senderFrame: frame }, ...args);
+
+  const call = vi.fn(async (method: string, req?: unknown, timeoutMs?: number) => {
+    if (method === "openProject") {
+      return {
+        project: { projectId, name: "Studio UX", engineId: "three-3d", skeletonId: "skyward-drift" },
+        projectSessionId,
+        workspaceDir: projDir,
+        pointers: { previewRev: 1, casVersion: 1, updatedAt: new Date().toISOString() },
+      };
+    }
+    return { ok: true, method, req, timeoutMs };
+  });
+
+  const secretStore = new InMemorySecretStore();
+  await secretStore.setSecret("deploy:cloudflare-pages", "cf-token-123");
+
+  const controller = registerDesktopIpc({
+    mainWindow: { isDestroyed: () => false, webContents: sender } as unknown as BrowserWindow,
+    worker: { call, onEvent: () => () => {} } as unknown as StudioWorkerBridge,
+    secretStore,
+    managedProjectsRoot: root,
+    isPackaged: false,
+  });
+
+  try {
+    await invoke(IPC_CHANNELS.openProject, { projectDir: projDir, autoBootstrapV1: false });
+    const baseReq = { projectId, projectSessionId };
+
+    // Stateless channels work without projectId
+    await expect(
+      invoke(IPC_CHANNELS.planFastFirstPlayable, { prompt: "做一款海岸卡丁车漂移竞速" }),
+    ).resolves.toMatchObject({ ok: true, method: "planFastFirstPlayable" });
+    await expect(invoke(IPC_CHANNELS.listArtRecipes)).resolves.toMatchObject({
+      ok: true,
+      method: "listArtRecipes",
+    });
+    await expect(invoke(IPC_CHANNELS.listExportTargetsGrouped, { engineId: "three-3d" })).resolves.toMatchObject({
+      ok: true,
+      method: "listExportTargetsGrouped",
+    });
+
+    // Reject unknown ArtRecipe family via strict Zod schema
+    await expect(
+      invoke(IPC_CHANNELS.applyArtRecipe, { ...baseReq, recipeId: "invalid-family" }),
+    ).rejects.toThrow();
+
+    // Reject non-main subframe origin
+    await expect(
+      handlers.get(IPC_CHANNELS.applyArtRecipe)!({ sender, senderFrame: { ...frame } }, {
+        ...baseReq,
+        recipeId: "sunlit-craft-ceramic",
+      }),
+    ).rejects.toThrow(/non-main subframe/i);
+
+    // Project-scoped channels forward authoritative session & deploy credentials cleanly
+    await expect(
+      invoke(IPC_CHANNELS.applyArtRecipe, { ...baseReq, recipeId: "sunlit-craft-ceramic" }),
+    ).resolves.toMatchObject({ ok: true, method: "applyArtRecipe" });
+
+    await expect(
+      invoke(IPC_CHANNELS.runFeelABReplay, {
+        ...baseReq,
+        bookmarkId: "bm-core-action",
+        variantA: { steerResponsiveness: 1.5 },
+        variantB: { steerResponsiveness: 2.3 },
+      }),
+    ).resolves.toMatchObject({ ok: true, method: "runFeelABReplay" });
+
+    await expect(
+      invoke(IPC_CHANNELS.getQualificationReport, { ...baseReq, revision: 1 }),
+    ).resolves.toMatchObject({ ok: true, method: "getQualificationReport" });
+
+    await expect(
+      invoke(IPC_CHANNELS.createStatefulShareBundle, { ...baseReq, channel: "lan_qr" }),
+    ).resolves.toMatchObject({ ok: true, method: "createStatefulShareBundle" });
+
+    expect(call).toHaveBeenCalledWith(
+      "createStatefulShareBundle",
+      expect.objectContaining({
+        ...baseReq,
+        channel: "lan_qr",
+        configuredDeployProviders: ["cloudflare-pages"],
+      }),
+      30_000,
+    );
+
+    await expect(
+      invoke(IPC_CHANNELS.importShareFeedback, {
+        ...baseReq,
+        feedback: JSON.stringify({
+          schemaVersion: 1,
+          feedbackId: "fb-1",
+          shareId: "share-1",
+          shareCheckpointId: "chk-1",
+          artifactDigest: "a".repeat(64),
+          sceneId: "main",
+          entityId: "hero-kart",
+          replayBookmark: {
+            schemaVersion: 1,
+            bookmarkId: "bm-1",
+            label: "turn 2",
+            milestone: "core_action",
+            seed: 101,
+            rngState: 1,
+            tick: 12,
+            elapsedSec: 0.2,
+            documentRevision: 1,
+            paramValues: {},
+            entityProps: {},
+            moduleSnapshots: {},
+          },
+          deviceProfile: "ios_safari_min",
+          category: "feel_issue",
+          note: "turn slightly heavy",
+          submittedAt: "2026-12-01T00:00:00.000Z",
+        }),
+      }),
+    ).resolves.toMatchObject({ ok: true, method: "importShareFeedback" });
+  } finally {
+    controller.dispose();
+    await rm(root, { recursive: true, force: true });
+  }
+});

@@ -22,6 +22,7 @@ import {
   type ThreeGameShellOptions,
 } from "./game-shell.js";
 import { coerceBoundArtRecipe, resolveShellOptionsFromArtRecipe, type BoundThreeLookSpecInput } from "./look-spec-adapter.js";
+import { createLiveArtRecipe, LIVE_ART_RECIPE_OBJECT_ID } from "./live-art-recipe.js";
 import { FIXED_DT, createSeededRng } from "./physics.js";
 import type {
   RuntimeInputActionFrameEvent,
@@ -790,6 +791,7 @@ export function createOriginalThreeGame<
   const cameraEntityId = options.cameraEntityId?.trim() || "main-camera";
   const autoExposeEditableProps = options.autoExposeObjectEditableProps !== false;
   const exposeCameraEntity = options.exposeCameraEntity !== false;
+  let liveArtRecipe: ReturnType<typeof createLiveArtRecipe> | null = null;
 
   // --- Touch Action State ---
   const activeTouchActions = new Set<string>();
@@ -1256,8 +1258,12 @@ export function createOriginalThreeGame<
   }> => {
     const entries: Array<{ desc: OriginalGameObjectDescriptor; projected: OriginalGameProjectionObject }> = [];
 
-    for (let i = 0; i < descriptors.length; i++) {
-      const desc = descriptors[i]!;
+    const declared: readonly OriginalGameObjectDescriptor[] =
+      liveArtRecipe && !descriptors.some((item) => item.objectId === LIVE_ART_RECIPE_OBJECT_ID)
+      ? [...descriptors, liveArtRecipe.descriptor]
+      : descriptors;
+    for (let i = 0; i < declared.length; i++) {
+      const desc = declared[i]!;
       const objectId = desc.objectId.trim() || `object-${i}`;
       const kind = desc.kind.trim() || "prop";
       const label = desc.label.trim() || objectId;
@@ -1459,7 +1465,9 @@ export function createOriginalThreeGame<
 
     // Apply live directly to 3D scene / camera without restarting the active run!
     if (applyPolicy === "live") {
-      if (isSyntheticCamera || targetProjected.kind === "camera") {
+      if (matchedEntry?.desc === liveArtRecipe?.descriptor && liveArtRecipe) {
+        liveArtRecipe.apply(clean.artRecipeId);
+      } else if (isSyntheticCamera || targetProjected.kind === "camera") {
         applyCameraEditablePatch(shell.camera, clean);
       } else if (matchedEntry?.desc.object3d) {
         applyObject3dEditablePatch(matchedEntry.desc.object3d, clean);
@@ -1744,7 +1752,8 @@ export function createOriginalThreeGame<
       const sanitized = sanitizeRuntimePropPatch(rawPatch, specs).clean;
       entityPropOverrides.set(entityId, { ...sanitized });
       if (Object.keys(sanitized).length === 0) continue;
-      if (isCam) applyCameraEditablePatch(shell.camera, sanitized);
+      if (entry?.desc === liveArtRecipe?.descriptor && liveArtRecipe) liveArtRecipe.apply(sanitized.artRecipeId);
+      else if (isCam) applyCameraEditablePatch(shell.camera, sanitized);
       else if (entry?.desc.object3d) applyObject3dEditablePatch(entry.desc.object3d, sanitized);
       const keys = targetProjected.tuningKeys;
       const tuningPatch: Record<string, number | boolean> = {};
@@ -2096,6 +2105,7 @@ export function createOriginalThreeGame<
     options.onInit?.(ctx);
     rng = createSeededRng(seed);
     options.onReset?.(ctx, seed);
+    if (options.lookSpec && !options.runtimeSession) liveArtRecipe = createLiveArtRecipe(shell);
     // Hydrate persisted src/editable-document.json overrides on cold boot before the first rendered frame.
     const initialOverrides = extractInitialEntityOverrides(initialDoc);
     for (const [entityId, patch] of initialOverrides) {

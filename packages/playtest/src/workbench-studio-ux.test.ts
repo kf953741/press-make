@@ -1,0 +1,867 @@
+import { readFile } from "node:fs/promises";
+import { chromium, type Browser, type Page } from "playwright-core";
+import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import {
+  ART_RECIPE_FAMILY_IDS,
+  ART_RECIPE_PRESETS,
+  type ArtRecipeFamilyId,
+} from "@pressmake/protocol";
+import { resolveChromiumBinary } from "./browser.js";
+
+const WORKBENCH_ORIGIN = "http://workbench.studio-ux.fixture";
+const GAME_ORIGIN = "http://game.studio-ux.fixture";
+const SESSION = "ux-fixture-session";
+const DIST = new URL("../../../apps/workbench/dist/", import.meta.url);
+
+interface UxQaState {
+  artApplies: string[];
+  artUndos: number;
+  feelReplays: Array<{ bookmarkId: string; variantA: Record<string, unknown>; variantB: Record<string, unknown> }>;
+  dispatchedEdits: Array<{ target: unknown; patch: unknown; source: string }>;
+  shareRequests: Array<{ channel: string }>;
+  importedFeedbackIds: string[];
+  selectedOnStage: Array<string | null>;
+  stageArtPatches: Array<Record<string, unknown>>;
+}
+
+type UxFixtureWindow = typeof window & {
+  uxQa: UxQaState;
+  __PM_WORKBENCH_TEST__: {
+    waitForInit(): Promise<void>;
+    setActiveTab(tab: "assets" | "game" | "tuning"): void;
+  };
+};
+
+let browser: Browser;
+let page: Page;
+let distFiles: Record<string, Buffer>;
+
+beforeAll(async () => {
+  const { executablePath } = await resolveChromiumBinary();
+  const [launched, html, appJs, stylesCss, inspectorCss, studioUxCss] = await Promise.all([
+    chromium.launch({
+      headless: true,
+      chromiumSandbox: true,
+      ...(executablePath ? { executablePath } : {}),
+    }),
+    readFile(new URL("index.html", DIST)),
+    readFile(new URL("app.js", DIST)),
+    readFile(new URL("styles.css", DIST)),
+    readFile(new URL("session/object-inspector.css", DIST)),
+    readFile(new URL("studio-ux/studio-ux.css", DIST)),
+  ]);
+  browser = launched;
+  distFiles = {
+    "/": html,
+    "/app.js": appJs,
+    "/styles.css": stylesCss,
+    "/session/object-inspector.css": inspectorCss,
+    "/studio-ux/studio-ux.css": studioUxCss,
+  };
+});
+
+afterEach(async () => {
+  await page?.close();
+});
+
+afterAll(async () => {
+  await browser?.close();
+});
+
+async function openStudioUxWorkbench(opts: { hasProject: boolean }): Promise<{
+  page: Page;
+  pageErrors: string[];
+  consoleErrors: string[];
+}> {
+  page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+  page.setDefaultTimeout(5000);
+  const pageErrors: string[] = [];
+  const consoleErrors: string[] = [];
+  page.on("pageerror", (err) => pageErrors.push(err.message));
+  page.on("console", (msg) => {
+    if (msg.type() === "error") consoleErrors.push(msg.text());
+  });
+
+  await page.route("**/*", async (route) => {
+    const url = new URL(route.request().url());
+    if (url.origin === GAME_ORIGIN) {
+      return route.fulfill({
+        contentType: "text/html; charset=utf-8",
+        body: `<!doctype html><script>
+          window.addEventListener("message", ({ data, ports }) => {
+            if (data.type !== "pm:bridge:connect") return;
+            const port = ports[0];
+            port.postMessage({ type: "pm:bridge:ready", protocolVersion: 1, nonce: data.nonce });
+            port.postMessage({
+              type: "pm:bridge:projection",
+              phase: "playing",
+              protocolVersion: 1,
+              sceneId: "track-1",
+              seed: 101,
+              tick: 120,
+              ringsPassed: 1,
+              totalRings: 6,
+              score: 120,
+              hull: 1,
+              maxHull: 1,
+              boostCharge: 0.5,
+              objects: [
+                {
+                  sceneId: "track-1",
+                  objectId: "hero-kart",
+                  label: "主角卡丁车",
+                  kind: "vehicle",
+                  screenBounds: { x: 0.4, y: 0.4, w: 0.2, h: 0.2 },
+                  tuningKeys: ["steerResponsiveness"],
+                  editableProps: [
+                    { key: "color", label: "车身主色", group: "material", type: "color", defaultValue: "#2563eb", applyPolicy: "live" }
+                  ],
+                  props: { color: "#2563eb" }
+                }, {
+                  sceneId: "track-1",
+                  objectId: "world-art-recipe",
+                  label: "视觉家族",
+                  kind: "art_recipe",
+                  pickable: false,
+                  editableProps: [
+                    { key: "artRecipeId", group: "material", type: "string", defaultValue: "kinetic-arcade-coastal", applyPolicy: "live" }
+                  ],
+                  props: { artRecipeId: "kinetic-arcade-coastal" }
+                }
+              ],
+              viewport: { cssWidth: 960, cssHeight: 540, dpr: 1 }
+            });
+            port.onmessage = ({ data: req }) => {
+              const { type, reqId, objectId, patch } = req;
+              if (type === "pm:bridge:select") {
+                parent.postMessage({ type: "qa:stage-selected", objectId }, "*");
+                port.postMessage({ type: "pm:bridge:selected", reqId, selectedObjectId: objectId });
+              } else if (type === "pm:bridge:patch_object") {
+                if (objectId === "world-art-recipe") {
+                  parent.postMessage({ type: "qa:stage-art-patch", patch }, "*");
+                }
+                port.postMessage({
+                  type: "pm:bridge:object_patched",
+                  reqId,
+                  ok: true,
+                  objectId,
+                  appliedKeys: Object.keys(patch || {}),
+                  rejectedKeys: [],
+                  props: patch || {},
+                  appliedRevision: req.documentRevision ?? 1,
+                  applyPolicy: req.applyPolicy ?? "live",
+                  ack: {
+                    ok: true,
+                    entityId: objectId,
+                    operationId: req.operationId,
+                    appliedRevision: req.documentRevision ?? 1,
+                    appliedProps: patch || {},
+                    applyPolicy: req.applyPolicy ?? "live"
+                  }
+                });
+              } else if (type === "pm:bridge:tune") {
+                port.postMessage({
+                  type: "pm:bridge:tuned",
+                  reqId,
+                  appliedKeys: Object.keys(req.patch || {}),
+                  tuning: req.patch || {},
+                  ack: {
+                    ok: true,
+                    operationId: req.operationId,
+                    appliedRevision: req.documentRevision ?? 1,
+                    appliedProps: req.patch || {},
+                    applyPolicy: req.applyPolicy ?? "live"
+                  }
+                });
+              } else if (type === "pm:bridge:teardown") {
+                port.postMessage({ type: "pm:bridge:torn_down", reqId });
+              }
+            };
+          });
+        </script>`,
+      });
+    }
+    if (url.origin !== WORKBENCH_ORIGIN) return route.abort();
+    const buf = distFiles[url.pathname];
+    if (buf) {
+      const contentType = url.pathname.endsWith(".js")
+        ? "application/javascript"
+        : url.pathname.endsWith(".css")
+          ? "text/css"
+          : "text/html";
+      return route.fulfill({ contentType, body: buf });
+    }
+    if (url.pathname.startsWith("/media/") && !url.pathname.includes("..")) {
+      const contentType = url.pathname.endsWith(".jpg")
+        ? "image/jpeg"
+        : url.pathname.endsWith(".webp")
+          ? "image/webp"
+          : "image/png";
+      return readFile(new URL(url.pathname.slice(1), DIST))
+        .then((body) => route.fulfill({ contentType, body }))
+        .catch(() => route.abort());
+    }
+    return route.abort();
+  });
+
+  const recipesPayload = ART_RECIPE_FAMILY_IDS.map((id) => ART_RECIPE_PRESETS[id]);
+
+  await page.addInitScript(
+    ({ hasProject, gameOrigin, session, recipes }) => {
+      window.localStorage.setItem("pressmake.uiMode", "creator");
+      const uxQa: UxQaState = {
+        artApplies: [],
+        artUndos: 0,
+        feelReplays: [],
+        dispatchedEdits: [],
+        shareRequests: [],
+        importedFeedbackIds: [],
+        selectedOnStage: [],
+        stageArtPatches: [],
+      };
+      window.addEventListener("message", ({ data }) => {
+        if (data?.type === "qa:stage-selected") uxQa.selectedOnStage.push(data.objectId);
+        if (data?.type === "qa:stage-art-patch") uxQa.stageArtPatches.push(data.patch);
+      });
+
+      let currentRecipeId: ArtRecipeFamilyId = "kinetic-arcade-coastal";
+      const recipeHistory: ArtRecipeFamilyId[] = [];
+      const redoRecipes: ArtRecipeFamilyId[] = [];
+      let docRevision = 1;
+      const paramValues: Record<string, number | boolean> = { steerResponsiveness: 1.8 };
+      const now = () => new Date().toISOString();
+
+      const makeCreatorSnapshot = () => ({
+        projectId: "ux-proj-1",
+        projectSessionId: session,
+        projectSessionEpoch: 1,
+        documentRevision: docRevision,
+        activeRuntimeRevision: docRevision,
+        lastStageAckRevision: docRevision,
+        dirty: docRevision > 1,
+        canUndo: recipeHistory.length > 0,
+        canRedo: redoRecipes.length > 0,
+        undoCount: recipeHistory.length,
+        redoCount: redoRecipes.length,
+        lastCheckpointId: "chk-v1-ux",
+        documentView: {
+          schemaVersion: 1,
+          projectId: "ux-proj-1",
+          engineId: "three-3d",
+          skeletonId: "skyward-drift",
+          documentRevision: docRevision,
+          specs: [
+            {
+              key: "steerResponsiveness",
+              label: "转向灵敏度",
+              type: "number",
+              min: 0.5,
+              max: 4.0,
+              step: 0.1,
+              defaultValue: 1.8,
+              unit: "x",
+              category: "feel",
+            },
+          ],
+          values: { ...paramValues },
+          entities: [
+            {
+              entityId: "hero-kart",
+              sceneId: "track-1",
+              label: "主角卡丁车",
+              kind: "vehicle",
+              tuningKeys: ["steerResponsiveness"],
+              assetSlotId: null,
+              editableProps: [
+                {
+                  key: "color",
+                  label: "车身主色",
+                  group: "material",
+                  type: "color",
+                  defaultValue: "#2563eb",
+                  applyPolicy: "live",
+                },
+              ],
+              props: { color: "#2563eb" },
+            },
+            {
+              entityId: "world-art-recipe",
+              sceneId: "main",
+              label: "视觉家族 (ArtRecipe)",
+              kind: "art_recipe",
+              tuningKeys: [],
+              assetSlotId: null,
+              editableProps: [
+                {
+                  key: "artRecipeId",
+                  label: "视觉家族",
+                  group: "material",
+                  type: "string",
+                  options: recipes.map((r) => r.family),
+                  defaultValue: "kinetic-arcade-coastal",
+                  applyPolicy: "live",
+                },
+              ],
+              props: { artRecipeId: currentRecipeId },
+            },
+          ],
+          assetSlots: [],
+          cameraEntityId: "main-camera",
+        },
+      });
+
+      function changeRecipeHistory(redo: boolean) {
+        const from = redo ? redoRecipes : recipeHistory;
+        const to = redo ? recipeHistory : redoRecipes;
+        if (!redo) uxQa.artUndos += 1;
+        const prev = from.pop() ?? "kinetic-arcade-coastal";
+        to.push(currentRecipeId);
+        currentRecipeId = prev;
+        docRevision += 1;
+        const opId = (redo ? "redo-" : "undo-") + docRevision;
+        return {
+          result: {
+            status: "accepted",
+            operationId: opId,
+            normalizedPatch: { artRecipeId: prev },
+            impactScope: "object_prop",
+            documentRevision: docRevision,
+            requiresBuild: false,
+            applyPolicy: "live",
+          },
+          snapshot: makeCreatorSnapshot(),
+          appliedCommand: {
+            operationId: opId,
+            projectSessionEpoch: 1,
+            expectedDocumentRevision: docRevision - 1,
+            target: { kind: "material", entityId: "world-art-recipe" },
+            patch: { artRecipeId: prev },
+            applyPolicy: "live",
+            source: "undo_redo",
+          },
+        };
+      }
+
+      const makeProjectSnap = () => ({
+        projectSessionId: session,
+        project: {
+          projectId: "ux-proj-1",
+          name: "Coastal Kart",
+          engineId: "three-3d",
+          skeletonId: "skyward-drift",
+        },
+        workspaceDir: "/fixture/coastal-kart",
+        pointers: { previewRev: 1, casVersion: 1, updatedAt: now() },
+        syncState: { syncedCasVersion: 1, pendingSyncSourceRev: null },
+        bootstrapState: "ready",
+        config: {
+          schemaVersion: 1,
+          specs: [
+            {
+              key: "steerResponsiveness",
+              label: "转向灵敏度",
+              type: "number",
+              min: 0.5,
+              max: 4.0,
+              step: 0.1,
+              defaultValue: 1.8,
+              unit: "x",
+              category: "feel",
+            },
+          ],
+          values: { ...paramValues },
+        },
+        assetsManifest: null,
+        constraints: null,
+        preview: null,
+        revisions: [
+          {
+            revision: 1,
+            parentRevision: null,
+            summary: "v1 playable",
+            sourceRev: "a".repeat(64),
+            artifactDigestHex: "b".repeat(64),
+            artifactDigestLabel: "bbbbbbbbbbbb",
+            evidenceId: "ev-1",
+            piActiveLeafId: null,
+            createdAt: now(),
+          },
+        ],
+        busyByOtherProcess: false,
+        needsRepair: false,
+        activeTurn: null,
+        costSummary: { totalInputTokens: 0, totalOutputTokens: 0, imageGenerations: 0, totalCostUsd: 0 },
+      });
+
+      const allFeedbacks: unknown[] = [];
+
+      Object.assign(window, {
+        uxQa,
+        pressmakeDesktop: {
+          onStudioEvent: () => () => {},
+          getDesktopInfo: async () => null,
+          getAiSettings: async () => ({
+            activeEngine: "codex-cli",
+            byok: { presetId: "openai", providerId: "openai", modelId: "gpt-4.1" },
+            codex: { enabled: false, modelId: "gpt-6.2-sol", imageGenerationEnabled: false, projectPermissions: {} },
+          }),
+          listConfiguredProviders: async () => [],
+          getByokPresets: async () => [],
+          listEngineCatalog: async () => [],
+          listManagedProjects: async () => [],
+          getProjectStorageStats: async () => null,
+          getProjectState: async () => (hasProject ? makeProjectSnap() : null),
+          getChatHistory: async () => ({ revision: 1, items: [] }),
+          getRevisionSummary: async () => ({ configValues: { ...paramValues } }),
+          startPreview: async () => ({
+            projectSessionId: session,
+            baseUrl: `${gameOrigin}/`,
+            origin: gameOrigin,
+            bridgeNonce: "ux-nonce",
+            revision: 1,
+            seed: 101,
+            sceneId: "track-1",
+          }),
+          getCreatorSessionState: async () => makeCreatorSnapshot(),
+          dispatchEditCommand: async ({
+            command,
+          }: {
+            command: { operationId: string; target: unknown; patch: Record<string, number | boolean>; source: string };
+          }) => {
+            uxQa.dispatchedEdits.push({
+              target: command.target,
+              patch: command.patch,
+              source: command.source,
+            });
+            for (const [k, v] of Object.entries(command.patch)) {
+              if (typeof v === "number" || typeof v === "boolean") paramValues[k] = v;
+            }
+            docRevision += 1;
+            return {
+              result: {
+                status: "accepted",
+                operationId: command.operationId,
+                normalizedPatch: command.patch,
+                impactScope: "declared_param",
+                documentRevision: docRevision,
+                requiresBuild: false,
+                applyPolicy: "live",
+              },
+              snapshot: makeCreatorSnapshot(),
+            };
+          },
+          ackStageRevision: async (req: { appliedRevision: number }) => ({
+            accepted: true,
+            ack: { ok: true, appliedRevision: req.appliedRevision, appliedProps: {}, applyPolicy: "live" },
+            snapshot: makeCreatorSnapshot(),
+          }),
+          undoEditCommand: async () => changeRecipeHistory(false),
+          redoEditCommand: async () => changeRecipeHistory(true),
+          listArtRecipes: async () => ({
+            defaultFamilyId: "sunlit-craft-ceramic",
+            recipes,
+          }),
+          applyArtRecipe: async ({ recipeId }: { recipeId: ArtRecipeFamilyId }) => {
+            uxQa.artApplies.push(recipeId);
+            recipeHistory.push(currentRecipeId);
+            redoRecipes.length = 0;
+            currentRecipeId = recipeId;
+            docRevision += 1;
+            const recipe = recipes.find((r) => r.family === recipeId) ?? recipes[0]!;
+            return {
+              result: {
+                status: "accepted",
+                operationId: `art-${docRevision}`,
+                normalizedPatch: { artRecipeId: recipeId },
+                impactScope: "object_prop",
+                documentRevision: docRevision,
+                requiresBuild: false,
+                applyPolicy: "live",
+              },
+              snapshot: makeCreatorSnapshot(),
+              recipe,
+              runtimeBinding: {},
+              entityId: "world-art-recipe",
+            };
+          },
+          runFeelABReplay: async (req: {
+            bookmarkId: string;
+            variantA: Record<string, number | boolean>;
+            variantB: Record<string, number | boolean>;
+          }) => {
+            uxQa.feelReplays.push(req);
+            return {
+              projectId: "ux-proj-1",
+              bookmarkId: req.bookmarkId,
+              bookmarkLabel: "核心动作主片段",
+              capabilityPack: "action-driving",
+              seed: 101,
+              totalTicks: 110,
+              wallClockMs: 1.8,
+              deterministic: true,
+              variantA: req.variantA,
+              variantB: req.variantB,
+              metrics: [
+                {
+                  key: "meanTurnRadiusMeters",
+                  labelZh: "平均过弯半径",
+                  unit: "m",
+                  valueA: 12.2,
+                  valueB: 9.8,
+                  delta: -2.4,
+                  betterDirection: "lower",
+                },
+                {
+                  key: "brakingDistanceMeters",
+                  labelZh: "制动距离",
+                  unit: "m",
+                  valueA: 8.4,
+                  valueB: 8.1,
+                  delta: -0.3,
+                  betterDirection: "lower",
+                },
+              ],
+              summaryZh: "已从固定书签完成 110 步无墙钟重放，检测到 2 项手感指标变化。",
+            };
+          },
+          getQualificationReport: async () => ({
+            schemaVersion: 1,
+            projectId: "ux-proj-1",
+            checkpointId: "v1",
+            layers: {
+              engineering_runnable: {
+                layer: "engineering_runnable",
+                status: "passed",
+                coverageScope: "browser_integration",
+                fullBrowserIntegrationVerified: true,
+                buildSucceeded: true,
+                assetIntegrityOk: true,
+                offlineCompliant: true,
+                hardDefects: [],
+                summary: "浏览器集成可运行已通过。",
+              },
+              explicit_requirements: {
+                layer: "explicit_requirements",
+                status: "passed",
+                requirements: [],
+                milestonesCovered: ["first_impression", "core_action", "restart_continue"],
+                milestonesFailed: [],
+                milestonesMissing: [],
+                summary: "核心显式需求已通过。",
+              },
+              target_device_budget: {
+                layer: "target_device_budget",
+                status: "unverified_on_target_device",
+                budgetCalibrationStatus: "provisional_pending_device_calibration",
+                perDevice: [
+                  {
+                    profileId: "desktop_baseline",
+                    status: "unverified_on_target_device",
+                    isRealTargetDevice: false,
+                    captureEnvironment: "desktop_dual_viewport",
+                    reasons: ["桌面视口模拟不代表真机通过"],
+                  },
+                  {
+                    profileId: "ios_safari_min",
+                    status: "unverified_on_target_device",
+                    isRealTargetDevice: false,
+                    captureEnvironment: "none",
+                    reasons: ["尚未在 iOS Safari 真机验证"],
+                  },
+                  {
+                    profileId: "android_chrome_min",
+                    status: "unverified_on_target_device",
+                    isRealTargetDevice: false,
+                    captureEnvironment: "none",
+                    reasons: ["尚未在 Android Chrome 真机验证"],
+                  },
+                ],
+                unverifiedProfiles: ["desktop_baseline", "ios_safari_min", "android_chrome_min"],
+                failedProfiles: [],
+                metricSeparationDisclaimers: ["rAF 回调节奏 ≠ GPU 渲染帧率"],
+                summary: "待真机验证",
+              },
+              human_preference: {
+                layer: "human_preference",
+                status: "unverified",
+                blindProtocolVerified: false,
+                participantCount: 0,
+                thresholdsMet: false,
+                reasons: ["待真人盲评"],
+                summary: "待真人盲评",
+              },
+            },
+            highQualityBadge: {
+              eligible: false,
+              label: "not_eligible",
+              blockingLayers: ["target_device_budget", "human_preference"],
+              honestSummary: "待真机验证与真人盲评",
+            },
+            generatedAt: now(),
+          }),
+          createStatefulShareBundle: async ({ channel }: { channel: "lan_qr" | "public_static" }) => {
+            uxQa.shareRequests.push({ channel });
+            if (channel === "public_static") {
+              throw new Error(
+                "public_static sharing requires explicit hosting provider credentials (Cloudflare Pages, GitHub Pages, or S3/R2).",
+              );
+            }
+            return {
+              sharePayload: {
+                schemaVersion: 1,
+                shareId: "share-lan-ux1",
+                projectId: "ux-proj-1",
+                projectTitle: "Coastal Kart",
+                channel: "lan_qr",
+                requiresCredentials: false,
+                hostingProvider: "lan-preview",
+                isPubliclyReachable: false,
+                shareCheckpointId: "chk-v1-ux",
+                documentRevision: docRevision,
+                artifactDigest: "b".repeat(64),
+                shareUrl: "http://192.168.1.50:43210/s/tok/?pm_share_chk=chk-v1-ux",
+                qrSvg: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect width="10" height="10" fill="#000"/></svg>',
+                targetDeviceProfile: "ios_safari_min",
+                honestChannelNotice: "Zero-config LAN QR preview (same Wi-Fi network only; not publicly reachable on the internet).",
+                createdAt: now(),
+              },
+              existingFeedbacks: allFeedbacks,
+            };
+          },
+          importShareFeedback: async ({ feedback }: { feedback: string }) => {
+            const parsed = typeof feedback === "string" ? JSON.parse(feedback) : feedback;
+            uxQa.importedFeedbackIds.push(parsed.feedbackId);
+            const stored = { feedback: parsed, shareChannel: "lan_qr", status: "open" };
+            allFeedbacks.push(stored);
+            return {
+              stored,
+              shareBindingStatus: "matched_registered_share",
+              focusedSceneId: parsed.sceneId,
+              focusedEntityId: parsed.entityId ?? null,
+              bookmarkId: parsed.replayBookmark.bookmarkId,
+              bookmarkTick: parsed.replayBookmark.tick,
+              bookmarkLabel: parsed.replayBookmark.label,
+              candidateEditableTargets: [
+                { kind: "material", key: "color", entityId: "hero-kart", label: "主角卡丁车 · 车身主色" },
+              ],
+              sessionSnapshot: makeCreatorSnapshot(),
+              allFeedbacks,
+            };
+          },
+          copyTextToClipboard: async () => ({ ok: true }),
+          setWindowTheme: async ({ theme }: { theme: string }) => ({ ok: true, theme }),
+          notifyTurnFinished: async () => ({ ok: true }),
+          captureStageFrame: async () => ({ dataUrl: null }),
+          listWorkspaceFiles: async () => [],
+          listExportTargetProfiles: async () => [],
+        },
+      });
+    },
+    { hasProject: opts.hasProject, gameOrigin: GAME_ORIGIN, session: SESSION, recipes: recipesPayload },
+  );
+
+  await page.goto(`${WORKBENCH_ORIGIN}/`);
+  await page.evaluate(() => (window as UxFixtureWindow).__PM_WORKBENCH_TEST__.waitForInit());
+  return { page, pageErrors, consoleErrors };
+}
+
+describe("Workbench Phase 2/3 Studio UX — Real Chromium Regression", () => {
+  it("shows the 1-line Fast Brief Bar on Welcome input without modal questionnaires and lets creators tweak ArtRecipe inline", async () => {
+    const { page: p, pageErrors, consoleErrors } = await openStudioUxWorkbench({ hasProject: false });
+
+    const briefBar = p.locator("#welcome-fast-brief-bar");
+    expect(await briefBar.isVisible()).toBe(false);
+
+    await p.locator("#inp-welcome-hero-idea").fill("做一款海边卡丁车漂移竞速，包含 6 条赛道，不要微交易");
+    await briefBar.waitFor({ state: "visible" });
+
+    const briefText = await briefBar.textContent();
+    expect(briefText).toContain("能力包组合");
+    expect(briefText).toContain("动作驾驶");
+    expect(briefText).toContain("识别 3 条需求");
+    expect(briefText).toContain("首版范围 vs 后续扩展");
+
+    // Scope details starts collapsed
+    expect(await briefBar.locator("details.pm-fast-brief-scope").evaluate((el: HTMLDetailsElement) => el.open)).toBe(false);
+
+    // Inline visual family tweak updates attribute without opening any modal
+    await briefBar.locator('[data-brief-recipe="atmospheric-twilight-noir"]').click();
+    await expect.poll(() =>
+      briefBar.locator(".pm-fast-brief-inner").getAttribute("data-art-recipe-family"),
+    ).toBe("atmospheric-twilight-noir");
+    expect(await page.locator("#inp-welcome-hero-idea").inputValue()).toContain("视觉偏好：氛围暮光剪影");
+
+    // Expand scope details cleanly
+    await briefBar.locator("summary.pm-fast-brief-scope-summary").click();
+    expect(await briefBar.locator("details.pm-fast-brief-scope").evaluate((el: HTMLDetailsElement) => el.open)).toBe(true);
+    expect(await briefBar.textContent()).toContain("阶段 2");
+
+    expect(pageErrors).toEqual([]);
+    expect(consoleErrors).toEqual([]);
+  });
+
+  it("keeps the stage and all four visual presets reachable at a narrow dark viewport", async () => {
+    const { page: p } = await openStudioUxWorkbench({ hasProject: true });
+    await p.setViewportSize({ width: 560, height: 760 });
+    await p.emulateMedia({ colorScheme: "dark" });
+    const dock = p.locator("#stage-art-recipe-bar");
+    await dock.waitFor({ state: "visible" });
+    const layout = await dock.evaluate((node) => {
+      const grid = node.querySelector(".pm-art-switcher-grid")!;
+      const stage = document.querySelector("iframe")!;
+      return {
+        dockWidth: node.clientWidth,
+        gridWidth: grid.clientWidth,
+        dockHeight: node.clientHeight,
+        stageHeight: stage.getBoundingClientRect().height,
+      };
+    });
+    expect(layout.gridWidth).toBeLessThanOrEqual(layout.dockWidth);
+    expect(layout.dockHeight).toBeLessThan(100);
+    expect(layout.stageHeight).toBeGreaterThan(0);
+    const lastPreset = dock.locator(".pm-art-card").last();
+    await lastPreset.scrollIntoViewIfNeeded();
+    expect(await lastPreset.isVisible()).toBe(true);
+  });
+
+  it("mounts ArtRecipe switcher, Feel A/B replay, 4-layer honest qualification, grouped exports, and share feedback reflow cleanly in Creator Mode", async () => {
+    const { page: p, pageErrors, consoleErrors } = await openStudioUxWorkbench({ hasProject: true });
+
+    // 1. ArtRecipe 4-family switcher visible right below stage in Creator Mode + Undo support
+    const artBar = p.locator("#stage-art-recipe-bar");
+    await artBar.waitFor({ state: "visible" });
+    expect(await artBar.locator(".pm-art-card").count()).toBe(4);
+    expect(await artBar.locator(".pm-art-swatch").count()).toBe(12);
+
+    await artBar.locator('[data-art-recipe-id="sunlit-craft-ceramic"]').click();
+    await expect.poll(() =>
+      artBar.locator('[data-art-recipe-id="sunlit-craft-ceramic"]').getAttribute("aria-pressed"),
+    ).toBe("true");
+    await expect.poll(() =>
+      p.evaluate(() => (window as UxFixtureWindow).uxQa.stageArtPatches.length),
+    ).toBe(1);
+
+    // Undo restores previous visual family
+    const undoBtn = artBar.locator('[data-art-action="undo"]');
+    expect(await undoBtn.isEnabled()).toBe(true);
+    await p.keyboard.press("ControlOrMeta+z");
+    await expect.poll(() =>
+      artBar.locator('[data-art-recipe-id="kinetic-arcade-coastal"]').getAttribute("aria-pressed"),
+    ).toBe("true");
+    await expect.poll(() =>
+      p.evaluate(() => (window as UxFixtureWindow).uxQa.stageArtPatches.map((patch) => patch.artRecipeId)),
+    ).toEqual(["sunlit-craft-ceramic", "kinetic-arcade-coastal"]);
+    await p.keyboard.press("ControlOrMeta+Shift+z");
+    await expect.poll(() =>
+      p.evaluate(() => (window as UxFixtureWindow).uxQa.stageArtPatches.map((patch) => patch.artRecipeId)),
+    ).toEqual(["sunlit-craft-ceramic", "kinetic-arcade-coastal", "sunlit-craft-ceramic"]);
+
+    // 2. Feel A/B zero-wall-clock replay inside 调手感 tab + EditCommand adoption
+    await p.locator('#stage-tabs [data-tab="tuning"]').click();
+    const feelPanel = p.locator("#studio-feel-ab-panel");
+    await feelPanel.waitFor({ state: "visible" });
+    await feelPanel.locator('[data-feel-action="run"]').click();
+    await expect.poll(() => feelPanel.textContent()).toContain("平均过弯半径");
+    expect(await feelPanel.textContent()).toContain("-2.4 m");
+
+    await feelPanel.locator('[data-feel-action="adopt"]').click();
+    await expect.poll(() =>
+      p.evaluate(() => (window as UxFixtureWindow).uxQa.dispatchedEdits.length),
+    ).toBe(1);
+
+    // 3. Publish popover -> 4-layer honest qualification -> grouped export modal & feedback reflow
+    await p.locator("#btn-export-zip").click();
+    const popQual = p.locator("#export-popover-qualification");
+    await popQual.waitFor({ state: "visible" });
+    const popQualText = await popQual.textContent();
+    expect(popQualText).toContain("工程可运行");
+    expect(popQualText).toContain("待真机验证");
+    expect(popQualText).toContain("待真人盲评");
+
+    await p.locator("#btn-open-share-feedback").click();
+    const modal = p.locator("#export-factory-modal");
+    await modal.waitFor({ state: "visible" });
+
+    // Detailed 4-layer honest qualification badges
+    const modalQualText = await p.locator("#export-modal-qualification").textContent();
+    expect(modalQualText).toContain("工程可运行");
+    expect(modalQualText).toContain("显式需求");
+    expect(modalQualText).toContain("目标设备");
+    expect(modalQualText).toContain("审美偏好");
+    expect(modalQualText).toContain("iOS Safari 真机：待真机验证");
+    expect(modalQualText).toContain("桌面视口模拟不代表手机真机通过");
+
+    // 3 core Web exports default expanded + advanced extensions & scaffolds default collapsed
+    const groupedPanel = p.locator("#export-grouped-panel");
+    expect(await groupedPanel.locator("[data-core-export-id]").count()).toBe(3);
+    const advDetails = groupedPanel.locator("#export-extensions-details");
+    expect(await advDetails.evaluate((el: HTMLDetailsElement) => el.open)).toBe(false);
+
+    // Expand advanced extensions -> verify explicit 脚手架 badges
+    await advDetails.locator("summary").click();
+    expect(await advDetails.evaluate((el: HTMLDetailsElement) => el.open)).toBe(true);
+    expect(await advDetails.locator(".pm-scaffold-tag").count()).toBeGreaterThanOrEqual(4);
+    expect(await advDetails.locator("[data-extension-target-id]").count()).toBe(14);
+    await advDetails.locator('[data-extension-target-id="mraid"]').click();
+    const selectedProfile = modal.locator("#sel-export-factory-target");
+    expect(await selectedProfile.inputValue()).toBe("mraid");
+    expect(await selectedProfile.evaluate((el: HTMLSelectElement) => getComputedStyle(el.selectedOptions[0]!).display))
+      .not.toBe("none");
+    expect(await modal.locator("#btn-export-factory-run").isEnabled()).toBe(true);
+
+    // 4. Stateful share bundle (LAN zero-config vs honest public_static credential requirement)
+    const fbPanel = p.locator("#studio-share-feedback-panel");
+    await fbPanel.locator('[data-share-action="generate"]').click();
+    await expect.poll(() => fbPanel.textContent()).toContain("LAN 免配置 · 仅限同 Wi-Fi");
+    expect(await fbPanel.locator(".pm-share-qr-thumb").isVisible()).toBe(true);
+
+    // Public static fails closed honestly when credentials are not configured
+    await fbPanel.locator('[data-share-channel="public_static"]').click();
+    await fbPanel.locator('[data-share-action="generate"]').click();
+    await expect.poll(() => fbPanel.textContent()).toContain("public_static sharing requires");
+
+    // Import stateful player feedback and locate hero-kart in stage object inspector
+    const feedbackPayload = {
+      schemaVersion: 1,
+      feedbackId: "fb-e2e-1",
+      shareId: "share-lan-ux1",
+      shareCheckpointId: "chk-v1-ux",
+      artifactDigest: "b".repeat(64),
+      sceneId: "track-1",
+      entityId: "hero-kart",
+      replayBookmark: {
+        schemaVersion: 1,
+        bookmarkId: "bm-turn-2",
+        label: "2号弯",
+        milestone: "core_action",
+        seed: 101,
+        rngState: 9,
+        tick: 42,
+        elapsedSec: 0.7,
+        documentRevision: 1,
+        paramValues: { steerResponsiveness: 1.8 },
+        entityProps: { "hero-kart": { color: "#2563eb" } },
+        moduleSnapshots: {},
+      },
+      deviceProfile: "ios_safari_min",
+      category: "feel_issue",
+      note: "2号弯转向略重且车身颜色偏暗",
+      submittedAt: new Date().toISOString(),
+    };
+    await fbPanel.locator("#inp-share-feedback-json").fill(JSON.stringify(feedbackPayload));
+    await fbPanel.locator('[data-feedback-action="import"]').click();
+    await expect.poll(() => fbPanel.textContent()).toContain("场景 track-1 · 对象 hero-kart · 书签 bm-turn-2 @t42");
+
+    // Locate object -> closes publish modal, selects hero-kart on stage, opens object inspector
+    await fbPanel.locator('[data-feedback-locate="fb-e2e-1"]').click();
+    await modal.waitFor({ state: "hidden" });
+    await p.locator("#stage-object-inspector").waitFor({ state: "visible" });
+    expect(await p.locator("#stage-object-inspector").textContent()).toContain("主角卡丁车");
+    await expect.poll(() =>
+      p.evaluate(() => (window as UxFixtureWindow).uxQa.selectedOnStage),
+    ).toContain("hero-kart");
+
+    expect(pageErrors).toEqual([]);
+    expect(consoleErrors).toEqual([]);
+  });
+});

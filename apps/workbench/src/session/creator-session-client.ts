@@ -1,4 +1,5 @@
 import type {
+  ArtRecipeFamilyId,
   CreatorCheckpointResult,
   CreatorSessionSnapshot,
   DispatchEditCommandResponse,
@@ -91,6 +92,13 @@ export class CreatorSessionClient {
 
   getSnapshot(): CreatorSessionSnapshot | null {
     return this.snapshot;
+  }
+
+  canEditLive(): boolean {
+    const project = this.opts.getProjectSnapshot();
+    return Boolean(project && this.isSupported() && this.opts.canEdit?.() !== false &&
+      this.snapshot?.projectSessionId === project.projectSessionId &&
+      this.snapshot.projectId === project.project.projectId);
   }
 
   async flushPendingEdits(): Promise<void> {
@@ -207,9 +215,10 @@ export class CreatorSessionClient {
 
   async syncStageProjection(projection: StageProjectionSnapshot): Promise<CreatorSessionSnapshot | null> {
     const projectSnap = this.opts.getProjectSnapshot();
-    if (!projectSnap || !this.isSupported() || projection.objects.length === 0) return this.snapshot;
+    if (!projectSnap || !this.isSupported() || this.opts.canEdit?.() === false ||
+        projection.objects.length === 0) return this.snapshot;
     if (!this.snapshot || this.boundSessionId !== projectSnap.projectSessionId) await this.syncFromProject(projectSnap);
-    if (!this.isCurrent(projectSnap) || !this.snapshot) return this.snapshot;
+    if (!this.isCurrent(projectSnap) || !this.snapshot || this.opts.canEdit?.() === false) return this.snapshot;
 
     const annotated = projection.objects.filter(
       (o) =>
@@ -269,6 +278,7 @@ export class CreatorSessionClient {
   ): Promise<StagePatchAck | null> {
     if (!this.isCurrent(projectSnap, sessionSnap.projectSessionEpoch) ||
         this.opts.stage.getBridgeMode() !== "connected") return null;
+    const mountGeneration = this.opts.stage.getMountGeneration?.();
 
     let stageAck: StagePatchAck | null = null;
     if (target.kind === "param") {
@@ -295,7 +305,8 @@ export class CreatorSessionClient {
       const res = await this.opts.stage.bridge.patchObject(entityId, normalizedPatch, meta);
       if (res) {
         stageAck = res.ack;
-      } else if (target.kind === "camera") {
+      } else if (target.kind === "camera" && this.isCurrent(projectSnap, sessionSnap.projectSessionEpoch) &&
+          mountGeneration === this.opts.stage.getMountGeneration?.()) {
         // Fallback for legacy templates exposing camera tuning parameters via pm:bridge:tune
         const tuningPatch: Record<string, number | boolean> = {};
         for (const [k, v] of Object.entries(normalizedPatch)) {
@@ -308,6 +319,7 @@ export class CreatorSessionClient {
       }
     }
 
+    if (mountGeneration !== this.opts.stage.getMountGeneration?.()) return null;
     if (stageAck && this.isCurrent(projectSnap, sessionSnap.projectSessionEpoch) && typeof this.opts.desktop.ackStageRevision === "function") {
       try {
         const acked = await this.opts.desktop.ackStageRevision({
@@ -435,6 +447,26 @@ export class CreatorSessionClient {
       ? this.dispatchEditLocked(options) : Promise.resolve({ ok: false, reason: "Project session changed" }));
   }
 
+  applyArtRecipe(recipeId: ArtRecipeFamilyId): Promise<ClientDispatchEditOutcome> {
+    const project = this.opts.getProjectSnapshot();
+    const clicked = this.snapshot;
+    return this.serialize(async () => {
+      if (!project || !clicked || !this.isCurrent(project, clicked.projectSessionEpoch) || !this.canEditLive()) {
+        return { ok: false, reason: "当前项目或舞台不可编辑" };
+      }
+      const apply = this.opts.desktop.applyArtRecipe;
+      if (!apply) return { ok: false, reason: "当前环境未接入视觉家族编辑" };
+      const response = await apply({
+        projectId: project.project.projectId,
+        projectSessionId: project.projectSessionId,
+        projectSessionEpoch: clicked.projectSessionEpoch,
+        expectedDocumentRevision: clicked.documentRevision,
+        recipeId,
+      });
+      return this.finishEdit(project, clicked, { kind: "material", entityId: response.entityId }, response);
+    });
+  }
+
   private async dispatchEditLocked(options: ClientDispatchEditOptions): Promise<ClientDispatchEditOutcome> {
     const projectSnap = this.opts.getProjectSnapshot();
     if (!projectSnap || !this.isSupported() || this.opts.canEdit?.() === false) {
@@ -444,7 +476,7 @@ export class CreatorSessionClient {
       await this.syncFromProject(projectSnap);
     }
     const current = this.snapshot;
-    if (!current || !this.isCurrent(projectSnap)) {
+    if (!current || !this.isCurrent(projectSnap) || this.opts.canEdit?.() === false) {
       return { ok: false, reason: "CreatorSession not initialized" };
     }
 
@@ -465,13 +497,27 @@ export class CreatorSessionClient {
         },
       });
 
-    const response = await sendWithRev(current);
-    if (!this.isCurrent(projectSnap, current.projectSessionEpoch)) {
+    return this.finishEdit(projectSnap, current, options.target, await sendWithRev(current));
+  }
+
+  private async finishEdit(
+    projectSnap: StudioProjectSnapshot,
+    current: CreatorSessionSnapshot,
+    target: EditCommandTarget | undefined,
+    response: DispatchEditCommandResponse,
+  ): Promise<ClientDispatchEditOutcome> {
+    if (!this.isCurrent(projectSnap, current.projectSessionEpoch) ||
+        response.snapshot.projectId !== projectSnap.project.projectId ||
+        response.snapshot.projectSessionId !== projectSnap.projectSessionId ||
+        response.snapshot.projectSessionEpoch !== current.projectSessionEpoch) {
       return { ok: false, reason: "Project session changed" };
+    }
+    if (this.snapshot && this.snapshot.documentRevision > response.snapshot.documentRevision) {
+      return { ok: false, reason: "A newer document revision is already loaded" };
     }
     this.setSnapshot(response.snapshot);
 
-    if (response.result.status !== "accepted" || !response.result.normalizedPatch) {
+    if (response.result.status !== "accepted" || !response.result.normalizedPatch || !target) {
       return {
         ok: false,
         result: response.result,
@@ -480,10 +526,10 @@ export class CreatorSessionClient {
       };
     }
 
-    const stageAck = await this.applyToLiveStageAndAck(
+    const stageAck = this.opts.canEdit?.() === false ? null : await this.applyToLiveStageAndAck(
       projectSnap,
       response.snapshot,
-      options.target,
+      target,
       response.result.normalizedPatch,
       {
         documentRevision: response.result.documentRevision,
@@ -492,6 +538,9 @@ export class CreatorSessionClient {
       },
     );
 
+    if (!this.isCurrent(projectSnap, current.projectSessionEpoch)) {
+      return { ok: false, reason: "Project session changed" };
+    }
     return {
       ok: true,
       result: response.result,
@@ -512,35 +561,13 @@ export class CreatorSessionClient {
     if (!projectSnap || typeof this.opts.desktop.undoEditCommand !== "function" || !this.snapshot) {
       return { ok: false, reason: "Nothing to undo" };
     }
+    const current = this.snapshot;
     const response = await this.opts.desktop.undoEditCommand({
       projectId: projectSnap.project.projectId,
       projectSessionId: projectSnap.projectSessionId,
-      projectSessionEpoch: this.snapshot.projectSessionEpoch,
+      projectSessionEpoch: current.projectSessionEpoch,
     });
-    if (this.opts.getProjectSnapshot()?.projectSessionId !== projectSnap.projectSessionId) {
-      return { ok: false, reason: "Project session changed" };
-    }
-    this.setSnapshot(response.snapshot);
-    if (response.result.status !== "accepted" || !response.appliedCommand || !response.result.normalizedPatch) {
-      return {
-        ok: false,
-        result: response.result,
-        snapshot: response.snapshot,
-        ...(response.result.reason ? { reason: response.result.reason } : {}),
-      };
-    }
-    const stageAck = await this.applyToLiveStageAndAck(
-      projectSnap,
-      response.snapshot,
-      response.appliedCommand.target,
-      response.result.normalizedPatch,
-      {
-        documentRevision: response.result.documentRevision,
-        operationId: response.result.operationId,
-        applyPolicy: response.result.applyPolicy,
-      },
-    );
-    return { ok: true, result: response.result, snapshot: this.snapshot ?? response.snapshot, stageAck };
+    return this.finishEdit(projectSnap, current, response.appliedCommand?.target, response);
   }
 
   redo(): Promise<ClientDispatchEditOutcome> {
@@ -555,35 +582,13 @@ export class CreatorSessionClient {
     if (!projectSnap || typeof this.opts.desktop.redoEditCommand !== "function" || !this.snapshot) {
       return { ok: false, reason: "Nothing to redo" };
     }
+    const current = this.snapshot;
     const response = await this.opts.desktop.redoEditCommand({
       projectId: projectSnap.project.projectId,
       projectSessionId: projectSnap.projectSessionId,
-      projectSessionEpoch: this.snapshot.projectSessionEpoch,
+      projectSessionEpoch: current.projectSessionEpoch,
     });
-    if (this.opts.getProjectSnapshot()?.projectSessionId !== projectSnap.projectSessionId) {
-      return { ok: false, reason: "Project session changed" };
-    }
-    this.setSnapshot(response.snapshot);
-    if (response.result.status !== "accepted" || !response.appliedCommand || !response.result.normalizedPatch) {
-      return {
-        ok: false,
-        result: response.result,
-        snapshot: response.snapshot,
-        ...(response.result.reason ? { reason: response.result.reason } : {}),
-      };
-    }
-    const stageAck = await this.applyToLiveStageAndAck(
-      projectSnap,
-      response.snapshot,
-      response.appliedCommand.target,
-      response.result.normalizedPatch,
-      {
-        documentRevision: response.result.documentRevision,
-        operationId: response.result.operationId,
-        applyPolicy: response.result.applyPolicy,
-      },
-    );
-    return { ok: true, result: response.result, snapshot: this.snapshot ?? response.snapshot, stageAck };
+    return this.finishEdit(projectSnap, current, response.appliedCommand?.target, response);
   }
 
   async resolveAndDispatchNaturalLanguage(

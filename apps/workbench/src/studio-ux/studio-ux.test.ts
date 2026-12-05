@@ -1,0 +1,843 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  ART_RECIPE_FAMILY_IDS,
+  ART_RECIPE_PRESETS,
+  type ArtRecipeFamilyId,
+  type CreatorSessionSnapshot,
+  type DispatchEditCommandResponse,
+  type EditCommand,
+  type FixedVersionSharePayload,
+  type PlaytestShareFeedback,
+} from "@pressmake/protocol";
+import { CreatorSessionClient } from "../session/creator-session-client.js";
+import type { SingleStageController } from "../stage-controller.js";
+import type {
+  ExportTargetsGroupedResponse,
+  FastFirstPlayablePlanResponse,
+  FeelABReplayResponse,
+  FourLayerQualificationReportResponse,
+  ImportShareFeedbackResponse,
+  PressMakeDesktopBridge,
+  StudioProjectSnapshot,
+} from "../types.js";
+import { createArtRecipeSwitcher } from "./art-recipe-switcher.js";
+import { buildLocalFallbackFastPlan, createFastBriefBar } from "./fast-brief-bar.js";
+import { createFeelABPanel } from "./feel-ab-panel.js";
+import {
+  buildFallbackExportTargetsGrouped,
+  buildFallbackQualificationReport,
+  renderGroupedExportTargets,
+  renderQualificationBadges,
+} from "./qualification-badge.js";
+import { createShareFeedbackPanel } from "./share-feedback-panel.js";
+
+class FakeClassList {
+  private readonly classes = new Set<string>();
+  constructor(private readonly sync?: (cls: string) => void) {}
+  add(...tokens: string[]): void {
+    for (const t of tokens) if (t) this.classes.add(t);
+    this.flush();
+  }
+  remove(...tokens: string[]): void {
+    for (const t of tokens) this.classes.delete(t);
+    this.flush();
+  }
+  toggle(token: string, force?: boolean): boolean {
+    const next = force !== undefined ? force : !this.classes.has(token);
+    if (next) this.classes.add(token);
+    else this.classes.delete(token);
+    this.flush();
+    return next;
+  }
+  contains(token: string): boolean {
+    return this.classes.has(token);
+  }
+  setFromString(raw: string): void {
+    this.classes.clear();
+    for (const part of raw.split(/\s+/)) if (part) this.classes.add(part);
+  }
+  toString(): string {
+    return [...this.classes].join(" ");
+  }
+  private flush(): void {
+    this.sync?.(this.toString());
+  }
+}
+
+class FakeElement {
+  readonly tagName: string;
+  id = "";
+  private _className = "";
+  readonly classList: FakeClassList;
+  textContent: string | null = "";
+  title = "";
+  type = "";
+  value = "";
+  placeholder = "";
+  src = "";
+  alt = "";
+  min = "";
+  max = "";
+  step = "";
+  rows = 0;
+  readOnly = false;
+  disabled = false;
+  selected = false;
+  open = false;
+  readonly style: Record<string, string> = {};
+  readonly dataset: Record<string, string | undefined> = {};
+  readonly attrs = new Map<string, string>();
+  readonly children: FakeElement[] = [];
+  private readonly listeners = new Map<string, Array<(ev?: unknown) => void>>();
+
+  constructor(tag: string) {
+    this.tagName = tag.toUpperCase();
+    this.classList = new FakeClassList((cls) => {
+      this._className = cls;
+    });
+  }
+
+  get className(): string {
+    return this._className;
+  }
+
+  set className(val: string) {
+    this._className = val;
+    this.classList.setFromString(val);
+  }
+
+  setAttribute(name: string, value: string): void {
+    this.attrs.set(name, value);
+    if (name === "id") this.id = value;
+  }
+
+  getAttribute(name: string): string | null {
+    return this.attrs.get(name) ?? null;
+  }
+
+  append(...nodes: FakeElement[]): void {
+    this.children.push(...nodes);
+  }
+
+  appendChild(node: FakeElement): FakeElement {
+    this.children.push(node);
+    return node;
+  }
+
+  replaceChildren(...nodes: FakeElement[]): void {
+    this.children.length = 0;
+    this.children.push(...nodes);
+  }
+
+  addEventListener(type: string, fn: (ev?: unknown) => void): void {
+    const list = this.listeners.get(type) ?? [];
+    list.push(fn);
+    this.listeners.set(type, list);
+  }
+
+  removeEventListener(type: string, fn: (ev?: unknown) => void): void {
+    const list = this.listeners.get(type);
+    if (!list) return;
+    const idx = list.indexOf(fn);
+    if (idx >= 0) list.splice(idx, 1);
+  }
+
+  dispatch(type: string, ev?: unknown): void {
+    for (const fn of this.listeners.get(type) ?? []) fn(ev);
+  }
+
+  click(): void {
+    if (this.disabled) return;
+    this.dispatch("click");
+  }
+
+  focus(): void {
+    // no-op
+  }
+
+  findAll(predicate: (node: FakeElement) => boolean): FakeElement[] {
+    const out: FakeElement[] = [];
+    const visit = (node: FakeElement) => {
+      if (predicate(node)) out.push(node);
+      for (const child of node.children) visit(child);
+    };
+    visit(this);
+    return out;
+  }
+
+  allText(): string {
+    const parts: string[] = [];
+    const visit = (node: FakeElement) => {
+      if (node.textContent) parts.push(node.textContent);
+      for (const child of node.children) visit(child);
+    };
+    visit(this);
+    return parts.join(" ");
+  }
+}
+
+function makeProjectSnapshot(): StudioProjectSnapshot {
+  return {
+    projectSessionId: "sess-ux-1",
+    project: {
+      projectId: "proj-ux-1",
+      name: "Coastal Kart",
+      engineId: "three-3d",
+      skeletonId: "skyward-drift",
+      createdAt: "2026-12-01T00:00:00.000Z",
+    },
+    workspaceDir: "/workspace/coastal-kart",
+    pointers: {
+      previewRev: 1,
+      casVersion: 1,
+      workerEpoch: 1,
+      updatedAt: "2026-12-01T00:00:00.000Z",
+    },
+    syncState: { syncedCasVersion: 1, pendingSyncSourceRev: null },
+    bootstrapState: "ready",
+    config: {
+      schemaVersion: 1,
+      specs: [
+        {
+          key: "steerResponsiveness",
+          label: "转向灵敏度",
+          type: "number",
+          min: 0.5,
+          max: 4.0,
+          step: 0.1,
+          defaultValue: 1.8,
+          unit: "x",
+          category: "feel",
+        },
+      ],
+      values: { steerResponsiveness: 1.8 },
+    },
+    assetsManifest: null,
+    constraints: null,
+    preview: null,
+    revisions: [
+      {
+        revision: 1,
+        parentRevision: null,
+        projectId: "proj-ux-1",
+        commandId: "cmd-1",
+        sourceRev: "a".repeat(64),
+        artifactDigestHex: "b".repeat(64),
+        artifactDigestLabel: "bbbbbbbbbbbb",
+        evidenceId: "ev-1",
+        piActiveLeafId: null,
+        summary: "v1 playable",
+        createdAt: "2026-12-01T00:00:00.000Z",
+      },
+    ],
+    busyByOtherProcess: false,
+    needsRepair: false,
+    activeTurn: null,
+    costSummary: { totalInputTokens: 0, totalOutputTokens: 0, imageGenerations: 0, totalCostUsd: 0 },
+  } as unknown as StudioProjectSnapshot;
+}
+
+function makeCreatorSnap(overrides?: Partial<CreatorSessionSnapshot>): CreatorSessionSnapshot {
+  return {
+    projectId: "proj-ux-1",
+    projectSessionId: "sess-ux-1",
+    projectSessionEpoch: 2,
+    documentRevision: 1,
+    activeRuntimeRevision: 1,
+    lastStageAckRevision: 1,
+    dirty: false,
+    canUndo: false,
+    canRedo: false,
+    undoCount: 0,
+    redoCount: 0,
+    lastCheckpointId: "chk-v1-abc",
+    documentView: {
+      schemaVersion: 1,
+      projectId: "proj-ux-1",
+      engineId: "three-3d",
+      skeletonId: "skyward-drift",
+      documentRevision: 1,
+      specs: [
+        {
+          key: "steerResponsiveness",
+          label: "转向灵敏度",
+          type: "number",
+          min: 0.5,
+          max: 4.0,
+          step: 0.1,
+          defaultValue: 1.8,
+          unit: "x",
+          category: "feel",
+        },
+      ],
+      values: { steerResponsiveness: 1.8 },
+      entities: [
+        {
+          entityId: "hero-kart",
+          sceneId: "track-1",
+          label: "主角卡丁车",
+          kind: "vehicle",
+          tuningKeys: ["steerResponsiveness"],
+          assetSlotId: null,
+          editableProps: [
+            { key: "color", label: "车身主色", group: "material", type: "color", defaultValue: "#2563eb", applyPolicy: "live" },
+          ],
+          props: { color: "#2563eb" },
+        },
+        {
+          entityId: "world-art-recipe",
+          sceneId: "main",
+          label: "视觉家族 (ArtRecipe)",
+          kind: "art_recipe",
+          tuningKeys: [],
+          assetSlotId: null,
+          editableProps: [
+            {
+              key: "artRecipeId",
+              label: "视觉家族",
+              group: "material",
+              type: "string",
+              options: [...ART_RECIPE_FAMILY_IDS],
+              defaultValue: "kinetic-arcade-coastal",
+              applyPolicy: "live",
+            },
+          ],
+          props: { artRecipeId: "kinetic-arcade-coastal" },
+        },
+      ],
+      assetSlots: [],
+      cameraEntityId: "main-camera",
+    },
+    ...overrides,
+  };
+}
+
+describe("Workbench Phase 2/3 Modular Studio UX", () => {
+  beforeEach(() => {
+    vi.stubGlobal("document", {
+      createElement: (tag: string) => new FakeElement(tag),
+    });
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("1. FastBriefBar renders compact 1-line summary with lane, visual family override, explicit requirements count, and collapsible scope", async () => {
+    const container = new FakeElement("div");
+    const planSpy = vi.fn(async ({ prompt, preferredArtRecipeFamily }) =>
+      buildLocalFallbackFastPlan(prompt, preferredArtRecipeFamily),
+    );
+    const brief = createFastBriefBar({
+      container: container as unknown as HTMLElement,
+      desktop: { planFastFirstPlayable: planSpy },
+    });
+
+    await brief.updateForPrompt("做一款海边卡丁车漂移竞速，包含 6 条赛道，明确不要微交易");
+    expect(planSpy).toHaveBeenCalledTimes(1);
+    expect(container.classList.contains("hidden")).toBe(false);
+    const text = container.allText();
+    expect(text).toContain("能力包组合");
+    expect(text).toContain("动作驾驶");
+    expect(text).toContain("识别 3 条需求");
+    expect(text).toContain("首版范围 vs 后续扩展");
+
+    // Details section is collapsed by default (zero modal questionnaires!)
+    const details = container.findAll((n) => n.tagName === "DETAILS")[0]!;
+    expect(details.open).toBe(false);
+
+    // Click another visual family pill -> updates preference immediately
+    const noirBtn = container.findAll((n) => n.dataset.briefRecipe === "atmospheric-twilight-noir")[0]!;
+    noirBtn.click();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(brief.getSelectedRecipeFamily()).toBe("atmospheric-twilight-noir");
+    expect(planSpy).toHaveBeenLastCalledWith(
+      expect.objectContaining({ preferredArtRecipeFamily: "atmospheric-twilight-noir" }),
+    );
+  });
+
+  it("discards a prior brief while the next input is still debouncing and after cancellation", async () => {
+    const container = new FakeElement("div");
+    const input = new FakeElement("textarea");
+    let finish!: (plan: FastFirstPlayablePlanResponse) => void;
+    const onPlanReady = vi.fn();
+    const brief = createFastBriefBar({
+      container: container as unknown as HTMLElement,
+      inputEl: input as unknown as HTMLTextAreaElement,
+      desktop: { planFastFirstPlayable: () => new Promise((resolve) => { finish = resolve; }) },
+      onPlanReady,
+    });
+    input.value = "做海岸赛车";
+    const old = brief.updateForPrompt(input.value);
+    input.value = "做陶艺展台";
+    input.dispatch("input");
+    finish(buildLocalFallbackFastPlan("做海岸赛车"));
+    await expect(old).resolves.toBeNull();
+    expect(onPlanReady).not.toHaveBeenCalled();
+
+    const cancelled = brief.updateForPrompt(input.value);
+    brief.dispose();
+    finish(buildLocalFallbackFastPlan(input.value));
+    await expect(cancelled).resolves.toBeNull();
+    expect(input.value).toBe("做陶艺展台");
+  });
+
+  it("2. ArtRecipeSwitcher renders 4 curated visual family cards with swatches, applies via EditCommand, and supports undo", async () => {
+    const container = new FakeElement("section");
+    let currentSnap = makeCreatorSnap();
+    const projectSnap = makeProjectSnapshot();
+    const stageApplied: Array<{ recipeId: string; rev?: number }> = [];
+
+    const desktop = {
+      getCreatorSessionState: vi.fn(async () => currentSnap),
+      dispatchEditCommand: vi.fn(),
+      listArtRecipes: vi.fn(async () => ({
+        defaultFamilyId: "sunlit-craft-ceramic" as const,
+        recipes: ART_RECIPE_FAMILY_IDS.map((id) => ART_RECIPE_PRESETS[id]),
+      })),
+      applyArtRecipe: vi.fn(async ({ recipeId }: { recipeId: ArtRecipeFamilyId }) => {
+        const recipe = ART_RECIPE_PRESETS[recipeId];
+        const nextRev = currentSnap.documentRevision + 1;
+        currentSnap = makeCreatorSnap({
+          documentRevision: nextRev,
+          dirty: true,
+          canUndo: true,
+          undoCount: 1,
+          documentView: {
+            ...currentSnap.documentView,
+            documentRevision: nextRev,
+            entities: currentSnap.documentView.entities.map((e) =>
+              e.entityId === "world-art-recipe"
+                ? { ...e, props: { ...e.props, artRecipeId: recipeId } }
+                : e,
+            ),
+          },
+        });
+        return {
+          result: {
+            status: "accepted" as const,
+            operationId: "op-art-1",
+            normalizedPatch: { artRecipeId: recipeId },
+            impactScope: "object_prop" as const,
+            documentRevision: nextRev,
+            requiresBuild: false,
+            applyPolicy: "live" as const,
+          },
+          snapshot: currentSnap,
+          recipe,
+          runtimeBinding: {} as never,
+          entityId: "world-art-recipe" as const,
+        };
+      }),
+      undoEditCommand: vi.fn(async () => {
+        const nextRev = currentSnap.documentRevision + 1;
+        currentSnap = makeCreatorSnap({
+          documentRevision: nextRev,
+          dirty: false,
+          canUndo: false,
+          canRedo: true,
+          undoCount: 0,
+          redoCount: 1,
+        });
+        const appliedCommand: EditCommand = {
+          operationId: "undo-art-1",
+          projectSessionEpoch: 2,
+          expectedDocumentRevision: nextRev - 1,
+          target: { kind: "material", entityId: "world-art-recipe" },
+          patch: { artRecipeId: "kinetic-arcade-coastal" },
+          applyPolicy: "live",
+          source: "undo_redo",
+        };
+        return {
+          result: {
+            status: "accepted" as const,
+            operationId: "undo-art-1",
+            normalizedPatch: { artRecipeId: "kinetic-arcade-coastal" },
+            impactScope: "object_prop" as const,
+            documentRevision: nextRev,
+            requiresBuild: false,
+            applyPolicy: "live" as const,
+          },
+          snapshot: currentSnap,
+          appliedCommand,
+        };
+      }),
+      ackStageRevision: vi.fn(async (req) => ({
+        accepted: true,
+        ack: { ok: true, appliedRevision: req.appliedRevision, appliedProps: {}, applyPolicy: "live" as const },
+        snapshot: currentSnap,
+      })),
+    } as unknown as PressMakeDesktopBridge;
+
+    const stage = {
+      getBridgeMode: () => "connected",
+      bridge: {
+        patchObject: vi.fn(async (entityId: string, patch: Record<string, string>, opts?: { documentRevision?: number }) => {
+          expect(entityId).toBe("world-art-recipe");
+          const recipeId = patch.artRecipeId!;
+          stageApplied.push({ recipeId, ...(opts?.documentRevision !== undefined ? { rev: opts.documentRevision } : {}) });
+          return {
+            ok: true,
+            objectId: "world-art-recipe",
+            appliedKeys: ["artRecipeId"],
+            rejectedKeys: [],
+            props: { artRecipeId: recipeId },
+            appliedRevision: opts?.documentRevision ?? 2,
+            applyPolicy: "live" as const,
+            ack: {
+              ok: true,
+              appliedRevision: opts?.documentRevision ?? 2,
+              entityId: "world-art-recipe",
+              appliedProps: { artRecipeId: recipeId },
+              applyPolicy: "live" as const,
+            },
+          };
+        }),
+      },
+    } as unknown as SingleStageController;
+
+    const creatorSession = new CreatorSessionClient({
+      desktop,
+      stage,
+      getProjectSnapshot: () => projectSnap,
+    });
+    await creatorSession.syncFromProject(projectSnap);
+
+    const switcher = createArtRecipeSwitcher({
+      container: container as unknown as HTMLElement,
+      desktop,
+      creatorSession,
+      stage,
+      getProjectSnapshot: () => projectSnap,
+    });
+    await switcher.loadCatalog();
+
+    const cards = container.findAll((n) => Boolean(n.dataset.artRecipeId));
+    expect(cards).toHaveLength(4);
+    expect(cards.map((c) => c.dataset.artRecipeId)).toEqual([...ART_RECIPE_FAMILY_IDS]);
+    expect(container.findAll((n) => n.className === "pm-art-swatch")).toHaveLength(12);
+
+    // Switch to sunlit-craft-ceramic
+    const ceramicCard = cards.find((c) => c.dataset.artRecipeId === "sunlit-craft-ceramic")!;
+    ceramicCard.click();
+    await vi.waitFor(() => expect(switcher.getActiveFamilyId()).toBe("sunlit-craft-ceramic"));
+    expect(desktop.applyArtRecipe).toHaveBeenCalledWith(
+      expect.objectContaining({ projectId: "proj-ux-1", recipeId: "sunlit-craft-ceramic" }),
+    );
+    await vi.waitFor(() => expect(stageApplied.map((a) => a.recipeId)).toEqual(["sunlit-craft-ceramic"]));
+    expect(creatorSession.canUndoDraft()).toBe(true);
+
+    // Undo restores kinetic-arcade-coastal!
+    const undoBtn = container.findAll((n) => n.dataset.artAction === "undo")[0]!;
+    expect(undoBtn.disabled).toBe(false);
+    undoBtn.click();
+    await vi.waitFor(() => expect(switcher.getActiveFamilyId()).toBe("kinetic-arcade-coastal"));
+    expect(desktop.undoEditCommand).toHaveBeenCalledTimes(1);
+    await vi.waitFor(() => expect(stageApplied.map((a) => a.recipeId)).toEqual([
+      "sunlit-craft-ceramic", "kinetic-arcade-coastal",
+    ]));
+  });
+
+  it("3. FeelABPanel runs zero-wall-clock replay from fixed bookmark and adopts variant B via EditCommand", async () => {
+    const container = new FakeElement("section");
+    let currentSnap = makeCreatorSnap();
+    const projectSnap = makeProjectSnapshot();
+    const replayMock: FeelABReplayResponse = {
+      projectId: "proj-ux-1",
+      bookmarkId: "bm-core-action",
+      bookmarkLabel: "核心动作主片段",
+      capabilityPack: "action-driving",
+      seed: 101,
+      totalTicks: 110,
+      wallClockMs: 2.4,
+      deterministic: true,
+      variantA: { steerResponsiveness: 1.8 },
+      variantB: { steerResponsiveness: 2.4 },
+      metrics: [
+        { key: "meanTurnRadiusMeters", labelZh: "平均过弯半径", unit: "m", valueA: 12.4, valueB: 9.8, delta: -2.6, betterDirection: "lower" },
+        { key: "brakingDistanceMeters", labelZh: "制动距离", unit: "m", valueA: 8.1, valueB: 7.9, delta: -0.2, betterDirection: "lower" },
+      ],
+      summaryZh: "已从固定书签完成 110 步无墙钟重放，检测到 2 项手感指标变化。",
+    };
+
+    const dispatched: unknown[] = [];
+    const desktop = {
+      getCreatorSessionState: vi.fn(async () => currentSnap),
+      dispatchEditCommand: vi.fn(async ({ command }): Promise<DispatchEditCommandResponse> => {
+        dispatched.push(command);
+        currentSnap = makeCreatorSnap({
+          documentRevision: currentSnap.documentRevision + 1,
+          dirty: true,
+          canUndo: true,
+          undoCount: 1,
+        });
+        return {
+          result: {
+            status: "accepted",
+            operationId: command.operationId,
+            normalizedPatch: command.patch,
+            impactScope: "declared_param",
+            documentRevision: currentSnap.documentRevision,
+            requiresBuild: false,
+            applyPolicy: "live",
+          },
+          snapshot: currentSnap,
+        };
+      }),
+      runFeelABReplay: vi.fn(async (req: { variantB: Record<string, number> }) =>
+        ({ ...replayMock, variantB: req.variantB })),
+    } as unknown as PressMakeDesktopBridge;
+
+    const creatorSession = new CreatorSessionClient({
+      desktop,
+      stage: { getBridgeMode: () => "disconnected" } as unknown as SingleStageController,
+      getProjectSnapshot: () => projectSnap,
+    });
+    await creatorSession.syncFromProject(projectSnap);
+
+    const panel = createFeelABPanel({
+      container: container as unknown as HTMLElement,
+      desktop,
+      creatorSession,
+      getProjectSnapshot: () => projectSnap,
+    });
+    panel.render();
+
+    const runBtn = container.findAll((n) => n.dataset.feelAction === "run")[0]!;
+    runBtn.click();
+    await vi.waitFor(() => expect(panel.getLastResult()?.bookmarkId).toBe("bm-core-action"));
+
+    const text = container.allText();
+    expect(text).toContain("平均过弯半径");
+    expect(text).toContain("-2.6 m");
+    expect(text).toContain("制动距离");
+
+    const adoptBtn = container.findAll((n) => n.dataset.feelAction === "adopt")[0]!;
+    expect(adoptBtn.disabled).toBe(false);
+    adoptBtn.click();
+    await vi.waitFor(() => expect(dispatched).toHaveLength(1));
+    expect(dispatched[0]).toMatchObject({
+      target: { kind: "param", key: "steerResponsiveness" },
+      source: "slider",
+      projectSessionEpoch: 2,
+      expectedDocumentRevision: 1,
+    });
+
+    await panel.runComparison();
+    expect(panel.getLastResult()).not.toBeNull();
+    currentSnap = makeCreatorSnap({ documentRevision: currentSnap.documentRevision + 1 });
+    await creatorSession.syncFromProject(projectSnap);
+    await expect(panel.adoptVariantB()).resolves.toBe(false);
+    expect(dispatched).toHaveLength(1);
+  });
+
+  it("4. Qualification badges report 4 honest layers without fake 100-score, and grouped exports default-expand 3 core Web targets while collapsing scaffolds", () => {
+    const qualContainer = new FakeElement("section");
+    const report: FourLayerQualificationReportResponse = buildFallbackQualificationReport(makeProjectSnapshot());
+    renderQualificationBadges(qualContainer as unknown as HTMLElement, report, { variant: "detailed" });
+
+    const qualText = qualContainer.allText();
+    expect(qualText).toContain("工程可运行");
+    expect(qualText).toContain("显式需求");
+    expect(qualText).toContain("目标设备");
+    expect(qualText).toContain("审美偏好");
+    expect(qualText).toContain("待真机验证");
+    expect(qualText).toContain("待真人盲评");
+    // Must NEVER pretend desktop emulation passed mobile or display fake "100分" ship score!
+    expect(qualText).not.toContain("质量 100 分=放行");
+    const deviceLayer = qualContainer.findAll((n) => n.dataset.qualLayer === "target_device_budget")[0]!;
+    expect(deviceLayer.dataset.qualStatus).toBe("unverified_on_target_device");
+
+    // Grouped export targets
+    const exportContainer = new FakeElement("section");
+    const grouped: ExportTargetsGroupedResponse = buildFallbackExportTargetsGrouped();
+    const coreClicks: string[] = [];
+    const extClicks: string[] = [];
+    renderGroupedExportTargets(exportContainer as unknown as HTMLElement, grouped, {
+      engineId: "three-3d",
+      canExportBuilt: true,
+      onTriggerCoreTarget: (id) => coreClicks.push(id),
+      onSelectExtensionTarget: (id) => extClicks.push(id),
+    });
+
+    const coreCards = exportContainer.findAll((n) => Boolean(n.dataset.coreExportId));
+    expect(coreCards.map((c) => c.dataset.coreExportId)).toEqual([
+      "fixed-link-qr",
+      "itch-zip",
+      "single-file-html",
+    ]);
+
+    const advDetails = exportContainer.findAll((n) => n.id === "export-extensions-details")[0]!;
+    expect(advDetails.open).toBe(false); // Collapsed by default!
+    const scaffoldTags = advDetails.findAll((n) => n.className === "pm-scaffold-tag");
+    expect(scaffoldTags.length).toBeGreaterThanOrEqual(4);
+    expect(scaffoldTags.every((t) => t.textContent === "脚手架")).toBe(true);
+
+    coreCards[1]!.click();
+    expect(coreClicks).toEqual(["itch-zip"]);
+    const wechatChip = advDetails.findAll((n) => n.dataset.extensionTargetId === "wechat-minigame")[0]!;
+    wechatChip.click();
+    expect(extClicks).toEqual(["wechat-minigame"]);
+  });
+
+  it("5. ShareFeedbackPanel generates honest LAN share bundle, imports stateful feedback, locates entity, and dispatches targeted EditCommand fix", async () => {
+    const container = new FakeElement("section");
+    let currentSnap = makeCreatorSnap();
+    let projectSnap = makeProjectSnapshot();
+    const sharePayload: FixedVersionSharePayload = {
+      schemaVersion: 1,
+      shareId: "share-lan-1",
+      projectId: "proj-ux-1",
+      projectTitle: "Coastal Kart",
+      channel: "lan_qr",
+      requiresCredentials: false,
+      hostingProvider: "lan-preview",
+      isPubliclyReachable: false,
+      shareCheckpointId: "chk-v1-abc",
+      documentRevision: 1,
+      artifactDigest: "b".repeat(64),
+      shareUrl: "http://192.168.1.9:43210/s/tok/?pm_share_chk=chk-v1-abc",
+      qrSvg: "<svg xmlns='http://www.w3.org/2000/svg'></svg>",
+      targetDeviceProfile: "ios_safari_min",
+      honestChannelNotice: "Zero-config LAN QR preview (same Wi-Fi network only; not publicly reachable on the internet).",
+      createdAt: "2026-12-01T00:00:00.000Z",
+    };
+
+    const feedback: PlaytestShareFeedback = {
+      schemaVersion: 1,
+      feedbackId: "fb-turn2-1",
+      shareId: "share-lan-1",
+      shareCheckpointId: "chk-v1-abc",
+      artifactDigest: "b".repeat(64),
+      sceneId: "track-1",
+      entityId: "hero-kart",
+      replayBookmark: {
+        schemaVersion: 1,
+        bookmarkId: "bm-turn-2",
+        label: "2号弯入弯",
+        milestone: "core_action",
+        seed: 101,
+        rngState: 99,
+        tick: 42,
+        elapsedSec: 0.7,
+        documentRevision: 1,
+        paramValues: { steerResponsiveness: 1.8 },
+        entityProps: { "hero-kart": { color: "#2563eb" } },
+        moduleSnapshots: {},
+      },
+      deviceProfile: "ios_safari_min",
+      category: "feel_issue",
+      note: "2号弯 <em>转向重</em> & 车身颜色偏暗",
+      submittedAt: "2026-12-01T00:10:00.000Z",
+    };
+
+    const importResp: ImportShareFeedbackResponse = {
+      stored: { feedback, shareChannel: "lan_qr", status: "open" },
+      shareBindingStatus: "matched_registered_share",
+      focusedSceneId: "track-1",
+      focusedEntityId: "hero-kart",
+      bookmarkId: "bm-turn-2",
+      bookmarkTick: 42,
+      bookmarkLabel: "2号弯入弯",
+      candidateEditableTargets: [
+        { kind: "material", key: "color", entityId: "hero-kart", label: "主角卡丁车 · 车身主色" },
+      ],
+      sessionSnapshot: currentSnap,
+      allFeedbacks: [{ feedback, shareChannel: "lan_qr", status: "open" }],
+    };
+
+    const dispatched: unknown[] = [];
+    const located: unknown[] = [];
+
+    const desktop = {
+      getCreatorSessionState: vi.fn(async () => currentSnap),
+      dispatchEditCommand: vi.fn(async ({ command }): Promise<DispatchEditCommandResponse> => {
+        dispatched.push(command);
+        currentSnap = makeCreatorSnap({
+          documentRevision: currentSnap.documentRevision + 1,
+          dirty: true,
+          canUndo: true,
+        });
+        return {
+          result: {
+            status: "accepted",
+            operationId: command.operationId,
+            normalizedPatch: command.patch,
+            impactScope: "object_prop",
+            documentRevision: currentSnap.documentRevision,
+            requiresBuild: false,
+            applyPolicy: "live",
+          },
+          snapshot: currentSnap,
+        };
+      }),
+      createStatefulShareBundle: vi.fn(async () => ({
+        sharePayload,
+        existingFeedbacks: [],
+      })),
+      importShareFeedback: vi.fn(async () => importResp),
+    } as unknown as PressMakeDesktopBridge;
+
+    const creatorSession = new CreatorSessionClient({
+      desktop,
+      stage: { getBridgeMode: () => "disconnected" } as unknown as SingleStageController,
+      getProjectSnapshot: () => projectSnap,
+    });
+    await creatorSession.syncFromProject(projectSnap);
+
+    const panel = createShareFeedbackPanel({
+      container: container as unknown as HTMLElement,
+      desktop,
+      creatorSession,
+      getProjectSnapshot: () => projectSnap,
+      onLocateFeedbackTarget: (ctx) => located.push(ctx),
+    });
+    panel.render();
+
+    // Generate LAN share bundle
+    const genBtn = container.findAll((n) => n.dataset.shareAction === "generate")[0]!;
+    genBtn.click();
+    await vi.waitFor(() => expect(panel.getActiveShare()?.shareId).toBe("share-lan-1"));
+    expect(container.allText()).toContain("LAN 免配置 · 仅限同 Wi-Fi");
+
+    // Import stateful feedback JSON
+    await panel.importFeedbackText(JSON.stringify(feedback));
+    const renderedText = container.allText();
+    expect(renderedText).toContain("手感问题");
+    expect(renderedText).toContain(feedback.note);
+    expect(container.findAll((node) => node.tagName === "EM")).toHaveLength(0);
+    expect(renderedText).toContain("场景 track-1");
+    expect(renderedText).toContain("对象 hero-kart");
+    expect(renderedText).toContain("书签 bm-turn-2 @t42");
+
+    // Click locate object button
+    const locateBtn = container.findAll((n) => n.dataset.feedbackLocate === "fb-turn2-1")[0]!;
+    locateBtn.click();
+    expect(located).toHaveLength(1);
+    expect(located[0]).toMatchObject({ sceneId: "track-1", entityId: "hero-kart", bookmarkId: "bm-turn-2" });
+
+    // Apply targeted EditCommand fix directly from the feedback card
+    const fixInput = container.findAll((n) => n.dataset.feedbackFixInput === "fb-turn2-1")[0]!;
+    fixInput.value = "#ff6b35";
+    const fixBtn = container.findAll((n) => n.dataset.feedbackQuickFix === "fb-turn2-1")[0]!;
+    fixBtn.click();
+    await vi.waitFor(() => expect(dispatched).toHaveLength(1));
+    expect(dispatched[0]).toMatchObject({
+      target: { kind: "material", entityId: "hero-kart" },
+      patch: { color: "#ff6b35" },
+      source: "inspector",
+    });
+
+    let finishShare!: (response: { sharePayload: FixedVersionSharePayload; existingFeedbacks: [] }) => void;
+    vi.mocked(desktop.createStatefulShareBundle!).mockImplementationOnce(() =>
+      new Promise((resolve) => { finishShare = resolve; }));
+    const previous = panel.generateShareBundle();
+    projectSnap = { ...projectSnap, projectSessionId: "replacement-session" };
+    panel.reset();
+    finishShare({ sharePayload, existingFeedbacks: [] });
+    await expect(previous).resolves.toBeNull();
+    expect(panel.getActiveShare()).toBeNull();
+    expect(panel.getFeedbacks()).toHaveLength(0);
+  });
+});

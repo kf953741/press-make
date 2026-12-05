@@ -20,11 +20,13 @@ import {
 import {
   AckStageRevisionRequestSchema,
   AdoptInlineGeneratedImageRequestSchema,
+  ApplyArtRecipeRequestSchema,
   CancelActiveTurnRequestSchema,
   CheckWorkspacePixelArtRequestSchema,
   CompactChatSessionRequestSchema,
   ConvertBlendToGlbRequestSchema,
   CreateCreatorCheckpointRequestSchema,
+  CreateStatefulShareBundleRequestSchema,
   UseAssetFromLibraryRequestSchema,
   CreateProjectRequestSchema,
   DeleteProjectSkillRequestSchema,
@@ -44,14 +46,18 @@ import {
   GetChatHistoryRequestSchema,
   GetCreatorSessionStateRequestSchema,
   GetProjectStorageStatsRequestSchema,
+  GetQualificationReportRequestSchema,
   GetRevisionEvidenceRequestSchema,
   GetRevisionSummaryRequestSchema,
   GetShareSummaryRequestSchema,
   normalizeDeployedUrl,
   ImportLocalAssetRequestSchema,
+  ImportShareFeedbackRequestSchema,
+  ListExportTargetsGroupedRequestSchema,
   ListProjectSkillsRequestSchema,
   ListWorkspaceFilesRequestSchema,
   OpenProjectRequestSchema,
+  PlanFastFirstPlayableRequestSchema,
   ProcessWorkspaceImageRequestSchema,
   PruneProjectCacheRequestSchema,
   ReadWorkspaceFileRequestSchema,
@@ -61,6 +67,7 @@ import {
   ResetChatSessionRequestSchema,
   ResolveDeclaredNaturalLanguageEditRequestSchema,
   ResolveExternalWorkspaceChangesRequestSchema,
+  RunFeelABReplayRequestSchema,
   RunFullShipVerificationRequestSchema,
   STUDIO_ENGINE_CATALOG,
   SaveProjectSkillRequestSchema,
@@ -880,6 +887,53 @@ export function registerDesktopIpc(params: {
     const req = ResolveDeclaredNaturalLanguageEditRequestSchema.parse(rawReq);
     const projectSessionId = currentSessionFor(req);
     return params.worker.call("resolveDeclaredNaturalLanguageEdit", { ...req, projectSessionId }, 15_000);
+  });
+
+  handle(IPC_CHANNELS.planFastFirstPlayable, (_ev, rawReq) => {
+    const req = PlanFastFirstPlayableRequestSchema.parse(rawReq);
+    return params.worker.call("planFastFirstPlayable", req, 15_000);
+  });
+
+  handle(IPC_CHANNELS.listArtRecipes, () => params.worker.call("listArtRecipes", undefined, 15_000));
+
+  handle(IPC_CHANNELS.applyArtRecipe, (_ev, rawReq) => {
+    const req = ApplyArtRecipeRequestSchema.parse(rawReq);
+    const projectSessionId = currentSessionFor(req);
+    return params.worker.call("applyArtRecipe", { ...req, projectSessionId }, 30_000);
+  });
+
+  handle(IPC_CHANNELS.runFeelABReplay, (_ev, rawReq) => {
+    const req = RunFeelABReplayRequestSchema.parse(rawReq);
+    const projectSessionId = currentSessionFor(req);
+    return params.worker.call("runFeelABReplay", { ...req, projectSessionId }, 30_000);
+  });
+
+  handle(IPC_CHANNELS.getQualificationReport, (_ev, rawReq) => {
+    const req = GetQualificationReportRequestSchema.parse(rawReq);
+    const projectSessionId = currentSessionFor(req);
+    return params.worker.call("getQualificationReport", { ...req, projectSessionId }, 30_000);
+  });
+
+  handle(IPC_CHANNELS.listExportTargetsGrouped, (_ev, rawReq) => {
+    const req = ListExportTargetsGroupedRequestSchema.parse(rawReq);
+    return params.worker.call("listExportTargetsGrouped", req, 15_000);
+  });
+
+  handle(IPC_CHANNELS.createStatefulShareBundle, async (_ev, rawReq) => {
+    const req = CreateStatefulShareBundleRequestSchema.parse(rawReq);
+    const projectSessionId = currentSessionFor(req);
+    const configuredDeployProviders = await listDeployCredentialIds();
+    return params.worker.call(
+      "createStatefulShareBundle",
+      { ...req, projectSessionId, configuredDeployProviders },
+      30_000,
+    );
+  });
+
+  handle(IPC_CHANNELS.importShareFeedback, (_ev, rawReq) => {
+    const req = ImportShareFeedbackRequestSchema.parse(rawReq);
+    const projectSessionId = currentSessionFor(req);
+    return params.worker.call("importShareFeedback", { ...req, projectSessionId }, 30_000);
   });
 
   handle(IPC_CHANNELS.submitRollback, (_ev, rawReq) => {

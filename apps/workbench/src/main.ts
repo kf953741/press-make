@@ -14,6 +14,7 @@ import { createSkillsStudio } from "./skills-studio.js";
 import { SingleStageController } from "./stage-controller.js";
 import { createWorkbenchState, engineDisplayName, isBlankUninitializedProject } from "./state.js";
 import { createStreamView } from "./stream-view.js";
+import { createStudioUxCoordinator } from "./studio-ux/index.js";
 import { createTuningPanel } from "./tuning.js";
 import { createTurnController } from "./turns.js";
 import type { PreviewSessionInfo, StudioProjectSnapshot, WorkbenchTab, WorkbenchTheme } from "./types.js";
@@ -187,6 +188,8 @@ function startWorkbench(): void {
     stage,
     getProjectSnapshot: () => projectState.snapshot,
     canEdit: () => !isAnyWriteRunning() && !projectState.projectSwitching &&
+      !projectState.snapshot?.busyByOtherProcess && !projectState.snapshot?.needsRepair &&
+      !projectState.snapshot?.activeTurn &&
       !stageState.aiPreviewPending && !stage.getAbState()?.active &&
       !isSyncPendingSnapshot(projectState.snapshot) && Boolean(projectState.snapshot && isCurrentWorkspaceRevision(projectState.snapshot)) &&
       (!stage.getCurrentPreview() || (!stage.getCurrentPreview()?.isDraft && stage.getCurrentPreview()?.revision === projectState.snapshot?.pointers.previewRev)),
@@ -214,6 +217,7 @@ function startWorkbench(): void {
       if (baseValues[key] !== value) tuningState.dirtyKeys.add(key);
     }
     tuning.renderTuningPanel();
+    studioUx.renderAll();
     updateStatusChrome();
   });
 
@@ -223,10 +227,37 @@ function startWorkbench(): void {
   const assets = createAssetsWorkshop(context);
   const skills = createSkillsStudio(context);
   const revisions = createCodeDiff(context);
-  const exporter = createExportPopover(context);
+  const exporter = createExportPopover(context, () => studioUx.shareFeedbackPanel.generateShareBundle("lan_qr"));
   const stream = createStreamView(context);
   const turns = createTurnController(context);
   const settings = createSettingsModal(context);
+  const studioUx = createStudioUxCoordinator({
+    desktop,
+    creatorSession,
+    objectInspector,
+    stage,
+    getProjectSnapshot: () => projectState.snapshot,
+    getShareRevision: () => exporter.getExportTarget()?.revision || null,
+    getEffectiveParamValue: (key, fallback) =>
+      creatorSession.getEffectiveParamValue(
+        key,
+        tuningState.draftValues[key] ?? projectState.snapshot?.config?.values?.[key] ?? fallback,
+      ),
+    setActiveTab: (tab) => setActiveTab(tab),
+    closePublishModals: () => {
+      exporter.closeExportFactoryModal();
+      exporter.closeCloudPublishModal();
+    },
+    onStatusChange: () => {
+      tuning.renderTuningPanel();
+      updateStatusChrome();
+    },
+    onQualificationDirty: () => {
+      exporter.refreshStudioUxPublishSurfaces();
+    },
+    copyText: (text) => writeClipboardText(text),
+    showToast,
+  });
   controllersReady = true;
 
   let toastTimer: ReturnType<typeof setTimeout> | undefined;
@@ -503,6 +534,7 @@ function startWorkbench(): void {
 
   let promptDispatchWasBusy = false;
   function updateStatusChrome(): void {
+    if (controllersReady) studioUx.syncEditAvailability();
     syncRedoStackWithSnapshot();
     const promptDispatchBusy = isAnyWriteRunning() || projectState.projectSwitching ||
       Boolean(projectState.snapshot?.activeTurn || projectState.snapshot?.busyByOtherProcess) ||
@@ -697,6 +729,7 @@ function startWorkbench(): void {
     }
 
     projects.renderBlankStageBanner();
+    studioUx.syncProjectState(snap);
     settings.updateAiFooterChrome();
   }
 

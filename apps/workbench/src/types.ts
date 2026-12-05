@@ -4,23 +4,32 @@ import type {
   AiSettings,
   ArtDirection,
   ArtDirectionPresetId,
+  ArtRecipe,
+  ArtRecipeFamilyId,
   AssetsManifest,
   AudioPresetId,
   AudioAssetGenerationOutcome,
   CreatorCheckpointResult,
   CreatorSessionSnapshot,
+  DevicePerformanceBudgetEvaluation,
   DispatchEditCommandResponse,
   EditCommand,
   EditCommandApplyPolicy,
   EditCommandInput,
   EditPatchValue,
   EditablePropSpec,
+  FixedVersionSharePayload,
   ImageAssetGenerationOutcome,
   MediaOperationKind,
   Model3dGenerationOutcome,
   NaturalLanguageEditResolution,
+  PlaytestFeedbackCategory,
+  PlaytestShareFeedback,
+  ProjectedRuntimeArtRecipeBinding,
+  ShareDistributionChannel,
   SpeechAssetGenerationOutcome,
   StagePatchAck,
+  TargetDeviceProfileId,
   GlbRuntimeIntake,
   GlbRuntimeProfile,
   BuiltinProviderOverride,
@@ -809,6 +818,63 @@ export interface PressMakeDesktopBridge {
     selectedEntityId?: string | null;
     operationId?: string;
   }): Promise<NaturalLanguageEditResolution>;
+  planFastFirstPlayable?(req: {
+    prompt: string;
+    engineId?: "phaser-2d" | "three-3d" | "godot-4";
+    artDirectionHint?: string;
+    preferredArtRecipeFamily?: ArtRecipeFamilyId;
+    projectName?: string;
+  }): Promise<FastFirstPlayablePlanResponse>;
+  listArtRecipes?(): Promise<{
+    defaultFamilyId: ArtRecipeFamilyId;
+    recipes: readonly ArtRecipe[];
+  }>;
+  applyArtRecipe?(req: {
+    projectId: string;
+    projectSessionId?: string;
+    recipeId: ArtRecipeFamilyId;
+    operationId?: string;
+    projectSessionEpoch?: number;
+    expectedDocumentRevision?: number;
+  }): Promise<
+    DispatchEditCommandResponse & {
+      recipe: ArtRecipe;
+      runtimeBinding: ProjectedRuntimeArtRecipeBinding;
+      entityId: "world-art-recipe";
+    }
+  >;
+  runFeelABReplay?(req: {
+    projectId: string;
+    projectSessionId?: string;
+    bookmarkId: string;
+    variantA: Record<string, number | boolean>;
+    variantB: Record<string, number | boolean>;
+    seed?: number;
+    capabilityPack?: "action-driving" | "tactile-object-studio" | "rule-puzzle-mechanics";
+  }): Promise<FeelABReplayResponse>;
+  getQualificationReport?(req: {
+    projectId: string;
+    projectSessionId?: string;
+    revision?: number;
+  }): Promise<FourLayerQualificationReportResponse>;
+  listExportTargetsGrouped?(req?: {
+    engineId?: "phaser-2d" | "three-3d" | "godot-4";
+  }): Promise<ExportTargetsGroupedResponse>;
+  createStatefulShareBundle?(req: {
+    projectId: string;
+    projectSessionId?: string;
+    channel: ShareDistributionChannel;
+    revision?: number;
+    targetDeviceProfile?: TargetDeviceProfileId;
+  }): Promise<{
+    sharePayload: FixedVersionSharePayload;
+    existingFeedbacks: readonly StoredShareFeedbackEntry[];
+  }>;
+  importShareFeedback?(req: {
+    projectId: string;
+    projectSessionId?: string;
+    feedback: PlaytestShareFeedback | string;
+  }): Promise<ImportShareFeedbackResponse>;
   submitRollback(req: {
     projectId: string;
     projectSessionId: string;
@@ -1569,6 +1635,222 @@ export interface PressMakeDesktopBridge {
   getOnboardingCapabilities?: () => Promise<OnboardingCapabilitiesResponse>;
   onStudioEvent(callback: (ev: SequencedStudioEvent) => void): () => void;
   onMediaJobReady?(callback: (notice: WorkbenchMediaJobReadyNotice) => void): () => void;
+}
+
+export interface FastFirstPlayablePlanResponse {
+  schemaVersion: 1;
+  planningMode: "local_deterministic" | "light_remote_refined";
+  routingDurationMs: number;
+  engineId: "phaser-2d" | "three-3d" | "godot-4";
+  dimension: "2d" | "3d";
+  creationLane: "capability_composition" | "hybrid_new_rules" | "brand_new_rules";
+  laneReason: string;
+  matchedCapabilityPacks: readonly ("action-driving" | "tactile-object-studio" | "rule-puzzle-mechanics")[];
+  capabilityModules: readonly string[];
+  artRecipeFamily: ArtRecipeFamilyId;
+  artRecipe: ArtRecipe;
+  intentRecord: {
+    schemaVersion: 1;
+    rawPrompt: string;
+    normalizedTitle: string;
+    explicitRequirements: readonly {
+      id: string;
+      category: string;
+      text: string;
+      mustPreserve: true;
+      deliveredInFirstPlayable: boolean;
+      deferredPhaseNote?: string;
+    }[];
+    firstPlayableScope: {
+      summary: string;
+      coreAction: string;
+      primaryOutcome: string;
+      errorRecoveryPath: string;
+      restartPath: string;
+      estimatedFirstPlayableSec: number;
+      milestones: readonly string[];
+    };
+    stagedDelivery: {
+      hasDeferredExplicitScope: boolean;
+      firstPlayableDeliverables: readonly string[];
+      deferredPhases: readonly {
+        phase: number;
+        title: string;
+        preservedRequirementIds: readonly string[];
+        deliverables: readonly string[];
+        reason: string;
+      }[];
+    };
+    followUpSuggestions: readonly string[];
+  };
+  deferredAsyncDoc: {
+    status: "deferred_async";
+    blocksFirstPlayable: false;
+    triggerPolicy: "after_first_playable_ready";
+    plannedSections: readonly string[];
+    reason: string;
+  };
+}
+
+export interface FeelMetricComparisonItem {
+  key: string;
+  labelZh: string;
+  unit: string;
+  valueA: number;
+  valueB: number;
+  delta: number;
+  betterDirection: "lower" | "higher" | "neutral";
+}
+
+export interface FeelABReplayResponse {
+  projectId: string;
+  bookmarkId: string;
+  bookmarkLabel: string;
+  capabilityPack: "action-driving" | "tactile-object-studio" | "rule-puzzle-mechanics";
+  seed: number;
+  totalTicks: number;
+  wallClockMs: number;
+  deterministic: true;
+  variantA: Record<string, number | boolean>;
+  variantB: Record<string, number | boolean>;
+  metrics: readonly FeelMetricComparisonItem[];
+  summaryZh: string;
+}
+
+export type QualificationLayerStatusView =
+  | "passed"
+  | "failed"
+  | "unverified"
+  | "unverified_on_target_device";
+
+export interface FourLayerQualificationReportResponse {
+  schemaVersion: 1;
+  projectId: string;
+  checkpointId?: string;
+  layers: {
+    engineering_runnable: {
+      layer: "engineering_runnable";
+      status: "passed" | "failed" | "unverified";
+      coverageScope: string;
+      fullBrowserIntegrationVerified: boolean;
+      buildSucceeded: boolean;
+      assetIntegrityOk: boolean;
+      offlineCompliant: boolean;
+      hardDefects: readonly string[];
+      summary: string;
+    };
+    explicit_requirements: {
+      layer: "explicit_requirements";
+      status: "passed" | "failed" | "unverified";
+      requirements: readonly {
+        requirementId: string;
+        text: string;
+        status: "verified" | "failed" | "unverified" | "deferred_staged";
+        reason: string;
+      }[];
+      milestonesCovered: readonly string[];
+      milestonesFailed: readonly string[];
+      milestonesMissing: readonly string[];
+      summary: string;
+    };
+    target_device_budget: {
+      layer: "target_device_budget";
+      status: QualificationLayerStatusView;
+      budgetCalibrationStatus: string;
+      perDevice: readonly {
+        profileId: TargetDeviceProfileId;
+        status: QualificationLayerStatusView;
+        isRealTargetDevice: boolean;
+        captureEnvironment: string;
+        reasons: readonly string[];
+      }[];
+      unverifiedProfiles: readonly TargetDeviceProfileId[];
+      failedProfiles: readonly TargetDeviceProfileId[];
+      metricSeparationDisclaimers: readonly string[];
+      summary: string;
+    };
+    human_preference: {
+      layer: "human_preference";
+      status: "passed" | "failed" | "unverified";
+      blindProtocolVerified: boolean;
+      participantCount: number;
+      thresholdsMet: boolean;
+      reasons: readonly string[];
+      summary: string;
+    };
+  };
+  highQualityBadge: {
+    eligible: boolean;
+    label: "high_quality_verified" | "not_eligible";
+    blockingLayers: readonly string[];
+    honestSummary: string;
+  };
+  generatedAt: string;
+}
+
+export interface CoreWebExportTargetItem {
+  id: "fixed-link-qr" | "itch-zip" | "single-file-html";
+  label: string;
+  labelZh: string;
+  format: "url_qr" | "zip" | "html";
+  surfaceTier: "core_web";
+  maturity: "production";
+  supportedEngines: readonly ("phaser-2d" | "three-3d" | "godot-4")[];
+  profileId?: string;
+  unsupportedEngineNotice?: string;
+}
+
+export interface QuarantinedExportProfileItem {
+  id: string;
+  label: string;
+  category: "playable-ad" | "platform" | "desktop";
+  format: "html" | "zip";
+  surfaceTier: "quarantined_extension";
+  maturity: "production" | "scaffold";
+  quarantineReason?: string;
+  outputKind?: "scaffold";
+  maxBytes: number;
+  supportedEngines: readonly ("phaser-2d" | "three-3d" | "godot-4")[];
+}
+
+export interface ExportTargetsGroupedResponse {
+  coreWeb: readonly CoreWebExportTargetItem[];
+  advancedExtensions: {
+    playableAds: readonly QuarantinedExportProfileItem[];
+    platformScaffolds: readonly QuarantinedExportProfileItem[];
+    desktopScaffolds: readonly QuarantinedExportProfileItem[];
+    all: readonly QuarantinedExportProfileItem[];
+  };
+  defaultExpandedGroups: readonly ["core_web"];
+  defaultCollapsedGroups: readonly ["advanced_extensions"];
+}
+
+export interface StoredShareFeedbackEntry {
+  feedback: PlaytestShareFeedback;
+  shareChannel: ShareDistributionChannel;
+  status: "open" | "imported" | "resolved" | "needs_followup";
+  telemetryEvaluation?: DevicePerformanceBudgetEvaluation;
+}
+
+export interface FeedbackEditableTargetHintItem {
+  kind: "param" | "entity_prop" | "camera" | "material";
+  key: string;
+  entityId?: string;
+  label: string;
+}
+
+export interface ImportShareFeedbackResponse {
+  stored: StoredShareFeedbackEntry;
+  shareBindingStatus: "matched_registered_share" | "unregistered_share_external";
+  focusedSceneId: string;
+  focusedEntityId: string | null;
+  bookmarkId: string;
+  bookmarkTick: number;
+  bookmarkLabel: string;
+  candidateEditableTargets: readonly FeedbackEditableTargetHintItem[];
+  telemetryEvaluation?: DevicePerformanceBudgetEvaluation;
+  sessionSnapshot: CreatorSessionSnapshot;
+  allFeedbacks: readonly StoredShareFeedbackEntry[];
 }
 
 export type PressMakeDesktopApi = PressMakeDesktopBridge;

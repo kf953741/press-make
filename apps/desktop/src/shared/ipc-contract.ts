@@ -75,6 +75,14 @@ export const IPC_CHANNELS = {
   redoEditCommand: "pressmake:redoEditCommand",
   createCreatorCheckpoint: "pressmake:createCreatorCheckpoint",
   resolveDeclaredNaturalLanguageEdit: "pressmake:resolveDeclaredNaturalLanguageEdit",
+  planFastFirstPlayable: "pressmake:planFastFirstPlayable",
+  listArtRecipes: "pressmake:listArtRecipes",
+  applyArtRecipe: "pressmake:applyArtRecipe",
+  runFeelABReplay: "pressmake:runFeelABReplay",
+  getQualificationReport: "pressmake:getQualificationReport",
+  listExportTargetsGrouped: "pressmake:listExportTargetsGrouped",
+  createStatefulShareBundle: "pressmake:createStatefulShareBundle",
+  importShareFeedback: "pressmake:importShareFeedback",
   submitRollback: "pressmake:submitRollback",
   importAndAdoptLocalAsset: "pressmake:importAndAdoptLocalAsset",
   submitAgentTurn: "pressmake:submitAgentTurn",
@@ -502,6 +510,14 @@ export interface MainToWorkerRpcRequest {
     | "redoEditCommand"
     | "createCreatorCheckpoint"
     | "resolveDeclaredNaturalLanguageEdit"
+    | "planFastFirstPlayable"
+    | "listArtRecipes"
+    | "applyArtRecipe"
+    | "runFeelABReplay"
+    | "getQualificationReport"
+    | "listExportTargetsGrouped"
+    | "createStatefulShareBundle"
+    | "importShareFeedback"
     | "submitRollback"
     | "importAndAdoptLocalAsset"
     | "submitAgentTurn"

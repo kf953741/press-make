@@ -11,6 +11,7 @@
 <div class="popover export-popover" id="exportPopover" role="group" aria-label="导出格式">
   <div class="export-target-label" id="export-target-label" aria-live="polite"></div>
   <div class="export-ship-check-banner hidden" id="export-ship-check-banner" role="status" aria-live="polite"></div>
+  <div class="pm-qual-popover-host hidden" id="export-popover-qualification" aria-live="polite"></div>
   <button class="export-menu-item" id="btn-export-verify-template" type="button" hidden>
     <strong>验收并生成 v1</strong>
     <span>生成可导出的版本；只在点击后运行验收</span>
@@ -67,6 +68,17 @@
       <span class="export-menu-copy">
         <strong>网页发布包 (.zip)</strong>
         <span>适合上传到 itch.io 或个人网站</span>
+      </span>
+    </span>
+  </button>
+  <button class="export-menu-item" id="btn-open-share-feedback" type="button">
+    <span class="export-menu-row">
+      <svg class="export-menu-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path>
+      </svg>
+      <span class="export-menu-copy">
+        <strong>发布资格、出口与玩家反馈…</strong>
+        <span>四层诚实资格 · 核心 Web 3 出口 · 真机扫码反馈回流</span>
       </span>
     </span>
   </button>
