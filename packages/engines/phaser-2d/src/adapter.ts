@@ -22,6 +22,7 @@ import {
 import {
   normalizeAndHashManifest,
   computeTrackedSourceDigest,
+  listTrackedSourceFiles,
   sha256FileStreaming,
   sha256Hex,
   captureBuildSourceSinglePass,
@@ -58,6 +59,50 @@ const DEFAULT_SCENE_BY_SKELETON: Record<string, string> = {
   "cozy-garden": "garden-glade",
 };
 const GAME_SDK_PACKAGE = "@pressmake/game-sdk";
+
+const fingerprintFileCache = new Map<string, { sig: string; sha256Hex: string }>();
+const fingerprintImmutableTreeCache = new Map<string, { sig: string; promise: Promise<string> }>();
+
+async function statSignature(targetPath: string): Promise<string> {
+  const st = await stat(targetPath);
+  return `${st.size}:${st.mtimeMs}:${st.ctimeMs}`;
+}
+
+async function cachedFileSha256(filePath: string): Promise<string> {
+  const sig = await statSignature(filePath);
+  const hit = fingerprintFileCache.get(filePath);
+  if (hit && hit.sig === sig) return hit.sha256Hex;
+  const { sha256Hex: digest } = await sha256FileStreaming(filePath);
+  fingerprintFileCache.set(filePath, { sig, sha256Hex: digest });
+  return digest;
+}
+
+async function cachedImmutableTreeSha256(rootDir: string, markerPaths: readonly string[]): Promise<string> {
+  const sig = (await Promise.all(markerPaths.map((p) => statSignature(p)))).join("|");
+  const hit = fingerprintImmutableTreeCache.get(rootDir);
+  if (hit && hit.sig === sig) return hit.promise;
+  const promise = computeTrackedSourceDigest(rootDir).catch((err) => {
+    if (fingerprintImmutableTreeCache.get(rootDir)?.promise === promise) {
+      fingerprintImmutableTreeCache.delete(rootDir);
+    }
+    throw err;
+  });
+  fingerprintImmutableTreeCache.set(rootDir, { sig, promise });
+  return promise;
+}
+
+async function cachedWorkspaceTreeSha256(rootDir: string): Promise<string> {
+  const files = await listTrackedSourceFiles(rootDir);
+  const entries = new Array<string>(files.length);
+  await runBoundedParallel(
+    files.map((rel, idx) => ({ rel, idx })),
+    16,
+    async ({ rel, idx }) => {
+      entries[idx] = `${rel}:${await cachedFileSha256(path.join(rootDir, rel))}`;
+    },
+  );
+  return sha256Hex(JSON.stringify(entries));
+}
 const GAME_SDK_IMPORTS = new Set([GAME_SDK_PACKAGE, `${GAME_SDK_PACKAGE}/multiplayer`, `${GAME_SDK_PACKAGE}/testing`]);
 const RESERVED_STATIC_ASSET_NAMES_LOWER = new Set(["main.js", "style.css"]);
 const BUILD_IO_CONCURRENCY = 8;
@@ -244,12 +289,15 @@ export class Phaser2DEngineAdapter implements EngineAdapter {
   }
 
   async getCompilationFingerprint(): Promise<string> {
+    const phaserRoot = path.join(this.engineNodeModules, "phaser");
+    const phaserDist = path.join(phaserRoot, "dist");
+    const gameSdkRoot = path.join(this.engineNodeModules, "@pressmake/game-sdk");
     const entries = await Promise.all([
-      sha256FileStreaming(fileURLToPath(import.meta.url)),
-      computeTrackedSourceDigest(path.join(this.engineNodeModules, "phaser", "dist")),
-      computeTrackedSourceDigest(path.join(this.engineNodeModules, "phaser")),
-      computeTrackedSourceDigest(path.join(this.engineNodeModules, "@pressmake/game-sdk", "dist")),
-      computeTrackedSourceDigest(path.join(this.engineNodeModules, "@pressmake/game-sdk")),
+      cachedFileSha256(fileURLToPath(import.meta.url)),
+      cachedFileSha256(path.join(phaserRoot, "package.json")),
+      cachedImmutableTreeSha256(phaserDist, [path.join(phaserRoot, "package.json"), phaserDist]),
+      cachedFileSha256(path.join(gameSdkRoot, "package.json")),
+      cachedWorkspaceTreeSha256(path.join(gameSdkRoot, "dist")),
     ]);
     return sha256Hex(JSON.stringify(entries));
   }

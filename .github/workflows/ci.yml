@@ -65,11 +65,11 @@ jobs:
 
             const platformShards = [
               { shard: "host-core", script: "test:ci:host-core" },
-              { shard: "host-templates", script: "test:ci:host-templates" },
               { shard: "playtest-core", script: "test:ci:playtest-core" },
               { shard: "workbench-cli", script: "test:ci:workbench-cli" },
             ];
             const heavyWebglShards = [
+              { shard: "host-templates", script: "test:ci:host-templates" },
               { shard: "host-warehouse", script: "test:ci:host-warehouse" },
               { shard: "playtest-pilots", script: "test:ci:playtest-pilots" },
             ];

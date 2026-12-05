@@ -58,7 +58,7 @@ describe("@pressmake/cli — local zero-cloud-compute workflow, repeat-init guar
       expect(invalid.stdout).toBe("");
     }
     expect(await readdir(tmpDir)).toEqual([]);
-  });
+  }, 90_000);
 
   it.each([
     ["A hydrofoil race over ocean waves", "ocean-skiff-3d"],

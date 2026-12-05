@@ -24,6 +24,7 @@ import {
 import {
   normalizeAndHashManifest,
   computeTrackedSourceDigest,
+  listTrackedSourceFiles,
   sha256FileStreaming,
   sha256Hex,
   captureBuildSourceSinglePass,
@@ -59,6 +60,50 @@ const ALLOWED_SKELETONS = new Set([
   "sand-kite-rescue",
   "toy-warehouse-night-race",
 ]);
+
+const fingerprintFileCache = new Map<string, { sig: string; sha256Hex: string }>();
+const fingerprintImmutableTreeCache = new Map<string, { sig: string; promise: Promise<string> }>();
+
+async function statSignature(targetPath: string): Promise<string> {
+  const st = await stat(targetPath);
+  return `${st.size}:${st.mtimeMs}:${st.ctimeMs}`;
+}
+
+async function cachedFileSha256(filePath: string): Promise<string> {
+  const sig = await statSignature(filePath);
+  const hit = fingerprintFileCache.get(filePath);
+  if (hit && hit.sig === sig) return hit.sha256Hex;
+  const { sha256Hex: digest } = await sha256FileStreaming(filePath);
+  fingerprintFileCache.set(filePath, { sig, sha256Hex: digest });
+  return digest;
+}
+
+async function cachedImmutableTreeSha256(rootDir: string, markerPaths: readonly string[]): Promise<string> {
+  const sig = (await Promise.all(markerPaths.map((p) => statSignature(p)))).join("|");
+  const hit = fingerprintImmutableTreeCache.get(rootDir);
+  if (hit && hit.sig === sig) return hit.promise;
+  const promise = computeTrackedSourceDigest(rootDir).catch((err) => {
+    if (fingerprintImmutableTreeCache.get(rootDir)?.promise === promise) {
+      fingerprintImmutableTreeCache.delete(rootDir);
+    }
+    throw err;
+  });
+  fingerprintImmutableTreeCache.set(rootDir, { sig, promise });
+  return promise;
+}
+
+async function cachedWorkspaceTreeSha256(rootDir: string): Promise<string> {
+  const files = await listTrackedSourceFiles(rootDir);
+  const entries = new Array<string>(files.length);
+  await runBoundedParallel(
+    files.map((rel, idx) => ({ rel, idx })),
+    16,
+    async ({ rel, idx }) => {
+      entries[idx] = `${rel}:${await cachedFileSha256(path.join(rootDir, rel))}`;
+    },
+  );
+  return sha256Hex(JSON.stringify(entries));
+}
 const DEFAULT_SCENE_BY_SKELETON: Record<string, string> = {
   blank: "main",
   "skyward-drift": "sky-archipelago",
@@ -310,14 +355,22 @@ export class Three3DEngineAdapter implements EngineAdapter {
   }
 
   async getCompilationFingerprint(): Promise<string> {
+    const threeRoot = path.join(this.engineNodeModules, "three");
+    const threePkg = path.join(threeRoot, "package.json");
+    const threeBuild = path.join(threeRoot, "build");
+    const threeJsm = path.join(threeRoot, "examples", "jsm");
+    const gameSdkRoot = path.join(this.engineNodeModules, "@pressmake/game-sdk");
+    const threeRuntimeRoot = path.join(this.engineNodeModules, "@pressmake/three-runtime");
+    const hasJsm = await stat(threeJsm).then((st) => st.isDirectory(), () => false);
     const entries = await Promise.all([
-      sha256FileStreaming(fileURLToPath(import.meta.url)),
-      computeTrackedSourceDigest(path.join(this.engineNodeModules, "three", "build")),
-      computeTrackedSourceDigest(path.join(this.engineNodeModules, "three")),
-      computeTrackedSourceDigest(path.join(this.engineNodeModules, "@pressmake/game-sdk", "dist")),
-      computeTrackedSourceDigest(path.join(this.engineNodeModules, "@pressmake/game-sdk")),
-      computeTrackedSourceDigest(path.join(this.engineNodeModules, "@pressmake/three-runtime", "dist")),
-      computeTrackedSourceDigest(path.join(this.engineNodeModules, "@pressmake/three-runtime")),
+      cachedFileSha256(fileURLToPath(import.meta.url)),
+      cachedFileSha256(threePkg),
+      cachedImmutableTreeSha256(threeBuild, [threePkg, threeBuild]),
+      hasJsm ? cachedImmutableTreeSha256(threeJsm, [threePkg, threeJsm]) : Promise.resolve("no-jsm"),
+      cachedFileSha256(path.join(gameSdkRoot, "package.json")),
+      cachedWorkspaceTreeSha256(path.join(gameSdkRoot, "dist")),
+      cachedFileSha256(path.join(threeRuntimeRoot, "package.json")),
+      cachedWorkspaceTreeSha256(path.join(threeRuntimeRoot, "dist")),
     ]);
     return sha256Hex(JSON.stringify(entries));
   }

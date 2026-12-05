@@ -1774,11 +1774,25 @@ describe("Step 1 E2E Pilots — Original Three.js 3D Foundation (Dual-Viewport C
       expect(initialSnap.objects.some((o) => o.assetSlotId === "hero-courier")).toBe(true);
 
       await page.locator("#btn-start").click();
+      const startTick = await page.evaluate(() =>
+        (window as unknown as { __PRESSMAKE__: { getSnapshot: () => { tick: number } } }).__PRESSMAKE__.getSnapshot().tick,
+      );
       await page.keyboard.down("ArrowRight");
       await page.keyboard.down("Space");
-      await page.waitForTimeout(450);
-      await page.keyboard.up("Space");
-      await page.keyboard.up("ArrowRight");
+      try {
+        // Wait by fixed simulation ticks (~0.45s at 60Hz) rather than wall-clock ms so software SwiftShader runs step identically.
+        await page.waitForFunction(
+          (targetTick: number) => {
+            const snap = (window as unknown as { __PRESSMAKE__?: { getSnapshot?: () => { tick?: number } } }).__PRESSMAKE__?.getSnapshot?.();
+            return typeof snap?.tick === "number" && snap.tick >= targetTick;
+          },
+          startTick + 27,
+          { timeout: 15_000 },
+        );
+      } finally {
+        await page.keyboard.up("Space").catch(() => {});
+        await page.keyboard.up("ArrowRight").catch(() => {});
+      }
 
       const afterMove = await page.evaluate(() =>
         (window as unknown as {

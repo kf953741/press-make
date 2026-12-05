@@ -179,6 +179,7 @@ const HARNESS_HTML = `<!doctype html>
 
         let settled = false;
         let retryTimer = null;
+        let latestAttempt = 0;
         const targetOrigin = url.origin;
         const overallTimer = setTimeout(() => {
           if (!settled) {
@@ -190,21 +191,33 @@ const HARNESS_HTML = `<!doctype html>
 
         const tryConnect = () => {
           if (settled || !iframe.contentWindow) return;
+          const attemptId = ++latestAttempt;
           const ch = new MessageChannel();
           const port = ch.port1;
           port.onmessage = (ev) => {
             const msg = ev.data;
             if (!msg || typeof msg !== "object") return;
             if (msg.type === "pm:bridge:projection") {
-              lastProjection = msg;
+              if (attemptId === latestAttempt) lastProjection = msg;
               return;
             }
-            if (msg.type === "pm:bridge:ready" && !settled) {
-              settled = true;
-              clearTimeout(overallTimer);
-              if (retryTimer) clearInterval(retryTimer);
+            if (msg.type === "pm:bridge:ready") {
+              // stage-bridge closes earlier ports whenever a later queued pm:bridge:connect arrives.
+              // Only bind activePort once the latest in-flight attempt answers so we never talk to a closed port.
+              if (attemptId < latestAttempt) {
+                try { port.onmessage = null; port.close(); } catch {}
+                return;
+              }
+              if (activePort && activePort !== port) {
+                try { activePort.onmessage = null; activePort.close(); } catch {}
+              }
               activePort = port;
-              resolve({ ready: msg });
+              if (!settled) {
+                settled = true;
+                clearTimeout(overallTimer);
+                if (retryTimer) clearInterval(retryTimer);
+                resolve({ ready: msg });
+              }
               return;
             }
             if (typeof msg.reqId === "string" && pendingReqs.has(msg.reqId)) {
@@ -229,7 +242,7 @@ const HARNESS_HTML = `<!doctype html>
 
         iframe.addEventListener("load", () => {
           setTimeout(tryConnect, 60);
-          retryTimer = setInterval(tryConnect, 120);
+          retryTimer = setInterval(tryConnect, 250);
         });
         host.appendChild(iframe);
       });
