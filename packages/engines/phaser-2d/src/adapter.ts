@@ -10,6 +10,7 @@ import {
   GameConfigSchema,
   type BuiltArtifact,
   type EngineAdapter,
+  type EngineCompileResult,
   type EngineEnvironmentStatus,
   type PlaytestProfile,
   type ProjectMeta,
@@ -224,6 +225,8 @@ function createConstrainedResolverPlugin(
 export class Phaser2DEngineAdapter implements EngineAdapter {
   readonly id = "phaser-2d" as const;
   readonly displayName = "Phaser 2D";
+  readonly compilerVersion = `esbuild@${esbuild.version}`;
+  readonly runtimePackVersion = "phaser-2d@0.1.0+game-sdk@0.1.0";
   private readonly templatesRoot: string;
   private readonly skillsRoot: string;
   private readonly engineNodeModules: string;
@@ -299,8 +302,7 @@ export class Phaser2DEngineAdapter implements EngineAdapter {
     }
   }
 
-  async validate(workspaceDir: string, limits: RunLimits): Promise<ValidationReport> {
-    const start = Date.now();
+  private async validateStructure(workspaceDir: string): Promise<ValidationIssue[]> {
     const issues: ValidationIssue[] = [];
 
     for (const rel of REQUIRED_FILES) {
@@ -342,6 +344,13 @@ export class Phaser2DEngineAdapter implements EngineAdapter {
       AssetsManifestSchema,
       issues,
     );
+
+    return issues;
+  }
+
+  async validate(workspaceDir: string, limits: RunLimits): Promise<ValidationReport> {
+    const start = Date.now();
+    const issues = await this.validateStructure(workspaceDir);
 
     if (issues.some((i) => i.severity === "error")) {
       return { ok: false, issues, durationMs: Date.now() - start };
@@ -530,6 +539,59 @@ export class Phaser2DEngineAdapter implements EngineAdapter {
       warnings,
       builtFromSourceRev,
     };
+  }
+
+  async validateAndBuild(
+    stagingDir: string,
+    outDir: string,
+    limits: RunLimits,
+  ): Promise<EngineCompileResult> {
+    const start = Date.now();
+    const issues = await this.validateStructure(stagingDir);
+    if (issues.some((i) => i.severity === "error")) {
+      return {
+        validation: { ok: false, issues, durationMs: Date.now() - start },
+        compilerVersion: this.compilerVersion,
+        runtimePackVersion: this.runtimePackVersion,
+      };
+    }
+
+    try {
+      const artifact = await this.build(stagingDir, outDir, limits);
+      return {
+        validation: { ok: true, issues, durationMs: Date.now() - start },
+        artifact,
+        compilerVersion: this.compilerVersion,
+        runtimePackVersion: this.runtimePackVersion,
+      };
+    } catch (err) {
+      if (limits.signal?.aborted) throw err;
+      const esbErr = err as {
+        errors?: Array<{ text: string; location?: { file?: string; line?: number } }>;
+      };
+      if (Array.isArray(esbErr.errors) && esbErr.errors.length > 0) {
+        for (const e of esbErr.errors) {
+          issues.push({
+            severity: "error",
+            code: "BUNDLE_ERROR",
+            message: e.text,
+            ...(e.location?.file ? { file: e.location.file } : {}),
+            ...(e.location?.line ? { line: e.location.line } : {}),
+          });
+        }
+      } else {
+        issues.push({
+          severity: "error",
+          code: "BUNDLE_ERROR",
+          message: err instanceof Error ? err.message : String(err),
+        });
+      }
+      return {
+        validation: { ok: false, issues, durationMs: Date.now() - start },
+        compilerVersion: this.compilerVersion,
+        runtimePackVersion: this.runtimePackVersion,
+      };
+    }
   }
 
   playtestProfile(project: ProjectMeta): PlaytestProfile {

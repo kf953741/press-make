@@ -424,6 +424,23 @@ export {
 } from "./game-shell.js";
 
 export {
+  applyCameraEditablePatch,
+  applyObject3dEditablePatch,
+  collectObjectMaterials,
+  extractCameraEditableState,
+  extractObject3dEditableState,
+  mergeEditablePropSpecs,
+  sanitizeRuntimePropPatch,
+  type RuntimeEditApplyPolicy,
+  type RuntimeEditablePropGroup,
+  type RuntimeEditablePropSpec,
+  type RuntimeEditablePropType,
+  type RuntimeEditablePropValue,
+  type RuntimeObjectPatchAck,
+  type RuntimeObjectPatchMeta,
+} from "./editable-props.js";
+
+export {
   createOriginalThreeGame,
   type OriginalGameConfigInput,
   type OriginalGameNormalizedRect,

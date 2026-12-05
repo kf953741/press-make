@@ -863,4 +863,120 @@ describe("createOriginalThreeGame", () => {
     expect(env.win.__PRESSMAKE__).toBe(previous);
     expect(env.rafQueue.size).toBe(0);
   });
+
+  it("exposes default editableProps for 3D objects and camera, hot-applies patches with Stage ACK without restarting mid-run", () => {
+    const env = createMockBrowserEnv();
+    const { renderer } = createMockWebGL2Renderer({ width: 960, height: 540, dpr: 1 });
+    let vaseMesh!: THREE.Mesh;
+    let resetCount = 0;
+
+    const game = createOriginalThreeGame<{ spinSpeed: number; chaseDistance: number }>({
+      container: env.container,
+      title: "Ceramic Live Edit",
+      config: {
+        specs: [
+          { key: "spinSpeed", type: "number", min: 0.2, max: 4, step: 0.2 },
+          { key: "chaseDistance", type: "number", min: 3, max: 12, step: 0.2 },
+        ],
+        values: { spinSpeed: 1, chaseDistance: 6 },
+      },
+      cameraEditableProps: [
+        { key: "chaseDistance", label: "镜头距离", group: "camera", type: "number", min: 3, max: 12, step: 0.2 },
+      ],
+      shellOptions: { renderer, width: 960, height: 540, cameraPosition: [0, 2.5, 6], cameraLookAt: [0, 0.5, 0], autoResize: false },
+      onInit(ctx) {
+        vaseMesh = new THREE.Mesh(
+          new THREE.CylinderGeometry(0.6, 0.8, 1.4, 16),
+          new THREE.MeshStandardMaterial({ color: "#c26d48", roughness: 0.7, metalness: 0.05 }),
+        );
+        vaseMesh.position.set(0, 0.7, 0);
+        ctx.scene.add(vaseMesh);
+        ctx.setFocalObject(vaseMesh);
+      },
+      onReset() {
+        resetCount += 1;
+      },
+      getState() {
+        return {
+          objects: [
+            {
+              objectId: "ceramic-vase",
+              kind: "prop",
+              label: "陶艺花瓶",
+              object3d: vaseMesh,
+              tuningKeys: ["spinSpeed"],
+              assetSlotId: "clay-vase-mesh",
+            },
+          ],
+        };
+      },
+    });
+
+    // Start playing and advance 10 ticks
+    game.start();
+    game.step(10);
+    const resetsBeforeEdit = resetCount;
+    expect(game.phase).toBe("playing");
+    expect(game.tick).toBe(10);
+
+    const projected = game.getProjectionObjects();
+    const vaseObj = projected.find((o) => o.objectId === "ceramic-vase");
+    const cameraObj = projected.find((o) => o.objectId === "main-camera");
+    expect(vaseObj?.editableProps?.map((p) => p.key)).toEqual(
+      expect.arrayContaining(["posX", "posY", "posZ", "scale", "color", "roughness", "metalness"]),
+    );
+    expect(vaseObj?.assetSlotId).toBe("clay-vase-mesh");
+    expect(vaseObj?.tuningKeys).toEqual(["spinSpeed"]);
+    expect(cameraObj?.editableProps?.map((p) => p.key)).toEqual(
+      expect.arrayContaining(["fov", "posY", "posZ", "chaseDistance"]),
+    );
+
+    // Hot-apply material + transform patch mid-run
+    const matAck = game.applyObjectPatch(
+      "ceramic-vase",
+      { color: "#3b82f6", roughness: 0.25, scale: 1.4, posX: 1.2 },
+      { documentRevision: 3, operationId: "op-vase-1" },
+    );
+    expect(matAck).toMatchObject({
+      ok: true,
+      operationId: "op-vase-1",
+      appliedRevision: 3,
+      entityId: "ceramic-vase",
+      applyPolicy: "live",
+      appliedProps: { color: "#3b82f6", roughness: 0.25, scale: 1.4, posX: 1.2 },
+    });
+    const mat = vaseMesh.material as THREE.MeshStandardMaterial;
+    expect(`#${mat.color.getHexString()}`).toBe("#3b82f6");
+    expect(mat.roughness).toBeCloseTo(0.25);
+    expect(vaseMesh.scale.x).toBeCloseTo(1.4);
+    expect(vaseMesh.position.x).toBeCloseTo(1.2);
+
+    // Hot-apply camera patch (also mirrors chaseDistance tuning key!)
+    const camAck = game.applyObjectPatch(
+      "main-camera",
+      { fov: 54, chaseDistance: 5.2 },
+      { documentRevision: 4, operationId: "op-cam-1" },
+    );
+    expect(camAck).toMatchObject({
+      ok: true,
+      appliedRevision: 4,
+      entityId: "main-camera",
+      appliedProps: { fov: 54, chaseDistance: 5.2 },
+    });
+    expect(game.camera.fov).toBe(54);
+    expect(game.getTuning().chaseDistance).toBe(5.2);
+    expect(game.getAppliedRevision()).toBe(4);
+
+    // Crucial invariant: mid-run edits did NOT restart or reset tick/phase!
+    expect(game.phase).toBe("playing");
+    expect(game.tick).toBe(10);
+    expect(resetCount).toBe(resetsBeforeEdit);
+
+    // Reject undeclared prop cleanly
+    const badAck = game.applyObjectPatch("ceramic-vase", { nonexistentProp: 42 }, { documentRevision: 5 });
+    expect(badAck.ok).toBe(false);
+    expect(badAck.appliedRevision).toBe(4);
+
+    game.dispose();
+  });
 });

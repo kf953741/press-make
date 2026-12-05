@@ -137,6 +137,12 @@ if (root) {
       tuningSpecs,
       getTuning: () => activeGame.getTuning(),
       onLiveTuningPatch: (patch) => activeGame.setTuning(patch),
+      onLiveObjectPatch: (objectId, patch, meta) =>
+        activeGame.applyObjectPatch(objectId, patch, {
+          ...(meta.documentRevision !== undefined ? { documentRevision: meta.documentRevision } : {}),
+          ...(meta.operationId ? { operationId: meta.operationId } : {}),
+          applyPolicy: meta.applyPolicy,
+        }),
       onRestart: (seed, autoPlay) => {
         activeGame.restart(seed, autoPlay ?? true);
       },
