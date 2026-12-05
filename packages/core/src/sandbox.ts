@@ -6,12 +6,20 @@ import { promisify } from "node:util";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { assertSafeRelativePosixPath } from "@pressmake/protocol";
+import { sha256Hex } from "@pressmake/protocol/node";
 
 export class SandboxViolationError extends Error {
   readonly code = "SANDBOX_VIOLATION" as const;
   constructor(message: string) {
     super(message);
     this.name = "SandboxViolationError";
+  }
+}
+
+export class WorkspaceFileHashConflictError extends Error {
+  constructor(relPath: string) {
+    super(`Workspace file changed: ${relPath}`);
+    this.name = "WorkspaceFileHashConflictError";
   }
 }
 
@@ -446,7 +454,12 @@ export async function ensureParentDirsNoSymlink(
 
 export interface RestrictedWorkspaceOps {
   readBytes(relPath: string, options?: { maxFileBytes: number; signal?: AbortSignal }): Promise<Buffer>;
-  writeBytes(relPath: string, bytes: Uint8Array, options?: { maxFileBytes: number; signal?: AbortSignal }): Promise<{ bytes: number }>;
+  writeBytes(relPath: string, bytes: Uint8Array, options?: {
+    maxFileBytes: number;
+    signal?: AbortSignal;
+    /** Null expects a missing file. An identical result is always safe to collect again. */
+    expectedBaseHash?: string | null;
+  }): Promise<{ bytes: number }>;
   statFile(relPath: string): Promise<{ bytes: number; identity: string }>;
   readText(relPath: string): Promise<string>;
   writeText(relPath: string, content: string): Promise<{ bytes: number }>;
@@ -496,7 +509,7 @@ export function createRestrictedWorkspaceOps(
 
   async function writeBytesUnlocked(
     relPath: string, bytes: Uint8Array, maxBytes = defaultMaxBytes,
-    signal?: AbortSignal,
+    signal?: AbortSignal, expectedBaseHash?: string | null,
   ): Promise<{ bytes: number }> {
     if (bytes.byteLength > maxBytes) {
       throw new SandboxViolationError(`Write exceeds size limit (${maxBytes} bytes): ${relPath}`);
@@ -543,7 +556,33 @@ export function createRestrictedWorkspaceOps(
       if (isOutsideRoot(relParent)) {
         throw new SandboxViolationError(`Parent directory escaped workspace root: ${relPath}`);
       }
-      await renameWithWindowsRetry(tmpPath, abs, signal);
+      if (expectedBaseHash !== undefined) {
+        const before = lstatSync(abs, { bigint: true, throwIfNoEntry: false });
+        const assertDestinationUnchanged = () => {
+          assertNoSymlinkPathSync(parentDir, { leaf: "directory" });
+          const current = lstatSync(abs, { bigint: true, throwIfNoEntry: false });
+          if (before?.ino !== current?.ino || before?.dev !== current?.dev || before?.size !== current?.size ||
+              before?.mtimeNs !== current?.mtimeNs || before?.ctimeNs !== current?.ctimeNs) {
+            throw new WorkspaceFileHashConflictError(relPath);
+          }
+        };
+        let currentHash: string | null = null;
+        try {
+          if (before) currentHash = sha256Hex(await readBytesUnlocked(relPath, maxBytes, signal));
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code === "ENOENT") throw new WorkspaceFileHashConflictError(relPath);
+          throw err;
+        }
+        if (currentHash !== expectedBaseHash) {
+          if (currentHash !== sha256Hex(bytes)) throw new WorkspaceFileHashConflictError(relPath);
+          assertDestinationUnchanged();
+          await unlink(tmpPath);
+          return { bytes: bytes.byteLength };
+        }
+        await renameWithWindowsRetry(tmpPath, abs, signal, assertDestinationUnchanged);
+      } else {
+        await renameWithWindowsRetry(tmpPath, abs, signal);
+      }
     } catch (err) {
       await unlink(tmpPath).catch(() => {});
       throw err;
@@ -565,7 +604,8 @@ export function createRestrictedWorkspaceOps(
 
     async writeBytes(relPath, bytes, opts) {
       const key = await lockKeyFor(relPath);
-      return withFileLock(key, () => writeBytesUnlocked(relPath, bytes, opts?.maxFileBytes, opts?.signal));
+      return withFileLock(key, () =>
+        writeBytesUnlocked(relPath, bytes, opts?.maxFileBytes, opts?.signal, opts?.expectedBaseHash));
     },
 
     async statFile(relPath) {
@@ -616,12 +656,12 @@ export function createRestrictedWorkspaceOps(
     async updateJsonFile<T>(relPath: string, transform: (parsed: unknown) => T | Promise<T>): Promise<T> {
       const key = await lockKeyFor(relPath);
       return withFileLock(key, async () => {
-        const raw = (await readBytesUnlocked(relPath)).toString("utf8");
-        const parsed: unknown = JSON.parse(raw);
+        const raw = await readBytesUnlocked(relPath);
+        const parsed: unknown = JSON.parse(raw.toString("utf8"));
         const updated = await transform(parsed);
         if (updated === undefined) return updated;
         const serialized = `${JSON.stringify(updated, null, 2)}\n`;
-        await writeBytesUnlocked(relPath, Buffer.from(serialized, "utf8"));
+        await writeBytesUnlocked(relPath, Buffer.from(serialized, "utf8"), defaultMaxBytes, undefined, sha256Hex(raw));
         return updated;
       });
     },

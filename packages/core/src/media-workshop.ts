@@ -2604,7 +2604,7 @@ function resolvePngOutput(raw: string | undefined, fallback: string, key: string
 
 type ImageWorkspaceOps = MinimalWorkspaceOps & Partial<Pick<RestrictedWorkspaceOps, "statFile" | "updateJsonFile">>;
 
-async function reconcileWrittenImages(
+export async function reconcileWrittenImages(
   ops: ImageWorkspaceOps, writtenPaths: string[], signal?: AbortSignal,
 ): Promise<void> {
   if (writtenPaths.length === 0 || !ops.statFile || !ops.updateJsonFile) return;

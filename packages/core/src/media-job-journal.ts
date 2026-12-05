@@ -3,12 +3,17 @@ import { mkdirSync } from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import {
+  MediaJobCheckpointSchema,
+  MediaJobCollectionOptionsSchema,
   MediaJobKindSchema,
   MediaJobRecordSchema,
   MediaJobStatusSchema,
   isValidSha256Hex,
   Model3dResumeSettingsSchema,
+  assertTrackedSourcePath,
   scrubMediaProviderText,
+  type MediaJobCheckpoint,
+  type MediaJobCollectionOptions,
   type MediaJobKind,
   type MediaJobRecord,
   type MediaJobStatus,
@@ -55,8 +60,15 @@ export interface MediaJobClaimInput {
   requestFingerprint: string;
   ownerPid?: number;
   operationScoped?: boolean;
+  initialStatus?: "claimed" | "queued";
   model3dResume?: Model3dResumeSettings;
+  collectionOptions?: MediaJobCollectionOptions;
   legacyRequestFingerprint?: string;
+}
+
+export interface RecordCheckpointInput {
+  checkpoint: MediaJobCheckpoint;
+  expectedVersion?: number;
 }
 
 export interface MediaJobClaimResult {
@@ -120,7 +132,7 @@ function sanitizeJsonValue(value: unknown): unknown {
     return value.map((item) => sanitizeJsonValue(item));
   }
   if (value && typeof value === "object") {
-    const out: Record<string, unknown> = {};
+    const out: Record<string, unknown> = Object.create(null);
     for (const [key, child] of Object.entries(value as Record<string, unknown>)) {
       if (FORBIDDEN_JSON_KEY_RE.test(key)) continue;
       out[scrubMediaProviderText(key)] = sanitizeJsonValue(child);
@@ -135,7 +147,7 @@ function sanitizeResultJson(raw: string): string {
     const parsed: unknown = JSON.parse(raw);
     return JSON.stringify(sanitizeJsonValue(parsed));
   } catch {
-    return scrubMediaProviderText(raw);
+    return JSON.stringify(scrubMediaProviderText(raw));
   }
 }
 
@@ -147,6 +159,14 @@ function requireNonEmpty(value: string, fieldName: string): string {
   return trimmed;
 }
 
+function requireSafeIdentity(value: string, fieldName: string): string {
+  const identity = requireNonEmpty(value, fieldName);
+  if (scrubMediaProviderText(identity) !== identity) {
+    throw new Error(`MediaJobJournal: ${fieldName} must not contain URLs or credentials`);
+  }
+  return identity;
+}
+
 function assertSafeProviderJobId(providerJobId: string): string {
   const trimmed = requireNonEmpty(providerJobId, "providerJobId");
   if (!/^(?:(?:preview|refine|image):)?[A-Za-z0-9_-]{1,200}$/.test(trimmed) || scrubMediaProviderText(trimmed) !== trimmed) {
@@ -156,7 +176,7 @@ function assertSafeProviderJobId(providerJobId: string): string {
 }
 
 function assertSafeLocalPath(localPath: string): string {
-  const trimmed = requireNonEmpty(localPath, "localPath");
+  const trimmed = requireSafeIdentity(localPath, "localPath");
   if (/^https?:\/\//i.test(trimmed)) {
     throw new Error("MediaJobJournal: localPath must be a local path, never a download URL");
   }
@@ -186,6 +206,8 @@ function mapJobRow(row: Record<string, unknown>): MediaJobRecord {
     previewProviderJobId: row.preview_provider_job_id ?? null,
     refineProviderJobId: row.refine_provider_job_id ?? null,
     model3dResume: typeof row.model3d_resume === "string" ? JSON.parse(row.model3d_resume) : null,
+    collectionOptions: typeof row.collection_options_json === "string" ? JSON.parse(row.collection_options_json) : null,
+    checkpoint: typeof row.checkpoint_json === "string" ? JSON.parse(row.checkpoint_json) : null,
     localPath: row.local_path === null || row.local_path === undefined ? null : String(row.local_path),
     contentHash: row.content_hash === null || row.content_hash === undefined ? null : String(row.content_hash),
     mediaType: row.media_type === null || row.media_type === undefined ? null : String(row.media_type),
@@ -312,6 +334,15 @@ export class MediaJobJournal {
             AND error_message NOT GLOB '*HTTP 422[),]*';
       `);
     });
+    this.runTransaction(() => {
+      const columns = this.db.prepare("PRAGMA table_info(media_jobs)").all();
+      if (!columns.some((column) => column.name === "collection_options_json")) {
+        this.db.exec(`ALTER TABLE media_jobs ADD COLUMN collection_options_json TEXT;`);
+      }
+      if (!columns.some((column) => column.name === "checkpoint_json")) {
+        this.db.exec(`ALTER TABLE media_jobs ADD COLUMN checkpoint_json TEXT;`);
+      }
+    });
   }
 
   private runTransaction<T>(fn: () => T): T {
@@ -397,18 +428,27 @@ export class MediaJobJournal {
   }
 
   claimSubmission(input: MediaJobClaimInput): MediaJobClaimResult {
-    const projectId = requireNonEmpty(input.projectId, "projectId");
+    const projectId = requireSafeIdentity(input.projectId, "projectId");
     const kind = MediaJobKindSchema.parse(input.kind);
     const providerId = scrubMediaProviderText(requireNonEmpty(input.providerId, "providerId"));
-    const providerAccountId = (input.providerAccountId ?? "default").trim() || "default";
+    const providerAccountId = requireSafeIdentity(input.providerAccountId?.trim() || "default", "providerAccountId");
     const model = scrubMediaProviderText(requireNonEmpty(input.model, "model"));
-    const idempotencyKey = requireNonEmpty(input.idempotencyKey, "idempotencyKey");
+    const idempotencyKey = requireSafeIdentity(input.idempotencyKey, "idempotencyKey");
     const requestFingerprint = input.requestFingerprint.trim();
     if (!isValidSha256Hex(requestFingerprint)) {
       throw new Error("MediaJobJournal: requestFingerprint must be a 64-char lowercase SHA-256 hex digest");
     }
     const ownerPid = normalizeOwnerPid(input.ownerPid);
-    const model3dResume = input.model3dResume ? Model3dResumeSettingsSchema.parse(input.model3dResume) : null;
+    const initialStatus: "claimed" | "queued" = input.initialStatus === "queued" ? "queued" : "claimed";
+    const model3dResume = input.model3dResume
+      ? Model3dResumeSettingsSchema.parse(sanitizeJsonValue(input.model3dResume))
+      : null;
+    if (input.collectionOptions?.outputPath !== undefined) {
+      assertTrackedSourcePath(requireSafeIdentity(input.collectionOptions.outputPath, "outputPath"));
+    }
+    const collectionOptions = input.collectionOptions
+      ? MediaJobCollectionOptionsSchema.parse(sanitizeJsonValue(input.collectionOptions))
+      : null;
 
     return this.runTransaction(() => {
       const existing = input.operationScoped
@@ -426,11 +466,13 @@ export class MediaJobJournal {
           model,
           idempotencyKey,
           requestFingerprint,
-          status: "claimed",
+          status: initialStatus,
           providerJobId: null,
           previewProviderJobId: null,
           refineProviderJobId: null,
           model3dResume,
+          collectionOptions,
+          checkpoint: null,
           localPath: null,
           contentHash: null,
           mediaType: null,
@@ -449,8 +491,9 @@ export class MediaJobJournal {
               job_id, project_id, kind, provider_id, provider_account_id, model,
               idempotency_key, request_fingerprint, status, provider_job_id,
               local_path, content_hash, media_type, cost_usd, confirmed_not_executed,
-              error_message, result_json, owner_pid, version, created_at, updated_at, model3d_resume
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, 0, 0, NULL, NULL, ?, ?, ?, ?, ?)`,
+              error_message, result_json, owner_pid, version, created_at, updated_at,
+              model3d_resume, collection_options_json, checkpoint_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, 0, 0, NULL, NULL, ?, ?, ?, ?, ?, ?, NULL)`,
           )
           .run(
             created.jobId,
@@ -467,6 +510,7 @@ export class MediaJobJournal {
             created.createdAt,
             created.updatedAt,
             model3dResume ? JSON.stringify(model3dResume) : null,
+            collectionOptions ? JSON.stringify(collectionOptions) : null,
           );
         return { action: "submit", job: created };
       }
@@ -476,7 +520,94 @@ export class MediaJobJournal {
         throw new MediaJobFingerprintMismatchError(idempotencyKey);
       }
 
-      return this.resolveExistingClaim(existing, now, ownerPid, model3dResume, requestFingerprint);
+      return this.resolveExistingClaim(
+        existing,
+        now,
+        ownerPid,
+        model3dResume,
+        requestFingerprint,
+        initialStatus,
+        collectionOptions,
+      );
+    });
+  }
+
+  /** Durably queue a media operation before issuing any remote provider request. */
+  enqueueSubmission(input: Omit<MediaJobClaimInput, "initialStatus">): MediaJobClaimResult {
+    return this.claimSubmission({ ...input, initialStatus: "queued" });
+  }
+
+  /** Atomically mark a queued job as actively dispatching right before calling the remote provider. */
+  transitionQueuedToClaimed(
+    jobId: string,
+    params: { expectedVersion: number; ownerPid?: number },
+  ): { claimed: boolean; job: MediaJobRecord } {
+    const ownerPid = normalizeOwnerPid(params.ownerPid);
+    return this.runTransaction(() => {
+      const existing = this.requireExistingJob(jobId);
+      if (existing.status !== "queued" || existing.version !== params.expectedVersion) {
+        return { claimed: false, job: existing };
+      }
+      const now = new Date().toISOString();
+      const nextVersion = existing.version + 1;
+      const res = this.db
+        .prepare(
+          `UPDATE media_jobs
+           SET status = 'claimed',
+               owner_pid = ?,
+               version = ?,
+               updated_at = ?
+           WHERE job_id = ? AND version = ? AND status = 'queued'`,
+        )
+        .run(ownerPid, nextVersion, now, existing.jobId, existing.version);
+      if (res.changes !== 1) {
+        return { claimed: false, job: this.getJob(jobId) ?? existing };
+      }
+      return {
+        claimed: true,
+        job: MediaJobRecordSchema.parse({
+          ...existing,
+          status: "claimed",
+          ownerPid,
+          version: nextVersion,
+          updatedAt: now,
+        }),
+      };
+    });
+  }
+
+  /** Persist an intermediate provider checkpoint (such as a Voxa3D export handle) with optimistic CAS. */
+  recordCheckpoint(jobId: string, params: RecordCheckpointInput): MediaJobRecord {
+    const parsedPatch = MediaJobCheckpointSchema.parse(sanitizeJsonValue(params.checkpoint));
+    return this.runTransaction(() => {
+      const existing = this.requireExistingJob(jobId, params.expectedVersion);
+      if (!canRecordProviderProgress(existing.status)) {
+        throw new MediaJobConflictError(`Cannot checkpoint media job "${jobId}" from ${existing.status}`);
+      }
+      const merged = MediaJobCheckpointSchema.parse({
+        ...(existing.checkpoint ?? {}),
+        ...parsedPatch,
+      });
+      const now = new Date().toISOString();
+      const nextVersion = existing.version + 1;
+      const res = this.db
+        .prepare(
+          `UPDATE media_jobs
+           SET checkpoint_json = ?,
+               version = ?,
+               updated_at = ?
+           WHERE job_id = ? AND version = ?`,
+        )
+        .run(JSON.stringify(merged), nextVersion, now, existing.jobId, existing.version);
+      if (res.changes !== 1) {
+        throw new MediaJobConflictError(`Concurrent modification on media job "${jobId}"`);
+      }
+      return MediaJobRecordSchema.parse({
+        ...existing,
+        checkpoint: merged,
+        version: nextVersion,
+        updatedAt: now,
+      });
     });
   }
 
@@ -491,20 +622,76 @@ export class MediaJobJournal {
   private resolveExistingClaim(
     existing: MediaJobRecord, now: string, ownerPid?: number,
     model3dResume?: Model3dResumeSettings | null, requestFingerprint = existing.requestFingerprint,
+    initialStatus: "claimed" | "queued" = "claimed",
+    collectionOptions?: MediaJobCollectionOptions | null,
   ): MediaJobClaimResult {
     if (existing.status === "completed") {
       return { action: "reuse_completed", job: existing };
     }
 
     if (existing.status === "submitted") {
-      return { action: "poll_remote", job: existing };
+      return { action: existing.ownerPid !== null && this.isPidAlive(existing.ownerPid) ? "in_progress" : "poll_remote", job: existing };
     }
 
     if (existing.status === "unknown_outcome") {
       if (existing.providerJobId) {
-        return { action: "poll_remote", job: existing };
+        return { action: existing.ownerPid !== null && this.isPidAlive(existing.ownerPid) ? "in_progress" : "poll_remote", job: existing };
       }
       return { action: "failed_terminal", job: existing };
+    }
+
+    if (existing.status === "queued") {
+      if (existing.ownerPid !== null && this.isPidAlive(existing.ownerPid)) {
+        return { action: "in_progress", job: existing };
+      }
+      if (ownerPid === undefined) {
+        this.db.prepare(`
+          UPDATE media_jobs SET status = 'failed', confirmed_not_executed = 1,
+            error_message = ?, owner_pid = NULL, version = version + 1, updated_at = ?
+          WHERE job_id = ? AND version = ? AND status = 'queued'
+        `).run("Previous owner exited before dispatch; retry generation with the same operation ID and inputs", now, existing.jobId, existing.version);
+        return { action: "failed_terminal", job: this.requireExistingJob(existing.jobId) };
+      }
+      const nextVersion = existing.version + 1;
+      const nextCollectionOptions = existing.collectionOptions ?? collectionOptions ?? null;
+      const res = this.db
+        .prepare(
+          `UPDATE media_jobs
+           SET status = ?,
+               owner_pid = ?,
+               model3d_resume = COALESCE(?, model3d_resume),
+               collection_options_json = ?,
+               request_fingerprint = ?,
+               version = ?,
+               updated_at = ?
+           WHERE job_id = ? AND version = ? AND status = 'queued'`,
+        )
+        .run(
+          initialStatus,
+          ownerPid,
+          model3dResume ? JSON.stringify(model3dResume) : null,
+          nextCollectionOptions ? JSON.stringify(nextCollectionOptions) : null,
+          requestFingerprint,
+          nextVersion,
+          now,
+          existing.jobId,
+          existing.version,
+        );
+      if (res.changes !== 1) {
+        const latest = this.getJob(existing.jobId) ?? existing;
+        return { action: "in_progress", job: latest };
+      }
+      const reclaimed = MediaJobRecordSchema.parse({
+        ...existing,
+        status: initialStatus,
+        ownerPid,
+        model3dResume: model3dResume ?? existing.model3dResume ?? null,
+        collectionOptions: nextCollectionOptions,
+        requestFingerprint,
+        version: nextVersion,
+        updatedAt: now,
+      });
+      return { action: "submit", job: reclaimed };
     }
 
     if (existing.status === "claimed") {
@@ -546,31 +733,46 @@ export class MediaJobJournal {
     // status === "failed"
     if (ownerPid !== undefined && existing.confirmedNotExecuted === true) {
       const nextVersion = existing.version + 1;
+      const nextCollectionOptions = existing.collectionOptions ?? collectionOptions ?? null;
       const res = this.db
         .prepare(
           `UPDATE media_jobs
-           SET status = 'claimed',
+           SET status = ?,
                owner_pid = ?,
                confirmed_not_executed = 0,
                error_message = NULL,
                provider_job_id = NULL,
                model3d_resume = ?,
+               collection_options_json = ?,
+               checkpoint_json = NULL,
                request_fingerprint = ?,
                version = ?,
                updated_at = ?
            WHERE job_id = ? AND version = ? AND status = 'failed' AND confirmed_not_executed = 1`,
         )
-        .run(ownerPid, model3dResume ? JSON.stringify(model3dResume) : null, requestFingerprint, nextVersion, now, existing.jobId, existing.version);
+        .run(
+          initialStatus,
+          ownerPid,
+          model3dResume ? JSON.stringify(model3dResume) : null,
+          nextCollectionOptions ? JSON.stringify(nextCollectionOptions) : null,
+          requestFingerprint,
+          nextVersion,
+          now,
+          existing.jobId,
+          existing.version,
+        );
       if (res.changes !== 1) {
         const latest = this.getJob(existing.jobId) ?? existing;
         return { action: "in_progress", job: latest };
       }
       const reclaimed = MediaJobRecordSchema.parse({
         ...existing,
-        status: "claimed",
+        status: initialStatus,
         ownerPid,
         providerJobId: null,
         model3dResume: model3dResume ?? null,
+        collectionOptions: nextCollectionOptions,
+        checkpoint: null,
         requestFingerprint,
         confirmedNotExecuted: false,
         errorMessage: null,
@@ -581,6 +783,23 @@ export class MediaJobJournal {
     }
 
     return { action: "failed_terminal", job: existing };
+  }
+
+  /** One live process may poll a remote task and perform its follow-up stages. */
+  claimRemoteProcessing(jobId: string, expectedVersion: number, ownerPid?: number): { claimed: boolean; job: MediaJobRecord } {
+    return this.runTransaction(() => {
+      const job = this.requireExistingJob(jobId);
+      if (job.version !== expectedVersion || !job.providerJobId ||
+          (job.status !== "submitted" && job.status !== "unknown_outcome") ||
+          (job.ownerPid !== null && this.isPidAlive(job.ownerPid))) {
+        return { claimed: false, job };
+      }
+      this.db.prepare(`
+        UPDATE media_jobs SET status = 'submitted', owner_pid = ?, error_message = NULL,
+          version = version + 1, updated_at = ? WHERE job_id = ? AND version = ?
+      `).run(normalizeOwnerPid(ownerPid), new Date().toISOString(), jobId, expectedVersion);
+      return { claimed: true, job: this.requireExistingJob(jobId) };
+    });
   }
 
   /** Claim the paid transition before making the refine POST. A crash leaves only the preview ID. */
@@ -630,9 +849,10 @@ export class MediaJobJournal {
     const providerJobId = assertSafeProviderJobId(params.providerJobId);
     return this.runTransaction(() => {
       const existing = this.requireExistingJob(jobId, params.expectedVersion);
-      if (existing.status === "completed") {
+      if (existing.status === "submitted" && existing.providerJobId === providerJobId) return existing;
+      if (existing.status !== "claimed") {
         throw new MediaJobConflictError(
-          `Cannot transition completed media job "${jobId}" back to submitted`,
+          `Cannot transition media job "${jobId}" from ${existing.status} to submitted`,
         );
       }
       const now = new Date().toISOString();
@@ -677,7 +897,7 @@ export class MediaJobJournal {
     if (!isValidSha256Hex(contentHash)) {
       throw new Error("MediaJobJournal: contentHash must be a 64-char lowercase SHA-256 hex digest");
     }
-    const mediaType = requireNonEmpty(params.mediaType, "mediaType");
+    const mediaType = requireSafeIdentity(params.mediaType, "mediaType");
     const localPath =
       params.localPath !== undefined ? assertSafeLocalPath(params.localPath) : undefined;
     const providerJobId =
@@ -695,6 +915,13 @@ export class MediaJobJournal {
 
     return this.runTransaction(() => {
       const existing = this.requireExistingJob(jobId, params.expectedVersion);
+      if (existing.status === "completed" &&
+          (existing.contentHash !== contentHash || existing.mediaType !== mediaType)) {
+        throw new MediaJobConflictError(`Cannot replace the artifact of completed media job "${jobId}"`);
+      }
+      if (existing.status !== "completed" && !canRecordProviderProgress(existing.status)) {
+        throw new MediaJobConflictError(`Cannot complete media job "${jobId}" from ${existing.status}`);
+      }
       const now = new Date().toISOString();
       const nextVersion = existing.version + 1;
       const nextLocalPath = localPath ?? existing.localPath;
@@ -761,9 +988,9 @@ export class MediaJobJournal {
 
     return this.runTransaction(() => {
       const existing = this.requireExistingJob(jobId, params.expectedVersion);
-      if (existing.status === "completed") {
+      if (!canRecordProviderProgress(existing.status)) {
         throw new MediaJobConflictError(
-          `Cannot transition completed media job "${jobId}" to unknown_outcome`,
+          `Cannot transition media job "${jobId}" from ${existing.status} to unknown_outcome`,
         );
       }
       const now = new Date().toISOString();
@@ -809,10 +1036,13 @@ export class MediaJobJournal {
 
     return this.runTransaction(() => {
       const existing = this.requireExistingJob(jobId, params.expectedVersion);
-      if (existing.status === "completed") {
+      if (!canRecordProviderProgress(existing.status) && !(existing.status === "queued" && confirmedNotExecuted)) {
         throw new MediaJobConflictError(
-          `Cannot transition completed media job "${jobId}" to failed`,
+          `Cannot transition media job "${jobId}" from ${existing.status} to failed`,
         );
+      }
+      if (confirmedNotExecuted && (providerJobId || existing.providerJobId || existing.previewProviderJobId || existing.refineProviderJobId)) {
+        throw new MediaJobConflictError(`Cannot mark submitted media job "${jobId}" as never executed`);
       }
       const now = new Date().toISOString();
       const nextVersion = existing.version + 1;
@@ -867,4 +1097,8 @@ export class MediaJobJournal {
     }
     return existing;
   }
+}
+
+function canRecordProviderProgress(status: MediaJobStatus): boolean {
+  return status === "claimed" || status === "submitted" || status === "unknown_outcome";
 }

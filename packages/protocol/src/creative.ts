@@ -324,35 +324,60 @@ const replayPoint = z.union([
 const replayKeyCode = z.string().regex(
   /^(Key[A-Z]|Digit[0-9]|Arrow(Left|Right|Up|Down)|Shift(Left|Right)|Control(Left|Right)|Alt(Left|Right)|Space|Enter)$/,
 );
+const replayMetricValue = z.union([z.string().max(120), z.boolean(), z.number().finite()]);
+const replayCondition = z.discriminatedUnion("operator", [
+  z.object({ operator: z.literal("eq"), metric: z.string().trim().min(1).max(80), value: replayMetricValue }).strict(),
+  z.object({ operator: z.literal("gte"), metric: z.string().trim().min(1).max(80), value: z.number().finite() }).strict(),
+  z.object({ operator: z.literal("lte"), metric: z.string().trim().min(1).max(80), value: z.number().finite() }).strict(),
+  z.object({ operator: z.literal("phase"), value: z.enum(["menu", "playing", "upgrade", "cleared", "failed", "paused"]) }).strict(),
+]);
+const replayUntil = z.object({
+  condition: replayCondition,
+  timeoutMs: z.number().int().min(100).max(5000),
+}).strict();
 const replayInput = z.discriminatedUnion("type", [
   z.object({ type: z.literal("tap"), at: replayPoint }).strict(),
+  z.object({ type: z.literal("wait"), until: replayUntil }).strict(),
   z.object({
     type: z.literal("drag"), from: replayPoint, to: replayPoint,
     holdMs: z.number().int().min(0).max(1500).optional(),
+    until: replayUntil.optional(),
   }).strict(),
   z.object({
     type: z.literal("key"),
     code: replayKeyCode,
     holdMs: z.number().int().min(0).max(1500).optional(),
+    until: replayUntil.optional(),
   }).strict(),
   z.object({
     type: z.literal("chord"),
     codes: z.array(replayKeyCode).min(1).max(4),
     holdMs: z.number().int().min(0).max(1500).optional(),
+    until: replayUntil.optional(),
   }).strict(),
   z.object({
     type: z.literal("multiTap"),
     points: z.array(replayPoint).min(1).max(3),
     holdMs: z.number().int().min(0).max(1500).optional(),
+    until: replayUntil.optional(),
   }).strict(),
-]);
+]).superRefine((input, ctx) => {
+  if ("holdMs" in input && input.holdMs !== undefined && input.until) {
+    ctx.addIssue({ code: "custom", message: "Use either a fixed holdMs or a bounded until condition" });
+  }
+});
+const replaySequence = z.array(replayInput).min(1).max(6).refine(
+  inputs => inputs.some(input => input.type !== "wait") &&
+    inputs.reduce((ms, input) => ms + ("until" in input ? input.until?.timeoutMs ?? 0 : 0), 0) <= 12_000,
+  "Replay requires a real input and allows at most 12000 ms of conditional waits",
+);
 export const ExperienceProbeSchema = z.object({
   action: z.string().trim().min(1).max(320),
   expected: z.string().trim().min(1).max(500),
-  metric: z.object({ name: z.string().trim().min(1).max(80), equals: z.union([z.string().max(120), z.boolean(), z.number().finite()]) }).strict().optional(),
+  metric: z.object({ name: z.string().trim().min(1).max(80), equals: replayMetricValue }).strict().optional(),
   settleMs: z.number().int().min(0).max(1500).optional(),
-  desktop: z.array(replayInput).min(1).max(6),
-  mobile: z.array(replayInput).min(1).max(6).refine(
+  desktop: replaySequence,
+  mobile: replaySequence.refine(
     inputs => inputs.every(input => input.type !== "key" && input.type !== "chord"),
     "Mobile replay requires touch inputs",
   ),
@@ -523,6 +548,18 @@ export const DirectorSpecSchema = z
   .strict();
 export type DirectorSpec = z.infer<typeof DirectorSpecSchema>;
 
+export const OriginalIdeaDirectionSchema = z.object({
+  dimension: z.enum(["2d", "3d"]),
+  gameplay: z.enum(["kart-racing", "road-racing", "water-racing", "other"]),
+  playerAction: z.string().trim().min(1),
+  outcome: z.string().trim().min(1),
+  requirements: z.array(z.string().trim().min(1)),
+  references: z.array(z.string().trim().min(1)),
+  title: z.string().trim().min(1).max(80),
+  directorSpec: DirectorSpecSchema,
+}).strict();
+export type OriginalIdeaDirection = z.infer<typeof OriginalIdeaDirectionSchema>;
+
 export function formatDirectorSpecPromptBlock(spec?: DirectorSpec | null): string {
   if (!spec) return "";
   const lines: string[] = [];
@@ -546,6 +583,8 @@ export function formatDirectorSpecPromptBlock(spec?: DirectorSpec | null): strin
 
 export interface DirectorPromptEnhancerParams {
   rawPrompt: string;
+  scope?: "first-playable";
+  preparingOriginal?: boolean;
   engineId?: string;
   projectName?: string;
   lookPreset?: string;
@@ -584,8 +623,11 @@ export function buildDirectorPromptEnhancerMessages(params: DirectorPromptEnhanc
   const raw = params.rawPrompt.trim();
   const hasCjk = /[\u4e00-\u9fff]/.test(raw);
   const engineId = params.engineId || "three-3d";
-  const engineHint =
-    engineId === "three-3d"
+  const firstPlayable = params.scope === "first-playable";
+  const kartBrief = firstPlayable && !params.preparingOriginal && /卡丁车|\bkarts?\b|\bkarting\b/i.test(raw);
+  const engineHint = params.preparingOriginal
+    ? "PressMake supports 2D Phaser, 3D Three.js, and Godot when explicitly requested. Describe production requirements and controls from the primary gameplay before a runtime is selected."
+    : engineId === "three-3d"
       ? "PressMake Three.js 3D TypeScript/Vite project with `@pressmake/three-runtime` (world-presentation, pixel-diorama, mirror-water, cel-material with optional halftone shadows, path-surface, terrain-surface, scene-dressing, hero-presentation, kart-drift-physics, rig-ik, stylized-vfx comic popups, vfx-audio) and real 3D `.glb` asset generation via Voxa3D/Tripo + Blender actor normalization."
       : engineId === "godot-4"
         ? "PressMake Godot 4.x GDScript project with Forward+ / Web gl_compatibility rendering, structured scenes, and real 2D/3D assets."
@@ -604,24 +646,47 @@ export function buildDirectorPromptEnhancerMessages(params: DirectorPromptEnhanc
       "). Preserve every specific character, art style, genre, negative constraint (e.g. 'no coastal', 'not dark night'), and gameplay fantasy the creator asked for — NEVER override or drift their theme.",
     "3. TARGET PRESSMAKE'S REAL STUDIO ARCHITECTURE: " + engineHint,
     "   - NEVER ask for 'one single self-contained HTML file', 'Three.js r128 from cdnjs', 'no external assets', or 'zero UI text / 18-second video only'. PressMake builds modular TypeScript/GDScript studio projects with real GLB/image assets, `src/config.json` live tuning sliders, desktop + mobile touch controls, and playable start/restart loops.",
+    ...(firstPlayable ? [
+      "FIRST PLAYABLE SCOPE: State the creator's explicit requirements and the director's proposed first playable scope separately. Honor explicit scope, art and gameplay requirements. For unspecified scope, make one complete, polished, replayable scenario with a clear action, feedback and outcome. Keep detailed direction for what the player sees, controls and hears in this scenario. Put inferred extra stages, characters, modes or secondary assets into an optional follow-up section outside the current build and its acceptance checks.",
+    ] : []),
+    ...(params.preparingOriginal ? [
+      "Classify the player's primary action. Background art, posters, analogies, and excluded features do not define the genre or dimension. Select kart-racing only for racing karts, road-racing only for road racing, water-racing only for racing on water, and other for everything else.",
+      "For actual kart racing, specify one original readable circuit, reachable drift, charge and boost, keyboard and touch controls, chase camera, a valid finish and restart, and chaseDistance and handling tuning. Preserve any explicitly requested scope.",
+    ] : []),
+    ...(kartBrief ? [
+      "KART FIRST PLAYABLE: Apply this when kart racing is the requested gameplay. Unless the creator explicitly requested more content, design one short original circuit, one readable driver and kart, and one practice/time-trial event. Design a reachable bend that demonstrates drift → charge → exit boost with real keyboard and touch input from a normal start. Specify chase camera, steering response, grip/slip transition, speed feedback, legible racing line and distinct boost feedback. Expose chaseDistance and a handling parameter for live tuning. Make the drift/boost action, a valid finish and restart the verification targets. Additional rivals, cups and decorative landmarks beyond what communicates the circuit are optional follow-up ideas.",
+    ] : []),
     "4. MANDATORY CONCRETE SECTIONS (adapt headings naturally to the game's genre):",
-    "   - **首帧镜头与活世界开场 / OPENING SHOT & LIVE ATTRACT SCENE**: Specify exact frame-1 composition (camera placement, foreground hero, mid-ground moving landmark, far silhouette, lightweight title over live moving scene, and 9:16 mobile portrait legibility).",
+    firstPlayable
+      ? "   - **首帧镜头与活世界开场 / OPENING SHOT & LIVE ATTRACT SCENE**: Specify camera, focal subject, readable start cue and desktop/9:16 framing. Use moving landmarks and horizon layers for an open world, or a legible close view and responsive details for a fixed-camera or tabletop game."
+      : "   - **首帧镜头与活世界开场 / OPENING SHOT & LIVE ATTRACT SCENE**: Specify exact frame-1 composition (camera placement, foreground hero, mid-ground moving landmark, far silhouette, lightweight title over live moving scene, and 9:16 mobile portrait legibility).",
     "   - **美术方向与光影配色 / ART DIRECTION, PALETTE & LIGHTING**: Concrete sky/key-light/shadow color triad, surface colors, shader/post-pass recipe (e.g. cel-shaded with ink outlines & subtle shadow halftone, 3D pixel diorama with OKLab 90-color Bayer dither & doll's-house cutaway, mirror-water planar reflections, or wet-night neon), and lighting mood.",
-    "   - **世界地标与动态生机 / WORLD, TRACK / ARENA & LIVING DETAILS**: 3–6 unmistakable landmarks, spatial layout, and continuous background life (trains, crowds, flags, birds, windmills, waterfalls, drifting clouds) so the world feels inhabited and gives real speed/scale cues.",
-    "   - **角色/载具轮廓与背面细节 / HERO, RIVALS & DISTINCT SILHOUETTES**: Concrete silhouette & livery descriptions for the player hero (prioritizing back/shoulder/tail details for 3rd-person camera!) and distinct rival/enemy classes — never generic blobs.",
+    firstPlayable
+      ? "   - **世界地标与动态生机 / WORLD, TRACK / ARENA & LIVING DETAILS**: Design the spatial layout and recognizable visual landmarks needed for this scenario. Give these details a purpose such as teaching the route, conveying speed or identifying an interactable. Specify selected details concretely, with no minimum landmark count."
+      : "   - **世界地标与动态生机 / WORLD, TRACK / ARENA & LIVING DETAILS**: 3–6 unmistakable landmarks, spatial layout, and continuous background life (trains, crowds, flags, birds, windmills, waterfalls, drifting clouds) so the world feels inhabited and gives real speed/scale cues.",
+    firstPlayable
+      ? "   - **角色/载具轮廓与背面细节 / HERO & DISTINCT SILHOUETTES**: Describe the main subject and any characters or vehicles in the current scope. Prioritize their camera-facing details, such as the hero's back and shoulders in third person. If rivals are in scope, make their silhouettes distinct."
+      : "   - **角色/载具轮廓与背面细节 / HERO, RIVALS & DISTINCT SILHOUETTES**: Concrete silhouette & livery descriptions for the player hero (prioritizing back/shoulder/tail details for 3rd-person camera!) and distinct rival/enemy classes — never generic blobs.",
     "   - **题材锚点 / GENRE ANCHOR**: What a viewer recognizes at first glance, the genre's native fun, the win/finish outcome, the stock cliché you reject, one signature twist, and the peak moment. Respect the creator's genre (puzzle, rhythm, deduction, sim, sports, builder, narrative...) — never default to racing or a generic 30-second arcade loop.",
-    "   - **核心玩法、物理手感与二级动态 / CORE LOOP, HANDLING, PHYSICS & SECONDARY MOTION**: Real concrete tuning numbers fitting THIS genre (speeds, durations, input windows, charges, hit-stop, gravity/friction, puzzle step counts, timing tolerances), unified physics/VFX/audio coupling, secondary inertia (body roll, scarf/cloak lag, FOV kick, recoil, comic onomatopoeia pop-ups), and AI behaviors.",
+    "   - **核心玩法、物理手感与二级动态 / CORE LOOP, HANDLING, PHYSICS & SECONDARY MOTION**: Real concrete tuning numbers fitting THIS genre (speeds, durations, input windows, charges, hit-stop, gravity/friction, puzzle step counts, timing tolerances), unified physics/VFX/audio coupling, secondary inertia (body roll, scarf/cloak lag, FOV kick, recoil, comic onomatopoeia pop-ups), and " + (firstPlayable ? "AI behaviors for any AI actors in the current scope." : "AI behaviors."),
     "   - **玩法推进与内容清单 / PROGRESSION ARC & CONTENT INVENTORY**: Ordered beats (onboarding → escalation → twist → climax → resolution), difficulty curve, real content counts, and the win/lose/retry loop.",
     "   - **资产清单 / ASSET PLAN**: Each visible asset with id, role, kind, target path under assets/, and a fallback.",
     "   - **镜头、操作与双端适配 / CAMERA, CONTROLS & DESKTOP/MOBILE UX**: Exact keyboard/mouse bindings, responsive touch controls, camera modes/transitions, minimal high-contrast HUD, and `src/config.json` live tuning knobs.",
     "   - **合成/分层音效 / AUDIO DIRECTION**: Layered continuous ambience/engine/wind + event-driven gameplay transients (Web Audio / SFX) gated on first user interaction.",
-    "   - **交付前专项自检清单 / GAME-SPECIFIC VERIFICATION CHECKLIST**: 5–8 concrete failure modes specific to THIS game to inspect on both desktop and mobile screenshots (e.g., helmet inside canopy, arch/tunnel clearance, lap counting after loop, foot grounding, rival silhouette readability, mobile portrait opening frame).",
-    "5. OUTPUT ONLY THE EXPANDED PROMPT TEXT ITSELF — no meta preamble ('Here is your enhanced prompt:'), no outer markdown code fence wrapping the whole reply.",
+    firstPlayable
+      ? "   - **交付前专项自检清单 / GAME-SPECIFIC VERIFICATION CHECKLIST**: Specify real inputs and an observable gameplay result in each viewport. Cover the signature interaction, a meaningful failure or recovery case, and a clean restart. Include visual/audio checks where they support the current scenario and creator requirements."
+      : "   - **交付前专项自检清单 / GAME-SPECIFIC VERIFICATION CHECKLIST**: 5–8 concrete failure modes specific to THIS game to inspect on both desktop and mobile screenshots (e.g., helmet inside canopy, arch/tunnel clearance, lap counting after loop, foot grounding, rival silhouette readability, mobile portrait opening frame).",
+    params.preparingOriginal
+      ? '5. Return one JSON object with "expandedPrompt" (the complete rich production prompt as a string) and "direction". direction contains dimension ("2d" or "3d"), gameplay ("kart-racing", "road-racing", "water-racing", or "other"), playerAction, outcome, requirements (explicit requests including exclusions), references (illustrative details), title (up to 80 chars), and directorSpec. directorSpec can contain openingShot, paletteAndLighting, landmarksAndLife, distinctSilhouettes, feelAndSecondaryMotion, verificationChecklist, genreAnchor and assetPlan. For one useful raster asset, use kind "image" and name a stable .png path under assets/ with a fallback. Other assets may use native formats. Preserve the full prose in expandedPrompt. Output valid JSON with no preamble.'
+      : "5. OUTPUT ONLY THE EXPANDED PROMPT TEXT ITSELF — no meta preamble ('Here is your enhanced prompt:'), no outer markdown code fence wrapping the whole reply.",
+    ...(params.preparingOriginal ? [
+      'Keep structural field names exact. Example assetPlan item: {"id":"scene-backdrop","role":"painted backdrop for the opening scene","kind":"image","targetPath":"assets/director/scene-backdrop.png","fallback":"build the skyline with procedural geometry"}. landmarksAndLife and distinctSilhouettes are arrays of strings. genreAnchor is an object such as {"nativeFun":"the main player action","outcome":"the observable result"}.',
+    ] : []),
   ].join("\n");
 
   const contextLines: string[] = [];
   if (params.projectName) contextLines.push(`Project Name: ${params.projectName}`);
-  contextLines.push(`Engine: ${engineId}`);
+  if (!params.preparingOriginal) contextLines.push(`Engine: ${engineId}`);
   if (params.lookPreset) contextLines.push(`Bound Look Preset: ${params.lookPreset}`);
   if (params.worldTheme) contextLines.push(`Detected World Theme: ${params.worldTheme}`);
   if (params.artDirection) {
@@ -635,7 +700,9 @@ export function buildDirectorPromptEnhancerMessages(params: DirectorPromptEnhanc
   const userPrompt = [
     contextLines.length > 0 ? `[Studio Context]\n${contextLines.join("\n")}` : "",
     `[Creator's Original Idea]\n${raw}`,
-    "Expand this into a complete, concrete, ready-to-build PressMake Game Director Prompt.",
+    firstPlayable
+      ? "Expand this into a concrete PressMake Game Director Prompt for the first playable build, keeping the creator's explicit requirements."
+      : "Expand this into a complete, concrete, ready-to-build PressMake Game Director Prompt.",
   ]
     .filter(Boolean)
     .join("\n\n");
@@ -649,6 +716,7 @@ export const DesignConstraintsSchema = z
     gameTitle: z.string().min(1),
     engineId: z.string().min(1),
     creatorRequest: z.string().trim().min(1).optional(),
+    firstPlayablePrompt: z.string().trim().min(1).optional(),
     coreFantasy: z.string().min(1),
     coreLoop: z.string().min(1),
     keyChoices: z.array(z.string().min(1)).min(1),

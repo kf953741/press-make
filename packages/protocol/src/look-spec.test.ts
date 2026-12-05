@@ -662,6 +662,29 @@ describe("Pixel Diorama 3D LookSpec routing & Director Production Specification"
       shouldAutoEnhancePrompt("详细需求：\n- 第一点\n- 第二点\n- 第三点\n- 第四点"),
     ).toBe(false);
   });
+
+  it("keeps director detail while limiting inferred kart content to one first playable brief", () => {
+    const rawPrompt = "做一款 3D 卡丁车，使用原创角色，明确要三条赛道，不要海边。";
+    const auto = buildDirectorPromptEnhancerMessages({
+      rawPrompt, engineId: "three-3d", scope: "first-playable",
+    });
+    expect(auto.userPrompt).toContain(rawPrompt);
+    expect(auto.systemPrompt).toContain("Honor explicit scope, art and gameplay requirements");
+    expect(auto.systemPrompt).toContain("NO ARTIFICIAL LENGTH LIMIT");
+    expect(auto.systemPrompt).toContain("ART DIRECTION, PALETTE & LIGHTING");
+    expect(auto.systemPrompt).toContain("drift → charge → exit boost");
+    expect(auto.systemPrompt).toContain("optional follow-up");
+    expect(auto.systemPrompt).toContain("If rivals are in scope");
+    expect(auto.systemPrompt).toContain("AI actors in the current scope");
+    expect(auto.systemPrompt).not.toContain("3–6 unmistakable landmarks");
+
+    const craft = buildDirectorPromptEnhancerMessages({
+      rawPrompt: "固定镜头下转动陶轮捏陶", engineId: "three-3d", scope: "first-playable",
+    });
+    expect(craft.systemPrompt).toContain("a legible close view");
+    expect(craft.systemPrompt).not.toContain("KART FIRST PLAYABLE");
+    expect(buildDirectorPromptEnhancerMessages({ rawPrompt }).systemPrompt).not.toContain("FIRST PLAYABLE SCOPE");
+  });
 });
 
 describe("BoundThreeLookSpecSchema & buildBoundThreeLookSpec for original 3D prompts", () => {

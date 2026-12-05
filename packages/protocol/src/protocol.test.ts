@@ -3,6 +3,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import {
+  AcpDiscoveryStatusSchema,
   AiSettingsSchema,
   ArtifactManifestSchema,
   AssetPlanItemSchema,
@@ -15,12 +16,14 @@ import {
   DirectorSpecSchema,
   GameConfigSchema,
   GenreAnchorSchema,
+  InterruptedTurnSummarySchema,
   MediaReferenceImageSchema,
   PlaytestEvidenceSchema,
   ProgressionArcSchema,
   ResolvedVerificationTrackSchema,
   RevisionCodeDiffSchema,
   RevisionRecordSchema,
+  RuntimeEventSchema,
   SessionSnapshotSchema,
   TurnCommandSchema,
   TurnVerificationTrackSchema,
@@ -1536,5 +1539,115 @@ describe("@pressmake/protocol — strict command payloads, Pi snapshot, config &
       },
     });
     expect(smokeFailDiag.itemsZh.some((line) => line.includes("移动端画面渲染异常"))).toBe(true);
+  });
+
+  it("validates acp-cli settings, ExternalCliSnapshot, AcpDiscoveryStatus, and classifies Antigravity errors", () => {
+    const parsed = AiSettingsSchema.parse({
+      activeEngine: "acp-cli",
+      acp: {
+        activeAgentId: "antigravity",
+        agents: {
+          antigravity: {
+            enabled: true,
+            modelId: "gemini-4-neon",
+            effort: "xhigh",
+            permissionMode: "accept-edits",
+            sandbox: true,
+          },
+        },
+      },
+    });
+    expect(parsed.activeEngine).toBe("acp-cli");
+    expect(parsed.acp?.agents?.antigravity).toMatchObject({
+      enabled: true,
+      modelId: "gemini-4-neon",
+      effort: "xhigh",
+      permissionMode: "accept-edits",
+      sandbox: true,
+    });
+
+    const snap = SessionSnapshotSchema.parse({
+      formatVersion: 1,
+      adapterKind: "acp-cli",
+      provider: "antigravity-cli",
+      modelId: "gemini-4-neon",
+      restoreCapability: "full",
+      cliSessionId: "agy-sess-1",
+      payloadJson: JSON.stringify({ agentId: "antigravity", transcript: [] }),
+      activeLeafId: "agy-sess-1",
+      savedAt: "2026-12-05T00:00:00.000Z",
+    });
+    expect(snap.adapterKind).toBe("acp-cli");
+
+    const status = AcpDiscoveryStatusSchema.parse({
+      agentId: "antigravity",
+      displayName: "Antigravity CLI",
+      found: true,
+      binaryPath: "/opt/homebrew/bin/agy",
+      realPath: "/opt/homebrew/bin/agy",
+      source: "path",
+      version: "1.5.24",
+      compatible: true,
+      signedIn: true,
+      authStatus: "signed-in",
+      tierName: "Google AI Ultra",
+      supportsHttpMcp: true,
+      supportsFork: true,
+      supportsImages: true,
+      models: [{ id: "gemini-4-neon", displayName: "Gemini 4 Neon", reasoningEfforts: ["low", "medium", "high", "xhigh"] }],
+      modes: ["auto", "accept-edits", "plan"],
+      diagnostic: null,
+      checkedAt: "2026-12-05T00:00:00.000Z",
+    });
+    expect(status.models[0]?.reasoningEfforts).toEqual(["low", "medium", "high", "xhigh"]);
+
+    const cliDiag = classifyAiRequestError("本机未找到可用的 Antigravity CLI（agy）", {
+      engine: "acp-cli",
+      providerId: "antigravity-cli",
+    });
+    expect(cliDiag.category).toBe("cli_unavailable");
+    expect(cliDiag.guidanceZh).toContain("Antigravity");
+
+    const cliTimeoutDiag = classifyAiRequestError("Antigravity CLI 无响应超时（180s），已终止本次执行。", {
+      engine: "acp-cli",
+      providerId: "antigravity-cli",
+    });
+    expect(cliTimeoutDiag.category).toBe("network");
+    expect(cliTimeoutDiag.suggestedSettingsTab).toBe("agent");
+    expect(cliTimeoutDiag.titleZh).toContain("超时");
+
+    const maxTurnDiag = classifyAiRequestError("Antigravity CLI 单轮执行超过最大时长限制（90 分钟），已中止。", {
+      engine: "acp-cli",
+    });
+    expect(maxTurnDiag.category).toBe("network");
+    expect(maxTurnDiag.suggestedSettingsTab).toBe("agent");
+
+    const concurrencyDiag = classifyAiRequestError("Voxa3D returned no_more_concurrent_tasks", {
+      providerId: "voxa3d",
+    });
+    expect(concurrencyDiag.category).toBe("rate_limit");
+
+    const waitEv = RuntimeEventSchema.parse({
+      type: "agent_wait_state",
+      attemptId: "att-1",
+      state: "extended",
+      phase: "provider",
+      silentForMs: 150_000,
+      timestamp: "2026-12-05T00:00:00.000Z",
+    });
+    expect(waitEv.type).toBe("agent_wait_state");
+
+    const interrupted = InterruptedTurnSummarySchema.parse({
+      attemptId: "att-cancel-1",
+      kind: "edit",
+      status: "cancelled",
+      baseRevision: 2,
+      baseCasVersion: 5,
+      baseSourceRev: "a".repeat(64),
+      candidateSourceRev: "b".repeat(64),
+      prompt: "继续完成关卡",
+      startedAt: "2026-12-05T00:00:00.000Z",
+    });
+    expect(interrupted.candidateSourceRev).toBe("b".repeat(64));
   });
 });

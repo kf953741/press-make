@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { SafeNonNegativeIntSchema } from "./artifact.js";
-import { DirectorSpecSchema, type ArtDirection, type CodingSkill } from "./creative.js";
+import { DirectorSpecSchema, OriginalIdeaDirectionSchema, type ArtDirection, type CodingSkill } from "./creative.js";
 import { WorkspaceEditConflictSchema, type TurnCommand } from "./turn.js";
 
 /**
@@ -26,6 +26,14 @@ export const RuntimeEventSchema = z.discriminatedUnion("type", [
     attemptId: z.string().min(1),
     thinkingChars: SafeNonNegativeIntSchema,
     thinkingSnippet: z.string().max(400).optional(),
+    timestamp: z.string().datetime(),
+  }),
+  z.object({
+    type: z.literal("agent_wait_state"),
+    attemptId: z.string().min(1),
+    state: z.enum(["quiet", "extended", "clear"]),
+    phase: z.enum(["provider", "tool", "approval"]),
+    silentForMs: SafeNonNegativeIntSchema,
     timestamp: z.string().datetime(),
   }),
   z.object({
@@ -230,6 +238,7 @@ export type ExecutionPlanProposal = z.infer<typeof ExecutionPlanProposalSchema>;
 
 export const EnhancePromptRequestSchema = z.object({
   prompt: z.string().trim().min(1),
+  scope: z.enum(["first-playable", "prepare-original"]).optional(),
   requestId: z.string().trim().min(1).max(128).optional(),
   projectId: z.string().min(1).optional(),
   projectSessionId: z.string().min(1).optional(),
@@ -246,6 +255,9 @@ export type CancelEnhancePromptRequest = z.infer<typeof CancelEnhancePromptReque
 export const EnhancePromptResultSchema = z.object({
   originalPrompt: z.string().min(1),
   enhancedPrompt: z.string().min(1),
+  direction: OriginalIdeaDirectionSchema.optional(),
+  preparationId: z.string().uuid().optional(),
+  engineId: z.enum(["phaser-2d", "three-3d", "godot-4"]).optional(),
   provider: z.string().optional(),
   modelId: z.string().optional(),
   costUsd: z.number().nonnegative().optional(),
@@ -254,7 +266,7 @@ export const EnhancePromptResultSchema = z.object({
 });
 export type EnhancePromptResult = z.infer<typeof EnhancePromptResultSchema>;
 
-export const AiEngineModeSchema = z.enum(["pi-byok", "codex-cli", "claude-code"]);
+export const AiEngineModeSchema = z.enum(["pi-byok", "codex-cli", "claude-code", "acp-cli"]);
 export type AiEngineMode = z.infer<typeof AiEngineModeSchema>;
 
 export const DEPLOY_CREDENTIAL_PROVIDER_IDS = ["cloudflare-pages", "s3-r2", "github-pages"] as const;
@@ -310,6 +322,33 @@ export const ClaudeCodePermissionModeSchema = z.enum([
   "bypassPermissions",
 ]);
 export type ClaudeCodePermissionMode = z.infer<typeof ClaudeCodePermissionModeSchema>;
+
+export const AcpAgentIdSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(64)
+  .regex(/^[a-z0-9][a-z0-9._-]{0,63}$/, "ACP agent id must be lowercase alphanumeric / ._-");
+export type AcpAgentId = z.infer<typeof AcpAgentIdSchema>;
+
+export const AcpPermissionModeSchema = z.enum(["auto", "accept-edits", "default"]);
+export type AcpPermissionMode = z.infer<typeof AcpPermissionModeSchema>;
+
+export const AcpAgentSettingsSchema = z.object({
+  enabled: z.boolean().default(false),
+  binaryPath: z.string().trim().optional(),
+  modelId: z.string().trim().optional(),
+  effort: z.string().trim().optional(),
+  permissionMode: AcpPermissionModeSchema.default("accept-edits"),
+  sandbox: z.boolean().default(true),
+});
+export type AcpAgentSettings = z.infer<typeof AcpAgentSettingsSchema>;
+
+export const AcpSettingsSchema = z.object({
+  activeAgentId: AcpAgentIdSchema.default("antigravity"),
+  agents: z.record(AcpAgentIdSchema, AcpAgentSettingsSchema).default({}),
+});
+export type AcpSettings = z.infer<typeof AcpSettingsSchema>;
 
 export const ProviderCapabilitySchema = z.enum([
   "llm",
@@ -531,6 +570,19 @@ export const DEFAULT_CLAUDE_CODE_SETTINGS = {
   permissionMode: "acceptEdits" as const,
 };
 
+export const DEFAULT_ACP_AGENT_SETTINGS: AcpAgentSettings = {
+  enabled: false,
+  permissionMode: "accept-edits",
+  sandbox: true,
+};
+
+export const DEFAULT_ACP_SETTINGS: AcpSettings = {
+  activeAgentId: "antigravity",
+  agents: {
+    antigravity: { ...DEFAULT_ACP_AGENT_SETTINGS },
+  },
+};
+
 export const DEFAULT_MEDIA_GENERATION_SETTINGS: MediaGenerationSettings = {
   imageProvider: "auto",
   geminiImageModel: "gemini-2.5-flash-image",
@@ -574,6 +626,7 @@ export const AiSettingsSchema = z.object({
       permissionMode: ClaudeCodePermissionModeSchema.default("acceptEdits"),
     })
     .optional(),
+  acp: AcpSettingsSchema.optional(),
   providers: z.record(z.string().min(1).max(64), BuiltinProviderOverrideSchema).optional(),
   customProviders: z.array(CustomProviderConfigSchema).max(32).optional(),
   mediaDefaults: MediaDefaultsSchema.optional(),
@@ -604,6 +657,52 @@ export const ClaudeCodeDiscoveryStatusSchema = z.object({
   checkedAt: z.string().datetime(),
 });
 export type ClaudeCodeDiscoveryStatus = z.infer<typeof ClaudeCodeDiscoveryStatusSchema>;
+
+export const AcpModelInfoSchema = z.object({
+  id: z.string().min(1),
+  displayName: z.string().min(1),
+  reasoningEfforts: z.array(z.string()).default([]),
+});
+export type AcpModelInfo = z.infer<typeof AcpModelInfoSchema>;
+
+export const AcpQuotaBucketSchema = z.object({
+  id: z.string().min(1),
+  name: z.string().min(1),
+  window: z.string().min(1),
+  remainingFraction: z.number().min(0).max(1),
+  resetTime: z.string().optional(),
+});
+export type AcpQuotaBucket = z.infer<typeof AcpQuotaBucketSchema>;
+
+export const AcpQuotaGroupSchema = z.object({
+  name: z.string().min(1),
+  buckets: z.array(AcpQuotaBucketSchema).default([]),
+});
+export type AcpQuotaGroup = z.infer<typeof AcpQuotaGroupSchema>;
+
+export const AcpDiscoveryStatusSchema = z.object({
+  agentId: AcpAgentIdSchema,
+  displayName: z.string().min(1),
+  found: z.boolean(),
+  binaryPath: z.string().nullable(),
+  realPath: z.string().nullable(),
+  source: z.enum(["manual", "path", "login-shell", "common", "none"]),
+  version: z.string().nullable(),
+  compatible: z.boolean(),
+  signedIn: z.boolean(),
+  authStatus: z.enum(["signed-in", "signed-out", "unknown"]).default("unknown"),
+  tierName: z.string().nullable().optional(),
+  supportsHttpMcp: z.boolean().default(false),
+  supportsFork: z.boolean().default(false),
+  supportsImages: z.boolean().default(false),
+  models: z.array(AcpModelInfoSchema).default([]),
+  modes: z.array(z.string()).default([]),
+  quotas: z.array(AcpQuotaGroupSchema).optional(),
+  diagnostic: z.string().nullable(),
+  loginCommand: z.string().nullable().optional(),
+  checkedAt: z.string().datetime(),
+});
+export type AcpDiscoveryStatus = z.infer<typeof AcpDiscoveryStatusSchema>;
 
 export const CodexModelServiceTierSchema = z.object({
   id: z.string().min(1),
@@ -670,6 +769,9 @@ export const InterruptedTurnSummarySchema = z.object({
   kind: z.enum(["create", "edit"]),
   status: z.enum(["cancelled", "failed", "rejected"]),
   baseRevision: SafeNonNegativeIntSchema,
+  baseCasVersion: SafeNonNegativeIntSchema.optional(),
+  baseSourceRev: z.string().min(1).optional(),
+  candidateSourceRev: z.string().min(1).optional(),
   prompt: z.string().min(1),
   errorCode: z.string().optional(),
   errorMessage: z.string().optional(),
@@ -779,8 +881,11 @@ export function classifyAiRequestError(
   const lower = rawMessage.toLowerCase();
   const statusMatch = /\b(?:http\s*|status(?:\s*code)?[=:\s]+)(4\d\d|5\d\d)\b/i.exec(rawMessage);
   const httpStatus = statusMatch ? Number(statusMatch[1]) : undefined;
-  const isCli = context?.engine === "codex-cli" || context?.engine === "claude-code" ||
-    /\b(?:codex|claude[- ]code|claude cli)\b/i.test(rawMessage);
+  const isCli =
+    context?.engine === "codex-cli" ||
+    context?.engine === "claude-code" ||
+    context?.engine === "acp-cli" ||
+    /\b(?:codex|claude[- ]code|claude cli|antigravity|agy\b|acp[- ]cli)\b/i.test(rawMessage);
   const authError = httpStatus === 401 || httpStatus === 403 ||
     /尚未配置.*api key|尚未保存.*api key|missing.*api.?key|invalid.?api.?key|incorrect api key|authentication|not authenticated|auth failed|unauthorized|permission.?denied|forbidden|api key not valid/i.test(rawMessage);
 
@@ -792,7 +897,7 @@ export function classifyAiRequestError(
   if (isCli && (authError || /未启用|未安装|未找到|not found|enoent|not signed in|signed out|未登录|log[ -]?in|incompatible|版本过低/i.test(lower))) {
     category = "cli_unavailable";
     titleZh = "本机 CLI 引擎未就绪或未登录";
-    guidanceZh = "请打开「设置 → Agent」检查本机 Codex / Claude Code CLI 的安装路径、启用开关与登录状态。";
+    guidanceZh = "请打开「设置 → 对话大脑」检查本机 Codex / Claude Code / Antigravity (ACP) CLI 的安装路径、启用开关与登录状态。";
     suggestedSettingsTab = "agent";
   } else if (/已停用|provider.*disabled|服务商已停用/.test(rawMessage)) {
     category = "provider_disabled";
@@ -815,7 +920,7 @@ export function classifyAiRequestError(
     guidanceZh = "当前 API Key 所在账户额度已耗尽或处于免费限额，请充值/绑定结算账户，或在左下角切换其他服务商或本地 CLI。";
     suggestedSettingsTab = "providers";
   } else if (
-    /rate.?limit|too many requests|resource_exhausted|rpm|tpm/i.test(lower) ||
+    /rate.?limit|too many requests|resource_exhausted|no_more_concurrent_tasks|concurrency limit|rpm|tpm/i.test(lower) ||
     httpStatus === 429
   ) {
     category = "rate_limit";
@@ -832,14 +937,20 @@ export function classifyAiRequestError(
     guidanceZh = "请点击创作流右上角「压缩上下文」或「新开对话」释放上下文窗口（不会影响当前游戏版本），再重试。";
     suggestedSettingsTab = undefined;
   } else if (
-    /enotfound|econnrefused|econnreset|etimedout|timeout|timed out|abort|fetch failed|network|socket hang up|certificate|tls|ssl|proxy|eai_again|unreachable/i.test(
+    /enotfound|econnrefused|econnreset|etimedout|timeout|timed out|无响应超时|超过最大时长|超时|abort|fetch failed|network|socket hang up|certificate|tls|ssl|proxy|eai_again|unreachable/i.test(
       lower,
     )
   ) {
     category = "network";
-    titleZh = "网络连接超时或无法访问接口";
-    guidanceZh = "请检查网络/代理环境以及该服务商的 Base URL 是否可达（本地网关请确认端口已启动）。";
-    suggestedSettingsTab = "providers";
+    if (isCli && /无响应超时|超过最大时长|超时|timeout|timed out|abort/i.test(lower)) {
+      titleZh = "本机 CLI 响应超时或连接中断";
+      guidanceZh = "本机 CLI 本轮长时间无响应，请点击「重试本轮」，或打开「设置 → 对话大脑」检查本机 CLI 状态或切换其他模型。";
+      suggestedSettingsTab = "agent";
+    } else {
+      titleZh = "网络连接超时或无法访问接口";
+      guidanceZh = "请检查网络/代理环境以及该服务商的 Base URL 是否可达（本地网关请确认端口已启动）。";
+      suggestedSettingsTab = isCli ? "agent" : "providers";
+    }
   } else if (
     (httpStatus !== undefined && httpStatus >= 500) ||
     /overloaded|internal server error|bad gateway|service unavailable|gateway timeout/i.test(lower)
@@ -1327,7 +1438,7 @@ export const PiSessionSnapshotSchema = PiSessionSnapshotBaseSchema.superRefine(
 
 export const ExternalCliSnapshotSchema = z.object({
   formatVersion: z.literal(1),
-  adapterKind: z.enum(["claude-code", "codex-cli", "opencode"]),
+  adapterKind: z.enum(["claude-code", "codex-cli", "opencode", "acp-cli"]),
   provider: z.string().min(1),
   modelId: z.string().min(1),
   restoreCapability: z.enum(["full", "transcript-only", "none"]),

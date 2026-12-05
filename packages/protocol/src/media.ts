@@ -67,6 +67,8 @@ export type MediaJobPollResult = z.infer<typeof MediaJobPollResultSchema>;
 export interface MediaFetchedArtifact {
   bytes: Uint8Array;
   mediaType: "image/png" | "image/jpeg" | "image/webp";
+  provider?: string;
+  model?: string;
   providerJobId?: string;
   costUsd?: number;
 }
@@ -284,7 +286,7 @@ export const MAX_MEDIA_FILE_BYTES = 16 * 1024 * 1024;
 // Raw 3D GLB generations (Voxa3D / Tripo / Meshy textured meshes before optimization).
 export const MAX_MODEL3D_FILE_BYTES = 100 * 1024 * 1024;
 export const MediaOperationIdSchema = z.string().trim().regex(/^[A-Za-z0-9_-]{1,128}$/);
-export const MediaOperationKindSchema = z.enum(["sfx", "music", "model3d"]);
+export const MediaOperationKindSchema = z.enum(["image", "speech", "sfx", "music", "model3d"]);
 export type MediaOperationKind = z.infer<typeof MediaOperationKindSchema>;
 
 export const SfxGenerationRequestSchema = z
@@ -405,7 +407,7 @@ export type Model3dGenerationOutcome =
       mediaType: "model/gltf-binary";
       provider: string;
       model: string;
-      providerJobId: string;
+      providerJobId?: string;
       costUsd?: number;
       rigged?: boolean;
       rigFallbackReason?: string;
@@ -415,8 +417,74 @@ export type Model3dGenerationOutcome =
       outcome: "pending";
       provider: string;
       model: string;
-      providerJobId: string;
+      jobId?: string;
+      providerJobId?: string;
       progressPct?: number;
+      elapsedMs?: number;
+    }
+  | {
+      outcome: "failed";
+      provider: string;
+      model: string;
+      retryable: boolean;
+      errorMessage: string;
+      providerJobId?: string;
+    }
+  | {
+      outcome: "unknown_outcome";
+      provider: string;
+      model: string;
+      errorMessage: string;
+      providerJobId?: string;
+    };
+
+export type ImageAssetGenerationOutcome =
+  | {
+      outcome: "completed";
+      bytesBase64: string;
+      mediaType: "image/png" | "image/jpeg" | "image/webp";
+      provider: string;
+      model: string;
+      costUsd?: number;
+      providerJobId?: string;
+      appliedArtDirection?: boolean;
+      transparentBackground?: boolean;
+    }
+  | {
+      outcome: "pending";
+      provider: string;
+      model: string;
+      jobId?: string;
+      providerJobId?: string;
+      progressPct?: number;
+      elapsedMs?: number;
+    }
+  | {
+      outcome: "failed";
+      provider: string;
+      model: string;
+      retryable: boolean;
+      errorMessage: string;
+      providerJobId?: string;
+    }
+  | {
+      outcome: "unknown_outcome";
+      provider: string;
+      model: string;
+      errorMessage: string;
+      providerJobId?: string;
+    };
+
+export type SpeechAssetGenerationOutcome =
+  | ({ outcome: "completed" } & TtsGenerationResult & { providerJobId?: string })
+  | {
+      outcome: "pending";
+      provider: string;
+      model: string;
+      jobId?: string;
+      providerJobId?: string;
+      progressPct?: number;
+      elapsedMs?: number;
     }
   | {
       outcome: "failed";
@@ -440,12 +508,63 @@ export type AudioAssetGenerationOutcome =
       outcome: "pending" | "failed" | "unknown_outcome";
       provider: string;
       model: string;
+      jobId?: string;
+      providerJobId?: string;
       errorMessage?: string;
+      progressPct?: number;
+      elapsedMs?: number;
+      retryable?: boolean;
     };
 
+export const MediaJobCollectionOptionsSchema = z
+  .object({
+    outputPath: z.string().trim().min(1).max(320).optional(),
+    transparentBackground: z.boolean().optional(),
+    appliedArtDirection: z.boolean().optional(),
+    assetProfile: z.enum(GLB_RUNTIME_PROFILES).optional(),
+    assetUsage: z.enum(["realtime", "source"]).optional(),
+    maxGameTriangles: z.number().int().min(100).max(300_000).optional(),
+    requestedPolycount: z.number().int().min(100).max(300_000).optional(),
+    expectedOutputBaseHash: z.string().refine(isValidSha256Hex).nullable().optional(),
+  })
+  .strict();
+export type MediaJobCollectionOptions = z.infer<typeof MediaJobCollectionOptionsSchema>;
+
+export const MediaJobCheckpointSchema = z
+  .object({
+    voxaExportStarted: z.literal(true).optional(),
+    voxaExportId: z.string().trim().regex(/^[A-Za-z0-9_-]{1,128}$/).optional(),
+    voxaExportPolycount: z.number().int().min(100).max(300_000).optional(),
+    voxaExportTextureSize: z.number().int().min(64).max(4096).optional(),
+  })
+  .strict();
+export type MediaJobCheckpoint = z.infer<typeof MediaJobCheckpointSchema>;
+
 export type MediaAssetOperationResult =
-  | { kind: "sfx" | "music"; operationId: string; result: AudioAssetGenerationOutcome }
-  | { kind: "model3d"; operationId: string; result: Model3dGenerationOutcome };
+  | {
+      kind: "image";
+      operationId: string;
+      result: ImageAssetGenerationOutcome;
+      collectionOptions?: MediaJobCollectionOptions | null;
+    }
+  | {
+      kind: "speech";
+      operationId: string;
+      result: SpeechAssetGenerationOutcome;
+      collectionOptions?: MediaJobCollectionOptions | null;
+    }
+  | {
+      kind: "sfx" | "music";
+      operationId: string;
+      result: AudioAssetGenerationOutcome;
+      collectionOptions?: MediaJobCollectionOptions | null;
+    }
+  | {
+      kind: "model3d";
+      operationId: string;
+      result: Model3dGenerationOutcome;
+      collectionOptions?: MediaJobCollectionOptions | null;
+    };
 
 export const Model3dResumeSettingsSchema = z.object({
   protocol: Model3dAdapterProtocolSchema,
@@ -464,6 +583,7 @@ export const MediaJobKindSchema = z.enum(["image", "speech", "sfx", "music", "mo
 export type MediaJobKind = z.infer<typeof MediaJobKindSchema>;
 
 export const MediaJobStatusSchema = z.enum([
+  "queued",
   "claimed",
   "submitted",
   "completed",
@@ -487,6 +607,8 @@ export const MediaJobRecordSchema = z
     previewProviderJobId: z.string().min(1).nullable().optional(),
     refineProviderJobId: z.string().min(1).nullable().optional(),
     model3dResume: Model3dResumeSettingsSchema.nullable().optional(),
+    collectionOptions: MediaJobCollectionOptionsSchema.nullable().optional(),
+    checkpoint: MediaJobCheckpointSchema.nullable().optional(),
     localPath: z.string().min(1).nullable(),
     contentHash: z.string().refine(isValidSha256Hex).nullable(),
     mediaType: z.string().min(1).nullable(),

@@ -53,6 +53,7 @@ export interface ProjectMeta {
   engineId: EngineId;
   skeletonId: string;
   archetypeId?: string;
+  preparedOriginal?: true | undefined;
   lookPreset?: LookPresetId;
   worldTheme?: WorldThemeId;
   sceneAuditPolicy?: SceneAuditPolicy;

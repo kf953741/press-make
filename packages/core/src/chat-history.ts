@@ -155,7 +155,12 @@ export function extractChatHistoryFromSnapshot(
     return out.slice(-maxItems);
   }
 
-  if (snapshot.adapterKind === "codex-cli" || snapshot.adapterKind === "claude-code" || snapshot.adapterKind === "opencode") {
+  if (
+    snapshot.adapterKind === "codex-cli" ||
+    snapshot.adapterKind === "claude-code" ||
+    snapshot.adapterKind === "acp-cli" ||
+    snapshot.adapterKind === "opencode"
+  ) {
     let payload: unknown;
     try {
       payload = JSON.parse(snapshot.payloadJson);

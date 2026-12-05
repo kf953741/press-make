@@ -526,4 +526,112 @@ describe("MediaJobJournal", () => {
       journal.close();
     }
   });
+
+  it("supports queued crash boundary (safe reclaim after dead PID), collectionOptions, and checkpoint persistence", async () => {
+    const dir = await makeTempDir();
+    const dbPath = path.join(dir, "queued-boundary.sqlite");
+    const alivePids = new Set<number>([process.pid, 55111]);
+    const journal = new MediaJobJournal(dbPath, { isPidAlive: (pid) => alivePids.has(pid) });
+    try {
+      const enqueued = journal.enqueueSubmission({
+        projectId: "proj-q",
+        kind: "image",
+        providerId: "openai",
+        model: "gpt-image-1",
+        idempotencyKey: "op-queued-1",
+        requestFingerprint: FP_A,
+        ownerPid: 55111,
+        collectionOptions: {
+          outputPath: "assets/hero.png",
+          transparentBackground: true,
+          appliedArtDirection: true,
+          expectedOutputBaseHash: null,
+        },
+      });
+      expect(enqueued.action).toBe("submit");
+      expect(enqueued.job.status).toBe("queued");
+      expect(enqueued.job.collectionOptions).toEqual({
+        outputPath: "assets/hero.png",
+        transparentBackground: true,
+        appliedArtDirection: true,
+        expectedOutputBaseHash: null,
+      });
+
+      // Live owner sees in_progress
+      const concurrent = journal.claimSubmission({
+        projectId: "proj-q",
+        kind: "image",
+        providerId: "openai",
+        model: "gpt-image-1",
+        idempotencyKey: "op-queued-1",
+        requestFingerprint: FP_A,
+        ownerPid: process.pid,
+        initialStatus: "queued",
+      });
+      expect(concurrent.action).toBe("in_progress");
+
+      // Dead owner on queued job safely reclaims as submit (no remote request was ever dispatched!)
+      alivePids.delete(55111);
+      expect(journal.resumeJob(enqueued.job.jobId)).toMatchObject({
+        action: "failed_terminal", job: { status: "failed", confirmedNotExecuted: true },
+      });
+      const reclaimed = journal.claimSubmission({
+        projectId: "proj-q",
+        kind: "image",
+        providerId: "openai",
+        model: "gpt-image-1",
+        idempotencyKey: "op-queued-1",
+        requestFingerprint: FP_A,
+        ownerPid: process.pid,
+        initialStatus: "queued",
+        collectionOptions: { outputPath: "assets/different.png", expectedOutputBaseHash: FP_B },
+      });
+      expect(reclaimed.action).toBe("submit");
+      expect(reclaimed.job.status).toBe("queued");
+      expect(reclaimed.job.ownerPid).toBe(process.pid);
+      expect(reclaimed.job.collectionOptions).toEqual(enqueued.job.collectionOptions);
+      expect(() => journal.recordRemoteSubmitted(reclaimed.job.jobId, {
+        providerJobId: "task-id", expectedVersion: reclaimed.job.version,
+      })).toThrow(MediaJobConflictError);
+
+      // Atomic queued -> claimed transition
+      const claimed = journal.transitionQueuedToClaimed(reclaimed.job.jobId, {
+        expectedVersion: reclaimed.job.version,
+      });
+      expect(claimed.claimed).toBe(true);
+      expect(claimed.job.status).toBe("claimed");
+
+      const secondTransition = journal.transitionQueuedToClaimed(reclaimed.job.jobId, {
+        expectedVersion: claimed.job.version,
+      });
+      expect(secondTransition.claimed).toBe(false);
+
+      // Checkpoint persistence (e.g. Voxa export handle)
+      const checkpointed = journal.recordCheckpoint(claimed.job.jobId, {
+        checkpoint: { voxaExportId: "exp_abc123", voxaExportPolycount: 10000, voxaExportTextureSize: 1024 },
+        expectedVersion: claimed.job.version,
+      });
+      expect(checkpointed.checkpoint).toEqual({
+        voxaExportId: "exp_abc123",
+        voxaExportPolycount: 10000,
+        voxaExportTextureSize: 1024,
+      });
+      expect(() => journal.recordCheckpoint(claimed.job.jobId, {
+        checkpoint: { voxaExportId: "https://example.test/signed?token=private" }, expectedVersion: checkpointed.version,
+      })).toThrow();
+      expect(journal.getJob(claimed.job.jobId)?.version).toBe(checkpointed.version);
+    } finally {
+      journal.close();
+    }
+
+    // Reopen from disk and confirm collectionOptions + checkpoint survived
+    const reopened = new MediaJobJournal(dbPath);
+    try {
+      const loaded = reopened.getJobByOperationId("proj-q", "image", "op-queued-1");
+      expect(loaded?.collectionOptions?.appliedArtDirection).toBe(true);
+      expect(loaded?.checkpoint?.voxaExportId).toBe("exp_abc123");
+    } finally {
+      reopened.close();
+    }
+  });
 });
