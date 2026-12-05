@@ -41,6 +41,8 @@ interface InFlightCompilationJob {
   readonly controller: AbortController;
   readonly snapshotReady: Promise<string>;
   readonly promise: Promise<CachedCompilationEntry>;
+  readonly cleanup: Promise<void>;
+  readonly progress: { stage: string };
   activeWaiters: number;
 }
 
@@ -225,75 +227,91 @@ export class CompilationReceiptCache {
       cacheHit = Boolean(job);
       if (!job) {
         const controller = new AbortController();
+        const progress = { stage: "capturing the source snapshot" };
+        let snapshotDir: string | undefined;
+        let failedArtifactDir: string | undefined;
         const snapshotReady = (async () => {
           const root = await this.ensureCacheRoot();
-          const snapshotDir = await mkdtemp(path.join(root, "source-"));
-          try {
-            await copyTrackedWorkspace(workspaceDir, snapshotDir);
-            const copied = await computeWorkspaceCompilationIdentity(snapshotDir, engine);
-            if (copied.receiptId !== key || copied.sourceRev !== identity.sourceRev) {
-              throw new Error("Compilation inputs changed while capturing snapshot");
-            }
-            return snapshotDir;
-          } catch (error) { await rm(snapshotDir, { recursive: true, force: true }); throw error; }
+          snapshotDir = await mkdtemp(path.join(root, "source-"));
+          await copyTrackedWorkspace(workspaceDir, snapshotDir, controller.signal);
+          const copied = await computeWorkspaceCompilationIdentity(snapshotDir, engine, controller.signal);
+          if (copied.receiptId !== key || copied.sourceRev !== identity.sourceRev) {
+            throw new Error("Compilation inputs changed while capturing snapshot");
+          }
+          return snapshotDir;
         })();
         const promise = (async () => {
           const snapshotDir = await snapshotReady;
+          progress.stage = "creating the build output directory";
+          controller.signal.throwIfAborted();
           const root = await this.ensureCacheRoot();
           const outDir = await mkdtemp(path.join(root, "artifact-"));
-          try {
-            // Shared ref-counted signal: stays alive while >=1 waiter remains, aborts cleanly when the last waiter cancels.
-            const compileLimits: RunLimits = {
-              timeoutMs: Math.max(60_000, limits.timeoutMs),
-              signal: controller.signal,
-            };
-            let validation: ValidationReport;
-            let artifact: BuiltArtifact | undefined;
-            if (engine.validateAndBuild) {
-              ({ validation, artifact } = await engine.validateAndBuild(snapshotDir, outDir, compileLimits));
-            } else {
-              validation = await engine.validate(snapshotDir, compileLimits);
-              if (validation.ok) artifact = await engine.build(snapshotDir, outDir, compileLimits);
-            }
-            controller.signal.throwIfAborted();
-            const after = await computeWorkspaceCompilationIdentity(snapshotDir, engine);
-            if (after.receiptId !== key || after.sourceRev !== identity.sourceRev ||
-                (artifact?.builtFromSourceRev && artifact.builtFromSourceRev !== identity.sourceRev)) {
-              throw new Error("Compilation inputs changed during build; receipt discarded");
-            }
-            if (validation.ok && !artifact) throw new Error("Successful compilation produced no artifact");
-            if (artifact) await verifyBuiltArtifactOnDisk(artifact);
-            controller.signal.throwIfAborted();
-            const receipt = CompilationReceiptSchema.parse({
-              schemaVersion: 1, receiptId: key, inputIdentity: identity.inputIdentity,
-              sourceRev: identity.sourceRev, validation,
-              ...(artifact ? { artifactDigestHex: artifact.artifactDigestHex,
-                artifactDigestLabel: artifact.artifactDigestLabel, artifactManifest: artifact.manifest,
-                buildDurationMs: artifact.durationMs } : {}),
-              warnings: artifact?.warnings ?? [], diagnostics: validation.issues,
-              createdAt: new Date().toISOString(),
-            });
-            const compiled: CachedCompilationEntry = { receipt,
-              ...(artifact ? { cachedArtifact: artifact, cachedArtifactDir: outDir } : {}) };
-            // Transient failures are retryable and never become durable negative cache entries.
-            if (validation.ok) {
-              this.entries.set(key, compiled);
-              await this.evictIfNeeded();
-            } else await rm(outDir, { recursive: true, force: true });
-            return compiled;
-          } catch (error) {
-            await rm(outDir, { recursive: true, force: true });
-            throw error;
-          } finally { await rm(snapshotDir, { recursive: true, force: true }); }
+          failedArtifactDir = outDir;
+          controller.signal.throwIfAborted();
+          progress.stage = "running the engine compiler";
+          // Keep the shared compiler alive until its last waiter cancels.
+          const compileLimits: RunLimits = {
+            timeoutMs: Math.max(60_000, limits.timeoutMs),
+            signal: controller.signal,
+          };
+          let validation: ValidationReport;
+          let artifact: BuiltArtifact | undefined;
+          if (engine.validateAndBuild) {
+            ({ validation, artifact } = await engine.validateAndBuild(snapshotDir, outDir, compileLimits));
+          } else {
+            validation = await engine.validate(snapshotDir, compileLimits);
+            if (validation.ok) artifact = await engine.build(snapshotDir, outDir, compileLimits);
+          }
+          progress.stage = "verifying the source and runtime fingerprint";
+          const after = await computeWorkspaceCompilationIdentity(snapshotDir, engine, controller.signal);
+          if (after.receiptId !== key || after.sourceRev !== identity.sourceRev ||
+              (artifact?.builtFromSourceRev && artifact.builtFromSourceRev !== identity.sourceRev)) {
+            throw new Error("Compilation inputs changed during build; receipt discarded");
+          }
+          if (validation.ok && !artifact) throw new Error("Successful compilation produced no artifact");
+          progress.stage = "verifying the built artifact";
+          if (artifact) await verifyBuiltArtifactOnDisk(artifact, controller.signal);
+          controller.signal.throwIfAborted();
+          const receipt = CompilationReceiptSchema.parse({
+            schemaVersion: 1, receiptId: key, inputIdentity: identity.inputIdentity,
+            sourceRev: identity.sourceRev, validation,
+            ...(artifact ? { artifactDigestHex: artifact.artifactDigestHex,
+              artifactDigestLabel: artifact.artifactDigestLabel, artifactManifest: artifact.manifest,
+              buildDurationMs: artifact.durationMs } : {}),
+            warnings: artifact?.warnings ?? [], diagnostics: validation.issues,
+            createdAt: new Date().toISOString(),
+          });
+          const compiled: CachedCompilationEntry = { receipt,
+            ...(validation.ok && artifact ? { cachedArtifact: artifact, cachedArtifactDir: outDir } : {}) };
+          // Transient failures are retryable and never become durable negative cache entries.
+          if (validation.ok) {
+            this.entries.set(key, compiled);
+            failedArtifactDir = undefined;
+          }
+          return compiled;
         })();
-        job = { controller, snapshotReady, promise, activeWaiters: 0 };
+        const cleanup = async () => {
+          if (this.inFlight.get(key) === createdJob) this.inFlight.delete(key);
+          // A Windows handle can delay deleting temporary files after compilation settles.
+          // Dispose still owns these paths and retries removal of the entire cache root.
+          const options = { recursive: true, force: true, maxRetries: 3 };
+          await Promise.allSettled([
+            snapshotDir && rm(snapshotDir, options),
+            failedArtifactDir && rm(failedArtifactDir, options),
+          ]);
+          this.jobs.delete(createdJob);
+        };
+        const createdJob: InFlightCompilationJob = {
+          controller,
+          snapshotReady,
+          promise,
+          cleanup: promise.then(cleanup, cleanup),
+          progress,
+          activeWaiters: 0,
+        };
+        job = createdJob;
         this.inFlight.set(key, job);
         this.jobs.add(job);
-        const createdJob = job;
-        void promise.finally(() => {
-          this.jobs.delete(createdJob);
-          if (this.inFlight.get(key) === createdJob) this.inFlight.delete(key);
-        }).catch(() => {});
       }
       const activeJob = job;
       activeJob.activeWaiters += 1;
@@ -326,7 +344,7 @@ export class CompilationReceiptCache {
           reject(reason);
         };
         const timer = setTimeout(() => {
-          const err = new Error("Compilation waiter timed out");
+          const err = new Error(`Compilation waiter timed out after ${limits.timeoutMs}ms while ${activeJob.progress.stage} (${engine.id})`);
           finish(err);
           reject(err);
         }, limits.timeoutMs);
@@ -424,12 +442,12 @@ export class CompilationReceiptCache {
         job.controller.abort(Object.assign(new Error("CompilationReceiptCache disposed"), { name: "AbortError" }));
       }
     }
-    await Promise.allSettled([...this.jobs].map((j) => j.promise));
+    await Promise.allSettled([...this.jobs].map((job) => job.cleanup));
     if (this.activeConsumers) await new Promise<void>(resolve => { this.idle = resolve; });
     this.inFlight.clear();
     this.entries.clear();
     if (this.cacheRootPromise) await this.cacheRootPromise;
-    if (this.cacheRootDir) await rm(this.cacheRootDir, { recursive: true, force: true });
+    if (this.cacheRootDir) await rm(this.cacheRootDir, { recursive: true, force: true, maxRetries: 3 });
     this.cacheRootDir = null;
     this.cacheRootPromise = null;
   }

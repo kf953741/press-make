@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -24,6 +24,11 @@ import { createDeterministicStudioSession } from "../project-lifecycle.js";
 import { buildCandidateInspectionOp } from "../host/turn-helpers.js";
 import { CompilationReceiptCache, computeWorkspaceCompilationIdentity } from "./compilation-receipt-cache.js";
 import { CreatorSession } from "./creator-session.js";
+
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const fs = await importOriginal<typeof import("node:fs/promises")>();
+  return { ...fs, rm: vi.fn(fs.rm) };
+});
 
 const tempDirs: string[] = [];
 async function makeTempDir(prefix: string): Promise<string> {
@@ -412,6 +417,59 @@ describe("Phase 1 Gap 1 & Gap 2 real integration: cross-consumer CompilationRece
     } finally { release(); await cache.dispose(); }
   }, 60_000);
 
+  it("returns a verified artifact while its source snapshot is still locked for deletion", async () => {
+    const root = await makeTempDir("pm-cache-locked-snapshot-");
+    const engine = new Three3DEngineAdapter();
+    const workspace = path.join(root, "work");
+    const outDir = path.join(root, "out");
+    await engine.scaffold(workspace, "blank", "Locked snapshot");
+
+    const actualFs = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+    const compile = engine.validateAndBuild.bind(engine);
+    let snapshotDir: string | undefined;
+    vi.spyOn(engine, "validateAndBuild").mockImplementation((source, out, limits) => {
+      snapshotDir = source;
+      return compile(source, out, limits);
+    });
+    let markLocked!: () => void;
+    let releaseLock!: () => void;
+    const locked = new Promise<void>(resolve => { markLocked = resolve; });
+    const unlocked = new Promise<void>(resolve => { releaseLock = resolve; });
+    vi.mocked(rm).mockImplementation(async (file, options) => {
+      if (file === snapshotDir) {
+        markLocked();
+        await unlocked;
+      }
+      await actualFs.rm(file, options);
+    });
+
+    const cache = new CompilationReceiptCache();
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const request = cache.validateAndBuildWithReceipt(engine, workspace, outDir, { timeoutMs: 45_000 });
+      void request.catch(() => {});
+      await locked;
+      await vi.advanceTimersByTimeAsync(45_000);
+      await expect(request).resolves.toMatchObject({ artifact: { outDir }, validation: { ok: true }, cacheHit: false });
+      await expect(access(path.join(outDir, "index.html"))).resolves.toBeUndefined();
+      await expect(cache.validateWithReceipt(engine, workspace, { timeoutMs: 45_000 }))
+        .resolves.toMatchObject({ cacheHit: true, validation: { ok: true } });
+
+      let disposed = false;
+      const disposal = cache.dispose().then(() => { disposed = true; });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(disposed).toBe(false);
+      releaseLock();
+      await disposal;
+      await expect(access(snapshotDir!)).rejects.toMatchObject({ code: "ENOENT" });
+    } finally {
+      releaseLock();
+      await cache.dispose();
+      vi.mocked(rm).mockReset();
+      vi.useRealTimers();
+    }
+  }, 15_000);
+
   it("cancels a document promotion by the Workbench turn token and preserves its draft", async () => {
     const root = await makeTempDir("pm-promotion-cancel-");
     const passing = createPassingPlaytestExecutor("promotion-cancel");
@@ -517,8 +575,11 @@ describe("Phase 1 Gap 1 & Gap 2 real integration: cross-consumer CompilationRece
     const engine = new Three3DEngineAdapter();
     const workspace = path.join(root, "work");
     await engine.scaffold(workspace, "blank", "Waiter timeout check");
+    let markStarted!: () => void;
+    const started = new Promise<void>(resolve => { markStarted = resolve; });
     let aborted = false;
     vi.spyOn(engine, "validateAndBuild").mockImplementation(async (_work, _out, limits) => {
+      markStarted();
       await new Promise<void>((resolve) => {
         if (limits.signal?.aborted) {
           aborted = true;
@@ -533,14 +594,18 @@ describe("Phase 1 Gap 1 & Gap 2 real integration: cross-consumer CompilationRece
       throw limits.signal?.reason ?? new Error("aborted");
     });
     const cache = new CompilationReceiptCache();
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     try {
-      await expect(
-        cache.validateAndBuildWithReceipt(engine, workspace, path.join(root, "out"), { timeoutMs: 80 }),
-      ).rejects.toThrow("Compilation waiter timed out");
+      const waiter = cache.validateAndBuildWithReceipt(engine, workspace, path.join(root, "out"), { timeoutMs: 80 });
+      void waiter.catch(() => {});
+      await started;
+      await vi.advanceTimersByTimeAsync(80);
+      await expect(waiter).rejects.toThrow("Compilation waiter timed out after 80ms while running the engine compiler (three-3d)");
       expect(aborted).toBe(true);
       expect(cache.getStats().cachedReceiptCount).toBe(0);
     } finally {
       await cache.dispose();
+      vi.useRealTimers();
     }
   }, 30_000);
 });

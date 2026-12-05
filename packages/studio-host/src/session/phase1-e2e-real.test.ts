@@ -1103,7 +1103,7 @@ describe("Phase 1 Real Browser & Real StudioHost E2E Acceptance (3 Playable Genr
         verifyRestored(await inspectStageFrame(page));
         expect((await host.getCreatorSessionState(req)).undoCount).toBe(draft.undoCount);
         const promoted = await host.createCreatorCheckpoint({ ...req, promoteToRevision: true });
-        expect(promoted.ok, promoted.reason).toBe(true);
+        expect(promoted.ok, `${id} checkpoint promotion: ${promoted.reason}`).toBe(true);
         await host.pruneProjectCache({ ...req, minAgeMs: 0 });
         await host.closeProject();
         const cold = await host.openProject({ projectDir: projectDirs[id], autoBootstrapV1: false });
