@@ -255,12 +255,38 @@ export const EditableAssetSlotBindingSchema = z
   .strict();
 export type EditableAssetSlotBinding = z.infer<typeof EditableAssetSlotBindingSchema>;
 
+export const VerifiedAssetAdoptionSourceSchema = z.enum([
+  "media_job_journal",
+  "asset_service_intake",
+]);
+export type VerifiedAssetAdoptionSource = z.infer<typeof VerifiedAssetAdoptionSourceSchema>;
+
+export const VerifiedAssetAdoptionCommandSchema = z
+  .object({
+    operationId: z.string().trim().min(1).max(128),
+    projectSessionEpoch: SafeNonNegativeIntSchema,
+    expectedDocumentRevision: SafeNonNegativeIntSchema,
+    slotId: z.string().trim().min(1).max(128),
+    entityId: z.string().trim().min(1).max(128).optional(),
+    assetId: z.string().trim().min(1).max(128),
+    adoptedPath: z.string().trim().min(1).max(512),
+    contentHash: z.string().refine(isValidSha256Hex, "contentHash must be 64-char SHA-256 hex"),
+    verificationSource: VerifiedAssetAdoptionSourceSchema,
+    applyPolicy: EditCommandApplyPolicySchema.default("live"),
+    source: EditCommandSourceSchema.default("inspector"),
+    label: z.string().trim().min(1).max(200).optional(),
+  })
+  .strict();
+export type VerifiedAssetAdoptionCommand = z.infer<typeof VerifiedAssetAdoptionCommandSchema>;
+export type VerifiedAssetAdoptionCommandInput = z.input<typeof VerifiedAssetAdoptionCommandSchema>;
+
 export const EditableDocumentViewSchema = z
   .object({
     schemaVersion: z.literal(1),
     projectId: z.string().trim().min(1).max(128),
     engineId: z.string().trim().min(1).max(64),
     skeletonId: z.string().trim().min(1).max(64).optional(),
+    artRecipeId: z.string().trim().min(1).max(128).optional(),
     documentRevision: SafeNonNegativeIntSchema,
     specs: z.array(TuningParamSpecSchema),
     values: z.record(
@@ -283,7 +309,9 @@ export const PersistedEditableDocumentSchema = z
   .object({
     schemaVersion: z.literal(1),
     cameraEntityId: z.string().trim().min(1).max(128).optional(),
+    artRecipeId: z.string().trim().min(1).max(128).optional(),
     entities: z.array(EditableEntityBindingSchema).max(256).default([]),
+    assetSlots: z.array(EditableAssetSlotBindingSchema).max(256).optional(),
     entityPatchOverlay: z
       .record(z.string().trim().min(1).max(128), EditPatchRecordSchema)
       .default({}),

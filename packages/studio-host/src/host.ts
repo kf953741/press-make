@@ -4,7 +4,6 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { randomBytes, randomUUID } from "node:crypto";
 import { performance } from "node:perf_hooks";
-import { renderSVG } from "uqr";
 import {
   isDeployCredentialId,
   type BuiltArtifact,
@@ -57,8 +56,12 @@ import { prepareOriginalIdea } from "./host/original-idea.js";
 import {
   CompilationReceiptCache,
   CreatorSession,
+  createHostProjectMediaContext,
+  openHostCreatorSession,
+  preparePromotedAssetSlotSync,
   type AckStageRevisionResult,
   type CompilationCacheStats,
+  type HostProjectMediaContext,
 } from "./session/index.js";
 import {
   ackStageRevisionOp,
@@ -68,6 +71,7 @@ import {
   redoEditCommandOp,
   resolveDeclaredNaturalLanguageEditOp,
   undoEditCommandOp,
+  verifyCheckpointAssetBindings,
   type HostCreatorSessionBridge,
 } from "./session/host-session-ops.js";
 import { createEnginePluginRegistry, type EnginePluginRegistry } from "./engine-plugins.js";
@@ -76,6 +80,19 @@ import {
   type ComputeOnboardingCapabilitiesInput,
   type StudioOnboardingCapabilities,
 } from "./host/onboarding-capabilities.js";
+import {
+  StatefulShareFeedbackService,
+  createFixedVersionSharePayload,
+  type CreateFixedVersionSharePayloadInput,
+} from "./share/stateful-share-feedback.js";
+import {
+  startHostLanFeedbackPreview,
+  type HostLanFeedbackPreviewContext,
+} from "./share/host-lan-feedback-bridge.js";
+import {
+  CasVerificationEvidenceStore,
+  type HostSharedVerificationResult,
+} from "./verification/index.js";
 import {
   createDeterministicStudioSession,
   createStudioEngineAdapter,
@@ -193,6 +210,7 @@ import {
 } from "./host/export-ops.js";
 import {
   adoptInlineGeneratedImageOp,
+  adoptVerifiedAssetToSessionOp,
   checkWorkspacePixelArtOp,
   convertBlendToGlbOp,
   generateAndAdoptAssetOp,
@@ -203,6 +221,7 @@ import {
   readWorkspaceMediaAssetOp,
   synthesizeProceduralAudioOp,
   useAssetFromLibraryOp,
+  type AdoptVerifiedAssetToSessionRequest,
 } from "./host/asset-ops.js";
 import {
   enhancePromptOp,
@@ -363,7 +382,7 @@ export class StudioHost {
   } | null = null;
   private readonly draftPreviewManager = new DraftPreviewManager();
   private activeLanPreview: {
-    server: SealedArtifactServer;
+    context: HostLanFeedbackPreviewContext;
     info: LanPreviewSessionInfo;
     projectSessionId: string;
     artifactDigestHex: string;
@@ -387,6 +406,9 @@ export class StudioHost {
   private eventSeq = 0;
   private sessionEpochCounter = 0;
   private activeCreatorSession: CreatorSession | null = null;
+  private activeMediaContext: HostProjectMediaContext | null = null;
+  private readonly shareFeedbackServices = new WeakMap<object, Promise<StatefulShareFeedbackService>>();
+  private readonly latestSharedVerificationByRev = new Map<number, HostSharedVerificationResult>();
   private readonly compilationCache = new CompilationReceiptCache();
   private readonly listeners = new Set<(ev: SequencedStudioEvent) => void>();
   private readonly opsCtx: StudioHostOpsContext;
@@ -439,6 +461,8 @@ export class StudioHost {
       playSessionTmpPendingCleanup: this.playSessionTmpPendingCleanup,
       compilationCache: this.compilationCache,
       getActiveProject: () => this.activeProject,
+      getCreatorSession: () => this.activeCreatorSession,
+      getMediaContext: () => this.activeMediaContext,
       getActiveTurnCtx: () => this.activeTurnCtx,
       getActivePreviewInfo: () => this.activePreview?.info ?? null,
       getActiveLanPreviewInfo: () =>
@@ -509,6 +533,7 @@ export class StudioHost {
         }
         return this.activeCreatorSession;
       },
+      getMediaContext: () => this.activeMediaContext,
       submitTuningSave: (req) => this.submitTuningSave(req),
       promoteDocumentToRevision: async ({ ctx, tuningPatch, editableDocument, turnToken }) => {
         const proj = ctx.ledger.getProject(ctx.project.projectId);
@@ -516,12 +541,21 @@ export class StudioHost {
           throw new Error("Cannot promote revision before initial v1 exists");
         }
         const expectedRevision = proj.pointers.previewRev;
-        return this.trackProjectWrite(ctx, turnToken, (abortController) =>
-          this.runOrchestratedTurn({
+        return this.trackProjectWrite(ctx, turnToken, async (abortController) => {
+          const revision = ctx.ledger.getRevision(ctx.project.projectId, expectedRevision);
+          if (!revision) throw new Error("Cannot resolve source for checkpoint promotion");
+          const { applyVerifiedAssets } = await preparePromotedAssetSlotSync({
+            ctx,
+            baselineSourceRev: revision.sourceRev,
+            slots: editableDocument?.assetSlots ?? [],
+            mediaContext: this.activeMediaContext,
+          });
+          return this.runOrchestratedTurn({
             ctx,
             kind: "tune_apply",
             turnToken,
             abortController,
+            ...(applyVerifiedAssets ? { applyReadyDirectorArtwork: applyVerifiedAssets } : {}),
             command: {
               commandId: `studio-doc-promote-${randomUUID().slice(0, 8)}`,
               projectId: ctx.project.projectId,
@@ -534,8 +568,8 @@ export class StudioHost {
               createdAt: new Date().toISOString(),
               expiresAt: new Date(Date.now() + 30 * 60_000).toISOString(),
             },
-          }),
-        );
+          });
+        });
       },
     };
   }
@@ -863,17 +897,18 @@ export class StudioHost {
     });
     this.enginePluginRegistry.ensureEnabledForProject(opened.project.engineId);
     this.activeProject = { ...opened, projectSessionId: randomUUID() };
-    this.activeCreatorSession = await CreatorSession.open({
-      workspaceDir: opened.canonicalWorkspaceDir,
-      projectId: opened.project.projectId,
-      projectSessionId: this.activeProject.projectSessionId,
-      projectSessionEpoch: ++this.sessionEpochCounter,
-      engineId: opened.project.engineId,
-      skeletonId: opened.project.skeletonId,
-      syncWorkspaceConfig: false,
-    });
-
     try {
+      this.activeMediaContext = createHostProjectMediaContext(this.activeProject);
+      this.activeCreatorSession = await openHostCreatorSession({
+        workspaceDir: opened.canonicalWorkspaceDir,
+        projectId: opened.project.projectId,
+        projectSessionId: this.activeProject.projectSessionId,
+        projectSessionEpoch: ++this.sessionEpochCounter,
+        engineId: opened.project.engineId,
+        skeletonId: opened.project.skeletonId,
+        syncWorkspaceConfig: false,
+        mediaContext: this.activeMediaContext,
+      });
       const projRow = opened.ledger.getProject(opened.project.projectId);
       if (
         req.autoBootstrapV1 &&
@@ -912,7 +947,9 @@ export class StudioHost {
 
   private async closeProjectUnlocked(): Promise<void> {
     const ctx = this.activeProject;
+    if (ctx) this.closingProjects.add(ctx);
     const previewStopped = this.stopPreview();
+    const lanStopped = this.stopLanPreview();
     this.pendingPlans.clear();
     this.ttsPreviewCandidates.clear();
     this.imagePreviewCandidates.clear();
@@ -920,7 +957,6 @@ export class StudioHost {
     await this.activeCreatorSession?.drain();
     this.activeCreatorSession = null;
     if (ctx) {
-      this.closingProjects.add(ctx);
       const active = this.activeTurnCtx;
       const pending = [...this.pendingWrites].filter((write) => write.ctx === ctx);
       for (const write of pending) {
@@ -934,11 +970,14 @@ export class StudioHost {
         ...(this.bootstrapPromise ? [this.bootstrapPromise] : []),
       ]);
     }
+    this.activeMediaContext?.close();
+    this.activeMediaContext = null;
+    this.latestSharedVerificationByRev.clear();
 
     try {
       await Promise.allSettled([
         previewStopped,
-        this.stopLanPreview(),
+        lanStopped,
         this.closeAllPlaySessions(),
         this.compilationCache.dispose(),
       ]);
@@ -1387,11 +1426,24 @@ export class StudioHost {
       await this.stopLanPreviewUnlocked();
       this.assertNotClosing(ctx);
 
-      const sessionToken = randomBytes(16).toString("hex");
-      const server = await startSealedArtifactServer(artifact, {
-        mode: "lan-preview",
-        bindHost: "0.0.0.0",
-        sessionToken,
+      const ips = detectLanIpv4Addresses();
+      if (ips.length === 0) throw new Error("LAN preview requires a non-loopback IPv4 network interface");
+      const profile = ctx.engine.playtestProfile(ctx.project);
+      const seed = req.seed ?? profile.defaultSeed;
+      const sceneId = req.sceneId ?? profile.defaultSceneId;
+      const ttlMs = 30 * 60_000;
+      const feedbackService = await this.createShareFeedbackService();
+      const context = await startHostLanFeedbackPreview({
+        ctx,
+        artifact,
+        targetRevNum,
+        seed,
+        sceneId,
+        defaultProfileSceneId: profile.defaultSceneId,
+        lanIps: ips,
+        creatorSession: this.activeCreatorSession,
+        feedbackService,
+        ttlMs,
       });
 
       if (
@@ -1399,50 +1451,24 @@ export class StudioHost {
         this.activeProject !== ctx ||
         this.closingProjects.has(ctx)
       ) {
-        await server.close().catch(() => {});
+        await context.handle.close().catch(() => {});
         throw new Error("LAN preview start was superseded by a newer preview or project lifecycle operation");
       }
 
-      const profile = ctx.engine.playtestProfile(ctx.project);
-      const seed = req.seed ?? profile.defaultSeed;
-      const sceneId = req.sceneId ?? profile.defaultSceneId;
-      const ips = detectLanIpv4Addresses();
-      const hostIp = ips[0]!;
-      const allUrls = ips.map(
-        (ip) => `http://${ip}:${server.port}/s/${sessionToken}/?seed=${seed}&scene=${encodeURIComponent(sceneId)}`,
-      );
-      const url = allUrls[0]!;
-      const qrSvg = renderSVG(url, { ecc: "M", border: 2 });
-      const ttlMs = 30 * 60_000;
-      const expiresAt = new Date(Date.now() + ttlMs).toISOString();
-
-      const info: LanPreviewSessionInfo = {
-        active: true,
-        url,
-        allUrls,
-        hostIp,
-        port: server.port,
-        revision: targetRevNum,
-        artifactDigestLabel: artifact.artifactDigestLabel,
-        seed,
-        sceneId,
-        qrSvg,
-        expiresAt,
-      };
       const expiryTimer = setTimeout(() => {
-        if (this.activeLanPreview?.server === server) {
+        if (this.activeLanPreview?.context.handle === context.handle) {
           void this.stopLanPreview().catch(() => {});
         }
       }, ttlMs);
       expiryTimer.unref?.();
       this.activeLanPreview = {
-        server,
-        info,
+        context,
+        info: context.info,
         projectSessionId: ctx.projectSessionId,
         artifactDigestHex: artifact.artifactDigestHex,
         expiryTimer,
       };
-      return { ...info, allUrls: [...info.allUrls] };
+      return { ...context.info, allUrls: [...context.info.allUrls] };
     });
   }
 
@@ -1456,7 +1482,7 @@ export class StudioHost {
     const prev = this.activeLanPreview;
     this.activeLanPreview = null;
     if (prev.expiryTimer) clearTimeout(prev.expiryTimer);
-    await prev.server.close().catch(() => {});
+    await prev.context.handle.close().catch(() => {});
   }
 
   getLanPreviewStatus(): LanPreviewSessionInfo | null {
@@ -1465,6 +1491,10 @@ export class StudioHost {
       ...this.activeLanPreview.info,
       allUrls: [...this.activeLanPreview.info.allUrls],
     };
+  }
+
+  getActiveLanFeedbackContext(): HostLanFeedbackPreviewContext | null {
+    return this.activeLanPreview?.context ?? null;
   }
 
   resetChatSession(rawReq: ResetChatSessionRequest): Promise<{ ok: true }> {
@@ -1654,6 +1684,70 @@ export class StudioHost {
       opts?.configuredDeployProviders ??
       (await this.secretStore.listConfiguredProviders()).filter((id) => isDeployCredentialId(id));
     return getShareSummaryOp(this.opsCtx, rawReq, { configuredDeployProviders });
+  }
+
+  async createFixedVersionSharePayload(input: CreateFixedVersionSharePayloadInput) {
+    const ctx = this.requireProject();
+    this.assertNotClosing(ctx);
+    this.assertMatchingProjectId(ctx, input.projectId);
+    const checkpoint = await this.activeCreatorSession?.getCheckpointRecord(input.shareCheckpointId);
+    if (this.activeProject !== ctx || !checkpoint?.committedRevision || checkpoint.documentRevision !== input.documentRevision) {
+      throw new Error("Sharing requires a committed checkpoint from the active project");
+    }
+    const revision = ctx.ledger.getRevision(input.projectId, checkpoint.committedRevision);
+    if (!revision || revision.sourceRev !== checkpoint.sourceRev || revision.artifactDigestHex !== input.artifactDigest.toLowerCase()) {
+      throw new Error("Share checkpoint does not match its sealed source and artifact");
+    }
+    await ctx.store.verifySealedArtifact(revision.artifactDigestHex);
+    const summary = await this.getShareSummary({ projectId: input.projectId, projectSessionId: ctx.projectSessionId, revision: revision.revision,
+      ...(input.channel === "public_static" && input.deploymentReceipt ? { deployedUrl: input.deploymentReceipt.liveUrl } : {}) });
+    this.assertNotClosing(ctx);
+    if (this.activeProject !== ctx || !summary.readiness.readyForInstantShare) {
+      throw new Error("The sealed revision is not ready for sharing");
+    }
+
+    if (input.channel === "lan_qr") {
+      const lan = this.activeLanPreview;
+      if (!lan?.info.expiresAt || lan.projectSessionId !== ctx.projectSessionId || lan.artifactDigestHex !== revision.artifactDigestHex ||
+          !lan.info.allUrls.includes(input.lanUrl) || Date.parse(lan.info.expiresAt) <= Date.now()) {
+        throw new Error("The checkpoint has no matching active LAN preview");
+      }
+      const served = lan.context.handle.sharePayload;
+      if (served.shareCheckpointId !== input.shareCheckpointId || served.documentRevision !== input.documentRevision ||
+        (input.targetDeviceProfile && served.targetDeviceProfile !== input.targetDeviceProfile)) {
+        throw new Error("The active LAN feedback link does not serve this checkpoint or device profile");
+      }
+      return structuredClone(served);
+    }
+
+    const link = summary.latestPublishedLink;
+    const receipt = input.deploymentReceipt;
+    if (!link?.verifiedLive || !receipt || link.provider !== receipt.provider || link.deploymentId !== receipt.deploymentId ||
+        link.publishedAt !== receipt.publishedAt || link.liveUrl !== receipt.liveUrl ||
+        !summary.configuredCloudProviders.includes(receipt.provider)) {
+      throw new Error("Public static sharing requires configured hosting and the matching persisted deployment receipt");
+    }
+    return (await this.createShareFeedbackService()).registerSharePayload(createFixedVersionSharePayload(input));
+  }
+
+  async createShareFeedbackService(): Promise<StatefulShareFeedbackService> {
+    const ctx = this.requireProject();
+    this.assertNotClosing(ctx);
+    let pending = this.shareFeedbackServices.get(ctx);
+    if (!pending) {
+      const service = new StatefulShareFeedbackService({
+        storeDir: path.join(ctx.store.storeRoot, "share-feedback"), projectId: ctx.project.projectId,
+      });
+      pending = service.loadFromDisk().then(() => service).catch((error) => {
+        this.shareFeedbackServices.delete(ctx);
+        throw error;
+      });
+      this.shareFeedbackServices.set(ctx, pending);
+    }
+    const service = await pending;
+    this.assertNotClosing(ctx);
+    if (this.activeProject !== ctx) throw new Error("Share feedback service belongs to an inactive project session");
+    return service;
   }
 
   exportRevisionZip(
@@ -1993,7 +2087,29 @@ export class StudioHost {
     rawReq: RunFullShipVerificationRequest,
     turnOpts?: { turnToken?: string },
   ): Promise<RunFullShipVerificationRpcResult> {
-    return runFullShipVerificationOp(this.opsCtx, rawReq, turnOpts);
+    return runFullShipVerificationOp(this.opsCtx, rawReq, turnOpts, (shared) => {
+      this.latestSharedVerificationByRev.set(shared.revision, shared);
+    });
+  }
+
+  getLatestSharedVerification(revision?: number): HostSharedVerificationResult | null {
+    if (revision !== undefined) {
+      return this.latestSharedVerificationByRev.get(revision) ?? null;
+    }
+    let latest: HostSharedVerificationResult | null = null;
+    for (const entry of this.latestSharedVerificationByRev.values()) {
+      if (!latest || entry.revision >= latest.revision) latest = entry;
+    }
+    return latest;
+  }
+
+  createCasVerificationEvidenceStore(): CasVerificationEvidenceStore {
+    const ctx = this.requireProject();
+    this.assertNotClosing(ctx);
+    return new CasVerificationEvidenceStore({
+      store: ctx.store,
+      projectId: ctx.project.projectId,
+    });
   }
 
   generateTtsAsset(
@@ -2054,6 +2170,19 @@ export class StudioHost {
     turnOpts?: { turnToken?: string },
   ): Promise<TurnExecutionResult> {
     return adoptInlineGeneratedImageOp(this.opsCtx, rawReq, turnOpts);
+  }
+
+  adoptVerifiedAssetToSession(
+    req: AdoptVerifiedAssetToSessionRequest,
+  ): Promise<DispatchEditCommandResponse & { readonly assetId: string; readonly adoptedPath: string; readonly contentHash: string }> {
+    const ctx = this.requireProject();
+    this.assertMatchingProjectId(ctx, req.projectId, req.projectSessionId);
+    return this.trackProjectWrite(ctx, undefined, (controller) =>
+      adoptVerifiedAssetToSessionOp(this.opsCtx, req, controller.signal));
+  }
+
+  getMediaJobJournal() {
+    return this.activeMediaContext?.mediaJobJournal ?? null;
   }
 
   updateLockedRules(
@@ -2253,10 +2382,11 @@ export class StudioHost {
           previousSession?.close();
           await previousSession?.drain();
           try {
-            const nextSession = await CreatorSession.open({
+            const nextSession = await openHostCreatorSession({
               workspaceDir: ctx.canonicalWorkspaceDir, projectId: ctx.project.projectId,
               projectSessionId: ctx.projectSessionId, projectSessionEpoch: ++this.sessionEpochCounter,
               engineId: ctx.project.engineId, skeletonId: ctx.project.skeletonId, syncWorkspaceConfig: false,
+              mediaContext: this.activeMediaContext,
             });
             if (this.activeProject === ctx && !this.closingProjects.has(ctx)) this.activeCreatorSession = nextSession;
             else nextSession.close();

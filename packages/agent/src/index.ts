@@ -11,6 +11,8 @@ export * from "./media-tools.js";
 export * from "./gemini-media.js";
 export * from "./blender-tools.js";
 export * from "./host-tools.js";
+export * from "./legacy-compat-quarantine.js";
+export * from "./operation-registry.js";
 export * from "./unified-tools.js";
 export * from "./skill-registry.js";
 export * from "./wait-state-tracker.js";

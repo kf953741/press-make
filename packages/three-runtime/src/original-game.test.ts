@@ -1062,6 +1062,7 @@ describe("createOriginalThreeGame", () => {
         projectId: "pm-orig-bridge",
         seed: 77,
         artRecipeId: "sunlit-craft-ceramic",
+        assetSlots: [{ slotId: "studio-prop", kind: "model3d", label: "Prop", adoptedPath: "assets/first.glb", adoptedHash: "a".repeat(64) }],
         parameters: [{ key: "profileRingCount", label: "Rings", ownerComponent: "fixture", type: "number", min: 6, max: 24, step: 2, defaultValue: 12, applyPolicy: "next_restart", dependencyDomains: ["scene"] }],
         entities: [
           {
@@ -1083,6 +1084,10 @@ describe("createOriginalThreeGame", () => {
       title: "RuntimeSession Bridge Test",
       container: env.container,
       runtimeSession: session,
+      editableDocument: {
+        artRecipeId: "atmospheric-twilight-noir",
+        assetSlots: [{ slotId: "studio-prop", adoptedPath: "assets/checkpoint.glb", adoptedHash: "B".repeat(64) }],
+      },
       shellOptions: { renderer, width: 960, height: 540, autoResize: false },
       config: {
         specs: [{ key: "surfaceRoughness", type: "number", min: 0.08, max: 0.96, step: 0.02 }, { key: "profileRingCount", type: "number", min: 6, max: 24, step: 2 }],
@@ -1102,9 +1107,14 @@ describe("createOriginalThreeGame", () => {
       },
     });
 
+    expect(session.getArtRecipe()?.id).toBe("atmospheric-twilight-noir");
+    expect(session.getAssetSlot("studio-prop")).toMatchObject({ adoptedPath: "assets/checkpoint.glb", adoptedHash: "b".repeat(64) });
+    expect(session.getDocumentRevision()).toBe(0);
+    expect(session.canUndo()).toBe(false);
     game.start();
     game.step(5);
     expect(session.getTick()).toBe(5);
+    expect(() => session.hydratePersistedPresentation({ artRecipeId: "sunlit-craft-ceramic" })).toThrow(/only be hydrated at boot/);
 
     game.setTuning({ surfaceRoughness: 0.24 });
     expect(session.getParam("surfaceRoughness")).toBe(0.24);
@@ -1124,11 +1134,55 @@ describe("createOriginalThreeGame", () => {
     const snap = game.getSnapshot();
     expect(snap.metrics.runtimeCapabilityMode).toBe("controlled");
     expect(snap.metrics.runtimeVerificationCoverage).toBe("controlled_deterministic");
+    expect(snap.paramValues?.surfaceRoughness).toBe(0.24);
+    expect(snap.entityProps?.["studio-prop"]?.scale).toBe(1.5);
+
+    // Controlled hook exposes deterministic step(ticks, actions?) and restoreBookmark(bookmark)
+    const hook = env.win.__PRESSMAKE__ as PressMakeOriginalGameHook;
+    const bmAt5 = session.createBookmark("core_action", "At tick 5");
+    expect(hook.step).toBeUndefined();
+    hook.beginDeterministicVerification();
+    hook.step!(4, [{ tick: 7, actionId: "sculpt_pull", value: 1, sourceDevice: "replay" }]);
+    expect(hook.getSnapshot().tick).toBe(9);
+    expect(session.getTick()).toBe(9);
+    expect(hook.restoreBookmark({ ...bmAt5, tick: 8 })).toBe(false);
+    expect(session.getTick()).toBe(9);
+    expect(hook.restoreBookmark({ ...bmAt5, bookmarkId: "unregistered" })).toBe(false);
+    expect(session.getTick()).toBe(9);
+
+    expect(hook.restoreBookmark(bmAt5)).toBe(true);
+    expect(hook.getSnapshot().tick).toBe(5);
+    expect(session.getTick()).toBe(5);
+    expect(hook.restoreBookmark({ tick: -1 })).toBe(false);
 
     game.restart(99, true);
     expect(session.getTick()).toBe(0);
     expect(game.getTuning().profileRingCount).toBe(18);
 
     game.dispose();
+  });
+
+  it("explicitly reports unsupported step() and restoreBookmark() on undeclared legacy games without faking tick advance", () => {
+    const env = createMockBrowserEnv();
+    const { renderer } = createMockWebGL2Renderer();
+    const legacy = createOriginalThreeGame({
+      title: "Legacy Static Scene",
+      container: env.containerEl as unknown as HTMLElement,
+      shellOptions: { renderer },
+      onFixedStep() {},
+    });
+
+    try {
+      const hook = env.win.__PRESSMAKE__ as PressMakeOriginalGameHook;
+      hook.start();
+      expect(hook.getSnapshot().tick).toBe(0);
+      expect(hook.step).toBeUndefined();
+      expect(() => hook.beginDeterministicVerification()).toThrow(/unsupported for legacy games/i);
+      expect(hook.getSnapshot().tick).toBe(0);
+      expect(hook.restoreBookmark({ bookmarkId: "fake", tick: 12 })).toBe(false);
+      expect(hook.getSnapshot().tick).toBe(0);
+    } finally {
+      legacy.dispose();
+    }
   });
 });

@@ -19,6 +19,8 @@ export type ExportTargetId =
 
 export type ExportTargetCategory = "playable-ad" | "platform" | "desktop";
 export type ExportTargetFormat = "html" | "zip";
+export type ExportTargetSurfaceTier = "core_web" | "quarantined_extension";
+export type ExportTargetMaturity = "production" | "scaffold";
 export type ExportCtaHook =
   | "mraid.open"
   | "ExitApi.exit"
@@ -33,6 +35,11 @@ export interface ExportTargetProfile {
   readonly label: string;
   readonly category: ExportTargetCategory;
   readonly format: ExportTargetFormat;
+  /** ADR-006 tiering: separates standard Web core delivery from quarantined advanced extensions. */
+  readonly surfaceTier: ExportTargetSurfaceTier;
+  /** ADR-006 honesty label: distinguishes production formatters from unverified platform scaffolds. */
+  readonly maturity: ExportTargetMaturity;
+  readonly quarantineReason?: string;
   readonly outputKind?: "scaffold";
   readonly maxBytes: number;
   readonly allowWasmOrPck: boolean;
@@ -44,9 +51,30 @@ export interface ExportTargetProfile {
   readonly supportedEngines: readonly EngineId[];
 }
 
+export type CoreWebExportTargetId = "fixed-link-qr" | "itch-zip" | "single-file-html";
+
+export interface CoreWebExportTarget {
+  readonly id: CoreWebExportTargetId;
+  readonly label: string;
+  readonly labelZh: string;
+  readonly format: "url_qr" | "zip" | "html";
+  readonly surfaceTier: "core_web";
+  readonly maturity: "production";
+  readonly supportedEngines: readonly EngineId[];
+  readonly profileId?: ExportTargetId;
+  readonly unsupportedEngineNotice?: string;
+}
+
 const MB = 1024 * 1024;
-const WEB_JS_ENGINES: readonly EngineId[] = ["phaser-2d", "three-3d"];
-const ALL_WEB_ENGINES: readonly EngineId[] = ["phaser-2d", "three-3d", "godot-4"];
+const WEB_JS_ENGINES: readonly EngineId[] = Object.freeze(["phaser-2d", "three-3d"]);
+const ALL_WEB_ENGINES: readonly EngineId[] = Object.freeze(["phaser-2d", "three-3d", "godot-4"]);
+
+const AD_EXTENSION_QUARANTINE_REASON =
+  "Frozen playable-ad formatter under ADR-006. Network acceptance remains unverified.";
+const PLATFORM_SCAFFOLD_QUARANTINE_REASON =
+  "Platform scaffold isolated in advanced extension tier per ADR-006; requires platform runtime, input/audio, bundle budget, and review verification before store submission.";
+const DESKTOP_LAUNCHER_QUARANTINE_REASON =
+  "Advanced desktop loopback launcher extension isolated per ADR-006; not equivalent to native desktop distribution.";
 
 export const EXPORT_TARGET_PROFILES: Readonly<Record<ExportTargetId, ExportTargetProfile>> = {
   mraid: {
@@ -55,6 +83,9 @@ export const EXPORT_TARGET_PROFILES: Readonly<Record<ExportTargetId, ExportTarge
     label: "MRAID 3.0 Playable Ad",
     category: "playable-ad",
     format: "html",
+    surfaceTier: "quarantined_extension",
+    maturity: "scaffold",
+    quarantineReason: AD_EXTENSION_QUARANTINE_REASON,
     maxBytes: 5 * MB,
     allowWasmOrPck: false,
     forbidXhr: false,
@@ -70,6 +101,9 @@ export const EXPORT_TARGET_PROFILES: Readonly<Record<ExportTargetId, ExportTarge
     label: "AppLovin Playable Ad",
     category: "playable-ad",
     format: "html",
+    surfaceTier: "quarantined_extension",
+    maturity: "scaffold",
+    quarantineReason: AD_EXTENSION_QUARANTINE_REASON,
     maxBytes: 5 * MB,
     allowWasmOrPck: false,
     forbidXhr: false,
@@ -85,6 +119,9 @@ export const EXPORT_TARGET_PROFILES: Readonly<Record<ExportTargetId, ExportTarge
     label: "Unity Ads Playable",
     category: "playable-ad",
     format: "html",
+    surfaceTier: "quarantined_extension",
+    maturity: "scaffold",
+    quarantineReason: AD_EXTENSION_QUARANTINE_REASON,
     maxBytes: 5 * MB,
     allowWasmOrPck: false,
     forbidXhr: false,
@@ -100,6 +137,9 @@ export const EXPORT_TARGET_PROFILES: Readonly<Record<ExportTargetId, ExportTarge
     label: "Google App Campaigns (ExitApi)",
     category: "playable-ad",
     format: "zip",
+    surfaceTier: "quarantined_extension",
+    maturity: "scaffold",
+    quarantineReason: AD_EXTENSION_QUARANTINE_REASON,
     maxBytes: 5 * MB,
     allowWasmOrPck: false,
     forbidXhr: false,
@@ -115,6 +155,9 @@ export const EXPORT_TARGET_PROFILES: Readonly<Record<ExportTargetId, ExportTarge
     label: "Meta Playable Ad (2 MB HTML)",
     category: "playable-ad",
     format: "html",
+    surfaceTier: "quarantined_extension",
+    maturity: "scaffold",
+    quarantineReason: AD_EXTENSION_QUARANTINE_REASON,
     maxBytes: 2 * MB,
     allowWasmOrPck: false,
     forbidXhr: false,
@@ -130,6 +173,9 @@ export const EXPORT_TARGET_PROFILES: Readonly<Record<ExportTargetId, ExportTarge
     label: "TikTok / Pangle Playable ZIP",
     category: "playable-ad",
     format: "zip",
+    surfaceTier: "quarantined_extension",
+    maturity: "scaffold",
+    quarantineReason: AD_EXTENSION_QUARANTINE_REASON,
     maxBytes: 5 * MB,
     allowWasmOrPck: false,
     forbidXhr: false,
@@ -145,6 +191,9 @@ export const EXPORT_TARGET_PROFILES: Readonly<Record<ExportTargetId, ExportTarge
     label: "Mintegral Playable Ad",
     category: "playable-ad",
     format: "html",
+    surfaceTier: "quarantined_extension",
+    maturity: "scaffold",
+    quarantineReason: AD_EXTENSION_QUARANTINE_REASON,
     maxBytes: 5 * MB,
     allowWasmOrPck: false,
     forbidXhr: false,
@@ -160,6 +209,9 @@ export const EXPORT_TARGET_PROFILES: Readonly<Record<ExportTargetId, ExportTarge
     label: "Moloco Playable (Strict No-XHR)",
     category: "playable-ad",
     format: "html",
+    surfaceTier: "quarantined_extension",
+    maturity: "scaffold",
+    quarantineReason: AD_EXTENSION_QUARANTINE_REASON,
     maxBytes: 5 * MB,
     allowWasmOrPck: false,
     forbidXhr: true,
@@ -175,6 +227,9 @@ export const EXPORT_TARGET_PROFILES: Readonly<Record<ExportTargetId, ExportTarge
     label: "Liftoff / Vungle Playable Ad",
     category: "playable-ad",
     format: "html",
+    surfaceTier: "quarantined_extension",
+    maturity: "scaffold",
+    quarantineReason: AD_EXTENSION_QUARANTINE_REASON,
     maxBytes: 5 * MB,
     allowWasmOrPck: false,
     forbidXhr: false,
@@ -190,6 +245,8 @@ export const EXPORT_TARGET_PROFILES: Readonly<Record<ExportTargetId, ExportTarge
     label: "itch.io / Web Portal HTML5 ZIP",
     category: "platform",
     format: "zip",
+    surfaceTier: "core_web",
+    maturity: "production",
     maxBytes: 500 * MB,
     allowWasmOrPck: true,
     forbidXhr: false,
@@ -205,6 +262,9 @@ export const EXPORT_TARGET_PROFILES: Readonly<Record<ExportTargetId, ExportTarge
     label: "WeChat Mini Game Scaffold",
     category: "platform",
     format: "zip",
+    surfaceTier: "quarantined_extension",
+    maturity: "scaffold",
+    quarantineReason: PLATFORM_SCAFFOLD_QUARANTINE_REASON,
     outputKind: "scaffold",
     maxBytes: 20 * MB,
     allowWasmOrPck: true,
@@ -221,6 +281,9 @@ export const EXPORT_TARGET_PROFILES: Readonly<Record<ExportTargetId, ExportTarge
     label: "Douyin Mini Game Scaffold",
     category: "platform",
     format: "zip",
+    surfaceTier: "quarantined_extension",
+    maturity: "scaffold",
+    quarantineReason: PLATFORM_SCAFFOLD_QUARANTINE_REASON,
     outputKind: "scaffold",
     maxBytes: 20 * MB,
     allowWasmOrPck: true,
@@ -237,6 +300,9 @@ export const EXPORT_TARGET_PROFILES: Readonly<Record<ExportTargetId, ExportTarge
     label: "Telegram Mini App Scaffold",
     category: "platform",
     format: "zip",
+    surfaceTier: "quarantined_extension",
+    maturity: "scaffold",
+    quarantineReason: PLATFORM_SCAFFOLD_QUARANTINE_REASON,
     outputKind: "scaffold",
     maxBytes: 50 * MB,
     allowWasmOrPck: true,
@@ -253,6 +319,9 @@ export const EXPORT_TARGET_PROFILES: Readonly<Record<ExportTargetId, ExportTarge
     label: "Discord Activity Scaffold",
     category: "platform",
     format: "zip",
+    surfaceTier: "quarantined_extension",
+    maturity: "scaffold",
+    quarantineReason: PLATFORM_SCAFFOLD_QUARANTINE_REASON,
     outputKind: "scaffold",
     maxBytes: 50 * MB,
     allowWasmOrPck: true,
@@ -269,6 +338,9 @@ export const EXPORT_TARGET_PROFILES: Readonly<Record<ExportTargetId, ExportTarge
     label: "Desktop Double-Click Launcher ZIP",
     category: "desktop",
     format: "zip",
+    surfaceTier: "quarantined_extension",
+    maturity: "scaffold",
+    quarantineReason: DESKTOP_LAUNCHER_QUARANTINE_REASON,
     maxBytes: 500 * MB,
     allowWasmOrPck: true,
     forbidXhr: false,
@@ -286,8 +358,52 @@ export const EXPORT_TARGET_PROFILES: Readonly<Record<ExportTargetId, ExportTarge
   },
 };
 
-export const EXPORT_TARGET_PROFILE_LIST: readonly ExportTargetProfile[] =
-  Object.values(EXPORT_TARGET_PROFILES);
+export const EXPORT_TARGET_PROFILE_LIST: readonly ExportTargetProfile[] = Object.freeze(
+  Object.values(EXPORT_TARGET_PROFILES).map((profile) => {
+    Object.freeze(profile.requiredManifestFiles);
+    return Object.freeze(profile);
+  }),
+);
+Object.freeze(EXPORT_TARGET_PROFILES);
+
+/**
+ * Default Web-first core delivery options per ADR-006:
+ * 1. Fixed Checkpoint Link / QR (`lan_qr` zero-config or credentialed `public_static`)
+ * 2. Standard HTML5 ZIP (`itch-zip`)
+ * 3. Portable Single-File HTML (for JS Web engines; explicitly refuses unsupported `.wasm`/`.pck` bundles)
+ */
+export const CORE_WEB_EXPORT_TARGETS: readonly CoreWebExportTarget[] = Object.freeze([
+  Object.freeze({
+    id: "fixed-link-qr",
+    label: "Fixed-Version Link & QR Code",
+    labelZh: "固定版本链接 / 扫码即玩 (QR)",
+    format: "url_qr",
+    surfaceTier: "core_web",
+    maturity: "production",
+    supportedEngines: ALL_WEB_ENGINES,
+  }),
+  Object.freeze({
+    id: "itch-zip",
+    label: EXPORT_TARGET_PROFILES["itch-zip"].label,
+    labelZh: "标准 HTML5 ZIP 导出包",
+    format: "zip",
+    surfaceTier: "core_web",
+    maturity: "production",
+    supportedEngines: EXPORT_TARGET_PROFILES["itch-zip"].supportedEngines,
+    profileId: "itch-zip",
+  }),
+  Object.freeze({
+    id: "single-file-html",
+    label: "Portable Single-File HTML",
+    labelZh: "单文件便携 HTML (.html)",
+    format: "html",
+    surfaceTier: "core_web",
+    maturity: "production",
+    supportedEngines: WEB_JS_ENGINES,
+    unsupportedEngineNotice:
+      "Single-file HTML does not support Godot .wasm/.pck bundles; use Standard HTML5 ZIP or Fixed-Version Link instead.",
+  }),
+]);
 
 export function isExportTargetId(value: string): value is ExportTargetId {
   return Object.prototype.hasOwnProperty.call(EXPORT_TARGET_PROFILES, value);
@@ -295,4 +411,31 @@ export function isExportTargetId(value: string): value is ExportTargetId {
 
 export function getExportTargetProfile(id: ExportTargetId): ExportTargetProfile {
   return EXPORT_TARGET_PROFILES[id];
+}
+
+/**
+ * Returns the default Web mainline delivery targets only:
+ * Fixed-Version Link/QR, Standard HTML5 ZIP, and Single-File HTML.
+ */
+export function listCoreExportTargets(): readonly CoreWebExportTarget[] {
+  return CORE_WEB_EXPORT_TARGETS;
+}
+
+/**
+ * Returns the subset of the 15 versioned `ExportTargetProfile` records classified as `core_web`.
+ */
+export function listCoreExportTargetProfiles(): readonly ExportTargetProfile[] {
+  return EXPORT_TARGET_PROFILE_LIST.filter((p) => p.surfaceTier === "core_web");
+}
+
+/**
+ * Returns all 14 quarantined advanced extension profiles (9 ad networks + 4 platform scaffolds +
+ * desktop launcher wrapper), preserving backward-compatible IDs while isolating them out of default Web delivery.
+ */
+export function listQuarantinedExtensionTargets(): readonly ExportTargetProfile[] {
+  return EXPORT_TARGET_PROFILE_LIST.filter((p) => p.surfaceTier === "quarantined_extension");
+}
+
+export function isQuarantinedExtensionTarget(id: ExportTargetId): boolean {
+  return EXPORT_TARGET_PROFILES[id].surfaceTier === "quarantined_extension";
 }

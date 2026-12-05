@@ -4,14 +4,17 @@ import os from "node:os";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
 import {
+  AssetsManifestSchema,
   CreatorCheckpointResultSchema,
   PersistedEditableDocumentSchema,
+  assertSafeRelativePosixPath,
   type CreatorCheckpointResult,
   type CreatorSessionSnapshot,
   type DispatchEditCommandResponse,
   type EditCommand,
   type NaturalLanguageEditResolution,
   type PersistedEditableDocument,
+  type EditableAssetSlotBinding,
 } from "@pressmake/protocol";
 import { copyTrackedWorkspace, type TurnExecutionResult } from "@pressmake/core";
 import type { OpenProjectSession } from "../host/types.js";
@@ -33,7 +36,37 @@ import {
   type UndoEditCommandRequest,
 } from "../rpc.js";
 import type { AckStageRevisionResult, CreatorSession } from "./creator-session.js";
+import {
+  syncStagedAssetsIntoCheckpointDir,
+  type HostProjectMediaContext,
+} from "./host-asset-adoption.js";
 import { resolveDeclaredNaturalLanguageEdit } from "./natural-language-edit-router.js";
+
+export async function verifyCheckpointAssetBindings(
+  ctx: Pick<OpenProjectSession, "store">,
+  sourceRev: string,
+  slots: readonly EditableAssetSlotBinding[],
+  legacySourceRev?: string,
+): Promise<void> {
+  if (slots.length === 0) return;
+  const source = await ctx.store.openSourceSnapshot(sourceRev);
+  const byPath = new Map(source.files.map((file) => [file.path, file.sha256Hex]));
+  const unmatched = slots.filter((slot) => {
+    const file = assertSafeRelativePosixPath(slot.adoptedPath.replace(/^\.\//, ""));
+    return byPath.get(file) !== slot.adoptedHash.toLowerCase();
+  });
+  if (unmatched.length === 0) return;
+  // Old manifests may contain placeholder references. Preserve those exact declarations during unrelated edits.
+  const legacyRaw = legacySourceRev ? await ctx.store.readSourceFile(legacySourceRev, "src/assets.manifest.json") : null;
+  const legacyManifest = legacyRaw ? AssetsManifestSchema.safeParse(JSON.parse(legacyRaw)) : null;
+  const legacySlots = new Map(legacyManifest?.success ? legacyManifest.data.slots.map((slot) => [slot.slotId, slot]) : []);
+  for (const slot of unmatched) {
+    const legacy = legacySlots.get(slot.slotId);
+    if (!legacy || legacy.kind !== slot.kind || legacy.adoptedPath !== slot.adoptedPath || legacy.adoptedHash !== slot.adoptedHash) {
+      throw new Error(`Checkpoint asset "${slot.slotId}" is missing from the sealed source or its digest differs`);
+    }
+  }
+}
 
 export interface HostCreatorSessionBridge {
   requireProject(): OpenProjectSession;
@@ -41,6 +74,7 @@ export interface HostCreatorSessionBridge {
   assertNotClosing(ctx: OpenProjectSession): void;
   assertMatchingProjectId(ctx: OpenProjectSession, projectId: string, sessionId?: string): void;
   requireCreatorSession(): CreatorSession;
+  getMediaContext?(): HostProjectMediaContext | null;
   runCheckpoint(ctx: OpenProjectSession, task: () => Promise<CreatorCheckpointResult>): Promise<CreatorCheckpointResult>;
   submitTuningSave(req: SubmitTuningSaveRequest): Promise<{ committed: boolean; revision?: { revision: number } }>;
   promoteDocumentToRevision(params: {
@@ -176,10 +210,20 @@ export async function createCreatorCheckpointOp(
         for (const [key, value] of Object.entries(configDraft.values)) {
           if (baseValues[key] !== value) tuningPatch[key] = value;
         }
-        const editableDocument = snapshot.documentView.entities.length
-          ? PersistedEditableDocumentSchema.parse({ schemaVersion: 1,
+        const hasEditableDocPayload =
+          snapshot.documentView.entities.length > 0 ||
+          Boolean(snapshot.documentView.artRecipeId) ||
+          snapshot.documentView.assetSlots.length > 0;
+        const editableDocument = hasEditableDocPayload
+          ? PersistedEditableDocumentSchema.parse({
+              schemaVersion: 1,
               ...(snapshot.documentView.cameraEntityId ? { cameraEntityId: snapshot.documentView.cameraEntityId } : {}),
-              entities: snapshot.documentView.entities, entityPatchOverlay: {} }) : undefined;
+              ...(snapshot.documentView.artRecipeId ? { artRecipeId: snapshot.documentView.artRecipeId } : {}),
+              entities: snapshot.documentView.entities,
+              ...(snapshot.documentView.assetSlots.length > 0 ? { assetSlots: snapshot.documentView.assetSlots } : {}),
+              entityPatchOverlay: {},
+            })
+          : undefined;
         if (!Object.keys(tuningPatch).length && !editableDocument) throw new Error("No declared parameter or object changes to promote");
         return { snapshot, turn: bridge.promoteDocumentToRevision({ ctx, tuningPatch,
           ...(editableDocument ? { editableDocument } : {}), ...(req.label ? { label: req.label } : {}),
@@ -247,14 +291,21 @@ export async function createCreatorCheckpointOp(
           `${JSON.stringify(configDraft, null, 2)}\n`,
           "utf8",
         );
-        if (Object.keys(entityPatchOverlay).length > 0 || documentView.entities.length > 0) {
+        if (
+          Object.keys(entityPatchOverlay).length > 0 ||
+          documentView.entities.length > 0 ||
+          Boolean(documentView.artRecipeId) ||
+          documentView.assetSlots.length > 0
+        ) {
           await writeFile(
             path.join(tmpDir, "src", "editable-document.json"),
             `${JSON.stringify(
               {
                 schemaVersion: 1,
-                cameraEntityId: documentView.cameraEntityId,
+                ...(documentView.cameraEntityId ? { cameraEntityId: documentView.cameraEntityId } : {}),
+                ...(documentView.artRecipeId ? { artRecipeId: documentView.artRecipeId } : {}),
                 entities: documentView.entities,
+                ...(documentView.assetSlots.length > 0 ? { assetSlots: documentView.assetSlots } : {}),
                 entityPatchOverlay,
               },
               null,
@@ -263,7 +314,15 @@ export async function createCreatorCheckpointOp(
             "utf8",
           );
         }
+        await syncStagedAssetsIntoCheckpointDir({
+          tmpDir,
+          slots: documentView.assetSlots,
+          mediaContext: bridge.getMediaContext?.() ?? null,
+        });
         const snap = await ctx.store.snapshotSource(tmpDir);
+        const previewRevision = ctx.ledger.getProject(ctx.project.projectId)?.pointers.previewRev;
+        const legacySourceRev = previewRevision == null ? undefined : ctx.ledger.getRevision(ctx.project.projectId, previewRevision)?.sourceRev;
+        await verifyCheckpointAssetBindings(ctx, snap.sourceRev, documentView.assetSlots, legacySourceRev);
         sourceRev = snap.sourceRev;
       } finally {
         await rm(tmpDir, { recursive: true, force: true }).catch(() => {});

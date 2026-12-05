@@ -409,3 +409,33 @@ export function buildShareOptionsSummary(
     advancedExportAvailable: true,
   };
 }
+
+export {
+  StatefulShareFeedbackService,
+  createFixedVersionSharePayload,
+  toQualificationDeviceBudgetEvidence,
+  type ApplyFeedbackEditRoundOptions,
+  type CreateFixedVersionSharePayloadInput,
+  type CreateLanQrSharePayloadInput,
+  type CreatePublicStaticSharePayloadInput,
+  type FeedbackEditRoundResult,
+  type FeedbackResolutionReceipt,
+  type FeedbackResolutionStatus,
+  type ImportedFeedbackContext,
+  type PublicStaticDeploymentReceipt,
+  type StoredPlaytestShareFeedback,
+} from "../share/stateful-share-feedback.js";
+export {
+  issueLanFeedbackToken,
+  verifyLanFeedbackToken,
+  startLanFeedbackServer,
+  type LanFeedbackClientSubmission,
+  type LanFeedbackServerHandle,
+  type LanFeedbackTokenClaims,
+  type StartLanFeedbackServerOptions,
+} from "../share/lan-feedback-server.js";
+export {
+  startHostLanFeedbackPreview,
+  type HostLanFeedbackPreviewContext,
+  type StartHostLanFeedbackPreviewInput,
+} from "../share/host-lan-feedback-bridge.js";

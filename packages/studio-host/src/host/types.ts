@@ -48,6 +48,8 @@ import type { MultiSeedSimulationParams } from "@pressmake/playtest/kernel";
 import type { SecretStore } from "../credentials.js";
 import type { EnginePluginRegistry } from "../engine-plugins.js";
 import type { CompilationReceiptCache } from "../session/compilation-receipt-cache.js";
+import type { CreatorSession } from "../session/creator-session.js";
+import type { HostProjectMediaContext } from "../session/host-asset-adoption.js";
 import type {
   OpenedStudioProject,
   StudioEnginesOptions,
@@ -568,6 +570,8 @@ export interface StudioHostOpsContext {
   readonly playSessionTmpPendingCleanup: Set<Promise<void>>;
   readonly compilationCache: CompilationReceiptCache;
   getActiveProject(): OpenProjectSession | null;
+  getCreatorSession?(): CreatorSession | null;
+  getMediaContext?(): HostProjectMediaContext | null;
   getActiveTurnCtx(): {
     state: ActiveTurnState;
     turnToken?: string;

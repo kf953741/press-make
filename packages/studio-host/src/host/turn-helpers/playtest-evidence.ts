@@ -31,6 +31,12 @@ import type {
   StudioCandidatePlaytestResult,
   StudioHostOpsContext,
 } from "../types.js";
+import {
+  SHARED_SHIP_ASSERTION_ID,
+  VERIFICATION_SUITE_REL_PATH,
+  runHostSharedVerificationIfDeclared,
+  type HostSharedVerificationResult,
+} from "../../verification/host-verification-bridge.js";
 import { buildCandidateInspectionOp } from "./candidate-build.js";
 
 export function buildBriefFidelityChecklist(params: {
@@ -434,6 +440,7 @@ export async function runFullShipVerificationOp(
   host: StudioHostOpsContext,
   rawReq: RunFullShipVerificationRequest,
   turnOpts?: { turnToken?: string },
+  onSharedVerification?: (result: HostSharedVerificationResult) => void,
 ): Promise<RunFullShipVerificationRpcResult> {
   const req = RunFullShipVerificationRequestSchema.parse(rawReq);
   const ctx = host.requireProject();
@@ -463,6 +470,10 @@ export async function runFullShipVerificationOp(
         `Project "${ctx.project.projectId}" is currently locked by another running Press Make process`,
       );
     }
+    const target = req.revision ?? ctx.ledger.getProject(ctx.project.projectId)?.pointers.previewRev;
+    const revision = target == null ? null : ctx.ledger.getRevision(ctx.project.projectId, target);
+    const declared = revision && await ctx.store.readSourceFile(revision.sourceRev, VERIFICATION_SUITE_REL_PATH) !== null;
+    let sharedFailure: string | undefined;
     const orch = new TurnOrchestrator({
       project: ctx.project,
       workspaceDir: ctx.canonicalWorkspaceDir,
@@ -474,12 +485,52 @@ export async function runFullShipVerificationOp(
       ...(host.externalStagingBaseDir ? { externalStagingBaseDir: host.externalStagingBaseDir } : {}),
       playtest: {
         suiteVersion: host.playtest.suiteVersion,
-        run: (p) => host.playtest.run({ ...p, ...(effectiveTurnToken ? { turnToken: effectiveTurnToken } : {}) }),
+        run: async (p) => {
+          const evidence = await host.playtest.run({ ...p, ...(effectiveTurnToken ? { turnToken: effectiveTurnToken } : {}) });
+          if (!declared || !revision) return evidence;
+          let passed = false;
+          let message: string;
+          try {
+            const shared = await runHostSharedVerificationIfDeclared({
+              ctx,
+              revision,
+              compilationCache: host.compilationCache,
+              loadVerifiedBuiltArtifact: async () => p.artifact,
+              signal: ac.signal,
+            });
+            if (!shared.declared) throw new Error("Sealed verification contract disappeared");
+            ac.signal.throwIfAborted();
+            host.assertNotClosing(ctx);
+            onSharedVerification?.(shared);
+            const signed = shared.schedulerResult.browserEvidence;
+            passed = shared.passed && Boolean(signed);
+            message = passed ? signed!.evidenceId : shared.reasons.join(" | ") || "Shared browser evidence missing";
+          } catch (error) {
+            ac.signal.throwIfAborted();
+            message = error instanceof Error ? error.message : String(error);
+          }
+          if (!passed) sharedFailure = `shared_verification: ${message}`;
+          return {
+            ...evidence,
+            ...(passed ? {} : { promotable: false, verificationLevel: "failed" as const }),
+            assertions: [
+              ...evidence.assertions.filter((item) => item.id !== SHARED_SHIP_ASSERTION_ID),
+              {
+                id: SHARED_SHIP_ASSERTION_ID,
+                viewportId: evidence.environments[0]!.viewportId,
+                name: "Signed shared browser verification",
+                mandatory: true,
+                passed,
+                message,
+              },
+            ],
+          };
+        },
       },
     });
     const res = await orch.runFullShipVerification({
-      ...(req.revision !== undefined ? { revision: req.revision } : {}),
-      ...(req.skipIfAlreadyVerified !== undefined ? { skipIfAlreadyVerified: req.skipIfAlreadyVerified } : {}),
+      ...(target != null ? { revision: target } : {}),
+      ...(declared ? { skipIfAlreadyVerified: false } : req.skipIfAlreadyVerified !== undefined ? { skipIfAlreadyVerified: req.skipIfAlreadyVerified } : {}),
       signal: ac.signal,
       onEvent: (ev) => host.emit(ev, ev.attemptId, effectiveTurnToken),
     });
@@ -509,7 +560,7 @@ export async function runFullShipVerificationOp(
         ? { alreadyFullVerified: res.alreadyFullVerified }
         : {}),
       durationMs: res.evidence.durationMs,
-      reasons: res.reasons,
+      reasons: sharedFailure ? [...res.reasons, sharedFailure] : res.reasons,
       evidenceId: res.evidence.evidenceId,
       ...(res.failedDiagnosis ? { failedDiagnosis: res.failedDiagnosis } : {}),
       ...(snapshot ? { snapshot } : {}),

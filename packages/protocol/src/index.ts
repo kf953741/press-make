@@ -12,3 +12,4 @@ export * from "./scene-audit.js";
 export * from "./edit-command.js";
 export * from "./runtime-module.js";
 export * from "./art-recipe.js";
+export * from "./device-and-feedback.js";

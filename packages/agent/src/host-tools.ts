@@ -31,12 +31,10 @@ import {
   GameConfigSchema,
   GLB_RUNTIME_PROFILES,
   type GlbRuntimeProfile,
-  MAX_PIXEL_ART_TARGET_DIMENSION,
   MediaOperationIdSchema,
   MediaOperationKindSchema,
   PROP_3D_PRESETS,
   SimulationScenarioSchema,
-  SimulationStrategySchema,
   TurnQuestionnaireSchema,
   TtsSpeakerSpecSchema,
   assertSafeRelativePosixPath,
@@ -81,13 +79,13 @@ import {
 } from "./media-tools.js";
 import type { GodotControlledToolsCallbacks } from "./tools.js";
 import {
+  DEFAULT_OPERATION_REGISTRY,
+  type ResolvedOperationInvocation,
+} from "./operation-registry.js";
+import {
   UNIFIED_READ_ONLY_TOOLS,
   UNIFIED_TOOL_NAMES,
-  UNIFIED_WRITE_ONLY_TOOLS,
-  buildUnifiedHostTools,
-  isUnifiedToolName,
   resolveToolSurface,
-  resolveUnifiedToolDispatch,
   type HostToolSurface,
 } from "./unified-tools.js";
 
@@ -584,21 +582,6 @@ function parseImageDataUrl(raw: string): { dataUrl: string; mediaType: "image/pn
   };
 }
 
-const mediaOperationProperty = {
-  type: "string",
-  description: "Stable operation ID from a previous response. Reuse it for the same request after a verified rejection.",
-};
-
-const mediaWaitSecondsProperty = {
-  type: "number",
-  minimum: 0,
-  maximum: MAX_AGENT_MEDIA_WAIT_SECONDS,
-  description:
-    `Optional wait window in seconds (0..${MAX_AGENT_MEDIA_WAIT_SECONDS}). ` +
-    "0 returns immediately after local queue acceptance or performs an instant non-blocking check on resume_media. " +
-    "Defaults: 0s for generate_3d_model, 5s for music, 15s for image/sfx/speech, and 0s for resume_media.",
-};
-
 function resolveMediaWaitBudgetMs(
   ctx: UnifiedHostToolContext,
   rawWaitSeconds: unknown,
@@ -725,10 +708,6 @@ function formatMediaReadyNoticeText(
   return lines.join("\n");
 }
 
-const assetProfileProperty = {
-  type: "string", enum: [...GLB_RUNTIME_PROFILES],
-  description: "Choose the intended runtime capability: static visual, skinned humanoid, or vehicle with four independent wheels.",
-};
 function modelAssetProfile(value: unknown): GlbRuntimeProfile {
   if (value === undefined) return "static";
   if (typeof value !== "string" || !GLB_RUNTIME_PROFILES.includes(value as GlbRuntimeProfile)) {
@@ -1091,772 +1070,9 @@ type ToolAvailability = {
 };
 
 export function buildCodexDynamicToolSpecs<T extends ToolAvailability>(ctx: T): CodexDynamicToolSpec[] {
-  if (ctx.mode === "text") {
-    return [];
-  }
-  const requestedSurface = ctx.toolSurface ?? ctx.callbacks?.toolSurface;
-  if (resolveToolSurface(requestedSurface, { defaultSurface: "legacy" }) === "unified") {
-    return buildUnifiedHostTools(ctx);
-  }
-  const tools: CodexDynamicToolSpec[] = [
-    {
-      type: "function",
-      name: "pressmake_get_stage_context",
-      description:
-        "Read src/config.json, src/assets.manifest.json, and design-constraints.json from the Press Make project.",
-      inputSchema: { type: "object", properties: {} },
-    },
-    {
-      type: "function",
-      name: "pressmake_library_search",
-      description:
-        "Search existing images, sprites, audio files, and 3D models in the workspace and local asset libraries.",
-      inputSchema: {
-        type: "object",
-        properties: {
-          query: { type: "string", description: "Optional substring filter" },
-          kind: { type: "string", enum: ["all", "image", "audio", "model3d"] },
-        },
-      },
-    },
-    {
-      type: "function",
-      name: "pressmake_check_pixel_art",
-      description:
-        "Read-only quality inspection on a workspace PNG pixel-art sprite: detects logical grid resolution, integer upscale factor, semi-transparent fringe pixels, palette count, isolated noise pixels, outline coverage, and feet baseline row.",
-      inputSchema: {
-        type: "object",
-        properties: {
-          path: { type: "string", description: "Workspace-relative path to the PNG sprite" },
-          expectedWidth: { type: "number", description: "Optional expected logical width in pixels" },
-          expectedHeight: { type: "number", description: "Optional expected logical height in pixels" },
-          maxColors: { type: "number", description: "Optional maximum allowed color count" },
-          outlineHex: { type: "string", description: "Optional expected 6-digit hex outline color (e.g. #14141c)" },
-          baselineRow: { type: "number", description: "Optional expected feet baseline row index" },
-        },
-        required: ["path"],
-      },
-    },
-    {
-      type: "function",
-      name: "pressmake_inspect_glb",
-      description:
-        "Inspect a glTF 2.0 binary (.glb) 3D model inside the workspace: reports mesh/material/animation/triangle counts, bounding box size, and self-contained offline compliance.",
-      inputSchema: {
-        type: "object",
-        properties: {
-          path: { type: "string", description: "Workspace-relative path to the .glb file" },
-          assetProfile: assetProfileProperty,
-          maxGameTriangles: { type: "integer", minimum: 100, maximum: 300000 },
-        },
-        required: ["path"],
-      },
-    },
-    {
-      type: "function",
-      name: "pressmake_blender_status",
-      description:
-        "Check if local Blender 4.0+ CLI is installed and available for headless .blend -> .glb conversion.",
-      inputSchema: { type: "object", properties: {} },
-    },
-    {
-      type: "function",
-      name: "pressmake_list_art_kit",
-      description:
-        "List Press Make's bundled offline Art Kit (512x256 RGBE HDRIs, CC0 PBR textures, and sculpted fallback starter GLBs) with IDs, sizes, and material metadata. Zero network required.",
-      inputSchema: { type: "object", properties: {} },
-    },
-  ];
-
-  if (ctx.callbacks?.playtestCandidate) {
-    tools.push({
-      type: "function",
-      name: "pressmake_playtest_candidate",
-      description:
-        "Build and run Press Make's authoritative Playtest gate on the current candidate game, returning exact promotion gate reasons, page/console errors, assertion results, and compact rendered screenshots. Omit `seed` to use the project's canonical defaultSeed so in-turn checks match final commit evidence. Use `viewports: [\"desktop\"]` during iterative debugging (faster, smaller screenshot context), and run a single full `[\"desktop\", \"mobile\"]` verification once changes are final — if files remain unchanged, the promotion gate reuses that verified evidence directly without re-running playtest. Set experienceProbe in design-constraints.json to check a specific interaction.",
-      inputSchema: {
-        type: "object",
-        properties: {
-          seed: { type: "number" },
-          sceneId: { type: "string" },
-          viewports: { type: "array", items: { type: "string", enum: ["desktop", "mobile"] } },
-        },
-      },
-    });
-  }
-
-  if (ctx.callbacks?.playSession) {
-    tools.push({
-      type: "function",
-      name: "pressmake_play_session",
-      description:
-        "Run a stateful multi-turn Chromium playtest session on the candidate workspace (`open` -> `act` -> `inspect` -> `capture` -> `close`). Play through later waves, level 2, upgrades, boss fights, and win/fail/restart screens, switch desktop/mobile viewports, burst-capture motion frames, and invoke optional window.__PRESSMAKE__.debug hooks.",
-      inputSchema: {
-        type: "object",
-        additionalProperties: false,
-        properties: {
-          action: {
-            type: "string",
-            enum: ["open", "act", "inspect", "capture", "close"],
-            description: "Session lifecycle action to execute.",
-          },
-          sessionId: {
-            type: "string",
-            description: "Session ID returned by `open` (required for `act`, `inspect`, `capture`; optional on `close`).",
-          },
-          viewport: {
-            type: "string",
-            enum: ["desktop", "mobile"],
-            description: "Viewport preset for `open` (desktop 1280x720 or mobile 390x844 touch).",
-          },
-          seed: { type: "number", description: "Optional deterministic seed for `open`." },
-          sceneId: { type: "string", description: "Optional scene ID for `open`." },
-          actions: {
-            type: "array",
-            minItems: 1,
-            maxItems: 25,
-            description: "Sequential player actions for `act`.",
-            items: {
-              type: "object",
-              properties: {
-                type: { type: "string", enum: ["click", "key", "drag", "wait", "viewport", "debug"] },
-                selector: { type: "string" },
-                label: { type: "string" },
-                x: { type: "number", minimum: 0, maximum: 1 },
-                y: { type: "number", minimum: 0, maximum: 1 },
-                button: { type: "string", enum: ["left", "right", "middle"] },
-                doubleClick: { type: "boolean" },
-                code: { type: "string", description: "KeyboardEvent.code e.g. ArrowRight, Space, KeyW" },
-                holdMs: { type: "number", minimum: 0, maximum: 4000 },
-                fromX: { type: "number", minimum: 0, maximum: 1 },
-                fromY: { type: "number", minimum: 0, maximum: 1 },
-                toX: { type: "number", minimum: 0, maximum: 1 },
-                toY: { type: "number", minimum: 0, maximum: 1 },
-                steps: { type: "integer", minimum: 1, maximum: 60 },
-                ms: { type: "number", minimum: 0, maximum: 5000 },
-                viewport: { type: "string", enum: ["desktop", "mobile"] },
-                command: { type: "string", enum: ["reset", "setSeed", "step", "warp"] },
-                seed: { type: "number" },
-                ticks: { type: "integer", minimum: 1, maximum: 1000 },
-                input: { type: "object", additionalProperties: true },
-                target: { type: "string", description: "Optional target ID or scene for debug.warp" },
-                level: { type: "string", description: "Optional level identifier for debug.warp" },
-                phase: { type: "string", description: "Optional target phase for debug.warp" },
-              },
-              required: ["type"],
-            },
-          },
-          burstCount: {
-            type: "integer",
-            minimum: 1,
-            maximum: 4,
-            description: "Number of frames to capture (1..4) in `capture`.",
-          },
-          intervalMs: {
-            type: "integer",
-            minimum: 100,
-            maximum: 1500,
-            description: "Interval in ms between burst frames (100..1500) in `capture`.",
-          },
-        },
-        required: ["action"],
-      },
-    });
-  }
-
-  if (ctx.mode === "execute" && ctx.callbacks?.simulateGame) {
-    tools.push({
-      type: "function",
-      name: "pressmake_simulate_game",
-      description: "Build the current candidate in isolation and compare idle and active gameplay across seeds. Returns observed scenarios, input divergence, and score summaries.",
-      inputSchema: {
-        type: "object",
-        additionalProperties: false,
-        properties: {
-          seeds: {
-            type: "array",
-            minItems: 1,
-            maxItems: 10,
-            uniqueItems: true,
-            items: { type: "integer", minimum: Number.MIN_SAFE_INTEGER, maximum: Number.MAX_SAFE_INTEGER },
-          },
-          sceneId: { type: "string", minLength: 1, maxLength: 128 },
-          durationMsPerSeed: { type: "integer", minimum: 200, maximum: 15_000 },
-          strategies: { type: "array", minItems: 1, maxItems: 3, uniqueItems: true,
-            items: { type: "string", enum: [...SimulationStrategySchema.options] } },
-        },
-      },
-    });
-  }
-
-  if (ctx.callbacks?.godot) {
-    tools.push(
-      {
-        type: "function",
-        name: "godot_status",
-        description: "Inspect installed Godot 4.3+ executable, version, diagnostics, and Web export template readiness.",
-        inputSchema: { type: "object", properties: {} },
-      },
-      {
-        type: "function",
-        name: "godot_run_headless",
-        description:
-          "Run the candidate Godot 4 project headless (--headless --quit-after N) to catch GDScript parse/runtime errors.",
-        inputSchema: {
-          type: "object",
-          properties: {
-            quitAfterFrames: { type: "number" },
-            timeoutMs: { type: "number" },
-          },
-        },
-      },
-    );
-  }
-
-  if (ctx.mode === "plan") {
-    tools.push(
-      {
-        type: "function",
-        name: "pressmake_ask_questionnaire",
-        description:
-          "Ask the creator 1-3 crisp multiple-choice questions to resolve major gameplay or art direction choices before finalizing a plan.",
-        inputSchema: {
-          type: "object",
-          properties: {
-            title: { type: "string" },
-            questions: {
-              type: "array",
-              minItems: 1,
-              maxItems: 3,
-              items: {
-                type: "object",
-                properties: {
-                  id: { type: "string" },
-                  question: { type: "string" },
-                  options: { type: "array", items: { type: "string" }, minItems: 2, maxItems: 6 },
-                  multiSelect: { type: "boolean" },
-                },
-                required: ["id", "question", "options"],
-              },
-            },
-          },
-          required: ["questions"],
-        },
-      },
-      {
-        type: "function",
-        name: "pressmake_submit_plan",
-        description:
-          "Submit a structured, step-by-step execution plan bound to the current project revision for creator approval before any files are modified. Whenever planning a new game or major visual/gameplay redesign, populate directorSpec thoroughly (opening shot, palette & lighting, landmarks & ambient life, distinct silhouettes & hero back details, feel/physics & secondary motion, module contract, and game-specific verification checklist) with no artificial length cap.",
-        inputSchema: {
-          type: "object",
-          properties: {
-            title: { type: "string" },
-            summary: { type: "string" },
-            directorSpec: {
-              type: "object",
-              description:
-                "Game Director Production Specification. Populate thoroughly whenever planning a new game or major visual/gameplay redesign (no artificial character cap).",
-              properties: {
-                openingShot: {
-                  type: "string",
-                  description:
-                    "Exact first-2-seconds camera framing: foreground hero, moving mid-ground landmark, far horizon silhouette, live attract-mode title framing, and 9:16 mobile portrait legibility.",
-                },
-                paletteAndLighting: {
-                  type: "string",
-                  description:
-                    "Concrete sky/key-light/shadow color triad, surface palette, dynamic lighting, and shading/post-pass recipe.",
-                },
-                landmarksAndLife: {
-                  type: "array",
-                  items: { type: "string" },
-                  description:
-                    "Iconic landmarks and continuous ambient motion (trains, crowds, flags, birds, windmills, waterfalls, beacons).",
-                },
-                distinctSilhouettes: {
-                  type: "array",
-                  items: { type: "string" },
-                  description:
-                    "Distinct silhouettes for player hero and rivals/enemies, prioritizing 3rd-person back/shoulder/tail/scarf detail where the camera looks.",
-                },
-                feelAndSecondaryMotion: {
-                  type: "string",
-                  description:
-                    "Concrete physics numbers, unified surface/physics/VFX/audio coupling table, and secondary inertia motion (body roll, scarf/cloak lag, FOV kick, recoil, comic pop-ups).",
-                },
-                moduleContract: {
-                  type: "string",
-                  description:
-                    "Coordinate conventions, shared parameter/state tables, and single-source event bus contract.",
-                },
-                verificationChecklist: {
-                  type: "array",
-                  items: { type: "string" },
-                  description:
-                    "5-8 game-specific failure-mode QA checks to verify on desktop and mobile frames during candidate playtest.",
-                },
-              },
-            },
-            steps: {
-              type: "array",
-              minItems: 1,
-              maxItems: 16,
-              items: {
-                type: "object",
-                properties: {
-                  id: { type: "string" },
-                  title: { type: "string" },
-                  detail: { type: "string" },
-                },
-                required: ["id", "title", "detail"],
-              },
-            },
-          },
-          required: ["title", "summary", "steps"],
-        },
-      },
-    );
-    return tools.filter((tool) => READ_ONLY_TOOLS.has(tool.name));
-  }
-
-  // Execute-mode write & media tools
-  tools.push(
-    {
-      type: "function",
-      name: "pressmake_update_tuning_config",
-      description:
-        "Atomically update numeric/boolean values in src/config.json with range & step validation.",
-      inputSchema: {
-        type: "object",
-        properties: {
-          patch: { type: "object", additionalProperties: true },
-        },
-        required: ["patch"],
-      },
-    },
-    {
-      type: "function",
-      name: "pressmake_image_process",
-      description:
-        "Process candidate PNG sprites/textures: bg_remove (alpha matting; despill=true removes white/green fringes, removeInteriorHoles=true clears enclosed gaps such as between legs), trim, crop, resize, grid_split (slice sprite sheet into frames), fix_pixel_art (auto-detect/snap uneven AI pixel grids, binarize alpha, merge near-color diffusion noise), normalize_frames (re-register every cols x rows sprite-sheet cell on one equal-size frame pinned to a bottom-center/center anchor; reports maxAnchorDriftBeforePx/AfterPx), make_tileable (cross-fade wrap seams, default blendFraction 0.15; reports seamErrorBefore/After), or derive_pbr (wrap-around Sobel normal map + roughness map from an albedo; writes normalOutputPath and roughnessOutputPath).",
-      inputSchema: {
-        type: "object",
-        properties: {
-          op: {
-            type: "string",
-            enum: [
-              "bg_remove", "trim", "crop", "resize", "grid_split", "fix_pixel_art",
-              "normalize_frames", "make_tileable", "derive_pbr",
-            ],
-          },
-          inputPath: { type: "string" },
-          outputPath: { type: "string" },
-          outputDir: { type: "string" },
-          prefix: { type: "string" },
-          tolerance: { type: "number" },
-          keyColorHex: { type: "string" },
-          feather: { type: "number" },
-          padding: { type: "number" },
-          x: { type: "number" },
-          y: { type: "number" },
-          width: { type: "number" },
-          height: { type: "number" },
-          interpolation: { type: "string", enum: ["nearest", "bilinear"] },
-          cols: { type: "number" },
-          rows: { type: "number" },
-          skipEmpty: { type: "boolean" },
-          emitAtlasJson: { type: "boolean", description: "When op=grid_split, emit a Phaser/Pixi JSON hash atlas alongside frames" },
-          atlasPath: { type: "string", description: "Optional workspace-relative path for the emitted sprite-sheet JSON atlas" },
-          targetWidth: { type: "integer", minimum: 1, maximum: MAX_PIXEL_ART_TARGET_DIMENSION },
-          targetHeight: { type: "integer", minimum: 1, maximum: MAX_PIXEL_ART_TARGET_DIMENSION },
-          mergeDistance: { type: "number" },
-          preserveScale: { type: "boolean" },
-          despill: { type: "boolean", description: "op=bg_remove: un-mix background-coloured fringe pixels on the subject rim (default false)" },
-          removeInteriorHoles: { type: "boolean", description: "op=bg_remove: also clear background-coloured holes enclosed by the subject (default false)" },
-          anchor: { type: "string", enum: ["bottom-center", "center"], description: "op=normalize_frames: shared frame anchor (default bottom-center)" },
-          alphaThreshold: { type: "number", minimum: 0, maximum: 254, description: "op=normalize_frames: alpha <= threshold is ignored when measuring frame bounds (default 8)" },
-          blendFraction: { type: "number", minimum: 0.02, maximum: 0.5, description: "op=make_tileable: seam cross-fade band as a fraction of each axis (default 0.15)" },
-          normalOutputPath: { type: "string", description: "op=derive_pbr: normal map PNG path (default <input>_normal.png)" },
-          roughnessOutputPath: { type: "string", description: "op=derive_pbr: roughness map PNG path (default <input>_roughness.png)" },
-          normalStrength: { type: "number", minimum: 0, maximum: 32, description: "op=derive_pbr: normal slope gain (default 2)" },
-          normalConvention: { type: "string", enum: ["opengl", "directx"], description: "op=derive_pbr: green channel convention (default opengl)" },
-        },
-        required: ["op", "inputPath"],
-      },
-    },
-    {
-      type: "function",
-      name: "pressmake_library_use",
-      description:
-        "Copy an existing verified asset found via pressmake_library_search into a candidate workspace path (and update CREDITS.md when attribution metadata is present).",
-      inputSchema: {
-        type: "object",
-        properties: {
-          assetId: { type: "string" },
-          targetPath: { type: "string" },
-          writeCredits: { type: "boolean" },
-        },
-        required: ["assetId", "targetPath"],
-      },
-    },
-    {
-      type: "function",
-      name: "pressmake_library_import",
-      description:
-        "Import a verified cross-project library asset (found via pressmake_library_search) into isolated candidate staging and record license/attribution in CREDITS.md.",
-      inputSchema: {
-        type: "object",
-        properties: {
-          assetId: { type: "string" },
-          targetPath: { type: "string" },
-          writeCredits: { type: "boolean" },
-        },
-        required: ["assetId", "targetPath"],
-      },
-    },
-    {
-      type: "function",
-      name: "pressmake_generate_audio",
-      description:
-        "Synthesize a deterministic Web-ready 16-bit PCM WAV sound effect or looping BGM into the candidate workspace.",
-      inputSchema: {
-        type: "object",
-        properties: {
-          preset: {
-            type: "string",
-            enum: [...AUDIO_PRESETS],
-          },
-          outputPath: { type: "string" },
-          durationSec: { type: "number" },
-          frequencyHz: { type: "number" },
-          volume: { type: "number" },
-          seed: { type: "number" },
-        },
-        required: ["preset", "outputPath"],
-      },
-    },
-    {
-      type: "function",
-      name: "pressmake_generate_3d_prop",
-      description:
-        "Generate a zero-cost, self-contained procedural low-poly glTF 2.0 binary (.glb) 3D prop (crate, crystal, tree, spaceship, tower, coin) directly into the candidate workspace.",
-      inputSchema: {
-        type: "object",
-        properties: {
-          preset: { type: "string", enum: [...PROP_3D_PRESETS] },
-          outputPath: { type: "string", description: "Workspace-relative tracked .glb output path (e.g. assets/models/prop-crystal.glb)" },
-          primaryHex: { type: "string", description: "Optional 6-digit hex primary albedo color (e.g. #38BDF8)" },
-          accentHex: { type: "string", description: "Optional 6-digit hex accent/emissive color (e.g. #A855F7)" },
-          scale: { type: "number", minimum: 0.2, maximum: 10 },
-          seed: { type: "integer", minimum: 0, maximum: 1_000_000 },
-        },
-        required: ["preset", "outputPath"],
-      },
-    },
-    {
-      type: "function",
-      name: "pressmake_blend_to_glb",
-      description:
-        "Safely convert a workspace .blend source file into a verified self-contained .glb via local Blender 4.0+ CLI (--background --factory-startup --disable-autoexec).",
-      inputSchema: {
-        type: "object",
-        properties: {
-          inputPath: { type: "string", description: "Workspace-relative .blend path" },
-          outputPath: { type: "string", description: "Workspace-relative .glb output path" },
-          timeoutMs: { type: "number" },
-        },
-        required: ["inputPath", "outputPath"],
-      },
-    },
-    {
-      type: "function",
-      name: "pressmake_process_3d_actor",
-      description:
-        "Normalize and optimize a workspace 3D .glb asset (metric scale, grounded pivot, optional canonical 36-bone humanoid auto-rigging, Draco decode, role-based triangle/texture budgets, and purpose-aware EXT_texture_webp encoding via Blender 4.0+) and emit a verified .actor.json contract sidecar. Source masters under art-source/ are immutable and require a separate runtime outputPath under assets/.",
-      inputSchema: {
-        type: "object",
-        properties: {
-          inputPath: { type: "string", description: "Workspace-relative source .glb path (e.g. art-source/hero-raw.glb)" },
-          outputPath: { type: "string", description: "Workspace-relative runtime .glb output path (required and must be outside art-source/ when inputPath is under art-source/)" },
-          actorId: { type: "string", description: "Semantic actor identifier (e.g. 'dune-surfer')" },
-          role: { type: "string", enum: ["humanoid_actor", "creature_actor", "vehicle_prop", "environment_prop"] },
-          budgetTier: {
-            type: "string",
-            enum: [...ACTOR_BUDGET_TIERS],
-            description: "Optional automatic runtime budget tier: hero (40k tris / 1024px), humanoid_actor (25k / 1024px), vehicle_prop (20k / 1024px), environment_prop (10k / 1024px). Applied automatically when deriving from art-source/.",
-          },
-          stylePreset: { type: "string", enum: ["pbr", "cel-stylized"] },
-          styleMode: { type: "string", enum: ["stylized-cel", "unbound-neon", "pbr"], description: "Visual look mode: stylized-cel bakes glTF-local _SMOOTH_NORMAL outlines; unbound-neon preserves vehicle clearcoat/glass/emissive roles" },
-          bakeSmoothNormals: { type: "boolean", description: "Bake position-averaged _SMOOTH_NORMAL vertex attribute for tear-free cel ink outlines" },
-          targetHeightMeters: { type: "number", description: "Target metric height (default 1.75m for humanoid)" },
-          maxTriangles: { type: "integer", minimum: 100, maximum: 300000, description: "Explicit hard triangle cap for static geometry; requires a separate outputPath and does not rig fused wheels." },
-          maxTextureDimension: { type: "integer", minimum: 256, maximum: 4096, description: "Explicit maximum texture edge (px); renormalizes normal maps linearly and preserves the source file." },
-          textureEncoding: {
-            type: "string",
-            enum: ["webp", "preserve"],
-            description: "Runtime texture encoding: 'webp' tries Color/Emissive WebP q85 and lossless Normal/ORM via EXT_texture_webp, keeping the original encoding when WebP is larger or changes data channels. 'preserve' keeps the existing format.",
-          },
-          preserveOriginalGeometry: {
-            type: "boolean",
-            description: "Set true to skip automatic role-based triangle/texture reduction when explicitly keeping source detail.",
-          },
-          autoRig: { type: "boolean", description: "Synthesize canonical humanoid armature & skinning weights when Blender 4.0+ is available" },
-        },
-        required: ["inputPath"],
-      },
-    },
-    {
-      type: "function",
-      name: "pressmake_materialize_art_kit",
-      description:
-        "Copy ONLY requested asset IDs from Press Make's verified offline Art Kit into assets/art-kit/ (HDRI environments, CC0 PBR textures, and background/fallback GLBs). When Voxa3D is available, generate original hero/landmark assets with Voxa3D first and use this tool for IBL, PBR maps, and scene dressing.",
-      inputSchema: {
-        type: "object",
-        properties: {
-          assetIds: {
-            type: "array",
-            minItems: 1,
-            maxItems: 24,
-            items: { type: "string" },
-            description: "Exact asset IDs from pressmake_list_art_kit",
-          },
-          targetSubdir: {
-            type: "string",
-            description: "Optional workspace-relative target subdirectory (default 'assets/art-kit')",
-          },
-        },
-        required: ["assetIds"],
-      },
-    },
-    {
-      type: "function",
-      name: "pressmake_generate_kitbash",
-      description:
-        "Generate a custom-seeded multi-material Blender 4.0+ kitbash .glb (city-pack, coastal-pack, hero-coupe, landmark-arch) with baked _SMOOTH_NORMAL and grounded Y=0 / -Z forward pivot directly into the workspace.",
-      inputSchema: {
-        type: "object",
-        properties: {
-          recipe: { type: "string", enum: [...KITBASH_RECIPES] },
-          outputPath: { type: "string", description: "Workspace-relative tracked .glb output path (e.g. assets/models/city-kit.glb)" },
-          seed: { type: "integer", minimum: 0, maximum: 1_000_000 },
-          palette: { type: "string", description: "Optional palette preset name (e.g. golden-coast, midnight-neon)" },
-          timeoutMs: { type: "number" },
-        },
-        required: ["recipe", "outputPath"],
-      },
-    },
-  );
-
-  if (ctx.callbacks?.generateImage) {
-    tools.push({
-      type: "function",
-      name: "pressmake_generate_image",
-      description:
-        "Generate a 2D game sprite, icon, tile, or background via the configured image provider. The project's Art Style Bible applies by default. Set ignoreArtDirection=true to opt out. When transparentBackground=true on PNG output, applies alpha background removal.",
-      inputSchema: {
-        type: "object",
-        properties: {
-          prompt: { type: "string", description: "Detailed visual description of the image to generate" },
-          slotId: { type: "string", description: "Existing manifest slot. Its purpose and dimensions guide generation." },
-          assetKind: { type: "string", enum: ["sprite", "spritesheet", "background", "poster"], description: "Image role for a new asset without a manifest slot." },
-          outputPath: {
-            type: "string",
-            description: "Workspace-relative image path ending in .png, .jpg, .jpeg, or .webp",
-          },
-          operationId: mediaOperationProperty,
-          waitSeconds: mediaWaitSecondsProperty,
-          providerId: {
-            type: "string",
-            description: "Optional connected image provider ID override (defaults to creator's configured image provider)",
-          },
-          modelId: {
-            type: "string",
-            description: "Optional image model ID override for the selected provider",
-          },
-          aspectRatio: { type: "string", enum: ["1:1", "16:9", "9:16", "4:3", "3:4"] },
-          transparentBackground: { type: "boolean" },
-          ignoreArtDirection: { type: "boolean", description: "Skip the project Art Style Bible for this image" },
-          referencePaths: {
-            type: "array",
-            maxItems: 6,
-            items: { type: "string" },
-            description: "Optional workspace-relative reference image paths (up to 6) for visual consistency",
-          },
-        },
-        required: ["prompt", "outputPath"],
-      },
-    });
-  }
-
-  if (ctx.callbacks?.generateTts) {
-    tools.push({
-      type: "function",
-      name: "pressmake_generate_tts",
-      description:
-        "Synthesize natural voiceover, character dialogue, or announcer lines as a Web-ready .wav or .mp3 audio file via the configured speech provider (args: text, outputPath, providerId?, modelId?, model?, voice?, stylePrompt?, speakers?).",
-      inputSchema: {
-        type: "object",
-        properties: {
-          text: { type: "string", description: "Spoken script text to synthesize (1-4000 chars)" },
-          outputPath: {
-            type: "string",
-            description: "Workspace-relative .wav or .mp3 output path (e.g. assets/audio/voice_intro.wav)",
-          },
-          operationId: mediaOperationProperty,
-          waitSeconds: mediaWaitSecondsProperty,
-          providerId: {
-            type: "string",
-            description: "Optional connected speech provider ID override (defaults to creator's configured speech provider)",
-          },
-          modelId: {
-            type: "string",
-            description: "Optional speech model ID override",
-          },
-          model: {
-            type: "string",
-            description: "Alias for modelId: optional speech model override",
-          },
-          voice: {
-            type: "string",
-            description: "Optional voice name supported by the active speech provider (e.g. coral/alloy/nova, Sadaltager/Leda, or a custom local voice ID)",
-          },
-          stylePrompt: { type: "string", description: "Optional performance direction or tone prompt" },
-          speakers: {
-            type: "array",
-            maxItems: 4,
-            items: {
-              type: "object",
-              properties: {
-                label: { type: "string" },
-                voice: { type: "string" },
-              },
-              required: ["label", "voice"],
-            },
-          },
-        },
-        required: ["text", "outputPath"],
-      },
-    });
-  }
-
-  if (ctx.callbacks?.generateSfx) {
-    tools.push({
-      type: "function",
-      name: "pressmake_generate_sfx",
-      description:
-        "Generate a high-fidelity Web-ready game sound effect (.mp3 or .wav) via the configured SFX provider (e.g. ElevenLabs SFX v3 or procedural fallback).",
-      inputSchema: {
-        type: "object",
-        properties: {
-          prompt: { type: "string", description: "Description of the sound effect to synthesize" },
-          outputPath: { type: "string", description: "Workspace-relative .mp3 or .wav output path" },
-          operationId: mediaOperationProperty,
-          waitSeconds: mediaWaitSecondsProperty,
-          providerId: { type: "string" },
-          modelId: { type: "string" },
-          durationSec: { type: "number", minimum: 0.5, maximum: 30 },
-          promptInfluence: { type: "number", minimum: 0, maximum: 1 },
-          loop: { type: "boolean" },
-          preset: { type: "string", enum: [...AUDIO_PRESETS] },
-        },
-        required: ["prompt", "outputPath"],
-      },
-    });
-  }
-
-  if (ctx.callbacks?.generateMusic) {
-    tools.push({
-      type: "function",
-      name: "pressmake_generate_music",
-      description:
-        "Generate a Web-ready background music track (.mp3 or .wav) via the configured Music provider (e.g. ElevenLabs Music or procedural fallback).",
-      inputSchema: {
-        type: "object",
-        properties: {
-          prompt: { type: "string", description: "Mood, genre, and instrumentation of the music track" },
-          outputPath: { type: "string", description: "Workspace-relative .mp3 or .wav output path" },
-          operationId: mediaOperationProperty,
-          waitSeconds: mediaWaitSecondsProperty,
-          providerId: { type: "string" },
-          modelId: { type: "string" },
-          durationSec: { type: "number", minimum: 3, maximum: 180 },
-          instrumental: { type: "boolean" },
-          loop: { type: "boolean" },
-        },
-        required: ["prompt", "outputPath"],
-      },
-    });
-  }
-
-  if (ctx.callbacks?.generateModel3d) {
-    tools.push({
-      type: "function",
-      name: "pressmake_generate_3d_model",
-      description:
-        "Generate a PBR glTF 2.0 binary (.glb) 3D model via the configured 3D provider with durable host-managed background execution. Defaults to waitSeconds=0 (queues durably and returns outcome='pending' immediately so you can code while it runs; collect via pressmake_resume_media_operation).",
-      inputSchema: {
-        type: "object",
-        properties: {
-          prompt: { type: "string", description: "Detailed description of the 3D prop/character to generate" },
-          outputPath: { type: "string", description: "Workspace-relative .glb output path (e.g. assets/models/hero.glb)" },
-          operationId: mediaOperationProperty,
-          waitSeconds: mediaWaitSecondsProperty,
-          providerId: { type: "string" },
-          modelId: { type: "string" },
-          mode: { type: "string", enum: ["text-to-3d", "image-to-3d"] },
-          referencePath: { type: "string", description: "Optional workspace-relative reference image path for image-to-3d" },
-          targetPolycount: { type: "integer", minimum: 100, maximum: 300000 },
-          assetProfile: assetProfileProperty,
-          maxGameTriangles: { type: "integer", minimum: 100, maximum: 300000, description: "Maximum actual GLB triangles for a game-ready asset. Checked after download." },
-          assetUsage: { type: "string", enum: ["realtime", "source"], description: "Default realtime checks the actual game asset. Source writes under art-source/ for offline cleanup, not into packaged assets." },
-          texture: { type: "boolean" },
-          pbr: { type: "boolean" },
-          rig: { type: "boolean" },
-        },
-        required: ["prompt", "outputPath"],
-      },
-    });
-  }
-
-  if (ctx.callbacks?.resumeMediaOperation) {
-    tools.push({
-      type: "function",
-      name: "pressmake_resume_media_operation",
-      description:
-        "Check status, wait (optional waitSeconds 0..90, default 0), or collect a background/recorded media operation (image, speech, sfx, music, model3d) by operation ID and write the verified bytes to the candidate workspace.",
-      inputSchema: {
-        type: "object",
-        properties: {
-          operationId: { type: "string" },
-          kind: { type: "string", enum: MediaOperationKindSchema.options },
-          waitSeconds: mediaWaitSecondsProperty,
-          assetProfile: assetProfileProperty,
-          assetUsage: { type: "string", enum: ["realtime", "source"], description: "For model3d only. Source recovers raw bytes for offline cleanup; do not attach them to a game." },
-          maxGameTriangles: { type: "integer", minimum: 100, maximum: 300000, description: "For model3d only. Maximum actual drawable triangles." },
-          outputPath: { type: "string", description: "Workspace-relative path matching the media format" },
-        },
-        required: ["operationId", "kind", "outputPath"],
-      },
-    });
-  }
-
-  if (ctx.callbacks?.godot?.exportWeb) {
-    tools.push({
-      type: "function",
-      name: "godot_export_web",
-      description: "Run an isolated Godot 4 single-threaded Web export verification check on the candidate project.",
-      inputSchema: {
-        type: "object",
-        properties: {
-          timeoutMs: { type: "number" },
-        },
-      },
-    });
-  }
-
-  return tools;
+  return DEFAULT_OPERATION_REGISTRY.buildToolSpecsForSurface(ctx, { defaultSurface: "legacy" });
 }
+
 
 /** Includes every conditional provider capability and both planning and execution tools. */
 export function listRegisteredHostToolNames(): string[] {
@@ -1905,56 +1121,20 @@ async function executeUnifiedHostToolInner(
   requestedToolName: string,
   requestedArgs: Record<string, unknown>,
 ): Promise<UnifiedHostToolResult> {
-  if (ctx.mode === "text") {
-    return {
-      ok: false,
-      text: `Error: Tool "${requestedToolName}" is disabled in pure-text mode.`,
-    };
-  }
+  const { operationId: _, impactScope: _scope, permission: _permission, idempotent: _idempotent, viaQuarantinedLegacySurface: _legacy, ...result } =
+    await DEFAULT_OPERATION_REGISTRY.executeOperation(ctx, requestedToolName, requestedArgs, executeHostOperation);
+  return result;
+}
 
-  if (ctx.mode === "plan" && UNIFIED_WRITE_ONLY_TOOLS.has(requestedToolName)) {
-    return {
-      ok: false,
-      text: `Error: Tool "${requestedToolName}" is blocked in Plan Mode (read-only). Submit a plan via pressmake_plan (submit_plan) or pressmake_submit_plan for creator approval first.`,
-    };
-  }
-
-  let toolName = requestedToolName;
-  let rawArgs = requestedArgs;
-
-  if (isUnifiedToolName(requestedToolName)) {
-    if (requestedToolName === "pressmake_godot" && ctx.engineId !== undefined && ctx.engineId !== "godot-4") {
-      return {
-        ok: false,
-        text: `Error: Tool "pressmake_godot" is only available on godot-4 projects (current engine: ${ctx.engineId}).`,
-      };
-    }
-    try {
-      const dispatched = resolveUnifiedToolDispatch(requestedToolName, requestedArgs);
-      if (dispatched) {
-        if (ctx.mode === "plan" && !dispatched.readOnly) {
-          return {
-            ok: false,
-            text: `Error: Tool "${requestedToolName}" (action "${dispatched.action ?? "default"}") is blocked in Plan Mode (read-only). Submit a plan via pressmake_plan (submit_plan) or pressmake_submit_plan for creator approval first.`,
-          };
-        }
-        toolName = dispatched.legacyToolName;
-        rawArgs = dispatched.legacyArgs;
-      }
-    } catch (err) {
-      return { ok: false, text: `Error: ${err instanceof Error ? err.message : String(err)}` };
-    }
-  } else if (ctx.mode === "plan" && !READ_ONLY_TOOLS.has(toolName)) {
-    return {
-      ok: false,
-      text: `Error: Tool "${toolName}" is blocked in Plan Mode (read-only). Submit a plan via pressmake_submit_plan for creator approval first.`,
-    };
-  }
-
+async function executeHostOperation(
+  ctx: UnifiedHostToolContext,
+  rawArgs: Record<string, unknown>,
+  { operationId: canonicalOperationId }: ResolvedOperationInvocation,
+): Promise<UnifiedHostToolResult> {
   const abortSignal = ctx.signal;
   try {
     abortSignal?.throwIfAborted();
-    if (toolName === "pressmake_get_stage_context") {
+    if (canonicalOperationId === "context.stage_context") {
       const readOpt = async (rel: string) => {
         try {
           return JSON.parse(await ctx.ops.readText(rel));
@@ -1974,7 +1154,7 @@ async function executeUnifiedHostToolInner(
       };
     }
 
-    if (toolName === "pressmake_update_tuning_config") {
+    if (canonicalOperationId === "tuning.update") {
       const patch = asRecord(rawArgs.patch) as Record<string, number | boolean> | undefined;
       if (!patch || Object.keys(patch).length === 0) {
         throw new Error("patch must be a non-empty object");
@@ -1989,7 +1169,7 @@ async function executeUnifiedHostToolInner(
       return { ok: true, text: `Updated src/config.json keys: ${Object.keys(patch).join(", ")}` };
     }
 
-    if (toolName === "pressmake_playtest_candidate") {
+    if (canonicalOperationId === "verify.playtest_candidate") {
       if (!ctx.callbacks?.playtestCandidate) {
         throw new Error("In-turn candidate playtest is not enabled for this session");
       }
@@ -2034,7 +1214,7 @@ async function executeUnifiedHostToolInner(
       };
     }
 
-    if (toolName === "pressmake_play_session") {
+    if (canonicalOperationId === "verify.play_session") {
       if (!ctx.callbacks?.playSession) {
         throw new Error("Interactive play session is not enabled for this session");
       }
@@ -2102,7 +1282,7 @@ async function executeUnifiedHostToolInner(
       };
     }
 
-    if (toolName === "pressmake_simulate_game") {
+    if (canonicalOperationId === "verify.simulate") {
       if (!ctx.callbacks?.simulateGame) throw new Error("Game simulation is not enabled for this session");
       const scenario = SimulationScenarioSchema.parse(rawArgs);
       const report = await ctx.callbacks.simulateGame({
@@ -2114,7 +1294,7 @@ async function executeUnifiedHostToolInner(
       return { ok: report.ok, text: JSON.stringify(report, null, 2), details: { ...report } };
     }
 
-    if (toolName === "pressmake_check_pixel_art") {
+    if (canonicalOperationId === "asset.check_pixel_art") {
       const relPath = String(rawArgs.path ?? "").trim();
       if (!relPath) throw new Error("path is required");
       const report = await checkPixelArtInWorkspace(ctx.ops, relPath, {
@@ -2129,7 +1309,7 @@ async function executeUnifiedHostToolInner(
       return { ok: true, text: JSON.stringify(report, null, 2), details: report as unknown as Record<string, unknown> };
     }
 
-    if (toolName === "pressmake_image_process") {
+    if (canonicalOperationId === "asset.process_image") {
       const res = await processImageInWorkspace(
         ctx.ops,
         rawArgs as unknown as Parameters<typeof processImageInWorkspace>[1],
@@ -2138,7 +1318,7 @@ async function executeUnifiedHostToolInner(
       return { ok: true, text: JSON.stringify(res, null, 2), details: res };
     }
 
-    if (toolName === "pressmake_library_search") {
+    if (canonicalOperationId === "asset.library_search") {
       const items = await searchAssetLibrary(ctx.ops, {
         ...(typeof rawArgs.query === "string" ? { query: rawArgs.query } : {}),
         ...(rawArgs.kind === "image" || rawArgs.kind === "audio" || rawArgs.kind === "model3d"
@@ -2149,7 +1329,7 @@ async function executeUnifiedHostToolInner(
       return { ok: true, text: JSON.stringify({ count: items.length, items }, null, 2), details: { count: items.length } };
     }
 
-    if (toolName === "pressmake_library_use" || toolName === "pressmake_library_import") {
+    if (canonicalOperationId === "asset.library_use" || canonicalOperationId === "asset.library_import") {
       const assetId = String(rawArgs.assetId ?? "").trim();
       const targetPath = String(rawArgs.targetPath ?? "").trim();
       if (!assetId || !targetPath) throw new Error("assetId and targetPath are required");
@@ -2162,7 +1342,7 @@ async function executeUnifiedHostToolInner(
       return { ok: true, text: JSON.stringify(res, null, 2), details: res };
     }
 
-    if (toolName === "pressmake_generate_audio") {
+    if (canonicalOperationId === "audio.procedural") {
       const preset = String(rawArgs.preset ?? "") as AudioPresetId;
       const outputPath = String(rawArgs.outputPath ?? "").trim();
       if (!preset || !outputPath) throw new Error("preset and outputPath are required");
@@ -2177,7 +1357,7 @@ async function executeUnifiedHostToolInner(
       return { ok: true, text: JSON.stringify(res, null, 2), details: res };
     }
 
-    if (toolName === "pressmake_generate_image") {
+    if (canonicalOperationId === "asset.generate_image") {
       if (!ctx.callbacks?.generateImage) {
         throw new Error("Image generation is not configured for this session");
       }
@@ -2306,7 +1486,7 @@ async function executeUnifiedHostToolInner(
       );
     }
 
-    if (toolName === "pressmake_generate_tts") {
+    if (canonicalOperationId === "audio.tts") {
       if (!ctx.callbacks?.generateTts) {
         throw new Error("TTS generation is not configured for this session");
       }
@@ -2369,7 +1549,7 @@ async function executeUnifiedHostToolInner(
       });
     }
 
-    if (toolName === "pressmake_resume_media_operation") {
+    if (canonicalOperationId === "asset.resume_media") {
       const resume = ctx.callbacks?.resumeMediaOperation;
       if (!resume) throw new Error("Media operation recovery is not available for this session");
       const kind = MediaOperationKindSchema.parse(rawArgs.kind);
@@ -2399,8 +1579,8 @@ async function executeUnifiedHostToolInner(
       });
     }
 
-    if (toolName === "pressmake_generate_sfx" || toolName === "pressmake_generate_music") {
-      const kind = toolName === "pressmake_generate_sfx" ? "sfx" : "music";
+    if (canonicalOperationId === "audio.sfx" || canonicalOperationId === "audio.music") {
+      const kind = canonicalOperationId === "audio.sfx" ? "sfx" : "music";
       const generate = kind === "sfx" ? ctx.callbacks?.generateSfx : ctx.callbacks?.generateMusic;
       if (!generate) throw new Error(`AI ${kind} generation is not configured for this session`);
       const prompt = String(rawArgs.prompt ?? "").trim();
@@ -2440,7 +1620,7 @@ async function executeUnifiedHostToolInner(
       }));
     }
 
-    if (toolName === "pressmake_generate_3d_model") {
+    if (canonicalOperationId === "asset.generate_3d_model") {
       const generate = ctx.callbacks?.generateModel3d;
       if (!generate) throw new Error("3D AI model generation is not configured for this session");
       const prompt = String(rawArgs.prompt ?? "").trim();
@@ -2509,7 +1689,7 @@ async function executeUnifiedHostToolInner(
       );
     }
 
-    if (toolName === "pressmake_generate_3d_prop") {
+    if (canonicalOperationId === "asset.generate_3d_prop") {
       const preset = String(rawArgs.preset ?? "").trim() as Prop3DPresetId;
       const rawOutputPath = String(rawArgs.outputPath ?? "").trim();
       if (!preset || !PROP_3D_PRESETS.includes(preset)) {
@@ -2594,7 +1774,7 @@ async function executeUnifiedHostToolInner(
       return { ok: true, text: JSON.stringify(summary, null, 2), details: summary };
     }
 
-    if (toolName === "pressmake_inspect_glb") {
+    if (canonicalOperationId === "asset.inspect_glb") {
       const relPath = String(rawArgs.path ?? "").trim();
       if (!relPath) throw new Error("path is required");
       const intake = modelIntakeOptions(rawArgs, relPath);
@@ -2612,12 +1792,12 @@ async function executeUnifiedHostToolInner(
       return { ok: true, text: JSON.stringify(report, null, 2), details: report as unknown as Record<string, unknown> };
     }
 
-    if (toolName === "pressmake_blender_status") {
+    if (canonicalOperationId === "context.blender_status") {
       const st = await discoverBlenderCli(ctx.signal ? { signal: ctx.signal } : undefined);
       return { ok: true, text: JSON.stringify(st, null, 2), details: st as unknown as Record<string, unknown> };
     }
 
-    if (toolName === "pressmake_list_art_kit") {
+    if (canonicalOperationId === "context.art_kit_list") {
       const manifest = await loadOfflineArtKitManifest();
       return {
         ok: true,
@@ -2626,7 +1806,7 @@ async function executeUnifiedHostToolInner(
       };
     }
 
-    if (toolName === "pressmake_materialize_art_kit") {
+    if (canonicalOperationId === "asset.materialize_art_kit") {
       const rawIds = Array.isArray(rawArgs.assetIds)
         ? rawArgs.assetIds.filter((item): item is string => typeof item === "string" && item.trim().length > 0).map((s) => s.trim())
         : [];
@@ -2645,7 +1825,7 @@ async function executeUnifiedHostToolInner(
       return { ok: true, text: JSON.stringify(res, null, 2), details: res as unknown as Record<string, unknown> };
     }
 
-    if (toolName === "pressmake_generate_kitbash") {
+    if (canonicalOperationId === "asset.generate_kitbash") {
       const recipe = String(rawArgs.recipe ?? "").trim() as KitbashRecipe;
       if (!KITBASH_RECIPES.includes(recipe)) {
         throw new Error(`Unsupported kitbash recipe "${recipe}". Supported: ${KITBASH_RECIPES.join(", ")}`);
@@ -2675,7 +1855,7 @@ async function executeUnifiedHostToolInner(
       return { ok: true, text: JSON.stringify(res, null, 2), details: res as unknown as Record<string, unknown> };
     }
 
-    if (toolName === "pressmake_blend_to_glb") {
+    if (canonicalOperationId === "asset.blend_to_glb") {
       const inputPath = String(rawArgs.inputPath ?? "").trim();
       const outputPath = String(rawArgs.outputPath ?? "").trim();
       if (!inputPath || !outputPath) throw new Error("inputPath and outputPath are required");
@@ -2693,7 +1873,7 @@ async function executeUnifiedHostToolInner(
       return { ok: true, text: JSON.stringify(res, null, 2), details: res as unknown as Record<string, unknown> };
     }
 
-    if (toolName === "pressmake_process_3d_actor") {
+    if (canonicalOperationId === "asset.process_3d_actor") {
       const inputPath = String(rawArgs.inputPath ?? "").trim();
       if (!inputPath) throw new Error("inputPath is required");
       const outputPath = typeof rawArgs.outputPath === "string" && rawArgs.outputPath.trim() ? rawArgs.outputPath.trim() : undefined;
@@ -2746,13 +1926,13 @@ async function executeUnifiedHostToolInner(
       return { ok: true, text: JSON.stringify(res, null, 2), details: res as unknown as Record<string, unknown> };
     }
 
-    if (toolName === "godot_status") {
+    if (canonicalOperationId === "godot.status") {
       if (!ctx.callbacks?.godot) throw new Error("godot_status is only available on godot-4 projects");
       const status = await ctx.callbacks.godot.probeStatus();
       return { ok: true, text: JSON.stringify(status, null, 2) };
     }
 
-    if (toolName === "godot_run_headless") {
+    if (canonicalOperationId === "godot.run_headless") {
       if (!ctx.callbacks?.godot) throw new Error("godot_run_headless is only available on godot-4 projects");
       const quitAfterFrames =
         typeof rawArgs.quitAfterFrames === "number" && Number.isFinite(rawArgs.quitAfterFrames)
@@ -2766,7 +1946,7 @@ async function executeUnifiedHostToolInner(
       return { ok: true, text: JSON.stringify(res, null, 2) };
     }
 
-    if (toolName === "godot_export_web") {
+    if (canonicalOperationId === "godot.export_web") {
       if (!ctx.callbacks?.godot?.exportWeb) throw new Error("godot_export_web is not available");
       const timeoutMs =
         typeof rawArgs.timeoutMs === "number" && Number.isFinite(rawArgs.timeoutMs)
@@ -2776,7 +1956,7 @@ async function executeUnifiedHostToolInner(
       return { ok: true, text: JSON.stringify(res, null, 2) };
     }
 
-    if (toolName === "pressmake_ask_questionnaire") {
+    if (canonicalOperationId === "plan.ask_questionnaire") {
       if (ctx.mode !== "plan") {
         throw new Error("pressmake_ask_questionnaire is only available in Plan Mode");
       }
@@ -2795,7 +1975,7 @@ async function executeUnifiedHostToolInner(
       };
     }
 
-    if (toolName === "pressmake_submit_plan") {
+    if (canonicalOperationId === "plan.submit_plan") {
       if (ctx.mode !== "plan") {
         throw new Error("pressmake_submit_plan is only available in Plan Mode");
       }
@@ -2822,7 +2002,7 @@ async function executeUnifiedHostToolInner(
       };
     }
 
-    return { ok: false, text: `Error: Unsupported dynamic tool: ${toolName}` };
+    return { ok: false, text: `Error: Unsupported operation: ${canonicalOperationId}` };
   } catch (err) {
     return { ok: false, text: `Error: ${err instanceof Error ? err.message : String(err)}` };
   }
@@ -2849,13 +2029,7 @@ export function createUnifiedPiHostTools(ctx: UnifiedHostToolContext): ToolDefin
       label: spec.name,
       description: spec.description,
       promptSnippet: spec.description,
-      parameters:
-        surface === "unified" ||
-        spec.name === "pressmake_generate_image" ||
-        spec.name === "pressmake_submit_plan" ||
-        spec.name === "pressmake_play_session"
-          ? Type.Unsafe(spec.inputSchema)
-          : Type.Record(Type.String(), Type.Any()),
+      parameters: Type.Unsafe(spec.inputSchema),
       async execute(_id, params, signal) {
         const executionContext = signal
           ? { ...ctx, signal: ctx.signal ? AbortSignal.any([ctx.signal, signal]) : signal }
