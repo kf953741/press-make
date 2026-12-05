@@ -426,48 +426,90 @@ export class PixelDashScene extends Phaser.Scene {
     this.farBgGfx.clear();
     this.midBgGfx.clear();
 
-    // Far parallax (0.08x moon + stars, 0.22x distant pagoda peaks)
+    // Twilight-to-midnight banded pixel sky gradient for rich nocturnal rooftop atmosphere
+    const skyColors = [
+      0x0d1229, 0x121938, 0x192047, 0x222657,
+      0x2f2b63, 0x413068, 0x563765, 0x6f415d,
+      0x8b4f58, 0x603854, 0x2d2448, 0x171a33,
+    ] as const;
+    const bandH = Math.ceil(h / skyColors.length) + 1;
+    for (let i = 0; i < skyColors.length; i++) {
+      this.farBgGfx.fillStyle(skyColors[i]!, 1);
+      this.farBgGfx.fillRect(0, Math.floor((h / skyColors.length) * i), w, bandH);
+    }
+
+    // Far parallax (0.08x moon + layered halo + twilight clouds + stars, 0.22x distant pagoda peaks)
     const moonX = w * 0.78 - ((camScrollX * 0.04) % (w * 0.35));
     const moonY = Math.max(72, 92 - camScrollY * 0.05);
-    this.farBgGfx.fillStyle(0xfff1c4, 0.14);
-    this.farBgGfx.fillCircle(moonX, moonY, 58);
+    this.farBgGfx.fillStyle(0xffbe55, 0.12);
+    this.farBgGfx.fillCircle(moonX, moonY, 84);
+    this.farBgGfx.fillStyle(0xffe1a8, 0.2);
+    this.farBgGfx.fillCircle(moonX, moonY, 56);
     this.farBgGfx.fillStyle(0xfff1c4, 0.96);
     this.farBgGfx.fillCircle(moonX, moonY, 30);
+    this.farBgGfx.fillStyle(0xe8d5a3, 0.45);
+    this.farBgGfx.fillCircle(moonX - 8, moonY - 5, 7);
+    this.farBgGfx.fillCircle(moonX + 10, moonY + 8, 5);
+
+    const cloudSpan = 340;
+    const cloudOffX = ((camScrollX * 0.1) % cloudSpan + cloudSpan) % cloudSpan;
+    for (let cx = -cloudOffX; cx <= w + cloudSpan; cx += cloudSpan) {
+      this.farBgGfx.fillStyle(0x6b4b7a, 0.42);
+      this.farBgGfx.fillRoundedRect(cx + 20, h * 0.2, 136, 16, 8);
+      this.farBgGfx.fillStyle(0x9c657c, 0.34);
+      this.farBgGfx.fillRoundedRect(cx + 150, h * 0.32, 152, 14, 7);
+      this.farBgGfx.fillStyle(0xf2b58b, 0.26);
+      this.farBgGfx.fillRoundedRect(cx + 162, h * 0.32, 118, 4, 2);
+    }
 
     const starSpan = 200;
     const starOffX = ((camScrollX * 0.12) % starSpan + starSpan) % starSpan;
-    this.farBgGfx.fillStyle(0xfff1c4, 0.42);
     for (let sx = -starOffX + 35; sx <= w + starSpan; sx += starSpan) {
-      this.farBgGfx.fillCircle(sx, 48, 1.5);
-      this.farBgGfx.fillCircle(sx + 85, 86, 1.2);
-      this.farBgGfx.fillCircle(sx + 145, 36, 1.7);
+      this.farBgGfx.fillStyle(0xfff1c4, 0.72);
+      this.farBgGfx.fillCircle(sx, 48, 2);
+      this.farBgGfx.fillStyle(0xbde0fe, 0.62);
+      this.farBgGfx.fillCircle(sx + 85, 86, 1.6);
+      this.farBgGfx.fillStyle(0xffcdb2, 0.65);
+      this.farBgGfx.fillCircle(sx + 145, 36, 2.1);
     }
 
     const farRoofSpan = 260;
     const farRoofOffX = ((camScrollX * 0.22) % farRoofSpan + farRoofSpan) % farRoofSpan;
-    this.farBgGfx.fillStyle(0x1b2140, 0.9);
     for (let rx = -farRoofOffX; rx <= w + farRoofSpan; rx += farRoofSpan) {
+      this.farBgGfx.fillStyle(0x1e254c, 0.92);
       this.farBgGfx.fillRect(rx + 18, h * 0.52, 92, h * 0.5);
       this.farBgGfx.fillRect(rx + 125, h * 0.44, 110, h * 0.6);
-      this.farBgGfx.fillStyle(0x28325c, 0.75);
-      this.farBgGfx.fillRect(rx + 118, h * 0.44, 124, 6);
-      this.farBgGfx.fillStyle(0x1b2140, 0.9);
+      this.farBgGfx.fillStyle(0x364178, 0.85);
+      this.farBgGfx.fillRect(rx + 12, h * 0.52, 104, 6);
+      this.farBgGfx.fillRect(rx + 118, h * 0.44, 124, 7);
+      this.farBgGfx.fillStyle(0x7c6ca8, 0.52);
+      this.farBgGfx.fillRect(rx + 118, h * 0.44, 124, 2);
+      this.farBgGfx.fillStyle(0xffb76b, 0.42);
+      this.farBgGfx.fillRect(rx + 148, h * 0.44 + 22, 8, 12);
+      this.farBgGfx.fillRect(rx + 184, h * 0.44 + 22, 8, 12);
     }
 
-    // Mid parallax (0.45x silhouetted rooftops & distant warm windows)
+    // Mid parallax (0.45x silhouetted rooftops, eaves & distant warm festival windows)
     const midSpan = 320;
     const midOffX = ((camScrollX * 0.45) % midSpan + midSpan) % midSpan;
     for (let mx = -midOffX; mx <= w + midSpan; mx += midSpan) {
       const baseY = h * 0.64;
-      this.midBgGfx.fillStyle(0x191e3a, 0.95);
+      this.midBgGfx.fillStyle(0x1b2142, 0.96);
       this.midBgGfx.fillRect(mx + 10, baseY, 130, h - baseY);
+      this.midBgGfx.fillStyle(0x252850, 0.96);
       this.midBgGfx.fillRect(mx + 165, baseY + 26, 120, h - baseY);
-      this.midBgGfx.fillStyle(0x3a2e54, 0.8);
-      this.midBgGfx.fillRect(mx + 6, baseY, 138, 6);
-      this.midBgGfx.fillStyle(0xffbe55, 0.24);
-      this.midBgGfx.fillRect(mx + 34, baseY + 24, 10, 14);
-      this.midBgGfx.fillRect(mx + 74, baseY + 24, 10, 14);
-      this.midBgGfx.fillRect(mx + 195, baseY + 48, 10, 14);
+      this.midBgGfx.fillStyle(0x4c3a6e, 0.9);
+      this.midBgGfx.fillRect(mx + 6, baseY, 138, 7);
+      this.midBgGfx.fillStyle(0x8c445c, 0.85);
+      this.midBgGfx.fillRect(mx + 161, baseY + 26, 128, 6);
+      this.midBgGfx.fillStyle(0xffbe55, 0.55);
+      this.midBgGfx.fillRect(mx + 34, baseY + 24, 12, 16);
+      this.midBgGfx.fillStyle(0xff8c42, 0.5);
+      this.midBgGfx.fillRect(mx + 74, baseY + 24, 12, 16);
+      this.midBgGfx.fillStyle(0xffe3a3, 0.58);
+      this.midBgGfx.fillRect(mx + 195, baseY + 48, 12, 16);
+      this.midBgGfx.fillStyle(0xe85d75, 0.48);
+      this.midBgGfx.fillRect(mx + 232, baseY + 48, 12, 16);
     }
   }
 
@@ -495,17 +537,27 @@ export class PixelDashScene extends Phaser.Scene {
     this.gfx.clear();
     this.fxGfx.clear();
 
-    // Rooftop platforms (1.0x foreground)
+    // Rooftop platforms (1.0x foreground) with layered eaves, masonry bands & framed warm windows
     for (const plat of s.platforms) {
       this.gfx.fillStyle(0x1f2442, 1);
       this.gfx.fillRect(plat.x, plat.y, plat.w, plat.h);
+      this.gfx.fillStyle(0x2b325c, 0.8);
+      this.gfx.fillRect(plat.x, plat.y + 16, plat.w, 12);
+      this.gfx.fillStyle(0x171b34, 0.72);
+      this.gfx.fillRect(plat.x, plat.y + 62, plat.w, 14);
+      this.gfx.fillStyle(0xc84b31, 1);
+      this.gfx.fillRect(plat.x - 6, plat.y + 6, plat.w + 12, 6);
       this.gfx.fillStyle(0xf27634, 1);
-      this.gfx.fillRect(plat.x - 4, plat.y, plat.w + 8, 9);
-      this.gfx.fillStyle(0xffbe55, 0.4);
+      this.gfx.fillRect(plat.x - 4, plat.y, plat.w + 8, 8);
+      this.gfx.fillStyle(0xffbe55, 0.72);
       this.gfx.fillRect(plat.x - 4, plat.y, plat.w + 8, 2);
-      this.gfx.fillStyle(0xffd05c, 0.45);
       for (let wx = plat.x + 22; wx < plat.x + plat.w - 22; wx += 36) {
+        this.gfx.fillStyle(0x6b3a2e, 0.9);
+        this.gfx.fillRect(wx - 2, plat.y + 32, 16, 20);
+        this.gfx.fillStyle(0xffb74d, 0.85);
         this.gfx.fillRect(wx, plat.y + 34, 12, 16);
+        this.gfx.fillStyle(0xfff1c4, 0.78);
+        this.gfx.fillRect(wx + 2, plat.y + 36, 5, 6);
       }
     }
 

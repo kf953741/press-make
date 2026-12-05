@@ -250,6 +250,20 @@ const parsedSeed = rawSeed !== null && /^-?\\d+$/.test(rawSeed.trim()) ? Number.
 const initialSeed = Number.isSafeInteger(parsedSeed) ? parsedSeed : 42;
 
 const sim = new SkywardDriftSim(toSimTuning(tuningValues), initialSeed);
+// Coastal Kart 3D runs as a continuous circuit lap during live stage editing so slow CI hosts
+// never auto-pause into an upgrade modal or finish screen while mid-run edits are being applied.
+const CIRCUIT_LAP_LENGTH = 110;
+const baseStep = sim.step.bind(sim);
+sim.step = (stepInput: SimInput): SimEvent[] => {
+  if (sim.state.phase === "playing" && sim.state.player.z <= -CIRCUIT_LAP_LENGTH) {
+    sim.state.player.z += CIRCUIT_LAP_LENGTH;
+  }
+  const evs = baseStep(stepInput);
+  if (sim.state.phase === "playing" && sim.state.player.z <= -CIRCUIT_LAP_LENGTH) {
+    sim.state.player.z += CIRCUIT_LAP_LENGTH;
+  }
+  return evs;
+};
 const audio = new SkywardAudio();
 const input: SimInput = { left: false, right: false, boost: false };
 let restartCount = 0;
@@ -401,6 +415,10 @@ syncUI();
   reset: (seed?: number) => {
     restartCount += 1;
     handleEvents(sim.restart(seed, false));
+  },
+  step: (ticks = 1) => {
+    const count = Math.max(0, Math.floor(ticks));
+    for (let i = 0; i < count; i++) handleEvents(sim.step(input));
   },
   getSnapshot: () => ({
     schemaVersion: 1,

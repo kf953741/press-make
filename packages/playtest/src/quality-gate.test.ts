@@ -496,16 +496,24 @@ it("resolves CI software WebGL policy honestly across Linux, Windows, and local 
   });
 
   // Non-CI local macOS/Linux keeps strict hardware enforcement even when requiresWebGL=false
-  expect(
-    resolveRunnerWebglPolicy(
-      { engineId: "three-3d", requiresWebGL: false },
-      { platform: "darwin", ci: undefined, requireHardware3DEnv: undefined, disableWebglEnv: undefined },
-    ),
-  ).toEqual({
-    renderingArgs: [],
-    softwareWebgl: false,
-    relaxedHardwareForSoftwareHost: false,
-  });
+  // and even when the host process itself runs under CI=true / hardware-override env vars.
+  vi.stubEnv("CI", "true");
+  vi.stubEnv("PRESSMAKE_REQUIRE_HARDWARE_3D", "1");
+  vi.stubEnv("PRESSMAKE_DISABLE_WEBGL", "1");
+  try {
+    expect(
+      resolveRunnerWebglPolicy(
+        { engineId: "three-3d", requiresWebGL: false },
+        { platform: "darwin", ci: undefined, requireHardware3DEnv: undefined, disableWebglEnv: undefined },
+      ),
+    ).toEqual({
+      renderingArgs: [],
+      softwareWebgl: false,
+      relaxedHardwareForSoftwareHost: false,
+    });
+  } finally {
+    vi.unstubAllEnvs();
+  }
 
   // Windows CI keeps Canvas2D fast-path when requiresWebGL=false and SwiftShader when requiresWebGL=true
   expect(

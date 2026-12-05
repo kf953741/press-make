@@ -439,39 +439,70 @@ export class NeonSurvivorScene extends Phaser.Scene {
     this.farBgGfx.clear();
     this.midBgGfx.clear();
 
-    // Far parallax (0.14x): deep cosmos star nodes & vertical cyber matrix columns
+    // Far parallax (0.14x): deep cyber-matrix atmosphere gradient & luminous nebula washes
+    const skyBands = 12;
+    const bandH = Math.ceil(h / skyBands) + 1;
+    for (let i = 0; i < skyBands; i++) {
+      const t = i / (skyBands - 1);
+      const r = Math.round(10 + t * 24);
+      const g = Math.round(14 + Math.sin(t * Math.PI) * 18 + t * 14);
+      const b = Math.round(32 + t * 50);
+      this.farBgGfx.fillStyle((r << 16) | (g << 8) | b, 1);
+      this.farBgGfx.fillRect(0, Math.floor((h / skyBands) * i), w, bandH);
+    }
+
+    const nebulaSpan = 420;
+    const nebOffX = ((camX * 0.14) % nebulaSpan + nebulaSpan) % nebulaSpan;
+    const nebOffY = ((camY * 0.14) % nebulaSpan + nebulaSpan) % nebulaSpan;
+    for (let nx = -nebOffX + 120; nx <= w + nebulaSpan; nx += nebulaSpan) {
+      for (let ny = -nebOffY + 110; ny <= h + nebulaSpan; ny += nebulaSpan) {
+        this.farBgGfx.fillStyle(0x22d3ee, 0.09);
+        this.farBgGfx.fillEllipse(nx, ny, 240, 140);
+        this.farBgGfx.fillStyle(0x8b5cf6, 0.11);
+        this.farBgGfx.fillEllipse(nx + 185, ny + 160, 260, 150);
+        this.farBgGfx.fillStyle(0xec4899, 0.08);
+        this.farBgGfx.fillEllipse(nx + 75, ny + 250, 190, 120);
+      }
+    }
+
     const farSpan = 220;
     const farOffX = ((camX * 0.14) % farSpan + farSpan) % farSpan;
     const farOffY = ((camY * 0.14) % farSpan + farSpan) % farSpan;
-    this.farBgGfx.lineStyle(1, 0x162247, 0.36);
+    this.farBgGfx.lineStyle(1, 0x263b73, 0.44);
     for (let x = -farOffX; x <= w + farSpan; x += farSpan) {
       this.farBgGfx.lineBetween(x, 0, x, h);
     }
     for (let y = -farOffY; y <= h + farSpan; y += farSpan) {
       this.farBgGfx.lineBetween(0, y, w, y);
     }
-    this.farBgGfx.fillStyle(0x4c6ef5, 0.32);
     for (let gx = -farOffX + 48; gx <= w + farSpan; gx += farSpan) {
       for (let gy = -farOffY + 62; gy <= h + farSpan; gy += farSpan) {
-        this.farBgGfx.fillCircle(gx, gy, 1.8);
-        this.farBgGfx.fillCircle(gx + 96, gy + 84, 1.3);
+        this.farBgGfx.fillStyle(0x67e8f9, 0.58);
+        this.farBgGfx.fillCircle(gx, gy, 2.4);
+        this.farBgGfx.fillStyle(0xc4b5fd, 0.5);
+        this.farBgGfx.fillCircle(gx + 96, gy + 84, 2.0);
       }
     }
 
-    // Mid parallax (0.4x): floating cyber hex beacons for crisp speed sensation
+    // Mid parallax (0.4x): floating cyber hex beacons & luminous data traces for crisp speed sensation
     const midSpan = 240;
     const midOffX = ((camX * 0.4) % midSpan + midSpan) % midSpan;
     const midOffY = ((camY * 0.4) % midSpan + midSpan) % midSpan;
     for (let mx = -midOffX + 110; mx <= w + midSpan; mx += midSpan) {
       for (let my = -midOffY + 100; my <= h + midSpan; my += midSpan) {
-        this.midBgGfx.lineStyle(1.75, 0x38f2ff, 0.28);
-        this.midBgGfx.strokeCircle(mx, my, 18);
-        this.midBgGfx.fillStyle(0x38f2ff, 0.16);
-        this.midBgGfx.fillCircle(mx, my, 12);
-        this.midBgGfx.fillStyle(0x8b5cf6, 0.36);
-        this.midBgGfx.fillCircle(mx, my, 5.5);
-        this.midBgGfx.fillStyle(0xbae6fd, 0.65);
-        this.midBgGfx.fillCircle(mx, my, 2.5);
+        this.midBgGfx.lineStyle(1.5, 0x38f2ff, 0.16);
+        this.midBgGfx.lineBetween(mx - 42, my, mx + 42, my);
+        this.midBgGfx.lineBetween(mx, my - 42, mx, my + 42);
+        this.midBgGfx.lineStyle(2, 0x38f2ff, 0.34);
+        this.midBgGfx.strokeCircle(mx, my, 22);
+        this.midBgGfx.fillStyle(0x38f2ff, 0.22);
+        this.midBgGfx.fillCircle(mx, my, 15);
+        this.midBgGfx.fillStyle(0x8b5cf6, 0.44);
+        this.midBgGfx.fillCircle(mx, my, 9);
+        this.midBgGfx.fillStyle(0x7dd3fc, 0.72);
+        this.midBgGfx.fillCircle(mx, my, 5);
+        this.midBgGfx.fillStyle(0xe0f2fe, 0.9);
+        this.midBgGfx.fillCircle(mx, my, 2.4);
       }
     }
   }
@@ -512,28 +543,50 @@ export class NeonSurvivorScene extends Phaser.Scene {
       this.gfx.lineBetween(s.player.x - w / 2 - gridStep, y, s.player.x + w / 2 + gridStep, y);
     }
 
-    // Tactical inner arena radar rings & energy pylons for immediate spatial landmarks
-    this.gfx.lineStyle(2, 0x38f2ff, 0.22);
+    // Tactical inner arena radar rings & full-sector energy pylons for consistent spatial landmarks
+    this.gfx.lineStyle(2.5, 0x38f2ff, 0.28);
     this.gfx.strokeCircle(0, 0, 190);
-    this.gfx.lineStyle(1.5, 0x8b5cf6, 0.26);
+    this.gfx.lineStyle(2, 0x8b5cf6, 0.34);
     this.gfx.strokeCircle(0, 0, 340);
-    for (const [px, py] of [[-240, -160], [240, -160], [-240, 160], [240, 160]] as const) {
-      this.gfx.fillStyle(0x38f2ff, 0.18);
-      this.gfx.fillCircle(px, py, 16);
-      this.gfx.lineStyle(1.5, 0x38f2ff, 0.52);
-      this.gfx.strokeCircle(px, py, 16);
+    this.gfx.lineStyle(1.5, 0xec4899, 0.24);
+    this.gfx.strokeCircle(0, 0, 490);
+    const pylons: readonly [number, number, number][] = [
+      [-240, -160, 0x38f2ff], [240, -160, 0x38f2ff], [-240, 160, 0x38f2ff], [240, 160, 0x38f2ff],
+      [-400, -380, 0xc084fc], [0, -380, 0x38f2ff], [400, -380, 0xff4fd8],
+      [-400, 0, 0x38f2ff], [400, 0, 0x38f2ff],
+      [-400, 380, 0xff4fd8], [0, 380, 0x38f2ff], [400, 380, 0xc084fc],
+    ];
+    for (const [px, py, accent] of pylons) {
+      this.gfx.fillStyle(accent, 0.24);
+      this.gfx.fillCircle(px, py, 20);
+      this.gfx.lineStyle(2, accent, 0.62);
+      this.gfx.strokeCircle(px, py, 20);
       this.gfx.fillStyle(0x7dd3fc, 0.85);
-      this.gfx.fillCircle(px, py, 4.5);
+      this.gfx.fillCircle(px, py, 7.5);
+      this.gfx.fillStyle(0xf8fafc, 0.92);
+      this.gfx.fillCircle(px, py, 3.2);
     }
 
-    // Arena border & corner beacons
-    this.gfx.lineStyle(3, 0x38f2ff, 0.72);
+    // Arena border, perimeter conduit nodes & corner beacons
+    this.gfx.lineStyle(8, 0x38f2ff, 0.2);
     this.gfx.strokeRect(-560, -560, 1120, 1120);
+    this.gfx.lineStyle(3, 0x7dd3fc, 0.86);
+    this.gfx.strokeRect(-560, -560, 1120, 1120);
+    for (let edge = -400; edge <= 400; edge += 200) {
+      for (const [ex, ey] of [[edge, -560], [edge, 560], [-560, edge], [560, edge]] as const) {
+        this.gfx.fillStyle(0xff4fd8, 0.32);
+        this.gfx.fillCircle(ex, ey, 11);
+        this.gfx.fillStyle(0xffe4f3, 0.9);
+        this.gfx.fillCircle(ex, ey, 4);
+      }
+    }
     for (const [cx, cy] of [[-560, -560], [560, -560], [-560, 560], [560, 560]] as const) {
-      this.gfx.fillStyle(0x38f2ff, 0.25);
-      this.gfx.fillCircle(cx, cy, 18);
-      this.gfx.fillStyle(0x38f2ff, 0.9);
-      this.gfx.fillCircle(cx, cy, 6);
+      this.gfx.fillStyle(0x38f2ff, 0.34);
+      this.gfx.fillCircle(cx, cy, 24);
+      this.gfx.fillStyle(0x7dd3fc, 0.92);
+      this.gfx.fillCircle(cx, cy, 10);
+      this.gfx.fillStyle(0xffffff, 0.95);
+      this.gfx.fillCircle(cx, cy, 4.5);
     }
 
     // XP Gems (pulsing halo + diamond core)

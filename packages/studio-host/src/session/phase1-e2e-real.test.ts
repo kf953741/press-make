@@ -844,6 +844,14 @@ describe("Phase 1 Real Browser & Real StudioHost E2E Acceptance (3 Playable Genr
 
         let opIdx = 0;
         for (const task of taskSuites[fixtureId]) {
+          // Regression guard for slow CI hosts: simulate >10s of live high-speed gameplay before
+          // E10-kart-redo-gate so coastal-kart-3d proves it never auto-pauses into "upgrade" or "cleared".
+          if (fixtureId === "coastal-kart-3d" && task.id === "E10-kart-redo-gate") {
+            const frame = await getStageFrame(page);
+            await frame.evaluate(() => {
+              (window as unknown as { __PRESSMAKE__?: { step?: (ticks: number) => void } }).__PRESSMAKE__?.step?.(600);
+            });
+          }
           const snap = await host.getCreatorSessionState(req);
           if (task.kind === "nl") {
             const tNl = performance.now();

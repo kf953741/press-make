@@ -166,13 +166,13 @@ export function resolveRunnerWebglPolicy(
   } = {},
 ): RunnerWebglPolicy {
   const platform = env.platform ?? process.platform;
-  const ci = env.ci !== undefined ? env.ci : process.env.CI;
+  const ci = "ci" in env ? env.ci : process.env.CI;
   const requireHardware3DEnv =
-    env.requireHardware3DEnv !== undefined
+    "requireHardware3DEnv" in env
       ? env.requireHardware3DEnv
       : process.env.PRESSMAKE_REQUIRE_HARDWARE_3D;
   const disableWebglEnv =
-    env.disableWebglEnv !== undefined
+    "disableWebglEnv" in env
       ? env.disableWebglEnv
       : process.env.PRESSMAKE_DISABLE_WEBGL;
   const strictHardware = profile.requireHardware3D === true || requireHardware3DEnv === "1";
