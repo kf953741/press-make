@@ -106,6 +106,7 @@ describe("createThreeGameShell", () => {
       renderer,
       look: "stylized-cel",
       preset: "golden-hour",
+      tier: "high-desktop",
       width: 800,
       height: 600,
       dpr: 1,

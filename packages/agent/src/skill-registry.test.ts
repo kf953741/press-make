@@ -41,6 +41,7 @@ it("typechecks the skill Markdown examples against the shipped Three.js runtime 
     new URL("../skills/visual-juice-vfx/SKILL.md", import.meta.url),
     new URL("skills/three-3d-creator/SKILL.md", engineUrl),
   ];
+  const normalizeTsPath = (file: string) => file.replace(/\\/g, "/");
   const fixtures = new Map<string, string>();
   for (const doc of docs) {
     const markdown = await readFile(doc, "utf8");
@@ -50,7 +51,7 @@ it("typechecks the skill Markdown examples against the shipped Three.js runtime 
       const contract = doc.pathname.includes("/visual-juice-vfx/")
         ? '\nconst _contact: import("@pressmake/three-runtime/contact-bus").ContactEvent = landingContact;\n'
         : "";
-      fixtures.set(path.join(engine, `skill-example-${fixtures.size + 1}.mts`), code + contract);
+      fixtures.set(normalizeTsPath(path.join(engine, `skill-example-${fixtures.size + 1}.mts`)), code + contract);
     }
   }
   const options: ts.CompilerOptions = {
@@ -64,8 +65,10 @@ it("typechecks the skill Markdown examples against the shipped Three.js runtime 
   };
   const host = ts.createCompilerHost(options);
   const originalSource = host.getSourceFile.bind(host);
+  const originalFileExists = host.fileExists.bind(host);
+  host.fileExists = (file) => fixtures.has(normalizeTsPath(file)) || originalFileExists(file);
   host.getSourceFile = (file, target, onError, createNewSourceFile) => {
-    const code = fixtures.get(file);
+    const code = fixtures.get(normalizeTsPath(file));
     return code === undefined
       ? originalSource(file, target, onError, createNewSourceFile)
       : ts.createSourceFile(file, code, target, true);

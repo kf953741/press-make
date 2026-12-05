@@ -13,7 +13,7 @@ import {
   type RunLimits,
   type ValidationReport,
 } from "@pressmake/protocol";
-import { resolveChromiumBinary } from "./browser.js";
+import { chromiumRenderingArgs, resolveChromiumBinary } from "./browser.js";
 import { PlaywrightPlaytestRunner } from "./runner.js";
 
 interface EvalCaseEntry {
@@ -410,6 +410,8 @@ if (root) {
       cameraPosition: [-0.2, 3.0, 9.4],
       cameraLookAt: [0.0, 1.0, 0],
       world: {
+        tier: window.innerWidth < 768 ? "mobile-portrait" : "balanced-laptop",
+        autoDowngrade: false,
         shadowExtent: 20,
       },
     },
@@ -1219,6 +1221,8 @@ if (root) {
       cameraPosition: [0, 2.25, 5.0],
       cameraLookAt: [0, 1.02, 0],
       world: {
+        tier: window.innerWidth < 768 ? "mobile-portrait" : "balanced-laptop",
+        autoDowngrade: false,
         shadowExtent: 9,
       },
     },
@@ -1525,9 +1529,9 @@ describe("Step 1 E2E Pilots — Original Three.js 3D Foundation (Dual-Viewport C
 
   afterEach(async () => {
     while (tempDirs.length > 0) {
-      await rm(tempDirs.pop()!, { recursive: true, force: true });
+      await rm(tempDirs.pop()!, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
     }
-  });
+  }, 30_000);
 
   it("Test 1: auto-materializes distinct src/look-spec.json across 4 diverse one-sentence 3D briefs with zero alpine-day hardcode leak", async () => {
     const { initStudioProject } = await loadStudioHostModule();
@@ -1642,6 +1646,7 @@ describe("Step 1 E2E Pilots — Original Three.js 3D Foundation (Dual-Viewport C
     const profile: PlaytestProfile = {
       ...baseProfile,
       requiresWebGL: true,
+      requireHardware3D: process.env.PRESSMAKE_REQUIRE_HARDWARE_3D === "1",
       gameplayMode: "generic-interactive",
       experienceProbe: {
         action: "助跑并起跳跃向雨夜屋顶空隙",
@@ -1707,6 +1712,7 @@ describe("Step 1 E2E Pilots — Original Three.js 3D Foundation (Dual-Viewport C
     const browser = await chromium.launch({
       headless: true,
       ...(executablePath ? { executablePath } : {}),
+      args: chromiumRenderingArgs(true, process.env.PRESSMAKE_REQUIRE_HARDWARE_3D === "1"),
     });
     try {
       const context = await browser.newContext({
@@ -1732,7 +1738,7 @@ describe("Step 1 E2E Pilots — Original Three.js 3D Foundation (Dual-Viewport C
       });
 
       await page.goto(`${pathToFileURL(untouchedHtml).href}?seed=0&scene=main`, { waitUntil: "domcontentloaded" });
-      await page.waitForFunction("window.__PRESSMAKE__?.isReady() === true");
+      await page.waitForFunction("window.__PRESSMAKE__?.isReady() === true", undefined, { timeout: 30_000 });
       const untouchedPick = await page.evaluate("window.__PRESSMAKE__.pickAtNormalized(0.5, 0.5)");
       expect(untouchedPick).toMatchObject({ objectId: "hero-focus", sceneId: "main" });
       expect(untouchedPick).not.toHaveProperty("assetSlotId");
@@ -1745,7 +1751,7 @@ describe("Step 1 E2E Pilots — Original Three.js 3D Foundation (Dual-Viewport C
       await page.waitForFunction(
         () => Boolean((window as unknown as { __PRESSMAKE__?: { isReady?: () => boolean } }).__PRESSMAKE__?.isReady?.()),
         undefined,
-        { timeout: 12_000 },
+        { timeout: 30_000 },
       );
 
       const initialSnap = await page.evaluate(() => {
@@ -1821,7 +1827,7 @@ describe("Step 1 E2E Pilots — Original Three.js 3D Foundation (Dual-Viewport C
     console.info(
       `[Pilot A rooftop-post] durationMs=${evidence.durationMs} tier=${evidence.qualityAssessment?.tier} score=${evidence.qualityAssessment?.score0to10}/10 visual=${evidence.visualAssessment?.score0to100}/100 (${evidence.visualAssessment?.verdict}) shadows=${evidence.sceneAudit?.viewports.map((v) => `${v.viewportId}:${v.shadowMapEnabled}`).join(",")} singleHtml=${Math.round(exported.gzipBytes / 1024)}KB-gz variance=[${varianceCheck?.detail ?? ""}]`,
     );
-  }, 120_000);
+  }, 240_000);
 
   it("Test 3 (Pilot B): Clay Pottery Wheel 3D (fixed-camera quiet 3D craft) passes full dual-viewport Chromium promotion gate without camera-shake hacks", async () => {
     const { initStudioProject } = await loadStudioHostModule();
@@ -1862,6 +1868,7 @@ describe("Step 1 E2E Pilots — Original Three.js 3D Foundation (Dual-Viewport C
     const profile: PlaytestProfile = {
       ...baseProfile,
       requiresWebGL: true,
+      requireHardware3D: process.env.PRESSMAKE_REQUIRE_HARDWARE_3D === "1",
       gameplayMode: "generic-interactive",
       experienceProbe: {
         action: "在固定转盘前塑形坯体并施釉",
@@ -1924,5 +1931,5 @@ describe("Step 1 E2E Pilots — Original Three.js 3D Foundation (Dual-Viewport C
     console.info(
       `[Pilot B clay-wheel] durationMs=${evidence.durationMs} tier=${evidence.qualityAssessment?.tier} score=${evidence.qualityAssessment?.score0to10}/10 visual=${evidence.visualAssessment?.score0to100}/100 (${evidence.visualAssessment?.verdict}) motionEffects=${evidence.visualAssessment?.subscores.motionEffects} shadows=${evidence.sceneAudit?.viewports.map((v) => `${v.viewportId}:${v.shadowMapEnabled}`).join(",")} variance=[${varianceCheck?.detail ?? ""}]`,
     );
-  }, 120_000);
+  }, 240_000);
 });

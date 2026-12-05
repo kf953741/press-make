@@ -26,6 +26,6 @@ export default defineConfig({
     testTimeout: 30_000,
     maxWorkers,
     // Prevent concurrent headless Chromium browsers from starving 2-core software-rendered Windows CI VMs
-    ...(isWindowsCi ? { fileParallelism: false } : {}),
+    ...(isWindowsCi ? { fileParallelism: false, hookTimeout: 30_000 } : {}),
   },
 });

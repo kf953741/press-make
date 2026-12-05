@@ -447,6 +447,7 @@ it("redacts desktop assistant deltas across interleaved tool events", async () =
     expect(result.finalText).toBe("before [REDACTED_SECRET] after");
   } finally {
     run.mockRestore();
+    await runtime.disposeAll();
     await rm(root, { recursive: true, force: true });
   }
 });

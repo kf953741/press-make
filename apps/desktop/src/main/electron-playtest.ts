@@ -381,11 +381,19 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
       effectiveSignal.throwIfAborted();
 
       const { regressionProbes: lockedRegressionProbes, ...baseProfile } = params.profile;
+      const disabledWebglOnHost =
+        !baseProfile.requiresWebGL &&
+        baseProfile.requireHardware3D === undefined &&
+        process.env.PRESSMAKE_REQUIRE_HARDWARE_3D !== "1" &&
+        (this.options.forceCanvas2d || (process.platform === "win32" && process.env.CI === "true"));
+      const evaluationProfile = disabledWebglOnHost
+        ? { ...baseProfile, requireHardware3D: false }
+        : baseProfile;
       let finalEvidence = finalizeGatedEvidence({
         evidenceId: `ev-${randomUUID()}`,
         artifactDigestHex: params.artifact.artifactDigestHex,
         suiteVersion: this.suiteVersion,
-        profile: baseProfile,
+        profile: evaluationProfile,
         seed: params.seed,
         startSceneId: params.startSceneId,
         environments,

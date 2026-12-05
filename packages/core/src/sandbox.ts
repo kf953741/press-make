@@ -130,20 +130,24 @@ export async function assertLocalNonNetworkRootAsync(
     fileURLToPath(new URL("../dist/bin/pressmake-drive-type.exe", import.meta.url));
   let kind: WindowsDriveKind = "unknown";
   if (DOS_ABSOLUTE_PATH.test(exe)) {
-    try {
-      const { stdout } = await execFileAsync(exe, [driveRoot], {
-        cwd: path.win32.dirname(exe),
-        encoding: "utf8",
-        env: { SystemRoot: process.env.SystemRoot || "C:\\Windows" },
-        maxBuffer: 32,
-        shell: false,
-        timeout: opts?.timeoutMs ?? 2000,
-        windowsHide: true,
-      });
-      if (stdout === "2" || stdout === "3" || stdout === "6") kind = "local";
-      if (stdout === "4") kind = "remote";
-    } catch {
-      // Spawn failure, excessive output or timeout leaves the drive unverified.
+    const timeout = opts?.timeoutMs ?? 10_000;
+    const maxAttempts = opts?.timeoutMs === undefined ? 2 : 1;
+    for (let attempt = 0; attempt < maxAttempts && kind === "unknown"; attempt += 1) {
+      try {
+        const { stdout } = await execFileAsync(exe, [driveRoot], {
+          cwd: path.win32.dirname(exe),
+          encoding: "utf8",
+          env: { SystemRoot: process.env.SystemRoot || "C:\\Windows" },
+          maxBuffer: 32,
+          shell: false,
+          timeout,
+          windowsHide: true,
+        });
+        if (stdout === "2" || stdout === "3" || stdout === "6") kind = "local";
+        if (stdout === "4") kind = "remote";
+      } catch {
+        // Spawn failure, excessive output or timeout leaves the drive unverified.
+      }
     }
   }
   assertDriveKind(abs, kind);

@@ -24,8 +24,9 @@ const sceneId=launch.get("scene") || "main";
 el("race-format").textContent=heroAppearance.caption;
 const reducedMotion=matchMedia("(prefers-reduced-motion: reduce)").matches;
 const touchMedia=matchMedia("(pointer: coarse)");
+const lowCore=typeof navigator!=="undefined"&&typeof navigator.hardwareConcurrency==="number"&&navigator.hardwareConcurrency<=2;
 let renderer:T.WebGLRenderer|null=null;
-try { renderer=new T.WebGLRenderer({antialias:true,powerPreference:"high-performance"}); }
+try { renderer=new T.WebGLRenderer({antialias:!lowCore,powerPreference:"high-performance"}); }
 catch { el("menu").hidden=true; el("unavailable").hidden=false; }
 if(renderer) { (document.getElementById("btn-start") as HTMLButtonElement).disabled=true; }
 if(renderer) void mount(renderer).catch(error => { console.error(error); el("menu").hidden=true; el("unavailable").hidden=false; });
@@ -42,7 +43,7 @@ async function mount(renderer:T.WebGLRenderer){
     assets:{hdrUrl:"./assets/art-kit/hdri/night-city.hdr"},iblIntensity:.39,
     sunDirection:[-.52,1,.57],sunColor:"#ffdbad",sunIntensity:1.18,
     hemiSkyColor:"#cadfff",hemiGroundColor:"#4c3e57",hemiIntensity:.83,
-    shadowExtent:28,shadowMapSize:1024,exposure:.88,
+    shadowExtent:28,shadowMapSize:lowCore?512:1024,exposure:.88,
     fogColor:"#192536",fogStart:24,fogEnd:111,reducedMotion,autoDowngrade:false,
   });
   const texture=floorTexture();
@@ -62,11 +63,14 @@ async function mount(renderer:T.WebGLRenderer){
 
   const paths={"kart_dart":"./assets/art-kit/models/kart-fleet/kart_dart.glb","kart_manta":"./assets/art-kit/models/kart-fleet/kart_manta.glb","driver_ace":"./assets/art-kit/models/kart-fleet/driver_ace.glb","driver_nova":"./assets/art-kit/models/kart-fleet/driver_nova.glb"};
   const pairs=[["kart_dart","driver_ace"],["kart_manta","driver_nova"],["kart_dart","driver_nova"],["kart_manta","driver_ace"]] as const;
-  const actors=await Promise.all(fleet.map((item,i)=>loadKartFleetRacer(scene,{
-    bodyUrl:paths[pairs[i][0]],driverUrl:paths[pairs[i][1]], objectId:item.id,role:i===0?"player":"rival",
-    look:"stylized-cel",lighting:world.lighting,outline:false,vehicleLights:false,contactShadowOpacity:.62,
-    ...(i===0?heroAppearance.options:{}),
-  })));
+  const [,actors]=await Promise.all([
+    world.ready.catch(()=>{}),
+    Promise.all(fleet.map((item,i)=>loadKartFleetRacer(scene,{
+      bodyUrl:paths[pairs[i][0]],driverUrl:paths[pairs[i][1]], objectId:item.id,role:i===0?"player":"rival",
+      look:"stylized-cel",lighting:world.lighting,outline:false,vehicleLights:false,contactShadowOpacity:.62,
+      ...(i===0?heroAppearance.options:{}),
+    }))),
+  ]);
   const hero=actors[0];
   world.setHeroObject(hero.root);
   const follow=createFollowCamera3C(camera,track,bus,{

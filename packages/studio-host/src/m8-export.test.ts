@@ -9,7 +9,7 @@ import { StudioHost } from "./host.js";
 import { PlaytestEvidenceSchema } from "@pressmake/protocol";
 import { encodePngRgba, type PlaytestExecutor } from "@pressmake/core";
 
-const publicationFault = vi.hoisted(() => ({ afterSync: undefined as (() => Promise<void>) | undefined }));
+const publicationFault = vi.hoisted(() => ({ afterClose: undefined as (() => Promise<void>) | undefined }));
 vi.mock("node:fs/promises", async (importOriginal) => {
   const fs = await importOriginal<typeof import("node:fs/promises")>();
   return {
@@ -17,11 +17,11 @@ vi.mock("node:fs/promises", async (importOriginal) => {
     open: async (...args: Parameters<typeof fs.open>) => {
       const handle = await fs.open(...args);
       if (typeof args[0] === "string" && path.basename(args[0]).startsWith(".pm-export-")) {
-        const sync = handle.sync.bind(handle);
-        handle.sync = async () => {
-          await sync();
-          const inject = publicationFault.afterSync;
-          publicationFault.afterSync = undefined;
+        const close = handle.close.bind(handle);
+        handle.close = async () => {
+          await close();
+          const inject = publicationFault.afterClose;
+          publicationFault.afterClose = undefined;
           await inject?.();
         };
       }
@@ -84,7 +84,7 @@ function makePassingPlaytest(): PlaytestExecutor {
 describe("@pressmake/studio-host M8 single-file offline HTML export", () => {
   const dirs: string[] = [];
   afterEach(async () => {
-    publicationFault.afterSync = undefined;
+    publicationFault.afterClose = undefined;
     for (const d of dirs.splice(0)) await rm(d, { recursive: true, force: true });
   });
 
@@ -209,7 +209,7 @@ describe("@pressmake/studio-host M8 single-file offline HTML export", () => {
         const parent = path.join(authorizedRoot, ext);
         await mkdir(parent, { recursive: true });
         await expect(publish(path.join(root, `escape.${ext}`), authorizedRoot)).rejects.toThrow(/authorized export directory/);
-        publicationFault.afterSync = async () => {
+        publicationFault.afterClose = async () => {
           const moved = `${parent}-moved`;
           await rename(parent, moved);
           await mkdir(parent);

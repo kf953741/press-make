@@ -1041,7 +1041,11 @@ describe("ACP capabilities, tool correlation & discovery", () => {
     expect(cleanEnv.PRESSMAKE_SECRET).toBeUndefined();
     expect(cleanEnv.NO_PROXY).toContain("127.0.0.1");
     expect(cleanEnv.NO_PROXY).toContain("corp.internal");
-    expect(cleanEnv.no_proxy).toContain("127.0.0.1");
+    if (process.platform === "win32") {
+      expect(cleanEnv.no_proxy).toBeUndefined();
+    } else {
+      expect(cleanEnv.no_proxy).toContain("127.0.0.1");
+    }
 
     const dir = await makeTempDir("pressmake-acp-probe-");
     const { binPath } = await createFakeAcpExecutable(dir);

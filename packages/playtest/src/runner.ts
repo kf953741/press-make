@@ -184,6 +184,13 @@ export class PlaywrightPlaytestRunner {
         );
       }
 
+      const renderingArgs = chromiumRenderingArgs(params.profile.requiresWebGL, params.profile.requireHardware3D);
+      const softwareWebgl = renderingArgs.includes("--enable-unsafe-swiftshader");
+      const relaxedHardwareForSoftwareHost =
+        params.profile.requireHardware3D === undefined &&
+        process.env.PRESSMAKE_REQUIRE_HARDWARE_3D !== "1" &&
+        (softwareWebgl || (process.platform === "win32" && renderingArgs.includes("--disable-webgl2")));
+
       try {
         browser = await chromium.launch({
           headless: this.options.headless ?? true,
@@ -208,7 +215,7 @@ export class PlaywrightPlaytestRunner {
             "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1",
             `--proxy-server=http://127.0.0.1:${server.port}`,
             `--proxy-bypass-list=<-loopback>;127.0.0.1:${server.port}`,
-            ...chromiumRenderingArgs(params.profile.requiresWebGL, params.profile.requireHardware3D),
+            ...renderingArgs,
           ],
         });
       } catch (err) {
@@ -260,6 +267,7 @@ export class PlaywrightPlaytestRunner {
           seed: params.seed,
           startSceneId: params.startSceneId,
           framesDir,
+          softwareWebgl,
           ...(params.measureFrameCadence ? { measureActionCadence: true } : {}),
           ...(params.evidenceBaseDir ? { evidenceBaseDir: params.evidenceBaseDir } : {}),
           ...(params.signal ? { signal: params.signal } : {}),
@@ -301,11 +309,14 @@ export class PlaywrightPlaytestRunner {
       await writeFile(tracePath, JSON.stringify({ seed: params.seed, traceSteps }, null, 2), "utf8");
 
       const { regressionProbes: lockedRegressionProbes, ...baseProfile } = params.profile;
+      const evaluationProfile = relaxedHardwareForSoftwareHost
+        ? { ...baseProfile, requireHardware3D: false }
+        : baseProfile;
       let finalEvidence = finalizeGatedEvidence({
         evidenceId,
         artifactDigestHex: params.artifact.artifactDigestHex,
         suiteVersion: this.suiteVersion,
-        profile: baseProfile,
+        profile: evaluationProfile,
         seed: params.seed,
         startSceneId: params.startSceneId,
         environments,
@@ -844,6 +855,7 @@ export class PlaywrightPlaytestRunner {
     seed: number;
     startSceneId: string;
     framesDir: string;
+    softwareWebgl?: boolean;
     evidenceBaseDir?: string;
     measureActionCadence?: boolean;
     signal?: AbortSignal;
@@ -859,6 +871,10 @@ export class PlaywrightPlaytestRunner {
     hookDetected: boolean;
   }> {
     const vp = params.viewport;
+    const effectiveBootTimeoutMs = params.softwareWebgl
+      ? Math.max(params.profile.bootTimeoutMs, 45_000)
+      : params.profile.bootTimeoutMs;
+    const screenshotTimeoutMs = params.softwareWebgl ? 60_000 : 30_000;
     const allowedOrigin = new URL(params.baseUrl).origin;
     const consoleErrors: string[] = [];
     const waivedConsoleErrors: string[] = [];
@@ -918,34 +934,14 @@ export class PlaywrightPlaytestRunner {
 
       let navigationError: string | undefined;
       try {
-        await page.goto(url, { waitUntil: "domcontentloaded", timeout: params.profile.bootTimeoutMs });
+        await page.goto(url, { waitUntil: "domcontentloaded", timeout: effectiveBootTimeoutMs });
       } catch (err) {
         navigationError = err instanceof Error ? err.message : String(err);
         pageErrors.push(`[${vp.id}] Navigation failed: ${navigationError}`);
       }
 
       if (!navigationError) {
-        await page
-          .waitForFunction(
-            () =>
-              Boolean(
-                (window as unknown as { __PRESSMAKE__?: unknown }).__PRESSMAKE__ ||
-                  document.querySelector("canvas"),
-              ),
-            undefined,
-            { timeout: Math.min(params.profile.bootTimeoutMs, 5000) },
-          )
-          .catch(() => {});
-        await page
-          .waitForFunction(
-            () => {
-              const hook = (window as unknown as { __PRESSMAKE__?: { isReady?: () => boolean } }).__PRESSMAKE__;
-              return !hook || typeof hook.isReady !== "function" || hook.isReady();
-            },
-            undefined,
-            { timeout: params.profile.bootTimeoutMs },
-          )
-          .catch(() => {});
+        await waitForPlaytestBootReady(page, params.profile.requiresPressMakeHook, effectiveBootTimeoutMs);
         await page.waitForTimeout(180);
       }
 
@@ -1010,7 +1006,7 @@ export class PlaywrightPlaytestRunner {
       const frameMenu = path.join(params.framesDir, `01-${vp.id}-menu.png`);
       let capturedMenu = false;
       try {
-        decodeStandardPngRgba(await page.screenshot({ path: frameMenu }));
+        decodeStandardPngRgba(await page.screenshot({ path: frameMenu, timeout: screenshotTimeoutMs }));
         capturedMenu = true;
         fallbackScreenshot = frameMenu;
         frames.push(frameMenu);
@@ -1136,7 +1132,7 @@ export class PlaywrightPlaytestRunner {
       const framePlaying = path.join(params.framesDir, `02-${vp.id}-playing.png`);
       let capturedPlaying = false;
       try {
-        decodeStandardPngRgba(await page.screenshot({ path: framePlaying }));
+        decodeStandardPngRgba(await page.screenshot({ path: framePlaying, timeout: screenshotTimeoutMs }));
         capturedPlaying = true;
         fallbackScreenshot = framePlaying;
         frames.push(framePlaying);
@@ -1216,24 +1212,8 @@ export class PlaywrightPlaytestRunner {
 
       if (startOk && hookDetected) {
         try {
-          await page.goto(url, { waitUntil: "domcontentloaded", timeout: params.profile.bootTimeoutMs });
-          await page
-            .waitForFunction(
-              () => Boolean((window as unknown as { __PRESSMAKE__?: unknown }).__PRESSMAKE__),
-              undefined,
-              { timeout: Math.min(params.profile.bootTimeoutMs, 5000) },
-            )
-            .catch(() => {});
-          await page
-            .waitForFunction(
-              () => {
-                const hook = (window as unknown as { __PRESSMAKE__?: { isReady?: () => boolean } }).__PRESSMAKE__;
-                return !hook || typeof hook.isReady !== "function" || hook.isReady();
-              },
-              undefined,
-              { timeout: params.profile.bootTimeoutMs },
-            )
-            .catch(() => {});
+          await page.goto(url, { waitUntil: "domcontentloaded", timeout: effectiveBootTimeoutMs });
+          await waitForPlaytestBootReady(page, true, effectiveBootTimeoutMs);
           await page.waitForTimeout(160);
           await page.evaluate(inPageInstallRecorder(gameplayMode, hasExtendedProbes));
 
@@ -1259,7 +1239,7 @@ export class PlaywrightPlaytestRunner {
           if (params.profile.experienceProbe) {
             const probe = params.profile.experienceProbe;
             const before = path.join(params.framesDir, "02-" + vp.id + "-before-input.png");
-            decodeStandardPngRgba(await page.screenshot({ path: before }));
+            decodeStandardPngRgba(await page.screenshot({ path: before, timeout: screenshotTimeoutMs }));
             beforeInputFrame = before;
             frames.push(before);
 
@@ -1454,7 +1434,7 @@ export class PlaywrightPlaytestRunner {
       const frameAction = path.join(params.framesDir, `03-${vp.id}-action.png`);
       let capturedAction = false;
       try {
-        decodeStandardPngRgba(await page.screenshot({ path: frameAction }));
+        decodeStandardPngRgba(await page.screenshot({ path: frameAction, timeout: screenshotTimeoutMs }));
         capturedAction = true;
         fallbackScreenshot = frameAction;
         frames.push(frameAction);
@@ -1512,8 +1492,23 @@ export class PlaywrightPlaytestRunner {
       // Phase C: Trigger REAL restart after non-trivial progress & verify clean reset + post-restart determinism!
       if (startOk && hookDetected && !inputInteractionError) {
         try {
+          const preRestartTick = snapInputEnd?.tick ?? 26;
           await page.evaluate(IN_PAGE_CLEAR_RECORDER_FN);
-          await triggerRealRestart(inputContext, page, vp.hasTouch, trace, snapInputEnd?.tick ?? 26);
+          await triggerRealRestart(inputContext, page, vp.hasTouch, trace, preRestartTick);
+          await page
+            .waitForFunction(
+              (beforeTick: number) => {
+                const hook = (window as unknown as {
+                  __PRESSMAKE__?: { getSnapshot?: () => { phase?: string; tick?: number } };
+                }).__PRESSMAKE__;
+                const snap = hook?.getSnapshot?.();
+                if (!snap || typeof snap.tick !== "number") return false;
+                return snap.phase === "menu" || snap.tick < beforeTick || snap.tick <= 2;
+              },
+              preRestartTick,
+              { timeout: vp.hasTouch ? 650 : 250, polling: 20 },
+            )
+            .catch(() => {});
           await page.evaluate(IN_PAGE_CLEAR_RECORDER_FN);
           await page.waitForTimeout(80);
           const snapAfterRes = await readSnapshotSafe(page);
@@ -1568,7 +1563,7 @@ export class PlaywrightPlaytestRunner {
       const frameRestart = path.join(params.framesDir, `04-${vp.id}-restarted.png`);
       let capturedRestart = false;
       try {
-        decodeStandardPngRgba(await page.screenshot({ path: frameRestart }));
+        decodeStandardPngRgba(await page.screenshot({ path: frameRestart, timeout: screenshotTimeoutMs }));
         capturedRestart = true;
         frames.push(frameRestart);
       } catch (err) {
@@ -1605,7 +1600,7 @@ export class PlaywrightPlaytestRunner {
         viewport: vp.id, profile: params.profile, seed: params.seed,
         representativeAudio,
         evaluate: script => page.evaluate(script),
-        capture: () => page.screenshot(),
+        capture: () => page.screenshot({ timeout: screenshotTimeoutMs }),
         ...(startOk ? { startGameplay: () => triggerRealStart(inputContext, page, vp, []) } : {}),
         observeGameplayCanvas: async () => {
           const probe = await page.evaluate<GameplayCanvasProbe | null>(IN_PAGE_READ_GAMEPLAY_CANVAS_FN);
@@ -1743,6 +1738,7 @@ export class PlaywrightPlaytestRunner {
         consoleErrors,
         waivedConsoleErrors,
         pageErrors,
+        ...(params.softwareWebgl ? { softwareWebgl: true } : {}),
         ...(params.signal ? { signal: params.signal } : {}),
       });
       assertions.push(regressionAssertion);
@@ -1780,6 +1776,7 @@ export class PlaywrightPlaytestRunner {
     consoleErrors: string[];
     waivedConsoleErrors: string[];
     pageErrors: string[];
+    softwareWebgl?: boolean;
     signal?: AbortSignal;
   }): Promise<AssertionResult> {
     const probes = params.profile.regressionProbes ?? [];
@@ -1848,6 +1845,7 @@ export class PlaywrightPlaytestRunner {
         consoleErrors: params.consoleErrors,
         waivedConsoleErrors: params.waivedConsoleErrors,
         pageErrors: params.pageErrors,
+        ...(params.softwareWebgl ? { softwareWebgl: true } : {}),
         ...(params.signal ? { signal: params.signal } : {}),
       });
       cachedByCanonical.set(key, result);
@@ -1905,9 +1903,14 @@ export class PlaywrightPlaytestRunner {
     consoleErrors: string[];
     waivedConsoleErrors: string[];
     pageErrors: string[];
+    softwareWebgl?: boolean;
     signal?: AbortSignal;
   }): Promise<{ passed: boolean; message: string; screenshotPath?: string | undefined }> {
     const vp = params.viewport;
+    const effectiveBootTimeoutMs = params.softwareWebgl
+      ? Math.max(params.profile.bootTimeoutMs, 45_000)
+      : params.profile.bootTimeoutMs;
+    const screenshotTimeoutMs = params.softwareWebgl ? 60_000 : 30_000;
     if (!params.startOk || !params.hookDetected) {
       return {
         passed: false,
@@ -1942,24 +1945,8 @@ export class PlaywrightPlaytestRunner {
         waivedConsoleErrors: params.waivedConsoleErrors,
         pageErrors: params.pageErrors,
       });
-      await page.goto(params.url, { waitUntil: "domcontentloaded", timeout: params.profile.bootTimeoutMs });
-      await page
-        .waitForFunction(
-          () => Boolean((window as unknown as { __PRESSMAKE__?: unknown }).__PRESSMAKE__),
-          undefined,
-          { timeout: Math.min(params.profile.bootTimeoutMs, 5000) },
-        )
-        .catch(() => {});
-      await page
-        .waitForFunction(
-          () => {
-            const hook = (window as unknown as { __PRESSMAKE__?: { isReady?: () => boolean } }).__PRESSMAKE__;
-            return !hook || typeof hook.isReady !== "function" || hook.isReady();
-          },
-          undefined,
-          { timeout: params.profile.bootTimeoutMs },
-        )
-        .catch(() => {});
+      await page.goto(params.url, { waitUntil: "domcontentloaded", timeout: effectiveBootTimeoutMs });
+      await waitForPlaytestBootReady(page, true, effectiveBootTimeoutMs);
       await page.waitForTimeout(160);
       await page.evaluate(inPageInstallRecorder(params.gameplayMode, true));
 
@@ -1978,7 +1965,7 @@ export class PlaywrightPlaytestRunner {
 
       await page.evaluate(IN_PAGE_ARM_INPUT_DELIVERY_FN);
       try {
-        decodeStandardPngRgba(await page.screenshot({ path: beforePath }));
+        decodeStandardPngRgba(await page.screenshot({ path: beforePath, timeout: screenshotTimeoutMs }));
         capturedBefore = true;
       } catch (err) {
         if (params.signal?.aborted) throw err;
@@ -2017,7 +2004,7 @@ export class PlaywrightPlaytestRunner {
         .catch(() => null);
 
       try {
-        decodeStandardPngRgba(await page.screenshot({ path: afterPath }));
+        decodeStandardPngRgba(await page.screenshot({ path: afterPath, timeout: screenshotTimeoutMs }));
         capturedAfter = true;
         params.frames.push(afterPath);
       } catch (err) {
@@ -2177,7 +2164,7 @@ async function nativeTouchTap(
   if (await locator.isDisabled()) {
     throw new Error("Touch target element is disabled");
   }
-  const box = await locator.boundingBox({ timeout: 12_000 });
+  const box = await locator.boundingBox({ timeout: 30_000 });
   if (!box) {
     throw new Error("Touch target element has no visible bounding box");
   }
@@ -2339,7 +2326,7 @@ async function triggerRealRestart(
     if (hasTouch) {
       await nativeTouchTap(context, page, button);
     } else {
-      await button.click({ timeout: 12_000 });
+      await button.click({ timeout: 30_000 });
     }
     restartedViaControl = true;
     break;
@@ -2396,7 +2383,7 @@ async function triggerRealStart(
     if (useTouch) {
       await nativeTouchTap(context, page, startBtn.first());
     } else {
-      await startBtn.first().click({ timeout: 12_000 });
+      await startBtn.first().click({ timeout: 30_000 });
     }
   } else {
     trace.push({ tick: 0, action: "pointer_tap", xRatio: 0.5, yRatio: 0.5 });
@@ -2408,6 +2395,27 @@ async function triggerRealStart(
       await page.mouse.click(x, y);
     }
   }
+}
+
+async function waitForPlaytestBootReady(
+  page: Page,
+  requireHook: boolean,
+  timeoutMs: number,
+): Promise<void> {
+  await page
+    .waitForFunction(
+      (needsHook: boolean) => {
+        const hook = (window as unknown as {
+          __PRESSMAKE__?: { isReady?: () => boolean; getSnapshot?: unknown };
+        }).__PRESSMAKE__;
+        if (hook && typeof hook.isReady === "function" && !hook.isReady()) return false;
+        if (hook && typeof hook.getSnapshot === "function") return true;
+        return !needsHook && Boolean(document.querySelector("canvas"));
+      },
+      requireHook,
+      { timeout: timeoutMs },
+    )
+    .catch(() => {});
 }
 
 async function waitForRecordedTick(

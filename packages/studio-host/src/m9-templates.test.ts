@@ -4,7 +4,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { Godot4EngineAdapter, probeGodotEnvironment } from "@pressmake/engine-godot-4";
 import { LocalCasStore } from "@pressmake/core";
-import { PlaywrightPlaytestRunner, resolveChromiumBinary, startSealedArtifactServer } from "@pressmake/playtest";
+import { PlaywrightPlaytestRunner, chromiumRenderingArgs, resolveChromiumBinary, startSealedArtifactServer } from "@pressmake/playtest";
 import { AssetsManifestSchema, DesignConstraintsSchema, type GameSnapshot } from "@pressmake/protocol";
 import { chromium, type Page } from "playwright-core";
 import {
@@ -29,9 +29,9 @@ async function makeTempDir(prefix: string): Promise<string> {
 afterEach(async () => {
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop()!;
-    await rm(dir, { recursive: true, force: true }).catch(() => {});
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }).catch(() => {});
   }
-});
+}, 30_000);
 
 function readGameSnapshot(): GameSnapshot {
   return (globalThis as unknown as { __PRESSMAKE__: { getSnapshot(): GameSnapshot } })
@@ -443,7 +443,7 @@ describe("M9 — Multi-Genre Curated Playable Template Gallery", () => {
       expect(quality.tier, JSON.stringify(quality.rejectionReasons)).toBe("deliverable");
       expect(quality.checks.filter(check => check.required).every(check => check.passed)).toBe(true);
     },
-    120_000,
+    240_000,
   );
 });
 
@@ -518,11 +518,15 @@ it("renders cel point and spot lights with real WebGL attenuation", async () => 
       sample(new THREE.SpotLight(0xffffff, 1.2, 8, Math.PI / 4, 0.2, 2)),
     ];
   `);
-  const artifact = await engine.build(projectDir, path.join(root, "web"), { timeoutMs: 30_000 });
+  const artifact = await engine.build(projectDir, path.join(root, "web"), { timeoutMs: 60_000 });
   const server = await startSealedArtifactServer(artifact);
   try {
     const { executablePath } = await resolveChromiumBinary();
-    const browser = await chromium.launch({ ...(executablePath ? { executablePath } : {}), chromiumSandbox: true });
+    const browser = await chromium.launch({
+      ...(executablePath ? { executablePath } : {}),
+      chromiumSandbox: true,
+      args: chromiumRenderingArgs(true, process.env.PRESSMAKE_REQUIRE_HARDWARE_3D === "1"),
+    });
     try {
       const page = await browser.newPage();
       const errors: string[] = [];
@@ -541,4 +545,4 @@ it("renders cel point and spot lights with real WebGL attenuation", async () => 
       }
     } finally { await browser.close(); }
   } finally { await server.close(); }
-}, 45_000);
+}, 90_000);
