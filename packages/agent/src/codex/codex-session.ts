@@ -871,6 +871,12 @@ export class CodexCodingSession implements CodingSession {
                 activeHostToolCalls.delete(callId);
                 touchActivity();
               }
+              if (attemptAbort.signal.aborted || turnFinished) {
+                return {
+                  contentItems: [{ type: "inputText", text: "Error: Turn cancelled" }],
+                  success: false,
+                };
+              }
               const summary = result.text ? truncateSingleLine(result.text, 200) : undefined;
               emit({
                 type: "tool_finished",

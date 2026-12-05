@@ -4,16 +4,28 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createRestrictedWorkspaceOps } from "@pressmake/core";
 import {
+  ExternalCliSnapshotSchema,
+  PiSessionSnapshotSchema,
+  type SessionSnapshot,
+} from "@pressmake/protocol";
+import {
+  AcpCodingSession,
+  ClaudeCodeCodingSession,
+  ClaudeHostMcpBridge,
+  CodexCodingSession,
   DEFAULT_OPERATION_REGISTRY,
   HostMcpBridge,
   LEGACY_MIGRATION_COMPAT_BOUNDARIES,
   LEGACY_RETIREMENT_CHECKLIST,
   LEGACY_TO_UNIFIED_TOOL_MAP,
+  PiCodingSession,
   QUARANTINED_LEGACY_TOOL_NAMES,
   buildCodexDynamicToolSpecs,
   buildUnifiedHostTools,
   createUnifiedPiHostTools,
   executeUnifiedHostTool,
+  extractPortableTranscript,
+  formatTranscriptHandoffPrefix,
   translateLegacySessionToolCall,
   type UnifiedHostToolCallbacks,
   type UnifiedHostToolContext,
@@ -429,5 +441,466 @@ describe("Canonical OperationRegistry Authoritative Schemas & Multi-Transport Co
     const migratedCtx = await executeUnifiedHostTool(ctx, migratedCtxCall.unifiedToolName, migratedCtxCall.unifiedArgs);
     expect(legacyCtx).toEqual(migratedCtx);
     expect(migratedCtx.text).toContain('"speed": 14');
+  });
+
+  it("preserves canonical operation permissions, transcript continuity, and dispatch parity across Pi, Codex, Claude Code, and ACP restore/snapshot-transcript recovery", async () => {
+    const ws = await mkdtemp(path.join(os.tmpdir(), "pm-provider-restore-conformance-"));
+    tempDirs.push(ws);
+    await mkdir(path.join(ws, "src"), { recursive: true });
+    await writeFile(
+      path.join(ws, "src/config.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        specs: [{ key: "speed", label: "Speed", type: "number", min: 1, max: 30, step: 1, defaultValue: 10, category: "feel" }],
+        values: { speed: 10 },
+      }),
+    );
+    const ops = createRestrictedWorkspaceOps(ws);
+    const callbacks = makeAllCallbacks();
+    const nowIso = new Date().toISOString();
+
+    // 1. Seed a real Pi SDK snapshot and restore across Pi -> Codex -> Claude Code -> ACP -> Pi
+    const piSnap: SessionSnapshot = PiSessionSnapshotSchema.parse({
+      formatVersion: 1,
+      adapterKind: "pi-sdk",
+      provider: "openai",
+      modelId: "gpt-4.1",
+      headerJson: JSON.stringify({ type: "session", version: 3, id: "pi-sess-1", timestamp: nowIso, cwd: ws }),
+      entriesJson: JSON.stringify([
+        {
+          type: "message",
+          id: "m1",
+          parentId: null,
+          timestamp: nowIso,
+          message: { role: "user", content: "Raise top speed to 16 and keep mobile feel tight" },
+        },
+        {
+          type: "message",
+          id: "m2",
+          parentId: "m1",
+          timestamp: nowIso,
+          message: { role: "assistant", content: [{ type: "text", text: "Updated speed to 16 via canonical pressmake_edit." }] },
+        },
+      ]),
+      activeLeafId: "m2",
+      savedAt: nowIso,
+    });
+
+    const piSession = new PiCodingSession({ cwd: ws, provider: "openai", modelId: "gpt-4.1" });
+    await piSession.restore(piSnap);
+    const piExported = await piSession.exportSnapshot();
+    expect(extractPortableTranscript(piExported).map((e) => e.text)).toEqual([
+      "Raise top speed to 16 and keep mobile feel tight",
+      "Updated speed to 16 via canonical pressmake_edit.",
+    ]);
+
+    const codexSession = new CodexCodingSession({});
+    await codexSession.restore(piExported);
+    const codexExported = await codexSession.exportSnapshot();
+    expect(codexExported.adapterKind).toBe("codex-cli");
+    expect(extractPortableTranscript(codexExported).map((e) => e.text)).toEqual(
+      expect.arrayContaining([expect.stringContaining("Raise top speed to 16")]),
+    );
+
+    const claudeSession = new ClaudeCodeCodingSession({});
+    await claudeSession.restore(codexExported);
+    const claudeExported = await claudeSession.exportSnapshot();
+    expect(claudeExported.adapterKind).toBe("claude-code");
+    expect(extractPortableTranscript(claudeExported).map((e) => e.text)).toEqual(
+      expect.arrayContaining([expect.stringContaining("Updated speed to 16")]),
+    );
+
+    const acpSession = new AcpCodingSession({ agentId: "antigravity", toolSurface: "unified" });
+    await acpSession.restore(claudeExported);
+    const acpExported = await acpSession.exportSnapshot();
+    expect(acpExported.adapterKind).toBe("acp-cli");
+    const handoffPrefix = formatTranscriptHandoffPrefix(extractPortableTranscript(acpExported));
+    expect(handoffPrefix).toContain("Raise top speed to 16");
+    expect(handoffPrefix).toContain("Updated speed to 16");
+
+    // Round-trip back into Pi preserves portable handoff prefix
+    await piSession.restore(acpExported);
+    expect((piSession as unknown as { pendingCrossEngineHandoff: string | null }).pendingCrossEngineHandoff).toContain(
+      "Raise top speed to 16",
+    );
+
+    // 2. Verify canonical OperationRegistry permissions & dispatch parity across all 4 provider surfaces in Plan & Execute modes
+    const callMcp = async (
+      bridge: HostMcpBridge,
+      method: string,
+      params: Record<string, unknown>,
+    ): Promise<Record<string, unknown>> => {
+      const cfg = bridge.toAcpHttpServerConfig();
+      const authHeader = cfg.headers.find((h) => h.name === "Authorization")?.value ?? "";
+      const res = await fetch(cfg.url, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: authHeader,
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+      });
+      return (await res.json()) as Record<string, unknown>;
+    };
+
+    const planCtx: UnifiedHostToolContext = { workspaceDir: ws, ops, mode: "plan", engineId: "three-3d", callbacks, toolSurface: "unified" };
+    const execCtx: UnifiedHostToolContext = { workspaceDir: ws, ops, mode: "execute", engineId: "three-3d", callbacks, toolSurface: "unified" };
+
+    // Pi surface: Plan Mode blocks pressmake_tuning (write) and allows pressmake_context (read)
+    const piPlanTools = createUnifiedPiHostTools(planCtx);
+    expect(piPlanTools.map((t) => t.name)).not.toContain("pressmake_tuning");
+    const piPlanCtxTool = piPlanTools.find((t) => t.name === "pressmake_context")!;
+    const piPlanRead = await piPlanCtxTool.execute("c1", { action: "stage_context" }, undefined, undefined, undefined as never);
+    expect((piPlanRead.details as { ok?: boolean }).ok).toBe(true);
+
+    // Codex surface: identical canonical tool specs and permission rejection in Plan Mode
+    const codexPlanSpecs = buildCodexDynamicToolSpecs({ mode: "plan", engineId: "three-3d", callbacks, toolSurface: "unified" });
+    expect(codexPlanSpecs.map((s) => s.name)).toEqual(piPlanTools.map((t) => t.name));
+    const codexPlanBlocked = await executeUnifiedHostTool(planCtx, "pressmake_tuning", { patch: { speed: 18 } });
+    expect(codexPlanBlocked.ok).toBe(false);
+    expect(codexPlanBlocked.text).toMatch(/Plan Mode/i);
+
+    // Claude Code (ClaudeHostMcpBridge) & ACP (HostMcpBridge): real HTTP MCP bridges enforce identical Plan/Execute boundaries
+    const claudePlanBridge = await ClaudeHostMcpBridge.start({ workspaceDir: ws, ops, mode: "plan", engineId: "three-3d", callbacks, toolSurface: "unified", writeConfigFile: false });
+    const acpExecBridge = await HostMcpBridge.start({ workspaceDir: ws, ops, mode: "execute", engineId: "three-3d", callbacks, toolSurface: "unified", writeConfigFile: false });
+    try {
+      const claudeList = await callMcp(claudePlanBridge, "tools/list", {});
+      const claudeToolNames = ((claudeList.result as { tools: Array<{ name: string }> }).tools).map((t) => t.name);
+      expect(claudeToolNames).toEqual(codexPlanSpecs.map((s) => s.name));
+      const claudeWriteAttempt = await callMcp(claudePlanBridge, "tools/call", {
+        name: "pressmake_tuning",
+        arguments: { patch: { speed: 19 } },
+      });
+      expect((claudeWriteAttempt.result as { isError?: boolean }).isError).toBe(true);
+
+      const acpWrite = await callMcp(acpExecBridge, "tools/call", {
+        name: "pressmake_tuning",
+        arguments: { patch: { speed: 16 } },
+      });
+      expect((acpWrite.result as { isError?: boolean }).isError).toBe(false);
+      const verifyRead = await executeUnifiedHostTool(execCtx, "pressmake_context", { action: "stage_context" });
+      expect(verifyRead.ok).toBe(true);
+      expect(verifyRead.text).toContain('"speed": 16');
+    } finally {
+      await claudePlanBridge.close();
+      await acpExecBridge.close();
+    }
+  });
+
+  it("strictly discards late-arriving responses and callbacks after AbortSignal cancellation without polluting subsequent operations", async () => {
+    const ws = await mkdtemp(path.join(os.tmpdir(), "pm-abort-conformance-"));
+    tempDirs.push(ws);
+    await mkdir(path.join(ws, "src"), { recursive: true });
+    await writeFile(
+      path.join(ws, "src/config.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        specs: [{ key: "speed", label: "Speed", type: "number", min: 1, max: 30, step: 1, defaultValue: 8, category: "feel" }],
+        values: { speed: 8 },
+      }),
+    );
+    const ops = createRestrictedWorkspaceOps(ws);
+
+    // 1. Core OperationRegistry / Codex / Unified cancellation race: late resolution AND late rejection both discarded!
+    type PlaytestOut = {
+      ok: boolean;
+      promotable: boolean;
+      passedCount: number;
+      totalCount: number;
+      failedAssertions: string[];
+      consoleErrors: string[];
+      summary: string;
+      screenshotDataUrls: string[];
+    };
+    let resolveLateSuccess!: (val: PlaytestOut) => void;
+    let rejectLateFailure!: (err: Error) => void;
+    let markCall1Entered!: () => void;
+    let markCall2Entered!: () => void;
+    const call1Entered = new Promise<void>((r) => { markCall1Entered = r; });
+    const call2Entered = new Promise<void>((r) => { markCall2Entered = r; });
+    let invocationCount = 0;
+
+    const callbacks: UnifiedHostToolCallbacks = {
+      playtestCandidate: vi.fn((): Promise<PlaytestOut> => {
+        invocationCount += 1;
+        if (invocationCount === 1) {
+          return new Promise<PlaytestOut>((resolve) => {
+            resolveLateSuccess = resolve;
+            markCall1Entered();
+          });
+        }
+        if (invocationCount === 2) {
+          return new Promise<PlaytestOut>((_, reject) => {
+            rejectLateFailure = reject;
+            markCall2Entered();
+          });
+        }
+        return Promise.resolve({
+          ok: true,
+          promotable: true,
+          passedCount: 2,
+          totalCount: 2,
+          failedAssertions: [],
+          consoleErrors: [],
+          summary: "FRESH_CLEAN_RESULT",
+          screenshotDataUrls: [],
+        });
+      }),
+    };
+
+    const ac1 = new AbortController();
+    const call1Promise = DEFAULT_OPERATION_REGISTRY.executeOperation(
+      { workspaceDir: ws, ops, mode: "execute", engineId: "three-3d", callbacks, signal: ac1.signal },
+      "pressmake_verify",
+      { action: "playtest_candidate" },
+      async (ctx, args, inv) =>
+        executeUnifiedHostTool(ctx, inv.unifiedToolName, {
+          ...(inv.action ? { action: inv.action } : {}),
+          ...args,
+        }),
+    );
+    await call1Entered;
+    ac1.abort(new Error("user cancelled turn 1"));
+    const res1 = await call1Promise;
+    expect(res1.ok).toBe(false);
+    expect(res1.cancelled).toBe(true);
+    expect(res1.errorCode).toBe("ABORTED");
+
+    // Trigger late resolution AFTER abort — must be completely ignored!
+    resolveLateSuccess({
+      ok: true,
+      promotable: true,
+      passedCount: 99,
+      totalCount: 99,
+      failedAssertions: [],
+      consoleErrors: [],
+      summary: "STALE_LATE_POLLUTION",
+      screenshotDataUrls: [],
+    });
+
+    // Second aborted call whose underlying promise rejects LATE — must NOT cause unhandledRejection!
+    const ac2 = new AbortController();
+    const call2Promise = DEFAULT_OPERATION_REGISTRY.executeOperation(
+      { workspaceDir: ws, ops, mode: "execute", engineId: "three-3d", callbacks, signal: ac2.signal },
+      "pressmake_verify",
+      { action: "playtest_candidate" },
+      async (ctx, args, inv) =>
+        executeUnifiedHostTool(ctx, inv.unifiedToolName, {
+          ...(inv.action ? { action: inv.action } : {}),
+          ...args,
+        }),
+    );
+    await call2Entered;
+    ac2.abort(new Error("user cancelled turn 2"));
+    const res2 = await call2Promise;
+    expect(res2.ok).toBe(false);
+    expect(res2.cancelled).toBe(true);
+    expect(res2.errorCode).toBe("ABORTED");
+    rejectLateFailure(new Error("LATE_STALE_REJECTION"));
+    await new Promise((r) => setTimeout(r, 20));
+
+    // Subsequent clean call via Pi unified tool wrapper succeeds with zero contamination from cancelled turns!
+    const piTools = createUnifiedPiHostTools({
+      workspaceDir: ws,
+      ops,
+      mode: "execute",
+      engineId: "three-3d",
+      callbacks,
+      toolSurface: "unified",
+    });
+    const piVerify = piTools.find((t) => t.name === "pressmake_verify")!;
+    const freshPiRes = await piVerify.execute("pi-fresh", { action: "playtest_candidate" }, new AbortController().signal, undefined, undefined as never);
+    expect((freshPiRes.details as { ok?: boolean }).ok).toBe(true);
+    expect(freshPiRes.content[0]?.type === "text" ? freshPiRes.content[0].text : "").toContain("FRESH_CLEAN_RESULT");
+    expect(freshPiRes.content[0]?.type === "text" ? freshPiRes.content[0].text : "").not.toContain("STALE_LATE_POLLUTION");
+
+    // 2. HostMcpBridge (Claude Code & ACP): late callback after AbortSignal MUST NOT fire onToolFinished!
+    let resolveMcpLate!: (val: PlaytestOut) => void;
+    const onToolFinished = vi.fn();
+    const bridgeAc = new AbortController();
+    const mcpBridge = await HostMcpBridge.start({
+      workspaceDir: ws,
+      ops,
+      mode: "execute",
+      engineId: "three-3d",
+      toolSurface: "unified",
+      writeConfigFile: false,
+      signal: bridgeAc.signal,
+      onToolFinished,
+      callbacks: {
+        playtestCandidate: vi.fn(
+          (): Promise<PlaytestOut> =>
+            new Promise<PlaytestOut>((resolve) => {
+              resolveMcpLate = resolve;
+            }),
+        ),
+      },
+    });
+    try {
+      const cfg = mcpBridge.toAcpHttpServerConfig();
+      const authHeader = cfg.headers.find((h) => h.name === "Authorization")?.value ?? "";
+      const inflightHttp = fetch(cfg.url, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: authHeader,
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 7,
+          method: "tools/call",
+          params: { name: "pressmake_verify", arguments: { action: "playtest_candidate" } },
+        }),
+      }).catch(() => null);
+
+      // Wait until the slow callback is registered, then abort the bridge!
+      for (let i = 0; i < 40 && !resolveMcpLate; i += 1) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      expect(resolveMcpLate).toBeTypeOf("function");
+      bridgeAc.abort(new Error("session turn aborted"));
+      await mcpBridge.close();
+      resolveMcpLate({
+        ok: true,
+        promotable: true,
+        passedCount: 1,
+        totalCount: 1,
+        failedAssertions: [],
+        consoleErrors: [],
+        summary: "LATE_MCP_POLLUTION",
+        screenshotDataUrls: [],
+      });
+      await inflightHttp;
+      await new Promise((r) => setTimeout(r, 20));
+      expect(onToolFinished).not.toHaveBeenCalled();
+    } finally {
+      await mcpBridge.close().catch(() => {});
+    }
+  });
+
+  it("smoothly migrates saved legacy-tool-name session histories across providers onto canonical OperationRegistry operations while enforcing strict validation on new calls", async () => {
+    const ws = await mkdtemp(path.join(os.tmpdir(), "pm-legacy-history-migrate-"));
+    tempDirs.push(ws);
+    await mkdir(path.join(ws, "src"), { recursive: true });
+    await writeFile(
+      path.join(ws, "src/config.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        specs: [{ key: "speed", label: "Speed", type: "number", min: 1, max: 30, step: 1, defaultValue: 9, category: "feel" }],
+        values: { speed: 9 },
+      }),
+    );
+    const ops = createRestrictedWorkspaceOps(ws);
+    const callbacks = makeAllCallbacks();
+    const nowIso = new Date().toISOString();
+
+    // Saved legacy Pi session history referencing old tool names in toolCall/toolResult messages
+    const legacyPiSnap: SessionSnapshot = PiSessionSnapshotSchema.parse({
+      formatVersion: 1,
+      adapterKind: "pi-sdk",
+      provider: "openai",
+      modelId: "gpt-4.1",
+      headerJson: JSON.stringify({ type: "session", version: 3, id: "legacy-pi-1", timestamp: nowIso, cwd: ws }),
+      entriesJson: JSON.stringify([
+        {
+          type: "message",
+          id: "l1",
+          parentId: null,
+          timestamp: nowIso,
+          message: { role: "user", content: "Inspect stage context and bump speed to 15" },
+        },
+        {
+          type: "message",
+          id: "l2",
+          parentId: "l1",
+          timestamp: nowIso,
+          message: {
+            role: "assistant",
+            content: [
+              { type: "toolCall", id: "tc-1", name: "pressmake_get_stage_context", arguments: {} },
+              { type: "toolCall", id: "tc-2", name: "pressmake_update_tuning_config", arguments: { patch: { speed: 15 } } },
+              { type: "text", text: "Called pressmake_update_tuning_config to set speed=15." },
+            ],
+          },
+        },
+      ]),
+      activeLeafId: "l2",
+      savedAt: nowIso,
+    });
+
+    // Saved legacy external CLI snapshot (codex-cli / claude-code / acp-cli)
+    const legacyCodexSnap: SessionSnapshot = ExternalCliSnapshotSchema.parse({
+      formatVersion: 1,
+      adapterKind: "codex-cli",
+      provider: "codex-cli",
+      modelId: "gpt-5.3-codex",
+      restoreCapability: "transcript-only",
+      cliSessionId: null,
+      payloadJson: JSON.stringify({
+        transcript: [
+          { role: "user", text: "Run pressmake_playtest_candidate after updating tuning", at: nowIso },
+          { role: "assistant", text: "Ran pressmake_update_tuning_config and pressmake_playtest_candidate", at: nowIso },
+        ],
+      }),
+      activeLeafId: null,
+      savedAt: nowIso,
+    });
+
+    // Restore saved legacy histories cleanly across Pi, Codex, Claude Code, and ACP without throwing
+    const pi = new PiCodingSession({ cwd: ws, provider: "openai", modelId: "gpt-4.1" });
+    await pi.restore(legacyPiSnap);
+    expect(extractPortableTranscript(await pi.exportSnapshot())).toHaveLength(2);
+
+    const codex = new CodexCodingSession({});
+    await codex.restore(legacyCodexSnap);
+    expect(extractPortableTranscript(await codex.exportSnapshot())).toHaveLength(2);
+
+    const claude = new ClaudeCodeCodingSession({});
+    await claude.restore(legacyPiSnap);
+    expect(extractPortableTranscript(await claude.exportSnapshot()).length).toBeGreaterThanOrEqual(2);
+
+    const acp = new AcpCodingSession({ agentId: "antigravity", toolSurface: "unified" });
+    await acp.restore(legacyCodexSnap);
+    expect(extractPortableTranscript(await acp.exportSnapshot()).length).toBeGreaterThanOrEqual(2);
+
+    // Extract saved legacy toolCall blocks from legacy Pi history and migrate onto canonical OperationRegistry operations
+    const parsedEntries = JSON.parse(legacyPiSnap.entriesJson) as Array<{
+      message?: { content?: Array<{ type?: string; name?: string; arguments?: Record<string, unknown> }> };
+    }>;
+    const savedLegacyToolCalls = parsedEntries.flatMap((e) =>
+      Array.isArray(e.message?.content)
+        ? e.message.content.filter((b) => b.type === "toolCall" && typeof b.name === "string")
+        : [],
+    );
+    expect(savedLegacyToolCalls).toHaveLength(2);
+
+    const execCtx: UnifiedHostToolContext = { workspaceDir: ws, ops, mode: "execute", engineId: "three-3d", callbacks, toolSurface: "unified" };
+    for (const savedCall of savedLegacyToolCalls) {
+      const migrated = translateLegacySessionToolCall(savedCall.name!, savedCall.arguments ?? {});
+      expect(migrated).not.toBeNull();
+      const res = await executeUnifiedHostTool(execCtx, migrated!.unifiedToolName, migrated!.unifiedArgs);
+      expect(res.ok).toBe(true);
+    }
+    const afterMigration = await executeUnifiedHostTool(execCtx, "pressmake_context", { action: "stage_context" });
+    expect(afterMigration.text).toContain('"speed": 15');
+
+    // New canonical calls enforce strict unified schema validation & Plan Mode permission boundaries!
+    const badUnifiedAction = await DEFAULT_OPERATION_REGISTRY.executeOperation(
+      execCtx,
+      "pressmake_tuning",
+      { patch: "not-an-object" },
+      async (ctx, args, inv) => executeUnifiedHostTool(ctx, inv.unifiedToolName, args),
+    );
+    expect(badUnifiedAction.ok).toBe(false);
+    expect(badUnifiedAction.errorCode).toBe("INVALID_ARGUMENTS");
+
+    const planBlockedLegacy = await DEFAULT_OPERATION_REGISTRY.executeOperation(
+      { ...execCtx, mode: "plan" },
+      "pressmake_update_tuning_config",
+      { patch: { speed: 20 } },
+      async (ctx, args, inv) => executeUnifiedHostTool(ctx, inv.unifiedToolName, args),
+    );
+    expect(planBlockedLegacy.ok).toBe(false);
+    expect(planBlockedLegacy.errorCode).toBe("PLAN_MODE_READ_ONLY");
   });
 });

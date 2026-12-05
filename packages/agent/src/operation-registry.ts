@@ -967,11 +967,56 @@ export class OperationRegistry {
         text: `Error: Invalid arguments for ${invocation.operationId}: ${inputError}`,
       };
     }
+    const signal = ctx.signal;
+    let onAbort: (() => void) | undefined;
     try {
-      const rawResult = await executor(ctx, invocation.normalizedArgs, invocation);
+      const execPromise = Promise.resolve().then(() =>
+        executor(ctx, invocation.normalizedArgs, invocation),
+      );
+      let rawResult: UnifiedHostToolResult;
+      if (signal) {
+        // Prevent late rejections from becoming unhandledRejection after AbortSignal cancellation.
+        execPromise.catch(() => {});
+        const abortPromise = new Promise<never>((_, reject) => {
+          const makeAbortErr = (): Error => {
+            if (signal.reason instanceof Error) return signal.reason;
+            const err = new Error(
+              typeof signal.reason === "string" && signal.reason.trim().length > 0
+                ? signal.reason
+                : "Operation aborted",
+            );
+            err.name = "AbortError";
+            return err;
+          };
+          if (signal.aborted) {
+            reject(makeAbortErr());
+            return;
+          }
+          onAbort = () => reject(makeAbortErr());
+          signal.addEventListener("abort", onAbort, { once: true });
+        });
+        rawResult = await Promise.race([execPromise, abortPromise]);
+      } else {
+        rawResult = await execPromise;
+      }
+
+      if (signal?.aborted) {
+        const reason = signal.reason instanceof Error ? signal.reason.message : "Operation aborted";
+        return {
+          ok: false,
+          operationId: invocation.operationId,
+          impactScope: invocation.impactScope,
+          permission: invocation.permission,
+          idempotent: invocation.operation.idempotent,
+          viaQuarantinedLegacySurface: invocation.viaQuarantinedLegacySurface,
+          cancelled: true,
+          errorCode: "ABORTED",
+          text: `Error: ${reason}`,
+        };
+      }
+
       const output = this.validateOperationResult(invocation.operationId, rawResult);
       if (!output.valid) throw new Error(`Invalid result for ${invocation.operationId}: ${output.reason}`);
-      const cancelled = !rawResult.ok && Boolean(ctx.signal?.aborted);
       return {
         ...rawResult,
         operationId: invocation.operationId,
@@ -979,11 +1024,10 @@ export class OperationRegistry {
         permission: invocation.permission,
         idempotent: invocation.operation.idempotent,
         viaQuarantinedLegacySurface: invocation.viaQuarantinedLegacySurface,
-        ...(cancelled ? { cancelled: true, errorCode: "ABORTED" as const } : {}),
-        ...(!rawResult.ok && !cancelled ? { errorCode: "EXECUTION_ERROR" as const } : {}),
+        ...(!rawResult.ok ? { errorCode: "EXECUTION_ERROR" as const } : {}),
       };
     } catch (err) {
-      const aborted = isAbortLikeError(err, ctx.signal);
+      const aborted = isAbortLikeError(err, signal);
       const message = err instanceof Error ? err.message : String(err);
       return {
         ok: false,
@@ -995,6 +1039,10 @@ export class OperationRegistry {
         ...(aborted ? { cancelled: true, errorCode: "ABORTED" as const } : { errorCode: "EXECUTION_ERROR" as const }),
         text: `Error: ${message}`,
       };
+    } finally {
+      if (signal && onAbort) {
+        signal.removeEventListener("abort", onAbort);
+      }
     }
   }
 }
