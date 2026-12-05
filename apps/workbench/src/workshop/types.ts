@@ -1,0 +1,178 @@
+import {
+  isVoxaGenerationFeatureDisabled,
+  type ArtDirectionPresetId,
+  type AudioPresetId,
+  type MediaOperationKind,
+  type PixelArtCheckReport,
+  type Prop3DPresetId,
+} from "@pressmake/protocol";
+import type { WorkbenchAppContext } from "../app-context.js";
+import type {
+  StudioProjectSnapshot,
+  WorkbenchMediaJobReadyNotice,
+  WorkspaceFileEntry,
+  WorkspaceMediaAssetPreview,
+} from "../types.js";
+import type { ArtBibleDraft, AssetsWorkshopCategory } from "../workshop-helpers.js";
+
+export interface SlotImageDraft {
+  prompt: string;
+  useReference: boolean;
+  model: string;
+  candidate?: { id: string; dataUrl: string; casVersion: number };
+  error?: string;
+  busyAction?: "preview" | "adopt";
+}
+
+export interface Studio3dActiveModel {
+  key: string;
+  title: string;
+  relPath?: string;
+  slotId?: string;
+  glbDataUrl: string;
+  bytes?: number;
+  promptHint?: string;
+  operationId?: string;
+  metaFallback?: string;
+  isUnsavedProcedural?: boolean;
+}
+
+export interface AudioStageItem {
+  key: string;
+  title: string;
+  relPath?: string;
+  dataUrl: string;
+  meta: string;
+  bytes?: number;
+  durationSec?: number;
+  sourceKind: "workspace" | "sfx" | "ai-audio" | "tts";
+}
+
+export type AssetsWorkshopContext = Pick<
+  WorkbenchAppContext,
+  "desktop" | "dom" | "preview" | "projects" | "revisions" | "settings" | "shell" | "stage" | "state" | "stream" | "tuning" | "turns" | "uiMode"
+>;
+
+export interface AssetsWorkshopLocalState {
+  ttsPreviewCandidateId: string | null;
+  slotImageDrafts: Map<string, SlotImageDraft>;
+  openAssetGenSlotId: string | null;
+  openWorkshopPath: string | null;
+  sfxRequest: { projectSessionId: string; seq: number } | null;
+  prop3dRequest: { projectSessionId: string; seq: number } | null;
+  prop3dLastPreview: { title: string; meta: string; glbDataUrl: string; bytes?: number } | null;
+  ai3dLastPreview: { title: string; meta: string; glbDataUrl: string; bytes: number; prompt: string; operationId: string; providerLabel?: string } | null;
+  assetsCategory: AssetsWorkshopCategory;
+  assetsCategoryProjectSessionId: string | null;
+  studio3dMode: "ai" | "procedural";
+  audioStudioMode: "sfx" | "ai-audio" | "tts";
+  workspaceHasGlb: boolean | null;
+  workspaceGlbFiles: WorkspaceFileEntry[];
+  workspaceAudioFiles: WorkspaceFileEntry[];
+  studio3dSelectedKey: string | null;
+  studio3dActiveModel: Studio3dActiveModel | null;
+  studio3dLoadSeq: number;
+  audioStageSelectedKey: string | null;
+  audioStageItem: AudioStageItem | null;
+  audioStageLoadSeq: number;
+  sfxLastPreview: AudioStageItem | null;
+  aiAudioLastPreview: AudioStageItem | null;
+  ttsLastPreview: AudioStageItem | null;
+  prop3dPathManuallyEdited: boolean;
+  sfxPathManuallyEdited: boolean;
+  ttsPathManuallyEdited: boolean;
+  libraryLoadedForSessionId: string | null;
+  artBibleDraft: ArtBibleDraft | null;
+  ttsBusy: boolean;
+  ttsModelOverride: string;
+  lastTtsVoiceModelKey: string;
+  pixelArtCheckSeq: number;
+  pixelArtCheckingPath: string | null;
+  pixelArtCheckByPath: Map<string, PixelArtCheckReport & { path: string }>;
+  lightboxMode: "static" | "anim" | "glb";
+  sfxPreset: AudioPresetId;
+  sfxRequestSeq: number;
+  prop3dPreset: Prop3DPresetId;
+  prop3dRequestSeq: number;
+  artBiblePresetId: ArtDirectionPresetId;
+  workspaceImages: WorkspaceFileEntry[];
+  mediaPreviewCache: Map<string, WorkspaceMediaAssetPreview>;
+  mediaLoadSeq: number;
+  glbAnimPlaying: boolean;
+  aiAudioBusy: boolean;
+  ai3dBusy: boolean;
+  ai3dModelOverride: string;
+  mediaNotices: Map<MediaOperationKind, WorkbenchMediaJobReadyNotice>;
+  requestSeq: {
+    audio: number;
+    model3d: number;
+    blender: number;
+    librarySearch: number;
+    libraryUse: number;
+    libraryImport: number;
+  };
+}
+
+export function mediaCacheKey(snap: StudioProjectSnapshot, relPath: string): string {
+  return JSON.stringify([snap.projectSessionId, snap.pointers.previewRev, snap.pointers.casVersion, relPath]);
+}
+
+export function isVisualSlotKind(kind: string): boolean {
+  return kind === "sprite" || kind === "spritesheet" || kind === "background" || kind === "poster";
+}
+
+export function formatAudioDuration(sec?: number): string {
+  if (sec === undefined || !Number.isFinite(sec) || sec <= 0) return "--";
+  if (sec < 10) return `${sec.toFixed(2)}s`;
+  if (sec < 60) return `${sec.toFixed(1)}s`;
+  const m = Math.floor(sec / 60);
+  const s = Math.floor(sec % 60);
+  return `${m}:${String(s).padStart(2, "0")}`;
+}
+
+export function normalizeHexInput(raw: string, fallback: string): string {
+  const cleaned = raw.trim().toUpperCase();
+  if (/^#[0-9A-F]{6}$/.test(cleaned)) return cleaned;
+  if (/^[0-9A-F]{6}$/.test(cleaned)) return `#${cleaned}`;
+  return fallback;
+}
+
+export function formatSlotImageErrorZh(rawMsg: string | undefined, errorCode?: string): string {
+  const text = (rawMsg ?? "").trim();
+  if (errorCode === "ASSET_ADOPTION_REJECTED" || /Decoded candidate aspect ratio/i.test(text)) {
+    return "采用失败：候选贴图的宽高比例与该槽位要求差异过大，请重新生成或调整尺寸后再采用。";
+  }
+  if (errorCode === "MANUAL_EDIT_CONFLICT" || /MANUAL_EDIT_CONFLICT/i.test(text)) {
+    return "采用失败：检测到外部编辑修改了工作区文件，请先处理冲突后再采用贴图。";
+  }
+  if (/贴图候选已过期|版本已变更|Stale revision/i.test(text)) {
+    return "该候选贴图已过期或项目已更新到新版本，请点击「重新生成」。";
+  }
+  if (text) return `操作未完成：${text}`;
+  return "未能完成贴图操作，请确认当前版本后重试。";
+}
+
+export function mediaOperationStatus(result: {
+  outcome: string;
+  errorMessage?: string;
+  progressPct?: number;
+  elapsedMs?: number;
+}): string {
+  if (isVoxaGenerationFeatureDisabled(result.errorMessage)) {
+    return "Voxa3D 暂停本次模型生成（feature_disabled）。当前没有可用模型，请保留任务 ID 核对，不要重新提交。";
+  }
+  if (result.outcome === "pending") {
+    const stats: string[] = [];
+    if (typeof result.progressPct === "number" && Number.isFinite(result.progressPct)) {
+      stats.push(`${Math.round(result.progressPct)}%`);
+    }
+    if (typeof result.elapsedMs === "number" && Number.isFinite(result.elapsedMs) && result.elapsedMs >= 1000) {
+      stats.push(`已耗时 ${Math.round(result.elapsedMs / 1000)}s`);
+    }
+    const suffix = stats.length ? `（${stats.join(" · ")}）` : "";
+    const label = `任务后台处理中${suffix}，可继续其他操作并稍后点击「读取结果」`;
+    return result.errorMessage ? `${label}：${result.errorMessage}` : label;
+  }
+  const label = result.outcome === "unknown_outcome" ? "结果待服务商核对" : "任务失败";
+  return result.errorMessage ? `${label}：${result.errorMessage}` : label;
+}
