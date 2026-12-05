@@ -535,6 +535,10 @@ export class SemanticInputController {
     return this.bindingLookup.get(`${device}:${code}`) ?? null;
   }
 
+  isTriggerAction(actionId: string): boolean {
+    return this.actionsById.get(actionId)?.kind === "trigger";
+  }
+
   translateDeviceInput(
     device: "keyboard" | "touch" | "gamepad" | "pointer",
     code: string,

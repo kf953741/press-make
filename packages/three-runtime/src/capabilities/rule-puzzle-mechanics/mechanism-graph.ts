@@ -468,6 +468,14 @@ export function createMechanismGraphCapability(
         ctx.recordMispress("unknown_mechanism_node");
         requestedActuation = null;
       }
+      const moveBudget = ctx.getParam("moveBudget");
+      if (requestedActuation && typeof moveBudget === "number" && moveCount >= moveBudget) {
+        ctx.consumeBufferedAction("actuate_primary");
+        ctx.consumeBufferedAction(`actuate:${requestedActuation.nodeId}`);
+        ctx.recordMispress("move_budget_exhausted");
+        events.push({ kind: "mechanism_move_budget_exhausted", tick: ctx.tick, sourceModuleId: moduleId, channel: "error" });
+        requestedActuation = null;
+      }
       if (requestedActuation) {
         if (jammed) {
           // Attempting to turn a jammed mechanism gives crisp error feedback instead of silently breaking!

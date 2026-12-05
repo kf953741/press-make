@@ -131,7 +131,7 @@ export function createTurnOrTickPuzzleCapability(
       let starsEarned = state.starsEarned;
       let clearedAtTick = state.clearedAtTick;
 
-      if (mech.solved) {
+      if (mech.solved && movesUsed <= state.moveBudget) {
         if (outcome !== "cleared") {
           outcome = "cleared";
           clearedAtTick = ctx.tick;
@@ -146,7 +146,7 @@ export function createTurnOrTickPuzzleCapability(
         }
       } else if (mech.jammed) {
         outcome = "jammed";
-      } else if (movesRemaining <= 0 && !mech.solved) {
+      } else if (movesRemaining <= 0) {
         if (outcome !== "failed") {
           outcome = "failed";
           events.push({

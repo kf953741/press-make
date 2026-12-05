@@ -31,10 +31,13 @@ export function createRuntimeShellInput(session: RuntimeSession, target?: EventT
       }
       for (const [actionId, value] of keyboardValues) {
         const pending = frames.filter((frame) => frame.actionId === actionId);
+        if (session.input.isTriggerAction(actionId) && pending.length === 0) continue;
         frames = frames.filter((frame) => frame.actionId !== actionId);
         frames.push({ tick: 0, actionId, value: Math.max(-1, Math.min(1, value)), pressed: pending.some((frame) => frame.pressed), released: false, sourceDevice: "keyboard" });
       }
       for (const touch of touches) {
+        const actionId = session.input.resolveDeviceBinding("touch", touch) ?? touch;
+        if (session.input.isTriggerAction(actionId) && priorTouches.has(touch)) continue;
         const translated = session.input.translateDeviceInput("touch", touch, 0, 1, { pressed: !priorTouches.has(touch) });
         frames.push(translated ?? { tick: 0, actionId: touch, value: 1, pressed: !priorTouches.has(touch), sourceDevice: "touch" });
       }

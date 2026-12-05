@@ -298,11 +298,18 @@ describe("Phase 2 review regressions", () => {
     expect(puzzle.getModuleState<MechanismGraphState>(graph.module.contract.id)!.undoCount).toBe(0);
     puzzle.step([{ tick: 3, actionId: "actuate:n0", value: 1, pressed: true }]);
     expect(puzzle.getModuleState<MechanismGraphState>(graph.module.contract.id)!.solved).toBe(false);
+    const limitedGraph = createMechanismGraphCapability({ nodes: [{ id: "gear", label: "Gear", kind: "gear", initialStep: 0, targetStep: 0 }], edges: [] });
+    const limited = new RuntimeSession();
+    const controller = createTurnOrTickPuzzleCapability({});
+    limited.load({ schemaVersion: 1, projectId: "budget", paramValues: { moveBudget: 3, cascadeCooldownTicks: 0 } }, [limitedGraph.module, controller]);
+    for (let tick = 1; tick <= 4; tick++) limited.step([{ tick, actionId: "actuate:gear", value: 1, pressed: true }]);
+    expect(limited.getModuleState<MechanismGraphState>(limitedGraph.module.contract.id)!.moveCount).toBe(3);
+    expect(limited.getDiagnostics().moduleMetrics[controller.contract.id]!.puzzleOutcome).toBe("failed");
   });
 
   it("samples keyboard and touch edges outside simulation and releases held input", () => {
     const session = new RuntimeSession();
-    session.load({ schemaVersion: 1, projectId: "input", inputActions: { schemaVersion: 1, actions: [{ actionId: "jump", label: "Jump", bindings: { keyboard: ["Space"], touch: ["jump-button"] } }] } }, []);
+    session.load({ schemaVersion: 1, projectId: "input", inputActions: { schemaVersion: 1, actions: [{ actionId: "jump", label: "Jump", bindings: { keyboard: ["Space"], touch: ["jump-button"] } }, { actionId: "toggle", label: "Toggle", kind: "trigger", bindings: { keyboard: ["KeyT"], touch: ["toggle-button"] } }] } }, []);
     const target = new EventTarget();
     const bridge = createRuntimeShellInput(session, target);
     target.dispatchEvent(Object.assign(new Event("keydown"), { code: "Space" }));
@@ -312,6 +319,11 @@ describe("Phase 2 review regressions", () => {
     expect(bridge.sample(new Set())[0]).toMatchObject({ released: true, value: 0 });
     expect(bridge.sample(new Set(["jump-button"]))[0]).toMatchObject({ actionId: "jump", pressed: true });
     expect(bridge.sample(new Set())[0]).toMatchObject({ actionId: "jump", released: true });
+    target.dispatchEvent(Object.assign(new Event("keydown"), { code: "KeyT" }));
+    expect(bridge.sample(new Set())[0]).toMatchObject({ actionId: "toggle", pressed: true });
+    expect(bridge.sample(new Set())).toEqual([]);
+    expect(bridge.sample(new Set(["toggle-button"]))[0]).toMatchObject({ actionId: "toggle", pressed: true });
+    expect(bridge.sample(new Set(["toggle-button"]))).toEqual([]);
     bridge.dispose();
   });
 });
@@ -416,7 +428,7 @@ function buildActionDrivingGame() {
         { actionId: "throttle", label: "油门", kind: "axis", bindings: { keyboard: ["ArrowUp", "KeyW"], touch: ["throttle"], gamepad: ["RT"] } },
         { actionId: "brake", label: "刹车", kind: "axis", bindings: { keyboard: ["ArrowDown", "KeyS"], touch: ["brake"], gamepad: ["LT"] } },
         { actionId: "steer", label: "转向", kind: "axis", bindings: { keyboard: ["ArrowLeft", "ArrowRight"], touch: ["steer"], gamepad: ["AxisLeftX"] } },
-        { actionId: "drift", label: "漂移", kind: "trigger", bufferTicks: 6, bindings: { keyboard: ["ShiftLeft", "Space"], touch: ["drift"], gamepad: ["ButtonEast"] } },
+        { actionId: "drift", label: "漂移", kind: "digital", bufferTicks: 6, bindings: { keyboard: ["ShiftLeft", "Space"], touch: ["drift"], gamepad: ["ButtonEast"] } },
         { actionId: "mini_boost", label: "小喷", kind: "trigger", bufferTicks: 8, bindings: { keyboard: ["KeyE"], touch: ["boost"], gamepad: ["ButtonSouth"] } },
         { actionId: "nitro", label: "氮气", kind: "trigger", bufferTicks: 4, bindings: { keyboard: ["ControlLeft"], touch: ["nitro"], gamepad: ["ButtonWest"] } },
       ],
