@@ -7,10 +7,20 @@ import type {
   AssetsManifest,
   AudioPresetId,
   AudioAssetGenerationOutcome,
+  CreatorCheckpointResult,
+  CreatorSessionSnapshot,
+  DispatchEditCommandResponse,
+  EditCommand,
+  EditCommandApplyPolicy,
+  EditCommandInput,
+  EditPatchValue,
+  EditablePropSpec,
   ImageAssetGenerationOutcome,
   MediaOperationKind,
   Model3dGenerationOutcome,
+  NaturalLanguageEditResolution,
   SpeechAssetGenerationOutcome,
+  StagePatchAck,
   GlbRuntimeIntake,
   GlbRuntimeProfile,
   BuiltinProviderOverride,
@@ -586,6 +596,10 @@ export interface ProjectedStageObject {
   screenBounds?: { x: number; y: number; w: number; h: number };
   worldPos?: { x: number; y: number; z?: number };
   visible?: boolean;
+  tuningKeys?: string[];
+  assetSlotId?: string | null;
+  editableProps?: EditablePropSpec[];
+  aliases?: string[];
   props?: Record<string, string | number | boolean | null>;
 }
 
@@ -639,6 +653,7 @@ export interface StageProjectionSnapshot {
   maxHull: number;
   boostCharge: number;
   selectedObjectId: string | null;
+  appliedRevision?: number;
   viewport: { cssWidth: number; cssHeight: number; dpr: number };
   objects: ProjectedStageObject[];
   perf?: StageProjectionPerf;
@@ -735,6 +750,63 @@ export interface PressMakeDesktopBridge {
     tuningPatch: Record<string, number | boolean>;
     turnToken?: string;
   }): Promise<TurnExecutionResult>;
+  getCreatorSessionState?(req: {
+    projectId: string;
+    projectSessionId?: string;
+    syncEntities?: Array<{
+      objectId: string;
+      sceneId?: string;
+      label: string;
+      kind: string;
+      parentId?: string;
+      tuningKeys?: string[];
+      assetSlotId?: string | null;
+      editableProps?: EditablePropSpec[];
+      props?: Record<string, EditPatchValue>;
+      aliases?: string[];
+    }>;
+  }): Promise<CreatorSessionSnapshot>;
+  dispatchEditCommand?(req: {
+    projectId: string;
+    projectSessionId?: string;
+    command: EditCommandInput;
+  }): Promise<DispatchEditCommandResponse>;
+  ackStageRevision?(req: {
+    projectId: string;
+    projectSessionId?: string;
+    projectSessionEpoch: number;
+    appliedRevision: number;
+    ok: boolean;
+    operationId?: string;
+    entityId?: string;
+    appliedProps?: Record<string, EditPatchValue>;
+    applyPolicy?: EditCommandApplyPolicy;
+    error?: string;
+  }): Promise<{ accepted: boolean; reason?: string; ack: StagePatchAck; snapshot: CreatorSessionSnapshot }>;
+  undoEditCommand?(req: {
+    projectId: string;
+    projectSessionId?: string;
+    projectSessionEpoch?: number;
+  }): Promise<DispatchEditCommandResponse & { appliedCommand?: EditCommand }>;
+  redoEditCommand?(req: {
+    projectId: string;
+    projectSessionId?: string;
+    projectSessionEpoch?: number;
+  }): Promise<DispatchEditCommandResponse & { appliedCommand?: EditCommand }>;
+  createCreatorCheckpoint?(req: {
+    projectId: string;
+    projectSessionId?: string;
+    projectSessionEpoch?: number;
+    label?: string;
+    promoteToRevision?: boolean;
+  }): Promise<CreatorCheckpointResult>;
+  resolveDeclaredNaturalLanguageEdit?(req: {
+    projectId: string;
+    projectSessionId?: string;
+    text: string;
+    selectedEntityId?: string | null;
+    operationId?: string;
+  }): Promise<NaturalLanguageEditResolution>;
   submitRollback(req: {
     projectId: string;
     projectSessionId: string;

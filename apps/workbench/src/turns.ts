@@ -35,7 +35,7 @@ import type { UiModeController } from "./ui-mode.js";
 type TurnControllerContext = Pick<WorkbenchAppContext,
   "assets" | "desktop" | "dom" | "preview" | "projects" | "revisions" | "settings" | "shell"
   | "skills" | "stage" | "state" | "stream" | "tuning"
-> & {
+> & Partial<Pick<WorkbenchAppContext, "creatorSession">> & {
   readonly uiMode?: UiModeController;
 };
 
@@ -1739,6 +1739,32 @@ export function createTurnController(context: TurnControllerContext) {
         ...(attachments.length ? { userAttachments: attachments } : {}),
       });
     };
+
+    if (
+      localState.composerMode === "execute" &&
+      attachments.length === 0 &&
+      context.creatorSession?.isSupported() &&
+      !stage.getAbState()?.active &&
+      !stageState.aiPreviewPending
+    ) {
+      const nlOutcome = await context.creatorSession.resolveAndDispatchNaturalLanguage(
+        raw,
+        selectedObj?.objectId ?? null,
+      );
+      if (nlOutcome.handled) {
+        onStarted();
+        shell.updateStatusChrome();
+        context.tuning.renderTuningPanel();
+        const rev = nlOutcome.outcome?.snapshot?.documentRevision ?? 0;
+        const acked = nlOutcome.outcome?.stageAck?.ok;
+        context.stream.addNote("agent", `已实时应用：${nlOutcome.summary ?? raw}。`, {
+          subtext: acked
+            ? `零编码回合 · 舞台已实时确认 r${nlOutcome.outcome?.stageAck?.appliedRevision ?? rev}（⌘Z 可即时撤销）。`
+            : `零编码回合 · 已持久化草稿 r${rev}（⌘Z 可即时撤销）。`,
+        });
+        return;
+      }
+    }
 
     const directTuning = localState.composerMode === "execute" && snap.config && !selectedObj && attachments.length === 0
       ? parseDirectTuning(raw, snap.config.specs, tuningState.draftValues)

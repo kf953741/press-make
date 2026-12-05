@@ -8,6 +8,8 @@ import { createExportPopover } from "./exports.js";
 import { createPreviewStage } from "./preview-stage.js";
 import { createProjectsWorkspace } from "./projects-workspace.js";
 import { createSettingsModal, type LegacySettingsModalTarget } from "./settings-modal.js";
+import { CreatorSessionClient } from "./session/creator-session-client.js";
+import { StageObjectInspectorPanel } from "./session/object-inspector.js";
 import { createSkillsStudio } from "./skills-studio.js";
 import { SingleStageController } from "./stage-controller.js";
 import { createWorkbenchState, engineDisplayName, isBlankUninitializedProject } from "./state.js";
@@ -176,7 +178,36 @@ function startWorkbench(): void {
     get stream() { return stream; },
     get turns() { return turns; },
     get settings() { return settings; },
+    get creatorSession() { return creatorSession; },
+    get objectInspector() { return objectInspector; },
   };
+
+  const creatorSession = new CreatorSessionClient({
+    desktop,
+    stage,
+    getProjectSnapshot: () => projectState.snapshot,
+  });
+  const objectInspector = new StageObjectInspectorPanel({
+    container: document.getElementById("stage-object-inspector"),
+    creatorSession,
+    onStatusChange: () => {
+      if (!controllersReady) return;
+      tuning.renderTuningPanel();
+      updateStatusChrome();
+    },
+    showToast,
+  });
+  creatorSession.subscribe((sessionSnap) => {
+    if (!controllersReady || !sessionSnap) return;
+    const baseValues = projectState.snapshot?.config?.values ?? {};
+    tuningState.draftValues = { ...sessionSnap.documentView.values };
+    tuningState.dirtyKeys.clear();
+    for (const [key, value] of Object.entries(sessionSnap.documentView.values)) {
+      if (baseValues[key] !== value) tuningState.dirtyKeys.add(key);
+    }
+    tuning.renderTuningPanel();
+    updateStatusChrome();
+  });
 
   const projects = createProjectsWorkspace(context);
   const preview = createPreviewStage(context);
@@ -1173,6 +1204,20 @@ function startWorkbench(): void {
         }
         if (hasOpenModal()) return;
         if (isUndo) {
+          if (
+            creatorSession.canUndoDraft() &&
+            !isAnyWriteRunning() &&
+            !stage.getAbState()?.active &&
+            !shortcutRollbackInFlight
+          ) {
+            ev.preventDefault();
+            void creatorSession.undo().then((out) => {
+              if (out.ok) {
+                showToast(`已撤销实时编辑（r${out.snapshot?.documentRevision ?? 0}）`, 2200);
+              }
+            });
+            return;
+          }
           const snap = projectState.snapshot;
           const curRev = snap?.revisions.find((r) => r.revision === snap.pointers.previewRev);
           if (
@@ -1184,6 +1229,19 @@ function startWorkbench(): void {
             ev.preventDefault();
             void handleShortcutUndoRevision();
           }
+        } else if (
+          creatorSession.canRedoDraft() &&
+          !isAnyWriteRunning() &&
+          !stage.getAbState()?.active &&
+          !shortcutRollbackInFlight
+        ) {
+          ev.preventDefault();
+          void creatorSession.redo().then((out) => {
+            if (out.ok) {
+              showToast(`已重做实时编辑（r${out.snapshot?.documentRevision ?? 0}）`, 2200);
+            }
+          });
+          return;
         } else if (
           redoRevisionStack.length > 0 &&
           !isAnyWriteRunning() &&

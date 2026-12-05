@@ -1,4 +1,10 @@
-import { isOnTuningStepGrid, type TuningParamSpec } from "@pressmake/protocol";
+import {
+  isOnTuningStepGrid,
+  type EditCommandApplyPolicy,
+  type EditPatchValue,
+  type StagePatchAck,
+  type TuningParamSpec,
+} from "@pressmake/protocol";
 import type {
   ProjectedStageObject,
   StageProfilerHealth,
@@ -191,6 +197,12 @@ export function parseStageProjectionSnapshot(raw: unknown): StageProjectionSnaps
       objects.push(parsed);
     }
   }
+  const appliedRevision =
+    typeof m.appliedRevision === "number" &&
+    Number.isSafeInteger(m.appliedRevision) &&
+    m.appliedRevision >= 0
+      ? m.appliedRevision
+      : undefined;
   const perf = parseStageProjectionPerf(m.perf);
   return {
     sceneId: m.sceneId.slice(0, MAX_INSPECT_ID_LENGTH),
@@ -204,6 +216,7 @@ export function parseStageProjectionSnapshot(raw: unknown): StageProjectionSnaps
     maxHull: m.maxHull,
     boostCharge: m.boostCharge,
     selectedObjectId: parseStageObjectId(m.selectedObjectId) ?? null,
+    ...(appliedRevision !== undefined ? { appliedRevision } : {}),
     viewport: { cssWidth: vp.cssWidth, cssHeight: vp.cssHeight, dpr: vp.dpr },
     objects,
     ...(perf ? { perf } : {}),
@@ -568,13 +581,24 @@ export class PreviewBridgeClient {
     });
   }
 
-  async tune(patch: Record<string, number | boolean>): Promise<{
+  async tune(
+    patch: Record<string, number | boolean>,
+    opts?: { documentRevision?: number; operationId?: string; applyPolicy?: EditCommandApplyPolicy },
+  ): Promise<{
     appliedKeys: string[];
     tuning?: Record<string, number | boolean>;
+    appliedRevision?: number;
+    ack?: StagePatchAck;
   } | null> {
     const checkedPatch = parseTuningRecord(patch, this.tuningSpecs, false);
     if (!checkedPatch) return null;
-    const res = await this.callPort({ type: "pm:bridge:tune", patch: checkedPatch });
+    const res = await this.callPort({
+      type: "pm:bridge:tune",
+      patch: checkedPatch,
+      ...(opts?.documentRevision !== undefined ? { documentRevision: opts.documentRevision } : {}),
+      ...(opts?.operationId ? { operationId: opts.operationId } : {}),
+      ...(opts?.applyPolicy ? { applyPolicy: opts.applyPolicy } : {}),
+    });
     if (!res || res.type !== "pm:bridge:tuned" || !Array.isArray(res.appliedKeys)) return null;
     const tuning = parseTuningRecord(res.tuning, this.tuningSpecs, true);
     if (!tuning) return null;
@@ -587,7 +611,119 @@ export class PreviewBridgeClient {
       ) return null;
       appliedKeys.add(key);
     }
-    return { appliedKeys: [...appliedKeys], tuning };
+    const appliedRevision =
+      typeof res.appliedRevision === "number" &&
+      Number.isSafeInteger(res.appliedRevision) &&
+      res.appliedRevision >= 0
+        ? res.appliedRevision
+        : opts?.documentRevision;
+    const rawAck = res.ack && typeof res.ack === "object" && !Array.isArray(res.ack)
+      ? (res.ack as Record<string, unknown>)
+      : null;
+    const ack: StagePatchAck | undefined =
+      appliedRevision !== undefined
+        ? {
+            ok: rawAck && typeof rawAck.ok === "boolean" ? rawAck.ok : appliedKeys.size > 0,
+            ...(opts?.operationId ? { operationId: opts.operationId } : {}),
+            appliedRevision,
+            entityId: typeof rawAck?.entityId === "string" ? rawAck.entityId : "__tuning__",
+            appliedProps: Object.fromEntries([...appliedKeys].map((k) => [k, tuning[k]!])),
+            applyPolicy:
+              rawAck?.applyPolicy === "next_restart" ? "next_restart" : (opts?.applyPolicy ?? "live"),
+            ...(typeof rawAck?.error === "string" ? { error: rawAck.error } : {}),
+          }
+        : undefined;
+    return {
+      appliedKeys: [...appliedKeys],
+      tuning,
+      ...(appliedRevision !== undefined ? { appliedRevision } : {}),
+      ...(ack ? { ack } : {}),
+    };
+  }
+
+  async patchObject(
+    objectId: string,
+    patch: Record<string, EditPatchValue>,
+    opts?: { documentRevision?: number; operationId?: string; applyPolicy?: EditCommandApplyPolicy },
+  ): Promise<{
+    ok: boolean;
+    objectId: string;
+    appliedKeys: string[];
+    rejectedKeys: string[];
+    props: Record<string, EditPatchValue>;
+    appliedRevision: number;
+    applyPolicy: EditCommandApplyPolicy;
+    ack: StagePatchAck;
+    error?: string;
+  } | null> {
+    if (!objectId.trim() || !patch || typeof patch !== "object" || Array.isArray(patch)) return null;
+    const res = await this.callPort({
+      type: "pm:bridge:patch_object",
+      objectId,
+      patch,
+      ...(opts?.documentRevision !== undefined ? { documentRevision: opts.documentRevision } : {}),
+      ...(opts?.operationId ? { operationId: opts.operationId } : {}),
+      ...(opts?.applyPolicy ? { applyPolicy: opts.applyPolicy } : {}),
+    });
+    if (!res || res.type !== "pm:bridge:object_patched" || typeof res.ok !== "boolean") return null;
+    const appliedKeys = Array.isArray(res.appliedKeys)
+      ? res.appliedKeys.filter((k): k is string => typeof k === "string")
+      : [];
+    const rejectedKeys = Array.isArray(res.rejectedKeys)
+      ? res.rejectedKeys.filter((k): k is string => typeof k === "string")
+      : [];
+    const props: Record<string, EditPatchValue> = {};
+    if (res.props && typeof res.props === "object" && !Array.isArray(res.props)) {
+      for (const [k, v] of Object.entries(res.props as Record<string, unknown>)) {
+        if (
+          k === "__proto__" ||
+          k === "constructor" ||
+          k === "prototype"
+        ) continue;
+        if (
+          typeof v === "string" ||
+          typeof v === "boolean" ||
+          v === null ||
+          (typeof v === "number" && Number.isFinite(v))
+        ) {
+          props[k] = v;
+        }
+      }
+    }
+    const appliedRevision =
+      typeof res.appliedRevision === "number" &&
+      Number.isSafeInteger(res.appliedRevision) &&
+      res.appliedRevision >= 0
+        ? res.appliedRevision
+        : (opts?.documentRevision ?? 0);
+    const applyPolicy: EditCommandApplyPolicy =
+      res.applyPolicy === "next_restart" ? "next_restart" : (opts?.applyPolicy ?? "live");
+    const error = typeof res.error === "string" ? res.error : undefined;
+    const appliedProps: Record<string, EditPatchValue> = {};
+    for (const key of appliedKeys) {
+      if (Object.hasOwn(props, key)) appliedProps[key] = props[key]!;
+      else if (Object.hasOwn(patch, key)) appliedProps[key] = patch[key]!;
+    }
+    const ack: StagePatchAck = {
+      ok: res.ok,
+      ...(opts?.operationId ? { operationId: opts.operationId } : {}),
+      appliedRevision,
+      entityId: typeof res.objectId === "string" ? res.objectId : objectId,
+      appliedProps,
+      applyPolicy,
+      ...(error ? { error } : {}),
+    };
+    return {
+      ok: res.ok,
+      objectId: ack.entityId ?? objectId,
+      appliedKeys,
+      rejectedKeys,
+      props,
+      appliedRevision,
+      applyPolicy,
+      ack,
+      ...(error ? { error } : {}),
+    };
   }
 
   async pick(normX: number, normY: number): Promise<ProjectedStageObject | null> {

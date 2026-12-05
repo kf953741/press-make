@@ -23,7 +23,7 @@ import {
 type ProjectsWorkspaceContext = Pick<WorkbenchAppContext,
   "assets" | "desktop" | "dom" | "exporter" | "preview" | "revisions" | "settings" | "shell" | "skills"
   | "stage" | "state" | "stream" | "tuning" | "turns"
->;
+> & Partial<Pick<WorkbenchAppContext, "creatorSession">>;
 
 export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
   const { dom, desktop, stage, shell, state } = context;
@@ -1265,6 +1265,9 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
     }
     context.revisions.updateCodeEditorChrome();
     context.turns.drainPromptQueueIfIdle();
+    if (sessionChanged || revisionChanged || !snap) {
+      void context.creatorSession?.syncFromProject(snap);
+    }
     if (snap && !projectState.projectSwitching && !projectState.workspaceSyncPending &&
         (sessionChanged || revisionChanged || syncChanged)) {
       if (shellState.activeTab === "code") void context.revisions.refreshCodeExplorer();

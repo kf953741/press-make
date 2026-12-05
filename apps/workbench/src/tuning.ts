@@ -8,7 +8,7 @@ import type { TurnExecutionResult } from "./types.js";
 type TuningPanelContext = Pick<WorkbenchAppContext,
   "assets" | "desktop" | "dom" | "preview" | "projects" | "revisions" | "shell" | "stage"
   | "state" | "stream" | "turns" | "uiMode"
->;
+> & Partial<Pick<WorkbenchAppContext, "creatorSession">>;
 
 const TUNING_FLOATING_STORAGE_KEY = "pressmake.tuningFloatingMode";
 
@@ -17,6 +17,21 @@ export function createTuningPanel(context: TuningPanelContext) {
 
   let userOpenedAdvDetails = false;
   let syncingAdvDetails = false;
+  let sliderDragSeq = 0;
+  const activeSliderCoalesceKeys = new Map<string, string>();
+
+  function getSliderCoalesceKey(key: string): string {
+    let token = activeSliderCoalesceKeys.get(key);
+    if (!token) {
+      token = `slider:${key}:${++sliderDragSeq}`;
+      activeSliderCoalesceKeys.set(key, token);
+    }
+    return token;
+  }
+
+  function clearSliderCoalesceKey(key: string): void {
+    activeSliderCoalesceKeys.delete(key);
+  }
 
   let userFloatingPreference: boolean | null = (() => {
     try {
@@ -191,6 +206,10 @@ export function createTuningPanel(context: TuningPanelContext) {
     if (ab?.active && ab.displayedConfigValues && key in ab.displayedConfigValues) {
       return ab.displayedConfigValues[key]!;
     }
+    const sessionSnap = context.creatorSession?.getSnapshot();
+    if (sessionSnap && key in sessionSnap.documentView.values) {
+      return sessionSnap.documentView.values[key]!;
+    }
     if (key in tuningState.draftValues) return tuningState.draftValues[key]!;
     if (projectState.snapshot?.config && key in projectState.snapshot.config.values) {
       return projectState.snapshot.config.values[key]!;
@@ -199,6 +218,10 @@ export function createTuningPanel(context: TuningPanelContext) {
   }
 
   function getDirtyPatch(): Record<string, number | boolean> {
+    if (context.creatorSession?.getSnapshot()) {
+      const sessionDirty = context.creatorSession.getDirtyParamPatch();
+      if (Object.keys(sessionDirty).length > 0) return sessionDirty;
+    }
     const patch: Record<string, number | boolean> = {};
     for (const key of tuningState.dirtyKeys) {
       if (key in tuningState.draftValues) {
@@ -278,8 +301,10 @@ export function createTuningPanel(context: TuningPanelContext) {
         input.addEventListener("input", () => {
           const nextVal = Number(input.value);
           valSpan.textContent = formatSpecValue(nextVal, d.unit);
-          void handleLiveParamChange(d.key, nextVal);
+          void handleLiveParamChange(d.key, nextVal, getSliderCoalesceKey(d.key));
         });
+        input.addEventListener("change", () => clearSliderCoalesceKey(d.key));
+        input.addEventListener("pointerup", () => clearSliderCoalesceKey(d.key));
         item.append(label, input, valSpan);
         dom.quickSliders.appendChild(item);
       }
@@ -413,8 +438,10 @@ export function createTuningPanel(context: TuningPanelContext) {
           const nextNum = Number(slider.value);
           setSliderFill(nextNum);
           valSpan.textContent = formatSpecValue(nextNum, spec.unit);
-          void handleLiveParamChange(spec.key, nextNum);
+          void handleLiveParamChange(spec.key, nextNum, getSliderCoalesceKey(spec.key));
         });
+        slider.addEventListener("change", () => clearSliderCoalesceKey(spec.key));
+        slider.addEventListener("pointerup", () => clearSliderCoalesceKey(spec.key));
         item.appendChild(slider);
       }
 
@@ -423,15 +450,17 @@ export function createTuningPanel(context: TuningPanelContext) {
     renderGuardrailsSection();
   }
 
-  async function handleLiveParamChange(key: string, value: number | boolean): Promise<void> {
+  async function handleLiveParamChange(
+    key: string,
+    value: number | boolean,
+    coalesceKey?: string,
+  ): Promise<void> {
     // P0-3: Strictly forbid mutating parameters during read-only A/B comparison or sync pending!
     if (stage.getAbState()?.active || turnState.isMutatingTurn || stageState.aiPreviewPending || shell.isSyncPendingSnapshot(projectState.snapshot)) {
       shell.updateStatusChrome();
       renderTuningPanel();
       return;
     }
-
-    setDraftParam(key, value);
 
     const panelSlider = dom.fullTuneList.querySelector<HTMLInputElement>(
       `input[data-tune-key="${CSS.escape(key)}"]`,
@@ -448,16 +477,34 @@ export function createTuningPanel(context: TuningPanelContext) {
       }
     }
 
+    const snap = projectState.snapshot;
+    if (snap && context.creatorSession?.isSupported()) {
+      const outcome = await context.creatorSession.dispatchEdit({
+        target: { kind: "param", key },
+        patch: { [key]: value },
+        source: "slider",
+        ...(coalesceKey ? { coalesceKey } : {}),
+        label: key,
+      });
+      if (outcome.ok && outcome.result?.normalizedPatch && key in outcome.result.normalizedPatch) {
+        const appliedVal = outcome.result.normalizedPatch[key];
+        if (typeof appliedVal === "number" || typeof appliedVal === "boolean") {
+          setDraftParam(key, appliedVal);
+        }
+      }
+      shell.updateStatusChrome();
+      return;
+    }
+
+    setDraftParam(key, value);
     shell.updateStatusChrome();
 
-    // Hot-patch over MessageChannel with ZERO iframe reload!
-    const snap = projectState.snapshot;
+    // Legacy fallback when CreatorSession IPC is not mounted (e.g., partial unit test bridge)
     const preview = stage.getCurrentPreview();
     if (snap && stage.getBridgeMode() === "connected") {
       const res = await stage.bridge.tune({ [key]: value });
       if (res?.tuning && res.appliedKeys.includes(key) && tuningState.draftValues[key] === value &&
           shell.isCurrentWorkspaceRevision(snap) && stage.getCurrentPreview() === preview) {
-        // Align local draft value with step-quantized value applied by preview bridge!
         setDraftParam(key, res.tuning[key]!);
         shell.updateStatusChrome();
       }

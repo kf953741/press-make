@@ -12,6 +12,8 @@ import type { createExportPopover } from "./exports.js";
 import type { createStreamView } from "./stream-view.js";
 import type { createTurnController } from "./turns.js";
 import type { createSettingsModal } from "./settings-modal.js";
+import type { CreatorSessionClient } from "./session/creator-session-client.js";
+import type { StageObjectInspectorPanel } from "./session/object-inspector.js";
 import type { UiModeController } from "./ui-mode.js";
 
 export interface WorkbenchShell {
@@ -42,4 +44,6 @@ export interface WorkbenchAppContext {
   readonly stream: ReturnType<typeof createStreamView>;
   readonly turns: ReturnType<typeof createTurnController>;
   readonly settings: ReturnType<typeof createSettingsModal>;
+  readonly creatorSession?: CreatorSessionClient;
+  readonly objectInspector?: StageObjectInspectorPanel;
 }

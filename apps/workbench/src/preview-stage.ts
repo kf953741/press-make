@@ -88,7 +88,7 @@ interface ActiveStageRecording {
 type PreviewStageContext = Pick<WorkbenchAppContext,
   "assets" | "desktop" | "dom" | "projects" | "revisions" | "settings" | "shell" | "stage"
   | "state" | "stream" | "tuning" | "turns"
->;
+> & Partial<Pick<WorkbenchAppContext, "creatorSession" | "objectInspector">>;
 
 export function createPreviewStage(context: PreviewStageContext) {
   const { dom, desktop, stage, shell, state } = context;
@@ -1758,6 +1758,7 @@ export function createPreviewStage(context: PreviewStageContext) {
       dom.pickReticle.classList.remove("visible");
       dom.selectionChip.classList.remove("visible");
       dom.composerSelectionChip.classList.remove("open");
+      context.objectInspector?.render(null);
       return;
     }
 
@@ -1777,6 +1778,7 @@ export function createPreviewStage(context: PreviewStageContext) {
 
     dom.composerSelectionLabel.textContent = `舞台选中：${obj.label}`;
     dom.composerSelectionChip.classList.add("open");
+    context.objectInspector?.render(obj);
   }
 
   function clearSelectionUi(): void {
@@ -2146,6 +2148,7 @@ export function createPreviewStage(context: PreviewStageContext) {
         renderDiagnosticsDrawer();
       }
       scheduleInspectorRefresh();
+      void context.creatorSession?.syncStageProjection(proj);
       if (stageState.selectedObject && proj.selectedObjectId === stageState.selectedObject.objectId) {
         const updated = proj.objects.find((o) => o.objectId === stageState.selectedObject?.objectId);
         if (updated) {
