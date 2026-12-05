@@ -2,7 +2,8 @@ import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { ART_RECIPE_FAMILY_IDS } from "@pressmake/protocol";
+import { ART_RECIPE_FAMILY_IDS, ReplayBookmarkSchema } from "@pressmake/protocol";
+import { createRuntimeSession } from "@pressmake/three-runtime/runtime-session";
 import { StudioHost } from "../host.js";
 import { createFixedVersionSharePayload, StatefulShareFeedbackService } from "../share/index.js";
 
@@ -174,9 +175,31 @@ describe("StudioHost Phase 2/3 thin Studio UX RPCs", () => {
         shareCheckpointId: "v1",
         documentRevision: 0,
         artifactDigest: "a".repeat(64),
-        lanUrl: "http://192.0.2.20/preview/",
+        lanUrl: "http://192.168.1.20:4123/preview/",
         targetDeviceProfile: "ios_safari_min",
       }));
+      const runtimeSession = createRuntimeSession({ projectSessionEpoch: 1 });
+      runtimeSession.load(
+        {
+          schemaVersion: 1,
+          projectId: scope.projectId,
+          documentRevision: 0,
+          seed: 101,
+          entities: [
+            {
+              entityId: "world-art-recipe",
+              sceneId: "main",
+              label: "Visual Family",
+              kind: "art_recipe",
+              props: {},
+            },
+          ],
+        },
+        [],
+      );
+      for (let i = 0; i < 15; i++) runtimeSession.step([]);
+      const trustedBookmark = runtimeSession.createBookmark("core_action", "1号弯", "bm-turn-1");
+      await service.registerShareBookmark(share.shareId, "main", trustedBookmark.bookmarkId, runtimeSession);
       const feedback = {
           schemaVersion: 1 as const,
           feedbackId: "fb-host-1",
@@ -185,20 +208,7 @@ describe("StudioHost Phase 2/3 thin Studio UX RPCs", () => {
           artifactDigest: share.artifactDigest,
           sceneId: "main",
           entityId: "world-art-recipe",
-          replayBookmark: {
-            schemaVersion: 1 as const,
-            bookmarkId: "bm-turn-1",
-            label: "1号弯",
-            milestone: "core_action" as const,
-            seed: 101,
-            rngState: 7,
-            tick: 15,
-            elapsedSec: 0.25,
-            documentRevision: 1,
-            paramValues: {},
-            entityProps: {},
-            moduleSnapshots: {},
-          },
+          replayBookmark: ReplayBookmarkSchema.parse(trustedBookmark),
           deviceProfile: "ios_safari_min" as const,
           category: "feel_issue" as const,
           note: "转向响应 <em>稍慢</em> & 回正生硬。",
