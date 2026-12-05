@@ -144,6 +144,37 @@ function makeAllMockCallbacks() {
           },
         };
       }
+      if (kind === "image") {
+        return {
+          kind,
+          operationId,
+          result: {
+            outcome: "completed",
+            provider: "google",
+            model: "gemini-2.5-flash-image",
+            mediaType: "image/png",
+            bytesBase64: pngBuf.toString("base64"),
+            costUsd: 0,
+          },
+        };
+      }
+      if (kind === "speech") {
+        return {
+          kind,
+          operationId,
+          result: {
+            outcome: "completed",
+            provider: "google",
+            model: "gemini-tts",
+            voice: "Sadaltager",
+            mediaType: "audio/wav",
+            bytesBase64: wavBuf.toString("base64"),
+            sampleRate: 24000,
+            durationSec: 0.1,
+            costUsd: 0,
+          },
+        };
+      }
       return {
         kind,
         operationId,

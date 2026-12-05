@@ -28,7 +28,7 @@ description: Game feel, juice, hitstop, micro screen shake, particle bursts, aud
 - Selective hit-stop: freeze attacker + victim, keep camera/UI/particles running; replay buffered inputs on the resume frame.
 
 ## 3. Audio cues
-- Every feedback event gets a sound: generate with `pressmake_generate_sfx` / `pressmake_generate_audio` or use procedural `playSynthCue` fallbacks; vary pitch ±4–8% and volume ±2 dB per play to avoid machine-gun repetition.
+- Every feedback event gets a sound: generate with `pressmake_generate_sfx` / `pressmake_generate_music` / `pressmake_generate_audio` or use procedural `playSynthCue` fallbacks (if a slow AI track returns `outcome: "pending"`, wire the procedural fallback and collect via `resume_media` before final verify); vary pitch ±4–8% and volume ±2 dB per play to avoid machine-gun repetition.
 - Route through buses (music / sfx / ui) with a master compressor; duck music per the tier table.
 - Unlock audio on first input and expose a mute toggle.
 

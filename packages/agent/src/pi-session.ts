@@ -37,9 +37,16 @@ import {
 } from "@pressmake/protocol";
 import { createConfiguredModelRuntime, type ByokModelCapabilitiesMetadata } from "./byok-presets.js";
 import { stageCodingSkills } from "./coding-skills.js";
-import { createUnifiedPiHostTools, READ_ONLY_TOOLS, type UnifiedHostToolCallbacks } from "./host-tools.js";
+import { AgentWaitStateTracker } from "./wait-state-tracker.js";
+import {
+  DEFAULT_AGENT_MEDIA_WAIT_BUDGET_MS,
+  createUnifiedPiHostTools,
+  READ_ONLY_TOOLS,
+  type UnifiedHostToolCallbacks,
+} from "./host-tools.js";
 import { downscalePngDataUrlForAi } from "./media-tools.js";
 import { StreamingSecretRedactor, redactSecrets, redactSessionSnapshot } from "./redact.js";
+import { extractPortableTranscript, formatTranscriptHandoffPrefix } from "./snapshot-transcript.js";
 import { createStage1WorkspaceTools } from "./tools.js";
 
 const MAX_STAGE_IMAGE_BYTES = 10 * 1024 * 1024;
@@ -85,6 +92,9 @@ export interface PiCodingSessionOptions {
   initialSnapshot?: SessionSnapshot;
   /** Disable auto-retry inside tests or customize retry count. */
   retrySettings?: { enabled?: boolean; maxRetries?: number; baseDelayMs?: number; maxDelayMs?: number };
+  /** Optional silence-notice thresholds (defaults: 20s quiet, 150s extended; exposed for tests). */
+  waitQuietMs?: number;
+  waitExtendedMs?: number;
 }
 
 interface ActiveAttemptState {
@@ -344,6 +354,8 @@ export class PiCodingSession implements CodingSession {
               ...(request.baselineArtDirection !== undefined ? { baselineArtDirection: request.baselineArtDirection } : {}),
               userPrompt: request.userPrompt,
               ...(request.signal ? { signal: request.signal } : {}),
+              mediaAsyncDefaults: true,
+              mediaWaitBudgetMs: DEFAULT_AGENT_MEDIA_WAIT_BUDGET_MS,
               callbacks: {
                 ...(this.options.hostToolCallbacks ?? {}),
                 onQuestionnaire: (q) => {
@@ -468,6 +480,12 @@ export class PiCodingSession implements CodingSession {
 
       const secretValues = [this.options.apiKey];
       const deltaRedactor = new StreamingSecretRedactor(secretValues);
+      const waitTracker = new AgentWaitStateTracker({
+        attemptId: request.attemptId,
+        emit,
+        ...(this.options.waitQuietMs !== undefined ? { quietMs: this.options.waitQuietMs } : {}),
+        ...(this.options.waitExtendedMs !== undefined ? { extendedMs: this.options.waitExtendedMs } : {}),
+      });
       const flushDeltaRedactor = (ts: string) => {
         const tail = deltaRedactor.flush();
         if (tail) {
@@ -486,6 +504,7 @@ export class PiCodingSession implements CodingSession {
           case "message_update": {
             const ame = event.assistantMessageEvent;
             if (ame.type === "thinking_delta" && ame.delta) {
+              waitTracker.noteProgress(toolStartTimes.size > 0 ? "tool" : "provider");
               thinkingChars += ame.delta.length;
               thinkingBuffer = `${thinkingBuffer}${ame.delta}`.slice(-1024);
               const now = Date.now();
@@ -503,6 +522,7 @@ export class PiCodingSession implements CodingSession {
                 });
               }
             } else if (ame.type === "thinking_end" && thinkingChars > lastEmittedThinkingChars) {
+              waitTracker.noteProgress(toolStartTimes.size > 0 ? "tool" : "provider");
               lastThinkingPulseAt = Date.now();
               lastEmittedThinkingChars = thinkingChars;
               const safeThinking = redactSecrets(thinkingBuffer, secretValues);
@@ -515,6 +535,7 @@ export class PiCodingSession implements CodingSession {
                 timestamp: ts,
               });
             } else if (ame.type === "text_delta" && ame.delta) {
+              waitTracker.noteProgress(toolStartTimes.size > 0 ? "tool" : "provider");
               const safeChunk = deltaRedactor.push(ame.delta);
               if (safeChunk) {
                 streamedText += safeChunk;
@@ -530,6 +551,7 @@ export class PiCodingSession implements CodingSession {
           }
           case "tool_execution_start": {
             toolStartTimes.set(event.toolCallId, Date.now());
+            waitTracker.noteProgress("tool");
             const target = extractToolTarget((event as { args?: unknown }).args);
             emit({
               type: "tool_started",
@@ -544,6 +566,7 @@ export class PiCodingSession implements CodingSession {
           case "tool_execution_end": {
             const startedAt = toolStartTimes.get(event.toolCallId) ?? Date.now();
             toolStartTimes.delete(event.toolCallId);
+            waitTracker.noteProgress(toolStartTimes.size > 0 ? "tool" : "provider");
             const rawResultText = extractToolResultSummary(event.result);
             const summary = rawResultText
               ? truncateSingleLine(redactSecrets(rawResultText.slice(0, 600), secretValues), 200)
@@ -564,6 +587,7 @@ export class PiCodingSession implements CodingSession {
             break;
           }
           case "agent_settled": {
+            waitTracker.dispose();
             flushDeltaRedactor(ts);
             agentSettledFired = true;
             agentSettledAborted = event.aborted;
@@ -635,6 +659,7 @@ export class PiCodingSession implements CodingSession {
       };
 
       try {
+        waitTracker.start("provider");
         await promptAndWait(effectivePrompt, promptImages);
         this.pendingCrossEngineHandoff = null;
 
@@ -651,6 +676,7 @@ export class PiCodingSession implements CodingSession {
       } catch (err) {
         runError = redactSecrets(err instanceof Error ? err.message : String(err), secretValues);
       } finally {
+        waitTracker.dispose();
         flushDeltaRedactor(new Date().toISOString());
       }
 
@@ -714,6 +740,7 @@ export class PiCodingSession implements CodingSession {
         this.activeAttempt = null;
       }
       await stagedSkills?.cleanup();
+      this.settledPromises.delete(request.attemptId);
       resolveSettled();
     }
   }
@@ -778,29 +805,16 @@ export class PiCodingSession implements CodingSession {
 }
 
 function extractExternalHandoffPrefix(snapshot?: SessionSnapshot): string | null {
-  if (!snapshot || (snapshot.adapterKind !== "codex-cli" && snapshot.adapterKind !== "claude-code")) {
+  if (!snapshot || snapshot.adapterKind === "pi-sdk") {
     return null;
   }
-  try {
-    const parsed = JSON.parse(snapshot.payloadJson) as {
-      transcript?: Array<{ role?: string; text?: string }>;
-    };
-    const entries = Array.isArray(parsed.transcript)
-      ? parsed.transcript
-          .filter(
-            (e): e is { role: "user" | "assistant"; text: string } =>
-              Boolean(e && (e.role === "user" || e.role === "assistant") && typeof e.text === "string" && e.text.trim()),
-          )
-          .slice(-8)
-      : [];
-    if (entries.length === 0) return null;
-    const lines = entries.map(
-      (e) => `[${e.role === "user" ? "Creator" : "Assistant"}]: ${redactSecrets(e.text.slice(0, 400))}`,
-    );
-    return `Recent verified project conversation summary from previous engine (for continuity):\n${lines.join("\n")}\n\nCurrent creator request:\n`;
-  } catch {
-    return null;
-  }
+  const entries = extractPortableTranscript(snapshot, { maxEntries: 8, maxEntryChars: 400 });
+  const prefix = formatTranscriptHandoffPrefix(entries, {
+    heading: "Recent verified project conversation summary from previous engine (for continuity):",
+    maxTurns: 8,
+    maxCharsPerTurn: 400,
+  });
+  return prefix || null;
 }
 
 export function buildSessionManagerFromSnapshot(

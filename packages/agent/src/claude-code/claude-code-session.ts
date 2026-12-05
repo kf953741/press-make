@@ -4,6 +4,7 @@ import { realpath, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { createRestrictedWorkspaceOps } from "@pressmake/core";
 import {
+  DirectorSpecSchema,
   ExecutionPlanProposalSchema,
   ExternalCliSnapshotSchema,
   TurnQuestionnaireSchema,
@@ -20,18 +21,18 @@ import {
   type TurnQuestionnaire,
 } from "@pressmake/protocol";
 import { resolveHealthyTempDir } from "../codex/discovery.js";
-import type { UnifiedHostToolCallbacks } from "../host-tools.js";
+import { normalizeDirectorSpecInput, type UnifiedHostToolCallbacks } from "../host-tools.js";
 import { downscalePngDataUrlForAi } from "../media-tools.js";
 import { StreamingSecretRedactor, redactSecrets } from "../redact.js";
+import { extractPortableTranscript } from "../snapshot-transcript.js";
 import {
   buildClaudeCodeChildEnv,
   buildClaudeExecSpec,
   resolveClaudeCodeBinary,
 } from "./discovery.js";
 import { ClaudeHostMcpBridge, createClaudePrivateDir } from "./host-mcp-bridge.js";
+import { AgentWaitStateTracker } from "../wait-state-tracker.js";
 
-const DEFAULT_IDLE_TIMEOUT_MS = 180_000;
-const DEFAULT_MAX_TURN_TIMEOUT_MS = 5_400_000;
 const MAX_STAGE_IMAGE_BYTES = 12 * 1024 * 1024;
 const MAX_STDERR_BYTES = 4096;
 
@@ -64,6 +65,9 @@ export interface ClaudeCodeCodingSessionOptions {
   spawnSpec?: ClaudeCodeSpawnSpec;
   idleTimeoutMs?: number;
   maxTurnTimeoutMs?: number;
+  /** Optional silence-notice thresholds (defaults: 20s quiet, 150s extended; exposed for tests). */
+  waitQuietMs?: number;
+  waitExtendedMs?: number;
 }
 
 function asRecord(val: unknown): Record<string, unknown> | undefined {
@@ -95,6 +99,8 @@ function normalizeClaudeToolName(rawName: string): string {
 function extractToolTargetFromInput(input: unknown): string | undefined {
   const rec = asRecord(input);
   if (!rec) return undefined;
+  const action = typeof rec.action === "string" && rec.action.trim() ? rec.action.trim() : undefined;
+  let detail: string | undefined;
   for (const key of [
     "file_path",
     "path",
@@ -116,10 +122,13 @@ function extractToolTargetFromInput(input: unknown): string | undefined {
   ]) {
     const val = rec[key];
     if (typeof val === "string" && val.trim()) {
-      return truncateSingleLine(val, 180);
+      detail = truncateSingleLine(val, 140);
+      break;
     }
   }
-  return undefined;
+  if (action && detail) return truncateSingleLine(`${action} · ${detail}`, 180);
+  if (action) return truncateSingleLine(action, 180);
+  return detail;
 }
 
 function extractToolResultText(content: unknown): string {
@@ -211,11 +220,23 @@ export function extractClaudePlanAndQuestionnaire(
   if (pMatch?.[1]) {
     try {
       const parsed = JSON.parse(stripJsonCodeFence(pMatch[1])) as Record<string, unknown>;
+      const parsedDirectorSpec =
+        parsed.directorSpec !== undefined
+          ? DirectorSpecSchema.safeParse(parsed.directorSpec)
+          : null;
+      const fallbackDirectorSpec =
+        parsed.directorSpec !== undefined && !parsedDirectorSpec?.success
+          ? normalizeDirectorSpecInput(parsed.directorSpec)
+          : undefined;
+      const resolvedDirectorSpec = parsedDirectorSpec?.success
+        ? parsedDirectorSpec.data
+        : fallbackDirectorSpec;
       plan = ExecutionPlanProposalSchema.parse({
         planId: `plan-${randomUUID().slice(0, 8)}`,
         title: String(parsed.title ?? "实施计划").trim(),
         summary: String(parsed.summary ?? "").trim(),
         steps: parsed.steps,
+        ...(resolvedDirectorSpec ? { directorSpec: resolvedDirectorSpec } : {}),
         prompt: meta.userPrompt,
         baseSourceRev: meta.baseSourceRev ?? "uninitialized",
         baseRevision: meta.baseRevision ?? 0,
@@ -265,32 +286,13 @@ function parseStoredClaudeSnapshot(snapshot?: SessionSnapshot): {
       return { cliSessionId: snapshot.cliSessionId ?? null, revision: null, transcript: [] };
     }
   }
-  if (snapshot.adapterKind === "codex-cli") {
-    try {
-      const parsed = JSON.parse(snapshot.payloadJson) as {
-        transcript?: Array<{ role?: string; text?: string; at?: string }>;
-      };
-      const transcript = Array.isArray(parsed.transcript)
-        ? parsed.transcript
-            .filter(
-              (item): item is ClaudeTranscriptEntry =>
-                Boolean(
-                  item &&
-                    (item.role === "user" || item.role === "assistant") &&
-                    typeof item.text === "string",
-                ),
-            )
-            .map((item) => ({
-              role: item.role,
-              text: redactSecrets(item.text, []).slice(0, 800),
-              at: item.at || snapshot.savedAt,
-            }))
-            .slice(-12)
-        : [];
-      return { cliSessionId: null, revision: null, transcript };
-    } catch {
-      return { cliSessionId: null, revision: null, transcript: [] };
-    }
+  if (
+    snapshot.adapterKind === "codex-cli" ||
+    snapshot.adapterKind === "acp-cli" ||
+    snapshot.adapterKind === "opencode"
+  ) {
+    const transcript = extractPortableTranscript(snapshot, { maxEntries: 12, maxEntryChars: 800 });
+    return { cliSessionId: null, revision: null, transcript };
   }
   if (snapshot.adapterKind === "pi-sdk") {
     try {
@@ -500,6 +502,7 @@ export class ClaudeCodeCodingSession implements CodingSession {
     let planProposedEmitted = false;
     let questionnaireRequestedEmitted = false;
     let touchActivity = () => {};
+    const activeHostToolCalls = new Set<string>();
     const bridgeCallCountByTool = new Map<string, number>();
     const redactHostCredential = (text: string) => redactSecrets(text, [mcpBridge?.authToken]);
     const emit = (ev: RuntimeEvent) => onEvent?.(ev);
@@ -647,6 +650,7 @@ export class ClaudeCodeCodingSession implements CodingSession {
             },
           },
           onToolStarted: ({ callId, toolName, args }) => {
+            activeHostToolCalls.add(callId);
             touchActivity();
             bridgeCallCountByTool.set(toolName, (bridgeCallCountByTool.get(toolName) ?? 0) + 1);
             const target = extractToolTargetFromInput(args);
@@ -660,6 +664,7 @@ export class ClaudeCodeCodingSession implements CodingSession {
             });
           },
           onToolFinished: ({ callId, toolName, ok, durationMs, text }) => {
+            activeHostToolCalls.delete(callId);
             touchActivity();
             const summary = text ? truncateSingleLine(text, 200) : undefined;
             emit({
@@ -1099,8 +1104,24 @@ export class ClaudeCodeCodingSession implements CodingSession {
         }
       };
 
-      const idleMs = this.options.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS;
-      const maxMs = this.options.maxTurnTimeoutMs ?? DEFAULT_MAX_TURN_TIMEOUT_MS;
+      const idleMs =
+        typeof this.options.idleTimeoutMs === "number" &&
+        Number.isFinite(this.options.idleTimeoutMs) &&
+        this.options.idleTimeoutMs > 0
+          ? this.options.idleTimeoutMs
+          : undefined;
+      const maxMs =
+        typeof this.options.maxTurnTimeoutMs === "number" &&
+        Number.isFinite(this.options.maxTurnTimeoutMs) &&
+        this.options.maxTurnTimeoutMs > 0
+          ? this.options.maxTurnTimeoutMs
+          : undefined;
+      const waitTracker = new AgentWaitStateTracker({
+        attemptId: request.attemptId,
+        emit,
+        ...(this.options.waitQuietMs !== undefined ? { quietMs: this.options.waitQuietMs } : {}),
+        ...(this.options.waitExtendedMs !== undefined ? { extendedMs: this.options.waitExtendedMs } : {}),
+      });
 
       const exitResult = await new Promise<{
         code: number | null;
@@ -1109,15 +1130,21 @@ export class ClaudeCodeCodingSession implements CodingSession {
       }>((resolve) => {
         let settled = false;
         let lineBuf = "";
+        let exitDrainTimer: NodeJS.Timeout | null = null;
+        let stdoutEofTimer: NodeJS.Timeout | null = null;
 
         const finish = (res: { code: number | null; signal: NodeJS.Signals | null; spawnError?: Error }) => {
           if (settled) return;
           settled = true;
           touchActivity = () => {};
+          activeHostToolCalls.clear();
+          waitTracker.dispose();
           attemptAbort.signal.removeEventListener("abort", onCancelled);
           attemptAbort.abort();
-          clearTimeout(maxTimer);
+          if (maxTimer) clearTimeout(maxTimer);
           if (idleTimer) clearTimeout(idleTimer);
+          if (exitDrainTimer) clearTimeout(exitDrainTimer);
+          if (stdoutEofTimer) clearTimeout(stdoutEofTimer);
           if (lineBuf.trim()) {
             processNdjsonLine(lineBuf);
             lineBuf = "";
@@ -1143,16 +1170,27 @@ export class ClaudeCodeCodingSession implements CodingSession {
         let idleTimer: NodeJS.Timeout | null = null;
         const resetIdle = () => {
           if (settled) return;
-          if (idleTimer) clearTimeout(idleTimer);
+          if (idleTimer) {
+            clearTimeout(idleTimer);
+            idleTimer = null;
+          }
+          waitTracker.noteProgress(activeHostToolCalls.size > 0 ? "tool" : "provider");
+          if (idleMs === undefined || activeHostToolCalls.size > 0) return;
           idleTimer = setTimeout(() => {
             timeOut(`Claude Code CLI timed out with no activity for ${Math.round(idleMs / 1000)}s`);
           }, idleMs);
+          idleTimer.unref?.();
         };
         touchActivity = resetIdle;
 
-        const maxTimer = setTimeout(() => {
-          timeOut(`Claude Code CLI exceeded maximum turn duration (${Math.round(maxMs / 1000)}s)`);
-        }, maxMs);
+        const maxTimer =
+          maxMs !== undefined
+            ? setTimeout(() => {
+                timeOut(`Claude Code CLI exceeded maximum turn duration (${Math.round(maxMs / 1000)}s)`);
+              }, maxMs)
+            : null;
+        maxTimer?.unref?.();
+        waitTracker.start(activeHostToolCalls.size > 0 ? "tool" : "provider");
         resetIdle();
 
         child.stdout?.setEncoding("utf8");
@@ -1168,18 +1206,40 @@ export class ClaudeCodeCodingSession implements CodingSession {
             idx = lineBuf.indexOf("\n");
           }
         });
+        child.stdout?.once("end", () => {
+          if (settled) return;
+          stdoutEofTimer = setTimeout(() => {
+            stdoutEofTimer = null;
+            if (!settled && child.exitCode !== null) {
+              finish({ code: child.exitCode, signal: child.signalCode });
+            }
+          }, 150);
+          stdoutEofTimer.unref?.();
+        });
+        child.stdout?.once("error", (err) => {
+          if (settled) return;
+          finish({ code: child.exitCode, signal: child.signalCode, spawnError: err });
+        });
 
         child.stderr?.setEncoding("utf8");
         child.stderr?.on("data", (chunk: string) => {
           if (settled) return;
-          resetIdle();
           stderrTail = `${stderrTail}${stderrRedactor?.push(chunk) ?? chunk}`.slice(-MAX_STDERR_BYTES);
         });
 
         child.once("error", (err) => {
           finish({ code: null, signal: null, spawnError: err });
         });
-        child.once("exit", () => attemptAbort.abort());
+        child.once("exit", (code, sig) => {
+          attemptAbort.abort();
+          if (settled) return;
+          // Descendant processes may keep stdout/stderr open and delay `close`; drain briefly then settle once.
+          exitDrainTimer = setTimeout(() => {
+            exitDrainTimer = null;
+            finish({ code, signal: sig });
+          }, 250);
+          exitDrainTimer.unref?.();
+        });
         child.once("close", (code, sig) => {
           finish({ code, signal: sig });
         });

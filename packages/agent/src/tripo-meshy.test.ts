@@ -3,6 +3,7 @@ import { mkdtemp, realpath, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { encodePngRgba, MediaJobJournal } from "@pressmake/core";
+import { sha256Hex } from "@pressmake/protocol/node";
 import {
   DEFAULT_MESHY_BASE_URL,
   DEFAULT_MESHY_MODEL,
@@ -650,7 +651,7 @@ describe("generateModel3dWithJournal crash/timeout recovery & idempotency", () =
       }
       if (url === "https://cdn.tripo3d.ai/retryable.glb") {
         cdnAttempts += 1;
-        if (cdnAttempts === 1) {
+        if (cdnAttempts <= 3) {
           return new Response("CDN unavailable", { status: 503 });
         }
         return new Response(new Uint8Array(glb), { status: 200 });
@@ -676,15 +677,65 @@ describe("generateModel3dWithJournal crash/timeout recovery & idempotency", () =
 
     const run1 = await generateModel3dWithJournal(params);
     expect(postCount).toBe(1);
-    expect(cdnAttempts).toBe(1);
+    expect(cdnAttempts).toBe(3); // Initial download + 2 bounded in-run retries before unknown_outcome
     expect(run1.outcome.outcome).toBe("unknown_outcome");
     expect(run1.job.providerJobId).toBe("tripo-cdn-retry-1");
 
     const run2 = await generateModel3dWithJournal(params);
     expect(postCount).toBe(1); // NEVER re-POSTed!
-    expect(cdnAttempts).toBe(2);
+    expect(cdnAttempts).toBe(4);
     expect(run2.outcome.outcome).toBe("completed");
     expect(run2.job.status).toBe("completed");
+  });
+
+  it("retries transient 503 poll errors on a known running 3D task without failing the job", async () => {
+    const journal = new InMemoryMediaJobJournal();
+    const glb = makeTinyGlb(32);
+    let postCount = 0;
+    let pollCount = 0;
+
+    const fetchImpl: typeof fetch = vi.fn(async (input, init) => {
+      const url = String(input);
+      if (init?.method === "POST") {
+        postCount += 1;
+        return new Response(JSON.stringify({ code: 0, data: { task_id: "tripo-transient-poll-1" } }), { status: 200 });
+      }
+      if (url.endsWith("/tasks/tripo-transient-poll-1")) {
+        pollCount += 1;
+        if (pollCount <= 2) {
+          return new Response("Temporary upstream error", { status: 503 });
+        }
+        return jsonResponse({
+          code: 0,
+          data: { status: "success", progress: 100, output: { model_url: "https://cdn.tripo3d.ai/recovered.glb" } },
+        });
+      }
+      if (url === "https://cdn.tripo3d.ai/recovered.glb") {
+        return new Response(new Uint8Array(glb), { status: 200 });
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    });
+
+    const result = await generateModel3dWithJournal({
+      projectId: "proj-transient-poll",
+      config: { protocol: "tripo-3d" as const, apiKey: "tsk_poll_retry_123456", fetchImpl },
+      request: {
+        idempotencyKey: "poll-transient-key",
+        providerAccountId: "default",
+        prompt: "iron lantern",
+        mode: "text-to-3d" as const,
+        texture: true,
+        pbr: true,
+        rig: false,
+      },
+      journal,
+      sleepImpl: async () => {},
+    });
+
+    expect(postCount).toBe(1);
+    expect(pollCount).toBe(3);
+    expect(result.outcome.outcome).toBe("completed");
+    expect(result.job.status).toBe("completed");
   });
 });
 
@@ -704,10 +755,8 @@ it("claims Meshy refine across SQLite connections before POST and preserves ambi
   const journals = [new MediaJobJournal(dbPath), new MediaJobJournal(dbPath)];
   let firstPolling!: () => void;
   const startedPolling = new Promise<void>((resolve) => { firstPolling = resolve; });
-  let bothPolling!: () => void;
   let releasePreview!: () => void;
   let releaseRefine!: () => void;
-  const polling = new Promise<void>((resolve) => { bothPolling = resolve; });
   const previewGate = new Promise<void>((resolve) => { releasePreview = resolve; });
   const refineGate = new Promise<void>((resolve) => { releaseRefine = resolve; });
   let posts = 0;
@@ -723,7 +772,6 @@ it("claims Meshy refine across SQLite connections before POST and preserves ambi
       throw new DOMException("Refine response timed out", "TimeoutError");
     }
     if (++previewPolls === 1) firstPolling();
-    if (previewPolls === 2) bothPolling();
     await previewGate;
     return jsonResponse({ status: "SUCCEEDED", model_urls: { glb: "https://cdn.example.test/pre.glb?signature=private-preview" } });
   });
@@ -736,13 +784,13 @@ it("claims Meshy refine across SQLite connections before POST and preserves ambi
   try {
     const first = run(journals[0]!);
     await startedPolling;
-    const second = run(journals[1]!);
-    await polling;
+    const second = await run(journals[1]!);
+    expect(second.outcome.outcome).toBe("pending");
+    expect(previewPolls).toBe(1);
     releasePreview();
-    expect((await Promise.race([first, second])).outcome.outcome).toBe("pending");
     releaseRefine();
-    const results = await Promise.all([first, second]);
-    const ambiguous = results.find((item) => item.outcome.outcome === "unknown_outcome")!;
+    const ambiguous = await first;
+    expect(ambiguous.outcome.outcome).toBe("unknown_outcome");
     expect(ambiguous.job).toMatchObject({
       previewProviderJobId: "preview:preview-id", refineProviderJobId: null, providerJobId: null,
     });
@@ -755,12 +803,31 @@ it("claims Meshy refine across SQLite connections before POST and preserves ambi
       .toBe("unknown_outcome");
     expect((await run(reopened)).outcome.outcome).toBe("unknown_outcome");
     expect(posts).toBe(2);
-    expect(previewPolls).toBe(2);
+    expect(previewPolls).toBe(1);
   } finally {
     releasePreview();
     releaseRefine();
     for (const journal of journals) journal.close();
     await rm(root, { recursive: true, force: true });
+  }
+});
+
+it("collects a legacy cached GLB without fabricating a provider task ID", async () => {
+  const journal = new InMemoryMediaJobJournal();
+  try {
+    const bytes = makeTinyGlb();
+    const claim = journal.claimSubmission({
+      projectId: "legacy-project", kind: "model3d", providerId: "tripo", model: "legacy-model",
+      requestFingerprint: sha256Hex(bytes), idempotencyKey: "legacy-cached-model",
+    });
+    journal.recordCompleted(claim.job.jobId, {
+      localPath: "assets/legacy.glb", contentHash: sha256Hex(bytes), mediaType: "model/gltf-binary",
+    });
+    const result = await resumeModel3dWithJournal({ journal, readPersistedArtifact: async () => bytes }, claim.job.jobId);
+    expect(result).toMatchObject({ outcome: { outcome: "completed" }, job: { jobId: claim.job.jobId } });
+    expect(result.outcome).not.toHaveProperty("providerJobId");
+  } finally {
+    journal.close();
   }
 });
 

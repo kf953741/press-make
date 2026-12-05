@@ -38,7 +38,7 @@ Use `setDepth` constants, never insertion order. One readable silhouette per cla
 ## 6. Audio — `AudioDirector`
 - One `AudioDirector` from `@pressmake/game-sdk`: buses `music` (-18 dBFS), `sfx` (-10), `ui` (-12), `voice` (-6) into a master compressor.
 - `unlock()` on first pointer/key; `setMuted()` wired to a visible toggle; `duckMusic(dbDrop, holdSec, releaseSec)` on big hits/voice.
-- Register real SFX (`pressmake_generate_sfx` / `pressmake_generate_music`) or fall back to `playSynthCue("jump"|"hit"|"collect"|"confirm"|...)` with pitch jitter.
+- Register real SFX (`pressmake_generate_sfx` / `pressmake_generate_music`) or fall back to `playSynthCue("jump"|"hit"|"collect"|"confirm"|...)` with pitch jitter. If a slow AI audio or sprite call returns `outcome: "pending"` (or you pass `waitSeconds: 0`), keep building gameplay with procedural fallbacks and collect the finished asset via `pressmake_asset` (`action: "resume_media"`, `waitSeconds: 0`) before loading and playtesting.
 - Publish `getAudioMetrics()` fields (`audioUnlocked`, `audioCueCount`, `audioPeakDelta`) in snapshot metrics — the host measures real output.
 
 ## 7. Layout, safe areas & touch

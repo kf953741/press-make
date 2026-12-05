@@ -1,6 +1,11 @@
+import dns, { type LookupAddress, type LookupAllOptions } from "node:dns";
+import { EventEmitter } from "node:events";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
+import type { ClientRequest, IncomingMessage } from "node:http";
+import https from "node:https";
 import os from "node:os";
 import path from "node:path";
+import { Readable } from "node:stream";
 import { describe, expect, it, vi } from "vitest";
 import { createRestrictedWorkspaceOps } from "@pressmake/core";
 import {
@@ -22,6 +27,7 @@ import {
   validateCustomProviders,
   wrapPcm16LeToWav,
 } from "./index.js";
+import { generateImageWithGemini } from "./gemini-media.js";
 
 function makeTinyPng(): Buffer {
   return encodePngRgba({
@@ -62,7 +68,7 @@ describe("Provider Registry (provider-registry.ts)", () => {
     expect(isLoopbackBaseUrl(undefined)).toBe(false);
   });
 
-  it("exposes all 12 built-in provider definitions and validates custom provider IDs", () => {
+  it("exposes all 13 built-in provider definitions and validates custom provider IDs", () => {
     const ids = BUILTIN_PROVIDER_DEFINITIONS.map((d) => d.id);
     expect(ids).toEqual([
       "openai",
@@ -76,6 +82,7 @@ describe("Provider Registry (provider-registry.ts)", () => {
       "meshy",
       "codex-cli",
       "claude-code",
+      "antigravity-cli",
       "pressmake-procedural",
     ]);
 
@@ -806,6 +813,172 @@ describe("Protocol Media Adapters (media-adapters.ts)", () => {
       expect(mismatch.text).toContain(".mp3");
     } finally {
       await rm(ws, { recursive: true, force: true });
+    }
+  });
+
+  it("blocks SSRF targets and unvalidated redirects during image URL downloads while allowing loopback providers and validated HTTPS redirects", async () => {
+    const png = makeTinyPng();
+    const secret = "sk-ssrf-test-secret-123456";
+
+    const runWithReturnedUrl = async (
+      providerBaseUrl: string,
+      returnedUrl: string,
+      extraFetch?: (url: string, init?: RequestInit) => Response | Promise<Response>,
+    ) => {
+      const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
+        const url = String(input);
+        if (url.endsWith("/images/generations")) {
+          return new Response(JSON.stringify({ data: [{ url: returnedUrl }] }), { status: 200 });
+        }
+        if (extraFetch) return extraFetch(url, init);
+        return new Response(new Uint8Array(png), { status: 200, headers: { "content-type": "image/png" } });
+      });
+      const res = await generateImageWithOpenAiCompat({
+        baseUrl: providerBaseUrl,
+        ...(providerBaseUrl.startsWith("https://") ? { apiKey: secret } : {}),
+        prompt: "ssrf check",
+        fetchImpl: fetchMock,
+      });
+      return { res, fetchMock };
+    };
+
+    // Remote provider returning loopback, link-local metadata, private IP, IPv6-mapped IPv4, credentials, or plain HTTP must fail BEFORE fetching the URL
+    for (const badUrl of [
+      "http://127.0.0.1:8080/internal.png",
+      "https://169.254.169.254/latest/meta-data/",
+      "https://10.0.0.5/secret.png",
+      "https://[::ffff:169.254.169.254]/meta.png",
+      "https://user:pass@cdn.example.invalid/img.png",
+      "http://cdn.example.invalid/plain-http.png",
+    ]) {
+      await expect(runWithReturnedUrl("https://api.openai.com/v1", badUrl)).rejects.toThrow(
+        /loopback|public HTTPS|embedded credentials/i,
+      );
+    }
+
+    // Redirect to metadata IP must be blocked on the redirect hop
+    await expect(
+      runWithReturnedUrl("https://api.openai.com/v1", "https://cdn.example.invalid/start.png", (url, init) => {
+        expect(init?.redirect).toBe("manual");
+        if (url === "https://cdn.example.invalid/start.png") {
+          return new Response(null, { status: 302, headers: { location: "https://169.254.169.254/meta.png" } });
+        }
+        throw new Error(`Should never fetch ${url}`);
+      }),
+    ).rejects.toThrow(/public HTTPS/i);
+
+    // Validated HTTPS redirect hop succeeds without forwarding Authorization
+    const okRedirect = await runWithReturnedUrl(
+      "https://api.openai.com/v1",
+      "https://cdn.example.invalid/start.png",
+      (url, init) => {
+        expect(init?.redirect).toBe("manual");
+        if (url === "https://cdn.example.invalid/start.png") {
+          return new Response(null, { status: 302, headers: { location: "https://assets.example.invalid/final.png" } });
+        }
+        return new Response(new Uint8Array(png), { status: 200, headers: { "content-type": "image/png" } });
+      },
+    );
+    expect(okRedirect.res.mediaType).toBe("image/png");
+
+    // Loopback provider IS allowed to return a loopback image URL
+    const okLoopback = await runWithReturnedUrl(
+      "http://127.0.0.1:8188/v1",
+      "http://127.0.0.1:8188/output/img.png",
+    );
+    expect(okLoopback.res.mediaType).toBe("image/png");
+    await expect(runWithReturnedUrl(
+      "http://127.0.0.1:8188/v1",
+      "http://127.0.0.1:8189/output/img.png",
+    )).rejects.toThrow(/configured loopback origin/);
+    await expect(runWithReturnedUrl(
+      "http://127.0.0.1:8188/v1",
+      "https://cdn.example.invalid/start.png",
+      () => new Response(null, {
+        status: 302,
+        headers: { location: "http://127.0.0.1:8188/output/img.png" },
+      }),
+    )).rejects.toThrow(/configured loopback origin/);
+  });
+
+  it("passes checked DNS answers to the image socket and rechecks DNS on redirects", async () => {
+    const publicAddress = { address: "8.8.8.8", family: 4 };
+    const localAddress = { address: "::ffff:127.0.0.1", family: 6 };
+    const lookup = vi.spyOn(dns, "lookup").mockImplementation(((
+      host: string, options: LookupAllOptions, callback: (err: null, addresses: LookupAddress[]) => void,
+    ) => {
+      expect(options.all).toBe(true);
+      callback(null, host === "cdn.example.invalid" ? [localAddress, publicAddress] : [localAddress]);
+    }) as typeof dns.lookup);
+    const attemptedConnections = vi.fn();
+    const get = vi.spyOn(https, "get").mockImplementation(((
+      url: URL, options: https.RequestOptions, onResponse: (incoming: IncomingMessage) => void,
+    ) => {
+      const request = new EventEmitter();
+      queueMicrotask(() => {
+        expect(options.agent).toBe(false);
+        expect(options.headers).toEqual({ "Accept-Encoding": "identity" });
+        options.lookup!(url.hostname, { all: true }, (err, addresses) => {
+          if (err) {
+            request.emit("error", err);
+            return;
+          }
+          attemptedConnections(url.hostname, addresses);
+          const redirect = url.pathname === "/start.png";
+          const incoming = Object.assign(Readable.from(redirect ? [] : [makeTinyPng()]), {
+            statusCode: redirect ? 302 : 200,
+            headers: redirect ? { location: "https://next.example.invalid/image.png" } : {},
+          });
+          onResponse(incoming as unknown as IncomingMessage);
+        });
+      });
+      return request as unknown as ClientRequest;
+    }) as typeof https.get);
+    const api = vi.spyOn(globalThis, "fetch").mockImplementation(async () => Response.json({
+      data: [{ url: "https://cdn.example.invalid/image.png" }],
+    }));
+    const request = { baseUrl: "https://api.openai.com/v1", apiKey: "fixture-key", prompt: "test image" };
+    try {
+      await expect(generateImageWithOpenAiCompat(request)).resolves.toMatchObject({ mediaType: "image/png" });
+      expect(attemptedConnections).toHaveBeenCalledExactlyOnceWith("cdn.example.invalid", [publicAddress]);
+      expect(lookup).toHaveBeenCalledTimes(1);
+      api.mockResolvedValueOnce(Response.json({ data: [{ url: "https://cdn.example.invalid/start.png" }] }));
+      await expect(generateImageWithOpenAiCompat(request)).rejects.toThrow(/did not resolve to an allowed address/);
+      expect(attemptedConnections).toHaveBeenCalledTimes(2);
+      expect(lookup.mock.calls.map(([host]) => host)).toEqual([
+        "cdn.example.invalid", "cdn.example.invalid", "next.example.invalid",
+      ]);
+      expect(api).toHaveBeenCalledTimes(2);
+    } finally {
+      api.mockRestore();
+      get.mockRestore();
+      lookup.mockRestore();
+    }
+  });
+
+  it("redacts credentials before truncating media provider diagnostics", async () => {
+    const apiKey = "fixtureOpaqueTokenWithNoProviderPrefix";
+    const detail = (length: number) => "x".repeat(length - 23) + " " + apiKey;
+    const base = { apiKey, prompt: "test image" };
+    const compat = generateImageWithOpenAiCompat({
+      ...base,
+      baseUrl: "https://api.openai.com/v1",
+      fetchImpl: async () => Response.json({ error: { message: detail(400) } }, { status: 401 }),
+    });
+    const geminiHttp = generateImageWithGemini({
+      ...base,
+      fetchImpl: async () => new Response(detail(400), { status: 401 }),
+    });
+    const geminiNoImage = generateImageWithGemini({
+      ...base,
+      fetchImpl: async () => Response.json({ candidates: [{ content: { parts: [{ text: detail(200) }] } }] }),
+    });
+    const results = await Promise.allSettled([compat, geminiHttp, geminiNoImage]);
+    for (const result of results) {
+      expect(result.status).toBe("rejected");
+      if (result.status !== "rejected") continue;
+      expect(result.reason.message).toContain("[REDACTED_SECRET]");
+      expect(result.reason.message).not.toContain("fixtureOpaqueToken");
     }
   });
 });

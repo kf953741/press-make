@@ -4,6 +4,8 @@ import { defineTool, type ToolDefinition } from "@earendil-works/pi-coding-agent
 import {
   KITBASH_RECIPES,
   assessGlbRuntimeIntake,
+  decodeImageRgba,
+  encodePngRgba,
   MAX_MEDIA_FILE_BYTES,
   MAX_MODEL3D_FILE_BYTES,
   findModel3dSlotsAtPath,
@@ -15,6 +17,9 @@ import {
   materializeArtKitFiles,
   processActorGlbInWorkspace,
   proceduralGlbProvenance,
+  reconcileWrittenImages,
+  removeBackgroundRgba,
+  WorkspaceFileHashConflictError,
   type KitbashRecipe,
   type RestrictedWorkspaceOps,
 } from "@pressmake/core";
@@ -43,12 +48,15 @@ import {
   type ArtDirection,
   type AudioAssetGenerationOutcome,
   type BriefFidelityPolicy,
+  type ImageAssetGenerationOutcome,
   type MediaAssetOperationResult,
+  type MediaJobCollectionOptions,
   type MediaOperationKind,
   type ExecutionPlanProposal,
   type Model3dGenerationOutcome,
   type MultiSeedSimulationReport,
   type SimulationScenario,
+  type SpeechAssetGenerationOutcome,
   type Prop3DPresetId,
   type TtsGenerationResult,
   type TtsSpeakerSpec,
@@ -58,6 +66,7 @@ import {
 import { computeCanonicalFingerprint, sha256Hex } from "@pressmake/protocol/node";
 import { convertBlendToGlb, discoverBlenderCli } from "./blender-tools.js";
 import { sniffImageMediaType } from "./codex/images.js";
+import type { MediaJobReadyNotice } from "./media-background-jobs.js";
 import { redactMediaProviderText } from "./media-network.js";
 import { snapVoxaExportPolycount } from "./voxa-mcp.js";
 import {
@@ -81,6 +90,22 @@ import {
   resolveUnifiedToolDispatch,
   type HostToolSurface,
 } from "./unified-tools.js";
+
+/**
+ * Maximum explicit per-call wait window for coding-agent media tools (90s leaves ample
+ * headroom inside 180s external MCP client deadlines for local verification & writes).
+ */
+export const MAX_AGENT_MEDIA_WAIT_SECONDS = 90;
+export const DEFAULT_AGENT_MEDIA_WAIT_BUDGET_MS = MAX_AGENT_MEDIA_WAIT_SECONDS * 1000;
+/** Per-kind submit wait defaults: 3D returns immediately after local queue commit; fast media keeps a brief grace window. */
+export const DEFAULT_MEDIA_SUBMIT_WAIT_SECONDS: Record<MediaOperationKind, number> = {
+  model3d: 0,
+  music: 5,
+  image: 15,
+  sfx: 15,
+  speech: 15,
+};
+export const DEFAULT_MEDIA_RESUME_WAIT_SECONDS = 0;
 
 export interface CandidatePlaytestToolOutput {
   reviewContext?: {
@@ -203,6 +228,7 @@ export interface UnifiedHostPlaySessionOutput {
 }
 
 export interface UnifiedHostGenerateImageArgs {
+  operationId?: string;
   prompt: string;
   providerId?: string;
   modelId?: string;
@@ -211,8 +237,11 @@ export interface UnifiedHostGenerateImageArgs {
   referenceImages?: Array<{
     dataBase64: string;
     mediaType?: "image/png" | "image/jpeg" | "image/webp";
+    role?: "style-reference" | "concept-mockup" | "character-sheet" | "edit-source";
   }>;
+  collectionOptions?: MediaJobCollectionOptions;
   signal?: AbortSignal;
+  waitBudgetMs?: number;
 }
 
 export interface UnifiedHostGenerateImageOutput {
@@ -224,13 +253,16 @@ export interface UnifiedHostGenerateImageOutput {
 }
 
 export interface UnifiedHostGenerateTtsArgs {
+  operationId?: string;
   text: string;
   providerId?: string;
   voice?: string;
   stylePrompt?: string;
   model?: string;
   speakers?: TtsSpeakerSpec[];
+  collectionOptions?: MediaJobCollectionOptions;
   signal?: AbortSignal;
+  waitBudgetMs?: number;
 }
 
 export interface UnifiedHostGenerateSfxArgs {
@@ -242,7 +274,9 @@ export interface UnifiedHostGenerateSfxArgs {
   promptInfluence?: number;
   loop?: boolean;
   preset?: AudioPresetId;
+  collectionOptions?: MediaJobCollectionOptions;
   signal?: AbortSignal;
+  waitBudgetMs?: number;
 }
 
 export interface UnifiedHostGenerateMusicArgs {
@@ -253,7 +287,9 @@ export interface UnifiedHostGenerateMusicArgs {
   durationSec?: number;
   instrumental?: boolean;
   loop?: boolean;
+  collectionOptions?: MediaJobCollectionOptions;
   signal?: AbortSignal;
+  waitBudgetMs?: number;
 }
 
 export interface UnifiedHostGenerateModel3dArgs {
@@ -270,7 +306,9 @@ export interface UnifiedHostGenerateModel3dArgs {
   texture?: boolean;
   pbr?: boolean;
   rig?: boolean;
+  collectionOptions?: MediaJobCollectionOptions;
   signal?: AbortSignal;
+  waitBudgetMs?: number;
 }
 
 export interface UnifiedHostToolCallbacks {
@@ -290,13 +328,26 @@ export interface UnifiedHostToolCallbacks {
     candidateWorkspaceDir: string;
     signal?: AbortSignal;
   }) => Promise<MultiSeedSimulationReport>;
-  generateImage?: (args: UnifiedHostGenerateImageArgs) => Promise<UnifiedHostGenerateImageOutput>;
-  generateTts?: (args: UnifiedHostGenerateTtsArgs) => Promise<TtsGenerationResult>;
+  generateImage?: (
+    args: UnifiedHostGenerateImageArgs,
+  ) => Promise<UnifiedHostGenerateImageOutput | ImageAssetGenerationOutcome>;
+  generateTts?: (
+    args: UnifiedHostGenerateTtsArgs,
+  ) => Promise<TtsGenerationResult | SpeechAssetGenerationOutcome>;
   generateSfx?: (args: UnifiedHostGenerateSfxArgs) => Promise<AudioAssetGenerationOutcome>;
   generateMusic?: (args: UnifiedHostGenerateMusicArgs) => Promise<AudioAssetGenerationOutcome>;
   generateModel3d?: (args: UnifiedHostGenerateModel3dArgs) => Promise<Model3dGenerationOutcome>;
   mediaOperationScope?: string;
-  resumeMediaOperation?: (kind: MediaOperationKind, operationId: string, signal?: AbortSignal) => Promise<MediaAssetOperationResult>;
+  /** Read the original destination and intake options after the durable operation has resolved. */
+  getMediaCollectionOptions?: (kind: MediaOperationKind, operationId: string) => MediaJobCollectionOptions | null;
+  resumeMediaOperation?: (
+    kind: MediaOperationKind,
+    operationId: string,
+    signal?: AbortSignal,
+    opts?: { waitBudgetMs?: number },
+  ) => Promise<MediaAssetOperationResult>;
+  /** Drain redacted background media completion notices scoped to the active project/turn. */
+  drainMediaReadyNotices?: () => readonly MediaJobReadyNotice[];
   libraryRoots?: readonly string[];
   onQuestionnaire?: (q: TurnQuestionnaire) => void;
   onPlanProposed?: (p: ExecutionPlanProposal) => void;
@@ -313,6 +364,10 @@ export interface UnifiedHostToolContext {
   baselineArtDirection?: ArtDirection | null;
   userPrompt?: string;
   signal?: AbortSignal;
+  /** Enable per-kind async submit/resume wait defaults (0s 3D, 5s music, 15s image/sfx/speech, 0s resume). */
+  mediaAsyncDefaults?: boolean;
+  /** Optional explicit ceiling/override wait budget in ms. */
+  mediaWaitBudgetMs?: number;
   callbacks?: UnifiedHostToolCallbacks;
 }
 
@@ -320,6 +375,8 @@ export interface UnifiedHostToolResult {
   ok: boolean;
   text: string;
   images?: Array<{ dataUrl: string; mediaType: "image/png" | "image/jpeg" | "image/webp" }>;
+  /** Extra bounded notification text blocks appended AFTER primary content so content[0].text stays pure JSON. */
+  notices?: string[];
   details?: Record<string, unknown>;
 }
 
@@ -352,7 +409,7 @@ function asRecord(val: unknown): Record<string, unknown> | undefined {
     : undefined;
 }
 
-function normalizeDirectorSpecInput(raw: unknown): {
+export function normalizeDirectorSpecInput(raw: unknown): {
   openingShot?: string;
   paletteAndLighting?: string;
   landmarksAndLife?: string[];
@@ -532,6 +589,60 @@ const mediaOperationProperty = {
   description: "Stable operation ID from a previous response. Reuse it for the same request after a verified rejection.",
 };
 
+const mediaWaitSecondsProperty = {
+  type: "number",
+  minimum: 0,
+  maximum: MAX_AGENT_MEDIA_WAIT_SECONDS,
+  description:
+    `Optional wait window in seconds (0..${MAX_AGENT_MEDIA_WAIT_SECONDS}). ` +
+    "0 returns immediately after local queue acceptance or performs an instant non-blocking check on resume_media. " +
+    "Defaults: 0s for generate_3d_model, 5s for music, 15s for image/sfx/speech, and 0s for resume_media.",
+};
+
+function resolveMediaWaitBudgetMs(
+  ctx: UnifiedHostToolContext,
+  rawWaitSeconds: unknown,
+  defaultSeconds: number,
+): number | undefined {
+  if (rawWaitSeconds !== undefined) {
+    if (
+      typeof rawWaitSeconds !== "number" ||
+      !Number.isFinite(rawWaitSeconds) ||
+      rawWaitSeconds < 0 ||
+      rawWaitSeconds > MAX_AGENT_MEDIA_WAIT_SECONDS
+    ) {
+      throw new Error(`waitSeconds must be a number between 0 and ${MAX_AGENT_MEDIA_WAIT_SECONDS}`);
+    }
+    const requestedMs = Math.round(rawWaitSeconds * 1000);
+    return ctx.mediaWaitBudgetMs !== undefined
+      ? Math.min(requestedMs, Math.max(0, ctx.mediaWaitBudgetMs))
+      : requestedMs;
+  }
+  if (ctx.mediaAsyncDefaults) {
+    const defaultMs = Math.round(defaultSeconds * 1000);
+    return ctx.mediaWaitBudgetMs !== undefined
+      ? Math.min(defaultMs, Math.max(0, ctx.mediaWaitBudgetMs))
+      : defaultMs;
+  }
+  return ctx.mediaWaitBudgetMs;
+}
+
+async function captureDestinationBaseHash(
+  ctx: UnifiedHostToolContext,
+  outputPath: string,
+): Promise<string | null> {
+  try {
+    const existing = await ctx.ops.readBytes(outputPath, {
+      maxFileBytes: MAX_MODEL3D_FILE_BYTES,
+      ...(ctx.signal ? { signal: ctx.signal } : {}),
+    });
+    return sha256Hex(existing);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+    return null;
+  }
+}
+
 function mediaOperationId(ctx: UnifiedHostToolContext, kind: MediaOperationKind, outputPath: string, explicitId: unknown): string {
   if (explicitId !== undefined) return MediaOperationIdSchema.parse(explicitId);
   const scope = ctx.callbacks?.mediaOperationScope ?? ctx.baseSourceRev ?? ctx.workspaceDir;
@@ -540,10 +651,78 @@ function mediaOperationId(ctx: UnifiedHostToolContext, kind: MediaOperationKind,
 
 function mediaToolOutputPath(value: unknown, kind: MediaOperationKind): string {
   const outputPath = assertTrackedSourcePath(assertSafeRelativePosixPath(String(value ?? "").trim()));
-  if (kind === "model3d" ? !/\.glb$/i.test(outputPath) : !/\.(?:mp3|wav)$/i.test(outputPath)) {
-    throw new Error(kind === "model3d" ? "outputPath must end with .glb" : "outputPath must end with .wav or .mp3");
+  if (kind === "model3d") {
+    if (!/\.glb$/i.test(outputPath)) throw new Error("outputPath must end with .glb");
+    return outputPath;
+  }
+  if (kind === "image") {
+    if (!/\.(?:png|jpe?g|webp)$/i.test(outputPath)) {
+      throw new Error("outputPath must end with .png, .jpg, .jpeg, or .webp");
+    }
+    return outputPath;
+  }
+  if (!/\.(?:mp3|wav)$/i.test(outputPath)) {
+    throw new Error("outputPath must end with .wav or .mp3");
   }
   return outputPath;
+}
+
+function normalizeImageCallbackOutcome(
+  raw: UnifiedHostGenerateImageOutput | ImageAssetGenerationOutcome,
+  meta: { appliedArtDirection?: boolean; transparentBackground?: boolean },
+): ImageAssetGenerationOutcome {
+  if ("outcome" in raw) {
+    if (raw.outcome === "completed") {
+      return {
+        ...raw,
+        ...(raw.appliedArtDirection === undefined && meta.appliedArtDirection !== undefined
+          ? { appliedArtDirection: meta.appliedArtDirection }
+          : {}),
+        ...(raw.transparentBackground === undefined && meta.transparentBackground !== undefined
+          ? { transparentBackground: meta.transparentBackground }
+          : {}),
+      };
+    }
+    return raw;
+  }
+  return {
+    outcome: "completed",
+    ...raw,
+    ...(meta.appliedArtDirection !== undefined ? { appliedArtDirection: meta.appliedArtDirection } : {}),
+    ...(meta.transparentBackground !== undefined ? { transparentBackground: meta.transparentBackground } : {}),
+  };
+}
+
+function normalizeSpeechCallbackOutcome(
+  raw: TtsGenerationResult | SpeechAssetGenerationOutcome,
+): SpeechAssetGenerationOutcome {
+  if ("outcome" in raw) return raw;
+  return { outcome: "completed", ...raw };
+}
+
+function formatMediaReadyNoticeText(
+  notices: readonly MediaJobReadyNotice[],
+  toolSurface: HostToolSurface | undefined,
+): string {
+  const lines = ["[Background media update]"];
+  for (const item of notices) {
+    const target = item.outputPath ? JSON.stringify(item.outputPath) : `operationId=${JSON.stringify(item.operationId)}`;
+    if (item.outcome === "completed") {
+      const output = item.outputPath ? JSON.stringify(item.outputPath) : "<new workspace path matching the media format>";
+      const collectCall =
+        toolSurface === "legacy"
+          ? `pressmake_resume_media_operation(kind: "${item.kind}", operationId: "${item.operationId}", outputPath: ${output}, waitSeconds: 0)`
+          : `pressmake_asset(action: "resume_media", kind: "${item.kind}", operationId: "${item.operationId}", outputPath: ${output}, waitSeconds: 0)`;
+      lines.push(
+        `- READY ${item.kind} ${target} (${item.provider}/${item.model}). Collect immediately with ${collectCall}.`,
+      );
+    } else {
+      lines.push(
+        `- ${item.outcome.toUpperCase()} ${item.kind} ${target} (operationId: "${item.operationId}"): ${item.errorMessage ?? "Check with resume_media."}`,
+      );
+    }
+  }
+  return lines.join("\n");
 }
 
 const assetProfileProperty = {
@@ -578,10 +757,75 @@ async function finishMediaTool(
   outputPath: string,
   operationId: string,
   run: () => Promise<MediaAssetOperationResult>,
-  modelIntake?: ReturnType<typeof modelIntakeOptions> & { requestedPolycount?: number },
+  opts?: {
+    isResume?: boolean;
+    modelIntake?: ReturnType<typeof modelIntakeOptions> & {
+      requestedPolycount?: number;
+      explicitUsage?: boolean;
+      explicitProfile?: boolean;
+      explicitMaxTriangles?: boolean;
+    };
+    imageOptions?: {
+      transparentBackground?: boolean;
+      appliedArtDirection?: boolean;
+    };
+  },
 ): Promise<UnifiedHostToolResult> {
+  let kind: MediaOperationKind | undefined;
   try {
     const result = await run();
+    kind = result.kind;
+    const getCollectionOptions = ctx.callbacks?.getMediaCollectionOptions;
+    const persistedOpts = !opts?.isResume && getCollectionOptions && result.result.outcome === "completed"
+      ? getCollectionOptions(kind, operationId)
+      : result.collectionOptions;
+    const intakeInput = opts?.modelIntake;
+    const maxTriangles = opts?.isResume && intakeInput?.explicitMaxTriangles
+      ? intakeInput.maxTriangles : persistedOpts?.maxGameTriangles ?? intakeInput?.maxTriangles;
+    const requestedPolycount = persistedOpts?.requestedPolycount ?? intakeInput?.requestedPolycount;
+    const modelIntake =
+      result.kind === "model3d"
+        ? {
+            usage:
+              opts?.isResume && intakeInput?.explicitUsage
+                ? intakeInput.usage
+                : (persistedOpts?.assetUsage ?? intakeInput?.usage ?? "realtime"),
+            profile:
+              opts?.isResume && intakeInput?.explicitProfile
+                ? intakeInput.profile
+                : (persistedOpts?.assetProfile ?? intakeInput?.profile ?? "static"),
+            maxTriangles,
+            requestedPolycount,
+          }
+        : undefined;
+
+    if (result.result.outcome === "pending") {
+      const elapsedMs = "elapsedMs" in result.result ? result.result.elapsedMs : undefined;
+      const progressPct = "progressPct" in result.result ? result.result.progressPct : undefined;
+      const remoteId = "providerJobId" in result.result ? result.result.providerJobId : undefined;
+      const resumeUsageHint = modelIntake?.usage === "source" ? `, assetUsage: "source"` : "";
+      const resumeCall =
+        ctx.toolSurface === "legacy"
+          ? `pressmake_resume_media_operation(kind: "${result.kind}", operationId: "${operationId}", outputPath: "${outputPath}"${resumeUsageHint}, waitSeconds: 0)`
+          : `pressmake_asset(action: "resume_media", kind: "${result.kind}", operationId: "${operationId}", outputPath: "${outputPath}"${resumeUsageHint}, waitSeconds: 0)`;
+      const summary = {
+        operationId,
+        outputPath,
+        kind: result.kind,
+        outcome: "pending" as const,
+        workspaceFileWritten: false,
+        provider: redactMediaProviderText(result.result.provider),
+        model: redactMediaProviderText(result.result.model),
+        ...(remoteId ? { providerJobId: redactMediaProviderText(remoteId) } : {}),
+        ...(progressPct !== undefined ? { progressPct } : {}),
+        ...(elapsedMs !== undefined ? { elapsedSec: Math.max(0, Math.round(elapsedMs / 1000)) } : {}),
+        nextStep:
+          `Accepted and running in the host background under this operationId (do NOT resubmit a duplicate job and do NOT immediately spin-loop resume_media). ` +
+          `Continue implementing game code, scenes, and UI with clean fallback handling now; then call ${resumeCall} before first use and before pressmake_verify (pass waitSeconds: 30..90 only once this asset is the sole remaining blocker).`,
+      };
+      return { ok: true, text: JSON.stringify(summary, null, 2), details: summary };
+    }
+
     if (result.result.outcome !== "completed") {
       const message = "errorMessage" in result.result ? result.result.errorMessage : undefined;
       const voxaDisabled = result.kind === "model3d" && isVoxaGenerationFeatureDisabled(message);
@@ -590,7 +834,7 @@ async function finishMediaTool(
       const downloadFailed = result.kind === "model3d" && result.result.outcome === "unknown_outcome" &&
         message?.startsWith("Failed to download 3D GLB artifact");
       const summary = {
-        operationId, outputPath, outcome: result.result.outcome,
+        operationId, outputPath, kind: result.kind, outcome: result.result.outcome,
         ...(voxaDisabled ? {
           blockedBy: "provider_generation_disabled",
           nextStep: "Voxa3D connection/auth can work while generation is disabled. Keep the existing operation ID for reconciliation. Do not submit again, switch provider, or claim that a fallback was generated by Voxa3D.",
@@ -607,64 +851,221 @@ async function finishMediaTool(
       };
       return { ok: false, text: JSON.stringify(summary, null, 2), details: summary };
     }
+
+    const expectedBaseHash = persistedOpts?.outputPath?.toLowerCase() === outputPath.toLowerCase()
+      ? persistedOpts.expectedOutputBaseHash ?? null
+      : null;
+    const writeMediaBytes = (bytes: Buffer, maxFileBytes = MAX_MEDIA_FILE_BYTES) =>
+      ctx.ops.writeBytes(outputPath, bytes, {
+        maxFileBytes,
+        expectedBaseHash,
+        ...(ctx.signal ? { signal: ctx.signal } : {}),
+      });
+
+    if (result.kind === "image") {
+      const generated = result.result;
+      const rawBytes = Buffer.from(generated.bytesBase64, "base64");
+      if (!rawBytes.byteLength) throw new Error("Image generator returned empty bytes");
+      const extension = generated.mediaType === "image/jpeg" ? /\.jpe?g$/i
+        : generated.mediaType === "image/webp" ? /\.webp$/i : /\.png$/i;
+      if (!extension.test(outputPath)) {
+        throw new Error(`Image provider returned ${generated.mediaType}; collect with a matching outputPath via resume_media`);
+      }
+      const transparentBackground =
+        persistedOpts?.transparentBackground ??
+        opts?.imageOptions?.transparentBackground ??
+        generated.transparentBackground;
+      const appliedArtDirection =
+        persistedOpts?.appliedArtDirection ??
+        opts?.imageOptions?.appliedArtDirection ??
+        generated.appliedArtDirection ??
+        false;
+      let finalBuf: Buffer = rawBytes;
+      let backgroundRemoved = false;
+      if (transparentBackground === true && generated.mediaType === "image/png") {
+        // Process alpha removal in memory before publishing so raw un-removed bytes never land in workspace.
+        // Fall back to raw provider PNG if an exotic PNG color encoding cannot be decoded locally.
+        try {
+          const decoded = decodeImageRgba(rawBytes);
+          finalBuf = Buffer.from(encodePngRgba(removeBackgroundRgba(decoded, {})));
+          backgroundRemoved = true;
+        } catch {
+          finalBuf = rawBytes;
+          backgroundRemoved = false;
+        }
+      }
+      await writeMediaBytes(finalBuf);
+      await reconcileWrittenImages(ctx.ops, [outputPath], ctx.signal).catch(() => {});
+      const rawDataUrl = `data:${generated.mediaType};base64,${finalBuf.toString("base64")}`;
+      const compactUrl = downscalePngDataUrlForAi(rawDataUrl, 512);
+      const parsedPreview = parseImageDataUrl(compactUrl);
+      const summary = {
+        operationId,
+        outputPath,
+        kind: "image" as const,
+        outcome: "completed" as const,
+        mediaType: generated.mediaType,
+        bytes: finalBuf.byteLength,
+        sha256: sha256Hex(finalBuf),
+        provider: redactMediaProviderText(generated.provider),
+        model: redactMediaProviderText(generated.model),
+        appliedArtDirection,
+        ...(backgroundRemoved ? { backgroundRemoved: true } : {}),
+        ...(generated.providerJobId ? { providerJobId: redactMediaProviderText(generated.providerJobId) } : {}),
+      };
+      return {
+        ok: true,
+        text: JSON.stringify(summary, null, 2),
+        ...(parsedPreview
+          ? { images: [{ dataUrl: parsedPreview.dataUrl, mediaType: parsedPreview.mediaType }] }
+          : {}),
+        details: summary,
+      };
+    }
+
+    if (result.kind === "speech") {
+      const generated = result.result;
+      const mediaType = generated.mediaType;
+      if (mediaType === "audio/wav" && !/\.wav$/i.test(outputPath)) {
+        throw new Error(
+          `Speech provider returned audio/wav, so outputPath must end with .wav (got "${outputPath}"); use a matching outputPath with pressmake_resume_media_operation`,
+        );
+      }
+      if (mediaType === "audio/mpeg" && !/\.mp3$/i.test(outputPath)) {
+        throw new Error(
+          `Speech provider returned audio/mpeg, so outputPath must end with .mp3 (got "${outputPath}"); use a matching outputPath with pressmake_resume_media_operation`,
+        );
+      }
+      const audioBytes = Buffer.from(generated.bytesBase64, "base64");
+      if (!audioBytes.byteLength) throw new Error("TTS generator returned empty audio bytes");
+      await writeMediaBytes(audioBytes);
+      const summary = {
+        operationId,
+        outputPath,
+        kind: "speech" as const,
+        outcome: "completed" as const,
+        mediaType,
+        provider: redactMediaProviderText(generated.provider),
+        durationSec: generated.durationSec,
+        sampleRate: generated.sampleRate,
+        voice: redactMediaProviderText(generated.voice),
+        model: redactMediaProviderText(generated.model),
+        bytes: audioBytes.byteLength,
+        sha256: sha256Hex(audioBytes),
+        ...(generated.providerJobId ? { providerJobId: redactMediaProviderText(generated.providerJobId) } : {}),
+      };
+      return { ok: true, text: JSON.stringify(summary, null, 2), details: summary };
+    }
+
+    if (result.kind === "sfx" || result.kind === "music") {
+      const generated = result.result;
+      const mediaType = generated.mediaType;
+      if (mediaType === "audio/wav" && !/\.wav$/i.test(outputPath)) {
+        throw new Error(
+          `Provider returned audio/wav, so outputPath must end with .wav (got "${outputPath}"); use a matching outputPath with pressmake_resume_media_operation`,
+        );
+      }
+      if (mediaType === "audio/mpeg" && !/\.mp3$/i.test(outputPath)) {
+        throw new Error(
+          `Provider returned audio/mpeg, so outputPath must end with .mp3 (got "${outputPath}"); use a matching outputPath with pressmake_resume_media_operation`,
+        );
+      }
+      const bytes = Buffer.from(generated.bytesBase64, "base64");
+      if (!bytes.byteLength) throw new Error("Media generator returned empty bytes");
+      await writeMediaBytes(bytes);
+      const summary = {
+        operationId,
+        outputPath,
+        kind: result.kind,
+        outcome: "completed" as const,
+        mediaType,
+        bytes: bytes.byteLength,
+        sha256: sha256Hex(bytes),
+        provider: redactMediaProviderText(generated.provider),
+        model: redactMediaProviderText(generated.model),
+        durationSec: generated.durationSec,
+        sampleRate: generated.sampleRate,
+      };
+      return { ok: true, text: JSON.stringify(summary, null, 2), details: summary };
+    }
+
+    if (result.kind !== "model3d") {
+      throw new Error(`Unsupported media operation kind: ${String((result as { kind?: unknown }).kind)}`);
+    }
+    if (modelIntake?.usage === "source" && !outputPath.startsWith("art-source/")) {
+      throw new Error("Offline GLB source outputs must be in art-source/, outside the packaged assets/ tree");
+    }
     const generated = result.result;
     const mediaType = generated.mediaType;
-    if ((mediaType === "audio/wav" && !/\.wav$/i.test(outputPath)) ||
-        (mediaType === "audio/mpeg" && !/\.mp3$/i.test(outputPath))) {
-      throw new Error(`Provider returned ${mediaType}; use a matching outputPath with pressmake_resume_media_operation`);
-    }
-    const bytes = "bytes" in generated ? Buffer.from(generated.bytes) : Buffer.from(generated.bytesBase64, "base64");
+    const bytes = Buffer.from(generated.bytes);
     if (!bytes.byteLength) throw new Error("Media generator returned empty bytes");
-    const report = "providerJobId" in generated ? inspectGlbBuffer(bytes) : undefined;
-    if (report && (!report.valid || !report.selfContained)) {
+    const report = inspectGlbBuffer(bytes);
+    if (!report.valid || !report.selfContained) {
       throw new Error("Generated model must be a valid, self-contained GLB");
     }
-    const isVoxa = result.kind === "model3d" && generated.provider.trim().toLowerCase() === "voxa3d";
-    if (report && report.triangleCount < 1) throw new Error("Generated GLB has no drawable triangles");
-    const maxTriangles = modelIntake?.maxTriangles ?? (isVoxa && modelIntake?.requestedPolycount
-      ? Math.ceil(snapVoxaExportPolycount(modelIntake.requestedPolycount) * 1.2) : undefined);
-    const readiness = report ? assessGlbRuntimeIntake(bytes, {
+    const isVoxa = generated.provider.trim().toLowerCase() === "voxa3d";
+    if (report.triangleCount < 1) throw new Error("Generated GLB has no drawable triangles");
+    const runtimeTriangleLimit =
+      modelIntake?.maxTriangles ??
+      (isVoxa && modelIntake?.requestedPolycount
+        ? Math.ceil(snapVoxaExportPolycount(modelIntake.requestedPolycount) * 1.2)
+        : undefined);
+    const readiness = assessGlbRuntimeIntake(bytes, {
       inspection: report,
       ...(modelIntake ? { profile: modelIntake.profile } : {}),
-      ...(maxTriangles === undefined ? {} : { maxTriangles }),
-    }) : undefined;
-    if (readiness?.status === "source-only" && modelIntake?.usage === "realtime") {
+      ...(runtimeTriangleLimit === undefined ? {} : { maxTriangles: runtimeTriangleLimit }),
+    });
+    if (readiness.status === "source-only" && modelIntake?.usage === "realtime") {
       const budget = readiness.issues.includes("triangle-budget") || readiness.issues.includes("byte-budget");
       const summary = {
-        operationId, outcome: budget ? "game_asset_budget_rejected" : "game_asset_role_rejected",
+        operationId,
+        outcome: budget ? "game_asset_budget_rejected" : "game_asset_role_rejected",
         provider: redactMediaProviderText(generated.provider),
-        providerResultRetained: true, workspaceFileWritten: false,
-        triangles: readiness.actual.triangles, maxTriangles: readiness.budget.triangles,
-        bytes: bytes.byteLength, maxBytes: readiness.budget.bytes, readiness,
-        nextStep: "Generation completed, but this GLB does not meet the requested runtime contract. Do not resubmit the paid generation. Recover the same operation with assetUsage=source under art-source/. Optimize excess geometry/bytes, rig the character, or use a separate articulated wheel donor as applicable. Reinspect before adopting; verify pose/visibility/animation and frame time in the real scene.",
+        providerResultRetained: true,
+        workspaceFileWritten: false,
+        triangles: readiness.actual.triangles,
+        maxTriangles: readiness.budget.triangles,
+        bytes: bytes.byteLength,
+        maxBytes: readiness.budget.bytes,
+        readiness,
+        nextStep:
+          "Generation completed, but this GLB does not meet the requested runtime contract. Do not resubmit the paid generation. Recover the same operation with assetUsage=source under art-source/. Optimize excess geometry/bytes, rig the character, or use a separate articulated wheel donor as applicable. Reinspect before adopting; verify pose/visibility/animation and frame time in the real scene.",
       };
       return { ok: false, text: JSON.stringify(summary, null, 2), details: summary };
     }
-    ctx.signal?.throwIfAborted();
-    const maxFileBytes = result.kind === "model3d" ? MAX_MODEL3D_FILE_BYTES : MAX_MEDIA_FILE_BYTES;
-    await ctx.ops.writeBytes(outputPath, bytes, {
-      maxFileBytes,
-      ...(ctx.signal ? { signal: ctx.signal } : {}),
-    });
+    await writeMediaBytes(bytes, MAX_MODEL3D_FILE_BYTES);
     const summary = {
-      operationId, outputPath, mediaType, bytes: bytes.byteLength,
+      operationId,
+      outputPath,
+      kind: result.kind,
+      outcome: "completed" as const,
+      mediaType,
+      bytes: bytes.byteLength,
       provider: redactMediaProviderText(generated.provider),
       model: redactMediaProviderText(generated.model),
       ...(modelIntake ? { assetUsage: modelIntake.usage, runtimeVisualReviewRequired: true } : {}),
-      ...(readiness ? { readiness } : {}),
-      ...("providerJobId" in generated ? {
-        providerJobId: redactMediaProviderText(generated.providerJobId),
-        sha256: sha256Hex(bytes),
-        report: report && {
-          ...report,
-          ...(report.generator ? { generator: redactMediaProviderText(report.generator) } : {}),
-        },
-      } : {
-        durationSec: generated.durationSec, sampleRate: generated.sampleRate,
-      }),
+      readiness,
+      ...(generated.providerJobId ? { providerJobId: redactMediaProviderText(generated.providerJobId) } : {}),
+      sha256: sha256Hex(bytes),
+      report: {
+        ...report,
+        ...(report.generator ? { generator: redactMediaProviderText(report.generator) } : {}),
+      },
     };
     return { ok: true, text: JSON.stringify(summary, null, 2), details: summary };
   } catch (err) {
+    if (err instanceof WorkspaceFileHashConflictError) {
+      const conflict = {
+        operationId,
+        outputPath,
+        kind,
+        outcome: "destination_modified_conflict",
+        providerResultRetained: true,
+        workspaceFileWritten: false,
+        nextStep: "Collect the same operation with resume_media into a new outputPath to preserve the existing workspace changes.",
+      };
+      return { ok: false, text: JSON.stringify(conflict, null, 2), details: conflict };
+    }
     const summary = {
       operationId,
       errorMessage: redactMediaProviderText(err instanceof Error ? err.message : String(err)),
@@ -1263,6 +1664,8 @@ export function buildCodexDynamicToolSpecs<T extends ToolAvailability>(ctx: T): 
             type: "string",
             description: "Workspace-relative image path ending in .png, .jpg, .jpeg, or .webp",
           },
+          operationId: mediaOperationProperty,
+          waitSeconds: mediaWaitSecondsProperty,
           providerId: {
             type: "string",
             description: "Optional connected image provider ID override (defaults to creator's configured image provider)",
@@ -1300,6 +1703,8 @@ export function buildCodexDynamicToolSpecs<T extends ToolAvailability>(ctx: T): 
             type: "string",
             description: "Workspace-relative .wav or .mp3 output path (e.g. assets/audio/voice_intro.wav)",
           },
+          operationId: mediaOperationProperty,
+          waitSeconds: mediaWaitSecondsProperty,
           providerId: {
             type: "string",
             description: "Optional connected speech provider ID override (defaults to creator's configured speech provider)",
@@ -1347,6 +1752,7 @@ export function buildCodexDynamicToolSpecs<T extends ToolAvailability>(ctx: T): 
           prompt: { type: "string", description: "Description of the sound effect to synthesize" },
           outputPath: { type: "string", description: "Workspace-relative .mp3 or .wav output path" },
           operationId: mediaOperationProperty,
+          waitSeconds: mediaWaitSecondsProperty,
           providerId: { type: "string" },
           modelId: { type: "string" },
           durationSec: { type: "number", minimum: 0.5, maximum: 30 },
@@ -1371,6 +1777,7 @@ export function buildCodexDynamicToolSpecs<T extends ToolAvailability>(ctx: T): 
           prompt: { type: "string", description: "Mood, genre, and instrumentation of the music track" },
           outputPath: { type: "string", description: "Workspace-relative .mp3 or .wav output path" },
           operationId: mediaOperationProperty,
+          waitSeconds: mediaWaitSecondsProperty,
           providerId: { type: "string" },
           modelId: { type: "string" },
           durationSec: { type: "number", minimum: 3, maximum: 180 },
@@ -1387,13 +1794,14 @@ export function buildCodexDynamicToolSpecs<T extends ToolAvailability>(ctx: T): 
       type: "function",
       name: "pressmake_generate_3d_model",
       description:
-        "Generate a PBR glTF 2.0 binary (.glb) 3D model via the configured 3D provider (Voxa 3D MCP, Tripo 3D v3, or Meshy) with durable job tracking, then inspect and save into the candidate workspace.",
+        "Generate a PBR glTF 2.0 binary (.glb) 3D model via the configured 3D provider with durable host-managed background execution. Defaults to waitSeconds=0 (queues durably and returns outcome='pending' immediately so you can code while it runs; collect via pressmake_resume_media_operation).",
       inputSchema: {
         type: "object",
         properties: {
           prompt: { type: "string", description: "Detailed description of the 3D prop/character to generate" },
           outputPath: { type: "string", description: "Workspace-relative .glb output path (e.g. assets/models/hero.glb)" },
           operationId: mediaOperationProperty,
+          waitSeconds: mediaWaitSecondsProperty,
           providerId: { type: "string" },
           modelId: { type: "string" },
           mode: { type: "string", enum: ["text-to-3d", "image-to-3d"] },
@@ -1404,6 +1812,7 @@ export function buildCodexDynamicToolSpecs<T extends ToolAvailability>(ctx: T): 
           assetUsage: { type: "string", enum: ["realtime", "source"], description: "Default realtime checks the actual game asset. Source writes under art-source/ for offline cleanup, not into packaged assets." },
           texture: { type: "boolean" },
           pbr: { type: "boolean" },
+          rig: { type: "boolean" },
         },
         required: ["prompt", "outputPath"],
       },
@@ -1414,12 +1823,14 @@ export function buildCodexDynamicToolSpecs<T extends ToolAvailability>(ctx: T): 
     tools.push({
       type: "function",
       name: "pressmake_resume_media_operation",
-      description: "Recover a recorded generation by operation ID and write the verified bytes to the candidate workspace. Ambiguous outcomes stay pending reconciliation.",
+      description:
+        "Check status, wait (optional waitSeconds 0..90, default 0), or collect a background/recorded media operation (image, speech, sfx, music, model3d) by operation ID and write the verified bytes to the candidate workspace.",
       inputSchema: {
         type: "object",
         properties: {
           operationId: { type: "string" },
           kind: { type: "string", enum: MediaOperationKindSchema.options },
+          waitSeconds: mediaWaitSecondsProperty,
           assetProfile: assetProfileProperty,
           assetUsage: { type: "string", enum: ["realtime", "source"], description: "For model3d only. Source recovers raw bytes for offline cleanup; do not attach them to a game." },
           maxGameTriangles: { type: "integer", minimum: 100, maximum: 300000, description: "For model3d only. Maximum actual drawable triangles." },
@@ -1461,6 +1872,35 @@ export function listRegisteredHostToolNames(): string[] {
  * Enforces Plan Mode read-only boundary at the host bridge regardless of which AI engine invoked it.
  */
 export async function executeUnifiedHostTool(
+  ctx: UnifiedHostToolContext,
+  requestedToolName: string,
+  requestedArgs: Record<string, unknown>,
+): Promise<UnifiedHostToolResult> {
+  const result = await executeUnifiedHostToolInner(ctx, requestedToolName, requestedArgs);
+  if (ctx.mode === "execute" && !ctx.signal?.aborted && ctx.callbacks?.drainMediaReadyNotices) {
+    const rawNotices = ctx.callbacks.drainMediaReadyNotices();
+    const justHandledOpId =
+      typeof result.details?.operationId === "string" &&
+      (result.details?.outcome === "completed" || result.details?.outcome === "failed" ||
+        result.details?.outcome === "unknown_outcome")
+        ? result.details.operationId
+        : undefined;
+    const filtered = rawNotices.filter((n) => n.operationId !== justHandledOpId || n.kind !== result.details?.kind);
+    if (filtered.length > 0) {
+      const noticeText = formatMediaReadyNoticeText(
+        filtered,
+        ctx.toolSurface ?? ctx.callbacks.toolSurface,
+      );
+      return {
+        ...result,
+        notices: [...(result.notices ?? []), noticeText],
+      };
+    }
+  }
+  return result;
+}
+
+async function executeUnifiedHostToolInner(
   ctx: UnifiedHostToolContext,
   requestedToolName: string,
   requestedArgs: Record<string, unknown>,
@@ -1746,10 +2186,13 @@ export async function executeUnifiedHostTool(
       if (!prompt || !rawOutputPath) {
         throw new Error("prompt and outputPath are required");
       }
-      const safeOutputPath = assertSafeRelativePosixPath(rawOutputPath);
-      if (!/\.(?:png|jpe?g|webp)$/i.test(safeOutputPath)) {
-        throw new Error("outputPath must end with .png, .jpg, .jpeg, or .webp");
-      }
+      const safeOutputPath = mediaToolOutputPath(rawOutputPath, "image");
+      const operationId = mediaOperationId(ctx, "image", safeOutputPath, rawArgs.operationId);
+      const waitBudgetMs = resolveMediaWaitBudgetMs(
+        ctx,
+        rawArgs.waitSeconds,
+        DEFAULT_MEDIA_SUBMIT_WAIT_SECONDS.image,
+      );
       const rawAspect = typeof rawArgs.aspectRatio === "string" ? rawArgs.aspectRatio.trim() : undefined;
       const validAspects = new Set(["1:1", "16:9", "9:16", "4:3", "3:4"]);
       const aspectRatio =
@@ -1819,54 +2262,48 @@ export async function executeUnifiedHostTool(
         effectivePrompt = enrichImagePrompt(productionPrompt, artDirection).prompt;
       }
       const targetAspect = aspectRatio ?? (target ? inferSlotAspectRatio(target) : undefined);
-
-      const generated = await ctx.callbacks.generateImage({
-        prompt: effectivePrompt,
-        ...(providerId ? { providerId } : {}),
-        ...(modelId ? { modelId } : {}),
-        ...(targetAspect ? { aspectRatio: targetAspect } : {}),
-        ...(transparentBackground !== undefined ? { transparentBackground } : {}),
-        ...(referenceImages.length ? { referenceImages } : {}),
-        ...(ctx.signal ? { signal: ctx.signal } : {}),
-      });
-      let finalBuf: Buffer = Buffer.from(generated.bytesBase64, "base64");
-      if (finalBuf.byteLength === 0) {
-        throw new Error("Image generator returned empty bytes");
-      }
-      abortSignal?.throwIfAborted();
-      await ctx.ops.writeBytes(safeOutputPath, finalBuf, {
-        maxFileBytes: 16 * 1024 * 1024,
-        ...(abortSignal ? { signal: abortSignal } : {}),
-      });
-
-      if (transparentBackground === true && generated.mediaType === "image/png") {
-        await processImageInWorkspace(ctx.ops, {
-          op: "bg_remove",
-          inputPath: safeOutputPath,
-          outputPath: safeOutputPath,
-        }, ctx.signal);
-        finalBuf = await ctx.ops.readBytes(safeOutputPath, { maxFileBytes: 16 * 1024 * 1024 });
-      }
-
-      const rawDataUrl = `data:${generated.mediaType};base64,${finalBuf.toString("base64")}`;
-      const compactUrl = downscalePngDataUrlForAi(rawDataUrl, 512);
-      const parsedPreview = parseImageDataUrl(compactUrl);
-      const summary = {
+      const expectedOutputBaseHash = await captureDestinationBaseHash(ctx, safeOutputPath);
+      const collectionOptions: MediaJobCollectionOptions = {
         outputPath: safeOutputPath,
-        mediaType: generated.mediaType,
-        bytes: finalBuf.byteLength,
-        provider: generated.provider,
-        model: generated.model,
+        ...(transparentBackground !== undefined ? { transparentBackground } : {}),
         appliedArtDirection,
+        expectedOutputBaseHash,
       };
-      return {
-        ok: true,
-        text: JSON.stringify(summary, null, 2),
-        ...(parsedPreview
-          ? { images: [{ dataUrl: parsedPreview.dataUrl, mediaType: parsedPreview.mediaType }] }
-          : {}),
-        details: summary,
-      };
+      const generateImage = ctx.callbacks.generateImage;
+      return finishMediaTool(
+        ctx,
+        safeOutputPath,
+        operationId,
+        async () => {
+          const raw = await generateImage({
+            operationId,
+            prompt: effectivePrompt,
+            ...(providerId ? { providerId } : {}),
+            ...(modelId ? { modelId } : {}),
+            ...(targetAspect ? { aspectRatio: targetAspect } : {}),
+            ...(transparentBackground !== undefined ? { transparentBackground } : {}),
+            ...(referenceImages.length ? { referenceImages } : {}),
+            collectionOptions,
+            ...(ctx.signal ? { signal: ctx.signal } : {}),
+            ...(waitBudgetMs !== undefined ? { waitBudgetMs } : {}),
+          });
+          return {
+            kind: "image",
+            operationId,
+            collectionOptions,
+            result: normalizeImageCallbackOutcome(raw, {
+              appliedArtDirection,
+              ...(transparentBackground !== undefined ? { transparentBackground } : {}),
+            }),
+          };
+        },
+        {
+          imageOptions: {
+            ...(transparentBackground !== undefined ? { transparentBackground } : {}),
+            appliedArtDirection,
+          },
+        },
+      );
     }
 
     if (toolName === "pressmake_generate_tts") {
@@ -1881,11 +2318,13 @@ export async function executeUnifiedHostTool(
       if (text.length > 4000) {
         throw new Error("text exceeds maximum length of 4000 characters");
       }
-      const safeOutputPath = assertSafeRelativePosixPath(rawOutputPath);
-      const lowerOut = safeOutputPath.toLowerCase();
-      if (!lowerOut.endsWith(".wav") && !lowerOut.endsWith(".mp3")) {
-        throw new Error("outputPath must be a workspace-relative .wav or .mp3 file path");
-      }
+      const safeOutputPath = mediaToolOutputPath(rawOutputPath, "speech");
+      const operationId = mediaOperationId(ctx, "speech", safeOutputPath, rawArgs.operationId);
+      const waitBudgetMs = resolveMediaWaitBudgetMs(
+        ctx,
+        rawArgs.waitSeconds,
+        DEFAULT_MEDIA_SUBMIT_WAIT_SECONDS.speech,
+      );
       const providerId =
         typeof rawArgs.providerId === "string" && rawArgs.providerId.trim()
           ? rawArgs.providerId.trim()
@@ -1902,50 +2341,32 @@ export async function executeUnifiedHostTool(
       if (Array.isArray(rawArgs.speakers) && rawArgs.speakers.length > 0) {
         speakers = rawArgs.speakers.slice(0, 4).map((s) => TtsSpeakerSpecSchema.parse(s));
       }
-
-      const generated = await ctx.callbacks.generateTts({
-        text,
-        ...(providerId ? { providerId } : {}),
-        ...(voice ? { voice } : {}),
-        ...(stylePrompt ? { stylePrompt } : {}),
-        ...(rawModel ? { model: rawModel } : {}),
-        ...(speakers?.length ? { speakers } : {}),
-        ...(ctx.signal ? { signal: ctx.signal } : {}),
-      });
-      if (generated.mediaType === "audio/wav" && !lowerOut.endsWith(".wav")) {
-        throw new Error(
-          `Speech provider returned audio/wav, so outputPath must end with .wav (got "${safeOutputPath}")`,
-        );
-      }
-      if (generated.mediaType === "audio/mpeg" && !lowerOut.endsWith(".mp3")) {
-        throw new Error(
-          `Speech provider returned audio/mpeg, so outputPath must end with .mp3 (got "${safeOutputPath}")`,
-        );
-      }
-      const audioBytes = Buffer.from(generated.bytesBase64, "base64");
-      if (audioBytes.byteLength === 0) {
-        throw new Error("TTS generator returned empty audio bytes");
-      }
-      abortSignal?.throwIfAborted();
-      await ctx.ops.writeBytes(safeOutputPath, audioBytes, {
-        maxFileBytes: 16 * 1024 * 1024,
-        ...(abortSignal ? { signal: abortSignal } : {}),
-      });
-      const summary = {
+      const expectedOutputBaseHash = await captureDestinationBaseHash(ctx, safeOutputPath);
+      const collectionOptions: MediaJobCollectionOptions = {
         outputPath: safeOutputPath,
-        mediaType: generated.mediaType,
-        provider: generated.provider,
-        durationSec: generated.durationSec,
-        sampleRate: generated.sampleRate,
-        voice: generated.voice,
-        model: generated.model,
-        bytes: audioBytes.byteLength,
+        expectedOutputBaseHash,
       };
-      return {
-        ok: true,
-        text: JSON.stringify(summary, null, 2),
-        details: summary,
-      };
+      const generateTts = ctx.callbacks.generateTts;
+      return finishMediaTool(ctx, safeOutputPath, operationId, async () => {
+        const raw = await generateTts({
+          operationId,
+          text,
+          ...(providerId ? { providerId } : {}),
+          ...(voice ? { voice } : {}),
+          ...(stylePrompt ? { stylePrompt } : {}),
+          ...(rawModel ? { model: rawModel } : {}),
+          ...(speakers?.length ? { speakers } : {}),
+          collectionOptions,
+          ...(ctx.signal ? { signal: ctx.signal } : {}),
+          ...(waitBudgetMs !== undefined ? { waitBudgetMs } : {}),
+        });
+        return {
+          kind: "speech",
+          operationId,
+          collectionOptions,
+          result: normalizeSpeechCallbackOutcome(raw),
+        };
+      });
     }
 
     if (toolName === "pressmake_resume_media_operation") {
@@ -1954,8 +2375,28 @@ export async function executeUnifiedHostTool(
       const kind = MediaOperationKindSchema.parse(rawArgs.kind);
       const operationId = MediaOperationIdSchema.parse(rawArgs.operationId);
       const outputPath = mediaToolOutputPath(rawArgs.outputPath, kind);
-      return finishMediaTool(ctx, outputPath, operationId, () => resume(kind, operationId, ctx.signal),
-        kind === "model3d" ? modelIntakeOptions(rawArgs, outputPath) : undefined);
+      const waitBudgetMs = resolveMediaWaitBudgetMs(
+        ctx,
+        rawArgs.waitSeconds,
+        DEFAULT_MEDIA_RESUME_WAIT_SECONDS,
+      );
+      const invokeResume = () =>
+        waitBudgetMs !== undefined
+          ? resume(kind, operationId, ctx.signal, { waitBudgetMs })
+          : resume(kind, operationId, ctx.signal);
+      return finishMediaTool(ctx, outputPath, operationId, invokeResume, {
+        isResume: true,
+        ...(kind === "model3d"
+          ? {
+              modelIntake: {
+                ...modelIntakeOptions(rawArgs, outputPath),
+                explicitUsage: rawArgs.assetUsage !== undefined,
+                explicitProfile: rawArgs.assetProfile !== undefined,
+                explicitMaxTriangles: rawArgs.maxGameTriangles !== undefined,
+              },
+            }
+          : {}),
+      });
     }
 
     if (toolName === "pressmake_generate_sfx" || toolName === "pressmake_generate_music") {
@@ -1966,8 +2407,20 @@ export async function executeUnifiedHostTool(
       if (!prompt) throw new Error("prompt is required");
       const outputPath = mediaToolOutputPath(rawArgs.outputPath, kind);
       const operationId = mediaOperationId(ctx, kind, outputPath, rawArgs.operationId);
+      const waitBudgetMs = resolveMediaWaitBudgetMs(
+        ctx,
+        rawArgs.waitSeconds,
+        DEFAULT_MEDIA_SUBMIT_WAIT_SECONDS[kind],
+      );
+      const expectedOutputBaseHash = await captureDestinationBaseHash(ctx, outputPath);
+      const collectionOptions: MediaJobCollectionOptions = {
+        outputPath,
+        expectedOutputBaseHash,
+      };
       return finishMediaTool(ctx, outputPath, operationId, async () => ({
-        kind, operationId,
+        kind,
+        operationId,
+        collectionOptions,
         result: await generate({
           prompt, operationId,
           ...(typeof rawArgs.providerId === "string" && rawArgs.providerId.trim() ? { providerId: rawArgs.providerId.trim() } : {}),
@@ -1980,7 +2433,9 @@ export async function executeUnifiedHostTool(
           } : {
             ...(typeof rawArgs.instrumental === "boolean" ? { instrumental: rawArgs.instrumental } : {}),
           }),
+          collectionOptions,
           ...(ctx.signal ? { signal: ctx.signal } : {}),
+          ...(waitBudgetMs !== undefined ? { waitBudgetMs } : {}),
         }),
       }));
     }
@@ -1992,6 +2447,11 @@ export async function executeUnifiedHostTool(
       if (!prompt) throw new Error("prompt is required");
       const outputPath = mediaToolOutputPath(rawArgs.outputPath, "model3d");
       const operationId = mediaOperationId(ctx, "model3d", outputPath, rawArgs.operationId);
+      const waitBudgetMs = resolveMediaWaitBudgetMs(
+        ctx,
+        rawArgs.waitSeconds,
+        DEFAULT_MEDIA_SUBMIT_WAIT_SECONDS.model3d,
+      );
       const intake = modelIntakeOptions(rawArgs, outputPath);
       const requested = rawArgs.targetPolycount;
       if (requested !== undefined && (typeof requested !== "number" || !Number.isSafeInteger(requested) ||
@@ -2005,20 +2465,48 @@ export async function executeUnifiedHostTool(
         if (!mediaType) throw new Error(`Reference image "${safeRef}" is not a valid PNG, JPEG, or WebP file`);
         referenceImage = { dataBase64: refBytes.toString("base64"), mediaType };
       }
-      return finishMediaTool(ctx, outputPath, operationId, async () => ({
-        kind: "model3d", operationId,
-        result: await generate({
-          prompt, operationId,
-          ...(typeof rawArgs.providerId === "string" && rawArgs.providerId.trim() ? { providerId: rawArgs.providerId.trim() } : {}),
-          ...(typeof rawArgs.modelId === "string" && rawArgs.modelId.trim() ? { modelId: rawArgs.modelId.trim() } : {}),
-          mode: rawArgs.mode === "image-to-3d" || referenceImage ? "image-to-3d" : "text-to-3d",
-          ...(referenceImage ? { referenceImage } : {}),
-          ...(requestedPolycount !== undefined ? { targetPolycount: requestedPolycount } : {}),
-          ...(typeof rawArgs.texture === "boolean" ? { texture: rawArgs.texture } : {}),
-          ...(typeof rawArgs.pbr === "boolean" ? { pbr: rawArgs.pbr } : {}),
-          ...(ctx.signal ? { signal: ctx.signal } : {}),
+      const expectedOutputBaseHash = await captureDestinationBaseHash(ctx, outputPath);
+      const collectionOptions: MediaJobCollectionOptions = {
+        outputPath,
+        assetProfile: intake.profile,
+        assetUsage: intake.usage,
+        ...(intake.maxTriangles !== undefined ? { maxGameTriangles: intake.maxTriangles } : {}),
+        ...(requestedPolycount !== undefined ? { requestedPolycount } : {}),
+        expectedOutputBaseHash,
+      };
+      return finishMediaTool(
+        ctx,
+        outputPath,
+        operationId,
+        async () => ({
+          kind: "model3d",
+          operationId,
+          collectionOptions,
+          result: await generate({
+            prompt, operationId,
+            ...(typeof rawArgs.providerId === "string" && rawArgs.providerId.trim() ? { providerId: rawArgs.providerId.trim() } : {}),
+            ...(typeof rawArgs.modelId === "string" && rawArgs.modelId.trim() ? { modelId: rawArgs.modelId.trim() } : {}),
+            mode: rawArgs.mode === "image-to-3d" || referenceImage ? "image-to-3d" : "text-to-3d",
+            ...(referenceImage ? { referenceImage } : {}),
+            ...(requestedPolycount !== undefined ? { targetPolycount: requestedPolycount } : {}),
+            ...(typeof rawArgs.texture === "boolean" ? { texture: rawArgs.texture } : {}),
+            ...(typeof rawArgs.pbr === "boolean" ? { pbr: rawArgs.pbr } : {}),
+            ...(typeof rawArgs.rig === "boolean" ? { rig: rawArgs.rig } : {}),
+            collectionOptions,
+            ...(ctx.signal ? { signal: ctx.signal } : {}),
+            ...(waitBudgetMs !== undefined ? { waitBudgetMs } : {}),
+          }),
         }),
-      }), { ...intake, ...(requestedPolycount !== undefined ? { requestedPolycount } : {}) });
+        {
+          modelIntake: {
+            ...intake,
+            ...(requestedPolycount !== undefined ? { requestedPolycount } : {}),
+            explicitUsage: rawArgs.assetUsage !== undefined,
+            explicitProfile: rawArgs.assetProfile !== undefined,
+            explicitMaxTriangles: rawArgs.maxGameTriangles !== undefined,
+          },
+        },
+      );
     }
 
     if (toolName === "pressmake_generate_3d_prop") {
@@ -2368,8 +2856,11 @@ export function createUnifiedPiHostTools(ctx: UnifiedHostToolContext): ToolDefin
         spec.name === "pressmake_play_session"
           ? Type.Unsafe(spec.inputSchema)
           : Type.Record(Type.String(), Type.Any()),
-      async execute(_id, params) {
-        const res = await executeUnifiedHostTool(ctx, spec.name, asRecord(params) ?? {});
+      async execute(_id, params, signal) {
+        const executionContext = signal
+          ? { ...ctx, signal: ctx.signal ? AbortSignal.any([ctx.signal, signal]) : signal }
+          : ctx;
+        const res = await executeUnifiedHostTool(executionContext, spec.name, asRecord(params) ?? {});
         const content: Array<
           | { type: "text"; text: string }
           | { type: "image"; data: string; mimeType: "image/png" | "image/jpeg" | "image/webp" }
@@ -2379,6 +2870,9 @@ export function createUnifiedPiHostTools(ctx: UnifiedHostToolContext): ToolDefin
           if (parsed) {
             content.push({ type: "image", data: parsed.base64, mimeType: parsed.mediaType });
           }
+        }
+        for (const notice of res.notices ?? []) {
+          content.push({ type: "text", text: notice });
         }
         return {
           content,

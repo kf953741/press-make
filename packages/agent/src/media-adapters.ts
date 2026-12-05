@@ -1,3 +1,9 @@
+import dns from "node:dns";
+import { get as httpGet } from "node:http";
+import https from "node:https";
+import { BlockList, isIP } from "node:net";
+import { Readable } from "node:stream";
+import { MediaGenerationHttpError, redactMediaProviderText } from "./media-network.js";
 import {
   TtsGenerationResultSchema,
   type ImageAdapterProtocol,
@@ -18,7 +24,7 @@ import {
   parsePcmSampleRate,
   wrapPcm16LeToWav,
 } from "./gemini-media.js";
-import { redactSecrets } from "./redact.js";
+import { isLoopbackBaseUrl } from "./provider-registry.js";
 
 const DEFAULT_MEDIA_TIMEOUT_MS = 120_000;
 const MAX_DOWNLOAD_IMAGE_BYTES = 16 * 1024 * 1024; // 16 MiB
@@ -128,7 +134,7 @@ const OPENAI_ASPECT_RATIO_TO_SIZE: Record<MediaAspectRatio, string> = {
 };
 
 function makeRedactedError(message: string, apiKey?: string, cause?: unknown): Error {
-  const safeMsg = redactSecrets(message, apiKey ? [apiKey] : []);
+  const safeMsg = redactMediaProviderText(message, apiKey ? [apiKey] : []);
   const err = new Error(safeMsg);
   if (cause instanceof Error && cause.name === "AbortError") {
     err.name = "AbortError";
@@ -188,19 +194,20 @@ function normalizeReferenceImage(
   return { mimeType, data: cleanB64 };
 }
 
-function extractErrorDetail(rawBody: string, parsed: unknown): string {
+function extractErrorDetail(rawBody: string, parsed: unknown, apiKey: string): string {
+  const safeDetail = (detail: string) => redactMediaProviderText(detail.trim(), [apiKey]).slice(0, 400);
   if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
     const rec = parsed as Record<string, unknown>;
     const errObj = rec.error;
     if (errObj && typeof errObj === "object" && !Array.isArray(errObj)) {
       const msg = (errObj as Record<string, unknown>).message;
-      if (typeof msg === "string" && msg.trim()) return msg.trim().slice(0, 400);
+      if (typeof msg === "string" && msg.trim()) return safeDetail(msg);
     }
-    if (typeof errObj === "string" && errObj.trim()) return errObj.trim().slice(0, 400);
-    if (typeof rec.message === "string" && rec.message.trim()) return rec.message.trim().slice(0, 400);
+    if (typeof errObj === "string" && errObj.trim()) return safeDetail(errObj);
+    if (typeof rec.message === "string" && rec.message.trim()) return safeDetail(rec.message);
   }
   const trimmed = rawBody.trim();
-  return trimmed ? trimmed.slice(0, 400) : "empty response body";
+  return trimmed ? safeDetail(trimmed) : "empty response body";
 }
 
 async function readBoundedResponseBytes(
@@ -213,6 +220,7 @@ async function readBoundedResponseBytes(
   if (lenHeader) {
     const parsedLen = Number.parseInt(lenHeader, 10);
     if (Number.isFinite(parsedLen) && parsedLen > maxBytes) {
+      await response.body?.cancel().catch(() => {});
       throw makeRedactedError(
         `${label} size (${parsedLen}B) exceeds maximum allowed limit (${maxBytes}B)`,
         apiKey,
@@ -253,12 +261,28 @@ async function readBoundedResponseBytes(
   return Buffer.from(arr);
 }
 
-async function downloadBoundedImage(
-  rawUrl: string,
-  fetchFn: typeof fetch,
-  signal: AbortSignal,
-  apiKey?: string,
-): Promise<{ bytes: Buffer; mediaType: MediaImageMimeType }> {
+const IMAGE_NON_PUBLIC_V4 = new BlockList();
+const IMAGE_LOOPBACK_V4 = new BlockList();
+IMAGE_LOOPBACK_V4.addSubnet("127.0.0.0", 8, "ipv4");
+for (const [address, prefix] of [
+  ["0.0.0.0", 8], ["10.0.0.0", 8], ["100.64.0.0", 10], ["127.0.0.0", 8],
+  ["169.254.0.0", 16], ["172.16.0.0", 12], ["192.0.0.0", 24], ["192.0.2.0", 24],
+  ["192.88.99.0", 24], ["192.168.0.0", 16], ["198.18.0.0", 15], ["198.51.100.0", 24],
+  ["203.0.113.0", 24], ["224.0.0.0", 3],
+] as const) IMAGE_NON_PUBLIC_V4.addSubnet(address, prefix, "ipv4");
+const IMAGE_GLOBAL_V6 = new BlockList();
+IMAGE_GLOBAL_V6.addSubnet("2000::", 3, "ipv6");
+const IMAGE_SPECIAL_V6 = new BlockList();
+for (const [address, prefix] of [["2001::", 23], ["2001:db8::", 32], ["2002::", 16], ["3fff::", 20]] as const) {
+  IMAGE_SPECIAL_V6.addSubnet(address, prefix, "ipv6");
+}
+
+function isPublicImageAddress(address: string, family: number): boolean {
+  if (family === 4) return !IMAGE_NON_PUBLIC_V4.check(address, "ipv4");
+  return family === 6 && IMAGE_GLOBAL_V6.check(address, "ipv6") && !IMAGE_SPECIAL_V6.check(address, "ipv6");
+}
+
+function assertSafeImageDownloadUrl(rawUrl: string, loopbackOrigin?: string, apiKey?: string): URL {
   let parsed: URL;
   try {
     parsed = new URL(rawUrl);
@@ -268,16 +292,122 @@ async function downloadBoundedImage(
   if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
     throw makeRedactedError(`Unsupported image download protocol "${parsed.protocol}"`, apiKey);
   }
+  if (parsed.username || parsed.password) {
+    throw makeRedactedError("Image download URL must not contain embedded credentials", apiKey);
+  }
+  if (isLoopbackBaseUrl(parsed.href)) {
+    if (parsed.origin !== loopbackOrigin) {
+      throw makeRedactedError("Image download can only use the configured loopback origin", apiKey);
+    }
+    return parsed;
+  }
+  const hostname = parsed.hostname.replace(/^\[|\]$/g, "").toLowerCase().replace(/\.$/, "");
+  const family = isIP(hostname);
+  if (
+    parsed.protocol !== "https:" ||
+    hostname === "localhost" ||
+    hostname.endsWith(".localhost") ||
+    (family !== 0 && !isPublicImageAddress(hostname, family))
+  ) {
+    throw makeRedactedError("Image download URL must use a public HTTPS address", apiKey);
+  }
+  return parsed;
+}
 
+function requestImageDownload(url: URL, signal: AbortSignal, loopback: boolean): Promise<Response> {
+  const get = url.protocol === "https:" ? https.get : httpGet;
+  return new Promise((resolve, reject) => {
+    const request = get(url, {
+      agent: false,
+      signal,
+      headers: { "Accept-Encoding": "identity" },
+      // Return only checked addresses to the socket and keep the URL hostname for Host and TLS.
+      lookup: (hostname, options, callback) => {
+        dns.lookup(hostname, { ...options, all: true }, (err, addresses) => {
+          if (err) return callback(err, "", 0);
+          const allowed = addresses.filter(({ address, family }) =>
+            loopback
+              ? (family === 4 && IMAGE_LOOPBACK_V4.check(address, "ipv4")) || address === "::1"
+              : isPublicImageAddress(address, family),
+          );
+          const first = allowed[0];
+          if (!first) return callback(new Error("Image download host did not resolve to an allowed address"), "", 0);
+          if (options.all) callback(null, allowed);
+          else callback(null, first.address, first.family);
+        });
+      },
+    }, (incoming) => {
+      try {
+        const status = incoming.statusCode ?? 502;
+        const headers = new Headers();
+        for (const [name, value] of Object.entries(incoming.headers)) {
+          if (value !== undefined) headers.set(name, Array.isArray(value) ? value.join(", ") : value);
+        }
+        const body = status === 204 || status === 205 || status === 304
+          ? null
+          : Readable.toWeb(incoming) as ReadableStream<Uint8Array>;
+        if (!body) incoming.resume();
+        resolve(new Response(body, { status, headers }));
+      } catch (err) {
+        incoming.destroy();
+        reject(err);
+      }
+    });
+    request.once("error", reject);
+    request.once("close", () => reject(new Error("Image download connection closed before receiving a response")));
+  });
+}
+
+const MAX_IMAGE_REDIRECTS = 3;
+
+async function downloadBoundedImage(
+  rawUrl: string,
+  fetchOverride: typeof fetch | undefined,
+  signal: AbortSignal,
+  apiKey?: string,
+  providerBaseUrl?: string,
+): Promise<{ bytes: Buffer; mediaType: MediaImageMimeType }> {
+  let loopbackOrigin = providerBaseUrl && isLoopbackBaseUrl(providerBaseUrl)
+    ? new URL(providerBaseUrl).origin
+    : undefined;
+  let currentUrl = assertSafeImageDownloadUrl(rawUrl, loopbackOrigin, apiKey);
   let response: Response;
-  try {
-    // Never forward provider API credentials when downloading returned artifact URLs.
-    response = await fetchFn(parsed.toString(), { method: "GET", signal });
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    throw makeRedactedError(`Failed to download generated image: ${msg}`, apiKey, err);
+  for (let redirects = 0; ; redirects++) {
+    const local = currentUrl.origin === loopbackOrigin;
+    try {
+      signal.throwIfAborted();
+      // Never forward provider API credentials when downloading returned artifact URLs.
+      response = fetchOverride && fetchOverride !== globalThis.fetch
+        ? await fetchOverride(currentUrl.href, { method: "GET", redirect: "manual", signal })
+        : await requestImageDownload(currentUrl, signal, local);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      throw makeRedactedError(`Failed to download generated image: ${msg}`, apiKey, err);
+    }
+    if (response.redirected) {
+      await response.body?.cancel().catch(() => {});
+      throw makeRedactedError("Image download refused an unvalidated redirect", apiKey);
+    }
+    if ([301, 302, 303, 307, 308].includes(response.status)) {
+      const location = response.headers.get("location");
+      await response.body?.cancel().catch(() => {});
+      if (redirects >= MAX_IMAGE_REDIRECTS || !location) {
+        throw makeRedactedError("Image download redirect limit exceeded or Location missing", apiKey);
+      }
+      let nextUrl: string;
+      try {
+        nextUrl = new URL(location, currentUrl).href;
+      } catch {
+        throw makeRedactedError("Image download redirect has an invalid Location", apiKey);
+      }
+      if (!local) loopbackOrigin = undefined;
+      currentUrl = assertSafeImageDownloadUrl(nextUrl, loopbackOrigin, apiKey);
+      continue;
+    }
+    break;
   }
   if (!response.ok) {
+    await response.body?.cancel().catch(() => {});
     throw makeRedactedError(
       `Failed to download generated image (HTTP ${response.status})`,
       apiKey,
@@ -515,9 +645,10 @@ export async function generateImageWithOpenAiCompat(
   }
 
   if (!response.ok) {
-    const detail = extractErrorDetail(rawText, parsed);
-    throw makeRedactedError(
+    const detail = extractErrorDetail(rawText, parsed, apiKey);
+    throw new MediaGenerationHttpError(
       `Image generation failed (${provider}, HTTP ${response.status}): ${detail}`,
+      response.status,
       apiKey,
     );
   }
@@ -541,7 +672,7 @@ export async function generateImageWithOpenAiCompat(
   if (typeof item.b64_json === "string" && item.b64_json.trim()) {
     decoded = decodeBase64ImagePayload(item.b64_json, apiKey);
   } else if (typeof item.url === "string" && item.url.trim()) {
-    decoded = await downloadBoundedImage(item.url.trim(), fetchFn, signal, apiKey);
+    decoded = await downloadBoundedImage(item.url.trim(), req.fetchImpl, signal, apiKey, baseUrl);
   } else {
     throw makeRedactedError(
       `Image generation (${provider}) returned neither b64_json nor url`,
@@ -703,9 +834,10 @@ export async function generateImageWithOpenRouterChat(
   }
 
   if (!response.ok) {
-    const detail = extractErrorDetail(rawText, parsed);
-    throw makeRedactedError(
+    const detail = extractErrorDetail(rawText, parsed, apiKey);
+    throw new MediaGenerationHttpError(
       `Image generation failed (${provider}, HTTP ${response.status}): ${detail}`,
+      response.status,
       apiKey,
     );
   }
@@ -729,7 +861,7 @@ export async function generateImageWithOpenRouterChat(
     const decoded =
       source.kind === "base64"
         ? decodeBase64ImagePayload(source.value, apiKey)
-        : await downloadBoundedImage(source.value, fetchFn, signal, apiKey);
+        : await downloadBoundedImage(source.value, req.fetchImpl, signal, apiKey, baseUrl);
 
     return {
       bytes: decoded.bytes,
@@ -810,9 +942,10 @@ export async function generateSpeechWithOpenAiCompat(
     } catch {
       parsed = null;
     }
-    const detail = extractErrorDetail(rawText, parsed);
-    throw makeRedactedError(
+    const detail = extractErrorDetail(rawText, parsed, apiKey);
+    throw new MediaGenerationHttpError(
       `Speech synthesis failed (${provider}, HTTP ${response.status}): ${detail}`,
+      response.status,
       apiKey,
     );
   }
@@ -931,9 +1064,10 @@ async function generateImageWithGeminiCompat(
   }
 
   if (!response.ok) {
-    const detail = extractErrorDetail(rawText, parsed);
-    throw makeRedactedError(
+    const detail = extractErrorDetail(rawText, parsed, apiKey);
+    throw new MediaGenerationHttpError(
       `Image generation failed (${provider}, HTTP ${response.status}): ${detail}`,
+      response.status,
       apiKey,
     );
   }
@@ -1034,10 +1168,11 @@ async function generateSpeechWithGeminiCompat(
     }
 
     if (!response.ok) {
-      const detail = extractErrorDetail(rawTextBody, parsed);
+      const detail = extractErrorDetail(rawTextBody, parsed, apiKey);
       if (i + 1 < modelsToTry.length && response.status === 404) continue;
-      throw makeRedactedError(
+      throw new MediaGenerationHttpError(
         `Speech synthesis failed (${provider}, HTTP ${response.status}): ${detail}`,
+        response.status,
         apiKey,
       );
     }

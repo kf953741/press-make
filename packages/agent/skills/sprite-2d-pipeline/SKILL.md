@@ -7,7 +7,7 @@ description: 2D sprite asset authoring, despill/hole-aware alpha matting, trimmi
 
 ## 1. Generate for cutout
 - Prompt sprites on a flat, saturated key background far from the subject's palette (magenta `#FF00FF` or green `#00FF00`), single subject, full body, no cast shadow, consistent side/¾ view. Share one reference image across a character's frames.
-- Sheets: request an explicit grid (e.g. 4×2, equal cells, subject centered and feet on the same baseline).
+- Sheets: request an explicit grid (e.g. 4×2, equal cells, subject centered and feet on the same baseline). When generating multiple sprites/tiles or slow images, pass `waitSeconds: 0` to run them concurrently in host background while coding, then collect via `resume_media` (`kind: "image"`, `waitSeconds: 0`) before running `bg_remove` / `normalize_frames`.
 
 ## 2. Clean alpha (`pressmake_image_process`)
 1. `op: "bg_remove"` with `keyColorHex` set to the key color, `tolerance` 24–36, `feather` 4–8.

@@ -1,6 +1,7 @@
 export * from "./byok-presets.js";
 export * from "./provider-registry.js";
 export * from "./media-adapters.js";
+export * from "./media-background-jobs.js";
 export * from "./elevenlabs-audio.js";
 export * from "./tripo-meshy.js";
 export * from "./voxa-mcp.js";
@@ -12,8 +13,12 @@ export * from "./blender-tools.js";
 export * from "./host-tools.js";
 export * from "./unified-tools.js";
 export * from "./skill-registry.js";
+export * from "./wait-state-tracker.js";
 export * from "./pi-session.js";
+export * from "./snapshot-transcript.js";
+export * from "./mcp/host-mcp-bridge.js";
 export * from "./codex/index.js";
 export * from "./claude-code/index.js";
+export * from "./acp/index.js";
 
-export { redactMediaProviderText } from "./media-network.js";
+export { MediaGenerationHttpError, redactMediaProviderText } from "./media-network.js";

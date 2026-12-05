@@ -88,7 +88,7 @@ describe("Voxa 3D MCP adapter (voxa-mcp.ts)", () => {
           result: {
             tools: [{ name: "text_to_3d" }, { name: "image_to_3d" }, { name: "get_task" }, { name: "get_balance" }],
           },
-        })}\n\n`;
+        })}\n\ndata: {"jsonrpc":"2.0","method":"notifications/progress"}\n\n`;
         return new Response(sse, { status: 200, headers: { "Content-Type": "text/event-stream" } });
       }
       if (body.method === "tools/call" && body.params?.name === "get_balance") {
@@ -126,6 +126,21 @@ describe("Voxa 3D MCP adapter (voxa-mcp.ts)", () => {
     });
     expect(localProbe.ok).toBe(true);
     expect(localProbe.toolCount).toBe(2);
+  });
+
+  it("refuses authenticated redirects and does not mistake another RPC response for its own", async () => {
+    const redirect = vi.fn<typeof fetch>(async (_url, opts) => {
+      expect(opts?.redirect).toBe("manual");
+      return Response.redirect("https://example.test/other-endpoint", 307);
+    });
+    const config = { protocol: "voxa-3d-mcp" as const, apiKey: "test-credential" };
+    await expect(pollVoxaMcpModel3dJob({ ...config, fetchImpl: redirect }, "remote-task")).rejects.toThrow(/redirect/);
+    expect(redirect).toHaveBeenCalledOnce();
+    const wrongId: typeof fetch = async (_url, opts) => {
+      const rpc = JSON.parse(String(opts?.body)) as { id: number };
+      return mcpJsonResponse(rpc.id + 1, mcpToolResult({ id: "unrelated", status: "PENDING" }));
+    };
+    await expect(pollVoxaMcpModel3dJob({ ...config, fetchImpl: wrongId }, "remote-task")).rejects.toThrow(/mismatched JSON-RPC response ID/);
   });
 
   it("submits text_to_3d with idempotency_key, handles transient missing GLB URL, and runs free create_export + get_export", async () => {
@@ -495,7 +510,7 @@ describe("Voxa 3D MCP adapter (voxa-mcp.ts)", () => {
     if (result.outcome.outcome === "completed") {
       expect(Buffer.from(result.outcome.bytes)).toEqual(glbBytes);
     }
-    expect(submissionKeys).toEqual(Array(capacityRejected ? 2 : 1).fill("voxa-journal-op-1"));
+    expect(submissionKeys).toEqual(Array(capacityRejected ? 2 : 1).fill(result.job.jobId));
     // Omitted targetPolycount defaults to DEFAULT_VOXA_EXPORT_POLYCOUNT, and mesh mode omits texture_size
     expect(exportTargetSeen).toBe(DEFAULT_VOXA_EXPORT_POLYCOUNT);
     expect(exportTextureSeen).toBeUndefined();
@@ -552,5 +567,114 @@ describe("Voxa 3D MCP adapter (voxa-mcp.ts)", () => {
     const submitted = await submitVoxaMcpModel3dJob(cfg, { ...req, prompt: `  ${exact}  ` });
     expect(submitted.providerJobId).toBe("task_long_prompt_1");
     expect(sentPrompt).toBe(exact);
+  });
+
+  it("checkpoints Voxa export ID on first poll and reuses existingExportId without calling create_export again", async () => {
+    let createExportCalls = 0;
+    let getExportCalls = 0;
+    const fetchImpl: typeof fetch = vi.fn(async (_url, init) => {
+      const rpc = JSON.parse(String(init?.body ?? "{}")) as {
+        id: number;
+        params?: { name?: string; arguments?: Record<string, unknown> };
+      };
+      const name = rpc.params?.name ?? "";
+      if (name === "get_task") {
+        return mcpJsonResponse(
+          rpc.id,
+          mcpToolResult({
+            id: "task_ckpt_1",
+            mode: "textured",
+            status: "SUCCEEDED",
+            progress: 100,
+            model_urls: { glb: "https://cdn.voxa3d.ai/raw.glb" },
+          }),
+        );
+      }
+      if (name === "create_export") {
+        createExportCalls += 1;
+        return mcpJsonResponse(rpc.id, mcpToolResult({ id: "exp_ckpt_42", status: "converting" }));
+      }
+      if (name === "get_export") {
+        getExportCalls += 1;
+        expect(rpc.params?.arguments?.export_id).toBe("exp_ckpt_42");
+        if (getExportCalls <= 12) {
+          return mcpJsonResponse(rpc.id, mcpToolResult({ id: "exp_ckpt_42", status: "converting" }));
+        }
+        return mcpJsonResponse(
+          rpc.id,
+          mcpToolResult({ id: "exp_ckpt_42", status: "ready", model_url: "https://cdn.voxa3d.ai/ckpt.glb" }),
+        );
+      }
+      throw new Error(`Unexpected Voxa tool: ${name}`);
+    });
+
+    const cfg = { protocol: "voxa-3d-mcp" as const, apiKey: "vx_live_ckpt_test", fetchImpl };
+    const createdExports: Array<{ exportId: string; targetPolycount?: number; textureSize?: number }> = [];
+
+    // First poll creates export, fires onExportCreated, and times out export wait (falls back or returns running)
+    const first = await pollVoxaMcpModel3dJob(cfg, "task_ckpt_1", {
+      targetPolycount: 10000,
+      sleepImpl: async () => {},
+      onExportCreated: (ckpt) => createdExports.push(ckpt),
+    });
+    expect(createExportCalls).toBe(1);
+    expect(createdExports).toEqual([{ exportId: "exp_ckpt_42", targetPolycount: 10000, textureSize: 1024 }]);
+    expect(first.status).toBe("completed");
+
+    // Second poll with existingExportId MUST skip create_export and poll get_export directly!
+    const second = await pollVoxaMcpModel3dJob(cfg, "task_ckpt_1", {
+      targetPolycount: 10000,
+      existingExportId: "exp_ckpt_42",
+      sleepImpl: async () => {},
+    });
+    expect(createExportCalls).toBe(1);
+    expect(second).toMatchObject({
+      status: "completed",
+      downloadUrl: "https://cdn.voxa3d.ai/ckpt.glb",
+    });
+  });
+
+  it("scopes provider keys by project and does not recreate an export after a lost response", async () => {
+    const journal = new InMemoryMediaJobJournal();
+    const glb = makeTinyGlb();
+    const keys: unknown[] = [];
+    let exports = 0;
+    let downloads = 0;
+    const fetchImpl: typeof fetch = async (input, init) => {
+      if (String(input).includes("/raw.glb")) {
+        if (++downloads === 1) return new Response(null, { status: 503 });
+        return new Response(new Uint8Array(glb));
+      }
+      const rpc = JSON.parse(String(init?.body)) as { id: number; params: { name: string; arguments: Record<string, unknown> } };
+      if (rpc.params.name === "text_to_3d") {
+        keys.push(rpc.params.arguments.idempotency_key);
+        return mcpJsonResponse(rpc.id, mcpToolResult({ id: "task-" + keys.length, status: "PENDING" }));
+      }
+      if (rpc.params.name === "get_task") {
+        return mcpJsonResponse(rpc.id, mcpToolResult({
+          id: rpc.params.arguments.task_id, mode: "mesh", status: "SUCCEEDED",
+          model_urls: { glb: "https://cdn.voxa3d.ai/raw.glb" },
+        }));
+      }
+      expect(rpc.params.name).toBe("create_export");
+      exports++;
+      throw new Error("Export reply was lost");
+    };
+    for (const projectId of ["p1", "p2"]) {
+      const result = await generateModel3dWithJournal({
+        projectId, journal, request: {
+          idempotencyKey: "shared-operation", providerAccountId: "voxa3d", prompt: "a crate", mode: "text-to-3d",
+          texture: false, pbr: false, rig: false,
+        },
+        config: { protocol: "voxa-3d-mcp", apiKey: "voxa-test-credential", fetchImpl },
+        sleepImpl: async () => {}, maxPollAttempts: 4,
+      });
+      expect(result.outcome.outcome).toBe("completed");
+      expect(result.job.checkpoint).toEqual({ voxaExportStarted: true });
+    }
+    expect(exports).toBe(2);
+    expect(new Set(keys).size).toBe(2);
+    expect(downloads).toBe(3);
+    journal.close();
   });
 });

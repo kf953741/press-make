@@ -14,13 +14,13 @@ Fill `directorSpec.genreAnchor`: `firstGlance` (what a viewer recognizes in 1 s)
 Fill `directorSpec.progressionArc`: `beats` (onboarding → escalation → twist → climax → resolution), `difficultyCurve` (what scales and by how much), `contentInventory` (levels, enemies, cards, rooms — real counts), `winLoseLoop` (fail state, retry cost, what persists). Ship a complete arc at small scale rather than an endless loop.
 
 ## 3. Asset plan
-List visible assets in `directorSpec.assetPlan` (`id`, `role`, `kind`, `targetPath` under `assets/`, `fallback`). Produce gameplay-visible assets first; search `pressmake_library_search` before generating; record provenance, license and SHA-256 in `src/assets.manifest.json`; close every item (produced, reused, or explicit procedural fallback).
+List visible assets in `directorSpec.assetPlan` (`id`, `role`, `kind`, `targetPath` under `assets/`, `fallback`). Produce gameplay-visible assets first; search `pressmake_library_search` before generating; when queuing slow media (`generate_3d_model`, `music`, or batched `waitSeconds: 0` images/audio), keep coding independent gameplay and fallbacks immediately, then collect pending receipts via `resume_media` (`waitSeconds: 0`) before loading and before `pressmake_playtest_candidate`; record provenance, license and SHA-256 in `src/assets.manifest.json`; close every item (produced, reused, or explicit procedural fallback, reporting any still-pending receipt accurately at handoff).
 
 ## 4. Opening shot & sensory anchors
-First 2 seconds: readable foreground hero, moving mid-ground landmark, far silhouette — legible on desktop and 9:16. Lightweight title over a live attract scene; gameplay strictly player-controlled. Use a concrete sky/key/shadow palette triad, landmarks and ambient life. Spend detail where the camera looks (third-person back/shoulders/cloak; first-person hands/tools). Distinct silhouettes for rivals, hazards and interactables.
+First 2 seconds: frame a readable focal subject on desktop and 9:16. Use a moving landmark and distant silhouette where an open world benefits from depth. For fixed-camera play, frame the object being manipulated and the cues the player uses. Lightweight title over the live scene; gameplay strictly player-controlled. Specify the palette, lighting and detail visible from the actual player camera. Distinct silhouettes for rivals, hazards and interactables.
 
 ## 5. Contract-first coupling
-Lock coordinates, state transitions and event schemas up front. One shared tuning table drives physics, VFX, camera kick, audio and HUD from single-source events. Every `src/config.json` slider is domain-specific and wired live.
+Agree on coordinates, state transitions and event schemas up front. Document these implementation decisions in `coreLoop`, `keyChoices` or code comments. Only creator-approved protections belong in `lockedRules`. One shared tuning table drives physics, VFX, camera kick, audio and HUD from single-source events. Each `src/config.json` slider is wired live and uses `feel`, `difficulty`, `presentation` or `accessibility` as its category.
 
 ## 6. Probes, QA and regression lock
 1. `experienceProbe`: the representative action from a fresh playing state with real desktop and touch inputs plus a persistent metric.

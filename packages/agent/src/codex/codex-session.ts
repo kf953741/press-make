@@ -27,6 +27,7 @@ import {
 import { listTrackedSourceFiles, sha256FileStreaming } from "@pressmake/protocol/node";
 import { stageCodingSkills } from "../coding-skills.js";
 import {
+  DEFAULT_AGENT_MEDIA_WAIT_BUDGET_MS,
   buildCodexDynamicToolSpecs,
   executeUnifiedHostTool,
   type UnifiedHostToolCallbacks,
@@ -38,6 +39,7 @@ import {
 } from "../unified-tools.js";
 import { downscalePngDataUrlForAi } from "../media-tools.js";
 import { redactSecrets } from "../redact.js";
+import { extractPortableTranscript } from "../snapshot-transcript.js";
 import {
   CODEX_ISOLATION_CONFIG,
   CODEX_MEMORY_ISOLATION_VERSION,
@@ -50,11 +52,8 @@ import {
 import { codexProjectPoolKey, type CodexPoolLease, type CodexServerPool } from "./codex-server-pool.js";
 import { buildCodexChildEnv, resolveCodexBinary } from "./discovery.js";
 import { MAX_CODEX_IMAGE_BYTES, readCodexImage } from "./images.js";
+import { AgentWaitStateTracker } from "../wait-state-tracker.js";
 
-/** Idle/inactivity timeout: resets on every Codex stream/tool/progress notification so long edits + image gen never die mid-flight! */
-const IDLE_TIMEOUT_MS = 180_000;
-/** Hard safety ceiling for a single Codex turn (90 minutes; idle watchdog & user cancel remain active). */
-const MAX_TURN_TIMEOUT_MS = 5_400_000;
 const MAX_INLINE_IMAGES_PER_TURN = 4;
 
 /**
@@ -116,6 +115,12 @@ export interface CodexCodingSessionOptions {
   env?: Record<string, string>;
   /** Internal test hook to run a fake JSON-RPC server process. */
   spawnSpec?: CodexSpawnSpec;
+  /** Optional caller-supplied inactivity / max-turn timeouts (for CI / evals / tests). */
+  idleTimeoutMs?: number;
+  maxTurnTimeoutMs?: number;
+  /** Optional silence-notice thresholds (defaults: 20s quiet, 150s extended; exposed for tests). */
+  waitQuietMs?: number;
+  waitExtendedMs?: number;
 }
 
 async function syncIsolatedWorkspaceBack(
@@ -420,25 +425,13 @@ function parseStoredPayload(snapshot?: SessionSnapshot): {
       };
     }
   }
-  if (snapshot.adapterKind === "claude-code") {
-    try {
-      const parsed = JSON.parse(snapshot.payloadJson) as Partial<CodexStoredPayload>;
-      const transcript = Array.isArray(parsed.transcript)
-        ? parsed.transcript
-            .filter(
-              (item): item is CodexTranscriptEntry =>
-                Boolean(
-                  item &&
-                    (item.role === "user" || item.role === "assistant") &&
-                    typeof item.text === "string",
-                ),
-            )
-            .slice(-12)
-        : [];
-      return { threadId: null, lastTurnId: null, revision: null, memoryIsolationVersion: null, transcript };
-    } catch {
-      return { threadId: null, lastTurnId: null, revision: null, memoryIsolationVersion: null, transcript: [] };
-    }
+  if (
+    snapshot.adapterKind === "claude-code" ||
+    snapshot.adapterKind === "acp-cli" ||
+    snapshot.adapterKind === "opencode"
+  ) {
+    const transcript = extractPortableTranscript(snapshot, { maxEntries: 12, maxEntryChars: 800 });
+    return { threadId: null, lastTurnId: null, revision: null, memoryIsolationVersion: null, transcript };
   }
   if (snapshot.adapterKind === "pi-sdk") {
     try {
@@ -638,6 +631,9 @@ export class CodexCodingSession implements CodingSession {
     let ownedPrivateTmpDir: string | null = null;
     let poolLease: CodexPoolLease | null = null;
     let serverHealthyForPool = false;
+    let needsSyncBack = false;
+    let isolatedWsForCleanup: string | null = null;
+    let syncedBackOnSuccess = false;
     const inFlightCallbacks = new Set<Promise<unknown>>();
     const emit = (ev: RuntimeEvent) => onEvent?.(ev);
 
@@ -675,7 +671,7 @@ export class CodexCodingSession implements CodingSession {
       );
       let realIsolatedWs: string;
       let realPrivateTmpDir: string | undefined;
-      const needsSyncBack = !directInPlace && mode === "execute";
+      needsSyncBack = !directInPlace && mode === "execute";
 
       if (directInPlace) {
         this.lastMaterializationStrategy = "in-place";
@@ -688,6 +684,9 @@ export class CodexCodingSession implements CodingSession {
         const isolatedWorkspace = path.join(attemptSandboxRoot, "workspace");
         await copyTrackedWorkspace(request.workspaceDir, isolatedWorkspace, attemptAbort.signal);
         realIsolatedWs = await realpath(isolatedWorkspace);
+        if (needsSyncBack) {
+          isolatedWsForCleanup = realIsolatedWs;
+        }
       }
 
       if (!useServerPool) {
@@ -724,6 +723,8 @@ export class CodexCodingSession implements CodingSession {
         ...(request.baselineArtDirection !== undefined ? { baselineArtDirection: request.baselineArtDirection } : {}),
         userPrompt: request.userPrompt,
         signal: attemptAbort.signal,
+        mediaAsyncDefaults: true,
+        mediaWaitBudgetMs: DEFAULT_AGENT_MEDIA_WAIT_BUDGET_MS,
         callbacks: {
           ...(hostToolCallbacks ?? {}),
           onQuestionnaire: (q: TurnQuestionnaire) => {
@@ -774,16 +775,44 @@ export class CodexCodingSession implements CodingSession {
       const imageImports = new Map<string, Promise<GeneratedTurnImage>>();
       let imageImportChain: Promise<void> = Promise.resolve();
       let totalImportedImageBytes = 0;
+      const activeHostToolCalls = new Set<string>();
+      const idleTimeoutMs =
+        typeof this.options.idleTimeoutMs === "number" &&
+        Number.isFinite(this.options.idleTimeoutMs) &&
+        this.options.idleTimeoutMs > 0
+          ? this.options.idleTimeoutMs
+          : undefined;
+      const maxTurnTimeoutMs =
+        typeof this.options.maxTurnTimeoutMs === "number" &&
+        Number.isFinite(this.options.maxTurnTimeoutMs) &&
+        this.options.maxTurnTimeoutMs > 0
+          ? this.options.maxTurnTimeoutMs
+          : undefined;
+      const waitTracker = new AgentWaitStateTracker({
+        attemptId: request.attemptId,
+        emit,
+        ...(this.options.waitQuietMs !== undefined ? { quietMs: this.options.waitQuietMs } : {}),
+        ...(this.options.waitExtendedMs !== undefined ? { extendedMs: this.options.waitExtendedMs } : {}),
+      });
       let idleTimer: NodeJS.Timeout | null = null;
-      const touchActivity = () => {
-        if (!idleTimer || turnFinished) return;
-        clearTimeout(idleTimer);
+      let idleWatchdogArmed = false;
+      const syncIdleTimer = () => {
+        if (idleTimer) {
+          clearTimeout(idleTimer);
+          idleTimer = null;
+        }
+        if (idleTimeoutMs === undefined || !idleWatchdogArmed || turnFinished || activeHostToolCalls.size > 0) return;
         idleTimer = setTimeout(() => {
           settleTurn({
             ok: false,
-            errorMessage: `Codex turn became unresponsive (no activity for ${Math.round(IDLE_TIMEOUT_MS / 1000)}s)`,
+            errorMessage: `Codex turn became unresponsive (no activity for ${Math.round(idleTimeoutMs / 1000)}s)`,
           });
-        }, IDLE_TIMEOUT_MS);
+        }, idleTimeoutMs);
+        idleTimer.unref?.();
+      };
+      const touchActivity = () => {
+        syncIdleTimer();
+        waitTracker.noteProgress(activeHostToolCalls.size > 0 ? "tool" : "provider");
       };
 
       let resolveTurn!: (status: { ok: boolean; errorMessage?: string }) => void;
@@ -794,6 +823,9 @@ export class CodexCodingSession implements CodingSession {
       const settleTurn = (status: { ok: boolean; errorMessage?: string }) => {
         if (turnFinished) return;
         turnFinished = true;
+        idleWatchdogArmed = false;
+        activeHostToolCalls.clear();
+        waitTracker.dispose();
         if (idleTimer) {
           clearTimeout(idleTimer);
           idleTimer = null;
@@ -817,10 +849,11 @@ export class CodexCodingSession implements CodingSession {
                   success: false,
                 };
               }
-              touchActivity();
               const toolName = String(params.tool ?? params.name ?? "");
               const rawArgs = asRecord(params.arguments) ?? {};
               const callId = String(params.callId ?? params.id ?? `dyn-${Date.now()}`);
+              activeHostToolCalls.add(callId);
+              touchActivity();
               const target = extractCodexToolTarget(rawArgs);
               const t0 = Date.now();
               emit({
@@ -831,7 +864,13 @@ export class CodexCodingSession implements CodingSession {
                 ...(target ? { target } : {}),
                 timestamp: new Date().toISOString(),
               });
-              const result = await executeUnifiedHostTool(toolCtx, toolName, rawArgs);
+              let result: Awaited<ReturnType<typeof executeUnifiedHostTool>>;
+              try {
+                result = await executeUnifiedHostTool(toolCtx, toolName, rawArgs);
+              } finally {
+                activeHostToolCalls.delete(callId);
+                touchActivity();
+              }
               const summary = result.text ? truncateSingleLine(result.text, 200) : undefined;
               emit({
                 type: "tool_finished",
@@ -849,6 +888,9 @@ export class CodexCodingSession implements CodingSession {
               ];
               for (const img of result.images ?? []) {
                 contentItems.push({ type: "inputImage", imageUrl: img.dataUrl });
+              }
+              for (const notice of result.notices ?? []) {
+                contentItems.push({ type: "inputText", text: notice });
               }
               return { contentItems, success: result.ok };
             })();
@@ -1448,21 +1490,23 @@ export class CodexCodingSession implements CodingSession {
       for (const [method, params] of earlyNotifications) handlers.onNotification(method, params);
       earlyNotifications.length = 0;
 
-      idleTimer = setTimeout(() => {
-        settleTurn({
-          ok: false,
-          errorMessage: `Codex turn became unresponsive (no activity for ${Math.round(IDLE_TIMEOUT_MS / 1000)}s)`,
-        });
-      }, IDLE_TIMEOUT_MS);
-      const maxTimer = setTimeout(() => {
-        settleTurn({
-          ok: false,
-          errorMessage: `Codex turn exceeded maximum duration (${Math.round(MAX_TURN_TIMEOUT_MS / 1000)}s)`,
-        });
-      }, MAX_TURN_TIMEOUT_MS);
+      idleWatchdogArmed = true;
+      syncIdleTimer();
+      waitTracker.start(activeHostToolCalls.size > 0 ? "tool" : "provider");
+      const maxTimer =
+        maxTurnTimeoutMs !== undefined
+          ? setTimeout(() => {
+              settleTurn({
+                ok: false,
+                errorMessage: `Codex turn exceeded maximum duration (${Math.round(maxTurnTimeoutMs / 1000)}s)`,
+              });
+            }, maxTurnTimeoutMs)
+          : null;
+      maxTimer?.unref?.();
 
       const outcome = await turnDone;
-      clearTimeout(maxTimer);
+      if (maxTimer) clearTimeout(maxTimer);
+      waitTracker.dispose();
       if (idleTimer) {
         clearTimeout(idleTimer);
         idleTimer = null;
@@ -1520,6 +1564,7 @@ export class CodexCodingSession implements CodingSession {
 
       if (needsSyncBack) {
         await syncIsolatedWorkspaceBack(realIsolatedWs, request.workspaceDir, attemptAbort.signal);
+        syncedBackOnSuccess = true;
         attemptAbort.signal.throwIfAborted();
       }
 
@@ -1593,6 +1638,20 @@ export class CodexCodingSession implements CodingSession {
         await poolLease.release(serverHealthyForPool);
       } else {
         await attempt.server?.stop();
+      }
+      // On cancel/failure in `isolated-copy` mode, sync already-written files back AFTER the
+      // Codex process and all dynamic tool callbacks have fully stopped so Orchestrator can seal them.
+      if (needsSyncBack && !syncedBackOnSuccess && isolatedWsForCleanup && !serverHealthyForPool) {
+        const cleanupAc = new AbortController();
+        const cleanupTimer = setTimeout(() => cleanupAc.abort(), 10_000);
+        cleanupTimer.unref?.();
+        try {
+          await syncIsolatedWorkspaceBack(isolatedWsForCleanup, request.workspaceDir, cleanupAc.signal);
+        } catch {
+          // Best-effort partial progress preservation; never mask primary outcome.
+        } finally {
+          clearTimeout(cleanupTimer);
+        }
       }
       await stagedSkills?.cleanup();
       if (attemptSandboxRoot) {

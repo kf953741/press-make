@@ -21,6 +21,7 @@ import {
   type SfxAdapterProtocol,
   type SpeechAdapterProtocol,
 } from "@pressmake/protocol";
+import { getAcpAgentProfileByProviderId } from "./acp/profiles/index.js";
 
 export interface BuiltinProviderDefinition {
   readonly id: string;
@@ -205,6 +206,18 @@ export const BUILTIN_PROVIDER_DEFINITIONS: readonly BuiltinProviderDefinition[] 
     id: "claude-code",
     displayName: "Claude Code CLI",
     description: "本机 Claude Code CLI 编程代理",
+    kind: "local-cli",
+    builtIn: true,
+    requiresSecret: false,
+    capabilities: ["llm"],
+    llmModels: [],
+    imageModels: [],
+    speechModels: [],
+  },
+  {
+    id: "antigravity-cli",
+    displayName: "Antigravity CLI",
+    description: "本机 Google Antigravity CLI 编程代理（ACP）",
     kind: "local-cli",
     builtIn: true,
     requiresSecret: false,
@@ -432,6 +445,14 @@ export function resolveMediaCapabilitiesStatus(params: {
       enabled = override?.enabled ?? Boolean(settings.claudeCode?.enabled);
       connected = Boolean(settings.claudeCode?.enabled);
       statusHint = connected ? "本机 Claude Code CLI 已启用" : "在 Agent 设置中启用本机 Claude Code CLI";
+    } else if (getAcpAgentProfileByProviderId(def.id)) {
+      const acpProfile = getAcpAgentProfileByProviderId(def.id)!;
+      const agentCfg = settings.acp?.agents?.[acpProfile.id];
+      enabled = override?.enabled ?? Boolean(agentCfg?.enabled);
+      connected = Boolean(agentCfg?.enabled);
+      statusHint = connected
+        ? `本机 ${acpProfile.displayName} 已启用`
+        : `在 Agent 设置中启用本机 ${acpProfile.displayName}`;
     } else {
       enabled = override?.enabled ?? true;
       connected = hasSecret || loopbackOverride;

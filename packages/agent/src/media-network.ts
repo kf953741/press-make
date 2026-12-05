@@ -5,6 +5,14 @@ export function redactMediaProviderText(text: string, secrets: readonly string[]
   return scrubMediaProviderText(redactSecrets(text, secrets));
 }
 
+/** HTTP status from the generation request itself, never from reading its artifact. */
+export class MediaGenerationHttpError extends Error {
+  constructor(message: string, readonly httpStatus: number, apiKey?: string) {
+    super(redactMediaProviderText(message, apiKey ? [apiKey] : []));
+    this.name = "MediaGenerationHttpError";
+  }
+}
+
 export function parseMediaTransportUrl(rawUrl: string): URL {
   const url = new URL(rawUrl);
   const loopback = ["127.0.0.1", "localhost", "[::1]"].includes(url.hostname);

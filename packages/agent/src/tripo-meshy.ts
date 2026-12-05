@@ -7,6 +7,8 @@ import {
   MAX_MODEL3D_FILE_BYTES,
   Model3dGenerationRequestSchema,
   Model3dJobPollResultSchema,
+  type MediaJobCheckpoint,
+  type MediaJobCollectionOptions,
   type MediaJobKind,
   type MediaJobRecord,
   type Model3dAdapterProtocol,
@@ -96,7 +98,9 @@ export interface MediaJobClaimInputLike {
   requestFingerprint: string;
   ownerPid?: number;
   operationScoped?: boolean;
+  initialStatus?: "claimed" | "queued";
   model3dResume?: Model3dResumeSettings;
+  collectionOptions?: MediaJobCollectionOptions;
   legacyRequestFingerprint?: string;
 }
 
@@ -108,6 +112,15 @@ export interface MediaJobClaimResultLike {
 /** Structural interface matching `MediaJobJournal` from `@pressmake/core`. */
 export interface MediaJobJournalLike {
   claimSubmission(input: MediaJobClaimInputLike): MediaJobClaimResultLike;
+  transitionQueuedToClaimed(
+    jobId: string,
+    params: { expectedVersion: number; ownerPid?: number },
+  ): { claimed: boolean; job: MediaJobRecord };
+  recordCheckpoint(
+    jobId: string,
+    params: { checkpoint: MediaJobCheckpoint; expectedVersion?: number },
+  ): MediaJobRecord;
+  claimRemoteProcessing(jobId: string, expectedVersion: number, ownerPid?: number): { claimed: boolean; job: MediaJobRecord };
   claimMeshyRefine(jobId: string, params: {
     previewProviderJobId: string;
     expectedVersion: number;
@@ -203,6 +216,8 @@ export interface GenerateModel3dWithJournalParams {
   /** For Meshy v2 text-to-3d when texture=true, automatically run stage-2 refine (default true). */
   meshyRefine?: boolean;
   ownerPid?: number;
+  initialStatus?: "claimed" | "queued";
+  collectionOptions?: MediaJobCollectionOptions;
   signal?: AbortSignal;
   onProgress?: (update: { job: MediaJobRecord; poll: Omit<Model3dJobPollResult, "downloadUrl"> }) => void;
 }
@@ -1615,6 +1630,9 @@ export async function pollModel3dJob(
     targetPolycount?: number;
     waitSeconds?: number;
     exportPollIntervalMs?: number;
+    existingExportId?: string;
+    beforeExportCreate?: () => boolean;
+    onExportCreated?: (info: { exportId: string; targetPolycount: number; textureSize?: number }) => void;
     sleepImpl?: (ms: number, signal?: AbortSignal) => Promise<void>;
     signal?: AbortSignal;
   },
@@ -1625,6 +1643,9 @@ export async function pollModel3dJob(
       ...(opts?.targetPolycount !== undefined ? { targetPolycount: opts.targetPolycount } : {}),
       ...(opts?.waitSeconds !== undefined ? { waitSeconds: opts.waitSeconds } : {}),
       ...(opts?.exportPollIntervalMs !== undefined ? { exportPollIntervalMs: opts.exportPollIntervalMs } : {}),
+      ...(opts?.existingExportId !== undefined ? { existingExportId: opts.existingExportId } : {}),
+      ...(opts?.beforeExportCreate !== undefined ? { beforeExportCreate: opts.beforeExportCreate } : {}),
+      ...(opts?.onExportCreated !== undefined ? { onExportCreated: opts.onExportCreated } : {}),
       ...(opts?.sleepImpl !== undefined ? { sleepImpl: opts.sleepImpl } : {}),
       ...(opts?.signal !== undefined ? { signal: opts.signal } : {}),
     });
@@ -1856,30 +1877,66 @@ function model3dEndpointFingerprint(config: Model3dProviderConfig): string {
   return computeCanonicalFingerprint({ protocol: config.protocol, url: url.trim().replace(/\/+$/, "") });
 }
 
+export function matchesModel3dResumeEndpoint(config: Model3dProviderConfig, job: MediaJobRecord): boolean {
+  return !job.model3dResume || model3dEndpointFingerprint(config) === job.model3dResume.endpointFingerprint;
+}
+
 function jobIdentity(job: MediaJobRecord, config?: Model3dProviderConfig) {
   const secrets = [...(config?.apiKey ? [config.apiKey] : []), ...(config?.diagnosticSecrets ?? [])];
+  const providerJobId = safeTaskId(job.providerJobId, config?.apiKey, config?.diagnosticSecrets);
   return {
     provider: redactMediaProviderText(job.providerId, secrets),
     model: redactMediaProviderText(job.model, secrets),
-    providerJobId: safeTaskId(job.providerJobId, config?.apiKey, config?.diagnosticSecrets) ?? job.jobId,
+    ...(providerJobId ? { providerJobId } : {}),
   };
 }
 
 function currentJobResult(job: MediaJobRecord, config?: Model3dProviderConfig): GenerateModel3dWithJournalResult {
-  const identity = jobIdentity(job, config);
+  const secrets = [...(config?.apiKey ? [config.apiKey] : []), ...(config?.diagnosticSecrets ?? [])];
+  const provider = redactMediaProviderText(job.providerId, secrets);
+  const model = redactMediaProviderText(job.model, secrets);
+  const remoteId = safeTaskId(job.providerJobId, config?.apiKey, config?.diagnosticSecrets);
   const errorMessage = job.errorMessage
     ? safeErrorMessage(job.errorMessage, config?.apiKey, config?.diagnosticSecrets)
     : "3D generation is awaiting provider reconciliation";
   switch (job.status) {
     case "unknown_outcome":
-      return { job, reused: false, outcome: { ...identity, outcome: "unknown_outcome", errorMessage } };
+      return {
+        job,
+        reused: false,
+        outcome: {
+          provider,
+          model,
+          ...(remoteId ? { providerJobId: remoteId } : {}),
+          outcome: "unknown_outcome",
+          errorMessage,
+        },
+      };
     case "failed":
       return {
-        job, reused: false,
-        outcome: { ...identity, outcome: "failed", errorMessage, retryable: job.confirmedNotExecuted },
+        job,
+        reused: false,
+        outcome: {
+          provider,
+          model,
+          ...(remoteId ? { providerJobId: remoteId } : {}),
+          outcome: "failed",
+          errorMessage,
+          retryable: job.confirmedNotExecuted,
+        },
       };
     default:
-      return { job, reused: false, outcome: { ...identity, outcome: "pending" } };
+      return {
+        job,
+        reused: false,
+        outcome: {
+          provider,
+          model,
+          jobId: job.jobId,
+          ...(remoteId ? { providerJobId: remoteId } : {}),
+          outcome: "pending",
+        },
+      };
   }
 }
 
@@ -1978,8 +2035,12 @@ async function continueModel3dJob(
   settings: Pick<Model3dResumeSettings, "mode" | "refine" | "pbr" | "targetPolycount" | "rig" | "animationPreset">,
 ): Promise<GenerateModel3dWithJournalResult> {
   const { journal, signal } = opts;
-  let job = initialJob;
-  const pollOptions = {
+  const processing = journal.claimRemoteProcessing(initialJob.jobId, initialJob.version, opts.ownerPid);
+  let job = processing.job;
+  if (!processing.claimed) {
+    return job.status === "completed" ? completedModel3d(opts, job, config) : currentJobResult(job, config);
+  }
+  const buildPollOptions = () => ({
     mode: settings.mode,
     model: job.model,
     ...(settings.targetPolycount !== undefined ? { targetPolycount: settings.targetPolycount } : {}),
@@ -1987,19 +2048,84 @@ async function continueModel3dJob(
       ? { waitSeconds: 10 }
       : {}),
     ...(opts.pollIntervalMs !== undefined ? { exportPollIntervalMs: opts.pollIntervalMs } : {}),
+    ...(job.checkpoint?.voxaExportId
+      ? { existingExportId: job.checkpoint.voxaExportId }
+      : {}),
+    ...(config.protocol === "voxa-3d-mcp"
+      ? {
+          beforeExportCreate: () => {
+            if (job.checkpoint?.voxaExportStarted) return false;
+            job = journal.recordCheckpoint(job.jobId, {
+              checkpoint: { voxaExportStarted: true },
+              expectedVersion: job.version,
+            });
+            return true;
+          },
+          onExportCreated: (info: { exportId: string; targetPolycount: number; textureSize?: number }) => {
+            job = journal.recordCheckpoint(job.jobId, {
+              checkpoint: {
+                voxaExportId: info.exportId,
+                voxaExportPolycount: info.targetPolycount,
+                ...(info.textureSize !== undefined ? { voxaExportTextureSize: info.textureSize } : {}),
+              },
+              expectedVersion: job.version,
+            });
+          },
+        }
+      : {}),
     ...(opts.sleepImpl !== undefined ? { sleepImpl: opts.sleepImpl } : {}),
     ...(signal ? { signal } : {}),
-  };
+  });
   const defaultMaxWait = config.protocol === "voxa-3d-mcp" ? DEFAULT_VOXA_MAX_WAIT_MS : DEFAULT_MAX_WAIT_MS;
   const deadline = Date.now() + (opts.maxWaitMs ?? defaultMaxWait);
   const maxPollAttempts = opts.maxPollAttempts ?? DEFAULT_MAX_POLL_ATTEMPTS;
   const sleep = opts.sleepImpl ?? defaultSleep;
+  const MAX_TRANSIENT_POLL_RETRIES = 4;
+  const MAX_TRANSIENT_DOWNLOAD_RETRIES = 2;
+  const isTransientRecoveryError = (err: unknown): boolean => {
+    if (signal?.aborted) return false;
+    if (err instanceof Model3dProviderError) {
+      if (err.retryable) return true;
+      if (err.category === "network" || err.category === "server" || err.category === "rate_limit") {
+        return true;
+      }
+      return err.httpStatus === 429 || (err.httpStatus !== undefined && err.httpStatus >= 500);
+    }
+    if (err instanceof Error) {
+      if (err.name === "AbortError") return false;
+      return /timeout|timed out|econnreset|etimedout|eai_again|enotfound|fetch failed|network|socket|502|503|504|429/i.test(
+        `${err.name} ${err.message}`,
+      );
+    }
+    return false;
+  };
+  let consecutivePollErrors = 0;
+  let transientDownloadErrors = 0;
   try {
     for (let attempt = 0; attempt < maxPollAttempts && Date.now() <= deadline; attempt++) {
       const providerJobId = job.providerJobId;
       if (!providerJobId) return currentJobResult(job, config);
       signal?.throwIfAborted();
-      const { downloadUrl, ...poll } = await pollModel3dJob(config, providerJobId, pollOptions);
+      let pollResult: Model3dJobPollResult;
+      try {
+        pollResult = await pollModel3dJob(config, providerJobId, buildPollOptions());
+        consecutivePollErrors = 0;
+      } catch (pollErr) {
+        if (
+          isTransientRecoveryError(pollErr) &&
+          consecutivePollErrors < MAX_TRANSIENT_POLL_RETRIES &&
+          attempt + 1 < maxPollAttempts &&
+          Date.now() < deadline
+        ) {
+          consecutivePollErrors += 1;
+          const backoffMs =
+            opts.pollIntervalMs ?? Math.min(15_000, 2_000 * 2 ** (consecutivePollErrors - 1));
+          await sleep(backoffMs, signal);
+          continue;
+        }
+        throw pollErr;
+      }
+      const { downloadUrl, ...poll } = pollResult;
       if (poll.errorMessage) poll.errorMessage = safeErrorMessage(poll.errorMessage, config.apiKey, config.diagnosticSecrets);
       opts.onProgress?.({ job, poll });
 
@@ -2036,13 +2162,36 @@ async function continueModel3dJob(
         job = journal.recordRemoteSubmitted(job.jobId, {
           providerJobId: refine.providerJobId, expectedVersion: job.version,
         });
+        const refined = journal.claimRemoteProcessing(job.jobId, job.version, opts.ownerPid);
+        job = refined.job;
+        if (!refined.claimed) {
+          return job.status === "completed" ? completedModel3d(opts, job, config) : currentJobResult(job, config);
+        }
         continue;
       }
 
-      const baseArtifact = await downloadModel3dArtifact(config, downloadUrl, {
-        ...(opts.maxBytes !== undefined ? { maxBytes: opts.maxBytes } : {}),
-        ...(signal ? { signal } : {}),
-      });
+      let baseArtifact: Awaited<ReturnType<typeof downloadModel3dArtifact>>;
+      try {
+        baseArtifact = await downloadModel3dArtifact(config, downloadUrl, {
+          ...(opts.maxBytes !== undefined ? { maxBytes: opts.maxBytes } : {}),
+          ...(signal ? { signal } : {}),
+        });
+      } catch (downloadErr) {
+        if (
+          isTransientRecoveryError(downloadErr) &&
+          transientDownloadErrors < MAX_TRANSIENT_DOWNLOAD_RETRIES &&
+          attempt + 1 < maxPollAttempts &&
+          Date.now() < deadline
+        ) {
+          transientDownloadErrors += 1;
+          const backoffMs =
+            opts.pollIntervalMs ?? Math.min(10_000, 2_000 * transientDownloadErrors);
+          await sleep(backoffMs, signal);
+          // Re-poll on the next iteration so an expired signed CDN URL is also refreshed.
+          continue;
+        }
+        throw downloadErr;
+      }
       let finalArtifact = baseArtifact;
       let rigMeta: {
         rigged?: boolean;
@@ -2126,11 +2275,24 @@ async function continueModel3dJob(
   }
 }
 
-export async function generateModel3dWithJournal(
-  params: GenerateModel3dWithJournalParams,
-): Promise<GenerateModel3dWithJournalResult> {
+export interface ClaimedModel3dSubmission {
+  claim: MediaJobClaimResultLike;
+  request: Model3dGenerationRequest;
+  model3dResume: Model3dResumeSettings;
+}
+
+/**
+ * Validate inputs and atomically claim/enqueue the 3D job in `MediaJobJournal` BEFORE
+ * dispatching any remote request or attaching to an in-memory background runner.
+ */
+export function claimModel3dSubmission(
+  params: Pick<
+    GenerateModel3dWithJournalParams,
+    "projectId" | "config" | "request" | "journal" | "meshyRefine" | "ownerPid" | "initialStatus" | "collectionOptions"
+  >,
+): ClaimedModel3dSubmission {
   const req = Model3dGenerationRequestSchema.parse(params.request);
-  const { config, journal, signal } = params;
+  const { config, journal } = params;
   const providerId =
     config.providerId ??
     req.providerId ??
@@ -2168,22 +2330,50 @@ export async function generateModel3dWithJournal(
     model: redactMediaProviderText(model, secrets),
     idempotencyKey: req.idempotencyKey,
     operationScoped: true,
+    ...(params.initialStatus ? { initialStatus: params.initialStatus } : {}),
     requestFingerprint,
     legacyRequestFingerprint,
     model3dResume,
+    ...(params.collectionOptions ? { collectionOptions: params.collectionOptions } : {}),
     ...(params.ownerPid !== undefined ? { ownerPid: params.ownerPid } : {}),
   });
+  return { claim, request: req, model3dResume };
+}
+
+/**
+ * Execute an already claimed/queued 3D submission: atomically transitions `queued -> claimed`
+ * right before remote dispatch (so restarts cleanly recover un-dispatched `queued` jobs),
+ * runs reference upload + capacity retries + remote submission + polling + artifact persistence.
+ */
+export async function executeClaimedModel3dSubmission(
+  params: GenerateModel3dWithJournalParams,
+  claimed: ClaimedModel3dSubmission,
+): Promise<GenerateModel3dWithJournalResult> {
+  const { config, journal, signal } = params;
+  const { claim, request: req, model3dResume } = claimed;
   let job = claim.job;
   if (claim.action === "reuse_completed") return completedModel3d(params, job, config);
   if (claim.action === "in_progress" || claim.action === "failed_terminal") return currentJobResult(job, config);
 
   if (claim.action === "submit") {
+    if (job.status === "queued") {
+      const transitioned = journal.transitionQueuedToClaimed(job.jobId, {
+        expectedVersion: job.version,
+        ...(params.ownerPid !== undefined ? { ownerPid: params.ownerPid } : {}),
+      });
+      job = transitioned.job;
+      if (!transitioned.claimed) {
+        return job.status === "completed" ? completedModel3d(params, job, config) : currentJobResult(job, config);
+      }
+    }
     try {
+      // Provider idempotency is account-wide, whereas operation IDs are project-scoped.
+      const submission = config.protocol === "voxa-3d-mcp" ? { ...req, idempotencyKey: job.jobId } : req;
       const wait = params.sleepImpl ?? defaultSleep;
       let submitted: Model3dSubmitResult;
       for (let retries = 0; ; retries++) {
         try {
-          submitted = await submitModel3dJob(config, req, signal);
+          submitted = await submitModel3dJob(config, submission, signal);
           break;
         } catch (error) {
           if (!(error instanceof Model3dProviderError) || !error.waitingForCapacity ||
@@ -2211,6 +2401,13 @@ export async function generateModel3dWithJournal(
   return continueModel3dJob(params, job, config, model3dResume);
 }
 
+export async function generateModel3dWithJournal(
+  params: GenerateModel3dWithJournalParams,
+): Promise<GenerateModel3dWithJournalResult> {
+  const claimed = claimModel3dSubmission(params);
+  return executeClaimedModel3dSubmission(params, claimed);
+}
+
 /** Resume from a journal row. Only a known provider task may be polled; initial POSTs are never replayed here. */
 export async function resumeModel3dWithJournal(
   opts: Model3dExecutionOptions,
@@ -2219,7 +2416,7 @@ export async function resumeModel3dWithJournal(
 ): Promise<GenerateModel3dWithJournalResult> {
   const { action, job } = opts.journal.resumeJob(jobId);
   const settings = job.model3dResume;
-  if (config && settings && model3dEndpointFingerprint(config) !== settings.endpointFingerprint) {
+  if (config && !matchesModel3dResumeEndpoint(config, job)) {
     config = undefined;
   }
   if (action === "reuse_completed") return completedModel3d(opts, job, config);

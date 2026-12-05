@@ -7,7 +7,7 @@ description: Normalize, rig, light and verify 3D actors and props using grounded
 
 ## 1. Never Drop Unrigged Statues as Hero Characters
 - Verify humanoid motion with the authored bone contract, the engine's pose controls and inverse kinematics for grounded feet.
-- After searching (`pressmake_library_search`) or generating a `.glb` (`pressmake_generate_3d_model`), ALWAYS run `pressmake_inspect_glb` and `pressmake_process_3d_actor` (`role: "humanoid_actor" | "vehicle_prop" | "environment_prop"`).
+- After searching (`pressmake_library_search`) or generating a `.glb` (`pressmake_generate_3d_model`), ALWAYS run `pressmake_inspect_glb` and `pressmake_process_3d_actor` (`role: "humanoid_actor" | "vehicle_prop" | "environment_prop"`). Note: `generate_3d_model` queues in host background (`waitSeconds: 0` default) and returns `outcome: "pending"` immediately — save its `operationId`, build independent code/fallbacks first, then collect via `resume_media` (`waitSeconds: 0`, or up to `90` only when waiting on the last blocker) before inspecting/processing/verifying.
 - `pressmake_process_3d_actor` normalizes metric height (default `1.75m` for humanoids), grounds the pivot (`minY = 0`), optionally synthesizes canonical humanoid skinning via local Blender 4.0+ (`--background --factory-startup --disable-autoexec`), and writes a validated `.actor.json` sidecar containing `boneMap`, `sockets`, `collider`, and `readyForAnimation`.
 - If a humanoid GLB fails rigging (`readyForAnimation === false`), pair it with a verified articulated rig or substitute a rigged library actor and record its provenance.
 

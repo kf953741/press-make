@@ -1,10 +1,10 @@
+import { MediaGenerationHttpError, redactMediaProviderText } from "./media-network.js";
 import {
   TtsGenerationResultSchema,
   type TtsGenerationResult,
   type TtsSpeakerSpec,
 } from "@pressmake/protocol";
 import { sniffImageMediaType } from "./codex/images.js";
-import { redactSecrets } from "./redact.js";
 
 export const DEFAULT_GEMINI_IMAGE_MODEL = "gemini-2.5-flash-image";
 export const DEFAULT_GEMINI_TTS_MODEL = "gemini-3.1-flash-tts-preview";
@@ -92,7 +92,7 @@ interface GeminiGenerateContentResponse {
 }
 
 function makeRedactedError(message: string, apiKey: string, cause?: unknown): Error {
-  const safeMsg = redactSecrets(message, [apiKey]);
+  const safeMsg = redactMediaProviderText(message, [apiKey]);
   const err = new Error(safeMsg);
   if (cause instanceof Error && cause.name === "AbortError") {
     err.name = "AbortError";
@@ -161,11 +161,8 @@ function getInlineData(part: GeminiContentPart): { mimeType?: string; data: stri
 }
 
 function extractApiErrorDetail(rawBody: string, parsed: GeminiGenerateContentResponse | null): string {
-  const fromJson = parsed?.error?.message?.trim();
-  if (fromJson) return fromJson;
-  const trimmed = rawBody.trim();
-  if (!trimmed) return "empty response body";
-  return trimmed.slice(0, 400);
+  const message = parsed?.error?.message;
+  return (typeof message === "string" && message.trim()) || rawBody.trim() || "empty response body";
 }
 
 /**
@@ -316,9 +313,10 @@ export async function generateImageWithGemini(
   }
 
   if (!response.ok) {
-    const detail = extractApiErrorDetail(rawText, parsed);
-    throw makeRedactedError(
+    const detail = redactMediaProviderText(extractApiErrorDetail(rawText, parsed), [apiKey]).slice(0, 400);
+    throw new MediaGenerationHttpError(
       `Gemini image generation failed (HTTP ${response.status}): ${detail}`,
+      response.status,
       apiKey,
     );
   }
@@ -360,7 +358,7 @@ export async function generateImageWithGemini(
     : finishReason && finishReason !== "STOP"
       ? `finishReason=${finishReason}`
       : textSnippets.length
-        ? textSnippets[0]!.slice(0, 200)
+        ? redactMediaProviderText(textSnippets[0]!, [apiKey]).slice(0, 200)
         : "no inline image part returned";
   throw makeRedactedError(`Gemini image generation produced no image: ${reason}`, apiKey);
 }
@@ -472,13 +470,16 @@ export async function generateTtsWithGemini(
 
     if (!response.ok) {
       const detail = extractApiErrorDetail(bodyText, parsed);
+      const fallbackDetail = typeof parsed?.error?.message === "string" ? detail : detail.slice(0, 400);
       const canFallback =
-        i + 1 < modelsToTry.length && isModelNotFoundResponse(response.status, detail);
+        i + 1 < modelsToTry.length && isModelNotFoundResponse(response.status, fallbackDetail);
       if (canFallback) {
         continue;
       }
-      lastError = makeRedactedError(
-        `Gemini TTS failed (HTTP ${response.status}): ${detail}`,
+      const safeDetail = redactMediaProviderText(detail, [apiKey]).slice(0, 400);
+      lastError = new MediaGenerationHttpError(
+        `Gemini TTS failed (HTTP ${response.status}): ${safeDetail}`,
+        response.status,
         apiKey,
       );
       throw lastError;

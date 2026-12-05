@@ -47,6 +47,9 @@ export interface PollVoxaMcpOptions {
   waitSeconds?: number;
   exportPollIntervalMs?: number;
   exportMaxPolls?: number;
+  existingExportId?: string;
+  beforeExportCreate?: () => boolean;
+  onExportCreated?: (info: { exportId: string; targetPolycount: number; textureSize?: number }) => void;
   sleepImpl?: (ms: number, signal?: AbortSignal) => Promise<void>;
   signal?: AbortSignal;
 }
@@ -169,7 +172,7 @@ async function readBoundedText(response: Response, maxBytes: number): Promise<st
   return Buffer.concat(chunks.map((c) => Buffer.from(c.buffer, c.byteOffset, c.byteLength))).toString("utf8");
 }
 
-function parseSseOrJson(rawBody: string, contentType: string): unknown {
+function parseSseOrJson(rawBody: string, contentType: string, requestId: number): unknown {
   const trimmed = rawBody.trim();
   if (!trimmed) return undefined;
   if (!contentType.toLowerCase().includes("text/event-stream")) {
@@ -179,18 +182,18 @@ function parseSseOrJson(rawBody: string, contentType: string): unknown {
       return undefined;
     }
   }
-  let lastParsed: unknown;
   for (const line of trimmed.split(/\r?\n/)) {
     if (!line.startsWith("data:")) continue;
     const payload = line.slice(5).trim();
     if (!payload || payload === "[DONE]") continue;
     try {
-      lastParsed = JSON.parse(payload);
+      const parsed: unknown = JSON.parse(payload);
+      if (asRecord(parsed)?.id === requestId) return parsed;
     } catch {
       // ignore non-JSON SSE keepalives
     }
   }
-  return lastParsed;
+  return undefined;
 }
 
 function extractMessageFromErrorRecord(errObj: unknown, fallback: string): string {
@@ -264,6 +267,7 @@ async function callVoxaMcpRpc(
   try {
     response = await fetchFn(endpointUrl, {
       method: "POST",
+      redirect: "manual",
       headers: {
         ...authHeaders,
         "Content-Type": "application/json",
@@ -291,6 +295,13 @@ async function callVoxaMcpRpc(
     );
   }
 
+  if (response.redirected || (response.status >= 300 && response.status < 400)) {
+    await response.body?.cancel().catch(() => {});
+    throw new Model3dProviderError(`Voxa3D MCP ${operation} refused an HTTP redirect`, {
+      category: "protocol", confirmedNotExecuted: false, retryable: false, httpStatus: response.status,
+    });
+  }
+
   let rawBody = "";
   try {
     rawBody = await readBoundedText(response, MAX_JSON_RESPONSE_BYTES);
@@ -308,7 +319,7 @@ async function callVoxaMcpRpc(
     );
   }
 
-  const parsed = parseSseOrJson(rawBody, response.headers.get("content-type") ?? "");
+  const parsed = parseSseOrJson(rawBody, response.headers.get("content-type") ?? "", id);
   const root = asRecord(parsed);
 
   if (!response.ok) {
@@ -327,6 +338,11 @@ async function callVoxaMcpRpc(
       retryable: false,
       httpStatus: response.status,
       ...(cfg.apiKey !== undefined ? { apiKey: cfg.apiKey } : {}),
+    });
+  }
+  if (root.id !== id) {
+    throw new Model3dProviderError(`Voxa3D MCP ${operation} received a mismatched JSON-RPC response ID`, {
+      category: "protocol", confirmedNotExecuted: false, retryable: false, httpStatus: response.status,
     });
   }
 
@@ -655,7 +671,28 @@ async function resolveOptimizedVoxaExportUrl(
   const maxPolls = opts?.exportMaxPolls ?? DEFAULT_EXPORT_MAX_POLLS;
   const pollIntervalMs = opts?.exportPollIntervalMs ?? DEFAULT_EXPORT_POLL_INTERVAL_MS;
 
+  const pollExistingExport = async (exportId: string): Promise<string | undefined> => {
+    for (let i = 0; i < maxPolls; i++) {
+      opts?.signal?.throwIfAborted();
+      if (i > 0) await sleep(pollIntervalMs, opts?.signal);
+      const polled = await callVoxaMcpTool(cfg, "get_export", { export_id: exportId }, opts?.signal);
+      const status = typeof polled.status === "string" ? polled.status.trim().toLowerCase() : "";
+      if (status === "ready") {
+        const url = pickUrlString(polled.model_url);
+        if (url) return url;
+      }
+      if (status === "failed" || status === "canceled" || status === "cancelled") {
+        return undefined;
+      }
+    }
+    return undefined;
+  };
+
   try {
+    const existingExportId = safeVoxaId(opts?.existingExportId, secrets);
+    if (existingExportId) return await pollExistingExport(existingExportId);
+    opts?.signal?.throwIfAborted();
+    if (opts?.beforeExportCreate?.() === false) return undefined;
     const exp = await callVoxaMcpTool(
       cfg,
       "create_export",
@@ -667,27 +704,19 @@ async function resolveOptimizedVoxaExportUrl(
       },
       opts?.signal,
     );
+    const exportId = safeVoxaId(exp.id ?? exp.export_id, secrets);
+    if (exportId) {
+      opts?.onExportCreated?.({
+        exportId,
+        targetPolycount: snappedPolycount,
+        ...(includeTexture ? { textureSize: 1024 } : {}),
+      });
+    }
+
     const directStatus = typeof exp.status === "string" ? exp.status.trim().toLowerCase() : "";
     const directUrl = pickUrlString(exp.model_url);
-    if (directStatus === "ready" && directUrl) {
-      return directUrl;
-    }
-    const exportId = safeVoxaId(exp.id ?? exp.export_id, secrets);
-    if (!exportId) return undefined;
-
-    for (let i = 0; i < maxPolls; i++) {
-      opts?.signal?.throwIfAborted();
-      if (i > 0) await sleep(pollIntervalMs, opts?.signal);
-      const polled = await callVoxaMcpTool(cfg, "get_export", { export_id: exportId }, opts?.signal);
-      const status = typeof polled.status === "string" ? polled.status.trim().toLowerCase() : "";
-      if (status === "ready") {
-        return pickUrlString(polled.model_url);
-      }
-      if (status === "failed" || status === "canceled" || status === "cancelled") {
-        return undefined;
-      }
-    }
-    return undefined;
+    if (directStatus === "ready" && directUrl) return directUrl;
+    return exportId ? await pollExistingExport(exportId) : undefined;
   } catch {
     opts?.signal?.throwIfAborted();
     return undefined;

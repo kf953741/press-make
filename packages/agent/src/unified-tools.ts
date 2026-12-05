@@ -237,10 +237,10 @@ function buildAssetToolSpec(ctx: UnifiedToolAvailability): CodexDynamicToolSpec 
     kind: {
       type: "string",
       enum: resumeEnabled
-        ? ["all", "image", "audio", "model3d", ...MediaOperationKindSchema.options.filter((k) => k !== "model3d")]
+        ? Array.from(new Set(["all", "image", "audio", "model3d", ...MediaOperationKindSchema.options]))
         : ["all", "image", "audio", "model3d"],
       description: resumeEnabled
-        ? "library_search filter (all|image|audio|model3d) or resume_media kind (sfx|music|model3d)."
+        ? "library_search filter (all|image|audio|model3d) or resume_media kind (image|speech|sfx|music|model3d)."
         : "library_search: asset kind filter (all|image|audio|model3d).",
     },
     path: { type: "string", description: "check_pixel_art / inspect_glb: workspace-relative file path." },
@@ -340,9 +340,18 @@ function buildAssetToolSpec(ctx: UnifiedToolAvailability): CodexDynamicToolSpec 
 
     if (ctx.callbacks?.generateImage) {
       enabledActions.push("generate_image");
-      actionDocs.push("`generate_image` (generate 2D sprite/tile/background via configured image provider)");
+      actionDocs.push(
+        "`generate_image` (generate 2D sprite/tile/background via configured image provider; supports waitSeconds 0..90, default 15s—pass 0 to batch in background)",
+      );
       Object.assign(properties, {
         prompt: { type: "string", description: "Visual description for generate_image / generate_3d_model." },
+        operationId: mediaOperationProperty,
+        waitSeconds: {
+          type: "number",
+          minimum: 0,
+          maximum: 90,
+          description: "Optional wait window in seconds (0..90). 0 queues/peeks without blocking.",
+        },
         slotId: { type: "string", description: "generate_image: existing manifest slot ID." },
         assetKind: { type: "string", enum: ["sprite", "spritesheet", "background", "poster"] },
         providerId: { type: "string" },
@@ -356,10 +365,18 @@ function buildAssetToolSpec(ctx: UnifiedToolAvailability): CodexDynamicToolSpec 
 
     if (ctx.callbacks?.generateModel3d) {
       enabledActions.push("generate_3d_model");
-      actionDocs.push("`generate_3d_model` (generate PBR .glb 3D model via configured 3D provider)");
+      actionDocs.push(
+        "`generate_3d_model` (queue PBR .glb 3D model in host background; defaults to waitSeconds=0 so you can write code immediately and collect later via resume_media)",
+      );
       Object.assign(properties, {
         prompt: { type: "string", description: "Visual description for generate_image / generate_3d_model." },
         operationId: mediaOperationProperty,
+        waitSeconds: {
+          type: "number",
+          minimum: 0,
+          maximum: 90,
+          description: "Optional wait window in seconds (0..90). 0 queues/peeks without blocking.",
+        },
         providerId: { type: "string" },
         modelId: { type: "string" },
         mode: { type: "string", enum: ["text-to-3d", "image-to-3d"] },
@@ -368,14 +385,23 @@ function buildAssetToolSpec(ctx: UnifiedToolAvailability): CodexDynamicToolSpec 
         assetUsage: { type: "string", enum: ["realtime", "source"] },
         texture: { type: "boolean" },
         pbr: { type: "boolean" },
+        rig: { type: "boolean" },
       });
     }
 
     if (ctx.callbacks?.resumeMediaOperation) {
       enabledActions.push("resume_media");
-      actionDocs.push("`resume_media` (recover a recorded media operation by operationId/kind/outputPath)");
+      actionDocs.push(
+        "`resume_media` (collect or check a background media operation by operationId/kind/outputPath; defaults to waitSeconds=0 for instant collect/peek, or up to 90s when waiting)",
+      );
       Object.assign(properties, {
         operationId: mediaOperationProperty,
+        waitSeconds: {
+          type: "number",
+          minimum: 0,
+          maximum: 90,
+          description: "Optional wait window in seconds (0..90). Default 0 on resume_media (instant collect/peek).",
+        },
         assetUsage: { type: "string", enum: ["realtime", "source"] },
       });
     }
@@ -414,10 +440,11 @@ function buildAudioToolSpec(ctx: UnifiedToolAvailability): CodexDynamicToolSpec 
 
   if (ctx.callbacks?.generateSfx) {
     enabledActions.push("sfx");
-    actionDocs.push("`sfx` (AI sound effect generation via configured SFX provider)");
+    actionDocs.push("`sfx` (AI sound effect generation; default waitSeconds=15, pass 0 for background)");
     Object.assign(properties, {
       prompt: { type: "string", description: "sfx / music: sound effect or music description." },
       operationId: mediaOperationProperty,
+      waitSeconds: { type: "number", minimum: 0, maximum: 90, description: "Optional wait window in seconds (0..90)." },
       providerId: { type: "string" },
       modelId: { type: "string" },
       promptInfluence: { type: "number", minimum: 0, maximum: 1 },
@@ -427,10 +454,11 @@ function buildAudioToolSpec(ctx: UnifiedToolAvailability): CodexDynamicToolSpec 
 
   if (ctx.callbacks?.generateMusic) {
     enabledActions.push("music");
-    actionDocs.push("`music` (AI background music track via configured Music provider)");
+    actionDocs.push("`music` (AI background music track; default waitSeconds=5, runs in background if slower)");
     Object.assign(properties, {
       prompt: { type: "string", description: "sfx / music: sound effect or music description." },
       operationId: mediaOperationProperty,
+      waitSeconds: { type: "number", minimum: 0, maximum: 90, description: "Optional wait window in seconds (0..90)." },
       providerId: { type: "string" },
       modelId: { type: "string" },
       instrumental: { type: "boolean" },
@@ -440,9 +468,11 @@ function buildAudioToolSpec(ctx: UnifiedToolAvailability): CodexDynamicToolSpec 
 
   if (ctx.callbacks?.generateTts) {
     enabledActions.push("tts");
-    actionDocs.push("`tts` (voiceover/dialogue speech synthesis via configured speech provider)");
+    actionDocs.push("`tts` (voiceover/dialogue speech synthesis; default waitSeconds=15, pass 0 for background)");
     Object.assign(properties, {
       text: { type: "string", description: "tts: spoken script text (1-4000 chars)." },
+      operationId: mediaOperationProperty,
+      waitSeconds: { type: "number", minimum: 0, maximum: 90, description: "Optional wait window in seconds (0..90)." },
       providerId: { type: "string" },
       modelId: { type: "string" },
       model: { type: "string", description: "tts: alias for modelId." },

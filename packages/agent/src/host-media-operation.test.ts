@@ -1,10 +1,86 @@
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { expect, it, vi } from "vitest";
-import { createRestrictedWorkspaceOps, generateProceduralGlbBuffer, inspectGlbBuffer } from "@pressmake/core";
+import {
+  createRestrictedWorkspaceOps,
+  decodeImageRgba,
+  encodePngRgba,
+  generateProceduralGlbBuffer,
+  inspectGlbBuffer,
+  synthesizeProceduralWavBuffer,
+} from "@pressmake/core";
 import { sha256Hex } from "@pressmake/protocol/node";
 import { buildCodexDynamicToolSpecs, executeUnifiedHostTool, type UnifiedHostToolCallbacks } from "./host-tools.js";
+
+it("compares the original destination under the write lock for direct and resumed collection", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "pressmake-media-cas-"));
+  try {
+    const ops = createRestrictedWorkspaceOps(root);
+    const outputPath = "assets/coin.wav";
+    const original = Buffer.from("original");
+    const changed = Buffer.from("edited while generation was active");
+    const collectionOptions = { outputPath, expectedOutputBaseHash: sha256Hex(original) };
+    const audio = (text: string) => ({
+      outcome: "completed" as const, provider: "fixture", model: "fixture",
+      bytesBase64: Buffer.from(text).toString("base64"), mediaType: "audio/wav" as const,
+      sampleRate: 22050, durationSec: 1, costUsd: 0,
+    });
+    const ctx = {
+      workspaceDir: root, ops, mode: "execute" as const,
+      callbacks: {
+        generateSfx: async () => audio("generated"),
+        getMediaCollectionOptions: () => collectionOptions,
+        resumeMediaOperation: async (_kind: unknown, operationId: string) => ({
+          kind: "sfx" as const, operationId, collectionOptions, result: audio(operationId),
+        }),
+      },
+    };
+    await ops.writeBytes(outputPath, changed);
+    const direct = await executeUnifiedHostTool(ctx, "pressmake_generate_sfx", {
+      operationId: "cached", prompt: "coin", outputPath,
+    });
+    expect(direct.details?.outcome).toBe("destination_modified_conflict");
+    expect(await ops.readBytes(outputPath)).toEqual(changed);
+    await ops.deleteFile(outputPath);
+    const collect = (operationId: string, dest = outputPath) => executeUnifiedHostTool(ctx, "pressmake_resume_media_operation", {
+      kind: "sfx", operationId, outputPath: dest,
+    });
+    expect((await collect("deleted")).details?.outcome).toBe("destination_modified_conflict");
+    await ops.writeBytes(outputPath, original);
+    const pair = await Promise.all([collect("first"), collect("second")]);
+    expect(pair.filter((result) => result.ok)).toHaveLength(1);
+    expect(pair.find((result) => !result.ok)?.details?.outcome).toBe("destination_modified_conflict");
+    expect((await ops.readBytes(outputPath)).toString()).toBe(pair.find((result) => result.ok)?.details?.operationId);
+    expect((await collect("new", "assets/new.wav")).ok).toBe(true);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+it("preserves other kinds' completion notices when operation IDs are shared", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "pressmake-media-kind-notice-"));
+  try {
+    const notices = (["speech", "sfx"] as const).map((kind) => ({
+      jobId: kind, kind, projectId: "same", operationId: "same-id", outputPath: "assets/coin.wav",
+      outcome: "completed" as const, provider: "fixture", model: "fixture", settledAt: new Date().toISOString(), version: 1,
+    }));
+    const result = await executeUnifiedHostTool({
+      workspaceDir: root, mode: "execute", ops: createRestrictedWorkspaceOps(root), callbacks: {
+        drainMediaReadyNotices: () => notices.splice(0),
+        generateSfx: async () => ({
+          outcome: "completed", provider: "fixture", model: "fixture", bytesBase64: "YXVkaW8=",
+          mediaType: "audio/wav", sampleRate: 22050, durationSec: 1, costUsd: 0,
+        }),
+      },
+    }, "pressmake_generate_sfx", { operationId: "same-id", prompt: "coin", outputPath: "assets/coin.wav" });
+    expect(JSON.parse(result.text)).toMatchObject({ kind: "sfx", outcome: "completed" });
+    expect(result.notices?.join("\n")).toContain("READY speech");
+    expect(result.notices?.join("\n")).not.toContain("READY sfx");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
 
 it("propagates stable operation IDs for all paid media tools and resumes by ID into the candidate", async () => {
   const workspaceDir = await mkdtemp(path.join(os.tmpdir(), "pressmake-media-tools-"));
@@ -200,4 +276,306 @@ it("rejects a role mismatch before adopting a small model, and salvages the exac
       .toMatchObject({ok:true,details:{readiness:{status:"eligible-for-scene-review",sceneReviewRequired:true}}});
     expect(generateModel3d).toHaveBeenCalledTimes(1);
   } finally { await rm(root,{recursive:true,force:true}); }
+});
+
+it("returns non-error pending status with elapsedSec, optional progressPct, and propagates mediaWaitBudgetMs", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "pressmake-media-pending-"));
+  try {
+    const generateModel3d = vi.fn<NonNullable<UnifiedHostToolCallbacks["generateModel3d"]>>(async () => ({
+      outcome: "pending",
+      provider: "voxa3d",
+      model: "textured",
+      providerJobId: "task-1",
+      progressPct: 62,
+      elapsedMs: 90_000,
+    }));
+    const resumeMediaOperation = vi.fn<NonNullable<UnifiedHostToolCallbacks["resumeMediaOperation"]>>(
+      async (_kind, operationId) => ({
+        kind: "model3d",
+        operationId,
+        result: {
+          outcome: "pending",
+          provider: "future-sync-3d",
+          model: "v1",
+          providerJobId: operationId,
+          elapsedMs: 120_000,
+        },
+      }),
+    );
+    const ctx = {
+      workspaceDir: root,
+      ops: createRestrictedWorkspaceOps(root),
+      mode: "execute" as const,
+      toolSurface: "unified" as const,
+      mediaWaitBudgetMs: 90_000,
+      callbacks: { generateModel3d, resumeMediaOperation },
+    };
+
+    const started = await executeUnifiedHostTool(ctx, "pressmake_asset", {
+      action: "generate_3d_model",
+      prompt: "Tactical soldier",
+      outputPath: "art-source/soldier.glb",
+      assetUsage: "source",
+      operationId: "op-soldier-1",
+    });
+    expect(started).toMatchObject({
+      ok: true,
+      details: {
+        operationId: "op-soldier-1",
+        outputPath: "art-source/soldier.glb",
+        kind: "model3d",
+        outcome: "pending",
+        workspaceFileWritten: false,
+        progressPct: 62,
+        elapsedSec: 90,
+        nextStep: expect.stringContaining('assetUsage: "source"'),
+      },
+    });
+    expect(generateModel3d).toHaveBeenCalledWith(expect.objectContaining({ waitBudgetMs: 90_000 }));
+
+    const polled = await executeUnifiedHostTool(ctx, "pressmake_asset", {
+      action: "resume_media",
+      kind: "model3d",
+      operationId: "op-soldier-1",
+      outputPath: "art-source/soldier.glb",
+      assetUsage: "source",
+    });
+    expect(polled).toMatchObject({
+      ok: true,
+      details: {
+        operationId: "op-soldier-1",
+        outcome: "pending",
+        workspaceFileWritten: false,
+        elapsedSec: 120,
+      },
+    });
+    expect(polled.details?.progressPct).toBeUndefined();
+    expect(resumeMediaOperation).toHaveBeenCalledWith("model3d", "op-soldier-1", undefined, {
+      waitBudgetMs: 90_000,
+    });
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+it("unifies image (with in-memory bg_remove + art direction), speech, waitSeconds defaults, conflict guard, and piggyback notices", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "pressmake-unified-5kind-"));
+  try {
+    // 4x4 PNG with solid green border + red center sprite so in-memory bg_remove clears corners cleanly
+    const rgba = new Uint8Array(4 * 4 * 4);
+    for (let y = 0; y < 4; y++) {
+      for (let x = 0; x < 4; x++) {
+        const i = (y * 4 + x) * 4;
+        const isCenter = x >= 1 && x <= 2 && y >= 1 && y <= 2;
+        rgba[i] = isCenter ? 220 : 20;
+        rgba[i + 1] = isCenter ? 40 : 230;
+        rgba[i + 2] = 20;
+        rgba[i + 3] = 255;
+      }
+    }
+    const rawPng = encodePngRgba({ width: 4, height: 4, rgba });
+    const wav = synthesizeProceduralWavBuffer({ preset: "coin" }).wavBuffer;
+
+    const generateImage = vi.fn<NonNullable<UnifiedHostToolCallbacks["generateImage"]>>(async () => ({
+      outcome: "pending",
+      provider: "openai",
+      model: "gpt-image-1",
+      jobId: "job-img-1",
+      elapsedMs: 1,
+    }));
+    const generateTts = vi.fn<NonNullable<UnifiedHostToolCallbacks["generateTts"]>>(async () => ({
+      outcome: "pending",
+      provider: "gemini",
+      model: "gemini-tts",
+      jobId: "job-tts-1",
+      elapsedMs: 1,
+    }));
+    const generateModel3d = vi.fn<NonNullable<UnifiedHostToolCallbacks["generateModel3d"]>>(async () => ({
+      outcome: "pending",
+      provider: "voxa3d",
+      model: "textured",
+      jobId: "job-3d-1",
+      elapsedMs: 0,
+    }));
+    const pendingNotices: Array<{
+      jobId: string;
+      projectId: string;
+      kind: "image";
+      operationId: string;
+      outputPath: string;
+      outcome: "completed";
+      provider: string;
+      model: string;
+      settledAt: string;
+      version: number;
+    }> = [];
+    const drainMediaReadyNotices = vi.fn(() => pendingNotices.splice(0));
+    const resumeMediaOperation = vi.fn<NonNullable<UnifiedHostToolCallbacks["resumeMediaOperation"]>>(
+      async (kind, operationId) => {
+        if (kind === "image") {
+          return {
+            kind: "image",
+            operationId,
+            collectionOptions: {
+              outputPath: "assets/hero.png",
+              transparentBackground: true,
+              appliedArtDirection: true,
+              expectedOutputBaseHash: null,
+            },
+            result: {
+              outcome: "completed",
+              provider: "openai",
+              model: "gpt-image-1",
+              mediaType: "image/png",
+              bytesBase64: rawPng.toString("base64"),
+              costUsd: 0.04,
+            },
+          };
+        }
+        return {
+          kind: "speech",
+          operationId,
+          collectionOptions: { outputPath: "assets/vo/intro.wav", expectedOutputBaseHash: null },
+          result: {
+            outcome: "completed",
+            provider: "gemini",
+            model: "gemini-tts",
+            voice: "Leda",
+            mediaType: "audio/wav",
+            bytesBase64: wav.toString("base64"),
+            sampleRate: 22050,
+            durationSec: 0.4,
+            costUsd: 0.01,
+          },
+        };
+      },
+    );
+
+    const ctx = {
+      workspaceDir: root,
+      ops: createRestrictedWorkspaceOps(root),
+      mode: "execute" as const,
+      toolSurface: "unified" as const,
+      mediaAsyncDefaults: true,
+      callbacks: {
+        generateImage,
+        generateTts,
+        generateModel3d,
+        resumeMediaOperation,
+        drainMediaReadyNotices,
+      },
+    };
+
+    // 1. model3d defaults to waitBudgetMs: 0 under mediaAsyncDefaults
+    const m3d = await executeUnifiedHostTool(ctx, "pressmake_asset", {
+      action: "generate_3d_model",
+      prompt: "Sci-fi crate",
+      outputPath: "assets/crate.glb",
+      operationId: "op-3d-zero",
+    });
+    expect(m3d).toMatchObject({ ok: true, details: { outcome: "pending", kind: "model3d" } });
+    expect(generateModel3d).toHaveBeenCalledWith(expect.objectContaining({ waitBudgetMs: 0 }));
+
+    // 2. image with explicit waitSeconds: 0 returns pending without writing raw file, then resumes with in-memory bg_remove!
+    const imgStart = await executeUnifiedHostTool(ctx, "pressmake_asset", {
+      action: "generate_image",
+      prompt: "Hero sprite",
+      outputPath: "assets/hero.png",
+      transparentBackground: true,
+      operationId: "op-img-1",
+      waitSeconds: 0,
+    });
+    expect(imgStart).toMatchObject({ ok: true, details: { outcome: "pending", kind: "image", workspaceFileWritten: false } });
+    expect(generateImage).toHaveBeenCalledWith(expect.objectContaining({ waitBudgetMs: 0 }));
+    await expect(readFile(path.join(root, "assets/hero.png"))).rejects.toMatchObject({ code: "ENOENT" });
+
+    // Simulate background image job finishing while agent continues calling other tools
+    pendingNotices.push({
+      jobId: "job-img-1",
+      projectId: "proj-test",
+      kind: "image",
+      operationId: "op-img-1",
+      outputPath: "assets/hero.png",
+      outcome: "completed",
+      provider: "openai",
+      model: "gpt-image-1",
+      settledAt: new Date().toISOString(),
+      version: 1,
+    });
+
+    // 3. Unrelated tool call receives piggyback notice separately in result.notices while result.text stays pure JSON
+    const listed = await executeUnifiedHostTool(ctx, "pressmake_asset", { action: "library_search" });
+    expect(listed.ok).toBe(true);
+    expect(() => JSON.parse(listed.text)).not.toThrow();
+    expect(listed.notices).toHaveLength(1);
+    expect(listed.notices?.[0]).toContain("op-img-1");
+
+    // 4. resume_media defaults to waitBudgetMs: 0 and runs in-memory bg_remove + persists appliedArtDirection + returns inline preview!
+    const imgDone = await executeUnifiedHostTool(ctx, "pressmake_asset", {
+      action: "resume_media",
+      kind: "image",
+      operationId: "op-img-1",
+      outputPath: "assets/hero.png",
+    });
+    expect(imgDone).toMatchObject({
+      ok: true,
+      details: {
+        outcome: "completed",
+        kind: "image",
+        appliedArtDirection: true,
+        backgroundRemoved: true,
+      },
+    });
+    expect(imgDone.images).toHaveLength(1);
+    expect(resumeMediaOperation).toHaveBeenCalledWith("image", "op-img-1", undefined, { waitBudgetMs: 0 });
+    const writtenImg = decodeImageRgba(await readFile(path.join(root, "assets/hero.png")));
+    expect(writtenImg.rgba[3]).toBe(0); // Top-left corner background removed in memory before write!
+    expect(writtenImg.rgba[(1 * 4 + 1) * 4 + 3]).toBe(255); // Center sprite preserved!
+
+    // 5. Late-overwrite guard catches modified target file on resume
+    await writeFile(path.join(root, "assets/hero.png"), Buffer.from("user-edited-bytes"));
+    const conflict = await executeUnifiedHostTool(ctx, "pressmake_asset", {
+      action: "resume_media",
+      kind: "image",
+      operationId: "op-img-1",
+      outputPath: "assets/hero.png",
+    });
+    expect(conflict).toMatchObject({
+      ok: false,
+      details: { outcome: "destination_modified_conflict", workspaceFileWritten: false },
+    });
+
+    // 6. speech waitSeconds: 0 -> resume_media(kind: "speech")
+    const ttsStart = await executeUnifiedHostTool(ctx, "pressmake_audio", {
+      action: "tts",
+      text: "Mission ready",
+      outputPath: "assets/vo/intro.wav",
+      operationId: "op-tts-1",
+      waitSeconds: 0,
+    });
+    expect(ttsStart).toMatchObject({ ok: true, details: { outcome: "pending", kind: "speech" } });
+    const ttsDone = await executeUnifiedHostTool(ctx, "pressmake_asset", {
+      action: "resume_media",
+      kind: "speech",
+      operationId: "op-tts-1",
+      outputPath: "assets/vo/intro.wav",
+      waitSeconds: 10,
+    });
+    expect(ttsDone).toMatchObject({ ok: true, details: { outcome: "completed", kind: "speech", voice: "Leda" } });
+    expect(resumeMediaOperation).toHaveBeenLastCalledWith("speech", "op-tts-1", undefined, { waitBudgetMs: 10_000 });
+    expect(await readFile(path.join(root, "assets/vo/intro.wav"))).toEqual(wav);
+
+    // 7. Invalid waitSeconds fails fast
+    const badWait = await executeUnifiedHostTool(ctx, "pressmake_asset", {
+      action: "resume_media",
+      kind: "speech",
+      operationId: "op-tts-1",
+      outputPath: "assets/vo/intro.wav",
+      waitSeconds: 120,
+    });
+    expect(badWait.ok).toBe(false);
+    expect(badWait.text).toContain("waitSeconds");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });
