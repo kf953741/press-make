@@ -908,6 +908,7 @@ export function createTuningPanel(context: TuningPanelContext) {
     bindEvents,
     getDirtyPatch,
     handleRollback,
+    handleSaveTuning,
     renderGuardrailsSection,
     renderQuickSliders,
     renderTuningPanel,

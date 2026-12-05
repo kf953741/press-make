@@ -15,6 +15,7 @@ import {
 } from "@pressmake/protocol";
 import { Phaser2DEngineAdapter } from "@pressmake/engine-phaser-2d";
 import { Three3DEngineAdapter } from "@pressmake/engine-three-3d";
+import { writePhase1RealFixtureSources } from "./phase1-real-sources.js";
 
 export type Phase1FixtureId = "coastal-kart-3d" | "ceramic-studio-3d" | "clockwork-puzzle-2d";
 
@@ -483,6 +484,10 @@ export async function materializePhase1FixtureWorkspace(
     )}\n`,
     "utf8",
   );
+
+  // Write real playable Three.js / Phaser gameplay source for each distinct genre fixture
+  // without ever modifying baseline product templates under packages/engines/*/templates/.
+  await writePhase1RealFixtureSources(fixture, targetDir);
 
   return { fixture, engine, workspaceDir: targetDir };
 }

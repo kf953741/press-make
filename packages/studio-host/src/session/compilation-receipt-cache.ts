@@ -37,6 +37,13 @@ interface CachedCompilationEntry {
   cachedArtifact?: BuiltArtifact;
 }
 
+interface InFlightCompilationJob {
+  readonly controller: AbortController;
+  readonly snapshotReady: Promise<string>;
+  readonly promise: Promise<CachedCompilationEntry>;
+  activeWaiters: number;
+}
+
 export interface CompilationCacheStats {
   readonly validateCalls: number;
   readonly validateCacheHits: number;
@@ -113,8 +120,7 @@ export class CompilationReceiptCache {
   private readonly maxEntries: number;
   private cacheRootDir: string | null = null;
   private cacheRootPromise: Promise<string> | null = null;
-  private readonly snapshots = new Map<string, Promise<string>>();
-  private readonly inFlight = new Map<string, Promise<CachedCompilationEntry>>();
+  private readonly inFlight = new Map<string, InFlightCompilationJob>();
   private validateCalls = 0;
   private validateCacheHits = 0;
   private buildCalls = 0;
@@ -202,9 +208,14 @@ export class CompilationReceiptCache {
       }
     }
     if (!entry) {
-      let pending = this.inFlight.get(key);
-      cacheHit = Boolean(pending);
-      if (!pending) {
+      let job = this.inFlight.get(key);
+      if (job?.controller.signal.aborted) {
+        this.inFlight.delete(key);
+        job = undefined;
+      }
+      cacheHit = Boolean(job);
+      if (!job) {
+        const controller = new AbortController();
         const snapshotReady = (async () => {
           const root = await this.ensureCacheRoot();
           const snapshotDir = await mkdtemp(path.join(root, "source-"));
@@ -217,14 +228,16 @@ export class CompilationReceiptCache {
             return snapshotDir;
           } catch (error) { await rm(snapshotDir, { recursive: true, force: true }); throw error; }
         })();
-        this.snapshots.set(key, snapshotReady);
-        pending = (async () => {
+        const promise = (async () => {
           const snapshotDir = await snapshotReady;
           const root = await this.ensureCacheRoot();
           const outDir = await mkdtemp(path.join(root, "artifact-"));
           try {
-            // Waiter cancellation must not cancel another consumer of the same compilation.
-            const compileLimits = { timeoutMs: Math.max(60_000, limits.timeoutMs) };
+            // Shared ref-counted signal: stays alive while >=1 waiter remains, aborts cleanly when the last waiter cancels.
+            const compileLimits: RunLimits = {
+              timeoutMs: Math.max(60_000, limits.timeoutMs),
+              signal: controller.signal,
+            };
             let validation: ValidationReport;
             let artifact: BuiltArtifact | undefined;
             if (engine.validateAndBuild) {
@@ -262,17 +275,53 @@ export class CompilationReceiptCache {
             throw error;
           } finally { await rm(snapshotDir, { recursive: true, force: true }); }
         })();
-        this.inFlight.set(key, pending);
-        void pending.finally(() => { this.inFlight.delete(key); this.snapshots.delete(key); }).catch(() => {});
+        job = { controller, snapshotReady, promise, activeWaiters: 0 };
+        this.inFlight.set(key, job);
+        const createdJob = job;
+        void promise.finally(() => {
+          if (this.inFlight.get(key) === createdJob) this.inFlight.delete(key);
+        }).catch(() => {});
       }
+      const activeJob = job;
+      activeJob.activeWaiters += 1;
+      let released = false;
+      const releaseWaiter = (abortReason?: unknown) => {
+        if (released) return;
+        released = true;
+        activeJob.activeWaiters = Math.max(0, activeJob.activeWaiters - 1);
+        if (abortReason !== undefined && activeJob.activeWaiters === 0 && !activeJob.controller.signal.aborted) {
+          if (this.inFlight.get(key) === activeJob) this.inFlight.delete(key);
+          activeJob.controller.abort(abortReason);
+        }
+      };
       // Do not return cancellation until our snapshot is independent of caller-owned staging.
-      await this.snapshots.get(key);
+      try {
+        await activeJob.snapshotReady;
+      } catch (err) {
+        releaseWaiter(err);
+        throw err;
+      }
       entry = await new Promise<CachedCompilationEntry>((resolve, reject) => {
-        const finish = () => { clearTimeout(timer); limits.signal?.removeEventListener("abort", abort); };
-        const abort = () => { finish(); reject(limits.signal?.reason ?? new Error("Compilation waiter cancelled")); };
-        const timer = setTimeout(() => { finish(); reject(new Error("Compilation waiter timed out")); }, limits.timeoutMs);
+        const finish = (abortReason?: unknown) => {
+          clearTimeout(timer);
+          limits.signal?.removeEventListener("abort", abort);
+          releaseWaiter(abortReason);
+        };
+        const abort = () => {
+          const reason = limits.signal?.reason ?? Object.assign(new Error("Compilation waiter cancelled"), { name: "AbortError" });
+          finish(reason);
+          reject(reason);
+        };
+        const timer = setTimeout(() => {
+          const err = new Error("Compilation waiter timed out");
+          finish(err);
+          reject(err);
+        }, limits.timeoutMs);
         limits.signal?.addEventListener("abort", abort, { once: true });
-        pending.then(value => { finish(); resolve(value); }, error => { finish(); reject(error); });
+        activeJob.promise.then(
+          (value) => { finish(); resolve(value); },
+          (error) => { finish(); reject(error); },
+        );
         if (limits.signal?.aborted) abort();
       });
     }
@@ -328,7 +377,12 @@ export class CompilationReceiptCache {
   }
 
   async dispose(): Promise<void> {
-    await Promise.allSettled([...this.inFlight.values()]);
+    for (const job of this.inFlight.values()) {
+      if (!job.controller.signal.aborted) {
+        job.controller.abort(Object.assign(new Error("CompilationReceiptCache disposed"), { name: "AbortError" }));
+      }
+    }
+    await Promise.allSettled([...this.inFlight.values()].map((j) => j.promise));
     this.entries.clear();
     if (this.cacheRootPromise) await this.cacheRootPromise;
     if (this.cacheRootDir) await rm(this.cacheRootDir, { recursive: true, force: true });

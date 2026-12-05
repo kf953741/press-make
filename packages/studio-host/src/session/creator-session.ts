@@ -1281,7 +1281,9 @@ export class CreatorSession {
 
     this.lastCheckpointId = checkpointId;
     this.dirty = false;
-    this.baseConfig = structuredClone(configDraft);
+    if (committedRevision !== null) {
+      this.baseConfig = structuredClone(configDraft);
+    }
 
     await this.enqueuePersist(async () => {
       await atomicWriteJson(checkpointsPath, existing);
