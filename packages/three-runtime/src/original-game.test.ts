@@ -3,6 +3,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   coerceBoundThreeLookSpec,
   createOriginalThreeGame,
+  createRuntimeSession,
+  createTactileMaterialCraftCapability,
   createThreeGameShell,
   getActiveSceneProbe,
   markStageSelectable,
@@ -1044,6 +1046,78 @@ describe("createOriginalThreeGame", () => {
     expect(`#${mat.color.getHexString()}`).toBe("#10b981");
     expect(vaseMesh.scale.x).toBeCloseTo(1.6);
     expect(game.camera.fov).toBe(52);
+
+    game.dispose();
+  });
+
+  it("bridges optional Phase 2 RuntimeSession cleanly for step, tuning, object patch, restart, and diagnostics", () => {
+    const env = createMockBrowserEnv();
+    const { renderer } = createMockWebGL2Renderer({ width: 960, height: 540, dpr: 1 });
+    let mesh!: THREE.Mesh;
+
+    const session = createRuntimeSession();
+    session.load(
+      {
+        schemaVersion: 1,
+        projectId: "pm-orig-bridge",
+        seed: 77,
+        artRecipeId: "sunlit-craft-ceramic",
+        entities: [
+          {
+            entityId: "studio-prop",
+            label: "手作摆件",
+            kind: "prop",
+            editableProps: [
+              { key: "color", label: "主色", group: "material", type: "color", defaultValue: "#d97a54", applyPolicy: "live" },
+              { key: "scale", label: "缩放", group: "transform", type: "number", min: 0.2, max: 5, step: 0.1, defaultValue: 1, applyPolicy: "live" },
+            ],
+            props: { color: "#d97a54", scale: 1 },
+          },
+        ],
+      },
+      [createTactileMaterialCraftCapability()],
+    );
+
+    const game = createOriginalThreeGame({
+      title: "RuntimeSession Bridge Test",
+      container: env.container,
+      runtimeSession: session,
+      shellOptions: { renderer, width: 960, height: 540, autoResize: false },
+      config: {
+        specs: [{ key: "surfaceRoughness", type: "number", min: 0.08, max: 0.96, step: 0.02 }],
+        values: { surfaceRoughness: 0.56 },
+      },
+      onInit(ctx) {
+        mesh = new THREE.Mesh(
+          new THREE.BoxGeometry(1, 1, 1),
+          new THREE.MeshStandardMaterial({ color: "#d97a54", roughness: 0.56 }),
+        );
+        ctx.scene.add(mesh);
+      },
+      getState() {
+        return {
+          objects: [{ objectId: "studio-prop", kind: "prop", label: "手作摆件", object3d: mesh }],
+        };
+      },
+    });
+
+    game.start();
+    game.step(5);
+    expect(session.getTick()).toBe(5);
+
+    game.setTuning({ surfaceRoughness: 0.24 });
+    expect(session.getParam("surfaceRoughness")).toBe(0.24);
+
+    const ack = game.applyObjectPatch("studio-prop", { color: "#2288aa", scale: 1.5 }, { documentRevision: 2 });
+    expect(ack.ok).toBe(true);
+    expect(session.getEntityProps("studio-prop")).toMatchObject({ color: "#2288aa", scale: 1.5 });
+
+    const snap = game.getSnapshot();
+    expect(snap.metrics.runtimeCapabilityMode).toBe("controlled");
+    expect(snap.metrics.runtimeVerificationCoverage).toBe("controlled_deterministic");
+
+    game.restart(99, true);
+    expect(session.getTick()).toBe(0);
 
     game.dispose();
   });
