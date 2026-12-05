@@ -1,6 +1,7 @@
-import type * as THREE from "three";
+import * as THREE from "three";
 import {
   computeCraftCameraSafeFrame,
+  frameCraftCameraAtAnchor,
   type CraftCameraStagerHandle,
 } from "../../craft/camera-staging.js";
 import { RUNTIME_ART_RECIPE_BINDINGS } from "../../look-spec-adapter.js";
@@ -112,9 +113,9 @@ export interface OrbitShowcaseCameraOptions {
   readonly minPitch?: number;
   readonly maxPitch?: number;
   readonly camera?: THREE.PerspectiveCamera;
-  /** Optional 3-shot cinematic camera stager (`opening` / `core_action` / `climax_result`). */
+  /** Optional staged camera for all shots. The owner advances it and sets its subject anchor. */
   readonly cameraStager?: CraftCameraStagerHandle;
-  /** Automatically apply 9:16 portrait safe-frame pullback when camera aspect < 1 (default true). */
+  /** Automatically apply 9:16 portrait safe-frame pullback when camera aspect < 1 (opt-in). */
   readonly portraitSafeFrame?: boolean;
   readonly onPresent?: (state: Readonly<OrbitShowcaseCameraState>, view: RuntimeViewContext) => void;
 }
@@ -286,34 +287,32 @@ export function createOrbitShowcaseCameraCapability(
 
     present(readonlyState, _interpolation, viewContext) {
       if (options.camera) {
-        if (options.cameraStager && options.cameraStager.getState().targetShot !== "core_action") {
+        if (options.cameraStager) {
           options.cameraStager.applyToCamera(options.camera);
-          options.onPresent?.(readonlyState, viewContext);
-          return;
+        } else {
+          const horiz = Math.cos(readonlyState.pitch) * readonlyState.distance;
+          const dx = Math.sin(readonlyState.yaw) * horiz;
+          const dy = Math.sin(readonlyState.pitch) * readonlyState.distance;
+          const dz = Math.cos(readonlyState.yaw) * horiz;
+          let position = [focus[0] + dx, focus[1] + dy, focus[2] + dz] as readonly [number, number, number];
+          let lookAt = focus;
+          let fov = readonlyState.fov;
+          if (options.portraitSafeFrame === true && options.camera.aspect > 0 && options.camera.aspect < 1) {
+            const shot = RUNTIME_ART_RECIPE_BINDINGS["sunlit-craft-ceramic"].cameraComposition.coreAction;
+            const safe = computeCraftCameraSafeFrame(
+              { ...shot, distance: readonlyState.distance, fov },
+              { width: options.camera.aspect * 1000, height: 1000 },
+            );
+            ({ position, lookAt } = frameCraftCameraAtAnchor(focus, new THREE.Vector3(dx, dy, dz), safe));
+            fov = safe.effectiveFov;
+          }
+          options.camera.position.set(...position);
+          if (Math.abs(options.camera.fov - fov) > 0.05) {
+            options.camera.fov = fov;
+            options.camera.updateProjectionMatrix();
+          }
+          options.camera.lookAt(...lookAt);
         }
-        let dist = readonlyState.distance;
-        let fov = readonlyState.fov;
-        let lookY = focus[1];
-        if (options.portraitSafeFrame !== false && options.camera.aspect > 0 && options.camera.aspect < 0.99) {
-          const baseShot = RUNTIME_ART_RECIPE_BINDINGS["sunlit-craft-ceramic"].cameraComposition.coreAction;
-          const safe = computeCraftCameraSafeFrame(
-            { ...baseShot, distance: dist, fov },
-            { width: Math.round(options.camera.aspect * 1000), height: 1000 },
-          );
-          dist = safe.effectiveDistance;
-          fov = safe.effectiveFov;
-          lookY = focus[1] + safe.verticalLookBiasMeters;
-        }
-        const horiz = Math.cos(readonlyState.pitch) * dist;
-        const x = focus[0] + Math.sin(readonlyState.yaw) * horiz;
-        const y = focus[1] + Math.sin(readonlyState.pitch) * dist;
-        const z = focus[2] + Math.cos(readonlyState.yaw) * horiz;
-        options.camera.position.set(x, y, z);
-        if (Math.abs(options.camera.fov - fov) > 0.05) {
-          options.camera.fov = fov;
-          options.camera.updateProjectionMatrix();
-        }
-        options.camera.lookAt(focus[0], lookY, focus[2]);
       }
       options.onPresent?.(readonlyState, viewContext);
     },

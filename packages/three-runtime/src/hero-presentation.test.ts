@@ -234,6 +234,16 @@ describe("Hero presentation, drift camera framing, and signature VFX", () => {
     expect(sceneB.children).toHaveLength(0);
   });
 
+  it("retains named wheels and authored lamp outline exclusions for non-vehicle asset kinds", () => {
+    const scene = new THREE.Scene();
+    const { root } = buildArticulatedCoupeFixture(false);
+    const hero = createHeroPresentation(scene, { model: root, assetKind: "prop", look: "stylized-cel" });
+    expect(hero.wheelRig.wheelNodeNames).toEqual(["Wheel_FL", "Wheel_FR", "Wheel_RL", "Wheel_RR"]);
+    expect(root.getObjectByName("Headlight_Mesh")?.children).toHaveLength(0);
+    hero.dispose();
+    expect(root.getObjectByName("Wheel_FL")?.parent).toBe(root);
+  });
+
   it("uses sidecar wheel identities and grounds a loaded vehicle at an elevated spawn", async () => {
     vi.stubGlobal("window", {});
     const scene = new THREE.Scene();

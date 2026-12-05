@@ -1,6 +1,7 @@
 import * as THREE from "three";
 import { attachSmoothOutline, type SmoothOutlineHandle } from "../cel-material.js";
 import {
+  getBoundArtRecipeCraftSurfacePreset,
   RUNTIME_ART_RECIPE_BINDINGS,
   type BoundArtRecipe,
   type BoundArtRecipeFamilyId,
@@ -98,19 +99,19 @@ function resolveRecipe(recipeOrFamily: BoundArtRecipe | BoundArtRecipeFamilyId):
   return typeof recipeOrFamily === "string" ? RUNTIME_ART_RECIPE_BINDINGS[recipeOrFamily] : recipeOrFamily;
 }
 
-function resolveResolution(quality: CraftRenderQuality): number {
+function resolveResolution(quality: CraftRenderQuality, lowCapabilitySize: number): number {
   switch (quality) {
     case "high":
       return 256;
     case "low-capability":
-      return 64;
+      return lowCapabilitySize;
     default:
       return 128;
   }
 }
 
 function colorToRgb(color: THREE.ColorRepresentation): RgbByte {
-  const c = new THREE.Color(color);
+  const c = new THREE.Color(color).convertLinearToSRGB();
   return {
     r: clampByte(c.r * 255),
     g: clampByte(c.g * 255),
@@ -127,11 +128,13 @@ function mixRgb(a: RgbByte, b: RgbByte, t: number): RgbByte {
   };
 }
 
-function fnv1aHex(bytes: Uint8Array, seed: number): string {
+function fnv1aHex(buffers: readonly Uint8Array[], seed: number): string {
   let hash = (0x811c9dc5 ^ (seed >>> 0)) >>> 0;
-  for (let i = 0; i < bytes.length; i += 3) {
-    hash ^= bytes[i]!;
-    hash = Math.imul(hash, 0x01000193) >>> 0;
+  for (const bytes of buffers) {
+    for (const byte of bytes) {
+      hash ^= byte;
+      hash = Math.imul(hash, 0x01000193) >>> 0;
+    }
   }
   return hash.toString(16).padStart(8, "0");
 }
@@ -180,33 +183,26 @@ function createTextureFromRgba(
   size: number,
   colorSpace: THREE.ColorSpace,
   repeat: readonly [number, number],
-  drawVectorOverlay?: (ctx: CanvasRenderingContext2D, size: number) => void,
 ): THREE.Texture {
+  let texture: THREE.Texture | undefined;
   if (typeof document !== "undefined") {
-    const canvas = document.createElement("canvas");
-    canvas.width = size;
-    canvas.height = size;
-    const ctx = canvas.getContext("2d");
-    if (ctx) {
-      if (typeof ctx.createImageData === "function" && typeof ctx.putImageData === "function") {
-        const img = ctx.createImageData(size, size);
-        img.data.set(rgba);
-        ctx.putImageData(img, 0, 0);
-      } else {
-        ctx.fillStyle = `rgb(${rgba[0] ?? 128}, ${rgba[1] ?? 128}, ${rgba[2] ?? 128})`;
-        ctx.fillRect(0, 0, size, size);
+    try {
+      const canvas = document.createElement("canvas");
+      canvas.width = size;
+      canvas.height = size;
+      const context = canvas.getContext("2d");
+      if (context) {
+        const pixels = context.createImageData(size, size);
+        pixels.data.set(rgba);
+        context.putImageData(pixels, 0, 0);
+        texture = new THREE.CanvasTexture(canvas);
       }
-      drawVectorOverlay?.(ctx, size);
-      const tex = new THREE.CanvasTexture(canvas);
-      tex.wrapS = THREE.RepeatWrapping;
-      tex.wrapT = THREE.RepeatWrapping;
-      tex.repeat.set(repeat[0], repeat[1]);
-      tex.colorSpace = colorSpace;
-      tex.needsUpdate = true;
-      return tex;
+    } catch {
+      // Some headless DOMs expose canvas without a usable backing context.
     }
   }
-  const tex = new THREE.DataTexture(rgba, size, size, THREE.RGBAFormat);
+  const tex = texture ?? new THREE.DataTexture(rgba, size, size, THREE.RGBAFormat);
+  tex.flipY = false;
   tex.wrapS = THREE.RepeatWrapping;
   tex.wrapT = THREE.RepeatWrapping;
   tex.repeat.set(repeat[0], repeat[1]);
@@ -231,7 +227,8 @@ export function createCraftProceduralTextures(
   const role: CraftSurfaceRole = opts.role ?? "primary";
   const quality: CraftRenderQuality = opts.quality ?? "balanced";
   const seed = Math.floor(opts.seed ?? 1337) >>> 0;
-  const size = resolveResolution(quality);
+  const craftPreset = getBoundArtRecipeCraftSurfacePreset(recipe);
+  const size = resolveResolution(quality, craftPreset.lowCapabilityTextureSize);
   const repeat: readonly [number, number] = opts.repeat ?? [
     recipe.materialRules.textureScale,
     recipe.materialRules.textureScale,
@@ -274,7 +271,7 @@ export function createCraftProceduralTextures(
       let roughNorm = roughLo + (roughHi - roughLo) * 0.55;
       let heightVal = nSmooth * 0.35;
 
-      if (recipe.family === "sunlit-craft-ceramic") {
+      if (craftPreset.surfacePattern === "ceramic-wheel-glaze") {
         // Wheel-thrown horizontal lathe throw grooves + mineral terracotta speckle + satin kiln glaze band
         normalStrength = 2.4;
         const groove = Math.sin(v * Math.PI * 2 * 18 + Math.sin(u * Math.PI * 2) * 0.6) * 0.5 + 0.5;
@@ -295,7 +292,7 @@ export function createCraftProceduralTextures(
           ? clamp(roughLo * 0.62 + (1 - glazeMask) * 0.24, 0.14, 0.92)
           : clamp(roughLo + (roughHi - roughLo) * (0.45 + groove * 0.25 + nSmooth * 0.22), 0.35, 0.95);
         heightVal = groove * 0.55 + nSmooth * 0.35 - glazeMask * 0.22;
-      } else if (recipe.family === "kinetic-arcade-coastal") {
+      } else if (craftPreset.surfacePattern === "arcade-livery-track") {
         // Bold arcade livery racing stripes / track markings + crisp surface grit
         normalStrength = 1.6;
         if (role === "ground") {
@@ -325,7 +322,7 @@ export function createCraftProceduralTextures(
             : clamp(roughLo + (roughHi - roughLo) * (0.28 + nSmooth * 0.2), 0.22, 0.75);
           heightVal = nSmooth * 0.16 + (stripeCenter ? 0.12 : 0);
         }
-      } else if (recipe.family === "tactile-clockwork-diorama") {
+      } else if (craftPreset.surfacePattern === "clockwork-brushed-brass") {
         // Anisotropic brushed warm brass radial/linear grain + engraved dial vignette OR satin walnut grain
         normalStrength = 2.6;
         const dx = u - 0.5;
@@ -393,22 +390,12 @@ export function createCraftProceduralTextures(
     }
   }
 
-  const digestInput = new Uint8Array(albedo.length + roughness.length);
-  digestInput.set(albedo, 0);
-  digestInput.set(roughness, albedo.length);
-  const pixelDigest = `${recipe.family}:${role}:${quality}:${size}:${fnv1aHex(digestInput, seed)}`;
+  const normal = quality === "low-capability" ? null : buildNormalBufferFromHeight(heights, size, normalStrength);
+  const pixelDigest = `${recipe.family}:${role}:${quality}:${size}:${fnv1aHex(normal ? [albedo, roughness, normal] : [albedo, roughness], seed)}`;
 
   const albedoMap = createTextureFromRgba(albedo, size, THREE.SRGBColorSpace, repeat);
   const roughnessMap = createTextureFromRgba(roughness, size, THREE.NoColorSpace, repeat);
-  const normalMap =
-    quality === "low-capability"
-      ? null
-      : createTextureFromRgba(
-          buildNormalBufferFromHeight(heights, size, normalStrength),
-          size,
-          THREE.NoColorSpace,
-          repeat,
-        );
+  const normalMap = normal ? createTextureFromRgba(normal, size, THREE.NoColorSpace, repeat) : null;
 
   let disposed = false;
   return {
@@ -431,19 +418,6 @@ export function createCraftProceduralTextures(
   };
 }
 
-function defaultRimForFamily(recipe: BoundArtRecipe): { readonly color: string; readonly strength: number } {
-  switch (recipe.family) {
-    case "sunlit-craft-ceramic":
-      return { color: recipe.palette.highlightWarmth, strength: 0.28 };
-    case "kinetic-arcade-coastal":
-      return { color: recipe.palette.highlightWarmth, strength: 0.42 };
-    case "tactile-clockwork-diorama":
-      return { color: recipe.palette.highlightWarmth, strength: 0.34 };
-    case "atmospheric-twilight-noir":
-      return { color: recipe.palette.primary, strength: 0.62 };
-  }
-}
-
 function injectCraftRimShader(
   mat: THREE.MeshStandardMaterial,
   rimUniforms: {
@@ -461,41 +435,25 @@ function injectCraftRimShader(
     shader.uniforms.uCraftRimStrength = rimUniforms.uCraftRimStrength;
     shader.uniforms.uCraftRimPower = rimUniforms.uCraftRimPower;
 
-    shader.vertexShader = shader.vertexShader
-      .replace(
-        "#include <common>",
-        `#include <common>
-varying vec3 vCraftWorldNormal;
-varying vec3 vCraftWorldPos;`,
-      )
-      .replace(
-        "#include <worldpos_vertex>",
-        `#include <worldpos_vertex>
-vCraftWorldNormal = normalize( mat3( modelMatrix ) * objectNormal );
-vCraftWorldPos = ( modelMatrix * vec4( transformed, 1.0 ) ).xyz;`,
-      );
-
     shader.fragmentShader = shader.fragmentShader
       .replace(
         "#include <common>",
         `#include <common>
 uniform vec3 uCraftRimColor;
 uniform float uCraftRimStrength;
-uniform float uCraftRimPower;
-varying vec3 vCraftWorldNormal;
-varying vec3 vCraftWorldPos;`,
+uniform float uCraftRimPower;`,
       )
       .replace(
-        "#include <dithering_fragment>",
+        "#include <opaque_fragment>",
         `{
-  vec3 cN = normalize( vCraftWorldNormal + vec3( 1e-5 ) );
-  vec3 cV = normalize( cameraPosition - vCraftWorldPos + vec3( 1e-5 ) );
+  vec3 cN = normal;
+  vec3 cV = normalize( vViewPosition );
   float cNdv = clamp( dot( cN, cV ), 0.0, 1.0 );
   float cRim = pow( max( 1.0 - cNdv, 1e-4 ), uCraftRimPower );
   float cBand = smoothstep( 0.28, 0.78, cRim );
-  gl_FragColor.rgb += uCraftRimColor * cBand * uCraftRimStrength;
+  outgoingLight += uCraftRimColor * cBand * uCraftRimStrength;
 }
-#include <dithering_fragment>`,
+#include <opaque_fragment>`,
       );
   };
 }
@@ -518,10 +476,10 @@ export function createCraftMaterial(opts: CraftMaterialOptions): CraftMaterialHa
     ...(opts.accentColor !== undefined ? { accentColor: opts.accentColor } : {}),
   });
 
-  const rimDefaults = defaultRimForFamily(activeRecipe);
-  let rimStrength = opts.rimStrength ?? rimDefaults.strength;
+  const rimDefaults = getBoundArtRecipeCraftSurfacePreset(activeRecipe);
+  let rimStrength = opts.rimStrength ?? rimDefaults.rimStrength;
   let rimColorHex =
-    opts.rimColor !== undefined ? `#${new THREE.Color(opts.rimColor).getHexString()}` : rimDefaults.color;
+    opts.rimColor !== undefined ? `#${new THREE.Color(opts.rimColor).getHexString()}` : rimDefaults.rimColor;
 
   const [mLo, mHi] = activeRecipe.materialRules.baseMetalnessRange;
   const defaultMetalness =
@@ -552,7 +510,7 @@ export function createCraftMaterial(opts: CraftMaterialOptions): CraftMaterialHa
     uCraftRimStrength: { value: quality === "low-capability" ? 0 : rimStrength },
     uCraftRimPower: { value: activeRecipe.family === "atmospheric-twilight-noir" ? 2.4 : 2.9 },
   };
-  if (quality !== "low-capability" && rimStrength > 0.001) {
+  if (quality !== "low-capability") {
     injectCraftRimShader(material, rimUniforms);
   }
 
@@ -591,6 +549,7 @@ export function createCraftMaterial(opts: CraftMaterialOptions): CraftMaterialHa
         seed,
         quality,
         ...(opts.repeat ? { repeat: opts.repeat } : {}),
+        ...(opts.baseColor !== undefined ? { baseColor: opts.baseColor } : {}),
         ...(opts.accentColor !== undefined ? { accentColor: opts.accentColor } : {}),
       });
       textures.dispose();
@@ -607,12 +566,13 @@ export function createCraftMaterial(opts: CraftMaterialOptions): CraftMaterialHa
           : nextRecipe.family === "tactile-clockwork-diorama" && (role === "primary" || role === "hero")
             ? nextMHi * 0.92
             : (nextMLo + nextMHi) * 0.5);
-      const nextRim = defaultRimForFamily(nextRecipe);
-      rimColorHex = nextRim.color;
-      rimStrength = opts.rimStrength ?? nextRim.strength;
+      const nextRim = getBoundArtRecipeCraftSurfacePreset(nextRecipe);
+      rimColorHex = opts.rimColor === undefined ? nextRim.rimColor : rimColorHex;
+      rimStrength = opts.rimStrength ?? nextRim.rimStrength;
       rimUniforms.uCraftRimColor.value.set(rimColorHex);
       rimUniforms.uCraftRimStrength.value = quality === "low-capability" ? 0 : rimStrength;
       rimUniforms.uCraftRimPower.value = nextRecipe.family === "atmospheric-twilight-noir" ? 2.4 : 2.9;
+      material.envMapIntensity = quality === "low-capability" ? 0.85 : nextRecipe.lightingRig.iblIntensity * 1.15;
       material.userData.pressmakeCraftFamily = nextRecipe.family;
       material.needsUpdate = true;
     },
@@ -664,6 +624,7 @@ export function createCraftSkyBackdrop(
       void main() {
         vLocalDir = normalize( position );
         gl_Position = projectionMatrix * modelViewMatrix * vec4( position, 1.0 );
+        gl_Position.z = gl_Position.w;
       }
     `,
     fragmentShader: /* glsl */ `
@@ -686,6 +647,8 @@ export function createCraftSkyBackdrop(
         float horizonBand = ( 1.0 - smoothstep( 0.0, 0.22, abs( elev ) ) ) * mix( 0.14, 0.22, uNocturnal );
         sky += uSunGlow * ( glow + horizonBand );
         gl_FragColor = vec4( sky, 1.0 );
+        #include <tonemapping_fragment>
+        #include <colorspace_fragment>
       }
     `,
   });
@@ -756,15 +719,23 @@ export function applyCraftFinishToObject(
     quality,
   });
 
-  const originals = new Map<THREE.Mesh, THREE.Material | THREE.Material[]>();
+  const originals = new Map<THREE.Mesh, {
+    material: THREE.Material | THREE.Material[];
+    castShadow: boolean;
+    receiveShadow: boolean;
+  }>();
   object.traverse((node) => {
     const mesh = node as THREE.Mesh;
     if (!mesh.isMesh) return;
-    const mat = Array.isArray(mesh.material) ? mesh.material[0] : mesh.material;
-    if (preserveTextured && mat && (mat as THREE.MeshStandardMaterial).map instanceof THREE.Texture) {
-      return;
-    }
-    originals.set(mesh, mesh.material);
+    const materials = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+    if (preserveTextured && materials.some((mat) =>
+      Object.values(mat).some((value) => value instanceof THREE.Texture),
+    )) return;
+    originals.set(mesh, {
+      material: mesh.material,
+      castShadow: mesh.castShadow,
+      receiveShadow: mesh.receiveShadow,
+    });
     mesh.material = craftMat.material;
     mesh.castShadow = true;
     mesh.receiveShadow = true;
@@ -790,7 +761,10 @@ export function applyCraftFinishToObject(
       disposed = true;
       outline?.dispose();
       for (const [mesh, orig] of originals) {
-        mesh.material = orig;
+        if (mesh.material !== craftMat.material) continue;
+        mesh.material = orig.material;
+        mesh.castShadow = orig.castShadow;
+        mesh.receiveShadow = orig.receiveShadow;
       }
       originals.clear();
       craftMat.dispose();

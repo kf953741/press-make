@@ -191,7 +191,7 @@ export function createHeroPresentation(
   scene.add(root);
 
   const contactShadowBundle = wantContactShadow
-    ? buildContactShadowMesh(look, opts.contactShadowOpacity, assetKind === "vehicle")
+    ? buildContactShadowMesh(look, opts.contactShadowOpacity)
     : null;
   if (contactShadowBundle) {
     contactShadowBundle.mesh.userData.pressmakeHeroExtra = "contact-shadow";
@@ -340,8 +340,7 @@ export function createHeroPresentation(
       const pbrTextures = collectMaterialPbrTextures(orig);
       for (const tex of pbrTextures) preservedTextures.add(tex);
       const hasTextures = pbrTextures.length > 0;
-      const role: VerifiedVehicleMaterialRole =
-        assetKind === "vehicle" ? classifyVerifiedMaterialRole(orig.name || "", mesh.name || "") : "generic";
+      const role = classifyVerifiedMaterialRole(orig.name || "", mesh.name || "");
 
       if (role === "glass" || role === "headlight" || role === "taillight" || orig.transparent) {
         skipOutlineMeshes.add(mesh);

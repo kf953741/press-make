@@ -22,7 +22,7 @@ const landingContact = {
 } as const;
 ```
 
-- **Zero-network craft juice baseline**: Route canonical simulation/contact events (`drift_start`, `boost_burst`, `collision_thud`, `clay_sculpt_tick`, `gear_lock_click`, `puzzle_solve_chime`, `error_jam_buzz`) into procedural audio synthesis, pooled micro-particles, damped trauma shake, and selective hit-stop so v1 feels alive offline with zero external audio assets.
+- **Zero-network craft juice baseline**: Route canonical simulation/contact events (`drift_start`, `boost_burst`, `collision_thud`, `clay_sculpt_tick`, `gear_lock_click`, `puzzle_solve_chime`, `error_jam_buzz`) into procedural audio synthesis, pooled micro-particles, damped trauma shake, and hit-stop appropriate to the engine so v1 feels alive offline with zero external audio assets.
 - **3-shot camera staging**: Transition deterministically across `opening` → `core_action` → `climax_result` shots with desktop 16:9 and portrait 9:16 HUD safe frames so bursts and focal silhouettes never clip under UI overlays.
 - **Carving or sliding** leaves a surface-aligned trail and produces spray and sound proportional to speed and slip. Let continuous effects decay when contact ends.
 - **Boosting** adds a short ignition cue and a speed-dependent trail. Leave the target and the path ahead visible throughout the action.
@@ -34,6 +34,6 @@ Reuse bounded pools for particles and trails. Reset state on restart, detach sub
 
 ## Inspect the action frame
 
-Run `pressmake_playtest_candidate` and compare the before and after frames at desktop and portrait sizes. Check the subject silhouette, the active goal, hazard telegraphs, and the sightline through the center of the screen. Adjust placement, timing, and size until effects read at the gameplay camera. Keep background and effect contrast subordinate to interactive objects.
+Run `pressmake_verify` with `action: "playtest_candidate"` and compare the before and after frames at desktop and portrait sizes. Check the subject silhouette, the active goal, hazard telegraphs, and the sightline through the center of the screen. Adjust placement, timing, and size until effects read at the gameplay camera. Keep background and effect contrast subordinate to interactive objects.
 
 Match effects to the project's `artDirection` / `ArtRecipe` palette. Honor reduced-motion settings by removing camera roll, rapid field-of-view changes, motion blur, and screen shake. Honor reduced-flash settings and preserve essential feedback through color, shape, position, and sound.

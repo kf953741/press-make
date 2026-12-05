@@ -206,12 +206,40 @@ function finishToCraftSpec(finish: TactileMaterialFinishId): {
  */
 export function createTactileMaterialCraftCapability(
   options: TactileMaterialCraftOptions = {},
-): RuntimeBehaviorModule<TactileMaterialCraftState> {
+): RuntimeBehaviorModule<TactileMaterialCraftState> & { dispose(): void } {
   const moduleId = options.moduleId?.trim() || "cap.tactile-studio.material-craft";
   let activeProcedural: CraftProceduralTextureSet | null = null;
   let activeProceduralKey = "";
+  let disposed = false;
+  const originalMaps = new Map<THREE.MeshStandardMaterial,
+    Pick<THREE.MeshStandardMaterial, "map" | "roughnessMap" | "normalMap" | "color">>();
+
+  const restoreMaps = (material: THREE.MeshStandardMaterial) => {
+    const original = originalMaps.get(material);
+    if (!original || !activeProcedural) return;
+    if (material.map === activeProcedural.albedoMap) {
+      material.map = original.map;
+      if (material.color.getHex() === 0xffffff) material.color.copy(original.color);
+    }
+    if (material.roughnessMap === activeProcedural.roughnessMap) material.roughnessMap = original.roughnessMap;
+    if (material.normalMap === activeProcedural.normalMap) material.normalMap = original.normalMap;
+    material.needsUpdate = true;
+    originalMaps.delete(material);
+  };
+
+  const releaseProcedural = () => {
+    for (const material of originalMaps.keys()) restoreMaps(material);
+    activeProcedural?.dispose();
+    activeProcedural = null;
+    activeProceduralKey = "";
+  };
 
   return {
+    dispose() {
+      if (disposed) return;
+      disposed = true;
+      releaseProcedural();
+    },
     contract: {
       id: moduleId,
       version: "1.0.0",
@@ -345,38 +373,54 @@ export function createTactileMaterialCraftCapability(
     },
 
     present(readonlyState, _interpolation, viewContext) {
+      if (disposed) return;
       const target = options.targetObjectProvider?.();
+      if (!target) releaseProcedural();
       if (target) {
         if (options.enableProceduralTextures) {
           const procKey = `${readonlyState.finish}|${readonlyState.color}|${options.quality ?? "balanced"}|${options.seed ?? 202}`;
           if (procKey !== activeProceduralKey) {
-            activeProcedural?.dispose();
             const spec = finishToCraftSpec(readonlyState.finish);
-            activeProcedural = createCraftProceduralTextures(spec.family, {
+            const nextProcedural = createCraftProceduralTextures(spec.family, {
               role: spec.role,
               baseColor: readonlyState.color,
               quality: options.quality ?? "balanced",
               seed: options.seed ?? 202,
             });
+            releaseProcedural();
+            activeProcedural = nextProcedural;
             activeProceduralKey = procKey;
           }
         }
         const mats = collectObjectMaterials(target);
+        const currentMaterials = new Set(mats);
+        for (const material of originalMaps.keys()) {
+          if (!currentMaterials.has(material)) restoreMaps(material);
+        }
         for (const mat of mats) {
+          const standard = mat as THREE.MeshStandardMaterial;
+          const textured = standard.isMeshStandardMaterial ? activeProcedural : null;
+          if (textured) {
+            if (!originalMaps.has(standard)) {
+              originalMaps.set(standard, {
+                map: standard.map,
+                roughnessMap: standard.roughnessMap,
+                normalMap: standard.normalMap,
+                color: standard.color.clone(),
+              });
+            }
+            standard.map = textured.albedoMap;
+            standard.roughnessMap = textured.roughnessMap;
+            standard.normalMap = textured.normalMap;
+          }
           if (mat.color && typeof mat.color.set === "function") {
-            mat.color.set(options.enableProceduralTextures ? "#ffffff" : readonlyState.color);
+            mat.color.set(textured ? "#ffffff" : readonlyState.color);
           }
           if (typeof mat.roughness === "number") {
             mat.roughness = readonlyState.effectiveRoughness;
           }
           if (typeof mat.metalness === "number") {
             mat.metalness = readonlyState.metalness;
-          }
-          if (activeProcedural && "map" in mat) {
-            const std = mat as THREE.MeshStandardMaterial;
-            std.map = activeProcedural.albedoMap;
-            std.roughnessMap = activeProcedural.roughnessMap;
-            std.normalMap = activeProcedural.normalMap;
           }
           mat.needsUpdate = true;
         }

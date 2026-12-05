@@ -165,7 +165,7 @@ const EVENT_TO_JUICE_CUE: Readonly<Record<string, CraftJuiceCueId>> = {
 
 /** Maps any ContactBus or RuntimeSession semantic event kind to a canonical CraftJuiceCueId. */
 export function resolveJuiceCueFromEvent(eventKind: string): CraftJuiceCueId | null {
-  return EVENT_TO_JUICE_CUE[eventKind] ?? null;
+  return Object.hasOwn(EVENT_TO_JUICE_CUE, eventKind) ? EVENT_TO_JUICE_CUE[eventKind]! : null;
 }
 
 export interface CraftAudioParamLike {
@@ -261,18 +261,16 @@ function clamp(v: number, lo: number, hi: number): number {
   return v < lo ? lo : v > hi ? hi : v;
 }
 
-function defaultAudioContextFactory(): CraftAudioContextLike | null {
+function finiteOr(value: number | undefined, fallback: number): number {
+  return value !== undefined && Number.isFinite(value) ? value : fallback;
+}
+
+function getAudioContextConstructor(): (new () => CraftAudioContextLike) | undefined {
   const g = globalThis as unknown as {
     AudioContext?: new () => CraftAudioContextLike;
     webkitAudioContext?: new () => CraftAudioContextLike;
   };
-  const Ctor = g.AudioContext ?? g.webkitAudioContext;
-  if (typeof Ctor !== "function") return null;
-  try {
-    return new Ctor();
-  } catch {
-    return null;
-  }
+  return g.AudioContext ?? g.webkitAudioContext;
 }
 
 /**
@@ -281,21 +279,21 @@ function defaultAudioContextFactory(): CraftAudioContextLike | null {
  */
 export function createCraftAudioSynth(options: CraftAudioSynthOptions = {}): CraftAudioSynthHandle {
   const initialSeed = options.seed ?? 7331;
-  const maxVoices = Math.max(2, Math.floor(options.maxVoices ?? 16));
+  const maxVoices = clamp(Math.floor(finiteOr(options.maxVoices, 16)), 1, 32);
   let rng = createSeededRng(initialSeed);
-  let masterVolume = clamp(options.masterVolume ?? 0.65, 0, 1.5);
+  let masterVolume = clamp(finiteOr(options.masterVolume, 0.65), 0, 1.5);
   let muted = false;
-  let unlocked = false;
   let disposed = false;
 
   let ctx: CraftAudioContextLike | null = options.audioContext ?? null;
   const ownsContext = !options.audioContext;
+  let resumePending = false;
   let masterGain: CraftGainNodeLike | null = null;
-  let compressor: CraftAudioNodeLike | null = null;
   let noiseBuffer: AudioBuffer | null = null;
   const busNodes = new Set<CraftAudioNodeLike>();
   const activeNodes = new Set<CraftAudioNodeLike>();
   const activeVoices: ActiveVoiceRecord[] = [];
+  const lastPlayedAt = new Map<CraftJuiceCueId, number>();
 
   let cueCount = 0;
   let createdNodeCount = 0;
@@ -341,35 +339,32 @@ export function createCraftAudioSynth(options: CraftAudioSynthOptions = {}): Cra
     if (idx >= 0) activeVoices.splice(idx, 1);
   };
 
-  const ensureContext = (): CraftAudioContextLike | null => {
-    if (disposed) return null;
-    if (!ctx) {
-      const factory = options.audioContextFactory ?? defaultAudioContextFactory;
-      ctx = factory();
-    }
-    if (!ctx) return null;
-    if (!masterGain) {
-      masterGain = trackNode(ctx.createGain(), true);
-      masterGain.gain.value = muted ? 0 : masterVolume;
-      if (typeof ctx.createDynamicsCompressor === "function") {
-        compressor = trackNode(ctx.createDynamicsCompressor(), true);
-        masterGain.connect(compressor);
-        compressor.connect(ctx.destination);
+  const ensureBus = (audio: CraftAudioContextLike): CraftGainNodeLike | null => {
+    if (masterGain) return masterGain;
+    try {
+      const gain = trackNode(audio.createGain(), true);
+      gain.gain.value = muted ? 0 : masterVolume;
+      if (audio.createDynamicsCompressor) {
+        const compressor = trackNode(audio.createDynamicsCompressor(), true);
+        gain.connect(compressor);
+        compressor.connect(audio.destination);
       } else {
-        masterGain.connect(ctx.destination);
+        gain.connect(audio.destination);
       }
-    }
-    if (!noiseBuffer) {
-      const sr = Math.max(8000, Math.floor(ctx.sampleRate || 44100));
-      const len = Math.floor(sr * 0.45);
-      noiseBuffer = ctx.createBuffer(1, len, sr);
-      const data = noiseBuffer.getChannelData(0);
+      const sr = audio.sampleRate;
+      const buffer = audio.createBuffer(1, Math.floor(sr * 0.45), sr);
+      const data = buffer.getChannelData(0);
       const noiseRng = createSeededRng(initialSeed ^ 0x55aa);
-      for (let i = 0; i < len; i++) {
+      for (let i = 0; i < data.length; i++) {
         data[i] = noiseRng() * 2 - 1;
       }
+      noiseBuffer = buffer;
+      masterGain = gain;
+      return gain;
+    } catch {
+      for (const node of busNodes) releaseNode(node, true);
+      return null;
     }
-    return ctx;
   };
 
   const bindSourceEnded = (
@@ -393,16 +388,22 @@ export function createCraftAudioSynth(options: CraftAudioSynthOptions = {}): Cra
   ): boolean => {
     if (disposed) return false;
     const preset = CRAFT_JUICE_PRESETS[cue];
-    const intensity = clamp(opts?.intensity ?? 1.0, 0.05, 1.5);
+    if (!Object.hasOwn(CRAFT_JUICE_PRESETS, cue)) return false;
+    const intensity = clamp(finiteOr(opts?.intensity, 1.0), 0.05, 1.5);
     const jitter = 1 + (rng() * 2 - 1) * preset.pitchJitter;
-    const pitch = clamp((opts?.pitchScale ?? 1.0) * jitter, 0.45, 2.2);
+    const pitchScale = finiteOr(opts?.pitchScale, 1.0);
+    const pitch = clamp(pitchScale * jitter, 0.45, 2.2);
 
     cueCount += 1;
     lastCue = cue;
 
-    if (muted) return false;
-    const audio = ensureContext();
-    if (!audio || !masterGain) return false;
+    const audio = ctx;
+    if (muted || !audio || audio.state !== "running") return false;
+    const now = audio.currentTime;
+    if (!Number.isFinite(now) || now - (lastPlayedAt.get(cue) ?? -Infinity) < 0.04) return false;
+    lastPlayedAt.set(cue, now);
+    const gain = ensureBus(audio);
+    if (!gain) return false;
 
     while (activeVoices.length >= maxVoices) {
       const oldest = activeVoices[0];
@@ -410,7 +411,6 @@ export function createCraftAudioSynth(options: CraftAudioSynthOptions = {}): Cra
       else break;
     }
 
-    const now = audio.currentTime;
     const voice: ActiveVoiceRecord = { nodes: [], sources: [], remainingSources: 0, cleaned: false };
     const addNode = <T extends CraftAudioNodeLike>(node: T): T => {
       trackNode(node, false);
@@ -449,7 +449,7 @@ export function createCraftAudioSynth(options: CraftAudioSynthOptions = {}): Cra
       } else {
         osc.connect(env);
       }
-      env.connect(masterGain!);
+      env.connect(gain);
       bindSourceEnded(voice, osc);
       osc.start(t0);
       osc.stop(t1 + 0.005);
@@ -482,43 +482,48 @@ export function createCraftAudioSynth(options: CraftAudioSynthOptions = {}): Cra
 
       src.connect(flt);
       flt.connect(env);
-      env.connect(masterGain!);
+      env.connect(gain);
       bindSourceEnded(voice, src);
       src.start(t0);
       src.stop(t1 + 0.005);
     };
 
-    switch (cue) {
-      case "drift_start":
-        addNoise("bandpass", 920, 1680, 2.4, 0.24, 0.24);
-        addTone("sawtooth", 145, 225, 0.18, 0.09, 0, 720);
-        break;
-      case "boost_burst":
-        addTone("triangle", 220, 680, 0.34, 0.22);
-        addTone("sawtooth", 330, 880, 0.28, 0.12, 0.02, 1800);
-        addNoise("highpass", 1200, 3200, 1.0, 0.26, 0.16);
-        break;
-      case "collision_thud":
-        addTone("sine", 148, 42, 0.24, 0.36);
-        addNoise("lowpass", 640, 140, 0.9, 0.16, 0.28);
-        break;
-      case "clay_sculpt_tick":
-        addTone("triangle", 410, 290, 0.08, 0.18, 0, 1100);
-        addNoise("bandpass", 680, 520, 2.2, 0.11, 0.14);
-        break;
-      case "gear_lock_click":
-        addTone("square", 1850, 1280, 0.055, 0.14, 0, 3200);
-        addTone("sine", 3320, 2950, 0.12, 0.11, 0.008);
-        break;
-      case "puzzle_solve_chime":
-        addTone("sine", 523.25, 523.25, 0.36, 0.18, 0.0);
-        addTone("sine", 783.99, 783.99, 0.42, 0.16, 0.09);
-        addTone("triangle", 1174.66, 1174.66, 0.52, 0.15, 0.18, 4200);
-        break;
-      case "error_jam_buzz":
-        addTone("sawtooth", 196, 142, 0.2, 0.2, 0, 760);
-        addTone("square", 277, 210, 0.18, 0.12, 0.015, 680);
-        break;
+    try {
+      switch (cue) {
+        case "drift_start":
+          addNoise("bandpass", 920, 1680, 2.4, 0.24, 0.24);
+          addTone("sawtooth", 145, 225, 0.18, 0.09, 0, 720);
+          break;
+        case "boost_burst":
+          addTone("triangle", 220, 680, 0.34, 0.22);
+          addTone("sawtooth", 330, 880, 0.28, 0.12, 0.02, 1800);
+          addNoise("highpass", 1200, 3200, 1.0, 0.26, 0.16);
+          break;
+        case "collision_thud":
+          addTone("sine", 148, 42, 0.24, 0.36);
+          addNoise("lowpass", 640, 140, 0.9, 0.16, 0.28);
+          break;
+        case "clay_sculpt_tick":
+          addTone("triangle", 410, 290, 0.08, 0.18, 0, 1100);
+          addNoise("bandpass", 680, 520, 2.2, 0.11, 0.14);
+          break;
+        case "gear_lock_click":
+          addTone("square", 1850, 1280, 0.055, 0.14, 0, 3200);
+          addTone("sine", 3320, 2950, 0.12, 0.11, 0.008);
+          break;
+        case "puzzle_solve_chime":
+          addTone("sine", 523.25, 523.25, 0.36, 0.18, 0.0);
+          addTone("sine", 783.99, 783.99, 0.42, 0.16, 0.09);
+          addTone("triangle", 1174.66, 1174.66, 0.52, 0.15, 0.18, 4200);
+          break;
+        case "error_jam_buzz":
+          addTone("sawtooth", 196, 142, 0.2, 0.2, 0, 760);
+          addTone("square", 277, 210, 0.18, 0.12, 0.015, 680);
+          break;
+      }
+    } catch {
+      cleanupVoice(voice, true);
+      return false;
     }
 
     activeVoices.push(voice);
@@ -527,12 +532,18 @@ export function createCraftAudioSynth(options: CraftAudioSynthOptions = {}): Cra
 
   return {
     unlock() {
-      if (disposed) return;
-      const audio = ensureContext();
-      if (!audio) return;
-      unlocked = true;
-      if (audio.state === "suspended") {
-        void audio.resume().catch(() => {});
+      if (disposed || resumePending) return;
+      try {
+        if (!ctx) {
+          const Context = getAudioContextConstructor();
+          ctx = options.audioContextFactory ? options.audioContextFactory() : Context ? new Context() : null;
+        }
+        if (ctx && ctx.state !== "running" && ctx.state !== "closed") {
+          resumePending = true;
+          void ctx.resume().catch(() => {}).finally(() => { resumePending = false; });
+        }
+      } catch {
+        resumePending = false;
       }
     },
     setMuted(nextMuted: boolean) {
@@ -551,6 +562,7 @@ export function createCraftAudioSynth(options: CraftAudioSynthOptions = {}): Cra
     playCue,
     reset(seed?: number) {
       rng = createSeededRng(seed ?? initialSeed);
+      lastPlayedAt.clear();
       for (const voice of [...activeVoices]) {
         cleanupVoice(voice, true);
       }
@@ -559,8 +571,8 @@ export function createCraftAudioSynth(options: CraftAudioSynthOptions = {}): Cra
     },
     getStats(): CraftAudioSynthStats {
       return {
-        available: Boolean(ctx || options.audioContextFactory || typeof (globalThis as { AudioContext?: unknown }).AudioContext === "function"),
-        unlocked,
+        available: !disposed && Boolean(ctx ? ctx.state !== "closed" : options.audioContextFactory || getAudioContextConstructor()),
+        unlocked: ctx?.state === "running",
         muted,
         cueCount,
         activeVoiceCount: activeVoices.length,
@@ -583,10 +595,14 @@ export function createCraftAudioSynth(options: CraftAudioSynthOptions = {}): Cra
         releaseNode(node, true);
       }
       masterGain = null;
-      compressor = null;
       noiseBuffer = null;
+      lastPlayedAt.clear();
       if (ctx && ownsContext) {
-        void ctx.close().catch(() => {});
+        try {
+          void ctx.close().catch(() => {});
+        } catch {
+          // The owned context may already be closed.
+        }
       }
       ctx = null;
     },
@@ -682,7 +698,7 @@ export function createCraftJuiceController(options: CraftJuiceControllerOptions 
         ? RUNTIME_ART_RECIPE_BINDINGS[options.recipe]
         : options.recipe;
 
-  let intensityScale = clamp(options.intensity ?? 1.0, 0, 2.0);
+  let intensityScale = clamp(finiteOr(options.intensity, 1.0), 0, 2.0);
   let reducedMotion = Boolean(options.reducedMotion);
   let trauma = 0;
   let hitstopRemainingSec = 0;
@@ -696,7 +712,7 @@ export function createCraftJuiceController(options: CraftJuiceControllerOptions 
     ...(options.audioContextFactory ? { audioContextFactory: options.audioContextFactory } : {}),
   });
 
-  const maxParticles = Math.max(16, Math.floor(options.maxParticles ?? 96));
+  const maxParticles = clamp(Math.floor(finiteOr(options.maxParticles, 96)), 16, 512);
   const slots: MicroParticleSlot[] = Array.from({ length: maxParticles }, () => ({
     active: false,
     age: 0,
@@ -793,9 +809,9 @@ export function createCraftJuiceController(options: CraftJuiceControllerOptions 
   };
 
   const triggerCue: CraftJuiceControllerHandle["triggerCue"] = (cue, opts) => {
-    if (disposed) return;
+    if (disposed || !Object.hasOwn(CRAFT_JUICE_PRESETS, cue)) return;
     const preset = CRAFT_JUICE_PRESETS[cue];
-    const cueIntensity = clamp(opts?.intensity ?? 1.0, 0.05, 1.5);
+    const cueIntensity = clamp(finiteOr(opts?.intensity, 1.0), 0.05, 1.5);
     const effective = cueIntensity * intensityScale;
 
     synth.playCue(cue, {

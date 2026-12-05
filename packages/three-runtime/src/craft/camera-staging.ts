@@ -1,5 +1,6 @@
 import * as THREE from "three";
 import {
+  getBoundArtRecipeCameraShot,
   RUNTIME_ART_RECIPE_BINDINGS,
   type BoundArtRecipe,
   type BoundArtRecipeCameraShot,
@@ -47,9 +48,11 @@ export interface CraftSafeFrameSolution {
   readonly effectiveDistance: number;
   readonly portraitPullbackApplied: number;
   readonly effectiveFov: number;
+  readonly horizontalLookBiasMeters: number;
   readonly verticalLookBiasMeters: number;
   readonly projectedWidthRatio: number;
   readonly projectedHeightRatio: number;
+  readonly subjectNdcX: number;
   readonly subjectNdcY: number;
   readonly insideSafeFrame: boolean;
 }
@@ -70,6 +73,7 @@ export interface CraftCameraStagerState {
   readonly easing: CraftCameraEasing;
   readonly transitionDurationSec: number;
   readonly transitionElapsedSec: number;
+  readonly transitionSource?: BoundArtRecipeCameraShot;
   readonly trauma: number;
   readonly elapsedSec: number;
   readonly anchorPosition: readonly [number, number, number];
@@ -130,6 +134,14 @@ function lerp(a: number, b: number, t: number): number {
   return a + (b - a) * t;
 }
 
+function finiteOr(value: number | undefined, fallback: number): number {
+  return value !== undefined && Number.isFinite(value) ? value : fallback;
+}
+
+function viewportAspect(width: number, height: number): number {
+  return clamp(Math.max(1, finiteOr(width, 1280)) / Math.max(1, finiteOr(height, 720)), 0.05, 20);
+}
+
 export function normalizeCraftShotId(shotId: CraftCameraShotId): CraftCanonicalShotId {
   if (shotId === "climax" || shotId === "climax_result") return "climax_result";
   if (shotId === "opening") return "opening";
@@ -144,11 +156,7 @@ export function resolveRecipeCameraShot(
   recipeOrFamily: BoundArtRecipe | BoundArtRecipeFamilyId,
   shotId: CraftCameraShotId,
 ): BoundArtRecipeCameraShot {
-  const recipe = resolveRecipe(recipeOrFamily);
-  const canonical = normalizeCraftShotId(shotId);
-  if (canonical === "opening") return recipe.cameraComposition.opening;
-  if (canonical === "climax_result") return recipe.cameraComposition.climax;
-  return recipe.cameraComposition.coreAction;
+  return getBoundArtRecipeCameraShot(recipeOrFamily, shotId);
 }
 
 function defaultEasingForRecipe(recipe: BoundArtRecipe): CraftCameraEasing {
@@ -165,7 +173,7 @@ function defaultEasingForRecipe(recipe: BoundArtRecipe): CraftCameraEasing {
 }
 
 export function evaluateCraftEasing(easing: CraftCameraEasing, rawT: number): number {
-  const t = clamp(rawT, 0, 1);
+  const t = clamp(finiteOr(rawT, 0), 0, 1);
   switch (easing) {
     case "linear":
       return t;
@@ -185,10 +193,10 @@ export function evaluateCraftEasing(easing: CraftCameraEasing, rawT: number): nu
 function resolveSafeInsets(aspect: number, overrides?: Partial<CraftHudSafeInsets>): CraftHudSafeInsets {
   const base = aspect < 1 ? DEFAULT_PORTRAIT_INSETS : DEFAULT_LANDSCAPE_INSETS;
   return {
-    topRatio: clamp(overrides?.topRatio ?? base.topRatio, 0, 0.4),
-    bottomRatio: clamp(overrides?.bottomRatio ?? base.bottomRatio, 0, 0.45),
-    leftRatio: clamp(overrides?.leftRatio ?? base.leftRatio, 0, 0.3),
-    rightRatio: clamp(overrides?.rightRatio ?? base.rightRatio, 0, 0.3),
+    topRatio: clamp(finiteOr(overrides?.topRatio, base.topRatio), 0, 0.4),
+    bottomRatio: clamp(finiteOr(overrides?.bottomRatio, base.bottomRatio), 0, 0.45),
+    leftRatio: clamp(finiteOr(overrides?.leftRatio, base.leftRatio), 0, 0.3),
+    rightRatio: clamp(finiteOr(overrides?.rightRatio, base.rightRatio), 0, 0.3),
   };
 }
 
@@ -202,116 +210,134 @@ export function computeCraftCameraSafeFrame(
   viewport: CraftViewportSpec,
   opts?: { readonly subjectRadius?: number; readonly maxSubjectOccupancy?: number },
 ): CraftSafeFrameSolution {
-  const width = Math.max(1, Number.isFinite(viewport.width) ? viewport.width : 1280);
-  const height = Math.max(1, Number.isFinite(viewport.height) ? viewport.height : 720);
-  const aspect = width / height;
+  const aspect = viewportAspect(viewport.width, viewport.height);
   const isPortrait = aspect < 1;
   const safeInsets = resolveSafeInsets(aspect, viewport.safeInsets);
+  const minX = safeInsets.leftRatio;
+  const maxX = 1 - safeInsets.rightRatio;
+  const minY = safeInsets.topRatio;
+  const maxY = 1 - safeInsets.bottomRatio;
+  const widthRatio = maxX - minX;
+  const heightRatio = maxY - minY;
+  const subjectNdcX = minX + maxX - 1;
+  const subjectNdcY = 1 - minY - maxY;
 
-  const safeMinX = safeInsets.leftRatio;
-  const safeMaxX = 1 - safeInsets.rightRatio;
-  const safeMinY = safeInsets.topRatio;
-  const safeMaxY = 1 - safeInsets.bottomRatio;
-  const safeWidthRatio = Math.max(0.25, safeMaxX - safeMinX);
-  const safeHeightRatio = Math.max(0.25, safeMaxY - safeMinY);
+  const baseDistance = clamp(finiteOr(shot.distance, 4), 0.1, 1e6);
+  const radius = clamp(finiteOr(opts?.subjectRadius, Math.max(0.55, baseDistance * 0.16)), 0.15, 12);
+  const occupancy = clamp(finiteOr(opts?.maxSubjectOccupancy, 0.68), 0.3, 0.92);
+  const portraitWeight = clamp((1 - aspect) / 0.45, 0, 1);
+  const effectiveFov = clamp(finiteOr(shot.fov, 50) + portraitWeight * 5, 24, 102);
+  const tanV = Math.tan(effectiveFov * Math.PI / 360);
+  const tanH = tanV * aspect;
 
-  const subjectRadius = clamp(opts?.subjectRadius ?? Math.max(0.55, shot.distance * 0.16), 0.15, 12);
-  const maxOccupancy = clamp(opts?.maxSubjectOccupancy ?? 0.68, 0.3, 0.92);
-
-  // Subtle vertical FOV comfort widening on tall portrait screens without fisheye distortion
-  const portraitWeight = isPortrait ? clamp((1 - aspect) / 0.45, 0, 1) : 0;
-  const effectiveFov = clamp(shot.fov + portraitWeight * 5.0, 24, 102);
-  const vFovRad = (effectiveFov * Math.PI) / 180;
-  const tanHalfV = Math.tan(vFovRad * 0.5);
-  const tanHalfH = tanHalfV * aspect;
-
-  // Compute exact geometric distance required so the subject diameter fits strictly inside safe box width & height
-  const minDistH = (subjectRadius * 2) / Math.max(1e-4, 2 * tanHalfH * safeWidthRatio * maxOccupancy);
-  const minDistV = (subjectRadius * 2) / Math.max(1e-4, 2 * tanHalfV * safeHeightRatio * maxOccupancy);
-  const recipePortraitDist = shot.distance + shot.portraitPullback * portraitWeight;
-  const effectiveDistance = Math.max(shot.distance, recipePortraitDist, minDistH, minDistV);
-  const portraitPullbackApplied = Math.max(0, effectiveDistance - shot.distance);
-
-  // Place subject centered vertically inside the unobstructed safe window (top HUD vs bottom touch pads)
-  // Screen Y: 0=top, 1=bottom -> NDC Y: +1=top, -1=bottom
-  const safeCenterScreenY = (safeMinY + safeMaxY) * 0.5;
-  const targetNdcY = 1 - safeCenterScreenY * 2;
-  const halfViewHeightAtSubject = effectiveDistance * tanHalfV;
-  // Shifting look-target downward (negative bias) lifts the subject upward into positive NDC (above bottom controls)
-  const verticalLookBiasMeters = -targetNdcY * halfViewHeightAtSubject;
-
-  const projectedHeightRatio = clamp((subjectRadius * 2) / Math.max(1e-4, 2 * halfViewHeightAtSubject), 0, 2);
-  const projectedWidthRatio = clamp(
-    (subjectRadius * 2) / Math.max(1e-4, 2 * effectiveDistance * tanHalfH),
-    0,
-    2,
+  // The subject is a sphere. Each inset defines a plane through the camera, and
+  // its perpendicular distance from the subject center must be at least one radius.
+  const minDepth = (centerNdc: number, span: number, tangent: number): number => {
+    const halfSpan = span * occupancy;
+    return radius * Math.hypot(1, (Math.abs(centerNdc) + halfSpan) * tangent) / (halfSpan * tangent);
+  };
+  const portraitDistance = baseDistance + clamp(finiteOr(shot.portraitPullback, 0), 0, 1e6) * portraitWeight;
+  const effectiveDistance = Math.max(
+    portraitDistance,
+    minDepth(subjectNdcX, widthRatio, tanH),
+    minDepth(subjectNdcY, heightRatio, tanV),
   );
-  const subjectTopScreenY = safeCenterScreenY - projectedHeightRatio * 0.5;
-  const subjectBottomScreenY = safeCenterScreenY + projectedHeightRatio * 0.5;
-  const subjectLeftScreenX = 0.5 - projectedWidthRatio * 0.5;
-  const subjectRightScreenX = 0.5 + projectedWidthRatio * 0.5;
+  const centerX = subjectNdcX * effectiveDistance * tanH;
+  const centerY = subjectNdcY * effectiveDistance * tanV;
 
-  const insideSafeFrame =
-    subjectLeftScreenX >= safeMinX - 0.005 &&
-    subjectRightScreenX <= safeMaxX + 0.005 &&
-    subjectTopScreenY >= safeMinY - 0.005 &&
-    subjectBottomScreenY <= safeMaxY + 0.005;
+  const projectedExtent = (offset: number, tangent: number): readonly [number, number] => {
+    const denominator = (effectiveDistance ** 2 - radius ** 2) * tangent;
+    const center = offset * effectiveDistance;
+    const extent = radius * Math.sqrt(effectiveDistance ** 2 + offset ** 2 - radius ** 2);
+    return [(center - extent) / denominator, (center + extent) / denominator];
+  };
+  const [left, right] = projectedExtent(centerX, tanH);
+  const [bottom, top] = projectedExtent(centerY, tanV);
 
   return {
-    aspect: Number(aspect.toFixed(4)),
+    aspect,
     isPortrait,
     safeInsets,
-    safeRect: {
-      minX: Number(safeMinX.toFixed(4)),
-      maxX: Number(safeMaxX.toFixed(4)),
-      minY: Number(safeMinY.toFixed(4)),
-      maxY: Number(safeMaxY.toFixed(4)),
-      widthRatio: Number(safeWidthRatio.toFixed(4)),
-      heightRatio: Number(safeHeightRatio.toFixed(4)),
-    },
-    baseDistance: shot.distance,
-    effectiveDistance: Number(effectiveDistance.toFixed(4)),
-    portraitPullbackApplied: Number(portraitPullbackApplied.toFixed(4)),
-    effectiveFov: Number(effectiveFov.toFixed(2)),
-    verticalLookBiasMeters: Number(verticalLookBiasMeters.toFixed(4)),
-    projectedWidthRatio: Number(projectedWidthRatio.toFixed(4)),
-    projectedHeightRatio: Number(projectedHeightRatio.toFixed(4)),
-    subjectNdcY: Number(targetNdcY.toFixed(4)),
-    insideSafeFrame,
+    safeRect: { minX, maxX, minY, maxY, widthRatio, heightRatio },
+    baseDistance,
+    effectiveDistance,
+    portraitPullbackApplied: effectiveDistance - baseDistance,
+    effectiveFov,
+    horizontalLookBiasMeters: -centerX,
+    verticalLookBiasMeters: -centerY,
+    projectedWidthRatio: (right - left) / 2,
+    projectedHeightRatio: (top - bottom) / 2,
+    subjectNdcX,
+    subjectNdcY,
+    insideSafeFrame: (left + 1) / 2 >= minX && (right + 1) / 2 <= maxX &&
+      (1 - top) / 2 >= minY && (1 - bottom) / 2 <= maxY,
+  };
+}
+
+function blendShots(
+  from: BoundArtRecipeCameraShot,
+  to: BoundArtRecipeCameraShot,
+  t: number,
+): BoundArtRecipeCameraShot {
+  if (t <= 0) return from;
+  if (t >= 1) return to;
+  const yaw = finiteOr(from.yawOffsetDeg, 0) % 360;
+  const targetYaw = finiteOr(to.yawOffsetDeg, 0) % 360;
+  const dyaw = ((targetYaw - yaw + 540) % 360 + 360) % 360 - 180;
+  return {
+    ...to,
+    yawOffsetDeg: yaw + dyaw * t,
+    distance: lerp(finiteOr(from.distance, 4), finiteOr(to.distance, 4), t),
+    height: lerp(finiteOr(from.height, 0), finiteOr(to.height, 0), t),
+    pitchDeg: lerp(finiteOr(from.pitchDeg, 0), finiteOr(to.pitchDeg, 0), t),
+    fov: lerp(finiteOr(from.fov, 50), finiteOr(to.fov, 50), t),
+    portraitPullback: lerp(finiteOr(from.portraitPullback, 0), finiteOr(to.portraitPullback, 0), t),
   };
 }
 
 function evaluateShotWorldPose(
   shot: BoundArtRecipeCameraShot,
-  anchorPos: readonly [number, number, number],
-  anchorHeadingRad: number,
+  anchor: readonly [number, number, number],
+  yawRad: number,
+  pitchShake: number,
+  rollRad: number,
   safeFrame: CraftSafeFrameSolution,
-): {
-  readonly position: readonly [number, number, number];
-  readonly lookAt: readonly [number, number, number];
-  readonly fov: number;
-} {
-  const yawRad = anchorHeadingRad + (shot.yawOffsetDeg * Math.PI) / 180;
-  const pitchRad = clamp((shot.pitchDeg * Math.PI) / 180, -1.35, 1.35);
-  const dist = safeFrame.effectiveDistance;
-  const horizDist = Math.cos(pitchRad) * dist;
-  const heightScale = safeFrame.baseDistance > 1e-4 ? dist / safeFrame.baseDistance : 1;
-  const camYOffset = Math.max(Math.sin(pitchRad) * dist, shot.height * (0.75 + 0.25 * heightScale));
+): Pick<CraftCameraPose, "position" | "lookAt"> {
+  const yaw = yawRad + (finiteOr(shot.yawOffsetDeg, 0) % 360) * Math.PI / 180;
+  const pitch = finiteOr(shot.pitchDeg, 0) * Math.PI / 180;
+  const height = clamp(finiteOr(shot.height, 0), -safeFrame.baseDistance, safeFrame.baseDistance);
+  const authoredPitch = Math.max(pitch, Math.atan2(height, safeFrame.baseDistance));
+  const elevation = clamp(authoredPitch + pitchShake, -1.35, 1.35);
+  const backward = new THREE.Vector3(
+    Math.sin(yaw) * Math.cos(elevation),
+    Math.sin(elevation),
+    Math.cos(yaw) * Math.cos(elevation),
+  );
+  return frameCraftCameraAtAnchor(anchor, backward, safeFrame, rollRad);
+}
 
-  // Game forward is -Z at heading = 0; chase/showcase camera sits behind along +Z rotated by yawRad
-  const camX = anchorPos[0] + Math.sin(yawRad) * horizDist;
-  const camY = anchorPos[1] + camYOffset;
-  const camZ = anchorPos[2] + Math.cos(yawRad) * horizDist;
+/** Positions a camera along an existing viewing direction while preserving the solved safe frame. */
+export function frameCraftCameraAtAnchor(
+  anchor: readonly [number, number, number],
+  backward: THREE.Vector3,
+  safeFrame: CraftSafeFrameSolution,
+  rollRad = 0,
+): Pick<CraftCameraPose, "position" | "lookAt"> {
+  if (backward.lengthSq() === 0) backward.set(0, 0, 1);
+  backward.normalize();
+  const right = new THREE.Vector3(backward.z, 0, -backward.x).normalize();
+  if (right.lengthSq() === 0) right.set(1, 0, 0);
+  const up = backward.clone().cross(right);
+  right.applyAxisAngle(backward, rollRad);
+  up.applyAxisAngle(backward, rollRad);
 
-  const lookX = anchorPos[0];
-  const lookY = anchorPos[1] + Math.min(1.1, shot.height * 0.35) + safeFrame.verticalLookBiasMeters;
-  const lookZ = anchorPos[2];
-
-  return {
-    position: [camX, camY, camZ],
-    lookAt: [lookX, lookY, lookZ],
-    fov: safeFrame.effectiveFov,
-  };
+  // Translate the full camera rig in its screen plane. Tilting just the look
+  // target changes the subject depth and invalidates the computed bounds.
+  const lookAt = new THREE.Vector3(...anchor)
+    .addScaledVector(right, safeFrame.horizontalLookBiasMeters)
+    .addScaledVector(up, safeFrame.verticalLookBiasMeters);
+  const position = lookAt.clone().addScaledVector(backward, safeFrame.effectiveDistance);
+  return { position: position.toArray(), lookAt: lookAt.toArray() };
 }
 
 /**
@@ -322,8 +348,8 @@ function evaluateShotWorldPose(
 export function createCraftCameraStager(options: CraftCameraStagerOptions): CraftCameraStagerHandle {
   let recipe = resolveRecipe(options.recipe);
   const initialShot = normalizeCraftShotId(options.initialShot ?? "opening");
-  const initWidth = Math.max(1, options.viewport?.width ?? 1280);
-  const initHeight = Math.max(1, options.viewport?.height ?? 720);
+  const initWidth = Math.max(1, finiteOr(options.viewport?.width, 1280));
+  const initHeight = Math.max(1, finiteOr(options.viewport?.height, 720));
   const maxOccupancy = options.maxSubjectOccupancy ?? 0.68;
 
   let state: CraftCameraStagerState = {
@@ -335,64 +361,48 @@ export function createCraftCameraStager(options: CraftCameraStagerOptions): Craf
     trauma: 0,
     elapsedSec: 0,
     anchorPosition: options.anchor?.position
-      ? [options.anchor.position[0], options.anchor.position[1], options.anchor.position[2]]
+      ? options.anchor.position.map((value) => clamp(finiteOr(value, 0), -1e9, 1e9)) as [number, number, number]
       : [0, 0, 0],
-    anchorHeadingRad: options.anchor?.headingRad ?? 0,
+    anchorHeadingRad: finiteOr(options.anchor?.headingRad, 0),
     subjectRadius: options.anchor?.subjectRadius ?? Math.max(0.65, recipe.assetFamilyConstraints.scaleUnitMeters * 0.9),
     viewportWidth: initWidth,
     viewportHeight: initHeight,
-    safeInsets: resolveSafeInsets(initWidth / initHeight, options.viewport?.safeInsets),
+    safeInsets: resolveSafeInsets(viewportAspect(initWidth, initHeight), options.viewport?.safeInsets),
     reducedMotion: Boolean(options.reducedMotion),
   };
 
+  const transitionProgress = () => state.transitionDurationSec <= 1e-5
+    ? 1
+    : clamp(state.transitionElapsedSec / state.transitionDurationSec, 0, 1);
+
+  const currentShot = (progress: number): BoundArtRecipeCameraShot => blendShots(
+    state.transitionSource ?? resolveRecipeCameraShot(recipe, state.fromShot),
+    resolveRecipeCameraShot(recipe, state.targetShot),
+    state.reducedMotion ? Number(progress >= 0.5) : evaluateCraftEasing(state.easing, progress),
+  );
+
   const evaluatePose = (): CraftCameraPose => {
-    const rawT =
-      state.transitionDurationSec <= 1e-5
-        ? 1
-        : clamp(state.transitionElapsedSec / state.transitionDurationSec, 0, 1);
-    const blend = state.reducedMotion ? (rawT >= 0.5 ? 1 : 0) : evaluateCraftEasing(state.easing, rawT);
-
-    const fromShotDef = resolveRecipeCameraShot(recipe, state.fromShot);
-    const toShotDef = resolveRecipeCameraShot(recipe, state.targetShot);
-
-    const vp: CraftViewportSpec = {
+    const progress = transitionProgress();
+    const shot = currentShot(progress);
+    const safeFrame = computeCraftCameraSafeFrame(shot, {
       width: state.viewportWidth,
       height: state.viewportHeight,
       safeInsets: state.safeInsets,
-    };
-    const fromSafe = computeCraftCameraSafeFrame(fromShotDef, vp, {
-      subjectRadius: state.subjectRadius,
-      maxSubjectOccupancy: maxOccupancy,
-    });
-    const toSafe = computeCraftCameraSafeFrame(toShotDef, vp, {
-      subjectRadius: state.subjectRadius,
-      maxSubjectOccupancy: maxOccupancy,
-    });
-
-    const fromPose = evaluateShotWorldPose(fromShotDef, state.anchorPosition, state.anchorHeadingRad, fromSafe);
-    const toPose = evaluateShotWorldPose(toShotDef, state.anchorPosition, state.anchorHeadingRad, toSafe);
+    }, { subjectRadius: state.subjectRadius, maxSubjectOccupancy: maxOccupancy });
 
     const shakePower = state.reducedMotion ? 0 : state.trauma * state.trauma;
-    const shakeX = shakePower > 1e-5 ? Math.sin(state.elapsedSec * 47.3) * shakePower * 0.28 : 0;
-    const shakeY = shakePower > 1e-5 ? Math.cos(state.elapsedSec * 53.7) * shakePower * 0.22 : 0;
-    const rollRad = shakePower > 1e-5 ? Math.sin(state.elapsedSec * 39.1) * shakePower * 0.032 : 0;
-
+    const yawShake = Math.sin(state.elapsedSec * 47.3) * shakePower * 0.035;
+    const pitchShake = Math.cos(state.elapsedSec * 53.7) * shakePower * 0.028;
+    const rollRad = shakePower > 0 ? Math.sin(state.elapsedSec * 39.1) * shakePower * 0.032 : 0;
+    const yaw = state.anchorHeadingRad % (Math.PI * 2) + yawShake;
+    const pose = evaluateShotWorldPose(shot, state.anchorPosition, yaw, pitchShake, rollRad, safeFrame);
     return {
+      ...pose,
       shot: state.targetShot,
-      position: [
-        lerp(fromPose.position[0], toPose.position[0], blend) + shakeX,
-        lerp(fromPose.position[1], toPose.position[1], blend) + shakeY,
-        lerp(fromPose.position[2], toPose.position[2], blend),
-      ],
-      lookAt: [
-        lerp(fromPose.lookAt[0], toPose.lookAt[0], blend),
-        lerp(fromPose.lookAt[1], toPose.lookAt[1], blend),
-        lerp(fromPose.lookAt[2], toPose.lookAt[2], blend),
-      ],
-      fov: lerp(fromPose.fov, toPose.fov, blend),
+      fov: safeFrame.effectiveFov,
       rollRad,
-      transitionProgress: Number(rawT.toFixed(4)),
-      safeFrame: rawT >= 0.5 ? toSafe : fromSafe,
+      transitionProgress: progress,
+      safeFrame,
     };
   };
 
@@ -400,9 +410,14 @@ export function createCraftCameraStager(options: CraftCameraStagerOptions): Craf
     setShot(shotId, opts) {
       const next = normalizeCraftShotId(shotId);
       const immediate = Boolean(opts?.immediate) || state.reducedMotion;
-      const durationSec = immediate ? 0 : Math.max(0.05, opts?.durationSec ?? 0.75);
+      if (next === state.targetShot && !immediate) return;
+      const durationSec = immediate ? 0 : Math.max(0.05, finiteOr(opts?.durationSec, 0.75));
+      const progress = transitionProgress();
+      const transitionSource = !immediate && progress < 1 ? currentShot(progress) : undefined;
+      const { transitionSource: _previousSource, ...baseState } = state;
       state = {
-        ...state,
+        ...baseState,
+        ...(transitionSource ? { transitionSource } : {}),
         fromShot: immediate ? next : state.targetShot,
         targetShot: next,
         easing: opts?.easing ?? defaultEasingForRecipe(recipe),
@@ -417,15 +432,17 @@ export function createCraftCameraStager(options: CraftCameraStagerOptions): Craf
         ...state,
         viewportWidth: w,
         viewportHeight: h,
-        safeInsets: resolveSafeInsets(w / h, safeInsets),
+        safeInsets: resolveSafeInsets(viewportAspect(w, h), safeInsets),
       };
     },
     setAnchor(anchor) {
       state = {
         ...state,
-        anchorPosition: [anchor.position[0], anchor.position[1], anchor.position[2]],
-        anchorHeadingRad: anchor.headingRad ?? state.anchorHeadingRad,
-        subjectRadius: anchor.subjectRadius ?? state.subjectRadius,
+        anchorPosition: anchor.position.map((value, index) =>
+          clamp(finiteOr(value, state.anchorPosition[index]!), -1e9, 1e9),
+        ) as [number, number, number],
+        anchorHeadingRad: finiteOr(anchor.headingRad, state.anchorHeadingRad),
+        subjectRadius: finiteOr(anchor.subjectRadius, state.subjectRadius),
       };
     },
     setRecipe(nextRecipeOrFamily) {
@@ -459,22 +476,23 @@ export function createCraftCameraStager(options: CraftCameraStagerOptions): Craf
     evaluatePose,
     applyToCamera(camera, precomputedPose) {
       const pose = precomputedPose ?? evaluatePose();
-      const targetAspect = state.viewportWidth / state.viewportHeight;
+      const targetAspect = pose.safeFrame.aspect;
       let projDirty = false;
-      if (Math.abs(camera.aspect - targetAspect) > 1e-4) {
+      if (camera.aspect !== targetAspect) {
         camera.aspect = targetAspect;
         projDirty = true;
       }
-      if (Math.abs(camera.fov - pose.fov) > 1e-3) {
+      if (camera.fov !== pose.fov) {
         camera.fov = pose.fov;
         projDirty = true;
       }
       if (projDirty) camera.updateProjectionMatrix();
       camera.position.set(pose.position[0], pose.position[1], pose.position[2]);
       camera.lookAt(pose.lookAt[0], pose.lookAt[1], pose.lookAt[2]);
-      if (Math.abs(pose.rollRad) > 1e-5) {
+      if (pose.rollRad !== 0) {
         camera.rotateZ(pose.rollRad);
       }
+      camera.updateMatrixWorld();
       return pose;
     },
     getSafeFrameReport(shotId) {
@@ -497,6 +515,15 @@ export function createCraftCameraStager(options: CraftCameraStagerOptions): Craf
     },
     restoreState(nextState) {
       state = structuredClone(nextState);
+      state = {
+        ...state,
+        elapsedSec: Math.max(0, finiteOr(state.elapsedSec, 0)),
+        trauma: clamp(finiteOr(state.trauma, 0), 0, 1),
+        transitionDurationSec: Math.max(0, finiteOr(state.transitionDurationSec, 0)),
+        transitionElapsedSec: Math.max(0, finiteOr(state.transitionElapsedSec, 0)),
+        anchorPosition: state.anchorPosition.map((value) => clamp(finiteOr(value, 0), -1e9, 1e9)) as [number, number, number],
+        anchorHeadingRad: finiteOr(state.anchorHeadingRad, 0),
+      };
     },
   };
 }

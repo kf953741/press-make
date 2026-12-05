@@ -308,7 +308,6 @@ export function upgradeTexturedMaterialForUnboundNeon(
 
 export function createFeatheredContactShadowTexture(
   look: HeroLookMode,
-  includeCornerPads = false,
 ): THREE.Texture {
   const isCel = look === "stylized-cel";
   if (typeof document !== "undefined") {
@@ -338,7 +337,7 @@ export function createFeatheredContactShadowTexture(
       ctx.fillRect(0, 0, 256, 512);
       ctx.restore();
 
-      if (!isCel && includeCornerPads) {
+      if (!isCel) {
         const cornerPads: readonly [number, number][] = [
           [56, 134],
           [200, 134],
@@ -392,9 +391,8 @@ export function createFeatheredContactShadowTexture(
 export function buildContactShadowMesh(
   look: HeroLookMode,
   opacity?: number,
-  includeCornerPads = false,
 ): { mesh: THREE.Mesh; texture: THREE.Texture } {
-  const texture = createFeatheredContactShadowTexture(look, includeCornerPads);
+  const texture = createFeatheredContactShadowTexture(look);
   const geo = new THREE.PlaneGeometry(1, 1);
   geo.rotateX(-Math.PI / 2);
   const mat = new THREE.MeshBasicMaterial({

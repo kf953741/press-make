@@ -5,7 +5,6 @@ export {
   createKitbashDressing,
   createProceduralTextureSet,
   createWhirlpoolVortex,
-  sampleFootprintGroundY,
   scatterInstancedOceanProps,
   upgradeStylizedAssetMaterial,
   type InstancedSeaPropsHandle,

@@ -776,12 +776,7 @@ export function mountVehicleWheelRig(opts: {
     allowFallbackAccents,
     wheelGroundGroup,
   } = opts;
-  const wheelHubs =
-    assetKind === "vehicle" ||
-    (contract?.wheelNodes?.length ?? 0) > 0 ||
-    (contract?.wheelNodeIndices?.length ?? 0) > 0
-      ? findWheelHubs(modelRoot, local, contract, assetKind === "vehicle")
-      : [];
+  const wheelHubs = findWheelHubs(modelRoot, local, contract, assetKind === "vehicle");
   const fullBox = local.modelBox;
 
   const frontSteerPivots: THREE.Group[] = [];

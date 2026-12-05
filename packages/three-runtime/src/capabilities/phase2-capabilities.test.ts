@@ -7,6 +7,7 @@ import * as THREE from "three";
 import { describe, expect, it } from "vitest";
 import {
   ART_RECIPE_FAMILY_IDS,
+  ART_RECIPE_CRAFT_SURFACE_PRESETS,
   ART_RECIPE_PRESETS,
   EditCommandSchema,
   PROTOCOL_LOOK_ENUM_CATALOG,
@@ -14,13 +15,18 @@ import {
   ReplayBookmarkSchema,
   BehaviorModuleContractSchema,
   getArtRecipePreset,
+  getArtRecipeCameraShot,
+  getArtRecipeCraftSurfacePreset,
   projectArtRecipeToRuntimeBinding,
 } from "../../../protocol/src/index.js";
 import {
   BOUND_ART_RECIPE_FAMILY_IDS,
   BOUND_LOOK_ENUM_CATALOG,
   RUNTIME_ART_RECIPE_BINDINGS,
+  RUNTIME_ART_RECIPE_CRAFT_SURFACE_PRESETS,
   coerceBoundArtRecipe,
+  getBoundArtRecipeCameraShot,
+  getBoundArtRecipeCraftSurfacePreset,
   resolveShellOptionsFromArtRecipe,
 } from "../look-spec-adapter.js";
 import {
@@ -691,9 +697,48 @@ function buildClockworkPuzzleGame() {
 // ============================================================================
 
 describe("Phase 2A: ArtRecipe single-source-of-truth parity & RuntimeSession + 3 Capability Packs", () => {
+  it("releases tactile procedural maps when the rendered target changes or the capability is disposed", () => {
+    const original = new THREE.Texture();
+    const geometry = new THREE.BoxGeometry();
+    const first = new THREE.Mesh(geometry, new THREE.MeshStandardMaterial({ map: original, color: "#808080" }));
+    const second = new THREE.Mesh(geometry, new THREE.MeshStandardMaterial());
+    let target: THREE.Object3D | null = first;
+    const capability = createTactileMaterialCraftCapability({
+      targetObjectProvider: () => target, enableProceduralTextures: true,
+    });
+    const session = createRuntimeSession();
+    session.load({ schemaVersion: 1, projectId: "craft-disposal" }, [capability]);
+    session.present();
+    const generated = first.material.map!;
+    let disposedMaps = 0;
+    for (const map of [generated, first.material.roughnessMap!, first.material.normalMap!]) {
+      map.addEventListener("dispose", () => { disposedMaps++; });
+    }
+    target = second;
+    session.present();
+    expect(first.material.map).toBe(original);
+    expect(first.material.color.getHexString()).toBe("808080");
+    expect(second.material.map).toBe(generated);
+    target = null;
+    session.present();
+    expect(second.material.map).toBeNull();
+    expect(disposedMaps).toBe(3);
+    target = first;
+    session.present();
+    expect(first.material.map).not.toBe(original);
+    capability.dispose();
+    session.present();
+    expect(first.material.map).toBe(original);
+    original.dispose();
+    geometry.dispose();
+    first.material.dispose();
+    second.material.dispose();
+  });
+
   it("eliminates browser enum & ArtRecipe preset drift between @pressmake/protocol and @pressmake/three-runtime", () => {
     expect(BOUND_LOOK_ENUM_CATALOG).toEqual(PROTOCOL_LOOK_ENUM_CATALOG);
     expect(BOUND_ART_RECIPE_FAMILY_IDS).toEqual(ART_RECIPE_FAMILY_IDS);
+    expect(RUNTIME_ART_RECIPE_CRAFT_SURFACE_PRESETS).toEqual(ART_RECIPE_CRAFT_SURFACE_PRESETS);
 
     const sunColors = new Set<string>();
     const exposures = new Set<number>();
@@ -701,6 +746,15 @@ describe("Phase 2A: ArtRecipe single-source-of-truth parity & RuntimeSession + 3
       const protocolBinding = projectArtRecipeToRuntimeBinding(ART_RECIPE_PRESETS[familyId]);
       const runtimeBinding = RUNTIME_ART_RECIPE_BINDINGS[familyId];
       expect(runtimeBinding).toEqual(protocolBinding);
+      const customRecipe = getArtRecipePreset(familyId, {
+        palette: { primary: "#c59232", highlightWarmth: "#f0c7b3" },
+        cameraComposition: { climax: { distance: 12 } },
+      });
+      const customBinding = projectArtRecipeToRuntimeBinding(customRecipe);
+      expect(getBoundArtRecipeCraftSurfacePreset(customBinding)).toEqual(getArtRecipeCraftSurfacePreset(customRecipe));
+      for (const role of ["opening", "core_action", "climax", "climax_result"] as const) {
+        expect(getBoundArtRecipeCameraShot(customBinding, role)).toEqual(getArtRecipeCameraShot(customRecipe, role));
+      }
 
       const shellOpts = resolveShellOptionsFromArtRecipe(runtimeBinding);
       expect(shellOpts.enableShadows).toBe(true);

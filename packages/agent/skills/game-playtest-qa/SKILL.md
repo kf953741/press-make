@@ -6,7 +6,7 @@ description: Verify player actions, deep gameplay loops, upgrades, win/fail scre
 # Playtest & Deep-Play QA
 
 ## Choosing the Right Tool
-- **`pressmake_playtest_candidate`**: Authoritative promotion gate. Run `viewports: ["desktop"]` during quick edit iterations, then one final `["desktop", "mobile"]` run with untouched files so promotion reuses verified evidence.
+- **`pressmake_verify` with `action: "playtest_candidate"`**: Authoritative promotion gate. Run `viewports: ["desktop"]` during quick edit iterations, then one final `["desktop", "mobile"]` run with untouched files so promotion reuses verified evidence.
 - **`pressmake_play_session`**: Stateful multi-turn Chromium loop (`open` -> `act` -> `inspect` -> `capture` -> `close`). Use whenever short boot probes cannot reach mid/late gameplay: wave/level 2+, upgrade/shop modals, boss phases, win/fail/restart screens, viewport toggles, burst frame motion checks, or optional `window.__PRESSMAKE__.debug` (`reset`, `setSeed`, `step`, `warp`) hooks.
 - **`pressmake_simulate_game`**: Multi-seed deterministic comparison (`reference` vs `weak` vs `idle`) for balance and solvability.
 
@@ -19,7 +19,7 @@ description: Verify player actions, deep gameplay loops, upgrades, win/fail scre
 
 ## Visual & Contract Standards
 - Judge composition, hero silhouette, legibility, visible payoff, and mobile reachability from real rendered frames across `opening`, `core_action`, and `climax_result` shots—never rely on numeric scores alone.
-- When the game uses `RuntimeSession`, confirm fixed `ReplayBookmark`s (`initial`, `core_action`, `success`) replay deterministically and that live `editableProps` / `tuningKeys` / `assetSlotId` edits stay intact without breaking colliders or feel.
+- When the game uses `RuntimeSession`, confirm fixed `RuntimeReplayBookmark`s (`initial`, `core_action`, `success`) replay deterministically and that live `editableProps` / `tuningKeys` / `assetSlotId` edits stay intact without breaking colliders or feel.
 - Keep `window.__PRESSMAKE__` snapshot phases (`menu`, `playing`, `paused`, `upgrade`, `cleared`, `failed`), deterministic seed/restart, clean console, zero horizontal overflow, and post-input audio unlock intact. Fix the highest-impact defect and replay.
 - For pointer-locked games, expose the real pause-overlay restart button with `data-pm-action="restart"` and keep it reachable when the browser releases the pointer.
 - Use the host playtest tool to validate and build the candidate. Shell Node versions differ and can reject TypeScript loader flags or TypeScript-only syntax before the game runs.

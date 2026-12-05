@@ -30,11 +30,13 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-function createMockAudioContext() {
+function createMockAudioContext(initialState: AudioContextState = "suspended") {
   const allNodes: Array<{ kind: string; disconnected: boolean; stopped?: boolean }> = [];
   const sources: Array<CraftOscillatorNodeLike | CraftBufferSourceNodeLike> = [];
   let closed = false;
   let resumed = false;
+  let state = initialState;
+  let currentTime = 1.5;
 
   const makeParam = (initial = 0): CraftAudioParamLike => ({
     value: initial,
@@ -56,15 +58,17 @@ function createMockAudioContext() {
   };
 
   const ctx: CraftAudioContextLike = {
-    currentTime: 1.5,
+    get currentTime() { return currentTime; },
     sampleRate: 44100,
-    state: "suspended",
+    get state() { return state; },
     destination: makeBaseNode("destination"),
     resume: vi.fn(async () => {
       resumed = true;
+      state = "running";
     }),
     close: vi.fn(async () => {
       closed = true;
+      state = "closed";
     }),
     createOscillator() {
       const base = makeBaseNode("oscillator");
@@ -133,6 +137,7 @@ function createMockAudioContext() {
     getCreatedVoiceAndBusNodes: () => allNodes.filter((n) => n.kind !== "destination"),
     isClosed: () => closed,
     isResumed: () => resumed,
+    advanceTime: (seconds: number) => { currentTime += seconds; },
   };
 }
 
@@ -300,6 +305,96 @@ describe("Craft Foundation: Zero-Network Procedural Materials, 3-Shot Staging & 
     expect(stagerA.step(0.016).rollRad).toBe(0);
   });
 
+  it("fits the projected subject through asymmetric insets, opposite shots and an interrupted transition", () => {
+    const recipe = structuredClone(RUNTIME_ART_RECIPE_BINDINGS["tactile-clockwork-diorama"]);
+    const shot = { ...recipe.cameraComposition.coreAction, distance: 0.4, height: 0.4, fov: 55 };
+    const cameraRecipe = {
+      ...recipe,
+      cameraComposition: {
+        opening: { ...shot, shotRole: "opening" as const, yawOffsetDeg: 0 },
+        coreAction: { ...shot, yawOffsetDeg: 180 },
+        climax: { ...shot, shotRole: "climax" as const, yawOffsetDeg: -30 },
+      },
+    };
+    const subject = new THREE.Vector3(3, 1, -5);
+    const stager = createCraftCameraStager({
+      recipe: cameraRecipe,
+      viewport: { width: 540, height: 960, safeInsets: { leftRatio: 0.3, bottomRatio: 0.42 } },
+      anchor: { position: subject.toArray(), subjectRadius: 2 },
+      maxSubjectOccupancy: 0.92,
+    });
+    const camera = new THREE.PerspectiveCamera(50, 1, 0.01, 1000);
+    stager.setShot("core_action", { durationSec: 1, easing: "linear" });
+    stager.addTrauma(1);
+    const assertProjectedSphere = () => {
+      const { safeFrame } = stager.applyToCamera(camera);
+      const centre = subject.clone().project(camera);
+      expect(centre.x).toBeCloseTo(safeFrame.subjectNdcX, 9);
+      expect(centre.y).toBeCloseTo(safeFrame.subjectNdcY, 9);
+      const box = safeFrame.safeRect;
+      for (let latitude = -90; latitude <= 90; latitude += 15) {
+        const polar = THREE.MathUtils.degToRad(latitude);
+        for (let longitude = 0; longitude < 360; longitude += 15) {
+          const azimuth = THREE.MathUtils.degToRad(longitude);
+          const point = subject.clone().add(new THREE.Vector3(
+            2 * Math.cos(polar) * Math.cos(azimuth), 2 * Math.sin(polar), 2 * Math.cos(polar) * Math.sin(azimuth),
+          )).project(camera);
+          const x = (point.x + 1) / 2;
+          const y = (1 - point.y) / 2;
+          if (!(x >= box.minX && x <= box.maxX && y >= box.minY && y <= box.maxY && Math.abs(point.z) <= 1)) {
+            throw new Error(`Projected subject escapes the safe frame at ${latitude}, ${longitude}: ${point.toArray()}`);
+          }
+        }
+      }
+    };
+    for (let frame = 0; frame < 5; frame++) {
+      stager.step(0.1);
+      assertProjectedSphere();
+    }
+    const mid = stager.evaluatePose();
+    stager.setShot("climax_result", { durationSec: NaN, easing: "linear" });
+    expect(stager.evaluatePose().position).toEqual(mid.position);
+    const saved = stager.getState();
+    const next = stager.step(0.1);
+    stager.restoreState(saved);
+    expect(stager.step(0.1)).toEqual(next);
+    stager.setViewport(1280, 720);
+    assertProjectedSphere();
+    stager.restoreState({ ...saved, viewportWidth: NaN, viewportHeight: Infinity, trauma: NaN, anchorHeadingRad: NaN });
+    expect(stager.applyToCamera(camera).position.every(Number.isFinite)).toBe(true);
+  });
+
+  it("keeps map bytes and orientation through canvas fallback and releases all old and active material maps", () => {
+    const recipe = "sunlit-craft-ceramic";
+    const options = { recipe, seed: 7, baseColor: "#808080", rimColor: "#00ff00", rimStrength: 0 } as const;
+    const raw = createCraftProceduralTextures(recipe, options);
+    const pixelWrites: Uint8Array[] = [];
+    vi.stubGlobal("document", {
+      createElement: () => ({
+        getContext: () => ({
+          createImageData: (w: number, h: number) => ({ data: new Uint8Array(w * h * 4) }),
+          putImageData: ({ data }: { data: Uint8Array }) => pixelWrites.push(data),
+        }),
+      }),
+    });
+    const finished = createCraftMaterial(options);
+    expect(finished.textures.albedoMap).toBeInstanceOf(THREE.CanvasTexture);
+    expect(finished.textures.albedoMap.flipY).toBe(raw.albedoMap.flipY);
+    expect(pixelWrites).toEqual([raw.albedoMap.image.data, raw.roughnessMap.image.data, raw.normalMap!.image.data]);
+    const oldMaps = [finished.textures.albedoMap, finished.textures.roughnessMap, finished.textures.normalMap!];
+    const releaseOld = oldMaps.map((map) => vi.spyOn(map, "dispose"));
+    vi.stubGlobal("document", { createElement: () => { throw new Error("Canvas unavailable"); } });
+    finished.applyRecipe("atmospheric-twilight-noir");
+    expect(finished.textures.albedoMap).toBeInstanceOf(THREE.DataTexture);
+    expect(finished.rimColor).toBe("#00ff00");
+    const currentMaps = [finished.textures.albedoMap, finished.textures.roughnessMap, finished.textures.normalMap!];
+    const releaseCurrent = [...currentMaps, finished.material].map((resource) => vi.spyOn(resource, "dispose"));
+    finished.dispose();
+    finished.dispose();
+    for (const release of [...releaseOld, ...releaseCurrent]) expect(release).toHaveBeenCalledTimes(1);
+    raw.dispose();
+  });
+
   it("synthesizes all 7 semantic cues with zero leaks in Web Audio AND zero crashes in headless Node", () => {
     // 1. Headless Node mode (no AudioContext): zero crashes, full hitstop + trauma + micro-particles
     const scene = new THREE.Scene();
@@ -392,6 +487,7 @@ describe("Craft Foundation: Zero-Network Procedural Materials, 3-Shot Staging & 
     expect(synth.getStats().activeNodeCount).toBe(2);
 
     // Play one more live voice and immediately dispose to confirm forced stop + 100% node cleanup
+    mock.advanceTime(0.05);
     synth.playCue("puzzle_solve_chime");
     expect(synth.getStats().activeVoiceCount).toBe(1);
     synth.dispose();
@@ -402,6 +498,42 @@ describe("Craft Foundation: Zero-Network Procedural Materials, 3-Shot Staging & 
     expect(finalStats.disconnectedNodeCount).toBe(finalStats.createdNodeCount);
     expect(mock.isClosed()).toBe(true);
     expect(mock.getCreatedVoiceAndBusNodes().every((n) => n.disconnected)).toBe(true);
+  });
+
+  it("drops suspended and burst cues and cleans up partial Web Audio graphs", async () => {
+    const mock = createMockAudioContext();
+    let rejectResume: (error: Error) => void = () => {};
+    const resume = vi.spyOn(mock.ctx, "resume").mockImplementationOnce(() => new Promise((_, reject) => {
+      rejectResume = reject;
+    }));
+    const synth = createCraftAudioSynth({ audioContext: mock.ctx });
+    synth.unlock();
+    synth.unlock();
+    expect(resume).toHaveBeenCalledTimes(1);
+    expect(synth.getStats().unlocked).toBe(false);
+    for (let i = 0; i < 1000; i++) expect(synth.playCue("boost_burst")).toBe(false);
+    expect(synth.getStats().createdNodeCount).toBe(0);
+    rejectResume(new Error("Autoplay denied"));
+    await Promise.resolve();
+    await Promise.resolve();
+    synth.unlock();
+    expect(synth.getStats().unlocked).toBe(true);
+    expect(synth.playCue("boost_burst")).toBe(true);
+    const created = synth.getStats().createdNodeCount;
+    for (let i = 0; i < 1000; i++) expect(synth.playCue("boost_burst")).toBe(false);
+    expect(synth.getStats().createdNodeCount).toBe(created);
+    expect(synth.getStats().activeVoiceCount).toBe(1);
+    vi.spyOn(mock.ctx, "createBufferSource").mockImplementationOnce(() => {
+      throw new Error("BufferSource unavailable");
+    });
+    expect(synth.playCue("collision_thud")).toBe(false);
+    expect(synth.getStats().activeVoiceCount).toBe(1);
+    expect(synth.getStats().disconnectedNodeCount).toBe(2);
+    expect(resolveJuiceCueFromEvent("constructor")).toBeNull();
+    synth.dispose();
+    expect(synth.getStats().createdNodeCount).toBe(synth.getStats().disconnectedNodeCount);
+    expect(mock.getCreatedVoiceAndBusNodes().every((node) => node.disconnected)).toBe(true);
+    expect(mock.isClosed()).toBe(false);
   });
 
   it("bundles cleanly with real esbuild for browser targets with zero Node built-ins", async () => {

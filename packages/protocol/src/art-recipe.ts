@@ -970,8 +970,14 @@ export function getArtRecipeCameraShot(
 export function getArtRecipeCraftSurfacePreset(
   recipeOrFamily: ArtRecipe | ArtRecipeFamilyId,
 ): ArtRecipeCraftSurfacePreset {
-  const family = typeof recipeOrFamily === "string" ? recipeOrFamily : recipeOrFamily.family;
-  return ART_RECIPE_CRAFT_SURFACE_PRESETS[family];
+  if (typeof recipeOrFamily === "string") return ART_RECIPE_CRAFT_SURFACE_PRESETS[recipeOrFamily];
+  const preset = ART_RECIPE_CRAFT_SURFACE_PRESETS[recipeOrFamily.family];
+  return {
+    ...preset,
+    rimColor: recipeOrFamily.family === "atmospheric-twilight-noir"
+      ? recipeOrFamily.palette.primary
+      : recipeOrFamily.palette.highlightWarmth,
+  };
 }
 
 export type {
