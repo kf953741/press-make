@@ -1909,7 +1909,7 @@ const CANONICAL_CORE_OPERATIONS: readonly CanonicalOperationSpecInput[] = [
     unifiedActionDoc:
       "`submit_plan` (submit a structured revision-bound execution plan; populate directorSpec thoroughly for new games or major redesigns)",
     legacyDescription:
-      "Submit a structured, step-by-step execution plan bound to the current project revision for creator approval before any files are modified.",
+      "Submit a structured, step-by-step execution plan bound to the current project revision for creator approval before any files are modified. Whenever planning a new game or major visual/gameplay redesign, populate directorSpec thoroughly (opening shot, palette & lighting, landmarks & ambient life, distinct silhouettes & hero back details, feel/physics & secondary motion, module contract, and game-specific verification checklist) with no artificial length cap.",
     requiredArgs: ["title", "summary", "steps"],
     inputSchema: {
       type: "object",
