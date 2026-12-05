@@ -20,8 +20,19 @@ interface View {
   render(run: Run, pose: Pose, dt: number, tuning: Tuning): void;
   reset(): void;
   objects(run: Run): ObjectRef[];
+  dispose(): void;
   readonly ready: Promise<void>;
   readonly renderer: string;
+}
+
+function isSoftwareWebGlContext(context: WebGL2RenderingContext): boolean {
+  try {
+    const dbg = context.getExtension("WEBGL_debug_renderer_info");
+    const raw = dbg ? context.getParameter(dbg.UNMASKED_RENDERER_WEBGL) : context.getParameter(context.RENDERER);
+    return typeof raw === "string" && /swiftshader|llvmpipe|lavapipe|softpipe|software/i.test(raw);
+  } catch {
+    return false;
+  }
 }
 
 function spray(scene:T.Scene,water:RiverSurface) {
@@ -93,6 +104,7 @@ function canvasFallback(stage: HTMLElement, canvas: HTMLCanvasElement): View {
     ready:Promise.resolve(),
     reset(){seconds=0;},
     objects:()=>[],
+    dispose(){window.removeEventListener("resize",resize);},
     render(run,pose,dt) {
       seconds+=dt;
       const w=canvas.width,h=canvas.height;
@@ -169,20 +181,21 @@ export function createView(stage: HTMLElement): View {
   const canvas=document.createElement("canvas");
   const context=canvas.getContext("webgl2",{ alpha:false, antialias:false, powerPreference:"high-performance" });
   if(!context || !context.getExtension("EXT_color_buffer_float")) return canvasFallback(stage,document.createElement("canvas"));
+  const softwareRasterizer=isSoftwareWebGlContext(context);
   const renderer=new T.WebGLRenderer({canvas,context,alpha:false,antialias:false,powerPreference:"high-performance"});
   renderer.toneMapping=T.ACESFilmicToneMapping;
   renderer.toneMappingExposure=1.035;
   renderer.shadowMap.enabled=true;
-  renderer.shadowMap.type=T.PCFSoftShadowMap;
+  renderer.shadowMap.type=softwareRasterizer ? T.BasicShadowMap : T.PCFSoftShadowMap;
   canvas.setAttribute("aria-label","苇灯邮航三维水面");
   stage.append(canvas);
 
   const scene=new T.Scene(), bed=new T.Scene();
-  const scenery=buildRiver(scene,bed);
+  const scenery=buildRiver(scene,bed,{softwareRasterizer});
   const reflection=environment(renderer);
   scene.environment=reflection.texture;
   scene.environmentIntensity=.57;
-  const water=new RiverSurface(renderer,bed,scene);
+  const water=new RiverSurface(renderer,bed,scene,softwareRasterizer);
   const skiff=buildSkiff(scene,scenery.timber,scenery.rail);
   const capys=createCapys(scene,skiff.deck,skiff.pilot);
   const splashes=spray(scene,water);
@@ -197,7 +210,7 @@ export function createView(stage: HTMLElement): View {
     camera.aspect=width/height;
     camera.fov=camera.aspect<.77?44:38;
     camera.updateProjectionMatrix();
-    const dpr=Math.min(window.devicePixelRatio||1, camera.aspect<.77?1.45:1.55);
+    const dpr=softwareRasterizer ? .5 : Math.min(window.devicePixelRatio||1, camera.aspect<.77?1.45:1.55);
     renderer.setPixelRatio(dpr);
     renderer.setSize(width,height,false);
     water.resize(width,height,dpr);
@@ -222,6 +235,12 @@ export function createView(stage: HTMLElement): View {
     renderer:"webgl2",
     ready:capys.ready,
     reset(){ seconds=0; sinceIdle=0; sinceBow=0; water.reset(); scenery.reset(); skiff.reset(); splashes.reset(); capys.reset(); previousModes.length=0; fresh=true; },
+    dispose(){
+      window.removeEventListener("resize",resize);
+      water.dispose();
+      reflection.dispose();
+      renderer.dispose();
+    },
     objects(run) {
       const refs=[reference(run,"post-skiff","水豚渡船","player",run.x,run.z,2.9),
         reference(run,"post-berth","苇灯邮站","landmark",PIER.x,PIER.z,2.2)];

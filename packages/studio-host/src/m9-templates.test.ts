@@ -4,7 +4,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { Godot4EngineAdapter, probeGodotEnvironment } from "@pressmake/engine-godot-4";
 import { LocalCasStore } from "@pressmake/core";
-import { PlaywrightPlaytestRunner, chromiumRenderingArgs, resolveChromiumBinary, startSealedArtifactServer } from "@pressmake/playtest";
+import { PlaywrightPlaytestRunner, chromiumPlatformArgs, chromiumRenderingArgs, resolveChromiumBinary, startSealedArtifactServer } from "@pressmake/playtest";
 import { AssetsManifestSchema, DesignConstraintsSchema, type GameSnapshot } from "@pressmake/protocol";
 import { chromium, type Page } from "playwright-core";
 import {
@@ -67,7 +67,7 @@ async function exercisePixelDashControls(artifact: Parameters<typeof startSealed
     const browser = await chromium.launch({
       ...(executablePath ? { executablePath } : {}),
       chromiumSandbox: true,
-      args: ["--disable-webgl", "--disable-webgl2"],
+      args: [...chromiumPlatformArgs(), "--disable-webgl", "--disable-webgl2"],
     });
     try {
       async function checkDash(page: Page, trigger: () => Promise<void>) {
@@ -114,7 +114,7 @@ async function exerciseSandFallback(artifact: Parameters<typeof startSealedArtif
   try {
     const { executablePath } = await resolveChromiumBinary();
     const browser = await chromium.launch({ ...(executablePath ? { executablePath } : {}), chromiumSandbox: true,
-      args: ["--disable-webgl", "--disable-webgl2"] });
+      args: [...chromiumPlatformArgs(), "--disable-webgl", "--disable-webgl2"] });
     try {
       const page = await browser.newPage();
       await page.goto(server.baseUrl + "/?seed=42");
@@ -451,7 +451,7 @@ it("renders cel point and spot lights with real WebGL attenuation", async () => 
     const browser = await chromium.launch({
       ...(executablePath ? { executablePath } : {}),
       chromiumSandbox: true,
-      args: chromiumRenderingArgs(true, process.env.PRESSMAKE_REQUIRE_HARDWARE_3D === "1"),
+      args: [...chromiumPlatformArgs(), ...chromiumRenderingArgs(true, process.env.PRESSMAKE_REQUIRE_HARDWARE_3D === "1")],
     });
     try {
       const page = await browser.newPage();

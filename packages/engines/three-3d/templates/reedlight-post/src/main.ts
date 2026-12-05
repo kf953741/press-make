@@ -300,7 +300,7 @@ const hook = {
 };
 (window as Window & { __PRESSMAKE__?: typeof hook }).__PRESSMAKE__ = hook;
 
-initDormantPreviewBridge({
+const cleanupBridge = initDormantPreviewBridge({
   getRun: () => run,
   getTuning: () => ({ ...base }),
   applyTuningPatch: (patch) => { applyConfigPatch({ ...patch }); },
@@ -310,6 +310,14 @@ initDormantPreviewBridge({
   clearInputs: clearControls,
   suspendAudio: () => { void audio?.suspend().catch(() => {}); },
   restartRun: (seed, autoPlay) => { restart(seed, autoPlay); },
+});
+
+let animation = 0;
+window.addEventListener("pagehide", event => {
+  if (event.persisted) return;
+  cancelAnimationFrame(animation);
+  cleanupBridge();
+  view.dispose();
 });
 
 let last = 0;
@@ -330,7 +338,7 @@ function frame(now: number): void {
   const presentation = { ...base, glow: causticOn ? base.glow : 0 };
   view.render(run,renderPose,dt,presentation);
   ui();
-  requestAnimationFrame(frame);
+  animation = requestAnimationFrame(frame);
 }
 ui(true);
-requestAnimationFrame(frame);
+animation = requestAnimationFrame(frame);

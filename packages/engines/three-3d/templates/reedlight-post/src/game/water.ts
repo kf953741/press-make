@@ -20,26 +20,44 @@ function screenPass(material: T.ShaderMaterial): T.Scene {
 }
 
 class WaveField {
-  readonly texel = new T.Vector2(1 / FIELD_RES, 1 / FIELD_RES);
-  private front = this.createTarget();
-  private back = this.createTarget();
+  private readonly res: number;
+  private readonly maxSteps: number;
+  readonly texel: T.Vector2;
+  private front: T.WebGLRenderTarget;
+  private back: T.WebGLRenderTarget;
   private readonly dots = Array.from({ length: 8 }, () => new T.Vector4());
   private dotCount = 0;
   private accumulated = 0;
-  private readonly uniforms = {
-    previous: { value: this.front.texture },
-    texel: { value: this.texel },
-    count: { value: 0 },
-    dots: { value: this.dots },
-    bathymetry: { value: null as T.Texture | null },
+  private readonly uniforms: {
+    previous: { value: T.Texture };
+    texel: { value: T.Vector2 };
+    count: { value: number };
+    dots: { value: T.Vector4[] };
+    bathymetry: { value: T.Texture | null };
   };
-  private readonly scene = screenPass(new T.ShaderMaterial({
-    uniforms: this.uniforms,
-    vertexShader: FULLSCREEN,
-    depthTest: false,
-    depthWrite: false,
-    toneMapped: false,
-    fragmentShader: `
+  private readonly scene: T.Scene;
+  private readonly camera = new T.Camera();
+
+  constructor(private readonly renderer: T.WebGLRenderer, bathymetry: T.Texture, softwareRasterizer = false) {
+    this.res = softwareRasterizer ? 128 : FIELD_RES;
+    this.maxSteps = softwareRasterizer ? 1 : 3;
+    this.texel = new T.Vector2(1 / this.res, 1 / this.res);
+    this.front = this.createTarget();
+    this.back = this.createTarget();
+    this.uniforms = {
+      previous: { value: this.front.texture },
+      texel: { value: this.texel },
+      count: { value: 0 },
+      dots: { value: this.dots },
+      bathymetry: { value: bathymetry },
+    };
+    this.scene = screenPass(new T.ShaderMaterial({
+      uniforms: this.uniforms,
+      vertexShader: FULLSCREEN,
+      depthTest: false,
+      depthWrite: false,
+      toneMapped: false,
+      fragmentShader: `
       varying vec2 vUv;
       uniform sampler2D previous;
       uniform sampler2D bathymetry;
@@ -64,19 +82,20 @@ class WaveField {
         gl_FragColor = vec4(clamp((prior.r + speed) * 0.997, -1.3, 1.3), speed, 0., 1.) * shoreline;
       }
     `,
-  }));
-  private readonly camera = new T.Camera();
-
-  constructor(private readonly renderer: T.WebGLRenderer, bathymetry: T.Texture) {
-    this.uniforms.bathymetry.value = bathymetry;
+    }));
     this.reset();
   }
 
   private createTarget(): T.WebGLRenderTarget {
-    return new T.WebGLRenderTarget(FIELD_RES, FIELD_RES, {
+    return new T.WebGLRenderTarget(this.res, this.res, {
       type: T.HalfFloatType, depthBuffer: false,
       magFilter: T.LinearFilter, minFilter: T.LinearFilter,
     });
+  }
+
+  dispose(): void {
+    this.front.dispose();
+    this.back.dispose();
   }
 
   get texture(): T.Texture { return this.front.texture; }
@@ -104,7 +123,7 @@ class WaveField {
 
   advance(dt: number): void {
     const oldTarget = this.renderer.getRenderTarget();
-    this.accumulated = Math.min(this.accumulated + dt, STEP * 3);
+    this.accumulated = Math.min(this.accumulated + dt, STEP * this.maxSteps);
     while (this.accumulated >= STEP) {
       this.uniforms.previous.value = this.front.texture;
       this.uniforms.count.value = this.dotCount;
@@ -345,14 +364,14 @@ export class RiverSurface {
   private readonly bedTarget = new T.WebGLRenderTarget(1,1,{
     type: T.HalfFloatType, depthTexture: new T.DepthTexture(1,1,T.UnsignedIntType),
   });
-  private readonly frameTarget = new T.WebGLRenderTarget(1,1,{type:T.HalfFloatType,samples:2});
+  private readonly frameTarget: T.WebGLRenderTarget;
   private readonly bloomTarget = new T.WebGLRenderTarget(1,1,{type:T.HalfFloatType,depthBuffer:false});
   private readonly trail = Array.from({length:WAKE_POINTS},()=>new T.Vector4());
   private readonly rings = Array.from({length:RING_COUNT},()=>new T.Vector4());
   private readonly stamps: { x: number; z: number; t: number; speed: number }[] = [];
   private readonly impacts: { x: number; z: number; t: number; strength: number }[] = [];
   private readonly uniforms;
-  private readonly bloomUniforms = { source: {value:this.frameTarget.texture}, stepUV: {value:new T.Vector2()} };
+  private readonly bloomUniforms = { source: {value:null as T.Texture | null}, stepUV: {value:new T.Vector2()} };
   private readonly bloom = screenPass(new T.ShaderMaterial({
     uniforms: this.bloomUniforms, vertexShader: FULLSCREEN, depthWrite: false, depthTest: false, toneMapped: false,
     fragmentShader: `
@@ -373,7 +392,7 @@ export class RiverSurface {
     `,
   }));
   private readonly finishUniforms = {
-    sceneColor: {value:this.frameTarget.texture},
+    sceneColor: {value:null as T.Texture | null},
     lightSpill: {value:this.bloomTarget.texture},
     texel: {value:new T.Vector2()},
     focus: {value:new T.Vector2(.5,.45)},
@@ -416,9 +435,17 @@ export class RiverSurface {
   private frameNumber = 0;
   private refreshMirror = true;
 
-  constructor(private readonly renderer:T.WebGLRenderer,private readonly bed:T.Scene,scene:T.Scene) {
+  constructor(
+    private readonly renderer:T.WebGLRenderer,
+    private readonly bed:T.Scene,
+    scene:T.Scene,
+    private readonly softwareRasterizer = false,
+  ) {
+    this.frameTarget = new T.WebGLRenderTarget(1,1,{type:T.HalfFloatType,samples:softwareRasterizer ? 0 : 2});
+    this.bloomUniforms.source.value = this.frameTarget.texture;
+    this.finishUniforms.sceneColor.value = this.frameTarget.texture;
     const bathymetry = createBathymetry();
-    this.wave = new WaveField(renderer,bathymetry);
+    this.wave = new WaveField(renderer,bathymetry,softwareRasterizer);
     this.uniforms = {
       uHeight:{value:this.wave.texture}, uBed:{value:this.bedTarget.texture},
       uDepth:{value:this.bedTarget.depthTexture}, uBathymetry:{value:bathymetry}, uTexel:{value:this.wave.texel},
@@ -431,7 +458,8 @@ export class RiverSurface {
       uBoatSpeed:{value:0}, uAspect:{value:1},
       shallow:{value:new T.Color("#49a9c5")}, deep:{value:new T.Color("#246f98")}, sky:{value:new T.Color("#9ec8dc")},
     };
-    const surface = new Reflector(new T.PlaneGeometry(142,142,170,170),{
+    const waterSegs = softwareRasterizer ? 64 : 170;
+    const surface = new Reflector(new T.PlaneGeometry(142,142,waterSegs,waterSegs),{
       multisample:0, clipBias:.0015, textureWidth:1, textureHeight:1,
       shader:{
         name:"Reedlight water", vertexShader:SURFACE_VERTEX, fragmentShader:SURFACE_FRAGMENT,
@@ -483,14 +511,27 @@ export class RiverSurface {
 
   resize(width:number,height:number,ratio:number):void {
     const w = Math.max(1,Math.round(width*ratio)), h = Math.max(1,Math.round(height*ratio));
-    this.bedTarget.setSize(Math.max(1,Math.round(w*.79)),Math.max(1,Math.round(h*.79)));
+    const bedScale = this.softwareRasterizer ? .5 : .79;
+    this.bedTarget.setSize(Math.max(1,Math.round(w*bedScale)),Math.max(1,Math.round(h*bedScale)));
     this.frameTarget.setSize(w,h);
-    const mirrorScale = Math.min(.49,920/Math.max(w,h));
+    const mirrorScale = this.softwareRasterizer
+      ? Math.min(.25,320/Math.max(w,h))
+      : Math.min(.49,920/Math.max(w,h));
     this.surface.getRenderTarget().setSize(Math.max(1,Math.round(w*mirrorScale)),Math.max(1,Math.round(h*mirrorScale)));
     this.bloomTarget.setSize(Math.max(1,Math.round(w*.25)),Math.max(1,Math.round(h*.25)));
     this.bloomUniforms.stepUV.value.set(3.2/w,3.2/h);
     this.finishUniforms.texel.value.set(1/w,1/h);
     this.refreshMirror = true;
+  }
+
+  dispose(): void {
+    this.wave.dispose();
+    this.bedTarget.depthTexture?.dispose();
+    this.bedTarget.dispose();
+    this.frameTarget.dispose();
+    this.bloomTarget.dispose();
+    this.surface.getRenderTarget().dispose();
+    this.surface.dispose();
   }
 
   private setTrail(pose:Pose,seconds:number,advancing:boolean):void {
@@ -541,7 +582,8 @@ export class RiverSurface {
     this.finishUniforms.focus.value.set(clamp(.5+.5*this.projected.x,.1,.9),clamp(.5+.5*this.projected.y,.14,.82));
     this.renderer.setRenderTarget(this.bedTarget);
     this.renderer.render(this.bed,camera);
-    if (dt > 0 && this.frameNumber++ % 2 === 0) this.refreshMirror = true;
+    const mirrorInterval = this.softwareRasterizer ? 8 : 2;
+    if (dt > 0 && this.frameNumber++ % mirrorInterval === 0) this.refreshMirror = true;
     this.renderer.setRenderTarget(this.frameTarget);
     this.renderer.render(scene,camera);
     this.renderer.setRenderTarget(this.bloomTarget);

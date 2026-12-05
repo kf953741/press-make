@@ -1754,6 +1754,39 @@ describe("@pressmake/playtest — exact same-tick differential, WS egress block,
     expect(capture.errors).toEqual([]);
   });
 
+  it("captures synchronous tick-0 playing transition on start click before the first rAF steps the simulation", () => {
+    let phase: "menu" | "playing" = "menu";
+    let tick = 0;
+    const listeners = new Map<string, Array<() => void>>();
+    const hooks = {
+      __PRESSMAKE__: {
+        getSnapshot: () => ({
+          schemaVersion: 1, phase, sceneId: "dune-basin", seed: 42, tick,
+          metrics: { playerX: 0, playerY: 0, score: 0, hull: 3, maxHull: 3, ringsPassed: 0, boostCharge: 1, upgradeCount: 0 },
+          recentEvents: [], objects: [],
+        }),
+      },
+      addEventListener: (type: string, fn: () => void) => {
+        const list = listeners.get(type) ?? [];
+        list.push(fn);
+        listeners.set(type, list);
+      },
+      requestAnimationFrame: vi.fn(),
+      __pmSampleNow: undefined as (() => void) | undefined,
+    };
+    const vm = { window: hooks, structuredClone };
+    runInNewContext(inPageInstallRecorder("action"), vm);
+    // Simulate #btn-start click listener switching phase="playing" at tick=0, then bubbling to window click
+    phase = "playing";
+    for (const fn of listeners.get("click") ?? []) fn();
+    // Next rAF advances simulation to tick 1..3
+    for (tick = 1; tick <= 3; tick++) hooks.__pmSampleNow?.();
+    tick = 3;
+    const capture = runInNewContext(IN_PAGE_DRAIN_RECORDER_FN, vm);
+    expect(capture.samples.map((sample: { tick: number }) => sample.tick)).toEqual([0, 1, 2, 3]);
+    expect(capture.errors).toEqual([]);
+  });
+
   it("recovers a generic-interactive sampling gap only with an agreeing independent exact-tick control", async () => {
     const mode = "generic-interactive";
     const snap = (tick: number, moves = 0, phase: "playing" | "cleared" = "playing") => ({

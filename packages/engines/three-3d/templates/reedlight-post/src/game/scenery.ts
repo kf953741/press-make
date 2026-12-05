@@ -107,13 +107,14 @@ function illuminatedBed(uniforms:Uniforms,color:string,kind:"detail"|"sand"|"fis
   return material;
 }
 
-function light(scene: T.Scene, shadows: boolean): T.DirectionalLight {
+function light(scene: T.Scene, shadows: boolean, softwareRasterizer = false): T.DirectionalLight {
   scene.add(new T.HemisphereLight("#e5f5ff", "#629080", 1.65));
   const sun = new T.DirectionalLight("#ffe4b0", shadows ? 2.65 : 1.48);
   sun.position.set(...SUN_OFFSET);
   sun.castShadow = shadows;
   if (shadows) {
-    sun.shadow.mapSize.set(2048, 2048);
+    const mapSize = softwareRasterizer ? 512 : 2048;
+    sun.shadow.mapSize.set(mapSize, mapSize);
     Object.assign(sun.shadow.camera, { left: -19, right: 19, top: 18, bottom: -18, near: .5, far: 55 });
     sun.shadow.bias = -.00023;
     sun.shadow.normalBias = .043;
@@ -131,8 +132,9 @@ function substrate(color:T.Color,x:number,z:number,y:number):T.Color {
     .lerp(moss,smooth(.11,.87,patch)*.35);
 }
 
-function riverbed(uniforms: Uniforms): T.Mesh {
-  const base = new T.PlaneGeometry(140, 140, 174, 174).rotateX(-Math.PI / 2);
+function riverbed(uniforms: Uniforms, softwareRasterizer = false): T.Mesh {
+  const segs = softwareRasterizer ? 64 : 174;
+  const base = new T.PlaneGeometry(140, 140, segs, segs).rotateX(-Math.PI / 2);
   base.translate(WATER_CENTER.x,0,WATER_CENTER.z);
   const positions = base.getAttribute("position");
   const hues: number[] = [];
@@ -637,14 +639,15 @@ function fishSchool(bed:T.Scene,rng:()=>number,uniforms:Uniforms) {
   };
 }
 
-export function buildRiver(scene: T.Scene, bed: T.Scene) {
+export function buildRiver(scene: T.Scene, bed: T.Scene, opts?: { softwareRasterizer?: boolean }) {
+  const softwareRasterizer = Boolean(opts?.softwareRasterizer);
   const uniforms = { time: { value: 0 }, glow: { value: 1 } };
   const rng = randomStream(1208);
   scene.background = new T.Color("#538d87");
   bed.background = new T.Color("#4a7890");
-  const sun=light(scene,true);
-  light(bed,false);
-  bed.add(riverbed(uniforms));
+  const sun=light(scene,true,softwareRasterizer);
+  light(bed,false,softwareRasterizer);
+  bed.add(riverbed(uniforms,softwareRasterizer));
   const wetBanks=illuminatedBed(uniforms,"#ffffff","sand");
   wetBanks.side=T.DoubleSide;
   for(const island of SHORE){

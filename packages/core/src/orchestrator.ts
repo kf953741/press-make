@@ -486,7 +486,7 @@ export class TurnOrchestrator {
   private readonly buildTimeoutMs: number;
 
   constructor(private readonly deps: TurnOrchestratorDeps) {
-    this.buildTimeoutMs = deps.buildTimeoutMs ?? 45_000;
+    this.buildTimeoutMs = deps.buildTimeoutMs ?? 120_000;
     if (!deps.deferPolicyRegistration) this.ensureProjectPolicyRegistered();
   }
 

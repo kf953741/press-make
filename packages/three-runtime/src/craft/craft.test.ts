@@ -2,6 +2,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import * as THREE from "three";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ContactBus } from "../contact-bus.js";
@@ -549,7 +550,7 @@ describe("Craft Foundation: Zero-Network Procedural Materials, 3-Shot Staging & 
     const dir = await mkdtemp(path.join(os.tmpdir(), "pm-craft-esbuild-"));
     try {
       const entry = path.join(dir, "game.ts");
-      const runtimeIndex = path.resolve(path.dirname(new URL(import.meta.url).pathname), "../index.ts");
+      const runtimeIndex = fileURLToPath(new URL("../index.ts", import.meta.url));
       await writeFile(
         entry,
         `import {

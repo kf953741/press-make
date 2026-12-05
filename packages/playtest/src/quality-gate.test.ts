@@ -7,7 +7,7 @@ import { deflateSync } from "node:zlib";
 import { createContext, runInContext } from "node:vm";
 import { describe, expect, it, vi } from "vitest";
 import type { GameSnapshot, PlaytestProfile, RuntimeEnvironmentInfo } from "@pressmake/protocol";
-import { chromiumRenderingArgs } from "./browser.js";
+import { chromiumPlatformArgs, chromiumRenderingArgs, resolveRunnerWebglPolicy } from "./browser.js";
 import {
   ACTION_CONTROL_END_TICK, actionRecordingEndTick, finalizeGatedEvidence,
   inPageQualityInputTarget, withQualityGameplayInput,
@@ -454,6 +454,92 @@ it("leaves the GPU enabled for a hardware profile even with the fallback flag se
     expect(chromiumRenderingArgs(false)).toContain("--disable-webgl2");
     expect(chromiumRenderingArgs(false, true)).toEqual([]);
   } finally { vi.unstubAllEnvs(); }
+});
+
+it("resolves CI software WebGL policy honestly across Linux, Windows, and local hardware hosts", () => {
+  expect(chromiumPlatformArgs("linux")).toEqual(["--disable-dev-shm-usage"]);
+  expect(chromiumPlatformArgs("darwin")).toEqual([]);
+  expect(chromiumPlatformArgs("win32")).toEqual([]);
+
+  // Linux CI running a three-3d template whose profile leaves requiresWebGL=false & requireHardware3D=undefined
+  expect(
+    resolveRunnerWebglPolicy(
+      { engineId: "three-3d", requiresWebGL: false },
+      { platform: "linux", ci: "true", requireHardware3DEnv: undefined, disableWebglEnv: undefined },
+    ),
+  ).toEqual({
+    renderingArgs: ["--enable-unsafe-swiftshader", "--use-gl=angle", "--use-angle=swiftshader"],
+    softwareWebgl: true,
+    relaxedHardwareForSoftwareHost: true,
+  });
+
+  // Explicit PRESSMAKE_REQUIRE_HARDWARE_3D=1 or profile.requireHardware3D=true stays strictly hardware-enforced on Linux CI
+  expect(
+    resolveRunnerWebglPolicy(
+      { engineId: "three-3d", requiresWebGL: false },
+      { platform: "linux", ci: "true", requireHardware3DEnv: "1", disableWebglEnv: undefined },
+    ),
+  ).toEqual({
+    renderingArgs: [],
+    softwareWebgl: false,
+    relaxedHardwareForSoftwareHost: false,
+  });
+  expect(
+    resolveRunnerWebglPolicy(
+      { engineId: "three-3d", requiresWebGL: true, requireHardware3D: true },
+      { platform: "linux", ci: "true", requireHardware3DEnv: undefined, disableWebglEnv: undefined },
+    ),
+  ).toEqual({
+    renderingArgs: [],
+    softwareWebgl: false,
+    relaxedHardwareForSoftwareHost: false,
+  });
+
+  // Non-CI local macOS/Linux keeps strict hardware enforcement even when requiresWebGL=false
+  expect(
+    resolveRunnerWebglPolicy(
+      { engineId: "three-3d", requiresWebGL: false },
+      { platform: "darwin", ci: undefined, requireHardware3DEnv: undefined, disableWebglEnv: undefined },
+    ),
+  ).toEqual({
+    renderingArgs: [],
+    softwareWebgl: false,
+    relaxedHardwareForSoftwareHost: false,
+  });
+
+  // Windows CI keeps Canvas2D fast-path when requiresWebGL=false and SwiftShader when requiresWebGL=true
+  expect(
+    resolveRunnerWebglPolicy(
+      { engineId: "three-3d", requiresWebGL: false },
+      { platform: "win32", ci: "true", requireHardware3DEnv: undefined, disableWebglEnv: undefined },
+    ),
+  ).toEqual({
+    renderingArgs: ["--disable-gpu", "--disable-webgl", "--disable-webgl2"],
+    softwareWebgl: false,
+    relaxedHardwareForSoftwareHost: true,
+  });
+  expect(
+    resolveRunnerWebglPolicy(
+      { engineId: "three-3d", requiresWebGL: true },
+      { platform: "win32", ci: "true", requireHardware3DEnv: undefined, disableWebglEnv: undefined },
+    ),
+  ).toEqual({
+    renderingArgs: ["--enable-unsafe-swiftshader", "--use-angle=swiftshader"],
+    softwareWebgl: true,
+    relaxedHardwareForSoftwareHost: true,
+  });
+
+  // Non-3D Phaser templates on Linux CI do not force SwiftShader WebGL
+  expect(
+    resolveRunnerWebglPolicy(
+      { engineId: "phaser-2d", requiresWebGL: false },
+      { platform: "linux", ci: "true", requireHardware3DEnv: undefined, disableWebglEnv: undefined },
+    ),
+  ).toEqual({
+    renderingArgs: [],
+    softwareWebgl: false,
+    relaxedHardwareForSoftwareHost: false,
+  });
 });
 
 describe("Visual Craft Pipeline Gate & Authoritative VisualAssessment in finalizeGatedEvidence", () => {

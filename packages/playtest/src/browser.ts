@@ -146,6 +146,60 @@ export async function resolveChromiumBinary(
 }
 
 
+export function chromiumPlatformArgs(platform: NodeJS.Platform = process.platform): string[] {
+  return platform === "linux" ? ["--disable-dev-shm-usage"] : [];
+}
+
+export interface RunnerWebglPolicy {
+  readonly renderingArgs: string[];
+  readonly softwareWebgl: boolean;
+  readonly relaxedHardwareForSoftwareHost: boolean;
+}
+
+export function resolveRunnerWebglPolicy(
+  profile: { engineId: string; requiresWebGL: boolean; requireHardware3D?: boolean },
+  env: {
+    platform?: NodeJS.Platform;
+    ci?: string | undefined;
+    requireHardware3DEnv?: string | undefined;
+    disableWebglEnv?: string | undefined;
+  } = {},
+): RunnerWebglPolicy {
+  const platform = env.platform ?? process.platform;
+  const ci = env.ci !== undefined ? env.ci : process.env.CI;
+  const requireHardware3DEnv =
+    env.requireHardware3DEnv !== undefined
+      ? env.requireHardware3DEnv
+      : process.env.PRESSMAKE_REQUIRE_HARDWARE_3D;
+  const disableWebglEnv =
+    env.disableWebglEnv !== undefined
+      ? env.disableWebglEnv
+      : process.env.PRESSMAKE_DISABLE_WEBGL;
+  const strictHardware = profile.requireHardware3D === true || requireHardware3DEnv === "1";
+  const usesWebgl =
+    profile.requiresWebGL ||
+    (ci === "true" && platform !== "win32" && profile.engineId === "three-3d");
+  const renderingArgs = strictHardware
+    ? []
+    : usesWebgl
+      ? platform === "win32"
+        ? ["--enable-unsafe-swiftshader", "--use-angle=swiftshader"]
+        : platform === "linux" && ci === "true"
+          ? ["--enable-unsafe-swiftshader", "--use-gl=angle", "--use-angle=swiftshader"]
+          : ci === "true"
+            ? ["--enable-unsafe-swiftshader"]
+            : []
+      : platform === "win32" || disableWebglEnv === "1"
+        ? ["--disable-gpu", "--disable-webgl", "--disable-webgl2"]
+        : [];
+  const softwareWebgl = renderingArgs.includes("--enable-unsafe-swiftshader");
+  const relaxedHardwareForSoftwareHost =
+    profile.requireHardware3D === undefined &&
+    requireHardware3DEnv !== "1" &&
+    (softwareWebgl || (platform === "win32" && renderingArgs.includes("--disable-webgl2")));
+  return { renderingArgs, softwareWebgl, relaxedHardwareForSoftwareHost };
+}
+
 export function chromiumRenderingArgs(requiresWebGL: boolean, requireHardware3D = false): string[] {
   if (requireHardware3D) return [];
   if (requiresWebGL) {

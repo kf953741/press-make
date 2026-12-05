@@ -35,7 +35,7 @@ import {
   type ViewportPreset,
 } from "@pressmake/protocol";
 import { sha256Hex } from "@pressmake/protocol/node";
-import { chromiumRenderingArgs, resolveChromiumBinary } from "./browser.js";
+import { chromiumPlatformArgs, resolveChromiumBinary, resolveRunnerWebglPolicy } from "./browser.js";
 import {
   ACTION_CONTROL_END_TICK,
   SANDBOX_CONTROL_END_TICK,
@@ -200,12 +200,8 @@ export class PlaywrightPlaytestRunner {
         );
       }
 
-      const renderingArgs = chromiumRenderingArgs(params.profile.requiresWebGL, params.profile.requireHardware3D);
-      const softwareWebgl = renderingArgs.includes("--enable-unsafe-swiftshader");
-      const relaxedHardwareForSoftwareHost =
-        params.profile.requireHardware3D === undefined &&
-        process.env.PRESSMAKE_REQUIRE_HARDWARE_3D !== "1" &&
-        (softwareWebgl || (process.platform === "win32" && renderingArgs.includes("--disable-webgl2")));
+      const { renderingArgs, softwareWebgl, relaxedHardwareForSoftwareHost } =
+        resolveRunnerWebglPolicy(params.profile);
 
       try {
         browser = await chromium.launch({
@@ -231,6 +227,7 @@ export class PlaywrightPlaytestRunner {
             "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1",
             `--proxy-server=http://127.0.0.1:${server.port}`,
             `--proxy-bypass-list=<-loopback>;127.0.0.1:${server.port}`,
+            ...chromiumPlatformArgs(),
             ...renderingArgs,
           ],
         });
@@ -1255,7 +1252,20 @@ export class PlaywrightPlaytestRunner {
           await triggerRealStart(inputContext, page, vp, trace);
           await page.waitForTimeout(60);
 
-          const snapInStartRes = await readSnapshotSafe(page);
+          let snapInStartRes = await readSnapshotSafe(page);
+          const earliestCtrlTick = Math.min(
+            ...(snapCtrlStart ? [snapCtrlStart.tick] : []),
+            ...ctrlDrained.points.map((pt) => pt.tick),
+          );
+          if (
+            snapInStartRes.ok &&
+            snapInStartRes.snapshot.phase === "playing" &&
+            Number.isFinite(earliestCtrlTick) &&
+            snapInStartRes.snapshot.tick < earliestCtrlTick
+          ) {
+            await waitForRecordedTick(page, earliestCtrlTick, params.softwareWebgl ? 3000 : 800);
+            snapInStartRes = await readSnapshotSafe(page);
+          }
           snapInputStart = snapInStartRes.ok ? snapInStartRes.snapshot : null;
           if (!snapInStartRes.ok) {
             inputDrained.violations.push(`input-run start snapshot malformed: ${snapInStartRes.error}`);
@@ -2575,6 +2585,7 @@ export async function verifyAdoptedAssetRendered(
         "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1",
         `--proxy-server=http://127.0.0.1:${server.port}`,
         `--proxy-bypass-list=<-loopback>;127.0.0.1:${server.port}`,
+        ...chromiumPlatformArgs(),
         ...(process.platform === "win32" || process.env.PRESSMAKE_DISABLE_WEBGL === "1"
           ? ["--disable-gpu", "--disable-webgl", "--disable-webgl2"]
           : []),

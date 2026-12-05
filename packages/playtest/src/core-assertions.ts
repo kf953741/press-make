@@ -1533,6 +1533,14 @@ export function inPageInstallRecorder(gameplayMode: GameplayVerificationMode, ex
     }
   };
   window.__pmSampleNow = sample;
+  if (typeof window.addEventListener === "function") {
+    const sampleStart = () => {
+      if (!window.__pmSawPlaying) sample();
+    };
+    window.addEventListener("click", sampleStart, false);
+    window.addEventListener("touchend", sampleStart, false);
+    window.addEventListener("pointerup", sampleStart, false);
+  }
   const tick = () => {
     sample();
     window.requestAnimationFrame(tick);

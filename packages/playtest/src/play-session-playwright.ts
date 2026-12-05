@@ -1,5 +1,5 @@
 import { chromium, type Browser, type BrowserContext, type Locator, type Page } from "playwright-core";
-import { chromiumRenderingArgs, resolveChromiumBinary } from "./browser.js";
+import { chromiumPlatformArgs, chromiumRenderingArgs, resolveChromiumBinary } from "./browser.js";
 import { IN_PAGE_INSTALL_GAMEPLAY_CANVAS_PROBE_FN } from "./core-assertions.js";
 import { IN_PAGE_INSTALL_HOST_AUDIO_PROBE_FN } from "./representative-audio.js";
 import {
@@ -131,6 +131,7 @@ async function openPlaywrightSessionPage(
         "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1",
         `--proxy-server=http://127.0.0.1:${params.port}`,
         `--proxy-bypass-list=<-loopback>;127.0.0.1:${params.port}`,
+        ...chromiumPlatformArgs(),
         ...chromiumRenderingArgs(params.requiresWebGL, options.requireHardware3D),
       ],
     });

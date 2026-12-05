@@ -511,4 +511,36 @@ describe("Phase 1 Gap 1 & Gap 2 real integration: cross-consumer CompilationRece
       } finally { indexWrite.mockRestore(); }
     } finally { await host.closeProject(); }
   }, 60_000);
+
+  it("honors explicit short waiter timeoutMs and aborts the last waiter cleanly", async () => {
+    const root = await makeTempDir("pm-cache-waiter-timeout-");
+    const engine = new Three3DEngineAdapter();
+    const workspace = path.join(root, "work");
+    await engine.scaffold(workspace, "blank", "Waiter timeout check");
+    let aborted = false;
+    vi.spyOn(engine, "validateAndBuild").mockImplementation(async (_work, _out, limits) => {
+      await new Promise<void>((resolve) => {
+        if (limits.signal?.aborted) {
+          aborted = true;
+          resolve();
+          return;
+        }
+        limits.signal?.addEventListener("abort", () => {
+          aborted = true;
+          resolve();
+        }, { once: true });
+      });
+      throw limits.signal?.reason ?? new Error("aborted");
+    });
+    const cache = new CompilationReceiptCache();
+    try {
+      await expect(
+        cache.validateAndBuildWithReceipt(engine, workspace, path.join(root, "out"), { timeoutMs: 80 }),
+      ).rejects.toThrow("Compilation waiter timed out");
+      expect(aborted).toBe(true);
+      expect(cache.getStats().cachedReceiptCount).toBe(0);
+    } finally {
+      await cache.dispose();
+    }
+  }, 30_000);
 });

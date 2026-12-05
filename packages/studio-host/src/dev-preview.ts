@@ -93,7 +93,7 @@ interface ActiveDraftPreview {
   info: DraftPreviewSessionInfo;
 }
 
-const DEFAULT_BUILD_TIMEOUT_MS = 45_000;
+const DEFAULT_BUILD_TIMEOUT_MS = 120_000;
 const FORBIDDEN_TUNING_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
 function makeAbortError(message: string): Error {

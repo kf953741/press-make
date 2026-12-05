@@ -1408,7 +1408,20 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
           await triggerRealStart(inputHandle, vp, trace, params.signal);
           await sleep(60, params.signal);
 
-          const snapInStartRes = await readSnapshotSafe(inputHandle, params.signal);
+          let snapInStartRes = await readSnapshotSafe(inputHandle, params.signal);
+          const earliestCtrlTick = Math.min(
+            ...(snapCtrlStart ? [snapCtrlStart.tick] : []),
+            ...ctrlDrained.points.map((pt) => pt.tick),
+          );
+          if (
+            snapInStartRes.ok &&
+            snapInStartRes.snapshot.phase === "playing" &&
+            Number.isFinite(earliestCtrlTick) &&
+            snapInStartRes.snapshot.tick < earliestCtrlTick
+          ) {
+            await waitForRecordedTick(inputHandle, earliestCtrlTick, 1200, params.signal);
+            snapInStartRes = await readSnapshotSafe(inputHandle, params.signal);
+          }
           snapInputStart = snapInStartRes.ok ? snapInStartRes.snapshot : null;
           if (!snapInStartRes.ok) {
             inputDrained.violations.push(`input-run start snapshot malformed: ${snapInStartRes.error}`);

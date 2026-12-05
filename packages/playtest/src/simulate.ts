@@ -12,7 +12,7 @@ import {
   type StrategySimulationResult,
 } from "@pressmake/protocol";
 import { verifyBuiltArtifactOnDisk } from "@pressmake/protocol/node";
-import { chromiumRenderingArgs, resolveChromiumBinary } from "./browser.js";
+import { chromiumPlatformArgs, chromiumRenderingArgs, resolveChromiumBinary } from "./browser.js";
 import {
   IN_PAGE_ARM_INPUT_DELIVERY_FN,
   IN_PAGE_DRAIN_RECORDER_FN,
@@ -986,6 +986,7 @@ export async function runMultiSeedSimulation(
           "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1",
           `--proxy-server=http://127.0.0.1:${server.port}`,
           `--proxy-bypass-list=<-loopback>;127.0.0.1:${server.port}`,
+          ...chromiumPlatformArgs(),
           ...chromiumRenderingArgs(requiresWebGL),
         ],
       });
