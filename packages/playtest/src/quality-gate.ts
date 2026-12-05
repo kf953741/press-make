@@ -1079,6 +1079,7 @@ export async function collectViewportQuality(options: {
   replayRepresentativeAction?: (probe: ExperienceProbe) => Promise<void>;
   startGameplay?: () => Promise<void>;
   representativeAudio?: import("./representative-audio.js").RepresentativeAudio | undefined;
+  signal?: AbortSignal;
 }): Promise<ViewportQuality> {
   const { viewport, evaluate, capture, profile } = options;
   const frames: GameplayFrames = { playingViewport: viewport, actionViewport: viewport };
@@ -1357,7 +1358,7 @@ export async function collectViewportQuality(options: {
       }
     }
   } catch (err) {
-    if ((err as Error).name === "AbortError") throw err;
+    if (options.signal?.aborted || (err as Error).name === "AbortError") throw err;
     // Retain partial observations so missing evidence is reported as unverified.
     runtime.degradedReason = String(err);
   }

@@ -23,6 +23,11 @@ function part(parent:T.Object3D,geo:T.BufferGeometry,mat:T.Material,x:number,y:n
   return m;
 }
 
+const lowCore =
+  typeof navigator !== "undefined" &&
+  typeof navigator.hardwareConcurrency === "number" &&
+  navigator.hardwareConcurrency <= 2;
+
 function rounded(parent:T.Object3D,mat:T.Material,x:number,y:number,z:number,w:number,h:number,d:number,r=0.1) {
   const bevel=Math.min(r*.45,w*.18,h*.18,d*.21);
   const rx=w/2-bevel, ry=h/2-bevel;
@@ -33,8 +38,8 @@ function rounded(parent:T.Object3D,mat:T.Material,x:number,y:number,z:number,w:n
   outline.lineTo(rx,ry-c); outline.quadraticCurveTo(rx,ry,rx-c,ry);
   outline.lineTo(-rx+c,ry); outline.quadraticCurveTo(-rx,ry,-rx,ry-c);
   outline.lineTo(-rx,-ry+c); outline.quadraticCurveTo(-rx,-ry,-rx+c,-ry);
-  const geo=new T.ExtrudeGeometry(outline,{depth:d-2*bevel,curveSegments:3,
-    bevelEnabled:true,bevelSegments:2,bevelThickness:bevel,bevelSize:bevel});
+  const geo=new T.ExtrudeGeometry(outline,{depth:d-2*bevel,curveSegments:lowCore?1:3,
+    bevelEnabled:true,bevelSegments:lowCore?1:2,bevelThickness:bevel,bevelSize:bevel});
   geo.translate(0,0,bevel-d/2);
   return part(parent,geo,mat,x,y,z);
 }
@@ -42,7 +47,7 @@ function rounded(parent:T.Object3D,mat:T.Material,x:number,y:number,z:number,w:n
 function tube(parent:T.Object3D,mat:T.Material,x:number,y:number,z:number,r:number,h:number) {
   const profile=[[0,-.5],[.77,-.5],[.92,-.49],[.99,-.39],[1,-.16],
     [1,.16],[.99,.39],[.92,.49],[.77,.5],[0,.5]];
-  return part(parent,new T.LatheGeometry(profile.map(([u,v])=>new T.Vector2(u*r,v*h)),20),mat,x,y,z);
+  return part(parent,new T.LatheGeometry(profile.map(([u,v])=>new T.Vector2(u*r,v*h)),lowCore?8:20),mat,x,y,z);
 }
 
 function panel(w:number,h:number) { return new T.PlaneGeometry(w,h,12,8); }
@@ -259,6 +264,7 @@ export function warehouse(scene:T.Scene,seed:number) {
   createKitbashDressing(scene,{
     look:"stylized-cel",style:"custom",seed,prefabs:{storage,robot:batchStatic(robot())},
     sampleHeight:()=>-.09,distantSkyline:false,useInstancing:true,
+    ...(lowCore ? { castShadow: false, outline: false } : {}),
     zones:[
       {kind:"points",prefabs:["storage"],points:[
         {x:8,z:23,yaw:0},{x:17,z:23,yaw:0},{x:-4,z:23,yaw:0},{x:-15,z:23,yaw:0},

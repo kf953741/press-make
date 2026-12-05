@@ -392,7 +392,11 @@ export function createCelSky(scene: THREE.Scene, opts: CelSkyOptions = {}): CelS
   const uTime: THREE.IUniform<number> = { value: lighting.uniforms.uTime.value };
   const uSunDirWorld: THREE.IUniform<THREE.Vector3> = { value: sunDir.clone() };
 
-  const skyGeo = new THREE.SphereGeometry(radius, 48, 32);
+  const lowCoreSky =
+    typeof navigator !== "undefined" &&
+    typeof navigator.hardwareConcurrency === "number" &&
+    navigator.hardwareConcurrency <= 2;
+  const skyGeo = new THREE.SphereGeometry(radius, lowCoreSky ? 24 : 48, lowCoreSky ? 16 : 32);
   const domeMaterial = new THREE.ShaderMaterial({
     side: THREE.BackSide,
     depthFunc: THREE.LessEqualDepth,
@@ -834,7 +838,7 @@ export function createWorldPresentation(
   let sky: CelSkyHandle | null = null;
   if (shouldCreateSky) {
     const skyOpts: CelSkyOptions = typeof opts.sky === "object" ? opts.sky : {};
-    const defaultCloudQuality = tier === "mobile-portrait" || tier === "low-capability" ? "mobile" : "high";
+    const defaultCloudQuality = softwareRasterizer || tier === "mobile-portrait" || tier === "low-capability" ? "mobile" : "high";
     sky = createCelSky(scene, {
       preset: skyOpts.preset ?? skyMood,
       sunDirection: skyOpts.sunDirection ?? sunDir,

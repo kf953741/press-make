@@ -164,7 +164,23 @@ export class PlaywrightPlaytestRunner {
     let server: SealedArtifactServer | null = null;
     let browser: Browser | null = null;
     const onAbort = () => {
+      for (const ctx of browser?.contexts() ?? []) {
+        void ctx.close().catch(() => {});
+      }
       void browser?.close().catch(() => {});
+      const proc = (
+        browser as unknown as { process?: () => { killed?: boolean; kill?: (sig?: NodeJS.Signals) => void } | null }
+      )?.process?.();
+      if (proc && !proc.killed) {
+        const killer = setTimeout(() => {
+          try {
+            proc.kill?.("SIGKILL");
+          } catch {
+            // Process already exited.
+          }
+        }, 2000);
+        killer.unref?.();
+      }
     };
     params.signal?.addEventListener("abort", onAbort, { once: true });
 
@@ -886,6 +902,9 @@ export class PlaywrightPlaytestRunner {
       ? Math.max(params.profile.bootTimeoutMs, 45_000)
       : params.profile.bootTimeoutMs;
     const screenshotTimeoutMs = params.softwareWebgl ? 60_000 : 30_000;
+    const screenshotOpts = params.softwareWebgl
+      ? { timeout: screenshotTimeoutMs, animations: "disabled" as const }
+      : { timeout: screenshotTimeoutMs };
     const allowedOrigin = new URL(params.baseUrl).origin;
     const consoleErrors: string[] = [];
     const waivedConsoleErrors: string[] = [];
@@ -1018,11 +1037,12 @@ export class PlaywrightPlaytestRunner {
       const frameMenu = path.join(params.framesDir, `01-${vp.id}-menu.png`);
       let capturedMenu = false;
       try {
-        decodeStandardPngRgba(await page.screenshot({ path: frameMenu, timeout: screenshotTimeoutMs }));
+        decodeStandardPngRgba(await page.screenshot({ path: frameMenu, ...screenshotOpts }));
         capturedMenu = true;
         fallbackScreenshot = frameMenu;
         frames.push(frameMenu);
       } catch (err) {
+        if (params.signal?.aborted) throw err;
         pageErrors.push(
           `[${vp.id}] Failed to capture menu evidence screenshot: ${err instanceof Error ? err.message : String(err)}`,
         );
@@ -1130,10 +1150,10 @@ export class PlaywrightPlaytestRunner {
         if (maxProbeControlMs > 0) {
           await page.waitForTimeout(maxProbeControlMs);
         }
-        const controlEnd = params.profile.experienceProbe ? 36 :
+        const controlEnd = params.profile.experienceProbe ? (params.softwareWebgl ? 60 : 36) :
           gameplayMode === "action" ? ACTION_CONTROL_END_TICK :
             gameplayMode === "sandbox-pointer" ? SANDBOX_CONTROL_END_TICK : 36;
-        await waitForRecordedTick(page, controlEnd, 3500);
+        await waitForRecordedTick(page, controlEnd, params.softwareWebgl ? 5000 : 3500);
         const drained = await drainRecordedTrajectory(page, gameplayMode);
         ctrlDrained = {
           points: drained.points,
@@ -1144,11 +1164,12 @@ export class PlaywrightPlaytestRunner {
       const framePlaying = path.join(params.framesDir, `02-${vp.id}-playing.png`);
       let capturedPlaying = false;
       try {
-        decodeStandardPngRgba(await page.screenshot({ path: framePlaying, timeout: screenshotTimeoutMs }));
+        decodeStandardPngRgba(await page.screenshot({ path: framePlaying, ...screenshotOpts }));
         capturedPlaying = true;
         fallbackScreenshot = framePlaying;
         frames.push(framePlaying);
       } catch (err) {
+        if (params.signal?.aborted) throw err;
         pageErrors.push(
           `[${vp.id}] Failed to capture playing evidence screenshot: ${err instanceof Error ? err.message : String(err)}`,
         );
@@ -1252,7 +1273,7 @@ export class PlaywrightPlaytestRunner {
           if (params.profile.experienceProbe) {
             const probe = params.profile.experienceProbe;
             const before = path.join(params.framesDir, "02-" + vp.id + "-before-input.png");
-            decodeStandardPngRgba(await page.screenshot({ path: before, timeout: screenshotTimeoutMs }));
+            decodeStandardPngRgba(await page.screenshot({ path: before, ...screenshotOpts }));
             beforeInputFrame = before;
             frames.push(before);
 
@@ -1436,6 +1457,7 @@ export class PlaywrightPlaytestRunner {
           const firstInput = trace[firstInputTraceIndex];
           if (firstInput && inputDelivery) firstInput.tick = inputDelivery.tick;
         } catch (err) {
+          if (params.signal?.aborted) throw err;
           inputInteractionError = err instanceof Error ? err.message : String(err);
         }
       }
@@ -1447,11 +1469,12 @@ export class PlaywrightPlaytestRunner {
       const frameAction = path.join(params.framesDir, `03-${vp.id}-action.png`);
       let capturedAction = false;
       try {
-        decodeStandardPngRgba(await page.screenshot({ path: frameAction, timeout: screenshotTimeoutMs }));
+        decodeStandardPngRgba(await page.screenshot({ path: frameAction, ...screenshotOpts }));
         capturedAction = true;
         fallbackScreenshot = frameAction;
         frames.push(frameAction);
       } catch (err) {
+        if (params.signal?.aborted) throw err;
         pageErrors.push(
           `[${vp.id}] Failed to capture action evidence screenshot: ${err instanceof Error ? err.message : String(err)}`,
         );
@@ -1508,20 +1531,32 @@ export class PlaywrightPlaytestRunner {
           const preRestartTick = snapInputEnd?.tick ?? 26;
           await page.evaluate(IN_PAGE_CLEAR_RECORDER_FN);
           await triggerRealRestart(inputContext, page, vp.hasTouch, trace, preRestartTick);
-          await page
-            .waitForFunction(
-              (beforeTick: number) => {
-                const hook = (window as unknown as {
-                  __PRESSMAKE__?: { getSnapshot?: () => { phase?: string; tick?: number } };
-                }).__PRESSMAKE__;
-                const snap = hook?.getSnapshot?.();
-                if (!snap || typeof snap.tick !== "number") return false;
-                return snap.phase === "menu" || snap.tick < beforeTick || snap.tick <= 2;
-              },
-              preRestartTick,
-              { timeout: vp.hasTouch ? 650 : 250, polling: 20 },
-            )
-            .catch(() => {});
+          const waitForReset = (timeout: number) =>
+            page
+              .waitForFunction(
+                (beforeTick: number) => {
+                  const hook = (window as unknown as {
+                    __PRESSMAKE__?: { getSnapshot?: () => { phase?: string; tick?: number } };
+                  }).__PRESSMAKE__;
+                  const snap = hook?.getSnapshot?.();
+                  if (!snap || typeof snap.tick !== "number") return false;
+                  return snap.phase === "menu" || snap.tick < beforeTick || snap.tick <= 2;
+                },
+                preRestartTick,
+                { timeout, polling: 20 },
+              )
+              .then(() => true, () => false);
+          let resetObserved = await waitForReset(vp.hasTouch ? 650 : 250);
+          if (!resetObserved && vp.hasTouch) {
+            for (const selector of REAL_RESTART_SELECTORS) {
+              const button = page.locator(selector).first();
+              if (!await isLocatorUnobscured(button)) continue;
+              if (await button.isDisabled()) break;
+              await button.tap({ timeout: 10_000 }).catch(() => {});
+              resetObserved = await waitForReset(800);
+              break;
+            }
+          }
           await page.evaluate(IN_PAGE_CLEAR_RECORDER_FN);
           await page.waitForTimeout(80);
           const snapAfterRes = await readSnapshotSafe(page);
@@ -1569,6 +1604,7 @@ export class PlaywrightPlaytestRunner {
             };
           }
         } catch (err) {
+          if (params.signal?.aborted) throw err;
           finalRestartError = err instanceof Error ? err.message : String(err);
         }
       }
@@ -1576,10 +1612,11 @@ export class PlaywrightPlaytestRunner {
       const frameRestart = path.join(params.framesDir, `04-${vp.id}-restarted.png`);
       let capturedRestart = false;
       try {
-        decodeStandardPngRgba(await page.screenshot({ path: frameRestart, timeout: screenshotTimeoutMs }));
+        decodeStandardPngRgba(await page.screenshot({ path: frameRestart, ...screenshotOpts }));
         capturedRestart = true;
         frames.push(frameRestart);
       } catch (err) {
+        if (params.signal?.aborted) throw err;
         pageErrors.push(
           `[${vp.id}] Failed to capture restarted evidence screenshot: ${err instanceof Error ? err.message : String(err)}`,
         );
@@ -1613,7 +1650,8 @@ export class PlaywrightPlaytestRunner {
         viewport: vp.id, profile: params.profile, seed: params.seed,
         representativeAudio,
         evaluate: script => page.evaluate(script),
-        capture: () => page.screenshot({ timeout: screenshotTimeoutMs }),
+        capture: () => page.screenshot(screenshotOpts),
+        ...(params.signal ? { signal: params.signal } : {}),
         ...(startOk ? { startGameplay: () => triggerRealStart(inputContext, page, vp, []) } : {}),
         observeGameplayCanvas: async () => {
           const probe = await page.evaluate<GameplayCanvasProbe | null>(IN_PAGE_READ_GAMEPLAY_CANVAS_FN);
@@ -1662,8 +1700,9 @@ export class PlaywrightPlaytestRunner {
         inputCheck, gameplayMode, ctrlDrained, inputDrained, snapCtrlStart, snapInputStart, inputDelivery,
         async targetTick => {
           await inputContext.close().catch(() => {});
-          const budget = AbortSignal.timeout(GENERIC_IDLE_REPLAY_BUDGET_MS);
-          const timeout = Math.min(params.profile.bootTimeoutMs, GENERIC_IDLE_REPLAY_BUDGET_MS);
+          const budgetMs = params.softwareWebgl ? 30_000 : GENERIC_IDLE_REPLAY_BUDGET_MS;
+          const budget = AbortSignal.timeout(budgetMs);
+          const timeout = Math.min(effectiveBootTimeoutMs, budgetMs);
           try {
             const context = await this.createHardenedContext({
               browser: params.browser,
@@ -1692,7 +1731,7 @@ export class PlaywrightPlaytestRunner {
               await idlePage.waitForTimeout(80);
               const started = await readSnapshotSafe(idlePage);
               if (!started.ok) return null;
-              await waitForRecordedTick(idlePage, targetTick, 2800);
+              await waitForRecordedTick(idlePage, targetTick, params.softwareWebgl ? 20_000 : 2800);
               return { start: started.snapshot, control: await drainRecordedTrajectory(idlePage, gameplayMode) };
             } finally {
               budget.removeEventListener("abort", onTimeout);
@@ -1703,6 +1742,7 @@ export class PlaywrightPlaytestRunner {
             return null;
           }
         },
+        params.softwareWebgl ? 600 : 120,
       );
       if (recoveredInput !== inputCheck) {
         const inputAssertion = assertions[inputAssertionIndex]!;

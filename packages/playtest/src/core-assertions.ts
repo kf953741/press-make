@@ -270,12 +270,12 @@ export async function recoverGenericControlCoverage(
   activeStart: GameSnapshot | null,
   delivery: InputDeliveryBoundary | null,
   collect: (targetTick: number) => Promise<{ control: DrainedTrajectory; start: GameSnapshot | null } | null>,
+  maxTick = 120,
 ): Promise<{ ok: boolean; reason?: string; recoveredControl?: DrainedTrajectory }> {
   if (mode !== "generic-interactive" || result.ok || !delivery || !controlStart || !activeStart ||
       (result.reason !== MISSING_BOUNDARY_CONTROL && result.reason !== MISSING_POST_INPUT_CONTROL)) return result;
 
   // Don't repeat a long session merely to obtain additional evidence.
-  const maxTick = 120;
   const targetTick = Math.min(maxTick, delivery.tick + 24, active.points.at(-1)?.tick ?? -1);
   if (targetTick < delivery.tick) return result;
   // Frame sampling can skip the same tick in one idle run. Merge only observed points from

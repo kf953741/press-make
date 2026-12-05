@@ -526,7 +526,7 @@ export function createCinemaPostPipeline(
   const softwareRasterizer = isSoftwareWebGlContext(
     typeof renderer.getContext === "function" ? renderer.getContext() : null,
   );
-  const softwareScale = softwareRasterizer ? 0.5 : 1;
+  const softwareScale = softwareRasterizer ? 0.35 : 1;
   let tier: RenderCapabilityTier = opts?.tier ?? preferredTier({
     ...(opts?.width !== undefined ? { width: opts.width } : {}),
     ...(opts?.height !== undefined ? { height: opts.height } : {}),
@@ -829,7 +829,7 @@ export function createCinemaPostPipeline(
       renderPass = new RenderPass(scene, camera);
       composer.addPass(renderPass);
 
-      if (opts?.bloom !== false) {
+      if (opts?.bloom !== false && !softwareRasterizer) {
         const bloomW = Math.max(1, Math.floor(scaledW * effDpr * cfg.bloomScale));
         const bloomH = Math.max(1, Math.floor(scaledH * effDpr * cfg.bloomScale));
         bloomPass = new UnrealBloomPass(
@@ -1073,6 +1073,10 @@ export function createCinemaPostPipeline(
       } else if (typeof renderer.render === "function") {
         restoreScreenTarget(originalAutoClear);
         renderer.render(scene, camera);
+      }
+      if (softwareRasterizer && !contextLost) {
+        const gl = typeof renderer.getContext === "function" ? renderer.getContext() : null;
+        if (gl && typeof gl.finish === "function") gl.finish();
       }
 
       // The simulation/shader dt may be fixed or clamped. Only an explicit

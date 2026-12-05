@@ -528,6 +528,7 @@ export function createSandKiteView(stageEl: HTMLElement, sim: SandKiteRescueSim)
     camera.updateMatrixWorld();
     if (rt.renderer) {
       rt.renderer.render(scene, camera);
+      if (rt.software) rt.renderer.getContext()?.finish?.();
     } else {
       renderCanvas2dFallback(s);
     }

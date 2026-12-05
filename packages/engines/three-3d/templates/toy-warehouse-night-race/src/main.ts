@@ -72,6 +72,11 @@ async function mount(renderer:T.WebGLRenderer){
     }))),
   ]);
   const hero=actors[0];
+  if (lowCore) {
+    for (let i = 1; i < actors.length; i++) {
+      actors[i].root.traverse(obj => { if ((obj as T.Mesh).isMesh) obj.castShadow = false; });
+    }
+  }
   world.setHeroObject(hero.root);
   const follow=createFollowCamera3C(camera,track,bus,{
     framing:"low-three-quarter-drift",distance:6.4,height:3.3,baseFov:60,lookAhead:4.6,
