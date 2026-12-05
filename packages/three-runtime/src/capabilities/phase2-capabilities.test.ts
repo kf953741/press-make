@@ -1,4 +1,6 @@
-import { readFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
+import ts from "typescript";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import * as THREE from "three";
@@ -9,12 +11,16 @@ import {
   EditCommandSchema,
   PROTOCOL_LOOK_ENUM_CATALOG,
   StagePatchAckSchema,
+  ReplayBookmarkSchema,
+  BehaviorModuleContractSchema,
+  getArtRecipePreset,
   projectArtRecipeToRuntimeBinding,
 } from "../../../protocol/src/index.js";
 import {
   BOUND_ART_RECIPE_FAMILY_IDS,
   BOUND_LOOK_ENUM_CATALOG,
   RUNTIME_ART_RECIPE_BINDINGS,
+  coerceBoundArtRecipe,
   resolveShellOptionsFromArtRecipe,
 } from "../look-spec-adapter.js";
 import {
@@ -47,8 +53,268 @@ import {
   createOrbitShowcaseCameraCapability,
   createSurfaceSculptPaintCapability,
   createTactileMaterialCraftCapability,
+  getTactileMaterialFinishPatch,
   type SurfaceSculptPaintState,
 } from "./tactile-object-studio/index.js";
+import { ContactBus } from "../contact-bus.js";
+import { KartDriftController } from "../kart-drift-physics.js";
+import { createRuntimeShellInput } from "../runtime-shell-input.js";
+
+function mutableFixtureModule(): RuntimeBehaviorModule<{ tick: number; nested: { value: number } }> {
+  return {
+    contract: { id: "fixture", version: "1", stateSchemaVersion: 1, capabilityMode: "controlled", declaredCapabilities: [], declaredEditableProps: [], declaredParameters: [] },
+    init: () => ({ tick: 0, nested: { value: 1 } }),
+    step: (state, _a, _dt, ctx) => ({ state: { tick: ctx.tick, nested: { value: state.nested.value + ctx.rng() } }, events: [{ kind: "tick", tick: ctx.tick, payload: { nested: state.nested } }] }),
+    snapshot: (state) => ({ moduleId: "fixture", schemaVersion: 1, tick: state.tick, data: state }),
+    restore: (snap) => snap.data as { tick: number; nested: { value: number } },
+    migrate: (snap) => snap.data as { tick: number; nested: { value: number } },
+    present() {},
+  };
+}
+
+describe("Phase 2 review regressions", () => {
+  it("restores all controller timers and mutable reset/pad configuration without aliases", () => {
+    const driving = createDrivingPhysicsCapability();
+    const controller = new KartDriftController({ track: driving.track, bus: new ContactBus(), boostPads: [{ s: 20, lateral: 0, length: 5, width: 3 }] });
+    controller.reset({ spawnS: 8, spawnLateral: 1, initialNitroSlots: 2 });
+    for (let i = 0; i < 50; i++) controller.step({ throttle: 1, brake: 0, steer: 0.8, drift: i > 25, driftPressed: i === 26, nitroPressed: i === 2 }, 1 / 60);
+    const checkpoint = controller.captureSnapshot();
+    controller.setBoostPads([]);
+    controller.reset({ spawnS: 100, spawnLateral: -1, initialNitroSlots: 0 });
+    controller.restoreSnapshot(checkpoint);
+    expect(controller.captureSnapshot()).toEqual(checkpoint);
+    const normal = checkpoint.state.normal as number[];
+    normal[0] = 123;
+    expect(controller.state.normal[0]).not.toBe(123);
+    controller.reset();
+    expect(controller.state.nitroSlots).toBe(2);
+    expect(controller.getBoostPads()).toHaveLength(1);
+  });
+
+  it("typechecks the protocol and browser module interfaces in both directions", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "pm-module-types-"));
+    try {
+      const runtimePath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../runtime-session.js");
+      const protocolPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../protocol/src/runtime-module.js");
+      const filename = path.join(dir, "parity.mts");
+      await writeFile(filename, `import type { RuntimeBehaviorModule } from ${JSON.stringify(runtimePath)};\nimport type { BehaviorModule } from ${JSON.stringify(protocolPath)};\ndeclare const browser: RuntimeBehaviorModule;\ndeclare const protocol: BehaviorModule;\nconst toProtocol: BehaviorModule = browser;\nconst toBrowser: RuntimeBehaviorModule = protocol;\n`);
+      const program = ts.createProgram([filename], { noEmit: true, strict: true, skipLibCheck: true, target: ts.ScriptTarget.ES2023, module: ts.ModuleKind.NodeNext, moduleResolution: ts.ModuleResolutionKind.NodeNext, types: [], lib: ["lib.es2023.d.ts", "lib.dom.d.ts"] });
+      const errors = ts.getPreEmitDiagnostics(program);
+      expect(errors.map((error) => ts.flattenDiagnosticMessageText(error.messageText, "\n"))).toEqual([]);
+    } finally { await rm(dir, { recursive: true, force: true }); }
+  });
+
+  it("validates every pack contract and retains complete custom ArtRecipe projections", () => {
+    for (const module of [createDrivingPhysicsCapability().module, createFollowCamera3CCapability({}).module, createDriftFeedbackCapability({}), createOrbitShowcaseCameraCapability(), createTactileMaterialCraftCapability(), createSurfaceSculptPaintCapability(), createMechanismGraphCapability({ nodes: [], edges: [] }).module, createTurnOrTickPuzzleCapability({})]) {
+      expect(BehaviorModuleContractSchema.safeParse(module.contract).success).toBe(true);
+    }
+    const recipe = getArtRecipePreset("sunlit-craft-ceramic", { id: "custom", cameraComposition: { coreAction: { distance: 3.4 } }, materialRules: { textureScale: 2 } });
+    const projection = projectArtRecipeToRuntimeBinding(recipe);
+    expect(coerceBoundArtRecipe(projection)).toEqual(projection);
+    expect(projection.shapeLanguage).toEqual(recipe.shapeLanguage);
+    expect(projection.motionAndAudioCues).toEqual(recipe.motionAndAudioCues);
+    expect(projection.assetFamilyConstraints).toEqual(recipe.assetFamilyConstraints);
+    const material = createTactileMaterialCraftCapability();
+    const session = new RuntimeSession();
+    session.load({ schemaVersion: 1, projectId: "material" }, [material]);
+    session.applyEditCommand({ operationId: "finish", projectSessionEpoch: 1, expectedDocumentRevision: 0, target: { kind: "param" }, patch: getTactileMaterialFinishPatch("brushed-brass"), source: "inspector" });
+    const before = session.getModuleState<{ color: string; roughness: number; metalness: number; glazeSheen: number }>(material.contract.id)!;
+    session.restart();
+    expect(session.getModuleState(material.contract.id)).toMatchObject({ color: before.color, roughness: before.roughness, metalness: before.metalness, glazeSheen: before.glazeSheen });
+    session.undo();
+    expect(session.getParam("surfaceMetalness")).toBe(0.04);
+  });
+  it("isolates all caller, presenter, event, registry and state references", () => {
+    const mod = mutableFixtureModule();
+    const retained = { tick: 0, nested: { value: 3 } };
+    mod.init = () => retained;
+    const session = new RuntimeSession({ freezePresenterState: false });
+    session.load({ schemaVersion: 1, projectId: "isolation", artRecipeId: "sunlit-craft-ceramic" }, [mod]);
+    retained.nested.value = 999;
+    session.getModuleState<typeof retained>("fixture")!.nested.value = 888;
+    const recipe = session.getArtRecipe()!;
+    (recipe.palette as { primary: string }).primary = "#000000";
+    (session.getDeclaredParameters()[0] as { type: string }).type = "boolean";
+    session.registerPresenter((states) => { (states.fixture as typeof retained).nested.value = 777; });
+    session.effects.subscribe((ev) => { (ev.payload!.nested as { value: number }).value = 666; throw new Error("bad view"); });
+    session.present();
+    session.step();
+    expect(session.getModuleState<typeof retained>("fixture")!.nested.value).toBeLessThan(4);
+    expect(session.getArtRecipe()!.palette.primary).toBe("#d97a54");
+    expect(session.getDeclaredParameters()[0]!.type).toBe("string");
+    const snap = session.snapshot();
+    session.restore(snap);
+    (snap.moduleSnapshots.fixture!.data as typeof retained).nested.value = 555;
+    expect(session.getModuleState<typeof retained>("fixture")!.nested.value).toBeLessThan(4);
+    const jsonCheckpoint = JSON.parse(JSON.stringify(session.snapshot()));
+    const next = session.step().events;
+    session.restore(jsonCheckpoint);
+    expect(session.step().events).toEqual(next);
+    const nonJson = mutableFixtureModule();
+    nonJson.init = () => ({ tick: 0, nested: { value: Number.NaN } });
+    expect(() => new RuntimeSession().load({ schemaVersion: 1, projectId: "non-json" }, [nonJson])).toThrow(/JSON/);
+  });
+
+  it("preserves state, RNG and revision on mutating, throwing or reentrant migration", () => {
+    const session = new RuntimeSession();
+    const mod = mutableFixtureModule();
+    session.load({ schemaVersion: 1, projectId: "migration" }, [mod]);
+    session.step();
+    const before = session.snapshot();
+    for (const throws of [false, true]) {
+      const outcome = session.hotSwapModule({ ...mod, contract: { ...mod.contract, version: "2" }, migrate(snap) {
+        (snap.data as { nested: { value: number } }).nested.value = -1000;
+        if (throws) { session.step(); throw new Error("unreachable"); }
+        return { kind: "restart_required", reason: "cannot migrate" };
+      } });
+      expect(outcome.status).toBe("restart_required");
+      const after = session.snapshot();
+      expect(after.moduleSnapshots).toEqual(before.moduleSnapshots);
+      expect(after.rngState).toBe(before.rngState);
+      expect(after.documentRevision).toBe(before.documentRevision);
+      expect(after.activeRuntimeRevision).toBe(before.activeRuntimeRevision);
+    }
+    const twin = new RuntimeSession();
+    twin.load({ schemaVersion: 1, projectId: "migration" }, [mod]);
+    twin.step();
+    expect(session.step().events).toEqual(twin.step().events);
+  });
+
+  it("fails closed for document/module mismatches, mutable contracts and opaque siblings", () => {
+    const mod = mutableFixtureModule();
+    const session = new RuntimeSession();
+    const legacy = createLegacyHookBehaviorModule({});
+    expect(() => session.load({ schemaVersion: 1, projectId: "forged" }, [{ ...legacy, contract: { ...legacy.contract, capabilityMode: "controlled" } }])).toThrow(/opaque/);
+    expect(() => session.load({ schemaVersion: 1, projectId: "opaque", behaviorModules: [{ ...mod.contract, capabilityMode: "opaque_unknown" }] }, [mod])).toThrow(/mismatch/);
+    session.load({ schemaVersion: 1, projectId: "opaque" }, [mod, createLegacyHookBehaviorModule({})]);
+    (mod.contract as { capabilityMode: string }).capabilityMode = "opaque_unknown";
+    const outcome = session.hotSwapModule({ ...mutableFixtureModule(), contract: { ...mutableFixtureModule().contract, version: "2" } });
+    expect(outcome.status).toBe("restart_required");
+    expect(() => session.replayFromBookmark(session.createBookmark("initial"), { schemaVersion: 1, seed: 42, fixedDt: 1 / 60, totalTicks: 1, events: [] })).toThrow(/opaque_unknown/);
+    const controlled = new RuntimeSession();
+    const owned = mutableFixtureModule();
+    controlled.load({ schemaVersion: 1, projectId: "contracts" }, [owned]);
+    (owned.contract as { capabilityMode: string }).capabilityMode = "opaque_unknown";
+    expect(controlled.getVerificationPolicy().allowHotSwap).toBe(true);
+  });
+
+  it("keeps revisions monotonic through hot swap and rejects stale and out-of-range edits", () => {
+    const session = new RuntimeSession();
+    const mod = createOrbitShowcaseCameraCapability();
+    session.load({ schemaVersion: 1, projectId: "edits" }, [mod]);
+    expect(session.hotSwapModule({ ...mod, contract: { ...mod.contract, version: "2" } }).status).toBe("migrated");
+    const rev = session.getDocumentRevision();
+    expect(rev).toBe(session.getActiveRuntimeRevision());
+    const command = { operationId: "edit", projectSessionEpoch: 1, expectedDocumentRevision: rev, target: { kind: "param" as const }, patch: { orbitDistance: 6 }, source: "slider" as const };
+    const result = session.applyEditCommand(command);
+    expect(result.ack.appliedRevision).toBeGreaterThan(rev);
+    expect(session.applyEditCommand(command).result.rejectionCode).toBe("REVISION_CONFLICT");
+    expect(session.applyEditCommand({ ...command, expectedDocumentRevision: session.getDocumentRevision(), patch: { orbitDistance: 100 } }).result.rejectionCode).toBe("INVALID_PATCH_VALUE");
+    result.result.inverseCommand!.patch.orbitDistance = 10;
+    session.undo();
+    expect(session.getParam("orbitDistance")).toBe(3.9);
+  });
+
+  it("restores document editing baselines, undo and queued asset adoption atomically", () => {
+    const session = new RuntimeSession();
+    session.load({ schemaVersion: 1, projectId: "restore", assetSlots: [{ slotId: "hero", kind: "model", label: "Hero", adoptedPath: "old.glb", adoptedHash: "old" }] }, [createOrbitShowcaseCameraCapability()]);
+    const edit = (patch: Record<string, number | string>, target: { kind: "param" } | { kind: "asset_slot"; slotId: string }, applyPolicy: "live" | "next_restart" = "live") => session.applyEditCommand({ operationId: "e", projectSessionEpoch: 1, expectedDocumentRevision: session.getDocumentRevision(), target, patch, source: "inspector", applyPolicy });
+    edit({ orbitDistance: 5 }, { kind: "param" });
+    edit({ adoptedPath: "new.glb" }, { kind: "asset_slot", slotId: "hero" }, "next_restart");
+    expect(session.getAssetSlot("hero")!.adoptedPath).toBe("old.glb");
+    const before = session.snapshot();
+    edit({ orbitDistance: 8 }, { kind: "param" });
+    session.restore(before);
+    expect(session.getDocumentParam("orbitDistance")).toBe(5);
+    expect(edit({ orbitDistance: 8 }, { kind: "param" }).ack.ok).toBe(true);
+    const bad = session.snapshot();
+    delete bad.moduleSnapshots["cap.tactile-studio.orbit-camera"];
+    expect(() => session.restore(bad)).toThrow(/mismatch/);
+    expect(session.getParam("orbitDistance")).toBe(8);
+    session.restart();
+    expect(session.getAssetSlot("hero")!.adoptedPath).toBe("new.glb");
+  });
+
+  it("replays without init or external contacts and preserves a serialized bookmark's buffered input", () => {
+    let inits = 0;
+    const fixture = mutableFixtureModule();
+    fixture.init = () => { inits += 1; return { tick: 0, nested: { value: 1 } }; };
+    const session = new RuntimeSession();
+    session.load({ schemaVersion: 1, projectId: "replay" }, [fixture]);
+    session.step();
+    const bookmark = session.createBookmark("core_action");
+    (bookmark.moduleSnapshots.fixture!.data as { nested: { value: number } }).nested.value = 999;
+    expect((session.getBookmark(bookmark.bookmarkId)!.moduleSnapshots.fixture!.data as { nested: { value: number } }).nested.value).toBeLessThan(3);
+    const parsed = ReplayBookmarkSchema.parse(session.getBookmark(bookmark.bookmarkId));
+    const trace = { schemaVersion: 1 as const, seed: 42, fixedDt: 1 / 60, totalTicks: 2, events: [] };
+    expect(session.replayFromBookmark(parsed, trace).finalTick).toBe(3);
+    expect(inits).toBe(1);
+    const { session: drivingSession, driving } = buildActionDrivingGame();
+    const busBefore = driving.contactBus.count();
+    drivingSession.replayFromBookmark(drivingSession.createBookmark("initial"), { ...trace, seed: 101, totalTicks: 30, events: [{ tick: 1, actionId: "nitro", value: 1, pressed: true }] });
+    expect(driving.contactBus.count()).toBe(busBefore);
+    const { session: puzzle } = buildClockworkPuzzleGame();
+    puzzle.step([{ tick: 1, actionId: "actuate:gear_a", value: 1, pressed: true }]);
+    puzzle.step([{ tick: 2, actionId: "actuate:gear_b", value: -1, pressed: true }]);
+    const bm = ReplayBookmarkSchema.parse(puzzle.createBookmark("core_action"));
+    const replay = puzzle.replayFromBookmark(bm, { ...trace, seed: 303, totalTicks: 4 });
+    for (let i = 0; i < 4; i++) puzzle.step();
+    expect(replay.finalSnapshot.moduleSnapshots).toEqual(puzzle.snapshot().moduleSnapshots);
+  });
+
+  it("rejects misleading restart-only A/B overrides", () => {
+    const { session } = buildCeramicStudioGame();
+    expect(() => session.replayFromBookmark(session.createBookmark("initial"), { schemaVersion: 1, seed: 202, fixedDt: 1 / 60, totalTicks: 1, events: [] }, { paramOverrides: { profileRingCount: 18 } })).toThrow(/requires restart/);
+  });
+
+  it("keeps visible follow-camera pose equal to simulation with the legacy rig attached", () => {
+    const driving = createDrivingPhysicsCapability();
+    const camera = new THREE.PerspectiveCamera();
+    const follow = createFollowCamera3CCapability({ camera, terrain: driving.track, contactBus: new ContactBus() });
+    const session = new RuntimeSession();
+    session.load({ schemaVersion: 1, projectId: "camera" }, [driving.module, follow.module]);
+    for (let i = 0; i < 30; i++) session.step([{ tick: i + 1, actionId: "throttle", value: 1 }]);
+    session.present();
+    const state = session.getModuleState<{ posX: number; posY: number; posZ: number; currentFov: number }>(follow.module.contract.id)!;
+    expect(camera.position.toArray()).toEqual([state.posX, state.posY, state.posZ]);
+    expect(camera.fov).toBe(state.currentFov);
+  });
+
+  it("persists zoom, gates undo, clears solved state and handles long mechanism chains", () => {
+    const orbit = createOrbitShowcaseCameraCapability();
+    const session = new RuntimeSession();
+    session.load({ schemaVersion: 1, projectId: "zoom" }, [orbit]);
+    session.step([{ tick: 1, actionId: "zoom_delta", value: 1 }]); session.step();
+    expect(session.getModuleState<{ targetDistance: number }>(orbit.contract.id)!.targetDistance).toBe(4.9);
+    const nodes = Array.from({ length: 12 }, (_, i) => ({ id: `n${i}`, label: `N${i}`, kind: "gear" as const, initialStep: 0, targetStep: 1 }));
+    const graph = createMechanismGraphCapability({ nodes, edges: nodes.slice(1).map((n, i) => ({ from: nodes[i]!.id, to: n.id, stepDelta: 1 })) });
+    nodes[1]!.targetStep = 3;
+    const puzzle = new RuntimeSession();
+    puzzle.load({ schemaVersion: 1, projectId: "long-graph", paramValues: { cascadeCooldownTicks: 0, allowUndoRecovery: false } }, [graph.module, createTurnOrTickPuzzleCapability({})]);
+    puzzle.step([{ tick: 1, actionId: "actuate:n0", value: 1, pressed: true }]);
+    expect(puzzle.getModuleState<MechanismGraphState>(graph.module.contract.id)!.chainPropagations).toBe(11);
+    expect(puzzle.getModuleState<MechanismGraphState>(graph.module.contract.id)!.solved).toBe(true);
+    puzzle.step([{ tick: 2, actionId: "undo_move", value: 1, pressed: true }]);
+    expect(puzzle.getModuleState<MechanismGraphState>(graph.module.contract.id)!.undoCount).toBe(0);
+    puzzle.step([{ tick: 3, actionId: "actuate:n0", value: 1, pressed: true }]);
+    expect(puzzle.getModuleState<MechanismGraphState>(graph.module.contract.id)!.solved).toBe(false);
+  });
+
+  it("samples keyboard and touch edges outside simulation and releases held input", () => {
+    const session = new RuntimeSession();
+    session.load({ schemaVersion: 1, projectId: "input", inputActions: { schemaVersion: 1, actions: [{ actionId: "jump", label: "Jump", bindings: { keyboard: ["Space"], touch: ["jump-button"] } }] } }, []);
+    const target = new EventTarget();
+    const bridge = createRuntimeShellInput(session, target);
+    target.dispatchEvent(Object.assign(new Event("keydown"), { code: "Space" }));
+    expect(bridge.sample(new Set())[0]).toMatchObject({ actionId: "jump", pressed: true });
+    expect(bridge.sample(new Set())[0]).toMatchObject({ actionId: "jump", pressed: false });
+    target.dispatchEvent(Object.assign(new Event("keyup"), { code: "Space" }));
+    expect(bridge.sample(new Set())[0]).toMatchObject({ released: true, value: 0 });
+    expect(bridge.sample(new Set(["jump-button"]))[0]).toMatchObject({ actionId: "jump", pressed: true });
+    expect(bridge.sample(new Set())[0]).toMatchObject({ actionId: "jump", released: true });
+    bridge.dispose();
+  });
+});
 
 // ============================================================================
 // 1. THREE DIFFERENTIATED COMPOSABLE PLAYABLE WORKS
@@ -234,6 +500,7 @@ function buildCeramicStudioGame() {
         entityId: "hero-vessel",
         label: "陶艺花瓶",
         kind: "craft_object",
+        tuningKeys: ["surfaceColor", "surfaceRoughness"],
         editableProps: [
           { key: "surfaceColor", label: "陶土颜色", group: "material", type: "color", defaultValue: "#d97a54", applyPolicy: "live" },
           { key: "surfaceRoughness", label: "釉面粗糙度", group: "material", type: "number", min: 0.08, max: 0.96, step: 0.02, defaultValue: 0.56, applyPolicy: "live" },

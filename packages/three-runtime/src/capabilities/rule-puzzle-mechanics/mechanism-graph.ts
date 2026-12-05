@@ -111,6 +111,7 @@ export interface MechanismGraphState {
   readonly lastErrorTick: number | null;
   readonly lastRecoveryDurationTicks: number;
   readonly undoHistory: readonly MechanismUndoSnapshot[];
+  readonly hintGlowEnabled?: boolean;
 }
 
 export interface MechanismGraphCapabilityOptions {
@@ -156,7 +157,7 @@ export interface Mechanism2DBoardProjection {
 export function projectMechanism3DTransforms(
   nodes: readonly MechanismNodeDef[],
   state: Readonly<MechanismGraphState>,
-  hintGlowEnabled = true,
+  hintGlowEnabled = state.hintGlowEnabled ?? true,
 ): Mechanism3DTransformProjection[] {
   const jammedSet = new Set(state.jammedNodeIds);
   return nodes.map((node, idx) => {
@@ -178,7 +179,7 @@ export function projectMechanism3DTransforms(
       aligned,
       jammed,
       selected,
-      highlightGlow: jammed ? 1.0 : aligned ? 0.65 : selected && hintGlowEnabled ? 0.45 : 0,
+      highlightGlow: jammed ? 1.0 : !hintGlowEnabled ? 0 : aligned ? 0.65 : selected ? 0.45 : 0,
     };
   });
 }
@@ -225,9 +226,18 @@ export function createMechanismGraphCapability(
   readonly edges: readonly MechanismEdgeDef[];
   readonly computeAlignedRatio: (state: Readonly<MechanismGraphState>) => number;
 } {
+  options = { ...options };
   const moduleId = options.moduleId?.trim() || "cap.rule-puzzle.mechanism-graph";
-  const nodes = [...options.nodes];
-  const edges = [...options.edges];
+  const nodes = structuredClone(options.nodes);
+  const edges = structuredClone(options.edges);
+  const seenIds = new Set<string>();
+  for (const node of nodes) {
+    if (!node.id || ["__proto__", "constructor", "prototype"].includes(node.id) || seenIds.has(node.id) ||
+        !Number.isInteger(node.initialStep) || !Number.isInteger(node.targetStep) ||
+        (node.detentCount !== undefined && (!Number.isInteger(node.detentCount) || node.detentCount < 2))) throw new Error("Invalid mechanism node");
+    seenIds.add(node.id);
+  }
+  for (const edge of edges) if (!seenIds.has(edge.from) || !seenIds.has(edge.to) || !Number.isInteger(edge.stepDelta)) throw new Error("Invalid mechanism edge");
   const nodeById = new Map(nodes.map((n) => [n.id, n]));
 
   const computeAlignedRatio = (state: Readonly<MechanismGraphState>): number => {
@@ -287,7 +297,6 @@ export function createMechanismGraphCapability(
 
     while (queue.length > 0) {
       const cur = queue.shift()!;
-      if (cur.depth >= 8) continue;
       for (const edge of edges) {
         if (edge.from !== cur.id) continue;
         if (edge.requiresFromStep !== undefined) {
@@ -351,6 +360,7 @@ export function createMechanismGraphCapability(
         lastErrorTick: null,
         lastRecoveryDurationTicks: 0,
         undoHistory: [],
+        hintGlowEnabled: ctx.getParam("hintGlowEnabled") !== false,
       };
       return {
         ...initialState,
@@ -368,8 +378,8 @@ export function createMechanismGraphCapability(
       let steps = { ...state.steps };
       let selectedIndex = state.selectedIndex;
       let cooldownTicksRemaining = Math.max(0, state.cooldownTicksRemaining - 1);
-      let jammed = state.jammed;
-      let jammedNodeIds = [...state.jammedNodeIds];
+      let jammedNodeIds = evaluateJams(steps, state.detentSteps, jamEnabled);
+      let jammed = jammedNodeIds.length > 0;
       let solved = state.solved;
       let moveCount = state.moveCount;
       let chainPropagations = state.chainPropagations;
@@ -388,7 +398,7 @@ export function createMechanismGraphCapability(
           selectedIndex = (selectedIndex + 1) % nodes.length;
         } else if (ev.actionId === "select_prev" && (ev.pressed || ev.value > 0) && nodes.length > 0) {
           selectedIndex = (selectedIndex - 1 + nodes.length) % nodes.length;
-        } else if (ev.actionId === "undo_move" && (ev.pressed || ev.value > 0)) {
+        } else if (ev.actionId === "undo_move" && (ev.pressed || ev.value > 0) && ctx.getParam("allowUndoRecovery") !== false) {
           const prev = undoHistory.pop();
           if (prev) {
             const wasJammed = jammed;
@@ -454,6 +464,10 @@ export function createMechanismGraphCapability(
         }
       }
 
+      if (requestedActuation && !nodeById.has(requestedActuation.nodeId)) {
+        ctx.recordMispress("unknown_mechanism_node");
+        requestedActuation = null;
+      }
       if (requestedActuation) {
         if (jammed) {
           // Attempting to turn a jammed mechanism gives crisp error feedback instead of silently breaking!
@@ -515,7 +529,9 @@ export function createMechanismGraphCapability(
             });
           } else {
             const nextAligned = computeAlignedRatio({ ...state, steps, jammed });
-            if (nextAligned === 1 && !solved) {
+            const wasSolved = solved;
+            solved = nextAligned === 1;
+            if (solved && !wasSolved) {
               solved = true;
               events.push({
                 kind: "mechanism_solved",
@@ -547,6 +563,7 @@ export function createMechanismGraphCapability(
         lastErrorTick,
         lastRecoveryDurationTicks,
         undoHistory,
+        hintGlowEnabled: ctx.getParam("hintGlowEnabled") !== false,
       };
       return { state: nextState, events };
     },
@@ -591,8 +608,8 @@ export function createMechanismGraphCapability(
 
   return {
     module,
-    nodes,
-    edges,
+    nodes: structuredClone(nodes),
+    edges: structuredClone(edges),
     computeAlignedRatio,
   };
 }

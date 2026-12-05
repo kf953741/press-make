@@ -226,6 +226,9 @@ export interface ProjectedRuntimeArtRecipeBinding {
   readonly lightingRig: ArtRecipeLightingRig;
   readonly cameraComposition: ArtRecipeCameraComposition;
   readonly hudTypography: ArtRecipeHudTypography;
+  readonly shapeLanguage: ArtRecipeShapeLanguage;
+  readonly motionAndAudioCues: ArtRecipeMotionAudioCues;
+  readonly assetFamilyConstraints: ArtRecipeAssetFamilyConstraints;
 }
 
 const RAW_ART_RECIPE_PRESETS: Readonly<Record<ArtRecipeFamilyId, ArtRecipeInput>> = {
@@ -723,6 +726,13 @@ export const ART_RECIPE_PRESETS: Readonly<Record<ArtRecipeFamilyId, ArtRecipe>> 
   "atmospheric-twilight-noir": ArtRecipeSchema.parse(RAW_ART_RECIPE_PRESETS["atmospheric-twilight-noir"]),
 };
 
+function freezePresetTree(value: unknown): void {
+  if (!value || typeof value !== "object") return;
+  for (const child of Object.values(value)) freezePresetTree(child);
+  Object.freeze(value);
+}
+freezePresetTree(ART_RECIPE_PRESETS);
+
 export interface ArtRecipeOverrides {
   readonly id?: string;
   readonly displayName?: string;
@@ -854,6 +864,13 @@ export function projectArtRecipeToRuntimeBinding(recipe: ArtRecipe): ProjectedRu
       climax: { ...parsed.cameraComposition.climax },
     },
     hudTypography: { ...parsed.hudTypography },
+    shapeLanguage: { ...parsed.shapeLanguage, primaryMotifs: [...parsed.shapeLanguage.primaryMotifs] },
+    motionAndAudioCues: { ...parsed.motionAndAudioCues },
+    assetFamilyConstraints: { ...parsed.assetFamilyConstraints,
+      allowedAssetRoles: [...parsed.assetFamilyConstraints.allowedAssetRoles],
+      heroSilhouetteRatioRange: [...parsed.assetFamilyConstraints.heroSilhouetteRatioRange],
+      recommendedArtKit: [...parsed.assetFamilyConstraints.recommendedArtKit],
+      forbiddenArtKits: [...parsed.assetFamilyConstraints.forbiddenArtKits] },
   };
 }
 

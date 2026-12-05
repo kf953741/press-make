@@ -60,6 +60,14 @@ export const TACTILE_MATERIAL_PRESETS: Readonly<Record<TactileMaterialFinishId, 
   },
 };
 
+/** Apply a finish as one declared edit so the document, undo and restart agree. */
+export function getTactileMaterialFinishPatch(finish: TactileMaterialFinishId) {
+  const preset = TACTILE_MATERIAL_PRESETS[finish];
+  return { materialFinish: finish, surfaceColor: preset.baseColor,
+    surfaceRoughness: preset.roughness, surfaceMetalness: preset.metalness,
+    glazeSheen: preset.glazeSheen, turntableRimLight: preset.rimLightIntensity };
+}
+
 export const TACTILE_MATERIAL_CRAFT_PARAMETERS: readonly RuntimeDeclaredParameterSpec[] = [
   {
     key: "materialFinish",
@@ -104,7 +112,7 @@ export const TACTILE_MATERIAL_CRAFT_PARAMETERS: readonly RuntimeDeclaredParamete
     type: "number",
     min: 0,
     max: 0.95,
-    step: 0.05,
+    step: 0.01,
     defaultValue: 0.04,
     applyPolicy: "live",
     dependencyDomains: ["material"],
@@ -230,13 +238,9 @@ export function createTactileMaterialCraftCapability(
       const recipeId = recipe?.id ?? state.artRecipeId;
       const recipeChanged = recipeId !== state.artRecipeId;
 
-      const roughness = recipeChanged && recipe
-        ? Number(((recipe.materialRules.baseRoughnessRange[0] + recipe.materialRules.baseRoughnessRange[1]) * 0.5).toFixed(3))
-        : state.roughness;
-      const metalness = recipeChanged && recipe
-        ? Number(((recipe.materialRules.baseMetalnessRange[0] + recipe.materialRules.baseMetalnessRange[1]) * 0.5).toFixed(3))
-        : state.metalness;
-      const color = recipeChanged && recipe ? recipe.palette.primary : state.color;
+      // Visual parameters are authoritative document values. A family switch
+      // must not silently overwrite them outside EditCommand/undo history.
+      const { roughness, metalness, color } = state;
 
       return {
         state: {
@@ -275,11 +279,6 @@ export function createTactileMaterialCraftCapability(
       if (isFinishId(patch.materialFinish)) {
         finish = patch.materialFinish;
         const preset = TACTILE_MATERIAL_PRESETS[finish];
-        color = preset.baseColor;
-        roughness = preset.roughness;
-        metalness = preset.metalness;
-        glazeSheen = preset.glazeSheen;
-        rimLightIntensity = preset.rimLightIntensity;
         acousticTag = preset.acousticTag;
       }
       if (typeof patch.surfaceColor === "string") color = patch.surfaceColor;

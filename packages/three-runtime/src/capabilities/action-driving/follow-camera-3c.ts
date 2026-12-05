@@ -1,4 +1,5 @@
 import type * as THREE from "three";
+import { markOpaqueRuntimeModule } from "../../runtime-session.js";
 import { createFollowCamera3C, type CameraTargetState, type FollowCamera3C } from "../../camera-3c.js";
 import type { ContactBus } from "../../contact-bus.js";
 import type { TerrainSampler } from "../../physics.js";
@@ -82,7 +83,7 @@ export const FOLLOW_CAMERA_3C_PARAMETERS: readonly RuntimeDeclaredParameterSpec[
     unit: "m",
     min: 0,
     max: 3.0,
-    step: 0.1,
+    step: 0.05,
     defaultValue: 1.15,
     applyPolicy: "live",
     dependencyDomains: ["camera"],
@@ -155,6 +156,7 @@ export function createFollowCamera3CCapability(
   readonly module: RuntimeBehaviorModule<FollowCamera3CCapabilityState>;
   readonly getRigHandle: () => FollowCamera3C | null;
 } {
+  options = { ...options };
   const moduleId = options.moduleId?.trim() || "cap.action-driving.follow-camera";
   const drivingModuleId = options.drivingModuleId?.trim() || "cap.action-driving.physics";
   const resolveTarget = (ctx?: RuntimeInitContext | RuntimeStepContext): CameraTargetState => {
@@ -212,7 +214,7 @@ export function createFollowCamera3CCapability(
       id: moduleId,
       version: "1.0.0",
       stateSchemaVersion: 1,
-      capabilityMode: "controlled",
+      capabilityMode: options.targetProvider || options.occlusionDistanceProvider ? "opaque_unknown" : "controlled",
       declaredCapabilities: ["camera.follow_3c", "camera.occlusion_avoidance", "camera.fov_surge"],
       declaredEditableProps: [],
       declaredParameters: FOLLOW_CAMERA_3C_PARAMETERS,
@@ -234,7 +236,6 @@ export function createFollowCamera3CCapability(
           ? (ctx.getParam("baseFov") as number)
           : (recipeShot?.fov ?? 60);
       const desired = computeDesired(target, dist, height, 0, ctx.getParam("reducedMotion") === true);
-      rig?.reset(target);
       return {
         posX: desired.x,
         posY: desired.y,
@@ -341,9 +342,9 @@ export function createFollowCamera3CCapability(
     },
 
     present(readonlyState, _interpolation, _viewContext) {
-      if (rig) {
-        rig.update(resolveTarget(), 1 / 60);
-      } else if (options.camera) {
+      // The simulation solver is authoritative in both rig and plain-camera modes.
+      // Updating the legacy rig here would run a second, frame-rate-dependent solver.
+      if (options.camera) {
         options.camera.position.set(readonlyState.posX, readonlyState.posY, readonlyState.posZ);
         options.camera.fov = readonlyState.currentFov;
         options.camera.updateProjectionMatrix();
@@ -363,7 +364,7 @@ export function createFollowCamera3CCapability(
   };
 
   return {
-    module,
+    module: options.targetProvider || options.occlusionDistanceProvider ? markOpaqueRuntimeModule(module) : module,
     getRigHandle: () => rig,
   };
 }

@@ -9,6 +9,7 @@ export {
   TACTILE_MATERIAL_CRAFT_PARAMETERS,
   TACTILE_MATERIAL_PRESETS,
   createTactileMaterialCraftCapability,
+  getTactileMaterialFinishPatch,
   type TactileMaterialCraftOptions,
   type TactileMaterialCraftState,
   type TactileMaterialFinishId,

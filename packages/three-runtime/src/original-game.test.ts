@@ -1055,13 +1055,14 @@ describe("createOriginalThreeGame", () => {
     const { renderer } = createMockWebGL2Renderer({ width: 960, height: 540, dpr: 1 });
     let mesh!: THREE.Mesh;
 
-    const session = createRuntimeSession();
+    const session = createRuntimeSession({ projectSessionEpoch: 7 });
     session.load(
       {
         schemaVersion: 1,
         projectId: "pm-orig-bridge",
         seed: 77,
         artRecipeId: "sunlit-craft-ceramic",
+        parameters: [{ key: "profileRingCount", label: "Rings", ownerComponent: "fixture", type: "number", min: 6, max: 24, step: 2, defaultValue: 12, applyPolicy: "next_restart", dependencyDomains: ["scene"] }],
         entities: [
           {
             entityId: "studio-prop",
@@ -1084,8 +1085,8 @@ describe("createOriginalThreeGame", () => {
       runtimeSession: session,
       shellOptions: { renderer, width: 960, height: 540, autoResize: false },
       config: {
-        specs: [{ key: "surfaceRoughness", type: "number", min: 0.08, max: 0.96, step: 0.02 }],
-        values: { surfaceRoughness: 0.56 },
+        specs: [{ key: "surfaceRoughness", type: "number", min: 0.08, max: 0.96, step: 0.02 }, { key: "profileRingCount", type: "number", min: 6, max: 24, step: 2 }],
+        values: { surfaceRoughness: 0.56, profileRingCount: 12 },
       },
       onInit(ctx) {
         mesh = new THREE.Mesh(
@@ -1111,6 +1112,14 @@ describe("createOriginalThreeGame", () => {
     const ack = game.applyObjectPatch("studio-prop", { color: "#2288aa", scale: 1.5 }, { documentRevision: 2 });
     expect(ack.ok).toBe(true);
     expect(session.getEntityProps("studio-prop")).toMatchObject({ color: "#2288aa", scale: 1.5 });
+    const revision = session.getDocumentRevision();
+    const rejected = game.applyObjectPatch("studio-prop", { posX: 4 });
+    expect(rejected.ok).toBe(false);
+    expect(mesh.position.x).toBe(0);
+    expect(session.getDocumentRevision()).toBe(revision);
+    game.setTuning({ profileRingCount: 18 });
+    expect(game.getTuning().profileRingCount).toBe(12);
+    expect(session.getPendingRestartParams().profileRingCount).toBe(18);
 
     const snap = game.getSnapshot();
     expect(snap.metrics.runtimeCapabilityMode).toBe("controlled");
@@ -1118,6 +1127,7 @@ describe("createOriginalThreeGame", () => {
 
     game.restart(99, true);
     expect(session.getTick()).toBe(0);
+    expect(game.getTuning().profileRingCount).toBe(18);
 
     game.dispose();
   });

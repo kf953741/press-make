@@ -13,6 +13,13 @@ import type { WorldPresentationOptions } from "./world-presentation.js";
 
 const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const HEX_COLOR_RE = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/;
+const opaqueSteps = new WeakSet<Function>();
+
+/** Preserve known opaque provenance even if a caller spreads/relabels its contract. */
+export function markOpaqueRuntimeModule<T>(module: RuntimeBehaviorModule<T>): RuntimeBehaviorModule<T> {
+  opaqueSteps.add(module.step);
+  return module;
+}
 
 // --- Browser-Safe RuntimeModule & EditCommand Contracts (ADR-003, Zero Node/Zod) ---
 
@@ -207,6 +214,8 @@ export interface RuntimeReplayBookmark {
   readonly entityProps: Record<string, Record<string, RuntimeEditablePropValue>>;
   readonly moduleSnapshots: Record<string, RuntimeVersionedModuleState>;
   readonly createdAt?: string;
+  /** Full execution checkpoint, including pending edits and buffered input. */
+  readonly sessionSnapshot?: RuntimeSessionSnapshot;
 }
 
 export interface RuntimeGameDocument {
@@ -411,6 +420,14 @@ export interface RuntimeSessionSnapshot {
     readonly bufferedInputHits: number;
     readonly pendingInputTick: number | null;
   };
+  readonly documentParams?: Record<string, RuntimeEditablePropValue>;
+  readonly documentEntityProps?: Record<string, Record<string, RuntimeEditablePropValue>>;
+  readonly assetSlots?: readonly RuntimeAssetSlotEntry[];
+  readonly pendingRestartAssetSlots?: readonly RuntimeAssetSlotEntry[];
+  readonly moduleContracts?: readonly RuntimeBehaviorModuleContract[];
+  readonly pendingModuleContracts?: readonly RuntimeBehaviorModuleContract[];
+  readonly undoStack?: readonly SessionUndoRecord[];
+  readonly redoStack?: readonly SessionUndoRecord[];
 }
 
 export interface RuntimeStepResult {
@@ -486,13 +503,15 @@ export class SemanticInputController {
   private traceSeed = 0;
   private traceFixedDt = FIXED_DT;
   private bufferedInputHits = 0;
+  private currentTick = 0;
+  private recordingStartTick = 0;
 
   loadActionMap(map?: RuntimeInputActionMap): void {
     this.actionsById.clear();
     this.bindingLookup.clear();
     this.buffer.clear();
     if (!map) return;
-    for (const def of map.actions) {
+    for (const def of deepCloneJson(map).actions) {
       this.actionsById.set(def.actionId, def);
       for (const code of def.bindings.keyboard ?? []) {
         this.bindingLookup.set(`keyboard:${code}`, def.actionId);
@@ -525,6 +544,13 @@ export class SemanticInputController {
   ): RuntimeInputActionFrameEvent | null {
     const actionId = this.resolveDeviceBinding(device, code);
     if (!actionId) return null;
+    const definition = this.actionsById.get(actionId);
+    if (device === "keyboard" && definition?.kind === "axis") {
+      for (const [negative, positive] of [["ArrowLeft", "ArrowRight"], ["KeyA", "KeyD"], ["ArrowDown", "ArrowUp"], ["KeyS", "KeyW"]]) {
+        const keys = definition.bindings.keyboard ?? [];
+        if (keys.includes(negative!) && keys.includes(positive!) && code === negative) value = -Math.abs(value);
+      }
+    }
     return {
       tick,
       actionId,
@@ -541,6 +567,7 @@ export class SemanticInputController {
     tick: number,
     actions: readonly RuntimeInputActionFrameEvent[],
   ): readonly RuntimeInputActionFrameEvent[] {
+    this.currentTick = tick;
     // Expire stale buffered actions deterministically before ingesting this tick's frames.
     for (const [actionId, buffered] of this.buffer) {
       const def = this.actionsById.get(actionId);
@@ -562,11 +589,11 @@ export class SemanticInputController {
       }
       const def = this.actionsById.get(frame.actionId);
       const bufferTicks = def?.bufferTicks ?? 0;
-      if (bufferTicks > 0 && (frame.pressed || frame.value > 0)) {
+      if (bufferTicks > 0 && (frame.pressed || frame.value !== 0) && !frame.released) {
         this.buffer.set(frame.actionId, frame);
       }
     }
-    return normalized;
+    return deepCloneJson(normalized);
   }
 
   hasBuffered(actionId: string, currentTick: number): boolean {
@@ -588,7 +615,7 @@ export class SemanticInputController {
     if (entry && currentTick > entry.tick) {
       this.bufferedInputHits += 1;
     }
-    return entry;
+    return deepCloneJson(entry);
   }
 
   getBufferedInputHits(): number {
@@ -600,15 +627,18 @@ export class SemanticInputController {
   }
 
   captureBuffer(): Record<string, RuntimeInputActionFrameEvent> {
-    const out: Record<string, RuntimeInputActionFrameEvent> = {};
+    const out: Record<string, RuntimeInputActionFrameEvent> = Object.create(null);
     for (const [k, v] of this.buffer) {
       out[k] = { ...v };
     }
     return out;
   }
 
-  restoreBuffer(snapshot: Readonly<Record<string, RuntimeInputActionFrameEvent>>): void {
+  restoreBuffer(snapshot: Readonly<Record<string, RuntimeInputActionFrameEvent>>, tick = 0): void {
     this.buffer.clear();
+    this.currentTick = tick;
+    this.recording = false;
+    this.recordedEvents = [];
     for (const [k, v] of Object.entries(snapshot)) {
       this.buffer.set(k, { ...v });
     }
@@ -619,6 +649,7 @@ export class SemanticInputController {
     this.traceSeed = seed;
     this.traceFixedDt = fixedDt;
     this.recordedEvents = [];
+    this.recordingStartTick = this.currentTick;
   }
 
   stopRecording(totalTicks: number): RuntimeInputActionTrace {
@@ -627,7 +658,7 @@ export class SemanticInputController {
       schemaVersion: 1,
       seed: this.traceSeed,
       fixedDt: this.traceFixedDt,
-      totalTicks,
+      totalTicks: Math.max(0, totalTicks - this.recordingStartTick),
       events: this.recordedEvents.map((e) => ({ ...e })),
     };
   }
@@ -636,6 +667,8 @@ export class SemanticInputController {
     this.buffer.clear();
     this.recordedEvents = [];
     this.bufferedInputHits = 0;
+    this.currentTick = 0;
+    this.recording = false;
   }
 }
 
@@ -677,7 +710,14 @@ export class RuntimeEffectsBus {
     this.mispressCount += 1;
   }
 
-  emit(event: RuntimeSimulationEvent): void {
+  emit(event: RuntimeSimulationEvent, simulation = true): void {
+    event = deepCloneJson(event);
+    if (!simulation) {
+      for (const listener of this.listeners) {
+        try { listener(deepCloneJson(event)); } catch { /* Observer failure. */ }
+      }
+      return;
+    }
     this.totalEmitted += 1;
     this.eventCounts.set(event.kind, (this.eventCounts.get(event.kind) ?? 0) + 1);
     this.history.push(event);
@@ -692,17 +732,18 @@ export class RuntimeEffectsBus {
       this.pendingInputTick = null;
     }
     for (const listener of this.listeners) {
-      listener(event);
+      // Presentation observers cannot corrupt history or abort simulation.
+      try { listener(deepCloneJson(event)); } catch { /* An observer owns its failures. */ }
     }
   }
 
   recent(limit = 32): readonly RuntimeSimulationEvent[] {
     if (limit <= 0) return [];
-    return this.history.slice(-limit);
+    return deepCloneJson(this.history.slice(-limit));
   }
 
   getEventCounts(): Record<string, number> {
-    const out: Record<string, number> = {};
+    const out: Record<string, number> = Object.create(null);
     for (const [k, v] of this.eventCounts) out[k] = v;
     return out;
   }
@@ -760,21 +801,39 @@ export class RuntimeEffectsBus {
 // --- Helpers ---
 
 function deepCloneJson<T>(value: T): T {
-  if (value === null || typeof value !== "object") return value;
-  if (typeof structuredClone === "function") {
-    return structuredClone(value);
-  }
-  return JSON.parse(JSON.stringify(value)) as T;
+  const seen = new Set<object>();
+  const clone = (entry: unknown): unknown => {
+    if (typeof entry === "number") {
+      if (!Number.isFinite(entry)) throw new Error("Runtime data requires finite JSON numbers");
+      return Object.is(entry, -0) ? 0 : entry;
+    }
+    if (entry === null || entry === undefined || typeof entry === "string" || typeof entry === "boolean") return entry;
+    if (typeof entry !== "object" || (!Array.isArray(entry) && Object.getPrototypeOf(entry) !== Object.prototype && Object.getPrototypeOf(entry) !== null)) throw new Error("Runtime data must be plain serializable JSON");
+    if (seen.has(entry)) throw new Error("Runtime data cannot contain cycles");
+    seen.add(entry);
+    const copy = Array.isArray(entry)
+      ? Array.from(entry, (item) => item === undefined ? null : clone(item))
+      : Object.fromEntries(Object.entries(entry).filter(([, item]) => item !== undefined).map(([key, item]) => [key, clone(item)]));
+    seen.delete(entry);
+    return copy;
+  };
+  return clone(value) as T;
+}
+
+function contractSignature(value: unknown): string {
+  return JSON.stringify(value, (_key, entry: unknown) => {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) return entry;
+    return Object.fromEntries(Object.entries(entry).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0));
+  });
 }
 
 function deepFreezeView<T>(value: T): Readonly<T> {
   if (value === null || typeof value !== "object") return value;
-  if (Object.isFrozen(value)) return value;
   if (Array.isArray(value)) {
     const copy = value.map((item) => deepFreezeView(item));
     return Object.freeze(copy) as unknown as Readonly<T>;
   }
-  const out: Record<string, unknown> = {};
+  const out: Record<string, unknown> = Object.create(null);
   for (const key of Object.keys(value as Record<string, unknown>)) {
     out[key] = deepFreezeView((value as Record<string, unknown>)[key]);
   }
@@ -806,6 +865,7 @@ function sanitizeValueForSpec(
 ): { readonly ok: true; readonly value: RuntimeEditablePropValue } | { readonly ok: false } {
   if (spec.type === "number") {
     if (typeof raw !== "number" || !Number.isFinite(raw)) return { ok: false };
+    if ((spec.min !== undefined && raw < spec.min) || (spec.max !== undefined && raw > spec.max)) return { ok: false };
     return { ok: true, value: snapNumeric(raw, spec.min, spec.max, spec.step) };
   }
   if (spec.type === "boolean") {
@@ -829,7 +889,7 @@ function resolveVerificationPolicy(
   const opaqueIds: string[] = [];
   const reasons: string[] = [];
   for (const mod of modules) {
-    if (mod.contract.capabilityMode === "opaque_unknown") {
+    if (mod.contract.capabilityMode !== "controlled") {
       opaqueIds.push(mod.contract.id);
       reasons.push(
         mod.contract.conservativeReason ??
@@ -863,7 +923,7 @@ function resolveVerificationPolicy(
   };
 }
 
-interface SessionUndoRecord {
+export interface SessionUndoRecord {
   readonly inverseCommand: RuntimeEditCommand;
   readonly forwardCommand: RuntimeEditCommand;
   readonly applyPolicy: RuntimeEditApplyPolicy;
@@ -900,6 +960,8 @@ export class RuntimeSession {
   private projectSessionEpoch: number;
 
   private loaded = false;
+  private busy = false;
+  private simulationCallback = false;
   private document: RuntimeGameDocument | null = null;
   private seed = 42;
   private fixedDt = FIXED_DT;
@@ -924,6 +986,7 @@ export class RuntimeSession {
   private readonly documentEntityProps = new Map<string, Map<string, RuntimeEditablePropValue>>();
   private readonly pendingRestartEntities = new Map<string, Map<string, RuntimeEditablePropValue>>();
   private readonly assetSlots = new Map<string, RuntimeAssetSlotEntry>();
+  private readonly pendingRestartAssetSlots = new Map<string, RuntimeAssetSlotEntry>();
 
   private readonly presenters = new Set<RuntimePresenterCallback>();
   private readonly bookmarks = new Map<string, RuntimeReplayBookmark>();
@@ -933,7 +996,7 @@ export class RuntimeSession {
   constructor(options: RuntimeSessionOptions = {}) {
     this.projectSessionEpoch = options.projectSessionEpoch ?? 1;
     this.enforceEpoch = options.enforceEpoch ?? true;
-    this.enforceRevision = options.enforceRevision ?? false;
+    this.enforceRevision = options.enforceRevision ?? true;
     this.freezePresenterState = options.freezePresenterState ?? true;
   }
 
@@ -941,6 +1004,22 @@ export class RuntimeSession {
     document: RuntimeGameDocument,
     modules: readonly RuntimeBehaviorModule<any, any, any>[],
   ): RuntimeSessionSnapshot {
+    if (this.busy) throw new Error("Cannot load during a runtime callback");
+    // Capture caller-owned registries and contracts before any module receives them.
+    document = deepCloneJson(document);
+    if (document.artRecipeId && !coerceBoundArtRecipe(document.artRecipeId)) throw new Error(`Unknown ArtRecipe: ${document.artRecipeId}`);
+    if (!Number.isSafeInteger(document.seed ?? 42) || !Number.isSafeInteger(document.documentRevision ?? 0) || (document.documentRevision ?? 0) < 0 ||
+        (document.fixedDt !== undefined && (!Number.isFinite(document.fixedDt) || document.fixedDt <= 0 || document.fixedDt > 0.1))) throw new Error("Invalid document seed/revision/fixedDt");
+    modules = modules.map((mod) => this.captureModule(mod));
+    const declared = new Map((document.behaviorModules ?? []).map((c) => [c.id, c]));
+    for (const contract of declared.values()) {
+      const implementation = modules.find((mod) => mod.contract.id === contract.id);
+      if (!implementation || contractSignature(implementation.contract) !== contractSignature(contract)) {
+        throw new Error(`Document/module contract mismatch for "${contract.id}"`);
+      }
+    }
+    if (this.loaded) this.projectSessionEpoch += 1;
+    this.loaded = false;
     this.document = deepCloneJson(document);
     this.seed = document.seed ?? 42;
     this.fixedDt =
@@ -966,6 +1045,7 @@ export class RuntimeSession {
     this.documentEntityProps.clear();
     this.pendingRestartEntities.clear();
     this.assetSlots.clear();
+    this.pendingRestartAssetSlots.clear();
     this.bookmarks.clear();
     this.undoStack.length = 0;
     this.redoStack.length = 0;
@@ -988,7 +1068,7 @@ export class RuntimeSession {
     const initCtx = this.createInitContext();
     for (const modId of this.moduleOrder) {
       const mod = this.modules.get(modId)!;
-      this.moduleStates.set(modId, mod.init(initCtx, this.document));
+      this.moduleStates.set(modId, deepCloneJson(this.callSimulation(() => mod.init(initCtx, deepCloneJson(this.document)))));
     }
 
     this.loaded = true;
@@ -1002,6 +1082,9 @@ export class RuntimeSession {
   }
 
   private rebuildDeclaredRegistries(document: RuntimeGameDocument): void {
+    for (const spec of document.parameters ?? []) {
+      if (!spec.key || FORBIDDEN_KEYS.has(spec.key) || !sanitizeValueForSpec(spec.defaultValue, spec).ok) throw new Error(`Invalid document parameter: ${spec.key}`);
+    }
     // 1. Register document-level and module-declared parameters
     for (const spec of document.parameters ?? []) {
       this.paramSpecs.set(spec.key, spec);
@@ -1031,25 +1114,31 @@ export class RuntimeSession {
         impactScope: "declared_param",
       });
     }
+    if (!this.artRecipe) this.artRecipe = coerceBoundArtRecipe(this.paramSpecs.get("artRecipeId")!.defaultValue);
     if (this.artRecipe) {
       this.activeParams.set("artRecipeId", this.artRecipe.id);
       this.documentParams.set("artRecipeId", this.artRecipe.id);
     }
     for (const [k, v] of Object.entries(document.paramValues ?? {})) {
-      if (FORBIDDEN_KEYS.has(k)) continue;
+      const spec = this.paramSpecs.get(k);
+      if (FORBIDDEN_KEYS.has(k) || !spec || !sanitizeValueForSpec(v, spec).ok) throw new Error(`Invalid initial parameter: ${k}`);
       this.activeParams.set(k, v);
       this.documentParams.set(k, v);
       if (k === "artRecipeId" && typeof v === "string") {
         const coerced = coerceBoundArtRecipe(v);
-        if (coerced) this.artRecipe = coerced;
+        if (!coerced) throw new Error(`Unknown ArtRecipe: ${v}`);
+        this.artRecipe = coerced;
       }
     }
 
     // 2. Register declared entities and editableProps
     for (const entity of document.entities ?? []) {
+      if (FORBIDDEN_KEYS.has(entity.entityId) || this.entitySpecs.has(entity.entityId)) throw new Error(`Invalid/duplicate entity: ${entity.entityId}`);
       const specMap = new Map<string, RuntimeEditablePropSpec>();
       for (const propSpec of entity.editableProps ?? []) {
+        if (FORBIDDEN_KEYS.has(propSpec.key) || specMap.has(propSpec.key)) throw new Error(`Invalid/duplicate entity prop: ${propSpec.key}`);
         specMap.set(propSpec.key, propSpec);
+        if (propSpec.defaultValue === undefined && entity.props?.[propSpec.key] === undefined) throw new Error(`Editable prop needs an initial value: ${entity.entityId}.${propSpec.key}`);
       }
       this.entitySpecs.set(entity.entityId, specMap);
 
@@ -1068,10 +1157,19 @@ export class RuntimeSession {
       }
       this.activeEntityProps.set(entity.entityId, activeMap);
       this.documentEntityProps.set(entity.entityId, docMap);
+      for (const key of entity.tuningKeys ?? []) {
+        const spec = this.paramSpecs.get(key);
+        const value = activeMap.get(key);
+        if (!spec || value === undefined || !sanitizeValueForSpec(value, spec).ok) throw new Error(`Invalid tuning binding: ${entity.entityId}.${key}`);
+        if (document.paramValues?.[key] !== undefined && !Object.is(document.paramValues[key], value)) throw new Error(`Conflicting tuning baseline: ${key}`);
+        this.activeParams.set(key, value);
+        this.documentParams.set(key, value);
+      }
     }
 
     // 3. Register asset slots
     for (const slot of document.assetSlots ?? []) {
+      if (FORBIDDEN_KEYS.has(slot.slotId) || this.assetSlots.has(slot.slotId)) throw new Error(`Invalid/duplicate asset slot: ${slot.slotId}`);
       this.assetSlots.set(slot.slotId, { ...slot });
     }
   }
@@ -1082,11 +1180,76 @@ export class RuntimeSession {
     }
   }
 
+  private prepareParameterRegistry(modules: readonly RuntimeBehaviorModule<any, any, any>[]): Map<string, RuntimeDeclaredParameterSpec> {
+    const specs = new Map((this.document?.parameters ?? []).map((spec) => [spec.key, spec]));
+    for (const mod of modules) for (const spec of mod.contract.declaredParameters) {
+      const prior = specs.get(spec.key);
+      if (prior && contractSignature(prior) !== contractSignature(spec)) throw new Error(`Conflicting parameter declarations: ${spec.key}`);
+      specs.set(spec.key, spec);
+    }
+    if (!specs.has("artRecipeId")) specs.set("artRecipeId", this.paramSpecs.get("artRecipeId")!);
+    return specs;
+  }
+
+  private commitParameterRegistry(specs: Map<string, RuntimeDeclaredParameterSpec>): void {
+    for (const key of this.paramSpecs.keys()) if (!specs.has(key)) {
+      this.activeParams.delete(key); this.documentParams.delete(key); this.pendingRestartParams.delete(key);
+    }
+    this.paramSpecs.clear();
+    for (const [key, spec] of specs) {
+      this.paramSpecs.set(key, spec);
+      for (const values of [this.activeParams, this.documentParams]) {
+        const value = values.get(key);
+        const checked = value === undefined ? null : sanitizeValueForSpec(value, spec);
+        values.set(key, checked?.ok ? checked.value : spec.defaultValue);
+      }
+    }
+  }
+
+  private captureModule<T>(mod: RuntimeBehaviorModule<T, any, any>): RuntimeBehaviorModule<T, any, any> {
+    const c = mod.contract;
+    if (opaqueSteps.has(mod.step) && c.capabilityMode !== "opaque_unknown") throw new Error("Known opaque module cannot declare controlled capability mode");
+    if (!c || !c.id?.trim() || FORBIDDEN_KEYS.has(c.id) ||
+        !["controlled", "opaque_unknown"].includes(c.capabilityMode) ||
+        !Number.isSafeInteger(c.stateSchemaVersion) || c.stateSchemaVersion < 1 ||
+        !Array.isArray(c.declaredParameters) || !Array.isArray(c.declaredEditableProps) ||
+        !Array.isArray(c.declaredCapabilities)) {
+      throw new Error("Invalid behavior module contract");
+    }
+    const seen = new Set<string>();
+    for (const spec of c.declaredParameters) {
+      const checked = sanitizeValueForSpec(spec.defaultValue, spec);
+      if (!spec.key || FORBIDDEN_KEYS.has(spec.key) || seen.has(spec.key) ||
+          !spec.ownerComponent || !spec.dependencyDomains?.length ||
+          !checked.ok || (spec.type === "number" && checked.ok && !Object.is(checked.value, spec.defaultValue)) ||
+          (spec.min !== undefined && !Number.isFinite(spec.min)) ||
+          (spec.max !== undefined && !Number.isFinite(spec.max)) ||
+          (spec.step !== undefined && (!Number.isFinite(spec.step) || spec.step <= 0))) throw new Error(`Invalid declared parameter: ${spec.key}`);
+      seen.add(spec.key);
+    }
+    return { ...mod, contract: deepFreezeView(deepCloneJson(c)) };
+  }
+
+  private callSimulation<T>(callback: () => T): T {
+    const priorBusy = this.busy;
+    const priorSimulation = this.simulationCallback;
+    this.busy = true;
+    this.simulationCallback = true;
+    try { return callback(); } finally {
+      this.busy = priorBusy;
+      this.simulationCallback = priorSimulation;
+    }
+  }
+
+  private assertSimulationCallback(): void {
+    if (!this.simulationCallback) throw new Error("Simulation context expired outside init/step");
+  }
+
   private createInitContext(): RuntimeInitContext {
     return {
       seed: this.seed,
       fixedDt: this.fixedDt,
-      rng: () => this.rng.next(),
+      rng: () => { this.assertSimulationCallback(); return this.rng.next(); },
       getParam: (key) => this.activeParams.get(key),
       getAllParams: () => Object.fromEntries(this.activeParams.entries()),
       getEntityProps: (entityId) => {
@@ -1094,8 +1257,8 @@ export class RuntimeSession {
         return map ? Object.fromEntries(map.entries()) : {};
       },
       getModuleState: <TState = unknown>(moduleId: string) =>
-        this.moduleStates.get(moduleId) as Readonly<TState> | undefined,
-      getArtRecipe: () => this.artRecipe,
+        this.getModuleState<TState>(moduleId),
+      getArtRecipe: () => this.getArtRecipe(),
     };
   }
 
@@ -1104,18 +1267,19 @@ export class RuntimeSession {
       tick: this.tick,
       elapsedSec: this.elapsedSec,
       fixedDt: this.fixedDt,
-      rng: () => this.rng.next(),
+      rng: () => { this.assertSimulationCallback(); return this.rng.next(); },
       getParam: (key) => this.activeParams.get(key),
       getEntityProps: (entityId) => {
         const map = this.activeEntityProps.get(entityId);
         return map ? Object.fromEntries(map.entries()) : {};
       },
       getModuleState: <TState = unknown>(moduleId: string) =>
-        this.moduleStates.get(moduleId) as Readonly<TState> | undefined,
-      getArtRecipe: () => this.artRecipe,
-      consumeBufferedAction: (actionId) => this.input.consumeBuffered(actionId, this.tick),
+        this.getModuleState<TState>(moduleId),
+      getArtRecipe: () => this.getArtRecipe(),
+      consumeBufferedAction: (actionId) => { this.assertSimulationCallback(); return this.input.consumeBuffered(actionId, this.tick); },
       hasBufferedAction: (actionId) => this.input.hasBuffered(actionId, this.tick),
       recordMispress: () => {
+        this.assertSimulationCallback();
         this.effects.recordMispress();
       },
     };
@@ -1126,7 +1290,7 @@ export class RuntimeSession {
   }
 
   getArtRecipe(): BoundArtRecipe | null {
-    return this.artRecipe;
+    return deepCloneJson(this.artRecipe);
   }
 
   getWorldPresentationOptions(): Partial<WorldPresentationOptions> {
@@ -1155,6 +1319,10 @@ export class RuntimeSession {
     return this.documentRevision;
   }
 
+  getProjectSessionEpoch(): number {
+    return this.projectSessionEpoch;
+  }
+
   getActiveRuntimeRevision(): number {
     return this.activeRuntimeRevision;
   }
@@ -1168,11 +1336,11 @@ export class RuntimeSession {
     if (state === undefined) return undefined;
     return this.freezePresenterState
       ? (deepFreezeView(state) as Readonly<TState>)
-      : (state as Readonly<TState>);
+      : (deepCloneJson(state) as Readonly<TState>);
   }
 
   getDeclaredParameters(): readonly RuntimeDeclaredParameterSpec[] {
-    return [...this.paramSpecs.values()];
+    return deepCloneJson([...this.paramSpecs.values()]);
   }
 
   getAssetSlot(slotId: string): RuntimeAssetSlotEntry | undefined {
@@ -1202,6 +1370,24 @@ export class RuntimeSession {
   // --- Phase 1 EditCommand & Stage ACK Seamless Integration ---
 
   applyEditCommand(command: RuntimeEditCommand): RuntimeEditDispatchOutcome {
+    if (this.busy) return this.dispatchEditCommand(command);
+    const before = this.snapshot();
+    try {
+      this.busy = true;
+      return deepCloneJson(this.dispatchEditCommand(command, true));
+    } catch (error) {
+      this.busy = false;
+      this.restoreCheckpoint(before, true);
+      this.documentRevision = before.documentRevision;
+      this.activeRuntimeRevision = before.activeRuntimeRevision;
+      return {
+        result: { status: "rejected", operationId: command.operationId, rejectionCode: "INVALID_PATCH_VALUE", reason: String(error), impactScope: "unknown", documentRevision: this.documentRevision, requiresBuild: false, applyPolicy: command.applyPolicy ?? "live" },
+        ack: { ok: false, operationId: command.operationId, appliedRevision: this.documentRevision, appliedProps: {}, applyPolicy: command.applyPolicy ?? "live", error: String(error) },
+      };
+    } finally { this.busy = false; }
+  }
+
+  private dispatchEditCommand(command: RuntimeEditCommand, internal = false): RuntimeEditDispatchOutcome {
     this.assertLoaded();
 
     const reject = (
@@ -1225,7 +1411,7 @@ export class RuntimeSession {
         ack: {
           ok: false,
           operationId: command.operationId,
-          appliedRevision: this.activeRuntimeRevision,
+          appliedRevision: this.documentRevision,
           ...(entityId ? { entityId } : {}),
           appliedProps: {},
           applyPolicy: requestedPolicy,
@@ -1240,6 +1426,16 @@ export class RuntimeSession {
         `Stale projectSessionEpoch ${command.projectSessionEpoch}; expected ${this.projectSessionEpoch}`,
       );
     }
+    if (this.busy && !internal) return reject("READ_ONLY_MODE", "Edit cannot run inside a runtime callback");
+    // Undo records and response objects must never retain caller-owned references.
+    command = deepCloneJson(command);
+    if (!command.operationId?.trim() || command.operationId.length > 128 ||
+        !Number.isSafeInteger(command.projectSessionEpoch) || command.projectSessionEpoch < 0 ||
+        !Number.isSafeInteger(command.expectedDocumentRevision) || command.expectedDocumentRevision < 0 ||
+        (command.applyPolicy !== undefined && !["live", "next_restart"].includes(command.applyPolicy)) ||
+        !["chat", "slider", "stage_direct", "inspector", "undo_redo"].includes(command.source) ||
+        !["param", "entity_prop", "asset_slot", "camera", "material", "transform"].includes(command.target.kind) ||
+        !command.patch || typeof command.patch !== "object" || Array.isArray(command.patch)) return reject("INVALID_PATCH_VALUE", "Invalid EditCommand envelope");
     if (this.enforceRevision && command.expectedDocumentRevision !== this.documentRevision) {
       return reject(
         "REVISION_CONFLICT",
@@ -1248,11 +1444,12 @@ export class RuntimeSession {
     }
 
     const patchEntries = Object.entries(command.patch ?? {});
-    if (patchEntries.length === 0) {
+    if (patchEntries.length === 0 || patchEntries.length > 32) {
       return reject("INVALID_PATCH_VALUE", "EditCommand patch cannot be empty");
     }
-    for (const [k] of patchEntries) {
-      if (!k.trim() || FORBIDDEN_KEYS.has(k)) {
+    for (const [k, value] of patchEntries) {
+      if (!k.trim() || k.length > 80 || FORBIDDEN_KEYS.has(k) ||
+          !(value === null || typeof value === "boolean" || (typeof value === "number" && Number.isFinite(value)) || (typeof value === "string" && value.length <= 512))) {
         return reject("INVALID_PATCH_VALUE", `Forbidden patch key "${k}"`);
       }
     }
@@ -1261,8 +1458,8 @@ export class RuntimeSession {
 
     // Case A: Declared Parameter patch (including artRecipeId live family switch)
     if (target.kind === "param") {
-      const normalizedPatch: Record<string, RuntimeEditablePropValue> = {};
-      const inversePatch: Record<string, RuntimeEditablePropValue> = {};
+      const normalizedPatch: Record<string, RuntimeEditablePropValue> = Object.create(null);
+      const inversePatch: Record<string, RuntimeEditablePropValue> = Object.create(null);
       let effectivePolicy: RuntimeEditApplyPolicy = command.applyPolicy ?? "live";
 
       for (const [key, rawVal] of patchEntries) {
@@ -1370,7 +1567,7 @@ export class RuntimeSession {
         ack: {
           ok: true,
           operationId: command.operationId,
-          appliedRevision: this.activeRuntimeRevision,
+          appliedRevision: this.documentRevision,
           appliedProps: { ...normalizedPatch },
           applyPolicy: effectivePolicy,
         },
@@ -1383,8 +1580,8 @@ export class RuntimeSession {
       if (!slot) {
         return reject("UNDECLARED_TARGET", `Unknown asset slot "${target.slotId}"`, "asset_slot");
       }
-      const normalizedPatch: Record<string, RuntimeEditablePropValue> = {};
-      const inversePatch: Record<string, RuntimeEditablePropValue> = {};
+      const normalizedPatch: Record<string, RuntimeEditablePropValue> = Object.create(null);
+      const inversePatch: Record<string, RuntimeEditablePropValue> = Object.create(null);
       for (const [k, v] of patchEntries) {
         if (k !== "adoptedPath" && k !== "adoptedHash") {
           return reject("UNDECLARED_PROP", `Undeclared asset_slot prop "${k}"`, "asset_slot");
@@ -1395,20 +1592,21 @@ export class RuntimeSession {
         normalizedPatch[k] = v.trim();
         inversePatch[k] = slot[k];
       }
-      const nextSlot: RuntimeAssetSlotEntry = {
-        ...slot,
-        ...(typeof normalizedPatch.adoptedPath === "string"
-          ? { adoptedPath: normalizedPatch.adoptedPath }
-          : {}),
-        ...(typeof normalizedPatch.adoptedHash === "string"
-          ? { adoptedHash: normalizedPatch.adoptedHash }
-          : {}),
-      };
-      this.assetSlots.set(target.slotId, nextSlot);
+      const previous = this.pendingRestartAssetSlots.get(target.slotId) ?? slot;
+      for (const [key] of patchEntries) inversePatch[key] = previous[key as "adoptedPath" | "adoptedHash"];
+      const mergedSlot = { ...previous, ...normalizedPatch } as RuntimeAssetSlotEntry;
+      if (Object.entries(normalizedPatch).every(([key, value]) => Object.is(previous[key as "adoptedPath" | "adoptedHash"], value))) {
+        return reject("NO_OP", "Asset patch produced no change", "asset_slot");
+      }
       this.documentRevision += 1;
       const effectivePolicy: RuntimeEditApplyPolicy = command.applyPolicy ?? "live";
       if (effectivePolicy === "live") {
+        this.assetSlots.set(target.slotId, mergedSlot);
+        this.pendingRestartAssetSlots.delete(target.slotId);
         this.activeRuntimeRevision = this.documentRevision;
+      } else {
+        if (mergedSlot.adoptedPath === slot.adoptedPath && mergedSlot.adoptedHash === slot.adoptedHash) this.pendingRestartAssetSlots.delete(target.slotId);
+        else this.pendingRestartAssetSlots.set(target.slotId, mergedSlot);
       }
       const inverseCommand: RuntimeEditCommand = {
         operationId: `inv-${command.operationId}`,
@@ -1441,7 +1639,7 @@ export class RuntimeSession {
         ack: {
           ok: true,
           operationId: command.operationId,
-          appliedRevision: this.activeRuntimeRevision,
+          appliedRevision: this.documentRevision,
           ...(target.entityId ? { entityId: target.entityId } : {}),
           appliedProps: { ...normalizedPatch },
           applyPolicy: effectivePolicy,
@@ -1461,9 +1659,10 @@ export class RuntimeSession {
       return reject("UNDECLARED_TARGET", `Unknown runtime entity "${entityId}"`, "object_prop");
     }
 
-    const normalizedPatch: Record<string, RuntimeEditablePropValue> = {};
-    const inversePatch: Record<string, RuntimeEditablePropValue> = {};
+    const normalizedPatch: Record<string, RuntimeEditablePropValue> = Object.create(null);
+    const inversePatch: Record<string, RuntimeEditablePropValue> = Object.create(null);
     let effectivePolicy: RuntimeEditApplyPolicy = command.applyPolicy ?? "live";
+    const tuningKeys = this.document?.entities?.find((entity) => entity.entityId === entityId)?.tuningKeys ?? [];
 
     for (const [key, rawVal] of patchEntries) {
       const spec = specMap.get(key);
@@ -1494,6 +1693,13 @@ export class RuntimeSession {
       if (spec.applyPolicy === "next_restart") {
         effectivePolicy = "next_restart";
       }
+      if (tuningKeys.includes(key)) {
+        const paramSpec = this.paramSpecs.get(key)!;
+        const checked = sanitizeValueForSpec(normalizedPatch[key]!, paramSpec);
+        if (!checked.ok) return reject("INVALID_PATCH_VALUE", `Invalid bound parameter "${key}"`, "object_prop");
+        normalizedPatch[key] = checked.value;
+        if (paramSpec.applyPolicy === "next_restart") effectivePolicy = "next_restart";
+      }
       inversePatch[key] = docMap.get(key) ?? spec.defaultValue ?? null;
     }
 
@@ -1514,16 +1720,17 @@ export class RuntimeSession {
       for (const [k, v] of Object.entries(normalizedPatch)) {
         activeMap.set(k, v);
         pendingMap?.delete(k);
-        if (k === "artRecipeId" && typeof v === "string") {
+        if (k === "artRecipeId" && tuningKeys.includes(k) && typeof v === "string") {
           this.artRecipe = coerceBoundArtRecipe(v);
         }
       }
       this.notifyModulesEntityPatch(entityId, normalizedPatch);
       // Mirror any prop key that also exists as a declared live parameter
-      const mirroredParams: Record<string, RuntimeEditablePropValue> = {};
+      const mirroredParams: Record<string, RuntimeEditablePropValue> = Object.create(null);
       for (const [k, v] of Object.entries(normalizedPatch)) {
-        const paramSpec = this.paramSpecs.get(k);
-        if (paramSpec && paramSpec.applyPolicy !== "next_restart") {
+      const paramSpec = this.paramSpecs.get(k);
+        if (paramSpec && paramSpec.applyPolicy !== "next_restart" &&
+            tuningKeys.includes(k)) {
           this.activeParams.set(k, v);
           this.documentParams.set(k, v);
           mirroredParams[k] = v;
@@ -1541,6 +1748,11 @@ export class RuntimeSession {
           pendingMap.delete(k);
         } else {
           pendingMap.set(k, v);
+        }
+        if (tuningKeys.includes(k)) {
+          this.documentParams.set(k, v);
+          if (Object.is(this.activeParams.get(k), v)) this.pendingRestartParams.delete(k);
+          else this.pendingRestartParams.set(k, v);
         }
       }
       if (pendingMap.size > 0) {
@@ -1583,7 +1795,7 @@ export class RuntimeSession {
       ack: {
         ok: true,
         operationId: command.operationId,
-        appliedRevision: this.activeRuntimeRevision,
+        appliedRevision: this.documentRevision,
         entityId,
         appliedProps: { ...normalizedPatch },
         applyPolicy: effectivePolicy,
@@ -1601,7 +1813,7 @@ export class RuntimeSession {
     });
     if (outcome.result.status === "accepted") {
       this.redoStack.push(entry);
-    }
+    } else this.undoStack.push(entry);
     return outcome;
   }
 
@@ -1615,7 +1827,7 @@ export class RuntimeSession {
     });
     if (outcome.result.status === "accepted") {
       this.undoStack.push(entry);
-    }
+    } else this.redoStack.push(entry);
     return outcome;
   }
 
@@ -1626,9 +1838,12 @@ export class RuntimeSession {
     for (const modId of this.moduleOrder) {
       const mod = this.modules.get(modId)!;
       if (!mod.onParamChange) continue;
+      const keys = new Set(mod.contract.declaredParameters.map((spec) => spec.key));
+      const ownedPatch = Object.fromEntries(Object.entries(patch).filter(([key]) => keys.has(key)));
+      if (Object.keys(ownedPatch).length === 0) continue;
       const prevState = this.moduleStates.get(modId);
-      const nextState = mod.onParamChange(prevState, patch, applyPolicy);
-      this.moduleStates.set(modId, nextState);
+      const nextState = mod.onParamChange(deepCloneJson(prevState), deepCloneJson(ownedPatch), applyPolicy);
+      this.moduleStates.set(modId, deepCloneJson(nextState));
     }
   }
 
@@ -1640,8 +1855,8 @@ export class RuntimeSession {
       const mod = this.modules.get(modId)!;
       if (!mod.onEntityPatch) continue;
       const prevState = this.moduleStates.get(modId);
-      const nextState = mod.onEntityPatch(prevState, entityId, patch);
-      this.moduleStates.set(modId, nextState);
+      const nextState = mod.onEntityPatch(deepCloneJson(prevState), entityId, deepCloneJson(patch));
+      this.moduleStates.set(modId, deepCloneJson(nextState));
     }
   }
 
@@ -1651,6 +1866,8 @@ export class RuntimeSession {
     nextModule: RuntimeBehaviorModule<TNextState, RuntimeGameDocument, RuntimeViewContext>,
   ): RuntimeHotSwapResult {
     this.assertLoaded();
+    if (this.busy) return { status: "restart_required", moduleId: nextModule.contract.id, reason: "Hot swap must run between runtime callbacks", activeVersionPreserved: true };
+    nextModule = this.captureModule(nextModule);
     const modId = nextModule.contract.id;
     const current = this.modules.get(modId);
     if (!current) {
@@ -1665,7 +1882,7 @@ export class RuntimeSession {
 
     // ADR-003 Escape Hatch: opaque_unknown modules NEVER hot-swap; always conservative restart!
     if (
-      current.contract.capabilityMode === "opaque_unknown" ||
+      !this.getVerificationPolicy().allowHotSwap ||
       nextModule.contract.capabilityMode === "opaque_unknown"
     ) {
       this.pendingRestartModules.set(modId, nextModule);
@@ -1680,10 +1897,17 @@ export class RuntimeSession {
     }
 
     const oldState = this.moduleStates.get(modId);
-    const oldSnapshot = deepCloneJson(current.snapshot(oldState));
     const oldSchemaVersion = current.contract.stateSchemaVersion;
 
     try {
+      this.busy = true;
+      const nextRegistry = this.prepareParameterRegistry(this.moduleOrder.map((id) => id === modId ? nextModule : this.modules.get(id)!));
+      for (const spec of nextRegistry.values()) {
+        const value = this.activeParams.get(spec.key);
+        const checked = value === undefined ? null : sanitizeValueForSpec(value, spec);
+        if (checked && (!checked.ok || !Object.is(checked.value, value))) throw new Error(`Parameter "${spec.key}" requires restart under its new declaration`);
+      }
+      const oldSnapshot = deepCloneJson(current.snapshot(deepCloneJson(oldState)));
       const migrated = nextModule.migrate(oldSnapshot, oldSchemaVersion);
       if (isRuntimeMigrationRestartRequired(migrated)) {
         // Safely preserve the active live module & state untouched!
@@ -1699,17 +1923,13 @@ export class RuntimeSession {
       }
 
       // Migration succeeded at tick boundary: swap in the new module cleanly!
+      const capturedState = deepCloneJson(migrated);
       this.modules.set(modId, nextModule);
-      this.moduleStates.set(modId, migrated);
+      this.moduleStates.set(modId, capturedState);
       this.pendingRestartModules.delete(modId);
-      for (const spec of nextModule.contract.declaredParameters) {
-        this.paramSpecs.set(spec.key, spec);
-        if (!this.activeParams.has(spec.key)) {
-          this.activeParams.set(spec.key, spec.defaultValue);
-          this.documentParams.set(spec.key, spec.defaultValue);
-        }
-      }
-      this.activeRuntimeRevision += 1;
+      this.commitParameterRegistry(nextRegistry);
+      this.documentRevision += 1;
+      this.activeRuntimeRevision = this.documentRevision;
       return {
         status: "migrated",
         moduleId: modId,
@@ -1728,6 +1948,8 @@ export class RuntimeSession {
         reason: error instanceof Error ? `Migration threw: ${error.message}` : "Migration failed unexpectedly",
         activeVersionPreserved: true,
       };
+    } finally {
+      this.busy = false;
     }
   }
 
@@ -1738,6 +1960,14 @@ export class RuntimeSession {
     fixedDt = this.fixedDt,
   ): RuntimeStepResult {
     this.assertLoaded();
+    if (this.busy) throw new Error("Cannot step during a runtime callback");
+    for (const action of actionsAtTick) {
+      if (!action.actionId?.trim() || !Number.isFinite(action.value) ||
+          (action.x !== undefined && !Number.isFinite(action.x)) ||
+          (action.y !== undefined && !Number.isFinite(action.y))) throw new Error("Invalid semantic input action");
+    }
+    this.busy = true;
+    try {
     const dt =
       Number.isFinite(fixedDt) && fixedDt > 0 ? Math.max(0.0001, Math.min(0.1, fixedDt)) : this.fixedDt;
 
@@ -1749,17 +1979,17 @@ export class RuntimeSession {
       this.effects.noteInputActivity(this.tick);
     }
 
-    const stepCtx = this.createStepContext();
+    const stepCtx = { ...this.createStepContext(), fixedDt: dt };
     const tickEvents: RuntimeSimulationEvent[] = [];
 
     for (const modId of this.moduleOrder) {
       const mod = this.modules.get(modId)!;
       const prevState = this.moduleStates.get(modId);
-      const out = mod.step(prevState, normalizedActions, dt, stepCtx);
-      this.moduleStates.set(modId, out.state);
+      const out = this.callSimulation(() => mod.step(deepCloneJson(prevState), deepCloneJson(normalizedActions), dt, stepCtx));
+      this.moduleStates.set(modId, deepCloneJson(out.state));
       for (const rawEv of out.events) {
         const ev: RuntimeSimulationEvent = {
-          ...rawEv,
+          ...deepCloneJson(rawEv),
           tick: this.tick,
           sourceModuleId: rawEv.sourceModuleId ?? modId,
           channel: rawEv.channel ?? "gameplay",
@@ -1775,6 +2005,9 @@ export class RuntimeSession {
       events: tickEvents,
       diagnostics: this.getDiagnostics(),
     };
+    } finally {
+      this.busy = false;
+    }
   }
 
   // --- Decoupled Presenter Pass (Read-Only State + Interpolation) ---
@@ -1784,47 +2017,51 @@ export class RuntimeSession {
     overrides?: { readonly emitPresenterCue?: (cue: RuntimeSimulationEvent) => void },
   ): void {
     this.assertLoaded();
+    if (this.busy) throw new Error("Cannot present during a runtime callback");
+    this.busy = true;
+    try {
     const alpha = Number.isFinite(interpolation) ? Math.max(0, Math.min(1, interpolation)) : 1;
     const viewContext: RuntimeViewContext = {
       tick: this.tick,
       elapsedSec: this.elapsedSec,
       interpolation: alpha,
       ...(this.artRecipe ? { artRecipeId: this.artRecipe.id } : {}),
-      artRecipe: this.artRecipe,
+      artRecipe: this.getArtRecipe(),
       emitPresenterCue:
         overrides?.emitPresenterCue ??
         ((cue) => {
-          this.effects.emit({ ...cue, tick: this.tick });
+          this.effects.emit({ ...cue, tick: this.tick }, false);
         }),
     };
 
-    const readonlyMap: Record<string, Readonly<unknown>> = {};
+    const readonlyMap: Record<string, Readonly<unknown>> = Object.create(null);
     for (const modId of this.moduleOrder) {
       const mod = this.modules.get(modId)!;
       const state = this.moduleStates.get(modId);
-      const readonlyState = this.freezePresenterState ? deepFreezeView(state) : (state as Readonly<unknown>);
+      const readonlyState = this.freezePresenterState ? deepFreezeView(state) : deepCloneJson(state);
       readonlyMap[modId] = readonlyState;
       mod.present(readonlyState, alpha, viewContext);
     }
     for (const presenter of this.presenters) {
       presenter(readonlyMap, alpha, viewContext);
     }
+    } finally { this.busy = false; }
   }
 
   // --- Snapshot / Restore / Restart ---
 
   snapshot(): RuntimeSessionSnapshot {
     this.assertLoaded();
-    const moduleSnapshots: Record<string, RuntimeVersionedModuleState> = {};
+    const moduleSnapshots: Record<string, RuntimeVersionedModuleState> = Object.create(null);
     for (const modId of this.moduleOrder) {
       const mod = this.modules.get(modId)!;
-      moduleSnapshots[modId] = deepCloneJson(mod.snapshot(this.moduleStates.get(modId)));
+      moduleSnapshots[modId] = deepCloneJson(mod.snapshot(deepCloneJson(this.moduleStates.get(modId))));
     }
-    const entityProps: Record<string, Record<string, RuntimeEditablePropValue>> = {};
+    const entityProps: Record<string, Record<string, RuntimeEditablePropValue>> = Object.create(null);
     for (const [eid, map] of this.activeEntityProps) {
       entityProps[eid] = Object.fromEntries(map.entries());
     }
-    const pendingRestartEntities: Record<string, Record<string, RuntimeEditablePropValue>> = {};
+    const pendingRestartEntities: Record<string, Record<string, RuntimeEditablePropValue>> = Object.create(null);
     for (const [eid, map] of this.pendingRestartEntities) {
       pendingRestartEntities[eid] = Object.fromEntries(map.entries());
     }
@@ -1850,17 +2087,53 @@ export class RuntimeSession {
         ...effectsState,
         bufferedInputHits: this.input.getBufferedInputHits(),
       },
+      documentParams: Object.fromEntries(this.documentParams),
+      documentEntityProps: Object.fromEntries([...this.documentEntityProps].map(([id, props]) => [id, Object.fromEntries(props)])),
+      assetSlots: deepCloneJson([...this.assetSlots.values()]),
+      pendingRestartAssetSlots: deepCloneJson([...this.pendingRestartAssetSlots.values()]),
+      moduleContracts: deepCloneJson(this.moduleOrder.map((id) => this.modules.get(id)!.contract)),
+      pendingModuleContracts: deepCloneJson([...this.pendingRestartModules.values()].map((mod) => mod.contract)),
+      undoStack: deepCloneJson(this.undoStack),
+      redoStack: deepCloneJson(this.redoStack),
     };
   }
 
   restore(snapshot: RuntimeSessionSnapshot): void {
+    this.restoreCheckpoint(snapshot, false);
+  }
+
+  private restoreCheckpoint(snapshot: RuntimeSessionSnapshot, exactRevision: boolean): void {
     this.assertLoaded();
+    if (this.busy) throw new Error("Cannot restore during a runtime callback");
+    if (snapshot.projectId !== this.document!.projectId || snapshot.schemaVersion !== 1) throw new Error("Snapshot project/schema mismatch");
+    snapshot = deepCloneJson(snapshot);
+    if (![snapshot.tick, snapshot.documentRevision, snapshot.activeRuntimeRevision].every((value) => Number.isSafeInteger(value) && value >= 0) ||
+        !Number.isSafeInteger(snapshot.seed) || !Number.isInteger(snapshot.rngState) ||
+        !Number.isFinite(snapshot.elapsedSec) || snapshot.elapsedSec < 0) throw new Error("Invalid snapshot clock/revision/RNG metadata");
+    if (snapshot.moduleContracts && contractSignature(snapshot.moduleContracts) !== contractSignature(this.moduleOrder.map((id) => this.modules.get(id)!.contract))) throw new Error("Snapshot module versions differ; migration required");
+    if (snapshot.pendingModuleContracts && contractSignature(snapshot.pendingModuleContracts) !== contractSignature([...this.pendingRestartModules.values()].map((mod) => mod.contract))) throw new Error("Snapshot pending modules differ");
+    const states = new Map<string, unknown>();
+    this.busy = true;
+    try { for (const id of this.moduleOrder) {
+      const mod = this.modules.get(id)!;
+      const snap = snapshot.moduleSnapshots[id];
+      if (!snap || snap.moduleId !== id || snap.schemaVersion !== mod.contract.stateSchemaVersion) throw new Error(`Snapshot module/schema mismatch: ${id}`);
+      states.set(id, deepCloneJson(mod.restore(deepCloneJson(snap))));
+    } } finally { this.busy = false; }
+    const documentChanged = contractSignature([
+      Object.fromEntries(this.documentParams), Object.fromEntries([...this.documentEntityProps].map(([id, props]) => [id, Object.fromEntries(props)])),
+      [...this.assetSlots.values()], [...this.pendingRestartAssetSlots.values()],
+    ]) !== contractSignature([
+      snapshot.documentParams ?? { ...snapshot.paramValues, ...snapshot.pendingRestartParams }, snapshot.documentEntityProps ?? snapshot.entityProps,
+      snapshot.assetSlots ?? this.document!.assetSlots ?? [], snapshot.pendingRestartAssetSlots ?? [],
+    ]);
     this.tick = snapshot.tick;
     this.elapsedSec = snapshot.elapsedSec;
     this.seed = snapshot.seed;
     this.rng.setState(snapshot.rngState);
-    this.documentRevision = snapshot.documentRevision;
-    this.activeRuntimeRevision = snapshot.activeRuntimeRevision;
+    const revisionFloor = this.documentRevision;
+    this.documentRevision = exactRevision ? snapshot.documentRevision : Math.max(revisionFloor, snapshot.documentRevision) + (documentChanged ? 1 : 0);
+    this.activeRuntimeRevision = exactRevision ? snapshot.activeRuntimeRevision : Math.max(this.activeRuntimeRevision, snapshot.activeRuntimeRevision, documentChanged ? this.documentRevision : 0);
     this.artRecipe = snapshot.artRecipeId ? coerceBoundArtRecipe(snapshot.artRecipeId) : null;
 
     this.activeParams.clear();
@@ -1871,6 +2144,7 @@ export class RuntimeSession {
     for (const [k, v] of Object.entries(snapshot.pendingRestartParams)) {
       this.pendingRestartParams.set(k, v);
     }
+    this.activeEntityProps.clear();
     for (const [eid, props] of Object.entries(snapshot.entityProps)) {
       this.activeEntityProps.set(eid, new Map(Object.entries(props)));
     }
@@ -1878,22 +2152,31 @@ export class RuntimeSession {
     for (const [eid, props] of Object.entries(snapshot.pendingRestartEntities)) {
       this.pendingRestartEntities.set(eid, new Map(Object.entries(props)));
     }
-    this.input.restoreBuffer(snapshot.bufferedActions);
+    this.input.restoreBuffer(snapshot.bufferedActions, snapshot.tick);
     this.input.setBufferedInputHits(snapshot.effectsState.bufferedInputHits);
     this.effects.restoreState(snapshot.effectsState);
 
-    for (const modId of this.moduleOrder) {
-      const mod = this.modules.get(modId)!;
-      const modSnap = snapshot.moduleSnapshots[modId];
-      if (!modSnap) {
-        throw new Error(`Snapshot is missing state for loaded module "${modId}"`);
-      }
-      this.moduleStates.set(modId, mod.restore(deepCloneJson(modSnap)));
-    }
+    this.documentParams.clear();
+    for (const [k, v] of Object.entries(snapshot.documentParams ?? { ...snapshot.paramValues, ...snapshot.pendingRestartParams })) this.documentParams.set(k, v);
+    this.documentEntityProps.clear();
+    for (const [id, props] of Object.entries(snapshot.documentEntityProps ?? snapshot.entityProps)) this.documentEntityProps.set(id, new Map(Object.entries(props)));
+    this.assetSlots.clear();
+    for (const slot of snapshot.assetSlots ?? this.document!.assetSlots ?? []) this.assetSlots.set(slot.slotId, slot);
+    this.pendingRestartAssetSlots.clear();
+    for (const slot of snapshot.pendingRestartAssetSlots ?? []) this.pendingRestartAssetSlots.set(slot.slotId, slot);
+    this.undoStack.splice(0, this.undoStack.length, ...snapshot.undoStack ?? []);
+    this.redoStack.splice(0, this.redoStack.length, ...snapshot.redoStack ?? []);
+    this.moduleStates.clear();
+    for (const [id, state] of states) this.moduleStates.set(id, state);
   }
 
   restart(options?: { readonly seed?: number }): RuntimeSessionSnapshot {
     this.assertLoaded();
+    if (this.busy) throw new Error("Cannot restart during a runtime callback");
+    const candidates = new Map(this.modules);
+    for (const [id, module] of this.pendingRestartModules) candidates.set(id, module);
+    const nextRegistry = this.prepareParameterRegistry([...candidates.values()]);
+    const changesModules = this.pendingRestartModules.size > 0;
     if (typeof options?.seed === "number" && Number.isSafeInteger(options.seed)) {
       this.seed = options.seed;
     }
@@ -1932,6 +2215,10 @@ export class RuntimeSession {
       }
     }
     this.pendingRestartModules.clear();
+    this.commitParameterRegistry(nextRegistry);
+    if (changesModules) this.documentRevision += 1;
+    for (const [id, slot] of this.pendingRestartAssetSlots) this.assetSlots.set(id, slot);
+    this.pendingRestartAssetSlots.clear();
 
     this.tick = 0;
     this.elapsedSec = 0;
@@ -1941,9 +2228,10 @@ export class RuntimeSession {
     this.effects.reset();
 
     const initCtx = this.createInitContext();
+    this.moduleStates.clear();
     for (const modId of this.moduleOrder) {
       const mod = this.modules.get(modId)!;
-      this.moduleStates.set(modId, mod.init(initCtx, this.document!));
+      this.moduleStates.set(modId, deepCloneJson(this.callSimulation(() => mod.init(initCtx, deepCloneJson(this.document!)))));
     }
 
     return this.snapshot();
@@ -1972,9 +2260,10 @@ export class RuntimeSession {
       paramValues: deepCloneJson(snap.paramValues),
       entityProps: deepCloneJson(snap.entityProps),
       moduleSnapshots: deepCloneJson(snap.moduleSnapshots),
+      sessionSnapshot: deepCloneJson(snap),
     };
-    this.bookmarks.set(id, bookmark);
-    return bookmark;
+    this.bookmarks.set(id, deepCloneJson(bookmark));
+    return deepCloneJson(bookmark);
   }
 
   getBookmark(bookmarkId: string): RuntimeReplayBookmark | undefined {
@@ -1993,6 +2282,9 @@ export class RuntimeSession {
     options: RuntimeReplayOptions = {},
   ): RuntimeReplayResult {
     this.assertLoaded();
+    if (!Number.isSafeInteger(actionTrace.totalTicks) || actionTrace.totalTicks < 0 || actionTrace.totalTicks > 100_000 ||
+        actionTrace.events.length > 20_000 || !Number.isFinite(actionTrace.fixedDt) || actionTrace.fixedDt <= 0 || actionTrace.fixedDt > 0.1 || actionTrace.seed !== bookmark.seed) throw new Error("Invalid replay trace or seed mismatch");
+    if (!this.getVerificationPolicy().allowDeterministicReplay) throw new Error("opaque_unknown modules cannot be deterministically replayed");
 
     // Run replay in a fresh isolated twin session using the exact same document and modules.
     const twin = new RuntimeSession({
@@ -2002,7 +2294,11 @@ export class RuntimeSession {
       freezePresenterState: false,
     });
     const loadedModules = this.moduleOrder.map((id) => this.modules.get(id)!);
-    twin.load(this.document!, loadedModules);
+    // Initialize registries without invoking module init (which can own presentation resources).
+    const registryModules = loadedModules.map((mod) => ({ ...mod, init: () => mod.restore(deepCloneJson(bookmark.moduleSnapshots[mod.contract.id]!)) }));
+    twin.load({ ...this.document!, paramValues: {}, behaviorModules: [] }, registryModules);
+    for (const mod of loadedModules) twin.modules.set(mod.contract.id, mod);
+    for (const [id, mod] of this.pendingRestartModules) twin.pendingRestartModules.set(id, mod);
 
     const bookmarkSnapshot: RuntimeSessionSnapshot = {
       schemaVersion: 1,
@@ -2031,10 +2327,10 @@ export class RuntimeSession {
         pendingInputTick: null,
       },
     };
-    twin.restore(bookmarkSnapshot);
+    twin.restoreCheckpoint(bookmark.sessionSnapshot ?? bookmarkSnapshot, true);
 
     if (options.artRecipeId) {
-      twin.applyEditCommand({
+      const outcome = twin.applyEditCommand({
         operationId: "replay-art-override",
         projectSessionEpoch: this.projectSessionEpoch,
         expectedDocumentRevision: twin.getDocumentRevision(),
@@ -2043,6 +2339,7 @@ export class RuntimeSession {
         applyPolicy: "live",
         source: "inspector",
       });
+      if (!outcome.ack.ok && outcome.result.rejectionCode !== "NO_OP") throw new Error(outcome.result.reason);
     }
     if (options.paramOverrides && Object.keys(options.paramOverrides).length > 0) {
       const outcome = twin.applyEditCommand({
@@ -2054,23 +2351,13 @@ export class RuntimeSession {
         applyPolicy: "live",
         source: "slider",
       });
-      // For A/B replay overrides on next_restart parameters, promote them immediately into the twin's active params.
-      if (outcome.result.status === "accepted" && outcome.result.applyPolicy === "next_restart") {
-        const promoted: Record<string, RuntimeEditablePropValue> = {};
-        for (const [k, v] of twin.pendingRestartParams) {
-          twin.activeParams.set(k, v);
-          promoted[k] = v;
-        }
-        twin.pendingRestartParams.clear();
-        if (Object.keys(promoted).length > 0) {
-          twin.notifyModulesParamChange(promoted, "live");
-        }
-      }
+      if (!outcome.ack.ok && outcome.result.rejectionCode !== "NO_OP") throw new Error(outcome.result.reason);
+      if (outcome.result.applyPolicy === "next_restart") throw new Error("Replay override requires restart; capture a new bookmark after restart");
     }
     if (options.entityPropOverrides) {
       for (const [entityId, patch] of Object.entries(options.entityPropOverrides)) {
         if (Object.keys(patch).length === 0) continue;
-        twin.applyEditCommand({
+        const outcome = twin.applyEditCommand({
           operationId: `replay-entity-${entityId}`,
           projectSessionEpoch: this.projectSessionEpoch,
           expectedDocumentRevision: twin.getDocumentRevision(),
@@ -2079,13 +2366,16 @@ export class RuntimeSession {
           applyPolicy: "live",
           source: "inspector",
         });
+        if (!outcome.ack.ok && outcome.result.rejectionCode !== "NO_OP") throw new Error(outcome.result.reason);
+        if (outcome.result.applyPolicy === "next_restart") throw new Error("Replay entity override requires restart");
       }
     }
 
     // Group trace events by relative tick offset (or absolute tick >= bookmark.tick)
     const eventsByStep = new Map<number, RuntimeInputActionFrameEvent[]>();
     for (const ev of actionTrace.events) {
-      const stepIdx = ev.tick >= bookmark.tick ? ev.tick - bookmark.tick : ev.tick;
+      // Traces use absolute session ticks, including recordings started mid-run.
+      const stepIdx = ev.tick - bookmark.tick;
       if (stepIdx < 1 || stepIdx > actionTrace.totalTicks) continue;
       const bucket = eventsByStep.get(stepIdx) ?? [];
       bucket.push(ev);
@@ -2116,12 +2406,12 @@ export class RuntimeSession {
 
   getDiagnostics(): RuntimeFeelDiagnostics {
     const policy = this.getVerificationPolicy();
-    const moduleMetrics: Record<string, Record<string, number | string | boolean>> = {};
+    const moduleMetrics: Record<string, Record<string, number | string | boolean>> = Object.create(null);
     for (const modId of this.moduleOrder) {
       const mod = this.modules.get(modId)!;
       if (!mod.getDiagnostics) continue;
-      const raw = mod.getDiagnostics(this.moduleStates.get(modId));
-      const clean: Record<string, number | string | boolean> = {};
+      const raw = mod.getDiagnostics(deepCloneJson(this.moduleStates.get(modId)));
+      const clean: Record<string, number | string | boolean> = Object.create(null);
       for (const [k, v] of Object.entries(raw)) {
         if (typeof v === "boolean" || typeof v === "string") {
           clean[k] = v;
@@ -2132,7 +2422,7 @@ export class RuntimeSession {
       moduleMetrics[modId] = clean;
     }
 
-    let pendingRestartEdits = this.pendingRestartParams.size;
+    let pendingRestartEdits = this.pendingRestartParams.size + this.pendingRestartAssetSlots.size;
     for (const map of this.pendingRestartEntities.values()) {
       pendingRestartEdits += map.size;
     }
@@ -2165,7 +2455,7 @@ export function compareFeelReplays(
   baseline: RuntimeReplayResult,
   variant: RuntimeReplayResult,
 ): FeelReplayComparison {
-  const metricDeltas: Record<string, Record<string, number>> = {};
+  const metricDeltas: Record<string, Record<string, number>> = Object.create(null);
   const moduleIds = new Set([
     ...Object.keys(baseline.diagnostics.moduleMetrics),
     ...Object.keys(variant.diagnostics.moduleMetrics),
@@ -2173,7 +2463,7 @@ export function compareFeelReplays(
   for (const modId of moduleIds) {
     const bMetrics = baseline.diagnostics.moduleMetrics[modId] ?? {};
     const vMetrics = variant.diagnostics.moduleMetrics[modId] ?? {};
-    const deltas: Record<string, number> = {};
+    const deltas: Record<string, number> = Object.create(null);
     const keys = new Set([...Object.keys(bMetrics), ...Object.keys(vMetrics)]);
     for (const key of keys) {
       const bv = bMetrics[key];
@@ -2187,7 +2477,7 @@ export function compareFeelReplays(
     }
   }
 
-  const eventCountDeltas: Record<string, number> = {};
+  const eventCountDeltas: Record<string, number> = Object.create(null);
   const eventKinds = new Set([
     ...Object.keys(baseline.diagnostics.eventCounts),
     ...Object.keys(variant.diagnostics.eventCounts),
@@ -2240,7 +2530,7 @@ export function createLegacyHookBehaviorModule(
   options: LegacyHookModuleOptions,
 ): RuntimeBehaviorModule<LegacyHookState> {
   const id = options.id?.trim() || "legacy-imperative-hook";
-  return {
+  return markOpaqueRuntimeModule({
     contract: {
       id,
       version: options.version ?? "1.0.0-legacy",
@@ -2295,5 +2585,5 @@ export function createLegacyHookBehaviorModule(
     getDiagnostics() {
       return options.getMetrics?.() ?? {};
     },
-  };
+  });
 }
