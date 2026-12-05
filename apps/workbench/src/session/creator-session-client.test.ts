@@ -65,6 +65,31 @@ function makeSessionSnapshot(overrides?: Partial<CreatorSessionSnapshot>): Creat
 }
 
 describe("Workbench Phase 1 CreatorSessionClient & explicit stage bindings", () => {
+  it("queues saving after pending edits and returns an explicit checkpoint failure", async () => {
+    const snapshot = makeSessionSnapshot();
+    let finish!: () => void;
+    const heldEdit = new Promise<void>(resolve => { finish = resolve; });
+    const desktop = {
+      getCreatorSessionState: vi.fn(async () => snapshot),
+      dispatchEditCommand: vi.fn(async () => { await heldEdit; return { snapshot, result: {
+        status: "accepted", operationId: "one", normalizedPatch: { turnRate: 4 }, documentRevision: 1,
+        impactScope: "declared_param", requiresBuild: false, applyPolicy: "live",
+      } }; }),
+      createCreatorCheckpoint: vi.fn(async () => { throw new Error("read-only project"); }),
+    } as unknown as PressMakeDesktopBridge;
+    const project = { project: { projectId: "proj-1" }, projectSessionId: "sess-1" } as StudioProjectSnapshot;
+    const client = new CreatorSessionClient({ desktop, stage: { getBridgeMode: () => "legacy" } as unknown as SingleStageController,
+      getProjectSnapshot: () => project });
+    await client.syncFromProject(project);
+    const edit = client.dispatchEdit({ target: { kind: "param", key: "turnRate" }, patch: { turnRate: 4 }, source: "slider" });
+    const save = client.createCheckpoint({ promoteToRevision: true, turnToken: "save-token" });
+    await Promise.resolve();
+    expect(desktop.createCreatorCheckpoint).not.toHaveBeenCalled();
+    finish();
+    await edit;
+    expect(await save).toMatchObject({ ok: false, reason: "read-only project" });
+    expect(desktop.createCreatorCheckpoint).toHaveBeenCalledWith(expect.objectContaining({ turnToken: "save-token" }));
+  });
   it("does not dispatch a resolved old-project intent into the newly opened project", async () => {
     let project = { project: { projectId: "proj-1" }, projectSessionId: "sess-1" } as StudioProjectSnapshot;
     let finish!: (resolution: NaturalLanguageEditResolution) => void;
@@ -346,29 +371,31 @@ describe("Workbench Phase 1 CreatorSessionClient & explicit stage bindings", () 
       },
     });
 
-    const tuneMock = vi.fn(async (patch: Record<string, number | boolean>) => ({
+    const tuneMock = vi.fn(async (patch: Record<string, number | boolean>, meta: { documentRevision: number; operationId: string }) => ({
       appliedKeys: Object.keys(patch),
       tuning: patch,
-      appliedRevision: 0,
+      appliedRevision: meta.documentRevision,
       ack: {
         ok: true,
-        appliedRevision: 0,
+        operationId: meta.operationId,
+        appliedRevision: meta.documentRevision,
         entityId: "__tuning__",
         appliedProps: patch,
         applyPolicy: "live" as const,
       },
     }));
-    const patchObjectMock = vi.fn(async (entityId: string, patch: Record<string, unknown>) => ({
+    const patchObjectMock = vi.fn(async (entityId: string, patch: Record<string, unknown>, meta: { documentRevision: number; operationId: string }) => ({
       ok: true,
       objectId: entityId,
       appliedKeys: Object.keys(patch),
       rejectedKeys: [],
       props: patch,
-      appliedRevision: 0,
+      appliedRevision: meta.documentRevision,
       applyPolicy: "live" as const,
       ack: {
         ok: true,
-        appliedRevision: 0,
+        operationId: meta.operationId,
+        appliedRevision: meta.documentRevision,
         entityId,
         appliedProps: patch,
         applyPolicy: "live" as const,
@@ -377,7 +404,11 @@ describe("Workbench Phase 1 CreatorSessionClient & explicit stage bindings", () 
 
     const desktop = {
       getCreatorSessionState: vi.fn(async () => remountSnap),
-      dispatchEditCommand: vi.fn(),
+      dispatchEditCommand: vi.fn(async ({ command }: { command: EditCommand }) => ({
+        result: { status: "accepted", operationId: command.operationId, normalizedPatch: command.patch,
+          documentRevision: 4, applyPolicy: "live", impactScope: "object_prop", requiresBuild: false }, snapshot: remountSnap,
+      })),
+      ackStageRevision: vi.fn(async () => ({ accepted: true, snapshot: remountSnap })),
     } as unknown as PressMakeDesktopBridge;
 
     const stage = {
@@ -402,8 +433,17 @@ describe("Workbench Phase 1 CreatorSessionClient & explicit stage bindings", () 
     expect(replay.allAcked).toBe(true);
     expect(replay.replayedParams).toBe(1);
     expect(replay.replayedEntities).toBe(2);
-    expect(tuneMock).toHaveBeenCalledWith({ turnRate: 4.5 });
-    expect(patchObjectMock).toHaveBeenNthCalledWith(1, "hero-kart", { color: "#10b981" }, { applyPolicy: "live" });
-    expect(patchObjectMock).toHaveBeenNthCalledWith(2, "main-camera", { fov: 56 }, { applyPolicy: "live" });
+    expect(tuneMock).toHaveBeenCalledWith({ turnRate: 4.5 }, expect.objectContaining({ documentRevision: 4, operationId: expect.any(String) }));
+    expect(patchObjectMock).toHaveBeenNthCalledWith(1, "hero-kart", { color: "#10b981" }, expect.objectContaining({ applyPolicy: "live", documentRevision: 4 }));
+    expect(patchObjectMock).toHaveBeenNthCalledWith(2, "main-camera", { fov: 56 }, expect.objectContaining({ applyPolicy: "live", documentRevision: 4 }));
+    expect(desktop.ackStageRevision).toHaveBeenCalledTimes(3);
+
+    // Missing or forged ACKs cannot pass restoration via appliedKeys or matching values alone.
+    (desktop.ackStageRevision as ReturnType<typeof vi.fn>).mockClear();
+    tuneMock.mockImplementationOnce(async (patch, meta) => ({ appliedKeys: Object.keys(patch), tuning: patch,
+      appliedRevision: meta.documentRevision, ack: { ok: true, operationId: "forged",
+        appliedRevision: meta.documentRevision, entityId: "__tuning__", appliedProps: patch, applyPolicy: "live" } }));
+    expect((await client.replayDraftStateToStage(projectSnap)).allAcked).toBe(false);
+    expect(desktop.ackStageRevision).not.toHaveBeenCalled();
   });
 });

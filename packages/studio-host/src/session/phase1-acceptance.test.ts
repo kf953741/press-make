@@ -339,7 +339,7 @@ describe("Phase 1 contract models: 30 edit commands over 3 document schemas, jou
         text: "把镜头拉近一点",
         expectValueCheck: (s) => {
           const cam = s.getSnapshot().documentView.entities.find((e) => e.entityId === "puzzle-camera")!;
-          expect(Number(cam.props.zoom)).toBeGreaterThan(1.0);
+          expect(Number(cam.props.cameraZoom)).toBeGreaterThan(1.0);
         },
       },
       {

@@ -48,6 +48,7 @@ export interface HostCreatorSessionBridge {
     tuningPatch: Record<string, number | boolean>;
     editableDocument?: PersistedEditableDocument;
     label?: string;
+    turnToken?: string;
   }): Promise<TurnExecutionResult>;
 }
 
@@ -164,52 +165,32 @@ export async function createCreatorCheckpointOp(
       });
     }
 
-    const snap = session.getSnapshot();
-    const baseValues = session.getBaseConfigValues();
-    const configDraft = session.getConfigDraft();
-    const overlay = session.getEntityPatchOverlay();
-    const tuningPatch: Record<string, number | boolean> = {};
-    for (const [k, v] of Object.entries(configDraft.values)) {
-      if (baseValues[k] !== v) tuningPatch[k] = v;
-    }
-    const hasEntities = snap.documentView.entities.length > 0 || Object.keys(overlay).length > 0;
-    const editableDocument = hasEntities
-      ? PersistedEditableDocumentSchema.parse({
-          schemaVersion: 1,
-          ...(snap.documentView.cameraEntityId ? { cameraEntityId: snap.documentView.cameraEntityId } : {}),
-          entities: snap.documentView.entities,
-          entityPatchOverlay: {},
-        })
-      : undefined;
-
-    if (Object.keys(tuningPatch).length === 0 && !editableDocument) {
-      return CreatorCheckpointResultSchema.parse({
-        ok: false,
-        documentRevision: session.getDocumentRevision(),
-        committedRevision: null,
-        persistedMs: Math.round((performance.now() - startMs) * 100) / 100,
-        snapshot: snap,
-        reason: "No declared parameter or object changes to promote",
-      });
-    }
-
+    let snap: CreatorSessionSnapshot = session.getSnapshot();
     let turnRes: TurnExecutionResult;
     try {
-      turnRes = await bridge.promoteDocumentToRevision({
-        ctx,
-        tuningPatch,
-        ...(editableDocument ? { editableDocument } : {}),
-        ...(req.label ? { label: req.label } : {}),
+      const captured = await session.captureForPromotion(({ snapshot, configDraft, baseValues }) => {
+        bridge.assertNotClosing(ctx);
+        bridge.assertMatchingProjectId(bridge.requireProject(), req.projectId, req.projectSessionId);
+        bridge.assertWritable(ctx);
+        const tuningPatch: Record<string, number | boolean> = {};
+        for (const [key, value] of Object.entries(configDraft.values)) {
+          if (baseValues[key] !== value) tuningPatch[key] = value;
+        }
+        const editableDocument = snapshot.documentView.entities.length
+          ? PersistedEditableDocumentSchema.parse({ schemaVersion: 1,
+              ...(snapshot.documentView.cameraEntityId ? { cameraEntityId: snapshot.documentView.cameraEntityId } : {}),
+              entities: snapshot.documentView.entities, entityPatchOverlay: {} }) : undefined;
+        if (!Object.keys(tuningPatch).length && !editableDocument) throw new Error("No declared parameter or object changes to promote");
+        return { snapshot, turn: bridge.promoteDocumentToRevision({ ctx, tuningPatch,
+          ...(editableDocument ? { editableDocument } : {}), ...(req.label ? { label: req.label } : {}),
+          ...(req.turnToken ? { turnToken: req.turnToken } : {}) }) };
       });
-    } catch (err) {
-      return CreatorCheckpointResultSchema.parse({
-        ok: false,
-        documentRevision: session.getDocumentRevision(),
-        committedRevision: null,
-        persistedMs: Math.round((performance.now() - startMs) * 100) / 100,
-        snapshot: session.getSnapshot(),
-        reason: err instanceof Error ? err.message : String(err),
-      });
+      snap = captured.snapshot;
+      turnRes = await captured.turn;
+    } catch (error) {
+      return CreatorCheckpointResultSchema.parse({ ok: false, documentRevision: snap.documentRevision,
+        committedRevision: null, persistedMs: Math.round((performance.now() - startMs) * 100) / 100,
+        snapshot: session.getSnapshot(), reason: error instanceof Error ? error.message : String(error) });
     }
 
     if (!turnRes.committed || !turnRes.revision) {
@@ -224,8 +205,12 @@ export async function createCreatorCheckpointOp(
     }
 
     const checkpointId = `chk-v${turnRes.revision.revision}-${randomUUID().slice(0, 8)}`;
-    const activeSession = bridge.requireCreatorSession();
-    await activeSession.appendCheckpointRecord({
+    let activeSession: CreatorSession | null = null;
+    try {
+      if (bridge.requireProject() === ctx) activeSession = bridge.requireCreatorSession();
+    } catch { /* The original project may have closed after committing. */ }
+    let checkpointWarning: string | undefined;
+    try { await (activeSession ?? session).appendCheckpointRecord({
       checkpointId,
       projectId: ctx.project.projectId,
       documentRevision: snap.documentRevision,
@@ -233,14 +218,18 @@ export async function createCreatorCheckpointOp(
       committedRevision: turnRes.revision.revision,
       ...(req.label ? { label: req.label } : {}),
       createdAt: new Date().toISOString(),
-    });
+    }); } catch (error) {
+      // CAS + SQLite have already committed the complete version. A failed
+      // auxiliary index must not be reported as an uncommitted/rejected edit.
+      checkpointWarning = `版本已保存；快照记录写入失败：${error instanceof Error ? error.message : String(error)}`;
+    }
     return CreatorCheckpointResultSchema.parse({
       ok: true,
-      checkpointId,
+      ...(!checkpointWarning ? { checkpointId } : { reason: checkpointWarning }),
       documentRevision: snap.documentRevision,
       committedRevision: turnRes.revision.revision,
       persistedMs: Math.round((performance.now() - startMs) * 100) / 100,
-      snapshot: activeSession.getSnapshot(),
+      snapshot: activeSession?.getSnapshot() ?? snap,
     });
   }
 

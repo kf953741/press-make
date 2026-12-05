@@ -30,7 +30,7 @@ export const DEFAULT_MAX_CUMULATIVE_FAST_FILES = 6;
 
 /** Files whose changes can be verified as tuning, presentation, or metadata without replaying gameplay. */
 export function isFastTrackSourceFile(file: string): boolean {
-  return file === "src/config.json" || file === "src/editable-document.json" || file === "src/assets.manifest.json" ||
+  return file === "src/config.json" || file === "src/assets.manifest.json" ||
     file === "design-constraints.json" || /\.css$/i.test(file) ||
     (file.startsWith("assets/") && /\.(?:avif|bmp|exr|gif|glb|gltf|hdr|ico|jpe?g|ktx2?|mp3|mp4|ogg|opus|png|svg|wav|webm|webp|woff2?)$/i.test(file));
 }

@@ -1654,7 +1654,8 @@ export function createOriginalThreeGame<
       if (!isCam && !entry) continue;
       const targetProjected = isCam ? (entry?.projected ?? buildCameraProjectionObject()) : entry!.projected;
       const specs = targetProjected.editableProps ?? [];
-      const sanitized = specs.length > 0 ? sanitizeRuntimePropPatch(rawPatch, specs).clean : { ...rawPatch };
+      const sanitized = sanitizeRuntimePropPatch(rawPatch, specs).clean;
+      entityPropOverrides.set(entityId, { ...sanitized });
       if (Object.keys(sanitized).length === 0) continue;
       if (isCam) applyCameraEditablePatch(shell.camera, sanitized);
       else if (entry?.desc.object3d) applyObject3dEditablePatch(entry.desc.object3d, sanitized);

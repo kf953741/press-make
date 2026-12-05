@@ -121,6 +121,11 @@ export class CompilationReceiptCache {
   private cacheRootDir: string | null = null;
   private cacheRootPromise: Promise<string> | null = null;
   private readonly inFlight = new Map<string, InFlightCompilationJob>();
+  private readonly jobs = new Set<InFlightCompilationJob>();
+  private activeConsumers = 0;
+  private idle: (() => void) | null = null;
+  private disposing: Promise<void> | null = null;
+  private generation = 0;
   private validateCalls = 0;
   private validateCacheHits = 0;
   private buildCalls = 0;
@@ -158,6 +163,8 @@ export class CompilationReceiptCache {
   }
 
   private async evictIfNeeded(): Promise<void> {
+    // Materialization readers must finish before their immutable source directory is evicted.
+    if (this.activeConsumers) return;
     while (this.entries.size > this.maxEntries) {
       const oldestKey = this.entries.keys().next().value;
       if (!oldestKey) break;
@@ -193,7 +200,9 @@ export class CompilationReceiptCache {
     engine: EngineAdapter, workspaceDir: string, limits: RunLimits,
   ): Promise<{ entry: CachedCompilationEntry; cacheHit: boolean }> {
     limits.signal?.throwIfAborted();
+    const generation = this.generation;
     const identity = await computeWorkspaceCompilationIdentity(workspaceDir, engine, limits.signal);
+    if (generation !== this.generation) throw new Error("Compilation cache closed while hashing inputs");
     // Output limits affect eligibility even when a compiled artifact is reused.
     const key = identity.receiptId;
     let entry = this.entries.get(key);
@@ -246,6 +255,7 @@ export class CompilationReceiptCache {
               validation = await engine.validate(snapshotDir, compileLimits);
               if (validation.ok) artifact = await engine.build(snapshotDir, outDir, compileLimits);
             }
+            controller.signal.throwIfAborted();
             const after = await computeWorkspaceCompilationIdentity(snapshotDir, engine);
             if (after.receiptId !== key || after.sourceRev !== identity.sourceRev ||
                 (artifact?.builtFromSourceRev && artifact.builtFromSourceRev !== identity.sourceRev)) {
@@ -253,6 +263,7 @@ export class CompilationReceiptCache {
             }
             if (validation.ok && !artifact) throw new Error("Successful compilation produced no artifact");
             if (artifact) await verifyBuiltArtifactOnDisk(artifact);
+            controller.signal.throwIfAborted();
             const receipt = CompilationReceiptSchema.parse({
               schemaVersion: 1, receiptId: key, inputIdentity: identity.inputIdentity,
               sourceRev: identity.sourceRev, validation,
@@ -277,8 +288,10 @@ export class CompilationReceiptCache {
         })();
         job = { controller, snapshotReady, promise, activeWaiters: 0 };
         this.inFlight.set(key, job);
+        this.jobs.add(job);
         const createdJob = job;
         void promise.finally(() => {
+          this.jobs.delete(createdJob);
           if (this.inFlight.get(key) === createdJob) this.inFlight.delete(key);
         }).catch(() => {});
       }
@@ -335,24 +348,29 @@ export class CompilationReceiptCache {
 
   async validateWithReceipt(engine: EngineAdapter, workspaceDir: string, limits: RunLimits):
     Promise<{ validation: ValidationReport; receipt: CompilationReceipt; cacheHit: boolean }> {
+    return this.useCache(async () => {
     this.validateCalls++;
     const { entry, cacheHit } = await this.compile(engine, workspaceDir, limits);
     if (cacheHit) this.validateCacheHits++;
     return { validation: structuredClone(entry.receipt.validation), receipt: structuredClone(entry.receipt), cacheHit };
+    });
   }
 
   async buildWithReceipt(engine: EngineAdapter, workspaceDir: string, outDir: string, limits: RunLimits):
     Promise<{ artifact: BuiltArtifact; receipt: CompilationReceipt; cacheHit: boolean }> {
+    return this.useCache(async () => {
     this.buildCalls++;
     const { entry, cacheHit } = await this.compile(engine, workspaceDir, limits);
     if (!entry.cachedArtifact || !entry.receipt.validation.ok) throw new Error("Cannot build invalid workspace");
     const artifact = await this.materializeCachedArtifact(entry.cachedArtifact, outDir, limits.signal);
     if (cacheHit) this.buildCacheHits++;
     return { artifact, receipt: structuredClone(entry.receipt), cacheHit };
+    });
   }
 
   async validateAndBuildWithReceipt(engine: EngineAdapter, workspaceDir: string, outDir: string, limits: RunLimits):
     Promise<{ validation: ValidationReport; artifact?: BuiltArtifact; receipt: CompilationReceipt; cacheHit: boolean }> {
+    return this.useCache(async () => {
     this.combinedCalls++;
     const { entry, cacheHit } = await this.compile(engine, workspaceDir, limits);
     const artifact = entry.cachedArtifact
@@ -360,6 +378,7 @@ export class CompilationReceiptCache {
     if (cacheHit) this.combinedCacheHits++;
     return { validation: structuredClone(entry.receipt.validation), ...(artifact ? { artifact } : {}),
       receipt: structuredClone(entry.receipt), cacheHit };
+    });
   }
 
   asOrchestratorProvider(): OrchestratorCompilationProvider {
@@ -376,13 +395,38 @@ export class CompilationReceiptCache {
     };
   }
 
+  private async useCache<T>(task: () => Promise<T>): Promise<T> {
+    if (this.disposing) await this.disposing;
+    this.activeConsumers++;
+    try { return await task(); }
+    finally {
+      this.activeConsumers--;
+      if (!this.activeConsumers) {
+        this.idle?.();
+        this.idle = null;
+        await this.evictIfNeeded();
+      }
+    }
+  }
+
   async dispose(): Promise<void> {
-    for (const job of this.inFlight.values()) {
+    if (this.disposing) return this.disposing;
+    const cleanup = this.disposeLocked();
+    this.disposing = cleanup;
+    try { await cleanup; } finally { this.disposing = null; }
+  }
+
+  private async disposeLocked(): Promise<void> {
+    this.generation++;
+    // Last-waiter cancellation removes lookup eligibility, not ownership of its background job.
+    for (const job of this.jobs) {
       if (!job.controller.signal.aborted) {
         job.controller.abort(Object.assign(new Error("CompilationReceiptCache disposed"), { name: "AbortError" }));
       }
     }
-    await Promise.allSettled([...this.inFlight.values()].map((j) => j.promise));
+    await Promise.allSettled([...this.jobs].map((j) => j.promise));
+    if (this.activeConsumers) await new Promise<void>(resolve => { this.idle = resolve; });
+    this.inFlight.clear();
     this.entries.clear();
     if (this.cacheRootPromise) await this.cacheRootPromise;
     if (this.cacheRootDir) await rm(this.cacheRootDir, { recursive: true, force: true });

@@ -6,6 +6,7 @@ import * as esbuild from "esbuild";
 import { z } from "zod";
 import {
   AssetsManifestSchema,
+  PersistedEditableDocumentSchema,
   STUDIO_ENGINE_CATALOG,
   DesignConstraintsSchema,
   GameConfigSchema,
@@ -434,7 +435,7 @@ export class Three3DEngineAdapter implements EngineAdapter {
         await validateJsonSchema(
           editableDocAbs,
           "src/editable-document.json",
-          z.object({ schemaVersion: z.literal(1) }).passthrough(),
+          PersistedEditableDocumentSchema.passthrough(),
           issues,
         );
       }
@@ -870,7 +871,7 @@ function embedEditableDocumentInHtml(htmlText: string, parsedEditableDoc: unknow
   const safeJson = JSON.stringify(parsedEditableDoc).replace(/</g, "\\u003c");
   const scriptTag = `<script id="pm-editable-document" type="application/json">${safeJson}</script>`;
   if (/<\/head>/i.test(htmlText)) {
-    return htmlText.replace(/<\/head>/i, `  ${scriptTag}\n</head>`);
+    return htmlText.replace(/<\/head>/i, () => `  ${scriptTag}\n</head>`);
   }
   if (/<body[^>]*>/i.test(htmlText)) {
     return htmlText.replace(/<body[^>]*>/i, (match) => `${match}\n  ${scriptTag}`);

@@ -32,6 +32,7 @@ interface FixtureState {
   savedAiSettings: Request[];
   openedExternalUrls: string[];
   exports: Array<{ format: string; revision: number }>;
+  checkpointRequests: Request[];
   emit(event: Request, turnToken?: string): void;
   complete?: (res: Request) => void;
   historyNode?: Element | null;
@@ -82,6 +83,7 @@ async function openWorkbench(opts: {
   tuning?: TestTuning;
   assets?: boolean;
   imageReady?: boolean;
+  creatorSession?: boolean;
   readyCli?: "codex" | "claude";
   chatItems?: Array<{ id: string; role: "user" | "assistant"; text: string }>;
   interruptedTurn?: {
@@ -127,6 +129,12 @@ async function openWorkbench(opts: {
                 port.postMessage({ type: "pm:bridge:tuned", reqId, appliedKeys: Object.keys(request.patch), tuning: qaGame.tuning });
               };
               if (qaGame.ackTune) qaGame.pendingTune();
+            } else if (type === "pm:bridge:patch_object") {
+              port.postMessage({ type: "pm:bridge:object_patched", reqId, ok: true, objectId,
+                appliedKeys: Object.keys(request.patch), rejectedKeys: [], props: request.patch,
+                appliedRevision: request.documentRevision, applyPolicy: request.applyPolicy,
+                ack: { ok: true, entityId: objectId, operationId: request.operationId,
+                  appliedRevision: request.documentRevision, appliedProps: request.patch, applyPolicy: request.applyPolicy } });
             }
           };
         });
@@ -154,6 +162,7 @@ async function openWorkbench(opts: {
       revision: opts.revision ?? 1, casVersion: opts.revision ?? 1,
       engine: "phaser-2d", rejectBeforeStart: false,
       agentRequests: [], planRequests: [], previewRequests: [], rollbackRequests: [], resolveExternalRequests: [], imageRequests: [], savedAiSettings: [], openedExternalUrls: [], exports: [],
+      checkpointRequests: [],
       tuning: opts.tuning ?? null,
       emit(event, turnToken) {
         emitToApp?.({ seq: ++seq, projectId: "fixture-project", projectSessionId: session, event, turnToken });
@@ -200,6 +209,17 @@ async function openWorkbench(opts: {
         budgetTier: "fits-2mib", embeddedAssetCount: 1, outHtmlPath: "/test.html", playableAdMode: format,
       };
     };
+    let creatorDirty = true;
+    const makeCreatorSnapshot = () => ({
+      projectId: "fixture-project", projectSessionId: session, projectSessionEpoch: creatorDirty ? 3 : 4,
+      documentRevision: creatorDirty ? 2 : 0, activeRuntimeRevision: 0, lastStageAckRevision: 0,
+      dirty: creatorDirty, canUndo: false, canRedo: false, undoCount: 0, redoCount: 0, lastCheckpointId: null,
+      documentView: { schemaVersion: 1, projectId: "fixture-project", engineId: qa.engine,
+        documentRevision: creatorDirty ? 2 : 0, specs: qa.tuning?.specs ?? [], values: qa.tuning?.values ?? {},
+        entities: [{ entityId: "boat", sceneId: "main", label: "Boat", kind: "player", tuningKeys: [], assetSlotId: null,
+          editableProps: [{ key: "scale", label: "Scale", type: "number", group: "transform", min: 0.5, max: 3, step: 0.1, applyPolicy: "live" }], props: { scale: 1.5 } }], assetSlots: [] },
+      ...(creatorDirty ? { entityPatchOverlay: { boat: { scale: 1.5 } } } : {}),
+    });
     let currentAiSettings: Record<string, unknown> = {
       activeEngine: "codex-cli",
       byok: { presetId: "openai", providerId: "openai", modelId: "gpt-4.1" },
@@ -208,6 +228,20 @@ async function openWorkbench(opts: {
     Object.assign(window, {
       qa,
       pressmakeDesktop: {
+        ...(opts.creatorSession ? {
+          getCreatorSessionState: async () => makeCreatorSnapshot(),
+          dispatchEditCommand: async ({ command }: { command: { operationId: string; patch: Request } }) => ({
+            result: { status: "accepted", operationId: command.operationId, normalizedPatch: command.patch,
+              documentRevision: 2, requiresBuild: false, impactScope: "object_prop", applyPolicy: "live" }, snapshot: makeCreatorSnapshot(),
+          }),
+          ackStageRevision: async (request: Request) => ({ accepted: true, ack: request, snapshot: makeCreatorSnapshot() }),
+          createCreatorCheckpoint: async (request: Request) => {
+            qa.checkpointRequests.push(request);
+            if (request.promoteToRevision) { qa.revision++; qa.casVersion++; creatorDirty = false; }
+            return { ok: true, checkpointId: "creator-checkpoint", documentRevision: 2,
+              committedRevision: request.promoteToRevision ? qa.revision : null, persistedMs: 1, snapshot: makeCreatorSnapshot() };
+          },
+        } : {}),
         setWindowTheme: async ({ theme }: { theme: string }) => ({ ok: true, theme }),
         openExternalUrl: async ({ url }: { url: string }) => { qa.openedExternalUrls.push(url); return { ok: true }; },
         notifyTurnFinished: async () => ({ ok: true }),
@@ -316,6 +350,19 @@ async function send(text: string): Promise<void> {
   await page.locator("#btn-composer-send").click();
   await page.waitForFunction(() => Boolean((window as FixtureWindow).qa.complete));
 }
+
+it("saves object-only drafts from the inspector through complete-document promotion with a cancellable turn token", async () => {
+  await openWorkbench({ creatorSession: true, uiMode: "developer" });
+  await page.evaluate(() => (window as FixtureWindow).__PM_WORKBENCH_TEST__.pickAtNormalized(0.5, 0.5));
+  const inspector = page.locator("#stage-object-inspector");
+  await inspector.getByRole("button", { name: "保存为正式版本" }).click();
+  await expect.poll(() => page.evaluate(() => (window as FixtureWindow).qa.checkpointRequests.length)).toBe(1);
+  const request = await page.evaluate(() => (window as FixtureWindow).qa.checkpointRequests[0]);
+  expect(request).toMatchObject({ projectId: "fixture-project", projectSessionId: SESSION, promoteToRevision: true });
+  expect(request?.turnToken).toMatch(/^tune-/);
+  await expect.poll(() => page.evaluate(() => (window as FixtureWindow).qa.revision)).toBe(2);
+  await expect.poll(() => page.locator("#toast").textContent()).toContain("已保存完整正式版本");
+});
 
 it("keeps composer text, image and object selection through blocked sends until the host starts the turn", async () => {
   await openWorkbench({ uiMode: "developer" });

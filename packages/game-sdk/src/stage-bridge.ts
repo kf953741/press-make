@@ -427,7 +427,7 @@ export function readInitialEditableDocument(
   if (!rawText) return null;
   try {
     const parsed = JSON.parse(rawText) as unknown;
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) || (parsed as { schemaVersion?: unknown }).schemaVersion !== 1) return null;
     return parsed as InitialEditableDocumentLike;
   } catch {
     return null;
@@ -438,7 +438,7 @@ function extractInitialEntityPatches(
   doc: InitialEditableDocumentLike | null | undefined,
 ): Map<string, Record<string, StageEditablePropValue>> {
   const out = new Map<string, Record<string, StageEditablePropValue>>();
-  if (!doc || typeof doc !== "object") return out;
+  if (!doc || typeof doc !== "object" || doc.schemaVersion !== 1) return out;
 
   const mergeProps = (entityId: string, rawProps: unknown) => {
     if (!isSafeKey(entityId) || !rawProps || typeof rawProps !== "object" || Array.isArray(rawProps)) return;

@@ -93,6 +93,10 @@ export class CreatorSessionClient {
     return this.snapshot;
   }
 
+  async flushPendingEdits(): Promise<void> {
+    await this.mutationChain;
+  }
+
   subscribe(listener: (snap: CreatorSessionSnapshot | null) => void): () => void {
     this.listeners.add(listener);
     return () => {
@@ -341,9 +345,19 @@ export class CreatorSessionClient {
     readonly allAcked: boolean;
     readonly acks: StagePatchAck[];
   }> {
+    const generation = this.opts.stage.getMountGeneration?.();
+    const replay = this.mutationChain.then(() => this.replayDraftStateToStageLocked(explicitProjectSnap, generation));
+    this.mutationChain = replay.catch(() => {});
+    return replay.catch(() => ({ replayedParams: 0, replayedEntities: 0, allAcked: false, acks: [] }));
+  }
+
+  private async replayDraftStateToStageLocked(
+    explicitProjectSnap: StudioProjectSnapshot | null | undefined,
+    generation: number | undefined,
+  ): Promise<{ replayedParams: number; replayedEntities: number; allAcked: boolean; acks: StagePatchAck[] }> {
     const projectSnap = explicitProjectSnap ?? this.opts.getProjectSnapshot();
-    if (!projectSnap || !this.isSupported() || this.opts.stage.getBridgeMode() !== "connected") {
-      return { replayedParams: 0, replayedEntities: 0, allAcked: true, acks: [] };
+    if (!projectSnap || !this.isSupported() || !this.isCurrent(projectSnap) || this.opts.stage.getBridgeMode() !== "connected") {
+      return { replayedParams: 0, replayedEntities: 0, allAcked: false, acks: [] };
     }
     if (!this.snapshot || this.boundSessionId !== projectSnap.projectSessionId) {
       await this.syncFromProject(projectSnap);
@@ -357,69 +371,61 @@ export class CreatorSessionClient {
     let allAcked = true;
     let replayedParams = 0;
     let replayedEntities = 0;
-
+    const current = () => this.isCurrent(projectSnap, sessionSnap.projectSessionEpoch) &&
+      this.opts.stage.getBridgeMode() === "connected" && this.opts.stage.getMountGeneration?.() === generation;
+    const replayPatch = async (target: EditCommandTarget, patch: Record<string, EditPatchValue>): Promise<boolean> => {
+      if (!current()) return false;
+      // Register an idempotent no-op against the current document so the runtime
+      // ACK has the same durable command binding as an ordinary edit, without new history.
+      const operationId = makeOpId("restore");
+      const accepted = await this.opts.desktop.dispatchEditCommand!({
+        projectId: projectSnap.project.projectId, projectSessionId: projectSnap.projectSessionId,
+        command: { operationId, projectSessionEpoch: sessionSnap.projectSessionEpoch,
+          expectedDocumentRevision: sessionSnap.documentRevision, target, patch, applyPolicy: "live", source: "stage_direct" },
+      });
+      if (!current() || accepted.result.status !== "accepted" ||
+          accepted.result.documentRevision !== sessionSnap.documentRevision || !accepted.result.normalizedPatch) return false;
+      const normalized = accepted.result.normalizedPatch;
+      const meta = { operationId, documentRevision: sessionSnap.documentRevision, applyPolicy: accepted.result.applyPolicy };
+      const entityId = target.kind === "entity_prop" ? target.entityId : undefined;
+      const response = entityId
+        ? await this.opts.stage.bridge.patchObject(entityId, normalized, meta)
+        : await this.opts.stage.bridge.tune(normalized as Record<string, number | boolean>, meta);
+      const ack = response?.ack;
+      if (!current() || !ack || !ack.ok || ack.operationId !== operationId ||
+          ack.appliedRevision !== meta.documentRevision || ack.applyPolicy !== meta.applyPolicy ||
+          (entityId && ack.entityId !== entityId) ||
+          Object.keys(ack.appliedProps).length !== Object.keys(normalized).length ||
+          Object.entries(normalized).some(([key, value]) => !Object.is(value, ack.appliedProps[key]))) return false;
+      acks.push(ack);
+      return true;
+    };
     const dirtyParams = this.getDirtyParamPatch();
-    const dirtyParamKeys = Object.keys(dirtyParams);
-    if (dirtyParamKeys.length > 0) {
-      const tuneRes = await this.opts.stage.bridge.tune(dirtyParams);
-      if (!this.isCurrent(projectSnap, sessionSnap.projectSessionEpoch)) {
-        return { replayedParams, replayedEntities, allAcked: false, acks };
-      }
-      if (tuneRes?.ack) {
-        acks.push(tuneRes.ack);
-        const matched =
-          tuneRes.ack.ok &&
-          dirtyParamKeys.every((key) => Object.is(tuneRes.ack!.appliedProps[key], dirtyParams[key]));
-        if (!matched) allAcked = false;
-      } else if (!tuneRes || dirtyParamKeys.some((k) => !tuneRes.appliedKeys.includes(k))) {
-        allAcked = false;
-      }
-      replayedParams = dirtyParamKeys.length;
+    if (Object.keys(dirtyParams).length) {
+      allAcked = await replayPatch({ kind: "param" }, dirtyParams);
+      replayedParams = Object.keys(dirtyParams).length;
     }
-
-    const overlay = this.getEntityPatchOverlay();
-    const entityIds = Object.keys(overlay).sort();
-    for (const entityId of entityIds) {
-      if (!this.isCurrent(projectSnap, sessionSnap.projectSessionEpoch)) {
-        return { replayedParams, replayedEntities, allAcked: false, acks };
-      }
-      const patch = overlay[entityId]!;
-      const patchKeys = Object.keys(patch);
-      if (patchKeys.length === 0) continue;
-      let res = await this.opts.stage.bridge.patchObject(entityId, patch, { applyPolicy: "live" });
-      if (!this.isCurrent(projectSnap, sessionSnap.projectSessionEpoch)) {
-        return { replayedParams, replayedEntities, allAcked: false, acks };
-      }
-      if (res) {
-        acks.push(res.ack);
-        const matched =
-          res.ack.ok &&
-          patchKeys.every((key) => Object.is(res!.ack.appliedProps[key], patch[key]));
-        if (!matched) allAcked = false;
-        replayedEntities += 1;
-      } else if (entityId === sessionSnap.documentView.cameraEntityId) {
-        // Fallback for legacy bridges without patchObject on camera tuning keys
-        const camTune: Record<string, number | boolean> = {};
-        for (const [k, v] of Object.entries(patch)) {
-          if (typeof v === "number" || typeof v === "boolean") camTune[k] = v;
-        }
-        if (Object.keys(camTune).length > 0) {
-          const tuneRes = await this.opts.stage.bridge.tune(camTune);
-          if (tuneRes?.ack) {
-            acks.push(tuneRes.ack);
-            if (!tuneRes.ack.ok) allAcked = false;
-          } else {
-            allAcked = false;
-          }
-          replayedEntities += 1;
-        } else {
-          allAcked = false;
-        }
-      } else {
-        allAcked = false;
+    for (const [entityId, patch] of Object.entries(this.getEntityPatchOverlay()).sort(([a], [b]) => a.localeCompare(b))) {
+      if (!allAcked) break;
+      allAcked = await replayPatch({ kind: "entity_prop", entityId }, patch);
+      replayedEntities++;
+    }
+    // Do not advance the runtime pointer until the entire restoration was acknowledged.
+    if (allAcked && acks.length) {
+      if (!this.opts.desktop.ackStageRevision) allAcked = false;
+      else for (const ack of acks) {
+        if (!current()) { allAcked = false; break; }
+        const result = await this.opts.desktop.ackStageRevision({
+          projectId: projectSnap.project.projectId, projectSessionId: projectSnap.projectSessionId,
+          projectSessionEpoch: sessionSnap.projectSessionEpoch, appliedRevision: ack.appliedRevision, ok: ack.ok,
+          appliedProps: ack.appliedProps, applyPolicy: ack.applyPolicy,
+          ...(ack.operationId ? { operationId: ack.operationId } : {}),
+          ...(ack.entityId ? { entityId: ack.entityId } : {}), ...(ack.error ? { error: ack.error } : {}),
+        });
+        if (!result.accepted || !current()) { allAcked = false; break; }
+        this.setSnapshot(result.snapshot);
       }
     }
-
     return { replayedParams, replayedEntities, allAcked, acks };
   }
 
@@ -636,6 +642,22 @@ export class CreatorSessionClient {
   async createCheckpoint(opts?: {
     label?: string;
     promoteToRevision?: boolean;
+    turnToken?: string;
+  }): Promise<CreatorCheckpointResult | null> {
+    const project = this.opts.getProjectSnapshot();
+    const pending = this.mutationChain.then(() => project && this.isCurrent(project)
+      ? this.createCheckpointLocked(opts) : null);
+    this.mutationChain = pending.catch(() => {});
+    return pending.catch((error: unknown) => this.snapshot ? {
+      ok: false, documentRevision: this.snapshot.documentRevision, committedRevision: null,
+      persistedMs: 0, snapshot: this.snapshot, reason: error instanceof Error ? error.message : String(error),
+    } : null);
+  }
+
+  private async createCheckpointLocked(opts?: {
+    label?: string;
+    promoteToRevision?: boolean;
+    turnToken?: string;
   }): Promise<CreatorCheckpointResult | null> {
     const projectSnap = this.opts.getProjectSnapshot();
     if (!projectSnap || typeof this.opts.desktop.createCreatorCheckpoint !== "function") {
@@ -646,6 +668,7 @@ export class CreatorSessionClient {
       projectSessionId: projectSnap.projectSessionId,
       ...(this.snapshot ? { projectSessionEpoch: this.snapshot.projectSessionEpoch } : {}),
       ...(opts?.label ? { label: opts.label } : {}),
+      ...(opts?.turnToken ? { turnToken: opts.turnToken } : {}),
       ...(opts?.promoteToRevision !== undefined ? { promoteToRevision: opts.promoteToRevision } : {}),
     });
     if (this.opts.getProjectSnapshot()?.projectSessionId === projectSnap.projectSessionId) {

@@ -1410,8 +1410,9 @@ export function createPreviewStage(context: PreviewStageContext) {
     if (!mounted.mounted || !isCurrentMount(request)) return null;
     if (!ab && mounted.bridge.mode === "connected" && (viewingWorkspaceRevision || !stageState.aiPreviewPending)) {
       if (context.creatorSession?.isSupported() && !stage.getAbState()?.active) {
-        await context.creatorSession.replayDraftStateToStage(snap);
+        const replay = await context.creatorSession.replayDraftStateToStage(snap);
         if (!isCurrentMount(request)) return null;
+        if (!replay.allAcked) shell.showToast("草稿已保存，舞台恢复尚未全部确认，请重试预览", 4000);
       } else {
         const dirty = context.tuning.getDirtyPatch();
         if (Object.keys(dirty).length > 0 && !stage.getAbState()?.active) {

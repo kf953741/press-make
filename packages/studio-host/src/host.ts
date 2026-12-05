@@ -510,17 +510,17 @@ export class StudioHost {
         return this.activeCreatorSession;
       },
       submitTuningSave: (req) => this.submitTuningSave(req),
-      promoteDocumentToRevision: async ({ ctx, tuningPatch, editableDocument }) => {
+      promoteDocumentToRevision: async ({ ctx, tuningPatch, editableDocument, turnToken }) => {
         const proj = ctx.ledger.getProject(ctx.project.projectId);
         if (!proj || proj.pointers.previewRev === null) {
           throw new Error("Cannot promote revision before initial v1 exists");
         }
         const expectedRevision = proj.pointers.previewRev;
-        return this.trackProjectWrite(ctx, undefined, (abortController) =>
+        return this.trackProjectWrite(ctx, turnToken, (abortController) =>
           this.runOrchestratedTurn({
             ctx,
             kind: "tune_apply",
-            turnToken: undefined,
+            turnToken,
             abortController,
             command: {
               commandId: `studio-doc-promote-${randomUUID().slice(0, 8)}`,
@@ -2148,7 +2148,7 @@ export class StudioHost {
       ledger: ctx.ledger,
       store: ctx.store,
       engine: ctx.engine,
-      compilationProvider: this.compilationCache.asOrchestratorProvider(),
+      ...(ctx.engine.getCompilationFingerprint ? { compilationProvider: this.compilationCache.asOrchestratorProvider() } : {}),
       session: params.sessionOverride ?? createDeterministicStudioSession(existingSnap),
       ...(this.externalStagingBaseDir ? { externalStagingBaseDir: this.externalStagingBaseDir } : {}),
       playtest: {

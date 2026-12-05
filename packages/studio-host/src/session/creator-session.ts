@@ -600,12 +600,29 @@ export class CreatorSession {
     return { ...this.baseConfig.values };
   }
 
+  /** Capture after earlier edits persist; start the host write before releasing the queue.
+   * Return the turn promise inside an object so promotion never waits on its own drain. */
+  captureForPromotion<T>(start: (draft: {
+    snapshot: CreatorSessionSnapshot;
+    configDraft: GameConfig;
+    baseValues: Record<string, number | boolean>;
+  }) => T): Promise<T> {
+    return this.serialize(async () => {
+      if (this.closed) throw new Error("CreatorSession is closed");
+      return start({ snapshot: this.getSnapshot(), configDraft: this.getConfigDraft(), baseValues: this.getBaseConfigValues() });
+    });
+  }
+
   async appendCheckpointRecord(record: CreatorCheckpointRecord): Promise<void> {
     const checkpointsPath = path.join(this.sessionDir, CHECKPOINTS_FILE);
-    await this.enqueuePersist(async () => {
+    await this.serialize(async () => {
       const existing = (await tryReadJson<CreatorCheckpointRecord[]>(checkpointsPath)) ?? [];
       existing.push(record);
       await atomicWriteJson(checkpointsPath, existing);
+      if (!this.closed) {
+        this.lastCheckpointId = record.checkpointId;
+        await this.persistAtomic();
+      }
     });
   }
 

@@ -263,14 +263,14 @@ export const PHASE1_FIXTURES: Readonly<Record<Phase1FixtureId, Phase1FixtureDefi
           { key: "fov", label: "镜头焦距视角", group: "camera", type: "number", min: 28, max: 75, step: 1, unit: "deg", defaultValue: 46, applyPolicy: "live" },
           { key: "cameraHeight", label: "机位高度", group: "camera", type: "number", min: 0.5, max: 5.0, step: 0.1, unit: "m", defaultValue: 2.1, applyPolicy: "live" },
           { key: "cameraPitch", label: "俯拍倾角", group: "camera", type: "number", min: -0.9, max: 0.5, step: 0.05, unit: "rad", defaultValue: -0.25, applyPolicy: "live" },
-          { key: "damping", label: "环绕阻尼", group: "camera", type: "number", min: 0.05, max: 0.95, step: 0.05, defaultValue: 0.35, applyPolicy: "live" },
+          { key: "orbitDamping", label: "环绕阻尼", group: "camera", type: "number", min: 0.05, max: 0.95, step: 0.05, defaultValue: 0.35, applyPolicy: "live" },
         ],
         props: {
           orbitDistance: 4.8,
           fov: 46,
           cameraHeight: 2.1,
           cameraPitch: -0.25,
-          damping: 0.35,
+          orbitDamping: 0.35,
         },
       }),
       EditableEntityBindingSchema.parse({
@@ -382,13 +382,13 @@ export const PHASE1_FIXTURES: Readonly<Record<Phase1FixtureId, Phase1FixtureDefi
         assetSlotId: null,
         aliases: ["镜头", "相机", "棋盘镜头", "camera", "puzzle camera"],
         editableProps: [
-          { key: "zoom", label: "镜头缩放", group: "camera", type: "number", min: 0.7, max: 1.8, step: 0.05, unit: "x", defaultValue: 1.0, applyPolicy: "live" },
+          { key: "cameraZoom", label: "镜头缩放", group: "camera", type: "number", min: 0.7, max: 1.8, step: 0.05, unit: "x", defaultValue: 1.0, applyPolicy: "live" },
           { key: "offsetX", label: "镜头横向偏移", group: "camera", type: "number", min: -240, max: 240, step: 10, unit: "px", defaultValue: 0, applyPolicy: "live" },
           { key: "offsetY", label: "镜头纵向偏移", group: "camera", type: "number", min: -180, max: 180, step: 10, unit: "px", defaultValue: 0, applyPolicy: "live" },
           { key: "damping", label: "镜头缓动", group: "camera", type: "number", min: 0.05, max: 0.95, step: 0.05, defaultValue: 0.3, applyPolicy: "live" },
         ],
         props: {
-          zoom: 1.0,
+          cameraZoom: 1.0,
           offsetX: 0,
           offsetY: 0,
           damping: 0.3,

@@ -697,7 +697,7 @@ const stageBridge = createStageDirectEditBridge({
   onLiveTuningPatch: (patch) => {
     const next = game.setTuning(patch);
     if (typeof patch.orbitDamping === "number") {
-      camState.damping = patch.orbitDamping;
+      camState.orbitDamping = patch.orbitDamping;
     }
     return { ...next };
   },
@@ -814,6 +814,7 @@ class ClockworkPuzzleScene extends Phaser.Scene {
   gearGraphic!: Phaser.GameObjects.Container;
   gearRim!: Phaser.GameObjects.Arc;
   gearSpoke!: Phaser.GameObjects.Rectangle;
+  gearTeeth: Phaser.GameObjects.Rectangle[] = [];
   gateRect!: Phaser.GameObjects.Rectangle;
 
   constructor() {
@@ -861,6 +862,17 @@ class ClockworkPuzzleScene extends Phaser.Scene {
 
   applyAllVisuals(): void {
     if (!this.gearGraphic || !this.gateRect) return;
+    if (this.gearTeeth.length !== liveToothCount) {
+      for (const tooth of this.gearTeeth) tooth.destroy();
+      this.gearTeeth = [];
+      for (let i = 0; i < liveToothCount; i++) {
+        const angle = i * Math.PI * 2 / liveToothCount;
+        const tooth = this.add.rectangle(Math.cos(angle) * 58, Math.sin(angle) * 58, 18, 12, 0xfef3c7);
+        tooth.setRotation(angle);
+        this.gearGraphic.add(tooth);
+        this.gearTeeth.push(tooth);
+      }
+    }
     this.gearGraphic.setPosition(Number(gearProps.posX ?? 320), Number(gearProps.posY ?? 260));
     this.gearGraphic.setScale(Number(gearProps.scale ?? 1));
     this.gearGraphic.setAlpha(Number(gearProps.opacity ?? 1));
@@ -871,7 +883,7 @@ class ClockworkPuzzleScene extends Phaser.Scene {
     this.gateRect.setVisible(Boolean(gateProps.visible ?? true));
     this.gateRect.setFillStyle(hexToNumber(String(gateProps.tint ?? "#22c55e")));
 
-    this.cameras.main.setZoom(Number(camProps.zoom ?? 1));
+    this.cameras.main.setZoom(Number(camProps.cameraZoom ?? 1));
     this.cameras.main.setScroll(Number(camProps.offsetX ?? 0), Number(camProps.offsetY ?? 0));
   }
 
@@ -953,7 +965,7 @@ const stageBridge = createStageDirectEditBridge({
   onLiveTuningPatch: (patch) => {
     Object.assign(tuningValues, patch);
     if (typeof patch.cameraZoom === "number") {
-      camProps.zoom = patch.cameraZoom;
+      camProps.cameraZoom = patch.cameraZoom;
       activeScene?.applyAllVisuals();
     }
     return { ...tuningValues };
@@ -972,7 +984,7 @@ const stageBridge = createStageDirectEditBridge({
     }
     if (objectId === "puzzle-camera") {
       Object.assign(camProps, patch);
-      if (typeof patch.zoom === "number") tuningValues.cameraZoom = patch.zoom;
+      if (typeof patch.cameraZoom === "number") tuningValues.cameraZoom = patch.cameraZoom;
       activeScene?.applyAllVisuals();
       return { ok: true, props: { ...camProps }, applyPolicy: meta.applyPolicy };
     }
@@ -1015,19 +1027,22 @@ const phaserGame = new Phaser.Game({
   scene: [ClockworkPuzzleScene],
 });
 
-document.getElementById("btn-start")?.addEventListener("click", () => {
+function startNextRun(): void {
+  if (typeof pendingGearNextRestart.toothCount === "number") {
+    liveToothCount = pendingGearNextRestart.toothCount;
+    delete pendingGearNextRestart.toothCount;
+  }
   phase = "playing";
+  activeScene?.applyAllVisuals();
   syncDom();
-});
+}
+document.getElementById("btn-start")?.addEventListener("click", startNextRun);
 syncDom();
 
 (window as unknown as Record<string, unknown>).__PRESSMAKE__ = {
   schemaVersion: 1,
   isReady: () => sceneReady && Boolean(phaserGame.isBooted),
-  start: () => {
-    phase = "playing";
-    syncDom();
-  },
+  start: startNextRun,
   restart: () => {
     restartCount += 1;
     tick = 0;
@@ -1089,6 +1104,7 @@ syncDom();
         gearAlpha: Number(activeScene.gearGraphic.alpha.toFixed(4)),
         gearFillHex: \`#\${activeScene.gearRim.fillColor.toString(16).padStart(6, "0")}\`,
         liveToothCount,
+        renderedToothCount: activeScene.gearTeeth.length,
         cameraZoom: Number(activeScene.cameras.main.zoom.toFixed(4)),
         cameraScrollX: activeScene.cameras.main.scrollX,
         cameraScrollY: activeScene.cameras.main.scrollY,

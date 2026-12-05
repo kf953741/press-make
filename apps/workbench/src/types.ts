@@ -800,6 +800,7 @@ export interface PressMakeDesktopBridge {
     projectSessionEpoch?: number;
     label?: string;
     promoteToRevision?: boolean;
+    turnToken?: string;
   }): Promise<CreatorCheckpointResult>;
   resolveDeclaredNaturalLanguageEdit?(req: {
     projectId: string;

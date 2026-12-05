@@ -1015,6 +1015,7 @@ export const CreateCreatorCheckpointRequestSchema = z
     projectSessionEpoch: SafeNonNegativeIntSchema.optional(),
     label: z.string().trim().min(1).max(200).optional(),
     promoteToRevision: z.boolean().optional(),
+    turnToken: z.string().trim().min(1).max(128).optional(),
   })
   .strict();
 export type CreateCreatorCheckpointRequest = z.input<typeof CreateCreatorCheckpointRequestSchema>;

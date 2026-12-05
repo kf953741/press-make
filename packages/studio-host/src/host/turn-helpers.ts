@@ -651,7 +651,7 @@ export async function relocateVerifiedPlaytestEvidence(
 }
 
 export async function buildCandidateInspectionOp(
-  ctx: OpenProjectSession,
+  ctx: Pick<OpenProjectSession, "engine">,
   candidateWorkspaceDir: string,
   tmpBase: string,
   signal?: AbortSignal,

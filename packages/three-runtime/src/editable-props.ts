@@ -444,7 +444,7 @@ export function readInitialEditableDocument(
   if (!rawText) return null;
   try {
     const parsed = JSON.parse(rawText) as unknown;
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) || (parsed as { schemaVersion?: unknown }).schemaVersion !== 1) return null;
     return parsed as RuntimeEditableDocumentLike;
   } catch {
     return null;
@@ -459,7 +459,7 @@ export function extractInitialEntityOverrides(
   doc: RuntimeEditableDocumentLike | null | undefined,
 ): Map<string, Record<string, RuntimeEditablePropValue>> {
   const overrides = new Map<string, Record<string, RuntimeEditablePropValue>>();
-  if (!doc || typeof doc !== "object") return overrides;
+  if (!doc || typeof doc !== "object" || doc.schemaVersion !== 1) return overrides;
 
   const merge = (entityId: string, rawProps: unknown) => {
     const id = entityId.trim();

@@ -17,6 +17,7 @@ export function createTuningPanel(context: TuningPanelContext) {
 
   let userOpenedAdvDetails = false;
   let syncingAdvDetails = false;
+  let preparingSave = false;
   let sliderDragSeq = 0;
   const activeSliderCoalesceKeys = new Map<string, string>();
 
@@ -531,6 +532,7 @@ export function createTuningPanel(context: TuningPanelContext) {
   }
 
   async function handleSaveTuning(): Promise<void> {
+    if (preparingSave) return;
     const snap = projectState.snapshot;
     if (
       !snap ||
@@ -543,6 +545,14 @@ export function createTuningPanel(context: TuningPanelContext) {
     ) {
       return;
     }
+    // Let accepted slider/inspector intents finish before the save busy flag
+    // blocks new edits; otherwise the last queued drag sample can be dropped.
+    preparingSave = true;
+    try { await context.creatorSession?.flushPendingEdits(); }
+    finally { preparingSave = false; }
+    if (!shell.isCurrentWorkspaceRevision(snap) || shell.isAnyWriteRunning() ||
+        projectState.projectSwitching || stageState.aiPreviewPending || stage.getAbState()?.active ||
+        shell.isSyncPendingSnapshot(projectState.snapshot)) return;
     const patch = getDirtyPatch();
     const hasEntityOverlay = Boolean(context.creatorSession?.hasEntityOverlayChanges());
     if (Object.keys(patch).length === 0 && !hasEntityOverlay) return;
@@ -562,6 +572,7 @@ export function createTuningPanel(context: TuningPanelContext) {
         const promoted = await context.creatorSession.createCheckpoint({
           label: hasEntityOverlay ? "保存对象与手感正式版本" : "保存手感正式版本",
           promoteToRevision: true,
+          turnToken: token,
         });
         const latestSnap = await context.projects.refreshSnapshot(snap.projectSessionId);
         if (projectState.snapshot?.projectSessionId !== snap.projectSessionId || turnState.activeTurnToken !== token) return;
@@ -574,7 +585,7 @@ export function createTuningPanel(context: TuningPanelContext) {
             stage.setAbState(null);
             shell.setActiveTab("game");
             await context.preview.mountPreviewRevision({ revision: promoted.committedRevision, captureFreeze: true });
-            shell.showToast(`已保存完整正式版本并通过验收：v${promoted.committedRevision}`);
+            shell.showToast(promoted.reason ?? `已保存完整正式版本并通过验收：v${promoted.committedRevision}`);
           }
         } else {
           const reason = promoted?.reason ?? "验证门禁未通过";

@@ -1009,7 +1009,7 @@ describe("createOriginalThreeGame", () => {
         schemaVersion: 1,
         cameraEntityId: "main-camera",
         entities: [
-          { entityId: "ceramic-vase", props: { color: "#10b981", roughness: 0.2, scale: 1.6, posX: 0.8 } },
+          { entityId: "ceramic-vase", props: { color: "#10b981", roughness: 0.2, scale: 1.6, posX: 0.8, undeclared: "ignored" } },
           { entityId: "main-camera", props: { fov: 52, chaseDistance: 4.8 } },
         ],
       },
@@ -1035,6 +1035,7 @@ describe("createOriginalThreeGame", () => {
     expect(vaseMesh.position.x).toBeCloseTo(0.8);
     expect(game.camera.fov).toBe(52);
     expect(game.getTuning().chaseDistance).toBe(4.8);
+    expect(game.getProjectionObjects().find(object => object.objectId === "ceramic-vase")?.props).not.toHaveProperty("undeclared");
     // Cold boot leaves appliedRevision at 0 so future live EditCommands start cleanly
     expect(game.getAppliedRevision()).toBe(0);
 
