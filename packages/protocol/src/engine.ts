@@ -68,6 +68,13 @@ export interface EngineEnvironmentStatus {
   details?: string;
 }
 
+export interface EngineCompileResult {
+  validation: ValidationReport;
+  artifact?: BuiltArtifact;
+  compilerVersion: string;
+  runtimePackVersion: string;
+}
+
 /**
  * Engine-agnostic adapter contract locked on Day 1.
  * `packages/core` must never import Phaser, Three.js, or Godot specifics directly.
@@ -75,12 +82,18 @@ export interface EngineEnvironmentStatus {
 export interface EngineAdapter {
   readonly id: EngineId;
   readonly displayName: string;
+  readonly compilerVersion?: string;
+  /** Content identity of installed compiler adapter and runtime dependencies. */
+  getCompilationFingerprint?(): Promise<string>;
+  readonly runtimePackVersion?: string;
   detectEnvironment?(): Promise<EngineEnvironmentStatus>;
   scaffold(targetDir: string, skeletonId: string, projectName: string): Promise<void>;
   /** Optional controlled pre-edit migration/preparation hook invoked on the isolated candidate copy BEFORE edits & source snapshot. */
   prepareCandidateWorkspace?(workspaceDir: string): Promise<void>;
   validate(workspaceDir: string, limits: RunLimits): Promise<ValidationReport>;
   build(stagingDir: string, outDir: string, limits: RunLimits): Promise<BuiltArtifact>;
+  /** Optional single-pass validate+build sharing one compiler invocation without weakening any schema/resolver/hash check. */
+  validateAndBuild?(stagingDir: string, outDir: string, limits: RunLimits): Promise<EngineCompileResult>;
   playtestProfile(project: ProjectMeta): PlaytestProfile;
   skillsDir(): string;
 }

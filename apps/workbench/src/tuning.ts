@@ -8,7 +8,7 @@ import type { TurnExecutionResult } from "./types.js";
 type TuningPanelContext = Pick<WorkbenchAppContext,
   "assets" | "desktop" | "dom" | "preview" | "projects" | "revisions" | "shell" | "stage"
   | "state" | "stream" | "turns" | "uiMode"
->;
+> & Partial<Pick<WorkbenchAppContext, "creatorSession">>;
 
 const TUNING_FLOATING_STORAGE_KEY = "pressmake.tuningFloatingMode";
 
@@ -17,6 +17,22 @@ export function createTuningPanel(context: TuningPanelContext) {
 
   let userOpenedAdvDetails = false;
   let syncingAdvDetails = false;
+  let preparingSave = false;
+  let sliderDragSeq = 0;
+  const activeSliderCoalesceKeys = new Map<string, string>();
+
+  function getSliderCoalesceKey(key: string): string {
+    let token = activeSliderCoalesceKeys.get(key);
+    if (!token) {
+      token = `slider:${key}:${++sliderDragSeq}`;
+      activeSliderCoalesceKeys.set(key, token);
+    }
+    return token;
+  }
+
+  function clearSliderCoalesceKey(key: string): void {
+    activeSliderCoalesceKeys.delete(key);
+  }
 
   let userFloatingPreference: boolean | null = (() => {
     try {
@@ -191,6 +207,10 @@ export function createTuningPanel(context: TuningPanelContext) {
     if (ab?.active && ab.displayedConfigValues && key in ab.displayedConfigValues) {
       return ab.displayedConfigValues[key]!;
     }
+    const sessionSnap = context.creatorSession?.getSnapshot();
+    if (sessionSnap && key in sessionSnap.documentView.values) {
+      return sessionSnap.documentView.values[key]!;
+    }
     if (key in tuningState.draftValues) return tuningState.draftValues[key]!;
     if (projectState.snapshot?.config && key in projectState.snapshot.config.values) {
       return projectState.snapshot.config.values[key]!;
@@ -199,6 +219,10 @@ export function createTuningPanel(context: TuningPanelContext) {
   }
 
   function getDirtyPatch(): Record<string, number | boolean> {
+    if (context.creatorSession?.getSnapshot()) {
+      const sessionDirty = context.creatorSession.getDirtyParamPatch();
+      if (Object.keys(sessionDirty).length > 0) return sessionDirty;
+    }
     const patch: Record<string, number | boolean> = {};
     for (const key of tuningState.dirtyKeys) {
       if (key in tuningState.draftValues) {
@@ -278,8 +302,10 @@ export function createTuningPanel(context: TuningPanelContext) {
         input.addEventListener("input", () => {
           const nextVal = Number(input.value);
           valSpan.textContent = formatSpecValue(nextVal, d.unit);
-          void handleLiveParamChange(d.key, nextVal);
+          void handleLiveParamChange(d.key, nextVal, getSliderCoalesceKey(d.key));
         });
+        input.addEventListener("change", () => clearSliderCoalesceKey(d.key));
+        input.addEventListener("pointerup", () => clearSliderCoalesceKey(d.key));
         item.append(label, input, valSpan);
         dom.quickSliders.appendChild(item);
       }
@@ -346,6 +372,9 @@ export function createTuningPanel(context: TuningPanelContext) {
   }
 
   function renderTuningPanel(): void {
+    const focused = document.activeElement;
+    if (focused instanceof HTMLInputElement && focused.type === "range" &&
+        dom.fullTuneList.contains(focused)) return;
     syncFloatingTuningLayout();
     dom.fullTuneList.innerHTML = "";
     const specs = projectState.snapshot?.config?.specs ?? [];
@@ -413,8 +442,10 @@ export function createTuningPanel(context: TuningPanelContext) {
           const nextNum = Number(slider.value);
           setSliderFill(nextNum);
           valSpan.textContent = formatSpecValue(nextNum, spec.unit);
-          void handleLiveParamChange(spec.key, nextNum);
+          void handleLiveParamChange(spec.key, nextNum, getSliderCoalesceKey(spec.key));
         });
+        slider.addEventListener("change", () => clearSliderCoalesceKey(spec.key));
+        slider.addEventListener("pointerup", () => clearSliderCoalesceKey(spec.key));
         item.appendChild(slider);
       }
 
@@ -423,15 +454,17 @@ export function createTuningPanel(context: TuningPanelContext) {
     renderGuardrailsSection();
   }
 
-  async function handleLiveParamChange(key: string, value: number | boolean): Promise<void> {
+  async function handleLiveParamChange(
+    key: string,
+    value: number | boolean,
+    coalesceKey?: string,
+  ): Promise<void> {
     // P0-3: Strictly forbid mutating parameters during read-only A/B comparison or sync pending!
     if (stage.getAbState()?.active || turnState.isMutatingTurn || stageState.aiPreviewPending || shell.isSyncPendingSnapshot(projectState.snapshot)) {
       shell.updateStatusChrome();
       renderTuningPanel();
       return;
     }
-
-    setDraftParam(key, value);
 
     const panelSlider = dom.fullTuneList.querySelector<HTMLInputElement>(
       `input[data-tune-key="${CSS.escape(key)}"]`,
@@ -448,16 +481,34 @@ export function createTuningPanel(context: TuningPanelContext) {
       }
     }
 
+    const snap = projectState.snapshot;
+    if (snap && context.creatorSession?.isSupported()) {
+      const outcome = await context.creatorSession.dispatchEdit({
+        target: { kind: "param", key },
+        patch: { [key]: value },
+        source: "slider",
+        ...(coalesceKey ? { coalesceKey } : {}),
+        label: key,
+      });
+      if (outcome.ok && outcome.result?.normalizedPatch && key in outcome.result.normalizedPatch) {
+        const appliedVal = outcome.result.normalizedPatch[key];
+        if (typeof appliedVal === "number" || typeof appliedVal === "boolean") {
+          setDraftParam(key, appliedVal);
+        }
+      }
+      shell.updateStatusChrome();
+      return;
+    }
+
+    setDraftParam(key, value);
     shell.updateStatusChrome();
 
-    // Hot-patch over MessageChannel with ZERO iframe reload!
-    const snap = projectState.snapshot;
+    // Legacy fallback when CreatorSession IPC is not mounted (e.g., partial unit test bridge)
     const preview = stage.getCurrentPreview();
     if (snap && stage.getBridgeMode() === "connected") {
       const res = await stage.bridge.tune({ [key]: value });
       if (res?.tuning && res.appliedKeys.includes(key) && tuningState.draftValues[key] === value &&
           shell.isCurrentWorkspaceRevision(snap) && stage.getCurrentPreview() === preview) {
-        // Align local draft value with step-quantized value applied by preview bridge!
         setDraftParam(key, res.tuning[key]!);
         shell.updateStatusChrome();
       }
@@ -465,6 +516,11 @@ export function createTuningPanel(context: TuningPanelContext) {
   }
 
   async function handleResetDraft(): Promise<void> {
+    if (context.creatorSession?.isSupported() && projectState.snapshot?.config) {
+      await context.creatorSession.dispatchEdit({ target: { kind: "param" },
+        patch: projectState.snapshot.config.values, source: "slider", label: "恢复已保存参数" });
+      return;
+    }
     if (stage.getAbState()?.active || turnState.isMutatingTurn || stageState.aiPreviewPending) return;
     syncDraftFromSnapshot();
     renderTuningPanel();
@@ -476,6 +532,7 @@ export function createTuningPanel(context: TuningPanelContext) {
   }
 
   async function handleSaveTuning(): Promise<void> {
+    if (preparingSave) return;
     const snap = projectState.snapshot;
     if (
       !snap ||
@@ -488,15 +545,55 @@ export function createTuningPanel(context: TuningPanelContext) {
     ) {
       return;
     }
+    // Let accepted slider/inspector intents finish before the save busy flag
+    // blocks new edits; otherwise the last queued drag sample can be dropped.
+    preparingSave = true;
+    try { await context.creatorSession?.flushPendingEdits(); }
+    finally { preparingSave = false; }
+    if (!shell.isCurrentWorkspaceRevision(snap) || shell.isAnyWriteRunning() ||
+        projectState.projectSwitching || stageState.aiPreviewPending || stage.getAbState()?.active ||
+        shell.isSyncPendingSnapshot(projectState.snapshot)) return;
     const patch = getDirtyPatch();
-    if (Object.keys(patch).length === 0) return;
+    const hasEntityOverlay = Boolean(context.creatorSession?.hasEntityOverlayChanges());
+    if (Object.keys(patch).length === 0 && !hasEntityOverlay) return;
 
     const token = makeTurnToken("tune");
     try {
       turnState.isMutatingTurn = true;
       turnState.activeTurnToken = token;
-      turnState.activeTurnPhase = "构建与试玩验证";
+      turnState.activeTurnPhase = hasEntityOverlay ? "保存完整作品文档并验证" : "构建与试玩验证";
       shell.updateStatusChrome();
+
+      if (
+        context.creatorSession?.isSupported() &&
+        typeof desktop.createCreatorCheckpoint === "function" &&
+        (hasEntityOverlay || context.creatorSession.hasDirtyDraft())
+      ) {
+        const promoted = await context.creatorSession.createCheckpoint({
+          label: hasEntityOverlay ? "保存对象与手感正式版本" : "保存手感正式版本",
+          promoteToRevision: true,
+          turnToken: token,
+        });
+        const latestSnap = await context.projects.refreshSnapshot(snap.projectSessionId);
+        if (projectState.snapshot?.projectSessionId !== snap.projectSessionId || turnState.activeTurnToken !== token) return;
+        if (promoted?.ok && promoted.committedRevision !== null) {
+          if (shell.isSyncPendingSnapshot(latestSnap)) {
+            projectState.workspaceSyncPending = true;
+            shell.showToast(`v${promoted.committedRevision} 已提交但工作区同步待恢复`, 4200);
+          } else {
+            syncDraftFromSnapshot();
+            stage.setAbState(null);
+            shell.setActiveTab("game");
+            await context.preview.mountPreviewRevision({ revision: promoted.committedRevision, captureFreeze: true });
+            shell.showToast(promoted.reason ?? `已保存完整正式版本并通过验收：v${promoted.committedRevision}`);
+          }
+        } else {
+          const reason = promoted?.reason ?? "验证门禁未通过";
+          context.stream.addNote("agent", `保存正式版本未通过验收（草稿已保留）：${reason}`);
+          shell.showToast(`验收未通过，草稿已保留：${reason}`, 4000);
+        }
+        return;
+      }
 
       const res: TurnExecutionResult = await desktop.submitTuningSave({
         projectId: snap.project.projectId,
@@ -822,6 +919,7 @@ export function createTuningPanel(context: TuningPanelContext) {
     bindEvents,
     getDirtyPatch,
     handleRollback,
+    handleSaveTuning,
     renderGuardrailsSection,
     renderQuickSliders,
     renderTuningPanel,

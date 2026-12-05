@@ -9,6 +9,7 @@ export * from "./glb-runtime-intake.js";
 export * from "./glb-generator.js";
 export * from "./actor-pipeline.js";
 export * from "./track-classifier.js";
+export * from "./compilation-provider.js";
 export * from "./orchestrator.js";
 export * from "./chat-history.js";
 export * from "./media-workshop.js";

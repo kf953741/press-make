@@ -1,5 +1,5 @@
 import { renameSync } from "node:fs";
-import { lstat, realpath, rm, writeFile } from "node:fs/promises";
+import { lstat, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
@@ -162,6 +162,24 @@ export async function renameProjectOp(
   });
 }
 
+async function protectCreatorCheckpoints(ctx: OpenProjectSession, protectedSourceRevs: Set<string>): Promise<void> {
+  let raw: unknown;
+  try {
+    raw = JSON.parse(await readFile(path.join(ctx.canonicalWorkspaceDir, ".pressmake/creator-session/checkpoints.json"), "utf8"));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+    throw error; // A damaged retention journal must stop GC, never turn saved work into garbage.
+  }
+  if (!Array.isArray(raw)) throw new Error("Invalid CreatorSession checkpoint retention journal");
+  for (const record of raw) {
+    if (!record || record.projectId !== ctx.project.projectId || typeof record.sourceRev !== "string" || !/^[a-f0-9]{64}$/.test(record.sourceRev)) {
+      throw new Error("Invalid CreatorSession checkpoint source reference");
+    }
+    await ctx.store.verifySealedSource(record.sourceRev);
+    protectedSourceRevs.add(record.sourceRev);
+  }
+}
+
 export async function getProjectStorageStatsOp(
   host: StudioHostOpsContext,
   rawReq: GetProjectStorageStatsRequest,
@@ -171,6 +189,7 @@ export async function getProjectStorageStatsOp(
   host.assertNotClosing(ctx);
   host.assertMatchingProjectId(ctx, req.projectId, req.projectSessionId);
   const refs = ctx.ledger.collectCasRetentionRefs(ctx.project.projectId, req.keepRecentArtifacts);
+  await protectCreatorCheckpoints(ctx, refs.protectedSourceRevs);
   await host.addProtectedFailedCandidates(ctx, refs.protectedSourceRevs);
   const activePreview = host.getActivePreviewInfo();
   if (activePreview?.projectSessionId === ctx.projectSessionId) {
@@ -208,6 +227,7 @@ export async function pruneProjectCacheOp(
     const lease = ctx.ledger.acquireMaintenanceLease(ctx.project.projectId);
     try {
       const refs = ctx.ledger.collectCasRetentionRefs(ctx.project.projectId, req.keepRecentArtifacts);
+      await protectCreatorCheckpoints(ctx, refs.protectedSourceRevs);
       await host.addProtectedFailedCandidates(ctx, refs.protectedSourceRevs);
       const activePreview = host.getActivePreviewInfo();
       if (activePreview?.projectSessionId === ctx.projectSessionId) {

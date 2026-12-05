@@ -1,0 +1,449 @@
+import { describe, expect, it, vi } from "vitest";
+import type {
+  CreatorSessionSnapshot,
+  DispatchEditCommandResponse,
+  EditCommand,
+  NaturalLanguageEditResolution,
+} from "@pressmake/protocol";
+import { getSelectedObjectAssetSlot, getSelectedObjectTuningKeys } from "../creator-flow.js";
+import type { SingleStageController } from "../stage-controller.js";
+import type { PressMakeDesktopBridge, ProjectedStageObject, StudioProjectSnapshot } from "../types.js";
+import { CreatorSessionClient } from "./creator-session-client.js";
+
+function makeSessionSnapshot(overrides?: Partial<CreatorSessionSnapshot>): CreatorSessionSnapshot {
+  return {
+    projectId: "proj-1",
+    projectSessionId: "sess-1",
+    projectSessionEpoch: 3,
+    documentRevision: 1,
+    activeRuntimeRevision: 1,
+    lastStageAckRevision: 1,
+    dirty: false,
+    canUndo: false,
+    canRedo: false,
+    undoCount: 0,
+    redoCount: 0,
+    lastCheckpointId: null,
+    documentView: {
+      schemaVersion: 1,
+      projectId: "proj-1",
+      engineId: "three-3d",
+      skeletonId: "skyward-drift",
+      documentRevision: 1,
+      specs: [
+        {
+          key: "turnRate",
+          label: "转向灵敏度",
+          type: "number",
+          min: 1,
+          max: 5,
+          step: 0.25,
+          defaultValue: 3,
+          category: "feel",
+        },
+      ],
+      values: { turnRate: 3 },
+      entities: [
+        {
+          entityId: "hero-kart",
+          sceneId: "main",
+          label: "主角卡丁车",
+          kind: "vehicle",
+          tuningKeys: ["turnRate"],
+          assetSlotId: "hero-kart-slot",
+          editableProps: [
+            { key: "color", label: "颜色", group: "material", type: "color", applyPolicy: "live" },
+          ],
+          props: { color: "#ef4444" },
+        },
+      ],
+      assetSlots: [],
+      cameraEntityId: "main-camera",
+    },
+    ...overrides,
+  };
+}
+
+describe("Workbench Phase 1 CreatorSessionClient & explicit stage bindings", () => {
+  it("queues saving after pending edits and returns an explicit checkpoint failure", async () => {
+    const snapshot = makeSessionSnapshot();
+    let finish!: () => void;
+    const heldEdit = new Promise<void>(resolve => { finish = resolve; });
+    const desktop = {
+      getCreatorSessionState: vi.fn(async () => snapshot),
+      dispatchEditCommand: vi.fn(async () => { await heldEdit; return { snapshot, result: {
+        status: "accepted", operationId: "one", normalizedPatch: { turnRate: 4 }, documentRevision: 1,
+        impactScope: "declared_param", requiresBuild: false, applyPolicy: "live",
+      } }; }),
+      createCreatorCheckpoint: vi.fn(async () => { throw new Error("read-only project"); }),
+    } as unknown as PressMakeDesktopBridge;
+    const project = { project: { projectId: "proj-1" }, projectSessionId: "sess-1" } as StudioProjectSnapshot;
+    const client = new CreatorSessionClient({ desktop, stage: { getBridgeMode: () => "legacy" } as unknown as SingleStageController,
+      getProjectSnapshot: () => project });
+    await client.syncFromProject(project);
+    const edit = client.dispatchEdit({ target: { kind: "param", key: "turnRate" }, patch: { turnRate: 4 }, source: "slider" });
+    const save = client.createCheckpoint({ promoteToRevision: true, turnToken: "save-token" });
+    await Promise.resolve();
+    expect(desktop.createCreatorCheckpoint).not.toHaveBeenCalled();
+    finish();
+    await edit;
+    expect(await save).toMatchObject({ ok: false, reason: "read-only project" });
+    expect(desktop.createCreatorCheckpoint).toHaveBeenCalledWith(expect.objectContaining({ turnToken: "save-token" }));
+  });
+  it("does not dispatch a resolved old-project intent into the newly opened project", async () => {
+    let project = { project: { projectId: "proj-1" }, projectSessionId: "sess-1" } as StudioProjectSnapshot;
+    let finish!: (resolution: NaturalLanguageEditResolution) => void;
+    const desktop = {
+      getCreatorSessionState: vi.fn(async () => makeSessionSnapshot()),
+      resolveDeclaredNaturalLanguageEdit: vi.fn(() => new Promise<NaturalLanguageEditResolution>(resolve => { finish = resolve; })),
+      dispatchEditCommand: vi.fn(),
+    } as unknown as PressMakeDesktopBridge;
+    const stage = { getBridgeMode: () => "connected", bridge: { patchObject: vi.fn() } } as unknown as SingleStageController;
+    const client = new CreatorSessionClient({ desktop, stage, getProjectSnapshot: () => project });
+    await client.syncFromProject(project);
+    const pending = client.resolveAndDispatchNaturalLanguage("把卡丁车改成天蓝色");
+    project = { project: { projectId: "proj-2" }, projectSessionId: "sess-2" } as StudioProjectSnapshot;
+    client.reset();
+    finish({ kind: "edit_command", command: { operationId: "late", projectSessionEpoch: 3,
+      expectedDocumentRevision: 1, target: { kind: "material", entityId: "hero-kart" },
+      patch: { color: "#38bdf8" }, source: "chat", applyPolicy: "live" },
+      summary: "late", matchedField: "hero-kart.color", confidence: "exact", usedRemoteModel: false });
+    expect((await pending).handled).toBe(true);
+    expect(desktop.dispatchEditCommand).not.toHaveBeenCalled();
+    expect(client.getSnapshot()).toBeNull();
+  });
+
+  it("serializes slider input and does not overwrite a revision conflict", async () => {
+    let snap = makeSessionSnapshot();
+    const revisions: number[] = [];
+    let conflict = false;
+    const desktop = {
+      getCreatorSessionState: vi.fn(async () => snap),
+      dispatchEditCommand: vi.fn(async ({ command }: { command: EditCommand }) => {
+        revisions.push(command.expectedDocumentRevision);
+        await Promise.resolve();
+        if (conflict) return { result: { status: "rejected", operationId: command.operationId,
+          rejectionCode: "REVISION_CONFLICT", reason: "Concurrent edit", impactScope: "declared_param",
+          documentRevision: snap.documentRevision, requiresBuild: false, applyPolicy: "live" }, snapshot: snap };
+        snap = { ...snap, documentRevision: snap.documentRevision + 1 };
+        return { result: { status: "accepted", operationId: command.operationId, normalizedPatch: command.patch,
+          impactScope: "declared_param", documentRevision: snap.documentRevision, requiresBuild: false,
+          applyPolicy: "live" }, snapshot: snap };
+      }),
+    } as unknown as PressMakeDesktopBridge;
+    const project = { project: { projectId: "proj-1" }, projectSessionId: "sess-1" } as StudioProjectSnapshot;
+    const client = new CreatorSessionClient({ desktop, stage: { getBridgeMode: () => "disconnected" } as unknown as SingleStageController,
+      getProjectSnapshot: () => project });
+    await client.syncFromProject(project);
+    const options = { target: { kind: "param" as const, key: "turnRate" }, source: "slider" as const, coalesceKey: "one-drag" };
+    await Promise.all([client.dispatchEdit({ ...options, patch: { turnRate: 3.5 } }), client.dispatchEdit({ ...options, patch: { turnRate: 4 } })]);
+    expect(revisions).toEqual([1, 2]);
+    conflict = true;
+    expect((await client.dispatchEdit({ ...options, patch: { turnRate: 4.5 } })).ok).toBe(false);
+    expect(desktop.dispatchEditCommand).toHaveBeenCalledTimes(3);
+  });
+  it("prefers explicit stage-bridge tuningKeys and assetSlotId over name-similarity guessing", () => {
+    const annotatedObj: ProjectedStageObject = {
+      objectId: "opaque-node-42",
+      label: "Custom Widget",
+      kind: "prop",
+      tuningKeys: ["turnRate"],
+      assetSlotId: "hero-kart-slot",
+    };
+
+    const keys = getSelectedObjectTuningKeys(annotatedObj, [
+      { key: "widgetSpeed", label: "Widget Speed", type: "number", min: 1, max: 10, step: 1, defaultValue: 5, category: "feel" },
+      { key: "turnRate", label: "转向灵敏度", type: "number", min: 1, max: 5, step: 0.25, defaultValue: 3, category: "feel" },
+    ]);
+    expect(keys).toEqual(["turnRate"]);
+
+    const slot = getSelectedObjectAssetSlot(annotatedObj, [
+      {
+        slotId: "custom-widget-decoy",
+        kind: "sprite",
+        label: "Custom Widget",
+        adoptedPath: "assets/widget.png",
+        adoptedHash: "a".repeat(64),
+        expectedWidth: 64,
+        expectedHeight: 64,
+        maxAspectDelta: 0.2,
+        provenance: { source: "procedural", license: "MIT" },
+      },
+      {
+        slotId: "hero-kart-slot",
+        kind: "sprite",
+        label: "Kart",
+        adoptedPath: "assets/kart.png",
+        adoptedHash: "b".repeat(64),
+        expectedWidth: 64,
+        expectedHeight: 64,
+        maxAspectDelta: 0.2,
+        provenance: { source: "procedural", license: "MIT" },
+      },
+    ]);
+    expect(slot).toBe("hero-kart-slot");
+  });
+
+  it("dispatches EditCommand, applies patch to stage bridge, acknowledges Stage ACK, and routes NL edits without AI turn", async () => {
+    let currentSnap = makeSessionSnapshot();
+    const ackCalls: unknown[] = [];
+
+    const desktop = {
+      getCreatorSessionState: vi.fn(async () => currentSnap),
+      dispatchEditCommand: vi.fn(async ({ command }): Promise<DispatchEditCommandResponse> => {
+        const nextRev = currentSnap.documentRevision + 1;
+        currentSnap = makeSessionSnapshot({
+          documentRevision: nextRev,
+          dirty: true,
+          canUndo: true,
+          undoCount: currentSnap.undoCount + 1,
+        });
+        return {
+          result: {
+            status: "accepted",
+            operationId: command.operationId,
+            normalizedPatch: command.patch,
+            impactScope: "object_prop",
+            documentRevision: nextRev,
+            requiresBuild: false,
+            applyPolicy: "live",
+          },
+          snapshot: currentSnap,
+        };
+      }),
+      ackStageRevision: vi.fn(async (req) => {
+        ackCalls.push(req);
+        currentSnap = makeSessionSnapshot({
+          ...currentSnap,
+          lastStageAckRevision: req.appliedRevision,
+          activeRuntimeRevision: req.appliedRevision,
+        });
+        return {
+          accepted: true,
+          ack: {
+            ok: req.ok,
+            appliedRevision: req.appliedRevision,
+            entityId: req.entityId,
+            appliedProps: req.appliedProps ?? {},
+            applyPolicy: req.applyPolicy ?? "live",
+          },
+          snapshot: currentSnap,
+        };
+      }),
+      undoEditCommand: vi.fn(async () => {
+        const nextRev = currentSnap.documentRevision + 1;
+        const appliedCommand: EditCommand = {
+          operationId: "undo-1",
+          projectSessionEpoch: 3,
+          expectedDocumentRevision: currentSnap.documentRevision,
+          target: { kind: "material", entityId: "hero-kart" },
+          patch: { color: "#ef4444" },
+          applyPolicy: "live",
+          source: "undo_redo",
+        };
+        currentSnap = makeSessionSnapshot({
+          documentRevision: nextRev,
+          canUndo: false,
+          canRedo: true,
+          undoCount: 0,
+          redoCount: 1,
+        });
+        return {
+          result: {
+            status: "accepted" as const,
+            operationId: "undo-1",
+            normalizedPatch: { color: "#ef4444" },
+            impactScope: "object_prop" as const,
+            documentRevision: nextRev,
+            requiresBuild: false,
+            applyPolicy: "live" as const,
+          },
+          snapshot: currentSnap,
+          appliedCommand,
+        };
+      }),
+      resolveDeclaredNaturalLanguageEdit: vi.fn(async ({ text }): Promise<NaturalLanguageEditResolution> => {
+        if (text.includes("天蓝色")) {
+          return {
+            kind: "edit_command",
+            command: {
+              operationId: "nl-color-1",
+              projectSessionEpoch: 3,
+              expectedDocumentRevision: currentSnap.documentRevision,
+              target: { kind: "material", entityId: "hero-kart" },
+              patch: { color: "#38bdf8" },
+              applyPolicy: "live",
+              source: "chat",
+            },
+            summary: "已将主角卡丁车颜色改为天蓝色",
+            matchedField: "hero-kart.color",
+            confidence: "exact",
+            usedRemoteModel: false,
+          };
+        }
+        return {
+          kind: "not_declared",
+          reason: "Requires behavior code changes",
+          impactScope: "behavior_code",
+          suggestedPath: "coding_agent",
+        };
+      }),
+    } as unknown as PressMakeDesktopBridge;
+
+    const patchObjectMock = vi.fn(async (objectId: string, patch: Record<string, unknown>, opts?: { documentRevision?: number }) => ({
+      ok: true,
+      objectId,
+      appliedKeys: Object.keys(patch),
+      rejectedKeys: [],
+      props: patch,
+      appliedRevision: opts?.documentRevision ?? 0,
+      applyPolicy: "live" as const,
+      ack: {
+        ok: true,
+        appliedRevision: opts?.documentRevision ?? 0,
+        entityId: objectId,
+        appliedProps: patch,
+        applyPolicy: "live" as const,
+      },
+    }));
+
+    const stage = {
+      getBridgeMode: () => "connected",
+      bridge: {
+        tune: vi.fn(),
+        patchObject: patchObjectMock,
+      },
+    } as unknown as SingleStageController;
+
+    const projectSnap = {
+      project: { projectId: "proj-1" },
+      projectSessionId: "sess-1",
+    } as unknown as StudioProjectSnapshot;
+
+    const client = new CreatorSessionClient({
+      desktop,
+      stage,
+      getProjectSnapshot: () => projectSnap,
+    });
+
+    await client.syncFromProject(projectSnap);
+    expect(client.getSnapshot()?.projectSessionEpoch).toBe(3);
+
+    // 1. Natural language declared edit -> handled locally with Stage ACK
+    const nlHit = await client.resolveAndDispatchNaturalLanguage("把主角卡丁车改成天蓝色");
+    expect(nlHit.handled).toBe(true);
+    expect(patchObjectMock).toHaveBeenCalledWith(
+      "hero-kart",
+      { color: "#38bdf8" },
+      expect.objectContaining({ documentRevision: 2 }),
+    );
+    expect(ackCalls).toHaveLength(1);
+    expect(client.getSnapshot()?.lastStageAckRevision).toBe(2);
+
+    // 2. Undeclared behavior change -> honestly returns handled=false for coding-agent fallback
+    const nlMiss = await client.resolveAndDispatchNaturalLanguage("新增一个二段跳连击机制");
+    expect(nlMiss.handled).toBe(false);
+    expect(nlMiss.kind).toBe("not_declared");
+
+    // 3. Undo drives stage hot-sync + ACK
+    const undoOut = await client.undo();
+    expect(undoOut.ok).toBe(true);
+    expect(patchObjectMock).toHaveBeenLastCalledWith(
+      "hero-kart",
+      { color: "#ef4444" },
+      expect.objectContaining({ documentRevision: 3 }),
+    );
+    expect(client.getSnapshot()?.lastStageAckRevision).toBe(3);
+  });
+
+  it("replays both dirty tuning params and entityPatchOverlay onto a remounted stage iframe and verifies real ACKs", async () => {
+    const remountSnap = makeSessionSnapshot({
+      documentRevision: 4,
+      dirty: true,
+      documentView: {
+        ...makeSessionSnapshot().documentView,
+        documentRevision: 4,
+        values: { turnRate: 4.5 },
+      },
+      entityPatchOverlay: {
+        "hero-kart": { color: "#10b981" },
+        "main-camera": { fov: 56 },
+      },
+    });
+
+    const tuneMock = vi.fn(async (patch: Record<string, number | boolean>, meta: { documentRevision: number; operationId: string }) => ({
+      appliedKeys: Object.keys(patch),
+      tuning: patch,
+      appliedRevision: meta.documentRevision,
+      ack: {
+        ok: true,
+        operationId: meta.operationId,
+        appliedRevision: meta.documentRevision,
+        entityId: "__tuning__",
+        appliedProps: patch,
+        applyPolicy: "live" as const,
+      },
+    }));
+    const patchObjectMock = vi.fn(async (entityId: string, patch: Record<string, unknown>, meta: { documentRevision: number; operationId: string }) => ({
+      ok: true,
+      objectId: entityId,
+      appliedKeys: Object.keys(patch),
+      rejectedKeys: [],
+      props: patch,
+      appliedRevision: meta.documentRevision,
+      applyPolicy: "live" as const,
+      ack: {
+        ok: true,
+        operationId: meta.operationId,
+        appliedRevision: meta.documentRevision,
+        entityId,
+        appliedProps: patch,
+        applyPolicy: "live" as const,
+      },
+    }));
+
+    const desktop = {
+      getCreatorSessionState: vi.fn(async () => remountSnap),
+      dispatchEditCommand: vi.fn(async ({ command }: { command: EditCommand }) => ({
+        result: { status: "accepted", operationId: command.operationId, normalizedPatch: command.patch,
+          documentRevision: 4, applyPolicy: "live", impactScope: "object_prop", requiresBuild: false }, snapshot: remountSnap,
+      })),
+      ackStageRevision: vi.fn(async () => ({ accepted: true, snapshot: remountSnap })),
+    } as unknown as PressMakeDesktopBridge;
+
+    const stage = {
+      getBridgeMode: () => "connected",
+      bridge: { tune: tuneMock, patchObject: patchObjectMock },
+    } as unknown as SingleStageController;
+
+    const projectSnap = {
+      project: { projectId: "proj-1" },
+      projectSessionId: "sess-1",
+      config: { schemaVersion: 1, specs: [], values: { turnRate: 3.25 } },
+    } as unknown as StudioProjectSnapshot;
+
+    const client = new CreatorSessionClient({
+      desktop,
+      stage,
+      getProjectSnapshot: () => projectSnap,
+    });
+
+    const replay = await client.replayDraftStateToStage(projectSnap);
+    expect(client.hasEntityOverlayChanges()).toBe(true);
+    expect(replay.allAcked).toBe(true);
+    expect(replay.replayedParams).toBe(1);
+    expect(replay.replayedEntities).toBe(2);
+    expect(tuneMock).toHaveBeenCalledWith({ turnRate: 4.5 }, expect.objectContaining({ documentRevision: 4, operationId: expect.any(String) }));
+    expect(patchObjectMock).toHaveBeenNthCalledWith(1, "hero-kart", { color: "#10b981" }, expect.objectContaining({ applyPolicy: "live", documentRevision: 4 }));
+    expect(patchObjectMock).toHaveBeenNthCalledWith(2, "main-camera", { fov: 56 }, expect.objectContaining({ applyPolicy: "live", documentRevision: 4 }));
+    expect(desktop.ackStageRevision).toHaveBeenCalledTimes(3);
+
+    // Missing or forged ACKs cannot pass restoration via appliedKeys or matching values alone.
+    (desktop.ackStageRevision as ReturnType<typeof vi.fn>).mockClear();
+    tuneMock.mockImplementationOnce(async (patch, meta) => ({ appliedKeys: Object.keys(patch), tuning: patch,
+      appliedRevision: meta.documentRevision, ack: { ok: true, operationId: "forged",
+        appliedRevision: meta.documentRevision, entityId: "__tuning__", appliedProps: patch, applyPolicy: "live" } }));
+    expect((await client.replayDraftStateToStage(projectSnap)).allAcked).toBe(false);
+    expect(desktop.ackStageRevision).not.toHaveBeenCalled();
+  });
+});

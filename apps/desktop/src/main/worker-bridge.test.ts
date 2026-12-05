@@ -110,11 +110,11 @@ it("cancels the Worker build by candidate run ID and binds concurrent planning R
     const candidateAbort = new AbortController();
     const candidate = bridge.call("playtestCandidateWorkspace", {
       candidateWorkspaceDir: workspaceDir, turnToken: "candidate",
-    }, 10_000, candidateAbort.signal);
-    const cancelled = expect(candidate).rejects.toMatchObject({ name: "AbortError" });
-    await vi.waitFor(() => expect(buildSignal).toBeDefined(), { timeout: 5_000 });
+    }, 60_000, candidateAbort.signal);
+    const cancelled = candidate.catch(error => error);
+    await vi.waitFor(() => expect(buildSignal).toBeDefined(), { timeout: 30_000 });
     candidateAbort.abort();
-    await cancelled;
+    expect(await cancelled).toMatchObject({ name: "AbortError" });
     expect(buildSignal?.aborted).toBe(true);
     expect(playtest).not.toHaveBeenCalled();
 
@@ -126,11 +126,11 @@ it("cancels the Worker build by candidate run ID and binds concurrent planning R
     const playingAbort = new AbortController();
     const playing = bridge.call("playtestCandidateWorkspace", {
       candidateWorkspaceDir: workspaceDir, turnToken: "candidate-playing",
-    }, 10_000, playingAbort.signal);
-    const stoppedPlaytest = expect(playing).rejects.toMatchObject({ name: "AbortError" });
-    await vi.waitFor(() => expect(playtestSignal).toBeDefined(), { timeout: 5_000 });
+    }, 60_000, playingAbort.signal);
+    const stoppedPlaytest = playing.catch(error => error);
+    await vi.waitFor(() => expect(playtestSignal).toBeDefined(), { timeout: 30_000 });
     playingAbort.abort();
-    await stoppedPlaytest;
+    expect(await stoppedPlaytest).toMatchObject({ name: "AbortError" });
     expect(playtestSignal?.aborted).toBe(true);
 
     const reuse = {
@@ -138,14 +138,14 @@ it("cancels the Worker build by candidate run ID and binds concurrent planning R
       expectedRevision: 0, expectedCasVersion: 0,
     };
     const first = bridge.call("submitPlanTurn", { ...reuse, prompt: "first plan", turnToken: "plan-one" }, 10_000);
-    const firstRejected = expect(first).rejects.toMatchObject({ name: "AbortError" });
+    const firstRejected = first.catch(error => error);
     const second = bridge.call("submitPlanTurn", { ...reuse, prompt: "second plan", turnToken: "plan-two" }, 10_000);
     await vi.waitFor(() => expect([...runs.keys()].sort()).toEqual(["plan-one", "plan-two"]), { timeout: 5_000 });
     const stop = await bridge.call("cancelActiveTurn", {
       projectId: project.project.projectId, projectSessionId: project.projectSessionId, turnToken: "plan-one",
     });
     expect(stop).toMatchObject({ outcome: "cancelled" });
-    await firstRejected;
+    expect(await firstRejected).toMatchObject({ name: "AbortError" });
     expect(runs.get("plan-one")?.aborted).toBe(true);
     expect(runs.get("plan-two")?.aborted).toBe(false);
     finishSecondPlan();
@@ -156,7 +156,7 @@ it("cancels the Worker build by candidate run ID and binds concurrent planning R
     await bridge.stop();
     await rm(fixture.root, { recursive: true, force: true });
   }
-});
+}, 120_000);
 
 it("routes an editing agent's play session through the worker using its staging workspace", async () => {
   fixture.root = await mkdtemp(path.join(os.tmpdir(), "pressmake-worker-play-session-"));

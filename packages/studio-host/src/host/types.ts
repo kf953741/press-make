@@ -47,6 +47,7 @@ import type { PlaySessionAction, PlaySessionBackend } from "@pressmake/playtest/
 import type { MultiSeedSimulationParams } from "@pressmake/playtest/kernel";
 import type { SecretStore } from "../credentials.js";
 import type { EnginePluginRegistry } from "../engine-plugins.js";
+import type { CompilationReceiptCache } from "../session/compilation-receipt-cache.js";
 import type {
   OpenedStudioProject,
   StudioEnginesOptions,
@@ -387,6 +388,7 @@ export interface StudioHostOptions {
 }
 
 export type OpenProjectSession = OpenedStudioProject & {
+  directorMediaBridge?: import("../director/director-async-media-bridge.js").DirectorAsyncMediaBridge;
   projectSessionId: string;
   draftPreview?: { artifact: BuiltArtifact; outDir: string };
   recentFailedCandidateSourceRevs?: string[];
@@ -564,6 +566,7 @@ export interface StudioHostOpsContext {
   readonly verifiedInlineImages: Map<string, VerifiedInlineImageRecord>;
   readonly playSessionTmpDirs: Map<string, string>;
   readonly playSessionTmpPendingCleanup: Set<Promise<void>>;
+  readonly compilationCache: CompilationReceiptCache;
   getActiveProject(): OpenProjectSession | null;
   getActiveTurnCtx(): {
     state: ActiveTurnState;

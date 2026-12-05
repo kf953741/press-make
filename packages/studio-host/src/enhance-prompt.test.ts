@@ -167,6 +167,8 @@ describe("StudioHost.enhancePrompt & Plan Mode directorSpec wiring", () => {
     } finally {
       artwork?.close();
       extraArtwork?.close();
+      await artwork?.bridge.close();
+      await extraArtwork?.bridge.close();
       opened.ledger.close();
     }
   });

@@ -10,7 +10,7 @@ const pkgDir = path.resolve(path.dirname(scriptPath), "..");
 const srcDir = path.join(pkgDir, "src");
 const partialsDir = path.join(srcDir, "partials");
 const distDir = path.join(pkgDir, "dist");
-const staticFiles = ["index.html", "styles.css"];
+const staticFiles = ["index.html", "styles.css", "session/object-inspector.css"];
 const bundleOutputs = ["app.js", "glb-webgl.js"];
 
 const INCLUDE_LINE_RE = /^([ \t]*)<!--\s*@include\s+([^>\s]+?)\s*-->[ \t]*$/gm;
@@ -214,7 +214,9 @@ async function copyStaticFiles(outDir, files = staticFiles) {
         await writeFile(path.join(outDir, "index.html"), html, "utf8");
         return;
       }
-      await copyFile(path.join(srcDir, file), path.join(outDir, file));
+      const dest = path.join(outDir, file);
+      await mkdir(path.dirname(dest), { recursive: true });
+      await copyFile(path.join(srcDir, file), dest);
     }),
   );
   const mediaSrc = path.join(srcDir, "media");

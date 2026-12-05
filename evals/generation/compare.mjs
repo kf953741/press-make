@@ -5,6 +5,29 @@ import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
+import {
+  EXTERNAL_MEDIA_MODES,
+  PHASE2_LANES,
+  REQUIRED_MILESTONES,
+  aggregatePhase2Reports,
+  comparePhase2LaneBatches,
+  computePercentile,
+  createBlindEvalRubric,
+  normalizePhase2Report,
+  validatePhase2Matrix,
+} from "./phase2-eval-harness.mjs";
+
+export {
+  EXTERNAL_MEDIA_MODES,
+  PHASE2_LANES,
+  REQUIRED_MILESTONES,
+  aggregatePhase2Reports,
+  comparePhase2LaneBatches,
+  computePercentile,
+  createBlindEvalRubric,
+  normalizePhase2Report,
+  validatePhase2Matrix,
+};
 
 const isRecord = v => v !== null && typeof v === "object" && !Array.isArray(v);
 const nonblank = v => typeof v === "string" && v.trim().length > 0;
@@ -51,6 +74,7 @@ function provenanceOf(report) {
     // across the sides: effort is intentionally one of its fields.
     const keys = ["sourceHead", "sourceDirty", "model", "effort", "externalMedia", "maxRepairRounds",
       "timeoutMinutes", "directionHash", "caseHash", "promptHash"];
+    if (owned(report, "creationFlow")) keys.push("creationFlow");
     if (!hex(declared.inputHash, 64) || !keys.every(k => owned(report, k)) ||
         hash(canon(Object.fromEntries(keys.map(k => [k, report[k]])))) !== declared.inputHash)
       inconsistent.push("inputHash");
@@ -110,6 +134,11 @@ function timingOf(report) {
 function outcome(report) {
   const evidence = evidenceOf(report);
   const timing = timingOf(report);
+  const stageTimingsRaw = isRecord(report.stageTimingsMs) ? report.stageTimingsMs : null;
+  const lane = nonblank(report.lane) ? report.lane : (validCase(report.case) && nonblank(report.case.lane) ? report.case.lane : null);
+  const externalMediaMode = nonblank(report.externalMediaMode)
+    ? report.externalMediaMode
+    : (typeof report.externalMedia === "boolean" ? (report.externalMedia ? "on" : "off") : null);
   const status = STATUS.has(report.status) ? report.status : "unknown";
   const hasPlayableEndpoint = status === "playable" && timing.reportFinishedMs !== null &&
     timing.milestoneOrderValid && evidence?.artifactBound && evidence.provenanceComplete &&
@@ -129,6 +158,13 @@ function outcome(report) {
     repairBudget: ms(report.maxRepairRounds) ? report.maxRepairRounds : null,
     timeoutMinutes: budget(report.timeoutMinutes) ? report.timeoutMinutes : null,
     caseId: validCase(report.case) ? report.case.id : null,
+    lane,
+    externalMediaMode,
+    stageTimingsMs: stageTimingsRaw,
+    phase1ZeroAgentEditRatio: typeof report.phase1ZeroAgentEditRatio === "number" && Number.isFinite(report.phase1ZeroAgentEditRatio)
+      ? report.phase1ZeroAgentEditRatio
+      : null,
+    blindEvalRubric: isRecord(report.blindEvalRubric) ? report.blindEvalRubric : null,
     status,
     hasPlayableEndpoint: Boolean(hasPlayableEndpoint),
     timing,
@@ -154,6 +190,11 @@ export function compareGenerationReports(before, after) {
     add("report_provenance_inconsistent", "A reported input, case or prompt fingerprint does not validate against its report.");
   if (hex(before.promptHash, 64) && hex(after.promptHash, 64) && before.promptHash !== after.promptHash)
     add("effective_prompt_not_equal", "Recorded effective prompt fingerprints differ.");
+  if ((before.creationFlow ?? "legacy") !== (after.creationFlow ?? "legacy"))
+    add("creation_flow_not_equal", "Creation flows must match on both sides.");
+  if ((owned(before, "submittedPromptHash") || owned(after, "submittedPromptHash")) &&
+      (!hex(before.submittedPromptHash, 64) || before.submittedPromptHash !== after.submittedPromptHash))
+    add("submitted_prompt_not_equal", "Actual submitted prompt fingerprints must match.");
   if (![before.directionHash, after.directionHash].every(x => x === null || hex(x, 64)) || before.directionHash !== after.directionHash)
     add("direction_not_equal", "Optional extra direction must be explicitly absent on both or use the same digest.");
   if (!a.model || a.model !== b.model ||
@@ -163,6 +204,17 @@ export function compareGenerationReports(before, after) {
     add("provider_not_equal", "Observed providers differ.");
   if (![before.externalMedia, after.externalMedia].every(v => typeof v === "boolean") || before.externalMedia !== after.externalMedia)
     add("media_not_equal", "External media setting must be known and equal.");
+  if ((a.lane || b.lane) && a.lane !== b.lane)
+    add("lane_not_equal", "Refusing cross-lane comparison: capability_composition, hybrid_new_rules, and brand_new_rules must never be mixed.");
+  if ([before, after].some((r) => (r.lane !== undefined && (!PHASE2_LANES.includes(r.lane) || (r.case?.lane && r.lane !== r.case.lane))) ||
+      (r.split !== undefined && r.case?.split && r.split !== r.case.split))) {
+    add("phase2_identity_inconsistent", "Phase 2 lane and split must match the embedded frozen case.");
+  }
+  if ((owned(before, "externalMediaMode") || owned(after, "externalMediaMode")) &&
+      (a.externalMediaMode !== b.externalMediaMode ||
+        (typeof before.externalMedia === "boolean" && before.externalMediaMode !== (before.externalMedia ? "on" : "off")) ||
+        (typeof after.externalMedia === "boolean" && after.externalMediaMode !== (after.externalMedia ? "on" : "off"))))
+    add("external_media_mode_not_equal", "External media mode (off vs on) must be consistent and equal on both sides.");
   if (![before.maxRepairRounds, after.maxRepairRounds].every(ms) || before.maxRepairRounds !== after.maxRepairRounds)
     add("repair_budget_not_equal", "Configured maximum repair rounds must be known and equal.");
   if (![before.timeoutMinutes, after.timeoutMinutes].every(budget) || before.timeoutMinutes !== after.timeoutMinutes)

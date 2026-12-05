@@ -1,3 +1,4 @@
+import type { EditablePropSpec } from "@pressmake/protocol";
 import type { ProjectedStageObject, StageProjectionSnapshot } from "./types.js";
 
 export const MAX_INSPECT_PROP_KEYS = 24;
@@ -35,6 +36,10 @@ export interface ExtendedProjectedFields {
   parentId?: string;
   worldPos?: WorldPosition;
   visible?: boolean;
+  tuningKeys?: string[];
+  assetSlotId?: string | null;
+  editableProps?: EditablePropSpec[];
+  aliases?: string[];
   props?: Record<string, SceneInspectPropValue>;
 }
 
@@ -202,6 +207,68 @@ function parseInspectProps(raw: unknown): Record<string, SceneInspectPropValue> 
   return accepted > 0 ? out : undefined;
 }
 
+function parseStringList(raw: unknown, maxItems: number, maxLen: number): string[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const item of raw.slice(0, maxItems)) {
+    if (typeof item !== "string") continue;
+    const trimmed = item.trim();
+    if (!trimmed || trimmed.length > maxLen || FORBIDDEN_PROP_KEYS.has(trimmed) || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+function parseEditablePropSpecs(raw: unknown): EditablePropSpec[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const out: EditablePropSpec[] = [];
+  const seen = new Set<string>();
+  for (const item of raw.slice(0, MAX_INSPECT_PROP_KEYS)) {
+    if (!isPlainRecord(item)) continue;
+    const key = typeof item.key === "string" ? item.key.trim() : "";
+    if (!key || key.length > MAX_INSPECT_PROP_KEY_LENGTH || FORBIDDEN_PROP_KEYS.has(key) || seen.has(key)) continue;
+    const type = item.type;
+    if (type !== "number" && type !== "boolean" && type !== "string" && type !== "color") continue;
+    const group =
+      item.group === "prop" || item.group === "camera" || item.group === "material" || item.group === "transform"
+        ? item.group
+        : "prop";
+    const applyPolicy = item.applyPolicy === "next_restart" ? "next_restart" : "live";
+    const label = typeof item.label === "string" && item.label.trim() ? item.label.trim().slice(0, 120) : undefined;
+    const unit = typeof item.unit === "string" && item.unit.trim() ? item.unit.trim().slice(0, 24) : undefined;
+    const min = typeof item.min === "number" && Number.isFinite(item.min) ? item.min : undefined;
+    const max = typeof item.max === "number" && Number.isFinite(item.max) ? item.max : undefined;
+    const step = typeof item.step === "number" && Number.isFinite(item.step) && item.step > 0 ? item.step : undefined;
+    const options = parseStringList(item.options, 32, 80);
+    const aliases = parseStringList(item.aliases, 16, 64);
+    const defaultValue =
+      typeof item.defaultValue === "boolean" ||
+      typeof item.defaultValue === "string" ||
+      item.defaultValue === null ||
+      (typeof item.defaultValue === "number" && Number.isFinite(item.defaultValue))
+        ? item.defaultValue
+        : undefined;
+    seen.add(key);
+    out.push({
+      key,
+      group,
+      type,
+      applyPolicy,
+      ...(label ? { label } : {}),
+      ...(unit ? { unit } : {}),
+      ...(min !== undefined ? { min } : {}),
+      ...(max !== undefined ? { max } : {}),
+      ...(step !== undefined ? { step } : {}),
+      ...(options ? { options } : {}),
+      ...(aliases ? { aliases } : {}),
+      ...(defaultValue !== undefined ? { defaultValue } : {}),
+    });
+  }
+  return out.length > 0 ? out : undefined;
+}
+
 /**
  * Defensively extracts optional scene-inspect metadata
  * from a projected stage object while blocking prototype pollution and bounding key/value sizes.
@@ -214,12 +281,21 @@ export function parseExtendedProjectedFields(raw: unknown): ExtendedProjectedFie
   const parentId = parseStageObjectId(record.parentId);
   const worldPos = parseWorldPos(record.worldPos);
   const visible = typeof record.visible === "boolean" ? record.visible : undefined;
+  const tuningKeys = parseStringList(record.tuningKeys, 32, 80);
+  const assetSlotId =
+    record.assetSlotId === null ? null : parseStageObjectId(record.assetSlotId);
+  const editableProps = parseEditablePropSpecs(record.editableProps);
+  const aliases = parseStringList(record.aliases, 16, 64);
   const props = parseInspectProps(record.props);
 
   return {
     ...(parentId ? { parentId } : {}),
     ...(worldPos ? { worldPos } : {}),
     ...(visible !== undefined ? { visible } : {}),
+    ...(tuningKeys ? { tuningKeys } : {}),
+    ...(assetSlotId !== undefined ? { assetSlotId } : {}),
+    ...(editableProps ? { editableProps } : {}),
+    ...(aliases ? { aliases } : {}),
     ...(props ? { props } : {}),
   };
 }

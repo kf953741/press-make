@@ -88,7 +88,7 @@ interface ActiveStageRecording {
 type PreviewStageContext = Pick<WorkbenchAppContext,
   "assets" | "desktop" | "dom" | "projects" | "revisions" | "settings" | "shell" | "stage"
   | "state" | "stream" | "tuning" | "turns"
->;
+> & Partial<Pick<WorkbenchAppContext, "creatorSession" | "objectInspector">>;
 
 export function createPreviewStage(context: PreviewStageContext) {
   const { dom, desktop, stage, shell, state } = context;
@@ -1409,10 +1409,16 @@ export function createPreviewStage(context: PreviewStageContext) {
     }
     if (!mounted.mounted || !isCurrentMount(request)) return null;
     if (!ab && mounted.bridge.mode === "connected" && (viewingWorkspaceRevision || !stageState.aiPreviewPending)) {
-      const dirty = context.tuning.getDirtyPatch();
-      if (Object.keys(dirty).length > 0 && !stage.getAbState()?.active) {
-        await stage.bridge.tune(dirty);
+      if (context.creatorSession?.isSupported() && !stage.getAbState()?.active) {
+        const replay = await context.creatorSession.replayDraftStateToStage(snap);
         if (!isCurrentMount(request)) return null;
+        if (!replay.allAcked) shell.showToast("草稿已保存，舞台恢复尚未全部确认，请重试预览", 4000);
+      } else {
+        const dirty = context.tuning.getDirtyPatch();
+        if (Object.keys(dirty).length > 0 && !stage.getAbState()?.active) {
+          await stage.bridge.tune(dirty);
+          if (!isCurrentMount(request)) return null;
+        }
       }
     }
 
@@ -1758,6 +1764,7 @@ export function createPreviewStage(context: PreviewStageContext) {
       dom.pickReticle.classList.remove("visible");
       dom.selectionChip.classList.remove("visible");
       dom.composerSelectionChip.classList.remove("open");
+      context.objectInspector?.render(null);
       return;
     }
 
@@ -1777,6 +1784,7 @@ export function createPreviewStage(context: PreviewStageContext) {
 
     dom.composerSelectionLabel.textContent = `舞台选中：${obj.label}`;
     dom.composerSelectionChip.classList.add("open");
+    context.objectInspector?.render(obj);
   }
 
   function clearSelectionUi(): void {
@@ -2146,6 +2154,7 @@ export function createPreviewStage(context: PreviewStageContext) {
         renderDiagnosticsDrawer();
       }
       scheduleInspectorRefresh();
+      void context.creatorSession?.syncStageProjection(proj);
       if (stageState.selectedObject && proj.selectedObjectId === stageState.selectedObject.objectId) {
         const updated = proj.objects.find((o) => o.objectId === stageState.selectedObject?.objectId);
         if (updated) {

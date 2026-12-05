@@ -25,6 +25,7 @@ import {
   type FailedPlaytestDiagnosis,
   type FailedPlaytestFrame,
   type GeneratedTurnImage,
+  type PersistedEditableDocument,
   type PlaytestEvidence,
   type PlaytestProfile,
   type ProjectMeta,
@@ -53,6 +54,7 @@ import {
 import { isProcessAlive, withExclusiveWorkspaceLock } from "./lock.js";
 import { SandboxViolationError, assertNoSymlinkPath, createRestrictedWorkspaceOps, isOutsideRoot } from "./sandbox.js";
 import { LocalCasStore, listChangedSourceEntries } from "./store.js";
+import type { OrchestratorCompilationProvider } from "./compilation-provider.js";
 import { classifyTurnTrack } from "./track-classifier.js";
 
 export { buildPlaytestProfileWithDesignProbes, canReuseParentEvidenceForDesignProbes } from "./ledger.js";
@@ -380,6 +382,8 @@ export interface TurnOrchestratorDeps {
   engine: EngineAdapter;
   session: CodingSession;
   playtest: PlaytestExecutor;
+  /** Optional shared compilation receipt provider injected by the host (replaces separate validate+build). */
+  compilationProvider?: OrchestratorCompilationProvider;
   /** Optional external staging root outside `.pressmake/` and `/tmp` for single-materialize zero-double-copy turns. */
   externalStagingBaseDir?: string;
   /** A recovery-only orchestrator leaves policy registration to the project opener. */
@@ -982,10 +986,17 @@ export class TurnOrchestrator {
             summary = "Approved changes to locked rules";
             nextSessionSnapshot = baselineSnapshot ?? (await this.deps.session.exportSnapshot());
           } else if (command.kind === "tune_apply") {
-            await applyTuningPatch(workDir, command.tuningPatch);
-            summary = `Apply tuning: ${Object.entries(command.tuningPatch)
-              .map(([k, v]) => `${k}=${String(v)}`)
-              .join(", ")}`;
+            if (Object.keys(command.tuningPatch).length > 0) {
+              await applyTuningPatch(workDir, command.tuningPatch);
+            }
+            if (command.editableDocument) {
+              await applyEditableDocument(workDir, command.editableDocument);
+            }
+            const tuneParts = Object.entries(command.tuningPatch).map(([k, v]) => `${k}=${String(v)}`);
+            if (command.editableDocument) {
+              tuneParts.push(`editable-document(${command.editableDocument.entities.length})`);
+            }
+            summary = `Apply tuning: ${tuneParts.join(", ")}`;
             nextSessionSnapshot = baselineSnapshot ?? (await this.deps.session.exportSnapshot());
           } else if (command.kind === "adopt_asset") {
             const cand = this.deps.ledger.getAssetCandidate(command.adoptAsset.candidateId);
@@ -1305,11 +1316,37 @@ export class TurnOrchestrator {
           try {
             safeEmit({ type: "build_started", attemptId, timestamp: new Date().toISOString() });
             const buildStart = Date.now();
-            const validation = await this.deps.engine.validate(buildStaging.stagingWorkspace, {
+            const buildLimits = {
               timeoutMs: this.buildTimeoutMs,
               ...(options?.signal ? { signal: options.signal } : {}),
-            });
-            if (!validation.ok) {
+            };
+            let compiled: Awaited<ReturnType<OrchestratorCompilationProvider["validateAndBuild"]>> | null = null;
+            let validation: Awaited<ReturnType<EngineAdapter["validate"]>>;
+            try {
+              if (this.deps.compilationProvider) {
+                compiled = await this.deps.compilationProvider.validateAndBuild({
+                  engine: this.deps.engine,
+                  workspaceDir: buildStaging.stagingWorkspace,
+                  outDir: buildStaging.stagingOutDir,
+                  limits: buildLimits,
+                });
+                validation = compiled.validation;
+              } else {
+                validation = await this.deps.engine.validate(buildStaging.stagingWorkspace, buildLimits);
+              }
+            } catch (compileErr) {
+              assertNotAborted(options?.signal, "during build");
+              const errText = compileErr instanceof Error ? compileErr.message : String(compileErr);
+              if (round < maxAiRepairRounds) {
+                safeEmit({ type: "build_finished", attemptId, ok: false, durationMs: Date.now() - buildStart, timestamp: new Date().toISOString() });
+                buildStageFailure = { stage: "build", message: `Build failed: ${errText}`, details: [errText] };
+                validation = { ok: false, issues: [], durationMs: Date.now() - buildStart };
+              } else {
+                failedDiagnosis = formatPlaytestFailureDiagnosisZh({ stage: "build", reasons: [errText], candidateSourceRev: sourceRev });
+                throw compileErr;
+              }
+            }
+            if (!buildStageFailure && !validation.ok) {
               const details = validation.issues
                 .filter((i) => i.severity === "error")
                 .map((i) => `${i.code}: ${i.message}`);
@@ -1326,16 +1363,18 @@ export class TurnOrchestrator {
                 message: `Validation failed: ${msg || "unknown error"}`,
                 details: details.length ? details : ["unknown validation error"],
               };
-            } else {
+            } else if (!buildStageFailure) {
               try {
-                const rawBuilt = await this.deps.engine.build(
-                  buildStaging.stagingWorkspace,
-                  buildStaging.stagingOutDir,
-                  {
-                    timeoutMs: this.buildTimeoutMs,
-                    ...(options?.signal ? { signal: options.signal } : {}),
-                  },
-                );
+                const rawBuilt = compiled
+                  ? (() => {
+                      if (!compiled.artifact) throw new Error("Shared compilation provider returned no artifact");
+                      return compiled.artifact;
+                    })()
+                  : await this.deps.engine.build(
+                      buildStaging.stagingWorkspace,
+                      buildStaging.stagingOutDir,
+                      buildLimits,
+                    );
                 // P0-3: Verify BOTH the actual in-memory bytes built by the engine AND post-build staging match `sourceRev`!
                 if (
                   rawBuilt.builtFromSourceRev !== undefined &&
@@ -2071,6 +2110,14 @@ async function applyTuningPatch(
       values: { ...config.values, ...patch },
     });
   });
+}
+
+async function applyEditableDocument(
+  workspaceDir: string,
+  editableDocument: PersistedEditableDocument,
+): Promise<void> {
+  const ops = createRestrictedWorkspaceOps(workspaceDir, { maxFileBytes: 2 * 1024 * 1024 });
+  await ops.writeText("src/editable-document.json", `${JSON.stringify(editableDocument, null, 2)}\n`);
 }
 
 export async function removeUnapprovedInitialLocks(

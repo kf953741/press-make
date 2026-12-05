@@ -68,6 +68,13 @@ export const IPC_CHANNELS = {
   stopLanPreview: "pressmake:stopLanPreview",
   getLanPreviewStatus: "pressmake:getLanPreviewStatus",
   submitTuningSave: "pressmake:submitTuningSave",
+  getCreatorSessionState: "pressmake:getCreatorSessionState",
+  dispatchEditCommand: "pressmake:dispatchEditCommand",
+  ackStageRevision: "pressmake:ackStageRevision",
+  undoEditCommand: "pressmake:undoEditCommand",
+  redoEditCommand: "pressmake:redoEditCommand",
+  createCreatorCheckpoint: "pressmake:createCreatorCheckpoint",
+  resolveDeclaredNaturalLanguageEdit: "pressmake:resolveDeclaredNaturalLanguageEdit",
   submitRollback: "pressmake:submitRollback",
   importAndAdoptLocalAsset: "pressmake:importAndAdoptLocalAsset",
   submitAgentTurn: "pressmake:submitAgentTurn",
@@ -488,6 +495,13 @@ export interface MainToWorkerRpcRequest {
     | "stopLanPreview"
     | "getLanPreviewStatus"
     | "submitTuningSave"
+    | "getCreatorSessionState"
+    | "dispatchEditCommand"
+    | "ackStageRevision"
+    | "undoEditCommand"
+    | "redoEditCommand"
+    | "createCreatorCheckpoint"
+    | "resolveDeclaredNaturalLanguageEdit"
     | "submitRollback"
     | "importAndAdoptLocalAsset"
     | "submitAgentTurn"

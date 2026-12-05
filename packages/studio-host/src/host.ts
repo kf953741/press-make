@@ -9,9 +9,14 @@ import {
   isDeployCredentialId,
   type BuiltArtifact,
   type ChatHistoryItem,
+  type CreatorCheckpointResult,
+  type CreatorSessionSnapshot,
+  type DispatchEditCommandResponse,
+  type EditCommand,
   type EnhancePromptRequest,
   type EnhancePromptResult,
   type MultiSeedSimulationReport,
+  type NaturalLanguageEditResolution,
   type PixelArtCheckReport,
   type PlaytestEvidence,
   type PlaytestProfile,
@@ -49,6 +54,22 @@ import {
 import { InMemorySecretStore, type SecretStore } from "./credentials.js";
 import { DraftPreviewManager, type BuildDraftPreviewResult } from "./dev-preview.js";
 import { prepareOriginalIdea } from "./host/original-idea.js";
+import {
+  CompilationReceiptCache,
+  CreatorSession,
+  type AckStageRevisionResult,
+  type CompilationCacheStats,
+} from "./session/index.js";
+import {
+  ackStageRevisionOp,
+  createCreatorCheckpointOp,
+  dispatchEditCommandOp,
+  getCreatorSessionStateOp,
+  redoEditCommandOp,
+  resolveDeclaredNaturalLanguageEditOp,
+  undoEditCommandOp,
+  type HostCreatorSessionBridge,
+} from "./session/host-session-ops.js";
 import { createEnginePluginRegistry, type EnginePluginRegistry } from "./engine-plugins.js";
 import {
   computeOnboardingCapabilities,
@@ -83,15 +104,18 @@ import {
   SubmitRollbackRequestSchema,
   SubmitTuningSaveRequestSchema,
   type AdoptInlineGeneratedImageRequest,
+  type AckStageRevisionRequest,
   type CancelActiveTurnRequest,
   type CheckGodotDesktopTemplatesRequest,
   type CheckWorkspacePixelArtRequest,
   type CompactChatSessionRequest,
   type CompactChatSessionResult,
   type ConvertBlendToGlbRequest,
+  type CreateCreatorCheckpointRequest,
   type CreateProjectRequest,
   type DeleteProjectSkillRequest,
   type DeleteProviderSecretRequest,
+  type DispatchEditCommandRequest,
   type DuplicateProjectRequest,
   type EnginePluginsResponse,
   type EnsureV1BootstrappedRequest,
@@ -106,6 +130,7 @@ import {
   type GenerateProcedural3DPropRequest,
   type GenerateTtsAssetRequest,
   type GetChatHistoryRequest,
+  type GetCreatorSessionStateRequest,
   type GetProjectStorageStatsRequest,
   type GetRevisionEvidenceRequest,
   type GetRevisionSummaryRequest,
@@ -123,8 +148,10 @@ import {
   type ReadSealedArtifactEntriesResult,
   type ReadWorkspaceFileRequest,
   type ReadWorkspaceMediaAssetRequest,
+  type RedoEditCommandRequest,
   type RenameProjectRequest,
   type ResetChatSessionRequest,
+  type ResolveDeclaredNaturalLanguageEditRequest,
   type ResolveExternalWorkspaceChangesRequest,
   type ResolveExternalWorkspaceChangesResult,
   type RunFullShipVerificationRequest,
@@ -138,6 +165,7 @@ import {
   type StartPreviewRequest,
   type StopDraftPreviewRequest,
   type SubmitAgentTurnRequest,
+  type UndoEditCommandRequest,
   type SubmitManualFileEditRequest,
   type SubmitPlanTurnRequest,
   type SubmitRollbackRequest,
@@ -357,8 +385,12 @@ export class StudioHost {
   private previewGameServices: { projectSessionId: string; origin: string | null; sequence: number } | null = null;
 
   private eventSeq = 0;
+  private sessionEpochCounter = 0;
+  private activeCreatorSession: CreatorSession | null = null;
+  private readonly compilationCache = new CompilationReceiptCache();
   private readonly listeners = new Set<(ev: SequencedStudioEvent) => void>();
   private readonly opsCtx: StudioHostOpsContext;
+  private readonly creatorSessionBridge: HostCreatorSessionBridge;
 
   constructor(options: StudioHostOptions) {
     this.playtest = options.playtest;
@@ -405,6 +437,7 @@ export class StudioHost {
       verifiedInlineImages: this.verifiedInlineImages,
       playSessionTmpDirs: this.playSessionTmpDirs,
       playSessionTmpPendingCleanup: this.playSessionTmpPendingCleanup,
+      compilationCache: this.compilationCache,
       getActiveProject: () => this.activeProject,
       getActiveTurnCtx: () => this.activeTurnCtx,
       getActivePreviewInfo: () => this.activePreview?.info ?? null,
@@ -452,6 +485,58 @@ export class StudioHost {
       verifyActiveWorkspace: (ctx, baselineSourceRev, signal, edits) =>
         verifyActiveWorkspaceOp(ctx, baselineSourceRev, signal, edits),
       runOrchestratedTurn: (params) => this.runOrchestratedTurn(params),
+    };
+
+    this.creatorSessionBridge = {
+      assertWritable: (ctx) => {
+        if (this.pruningCache || ctx.needsRepair || this.refreshBusyFlag(ctx) || this.activeTurnCtx ||
+            [...this.pendingWrites].some(write => write.ctx === ctx && write.writesProject)) {
+          throw new Error("CreatorSession is read-only while project repair or another write is pending");
+        }
+      },
+      runCheckpoint: (ctx, task) => this.trackProjectWrite(ctx, undefined, async () => {
+        const lease = ctx.ledger.acquireMaintenanceLease(ctx.project.projectId);
+        try { return await task(); }
+        finally { this.safeReleaseMaintenanceLease(ctx, lease.leaseId); }
+      }),
+      requireProject: () => this.requireProject(),
+      assertNotClosing: (ctx) => this.assertNotClosing(ctx),
+      assertMatchingProjectId: (ctx, projectId, sessionId) =>
+        this.assertMatchingProjectId(ctx, projectId, sessionId),
+      requireCreatorSession: () => {
+        if (!this.activeCreatorSession || this.activeCreatorSession.isClosed()) {
+          throw new Error("No active CreatorSession is currently open");
+        }
+        return this.activeCreatorSession;
+      },
+      submitTuningSave: (req) => this.submitTuningSave(req),
+      promoteDocumentToRevision: async ({ ctx, tuningPatch, editableDocument, turnToken }) => {
+        const proj = ctx.ledger.getProject(ctx.project.projectId);
+        if (!proj || proj.pointers.previewRev === null) {
+          throw new Error("Cannot promote revision before initial v1 exists");
+        }
+        const expectedRevision = proj.pointers.previewRev;
+        return this.trackProjectWrite(ctx, turnToken, (abortController) =>
+          this.runOrchestratedTurn({
+            ctx,
+            kind: "tune_apply",
+            turnToken,
+            abortController,
+            command: {
+              commandId: `studio-doc-promote-${randomUUID().slice(0, 8)}`,
+              projectId: ctx.project.projectId,
+              expectedRevision,
+              expectedCasVersion: proj.pointers.casVersion,
+              workerEpoch: proj.pointers.workerEpoch,
+              kind: "tune_apply",
+              tuningPatch,
+              ...(editableDocument ? { editableDocument } : {}),
+              createdAt: new Date().toISOString(),
+              expiresAt: new Date(Date.now() + 30 * 60_000).toISOString(),
+            },
+          }),
+        );
+      },
     };
   }
 
@@ -778,6 +863,15 @@ export class StudioHost {
     });
     this.enginePluginRegistry.ensureEnabledForProject(opened.project.engineId);
     this.activeProject = { ...opened, projectSessionId: randomUUID() };
+    this.activeCreatorSession = await CreatorSession.open({
+      workspaceDir: opened.canonicalWorkspaceDir,
+      projectId: opened.project.projectId,
+      projectSessionId: this.activeProject.projectSessionId,
+      projectSessionEpoch: ++this.sessionEpochCounter,
+      engineId: opened.project.engineId,
+      skeletonId: opened.project.skeletonId,
+      syncWorkspaceConfig: false,
+    });
 
     try {
       const projRow = opened.ledger.getProject(opened.project.projectId);
@@ -822,6 +916,9 @@ export class StudioHost {
     this.pendingPlans.clear();
     this.ttsPreviewCandidates.clear();
     this.imagePreviewCandidates.clear();
+    this.activeCreatorSession?.close();
+    await this.activeCreatorSession?.drain();
+    this.activeCreatorSession = null;
     if (ctx) {
       this.closingProjects.add(ctx);
       const active = this.activeTurnCtx;
@@ -839,7 +936,12 @@ export class StudioHost {
     }
 
     try {
-      await Promise.allSettled([previewStopped, this.stopLanPreview(), this.closeAllPlaySessions()]);
+      await Promise.allSettled([
+        previewStopped,
+        this.stopLanPreview(),
+        this.closeAllPlaySessions(),
+        this.compilationCache.dispose(),
+      ]);
     } finally {
       if (ctx) {
         if (ctx.draftPreview) {
@@ -847,6 +949,7 @@ export class StudioHost {
           delete ctx.draftPreview;
         }
         try {
+          await ctx.directorMediaBridge?.close();
           ctx.ledger.close();
         } finally {
           this.activeProject = null;
@@ -1249,6 +1352,7 @@ export class StudioHost {
       store: ctx.store,
       engine: ctx.engine,
       profile,
+      compilationCache: this.compilationCache,
       frameAncestorsOrigin: req.frameAncestorsOrigin,
       getGameServicesOrigin: () => this.gameServicesOriginFor(ctx),
       canPublish: () => myGen === this.previewGeneration && this.activeProject === ctx && !this.closingProjects.has(ctx) &&
@@ -1966,6 +2070,44 @@ export class StudioHost {
     return updateArtDirectionOp(this.opsCtx, rawReq, turnOpts);
   }
 
+  getCompilationCacheStats(): CompilationCacheStats {
+    return this.compilationCache.getStats();
+  }
+
+  getCreatorSessionState(rawReq: GetCreatorSessionStateRequest): Promise<CreatorSessionSnapshot> {
+    return getCreatorSessionStateOp(this.creatorSessionBridge, rawReq);
+  }
+
+  dispatchEditCommand(rawReq: DispatchEditCommandRequest): Promise<DispatchEditCommandResponse> {
+    return dispatchEditCommandOp(this.creatorSessionBridge, rawReq);
+  }
+
+  ackStageRevision(rawReq: AckStageRevisionRequest): Promise<AckStageRevisionResult> {
+    return ackStageRevisionOp(this.creatorSessionBridge, rawReq);
+  }
+
+  undoEditCommand(
+    rawReq: UndoEditCommandRequest,
+  ): Promise<DispatchEditCommandResponse & { appliedCommand?: EditCommand }> {
+    return undoEditCommandOp(this.creatorSessionBridge, rawReq);
+  }
+
+  redoEditCommand(
+    rawReq: RedoEditCommandRequest,
+  ): Promise<DispatchEditCommandResponse & { appliedCommand?: EditCommand }> {
+    return redoEditCommandOp(this.creatorSessionBridge, rawReq);
+  }
+
+  createCreatorCheckpoint(rawReq: CreateCreatorCheckpointRequest): Promise<CreatorCheckpointResult> {
+    return createCreatorCheckpointOp(this.creatorSessionBridge, rawReq);
+  }
+
+  resolveDeclaredNaturalLanguageEdit(
+    rawReq: ResolveDeclaredNaturalLanguageEditRequest,
+  ): Promise<NaturalLanguageEditResolution> {
+    return resolveDeclaredNaturalLanguageEditOp(this.creatorSessionBridge, rawReq);
+  }
+
   private async runOrchestratedTurn(params: RunOrchestratedTurnParams): Promise<TurnExecutionResult> {
     const { ctx, abortController } = params;
     this.assertNotClosing(ctx);
@@ -2007,6 +2149,7 @@ export class StudioHost {
       ledger: ctx.ledger,
       store: ctx.store,
       engine: ctx.engine,
+      ...(ctx.engine.getCompilationFingerprint ? { compilationProvider: this.compilationCache.asOrchestratorProvider() } : {}),
       session: params.sessionOverride ?? createDeterministicStudioSession(existingSnap),
       ...(this.externalStagingBaseDir ? { externalStagingBaseDir: this.externalStagingBaseDir } : {}),
       playtest: {
@@ -2104,7 +2247,25 @@ export class StudioHost {
           toolSurface: resolveHostToolSurface(params.toolSurface),
         },
       )
-      .then((res) => {
+      .then(async (res) => {
+        if (res.committed && !res.workspaceSyncPending && this.activeProject === ctx && !this.closingProjects.has(ctx)) {
+          const previousSession = this.activeCreatorSession;
+          previousSession?.close();
+          await previousSession?.drain();
+          try {
+            const nextSession = await CreatorSession.open({
+              workspaceDir: ctx.canonicalWorkspaceDir, projectId: ctx.project.projectId,
+              projectSessionId: ctx.projectSessionId, projectSessionEpoch: ++this.sessionEpochCounter,
+              engineId: ctx.project.engineId, skeletonId: ctx.project.skeletonId, syncWorkspaceConfig: false,
+            });
+            if (this.activeProject === ctx && !this.closingProjects.has(ctx)) this.activeCreatorSession = nextSession;
+            else nextSession.close();
+          } catch {
+            // The revision already committed. Fail the optional editor closed without
+            // reporting a successful SQLite transaction as an uncommitted turn.
+            if (this.activeCreatorSession === previousSession) this.activeCreatorSession = null;
+          }
+        }
         if (!res.committed) {
           const candidateRev =
             res.failedDiagnosis?.candidateSourceRev ??

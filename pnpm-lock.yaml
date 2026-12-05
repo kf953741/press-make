@@ -299,12 +299,18 @@ importers:
       '@pressmake/protocol':
         specifier: workspace:*
         version: link:../protocol
+      '@pressmake/three-runtime':
+        specifier: workspace:*
+        version: link:../three-runtime
       esbuild:
         specifier: ^0.25.12
         version: 0.25.12
       parse5:
         specifier: ^7.3.0
         version: 7.3.0
+      quickjs-wasi:
+        specifier: 3.6.2
+        version: 3.6.2
       uqr:
         specifier: ^0.1.3
         version: 0.1.3

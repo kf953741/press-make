@@ -190,6 +190,10 @@ export class SingleStageController {
     return this.currentPreview;
   }
 
+  getMountGeneration(): number {
+    return this.mountSeq;
+  }
+
   getBridgeMode(): BridgeMode {
     return this.bridge.getMode();
   }

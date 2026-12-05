@@ -1,0 +1,322 @@
+{
+  "schemaVersion": 1,
+  "name": "pressmake-phase2-three-lane-matrix",
+  "description": "Frozen Phase 2 cross-genre dev/holdout evaluation matrix strictly partitioned across capability_composition, hybrid_new_rules, and brand_new_rules lanes (no cross-lane pooling allowed).",
+  "repeatsRequired": 3,
+  "externalMediaModes": ["off", "on"],
+  "preRegisteredThresholds": {
+    "capabilityCompositionFirstPlayableP50Ms": 60000,
+    "capabilityCompositionFirstPlayableP90Ms": 120000,
+    "minPhase1ZeroAgentEditRatio": 0.8,
+    "minHumanRatersPerPair": 3,
+    "minBlindWinOrTieRate": 0.6
+  },
+  "blindEvalRubric": {
+    "status": "awaiting_human_raters",
+    "automatedScoreCannotSubstituteHumanPreference": true,
+    "dimensions": [
+      "visual_preference",
+      "gameplay_comprehension",
+      "willingness_to_replay"
+    ],
+    "minHumanRatersPerPair": 3,
+    "minBlindWinOrTieRate": 0.6
+  },
+  "cases": [
+    {
+      "id": "p2-comp-coastal-kart",
+      "split": "dev",
+      "lane": "capability_composition",
+      "family": "racing",
+      "engineTarget": "three-3d",
+      "expectedCapabilityPacks": ["action-driving"],
+      "expectedArtRecipeFamily": "kinetic-arcade-coastal",
+      "repeatsRequired": 3,
+      "requiredMilestones": ["core_action", "error_path", "outcome", "recovery", "restart"],
+      "phase1EditTasks": [
+        "camera.chaseDistance",
+        "param.driftGrip",
+        "param.boostFovKick",
+        "param.sparkThresholdSlip",
+        "undo.lastEdit"
+      ],
+      "prompt": "做一个原创 3D 卡通海滨卡丁车竞速游戏，Q版赛璐璐画风，漂移积攒氮气并在松漂后触发小喷加速，键盘和手机触屏都能跑完一圈并立即重开。",
+      "watchFor": "起步、过弯漂移充能、出弯加速、撞墙减速恢复、跑完一圈结算与一键重开全部成立。"
+    },
+    {
+      "id": "p2-comp-clay-wheel",
+      "split": "dev",
+      "lane": "capability_composition",
+      "family": "craft",
+      "engineTarget": "three-3d",
+      "expectedCapabilityPacks": ["tactile-object-studio"],
+      "expectedArtRecipeFamily": "sunlit-craft-ceramic",
+      "repeatsRequired": 3,
+      "requiredMilestones": ["core_action", "error_path", "outcome", "recovery", "restart"],
+      "phase1EditTasks": [
+        "camera.orbitDistance",
+        "param.clayResistance",
+        "param.surfaceRoughness",
+        "material.surfaceColor",
+        "undo.lastEdit"
+      ],
+      "prompt": "做一个 3D 阳光工作室黏土陶艺小游戏，固定在转盘前，拖动坯体改变花瓶轮廓、选择釉色并入窑烧制，观察出窑成品并再做下一件。",
+      "watchFor": "轮廓推塑、过度形变撤销恢复、上釉烧制成品展示与重新放置新泥坯均真实有效。"
+    },
+    {
+      "id": "p2-comp-brass-clock",
+      "split": "dev",
+      "lane": "capability_composition",
+      "family": "puzzle",
+      "engineTarget": "three-3d",
+      "expectedCapabilityPacks": ["rule-puzzle-mechanics"],
+      "expectedArtRecipeFamily": "tactile-clockwork-diorama",
+      "repeatsRequired": 3,
+      "requiredMilestones": ["core_action", "error_path", "outcome", "recovery", "restart"],
+      "phase1EditTasks": [
+        "param.cascadeCooldownTicks",
+        "param.jamPenaltyEnabled",
+        "param.hintGlowEnabled",
+        "param.parMoves",
+        "undo.lastEdit"
+      ],
+      "prompt": "做一个 3D 微缩黄铜座钟机关盒修复游戏，点击旋转耦合齿轮与棘轮杠杆，在限定步数内对齐所有齿位解锁钟声。",
+      "watchFor": "正确转动触发齿轮连动与鸣响通关，错位卡死触发阻断提示并可单步撤销或重开。"
+    },
+    {
+      "id": "p2-comp-night-drift",
+      "split": "holdout",
+      "lane": "capability_composition",
+      "family": "racing",
+      "engineTarget": "three-3d",
+      "expectedCapabilityPacks": ["action-driving"],
+      "expectedArtRecipeFamily": "atmospheric-twilight-noir",
+      "repeatsRequired": 3,
+      "requiredMilestones": ["core_action", "error_path", "outcome", "recovery", "restart"],
+      "phase1EditTasks": [
+        "camera.chaseDistance",
+        "camera.chaseHeight",
+        "param.driftTurnRate",
+        "param.feedbackIntensity",
+        "undo.lastEdit"
+      ],
+      "prompt": "做一个雨夜暮光 3D 高架公路漂移计时赛，湿滑反光路面与琥珀路灯引导弯道，不要海边，完成漂移加速冲过终点并支持重开。",
+      "watchFor": "无海岸元素泄露，雨夜轮廓与路线清晰，漂移充能、碰栏恢复、完赛计时与重开均有效。"
+    },
+    {
+      "id": "p2-comp-tea-glaze",
+      "split": "holdout",
+      "lane": "capability_composition",
+      "family": "craft",
+      "engineTarget": "three-3d",
+      "expectedCapabilityPacks": ["tactile-object-studio"],
+      "expectedArtRecipeFamily": "sunlit-craft-ceramic",
+      "repeatsRequired": 3,
+      "requiredMilestones": ["core_action", "error_path", "outcome", "recovery", "restart"],
+      "phase1EditTasks": [
+        "camera.orbitDistance",
+        "param.wheelSpinRpm",
+        "param.glazeSheen",
+        "param.materialFinish",
+        "undo.lastEdit"
+      ],
+      "prompt": "做一个 3D 手作青瓷茶杯陶轮展示台，在旋转陶轮上推塑杯壁弧度、切换哑光/釉面质感并烧制后旋转细看成品。",
+      "watchFor": "旋转展台与拉坯塑形清晰区分，撤销与重做有效，烧制后釉色光泽准确保留并可重开。"
+    },
+    {
+      "id": "p2-hyb-rooftop-post",
+      "split": "dev",
+      "lane": "hybrid_new_rules",
+      "family": "action",
+      "engineTarget": "three-3d",
+      "expectedCapabilityPacks": ["action-driving"],
+      "expectedArtRecipeFamily": "atmospheric-twilight-noir",
+      "repeatsRequired": 3,
+      "requiredMilestones": ["core_action", "error_path", "outcome", "recovery", "restart"],
+      "phase1EditTasks": [
+        "camera.chaseDistance",
+        "camera.cameraDamping",
+        "param.topSpeed",
+        "param.hapticTraumaScale",
+        "undo.lastEdit"
+      ],
+      "prompt": "做一款雨后暮光屋顶送信的 3D 动作小游戏，玩家助跑跳过屋顶空隙，落地后把信送进亮灯的窗口，踩空可迅速回到屋顶起点重来。",
+      "watchFor": "助跑起跳与落地可控，踩空失败能快速恢复，亮灯窗口目标明确且投递完成有清晰结算。"
+    },
+    {
+      "id": "p2-hyb-foldlight-island",
+      "split": "dev",
+      "lane": "hybrid_new_rules",
+      "family": "3d-tactile-paper-puzzle",
+      "engineTarget": "three-3d",
+      "expectedCapabilityPacks": ["rule-puzzle-mechanics"],
+      "expectedArtRecipeFamily": "tactile-clockwork-diorama",
+      "repeatsRequired": 3,
+      "requiredMilestones": ["core_action", "error_path", "outcome", "recovery", "restart"],
+      "phase1EditTasks": [
+        "param.hintGlowEnabled",
+        "param.allowUndoRecovery",
+        "param.cascadeCooldownTicks",
+        "param.parMoves",
+        "undo.lastEdit"
+      ],
+      "prompt": "做一款 3D 折纸机关小岛《折光小岛》，拖拽两片折桥卡位，正确折桥后走过空隙捡起灯芯并回到纸灯塔点灯，错误折法阻断通行。",
+      "watchFor": "错误折法确实阻断通行，正确卡位后可渡桥取灯芯并点灯通关，支持撤销与完整重开。"
+    },
+    {
+      "id": "p2-hyb-moon-cargo",
+      "split": "dev",
+      "lane": "hybrid_new_rules",
+      "family": "action",
+      "engineTarget": "three-3d",
+      "expectedCapabilityPacks": ["action-driving"],
+      "expectedArtRecipeFamily": "atmospheric-twilight-noir",
+      "repeatsRequired": 3,
+      "requiredMilestones": ["core_action", "error_path", "outcome", "recovery", "restart"],
+      "phase1EditTasks": [
+        "camera.chaseDistance",
+        "param.accelRate",
+        "param.driftGrip",
+        "param.feedbackIntensity",
+        "undo.lastEdit"
+      ],
+      "prompt": "做一款 3D 月面小车快递游戏，在低重力月面坡道上驾驶探测车平稳运送易碎玻璃球抵达气闸，过猛冲坡会摔碎货物并需重来。",
+      "watchFor": "低重力坡道起伏与货物稳定性受驾驶动作控制，摔碎货物有失败反馈且可快速重开。"
+    },
+    {
+      "id": "p2-hyb-comet-orchard",
+      "split": "holdout",
+      "lane": "hybrid_new_rules",
+      "family": "puzzle",
+      "engineTarget": "three-3d",
+      "expectedCapabilityPacks": ["rule-puzzle-mechanics"],
+      "expectedArtRecipeFamily": "tactile-clockwork-diorama",
+      "repeatsRequired": 3,
+      "requiredMilestones": ["core_action", "error_path", "outcome", "recovery", "restart"],
+      "phase1EditTasks": [
+        "param.hintGlowEnabled",
+        "param.cascadeCooldownTicks",
+        "param.allowUndoRecovery",
+        "param.parMoves",
+        "undo.lastEdit"
+      ],
+      "prompt": "做一个 3D 双层星轨苗圃机关解谜，旋转两层星轨镜面把光束引到目标种子使其开花，错误角度不触发开花并可撤销重调。",
+      "watchFor": "轨道旋转与光路折射直观可读，错位不开花、对准触发开花结算并可立即重来。"
+    },
+    {
+      "id": "p2-hyb-kiln-crack-repair",
+      "split": "holdout",
+      "lane": "hybrid_new_rules",
+      "family": "craft",
+      "engineTarget": "three-3d",
+      "expectedCapabilityPacks": ["tactile-object-studio"],
+      "expectedArtRecipeFamily": "sunlit-craft-ceramic",
+      "repeatsRequired": 3,
+      "requiredMilestones": ["core_action", "error_path", "outcome", "recovery", "restart"],
+      "phase1EditTasks": [
+        "camera.orbitDistance",
+        "param.brushRadius",
+        "param.brushStrength",
+        "param.surfaceRoughness",
+        "undo.lastEdit"
+      ],
+      "prompt": "做一个 3D 金缮补瓷工作台小游戏，旋转破损茶碗沿裂纹精准涂金粉并控制烘干火候，涂偏或过火会扣分并支持撤回修复。",
+      "watchFor": "沿裂纹描金路径判定准确，火候过头有失败恢复路径，修补完成呈现金缮成品并可重开。"
+    },
+    {
+      "id": "p2-new-evidence-desk",
+      "split": "dev",
+      "lane": "brand_new_rules",
+      "family": "deduction",
+      "engineTarget": "phaser-2d",
+      "expectedCapabilityPacks": [],
+      "expectedArtRecipeFamily": null,
+      "repeatsRequired": 3,
+      "requiredMilestones": ["core_action", "error_path", "outcome", "recovery", "restart"],
+      "phase1EditTasks": [
+        "param.actionResponseScale",
+        "param.cameraZoomScale",
+        "param.feedbackIntensity",
+        "undo.lastEdit"
+      ],
+      "prompt": "做一款 2D 水墨借阅室推理小游戏，翻看两本借阅账册，点选相互矛盾的两条记录来找回错放的书，选错给出线索提示并可重开。",
+      "watchFor": "两本账册文字清晰易读，错选被明确反驳且不死锁，选对揭示矛盾解释并可重开。"
+    },
+    {
+      "id": "p2-new-seed-ledger",
+      "split": "dev",
+      "lane": "brand_new_rules",
+      "family": "management",
+      "engineTarget": "phaser-2d",
+      "expectedCapabilityPacks": [],
+      "expectedArtRecipeFamily": null,
+      "repeatsRequired": 3,
+      "requiredMilestones": ["core_action", "error_path", "outcome", "recovery", "restart"],
+      "phase1EditTasks": [
+        "param.actionResponseScale",
+        "param.cameraZoomScale",
+        "param.feedbackIntensity",
+        "undo.lastEdit"
+      ],
+      "prompt": "做一个 2D 极简像素种子商店经营游戏，一天只有三个货架位，玩家在进货、摆放和结账之间权衡，资金不足拦截进货并可玩完一天重开。",
+      "watchFor": "资金与库存守恒，超额进货被清晰拒绝，完成营业日结算并支持一键重开新一天。"
+    },
+    {
+      "id": "p2-new-paper-jelly",
+      "split": "dev",
+      "lane": "brand_new_rules",
+      "family": "rhythm",
+      "engineTarget": "phaser-2d",
+      "expectedCapabilityPacks": [],
+      "expectedArtRecipeFamily": null,
+      "repeatsRequired": 3,
+      "requiredMilestones": ["core_action", "error_path", "outcome", "recovery", "restart"],
+      "phase1EditTasks": [
+        "param.actionResponseScale",
+        "param.cameraZoomScale",
+        "param.feedbackIntensity",
+        "undo.lastEdit"
+      ],
+      "prompt": "做一个竖屏 2D 剪纸海底节奏游戏，水母沿剪纸波浪游近节拍线时点击判定，命中与错拍有明显音画反馈，完成短曲结算准确度并可重开。",
+      "watchFor": "命中与漏拍准确区分，视听反馈同步，曲目结束输出准确度统计且重开彻底清零。"
+    },
+    {
+      "id": "p2-new-puddle-conductor",
+      "split": "holdout",
+      "lane": "brand_new_rules",
+      "family": "rhythm",
+      "engineTarget": "phaser-2d",
+      "expectedCapabilityPacks": [],
+      "expectedArtRecipeFamily": null,
+      "repeatsRequired": 3,
+      "requiredMilestones": ["core_action", "error_path", "outcome", "recovery", "restart"],
+      "phase1EditTasks": [
+        "param.actionResponseScale",
+        "param.cameraZoomScale",
+        "param.feedbackIntensity",
+        "undo.lastEdit"
+      ],
+      "prompt": "做一个 2D 雨夜水盆接雨滴节奏游戏，切换三个不同音高的水盆接住落雨演奏完夜雨小节，接错水盆发出闷响并扣连击，结束可重玩。",
+      "watchFor": "三个水盆落点与音高清晰可辨，错接反馈准确，演奏结束结算连击/准确度并可重开。"
+    },
+    {
+      "id": "p2-new-signal-box",
+      "split": "holdout",
+      "lane": "brand_new_rules",
+      "family": "strategy",
+      "engineTarget": "phaser-2d",
+      "expectedCapabilityPacks": [],
+      "expectedArtRecipeFamily": null,
+      "repeatsRequired": 3,
+      "requiredMilestones": ["core_action", "error_path", "outcome", "recovery", "restart"],
+      "phase1EditTasks": [
+        "param.actionResponseScale",
+        "param.cameraZoomScale",
+        "param.feedbackIntensity",
+        "undo.lastEdit"
+      ],
+      "prompt": "做一个 2D 玩具铁路调度台游戏，拨动道岔和信号灯把两列不同颜色的小火车安全引导至各自站台，路线冲突急停并可快速重排重开。",
+      "watchFor": "道岔切换实时改变轨道走向，冲突阻断清晰可恢复，双车准确到站后结算并可重开。"
+    }
+  ]
+}

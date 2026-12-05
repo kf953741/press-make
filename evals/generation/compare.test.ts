@@ -61,11 +61,22 @@ function stamp(r: Report) {
   r.promptHash = sha(r.case.prompt);
   const keys = ["sourceHead", "sourceDirty", "model", "effort", "externalMedia", "maxRepairRounds",
     "timeoutMinutes", "directionHash", "caseHash", "promptHash"];
+  if (Object.hasOwn(r, "creationFlow")) keys.push("creationFlow");
   r.inputHash = sha(canon(Object.fromEntries(keys.map(k => [k, r[k]]))));
 }
 const codes = (out: ReturnType<typeof compareGenerationReports>) => out.blockers.map(x => x.code);
 
 describe("native generation report comparator", () => {
+  it("validates flow-bound input hashes and refuses changed submission strategies", () => {
+    const a = { ...report(), creationFlow: "fast-first-playable", submittedPromptHash: "c".repeat(64) };
+    const b = { ...report("medium", 4590), creationFlow: "fast-first-playable", submittedPromptHash: "c".repeat(64) };
+    stamp(a); stamp(b);
+    expect(compareGenerationReports(a, b).comparable).toBe(true);
+    b.creationFlow = "prepare-original"; stamp(b);
+    expect(codes(compareGenerationReports(a, b))).toContain("creation_flow_not_equal");
+    b.creationFlow = a.creationFlow; b.submittedPromptHash = "d".repeat(64); stamp(b);
+    expect(codes(compareGenerationReports(a, b))).toContain("submitted_prompt_not_equal");
+  });
   it("matches equivalent frozen case objects independently of key order; compares matched elapsed scopes, repairs and proof", () => {
     const a = report(), b = report("medium", 4590);
     b.case = Object.fromEntries(Object.entries(b.case).reverse());

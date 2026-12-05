@@ -128,6 +128,26 @@
     "./original-game": {
       "types": "./dist/original-game.d.ts",
       "import": "./dist/original-game.js"
+    },
+    "./runtime-session": {
+      "types": "./dist/runtime-session.d.ts",
+      "import": "./dist/runtime-session.js"
+    },
+    "./capabilities": {
+      "types": "./dist/capabilities/index.d.ts",
+      "import": "./dist/capabilities/index.js"
+    },
+    "./capabilities/action-driving": {
+      "types": "./dist/capabilities/action-driving/index.d.ts",
+      "import": "./dist/capabilities/action-driving/index.js"
+    },
+    "./capabilities/tactile-object-studio": {
+      "types": "./dist/capabilities/tactile-object-studio/index.d.ts",
+      "import": "./dist/capabilities/tactile-object-studio/index.js"
+    },
+    "./capabilities/rule-puzzle-mechanics": {
+      "types": "./dist/capabilities/rule-puzzle-mechanics/index.d.ts",
+      "import": "./dist/capabilities/rule-puzzle-mechanics/index.js"
     }
   },
   "scripts": {

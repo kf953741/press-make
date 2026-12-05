@@ -9,3 +9,6 @@ export * from "./media.js";
 export * from "./catalog.js";
 export * from "./look-spec.js";
 export * from "./scene-audit.js";
+export * from "./edit-command.js";
+export * from "./runtime-module.js";
+export * from "./art-recipe.js";

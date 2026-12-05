@@ -1,5 +1,21 @@
 import * as THREE from "three";
 import {
+  applyCameraEditablePatch,
+  applyObject3dEditablePatch,
+  extractCameraEditableState,
+  extractInitialEntityOverrides,
+  extractObject3dEditableState,
+  mergeEditablePropSpecs,
+  readInitialEditableDocument,
+  sanitizeRuntimePropPatch,
+  type RuntimeEditApplyPolicy,
+  type RuntimeEditableDocumentLike,
+  type RuntimeEditablePropSpec,
+  type RuntimeEditablePropValue,
+  type RuntimeObjectPatchAck,
+  type RuntimeObjectPatchMeta,
+} from "./editable-props.js";
+import {
   createThreeGameShell,
   resolveStageSelectable,
   type ThreeGameShellHandle,
@@ -7,6 +23,8 @@ import {
 } from "./game-shell.js";
 import type { BoundThreeLookSpecInput } from "./look-spec-adapter.js";
 import { FIXED_DT, createSeededRng } from "./physics.js";
+import type { RuntimeSession } from "./runtime-session.js";
+import { createRuntimeShellInput } from "./runtime-shell-input.js";
 
 export type OriginalGamePhase = "menu" | "playing" | "paused" | "upgrade" | "cleared" | "failed";
 
@@ -51,6 +69,9 @@ export interface OriginalGameObjectDescriptor {
   readonly assetSlotId?: string;
   readonly screenBounds?: OriginalGameNormalizedRect;
   readonly tuningKeys?: readonly string[];
+  readonly editableProps?: readonly RuntimeEditablePropSpec[];
+  readonly props?: Readonly<Record<string, RuntimeEditablePropValue>>;
+  readonly aliases?: readonly string[];
   readonly visible?: boolean;
   readonly pickable?: boolean;
   readonly parentId?: string;
@@ -72,6 +93,9 @@ export interface OriginalGameProjectionObject {
   readonly screenBounds?: OriginalGameNormalizedRect;
   readonly assetSlotId?: string;
   readonly tuningKeys?: readonly string[];
+  readonly editableProps?: readonly RuntimeEditablePropSpec[];
+  readonly props?: Readonly<Record<string, RuntimeEditablePropValue>>;
+  readonly aliases?: readonly string[];
   readonly visible?: boolean;
   readonly pickable?: boolean;
   readonly parentId?: string;
@@ -182,6 +206,22 @@ export interface OriginalThreeGameOptions<
   readonly onFixedStep?: (ctx: OriginalThreeGameContext<TConfig>, dt: number, elapsed: number) => void;
   readonly onFrame?: (ctx: OriginalThreeGameContext<TConfig>, dt: number, elapsed: number) => void;
   readonly onTuningChange?: (values: TConfig, changedKeys: string[]) => void;
+  readonly onObjectPatch?: (
+    entityId: string,
+    patch: Record<string, RuntimeEditablePropValue>,
+    ctx: OriginalThreeGameContext<TConfig>,
+    meta: RuntimeObjectPatchMeta & { readonly applyPolicy: RuntimeEditApplyPolicy },
+  ) => void | Record<string, RuntimeEditablePropValue>;
+  readonly cameraEntityId?: string;
+  readonly cameraLabel?: string;
+  readonly cameraTuningKeys?: readonly string[];
+  readonly cameraEditableProps?: readonly RuntimeEditablePropSpec[];
+  readonly exposeCameraEntity?: boolean;
+  readonly autoExposeObjectEditableProps?: boolean;
+  /** Optional pre-loaded `src/editable-document.json`; defaults to `#pm-editable-document` in DOM when present. */
+  readonly editableDocument?: RuntimeEditableDocumentLike | null;
+  /** Optional Phase 2 RuntimeSession bound to this shell for decoupled simulation & EditCommand bridge. */
+  readonly runtimeSession?: RuntimeSession;
   readonly onTouchAction?: (actionId: string, active: boolean) => void;
   readonly onAudioUnlock?: (audioCtx?: AudioContext) => void;
   readonly getState?: (ctx: OriginalThreeGameContext<TConfig>) => OriginalGameStateContribution | void;
@@ -202,6 +242,12 @@ export interface PressMakeOriginalGameHook<
   restart(seed?: number, autoPlay?: boolean): OriginalGameSnapshot;
   setTuning(patch: Partial<TConfig> | Record<string, unknown>): TConfig;
   applyConfigPatch(patch: Partial<TConfig> | Record<string, unknown>): TConfig;
+  applyObjectPatch(
+    entityId: string,
+    patch: Readonly<Record<string, unknown>>,
+    meta?: RuntimeObjectPatchMeta,
+  ): RuntimeObjectPatchAck;
+  getAppliedRevision(): number;
   runSelfTests(): OriginalGameSelfTestResult | Promise<OriginalGameSelfTestResult>;
   isReady(): boolean;
 }
@@ -232,6 +278,12 @@ export interface OriginalThreeGameHandle<
   getTuning(): TConfig;
   getTuningSpecs(): readonly OriginalGameTuningSpec[];
   setTuning(patch: Partial<TConfig> | Record<string, unknown>): TConfig;
+  applyObjectPatch(
+    entityId: string,
+    patch: Readonly<Record<string, unknown>>,
+    meta?: RuntimeObjectPatchMeta,
+  ): RuntimeObjectPatchAck;
+  getAppliedRevision(): number;
   isTouchActionActive(actionId: string): boolean;
   unlockAudio(): AudioContext | null;
   getSnapshot(): OriginalGameSnapshot;
@@ -699,9 +751,17 @@ export function createOriginalThreeGame<
   let statusText = "";
   let outcomeDetail: OriginalGameOutcomeDetail | null = null;
   const pushedEvents: string[] = [];
+  const entityPropOverrides = new Map<string, Record<string, RuntimeEditablePropValue>>();
+  let lastAppliedRevision = 0;
+  const cameraEntityId = options.cameraEntityId?.trim() || "main-camera";
+  const autoExposeEditableProps = options.autoExposeObjectEditableProps !== false;
+  const exposeCameraEntity = options.exposeCameraEntity !== false;
 
   // --- Touch Action State ---
   const activeTouchActions = new Set<string>();
+  const runtimeInput = options.runtimeSession
+    ? createRuntimeShellInput(options.runtimeSession, typeof window === "undefined" ? undefined : window)
+    : null;
   const touchButtonById = new Map<string, HTMLButtonElement>();
   const touchPointerById = new Map<string, number>();
 
@@ -794,6 +854,7 @@ export function createOriginalThreeGame<
   const setTuning = (patch: Partial<TConfig> | Record<string, unknown>): TConfig => {
     if (disposed || !patch || typeof patch !== "object" || Array.isArray(patch)) return getTuning();
     const changedKeys: string[] = [];
+    const runtimePatch: Record<string, number | boolean> = {};
     const hasSpecs = specByKey.size > 0;
     const hasInitialValues = Object.keys(tuningValues).length > 0;
     for (const [key, raw] of Object.entries(patch as Record<string, unknown>)) {
@@ -816,15 +877,30 @@ export function createOriginalThreeGame<
         if (typeof raw === "boolean" || (typeof raw === "number" && Number.isFinite(raw))) next = raw;
       }
       if (next !== undefined && !Object.is(tuningValues[key], next)) {
-        tuningValues[key] = next;
+        if (options.runtimeSession) runtimePatch[key] = next;
+        else tuningValues[key] = next;
         changedKeys.push(key);
       }
     }
-    const snapshot = getTuning();
     if (changedKeys.length > 0) {
-      options.onTuningChange?.(snapshot, changedKeys);
+      if (options.runtimeSession) {
+        const outcome = options.runtimeSession.applyEditCommand({
+          operationId: `orig-tuning-${tick}-${changedKeys.join(",")}`,
+          projectSessionEpoch: options.runtimeSession.getProjectSessionEpoch(),
+          expectedDocumentRevision: options.runtimeSession.getDocumentRevision(),
+          target: { kind: "param" },
+          patch: runtimePatch,
+          applyPolicy: "live",
+          source: "slider",
+        });
+        if (!outcome.ack.ok || outcome.ack.applyPolicy !== "live") return getTuning();
+        for (const [key, value] of Object.entries(outcome.ack.appliedProps)) {
+          if (typeof value === "number" || typeof value === "boolean") tuningValues[key] = value;
+        }
+      }
+      options.onTuningChange?.(getTuning(), changedKeys);
     }
-    return snapshot;
+    return getTuning();
   };
 
   // --- Floating Responsive HUD Overlay ---
@@ -1170,6 +1246,25 @@ export function createOriginalThreeGame<
         }
       }
 
+      let editableProps: RuntimeEditablePropSpec[] | undefined;
+      let props: Record<string, RuntimeEditablePropValue> | undefined;
+
+      if (desc.object3d && autoExposeEditableProps) {
+        const extracted = extractObject3dEditableState(desc.object3d);
+        editableProps = mergeEditablePropSpecs(desc.editableProps, extracted.editableProps);
+        props = {
+          ...extracted.props,
+          ...(desc.props ?? {}),
+          ...(entityPropOverrides.get(objectId) ?? {}),
+        };
+      } else if (desc.editableProps || desc.props || entityPropOverrides.has(objectId)) {
+        editableProps = desc.editableProps ? mergeEditablePropSpecs(desc.editableProps, []) : undefined;
+        props = {
+          ...(desc.props ?? {}),
+          ...(entityPropOverrides.get(objectId) ?? {}),
+        };
+      }
+
       const projected: OriginalGameProjectionObject = {
         sceneId,
         objectId,
@@ -1178,6 +1273,9 @@ export function createOriginalThreeGame<
         ...(screenBounds ? { screenBounds } : {}),
         ...(assetSlotId ? { assetSlotId } : {}),
         ...(desc.tuningKeys && desc.tuningKeys.length > 0 ? { tuningKeys: [...desc.tuningKeys] } : {}),
+        ...(editableProps && editableProps.length > 0 ? { editableProps } : {}),
+        ...(props && Object.keys(props).length > 0 ? { props } : {}),
+        ...(desc.aliases && desc.aliases.length > 0 ? { aliases: [...desc.aliases] } : {}),
         ...(visible !== undefined ? { visible } : {}),
         ...(desc.pickable !== undefined ? { pickable: desc.pickable } : {}),
         ...(desc.parentId ? { parentId: desc.parentId } : {}),
@@ -1189,8 +1287,199 @@ export function createOriginalThreeGame<
     return entries;
   };
 
-  const getProjectionObjects = (): OriginalGameProjectionObject[] =>
-    collectProjectedEntries(options.getState?.(ctx)?.objects).map((entry) => entry.projected);
+  const buildCameraProjectionObject = (): OriginalGameProjectionObject => {
+    const inferredCameraTuningKeys =
+      options.cameraTuningKeys && options.cameraTuningKeys.length > 0
+        ? [...options.cameraTuningKeys]
+        : tuningSpecs
+            .filter((spec) => /camera|chase|fov|orbit|zoom|reducedMotion/i.test(spec.key))
+            .map((spec) => spec.key);
+    const extraCameraProps: Record<string, RuntimeEditablePropValue> = {
+      ...(entityPropOverrides.get(cameraEntityId) ?? {}),
+    };
+    const cameraState = extractCameraEditableState(
+      shell.camera,
+      options.cameraEditableProps,
+      extraCameraProps,
+    );
+    return {
+      sceneId,
+      objectId: cameraEntityId,
+      kind: "camera",
+      label: options.cameraLabel?.trim() || "主镜头",
+      pickable: false,
+      visible: true,
+      worldPos: {
+        x: shell.camera.position.x,
+        y: shell.camera.position.y,
+        z: shell.camera.position.z,
+      },
+      ...(inferredCameraTuningKeys.length > 0 ? { tuningKeys: inferredCameraTuningKeys } : {}),
+      editableProps: cameraState.editableProps,
+      props: cameraState.props,
+      aliases: ["camera", "lens", "镜头", "相机", "主镜头"],
+    };
+  };
+
+  const getProjectionObjects = (): OriginalGameProjectionObject[] => {
+    const entries = collectProjectedEntries(options.getState?.(ctx)?.objects).map((entry) => entry.projected);
+    if (
+      exposeCameraEntity &&
+      !entries.some((entry) => entry.objectId === cameraEntityId || entry.kind === "camera")
+    ) {
+      entries.push(buildCameraProjectionObject());
+    }
+    return entries;
+  };
+
+  const applyObjectPatch = (
+    entityId: string,
+    rawPatch: Readonly<Record<string, unknown>>,
+    meta: RuntimeObjectPatchMeta = {},
+  ): RuntimeObjectPatchAck => {
+    const requestedRev =
+      typeof meta.documentRevision === "number" &&
+      Number.isSafeInteger(meta.documentRevision) &&
+      meta.documentRevision >= 0
+        ? meta.documentRevision
+        : undefined;
+    const operationId =
+      typeof meta.operationId === "string" && meta.operationId.trim()
+        ? meta.operationId.trim()
+        : undefined;
+    const requestedPolicy: RuntimeEditApplyPolicy = meta.applyPolicy ?? "live";
+
+    if (disposed) {
+      return {
+        ok: false,
+        ...(operationId ? { operationId } : {}),
+        appliedRevision: lastAppliedRevision,
+        entityId,
+        appliedProps: {},
+        props: {},
+        applyPolicy: requestedPolicy,
+        error: "Runtime instance has been disposed",
+      };
+    }
+
+    if (requestedRev !== undefined && requestedRev < lastAppliedRevision) {
+      return { ok: false, ...(operationId ? { operationId } : {}), appliedRevision: lastAppliedRevision,
+        entityId, appliedProps: {}, props: {}, applyPolicy: requestedPolicy, error: "Stale runtime revision" };
+    }
+    const entries = collectProjectedEntries(options.getState?.(ctx)?.objects);
+    const matchedEntry = entries.find((entry) => entry.projected.objectId === entityId);
+    const isSyntheticCamera = !matchedEntry && exposeCameraEntity && entityId === cameraEntityId;
+    const targetProjected = matchedEntry?.projected ?? (isSyntheticCamera ? buildCameraProjectionObject() : null);
+
+    if (!targetProjected) {
+      return {
+        ok: false,
+        ...(operationId ? { operationId } : {}),
+        appliedRevision: lastAppliedRevision,
+        entityId,
+        appliedProps: {},
+        props: {},
+        applyPolicy: requestedPolicy,
+        error: `Unknown runtime entity: ${entityId}`,
+      };
+    }
+
+    const specs = targetProjected.editableProps ?? [];
+    const { clean, rejectedKeys, effectivePolicy } = sanitizeRuntimePropPatch(rawPatch, specs);
+    let applyPolicy: RuntimeEditApplyPolicy =
+      requestedPolicy === "next_restart" || effectivePolicy === "next_restart" ? "next_restart" : "live";
+    const appliedKeys = Object.keys(clean);
+
+    if (appliedKeys.length === 0 || rejectedKeys.length > 0) {
+      return {
+        ok: false,
+        ...(operationId ? { operationId } : {}),
+        appliedRevision: lastAppliedRevision,
+        entityId,
+        appliedProps: {},
+        props: { ...(targetProjected.props ?? {}) },
+        applyPolicy,
+        error:
+          rejectedKeys.length > 0
+            ? `Rejected undeclared or invalid props on "${entityId}": ${rejectedKeys.join(", ")}`
+            : `No declared editable props matched on "${entityId}"`,
+      };
+    }
+
+    if (options.runtimeSession) {
+      const outcome = options.runtimeSession.applyEditCommand({
+        operationId: operationId ?? `orig-obj-${entityId}-${tick}`,
+        projectSessionEpoch: options.runtimeSession.getProjectSessionEpoch(),
+        expectedDocumentRevision: requestedRev !== undefined ? requestedRev - 1 : options.runtimeSession.getDocumentRevision(),
+        target: isSyntheticCamera ? { kind: "camera", entityId } : { kind: "entity_prop", entityId },
+        patch: clean, applyPolicy, source: "stage_direct",
+      });
+      if (!outcome.ack.ok) return { ...outcome.ack, entityId, props: { ...(targetProjected.props ?? {}) } };
+      applyPolicy = outcome.ack.applyPolicy;
+      lastAppliedRevision = outcome.ack.appliedRevision;
+      Object.assign(clean, outcome.ack.appliedProps);
+    }
+    const prevOverrides = entityPropOverrides.get(entityId) ?? {};
+    const nextOverrides: Record<string, RuntimeEditablePropValue> = { ...prevOverrides, ...clean };
+    entityPropOverrides.set(entityId, nextOverrides);
+
+    // Apply live directly to 3D scene / camera without restarting the active run!
+    if (applyPolicy === "live") {
+      if (isSyntheticCamera || targetProjected.kind === "camera") {
+        applyCameraEditablePatch(shell.camera, clean);
+      } else if (matchedEntry?.desc.object3d) {
+        applyObject3dEditablePatch(matchedEntry.desc.object3d, clean);
+      }
+    }
+
+    // Mirror any patch keys that are also declared tuning parameters without restarting.
+    const tuningMirror: Record<string, number | boolean> = {};
+    for (const [k, v] of Object.entries(clean)) {
+      if (applyPolicy === "live" && targetProjected.tuningKeys?.includes(k) && specByKey.has(k) && (typeof v === "number" || typeof v === "boolean")) {
+        tuningMirror[k] = v;
+      }
+    }
+    if (Object.keys(tuningMirror).length > 0) {
+      if (options.runtimeSession) Object.assign(tuningValues, tuningMirror);
+      else setTuning(tuningMirror);
+    }
+
+    const customReturned = applyPolicy === "live" ? options.onObjectPatch?.(entityId, clean, ctx, {
+      ...(requestedRev !== undefined ? { documentRevision: requestedRev } : {}),
+      ...(operationId ? { operationId } : {}),
+      applyPolicy,
+    }) : undefined;
+    if (customReturned && typeof customReturned === "object") {
+      entityPropOverrides.set(entityId, { ...nextOverrides, ...customReturned });
+    }
+
+    if (requestedRev !== undefined && requestedRev > lastAppliedRevision) {
+      lastAppliedRevision = requestedRev;
+    }
+
+    if (applyPolicy === "live") {
+      options.onFrame?.(ctx, 0, frameElapsed);
+      shell.render(0);
+    }
+
+    const updatedTarget = isSyntheticCamera
+      ? buildCameraProjectionObject()
+      : collectProjectedEntries(options.getState?.(ctx)?.objects).find((e) => e.projected.objectId === entityId)?.projected;
+    const finalProps: Record<string, RuntimeEditablePropValue> = {
+      ...(updatedTarget?.props ?? targetProjected.props ?? {}),
+      ...(entityPropOverrides.get(entityId) ?? {}),
+    };
+
+    return {
+      ok: true,
+      ...(operationId ? { operationId } : {}),
+      appliedRevision: lastAppliedRevision,
+      entityId,
+      appliedProps: { ...clean },
+      props: finalProps,
+      applyPolicy,
+    };
+  };
 
   const pickAtNormalized = (normX: number, normY: number): OriginalGameProjectionObject | null => {
     if (!Number.isFinite(normX) || !Number.isFinite(normY)) return null;
@@ -1278,6 +1567,11 @@ export function createOriginalThreeGame<
       iblLoaded: worldTel.iblLoaded && shell.scene.environmentIntensity > 0,
       renderCapabilityTier: worldTel.tier,
     };
+    if (options.runtimeSession) {
+      const rtDiag = options.runtimeSession.getDiagnostics();
+      metrics.runtimeCapabilityMode = rtDiag.capabilityMode;
+      metrics.runtimeVerificationCoverage = rtDiag.verificationCoverage;
+    }
     if (state?.metrics) {
       for (const [key, val] of Object.entries(state.metrics)) {
         if (FORBIDDEN_KEYS.has(key) || RESERVED_SNAPSHOT_METRICS.has(key)) continue;
@@ -1393,6 +1687,35 @@ export function createOriginalThreeGame<
     }
   };
 
+  const applyPersistedOverridesToScene = (): void => {
+    if (entityPropOverrides.size === 0) return;
+    const currentEntries = collectProjectedEntries(options.getState?.(ctx)?.objects);
+    for (const [entityId, rawPatch] of entityPropOverrides) {
+      const entry = currentEntries.find((item) => item.projected.objectId === entityId);
+      const isCam = entityId === cameraEntityId || entry?.projected.kind === "camera";
+      if (!isCam && !entry) continue;
+      const targetProjected = isCam ? (entry?.projected ?? buildCameraProjectionObject()) : entry!.projected;
+      const specs = targetProjected.editableProps ?? [];
+      const sanitized = sanitizeRuntimePropPatch(rawPatch, specs).clean;
+      entityPropOverrides.set(entityId, { ...sanitized });
+      if (Object.keys(sanitized).length === 0) continue;
+      if (isCam) applyCameraEditablePatch(shell.camera, sanitized);
+      else if (entry?.desc.object3d) applyObject3dEditablePatch(entry.desc.object3d, sanitized);
+      const keys = targetProjected.tuningKeys;
+      const tuningPatch: Record<string, number | boolean> = {};
+      for (const [key, value] of Object.entries(sanitized)) {
+        if (keys?.includes(key) && specByKey.has(key) && (typeof value === "number" || typeof value === "boolean")) {
+          tuningPatch[key] = value;
+        }
+      }
+      if (Object.keys(tuningPatch).length > 0) setTuning(tuningPatch);
+      const customReturned = options.onObjectPatch?.(entityId, sanitized, ctx, { applyPolicy: "live" });
+      if (customReturned && typeof customReturned === "object") {
+        entityPropOverrides.set(entityId, { ...sanitized, ...customReturned });
+      }
+    }
+  };
+
   const performReset = (nextSeed: number | undefined, autoPlay: boolean): OriginalGameSnapshot => {
     if (disposed) return getSnapshot();
     if (typeof nextSeed === "number" && Number.isSafeInteger(nextSeed)) {
@@ -1408,7 +1731,15 @@ export function createOriginalThreeGame<
     statusText = "";
     rng = createSeededRng(seed);
     phase = autoPlay ? "playing" : "menu";
+    options.runtimeSession?.restart({ seed });
+    runtimeInput?.reset();
+    if (options.runtimeSession) for (const key of Object.keys(tuningValues)) {
+      const value = options.runtimeSession.getParam(key);
+      if (typeof value === "number" || typeof value === "boolean") tuningValues[key] = value;
+    }
     options.onReset?.(ctx, seed);
+    // Reapply declared overrides after reset; queued patches must not affect the old run.
+    applyPersistedOverridesToScene();
     if (autoPlay && phase === "playing") {
       options.onStart?.(ctx);
     }
@@ -1459,11 +1790,13 @@ export function createOriginalThreeGame<
       if (phase !== "playing" || disposed) break;
       tick += 1;
       playElapsed += FIXED_DT;
+      if (options.runtimeSession) options.runtimeSession.step(runtimeInput?.sample(activeTouchActions), FIXED_DT);
       options.onFixedStep?.(ctx, FIXED_DT, playElapsed);
       samplePlaytestTick();
     }
     const frameDelta = advanced * FIXED_DT;
     frameElapsed += frameDelta;
+    options.runtimeSession?.present(1);
     options.onFrame?.(ctx, frameDelta, frameElapsed);
     shell.render(frameDelta);
     return getSnapshot();
@@ -1536,6 +1869,8 @@ export function createOriginalThreeGame<
     restart,
     setTuning,
     applyConfigPatch: setTuning,
+    applyObjectPatch,
+    getAppliedRevision: () => lastAppliedRevision,
     runSelfTests,
     isReady: () => ready && !disposed,
   };
@@ -1544,6 +1879,7 @@ export function createOriginalThreeGame<
   const dispose = (): void => {
     if (disposed) return;
     disposed = true;
+    runtimeInput?.dispose();
     ready = false;
     touchPointerById.clear();
     for (const id of activeTouchActions) {
@@ -1591,6 +1927,14 @@ export function createOriginalThreeGame<
     options.onInit?.(ctx);
     rng = createSeededRng(seed);
     options.onReset?.(ctx, seed);
+    // Hydrate persisted src/editable-document.json overrides on cold boot before the first rendered frame.
+    const initialDoc =
+      options.editableDocument !== undefined ? options.editableDocument : readInitialEditableDocument();
+    const initialOverrides = extractInitialEntityOverrides(initialDoc);
+    for (const [entityId, patch] of initialOverrides) {
+      entityPropOverrides.set(entityId, { ...(entityPropOverrides.get(entityId) ?? {}), ...patch });
+    }
+    applyPersistedOverridesToScene();
     syncHudDom();
     options.onFrame?.(ctx, 0, 0);
     shell.render(0);
@@ -1606,12 +1950,14 @@ export function createOriginalThreeGame<
           accumSec -= FIXED_DT;
           tick += 1;
           playElapsed += FIXED_DT;
+          if (options.runtimeSession) options.runtimeSession.step(runtimeInput?.sample(activeTouchActions), FIXED_DT);
           options.onFixedStep?.(ctx, FIXED_DT, playElapsed);
           samplePlaytestTick();
           subSteps += 1;
         }
         if (subSteps >= MAX_FIXED_SUBSTEPS && accumSec >= FIXED_DT) accumSec %= FIXED_DT;
       }
+      options.runtimeSession?.present(Math.min(1, accumSec / FIXED_DT));
       options.onFrame?.(ctx, dt, frameElapsed);
       return undefined;
     });
@@ -1652,6 +1998,8 @@ export function createOriginalThreeGame<
     getTuning,
     getTuningSpecs: () => tuningSpecs,
     setTuning,
+    applyObjectPatch,
+    getAppliedRevision: () => lastAppliedRevision,
     isTouchActionActive: (actionId) => activeTouchActions.has(actionId),
     unlockAudio,
     getSnapshot,

@@ -6,10 +6,12 @@ import * as esbuild from "esbuild";
 import { z } from "zod";
 import {
   AssetsManifestSchema,
+  PersistedEditableDocumentSchema,
   DesignConstraintsSchema,
   GameConfigSchema,
   type BuiltArtifact,
   type EngineAdapter,
+  type EngineCompileResult,
   type EngineEnvironmentStatus,
   type PlaytestProfile,
   type ProjectMeta,
@@ -19,6 +21,9 @@ import {
 } from "@pressmake/protocol";
 import {
   normalizeAndHashManifest,
+  computeTrackedSourceDigest,
+  sha256FileStreaming,
+  sha256Hex,
   captureBuildSourceSinglePass,
   assertNoPortablePathCollisions,
   listCapturedBuildOutputs,
@@ -224,6 +229,8 @@ function createConstrainedResolverPlugin(
 export class Phaser2DEngineAdapter implements EngineAdapter {
   readonly id = "phaser-2d" as const;
   readonly displayName = "Phaser 2D";
+  readonly compilerVersion = `esbuild@${esbuild.version}`;
+  readonly runtimePackVersion = "phaser-2d@0.1.0+game-sdk@0.1.0";
   private readonly templatesRoot: string;
   private readonly skillsRoot: string;
   private readonly engineNodeModules: string;
@@ -234,6 +241,17 @@ export class Phaser2DEngineAdapter implements EngineAdapter {
     this.skillsRoot = options?.skillsDir ?? DEFAULT_SKILLS_DIR;
     this.engineNodeModules = options?.nodeModulesDir ?? DEFAULT_ENGINE_NODE_MODULES;
     this.resolveBaseDir = path.dirname(this.engineNodeModules);
+  }
+
+  async getCompilationFingerprint(): Promise<string> {
+    const entries = await Promise.all([
+      sha256FileStreaming(fileURLToPath(import.meta.url)),
+      computeTrackedSourceDigest(path.join(this.engineNodeModules, "phaser", "dist")),
+      computeTrackedSourceDigest(path.join(this.engineNodeModules, "phaser")),
+      computeTrackedSourceDigest(path.join(this.engineNodeModules, "@pressmake/game-sdk", "dist")),
+      computeTrackedSourceDigest(path.join(this.engineNodeModules, "@pressmake/game-sdk")),
+    ]);
+    return sha256Hex(JSON.stringify(entries));
   }
 
   async detectEnvironment(): Promise<EngineEnvironmentStatus> {
@@ -299,8 +317,7 @@ export class Phaser2DEngineAdapter implements EngineAdapter {
     }
   }
 
-  async validate(workspaceDir: string, limits: RunLimits): Promise<ValidationReport> {
-    const start = Date.now();
+  private async validateStructure(workspaceDir: string): Promise<ValidationIssue[]> {
     const issues: ValidationIssue[] = [];
 
     for (const rel of REQUIRED_FILES) {
@@ -342,6 +359,41 @@ export class Phaser2DEngineAdapter implements EngineAdapter {
       AssetsManifestSchema,
       issues,
     );
+    const editableDocAbs = path.join(workspaceDir, "src/editable-document.json");
+    try {
+      const st = await lstat(editableDocAbs);
+      if (st.isSymbolicLink() || !st.isFile()) {
+        issues.push({
+          severity: "error",
+          code: "SCHEMA_INVALID",
+          message: "src/editable-document.json must be a regular file",
+          file: "src/editable-document.json",
+        });
+      } else {
+        await validateJsonSchema(
+          editableDocAbs,
+          "src/editable-document.json",
+          PersistedEditableDocumentSchema.passthrough(),
+          issues,
+        );
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+        issues.push({
+          severity: "error",
+          code: "JSON_INVALID",
+          message: err instanceof Error ? err.message : String(err),
+          file: "src/editable-document.json",
+        });
+      }
+    }
+
+    return issues;
+  }
+
+  async validate(workspaceDir: string, limits: RunLimits): Promise<ValidationReport> {
+    const start = Date.now();
+    const issues = await this.validateStructure(workspaceDir);
 
     if (issues.some((i) => i.severity === "error")) {
       return { ok: false, issues, durationMs: Date.now() - start };
@@ -494,12 +546,21 @@ export class Phaser2DEngineAdapter implements EngineAdapter {
       warnings.push(w.text);
     }
 
-    const [indexBytes, styleBytes] = await Promise.all([
+    const [rawIndexBytes, styleBytes] = await Promise.all([
       readVerifiedBuildSource(indexHtml),
       readVerifiedBuildSource(styleCss),
     ]);
+    let indexBytes = rawIndexBytes;
+    let indexDigest = indexHtml.sha256Hex;
+    const editableDocEntry = immutableSourceFiles.get("src/editable-document.json");
+    if (editableDocEntry) {
+      const parsedEditableDoc = JSON.parse((await readVerifiedBuildSource(editableDocEntry)).toString("utf8")) as unknown;
+      const injectedHtml = embedEditableDocumentInHtml(rawIndexBytes.toString("utf8"), parsedEditableDoc);
+      indexBytes = Buffer.from(injectedHtml, "utf8");
+      indexDigest = sha256Hex(indexBytes);
+    }
     const generated = [
-      { relative: "index.html", data: indexBytes, digest: indexHtml.sha256Hex },
+      { relative: "index.html", data: indexBytes, digest: indexDigest },
       { relative: "assets/style.css", data: styleBytes, digest: styleCss.sha256Hex },
     ];
     await runBoundedParallel(generated, 2, async ({ relative, data, digest }) => {
@@ -530,6 +591,59 @@ export class Phaser2DEngineAdapter implements EngineAdapter {
       warnings,
       builtFromSourceRev,
     };
+  }
+
+  async validateAndBuild(
+    stagingDir: string,
+    outDir: string,
+    limits: RunLimits,
+  ): Promise<EngineCompileResult> {
+    const start = Date.now();
+    const issues = await this.validateStructure(stagingDir);
+    if (issues.some((i) => i.severity === "error")) {
+      return {
+        validation: { ok: false, issues, durationMs: Date.now() - start },
+        compilerVersion: this.compilerVersion,
+        runtimePackVersion: this.runtimePackVersion,
+      };
+    }
+
+    try {
+      const artifact = await this.build(stagingDir, outDir, limits);
+      return {
+        validation: { ok: true, issues, durationMs: Date.now() - start },
+        artifact,
+        compilerVersion: this.compilerVersion,
+        runtimePackVersion: this.runtimePackVersion,
+      };
+    } catch (err) {
+      if (limits.signal?.aborted) throw err;
+      const esbErr = err as {
+        errors?: Array<{ text: string; location?: { file?: string; line?: number } }>;
+      };
+      if (Array.isArray(esbErr.errors) && esbErr.errors.length > 0) {
+        for (const e of esbErr.errors) {
+          issues.push({
+            severity: "error",
+            code: "BUNDLE_ERROR",
+            message: e.text,
+            ...(e.location?.file ? { file: e.location.file } : {}),
+            ...(e.location?.line ? { line: e.location.line } : {}),
+          });
+        }
+      } else {
+        issues.push({
+          severity: "error",
+          code: "BUNDLE_ERROR",
+          message: err instanceof Error ? err.message : String(err),
+        });
+      }
+      return {
+        validation: { ok: false, issues, durationMs: Date.now() - start },
+        compilerVersion: this.compilerVersion,
+        runtimePackVersion: this.runtimePackVersion,
+      };
+    }
   }
 
   playtestProfile(project: ProjectMeta): PlaytestProfile {
@@ -673,6 +787,18 @@ async function assertNoSymlinkAncestors(targetPath: string): Promise<void> {
     if (parent === cur) return;
     cur = parent;
   }
+}
+
+function embedEditableDocumentInHtml(htmlText: string, parsedEditableDoc: unknown): string {
+  const safeJson = JSON.stringify(parsedEditableDoc).replace(/</g, "\\u003c");
+  const scriptTag = `<script id="pm-editable-document" type="application/json">${safeJson}</script>`;
+  if (/<\/head>/i.test(htmlText)) {
+    return htmlText.replace(/<\/head>/i, () => `  ${scriptTag}\n</head>`);
+  }
+  if (/<body[^>]*>/i.test(htmlText)) {
+    return htmlText.replace(/<body[^>]*>/i, (match) => `${match}\n  ${scriptTag}`);
+  }
+  return `${scriptTag}\n${htmlText}`;
 }
 
 async function validateJsonSchema(

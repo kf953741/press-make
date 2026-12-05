@@ -171,6 +171,12 @@ function objectTargetScore(object: ProjectedStageObject, key: string, label: str
 }
 
 export function getSelectedObjectTuningKeys(object: ProjectedStageObject, specs: readonly TuningParamSpec[]): string[] {
+  // Phase 1: Prefer explicit stage-bridge declared `tuningKeys` over heuristic name guessing.
+  if (object.tuningKeys && object.tuningKeys.length > 0) {
+    const valid = new Set(specs.map((spec) => spec.key));
+    const explicit = object.tuningKeys.filter((key) => valid.has(key));
+    if (explicit.length > 0) return explicit;
+  }
   const matching = specs.map((spec) => ({ spec, score: objectTargetScore(object, spec.key, spec.label) }));
   const bestScore = Math.max(0, ...matching.map(({ score }) => score));
   if (bestScore > 0) return matching.filter(({ score }) => score === bestScore).map(({ spec }) => spec.key);
@@ -183,6 +189,11 @@ export function getSelectedObjectTuningKeys(object: ProjectedStageObject, specs:
 }
 
 export function getSelectedObjectAssetSlot(object: ProjectedStageObject, slots: readonly AssetSlotEntry[]): string | null {
+  // Phase 1: Prefer explicit stage-bridge declared `assetSlotId` over heuristic name guessing.
+  if (typeof object.assetSlotId === "string" && object.assetSlotId.trim()) {
+    const exact = slots.find((slot) => slot.slotId === object.assetSlotId);
+    if (exact) return exact.slotId;
+  }
   let match: string | null = null;
   let bestScore = 0;
   for (const slot of slots) {

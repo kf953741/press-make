@@ -13,13 +13,32 @@ const { values } = parseArgs({ options: {
   "cases-file": { type: "string" }, "expect-source-head": { type: "string" },
   "plan-only": { type: "boolean" },
   "original-flow": { type: "boolean" },
+  "external-media": { type: "string" },
+  "repeat-index": { type: "string", default: "1" },
 } });
-const cases = JSON.parse(await readFile(values["cases-file"] ?? new URL("./cases.json", import.meta.url), "utf8"));
+const rawCasesJson = JSON.parse(await readFile(values["cases-file"] ?? new URL("./cases.json", import.meta.url), "utf8"));
+const cases = Array.isArray(rawCasesJson)
+  ? rawCasesJson
+  : (rawCasesJson && typeof rawCasesJson === "object" && Array.isArray(rawCasesJson.cases) ? rawCasesJson.cases : null);
 const matches = Array.isArray(cases) ? cases.filter(entry => entry?.id === values.case) : [];
 const item = matches.length === 1 ? matches[0] : undefined;
 const minutes = Number(values["timeout-minutes"]);
 const planOnly = values["plan-only"] === true;
+const phase2Case = typeof item?.lane === "string";
+const repeatIndex = Number(values["repeat-index"]);
+if (!Number.isInteger(repeatIndex) || repeatIndex < 1) throw new Error("--repeat-index must be a positive integer");
+if (phase2Case) {
+  const { validatePhase2Matrix } = await import("./phase2-eval-harness.mjs");
+  const validation = validatePhase2Matrix(rawCasesJson);
+  if (!validation.valid) throw new Error(validation.errors.join("; "));
+}
 const originalFlow = values["original-flow"] === true;
+const externalMediaArg = values["external-media"];
+if (externalMediaArg !== undefined && externalMediaArg !== "off" && externalMediaArg !== "on") {
+  throw new Error('--external-media must be "off" or "on".');
+}
+const externalMedia = externalMediaArg === "on";
+const externalMediaMode = externalMedia ? "on" : "off";
 const model = values.model ?? "gpt-6.2-sol";
 const effort = values.effort ?? "xhigh";
 if ((!planOnly && !values.out) || !item || ![item.id, item.prompt, item.watchFor].every(value => typeof value === "string" && value.trim()) ||
@@ -59,22 +78,25 @@ const canonicalJson = (value) => {
   return JSON.stringify(value);
 };
 const identity = {
-  sourceHead, sourceDirty, model, effort, externalMedia: false, maxRepairRounds: 2, timeoutMinutes: minutes,
+  sourceHead, sourceDirty, model, effort, externalMedia, maxRepairRounds: 2, timeoutMinutes: minutes,
   directionHash: direction ? sha256(direction) : null,
   caseHash: sha256(canonicalJson(item)),
   promptHash: sha256(prompt),
-  ...(originalFlow ? { creationFlow: "prepare-original" } : {}),
+  ...(originalFlow ? { creationFlow: "prepare-original" } : phase2Case ? { creationFlow: "fast-first-playable" } : {}),
 };
 const inputHash = sha256(canonicalJson(identity));
 if (planOnly) {
   console.log(JSON.stringify({
     schemaVersion: 1, status: "plan-only", providerInvoked: false, case: item.id, ...identity, inputHash,
+    ...(typeof item.lane === "string" ? { lane: item.lane } : {}),
+    ...(typeof item.split === "string" && typeof item.lane === "string" ? { split: item.split } : {}),
+    ...(externalMediaArg !== undefined || typeof item.lane === "string" ? { externalMediaMode } : {}),
   }, null, 2));
   process.exit(0);
 }
 
 // Keep plan-only usable on an unbuilt checkout with no app or provider dependencies.
-const [{ CodexCodingSession }, { PlaywrightPlaytestRunner }, { StudioHost }] = await Promise.all([
+const [{ CodexCodingSession }, { PlaywrightPlaytestRunner }, { StudioHost, planFastFirstPlayable }] = await Promise.all([
   import("@pressmake/agent"), import("@pressmake/playtest"), import("@pressmake/studio-host"),
 ]);
 const root = path.resolve(values.out);
@@ -91,7 +113,7 @@ const host = new StudioHost({
     modelId: model, reasoningEffort: effort,
     engineId: options.project.engineId, projectDir: options.workspaceDir,
     initialSnapshot: options.initialSnapshot, sandboxBaseDir: staging,
-    webSearchMode: "disabled", imageGenerationEnabled: false,
+    webSearchMode: "disabled", imageGenerationEnabled: externalMedia,
     hostToolCallbacks: {
       playtestCandidate: options.playtestCandidate,
       ...(originalFlow && options.playSession ? { playSession: options.playSession } : {}),
@@ -102,9 +124,33 @@ const startedPerf = performance.now();
 const elapsedSinceStartMs = () => Math.max(0, Math.round(performance.now() - startedPerf));
 const report = {
   case: item, ...identity, inputHash,
+  measurementKind: "measured", repeatIndex,
+  ...(typeof item.lane === "string" ? { lane: item.lane } : {}),
+  ...(typeof item.split === "string" ? { split: item.split } : {}),
+  externalMediaMode,
   toolCalls: {},
   status: "running", milestones: [], humanVerdict: null,
   phaseElapsedMs: {},
+  stageTimingsMs: {
+    directorPlanMs: null,
+    compileMs: null,
+    replayVerifyMs: null,
+    firstPlayableMs: null,
+    fullCommitMs: null,
+    humanAcceptanceMs: null,
+  },
+  phase1ZeroAgentEditRatio: null,
+  blindEvalRubric: {
+    schemaVersion: 1,
+    status: "awaiting_human_raters",
+    automatedScoreCannotSubstituteHumanPreference: true,
+    dimensions: ["visual_preference", "gameplay_comprehension", "willingness_to_replay"],
+    minHumanRatersPerPair: 3,
+    minBlindWinOrTieRate: 0.6,
+    humanRaterCount: 0,
+    blindWinOrTieRate: null,
+    humanVerdict: null,
+  },
   runtimePhaseDurations: [],
 };
 let measuringTurn = false;
@@ -124,6 +170,7 @@ host.subscribe(({ event }) => {
     console.log("stage", event.type, Math.round(elapsed / 1000));
   }
   if (event.type === "candidate_preview_ready") report.firstCandidateReadyMs ??= elapsed;
+  if (event.type === "playtest_finished" && event.promotable === true) report.lastVerifiedPlayableMs = elapsed;
 });
 const measure = async (phase, fn) => {
   const start = performance.now();
@@ -133,12 +180,18 @@ const measure = async (phase, fn) => {
 let timer;
 let expired = false;
 try {
+  const localPlan = phase2Case && !originalFlow ? await measure("directorPlan", async () => planFastFirstPlayable({ prompt })) : null;
+  if (localPlan && localPlan.creationLane !== item.lane) throw new Error("Director routing differs from frozen evaluation lane");
+  report.observedLane = localPlan?.creationLane ?? null;
+  const submittedPrompt = localPlan?.firstPlayablePromptBlock ?? prompt;
+  report.submittedPromptHash = sha256(submittedPrompt);
   const preparedIdea = originalFlow ? await measure("prepareOriginal", () => host.enhancePrompt(
     { prompt, scope: "prepare-original" }, { signal: AbortSignal.timeout(minutes * 60_000) },
   )) : null;
   let state = await measure("createProject", () => host.createProject({
     targetDir: path.join(root, "game"), name: item.id,
     initialPrompt: preparedIdea ? prompt : item.prompt, autoBootstrapV1: false,
+    ...(localPlan ? { engineId: localPlan.engineId, skeletonId: "blank" } : {}),
     ...(preparedIdea ? {
       preparationId: preparedIdea.preparationId, engineId: preparedIdea.engineId, skeletonId: "blank",
     } : {}),
@@ -160,7 +213,7 @@ try {
   const result = await measure("submitTurn", () => host.submitAgentTurn({
     projectId: state.project.projectId, projectSessionId: state.projectSessionId,
     expectedRevision: state.pointers.previewRev ?? 0, expectedCasVersion: state.pointers.casVersion,
-    prompt, turnToken: token, maxAiRepairRounds: 2,
+    prompt: submittedPrompt, turnToken: token, maxAiRepairRounds: 2,
   }));
   measuringTurn = false;
   report.status = result.committed ? "playable" : expired ? "timeout" : "failed";
@@ -177,6 +230,21 @@ try {
   clearTimeout(timer);
   await measure("closeProject", () => host.closeProject());
   report.elapsedMs = elapsedSinceStartMs();
+  const buildSum = report.runtimePhaseDurations
+    .filter((entry) => entry.event === "build_finished")
+    .reduce((sum, entry) => sum + entry.durationMs, 0);
+  const playtestSum = report.runtimePhaseDurations
+    .filter((entry) => entry.event === "playtest_finished")
+    .reduce((sum, entry) => sum + entry.durationMs, 0);
+  const settledMilestone = report.milestones.find((entry) => entry.event === "turn_settled");
+  report.stageTimingsMs = {
+    directorPlanMs: report.phaseElapsedMs.directorPlan ?? report.phaseElapsedMs.prepareOriginal ?? null,
+    compileMs: report.runtimePhaseDurations.some((e) => e.event === "build_finished") ? Math.round(buildSum) : null,
+    replayVerifyMs: report.runtimePhaseDurations.some((e) => e.event === "playtest_finished") ? Math.round(playtestSum) : null,
+    firstPlayableMs: report.status === "playable" ? report.lastVerifiedPlayableMs ?? null : null,
+    fullCommitMs: report.status === "playable" ? settledMilestone?.elapsedMs ?? null : null,
+    humanAcceptanceMs: null,
+  };
   await writeFile(path.join(root, "report.json"), JSON.stringify(report, null, 2) + "\n");
 }
 console.log(JSON.stringify({ case: item.id, status: report.status, elapsedMs: report.elapsedMs, report: path.join(root, "report.json") }));

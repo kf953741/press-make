@@ -2,6 +2,12 @@ import {
   AssetPlanItemSchema, DirectorSpecSchema, OriginalIdeaDirectionSchema, type EnhancePromptResult,
 } from "@pressmake/protocol";
 import { z } from "zod";
+import {
+  planFastFirstPlayable,
+  projectFastPlanToOriginalIdeaDirection,
+  type FastFirstPlayableDirectorInput,
+  type FastFirstPlayablePlan,
+} from "../director/fast-first-playable-director.js";
 
 const ProductionBriefSchema = z.object({
   expandedPrompt: z.string().trim().min(1),
@@ -23,6 +29,33 @@ export function prepareOriginalIdea(result: EnhancePromptResult): EnhancePromptR
   const dimension = /(?:\b3d\b|三维|第一人称|第三人称)/i.test(result.originalPrompt) ? "3d" : "2d";
   const engineId = explicit ?? ((direction?.dimension ?? dimension) === "3d" ? "three-3d" : "phaser-2d");
   return { ...result, enhancedPrompt: expandedPrompt, engineId, ...(direction ? { direction } : {}) };
+}
+
+/**
+ * Lightweight zero-LLM fast first-playable entry point for StudioHost / creation flows.
+ * Produces a deterministic `FastFirstPlayablePlan` in <10ms alongside the legacy-compatible
+ * `EnhancePromptResult` projection, deferring long-form design docs asynchronously.
+ */
+export function prepareFastOriginalIdea(input: FastFirstPlayableDirectorInput): {
+  readonly plan: FastFirstPlayablePlan;
+  readonly result: EnhancePromptResult & { engineId: NonNullable<EnhancePromptResult["engineId"]> };
+} {
+  const plan = planFastFirstPlayable(input);
+  const direction = projectFastPlanToOriginalIdeaDirection(plan);
+  return {
+    plan,
+    result: {
+      originalPrompt: plan.intentRecord.rawPrompt,
+      enhancedPrompt: plan.firstPlayablePromptBlock,
+      engineId: plan.engineId,
+      direction,
+      provider: "local-fast-director",
+      modelId: "deterministic-v2b",
+      inputTokens: 0,
+      outputTokens: 0,
+      costUsd: 0,
+    },
+  };
 }
 
 /** Decode the routing fields separately from optional authoring details. */

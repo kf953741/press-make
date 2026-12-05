@@ -27,6 +27,11 @@ import {
 } from "./index.js";
 
 describe("classifyTurnTrack", () => {
+  it("requires full verification for editable documents with unknown behavior dependencies", () => {
+    expect(classifyTurnTrack({ hasPlayableParent: true, parentPassedFullGate: true,
+      prompt: "Change the color", requestedTrack: "fast_tweak",
+      changedSourceFiles: ["src/editable-document.json"] }).track).toBe("full_gate");
+  });
   const verifiedParentBase = {
     hasPlayableParent: true,
     parentPassedFullGate: true,
