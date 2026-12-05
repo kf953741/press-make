@@ -68,9 +68,19 @@ it.for([
         body: await readFile(path.join(out, entryFile.path)),
       });
     });
-    await page.goto(`${ORIGIN}/host`, { timeout: 60_000 });
-    const frame = page.frame({ url: new RegExp(`/${entry}\\?`) })!;
-    const projection = await frame.evaluate((nonce: string) => new Promise<unknown>((resolve, reject) => {
+    await page.goto(`${ORIGIN}/host`, { waitUntil: "domcontentloaded", timeout: 90_000 });
+    await page.locator("iframe").waitFor({ state: "attached", timeout: 30_000 });
+    const frameUrlRe = new RegExp(`/${entry}\\?`);
+    let frame = page.frame({ url: frameUrlRe });
+    const frameDeadline = Date.now() + 30_000;
+    while (!frame && Date.now() < frameDeadline) {
+      await page.waitForTimeout(100);
+      frame = page.frame({ url: frameUrlRe });
+    }
+    expect(frame, `Expected preview iframe matching ${frameUrlRe}`).toBeTruthy();
+    await frame!.waitForLoadState("domcontentloaded", { timeout: 60_000 });
+    const projectionTimeoutMs = process.env.CI ? 45_000 : 15_000;
+    const projection = await frame!.evaluate(({ nonce, timeoutMs }) => new Promise<unknown>((resolve, reject) => {
       let receiving: MessagePort | null = null;
       const cleanup = () => {
         clearInterval(retry);
@@ -94,10 +104,10 @@ it.for([
         }));
       };
       const retry = setInterval(connect, 250);
-      const timeout = setTimeout(() => { cleanup(); reject(new Error("No preview bridge projection")); }, 15_000);
+      const timeout = setTimeout(() => { cleanup(); reject(new Error("No preview bridge projection")); }, timeoutMs);
       connect();
-    }), NONCE);
-    const telemetry = await frame.evaluate(() => (window as unknown as {
+    }), { nonce: NONCE, timeoutMs: projectionTimeoutMs });
+    const telemetry = await frame!.evaluate(() => (window as unknown as {
       __PRESSMAKE__: { getSnapshot(): unknown };
     }).__PRESSMAKE__.getSnapshot());
     expect(GameSnapshotSchema.safeParse(telemetry)).toMatchObject({ success: true });

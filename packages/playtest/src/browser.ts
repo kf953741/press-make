@@ -48,6 +48,7 @@ async function scanPlaywrightCache(cacheDir: string): Promise<string | null> {
     path.join(cacheDir, dir, "chrome-headless-shell-win64", "chrome-headless-shell.exe"),
     path.join(cacheDir, dir, "chrome-headless-shell-win32", "chrome-headless-shell.exe"),
     // Linux
+    path.join(cacheDir, dir, "chrome-linux64", "chrome"),
     path.join(cacheDir, dir, "chrome-linux", "chrome"),
     path.join(cacheDir, dir, "chrome-headless-shell-linux64", "chrome-headless-shell"),
   ];
@@ -149,6 +150,9 @@ export function chromiumRenderingArgs(requiresWebGL: boolean, requireHardware3D 
   if (requireHardware3D) return [];
   if (requiresWebGL) {
     if (process.platform === "win32") return ["--enable-unsafe-swiftshader", "--use-angle=swiftshader"];
+    if (process.platform === "linux" && process.env.CI === "true") {
+      return ["--enable-unsafe-swiftshader", "--use-gl=angle", "--use-angle=swiftshader"];
+    }
     return process.env.CI === "true" ? ["--enable-unsafe-swiftshader"] : [];
   }
   return process.platform === "win32" || process.env.PRESSMAKE_DISABLE_WEBGL === "1"

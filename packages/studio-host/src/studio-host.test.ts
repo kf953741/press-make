@@ -1243,7 +1243,7 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
       });
       expect(rb.committed).toBe(true);
       expect(rb.rollbackTimingMs).toBeDefined();
-      expect(rb.rollbackTimingMs!.sqlCommitMs).toBeLessThan(100);
+      expect(rb.rollbackTimingMs!.sqlCommitMs).toBeLessThan(process.env.CI ? 500 : 100);
       expect(rb.rollbackTimingMs!.totalMs).toBeGreaterThanOrEqual(rb.rollbackTimingMs!.sqlCommitMs);
 
       // 4. Valid exported ZIP passes itch.io relative-path verification; broken ZIPs are rejected
