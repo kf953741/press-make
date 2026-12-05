@@ -81,6 +81,8 @@ export interface VerificationContentIdentity {
   readonly codeHash: string;
   readonly runtimePackVersion: string;
   readonly assetSetHash: string;
+  readonly artifactDigest?: string | undefined;
+  readonly requirementVersion?: string | undefined;
 }
 
 export interface InstantSchemaCheckResult {
@@ -122,8 +124,19 @@ export interface VerificationCacheStats {
   readonly rejectedTampered: number;
 }
 
+export interface VerificationEvidencePersistenceAdapter {
+  saveEvidence(
+    record: VerificationEvidenceRecord,
+    metadata?: { readonly driverVersion?: string },
+  ): Promise<unknown>;
+  loadVerifiedByCacheKey(
+    cacheKey: string,
+  ): Promise<{ readonly valid: boolean; readonly evidence?: VerificationEvidenceRecord; readonly reason?: string }>;
+}
+
 export interface VerificationSchedulerOptions {
   readonly maxCacheEntries?: number;
+  readonly evidenceStore?: VerificationEvidencePersistenceAdapter;
 }
 
 const DEFAULT_CONTROLLED_REPLAY_MILESTONES: readonly VerificationMilestoneKind[] = [
@@ -220,6 +233,7 @@ function buildEvidenceRecord(params: {
  */
 export class VerificationScheduler {
   private readonly maxCacheEntries: number;
+  private readonly evidenceStore: VerificationEvidencePersistenceAdapter | undefined;
   private readonly cache = new Map<string, VerificationEvidenceRecord>();
   private readonly inFlight = new Map<string, Promise<VerificationEvidenceRecord>>();
   private hits = 0;
@@ -228,6 +242,7 @@ export class VerificationScheduler {
 
   constructor(options?: VerificationSchedulerOptions) {
     this.maxCacheEntries = Math.max(8, options?.maxCacheEntries ?? 128);
+    this.evidenceStore = options?.evidenceStore;
   }
 
   getCacheStats(): VerificationCacheStats {
@@ -472,6 +487,12 @@ export class VerificationScheduler {
       codeHash: params.contentIdentity.codeHash,
       runtimePackVersion: params.contentIdentity.runtimePackVersion,
       assetSetHash: params.contentIdentity.assetSetHash,
+      ...(params.contentIdentity.artifactDigest !== undefined
+        ? { artifactDigest: params.contentIdentity.artifactDigest }
+        : {}),
+      ...(params.contentIdentity.requirementVersion !== undefined
+        ? { requirementVersion: params.contentIdentity.requirementVersion }
+        : {}),
       testVersion,
       seed: params.seed,
       actionTraceHash,
@@ -481,7 +502,17 @@ export class VerificationScheduler {
     });
 
     const inFlight = params.signal ? undefined : this.inFlight.get(cacheKey);
-    const cached = this.getCachedEvidence(cacheKey) ?? (inFlight ? await inFlight : undefined);
+    let cached = this.getCachedEvidence(cacheKey) ?? (inFlight ? await inFlight : undefined);
+    if (!cached && this.evidenceStore) {
+      const persisted = await this.evidenceStore.loadVerifiedByCacheKey(cacheKey);
+      if (persisted.valid && persisted.evidence) {
+        if (this.putVerifiedEvidence(persisted.evidence)) {
+          cached = persisted.evidence;
+        }
+      } else if (persisted.reason && persisted.reason !== "not_found") {
+        this.rejectedTampered += 1;
+      }
+    }
     params.signal?.throwIfAborted();
     if (cached) {
       this.hits += 1;
@@ -580,6 +611,11 @@ export class VerificationScheduler {
     });
 
     this.storeCacheEntry(cacheKey, evidence);
+    if (this.evidenceStore) {
+      await this.evidenceStore.saveEvidence(evidence, {
+        driverVersion: params.driver.driverVersion,
+      });
+    }
     return evidence;
   }
 

@@ -207,6 +207,8 @@ export const VerificationCacheKeyInputSchema = z
     codeHash: z.string().refine(isValidSha256Hex, "codeHash must be 64-char SHA-256 hex"),
     runtimePackVersion: z.string().trim().min(1).max(128),
     assetSetHash: z.string().refine(isValidSha256Hex, "assetSetHash must be 64-char SHA-256 hex"),
+    artifactDigest: z.string().refine(isValidSha256Hex, "artifactDigest must be 64-char SHA-256 hex").optional(),
+    requirementVersion: z.string().trim().min(1).max(128).optional(),
     testVersion: z.string().trim().min(1).max(128),
     seed: z.number().int().refine(Number.isSafeInteger, "seed must be a safe integer"),
     actionTraceHash: z.string().refine(isValidSha256Hex, "actionTraceHash must be 64-char SHA-256 hex"),
@@ -251,6 +253,8 @@ export function computeVerificationCacheKey(
     codeHash: normalizedInput.codeHash,
     runtimePackVersion: normalizedInput.runtimePackVersion,
     assetSetHash: normalizedInput.assetSetHash,
+    ...(normalizedInput.artifactDigest !== undefined ? { artifactDigest: normalizedInput.artifactDigest } : {}),
+    ...(normalizedInput.requirementVersion !== undefined ? { requirementVersion: normalizedInput.requirementVersion } : {}),
     testVersion: normalizedInput.testVersion,
     seed: normalizedInput.seed,
     actionTraceHash: normalizedInput.actionTraceHash,
@@ -370,25 +374,13 @@ export function computeEvidenceDigest(
 }
 
 /**
- * Cryptographically verifies that an immutable VerificationEvidenceRecord has not been tampered with
- * and that its cacheKey still matches its declared 8-dimensional VerificationCacheKeyInput.
+ * Validates structural and digest integrity of a parsed VerificationEvidenceRecord
+ * without checking the host-process ephemeral HMAC seal. Used by CAS cross-process
+ * evidence verification after validating the persistent store HMAC and CAS blob digest.
  */
-export function verifyEvidenceIntegrity(record: unknown): { readonly valid: boolean; readonly reason?: string } {
-  const parsed = VerificationEvidenceRecordSchema.safeParse(record);
-  if (!parsed.success) {
-    return {
-      valid: false,
-      reason: `Schema validation failed: ${parsed.error.issues.map((i) => i.message).join("; ")}`,
-    };
-  }
-  try {
-    return verifyParsedEvidence(parsed.data);
-  } catch {
-    return { valid: false, reason: "Evidence contains non-canonical result data" };
-  }
-}
-
-function verifyParsedEvidence(ev: VerificationEvidenceRecord): { readonly valid: boolean; readonly reason?: string } {
+export function verifyEvidenceStructuralIntegrity(
+  ev: VerificationEvidenceRecord,
+): { readonly valid: boolean; readonly reason?: string } {
   const recomputedKey = computeVerificationCacheKey(ev.keyInput).cacheKey;
   if (recomputedKey !== ev.cacheKey) {
     return { valid: false, reason: "Evidence cacheKey does not match its declared keyInput dimensions" };
@@ -402,9 +394,6 @@ function verifyParsedEvidence(ev: VerificationEvidenceRecord): { readonly valid:
   const recomputedDigest = computeEvidenceDigest(ev);
   if (recomputedDigest !== ev.evidenceDigest) {
     return { valid: false, reason: "Evidence digest mismatch: record was modified or forged" };
-  }
-  if (!isVerificationEvidenceSealValid(recomputedDigest, ev.evidenceSeal)) {
-    return { valid: false, reason: "Evidence was not issued by this trusted verifier" };
   }
   if (ev.milestoneResults.some((m) => m.driverKind !== ev.driverKind) ||
       canonicalJson(ev.milestoneResults.map((m) => m.milestone).sort()) !== canonicalJson([...ev.keyInput.milestones].sort()) ||
@@ -420,6 +409,40 @@ function verifyParsedEvidence(ev: VerificationEvidenceRecord): { readonly valid:
       .every((a) => a.passed);
   if (ev.passed !== expectedPassed) {
     return { valid: false, reason: "Evidence passed flag contradicts underlying assertionResults/hardDefects" };
+  }
+  return { valid: true };
+}
+
+/**
+ * Cryptographically verifies that an immutable VerificationEvidenceRecord has not been tampered with
+ * and that its cacheKey still matches its declared 8-dimensional VerificationCacheKeyInput.
+ */
+export function verifyEvidenceIntegrity(
+  record: unknown,
+  options?: { readonly signingKey?: Buffer },
+): { readonly valid: boolean; readonly reason?: string } {
+  const parsed = VerificationEvidenceRecordSchema.safeParse(record);
+  if (!parsed.success) {
+    return {
+      valid: false,
+      reason: `Schema validation failed: ${parsed.error.issues.map((i) => i.message).join("; ")}`,
+    };
+  }
+  try {
+    return verifyParsedEvidence(parsed.data, options?.signingKey);
+  } catch {
+    return { valid: false, reason: "Evidence contains non-canonical result data" };
+  }
+}
+
+function verifyParsedEvidence(
+  ev: VerificationEvidenceRecord,
+  signingKey?: Buffer,
+): { readonly valid: boolean; readonly reason?: string } {
+  const structural = verifyEvidenceStructuralIntegrity(ev);
+  if (!structural.valid) return structural;
+  if (!isVerificationEvidenceSealValid(ev.evidenceDigest, ev.evidenceSeal, signingKey)) {
+    return { valid: false, reason: "Evidence was not issued by this trusted verifier" };
   }
   return { valid: true };
 }

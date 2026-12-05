@@ -304,10 +304,13 @@ function validateBoundEvidenceRecords(
     }
     const id = record.keyInput;
     if (
-      id.projectId !== projectId || id.documentHash !== expectedContent.documentHash ||
+      id.projectId !== projectId ||
+      id.documentHash !== expectedContent.documentHash ||
       id.codeHash !== expectedContent.codeHash ||
       id.assetSetHash !== expectedContent.assetSetHash ||
-      id.runtimePackVersion !== expectedContent.runtimePackVersion
+      id.runtimePackVersion !== expectedContent.runtimePackVersion ||
+      (expectedContent.artifactDigest !== undefined && id.artifactDigest !== expectedContent.artifactDigest) ||
+      (expectedContent.requirementVersion !== undefined && id.requirementVersion !== expectedContent.requirementVersion)
     ) {
       rejectedReasons.push(
         `Evidence ${record.evidenceId}: content identity mismatch (stale or cross-version evidence cannot be reused)`,
