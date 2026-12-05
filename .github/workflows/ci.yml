@@ -242,6 +242,7 @@ jobs:
           if ($installers.Count -ne 1) { throw "Expected exactly one Windows NSIS installer, found $($installers.Count)" }
           $installer = $installers[0].FullName
           $installed = Join-Path $env:RUNNER_TEMP 'pressmake-installed'
+          Write-Host 'Starting NSIS silent install'
           $setup = Start-Process -FilePath $installer -ArgumentList @('/S', '/currentuser', "/D=$installed") -Wait -PassThru
           if ($setup.ExitCode -ne 0) { throw "NSIS silent install failed with exit code $($setup.ExitCode)" }
           try {
@@ -252,10 +253,11 @@ jobs:
             # 1. Verify default GPU/WebGL-enabled preview boot path on installed Windows app
             node apps/desktop/scripts/run-smoke.mjs --mode packaged --executable "$exe" --gpu-probe
             if ($LASTEXITCODE -ne 0) { throw "Installed Windows GPU-path probe failed with exit code $LASTEXITCODE" }
-            # 2. Run the full packaged smoke suite (Canvas2D fallback + 22 checks incl. multi-DPI real clicks, IME, blur, A/B, Assets adopt, itch ZIP)
+            # 2. Run all 32 packaged smoke checks with the Canvas2D fallback enabled.
             node apps/desktop/scripts/run-smoke.mjs --mode packaged --executable "$exe" --force-canvas2d
             if ($LASTEXITCODE -ne 0) { throw "Installed Windows smoke verification failed with exit code $LASTEXITCODE" }
             # Verify overwrite upgrade succeeds cleanly without file-lock errors
+            Write-Host 'Starting NSIS overwrite install'
             $upgrade = Start-Process -FilePath $installer -ArgumentList @('/S', '/currentuser', "/D=$installed") -Wait -PassThru
             if ($upgrade.ExitCode -ne 0) { throw "NSIS overwrite install failed with exit code $($upgrade.ExitCode)" }
           } finally {
@@ -263,6 +265,7 @@ jobs:
             if (-not (Test-Path $uninstaller)) {
               throw "Expected NSIS uninstaller missing at $uninstaller"
             }
+            Write-Host 'Starting NSIS silent uninstall'
             $removed = Start-Process -FilePath $uninstaller -ArgumentList '/S' -Wait -PassThru
             if ($removed.ExitCode -ne 0) { throw "NSIS silent uninstall failed with exit code $($removed.ExitCode)" }
             $deadline = (Get-Date).AddSeconds(15)
@@ -272,4 +275,5 @@ jobs:
             if (Test-Path (Join-Path $installed 'Press Make.exe')) {
               throw "Press Make.exe remained installed after NSIS silent uninstall"
             }
+            Write-Host 'Verified NSIS silent uninstall'
           }

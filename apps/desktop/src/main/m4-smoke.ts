@@ -26,8 +26,10 @@ function makeWav(samples: number): Buffer {
 export async function verifyM4Workbench(
   contents: WebContents,
   worker: StudioWorkerBridge,
+  startCheck: (name: string) => string,
   record: (name: string, ok: boolean, detail: string) => void,
 ): Promise<void> {
+  const sourceDraftCheck = startCheck("m4_source_draft_survives_refresh_and_tabs");
   const create = async (name: string, durationSec: number) => {
     const snap = (await contents.executeJavaScript(
       `window.pressmakeDesktop.createManagedProject({ name: ${JSON.stringify(name)}, autoBootstrapV1: false })`,
@@ -92,6 +94,7 @@ export async function verifyM4Workbench(
       return audio;
     };
   `;
+  const wavCspCheck = startCheck("m4_workbench_csp_decodes_wav_data_url");
   const draft = await contents.executeJavaScript(`(async () => {
     ${browserHelpers}
     api.setActiveTab("code");
@@ -135,12 +138,13 @@ export async function verifyM4Workbench(
     afterFileSwitch: boolean; lockedWhileLoading: boolean; afterRefresh: boolean;
     afterTabSwitch: boolean; duration: number; dataUri: boolean; cspBlockedExternal: boolean;
   };
-  record("m4_source_draft_survives_refresh_and_tabs",
+  record(sourceDraftCheck,
     draft.afterFileSwitch && draft.lockedWhileLoading && draft.afterRefresh && draft.afterTabSwitch,
     JSON.stringify(draft));
-  record("m4_workbench_csp_decodes_wav_data_url",
+  record(wavCspCheck,
     draft.cspBlockedExternal && draft.dataUri && Math.abs(draft.duration - 1) < 0.01, JSON.stringify(draft));
 
+  const tuningConflictCheck = startCheck("m4_tuning_preserves_external_changes");
   const submitTune = () => contents.executeJavaScript(`window.pressmakeDesktop.submitTuningSave(${JSON.stringify({
     projectId: a.project.projectId, projectSessionId: a.projectSessionId,
     expectedRevision: 1, expectedCasVersion: stateA.pointers.casVersion, tuningPatch: { turnRate: 3.9 },
@@ -151,10 +155,11 @@ export async function verifyM4Workbench(
   await writeFile(audioPath, editedAudio);
   const conflict = await submitTune();
   const externalPreserved = (await readFile(audioPath)).equals(editedAudio);
-  record("m4_tuning_preserves_external_changes",
+  record(tuningConflictCheck,
     !conflict.committed && conflict.errorCode === "MANUAL_EDIT_CONFLICT" && externalPreserved &&
       conflict.workspaceConflict?.changedFiles.includes("assets/m4-smoke.wav") === true,
     JSON.stringify({ externalPreserved, conflict: conflict.workspaceConflict }));
+  const newRevisionCheck = startCheck("m4_new_revision_keeps_conflicted_draft_and_disposes_media");
   await writeFile(audioPath, originalAudio);
   const tune = await submitTune();
   if (!tune.committed) throw new Error(`M4 fixture tuning failed: ${tune.errorMessage}`);
@@ -169,9 +174,10 @@ export async function verifyM4Workbench(
       disposedAudio: !audio.isConnected && !audio.hasAttribute("src") && audio.paused,
     };
   })()`) as { conflict: boolean; draftKept: boolean; disposedAudio: boolean };
-  record("m4_new_revision_keeps_conflicted_draft_and_disposes_media",
+  record(newRevisionCheck,
     updated.conflict && updated.draftKept && updated.disposedAudio, JSON.stringify(updated));
 
+  const projectSwitchCheck = startCheck("m4_project_switch_drops_old_drafts_and_late_reads");
   await writeFile(audioPath, editedAudio);
   // Keep A's code and media responses in Main while the production project-switch button opens B.
   const originalCall = worker.call;
@@ -228,7 +234,7 @@ export async function verifyM4Workbench(
       const audio = await loadAudio();
       return { duration: audio.duration, noDraft: !getEditorValue().includes("M4 unique project A draft") && save.disabled };
     })()`) as { duration: number; noDraft: boolean };
-    record("m4_project_switch_drops_old_drafts_and_late_reads",
+    record(projectSwitchCheck,
       switched.synchronouslyCleared && switched.correctDiagRevision && switched.noDraft &&
       final.noDraft && Math.abs(final.duration - 0.5) < 0.01,
       JSON.stringify({ ...switched, final }));

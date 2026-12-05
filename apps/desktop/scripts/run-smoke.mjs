@@ -17,6 +17,9 @@ const execIdx = args.indexOf("--executable");
 const explicitExec = execIdx >= 0 && args[execIdx + 1] ? path.resolve(args[execIdx + 1]) : null;
 const isGpuProbe = args.includes("--gpu-probe");
 const forceCanvas2d = args.includes("--force-canvas2d");
+// Keep headroom for the full 3D playtest and both shared-verification viewports
+// on Windows CI's software renderer. The standalone GPU probe keeps its budget.
+const timeoutMs = process.platform === "win32" && mode === "packaged" && !isGpuProbe ? 300_000 : 180_000;
 
 function resolvePackagedExecutable() {
   if (explicitExec) return explicitExec;
@@ -100,8 +103,8 @@ try {
       } catch {
         // ignore
       }
-      reject(new Error("Desktop smoke verification timed out after 180s"));
-    }, 180_000);
+      reject(new Error(`Desktop smoke verification timed out after ${timeoutMs / 1000}s`));
+    }, timeoutMs);
     child.once("error", (err) => {
       clearTimeout(timer);
       reject(err);

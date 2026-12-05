@@ -39,6 +39,7 @@ import { registerDesktopIpc, type DesktopIpcController } from "./ipc.js";
 import { verifyM4Workbench } from "./m4-smoke.js";
 import { createElectronSecretStore } from "./secrets.js";
 import { verifyDesktopSharedShip } from "./shared-verification-smoke.js";
+import { closeSmokeHttpServer, listenSmokeHttpServer } from "./smoke-http-server.js";
 import { watchWorkbenchDevReload } from "./workbench-dev-reload.js";
 import { StudioWorkerBridge } from "./worker-bridge.js";
 
@@ -709,6 +710,10 @@ async function runPackagedSmokeVerification(params: {
   const smokeStartMs = Date.now();
   const traceStep = (msg: string) => {
     console.log(`[smoke +${Date.now() - smokeStartMs}ms] ${msg}`);
+  };
+  const startCheck = (name: string) => {
+    traceStep(`START ${name}`);
+    return name;
   };
   const smokeSecrets = Object.entries(process.env)
     .filter(([name]) => /key|token|secret|password|credential/i.test(name))
@@ -1598,6 +1603,7 @@ async function runPackagedSmokeVerification(params: {
     );
 
     // 6d. M1 itch.io HTML5 ZIP cross-origin parent + case-sensitive `/subpath/game/` iframe live gameplay verification!
+    const itchCheck = startCheck("itch_zip_subpath_iframe_live_boot");
     const itchNotFoundUrls: string[] = [];
     const itchNonceRequests: string[] = [];
     const itchFailedNetwork: string[] = [];
@@ -1630,36 +1636,34 @@ async function runPackagedSmokeVerification(params: {
       res.writeHead(200, { "content-type": inferArtifactContentType(rel), "cache-control": "no-store" });
       res.end(body);
     });
-    await new Promise<void>((resolve) => itchGameServer.listen(0, "127.0.0.1", resolve));
-    const itchGamePort = (itchGameServer.address() as { port: number }).port;
-
+    let itchGamePort: number;
     const itchParentServer = createServer((_req, res) => {
       res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
       res.end(
         `<!doctype html><html><body><iframe id="itch-frame" sandbox="allow-scripts allow-same-origin" src="http://127.0.0.1:${itchGamePort}/subpath/game/index.html" style="width:960px;height:540px;border:0"></iframe></body></html>`,
       );
     });
-    await new Promise<void>((resolve) => itchParentServer.listen(0, "127.0.0.1", resolve));
-    const itchParentPort = (itchParentServer.address() as { port: number }).port;
-
-    const itchSession = session.fromPartition("pm-smoke-itch", { cache: false });
-    itchSession.webRequest.onErrorOccurred((details) => {
-      itchFailedNetwork.push(`${details.error}:${details.url}`);
-    });
-    const itchWin = new BrowserWindow({
-      show: false,
-      width: 1024,
-      height: 640,
-      webPreferences: {
-        session: itchSession,
-        webgl: !FORCE_CANVAS2D,
-        sandbox: true,
-        contextIsolation: true,
-        nodeIntegration: false,
-        backgroundThrottling: false,
-      },
-    });
+    let itchWin: BrowserWindow | undefined;
     try {
+      itchGamePort = await listenSmokeHttpServer(itchGameServer);
+      const itchParentPort = await listenSmokeHttpServer(itchParentServer);
+      const itchSession = session.fromPartition("pm-smoke-itch", { cache: false });
+      itchSession.webRequest.onErrorOccurred((details) => {
+        itchFailedNetwork.push(`${details.error}:${details.url}`);
+      });
+      itchWin = new BrowserWindow({
+        show: false,
+        width: 1024,
+        height: 640,
+        webPreferences: {
+          session: itchSession,
+          webgl: !FORCE_CANVAS2D,
+          sandbox: true,
+          contextIsolation: true,
+          nodeIntegration: false,
+          backgroundThrottling: false,
+        },
+      });
       await itchWin.loadURL(`http://127.0.0.1:${itchParentPort}/host.html`);
       await new Promise((r) => setTimeout(r, 600));
       const itchChild = itchWin.webContents.mainFrame.frames.find((f) =>
@@ -1699,7 +1703,7 @@ async function runPackagedSmokeVerification(params: {
           })
         : null;
       record(
-        "itch_zip_subpath_iframe_live_boot",
+        itchCheck,
         Boolean(
           itchProbe &&
             itchProbe.hasCanvas &&
@@ -1717,12 +1721,17 @@ async function runPackagedSmokeVerification(params: {
         `probe=${JSON.stringify(itchProbe)}, served=${itchServedCount}, notFound=${JSON.stringify(itchNotFoundUrls)}, nonceReqs=${JSON.stringify(itchNonceRequests)}, netErrs=${JSON.stringify(itchFailedNetwork)}`,
       );
     } finally {
-      if (!itchWin.isDestroyed()) itchWin.destroy();
-      await new Promise<void>((resolve) => itchParentServer.close(() => resolve()));
-      await new Promise<void>((resolve) => itchGameServer.close(() => resolve()));
+      traceStep(`CLEANUP ${itchCheck}: destroy window`);
+      try {
+        if (itchWin && !itchWin.isDestroyed()) itchWin.destroy();
+      } finally {
+        traceStep(`CLEANUP ${itchCheck}: close HTTP listeners`);
+        await Promise.all([closeSmokeHttpServer(itchParentServer), closeSmokeHttpServer(itchGameServer)]);
+      }
     }
 
     // 7. Evidence frames readable via IPC data URLs (zero `file://`) AND all 8 PNGs decode cleanly with non-zero dimensions!
+    const evidenceCheck = startCheck("evidence_frames_ipc_data_urls");
     const evPayload = (await params.win.webContents.executeJavaScript(
       `window.pressmakeDesktop.getRevisionEvidence({ projectId: ${JSON.stringify(stateAfterV1.project.projectId)}, projectSessionId: ${JSON.stringify(stateAfterV1.projectSessionId)}, revision: 1 })`,
     )) as { frames: Array<{ name: string; dataUrl: string }> };
@@ -1743,12 +1752,13 @@ async function runPackagedSmokeVerification(params: {
       }
     }
     record(
-      "evidence_frames_ipc_data_urls",
+      evidenceCheck,
       allFramesDecoded,
       `frames=${evPayload.frames.length}, decoded=[${decodedDims.join(", ")}]`,
     );
 
     // 8. ElectronPlaytestRunner MUST block external HTTP, WebSocket, WebRTC, and ServiceWorker egress!
+    const offlinePlaytestCheck = startCheck("electron_playtest_blocks_external_http_ws_webrtc_sw");
     let trapHits = 0;
     const trapServer = createServer((_req, res) => {
       trapHits++;
@@ -1760,9 +1770,7 @@ async function runPackagedSmokeVerification(params: {
       socket.destroy();
       void req;
     });
-    await new Promise<void>((resolve) => trapServer.listen(0, "127.0.0.1", resolve));
-    const trapAddr = trapServer.address();
-    const trapPort = typeof trapAddr === "object" && trapAddr ? trapAddr.port : 0;
+    const trapPort = await listenSmokeHttpServer(trapServer);
     try {
       const badOutDir = path.join(smokeTempRoot, "bad-egress-out");
       await mkdir(path.join(badOutDir, "assets"), { recursive: true });
@@ -1818,39 +1826,40 @@ async function runPackagedSmokeVerification(params: {
       const sawRtcBlock = badEv.consoleErrors.some((e) => /WebRTC/i.test(e));
       const sawSwBlock = badEv.consoleErrors.some((e) => /ServiceWorker/i.test(e));
       record(
-        "electron_playtest_blocks_external_http_ws_webrtc_sw",
+        offlinePlaytestCheck,
         !badEv.promotable && trapHits === 0 && sawRtcBlock && sawSwBlock,
         `promotable=${badEv.promotable}, trapHits=${trapHits}, rtcBlocked=${sawRtcBlock}, swBlocked=${sawSwBlock}, consoleErrors=${badEv.consoleErrors.length}`,
       );
+      const serviceWorkerCheck = startCheck("real_same_origin_service_worker_blocked");
       const swProbe = await checkRealServiceWorkerRegistration(badBuilt);
       record(
-        "real_same_origin_service_worker_blocked",
+        serviceWorkerCheck,
         swProbe.rejected && swProbe.serverBlocked,
         `registerRejected=${swProbe.rejected}, scriptRequestBlockedByServer=${swProbe.serverBlocked}`,
       );
 
+      const workbenchEgressCheck = startCheck("workbench_and_preview_session_egress_blocked");
       const trapOrigin = `http://127.0.0.1:${trapPort}`;
       const guardTargets = await probeWorkbenchSessionEgress(params.win.webContents.session, preview, trapOrigin);
       const guardBlocked = guardTargets.every((target) => params.blockedWorkbenchRequests.has(target));
       record(
-        "workbench_and_preview_session_egress_blocked",
+        workbenchEgressCheck,
         guardBlocked && trapHits === 0,
         `sessionBlocked=${guardTargets.filter((url) => params.blockedWorkbenchRequests.has(url)).length}/${guardTargets.length}, trapHits=${trapHits}`,
       );
     } finally {
-      await new Promise<void>((resolve) => trapServer.close(() => resolve()));
+      await closeSmokeHttpServer(trapServer);
     }
 
     // 9. Packaged negative checks: untrusted parent origin framing CSP rejection & unauthorized WebContents IPC rejection!
+    const wrongOriginCheck = startCheck("negative_wrong_origin_csp_and_ipc_rejection");
     const untrustedParentServer = createServer((_req, res) => {
       res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
       res.end(
         `<!doctype html><html><body><iframe id="evil-embed" src="${preview.baseUrl}/"></iframe></body></html>`,
       );
     });
-    await new Promise<void>((resolve) => untrustedParentServer.listen(0, "127.0.0.1", resolve));
-    const evilParentAddr = untrustedParentServer.address();
-    const evilParentPort = typeof evilParentAddr === "object" && evilParentAddr ? evilParentAddr.port : 0;
+    const evilParentPort = await listenSmokeHttpServer(untrustedParentServer);
     const rogueWin = new BrowserWindow({
       show: false,
       width: 640,
@@ -1888,13 +1897,13 @@ async function runPackagedSmokeVerification(params: {
       }
       const evilEmbedBlocked = cspFrameFailedCode !== null && !evilEmbedExecutedGame;
       record(
-        "negative_wrong_origin_csp_and_ipc_rejection",
+        wrongOriginCheck,
         rogueIpcRejected && evilEmbedBlocked,
         `rogueIpcRejected=${rogueIpcRejected}, evilEmbedBlocked=${evilEmbedBlocked}, failCode=${cspFrameFailedCode}`,
       );
     } finally {
       if (!rogueWin.isDestroyed()) rogueWin.destroy();
-      await new Promise<void>((resolve) => untrustedParentServer.close(() => resolve()));
+      await closeSmokeHttpServer(untrustedParentServer);
     }
 
     // 9b. M2 Credential Leak Canary (live 401 echo + cross-preset isolation + SQLite attempts audit!):
@@ -1902,6 +1911,7 @@ async function runPackagedSmokeVerification(params: {
     // the raw canary key via BOTH testByokConnection AND submitAgentTurn, verifies preset switching
     // NEVER forwards a new preset's key to a stale custom Base URL, and proves 0 canary leaks in
     // IPC responses, SQLite attempts.error_message, credentials.enc.json, ai-settings.json, worker env, & ZIP!
+    const byokCanaryCheck = startCheck("safe_storage_byok_canary_zero_leak");
     const canarySecret = `sk-pressmake-canary-${Date.now().toString(36)}-DO-NOT-LEAK`;
     const crossPresetCanary = `sk-ant-cross-preset-${Date.now().toString(36)}-NEVER-FORWARD`;
     smokeSecrets.push(canarySecret, crossPresetCanary);
@@ -1917,8 +1927,7 @@ async function runPackagedSmokeVerification(params: {
       res.writeHead(401, { "content-type": "application/json" });
       res.end(JSON.stringify({ error: { message: `Incorrect API key provided: ${canarySecret}` } }));
     });
-    await new Promise<void>((resolve) => echo401Server.listen(0, "127.0.0.1", resolve));
-    const echo401Port = (echo401Server.address() as { port: number }).port;
+    const echo401Port = await listenSmokeHttpServer(echo401Server);
     const echo401BaseUrl = `http://127.0.0.1:${echo401Port}/v1`;
     let canaryRes: {
       savedJson: string;
@@ -1990,7 +1999,7 @@ async function runPackagedSmokeVerification(params: {
         };
       })()`)) as typeof canaryRes;
     } finally {
-      await new Promise<void>((resolve) => echo401Server.close(() => resolve()));
+      await closeSmokeHttpServer(echo401Server);
     }
     const encFileRaw = await readFile(
       path.join(app.getPath("userData"), "credentials.enc.json"),
@@ -2033,7 +2042,7 @@ async function runPackagedSmokeVerification(params: {
       echo401SawCrossPresetKey ||
       workerAuditAfterSecret.hasLeakedVars;
     record(
-      "safe_storage_byok_canary_zero_leak",
+      byokCanaryCheck,
       canaryRes.hasCustomConfigured &&
         canaryRes.presetCount >= 5 &&
         echo401HitCount >= 2 &&
@@ -2053,9 +2062,10 @@ async function runPackagedSmokeVerification(params: {
       }),
     );
 
-    await verifyM4Workbench(contents, params.worker, record);
+    await verifyM4Workbench(contents, params.worker, startCheck, record);
 
     // 10. Unauthorized path rejection + authorized reopen + managed canonical reopen + corrupted CAS `needs_repair` detection!
+    const projectAuthCheck = startCheck("existing_project_auth_and_repair_detection");
     const existingCliProj = path.join(smokeTempRoot, "existing-stage1-proj");
     await params.worker.call("createProject", {
       targetDir: existingCliProj,
@@ -2108,7 +2118,7 @@ async function runPackagedSmokeVerification(params: {
       `window.pressmakeDesktop.openProject({ projectDir: ${JSON.stringify(createdSnap.workspaceDir)}, autoBootstrapV1: false })`,
     )) as StudioProjectSnapshot;
     record(
-      "existing_project_auth_and_repair_detection",
+      projectAuthCheck,
       unauthBlocked && !openedExisting.needsRepair && repairSnap.needsRepair && repairSnap.bootstrapState === "needs_repair",
       `unauthBlocked=${unauthBlocked}, existingOk=${!openedExisting.needsRepair}, repair=${repairSnap.bootstrapState}`,
     );
@@ -2117,6 +2127,7 @@ async function runPackagedSmokeVerification(params: {
     // Uses a smoke-only BrowserWindow with `nodeIntegrationInSubFrames: true` wired to the EXACT
     // production `registerDesktopIpc(...)` so a real child iframe on the SAME WebContents invokes
     // `window.pressmakeDesktop.getHostStatus()` and exercises Main's `senderFrame !== mainFrame` guard!
+    const sameWebContentsCheck = startCheck("same_webcontents_subframe_ipc_rejection");
     params.ipc.dispose();
     const subframeServer = createServer((_req, res) => {
       res.writeHead(200, {
@@ -2125,9 +2136,7 @@ async function runPackagedSmokeVerification(params: {
       });
       res.end("<!doctype html><html><body>subframe-ipc-probe</body></html>");
     });
-    await new Promise<void>((resolve) => subframeServer.listen(0, "127.0.0.1", resolve));
-    const sfAddr = subframeServer.address();
-    const sfPort = typeof sfAddr === "object" && sfAddr ? sfAddr.port : 0;
+    const sfPort = await listenSmokeHttpServer(subframeServer);
     const subframeSession = session.fromPartition("pm-smoke-subframe", { cache: false });
     lockWorkbenchSession(subframeSession, () => `http://127.0.0.1:${sfPort}`);
     registerWorkbenchProtocol(subframeSession, params.rendererDir);
@@ -2182,17 +2191,18 @@ async function runPackagedSmokeVerification(params: {
           })()`)) as string)
         : "missing_child_frame";
       record(
-        "same_webcontents_subframe_ipc_rejection",
+        sameWebContentsCheck,
         mainFrameOk && /Rejected IPC call from non-main subframe/i.test(subframeRejection),
         `mainFrameOk=${mainFrameOk}, subframeRejection=${subframeRejection}`,
       );
     } finally {
       subframeIpc.dispose();
       if (!subframeWin.isDestroyed()) subframeWin.destroy();
-      await new Promise<void>((resolve) => subframeServer.close(() => resolve()));
+      await closeSmokeHttpServer(subframeServer);
     }
 
     // 12. M1 Legacy Stage 1 artifact backward compatibility (artifact WITHOUT `previewBridge.ts` renders cleanly & degrades bridge to "legacy")
+    const legacyArtifactCheck = startCheck("legacy_stage1_artifact_compat");
     const legacyDir = path.join(smokeTempRoot, "legacy-stage1-artifact");
     await mkdir(path.join(legacyDir, "assets"), { recursive: true });
     const legacyHtml = Buffer.from(
@@ -2286,7 +2296,7 @@ async function runPackagedSmokeVerification(params: {
           )) as { hasCanvas: boolean; hasHook: boolean })
         : null;
       record(
-        "legacy_stage1_artifact_compat",
+        legacyArtifactCheck,
         Boolean(
           legacyMount?.mounted &&
             legacyMount?.bridge?.mode === "legacy" &&
@@ -2301,6 +2311,7 @@ async function runPackagedSmokeVerification(params: {
     }
 
     // 24. M3.1 packaged verification: Projects Hub UI + Three.js 3D (`skyward-drift`) build, Playtest, rename & CAS storage stats
+    const projectsHubCheck = startCheck("m3_projects_hub_and_three_3d_preview");
     const threeDir = path.join(smokeTempRoot, "smoke-three-3d");
     try {
       await params.worker.call("closeProject").catch(() => {});
@@ -2338,7 +2349,7 @@ async function runPackagedSmokeVerification(params: {
         return { hubOpen, newOpen };
       })()`)) as { hubOpen: boolean; newOpen: boolean };
       record(
-        "m3_projects_hub_and_three_3d_preview",
+        projectsHubCheck,
         Boolean(
           threeV1?.committed &&
             threeV1.revision?.revision === 1 &&
@@ -2353,8 +2364,9 @@ async function runPackagedSmokeVerification(params: {
       await params.worker.call("closeProject").catch(() => {});
     }
 
+    const sharedShipCheck = startCheck("desktop_shared_ship_verification");
     const sharedShip = await verifyDesktopSharedShip(params.worker, path.join(smokeTempRoot, "shared-ship"));
-    record("desktop_shared_ship_verification", true, sharedShip);
+    record(sharedShipCheck, true, sharedShip);
 
     const summary = {
       ok: true,

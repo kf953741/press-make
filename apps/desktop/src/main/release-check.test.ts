@@ -1,5 +1,8 @@
 import { sha256Hex } from "@pressmake/protocol/node";
+import { once } from "node:events";
 import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
+import { createConnection } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -10,6 +13,7 @@ import {
   MAX_STAGED_ART_KIT_BYTES,
   runDesktopReleaseCheck,
 } from "./release-check.js";
+import { closeSmokeHttpServer, listenSmokeHttpServer } from "./smoke-http-server.js";
 
 const dirs: string[] = [];
 
@@ -23,6 +27,37 @@ afterEach(async () => {
   for (const d of dirs.splice(0)) {
     await rm(d, { recursive: true, force: true });
   }
+});
+
+describe("packaged smoke HTTP fixtures", () => {
+  it.each(["request headers", "response"] as const)("closes the listener with unfinished %s on a keep-alive connection", async (part) => {
+    const server = createServer((_req, res) => res.write("Preview response still in progress"));
+    const port = await listenSmokeHttpServer(server);
+    const accepted = once(server, "connection");
+    const client = createConnection(port, "127.0.0.1");
+    try {
+      const [[serverSocket]] = await Promise.all([accepted, once(client, "connect")]);
+      const request = "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n";
+      if (part === "request headers") {
+        const received = once(serverSocket, "data");
+        client.write(request);
+        await received;
+      } else {
+        const received = once(client, "data");
+        client.write(request + "\r\n");
+        const [headers] = await received;
+        expect(String(headers)).toContain("HTTP/1.1 200 OK");
+      }
+
+      const closed = once(server, "close", { signal: AbortSignal.timeout(2_000) });
+      await Promise.all([closed, closeSmokeHttpServer(server)]);
+      expect(server.listening).toBe(false);
+    } finally {
+      client.destroy();
+      server.closeAllConnections();
+      await closeSmokeHttpServer(server);
+    }
+  });
 });
 
 describe("compareSemver", () => {
