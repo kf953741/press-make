@@ -989,4 +989,61 @@ describe("createOriginalThreeGame", () => {
 
     game.dispose();
   });
+
+  it("cold-boots Three.js scene objects and camera from persisted editableDocument before first frame", () => {
+    const env = createMockBrowserEnv();
+    const { renderer } = createMockWebGL2Renderer({ width: 960, height: 540, dpr: 1 });
+    let vaseMesh!: THREE.Mesh;
+    const game = createOriginalThreeGame({
+      container: env.container,
+      title: "Cold Boot Ceramic Studio",
+      shellOptions: { renderer, width: 960, height: 540, autoResize: false },
+      config: {
+        schemaVersion: 1,
+        specs: [{ key: "chaseDistance", type: "number", min: 3, max: 12, step: 0.2 }],
+        values: { chaseDistance: 6.4 },
+      },
+      cameraTuningKeys: ["chaseDistance"],
+      cameraEditableProps: [{ key: "chaseDistance", group: "camera", type: "number", min: 3, max: 12, step: 0.2 }],
+      editableDocument: {
+        schemaVersion: 1,
+        cameraEntityId: "main-camera",
+        entities: [
+          { entityId: "ceramic-vase", props: { color: "#10b981", roughness: 0.2, scale: 1.6, posX: 0.8 } },
+          { entityId: "main-camera", props: { fov: 52, chaseDistance: 4.8 } },
+        ],
+      },
+      onInit(ctx) {
+        vaseMesh = new THREE.Mesh(
+          new THREE.CylinderGeometry(0.5, 0.4, 1.2, 16),
+          new THREE.MeshStandardMaterial({ color: "#c26d48", roughness: 0.7, metalness: 0.05 }),
+        );
+        ctx.scene.add(vaseMesh);
+        ctx.setFocalObject(vaseMesh);
+      },
+      getState() {
+        return {
+          objects: [{ objectId: "ceramic-vase", kind: "prop", label: "陶艺花瓶", object3d: vaseMesh }],
+        };
+      },
+    });
+
+    const mat = vaseMesh.material as THREE.MeshStandardMaterial;
+    expect(`#${mat.color.getHexString()}`).toBe("#10b981");
+    expect(mat.roughness).toBeCloseTo(0.2);
+    expect(vaseMesh.scale.x).toBeCloseTo(1.6);
+    expect(vaseMesh.position.x).toBeCloseTo(0.8);
+    expect(game.camera.fov).toBe(52);
+    expect(game.getTuning().chaseDistance).toBe(4.8);
+    // Cold boot leaves appliedRevision at 0 so future live EditCommands start cleanly
+    expect(game.getAppliedRevision()).toBe(0);
+
+    // Persists across restart cleanly
+    game.restart();
+    expect(`#${mat.color.getHexString()}`).toBe("#10b981");
+    expect(vaseMesh.scale.x).toBeCloseTo(1.6);
+    expect(game.camera.fov).toBe(52);
+
+    game.dispose();
+  });
 });

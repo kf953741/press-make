@@ -428,4 +428,46 @@ describe("createStageDirectEditBridge", () => {
     });
     expect(bridge.buildProjection().appliedRevision).toBe(8);
   });
+
+  it("hydrates initial src/editable-document.json overrides eagerly and lazily without advancing appliedRevision", () => {
+    const objects = makeObjects();
+    const lateHero = objects.splice(
+      objects.findIndex((o) => o.objectId === "hero"),
+      1,
+    )[0]!;
+    const appliedCalls: Array<{ id: string; patch: Record<string, StageEditablePropValue> }> = [];
+    const bridge = createStageDirectEditBridge({
+      getObjects: () => objects,
+      initialEditableDocument: {
+        schemaVersion: 1,
+        entities: [{ entityId: "hero", props: { tint: "#112233", scale: 1.25 } }],
+        entityPatchOverlay: { hero: { tint: "#38bdf8", scale: 1.75 } },
+      },
+      onLiveObjectPatch: (id, patch) => {
+        appliedCalls.push({ id, patch });
+        const target = objects.find((o) => o.objectId === id)!;
+        const next = { ...target.props, ...patch };
+        (target as { props?: Record<string, StageEditablePropValue> }).props = next;
+        return next;
+      },
+    });
+
+    // Object hasn't mounted yet -> no hydration yet, appliedRevision stays 0
+    expect(appliedCalls).toHaveLength(0);
+    expect(bridge.getAppliedRevision()).toBe(0);
+
+    // Object registers later -> projection triggers lazy hydration cleanly with overlay precedence
+    objects.push(lateHero);
+    const proj = bridge.buildProjection();
+    expect(appliedCalls).toEqual([{ id: "hero", patch: { tint: "#38bdf8", scale: 1.75 } }]);
+    expect(proj.objects.find((o) => o.objectId === "hero")?.props).toMatchObject({
+      tint: "#38bdf8",
+      scale: 1.75,
+    });
+    // Boot hydration must NOT block revision 1 from CreatorSession!
+    expect(bridge.getAppliedRevision()).toBe(0);
+    const liveEdit = bridge.applyObjectPatch("hero", { scale: 2.0 }, { documentRevision: 1, operationId: "op-1" });
+    expect(liveEdit.ok).toBe(true);
+    expect(liveEdit.appliedRevision).toBe(1);
+  });
 });

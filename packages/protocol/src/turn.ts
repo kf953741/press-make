@@ -2,6 +2,7 @@ import { z } from "zod";
 import { SafeNonNegativeIntSchema } from "./artifact.js";
 import { hexToBase32Digest, isValidBase32Digest, isValidSha256Hex } from "./codec.js";
 import { NormalizedRectSchema, StableObjectRefSchema } from "./creative.js";
+import { PersistedEditableDocumentSchema } from "./edit-command.js";
 
 const SafePositiveIntSchema = z
   .number()
@@ -97,9 +98,9 @@ const TuneApplyCommandSchema = z
     kind: z.literal("tune_apply"),
     expectedRevision: SafeNonNegativeIntSchema,
     expectedCasVersion: SafeNonNegativeIntSchema,
-    tuningPatch: z
-      .record(z.union([z.number().finite(), z.boolean()]))
-      .refine((obj) => Object.keys(obj).length > 0, "tuningPatch must contain at least one key"),
+    tuningPatch: z.record(z.union([z.number().finite(), z.boolean()])),
+    /** Optional full declarative editable document (`src/editable-document.json`) promoted atomically with config.json. */
+    editableDocument: PersistedEditableDocumentSchema.optional(),
     abScenario: AbScenarioSchema.optional(),
   })
   .strict();
@@ -148,6 +149,13 @@ export const TurnCommandSchema = z
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
         message: "expiresAt must be >= createdAt",
+      });
+    }
+    if (cmd.kind === "tune_apply" && !cmd.editableDocument && Object.keys(cmd.tuningPatch).length === 0) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["tuningPatch"],
+        message: "tuningPatch must contain at least one key",
       });
     }
     if (cmd.kind === "rollback" && cmd.rollbackTargetRevision === cmd.expectedRevision) {

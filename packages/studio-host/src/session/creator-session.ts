@@ -401,9 +401,33 @@ export class CreatorSession {
     let cameraEntityId = options.cameraEntityId;
 
     if (rawEditableDoc && Array.isArray(rawEditableDoc.entities)) {
+      const persistedOverlay =
+        rawEditableDoc.entityPatchOverlay &&
+        typeof rawEditableDoc.entityPatchOverlay === "object" &&
+        !Array.isArray(rawEditableDoc.entityPatchOverlay)
+          ? (rawEditableDoc.entityPatchOverlay as Record<string, Record<string, unknown>>)
+          : null;
       for (const rawEnt of rawEditableDoc.entities) {
         const parsed = EditableEntityBindingSchema.safeParse(rawEnt);
-        if (parsed.success) declaredEntities.push(parsed.data);
+        if (parsed.success) {
+          const entOverlay = persistedOverlay?.[parsed.data.entityId];
+          if (entOverlay && typeof entOverlay === "object" && !Array.isArray(entOverlay)) {
+            const mergedProps = { ...parsed.data.props };
+            for (const [k, v] of Object.entries(entOverlay)) {
+              if (
+                v === null ||
+                typeof v === "string" ||
+                typeof v === "boolean" ||
+                (typeof v === "number" && Number.isFinite(v))
+              ) {
+                mergedProps[k] = v;
+              }
+            }
+            declaredEntities.push({ ...parsed.data, props: mergedProps });
+          } else {
+            declaredEntities.push(parsed.data);
+          }
+        }
       }
       if (!cameraEntityId && typeof rawEditableDoc.cameraEntityId === "string" && rawEditableDoc.cameraEntityId.trim()) {
         cameraEntityId = rawEditableDoc.cameraEntityId.trim();
@@ -548,6 +572,12 @@ export class CreatorSession {
   }
 
   getSnapshot(): CreatorSessionSnapshot {
+    const nonEmptyOverlay: Record<string, Record<string, EditPatchValue>> = {};
+    for (const [entityId, props] of Object.entries(this.entityPatchOverlay)) {
+      if (props && Object.keys(props).length > 0) {
+        nonEmptyOverlay[entityId] = { ...props };
+      }
+    }
     return CreatorSessionSnapshotSchema.parse({
       projectId: this.projectId,
       ...(this.projectSessionId ? { projectSessionId: this.projectSessionId } : {}),
@@ -562,6 +592,20 @@ export class CreatorSession {
       redoCount: this.redoStack.length,
       lastCheckpointId: this.lastCheckpointId,
       documentView: cloneDocumentView(this.documentView),
+      ...(Object.keys(nonEmptyOverlay).length > 0 ? { entityPatchOverlay: nonEmptyOverlay } : {}),
+    });
+  }
+
+  getBaseConfigValues(): Record<string, number | boolean> {
+    return { ...this.baseConfig.values };
+  }
+
+  async appendCheckpointRecord(record: CreatorCheckpointRecord): Promise<void> {
+    const checkpointsPath = path.join(this.sessionDir, CHECKPOINTS_FILE);
+    await this.enqueuePersist(async () => {
+      const existing = (await tryReadJson<CreatorCheckpointRecord[]>(checkpointsPath)) ?? [];
+      existing.push(record);
+      await atomicWriteJson(checkpointsPath, existing);
     });
   }
 

@@ -510,6 +510,33 @@ export class StudioHost {
         return this.activeCreatorSession;
       },
       submitTuningSave: (req) => this.submitTuningSave(req),
+      promoteDocumentToRevision: async ({ ctx, tuningPatch, editableDocument }) => {
+        const proj = ctx.ledger.getProject(ctx.project.projectId);
+        if (!proj || proj.pointers.previewRev === null) {
+          throw new Error("Cannot promote revision before initial v1 exists");
+        }
+        const expectedRevision = proj.pointers.previewRev;
+        return this.trackProjectWrite(ctx, undefined, (abortController) =>
+          this.runOrchestratedTurn({
+            ctx,
+            kind: "tune_apply",
+            turnToken: undefined,
+            abortController,
+            command: {
+              commandId: `studio-doc-promote-${randomUUID().slice(0, 8)}`,
+              projectId: ctx.project.projectId,
+              expectedRevision,
+              expectedCasVersion: proj.pointers.casVersion,
+              workerEpoch: proj.pointers.workerEpoch,
+              kind: "tune_apply",
+              tuningPatch,
+              ...(editableDocument ? { editableDocument } : {}),
+              createdAt: new Date().toISOString(),
+              expiresAt: new Date(Date.now() + 30 * 60_000).toISOString(),
+            },
+          }),
+        );
+      },
     };
   }
 

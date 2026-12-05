@@ -131,6 +131,30 @@
 .pm-obj-inspector-foot {
   border-top: 1px solid rgba(255, 255, 255, 0.1);
   padding-top: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
   font-size: 10.5px;
   color: rgba(148, 163, 184, 0.92);
+}
+
+.pm-obj-inspector-status {
+  line-height: 1.35;
+}
+
+.pm-obj-inspector-save-row {
+  display: flex;
+  gap: 6px;
+}
+
+.pm-obj-inspector-save-row .pm-obj-inspector-btn {
+  flex: 1 1 0;
+  padding: 4px 6px;
+  text-align: center;
+}
+
+.pm-obj-inspector-btn-primary {
+  background: rgba(56, 189, 248, 0.22);
+  border-color: rgba(56, 189, 248, 0.52);
+  color: #e0f2fe;
 }

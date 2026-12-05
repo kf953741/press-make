@@ -25,6 +25,7 @@ import {
   type FailedPlaytestDiagnosis,
   type FailedPlaytestFrame,
   type GeneratedTurnImage,
+  type PersistedEditableDocument,
   type PlaytestEvidence,
   type PlaytestProfile,
   type ProjectMeta,
@@ -982,10 +983,17 @@ export class TurnOrchestrator {
             summary = "Approved changes to locked rules";
             nextSessionSnapshot = baselineSnapshot ?? (await this.deps.session.exportSnapshot());
           } else if (command.kind === "tune_apply") {
-            await applyTuningPatch(workDir, command.tuningPatch);
-            summary = `Apply tuning: ${Object.entries(command.tuningPatch)
-              .map(([k, v]) => `${k}=${String(v)}`)
-              .join(", ")}`;
+            if (Object.keys(command.tuningPatch).length > 0) {
+              await applyTuningPatch(workDir, command.tuningPatch);
+            }
+            if (command.editableDocument) {
+              await applyEditableDocument(workDir, command.editableDocument);
+            }
+            const tuneParts = Object.entries(command.tuningPatch).map(([k, v]) => `${k}=${String(v)}`);
+            if (command.editableDocument) {
+              tuneParts.push(`editable-document(${command.editableDocument.entities.length})`);
+            }
+            summary = `Apply tuning: ${tuneParts.join(", ")}`;
             nextSessionSnapshot = baselineSnapshot ?? (await this.deps.session.exportSnapshot());
           } else if (command.kind === "adopt_asset") {
             const cand = this.deps.ledger.getAssetCandidate(command.adoptAsset.candidateId);
@@ -2071,6 +2079,14 @@ async function applyTuningPatch(
       values: { ...config.values, ...patch },
     });
   });
+}
+
+async function applyEditableDocument(
+  workspaceDir: string,
+  editableDocument: PersistedEditableDocument,
+): Promise<void> {
+  const ops = createRestrictedWorkspaceOps(workspaceDir, { maxFileBytes: 2 * 1024 * 1024 });
+  await ops.writeText("src/editable-document.json", `${JSON.stringify(editableDocument, null, 2)}\n`);
 }
 
 export async function removeUnapprovedInitialLocks(

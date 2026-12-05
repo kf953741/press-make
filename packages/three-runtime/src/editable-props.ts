@@ -37,6 +37,16 @@ export interface RuntimeObjectPatchAck {
   readonly error?: string;
 }
 
+export interface RuntimeEditableDocumentLike {
+  readonly schemaVersion?: number;
+  readonly cameraEntityId?: string;
+  readonly entities?: readonly {
+    readonly entityId?: string;
+    readonly props?: Readonly<Record<string, unknown>>;
+  }[];
+  readonly entityPatchOverlay?: Readonly<Record<string, Readonly<Record<string, unknown>>>>;
+}
+
 const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const HEX_COLOR_RE = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/;
 
@@ -404,4 +414,77 @@ export function applyCameraEditablePatch(
     camera.updateMatrixWorld(true);
   }
   return applied;
+}
+
+function isRuntimeEditablePrimitive(v: unknown): v is RuntimeEditablePropValue {
+  return (
+    v === null ||
+    typeof v === "string" ||
+    typeof v === "boolean" ||
+    (typeof v === "number" && Number.isFinite(v))
+  );
+}
+
+/**
+ * Reads an embedded `<script id="pm-editable-document" type="application/json">` payload
+ * injected by the Three.js engine builder when `src/editable-document.json` exists.
+ */
+export function readInitialEditableDocument(
+  doc?: { getElementById(id: string): { textContent?: string | null } | null } | null,
+): RuntimeEditableDocumentLike | null {
+  const targetDoc =
+    doc !== undefined
+      ? doc
+      : typeof globalThis !== "undefined" && "document" in globalThis
+        ? ((globalThis as unknown as { document?: { getElementById?(id: string): { textContent?: string | null } | null } }).document ?? null)
+        : null;
+  if (!targetDoc || typeof targetDoc.getElementById !== "function") return null;
+  const el = targetDoc.getElementById("pm-editable-document");
+  const rawText = el?.textContent?.trim();
+  if (!rawText) return null;
+  try {
+    const parsed = JSON.parse(rawText) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    return parsed as RuntimeEditableDocumentLike;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Extracts merged per-entity prop overrides from a persisted `src/editable-document.json`
+ * (`entityPatchOverlay` takes precedence over `entities[i].props`).
+ */
+export function extractInitialEntityOverrides(
+  doc: RuntimeEditableDocumentLike | null | undefined,
+): Map<string, Record<string, RuntimeEditablePropValue>> {
+  const overrides = new Map<string, Record<string, RuntimeEditablePropValue>>();
+  if (!doc || typeof doc !== "object") return overrides;
+
+  const merge = (entityId: string, rawProps: unknown) => {
+    const id = entityId.trim();
+    if (!id || FORBIDDEN_KEYS.has(id) || !rawProps || typeof rawProps !== "object" || Array.isArray(rawProps)) return;
+    const bag = overrides.get(id) ?? {};
+    for (const key of Object.getOwnPropertyNames(rawProps)) {
+      if (!key || FORBIDDEN_KEYS.has(key)) continue;
+      const val = (rawProps as Record<string, unknown>)[key];
+      if (isRuntimeEditablePrimitive(val)) bag[key] = val;
+    }
+    if (Object.keys(bag).length > 0) overrides.set(id, bag);
+  };
+
+  if (Array.isArray(doc.entities)) {
+    for (const ent of doc.entities) {
+      if (ent && typeof ent.entityId === "string" && ent.props) {
+        merge(ent.entityId, ent.props);
+      }
+    }
+  }
+  if (doc.entityPatchOverlay && typeof doc.entityPatchOverlay === "object" && !Array.isArray(doc.entityPatchOverlay)) {
+    for (const entityId of Object.getOwnPropertyNames(doc.entityPatchOverlay)) {
+      if (FORBIDDEN_KEYS.has(entityId)) continue;
+      merge(entityId, doc.entityPatchOverlay[entityId]);
+    }
+  }
+  return overrides;
 }

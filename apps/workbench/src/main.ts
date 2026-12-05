@@ -199,6 +199,10 @@ function startWorkbench(): void {
       tuning.renderTuningPanel();
       updateStatusChrome();
     },
+    onPromoteVersion: () => {
+      if (!controllersReady) return;
+      void tuning.handleSaveTuning();
+    },
     showToast,
   });
   creatorSession.subscribe((sessionSnap) => {
@@ -518,7 +522,8 @@ function startWorkbench(): void {
 
     // Strictly reflect the ACTUAL mounted revision on stage (never lie "v1" while running draft rev=null!)
     const mountedRev = currentPreview ? currentPreview.revision : (snap?.pointers.previewRev ?? null);
-    const hasDirty = !inAb && tuningState.dirtyKeys.size > 0;
+    const hasEntityOverlay = creatorSession.hasEntityOverlayChanges();
+    const hasDirty = !inAb && (tuningState.dirtyKeys.size > 0 || hasEntityOverlay);
     const hasProject = Boolean(snap);
     const canCommit = Boolean(
       snap &&

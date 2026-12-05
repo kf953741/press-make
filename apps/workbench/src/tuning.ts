@@ -544,14 +544,45 @@ export function createTuningPanel(context: TuningPanelContext) {
       return;
     }
     const patch = getDirtyPatch();
-    if (Object.keys(patch).length === 0) return;
+    const hasEntityOverlay = Boolean(context.creatorSession?.hasEntityOverlayChanges());
+    if (Object.keys(patch).length === 0 && !hasEntityOverlay) return;
 
     const token = makeTurnToken("tune");
     try {
       turnState.isMutatingTurn = true;
       turnState.activeTurnToken = token;
-      turnState.activeTurnPhase = "构建与试玩验证";
+      turnState.activeTurnPhase = hasEntityOverlay ? "保存完整作品文档并验证" : "构建与试玩验证";
       shell.updateStatusChrome();
+
+      if (
+        context.creatorSession?.isSupported() &&
+        typeof desktop.createCreatorCheckpoint === "function" &&
+        (hasEntityOverlay || context.creatorSession.hasDirtyDraft())
+      ) {
+        const promoted = await context.creatorSession.createCheckpoint({
+          label: hasEntityOverlay ? "保存对象与手感正式版本" : "保存手感正式版本",
+          promoteToRevision: true,
+        });
+        const latestSnap = await context.projects.refreshSnapshot(snap.projectSessionId);
+        if (projectState.snapshot?.projectSessionId !== snap.projectSessionId || turnState.activeTurnToken !== token) return;
+        if (promoted?.ok && promoted.committedRevision !== null) {
+          if (shell.isSyncPendingSnapshot(latestSnap)) {
+            projectState.workspaceSyncPending = true;
+            shell.showToast(`v${promoted.committedRevision} 已提交但工作区同步待恢复`, 4200);
+          } else {
+            syncDraftFromSnapshot();
+            stage.setAbState(null);
+            shell.setActiveTab("game");
+            await context.preview.mountPreviewRevision({ revision: promoted.committedRevision, captureFreeze: true });
+            shell.showToast(`已保存完整正式版本并通过验收：v${promoted.committedRevision}`);
+          }
+        } else {
+          const reason = promoted?.reason ?? "验证门禁未通过";
+          context.stream.addNote("agent", `保存正式版本未通过验收（草稿已保留）：${reason}`);
+          shell.showToast(`验收未通过，草稿已保留：${reason}`, 4000);
+        }
+        return;
+      }
 
       const res: TurnExecutionResult = await desktop.submitTuningSave({
         projectId: snap.project.projectId,

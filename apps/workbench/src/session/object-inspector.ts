@@ -11,6 +11,7 @@ export interface StageObjectInspectorOptions {
   readonly container: HTMLElement | null;
   readonly creatorSession: CreatorSessionClient;
   readonly onStatusChange?: () => void;
+  readonly onPromoteVersion?: () => void;
   readonly showToast?: (msg: string, durationMs?: number) => void;
 }
 
@@ -269,11 +270,55 @@ export class StageObjectInspectorPanel {
 
     const footer = document.createElement("div");
     footer.className = "pm-obj-inspector-foot";
-    footer.textContent =
+    const statusLine = document.createElement("div");
+    statusLine.className = "pm-obj-inspector-status";
+    statusLine.textContent =
       this.ackText ||
       (snap
-        ? `文档 r${snap.documentRevision} · 舞台 ACK r${snap.lastStageAckRevision}`
+        ? snap.dirty
+          ? `草稿已自动落盘 r${snap.documentRevision} · 舞台 ACK r${snap.lastStageAckRevision}`
+          : `已同步 r${snap.documentRevision} · 舞台 ACK r${snap.lastStageAckRevision}`
         : "实时直操（无需重建代码）");
+    footer.appendChild(statusLine);
+
+    if (snap && (snap.dirty || this.opts.creatorSession.hasEntityOverlayChanges())) {
+      const saveRow = document.createElement("div");
+      saveRow.className = "pm-obj-inspector-save-row";
+
+      const draftBtn = document.createElement("button");
+      draftBtn.type = "button";
+      draftBtn.className = "pm-obj-inspector-btn";
+      draftBtn.textContent = "保存草稿快照";
+      draftBtn.addEventListener("click", () => {
+        draftBtn.disabled = true;
+        void this.opts.creatorSession
+          .createCheckpoint({ label: `${obj.label} 草稿快照`, promoteToRevision: false })
+          .then((res) => {
+            if (res?.ok) {
+              this.ackText = `草稿快照已保存 (${res.checkpointId?.slice(0, 12) ?? "CAS"})`;
+              this.opts.showToast?.("已保存本地草稿快照（无需重编）", 2200);
+              this.opts.onStatusChange?.();
+            } else if (res?.reason) {
+              this.opts.showToast?.(`草稿快照失败：${res.reason}`, 2600);
+            }
+          })
+          .finally(() => {
+            draftBtn.disabled = false;
+          });
+      });
+
+      const promoteBtn = document.createElement("button");
+      promoteBtn.type = "button";
+      promoteBtn.className = "pm-obj-inspector-btn pm-obj-inspector-btn-primary";
+      promoteBtn.textContent = "保存为正式版本";
+      promoteBtn.disabled = !this.opts.onPromoteVersion;
+      promoteBtn.addEventListener("click", () => {
+        this.opts.onPromoteVersion?.();
+      });
+
+      saveRow.append(draftBtn, promoteBtn);
+      footer.appendChild(saveRow);
+    }
     root.appendChild(footer);
   }
 }

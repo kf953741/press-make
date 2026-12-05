@@ -275,6 +275,22 @@ export const EditableDocumentViewSchema = z
   .strict();
 export type EditableDocumentView = z.infer<typeof EditableDocumentViewSchema>;
 
+/**
+ * Portable persisted project document written to `src/editable-document.json` and embedded
+ * into compiled web artifacts for deterministic cold-start restoration.
+ */
+export const PersistedEditableDocumentSchema = z
+  .object({
+    schemaVersion: z.literal(1),
+    cameraEntityId: z.string().trim().min(1).max(128).optional(),
+    entities: z.array(EditableEntityBindingSchema).max(256).default([]),
+    entityPatchOverlay: z
+      .record(z.string().trim().min(1).max(128), EditPatchRecordSchema)
+      .default({}),
+  })
+  .strict();
+export type PersistedEditableDocument = z.infer<typeof PersistedEditableDocumentSchema>;
+
 export const StagePatchAckSchema = z
   .object({
     ok: z.boolean(),
@@ -303,6 +319,10 @@ export const CreatorSessionSnapshotSchema = z
     redoCount: SafeNonNegativeIntSchema,
     lastCheckpointId: z.string().trim().min(1).max(128).nullable(),
     documentView: EditableDocumentViewSchema,
+    /** Active unsealed per-entity draft overrides for deterministic stage remount replay. */
+    entityPatchOverlay: z
+      .record(z.string().trim().min(1).max(128), EditPatchRecordSchema)
+      .optional(),
   })
   .strict();
 export type CreatorSessionSnapshot = z.infer<typeof CreatorSessionSnapshotSchema>;

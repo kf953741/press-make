@@ -1409,10 +1409,15 @@ export function createPreviewStage(context: PreviewStageContext) {
     }
     if (!mounted.mounted || !isCurrentMount(request)) return null;
     if (!ab && mounted.bridge.mode === "connected" && (viewingWorkspaceRevision || !stageState.aiPreviewPending)) {
-      const dirty = context.tuning.getDirtyPatch();
-      if (Object.keys(dirty).length > 0 && !stage.getAbState()?.active) {
-        await stage.bridge.tune(dirty);
+      if (context.creatorSession?.isSupported() && !stage.getAbState()?.active) {
+        await context.creatorSession.replayDraftStateToStage(snap);
         if (!isCurrentMount(request)) return null;
+      } else {
+        const dirty = context.tuning.getDirtyPatch();
+        if (Object.keys(dirty).length > 0 && !stage.getAbState()?.active) {
+          await stage.bridge.tune(dirty);
+          if (!isCurrentMount(request)) return null;
+        }
       }
     }
 

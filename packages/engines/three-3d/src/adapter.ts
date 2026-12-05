@@ -420,6 +420,34 @@ export class Three3DEngineAdapter implements EngineAdapter {
       AssetsManifestSchema,
       issues,
     );
+    const editableDocAbs = path.join(workspaceDir, "src/editable-document.json");
+    try {
+      const st = await lstat(editableDocAbs);
+      if (st.isSymbolicLink() || !st.isFile()) {
+        issues.push({
+          severity: "error",
+          code: "SCHEMA_INVALID",
+          message: "src/editable-document.json must be a regular file",
+          file: "src/editable-document.json",
+        });
+      } else {
+        await validateJsonSchema(
+          editableDocAbs,
+          "src/editable-document.json",
+          z.object({ schemaVersion: z.literal(1) }).passthrough(),
+          issues,
+        );
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+        issues.push({
+          severity: "error",
+          code: "JSON_INVALID",
+          message: err instanceof Error ? err.message : String(err),
+          file: "src/editable-document.json",
+        });
+      }
+    }
 
     return issues;
   }
@@ -580,12 +608,21 @@ export class Three3DEngineAdapter implements EngineAdapter {
       warnings.push(w.text);
     }
 
-    const [indexBytes, styleBytes] = await Promise.all([
+    const [rawIndexBytes, styleBytes] = await Promise.all([
       readVerifiedBuildSource(indexHtml),
       readVerifiedBuildSource(styleCss),
     ]);
+    let indexBytes = rawIndexBytes;
+    let indexDigest = indexHtml.sha256Hex;
+    const editableDocEntry = immutableSourceFiles.get("src/editable-document.json");
+    if (editableDocEntry) {
+      const parsedEditableDoc = JSON.parse((await readVerifiedBuildSource(editableDocEntry)).toString("utf8")) as unknown;
+      const injectedHtml = embedEditableDocumentInHtml(rawIndexBytes.toString("utf8"), parsedEditableDoc);
+      indexBytes = Buffer.from(injectedHtml, "utf8");
+      indexDigest = sha256Hex(indexBytes);
+    }
     const generated = [
-      { relative: "index.html", data: indexBytes, digest: indexHtml.sha256Hex },
+      { relative: "index.html", data: indexBytes, digest: indexDigest },
       { relative: "assets/style.css", data: styleBytes, digest: styleCss.sha256Hex },
     ];
     await runBoundedParallel(generated, 2, async ({ relative, data, digest }) => {
@@ -827,6 +864,18 @@ async function assertNoSymlinkAncestors(targetPath: string): Promise<void> {
     if (parent === cur) return;
     cur = parent;
   }
+}
+
+function embedEditableDocumentInHtml(htmlText: string, parsedEditableDoc: unknown): string {
+  const safeJson = JSON.stringify(parsedEditableDoc).replace(/</g, "\\u003c");
+  const scriptTag = `<script id="pm-editable-document" type="application/json">${safeJson}</script>`;
+  if (/<\/head>/i.test(htmlText)) {
+    return htmlText.replace(/<\/head>/i, `  ${scriptTag}\n</head>`);
+  }
+  if (/<body[^>]*>/i.test(htmlText)) {
+    return htmlText.replace(/<body[^>]*>/i, (match) => `${match}\n  ${scriptTag}`);
+  }
+  return `${scriptTag}\n${htmlText}`;
 }
 
 async function validateJsonSchema(

@@ -330,4 +330,80 @@ describe("Workbench Phase 1 CreatorSessionClient & explicit stage bindings", () 
     );
     expect(client.getSnapshot()?.lastStageAckRevision).toBe(3);
   });
+
+  it("replays both dirty tuning params and entityPatchOverlay onto a remounted stage iframe and verifies real ACKs", async () => {
+    const remountSnap = makeSessionSnapshot({
+      documentRevision: 4,
+      dirty: true,
+      documentView: {
+        ...makeSessionSnapshot().documentView,
+        documentRevision: 4,
+        values: { turnRate: 4.5 },
+      },
+      entityPatchOverlay: {
+        "hero-kart": { color: "#10b981" },
+        "main-camera": { fov: 56 },
+      },
+    });
+
+    const tuneMock = vi.fn(async (patch: Record<string, number | boolean>) => ({
+      appliedKeys: Object.keys(patch),
+      tuning: patch,
+      appliedRevision: 0,
+      ack: {
+        ok: true,
+        appliedRevision: 0,
+        entityId: "__tuning__",
+        appliedProps: patch,
+        applyPolicy: "live" as const,
+      },
+    }));
+    const patchObjectMock = vi.fn(async (entityId: string, patch: Record<string, unknown>) => ({
+      ok: true,
+      objectId: entityId,
+      appliedKeys: Object.keys(patch),
+      rejectedKeys: [],
+      props: patch,
+      appliedRevision: 0,
+      applyPolicy: "live" as const,
+      ack: {
+        ok: true,
+        appliedRevision: 0,
+        entityId,
+        appliedProps: patch,
+        applyPolicy: "live" as const,
+      },
+    }));
+
+    const desktop = {
+      getCreatorSessionState: vi.fn(async () => remountSnap),
+      dispatchEditCommand: vi.fn(),
+    } as unknown as PressMakeDesktopBridge;
+
+    const stage = {
+      getBridgeMode: () => "connected",
+      bridge: { tune: tuneMock, patchObject: patchObjectMock },
+    } as unknown as SingleStageController;
+
+    const projectSnap = {
+      project: { projectId: "proj-1" },
+      projectSessionId: "sess-1",
+      config: { schemaVersion: 1, specs: [], values: { turnRate: 3.25 } },
+    } as unknown as StudioProjectSnapshot;
+
+    const client = new CreatorSessionClient({
+      desktop,
+      stage,
+      getProjectSnapshot: () => projectSnap,
+    });
+
+    const replay = await client.replayDraftStateToStage(projectSnap);
+    expect(client.hasEntityOverlayChanges()).toBe(true);
+    expect(replay.allAcked).toBe(true);
+    expect(replay.replayedParams).toBe(1);
+    expect(replay.replayedEntities).toBe(2);
+    expect(tuneMock).toHaveBeenCalledWith({ turnRate: 4.5 });
+    expect(patchObjectMock).toHaveBeenNthCalledWith(1, "hero-kart", { color: "#10b981" }, { applyPolicy: "live" });
+    expect(patchObjectMock).toHaveBeenNthCalledWith(2, "main-camera", { fov: 56 }, { applyPolicy: "live" });
+  });
 });

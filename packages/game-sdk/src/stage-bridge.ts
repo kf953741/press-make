@@ -183,10 +183,24 @@ export interface StagePortLike<TEvent extends StagePortMessageEvent = StagePortM
   close?(): void;
 }
 
+export interface InitialEditableDocumentLike {
+  readonly schemaVersion?: number;
+  readonly cameraEntityId?: string;
+  readonly entities?: readonly {
+    readonly entityId?: string;
+    readonly props?: Readonly<Record<string, unknown>>;
+  }[];
+  readonly entityPatchOverlay?: Readonly<Record<string, Readonly<Record<string, unknown>>>>;
+}
+
 export interface StageDirectEditBridgeOptions {
   getObjects: () => readonly StageDirectEditObject[];
   tuningSpecs?: readonly StageTuningParamSpec[];
   getTuning?: () => Record<string, number | boolean>;
+  /** Optional pre-loaded `src/editable-document.json` payload; defaults to `#pm-editable-document` in DOM when present. */
+  initialEditableDocument?: InitialEditableDocumentLike | null;
+  /** Disable automatic boot hydration from `#pm-editable-document` / `initialEditableDocument` when false. */
+  applyInitialEditableDocument?: boolean;
   onLiveTuningPatch?: (
     patch: Record<string, number | boolean>,
     meta: {
@@ -258,6 +272,8 @@ export interface StageDirectEditBridge {
     rawPatch: Readonly<Record<string, unknown>>,
     options?: ApplyObjectPatchOptions,
   ): ObjectPatchResult;
+  /** Applies any unhydrated initial `src/editable-document.json` entity patches to matching live objects. */
+  hydrateInitialDocument(): number;
   buildProjection(): StageProjectionPayload;
   /** Attach a Workbench `MessagePort` directly (usable in headless tests or custom transport). */
   attachPort<TEvent extends StagePortMessageEvent = StagePortMessageEvent>(port: StagePortLike<TEvent>, onDetach?: () => void): () => void;
@@ -383,6 +399,74 @@ function isLocalPreviewHost(hostname: string): boolean {
   return hostname === "127.0.0.1" || hostname === "[::1]" || hostname === "localhost";
 }
 
+function isEditablePropPrimitive(v: unknown): v is StageEditablePropValue {
+  return (
+    v === null ||
+    typeof v === "string" ||
+    typeof v === "boolean" ||
+    (typeof v === "number" && Number.isFinite(v))
+  );
+}
+
+/**
+ * Reads an embedded `<script id="pm-editable-document" type="application/json">` document
+ * emitted by the engine builder when a project declares `src/editable-document.json`.
+ */
+export function readInitialEditableDocument(
+  doc?: { getElementById(id: string): { textContent?: string | null } | null } | null,
+): InitialEditableDocumentLike | null {
+  const targetDoc =
+    doc !== undefined
+      ? doc
+      : typeof globalThis !== "undefined" && "document" in globalThis
+        ? ((globalThis as unknown as { document?: { getElementById?(id: string): { textContent?: string | null } | null } }).document ?? null)
+        : null;
+  if (!targetDoc || typeof targetDoc.getElementById !== "function") return null;
+  const el = targetDoc.getElementById("pm-editable-document");
+  const rawText = el?.textContent?.trim();
+  if (!rawText) return null;
+  try {
+    const parsed = JSON.parse(rawText) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    return parsed as InitialEditableDocumentLike;
+  } catch {
+    return null;
+  }
+}
+
+function extractInitialEntityPatches(
+  doc: InitialEditableDocumentLike | null | undefined,
+): Map<string, Record<string, StageEditablePropValue>> {
+  const out = new Map<string, Record<string, StageEditablePropValue>>();
+  if (!doc || typeof doc !== "object") return out;
+
+  const mergeProps = (entityId: string, rawProps: unknown) => {
+    if (!isSafeKey(entityId) || !rawProps || typeof rawProps !== "object" || Array.isArray(rawProps)) return;
+    const target = out.get(entityId) ?? {};
+    for (const key of Object.getOwnPropertyNames(rawProps)) {
+      if (!isSafeKey(key)) continue;
+      const val = (rawProps as Record<string, unknown>)[key];
+      if (isEditablePropPrimitive(val)) target[key] = val;
+    }
+    if (Object.keys(target).length > 0) out.set(entityId, target);
+  };
+
+  if (Array.isArray(doc.entities)) {
+    for (const ent of doc.entities) {
+      if (ent && typeof ent.entityId === "string" && ent.props) {
+        mergeProps(ent.entityId.trim(), ent.props);
+      }
+    }
+  }
+  if (doc.entityPatchOverlay && typeof doc.entityPatchOverlay === "object" && !Array.isArray(doc.entityPatchOverlay)) {
+    for (const entityId of Object.getOwnPropertyNames(doc.entityPatchOverlay)) {
+      if (!isSafeKey(entityId)) continue;
+      mergeProps(entityId.trim(), doc.entityPatchOverlay[entityId]);
+    }
+  }
+  return out;
+}
+
 /**
  * Pure depth/zIndex-aware object picking helper.
  * Precedence: exact hit > padded hit -> primary zIndex/depth order -> secondary depth ->
@@ -481,6 +565,15 @@ export function createStageDirectEditBridge(options: StageDirectEditBridgeOption
     return lastAppliedRevision;
   };
 
+  const initialDoc =
+    options.applyInitialEditableDocument === false
+      ? null
+      : options.initialEditableDocument !== undefined
+        ? options.initialEditableDocument
+        : readInitialEditableDocument();
+  const pendingInitialPatches = extractInitialEntityPatches(initialDoc);
+  const hydratedInitialEntities = new Set<string>();
+
   const findObject = (objectId: string | null): StageDirectEditObject | null => {
     if (!objectId) return null;
     for (const obj of options.getObjects()) {
@@ -489,8 +582,41 @@ export function createStageDirectEditBridge(options: StageDirectEditBridgeOption
     return null;
   };
 
+  let hydratingInitial = false;
+  const runInitialHydration = (): number => {
+    if (disposed || hydratingInitial || pendingInitialPatches.size === 0 || !options.onLiveObjectPatch) return 0;
+    hydratingInitial = true;
+    let appliedCount = 0;
+    try {
+      const currentObjects = options.getObjects();
+      const byId = new Map(currentObjects.map((o) => [o.objectId, o]));
+      for (const [entityId, rawPatch] of [...pendingInitialPatches.entries()]) {
+        if (hydratedInitialEntities.has(entityId)) {
+          pendingInitialPatches.delete(entityId);
+          continue;
+        }
+        const obj = byId.get(entityId);
+        if (!obj) continue;
+        const declared = new Set((obj.editableProps ?? []).map((p) => p.key));
+        const filtered: Record<string, StageEditablePropValue> = {};
+        for (const [k, v] of Object.entries(rawPatch)) {
+          if (declared.size === 0 || declared.has(k)) filtered[k] = v;
+        }
+        hydratedInitialEntities.add(entityId);
+        pendingInitialPatches.delete(entityId);
+        if (Object.keys(filtered).length === 0) continue;
+        const res = api.applyObjectPatch(entityId, filtered, { applyPolicy: "live" });
+        if (res.ok) appliedCount += 1;
+      }
+    } finally {
+      hydratingInitial = false;
+    }
+    return appliedCount;
+  };
+
   const api: StageDirectEditBridge = {
     getObjects() {
+      runInitialHydration();
       return options.getObjects().map(cloneObject);
     },
 
@@ -686,6 +812,10 @@ export function createStageDirectEditBridge(options: StageDirectEditBridgeOption
           ? patchOpts.operationId.trim()
           : undefined;
       const requestedPolicy: StageEditApplyPolicy = patchOpts.applyPolicy ?? "live";
+      if (!hydratingInitial) {
+        hydratedInitialEntities.add(objectId);
+        pendingInitialPatches.delete(objectId);
+      }
       const obj = findObject(objectId);
       if (!obj) {
         const error = `Unknown stage object: ${objectId}`;
@@ -840,6 +970,10 @@ export function createStageDirectEditBridge(options: StageDirectEditBridgeOption
         ack,
         ...(error ? { error } : {}),
       };
+    },
+
+    hydrateInitialDocument() {
+      return runInitialHydration();
     },
 
     buildProjection() {
@@ -1141,5 +1275,6 @@ export function createStageDirectEditBridge(options: StageDirectEditBridgeOption
     },
   };
 
+  runInitialHydration();
   return api;
 }

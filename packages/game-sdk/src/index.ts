@@ -225,8 +225,10 @@ export {
 export {
   createStageDirectEditBridge,
   pickStageObjectsAt,
+  readInitialEditableDocument,
   type ApplyObjectPatchOptions,
   type ApplyTuningPatchOptions,
+  type InitialEditableDocumentLike,
   type LiveObjectPatchCallbackResult,
   type ObjectPatchResult,
   type StageDirectEditBridge,

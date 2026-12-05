@@ -3,10 +3,13 @@ import {
   applyCameraEditablePatch,
   applyObject3dEditablePatch,
   extractCameraEditableState,
+  extractInitialEntityOverrides,
   extractObject3dEditableState,
   mergeEditablePropSpecs,
+  readInitialEditableDocument,
   sanitizeRuntimePropPatch,
   type RuntimeEditApplyPolicy,
+  type RuntimeEditableDocumentLike,
   type RuntimeEditablePropSpec,
   type RuntimeEditablePropValue,
   type RuntimeObjectPatchAck,
@@ -213,6 +216,8 @@ export interface OriginalThreeGameOptions<
   readonly cameraEditableProps?: readonly RuntimeEditablePropSpec[];
   readonly exposeCameraEntity?: boolean;
   readonly autoExposeObjectEditableProps?: boolean;
+  /** Optional pre-loaded `src/editable-document.json`; defaults to `#pm-editable-document` in DOM when present. */
+  readonly editableDocument?: RuntimeEditableDocumentLike | null;
   readonly onTouchAction?: (actionId: string, active: boolean) => void;
   readonly onAudioUnlock?: (audioCtx?: AudioContext) => void;
   readonly getState?: (ctx: OriginalThreeGameContext<TConfig>) => OriginalGameStateContribution | void;
@@ -1640,6 +1645,34 @@ export function createOriginalThreeGame<
     }
   };
 
+  const applyPersistedOverridesToScene = (): void => {
+    if (entityPropOverrides.size === 0) return;
+    const currentEntries = collectProjectedEntries(options.getState?.(ctx)?.objects);
+    for (const [entityId, rawPatch] of entityPropOverrides) {
+      const entry = currentEntries.find((item) => item.projected.objectId === entityId);
+      const isCam = entityId === cameraEntityId || entry?.projected.kind === "camera";
+      if (!isCam && !entry) continue;
+      const targetProjected = isCam ? (entry?.projected ?? buildCameraProjectionObject()) : entry!.projected;
+      const specs = targetProjected.editableProps ?? [];
+      const sanitized = specs.length > 0 ? sanitizeRuntimePropPatch(rawPatch, specs).clean : { ...rawPatch };
+      if (Object.keys(sanitized).length === 0) continue;
+      if (isCam) applyCameraEditablePatch(shell.camera, sanitized);
+      else if (entry?.desc.object3d) applyObject3dEditablePatch(entry.desc.object3d, sanitized);
+      const keys = targetProjected.tuningKeys;
+      const tuningPatch: Record<string, number | boolean> = {};
+      for (const [key, value] of Object.entries(sanitized)) {
+        if (keys?.includes(key) && specByKey.has(key) && (typeof value === "number" || typeof value === "boolean")) {
+          tuningPatch[key] = value;
+        }
+      }
+      if (Object.keys(tuningPatch).length > 0) setTuning(tuningPatch);
+      const customReturned = options.onObjectPatch?.(entityId, sanitized, ctx, { applyPolicy: "live" });
+      if (customReturned && typeof customReturned === "object") {
+        entityPropOverrides.set(entityId, { ...sanitized, ...customReturned });
+      }
+    }
+  };
+
   const performReset = (nextSeed: number | undefined, autoPlay: boolean): OriginalGameSnapshot => {
     if (disposed) return getSnapshot();
     if (typeof nextSeed === "number" && Number.isSafeInteger(nextSeed)) {
@@ -1657,19 +1690,7 @@ export function createOriginalThreeGame<
     phase = autoPlay ? "playing" : "menu";
     options.onReset?.(ctx, seed);
     // Reapply declared overrides after reset; queued patches must not affect the old run.
-    const resetEntries = collectProjectedEntries(options.getState?.(ctx)?.objects);
-    for (const [entityId, patch] of entityPropOverrides) {
-      const entry = resetEntries.find(item => item.projected.objectId === entityId);
-      if (entityId === cameraEntityId) applyCameraEditablePatch(shell.camera, patch);
-      else if (entry?.desc.object3d) applyObject3dEditablePatch(entry.desc.object3d, patch);
-      const keys = entityId === cameraEntityId ? buildCameraProjectionObject().tuningKeys : entry?.projected.tuningKeys;
-      const tuningPatch: Record<string, number | boolean> = {};
-      for (const [key, value] of Object.entries(patch)) {
-        if (keys?.includes(key) && specByKey.has(key) && (typeof value === "number" || typeof value === "boolean")) tuningPatch[key] = value;
-      }
-      if (Object.keys(tuningPatch).length) setTuning(tuningPatch);
-      options.onObjectPatch?.(entityId, patch, ctx, { applyPolicy: "live" });
-    }
+    applyPersistedOverridesToScene();
     if (autoPlay && phase === "playing") {
       options.onStart?.(ctx);
     }
@@ -1854,6 +1875,14 @@ export function createOriginalThreeGame<
     options.onInit?.(ctx);
     rng = createSeededRng(seed);
     options.onReset?.(ctx, seed);
+    // Hydrate persisted src/editable-document.json overrides on cold boot before the first rendered frame.
+    const initialDoc =
+      options.editableDocument !== undefined ? options.editableDocument : readInitialEditableDocument();
+    const initialOverrides = extractInitialEntityOverrides(initialDoc);
+    for (const [entityId, patch] of initialOverrides) {
+      entityPropOverrides.set(entityId, { ...(entityPropOverrides.get(entityId) ?? {}), ...patch });
+    }
+    applyPersistedOverridesToScene();
     syncHudDom();
     options.onFrame?.(ctx, 0, 0);
     shell.render(0);

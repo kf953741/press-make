@@ -137,7 +137,25 @@ export class CreatorSessionClient {
   }
 
   hasDirtyDraft(): boolean {
-    return Boolean(this.snapshot?.dirty);
+    return Boolean(this.snapshot?.dirty || this.hasEntityOverlayChanges());
+  }
+
+  hasEntityOverlayChanges(): boolean {
+    const overlay = this.snapshot?.entityPatchOverlay;
+    if (!overlay) return false;
+    return Object.values(overlay).some((props) => props && Object.keys(props).length > 0);
+  }
+
+  getEntityPatchOverlay(): Record<string, Record<string, EditPatchValue>> {
+    const overlay = this.snapshot?.entityPatchOverlay;
+    if (!overlay) return {};
+    const copy: Record<string, Record<string, EditPatchValue>> = {};
+    for (const [entityId, props] of Object.entries(overlay)) {
+      if (props && Object.keys(props).length > 0) {
+        copy[entityId] = { ...props };
+      }
+    }
+    return copy;
   }
 
   getEffectiveParamValue(key: string, fallback: number | boolean): number | boolean {
@@ -309,6 +327,100 @@ export class CreatorSessionClient {
     }
 
     return stageAck;
+  }
+
+  /**
+   * Replays all unsealed declarative draft edits (dirty tuning params + per-entity overlay patches)
+   * onto a freshly mounted or remounted stage iframe and validates real Stage ACKs.
+   */
+  async replayDraftStateToStage(
+    explicitProjectSnap?: StudioProjectSnapshot | null,
+  ): Promise<{
+    readonly replayedParams: number;
+    readonly replayedEntities: number;
+    readonly allAcked: boolean;
+    readonly acks: StagePatchAck[];
+  }> {
+    const projectSnap = explicitProjectSnap ?? this.opts.getProjectSnapshot();
+    if (!projectSnap || !this.isSupported() || this.opts.stage.getBridgeMode() !== "connected") {
+      return { replayedParams: 0, replayedEntities: 0, allAcked: true, acks: [] };
+    }
+    if (!this.snapshot || this.boundSessionId !== projectSnap.projectSessionId) {
+      await this.syncFromProject(projectSnap);
+    }
+    const sessionSnap = this.snapshot;
+    if (!sessionSnap || !this.isCurrent(projectSnap, sessionSnap.projectSessionEpoch)) {
+      return { replayedParams: 0, replayedEntities: 0, allAcked: false, acks: [] };
+    }
+
+    const acks: StagePatchAck[] = [];
+    let allAcked = true;
+    let replayedParams = 0;
+    let replayedEntities = 0;
+
+    const dirtyParams = this.getDirtyParamPatch();
+    const dirtyParamKeys = Object.keys(dirtyParams);
+    if (dirtyParamKeys.length > 0) {
+      const tuneRes = await this.opts.stage.bridge.tune(dirtyParams);
+      if (!this.isCurrent(projectSnap, sessionSnap.projectSessionEpoch)) {
+        return { replayedParams, replayedEntities, allAcked: false, acks };
+      }
+      if (tuneRes?.ack) {
+        acks.push(tuneRes.ack);
+        const matched =
+          tuneRes.ack.ok &&
+          dirtyParamKeys.every((key) => Object.is(tuneRes.ack!.appliedProps[key], dirtyParams[key]));
+        if (!matched) allAcked = false;
+      } else if (!tuneRes || dirtyParamKeys.some((k) => !tuneRes.appliedKeys.includes(k))) {
+        allAcked = false;
+      }
+      replayedParams = dirtyParamKeys.length;
+    }
+
+    const overlay = this.getEntityPatchOverlay();
+    const entityIds = Object.keys(overlay).sort();
+    for (const entityId of entityIds) {
+      if (!this.isCurrent(projectSnap, sessionSnap.projectSessionEpoch)) {
+        return { replayedParams, replayedEntities, allAcked: false, acks };
+      }
+      const patch = overlay[entityId]!;
+      const patchKeys = Object.keys(patch);
+      if (patchKeys.length === 0) continue;
+      let res = await this.opts.stage.bridge.patchObject(entityId, patch, { applyPolicy: "live" });
+      if (!this.isCurrent(projectSnap, sessionSnap.projectSessionEpoch)) {
+        return { replayedParams, replayedEntities, allAcked: false, acks };
+      }
+      if (res) {
+        acks.push(res.ack);
+        const matched =
+          res.ack.ok &&
+          patchKeys.every((key) => Object.is(res!.ack.appliedProps[key], patch[key]));
+        if (!matched) allAcked = false;
+        replayedEntities += 1;
+      } else if (entityId === sessionSnap.documentView.cameraEntityId) {
+        // Fallback for legacy bridges without patchObject on camera tuning keys
+        const camTune: Record<string, number | boolean> = {};
+        for (const [k, v] of Object.entries(patch)) {
+          if (typeof v === "number" || typeof v === "boolean") camTune[k] = v;
+        }
+        if (Object.keys(camTune).length > 0) {
+          const tuneRes = await this.opts.stage.bridge.tune(camTune);
+          if (tuneRes?.ack) {
+            acks.push(tuneRes.ack);
+            if (!tuneRes.ack.ok) allAcked = false;
+          } else {
+            allAcked = false;
+          }
+          replayedEntities += 1;
+        } else {
+          allAcked = false;
+        }
+      } else {
+        allAcked = false;
+      }
+    }
+
+    return { replayedParams, replayedEntities, allAcked, acks };
   }
 
   dispatchEdit(options: ClientDispatchEditOptions): Promise<ClientDispatchEditOutcome> {
