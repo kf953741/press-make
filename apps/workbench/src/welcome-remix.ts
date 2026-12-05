@@ -258,7 +258,7 @@ export function renderWelcomeRemixGallery(
     const remixHint = document.createElement("div");
     remixHint.className = "welcome-remix-prompt-preview";
     remixHint.title = card.remixPrompt;
-    remixHint.textContent = `✨ 改编灵感：${card.remixPrompt}`;
+    remixHint.textContent = `改编灵感：${card.remixPrompt}`;
 
     const actions = document.createElement("div");
     actions.className = "welcome-remix-actions";

@@ -9,7 +9,19 @@ import { formatPlayableAdBudgetBadge, validatePlayableCtaUrlInput } from "./work
 
 type ExportPopoverContext = Pick<WorkbenchAppContext,
   "desktop" | "dom" | "preview" | "projects" | "settings" | "shell" | "stage" | "state" | "stream"
->;
+> & { uiMode?: WorkbenchAppContext["uiMode"] };
+
+const PLAYABLE_AD_TARGET_IDS = new Set([
+  "mraid",
+  "applovin",
+  "unity-ads",
+  "google-ads",
+  "meta",
+  "tiktok-pangle",
+  "mintegral",
+  "moloco",
+  "liftoff",
+]);
 
 interface ExportTargetProfileMeta {
   id: string;
@@ -53,12 +65,37 @@ export function createExportPopover(context: ExportPopoverContext) {
   const t = (key: I18nKey, params?: I18nParams) => context.settings.t(key, params);
   const localizedText = (node: HTMLElement, key?: I18nKey, params?: I18nParams) => setLocalizedText(node, t, key, params);
 
-  const requests = { factory: 0, cloud: 0, quick: 0, shareSummary: 0, shipCheck: 0 };
+  function isCreatorUiMode(): boolean {
+    if (context.uiMode) return context.uiMode.isCreatorMode();
+    if (typeof document !== "undefined") {
+      return document.documentElement?.dataset?.uiMode === "creator";
+    }
+    return false;
+  }
+
+  function syncSelectDevOnlyOptions(selectEl: HTMLSelectElement | null | undefined, creatorMode: boolean): void {
+    if (!selectEl || typeof selectEl.querySelectorAll !== "function") return;
+    for (const node of selectEl.querySelectorAll<HTMLElement>('[data-dev-only="true"]')) {
+      node.hidden = creatorMode;
+      if ("disabled" in node) {
+        (node as HTMLOptionElement | HTMLOptGroupElement).disabled = creatorMode;
+      }
+    }
+  }
+
+  const requests = { factory: 0, cloudSecrets: 0, cloudPublish: 0, quick: 0, shareSummary: 0, shipCheck: 0 };
   let fullShipCheckBusy = false;
   let shipCheckOwnerSeq: number | null = null;
   let shipCheckOwnerKey: string | null = null;
   const shipCheckVerifiedKeys = new Set<string>();
   const shipCheckFailureMessages = new Map<string, string>();
+  let cloudUploadInFlight: {
+    sessionId: string;
+    revision: number;
+    providerId: CloudProviderId;
+    statusKey: I18nKey;
+  } | null = null;
+
   function beginExportRequest(kind: keyof typeof requests): () => boolean {
     const seq = ++requests[kind];
     const sessionId = projectState.snapshot?.projectSessionId;
@@ -70,11 +107,15 @@ export function createExportPopover(context: ExportPopoverContext) {
     requests.quick++;
     requests.shareSummary++;
     requests.shipCheck++;
+    requests.cloudSecrets++;
+    requests.cloudPublish++;
     fullShipCheckBusy = false;
     shipCheckOwnerSeq = null;
     shipCheckOwnerKey = null;
     shipCheckVerifiedKeys.clear();
     shipCheckFailureMessages.clear();
+    cloudUploadInFlight = null;
+    cloudPublishBusy = false;
     closeExportFactoryModal();
     closeCloudPublishModal();
   }
@@ -122,8 +163,10 @@ export function createExportPopover(context: ExportPopoverContext) {
       revision,
       casVersion: snap.pointers.casVersion,
       label,
+      projectName: snap.project.name,
+      abSide: ab?.active ? ab.showing : null,
       engineId: snap.project.engineId,
-      slug: snap.project.name.toLowerCase().replace(/[^a-z0-9]+/g, "-") || "pressmake-project",
+      slug: snap.project.name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "") || "pressmake-game",
     };
   }
 
@@ -153,16 +196,17 @@ export function createExportPopover(context: ExportPopoverContext) {
     }
   }
 
-  function renderShipCheckBannerState(
+  function renderBannerInto(
+    banner: HTMLElement | null,
     stateInfo: {
       tone: "pass" | "warn" | "fail";
       message: string;
       showRunButton: boolean;
       runButtonLabel?: string;
     } | null,
-    target?: ReturnType<typeof getExportTarget>,
+    target: ReturnType<typeof getExportTarget> | undefined,
+    buttonId: string,
   ): void {
-    const banner = dom.exportShipCheckBanner;
     if (!banner) return;
     if (!stateInfo) {
       banner.classList.add("hidden");
@@ -178,7 +222,7 @@ export function createExportPopover(context: ExportPopoverContext) {
     if (stateInfo.showRunButton && target?.revision) {
       const btn = document.createElement("button");
       btn.type = "button";
-      btn.id = "btn-run-full-ship-check";
+      btn.id = buttonId;
       btn.className = "export-ship-check-btn";
       btn.disabled = fullShipCheckBusy;
       btn.textContent = fullShipCheckBusy
@@ -191,6 +235,48 @@ export function createExportPopover(context: ExportPopoverContext) {
       nodes.push(btn);
     }
     banner.replaceChildren(...nodes);
+  }
+
+  function renderShipCheckBannerState(
+    stateInfo: {
+      tone: "pass" | "warn" | "fail";
+      message: string;
+      showRunButton: boolean;
+      runButtonLabel?: string;
+    } | null,
+    target?: ReturnType<typeof getExportTarget>,
+  ): void {
+    renderBannerInto(dom.exportShipCheckBanner, stateInfo, target, "btn-run-full-ship-check");
+    renderBannerInto(
+      document.getElementById("cloud-publish-readiness-banner"),
+      stateInfo,
+      target,
+      "btn-cloud-run-full-ship-check",
+    );
+  }
+
+  function renderConfirmedTargetMeta(
+    metaEl: HTMLElement,
+    target: ReturnType<typeof getExportTarget>,
+    emptyKey: I18nKey,
+  ): void {
+    if (!target) {
+      localizedText(metaEl, emptyKey);
+      return;
+    }
+    metaEl.removeAttribute("data-i18n");
+    const revBadgeText = target.revision > 0 ? `v${target.revision}` : "未封存源码";
+    const badge = document.createElement("span");
+    badge.className = target.abSide ? "publish-target-badge is-ab" : "publish-target-badge";
+    badge.textContent = target.abSide
+      ? `${target.projectName} · ${revBadgeText} · ${target.abSide} 侧`
+      : `${target.projectName} · ${revBadgeText}`;
+    const detail = document.createElement("span");
+    detail.className = "publish-target-engine";
+    detail.textContent = target.abSide
+      ? ` · ${engineDisplayName(target.engineId)} · 当前导出 A/B 对比 ${target.abSide} 侧版本`
+      : ` · ${engineDisplayName(target.engineId)}`;
+    metaEl.replaceChildren(badge, detail);
   }
 
   function formatShipCheckFailMessage(reasons?: readonly string[]): string {
@@ -261,13 +347,13 @@ export function createExportPopover(context: ExportPopoverContext) {
     }
 
     renderShipCheckBannerState(
-      { tone: "pass", message: "✅ 已通过双视口发布体检，可直接在线分享", showRunButton: false },
+      { tone: "pass", message: "已通过双视口发布体检，可直接在线分享", showRunButton: false },
       target,
     );
     await context.projects.refreshSnapshot(target.scope.projectSessionId).catch(() => {});
     if (!current() || getExportTarget()?.revision !== target.revision) return;
     shell.updateStatusChrome();
-    shell.showToast("✅ 已通过双视口发布体检，可直接在线分享", 3600);
+    shell.showToast("已通过双视口发布体检，可直接在线分享", 3600);
   }
 
   function refreshExportShipReadiness(target: ReturnType<typeof getExportTarget>): void {
@@ -278,7 +364,7 @@ export function createExportPopover(context: ExportPopoverContext) {
     }
     const revKey = `${target.scope.projectSessionId}:${target.revision}`;
     const revRecord = snap.revisions.find((r) => r.revision === target.revision);
-    const revVerificationLevel = (revRecord as { verificationLevel?: string } | undefined)?.verificationLevel;
+    const revVerificationLevel = (revRecord as { verificationLevel?: string } | undefined)?.verificationLevel?.trim().toLowerCase();
     const localFailed = !shipCheckVerifiedKeys.has(revKey) && revVerificationLevel === "failed";
     const localFastTrack =
       !shipCheckVerifiedKeys.has(revKey) &&
@@ -287,6 +373,13 @@ export function createExportPopover(context: ExportPopoverContext) {
         revRecord?.verificationTrack === "fast_tweak" ||
         revVerificationLevel === "boot_smoke_only",
       );
+    const hasConfirmedFullEvidence =
+      shipCheckVerifiedKeys.has(revKey) ||
+      ((revVerificationLevel === "gameplay_verified" || revVerificationLevel === "full") && !revRecord?.needsFullShipCheck) ||
+      (revRecord?.verificationTrack === "full_gate" &&
+        !revRecord?.needsFullShipCheck &&
+        revVerificationLevel !== "failed" &&
+        revVerificationLevel !== "boot_smoke_only");
     const cachedFail = shipCheckFailureMessages.get(revKey);
     if (fullShipCheckBusy && shipCheckOwnerKey === revKey) {
       renderShipCheckBannerState(
@@ -305,12 +398,25 @@ export function createExportPopover(context: ExportPopoverContext) {
       );
     } else if (localFastTrack) {
       renderShipCheckBannerState(
-        { tone: "warn", message: "当前版本经快轨微调生成", showRunButton: true },
+        {
+          tone: "warn",
+          message: "当前版本经快轨微调生成（仅快速冒烟检查，建议发布前全量体检）",
+          showRunButton: true,
+        },
+        target,
+      );
+    } else if (hasConfirmedFullEvidence) {
+      renderShipCheckBannerState(
+        { tone: "pass", message: "已通过双视口发布体检，可直接在线分享", showRunButton: false },
         target,
       );
     } else {
       renderShipCheckBannerState(
-        { tone: "pass", message: "✅ 已通过双视口发布体检，可直接在线分享", showRunButton: false },
+        {
+          tone: "warn",
+          message: "当前版本尚未完成发布前全量体检，建议先运行检查后再公开发布",
+          showRunButton: true,
+        },
         target,
       );
     }
@@ -325,16 +431,41 @@ export function createExportPopover(context: ExportPopoverContext) {
       .then((summary) => {
         if (!current() || getExportTarget()?.revision !== target.revision) return;
         if (fullShipCheckBusy && shipCheckOwnerKey === revKey) return;
-        if (summary.readiness.recommendsFullShipCheck) {
+        const readinessStatus = summary.readiness.status;
+        if (readinessStatus === "failed") {
           shipCheckVerifiedKeys.delete(revKey);
-          const isFail = summary.readiness.status === "failed" || !summary.readiness.readyForInstantShare;
+          const failMessage =
+            shipCheckFailureMessages.get(revKey) ??
+            formatShipCheckFailMessage(summary.readiness.reasonZh ? [summary.readiness.reasonZh] : undefined);
+          renderShipCheckBannerState(
+            {
+              tone: "fail",
+              message: failMessage,
+              showRunButton: true,
+              runButtonLabel: "重试发布前全量体检",
+            },
+            target,
+          );
+        } else if (readinessStatus === "unverified") {
+          shipCheckVerifiedKeys.delete(revKey);
+          renderShipCheckBannerState(
+            {
+              tone: "warn",
+              message: summary.readiness.reasonZh || "尚未记录当前版本的试玩验收证据，建议先运行发布前全量体检",
+              showRunButton: true,
+            },
+            target,
+          );
+        } else if (summary.readiness.recommendsFullShipCheck) {
+          shipCheckVerifiedKeys.delete(revKey);
+          const isFail = !summary.readiness.readyForInstantShare;
           const failMessage =
             shipCheckFailureMessages.get(revKey) ??
             formatShipCheckFailMessage(summary.readiness.reasonZh ? [summary.readiness.reasonZh] : undefined);
           renderShipCheckBannerState(
             {
               tone: isFail ? "fail" : "warn",
-              message: isFail ? failMessage : "当前版本经快轨微调生成",
+              message: isFail ? failMessage : "当前版本经快轨微调生成（仅快速冒烟检查，建议发布前全量体检）",
               showRunButton: true,
               ...(isFail ? { runButtonLabel: "重试发布前全量体检" } : {}),
             },
@@ -344,7 +475,7 @@ export function createExportPopover(context: ExportPopoverContext) {
           shipCheckVerifiedKeys.add(revKey);
           shipCheckFailureMessages.delete(revKey);
           renderShipCheckBannerState(
-            { tone: "pass", message: "✅ 已通过双视口发布体检，可直接在线分享", showRunButton: false },
+            { tone: "pass", message: "已通过双视口发布体检，可直接在线分享", showRunButton: false },
             target,
           );
         }
@@ -370,8 +501,8 @@ export function createExportPopover(context: ExportPopoverContext) {
     dom.btnExportItchZip.disabled = !canExportBuilt;
     dom.btnExportSingleHtml.disabled = !canExportBuilt || isGodot;
     dom.exportSingleHtmlSub.textContent = isGodot
-      ? "Godot 4 项目请使用下方 itch.io ZIP"
-      : "用浏览器打开即可离线试玩（Phaser / Three.js）";
+      ? "含 Godot WASM / PCK 请改用下方网页发布包 (.zip) · 单文件上限 24 MiB"
+      : "上限 24 MiB · 若含 Godot WASM / PCK 请改用网页发布包 .zip";
     dom.btnExportMraidHtml.disabled = !canExportBuilt || isGodot;
     dom.exportMraidCtaInput.disabled = !canExportBuilt || isGodot;
     dom.exportMraidHtmlSub.textContent = isGodot
@@ -409,8 +540,13 @@ export function createExportPopover(context: ExportPopoverContext) {
   }
 
   function renderExportFactoryProfileMeta(): void {
+    const creatorMode = isCreatorUiMode();
+    syncSelectDevOnlyOptions(dom.selExportFactoryTarget, creatorMode);
+    if (creatorMode && PLAYABLE_AD_TARGET_IDS.has(dom.selExportFactoryTarget.value)) {
+      dom.selExportFactoryTarget.value = "itch-zip";
+    }
     dom.selExportFactoryTarget.disabled = exportFactoryBusy;
-    const targetId = dom.selExportFactoryTarget.value || "mraid";
+    const targetId = dom.selExportFactoryTarget.value || (creatorMode ? "itch-zip" : "mraid");
     const profile = exportProfiles.get(targetId) ?? FALLBACK_EXPORT_PROFILES[0]!;
     const target = getExportTarget();
     const isGodot = target?.engineId === "godot-4";
@@ -490,8 +626,7 @@ export function createExportPopover(context: ExportPopoverContext) {
     dom.exportPopover.classList.remove("open");
     const target = getExportTarget();
     const snap = projectState.snapshot;
-    localizedText(dom.exportFactoryTargetMeta, target ? "export.targetLabel" : "export.noRevision",
-      target ? { target: target.label, engine: engineDisplayName(target.engineId) } : undefined);
+    renderConfirmedTargetMeta(dom.exportFactoryTargetMeta, target, "export.noRevision");
     if (snap) {
       dom.selExportFactoryOrientation.value = isPortraitSkeleton(projectState.engineCatalog, snap.project.skeletonId) ? "portrait" : "landscape";
       if (!dom.inpGodotDesktopAppName.value.trim()) {
@@ -747,6 +882,11 @@ export function createExportPopover(context: ExportPopoverContext) {
   }
 
   function renderCloudPublishForm(): void {
+    const creatorMode = isCreatorUiMode();
+    syncSelectDevOnlyOptions(dom.selCloudProvider, creatorMode);
+    if (creatorMode && dom.selCloudProvider.value === "s3-r2") {
+      dom.selCloudProvider.value = "cloudflare-pages";
+    }
     const providerId = (dom.selCloudProvider.value || "cloudflare-pages") as CloudProviderId;
     dom.cloudFieldsCloudflare.classList.toggle("hidden", providerId !== "cloudflare-pages");
     dom.cloudFieldsS3.classList.toggle("hidden", providerId !== "s3-r2");
@@ -768,6 +908,7 @@ export function createExportPopover(context: ExportPopoverContext) {
     const configured = configuredDeployProviders.has(providerId);
     localizedText(dom.cloudSecretBadge, configured ? "cloud.credentialSaved" : "cloud.notConfigured");
     dom.cloudSecretBadge.classList.toggle("is-ready", configured);
+    syncCloudflareTechDetails(false);
     dom.selCloudProvider.disabled = cloudPublishBusy;
     dom.btnCloudDeleteSecret.disabled = !configured || cloudPublishBusy;
     dom.btnCloudSaveSecret.disabled = cloudPublishBusy;
@@ -776,13 +917,29 @@ export function createExportPopover(context: ExportPopoverContext) {
       dom.chkCloudVerifyLive.checked ? "cloud.publishVerify" : "cloud.publish");
   }
 
+  function syncCloudflareTechDetails(autoToggleOpen: boolean): void {
+    const details = document.getElementById("cloud-cf-tech-details") as HTMLDetailsElement | null;
+    const badge = document.getElementById("cloud-cf-tech-badge");
+    const hasAccountId = Boolean(dom.inpCfAccountId.value.trim());
+    const hasToken = configuredDeployProviders.has("cloudflare-pages");
+    const cfConfigured = hasAccountId && hasToken;
+    if (badge) {
+      badge.textContent = cfConfigured ? "已配置" : hasAccountId ? "待保存令牌" : "首次需填写";
+      badge.classList.toggle("is-ready", cfConfigured);
+    }
+    if (details && autoToggleOpen) {
+      details.open = !cfConfigured;
+    }
+  }
+
   async function refreshCloudConfiguredProviders(): Promise<void> {
-    const current = beginExportRequest("cloud");
+    const current = beginExportRequest("cloudSecrets");
     try {
       const list = await desktop.listDeploySecrets();
       if (!current()) return;
       configuredDeployProviders = new Set(list);
       renderCloudPublishForm();
+      syncCloudflareTechDetails(true);
     } catch {
       // ignore
     }
@@ -791,24 +948,43 @@ export function createExportPopover(context: ExportPopoverContext) {
   function openCloudPublishModal(): void {
     dom.exportPopover.classList.remove("open");
     const target = getExportTarget();
-    localizedText(dom.cloudPublishTargetMeta, target ? "cloud.targetLabel" : "cloud.noRevision",
-      target ? { target: target.label, engine: engineDisplayName(target.engineId) } : undefined);
+    renderConfirmedTargetMeta(dom.cloudPublishTargetMeta, target, "cloud.noRevision");
+    refreshExportShipReadiness(target);
     if (target && !dom.inpCfProjectName.value.trim()) {
       dom.inpCfProjectName.value = target.slug.slice(0, 56);
     }
     dom.inpCloudSecret.value = "";
-    localizedText(dom.cloudPublishStatus, "app.ready");
-    dom.cloudPublishResult.classList.add("hidden");
-    dom.cloudPublishResult.replaceChildren();
+    const activeSessionId = projectState.snapshot?.projectSessionId;
+    const liveUpload = cloudUploadInFlight && cloudUploadInFlight.sessionId === activeSessionId ? cloudUploadInFlight : null;
+    if (liveUpload) {
+      dom.selCloudProvider.value = liveUpload.providerId;
+      cloudPublishBusy = true;
+      localizedText(dom.cloudPublishStatus, liveUpload.statusKey);
+      if (dom.cloudPublishResult.childElementCount === 0) {
+        dom.cloudPublishResult.classList.remove("hidden");
+        dom.cloudPublishResult.replaceChildren(
+          createCheckRow("warn", "LIVE", "", { key: liveUpload.statusKey }),
+        );
+      } else {
+        dom.cloudPublishResult.classList.remove("hidden");
+      }
+    } else {
+      localizedText(dom.cloudPublishStatus, "app.ready");
+      dom.cloudPublishResult.classList.add("hidden");
+      dom.cloudPublishResult.replaceChildren();
+    }
     renderCloudPublishForm();
+    syncCloudflareTechDetails(true);
     dom.cloudPublishModal.classList.add("open");
     dom.cloudPublishModal.setAttribute("aria-hidden", "false");
     void refreshCloudConfiguredProviders();
   }
 
   function closeCloudPublishModal(): void {
-    requests.cloud++;
-    cloudPublishBusy = false;
+    requests.cloudSecrets++;
+    if (!cloudUploadInFlight) {
+      cloudPublishBusy = false;
+    }
     dom.cloudPublishModal.classList.remove("open");
     dom.cloudPublishModal.setAttribute("aria-hidden", "true");
     dom.inpCloudSecret.value = "";
@@ -845,11 +1021,12 @@ export function createExportPopover(context: ExportPopoverContext) {
       dom.inpCloudSecret.focus();
       return;
     }
-    const current = beginExportRequest("cloud");
+    const current = beginExportRequest("cloudSecrets");
     cloudPublishBusy = true;
     renderCloudPublishForm();
     try {
       if (await saveCloudProviderSecretIfEntered(providerId, current)) {
+        syncCloudflareTechDetails(true);
         shell.showToast(context.settings.t("cloud.savedSecret", { provider: providerId }));
       }
     } catch (err) {
@@ -862,7 +1039,7 @@ export function createExportPopover(context: ExportPopoverContext) {
   async function handleDeleteCloudSecret(): Promise<void> {
     const providerId = dom.selCloudProvider.value as CloudProviderId;
     if (providerId === "byo-zip" || cloudPublishBusy) return;
-    const current = beginExportRequest("cloud");
+    const current = beginExportRequest("cloudSecrets");
     cloudPublishBusy = true;
     renderCloudPublishForm();
     try {
@@ -870,6 +1047,7 @@ export function createExportPopover(context: ExportPopoverContext) {
       if (!current()) return;
       configuredDeployProviders = new Set(res.configuredProviders);
       dom.inpCloudSecret.value = "";
+      syncCloudflareTechDetails(true);
       shell.showToast(context.settings.t("cloud.deletedSecret", { provider: providerId }));
     } catch (err) {
       if (current()) shell.showToast(context.settings.t("cloud.deleteError", { error: String(err) }), 4200);
@@ -902,6 +1080,13 @@ export function createExportPopover(context: ExportPopoverContext) {
       const accountId = dom.inpCfAccountId.value.trim();
       const projectName = dom.inpCfProjectName.value.trim();
       if (!accountId || !projectName) {
+        if (!accountId) {
+          const details = document.getElementById("cloud-cf-tech-details") as HTMLDetailsElement | null;
+          if (details) details.open = true;
+          dom.inpCfAccountId.focus();
+        } else {
+          dom.inpCfProjectName.focus();
+        }
         shell.showToast(t("cloud.cfFields"));
         return;
       }
@@ -939,10 +1124,19 @@ export function createExportPopover(context: ExportPopoverContext) {
       if (dom.inpByoPlannedUrl.value.trim()) config.plannedLiveUrl = dom.inpByoPlannedUrl.value.trim();
     }
 
-    const current = beginExportRequest("cloud");
+    const current = beginExportRequest("cloudPublish");
     const verifyLive = providerId !== "byo-zip" && dom.chkCloudVerifyLive.checked;
+    const statusKey: I18nKey = providerId === "byo-zip" ? "cloud.packageNow" : verifyLive ? "cloud.verifyNow" : "cloud.uploadNow";
     cloudPublishBusy = true;
-    localizedText(dom.cloudPublishStatus, providerId === "byo-zip" ? "cloud.packageNow" : verifyLive ? "cloud.verifyNow" : "cloud.uploadNow");
+    cloudUploadInFlight = {
+      sessionId: target.scope.projectSessionId,
+      revision: target.revision,
+      providerId,
+      statusKey,
+    };
+    localizedText(dom.cloudPublishStatus, statusKey);
+    dom.cloudPublishResult.classList.remove("hidden");
+    dom.cloudPublishResult.replaceChildren(createCheckRow("warn", "LIVE", "", { key: statusKey }));
     renderCloudPublishForm();
     try {
       if (providerId === "byo-zip") {
@@ -950,6 +1144,8 @@ export function createExportPopover(context: ExportPopoverContext) {
         if (!current()) return;
         if (picked.canceled) {
           localizedText(dom.cloudPublishStatus, "app.ready");
+          dom.cloudPublishResult.classList.add("hidden");
+          dom.cloudPublishResult.replaceChildren();
           return;
         }
         outZipPath = picked.path;
@@ -1093,7 +1289,10 @@ export function createExportPopover(context: ExportPopoverContext) {
       dom.cloudPublishResult.replaceChildren(createCheckRow("fail", "FAIL", msg));
       shell.showToast(t("cloud.error", { error: msg }), 4200);
     } finally {
-      if (current()) finishCloudOperation();
+      if (current()) {
+        cloudUploadInFlight = null;
+        finishCloudOperation();
+      }
     }
   }
 
@@ -1224,7 +1423,8 @@ export function createExportPopover(context: ExportPopoverContext) {
       if (e.target === dom.cloudPublishModal) closeCloudPublishModal();
     });
     dom.selCloudProvider.addEventListener("change", () => {
-      requests.cloud++;
+      if (cloudUploadInFlight) return;
+      requests.cloudSecrets++;
       dom.inpCloudSecret.value = "";
       dom.cloudPublishResult.classList.add("hidden");
       dom.cloudPublishResult.replaceChildren();
@@ -1232,6 +1432,7 @@ export function createExportPopover(context: ExportPopoverContext) {
       renderCloudPublishForm();
       void refreshCloudConfiguredProviders();
     });
+    dom.inpCfAccountId.addEventListener("input", () => syncCloudflareTechDetails(false));
     dom.chkCloudVerifyLive.addEventListener("change", renderCloudPublishForm);
     dom.btnCloudSaveSecret.addEventListener("click", () => void handleSaveCloudSecret());
     dom.btnCloudDeleteSecret.addEventListener("click", () => void handleDeleteCloudSecret());

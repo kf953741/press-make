@@ -54,6 +54,7 @@ export interface StreamNote {
   failedIntent?: string;
   aiErrorDiagnosis?: AiRequestErrorDiagnosis;
   retryAction?: () => void;
+  resumeAction?: () => void;
   timeline?: TurnTimelineStep[];
   timelineDurationSec?: number;
   timelineStatus?: "done" | "error" | "cancelled";
@@ -149,8 +150,14 @@ export function createWorkbenchState() {
     turn: {
       activeTurnPhase: null as string | null,
       activeTurnToken: null as string | null,
+      activeAttemptId: null as string | null,
       activeTurnStartedAtMs: null as number | null,
       lastActivityAtMs: null as number | null,
+      liveWaitState: null as {
+        state: "quiet" | "extended";
+        phase: "provider" | "tool" | "approval";
+        silentForMs: number;
+      } | null,
       liveProgressTimerId: null as number | null,
       activeTurnCancelledLocally: false,
       liveStreamText: "",

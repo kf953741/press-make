@@ -223,12 +223,13 @@ it("binds skill drafts and Art Style Bible fields to the current project/session
     await page.locator("#btn-close-skills-modal").click();
 
     await page.locator('[data-tab="assets"]').click();
-    expect(await page.locator("#assets-cat-pills [data-assets-cat='all']").getAttribute("aria-selected")).toBe("true");
+    expect(await page.locator("#assets-cat-pills [data-assets-cat='visual']").getAttribute("aria-selected")).toBe("true");
     await page.locator("#assets-cat-pills [data-assets-cat='audio']").click();
     expect(await page.locator("#assets-art-bible-section").isVisible()).toBe(false);
     expect(await page.locator("#assets-sfx-section").isVisible()).toBe(true);
-    await page.locator("#assets-cat-pills [data-assets-cat='all']").click();
+    await page.locator("#assets-cat-pills [data-assets-cat='visual']").click();
     expect(await page.locator("#assets-art-bible-section").isVisible()).toBe(true);
+    await page.locator("#art-bible-details summary").click();
     await page.locator("#btn-mode-plan").click();
     expect(await page.locator("#composer-plan-banner").isVisible()).toBe(true);
     await page.locator("#btn-mode-execute").click();

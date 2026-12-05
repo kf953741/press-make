@@ -457,19 +457,19 @@ it("keeps More and active recording fully visible at 960px and updates native ge
   page.setDefaultTimeout(6000);
   try {
     await startFixture(page);
-    const withinToolbar = (selector: string) => page.locator(selector).evaluate((button) => {
+    const withinStageHud = (selector: string) => page.locator(selector).evaluate((button) => {
       const rect = button.getBoundingClientRect();
-      const bar = document.querySelector(".stage-tabs-bar")!.getBoundingClientRect();
-      return rect.width > 0 && rect.left >= bar.left && rect.right <= Math.min(bar.right, innerWidth) &&
-        rect.top >= bar.top && rect.bottom <= bar.bottom;
+      const hud = document.getElementById("stage-floating-hud")!.getBoundingClientRect();
+      return rect.width > 0 && rect.left >= hud.left && rect.right <= Math.min(hud.right, innerWidth) &&
+        rect.top >= hud.top && rect.bottom <= hud.bottom;
     });
-    expect(await withinToolbar("#btn-stage-more")).toBe(true);
+    expect(await withinStageHud("#btn-stage-more")).toBe(true);
     await page.locator("#btn-stage-more").click();
     await page.screenshot();
     await page.locator("#btn-record-clip").click();
-    await page.locator(".stage-icons #btn-record-clip.is-recording").waitFor();
-    expect(await withinToolbar("#btn-stage-more")).toBe(true);
-    expect(await withinToolbar("#btn-record-clip")).toBe(true);
+    await page.locator("#stage-floating-hud #btn-record-clip.is-recording").waitFor();
+    expect(await withinStageHud("#btn-stage-more")).toBe(true);
+    expect(await withinStageHud("#btn-record-clip")).toBe(true);
     await page.waitForFunction(() => Boolean((window as unknown as TestWindow).qa.nativeRects[0]));
     await page.setViewportSize({ width: 1030, height: 780 });
     await page.waitForFunction(() => {

@@ -15,8 +15,8 @@ import { renderSafeMarkdown } from "./markdown.js";
 import type { SettingsModalTab } from "./settings-modal.js";
 import type { StreamNote, TurnTimelineStep } from "./state.js";
 import { applyStarterPrompt, resolveStarterPromptRecipes } from "./template-catalog.js";
-import { buildFailureDiagnosisRepairPayload } from "./turn-diagnosis.js";
-import type { StudioProjectSnapshot } from "./types.js";
+import { buildFailureDiagnosisRepairPayload, buildFriendlyDiagnosisItems, humanizeDiagnosisItemZh } from "./turn-diagnosis.js";
+import type { RevisionEvidenceResponse, StudioProjectSnapshot } from "./types.js";
 
 type StreamViewContext = Pick<WorkbenchAppContext,
   "assets" | "desktop" | "dom" | "preview" | "projects" | "revisions" | "settings" | "shell" | "stage"
@@ -119,6 +119,8 @@ export function createStreamView(context: StreamViewContext) {
     liveTimelineFollowBottom: true,
     liveTimelineScrollTop: 0,
     expandedTimelineNoteIds: new Set<string>(),
+    expandedTurnVerifyNoteIds: new Set<string>(),
+    turnVerifyEvidenceCache: new Map<string, RevisionEvidenceResponse>(),
     staleFailureAttemptIds: new Set<string>(),
     questionnaireAnswersById: new Map<string, Record<string, string | string[]>>(),
     submittedQuestionnaireIds: new Set<string>(),
@@ -144,6 +146,7 @@ export function createStreamView(context: StreamViewContext) {
         | "failedIntent"
         | "aiErrorDiagnosis"
         | "retryAction"
+        | "resumeAction"
         | "timeline"
         | "timelineDurationSec"
         | "timelineStatus"
@@ -559,21 +562,37 @@ export function createStreamView(context: StreamViewContext) {
         : diagnosis.stage === "build"
           ? "构建编译失败"
           : "试玩验收未通过";
+    const safeBadge = document.createElement("span");
+    safeBadge.className = "failure-safe-badge";
+    safeBadge.textContent = "已安全保留上一可玩版本";
     const headline = document.createElement("strong");
     headline.className = "failure-diag-headline";
-    headline.textContent = diagnosis.headlineZh;
-    head.append(stageBadge, headline);
+    headline.textContent =
+      diagnosis.headlineZh?.trim() ||
+      (diagnosis.stage === "build"
+        ? "这一版代码构建未通过"
+        : diagnosis.stage === "validation"
+          ? "这一版项目配置校验未通过"
+          : "这一版试玩验收未通过");
+    head.append(stageBadge, safeBadge, headline);
     card.appendChild(head);
 
+    const rawSummary = diagnosis.summaryZh?.trim() ?? "";
+    const summaryText =
+      rawSummary && /[\u4e00-\u9fff]/.test(rawSummary) && !/^\[(?:Gate|PageError|ConsoleError)\]/i.test(rawSummary)
+        ? rawSummary
+        : (rawSummary ? humanizeDiagnosisItemZh(rawSummary) : "") ||
+          "本轮改动暂未通过自动检查，上一可玩版本已安全保留，可点击下方按钮让 AI 自动修复。";
     const summary = document.createElement("div");
     summary.className = "failure-diag-summary";
-    summary.textContent = diagnosis.summaryZh;
+    summary.textContent = summaryText;
     card.appendChild(summary);
 
-    if (diagnosis.itemsZh.length > 0) {
+    const friendlyItems = buildFriendlyDiagnosisItems(diagnosis);
+    if (friendlyItems.length > 0) {
       const ul = document.createElement("ul");
       ul.className = "failure-diag-list";
-      for (const item of diagnosis.itemsZh) {
+      for (const item of friendlyItems) {
         const li = document.createElement("li");
         li.textContent = item;
         ul.appendChild(li);
@@ -606,16 +625,27 @@ export function createStreamView(context: StreamViewContext) {
       card.appendChild(grid);
     }
 
-    const rawLines = [
-      ...diagnosis.rawReasons.map((r) => `[Gate] ${r}`),
-      ...diagnosis.pageErrors.map((e) => `[PageError] ${e}`),
-      ...diagnosis.consoleErrors.map((e) => `[ConsoleError] ${e}`),
-    ];
+    const rawSeen = new Set<string>();
+    const rawLines: string[] = [];
+    const pushRawLine = (prefix: string, raw: string) => {
+      const trimmed = raw.trim();
+      if (!trimmed) return;
+      const formatted = /^\[(?:Gate|PageError|ConsoleError|Build|Validation)\]/i.test(trimmed)
+        ? trimmed
+        : `${prefix} ${trimmed}`;
+      if (rawSeen.has(formatted)) return;
+      rawSeen.add(formatted);
+      rawLines.push(formatted);
+    };
+    for (const r of diagnosis.rawReasons) pushRawLine("[Gate]", r);
+    for (const e of diagnosis.pageErrors) pushRawLine("[PageError]", e);
+    for (const e of diagnosis.consoleErrors) pushRawLine("[ConsoleError]", e);
     if (rawLines.length > 0) {
       const details = document.createElement("details");
       details.className = "failure-raw-details";
+      details.open = false;
       const sum = document.createElement("summary");
-      sum.textContent = `展开原始门禁原因与运行期报错（${rawLines.length} 条）`;
+      sum.textContent = `查看技术详情（${rawLines.length} 条原始日志）`;
       const pre = document.createElement("pre");
       pre.className = "failure-raw-pre";
       pre.textContent = rawLines.join("\n");
@@ -697,6 +727,15 @@ export function createStreamView(context: StreamViewContext) {
         ...(s.claudeCode?.modelId ? { modelId: s.claudeCode.modelId } : {}),
       };
     }
+    if (s.activeEngine === "acp-cli") {
+      const agentId = s.acp?.activeAgentId || "antigravity";
+      const agentCfg = s.acp?.agents?.[agentId];
+      return {
+        engine: "acp-cli",
+        providerId: agentId === "antigravity" ? "antigravity-cli" : agentId,
+        ...(agentCfg?.modelId ? { modelId: agentCfg.modelId } : {}),
+      };
+    }
     return {
       engine: "pi-byok",
       providerId: s.byok.providerId,
@@ -730,6 +769,7 @@ export function createStreamView(context: StreamViewContext) {
   function createAiErrorDiagnosisCardElement(
     diag: AiRequestErrorDiagnosis,
     onRetry?: () => void,
+    onResume?: () => void,
   ): HTMLElement {
     const card = document.createElement("div");
     card.className = "ai-error-card";
@@ -738,7 +778,10 @@ export function createStreamView(context: StreamViewContext) {
     head.className = "ai-error-head";
     const badge = document.createElement("span");
     badge.className = "ai-error-badge";
-    badge.textContent = getAiErrorCategoryLabelZh(diag.category);
+    badge.textContent =
+      diag.category === "network" && /超时/.test(diag.titleZh)
+        ? "响应超时"
+        : getAiErrorCategoryLabelZh(diag.category);
     const title = document.createElement("strong");
     title.className = "ai-error-title";
     title.textContent = diag.titleZh;
@@ -776,7 +819,7 @@ export function createStreamView(context: StreamViewContext) {
           ? "打开「服务商」设置"
           : diag.suggestedSettingsTab === "godot"
             ? "打开 Godot 设置"
-            : "打开「Agent」设置";
+            : "打开「对话大脑」设置";
       settingsBtn.addEventListener("click", () => {
         const target: SettingsModalTab =
           diag.suggestedSettingsTab === "godot" ? "godot-4" : diag.suggestedSettingsTab!;
@@ -794,6 +837,15 @@ export function createStreamView(context: StreamViewContext) {
         void context.turns.handleCompactChatSession();
       });
       actions.appendChild(compactBtn);
+    }
+    if (onResume) {
+      const resumeBtn = document.createElement("button");
+      resumeBtn.type = "button";
+      resumeBtn.className = "primary-btn";
+      resumeBtn.textContent = "继续上次进度";
+      resumeBtn.disabled = shell.isAnyWriteRunning();
+      resumeBtn.addEventListener("click", onResume);
+      actions.appendChild(resumeBtn);
     }
     if (onRetry) {
       const retryBtn = document.createElement("button");
@@ -840,9 +892,38 @@ export function createStreamView(context: StreamViewContext) {
     timelineTimer?: HTMLSpanElement;
     timelineCount?: HTMLSpanElement;
     timelineChev?: HTMLSpanElement;
+    timelineWait?: HTMLDivElement;
     timelineBody?: HTMLDivElement;
     syncingTimelineScroll?: boolean;
   } | null = null;
+
+  function formatAgentWaitLabel(wait: NonNullable<typeof turnState.liveWaitState>): string {
+    if (wait.state === "extended") {
+      if (wait.phase === "tool") return "当前工具耗时较长，仍在运行中";
+      if (wait.phase === "approval") return "等待本机权限确认耗时较长";
+      return "这一步耗时较长，仍在等待结果";
+    }
+    if (wait.phase === "tool") return "工具仍在运行中，正在等待返回…";
+    if (wait.phase === "approval") return "正在等待本机权限确认…";
+    return "正在等待 AI 返回，可能在生成代码或工具参数…";
+  }
+
+  function syncLiveWaitBanner(live: NonNullable<typeof liveAssistant>): void {
+    const el = live.timelineWait;
+    if (!el) return;
+    const wait = turnState.liveWaitState;
+    if (!wait) {
+      el.hidden = true;
+      el.classList.remove("is-extended");
+      el.textContent = "";
+      return;
+    }
+    el.hidden = false;
+    el.classList.toggle("is-extended", wait.state === "extended");
+    el.dataset.waitState = wait.state;
+    el.dataset.waitPhase = wait.phase;
+    el.textContent = formatAgentWaitLabel(wait);
+  }
 
   function isChatNearBottom(): boolean {
     const chat = dom.chatScroll;
@@ -901,6 +982,10 @@ export function createStreamView(context: StreamViewContext) {
       renderLiveStream("timeline");
     });
 
+    const waitEl = document.createElement("div");
+    waitEl.className = "timeline-wait-banner";
+    waitEl.hidden = true;
+
     const body = document.createElement("div");
     body.className = "timeline-body";
     body.hidden = true;
@@ -914,7 +999,7 @@ export function createStreamView(context: StreamViewContext) {
       { passive: true },
     );
 
-    timeline.append(head, body);
+    timeline.append(head, waitEl, body);
     live.card.prepend(timeline);
     live.timeline = timeline;
     live.timelineHead = head;
@@ -922,10 +1007,11 @@ export function createStreamView(context: StreamViewContext) {
     live.timelineTimer = timerEl;
     live.timelineCount = countEl;
     live.timelineChev = chev;
+    live.timelineWait = waitEl;
     live.timelineBody = body;
   }
 
-  function renderLiveStream(update: "all" | "timeline" | "text" | "tick" = "all"): void {
+  function renderLiveStream(update: "all" | "timeline" | "text" | "tick" | "wait" = "all"): void {
     if (!turnState.isMutatingTurn || (!turnState.liveStreamText && !turnState.liveTimeline.length && !turnState.liveStreamSteps.length)) {
       liveAssistant?.card.remove();
       liveAssistant = null;
@@ -952,6 +1038,11 @@ export function createStreamView(context: StreamViewContext) {
     if (update === "tick" && live.timeline && live.timelineTimer) {
       live.timelineTimer.textContent = formatLiveTimerWithActivity(elapsedSec);
       if (reattached) syncLiveTimelineBodyScroll(live);
+      return;
+    }
+
+    if (update === "wait" && live.timeline && live.timelineWait) {
+      syncLiveWaitBanner(live);
       return;
     }
 
@@ -991,6 +1082,7 @@ export function createStreamView(context: StreamViewContext) {
       live.timelineTimer!.textContent = formatLiveTimerWithActivity(elapsedSec);
       live.timelineCount!.textContent = `${timelineSteps.length} 步`;
       live.timelineChev!.textContent = localState.liveTimelineExpanded ? "▾" : "▸";
+      syncLiveWaitBanner(live);
 
       const showBody = localState.liveTimelineExpanded && timelineSteps.length > 0;
       body.hidden = !showBody;
@@ -1014,6 +1106,181 @@ export function createStreamView(context: StreamViewContext) {
       live.prose.textContent = turnState.liveStreamText;
     }
     if (follow) dom.chatScroll.scrollTop = dom.chatScroll.scrollHeight;
+  }
+
+  function populateProofDrawer(
+    drawer: HTMLElement,
+    snap: StudioProjectSnapshot,
+    rev: StudioProjectSnapshot["revisions"][number],
+    cached: RevisionEvidenceResponse | undefined,
+  ): void {
+    if (!cached) {
+      const loading = document.createElement("div");
+      loading.className = "agent-muted";
+      loading.textContent = "正在加载试玩截图…";
+      drawer.appendChild(loading);
+      return;
+    }
+    const proof = summarizeRevisionEvidence(cached.evidence);
+    const thumbs = document.createElement("div");
+    thumbs.className = "proof-thumbs";
+    const playableFrames = selectPlayableEvidenceFrames(cached.frames);
+    const displayed = playableFrames.length
+      ? playableFrames.map((f) => ({ label: evidenceFrameLabel(f.name), dataUrl: f.dataUrl }))
+      : context.revisions.selectFourEvidenceFrames(cached.frames);
+    for (const frame of [...displayed, ...auditedActionEvidenceFrames(cached)]) {
+      const box = document.createElement("button");
+      box.type = "button";
+      box.className = "pthumb";
+      box.setAttribute("aria-label", "放大 " + frame.label);
+      const img = document.createElement("img");
+      img.src = frame.dataUrl;
+      img.alt = "";
+      const cap = document.createElement("span");
+      cap.textContent = frame.label;
+      box.append(img, cap);
+      const draftFeedback = rev.revision !== snap.pointers.previewRev ? undefined : () => {
+        if (!shell.isCurrentWorkspaceRevision(snap)) {
+          shell.showToast("当前试玩版本已变更，请打开最新版本的试玩帧。");
+          return;
+        }
+        const attachment = context.turns.addComposerDataUrlAttachment(
+          frame.dataUrl, `v${rev.revision}-${frame.label}.png`,
+        );
+        if (!attachment.ok) {
+          shell.showToast(attachment.reason);
+          return;
+        }
+        context.assets.closeAssetLightbox();
+        if (dom.composerInput.value.trim()) dom.composerInput.focus();
+        else context.turns.setComposerPromptText(
+          `请看附件中 v${rev.revision} 的「${frame.label}」这帧。保留原有玩法；我实际遇到的问题是：`,
+        );
+      };
+      box.addEventListener("click", () => {
+        context.assets.openInspectionLightbox(
+          `v${rev.revision} · ${frame.label}`, "自动试玩原图 · 手机为模拟触控",
+          frame.dataUrl, box, draftFeedback,
+        );
+      });
+      thumbs.appendChild(box);
+    }
+    drawer.appendChild(thumbs);
+
+    const meta = document.createElement("div");
+    meta.className = "proof-meta";
+    const passed = cached.evidence.assertions.filter((a) => a.passed).length;
+    const total = cached.evidence.assertions.length;
+    const leftTxt = document.createElement("span");
+    leftTxt.textContent = `自动断言 ${passed}/${total} · ${cached.frames.length} 帧 · 点击看原图`;
+    meta.append(leftTxt);
+    if (proof.qualityGaps.length) {
+      const gaps = document.createElement("p");
+      gaps.className = "agent-muted";
+      gaps.textContent = "待验证：" + proof.qualityGaps.join("、");
+      drawer.appendChild(gaps);
+    }
+    const probe = cached.evidence.experienceProbe;
+    if (probe) {
+      const intent = document.createElement("p");
+      intent.textContent = probe.action + " · " + probe.expected;
+      drawer.appendChild(intent);
+    }
+    if (playableFrames.length && rev.revision === snap.pointers.previewRev) {
+      const polish = document.createElement("button");
+      polish.className = "outline-btn";
+      polish.textContent = "用试玩画面打磨";
+      polish.disabled = shell.isAnyWriteRunning() || shell.isSyncPendingSnapshot(snap);
+      polish.addEventListener("click", () => {
+        if (!shell.isCurrentWorkspaceRevision(snap) || shell.isAnyWriteRunning()) return;
+        const userAttachments = playableFrames.map((frame, index) => ({
+          id: "proof-v" + rev.revision + "-" + index, name: frame.name, mediaType: "image/png" as const, dataUrl: frame.dataUrl,
+        }));
+        const prompt = buildPlaytestPolishPrompt(cached.evidence, playableFrames);
+        void context.turns.runAiAgentTurn(prompt, {
+          userAttachments, onStarted: () => addNote("user", "用试玩画面打磨 v" + rev.revision, { userAttachments }),
+        });
+      });
+      meta.append(polish);
+    }
+    drawer.appendChild(meta);
+  }
+
+  type VerifyPillStatus = "passed" | "unchecked" | "failed";
+
+  function resolveVerifyPillState(
+    rev: StudioProjectSnapshot["revisions"][number],
+    evidence: RevisionEvidenceResponse | undefined,
+  ): { label: string; status: VerifyPillStatus } {
+    const reusedSuffix = rev.artifactSourceRev ? "（沿用）" : "";
+    const ev = evidence?.evidence;
+    if (ev) {
+      const proof = summarizeRevisionEvidence(ev);
+      const hasMandatoryFailure = Array.isArray(ev.assertions) && ev.assertions.some((a) => a.mandatory && !a.passed);
+      const hasRuntimeError = (ev.pageErrors?.length ?? 0) > 0 || (ev.consoleErrors?.length ?? 0) > 0;
+      if (ev.verificationLevel === "failed" || ev.promotable === false || hasMandatoryFailure || hasRuntimeError) {
+        return { label: "自动检查未通过", status: "failed" };
+      }
+      if (ev.verificationLevel === "boot_smoke_only") {
+        return { label: `仅启动检查通过${reusedSuffix}`, status: "passed" };
+      }
+      if (ev.verificationLevel === "gameplay_verified") {
+        if (proof.qualityGaps.length > 0 && ev.qualityAssessment?.tier === "graybox_rejected") {
+          return { label: "自动检查未通过", status: "failed" };
+        }
+        const viewports = new Set((ev.environments ?? []).map((item) => item.viewportId));
+        const isDualViewport =
+          viewports.has("desktop") &&
+          viewports.has("mobile") &&
+          ev.verificationTrack !== "fast_tweak" &&
+          !ev.needsFullShipCheck &&
+          rev.verificationTrack !== "fast_tweak" &&
+          !rev.needsFullShipCheck;
+        return {
+          label: `${isDualViewport ? "双视口自动检查通过" : "玩法自动检查通过"}${reusedSuffix}`,
+          status: "passed",
+        };
+      }
+      if (ev.promotable) {
+        const viewports = new Set((ev.environments ?? []).map((item) => item.viewportId));
+        const isDualViewport =
+          (viewports.has("desktop") && viewports.has("mobile")) ||
+          (rev.verificationTrack === "full_gate" && !rev.needsFullShipCheck);
+        return {
+          label: `${isDualViewport ? "双视口自动检查通过" : "玩法自动检查通过"}${reusedSuffix}`,
+          status: "passed",
+        };
+      }
+      return { label: "自动检查未通过", status: "failed" };
+    }
+
+    if (!rev.evidenceId?.trim()) {
+      return { label: "未运行自动检查", status: "unchecked" };
+    }
+    if (rev.verificationTrack === "full_gate" && !rev.needsFullShipCheck) {
+      return { label: `双视口自动检查通过${reusedSuffix}`, status: "passed" };
+    }
+    if (rev.verificationTrack === "fast_tweak" || rev.needsFullShipCheck) {
+      return { label: `玩法自动检查通过${reusedSuffix}`, status: "passed" };
+    }
+    return { label: "未运行自动检查", status: "unchecked" };
+  }
+
+  function createVerifyStatusIcon(status: VerifyPillStatus): HTMLSpanElement {
+    const icon = document.createElement("span");
+    icon.className = `turn-verify-icon is-${status}`;
+    icon.setAttribute("aria-hidden", "true");
+    if (status === "passed") {
+      icon.innerHTML =
+        '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="6.2" /><path d="M5.3 8.2l1.8 1.8 3.6-3.8" /></svg>';
+    } else if (status === "failed") {
+      icon.innerHTML =
+        '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="6.2" /><path d="M5.8 5.8l4.4 4.4M10.2 5.8l-4.4 4.4" /></svg>';
+    } else {
+      icon.innerHTML =
+        '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><circle cx="8" cy="8" r="6.2" /><path d="M5.6 8h4.8" /></svg>';
+    }
+    return icon;
   }
 
   function createAiRevisionActions(snap: StudioProjectSnapshot, rev: StudioProjectSnapshot["revisions"][number]): HTMLElement {
@@ -1069,23 +1336,38 @@ export function createStreamView(context: StreamViewContext) {
       const card = document.createElement("div");
       card.className = "msg-agent";
 
+      const prose = document.createElement("div");
+      prose.className = "agent-prose";
+      renderProse(prose, rev.summary);
+      card.appendChild(prose);
+
       const proofRow = document.createElement("div");
       proofRow.className = "proof-line-row";
 
       const proofBtn = document.createElement("button");
-      proofBtn.className = "proof-line";
-      const { isProofOpen: isOpen, evidence, isDiffOpen, diff: cachedDiff } =
+      proofBtn.type = "button";
+      const { isProofOpen: isOpen, evidence: drawerEvidence, isDiffOpen, diff: cachedDiff } =
         context.revisions.readRevisionDrawers(snap.projectSessionId, rev.revision);
-      const dot = document.createElement("span");
-      dot.className = "status-dot";
+      const evidence =
+        drawerEvidence ?? localState.turnVerifyEvidenceCache.get(`${snap.projectSessionId}:${rev.revision}`);
+      const verifyState = resolveVerifyPillState(rev, evidence);
+      proofBtn.className = `proof-line turn-verify-pill is-verify-${verifyState.status}`;
+      proofBtn.dataset.verifyStatus = verifyState.status;
+      proofBtn.setAttribute("aria-expanded", String(isOpen));
+      const leftWrap = document.createElement("span");
+      leftWrap.className = "turn-verify-left";
+      const statusIcon = createVerifyStatusIcon(verifyState.status);
+      const verifyText = document.createElement("span");
+      verifyText.className = "turn-verify-text";
+      verifyText.textContent = verifyState.label;
       const vtag = document.createElement("span");
       vtag.className = "vtag";
       vtag.textContent = `v${rev.revision}`;
-      const label = document.createElement("span");
-      const proof = summarizeRevisionEvidence(evidence?.evidence);
-      const evidenceLabel = rev.artifactSourceRev && evidence ? `沿用：${proof.label}` : proof.label;
-      label.textContent = `${evidenceLabel} · 截图详情 ${isOpen ? "▾" : "›"}`;
-      proofBtn.append(dot, vtag, label);
+      leftWrap.append(statusIcon, verifyText, vtag);
+      const detailHint = document.createElement("span");
+      detailHint.className = "turn-verify-detail";
+      detailHint.textContent = `详情 ${isOpen ? "▾" : "›"}`;
+      proofBtn.append(leftWrap, detailHint);
       proofBtn.addEventListener("click", () => {
         void context.revisions.toggleProofDrawer(rev.revision);
       });
@@ -1094,6 +1376,7 @@ export function createStreamView(context: StreamViewContext) {
       const diffBtn = document.createElement("button");
       diffBtn.type = "button";
       diffBtn.className = "proof-line rev-diff-btn";
+      diffBtn.dataset.devOnly = "true";
       const diffLabel = document.createElement("span");
       diffLabel.textContent = cachedDiff?.fileDiff
         ? `文件变更 (${cachedDiff.fileDiff.filesChanged}) ${isDiffOpen ? "▾" : "›"}`
@@ -1136,103 +1419,9 @@ export function createStreamView(context: StreamViewContext) {
       const drawer = document.createElement("div");
       drawer.className = `proof-drawer${isOpen ? " open" : ""}`;
       if (isOpen) {
-        const cached = evidence;
-        if (!cached) {
-          const loading = document.createElement("div");
-          loading.className = "agent-muted";
-          loading.textContent = "正在加载试玩截图…";
-          drawer.appendChild(loading);
-        } else {
-          const thumbs = document.createElement("div");
-          thumbs.className = "proof-thumbs";
-          const playableFrames = selectPlayableEvidenceFrames(cached.frames);
-          const displayed = playableFrames.length
-            ? playableFrames.map(f => ({ label: evidenceFrameLabel(f.name), dataUrl: f.dataUrl }))
-            : context.revisions.selectFourEvidenceFrames(cached.frames);
-          for (const frame of [...displayed, ...auditedActionEvidenceFrames(cached)]) {
-            const box = document.createElement("button");
-            box.type = "button";
-            box.className = "pthumb";
-            box.setAttribute("aria-label", "放大 " + frame.label);
-            const img = document.createElement("img");
-            img.src = frame.dataUrl;
-            img.alt = "";
-            const cap = document.createElement("span");
-            cap.textContent = frame.label;
-            box.append(img, cap);
-            const draftFeedback = rev.revision !== snap.pointers.previewRev ? undefined : () => {
-              if (!shell.isCurrentWorkspaceRevision(snap)) {
-                shell.showToast("当前试玩版本已变更，请打开最新版本的试玩帧。");
-                return;
-              }
-              const attachment = context.turns.addComposerDataUrlAttachment(
-                frame.dataUrl, `v${rev.revision}-${frame.label}.png`,
-              );
-              if (!attachment.ok) {
-                shell.showToast(attachment.reason);
-                return;
-              }
-              context.assets.closeAssetLightbox();
-              if (dom.composerInput.value.trim()) dom.composerInput.focus();
-              else context.turns.setComposerPromptText(
-                `请看附件中 v${rev.revision} 的「${frame.label}」这帧。保留原有玩法；我实际遇到的问题是：`,
-              );
-            };
-            box.addEventListener("click", () => {
-              context.assets.openInspectionLightbox(
-                `v${rev.revision} · ${frame.label}`, "自动试玩原图 · 手机为模拟触控",
-                frame.dataUrl, box, draftFeedback,
-              );
-            });
-            thumbs.appendChild(box);
-          }
-          drawer.appendChild(thumbs);
-
-          const meta = document.createElement("div");
-          meta.className = "proof-meta";
-          const passed = cached.evidence.assertions.filter((a) => a.passed).length;
-          const total = cached.evidence.assertions.length;
-          const leftTxt = document.createElement("span");
-          leftTxt.textContent = `自动断言 ${passed}/${total} · ${cached.frames.length} 帧 · 点击看原图`;
-          meta.append(leftTxt);
-          if (proof.qualityGaps.length) {
-            const gaps = document.createElement("p");
-            gaps.className = "agent-muted";
-            gaps.textContent = "待验证：" + proof.qualityGaps.join("、");
-            drawer.appendChild(gaps);
-          }
-          const probe = cached.evidence.experienceProbe;
-          if (probe) {
-            const intent = document.createElement("p");
-            intent.textContent = probe.action + " · " + probe.expected;
-            drawer.appendChild(intent);
-          }
-          if (playableFrames.length && rev.revision === snap.pointers.previewRev) {
-            const polish = document.createElement("button");
-            polish.className = "outline-btn";
-            polish.textContent = "用试玩画面打磨";
-            polish.disabled = shell.isAnyWriteRunning() || shell.isSyncPendingSnapshot(snap);
-            polish.addEventListener("click", () => {
-              if (!shell.isCurrentWorkspaceRevision(snap) || shell.isAnyWriteRunning()) return;
-              const userAttachments = playableFrames.map((frame, index) => ({
-                id: "proof-v" + rev.revision + "-" + index, name: frame.name, mediaType: "image/png" as const, dataUrl: frame.dataUrl,
-              }));
-              const prompt = buildPlaytestPolishPrompt(cached.evidence, playableFrames);
-              void context.turns.runAiAgentTurn(prompt, {
-                userAttachments, onStarted: () => addNote("user", "用试玩画面打磨 v" + rev.revision, { userAttachments }),
-              });
-            });
-            meta.append(polish);
-          }
-          drawer.appendChild(meta);
-        }
+        populateProofDrawer(drawer, snap, rev, evidence);
       }
       card.appendChild(drawer);
-
-      const prose = document.createElement("div");
-      prose.className = "agent-prose";
-      renderProse(prose, rev.summary);
-      card.appendChild(prose);
 
       const quickActions = document.createElement("div");
       quickActions.className = "card-quick-actions";
@@ -1241,16 +1430,16 @@ export function createStreamView(context: StreamViewContext) {
       } else if (rev.parentRevision && snap.pointers.previewRev === rev.revision) {
         const cmpPrevBtn = document.createElement("button");
         cmpPrevBtn.className = "outline-btn";
-        cmpPrevBtn.style.height = "22px";
-        cmpPrevBtn.style.fontSize = "10.5px";
+        cmpPrevBtn.style.height = "24px";
+        cmpPrevBtn.style.fontSize = "11px";
         cmpPrevBtn.textContent = `对比 v${rev.parentRevision}`;
         cmpPrevBtn.addEventListener("click", () => {
           void context.preview.startAbCompare(rev.parentRevision!, rev.revision);
         });
         const undoBtn = document.createElement("button");
         undoBtn.className = "outline-btn";
-        undoBtn.style.height = "22px";
-        undoBtn.style.fontSize = "10.5px";
+        undoBtn.style.height = "24px";
+        undoBtn.style.fontSize = "11px";
         undoBtn.textContent = `撤销回 v${rev.parentRevision}`;
         undoBtn.addEventListener("click", () => {
           void context.tuning.handleRollback(rev.parentRevision!);
@@ -1258,13 +1447,17 @@ export function createStreamView(context: StreamViewContext) {
         quickActions.append(cmpPrevBtn, undoBtn);
       } else if (snap.pointers.previewRev && snap.pointers.previewRev !== rev.revision) {
         const cmpBtn = document.createElement("button");
-        cmpBtn.className = "text-link";
+        cmpBtn.className = "outline-btn";
+        cmpBtn.style.height = "24px";
+        cmpBtn.style.fontSize = "11px";
         cmpBtn.textContent = `对比 v${rev.revision}`;
         cmpBtn.addEventListener("click", () => {
           void context.preview.startAbCompare(rev.revision, snap.pointers.previewRev!);
         });
         const rbBtn = document.createElement("button");
-        rbBtn.className = "text-link";
+        rbBtn.className = "outline-btn";
+        rbBtn.style.height = "24px";
+        rbBtn.style.fontSize = "11px";
         rbBtn.textContent = `回到 v${rev.revision}`;
         rbBtn.addEventListener("click", () => {
           void context.tuning.handleRollback(rev.revision);
@@ -1363,9 +1556,42 @@ export function createStreamView(context: StreamViewContext) {
 
       const actions = document.createElement("div");
       actions.className = "card-quick-actions";
+      const canResumeDraft = Boolean(
+        interrupted.candidateSourceRev &&
+        interrupted.baseSourceRev &&
+        interrupted.baseCasVersion !== undefined &&
+        currentRev === interrupted.baseRevision &&
+        snap.pointers.casVersion === interrupted.baseCasVersion &&
+        !localState.staleFailureAttemptIds.has(interrupted.attemptId),
+      );
+      if (canResumeDraft) {
+        const resumeBtn = document.createElement("button");
+        resumeBtn.type = "button";
+        resumeBtn.className = "primary-btn";
+        resumeBtn.style.height = "24px";
+        resumeBtn.style.fontSize = "11px";
+        resumeBtn.textContent = "继续上次进度";
+        resumeBtn.disabled = shell.isAnyWriteRunning();
+        resumeBtn.addEventListener("click", () => {
+          localState.dismissedInterruptedAttemptIds.add(interrupted.attemptId);
+          localState.restoredInterruptedTurn = null;
+          renderStream();
+          void context.turns.runAiAgentTurn(interrupted.prompt, {
+            resumeFromCandidateSourceRev: interrupted.candidateSourceRev!,
+            resumeCandidateBaseline: {
+              attemptId: interrupted.attemptId,
+              baseRevision: interrupted.baseRevision,
+              baseCasVersion: interrupted.baseCasVersion!,
+              baseSourceRev: interrupted.baseSourceRev!,
+            },
+          });
+        });
+        actions.appendChild(resumeBtn);
+      }
+
       const retryBtn = document.createElement("button");
       retryBtn.type = "button";
-      retryBtn.className = "primary-btn";
+      retryBtn.className = canResumeDraft ? "outline-btn" : "primary-btn";
       retryBtn.style.height = "24px";
       retryBtn.style.fontSize = "11px";
       retryBtn.textContent =
@@ -1498,12 +1724,73 @@ export function createStreamView(context: StreamViewContext) {
             wrap.appendChild(sub);
           }
         }
-        if (note.aiRevision !== undefined && note.aiRevision === snap.pointers.previewRev) {
+        if (note.aiRevision !== undefined && !note.aiErrorDiagnosis && !note.failedDiagnosis) {
           const rev = snap.revisions.find((record) => record.revision === note.aiRevision);
-          if (rev) wrap.appendChild(createAiRevisionActions(snap, rev));
+          if (rev) {
+            const cacheKey = `${snap.projectSessionId}:${rev.revision}`;
+            const cachedEvidence =
+              localState.turnVerifyEvidenceCache.get(cacheKey) ??
+              context.revisions.readRevisionDrawers(snap.projectSessionId, rev.revision).evidence;
+            const isVerifyOpen = localState.expandedTurnVerifyNoteIds.has(note.id);
+            const verifyState = resolveVerifyPillState(rev, cachedEvidence);
+            const verifyPill = document.createElement("button");
+            verifyPill.type = "button";
+            verifyPill.className = `turn-verify-pill is-verify-${verifyState.status}`;
+            verifyPill.dataset.verifyStatus = verifyState.status;
+            verifyPill.setAttribute("aria-expanded", String(isVerifyOpen));
+            const pillLeft = document.createElement("span");
+            pillLeft.className = "turn-verify-left";
+            const pillIcon = createVerifyStatusIcon(verifyState.status);
+            const pillText = document.createElement("span");
+            pillText.className = "turn-verify-text";
+            pillText.textContent = verifyState.label;
+            const pillRev = document.createElement("span");
+            pillRev.className = "vtag";
+            pillRev.textContent = `v${rev.revision}`;
+            pillLeft.append(pillIcon, pillText, pillRev);
+            const pillDetail = document.createElement("span");
+            pillDetail.className = "turn-verify-detail";
+            pillDetail.textContent = `详情 ${isVerifyOpen ? "▾" : "›"}`;
+            verifyPill.append(pillLeft, pillDetail);
+            verifyPill.addEventListener("click", () => {
+              if (localState.expandedTurnVerifyNoteIds.has(note.id)) {
+                localState.expandedTurnVerifyNoteIds.delete(note.id);
+                renderStream();
+                return;
+              }
+              localState.expandedTurnVerifyNoteIds.add(note.id);
+              renderStream();
+              if (!cachedEvidence && typeof desktop.getRevisionEvidence === "function") {
+                const reqSessionId = snap.projectSessionId;
+                void desktop.getRevisionEvidence({
+                  projectId: snap.project.projectId,
+                  projectSessionId: reqSessionId,
+                  revision: rev.revision,
+                }).then((res) => {
+                  if (projectState.snapshot?.projectSessionId !== reqSessionId) return;
+                  localState.turnVerifyEvidenceCache.set(cacheKey, res);
+                  if (localState.expandedTurnVerifyNoteIds.has(note.id)) {
+                    renderStream();
+                  }
+                }).catch(() => {});
+              }
+            });
+            wrap.appendChild(verifyPill);
+            if (isVerifyOpen) {
+              const verifyDrawer = document.createElement("div");
+              verifyDrawer.className = "proof-drawer open";
+              populateProofDrawer(verifyDrawer, snap, rev, cachedEvidence);
+              wrap.appendChild(verifyDrawer);
+            }
+            if (note.aiRevision === snap.pointers.previewRev) {
+              wrap.appendChild(createAiRevisionActions(snap, rev));
+            }
+          }
         }
         if (note.aiErrorDiagnosis) {
-          wrap.appendChild(createAiErrorDiagnosisCardElement(note.aiErrorDiagnosis, note.retryAction));
+          wrap.appendChild(
+            createAiErrorDiagnosisCardElement(note.aiErrorDiagnosis, note.retryAction, note.resumeAction),
+          );
         }
         if (note.failedDiagnosis) {
           wrap.appendChild(
@@ -1527,7 +1814,7 @@ export function createStreamView(context: StreamViewContext) {
             if (defaultSlot) {
               const adoptBtn = document.createElement("button");
               adoptBtn.className = "outline-btn";
-              adoptBtn.style.fontSize = "10px";
+              adoptBtn.style.fontSize = "11px";
               adoptBtn.style.height = "22px";
               adoptBtn.textContent = `采纳到 ${defaultSlot.label}`;
               adoptBtn.addEventListener("click", () => {
@@ -1739,8 +2026,8 @@ export function createStreamView(context: StreamViewContext) {
       const guideList = document.createElement("div");
       guideList.className = "chat-guide-list";
       for (const tip of [
-        "右侧直接试玩，拖动底部滑条实时调手感",
-        "点舞台上方「选元素」可直接圈选画面角色",
+        "右侧直接试玩，点击顶部「调手感」边玩边微调参数",
+        "点顶部「指点画面」可直接选角色或画圈标注",
         "连接 AI 后用中文提需求，试玩验好再保存",
       ]) {
         const row = document.createElement("div");
@@ -1776,20 +2063,16 @@ export function createStreamView(context: StreamViewContext) {
         box.className = "starter-recipes-card";
         const head = document.createElement("div");
         head.className = "starter-recipes-head";
-        const star = document.createElement("span");
-        star.className = "starter-recipes-star";
-        star.setAttribute("aria-hidden", "true");
-        star.textContent = "✦";
         const headText = document.createElement("span");
         headText.textContent = "点一下填入改造灵感";
-        head.append(star, headText);
+        head.append(headText);
         const list = document.createElement("div");
         list.className = "starter-recipes-list";
         for (const prompt of recipes) {
           const chip = document.createElement("button");
           chip.type = "button";
           chip.className = "starter-recipe-chip";
-          chip.textContent = `✦ ${prompt}`;
+          chip.textContent = prompt;
           chip.addEventListener("click", () => {
             const value = applyStarterPrompt(dom.composerInput.value, prompt, recipes);
             dom.composerInput.value = value;
@@ -1826,6 +2109,8 @@ export function createStreamView(context: StreamViewContext) {
 
   function clearNotes(): void {
     localState.streamNotes = [];
+    localState.expandedTurnVerifyNoteIds.clear();
+    localState.turnVerifyEvidenceCache.clear();
   }
 
   function collapseSavedTimelines(): void {

@@ -1,4 +1,5 @@
 import type {
+  AcpDiscoveryStatus,
   AiRequestErrorDiagnosis,
   AiSettings,
   ArtDirection,
@@ -6,8 +7,10 @@ import type {
   AssetsManifest,
   AudioPresetId,
   AudioAssetGenerationOutcome,
+  ImageAssetGenerationOutcome,
   MediaOperationKind,
   Model3dGenerationOutcome,
+  SpeechAssetGenerationOutcome,
   GlbRuntimeIntake,
   GlbRuntimeProfile,
   BuiltinProviderOverride,
@@ -287,6 +290,8 @@ export interface GodotTemplateInstallStatus {
 
 export interface PreviewSessionInfo {
   isDraft?: true;
+  candidateId?: string;
+  turnToken?: string;
   projectSessionId: string;
   baseUrl: string;
   origin: string;
@@ -305,6 +310,7 @@ export interface DraftPreviewRequest {
   projectSessionId: string;
   expectedBaseRevision?: number;
   expectedBaseCasVersion?: number;
+  candidateId?: string;
   seed?: number;
   sceneId?: string;
   edits?: Array<{ path: string; content: string }>;
@@ -409,6 +415,7 @@ export interface TurnExecutionResult {
   sqlCommitMs?: number;
   violatedRuleIds?: string[];
   lockedRuleCandidate?: FailedCandidateBaseline & { candidateSourceRev: string };
+  resumableCandidate?: FailedCandidateBaseline & { candidateSourceRev: string };
   repairAttempts?: number;
   reusedCandidatePlaytest?: boolean;
   assistantMessage?: string;
@@ -644,6 +651,22 @@ export type WorkbenchModel3dOutcome =
   | (Omit<Extract<Model3dGenerationOutcome, { outcome: "completed" }>, "bytes"> & { bytes: number; glbBase64: string; readiness?: GlbRuntimeIntake; readinessUnavailable?: boolean })
   | Exclude<Model3dGenerationOutcome, { outcome: "completed" }>;
 
+export interface WorkbenchMediaJobReadyNotice {
+  readonly jobId: string;
+  readonly projectId: string;
+  readonly projectSessionId: string;
+  readonly kind: MediaOperationKind;
+  readonly operationId: string;
+  readonly outputPath?: string;
+  readonly outcome: "completed" | "failed" | "unknown_outcome";
+  readonly provider: string;
+  readonly model: string;
+  readonly providerJobId?: string;
+  readonly errorMessage?: string;
+  readonly settledAt: string;
+  readonly version: number;
+}
+
 export interface WorkshopProjectSession {
   projectId: string;
   projectSessionId: string;
@@ -664,6 +687,7 @@ export interface PressMakeDesktopBridge {
     engineId?: "phaser-2d" | "three-3d" | "godot-4";
     skeletonId?: string;
     initialPrompt?: string;
+    preparationId?: string;
     autoBootstrapV1?: boolean;
   }): Promise<StudioProjectSnapshot>;
   createProjectAtAuthorizedDir(req: {
@@ -900,6 +924,7 @@ export interface PressMakeDesktopBridge {
     promptInfluence?: number;
     loop?: boolean;
     idempotencyKey: string;
+    waitSeconds?: number;
   }): Promise<WorkbenchAudioAssetOutcome>;
   generateMusicAsset?(req: WorkshopProjectSession & {
     prompt: string;
@@ -909,6 +934,7 @@ export interface PressMakeDesktopBridge {
     instrumental?: boolean;
     loop?: boolean;
     idempotencyKey: string;
+    waitSeconds?: number;
   }): Promise<WorkbenchAudioAssetOutcome>;
   generateModel3dAsset?(req: WorkshopProjectSession & {
     prompt: string;
@@ -920,8 +946,16 @@ export interface PressMakeDesktopBridge {
     texture?: boolean;
     pbr?: boolean;
     idempotencyKey: string;
+    waitSeconds?: number;
   }): Promise<WorkbenchModel3dOutcome>;
-  resumeMediaOperation?(req: WorkshopProjectSession & { kind: MediaOperationKind; operationId: string; assetProfile?: GlbRuntimeProfile }): Promise<
+  resumeMediaOperation?(req: WorkshopProjectSession & {
+    kind: MediaOperationKind;
+    operationId: string;
+    assetProfile?: GlbRuntimeProfile;
+    waitSeconds?: number;
+  }): Promise<
+    | { kind: "image"; operationId: string; result: ImageAssetGenerationOutcome }
+    | { kind: "speech"; operationId: string; result: SpeechAssetGenerationOutcome }
     | { kind: "sfx" | "music"; operationId: string; result: WorkbenchAudioAssetOutcome }
     | { kind: "model3d"; operationId: string; result: WorkbenchModel3dOutcome }
   >;
@@ -1293,6 +1327,11 @@ export interface PressMakeDesktopBridge {
     binaryPath?: string;
     forceRefresh?: boolean;
   }): Promise<ClaudeCodeDiscoveryStatus>;
+  probeAcpAgentStatus?(req?: {
+    agentId?: string;
+    binaryPath?: string;
+    forceRefresh?: boolean;
+  }): Promise<AcpDiscoveryStatus>;
   getMediaCapabilities(): Promise<MediaCapabilitiesStatus>;
   pickProjectDirectory(): Promise<{ canceled: true } | { canceled: false; path: string }>;
   pickLocalImage(): Promise<{ canceled: true } | { canceled: false; path: string }>;
@@ -1455,6 +1494,7 @@ export interface PressMakeDesktopBridge {
   }) => Promise<EnginePluginsResponse>;
   getOnboardingCapabilities?: () => Promise<OnboardingCapabilitiesResponse>;
   onStudioEvent(callback: (ev: SequencedStudioEvent) => void): () => void;
+  onMediaJobReady?(callback: (notice: WorkbenchMediaJobReadyNotice) => void): () => void;
 }
 
 export type PressMakeDesktopApi = PressMakeDesktopBridge;

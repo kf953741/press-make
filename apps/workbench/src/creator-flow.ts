@@ -46,6 +46,25 @@ function quantize(value: number, spec: Extract<TuningParamSpec, { type: "number"
   return Math.max(spec.min, Math.min(spec.max, Number(snapped.toPrecision(15))));
 }
 
+/** A complete one-field request that can use the game's existing chase-camera slider. */
+export function parseChaseCameraTuning(
+  text: string,
+  specs: readonly TuningParamSpec[],
+  currentValues: ParameterValues,
+): ParameterValues | undefined {
+  const request = text.trim().replace(/[。.!！]$/, "").trim();
+  const near = /^(?:请\s*)?(?:把\s*)?(?:追尾)?(?:镜头|相机)\s*再?(?:拉近|调近|近)(?:一点|一些|些)?$|^(?:please\s+)?(?:move|bring) (?:the )?(?:chase )?camera (?:a little )?closer$/i;
+  const far = /^(?:请\s*)?(?:把\s*)?(?:追尾)?(?:镜头|相机)\s*再?(?:拉远|调远|远|往后)(?:一点|一些|些)?$|^(?:please\s+)?(?:move|bring) (?:the )?(?:chase )?camera (?:a little )?(?:back|farther away)$/i;
+  const direction = Number(far.test(request)) - Number(near.test(request));
+  if (!direction) return undefined;
+  const spec = specs.find(({ key }) => key === "chaseDistance");
+  if (spec?.type !== "number") return undefined;
+  const current = currentValues[spec.key] ?? spec.defaultValue;
+  if (typeof current !== "number" || !Number.isFinite(current)) return undefined;
+  const increment = Math.max(spec.step, (spec.max - spec.min) * 0.1);
+  return { [spec.key]: quantize(current + direction * increment, spec) };
+}
+
 export function parseZeroKeyTuning(
   text: string,
   specs: readonly TuningParamSpec[],
@@ -85,6 +104,35 @@ export function parseZeroKeyTuning(
     patch[spec.key] = quantize(current + direction * increment, spec);
   }
   return patch;
+}
+
+/** A complete, unambiguous request for one declared slider can bypass the coding model. */
+export function parseDirectTuning(
+  text: string,
+  specs: readonly TuningParamSpec[],
+  values: ParameterValues,
+): ParameterValues | undefined {
+  const camera = parseChaseCameraTuning(text, specs, values);
+  if (camera) return camera;
+  const request = text.trim().replace(/[。.!！]$/, "").trim();
+  const exact = /^(?:请\s*)?(?:把\s*)?([\p{L}\p{N}_ -]{2,64}?)\s*(?:调[到至成]|改[为成]|设为|设置为|[=＝])\s*([+-]?(?:\d+(?:\.\d+)?|\.\d+))$/u.exec(request)
+    ?? /^(?:please\s+)?(?:set|change)\s+([a-z0-9_ -]{2,64}?)\s+to\s+([+-]?(?:\d+(?:\.\d+)?|\.\d+))$/i.exec(request);
+  if (exact) {
+    const term = compact(exact[1]!);
+    const matches = specs.filter(spec => compact(spec.key) === term || compact(spec.label) === term);
+    const spec = matches[0];
+    const value = Number(exact[2]);
+    return matches.length === 1 && spec?.type === "number" && value >= spec.min && value <= spec.max
+      ? { [spec.key]: quantize(value, spec) } : undefined;
+  }
+  if (!/^(?:请\s*)?(?:把\s*)?转向(?:再)?(?:灵敏|迟钝)(?:一点|一些|些)$/u.test(request)) return undefined;
+  const matches = specs.filter(spec => spec.type === "number" && /^(?:steering|turn)(?:Sensitivity|Rate|Speed)$/i.test(spec.key));
+  const spec = matches[0];
+  if (matches.length !== 1 || spec?.type !== "number") return undefined;
+  const current = values[spec.key] ?? spec.defaultValue;
+  if (typeof current !== "number") return undefined;
+  const increment = Math.max(spec.step, (spec.max - spec.min) * 0.1);
+  return { [spec.key]: quantize(current + (request.includes("灵敏") ? increment : -increment), spec) };
 }
 
 export function rebaseTuningDraft(

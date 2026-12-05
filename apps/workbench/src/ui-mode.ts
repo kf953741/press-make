@@ -5,6 +5,8 @@ export type UiMode = "creator" | "developer";
 export const UI_MODE_STORAGE_KEY = "pressmake.uiMode";
 export const DEFAULT_UI_MODE: UiMode = "creator";
 export const DEV_ONLY_TABS: readonly WorkbenchTab[] = ["code", "diff"] as const;
+export const UI_MODE_TOGGLE_EVENT = "pressmake:toggle-ui-mode";
+export const UI_MODE_CHANGE_EVENT = "pressmake:ui-mode-change";
 
 export interface UiModeStorageLike {
   getItem(key: string): string | null;
@@ -127,8 +129,8 @@ export function getUiModeToggleCopy(
       : { label: "Creator", title: "Switch between Creator Mode and Developer Mode (⌘⇧D)" };
   }
   return mode === "developer"
-    ? { label: "开发者模式", title: "切换极简创作模式 / 开发者模式（⌘⇧D）" }
-    : { label: "创作模式", title: "切换极简创作模式 / 开发者模式（⌘⇧D）" };
+    ? { label: "开发", title: "切换极简创作模式 / 开发者模式（⌘⇧D）" }
+    : { label: "创作", title: "切换极简创作模式 / 开发者模式（⌘⇧D）" };
 }
 
 export function isUiModeToggleShortcut(event: UiModeShortcutEventLike): boolean {
@@ -202,16 +204,45 @@ export function createUiModeController(options: UiModeControllerOptions = {}): U
   let currentMode: UiMode =
     normalizeUiMode(options.initialMode) ?? resolveInitialUiMode(storage, options.search);
 
+  const useWindowEvents =
+    options.documentRef === undefined &&
+    typeof window !== "undefined" &&
+    typeof window.addEventListener === "function";
+
+  function syncSecondaryToggles(copy: UiModeToggleCopy, isDev: boolean): void {
+    if (!useWindowEvents || typeof document === "undefined") return;
+    const secondaryNodes = document.querySelectorAll<HTMLElement>(
+      "#btn-studio-ui-mode-toggle, [data-ui-mode-toggle='true']",
+    );
+    for (const node of secondaryNodes) {
+      if ((node as unknown) === toggleButton) continue;
+      node.setAttribute("data-ui-mode", currentMode);
+      node.classList.toggle("is-developer", isDev);
+      if (node.classList.contains("pm-switch")) {
+        node.classList.toggle("is-on", isDev);
+        node.setAttribute("aria-checked", isDev ? "true" : "false");
+      } else {
+        node.setAttribute("aria-pressed", isDev ? "true" : "false");
+        if (!node.title) node.title = copy.title;
+        if (node.childElementCount === 0) {
+          node.textContent = copy.label;
+        }
+      }
+    }
+  }
+
   function syncToggleButton(): void {
-    if (!toggleButton) return;
     const locale = options.getLocale?.() ?? "zh-CN";
     const copy = getUiModeToggleCopy(currentMode, locale);
     const isDev = currentMode === "developer";
-    toggleButton.textContent = copy.label;
-    toggleButton.title = copy.title;
-    toggleButton.setAttribute("aria-pressed", isDev ? "true" : "false");
-    toggleButton.setAttribute("data-ui-mode", currentMode);
-    toggleButton.classList.toggle("is-developer", isDev);
+    if (toggleButton) {
+      toggleButton.textContent = copy.label;
+      toggleButton.title = copy.title;
+      toggleButton.setAttribute("aria-pressed", isDev ? "true" : "false");
+      toggleButton.setAttribute("data-ui-mode", currentMode);
+      toggleButton.classList.toggle("is-developer", isDev);
+    }
+    syncSecondaryToggles(copy, isDev);
   }
 
   function apply(): UiMode {
@@ -259,6 +290,13 @@ export function createUiModeController(options: UiModeControllerOptions = {}): U
       for (const listener of listeners) {
         listener(currentMode, policies, previousMode);
       }
+      if (useWindowEvents && typeof CustomEvent !== "undefined") {
+        window.dispatchEvent(
+          new CustomEvent(UI_MODE_CHANGE_EVENT, {
+            detail: { mode: currentMode, policies, previousMode },
+          }),
+        );
+      }
     }
     return currentMode;
   }
@@ -277,11 +315,28 @@ export function createUiModeController(options: UiModeControllerOptions = {}): U
     toggle();
   };
 
+  const handleCustomToggleEvent = (event: Event): void => {
+    const detail = (event as CustomEvent<unknown>).detail;
+    const requested = normalizeUiMode(
+      typeof detail === "object" && detail !== null && "mode" in detail
+        ? (detail as { mode?: unknown }).mode
+        : detail,
+    );
+    if (requested) {
+      setMode(requested);
+    } else {
+      toggle();
+    }
+  };
+
   if (toggleButton?.addEventListener) {
     toggleButton.addEventListener("click", handleToggleClick);
   }
   if (shortcutTarget) {
     shortcutTarget.addEventListener("keydown", handleShortcutKeydown);
+  }
+  if (useWindowEvents) {
+    window.addEventListener(UI_MODE_TOGGLE_EVENT, handleCustomToggleEvent);
   }
 
   apply();
@@ -305,6 +360,9 @@ export function createUiModeController(options: UiModeControllerOptions = {}): U
     dispose() {
       toggleButton?.removeEventListener?.("click", handleToggleClick);
       shortcutTarget?.removeEventListener("keydown", handleShortcutKeydown);
+      if (useWindowEvents) {
+        window.removeEventListener(UI_MODE_TOGGLE_EVENT, handleCustomToggleEvent);
+      }
       listeners.clear();
     },
   };

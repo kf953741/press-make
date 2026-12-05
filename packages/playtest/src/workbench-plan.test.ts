@@ -183,6 +183,7 @@ it("keeps planning read-only without AI, retries questionnaires, refreshes stale
     expect(await page.evaluate(() => (window as unknown as WorkbenchWindow).qa.planRequests)).toEqual([]);
 
     await page.getByRole("button", { name: "打开 AI 设置" }).click();
+    await page.locator('[data-overview-engine="codex-cli"]').click();
     await page.locator("#codex-mcp-box summary").click();
     const models = page.locator("#sel-codex-model");
     const alpha = page.locator('#codex-mcp-list input[value="alpha"]');
@@ -199,6 +200,7 @@ it("keeps planning read-only without AI, retries questionnaires, refreshes stale
     expect(await alpha.isChecked()).toBe(false);
     expect(await beta.isChecked()).toBe(true);
     await page.locator("#sel-codex-network").selectOption("project-allowed");
+    await page.locator("#chk-codex-enabled").check();
     await page.locator("#btn-ai-save-apply").click();
     await page.waitForFunction(() => (window as unknown as WorkbenchWindow).qa.ready);
     expect(await page.evaluate(() => (window as unknown as WorkbenchWindow).qa.settings.codex.projectPermissions)).toEqual({
@@ -213,7 +215,7 @@ it("keeps planning read-only without AI, retries questionnaires, refreshes stale
     await questionnaireButton.click();
     await page.getByRole("button", { name: "批准并开始执行" }).click();
     const errorCard = page.locator(".ai-error-card").filter({ hasText: "HTTP 401" });
-    await errorCard.getByRole("button", { name: "打开「Agent」设置" }).waitFor();
+    await errorCard.getByRole("button", { name: "打开「对话大脑」设置" }).waitFor();
     await errorCard.getByRole("button", { name: "复制脱敏诊断" }).click();
     const copied = await page.evaluate(() => (window as unknown as WorkbenchWindow).qa.copiedDiagnostic);
     expect(copied).toContain("http://[REDACTED_SECRET]@proxy.local:8080/?api_key=[REDACTED_SECRET]");
@@ -325,8 +327,9 @@ it("auto-discovers selectable BYOK models in Settings and supports 1-click quick
     await page.goto(origin);
     await page.evaluate(() => (window as unknown as WorkbenchWindow).__PM_WORKBENCH_TEST__.waitForInit());
 
-    // 1. Open Settings via left rail -> lands directly on API Key tab with live models loaded
+    // 1. Open Settings via left rail -> click API Key row -> live models loaded
     await page.locator("#btn-rail-ai-settings").click();
+    await page.locator('[data-overview-engine="pi-byok"]').click();
     await page.locator("#byok-models-source").filter({ hasText: "在线同步 · 3 个模型" }).waitFor();
     await page.locator("#inp-byok-model-search").fill("3.8");
     const flashRow = page.locator('#byok-model-list button[data-model-id="gemini-3.8-flash"]');
@@ -334,16 +337,16 @@ it("auto-discovers selectable BYOK models in Settings and supports 1-click quick
     expect(await page.locator("#byok-selected-model-name").textContent()).toBe("Gemini 3.8 Flash");
     await page.locator("#sel-byok-thinking").selectOption("medium");
     await page.locator("#btn-ai-save-apply").click();
-    await page.locator("#composer-mode-label").filter({ hasText: "Google Gemini · Gemini 3.8 Flash · 中" }).waitFor();
+    await page.locator("#composer-mode-label").filter({ hasText: "Google Gemini · Gemini 3.8 Flash · 均衡" }).waitFor();
 
     // 2. Click bottom composer model pill -> opens quick switcher -> 1-click switch thinking level & model!
     await page.locator("#btn-composer-ai").click();
     await page.locator("#model-switcher-popover:not(.hidden)").waitFor();
     await page.locator('#model-switcher-thinking-pills button[data-thinking-value="high"]').click();
-    await page.locator("#composer-mode-label").filter({ hasText: "Google Gemini · Gemini 3.8 Flash · 高" }).waitFor();
+    await page.locator("#composer-mode-label").filter({ hasText: "Google Gemini · Gemini 3.8 Flash · 深度" }).waitFor();
     await page.locator("#inp-switcher-search").fill("argon");
     await page.locator("#model-switcher-list button", { hasText: "Gemini 4 Argon" }).click();
-    await page.locator("#composer-mode-label").filter({ hasText: "Google Gemini · Gemini 4 Argon · 高" }).waitFor();
+    await page.locator("#composer-mode-label").filter({ hasText: "Google Gemini · Gemini 4 Argon · 深度" }).waitFor();
     expect(await page.evaluate(() => (window as unknown as WorkbenchWindow).qa.settings.byok.modelId)).toBe("gemini-4-argon");
     expect(await page.evaluate(() => (window as unknown as WorkbenchWindow).qa.settings.byok.thinkingLevel)).toBe("high");
   } finally {
@@ -600,6 +603,10 @@ it("settles chat actions against the original project, preserves live compaction
       { projectSessionId: "session-b", revision: 0 },
     ]);
     await page.locator('[data-tab="tuning"]').click();
+    const tuningAdv = page.locator("#tuning-adv-details");
+    if ((await tuningAdv.getAttribute("open")) === null) {
+      await tuningAdv.locator("summary").click();
+    }
     await page.locator("#inp-project-custom-instructions").fill("Keep a fixed color palette");
     await page.locator("#btn-save-project-instructions").click();
     await page.getByText("已保存项目级 AI 指令", { exact: true }).waitFor();
@@ -858,7 +865,7 @@ it("keeps Workshop results scoped to the current project and revision and cleans
       });
       HTMLMediaElement.prototype.play = async () => {};
     }, model);
-    await page.goto(origin);
+    await page.goto(`${origin}/?uiMode=developer`);
     await page.evaluate(async () => {
       const hook = (window as unknown as WorkshopWindow).__PM_WORKBENCH_TEST__;
       await hook.waitForInit();
@@ -875,9 +882,11 @@ it("keeps Workshop results scoped to the current project and revision and cleans
     const auditionAudio = page.locator("#sfx-preview-audio");
     await hero.getByRole("button", { name: "工坊处理" }).click();
     await hero.getByRole("button", { name: "像素画体检" }).click();
+    await page.locator('[data-assets-cat="audio"]').click();
     await audition.click();
     expect(await audition.isDisabled()).toBe(true);
     await switchProject("project-b");
+    await page.locator('[data-assets-cat="audio"]').click();
     expect(await audition.isEnabled()).toBe(true);
     await audition.click();
     const sessions = await page.evaluate(async () => {
@@ -895,6 +904,7 @@ it("keeps Workshop results scoped to the current project and revision and cleans
     await page.locator('#sfx-preview-audio[src$="Qg=="]').waitFor();
     expect(await audition.isEnabled()).toBe(true);
 
+    await page.locator('[data-assets-cat="visual"]').click();
     await hero.getByRole("button", { name: "工坊处理" }).click();
     await hero.getByRole("button", { name: "像素画体检" }).click();
     await hero.getByRole("button", { name: "应用缩放" }).click();
@@ -965,6 +975,7 @@ it("keeps Workshop results scoped to the current project and revision and cleans
     await page.locator("#btn-close-lightbox").click();
     expect(await listeners()).toEqual([]);
 
+    await page.locator('[data-assets-cat="all"]').click();
     const modelCard = page.locator(".media-asset-card").filter({ hasText: "big.glb" });
     await modelCard.getByRole("button", { name: /体检并 3D 预览/ }).click();
     await modelCard.getByRole("button", { name: /3D 旋转预览/ }).click();
@@ -982,6 +993,7 @@ it("keeps Workshop results scoped to the current project and revision and cleans
     expect(await page.locator("#btn-sfx-adopt").isDisabled()).toBe(true);
     await switchProject("project-c");
     await page.evaluate(() => { (window as unknown as WorkshopWindow).workshopQa.pendingImageSync = true; });
+    await page.locator('[data-assets-cat="visual"]').click();
     await hero.getByRole("button", { name: "工坊处理" }).click();
     await hero.getByRole("button", { name: "自动裁边" }).click();
     await page.locator("#toast").filter({ hasText: "图片版本已保存，工作区待恢复同步" }).waitFor();

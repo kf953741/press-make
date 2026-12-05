@@ -30,6 +30,7 @@ it("scopes Wave 2 asset controls, stored operation IDs and delayed responses to 
   const browser = await chromium.launch({ headless: true, chromiumSandbox: true, ...(executablePath ? { executablePath } : {}) });
   try {
     const page = await browser.newPage({ viewport: { width: 1400, height: 920 } });
+    page.setDefaultTimeout(4500);
     const origin = "http://127.0.0.1:42991";
     const previewOrigin = "http://game.fixture";
     await page.route("**/*", (route) => {
@@ -104,13 +105,15 @@ it("scopes Wave 2 asset controls, stored operation IDs and delayed responses to 
         },
       } });
     }, { previewOrigin });
-    await page.goto(origin);
+    await page.goto(`${origin}/?uiMode=developer`);
     await page.evaluate(async () => {
       const ui = (window as unknown as FixtureWindow).__PM_WORKBENCH_TEST__;
       await ui.waitForInit();
       await ui.syncFromHost();
       ui.setActiveTab("assets");
     });
+    await page.locator('[data-assets-cat="all"]').click();
+    await page.locator("#studio3d-adv-details summary").click();
     const button = (id: string) => page.locator(`#${id}`);
     const calls = () => page.evaluate(() => (window as unknown as FixtureWindow).fixture.calls);
     const waits = () => page.evaluate(() => Object.keys((window as unknown as FixtureWindow).fixture.release).sort());
@@ -183,6 +186,7 @@ it("scopes Wave 2 asset controls, stored operation IDs and delayed responses to 
     });
 
     await switchProject("project-b", "session-b");
+    await page.locator('[data-assets-cat="all"]').click();
     await page.evaluate(() => (window as unknown as FixtureWindow).fixture.staleCard?.click());
     expect((await calls()).some((x) => x.kind === "use")).toBe(false);
     expect(await button("ai-3d-operation-id").inputValue()).toBe("");
@@ -207,6 +211,7 @@ it("scopes Wave 2 asset controls, stored operation IDs and delayed responses to 
       projectSessionId: "session-b", expectedRevision: 2, expectedCasVersion: 5, turnToken: expect.any(String),
     });
     await switchProject("project-a", "reopened-a");
+    await page.locator('[data-assets-cat="all"]').click();
     await release("use");
     expect(await button("toast").textContent()).not.toContain("stale-library");
     expect(await button("ai-3d-operation-id").inputValue()).toBe(meshCall.request.idempotencyKey);

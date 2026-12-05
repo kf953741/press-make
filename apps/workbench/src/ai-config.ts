@@ -1,8 +1,11 @@
 import {
+  DEFAULT_ACP_AGENT_SETTINGS,
+  DEFAULT_ACP_SETTINGS,
   DEFAULT_CLAUDE_CODE_SETTINGS,
   ELEVENLABS_SPEECH_VOICES,
   GEMINI_TTS_VOICES,
   OPENAI_SPEECH_VOICES,
+  type AcpDiscoveryStatus,
   type AiSettings,
   type ByokApiProtocol,
   type ByokPresetId,
@@ -90,6 +93,10 @@ export function isAiReadyForSettings(
   if (settings.activeEngine === "claude-code") {
     return Boolean(settings.claudeCode?.enabled);
   }
+  if (settings.activeEngine === "acp-cli") {
+    const agentId = settings.acp?.activeAgentId || "antigravity";
+    return Boolean(settings.acp?.agents?.[agentId]?.enabled);
+  }
   const activeProviderId = settings.byok.providerId;
   const custom = (settings.customProviders ?? []).find((c) => c.id === activeProviderId);
   if (custom) {
@@ -99,7 +106,8 @@ export function isAiReadyForSettings(
       (configuredProviders.includes(custom.id) || isLoopbackBaseUrl(custom.baseUrl))
     );
   }
-  if (settings.providers?.[activeProviderId]?.enabled === false) {
+  const builtin = FALLBACK_BUILTIN_PROVIDERS.find((provider) => provider.id === activeProviderId);
+  if (settings.providers?.[activeProviderId]?.enabled === false || builtin?.capabilities.includes("llm") === false) {
     return false;
   }
   return configuredProviders.includes(activeProviderId);
@@ -118,6 +126,7 @@ export const BUILTIN_PROVIDER_IDS: readonly string[] = [
   "custom-openai",
   "codex-cli",
   "claude-code",
+  "antigravity-cli",
   "pressmake-procedural",
 ] as const;
 
@@ -229,7 +238,7 @@ export function validateCustomProviderDraft(
   }
   const capabilities = Array.from(new Set(draft.capabilities));
   if (capabilities.length === 0) {
-    return { ok: false, error: "请至少选择一项支持的能力（语言 / 图片 / 配音）" };
+    return { ok: false, error: "请至少选择一项支持的能力（语言 / 3D / 图片 / 配音）" };
   }
   const llmModels = parseModelIdList(draft.llmModelsRaw ?? "");
   const imageModels = parseModelIdList(draft.imageModelsRaw ?? "");
@@ -260,8 +269,8 @@ export function validateCustomProviderDraft(
     ...(capabilities.includes("music") && draft.musicProtocol
       ? { musicProtocol: draft.musicProtocol }
       : {}),
-    ...(capabilities.includes("model3d") && draft.model3dProtocol
-      ? { model3dProtocol: draft.model3dProtocol }
+    ...(capabilities.includes("model3d")
+      ? { model3dProtocol: draft.model3dProtocol ?? "tripo-3d" }
       : {}),
     llmModels: capabilities.includes("llm") ? llmModels : [],
     imageModels: capabilities.includes("image") ? imageModels : [],
@@ -305,6 +314,9 @@ export function filterProvidersCatalog(
         ...p.llmModels,
         ...p.imageModels,
         ...p.speechModels,
+        ...(p.sfxModels ?? []),
+        ...(p.musicModels ?? []),
+        ...(p.model3dModels ?? []),
       ]
         .join(" ")
         .toLowerCase();
@@ -492,6 +504,12 @@ function getDefaultCustomSpeechModels(proto: SpeechAdapterProtocol): string[] {
   return ["tts-1"];
 }
 
+function getDefaultCustomModel3dModels(proto: Model3dAdapterProtocol): string[] {
+  if (proto === "voxa-3d-mcp") return ["textured"];
+  if (proto === "meshy-3d") return ["meshy-6"];
+  return ["v3.0-20250812"];
+}
+
 interface BuiltinFallbackProviderSpec {
   id: string;
   displayName: string;
@@ -672,6 +690,17 @@ const FALLBACK_BUILTIN_PROVIDERS: readonly BuiltinFallbackProviderSpec[] = [
     speechModels: [],
   },
   {
+    id: "antigravity-cli",
+    displayName: "Antigravity CLI",
+    description: "复用本机已登录的 Google Antigravity CLI（ACP），免 API Key",
+    kind: "local-cli",
+    requiresSecret: false,
+    capabilities: ["llm"],
+    llmModels: [],
+    imageModels: [],
+    speechModels: [],
+  },
+  {
     id: "pressmake-procedural",
     displayName: "内置程序化音频",
     description: "离线零依赖实时合成游戏音效（SFX）与背景音乐（BGM）",
@@ -689,6 +718,7 @@ export function buildFallbackMediaCapabilities(
   configuredProviders: readonly string[],
   codexStatus?: CodexDiscoveryStatus | null,
   claudeStatus?: ClaudeCodeDiscoveryStatus | null,
+  antigravityStatus?: AcpDiscoveryStatus | null,
 ): MediaCapabilitiesStatus {
   const configuredSet = new Set(configuredProviders);
   const providers: ProviderCatalogEntry[] = [];
@@ -724,6 +754,17 @@ export function buildFallbackMediaCapabilities(
       connected = enabled || cliReady;
       statusHint = cliReady
         ? `本机已就绪${claudeStatus?.version ? ` (${claudeStatus.version})` : ""}`
+        : enabled
+          ? "已启用"
+          : "本机 CLI 未就绪";
+    } else if (def.id === "antigravity-cli") {
+      const cliReady = Boolean(
+        antigravityStatus?.found && antigravityStatus.compatible && antigravityStatus.signedIn,
+      );
+      enabled = Boolean(settings.acp?.agents?.antigravity?.enabled);
+      connected = enabled || cliReady;
+      statusHint = cliReady
+        ? `本机已就绪${antigravityStatus?.version ? ` (${antigravityStatus.version})` : ""}`
         : enabled
           ? "已启用"
           : "本机 CLI 未就绪";
@@ -933,6 +974,23 @@ export function buildFallbackMediaCapabilities(
         });
       }
     }
+    if (connected && enabled && custom.capabilities.includes("model3d")) {
+      const proto = custom.model3dProtocol ?? "tripo-3d";
+      const models3d =
+        (custom.model3dModels ?? []).length > 0
+          ? custom.model3dModels
+          : getDefaultCustomModel3dModels(proto);
+      for (const modelId of models3d) {
+        availableModel3d.push({
+          providerId: custom.id,
+          providerName: custom.displayName,
+          modelId,
+          displayName: modelId,
+          capability: "model3d",
+          protocol: proto,
+        });
+      }
+    }
   }
 
   const pickDefault = (
@@ -999,6 +1057,12 @@ export const DEFAULT_AI_SETTINGS: AiSettings = {
   },
   claudeCode: {
     ...DEFAULT_CLAUDE_CODE_SETTINGS,
+  },
+  acp: {
+    activeAgentId: DEFAULT_ACP_SETTINGS.activeAgentId,
+    agents: {
+      antigravity: { ...DEFAULT_ACP_AGENT_SETTINGS },
+    },
   },
   providers: {},
   customProviders: [],

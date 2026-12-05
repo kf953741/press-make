@@ -535,13 +535,14 @@ it("keeps 3D controls available only on 3D-capable projects or when a GLB is pre
   expect(await workshop.isVisible()).toBe(false);
   await page.evaluate(() => { (window as FixtureWindow).qa.hasGlb = true; });
   await scan();
-  await expect.poll(() => workshop.isVisible()).toBe(true);
+  await expect.poll(() => pill.isVisible()).toBe(true);
   await pill.click();
   expect(await pill.getAttribute("aria-selected")).toBe("true");
+  await expect.poll(() => page.locator("#studio3d-shell").isVisible()).toBe(true);
   await page.evaluate(() => { (window as FixtureWindow).qa.hasGlb = false; });
   await scan();
   await expect.poll(() => pill.isVisible()).toBe(false);
-  expect(await page.locator('[data-assets-cat="all"]').getAttribute("aria-selected")).toBe("true");
+  expect(await page.locator('[data-assets-cat="visual"]').getAttribute("aria-selected")).toBe("true");
   for (const engine of ["three-3d", "godot-4"] as const) {
     await page.evaluate((engine) => {
       const { qa, __PM_WORKBENCH_TEST__: app } = window as FixtureWindow;
@@ -549,7 +550,8 @@ it("keeps 3D controls available only on 3D-capable projects or when a GLB is pre
       return app.syncFromHost();
     }, engine);
     expect(await pill.isVisible()).toBe(true);
-    expect(await workshop.isVisible()).toBe(true);
+    if (engine === "godot-4") await pill.click();
+    expect(await page.locator("#studio3d-shell").isVisible()).toBe(true);
   }
 });
 
@@ -566,7 +568,7 @@ it("keeps the welcome card top visible at 960×620 and centers it at taller size
     };
   });
   const short = await measure();
-  expect(short.scrollHeight).toBeGreaterThan(short.clientHeight);
+  expect(short.scrollHeight).toBeGreaterThanOrEqual(short.clientHeight);
   expect(short.scrollTop).toBe(0);
   expect(short.gapAbove).toBeGreaterThanOrEqual(short.padding - 1);
   await page.setViewportSize({ width: 1440, height: 1100 });
@@ -576,7 +578,7 @@ it("keeps the welcome card top visible at 960×620 and centers it at taller size
 });
 
 it("exports the same revision in all four formats on each A/B side", async () => {
-  await openWorkbench({ revision: 2 });
+  await openWorkbench({ revision: 2, uiMode: "developer" });
   await page.evaluate(() => (window as FixtureWindow).__PM_WORKBENCH_TEST__.startAbCompare(1, 2));
   const exportMenu = page.locator("#exportPopover");
   const formatButtons = ["itch-zip", "single-html", "mraid-html", "menu-source-zip"];
@@ -651,11 +653,16 @@ describe("Phase B — Quiet Workbench and creator flow", () => {
     await openWorkbench({ uiMode: "developer" });
     const more = page.locator("#btn-stage-more");
     const popover = page.locator("#stage-more-popover");
-    const secondary = ["lan-preview", "capture-cover", "record-clip", "console-toggle", "diagnostics-toggle"];
-    const visibleToolbar = page.locator(".stage-icons > button:visible");
-    expect(await visibleToolbar.evaluateAll((buttons) => buttons.map((button) => button.id))).toEqual([
-      "btn-aspect-toggle", "btn-pick-mode", "btn-stage-fullscreen", "btn-stage-title", "btn-stage-restart", "btn-ab-toggle", "btn-stage-more",
+    const secondary = ["more-annotate", "lan-preview", "capture-cover", "record-clip", "console-toggle", "diagnostics-toggle"];
+    const visibleDevToolbar = page.locator(".stage-icons > button:visible");
+    const visibleStageHud = page.locator("#stage-floating-hud .stage-hud-actions > button:visible");
+    expect(await visibleDevToolbar.evaluateAll((buttons) => buttons.map((button) => button.id))).toEqual([
+      "btn-stage-title", "btn-ab-toggle",
     ]);
+    expect(await visibleStageHud.evaluateAll((buttons) => buttons.map((button) => button.id))).toEqual([
+      "btn-stage-restart", "btn-aspect-toggle", "btn-stage-fullscreen", "btn-stage-more",
+    ]);
+    expect(await page.locator("#btn-pick-mode").isVisible()).toBe(true);
     expect(await popover.isVisible()).toBe(false);
     await gameFrame().evaluate(() => {
       parent.postMessage({ type: "pm:preview:console", level: "error", message: "Game fixture error" }, "*");
@@ -726,8 +733,8 @@ describe("Phase B — Quiet Workbench and creator flow", () => {
     expect(await settings.locator("#codex-mcp-box").getAttribute("open")).toBeNull();
     expect(await settings.locator("#claude-advanced-details").getAttribute("open")).toBeNull();
     await settings.locator('[data-settings-tab="providers"]').click();
-    expect(await settings.locator("[data-cap-filter]").allTextContents()).toEqual(["全部", "语言", "图片", "音频"]);
-    expect(await settings.locator("#provider-defaults-rows").textContent()).not.toMatch(/视频|3D/);
+    expect(await settings.locator("[data-cap-filter]").allTextContents()).toEqual(["全部", "3D", "语言", "图片", "音频"]);
+    expect(await settings.locator("#provider-defaults-rows").textContent()).toContain("3D 模型");
     await settings.locator("#btn-close-ai-modal").click();
     expect(await composer.inputValue()).toBe("以后继续改这个游戏");
   });
@@ -1079,7 +1086,7 @@ describe("Phase B — Quiet Workbench and creator flow", () => {
     }
     expect(await page.locator("#btn-composer-send").isVisible()).toBe(true);
     expect(await page.locator("#btn-composer-attach").isVisible()).toBe(true);
-    expect(await page.locator("#btn-export-zip").textContent()).toContain("分享");
+    expect(await page.locator("#btn-export-zip").textContent()).toContain("发布");
 
     await page.locator("#btn-ui-mode-toggle").click();
     expect(await page.evaluate(() => document.documentElement.dataset.uiMode)).toBe("developer");

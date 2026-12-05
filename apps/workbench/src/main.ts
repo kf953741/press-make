@@ -91,10 +91,36 @@ function startWorkbench(): void {
 
   let controllersReady = false;
 
+  const THEME_SUN_ICON_SVG =
+    '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+    '<circle cx="12" cy="12" r="4.2" />' +
+    '<path d="M12 2.5v2.2M12 19.3v2.2M4.9 4.9l1.6 1.6M17.5 17.5l1.6 1.6M2.5 12h2.2M19.3 12h2.2M4.9 19.1l1.6-1.6M17.5 6.5l1.6-1.6" />' +
+    "</svg>";
+  const THEME_MOON_ICON_SVG =
+    '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+    '<path d="M20.4 14.5A8.5 8.5 0 1 1 9.5 3.6a6.8 6.8 0 0 0 10.9 10.9z" />' +
+    "</svg>";
+
+  function syncTopbarTabChrome(): void {
+    const tab = shellState.activeTab;
+    dom.appWindow.dataset.activeTab = tab;
+    const onAssets = tab === "assets";
+    dom.btnPickMode.classList.toggle("hidden", onAssets);
+    if (onAssets) {
+      dom.btnPickMode.disabled = true;
+    }
+  }
+
   function syncExportTopButtonLabel(): void {
     if (!controllersReady) return;
     const isCreator = uiMode.isCreatorMode();
-    dom.btnExportZip.textContent = settings.t(isCreator ? "titlebar.sharePublish" : "titlebar.export");
+    const isEn = settings.getLocale() === "en-US";
+    if (isCreator) {
+      const raw = settings.t("titlebar.sharePublish");
+      dom.btnExportZip.textContent = raw.includes("/") ? (isEn ? "Publish" : "发布") : raw;
+    } else {
+      dom.btnExportZip.textContent = isEn ? "Export / Publish ▾" : "导出 / 发布 ▾";
+    }
     dom.btnExportZip.title = settings.t(isCreator ? "titlebar.sharePublishTitle" : "titlebar.exportTitle");
   }
 
@@ -109,6 +135,7 @@ function startWorkbench(): void {
       if (policies.forceExecuteMode) {
         turns.setComposerMode("execute");
       }
+      syncTopbarTabChrome();
       syncExportTopButtonLabel();
       updateStatusChrome();
       showToast(
@@ -164,12 +191,173 @@ function startWorkbench(): void {
   controllersReady = true;
 
   let toastTimer: ReturnType<typeof setTimeout> | undefined;
+  let redoRevisionStack: number[] = [];
+  let trackedRedoSessionId: string | null = null;
+  let trackedMaxRevision = 0;
+  let shortcutRollbackInFlight = false;
 
   function showToast(message: string, durationMs = 2800): void {
     dom.toast.textContent = message;
     dom.toast.classList.add("visible");
     if (toastTimer) clearTimeout(toastTimer);
     toastTimer = setTimeout(() => dom.toast.classList.remove("visible"), durationMs);
+  }
+
+  function getShortcutsHelpModal(): HTMLElement | null {
+    return document.getElementById("shortcuts-help-modal");
+  }
+
+  function openShortcutsHelpModal(): void {
+    const modal = getShortcutsHelpModal();
+    if (!modal) return;
+    dom.verPopover.classList.remove("open");
+    dom.bridgePopover.classList.remove("open");
+    dom.exportPopover.classList.remove("open");
+    preview.setStageMoreOpen(false);
+    modal.classList.add("open");
+    modal.setAttribute("aria-hidden", "false");
+    document.getElementById("btn-close-shortcuts-help")?.focus();
+  }
+
+  function closeShortcutsHelpModal(): void {
+    const modal = getShortcutsHelpModal();
+    if (!modal) return;
+    modal.classList.remove("open");
+    modal.setAttribute("aria-hidden", "true");
+  }
+
+  function toggleShortcutsHelpModal(): void {
+    const modal = getShortcutsHelpModal();
+    if (!modal) return;
+    if (modal.classList.contains("open")) closeShortcutsHelpModal();
+    else openShortcutsHelpModal();
+  }
+
+  function hasOpenModal(opts?: { ignoreShortcutsHelp?: boolean }): boolean {
+    const modals: Array<HTMLElement | null> = [
+      dom.cloudPublishModal,
+      dom.exportFactoryModal,
+      dom.clipStudioModal,
+      dom.skillsStudioModal,
+      dom.lanPreviewModal,
+      dom.newProjectModal,
+      dom.projectsHubModal,
+      dom.assetLightboxModal,
+      dom.aiSettingsModal,
+      opts?.ignoreShortcutsHelp ? null : getShortcutsHelpModal(),
+    ];
+    return modals.some((node) => Boolean(node?.classList.contains("open")));
+  }
+
+  function syncRedoStackWithSnapshot(): void {
+    const snap = projectState.snapshot;
+    const sessionId = snap?.projectSessionId ?? null;
+    const maxRev = snap ? Math.max(0, ...snap.revisions.map((r) => r.revision)) : 0;
+    if (sessionId !== trackedRedoSessionId) {
+      redoRevisionStack = [];
+      trackedRedoSessionId = sessionId;
+      trackedMaxRevision = maxRev;
+      return;
+    }
+    if (maxRev > trackedMaxRevision) {
+      redoRevisionStack = [];
+      trackedMaxRevision = maxRev;
+      return;
+    }
+    trackedMaxRevision = maxRev;
+    if (snap && redoRevisionStack.length > 0) {
+      const validRevs = new Set(snap.revisions.map((r) => r.revision));
+      redoRevisionStack = redoRevisionStack.filter((rev) => validRevs.has(rev));
+    }
+  }
+
+  async function handleShortcutUndoRevision(): Promise<void> {
+    syncRedoStackWithSnapshot();
+    const snap = projectState.snapshot;
+    if (
+      !snap ||
+      shortcutRollbackInFlight ||
+      isAnyWriteRunning() ||
+      projectState.projectSwitching ||
+      isSyncPendingSnapshot(snap) ||
+      stage.getAbState()?.active
+    ) {
+      return;
+    }
+    const prevRev = snap.pointers.previewRev;
+    if (prevRev === null) return;
+    const curRev = snap.revisions.find((r) => r.revision === prevRev);
+    const parentRev = curRev?.parentRevision;
+    if (!parentRev) return;
+
+    shortcutRollbackInFlight = true;
+    const origSessionId = snap.projectSessionId;
+    try {
+      await tuning.handleRollback(parentRev);
+      const after = projectState.snapshot;
+      if (
+        after &&
+        after.projectSessionId === origSessionId &&
+        after.pointers.previewRev === parentRev &&
+        !isSyncPendingSnapshot(after)
+      ) {
+        redoRevisionStack.push(prevRev);
+        showToast(
+          settings.t("shortcut.undoToast", { parent: parentRev, prev: prevRev }),
+          3600,
+        );
+      }
+    } finally {
+      shortcutRollbackInFlight = false;
+    }
+  }
+
+  async function handleShortcutRedoRevision(): Promise<void> {
+    syncRedoStackWithSnapshot();
+    const snap = projectState.snapshot;
+    if (
+      !snap ||
+      shortcutRollbackInFlight ||
+      isAnyWriteRunning() ||
+      projectState.projectSwitching ||
+      isSyncPendingSnapshot(snap) ||
+      stage.getAbState()?.active
+    ) {
+      return;
+    }
+    const curRev = snap.pointers.previewRev;
+    let redoRev: number | undefined;
+    while (redoRevisionStack.length > 0) {
+      const candidate = redoRevisionStack.pop()!;
+      if (candidate !== curRev && snap.revisions.some((r) => r.revision === candidate)) {
+        redoRev = candidate;
+        break;
+      }
+    }
+    if (redoRev === undefined) return;
+
+    shortcutRollbackInFlight = true;
+    const origSessionId = snap.projectSessionId;
+    try {
+      await tuning.handleRollback(redoRev);
+      const after = projectState.snapshot;
+      if (
+        after &&
+        after.projectSessionId === origSessionId &&
+        after.pointers.previewRev === redoRev &&
+        !isSyncPendingSnapshot(after)
+      ) {
+        showToast(settings.t("shortcut.redoToast", { version: redoRev }), 2800);
+      } else if (
+        after &&
+        after.projectSessionId === origSessionId &&
+        after.pointers.previewRev === curRev
+      ) {
+        redoRevisionStack.push(redoRev);
+      }
+    } finally {
+      shortcutRollbackInFlight = false;
+    }
   }
 
   function syncWindowsTitlebarOverlayInset(): void {
@@ -194,7 +382,11 @@ function startWorkbench(): void {
     }
     shellState.theme = res.theme;
     dom.appWindow.setAttribute("data-theme", res.theme);
-    dom.btnThemeToggle.textContent = res.theme === "dark" ? "暖白" : "暗色";
+    const toLight = res.theme === "dark";
+    const themeLabel = toLight ? "切换暖白主题" : "切换暗色主题";
+    dom.btnThemeToggle.innerHTML = toLight ? THEME_SUN_ICON_SVG : THEME_MOON_ICON_SVG;
+    dom.btnThemeToggle.title = themeLabel;
+    dom.btnThemeToggle.setAttribute("aria-label", themeLabel);
     revisions.setEditorTheme(res.theme);
     try {
       window.localStorage.setItem("pressmake.theme", res.theme);
@@ -205,16 +397,34 @@ function startWorkbench(): void {
   }
 
   function setActiveTab(tab: WorkbenchTab, refreshCode = true): void {
+    const prevTab = shellState.activeTab;
     shellState.activeTab = tab;
     dom.stagePane.dataset.activeTab = tab;
+    syncTopbarTabChrome();
+    if (controllersReady) {
+      if (tab === "assets") {
+        preview.setPickMode(false);
+      }
+      tuning.syncFloatingTuningLayout();
+      if (prevTab === "tuning" && tab === "game" && tuningState.dirtyKeys.size > 0 && !stage.getAbState()?.active) {
+        showToast("手感草稿仍在生效中，可随时点「调手感」还原或保存", 3200);
+      }
+    }
     if (projectState.snapshot) {
       dom.welcomeOverlay.classList.add("hidden");
     }
+    const isFloatingTuning =
+      tab === "tuning" &&
+      !stage.getAbState()?.active &&
+      (dom.stagePane.classList.contains("is-tuning-floating") ||
+        el("view-tuning").classList.contains("tuning-floating-drawer"));
     if (tab !== "game") {
       preview.setStageMoreOpen(false);
       preview.cancelStageRecording();
-      preview.pauseWave3ForInactiveTab();
-      preview.deferMountForInactiveTab();
+      if (!isFloatingTuning) {
+        preview.pauseWave3ForInactiveTab();
+        preview.deferMountForInactiveTab();
+      }
     }
     for (const btn of dom.stageTabs.querySelectorAll<HTMLButtonElement>(".tab")) {
       btn.classList.toggle("active", btn.dataset.tab === tab);
@@ -227,10 +437,10 @@ function startWorkbench(): void {
       diff: "view-diff",
     };
     for (const [k, id] of Object.entries(views)) {
-      el(id).classList.toggle("active", k === tab);
+      el(id).classList.toggle("active", k === tab || (isFloatingTuning && k === "game"));
     }
     preview.syncSceneInspectorVisibility();
-    if (tab === "game") preview.resumeDeferredMount();
+    if (tab === "game" || isFloatingTuning) preview.resumeDeferredMount();
     if (tab === "assets") {
       void assets.refreshWorkspaceMediaSection();
     }
@@ -254,6 +464,7 @@ function startWorkbench(): void {
 
   let promptDispatchWasBusy = false;
   function updateStatusChrome(): void {
+    syncRedoStackWithSnapshot();
     const promptDispatchBusy = isAnyWriteRunning() || projectState.projectSwitching ||
       Boolean(projectState.snapshot?.activeTurn || projectState.snapshot?.busyByOtherProcess) ||
       isSyncPendingSnapshot(projectState.snapshot);
@@ -319,7 +530,7 @@ function startWorkbench(): void {
     dom.btnCaptureCover.disabled = !currentPreview || stageState.coverCaptureBusy || projectState.projectSwitching;
     preview.renderRecordingControl(currentPreview);
     preview.renderWave3StageChrome(currentPreview);
-    dom.btnPickMode.disabled = !currentPreview || bridgeMode !== "connected";
+    dom.btnPickMode.disabled = shellState.activeTab === "assets" || !currentPreview || bridgeMode !== "connected";
     dom.btnExportZip.disabled =
       !hasProject || isAnyWriteRunning() || projectState.projectSwitching || syncPending || Boolean(snap?.needsRepair);
     if (dom.exportPopover.classList.contains("open")) {
@@ -368,9 +579,11 @@ function startWorkbench(): void {
     dom.verBtnDot.className =
       syncPending || snap?.needsRepair
         ? "status-dot rose"
-        : hasDirty || mountedRev === null
+        : hasDirty
           ? "status-dot amber"
-          : "status-dot";
+          : "status-dot is-clean hidden";
+    const tuningTabBtn = dom.stageTabs.querySelector<HTMLButtonElement>('[data-tab="tuning"]');
+    tuningTabBtn?.classList.toggle("has-draft", hasDirty);
 
     const showProgress = isAnyWriteRunning();
     dom.turnProgressBanner.classList.toggle("open", showProgress);
@@ -385,21 +598,26 @@ function startWorkbench(): void {
     const canEditValues = Boolean(
       currentPreview && snap && !turnState.isMutatingTurn && !stageState.aiPreviewPending && !inAb && !syncPending && !snap.needsRepair,
     );
-    const canLiveHotPatch = canEditValues && bridgeMode === "connected";
     tuning.renderQuickSliders(!canEditValues || isLegacy);
 
+    const tuningSubEl = document.querySelector<HTMLElement>("#view-tuning .tuning-full-only-sub");
     if (inAb) {
       dom.tuningFootHint.textContent = "版本对比中：已锁定参数与视口，退出对比后恢复编辑";
+      if (tuningSubEl) tuningSubEl.textContent = "版本对比中：已锁定参数，退出对比后恢复编辑";
     } else if (stageState.aiPreviewPending) {
       dom.tuningFootHint.textContent = `试玩 v${snap?.pointers.previewRev} 后可继续调参`;
-    } else if (isLegacy) {
-      dom.tuningFootHint.textContent = "旧版游戏暂不支持实时拖动生效，调完后点击保存即可应用";
+      if (tuningSubEl) tuningSubEl.textContent = `试玩 v${snap?.pointers.previewRev} 后可继续调参`;
     } else if (syncPending) {
       dom.tuningFootHint.textContent = "工作区同步尚未完成，重新打开项目即可自动恢复";
-    } else if (canLiveHotPatch) {
-      dom.tuningFootHint.textContent = "拖动滑条即刻在画面中生效，满意后保存为新版本";
+      if (tuningSubEl) tuningSubEl.textContent = "工作区同步尚未完成，重新打开项目即可自动恢复";
+    } else if (bridgeMode === "connected") {
+      const liveHint = "拖动即时热调，满意后保存为新版本";
+      dom.tuningFootHint.textContent = liveHint;
+      if (tuningSubEl) tuningSubEl.textContent = liveHint;
     } else {
-      dom.tuningFootHint.textContent = "保存后将自动试玩检查并生成新版本";
+      const offlineHint = "当前版本暂不支持热调，修改后点保存生成新版本";
+      dom.tuningFootHint.textContent = offlineHint;
+      if (tuningSubEl) tuningSubEl.textContent = offlineHint;
     }
 
     const nextRevNum = Math.max(0, ...(snap?.revisions.map((r) => r.revision) ?? [])) + 1;
@@ -416,8 +634,17 @@ function startWorkbench(): void {
             : "等待就绪";
 
     dom.btnFullReset.disabled = dom.btnQuickReset.disabled;
+    dom.btnFullReset.textContent = "还原";
     dom.btnFullSave.disabled = dom.btnQuickSave.disabled;
-    dom.btnFullSave.textContent = dom.btnQuickSave.textContent;
+    dom.btnFullSave.textContent = syncPending
+      ? "待恢复"
+      : inAb
+        ? "对比中"
+        : canCommit
+          ? (hasDirty ? `保存为 v${nextRevNum}` : "保存参数")
+          : turnState.isBootstrapping
+            ? "初始化中…"
+            : "等待就绪";
 
     dom.abBar.classList.toggle("open", inAb);
     dom.btnAbToggle.classList.toggle("active", inAb);
@@ -510,6 +737,9 @@ function startWorkbench(): void {
         mode?: "blank" | "template",
       ) => projects.openNewProjectModal(engine, mode),
       closeNewProjectModal: () => projects.closeNewProjectModal(),
+      openShortcutsHelp: () => openShortcutsHelpModal(),
+      closeShortcutsHelp: () => closeShortcutsHelpModal(),
+      getRedoRevisionStack: () => [...redoRevisionStack],
       refreshManagedProjects: () => projects.refreshManagedProjects(),
       getManagedProjects: () => projectState.managedProjects,
       setMobileAspect: (enabled: boolean) =>
@@ -577,6 +807,7 @@ function startWorkbench(): void {
       if (uiMode.isCreatorMode()) {
         turns.setComposerMode("execute");
       }
+      syncTopbarTabChrome();
       syncExportTopButtonLabel();
       settings.syncGodotPluginVisibility();
       projects.updateWelcomeTemplateCount();
@@ -653,8 +884,13 @@ function startWorkbench(): void {
   }
 
   function wireEvents(): void {
-    settings.bindSettingsEntryEvents();
-
+    let lastNonModalFocusEl: HTMLElement | null = null;
+    document.addEventListener("focusin", (ev) => {
+      const target = ev.target;
+      if (target instanceof HTMLElement && !target.closest(".modal-backdrop")) {
+        lastNonModalFocusEl = target;
+      }
+    });
     dom.btnThemeToggle.addEventListener("click", () => {
       void applyTheme(shellState.theme === "dark" ? "light" : "dark").catch((err) => {
         showToast(`主题切换失败：${err instanceof Error ? err.message : String(err)}`);
@@ -680,20 +916,35 @@ function startWorkbench(): void {
     });
     document.addEventListener("click", (e) => {
       const target = e.target as Node | null;
-      if (target && !dom.verPopover.contains(target) && target !== dom.verBtn) {
+      if (target && !dom.verPopover.contains(target) && !dom.verBtn.contains(target)) {
         dom.verPopover.classList.remove("open");
       }
-      if (target && !dom.bridgePopover.contains(target) && target !== dom.bridgeIcon) {
+      if (target && !dom.bridgePopover.contains(target) && !dom.bridgeIcon.contains(target)) {
         dom.bridgePopover.classList.remove("open");
       }
-      if (target && !dom.exportPopover.contains(target) && target !== dom.btnExportZip) {
+      if (target && !dom.exportPopover.contains(target) && !dom.btnExportZip.contains(target)) {
         dom.exportPopover.classList.remove("open");
       }
       if (target && !dom.stageMorePopover.contains(target) && !dom.btnStageMore.contains(target)) {
         preview.setStageMoreOpen(false);
       }
     });
-    // Global Escape modal dismiss & Cmd+Z / Ctrl+Z quick rollback to previous revision when not editing text
+    document.getElementById("btn-rail-help")?.addEventListener("click", () => {
+      toggleShortcutsHelpModal();
+    });
+    document.getElementById("btn-close-shortcuts-help")?.addEventListener("click", () => {
+      closeShortcutsHelpModal();
+    });
+    document.getElementById("btn-shortcuts-help-done")?.addEventListener("click", () => {
+      closeShortcutsHelpModal();
+    });
+    const shortcutsHelpModal = getShortcutsHelpModal();
+    shortcutsHelpModal?.addEventListener("click", (ev) => {
+      if (ev.target === shortcutsHelpModal) {
+        closeShortcutsHelpModal();
+      }
+    });
+    // Global Escape modal dismiss, desktop keyboard accelerators & safe undo/redo revision rollback
     window.addEventListener("beforeunload", () => {
       uiMode.dispose();
       turns.disposePromptQueueAndRetry();
@@ -703,35 +954,92 @@ function startWorkbench(): void {
     });
     document.addEventListener("keydown", (ev) => {
       if (ev.key === "Escape") {
-        if (turns.cancelVisibleRetry()) {
+        if (ev.defaultPrevented) return;
+        // Priority 1: Topmost open foreground modal -> close and return focus to its trigger
+        const modalLayers: ReadonlyArray<readonly [HTMLElement | null, () => void, () => HTMLElement | null]> = [
+          [getShortcutsHelpModal(), () => closeShortcutsHelpModal(), () => document.getElementById("btn-rail-help")],
+          [dom.cloudPublishModal, () => exporter.closeCloudPublishModal(), () => dom.btnExportZip],
+          [dom.exportFactoryModal, () => exporter.closeExportFactoryModal(), () => dom.btnExportZip],
+          [dom.clipStudioModal, () => preview.closeClipStudioModal(), () => dom.btnStageMore],
+          [dom.skillsStudioModal, () => skills.closeSkillsStudioModal(), () => dom.btnComposerSkills],
+          [dom.lanPreviewModal, () => preview.closeLanPreviewModal(), () => dom.btnExportZip],
+          [dom.newProjectModal, () => projects.closeNewProjectModal(), () => dom.btnRailNew],
+          [dom.projectsHubModal, () => projects.closeProjectsHub(), () => dom.btnOpenProjectTop],
+          [dom.assetLightboxModal, () => assets.closeAssetLightbox(), () => null],
+          [dom.aiSettingsModal, () => settings.closeAiSettingsModal(), () => dom.btnRailAiSettings],
+        ];
+        const openModal = modalLayers.find(([element]) => Boolean(element?.classList.contains("open")));
+        if (openModal) {
+          const [modalEl, closeFn, getFallbackTrigger] = openModal;
           ev.preventDefault();
+          ev.stopImmediatePropagation();
+          closeFn();
+          const activeEl = document.activeElement as HTMLElement | null;
+          const needsFocusRestore = !activeEl || activeEl === document.body || Boolean(modalEl?.contains(activeEl));
+          if (needsFocusRestore) {
+            const trigger =
+              (lastNonModalFocusEl && lastNonModalFocusEl.isConnected && !lastNonModalFocusEl.closest(".modal-backdrop")
+                ? lastNonModalFocusEl
+                : null) ??
+              getFallbackTrigger() ??
+              dom.composerInput;
+            trigger?.focus?.();
+          }
           return;
         }
-        const dismiss = [
-          [dom.cloudPublishModal, () => exporter.closeCloudPublishModal()],
-          [dom.exportFactoryModal, () => exporter.closeExportFactoryModal()],
-          [dom.clipStudioModal, () => preview.closeClipStudioModal()],
-          [dom.skillsStudioModal, () => skills.closeSkillsStudioModal()],
-          [dom.lanPreviewModal, () => preview.closeLanPreviewModal()],
-          [dom.newProjectModal, () => projects.closeNewProjectModal()],
-          [dom.projectsHubModal, () => projects.closeProjectsHub()],
-          [dom.assetLightboxModal, () => assets.closeAssetLightbox()],
-          [dom.aiSettingsModal, () => settings.closeAiSettingsModal()],
-          [dom.exportPopover, () => dom.exportPopover.classList.remove("open")],
+        // Priority 2: Open popovers
+        if (!dom.skillMentionPopover.classList.contains("hidden")) {
+          ev.preventDefault();
+          ev.stopImmediatePropagation();
+          skills.closeSkillMentionPopover();
+          dom.composerInput.focus();
+          return;
+        }
+        if (!dom.modelSwitcherPopover.classList.contains("hidden")) {
+          ev.preventDefault();
+          // Let settings-modal.ts listener sync its internal modelSwitcherOpen flag, then restore focus.
+          queueMicrotask(() => {
+            dom.modelSwitcherPopover.classList.add("hidden");
+            dom.btnComposerAi.classList.remove("open");
+            dom.btnComposerAi.focus();
+          });
+          return;
+        }
+        const popoverLayers: ReadonlyArray<readonly [HTMLElement | null, () => void]> = [
+          [dom.exportPopover, () => {
+            dom.exportPopover.classList.remove("open");
+            dom.btnExportZip.focus();
+          }],
+          [dom.verPopover, () => {
+            dom.verPopover.classList.remove("open");
+            dom.verBtn.focus();
+          }],
+          [dom.bridgePopover, () => {
+            dom.bridgePopover.classList.remove("open");
+            dom.bridgeIcon.focus();
+          }],
           [dom.stageMorePopover, () => {
             preview.setStageMoreOpen(false);
             dom.btnStageMore.focus();
           }],
-        ] as const;
-        const openLayer = dismiss.find(([element]) => element.classList.contains("open"));
-        if (openLayer) {
+        ];
+        const openPopover = popoverLayers.find(([element]) => Boolean(element?.classList.contains("open")));
+        if (openPopover) {
           ev.preventDefault();
-          openLayer[1]();
+          ev.stopImmediatePropagation();
+          openPopover[1]();
           return;
         }
+        // Priority 3: Active annotation / pick mode / fullscreen / theatre
         if (preview.isAnnotatorOpen()) {
           ev.preventDefault();
           preview.closeStageAnnotator();
+          return;
+        }
+        if (dom.pickOverlay.classList.contains("active") || dom.btnPickMode.classList.contains("active")) {
+          ev.preventDefault();
+          preview.setPickMode(false);
+          dom.btnPickMode.focus();
           return;
         }
         if (stageState.stageFullscreen) {
@@ -744,26 +1052,146 @@ function startWorkbench(): void {
           preview.setStageTheatreMode(false);
           return;
         }
-      }
-      const target = ev.target as HTMLElement | null;
-      const isEditable =
-        target &&
-        (target.tagName === "INPUT" ||
-          target.tagName === "TEXTAREA" ||
-          target.isContentEditable ||
-          Boolean(target.closest(".cm-editor")));
-      if (isEditable) return;
-      if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === "z") {
-        if (preview.handleAnnotatorUndo(ev.shiftKey)) {
+        // Priority 4: ONLY when no modal/popover/overlay is open -> cancel pending auto-retry
+        if (turns.cancelVisibleRetry()) {
           ev.preventDefault();
           return;
         }
-        if (ev.shiftKey) return;
-        const snap = projectState.snapshot;
-        const curRev = snap?.revisions.find((r) => r.revision === snap.pointers.previewRev);
-        if (curRev?.parentRevision && !isAnyWriteRunning() && !stage.getAbState()?.active) {
+      }
+      const target = ev.target as HTMLElement | null;
+      const isEditable = Boolean(
+        target &&
+          (target.tagName === "INPUT" ||
+            target.tagName === "TEXTAREA" ||
+            target.tagName === "SELECT" ||
+            target.isContentEditable ||
+            Boolean(target.closest(".cm-editor"))),
+      );
+      const mod = ev.metaKey || ev.ctrlKey;
+      const keyLower = ev.key.toLowerCase();
+      const isMac =
+        dom.appWindow.getAttribute("data-platform") === "darwin" ||
+        (typeof navigator !== "undefined" && /mac/i.test(navigator.platform || navigator.userAgent));
+
+      // Cmd/Ctrl + , : Open Settings
+      if (mod && !ev.altKey && !ev.shiftKey && ev.key === ",") {
+        ev.preventDefault();
+        if (!dom.aiSettingsModal.classList.contains("open")) {
+          closeShortcutsHelpModal();
+          if (!hasOpenModal({ ignoreShortcutsHelp: true })) {
+            settings.openAiSettingsModal();
+          }
+        }
+        return;
+      }
+
+      // Cmd/Ctrl + / : Toggle Shortcuts Help Modal
+      if (mod && !ev.altKey && !ev.shiftKey && (ev.key === "/" || ev.code === "Slash")) {
+        ev.preventDefault();
+        if (getShortcutsHelpModal()?.classList.contains("open")) {
+          closeShortcutsHelpModal();
+        } else if (!hasOpenModal({ ignoreShortcutsHelp: true })) {
+          openShortcutsHelpModal();
+        }
+        return;
+      }
+
+      // Cmd/Ctrl + N : New Project
+      if (mod && !ev.altKey && !ev.shiftKey && keyLower === "n") {
+        ev.preventDefault();
+        if (
+          !hasOpenModal({ ignoreShortcutsHelp: true }) &&
+          !projectState.projectSwitching &&
+          !turnState.isBootstrapping
+        ) {
+          closeShortcutsHelpModal();
+          projects.openNewProjectModal();
+        }
+        return;
+      }
+
+      // Cmd/Ctrl + 1/2/3 (+ 4/5 in Developer Mode) : Switch Stage Tabs
+      if (
+        mod &&
+        !ev.altKey &&
+        !ev.shiftKey &&
+        (ev.key === "1" || ev.key === "2" || ev.key === "3" || ev.key === "4" || ev.key === "5")
+      ) {
+        if (!hasOpenModal() && projectState.snapshot) {
+          const tabMap: Record<string, WorkbenchTab | null> = {
+            "1": "game",
+            "2": "tuning",
+            "3": "assets",
+            "4": uiMode.isDeveloperMode() ? "code" : null,
+            "5": uiMode.isDeveloperMode() ? "diff" : null,
+          };
+          const nextTab = tabMap[ev.key] ?? null;
+          if (nextTab) {
+            ev.preventDefault();
+            setActiveTab(nextTab);
+          }
+        }
+        return;
+      }
+
+      // Cmd/Ctrl + R : Restart Current Playtest
+      if (mod && !ev.altKey && !ev.shiftKey && keyLower === "r") {
+        if (!hasOpenModal() && stage.getCurrentPreview() && !dom.btnStageRestart.disabled) {
           ev.preventDefault();
-          void tuning.handleRollback(curRev.parentRevision);
+          if (shellState.activeTab !== "game") {
+            setActiveTab("game");
+          }
+          dom.btnStageRestart.click();
+          showToast(settings.t("shortcut.restartToast"), 1600);
+        }
+        return;
+      }
+
+      if (isEditable) return;
+
+      // ? : Toggle Shortcuts Help Modal (outside editable inputs)
+      if (!mod && !ev.altKey && ev.key === "?") {
+        if (getShortcutsHelpModal()?.classList.contains("open")) {
+          ev.preventDefault();
+          closeShortcutsHelpModal();
+        } else if (!hasOpenModal({ ignoreShortcutsHelp: true })) {
+          ev.preventDefault();
+          openShortcutsHelpModal();
+        }
+        return;
+      }
+
+      // Cmd/Ctrl + Z (Undo) & Cmd/Ctrl + Shift + Z / Ctrl + Y (Redo)
+      const isUndo = mod && !ev.altKey && !ev.shiftKey && keyLower === "z";
+      const isRedo =
+        (mod && !ev.altKey && ev.shiftKey && keyLower === "z") ||
+        (!isMac && ev.ctrlKey && !ev.metaKey && !ev.altKey && !ev.shiftKey && keyLower === "y");
+      if (isUndo || isRedo) {
+        if (preview.handleAnnotatorUndo(isRedo)) {
+          ev.preventDefault();
+          return;
+        }
+        if (hasOpenModal()) return;
+        if (isUndo) {
+          const snap = projectState.snapshot;
+          const curRev = snap?.revisions.find((r) => r.revision === snap.pointers.previewRev);
+          if (
+            curRev?.parentRevision &&
+            !isAnyWriteRunning() &&
+            !stage.getAbState()?.active &&
+            !shortcutRollbackInFlight
+          ) {
+            ev.preventDefault();
+            void handleShortcutUndoRevision();
+          }
+        } else if (
+          redoRevisionStack.length > 0 &&
+          !isAnyWriteRunning() &&
+          !stage.getAbState()?.active &&
+          !shortcutRollbackInFlight
+        ) {
+          ev.preventDefault();
+          void handleShortcutRedoRevision();
         }
       }
     });
@@ -774,6 +1202,7 @@ function startWorkbench(): void {
       });
     }
 
+    settings.bindSettingsEntryEvents();
     projects.bindEvents();
     settings.bindEvents();
     preview.bindEvents();

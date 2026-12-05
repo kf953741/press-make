@@ -32,6 +32,138 @@ function truncateBoundedText(raw: string, maxChars: number): string {
   return `${trimmed.slice(0, maxChars - 1).trimEnd()}…`;
 }
 
+const GENERIC_GATE_FALLBACK_ZH =
+  "存在 1 项技术门禁检查未通过（可展开下方技术详情查看原文）";
+
+const HUMANIZED_DIAGNOSIS_RULES: ReadonlyArray<{ pattern: RegExp; zh: string }> = [
+  {
+    pattern: /experience\s*probe|design-constraints\.json/i,
+    zh: "这一版缺少操作与体验自检配置（桌面与触屏控制验证），需要 AI 自动补齐。",
+  },
+  {
+    pattern: /\b(?:blank|white\s*screen|black\s*screen|stuck\s*frame|static\s*frame)\b|canvas_renders_non_blank|non_blank_canvas|fast_smoke_render/i,
+    zh: "游戏画面未能正常渲染或停留在静止帧。",
+  },
+  {
+    pattern: /^\[(?:PageError|ConsoleError)\]|console\s*error|consoleErrors|page\s*error|pageErrors|\buncaught\b|\b(?:ReferenceError|TypeError|SyntaxError|RangeError)\b/i,
+    zh: "试玩运行期间触发了脚本报错，AI 可根据日志自动修复。",
+  },
+  {
+    pattern: /\b(?:tsc|vite|esbuild|rollup|webpack)\b|\b(?:build|compil(?:e|ed|ing|ation))\b|\bTS\d{4}:/i,
+    zh: "代码构建未通过语法或依赖检查。",
+  },
+  {
+    pattern: /\b(?:timeout|timed?\s*out)\b/i,
+    zh: "试玩启动或交互响应超时。",
+  },
+  {
+    pattern: /\b(?:assets?|404|missing\s+file|enoent|textures?)\b|\.(?:glb|gltf)\b/i,
+    zh: "缺少游戏引用的贴图、音频或 3D 模型资源。",
+  },
+  {
+    pattern: /\b(?:mobile|viewport|touch|overflow)\b/i,
+    zh: "手机竖屏布局或触控适配未通过检查。",
+  },
+  {
+    pattern: /\b(?:bash|permission|sandbox|denied|eacces|eperm)\b/i,
+    zh: "执行命令受到沙箱权限限制，未完成该步骤。",
+  },
+];
+
+function countMatches(text: string, re: RegExp): number {
+  return (text.match(re) ?? []).length;
+}
+
+function containsRawCodeOrEnglishWall(text: string): boolean {
+  if (/^\[(?:Gate|PageError|ConsoleError|Validation|Build)\]/i.test(text)) return true;
+  if (/\b\w*(?:Error|Exception)\s*:/i.test(text)) return true;
+  if (/\bat\s+[\w.$<>]+\s*\(/i.test(text)) return true;
+  if (/(?:=>|::|https?:\/\/|file:\/\/)/i.test(text)) return true;
+  if (/(?:^|[\s(])[\w./-]+\.(?:ts|tsx|js|mjs|cjs|json|gd|tscn)\b/i.test(text)) return true;
+  if (/[A-Za-z]{2,}(?:\s+[A-Za-z]{2,}){2,}/.test(text)) return true;
+  const cjk = countMatches(text, /[\u4e00-\u9fff]/g);
+  const latin = countMatches(text, /[A-Za-z]/g);
+  if (cjk < 4 && latin >= 3) return true;
+  if (cjk > 0 && latin > cjk * 2) return true;
+  return false;
+}
+
+/**
+ * Translates raw English gate/validation/runtime error lines into calm, plain Chinese
+ * creator explanations while preserving already-readable Chinese descriptions cleanly.
+ */
+export function humanizeDiagnosisItemZh(raw: string): string {
+  const trimmed = raw.trim().replace(/\s+/g, " ");
+  if (!trimmed) return "";
+
+  for (const rule of HUMANIZED_DIAGNOSIS_RULES) {
+    if (rule.pattern.test(trimmed)) {
+      return rule.zh;
+    }
+  }
+
+  const hadRawTag = /^\[(?:Gate|PageError|ConsoleError|Validation|Build)\]\s*/i.test(trimmed);
+  const body = hadRawTag
+    ? trimmed.replace(/^\[(?:Gate|PageError|ConsoleError|Validation|Build)\]\s*/i, "").trim()
+    : trimmed;
+  if (!body) return GENERIC_GATE_FALLBACK_ZH;
+
+  if (!hadRawTag && !containsRawCodeOrEnglishWall(body)) {
+    return body;
+  }
+
+  // If a protocol helper prefixed a clean Chinese explanation before a raw English tail
+  // (e.g. "场景缺少真实日照投射阴影（SHADOWLESS_SUNLIT_WORLD）：..."), keep the clean Chinese prefix.
+  if (!hadRawTag) {
+    const colonIdx = body.indexOf("：");
+    if (colonIdx >= 4) {
+      const prefix = body
+        .slice(0, colonIdx)
+        .replace(/（[A-Z0-9_.\s/-]+）/g, "")
+        .replace(/\([A-Z0-9_.\s/-]+\)/g, "")
+        .trim();
+      if (countMatches(prefix, /[\u4e00-\u9fff]/g) >= 4 && !containsRawCodeOrEnglishWall(prefix)) {
+        return /[。！？.!?]$/.test(prefix) ? prefix : `${prefix}。`;
+      }
+    }
+  }
+
+  return GENERIC_GATE_FALLBACK_ZH;
+}
+
+/**
+ * Produces a deduplicated list of creator-friendly Chinese bullets for a failed playtest
+ * or validation diagnosis without leaking raw English gate walls or duplicating logs.
+ */
+export function buildFriendlyDiagnosisItems(diagnosis: FailedPlaytestDiagnosis): string[] {
+  const sources =
+    diagnosis.itemsZh.length > 0
+      ? diagnosis.itemsZh
+      : [...diagnosis.rawReasons, ...diagnosis.pageErrors, ...diagnosis.consoleErrors];
+
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const raw of sources) {
+    const friendly = humanizeDiagnosisItemZh(raw);
+    if (!friendly || seen.has(friendly)) continue;
+    seen.add(friendly);
+    result.push(friendly);
+    if (result.length >= 6) break;
+  }
+
+  if (result.length === 0) {
+    if (diagnosis.stage === "build") {
+      return ["代码构建未通过语法或依赖检查。"];
+    }
+    if (diagnosis.stage === "validation") {
+      return [GENERIC_GATE_FALLBACK_ZH];
+    }
+    return ["这一版暂未通过自动试玩验收，可点击下方按钮让 AI 自动修复。"];
+  }
+
+  return result;
+}
+
 export function buildFailureDiagnosisRepairPayload(
   diagnosis: FailedPlaytestDiagnosis,
   resumeCandidate = true,

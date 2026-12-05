@@ -20,6 +20,7 @@ import {
   shouldSubmitComposerKeydown,
 } from "./bridge-client.js";
 import { STAGE_VIEWPORT_PRESETS, isStageViewportPreset } from "./preview-stage.js";
+import { parseDirectTuning } from "./creator-flow.js";
 import {
   CodeEditorController,
   detectCodeLanguage,
@@ -1238,6 +1239,10 @@ describe("@pressmake/workbench M5R — Capability-driven Providers Registry, Def
     };
     expect(isAiReadyForSettings(baseSettings, ["openai"])).toBe(true);
     expect(isAiReadyForSettings(disabledBuiltinSettings, ["openai"])).toBe(false);
+    expect(isAiReadyForSettings({
+      ...baseSettings,
+      byok: { presetId: "custom-openai", providerId: "elevenlabs", modelId: "eleven_v4" },
+    }, ["elevenlabs"])).toBe(false);
 
     const disabledCustomSettings: AiSettings = {
       ...baseSettings,
@@ -2022,6 +2027,17 @@ class MockDomNode {
 }
 
 describe("AI Enhance Prompt UI & Plan Mode DirectorSpec rendering", () => {
+  it("routes only a complete, declared slider request to direct tuning", () => {
+    const specs = [{
+      key: "steeringSensitivity", label: "转向灵敏度", type: "number" as const, category: "feel" as const,
+      defaultValue: 1, min: 0.5, max: 2.5, step: 0.1,
+    }];
+    expect(parseDirectTuning("把转向灵敏度调到 1.3", specs, {})).toEqual({ steeringSensitivity: 1.3 });
+    expect(parseDirectTuning("转向灵敏一点", specs, {})).toEqual({ steeringSensitivity: 1.2 });
+    expect(parseDirectTuning("把转向灵敏度调到 3", specs, {})).toBeUndefined();
+    expect(parseDirectTuning("把转向灵敏度调到 1.3，再加一条赛道", specs, {})).toBeUndefined();
+  });
+
   afterEach(() => {
     vi.unstubAllGlobals();
   });
@@ -2238,8 +2254,11 @@ describe("AI Enhance Prompt UI & Plan Mode DirectorSpec rendering", () => {
       enhancedPrompt: expandedLong,
     });
     await turns.handleComposerSubmit();
+    expect(enhancePrompt).toHaveBeenLastCalledWith(
+      expect.objectContaining({ prompt: "做一个 3D 卡通卡丁车漂移游戏", scope: "first-playable" }),
+    );
     expect(submitAgentTurn).toHaveBeenCalledWith(
-      expect.objectContaining({ prompt: expandedLong }),
+      expect.objectContaining({ prompt: expandedLong, originalPrompt: "做一个 3D 卡通卡丁车漂移游戏" }),
     );
     // Subsequent turns after v1 (previewRev >= 1) skip auto-enhance even when toggle stays ON
     enhancePrompt.mockClear();
@@ -2307,6 +2326,7 @@ describe("AI Enhance Prompt UI & Plan Mode DirectorSpec rendering", () => {
       btnWelcomeNew: makeEl("button", "btn-welcome-new"),
       btnWelcomeHub: makeEl("button", "btn-welcome-hub"),
       btnWelcomeSeeAll: makeEl("button", "btn-welcome-see-all"),
+      btnWelcomeHeroCreate: makeEl("button", "btn-welcome-hero-create"),
       welcomeQuickTemplates: makeEl("div", "welcome-quick-templates"),
       blankIdeaChips: makeEl("div", "blank-idea-chips"),
       btnRailHome: makeEl("button", "btn-rail-home"),
@@ -2392,6 +2412,37 @@ describe("AI Enhance Prompt UI & Plan Mode DirectorSpec rendering", () => {
     dom.btnNewProjEnhanceUndo.click();
     expect(dom.inpNewProjPrompt.value).toBe("像素微缩 3D 网球");
     expect(dom.btnNewProjEnhanceUndo.classList.contains("hidden")).toBe(true);
+  });
+
+  it("keeps newer project storage stats when an earlier refresh resolves last", async () => {
+    const dom = {
+      bridgeCasSection: new MockDomNode("section"),
+      bridgeCasSize: new MockDomNode("span"),
+      bridgeCasDetail: new MockDomNode("span"),
+      btnBridgePruneCache: new MockDomNode("button"),
+    };
+    const state = createWorkbenchState();
+    state.project.snapshot = {
+      project: { projectId: "storage-fixture" },
+      projectSessionId: "storage-session",
+    } as NonNullable<typeof state.project.snapshot>;
+    const fresh = { totalBytes: 2048, sourceSnapshotCount: 2, artifactCount: 1, reclaimableBytes: 0 };
+    let resolveOlder!: (usage: typeof fresh) => void;
+    const earlier = new Promise<typeof fresh>((resolve) => { resolveOlder = resolve; });
+    const getProjectStorageStats = vi.fn().mockReturnValueOnce(earlier).mockResolvedValue(fresh);
+    const workspace = createProjectsWorkspace({
+      dom,
+      state,
+      desktop: { getProjectStorageStats },
+      shell: { isAnyWriteRunning: () => false },
+    } as unknown as Parameters<typeof createProjectsWorkspace>[0]);
+
+    const oldRefresh = workspace.refreshStorageUsage();
+    await workspace.refreshStorageUsage();
+    expect(dom.bridgeCasDetail.textContent).toContain("历史快照 2 个");
+    resolveOlder({ ...fresh, sourceSnapshotCount: 1 });
+    await oldRefresh;
+    expect(dom.bridgeCasDetail.textContent).toContain("历史快照 2 个");
   });
 
   it("renders structured DirectorSpec inside stream-view Plan Mode cards", () => {
@@ -2804,6 +2855,10 @@ describe("Wave B Frontend Experience (Cut 1 / Cut 3 / Cut 4 / Cut 5)", () => {
       estimatedTokensBefore: 195_000,
       estimatedTokensAfter: 20_000,
     }));
+    const preview = { revision: 1 };
+    let hasTunablePreview = false;
+    const tune = vi.fn(async () => ({ appliedKeys: ["chaseDistance"], tuning: { chaseDistance: 5.4 } }));
+    const setDraftParam = vi.fn();
 
     const turns = createTurnController({
       dom: dom as never,
@@ -2814,7 +2869,13 @@ describe("Wave B Frontend Experience (Cut 1 / Cut 3 / Cut 4 / Cut 5)", () => {
         compactChatSession,
         onStudioEvent: () => () => {},
       } as never,
-      stage: { getAbState: () => null, getCurrentPreview: () => null, getBridgeMode: () => "disconnected", getLastProjection: () => null } as never,
+      stage: {
+        getAbState: () => null,
+        getCurrentPreview: () => hasTunablePreview ? preview : null,
+        getBridgeMode: () => hasTunablePreview ? "connected" : "disconnected",
+        getLastProjection: () => null,
+        bridge: { tune },
+      } as never,
       shell: {
         isAnyWriteRunning: () => false,
         showToast,
@@ -2848,7 +2909,7 @@ describe("Wave B Frontend Experience (Cut 1 / Cut 3 / Cut 4 / Cut 5)", () => {
         refreshChatHistory: vi.fn(async () => {}),
         getCurrentAiErrorContext: () => ({}),
       } as never,
-      tuning: { renderTuningPanel: vi.fn(), syncDraftFromSnapshot: vi.fn(() => ({})), getDirtyPatch: () => ({}) } as never,
+      tuning: { renderTuningPanel: vi.fn(), syncDraftFromSnapshot: vi.fn(() => ({})), getDirtyPatch: () => ({}), setDraftParam } as never,
     });
     turns.bindEvents();
 
@@ -2860,7 +2921,10 @@ describe("Wave B Frontend Experience (Cut 1 / Cut 3 / Cut 4 / Cut 5)", () => {
     await turns.handleComposerSubmit();
 
     // Creator Mode silently auto-enhances blank first turn, forces execute, and passes auto effort + auto verificationTrack
-    expect(enhancePrompt).toHaveBeenCalledTimes(1);
+    expect(enhancePrompt).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      prompt: "做一个雪山机甲竞速",
+      scope: "first-playable",
+    }));
     expect(submitAgentTurn).toHaveBeenCalledWith(
       expect.objectContaining({
         prompt: "# 导演级雪山机甲竞速规格书\n含首帧镜头、配色、地标与自检。",
@@ -2887,6 +2951,27 @@ describe("Wave B Frontend Experience (Cut 1 / Cut 3 / Cut 4 / Cut 5)", () => {
         verificationTrack: "auto",
       }),
     );
+    state.project.snapshot!.config = {
+      schemaVersion: 1,
+      specs: [{ key: "chaseDistance", label: "追尾距离", type: "number", category: "presentation", defaultValue: 5.8, min: 4, max: 8, step: 0.1 }],
+      values: { chaseDistance: 5.8 },
+    };
+    state.tuning.draftValues = { chaseDistance: 5.8 };
+    state.stage.aiPreviewPending = false;
+    hasTunablePreview = true;
+    submitAgentTurn.mockClear();
+    dom.composerInput.value = "把镜头拉近一点";
+    await turns.handleComposerSubmit();
+    expect(tune).toHaveBeenCalledExactlyOnceWith({ chaseDistance: 5.4 });
+    expect(setDraftParam).toHaveBeenCalledExactlyOnceWith("chaseDistance", 5.4);
+    expect(submitAgentTurn).not.toHaveBeenCalled();
+
+    dom.composerInput.value = "把镜头拉近一点，然后重新设计赛道";
+    await turns.handleComposerSubmit();
+    expect(submitAgentTurn).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      prompt: "把镜头拉近一点，然后重新设计赛道",
+    }));
+    expect(tune).toHaveBeenCalledTimes(1);
   });
 
   it("wires Share-First popover LAN QR button, Pre-Ship Full Check banner, and Cloud Share Link Result Card", async () => {
@@ -3314,7 +3399,7 @@ describe("Wave B Frontend Experience (Cut 1 / Cut 3 / Cut 4 / Cut 5)", () => {
       },
     });
     expect(readyPill.dotClass).toBe("status-dot");
-    expect(readyPill.text).toBe("✨ AI 已就绪 · 本地 3D 管线开箱即用");
+    expect(readyPill.text).toBe("AI 已就绪 · 本地 3D 管线开箱即用");
     expect(readyPill.text).not.toMatch(/Blender|Godot/i);
 
     const detectedPill = formatWelcomeOnboardingPill({
@@ -3739,7 +3824,10 @@ describe("Wave B Frontend Experience (Cut 1 / Cut 3 / Cut 4 / Cut 5)", () => {
     const submitPromise = turns.handleComposerSubmit();
     await Promise.resolve();
 
-    expect(enhancePrompt).toHaveBeenCalledTimes(1);
+    expect(enhancePrompt).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      prompt: shortIdea,
+      scope: "first-playable",
+    }));
     const reqId = (enhancePrompt.mock.calls[0] as unknown as [{ requestId: string }])[0].requestId;
     expect(showToast).toHaveBeenCalledWith("正在理解你的创意…", 3200);
     expect(dom.turnProgressBanner.classList.contains("open")).toBe(true);
@@ -3766,12 +3854,308 @@ describe("Wave B Frontend Experience (Cut 1 / Cut 3 / Cut 4 / Cut 5)", () => {
 
     // Backend receives the enhanced director spec, while visible user chat bubble stays clean & concise
     expect(submitAgentTurn).toHaveBeenCalledWith(
-      expect.objectContaining({ prompt: verboseSpec }),
+      expect.objectContaining({ prompt: verboseSpec, originalPrompt: shortIdea }),
     );
     expect(addNote).toHaveBeenCalledWith("user", shortIdea, expect.any(Object));
     expect(addNote).not.toHaveBeenCalledWith("user", verboseSpec, expect.anything());
     expect(dom.composerInput.value).toBe("");
     expect(dom.turnProgressBanner.classList.contains("open")).toBe(false);
     expect(dom.btnComposerSend.disabled).toBe(false);
+  });
+
+  it("supports acp-cli / antigravity-cli readiness, fallback catalog, and welcome onboarding pill", () => {
+    const agSettings: AiSettings = {
+      activeEngine: "acp-cli",
+      byok: { presetId: "openai", providerId: "openai", modelId: "gpt-4.1" },
+      codex: { enabled: false, imageGenerationEnabled: false, webSearchMode: "cached", projectPermissions: {} },
+      acp: {
+        activeAgentId: "antigravity",
+        agents: {
+          antigravity: { enabled: false, permissionMode: "accept-edits", sandbox: true },
+        },
+      },
+    };
+    expect(isAiReadyForSettings(agSettings, [])).toBe(false);
+    const enabledAg: AiSettings = {
+      ...agSettings,
+      acp: {
+        activeAgentId: "antigravity",
+        agents: {
+          antigravity: { enabled: true, modelId: "gemini-4-neon", permissionMode: "accept-edits", sandbox: true },
+        },
+      },
+    };
+    expect(isAiReadyForSettings(enabledAg, [])).toBe(true);
+    expect(BUILTIN_PROVIDER_IDS).toContain("antigravity-cli");
+
+    const caps = buildFallbackMediaCapabilities(enabledAg, [], null, null, {
+      agentId: "antigravity",
+      displayName: "Antigravity CLI",
+      found: true,
+      binaryPath: "/opt/homebrew/bin/agy",
+      realPath: "/opt/homebrew/bin/agy",
+      source: "path",
+      version: "1.5.24",
+      compatible: true,
+      signedIn: true,
+      authStatus: "signed-in",
+      tierName: "Google AI Ultra",
+      supportsHttpMcp: true,
+      supportsFork: true,
+      supportsImages: true,
+      models: [{ id: "gemini-4-neon", displayName: "Gemini 4 Neon", reasoningEfforts: ["low", "high", "xhigh"] }],
+      modes: ["accept-edits"],
+      diagnostic: null,
+      checkedAt: "2026-12-05T00:00:00.000Z",
+    });
+    const agProvider = caps.providers.find((p) => p.id === "antigravity-cli");
+    expect(agProvider).toMatchObject({
+      id: "antigravity-cli",
+      kind: "local-cli",
+      connected: true,
+      enabled: true,
+      capabilities: ["llm"],
+    });
+    expect(agProvider?.statusHint).toContain("1.5.24");
+  });
+
+  it("matches sfxModels, musicModels, and model3dModels in filterProvidersCatalog search queries", () => {
+    const caps = buildFallbackMediaCapabilities(
+      {
+        activeEngine: "pi-byok",
+        byok: { presetId: "openai", providerId: "openai", modelId: "gpt-4.1" },
+        codex: { enabled: false, imageGenerationEnabled: false, webSearchMode: "cached", projectPermissions: {} },
+      },
+      ["elevenlabs", "voxa3d"],
+      null,
+      null,
+      null,
+    );
+    const sfxHit = filterProvidersCatalog(caps.providers, { filter: "all", query: "eleven_text_to_sound_v3" });
+    expect([...sfxHit.connected, ...sfxHit.available].some((p) => p.id === "elevenlabs")).toBe(true);
+    const musicHit = filterProvidersCatalog(caps.providers, { filter: "all", query: "music_v2_5" });
+    expect([...musicHit.connected, ...musicHit.available].some((p) => p.id === "elevenlabs")).toBe(true);
+    const model3dHit = filterProvidersCatalog(caps.providers, { filter: "all", query: "lowpoly_textured" });
+    expect([...model3dHit.connected, ...model3dHit.available].some((p) => p.id === "voxa3d")).toBe(true);
+  });
+
+  it("tracks agent_wait_state without mutating lastActivityAtMs and offers resume for cancelled drafts", async () => {
+    const byId = new Map<string, MockDomNode>();
+    const makeEl = (tag: string, id: string, initialClass = "") => {
+      const node = new MockDomNode(tag, id);
+      if (initialClass) node.className = initialClass;
+      byId.set(id, node);
+      return node;
+    };
+    vi.stubGlobal("document", {
+      createElement: (tag: string) => new MockDomNode(tag),
+      getElementById: (id: string) => byId.get(id) ?? null,
+      documentElement: { dataset: {} as Record<string, string> },
+      body: { dataset: {} as Record<string, string> },
+    });
+    vi.stubGlobal("window", { setInterval, clearInterval, setTimeout, clearTimeout });
+
+    try {
+      const dom = {
+        composerInput: makeEl("textarea", "composer-input"),
+        btnComposerEnhance: makeEl("button", "btn-composer-enhance"),
+        composerEnhanceLabel: makeEl("span", "composer-enhance-label"),
+        btnComposerAutoEnhance: makeEl("button", "btn-composer-auto-enhance"),
+        btnComposerEffort: makeEl("button", "btn-composer-effort"),
+        btnComposerEnhanceUndo: makeEl("button", "btn-composer-enhance-undo", "hidden"),
+        chkNewProjAutoEnhance: makeEl("input", "chk-new-proj-auto-enhance"),
+        btnModeExecute: makeEl("button", "btn-mode-execute", "active"),
+        btnModePlan: makeEl("button", "btn-mode-plan"),
+        composerPlanBanner: makeEl("div", "composer-plan-banner", "hidden"),
+        composerAttachmentsRow: makeEl("div", "composer-attachments-row", "hidden"),
+        composerBox: makeEl("div", "composer-box"),
+        turnProgressBanner: makeEl("div", "turn-progress-banner"),
+        turnProgressLabel: makeEl("span", "turn-progress-label"),
+        btnCancelTurn: makeEl("button", "btn-cancel-turn"),
+        btnComposerSend: makeEl("button", "btn-composer-send"),
+        btnComposerAttach: makeEl("button", "btn-composer-attach"),
+        inpComposerFile: makeEl("input", "inp-composer-file"),
+        composerQueueBar: makeEl("div", "composer-queue-bar", "hidden"),
+        composerQueueTitle: makeEl("span", "composer-queue-title"),
+        composerQueueList: makeEl("div", "composer-queue-list"),
+        btnClearPromptQueue: makeEl("button", "btn-clear-prompt-queue"),
+        composerRetryBanner: makeEl("div", "composer-retry-banner", "hidden"),
+        composerRetryText: makeEl("span", "composer-retry-text"),
+        btnCancelAutoRetry: makeEl("button", "btn-cancel-auto-retry"),
+        btnChatCompact: makeEl("button", "btn-chat-compact"),
+        btnChatNew: makeEl("button", "btn-chat-new"),
+      };
+      const state = createWorkbenchState();
+      const sessionId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+      state.project.snapshot = {
+        projectSessionId: sessionId,
+        project: {
+          projectId: "proj-wait-resume",
+          name: "Wait Resume Demo",
+          engineId: "three-3d",
+          skeletonId: "blank",
+          servingProfile: "standard-static",
+          createdAt: "2026-12-05T00:00:00.000Z",
+        },
+        workspaceDir: "/tmp/wait-resume",
+        pointers: {
+          projectId: "proj-wait-resume",
+          previewRev: 1,
+          casVersion: 2,
+          workerEpoch: 1,
+          publishedRev: null,
+          publishedDigestLabel: null,
+          updatedAt: "2026-12-05T00:00:00.000Z",
+        },
+        syncState: {
+          projectId: "proj-wait-resume",
+          syncedCasVersion: 2,
+          activeAttemptId: null,
+          updatedAt: "2026-12-05T00:00:00.000Z",
+        },
+        bootstrapState: "ready",
+        busyByOtherProcess: false,
+        needsRepair: false,
+        activeTurn: null,
+        revisions: [],
+        config: null,
+        assetsManifest: null,
+        preview: null,
+      };
+      const studioListeners: Array<(ev: Record<string, unknown>) => void> = [];
+      const candidateRev = "c".repeat(64);
+      const baseRev = "a".repeat(64);
+      let resolveTurn!: (v: unknown) => void;
+      const submitAgentTurn = vi.fn(() => new Promise((resolve) => { resolveTurn = resolve; }));
+      const addNote = vi.fn();
+      const renderLiveStream = vi.fn();
+      const i18n = createWorkbenchI18n({ initialLocale: "zh-CN", storage: null });
+      const uiMode = createUiModeController({ initialMode: "creator", storage: null });
+
+      const turns = createTurnController({
+        dom: dom as never,
+        uiMode,
+        desktop: {
+          submitAgentTurn,
+          onStudioEvent: (cb: (ev: Record<string, unknown>) => void) => {
+            studioListeners.push(cb);
+            return () => {};
+          },
+        } as never,
+        stage: { getAbState: () => null, getCurrentPreview: () => null, getBridgeMode: () => "disconnected", getLastProjection: () => null } as never,
+        shell: {
+          isAnyWriteRunning: () => state.turn.isMutatingTurn,
+          showToast: vi.fn(),
+          updateStatusChrome: vi.fn(),
+          isCurrentWorkspaceRevision: () => true,
+          setActiveTab: vi.fn(),
+          isSyncPendingSnapshot: () => false,
+          copyTextWithToast: vi.fn(),
+          writeClipboardText: vi.fn(),
+        },
+        state,
+        settings: { t: i18n.t, isAiReady: () => true, openAiSettingsModal: vi.fn() } as never,
+        skills: { closeSkillMentionPopover: vi.fn() } as never,
+        assets: { renderAssetsPanel: vi.fn() } as never,
+        preview: { hasUsableStageBox: () => false, mountPreviewRevision: vi.fn(async () => ({})), stopDraftPreview: vi.fn(async () => {}) } as never,
+        projects: {
+          refreshSnapshot: vi.fn(async () => state.project.snapshot),
+          refreshManagedProjects: vi.fn(async () => {}),
+          refreshStorageUsage: vi.fn(async () => {}),
+          renderBlankStageBanner: vi.fn(),
+        } as never,
+        revisions: { renderVersionPopover: vi.fn(), loadRevisionDiff: vi.fn(async () => {}), resetDiffComparison: vi.fn() } as never,
+        stream: {
+          addNote,
+          renderStream: vi.fn(),
+          renderLiveStream,
+          expandLiveTimeline: vi.fn(),
+          refreshChatHistory: vi.fn(async () => {}),
+          getCurrentAiErrorContext: () => ({}),
+        } as never,
+        tuning: { renderTuningPanel: vi.fn(), syncDraftFromSnapshot: vi.fn(() => ({})), getDirtyPatch: () => ({}) } as never,
+      });
+      turns.bindEvents();
+
+      const runPromise = turns.runAiAgentTurn("增加战术掩体与换弹动画");
+      await Promise.resolve();
+      const activeTurnToken = state.turn.activeTurnToken!;
+      const emitEv = (event: Record<string, unknown>, overrideToken?: string) => {
+        for (const cb of studioListeners) {
+          cb({
+            seq: 1,
+            projectId: "proj-wait-resume",
+            projectSessionId: sessionId,
+            turnToken: overrideToken ?? activeTurnToken,
+            timestamp: new Date().toISOString(),
+            event,
+          });
+        }
+      };
+
+      emitEv({ type: "turn_started", commandId: "cmd-1", attemptId: "att-1", baseRevision: 1 });
+      state.turn.lastActivityAtMs = 123_456;
+      const stepCountBefore = state.turn.liveTimeline.length;
+
+      // Stale attemptId or mismatched turnToken must be ignored
+      emitEv({ type: "agent_wait_state", attemptId: "att-other", state: "quiet", phase: "provider", silentForMs: 20_000 });
+      expect(state.turn.liveWaitState).toBeNull();
+      emitEv({ type: "agent_wait_state", attemptId: "att-1", state: "quiet", phase: "provider", silentForMs: 20_000 }, "other-token");
+      expect(state.turn.liveWaitState).toBeNull();
+
+      // Matching quiet -> extended updates liveWaitState without mutating lastActivityAtMs or timeline steps
+      emitEv({ type: "agent_wait_state", attemptId: "att-1", state: "quiet", phase: "provider", silentForMs: 20_000 });
+      expect(state.turn.lastActivityAtMs).toBe(123_456);
+      expect(state.turn.liveTimeline.length).toBe(stepCountBefore);
+      expect(state.turn.liveWaitState).toEqual({ state: "quiet", phase: "provider", silentForMs: 20_000 });
+      expect(renderLiveStream).toHaveBeenCalledWith("wait");
+
+      emitEv({ type: "agent_wait_state", attemptId: "att-1", state: "extended", phase: "tool", silentForMs: 150_000 });
+      expect(state.turn.lastActivityAtMs).toBe(123_456);
+      expect(state.turn.liveWaitState).toEqual({ state: "extended", phase: "tool", silentForMs: 150_000 });
+
+      // Real delta clears liveWaitState immediately
+      emitEv({ type: "assistant_delta", attemptId: "att-1", text: "继续写入" });
+      expect(state.turn.liveWaitState).toBeNull();
+
+      // Settling as cancelled with a sealed resumableCandidate offers 「继续上次进度」
+      resolveTurn({
+        attemptId: "att-1",
+        committed: false,
+        keptRevision: 1,
+        errorCode: "CANCELLED",
+        errorMessage: "Turn was cancelled",
+        resumableCandidate: {
+          attemptId: "att-1",
+          baseRevision: 1,
+          baseCasVersion: 2,
+          baseSourceRev: baseRev,
+          candidateSourceRev: candidateRev,
+        },
+      });
+      await runPromise;
+
+      const resumeNote = addNote.mock.calls.find(
+        (call) => call[0] === "agent" && (call[2] as { actionLabel?: string } | undefined)?.actionLabel === "继续上次进度",
+      );
+      expect(resumeNote).toBeTruthy();
+      const onResume = (resumeNote![2] as { onAction: () => void }).onAction;
+      onResume();
+      await Promise.resolve();
+      expect(submitAgentTurn).toHaveBeenCalledTimes(2);
+      expect((submitAgentTurn.mock.calls[1] as unknown as [Record<string, unknown>])[0]).toMatchObject({
+        resumeFromCandidateSourceRev: candidateRev,
+        resumeCandidateBaseline: {
+          attemptId: "att-1",
+          baseRevision: 1,
+          baseCasVersion: 2,
+          baseSourceRev: baseRev,
+        },
+      });
+      resolveTurn({ attemptId: "att-2", committed: false, keptRevision: 1, errorCode: "CANCELLED" });
+      await new Promise((r) => setTimeout(r, 0));
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

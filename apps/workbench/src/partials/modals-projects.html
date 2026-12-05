@@ -4,7 +4,7 @@
     <div class="modal-head">
       <div>
         <h3 id="hub-modal-title">全部项目</h3>
-        <p class="modal-sub" id="hub-modal-sub">查看、新建、打开、重命名、清理缓存或安全移入废纸篓删除</p>
+        <p class="modal-sub" id="hub-modal-sub">查看、切换、重命名或管理你的全部游戏项目</p>
       </div>
       <div style="display:flex;align-items:center;gap:8px;">
         <button class="outline-btn" id="btn-hub-home" type="button">返回开始界面</button>
@@ -41,7 +41,7 @@
     <div class="modal-head">
       <div>
         <h3 id="new-proj-modal-title">新建游戏项目</h3>
-        <p class="modal-sub">支持从纯净空白项目零起步，或基于内置演示模板快速体验</p>
+        <p class="modal-sub">从空白画布说出你的想法，或选一套可玩模板立即开始</p>
       </div>
       <button class="icon-btn" id="btn-close-new-proj-modal" type="button" title="关闭">×</button>
     </div>
@@ -49,14 +49,15 @@
     <div class="modal-body" id="new-proj-modal-body">
       <label class="field-label">
         <span>项目名称</span>
-        <input id="inp-new-proj-name" class="text-field" type="text" maxlength="80" placeholder="例如：My 2D Game" />
+        <input id="inp-new-proj-name" class="text-field" type="text" maxlength="80" placeholder="例如：深夜修表铺" />
       </label>
       <div class="field-label">
         <div class="new-proj-prompt-head">
           <label for="inp-new-proj-prompt" data-i18n="newProj.ideaLabel">你的游戏创意（可选）</label>
-          <div class="new-proj-prompt-actions">
+          <div class="new-proj-prompt-actions" data-dev-only="true">
             <label
               class="new-proj-auto-enhance-toggle"
+              data-dev-only="true"
               title="开启后，在空白项目首轮发送简短想法时自动扩写为导演级 Prompt；后续微调或长 Prompt 自动跳过"
               data-i18n-title="composer.autoEnhanceTitle"
             >
@@ -66,16 +67,18 @@
             <button
               class="quiet-btn new-proj-enhance-btn"
               id="btn-new-proj-enhance"
+              data-dev-only="true"
               type="button"
               title="把一句话创意扩写为可直接生成的完整导演级 Prompt（首帧镜头、配色、地标、角色、手感与自检清单），生成前可自由修改"
               data-i18n="newProj.enhance"
               data-i18n-title="newProj.enhanceTitle"
             >
-              ✨ AI 扩写导演级 Prompt
+              AI 扩写导演级 Prompt
             </button>
             <button
               class="quiet-btn new-proj-enhance-undo-btn hidden"
               id="btn-new-proj-enhance-undo"
+              data-dev-only="true"
               type="button"
               title="一键还原扩写前的原始文本"
               data-i18n="newProj.enhanceUndo"
@@ -95,20 +98,13 @@
 
       <div class="field-label">
         <span>起始方式</span>
-        <div class="starter-mode-grid" id="new-proj-starter-grid">
-          <button class="engine-card selected" type="button" data-starter-mode="blank">
-            <div class="engine-card-head">
-              <span class="engine-card-name">空白项目</span>
-              <span class="secret-badge">从零开始</span>
-            </div>
-            <span class="engine-card-desc">纯净最小引擎骨架，无预设玩法、素材或锁定规则，直接由 AI 或代码从 0 构建</span>
+        <div class="starter-mode-grid starter-mode-seg" id="new-proj-starter-grid" role="tablist" aria-label="起始方式">
+          <button class="starter-seg-btn selected" type="button" data-starter-mode="blank" aria-pressed="true">
+            <span class="starter-seg-label">一句话从零做</span>
           </button>
-          <button class="engine-card" type="button" data-starter-mode="template">
-            <div class="engine-card-head">
-              <span class="engine-card-name">演示模板</span>
-              <span class="secret-badge" id="new-proj-template-badge">推荐入门</span>
-            </div>
-            <span class="engine-card-desc">附带可试玩的示例游戏与调参滑条，适合免 Key 体验热调与 A/B 对比</span>
+          <button class="starter-seg-btn" type="button" data-starter-mode="template" aria-pressed="false">
+            <span class="starter-seg-label">从模板改编</span>
+            <span class="secret-badge starter-seg-badge hidden" id="new-proj-template-badge">可试玩</span>
           </button>
         </div>
       </div>
@@ -121,12 +117,12 @@
       <div class="field-label hidden" id="new-proj-template-section">
         <div class="template-section-head">
           <span>选择可玩演示模板</span>
-          <span class="agent-muted" id="new-proj-template-count">开箱即玩 · 支持实时调参与 AI 二创</span>
+          <span class="agent-muted" id="new-proj-template-count">开箱即玩 · 支持实时调手感与 AI 改编</span>
         </div>
         <div class="template-gallery-grid" id="new-proj-template-grid"></div>
       </div>
 
-      <details class="advanced-loc-details" id="new-proj-loc-details">
+      <details class="advanced-loc-details" id="new-proj-loc-details" data-dev-only="true">
         <summary>
           <span>保存位置</span>
           <span class="agent-muted" id="new-proj-loc-summary">默认项目目录（点击可修改）</span>
@@ -152,10 +148,10 @@
 
     <p class="new-proj-create-error hidden" id="new-proj-create-error" role="alert" tabindex="-1"></p>
     <div class="modal-foot">
-      <span class="agent-muted" id="new-proj-foot-hint" role="status">纯净空白骨架，创建后直接用 AI 对话或代码标签从零开始创作</span>
+      <span class="agent-muted" id="new-proj-foot-hint" role="status">创建后直接说出你的想法，和 AI 一起做出这款游戏</span>
       <div style="display:flex;gap:8px;">
         <button class="outline-btn" id="btn-cancel-new-proj" type="button">取消</button>
-        <button class="primary-btn" id="btn-confirm-new-proj" type="button">创建项目</button>
+        <button class="primary-btn" id="btn-confirm-new-proj" type="button">创建空白项目</button>
       </div>
     </div>
   </div>

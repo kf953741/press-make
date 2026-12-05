@@ -105,6 +105,7 @@ export function createPreviewStage(context: PreviewStageContext) {
     consoleOpen: false,
     consoleFilter: "all" as "all" | "error" | "warn" | "log",
     mountRequestSeq: 0,
+    lanPreviewSeq: 0,
     pendingMount: null as DeferredMountRequest | null,
     draftRequest: null as DeferredMountRequest | null,
     abRequestSeq: 0,
@@ -215,16 +216,28 @@ export function createPreviewStage(context: PreviewStageContext) {
     }
   }
 
+  function syncStageFloatingHud(): void {
+    const hud = document.getElementById("stage-floating-hud");
+    if (!hud) return;
+    hud.classList.toggle("hidden", localState.annotatorOpen || localState.pickMode);
+  }
+
   function closeStageAnnotator(): void {
+    const wasOpen = localState.annotatorOpen;
     localState.annotatorGeneration++;
     localState.annotatorOpen = false;
     localState.annotatorDrawing = false;
     dom.stageAnnotatorCanvas.classList.add("hidden");
     dom.stageAnnotatorToolbar.classList.add("hidden");
     dom.btnStageAnnotate.classList.remove("active");
+    document.getElementById("btn-more-annotate")?.classList.remove("active");
     dom.stageAnnotatorCanvas.width = 0;
     dom.stageAnnotatorCanvas.height = 0;
     annotator.unbindSession();
+    syncStageFloatingHud();
+    if (wasOpen && shellState.activeTab === "game" && !stageState.theatreMode && !stageState.stageFullscreen) {
+      dom.stageFrame.focus({ preventScroll: true });
+    }
   }
 
   function ownsAnnotation(projectSessionId: string, generation: number): boolean {
@@ -238,9 +251,22 @@ export function createPreviewStage(context: PreviewStageContext) {
   async function openStageAnnotator(): Promise<void> {
     const snap = projectState.snapshot;
     if (!snap || !stage.getCurrentPreview() || localState.stageTransitioning ||
-        shellState.activeTab !== "game" || projectState.projectSwitching) return;
+        projectState.projectSwitching) return;
     if (annotator.getSession()) {
       closeStageAnnotator();
+      return;
+    }
+    if (shellState.activeTab === "tuning") {
+      const genBeforeSwitch = ++localState.annotatorGeneration;
+      shell.setActiveTab("game");
+      await new Promise<void>((r) => window.requestAnimationFrame(() => r()));
+      const currentTab: string = shellState.activeTab;
+      if (localState.annotatorGeneration !== genBeforeSwitch ||
+          projectState.snapshot?.projectSessionId !== snap.projectSessionId ||
+          localState.stageTransitioning || projectState.projectSwitching ||
+          currentTab !== "game" || !stage.getCurrentPreview() ||
+          annotator.getSession()) return;
+    } else if (shellState.activeTab !== "game") {
       return;
     }
     const fixedSessionId = snap.projectSessionId;
@@ -262,7 +288,9 @@ export function createPreviewStage(context: PreviewStageContext) {
       dom.stageAnnotatorCanvas.classList.remove("hidden");
       dom.stageAnnotatorToolbar.classList.remove("hidden");
       dom.btnStageAnnotate.classList.add("active");
+      document.getElementById("btn-more-annotate")?.classList.add("active");
       setPickMode(false);
+      syncStageFloatingHud();
       renderAnnotatorCanvas();
       syncAnnotatorToolbarState();
     } catch (err) {
@@ -693,8 +721,18 @@ export function createPreviewStage(context: PreviewStageContext) {
 
   function renderWave3StageChrome(currentPreview: PreviewSessionInfo | null): void {
     const hasProject = Boolean(projectState.snapshot);
-    dom.btnStageAnnotate.disabled = !currentPreview || projectState.projectSwitching;
+    const annotateDisabled = !currentPreview || projectState.projectSwitching;
+    dom.btnStageAnnotate.disabled = annotateDisabled;
     dom.btnStageAnnotate.classList.toggle("active", localState.annotatorOpen);
+    const btnMoreAnnotate = document.getElementById("btn-more-annotate") as HTMLButtonElement | null;
+    if (btnMoreAnnotate) {
+      btnMoreAnnotate.disabled = annotateDisabled;
+      btnMoreAnnotate.classList.toggle("active", localState.annotatorOpen);
+    }
+    const btnPickToAnnotate = document.getElementById("btn-pick-to-annotate") as HTMLButtonElement | null;
+    if (btnPickToAnnotate) btnPickToAnnotate.disabled = annotateDisabled;
+    const btnSelAnnotate = document.getElementById("btn-sel-annotate") as HTMLButtonElement | null;
+    if (btnSelAnnotate) btnSelAnnotate.disabled = annotateDisabled;
     dom.btnInspectorToggle.disabled = !currentPreview || projectState.projectSwitching;
     syncSceneInspectorVisibility();
     dom.btnClipStudio.disabled = !hasProject || projectState.projectSwitching;
@@ -762,7 +800,17 @@ export function createPreviewStage(context: PreviewStageContext) {
     }
   }
 
+  function isLiveStageUnderlayVisible(): boolean {
+    return (
+      shellState.activeTab === "game" ||
+      (shellState.activeTab === "tuning" &&
+        !stage.getAbState()?.active &&
+        dom.stagePane.classList.contains("is-tuning-floating"))
+    );
+  }
+
   function deferMountForInactiveTab(): void {
+    if (isLiveStageUnderlayVisible()) return;
     if (mountingStage) {
       const { request, controller } = mountingStage;
       if (isCurrentMount(request)) localState.pendingMount = request;
@@ -775,7 +823,7 @@ export function createPreviewStage(context: PreviewStageContext) {
   let mountingStage: { request: DeferredMountRequest; controller: AbortController } | null = null;
 
   function hasUsableStageBox(): boolean {
-    if (shellState.activeTab !== "game") return false;
+    if (!isLiveStageUnderlayVisible()) return false;
     const rect = dom.stageFrameBox.getBoundingClientRect();
     return rect.width >= 16 && rect.height >= 16 && getComputedStyle(dom.stageFrameBox).visibility === "visible";
   }
@@ -787,6 +835,14 @@ export function createPreviewStage(context: PreviewStageContext) {
     dom.stageFrameBox.dataset.stagePreset = preset;
     dom.stageFrameBox.classList.toggle("mobile-aspect", portrait);
     dom.btnAspectToggle.classList.toggle("active", portrait);
+    const aspectLabel = dom.btnAspectToggle.querySelector(".stage-hud-btn-label");
+    if (aspectLabel) {
+      aspectLabel.textContent = portrait ? "桌面视角" : "手机视角";
+    }
+    const hudHint = document.getElementById("stage-hud-hint");
+    if (hudHint) {
+      hudHint.textContent = portrait ? "滑动 / 点击画面试玩" : "WASD / 方向键移动 · 点击画面试玩";
+    }
     dom.diagStagePresetSelect.value = preset;
   }
 
@@ -916,13 +972,26 @@ export function createPreviewStage(context: PreviewStageContext) {
   function setStageMoreOpen(open: boolean): void {
     if (open) {
       const anchor = dom.btnStageMore.getBoundingClientRect();
-      dom.stageMorePopover.style.top = `${anchor.bottom + 7}px`;
       dom.stageMorePopover.style.right = `${Math.max(12, window.innerWidth - anchor.right)}px`;
+      dom.stageMorePopover.style.bottom = "";
+      dom.stageMorePopover.style.top = `${anchor.bottom + 7}px`;
+      dom.stageMorePopover.classList.add("open");
       dom.stageMorePopover.showPopover();
-    } else if (dom.stageMorePopover.matches(":popover-open")) {
-      dom.stageMorePopover.hidePopover();
+      const popRect = dom.stageMorePopover.getBoundingClientRect();
+      const spaceBelow = window.innerHeight - anchor.bottom - 12;
+      const spaceAbove = anchor.top - 12;
+      if (popRect.height > spaceBelow && spaceAbove > spaceBelow) {
+        dom.stageMorePopover.style.top = `${Math.max(12, anchor.top - popRect.height - 8)}px`;
+      } else {
+        const maxTop = Math.max(12, window.innerHeight - popRect.height - 12);
+        dom.stageMorePopover.style.top = `${Math.min(anchor.bottom + 7, maxTop)}px`;
+      }
+    } else {
+      if (dom.stageMorePopover.matches(":popover-open")) {
+        dom.stageMorePopover.hidePopover();
+      }
+      dom.stageMorePopover.classList.remove("open");
     }
-    dom.stageMorePopover.classList.toggle("open", open);
     dom.btnStageMore.setAttribute("aria-expanded", String(open));
   }
 
@@ -989,6 +1058,12 @@ export function createPreviewStage(context: PreviewStageContext) {
       shell.showToast("当前宿主暂不支持局域网扫码试玩");
       return;
     }
+    const origSessionId = snap.projectSessionId;
+    const seq = ++localState.lanPreviewSeq;
+    const isCurrent = () =>
+      seq === localState.lanPreviewSeq &&
+      projectState.snapshot?.projectSessionId === origSessionId &&
+      !projectState.projectSwitching;
     dom.lanPreviewModal.classList.add("open");
     dom.lanPreviewModal.setAttribute("aria-hidden", "false");
     dom.lanStatusText.textContent = "正在启动局域网预览服务并生成二维码…";
@@ -1000,14 +1075,25 @@ export function createPreviewStage(context: PreviewStageContext) {
       const rev = cur?.revision ?? snap.pointers.previewRev ?? undefined;
       const info = await desktop.startLanPreview({
         projectId: snap.project.projectId,
-        projectSessionId: snap.projectSessionId,
+        projectSessionId: origSessionId,
         ...(rev !== undefined ? { revision: rev } : {}),
         ...(cur ? { seed: cur.seed, sceneId: cur.sceneId } : {}),
       });
+      if (!isCurrent()) {
+        if (
+          seq === localState.lanPreviewSeq &&
+          projectState.snapshot?.projectSessionId !== origSessionId &&
+          typeof desktop.stopLanPreview === "function"
+        ) {
+          void desktop.stopLanPreview().catch(() => {});
+        }
+        return;
+      }
       stageState.lanPreview = info;
       renderLanPreviewModal();
       shell.updateStatusChrome();
     } catch (err) {
+      if (!isCurrent()) return;
       stageState.lanPreview = null;
       dom.lanStatusText.textContent = `启动局域网预览失败：${err instanceof Error ? err.message : String(err)}`;
       shell.updateStatusChrome();
@@ -1020,6 +1106,7 @@ export function createPreviewStage(context: PreviewStageContext) {
   }
 
   async function stopLanPreviewSession(): Promise<void> {
+    localState.lanPreviewSeq++;
     try {
       if (typeof desktop.stopLanPreview === "function") {
         await desktop.stopLanPreview();
@@ -1178,7 +1265,7 @@ export function createPreviewStage(context: PreviewStageContext) {
     dom.btnStopDraftPreview.textContent = pending ? "取消构建" : "退出预览";
   }
 
-  async function startDraftPreview(edits: NonNullable<DraftPreviewRequest["edits"]>): Promise<void> {
+  async function startDraftPreview(edits: NonNullable<DraftPreviewRequest["edits"]>, candidateId?: string): Promise<void> {
     const snap = projectState.snapshot;
     if (!snap || !desktop.startDraftPreview || !desktop.stopDraftPreview) return;
     const request: DeferredMountRequest = {
@@ -1195,8 +1282,7 @@ export function createPreviewStage(context: PreviewStageContext) {
         projectSessionId: snap.projectSessionId,
         expectedBaseRevision: snap.pointers.previewRev ?? 0,
         expectedBaseCasVersion: snap.pointers.casVersion,
-        edits,
-        tuningPatch: context.tuning.getDirtyPatch(),
+        ...(candidateId ? { candidateId } : { edits, tuningPatch: context.tuning.getDirtyPatch() }),
       });
       if (info.superseded || !isCurrentMount(request)) return;
       request.preview = { ...info, revision: info.baseRevision, isPrebuiltSample: false };
@@ -1648,6 +1734,11 @@ export function createPreviewStage(context: PreviewStageContext) {
     }
   }
 
+  function syncPickModeBanner(): void {
+    const banner = document.getElementById("pick-mode-banner");
+    banner?.classList.toggle("visible", localState.pickMode && !stageState.selectedObject);
+  }
+
   function setPickMode(active: boolean): void {
     localState.pickMode = active;
     dom.pickOverlay.classList.toggle("active", active);
@@ -1655,11 +1746,14 @@ export function createPreviewStage(context: PreviewStageContext) {
     if (!active) {
       dom.pickReticle.classList.remove("visible");
     }
+    syncPickModeBanner();
+    syncStageFloatingHud();
   }
 
   function renderSelectedObjectUi(obj: ProjectedStageObject | null): void {
     if (stageState.selectedObject?.objectId !== obj?.objectId) stageState.creatorTarget = null;
     stageState.selectedObject = obj;
+    syncPickModeBanner();
     if (!obj) {
       dom.pickReticle.classList.remove("visible");
       dom.selectionChip.classList.remove("visible");
@@ -1801,13 +1895,24 @@ export function createPreviewStage(context: PreviewStageContext) {
     dom.btnClearComposerSelection.addEventListener("click", () => clearSelectionUi());
     dom.btnSelTune.addEventListener("click", () => jumpToSelectedObject("tuning"));
     dom.btnSelAsset.addEventListener("click", () => jumpToSelectedObject("assets"));
+    document.getElementById("btn-sel-annotate")?.addEventListener("click", () => void openStageAnnotator());
+    document.getElementById("btn-pick-to-annotate")?.addEventListener("click", () => void openStageAnnotator());
+    document.getElementById("btn-pick-cancel")?.addEventListener("click", () => setPickMode(false));
+    document.getElementById("btn-more-annotate")?.addEventListener("click", () => void openStageAnnotator());
     el("btn-jump-art-bible").addEventListener("click", () => {
       context.assets.selectVisualCategory();
       shell.setActiveTab("assets");
       context.assets.applyAssetsCategoryFilter();
+      const artDetails = document.getElementById("art-bible-details");
+      if (artDetails instanceof HTMLDetailsElement) artDetails.open = true;
       focusCreatorTarget(dom.assetsArtBibleSection);
     });
     el("btn-jump-creator-rules").addEventListener("click", () => {
+      const tuningAdv = document.getElementById("tuning-adv-details");
+      if (tuningAdv instanceof HTMLDetailsElement) {
+        tuningAdv.dataset.userOpened = "true";
+        tuningAdv.open = true;
+      }
       shell.setActiveTab("tuning");
       focusCreatorTarget(el("guardrails-section"));
     });

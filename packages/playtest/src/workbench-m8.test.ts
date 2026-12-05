@@ -187,7 +187,7 @@ it("keeps recording and saves single-owner across rapid clicks, refreshes an ope
     expect((await readQa(page)).recordingStarts).toBe(0);
     await page.evaluate(() => (window as unknown as TestWindow).qa.releaseFrame!());
     await page.waitForFunction(() => document.querySelector("#btn-record-clip")?.classList.contains("is-recording"));
-    expect(await page.locator(".stage-icons #btn-record-clip").isVisible()).toBe(true);
+    expect(await page.locator("#stage-floating-hud #btn-record-clip").isVisible()).toBe(true);
     expect((await readQa(page)).recordingStarts).toBe(1);
     await forcedDoubleClick();
     await page.evaluate(() => (window as unknown as TestWindow).qa.releaseStop!());
@@ -238,6 +238,7 @@ it("keeps recording and saves single-owner across rapid clicks, refreshes an ope
     expect(await cover.getAttribute("src")).toBe(png);
     await page.evaluate(() => (window as unknown as TestWindow).__PM_WORKBENCH_TEST__.closeProjectsHub());
 
+    await page.locator("#btn-ui-mode-toggle").click();
     await page.locator("#btn-rail-ai-settings").click();
     await page.locator('[data-settings-tab="mcp"]').click();
     const prerequisite = page.locator("#mcp-cli-prerequisite");

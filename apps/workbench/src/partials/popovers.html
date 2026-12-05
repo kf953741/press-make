@@ -16,27 +16,72 @@
     <span>生成可导出的版本；只在点击后运行验收</span>
   </button>
   <button class="export-menu-item is-primary-share" id="btn-open-cloud-publish" type="button">
-    <strong data-i18n="cloud.menuTitle">🔗 一键发布在线试玩链接</strong>
-    <span data-i18n="cloud.menuDetail">直传静态托管或打包 BYO ZIP，并自动验证线上可玩状态</span>
+    <span class="export-menu-row">
+      <svg class="export-menu-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <circle cx="12" cy="12" r="10"></circle>
+        <line x1="2" y1="12" x2="22" y2="12"></line>
+        <path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"></path>
+      </svg>
+      <span class="export-menu-copy">
+        <strong data-i18n="cloud.menuTitle">一键发布在线试玩链接</strong>
+        <span data-i18n="cloud.menuDetail">发布为在线网页链接，发给朋友点开即可试玩</span>
+      </span>
+    </span>
   </button>
   <button class="export-menu-item is-primary-share" id="btn-export-lan-share" type="button">
-    <strong>📱 手机扫码即玩</strong>
-    <span>生成局域网二维码，手机扫码零安装直接试玩</span>
+    <span class="export-menu-row">
+      <svg class="export-menu-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <rect x="3" y="3" width="7" height="7" rx="1"></rect>
+        <rect x="14" y="3" width="7" height="7" rx="1"></rect>
+        <rect x="3" y="14" width="7" height="7" rx="1"></rect>
+        <path d="M14 14h3v3h-3zM20 14h1M14 20h3M20 18v3h-1"></path>
+      </svg>
+      <span class="export-menu-copy">
+        <strong>手机扫码即玩</strong>
+        <span>同一局域网扫码，手机零安装直接试玩</span>
+      </span>
+    </span>
   </button>
   <button class="export-menu-item is-primary-share" id="btn-export-single-html" type="button">
-    <strong>📄 单文件便携分享 (.html)</strong>
-    <span id="export-single-html-sub">用浏览器打开即可离线试玩</span>
+    <span class="export-menu-row">
+      <svg class="export-menu-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path>
+        <polyline points="14 2 14 8 20 8"></polyline>
+        <polyline points="10 13 8 15 10 17"></polyline>
+        <polyline points="14 13 16 15 14 17"></polyline>
+      </svg>
+      <span class="export-menu-copy">
+        <strong>单文件便携分享 (.html)</strong>
+        <span id="export-single-html-sub">上限 24 MiB · 若含 Godot WASM / PCK 请改用网页发布包 .zip</span>
+      </span>
+    </span>
   </button>
   <div class="export-menu-sep" aria-hidden="true"></div>
   <button class="export-menu-item" id="btn-export-itch-zip" type="button">
-    <strong>itch.io / 网页发布 ZIP</strong>
-    <span>上传到游戏平台或独立网站</span>
+    <span class="export-menu-row">
+      <svg class="export-menu-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"></path>
+        <polyline points="3.27 6.96 12 12.01 20.73 6.96"></polyline>
+        <line x1="12" y1="22.08" x2="12" y2="12"></line>
+      </svg>
+      <span class="export-menu-copy">
+        <strong>网页发布包 (.zip)</strong>
+        <span>适合上传到 itch.io 或个人网站</span>
+      </span>
+    </span>
   </button>
-  <button class="export-menu-item" id="btn-export-menu-source-zip" type="button">
-    <strong>纯净项目源码包</strong>
-    <span>包含项目与素材，便于继续开发</span>
+  <button class="export-menu-item" id="btn-export-menu-source-zip" data-dev-only="true" type="button">
+    <span class="export-menu-row">
+      <svg class="export-menu-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path>
+      </svg>
+      <span class="export-menu-copy">
+        <strong>纯净项目源码包</strong>
+        <span>包含项目与素材，便于继续开发</span>
+      </span>
+    </span>
   </button>
-  <details class="advanced-loc-details" id="export-advanced-details">
+  <details class="advanced-loc-details" id="export-advanced-details" data-dev-only="true">
     <summary>试玩广告 / 高级导出 (MRAID)</summary>
     <div class="export-mraid-group">
       <button class="export-menu-item" id="btn-export-mraid-html" type="button">

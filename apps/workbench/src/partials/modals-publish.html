@@ -3,56 +3,56 @@
   <div class="modal-card modal-card-wide export-factory-card" role="dialog" aria-modal="true" aria-labelledby="export-factory-title">
     <div class="modal-head">
       <div>
-        <h3 id="export-factory-title" data-i18n="export.title">多渠道导出工坊（15 平台 &amp; Godot 桌面）</h3>
-        <p class="modal-sub" id="export-factory-target-meta" data-i18n="export.intro">选择投放渠道或小游戏平台，自动执行体积与合规检查并输出可交付包</p>
+        <h3 id="export-factory-title" data-i18n="export.title">分享网页与小游戏</h3>
+        <p class="modal-sub" id="export-factory-target-meta" data-i18n="export.intro">选择网页、小游戏或离线分享方式，自动检查打包并输出可直接试玩的文件</p>
       </div>
       <button class="icon-btn" id="btn-close-export-factory" type="button" title="关闭" data-i18n-title="export.close">×</button>
     </div>
     <div class="modal-body export-factory-body">
       <section class="settings-section-card">
         <div class="settings-section-head">
-          <span class="settings-section-title" data-i18n="export.packaging">网页 / 试玩广告 / 小游戏多渠道打包</span>
+          <span class="settings-section-title" data-i18n="export.packaging">网页、小游戏与离线打包</span>
           <span class="secret-badge" id="export-factory-format-badge">HTML / ZIP</span>
         </div>
         <label class="field-label">
-          <span data-i18n="export.target">目标导出渠道（15 套内置规范）</span>
+          <span data-i18n="export.target">选择发布渠道</span>
           <select id="sel-export-factory-target" class="text-field">
-            <optgroup label="试玩广告网络 (Ad Networks)" data-i18n-label="export.adGroup">
-              <option value="mraid" data-i18n="export.option.mraid">MRAID 3.0 试玩广告 (.html · ≤5 MB)</option>
-              <option value="applovin" data-i18n="export.option.applovin">AppLovin 试玩广告 (.html · ≤5 MB)</option>
-              <option value="unity-ads" data-i18n="export.option.unity">Unity Ads 试玩广告 (.html · ≤5 MB)</option>
-              <option value="google-ads">Google App Campaigns ExitApi (.zip · ≤5 MB)</option>
-              <option value="meta">Meta Playable Ad (.html · ≤2 MB)</option>
-              <option value="tiktok-pangle" data-i18n="export.option.pangle">TikTok / Pangle 试玩广告 (.zip · ≤5 MB)</option>
-              <option value="mintegral" data-i18n="export.option.mintegral">Mintegral 试玩广告 (.html · ≤5 MB)</option>
-              <option value="moloco" data-i18n="export.option.moloco">Moloco 严格无 XHR 试玩广告 (.html · ≤5 MB)</option>
-              <option value="liftoff" data-i18n="export.option.liftoff">Liftoff / Vungle 试玩广告 (.html · ≤5 MB)</option>
+            <optgroup label="试玩广告网络 (Ad Networks)" data-i18n-label="export.adGroup" data-dev-only="true">
+              <option value="mraid" data-i18n="export.option.mraid" data-dev-only="true">MRAID 3.0 试玩广告 (.html · ≤5 MB)</option>
+              <option value="applovin" data-i18n="export.option.applovin" data-dev-only="true">AppLovin 试玩广告 (.html · ≤5 MB)</option>
+              <option value="unity-ads" data-i18n="export.option.unity" data-dev-only="true">Unity Ads 试玩广告 (.html · ≤5 MB)</option>
+              <option value="google-ads" data-dev-only="true">Google App Campaigns ExitApi (.zip · ≤5 MB)</option>
+              <option value="meta" data-dev-only="true">Meta Playable Ad (.html · ≤2 MB)</option>
+              <option value="tiktok-pangle" data-i18n="export.option.pangle" data-dev-only="true">TikTok / Pangle 试玩广告 (.zip · ≤5 MB)</option>
+              <option value="mintegral" data-i18n="export.option.mintegral" data-dev-only="true">Mintegral 试玩广告 (.html · ≤5 MB)</option>
+              <option value="moloco" data-i18n="export.option.moloco" data-dev-only="true">Moloco 严格无 XHR 试玩广告 (.html · ≤5 MB)</option>
+              <option value="liftoff" data-i18n="export.option.liftoff" data-dev-only="true">Liftoff / Vungle 试玩广告 (.html · ≤5 MB)</option>
             </optgroup>
-            <optgroup label="小游戏、网页门户与桌面分发 (Mini-Games &amp; Web)" data-i18n-label="export.webGroup">
-              <option value="itch-zip" data-i18n="export.option.itch">itch.io / 独立站 HTML5 ZIP (.zip)</option>
-              <option value="wechat-minigame" data-i18n="export.option.wechat">微信小游戏脚手架 (.zip · ≤20 MB)</option>
-              <option value="douyin-minigame" data-i18n="export.option.douyin">抖音小游戏脚手架 (.zip · ≤20 MB)</option>
-              <option value="telegram-miniapp" data-i18n="export.option.telegram">Telegram Mini App 脚手架 (.zip · ≤50 MB)</option>
-              <option value="discord-activity" data-i18n="export.option.discord">Discord Activity 脚手架 (.zip · ≤50 MB)</option>
-              <option value="desktop-launcher-zip" data-i18n="export.option.launcher">桌面双击离线启动包 (.zip · macOS/Win/Linux)</option>
+            <optgroup label="网页、小游戏与桌面分享" data-i18n-label="export.webGroup">
+              <option value="itch-zip" data-i18n="export.option.itch">网页发布包 (.zip · itch.io / 个人网站)</option>
+              <option value="wechat-minigame" data-i18n="export.option.wechat">微信小游戏导出包 (.zip · ≤20 MB)</option>
+              <option value="douyin-minigame" data-i18n="export.option.douyin">抖音小游戏导出包 (.zip · ≤20 MB)</option>
+              <option value="telegram-miniapp" data-i18n="export.option.telegram">Telegram 小程序导出包 (.zip · ≤50 MB)</option>
+              <option value="discord-activity" data-i18n="export.option.discord">Discord 互动游戏包 (.zip · ≤50 MB)</option>
+              <option value="desktop-launcher-zip" data-i18n="export.option.launcher">电脑双击离线启动包 (.zip · macOS/Win/Linux)</option>
             </optgroup>
           </select>
         </label>
         <p class="agent-muted" id="export-factory-profile-meta"></p>
         <div class="field-grid">
           <label class="field-label">
-            <span data-i18n="export.orientation">画面方向（Orientation）</span>
+            <span data-i18n="export.orientation">画面方向</span>
             <select id="sel-export-factory-orientation" class="text-field">
-              <option value="landscape" data-i18n="export.landscape">横屏 (landscape)</option>
-              <option value="portrait" data-i18n="export.portrait">竖屏 (portrait)</option>
+              <option value="landscape" data-i18n="export.landscape">横屏</option>
+              <option value="portrait" data-i18n="export.portrait">竖屏</option>
             </select>
           </label>
           <label class="field-label">
-            <span data-i18n="export.appid">应用 ID（App ID，小游戏 / Discord / Telegram 可选）</span>
+            <span data-i18n="export.appid">平台应用 ID（微信/抖音小游戏等可选）</span>
             <input id="inp-export-factory-appid" class="text-field" type="text" maxlength="128" placeholder="例如：wx1234567890abcdef 或 Discord App ID" data-i18n-placeholder="export.appidHint" />
           </label>
         </div>
-        <label class="field-label">
+        <label class="field-label" data-dev-only="true">
           <span data-i18n="export.cta">商店跳转链接（CTA URL，试玩广告可选）</span>
           <input id="inp-export-factory-cta" class="text-field" type="url" maxlength="512" placeholder="https://apps.apple.com/... 或 https://play.google.com/..." data-i18n-placeholder="export.ctaHint" />
         </label>
@@ -80,7 +80,7 @@
               <option value="Linux">Linux (x86_64/arm64 ZIP)</option>
             </select>
           </label>
-          <label class="field-label">
+          <label class="field-label" data-dev-only="true">
             <span data-i18n="export.godotArchitecture">CPU 架构</span>
             <select id="sel-godot-desktop-arch" class="text-field">
               <option value="universal">universal (Apple Silicon + Intel)</option>
@@ -95,7 +95,7 @@
             <span data-i18n="export.godotAppName">应用显示名称（可选）</span>
             <input id="inp-godot-desktop-appname" class="text-field" type="text" maxlength="80" placeholder="默认使用当前项目名" data-i18n-placeholder="export.godotAppNameHint" />
           </label>
-          <label class="field-label">
+          <label class="field-label" data-dev-only="true">
             <span data-i18n="export.godotBundle">Bundle Identifier（macOS 可选）</span>
             <input id="inp-godot-desktop-bundleid" class="text-field" type="text" maxlength="120" placeholder="com.pressmake.game" />
           </label>
@@ -108,7 +108,7 @@
       </section>
     </div>
     <div class="modal-foot">
-      <span class="agent-muted" data-i18n="export.foot">所有导出均基于已验收的不可变构建快照，自动校验路径与合规项</span>
+      <span class="agent-muted" data-i18n="export.foot">所有导出均基于已验收的当前版本，自动检查文件完整性</span>
       <button class="outline-btn" id="btn-export-factory-done" type="button" data-i18n="export.close">关闭</button>
     </div>
   </div>
@@ -119,74 +119,83 @@
   <div class="modal-card modal-card-wide cloud-publish-card" role="dialog" aria-modal="true" aria-labelledby="cloud-publish-title">
     <div class="modal-head">
       <div>
-        <h3 id="cloud-publish-title" data-i18n="cloud.title">一键云端发布</h3>
-        <p class="modal-sub" id="cloud-publish-target-meta" data-i18n="cloud.intro">将当前已验收版本发布到 Cloudflare Pages、S3 / R2、GitHub Pages 或导出 BYO 托管包</p>
+        <h3 id="cloud-publish-title" data-i18n="cloud.title">一键发布在线试玩</h3>
+        <p class="modal-sub" id="cloud-publish-target-meta" data-i18n="cloud.intro">将当前可玩版本发布为在线试玩链接，或导出离线分享包发给朋友体验</p>
       </div>
       <button class="icon-btn" id="btn-close-cloud-publish" type="button" title="关闭" data-i18n-title="export.close">×</button>
     </div>
     <div class="modal-body cloud-publish-body">
+      <div class="export-ship-check-banner hidden" id="cloud-publish-readiness-banner" role="status" aria-live="polite"></div>
       <section class="settings-section-card">
         <label class="field-label">
-          <span data-i18n="cloud.provider">发布目标服务商</span>
+          <span data-i18n="cloud.provider">选择发布方式</span>
           <select id="sel-cloud-provider" class="text-field">
-            <option value="cloudflare-pages" data-i18n="cloud.cf">Cloudflare Pages（Direct Upload）</option>
-            <option value="s3-r2" data-i18n="cloud.s3">Amazon S3 / Cloudflare R2（SigV4 静态托管）</option>
-            <option value="github-pages" data-i18n="cloud.github">GitHub Pages（Git Data API）</option>
-            <option value="byo-zip" data-i18n="cloud.byo">离线发布包 ZIP（BYO 自带托管）</option>
+            <option value="cloudflare-pages" data-i18n="cloud.cf">Cloudflare Pages（在线网页托管）</option>
+            <option value="s3-r2" data-i18n="cloud.s3" data-dev-only="true">Amazon S3 / Cloudflare R2（对象存储托管）</option>
+            <option value="github-pages" data-i18n="cloud.github">GitHub Pages（网页托管）</option>
+            <option value="byo-zip" data-i18n="cloud.byo">离线分享压缩包 (.zip · 下载后自行上传)</option>
           </select>
         </label>
 
         <div class="cloud-provider-fields" id="cloud-fields-cloudflare">
           <div class="field-grid">
             <label class="field-label">
-              <span>Cloudflare Account ID</span>
-              <input id="inp-cf-account-id" class="text-field" type="text" maxlength="64" placeholder="32 位 Account ID" data-i18n-placeholder="cloud.accountHint" />
-            </label>
-            <label class="field-label">
-              <span>Pages Project Name</span>
+              <span>在线项目名称</span>
               <input id="inp-cf-project-name" class="text-field" type="text" maxlength="64" placeholder="小写字母/数字/短横线，如 sunlit-cove" data-i18n-placeholder="cloud.projectNameHint" />
             </label>
-          </div>
-          <div class="field-grid">
             <label class="field-label">
-              <span data-i18n="cloud.deployBranch">部署分支（可选）</span>
-              <input id="inp-cf-branch" class="text-field" type="text" maxlength="128" placeholder="main" />
-            </label>
-            <label class="field-label">
-              <span data-i18n="cloud.customUrl">自定义域名 URL（可选）</span>
+              <span data-i18n="cloud.customUrl">自定义访问网址（可选）</span>
               <input id="inp-cf-custom-url" class="text-field" type="url" maxlength="512" placeholder="https://play.example.com" />
             </label>
           </div>
+          <details class="advanced-loc-details" id="cloud-cf-tech-details" open>
+            <summary>
+              <span>Cloudflare 账号与部署设置</span>
+              <span class="secret-badge" id="cloud-cf-tech-badge">首次需填写</span>
+            </summary>
+            <div class="advanced-settings-fields">
+              <div class="field-grid">
+                <label class="field-label">
+                  <span>Cloudflare 账号 ID</span>
+                  <input id="inp-cf-account-id" class="text-field" type="text" maxlength="64" placeholder="32 位账号 ID" data-i18n-placeholder="cloud.accountHint" />
+                </label>
+                <label class="field-label">
+                  <span data-i18n="cloud.deployBranch">部署分支（可选）</span>
+                  <input id="inp-cf-branch" class="text-field" type="text" maxlength="128" placeholder="main" />
+                </label>
+              </div>
+            </div>
+          </details>
         </div>
 
-        <div class="cloud-provider-fields hidden" id="cloud-fields-s3">
+        <div class="cloud-provider-fields hidden" id="cloud-fields-s3" data-dev-only="true">
           <div class="field-grid">
             <label class="field-label">
-              <span data-i18n="cloud.bucket">Bucket 名称</span>
+              <span data-i18n="cloud.bucket">存储桶名称（Bucket）</span>
               <input id="inp-s3-bucket" class="text-field" type="text" maxlength="64" placeholder="my-games-bucket" />
             </label>
             <label class="field-label">
-              <span data-i18n="cloud.region">Region（Cloudflare R2 填 auto）</span>
+              <span data-i18n="cloud.region">区域（Cloudflare R2 填 auto）</span>
               <input id="inp-s3-region" class="text-field" type="text" maxlength="64" value="auto" placeholder="auto 或 us-east-1" data-i18n-placeholder="cloud.regionHint" />
             </label>
           </div>
           <div class="field-grid">
             <label class="field-label">
-              <span>S3 / R2 HTTPS Endpoint</span>
+              <span>存储服务地址（HTTPS Endpoint）</span>
               <input id="inp-s3-endpoint" class="text-field" type="url" maxlength="512" placeholder="https://<account>.r2.cloudflarestorage.com" />
             </label>
-            <label class="field-label">
-              <span data-i18n="cloud.prefix">对象目录前缀 Prefix（可选）</span>
+            <label class="field-label" data-dev-only="true">
+              <span data-i18n="cloud.prefix">目录前缀（可选）</span>
               <input id="inp-s3-prefix" class="text-field" type="text" maxlength="160" placeholder="例如：games/sunlit-cove" data-i18n-placeholder="cloud.prefixHint" />
             </label>
           </div>
           <div class="field-grid">
             <label class="field-label">
-              <span data-i18n="cloud.publicUrl">公开访问基址 Public Base URL</span>
+              <span data-i18n="cloud.publicUrl">公开访问网址</span>
               <input id="inp-s3-public-url" class="text-field" type="url" maxlength="512" placeholder="https://cdn.example.com" />
             </label>
             <label class="field-label">
-              <span>Access Key ID</span>
+              <span>访问密钥 ID（Access Key ID）</span>
               <input id="inp-s3-access-key-id" class="text-field" type="text" maxlength="128" placeholder="AKIA... 或 R2 Access Key ID" data-i18n-placeholder="cloud.accessKeyHint" />
             </label>
           </div>
@@ -195,21 +204,21 @@
         <div class="cloud-provider-fields hidden" id="cloud-fields-github">
           <div class="field-grid">
             <label class="field-label">
-              <span data-i18n="cloud.owner">GitHub Owner（用户名或组织）</span>
+              <span data-i18n="cloud.owner">GitHub 用户名或组织</span>
               <input id="inp-gh-owner" class="text-field" type="text" maxlength="64" placeholder="your-handle" />
             </label>
             <label class="field-label">
-              <span data-i18n="cloud.repo">Repository 仓库名</span>
+              <span data-i18n="cloud.repo">仓库名称</span>
               <input id="inp-gh-repo" class="text-field" type="text" maxlength="100" placeholder="my-web-game" />
             </label>
           </div>
           <div class="field-grid">
-            <label class="field-label">
-              <span data-i18n="cloud.branch">发布分支 Branch</span>
+            <label class="field-label" data-dev-only="true">
+              <span data-i18n="cloud.branch">发布分支</span>
               <input id="inp-gh-branch" class="text-field" type="text" maxlength="128" value="gh-pages" placeholder="gh-pages" />
             </label>
-            <label class="field-label">
-              <span data-i18n="cloud.cname">自定义域名 CNAME（可选，仅域名）</span>
+            <label class="field-label" data-dev-only="true">
+              <span data-i18n="cloud.cname">自定义域名（可选，仅域名）</span>
               <input id="inp-gh-cname" class="text-field" type="text" maxlength="160" placeholder="play.example.com" />
             </label>
           </div>
@@ -218,10 +227,10 @@
         <div class="cloud-provider-fields hidden" id="cloud-fields-byo">
           <label class="toggle-row">
             <input type="checkbox" id="chk-byo-launchers" checked />
-            <span data-i18n="cloud.launchers">附带双击离线启动脚本（Launch-macOS / Windows / Linux）</span>
+            <span data-i18n="cloud.launchers">附带电脑双击离线启动文件（macOS / Windows / Linux）</span>
           </label>
           <label class="field-label">
-            <span data-i18n="cloud.plannedUrl">计划托管 HTTPS 域名（可选，用于生成分享二维码）</span>
+            <span data-i18n="cloud.plannedUrl">预计分享网址（可选，用于生成扫码二维码）</span>
             <input id="inp-byo-planned-url" class="text-field" type="url" maxlength="512" placeholder="https://games.example.com/my-game/" />
           </label>
         </div>
@@ -229,20 +238,20 @@
 
       <section class="settings-section-card" id="cloud-secret-section">
         <div class="settings-section-head">
-          <span class="settings-section-title" id="cloud-secret-label">API Token / 密钥（加密存入本机系统保险箱）</span>
+          <span class="settings-section-title" id="cloud-secret-label">访问令牌 / 密钥（加密保存到本机安全存储）</span>
           <span class="secret-badge" id="cloud-secret-badge" data-i18n="cloud.notConfigured">未配置</span>
         </div>
         <div class="secret-row">
-          <input id="inp-cloud-secret" class="text-field" type="password" autocomplete="off" placeholder="粘贴 Token / Secret Access Key 后点击保存" />
-          <button class="outline-btn" id="btn-cloud-save-secret" type="button" data-i18n="cloud.save">保存到保险箱</button>
+          <input id="inp-cloud-secret" class="text-field" type="password" autocomplete="off" placeholder="粘贴访问令牌或密钥后点击保存" />
+          <button class="outline-btn" id="btn-cloud-save-secret" type="button" data-i18n="cloud.save">保存到本机安全存储</button>
           <button class="outline-btn" id="btn-cloud-delete-secret" type="button" data-i18n="cloud.delete">清除</button>
         </div>
-        <p class="agent-muted" id="cloud-secret-hint">密钥仅保存在 Electron SafeStorage 系统保险箱，绝不写入项目源码或导出产物。</p>
+        <p class="agent-muted" id="cloud-secret-hint">密钥仅加密保存到本机安全存储，绝不会写入游戏代码或导出文件。</p>
       </section>
 
       <label class="toggle-row" id="cloud-verify-live-row">
         <input type="checkbox" id="chk-cloud-verify-live" checked />
-        <span data-i18n="cloud.verify">发布后验证线上入口页、关键资源及版本标记</span>
+        <span data-i18n="cloud.verify">发布后自动检查线上链接能否正常打开试玩</span>
       </label>
 
       <div class="cloud-publish-result hidden" id="cloud-publish-result"></div>
@@ -262,13 +271,14 @@
   <div class="modal-card lan-modal-card" role="dialog" aria-modal="true" aria-labelledby="lan-modal-title">
     <div class="modal-head">
       <div>
-        <h3 id="lan-modal-title">手机扫码试玩（局域网）</h3>
-        <p class="modal-sub" id="lan-meta-label">同一 Wi-Fi 下的手机或平板扫码即可在浏览器直接试玩</p>
+        <h3 id="lan-modal-title">手机扫码试玩（同一局域网）</h3>
+        <p class="modal-sub" id="lan-meta-label">同一局域网下的手机或平板扫码即可只读试玩 · 30 分钟后自动过期停服</p>
       </div>
       <button class="icon-btn" id="btn-close-lan-modal" type="button" title="关闭">×</button>
     </div>
     <div class="modal-body lan-modal-body">
-      <p class="agent-muted" id="lan-status-text">正在启动局域网预览服务…</p>
+      <p class="agent-muted" id="lan-status-text">正在启动同一局域网预览服务…</p>
+      <div class="lan-scope-note" id="lan-scope-note">仅限同一局域网（Wi-Fi / 内网）访问 · 一次性只读令牌 · 30 分钟自动过期</div>
       <div class="lan-qr-card hidden" id="lan-qr-card">
         <img id="lan-qr-img" alt="局域网手机扫码试玩二维码" />
       </div>
@@ -285,10 +295,10 @@
       </div>
     </div>
     <div class="modal-foot">
-      <span class="agent-muted">仅向本地局域网开放当前已验收版本，关闭后立即释放端口</span>
+      <span class="agent-muted">仅向同一局域网开放当前版本，点击停止服务将立即关闭端口</span>
       <div style="display:flex;gap:8px;">
-        <button class="outline-btn" id="btn-lan-close-keep" type="button">后台保持共享</button>
-        <button class="primary-btn" id="btn-lan-stop" type="button">停止共享</button>
+        <button class="outline-btn" id="btn-lan-close-keep" type="button">后台保持运行</button>
+        <button class="primary-btn" id="btn-lan-stop" type="button">停止局域网服务</button>
       </div>
     </div>
   </div>

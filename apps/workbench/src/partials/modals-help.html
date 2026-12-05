@@ -1,0 +1,110 @@
+<!-- Keyboard Shortcuts & Creator Quickstart Modal -->
+<div class="modal-backdrop" id="shortcuts-help-modal" aria-hidden="true">
+  <div class="modal-card shortcuts-modal-card" role="dialog" aria-modal="true" aria-labelledby="shortcuts-help-title">
+    <div class="modal-head">
+      <div>
+        <h3 id="shortcuts-help-title" data-i18n="help.title">快捷键与快速上手指南</h3>
+        <p class="modal-sub" data-i18n="help.subtitle">常用桌面快捷键与 4 步创作指南，随时按 ⌘/ 或 ? 呼出</p>
+      </div>
+      <button class="icon-btn" id="btn-close-shortcuts-help" type="button" title="关闭" data-i18n-title="export.close">×</button>
+    </div>
+
+    <div class="modal-body shortcuts-modal-body">
+      <section class="shortcuts-quickstart" aria-label="4 步快速上手">
+        <div class="shortcuts-section-label" data-i18n="help.quickstartTitle">4 步快速上手</div>
+        <ol class="shortcuts-steps">
+          <li class="shortcuts-step">
+            <span class="shortcuts-step-num">1</span>
+            <span class="shortcuts-step-text" data-i18n="help.step1">说出玩法想法</span>
+          </li>
+          <li class="shortcuts-step-arrow" aria-hidden="true">→</li>
+          <li class="shortcuts-step">
+            <span class="shortcuts-step-num">2</span>
+            <span class="shortcuts-step-text" data-i18n="help.step2">右侧实时试玩</span>
+          </li>
+          <li class="shortcuts-step-arrow" aria-hidden="true">→</li>
+          <li class="shortcuts-step">
+            <span class="shortcuts-step-num">3</span>
+            <span class="shortcuts-step-text" data-i18n="help.step3">调手感 / 生成 2D·3D·音效</span>
+          </li>
+          <li class="shortcuts-step-arrow" aria-hidden="true">→</li>
+          <li class="shortcuts-step">
+            <span class="shortcuts-step-num">4</span>
+            <span class="shortcuts-step-text" data-i18n="help.step4">一键分享试玩</span>
+          </li>
+        </ol>
+      </section>
+
+      <section class="shortcuts-section" aria-label="桌面快捷键">
+        <div class="shortcuts-section-label" data-i18n="help.shortcutsTitle">桌面快捷键</div>
+        <div class="shortcuts-grid">
+          <div class="shortcut-row">
+            <span class="shortcut-desc" data-i18n="help.scSettings">打开设置中心</span>
+            <span class="shortcut-keys">
+              <kbd class="kbd-chip">⌘</kbd><kbd class="kbd-chip">,</kbd>
+            </span>
+          </div>
+          <div class="shortcut-row">
+            <span class="shortcut-desc" data-i18n="help.scTabs">切换试玩 / 手感 / 素材</span>
+            <span class="shortcut-keys">
+              <kbd class="kbd-chip">⌘</kbd><kbd class="kbd-chip">1–3</kbd>
+            </span>
+          </div>
+          <div class="shortcut-row">
+            <span class="shortcut-desc" data-i18n="help.scRestart">重开当前试玩</span>
+            <span class="shortcut-keys">
+              <kbd class="kbd-chip">⌘</kbd><kbd class="kbd-chip">R</kbd>
+            </span>
+          </div>
+          <div class="shortcut-row">
+            <span class="shortcut-desc" data-i18n="help.scUndoRedo">回退 / 恢复版本</span>
+            <span class="shortcut-keys">
+              <kbd class="kbd-chip">⌘</kbd><kbd class="kbd-chip">Z</kbd>
+              <span class="shortcut-sep">/</span>
+              <kbd class="kbd-chip">⌘</kbd><kbd class="kbd-chip">⇧</kbd><kbd class="kbd-chip">Z</kbd>
+            </span>
+          </div>
+          <div class="shortcut-row">
+            <span class="shortcut-desc" data-i18n="help.scNewProject">新建项目</span>
+            <span class="shortcut-keys">
+              <kbd class="kbd-chip">⌘</kbd><kbd class="kbd-chip">N</kbd>
+            </span>
+          </div>
+          <div class="shortcut-row">
+            <span class="shortcut-desc" data-i18n="help.scUiMode">切换创作者 / 开发者模式</span>
+            <span class="shortcut-keys">
+              <kbd class="kbd-chip">⌘</kbd><kbd class="kbd-chip">⇧</kbd><kbd class="kbd-chip">D</kbd>
+            </span>
+          </div>
+          <div class="shortcut-row">
+            <span class="shortcut-desc" data-i18n="help.scHelp">打开快捷键帮助</span>
+            <span class="shortcut-keys">
+              <kbd class="kbd-chip">⌘</kbd><kbd class="kbd-chip">/</kbd>
+              <span class="shortcut-sep" data-i18n="help.or">或</span>
+              <kbd class="kbd-chip">?</kbd>
+            </span>
+          </div>
+          <div class="shortcut-row">
+            <span class="shortcut-desc" data-i18n="help.scEsc">逐层关闭窗口 / 退出全屏</span>
+            <span class="shortcut-keys">
+              <kbd class="kbd-chip">Esc</kbd>
+            </span>
+          </div>
+          <div class="shortcut-row" data-dev-only="true">
+            <span class="shortcut-desc" data-i18n="help.scDevTabs">切换代码 / 变更（开发者模式）</span>
+            <span class="shortcut-keys">
+              <kbd class="kbd-chip">⌘</kbd><kbd class="kbd-chip">4</kbd>
+              <span class="shortcut-sep">/</span>
+              <kbd class="kbd-chip">5</kbd>
+            </span>
+          </div>
+        </div>
+      </section>
+    </div>
+
+    <div class="modal-foot">
+      <span class="agent-muted" data-i18n="help.footerHint">Windows / Linux 请将 ⌘ 替换为 Ctrl，恢复版本亦支持 Ctrl+Y</span>
+      <button class="primary-btn" id="btn-shortcuts-help-done" type="button" data-i18n="help.done">知道了</button>
+    </div>
+  </div>
+</div>

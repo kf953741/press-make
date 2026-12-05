@@ -29,18 +29,37 @@ import { formatBytes, makeTurnToken } from "./state.js";
 import type {
   PressMakeDesktopBridge,
   StudioProjectSnapshot,
+  WorkbenchMediaJobReadyNotice,
   WorkspaceFileEntry,
   WorkspaceMediaAssetPreview,
   WorkshopAssetWriteRequest,
   WorkshopAssetWriteResult,
 } from "./types.js";
 import {
+  appendPromptToComposerDraft,
+  buildAudioToChatPrompt,
+  buildEquip3dModelPrompt,
+  buildUniqueMediaAssetPath,
+  computeWaveformPeaks,
+  decodeBase64DataUrlToArrayBuffer,
+  extractMediaTaskProgressPct,
+  formatAudioStudioDisplayName,
+  formatStudio3dDisplayName,
+  formatWaveformTimecode,
+  isProceduralStudio3dPath,
   parseAvoidListInput,
   parseHexPaletteInput,
+  readMediaTaskQueue,
   refreshArtBibleDraft,
+  removeMediaTask,
+  resolveDefaultAssetsCategory,
+  upsertMediaTask,
+  writeMediaTaskQueue,
   PROP_3D_STUDIO_PRESETS,
   SFX_STUDIO_PRESETS,
   type ArtBibleDraft,
+  type AssetsWorkshopCategory,
+  type PersistedMediaTask,
 } from "./workshop-helpers.js";
 
 interface SlotImageDraft {
@@ -52,9 +71,33 @@ interface SlotImageDraft {
   busyAction?: "preview" | "adopt";
 }
 
+interface Studio3dActiveModel {
+  key: string;
+  title: string;
+  relPath?: string;
+  slotId?: string;
+  glbDataUrl: string;
+  bytes?: number;
+  promptHint?: string;
+  operationId?: string;
+  metaFallback?: string;
+  isUnsavedProcedural?: boolean;
+}
+
+interface AudioStageItem {
+  key: string;
+  title: string;
+  relPath?: string;
+  dataUrl: string;
+  meta: string;
+  bytes?: number;
+  durationSec?: number;
+  sourceKind: "workspace" | "sfx" | "ai-audio" | "tts";
+}
+
 type AssetsWorkshopContext = Pick<WorkbenchAppContext,
   "desktop" | "dom" | "preview" | "projects" | "revisions" | "settings" | "shell" | "stage"
-  | "state" | "stream" | "tuning" | "turns"
+  | "state" | "stream" | "tuning" | "turns" | "uiMode"
 >;
 
 export function createAssetsWorkshop(context: AssetsWorkshopContext) {
@@ -75,9 +118,28 @@ export function createAssetsWorkshop(context: AssetsWorkshopContext) {
     openWorkshopPath: null as string | null,
     sfxRequest: null as { projectSessionId: string; seq: number } | null,
     prop3dRequest: null as { projectSessionId: string; seq: number } | null,
-    prop3dLastPreview: null as { title: string; meta: string; glbDataUrl: string } | null,
-    assetsCategory: "all" as "all" | "visual" | "audio" | "model3d",
+    prop3dLastPreview: null as { title: string; meta: string; glbDataUrl: string; bytes?: number } | null,
+    ai3dLastPreview: null as { title: string; meta: string; glbDataUrl: string; bytes: number; prompt: string; operationId: string; providerLabel?: string } | null,
+    assetsCategory: "visual" as AssetsWorkshopCategory,
+    assetsCategoryProjectSessionId: null as string | null,
+    studio3dMode: "ai" as "ai" | "procedural",
+    audioStudioMode: "sfx" as "sfx" | "ai-audio" | "tts",
     workspaceHasGlb: null as boolean | null,
+    workspaceGlbFiles: [] as WorkspaceFileEntry[],
+    workspaceAudioFiles: [] as WorkspaceFileEntry[],
+    studio3dSelectedKey: null as string | null,
+    studio3dActiveModel: null as Studio3dActiveModel | null,
+    studio3dLoadSeq: 0,
+    audioStageSelectedKey: null as string | null,
+    audioStageItem: null as AudioStageItem | null,
+    audioStageLoadSeq: 0,
+    sfxLastPreview: null as AudioStageItem | null,
+    aiAudioLastPreview: null as AudioStageItem | null,
+    ttsLastPreview: null as AudioStageItem | null,
+    prop3dPathManuallyEdited: false,
+    sfxPathManuallyEdited: false,
+    ttsPathManuallyEdited: false,
+    libraryLoadedForSessionId: null as string | null,
     artBibleDraft: null as ArtBibleDraft | null,
     ttsBusy: false,
     ttsModelOverride: "",
@@ -98,6 +160,7 @@ export function createAssetsWorkshop(context: AssetsWorkshopContext) {
     aiAudioBusy: false,
     ai3dBusy: false,
     ai3dModelOverride: "",
+    mediaNotices: new Map<MediaOperationKind, WorkbenchMediaJobReadyNotice>(),
     requestSeq: {
       audio: 0, model3d: 0, blender: 0, librarySearch: 0, libraryUse: 0, libraryImport: 0,
     },
@@ -145,16 +208,1299 @@ export function createAssetsWorkshop(context: AssetsWorkshopContext) {
         dom.lightboxGlbStats.textContent = `${reason} · 已显示模型体检信息（${err.message}）`;
       },
     });
+    const inlineCanvas = document.getElementById("studio3d-inline-canvas") as HTMLCanvasElement | null;
+    if (inlineCanvas) {
+      inlineGlbViewer = new AdaptiveGlbViewer(inlineCanvas, {
+        onRendererChange: () => {
+          syncInlineGlbCanvasClass();
+        },
+        onSceneLoaded: (scene) => {
+          syncInlineGlbCanvasClass();
+          const active = localState.studio3dActiveModel;
+          const telemetryEl = document.getElementById("studio3d-telemetry");
+          const emptyEl = document.getElementById("studio3d-viewport-empty");
+          emptyEl?.classList.add("hidden");
+          const texPart = scene.textureCount > 0 ? "PBR 贴图" : `${scene.materialCount} 材质`;
+          const animPart = scene.animations.length > 0 ? ` · ${scene.animations.length} 动画` : "";
+          const sizePart = active?.bytes !== undefined ? ` · ${formatBytes(active.bytes)}` : "";
+          const statsLine = `${scene.totalTriangles.toLocaleString("zh-CN")} 面 · ${texPart}${animPart}${sizePart}`;
+          if (telemetryEl) {
+            telemetryEl.replaceChildren();
+            const statsSpan = document.createElement("span");
+            statsSpan.textContent = statsLine;
+            telemetryEl.appendChild(statsSpan);
+            if (scene.totalTriangles > 0) {
+              const pill = document.createElement("span");
+              pill.className = "studio3d-telemetry-pill";
+              pill.textContent = "减面优化";
+              pill.title = scene.totalTriangles <= 12000
+                ? "面数已处于实时游戏推荐预算内"
+                : "面数较高，可在下方调低面数预算优化实时帧率";
+              telemetryEl.appendChild(pill);
+            }
+          }
+          syncStudio3dViewportControls();
+        },
+        onError: (err) => {
+          const telemetryEl = document.getElementById("studio3d-telemetry");
+          const emptyEl = document.getElementById("studio3d-viewport-empty");
+          const emptyTitle = document.getElementById("studio3d-empty-title");
+          const emptySub = document.getElementById("studio3d-empty-sub");
+          const reason = err instanceof GlbViewerBudgetError ? "模型超出交互预览预算" : "暂时无法渲染 3D 预览";
+          if (telemetryEl) telemetryEl.textContent = `${reason}（${err.message}）`;
+          if (emptyTitle) emptyTitle.textContent = reason;
+          if (emptySub) emptySub.textContent = err.message;
+          emptyEl?.classList.remove("hidden");
+          inlineCanvas.classList.add("hidden");
+          inlineGlbViewer?.getWebGlCanvas()?.classList.add("hidden");
+          syncStudio3dViewportControls();
+        },
+      });
+      const wrap = document.getElementById("studio3d-viewport-canvas-wrap");
+      if (wrap && typeof ResizeObserver !== "undefined") {
+        inlineGlbResizeObserver = new ResizeObserver(() => {
+          inlineGlbViewer?.resize();
+        });
+        inlineGlbResizeObserver.observe(wrap);
+      }
+    }
+    const audioCanvasWrap = document.getElementById("audio-waveform-canvas-wrap");
+    if (audioCanvasWrap && typeof ResizeObserver !== "undefined") {
+      audioWaveformResizeObserver = new ResizeObserver(() => {
+        drawAudioWaveform();
+      });
+      audioWaveformResizeObserver.observe(audioCanvasWrap);
+    }
+    if (typeof MutationObserver !== "undefined") {
+      audioThemeObserver = new MutationObserver(() => {
+        drawAudioWaveform();
+      });
+      audioThemeObserver.observe(dom.appWindow, { attributes: true, attributeFilter: ["data-theme"] });
+    }
     populateTtsModelAndVoiceSelects();
     renderProceduralSfxStudio();
     renderProcedural3DStudio();
+    applyStudio3dDockMode();
+    applyAudioStudioMode();
+    syncAudioStageControls();
   }
 
   let spritePlayer: SpriteSheetPlayer | null = null;
 
   let glbViewer: AdaptiveGlbViewer | null = null;
 
+  let inlineGlbViewer: AdaptiveGlbViewer | null = null;
+
+  let inlineGlbResizeObserver: ResizeObserver | null = null;
+
   let lightboxImageLoad: AbortController | null = null;
+
+  let audioWaveformCtx: AudioContext | null = null;
+  let audioWaveformBuffer: AudioBuffer | null = null;
+  let audioWaveformPeaks: number[] = [];
+  let audioWaveformPlaying = false;
+  let audioWaveformLoop = false;
+  let audioWaveformOffsetSec = 0;
+  let audioWaveformStartedAt = 0;
+  let audioWaveformSource: AudioBufferSourceNode | null = null;
+  let audioWaveformRaf: number | null = null;
+  let audioWaveformDecodeFailed = false;
+  let audioWaveformScrubbing = false;
+  let audioWaveformResizeObserver: ResizeObserver | null = null;
+  let audioThemeObserver: MutationObserver | null = null;
+
+  function isDeveloperMode(): boolean {
+    return context.uiMode
+      ? context.uiMode.isDeveloperMode()
+      : document.documentElement.dataset.uiMode === "developer";
+  }
+
+  function collectExistingWorkspacePaths(): Set<string> {
+    const out = new Set<string>();
+    for (const f of localState.workspaceGlbFiles) out.add(f.path.replace(/^\.?\//, ""));
+    for (const f of localState.workspaceAudioFiles) out.add(f.path.replace(/^\.?\//, ""));
+    for (const f of localState.workspaceImages) out.add(f.path.replace(/^\.?\//, ""));
+    for (const slot of projectState.snapshot?.assetsManifest?.slots ?? []) {
+      out.add(slot.adoptedPath.replace(/^\.?\//, ""));
+    }
+    return out;
+  }
+
+  function syncInlineGlbCanvasClass(): void {
+    const webglCanvas = inlineGlbViewer?.getWebGlCanvas();
+    if (webglCanvas) {
+      webglCanvas.classList.add("studio3d-inline-canvas");
+    }
+  }
+
+  function syncStudio3dViewportControls(): void {
+    const active = localState.studio3dActiveModel;
+    const hasModel = Boolean(active && active.glbDataUrl);
+    const btnSolid = document.getElementById("btn-studio3d-solid") as HTMLButtonElement | null;
+    const btnWire = document.getElementById("btn-studio3d-wire") as HTMLButtonElement | null;
+    const btnSpin = document.getElementById("btn-studio3d-spin") as HTMLButtonElement | null;
+    const btnFullscreen = document.getElementById("btn-studio3d-fullscreen") as HTMLButtonElement | null;
+    const btnEquip = document.getElementById("btn-studio3d-equip") as HTMLButtonElement | null;
+    const btnReplace = document.getElementById("btn-studio3d-replace-local") as HTMLButtonElement | null;
+    const snap = projectState.snapshot;
+    const isWire = Boolean(inlineGlbViewer?.getWireframe());
+    if (btnSolid) {
+      btnSolid.disabled = !hasModel;
+      btnSolid.classList.toggle("active", !isWire);
+      btnSolid.setAttribute("aria-pressed", String(!isWire));
+    }
+    if (btnWire) {
+      btnWire.disabled = !hasModel;
+      btnWire.classList.toggle("active", isWire);
+      btnWire.setAttribute("aria-pressed", String(isWire));
+    }
+    if (btnSpin) {
+      btnSpin.disabled = !hasModel;
+      btnSpin.classList.toggle("active", Boolean(inlineGlbViewer?.getAutoSpin()));
+    }
+    if (btnFullscreen) btnFullscreen.disabled = !hasModel;
+    if (btnEquip) {
+      btnEquip.disabled = !hasModel || !snap;
+      btnEquip.textContent = "添加到对话";
+      btnEquip.title = active?.slotId
+        ? `将槽位「${active.title}」的替换说明添加到 AI 对话输入框`
+        : "将此 3D 模型路径与说明添加到 AI 对话输入框";
+    }
+    if (btnReplace) {
+      const canShowReplace = Boolean(active?.slotId && desktop.pickLocalAssetFile);
+      btnReplace.classList.toggle("hidden", !canShowReplace);
+      btnReplace.disabled =
+        !canShowReplace ||
+        !snap ||
+        snap.pointers.previewRev === null ||
+        snap.needsRepair ||
+        shell.isAnyWriteRunning() ||
+        Boolean(stage.getAbState()?.active) ||
+        shell.isSyncPendingSnapshot(snap);
+    }
+  }
+
+  function clearInlineStudio3dViewport(emptyTitle?: string, emptySub?: string): void {
+    localState.studio3dLoadSeq++;
+    localState.studio3dActiveModel = null;
+    inlineGlbViewer?.clear();
+    const inlineCanvas = document.getElementById("studio3d-inline-canvas");
+    inlineCanvas?.classList.add("hidden");
+    inlineGlbViewer?.getWebGlCanvas()?.classList.add("hidden");
+    const titleEl = document.getElementById("studio3d-viewport-title");
+    const telemetryEl = document.getElementById("studio3d-telemetry");
+    const emptyEl = document.getElementById("studio3d-viewport-empty");
+    const emptyTitleEl = document.getElementById("studio3d-empty-title");
+    const emptySubEl = document.getElementById("studio3d-empty-sub");
+    if (titleEl) titleEl.textContent = "3D 模型预览台";
+    if (telemetryEl) telemetryEl.textContent = "选择左侧模型或在下方生成，即时 360° 预览材质与结构";
+    if (emptyTitleEl) emptyTitleEl.textContent = emptyTitle ?? "360° WebGL PBR 实时预览台";
+    if (emptySubEl) emptySubEl.textContent = emptySub ?? "点击左侧模型立即旋转检视，或在下方输入描述 / 选择预设生成新 3D 模型";
+    emptyEl?.classList.remove("hidden");
+    syncStudio3dViewportControls();
+  }
+
+  function loadModelIntoInlineViewport(model: Studio3dActiveModel): void {
+    localState.studio3dSelectedKey = model.key;
+    localState.studio3dActiveModel = model;
+    const titleEl = document.getElementById("studio3d-viewport-title");
+    const telemetryEl = document.getElementById("studio3d-telemetry");
+    const emptyEl = document.getElementById("studio3d-viewport-empty");
+    const inlineCanvas = document.getElementById("studio3d-inline-canvas");
+    if (titleEl) titleEl.textContent = model.title;
+    if (telemetryEl) telemetryEl.textContent = model.metaFallback ?? "正在加载 WebGL PBR 预览…";
+    emptyEl?.classList.add("hidden");
+    inlineCanvas?.classList.remove("hidden");
+    renderStudio3dShelf();
+    syncStudio3dViewportControls();
+    if (inlineGlbViewer) {
+      void inlineGlbViewer.loadGlbDataUrl(model.glbDataUrl).then(() => {
+        syncInlineGlbCanvasClass();
+        inlineGlbViewer?.resize();
+      });
+    }
+  }
+
+  async function selectWorkspaceGlbFile(file: WorkspaceFileEntry): Promise<void> {
+    const snap = projectState.snapshot;
+    if (!snap) return;
+    const key = `file:${file.path}`;
+    localState.studio3dSelectedKey = key;
+    renderStudio3dShelf();
+
+    const slotLabelByPath = new Map(
+      (snap.assetsManifest?.slots ?? []).map((s) => [s.adoptedPath.replace(/^\.?\//, ""), s.label]),
+    );
+    const matchingModels = (snap.assetsManifest?.slots ?? []).filter(
+      (s) => s.kind === "model3d" && s.adoptedPath.replace(/^\.?\//, "") === file.path.replace(/^\.?\//, ""),
+    );
+    const slotId = matchingModels.length === 1 ? matchingModels[0]!.slotId : undefined;
+    const fileName = file.path.split("/").pop() ?? file.path;
+    const friendlyLabel = slotLabelByPath.get(file.path.replace(/^\.?\//, ""));
+    const displayTitle = formatStudio3dDisplayName(file.path, friendlyLabel);
+
+    const titleEl = document.getElementById("studio3d-viewport-title");
+    const telemetryEl = document.getElementById("studio3d-telemetry");
+    const emptyEl = document.getElementById("studio3d-viewport-empty");
+    const emptyTitleEl = document.getElementById("studio3d-empty-title");
+    const emptySubEl = document.getElementById("studio3d-empty-sub");
+    if (titleEl) {
+      titleEl.textContent = displayTitle;
+      titleEl.title = file.path;
+    }
+    if (telemetryEl) telemetryEl.textContent = `正在加载 ${file.path}（${formatBytes(file.bytes)}）…`;
+
+    const loadSeq = ++localState.studio3dLoadSeq;
+    const cacheKey = mediaCacheKey(snap, file.path);
+    const cached = localState.mediaPreviewCache.get(cacheKey);
+    const applyPayload = (payload: WorkspaceMediaAssetPreview) => {
+      if (loadSeq !== localState.studio3dLoadSeq || !shell.isCurrentWorkspaceRevision(snap)) return;
+      if (!payload.dataUrl) {
+        if (titleEl) {
+          titleEl.textContent = displayTitle;
+          titleEl.title = file.path;
+        }
+        if (telemetryEl) {
+          telemetryEl.replaceChildren();
+          const metaText = document.createElement("span");
+          metaText.textContent = `${formatBytes(file.bytes)} · PBR 贴图`;
+          const pill = document.createElement("span");
+          pill.className = "studio3d-telemetry-pill";
+          pill.textContent = "减面优化";
+          telemetryEl.append(metaText, pill);
+        }
+        if (emptyTitleEl) emptyTitleEl.textContent = displayTitle;
+        if (emptySubEl) emptySubEl.textContent = `${formatBytes(file.bytes)} · 360° 实时检视准备中`;
+        emptyEl?.classList.remove("hidden");
+        localState.studio3dActiveModel = {
+          key,
+          title: displayTitle,
+          relPath: file.path,
+          ...(slotId ? { slotId } : {}),
+          glbDataUrl: "",
+          bytes: file.bytes,
+        };
+        const btnEquip = document.getElementById("btn-studio3d-equip") as HTMLButtonElement | null;
+        if (btnEquip) {
+          btnEquip.disabled = false;
+          btnEquip.textContent = slotId ? `替换槽位：${friendlyLabel ?? displayTitle}` : "添加到对话";
+        }
+        return;
+      }
+      const fallbackParts = [
+        payload.glb ? `${payload.glb.triangleCount.toLocaleString("zh-CN")} 面` : null,
+        payload.glb ? `${payload.glb.materialCount} 材质` : null,
+        formatBytes(payload.bytes),
+      ].filter(Boolean);
+      loadModelIntoInlineViewport({
+        key,
+        title: displayTitle,
+        relPath: file.path,
+        ...(slotId ? { slotId } : {}),
+        glbDataUrl: payload.dataUrl,
+        bytes: payload.bytes,
+        metaFallback: fallbackParts.join(" · "),
+      });
+    };
+
+    if (cached) {
+      applyPayload(cached);
+      return;
+    }
+
+    if (emptyTitleEl) emptyTitleEl.textContent = `正在加载 ${fileName}…`;
+    if (emptySubEl) emptySubEl.textContent = formatBytes(file.bytes);
+    emptyEl?.classList.remove("hidden");
+
+    try {
+      const payload = await desktop.readWorkspaceMediaAsset({
+        projectId: snap.project.projectId,
+        projectSessionId: snap.projectSessionId,
+        relPath: file.path,
+      });
+      if (loadSeq !== localState.studio3dLoadSeq || !shell.isCurrentWorkspaceRevision(snap)) return;
+      localState.mediaPreviewCache.set(cacheKey, payload);
+      applyPayload(payload);
+    } catch (err) {
+      if (loadSeq !== localState.studio3dLoadSeq) return;
+      clearInlineStudio3dViewport("加载 3D 模型失败", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  function createStudio3dThumbIcon(variant: "mesh" | "procedural" | "pending" | "ready"): HTMLSpanElement {
+    const box = document.createElement("span");
+    box.className = `studio3d-shelf-thumb${variant === "pending" ? " is-pending" : variant === "ready" ? " is-ready" : variant === "procedural" ? " is-procedural" : ""}`;
+    box.setAttribute("aria-hidden", "true");
+    const ns = "http://www.w3.org/2000/svg";
+    const svg = document.createElementNS(ns, "svg");
+    svg.setAttribute("width", "22");
+    svg.setAttribute("height", "22");
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.setAttribute("fill", "none");
+    if (variant === "pending") {
+      const outer = document.createElementNS(ns, "circle");
+      outer.setAttribute("cx", "12");
+      outer.setAttribute("cy", "12");
+      outer.setAttribute("r", "8.5");
+      outer.setAttribute("stroke", "currentColor");
+      outer.setAttribute("stroke-opacity", "0.22");
+      outer.setAttribute("stroke-width", "1.8");
+      const arc = document.createElementNS(ns, "path");
+      arc.setAttribute("d", "M12 3.5a8.5 8.5 0 0 1 7.8 5.2");
+      arc.setAttribute("stroke", "currentColor");
+      arc.setAttribute("stroke-width", "1.8");
+      arc.setAttribute("stroke-linecap", "round");
+      const cube = document.createElementNS(ns, "path");
+      cube.setAttribute("d", "M12 7.8l4 2.2v4.4l-4 2.2-4-2.2V10l4-2.2z");
+      cube.setAttribute("stroke", "currentColor");
+      cube.setAttribute("stroke-opacity", "0.72");
+      cube.setAttribute("stroke-width", "1.3");
+      cube.setAttribute("stroke-linejoin", "round");
+      svg.append(outer, arc, cube);
+    } else if (variant === "procedural") {
+      const top = document.createElementNS(ns, "path");
+      top.setAttribute("d", "M12 3.2L19.2 7.5 12 11.8 4.8 7.5 12 3.2z");
+      top.setAttribute("fill", "currentColor");
+      top.setAttribute("fill-opacity", "0.12");
+      const body = document.createElementNS(ns, "path");
+      body.setAttribute("d", "M12 3.2L19.2 7.5v9L12 20.8l-7.2-4.3v-9L12 3.2z");
+      body.setAttribute("stroke", "currentColor");
+      body.setAttribute("stroke-opacity", "0.82");
+      body.setAttribute("stroke-width", "1.4");
+      body.setAttribute("stroke-linejoin", "round");
+      const edges = document.createElementNS(ns, "path");
+      edges.setAttribute("d", "M12 11.8v9M12 11.8L4.8 7.5M12 11.8l7.2-4.3");
+      edges.setAttribute("stroke", "currentColor");
+      edges.setAttribute("stroke-width", "1.2");
+      edges.setAttribute("stroke-opacity", "0.52");
+      svg.append(top, body, edges);
+    } else {
+      const top = document.createElementNS(ns, "path");
+      top.setAttribute("d", "M12 3.4L19.4 7.6 12 11.8 4.6 7.6 12 3.4z");
+      top.setAttribute("fill", variant === "ready" ? "rgba(52,211,153,0.22)" : "currentColor");
+      if (variant !== "ready") top.setAttribute("fill-opacity", "0.14");
+      const left = document.createElementNS(ns, "path");
+      left.setAttribute("d", "M4.6 7.6L12 11.8v8.6l-7.4-4.2V7.6z");
+      left.setAttribute("fill", variant === "ready" ? "rgba(52,211,153,0.12)" : "currentColor");
+      if (variant !== "ready") left.setAttribute("fill-opacity", "0.07");
+      const right = document.createElementNS(ns, "path");
+      right.setAttribute("d", "M19.4 7.6L12 11.8v8.6l7.4-4.2V7.6z");
+      right.setAttribute("fill", "currentColor");
+      right.setAttribute("fill-opacity", "0.03");
+      const stroke = document.createElementNS(ns, "path");
+      stroke.setAttribute("d", "M12 3.4L19.4 7.6v8.6L12 20.4l-7.4-4.2V7.6L12 3.4zM12 11.8v8.6M12 11.8L4.6 7.6M12 11.8l7.4-4.2");
+      stroke.setAttribute("stroke", variant === "ready" ? "#34d399" : "currentColor");
+      if (variant !== "ready") stroke.setAttribute("stroke-opacity", "0.86");
+      stroke.setAttribute("stroke-width", "1.35");
+      stroke.setAttribute("stroke-linejoin", "round");
+      svg.append(top, left, right, stroke);
+    }
+    box.appendChild(svg);
+    return box;
+  }
+
+  function createStudio3dShelfCard(params: {
+    title: string;
+    subtitle: string;
+    tooltip: string;
+    active: boolean;
+    variant: "mesh" | "procedural" | "pending" | "ready";
+    relPath?: string;
+    progressPct?: number | null;
+    onClick: () => void;
+  }): HTMLButtonElement {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = `studio3d-shelf-item${params.active ? " active" : ""}${params.variant === "pending" ? " is-generating" : ""}`;
+    btn.title = params.tooltip;
+    if (params.relPath) btn.dataset.relPath = params.relPath;
+
+    const thumb = createStudio3dThumbIcon(params.variant);
+    const metaWrap = document.createElement("div");
+    metaWrap.className = "studio3d-shelf-meta";
+    metaWrap.style.minWidth = "0";
+    metaWrap.style.flex = "1";
+    metaWrap.style.display = "flex";
+    metaWrap.style.flexDirection = "column";
+    metaWrap.style.gap = "3px";
+
+    const name = document.createElement("span");
+    name.className = "studio3d-shelf-name";
+    name.style.overflow = "hidden";
+    name.style.textOverflow = "ellipsis";
+    name.style.whiteSpace = "nowrap";
+    name.textContent = params.title;
+
+    const sub = document.createElement("span");
+    sub.className = "studio3d-shelf-sub agent-muted";
+    sub.style.overflow = "hidden";
+    sub.style.textOverflow = "ellipsis";
+    sub.style.whiteSpace = "nowrap";
+    sub.style.fontSize = "11.5px";
+    sub.textContent = params.subtitle;
+
+    metaWrap.append(name, sub);
+    if (params.variant === "pending") {
+      const track = document.createElement("div");
+      track.className = "studio3d-shelf-progress";
+      const hasRealPct = params.progressPct !== null && params.progressPct !== undefined;
+      const fill = document.createElement("div");
+      fill.className = `studio3d-shelf-progress-fill${hasRealPct ? "" : " is-indeterminate"}`;
+      if (hasRealPct) {
+        fill.style.width = `${Math.max(4, Math.min(100, params.progressPct!))}%`;
+      }
+      track.appendChild(fill);
+      metaWrap.appendChild(track);
+    }
+    btn.append(thumb, metaWrap);
+    btn.addEventListener("click", params.onClick);
+    return btn;
+  }
+
+  function renderStudio3dShelf(): void {
+    const list = document.getElementById("studio3d-shelf-list");
+    const countEl = document.getElementById("studio3d-shelf-count");
+    const newBtn = document.getElementById("btn-studio3d-new");
+    if (!list) return;
+    list.replaceChildren();
+    const snap = projectState.snapshot;
+    const glbFiles = localState.workspaceGlbFiles;
+    const activeTasks = snap
+      ? readProjectMediaTasks(snap.project.projectId).filter(
+          (t) => t.kind === "model3d" && (t.status === "pending" || t.status === "ready"),
+        )
+      : [];
+    const totalCount =
+      glbFiles.length +
+      activeTasks.length +
+      (localState.ai3dLastPreview ? 1 : 0) +
+      (localState.prop3dLastPreview ? 1 : 0);
+    if (countEl) countEl.textContent = totalCount > 0 ? String(totalCount) : "";
+    newBtn?.classList.toggle("active", localState.studio3dSelectedKey === "__new__");
+
+    const slotLabelByPath = new Map(
+      (snap?.assetsManifest?.slots ?? []).map((s) => [s.adoptedPath.replace(/^\.?\//, ""), s.label]),
+    );
+
+    if (localState.ai3dLastPreview) {
+      const preview = localState.ai3dLastPreview;
+      const displayName = preview.prompt.slice(0, 18) || "AI 3D 预览";
+      const providerTag = preview.providerLabel ? `${preview.providerLabel} · PBR` : `AI 3D · ${formatBytes(preview.bytes)}`;
+      list.appendChild(
+        createStudio3dShelfCard({
+          title: displayName,
+          subtitle: providerTag,
+          tooltip: `${preview.title} (${formatBytes(preview.bytes)})`,
+          active: localState.studio3dSelectedKey === "mem:ai3d",
+          variant: "mesh",
+          onClick: () => {
+            loadModelIntoInlineViewport({
+              key: "mem:ai3d",
+              title: displayName,
+              glbDataUrl: preview.glbDataUrl,
+              bytes: preview.bytes,
+              promptHint: preview.prompt,
+              operationId: preview.operationId,
+              metaFallback: preview.meta,
+            });
+          },
+        }),
+      );
+    }
+
+    if (localState.prop3dLastPreview) {
+      const preview = localState.prop3dLastPreview;
+      const displayName = preview.title.replace(/^🧊\s*/, "").replace(/\s*\([^)]*\.glb\)$/i, "").trim() || "程序化 3D";
+      list.appendChild(
+        createStudio3dShelfCard({
+          title: displayName,
+          subtitle: "内置低模 · 免费",
+          tooltip: preview.title,
+          active: localState.studio3dSelectedKey === "mem:prop3d",
+          variant: "procedural",
+          onClick: () => {
+            loadModelIntoInlineViewport({
+              key: "mem:prop3d",
+              title: displayName,
+              glbDataUrl: preview.glbDataUrl,
+              ...(preview.bytes !== undefined ? { bytes: preview.bytes } : {}),
+              metaFallback: preview.meta,
+              isUnsavedProcedural: true,
+            });
+          },
+        }),
+      );
+    }
+
+    for (const file of glbFiles) {
+      const key = `file:${file.path}`;
+      const friendlyLabel = slotLabelByPath.get(file.path.replace(/^\.?\//, ""));
+      const displayName = formatStudio3dDisplayName(file.path, friendlyLabel);
+      const isProcedural = isProceduralStudio3dPath(file.path);
+      const lowerPath = file.path.toLowerCase();
+      const providerTag = lowerPath.includes("voxa")
+        ? "Voxa3D · PBR"
+        : lowerPath.includes("tripo")
+          ? "Tripo 3D · PBR"
+          : lowerPath.includes("meshy")
+            ? "Meshy 3D · PBR"
+            : `PBR 模型 · ${formatBytes(file.bytes)}`;
+      const subtitle = isProcedural ? "内置低模 · 免费" : providerTag;
+      list.appendChild(
+        createStudio3dShelfCard({
+          title: displayName,
+          subtitle,
+          tooltip: file.path,
+          active: localState.studio3dSelectedKey === key,
+          variant: isProcedural ? "procedural" : "mesh",
+          relPath: file.path,
+          onClick: () => {
+            void selectWorkspaceGlbFile(file);
+          },
+        }),
+      );
+    }
+
+    for (const task of activeTasks.slice(0, 4)) {
+      const pct = extractMediaTaskProgressPct(task.detail, task.progressPct);
+      const isReady = task.status === "ready";
+      const subtitle = isReady
+        ? "已就绪 · 点击预览"
+        : pct !== null
+          ? `生成中 ${pct}%`
+          : "生成中…";
+      list.appendChild(
+        createStudio3dShelfCard({
+          title: task.label,
+          subtitle,
+          tooltip: `${task.label} (${task.operationId})`,
+          active: false,
+          variant: isReady ? "ready" : "pending",
+          progressPct: pct,
+          onClick: () => {
+            if (localState.ai3dBusy) return;
+            if (task.assetProfile) dom.ai3dProfileSelect.value = task.assetProfile;
+            dom.ai3dOperationId.value = task.operationId;
+            void handleAi3d(true, task.label);
+          },
+        }),
+      );
+    }
+
+    if (totalCount === 0) {
+      const empty = document.createElement("div");
+      empty.className = "agent-muted";
+      empty.style.padding = "10px 8px";
+      empty.style.fontSize = "11.5px";
+      empty.textContent = snap ? "当前项目暂无 .glb 模型，可在下方生成" : "打开项目后自动扫描 .glb 模型";
+      list.appendChild(empty);
+    }
+  }
+
+  function applyStudio3dDockMode(): void {
+    const mode = localState.studio3dMode;
+    const tabs = document.getElementById("studio3d-mode-tabs");
+    if (tabs) {
+      for (const btn of tabs.querySelectorAll<HTMLButtonElement>("[data-studio3d-mode]")) {
+        const active = btn.dataset.studio3dMode === mode;
+        btn.classList.toggle("active", active);
+        btn.setAttribute("aria-selected", String(active));
+      }
+    }
+    dom.assetsAi3dSection.classList.toggle("hidden", mode !== "ai");
+    dom.assets3dSection.classList.toggle("hidden", mode !== "procedural");
+  }
+
+  function applyAudioStudioMode(): void {
+    const mode = localState.audioStudioMode;
+    const tabs = document.getElementById("audio-studio-subtabs");
+    if (tabs) {
+      for (const btn of tabs.querySelectorAll<HTMLButtonElement>("[data-audio-mode]")) {
+        const active = btn.dataset.audioMode === mode;
+        btn.classList.toggle("active", active);
+        btn.setAttribute("aria-selected", String(active));
+      }
+    }
+    if (localState.assetsCategory === "audio") {
+      dom.assetsSfxSection.classList.toggle("hidden", mode !== "sfx");
+      dom.assetsAiAudioSection.classList.toggle("hidden", mode !== "ai-audio");
+      dom.assetsTtsSection.classList.toggle("hidden", mode !== "tts");
+    }
+  }
+
+  function insertInstructionIntoComposer(instruction: string, dedupeToken?: string | null): void {
+    dom.composerInput.value = appendPromptToComposerDraft(
+      dom.composerInput.value,
+      instruction,
+      dedupeToken,
+    );
+    dom.composerInput.dispatchEvent(new Event("input", { bubbles: true }));
+    if (shellState.activeTab !== "game") {
+      shell.setActiveTab("game");
+    }
+    dom.composerInput.focus();
+    dom.composerInput.setSelectionRange(dom.composerInput.value.length, dom.composerInput.value.length);
+    dom.composerInput.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  }
+
+  function populateComposerWith3dModel(params: {
+    relPath?: string;
+    label?: string;
+    promptHint?: string;
+    operationId?: string;
+  }): void {
+    const instruction = buildEquip3dModelPrompt(params);
+    insertInstructionIntoComposer(instruction, params.relPath);
+    const targetName = params.relPath?.split("/").pop() ?? params.label ?? "3D 模型";
+    shell.showToast(`已将「${targetName}」添加到对话栏，点击发送即可接入游戏`, 3200);
+  }
+
+  function getAudioStageCurrentTime(): number {
+    if (!audioWaveformBuffer) return 0;
+    const dur = audioWaveformBuffer.duration;
+    if (!audioWaveformPlaying || !audioWaveformCtx) {
+      return Math.max(0, Math.min(dur, audioWaveformOffsetSec));
+    }
+    const elapsed = Math.max(0, audioWaveformCtx.currentTime - audioWaveformStartedAt);
+    const raw = audioWaveformOffsetSec + elapsed;
+    if (audioWaveformLoop && dur > 0) return raw % dur;
+    return Math.min(dur, raw);
+  }
+
+  function stopAudioStagePlayback(resetPos = false): void {
+    if (audioWaveformRaf !== null) {
+      cancelAnimationFrame(audioWaveformRaf);
+      audioWaveformRaf = null;
+    }
+    const currentTime = resetPos ? 0 : getAudioStageCurrentTime();
+    if (audioWaveformSource) {
+      audioWaveformSource.onended = null;
+      try {
+        audioWaveformSource.stop();
+      } catch {
+        // Ignore already stopped source nodes.
+      }
+      try {
+        audioWaveformSource.disconnect();
+      } catch {
+        // Ignore disconnect errors.
+      }
+      audioWaveformSource = null;
+    }
+    audioWaveformPlaying = false;
+    audioWaveformOffsetSec = resetPos ? 0 : currentTime;
+    const fallbackAudio = document.getElementById("audio-stage-fallback-audio") as HTMLAudioElement | null;
+    if (fallbackAudio && !fallbackAudio.paused) {
+      fallbackAudio.pause();
+      if (resetPos) fallbackAudio.currentTime = 0;
+    }
+    syncAudioStageControls();
+    drawAudioWaveform();
+  }
+
+  function syncAudioStageControls(): void {
+    const item = localState.audioStageItem;
+    const snap = projectState.snapshot;
+    const hasDecoded = Boolean(audioWaveformBuffer);
+    const playBtn = document.getElementById("btn-audio-wave-play") as HTMLButtonElement | null;
+    const loopBtn = document.getElementById("btn-audio-wave-loop") as HTMLButtonElement | null;
+    const timeEl = document.getElementById("audio-wave-time");
+    const toChatBtn = document.getElementById("btn-audio-stage-to-chat") as HTMLButtonElement | null;
+    const canvas = document.getElementById("audio-waveform-canvas");
+
+    if (canvas) {
+      canvas.classList.toggle("hidden", !hasDecoded);
+    }
+    if (playBtn) {
+      playBtn.disabled = !hasDecoded;
+      playBtn.setAttribute("aria-label", audioWaveformPlaying ? "暂停音频" : "播放音频");
+      playBtn.classList.toggle("is-playing", audioWaveformPlaying);
+      playBtn.querySelector(".icon-play")?.classList.toggle("hidden", audioWaveformPlaying);
+      playBtn.querySelector(".icon-pause")?.classList.toggle("hidden", !audioWaveformPlaying);
+    }
+    if (loopBtn) {
+      loopBtn.disabled = !hasDecoded;
+      loopBtn.classList.toggle("active", audioWaveformLoop);
+      loopBtn.setAttribute("aria-pressed", String(audioWaveformLoop));
+    }
+    if (timeEl) {
+      const total = audioWaveformBuffer?.duration ?? item?.durationSec ?? 0;
+      const cur = hasDecoded ? getAudioStageCurrentTime() : 0;
+      timeEl.textContent = `${formatWaveformTimecode(cur, total)} / ${formatWaveformTimecode(total, total)}`;
+    }
+    if (toChatBtn) {
+      toChatBtn.disabled = !item || !snap;
+      toChatBtn.title = item?.relPath
+        ? `将「${item.relPath}」绑定指令添加到 AI 对话输入框`
+        : "将此音频绑定指令添加到 AI 对话输入框";
+    }
+  }
+
+  function drawAudioWaveform(): void {
+    const canvas = document.getElementById("audio-waveform-canvas") as HTMLCanvasElement | null;
+    if (!canvas || canvas.classList.contains("hidden")) return;
+    const rect = canvas.getBoundingClientRect();
+    const cssW = Math.max(160, Math.round(rect.width || 680));
+    const cssH = Math.max(64, Math.round(rect.height || 112));
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const targetW = Math.round(cssW * dpr);
+    const targetH = Math.round(cssH * dpr);
+    if (canvas.width !== targetW || canvas.height !== targetH) {
+      canvas.width = targetW;
+      canvas.height = targetH;
+    }
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+    ctx.save();
+    ctx.scale(dpr, dpr);
+    ctx.clearRect(0, 0, cssW, cssH);
+
+    const isLight = dom.appWindow.dataset.theme === "light";
+    const playedColor = isLight ? "#18181b" : "#f4f4f5";
+    const unplayedColor = isLight ? "rgba(24, 24, 27, 0.2)" : "rgba(255, 255, 255, 0.22)";
+    const baselineColor = isLight ? "rgba(24, 24, 27, 0.08)" : "rgba(255, 255, 255, 0.08)";
+    const playheadColor = isLight ? "#18181b" : "#ffffff";
+
+    const midY = cssH / 2;
+    ctx.fillStyle = baselineColor;
+    ctx.fillRect(0, midY - 0.5, cssW, 1);
+
+    const peaks = audioWaveformPeaks;
+    const dur = audioWaveformBuffer?.duration ?? 0;
+    const progress = dur > 0 ? Math.max(0, Math.min(1, getAudioStageCurrentTime() / dur)) : 0;
+    const playheadX = progress * cssW;
+
+    if (peaks.length > 0) {
+      const slotW = cssW / peaks.length;
+      const barW = Math.max(2, Math.min(4.5, slotW * 0.54));
+      const maxBarHalfH = Math.max(8, midY - 8);
+      for (let i = 0; i < peaks.length; i++) {
+        const amp = peaks[i] ?? 0.1;
+        const barHalfH = Math.max(2, amp * maxBarHalfH);
+        const x = i * slotW + (slotW - barW) / 2;
+        const barCenter = x + barW / 2;
+        ctx.fillStyle = barCenter <= playheadX ? playedColor : unplayedColor;
+        const y = midY - barHalfH;
+        const h = barHalfH * 2;
+        const r = Math.min(barW / 2, h / 2);
+        ctx.beginPath();
+        if (typeof ctx.roundRect === "function") {
+          ctx.roundRect(x, y, barW, h, r);
+        } else {
+          ctx.rect(x, y, barW, h);
+        }
+        ctx.fill();
+      }
+    }
+
+    if (audioWaveformBuffer && (audioWaveformPlaying || progress > 0)) {
+      const headX = Math.max(1, Math.min(cssW - 1, playheadX));
+      ctx.fillStyle = playheadColor;
+      ctx.fillRect(headX - 0.75, 4, 1.5, cssH - 8);
+    }
+    ctx.restore();
+  }
+
+  function tickAudioWaveformLoop(): void {
+    audioWaveformRaf = null;
+    if (!audioWaveformPlaying || !audioWaveformBuffer) return;
+    syncAudioStageControls();
+    drawAudioWaveform();
+    audioWaveformRaf = requestAnimationFrame(tickAudioWaveformLoop);
+  }
+
+  function ensureAudioWaveformContext(): AudioContext | null {
+    if (audioWaveformCtx) return audioWaveformCtx;
+    const Ctor = window.AudioContext ?? (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!Ctor) return null;
+    try {
+      audioWaveformCtx = new Ctor();
+      return audioWaveformCtx;
+    } catch {
+      return null;
+    }
+  }
+
+  function startAudioStagePlayback(fromOffsetSec?: number): void {
+    if (audioWaveformDecodeFailed) {
+      const fallbackAudio = document.getElementById("audio-stage-fallback-audio") as HTMLAudioElement | null;
+      if (fallbackAudio && fallbackAudio.src) {
+        if (fallbackAudio.paused) void fallbackAudio.play().catch(() => {});
+        else fallbackAudio.pause();
+      }
+      return;
+    }
+    if (!audioWaveformBuffer) return;
+    const ctx = ensureAudioWaveformContext();
+    if (!ctx) return;
+    if (ctx.state === "suspended") {
+      void ctx.resume().catch(() => {});
+    }
+    if (audioWaveformSource) {
+      audioWaveformSource.onended = null;
+      try { audioWaveformSource.stop(); } catch {}
+      try { audioWaveformSource.disconnect(); } catch {}
+      audioWaveformSource = null;
+    }
+    if (audioWaveformRaf !== null) {
+      cancelAnimationFrame(audioWaveformRaf);
+      audioWaveformRaf = null;
+    }
+    const dur = audioWaveformBuffer.duration;
+    let offset = fromOffsetSec ?? audioWaveformOffsetSec;
+    if (!audioWaveformLoop && offset >= Math.max(0, dur - 0.01)) {
+      offset = 0;
+    }
+    offset = Math.max(0, Math.min(dur, offset));
+    const src = ctx.createBufferSource();
+    src.buffer = audioWaveformBuffer;
+    src.loop = audioWaveformLoop;
+    src.connect(ctx.destination);
+    audioWaveformSource = src;
+    audioWaveformOffsetSec = offset;
+    audioWaveformStartedAt = ctx.currentTime;
+    audioWaveformPlaying = true;
+    src.onended = () => {
+      if (audioWaveformSource !== src) return;
+      audioWaveformSource = null;
+      audioWaveformPlaying = false;
+      audioWaveformOffsetSec = 0;
+      if (audioWaveformRaf !== null) {
+        cancelAnimationFrame(audioWaveformRaf);
+        audioWaveformRaf = null;
+      }
+      syncAudioStageControls();
+      drawAudioWaveform();
+    };
+    try {
+      src.start(0, offset);
+      syncAudioStageControls();
+      drawAudioWaveform();
+      audioWaveformRaf = requestAnimationFrame(tickAudioWaveformLoop);
+    } catch {
+      audioWaveformSource = null;
+      audioWaveformPlaying = false;
+      syncAudioStageControls();
+    }
+  }
+
+  function toggleAudioStagePlayback(): void {
+    if (audioWaveformPlaying) {
+      stopAudioStagePlayback(false);
+    } else {
+      startAudioStagePlayback();
+    }
+  }
+
+  function seekAudioStageToNormalized(norm01: number): void {
+    if (!audioWaveformBuffer || audioWaveformBuffer.duration <= 0) return;
+    const clamped = Math.max(0, Math.min(1, norm01));
+    const targetSec = clamped * audioWaveformBuffer.duration;
+    if (audioWaveformPlaying) {
+      startAudioStagePlayback(targetSec);
+    } else {
+      audioWaveformOffsetSec = targetSec;
+      syncAudioStageControls();
+      drawAudioWaveform();
+    }
+  }
+
+  function clearAudioWaveformStage(emptyTitle?: string, emptySub?: string): void {
+    localState.audioStageLoadSeq++;
+    stopAudioStagePlayback(true);
+    localState.audioStageItem = null;
+    audioWaveformBuffer = null;
+    audioWaveformPeaks = [];
+    audioWaveformDecodeFailed = false;
+    const titleEl = document.getElementById("audio-stage-title");
+    const metaEl = document.getElementById("audio-stage-meta");
+    const emptyEl = document.getElementById("audio-waveform-empty");
+    const emptyTitleEl = document.getElementById("audio-waveform-empty-title");
+    const emptySubEl = document.getElementById("audio-waveform-empty-sub");
+    const fallbackWrap = document.getElementById("audio-waveform-fallback");
+    const fallbackAudio = document.getElementById("audio-stage-fallback-audio") as HTMLAudioElement | null;
+    if (titleEl) titleEl.textContent = "音频波形预览台";
+    if (metaEl) metaEl.textContent = "选择左侧音频或在下方合成、生成，点击波形任意位置跳转试听";
+    if (emptyTitleEl) emptyTitleEl.textContent = emptyTitle ?? "Web Audio 波形预览台";
+    if (emptySubEl) emptySubEl.textContent = emptySub ?? "点击左侧项目音频，或在下方合成音效、生成 AI 音频与配音";
+    emptyEl?.classList.remove("hidden");
+    fallbackWrap?.classList.add("hidden");
+    if (fallbackAudio) {
+      fallbackAudio.pause();
+      fallbackAudio.removeAttribute("src");
+      fallbackAudio.load();
+    }
+    syncAudioStageControls();
+  }
+
+  async function loadAudioIntoWaveformStage(
+    item: AudioStageItem,
+    opts?: { autoPlay?: boolean; fallbackAudioEl?: HTMLAudioElement },
+  ): Promise<void> {
+    stopAudioStagePlayback(true);
+    const loadSeq = ++localState.audioStageLoadSeq;
+    localState.audioStageSelectedKey = item.key;
+    localState.audioStageItem = item;
+    audioWaveformBuffer = null;
+    audioWaveformPeaks = [];
+    audioWaveformDecodeFailed = false;
+
+    const titleEl = document.getElementById("audio-stage-title");
+    const metaEl = document.getElementById("audio-stage-meta");
+    const emptyEl = document.getElementById("audio-waveform-empty");
+    const emptyTitleEl = document.getElementById("audio-waveform-empty-title");
+    const emptySubEl = document.getElementById("audio-waveform-empty-sub");
+    const fallbackWrap = document.getElementById("audio-waveform-fallback");
+    const fallbackAudio = document.getElementById("audio-stage-fallback-audio") as HTMLAudioElement | null;
+
+    if (titleEl) {
+      titleEl.textContent = item.title;
+      titleEl.title = item.relPath ?? item.title;
+    }
+    if (metaEl) metaEl.textContent = item.meta;
+    fallbackWrap?.classList.add("hidden");
+    renderAudioStudioShelf();
+    syncAudioStageControls();
+
+    const applyFallback = () => {
+      if (loadSeq !== localState.audioStageLoadSeq) return;
+      audioWaveformBuffer = null;
+      audioWaveformPeaks = [];
+      audioWaveformDecodeFailed = true;
+      if (opts?.fallbackAudioEl) {
+        opts.fallbackAudioEl.classList.remove("hidden");
+        if (opts.autoPlay) {
+          void opts.fallbackAudioEl.play().catch(() => {});
+        }
+      }
+      if (fallbackAudio && fallbackWrap) {
+        fallbackAudio.src = item.dataUrl;
+        fallbackWrap.classList.toggle("hidden", Boolean(opts?.fallbackAudioEl));
+      }
+      if (emptyTitleEl) emptyTitleEl.textContent = item.title;
+      if (emptySubEl) emptySubEl.textContent = "波形解码不可用，已切换至原生播放器试听";
+      emptyEl?.classList.remove("hidden");
+      syncAudioStageControls();
+    };
+
+    const arrayBuffer = decodeBase64DataUrlToArrayBuffer(item.dataUrl);
+    const ctx = arrayBuffer ? ensureAudioWaveformContext() : null;
+    if (!arrayBuffer || !ctx) {
+      applyFallback();
+      return;
+    }
+    try {
+      const decoded = await ctx.decodeAudioData(arrayBuffer.slice(0));
+      if (loadSeq !== localState.audioStageLoadSeq) return;
+      const chCount = Math.max(1, decoded.numberOfChannels);
+      let mono: Float32Array;
+      if (chCount === 1) {
+        mono = decoded.getChannelData(0);
+      } else {
+        const left = decoded.getChannelData(0);
+        const right = decoded.getChannelData(1);
+        mono = new Float32Array(left.length);
+        for (let i = 0; i < left.length; i++) {
+          mono[i] = (left[i]! + right[i]!) * 0.5;
+        }
+      }
+      audioWaveformBuffer = decoded;
+      audioWaveformPeaks = computeWaveformPeaks(mono, 84);
+      audioWaveformDecodeFailed = false;
+      audioWaveformOffsetSec = 0;
+      item.durationSec = decoded.duration;
+      emptyEl?.classList.add("hidden");
+      fallbackWrap?.classList.add("hidden");
+      if (opts?.fallbackAudioEl) {
+        opts.fallbackAudioEl.classList.add("hidden");
+      }
+      if (metaEl) {
+        const metaParts = [
+          item.relPath ?? null,
+          formatAudioDuration(decoded.duration),
+          `${decoded.sampleRate}Hz`,
+          decoded.numberOfChannels > 1 ? `${decoded.numberOfChannels}ch` : "单声道",
+          item.bytes !== undefined ? formatBytes(item.bytes) : null,
+        ].filter(Boolean);
+        metaEl.textContent = metaParts.join(" · ");
+      }
+      syncAudioStageControls();
+      drawAudioWaveform();
+      if (opts?.autoPlay) {
+        startAudioStagePlayback(0);
+      }
+    } catch {
+      applyFallback();
+    }
+  }
+
+  async function selectWorkspaceAudioFile(file: WorkspaceFileEntry): Promise<void> {
+    const snap = projectState.snapshot;
+    if (!snap) return;
+    const key = `file:${file.path}`;
+    localState.audioStageSelectedKey = key;
+    renderAudioStudioShelf();
+
+    const slotLabelByPath = new Map(
+      (snap.assetsManifest?.slots ?? []).map((s) => [s.adoptedPath.replace(/^\.?\//, ""), s.label]),
+    );
+    const friendlyLabel = slotLabelByPath.get(file.path.replace(/^\.?\//, ""));
+    const displayTitle = formatAudioStudioDisplayName(file.path, friendlyLabel);
+
+    const titleEl = document.getElementById("audio-stage-title");
+    const metaEl = document.getElementById("audio-stage-meta");
+    if (titleEl) {
+      titleEl.textContent = displayTitle;
+      titleEl.title = file.path;
+    }
+    if (metaEl) metaEl.textContent = `正在加载 ${file.path}（${formatBytes(file.bytes)}）…`;
+
+    const loadSeq = ++localState.audioStageLoadSeq;
+    const cacheKey = mediaCacheKey(snap, file.path);
+    const cached = localState.mediaPreviewCache.get(cacheKey);
+    const applyPayload = (payload: WorkspaceMediaAssetPreview) => {
+      if (loadSeq !== localState.audioStageLoadSeq || !shell.isCurrentWorkspaceRevision(snap)) return;
+      if (!payload.dataUrl) {
+        clearAudioWaveformStage(displayTitle, `${formatBytes(file.bytes)} · 暂无法读取音频预览`);
+        return;
+      }
+      void loadAudioIntoWaveformStage({
+        key,
+        title: displayTitle,
+        relPath: file.path,
+        dataUrl: payload.dataUrl,
+        bytes: payload.bytes,
+        ...(payload.durationSec !== undefined ? { durationSec: payload.durationSec } : {}),
+        meta: [file.path, payload.durationSec !== undefined ? formatAudioDuration(payload.durationSec) : null, formatBytes(payload.bytes)].filter(Boolean).join(" · "),
+        sourceKind: "workspace",
+      });
+    };
+
+    if (cached) {
+      applyPayload(cached);
+      return;
+    }
+
+    try {
+      const payload = await desktop.readWorkspaceMediaAsset({
+        projectId: snap.project.projectId,
+        projectSessionId: snap.projectSessionId,
+        relPath: file.path,
+      });
+      if (loadSeq !== localState.audioStageLoadSeq || !shell.isCurrentWorkspaceRevision(snap)) return;
+      localState.mediaPreviewCache.set(cacheKey, payload);
+      applyPayload(payload);
+    } catch (err) {
+      if (loadSeq !== localState.audioStageLoadSeq) return;
+      clearAudioWaveformStage("加载音频失败", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  function createAudioShelfThumbIcon(variant: "audio" | "pending" | "ready"): HTMLSpanElement {
+    const box = document.createElement("span");
+    box.className = `audio-studio-shelf-thumb${variant === "pending" ? " is-pending" : variant === "ready" ? " is-ready" : ""}`;
+    box.setAttribute("aria-hidden", "true");
+    const ns = "http://www.w3.org/2000/svg";
+    const svg = document.createElementNS(ns, "svg");
+    svg.setAttribute("width", "18");
+    svg.setAttribute("height", "18");
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.setAttribute("fill", "none");
+    svg.setAttribute("stroke", variant === "ready" ? "#34d399" : "currentColor");
+    svg.setAttribute("stroke-width", "1.7");
+    svg.setAttribute("stroke-linecap", "round");
+    if (variant === "pending") {
+      const circle = document.createElementNS(ns, "circle");
+      circle.setAttribute("cx", "12");
+      circle.setAttribute("cy", "12");
+      circle.setAttribute("r", "8.5");
+      circle.setAttribute("stroke-opacity", "0.24");
+      const arc = document.createElementNS(ns, "path");
+      arc.setAttribute("d", "M12 3.5a8.5 8.5 0 0 1 7.8 5.2");
+      svg.append(circle, arc);
+    } else {
+      const bars = document.createElementNS(ns, "path");
+      bars.setAttribute("d", "M4.5 12h0M8 8.5v7M12 5.5v13M16 8.5v7M19.5 12h0");
+      svg.appendChild(bars);
+    }
+    box.appendChild(svg);
+    return box;
+  }
+
+  function createAudioShelfCard(params: {
+    title: string;
+    subtitle: string;
+    tooltip: string;
+    active: boolean;
+    variant: "audio" | "pending" | "ready";
+    relPath?: string;
+    progressPct?: number | null;
+    onClick: () => void;
+  }): HTMLButtonElement {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = `audio-studio-shelf-item${params.active ? " active" : ""}${params.variant === "pending" ? " is-generating" : ""}`;
+    btn.title = params.tooltip;
+    if (params.relPath) btn.dataset.relPath = params.relPath;
+
+    const thumb = createAudioShelfThumbIcon(params.variant);
+    const metaWrap = document.createElement("div");
+    metaWrap.className = "audio-studio-shelf-meta";
+    const name = document.createElement("span");
+    name.className = "audio-studio-shelf-name";
+    name.textContent = params.title;
+    const sub = document.createElement("span");
+    sub.className = "audio-studio-shelf-sub agent-muted";
+    sub.textContent = params.subtitle;
+    metaWrap.append(name, sub);
+
+    if (params.variant === "pending") {
+      const track = document.createElement("div");
+      track.className = "studio3d-shelf-progress";
+      const hasRealPct = params.progressPct !== null && params.progressPct !== undefined;
+      const fill = document.createElement("div");
+      fill.className = `studio3d-shelf-progress-fill${hasRealPct ? "" : " is-indeterminate"}`;
+      if (hasRealPct) {
+        fill.style.width = `${Math.max(4, Math.min(100, params.progressPct!))}%`;
+      }
+      track.appendChild(fill);
+      metaWrap.appendChild(track);
+    }
+    btn.append(thumb, metaWrap);
+    btn.addEventListener("click", params.onClick);
+    return btn;
+  }
+
+  function renderAudioStudioShelf(): void {
+    const list = document.getElementById("audio-studio-shelf-list");
+    const countEl = document.getElementById("audio-studio-shelf-count");
+    const newBtn = document.getElementById("btn-audio-studio-new");
+    if (!list) return;
+    list.replaceChildren();
+
+    const snap = projectState.snapshot;
+    const audioFiles = localState.workspaceAudioFiles;
+    const activeTasks = snap
+      ? readProjectMediaTasks(snap.project.projectId).filter(
+          (t) => (t.kind === "sfx" || t.kind === "music") && (t.status === "pending" || t.status === "ready"),
+        )
+      : [];
+    const memPreviews = [localState.sfxLastPreview, localState.aiAudioLastPreview, localState.ttsLastPreview].filter(
+      (item): item is AudioStageItem => Boolean(item),
+    );
+    const totalCount = audioFiles.length + activeTasks.length + memPreviews.length;
+    if (countEl) countEl.textContent = totalCount > 0 ? String(totalCount) : "";
+    newBtn?.classList.toggle("active", localState.audioStageSelectedKey === "__new__");
+
+    const slotLabelByPath = new Map(
+      (snap?.assetsManifest?.slots ?? []).map((s) => [s.adoptedPath.replace(/^\.?\//, ""), s.label]),
+    );
+
+    for (const mem of memPreviews) {
+      const subLabel =
+        mem.sourceKind === "sfx" ? "试听草稿 · 未保存" : mem.sourceKind === "tts" ? "AI 配音 · 试听" : "AI 音频 · 试听";
+      list.appendChild(
+        createAudioShelfCard({
+          title: mem.title,
+          subtitle: subLabel,
+          tooltip: mem.meta,
+          active: localState.audioStageSelectedKey === mem.key,
+          variant: "audio",
+          onClick: () => {
+            void loadAudioIntoWaveformStage(mem);
+          },
+        }),
+      );
+    }
+
+    for (const file of audioFiles) {
+      const key = `file:${file.path}`;
+      const friendlyLabel = slotLabelByPath.get(file.path.replace(/^\.?\//, ""));
+      const displayName = formatAudioStudioDisplayName(file.path, friendlyLabel);
+      const ext = (file.path.split(".").pop() ?? "wav").toUpperCase();
+      list.appendChild(
+        createAudioShelfCard({
+          title: displayName,
+          subtitle: `${ext} · ${formatBytes(file.bytes)}`,
+          tooltip: file.path,
+          active: localState.audioStageSelectedKey === key,
+          variant: "audio",
+          relPath: file.path,
+          onClick: () => {
+            void selectWorkspaceAudioFile(file);
+          },
+        }),
+      );
+    }
+
+    for (const task of activeTasks.slice(0, 4)) {
+      const pct = extractMediaTaskProgressPct(task.detail, task.progressPct);
+      const isReady = task.status === "ready";
+      const subtitle = isReady
+        ? "已就绪 · 点击试听"
+        : pct !== null
+          ? `生成中 ${pct}%`
+          : "生成中…";
+      list.appendChild(
+        createAudioShelfCard({
+          title: task.label,
+          subtitle,
+          tooltip: `${task.label} (${task.operationId})`,
+          active: false,
+          variant: isReady ? "ready" : "pending",
+          progressPct: pct,
+          onClick: () => {
+            if (localState.aiAudioBusy) return;
+            localState.audioStudioMode = "ai-audio";
+            applyAudioStudioMode();
+            dom.aiAudioKindSelect.value = task.kind === "music" ? "music" : "sfx";
+            dom.aiAudioOperationId.value = task.operationId;
+            void handleAiAudio(true, task.label);
+          },
+        }),
+      );
+    }
+
+    if (totalCount === 0) {
+      const empty = document.createElement("div");
+      empty.className = "agent-muted audio-studio-shelf-empty";
+      empty.textContent = snap ? "当前项目暂无音频文件，可在下方合成或生成" : "打开项目后自动扫描音频资产";
+      list.appendChild(empty);
+    }
+  }
+
+  function handleAudioStageToChat(): void {
+    const item = localState.audioStageItem;
+    if (!item || !projectState.snapshot) return;
+    const instruction = buildAudioToChatPrompt({
+      relPath: item.relPath ?? null,
+      label: item.title,
+    });
+    insertInstructionIntoComposer(instruction, item.relPath ?? null);
+    const targetName = item.relPath?.split("/").pop() ?? item.title;
+    shell.showToast(`已将「${targetName}」添加到对话栏，点击发送即可绑定到游戏`, 3200);
+  }
+
+  async function handleEquipSelected3dModel(): Promise<void> {
+    const active = localState.studio3dActiveModel;
+    if (!active) return;
+    if (active.relPath) {
+      populateComposerWith3dModel({ relPath: active.relPath, label: active.title });
+      return;
+    }
+    if (active.isUnsavedProcedural) {
+      const savedPath = await handleGenerateProcedural3DProp(true);
+      if (savedPath) {
+        populateComposerWith3dModel({ relPath: savedPath, label: active.title });
+      }
+      return;
+    }
+    populateComposerWith3dModel({
+      ...(active.promptHint ? { promptHint: active.promptHint } : {}),
+      ...(active.operationId ? { operationId: active.operationId } : {}),
+      label: active.title,
+    });
+  }
 
   function formatAudioDuration(sec?: number): string {
     if (sec === undefined || !Number.isFinite(sec) || sec <= 0) return "--";
@@ -341,7 +1687,7 @@ export function createAssetsWorkshop(context: AssetsWorkshopContext) {
     }
     const placeholder = document.createElement("span");
     placeholder.className = "slot-swatch-placeholder";
-    placeholder.textContent = "🖼";
+    placeholder.innerHTML = "<svg width=\"18\" height=\"18\" viewBox=\"0 0 16 16\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.3\" aria-hidden=\"true\"><rect x=\"2\" y=\"3\" width=\"12\" height=\"10\" rx=\"1.6\"/><circle cx=\"5.5\" cy=\"6.5\" r=\"1\"/><path d=\"M2.5 11.2l3.1-3.1 2.2 2.2 2.5-2.7 3.2 3.6\"/></svg>";
     swatch.replaceChildren(placeholder);
     swatch.title = "正在加载缩略图…";
 
@@ -522,17 +1868,27 @@ export function createAssetsWorkshop(context: AssetsWorkshopContext) {
         localState.ai3dModelOverride = "";
       }
     }
+    const normalizeVoxaProviderName = (providerName: string): string =>
+      providerName.replace(/\s*\(MCP\)\s*/gi, "").replace(/^Voxa\s+3D$/i, "Voxa3D").trim();
+    const formatShort3dLabel = (providerName: string, displayName: string): string => {
+      const shortProv = normalizeVoxaProviderName(providerName);
+      const shortDisp = displayName
+        .replace(/^高精\s*PBR\s*贴图$/, "高精 PBR")
+        .replace(/^低模\s*PBR\s*贴图$/, "低模 PBR")
+        .trim();
+      return `${shortProv} · ${shortDisp}`;
+    };
     const resolved3d = caps.resolvedDefaults.model3d ?? model3dModels[0] ?? null;
     const default3dOpt = document.createElement("option");
     default3dOpt.value = "";
     default3dOpt.textContent = resolved3d
-      ? `默认（${resolved3d.providerName} · ${resolved3d.displayName}）`
-      : "默认（未配置 3D 服务）";
+      ? formatShort3dLabel(resolved3d.providerName, resolved3d.displayName)
+      : "未配置 3D 服务";
     const model3dOpts: HTMLOptionElement[] = [default3dOpt];
     for (const m of model3dModels) {
       const opt = document.createElement("option");
       opt.value = encodeMediaModelRef({ providerId: m.providerId, modelId: m.modelId });
-      opt.textContent = `${m.providerName} · ${m.displayName}`;
+      opt.textContent = formatShort3dLabel(m.providerName, m.displayName);
       model3dOpts.push(opt);
     }
     dom.ai3dModelSelect.replaceChildren(...model3dOpts);
@@ -541,7 +1897,7 @@ export function createAssetsWorkshop(context: AssetsWorkshopContext) {
     dom.ai3dModelSelect.disabled = model3dModels.length === 0 || localState.ai3dBusy;
 
     if (caps.model3dAvailable && resolved3d) {
-      dom.ai3dCapBadge.textContent = `默认 3D · ${resolved3d.providerName} / ${resolved3d.displayName}`;
+      dom.ai3dCapBadge.textContent = `默认 3D · ${normalizeVoxaProviderName(resolved3d.providerName)} / ${resolved3d.displayName}`;
       dom.ai3dCapBadge.classList.add("saved");
       dom.ai3dCapBadge.classList.remove("warn");
     } else {
@@ -576,7 +1932,14 @@ export function createAssetsWorkshop(context: AssetsWorkshopContext) {
     const activeSpeechModel = resolveEffectiveSpeechModel(caps, localState.ttsModelOverride);
     const voice = getSelectedTtsVoiceValue(activeSpeechModel);
     const stylePrompt = dom.ttsStyleInput.value.trim() || undefined;
-    const rawPath = dom.ttsOutputPathInput.value.trim() || "assets/audio/voice_01.wav";
+    const customPath = isDeveloperMode() && localState.ttsPathManuallyEdited ? dom.ttsOutputPathInput.value.trim() : "";
+    const autoPath = buildUniqueMediaAssetPath({
+      dir: "assets/audio",
+      baseName: voice ? `voice-${voice}` : "voice",
+      ext: "wav",
+      existingPaths: collectExistingWorkspacePaths(),
+    });
+    const rawPath = customPath || autoPath;
     const outputPath = /\.(wav|mp3)$/i.test(rawPath) ? rawPath : `${rawPath}.wav`;
     if (adoptIntoProject && shell.isAnyWriteRunning()) {
       shell.showToast("当前有其他写入任务正在运行，请稍候");
@@ -617,13 +1980,30 @@ export function createAssetsWorkshop(context: AssetsWorkshopContext) {
 
       if (projectState.snapshot?.projectSessionId !== snap.projectSessionId || projectState.projectSwitching) return;
       localState.ttsPreviewCandidateId = res.previewCandidateId ?? null;
-      dom.ttsPreviewAudio.src = `data:${res.tts.mediaType};base64,${res.tts.bytesBase64}`;
+      const ttsDataUrl = `data:${res.tts.mediaType};base64,${res.tts.bytesBase64}`;
+      dom.ttsPreviewAudio.src = ttsDataUrl;
+      dom.ttsPreviewAudio.classList.remove("hidden");
       const formatBadge = res.tts.mediaType === "audio/mpeg" ? "MP3" : "WAV";
-      dom.ttsPreviewMeta.textContent = `${res.tts.provider} · ${res.tts.model} · ${res.tts.voice} · ${formatBadge} · ${formatAudioDuration(res.tts.durationSec)}${res.tts.sampleRate ? ` · ${res.tts.sampleRate}Hz` : ""}${res.outputPath ? ` · ${res.outputPath}` : ""}`;
+      const ttsMetaText = `${res.tts.provider} · ${res.tts.model} · ${res.tts.voice} · ${formatBadge} · ${formatAudioDuration(res.tts.durationSec)}${res.tts.sampleRate ? ` · ${res.tts.sampleRate}Hz` : ""}${res.outputPath ? ` · ${res.outputPath}` : ""}`;
+      dom.ttsPreviewMeta.textContent = ttsMetaText;
       dom.ttsPreviewBox.classList.remove("hidden");
+      const ttsStageItem: AudioStageItem = {
+        key: adoptIntoProject && res.outputPath ? `file:${res.outputPath}` : "mem:tts",
+        title: text.slice(0, 22) || "AI 配音",
+        ...(adoptIntoProject && res.outputPath ? { relPath: res.outputPath } : {}),
+        dataUrl: ttsDataUrl,
+        meta: ttsMetaText,
+        ...(res.tts.durationSec !== undefined ? { durationSec: res.tts.durationSec } : {}),
+        sourceKind: "tts",
+      };
+      localState.ttsLastPreview = adoptIntoProject ? null : ttsStageItem;
+      void loadAudioIntoWaveformStage(ttsStageItem, { autoPlay: false, fallbackAudioEl: dom.ttsPreviewAudio });
 
       if (adoptIntoProject) {
-        await context.projects.refreshSnapshot();
+        localState.ttsPathManuallyEdited = false;
+        dom.ttsOutputPathInput.value = "";
+        await context.projects.refreshSnapshot(snap.projectSessionId);
+        if (projectState.snapshot?.projectSessionId !== snap.projectSessionId || projectState.projectSwitching) return;
         renderAssetsPanel();
         context.revisions.renderVersionPopover();
         resetWorkspaceMedia();
@@ -634,8 +2014,14 @@ export function createAssetsWorkshop(context: AssetsWorkshopContext) {
           context.stream.addNote("agent", `已生成 AI 配音并写入 ${res.outputPath ?? outputPath}（保存为 v${tr.revision.revision}）。`, {
             subtext: `${res.tts.provider} · ${res.tts.model} · ${res.tts.voice} · ${formatAudioDuration(res.tts.durationSec)}`,
           });
-          await context.preview.mountPreviewRevision({ revision: tr.revision.revision, captureFreeze: true });
-          shell.showToast(`配音已导入项目（v${tr.revision.revision}）`);
+          await context.preview.mountPreviewRevision({
+            projectSessionId: snap.projectSessionId,
+            revision: tr.revision.revision,
+            captureFreeze: true,
+          });
+          if (projectState.snapshot?.projectSessionId === snap.projectSessionId && !projectState.projectSwitching) {
+            shell.showToast(`配音已导入项目（v${tr.revision.revision}）`);
+          }
         } else if (tr && !tr.committed) {
           shell.showToast(`配音已试听，但导入版本未通过校验：${tr.errorMessage ?? "已保留旧版"}`, 4200);
         } else {
@@ -645,13 +2031,16 @@ export function createAssetsWorkshop(context: AssetsWorkshopContext) {
         shell.showToast(`已生成试听音频（${formatAudioDuration(res.tts.durationSec)}）`);
       }
     } catch (err) {
-      shell.showToast(`AI 配音生成失败：${err instanceof Error ? err.message : String(err)}`, 4200);
+      if (projectState.snapshot?.projectSessionId === snap.projectSessionId && !projectState.projectSwitching) {
+        shell.showToast(`AI 配音生成失败：${err instanceof Error ? err.message : String(err)}`, 4200);
+      }
     } finally {
       localState.ttsBusy = false;
       if (adoptIntoProject && turnToken && turnState.activeTurnToken === turnToken) {
         turnState.isMutatingTurn = false;
         turnState.activeTurnToken = null;
         turnState.activeTurnPhase = null;
+        context.turns.drainPromptQueueIfIdle();
       }
       shell.updateStatusChrome();
       renderMediaCapabilitiesUi();
@@ -670,7 +2059,9 @@ export function createAssetsWorkshop(context: AssetsWorkshopContext) {
         localState.sfxPreset = preset.id;
         dom.sfxFreqInput.value = String(preset.defaultFrequencyHz);
         dom.sfxDurationInput.value = String(preset.defaultDurationSec);
-        dom.sfxOutputPathInput.value = `assets/audio/${preset.defaultFileName}`;
+        if (!localState.sfxPathManuallyEdited) {
+          dom.sfxOutputPathInput.placeholder = `自动生成 assets/audio/${preset.id}-<id>.wav`;
+        }
         renderProceduralSfxStudio();
       });
       dom.sfxPresetChips.appendChild(chip);
@@ -720,7 +2111,14 @@ export function createAssetsWorkshop(context: AssetsWorkshopContext) {
     const frequencyHz = Math.max(60, Math.min(4000, Number(dom.sfxFreqInput.value) || 440));
     const volume = Math.max(0.05, Math.min(1, Number(dom.sfxVolumeInput.value) || 0.65));
     const seed = Math.max(0, Math.min(1_000_000, Math.round(Number(dom.sfxSeedInput.value) || 0)));
-    const rawOut = dom.sfxOutputPathInput.value.trim() || `assets/audio/sfx_${localState.sfxPreset}.wav`;
+    const customOut = isDeveloperMode() && localState.sfxPathManuallyEdited ? dom.sfxOutputPathInput.value.trim() : "";
+    const autoOut = buildUniqueMediaAssetPath({
+      dir: "assets/audio",
+      baseName: localState.sfxPreset,
+      ext: "wav",
+      existingPaths: collectExistingWorkspacePaths(),
+    });
+    const rawOut = customOut || autoOut;
     const outputPath = rawOut.toLowerCase().endsWith(".wav") ? rawOut : `${rawOut}.wav`;
 
     const turnToken = adoptIntoProject ? makeTurnToken("sfx") : undefined;
@@ -760,12 +2158,28 @@ export function createAssetsWorkshop(context: AssetsWorkshopContext) {
       if (syncPending) projectState.workspaceSyncPending = true;
 
       dom.sfxPreviewAudio.src = res.wavDataUrl;
+      dom.sfxPreviewAudio.classList.remove("hidden");
       const savedPath = res.committed && !syncPending ? res.outputPath : undefined;
-      dom.sfxPreviewMeta.textContent = `${res.preset} · ${formatAudioDuration(res.durationSec)} · ${res.sampleRate}Hz · ${formatBytes(res.bytes)}${savedPath ? ` · ${savedPath}` : "（仅内存试听）"}`;
+      const sfxMetaText = `${res.preset} · ${formatAudioDuration(res.durationSec)} · ${res.sampleRate}Hz · ${formatBytes(res.bytes)}${savedPath ? ` · ${savedPath}` : "（仅内存试听）"}`;
+      dom.sfxPreviewMeta.textContent = sfxMetaText;
       dom.sfxPreviewBox.classList.remove("hidden");
-      void dom.sfxPreviewAudio.play().catch(() => {});
+      const activePresetLabel = SFX_STUDIO_PRESETS.find((p) => p.id === res.preset)?.labelZh ?? res.preset;
+      const sfxStageItem: AudioStageItem = {
+        key: savedPath ? `file:${savedPath}` : "mem:sfx",
+        title: activePresetLabel,
+        ...(savedPath ? { relPath: savedPath } : {}),
+        dataUrl: res.wavDataUrl,
+        bytes: res.bytes,
+        durationSec: res.durationSec,
+        meta: sfxMetaText,
+        sourceKind: "sfx",
+      };
+      localState.sfxLastPreview = savedPath ? null : sfxStageItem;
+      void loadAudioIntoWaveformStage(sfxStageItem, { autoPlay: true, fallbackAudioEl: dom.sfxPreviewAudio });
 
       if (adoptIntoProject) {
+        localState.sfxPathManuallyEdited = false;
+        dom.sfxOutputPathInput.value = "";
         resetWorkspaceMedia();
         renderAssetsPanel();
         context.revisions.renderVersionPopover();
@@ -820,7 +2234,9 @@ export function createAssetsWorkshop(context: AssetsWorkshopContext) {
         dom.prop3dPrimaryPicker.value = preset.defaultPrimaryHex;
         dom.prop3dAccentInput.value = preset.defaultAccentHex;
         dom.prop3dAccentPicker.value = preset.defaultAccentHex;
-        dom.prop3dOutputPathInput.value = `assets/models/${preset.defaultFileName}`;
+        if (!localState.prop3dPathManuallyEdited) {
+          dom.prop3dOutputPathInput.placeholder = `自动生成 assets/models/${preset.id}-<id>.glb`;
+        }
         renderProcedural3DStudio();
       });
       dom.prop3dPresetChips.appendChild(chip);
@@ -844,7 +2260,7 @@ export function createAssetsWorkshop(context: AssetsWorkshopContext) {
     const activeDesc = PROP_3D_STUDIO_PRESETS.find((p) => p.id === localState.prop3dPreset);
     dom.prop3dStatusHint.textContent = busy
       ? `正在生成 3D 道具「${activeDesc?.labelZh ?? localState.prop3dPreset}」…`
-      : "点击「即时 3D 预览」直接打开 360° 旋转台；满意后一键保存并验证入库";
+      : "免 API Key 离线生成，点击预览即可在上方 360° 检视；保存时自动生成防覆盖文件名";
   }
 
   function normalizeHexInput(raw: string, fallback: string): string {
@@ -854,20 +2270,20 @@ export function createAssetsWorkshop(context: AssetsWorkshopContext) {
     return fallback;
   }
 
-  async function handleGenerateProcedural3DProp(adoptIntoProject: boolean): Promise<void> {
+  async function handleGenerateProcedural3DProp(adoptIntoProject: boolean): Promise<string | null> {
     const snap = projectState.snapshot;
     if (!snap) {
       shell.showToast("请先打开或创建一个项目");
-      return;
+      return null;
     }
-    if (projectState.projectSwitching || localState.prop3dRequest?.projectSessionId === snap.projectSessionId) return;
+    if (projectState.projectSwitching || localState.prop3dRequest?.projectSessionId === snap.projectSessionId) return null;
     if (typeof desktop.generateProcedural3DProp !== "function") {
       shell.showToast("当前宿主暂不支持程序化 3D 道具生成");
-      return;
+      return null;
     }
     if (adoptIntoProject && shell.isAnyWriteRunning()) {
       shell.showToast("当前有其他写入任务正在运行，请稍候");
-      return;
+      return null;
     }
     const origSessionId = snap.projectSessionId;
     const seq = ++localState.prop3dRequestSeq;
@@ -884,7 +2300,14 @@ export function createAssetsWorkshop(context: AssetsWorkshopContext) {
     dom.prop3dAccentPicker.value = accentHex;
     const scale = Math.max(0.2, Math.min(10, Number(dom.prop3dScaleInput.value) || 1));
     const seed = Math.max(0, Math.min(1_000_000, Math.round(Number(dom.prop3dSeedInput.value) || 0)));
-    const rawOut = dom.prop3dOutputPathInput.value.trim() || `assets/models/prop_${localState.prop3dPreset}.glb`;
+    const customOut = isDeveloperMode() && localState.prop3dPathManuallyEdited ? dom.prop3dOutputPathInput.value.trim() : "";
+    const autoOut = buildUniqueMediaAssetPath({
+      dir: "assets/models",
+      baseName: localState.prop3dPreset,
+      ext: "glb",
+      existingPaths: collectExistingWorkspacePaths(),
+    });
+    const rawOut = customOut || autoOut;
     const outputPath = rawOut.toLowerCase().endsWith(".glb") ? rawOut : `${rawOut}.glb`;
 
     const turnToken = adoptIntoProject ? makeTurnToken("prop3d") : undefined;
@@ -916,9 +2339,9 @@ export function createAssetsWorkshop(context: AssetsWorkshopContext) {
             }
           : { adoptIntoProject: false }),
       });
-      if (!isCurrent()) return;
+      if (!isCurrent()) return null;
       const latest = adoptIntoProject ? await context.projects.refreshSnapshot(origSessionId) : null;
-      if (!isCurrent()) return;
+      if (!isCurrent()) return null;
       const syncPending = Boolean(
         adoptIntoProject &&
           res.committed &&
@@ -932,14 +2355,20 @@ export function createAssetsWorkshop(context: AssetsWorkshopContext) {
         : "";
       const metaText = `${presetDesc?.labelZh ?? res.preset} · ${res.report.triangleCount} 三角面 · ${res.report.materialCount} 材质${dims} · ${formatBytes(res.bytes)}${savedPath ? ` · ${savedPath}` : "（仅内存预览）"}`;
       dom.prop3dPreviewMeta.textContent = metaText;
-      dom.prop3dPreviewBox.classList.remove("hidden");
+      dom.prop3dPreviewBox.classList.toggle("hidden", Boolean(inlineGlbViewer));
       localState.prop3dLastPreview = {
-        title: `🧊 ${presetDesc?.labelZh ?? res.preset} (${res.preset}.glb)`,
+        title: `${presetDesc?.labelZh ?? res.preset} (${res.preset}.glb)`,
         meta: metaText,
         glbDataUrl: res.glbDataUrl,
+        bytes: res.bytes,
       };
 
       if (adoptIntoProject) {
+        const finalSavedPath = savedPath ?? res.outputPath ?? outputPath;
+        localState.prop3dPathManuallyEdited = false;
+        dom.prop3dOutputPathInput.value = "";
+        localState.prop3dLastPreview = null;
+        localState.studio3dSelectedKey = `file:${finalSavedPath}`;
         resetWorkspaceMedia();
         renderAssetsPanel();
         context.revisions.renderVersionPopover();
@@ -949,22 +2378,33 @@ export function createAssetsWorkshop(context: AssetsWorkshopContext) {
             context.stream.addNote("agent", `3D 道具已随 v${res.revision.revision} 写入账本，重新打开项目可恢复工作区同步。`);
             shell.showToast("3D 模型版本已保存，工作区待恢复同步", 4200);
           } else {
-            context.stream.addNote("agent", `已生成程序化 3D 模型并写入 ${res.outputPath ?? outputPath}（保存为 v${res.revision.revision}）。`, {
+            context.stream.addNote("agent", `已生成程序化 3D 模型并写入 ${finalSavedPath}（保存为 v${res.revision.revision}）。`, {
               subtext: metaText,
             });
             await context.preview.mountPreviewRevision({ revision: res.revision.revision, captureFreeze: true });
-            if (isCurrent()) shell.showToast(`3D 模型已保存并接入项目（v${res.revision.revision}）`);
+            if (isCurrent()) shell.showToast(`3D 模型已保存为 ${finalSavedPath.split("/").pop()}（v${res.revision.revision}）`);
           }
+          return finalSavedPath;
         } else {
           shell.showToast(`3D 模型未通过版本校验：${res.errorMessage ?? "已保留旧版"}`, 4200);
+          return null;
         }
       } else {
-        openGlbLightbox(localState.prop3dLastPreview.title, metaText, res.glbDataUrl);
+        loadModelIntoInlineViewport({
+          key: "mem:prop3d",
+          title: localState.prop3dLastPreview.title,
+          glbDataUrl: res.glbDataUrl,
+          bytes: res.bytes,
+          metaFallback: metaText,
+          isUnsavedProcedural: true,
+        });
+        return null;
       }
     } catch (err) {
       if (isCurrent()) {
         shell.showToast(`程序化 3D 模型生成失败：${err instanceof Error ? err.message : String(err)}`, 4200);
       }
+      return null;
     } finally {
       const shouldRender = isCurrent();
       if (localState.prop3dRequest?.seq === seq) localState.prop3dRequest = null;
@@ -1279,7 +2719,7 @@ export function createAssetsWorkshop(context: AssetsWorkshopContext) {
       clearBtn.type = "button";
       clearBtn.className = "outline-btn";
       clearBtn.style.height = "20px";
-      clearBtn.style.fontSize = "10px";
+      clearBtn.style.fontSize = "11px";
       clearBtn.textContent = "收起报告";
       clearBtn.addEventListener("click", () => {
         localState.pixelArtCheckByPath.delete(relPath);
@@ -1497,30 +2937,101 @@ export function createAssetsWorkshop(context: AssetsWorkshopContext) {
     }
   }
 
+  function getAssetsCategorySessionKey(): string | null {
+    const snap = projectState.snapshot;
+    return snap ? `${snap.projectSessionId}:${snap.project.engineId}` : null;
+  }
+
   function applyAssetsCategoryFilter(): void {
     const snap = projectState.snapshot;
+    const sessionKey = getAssetsCategorySessionKey();
+    if (sessionKey !== localState.assetsCategoryProjectSessionId) {
+      localState.assetsCategoryProjectSessionId = sessionKey;
+      localState.assetsCategory = resolveDefaultAssetsCategory(snap?.project.engineId);
+    }
+    const devMode = isDeveloperMode();
+    if (!devMode && localState.assetsCategory === "all") {
+      localState.assetsCategory = resolveDefaultAssetsCategory(snap?.project.engineId);
+    }
     const hasGlb = localState.workspaceHasGlb ?? snap?.assetsManifest?.slots.some((slot) => /\.glb$/i.test(slot.adoptedPath));
-    const supportsModels = Boolean(snap && (snap.project.engineId !== "phaser-2d" || hasGlb));
-    if (!supportsModels && localState.assetsCategory === "model3d") localState.assetsCategory = "all";
+    const supportsModels = Boolean(!snap || snap.project.engineId !== "phaser-2d" || hasGlb);
+    if (!supportsModels && localState.assetsCategory === "model3d") {
+      localState.assetsCategory = "visual";
+    }
     const cat = localState.assetsCategory;
     for (const btn of dom.assetsCatPills.querySelectorAll<HTMLButtonElement>("[data-assets-cat]")) {
-      btn.classList.toggle("hidden", !supportsModels && btn.dataset.assetsCat === "model3d");
-      const active = btn.dataset.assetsCat === cat;
+      const btnCat = btn.dataset.assetsCat;
+      btn.classList.toggle("hidden", !supportsModels && btnCat === "model3d");
+      const active = btnCat === cat;
       btn.classList.toggle("active", active);
       btn.setAttribute("aria-selected", String(active));
     }
     const showVisual = cat === "all" || cat === "visual";
     const showAudio = cat === "all" || cat === "audio";
     const showModel3d = supportsModels && (cat === "all" || cat === "model3d");
+    const showLibrary = cat === "all" || cat === "library";
+
+    dom.assetsImgCapBadge.classList.toggle("hidden", !showVisual);
+    const btnBlenderToggle = document.getElementById("btn-studio3d-blender-toggle");
+    btnBlenderToggle?.classList.toggle("hidden", !showModel3d);
     dom.assetsVisualSection.classList.toggle("hidden", !showVisual);
     dom.assetsArtBibleSection.classList.toggle("hidden", !showVisual);
-    dom.assetsSfxSection.classList.toggle("hidden", !showAudio);
-    dom.assetsAiAudioSection.classList.toggle("hidden", !showAudio);
-    dom.assetsTtsSection.classList.toggle("hidden", !showAudio);
-    dom.assets3dSection.classList.toggle("hidden", !showModel3d);
-    dom.assetsAi3dSection.classList.toggle("hidden", !showModel3d);
-    dom.assetsLibrarySection.classList.toggle("hidden", cat !== "all" && !showVisual && !showAudio && !showModel3d);
-    dom.workspaceMediaSection.classList.toggle("hidden", !(cat === "all" || cat === "audio" || cat === "model3d"));
+
+    const studio3dShell = document.getElementById("studio3d-shell");
+    studio3dShell?.classList.toggle("hidden", !showModel3d);
+    if (showModel3d) {
+      applyStudio3dDockMode();
+      const dockOptions = document.getElementById("studio3d-dock-options");
+      if (dockOptions instanceof HTMLDetailsElement && cat === "all") {
+        dockOptions.open = true;
+      }
+      window.requestAnimationFrame(() => inlineGlbViewer?.resize());
+    } else {
+      dom.assets3dSection.classList.add("hidden");
+      dom.assetsAi3dSection.classList.add("hidden");
+    }
+
+    const audioStudioShell = document.getElementById("assets-audio-studio");
+    audioStudioShell?.classList.toggle("hidden", !showAudio);
+    const audioSubtabs = document.getElementById("audio-studio-subtabs");
+    audioSubtabs?.classList.toggle("hidden", cat !== "audio");
+    if (cat === "audio") {
+      applyAudioStudioMode();
+      window.requestAnimationFrame(() => drawAudioWaveform());
+    } else if (showAudio) {
+      dom.assetsSfxSection.classList.remove("hidden");
+      dom.assetsAiAudioSection.classList.remove("hidden");
+      dom.assetsTtsSection.classList.remove("hidden");
+      const aiAudioAdv = document.getElementById("ai-audio-adv-params");
+      if (aiAudioAdv instanceof HTMLDetailsElement) aiAudioAdv.open = true;
+      window.requestAnimationFrame(() => drawAudioWaveform());
+    } else {
+      stopAudioStagePlayback(false);
+      dom.assetsSfxSection.classList.add("hidden");
+      dom.assetsAiAudioSection.classList.add("hidden");
+      dom.assetsTtsSection.classList.add("hidden");
+    }
+
+    dom.assetsLibrarySection.classList.toggle("hidden", !showLibrary);
+    if (cat === "library" && snap && localState.libraryLoadedForSessionId !== snap.projectSessionId) {
+      localState.libraryLoadedForSessionId = snap.projectSessionId;
+      void handleRefreshAssetLibrary();
+    }
+
+    const showWorkspaceMedia = cat === "all";
+    dom.workspaceMediaSection.classList.toggle("hidden", !showWorkspaceMedia);
+    const mediaHeading = document.getElementById("workspace-media-heading");
+    if (mediaHeading) {
+      mediaHeading.textContent = "项目里的音效、音乐与 3D 模型";
+    }
+    for (const card of dom.workspaceMediaList.querySelectorAll<HTMLElement>("[data-media-kind]")) {
+      card.classList.remove("hidden");
+    }
+    renderMediaTaskStrips();
+    renderStudio3dShelf();
+    renderAudioStudioShelf();
+    syncStudio3dViewportControls();
+    syncAudioStageControls();
   }
 
   function renderAssetsPanel(): void {
@@ -1891,10 +3402,13 @@ export function createAssetsWorkshop(context: AssetsWorkshopContext) {
   function resetWorkspaceMedia(): void {
     localState.mediaLoadSeq++;
     localState.workspaceImages = [];
+    localState.workspaceGlbFiles = [];
+    localState.workspaceAudioFiles = [];
     localState.mediaPreviewCache.clear();
     localState.pixelArtCheckSeq++;
     localState.pixelArtCheckingPath = null;
     localState.pixelArtCheckByPath.clear();
+    stopAudioStagePlayback(false);
     destroyWorkspaceMediaElements();
   }
 
@@ -1904,7 +3418,11 @@ export function createAssetsWorkshop(context: AssetsWorkshopContext) {
     destroyWorkspaceMediaElements();
     if (!snap || projectState.projectSwitching || shell.isSyncPendingSnapshot(snap)) {
       localState.workspaceImages = [];
-      showWorkspaceMediaMessage(dom.workspaceMediaList, "打开项目后将自动扫描音频与 3D 模型资产。");
+      localState.workspaceGlbFiles = [];
+      localState.workspaceAudioFiles = [];
+      renderStudio3dShelf();
+      renderAudioStudioShelf();
+      showWorkspaceMediaMessage(dom.workspaceMediaList, "打开项目后将自动扫描音频资产。");
       return;
     }
     const isCurrent = () => reqSeq === localState.mediaLoadSeq && shell.isCurrentWorkspaceRevision(snap);
@@ -1914,28 +3432,74 @@ export function createAssetsWorkshop(context: AssetsWorkshopContext) {
         projectSessionId: snap.projectSessionId,
       });
       if (!isCurrent()) return;
-      localState.workspaceHasGlb = files.some((f) => /\.glb$/i.test(f.path));
+      const glbFiles = files.filter((f) => f.kind === "model3d" && /\.glb$/i.test(f.path));
+      const audioFiles = files.filter((f) => f.kind === "audio");
+      localState.workspaceHasGlb = glbFiles.length > 0;
+      localState.workspaceGlbFiles = glbFiles;
+      localState.workspaceAudioFiles = audioFiles;
       localState.workspaceImages = files.filter(
         (f) => f.kind === "image" && /\.(png|jpg|jpeg|webp)$/i.test(f.path),
       );
       renderAssetsPanel();
 
+      if (glbFiles.length > 0) {
+        const selectedFile =
+          localState.studio3dSelectedKey?.startsWith("file:")
+            ? glbFiles.find((f) => `file:${f.path}` === localState.studio3dSelectedKey)
+            : null;
+        if (selectedFile) {
+          void selectWorkspaceGlbFile(selectedFile);
+        } else if (!localState.studio3dActiveModel && localState.studio3dSelectedKey !== "__new__") {
+          void selectWorkspaceGlbFile(glbFiles[0]!);
+        }
+      } else if (localState.studio3dSelectedKey?.startsWith("file:")) {
+        localState.studio3dSelectedKey = null;
+        clearInlineStudio3dViewport();
+      }
+
+      if (audioFiles.length > 0) {
+        const selectedAudio =
+          localState.audioStageSelectedKey?.startsWith("file:")
+            ? audioFiles.find((f) => `file:${f.path}` === localState.audioStageSelectedKey)
+            : null;
+        if (selectedAudio) {
+          void selectWorkspaceAudioFile(selectedAudio);
+        } else if (!localState.audioStageItem && localState.audioStageSelectedKey !== "__new__") {
+          void selectWorkspaceAudioFile(audioFiles[0]!);
+        }
+      } else if (localState.audioStageSelectedKey?.startsWith("file:")) {
+        localState.audioStageSelectedKey = null;
+        clearAudioWaveformStage();
+      }
+      renderAudioStudioShelf();
+
       const slotLabelByPath = new Map(
         (snap.assetsManifest?.slots ?? []).map((s) => [s.adoptedPath.replace(/^\.?\//, ""), s.label]),
       );
-      const mediaFiles = files.filter((f) => f.kind === "audio" || (f.kind === "model3d" && f.path.toLowerCase().endsWith(".glb")));
+      const mediaFiles = [...audioFiles, ...glbFiles];
       if (mediaFiles.length === 0) {
-        showWorkspaceMediaMessage(dom.workspaceMediaList, "当前项目暂无 .wav/.ogg/.mp3 音效或 .glb 3D 模型。");
+        showWorkspaceMediaMessage(dom.workspaceMediaList, "当前项目暂无 .wav/.ogg/.mp3 音效或音频文件。");
         return;
+      }
+      if (localState.assetsCategory === "audio" && audioFiles.length === 0) {
+        const emptyHint = document.createElement("span");
+        emptyHint.className = "agent-muted";
+        emptyHint.dataset.mediaKind = "audio";
+        emptyHint.textContent = "当前项目暂无 .wav/.ogg/.mp3 音频，可在上方合成或生成。";
+        dom.workspaceMediaList.appendChild(emptyHint);
       }
       for (const f of mediaFiles) {
         const card = document.createElement("div");
         card.className = "media-asset-card";
+        card.dataset.mediaKind = f.kind;
+        if (localState.assetsCategory === "audio" && f.kind !== "audio") {
+          card.classList.add("hidden");
+        }
         const row = document.createElement("div");
         row.className = "media-asset-row";
         const nameEl = document.createElement("strong");
         const friendlyLabel = slotLabelByPath.get(f.path.replace(/^\.?\//, ""));
-        nameEl.textContent = `${f.kind === "audio" ? "🔊" : "🧊"} ${friendlyLabel ? `${friendlyLabel} · ` : ""}${f.path}`;
+        nameEl.textContent = `${friendlyLabel ? `${friendlyLabel} · ` : ""}${f.path}`;
         const sizeEl = document.createElement("span");
         sizeEl.className = "agent-muted";
         sizeEl.textContent = formatBytes(f.bytes);
@@ -1971,7 +3535,7 @@ export function createAssetsWorkshop(context: AssetsWorkshopContext) {
             playBtn.type = "button";
             playBtn.className = "outline-btn";
             playBtn.style.height = "24px";
-            playBtn.style.fontSize = "10.5px";
+            playBtn.style.fontSize = "11px";
             playBtn.textContent = "▶ 试听";
             const durPill = document.createElement("span");
             durPill.className = "media-duration-pill";
@@ -2018,12 +3582,12 @@ export function createAssetsWorkshop(context: AssetsWorkshopContext) {
               view3dBtn.type = "button";
               view3dBtn.className = "outline-btn";
               view3dBtn.style.height = "24px";
-              view3dBtn.style.fontSize = "10.5px";
+              view3dBtn.style.fontSize = "11px";
               view3dBtn.style.marginTop = "6px";
-              view3dBtn.textContent = "🧊 3D 旋转预览";
+              view3dBtn.textContent = "3D 旋转预览";
               view3dBtn.addEventListener("click", () => {
                 openGlbLightbox(
-                  `🧊 ${friendlyLabel ? `${friendlyLabel} · ` : ""}${f.path}`,
+                  `${friendlyLabel ? `${friendlyLabel} · ` : ""}${f.path}`,
                   `${items.join(" · ")} · ${formatBytes(payload.bytes)}`,
                   glbDataUrl,
                 );
@@ -2040,8 +3604,8 @@ export function createAssetsWorkshop(context: AssetsWorkshopContext) {
           loadBtn.type = "button";
           loadBtn.className = "outline-btn";
           loadBtn.style.height = "22px";
-          loadBtn.style.fontSize = "10.5px";
-          loadBtn.textContent = f.kind === "audio" ? "▶ 加载试听" : "🧊 体检并 3D 预览";
+          loadBtn.style.fontSize = "11px";
+          loadBtn.textContent = f.kind === "audio" ? "加载试听" : "体检并 3D 预览";
           loadBtn.addEventListener("click", async () => {
             loadBtn.disabled = true;
             loadBtn.textContent = "加载中…";
@@ -2096,6 +3660,11 @@ export function createAssetsWorkshop(context: AssetsWorkshopContext) {
         Boolean(stage.getAbState()?.active) ||
         shell.isSyncPendingSnapshot(snap)
       ) return;
+      const origSessionId = snap.projectSessionId;
+      const isCurrent = () =>
+        turnState.activeTurnToken === token &&
+        !projectState.projectSwitching &&
+        projectState.snapshot?.projectSessionId === origSessionId;
       turnState.isMutatingTurn = true;
       turnState.activeTurnToken = token;
       turnState.activeTurnPhase = `校验并采纳 ${slotId}`;
@@ -2103,18 +3672,17 @@ export function createAssetsWorkshop(context: AssetsWorkshopContext) {
 
       const res = await desktop.importAndAdoptLocalAsset({
         projectId: snap.project.projectId,
-        projectSessionId: snap.projectSessionId,
+        projectSessionId: origSessionId,
         slotId,
         sourceFilePath: picked.path,
         expectedRevision: snap.pointers.previewRev,
         expectedCasVersion: snap.pointers.casVersion,
         turnToken: token,
       });
+      if (!isCurrent()) return;
 
-      const latestSnap = await context.projects.refreshSnapshot();
-      turnState.isMutatingTurn = false;
-      turnState.activeTurnToken = null;
-      turnState.activeTurnPhase = null;
+      const latestSnap = await context.projects.refreshSnapshot(origSessionId);
+      if (!isCurrent()) return;
 
       if (res.committed && res.revision) {
         if (res.workspaceSyncPending || shell.isSyncPendingSnapshot(latestSnap)) {
@@ -2124,7 +3692,13 @@ export function createAssetsWorkshop(context: AssetsWorkshopContext) {
           // P0-1: Switch to visible Game tab & wait one layout frame BEFORE mounting Phaser so canvas & cameras.main are 100% live!
           shell.setActiveTab("game");
           await new Promise<void>((r) => window.requestAnimationFrame(() => r()));
-          await context.preview.mountPreviewRevision({ revision: res.revision.revision, captureFreeze: true });
+          if (!isCurrent()) return;
+          await context.preview.mountPreviewRevision({
+            projectSessionId: origSessionId,
+            revision: res.revision.revision,
+            captureFreeze: true,
+          });
+          if (!isCurrent()) return;
           shell.showToast(kind === "model3d"
             ? `模型替换保存为 v${res.revision.revision}。请在场景中确认朝向、碰撞与互动`
             : `已采纳本地图片并生成已验证版本 v${res.revision.revision}`);
@@ -2134,19 +3708,23 @@ export function createAssetsWorkshop(context: AssetsWorkshopContext) {
       } else {
         shell.showToast(`${mediaLabel}未通过：${res.errorMessage ?? "校验失败"}`, 4200);
       }
-
-      renderAssetsPanel();
-      context.revisions.renderVersionPopover();
-      context.stream.renderStream();
-      shell.updateStatusChrome();
     } catch (err) {
+      if (projectState.snapshot?.projectSessionId === snap.projectSessionId && !projectState.projectSwitching) {
+        shell.showToast(`${mediaLabel}失败：${err instanceof Error ? err.message : String(err)}`, 4200);
+      }
+    } finally {
       if (turnState.activeTurnToken === token) {
         turnState.isMutatingTurn = false;
         turnState.activeTurnToken = null;
         turnState.activeTurnPhase = null;
+        shell.updateStatusChrome();
+        context.turns.drainPromptQueueIfIdle();
       }
-      shell.updateStatusChrome();
-      shell.showToast(`${mediaLabel}失败：${err instanceof Error ? err.message : String(err)}`, 4200);
+      if (projectState.snapshot?.projectSessionId === snap.projectSessionId && !projectState.projectSwitching) {
+        renderAssetsPanel();
+        context.revisions.renderVersionPopover();
+        context.stream.renderStream();
+      }
     }
   }
 
@@ -2298,6 +3876,11 @@ export function createAssetsWorkshop(context: AssetsWorkshopContext) {
     const snap = projectState.snapshot;
     if (!snap || snap.pointers.previewRev === null || shell.isAnyWriteRunning()) return;
     const turnToken = makeTurnToken("adopt-inline");
+    const origSessionId = snap.projectSessionId;
+    const isCurrent = () =>
+      turnState.activeTurnToken === turnToken &&
+      !projectState.projectSwitching &&
+      projectState.snapshot?.projectSessionId === origSessionId;
     turnState.isMutatingTurn = true;
     turnState.activeTurnToken = turnToken;
     turnState.activeTurnPhase = "采纳生成的贴图";
@@ -2305,7 +3888,7 @@ export function createAssetsWorkshop(context: AssetsWorkshopContext) {
     try {
       const res = await desktop.adoptInlineGeneratedImage({
         projectId: snap.project.projectId,
-        projectSessionId: snap.projectSessionId,
+        projectSessionId: origSessionId,
         slotId,
         dataBase64: img.dataBase64,
         ...(img.prompt ? { prompt: img.prompt } : {}),
@@ -2313,37 +3896,232 @@ export function createAssetsWorkshop(context: AssetsWorkshopContext) {
         expectedCasVersion: snap.pointers.casVersion,
         turnToken,
       });
-      await context.projects.refreshSnapshot();
+      if (!isCurrent()) return;
+      await context.projects.refreshSnapshot(origSessionId);
+      if (!isCurrent()) return;
       context.tuning.syncDraftFromSnapshot();
       renderAssetsPanel();
       context.revisions.renderVersionPopover();
       if (res.committed && res.revision) {
         shell.setActiveTab("game");
-        await context.preview.mountPreviewRevision({ revision: res.revision.revision, captureFreeze: true });
-        shell.showToast(`已将生成贴图采纳到槽位 ${slotId}（v${res.revision.revision}）`);
+        await context.preview.mountPreviewRevision({
+          projectSessionId: origSessionId,
+          revision: res.revision.revision,
+          captureFreeze: true,
+        });
+        if (isCurrent()) {
+          shell.showToast(`已将生成贴图采纳到槽位 ${slotId}（v${res.revision.revision}）`);
+        }
       } else {
         shell.showToast(`贴图采纳失败：${res.errorMessage ?? "尺寸或校验未通过"}`);
       }
     } catch (err) {
-      shell.showToast(`贴图采纳失败：${err instanceof Error ? err.message : String(err)}`);
+      if (projectState.snapshot?.projectSessionId === origSessionId && !projectState.projectSwitching) {
+        shell.showToast(`贴图采纳失败：${err instanceof Error ? err.message : String(err)}`);
+      }
     } finally {
-      turnState.isMutatingTurn = false;
-      turnState.activeTurnToken = null;
-      turnState.activeTurnPhase = null;
-      shell.updateStatusChrome();
-      context.stream.renderStream();
+      if (turnState.activeTurnToken === turnToken) {
+        turnState.isMutatingTurn = false;
+        turnState.activeTurnToken = null;
+        turnState.activeTurnPhase = null;
+        shell.updateStatusChrome();
+        context.turns.drainPromptQueueIfIdle();
+      }
+      if (projectState.snapshot?.projectSessionId === origSessionId && !projectState.projectSwitching) {
+        context.stream.renderStream();
+      }
     }
   }
 
   function bindEvents(): void {
+    desktop.onMediaJobReady?.((notice) => {
+      const snap = projectState.snapshot;
+      if (!snap || projectState.projectSwitching || notice.projectId !== snap.project.projectId ||
+          notice.projectSessionId !== snap.projectSessionId) return;
+      if (notice.kind === "model3d" || notice.kind === "sfx" || notice.kind === "music") {
+        const nextStatus = notice.outcome === "completed" ? "ready" : "failed";
+        const existingTask = readProjectMediaTasks(snap.project.projectId).find(
+          (t) => t.operationId === notice.operationId && t.kind === notice.kind,
+        );
+        const fallbackLabel =
+          notice.kind === "model3d" ? "后台 3D 模型" : notice.kind === "music" ? "后台背景音乐" : "后台游戏音效";
+        recordMediaTask(snap.project.projectId, {
+          operationId: notice.operationId,
+          kind: notice.kind,
+          label: existingTask?.label ?? fallbackLabel,
+          status: nextStatus,
+          ...(notice.errorMessage ? { detail: notice.errorMessage } : {}),
+        });
+        if (notice.outcome === "completed") {
+          shell.showToast(
+            notice.kind === "model3d"
+              ? "后台 3D 模型已就绪，点击「恢复 / 拉取结果」即可 360° 预览"
+              : "后台音频已就绪，点击「恢复 / 拉取结果」即可试听",
+            3600,
+          );
+        }
+      }
+      if (notice.kind === "model3d" && dom.ai3dOperationId.value.trim() === notice.operationId ||
+          notice.kind === aiAudioKind() && dom.aiAudioOperationId.value.trim() === notice.operationId) {
+        localState.mediaNotices.set(notice.kind, notice);
+        showPendingMediaStatus(notice.kind, notice.operationId, notice);
+      }
+    });
+    context.uiMode?.subscribe(() => {
+      applyAssetsCategoryFilter();
+    });
     for (const btn of dom.assetsCatPills.querySelectorAll<HTMLButtonElement>("[data-assets-cat]")) {
       btn.addEventListener("click", () => {
-        const next = btn.dataset.assetsCat as "all" | "visual" | "audio" | "model3d" | undefined;
+        const next = btn.dataset.assetsCat as AssetsWorkshopCategory | undefined;
         if (!next) return;
         localState.assetsCategory = next;
+        localState.assetsCategoryProjectSessionId = getAssetsCategorySessionKey();
         applyAssetsCategoryFilter();
       });
     }
+    const studio3dModeTabs = document.getElementById("studio3d-mode-tabs");
+    if (studio3dModeTabs) {
+      for (const btn of studio3dModeTabs.querySelectorAll<HTMLButtonElement>("[data-studio3d-mode]")) {
+        btn.addEventListener("click", () => {
+          const mode = btn.dataset.studio3dMode === "procedural" ? "procedural" : "ai";
+          localState.studio3dMode = mode;
+          applyStudio3dDockMode();
+        });
+      }
+    }
+    const audioSubtabs = document.getElementById("audio-studio-subtabs");
+    if (audioSubtabs) {
+      for (const btn of audioSubtabs.querySelectorAll<HTMLButtonElement>("[data-audio-mode]")) {
+        btn.addEventListener("click", () => {
+          const raw = btn.dataset.audioMode;
+          localState.audioStudioMode = raw === "ai-audio" || raw === "tts" ? raw : "sfx";
+          applyAudioStudioMode();
+        });
+      }
+    }
+    document.getElementById("btn-studio3d-new")?.addEventListener("click", () => {
+      localState.studio3dSelectedKey = "__new__";
+      renderStudio3dShelf();
+      if (localState.studio3dMode === "ai") {
+        dom.ai3dPromptInput.focus();
+      } else {
+        dom.prop3dPresetChips.querySelector<HTMLButtonElement>("button")?.focus();
+      }
+    });
+    document.getElementById("btn-studio3d-refresh")?.addEventListener("click", () => {
+      resetWorkspaceMedia();
+      void refreshWorkspaceMediaSection();
+    });
+    document.getElementById("btn-studio3d-solid")?.addEventListener("click", () => {
+      if (!inlineGlbViewer) return;
+      inlineGlbViewer.setWireframe(false);
+      syncStudio3dViewportControls();
+    });
+    document.getElementById("btn-studio3d-wire")?.addEventListener("click", () => {
+      if (!inlineGlbViewer) return;
+      inlineGlbViewer.setWireframe(true);
+      syncStudio3dViewportControls();
+    });
+    const btnBlenderToggle = document.getElementById("btn-studio3d-blender-toggle");
+    const studio3dAdvDetails = document.getElementById("studio3d-adv-details");
+    btnBlenderToggle?.addEventListener("click", () => {
+      if (studio3dAdvDetails instanceof HTMLDetailsElement) {
+        studio3dAdvDetails.open = !studio3dAdvDetails.open;
+        btnBlenderToggle.classList.toggle("active", studio3dAdvDetails.open);
+        if (studio3dAdvDetails.open) {
+          studio3dAdvDetails.scrollIntoView({ behavior: "smooth", block: "nearest" });
+          dom.blenderInputPath.focus();
+        }
+      }
+    });
+    studio3dAdvDetails?.addEventListener("toggle", () => {
+      if (studio3dAdvDetails instanceof HTMLDetailsElement) {
+        btnBlenderToggle?.classList.toggle("active", studio3dAdvDetails.open);
+      }
+    });
+    document.getElementById("btn-studio3d-spin")?.addEventListener("click", () => {
+      if (!inlineGlbViewer) return;
+      inlineGlbViewer.setAutoSpin(!inlineGlbViewer.getAutoSpin());
+      syncStudio3dViewportControls();
+    });
+    document.getElementById("btn-studio3d-fullscreen")?.addEventListener("click", () => {
+      const active = localState.studio3dActiveModel;
+      if (!active) return;
+      const telemetryText = document.getElementById("studio3d-telemetry")?.textContent ?? active.metaFallback ?? "";
+      openGlbLightbox(active.title, telemetryText, active.glbDataUrl);
+    });
+    document.getElementById("btn-studio3d-replace-local")?.addEventListener("click", () => {
+      const slotId = localState.studio3dActiveModel?.slotId;
+      if (slotId) void handleImportAsset(slotId, "model3d");
+    });
+    document.getElementById("btn-studio3d-equip")?.addEventListener("click", () => {
+      void handleEquipSelected3dModel();
+    });
+    document.getElementById("btn-audio-stage-to-chat")?.addEventListener("click", () => {
+      handleAudioStageToChat();
+    });
+    document.getElementById("btn-audio-studio-refresh")?.addEventListener("click", () => {
+      resetWorkspaceMedia();
+      void refreshWorkspaceMediaSection();
+    });
+    document.getElementById("btn-audio-studio-new")?.addEventListener("click", () => {
+      localState.audioStageSelectedKey = "__new__";
+      renderAudioStudioShelf();
+      if (localState.audioStudioMode === "ai-audio") {
+        dom.aiAudioPromptInput.focus();
+      } else if (localState.audioStudioMode === "tts") {
+        dom.ttsScriptInput.focus();
+      } else {
+        dom.sfxPresetChips.querySelector<HTMLButtonElement>("button")?.focus();
+      }
+    });
+    document.getElementById("btn-audio-wave-play")?.addEventListener("click", () => {
+      toggleAudioStagePlayback();
+    });
+    document.getElementById("btn-audio-wave-loop")?.addEventListener("click", () => {
+      audioWaveformLoop = !audioWaveformLoop;
+      if (audioWaveformSource) audioWaveformSource.loop = audioWaveformLoop;
+      syncAudioStageControls();
+    });
+    const waveformCanvas = document.getElementById("audio-waveform-canvas");
+    if (waveformCanvas) {
+      const seekFromEvent = (ev: PointerEvent) => {
+        const rect = waveformCanvas.getBoundingClientRect();
+        if (rect.width <= 0) return;
+        const norm = (ev.clientX - rect.left) / rect.width;
+        seekAudioStageToNormalized(norm);
+      };
+      waveformCanvas.addEventListener("pointerdown", (ev) => {
+        if (!audioWaveformBuffer) return;
+        audioWaveformScrubbing = true;
+        waveformCanvas.setPointerCapture?.(ev.pointerId);
+        seekFromEvent(ev);
+      });
+      waveformCanvas.addEventListener("pointermove", (ev) => {
+        if (!audioWaveformScrubbing) return;
+        seekFromEvent(ev);
+      });
+      const stopScrub = () => {
+        audioWaveformScrubbing = false;
+      };
+      waveformCanvas.addEventListener("pointerup", stopScrub);
+      waveformCanvas.addEventListener("pointercancel", stopScrub);
+    }
+    dom.aiAudioPromptInput.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter" && !ev.isComposing && !ev.shiftKey) {
+        ev.preventDefault();
+        void handleAiAudio(false);
+      }
+    });
+    dom.prop3dOutputPathInput.addEventListener("input", () => {
+      localState.prop3dPathManuallyEdited = dom.prop3dOutputPathInput.value.trim().length > 0;
+    });
+    dom.sfxOutputPathInput.addEventListener("input", () => {
+      localState.sfxPathManuallyEdited = dom.sfxOutputPathInput.value.trim().length > 0;
+    });
+    dom.ttsOutputPathInput.addEventListener("input", () => {
+      localState.ttsPathManuallyEdited = dom.ttsOutputPathInput.value.trim().length > 0;
+    });
     dom.btnCloseLightbox.addEventListener("click", () => closeAssetLightbox());
     dom.assetLightboxModal.addEventListener("click", (e) => {
       if (e.target === dom.assetLightboxModal) closeAssetLightbox();
@@ -2408,6 +4186,12 @@ export function createAssetsWorkshop(context: AssetsWorkshopContext) {
       syncAi3dPromptLimit();
     });
     dom.ai3dPromptInput.addEventListener("input", syncAi3dPromptLimit);
+    dom.ai3dPromptInput.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter" && !ev.isComposing && !ev.shiftKey) {
+        ev.preventDefault();
+        void handleAi3d(false);
+      }
+    });
     dom.aiAudioKindSelect.addEventListener("change", syncAiAudioKind);
     dom.btnAiAudioGenerate.addEventListener("click", () => void handleAiAudio(false));
     dom.btnAiAudioResume.addEventListener("click", () => void handleAiAudio(true));
@@ -2494,6 +4278,7 @@ export function createAssetsWorkshop(context: AssetsWorkshopContext) {
   }
 
   function resetWorkspaceAssets(): void {
+    localState.mediaNotices.clear();
     localState.ttsPreviewCandidateId = null;
     dom.ttsPreviewBox.classList.add("hidden");
     dom.ttsPreviewAudio.removeAttribute("src");
@@ -2505,6 +4290,21 @@ export function createAssetsWorkshop(context: AssetsWorkshopContext) {
     dom.sfxPreviewMeta.textContent = "";
     localState.prop3dRequest = null;
     localState.prop3dLastPreview = null;
+    localState.ai3dLastPreview = null;
+    localState.studio3dSelectedKey = null;
+    localState.audioStageSelectedKey = null;
+    localState.sfxLastPreview = null;
+    localState.aiAudioLastPreview = null;
+    localState.ttsLastPreview = null;
+    localState.prop3dPathManuallyEdited = false;
+    localState.sfxPathManuallyEdited = false;
+    localState.ttsPathManuallyEdited = false;
+    localState.libraryLoadedForSessionId = null;
+    dom.prop3dOutputPathInput.value = "";
+    dom.sfxOutputPathInput.value = "";
+    dom.ttsOutputPathInput.value = "";
+    clearInlineStudio3dViewport();
+    clearAudioWaveformStage();
     for (const scope of Object.keys(localState.requestSeq) as Array<keyof typeof localState.requestSeq>) {
       localState.requestSeq[scope]++;
     }
@@ -2518,7 +4318,8 @@ export function createAssetsWorkshop(context: AssetsWorkshopContext) {
     dom.blenderStatusHint.textContent = "";
     dom.libraryStatusHint.textContent = "";
     dom.libraryResultsList.replaceChildren();
-    localState.assetsCategory = "all";
+    localState.assetsCategoryProjectSessionId = null;
+    localState.assetsCategory = resolveDefaultAssetsCategory(projectState.snapshot?.project.engineId);
     localState.workspaceHasGlb = null;
     applyAssetsCategoryFilter();
     dom.prop3dPreviewBox.classList.add("hidden");
@@ -2572,6 +4373,159 @@ export function createAssetsWorkshop(context: AssetsWorkshopContext) {
     }
   }
 
+  function readProjectMediaTasks(projectId: string): PersistedMediaTask[] {
+    let tasks = readMediaTaskQueue(window.localStorage, projectId);
+    if (tasks.length === 0) {
+      for (const kind of ["model3d", "sfx", "music"] as const) {
+        const legacyId = readMediaOperationId(projectId, kind).trim();
+        if (legacyId) {
+          tasks = upsertMediaTask(tasks, {
+            operationId: legacyId,
+            kind,
+            label: kind === "model3d" ? "上次 3D 生成任务" : kind === "music" ? "上次 AI 背景音乐任务" : "上次 AI 音效任务",
+            status: "pending",
+          });
+        }
+      }
+      if (tasks.length > 0) {
+        writeMediaTaskQueue(window.localStorage, projectId, tasks);
+      }
+    }
+    return tasks;
+  }
+
+  function recordMediaTask(
+    projectId: string,
+    entry: Omit<PersistedMediaTask, "createdAt" | "updatedAt">,
+  ): void {
+    const current = readProjectMediaTasks(projectId);
+    const next = upsertMediaTask(current, entry);
+    writeMediaTaskQueue(window.localStorage, projectId, next);
+    renderMediaTaskStrips();
+  }
+
+  function deleteMediaTask(projectId: string, operationId: string, kind: PersistedMediaTask["kind"]): void {
+    const current = readProjectMediaTasks(projectId);
+    const next = removeMediaTask(current, operationId, kind);
+    writeMediaTaskQueue(window.localStorage, projectId, next);
+    if (kind === "model3d" && dom.ai3dOperationId.value.trim() === operationId) {
+      dom.ai3dOperationId.value = "";
+    } else if ((kind === "sfx" || kind === "music") && dom.aiAudioOperationId.value.trim() === operationId) {
+      dom.aiAudioOperationId.value = "";
+    }
+    renderMediaTaskStrips();
+  }
+
+  function renderTaskStripForContainer(
+    container: HTMLElement | null,
+    projectId: string | undefined,
+    tasks: readonly PersistedMediaTask[],
+    onRecover: (task: PersistedMediaTask) => void,
+    busy: boolean,
+  ): void {
+    if (!container) return;
+    container.replaceChildren();
+    if (!projectId || tasks.length === 0) {
+      container.classList.add("hidden");
+      return;
+    }
+    container.classList.remove("hidden");
+    const statusLabels: Record<PersistedMediaTask["status"], string> = {
+      pending: "后台生成中",
+      ready: "已就绪",
+      completed: "已完成",
+      failed: "待核对",
+    };
+    for (const task of tasks.slice(0, 4)) {
+      const row = document.createElement("div");
+      row.style.display = "flex";
+      row.style.alignItems = "center";
+      row.style.justifyContent = "space-between";
+      row.style.gap = "8px";
+      row.style.width = "100%";
+
+      const info = document.createElement("div");
+      info.style.display = "flex";
+      info.style.alignItems = "center";
+      info.style.gap = "6px";
+      info.style.minWidth = "0";
+      info.style.flex = "1";
+
+      const badge = document.createElement("span");
+      badge.className = `secret-badge${task.status === "ready" || task.status === "completed" ? " saved" : task.status === "failed" ? " warn" : ""}`;
+      badge.textContent = statusLabels[task.status];
+
+      const text = document.createElement("span");
+      text.style.overflow = "hidden";
+      text.style.textOverflow = "ellipsis";
+      text.style.whiteSpace = "nowrap";
+      text.style.fontSize = "12px";
+      text.textContent = task.detail ? `${task.label} · ${task.detail}` : task.label;
+      text.title = `${task.label} (${task.operationId})`;
+
+      info.append(badge, text);
+
+      const actions = document.createElement("div");
+      actions.style.display = "flex";
+      actions.style.alignItems = "center";
+      actions.style.gap = "6px";
+      actions.style.flexShrink = "0";
+
+      const recoverBtn = document.createElement("button");
+      recoverBtn.type = "button";
+      recoverBtn.className = task.status === "ready" ? "primary-btn" : "outline-btn";
+      recoverBtn.style.height = "24px";
+      recoverBtn.style.fontSize = "11px";
+      recoverBtn.textContent = "恢复 / 拉取结果";
+      recoverBtn.disabled = busy;
+      recoverBtn.addEventListener("click", () => onRecover(task));
+
+      const clearBtn = document.createElement("button");
+      clearBtn.type = "button";
+      clearBtn.className = "quiet-btn";
+      clearBtn.style.height = "24px";
+      clearBtn.style.fontSize = "11px";
+      clearBtn.textContent = "清除";
+      clearBtn.disabled = busy;
+      clearBtn.addEventListener("click", () => deleteMediaTask(projectId, task.operationId, task.kind));
+
+      actions.append(recoverBtn, clearBtn);
+      row.append(info, actions);
+      container.appendChild(row);
+    }
+  }
+
+  function renderMediaTaskStrips(): void {
+    const projectId = projectState.snapshot?.project.projectId;
+    const allTasks = projectId ? readProjectMediaTasks(projectId) : [];
+    const model3dTasks = allTasks.filter((t) => t.kind === "model3d");
+    const audioTasks = allTasks.filter((t) => t.kind === "sfx" || t.kind === "music");
+    renderTaskStripForContainer(
+      document.getElementById("studio3d-task-strip"),
+      projectId,
+      model3dTasks,
+      (task) => {
+        if (task.assetProfile) dom.ai3dProfileSelect.value = task.assetProfile;
+        dom.ai3dOperationId.value = task.operationId;
+        void handleAi3d(true, task.label);
+      },
+      localState.ai3dBusy,
+    );
+    renderTaskStripForContainer(
+      document.getElementById("ai-audio-task-strip"),
+      projectId,
+      audioTasks,
+      (task) => {
+        dom.aiAudioKindSelect.value = task.kind === "music" ? "music" : "sfx";
+        dom.aiAudioOperationId.value = task.operationId;
+        void handleAiAudio(true, task.label);
+      },
+      localState.aiAudioBusy,
+    );
+    renderStudio3dShelf();
+    renderAudioStudioShelf();
+  }
+
   function aiAudioKind(): "sfx" | "music" {
     return dom.aiAudioKindSelect.value === "music" ? "music" : "sfx";
   }
@@ -2600,16 +4554,43 @@ export function createAssetsWorkshop(context: AssetsWorkshopContext) {
     dom.aiAudioPreviewMeta.textContent = "";
   }
 
-  function mediaOperationStatus(result: { outcome: string; errorMessage?: string }): string {
+  function mediaOperationStatus(result: {
+    outcome: string;
+    errorMessage?: string;
+    progressPct?: number;
+    elapsedMs?: number;
+  }): string {
     if (isVoxaGenerationFeatureDisabled(result.errorMessage)) {
       return "Voxa3D 暂停本次模型生成（feature_disabled）。当前没有可用模型，请保留任务 ID 核对，不要重新提交。";
     }
-    const label = result.outcome === "pending" ? "任务处理中，可稍后读取结果"
-      : result.outcome === "unknown_outcome" ? "结果待服务商核对" : "任务失败";
+    if (result.outcome === "pending") {
+      const stats: string[] = [];
+      if (typeof result.progressPct === "number" && Number.isFinite(result.progressPct)) {
+        stats.push(`${Math.round(result.progressPct)}%`);
+      }
+      if (typeof result.elapsedMs === "number" && Number.isFinite(result.elapsedMs) && result.elapsedMs >= 1000) {
+        stats.push(`已耗时 ${Math.round(result.elapsedMs / 1000)}s`);
+      }
+      const suffix = stats.length ? `（${stats.join(" · ")}）` : "";
+      const label = `任务后台处理中${suffix}，可继续其他操作并稍后点击「读取结果」`;
+      return result.errorMessage ? `${label}：${result.errorMessage}` : label;
+    }
+    const label = result.outcome === "unknown_outcome" ? "结果待服务商核对" : "任务失败";
     return result.errorMessage ? `${label}：${result.errorMessage}` : label;
   }
 
-  async function handleAiAudio(resume: boolean): Promise<void> {
+  function showPendingMediaStatus(
+    kind: "model3d" | "sfx" | "music", operationId: string, result: Parameters<typeof mediaOperationStatus>[0],
+  ): void {
+    const notice = localState.mediaNotices.get(kind);
+    const status = notice?.operationId === operationId && result.outcome === "pending" ? notice : result;
+    const element = kind === "model3d" ? dom.ai3dStatusHint : dom.aiAudioStatusHint;
+    element.textContent = status.outcome === "completed"
+      ? (kind === "model3d" ? "后台 3D 模型已就绪，点击「读取结果」预览" : "后台音频已就绪，点击「读取结果」试听")
+      : mediaOperationStatus(status);
+  }
+
+  async function handleAiAudio(resume: boolean, taskLabelOverride?: string): Promise<void> {
     const snap = projectState.snapshot;
     if (!snap || localState.aiAudioBusy) return;
     const kind = aiAudioKind();
@@ -2639,31 +4620,83 @@ export function createAssetsWorkshop(context: AssetsWorkshopContext) {
     const projectSessionId = snap.projectSessionId;
     const isCurrent = workshopRequest("audio", projectSessionId);
     const operationId = id.data;
+    const taskLabel = taskLabelOverride || prompt || (kind === "music" ? "AI 背景音乐" : "AI 音效");
     rememberMediaOperationId(projectId, kind, operationId);
     dom.aiAudioOperationId.value = operationId;
+    localState.mediaNotices.delete(kind);
+    dom.aiAudioPreviewBox.classList.add("hidden");
+    dom.aiAudioPreviewAudio.pause();
+    dom.aiAudioPreviewAudio.removeAttribute("src");
+    dom.aiAudioPreviewAudio.load();
     setAiAudioBusy(true);
+    recordMediaTask(projectId, {
+      operationId,
+      kind,
+      label: taskLabel,
+      status: "pending",
+    });
     dom.aiAudioStatusHint.textContent = resume ? "正在读取任务结果…" : kind === "music" ? "正在生成 AI 背景音乐…" : "正在生成 AI 音效…";
     try {
       const loop = dom.aiAudioLoopCheck.checked;
       const session = { projectId, projectSessionId };
-      const recovered = resume ? await recover!({ ...session, kind, operationId }) : undefined;
+      const recovered = resume ? await recover!({ ...session, kind, operationId, waitSeconds: 0 }) : undefined;
       const res = recovered
-        ? (recovered.kind !== "model3d" ? recovered.result : null)
-        : await generate!({ ...session, idempotencyKey: operationId, prompt, durationSec, loop, ...(kind === "music" ? { instrumental: loop } : {}) });
+        ? (recovered.kind === kind ? recovered.result : null)
+        : await generate!({ ...session, idempotencyKey: operationId, prompt, durationSec, loop, waitSeconds: 0, ...(kind === "music" ? { instrumental: loop } : {}) });
       if (!isCurrent() || !res) return;
       if (res.outcome !== "completed") {
-        dom.aiAudioStatusHint.textContent = mediaOperationStatus(res);
+        recordMediaTask(projectId, {
+          operationId,
+          kind,
+          label: taskLabel,
+          status: res.outcome === "pending" ? "pending" : "failed",
+          detail: mediaOperationStatus(res),
+        });
+        showPendingMediaStatus(kind, operationId, res);
         return;
       }
-      dom.aiAudioPreviewAudio.src = `data:${res.mediaType};base64,${res.bytesBase64}`;
+      const aiAudioDataUrl = `data:${res.mediaType};base64,${res.bytesBase64}`;
+      dom.aiAudioPreviewAudio.src = aiAudioDataUrl;
+      dom.aiAudioPreviewAudio.classList.remove("hidden");
       const budget = res.budget ? ` · ${res.budget.kb.toFixed(1)} KB (${res.budget.budgetStatus})` : "";
-      dom.aiAudioPreviewMeta.textContent = `${res.provider} / ${res.model} · ${res.durationSec.toFixed(1)}s${budget}`;
+      const aiAudioMetaText = `${res.provider} / ${res.model} · ${res.durationSec.toFixed(1)}s${budget}`;
+      dom.aiAudioPreviewMeta.textContent = aiAudioMetaText;
       dom.aiAudioPreviewBox.classList.remove("hidden");
       dom.aiAudioStatusHint.textContent = "音频已就绪";
+      const aiAudioStageItem: AudioStageItem = {
+        key: "mem:ai-audio",
+        title: taskLabel.slice(0, 24) || (kind === "music" ? "AI 背景音乐" : "AI 音效"),
+        dataUrl: aiAudioDataUrl,
+        durationSec: res.durationSec,
+        meta: aiAudioMetaText,
+        sourceKind: "ai-audio",
+      };
+      localState.aiAudioLastPreview = aiAudioStageItem;
+      void loadAudioIntoWaveformStage(aiAudioStageItem, { autoPlay: false, fallbackAudioEl: dom.aiAudioPreviewAudio });
+      recordMediaTask(projectId, {
+        operationId,
+        kind,
+        label: taskLabel,
+        status: "completed",
+        detail: `${res.durationSec.toFixed(1)}s`,
+      });
     } catch (err) {
-      if (isCurrent()) dom.aiAudioStatusHint.textContent = `音频任务失败：${err instanceof Error ? err.message : String(err)}`;
+      if (isCurrent()) {
+        const errMsg = err instanceof Error ? err.message : String(err);
+        dom.aiAudioStatusHint.textContent = `音频任务失败：${errMsg}`;
+        recordMediaTask(projectId, {
+          operationId,
+          kind,
+          label: taskLabel,
+          status: "failed",
+          detail: errMsg,
+        });
+      }
     } finally {
-      if (isCurrent()) setAiAudioBusy(false);
+      if (isCurrent()) {
+        setAiAudioBusy(false);
+        renderMediaTaskStrips();
+      }
     }
   }
 
@@ -2678,7 +4711,7 @@ export function createAssetsWorkshop(context: AssetsWorkshopContext) {
     const tooLong = isVoxa && length > MAX_VOXA_PROMPT_CHARS;
     dom.ai3dPromptLimit.hidden = !isVoxa;
     dom.ai3dPromptLimit.textContent = isVoxa
-      ? `Voxa 描述 ${length}/${MAX_VOXA_PROMPT_CHARS}${tooLong ? " · 超长，缩短后才能提交" : ""}`
+      ? `Voxa3D 描述 ${length}/${MAX_VOXA_PROMPT_CHARS}${tooLong ? " · 超长，缩短后才能提交" : ""}`
       : "";
     if (tooLong) dom.ai3dPromptInput.setAttribute("aria-invalid", "true");
     else dom.ai3dPromptInput.removeAttribute("aria-invalid");
@@ -2695,7 +4728,7 @@ export function createAssetsWorkshop(context: AssetsWorkshopContext) {
     dom.btnAi3dResume.disabled = busy;
   }
 
-  async function handleAi3d(resume: boolean): Promise<void> {
+  async function handleAi3d(resume: boolean, taskLabelOverride?: string): Promise<void> {
     const snap = projectState.snapshot;
     if (!snap || localState.ai3dBusy) return;
     const generate = desktop.generateModel3dAsset;
@@ -2705,8 +4738,14 @@ export function createAssetsWorkshop(context: AssetsWorkshopContext) {
       return;
     }
     const prompt = dom.ai3dPromptInput.value.trim();
+    if (!resume && !context.settings.getEffectiveMediaCapabilities().model3dAvailable) {
+      shell.showToast("请先连接 AI 3D 服务商，或切换到「免费程序化 3D」", 3400);
+      void context.settings.openAiSettingsModal("providers", undefined, { providerFilter: "model3d" });
+      return;
+    }
     if (!resume && !prompt) {
       shell.showToast("请先输入 3D 模型描述");
+      dom.ai3dPromptInput.focus();
       return;
     }
     if (!resume && syncAi3dPromptLimit()) return;
@@ -2719,28 +4758,50 @@ export function createAssetsWorkshop(context: AssetsWorkshopContext) {
     const projectSessionId = snap.projectSessionId;
     const isCurrent = workshopRequest("model3d", projectSessionId);
     const operationId = id.data;
+    const assetProfile = dom.ai3dProfileSelect.value as GlbRuntimeProfile;
+    const taskLabel = taskLabelOverride || prompt || "AI 3D 模型";
     rememberMediaOperationId(projectId, "model3d", operationId);
     dom.ai3dOperationId.value = operationId;
+    localState.mediaNotices.delete("model3d");
     setAi3dBusy(true);
+    recordMediaTask(projectId, {
+      operationId,
+      kind: "model3d",
+      label: taskLabel,
+      status: "pending",
+      assetProfile,
+    });
     dom.ai3dStatusHint.textContent = resume ? "正在读取 3D 任务结果…" : "正在生成 3D 模型…";
     try {
       const session = { projectId, projectSessionId };
-      const assetProfile = dom.ai3dProfileSelect.value as GlbRuntimeProfile;
-      const recovered = resume ? await recover!({ ...session, kind: "model3d", operationId, assetProfile }) : undefined;
+      const recovered = resume ? await recover!({ ...session, kind: "model3d", operationId, assetProfile, waitSeconds: 0 }) : undefined;
       const selected3dRef = localState.ai3dModelOverride
         ? decodeMediaModelRef(localState.ai3dModelOverride)
         : null;
       const res = recovered
         ? (recovered.kind === "model3d" ? recovered.result : null)
         : await generate!({
-            ...session, idempotencyKey: operationId, prompt, assetProfile,
+            ...session, idempotencyKey: operationId, prompt, assetProfile, waitSeconds: 0,
             ...(selected3dRef ? { providerId: selected3dRef.providerId, modelId: selected3dRef.modelId } : {}),
             targetPolycount: Number(dom.ai3dPolySelect.value) || 10000,
             texture: true, pbr: dom.ai3dPbrCheck.checked,
           });
       if (!isCurrent() || !res) return;
       if (res.outcome !== "completed") {
-        dom.ai3dStatusHint.textContent = mediaOperationStatus(res);
+        const progressPct =
+          "progressPct" in res && typeof res.progressPct === "number" && Number.isFinite(res.progressPct)
+            ? Math.max(0, Math.min(100, Math.round(res.progressPct)))
+            : undefined;
+        recordMediaTask(projectId, {
+          operationId,
+          kind: "model3d",
+          label: taskLabel,
+          status: res.outcome === "pending" ? "pending" : "failed",
+          detail: mediaOperationStatus(res),
+          assetProfile,
+          ...(progressPct !== undefined ? { progressPct } : {}),
+        });
+        showPendingMediaStatus("model3d", operationId, res);
         return;
       }
       const meta = `${res.provider} · ${res.model} · ${formatBytes(res.bytes)}`;
@@ -2763,11 +4824,56 @@ export function createAssetsWorkshop(context: AssetsWorkshopContext) {
       } else {
         dom.ai3dStatusHint.textContent = `3D 模型已生成（${meta}）${res.readinessUnavailable ? " · 无法确认导入条件" : ""}`;
       }
-      openGlbLightbox(resume ? "AI 3D" : `AI 3D · ${prompt.slice(0, 28)}`, meta, `data:model/gltf-binary;base64,${res.glbBase64}`);
+      const glbDataUrl = `data:model/gltf-binary;base64,${res.glbBase64}`;
+      const modelTitle = resume ? taskLabel.slice(0, 24) : prompt.slice(0, 28);
+      const providerLabel = /voxa/i.test(res.provider) ? "Voxa3D" : res.provider;
+      localState.ai3dLastPreview = {
+        title: modelTitle,
+        meta,
+        glbDataUrl,
+        bytes: res.bytes,
+        prompt: taskLabel,
+        operationId,
+        providerLabel,
+      };
+      recordMediaTask(projectId, {
+        operationId,
+        kind: "model3d",
+        label: taskLabel,
+        status: "completed",
+        detail: formatBytes(res.bytes),
+        assetProfile,
+        progressPct: 100,
+        providerLabel,
+      });
+      loadModelIntoInlineViewport({
+        key: "mem:ai3d",
+        title: modelTitle,
+        glbDataUrl,
+        bytes: res.bytes,
+        promptHint: taskLabel,
+        operationId,
+        metaFallback: meta,
+      });
+      shell.showToast("3D 模型已就绪，点击「添加到对话」即可带入对话接入场景", 3000);
     } catch (err) {
-      if (isCurrent()) dom.ai3dStatusHint.textContent = `3D 任务失败：${err instanceof Error ? err.message : String(err)}`;
+      if (isCurrent()) {
+        const errMsg = err instanceof Error ? err.message : String(err);
+        dom.ai3dStatusHint.textContent = `3D 任务失败：${errMsg}`;
+        recordMediaTask(projectId, {
+          operationId,
+          kind: "model3d",
+          label: taskLabel,
+          status: "failed",
+          detail: errMsg,
+          assetProfile,
+        });
+      }
     } finally {
-      if (isCurrent()) setAi3dBusy(false);
+      if (isCurrent()) {
+        setAi3dBusy(false);
+        renderMediaTaskStrips();
+      }
     }
   }
 
@@ -2957,6 +5063,7 @@ export function createAssetsWorkshop(context: AssetsWorkshopContext) {
   }
 
   function selectVisualCategory(): void {
+    localState.assetsCategoryProjectSessionId = getAssetsCategorySessionKey();
     localState.assetsCategory = "visual";
   }
 

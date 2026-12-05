@@ -415,7 +415,7 @@ it("completes a creator journey through the built Workbench using Chromium UI an
     await page.goto(WORKBENCH_ORIGIN);
 
     const welcome = page.locator("#welcome-overlay");
-    const heading = welcome.getByRole("heading", { name: "先玩一分钟，亲手改一处" });
+    const heading = welcome.getByRole("heading", { name: "今天想做什么游戏？" });
     const quickPlay = welcome.locator('[data-quick-skeleton="sunlit-cove"] .welcome-quick-play-cta');
     await heading.waitFor();
     const [welcomeBounds, titleBounds, quickBounds] = await Promise.all(
@@ -508,9 +508,10 @@ it("completes a creator journey through the built Workbench using Chromium UI an
     expect(activity.filter((call) => call.kind === "turn")).toHaveLength(0);
 
     await blocked.getByRole("button", { name: "连接 AI 引擎" }).click();
-    await page.locator('[data-agent-engine="codex-cli"]').click();
+    await page.locator('[data-overview-engine="codex-cli"]').click();
     await page.locator("#chk-codex-enabled").check();
-    await page.getByRole("button", { name: "保存并使用本机 Codex", exact: true }).click();
+    await expect.poll(() => page.locator("#btn-agent-set-default").textContent()).toContain("当前默认引擎");
+    await page.locator("#btn-ai-save-apply").click();
     await page.locator("#ai-settings-modal").waitFor({ state: "hidden" });
     expect(await composer.inputValue()).toBe(PROMPT);
     expect(await attachment.getAttribute("src")).toBe(retainedImage);
@@ -622,10 +623,10 @@ it("completes a creator journey through the built Workbench using Chromium UI an
     await more.click();
     await page.locator("#btn-console-toggle").press("Enter");
 
-    await page.getByRole("button", { name: "选元素", exact: true }).click();
+    await page.getByRole("button", { name: "指点画面", exact: true }).click();
     await page.locator("#pick-overlay").click();
     await expect.poll(() => page.locator("#selection-chip-text").textContent()).toBe("已选中：Boat (hero-boat)");
-    await page.getByRole("button", { name: "调手感", exact: true }).click();
+    await page.locator("#btn-sel-tune").click();
     const tuningTarget = page.locator("#full-tune-list .creator-target-focus:focus");
     await tuningTarget.getByText("舵向灵敏度", { exact: true }).waitFor();
     await page.locator('[data-tab="game"]').click();
@@ -759,7 +760,7 @@ it("starts the original AI turn once when a connected creator submits a brief", 
     await page.locator("#btn-welcome-new").click();
     const prompt = "做一个小型 3D 雕塑工作室";
     await page.locator("#inp-new-proj-prompt").fill(prompt);
-    await page.getByRole("button", { name: "创建并开始创作", exact: true }).click();
+    await page.getByRole("button", { name: "创建并开始生成", exact: true }).click();
     await expect.poll(() => activity.filter(c => c.kind === "turn").map(c => c.request.prompt)).toEqual([prompt]);
     expect(activity.find(c => c.kind === "create")?.request).toMatchObject({ engineId: "three-3d", skeletonId: "blank", initialPrompt: prompt });
     await page.locator(".proof-line:not(.rev-diff-btn)").first().click();

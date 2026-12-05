@@ -193,7 +193,7 @@ describe("ui-mode: Creator Mode vs Developer Mode", () => {
     expect(controller.isDeveloperMode()).toBe(false);
     expect(rootDataset.uiMode).toBe("creator");
     expect(bodyDataset.uiMode).toBe("creator");
-    expect(button.textContent).toBe("创作模式");
+    expect(button.textContent).toBe("创作");
     expect(button.attrs.get("aria-pressed")).toBe("false");
     expect(button.classes.has("is-developer")).toBe(false);
     expect(storage.getItem(UI_MODE_STORAGE_KEY)).toBeNull();
@@ -205,7 +205,7 @@ describe("ui-mode: Creator Mode vs Developer Mode", () => {
     expect(controller.isDeveloperMode()).toBe(true);
     expect(rootDataset.uiMode).toBe("developer");
     expect(bodyDataset.uiMode).toBe("developer");
-    expect(button.textContent).toBe("开发者模式");
+    expect(button.textContent).toBe("开发");
     expect(button.attrs.get("aria-pressed")).toBe("true");
     expect(button.classes.has("is-developer")).toBe(true);
     expect(storage.getItem(UI_MODE_STORAGE_KEY)).toBe("developer");
@@ -226,7 +226,7 @@ describe("ui-mode: Creator Mode vs Developer Mode", () => {
     expect(controller.getMode()).toBe("creator");
     expect(onSwitchToSafeTab).toHaveBeenCalledWith("game");
     expect(activeTab).toBe("game");
-    expect(button.textContent).toBe("创作模式");
+    expect(button.textContent).toBe("创作");
     expect(button.attrs.get("aria-pressed")).toBe("false");
 
     // Also switches away from diff tab

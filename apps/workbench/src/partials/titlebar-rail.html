@@ -3,23 +3,45 @@
   <div class="tb-left">
     <button class="proj-trigger" id="btn-open-project-top" title="管理与切换全部项目">
       <span id="top-project-name">Press Make</span>
-      <span class="proj-engine" id="top-project-engine">Phaser 2D</span>
+      <span class="proj-engine" id="top-project-engine" data-dev-only="true">Phaser 2D</span>
     </button>
-    <span class="state-pill" id="stage-state-pill">
+    <button class="quiet-btn tb-ver-pill" id="verBtn" title="版本历史与一键撤销" disabled>
+      <span class="status-dot is-clean hidden" id="verBtnDot"></span>
+      <span id="verBtnLabel">v0</span>
+    </button>
+    <span class="state-pill" id="stage-state-pill" data-dev-only="true">
       <span class="status-dot" id="stage-state-dot"></span>
       <span id="stage-state-text">准备就绪</span>
     </span>
   </div>
 
+  <div class="tb-center">
+    <div class="tabs tb-stage-tabs" id="stage-tabs">
+      <button class="tab active" data-tab="game">试玩</button>
+      <button class="tab" data-tab="tuning">调手感</button>
+      <button class="tab" data-tab="assets">素材</button>
+      <button class="tab" data-tab="code" data-dev-only="true">代码</button>
+      <button class="tab" data-tab="diff" data-dev-only="true">变更</button>
+    </div>
+  </div>
+
   <div class="tb-right">
-    <button class="quiet-btn" id="btn-theme-toggle" title="切换暗色 / 暖白主题">暖白</button>
-    <button class="quiet-btn ui-mode-toggle-btn" id="btn-ui-mode-toggle" type="button" title="切换极简创作模式 / 开发者模式（⌘⇧D）">创作模式</button>
-    <button class="quiet-btn" id="verBtn" title="版本历史与一键撤销" disabled>
-      <span class="status-dot" id="verBtnDot"></span>
-      <span id="verBtnLabel">v0</span>
+    <button class="quiet-btn tb-pick-btn" id="btn-pick-mode" title="单击选元素，或在画布上切换画圈标注" disabled>
+      <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+        <circle cx="8" cy="8" r="4.6" />
+        <path d="M8 1.8v1.6M8 12.6v1.6M1.8 8h1.6M12.6 8h1.6" />
+      </svg>
+      <span>指点画面</span>
     </button>
-    <button class="primary-btn" id="btn-export-zip" title="分享在线试玩链接、手机扫码或导出游戏" disabled>
-      分享 / 发布 ▾
+    <button class="icon-btn tb-icon-btn" id="btn-theme-toggle" type="button" title="切换暖白主题" aria-label="切换暖白主题">
+      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <circle cx="12" cy="12" r="4.2" />
+        <path d="M12 2.5v2.2M12 19.3v2.2M4.9 4.9l1.6 1.6M17.5 17.5l1.6 1.6M2.5 12h2.2M19.3 12h2.2M4.9 19.1l1.6-1.6M17.5 6.5l1.6-1.6" />
+      </svg>
+    </button>
+    <button class="quiet-btn ui-mode-toggle-btn tb-mode-btn" id="btn-ui-mode-toggle" type="button" title="切换极简创作模式 / 开发者模式（⌘⇧D）">创作</button>
+    <button class="primary-btn tb-publish-btn" id="btn-export-zip" title="分享在线试玩链接、手机扫码或导出游戏" disabled>
+      发布
     </button>
   </div>
 </header>
@@ -30,25 +52,12 @@
   <aside class="rail">
     <div class="rail-top">
       <button class="rail-brand-btn" id="btn-rail-home" type="button" title="返回开始界面（首页）">
-        <svg class="brand-mark" viewBox="0 0 128 128" fill="none" aria-label="Press Make">
-          <defs>
-            <linearGradient id="pm-sh" x1="14" y1="6" x2="114" y2="122" gradientUnits="userSpaceOnUse">
-              <stop offset="0%" stop-color="#FFE047" />
-              <stop offset="55%" stop-color="#FFD026" />
-              <stop offset="100%" stop-color="#F0AC00" />
-            </linearGradient>
-          </defs>
-          <rect x="4" y="4" width="120" height="120" rx="28" fill="url(#pm-sh)" />
-          <rect x="5.5" y="5.5" width="117" height="117" rx="26.5" stroke="#14151A" stroke-width="3" />
-          <g transform="rotate(-14 64 64)">
-            <rect x="16" y="39" width="96" height="45" rx="22.5" fill="#181A20" />
-            <path d="M38 52.3C38 50.1 40.3 48.8 42.1 50L56.8 59.4C58.4 60.4 58.4 62.6 56.8 63.6L42.1 73C40.3 74.2 38 72.9 38 70.7V52.3Z" fill="#FFD633" />
-            <rect x="78.5" y="49.5" width="6.5" height="24" rx="2.6" fill="#FF5333" />
-            <rect x="69.75" y="58.25" width="24" height="6.5" rx="2.6" fill="#FF5333" />
-          </g>
+        <svg class="brand-mark brand-mark-mono" viewBox="0 0 32 32" fill="none" aria-label="Press Make">
+          <rect x="1.5" y="1.5" width="29" height="29" rx="8" fill="var(--pm-surface-2)" stroke="var(--pm-line-strong)" stroke-width="1.2" />
+          <path d="M11.5 10.2C11.5 9.2 12.6 8.6 13.4 9.1L22.2 14.9C22.9 15.4 22.9 16.6 22.2 17.1L13.4 22.9C12.6 23.4 11.5 22.8 11.5 21.8V10.2Z" fill="var(--pm-text)" />
         </svg>
       </button>
-      <button class="rail-icon rail-hub-btn" id="btn-rail-hub" title="全部项目（预览、新建、重命名、删除）">
+      <button class="rail-icon rail-hub-btn" id="btn-rail-hub" data-dev-only="true" title="全部项目（预览、新建、重命名、删除）">
         <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
           <rect x="2" y="2" width="5" height="5" rx="1.2" />
           <rect x="9" y="2" width="5" height="5" rx="1.2" />
@@ -61,10 +70,17 @@
     </div>
 
     <div class="rail-bottom">
-      <button class="rail-icon" id="btn-rail-ai-settings" title="设置（AI Agent、服务商与本地引擎）">
-        <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
-          <path d="M8 2.2l1.2 2.9 2.9 1.2-2.9 1.2L8 10.4 6.8 7.5 3.9 6.3l2.9-1.2L8 2.2z" />
-          <path d="M12.2 10.6l.6 1.4 1.4.6-1.4.6-.6 1.4-.6-1.4-1.4-.6 1.4-.6.6-1.4z" />
+      <button class="rail-icon" id="btn-rail-ai-settings" type="button" title="设置（AI 模型、服务商与偏好 · ⌘,）" aria-label="设置">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="12" cy="12" r="3" />
+          <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
+        </svg>
+      </button>
+      <button class="rail-icon" id="btn-rail-help" type="button" title="快捷键与使用帮助（⌘/）" aria-label="快捷键与使用帮助（⌘/）">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="12" cy="12" r="9.5" />
+          <path d="M9.4 9.5a2.7 2.7 0 0 1 5.2.9c0 1.8-2.6 2.3-2.6 3.9" />
+          <circle cx="12" cy="17.2" r="0.7" fill="currentColor" stroke="none" />
         </svg>
       </button>
       <button class="rail-icon" id="btn-rail-open" data-dev-only="true" title="打开本地项目文件夹">

@@ -7,11 +7,160 @@ import type { TurnExecutionResult } from "./types.js";
 
 type TuningPanelContext = Pick<WorkbenchAppContext,
   "assets" | "desktop" | "dom" | "preview" | "projects" | "revisions" | "shell" | "stage"
-  | "state" | "stream" | "turns"
+  | "state" | "stream" | "turns" | "uiMode"
 >;
+
+const TUNING_FLOATING_STORAGE_KEY = "pressmake.tuningFloatingMode";
 
 export function createTuningPanel(context: TuningPanelContext) {
   const { dom, desktop, stage, shell, state } = context;
+
+  let userOpenedAdvDetails = false;
+  let syncingAdvDetails = false;
+
+  let userFloatingPreference: boolean | null = (() => {
+    try {
+      const raw = window.localStorage.getItem(TUNING_FLOATING_STORAGE_KEY);
+      if (raw === "true") return true;
+      if (raw === "false") return false;
+    } catch {
+      // Ignore storage access restrictions.
+    }
+    return null;
+  })();
+
+  function isFloatingTuningEnabled(): boolean {
+    if (userFloatingPreference !== null) return userFloatingPreference;
+    return context.uiMode ? context.uiMode.isCreatorMode() : document.documentElement.dataset.uiMode !== "developer";
+  }
+
+  function syncTuningBridgeHints(): void {
+    const inAb = Boolean(stage.getAbState()?.active);
+    const snap = projectState.snapshot;
+    const syncPending = shell.isSyncPendingSnapshot(snap);
+    const bridgeMode = stage.getBridgeMode();
+    const subEl = document.querySelector<HTMLElement>("#view-tuning .tuning-full-only-sub");
+    if (inAb) {
+      dom.tuningFootHint.textContent = "版本对比中：已锁定参数与视口，退出对比后恢复编辑";
+      if (subEl) subEl.textContent = "版本对比中：已锁定参数，退出对比后恢复编辑";
+    } else if (stageState.aiPreviewPending) {
+      const hint = `试玩 v${snap?.pointers.previewRev} 后可继续调参`;
+      dom.tuningFootHint.textContent = hint;
+      if (subEl) subEl.textContent = hint;
+    } else if (syncPending) {
+      const hint = "工作区同步尚未完成，重新打开项目即可自动恢复";
+      dom.tuningFootHint.textContent = hint;
+      if (subEl) subEl.textContent = hint;
+    } else if (bridgeMode === "connected") {
+      const hint = "拖动即时热调，满意后保存为新版本";
+      dom.tuningFootHint.textContent = hint;
+      if (subEl) subEl.textContent = hint;
+    } else {
+      const hint = "当前版本暂不支持热调，修改后点保存生成新版本";
+      dom.tuningFootHint.textContent = hint;
+      if (subEl) subEl.textContent = hint;
+    }
+  }
+
+  function clearFloatingTuningInlineStyles(viewTuning: HTMLElement | null): void {
+    if (!viewTuning) return;
+    viewTuning.style.top = "";
+    viewTuning.style.right = "";
+    viewTuning.style.maxHeight = "";
+  }
+
+  function alignFloatingTuningToFrame(): void {
+    const viewTuning = document.getElementById("view-tuning");
+    if (
+      !viewTuning ||
+      !viewTuning.classList.contains("tuning-floating-drawer") ||
+      viewTuning.classList.contains("is-tuning-docked")
+    ) {
+      clearFloatingTuningInlineStyles(viewTuning);
+      return;
+    }
+    const paneRect = dom.stagePane.getBoundingClientRect();
+    const frameRect = dom.stageFrameBox.getBoundingClientRect();
+    if (frameRect.width >= 160 && frameRect.height >= 160 && paneRect.width >= 160) {
+      const topInset = Math.max(12, Math.round(frameRect.top - paneRect.top + 12));
+      const rightInset = Math.max(12, Math.round(paneRect.right - frameRect.right + 12));
+      const maxH = Math.max(220, Math.round(frameRect.height - 24));
+      viewTuning.style.top = `${topInset}px`;
+      viewTuning.style.right = `${rightInset}px`;
+      viewTuning.style.maxHeight = `${maxH}px`;
+    }
+  }
+
+  function syncFloatingTuningLayout(): void {
+    const viewTuning = document.getElementById("view-tuning");
+    const viewGame = document.getElementById("view-game");
+    const btnToggle = document.getElementById("btn-tuning-float-toggle") as HTMLButtonElement | null;
+    const btnClose = document.getElementById("btn-tuning-float-close") as HTMLButtonElement | null;
+    const activeTab = dom.stagePane.dataset.activeTab;
+    const isTuningTab = activeTab === "tuning";
+    const hasProject = Boolean(projectState.snapshot);
+    const inAbCompare = Boolean(stage.getAbState()?.active);
+    const floatingEnabled = isFloatingTuningEnabled();
+    const activeFloating = isTuningTab && hasProject && floatingEnabled && !inAbCompare;
+    const isWideDesktop = typeof window !== "undefined" ? window.innerWidth >= 1080 : true;
+    const isMobilePreset = dom.stageFrameBox.dataset.stagePreset === "mobile-9x16";
+    const isDocked = activeFloating && isWideDesktop && !isMobilePreset;
+    const isOverlay = activeFloating && !isDocked;
+
+    viewTuning?.classList.toggle("tuning-floating-drawer", activeFloating);
+    viewTuning?.classList.toggle("is-tuning-docked", isDocked);
+    viewTuning?.classList.toggle("is-tuning-overlay", isOverlay);
+    dom.stagePane.classList.toggle("is-tuning-floating", activeFloating);
+    dom.stagePane.classList.toggle("is-tuning-docked", isDocked);
+    dom.stagePane.classList.toggle("is-tuning-overlay", isOverlay);
+
+    if (activeFloating) {
+      viewGame?.classList.add("active");
+      context.preview.resumeDeferredMount();
+      if (isDocked) {
+        clearFloatingTuningInlineStyles(viewTuning);
+      } else {
+        alignFloatingTuningToFrame();
+        window.requestAnimationFrame(() => alignFloatingTuningToFrame());
+      }
+    } else if (isTuningTab) {
+      viewGame?.classList.remove("active");
+      clearFloatingTuningInlineStyles(viewTuning);
+    } else {
+      clearFloatingTuningInlineStyles(viewTuning);
+    }
+
+    if (btnToggle) {
+      btnToggle.disabled = inAbCompare;
+      btnToggle.classList.toggle("active", floatingEnabled && !inAbCompare);
+      btnToggle.textContent = inAbCompare ? "A/B 对比全页" : floatingEnabled ? "全页显示" : "边玩边调";
+      btnToggle.title = inAbCompare
+        ? "A/B 版本对比期间参数为只读，已自动切换为全页参数视图"
+        : floatingEnabled
+          ? "当前为边玩边调视图，点击切换为全屏参数视图"
+          : "开启边玩边调视图，在实时试玩画面右侧直接拖动手感滑条";
+    }
+    if (btnClose) {
+      btnClose.classList.toggle("hidden", !activeFloating);
+      btnClose.textContent = "×";
+      btnClose.setAttribute("aria-label", "关闭实时调手感");
+    }
+    const advDetails = document.getElementById("tuning-adv-details") as HTMLDetailsElement | null;
+    if (advDetails && activeFloating && !userOpenedAdvDetails && advDetails.dataset.userOpened !== "true" && advDetails.open) {
+      syncingAdvDetails = true;
+      advDetails.open = false;
+      syncingAdvDetails = false;
+    }
+    const tuningTabBtn = dom.stageTabs.querySelector<HTMLButtonElement>('[data-tab="tuning"]');
+    tuningTabBtn?.classList.toggle("has-draft", !inAbCompare && tuningState.dirtyKeys.size > 0);
+    dom.btnFullReset.textContent = "还原";
+    syncTuningBridgeHints();
+    const curSaveText = dom.btnFullSave.textContent?.trim() ?? "";
+    if (!curSaveText || curSaveText === "保存参数" || curSaveText === "保存版本") {
+      const nextRevNum = Math.max(0, ...(projectState.snapshot?.revisions.map((r) => r.revision) ?? [])) + 1;
+      dom.btnFullSave.textContent = !inAbCompare && tuningState.dirtyKeys.size > 0 ? `保存为 v${nextRevNum}` : "保存参数";
+    }
+  }
 
   const {
     project: projectState,
@@ -197,12 +346,15 @@ export function createTuningPanel(context: TuningPanelContext) {
   }
 
   function renderTuningPanel(): void {
+    syncFloatingTuningLayout();
     dom.fullTuneList.innerHTML = "";
     const specs = projectState.snapshot?.config?.specs ?? [];
     if (specs.length === 0) {
       const p = document.createElement("p");
       p.className = "agent-muted";
-      p.textContent = "打开或创建项目后即可热调全部手感与关卡参数。";
+      p.textContent = projectState.snapshot
+        ? "当前版本暂未暴露可调参数，可直接在左侧对话让 AI 为角色速度、难度或物理手感添加滑条。"
+        : "打开或创建项目后即可热调全部手感与关卡参数。";
       dom.fullTuneList.appendChild(p);
       renderGuardrailsSection();
       return;
@@ -243,14 +395,23 @@ export function createTuningPanel(context: TuningPanelContext) {
         const slider = document.createElement("input");
         slider.className = "tune-slider";
         slider.type = "range";
-        slider.min = String(spec.min ?? 0);
-        slider.max = String(spec.max ?? 100);
+        const minVal = spec.min ?? 0;
+        const maxVal = spec.max ?? 100;
+        slider.min = String(minVal);
+        slider.max = String(maxVal);
         slider.step = String(spec.step ?? 0.1);
         slider.value = String(curVal);
+        const setSliderFill = (v: number) => {
+          const span = maxVal - minVal;
+          const pct = span > 0 ? Math.max(0, Math.min(100, ((v - minVal) / span) * 100)) : 0;
+          slider.style.setProperty("--slider-pct", `${pct.toFixed(1)}%`);
+        };
+        setSliderFill(Number(curVal));
         slider.disabled = disabled;
         slider.dataset.tuneKey = spec.key;
         slider.addEventListener("input", () => {
           const nextNum = Number(slider.value);
+          setSliderFill(nextNum);
           valSpan.textContent = formatSpecValue(nextNum, spec.unit);
           void handleLiveParamChange(spec.key, nextNum);
         });
@@ -510,7 +671,11 @@ export function createTuningPanel(context: TuningPanelContext) {
     const snap = projectState.snapshot;
     if (!snap?.constraints || projectState.projectSwitching || shell.isAnyWriteRunning() || shell.isSyncPendingSnapshot(snap) ||
         (snap.pointers.previewRev === null && customInstructions === undefined)) return;
+    const origSessionId = snap.projectSessionId;
     const turnToken = makeTurnToken("rules");
+    const isCurrent = () =>
+      projectState.snapshot?.projectSessionId === origSessionId &&
+      turnState.activeTurnToken === turnToken;
     turnState.isMutatingTurn = true;
     turnState.activeTurnToken = turnToken;
     turnState.activeTurnPhase =
@@ -520,14 +685,16 @@ export function createTuningPanel(context: TuningPanelContext) {
     try {
       const res = await desktop.updateLockedRules({
         projectId: snap.project.projectId,
-        projectSessionId: snap.projectSessionId,
+        projectSessionId: origSessionId,
         lockedRules,
         ...(customInstructions !== undefined ? { customInstructions } : {}),
         expectedRevision: snap.pointers.previewRev ?? 0,
         expectedCasVersion: snap.pointers.casVersion,
         turnToken,
       });
-      await context.projects.refreshSnapshot(snap.projectSessionId);
+      if (!isCurrent()) return;
+      await context.projects.refreshSnapshot(origSessionId);
+      if (!isCurrent()) return;
       renderTuningPanel();
       context.revisions.renderVersionPopover();
       if (res.workspaceSyncPending) {
@@ -542,17 +709,68 @@ export function createTuningPanel(context: TuningPanelContext) {
         shell.showToast(`更新护栏失败：${res.errorMessage ?? "未知错误"}`);
       }
     } catch (err) {
-      shell.showToast(`更新护栏失败：${err instanceof Error ? err.message : String(err)}`);
+      if (isCurrent()) {
+        shell.showToast(`更新护栏失败：${err instanceof Error ? err.message : String(err)}`);
+      }
     } finally {
-      turnState.isMutatingTurn = false;
-      turnState.activeTurnToken = null;
-      turnState.activeTurnPhase = null;
-      shell.updateStatusChrome();
-      renderTuningPanel();
+      const wasCurrent = turnState.activeTurnToken === turnToken;
+      if (wasCurrent) {
+        turnState.isMutatingTurn = false;
+        turnState.activeTurnToken = null;
+        turnState.activeTurnPhase = null;
+        shell.updateStatusChrome();
+      }
+      if (projectState.snapshot?.projectSessionId === origSessionId) {
+        renderTuningPanel();
+      }
+      if (wasCurrent) {
+        context.turns.drainPromptQueueIfIdle();
+      }
     }
   }
 
   function bindEvents(): void {
+    const stageTabObserver = new MutationObserver(() => {
+      syncFloatingTuningLayout();
+    });
+    stageTabObserver.observe(dom.stagePane, {
+      attributes: true,
+      attributeFilter: ["data-active-tab", "data-has-project"],
+    });
+    stageTabObserver.observe(dom.stageFrameBox, {
+      attributes: true,
+      attributeFilter: ["data-stage-preset"],
+    });
+    context.uiMode?.subscribe(() => {
+      syncFloatingTuningLayout();
+    });
+    document.getElementById("btn-tuning-float-toggle")?.addEventListener("click", () => {
+      const next = !isFloatingTuningEnabled();
+      userFloatingPreference = next;
+      try {
+        window.localStorage.setItem(TUNING_FLOATING_STORAGE_KEY, String(next));
+      } catch {
+        // Ignore storage errors.
+      }
+      syncFloatingTuningLayout();
+      shell.showToast(next ? "已开启「边玩边调」悬浮抽屉" : "已切换为全屏手感参数视图", 2000);
+    });
+    document.getElementById("btn-tuning-float-close")?.addEventListener("click", () => {
+      shell.setActiveTab("game");
+    });
+    const advDetails = document.getElementById("tuning-adv-details") as HTMLDetailsElement | null;
+    advDetails?.addEventListener("toggle", () => {
+      if (syncingAdvDetails) return;
+      userOpenedAdvDetails = advDetails.open;
+      advDetails.dataset.userOpened = advDetails.open ? "true" : "false";
+    });
+    if (typeof ResizeObserver !== "undefined") {
+      const stageResizeObserver = new ResizeObserver(() => alignFloatingTuningToFrame());
+      stageResizeObserver.observe(dom.stageFrameBox);
+      stageResizeObserver.observe(dom.stagePane);
+    }
+    window.addEventListener("resize", () => syncFloatingTuningLayout());
+    syncFloatingTuningLayout();
     dom.btnQuickReset.addEventListener("click", () => void handleResetDraft());
     dom.btnFullReset.addEventListener("click", () => void handleResetDraft());
     dom.btnQuickSave.addEventListener("click", () => void handleSaveTuning());
@@ -609,5 +827,6 @@ export function createTuningPanel(context: TuningPanelContext) {
     renderTuningPanel,
     setDraftParam,
     syncDraftFromSnapshot,
+    syncFloatingTuningLayout,
   };
 }
