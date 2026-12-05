@@ -1,6 +1,18 @@
 import { defineConfig } from "vitest/config";
 
-const isWindowsCi = Boolean(process.env.CI) && process.platform === "win32";
+const isCi = Boolean(process.env.CI);
+const isWindowsCi = isCi && process.platform === "win32";
+const envMaxWorkers = Number(process.env.PRESSMAKE_VITEST_MAX_WORKERS);
+// Cap concurrent workers so multiple headless Chromium/WebGL suites do not starve
+// frame rendering on CI VMs or multi-core local runs (e.g. studio-host visual gates).
+const maxWorkers =
+  Number.isInteger(envMaxWorkers) && envMaxWorkers > 0
+    ? envMaxWorkers
+    : isWindowsCi
+      ? 1
+      : isCi
+        ? 2
+        : 4;
 
 export default defineConfig({
   test: {
@@ -12,7 +24,8 @@ export default defineConfig({
     ],
     environment: "node",
     testTimeout: 30_000,
-    // Prevent 6 concurrent headless Chromium browsers from starving 2-core software-rendered Windows CI VMs
+    maxWorkers,
+    // Prevent concurrent headless Chromium browsers from starving 2-core software-rendered Windows CI VMs
     ...(isWindowsCi ? { fileParallelism: false } : {}),
   },
 });

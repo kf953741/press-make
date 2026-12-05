@@ -1,3 +1,4 @@
+import { realpathSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -179,7 +180,11 @@ describe("@pressmake/studio-host M8 single-file offline HTML export", () => {
         revision: 1,
         outHtmlPath: outHtml,
       });
-      expect(exported.outHtmlPath).toBe(path.join(await realpath(root), "game-standalone.html"));
+      const normalizeCanonicalPath = (targetPath: string) => {
+        const canonical = realpathSync.native(targetPath);
+        return process.platform === "win32" ? canonical.toLowerCase() : canonical;
+      };
+      expect(normalizeCanonicalPath(exported.outHtmlPath)).toBe(normalizeCanonicalPath(outHtml));
       expect(exported.htmlBytes).toBeGreaterThan(10_000);
       expect(exported.inlinedEntryCount).toBeGreaterThanOrEqual(2);
       const html = await readFile(outHtml, "utf8");

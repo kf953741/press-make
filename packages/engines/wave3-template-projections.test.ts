@@ -28,7 +28,7 @@ beforeAll(async () => {
 });
 afterAll(async () => { await browser?.close(); });
 
-it.each([
+it.for([
   { template: "sunlit-cove", actor: "hero-sailboat", adapter: phaser },
   { template: "cozy-garden", actor: "scene-root", adapter: phaser },
   { template: "neon-survivor", actor: "hero-drone", adapter: phaser },
@@ -68,7 +68,7 @@ it.each([
         body: await readFile(path.join(out, entryFile.path)),
       });
     });
-    await page.goto(`${ORIGIN}/host`);
+    await page.goto(`${ORIGIN}/host`, { timeout: 60_000 });
     const frame = page.frame({ url: new RegExp(`/${entry}\\?`) })!;
     const projection = await frame.evaluate((nonce: string) => new Promise<unknown>((resolve, reject) => {
       let receiving: MessagePort | null = null;

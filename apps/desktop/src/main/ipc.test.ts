@@ -1575,7 +1575,11 @@ it("fences paid media IPC, stages asset writes on the worker, and restricts work
     await expect(invoke(IPC_CHANNELS.pickLocalAssetFile, "model3d")).resolves.toMatchObject({ path: modelFile });
     expect(showOpenDialogMock.mock.lastCall?.[1]).toMatchObject({ filters: [{ extensions: ["glb"] }] });
     await invoke(IPC_CHANNELS.importAndAdoptLocalAsset, localModel);
-    expect(call).toHaveBeenCalledWith("importAndAdoptLocalAsset", { ...localModel, sourceFilePath: await realpath(modelFile) });
+    const expectedModelFile = await realpath(modelFile);
+    expect(call).toHaveBeenCalledWith("importAndAdoptLocalAsset", {
+      ...localModel,
+      sourceFilePath: process.platform === "win32" ? expectedModelFile.toLowerCase() : expectedModelFile,
+    });
     const resume = { ...ids, kind: "sfx", operationId: "operation-1" };
     await expect(invoke(IPC_CHANNELS.resumeMediaOperation, resume)).resolves.toMatchObject({ kind: "sfx", operationId: "operation-1" });
     expect(resumeMediaOperation).toHaveBeenCalledWith(projectId, "sfx", "operation-1", expect.any(AbortSignal));

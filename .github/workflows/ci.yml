@@ -32,14 +32,95 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  test-and-package:
-    name: Build, Gates & Packaged Smoke (${{ matrix.label }})
+  plan:
+    name: Plan CI Matrix
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      platforms: ${{ steps.matrix.outputs.platforms }}
+      browser_shards: ${{ steps.matrix.outputs.browser_shards }}
+    steps:
+      - name: Compute platform and browser-shard matrices
+        id: matrix
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REF_STR: ${{ github.ref }}
+          RUN_ALL: ${{ inputs.run_all_platforms == true }}
+          INC_MAC: ${{ inputs.include_macos == true }}
+          INC_WIN_ARM64: ${{ inputs.include_win_arm64 == true }}
+        run: |
+          node -e '
+            const fs = require("fs");
+            const ref = process.env.GITHUB_REF_STR || "";
+            const isDispatch = process.env.EVENT_NAME === "workflow_dispatch";
+            const runAll = isDispatch && process.env.RUN_ALL === "true";
+            const incMac = ref.startsWith("refs/tags/v") || ref.startsWith("refs/tags/mac") || runAll || (isDispatch && process.env.INC_MAC === "true");
+            const incWinArm64 = ref.startsWith("refs/tags/v") || ref.startsWith("refs/tags/win-arm64") || runAll || (isDispatch && process.env.INC_WIN_ARM64 === "true");
+
+            const platforms = [];
+            if (incMac) platforms.push({ label: "macOS arm64", os: "macos-latest", platform: "macos" });
+            platforms.push({ label: "Windows x64", os: "windows-latest", platform: "windows" });
+            if (incWinArm64) platforms.push({ label: "Windows arm64", os: "windows-11-arm", platform: "windows" });
+
+            const shards = [
+              { shard: "host-core", script: "test:ci:host-core" },
+              { shard: "host-templates", script: "test:ci:host-templates" },
+              { shard: "playtest-core", script: "test:ci:playtest-core" },
+              { shard: "workbench-cli", script: "test:ci:workbench-cli" },
+            ];
+            const browserShards = platforms.flatMap((p) => shards.map((s) => ({ ...p, ...s })));
+
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, `platforms=${JSON.stringify(platforms)}\n`);
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, `browser_shards=${JSON.stringify(browserShards)}\n`);
+          '
+
+  unit-and-typecheck:
+    name: Build, Typecheck & Unit (${{ matrix.label }})
+    needs: plan
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 35
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ fromJSON((startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && (inputs.run_all_platforms || (inputs.include_macos && inputs.include_win_arm64)))) && '[{"label":"macOS arm64","os":"macos-latest","platform":"macos"},{"label":"Windows x64","os":"windows-latest","platform":"windows"},{"label":"Windows arm64","os":"windows-11-arm","platform":"windows"}]' || ((startsWith(github.ref, 'refs/tags/mac') || (github.event_name == 'workflow_dispatch' && inputs.include_macos)) && '[{"label":"macOS arm64","os":"macos-latest","platform":"macos"},{"label":"Windows x64","os":"windows-latest","platform":"windows"}]' || ((startsWith(github.ref, 'refs/tags/win-arm64') || (github.event_name == 'workflow_dispatch' && inputs.include_win_arm64)) && '[{"label":"Windows x64","os":"windows-latest","platform":"windows"},{"label":"Windows arm64","os":"windows-11-arm","platform":"windows"}]' || '[{"label":"Windows x64","os":"windows-latest","platform":"windows"}]'))) }}
+        include: ${{ fromJSON(needs.plan.outputs.platforms) }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10.33.0
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22.23.3"
+          architecture: ${{ runner.arch == 'ARM64' && 'arm64' || 'x64' }}
+          cache: pnpm
+
+      - name: Install frozen dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build all packages
+        run: pnpm build
+
+      - name: Typecheck all packages
+        run: pnpm typecheck
+
+      - name: Run fast unit, core, agent, desktop & script tests
+        run: pnpm test:unit
+
+  browser-gates:
+    name: Browser Gates (${{ matrix.label }} · ${{ matrix.shard }})
+    needs: plan
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.browser_shards) }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -72,11 +153,39 @@ jobs:
       - name: Build all packages
         run: pnpm build
 
-      - name: Typecheck all packages
-        run: pnpm typecheck
+      - name: Run browser gate shard (${{ matrix.shard }})
+        run: pnpm run ${{ matrix.script }}
 
-      - name: Run full unit, core, playtest, studio-host & Stage 1 gate suite
-        run: pnpm test
+  package-and-smoke:
+    name: Desktop Package & Smoke (${{ matrix.label }})
+    needs: [plan, unit-and-typecheck, browser-gates]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.platforms) }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10.33.0
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22.23.3"
+          architecture: ${{ runner.arch == 'ARM64' && 'arm64' || 'x64' }}
+          cache: pnpm
+
+      - name: Install frozen dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build all packages
+        run: pnpm build
 
       - name: Build Desktop Installer (${{ matrix.label }})
         run: pnpm --filter @pressmake/desktop pack:dist
