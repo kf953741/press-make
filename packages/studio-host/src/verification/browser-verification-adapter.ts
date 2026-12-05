@@ -1004,9 +1004,10 @@ export function createPlaywrightVerificationDriver(
                 if (ev.tick <= startTick || ev.tick > endTick || ev.released || ev.value !== 1) {
                   throw new Error(`Unsupported browser action or action outside replay window: "${ev.actionId}" at tick ${ev.tick}`);
                 }
-                if (ev.tick > currentTick) {
-                  await advancePageTicks(page, ev.tick - currentTick);
-                  currentTick = ev.tick;
+                const beforeActionTick = ev.tick - 1;
+                if (beforeActionTick > currentTick) {
+                  await advancePageTicks(page, beforeActionTick - currentTick);
+                  currentTick = beforeActionTick;
                 }
                 const binding = options.actionBindings?.[ev.actionId];
                 await dispatchRealBrowserAction({
@@ -1100,7 +1101,7 @@ export function createPlaywrightVerificationDriver(
   return {
     driverKind: "browser_playwright",
     artifactDigest: options.artifact.artifactDigestHex,
-    driverVersion: options.driverVersion ?? "playwright-chromium-adapter@3.2.0",
+    driverVersion: options.driverVersion ?? "playwright-chromium-adapter@3.3.0",
     environmentProfile: envProfile,
     async resolveEnvironmentProfile(signal) {
       const { executablePath, args } = await resolveBinary();

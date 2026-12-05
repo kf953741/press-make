@@ -339,12 +339,6 @@ export async function preparePromotedAssetSlotSync(params: {
   if (params.slots.length === 0) return {};
   const source = await params.ctx.store.openSourceSnapshot(params.baselineSourceRev);
   const byPath = new Map(source.files.map((file) => [file.path, file.sha256Hex]));
-  const unmatched = params.slots.filter((slot) => {
-    const file = assertSafeRelativePosixPath(slot.adoptedPath.replace(/^\.\//, ""));
-    return byPath.get(file) !== slot.adoptedHash.toLowerCase();
-  });
-  if (unmatched.length === 0) return {};
-
   const legacyRaw = await params.ctx.store.readSourceFile(params.baselineSourceRev, "src/assets.manifest.json");
   const legacyManifest = legacyRaw ? AssetsManifestSchema.safeParse(JSON.parse(legacyRaw)) : null;
   const legacySlots = new Map(
@@ -358,20 +352,26 @@ export async function preparePromotedAssetSlotSync(params: {
     readonly provenance?: StagedSlotProvenance;
   }> = [];
 
-  for (const slot of unmatched) {
+  for (const slot of params.slots) {
+    const safePath = assertSafeRelativePosixPath(slot.adoptedPath.replace(/^\.\//, ""));
     const legacy = legacySlots.get(slot.slotId);
-    const isUntouchedLegacyPlaceholder =
-      legacy &&
-      legacy.kind === slot.kind &&
-      legacy.adoptedPath === slot.adoptedPath &&
-      legacy.adoptedHash === slot.adoptedHash;
-    if (isUntouchedLegacyPlaceholder) continue;
+    const isCurrentBinding = legacy?.kind === slot.kind &&
+      legacy.adoptedPath.replace(/^\.\//, "") === safePath &&
+      legacy.adoptedHash.toLowerCase() === slot.adoptedHash.toLowerCase();
+    const isInSealedSource = byPath.get(safePath) === slot.adoptedHash.toLowerCase();
+    if (isCurrentBinding || (!legacy && isInSealedSource)) continue;
 
     if (!params.mediaContext) {
       throw new Error(`Checkpoint asset "${slot.slotId}" is missing from the sealed source or its digest differs`);
     }
-    const safePath = assertSafeRelativePosixPath(slot.adoptedPath.replace(/^\.\//, ""));
-    const bytes = await params.mediaContext.readVerifiedSlotBytes(safePath, slot.adoptedHash);
+    // An undo may reference bytes already in CAS under the old URL. The
+    // manifest and runtime references still need to be switched back.
+    const bytes = isInSealedSource
+      ? await source.readFile(safePath, MAX_STAGED_ASSET_BYTES)
+      : await params.mediaContext.readVerifiedSlotBytes(safePath, slot.adoptedHash);
+    if (!bytes || sha256Hex(bytes) !== slot.adoptedHash.toLowerCase()) {
+      throw new Error(`Checkpoint asset "${slot.slotId}" does not match its digest`);
+    }
     const provenance = await params.mediaContext.getStagedProvenance(safePath, slot.adoptedHash);
     stagedUpdates.push({
       slot,

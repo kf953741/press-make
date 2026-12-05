@@ -231,7 +231,7 @@ export async function adoptAndPromoteViaCreatorSessionOp(params: {
     verifyCandidateArtifact,
   } = params;
   const { signal } = abortController;
-  const { session, mediaContext, declaredSlot } = eligible;
+  const { session, mediaContext } = eligible;
 
   const proj = ctx.ledger.getProject(ctx.project.projectId);
   if (!proj) throw new Error("Project missing from ledger");
@@ -248,13 +248,6 @@ export async function adoptAndPromoteViaCreatorSessionOp(params: {
     throw new Error(`Cannot resolve baseline revision v${expectedRevision} for verified asset adoption`);
   }
 
-  await stageBaselineSlotBytesForUndo({
-    ctx,
-    mediaContext,
-    baselineSourceRev: baselineRev.sourceRev,
-    declaredSlot,
-    signal,
-  });
   signal.throwIfAborted();
 
   const adopted = await adoptViaSession(adoptRequest, signal);
@@ -279,8 +272,8 @@ export async function adoptAndPromoteViaCreatorSessionOp(params: {
   }
 
   const rollbackUncommittedSessionEdit = async (): Promise<void> => {
-    if (!session.isClosed()) {
-      await session.undo(adopted.snapshot.projectSessionEpoch).catch(() => {});
+    if (!adopted.result.coalesced && !session.isClosed()) {
+      await session.undoIfCurrent(adopted.result.operationId, adopted.snapshot.documentRevision).catch(() => {});
     }
   };
 
@@ -315,6 +308,7 @@ export async function adoptAndPromoteViaCreatorSessionOp(params: {
           kind: "tune_apply",
           turnToken,
           abortController,
+          creatorPromotion: { session, documentRevision: snapshot.documentRevision },
           ...(applyVerifiedAssets ? { applyReadyDirectorArtwork: applyVerifiedAssets } : {}),
           ...(verifyCandidateArtifact
             ? {
@@ -346,11 +340,13 @@ export async function adoptAndPromoteViaCreatorSessionOp(params: {
 
   if (!promotedTurn.committed || !promotedTurn.revision) {
     await rollbackUncommittedSessionEdit();
-    return { ...promotedTurn, sessionAdoption: adopted };
+    return { ...promotedTurn, sessionAdoption: { ...adopted, snapshot: session.getSnapshot() } };
   }
 
   const activeSession = host.getCreatorSession?.();
-  if (activeSession && !activeSession.isClosed()) {
+  const sameSession = activeSession && !activeSession.isClosed() &&
+    activeSession.getSnapshot().projectSessionId === ctx.projectSessionId;
+  if (sameSession) {
     await activeSession
       .appendCheckpointRecord({
         checkpointId: `chk-v${promotedTurn.revision.revision}-${randomUUID().slice(0, 8)}`,
@@ -364,5 +360,10 @@ export async function adoptAndPromoteViaCreatorSessionOp(params: {
       .catch(() => {});
   }
 
-  return { ...promotedTurn, sessionAdoption: adopted };
+  return {
+    ...promotedTurn,
+    sessionAdoption: { ...adopted, snapshot: sameSession
+      ? activeSession.getSnapshot()
+      : adopted.snapshot },
+  };
 }

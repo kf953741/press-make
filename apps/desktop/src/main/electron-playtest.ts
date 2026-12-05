@@ -21,6 +21,7 @@ import {
 } from "@pressmake/protocol";
 import type { PlaytestExecutor } from "@pressmake/core";
 import { sha256Hex } from "@pressmake/protocol/node";
+import { ELECTRON_OFFLINE_SCRIPT } from "./electron-offline-script.js";
 import {
   ACTION_CONTROL_END_TICK,
   SANDBOX_CONTROL_END_TICK,
@@ -994,27 +995,7 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
       await cdpSendWithTimeout(
         handle,
         "Page.addScriptToEvaluateOnNewDocument",
-        {
-          source: `(() => {
-            const blockedRtc = function () {
-              console.error("Blocked external WebRTC peer connection in offline playtest sandbox");
-              throw new DOMException("WebRTC is disabled in Press Make offline playtest", "SecurityError");
-            };
-            try {
-              Object.defineProperty(window, "RTCPeerConnection", { value: blockedRtc, configurable: false });
-              Object.defineProperty(window, "webkitRTCPeerConnection", { value: blockedRtc, configurable: false });
-            } catch {}
-            try {
-              if (navigator.serviceWorker) {
-                const blockedSw = () => {
-                  console.error("Blocked ServiceWorker registration in offline playtest sandbox");
-                  return Promise.reject(new DOMException("ServiceWorker is disabled in Press Make offline playtest", "SecurityError"));
-                };
-                Object.defineProperty(navigator.serviceWorker, "register", { value: blockedSw, configurable: false });
-              }
-            } catch {}
-          })();`,
-        },
+        { source: ELECTRON_OFFLINE_SCRIPT },
         8_000,
         params.signal,
       );

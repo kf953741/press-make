@@ -1,8 +1,15 @@
 import { randomUUID } from "node:crypto";
+import { release } from "node:os";
 import { BrowserWindow, session } from "electron";
 import { canonicalJson } from "@pressmake/protocol";
 import { sha256Hex } from "@pressmake/protocol/node";
-import { startSealedArtifactServer, type SealedArtifactServer } from "@pressmake/playtest/kernel";
+import {
+  classifyRenderMode,
+  IN_PAGE_PROBE_RUNTIME_FN,
+  startSealedArtifactServer,
+  type RuntimeProbeResult,
+  type SealedArtifactServer,
+} from "@pressmake/playtest/kernel";
 import {
   VerificationEnvironmentProfileSchema,
   type BrowserActionBinding,
@@ -12,9 +19,14 @@ import {
   type VerificationMilestoneObservation,
   type VerificationObservedEvent,
 } from "@pressmake/studio-host/main";
+import { ELECTRON_OFFLINE_SCRIPT } from "./electron-offline-script.js";
 
 export const ELECTRON_SHARED_VERIFICATION_DRIVER_VERSION =
-  "electron-shared-verification@1.0.0";
+  "electron-shared-verification@1.1.0";
+
+// Electron keeps named in-memory sessions for the lifetime of the app.
+// Reuse scrubbed sessions so successive milestone pages do not accumulate them.
+const idlePartitions: string[] = [];
 
 const DUAL_VIEWPORTS = [
   { id: "desktop" as const, width: 1280, height: 720, isMobile: false, hasTouch: false, dpr: 1 },
@@ -180,10 +192,10 @@ function resolveCdpKeySpec(rawKey: string): {
   }
 }
 
-const IN_PAGE_BOOT_READY_EXPR = `(() => {
+const IN_PAGE_BOOT_READY_EXPR = `(async () => {
   const hook = globalThis.__PRESSMAKE__;
   if (!hook || typeof hook.getSnapshot !== "function") return false;
-  if (typeof hook.isReady === "function" && !hook.isReady()) return false;
+  if (typeof hook.isReady === "function" && !(await hook.isReady())) return false;
   return true;
 })()`;
 
@@ -240,7 +252,7 @@ async function createElectronOffscreenPage(params: {
 }): Promise<ElectronSharedVerificationPageLike> {
   params.signal?.throwIfAborted();
   const { viewport, allowedOrigin, callbacks } = params;
-  const partition = `pm-shared-verify-${randomUUID()}`;
+  const partition = idlePartitions.pop() ?? `pm-shared-verify-${randomUUID()}`;
   const sess = session.fromPartition(partition, { cache: false });
 
   sess.setPermissionRequestHandler((_wc, _perm, cb) => cb(false));
@@ -314,17 +326,15 @@ async function createElectronOffscreenPage(params: {
       callbacks.onOfflineBlocked(`blocked navigation outside sealed origin: ${navUrl}`);
     }
   });
-  win.webContents.on("console-message", (_ev, level, message) => {
-    if (level >= 3) {
+  win.webContents.on("console-message", ({ level, message }) => {
+    if (level === "error") {
       callbacks.onConsoleError(message);
     }
   });
 
   const cdp = win.webContents.debugger;
-  let closed = false;
-  const close = async (): Promise<void> => {
-    if (closed) return;
-    closed = true;
+  let closing: Promise<void> | undefined;
+  const close = (): Promise<void> => closing ??= Promise.resolve().then(async () => {
     try {
       if (cdp.isAttached()) cdp.detach();
     } catch {
@@ -335,8 +345,14 @@ async function createElectronOffscreenPage(params: {
     } catch {
       // ignore destroy errors
     }
-    await sess.clearStorageData().catch(() => {});
-  };
+    sess.webRequest.onBeforeRequest(null);
+    sess.webRequest.onBeforeSendHeaders(null);
+    sess.webRequest.onCompleted(null);
+    await sess.closeAllConnections();
+    await sess.clearStorageData();
+    await sess.clearData();
+    idlePartitions.push(partition);
+  });
 
   const cdpSend = async <T = unknown>(
     method: string,
@@ -345,7 +361,7 @@ async function createElectronOffscreenPage(params: {
     signal?: AbortSignal,
   ): Promise<T> => {
     if (signal?.aborted) throw makeAbortError();
-    if (closed || win.isDestroyed()) throw new Error(`CDP "${method}" aborted: verification window closed`);
+    if (closing || win.isDestroyed()) throw new Error(`CDP "${method}" aborted: verification window closed`);
     return new Promise<T>((resolve, reject) => {
       let settled = false;
       const finish = (err: Error | null, value?: T) => {
@@ -362,14 +378,41 @@ async function createElectronOffscreenPage(params: {
       );
       const onAbort = () => finish(makeAbortError());
       signal?.addEventListener("abort", onAbort, { once: true });
-      cdp
-        .sendCommand(method, cdpParams)
+      Promise.resolve()
+        .then(() => cdp.sendCommand(method, cdpParams))
         .then((res) => finish(null, res as T))
         .catch((err) => finish(err instanceof Error ? err : new Error(String(err))));
     });
   };
 
+  const goto: ElectronSharedVerificationPageLike["goto"] = async (url, timeoutMs, signal) => {
+    if (signal?.aborted) throw makeAbortError();
+    await new Promise<void>((resolve, reject) => {
+      let settled = false;
+      const finish = (err?: Error) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", onAbort);
+        if (err) reject(err);
+        else resolve();
+      };
+      const timer = setTimeout(
+        () => finish(new Error(`Electron shared verification navigation timeout after ${timeoutMs}ms`)),
+        timeoutMs,
+      );
+      const onAbort = () => finish(makeAbortError());
+      signal?.addEventListener("abort", onAbort, { once: true });
+      Promise.resolve()
+        .then(() => win.loadURL(url))
+        .then(() => finish())
+        .catch((err) => finish(err instanceof Error ? err : new Error(String(err))));
+    });
+  };
+
   try {
+    // The sandboxed render frame must exist before attaching the debugger.
+    await goto("about:blank", 8_000, params.signal);
     cdp.attach("1.3");
     cdp.on("message", (_ev, method, payload) => {
       if (method === "Runtime.exceptionThrown") {
@@ -380,7 +423,9 @@ async function createElectronOffscreenPage(params: {
         callbacks.onPageError(String(desc));
       }
     });
+    await cdpSend("Page.enable", undefined, 8_000, params.signal);
     await cdpSend("Runtime.enable", undefined, 8_000, params.signal);
+    await cdpSend("Page.addScriptToEvaluateOnNewDocument", { source: ELECTRON_OFFLINE_SCRIPT }, 8_000, params.signal);
     if (viewport.isMobile) {
       await cdpSend(
         "Emulation.setDeviceMetricsOverride",
@@ -401,35 +446,12 @@ async function createElectronOffscreenPage(params: {
       );
     }
   } catch (err) {
-    await close();
+    await close().catch(() => {});
     throw err;
   }
 
   return {
-    async goto(url, timeoutMs, signal) {
-      if (signal?.aborted) throw makeAbortError();
-      await new Promise<void>((resolve, reject) => {
-        let settled = false;
-        const finish = (err?: Error) => {
-          if (settled) return;
-          settled = true;
-          clearTimeout(timer);
-          signal?.removeEventListener("abort", onAbort);
-          if (err) reject(err);
-          else resolve();
-        };
-        const timer = setTimeout(
-          () => finish(new Error(`Electron shared verification navigation timeout after ${timeoutMs}ms`)),
-          timeoutMs,
-        );
-        const onAbort = () => finish(makeAbortError());
-        signal?.addEventListener("abort", onAbort, { once: true });
-        win
-          .loadURL(url)
-          .then(() => finish())
-          .catch((err) => finish(err instanceof Error ? err : new Error(String(err))));
-      });
-    },
+    goto,
     async evaluate<T>(expression: string, timeoutMs = 10_000, signal?: AbortSignal): Promise<T> {
       const res = await cdpSend<{
         exceptionDetails?: { exception?: { description?: string }; text?: string };
@@ -663,11 +685,41 @@ export function createElectronSharedVerificationTransport(
       signal?.throwIfAborted();
       const electronVer = process.versions.electron || "unknown";
       const chromeVer = process.versions.chrome || "unknown";
+      const page = await createPage({
+        ...input,
+        viewport: DUAL_VIEWPORTS[0],
+        allowedOrigin: "about:blank",
+        callbacks: {
+          onConsoleError: () => {},
+          onPageError: () => {},
+          onMissingAsset: () => {},
+          onOfflineBlocked: () => {},
+        },
+        ...(signal ? { signal } : {}),
+      });
+      let probe: RuntimeProbeResult;
+      try {
+        probe = await page.evaluate<RuntimeProbeResult>(IN_PAGE_PROBE_RUNTIME_FN, 5_000, signal);
+      } finally {
+        await page.close();
+      }
+      signal?.throwIfAborted();
+      const renderMode = probe.renderer ? classifyRenderMode(probe.renderer) : probe.webgl2Available ? "unknown" : "none";
+      if (input.requiresWebGL && !probe.renderer && !probe.webgl2Available) {
+        throw new Error("Shared browser verification requires an available WebGL context");
+      }
+      if (input.requireHardware3D && renderMode !== "hardware") {
+        throw new Error("Shared browser verification requires hardware-accelerated WebGL");
+      }
       const fingerprint = sha256Hex(
         canonicalJson({
           arch: process.arch,
+          osRelease: release(),
           electron: electronVer,
           chrome: chromeVer,
+          renderer: probe.renderer ?? null,
+          vendor: probe.vendor ?? null,
+          webgl2: Boolean(probe.webgl2Available),
           forceCanvas2d: Boolean(options.forceCanvas2d),
           requiresWebGL: input.requiresWebGL,
           requireHardware3D: Boolean(input.requireHardware3D),
@@ -679,8 +731,8 @@ export function createElectronSharedVerificationTransport(
         browserVersion: `electron-${electronVer}/chromium-${chromeVer}`,
         deviceClass: "desktop_viewport_emulation",
         viewport: "desktop_and_mobile",
-        renderMode: "unknown",
-        gpuRenderer: `electron-osr;${fingerprint}`,
+        renderMode,
+        gpuRenderer: `${probe.renderer?.slice(0, 90) || "electron-osr"};${fingerprint}`,
         inputMode: "keyboard_mouse_and_touch",
         isRealTargetDevice: false,
       });
@@ -748,6 +800,7 @@ export function createElectronSharedVerificationTransport(
               });
               activePages.add(page);
               try {
+                signal?.throwIfAborted();
                 const scene = spec.sceneId ?? request.startSceneId;
                 const navUrl = `${server!.baseUrl}/?seed=${request.seed}&scene=${encodeURIComponent(scene)}`;
                 await page.goto(navUrl, bootTimeoutMs, signal);
@@ -797,9 +850,10 @@ export function createElectronSharedVerificationTransport(
                       `Unsupported browser action or action outside replay window: "${ev.actionId}" at tick ${ev.tick}`,
                     );
                   }
-                  if (ev.tick > currentTick) {
-                    await advanceElectronPageTicks(page, ev.tick - currentTick, signal);
-                    currentTick = ev.tick;
+                  const beforeActionTick = ev.tick - 1;
+                  if (beforeActionTick > currentTick) {
+                    await advanceElectronPageTicks(page, beforeActionTick - currentTick, signal);
+                    currentTick = beforeActionTick;
                   }
                   const binding = request.actionBindings?.[ev.actionId];
                   await dispatchRealElectronAction({
@@ -815,14 +869,19 @@ export function createElectronSharedVerificationTransport(
                 if (remainingTicks > 0) {
                   await advanceElectronPageTicks(page, remainingTicks, signal);
                 }
-                return page.evaluate<InPageObservationPayload>(
+                const final = await page.evaluate<InPageObservationPayload>(
                   IN_PAGE_READ_OBSERVATION_EXPR,
                   8_000,
                   signal,
                 );
+                if (final.tick !== endTick) throw new Error("Game advanced outside the verification clock");
+                return final;
               } finally {
-                activePages.delete(page);
-                await page.close().catch(() => {});
+                try {
+                  await page.close();
+                } finally {
+                  activePages.delete(page);
+                }
               }
             };
 

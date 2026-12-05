@@ -167,6 +167,16 @@ describe("StudioHost Production Verified Asset Adoption -> CreatorSession -> CAS
         });
         expect(v2.committed).toBe(true);
         expect(v2.revision?.revision).toBe(2);
+        expect(v2.sessionAdoption?.result.status).toBe("accepted");
+        expect(v2.sessionAdoption?.snapshot.canUndo).toBe(true);
+        await host.closeProject();
+        await host.openProject({ projectDir, autoBootstrapV1: false });
+
+        const undoImport = await host.undoEditCommand({ projectId });
+        expect(undoImport.result.status).toBe("accepted");
+        expect(undoImport.snapshot.documentView.assetSlots.find((s) => s.slotId === "hero-boat"))
+          .toMatchObject({ adoptedHash: heroSlotV1!.adoptedHash, adoptedPath: heroSlotV1!.adoptedPath });
+        expect((await host.redoEditCommand({ projectId })).result.status).toBe("accepted");
 
         const stateV2 = await host.getCreatorSessionState({ projectId });
         const heroSlotV2 = stateV2.documentView.assetSlots.find((s) => s.slotId === "hero-boat")!;
@@ -192,7 +202,7 @@ describe("StudioHost Production Verified Asset Adoption -> CreatorSession -> CAS
         });
         expect(adopted.result.status).toBe("accepted");
         expect(adopted.contentHash).toBe(boatRedHash);
-        expect(adopted.snapshot.undoCount).toBe(1);
+        expect(adopted.snapshot.undoCount).toBe(stateV2.undoCount + 1);
         expect(
           adopted.snapshot.documentView.assetSlots.find((s) => s.slotId === "hero-boat")?.adoptedHash,
         ).toBe(boatRedHash);
@@ -222,6 +232,7 @@ describe("StudioHost Production Verified Asset Adoption -> CreatorSession -> CAS
         });
         expect(promoted.ok).toBe(true);
         expect(promoted.committedRevision).toBe(3);
+        expect(promoted.snapshot.canUndo).toBe(true);
 
         // 7. Also verify MediaJobJournal-backed verified adoption path (completed vs uncompleted job!)
         const journal = host.getMediaJobJournal()!;

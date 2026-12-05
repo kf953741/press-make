@@ -239,6 +239,11 @@ export class StudioWorkerBridge {
       child.once("exit", (code) => {
         clearTimeout(timeout);
         const exitErr = new Error(`Studio UtilityProcess exited unexpectedly (code=${code})`);
+        mainPort.close();
+        if (this.port !== mainPort) {
+          reject(exitErr);
+          return;
+        }
         for (const [, p] of this.pendingRpc) p.reject(exitErr);
         this.pendingRpc.clear();
         for (const [, entry] of this.activePlaytests) entry.ac.abort();
@@ -341,7 +346,7 @@ export class StudioWorkerBridge {
           return;
         }
 
-        if (msg.type === "run_shared_verification_env") {
+        if (msg.type === "run_shared_verification_env" || msg.type === "run_shared_verification") {
           const transport = this.opts.sharedVerificationTransport;
           if (!transport) {
             this.safePost({
@@ -354,49 +359,32 @@ export class StudioWorkerBridge {
             return;
           }
           const ac = new AbortController();
-          this.activeSharedVerifications.set(msg.runId, { ac });
-          void transport
-            .resolveEnvironmentProfile(msg.params, ac.signal)
-            .then((profile) => {
-              this.activeSharedVerifications.delete(msg.runId);
-              this.safePost({ type: "shared_verification_env_result", runId: msg.runId, ok: true, profile });
-            })
-            .catch((err) => {
-              this.activeSharedVerifications.delete(msg.runId);
-              const e = err instanceof Error ? err : new Error(String(err));
-              this.safePost({ type: "shared_verification_error", runId: msg.runId, ok: false, name: e.name, message: e.message });
-            });
-          return;
-        }
-
-        if (msg.type === "run_shared_verification") {
-          const transport = this.opts.sharedVerificationTransport;
-          if (!transport) {
-            this.safePost({
-              type: "shared_verification_error",
-              runId: msg.runId,
-              ok: false,
-              name: "Error",
-              message: "Shared browser verification transport is unavailable",
-            });
-            return;
-          }
-          const ac = new AbortController();
-          this.activeSharedVerifications.set(msg.runId, {
+          const entry = {
             ac,
-            ...(msg.turnToken ? { turnToken: msg.turnToken } : {}),
+            ...(msg.type === "run_shared_verification" && msg.turnToken ? { turnToken: msg.turnToken } : {}),
+          };
+          this.activeSharedVerifications.set(msg.runId, entry);
+          const respond = (result: MainToWorkerMessage) => {
+            if (this.port === mainPort && this.activeSharedVerifications.get(msg.runId) === entry) {
+              this.activeSharedVerifications.delete(msg.runId);
+              this.safePost(result);
+            }
+          };
+          void Promise.resolve().then(async () => {
+            ac.signal.throwIfAborted();
+            if (msg.type === "run_shared_verification_env") {
+              const profile = await transport.resolveEnvironmentProfile(msg.params, ac.signal);
+              ac.signal.throwIfAborted();
+              respond({ type: "shared_verification_env_result", runId: msg.runId, ok: true, profile });
+            } else {
+              const observations = await transport.runMilestones(msg.request, ac.signal);
+              ac.signal.throwIfAborted();
+              respond({ type: "shared_verification_result", runId: msg.runId, ok: true, observations });
+            }
+          }).catch((err) => {
+            const e = err instanceof Error ? err : new Error(String(err));
+            respond({ type: "shared_verification_error", runId: msg.runId, ok: false, name: e.name, message: e.message });
           });
-          void transport
-            .runMilestones(msg.request, ac.signal)
-            .then((observations) => {
-              this.activeSharedVerifications.delete(msg.runId);
-              this.safePost({ type: "shared_verification_result", runId: msg.runId, ok: true, observations });
-            })
-            .catch((err) => {
-              this.activeSharedVerifications.delete(msg.runId);
-              const e = err instanceof Error ? err : new Error(String(err));
-              this.safePost({ type: "shared_verification_error", runId: msg.runId, ok: false, name: e.name, message: e.message });
-            });
           return;
         }
 
@@ -818,7 +806,6 @@ export class StudioWorkerBridge {
     for (const [, entry] of this.activePlaytests) entry.ac.abort();
     this.activePlaytests.clear();
     for (const [, entry] of this.activeSharedVerifications) entry.ac.abort();
-    this.activeSharedVerifications.clear();
     for (const ac of this.activePlaySessionOperations.values()) ac.abort();
     this.activePlaySessionOperations.clear();
     for (const [, entry] of this.activeAgentRuns) entry.ac.abort();
@@ -833,6 +820,7 @@ export class StudioWorkerBridge {
       this.port && this.child ? this.call("closeProject", undefined, 5000) : undefined,
       this.playSessions?.closeAll(),
     ]);
+    this.activeSharedVerifications.clear();
     for (const [, pending] of this.pendingRpc) pending.reject(new Error("Studio UtilityProcess stopped"));
     this.pendingRpc.clear();
     if (this.port) {

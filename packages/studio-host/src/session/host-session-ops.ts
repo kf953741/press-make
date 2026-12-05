@@ -78,6 +78,8 @@ export interface HostCreatorSessionBridge {
   runCheckpoint(ctx: OpenProjectSession, task: () => Promise<CreatorCheckpointResult>): Promise<CreatorCheckpointResult>;
   submitTuningSave(req: SubmitTuningSaveRequest): Promise<{ committed: boolean; revision?: { revision: number } }>;
   promoteDocumentToRevision(params: {
+    session: CreatorSession;
+    documentRevision: number;
     ctx: OpenProjectSession;
     tuningPatch: Record<string, number | boolean>;
     editableDocument?: PersistedEditableDocument;
@@ -225,7 +227,7 @@ export async function createCreatorCheckpointOp(
             })
           : undefined;
         if (!Object.keys(tuningPatch).length && !editableDocument) throw new Error("No declared parameter or object changes to promote");
-        return { snapshot, turn: bridge.promoteDocumentToRevision({ ctx, tuningPatch,
+        return { snapshot, turn: bridge.promoteDocumentToRevision({ ctx, session, documentRevision: snapshot.documentRevision, tuningPatch,
           ...(editableDocument ? { editableDocument } : {}), ...(req.label ? { label: req.label } : {}),
           ...(req.turnToken ? { turnToken: req.turnToken } : {}) }) };
       });

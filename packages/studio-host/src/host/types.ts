@@ -525,6 +525,7 @@ export interface RunOrchestratedTurnParams {
   turnToken: string | undefined;
   abortController: AbortController;
   onSqlCommitted?: () => void;
+  creatorPromotion?: { session: CreatorSession; documentRevision: number };
   sessionOverride?: CodingSession;
   manualEdits?: SubmitManualFileEditRequest["edits"];
   expectedLiveSourceRev?: string;

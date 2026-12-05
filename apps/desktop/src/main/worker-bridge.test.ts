@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, lstat, rm, utimes, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, lstat, readFile, rm, utimes, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import type { UnifiedHostToolCallbacks } from "@pressmake/agent";
@@ -614,11 +614,28 @@ it("Wave B: forwards fastSmoke across Worker<->Main playtest bridge and handles 
       prompt: "an orange sailboat", previewOnly: true, idempotencyKey: "recover-workshop-image",
     };
     await expect(bridge.call("generateAndAdoptAsset", request)).rejects.toThrow(/timed out/);
-    await expect(bridge.call("generateAndAdoptAsset", request)).resolves.toMatchObject({
+    const preview = await bridge.call<{ candidateId: string; previewDataUrl: string }>("generateAndAdoptAsset", request);
+    expect(preview).toMatchObject({
       previewDataUrl: `data:image/png;base64,${png.toString("base64")}`,
     });
     expect(generateImage).toHaveBeenCalledOnce();
     expect(recoverWorkerImage).toHaveBeenCalledWith(ids.projectId, request.idempotencyKey, expect.any(AbortSignal));
+    const originalSlot = afterBootstrap.assetsManifest?.slots.find((slot) => slot.slotId === "hero-boat");
+    expect(originalSlot).toBeDefined();
+    await expect(bridge.call("generateAndAdoptAsset", {
+      ...ids, slotId: request.slotId, expectedRevision: 1, expectedCasVersion: request.expectedCasVersion,
+      previewCandidateId: preview.candidateId,
+    })).resolves.toMatchObject({
+      committed: true,
+      sessionAdoption: { result: { status: "accepted" }, contentHash: sha256Hex(png), snapshot: { canUndo: true } },
+    });
+    await expect(bridge.call("undoEditCommand", ids)).resolves.toMatchObject({ result: { status: "accepted" } });
+    await expect(bridge.call("createCreatorCheckpoint", { ...ids, promoteToRevision: true }))
+      .resolves.toMatchObject({ ok: true, committedRevision: 3 });
+    const undone = await bridge.call<StudioProjectSnapshot>("getProjectState");
+    expect(undone.assetsManifest?.slots.find((slot) => slot.slotId === "hero-boat")).toEqual(originalSlot);
+    expect(sha256Hex(await readFile(path.join(undone.workspaceDir, originalSlot!.adoptedPath))))
+      .toBe(originalSlot!.adoptedHash);
   } finally {
     await bridge.stop();
     await rm(fixture.root, { recursive: true, force: true });
@@ -998,7 +1015,7 @@ it("wires Electron shared verification transport and CreatorSession verified ass
     expect(directAdopt.result.status).toBe("accepted");
     expect(directAdopt.contentHash).toBe(emeraldHash);
     expect(directAdopt.snapshot.canUndo).toBe(true);
-    expect(directAdopt.snapshot.undoCount).toBe(1);
+    expect(directAdopt.snapshot.undoCount).toBe(2);
 
     // Undo restores v3 crimson boat cleanly
     const undoneToV3 = await bridge.call<{

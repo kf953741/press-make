@@ -244,6 +244,7 @@ export async function runHostSharedVerificationIfDeclared(
         artifact,
         startSceneId,
         requiresWebGL,
+        ...(profile.requireHardware3D === true ? { requireHardware3D: true } : {}),
         ...(bookmarksByMilestone ? { bookmarksByMilestone } : {}),
         ...(actionBindings ? { actionBindings } : {}),
       })

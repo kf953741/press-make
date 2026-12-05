@@ -38,6 +38,7 @@ import { DesktopGodotService } from "./godot-service.js";
 import { registerDesktopIpc, type DesktopIpcController } from "./ipc.js";
 import { verifyM4Workbench } from "./m4-smoke.js";
 import { createElectronSecretStore } from "./secrets.js";
+import { verifyDesktopSharedShip } from "./shared-verification-smoke.js";
 import { watchWorkbenchDevReload } from "./workbench-dev-reload.js";
 import { StudioWorkerBridge } from "./worker-bridge.js";
 
@@ -2330,6 +2331,9 @@ async function runPackagedSmokeVerification(params: {
     } finally {
       await params.worker.call("closeProject").catch(() => {});
     }
+
+    const sharedShip = await verifyDesktopSharedShip(params.worker, path.join(smokeTempRoot, "shared-ship"));
+    record("desktop_shared_ship_verification", true, sharedShip);
 
     const summary = {
       ok: true,

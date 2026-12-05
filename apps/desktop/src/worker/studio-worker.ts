@@ -345,7 +345,13 @@ export function attachStudioHost(
                   reject(err);
                 },
               });
-              post({ type: "run_shared_verification_env", runId, params });
+              try {
+                post({ type: "run_shared_verification_env", runId, params });
+              } catch (error) {
+                pendingSharedVerificationEnv.delete(runId);
+                signal?.removeEventListener("abort", onAbort);
+                reject(error);
+              }
             });
           },
           runMilestones(request, signal) {
@@ -368,7 +374,13 @@ export function attachStudioHost(
                   reject(err);
                 },
               });
-              post({ type: "run_shared_verification", runId, request });
+              try {
+                post({ type: "run_shared_verification", runId, request });
+              } catch (error) {
+                pendingSharedVerificationRuns.delete(runId);
+                signal?.removeEventListener("abort", onAbort);
+                reject(error);
+              }
             });
           },
         }

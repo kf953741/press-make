@@ -4,6 +4,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { BuiltArtifact } from "@pressmake/protocol";
 import { normalizeAndHashManifest, sha256Hex } from "@pressmake/protocol/node";
+import type { SharedBrowserVerificationTransportRequest } from "@pressmake/studio-host/main";
 import {
   createElectronSharedVerificationTransport,
   ELECTRON_SHARED_VERIFICATION_DRIVER_VERSION,
@@ -67,6 +68,8 @@ describe("createElectronSharedVerificationTransport", () => {
       createPage: async ({ viewport, callbacks }) => {
         let tick = 0;
         let score = 0;
+        let inputPending = false;
+        let inputTick = 0;
         let deterministicFrozen = false;
         let bookmarkRestored = false;
 
@@ -78,6 +81,9 @@ describe("createElectronSharedVerificationTransport", () => {
             expect(res.status).toBe(200);
           },
           async evaluate<T>(expr: string): Promise<T> {
+            if (expr.includes("WEBGL_debug_renderer_info")) {
+              return { webgl2Available: true, renderer: "Apple GPU", vendor: "Apple" } as T;
+            }
             if (expr.includes("typeof hook.isReady")) return true as T;
             if (expr.includes("beginDeterministicVerification")) {
               deterministicFrozen = true;
@@ -91,6 +97,11 @@ describe("createElectronSharedVerificationTransport", () => {
             if (expr.includes("game.step(")) {
               const match = /let remaining = (\d+);/.exec(expr);
               const delta = match ? Number(match[1]) : 0;
+              if (delta > 0 && inputPending) {
+                score += 25;
+                inputTick = tick + 1;
+                inputPending = false;
+              }
               tick += delta;
               return true as T;
             }
@@ -103,6 +114,7 @@ describe("createElectronSharedVerificationTransport", () => {
               phase: "playing",
               metrics: {
                 score,
+                inputTick,
                 deterministicFrozen,
                 bookmarkRestored,
                 viewportId: viewport.id,
@@ -112,14 +124,14 @@ describe("createElectronSharedVerificationTransport", () => {
           },
           async dispatchKey(key) {
             dispatchedKeys.push(key);
-            score += 25;
+            inputPending = true;
           },
           async dispatchMouseClick() {
             score += 10;
           },
           async dispatchTouchTap(x, y) {
             dispatchedTaps.push({ x, y });
-            score += 25;
+            inputPending = true;
           },
           async close() {
             closedCount += 1;
@@ -140,6 +152,8 @@ describe("createElectronSharedVerificationTransport", () => {
     expect(env.isRealTargetDevice).toBe(false);
     expect(env.deviceClass).toBe("desktop_viewport_emulation");
     expect(env.viewport).toBe("desktop_and_mobile");
+    expect(env.renderMode).toBe("hardware");
+    expect(env.gpuRenderer).toMatch(/^Apple GPU;[0-9a-f]{64}$/);
 
     const observations = await transport.runMilestones({
       artifact,
@@ -218,6 +232,7 @@ describe("createElectronSharedVerificationTransport", () => {
     expect(obs.idleMetrics).toMatchObject({ score: 0 });
     expect(obs.metrics).toMatchObject({
       score: 25,
+      inputTick: 18,
       deterministicFrozen: true,
       bookmarkRestored: true,
       mobileViewportVerified: true,
@@ -225,13 +240,13 @@ describe("createElectronSharedVerificationTransport", () => {
       viewportsVerified: 2,
     });
     expect(obs.mobileObservation?.driverKind).toBe("browser_electron");
-    expect(obs.mobileObservation?.metrics).toMatchObject({ score: 25, viewportId: "mobile" });
+    expect(obs.mobileObservation?.metrics).toMatchObject({ score: 25, inputTick: 18, viewportId: "mobile" });
     expect(obs.mobileObservation?.idleMetrics).toMatchObject({ score: 0 });
     expect(dispatchedKeys).toEqual(["Space"]);
     expect(dispatchedTaps).toEqual([{ x: 195, y: 700 }]);
     // 2 passes (idle + active) x 2 viewports = 4 isolated pages opened & closed
     expect(visitedUrls).toHaveLength(4);
-    expect(closedCount).toBe(4);
+    expect(closedCount).toBe(5); // Includes the rendering environment probe.
   });
 
   it("propagates offline egress blocks and aborts cleanly", async () => {
@@ -240,23 +255,29 @@ describe("createElectronSharedVerificationTransport", () => {
     const artifact = await makeMinimalArtifact(outDir);
 
     const transport = createElectronSharedVerificationTransport({
-      createPage: async ({ callbacks }) => ({
-        async goto() {
-          callbacks.onOfflineBlocked("blocked external request: https://evil.example/leak");
-        },
-        async evaluate<T>(expr: string): Promise<T> {
-          if (expr.includes("typeof hook.isReady")) return true as T;
-          if (expr.includes("game.step(")) return true as T;
-          return { tick: 5, elapsedSec: 0.1, metrics: { ok: true }, events: [] } as T;
-        },
-        async dispatchKey() {},
-        async dispatchMouseClick() {},
-        async dispatchTouchTap() {},
-        async close() {},
-      }),
+      createPage: async ({ callbacks }) => {
+        let tick = 0;
+        return {
+          async goto() {
+            callbacks.onOfflineBlocked("blocked external request: https://evil.example/leak");
+          },
+          async evaluate<T>(expr: string): Promise<T> {
+            if (expr.includes("typeof hook.isReady")) return true as T;
+            if (expr.includes("game.step(")) {
+              tick += Number(/let remaining = (\d+);/.exec(expr)?.[1] ?? 0);
+              return true as T;
+            }
+            return { tick, elapsedSec: tick / 60, metrics: { ok: true }, events: [] } as T;
+          },
+          async dispatchKey() {},
+          async dispatchMouseClick() {},
+          async dispatchTouchTap() {},
+          async close() {},
+        };
+      },
     });
 
-    const [obs] = await transport.runMilestones({
+    const request = {
       artifact,
       startSceneId: "main",
       requiresWebGL: false,
@@ -289,12 +310,36 @@ describe("createElectronSharedVerificationTransport", () => {
           assertions: [],
         },
       ],
-    });
+    } satisfies SharedBrowserVerificationTransportRequest;
+    const [obs] = await transport.runMilestones(request);
     expect(obs?.offlineBlocked).toBe(true);
     expect(obs?.consoleErrors?.some((e) => e.includes("blocked external request"))).toBe(true);
 
     const ac = new AbortController();
     ac.abort();
     await expect(transport.resolveEnvironmentProfile({ requiresWebGL: false }, ac.signal)).rejects.toThrow();
+
+    const controller = new AbortController();
+    let verificationUrl: string | undefined;
+    let closed = false;
+    const aborting = createElectronSharedVerificationTransport({
+      createPage: async () => ({
+        async goto(url) {
+          verificationUrl = url;
+          expect((await fetch(url)).ok).toBe(true);
+          controller.abort();
+          controller.signal.throwIfAborted();
+        },
+        async evaluate<T>(): Promise<T> { throw new Error("Cancelled page must not evaluate"); },
+        async dispatchKey() {},
+        async dispatchMouseClick() {},
+        async dispatchTouchTap() {},
+        async close() { closed = true; },
+      }),
+    });
+    await expect(aborting.runMilestones(request, controller.signal)).rejects.toMatchObject({ name: "AbortError" });
+    expect(closed).toBe(true);
+    expect(verificationUrl).toBeDefined();
+    await expect(fetch(verificationUrl!)).rejects.toThrow();
   });
 });

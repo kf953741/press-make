@@ -456,7 +456,8 @@ export class CreatorSession {
     const run = this.mutationChain.then(async () => {
       const saved = { documentView: structuredClone(this.documentView), documentRevision: this.documentRevision,
         activeRuntimeRevision: this.activeRuntimeRevision, lastStageAckRevision: this.lastStageAckRevision,
-        dirty: this.dirty, lastCheckpointId: this.lastCheckpointId, baseConfig: structuredClone(this.baseConfig),
+        dirty: this.dirty, lastCheckpointId: this.lastCheckpointId, baseSourceRev: this.baseSourceRev,
+        baseConfig: structuredClone(this.baseConfig),
         undoStack: structuredClone(this.undoStack), redoStack: structuredClone(this.redoStack),
         entityPatchOverlay: structuredClone(this.entityPatchOverlay), processed: new Map(this.processedOpResults), fingerprints: new Map(this.processedOpFingerprints) };
       try { return await task(); } catch (error) {
@@ -795,6 +796,19 @@ export class CreatorSession {
     return this.serialize(async () => {
       if (this.closed) throw new Error("CreatorSession is closed");
       return start({ snapshot: this.getSnapshot(), configDraft: this.getConfigDraft(), baseValues: this.getBaseConfigValues() });
+    });
+  }
+
+  /** Carry this session's durable history across the sealed source it produced. */
+  rebaseAfterPromotion(sourceRev: string, documentRevision: number): Promise<void> {
+    return this.serialize(async () => {
+      if (this.baseSourceRev === sourceRev && !this.dirty) return;
+      const actualSourceRev = await computeTrackedSourceDigest(this.workspaceDir);
+      if (actualSourceRev !== sourceRev) throw new Error("Promoted workspace does not match its sealed source");
+      this.baseSourceRev = sourceRev;
+      this.dirty = this.documentRevision !== documentRevision;
+      if (!this.dirty) this.entityPatchOverlay = {};
+      await this.persistAtomic();
     });
   }
 
@@ -1493,6 +1507,14 @@ export class CreatorSession {
 
   undo(projectSessionEpoch = this.projectSessionEpoch): Promise<DispatchEditCommandResponse & { appliedCommand?: EditCommand }> {
     return this.serialize(() => this.undoLocked(projectSessionEpoch));
+  }
+
+  undoIfCurrent(operationId: string, expectedDocumentRevision: number): Promise<void> {
+    return this.serialize(async () => {
+      if (this.documentRevision !== expectedDocumentRevision ||
+          this.undoStack.at(-1)?.forwardCommand.operationId !== operationId) return;
+      await this.undoLocked();
+    });
   }
 
   private async undoLocked(

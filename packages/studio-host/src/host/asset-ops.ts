@@ -1,4 +1,3 @@
-import { readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { assertModelSlotFit } from "../model-slot-fit.js";
@@ -428,18 +427,7 @@ export async function importAndAdoptLocalAssetOp(
 
   return host.trackProjectWrite(ctx, turnToken, async (abortController) => {
     const { signal } = abortController;
-    const absSrc = path.resolve(req.sourceFilePath);
-    const st = await stat(absSrc);
-    signal.throwIfAborted();
-    if (!st.isFile()) {
-      throw new Error(`Selected asset path is not a regular file: ${absSrc}`);
-    }
-    if (st.size <= 0 || st.size > MAX_LOCAL_IMPORT_BYTES) {
-      throw new Error(
-        `Selected asset file size (${st.size}B) exceeds allowed limit (1B..${MAX_LOCAL_IMPORT_BYTES}B)`,
-      );
-    }
-    const bytes = await readFile(absSrc, { signal });
+    const bytes = await readRegularFileBounded(path.resolve(req.sourceFilePath), MAX_LOCAL_IMPORT_BYTES, signal);
     signal.throwIfAborted();
     host.assertNotClosing(ctx);
     const candidate = await importLocalCandidateAsset({
@@ -1555,7 +1543,10 @@ async function commitGeneratedSlotCandidateOp(
 
   const eligible = resolveEligibleSessionAssetSlot(host, req.slotId, req.expectedRevision);
   let res: SessionAssetAdoptionOutcome;
-  if (eligible && candidate.localPath && path.dirname(candidate.localPath) === ctx.store.candidatesDir && candidate.contentHash) {
+  if (eligible) {
+    if (!candidate.localPath || path.dirname(candidate.localPath) !== ctx.store.candidatesDir || !candidate.contentHash) {
+      throw new Error(`Verified asset candidate "${candidateId}" has no valid local payload`);
+    }
     const bytes = await createRestrictedWorkspaceOps(ctx.store.candidatesDir).readBytes(
       path.basename(candidate.localPath),
       { maxFileBytes: MAX_LOCAL_IMPORT_BYTES, signal: abortController.signal },

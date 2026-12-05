@@ -115,6 +115,7 @@ export function createTransportBrowserVerificationDriver(
       ...(bookmarksByMilestone ? { bookmarksByMilestone } : {}),
     };
     const observations = await transport.runMilestones(request, input.signal);
+    input.signal?.throwIfAborted();
     for (const obs of observations) {
       if (obs.driverKind !== transport.driverKind) {
         throw new Error(
@@ -125,6 +126,9 @@ export function createTransportBrowserVerificationDriver(
         throw new Error(
           `Shared browser transport returned mismatched mobile driverKind "${obs.mobileObservation.driverKind}" (expected "${transport.driverKind}")`,
         );
+      }
+      if (!obs.mobileObservation || obs.mobileObservation.milestone !== obs.milestone) {
+        throw new Error(`Shared browser transport did not return an independent mobile observation for "${obs.milestone}"`);
       }
     }
     return observations;

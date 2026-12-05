@@ -62,6 +62,7 @@ import {
   type AckStageRevisionResult,
   type CompilationCacheStats,
   type HostProjectMediaContext,
+  type SessionAssetAdoptionOutcome,
 } from "./session/index.js";
 import {
   ackStageRevisionOp,
@@ -569,7 +570,7 @@ export class StudioHost {
       },
       getMediaContext: () => this.activeMediaContext,
       submitTuningSave: (req) => this.submitTuningSave(req),
-      promoteDocumentToRevision: async ({ ctx, tuningPatch, editableDocument, turnToken }) => {
+      promoteDocumentToRevision: async ({ ctx, session, documentRevision, tuningPatch, editableDocument, turnToken }) => {
         const proj = ctx.ledger.getProject(ctx.project.projectId);
         if (!proj || proj.pointers.previewRev === null) {
           throw new Error("Cannot promote revision before initial v1 exists");
@@ -589,6 +590,7 @@ export class StudioHost {
             kind: "tune_apply",
             turnToken,
             abortController,
+            creatorPromotion: { session, documentRevision },
             ...(applyVerifiedAssets ? { applyReadyDirectorArtwork: applyVerifiedAssets } : {}),
             command: {
               commandId: `studio-doc-promote-${randomUUID().slice(0, 8)}`,
@@ -1649,7 +1651,7 @@ export class StudioHost {
   importAndAdoptLocalAsset(
     rawReq: ImportLocalAssetRequest,
     turnOpts?: { turnToken?: string },
-  ): Promise<TurnExecutionResult> {
+  ): Promise<SessionAssetAdoptionOutcome> {
     return importAndAdoptLocalAssetOp(this.opsCtx, rawReq, turnOpts);
   }
 
@@ -2202,7 +2204,7 @@ export class StudioHost {
   adoptInlineGeneratedImage(
     rawReq: AdoptInlineGeneratedImageRequest,
     turnOpts?: { turnToken?: string },
-  ): Promise<TurnExecutionResult> {
+  ): Promise<SessionAssetAdoptionOutcome> {
     return adoptInlineGeneratedImageOp(this.opsCtx, rawReq, turnOpts);
   }
 
@@ -2469,6 +2471,12 @@ export class StudioHost {
           const previousSession = this.activeCreatorSession;
           previousSession?.close();
           await previousSession?.drain();
+          const creatorPromotion = params.creatorPromotion;
+          if (creatorPromotion && previousSession === creatorPromotion.session && res.revision) {
+            // The ledger/CAS commit is already durable. A journal failure must not obscure it.
+            await previousSession.rebaseAfterPromotion(res.revision.sourceRev, creatorPromotion.documentRevision)
+              .catch(() => {});
+          }
           try {
             const nextSession = await openHostCreatorSession({
               workspaceDir: ctx.canonicalWorkspaceDir, projectId: ctx.project.projectId,
