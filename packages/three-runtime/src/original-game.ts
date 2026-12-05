@@ -23,6 +23,7 @@ import {
 } from "./game-shell.js";
 import type { BoundThreeLookSpecInput } from "./look-spec-adapter.js";
 import { FIXED_DT, createSeededRng } from "./physics.js";
+import type { RuntimeInputActionFrameEvent, RuntimeSession } from "./runtime-session.js";
 
 export type OriginalGamePhase = "menu" | "playing" | "paused" | "upgrade" | "cleared" | "failed";
 
@@ -218,6 +219,8 @@ export interface OriginalThreeGameOptions<
   readonly autoExposeObjectEditableProps?: boolean;
   /** Optional pre-loaded `src/editable-document.json`; defaults to `#pm-editable-document` in DOM when present. */
   readonly editableDocument?: RuntimeEditableDocumentLike | null;
+  /** Optional Phase 2 RuntimeSession bound to this shell for decoupled simulation & EditCommand bridge. */
+  readonly runtimeSession?: RuntimeSession;
   readonly onTouchAction?: (actionId: string, active: boolean) => void;
   readonly onAudioUnlock?: (audioCtx?: AudioContext) => void;
   readonly getState?: (ctx: OriginalThreeGameContext<TConfig>) => OriginalGameStateContribution | void;
@@ -875,6 +878,22 @@ export function createOriginalThreeGame<
     }
     const snapshot = getTuning();
     if (changedKeys.length > 0) {
+      if (options.runtimeSession) {
+        const runtimePatch: Record<string, number | boolean> = {};
+        for (const k of changedKeys) {
+          const val = tuningValues[k];
+          if (val !== undefined) runtimePatch[k] = val;
+        }
+        options.runtimeSession.applyEditCommand({
+          operationId: `orig-tuning-${tick}-${changedKeys.join(",")}`,
+          projectSessionEpoch: 1,
+          expectedDocumentRevision: options.runtimeSession.getDocumentRevision(),
+          target: { kind: "param" },
+          patch: runtimePatch,
+          applyPolicy: "live",
+          source: "slider",
+        });
+      }
       options.onTuningChange?.(snapshot, changedKeys);
     }
     return snapshot;
@@ -1412,6 +1431,19 @@ export function createOriginalThreeGame<
       ...(operationId ? { operationId } : {}),
       applyPolicy,
     }) : undefined;
+    if (options.runtimeSession) {
+      options.runtimeSession.applyEditCommand({
+        operationId: operationId ?? `orig-obj-${entityId}-${tick}`,
+        projectSessionEpoch: 1,
+        expectedDocumentRevision: options.runtimeSession.getDocumentRevision(),
+        target: isSyntheticCamera
+          ? { kind: "camera", entityId }
+          : { kind: "entity_prop", entityId },
+        patch: clean,
+        applyPolicy,
+        source: "stage_direct",
+      });
+    }
     if (customReturned && typeof customReturned === "object") {
       entityPropOverrides.set(entityId, { ...nextOverrides, ...customReturned });
     }
@@ -1530,6 +1562,11 @@ export function createOriginalThreeGame<
       iblLoaded: worldTel.iblLoaded && shell.scene.environmentIntensity > 0,
       renderCapabilityTier: worldTel.tier,
     };
+    if (options.runtimeSession) {
+      const rtDiag = options.runtimeSession.getDiagnostics();
+      metrics.runtimeCapabilityMode = rtDiag.capabilityMode;
+      metrics.runtimeVerificationCoverage = rtDiag.verificationCoverage;
+    }
     if (state?.metrics) {
       for (const [key, val] of Object.entries(state.metrics)) {
         if (FORBIDDEN_KEYS.has(key) || RESERVED_SNAPSHOT_METRICS.has(key)) continue;
@@ -1689,6 +1726,7 @@ export function createOriginalThreeGame<
     statusText = "";
     rng = createSeededRng(seed);
     phase = autoPlay ? "playing" : "menu";
+    options.runtimeSession?.restart({ seed });
     options.onReset?.(ctx, seed);
     // Reapply declared overrides after reset; queued patches must not affect the old run.
     applyPersistedOverridesToScene();
@@ -1742,11 +1780,19 @@ export function createOriginalThreeGame<
       if (phase !== "playing" || disposed) break;
       tick += 1;
       playElapsed += FIXED_DT;
+      if (options.runtimeSession) {
+        const touchFrames: RuntimeInputActionFrameEvent[] = [];
+        for (const actionId of activeTouchActions) {
+          touchFrames.push({ tick, actionId, value: 1, sourceDevice: "touch" });
+        }
+        options.runtimeSession.step(touchFrames, FIXED_DT);
+      }
       options.onFixedStep?.(ctx, FIXED_DT, playElapsed);
       samplePlaytestTick();
     }
     const frameDelta = advanced * FIXED_DT;
     frameElapsed += frameDelta;
+    options.runtimeSession?.present(1);
     options.onFrame?.(ctx, frameDelta, frameElapsed);
     shell.render(frameDelta);
     return getSnapshot();
@@ -1899,12 +1945,20 @@ export function createOriginalThreeGame<
           accumSec -= FIXED_DT;
           tick += 1;
           playElapsed += FIXED_DT;
+          if (options.runtimeSession) {
+            const touchFrames: RuntimeInputActionFrameEvent[] = [];
+            for (const actionId of activeTouchActions) {
+              touchFrames.push({ tick, actionId, value: 1, sourceDevice: "touch" });
+            }
+            options.runtimeSession.step(touchFrames, FIXED_DT);
+          }
           options.onFixedStep?.(ctx, FIXED_DT, playElapsed);
           samplePlaytestTick();
           subSteps += 1;
         }
         if (subSteps >= MAX_FIXED_SUBSTEPS && accumSec >= FIXED_DT) accumSec %= FIXED_DT;
       }
+      options.runtimeSession?.present(Math.min(1, accumSec / FIXED_DT));
       options.onFrame?.(ctx, dt, frameElapsed);
       return undefined;
     });

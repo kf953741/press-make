@@ -164,6 +164,21 @@ export interface KartDriftControllerOptions {
   readonly initialNitroSlots?: number;
 }
 
+export interface KartDriftControllerSnapshot {
+  readonly state: KartDriftState;
+  readonly tuning: KartDriftTuning;
+  readonly padCooldowns: readonly number[];
+  readonly prevDrift: boolean;
+  readonly recoveryTimer: number;
+  readonly wallCrashedThisDrift: boolean;
+  readonly isCounterTapDrift: boolean;
+  readonly lastCleanDriftDir: -1 | 0 | 1;
+  readonly lastCleanDriftWindow: number;
+  readonly miniBoostChainWindow: number;
+  readonly activeMiniBoostTag: "mini-turbo" | "double-boost";
+  readonly autoSecondBoostTimer: number;
+}
+
 export interface KartKeyBindings {
   readonly throttle: readonly string[];
   readonly brake: readonly string[];
@@ -547,6 +562,43 @@ export class KartDriftController {
 
   getTuning(): KartDriftTuning {
     return { ...this.tuning };
+  }
+
+  captureSnapshot(): KartDriftControllerSnapshot {
+    return {
+      state: {
+        ...this.state,
+        normal: [this.state.normal[0], this.state.normal[1], this.state.normal[2]],
+      },
+      tuning: { ...this.tuning },
+      padCooldowns: [...this.padCooldowns],
+      prevDrift: this.prevDrift,
+      recoveryTimer: this.recoveryTimer,
+      wallCrashedThisDrift: this.wallCrashedThisDrift,
+      isCounterTapDrift: this.isCounterTapDrift,
+      lastCleanDriftDir: this.lastCleanDriftDir,
+      lastCleanDriftWindow: this.lastCleanDriftWindow,
+      miniBoostChainWindow: this.miniBoostChainWindow,
+      activeMiniBoostTag: this.activeMiniBoostTag,
+      autoSecondBoostTimer: this.autoSecondBoostTimer,
+    };
+  }
+
+  restoreSnapshot(snap: KartDriftControllerSnapshot): void {
+    Object.assign(this.state, snap.state, {
+      normal: [snap.state.normal[0], snap.state.normal[1], snap.state.normal[2]] as Vec3Tuple,
+    });
+    this.tuning = { ...DEFAULT_KART_DRIFT_TUNING, ...snap.tuning };
+    this.padCooldowns = this.boostPads.map((_, i) => snap.padCooldowns[i] ?? 0);
+    this.prevDrift = snap.prevDrift;
+    this.recoveryTimer = snap.recoveryTimer;
+    this.wallCrashedThisDrift = snap.wallCrashedThisDrift;
+    this.isCounterTapDrift = snap.isCounterTapDrift;
+    this.lastCleanDriftDir = snap.lastCleanDriftDir;
+    this.lastCleanDriftWindow = snap.lastCleanDriftWindow;
+    this.miniBoostChainWindow = snap.miniBoostChainWindow;
+    this.activeMiniBoostTag = snap.activeMiniBoostTag;
+    this.autoSecondBoostTimer = snap.autoSecondBoostTimer;
   }
 
   reset(opts?: {
