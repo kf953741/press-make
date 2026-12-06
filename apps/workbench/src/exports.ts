@@ -1599,6 +1599,8 @@ export function createExportPopover(
       e.stopPropagation();
       context.preview.setStageMoreOpen(false);
       dom.verPopover.classList.remove("open");
+      dom.verBtn?.classList?.remove("open");
+      dom.verBtn?.setAttribute?.("aria-expanded", "false");
       dom.bridgePopover.classList.remove("open");
       renderExportPopover();
       el<HTMLDetailsElement>("export-advanced-details").open = false;

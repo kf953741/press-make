@@ -23,6 +23,7 @@ import { createTuningPanel } from "./tuning.js";
 import { createTurnController } from "./turns.js";
 import type { PreviewSessionInfo, StudioProjectSnapshot, WorkbenchTab, WorkbenchTheme } from "./types.js";
 import { createUiModeController, type UiMode } from "./ui-mode.js";
+import { createVersionHistoryController } from "./version-history/index.js";
 
 export {
   type ProviderCapabilityFilter,
@@ -267,6 +268,89 @@ function startWorkbench(): void {
     copyText: (text) => writeClipboardText(text),
     showToast,
   });
+  const versionHistory = createVersionHistoryController({
+    verBtn: dom.verBtn,
+    verBtnDot: dom.verBtnDot,
+    verBtnLabel: dom.verBtnLabel,
+    verPopover: dom.verPopover,
+    verList: dom.verList,
+    rollbackLatencyBadge: dom.rollbackLatencyBadge,
+    getSnapshot: () => projectState.snapshot,
+    getMountedRevision: () => {
+      const currentPreview = stage.getCurrentPreview();
+      return currentPreview ? currentPreview.revision : (projectState.snapshot?.pointers.previewRev ?? null);
+    },
+    hasUnsavedDraft: () =>
+      !stage.getAbState()?.active && (tuningState.dirtyKeys.size > 0 || creatorSession.hasEntityOverlayChanges()),
+    isBlankPreV1: () => isBlankUninitializedProject(projectState.snapshot),
+    isSyncPending: () => isSyncPendingSnapshot(projectState.snapshot),
+    isWriteRunning: () => isAnyWriteRunning() || shortcutRollbackInFlight,
+    isInAbCompare: () => Boolean(stage.getAbState()?.active),
+    canSaveTemplateV1: () => {
+      const snap = projectState.snapshot;
+      return Boolean(
+        snap &&
+          snap.revisions.length === 0 &&
+          snap.project.skeletonId !== "blank" &&
+          snap.project.engineId !== "godot-4" &&
+          !snap.busyByOtherProcess &&
+          (typeof desktop.ensureV1Bootstrapped === "function" ||
+            typeof desktop.createCreatorCheckpoint === "function"),
+      );
+    },
+    getLastRollbackBadge: () => revisions.getLastRollbackBadge(),
+    getLocale: () => settings.getLocale(),
+    t: (key, params) => settings.t(key, params),
+    onDiscardUnsavedDraft: async () => {
+      if (tuningState.dirtyKeys.size > 0) {
+        await tuning.handleResetDraft();
+      }
+      if (creatorSession.hasEntityOverlayChanges() && creatorSession.canUndoDraft()) {
+        let steps = 0;
+        while (creatorSession.hasEntityOverlayChanges() && creatorSession.canUndoDraft() && steps < 32) {
+          const out = await creatorSession.undo();
+          if (!out.ok) break;
+          steps++;
+        }
+        if (steps > 0) {
+          showToast(settings.getLocale() === "en-US" ? "Discarded unsaved live edits" : "已撤回未保存的实时改动");
+        }
+      }
+      updateStatusChrome();
+    },
+    onRollbackToRevision: async (targetRevision) => {
+      const snap = projectState.snapshot;
+      const prevRev = snap?.pointers.previewRev ?? null;
+      const curRecord = prevRev !== null ? snap?.revisions.find((r) => r.revision === prevRev) : undefined;
+      if (curRecord?.parentRevision === targetRevision && prevRev !== null) {
+        await handleShortcutUndoRevision();
+        return;
+      }
+      await tuning.handleRollback(targetRevision);
+    },
+    onMountRevision: async (targetRevision) => {
+      await preview.mountPreviewRevision({ revision: targetRevision, captureFreeze: true });
+    },
+    onStartAbCompare: async (revA, revB) => {
+      await preview.startAbCompare(revA, revB);
+    },
+    onSaveTemplateAsV1: async () => {
+      const snap = projectState.snapshot;
+      if (!snap) return;
+      const hasDirty = tuningState.dirtyKeys.size > 0 || creatorSession.hasEntityOverlayChanges();
+      if (hasDirty) {
+        await tuning.handleSaveTuning();
+      } else {
+        await projects.runBackgroundV1Bootstrap(snap);
+      }
+    },
+    onCloseSiblingPopovers: () => {
+      preview.setStageMoreOpen(false);
+      dom.bridgePopover.classList.remove("open");
+      dom.exportPopover.classList.remove("open");
+    },
+  });
+  revisions.setVersionPopoverRenderer(() => versionHistory.renderPopover());
   const communityPlayerModal = createCloudCommunityPlayerModal({
     backdrop: dom.cloudCommunityPlayerModal,
     bridge: desktop,
@@ -318,7 +402,7 @@ function startWorkbench(): void {
   controllersReady = true;
 
   function openCommunityGallery(): void {
-    dom.verPopover.classList.remove("open");
+    versionHistory.closePopover();
     dom.bridgePopover.classList.remove("open");
     dom.exportPopover.classList.remove("open");
     preview.setStageMoreOpen(false);
@@ -367,7 +451,7 @@ function startWorkbench(): void {
   function openShortcutsHelpModal(): void {
     const modal = getShortcutsHelpModal();
     if (!modal) return;
-    dom.verPopover.classList.remove("open");
+    versionHistory.closePopover();
     dom.bridgePopover.classList.remove("open");
     dom.exportPopover.classList.remove("open");
     preview.setStageMoreOpen(false);
@@ -678,8 +762,7 @@ function startWorkbench(): void {
     const chatOpsDisabled = !hasProject || isAnyWriteRunning() || projectState.projectSwitching;
     dom.btnChatCompact.disabled = chatOpsDisabled;
     dom.btnChatNew.disabled = chatOpsDisabled;
-    dom.verBtn.disabled = !hasProject || (snap?.revisions.length ?? 0) === 0;
-    dom.verBtnLabel.textContent = !hasProject ? "历史" : mountedRev !== null ? `v${mountedRev}` : isBlankPreV1 ? "空白" : "草稿";
+    versionHistory.syncPill();
     const quickDisabled = projectState.projectSwitching || turnState.isBootstrapping;
     for (const card of dom.welcomeQuickTemplates.querySelectorAll<HTMLButtonElement>("[data-quick-skeleton], [data-remix-action]")) {
       card.disabled = quickDisabled;
@@ -740,12 +823,6 @@ function startWorkbench(): void {
       dom.stageStateText.textContent = `已保存 v${mountedRev}`;
     }
 
-    dom.verBtnDot.className =
-      syncPending || snap?.needsRepair
-        ? "status-dot rose"
-        : hasDirty
-          ? "status-dot amber"
-          : "status-dot is-clean hidden";
     const tuningTabBtn = dom.stageTabs.querySelector<HTMLButtonElement>('[data-tab="tuning"]');
     tuningTabBtn?.classList.toggle("has-draft", hasDirty);
 
@@ -893,7 +970,11 @@ function startWorkbench(): void {
       openProjectsHub: () => projects.openProjectsHub(),
       closeProjectsHub: () => projects.closeProjectsHub(),
       getLocale: () => settings.getLocale(),
-      setLocale: (locale: "zh-CN" | "en-US") => settings.setLocale(locale),
+      setLocale: (locale: "zh-CN" | "en-US") => {
+        const applied = settings.setLocale(locale);
+        versionHistory.syncPill();
+        return applied;
+      },
       openExportFactory: () => exporter.openExportFactoryModal(),
       closeExportFactory: () => exporter.closeExportFactoryModal(),
       openCloudPublish: () => exporter.openCloudPublishModal(),
@@ -1067,16 +1148,12 @@ function startWorkbench(): void {
     });
     dom.verBtn.addEventListener("click", (e) => {
       e.stopPropagation();
-      preview.setStageMoreOpen(false);
-      dom.bridgePopover.classList.remove("open");
-      dom.exportPopover.classList.remove("open");
-      revisions.renderVersionPopover();
-      dom.verPopover.classList.toggle("open");
+      versionHistory.togglePopover();
     });
     dom.bridgeIcon.addEventListener("click", (e) => {
       e.stopPropagation();
       preview.setStageMoreOpen(false);
-      dom.verPopover.classList.remove("open");
+      versionHistory.closePopover();
       dom.exportPopover.classList.remove("open");
       dom.bridgePopover.classList.toggle("open");
       if (dom.bridgePopover.classList.contains("open")) {
@@ -1086,7 +1163,7 @@ function startWorkbench(): void {
     document.addEventListener("click", (e) => {
       const target = e.target as Node | null;
       if (target && !dom.verPopover.contains(target) && !dom.verBtn.contains(target)) {
-        dom.verPopover.classList.remove("open");
+        versionHistory.closePopover();
       }
       if (target && !dom.bridgePopover.contains(target) && !dom.bridgeIcon.contains(target)) {
         dom.bridgePopover.classList.remove("open");
@@ -1122,6 +1199,7 @@ function startWorkbench(): void {
       closeCommunityGallery();
     });
     dom.selStudioLocale.addEventListener("change", () => {
+      versionHistory.syncPill();
       if (communityGallery.isOpen()) communityGallery.render();
       if (communityPlayerModal.isOpen()) communityPlayerModal.render();
     });
@@ -1149,6 +1227,7 @@ function startWorkbench(): void {
       preview.disposeWave3Tools();
       communityPlayerModal.dispose();
       communityGallery.dispose();
+      versionHistory.dispose();
     });
     document.addEventListener("keydown", (ev) => {
       if (ev.key === "Escape") {
@@ -1210,8 +1289,7 @@ function startWorkbench(): void {
             dom.btnExportZip.focus();
           }],
           [dom.verPopover, () => {
-            dom.verPopover.classList.remove("open");
-            dom.verBtn.focus();
+            versionHistory.closePopover({ restoreFocus: true });
           }],
           [dom.bridgePopover, () => {
             dom.bridgePopover.classList.remove("open");

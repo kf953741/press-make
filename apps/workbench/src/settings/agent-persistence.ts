@@ -453,6 +453,9 @@ export function createAgentAutosaveController(
         localState.agentAutosaveStatus = "saved";
         localState.agentAutosaveError = "";
         callbacks.updateAiFooterChrome();
+        if (typeof window !== "undefined" && typeof CustomEvent !== "undefined") {
+          window.dispatchEvent(new CustomEvent("pressmake:ai-settings-updated"));
+        }
         callbacks.updateSettingsNavBadges();
         updateAutosaveStatusFooter();
         callbacks.renderAgentOverviewList();

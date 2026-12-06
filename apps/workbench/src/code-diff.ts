@@ -73,6 +73,7 @@ export function createCodeDiff(context: CodeDiffContext) {
 
   let codeEditor: CodeEditorController | null = null;
   let buildingDraftSession: string | null = null;
+  let versionPopoverRenderer: (() => void) | null = null;
 
   function getCodeDraftEdits(snap: StudioProjectSnapshot) {
     const dirty = [...localState.codeDrafts.entries()].filter(([, draft]) => isDirtyCodeDraft(draft));
@@ -878,6 +879,10 @@ export function createCodeDiff(context: CodeDiffContext) {
   }
 
   function renderVersionPopover(): void {
+    if (versionPopoverRenderer) {
+      versionPopoverRenderer();
+      return;
+    }
     dom.verList.innerHTML = "";
     dom.rollbackLatencyBadge.textContent = localState.lastRollbackBadge;
     const snap = projectState.snapshot;
@@ -1107,8 +1112,18 @@ export function createCodeDiff(context: CodeDiffContext) {
     localState.lastRollbackBadge = text;
   }
 
+  function getLastRollbackBadge(): string {
+    return localState.lastRollbackBadge;
+  }
+
+  function setVersionPopoverRenderer(renderer: (() => void) | null): void {
+    versionPopoverRenderer = renderer;
+  }
+
   return {
+    getLastRollbackBadge,
     setRollbackBadge,
+    setVersionPopoverRenderer,
     readRevisionDrawers,
     clearRevisionDiffs,
     closeRevisionDiffs,
