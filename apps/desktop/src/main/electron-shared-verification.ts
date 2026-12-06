@@ -273,6 +273,7 @@ async function createElectronOffscreenPage(params: {
   const partition = idlePartitions.pop() ?? `pm-shared-verify-${randomUUID()}`;
   const sess = session.fromPartition(partition, { cache: false });
   const pendingAssetChecks: Promise<void>[] = [];
+  const checkedAssetPaths = new Set<string>();
   const seenHarmlessFailedUrls = new Set<string>();
   const seenCriticalFailedUrls = new Set<string>();
   const readHeaderValue = (
@@ -345,6 +346,9 @@ async function createElectronOffscreenPage(params: {
       return;
     }
     if (details.statusCode >= 200 && details.statusCode < 300 && params.artifact) {
+      const assetPath = new URL(details.url).pathname;
+      if (checkedAssetPaths.has(assetPath)) return;
+      checkedAssetPaths.add(assetPath);
       const checkPromise = inspectSealedArtifactBinaryAsset(params.artifact, details.url, allowedOrigin)
         .then((corrupt) => {
           if (corrupt?.blocking) {
@@ -441,6 +445,7 @@ async function createElectronOffscreenPage(params: {
   });
 
   let latestPaintImage: Electron.NativeImage | null = null;
+  const getLatestPaint = () => latestPaintImage;
   win.webContents.on("paint", (_ev, _dirty, image) => {
     if (image && !image.isEmpty()) {
       latestPaintImage = image;
@@ -657,21 +662,20 @@ async function createElectronOffscreenPage(params: {
     async captureFramePng(signal) {
       if (signal?.aborted) throw makeAbortError();
       if (closing || win.isDestroyed()) return null;
-      if (latestPaintImage && !latestPaintImage.isEmpty()) {
-        const buf = latestPaintImage.toPNG();
-        if (buf.byteLength > 0) return buf;
-      }
+      latestPaintImage = null;
       try {
         win.webContents.invalidate();
       } catch {
         // ignore invalidate errors
       }
+      await sleep(20, signal);
       const deadline = Date.now() + 2_500;
       while (Date.now() < deadline) {
         if (signal?.aborted) throw makeAbortError();
         if (closing || win.isDestroyed()) return null;
-        if (latestPaintImage && !latestPaintImage.isEmpty()) {
-          const buf = latestPaintImage.toPNG();
+        const paint = getLatestPaint();
+        if (paint && !paint.isEmpty()) {
+          const buf = paint.toPNG();
           if (buf.byteLength > 0) return buf;
         }
         try {
@@ -1038,7 +1042,20 @@ export function createElectronSharedVerificationTransport(
                 if (final.tick !== endTick) throw new Error("Game advanced outside the verification clock");
 
                 if (replayEvents) {
-                  await page.drainPendingChecks?.();
+                  let canvasRect: ReturnType<typeof parseCanvasFrameRect> = null;
+                  let pngBytes: Buffer | null = null;
+                  if (page.captureFramePng) {
+                    const rawRect = await page.evaluate<unknown>(IN_PAGE_FIND_LARGEST_CANVAS_RECT_FN, 3_000, signal)
+                      .catch((err) => {
+                        if ((err as Error).name === "AbortError") throw err;
+                        return null;
+                      });
+                    canvasRect = parseCanvasFrameRect(rawRect);
+                    pngBytes = await page.captureFramePng(signal).catch((err) => {
+                      if ((err as Error).name === "AbortError") throw err;
+                      return null;
+                    });
+                  }
                   const rawHealth = await page
                     .evaluate<unknown>(IN_PAGE_READ_DELIVERY_HEALTH_PROBE_FN, 3_000, signal)
                     .catch((err) => {
@@ -1046,6 +1063,7 @@ export function createElectronSharedVerificationTransport(
                       return null;
                     });
                   const runtimeHealth = parseInPageDeliveryHealthSnapshot(rawHealth);
+                  await page.drainPendingChecks?.();
                   const extraHealth = collectInPageHealthFailures({
                     snapshot: runtimeHealth,
                     viewportId: vp.id,
@@ -1057,18 +1075,7 @@ export function createElectronSharedVerificationTransport(
                   for (const pe of extraHealth.extraPageErrors) pageErrors.push(pe);
                   for (const ma of extraHealth.extraMissingAssets) missingAssets.push(ma);
 
-                  if (typeof page.captureFramePng === "function") {
-                    const rawCanvasRect = await page
-                      .evaluate<unknown>(IN_PAGE_FIND_LARGEST_CANVAS_RECT_FN, 3_000, signal)
-                      .catch((err) => {
-                        if ((err as Error).name === "AbortError") throw err;
-                        return null;
-                      });
-                    const canvasRect = parseCanvasFrameRect(rawCanvasRect);
-                    const pngBytes = await page.captureFramePng(signal).catch((err) => {
-                      if ((err as Error).name === "AbortError") throw err;
-                      return null;
-                    });
+                  if (page.captureFramePng) {
                     if (!pngBytes) {
                       pageErrors.push(
                         `[${vp.id}] [BLANK_FRAME:NEVER_DRAWN] Failed to capture rendered frame for blank-canvas check`,

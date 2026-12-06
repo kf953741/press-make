@@ -172,8 +172,10 @@ export function createPreviewStage(context: PreviewStageContext) {
     getFallbackFps: () => localState.profilerSample?.fps ?? undefined,
     requestProjection: () => stage.bridge.requestProjection(),
     onSelectNode: (nodeId) => {
+      const preview = stage.getCurrentPreview();
       void stage.bridge.select(nodeId).then((selectedId) => {
-        if (!selectedId) return;
+        if (!selectedId || !preview || stage.getCurrentPreview() !== preview ||
+            !studioOwnsSession(preview.projectSessionId)) return;
         const matched = stage.bridge.getLastProjection()?.objects.find((o) => o.objectId === selectedId);
         if (matched) renderSelectedObjectUi(matched);
       });

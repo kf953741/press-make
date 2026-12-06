@@ -249,10 +249,12 @@ export function createVersionHistoryController(
       window.innerWidth,
       window.innerHeight,
     );
-    deps.verPopover.style.left = `${pos.left}px`;
-    deps.verPopover.style.top = `${pos.top}px`;
+    // Keep the panel inside the new viewport even before the browser delivers resize.
+    const top = `clamp(8px, ${pos.top}px, calc(100vh - 8px))`;
+    deps.verPopover.style.left = `clamp(8px, ${pos.left}px, calc(100vw - var(--pm-version-popover-width) - 8px))`;
+    deps.verPopover.style.top = top;
     deps.verPopover.style.right = "auto";
-    deps.verPopover.style.maxHeight = `${pos.maxHeight}px`;
+    deps.verPopover.style.maxHeight = `min(${pos.maxHeight}px, max(0px, calc(100vh - ${top} - 8px)))`;
   }
 
   function mutationsBlocked(snap: StudioProjectSnapshot): boolean {

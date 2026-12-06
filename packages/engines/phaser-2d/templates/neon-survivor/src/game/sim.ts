@@ -96,7 +96,7 @@ export const SURVIVOR_UPGRADES: readonly UpgradeChoice[] = [
   { id: "magnet-aegis", title: "磁力护盾", desc: "恢复 1 点护盾并扩大晶石磁吸范围 +60px" },
 ];
 
-function createMulberry32(seed: number): () => number {
+export function createMulberry32(seed: number): () => number {
   let a = seed >>> 0;
   return () => {
     a = (a + 0x6d2b79f5) | 0;

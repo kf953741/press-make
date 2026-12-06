@@ -116,9 +116,15 @@ export class VoxelArenaThreeScene {
   private liveArt!: LiveArtRecipeBinding;
   private heroTextureLoaded = false;
   private ready = false;
+  private disposed = false;
+  private heroImage: HTMLImageElement | null = null;
+  private readonly motionPreference = typeof window.matchMedia === "function"
+    ? window.matchMedia("(prefers-reduced-motion: reduce)") : null;
+  private presentationTick = 0;
   private accumSec = 0;
   private lastTs: number | null = null;
   private rafId = 0;
+  private readonly onResize = () => this.handleResize();
 
   constructor(
     container: HTMLElement,
@@ -135,29 +141,34 @@ export class VoxelArenaThreeScene {
     this.initRenderer();
     this.buildScene(heroAssetUrl);
     this.handleResize();
-    window.addEventListener("resize", () => this.handleResize());
+    window.addEventListener("resize", this.onResize);
     this.ready = true;
     this.renderFrame();
     this.rafId = window.requestAnimationFrame((t) => this.loop(t));
   }
 
-  resetTiming(): void {
+  resetTiming(seed = this.sim.state.seed): void {
     this.accumSec = 0;
     this.lastTs = null;
     this.prevDroneTrack.clear();
     this.nextDroneTrack.clear();
     this.firstKillTriggered = false;
-    this.combatJuice?.reset(this.sim.state.seed);
+    this.presentationTick = 0;
+    this.combatJuice?.reset(seed);
+  }
+
+  private get reducedMotion(): boolean {
+    return Boolean(this.sim.tuning.reducedMotion || this.motionPreference?.matches);
   }
 
   private initRenderer(): void {
     const webglCanvas = document.createElement("canvas");
     webglCanvas.setAttribute("aria-label", "Voxel Arena 3D canvas");
-    this.container.innerHTML = "";
-    this.container.appendChild(webglCanvas);
+    this.container.replaceChildren(webglCanvas);
 
+    let gl2: WebGL2RenderingContext | null = null;
     try {
-      const gl2 = webglCanvas.getContext("webgl2", { antialias: true, alpha: false });
+      gl2 = webglCanvas.getContext("webgl2", { antialias: true, alpha: false });
       if (gl2) {
         this.renderer = new THREE.WebGLRenderer({
           canvas: webglCanvas,
@@ -176,8 +187,10 @@ export class VoxelArenaThreeScene {
 
     const fallbackCanvas = document.createElement("canvas");
     fallbackCanvas.setAttribute("aria-label", "Voxel Arena 3D canvas");
-    this.container.innerHTML = "";
-    this.container.appendChild(fallbackCanvas);
+    this.container.replaceChildren(fallbackCanvas);
+    gl2?.getExtension("WEBGL_lose_context")?.loseContext();
+    this.renderer?.dispose();
+    this.renderer = null;
     this.fallbackCanvas = fallbackCanvas;
     this.fallbackCtx = fallbackCanvas.getContext("2d");
     this.usingWebGL = false;
@@ -300,7 +313,7 @@ export class VoxelArenaThreeScene {
       scene: this.scene,
       seed: this.sim.state.seed,
       groundY: 0.08,
-      reducedMotion: Boolean(this.sim.tuning.reducedMotion),
+      reducedMotion: this.reducedMotion,
       cameraShake: { maxOffsetX: 0.28, maxOffsetY: 0.2, maxOffsetZ: 0.14, decayPerSec: 2.8 },
       vfx: { maxRings: 24, maxSparks: 160, maxFloating: 16 },
     });
@@ -309,8 +322,10 @@ export class VoxelArenaThreeScene {
 
     if (heroAssetUrl) {
       const img = new Image();
+      this.heroImage = img;
       img.crossOrigin = "anonymous";
       img.onload = () => {
+        if (this.disposed) return;
         this.heroTextureLoaded = true;
         if (this.usingWebGL) {
           const tex = new THREE.Texture(img);
@@ -371,36 +386,42 @@ export class VoxelArenaThreeScene {
   }
 
   private loop(now: number): void {
+    if (this.disposed) return;
     this.stepFrame(now);
-    this.rafId = window.requestAnimationFrame((t) => this.loop(t));
+    if (!this.disposed) this.rafId = window.requestAnimationFrame((t) => this.loop(t));
   }
 
   stepFrame(now: number): void {
+    if (this.disposed) return;
     const dt = this.lastTs === null
       ? 1 / 60
       : Math.min(0.05, Math.max(0, (now - this.lastTs) / 1000));
     this.lastTs = now;
-    if (this.combatJuice) {
-      this.combatJuice.setReducedMotion(Boolean(this.sim.tuning.reducedMotion));
-    }
+    this.combatJuice?.setReducedMotion(this.reducedMotion);
     if (this.sim.state.phase === "playing") {
       this.accumSec += dt;
       while (this.accumSec >= 1 / 60 && this.sim.state.phase === "playing") {
         this.accumSec -= 1 / 60;
-        const evs = this.sim.step(this.readInput());
-        if (evs.length > 0) {
-          this.handleCombatFeedback(evs);
-          this.onEvents(evs);
-        }
-        samplePlaytestSimulationTick();
+        this.stepSimulation(this.readInput());
       }
     } else {
       this.accumSec = 0;
-    }
-    if (dt > 0) {
       this.combatJuice?.step(dt);
     }
     this.renderFrame();
+  }
+
+  stepSimulation(input: SimInput): void {
+    if (this.disposed) return;
+    this.combatJuice?.setReducedMotion(this.reducedMotion);
+    const presentation = this.combatJuice?.stepFixed();
+    // Preserve a pose during impact without skipping simulation ticks or replay inputs.
+    if (!presentation?.frozen) this.presentationTick += 1;
+    const events = this.sim.step(input);
+    this.handleCombatFeedback(events);
+    this.updateDroneFeedback();
+    if (events.length > 0) this.onEvents(events);
+    samplePlaytestSimulationTick();
   }
 
   private handleCombatFeedback(events: SimEvent[]): void {
@@ -419,7 +440,6 @@ export class VoxelArenaThreeScene {
           colorHex: 0x38bdf8,
           accentHex: 0xfef08a,
           intensity: 1.05,
-          skipHitStop: true,
           skipAudio: true,
         });
       } else if (ev.event === "core_hit") {
@@ -430,7 +450,6 @@ export class VoxelArenaThreeScene {
           colorHex: 0xfb7185,
           accentHex: 0xfbbf24,
           intensity: 1.15,
-          skipHitStop: true,
           skipAudio: true,
         });
       } else if (ev.event === "run_clear") {
@@ -446,13 +465,53 @@ export class VoxelArenaThreeScene {
     }
   }
 
+  private updateDroneFeedback(): void {
+    const s = this.sim.state;
+    this.nextDroneTrack.clear();
+    for (const enemy of s.enemies) {
+      const target = this.getDroneMesh(enemy.id);
+      const previous = this.prevDroneTrack.get(enemy.id);
+      if (previous && enemy.hp < previous.hp && s.phase === "playing") {
+        this.combatJuice?.triggerHit({
+          tier: "normal", position: [enemy.x, 1.05, enemy.z], target,
+          direction: [enemy.x - s.player.x, 0, enemy.z - s.player.z],
+          colorHex: 0x38bdf8, accentHex: 0xfef08a, skipAudio: true,
+        });
+      }
+      this.nextDroneTrack.set(enemy.id, { x: enemy.x, z: enemy.z, hp: enemy.hp });
+    }
+    for (const [id, previous] of this.prevDroneTrack) {
+      if (!this.nextDroneTrack.has(id) && s.phase === "playing" && Math.hypot(previous.x, previous.z) > 2.2) {
+        const isFirst = !this.firstKillTriggered && s.kills >= 1;
+        if (isFirst) this.firstKillTriggered = true;
+        this.combatJuice?.triggerHit({
+          tier: isFirst ? "ko" : "normal", position: [previous.x, 1.0, previous.z],
+          colorHex: isFirst ? 0xfde047 : 0xfb7185, accentHex: 0x38bdf8,
+          ...(isFirst ? { label: "FIRST BLOOD" } : {}), intensity: isFirst ? 1.1 : 0.9, skipAudio: true,
+        });
+      }
+    }
+    this.prevDroneTrack.clear();
+    for (const [id, entry] of this.nextDroneTrack) this.prevDroneTrack.set(id, entry);
+  }
+
+  private getDroneMesh(id: string): THREE.Mesh {
+    const existing = this.droneMeshes.get(id);
+    if (existing) return existing;
+    const mesh = new THREE.Mesh(this.droneGeo, this.droneMat);
+    mesh.castShadow = true;
+    this.scene.add(mesh);
+    this.droneMeshes.set(id, mesh);
+    return mesh;
+  }
+
   private syncTransforms(): void {
     const s = this.sim.state;
     this.mechGroup.position.set(s.player.x, 0, s.player.z);
     this.mechGroup.rotation.y = s.player.facing;
-    this.coreGroup.rotation.y = s.tick * 0.02;
+    this.coreGroup.rotation.y = this.reducedMotion ? 0 : this.presentationTick * 0.02;
 
-    const follow = this.sim.tuning.reducedMotion || this.camera.aspect < 1 ? 0 : 0.25;
+    const follow = this.reducedMotion || this.camera.aspect < 1 ? 0 : 0.25;
     const shake = this.combatJuice?.cameraShake.getState();
     const shakeX = shake ? shake.offsetX : 0;
     const shakeY = shake ? shake.offsetY : 0;
@@ -472,58 +531,14 @@ export class VoxelArenaThreeScene {
       this.pulseRing.visible = false;
     }
 
-    // Sync drone meshes & emit pooled combat impact feedback on hit/kill
-    this.nextDroneTrack.clear();
+    // Sync drone meshes from the current fixed-step state.
     const activeDroneIds = new Set<string>();
     for (const e of s.enemies) {
       activeDroneIds.add(e.id);
-      let mesh = this.droneMeshes.get(e.id);
-      if (!mesh) {
-        mesh = new THREE.Mesh(this.droneGeo, this.droneMat);
-        mesh.castShadow = true;
-        this.scene.add(mesh);
-        this.droneMeshes.set(e.id, mesh);
-      }
-      const prev = this.prevDroneTrack.get(e.id);
-      if (prev && e.hp < prev.hp && this.combatJuice && s.phase === "playing") {
-        this.combatJuice.triggerHit({
-          tier: "normal",
-          position: [e.x, 1.05, e.z],
-          target: mesh,
-          direction: [e.x - s.player.x, 0, e.z - s.player.z],
-          colorHex: 0x38bdf8,
-          accentHex: 0xfef08a,
-          skipHitStop: true,
-          skipAudio: true,
-        });
-      }
-      this.nextDroneTrack.set(e.id, { x: e.x, z: e.z, hp: e.hp });
+      const mesh = this.getDroneMesh(e.id);
       const knock = this.combatJuice?.actors.getKnockbackOffset(mesh);
       mesh.position.set(e.x + (knock ? knock.x : 0), 1.05 + (knock ? knock.y * 0.35 : 0), e.z + (knock ? knock.z : 0));
-      mesh.rotation.y = s.tick * 0.05;
-    }
-    for (const [id, prev] of this.prevDroneTrack) {
-      if (!this.nextDroneTrack.has(id) && this.combatJuice && s.phase === "playing") {
-        // Distinguish killed drones from core impacts (core impact happens near origin r <= 2.1)
-        if (Math.hypot(prev.x, prev.z) > 2.2) {
-          const isFirst = !this.firstKillTriggered && s.kills >= 1;
-          if (isFirst) this.firstKillTriggered = true;
-          this.combatJuice.triggerHit({
-            tier: isFirst ? "ko" : "normal",
-            position: [prev.x, 1.0, prev.z],
-            colorHex: isFirst ? 0xfde047 : 0xfb7185,
-            accentHex: 0x38bdf8,
-            ...(isFirst ? { label: "FIRST BLOOD" } : {}),
-            intensity: isFirst ? 1.1 : 0.9,
-            skipHitStop: true,
-            skipAudio: true,
-          });
-        }
-      }
-    }
-    this.prevDroneTrack.clear();
-    for (const [id, rec] of this.nextDroneTrack) {
-      this.prevDroneTrack.set(id, rec);
+      mesh.rotation.y = this.reducedMotion ? 0 : this.presentationTick * 0.05;
     }
     for (const [id, mesh] of this.droneMeshes) {
       if (!activeDroneIds.has(id)) {
@@ -781,6 +796,7 @@ export class VoxelArenaThreeScene {
     patch: Readonly<Record<string, unknown>>,
     meta?: { documentRevision?: number; operationId?: string; applyPolicy?: "live" | "next_restart" },
   ): LiveArtRecipePatchResponse | null {
+    if (objectId === this.liveArt.descriptor.objectId) this.combatJuice?.actors.reset();
     return this.liveArt.applyObjectPatch(objectId, patch, meta);
   }
 
@@ -831,11 +847,48 @@ export class VoxelArenaThreeScene {
   }
 
   dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.ready = false;
     window.cancelAnimationFrame(this.rafId);
+    window.removeEventListener("resize", this.onResize);
+    if (this.heroImage) {
+      this.heroImage.onload = null;
+      this.heroImage.removeAttribute("src");
+      this.heroImage = null;
+    }
     this.combatJuice?.dispose();
     this.contactShadows?.dispose();
     this.lightingRig?.dispose();
     this.liveArt?.dispose();
-    this.renderer?.dispose();
+    const geometries = new Set<THREE.BufferGeometry>([this.droneGeo, this.boltGeo]);
+    const materials = new Set<THREE.Material>([this.droneMat, this.boltMat]);
+    const textures = new Set<THREE.Texture>();
+    this.scene.traverse((object) => {
+      if (!(object instanceof THREE.Mesh || object instanceof THREE.LineSegments)) return;
+      geometries.add(object.geometry);
+      for (const material of Array.isArray(object.material) ? object.material : [object.material]) {
+        materials.add(material);
+        if ("map" in material && material.map instanceof THREE.Texture) textures.add(material.map);
+      }
+    });
+    for (const geometry of geometries) geometry.dispose();
+    for (const material of materials) material.dispose();
+    for (const texture of textures) texture.dispose();
+    this.scene.clear();
+    this.staticPickables.length = 0;
+    this.droneMeshes.clear();
+    this.boltMeshes.clear();
+    this.prevDroneTrack.clear();
+    this.nextDroneTrack.clear();
+    if (this.renderer) {
+      this.renderer.domElement.remove();
+      this.renderer.dispose();
+      this.renderer.forceContextLoss();
+      this.renderer = null;
+    }
+    this.fallbackCanvas?.remove();
+    this.fallbackCanvas = null;
+    this.fallbackCtx = null;
   }
 }

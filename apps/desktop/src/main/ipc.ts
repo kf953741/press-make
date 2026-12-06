@@ -953,6 +953,9 @@ export function registerDesktopIpc(params: {
   handle(IPC_CHANNELS.importAndAdoptLocalAsset, async (_ev, rawReq) => {
     const req = ImportLocalAssetRequestSchema.parse(rawReq);
     const projectSessionId = currentSessionFor(req);
+    if (!("sourceFilePath" in req)) {
+      return params.worker.call("importAndAdoptLocalAsset", { ...req, projectSessionId });
+    }
     const canonicalFile = await canonicalize(req.sourceFilePath);
     if (!authorizedImportFiles.has(canonicalFile)) {
       throw new Error("Asset file path was not authorized via native file picker");

@@ -121,11 +121,12 @@ const threeScene = new VoxelArenaThreeScene(
   heroMechSlot ? `./${heroMechSlot.adoptedPath}` : undefined,
 );
 
+let hudFrame = 0;
 function hudRaf(): void {
   if (sim.state.phase === "playing") syncUI();
-  window.requestAnimationFrame(hudRaf);
+  hudFrame = window.requestAnimationFrame(hudRaf);
 }
-window.requestAnimationFrame(hudRaf);
+hudFrame = window.requestAnimationFrame(hudRaf);
 
 function clearInputs(): void {
   input.left = false;
@@ -219,7 +220,7 @@ window.addEventListener("blur", clearInputs);
 window.addEventListener("resize", () => syncUI());
 syncUI();
 
-initDormantPreviewBridge({
+const disposePreviewBridge = initDormantPreviewBridge({
   sim,
   specs: configFile.specs as readonly TuningSpecLike[],
   isReady: () => threeScene.isSceneReady(),
@@ -231,10 +232,19 @@ initDormantPreviewBridge({
   suspendAudio: () => audio.suspendAll(),
   restartRun: (seed, autoPlay = true) => {
     clearInputs();
-    threeScene.resetTiming();
+    threeScene.resetTiming(seed ?? sim.state.seed);
     handleEvents(sim.restart(seed ?? sim.state.seed, autoPlay));
     if (autoPlay) samplePlaytestSimulationTick();
   },
+});
+
+window.addEventListener("pagehide", ({ persisted }) => {
+  if (persisted) return;
+  window.cancelAnimationFrame(hudFrame);
+  window.clearTimeout(toastTimer);
+  disposePreviewBridge();
+  threeScene.dispose();
+  audio.dispose();
 });
 
 declare global {
@@ -296,7 +306,8 @@ window.__PRESSMAKE__ = {
   },
   reset(seed?: number) {
     clearInputs();
-    threeScene.resetTiming();
+    audio.suspendAll();
+    threeScene.resetTiming(seed ?? initialSeed);
     handleEvents(sim.restart(seed ?? initialSeed, false));
   },
   step(ticks: number, simInput?: Partial<SimInput>) {
@@ -308,11 +319,7 @@ window.__PRESSMAKE__ = {
       boost: simInput?.boost ?? input.boost,
     };
     const count = Math.max(0, Math.min(600, Math.floor(ticks)));
-    for (let i = 0; i < count; i++) {
-      const evs = sim.step(merged);
-      if (evs.length) handleEvents(evs);
-      samplePlaytestSimulationTick();
-    }
+    for (let i = 0; i < count; i++) threeScene.stepSimulation(merged);
     syncUI();
   },
   applyConfigPatch(patch: Partial<VoxelTuningValues>) {

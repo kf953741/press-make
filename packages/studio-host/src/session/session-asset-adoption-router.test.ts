@@ -292,6 +292,7 @@ describe("Wave 2A-1 Session Asset Adoption Router — Deterministic Preview / Sa
         const undonePreview = await host.undoEditCommand({
           projectId,
           projectSessionId: snapV1.projectSessionId,
+          expectedOperationId: previewRes.sessionAdoption!.result.operationId,
         });
         expect(undonePreview.result.status).toBe("accepted");
         expect(
@@ -300,20 +301,63 @@ describe("Wave 2A-1 Session Asset Adoption Router — Deterministic Preview / Sa
         expect(sha256Hex(await readFile(origFilePath))).toBe(origHash);
         expect(Buffer.compare(await readFile(origFilePath), origBytes)).toBe(0);
 
-        // 4. Redo (or re-preview) -> Save as formal revision v2 -> close & reopen verifies persistence!
-        const redone = await host.redoEditCommand({
+        const reference = {
           projectId,
           projectSessionId: snapV1.projectSessionId,
+          slotId: "hero-drone",
+          expectedRevision: 1,
+          expectedCasVersion: snapV1.pointers.casVersion,
+          promoteToRevision: false,
+        };
+        await expect(host.importAndAdoptLocalAsset({
+          ...reference,
+          referenceImageDataUrl: `data:image/jpeg;base64,${goodDronePng.toString("base64")}`,
+        })).rejects.toThrow(/does not match the data URL media type/);
+        await expect(host.importAndAdoptLocalAsset({
+          ...reference,
+          slotId: "missing-slot",
+          referenceImageDataUrl: `data:image/png;base64,${goodDronePng.toString("base64")}`,
+        })).rejects.toThrow(/requires a declared slot/);
+        const referencePreview = await host.importAndAdoptLocalAsset({
+          ...reference,
+          referenceImageDataUrl: `data:image/png;base64,${goodDronePng.toString("base64")}`,
         });
-        expect(redone.result.status).toBe("accepted");
-        expect(
-          redone.snapshot.documentView.assetSlots.find((s) => s.slotId === "hero-drone")?.adoptedHash,
-        ).toBe(goodDroneHash);
+        expect(referencePreview.committed).toBe(false);
+        expect(referencePreview.sessionAdoption?.result.status).toBe("accepted");
+        expect(referencePreview.sessionAdoption?.contentHash).toBe(goodDroneHash);
+        const staleUndo = await host.undoEditCommand({
+          projectId,
+          projectSessionId: snapV1.projectSessionId,
+          expectedOperationId: previewRes.sessionAdoption!.result.operationId,
+        });
+        expect(staleUndo.result.rejectionCode).toBe("REVISION_CONFLICT");
+        expect(staleUndo.snapshot.documentRevision).toBe(referencePreview.sessionAdoption?.snapshot.documentRevision);
 
+        const expectedSlotPreview = {
+          revision: reference.expectedRevision,
+          casVersion: reference.expectedCasVersion,
+          slotId: reference.slotId,
+          adoptedHash: goodDroneHash,
+          adoptedPath: referencePreview.sessionAdoption!.adoptedPath,
+        };
+        for (const stale of [
+          { ...expectedSlotPreview, adoptedHash: origHash },
+          { ...expectedSlotPreview, casVersion: reference.expectedCasVersion + 1 },
+        ]) {
+          const rejectedSave = await host.createCreatorCheckpoint({
+            projectId, projectSessionId: snapV1.projectSessionId, promoteToRevision: true, expectedSlotPreview: stale,
+          });
+          expect(rejectedSave.ok).toBe(false);
+          expect(rejectedSave.reason).toContain("changed before saving");
+          expect((await host.getProjectState()).pointers.previewRev).toBe(1);
+        }
+
+        // 4. Save the user reference as a formal revision and reopen the same bytes.
         const promotedV2 = await host.createCreatorCheckpoint({
           projectId,
           projectSessionId: snapV1.projectSessionId,
           promoteToRevision: true,
+          expectedSlotPreview,
           label: "Save hero-drone replacement",
         });
         expect(promotedV2.ok).toBe(true);
@@ -485,6 +529,8 @@ describe("Wave 2A-1 Session Asset Adoption Router — Deterministic Preview / Sa
               session: fakeSession as never,
               mediaContext: { projectId: projectIdB } as never,
               declaredSlot: sessionSnapshot.documentView.assetSlots[0]!,
+              documentRevision: sessionSnapshot.documentRevision,
+              projectSessionEpoch: sessionSnapshot.projectSessionEpoch,
             },
             expectedRevision: 1,
             expectedCasVersion: 1,

@@ -32,6 +32,18 @@ function makeSolidFrame(width: number, height: number, r: number, g: number, b: 
   return { width, height, channels: 4, pixels };
 }
 
+function makeGlbFixture(): Buffer {
+  const json = '{"asset":{"version":"2.0"}}';
+  const paddedJson = Buffer.from(json.padEnd(Math.ceil(json.length / 4) * 4, " "));
+  const header = Buffer.alloc(20);
+  header.write("glTF", 0);
+  header.writeUInt32LE(2, 4);
+  header.writeUInt32LE(header.length + paddedJson.length, 8);
+  header.writeUInt32LE(paddedJson.length, 12);
+  header.write("JSON", 16);
+  return Buffer.concat([header, paddedJson]);
+}
+
 function fillRect(
   frame: { width: number; height: number; channels: number; pixels: Uint8Array },
   rx: number,
@@ -294,6 +306,19 @@ function makeFixtureHtml(opts: {
 }
 
 describe("delivery-health-gate pure detectors", () => {
+  it("detects one-pixel high-contrast or dark vector strokes between the sample grid lines", () => {
+    const compactViewport = { width: 390, height: 844 };
+    const canvas = { x: 0, y: 0, ...compactViewport, backingWidth: 780, backingHeight: 1688 };
+    for (const [background, foreground] of [[250, 0], [3, 8]] as const) {
+      const frame = makeSolidFrame(780, 1688, background, background, background);
+      fillRect(frame, 127, 303, 1, 300, foreground, foreground, foreground);
+      const health = assessCanvasFrameHealth(frame, canvas, compactViewport);
+      expect(health.nonBlank).toBe(true);
+      expect(health.stats.sparseDetailVerified).toBe(true);
+      expect(health.isDarkScene).toBe(background === 3);
+    }
+  });
+
   it("accurately rejects blank black, blank white, uniform solid, 1-LSB dithering, 1px border bleed, WebGL context loss, and never-drawn frames", () => {
     const vp = { width: 320, height: 180 };
     const rect = { x: 0, y: 0, width: 320, height: 180, backingWidth: 320, backingHeight: 180 };
@@ -525,10 +550,7 @@ describe("delivery-health-gate pure detectors", () => {
     expect(corruptGlb?.blocking).toBe(true);
     expect(corruptGlb?.reason).toContain("Corrupt GLB");
 
-    const validGlbBytes = Buffer.alloc(16);
-    validGlbBytes.write("glTF", 0, "ascii");
-    validGlbBytes.writeUInt32LE(2, 4);
-    validGlbBytes.writeUInt32LE(16, 8);
+    const validGlbBytes = makeGlbFixture();
     expect(
       validateBinaryAssetBuffer({
         url: `${origin}/assets/hero.glb`,
@@ -536,6 +558,9 @@ describe("delivery-health-gate pure detectors", () => {
         allowedOrigin: origin,
       }),
     ).toBeNull();
+    expect(validateBinaryAssetBuffer({
+      url: `${origin}/assets/hero.glb`, bytes: validGlbBytes.subarray(0, -4),
+    })?.reason).toContain("length mismatch");
 
     // Harmless requests MUST be ignored!
     expect(isHarmlessAssetPath(`${origin}/favicon.ico`)).toBe(true);
@@ -664,12 +689,13 @@ describe("Playwright real-browser delivery crash guard & dark-scene control", ()
         name: "corrupt GLB served with HTTP 200",
         files: [
           { path: "index.html", content: makeFixtureHtml({ mode: "corrupt-glb" }), contentType: "text/html; charset=utf-8" },
-          { path: "assets/models/hero.glb", content: Buffer.from("CORRUPT_BINARY_PAYLOAD"), contentType: "model/gltf-binary" },
+          { path: "assets/models/hero.glb", content: makeGlbFixture().subarray(0, -4), contentType: "model/gltf-binary" },
         ],
         verify: (ev) => {
           const allText = [...ev.consoleErrors, ...(ev.assertions.map((a) => a.message ?? ""))].join("\n");
           expect(allText).toContain("/assets/models/hero.glb");
           expect(allText).toContain("Corrupt GLB");
+          expect(allText).toContain("length mismatch");
         },
       },
       {
@@ -701,15 +727,20 @@ describe("Playwright real-browser delivery crash guard & dark-scene control", ()
     }
   }, 90_000);
 
-  it("100% passes a real dark-scene nocturnal game and ignores harmless warnings / favicon / .map probes", async () => {
+  it("passes a real nocturnal game even when an unused hidden canvas loses its WebGL context", async () => {
     const runner = new PlaywrightPlaytestRunner();
 
     for (const mode of ["dark-nocturnal", "harmless-warnings-and-map"] as const) {
       const root = await mkdtemp(path.join(os.tmpdir(), `pm-dhg-pass-${mode}-`));
       tempDirs.push(root);
-      const artifact = await buildMultiFileArtifact(root, [
-        { path: "index.html", content: makeFixtureHtml({ mode }), contentType: "text/html; charset=utf-8" },
-      ]);
+      const content = makeFixtureHtml({ mode }).replace("</body>", `<script>
+        const scratch = document.createElement("canvas");
+        scratch.hidden = true;
+        scratch.style.display = "none";
+        document.body.appendChild(scratch);
+        if (scratch.getContext("webgl")) scratch.dispatchEvent(new Event("webglcontextlost"));
+      </script></body>`);
+      const artifact = await buildMultiFileArtifact(root, [{ path: "index.html", content, contentType: "text/html; charset=utf-8" }]);
       // Cross-platform binary check sanity on sealed artifact with no corrupt models
       expect(await inspectSealedArtifactBinaryAsset(artifact, "http://127.0.0.1:9999/assets/none.glb")).toBeNull();
 

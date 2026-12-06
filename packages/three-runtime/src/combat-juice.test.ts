@@ -208,6 +208,7 @@ describe("3D Combat Juice & Arena Lighting Pack (@pressmake/three-runtime)", () 
       });
       const baseEmissiveHex = mat.emissive.getHex();
       const mesh = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), mat);
+      const otherActor = new THREE.Mesh(mesh.geometry, mat);
       mesh.scale.set(1.5, 1.5, 1.5);
 
       const ctrl = createCombatActorFeedbackController({ maxActors: 4, reducedMotion: false });
@@ -218,8 +219,13 @@ describe("3D Combat Juice & Arena Lighting Pack (@pressmake/three-runtime)", () 
       });
 
       // Immediately flashed and squashed around base scale (1.5)
-      expect(mat.emissive.r).toBeGreaterThan(0.8);
-      expect(mat.emissiveIntensity).toBeGreaterThan(0.8);
+      const flashMaterial = mesh.material;
+      const disposedFlash = vi.fn();
+      flashMaterial.addEventListener("dispose", disposedFlash);
+      expect(flashMaterial).not.toBe(mat);
+      expect(flashMaterial.emissive.r).toBeGreaterThan(0.8);
+      expect(flashMaterial.emissiveIntensity).toBeGreaterThan(0.8);
+      expect(otherActor.material.emissive.getHex()).toBe(baseEmissiveHex);
       expect(mesh.scale.x).toBeGreaterThan(1.5);
       expect(mesh.scale.y).toBeLessThan(1.5);
 
@@ -230,6 +236,8 @@ describe("3D Combat Juice & Arena Lighting Pack (@pressmake/three-runtime)", () 
 
       // Simulate ~1.2s -> flash, squash spring, and knockback settle and restore exact material baseline
       for (let i = 0; i < 80; i++) ctrl.update(1 / 60);
+      expect(mesh.material).toBe(mat);
+      expect(disposedFlash).toHaveBeenCalledOnce();
       expect(mat.emissive.getHex()).toBe(baseEmissiveHex);
       expect(mat.emissiveIntensity).toBeCloseTo(0.4, 4);
       expect(mesh.scale.x).toBeCloseTo(1.5, 3);
@@ -244,6 +252,9 @@ describe("3D Combat Juice & Arena Lighting Pack (@pressmake/three-runtime)", () 
       expect(ctrl.activeCount()).toBeLessThanOrEqual(4);
 
       ctrl.dispose();
+      ctrl.dispose();
+      expect(disposedFlash).toHaveBeenCalledOnce();
+      expect(ctrl.triggerHit(mesh)).toBe(false);
       mesh.geometry.dispose();
       mat.dispose();
       for (const extra of extras) {
@@ -333,6 +344,8 @@ describe("3D Combat Juice & Arena Lighting Pack (@pressmake/three-runtime)", () 
       expect(normalPool.getStats().activeRings).toBe(2);
       expect(reducedPool.getStats().activeRings).toBe(1);
       expect(reducedPool.getStats().activeSparks).toBeLessThan(normalPool.getStats().activeSparks);
+      normalPool.setReducedMotion(true);
+      expect(normalPool.getStats()).toMatchObject({ activeRings: 0, activeSparks: 0 });
 
       normalPool.dispose();
       reducedPool.dispose();
@@ -368,6 +381,24 @@ describe("3D Combat Juice & Arena Lighting Pack (@pressmake/three-runtime)", () 
   });
 
   describe("CombatAudioSynth — Node safety, autoplay gate, mute & 4 distinct combat cues", () => {
+    it("releases local voices during mute and suspend without suspending or closing a borrowed context", () => {
+      const { ctx, advanceTime } = createMockCombatAudioContext("running");
+      const synth = createCombatAudioSynth({ audioContext: ctx });
+      expect(synth.play("swing")).toBe(true);
+      synth.setMuted(true);
+      expect(synth.getStats().activeVoiceCount).toBe(0);
+      synth.setMuted(false);
+      advanceTime(0.15);
+      expect(synth.play("hit")).toBe(true);
+      synth.suspend();
+      expect(synth.getStats().activeVoiceCount).toBe(0);
+      expect(ctx.suspend).not.toHaveBeenCalled();
+      expect(synth.play("swing")).toBe(false);
+      synth.dispose();
+      synth.dispose();
+      expect(ctx.close).not.toHaveBeenCalled();
+    });
+
     it("degrades with zero errors in headless Node without AudioContext", () => {
       const synth = createCombatAudioSynth();
       expect(() => synth.unlock()).not.toThrow();
@@ -516,9 +547,13 @@ describe("3D Combat Juice & Arena Lighting Pack (@pressmake/three-runtime)", () 
       single.setRadius(2.0, 1.5);
       expect(single.mesh.scale.x).toBe(2.0);
       expect(single.mesh.scale.z).toBe(1.5);
-      single.dispose();
-
       const pool = createContactShadowPool(scene, { maxShadows: 4 });
+      const texture = (single.mesh.material as THREE.MeshBasicMaterial).map!;
+      const disposeTexture = vi.fn();
+      texture.addEventListener("dispose", disposeTexture);
+      single.dispose();
+      single.dispose();
+      expect(disposeTexture).not.toHaveBeenCalled();
       pool.beginFrame();
       expect(pool.pushShadow(0, 0, 1.5)).toBe(true);
       expect(pool.pushShadow(3, -2, 1.0)).toBe(true);
@@ -528,6 +563,8 @@ describe("3D Combat Juice & Arena Lighting Pack (@pressmake/three-runtime)", () 
       expect(pool.commit()).toBe(4);
       expect(pool.mesh.count).toBe(4);
       pool.dispose();
+      pool.dispose();
+      expect(disposeTexture).toHaveBeenCalledOnce();
       expect(scene.children).toHaveLength(0);
 
       const mat = applyCharacterRimReadability(new THREE.MeshStandardMaterial({ color: 0x38bdf8 }), {

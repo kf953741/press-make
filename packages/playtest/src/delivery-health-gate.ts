@@ -1,5 +1,8 @@
+import { constants as fsConstants } from "node:fs";
 import { open } from "node:fs/promises";
 import path from "node:path";
+import { assertSafeRelativePosixPath } from "@pressmake/protocol";
+import { parseGlbDocumentJson, readGlbLayout } from "@pressmake/protocol/node";
 import type {
   BuiltArtifact,
   PlaytestEvidence,
@@ -56,6 +59,7 @@ export interface DeliveryFrameStats {
   readonly nonDominantPixels: number;
   readonly meaningfulDiffPixels: number;
   readonly brightAccentPixels: number;
+  readonly sparseDetailVerified?: true;
 }
 
 export interface CanvasHealthAssessment {
@@ -253,6 +257,24 @@ const EMPTY_FRAME_STATS: DeliveryFrameStats = Object.freeze({
   brightAccentPixels: 0,
 });
 
+/** Select the same visible canvas for both screenshot bounds and renderer telemetry. */
+export const IN_PAGE_PRIMARY_CANVAS_FN = `() => {
+  let best = null;
+  let bestArea = 0;
+  for (const canvas of document.querySelectorAll("canvas")) {
+    if (typeof canvas.checkVisibility === "function" &&
+        !canvas.checkVisibility({ opacityProperty: true, visibilityProperty: true })) continue;
+    const rect = canvas.getBoundingClientRect();
+    const area = Math.max(0, Math.min(innerWidth, rect.right) - Math.max(0, rect.left)) *
+      Math.max(0, Math.min(innerHeight, rect.bottom) - Math.max(0, rect.top));
+    if (area > bestArea) {
+      bestArea = area;
+      best = canvas;
+    }
+  }
+  return best;
+}`;
+
 /**
  * Lightweight, read-only init script installed before game code executes in Playwright,
  * ElectronPlaytestRunner, and Electron shared verification windows.
@@ -260,58 +282,20 @@ const EMPTY_FRAME_STATS: DeliveryFrameStats = Object.freeze({
  * AudioContext.decodeAudioData failures, and uncaught runtime errors / unhandled rejections.
  */
 export const IN_PAGE_INSTALL_DELIVERY_HEALTH_PROBE_FN = `(() => {
-  if (globalThis.__pmDeliveryHealthState) return;
+  if (globalThis.__pmReadDeliveryHealth) return;
   const MAX_RECORDS = 24;
   const state = {
-    webglContextLost: false,
-    webglContextLostCount: 0,
-    webglContextRestored: false,
-    hasCanvasContext: false,
-    webglDrawCalls: 0,
-    canvas2dDrawCalls: 0,
     rafFrames: 0,
     resourceErrors: [],
     runtimeErrors: [],
     audioDecodeErrors: [],
-    webglContexts: [],
   };
-  Object.defineProperty(globalThis, "__pmDeliveryHealthState", {
-    value: state,
-    configurable: false,
-    enumerable: false,
-  });
+  const canvasHealth = new WeakMap();
+  const findPrimaryCanvas = ${IN_PAGE_PRIMARY_CANVAS_FN};
 
   const pushLimited = (arr, item) => {
     if (arr.length < MAX_RECORDS) arr.push(item);
   };
-
-  const trackCanvasContextLost = (canvas) => {
-    if (!canvas || canvas.__pmContextLostTracked) return;
-    try {
-      canvas.__pmContextLostTracked = true;
-      canvas.addEventListener("webglcontextlost", () => {
-        state.webglContextLost = true;
-        state.webglContextLostCount += 1;
-        state.webglContextRestored = false;
-      });
-      canvas.addEventListener("webglcontextrestored", () => {
-        state.webglContextRestored = true;
-        state.webglContextLost = false;
-      });
-    } catch {}
-  };
-
-  try {
-    window.addEventListener("webglcontextlost", () => {
-      state.webglContextLost = true;
-      state.webglContextLostCount += 1;
-      state.webglContextRestored = false;
-    }, true);
-    window.addEventListener("webglcontextrestored", () => {
-      state.webglContextRestored = true;
-      state.webglContextLost = false;
-    }, true);
-  } catch {}
 
   const wrapMethod = (proto, key, after) => {
     try {
@@ -330,31 +314,38 @@ export const IN_PAGE_INSTALL_DELIVERY_HEALTH_PROBE_FN = `(() => {
   };
 
   wrapMethod(HTMLCanvasElement.prototype, "getContext", (canvas, args, ctx) => {
-    if (!ctx) return;
-    state.hasCanvasContext = true;
+    if (!ctx || canvasHealth.has(canvas)) return;
     const kind = String(args[0] || "");
+    const health = { kind, ctx, lost: false, lostCount: 0, restored: false, drawCalls: 0 };
+    canvasHealth.set(canvas, health);
     if (kind === "webgl" || kind === "webgl2" || kind === "experimental-webgl") {
-      trackCanvasContextLost(canvas);
-      if (state.webglContexts.length < 16 && !state.webglContexts.includes(ctx)) {
-        state.webglContexts.push(ctx);
-      }
+      canvas.addEventListener("webglcontextlost", () => {
+        health.lost = true;
+        health.lostCount += 1;
+        health.restored = false;
+      });
+      canvas.addEventListener("webglcontextrestored", () => {
+        health.lost = false;
+        health.restored = true;
+      });
     }
   });
 
+  const countDraw = (ctx) => {
+    const health = canvasHealth.get(ctx.canvas);
+    if (health) health.drawCalls += 1;
+  };
+
   for (const proto of [globalThis.WebGLRenderingContext?.prototype, globalThis.WebGL2RenderingContext?.prototype]) {
     if (!proto) continue;
-    for (const method of ["drawArrays", "drawElements", "drawArraysInstanced", "drawElementsInstanced", "drawRangeElements"]) {
-      wrapMethod(proto, method, () => {
-        state.webglDrawCalls += 1;
-      });
+    for (const method of ["drawArrays", "drawElements", "drawArraysInstanced", "drawElementsInstanced", "drawRangeElements", "blitFramebuffer"]) {
+      if (Object.hasOwn(proto, method)) wrapMethod(proto, method, countDraw);
     }
   }
 
   if (globalThis.CanvasRenderingContext2D?.prototype) {
     for (const method of ["fillRect", "strokeRect", "drawImage", "fill", "stroke", "fillText", "strokeText", "putImageData"]) {
-      wrapMethod(globalThis.CanvasRenderingContext2D.prototype, method, () => {
-        state.canvas2dDrawCalls += 1;
-      });
+      wrapMethod(globalThis.CanvasRenderingContext2D.prototype, method, countDraw);
     }
   }
 
@@ -453,14 +444,9 @@ export const IN_PAGE_INSTALL_DELIVERY_HEALTH_PROBE_FN = `(() => {
 
   Object.defineProperty(globalThis, "__pmReadDeliveryHealth", {
     value: () => {
-      let anyContextLost = state.webglContextLost;
-      for (const gl of state.webglContexts) {
-        try {
-          if (gl && typeof gl.isContextLost === "function" && gl.isContextLost()) {
-            anyContextLost = true;
-          }
-        } catch {}
-      }
+      const health = canvasHealth.get(findPrimaryCanvas());
+      let contextLost = health?.lost === true;
+      try { contextLost ||= health?.ctx?.isContextLost?.() === true; } catch {}
       const brokenImages = [];
       try {
         for (const img of document.querySelectorAll("img")) {
@@ -481,12 +467,12 @@ export const IN_PAGE_INSTALL_DELIVERY_HEALTH_PROBE_FN = `(() => {
       } catch {}
       return {
         __pmDeliveryHealthProbe: true,
-        webglContextLost: anyContextLost,
-        webglContextLostCount: state.webglContextLostCount,
-        webglContextRestored: state.webglContextRestored,
-        hasCanvasContext: state.hasCanvasContext,
-        webglDrawCalls: state.webglDrawCalls,
-        canvas2dDrawCalls: state.canvas2dDrawCalls,
+        webglContextLost: contextLost,
+        webglContextLostCount: health?.lostCount ?? 0,
+        webglContextRestored: health?.restored === true,
+        hasCanvasContext: ["2d", "webgl", "webgl2", "experimental-webgl"].includes(health?.kind),
+        webglDrawCalls: health && health.kind !== "2d" ? health.drawCalls : 0,
+        canvas2dDrawCalls: health?.kind === "2d" ? health.drawCalls : 0,
         rafFrames: state.rafFrames,
         resourceErrors: state.resourceErrors.slice(),
         runtimeErrors: state.runtimeErrors.slice(),
@@ -613,13 +599,11 @@ export function parseInPageDeliveryHealthSnapshot(
 export function sanitizeDiagnosticUrl(rawUrl: string, allowedOrigin?: string): string {
   const trimmed = rawUrl.trim();
   if (!trimmed) return "";
-  if (allowedOrigin && trimmed.startsWith(allowedOrigin)) {
-    const rest = trimmed.slice(allowedOrigin.length);
-    return rest.startsWith("/") ? rest : `/${rest}`;
-  }
   try {
     const parsed = new URL(trimmed);
+    if (parsed.protocol === "data:") return "<inline data URL>";
     if (
+      parsed.origin === allowedOrigin ||
       parsed.hostname === "127.0.0.1" ||
       parsed.hostname === "localhost" ||
       parsed.hostname === "[::1]"
@@ -738,6 +722,18 @@ export function classifyHttpResponseAssetFailure(
  * (e.g. catches corrupt/truncated `.glb`, broken `.png`, invalid `.gltf`, or 0-byte audio
  * even when served with HTTP 200).
  */
+function corruptGlbFailure(url: string, error: unknown): AssetFailureClassification {
+  const reason = `Corrupt GLB asset at ${url}: ${error instanceof Error ? error.message : String(error)}`;
+  return { blocking: true, kind: "model", url, reason, formatted: `[MISSING_ASSET:model] ${reason}` };
+}
+
+function validateGlbDocument(json: Buffer): void {
+  const { asset } = parseGlbDocumentJson(json);
+  if (!asset || typeof asset !== "object" || !("version" in asset) || asset.version !== "2.0") {
+    throw new Error("GLB JSON must declare glTF asset.version 2.0");
+  }
+}
+
 export function validateBinaryAssetBuffer(params: {
   readonly url: string;
   readonly bytes: Uint8Array;
@@ -761,21 +757,14 @@ export function validateBinaryAssetBuffer(params: {
   }
 
   if (ext === ".glb") {
-    const validGlbMagic =
-      buf.byteLength >= 12 &&
-      buf[0] === 0x67 && // 'g'
-      buf[1] === 0x6c && // 'l'
-      buf[2] === 0x54 && // 'T'
-      buf[3] === 0x46;   // 'F'
-    if (!validGlbMagic) {
-      const reason = `Corrupt GLB binary header at ${cleanUrl} (${buf.byteLength} bytes; expected glTF magic)`;
-      return {
-        blocking: true,
-        kind: "model",
-        url: cleanUrl,
-        reason,
-        formatted: `[MISSING_ASSET:model] ${reason}`,
-      };
+    try {
+      const bytes = Buffer.from(buf.buffer, buf.byteOffset, buf.byteLength);
+      const layout = readGlbLayout(bytes.subarray(0, 12), bytes.length);
+      let step = layout.next();
+      while (!step.done) step = layout.next(bytes.subarray(step.value, step.value + 8));
+      validateGlbDocument(bytes.subarray(20, 20 + step.value.jsonBytes));
+    } catch (error) {
+      return corruptGlbFailure(cleanUrl, error);
     }
   } else if (ext === ".gltf") {
     const prefix = Buffer.from(buf.subarray(0, Math.min(buf.byteLength, 256)))
@@ -849,19 +838,24 @@ export function validateBinaryAssetBuffer(params: {
 }
 
 /**
- * Inspects a same-origin sealed artifact file header directly on disk (reading at most 256 bytes,
- * cross-platform path-safe) to detect corrupt GLB/GLTF/PNG/JPEG/WebP payloads served with HTTP 200.
+ * Checks same-origin binary assets from the sealed manifest. GLB validation reads its chunk
+ * headers and JSON without allocating the binary geometry payload.
  */
 export async function inspectSealedArtifactBinaryAsset(
   artifact: Pick<BuiltArtifact, "outDir" | "manifest">,
   rawUrl: string,
   allowedOrigin?: string,
 ): Promise<AssetFailureClassification | null> {
-  const kind = classifyAssetUrlKind(rawUrl);
+  let relPosix: string;
+  try {
+    const url = new URL(rawUrl, allowedOrigin ?? "http://127.0.0.1");
+    if (allowedOrigin && url.origin !== allowedOrigin) return null;
+    relPosix = assertSafeRelativePosixPath(decodeURIComponent(url.pathname).replace(/^\/+/, ""));
+  } catch {
+    return null;
+  }
+  const kind = classifyAssetUrlKind(relPosix);
   if (kind !== "model" && kind !== "texture" && kind !== "audio") return null;
-  const pathname = extractAssetPathname(rawUrl);
-  const relPosix = pathname.replace(/^\/+/, "");
-  if (!relPosix || relPosix.includes("..")) return null;
   const manifestEntry = artifact.manifest.files.find(
     (f) => f.path.replace(/\\/g, "/") === relPosix,
   );
@@ -873,8 +867,31 @@ export async function inspectSealedArtifactBinaryAsset(
   if (relCheck.startsWith("..") || path.isAbsolute(relCheck)) return null;
 
   try {
-    const fh = await open(absFile, "r");
+    const fh = await open(absFile, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0));
     try {
+      if (path.posix.extname(relPosix).toLowerCase() === ".glb") {
+        try {
+          const file = await fh.stat();
+          if (!file.isFile() || file.size !== manifestEntry.bytes) throw new Error("File size does not match sealed manifest");
+          const readExact = async (offset: number, length: number): Promise<Buffer> => {
+            const bytes = Buffer.alloc(length);
+            let filled = 0;
+            while (filled < length) {
+              const { bytesRead } = await fh.read(bytes, filled, length - filled, offset + filled);
+              if (bytesRead === 0) throw new Error("Truncated GLB file");
+              filled += bytesRead;
+            }
+            return bytes;
+          };
+          const layout = readGlbLayout(await readExact(0, 12), file.size);
+          let step = layout.next();
+          while (!step.done) step = layout.next(await readExact(step.value, 8));
+          validateGlbDocument(await readExact(20, step.value.jsonBytes));
+          return null;
+        } catch (error) {
+          return corruptGlbFailure(sanitizeDiagnosticUrl(rawUrl, allowedOrigin), error);
+        }
+      }
       const probeLen = Math.min(256, Math.max(0, manifestEntry.bytes));
       const buf = Buffer.alloc(probeLen);
       const { bytesRead } = probeLen > 0 ? await fh.read(buf, 0, probeLen, 0) : { bytesRead: 0 };
@@ -1134,13 +1151,46 @@ export function collectInPageHealthFailures(params: {
   return { extraPageErrors, extraMissingAssets };
 }
 
+function hasSparseCanvasDetail(
+  image: { width: number; channels: number; pixels: Uint8Array },
+  bounds: { minX: number; minY: number; maxX: number; maxY: number },
+  background: readonly [number, number, number],
+  dark: boolean,
+): boolean {
+  // Sample every pixel only when the coarse grid is inconclusive. Thin vector strokes
+  // can fall entirely between grid lines on one viewport/GPU but intersect on another.
+  const lastRow = new Uint8Array(bounds.maxX - bounds.minX + 1);
+  const [r, g, b] = background;
+  const channelThreshold = dark ? 5 : 10;
+  const totalThreshold = dark ? 12 : 18;
+  let connectedPixels = 0;
+  for (let y = bounds.minY; y <= bounds.maxY; y++) {
+    let left = 0;
+    let upperLeft = 0;
+    for (let x = bounds.minX; x <= bounds.maxX; x++) {
+      const idx = (y * image.width + x) * image.channels;
+      const alpha = image.channels >= 4 ? image.pixels[idx + 3]! / 255 : 1;
+      const dr = Math.abs(image.pixels[idx]! * alpha - r);
+      const dg = Math.abs(image.pixels[idx + 1]! * alpha - g);
+      const db = Math.abs(image.pixels[idx + 2]! * alpha - b);
+      const visible = alpha > 0.02 && (dr + dg + db >= totalThreshold || Math.max(dr, dg, db) >= channelThreshold) ? 1 : 0;
+      const col = x - bounds.minX;
+      const above = lastRow[col] ?? 0;
+      if (visible && (left || upperLeft || above || lastRow[col + 1]) && ++connectedPixels >= 3) return true;
+      lastRow[col] = visible;
+      left = visible;
+      upperLeft = above;
+    }
+  }
+  return false;
+}
+
 /**
  * Inspects a decoded RGBA PNG screenshot within the primary `<canvas>` region plus optional
  * in-page WebGL/draw health telemetry to:
  * 1. Accurately reject blank black, blank white, uniform solid, 1-LSB dithered, 1px-bleed dead
  *    frames, zero-size/missing/offscreen canvases, WebGL context loss, and never-drawn buffers;
- * 2. 100% pass genuine dark-scene / nocturnal games (very low meanLuma, e.g. dark night sky +
- *    glowing neon hero / warm streetlamp / twilight gradient) with ZERO false positives!
+ * 2. Recognize visible night-scene detail and sparse vector geometry independent of overall brightness.
  */
 export function assessCanvasFrameHealth(
   decoded: { width: number; height: number; channels: number; pixels: Uint8Array },
@@ -1381,24 +1431,10 @@ export function assessCanvasFrameHealth(
     brightAccentPixels,
   };
 
-  if (opaquePixels === 0) {
-    return {
-      nonBlank: false,
-      distinctColorBins,
-      channelSpread,
-      sampledPixels,
-      classification: "never_drawn",
-      isDarkScene: false,
-      webglContextLost: false,
-      stats,
-      reason: "Canvas frame is completely transparent (alpha=0 across all sampled pixels)",
-    };
-  }
-
   const hasColorSeparation = channelSpread >= 12 || maxChannelDelta >= 8;
   const minContentPixels = sampledPixels >= 32 ? 2 : 1;
-  const hasRealContent =
-    hasColorSeparation &&
+  const hasSampledContent =
+    opaquePixels > 0 && hasColorSeparation &&
     (
       (meaningfulDiffPixels >= minContentPixels && (distinctColorBins >= 2 || channelSpread >= 24)) ||
       (rgbStdDev >= 0.008 && nonDominantPixels >= minContentPixels) ||
@@ -1406,8 +1442,11 @@ export function assessCanvasFrameHealth(
       (distinctColorBins >= 4 && nonDominantPixels >= minContentPixels)
     );
 
-  if (hasRealContent) {
-    const isDarkScene = meanLuma <= 0.16;
+  const isDarkScene = meanLuma <= 0.16;
+  const sparseDetailVerified = !hasSampledContent && hasSparseCanvasDetail(
+    decoded, { minX, minY, maxX, maxY }, [domR, domG, domB], isDarkScene,
+  );
+  if (hasSampledContent || sparseDetailVerified) {
     return {
       nonBlank: true,
       distinctColorBins,
@@ -1416,14 +1455,17 @@ export function assessCanvasFrameHealth(
       classification: isDarkScene ? "dark_scene_valid" : "rendered",
       isDarkScene,
       webglContextLost: false,
-      stats,
+      stats: sparseDetailVerified ? { ...stats, sparseDetailVerified: true } : stats,
     };
   }
 
   // Uniform or dead frame: determine exact classification so AI repair gets crystal-clear diagnosis.
   let classification: CanvasFrameClassification;
   let detailLabel: string;
-  if (
+  if (opaquePixels === 0) {
+    classification = "never_drawn";
+    detailLabel = "No visible content in the transparent canvas frame";
+  } else if (
     runtimeHealth &&
     runtimeHealth.hasCanvasContext &&
     runtimeHealth.webglDrawCalls === 0 &&
@@ -1549,9 +1591,11 @@ export function buildDeliveryHealthReport(
     const urlMatch = /(?:https?:\/\/[^\s)]+|\/[^\s)]+\.[a-z0-9]{1,8}(?:\?[^\s)]*)?)/i.exec(text);
     const assetUrl = urlMatch?.[0];
     if (assetUrl) seenAssetUrls.add(assetUrl);
-    const isAudio = /audio|decodeAudioData|MEDIA_ERR/i.test(text);
-    const isModel = /model|glb|gltf/i.test(text);
-    const isTexture = /texture|img|png|jpg|jpeg|webp|svg/i.test(text);
+    const tag = /\[MISSING_ASSET:([a-z]+)\]/i.exec(text)?.[1]?.toLowerCase();
+    const kind = tag ?? (assetUrl ? classifyAssetUrlKind(assetUrl) : null);
+    const isAudio = kind === "audio" || (!kind && /decodeAudioData|MEDIA_ERR/i.test(text));
+    const isModel = kind === "model";
+    const isTexture = kind === "texture";
     const code = isAudio
       ? "AUDIO_DECODE_OR_LOAD_ERROR"
       : isModel

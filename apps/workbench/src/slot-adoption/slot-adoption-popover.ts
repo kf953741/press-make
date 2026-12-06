@@ -30,6 +30,8 @@ import {
 interface RuntimeSessionAdoptionPayload {
   readonly result: {
     readonly status: "accepted" | "rejected";
+    readonly operationId: string;
+    readonly coalesced?: boolean;
     readonly reason?: string;
     readonly documentRevision?: number;
   };
@@ -110,17 +112,19 @@ function decodeImageDimensions(dataUrl: string): Promise<{ width: number; height
   if (typeof Image !== "function") return Promise.resolve(null);
   return new Promise((resolve) => {
     const img = new Image();
-    const timer = window.setTimeout(() => resolve(null), 2500);
-    img.onload = () => {
+    const finish = (dimensions: { width: number; height: number } | null) => {
       window.clearTimeout(timer);
+      img.onload = img.onerror = null;
+      if (!dimensions) img.removeAttribute("src");
+      resolve(dimensions);
+    };
+    const timer = window.setTimeout(() => finish(null), 2500);
+    img.onload = () => {
       const w = img.naturalWidth || img.width;
       const h = img.naturalHeight || img.height;
-      resolve(w > 0 && h > 0 ? { width: w, height: h } : null);
+      finish(w > 0 && h > 0 ? { width: w, height: h } : null);
     };
-    img.onerror = () => {
-      window.clearTimeout(timer);
-      resolve(null);
-    };
+    img.onerror = () => finish(null);
     img.src = dataUrl;
   });
 }
@@ -163,12 +167,14 @@ export function createSlotAdoptionController(opts: SlotAdoptionControllerOptions
   let status: SlotAdoptionStatus = "idle";
   let errorMessage: string | null = null;
   let activePreview: SlotAdoptionPreviewState | null = null;
+  const earlierPreviews: SlotAdoptionPreviewState[] = [];
   let activeReferenceCandidate: SessionReferenceImage | null = null;
   let comparingOriginal = false;
   let savedInfo: { revision: number; previousRevision: number; slotId: string } | null = null;
   let stageTabActive = true;
-  let preservingPopoverAcrossRemount = false;
+  let preservingPopoverForOp: number | null = null;
   const baselineThumbCache = new Map<string, { dataUrl: string; width?: number; height?: number }>();
+  const pendingBaselineThumbs = new Set<string>();
 
   // 1. Mount Stage Selection Quick Chip Button inside #selection-chip
   const chipBtn = document.createElement("button");
@@ -247,11 +253,20 @@ export function createSlotAdoptionController(opts: SlotAdoptionControllerOptions
     return `${sessionId}:${slot.slotId}:${slot.adoptedPath}:${slot.adoptedHash}`;
   }
 
+  function rememberBaseline(key: string, preview: { dataUrl: string; width?: number; height?: number }): void {
+    baselineThumbCache.set(key, preview);
+    if (baselineThumbCache.size > 8) {
+      const oldest = baselineThumbCache.keys().next().value;
+      if (oldest) baselineThumbCache.delete(oldest);
+    }
+  }
+
   async function ensureBaselineThumbLoaded(slot: AssetSlotEntry): Promise<void> {
     const snap = projectState.snapshot;
     if (!snap || !isRasterSlotKind(slot.kind) || typeof desktop.readWorkspaceMediaAsset !== "function") return;
     const key = baselineCacheKey(snap.projectSessionId, slot);
-    if (baselineThumbCache.has(key)) return;
+    if (baselineThumbCache.has(key) || pendingBaselineThumbs.has(key)) return;
+    pendingBaselineThumbs.add(key);
     const fixedSessionId = snap.projectSessionId;
     const fixedProjectId = snap.project.projectId;
     try {
@@ -261,13 +276,15 @@ export function createSlotAdoptionController(opts: SlotAdoptionControllerOptions
         relPath: slot.adoptedPath,
       });
       if (
+        projectState.projectSwitching ||
+        boundProjectSessionId !== fixedSessionId ||
         projectState.snapshot?.projectSessionId !== fixedSessionId ||
         projectState.snapshot?.project.projectId !== fixedProjectId
       ) {
         return;
       }
       if (media?.dataUrl) {
-        baselineThumbCache.set(key, {
+        rememberBaseline(key, {
           dataUrl: media.dataUrl,
           ...(media.width !== undefined ? { width: media.width } : {}),
           ...(media.height !== undefined ? { height: media.height } : {}),
@@ -278,7 +295,20 @@ export function createSlotAdoptionController(opts: SlotAdoptionControllerOptions
       }
     } catch {
       // Baseline preview thumbnail is best-effort only.
+    } finally {
+      pendingBaselineThumbs.delete(key);
     }
+  }
+
+  function setPreview(preview: SlotAdoptionPreviewState): void {
+    if (activePreview?.persistedInSession && preview.persistedInSession) earlierPreviews.push(activePreview);
+    activePreview = preview;
+  }
+
+  function keepExistingPreviewIfUnchanged(adoption: RuntimeSessionAdoptionPayload): boolean {
+    if (!adoption.result.coalesced) return false;
+    status = activePreview ? (activePreview.persistedInSession ? "previewing" : "reference_only") : "idle";
+    return true;
   }
 
   function syncComposerQuickApply(): void {
@@ -290,7 +320,8 @@ export function createSlotAdoptionController(opts: SlotAdoptionControllerOptions
       slots,
       attachments: refs,
     });
-    if (!quick.visible || !quick.slot || !isRasterSlotKind(quick.slot.kind)) {
+    if (!quick.visible || !quick.slot || !isRasterSlotKind(quick.slot.kind) ||
+        (activePreview?.persistedInSession && activePreview.slotId !== quick.slot.slotId)) {
       composerApplyBtn.classList.add("hidden");
       composerApplyBtn.textContent = "";
       return;
@@ -302,7 +333,7 @@ export function createSlotAdoptionController(opts: SlotAdoptionControllerOptions
 
   function syncStageSelectionChip(): void {
     const slot = getResolvedExplicitSlot(stageState.selectedObject);
-    if (!slot) {
+    if (!slot || (activePreview?.persistedInSession && activePreview.slotId !== slot.slotId)) {
       if (activeSlot) {
         chipBtnLabel.textContent = activeSlot.kind === "model3d" ? t("slotAdopt.chipActionModel") : t("slotAdopt.chipAction");
       }
@@ -846,7 +877,7 @@ export function createSlotAdoptionController(opts: SlotAdoptionControllerOptions
     }
 
     if (!isCurrentOp(fixedProjectId, fixedSessionId, seq)) {
-      localBusy = false;
+      if (seq === opSeq) localBusy = false;
       return;
     }
     if (!picked || picked.canceled || !picked.path) {
@@ -859,7 +890,9 @@ export function createSlotAdoptionController(opts: SlotAdoptionControllerOptions
     const latestBeforeAdopt = projectState.snapshot;
     if (
       !latestBeforeAdopt ||
-      latestBeforeAdopt.pointers.previewRev === null ||
+      latestBeforeAdopt.pointers.previewRev !== snap.pointers.previewRev ||
+      latestBeforeAdopt.pointers.casVersion !== snap.pointers.casVersion ||
+      stageState.selectedObject?.objectId !== entity.objectId ||
       opts.isAnyWriteRunning() ||
       stage.getAbState()?.active ||
       opts.isSyncPendingSnapshot(latestBeforeAdopt)
@@ -892,12 +925,13 @@ export function createSlotAdoptionController(opts: SlotAdoptionControllerOptions
 
       const sessionAdoption = extractSessionAdoption(res);
       if (sessionAdoption && sessionAdoption.result.status === "accepted") {
+        if (keepExistingPreviewIfUnchanged(sessionAdoption)) return;
         await opts.creatorSession?.syncFromProject(projectState.snapshot);
         if (!isCurrentOp(fixedProjectId, fixedSessionId, seq)) return;
         activeReferenceCandidate = null;
         comparingOriginal = false;
         savedInfo = null;
-        activePreview = {
+        setPreview({
           slotId: slot.slotId,
           entityId: entity.objectId,
           dataUrl: sessionAdoption.previewDataUrl ?? "",
@@ -909,10 +943,12 @@ export function createSlotAdoptionController(opts: SlotAdoptionControllerOptions
           ...(sessionAdoption.bytes !== undefined ? { bytes: sessionAdoption.bytes } : {}),
           sourceLabel: picked.path.split(/[\\/]/).pop() ?? slot.label,
           persistedInSession: true,
+          operationId: sessionAdoption.result.operationId,
           originalHash: slot.adoptedHash,
           originalPath: slot.adoptedPath,
           baseRevision: latestBeforeAdopt.pointers.previewRev,
-        };
+          baseCasVersion: latestBeforeAdopt.pointers.casVersion,
+        });
         status = "previewing";
         errorMessage = null;
         opts.showToast(t("slotAdopt.toastPreviewReady", { label: slot.label }), 2800);
@@ -987,20 +1023,21 @@ export function createSlotAdoptionController(opts: SlotAdoptionControllerOptions
     status = "validating";
     renderAll();
 
-    // 1. Client-side pre-flight binary magic, size & real decoded dimension / aspect check
-    const dims = await decodeImageDimensions(ref.dataUrl);
+    // Validate the prefix and size before asking the browser to decode the reference.
+    const preflight = validateReferenceImageDataUrlForSlot(ref.dataUrl, slot);
+    const dims = preflight.ok ? await decodeImageDimensions(ref.dataUrl) : null;
     if (!isCurrentOp(fixedProjectId, fixedSessionId, seq)) {
-      localBusy = false;
+      if (seq === opSeq) localBusy = false;
       return;
     }
-    const validated = validateReferenceImageDataUrlForSlot(ref.dataUrl, slot, dims);
-    if (!validated.ok) {
+    const validated = preflight.ok ? validateReferenceImageDataUrlForSlot(ref.dataUrl, slot, dims) : preflight;
+    if (!validated.ok || !dims) {
       localBusy = false;
       status = activePreview ? "previewing" : "idle";
       errorMessage =
-        validated.code === "too_large"
+        !validated.ok && validated.code === "too_large"
           ? t("slotAdopt.errTooLarge", { maxMb: validated.maxMb ?? 16 })
-          : validated.code === "aspect_mismatch"
+          : !validated.ok && validated.code === "aspect_mismatch"
             ? t("slotAdopt.errAspectMismatch", {
                 actualWidth: validated.actualWidth ?? 0,
                 actualHeight: validated.actualHeight ?? 0,
@@ -1012,27 +1049,9 @@ export function createSlotAdoptionController(opts: SlotAdoptionControllerOptions
       return;
     }
 
-    if (typeof desktop.adoptInlineGeneratedImage !== "function") {
+    if (stageState.selectedObject?.objectId !== entity.objectId || !assertMutationAllowed()) {
       localBusy = false;
-      activeReferenceCandidate = ref;
-      comparingOriginal = false;
-      activePreview = {
-        slotId: slot.slotId,
-        entityId: entity.objectId,
-        dataUrl: ref.dataUrl,
-        adoptedPath: slot.adoptedPath,
-        contentHash: "",
-        mediaType: validated.mediaType,
-        ...(dims ? { width: dims.width, height: dims.height } : {}),
-        bytes: validated.estimatedBytes,
-        sourceLabel: ref.name,
-        persistedInSession: false,
-        originalHash: slot.adoptedHash,
-        originalPath: slot.adoptedPath,
-        baseRevision: snap.pointers.previewRev,
-      };
-      status = "reference_only";
-      errorMessage = t("slotAdopt.errReferenceNeedLocal");
+      status = activePreview ? "previewing" : "idle";
       renderAll();
       return;
     }
@@ -1044,27 +1063,31 @@ export function createSlotAdoptionController(opts: SlotAdoptionControllerOptions
     opts.updateStatusChrome();
 
     try {
-      const res = await desktop.adoptInlineGeneratedImage({
+      const common = {
         projectId: fixedProjectId,
         projectSessionId: fixedSessionId,
         slotId: slot.slotId,
-        dataBase64: validated.base64,
-        ...(ref.prompt ? { prompt: ref.prompt } : {}),
         expectedRevision: snap.pointers.previewRev,
         expectedCasVersion: snap.pointers.casVersion,
         promoteToRevision: false,
         turnToken: token,
-      });
+      };
+      const res = ref.source === "stream-generated" && typeof desktop.adoptInlineGeneratedImage === "function"
+        ? await desktop.adoptInlineGeneratedImage({ ...common, dataBase64: validated.base64,
+            ...(ref.prompt ? { prompt: ref.prompt } : {}) })
+        : await desktop.importAndAdoptLocalAsset({ ...common,
+            referenceImageDataUrl: `data:${validated.mediaType};base64,${validated.base64}` });
       if (!isCurrentOp(fixedProjectId, fixedSessionId, seq)) return;
 
       const sessionAdoption = extractSessionAdoption(res);
       if (sessionAdoption && sessionAdoption.result.status === "accepted") {
+        if (keepExistingPreviewIfUnchanged(sessionAdoption)) return;
         await opts.creatorSession?.syncFromProject(projectState.snapshot);
         if (!isCurrentOp(fixedProjectId, fixedSessionId, seq)) return;
         activeReferenceCandidate = null;
         comparingOriginal = false;
         savedInfo = null;
-        activePreview = {
+        setPreview({
           slotId: slot.slotId,
           entityId: entity.objectId,
           dataUrl: sessionAdoption.previewDataUrl || ref.dataUrl,
@@ -1084,10 +1107,12 @@ export function createSlotAdoptionController(opts: SlotAdoptionControllerOptions
           bytes: sessionAdoption.bytes ?? validated.estimatedBytes,
           sourceLabel: ref.name,
           persistedInSession: true,
+          operationId: sessionAdoption.result.operationId,
           originalHash: slot.adoptedHash,
           originalPath: slot.adoptedPath,
           baseRevision: snap.pointers.previewRev,
-        };
+          baseCasVersion: snap.pointers.casVersion,
+        });
         status = "previewing";
         errorMessage = null;
         opts.showToast(t("slotAdopt.toastPreviewReady", { label: slot.label }), 2800);
@@ -1125,7 +1150,7 @@ export function createSlotAdoptionController(opts: SlotAdoptionControllerOptions
     } catch (err) {
       if (!isCurrentOp(fixedProjectId, fixedSessionId, seq)) return;
       const msg = err instanceof Error ? err.message : String(err);
-      if (isUnverifiedInlineRejection(msg)) {
+      if (isUnverifiedInlineRejection(msg) && !activePreview?.persistedInSession) {
         activeReferenceCandidate = ref;
         comparingOriginal = false;
         activePreview = {
@@ -1142,6 +1167,7 @@ export function createSlotAdoptionController(opts: SlotAdoptionControllerOptions
           originalHash: slot.adoptedHash,
           originalPath: slot.adoptedPath,
           baseRevision: snap.pointers.previewRev,
+          baseCasVersion: snap.pointers.casVersion,
         };
         status = "reference_only";
         errorMessage = t("slotAdopt.errReferenceNeedLocal");
@@ -1219,11 +1245,12 @@ export function createSlotAdoptionController(opts: SlotAdoptionControllerOptions
       if (!isCurrentOp(fixedProjectId, fixedSessionId, seq)) return;
       const sessionAdoption = extractSessionAdoption(staged);
       if (sessionAdoption && sessionAdoption.result.status === "accepted") {
+        if (keepExistingPreviewIfUnchanged(sessionAdoption)) return;
         await opts.creatorSession?.syncFromProject(projectState.snapshot);
         if (!isCurrentOp(fixedProjectId, fixedSessionId, seq)) return;
         activeReferenceCandidate = null;
         comparingOriginal = false;
-        activePreview = {
+        setPreview({
           slotId: slot.slotId,
           entityId: entity.objectId,
           dataUrl: sessionAdoption.previewDataUrl ?? generated.previewDataUrl ?? ref.dataUrl,
@@ -1235,10 +1262,12 @@ export function createSlotAdoptionController(opts: SlotAdoptionControllerOptions
           ...(sessionAdoption.bytes !== undefined ? { bytes: sessionAdoption.bytes } : {}),
           sourceLabel: slot.label,
           persistedInSession: true,
+          operationId: sessionAdoption.result.operationId,
           originalHash: slot.adoptedHash,
           originalPath: slot.adoptedPath,
           baseRevision: snap.pointers.previewRev,
-        };
+          baseCasVersion: snap.pointers.casVersion,
+        });
         status = "previewing";
         errorMessage = null;
         opts.showToast(t("slotAdopt.toastPreviewReady", { label: slot.label }), 2800);
@@ -1273,6 +1302,11 @@ export function createSlotAdoptionController(opts: SlotAdoptionControllerOptions
     if (!snap || snap.pointers.previewRev === null) return;
 
     const preview = activePreview;
+    if (snap.pointers.previewRev !== preview.baseRevision || snap.pointers.casVersion !== preview.baseCasVersion) {
+      errorMessage = t("slotAdopt.errProjectUnavailable");
+      renderAll();
+      return;
+    }
     const slotLabel = activeSlot?.label ?? preview.slotId;
     const fixedProjectId = snap.project.projectId;
     const fixedSessionId = snap.projectSessionId;
@@ -1294,35 +1328,30 @@ export function createSlotAdoptionController(opts: SlotAdoptionControllerOptions
       turnState.activeTurnPhase = `${t("slotAdopt.statusSaving")} (${slotLabel})`;
       opts.updateStatusChrome();
 
+      const checkpoint = {
+        label: `替换槽位 ${slotLabel}`,
+        promoteToRevision: true,
+        turnToken: token,
+        expectedSlotPreview: {
+          revision: preview.baseRevision,
+          casVersion: preview.baseCasVersion,
+          slotId: preview.slotId,
+          adoptedHash: preview.contentHash,
+          adoptedPath: preview.adoptedPath,
+        },
+      };
       const promoted = opts.creatorSession?.isSupported()
-        ? await opts.creatorSession.createCheckpoint({
-            label: `替换槽位 ${slotLabel}`,
-            promoteToRevision: true,
-            turnToken: token,
-          })
+        ? await opts.creatorSession.createCheckpoint(checkpoint)
         : await desktop.createCreatorCheckpoint?.({
+            ...checkpoint,
             projectId: fixedProjectId,
             projectSessionId: fixedSessionId,
-            label: `替换槽位 ${slotLabel}`,
-            promoteToRevision: true,
-            turnToken: token,
           });
-      if (!isCurrentOp(fixedProjectId, fixedSessionId, seq)) return;
-
-      const latestSnap = await opts.refreshSnapshot(fixedSessionId);
       if (!isCurrentOp(fixedProjectId, fixedSessionId, seq)) return;
 
       if (promoted?.ok && promoted.committedRevision !== null) {
-        const nextSlot = latestSnap?.assetsManifest?.slots.find((s) => s.slotId === preview.slotId);
-        if (nextSlot && preview.dataUrl) {
-          baselineThumbCache.set(baselineCacheKey(fixedSessionId, nextSlot), {
-            dataUrl: preview.dataUrl,
-            ...(preview.width !== undefined ? { width: preview.width } : {}),
-            ...(preview.height !== undefined ? { height: preview.height } : {}),
-          });
-        }
-        if (nextSlot) activeSlot = nextSlot;
         activePreview = null;
+        earlierPreviews.length = 0;
         activeReferenceCandidate = null;
         comparingOriginal = false;
         savedInfo = {
@@ -1332,7 +1361,18 @@ export function createSlotAdoptionController(opts: SlotAdoptionControllerOptions
         };
         status = "saved";
         errorMessage = null;
-        preservingPopoverAcrossRemount = true;
+        const latestSnap = await opts.refreshSnapshot(fixedSessionId);
+        if (!isCurrentOp(fixedProjectId, fixedSessionId, seq)) return;
+        const nextSlot = latestSnap?.assetsManifest?.slots.find((s) => s.slotId === preview.slotId);
+        if (nextSlot?.adoptedHash === preview.contentHash && preview.dataUrl) {
+          rememberBaseline(baselineCacheKey(fixedSessionId, nextSlot), {
+            dataUrl: preview.dataUrl,
+            ...(preview.width !== undefined ? { width: preview.width } : {}),
+            ...(preview.height !== undefined ? { height: preview.height } : {}),
+          });
+        }
+        if (nextSlot) activeSlot = nextSlot;
+        preservingPopoverForOp = seq;
         try {
           await opts.mountPreviewRevision({
             projectSessionId: fixedSessionId,
@@ -1340,7 +1380,7 @@ export function createSlotAdoptionController(opts: SlotAdoptionControllerOptions
             captureFreeze: true,
           });
         } finally {
-          preservingPopoverAcrossRemount = false;
+          if (preservingPopoverForOp === seq) preservingPopoverForOp = null;
         }
         if (isCurrentOp(fixedProjectId, fixedSessionId, seq)) {
           opts.onReselectEntityAfterMount?.(preview.entityId);
@@ -1355,8 +1395,10 @@ export function createSlotAdoptionController(opts: SlotAdoptionControllerOptions
       }
     } catch (err) {
       if (!isCurrentOp(fixedProjectId, fixedSessionId, seq)) return;
-      status = "previewing";
-      errorMessage = t("slotAdopt.errGeneric", { reason: err instanceof Error ? err.message : String(err) });
+      if (activePreview) status = "previewing";
+      errorMessage = t(activePreview ? "slotAdopt.errGeneric" : "slotAdopt.errPreviewReload", {
+        reason: err instanceof Error ? err.message : String(err),
+      });
     } finally {
       if (turnState.activeTurnToken === token) {
         turnState.isMutatingTurn = false;
@@ -1388,7 +1430,7 @@ export function createSlotAdoptionController(opts: SlotAdoptionControllerOptions
     }
 
     const snap = assertMutationAllowed();
-    if (!snap) return;
+    if (!snap || !preview.operationId) return;
     const fixedProjectId = snap.project.projectId;
     const fixedSessionId = snap.projectSessionId;
     const seq = ++opSeq;
@@ -1403,13 +1445,14 @@ export function createSlotAdoptionController(opts: SlotAdoptionControllerOptions
       let accepted = false;
       let rejectReason = "";
       if (opts.creatorSession?.isSupported()) {
-        const undone = await opts.creatorSession.undo();
+        const undone = await opts.creatorSession.undo(preview.operationId);
         accepted = undone.ok || undone.result?.status === "accepted";
         rejectReason = undone.reason ?? undone.result?.reason ?? "";
       } else if (typeof desktop.undoEditCommand === "function") {
         const undone = await desktop.undoEditCommand({
           projectId: fixedProjectId,
           projectSessionId: fixedSessionId,
+          expectedOperationId: preview.operationId,
         });
         accepted = undone.result.status === "accepted";
         rejectReason = undone.result.reason ?? "";
@@ -1417,11 +1460,11 @@ export function createSlotAdoptionController(opts: SlotAdoptionControllerOptions
       if (!isCurrentOp(fixedProjectId, fixedSessionId, seq)) return;
 
       if (accepted) {
-        activePreview = null;
+        activePreview = earlierPreviews.pop() ?? null;
         activeReferenceCandidate = null;
         comparingOriginal = false;
         savedInfo = null;
-        status = "idle";
+        status = activePreview ? "previewing" : "idle";
         errorMessage = null;
         opts.updateStatusChrome();
         opts.onAfterMutationSync();
@@ -1444,6 +1487,13 @@ export function createSlotAdoptionController(opts: SlotAdoptionControllerOptions
     if (localBusy || !savedInfo) return;
     const snap = assertMutationAllowed();
     if (!snap || snap.pointers.previewRev === null) return;
+    if (snap.pointers.previewRev !== savedInfo.revision) {
+      savedInfo = null;
+      status = "idle";
+      errorMessage = t("slotAdopt.errProjectUnavailable");
+      renderAll();
+      return;
+    }
 
     const { previousRevision, slotId } = savedInfo;
     const slotLabel = activeSlot?.label ?? slotId;
@@ -1470,11 +1520,11 @@ export function createSlotAdoptionController(opts: SlotAdoptionControllerOptions
         turnToken: token,
       });
       if (!isCurrentOp(fixedProjectId, fixedSessionId, seq)) return;
-      const latestSnap = await opts.refreshSnapshot(fixedSessionId);
-      if (!isCurrentOp(fixedProjectId, fixedSessionId, seq)) return;
       if (res.committed && res.revision) {
         savedInfo = null;
         status = "idle";
+        const latestSnap = await opts.refreshSnapshot(fixedSessionId);
+        if (!isCurrentOp(fixedProjectId, fixedSessionId, seq)) return;
         const restoredSlot = latestSnap?.assetsManifest?.slots.find((s) => s.slotId === slotId);
         if (restoredSlot) {
           activeSlot = restoredSlot;
@@ -1494,7 +1544,9 @@ export function createSlotAdoptionController(opts: SlotAdoptionControllerOptions
       }
     } catch (err) {
       if (!isCurrentOp(fixedProjectId, fixedSessionId, seq)) return;
-      errorMessage = t("slotAdopt.errGeneric", { reason: err instanceof Error ? err.message : String(err) });
+      errorMessage = t(savedInfo ? "slotAdopt.errGeneric" : "slotAdopt.errPreviewReload", {
+        reason: err instanceof Error ? err.message : String(err),
+      });
     } finally {
       if (turnState.activeTurnToken === token) {
         turnState.isMutatingTurn = false;
@@ -1513,9 +1565,13 @@ export function createSlotAdoptionController(opts: SlotAdoptionControllerOptions
     const obj = stageState.selectedObject;
     const slot = getResolvedExplicitSlot(obj);
     if (!obj || !slot) return;
+    if (localBusy || (activePreview?.persistedInSession && activePreview.slotId !== slot.slotId)) return;
     if (activeSlot?.slotId !== slot.slotId) {
       errorMessage = null;
       if (!activePreview || activePreview.slotId !== slot.slotId) {
+        activePreview = null;
+        activeReferenceCandidate = null;
+        comparingOriginal = false;
         savedInfo = null;
         status = "idle";
       }
@@ -1538,12 +1594,13 @@ export function createSlotAdoptionController(opts: SlotAdoptionControllerOptions
   function resetForProjectChange(): void {
     opSeq += 1;
     localBusy = false;
-    preservingPopoverAcrossRemount = false;
+    preservingPopoverForOp = null;
     popoverOpen = false;
     activeAnchorEl = null;
     activeSlot = null;
     activeEntity = null;
     activePreview = null;
+    earlierPreviews.length = 0;
     activeReferenceCandidate = null;
     comparingOriginal = false;
     savedInfo = null;
@@ -1576,13 +1633,22 @@ export function createSlotAdoptionController(opts: SlotAdoptionControllerOptions
     syncProjectSession(projectState.snapshot);
     const slot = getResolvedExplicitSlot(obj);
     if (!obj) {
-      if (preservingPopoverAcrossRemount) return;
+      if (preservingPopoverForOp !== null) return;
       activeEntity = null;
       if (popoverOpen) popoverOpen = false;
       renderAll();
       return;
     }
-    if (slot) {
+    if (slot && (!activePreview?.persistedInSession || activePreview.slotId === slot.slotId)) {
+      if (localBusy) return;
+      if (activeSlot?.slotId !== slot.slotId) {
+        activePreview = null;
+        activeReferenceCandidate = null;
+        comparingOriginal = false;
+        savedInfo = null;
+        errorMessage = null;
+        status = "idle";
+      }
       activeEntity = obj;
       if (!activePreview || activePreview.slotId === slot.slotId) {
         activeSlot = slot;
@@ -1621,7 +1687,9 @@ export function createSlotAdoptionController(opts: SlotAdoptionControllerOptions
     const primaryRef = refs[0];
     if (!primaryRef) return;
     openForSelectedObject(composerApplyBtn);
-    void applySessionReferenceImage(primaryRef);
+    if (popoverOpen && activeAnchorEl === composerApplyBtn && activeEntity?.objectId === stageState.selectedObject?.objectId) {
+      void applySessionReferenceImage(primaryRef);
+    }
   });
 
   const onKeyDown = (ev: KeyboardEvent) => {
@@ -1704,6 +1772,7 @@ export function createSlotAdoptionController(opts: SlotAdoptionControllerOptions
     resetForProjectChange,
     dispose: () => {
       resetForProjectChange();
+      boundProjectSessionId = null;
       document.removeEventListener("keydown", onKeyDown, true);
       document.removeEventListener("mousedown", onDocumentPointerDown);
       window.removeEventListener("resize", onWindowResize);

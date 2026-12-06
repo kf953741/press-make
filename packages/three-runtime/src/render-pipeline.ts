@@ -1289,6 +1289,9 @@ export function createArenaLightingRig(
     : null;
   const previousBackground = scene.background;
   const previousFog = scene.fog;
+  const previousClearColor = applyBackground && typeof renderer?.getClearColor === "function"
+    ? renderer.getClearColor(new THREE.Color()) : null;
+  const previousClearAlpha = previousClearColor ? renderer?.getClearAlpha?.() : undefined;
 
   const keyDir = normalizeTuple(currentPreset.keyDirection, new THREE.Vector3());
   const rimDir = normalizeTuple(currentPreset.rimDirection, new THREE.Vector3());
@@ -1428,6 +1431,10 @@ export function createArenaLightingRig(
             renderer.shadowMap.enabled = previousShadowState.enabled;
             renderer.shadowMap.type = previousShadowState.type;
           }
+          if (previousClearColor && renderer.getClearAlpha() === 1 &&
+              renderer.getClearColor(new THREE.Color()).equals(rigBackground!)) {
+            renderer.setClearColor(previousClearColor, previousClearAlpha);
+          }
         } catch {
           // Ignore mock renderer teardown errors
         }
@@ -1437,8 +1444,10 @@ export function createArenaLightingRig(
 }
 
 let cachedContactShadowTexture: THREE.DataTexture | null = null;
+let contactShadowTextureUsers = 0;
 
-function getSharedGroundingShadowTexture(): THREE.DataTexture {
+function acquireGroundingShadowTexture(): THREE.DataTexture {
+  contactShadowTextureUsers += 1;
   if (cachedContactShadowTexture) return cachedContactShadowTexture;
   const size = 64;
   const data = new Uint8Array(size * size * 4);
@@ -1463,6 +1472,13 @@ function getSharedGroundingShadowTexture(): THREE.DataTexture {
   tex.needsUpdate = true;
   cachedContactShadowTexture = tex;
   return tex;
+}
+
+function releaseGroundingShadowTexture(): void {
+  contactShadowTextureUsers -= 1;
+  if (contactShadowTextureUsers !== 0) return;
+  cachedContactShadowTexture?.dispose();
+  cachedContactShadowTexture = null;
 }
 
 export interface GroundingContactShadowOptions {
@@ -1496,7 +1512,7 @@ export function createGroundingContactShadow(
   geo.rotateX(-Math.PI / 2);
   const mat = new THREE.MeshBasicMaterial({
     color: opts.color ?? 0x050914,
-    map: getSharedGroundingShadowTexture(),
+    map: acquireGroundingShadowTexture(),
     transparent: true,
     opacity,
     depthWrite: false,
@@ -1512,6 +1528,7 @@ export function createGroundingContactShadow(
   mesh.position.set(0, yOffset, 0);
   mesh.scale.set(rx, 1, rz);
   mesh.renderOrder = 2;
+  let disposed = false;
 
   return {
     mesh,
@@ -1526,9 +1543,12 @@ export function createGroundingContactShadow(
       mesh.scale.set(sx, 1, sz);
     },
     dispose(): void {
+      if (disposed) return;
+      disposed = true;
       mesh.removeFromParent();
       geo.dispose();
       mat.dispose();
+      releaseGroundingShadowTexture();
     },
   };
 }
@@ -1559,7 +1579,8 @@ export function createContactShadowPool(
   scene: THREE.Scene,
   opts: ContactShadowPoolOptions = {},
 ): ContactShadowPoolHandle {
-  const capacity = Math.max(4, Math.min(256, Math.floor(opts.maxShadows ?? 64)));
+  const maxShadows = typeof opts.maxShadows === "number" && Number.isFinite(opts.maxShadows) ? opts.maxShadows : 64;
+  const capacity = Math.max(4, Math.min(256, Math.floor(maxShadows)));
   const defaultY = typeof opts.yOffset === "number" && Number.isFinite(opts.yOffset) ? opts.yOffset : 0.032;
   const opacity = Math.max(0, Math.min(1, typeof opts.opacity === "number" && Number.isFinite(opts.opacity) ? opts.opacity : 0.64));
 
@@ -1567,7 +1588,7 @@ export function createContactShadowPool(
   geo.rotateX(-Math.PI / 2);
   const mat = new THREE.MeshBasicMaterial({
     color: opts.color ?? 0x050914,
-    map: getSharedGroundingShadowTexture(),
+    map: acquireGroundingShadowTexture(),
     transparent: true,
     opacity,
     depthWrite: false,
@@ -1629,6 +1650,7 @@ export function createContactShadowPool(
       mesh.dispose();
       geo.dispose();
       mat.dispose();
+      releaseGroundingShadowTexture();
     },
   };
 }
@@ -1658,7 +1680,7 @@ export function applyCharacterRimReadability<T extends THREE.MeshStandardMateria
   const strength = Math.max(0, Math.min(2.5, typeof opts.strength === "number" && Number.isFinite(opts.strength) ? opts.strength : 0.42));
   const power = Math.max(1.0, Math.min(6.0, typeof opts.power === "number" && Number.isFinite(opts.power) ? opts.power : 2.6));
 
-  if (existing) {
+  if (existing?.uPmRimColor.value instanceof THREE.Color) {
     existing.uPmRimColor.value.copy(color);
     existing.uPmRimStrength.value = strength;
     existing.uPmRimPower.value = power;

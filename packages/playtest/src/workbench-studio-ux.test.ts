@@ -1343,7 +1343,10 @@ describe("Workbench Phase 2/3 Studio UX — Real Chromium Regression", () => {
     expect(await verPop.locator('[data-ver-action="quick-rollback"]').textContent()).toContain("一键回退到 v2");
     expect(await verPop.locator("#ver-list .pop-row.current").textContent()).toContain("当前");
 
-    // Resize keeps popover clamped and anchored
+    // CSS clamps the popover even if JavaScript has not caught up with the resize yet.
+    await page.evaluate(() => {
+      window.addEventListener("resize", (event) => event.stopImmediatePropagation(), { capture: true, once: true });
+    });
     await page.setViewportSize({ width: 340, height: 205 });
     const resizedBox = await verPop.boundingBox();
     expect(resizedBox).not.toBeNull();
@@ -2468,8 +2471,8 @@ describe("Workbench Phase 2/3 Studio UX — Real Chromium Regression", () => {
         let pickCounter = 0;
 
         const slotQa = {
-          importCalls: [] as Array<{ slotId: string; sourceFilePath: string; promoteToRevision?: boolean }>,
-          inlineCalls: [] as Array<{ slotId: string; promoteToRevision?: boolean }>,
+          importCalls: [] as Array<{ slotId: string; sourceFilePath?: string; referenceImageDataUrl?: string; promoteToRevision?: boolean }>,
+          inlineCalls: 0,
           undoCalls: 0,
           promoteCalls: 0,
           rollbackCalls: 0,
@@ -2609,14 +2612,15 @@ describe("Workbench Phase 2/3 Studio UX — Real Chromium Regression", () => {
               if (pickCounter === 1) return { canceled: false, path: "/tmp/fake-svg.png" };
               return { canceled: false, path: "/tmp/hero-drone-crimson.png" };
             },
-            importAndAdoptLocalAsset: async (req: { slotId: string; sourceFilePath: string; promoteToRevision?: boolean }) => {
-              slotQa.importCalls.push({ slotId: req.slotId, sourceFilePath: req.sourceFilePath, ...(req.promoteToRevision !== undefined ? { promoteToRevision: req.promoteToRevision } : {}) });
-              if (req.sourceFilePath.includes("fake-svg")) {
+            importAndAdoptLocalAsset: async (req: (typeof slotQa.importCalls)[number]) => {
+              slotQa.importCalls.push(req);
+              if (req.sourceFilePath?.includes("fake-svg")) {
                 throw new Error("Rejected unsafe markup/script payload (<svg) for raster slot \"hero-drone\"");
               }
+              const fromReference = Boolean(req.referenceImageDataUrl);
               docRev += 1;
-              stagedHash = NEXT_HASH;
-              stagedPath = "assets/hero-drone-cc2277aa21.png";
+              stagedHash = fromReference ? REF_HASH : NEXT_HASH;
+              stagedPath = `assets/hero-drone-${stagedHash.slice(0, 10)}.png`;
               return {
                 attemptId: `att-${docRev}`,
                 committed: false,
@@ -2626,8 +2630,8 @@ describe("Workbench Phase 2/3 Studio UX — Real Chromium Regression", () => {
                   snapshot: makeSessionSnap(),
                   assetId: "intake-local-1",
                   adoptedPath: stagedPath,
-                  contentHash: NEXT_HASH,
-                  previewDataUrl: nextDataUrl,
+                  contentHash: stagedHash,
+                  previewDataUrl: fromReference ? refDataUrl : nextDataUrl,
                   mediaType: "image/png",
                   width: 64,
                   height: 64,
@@ -2635,30 +2639,12 @@ describe("Workbench Phase 2/3 Studio UX — Real Chromium Regression", () => {
                 },
               };
             },
-            adoptInlineGeneratedImage: async (req: { slotId: string; promoteToRevision?: boolean }) => {
-              slotQa.inlineCalls.push({ slotId: req.slotId, ...(req.promoteToRevision !== undefined ? { promoteToRevision: req.promoteToRevision } : {}) });
-              docRev += 1;
-              stagedHash = REF_HASH;
-              stagedPath = "assets/hero-drone-dd3388bb21.png";
-              return {
-                attemptId: `att-ref-${docRev}`,
-                committed: false,
-                keptRevision: currentRev,
-                sessionAdoption: {
-                  result: { status: "accepted", operationId: `op-ref-${docRev}`, impactScope: "asset_slot", documentRevision: docRev, requiresBuild: false, applyPolicy: "live" },
-                  snapshot: makeSessionSnap(),
-                  assetId: "intake-ref-1",
-                  adoptedPath: stagedPath,
-                  contentHash: REF_HASH,
-                  previewDataUrl: refDataUrl,
-                  mediaType: "image/png",
-                  width: 64,
-                  height: 64,
-                  bytes: 480,
-                },
-              };
+            adoptInlineGeneratedImage: async () => {
+              slotQa.inlineCalls += 1;
+              throw new Error("User reference passed to generated-image verification");
             },
-            undoEditCommand: async () => {
+            undoEditCommand: async (req: { expectedOperationId?: string }) => {
+              if (req.expectedOperationId !== `op-${docRev}`) throw new Error("Expected the exact slot preview operation");
               slotQa.undoCalls += 1;
               stagedHash = null;
               stagedPath = null;
@@ -2822,9 +2808,10 @@ describe("Workbench Phase 2/3 Studio UX — Real Chromium Regression", () => {
     await page.evaluate(() => (window as UxFixtureWindow).__PM_WORKBENCH_TEST__.setLocale("zh-CN"));
     await expect.poll(() => chipBtn.textContent()).toContain("替换贴图");
 
-    const qaSummary = await page.evaluate(() => (window as unknown as { slotQa: { importCalls: unknown[]; inlineCalls: unknown[]; undoCalls: number; promoteCalls: number } }).slotQa);
-    expect(qaSummary.importCalls).toHaveLength(2);
-    expect(qaSummary.inlineCalls).toHaveLength(1);
+    const qaSummary = await page.evaluate(() => (window as unknown as { slotQa: { importCalls: unknown[]; inlineCalls: number; undoCalls: number; promoteCalls: number } }).slotQa);
+    expect(qaSummary.importCalls).toHaveLength(3);
+    expect(qaSummary.importCalls[2]).toMatchObject({ referenceImageDataUrl: refDroneDataUrl, promoteToRevision: false });
+    expect(qaSummary.inlineCalls).toBe(0);
     expect(qaSummary.undoCalls).toBe(1);
     expect(qaSummary.promoteCalls).toBe(1);
     expect(pageErrors).toEqual([]);

@@ -375,6 +375,12 @@ interface FlashMaterialEntry {
   baseColorB: number;
 }
 
+interface FlashMeshMaterials {
+  mesh: THREE.Mesh;
+  original: THREE.Material | THREE.Material[];
+  installed: THREE.Material | THREE.Material[];
+}
+
 interface ActorFeedbackSlot {
   inUse: boolean;
   active: boolean;
@@ -396,6 +402,7 @@ interface ActorFeedbackSlot {
   flashColorB: number;
   flashingMaterials: boolean;
   materials: FlashMaterialEntry[];
+  flashMeshes: FlashMeshMaterials[];
   knockX: number;
   knockY: number;
   knockZ: number;
@@ -486,6 +493,7 @@ export function createCombatActorFeedbackController(
     flashColorB: 1,
     flashingMaterials: false,
     materials: [],
+    flashMeshes: [],
     knockX: 0,
     knockY: 0,
     knockZ: 0,
@@ -497,24 +505,29 @@ export function createCombatActorFeedbackController(
   const actorToSlot = new Map<THREE.Object3D, ActorFeedbackSlot>();
   const scratchColor = new THREE.Color();
   const scratchOffset = new THREE.Vector3();
-  const sharedMaterialUsers = new Map<FlashableMaterial, number>();
+  let disposed = false;
   let recycleCursor = 0;
 
   function captureMaterials(slot: ActorFeedbackSlot, actor: THREE.Object3D): void {
     slot.materials.length = 0;
-    const seen = new Set<FlashableMaterial>();
+    const clones = new Map<FlashableMaterial, FlashableMaterial>();
     actor.traverse((node) => {
       const role = node.userData?.pressmakeRole;
       if (role === "contact-shadow" || role === "vfx" || role === "sky") return;
       const mesh = node as THREE.Mesh;
       if (!mesh.isMesh || !mesh.material) return;
-      const list = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
-      for (const mat of list) {
-        if (!isFlashableMaterial(mat) || seen.has(mat)) continue;
-        seen.add(mat);
+      const original = mesh.material;
+      const copyForFlash = (mat: THREE.Material): THREE.Material => {
+        if (!isFlashableMaterial(mat)) return mat;
+        const existing = clones.get(mat);
+        if (existing) return existing;
+        const material = mat.clone();
+        material.onBeforeCompile = mat.onBeforeCompile;
+        material.customProgramCacheKey = mat.customProgramCacheKey;
+        clones.set(mat, material);
         const hasEmissive = mat.emissive instanceof THREE.Color;
         slot.materials.push({
-          material: mat,
+          material,
           hasEmissive,
           baseEmissiveR: hasEmissive ? mat.emissive!.r : 0,
           baseEmissiveG: hasEmissive ? mat.emissive!.g : 0,
@@ -524,6 +537,14 @@ export function createCombatActorFeedbackController(
           baseColorG: mat.color instanceof THREE.Color ? mat.color.g : 1,
           baseColorB: mat.color instanceof THREE.Color ? mat.color.b : 1,
         });
+        return material;
+      };
+      const installed = Array.isArray(original)
+        ? original.some(isFlashableMaterial) ? original.map(copyForFlash) : original
+        : copyForFlash(original);
+      if (installed !== original) {
+        slot.flashMeshes.push({ mesh, original, installed });
+        mesh.material = installed;
       }
     });
   }
@@ -531,23 +552,12 @@ export function createCombatActorFeedbackController(
   function restoreSlotMaterials(slot: ActorFeedbackSlot): void {
     if (!slot.flashingMaterials) return;
     slot.flashingMaterials = false;
-    for (let i = 0; i < slot.materials.length; i++) {
-      const entry = slot.materials[i]!;
-      const count = (sharedMaterialUsers.get(entry.material) ?? 1) - 1;
-      if (count <= 0) {
-        sharedMaterialUsers.delete(entry.material);
-        if (entry.hasEmissive && entry.material.emissive) {
-          entry.material.emissive.setRGB(entry.baseEmissiveR, entry.baseEmissiveG, entry.baseEmissiveB);
-          if (typeof entry.material.emissiveIntensity === "number") {
-            entry.material.emissiveIntensity = entry.baseEmissiveIntensity;
-          }
-        } else if (entry.material.color) {
-          entry.material.color.setRGB(entry.baseColorR, entry.baseColorG, entry.baseColorB);
-        }
-      } else {
-        sharedMaterialUsers.set(entry.material, count);
-      }
+    for (const { mesh, original, installed } of slot.flashMeshes) {
+      if (mesh.material === installed) mesh.material = original;
     }
+    for (const { material } of slot.materials) material.dispose();
+    slot.flashMeshes.length = 0;
+    slot.materials.length = 0;
   }
 
   function applySlotFlash(slot: ActorFeedbackSlot, alpha: number): void {
@@ -577,7 +587,7 @@ export function createCombatActorFeedbackController(
 
   function resetSlotVisuals(slot: ActorFeedbackSlot): void {
     restoreSlotMaterials(slot);
-    if (slot.actor) {
+    if (slot.actor && slot.active && !reducedMotion) {
       slot.actor.scale.set(slot.baseScaleX, slot.baseScaleY, slot.baseScaleZ);
     }
     slot.scaleX = 1;
@@ -631,9 +641,9 @@ export function createCombatActorFeedbackController(
     slot.inUse = true;
     slot.active = false;
     slot.actor = actor;
-    slot.baseScaleX = actor.scale.x || 1;
-    slot.baseScaleY = actor.scale.y || 1;
-    slot.baseScaleZ = actor.scale.z || 1;
+    slot.baseScaleX = actor.scale.x;
+    slot.baseScaleY = actor.scale.y;
+    slot.baseScaleZ = actor.scale.z;
     slot.scaleX = 1;
     slot.scaleY = 1;
     slot.scaleZ = 1;
@@ -656,11 +666,17 @@ export function createCombatActorFeedbackController(
 
   return {
     registerActor(actor: THREE.Object3D): void {
-      acquireSlot(actor);
+      if (!disposed) acquireSlot(actor);
     },
 
     triggerHit(actor: THREE.Object3D, opts: ActorHitTriggerOptions = {}): boolean {
+      if (disposed) return false;
       const slot = acquireSlot(actor);
+      if (!slot.active) {
+        slot.baseScaleX = actor.scale.x;
+        slot.baseScaleY = actor.scale.y;
+        slot.baseScaleZ = actor.scale.z;
+      }
       const preset = COMBAT_FEEDBACK_TIER_PRESETS[opts.tier ?? "normal"];
       const flashDur = clamp(finiteOr(opts.flashDurationSec, preset.flashDurationSec), 0, 0.5);
       const flashColorHex = opts.flashColor ?? 0xffffff;
@@ -674,10 +690,6 @@ export function createCombatActorFeedbackController(
         if (!slot.flashingMaterials) {
           captureMaterials(slot, actor);
           slot.flashingMaterials = true;
-          for (let i = 0; i < slot.materials.length; i++) {
-            const mat = slot.materials[i]!.material;
-            sharedMaterialUsers.set(mat, (sharedMaterialUsers.get(mat) ?? 0) + 1);
-          }
         }
         slot.flashDurationSec = Math.max(slot.flashDurationSec, flashDur);
         slot.flashRemainingSec = Math.max(slot.flashRemainingSec, flashDur);
@@ -835,16 +847,18 @@ export function createCombatActorFeedbackController(
     },
 
     setReducedMotion(reduced: boolean): void {
+      if (reducedMotion === reduced) return;
       reducedMotion = Boolean(reduced);
       if (reducedMotion) {
         for (let i = 0; i < slots.length; i++) {
           const slot = slots[i]!;
-          if (!slot.inUse || !slot.actor) continue;
+          if (!slot.active || !slot.actor) continue;
           slot.scaleX = slot.scaleY = slot.scaleZ = 1;
           slot.velX = slot.velY = slot.velZ = 0;
           slot.knockX = slot.knockY = slot.knockZ = 0;
           slot.knockVx = slot.knockVy = slot.knockVz = 0;
           slot.actor.scale.set(slot.baseScaleX, slot.baseScaleY, slot.baseScaleZ);
+          if (slot.flashingMaterials) applySlotFlash(slot, 0.65 * slot.flashRemainingSec / slot.flashDurationSec);
         }
       }
     },
@@ -874,10 +888,11 @@ export function createCombatActorFeedbackController(
           resetSlotVisuals(slot);
         }
       }
-      sharedMaterialUsers.clear();
     },
 
     dispose(): void {
+      if (disposed) return;
+      disposed = true;
       for (let i = 0; i < slots.length; i++) {
         const slot = slots[i]!;
         if (slot.inUse) {
@@ -888,7 +903,6 @@ export function createCombatActorFeedbackController(
         }
       }
       actorToSlot.clear();
-      sharedMaterialUsers.clear();
     },
   };
 }
@@ -1014,6 +1028,7 @@ function attachPerInstanceAlpha(
 ): THREE.InstancedBufferAttribute {
   const attr = new THREE.InstancedBufferAttribute(new Float32Array(capacity), 1);
   geo.setAttribute(attrName, attr);
+  mat.customProgramCacheKey = () => `pressmake-combat-alpha:${attrName}`;
   mat.onBeforeCompile = (shader) => {
     shader.vertexShader =
       `attribute float ${attrName}; varying float vPmInstAlpha;\n` +
@@ -1477,7 +1492,14 @@ export function createCombatImpactVfxPool(
     },
 
     setReducedMotion(reduced: boolean): void {
+      if (reducedMotion === reduced || disposed) return;
       reducedMotion = Boolean(reduced);
+      if (reducedMotion) {
+        for (const ring of rings) ring.active = false;
+        for (const spark of sparks) spark.active = false;
+        for (const item of floating) item.riseSpeed = 0;
+        syncMeshes();
+      }
     },
 
     getStats(): CombatImpactVfxStats {
@@ -1498,6 +1520,7 @@ export function createCombatImpactVfxPool(
       ringCursor = 0;
       sparkCursor = 0;
       floatingCursor = 0;
+      nextFloatingId = 1;
       totalRingsSpawned = 0;
       totalSparksSpawned = 0;
       totalFloatingSpawned = 0;
@@ -1803,6 +1826,8 @@ export function createCombatAudioSynth(options: CombatAudioSynthOptions = {}): C
   let muted = Boolean(options.muted);
   let disposed = false;
   let resumePending = false;
+  let wantsAudio = true;
+  let audioTransition = 0;
   let ctx: CombatAudioContextLike | null = options.audioContext ?? null;
   const ownsContext = !options.audioContext;
   let masterGain: CombatGainNodeLike | null = null;
@@ -1889,7 +1914,7 @@ export function createCombatAudioSynth(options: CombatAudioSynthOptions = {}): C
     lastCue = cue;
 
     const audio = ctx;
-    if (muted || !audio || audio.state !== "running") return false;
+    if (muted || !wantsAudio || !audio || audio.state !== "running") return false;
     const now = audio.currentTime;
     if (!Number.isFinite(now)) return false;
 
@@ -2032,18 +2057,21 @@ export function createCombatAudioSynth(options: CombatAudioSynthOptions = {}): C
   return {
     unlock(): void {
       if (disposed || resumePending) return;
+      const afterSuspend = !wantsAudio;
+      wantsAudio = true;
       try {
         if (!ctx) {
           const Ctor = getGlobalAudioCtor();
           ctx = options.audioContextFactory ? options.audioContextFactory() : Ctor ? new Ctor() : null;
         }
-        if (ctx && ctx.state !== "running" && ctx.state !== "closed") {
+        if (ctx && (afterSuspend || ctx.state !== "running") && ctx.state !== "closed") {
           resumePending = true;
+          const transition = ++audioTransition;
           void ctx
             .resume()
             .catch(() => {})
             .finally(() => {
-              resumePending = false;
+              if (transition === audioTransition) resumePending = false;
             });
         }
       } catch {
@@ -2052,13 +2080,22 @@ export function createCombatAudioSynth(options: CombatAudioSynthOptions = {}): C
     },
 
     suspend(): void {
-      if (ctx && ctx.state === "running" && typeof ctx.suspend === "function") {
-        void ctx.suspend().catch(() => {});
-      }
+      if (disposed || !wantsAudio) return;
+      wantsAudio = false;
+      audioTransition += 1;
+      resumePending = false;
+      for (const voice of [...activeVoices]) cleanupVoice(voice, true);
+      lastCueTime.clear();
+      if (!ownsContext || !ctx || ctx.state === "closed") return;
+      try { void ctx.suspend?.().catch(() => {}); } catch { /* The context may already be closing. */ }
     },
 
     setMuted(nextMuted: boolean): void {
       muted = Boolean(nextMuted);
+      if (muted) {
+        for (const voice of [...activeVoices]) cleanupVoice(voice, true);
+        lastCueTime.clear();
+      }
       if (masterGain) {
         masterGain.gain.value = muted ? 0 : masterVolume;
       }
@@ -2081,7 +2118,7 @@ export function createCombatAudioSynth(options: CombatAudioSynthOptions = {}): C
     getStats(): CombatAudioSynthStats {
       return {
         available: !disposed && Boolean(ctx ? ctx.state !== "closed" : options.audioContextFactory || getGlobalAudioCtor()),
-        unlocked: ctx?.state === "running",
+        unlocked: wantsAudio && ctx?.state === "running",
         muted,
         contextState: ctx?.state ?? "unavailable",
         cueCount,
@@ -2105,6 +2142,7 @@ export function createCombatAudioSynth(options: CombatAudioSynthOptions = {}): C
     dispose(): void {
       if (disposed) return;
       disposed = true;
+      wantsAudio = false;
       for (const voice of [...activeVoices]) {
         cleanupVoice(voice, true);
       }
@@ -2369,6 +2407,7 @@ export function createCombatJuicePack<TInput = unknown>(
     },
 
     setReducedMotion(reduced: boolean): void {
+      if (reducedMotion === reduced) return;
       reducedMotion = Boolean(reduced);
       hitStop.setReducedMotion(reducedMotion);
       actors.setReducedMotion(reducedMotion);

@@ -199,6 +199,24 @@ describe("AudioDirector shared mixer", () => {
     expect(audio.getAudioMetrics().unlocked).toBe(true);
   });
 
+  it("keeps inspection and preferences gesture-free and primes an owned context once", async () => {
+    const context = new FakeContext();
+    const createContext = vi.fn(() => context);
+    const audio = createAudioDirector({ createContext });
+    audio.setMuted(true);
+    audio.setBusVolume("sfx", -20);
+    expect(audio.getAudioMetrics()).toMatchObject({ available: false, muted: true });
+    expect(createContext).not.toHaveBeenCalled();
+    await expect(Promise.all([audio.unlock(), audio.unlock()])).resolves.toEqual([true, true]);
+    expect(createContext).toHaveBeenCalledOnce();
+    await audio.unlock();
+    expect(context.sources).toHaveLength(1);
+    context.sources[0]!.end();
+    expect(context.sources[0]!.disconnected).toBe(true);
+    expect(context.sources[0]!.onended).toBeNull();
+    await audio.dispose();
+  });
+
   it("plays registered buffers through their bus with pitch jitter and non-repeating variation pools", () => {
     const ctx = new FakeContext();
     const audio = createAudioDirector({ context: ctx, random: seq([0.0, 0.0, 0.0, 0.0]) });

@@ -670,5 +670,15 @@ describe("@pressmake/engine-phaser-2d — Sunlit Cove scaffold, constrained buil
     scene.handleJuiceEvents([{ tick: 12, event: "hazard_hit" }]);
     expect(scene.getCombatFeelSnapshot()?.edgeFlashAlpha).toBeGreaterThan(0.3);
     expect(scene.getCombatFeelSnapshot()?.recoilX).toBeLessThan(-5);
+
+    const input = { left: false, right: true, up: false, down: false, boost: true };
+    const headless = new NeonSurvivorSim(neonCfg.values, 42);
+    headless.start();
+    headless.state.enemies.push({ ...sim.state.enemies.at(-1)! });
+    for (let tick = 0; tick < 120; tick++) {
+      scene.stepSimulation(input);
+      headless.step(input);
+      expect(sim.state).toEqual(headless.state);
+    }
   });
 });

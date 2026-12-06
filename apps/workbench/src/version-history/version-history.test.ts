@@ -447,8 +447,8 @@ describe("createVersionHistoryController DOM behavior (zero innerHTML)", () => {
 
     controller.openPopover();
     expect(h.verPopover.classList.contains("open")).toBe(true);
-    expect(h.verPopover.style.left).toBe("140px");
-    expect(h.verPopover.style.top).toBe("41px");
+    expect(h.verPopover.style.left).toBe("clamp(8px, 140px, calc(100vw - var(--pm-version-popover-width) - 8px))");
+    expect(h.verPopover.style.top).toBe("clamp(8px, 41px, calc(100vh - 8px))");
     expect(h.verPopover.style.right).toBe("auto");
 
     const quickRb = h.verPopover.querySelector('[data-ver-action="quick-rollback"]');

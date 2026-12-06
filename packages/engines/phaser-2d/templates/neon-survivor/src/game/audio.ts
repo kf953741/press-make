@@ -55,13 +55,16 @@ export interface NeonAudioOptions {
 
 export class NeonAudio {
   private readonly director: AudioDirector;
+  private readonly ownDirector: boolean;
   private rawCtx: AudioContext | null = null;
   private poolsRegistered = false;
   private unlockAttempted: boolean;
+  private disposed = false;
   private step = 0;
   private killsInRun = 0;
 
   constructor(options: NeonAudioOptions = {}) {
+    this.ownDirector = !options.director;
     if (options.director) {
       this.director = options.director;
       this.unlockAttempted = true;
@@ -80,6 +83,7 @@ export class NeonAudio {
   }
 
   unlock(): Promise<boolean> {
+    if (this.disposed) return Promise.resolve(false);
     this.unlockAttempted = true;
     const res = this.director.unlock();
     this.ensurePools();
@@ -94,6 +98,7 @@ export class NeonAudio {
 
   setMuted(muted: boolean): void {
     this.director.setMuted(muted);
+    if (muted) this.director.stopAll();
   }
 
   isMuted(): boolean {
@@ -164,7 +169,7 @@ export class NeonAudio {
   }
 
   playEvent(ev: SimEvent): void {
-    if (!this.unlockAttempted) return;
+    if (this.disposed || !this.unlockAttempted || this.isMuted()) return;
     this.ensurePools();
     switch (ev.event) {
       case "game_start":
@@ -235,5 +240,12 @@ export class NeonAudio {
       default:
         break;
     }
+  }
+
+  async dispose(): Promise<void> {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.rawCtx = null;
+    if (this.ownDirector) await this.director.dispose();
   }
 }

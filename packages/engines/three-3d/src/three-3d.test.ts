@@ -200,11 +200,11 @@ describe("@pressmake/engine-three-3d — Skyward Drift scaffold, constrained Thr
       width: 1280,
       height: 720,
       setAttribute: noop,
+      remove: noop,
       getContext: (kind: string) => (kind === "2d" ? mockCtx : null),
     });
     const container = {
-      innerHTML: "",
-      appendChild: noop,
+      replaceChildren: noop,
       clientWidth: 1280,
       clientHeight: 720,
     } as unknown as HTMLElement;
@@ -218,6 +218,7 @@ describe("@pressmake/engine-three-3d — Skyward Drift scaffold, constrained Thr
     };
 
     const recorded: Array<{ tick: number; x: number; z: number }> = [];
+    const removeEventListener = vi.fn();
     let currentSim: VoxelArenaSim | null = null;
     vi.stubGlobal("document", { createElement: () => makeCanvas() });
     vi.stubGlobal("window", {
@@ -225,6 +226,7 @@ describe("@pressmake/engine-three-3d — Skyward Drift scaffold, constrained Thr
       innerWidth: 1280,
       innerHeight: 720,
       addEventListener: noop,
+      removeEventListener,
       requestAnimationFrame: () => 1,
       cancelAnimationFrame: noop,
     });
@@ -291,8 +293,22 @@ describe("@pressmake/engine-three-3d — Skyward Drift scaffold, constrained Thr
           expect(sample.x).toBe(baseline.x);
           expect(sample.z).toBe(baseline.z);
         }
+
+        // A presentation freeze cannot change the state for identical replay inputs.
+        const headless = new VoxelArenaSim(tuning, 42);
+        headless.start();
+        scene.resetTiming();
+        sim.restart(42, true);
+        const replayInput = { ...input, right: true, boost: true };
+        for (let i = 0; i < 120; i++) {
+          scene.stepSimulation(replayInput);
+          headless.step(replayInput);
+          expect(sim.state).toEqual(headless.state);
+        }
       } finally {
         scene.dispose();
+        scene.dispose();
+        expect(removeEventListener).toHaveBeenCalledOnce();
       }
     } finally {
       vi.unstubAllGlobals();

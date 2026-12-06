@@ -9,6 +9,7 @@ import {
 } from "@pressmake/protocol";
 import { formatStoredEvidencePath } from "./core-assertions.js";
 import {
+  IN_PAGE_PRIMARY_CANVAS_FN,
   assessCanvasFrameHealth,
   buildDeliveryHealthReport,
   type CanvasFrameClassification,
@@ -46,27 +47,17 @@ export interface NonBlankCanvasAssessment {
  * the primary rendered `<canvas>` bounding box and backing-store dimensions.
  */
 export const IN_PAGE_FIND_LARGEST_CANVAS_RECT_FN = `(() => {
-  const canvases = Array.from(document.querySelectorAll("canvas"));
-  let best = null;
-  let bestArea = 0;
-  for (const c of canvases) {
-    if (typeof c.checkVisibility === "function" && !c.checkVisibility({ opacityProperty: true, visibilityProperty: true })) continue;
-    const r = c.getBoundingClientRect();
-    const area = Math.max(0, Math.min(innerWidth, r.right) - Math.max(0, r.left)) *
-      Math.max(0, Math.min(innerHeight, r.bottom) - Math.max(0, r.top));
-    if (area > bestArea) {
-      bestArea = area;
-      best = {
-        x: r.left,
-        y: r.top,
-        width: r.width,
-        height: r.height,
-        backingWidth: c.width,
-        backingHeight: c.height,
-      };
-    }
-  }
-  return best;
+  const canvas = (${IN_PAGE_PRIMARY_CANVAS_FN})();
+  if (!canvas) return null;
+  const rect = canvas.getBoundingClientRect();
+  return {
+    x: rect.left,
+    y: rect.top,
+    width: rect.width,
+    height: rect.height,
+    backingWidth: canvas.width,
+    backingHeight: canvas.height,
+  };
 })()`;
 
 /**

@@ -38,9 +38,11 @@ export interface SlotAdoptionPreviewState {
   readonly bytes?: number;
   readonly sourceLabel: string;
   readonly persistedInSession: boolean;
+  readonly operationId?: string;
   readonly originalHash: string;
   readonly originalPath: string;
   readonly baseRevision: number;
+  readonly baseCasVersion: number;
 }
 
 export interface SlotAnchorRect {

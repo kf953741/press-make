@@ -37,6 +37,7 @@ export class VoxelArenaAudio {
   playEvent(ev: SimEvent): void {
     if (ev.event === "game_start") {
       this.killCount = 0;
+      this.synth.reset();
       return;
     }
     if (ev.event === "laser_shot") {
@@ -57,5 +58,9 @@ export class VoxelArenaAudio {
     } else if (ev.event === "run_fail") {
       this.synth.play("heavy_skill", { intensity: 1.1, pitchScale: 0.52 });
     }
+  }
+
+  dispose(): void {
+    this.synth.dispose();
   }
 }

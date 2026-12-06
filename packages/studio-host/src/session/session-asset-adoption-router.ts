@@ -33,7 +33,6 @@ import {
 import { mergePersistedEditableDocumentForSave } from "./host-session-ops.js";
 
 const RASTER_SLOT_KINDS = new Set(["sprite", "spritesheet", "background", "poster"]);
-const MAX_PREVIEW_DATA_URL_BYTES = 4 * 1024 * 1024;
 const DISGUISED_MARKUP_RE = /^(?:<!doctype\b|<svg\b|<\?xml\b|<html\b|<script\b|<iframe\b|javascript:|data:image\/svg\+xml|#!\/)/i;
 
 export interface SessionAssetAdoptionOutcome extends TurnExecutionResult {
@@ -53,6 +52,8 @@ export interface EligibleSessionSlotContext {
   readonly session: CreatorSession;
   readonly mediaContext: HostProjectMediaContext;
   readonly declaredSlot: EditableAssetSlotBinding;
+  readonly documentRevision: number;
+  readonly projectSessionEpoch: number;
 }
 
 export interface VerifiedRasterSlotTarget {
@@ -62,6 +63,21 @@ export interface VerifiedRasterSlotTarget {
   readonly width: number;
   readonly height: number;
   readonly bytes: number;
+}
+
+export function decodeRasterSlotReference(dataUrl: string): {
+  readonly bytes: Buffer;
+  readonly mediaType: string;
+} {
+  const header = /^data:(image\/(?:png|jpeg|webp));base64,/i.exec(dataUrl);
+  if (!header) throw new AssetAdoptionError("Expected a PNG, JPEG, or WebP reference image");
+  const base64 = dataUrl.slice(header[0].length);
+  if (base64.length % 4 !== 0 || !/^[a-z0-9+/]+={0,2}$/i.test(base64)) {
+    throw new AssetAdoptionError("Invalid base64 reference image");
+  }
+  const bytes = Buffer.from(base64, "base64");
+  if (bytes.length > MAX_IMAGE_BYTES) throw new AssetAdoptionError("Reference image exceeds the 16 MiB limit");
+  return { bytes, mediaType: header[1]!.toLowerCase() };
 }
 
 function detectDisguisedMarkupPayload(bytes: Uint8Array): string | null {
@@ -187,7 +203,7 @@ export function resolveEligibleSessionAssetSlot(
   if (mediaContext.projectId !== snap.projectId) return null;
   const declaredSlot = snap.documentView.assetSlots.find((s) => s.slotId === slotId);
   if (!declaredSlot) return null;
-  return { session, mediaContext, declaredSlot };
+  return { session, mediaContext, declaredSlot, documentRevision: snap.documentRevision, projectSessionEpoch: snap.projectSessionEpoch };
 }
 
 async function readManifestFromBaselineOrWorkspace(
@@ -257,7 +273,7 @@ async function buildVerifiedPreviewMeta(
     const bytes = await mediaContext.readVerifiedSlotBytes(
       adoptedPath,
       contentHash,
-      MAX_PREVIEW_DATA_URL_BYTES,
+      MAX_IMAGE_BYTES,
     );
     const probed = probeImageBytes(bytes, { stillOnly: true });
     return {
@@ -313,9 +329,7 @@ export async function prepareVerifiedRasterSlotTarget(params: {
 }
 
 /**
- * Best-effort stages the baseline slot's real bytes into `.pressmake/staged-assets/<hash>/<path>`
- * prior to replacing it so `CreatorSession.undo()` can always verify and restore the previous asset
- * even after the workspace file is overwritten on disk.
+ * Preserves verifiable baseline bytes for undo even if a saved replacement overwrites the path.
  */
 export async function stageBaselineSlotBytesForUndo(params: {
   readonly ctx: OpenProjectSession;
@@ -328,35 +342,27 @@ export async function stageBaselineSlotBytesForUndo(params: {
   const safePrevPath = assertSafeRelativePosixPath(declaredSlot.adoptedPath.replace(/^\.?\//, ""));
   if (!safePrevPath.startsWith("assets/")) return;
   const expectedHash = declaredSlot.adoptedHash.toLowerCase();
+  let bytes: Buffer;
   try {
-    let bytes: Buffer | null = null;
-    try {
-      bytes = await mediaContext.readVerifiedSlotBytes(safePrevPath, expectedHash);
-    } catch {
-      const source = await ctx.store.openSourceSnapshot(baselineSourceRev);
-      const fromCas = await source.readFile(safePrevPath, 64 * 1024 * 1024).catch(() => null);
-      if (fromCas && sha256Hex(fromCas) === expectedHash) {
-        bytes = fromCas;
-      }
-    }
+    bytes = await mediaContext.readVerifiedSlotBytes(safePrevPath, expectedHash);
+  } catch {
     signal?.throwIfAborted();
-    if (!bytes) return;
-    const manifest = await readManifestFromBaselineOrWorkspace(ctx, baselineSourceRev);
-    const manifestSlot = manifest?.slots.find((s) => s.slotId === declaredSlot.slotId);
-    const provenance: StagedSlotProvenance | undefined = manifestSlot?.provenance
-      ? {
-          source: manifestSlot.provenance.source,
-          ...(manifestSlot.provenance.license ? { license: manifestSlot.provenance.license } : {}),
-          ...(manifestSlot.provenance.provider ? { provider: manifestSlot.provenance.provider } : {}),
-          ...(manifestSlot.provenance.model ? { model: manifestSlot.provenance.model } : {}),
-          ...(manifestSlot.provenance.prompt ? { prompt: manifestSlot.provenance.prompt } : {}),
-        }
-      : undefined;
-    await mediaContext.stageVerifiedAssetBytes(safePrevPath, bytes, provenance);
-  } catch (err) {
-    if (err instanceof Error && err.name === "AbortError") throw err;
-    // Best-effort only for legacy placeholder slots that do not yet have real bytes on disk.
+    const source = await ctx.store.openSourceSnapshot(baselineSourceRev);
+    const original = source.files.find((file) => file.path === safePrevPath);
+    // Legacy placeholder slots may not have a file in the sealed source.
+    if (!original) return;
+    const fromCas = await source.readFile(safePrevPath, 64 * 1024 * 1024);
+    if (!fromCas || sha256Hex(fromCas) !== expectedHash) {
+      throw new AssetAdoptionError(`Could not preserve verified undo bytes for slot "${declaredSlot.slotId}"`);
+    }
+    bytes = fromCas;
   }
+  signal?.throwIfAborted();
+  const manifest = await readManifestFromBaselineOrWorkspace(ctx, baselineSourceRev);
+  const sealedSlot = manifest?.slots.find((slot) => slot.slotId === declaredSlot.slotId && slot.adoptedHash === expectedHash);
+  const provenance: StagedSlotProvenance | undefined = sealedSlot?.provenance;
+  signal?.throwIfAborted();
+  await mediaContext.stageVerifiedAssetBytes(safePrevPath, bytes, provenance);
 }
 
 /**
@@ -423,7 +429,11 @@ export async function adoptAndPromoteViaCreatorSessionOp(params: {
 
   signal.throwIfAborted();
 
-  const adopted = await adoptViaSession(adoptRequest, signal);
+  const adopted = await adoptViaSession({
+    ...adoptRequest,
+    expectedDocumentRevision: adoptRequest.expectedDocumentRevision ?? eligible.documentRevision,
+    projectSessionEpoch: adoptRequest.projectSessionEpoch ?? eligible.projectSessionEpoch,
+  }, signal);
   if (adopted.result.status !== "accepted") {
     return {
       attemptId: adopted.result.operationId,
@@ -441,7 +451,7 @@ export async function adoptAndPromoteViaCreatorSessionOp(params: {
     }
   };
 
-  try {
+  const assertUnchangedBase = () => {
     signal.throwIfAborted();
     assertActiveSessionBinding(host, ctx, eligible);
     const postAdoptProj = ctx.ledger.getProject(ctx.project.projectId);
@@ -454,12 +464,15 @@ export async function adoptAndPromoteViaCreatorSessionOp(params: {
         `Stale revision/CAS after asset adoption staging (expected rev=${expectedRevision}/cas=${expectedCasVersion}, current rev=${String(postAdoptProj?.pointers.previewRev)}/cas=${String(postAdoptProj?.pointers.casVersion)})`,
       );
     }
+  };
+  try {
+    assertUnchangedBase();
   } catch (err) {
     await rollbackUncommittedSessionEdit();
     throw err;
   }
 
-  if (!promoteToRevision) {
+  if (!promoteToRevision || adopted.result.coalesced) {
     const previewMeta = await buildVerifiedPreviewMeta(
       mediaContext,
       declaredSlot,
@@ -467,8 +480,7 @@ export async function adoptAndPromoteViaCreatorSessionOp(params: {
       adopted.contentHash,
     );
     try {
-      signal.throwIfAborted();
-      assertActiveSessionBinding(host, ctx, eligible);
+      assertUnchangedBase();
     } catch (err) {
       await rollbackUncommittedSessionEdit();
       throw err;
@@ -486,8 +498,11 @@ export async function adoptAndPromoteViaCreatorSessionOp(params: {
   try {
     const previousEditableDoc = await readPreviousEditableDocument(ctx, baselineRev.sourceRev);
     const captured = await session.captureForPromotion(async ({ snapshot, configDraft, baseValues }) => {
-      assertActiveSessionBinding(host, ctx, eligible);
-      signal.throwIfAborted();
+      assertUnchangedBase();
+      const slot = snapshot.documentView.assetSlots.find((entry) => entry.slotId === declaredSlot.slotId);
+      if (slot?.adoptedHash !== adopted.contentHash || slot.adoptedPath !== adopted.adoptedPath) {
+        throw new LedgerConflictError("The asset slot changed before the replacement could be saved");
+      }
       const tuningPatch: Record<string, number | boolean> = {};
       for (const [key, value] of Object.entries(configDraft.values)) {
         if (baseValues[key] !== value) tuningPatch[key] = value;

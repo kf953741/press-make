@@ -125,6 +125,9 @@ export async function verifyDesktopSharedShip(worker: StudioWorkerBridge, target
     // Delivery crash guard check: a broken candidate (startup throw) MUST be rejected before
     // commit so the previously committed playable revision remains untouched.
     const beforeBroken = await worker.call<StudioProjectSnapshot>("getProjectState");
+    const mainPath = path.join(targetDir, "src/main.ts");
+    const beforeSource = await readFile(mainPath);
+    const fault = "Intentional delivery crash guard smoke fault";
     const brokenTurn = await worker.call<TurnExecutionResult>("submitManualFileEdit", {
       ...project,
       expectedRevision: failingRev,
@@ -133,7 +136,7 @@ export async function verifyDesktopSharedShip(worker: StudioWorkerBridge, target
       edits: [
         {
           path: "src/main.ts",
-          content: `throw new Error("Intentional delivery crash guard smoke fault");\n${script}`,
+          content: `throw new Error(${JSON.stringify(fault)});\n${script}`,
         },
       ],
     });
@@ -141,6 +144,14 @@ export async function verifyDesktopSharedShip(worker: StudioWorkerBridge, target
       throw new Error(
         `Delivery crash guard failed to isolate broken candidate (committed=${String(brokenTurn.committed)}, keptRevision=${String(brokenTurn.keptRevision)})`,
       );
+    }
+    const afterBroken = await worker.call<StudioProjectSnapshot>("getProjectState");
+    if (afterBroken.pointers.previewRev !== failingRev || afterBroken.pointers.casVersion !== beforeBroken.pointers.casVersion ||
+        !beforeSource.equals(await readFile(mainPath))) {
+      throw new Error("Delivery crash guard changed the playable preview pointer or workspace bytes");
+    }
+    if (!brokenTurn.evidence?.pageErrors.some((error) => error.includes(fault))) {
+      throw new Error("Delivery crash guard did not report the candidate startup exception");
     }
 
     if (BrowserWindow.getAllWindows().some((win) => !before.has(win.id))) {

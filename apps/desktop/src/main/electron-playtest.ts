@@ -48,7 +48,6 @@ import {
   parseInPageDeliveryHealthSnapshot,
   sanitizeDiagnosticUrl,
   type CanvasFrameRect,
-  type InPageDeliveryHealthSnapshot,
   type NonBlankCanvasAssessment,
   PlaytestSessionLifecycle,
   IN_PAGE_SCAN_INTERACTIVE_ELEMENTS_FN,
@@ -721,6 +720,24 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
       const canvasRect = parseCanvasFrameRect(rawCanvasRect);
       if (canvasRect) hasCanvas = true;
 
+      let decoded: ReturnType<typeof decodeStandardPngRgba> | undefined;
+      try {
+        const pngBytes = await capturePngBytes(handle, startMs, "01-smoke", signal);
+        if (!pngBytes) throw new Error("No valid PNG frame");
+        const frame = decodeStandardPngRgba(pngBytes);
+        if (frame.width !== vp.width || frame.height !== vp.height) {
+          throw new Error(`PNG dimensions ${frame.width}x${frame.height} do not match ${vp.width}x${vp.height}`);
+        }
+        await writeFile(frameSmoke, pngBytes, { signal });
+        frameSha256Hex = sha256Hex(pngBytes);
+        capturedSmoke = true;
+        decoded = frame;
+      } catch (err) {
+        if ((err as Error).name === "AbortError") throw err;
+        pageErrors.push(
+          `[${vp.id}] Failed to capture fast smoke evidence screenshot: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
       const rawHealth = await evalJson<unknown>(
         handle,
         IN_PAGE_READ_DELIVERY_HEALTH_PROBE_FN,
@@ -729,8 +746,8 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
         if ((err as Error).name === "AbortError") throw err;
         return null;
       });
-      const runtimeHealth: InPageDeliveryHealthSnapshot | null =
-        parseInPageDeliveryHealthSnapshot(rawHealth);
+      const runtimeHealth = parseInPageDeliveryHealthSnapshot(rawHealth);
+      if (decoded) canvasCheck = assessNonBlankCanvasFrame(decoded, canvasRect, vp, runtimeHealth);
 
       await Promise.allSettled(pendingAssetChecks);
       const extraHealth = collectInPageHealthFailures({
@@ -744,26 +761,6 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
       for (const pe of extraHealth.extraPageErrors) pageErrors.push(pe);
       for (const ma of extraHealth.extraMissingAssets) missingAssets.push(ma);
 
-      try {
-        const pngBytes = await capturePngBytes(handle, startMs, "01-smoke", signal);
-        if (!pngBytes) {
-          pageErrors.push(`[${vp.id}] Failed to capture fast smoke evidence screenshot`);
-        } else {
-          const decoded = decodeStandardPngRgba(pngBytes);
-          if (decoded.width !== vp.width || decoded.height !== vp.height) {
-            throw new Error(`PNG dimensions ${decoded.width}x${decoded.height} do not match ${vp.width}x${vp.height}`);
-          }
-          await writeFile(frameSmoke, pngBytes, { signal });
-          frameSha256Hex = sha256Hex(pngBytes);
-          capturedSmoke = true;
-          canvasCheck = assessNonBlankCanvasFrame(decoded, canvasRect, vp, runtimeHealth);
-        }
-      } catch (err) {
-        if ((err as Error).name === "AbortError") throw err;
-        pageErrors.push(
-          `[${vp.id}] Failed to capture fast smoke evidence screenshot: ${err instanceof Error ? err.message : String(err)}`,
-        );
-      }
     } finally {
       await Promise.allSettled(pendingAssetChecks);
       await handle.close().catch(() => {});
@@ -863,6 +860,7 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
     };
     const seenHarmlessFailedUrls = new Set<string>();
     const seenCriticalFailedUrls = new Set<string>();
+    const checkedAssetPaths = new Set<string>();
     const readHeaderValue = (
       headers: Record<string, string[]> | undefined,
       name: string,
@@ -949,6 +947,9 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
         return;
       }
       if (details.statusCode >= 200 && details.statusCode < 300 && params.artifact) {
+        const assetPath = new URL(details.url).pathname;
+        if (checkedAssetPaths.has(assetPath)) return;
+        checkedAssetPaths.add(assetPath);
         const checkPromise = inspectSealedArtifactBinaryAsset(params.artifact, details.url, params.allowedOrigin)
           .then((corrupt) => {
             if (corrupt?.blocking) {

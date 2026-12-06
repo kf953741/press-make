@@ -89,7 +89,6 @@ import {
   parseCanvasFrameRect,
   parseInPageDeliveryHealthSnapshot,
   sanitizeDiagnosticUrl,
-  type InPageDeliveryHealthSnapshot,
 } from "./delivery-health-gate.js";
 
 export {
@@ -468,7 +467,6 @@ export class PlaywrightPlaytestRunner {
       consoleErrors,
       ...(softwareWebgl ? { softwareWebgl: true } : {}),
     });
-    let runtimeHealth: InPageDeliveryHealthSnapshot | null = null;
     try {
       const page = await this.openObservedPage({
         context: smokeContext,
@@ -683,10 +681,22 @@ export class PlaywrightPlaytestRunner {
       const canvasRect = parseCanvasFrameRect(rawCanvasRect);
       if (canvasRect) hasCanvas = true;
 
+      let decoded: ReturnType<typeof decodeStandardPngRgba> | undefined;
+      try {
+        const pngBytes = await page.screenshot({ path: frameSmoke, scale: "css" });
+        decoded = decodeStandardPngRgba(pngBytes);
+        frameSha256Hex = sha256Hex(pngBytes);
+        capturedSmoke = true;
+      } catch (err) {
+        pageErrors.push(
+          `[${vp.id}] Failed to capture fast smoke evidence screenshot: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
       const rawHealth = await page
         .evaluate<unknown>(IN_PAGE_READ_DELIVERY_HEALTH_PROBE_FN)
         .catch(() => null);
-      runtimeHealth = parseInPageDeliveryHealthSnapshot(rawHealth);
+      const runtimeHealth = parseInPageDeliveryHealthSnapshot(rawHealth);
+      if (decoded) canvasCheck = assessNonBlankCanvasFrame(decoded, canvasRect, vp, runtimeHealth);
 
       await Promise.allSettled(pendingAssetChecks);
 
@@ -701,17 +711,6 @@ export class PlaywrightPlaytestRunner {
       for (const pe of extraHealth.extraPageErrors) pageErrors.push(pe);
       for (const ma of extraHealth.extraMissingAssets) missingAssets.push(ma);
 
-      try {
-        const pngBytes = await page.screenshot({ path: frameSmoke, scale: "css" });
-        const decoded = decodeStandardPngRgba(pngBytes);
-        frameSha256Hex = sha256Hex(pngBytes);
-        capturedSmoke = true;
-        canvasCheck = assessNonBlankCanvasFrame(decoded, canvasRect, vp, runtimeHealth);
-      } catch (err) {
-        pageErrors.push(
-          `[${vp.id}] Failed to capture fast smoke evidence screenshot: ${err instanceof Error ? err.message : String(err)}`,
-        );
-      }
     } finally {
       await Promise.allSettled(pendingAssetChecks);
       await smokeContext.close().catch(() => {});
@@ -904,12 +903,14 @@ export class PlaywrightPlaytestRunner {
     };
     const seenHarmlessFailedUrls = new Set<string>();
     const seenCriticalFailedUrls = new Set<string>();
+    const checkedAssetPaths = new Set<string>();
     page.on("pageerror", (err) => {
       params.pageErrors.push(`[${vp.id}] ${formatPlaywrightPageError(err, params.allowedOrigin)}`);
     });
     page.on("response", (res) => {
       const resUrl = res.url();
-      if (!resUrl.startsWith(params.allowedOrigin)) return;
+      const responseUrl = new URL(resUrl);
+      if (responseUrl.origin !== params.allowedOrigin) return;
       const statusCode = res.status();
       if (isHarmlessAssetPath(resUrl)) {
         if (statusCode >= 400) {
@@ -938,6 +939,8 @@ export class PlaywrightPlaytestRunner {
         return;
       }
       if (statusCode >= 200 && statusCode < 300 && params.artifact) {
+        if (checkedAssetPaths.has(responseUrl.pathname)) return;
+        checkedAssetPaths.add(responseUrl.pathname);
         const checkPromise = inspectSealedArtifactBinaryAsset(params.artifact, resUrl, params.allowedOrigin)
           .then((corrupt) => {
             if (corrupt?.blocking) {
@@ -951,7 +954,7 @@ export class PlaywrightPlaytestRunner {
     });
     page.on("requestfailed", (req) => {
       const reqUrl = req.url();
-      if (!reqUrl.startsWith(params.allowedOrigin)) return;
+      if (new URL(reqUrl).origin !== params.allowedOrigin) return;
       const errText = req.failure()?.errorText ?? "request failed";
       if (/ERR_ABORTED|ERR_BLOCKED_BY_CLIENT|NS_BINDING_ABORTED/i.test(errText)) return;
       if (isHarmlessAssetPath(reqUrl)) {
