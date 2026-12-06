@@ -17,10 +17,12 @@ import {
   isAllowedDesktopCloudCoverUrl,
   isSafeCloudAvatarUrl,
   normalizeCloudFeedSort,
+  renderPortalOpenGraphHtml,
   type CloudCommunityReleaseCard,
   type CloudFeedQuery,
   type CloudPublishedRelease,
   type CloudReleaseStatus,
+  type CloudStableProjectPointer,
   type CloudUserProfile,
   type GameIframeAttributes,
   type NormalizedCloudOriginConfig,
@@ -883,6 +885,118 @@ button,input,select,textarea{font:inherit;color:inherit}
   font-variant-numeric:tabular-nums;
 }
 .pm-cinema-release-id code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;color:rgba(255,255,255,0.46)}
+.pm-rev-pill{
+  display:inline-flex;
+  align-items:center;
+  height:18px;
+  padding:0 6px;
+  border-radius:5px;
+  background:rgba(255,255,255,0.065);
+  color:rgba(255,255,255,0.68);
+  font-size:11px;
+  font-weight:550;
+  font-variant-numeric:tabular-nums;
+  letter-spacing:-0.01em;
+  flex-shrink:0;
+}
+.pm-remix-pill{
+  display:inline-flex;
+  align-items:center;
+  gap:5px;
+  height:20px;
+  padding:0 8px;
+  border-radius:999px;
+  background:rgba(48,209,88,0.10);
+  color:rgba(140,240,166,0.92);
+  font-size:11px;
+  font-weight:550;
+  letter-spacing:-0.01em;
+  flex-shrink:0;
+}
+.pm-remix-dot{
+  width:5px;
+  height:5px;
+  border-radius:50%;
+  background:var(--c-green);
+  flex-shrink:0;
+}
+.pm-attribution-bar{
+  display:inline-flex;
+  align-items:center;
+  gap:6px;
+  max-width:100%;
+  padding:5px 10px;
+  border-radius:8px;
+  background:rgba(255,255,255,0.04);
+  color:var(--c-text-2);
+  font-size:12px;
+  line-height:1.4;
+  transition:background 150ms ease,color 150ms ease;
+}
+.pm-attribution-bar:hover{
+  background:rgba(255,255,255,0.08);
+  color:var(--c-text);
+}
+.pm-attribution-text{
+  white-space:nowrap;
+  overflow:hidden;
+  text-overflow:ellipsis;
+}
+.pm-card-sub{
+  margin-top:4px;
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:8px;
+  font-size:11px;
+  color:var(--c-text-3);
+  min-width:0;
+}
+.pm-card-remix-src{
+  white-space:nowrap;
+  overflow:hidden;
+  text-overflow:ellipsis;
+  min-width:0;
+}
+.pm-card-remixable{
+  display:inline-flex;
+  align-items:center;
+  gap:4px;
+  color:rgba(255,255,255,0.52);
+  flex-shrink:0;
+}
+.pm-cinema-links{
+  display:flex;
+  flex-wrap:wrap;
+  align-items:center;
+  justify-content:flex-end;
+  gap:8px;
+  font-size:11.5px;
+  color:var(--c-text-3);
+  font-variant-numeric:tabular-nums;
+}
+.pm-inline-copy{
+  appearance:none;
+  border:none;
+  background:transparent;
+  padding:2px 6px;
+  border-radius:6px;
+  color:var(--c-text-2);
+  font-size:11.5px;
+  cursor:pointer;
+  display:inline-flex;
+  align-items:center;
+  gap:4px;
+  transition:background 140ms ease,color 140ms ease;
+}
+.pm-inline-copy:hover{background:rgba(255,255,255,0.07);color:#fff}
+.pm-stable-slug-link{
+  color:rgba(255,255,255,0.62);
+  font-family:ui-monospace,SFMono-Regular,Menlo,monospace;
+  font-size:11.5px;
+  transition:color 140ms ease;
+}
+.pm-stable-slug-link:hover{color:#fff}
 
 @media (max-width:820px){
   .pm-play-nav-in{height:auto;min-height:48px;padding:8px 0;flex-wrap:wrap;gap:8px 12px}
@@ -1122,6 +1236,7 @@ function renderLikeButtonHtml(params: {
 function renderLayout(params: {
   readonly title: string;
   readonly noindex?: boolean;
+  readonly headMetaHtml?: string;
   readonly includeTurnstileScript?: boolean;
   readonly viewer?: CloudUserProfile | null;
   readonly origins?: NormalizedCloudOriginConfig;
@@ -1133,6 +1248,7 @@ function renderLayout(params: {
   readonly bodyHtml: string;
 }): string {
   const robotsTag = params.noindex ? '<meta name="robots" content="noindex, nofollow" />' : "";
+  const extraHeadMeta = params.headMetaHtml?.trim() ? `\n  ${params.headMetaHtml.trim()}` : "";
   const turnstileScript = params.includeTurnstileScript
     ? '<script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer></script>'
     : "";
@@ -1185,7 +1301,7 @@ function renderLayout(params: {
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  ${robotsTag}
+  ${robotsTag}${extraHeadMeta}
   <title>${escapeHtmlText(params.title)}</title>
   <style>${SHARED_STYLES}</style>
   ${turnstileScript}
@@ -1277,8 +1393,13 @@ export function renderCommunitySquareHtml(params: {
   } else {
     cardsHtml = `<div class="pm-grid">${items
       .map((item) => {
-        const playHref = CLOUD_API_ROUTES.portalPlay(item.releaseId);
+        const playHref =
+          item.projectSlug && !query.mine
+            ? CLOUD_API_ROUTES.portalProject(item.projectSlug)
+            : CLOUD_API_ROUTES.portalPlay(item.releaseId);
         const engineLabel = item.engineId === "three-3d" ? "3D" : "2D";
+        const dimLabel =
+          item.revisionNumber !== undefined ? `v${item.revisionNumber} · ${engineLabel}` : engineLabel;
         const coverHtml =
           item.coverUrl && isAllowedDesktopCloudCoverUrl(item.coverUrl, origins)
             ? `<img src="${escapeHtmlText(item.coverUrl)}" alt="${escapeHtmlText(item.title)}" loading="lazy" />`
@@ -1291,6 +1412,13 @@ export function renderCommunitySquareHtml(params: {
         const hoverDescHtml = item.description
           ? `<div class="pm-hover-desc" id="${escapeHtmlText(descId)}">${escapeHtmlText(item.description)}</div>`
           : "";
+        const cardSubHtml =
+          item.remixedFromAuthorHandle || item.allowRemix === true
+            ? `<div class="pm-card-sub">
+                 ${item.remixedFromAuthorHandle ? `<span class="pm-card-remix-src">改编自 @${escapeHtmlText(item.remixedFromAuthorHandle)}</span>` : "<span></span>"}
+                 ${item.allowRemix === true ? `<span class="pm-card-remixable"><span class="pm-remix-dot" aria-hidden="true"></span><span>可改编</span></span>` : ""}
+               </div>`
+            : "";
         return `<article class="pm-game-item" data-release-id="${escapeHtmlText(item.releaseId)}">
   <a class="pm-art-frame" href="${escapeHtmlText(playHref)}"${item.description ? ` aria-describedby="${escapeHtmlText(descId)}"` : ""}>
     ${coverHtml}
@@ -1305,7 +1433,7 @@ export function renderCommunitySquareHtml(params: {
   <div class="pm-meta-block">
     <div class="pm-meta-row-1">
       <h2 class="pm-g-title" title="${escapeHtmlText(item.title)}"><a href="${escapeHtmlText(playHref)}">${escapeHtmlText(item.title)}</a></h2>
-      <span class="pm-g-dim">${engineLabel}</span>
+      <span class="pm-g-dim pm-tabular">${escapeHtmlText(dimLabel)}</span>
     </div>
     <div class="pm-meta-row-2">
       <span class="pm-author-cell" title="${escapeHtmlText(item.author.displayName)} (@${escapeHtmlText(item.author.handle)})">
@@ -1322,6 +1450,7 @@ export function renderCommunitySquareHtml(params: {
         ${renderLikeButtonHtml({ releaseId: item.releaseId, likeCount, liked })}
       </span>
     </div>
+    ${cardSubHtml}
   </div>
 </article>`;
       })
@@ -1446,6 +1575,8 @@ export function renderPlayEmbedHtml(params: {
 
 export function renderPlayShellHtml(params: {
   readonly release: CloudPublishedRelease;
+  readonly project?: CloudStableProjectPointer;
+  readonly canonicalUrl?: string;
   readonly iframe: GameIframeAttributes;
   readonly noindex: boolean;
   readonly turnstileSiteKey?: string;
@@ -1453,7 +1584,7 @@ export function renderPlayShellHtml(params: {
   readonly origins?: NormalizedCloudOriginConfig;
   readonly githubAvailable?: boolean;
 }): string {
-  const { release, iframe, noindex, turnstileSiteKey, viewer, origins, githubAvailable } = params;
+  const { release, project, canonicalUrl, iframe, noindex, turnstileSiteKey, viewer, origins, githubAvailable } = params;
   const reportEndpoint = CLOUD_API_ROUTES.releaseReport(release.releaseId);
   const viewCount = release.viewCount ?? 0;
   const likeCount = release.likeCount ?? 0;
@@ -1461,6 +1592,39 @@ export function renderPlayShellHtml(params: {
   const avatarUrl = release.authorAvatarUrl ?? release.author.avatarUrl;
   const engineLabel = release.engineId === "three-3d" ? "3D" : "2D";
   const visibilityNote = release.visibility === "unlisted" ? " · 私密链接" : "";
+  const revisionBadgeHtml =
+    release.revisionNumber !== undefined
+      ? `<span class="pm-rev-pill" data-release-revision="v${release.revisionNumber}">v${release.revisionNumber}</span>`
+      : "";
+  const remixBadgeHtml =
+    release.allowRemix === true
+      ? `<span class="pm-remix-pill" data-allow-remix="true"><span class="pm-remix-dot" aria-hidden="true"></span><span>可改编 · Remix</span></span>`
+      : "";
+  const attributionHtml =
+    release.remixedFromReleaseId && release.remixedFromAuthorHandle && release.remixedFromTitle
+      ? `<a class="pm-attribution-bar" data-remix-attribution="true" href="${escapeHtmlText(CLOUD_API_ROUTES.portalPlay(release.remixedFromReleaseId))}"><span class="pm-attribution-text">改编自 @${escapeHtmlText(release.remixedFromAuthorHandle)} · ${escapeHtmlText(release.remixedFromTitle)}</span></a>`
+      : "";
+  const stableShareUrl = project?.projectUrl ?? release.projectUrl;
+  const stableSlug = project?.slug ?? release.projectSlug;
+  const primaryCopyUrl = stableShareUrl ?? release.playUrl;
+  const primaryCopyKind = stableShareUrl ? "project" : "version";
+  const primaryCopyLabel = stableShareUrl ? "复制稳定链接" : "复制链接";
+
+  const openGraphHtml = renderPortalOpenGraphHtml({
+    status: release.status,
+    visibility: release.visibility,
+    releaseId: release.releaseId,
+    title: release.title,
+    description: release.description,
+    authorDisplayName: release.author.displayName,
+    canonicalUrl: canonicalUrl ?? primaryCopyUrl,
+    ...(stableSlug !== undefined ? { projectSlug: stableSlug } : {}),
+    ...(release.coverUrl !== undefined ? { coverUrl: release.coverUrl } : {}),
+    ...(release.coverWidth !== undefined ? { coverWidth: release.coverWidth } : {}),
+    ...(release.coverHeight !== undefined ? { coverHeight: release.coverHeight } : {}),
+    siteName: "PressMake",
+    ...(origins !== undefined ? { config: origins } : {}),
+  });
 
   const tagsHtml = release.tags
     .map((t) => `<a class="pm-quiet-tag" href="/?tag=${encodeURIComponent(t)}">#${escapeHtmlText(t)}</a>`)
@@ -1483,19 +1647,33 @@ export function renderPlayShellHtml(params: {
         <span class="pm-v-div" aria-hidden="true"></span>
         <div class="pm-play-heading">
           <h1 class="pm-play-title" title="${escapeHtmlText(release.title)}">${escapeHtmlText(release.title)}</h1>
+          ${revisionBadgeHtml}
           <span class="pm-play-by">by ${escapeHtmlText(release.author.displayName)} · ${engineLabel}${visibilityNote}</span>
         </div>
       </div>
       <div class="pm-play-actions">
         <span class="pm-play-stat" title="浏览量">${EYE_ICON_SVG}<span data-play-view-count="true">${viewCount}</span></span>
         ${renderLikeButtonHtml({ releaseId: release.releaseId, likeCount, liked, extraClass: "pm-play-act" })}
-        <button class="pm-play-act" type="button" data-copy-text="${escapeHtmlText(release.playUrl)}">${LINK_ICON_SVG}<span data-copy-label="true">复制链接</span></button>
+        <button class="pm-play-act" type="button" data-copy-text="${escapeHtmlText(primaryCopyUrl)}" data-copy-kind="${primaryCopyKind}"${stableShareUrl ? ' data-copy-project-url="true"' : ""}>${LINK_ICON_SVG}<span data-copy-label="true">${primaryCopyLabel}</span></button>
         <button class="pm-play-act" type="button" data-fullscreen-target="pm-game-iframe">${FULLSCREEN_ICON_SVG}<span>全屏</span></button>
         <button class="pm-play-act pm-play-report" type="button" data-open-report="true">举报</button>
         ${authControlHtml}
       </div>
     </div>
   </header>`;
+
+  const stableLinksMetaHtml =
+    stableSlug && stableShareUrl
+      ? `<div class="pm-cinema-links">
+           <a class="pm-stable-slug-link" href="${escapeHtmlText(CLOUD_API_ROUTES.portalProject(stableSlug))}">/p/${escapeHtmlText(stableSlug)}</a>
+           <button class="pm-inline-copy" type="button" data-copy-text="${escapeHtmlText(release.playUrl)}" data-copy-kind="version">${LINK_ICON_SVG}<span data-copy-label="true">复制此版本链接</span></button>
+         </div>`
+      : "";
+
+  const projectTotalsHtml =
+    release.projectTotalViewCount !== undefined && release.projectTotalLikeCount !== undefined
+      ? `<span class="pm-cinema-release-id" data-project-totals="true">项目累计 ${release.projectTotalViewCount} 浏览 · ${release.projectTotalLikeCount} 赞</span>`
+      : "";
 
   const bodyHtml = `
     <div class="pm-play-main">
@@ -1522,11 +1700,16 @@ export function renderPlayShellHtml(params: {
               ...(origins !== undefined ? { origins } : {}),
             })}
             <span><strong>${escapeHtmlText(release.author.displayName)}</strong> (@${escapeHtmlText(release.author.handle)})</span>
+            ${revisionBadgeHtml}
+            ${remixBadgeHtml}
           </div>
+          ${attributionHtml}
           ${release.description ? `<p class="pm-cinema-desc">${escapeHtmlText(release.description)}</p>` : ""}
         </div>
         <div class="pm-cinema-meta-right">
           ${tagsHtml ? `<div class="pm-quiet-tags">${tagsHtml}</div>` : ""}
+          ${stableLinksMetaHtml}
+          ${projectTotalsHtml}
           <span class="pm-cinema-release-id">隔离沙箱 · <code>${escapeHtmlText(release.releaseId)}</code></span>
         </div>
       </section>
@@ -1560,11 +1743,14 @@ export function renderPlayShellHtml(params: {
   return renderLayout({
     title: `${release.title} — PressMake`,
     noindex,
+    headMetaHtml: openGraphHtml,
     viewer: viewer ?? null,
     ...(origins !== undefined ? { origins } : {}),
     ...(githubAvailable !== undefined ? { githubAvailable } : {}),
     activeNav: "play",
-    loginReturnTo: CLOUD_API_ROUTES.portalPlay(release.releaseId),
+    loginReturnTo: stableSlug
+      ? CLOUD_API_ROUTES.portalProject(stableSlug)
+      : CLOUD_API_ROUTES.portalPlay(release.releaseId),
     renderHeader: renderCinemaHeader,
     bodyHtml,
   });

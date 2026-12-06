@@ -26,16 +26,20 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
   CLOUD_API_ROUTES,
   CLOUD_COOKIE_NAMES,
+  CLOUD_UPLOAD_HEADERS,
   buildPortalEmbedPlayUrl,
   isAllowedDesktopCloudCoverUrl,
   isAllowedDesktopCloudFrameUrl,
   isAllowedDesktopCloudSubresourceUrl,
+  validateRemixBundleManifest,
   type CloudAdminAuditLogsResponse,
   type CloudAdminTakedownResponse,
   type CloudApiResponse,
   type CloudCommunityFeedSnapshot,
   type CloudCreateReportResponse,
+  type CloudProjectResolveResponse,
   type CloudReleasePlayResponse,
+  type CloudRemixBundleManifest,
   type CloudUploadProgressEvent,
 } from "@pressmake/cloud-contract";
 import {
@@ -1814,4 +1818,213 @@ describe("PressMake Cloud Phase 1.5 real HTTP cross-layer integration (2A <-> 2B
       expect(meAfterSecond.quotas.dailyUploadBytesUsed).toBeLessThanOrEqual(meAfterSecond.quotas.dailyUploadBytesLimit);
     }
   }, 60_000);
+
+  it("verifies Phase 2 /p/:slug stable pointer, SSR OG 16:9, fail-closed takedown, and raw-HTTP %2e%2e Remix protection", async () => {
+    const cloud = await mountRealCloudWorkerOverHttp();
+    const creator = await signInDesktopViaGitHub(cloud, "gh-oauth-code-creator");
+
+    const htmlBytes = Buffer.from("<!doctype html><html><body><h1>Phase2 Wire Game</h1></body></html>", "utf8");
+    const htmlSha = createHash("sha256").update(htmlBytes).digest("hex");
+    const coverPng = makeValidPngBuffer(1280, 720, [20, 40, 80, 255]);
+    const coverSha = createHash("sha256").update(coverPng).digest("hex");
+
+    const createAndCommit = async (opts: {
+      title: string;
+      projectSlug?: string;
+      allowRemix?: boolean;
+    }) => {
+      const createRes = await rawHttpRequest({
+        port: cloud.port,
+        hostHeader: cloud.portalHost,
+        method: "POST",
+        path: CLOUD_API_ROUTES.publishSessions,
+        headers: {
+          authorization: `Bearer ${creator.accessToken}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          manifest: {
+            schemaVersion: 1,
+            engineId: "phaser-2d",
+            servingProfile: "standard-static",
+            entry: "index.html",
+            artifactDigestHex: htmlSha,
+            files: [
+              {
+                path: "index.html",
+                bytes: htmlBytes.byteLength,
+                sha256Hex: htmlSha,
+                contentType: "text/html; charset=utf-8",
+              },
+            ],
+            totalBytes: htmlBytes.byteLength,
+          },
+          metadata: {
+            title: opts.title,
+            description: "Real HTTP Phase 2 integration test",
+            tags: ["arcade"],
+            visibility: "public",
+            projectKey: "proj_wire_p2",
+            ...(opts.projectSlug ? { projectSlug: opts.projectSlug } : {}),
+            ...(opts.allowRemix !== undefined ? { allowRemix: opts.allowRemix } : {}),
+          },
+          cover: {
+            bytes: coverPng.byteLength,
+            sha256Hex: coverSha,
+            contentType: "image/png",
+          },
+        }),
+      });
+      expect(createRes.status).toBe(201);
+      const sess = (createRes.json() as { ok: true; data: { sessionId: string; releaseId: string; uploadFiles: Array<{ uploadUrl: string }>; coverUpload: { uploadUrl: string }; commitUrl: string } }).data;
+
+      const putFile = await rawHttpRequest({
+        port: cloud.port,
+        hostHeader: cloud.portalHost,
+        method: "PUT",
+        path: new URL(sess.uploadFiles[0]!.uploadUrl).pathname,
+        headers: {
+          authorization: `Bearer ${creator.accessToken}`,
+          "content-type": "text/html; charset=utf-8",
+          [CLOUD_UPLOAD_HEADERS.sha256]: htmlSha,
+        },
+        body: htmlBytes,
+      });
+      expect(putFile.status).toBe(200);
+
+      const putCover = await rawHttpRequest({
+        port: cloud.port,
+        hostHeader: cloud.portalHost,
+        method: "PUT",
+        path: new URL(sess.coverUpload.uploadUrl).pathname,
+        headers: {
+          authorization: `Bearer ${creator.accessToken}`,
+          "content-type": "image/png",
+          [CLOUD_UPLOAD_HEADERS.sha256]: coverSha,
+        },
+        body: coverPng,
+      });
+      expect(putCover.status).toBe(200);
+
+      const commitRes = await rawHttpRequest({
+        port: cloud.port,
+        hostHeader: cloud.portalHost,
+        method: "POST",
+        path: new URL(sess.commitUrl).pathname,
+        headers: {
+          authorization: `Bearer ${creator.accessToken}`,
+          "content-type": "application/json",
+        },
+        body: "{}",
+      });
+      expect(commitRes.status).toBe(201);
+      return (commitRes.json() as { ok: true; data: { releaseId: string; projectSlug?: string; projectUrl?: string } }).data;
+    };
+
+    const v1 = await createAndCommit({ title: "Wire Quest V1", projectSlug: "wire-quest", allowRemix: false });
+    const v2 = await createAndCommit({ title: "Wire Quest V2", allowRemix: true });
+
+    // /api/v1/projects/wire-quest & /p/wire-quest point to v2 with 1280x720 SSR OG
+    const projApi = await rawHttpRequest({
+      port: cloud.port,
+      hostHeader: cloud.portalHost,
+      method: "GET",
+      path: CLOUD_API_ROUTES.projectDetail("wire-quest"),
+    });
+    expect(projApi.status).toBe(200);
+    const projPayload = projApi.json() as CloudApiResponse<CloudProjectResolveResponse>;
+    expect(projPayload.ok).toBe(true);
+    if (projPayload.ok && projPayload.data.available) {
+      expect(projPayload.data.project.latestReleaseId).toBe(v2.releaseId);
+      expect(projPayload.data.remixEndpoint).toBe(CLOUD_API_ROUTES.releaseRemixBundle(v2.releaseId));
+    }
+
+    const projHtmlRes = await rawHttpRequest({
+      port: cloud.port,
+      hostHeader: cloud.portalHost,
+      method: "GET",
+      path: CLOUD_API_ROUTES.portalProject("wire-quest"),
+    });
+    expect(projHtmlRes.status).toBe(200);
+    const projHtml = projHtmlRes.text();
+    expect(projHtml).toContain('<meta property="og:image:width" content="1280" />');
+    expect(projHtml).toContain('<meta property="og:image:height" content="720" />');
+    expect(projHtml).toContain('<meta name="twitter:card" content="summary_large_image" />');
+
+    // Remix bundle + streamed file + raw %2e%2e traversal rejection over raw HTTP
+    const remixBundleRes = await rawHttpRequest({
+      port: cloud.port,
+      hostHeader: cloud.portalHost,
+      method: "GET",
+      path: CLOUD_API_ROUTES.releaseRemixBundle(v2.releaseId),
+    });
+    expect(remixBundleRes.status).toBe(200);
+    const bundleEnvelope = remixBundleRes.json() as CloudApiResponse<CloudRemixBundleManifest>;
+    expect(bundleEnvelope.ok).toBe(true);
+    if (bundleEnvelope.ok) {
+      expect(
+        validateRemixBundleManifest(bundleEnvelope.data, {
+          originConfig: { portalOrigin: cloud.portalOrigin, allowLocalhostHttp: true },
+        }).ok,
+      ).toBe(true);
+    }
+
+    const remixFileRes = await rawHttpRequest({
+      port: cloud.port,
+      hostHeader: cloud.portalHost,
+      method: "GET",
+      path: CLOUD_API_ROUTES.releaseRemixFile(v2.releaseId, "index.html"),
+    });
+    expect(remixFileRes.status).toBe(200);
+    expect(remixFileRes.headers["content-disposition"]).toBe('attachment; filename="index.html"');
+    expect(remixFileRes.headers["x-content-type-options"]).toBe("nosniff");
+    expect(remixFileRes.headers["x-robots-tag"]).toBe("noindex, nofollow");
+    expect(remixFileRes.headers["cache-control"]).toBe("no-store");
+    expect(remixFileRes.headers[CLOUD_UPLOAD_HEADERS.sha256]).toBe(htmlSha);
+    expect(remixFileRes.body.equals(htmlBytes)).toBe(true);
+
+    const rawEncodedTraversalRes = await rawHttpRequest({
+      port: cloud.port,
+      hostHeader: cloud.portalHost,
+      method: "GET",
+      path: `/api/v1/releases/${v2.releaseId}/remix-bundle/files/%2e%2e%2findex.html`,
+    });
+    expect(rawEncodedTraversalRes.status).toBe(400);
+    expect((rawEncodedTraversalRes.json() as { ok: false; error: { code: string } }).error.code).toBe(
+      "PATH_UNSAFE",
+    );
+
+    const rawCollapsedTraversalRes = await rawHttpRequest({
+      port: cloud.port,
+      hostHeader: cloud.portalHost,
+      method: "GET",
+      path: `/api/v1/releases/${v2.releaseId}/remix-bundle/files/%2e%2e/index.html`,
+    });
+    expect([400, 404]).toContain(rawCollapsedTraversalRes.status);
+
+    // Takedown v2 -> /p/wire-quest returns 451 and never rolls back to v1
+    const tdRes = await rawHttpRequest({
+      port: cloud.port,
+      hostHeader: cloud.portalHost,
+      method: "POST",
+      path: CLOUD_API_ROUTES.adminTakedownRelease(v2.releaseId),
+      headers: {
+        authorization: `Bearer ${cloud.adminToken}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ reason: "Wire test takedown", purgeAssets: true, suspendAuthor: false }),
+    });
+    expect(tdRes.status).toBe(200);
+
+    const blockedProj = await rawHttpRequest({
+      port: cloud.port,
+      hostHeader: cloud.portalHost,
+      method: "GET",
+      path: CLOUD_API_ROUTES.portalProject("wire-quest"),
+    });
+    expect(blockedProj.status).toBe(451);
+    expect(blockedProj.headers["x-robots-tag"]).toBe("noindex, nofollow");
+    expect(blockedProj.text()).not.toContain("Wire Quest");
+    expect(blockedProj.text()).not.toContain(v1.releaseId);
+  });
 });

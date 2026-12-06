@@ -10,6 +10,7 @@ import {
   CLOUD_API_ROUTES,
   CLOUD_LIMITS,
   normalizeCloudFeedSort,
+  shouldDedupeFeedProjects,
   type CloudCommunityFeedSnapshot,
   type CloudFeedQuery,
   type CloudFeedResponse,
@@ -135,6 +136,7 @@ export async function queryCommunityFeed(params: {
     normalizedSort === "latest" &&
     (!query.range || query.range === "all") &&
     !query.mine &&
+    shouldDedupeFeedProjects(query) &&
     !query.cursor &&
     !query.engineId &&
     !query.tag &&

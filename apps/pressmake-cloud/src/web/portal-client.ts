@@ -48,9 +48,11 @@ export const PORTAL_CLIENT_JS = `(function () {
     if (!text || !navigator.clipboard) return;
     var labelEl = qs("[data-copy-label]", btn) || btn;
     var original = labelEl.textContent;
+    var copyKind = btn.getAttribute("data-copy-kind");
+    var toastMsg = copyKind === "project" ? "已复制稳定链接" : copyKind === "version" ? "已复制版本链接" : "已复制链接";
     navigator.clipboard.writeText(text).then(function () {
       labelEl.textContent = "已复制 \\u2713";
-      showToast("已复制链接", false);
+      showToast(toastMsg, false);
       setTimeout(function () { labelEl.textContent = original; }, 1600);
     }).catch(function () {});
   });

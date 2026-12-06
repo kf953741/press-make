@@ -55,6 +55,10 @@ export interface CloudWorkerEnv {
   readonly QUOTA_LIKE_ACTIONS_PER_IP_PER_HOUR?: string;
   readonly QUOTA_VIEW_RECORDS_PER_IP_PER_HOUR?: string;
   readonly QUOTA_VIEW_RECORDS_PER_ACCOUNT_PER_HOUR?: string;
+  readonly QUOTA_REMIX_BUNDLES_PER_IP_PER_HOUR?: string;
+  readonly QUOTA_REMIX_BUNDLES_PER_ACCOUNT_PER_HOUR?: string;
+  readonly QUOTA_REMIX_FILES_PER_IP_PER_HOUR?: string;
+  readonly QUOTA_REMIX_FILES_PER_ACCOUNT_PER_HOUR?: string;
 }
 
 export interface ResolvedCloudQuotas {
@@ -75,6 +79,10 @@ export interface ResolvedCloudQuotas {
   readonly likeActionsPerIpPerHour: number;
   readonly viewRecordsPerIpPerHour: number;
   readonly viewRecordsPerAccountPerHour: number;
+  readonly remixBundlesPerIpPerHour: number;
+  readonly remixBundlesPerAccountPerHour: number;
+  readonly remixFilesPerIpPerHour: number;
+  readonly remixFilesPerAccountPerHour: number;
 }
 
 export interface CloudTurnstileVerifyInput {
@@ -220,6 +228,22 @@ export function resolveCloudConfig(env: CloudWorkerEnv): ResolvedCloudConfig {
     viewRecordsPerAccountPerHour: parsePositiveIntEnv(
       env.QUOTA_VIEW_RECORDS_PER_ACCOUNT_PER_HOUR,
       CLOUD_DEFAULT_QUOTAS.viewRecordsPerAccountPerHour,
+    ),
+    remixBundlesPerIpPerHour: parsePositiveIntEnv(
+      env.QUOTA_REMIX_BUNDLES_PER_IP_PER_HOUR,
+      CLOUD_DEFAULT_QUOTAS.remixBundlesPerIpPerHour,
+    ),
+    remixBundlesPerAccountPerHour: parsePositiveIntEnv(
+      env.QUOTA_REMIX_BUNDLES_PER_ACCOUNT_PER_HOUR,
+      CLOUD_DEFAULT_QUOTAS.remixBundlesPerAccountPerHour,
+    ),
+    remixFilesPerIpPerHour: parsePositiveIntEnv(
+      env.QUOTA_REMIX_FILES_PER_IP_PER_HOUR,
+      CLOUD_DEFAULT_QUOTAS.remixFilesPerIpPerHour,
+    ),
+    remixFilesPerAccountPerHour: parsePositiveIntEnv(
+      env.QUOTA_REMIX_FILES_PER_ACCOUNT_PER_HOUR,
+      CLOUD_DEFAULT_QUOTAS.remixFilesPerAccountPerHour,
     ),
   };
 

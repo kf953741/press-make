@@ -12,6 +12,8 @@
 import {
   CLOUD_API_ROUTES,
   buildPortalCoverUrl,
+  buildPortalProjectEmbedUrl,
+  buildPortalProjectUrl,
   buildSandboxAssetUrl,
   type CloudCommunityFeedSnapshot,
   type CloudCoverExtension,
@@ -260,12 +262,30 @@ export class CloudR2Store {
   }
 }
 
+export async function purgeProjectEdgeCaches(params: {
+  readonly cache: CfCache | null;
+  readonly origins: NormalizedCloudOriginConfig;
+  readonly projectSlug?: string | null;
+}): Promise<boolean> {
+  if (!params.cache || !params.projectSlug) return false;
+  const urls = [
+    buildPortalProjectUrl(params.projectSlug, params.origins),
+    buildPortalProjectEmbedUrl(params.projectSlug, params.origins),
+    `${params.origins.portalOrigin}${CLOUD_API_ROUTES.projectDetail(params.projectSlug)}`,
+  ];
+  await Promise.all(
+    urls.map((url) => params.cache!.delete(new Request(url, { method: "GET" }))),
+  );
+  return true;
+}
+
 export async function purgeReleaseEdgeCaches(params: {
   readonly cache: CfCache | null;
   readonly origins: NormalizedCloudOriginConfig;
   readonly releaseId: string;
   readonly filePaths: readonly string[];
   readonly coverExtension?: CloudCoverExtension | null;
+  readonly projectSlug?: string | null;
 }): Promise<boolean> {
   if (!params.cache) return false;
   const urls = new Set<string>();
@@ -275,6 +295,11 @@ export async function purgeReleaseEdgeCaches(params: {
   }
   if (params.coverExtension) {
     urls.add(buildPortalCoverUrl(params.releaseId, params.coverExtension, params.origins));
+  }
+  if (params.projectSlug) {
+    urls.add(buildPortalProjectUrl(params.projectSlug, params.origins));
+    urls.add(buildPortalProjectEmbedUrl(params.projectSlug, params.origins));
+    urls.add(`${params.origins.portalOrigin}${CLOUD_API_ROUTES.projectDetail(params.projectSlug)}`);
   }
   urls.add(`${params.origins.portalOrigin}${CLOUD_API_ROUTES.feedSnapshot}`);
   urls.add(`${params.origins.portalOrigin}${CLOUD_API_ROUTES.feed}`);

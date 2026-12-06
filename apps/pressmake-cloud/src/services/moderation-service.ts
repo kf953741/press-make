@@ -29,7 +29,11 @@ import {
 } from "../env.js";
 import { jsonFail, jsonFailFromPayload, jsonOk, readJsonBody } from "../http-utils.js";
 import { decodeTimestampIdCursor, type CloudD1Repo } from "../storage/d1-repo.js";
-import { purgeReleaseEdgeCaches, type CloudR2Store } from "../storage/r2-store.js";
+import {
+  purgeProjectEdgeCaches,
+  purgeReleaseEdgeCaches,
+  type CloudR2Store,
+} from "../storage/r2-store.js";
 import { rebuildCommunityFeedSnapshot } from "./feed-service.js";
 
 const HIGH_CONFIDENCE_SET = new Set<string>(CLOUD_HIGH_CONFIDENCE_AUTO_HIDE_REASONS);
@@ -156,6 +160,7 @@ export async function handleSubmitReleaseReport(params: {
       releaseId,
       filePaths: files.map((f) => f.rel_path),
       coverExtension: release.cover_extension,
+      projectSlug: release.project_slug,
     });
 
     if (release.visibility === "public") {
@@ -315,6 +320,7 @@ export async function handleAdminTakedownRelease(params: {
     releaseId,
     filePaths: files.map((f) => f.rel_path),
     coverExtension: release.cover_extension,
+    projectSlug: release.project_slug,
   });
 
   await rebuildCommunityFeedSnapshot({
@@ -392,6 +398,14 @@ export async function handleAdminRestoreRelease(params: {
     },
   });
   if (!transitioned) return jsonFail("CONFLICT", "Release changed concurrently; refresh and retry");
+
+  if (release.project_slug) {
+    await purgeProjectEdgeCaches({
+      cache: deps.cache,
+      origins: config.origins,
+      projectSlug: release.project_slug,
+    });
+  }
 
   if (release.visibility === "public") {
     await rebuildCommunityFeedSnapshot({
