@@ -208,3 +208,58 @@ export function getSelectedObjectAssetSlot(object: ProjectedStageObject, slots: 
   }
   return match;
 }
+
+/**
+ * Resolves the declared `AssetSlotEntry` ONLY when the selected stage object explicitly
+ * declares `assetSlotId` (used by stage-adjacent direct slot adoption and composer quick-apply).
+ */
+export function getExplicitSelectedObjectAssetSlot(
+  object: ProjectedStageObject | null,
+  slots: readonly AssetSlotEntry[],
+): AssetSlotEntry | null {
+  if (!object || typeof object.assetSlotId !== "string") return null;
+  const slotId = object.assetSlotId.trim();
+  if (!slotId) return null;
+  return slots.find((slot) => slot.slotId === slotId) ?? null;
+}
+
+export interface ComposerQuickSlotAttachment {
+  readonly id: string;
+  readonly name?: string;
+  readonly mediaType: "image/png" | "image/jpeg" | "image/webp";
+  readonly dataUrl: string;
+}
+
+export interface ComposerQuickSlotApplyState {
+  readonly visible: boolean;
+  readonly slot: AssetSlotEntry | null;
+  readonly primaryAttachment: ComposerQuickSlotAttachment | null;
+  readonly attachmentCount: number;
+}
+
+/**
+ * Determines whether the Creation Stream composer can expose a one-click
+ * "apply attached reference image directly to selected slot" shortcut.
+ */
+export function resolveComposerQuickSlotApplyState(params: {
+  readonly selectedObject: ProjectedStageObject | null;
+  readonly slots: readonly AssetSlotEntry[];
+  readonly attachments: readonly ComposerQuickSlotAttachment[];
+}): ComposerQuickSlotApplyState {
+  const slot = getExplicitSelectedObjectAssetSlot(params.selectedObject, params.slots);
+  const primaryAttachment = params.attachments[0] ?? null;
+  if (!slot || !primaryAttachment) {
+    return {
+      visible: false,
+      slot: null,
+      primaryAttachment: null,
+      attachmentCount: params.attachments.length,
+    };
+  }
+  return {
+    visible: true,
+    slot,
+    primaryAttachment,
+    attachmentCount: params.attachments.length,
+  };
+}

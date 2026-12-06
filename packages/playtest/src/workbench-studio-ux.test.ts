@@ -51,6 +51,8 @@ type UxFixtureWindow = typeof window & {
     waitForInit(): Promise<void>;
     setActiveTab(tab: "assets" | "game" | "tuning"): void;
     setUiMode(mode: "creator" | "developer"): void;
+    setLocale(locale: "zh-CN" | "en-US"): string;
+    pickAtNormalized(nx: number, ny: number): Promise<unknown>;
   };
 };
 
@@ -60,7 +62,7 @@ let distFiles: Record<string, Buffer>;
 
 beforeAll(async () => {
   const { executablePath } = await resolveChromiumBinary();
-  const [launched, html, appJs, stylesCss, inspectorCss, studioUxCss, cloudPublishCss, cloudCommunityCss, versionHistoryCss, modelSwitcherCss, railTemplatesCraftCss, creatorCraftCss] = await Promise.all([
+  const [launched, html, appJs, stylesCss, inspectorCss, studioUxCss, cloudPublishCss, cloudCommunityCss, versionHistoryCss, modelSwitcherCss, railTemplatesCraftCss, creatorCraftCss, slotAdoptionCss] = await Promise.all([
     chromium.launch({
       headless: true,
       chromiumSandbox: true,
@@ -77,6 +79,7 @@ beforeAll(async () => {
     readFile(new URL("model-switcher/model-switcher.css", DIST)),
     readFile(new URL("rail-templates-craft/rail-templates-craft.css", DIST)),
     readFile(new URL("creator-craft/creator-craft.css", DIST)),
+    readFile(new URL("slot-adoption/slot-adoption.css", DIST)),
   ]);
   browser = launched;
   distFiles = {
@@ -91,6 +94,7 @@ beforeAll(async () => {
     "/model-switcher/model-switcher.css": modelSwitcherCss,
     "/rail-templates-craft/rail-templates-craft.css": railTemplatesCraftCss,
     "/creator-craft/creator-craft.css": creatorCraftCss,
+    "/slot-adoption/slot-adoption.css": slotAdoptionCss,
   };
 });
 
@@ -2313,6 +2317,516 @@ describe("Workbench Phase 2/3 Studio UX — Real Chromium Regression", () => {
     expect(moreBox!.y + moreBox!.height).toBeLessThanOrEqual(720);
     await p.keyboard.press("Escape");
 
+    expect(pageErrors).toEqual([]);
+    expect(consoleErrors).toEqual([]);
+  });
+
+  it("Wave 2A-1: completes <=3-step stage slot adoption loop (pick hero-drone -> preview -> undo -> composer ref quick-apply -> save v2 -> bilingual i18n) with Apple Craft frosted popover", async () => {
+    const { deflateSync } = await import("node:zlib");
+    const makePngBuffer = (w: number, h: number, rgb: [number, number, number]): Buffer => {
+      const crc32 = (buf: Buffer): number => {
+        let c = 0xffffffff;
+        for (let i = 0; i < buf.length; i++) {
+          c ^= buf[i]!;
+          for (let k = 0; k < 8; k++) c = (c >>> 1) ^ (c & 1 ? 0xedb88320 : 0);
+        }
+        return (c ^ 0xffffffff) >>> 0;
+      };
+      const chunk = (type: string, data: Buffer) => {
+        const len = Buffer.alloc(4);
+        len.writeUInt32BE(data.length, 0);
+        const t = Buffer.from(type, "ascii");
+        const crc = Buffer.alloc(4);
+        crc.writeUInt32BE(crc32(Buffer.concat([t, data])), 0);
+        return Buffer.concat([len, t, data, crc]);
+      };
+      const ihdr = Buffer.alloc(13);
+      ihdr.writeUInt32BE(w, 0);
+      ihdr.writeUInt32BE(h, 4);
+      ihdr[8] = 8;
+      ihdr[9] = 6;
+      const raw = Buffer.alloc((w * 4 + 1) * h);
+      for (let y = 0; y < h; y++) {
+        const row = y * (w * 4 + 1);
+        raw[row] = 0;
+        for (let x = 0; x < w; x++) {
+          raw[row + 1 + x * 4] = rgb[0];
+          raw[row + 1 + x * 4 + 1] = rgb[1];
+          raw[row + 1 + x * 4 + 2] = rgb[2];
+          raw[row + 1 + x * 4 + 3] = 255;
+        }
+      }
+      return Buffer.concat([
+        Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+        chunk("IHDR", ihdr),
+        chunk("IDAT", deflateSync(raw)),
+        chunk("IEND", Buffer.alloc(0)),
+      ]);
+    };
+
+    const origDronePng = makePngBuffer(64, 64, [56, 242, 255]);
+    const nextDronePng = makePngBuffer(64, 64, [245, 110, 80]);
+    const refDronePng = makePngBuffer(64, 64, [52, 211, 153]);
+    const origDroneDataUrl = `data:image/png;base64,${origDronePng.toString("base64")}`;
+    const nextDroneDataUrl = `data:image/png;base64,${nextDronePng.toString("base64")}`;
+    const refDroneDataUrl = `data:image/png;base64,${refDronePng.toString("base64")}`;
+
+    page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+    page.setDefaultTimeout(6000);
+    const pageErrors: string[] = [];
+    const consoleErrors: string[] = [];
+    page.on("pageerror", (err) => pageErrors.push(err.message));
+    page.on("console", (msg) => {
+      if (msg.type() === "error") consoleErrors.push(msg.text());
+    });
+
+    await page.route("**/*", async (route) => {
+      const url = new URL(route.request().url());
+      if (url.origin === GAME_ORIGIN) {
+        return route.fulfill({
+          contentType: "text/html; charset=utf-8",
+          body: `<!doctype html><body style="margin:0;background:#0b0e1e;display:flex;align-items:center;justify-content:center;height:100vh;color:#94a3b8;font-family:system-ui">Neon Survivor Stage Fixture<script>
+            const heroObj = {
+              sceneId: "neon-arena",
+              objectId: "hero-drone",
+              label: "主角霓虹战机",
+              kind: "player",
+              assetSlotId: "hero-drone",
+              screenBounds: { x: 0.42, y: 0.40, w: 0.16, h: 0.16 },
+              props: { speed: 240 }
+            };
+            window.addEventListener("message", ({ data, ports }) => {
+              if (data.type !== "pm:bridge:connect") return;
+              const port = ports[0];
+              port.postMessage({ type: "pm:bridge:ready", protocolVersion: 1, nonce: data.nonce });
+              port.postMessage({
+                type: "pm:bridge:projection",
+                phase: "playing",
+                protocolVersion: 1,
+                sceneId: "neon-arena",
+                seed: 42,
+                tick: 60,
+                ringsPassed: 0,
+                totalRings: 12,
+                score: 40,
+                hull: 3,
+                maxHull: 3,
+                boostCharge: 1,
+                objects: [heroObj],
+                viewport: { cssWidth: 960, cssHeight: 540, dpr: 1 }
+              });
+              port.onmessage = ({ data: req }) => {
+                const { type, reqId, normX, normY, objectId } = req;
+                if (type === "pm:bridge:pick") {
+                  port.postMessage({ type: "pm:bridge:picked", reqId, normX, normY, object: heroObj });
+                } else if (type === "pm:bridge:select") {
+                  port.postMessage({ type: "pm:bridge:selected", reqId, selectedObjectId: objectId });
+                } else if (type === "pm:bridge:teardown") {
+                  port.postMessage({ type: "pm:bridge:torn_down", reqId });
+                }
+              };
+            });
+          </script></body>`,
+        });
+      }
+      if (url.origin !== WORKBENCH_ORIGIN) return route.abort();
+      const buf = distFiles[url.pathname];
+      if (buf) {
+        const contentType = url.pathname.endsWith(".js")
+          ? "application/javascript"
+          : url.pathname.endsWith(".css")
+            ? "text/css"
+            : "text/html";
+        return route.fulfill({ contentType, body: buf });
+      }
+      if (url.pathname.startsWith("/media/") && !url.pathname.includes("..")) {
+        const contentType = url.pathname.endsWith(".jpg")
+          ? "image/jpeg"
+          : url.pathname.endsWith(".webp")
+            ? "image/webp"
+            : "image/png";
+        return readFile(new URL(url.pathname.slice(1), DIST))
+          .then((body) => route.fulfill({ contentType, body }))
+          .catch(() => route.abort());
+      }
+      return route.abort();
+    });
+
+    await page.addInitScript(
+      ({ gameOrigin, session, origDataUrl, nextDataUrl, refDataUrl }) => {
+        window.localStorage.setItem("pressmake.uiMode", "creator");
+        const ORIG_HASH = "bb16769a2199f934901e30bed3bfd330d5401ef584ce7ea8d6dd1f28d45b487c";
+        const NEXT_HASH = "cc2277aa2199f934901e30bed3bfd330d5401ef584ce7ea8d6dd1f28d45b487c";
+        const REF_HASH = "dd3388bb2199f934901e30bed3bfd330d5401ef584ce7ea8d6dd1f28d45b487c";
+        let currentRev = 1;
+        let casVersion = 1;
+        let docRev = 1;
+        let slotHash = ORIG_HASH;
+        let slotPath = "assets/hero-drone.png";
+        let stagedHash: string | null = null;
+        let stagedPath: string | null = null;
+        let pickCounter = 0;
+
+        const slotQa = {
+          importCalls: [] as Array<{ slotId: string; sourceFilePath: string; promoteToRevision?: boolean }>,
+          inlineCalls: [] as Array<{ slotId: string; promoteToRevision?: boolean }>,
+          undoCalls: 0,
+          promoteCalls: 0,
+          rollbackCalls: 0,
+        };
+
+        const now = () => new Date().toISOString();
+        const makeSessionSnap = () => ({
+          projectId: "slot-proj-1",
+          projectSessionId: session,
+          projectSessionEpoch: 1,
+          documentRevision: docRev,
+          activeRuntimeRevision: docRev,
+          lastStageAckRevision: docRev,
+          dirty: stagedHash !== null,
+          canUndo: stagedHash !== null,
+          canRedo: false,
+          undoCount: stagedHash !== null ? 1 : 0,
+          redoCount: 0,
+          lastCheckpointId: "chk-v1",
+          documentView: {
+            schemaVersion: 1,
+            projectId: "slot-proj-1",
+            engineId: "phaser-2d",
+            skeletonId: "neon-survivor",
+            documentRevision: docRev,
+            specs: [],
+            values: {},
+            entities: [],
+            assetSlots: [
+              {
+                slotId: "hero-drone",
+                kind: "sprite",
+                label: "主角霓虹战机",
+                adoptedPath: stagedPath ?? slotPath,
+                adoptedHash: stagedHash ?? slotHash,
+              },
+            ],
+          },
+        });
+
+        const makeProjSnap = () => ({
+          projectSessionId: session,
+          project: {
+            projectId: "slot-proj-1",
+            name: "Neon Survivor",
+            engineId: "phaser-2d",
+            skeletonId: "neon-survivor",
+          },
+          workspaceDir: "/fixture/neon-survivor",
+          pointers: { previewRev: currentRev, casVersion, updatedAt: now() },
+          syncState: { syncedCasVersion: casVersion, pendingSyncSourceRev: null },
+          bootstrapState: "ready",
+          config: { schemaVersion: 1, specs: [], values: {} },
+          assetsManifest: {
+            schemaVersion: 1,
+            slots: [
+              {
+                slotId: "hero-drone",
+                kind: "sprite",
+                label: "主角霓虹战机",
+                adoptedHash: slotHash,
+                adoptedPath: slotPath,
+                expectedWidth: 64,
+                expectedHeight: 64,
+                maxAspectDelta: 0.15,
+                provenance: { source: "procedural", license: "MIT" },
+              },
+            ],
+          },
+          constraints: null,
+          preview: null,
+          revisions: Array.from({ length: currentRev }, (_, i) => ({
+            revision: i + 1,
+            parentRevision: i === 0 ? null : i,
+            summary: `v${i + 1}`,
+            sourceRev: "a".repeat(64),
+            artifactDigestHex: "b".repeat(64),
+            artifactDigestLabel: "bbbbbbbbbbbb",
+            evidenceId: `ev-${i + 1}`,
+            piActiveLeafId: null,
+            createdAt: now(),
+          })),
+          busyByOtherProcess: false,
+          needsRepair: false,
+          activeTurn: null,
+          costSummary: { totalInputTokens: 0, totalOutputTokens: 0, imageGenerations: 0, totalCostUsd: 0 },
+        });
+
+        Object.assign(window, {
+          slotQa,
+          pressmakeDesktop: {
+            onStudioEvent: () => () => {},
+            getDesktopInfo: async () => null,
+            getAiSettings: async () => ({
+              activeEngine: "codex-cli",
+              byok: { presetId: "openai", providerId: "openai", modelId: "gpt-4.1" },
+              codex: { enabled: false, modelId: "gpt-6.2-sol", imageGenerationEnabled: false, projectPermissions: {} },
+            }),
+            listConfiguredProviders: async () => [],
+            getByokPresets: async () => [],
+            listEngineCatalog: async () => [],
+            listManagedProjects: async () => [],
+            getProjectStorageStats: async () => null,
+            getProjectState: async () => makeProjSnap(),
+            getChatHistory: async () => ({ revision: currentRev, items: [] }),
+            getRevisionSummary: async () => ({ configValues: {} }),
+            startPreview: async (req?: { revision?: number }) => ({
+              projectSessionId: session,
+              baseUrl: `${gameOrigin}/?rev=${req?.revision ?? currentRev}`,
+              origin: gameOrigin,
+              bridgeNonce: "slot-nonce",
+              revision: req?.revision ?? currentRev,
+              seed: 42,
+              sceneId: "neon-arena",
+            }),
+            getCreatorSessionState: async () => makeSessionSnap(),
+            dispatchEditCommand: async () => ({
+              result: { status: "rejected", operationId: "raw", impactScope: "asset_slot", documentRevision: docRev, requiresBuild: false, applyPolicy: "live", reason: "Use verified adoption" },
+              snapshot: makeSessionSnap(),
+            }),
+            ackStageRevision: async (req: { appliedRevision: number }) => ({
+              accepted: true,
+              ack: { ok: true, appliedRevision: req.appliedRevision, appliedProps: {}, applyPolicy: "live" },
+              snapshot: makeSessionSnap(),
+            }),
+            readWorkspaceMediaAsset: async () => ({
+              path: slotPath,
+              kind: "image",
+              bytes: 256,
+              mimeType: "image/png",
+              dataUrl: slotHash === REF_HASH ? refDataUrl : slotHash === NEXT_HASH ? nextDataUrl : origDataUrl,
+              width: 64,
+              height: 64,
+            }),
+            pickLocalImage: async () => {
+              pickCounter += 1;
+              if (pickCounter === 1) return { canceled: false, path: "/tmp/fake-svg.png" };
+              return { canceled: false, path: "/tmp/hero-drone-crimson.png" };
+            },
+            importAndAdoptLocalAsset: async (req: { slotId: string; sourceFilePath: string; promoteToRevision?: boolean }) => {
+              slotQa.importCalls.push({ slotId: req.slotId, sourceFilePath: req.sourceFilePath, ...(req.promoteToRevision !== undefined ? { promoteToRevision: req.promoteToRevision } : {}) });
+              if (req.sourceFilePath.includes("fake-svg")) {
+                throw new Error("Rejected unsafe markup/script payload (<svg) for raster slot \"hero-drone\"");
+              }
+              docRev += 1;
+              stagedHash = NEXT_HASH;
+              stagedPath = "assets/hero-drone-cc2277aa21.png";
+              return {
+                attemptId: `att-${docRev}`,
+                committed: false,
+                keptRevision: currentRev,
+                sessionAdoption: {
+                  result: { status: "accepted", operationId: `op-${docRev}`, impactScope: "asset_slot", documentRevision: docRev, requiresBuild: false, applyPolicy: "live" },
+                  snapshot: makeSessionSnap(),
+                  assetId: "intake-local-1",
+                  adoptedPath: stagedPath,
+                  contentHash: NEXT_HASH,
+                  previewDataUrl: nextDataUrl,
+                  mediaType: "image/png",
+                  width: 64,
+                  height: 64,
+                  bytes: 512,
+                },
+              };
+            },
+            adoptInlineGeneratedImage: async (req: { slotId: string; promoteToRevision?: boolean }) => {
+              slotQa.inlineCalls.push({ slotId: req.slotId, ...(req.promoteToRevision !== undefined ? { promoteToRevision: req.promoteToRevision } : {}) });
+              docRev += 1;
+              stagedHash = REF_HASH;
+              stagedPath = "assets/hero-drone-dd3388bb21.png";
+              return {
+                attemptId: `att-ref-${docRev}`,
+                committed: false,
+                keptRevision: currentRev,
+                sessionAdoption: {
+                  result: { status: "accepted", operationId: `op-ref-${docRev}`, impactScope: "asset_slot", documentRevision: docRev, requiresBuild: false, applyPolicy: "live" },
+                  snapshot: makeSessionSnap(),
+                  assetId: "intake-ref-1",
+                  adoptedPath: stagedPath,
+                  contentHash: REF_HASH,
+                  previewDataUrl: refDataUrl,
+                  mediaType: "image/png",
+                  width: 64,
+                  height: 64,
+                  bytes: 480,
+                },
+              };
+            },
+            undoEditCommand: async () => {
+              slotQa.undoCalls += 1;
+              stagedHash = null;
+              stagedPath = null;
+              docRev += 1;
+              const opId = `undo-${docRev}`;
+              return {
+                result: {
+                  status: "accepted",
+                  operationId: opId,
+                  normalizedPatch: { adoptedPath: slotPath, adoptedHash: slotHash },
+                  impactScope: "asset_slot",
+                  documentRevision: docRev,
+                  requiresBuild: false,
+                  applyPolicy: "live",
+                },
+                appliedCommand: {
+                  operationId: opId,
+                  projectSessionEpoch: 1,
+                  expectedDocumentRevision: docRev - 1,
+                  target: { kind: "asset_slot", slotId: "hero-drone" },
+                  patch: { adoptedPath: slotPath, adoptedHash: slotHash },
+                  applyPolicy: "live",
+                  source: "undo_redo",
+                },
+                snapshot: makeSessionSnap(),
+              };
+            },
+            createCreatorCheckpoint: async (req: { promoteToRevision?: boolean }) => {
+              if (req.promoteToRevision) {
+                slotQa.promoteCalls += 1;
+                currentRev += 1;
+                casVersion += 1;
+                if (stagedHash && stagedPath) {
+                  slotHash = stagedHash;
+                  slotPath = stagedPath;
+                  stagedHash = null;
+                  stagedPath = null;
+                }
+              }
+              return {
+                ok: true,
+                checkpointId: `chk-v${currentRev}`,
+                documentRevision: docRev,
+                committedRevision: req.promoteToRevision ? currentRev : null,
+                persistedMs: 12,
+                snapshot: makeSessionSnap(),
+              };
+            },
+            submitRollback: async (req: { targetRevision: number }) => {
+              slotQa.rollbackCalls += 1;
+              currentRev += 1;
+              casVersion += 1;
+              slotHash = ORIG_HASH;
+              slotPath = "assets/hero-drone.png";
+              return {
+                attemptId: `rb-${currentRev}`,
+                committed: true,
+                keptRevision: currentRev,
+                revision: { revision: currentRev, parentRevision: req.targetRevision, summary: "rollback" },
+              };
+            },
+            copyTextToClipboard: async () => ({ ok: true }),
+            setWindowTheme: async ({ theme }: { theme: string }) => ({ ok: true, theme }),
+            notifyTurnFinished: async () => ({ ok: true }),
+            captureStageFrame: async () => ({ dataUrl: null }),
+            listWorkspaceFiles: async () => [],
+            listExportTargetProfiles: async () => [],
+            listArtRecipes: async () => ({ defaultFamilyId: "sunlit-craft-ceramic", recipes: [] }),
+          },
+        });
+      },
+      {
+        gameOrigin: GAME_ORIGIN,
+        session: SESSION,
+        origDataUrl: origDroneDataUrl,
+        nextDataUrl: nextDroneDataUrl,
+        refDataUrl: refDroneDataUrl,
+      },
+    );
+
+    await page.goto(`${WORKBENCH_ORIGIN}/`);
+    await page.evaluate(() => (window as UxFixtureWindow).__PM_WORKBENCH_TEST__.waitForInit());
+
+    // Step 1: Select hero-drone (declares explicit assetSlotId: "hero-drone")
+    await page.evaluate(() => (window as UxFixtureWindow).__PM_WORKBENCH_TEST__.pickAtNormalized(0.5, 0.5));
+    const chipBtn = page.locator("#btn-sel-slot-adopt");
+    await chipBtn.waitFor({ state: "visible" });
+    expect(await chipBtn.textContent()).toContain("替换贴图");
+
+    // Step 2: Open frosted Apple Craft slot-adoption popover & assert anchoring/craft
+    await chipBtn.click();
+    const pop = page.locator("#slot-adoption-popover");
+    await pop.waitFor({ state: "visible" });
+    const popBox = await pop.boundingBox();
+    expect(popBox).not.toBeNull();
+    expect(popBox!.x).toBeGreaterThanOrEqual(8);
+    expect(popBox!.y).toBeGreaterThanOrEqual(8);
+    expect(popBox!.x + popBox!.width).toBeLessThanOrEqual(1440 - 8);
+    expect(popBox!.y + popBox!.height).toBeLessThanOrEqual(900 - 8);
+    const craftCss = await pop.evaluate((el) => {
+      const cs = getComputedStyle(el);
+      return { backdrop: cs.backdropFilter, radius: cs.borderTopLeftRadius };
+    });
+    expect(craftCss.backdrop).toContain("blur(24px)");
+    expect(craftCss.radius).toBe("14px");
+
+    // Step 2b: Invalid / disguised SVG file is rejected cleanly without advancing revision!
+    await pop.locator('[data-slot-action="pick-local"]').click();
+    const alertBox = pop.locator('[role="alert"]');
+    await alertBox.waitFor({ state: "visible" });
+    expect(await alertBox.textContent()).toContain("原素材与版本号未变");
+    expect(await page.locator("#slot-adoption-preview-bar").isVisible()).toBe(false);
+
+    // Step 3: Pick valid 64x64 PNG -> enters "预览中 · 未保存" with live spatial preview proxy!
+    await pop.locator('[data-slot-action="pick-local"]').click();
+    await expect.poll(() => pop.getAttribute("data-status")).toBe("previewing");
+    expect(await pop.textContent()).toContain("预览中 · 未保存");
+    const previewBar = page.locator("#slot-adoption-preview-bar");
+    await previewBar.waitFor({ state: "visible" });
+    const stageProxy = page.locator("#slot-adoption-stage-proxy");
+    await stageProxy.waitFor({ state: "visible" });
+    expect(await stageProxy.locator("img").getAttribute("src")).toBe(nextDroneDataUrl);
+
+    // Compare Original toggles spatial proxy cleanly
+    await pop.locator('[data-slot-action="toggle-compare"]').click();
+    expect(await stageProxy.isVisible()).toBe(false);
+    await pop.locator('[data-slot-action="toggle-compare"]').click();
+    expect(await stageProxy.isVisible()).toBe(true);
+
+    // One-click Undo restores original cleanly
+    await pop.locator('[data-slot-action="undo"]').click();
+    await expect.poll(() => pop.getAttribute("data-status")).toBe("idle");
+    expect(await previewBar.isVisible()).toBe(false);
+    expect(await stageProxy.isVisible()).toBe(false);
+
+    // Composer Reference Attachment Quick-Apply -> Preview -> Save as v2!
+    await page.locator("#inp-composer-file").setInputFiles({
+      name: "emerald-drone-ref.png",
+      mimeType: "image/png",
+      buffer: refDronePng,
+    });
+    const quickApplyBtn = page.locator("#btn-composer-apply-slot-ref");
+    await quickApplyBtn.waitFor({ state: "visible" });
+    expect(await quickApplyBtn.textContent()).toContain("直接应用到「主角霓虹战机」");
+    await quickApplyBtn.click();
+    await expect.poll(() => pop.getAttribute("data-status")).toBe("previewing");
+    expect(await stageProxy.locator("img").getAttribute("src")).toBe(refDroneDataUrl);
+
+    // Save as New Version -> seals v2, clears unsaved preview proxy & bar
+    await pop.locator('[data-slot-action="save"]').click();
+    await expect.poll(() => pop.getAttribute("data-status")).toBe("saved");
+    expect(await pop.textContent()).toContain("已保存为 v2");
+    expect(await previewBar.isVisible()).toBe(false);
+    expect(await stageProxy.isVisible()).toBe(false);
+
+    // Live bilingual en-US <-> zh-CN verification
+    await page.evaluate(() => (window as UxFixtureWindow).__PM_WORKBENCH_TEST__.setLocale("en-US"));
+    await expect.poll(() => chipBtn.textContent()).toContain("Replace Texture");
+    expect(await pop.textContent()).toContain("Saved as v2");
+    expect(await pop.textContent()).toContain("Choose Local Image…");
+    await page.evaluate(() => (window as UxFixtureWindow).__PM_WORKBENCH_TEST__.setLocale("zh-CN"));
+    await expect.poll(() => chipBtn.textContent()).toContain("替换贴图");
+
+    const qaSummary = await page.evaluate(() => (window as unknown as { slotQa: { importCalls: unknown[]; inlineCalls: unknown[]; undoCalls: number; promoteCalls: number } }).slotQa);
+    expect(qaSummary.importCalls).toHaveLength(2);
+    expect(qaSummary.inlineCalls).toHaveLength(1);
+    expect(qaSummary.undoCalls).toBe(1);
+    expect(qaSummary.promoteCalls).toBe(1);
     expect(pageErrors).toEqual([]);
     expect(consoleErrors).toEqual([]);
   });

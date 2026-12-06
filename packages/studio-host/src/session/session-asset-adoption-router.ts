@@ -4,16 +4,21 @@ import {
   AssetsManifestSchema,
   PersistedEditableDocumentSchema,
   assertSafeRelativePosixPath,
+  type AssetSlotEntry,
   type AssetsManifest,
   type BuiltArtifact,
   type DispatchEditCommandResponse,
   type EditableAssetSlotBinding,
+  type PersistedEditableDocument,
 } from "@pressmake/protocol";
 import {
   AssetAdoptionError,
+  ImageProbeError,
   LedgerConflictError,
+  MAX_IMAGE_BYTES,
   createRestrictedWorkspaceOps,
   probeImageBytes,
+  type ProbedImageInfo,
   type TurnExecutionResult,
 } from "@pressmake/core";
 import { sha256Hex } from "@pressmake/protocol/node";
@@ -25,12 +30,22 @@ import {
   type HostProjectMediaContext,
   type StagedSlotProvenance,
 } from "./host-asset-adoption.js";
+import { mergePersistedEditableDocumentForSave } from "./host-session-ops.js";
+
+const RASTER_SLOT_KINDS = new Set(["sprite", "spritesheet", "background", "poster"]);
+const MAX_PREVIEW_DATA_URL_BYTES = 4 * 1024 * 1024;
+const DISGUISED_MARKUP_RE = /^(?:<!doctype\b|<svg\b|<\?xml\b|<html\b|<script\b|<iframe\b|javascript:|data:image\/svg\+xml|#!\/)/i;
 
 export interface SessionAssetAdoptionOutcome extends TurnExecutionResult {
   readonly sessionAdoption?: DispatchEditCommandResponse & {
     readonly assetId: string;
     readonly adoptedPath: string;
     readonly contentHash: string;
+    readonly previewDataUrl?: string;
+    readonly mediaType?: string;
+    readonly width?: number;
+    readonly height?: number;
+    readonly bytes?: number;
   };
 }
 
@@ -38,6 +53,118 @@ export interface EligibleSessionSlotContext {
   readonly session: CreatorSession;
   readonly mediaContext: HostProjectMediaContext;
   readonly declaredSlot: EditableAssetSlotBinding;
+}
+
+export interface VerifiedRasterSlotTarget {
+  readonly adoptedPath: string;
+  readonly contentHash: string;
+  readonly mediaType: ProbedImageInfo["mediaType"];
+  readonly width: number;
+  readonly height: number;
+  readonly bytes: number;
+}
+
+function detectDisguisedMarkupPayload(bytes: Uint8Array): string | null {
+  const sampleLen = Math.min(bytes.byteLength, 512);
+  let start = 0;
+  // Skip UTF-8 BOM and leading ASCII whitespace
+  if (sampleLen >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) {
+    start = 3;
+  }
+  while (start < sampleLen && (bytes[start] === 0x20 || bytes[start] === 0x09 || bytes[start] === 0x0a || bytes[start] === 0x0d)) {
+    start += 1;
+  }
+  if (start >= sampleLen) return null;
+  const prefix = Buffer.from(bytes.subarray(start, sampleLen)).toString("utf8");
+  const match = DISGUISED_MARKUP_RE.exec(prefix);
+  return match ? match[0] : null;
+}
+
+function assertActiveSessionBinding(
+  host: StudioHostOpsContext,
+  ctx: OpenProjectSession,
+  eligible: EligibleSessionSlotContext,
+): void {
+  host.assertNotClosing(ctx);
+  if (eligible.session.isClosed()) {
+    throw new LedgerConflictError("CreatorSession closed before asset adoption could complete");
+  }
+  const activeSession = host.getCreatorSession?.();
+  if (activeSession !== eligible.session) {
+    throw new LedgerConflictError("Active project session changed during asset adoption");
+  }
+  const snap = eligible.session.getSnapshot();
+  if (snap.projectId !== ctx.project.projectId || snap.projectSessionId !== ctx.projectSessionId) {
+    throw new LedgerConflictError("CreatorSession identity mismatch during asset adoption");
+  }
+  if (eligible.mediaContext.projectId !== ctx.project.projectId) {
+    throw new LedgerConflictError("Media context project mismatch during asset adoption");
+  }
+}
+
+/**
+ * Validates raw raster bytes against binary still-image rules (PNG/WebP/JPEG only; rejects
+ * corrupted binaries, SVG/HTML/script disguises, animated images, oversized payloads, and
+ * aspect-ratio contract violations declared on the target slot).
+ */
+export function validateRasterSlotCandidateBytes(params: {
+  readonly slotId: string;
+  readonly declaredSlot: Pick<EditableAssetSlotBinding, "kind">;
+  readonly manifestSlot?: Pick<AssetSlotEntry, "kind" | "expectedWidth" | "expectedHeight" | "maxAspectDelta"> | null;
+  readonly bytes: Buffer;
+}): { readonly probed: ProbedImageInfo; readonly contentHash: string } {
+  const { slotId, declaredSlot, manifestSlot, bytes } = params;
+  if (declaredSlot.kind === "model3d") {
+    throw new AssetAdoptionError(
+      `Cannot adopt raster image candidate into 3D model slot "${slotId}"; use the GLB model replacement flow`,
+    );
+  }
+  if (!RASTER_SLOT_KINDS.has(declaredSlot.kind)) {
+    throw new AssetAdoptionError(
+      `Cannot adopt raster image candidate into non-visual "${declaredSlot.kind}" slot "${slotId}"`,
+    );
+  }
+  if (bytes.byteLength <= 0 || bytes.byteLength > MAX_IMAGE_BYTES) {
+    throw new AssetAdoptionError(
+      `Image file size (${bytes.byteLength}B) for slot "${slotId}" is outside allowed 1B..${MAX_IMAGE_BYTES}B limit`,
+    );
+  }
+  const markupToken = detectDisguisedMarkupPayload(bytes);
+  if (markupToken) {
+    throw new AssetAdoptionError(
+      `Rejected unsafe markup/script payload (${markupToken}) for raster slot "${slotId}"; only static PNG, WebP, or JPEG images are allowed`,
+    );
+  }
+
+  let probed: ProbedImageInfo;
+  try {
+    probed = probeImageBytes(bytes, { stillOnly: true });
+  } catch (err) {
+    if (err instanceof ImageProbeError) {
+      throw new AssetAdoptionError(`Invalid or corrupted image for slot "${slotId}": ${err.message}`);
+    }
+    throw err;
+  }
+
+  const isFullBleedArtwork = (manifestSlot?.kind ?? declaredSlot.kind) === "poster";
+  if (manifestSlot?.expectedWidth && manifestSlot?.expectedHeight) {
+    const expectedRatio = manifestSlot.expectedWidth / manifestSlot.expectedHeight;
+    const actualRatio = probed.width / probed.height;
+    const delta = Math.abs(actualRatio - expectedRatio) / expectedRatio;
+    if (isFullBleedArtwork) {
+      if (actualRatio < 0.4 || actualRatio > 2.6) {
+        throw new AssetAdoptionError(
+          `Decoded candidate aspect ratio (${probed.width}x${probed.height}=${actualRatio.toFixed(3)}) is too extreme for ${manifestSlot.kind} slot "${slotId}"`,
+        );
+      }
+    } else if (delta > manifestSlot.maxAspectDelta) {
+      throw new AssetAdoptionError(
+        `Decoded candidate aspect ratio (${probed.width}x${probed.height}=${actualRatio.toFixed(3)}) deviates from slot "${slotId}" (${expectedRatio.toFixed(3)}) by ${(delta * 100).toFixed(1)}% > ${(manifestSlot.maxAspectDelta * 100).toFixed(1)}%`,
+      );
+    }
+  }
+
+  return { probed, contentHash: sha256Hex(bytes) };
 }
 
 /**
@@ -57,6 +184,7 @@ export function resolveEligibleSessionAssetSlot(
   const mediaContext = host.getMediaContext?.();
   if (!mediaContext) return null;
   const snap = session.getSnapshot();
+  if (mediaContext.projectId !== snap.projectId) return null;
   const declaredSlot = snap.documentView.assetSlots.find((s) => s.slotId === slotId);
   if (!declaredSlot) return null;
   return { session, mediaContext, declaredSlot };
@@ -87,6 +215,63 @@ async function readManifestFromBaselineOrWorkspace(
   return null;
 }
 
+async function readPreviousEditableDocument(
+  ctx: OpenProjectSession,
+  baselineSourceRev: string,
+): Promise<PersistedEditableDocument | null> {
+  try {
+    const raw = await createRestrictedWorkspaceOps(ctx.canonicalWorkspaceDir).readText(
+      "src/editable-document.json",
+    );
+    const parsed = PersistedEditableDocumentSchema.safeParse(JSON.parse(raw));
+    if (parsed.success) return parsed.data;
+  } catch {
+    // Fall through to sealed baseline
+  }
+  try {
+    const raw = await ctx.store.readSourceFile(baselineSourceRev, "src/editable-document.json");
+    if (raw) {
+      const parsed = PersistedEditableDocumentSchema.safeParse(JSON.parse(raw));
+      if (parsed.success) return parsed.data;
+    }
+  } catch {
+    // No baseline editable document
+  }
+  return null;
+}
+
+async function buildVerifiedPreviewMeta(
+  mediaContext: HostProjectMediaContext,
+  declaredSlot: EditableAssetSlotBinding,
+  adoptedPath: string,
+  contentHash: string,
+): Promise<{
+  readonly previewDataUrl?: string;
+  readonly mediaType?: string;
+  readonly width?: number;
+  readonly height?: number;
+  readonly bytes?: number;
+}> {
+  if (!RASTER_SLOT_KINDS.has(declaredSlot.kind)) return {};
+  try {
+    const bytes = await mediaContext.readVerifiedSlotBytes(
+      adoptedPath,
+      contentHash,
+      MAX_PREVIEW_DATA_URL_BYTES,
+    );
+    const probed = probeImageBytes(bytes, { stillOnly: true });
+    return {
+      previewDataUrl: `data:${probed.mediaType};base64,${bytes.toString("base64")}`,
+      mediaType: probed.mediaType,
+      width: probed.width,
+      height: probed.height,
+      bytes: probed.bytes,
+    };
+  } catch {
+    return {};
+  }
+}
+
 /**
  * Validates raster dimensions & aspect ratio against `src/assets.manifest.json`
  * (matching `adoptCandidateIntoSlot`) and computes the hash-suffixed destination path
@@ -98,46 +283,33 @@ export async function prepareVerifiedRasterSlotTarget(params: {
   readonly slotId: string;
   readonly declaredSlot: EditableAssetSlotBinding;
   readonly bytes: Buffer;
-}): Promise<{ readonly adoptedPath: string; readonly contentHash: string }> {
+}): Promise<VerifiedRasterSlotTarget> {
   const { ctx, baselineSourceRev, slotId, declaredSlot, bytes } = params;
-  if (declaredSlot.kind === "model3d") {
-    throw new AssetAdoptionError(
-      `Cannot adopt raster image candidate into 3D model slot "${slotId}"; use the GLB model replacement flow`,
-    );
-  }
-  const probed = probeImageBytes(bytes);
   const manifest = await readManifestFromBaselineOrWorkspace(ctx, baselineSourceRev);
   const manifestSlot = manifest?.slots.find((s) => s.slotId === slotId);
-  const isFullBleedArtwork = (manifestSlot?.kind ?? declaredSlot.kind) === "poster";
+  const { probed, contentHash } = validateRasterSlotCandidateBytes({
+    slotId,
+    declaredSlot,
+    ...(manifestSlot ? { manifestSlot } : {}),
+    bytes,
+  });
 
-  if (manifestSlot?.expectedWidth && manifestSlot?.expectedHeight) {
-    const expectedRatio = manifestSlot.expectedWidth / manifestSlot.expectedHeight;
-    const actualRatio = probed.width / probed.height;
-    const delta = Math.abs(actualRatio - expectedRatio) / expectedRatio;
-    if (isFullBleedArtwork) {
-      if (actualRatio < 0.4 || actualRatio > 2.6) {
-        throw new AssetAdoptionError(
-          `Decoded candidate aspect ratio (${probed.width}x${probed.height}=${actualRatio.toFixed(3)}) is too extreme for ${manifestSlot.kind} slot "${slotId}"`,
-        );
-      }
-    } else if (delta > manifestSlot.maxAspectDelta) {
-      throw new AssetAdoptionError(
-        `Decoded candidate aspect ratio (${probed.width}x${probed.height}=${actualRatio.toFixed(3)}) deviates from slot "${slotId}" (${expectedRatio.toFixed(3)}) by ${(delta * 100).toFixed(1)}% > ${(manifestSlot.maxAspectDelta * 100).toFixed(1)}%`,
-      );
-    }
-  }
-
-  const contentHash = sha256Hex(bytes);
   const prevAdoptedPath = assertSafeRelativePosixPath(
     (manifestSlot?.adoptedPath ?? declaredSlot.adoptedPath).replace(/^\.?\//, ""),
   );
-  const destDir = path.posix.dirname(prevAdoptedPath);
+  const rawDestDir = path.posix.dirname(prevAdoptedPath);
+  const destDir = rawDestDir === "assets" || rawDestDir.startsWith("assets/") ? rawDestDir : "assets";
   const nextAdoptedPath = assertSafeRelativePosixPath(
-    destDir === "."
-      ? `${slotId}-${contentHash.slice(0, 10)}${probed.extension}`
-      : `${destDir}/${slotId}-${contentHash.slice(0, 10)}${probed.extension}`,
+    `${destDir}/${slotId}-${contentHash.slice(0, 10)}${probed.extension}`,
   );
-  return { adoptedPath: nextAdoptedPath, contentHash };
+  return {
+    adoptedPath: nextAdoptedPath,
+    contentHash,
+    mediaType: probed.mediaType,
+    width: probed.width,
+    height: probed.height,
+    bytes: probed.bytes,
+  };
 }
 
 /**
@@ -231,8 +403,9 @@ export async function adoptAndPromoteViaCreatorSessionOp(params: {
     verifyCandidateArtifact,
   } = params;
   const { signal } = abortController;
-  const { session, mediaContext } = eligible;
+  const { session, mediaContext, declaredSlot } = eligible;
 
+  assertActiveSessionBinding(host, ctx, eligible);
   const proj = ctx.ledger.getProject(ctx.project.projectId);
   if (!proj) throw new Error("Project missing from ledger");
   if (
@@ -262,38 +435,67 @@ export async function adoptAndPromoteViaCreatorSessionOp(params: {
     };
   }
 
-  if (!promoteToRevision) {
-    return {
-      attemptId: adopted.result.operationId,
-      committed: false,
-      keptRevision: expectedRevision,
-      sessionAdoption: adopted,
-    };
-  }
-
   const rollbackUncommittedSessionEdit = async (): Promise<void> => {
     if (!adopted.result.coalesced && !session.isClosed()) {
       await session.undoIfCurrent(adopted.result.operationId, adopted.snapshot.documentRevision).catch(() => {});
     }
   };
 
+  try {
+    signal.throwIfAborted();
+    assertActiveSessionBinding(host, ctx, eligible);
+    const postAdoptProj = ctx.ledger.getProject(ctx.project.projectId);
+    if (
+      !postAdoptProj ||
+      postAdoptProj.pointers.previewRev !== expectedRevision ||
+      postAdoptProj.pointers.casVersion !== expectedCasVersion
+    ) {
+      throw new LedgerConflictError(
+        `Stale revision/CAS after asset adoption staging (expected rev=${expectedRevision}/cas=${expectedCasVersion}, current rev=${String(postAdoptProj?.pointers.previewRev)}/cas=${String(postAdoptProj?.pointers.casVersion)})`,
+      );
+    }
+  } catch (err) {
+    await rollbackUncommittedSessionEdit();
+    throw err;
+  }
+
+  if (!promoteToRevision) {
+    const previewMeta = await buildVerifiedPreviewMeta(
+      mediaContext,
+      declaredSlot,
+      adopted.adoptedPath,
+      adopted.contentHash,
+    );
+    try {
+      signal.throwIfAborted();
+      assertActiveSessionBinding(host, ctx, eligible);
+    } catch (err) {
+      await rollbackUncommittedSessionEdit();
+      throw err;
+    }
+    return {
+      attemptId: adopted.result.operationId,
+      committed: false,
+      keptRevision: expectedRevision,
+      sessionAdoption: { ...adopted, ...previewMeta },
+    };
+  }
+
   let promotedTurn: TurnExecutionResult;
   let capturedDocRevision = adopted.snapshot.documentRevision;
   try {
+    const previousEditableDoc = await readPreviousEditableDocument(ctx, baselineRev.sourceRev);
     const captured = await session.captureForPromotion(async ({ snapshot, configDraft, baseValues }) => {
-      host.assertNotClosing(ctx);
+      assertActiveSessionBinding(host, ctx, eligible);
       signal.throwIfAborted();
       const tuningPatch: Record<string, number | boolean> = {};
       for (const [key, value] of Object.entries(configDraft.values)) {
         if (baseValues[key] !== value) tuningPatch[key] = value;
       }
-      const editableDocument = PersistedEditableDocumentSchema.parse({
-        schemaVersion: 1,
-        ...(snapshot.documentView.cameraEntityId ? { cameraEntityId: snapshot.documentView.cameraEntityId } : {}),
-        ...(snapshot.documentView.artRecipeId ? { artRecipeId: snapshot.documentView.artRecipeId } : {}),
-        entities: snapshot.documentView.entities,
-        assetSlots: snapshot.documentView.assetSlots,
+      const editableDocument = mergePersistedEditableDocumentForSave({
+        documentView: snapshot.documentView,
         entityPatchOverlay: {},
+        previousDoc: previousEditableDoc,
       });
       const { applyVerifiedAssets } = await preparePromotedAssetSlotSync({
         ctx,
