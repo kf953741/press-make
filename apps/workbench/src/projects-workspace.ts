@@ -1,4 +1,4 @@
-import { STUDIO_ENGINE_CATALOG, meetsGodotMinimumVersion, minimumGodotVersionForTemplate, resolvePromptStart } from "@pressmake/protocol";
+import { STUDIO_ENGINE_CATALOG, meetsGodotMinimumVersion, minimumGodotVersionForTemplate, resolvePromptStart, type ArtRecipeFamilyId } from "@pressmake/protocol";
 import { applyArtRecipePreferenceToPrompt } from "./studio-ux/fast-brief-bar.js";
 import type { WorkbenchAppContext } from "./app-context.js";
 import { el } from "./dom.js";
@@ -1462,8 +1462,16 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
     }
   }
 
-  async function activateNewProjectSnapshot(snap: StudioProjectSnapshot, initialPrompt?: string): Promise<void> {
+  async function activateNewProjectSnapshot(
+    snap: StudioProjectSnapshot,
+    initialPrompt?: string,
+    initialComposerStyle?: ArtRecipeFamilyId | null,
+  ): Promise<void> {
     setProjectSnapshot(snap);
+    if (initialComposerStyle !== undefined) {
+      shell.updateStatusChrome();
+      shell.setComposerPromptStyle?.(initialComposerStyle);
+    }
     if (initialPrompt) {
       dom.composerInput.value = initialPrompt;
       dom.composerInput.dispatchEvent(new Event("input", { bubbles: true }));
@@ -1822,10 +1830,14 @@ ${reason}`, 5400);
         if (dom.inpWelcomeHeroIdea) dom.inpWelcomeHeroIdea.value = "";
         shell.clearWelcomePromptStyle?.();
         projectState.projectSwitching = false;
-        await activateNewProjectSnapshot(snap, idea);
-        if (skeletonId !== "blank" || !context.settings.isAiReady()) {
+        const willKeepDraftInComposer = skeletonId !== "blank" || !context.settings.isAiReady();
+        await activateNewProjectSnapshot(
+          snap,
+          willKeepDraftInComposer ? rawIdea : idea,
+          willKeepDraftInComposer ? style : undefined,
+        );
+        if (willKeepDraftInComposer && dom.composerInput.value === rawIdea) {
           context.turns.setComposerPromptText?.(rawIdea, true);
-          shell.setComposerPromptStyle?.(style);
         }
       } catch (err) {
         projectState.projectSwitching = false;

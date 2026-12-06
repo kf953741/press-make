@@ -647,6 +647,7 @@
 
 #welcome-overlay .welcome-hero-idea-input {
   height: 38px;
+  padding: 0 14px;
   border-radius: 10px;
   border: 0;
   background: rgba(255, 255, 255, 0.065);

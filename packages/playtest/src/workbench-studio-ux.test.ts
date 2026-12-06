@@ -1980,6 +1980,10 @@ describe("Workbench Phase 2/3 Studio UX — Real Chromium Regression", () => {
     await expect.poll(() => hoverCard.evaluate((el) => el.classList.contains("is-visible"))).toBe(false);
 
     // 3. Welcome overlay & New Project Modal Apple Arcade 16:9 borderless poster wall
+    const welcomeInputPaddingLeft = await p.locator("#inp-welcome-hero-idea").evaluate((el) =>
+      parseFloat(getComputedStyle(el).paddingLeft),
+    );
+    expect(welcomeInputPaddingLeft).toBeGreaterThanOrEqual(12);
     expect(await p.locator("#welcome-quick-templates .welcome-remix-badge").count()).toBe(0);
     expect(await p.locator("#welcome-quick-templates .pm-arcade-blank-card").count()).toBe(1);
 
@@ -1991,6 +1995,23 @@ describe("Workbench Phase 2/3 Studio UX — Real Chromium Regression", () => {
     expect(tplCount).toBeGreaterThanOrEqual(10);
     const loadedImgCount = await modal.locator("#new-proj-template-grid .template-card img.pm-arcade-cover-img").count();
     expect(loadedImgCount).toBe(tplCount);
+    const decodedCoverCount = await modal.evaluate(async () => {
+      const imgs = Array.from(document.querySelectorAll<HTMLImageElement>("#new-proj-template-grid .template-card img.pm-arcade-cover-img"));
+      for (const img of imgs) img.loading = "eager";
+      await Promise.all(
+        imgs.map((img) =>
+          img.complete
+            ? Promise.resolve()
+            : new Promise<void>((resolve) => {
+                img.addEventListener("load", () => resolve(), { once: true });
+                img.addEventListener("error", () => resolve(), { once: true });
+                setTimeout(resolve, 2500);
+              }),
+        ),
+      );
+      return imgs.filter((img) => img.complete && img.naturalWidth > 0).length;
+    });
+    expect(decodedCoverCount).toBe(tplCount);
     expect(await modal.locator("#new-proj-template-grid .pm-arcade-blank-card").count()).toBe(1);
 
     // Clicking the clean "从空白开始" card switches cleanly into blank starter mode
