@@ -292,6 +292,7 @@ function startWorkbench(): void {
   });
   const communityGallery = createCloudCommunityGalleryView({
     container: dom.cloudCommunityOverlay,
+    accountSlot: dom.tbCommunityAccountSlot,
     bridge: desktop,
     t: (key, params) => settings.t(key, params),
     onSelectCard: (card) => {
@@ -305,8 +306,7 @@ function startWorkbench(): void {
     },
     onClose: () => {
       communityPlayerModal.close();
-      dom.btnRailCommunity.classList.remove("active");
-      dom.btnRailCommunity.setAttribute("aria-pressed", "false");
+      syncWorkspaceModeUi(false);
     },
     showToast,
     openExternalUrl: (url) => {
@@ -317,6 +317,14 @@ function startWorkbench(): void {
   });
   controllersReady = true;
 
+  function syncWorkspaceModeUi(isCommunity: boolean): void {
+    dom.appWindow.classList.toggle("mode-community", isCommunity);
+    dom.navModeCreate.classList.toggle("is-active", !isCommunity);
+    dom.navModeCreate.setAttribute("aria-selected", isCommunity ? "false" : "true");
+    dom.navModeCommunity.classList.toggle("is-active", isCommunity);
+    dom.navModeCommunity.setAttribute("aria-selected", isCommunity ? "true" : "false");
+  }
+
   function openCommunityGallery(): void {
     dom.verPopover.classList.remove("open");
     dom.bridgePopover.classList.remove("open");
@@ -324,9 +332,8 @@ function startWorkbench(): void {
     preview.setStageMoreOpen(false);
     if (stageState.stageFullscreen) preview.setStageFullscreen(false);
     if (stageState.theatreMode) preview.setStageTheatreMode(false);
+    syncWorkspaceModeUi(true);
     communityGallery.open();
-    dom.btnRailCommunity.classList.add("active");
-    dom.btnRailCommunity.setAttribute("aria-pressed", "true");
   }
 
   function closeCommunityGallery(): void {
@@ -334,16 +341,7 @@ function startWorkbench(): void {
     if (communityGallery.isOpen()) {
       communityGallery.close();
     } else {
-      dom.btnRailCommunity.classList.remove("active");
-      dom.btnRailCommunity.setAttribute("aria-pressed", "false");
-    }
-  }
-
-  function toggleCommunityGallery(): void {
-    if (communityGallery.isOpen()) {
-      closeCommunityGallery();
-    } else {
-      openCommunityGallery();
+      syncWorkspaceModeUi(false);
     }
   }
 
@@ -1098,8 +1096,24 @@ function startWorkbench(): void {
         preview.setStageMoreOpen(false);
       }
     });
-    dom.btnRailCommunity.addEventListener("click", () => {
-      toggleCommunityGallery();
+    dom.navModeCreate.addEventListener("click", () => {
+      closeCommunityGallery();
+    });
+    dom.navModeCommunity.addEventListener("click", () => {
+      if (!communityGallery.isOpen()) {
+        openCommunityGallery();
+      }
+    });
+    dom.workspaceModeSeg.addEventListener("keydown", (ev: KeyboardEvent) => {
+      if (ev.key === "ArrowRight") {
+        ev.preventDefault();
+        if (!communityGallery.isOpen()) openCommunityGallery();
+        dom.navModeCommunity.focus();
+      } else if (ev.key === "ArrowLeft") {
+        ev.preventDefault();
+        closeCommunityGallery();
+        dom.navModeCreate.focus();
+      }
     });
     dom.btnRailHome.addEventListener("click", () => {
       closeCommunityGallery();
@@ -1156,7 +1170,7 @@ function startWorkbench(): void {
         // Priority 1: Topmost open foreground modal -> close and return focus to its trigger
         const modalLayers: ReadonlyArray<readonly [HTMLElement | null, () => void, () => HTMLElement | null]> = [
           [getShortcutsHelpModal(), () => closeShortcutsHelpModal(), () => document.getElementById("btn-rail-help")],
-          [dom.cloudCommunityPlayerModal, () => communityPlayerModal.close(), () => dom.btnRailCommunity],
+          [dom.cloudCommunityPlayerModal, () => communityPlayerModal.close(), () => dom.navModeCommunity],
           [dom.cloudPublishModal, () => exporter.closeCloudPublishModal(), () => dom.btnExportZip],
           [dom.exportFactoryModal, () => exporter.closeExportFactoryModal(), () => dom.btnExportZip],
           [dom.clipStudioModal, () => preview.closeClipStudioModal(), () => dom.btnStageMore],
@@ -1232,8 +1246,11 @@ function startWorkbench(): void {
         // Priority 3: Active community overlay / annotation / pick mode / fullscreen / theatre
         if (communityGallery.isOpen()) {
           ev.preventDefault();
+          if (communityGallery.closeActivePopovers()) {
+            return;
+          }
           closeCommunityGallery();
-          dom.btnRailCommunity.focus();
+          dom.navModeCreate.focus();
           return;
         }
         if (preview.isAnnotatorOpen()) {
@@ -1277,6 +1294,15 @@ function startWorkbench(): void {
       const isMac =
         dom.appWindow.getAttribute("data-platform") === "darwin" ||
         (typeof navigator !== "undefined" && /mac/i.test(navigator.platform || navigator.userAgent));
+
+      // Cmd/Ctrl + K : Focus community spotlight search when browsing community
+      if (mod && !ev.altKey && !ev.shiftKey && keyLower === "k") {
+        if (communityGallery.isOpen() && !communityPlayerModal.isOpen()) {
+          ev.preventDefault();
+          communityGallery.focusSearch();
+          return;
+        }
+      }
 
       // Cmd/Ctrl + , : Open Settings
       if (mod && !ev.altKey && !ev.shiftKey && ev.key === ",") {

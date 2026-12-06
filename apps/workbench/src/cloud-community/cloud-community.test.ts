@@ -16,6 +16,7 @@ import {
   createCloudCommunityPlayerModal,
   encodeQrMatrix,
   formatCompactCount,
+  getAuthorAvatarColor,
   isSafeCommunityExternalUrl,
   renderPlayUrlQrSvg,
 } from "./index.js";
@@ -379,6 +380,7 @@ describe("PressMake Cloud Phase 1.5 — Community Gallery & Sandboxed Player UI"
     const i18n = createWorkbenchI18n({ initialLocale: options?.locale ?? "zh-CN", storage: null });
     const overlay = new FakeElement("section");
     overlay.classList.add("hidden");
+    const accountSlot = new FakeElement("div");
     const modalBackdrop = new FakeElement("div");
 
     const copyText = vi.fn();
@@ -395,6 +397,7 @@ describe("PressMake Cloud Phase 1.5 — Community Gallery & Sandboxed Player UI"
         expiresAt: "2026-12-06T12:30:00.000Z",
       })),
       cloudCompleteDesktopLogin: vi.fn(async () => makeSignedInStatus()),
+      cloudLogout: vi.fn(async () => ({ ok: true as const })),
       cloudGetPortalOrigin: vi.fn(async (): Promise<CloudDesktopPortalOriginInfo> => ({
         portalOrigin: "https://play.bigsmart.cc",
         sandboxHostPattern: "g-{releaseId}.bigsmart.cc",
@@ -448,6 +451,7 @@ describe("PressMake Cloud Phase 1.5 — Community Gallery & Sandboxed Player UI"
 
     const gallery = createCloudCommunityGalleryView({
       container: overlay as unknown as HTMLElement,
+      accountSlot: accountSlot as unknown as HTMLElement,
       bridge,
       t: i18n.t,
       searchDebounceMs: options?.searchDebounceMs ?? 0,
@@ -469,6 +473,7 @@ describe("PressMake Cloud Phase 1.5 — Community Gallery & Sandboxed Player UI"
       gallery,
       playerModal,
       overlay,
+      accountSlot,
       modalBackdrop,
       bridge,
       copyText,
@@ -521,10 +526,14 @@ describe("PressMake Cloud Phase 1.5 — Community Gallery & Sandboxed Player UI"
     // Card 1: valid portal CDN cover + strict textContent escaping (no injected script/img)
     const card1 = cards[0]!;
     expect(card1.querySelector("script")).toBeNull();
+    expect(card1.querySelector(".pm-community-engine-badge")).toBeNull();
+    expect(h.overlay.querySelector(".pm-community-header")).toBeNull();
     expect(card1.querySelector(".pm-community-card-title")?.textContent).toBe(xssTitle);
+    expect(card1.querySelector(".pm-community-card-dim")?.textContent).toBe("2D");
     expect(card1.querySelector(".pm-community-author-name")?.textContent).toBe(xssAuthor);
-    expect(card1.querySelector(".pm-community-card-tooltip-text")?.textContent).toBe(xssDesc);
-    expect(card1.querySelector(".pm-community-card-tooltip")?.textContent).toContain("#<script>t</script>");
+    expect(card1.querySelector(".pm-community-hover-desc")?.textContent).toBe(xssDesc);
+    expect(card1.querySelector(".pm-community-hover-tags")?.textContent).toContain("#<script>t</script>");
+    expect(getAuthorAvatarColor("usr_creator_1")).not.toBe("#7c3aed");
 
     const coverImg1 = card1.querySelector(".pm-community-card-cover-img");
     expect(coverImg1).not.toBeNull();
@@ -586,18 +595,27 @@ describe("PressMake Cloud Phase 1.5 — Community Gallery & Sandboxed Player UI"
     await flushMicrotasks();
     expect(fetchMock).toHaveBeenLastCalledWith(expect.objectContaining({ sort: "likes" }));
 
-    // Switch time range to "week" and then "month"
-    const rangeSel = h.overlay.querySelector('[data-community-range="true"]')!;
-    rangeSel.value = "week";
-    rangeSel.dispatchEvent("change");
+    // Switch time range to "week" and then "month" via frameless ghost filter menu
+    h.overlay.querySelector('[data-community-filter-trigger="range"]')!.click();
+    expect(
+      h.overlay.querySelector('[data-community-filter-menu="range"]')?.classList.contains("hidden"),
+    ).toBe(false);
+    h.overlay.querySelector('[data-community-range-option="week"]')!.click();
     await flushMicrotasks();
     expect(fetchMock).toHaveBeenLastCalledWith(expect.objectContaining({ sort: "likes", range: "week" }));
 
-    const rangeSel2 = h.overlay.querySelector('[data-community-range="true"]')!;
-    rangeSel2.value = "month";
-    rangeSel2.dispatchEvent("change");
+    h.overlay.querySelector('[data-community-filter-trigger="range"]')!.click();
+    h.overlay.querySelector('[data-community-range-option="month"]')!.click();
     await flushMicrotasks();
     expect(fetchMock).toHaveBeenLastCalledWith(expect.objectContaining({ sort: "likes", range: "month" }));
+
+    // Switch engine type via frameless ghost filter menu
+    h.overlay.querySelector('[data-community-filter-trigger="engine"]')!.click();
+    h.overlay.querySelector('[data-community-engine-option="three-3d"]')!.click();
+    await flushMicrotasks();
+    expect(fetchMock).toHaveBeenLastCalledWith(
+      expect.objectContaining({ sort: "likes", range: "month", engineId: "three-3d" }),
+    );
 
     // Search query ("sunlit")
     const searchInput = h.overlay.querySelector('[data-community-search="true"]')!;
@@ -605,7 +623,7 @@ describe("PressMake Cloud Phase 1.5 — Community Gallery & Sandboxed Player UI"
     searchInput.dispatchEvent("input");
     await flushMicrotasks();
     expect(fetchMock).toHaveBeenLastCalledWith(
-      expect.objectContaining({ sort: "likes", range: "month", q: "sunlit" }),
+      expect.objectContaining({ sort: "likes", range: "month", engineId: "three-3d", q: "sunlit" }),
     );
   });
 
@@ -661,8 +679,9 @@ describe("PressMake Cloud Phase 1.5 — Community Gallery & Sandboxed Player UI"
     await flushMicrotasks();
     expect(fetchMock).toHaveBeenCalledTimes(1);
 
-    // Toggle "My Games" while signed out -> shows friendly sign-in card, does NOT call feed with mine:true
-    h.overlay.querySelector('[data-community-filter="mine"]')!.click();
+    // Toggle "My Releases" while signed out -> shows friendly sign-in card, does NOT call feed with mine:true
+    expect(h.accountSlot.querySelector('[data-community-action="toggle-auth"]')).not.toBeNull();
+    h.gallery.setMine(true);
     await flushMicrotasks();
     expect(fetchMock).toHaveBeenCalledTimes(1);
     const signedOutGuide = h.overlay.querySelector('[data-community-state="mine-signed-out"]');
@@ -684,6 +703,56 @@ describe("PressMake Cloud Phase 1.5 — Community Gallery & Sandboxed Player UI"
     });
     expect(fetchMock).toHaveBeenLastCalledWith(expect.objectContaining({ mine: true }));
     expect(h.gallery.getItems()[0]?.title).toBe("My Unlisted Gem");
+    expect(h.overlay.querySelector('[data-community-action="clear-mine"]')).not.toBeNull();
+  });
+
+  it("exposes frosted account popover in titlebar slot for My Releases, All Community, and Sign Out", async () => {
+    const fetchMock = vi.fn<NonNullable<PressMakeCloudDesktopBridge["cloudFetchFeed"]>>(async (req) => {
+      if (req?.mine) {
+        return makeFeedResponse([makeCard({ releaseId: "relmine00000002", title: "My Published Craft" })]);
+      }
+      return makeFeedResponse([makeCard({ releaseId: "relpub000000002", title: "Featured Arcade" })]);
+    });
+
+    const h = setupHarness({ bridge: { cloudFetchFeed: fetchMock } });
+    h.gallery.open();
+    await flushMicrotasks();
+
+    // Titanium circular avatar trigger opens frosted popover
+    const avatarBtn = h.accountSlot.querySelector('[data-community-action="toggle-account-menu"]')!;
+    expect(avatarBtn).not.toBeNull();
+    expect(avatarBtn.textContent).toBe("SM");
+    expect(
+      h.accountSlot.querySelector('[data-community-account-popover="true"]')?.classList.contains("hidden"),
+    ).toBe(true);
+
+    avatarBtn.click();
+    expect(
+      h.accountSlot.querySelector('[data-community-account-popover="true"]')?.classList.contains("hidden"),
+    ).toBe(false);
+
+    // Click "我的发布" -> fetches mine: true and displays dismissible filter chip
+    h.accountSlot.querySelector('[data-community-filter="mine"]')!.click();
+    await flushMicrotasks();
+    expect(fetchMock).toHaveBeenLastCalledWith(expect.objectContaining({ mine: true }));
+    expect(h.gallery.getItems()[0]?.title).toBe("My Published Craft");
+    const clearMineChip = h.overlay.querySelector('[data-community-action="clear-mine"]')!;
+    expect(clearMineChip).not.toBeNull();
+    expect(clearMineChip.textContent).toContain("仅看我的发布");
+
+    // Dismiss chip -> returns to all community games
+    clearMineChip.click();
+    await flushMicrotasks();
+    expect(fetchMock).toHaveBeenLastCalledWith(expect.not.objectContaining({ mine: true }));
+    expect(h.overlay.querySelector('[data-community-action="clear-mine"]')).toBeNull();
+
+    // Open popover again and click "退出登录" -> calls cloudLogout & switches slot to Sign In button
+    h.accountSlot.querySelector('[data-community-action="toggle-account-menu"]')!.click();
+    h.accountSlot.querySelector('[data-community-action="logout"]')!.click();
+    await flushMicrotasks();
+    expect(h.bridge.cloudLogout).toHaveBeenCalledTimes(1);
+    expect(h.gallery.isSignedIn()).toBe(false);
+    expect(h.accountSlot.querySelector('[data-community-action="toggle-auth"]')).not.toBeNull();
   });
 
   it("supports direct card optimistic like (stopping card click propagation) and rolls back cleanly on error", async () => {
@@ -946,9 +1015,9 @@ describe("PressMake Cloud Phase 1.5 — Community Gallery & Sandboxed Player UI"
     expect(svg).toContain("<path d=");
 
     const communityKeys = (Object.keys(I18N_DICTIONARIES["zh-CN"]) as I18nKey[]).filter(
-      (k) => k.startsWith("pmCommunity.") || k.startsWith("rail.community"),
+      (k) => k.startsWith("pmCommunity.") || k.startsWith("titlebar.workspaceMode") || k.startsWith("titlebar.mode"),
     );
-    expect(communityKeys.length).toBeGreaterThanOrEqual(45);
+    expect(communityKeys.length).toBeGreaterThanOrEqual(50);
     for (const key of communityKeys) {
       expect(I18N_DICTIONARIES["zh-CN"][key].trim().length).toBeGreaterThan(0);
       expect(I18N_DICTIONARIES["en-US"][key].trim().length).toBeGreaterThan(0);

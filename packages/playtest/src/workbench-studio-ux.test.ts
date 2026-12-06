@@ -1068,4 +1068,44 @@ describe("Workbench Phase 2/3 Studio UX — Real Chromium Regression", () => {
     expect(pageErrors).toEqual([]);
     expect(consoleErrors).toEqual([]);
   });
+
+  it("supports Plan A titlebar segmented switch (创作 | 社区) with pure project rail collapse and Apple Craft gallery", async () => {
+    const { page: p, pageErrors, consoleErrors } = await openStudioUxWorkbench({ hasProject: true });
+
+    // Left rail is strictly pure projects (NO Safari compass #btn-rail-community)
+    expect(await p.locator("#btn-rail-community").count()).toBe(0);
+    const railWidthCreate = await p.locator(".rail").evaluate((el) => el.getBoundingClientRect().width);
+    expect(railWidthCreate).toBeGreaterThanOrEqual(48);
+
+    // Titlebar segmented switch defaults to 创作 active
+    const createBtn = p.locator("#nav-mode-create");
+    const communityBtn = p.locator("#nav-mode-community");
+    expect(await createBtn.getAttribute("aria-selected")).toBe("true");
+    expect(await communityBtn.getAttribute("aria-selected")).toBe("false");
+    expect(await p.locator("#appWindow").evaluate((el) => el.classList.contains("mode-community"))).toBe(false);
+
+    // Switch to 社区 -> collapses left rail, hides creation titlebar buttons, opens full-width community overlay
+    await communityBtn.click();
+    await expect.poll(() => p.locator("#appWindow").evaluate((el) => el.classList.contains("mode-community"))).toBe(true);
+    expect(await communityBtn.getAttribute("aria-selected")).toBe("true");
+    expect(await createBtn.getAttribute("aria-selected")).toBe("false");
+    await expect.poll(() => p.locator(".rail").evaluate((el) => el.getBoundingClientRect().width)).toBe(0);
+    expect(await p.locator("#btn-export-zip").isVisible()).toBe(false);
+    expect(await p.locator("#verBtn").isVisible()).toBe(false);
+    expect(await p.locator("#stage-tabs").isVisible()).toBe(false);
+    expect(await p.locator("#cloud-community-overlay").isVisible()).toBe(true);
+    const overlayLeft = await p.locator("#cloud-community-overlay").evaluate((el) => el.getBoundingClientRect().left);
+    expect(overlayLeft).toBe(0);
+
+    // Switch back to 创作 -> restores left rail and creation workspace without reloading stage
+    await createBtn.click();
+    await expect.poll(() => p.locator("#appWindow").evaluate((el) => el.classList.contains("mode-community"))).toBe(false);
+    await expect.poll(() => p.locator(".rail").evaluate((el) => el.getBoundingClientRect().width)).toBeGreaterThanOrEqual(48);
+    expect(await p.locator("#btn-export-zip").isVisible()).toBe(true);
+    expect(await p.locator("#verBtn").isVisible()).toBe(true);
+    expect(await p.locator("#cloud-community-overlay").isVisible()).toBe(false);
+
+    expect(pageErrors).toEqual([]);
+    expect(consoleErrors).toEqual([]);
+  });
 });

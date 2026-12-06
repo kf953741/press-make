@@ -177,13 +177,11 @@ export function isSafeDesktopCoverImageSrc(
 }
 
 const AVATAR_PALETTE = [
-  "#2563eb",
-  "#7c3aed",
-  "#059669",
-  "#d97706",
-  "#db2777",
-  "#0891b2",
-  "#4f46e5",
+  "#2c303a",
+  "#333742",
+  "#292d37",
+  "#373c47",
+  "#2e333e",
 ] as const;
 
 export function getAuthorInitial(author: {
@@ -192,6 +190,10 @@ export function getAuthorInitial(author: {
 }): string {
   const source = (author.displayName || author.handle || "").trim();
   if (!source) return "?";
+  const words = source.split(/[\s._-]+/).filter(Boolean);
+  if (words.length >= 2 && /^[A-Za-z0-9]/.test(words[0]!) && /^[A-Za-z0-9]/.test(words[1]!)) {
+    return `${words[0]![0]!.toUpperCase()}${words[1]![0]!.toUpperCase()}`;
+  }
   const first = Array.from(source)[0] ?? "?";
   return /[a-z]/.test(first) ? first.toUpperCase() : first;
 }
@@ -706,6 +708,8 @@ export class CloudCommunityPlayerModal {
   private stageEl: HTMLElement | null = null;
   private viewsValueEl: HTMLElement | null = null;
   private likeBtnEl: HTMLButtonElement | null = null;
+  private copyBtnLabelEl: HTMLElement | null = null;
+  private copyResetTimer: ReturnType<typeof setTimeout> | null = null;
   private qrBtnEl: HTMLButtonElement | null = null;
   private qrPopoverEl: HTMLElement | null = null;
   private qrOpen = false;
@@ -833,12 +837,14 @@ export class CloudCommunityPlayerModal {
     this.qrOpen = false;
     this.likeBusy = false;
 
+    this.clearCopyResetTimer();
     this.teardownIframe();
 
     this.loadingEl = null;
     this.stageEl = null;
     this.viewsValueEl = null;
     this.likeBtnEl = null;
+    this.copyBtnLabelEl = null;
     this.qrBtnEl = null;
     this.qrPopoverEl = null;
 
@@ -881,6 +887,13 @@ export class CloudCommunityPlayerModal {
     }
   }
 
+  private clearCopyResetTimer(): void {
+    if (this.copyResetTimer !== null) {
+      clearTimeout(this.copyResetTimer);
+      this.copyResetTimer = null;
+    }
+  }
+
   private buildModalDom(card: CloudCommunityReleaseCard): void {
     const backdrop = this.opts.backdrop;
     if (!backdrop) return;
@@ -891,165 +904,72 @@ export class CloudCommunityPlayerModal {
     dialog.setAttribute("role", "dialog");
     dialog.setAttribute("aria-modal", "true");
     dialog.setAttribute("aria-label", card.title);
+    dialog.setAttribute("tabindex", "-1");
     dialog.dataset.releaseId = card.releaseId;
 
-    // Header
+    // Unified 46px Apple Cinema Sheet Top Bar
     const head = document.createElement("header");
     head.className = "pm-community-player-head";
 
-    const titleCol = document.createElement("div");
-    titleCol.className = "pm-community-player-title-col";
-
-    const titleRow = document.createElement("div");
-    titleRow.className = "pm-community-player-title-row";
+    const titleGrp = document.createElement("div");
+    titleGrp.className = "pm-community-player-title-grp";
 
     const h3 = document.createElement("h3");
     h3.className = "pm-community-player-title";
     h3.textContent = card.title;
-    titleRow.appendChild(h3);
+    h3.title = card.title;
+    titleGrp.appendChild(h3);
 
-    const enginePill = document.createElement("span");
-    enginePill.className = "pm-community-player-engine-pill";
-    enginePill.textContent = card.engineId === "three-3d" ? "Three.js 3D" : "Phaser 2D";
-    titleRow.appendChild(enginePill);
-
-    titleCol.appendChild(titleRow);
-
-    const authorRow = document.createElement("div");
-    authorRow.className = "pm-community-player-author-row";
-
-    const avatarNode = this.createAuthorBadgeNode(card);
-    authorRow.appendChild(avatarNode);
-
-    const authorName = document.createElement("span");
-    authorName.textContent = card.author.displayName || card.author.handle;
-    authorRow.appendChild(authorName);
-
-    if (card.description) {
-      const sep = document.createElement("span");
-      sep.textContent = "·";
-      authorRow.appendChild(sep);
-
-      const descSpan = document.createElement("span");
-      descSpan.className = "pm-community-player-desc";
-      descSpan.textContent = card.description;
-      descSpan.title = card.description;
-      authorRow.appendChild(descSpan);
-    }
-
-    titleCol.appendChild(authorRow);
-    head.appendChild(titleCol);
-
-    const closeBtn = document.createElement("button");
-    closeBtn.type = "button";
-    closeBtn.className = "pm-community-player-close";
-    closeBtn.dataset.communityPlayerAction = "close";
-    closeBtn.title = t("pmCommunity.player.close");
-    closeBtn.setAttribute("aria-label", t("pmCommunity.player.close"));
-    closeBtn.textContent = "×";
-    closeBtn.addEventListener("click", () => this.close());
-    head.appendChild(closeBtn);
-
-    dialog.appendChild(head);
-
-    // 16:9 Theater Stage
-    const stage = document.createElement("div");
-    stage.className = "pm-community-player-stage";
-    stage.dataset.communityPlayerStage = "true";
-
-    const loading = document.createElement("div");
-    loading.className = "pm-community-player-loading";
-    const spinner = document.createElement("div");
-    spinner.className = "pm-community-spinner";
-    const loadingLabel = document.createElement("span");
-    loadingLabel.textContent = t("pmCommunity.player.loading");
-    loading.append(spinner, loadingLabel);
-    stage.appendChild(loading);
-
-    this.stageEl = stage;
-    this.loadingEl = loading;
-    dialog.appendChild(stage);
-
-    // QR Code Floating Popover (initially hidden)
-    const qrPopover = document.createElement("div");
-    qrPopover.className = "pm-community-qr-popover hidden";
-    qrPopover.dataset.communityPlayerQr = "popover";
-
-    const qrHead = document.createElement("div");
-    qrHead.className = "pm-community-qr-head";
-    const qrTitle = document.createElement("span");
-    qrTitle.textContent = t("pmCommunity.player.qrTitle");
-    const qrClose = document.createElement("button");
-    qrClose.type = "button";
-    qrClose.className = "pm-community-player-close";
-    qrClose.style.width = "22px";
-    qrClose.style.height = "22px";
-    qrClose.style.fontSize = "14px";
-    qrClose.textContent = "×";
-    qrClose.setAttribute("aria-label", t("pmCommunity.player.close"));
-    qrClose.addEventListener("click", () => this.setQrOpen(false));
-    qrHead.append(qrTitle, qrClose);
-    qrPopover.appendChild(qrHead);
-
-    this.populateQrPopover(qrPopover, card);
-
-    this.qrPopoverEl = qrPopover;
-    dialog.appendChild(qrPopover);
-
-    // Footer Action Bar
-    const footer = document.createElement("footer");
-    footer.className = "pm-community-player-footer";
-
-    const metrics = document.createElement("div");
-    metrics.className = "pm-community-player-metrics";
+    const engineShort = card.engineId === "three-3d" ? "3D" : "2D";
+    const authorMeta = document.createElement("span");
+    authorMeta.className = "pm-community-player-author";
+    authorMeta.textContent = t("pmCommunity.player.byAuthor", {
+      author: card.author.displayName || card.author.handle,
+      engine: engineShort,
+    });
+    titleGrp.appendChild(authorMeta);
 
     const viewsChip = document.createElement("span");
     viewsChip.className = "pm-community-player-views";
     viewsChip.dataset.communityPlayerViews = "true";
-    viewsChip.appendChild(createEyeIcon(14));
+    viewsChip.appendChild(createEyeIcon(12));
     const viewsVal = document.createElement("span");
     viewsVal.dataset.communityPlayerViewsCount = "true";
     viewsChip.appendChild(viewsVal);
     this.viewsValueEl = viewsVal;
-    metrics.appendChild(viewsChip);
+    titleGrp.appendChild(viewsChip);
 
-    const likeBtn = document.createElement("button");
-    likeBtn.type = "button";
-    likeBtn.className = "pm-community-player-like-btn";
-    likeBtn.dataset.communityPlayerAction = "like";
-    likeBtn.addEventListener("click", () => void this.handleToggleLike());
-    this.likeBtnEl = likeBtn;
-    metrics.appendChild(likeBtn);
+    head.appendChild(titleGrp);
 
-    footer.appendChild(metrics);
-
+    // Compact translucent right action buttons
     const actions = document.createElement("div");
     actions.className = "pm-community-player-actions";
 
+    const likeBtn = document.createElement("button");
+    likeBtn.type = "button";
+    likeBtn.className = "pm-community-sheet-act pm-community-player-like-btn";
+    likeBtn.dataset.communityPlayerAction = "like";
+    likeBtn.addEventListener("click", () => void this.handleToggleLike());
+    this.likeBtnEl = likeBtn;
+    actions.appendChild(likeBtn);
+
     const copyBtn = document.createElement("button");
     copyBtn.type = "button";
-    copyBtn.className = "pm-community-btn";
+    copyBtn.className = "pm-community-sheet-act";
     copyBtn.dataset.communityPlayerAction = "copy-link";
-    copyBtn.appendChild(
-      createSvgIcon({
-        size: 13,
-        paths: [
-          { tag: "path", attrs: { d: "M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71" } },
-          { tag: "path", attrs: { d: "M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" } },
-        ],
-      }),
-    );
     const copySpan = document.createElement("span");
     copySpan.textContent = t("pmCommunity.player.copyLink");
+    this.copyBtnLabelEl = copySpan;
     copyBtn.appendChild(copySpan);
     copyBtn.addEventListener("click", () => this.handleCopyLink());
     actions.appendChild(copyBtn);
 
     const qrBtn = document.createElement("button");
     qrBtn.type = "button";
-    qrBtn.className = "pm-community-btn";
+    qrBtn.className = "pm-community-sheet-act";
     qrBtn.dataset.communityPlayerAction = "toggle-qr";
     qrBtn.setAttribute("aria-expanded", "false");
+    qrBtn.title = t("pmCommunity.player.qrTitle");
     qrBtn.appendChild(
       createSvgIcon({
         size: 13,
@@ -1070,8 +990,10 @@ export class CloudCommunityPlayerModal {
 
     const openBrowserBtn = document.createElement("button");
     openBrowserBtn.type = "button";
-    openBrowserBtn.className = "pm-community-btn";
+    openBrowserBtn.className = "pm-community-sheet-act is-icon-only";
     openBrowserBtn.dataset.communityPlayerAction = "open-browser";
+    openBrowserBtn.title = t("pmCommunity.player.openBrowser");
+    openBrowserBtn.setAttribute("aria-label", t("pmCommunity.player.openBrowser"));
     openBrowserBtn.appendChild(
       createSvgIcon({
         size: 13,
@@ -1082,16 +1004,15 @@ export class CloudCommunityPlayerModal {
         ],
       }),
     );
-    const openSpan = document.createElement("span");
-    openSpan.textContent = t("pmCommunity.player.openBrowser");
-    openBrowserBtn.appendChild(openSpan);
     openBrowserBtn.addEventListener("click", () => this.handleOpenInBrowser());
     actions.appendChild(openBrowserBtn);
 
     const reportBtn = document.createElement("button");
     reportBtn.type = "button";
-    reportBtn.className = "pm-community-btn is-ghost is-danger-subtle";
+    reportBtn.className = "pm-community-sheet-act is-icon-only is-danger-subtle";
     reportBtn.dataset.communityPlayerAction = "report";
+    reportBtn.title = t("pmCommunity.player.report");
+    reportBtn.setAttribute("aria-label", t("pmCommunity.player.report"));
     reportBtn.appendChild(
       createSvgIcon({
         size: 13,
@@ -1101,45 +1022,66 @@ export class CloudCommunityPlayerModal {
         ],
       }),
     );
-    const reportSpan = document.createElement("span");
-    reportSpan.textContent = t("pmCommunity.player.report");
-    reportBtn.appendChild(reportSpan);
     reportBtn.addEventListener("click", () => this.handleReport());
     actions.appendChild(reportBtn);
 
-    footer.appendChild(actions);
-    dialog.appendChild(footer);
+    const closeBtn = document.createElement("button");
+    closeBtn.type = "button";
+    closeBtn.className = "pm-community-sheet-act is-icon-only pm-community-player-close";
+    closeBtn.dataset.communityPlayerAction = "close";
+    closeBtn.title = t("pmCommunity.player.close");
+    closeBtn.setAttribute("aria-label", t("pmCommunity.player.close"));
+    closeBtn.textContent = "✕";
+    closeBtn.addEventListener("click", () => this.close());
+    actions.appendChild(closeBtn);
+
+    head.appendChild(actions);
+    dialog.appendChild(head);
+
+    // Flush 16:9 Isolated Sandbox Stage
+    const stage = document.createElement("div");
+    stage.className = "pm-community-player-stage";
+    stage.dataset.communityPlayerStage = "true";
+
+    const loading = document.createElement("div");
+    loading.className = "pm-community-player-loading";
+    const spinner = document.createElement("div");
+    spinner.className = "pm-community-spinner";
+    const loadingLabel = document.createElement("span");
+    loadingLabel.textContent = t("pmCommunity.player.loading");
+    loading.append(spinner, loadingLabel);
+    stage.appendChild(loading);
+
+    this.stageEl = stage;
+    this.loadingEl = loading;
+    dialog.appendChild(stage);
+
+    // Frosted Glass QR Code Popover (anchored cleanly below top bar)
+    const qrPopover = document.createElement("div");
+    qrPopover.className = "pm-community-qr-popover hidden";
+    qrPopover.dataset.communityPlayerQr = "popover";
+
+    const qrHead = document.createElement("div");
+    qrHead.className = "pm-community-qr-head";
+    const qrTitle = document.createElement("span");
+    qrTitle.textContent = t("pmCommunity.player.qrTitle");
+    const qrClose = document.createElement("button");
+    qrClose.type = "button";
+    qrClose.className = "pm-community-sheet-act is-icon-only pm-community-qr-close";
+    qrClose.textContent = "✕";
+    qrClose.setAttribute("aria-label", t("pmCommunity.player.close"));
+    qrClose.addEventListener("click", () => this.setQrOpen(false));
+    qrHead.append(qrTitle, qrClose);
+    qrPopover.appendChild(qrHead);
+
+    this.populateQrPopover(qrPopover, card);
+
+    this.qrPopoverEl = qrPopover;
+    dialog.appendChild(qrPopover);
 
     backdrop.replaceChildren(dialog);
     this.updateMetricsDom();
-  }
-
-  private createAuthorBadgeNode(card: CloudCommunityReleaseCard): HTMLElement {
-    const fallback = document.createElement("span");
-    fallback.className = "pm-community-avatar-fallback";
-    fallback.style.background = getAuthorAvatarColor(card.author.id || card.author.handle);
-    fallback.textContent = getAuthorInitial(card.author);
-
-    const avatarUrl = card.authorAvatarUrl ?? card.author.avatarUrl;
-    const originConfig = this.cachedOriginInfo
-      ? {
-          portalOrigin: this.cachedOriginInfo.portalOrigin,
-          sandboxHostPattern: this.cachedOriginInfo.sandboxHostPattern,
-          allowLocalhostHttp: this.cachedOriginInfo.allowLocalhostHttp,
-        }
-      : undefined;
-
-    if (isSafeDesktopCoverImageSrc(avatarUrl, originConfig)) {
-      const img = document.createElement("img");
-      img.className = "pm-community-avatar";
-      img.alt = card.author.displayName || card.author.handle;
-      img.src = avatarUrl!.trim();
-      img.addEventListener("error", () => {
-        img.replaceWith?.(fallback);
-      });
-      return img;
-    }
-    return fallback;
+    closeBtn.focus?.();
   }
 
   private mountEmbedIframe(
@@ -1213,11 +1155,11 @@ export class CloudCommunityPlayerModal {
 
       const countSpan = document.createElement("span");
       countSpan.textContent = formatCompactCount(rawLikes);
-      const labelSpan = document.createElement("span");
-      labelSpan.textContent = liked
-        ? t("pmCommunity.player.likedLabel")
-        : t("pmCommunity.player.likeLabel");
-      this.likeBtnEl.replaceChildren(createHeartIcon(liked, 14), labelSpan, countSpan);
+      this.likeBtnEl.setAttribute(
+        "aria-label",
+        liked ? t("pmCommunity.like.unlikeTitle") : t("pmCommunity.like.likeTitle"),
+      );
+      this.likeBtnEl.replaceChildren(createHeartIcon(liked, 13), countSpan);
     }
   }
 
@@ -1350,6 +1292,16 @@ export class CloudCommunityPlayerModal {
     const url = this.getSafePlayUrl();
     if (!url) return;
     const label = this.opts.t("pmCommunity.player.playUrlLabel");
+    if (this.copyBtnLabelEl) {
+      this.copyBtnLabelEl.textContent = this.opts.t("pmCommunity.player.copiedShort");
+      this.clearCopyResetTimer();
+      this.copyResetTimer = setTimeout(() => {
+        this.copyResetTimer = null;
+        if (this.copyBtnLabelEl) {
+          this.copyBtnLabelEl.textContent = this.opts.t("pmCommunity.player.copyLink");
+        }
+      }, 1600);
+    }
     if (this.opts.copyText) {
       void this.opts.copyText(url, label);
       return;
