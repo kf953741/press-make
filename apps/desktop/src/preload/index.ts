@@ -2,8 +2,9 @@ import { contextBridge, ipcRenderer } from "electron";
 import {
   CLOUD_IPC_CHANNELS,
   IPC_CHANNELS,
+  type CloudRemixImportProgressEvent,
   type CloudUploadProgressEvent,
-  type PressMakeCloudDesktopBridgeComplete,
+  type PressMakeCloudDesktopBridgePhase2Complete,
 } from "../shared/ipc-contract.js";
 
 /**
@@ -140,6 +141,20 @@ const api = {
   cloudToggleLike: (req: unknown) => ipcRenderer.invoke(CLOUD_IPC_CHANNELS.toggleLike, req),
   cloudRecordView: (req: unknown) => ipcRenderer.invoke(CLOUD_IPC_CHANNELS.recordView, req),
   cloudGetPortalOrigin: () => ipcRenderer.invoke(CLOUD_IPC_CHANNELS.getPortalOrigin),
+  cloudResolveProject: (req: unknown) => ipcRenderer.invoke(CLOUD_IPC_CHANNELS.resolveProject, req),
+  cloudSaveCloudCover: (req: unknown) => ipcRenderer.invoke(CLOUD_IPC_CHANNELS.saveCloudCover, req),
+  cloudFetchRemixBundle: (req: unknown) =>
+    ipcRenderer.invoke(CLOUD_IPC_CHANNELS.fetchRemixBundle, req),
+  cloudImportRemixProject: (req: unknown) =>
+    ipcRenderer.invoke(CLOUD_IPC_CHANNELS.importRemixProject, req),
+  onCloudRemixProgress: (callback: (event: CloudRemixImportProgressEvent) => void) => {
+    const handler = (_event: Electron.IpcRendererEvent, payload: unknown) =>
+      callback(payload as CloudRemixImportProgressEvent);
+    ipcRenderer.on(CLOUD_IPC_CHANNELS.remixProgressPush, handler);
+    return () => {
+      ipcRenderer.removeListener(CLOUD_IPC_CHANNELS.remixProgressPush, handler);
+    };
+  },
   checkGodotDesktopTemplates: (req: unknown) =>
     ipcRenderer.invoke(IPC_CHANNELS.checkGodotDesktopTemplates, req),
   exportGodotDesktop: (req: unknown) =>
@@ -251,7 +266,7 @@ const api = {
   },
 };
 
-const _cloudBridgeCheck: PressMakeCloudDesktopBridgeComplete = api;
+const _cloudBridgeCheck: PressMakeCloudDesktopBridgePhase2Complete = api;
 void _cloudBridgeCheck;
 
 contextBridge.exposeInMainWorld("pressmakeDesktop", Object.freeze(api));

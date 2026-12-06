@@ -6,25 +6,39 @@ import {
   CLOUD_LIMITS,
   CLOUD_PHASE1_SUPPORTED_ENGINES,
   CLOUD_VIEW_SOURCES,
+  isValidProjectSlug,
   type CloudBeginBrowserLoginRequest,
   type CloudBeginBrowserLoginResult,
   type CloudCompleteDesktopLoginRequest,
+  type CloudCoverCaptureMode,
   type CloudDesktopAuthStatus,
   type CloudDesktopFetchFeedRequest,
+  type CloudDesktopFetchRemixBundleRequest,
+  type CloudDesktopImportRemixProjectRequest,
+  type CloudDesktopImportRemixProjectResult,
   type CloudDesktopPortalOriginInfo,
   type CloudDesktopPublishRequest,
   type CloudDesktopPublishResult,
   type CloudDesktopRecordViewRequest,
+  type CloudDesktopResolveProjectRequest,
+  type CloudDesktopSaveCoverRequest,
+  type CloudDesktopSaveCoverResult,
   type CloudDesktopToggleLikeRequest,
   type CloudListLocalReceiptsRequest,
   type CloudListMyReleasesRequest,
   type CloudLocalReleaseReceipt,
+  type CloudProjectResolveResponse,
+  type CloudRemixAttributionRecord,
+  type CloudRemixBundleManifest,
+  type CloudRemixImportProgressEvent,
+  type CloudRemixImportStage,
   type CloudUnpublishDesktopReleaseRequest,
   type CloudUnpublishDesktopReleaseResult,
   type CloudUpdateDesktopReleaseRequest,
   type CloudUploadProgressEvent,
   type PressMakeCloudDesktopBridge,
   type PressMakeCloudDesktopBridgeComplete,
+  type PressMakeCloudDesktopBridgePhase2Complete,
 } from "@pressmake/cloud-contract";
 import type {
   BuiltArtifact,
@@ -61,22 +75,35 @@ export {
   type CloudBeginBrowserLoginRequest,
   type CloudBeginBrowserLoginResult,
   type CloudCompleteDesktopLoginRequest,
+  type CloudCoverCaptureMode,
   type CloudDesktopAuthStatus,
   type CloudDesktopFetchFeedRequest,
+  type CloudDesktopFetchRemixBundleRequest,
+  type CloudDesktopImportRemixProjectRequest,
+  type CloudDesktopImportRemixProjectResult,
   type CloudDesktopPortalOriginInfo,
   type CloudDesktopPublishRequest,
   type CloudDesktopPublishResult,
   type CloudDesktopRecordViewRequest,
+  type CloudDesktopResolveProjectRequest,
+  type CloudDesktopSaveCoverRequest,
+  type CloudDesktopSaveCoverResult,
   type CloudDesktopToggleLikeRequest,
   type CloudListLocalReceiptsRequest,
   type CloudListMyReleasesRequest,
   type CloudLocalReleaseReceipt,
+  type CloudProjectResolveResponse,
+  type CloudRemixAttributionRecord,
+  type CloudRemixBundleManifest,
+  type CloudRemixImportProgressEvent,
+  type CloudRemixImportStage,
   type CloudUnpublishDesktopReleaseRequest,
   type CloudUnpublishDesktopReleaseResult,
   type CloudUpdateDesktopReleaseRequest,
   type CloudUploadProgressEvent,
   type PressMakeCloudDesktopBridge,
   type PressMakeCloudDesktopBridgeComplete,
+  type PressMakeCloudDesktopBridgePhase2Complete,
 };
 
 export const WORKBENCH_SCHEME = "pressmake" as const;
@@ -381,6 +408,11 @@ export const PublishProjectToCloudRequestSchema = z
 export type PublishProjectToCloudRequest = z.infer<typeof PublishProjectToCloudRequestSchema>;
 
 const CLOUD_RELEASE_ID_PATTERN = /^[a-z0-9]{12,32}$/;
+const CLOUD_PROJECT_SLUG_SCHEMA = z
+  .string()
+  .trim()
+  .toLowerCase()
+  .refine((slug) => isValidProjectSlug(slug), "Invalid or reserved project slug");
 
 export const CloudBeginBrowserLoginRequestSchema = z
   .object({
@@ -409,6 +441,10 @@ export const CloudDesktopPublishRequestSchema = z
     includeCover: z.boolean().optional(),
     parentReleaseId: z.string().trim().regex(CLOUD_RELEASE_ID_PATTERN).optional(),
     allowPreviewShare: z.boolean().optional(),
+    projectSlug: CLOUD_PROJECT_SLUG_SCHEMA.optional(),
+    expectedLatestReleaseId: z.string().trim().regex(CLOUD_RELEASE_ID_PATTERN).optional(),
+    allowRemix: z.boolean().optional(),
+    remixedFromReleaseId: z.string().trim().regex(CLOUD_RELEASE_ID_PATTERN).optional(),
   })
   .strict();
 
@@ -443,6 +479,7 @@ export const CloudUpdateDesktopReleaseRequestSchema = z
         title: z.string().trim().min(1).max(80).optional(),
         description: z.string().trim().max(500).optional(),
         tags: z.array(z.string().trim().min(1).max(24)).max(6).optional(),
+        allowRemix: z.boolean().optional(),
       })
       .strict()
       .refine(
@@ -450,7 +487,8 @@ export const CloudUpdateDesktopReleaseRequestSchema = z
           patch.visibility !== undefined ||
           patch.title !== undefined ||
           patch.description !== undefined ||
-          patch.tags !== undefined,
+          patch.tags !== undefined ||
+          patch.allowRemix !== undefined,
         "At least one mutable release metadata field must be provided",
       ),
     projectId: z.string().min(1).max(128).optional(),
@@ -498,6 +536,35 @@ export const CloudRecordViewRequestSchema = z
   .strict();
 
 export const CloudGetPortalOriginRequestSchema = z.undefined();
+
+export const CloudResolveProjectRequestSchema = z
+  .object({
+    slug: CLOUD_PROJECT_SLUG_SCHEMA,
+  })
+  .strict();
+
+export const CloudSaveCloudCoverRequestSchema = z
+  .object({
+    projectId: z.string().min(1).max(128),
+    projectSessionId: z.string().uuid().optional(),
+    imageDataUrl: z.string().min(32).max(4 * 1024 * 1024),
+    captureMode: z.enum(["clean_hudless", "stage_fallback", "custom_upload"]).optional(),
+  })
+  .strict();
+
+export const CloudFetchRemixBundleRequestSchema = z
+  .object({
+    releaseId: z.string().trim().regex(CLOUD_RELEASE_ID_PATTERN),
+  })
+  .strict();
+
+export const CloudImportRemixProjectRequestSchema = z
+  .object({
+    remixOpId: z.string().trim().min(1).max(128),
+    releaseId: z.string().trim().regex(CLOUD_RELEASE_ID_PATTERN),
+    projectName: z.string().trim().min(1).max(80).optional(),
+  })
+  .strict();
 
 export const CheckGodotDesktopTemplatesIpcRequestSchema = z
   .object({

@@ -11,23 +11,31 @@ import {
   cloudFail,
   cloudOk,
   type CloudPublishedRelease,
+  type CloudRemixBundleManifest,
   type CloudUploadProgressEvent,
 } from "@pressmake/cloud-contract";
 import { PromotionGateError, encodePngRgba } from "@pressmake/core";
 import {
   PressMakeCloudApiError,
   PressMakeCloudClient,
+  downloadAndVerifyRemixFile,
   fetchCloudCommunityFeed,
+  fetchCloudRemixBundle,
+  inspectAndValidateCoverFile,
   listMyReleases,
   publishArtifactToPressMakeCloud,
   recordCloudReleaseView,
   renderCloudPlayQrSvg,
+  resolveCloudProject,
   toggleCloudReleaseLike,
   unpublishRelease,
   updateRelease,
   verifySession,
 } from "./pressmake-cloud.js";
-import { prepareSealedArtifactForCloudPublishOp } from "../host/cloud-publish-ops.js";
+import {
+  prepareSealedArtifactForCloudPublishOp,
+  resolveOptionalProjectCoverPath,
+} from "../host/cloud-publish-ops.js";
 import type { StudioHostOpsContext } from "../host/types.js";
 
 const tempDirs: string[] = [];
@@ -59,6 +67,24 @@ function makeValidCoverPng(width = 320, height = 180): Buffer {
   const rgba = new Uint8Array(width * height * 4);
   rgba.fill(180);
   return encodePngRgba({ width, height, rgba });
+}
+
+function makeValidCoverWebp(width = 1280, height = 720): Buffer {
+  const buf = Buffer.alloc(30);
+  buf.write("RIFF", 0, "ascii");
+  buf.writeUInt32LE(22, 4);
+  buf.write("WEBP", 8, "ascii");
+  buf.write("VP8X", 12, "ascii");
+  buf.writeUInt32LE(10, 16);
+  const wMinus1 = width - 1;
+  const hMinus1 = height - 1;
+  buf[24] = wMinus1 & 0xff;
+  buf[25] = (wMinus1 >> 8) & 0xff;
+  buf[26] = (wMinus1 >> 16) & 0xff;
+  buf[27] = hMinus1 & 0xff;
+  buf[28] = (hMinus1 >> 8) & 0xff;
+  buf[29] = (hMinus1 >> 16) & 0xff;
+  return buf;
 }
 
 async function readBodyBuffer(req: IncomingMessage): Promise<Buffer> {
@@ -819,6 +845,436 @@ describe("deploy/pressmake-cloud streaming client", () => {
     expect((leakedErr as Error).message).not.toContain(token);
     expect((leakedErr as Error).message).toContain("[REDACTED]");
   });
+
+  it("supports Phase 2 stable project resolution, Remix manifest validation, bounded streaming file verification, and Phase 2 publish/update metadata", async () => {
+    const token = "pm_phase2_secret_bearer_token_998877665544";
+    const releaseId = "relp201234567890";
+    const htmlBuf = Buffer.from("<!doctype html><html><body><h1>Remixable</h1></body></html>");
+    const jsBuf = Buffer.alloc(96 * 1024, 0x61); // multi-chunk > 64 KiB
+    const htmlSha = sha256(htmlBuf);
+    const jsSha = sha256(jsBuf);
+
+    let capturedCreateMetadata: Record<string, unknown> | null = null;
+    let capturedPatchBody: Record<string, unknown> | null = null;
+
+    const { origin } = await startMockCloudServer(async (req, res) => {
+      const url = new URL(req.url ?? "/", origin);
+
+      if (req.method === "GET" && url.pathname === CLOUD_API_ROUTES.projectDetail("starlit-drift")) {
+        sendJson(
+          res,
+          200,
+          cloudOk({
+            available: true,
+            project: {
+              slug: "starlit-drift",
+              projectKey: "proj-starlit",
+              projectUrl: `${origin}/p/starlit-drift`,
+              latestReleaseId: releaseId,
+              latestRevisionNumber: 2,
+              releaseCount: 2,
+              status: "active",
+              visibility: "public",
+              totalViewCount: 250,
+              totalLikeCount: 30,
+              createdAt: "2026-12-06T09:00:00.000Z",
+              updatedAt: "2026-12-06T11:00:00.000Z",
+            },
+            release: {
+              ...makeSampleRelease(origin, releaseId),
+              visibility: "public",
+              projectSlug: "starlit-drift",
+              projectUrl: `${origin}/p/starlit-drift`,
+              allowRemix: true,
+            },
+            iframe: {
+              src: `http://g-${releaseId}.localhost/index.html`,
+              sandbox: "allow-scripts allow-same-origin",
+              allow: "fullscreen; autoplay; gamepad",
+              referrerpolicy: "no-referrer",
+              title: "Starlit Drift",
+              loading: "eager",
+            },
+            noindex: false,
+            reportEndpoint: CLOUD_API_ROUTES.releaseReport(releaseId),
+            remixEndpoint: CLOUD_API_ROUTES.releaseRemixBundle(releaseId),
+          }),
+        );
+        return;
+      }
+
+      if (req.method === "GET" && url.pathname === CLOUD_API_ROUTES.projectDetail("taken-down-game")) {
+        sendJson(
+          res,
+          451,
+          cloudOk({
+            available: false,
+            slug: "taken-down-game",
+            status: "taken_down",
+            message: "Removed by moderation",
+          }),
+        );
+        return;
+      }
+
+      if (req.method === "GET" && url.pathname === CLOUD_API_ROUTES.projectDetail("missing-game")) {
+        sendJson(res, 404, cloudFail("PROJECT_NOT_FOUND", `No project for Bearer ${token}`));
+        return;
+      }
+
+      if (req.method === "GET" && url.pathname === CLOUD_API_ROUTES.releaseRemixBundle(releaseId)) {
+        const manifest: CloudRemixBundleManifest = {
+          schemaVersion: 1,
+          sourceReleaseId: releaseId,
+          sourceTitle: "Starlit Drift",
+          sourceDescription: "Cozy drift game",
+          sourceTags: ["arcade"],
+          sourceEngineId: "phaser-2d",
+          sourceServingProfile: "standard-static",
+          sourceAuthor: { id: "usr_1", handle: "maker", displayName: "Maker" },
+          sourcePlayUrl: `${origin}/g/${releaseId}`,
+          sourceProjectSlug: "starlit-drift",
+          sourceProjectUrl: `${origin}/p/starlit-drift`,
+          sourcePublishedAt: "2026-12-06T10:00:00.000Z",
+          entry: "index.html",
+          artifactDigestHex: "a".repeat(64),
+          fileCount: 2,
+          totalBytes: htmlBuf.byteLength + jsBuf.byteLength,
+          files: [
+            {
+              path: "index.html",
+              bytes: htmlBuf.byteLength,
+              sha256Hex: htmlSha,
+              contentType: "text/html; charset=utf-8",
+              downloadUrl: CLOUD_API_ROUTES.releaseRemixFile(releaseId, "index.html"),
+            },
+            {
+              path: "assets/main.js",
+              bytes: jsBuf.byteLength,
+              sha256Hex: jsSha,
+              contentType: "text/javascript; charset=utf-8",
+              downloadUrl: `${origin}${CLOUD_API_ROUTES.releaseRemixFile(releaseId, "assets/main.js")}`,
+            },
+          ],
+          omittedPaths: ["assets/meshopt.wasm"],
+        };
+        sendJson(res, 200, cloudOk(manifest));
+        return;
+      }
+
+      if (req.method === "GET" && url.pathname === CLOUD_API_ROUTES.releaseRemixBundle("relbadmanifest01")) {
+        sendJson(
+          res,
+          200,
+          cloudOk({
+            schemaVersion: 1,
+            sourceReleaseId: "relbadmanifest01",
+            sourceTitle: "Evil",
+            sourceDescription: "",
+            sourceTags: [],
+            sourceEngineId: "phaser-2d",
+            sourceServingProfile: "standard-static",
+            sourceAuthor: { id: "u1", handle: "h", displayName: "H" },
+            sourcePlayUrl: `${origin}/g/relbadmanifest01`,
+            sourcePublishedAt: "2026-12-06T10:00:00.000Z",
+            entry: "index.html",
+            artifactDigestHex: "a".repeat(64),
+            fileCount: 2,
+            totalBytes: 20,
+            files: [
+              {
+                path: "index.html",
+                bytes: 10,
+                sha256Hex: "b".repeat(64),
+                contentType: "text/html; charset=utf-8",
+                downloadUrl: CLOUD_API_ROUTES.releaseRemixFile("relbadmanifest01", "index.html"),
+              },
+              {
+                path: "payload.wasm",
+                bytes: 10,
+                sha256Hex: "c".repeat(64),
+                contentType: "application/wasm",
+                downloadUrl: CLOUD_API_ROUTES.releaseRemixFile("relbadmanifest01", "payload.wasm"),
+              },
+            ],
+          }),
+        );
+        return;
+      }
+
+      if (req.method === "GET" && url.pathname === CLOUD_API_ROUTES.releaseRemixFile(releaseId, "assets/main.js")) {
+        res.writeHead(200, {
+          "content-type": "text/javascript; charset=utf-8",
+          "content-length": String(jsBuf.byteLength),
+          [CLOUD_UPLOAD_HEADERS.sha256]: jsSha,
+          connection: "close",
+        });
+        res.end(jsBuf);
+        return;
+      }
+
+      if (req.method === "GET" && url.pathname === CLOUD_API_ROUTES.releaseRemixFile(releaseId, "assets/oversize.js")) {
+        // Chunked transfer (no Content-Length) that streams more bytes than expected!
+        res.writeHead(200, {
+          "content-type": "text/javascript; charset=utf-8",
+          connection: "close",
+        });
+        res.write(Buffer.alloc(32, 0x41));
+        res.end(Buffer.alloc(32, 0x42));
+        return;
+      }
+
+      if (req.method === "GET" && url.pathname === CLOUD_API_ROUTES.releaseRemixFile(releaseId, "assets/corrupt.js")) {
+        const corrupt = Buffer.from("tampered!!");
+        res.writeHead(200, {
+          "content-type": "text/javascript; charset=utf-8",
+          "content-length": String(corrupt.byteLength),
+          connection: "close",
+        });
+        res.end(corrupt);
+        return;
+      }
+
+      if (req.method === "GET" && url.pathname === CLOUD_API_ROUTES.releaseRemixFile(releaseId, "assets/redirect.js")) {
+        res.writeHead(302, { location: "https://evil.example/steal.js", connection: "close" });
+        res.end();
+        return;
+      }
+
+      if (req.method === "POST" && url.pathname === CLOUD_API_ROUTES.publishSessions) {
+        const body = JSON.parse((await readBodyBuffer(req)).toString("utf8")) as {
+          manifest: { files: Array<{ path: string; bytes: number; sha256Hex: string; contentType: string }> };
+          metadata: Record<string, unknown>;
+        };
+        capturedCreateMetadata = body.metadata;
+        if (body.metadata.expectedLatestReleaseId === "relstale12345678") {
+          sendJson(res, 409, cloudFail("REVISION_CONFLICT", "Stale expectedLatestReleaseId"));
+          return;
+        }
+        sendJson(
+          res,
+          201,
+          cloudOk({
+            sessionId: "sess_p2_1",
+            releaseId,
+            expiresAt: "2026-12-06T12:00:00.000Z",
+            uploadFiles: body.manifest.files.map((f) => ({
+              ...f,
+              method: "PUT" as const,
+              uploadUrl: CLOUD_API_ROUTES.publishSessionFile("sess_p2_1", f.path),
+            })),
+            commitUrl: CLOUD_API_ROUTES.publishSessionCommit("sess_p2_1"),
+            abortUrl: CLOUD_API_ROUTES.publishSessionAbort("sess_p2_1"),
+          }),
+        );
+        return;
+      }
+
+      if (req.method === "PUT" && url.pathname.startsWith("/api/v1/publish/sessions/sess_p2_1/files/")) {
+        const relPath = url.pathname.slice("/api/v1/publish/sessions/sess_p2_1/files/".length);
+        const buf = await readBodyBuffer(req);
+        sendJson(
+          res,
+          200,
+          cloudOk({ path: relPath, bytes: buf.byteLength, sha256Hex: sha256(buf), uploaded: true, uploadedCount: 1, totalCount: 1 }),
+        );
+        return;
+      }
+
+      if (req.method === "POST" && url.pathname === CLOUD_API_ROUTES.publishSessionCommit("sess_p2_1")) {
+        sendJson(
+          res,
+          200,
+          cloudOk({
+            ...makeSampleRelease(origin, releaseId),
+            projectSlug: "starlit-drift",
+            projectUrl: `${origin}/p/starlit-drift`,
+            allowRemix: true,
+            remixedFromReleaseId: "relorig012345678",
+          }),
+        );
+        return;
+      }
+
+      if (req.method === "PATCH" && url.pathname === CLOUD_API_ROUTES.releaseDetail(releaseId)) {
+        capturedPatchBody = JSON.parse((await readBodyBuffer(req)).toString("utf8")) as Record<string, unknown>;
+        sendJson(
+          res,
+          200,
+          cloudOk({
+            ...makeSampleRelease(origin, releaseId),
+            allowRemix: Boolean(capturedPatchBody.allowRemix),
+          }),
+        );
+        return;
+      }
+
+      sendJson(res, 404, cloudFail("INVALID_REQUEST", `Unexpected ${req.method} ${url.pathname}`));
+    });
+
+    // 1. resolveCloudProject: active, fail-closed 451 unavailable, 404 redacted error, local reserved slug block
+    const resolved = await resolveCloudProject({ portalOrigin: origin, slug: "starlit-drift" });
+    expect(resolved.available).toBe(true);
+    if (resolved.available) {
+      expect(resolved.project.slug).toBe("starlit-drift");
+      expect(resolved.release.allowRemix).toBe(true);
+    }
+
+    const takenDown = await resolveCloudProject({ portalOrigin: origin, slug: "taken-down-game" });
+    expect(takenDown).toEqual({
+      available: false,
+      slug: "taken-down-game",
+      status: "taken_down",
+      message: "Removed by moderation",
+    });
+
+    let notFoundErr: unknown;
+    try {
+      await resolveCloudProject({ portalOrigin: origin, slug: "missing-game", accessToken: token });
+    } catch (err) {
+      notFoundErr = err;
+    }
+    expect(notFoundErr).toBeInstanceOf(PressMakeCloudApiError);
+    expect((notFoundErr as PressMakeCloudApiError).code).toBe("PROJECT_NOT_FOUND");
+    expect((notFoundErr as Error).message).not.toContain(token);
+
+    await expect(
+      resolveCloudProject({ portalOrigin: origin, slug: "admin" }),
+    ).rejects.toMatchObject({ code: "PROJECT_SLUG_INVALID" });
+
+    // 2. fetchCloudRemixBundle: valid manifest & invalid manifest rejection
+    const bundle = await fetchCloudRemixBundle({ portalOrigin: origin, releaseId });
+    expect(bundle.files).toHaveLength(2);
+    expect(bundle.omittedPaths).toEqual(["assets/meshopt.wasm"]);
+
+    await expect(
+      fetchCloudRemixBundle({ portalOrigin: origin, releaseId: "relbadmanifest01" }),
+    ).rejects.toMatchObject({ code: "REMIX_BUNDLE_INVALID" });
+
+    // 3. downloadAndVerifyRemixFile: streaming verified download + SSRF/redirect/size/hash blocks
+    let chunkProgressTotal = 0;
+    const downloaded = await downloadAndVerifyRemixFile({
+      portalOrigin: origin,
+      downloadUrl: CLOUD_API_ROUTES.releaseRemixFile(releaseId, "assets/main.js"),
+      expectedBytes: jsBuf.byteLength,
+      expectedSha256Hex: jsSha,
+      onChunkBytes: (delta) => {
+        chunkProgressTotal += delta;
+      },
+    });
+    expect(downloaded.byteLength).toBe(jsBuf.byteLength);
+    expect(downloaded.sha256Hex).toBe(jsSha);
+    expect(chunkProgressTotal).toBe(jsBuf.byteLength);
+
+    // Cross-origin SSRF & non-remix same-origin API route rejected BEFORE fetch
+    await expect(
+      downloadAndVerifyRemixFile({
+        portalOrigin: origin,
+        downloadUrl: `https://evil.example${CLOUD_API_ROUTES.releaseRemixFile(releaseId, "index.html")}`,
+        expectedBytes: htmlBuf.byteLength,
+        expectedSha256Hex: htmlSha,
+      }),
+    ).rejects.toMatchObject({ code: "FORBIDDEN" });
+
+    await expect(
+      downloadAndVerifyRemixFile({
+        portalOrigin: origin,
+        downloadUrl: "/api/v1/auth/me",
+        expectedBytes: 10,
+        expectedSha256Hex: htmlSha,
+      }),
+    ).rejects.toMatchObject({ code: "FORBIDDEN" });
+
+    // Streaming oversize (no Content-Length) -> SIZE_MISMATCH
+    await expect(
+      downloadAndVerifyRemixFile({
+        portalOrigin: origin,
+        downloadUrl: CLOUD_API_ROUTES.releaseRemixFile(releaseId, "assets/oversize.js"),
+        expectedBytes: 16,
+        expectedSha256Hex: htmlSha,
+      }),
+    ).rejects.toMatchObject({ code: "SIZE_MISMATCH" });
+
+    // Tampered payload bytes -> SHA256_MISMATCH
+    await expect(
+      downloadAndVerifyRemixFile({
+        portalOrigin: origin,
+        downloadUrl: CLOUD_API_ROUTES.releaseRemixFile(releaseId, "assets/corrupt.js"),
+        expectedBytes: 10,
+        expectedSha256Hex: "f".repeat(64),
+      }),
+    ).rejects.toMatchObject({ code: "SHA256_MISMATCH" });
+
+    // Redirect refused
+    await expect(
+      downloadAndVerifyRemixFile({
+        portalOrigin: origin,
+        downloadUrl: CLOUD_API_ROUTES.releaseRemixFile(releaseId, "assets/redirect.js"),
+        expectedBytes: 10,
+        expectedSha256Hex: "f".repeat(64),
+      }),
+    ).rejects.toMatchObject({ code: "SERVICE_UNAVAILABLE" });
+
+    // 4. Phase 2 metadata passthrough in publishArtifactToPressMakeCloud & updateRelease
+    const artDir = await makeTempDir("pm-cloud-p2-art-");
+    await writeFile(path.join(artDir, "index.html"), htmlBuf);
+
+    const client = new PressMakeCloudClient({ portalOrigin: origin, accessToken: token });
+    const pub = await client.publishArtifact({
+      publishOpId: "op-phase2-publish-0001",
+      projectId: "proj-starlit",
+      revision: 2,
+      filesDir: artDir,
+      engineId: "phaser-2d",
+      servingProfile: "standard-static",
+      metadata: {
+        title: "Starlit Drift",
+        description: "v2",
+        tags: ["arcade"],
+        visibility: "public",
+        projectKey: "proj-starlit",
+        revisionNumber: 2,
+        projectSlug: "starlit-drift",
+        expectedLatestReleaseId: "relprev012345678",
+        idempotencyKey: "idem-key-0123456789abcdef",
+        allowRemix: true,
+        remixedFromReleaseId: "relorig012345678",
+      },
+    });
+    expect(pub.release.projectSlug).toBe("starlit-drift");
+    expect(capturedCreateMetadata).toMatchObject({
+      projectSlug: "starlit-drift",
+      expectedLatestReleaseId: "relprev012345678",
+      idempotencyKey: "idem-key-0123456789abcdef",
+      allowRemix: true,
+      remixedFromReleaseId: "relorig012345678",
+    });
+
+    // Stale expectedLatestReleaseId surfaces retryable 409 REVISION_CONFLICT
+    await expect(
+      client.publishArtifact({
+        publishOpId: "op-phase2-conflict",
+        projectId: "proj-starlit",
+        revision: 2,
+        filesDir: artDir,
+        engineId: "phaser-2d",
+        servingProfile: "standard-static",
+        metadata: {
+          title: "Starlit Drift",
+          description: "stale",
+          tags: [],
+          visibility: "public",
+          projectKey: "proj-starlit",
+          expectedLatestReleaseId: "relstale12345678",
+        },
+      }),
+    ).rejects.toMatchObject({ code: "REVISION_CONFLICT", status: 409, retryable: true });
+
+    // updateRelease supports toggling allowRemix
+    const patched = await client.updateRelease(releaseId, { allowRemix: false });
+    expect(patched.allowRemix).toBe(false);
+    expect(capturedPatchBody).toEqual({ allowRemix: false });
+  });
 });
 
 describe("host/cloud-publish-ops prepareSealedArtifactForCloudPublishOp", () => {
@@ -986,5 +1442,48 @@ describe("host/cloud-publish-ops prepareSealedArtifactForCloudPublishOp", () => 
       }),
     ).rejects.toThrow(/UNSUPPORTED_SERVING_PROFILE/);
     expect(leaseReleased).toHaveBeenCalledWith(expect.anything(), "lease-1");
+  });
+
+  it("prioritizes .pressmake/cloud-cover.{webp,png,jpg} before falling back to .pressmake/cover.png and ignores symlinks", async () => {
+    const wsDir = await makeTempDir("pm-cloud-cover-prio-");
+    const outsideDir = await makeTempDir("pm-cloud-cover-outside-");
+    const metaDir = path.join(wsDir, ".pressmake");
+    await mkdir(metaDir, { recursive: true });
+
+    const fallbackPng = path.join(metaDir, "cover.png");
+    const cloudJpg = path.join(metaDir, "cloud-cover.jpg");
+    const cloudPng = path.join(metaDir, "cloud-cover.png");
+    const cloudWebp = path.join(metaDir, "cloud-cover.webp");
+
+    // 1. Fallback to cover.png when no cloud-cover.* exists
+    await writeFile(fallbackPng, makeValidCoverPng(320, 180));
+    expect(await resolveOptionalProjectCoverPath(wsDir)).toMatch(/\.pressmake[\\/]cover\.png$/);
+
+    // 2. cloud-cover.jpg beats cover.png
+    await writeFile(cloudJpg, Buffer.from([0xff, 0xd8, 0xff, 0xd9]));
+    expect(await resolveOptionalProjectCoverPath(wsDir)).toMatch(/\.pressmake[\\/]cloud-cover\.jpg$/);
+
+    // 3. cloud-cover.png beats cloud-cover.jpg
+    await writeFile(cloudPng, makeValidCoverPng(640, 360));
+    expect(await resolveOptionalProjectCoverPath(wsDir)).toMatch(/\.pressmake[\\/]cloud-cover\.png$/);
+
+    // 4. cloud-cover.webp beats cloud-cover.png and passes inspectAndValidateCoverFile
+    await writeFile(cloudWebp, makeValidCoverWebp(1280, 720));
+    const resolvedWebp = await resolveOptionalProjectCoverPath(wsDir);
+    expect(resolvedWebp).toMatch(/\.pressmake[\\/]cloud-cover\.webp$/);
+    const inspected = await inspectAndValidateCoverFile(resolvedWebp!);
+    expect(inspected.validated).toMatchObject({
+      mimeType: "image/webp",
+      extension: "webp",
+      width: 1280,
+      height: 720,
+    });
+
+    // 5. Symlinked cloud-cover.webp is ignored (never escapes .pressmake) and falls back cleanly
+    await rm(cloudWebp, { force: true });
+    const outsideFile = path.join(outsideDir, "secret.webp");
+    await writeFile(outsideFile, makeValidCoverWebp(1280, 720));
+    await symlink(outsideFile, cloudWebp);
+    expect(await resolveOptionalProjectCoverPath(wsDir)).toMatch(/\.pressmake[\\/]cloud-cover\.png$/);
   });
 });
