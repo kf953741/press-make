@@ -437,6 +437,9 @@ function startWorkbench(): void {
   }
 
   function openCommunityGallery(): void {
+    projects.cancelWelcomePreparation();
+    projects.closeNewProjectModal();
+    projects.hideRailHoverCard();
     versionHistory.closePopover();
     dismissModelSwitcherPopover();
     skills.closeSkillMentionPopover();
@@ -686,7 +689,7 @@ function startWorkbench(): void {
       }
     }
     if (projectState.snapshot) {
-      dom.welcomeOverlay.classList.add("hidden");
+      projects.closeWelcome();
     }
     const isFloatingTuning =
       tab === "tuning" &&
@@ -1139,14 +1142,14 @@ function startWorkbench(): void {
         updateStatusChrome();
         void projects.refreshStorageUsage();
         if (isBlankUninitializedProject(existing)) {
-          dom.welcomeOverlay.classList.add("hidden");
+          projects.closeWelcome();
           if (existing.project.engineId === "godot-4") {
             await settings.refreshGodotStatus();
           }
           updateStatusChrome();
           settings.renderGodotUi();
         } else if (existing.project.engineId === "godot-4" && existing.pointers.previewRev === null) {
-          dom.welcomeOverlay.classList.add("hidden");
+          projects.closeWelcome();
           await settings.refreshGodotStatus();
           updateStatusChrome();
           settings.renderGodotUi();

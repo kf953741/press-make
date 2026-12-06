@@ -29,15 +29,22 @@ export const KNOWN_TEMPLATE_COVER_IMAGES: Readonly<Record<string, string>> = Obj
   ),
 );
 
+const BUNDLED_COVER_URL = /^\.\/media\/[a-z0-9][a-z0-9._-]*\.(?:png|jpe?g|webp)$/i;
+const RASTER_COVER_DATA_URL = /^data:image\/(?:png|jpeg|webp);base64,[a-z0-9+/]+={0,2}$/i;
+const MAX_COVER_DATA_URL_LENGTH = 256 * 1024 + "data:image/jpeg;base64,".length;
+
+function resolveCoverSource(value: string | null | undefined): string | null {
+  if (typeof value !== "string" || value.length > MAX_COVER_DATA_URL_LENGTH) return null;
+  const source = value.trim();
+  return BUNDLED_COVER_URL.test(source) || RASTER_COVER_DATA_URL.test(source) ? source : null;
+}
+
 export function resolveTemplateCoverImage(
   template: Pick<StudioTemplateCatalogItem, "skeletonId"> & { coverImage?: string | null | undefined },
 ): string | null {
-  if (typeof template.coverImage === "string" && template.coverImage.trim().length > 0) {
-    return template.coverImage.trim();
-  }
   const key = typeof template.skeletonId === "string" ? template.skeletonId.trim() : "";
-  if (!key || key === "blank") return null;
-  return KNOWN_TEMPLATE_COVER_IMAGES[key] ?? null;
+  const bundled = Object.hasOwn(KNOWN_TEMPLATE_COVER_IMAGES, key) ? KNOWN_TEMPLATE_COVER_IMAGES[key] : null;
+  return resolveCoverSource(template.coverImage) ?? bundled ?? null;
 }
 
 export interface ProjectCoverCandidate {
@@ -53,13 +60,8 @@ export interface ProjectCoverCandidate {
  * 3. Known built-in template 16:9 cover (never applied to `blank` projects)
  */
 export function resolveProjectCoverUrl(project: ProjectCoverCandidate): string | null {
-  const direct = project.coverDataUrl?.trim();
-  if (direct) return direct;
-  const preview = project.previewImage?.trim();
-  if (preview) return preview;
-  const skeletonId = project.skeletonId?.trim();
-  if (!skeletonId || skeletonId === "blank") return null;
-  return KNOWN_TEMPLATE_COVER_IMAGES[skeletonId] ?? null;
+  return resolveCoverSource(project.coverDataUrl) ?? resolveCoverSource(project.previewImage) ??
+    resolveTemplateCoverImage({ skeletonId: project.skeletonId ?? "" });
 }
 
 export function engineShortDimensionLabel(engineId: string): string {

@@ -149,7 +149,7 @@ describe("Welcome Remix-First Playable Gallery", () => {
 
     const baseCards = buildWelcomeRemixCards({ godotEnabled: false, filter: "all", maxFeaturedAll: 3 });
     const cards: WelcomeRemixCardSpec[] = [
-      baseCards[0]!,
+      { ...baseCards[0]!, nameZh: "<em>落日港</em>", tagline: "<b>小船沿海岸出发</b>" },
       baseCards[1]!,
       { ...baseCards[2]!, coverImage: null },
     ];
@@ -163,6 +163,8 @@ describe("Welcome Remix-First Playable Gallery", () => {
 
     const articles = container.findAll((n) => n.tagName === "ARTICLE");
     expect(articles).toHaveLength(3);
+    expect(articles[0]!.querySelector(".welcome-remix-title")?.textContent).toBe("<em>落日港</em>");
+    expect(articles[0]!.querySelector(".welcome-remix-desc")?.textContent).toBe("<b>小船沿海岸出发</b>");
     // Zero plastic corner badges obstructing artwork
     expect(container.querySelector(".welcome-remix-badge")).toBeNull();
     // Real image on first card, palette fallback on card with null coverImage

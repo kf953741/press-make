@@ -82,6 +82,20 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
   }
 
   let managedProjectsRefreshSeq = 0;
+  let pendingOriginalRequest: { id: string; buttonLabel: string | null } | null = null;
+
+  function cancelWelcomePreparation(): void {
+    const pending = pendingOriginalRequest;
+    if (!pending) return;
+    pendingOriginalRequest = null;
+    dom.btnWelcomeHeroCreate.textContent = pending.buttonLabel;
+    void desktop.cancelEnhancePrompt?.({ requestId: pending.id }).catch(() => {});
+  }
+
+  function closeWelcome(): void {
+    cancelWelcomePreparation();
+    dom.welcomeOverlay.classList.add("hidden");
+  }
 
   const railHoverCard = createRailHoverCardController({
     host: dom?.appWindow ?? null,
@@ -105,14 +119,13 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
   function renderRail(): void {
     railHoverCard.hide();
     clearElementChildren(dom.railProjects);
-    const activeId = projectState.snapshot?.project.projectId;
     for (const proj of projectState.managedProjects.filter((p) => !p.missing).slice(0, 8)) {
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = "game-thumb";
       btn.dataset.engine = proj.engineId;
       btn.dataset.projectId = proj.projectId;
-      const isActive = proj.projectId === activeId;
+      const isActive = proj.workspaceDir === projectState.snapshot?.workspaceDir;
       if (isActive) btn.classList.add("active");
       btn.title = `${proj.name} · ${engineDisplayName(proj.engineId)} (${formatBytes(proj.diskBytes)})`;
       btn.setAttribute("aria-label", proj.name);
@@ -129,11 +142,10 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
         wrap.className = "rail-proj-cover-wrap";
         const img = document.createElement("img");
         img.className = "rail-proj-cover";
-        img.src = coverSrc;
         img.alt = proj.name;
         img.width = 36;
         img.height = 36;
-        img.addEventListener("error", () => {
+        setProjectCoverImage(img, coverSrc, proj.skeletonId, () => {
           applyRailTitaniumMonogram(btn, proj.name, proj.engineId);
         });
         wrap.appendChild(img);
@@ -151,8 +163,8 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
       });
 
       btn.addEventListener("click", () => {
-        if (proj.projectId === projectState.snapshot?.project.projectId) {
-          dom.welcomeOverlay.classList.add("hidden");
+        if (proj.workspaceDir === projectState.snapshot?.workspaceDir) {
+          closeWelcome();
           shell.setActiveTab("game");
           return;
         }
@@ -164,6 +176,18 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
     if (dom.projectsHubModal.classList.contains("open")) {
       renderProjectsHubGrid();
     }
+  }
+
+  function setProjectCoverImage(img: HTMLImageElement, src: string, skeletonId: string, onError: () => void): void {
+    const fallback = resolveTemplateCoverImage({ skeletonId });
+    img.addEventListener("error", () => {
+      if (fallback && img.getAttribute("src") !== fallback) {
+        img.src = fallback;
+      } else {
+        onError();
+      }
+    });
+    img.src = src;
   }
 
   function renderWelcomeRecents(): void {
@@ -191,8 +215,8 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
       meta.append(nameEl, subEl);
       btn.appendChild(meta);
       btn.addEventListener("click", () => {
-        if (proj.projectId === projectState.snapshot?.project.projectId) {
-          dom.welcomeOverlay.classList.add("hidden");
+        if (proj.workspaceDir === projectState.snapshot?.workspaceDir) {
+          closeWelcome();
           shell.setActiveTab("game");
           return;
         }
@@ -284,6 +308,7 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
   }
 
   function openProjectsHub(): void {
+    cancelWelcomePreparation();
     localState.hubConfirmDeleteDir = null;
     localState.hubRenamingProjectId = null;
     dom.projectsHubModal.classList.add("open");
@@ -347,9 +372,8 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
       return;
     }
 
-    const activeId = projectState.snapshot?.project.projectId;
     for (const proj of filtered) {
-      const isActive = Boolean(activeId && proj.projectId === activeId && !proj.missing);
+      const isActive = proj.workspaceDir === projectState.snapshot?.workspaceDir && !proj.missing;
       const card = document.createElement("div");
       card.className = `proj-card${isActive ? " active" : ""}`;
 
@@ -363,7 +387,7 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
       });
       if (hubCoverSrc) {
         const img = document.createElement("img");
-        img.src = hubCoverSrc;
+        setProjectCoverImage(img, hubCoverSrc, proj.skeletonId, () => img.remove());
         img.alt = proj.name;
         cover.appendChild(img);
       }
@@ -997,6 +1021,7 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
   }
 
   let newProjectModalRequest = 0;
+  let newProjectFolderRequest = 0;
   let newProjectCreatePending = false;
 
   function showNewProjectCreateError(message: string | null): void {
@@ -1036,7 +1061,7 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
     }
   }
 
-  function cancelNewProjectEnhance(showToastMessage = true): void {
+  function cancelNewProjectEnhance(showToastMessage = true, restoreDraft = true): void {
     if (!localState.newProjEnhancing) return;
     const reqId = localState.newProjEnhanceRequestId;
     const original = localState.newProjEnhanceOriginalDraft;
@@ -1049,7 +1074,7 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
     if (reqId) {
       void desktop.cancelEnhancePrompt?.({ requestId: reqId }).catch(() => {});
     }
-    if (original !== null) {
+    if (restoreDraft && original !== null) {
       dom.inpNewProjPrompt.value = original;
       autoResizeNewProjPrompt();
       renderNewProjectEngineCards();
@@ -1178,14 +1203,10 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
     lockStarterMode = false,
   ): Promise<void> {
     if (newProjectCreatePending) return;
+    cancelWelcomePreparation();
+    cancelNewProjectEnhance(false);
     const request = ++newProjectModalRequest;
     closeProjectsHub();
-    if (projectState.engineCatalog.length === 0) {
-      const catalog = await desktop.listEngineCatalog().catch(() => []);
-      if (request !== newProjectModalRequest) return;
-      projectState.engineCatalog = catalog;
-      updateWelcomeTemplateCount();
-    }
     showNewProjectCreateError(null);
     localState.newProjStarterMode = initialMode;
     localState.newProjStarterModeUserLocked = lockStarterMode;
@@ -1214,6 +1235,13 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
     renderNewProjectEngineCards();
     dom.newProjectModal.classList.add("open");
     dom.newProjectModal.setAttribute("aria-hidden", "false");
+    if (projectState.engineCatalog.length === 0) {
+      const catalog = await desktop.listEngineCatalog().catch(() => []);
+      if (request !== newProjectModalRequest) return;
+      projectState.engineCatalog = catalog;
+      updateWelcomeTemplateCount();
+      renderNewProjectEngineCards();
+    }
     void context.settings.refreshGodotStatus().then(() => {
       if (request === newProjectModalRequest) renderNewProjectEngineCards();
     });
@@ -1281,6 +1309,7 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
     const syncChanged = wasSyncPending !== projectState.workspaceSyncPending;
     context.assets.syncArtBibleSnapshot(snap, syncChanged);
     if (sessionChanged) {
+      cancelWelcomePreparation();
       localState.storageUsage = null;
       renderStoragePopoverSection();
       context.exporter.invalidateProjectOperations();
@@ -1293,6 +1322,9 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
       context.revisions.resetRevisionEvidence();
       context.skills.clearProjectSkillDrafts();
       resetWorkspacePanels();
+      context.turns.setComposerPromptText?.("", false);
+      context.turns.resetComposerAttachments();
+      shell.clearComposerPromptStyle?.();
       if (!projectState.projectSwitching) void context.skills.refreshProjectSkills(snap);
     } else if (revisionChanged || syncChanged) {
       if (revisionChanged) context.assets.invalidateImageCandidates();
@@ -1335,7 +1367,6 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
     if (stageState.theatreMode) context.preview.setStageTheatreMode(false);
     setProjectSnapshot(null);
     resetWorkspacePanels();
-    context.turns.resetComposerAttachments();
     localState.storageUsage = null;
     projectState.workspaceSyncPending = false;
     context.preview.discardDeferredMount();
@@ -1467,6 +1498,7 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
     initialPrompt?: string,
     initialComposerStyle?: ArtRecipeFamilyId | null,
   ): Promise<void> {
+    const isCurrent = () => projectState.snapshot?.projectSessionId === snap.projectSessionId;
     setProjectSnapshot(snap);
     if (initialComposerStyle !== undefined) {
       shell.updateStatusChrome();
@@ -1482,6 +1514,7 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
     tuningState.savedPreAbDraft = null;
     stage.setAbState(null);
     await stage.unmount(dom.stageFrame);
+    if (!isCurrent()) return;
     context.tuning.syncDraftFromSnapshot();
     context.preview.applyStageAspectForSkeleton(snap.project.skeletonId);
     shell.setActiveTab("game");
@@ -1489,14 +1522,16 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
     context.assets.renderAssetsPanel();
     context.stream.renderStream();
     await refreshManagedProjects();
+    if (!isCurrent()) return;
     void refreshStorageUsage();
 
     if (isBlankUninitializedProject(snap)) {
-      dom.welcomeOverlay.classList.add("hidden");
+      closeWelcome();
       turnState.isBootstrapping = false;
       turnState.activeTurnPhase = null;
       if (snap.project.engineId === "godot-4") {
         await context.settings.refreshGodotStatus();
+        if (!isCurrent()) return;
       }
       shell.updateStatusChrome();
       context.settings.renderGodotUi();
@@ -1521,8 +1556,9 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
     }
 
     if (snap.project.engineId === "godot-4") {
-      dom.welcomeOverlay.classList.add("hidden");
+      closeWelcome();
       await context.settings.refreshGodotStatus();
+      if (!isCurrent()) return;
       turnState.isBootstrapping = false;
       turnState.activeTurnPhase = null;
       shell.updateStatusChrome();
@@ -1549,7 +1585,8 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
                     ? `${snap.project.name}（${tplMeta?.nameZh ?? "Three.js 3D 滑翔模板"}）已启动！使用 A/D 或左右方向键倾斜滑翔、空格滑翔加速，也可直接拖动下方滑条实时调 3D 手感。`
                     : `${snap.project.name} 试玩草稿已启动！你可以立刻使用 WASD / 方向键开船、空格冲刺，或直接拖动下方滑条实时调手感。`;
     context.stream.addNote("agent", label, { subtext: "可直接试玩。保存改动或主动生成可发布版本时才会运行自动验收。" });
-    await context.preview.mountPreviewRevision({ captureFreeze: false });
+    await context.preview.mountPreviewRevision({ projectSessionId: snap.projectSessionId, captureFreeze: false });
+    if (!isCurrent()) return;
     turnState.isBootstrapping = false;
     turnState.activeTurnPhase = null;
     shell.updateStatusChrome();
@@ -1562,6 +1599,8 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
     remixPrompt?: string;
   }): Promise<void> {
     if (shell.isAnyWriteRunning() || projectState.projectSwitching) return;
+    cancelWelcomePreparation();
+    closeNewProjectModal();
     projectState.projectSwitching = true;
     context.turns.clearPromptQueueAndRetry("project_switch");
     context.exporter.closeExportFactoryModal();
@@ -1581,7 +1620,8 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
       });
       projectState.projectSwitching = false;
       await activateNewProjectSnapshot(snap, opts?.remixPrompt);
-      if (opts?.remixPrompt) {
+      if (opts?.remixPrompt && projectState.snapshot?.projectSessionId === snap.projectSessionId &&
+          !projectState.projectSwitching && dom.composerInput.value === opts.remixPrompt) {
         context.turns.setComposerPromptText?.(opts.remixPrompt, true);
         shell.showToast("已加载可玩模板并填入改编灵感，直接按 Enter 即可一键改编", 3400);
       }
@@ -1675,6 +1715,8 @@ ${reason}`, 5400);
 
   async function openProjectByPath(projectDir: string): Promise<void> {
     if (shell.isAnyWriteRunning() || projectState.projectSwitching) return;
+    cancelWelcomePreparation();
+    closeNewProjectModal();
     projectState.projectSwitching = true;
     resetWorkspacePanels();
     try {
@@ -1699,7 +1741,7 @@ ${reason}`, 5400);
       context.stream.renderStream();
 
       if (isBlankUninitializedProject(snap)) {
-        dom.welcomeOverlay.classList.add("hidden");
+        closeWelcome();
         if (snap.project.preparedOriginal && snap.constraints?.creatorRequest && !dom.composerInput.value.trim()) {
           context.turns.setComposerPromptText?.(snap.constraints.creatorRequest, true);
         }
@@ -1712,7 +1754,7 @@ ${reason}`, 5400);
       }
 
       if (snap.project.engineId === "godot-4" && snap.pointers.previewRev === null) {
-        dom.welcomeOverlay.classList.add("hidden");
+        closeWelcome();
         await context.settings.refreshGodotStatus();
         shell.updateStatusChrome();
         context.settings.renderGodotUi();
@@ -1751,20 +1793,14 @@ ${reason}`, 5400);
     dom.btnWelcomeNew.addEventListener("click", () => void openNewProjectModal(undefined, "blank", true));
     dom.btnWelcomeHub.addEventListener("click", () => openProjectsHub());
     dom.btnWelcomeSeeAll.addEventListener("click", () => openProjectsHub());
-    let pendingOriginalRequest: string | undefined;
-    const originalButtonLabel = dom.btnWelcomeHeroCreate.textContent;
-    const cancelOriginalPreparation = () => {
-      const requestId = pendingOriginalRequest;
-      if (!requestId || projectState.projectSwitching) return;
-      pendingOriginalRequest = undefined;
-      dom.btnWelcomeHeroCreate.textContent = originalButtonLabel;
-      void desktop.cancelEnhancePrompt?.({ requestId }).catch(() => {});
-    };
     const handleWelcomeHeroSubmit = async () => {
       if (pendingOriginalRequest) {
-        cancelOriginalPreparation();
+        cancelWelcomePreparation();
         return;
       }
+      const welcomeIsActive = () => !dom.welcomeOverlay.classList.contains("hidden") &&
+        !dom.appWindow.classList.contains("mode-community");
+      if (!welcomeIsActive()) return;
       const rawIdea = dom.inpWelcomeHeroIdea?.value.trim() ?? "";
       if (!rawIdea) {
         dom.inpWelcomeHeroIdea?.focus();
@@ -1779,12 +1815,14 @@ ${reason}`, 5400);
       if (route.skeletonId === "blank" && context.settings.isAiReady() && desktop.enhancePrompt) {
         const requestId = crypto.randomUUID();
         const startingSession = projectState.snapshot?.projectSessionId;
-        pendingOriginalRequest = requestId;
+        const pending = { id: requestId, buttonLabel: dom.btnWelcomeHeroCreate.textContent };
+        pendingOriginalRequest = pending;
         dom.btnWelcomeHeroCreate.textContent = "取消准备";
         shell.showToast("正在理解创意并编写游戏方案…", 3200);
         try {
           const preparation = await desktop.enhancePrompt({ prompt: idea, scope: "prepare-original", requestId });
-          if (pendingOriginalRequest !== requestId || projectState.snapshot?.projectSessionId !== startingSession ||
+          if (pendingOriginalRequest !== pending || !welcomeIsActive() ||
+              projectState.snapshot?.projectSessionId !== startingSession ||
               dom.inpWelcomeHeroIdea?.value.trim() !== rawIdea || (shell.getWelcomePromptStyle?.() ?? null) !== style ||
               shell.isAnyWriteRunning() || projectState.projectSwitching) return;
           if (!preparation.preparationId || !preparation.engineId) throw new Error("游戏方案未准备完成");
@@ -1794,14 +1832,14 @@ ${reason}`, 5400);
             ...(preparation.direction?.title ? { title: preparation.direction.title } : {}),
           };
         } catch (err) {
-          if (pendingOriginalRequest === requestId) {
+          if (pendingOriginalRequest === pending && welcomeIsActive()) {
             shell.showToast("准备方案失败：" + (err instanceof Error ? err.message : String(err)), 4200);
           }
           return;
         } finally {
-          if (pendingOriginalRequest === requestId) {
-            pendingOriginalRequest = undefined;
-            dom.btnWelcomeHeroCreate.textContent = originalButtonLabel;
+          if (pendingOriginalRequest === pending) {
+            pendingOriginalRequest = null;
+            dom.btnWelcomeHeroCreate.textContent = pending.buttonLabel;
           }
         }
       }
@@ -1836,7 +1874,8 @@ ${reason}`, 5400);
           willKeepDraftInComposer ? rawIdea : idea,
           willKeepDraftInComposer ? style : undefined,
         );
-        if (willKeepDraftInComposer && dom.composerInput.value === rawIdea) {
+        if (willKeepDraftInComposer && projectState.snapshot?.projectSessionId === snap.projectSessionId &&
+            !projectState.projectSwitching && dom.composerInput.value === rawIdea) {
           context.turns.setComposerPromptText?.(rawIdea, true);
         }
       } catch (err) {
@@ -1847,7 +1886,7 @@ ${reason}`, 5400);
         shell.showToast(`创建失败：${err instanceof Error ? err.message : String(err)}`, 4200);
       }
     };
-    dom.inpWelcomeHeroIdea?.addEventListener("input", cancelOriginalPreparation);
+    dom.inpWelcomeHeroIdea?.addEventListener("input", cancelWelcomePreparation);
     let welcomeImeComposing = false;
     dom.inpWelcomeHeroIdea?.addEventListener("compositionstart", () => { welcomeImeComposing = true; });
     dom.inpWelcomeHeroIdea?.addEventListener("compositionend", () => { welcomeImeComposing = false; });
@@ -1882,8 +1921,10 @@ ${reason}`, 5400);
       });
     }
     const showWelcomeHome = () => {
+      cancelWelcomePreparation();
       closeProjectsHub();
       closeNewProjectModal();
+      context.preview.setStageMoreOpen(false);
       if (stageState.stageFullscreen) context.preview.setStageFullscreen(false);
       shell.setActiveTab("game");
       dom.welcomeOverlay.classList.remove("hidden");
@@ -1897,7 +1938,7 @@ ${reason}`, 5400);
     dom.btnHubHome.addEventListener("click", () => showWelcomeHome());
     dom.btnWelcomeResume.addEventListener("click", () => {
       if (projectState.snapshot) {
-        dom.welcomeOverlay.classList.add("hidden");
+        closeWelcome();
         shell.setActiveTab("game");
       }
     });
@@ -1951,6 +1992,7 @@ ${reason}`, 5400);
       context.turns.setAutoEnhanceFirstTurn?.(Boolean(dom.chkNewProjAutoEnhance?.checked), false);
     });
     dom.inpNewProjPrompt.addEventListener("input", () => {
+      cancelNewProjectEnhance(false, false);
       autoResizeNewProjPrompt();
       const prompt = dom.inpNewProjPrompt.value.trim();
       if (!prompt || localState.newProjTemplatePicked ||
@@ -2012,6 +2054,7 @@ ${reason}`, 5400);
       shell.setActiveTab("code");
     });
     dom.radLocManaged.addEventListener("change", () => {
+      newProjectFolderRequest += 1;
       localState.newProjUseCustomDir = false;
       updateNewProjectLocationUi();
     });
@@ -2020,10 +2063,18 @@ ${reason}`, 5400);
       updateNewProjectLocationUi();
     });
     dom.btnPickNewProjDir.addEventListener("click", async () => {
-      const picked = await desktop.pickProjectDirectory();
-      if (!picked.canceled) {
-        localState.newProjCustomDir = picked.path;
-        updateNewProjectLocationUi();
+      const modalRequest = newProjectModalRequest;
+      const folderRequest = ++newProjectFolderRequest;
+      const isCurrent = () => modalRequest === newProjectModalRequest && folderRequest === newProjectFolderRequest &&
+        dom.newProjectModal.classList.contains("open") && localState.newProjUseCustomDir && !newProjectCreatePending;
+      try {
+        const picked = await desktop.pickProjectDirectory();
+        if (!picked.canceled && isCurrent()) {
+          localState.newProjCustomDir = picked.path;
+          updateNewProjectLocationUi();
+        }
+      } catch (err) {
+        if (isCurrent()) shell.showToast(`无法选择项目文件夹：${err instanceof Error ? err.message : String(err)}`);
       }
     });
     dom.btnConfirmNewProj.addEventListener("click", () => void handleCreateProjectFromModal());
@@ -2033,6 +2084,8 @@ ${reason}`, 5400);
 
   return {
     bindEvents,
+    cancelWelcomePreparation,
+    closeWelcome,
     closeNewProjectModal,
     handleNewProjectEnhance,
     handleNewProjectEnhanceDelta,
@@ -2049,6 +2102,7 @@ ${reason}`, 5400);
     renderBlankStageBanner,
     renderProjectsHubGrid,
     renderRail,
+    hideRailHoverCard: railHoverCard.hide,
     runBackgroundV1Bootstrap,
   };
 }

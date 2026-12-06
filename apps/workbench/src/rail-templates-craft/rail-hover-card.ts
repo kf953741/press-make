@@ -239,6 +239,15 @@ export function createRailHoverCardController(
   };
 
   const show = (anchor: HTMLElement, project: RailHoverCardProject): void => {
+    const anchorRect = anchor.getBoundingClientRect();
+    const viewport = { width: window.innerWidth, height: window.innerHeight };
+    const clip = options.scrollContainer?.getBoundingClientRect();
+    if (!anchorRect.width || !anchorRect.height || anchorRect.bottom <= Math.max(0, clip?.top ?? 0) ||
+        anchorRect.top >= Math.min(viewport.height, clip?.bottom ?? viewport.height) ||
+        anchorRect.right <= 0 || anchorRect.left >= viewport.width || (clip && clip.width <= 0)) {
+      hide();
+      return;
+    }
     const card = ensureCard();
     if (!card || !titleEl || !activePillEl || !engineEl || !timeEl) return;
     currentAnchor = anchor;
@@ -259,13 +268,10 @@ export function createRailHoverCardController(
     card.dataset.projectId = project.projectId;
     card.dataset.engine = project.engineId;
 
-    const anchorRect = anchor.getBoundingClientRect();
-    const measuredRect = card.getBoundingClientRect();
-    const cardWidth = measuredRect.width > 0 ? measuredRect.width : 196;
-    const cardHeight = measuredRect.height > 0 ? measuredRect.height : 56;
-    const vw = typeof window !== "undefined" ? window.innerWidth : 1440;
-    const vh = typeof window !== "undefined" ? window.innerHeight : 900;
-    const pos = computeHoverCardPosition(anchorRect, { width: cardWidth, height: cardHeight }, { width: vw, height: vh });
+    const pos = computeHoverCardPosition(anchorRect, {
+      width: card.offsetWidth || 196,
+      height: card.offsetHeight || 56,
+    }, viewport);
 
     card.style.left = `${pos.left}px`;
     card.style.top = `${pos.top}px`;

@@ -248,6 +248,7 @@ export function createPreviewStage(context: PreviewStageContext) {
     if (width > 0) {
       hud.dataset.hudDensity = resolveStageHudDensity(width);
     }
+    if (dom.stageMorePopover.matches(":popover-open")) positionStageMorePopover();
   }
 
   function closeStageAnnotator(): void {
@@ -998,24 +999,27 @@ export function createPreviewStage(context: PreviewStageContext) {
     await context.turns.runAiAgentTurn(prompt);
   }
 
+  function positionStageMorePopover(): void {
+    const anchor = dom.btnStageMore.getBoundingClientRect();
+    const viewport = { width: window.innerWidth, height: window.innerHeight };
+    if (!anchor.width || !anchor.height || anchor.right <= 0 || anchor.left >= viewport.width ||
+        anchor.bottom <= 0 || anchor.top >= viewport.height) {
+      setStageMoreOpen(false);
+      return;
+    }
+    const { width, height } = dom.stageMorePopover.getBoundingClientRect();
+    const layout = computeStageMorePopoverLayout(anchor, { width, height }, viewport);
+    dom.stageMorePopover.style.right = `${layout.right}px`;
+    dom.stageMorePopover.style.top = `${layout.top}px`;
+    dom.stageMorePopover.dataset.placement = layout.placement;
+  }
+
   function setStageMoreOpen(open: boolean): void {
+    dom.btnStageMore.setAttribute("aria-expanded", String(open));
     if (open) {
-      const anchor = dom.btnStageMore.getBoundingClientRect();
-      dom.stageMorePopover.style.left = "auto";
-      dom.stageMorePopover.style.right = `${Math.max(10, Math.round(window.innerWidth - anchor.right))}px`;
-      dom.stageMorePopover.style.bottom = "";
-      dom.stageMorePopover.style.top = `${Math.round(anchor.bottom + 8)}px`;
       dom.stageMorePopover.classList.add("open");
       dom.stageMorePopover.showPopover();
-      const popRect = dom.stageMorePopover.getBoundingClientRect();
-      const layout = computeStageMorePopoverLayout(
-        anchor,
-        { width: popRect.width, height: popRect.height },
-        { width: window.innerWidth, height: window.innerHeight },
-      );
-      dom.stageMorePopover.style.right = `${layout.right}px`;
-      dom.stageMorePopover.style.top = `${layout.top}px`;
-      dom.stageMorePopover.dataset.placement = layout.placement;
+      positionStageMorePopover();
     } else {
       if (dom.stageMorePopover.matches(":popover-open")) {
         dom.stageMorePopover.hidePopover();
@@ -1023,7 +1027,6 @@ export function createPreviewStage(context: PreviewStageContext) {
       dom.stageMorePopover.classList.remove("open");
       delete dom.stageMorePopover.dataset.placement;
     }
-    dom.btnStageMore.setAttribute("aria-expanded", String(open));
   }
 
   function setStageFullscreen(enabled: boolean): void {
@@ -1631,15 +1634,16 @@ export function createPreviewStage(context: PreviewStageContext) {
     }
     const fixedProjectId = snap.project.projectId;
     const fixedSessionId = snap.projectSessionId;
+    const isCurrent = () => !projectState.projectSwitching && projectState.snapshot?.projectSessionId === fixedSessionId;
     stageState.coverCaptureBusy = true;
     shell.updateStatusChrome();
     try {
       const pngDataUrl = await captureStageFreezeUrl();
+      if (!isCurrent()) return;
       if (!pngDataUrl) {
         shell.showToast("未能截取到舞台画面，请确保游戏正在试玩页运行", 3200);
         return;
       }
-      if (projectState.snapshot?.projectSessionId !== fixedSessionId) return;
       await desktop.saveProjectCover({
         projectId: fixedProjectId,
         projectSessionId: fixedSessionId,
@@ -1647,11 +1651,11 @@ export function createPreviewStage(context: PreviewStageContext) {
       });
       await context.projects.refreshManagedProjects();
       if (dom.projectsHubModal.classList.contains("open")) context.projects.renderProjectsHubGrid();
-      if (projectState.snapshot?.projectSessionId === fixedSessionId) {
+      if (isCurrent()) {
         shell.showToast("已更新项目封面（将显示在项目中心）", 3200);
       }
     } catch (err) {
-      shell.showToast(`封面抓拍失败：${err instanceof Error ? err.message : String(err)}`, 3600);
+      if (isCurrent()) shell.showToast(`封面抓拍失败：${err instanceof Error ? err.message : String(err)}`, 3600);
     } finally {
       stageState.coverCaptureBusy = false;
       shell.updateStatusChrome();

@@ -212,8 +212,8 @@
   left: 0;
   z-index: 120;
   pointer-events: none;
-  min-width: 152px;
-  max-width: 256px;
+  min-width: min(152px, calc(100vw - 16px));
+  max-width: min(256px, calc(100vw - 16px));
   padding: 9px 13px;
   border-radius: 11px;
   background: rgba(24, 26, 33, 0.88);
@@ -240,6 +240,10 @@
   opacity: 1;
   visibility: visible;
   transform: translate3d(0, 0, 0) scale(1);
+}
+
+.window.mode-community .pm-rail-hover-card {
+  display: none;
 }
 
 .pm-rail-hover-head {

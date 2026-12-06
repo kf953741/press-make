@@ -5,6 +5,7 @@ import {
   ART_RECIPE_FAMILY_IDS,
   ART_RECIPE_PRESETS,
   type ArtRecipeFamilyId,
+  type EnhancePromptResult,
 } from "@pressmake/protocol";
 import { resolveChromiumBinary } from "./browser.js";
 
@@ -28,10 +29,28 @@ interface UxQaState {
 }
 
 type UxFixtureWindow = typeof window & {
+  pressmakeDesktop: {
+    enhancePrompt(request: { prompt: string }): Promise<EnhancePromptResult>;
+    cancelEnhancePrompt(): Promise<{ cancelled: number }>;
+    pickProjectDirectory(): Promise<{ canceled: false; path: string }>;
+    getProjectState(): Promise<{ project: object; pointers: object }>;
+    openProject(): Promise<object>;
+    captureStageFrame(): Promise<{ dataUrl: string }>;
+    saveProjectCover(request: { pngDataUrl: string }): Promise<{ ok: true; coverDataUrl: string }>;
+  };
   uxQa: UxQaState;
+  waveOneRace: {
+    cancelled: number;
+    savedCovers: number;
+    finishPreparation?: () => void;
+    finishPicker?: () => void;
+    finishCapture?: () => void;
+    finishOpen?: () => void;
+  };
   __PM_WORKBENCH_TEST__: {
     waitForInit(): Promise<void>;
     setActiveTab(tab: "assets" | "game" | "tuning"): void;
+    setUiMode(mode: "creator" | "developer"): void;
   };
 };
 
@@ -1951,12 +1970,26 @@ describe("Workbench Phase 2/3 Studio UX — Real Chromium Regression", () => {
           missing: false,
           coverDataUrl: null,
         },
+        ...Array.from({ length: 6 }, (_, index) => ({
+          projectId: `proj-rail-extra-${index}`,
+          name: `Extra project ${index}`,
+          engineId: "phaser-2d",
+          skeletonId: "blank",
+          workspaceDir: `/tmp/pm-extra-${index}`,
+          updatedAt: new Date(now - 86400_000).toISOString(),
+          previewRev: null,
+          revisionCount: 0,
+          diskBytes: 0,
+          isExternal: false,
+          missing: false,
+          coverDataUrl: null,
+        })),
       ],
     });
 
     // 1. Left rail: template project resolves real <img> cover; blank project renders titanium monogram without SVG clutter
     const railBtns = p.locator("#rail-projects .game-thumb");
-    await expect.poll(() => railBtns.count()).toBe(2);
+    await expect.poll(() => railBtns.count()).toBe(8);
     const tplBtn = railBtns.nth(0);
     const blankBtn = railBtns.nth(1);
     await expect.poll(() => tplBtn.locator("img.rail-proj-cover").count()).toBe(1);
@@ -1979,6 +2012,31 @@ describe("Workbench Phase 2/3 Studio UX — Real Chromium Regression", () => {
     await p.keyboard.press("Escape");
     await expect.poll(() => hoverCard.evaluate((el) => el.classList.contains("is-visible"))).toBe(false);
 
+    await p.setViewportSize({ width: 960, height: 620 });
+    const railTop = p.locator(".rail-top");
+    await railTop.evaluate((node) => { (node as HTMLElement).style.maxHeight = "170px"; });
+    await p.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+    await p.mouse.move(300, 60);
+    await tplBtn.evaluate((node) => (node as HTMLButtonElement).focus({ preventScroll: true }));
+    await expect.poll(() => hoverCard.getAttribute("aria-hidden")).toBe("false");
+    await railTop.evaluate((node) => { node.scrollTop = node.scrollHeight; });
+    expect(await tplBtn.evaluate((node) => node.getBoundingClientRect().bottom <=
+      node.closest(".rail-top")!.getBoundingClientRect().top)).toBe(true);
+    await expect.poll(() => hoverCard.getAttribute("aria-hidden")).toBe("true");
+    await railTop.evaluate((node) => {
+      node.scrollTop = 0;
+      (node as HTMLElement).style.maxHeight = "";
+    });
+
+    await p.mouse.move(300, 60);
+    await tplBtn.hover();
+    await expect.poll(() => hoverCard.getAttribute("aria-hidden")).toBe("false");
+    // Keyboard activation can change mode while the pointer remains over the project.
+    await p.locator("#nav-mode-community").evaluate((node) => (node as HTMLButtonElement).click());
+    await expect.poll(() => hoverCard.getAttribute("aria-hidden")).toBe("true");
+    await p.locator("#nav-mode-create").click();
+    expect(await hoverCard.isVisible()).toBe(false);
+
     // 3. Welcome overlay & New Project Modal Apple Arcade 16:9 borderless poster wall
     const welcomeInputPaddingLeft = await p.locator("#inp-welcome-hero-idea").evaluate((el) =>
       parseFloat(getComputedStyle(el).paddingLeft),
@@ -1986,11 +2044,17 @@ describe("Workbench Phase 2/3 Studio UX — Real Chromium Regression", () => {
     expect(welcomeInputPaddingLeft).toBeGreaterThanOrEqual(12);
     expect(await p.locator("#welcome-quick-templates .welcome-remix-badge").count()).toBe(0);
     expect(await p.locator("#welcome-quick-templates .pm-arcade-blank-card").count()).toBe(1);
+    const noHorizontalOverflow = (node: Element) => node.scrollWidth <= node.clientWidth + 1;
+    expect(await p.locator("#welcome-overlay").evaluate(noHorizontalOverflow)).toBe(true);
+    await p.locator("#btn-theme-toggle").click();
+    await expect.poll(() => p.locator("#appWindow").getAttribute("data-theme")).toBe("light");
+    expect(await p.locator("#welcome-overlay").evaluate(noHorizontalOverflow)).toBe(true);
 
     await p.locator("#btn-welcome-start").click();
     const modal = p.locator("#new-project-modal");
     await expect.poll(() => modal.evaluate((el) => el.classList.contains("open"))).toBe(true);
     const tplCards = modal.locator("#new-proj-template-grid .template-card");
+    expect(await modal.locator(".modal-card-new-proj").evaluate(noHorizontalOverflow)).toBe(true);
     const tplCount = await tplCards.count();
     expect(tplCount).toBeGreaterThanOrEqual(10);
     const loadedImgCount = await modal.locator("#new-proj-template-grid .template-card img.pm-arcade-cover-img").count();
@@ -2021,6 +2085,117 @@ describe("Workbench Phase 2/3 Studio UX — Real Chromium Regression", () => {
 
     expect(pageErrors).toEqual([]);
     expect(consoleErrors).toEqual([]);
+  });
+
+  it("discards pending welcome preparation and custom folders when their surfaces reopen", async () => {
+    const { page: p, pageErrors } = await openStudioUxWorkbench({ hasProject: true, aiReady: true });
+    await p.evaluate(() => {
+      const w = window as UxFixtureWindow;
+      if (!crypto.randomUUID) {
+        Object.defineProperty(crypto, "randomUUID", { value: () => "f3beb8ea-7f58-4856-a19e-28e550cb3a60" });
+      }
+      const pending = w.waveOneRace = { cancelled: 0, savedCovers: 0 } as UxFixtureWindow["waveOneRace"];
+      w.pressmakeDesktop.enhancePrompt = ({ prompt }) => new Promise((resolve) => {
+        pending.finishPreparation = () => resolve({
+          originalPrompt: prompt,
+          enhancedPrompt: "Earlier welcome brief",
+          preparationId: crypto.randomUUID(),
+          engineId: "phaser-2d",
+        });
+      });
+      w.pressmakeDesktop.cancelEnhancePrompt = async () => ({ cancelled: ++pending.cancelled });
+      w.pressmakeDesktop.pickProjectDirectory = () => new Promise((resolve) => {
+        pending.finishPicker = () => resolve({ canceled: false, path: "/fixture/earlier-folder" });
+      });
+      w.__PM_WORKBENCH_TEST__.setUiMode("developer");
+    });
+
+    await p.locator("#btn-rail-home").click();
+    const brief = p.locator("#inp-welcome-hero-idea");
+    const idea = "做一款用影子交换时间的原创谜题";
+    await brief.fill(idea);
+    await brief.press("Enter");
+    await expect.poll(() => p.locator("#btn-welcome-hero-create").textContent()).toBe("取消准备");
+    await p.locator("#btn-welcome-resume").click();
+    await p.locator("#btn-rail-home").click();
+    await p.evaluate(() => (window as UxFixtureWindow).waveOneRace.finishPreparation?.());
+    expect(await p.evaluate(() => (window as UxFixtureWindow).waveOneRace.cancelled)).toBe(1);
+    expect(await p.evaluate(() => (window as UxFixtureWindow).uxQa.createdProjects)).toEqual([]);
+    expect(await brief.inputValue()).toBe(idea);
+
+    const openCustomLocation = async () => {
+      await p.locator("#btn-welcome-new").click();
+      const details = p.locator("#new-proj-loc-details");
+      if (!await details.evaluate((node) => (node as HTMLDetailsElement).open)) {
+        await details.locator("summary").click();
+      }
+      await p.locator("#rad-loc-custom").check();
+    };
+    await openCustomLocation();
+    await p.locator("#inp-new-proj-prompt").fill("Earlier project draft");
+    await p.locator("#btn-pick-new-proj-dir").click();
+    await p.locator("#btn-close-new-proj-modal").click();
+    await openCustomLocation();
+    await p.locator("#inp-new-proj-prompt").fill("Current project draft");
+    await p.evaluate(() => (window as UxFixtureWindow).waveOneRace.finishPicker?.());
+    expect(await p.locator("#inp-new-proj-dir").inputValue()).toBe("");
+    expect(await p.locator("#inp-new-proj-prompt").inputValue()).toBe("Current project draft");
+    expect(pageErrors).toEqual([]);
+  });
+
+  it("keeps a delayed stage capture and composer draft out of the next project", async () => {
+    const copiedProject = {
+      projectId: "ux-proj-1",
+      name: "Copied Game",
+      engineId: "three-3d",
+      skeletonId: "blank",
+      workspaceDir: "/fixture/copied-game",
+      updatedAt: new Date().toISOString(),
+      previewRev: null,
+      revisionCount: 0,
+      diskBytes: 0,
+      isExternal: true,
+      missing: false,
+      coverDataUrl: null,
+    };
+    const { page: p, pageErrors } = await openStudioUxWorkbench({ hasProject: true, managedProjects: [copiedProject] });
+    await p.evaluate(async ({ workspaceDir, name }) => {
+      const w = window as UxFixtureWindow;
+      const pending = w.waveOneRace = { cancelled: 0, savedCovers: 0 } as UxFixtureWindow["waveOneRace"];
+      const prior = await w.pressmakeDesktop.getProjectState();
+      const next = {
+        ...prior,
+        projectSessionId: "ux-next-session",
+        project: { ...prior.project, name, skeletonId: "blank" },
+        workspaceDir,
+        pointers: { ...prior.pointers, previewRev: null },
+        config: null,
+        revisions: [],
+      };
+      w.pressmakeDesktop.captureStageFrame = () => new Promise((resolve) => {
+        pending.finishCapture = () => resolve({ dataUrl: document.createElement("canvas").toDataURL() });
+      });
+      w.pressmakeDesktop.saveProjectCover = async ({ pngDataUrl }) => {
+        pending.savedCovers += 1;
+        return { ok: true, coverDataUrl: pngDataUrl, width: 300, height: 150, bytes: pngDataUrl.length };
+      };
+      w.pressmakeDesktop.openProject = () => new Promise((resolve) => {
+        pending.finishOpen = () => resolve(next);
+      });
+    }, copiedProject);
+
+    await p.locator("#composer-input").fill("Draft for Coastal Kart only");
+    await p.locator("#btn-stage-more").click();
+    await p.locator("#btn-capture-cover").click();
+    await expect.poll(() => p.evaluate(() => Boolean((window as UxFixtureWindow).waveOneRace.finishCapture))).toBe(true);
+    await p.locator("#rail-projects .game-thumb").click();
+    await expect.poll(() => p.evaluate(() => Boolean((window as UxFixtureWindow).waveOneRace.finishOpen))).toBe(true);
+    await p.evaluate(() => (window as UxFixtureWindow).waveOneRace.finishCapture?.());
+    expect(await p.evaluate(() => (window as UxFixtureWindow).waveOneRace.savedCovers)).toBe(0);
+    await p.evaluate(() => (window as UxFixtureWindow).waveOneRace.finishOpen?.());
+    await expect.poll(() => p.locator("#composer-input").inputValue()).toBe("");
+    await expect.poll(() => p.locator("#rail-projects .game-thumb.active").count()).toBe(1);
+    expect(pageErrors).toEqual([]);
   });
 
   it("applies Wave 1B Apple Craft tonal elevation, borderless stream/composer surfaces, frosted stage bars, light-theme parity, and 960px guard", async () => {

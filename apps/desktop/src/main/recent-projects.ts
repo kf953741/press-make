@@ -3,8 +3,21 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
-import { assertNoSymlinkPath, decodePngRgba, encodePngRgba, resizeRgba } from "@pressmake/core";
+import {
+  assertNoSymlinkPath,
+  decodeImageRgba,
+  decodePngRgba,
+  encodePngRgba,
+  isOutsideRoot,
+  MAX_IMAGE_BYTES,
+  probeImageBytes,
+  readRegularFileBounded,
+  resizeRgba,
+  type DecodedRgbaImage,
+  type ProbedImageInfo,
+} from "@pressmake/core";
 import type { ManagedProjectSummary } from "../shared/ipc-contract.js";
+import { PROJECT_COVER_EXTENSIONS, writeProjectCoverFile } from "./project-cover-files.js";
 
 export const KNOWN_TEMPLATE_COVER_FILES: Readonly<Record<string, string>> = {
   "sunlit-cove": "tpl-sunlit-cove.png",
@@ -22,86 +35,49 @@ export const KNOWN_TEMPLATE_COVER_FILES: Readonly<Record<string, string>> = {
   "forward-plus-3d": "tpl-forward-plus-3d.webp",
 };
 
-const MAX_COVER_FILE_BYTES = 16 * 1024 * 1024;
-const MAX_COVER_DATA_URL_BYTES = 192 * 1024;
+const MAX_INLINE_COVER_BYTES = 192 * 1024;
 const MAX_PERSISTED_PNG_BYTES = 190 * 1024;
 const MIN_CUSTOM_BACKDROP_WIDTH = 240;
+const COVER_PROBE_OPTIONS = { maxDimension: 4096, maxPixels: 4 * 1024 * 1024, stillOnly: true };
 
-type CoverFormat = "png" | "jpeg" | "webp";
-
-interface DecodedCoverCandidate {
-  format: CoverFormat;
-  mime: string;
+interface CoverCandidate {
+  extension: ProbedImageInfo["extension"];
   buffer: Buffer;
   dataUrl: string;
-  width: number | null;
+  width: number;
 }
 
 const THIS_DIR = path.dirname(fileURLToPath(import.meta.url));
+const BUNDLED_MEDIA_DIR = path.resolve(THIS_DIR, "../renderer/media");
+const IN_APP_ASAR = Boolean(process.versions.electron) && path.basename(path.dirname(THIS_DIR)) === "app.asar";
 
 function getDefaultTemplateMediaDirs(): string[] {
   const dirs = [
-    path.resolve(THIS_DIR, "../renderer/media"),
+    BUNDLED_MEDIA_DIR,
     path.resolve(THIS_DIR, "../../../workbench/dist/media"),
     path.resolve(THIS_DIR, "../../../workbench/src/media"),
     path.resolve(THIS_DIR, "../../../workbench/src/rail-templates-craft/covers"),
   ];
   const resourcesPath = (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath;
   if (typeof resourcesPath === "string" && resourcesPath.trim().length > 0) {
-    dirs.unshift(
-      path.join(resourcesPath, "renderer", "media"),
-      path.join(resourcesPath, "app.asar", "renderer", "media"),
-    );
+    dirs.unshift(path.join(resourcesPath, "renderer", "media"));
   }
   return dirs;
 }
 
-function detectImageFormat(buf: Buffer): { format: CoverFormat; mime: string; width: number | null } | null {
-  if (buf.length >= 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) {
-    const width = buf.length >= 24 ? buf.readUInt32BE(16) : null;
-    return { format: "png", mime: "image/png", width };
-  }
-  if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
-    return { format: "jpeg", mime: "image/jpeg", width: null };
-  }
-  if (
-    buf.length >= 12 &&
-    buf.toString("ascii", 0, 4) === "RIFF" &&
-    buf.toString("ascii", 8, 12) === "WEBP"
-  ) {
-    let width: number | null = null;
-    if (buf.length >= 30 && buf.toString("ascii", 12, 16) === "VP8X") {
-      width = 1 + buf.readUIntLE(24, 3);
-    } else if (buf.length >= 30 && buf.toString("ascii", 12, 16) === "VP8 ") {
-      width = buf.readUInt16LE(26) & 0x3fff;
-    } else if (buf.length >= 25 && buf.toString("ascii", 12, 16) === "VP8L") {
-      const bits = buf.readUInt32LE(21);
-      width = (bits & 0x3fff) + 1;
-    }
-    return { format: "webp", mime: "image/webp", width };
+function encodeCoverThumbnail(decoded: DecodedRgbaImage): Buffer | null {
+  const longestSide = Math.max(decoded.width, decoded.height);
+  let previousRatio = 0;
+  for (const side of [480, 384, 320, 240, 192]) {
+    const ratio = Math.min(1, side / longestSide);
+    if (ratio === previousRatio) continue;
+    previousRatio = ratio;
+    const width = Math.max(1, Math.round(decoded.width * ratio));
+    const height = Math.max(1, Math.round(decoded.height * ratio));
+    const png = encodePngRgba(ratio === 1 ? decoded : resizeRgba(decoded, width, height, "bilinear"));
+    if (png.byteLength <= MAX_PERSISTED_PNG_BYTES) return png;
   }
   return null;
-}
-
-function tryDownscalePngPureNode(buf: Buffer): { buffer: Buffer; format: "png"; mime: "image/png" } | null {
-  try {
-    const decoded = decodePngRgba(buf);
-    for (const side of [480, 384, 320, 240, 192]) {
-      const ratio = Math.min(1, side / Math.max(decoded.width, decoded.height));
-      const width = Math.max(1, Math.round(decoded.width * ratio));
-      const height = Math.max(1, Math.round(decoded.height * ratio));
-      const out =
-        ratio === 1 && buf.byteLength <= MAX_PERSISTED_PNG_BYTES
-          ? buf
-          : encodePngRgba(ratio === 1 ? decoded : resizeRgba(decoded, width, height, "bilinear"));
-      if (out.byteLength <= MAX_PERSISTED_PNG_BYTES) {
-        return { buffer: out, format: "png", mime: "image/png" };
-      }
-    }
-    return null;
-  } catch {
-    return null;
-  }
 }
 
 export interface RecentProjectRecord {
@@ -125,7 +101,7 @@ function normKey(p: string): string {
 
 function isInsideDir(parent: string, child: string): boolean {
   const rel = path.relative(normKey(parent), normKey(child));
-  return rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel);
+  return rel !== "" && !isOutsideRoot(rel);
 }
 
 export class RecentProjectsStore {
@@ -250,148 +226,103 @@ function readLedgerQuickStats(
   }
 }
 
-async function tryDownscaleCoverWithElectron(
-  buf: Buffer,
-  preferPng = false,
-): Promise<{ buffer: Buffer; format: CoverFormat; mime: string } | null> {
+async function tryResizeCoverWithElectron(buf: Buffer): Promise<Buffer | null> {
+  if (!process.versions.electron) return null;
   try {
-    const electronMod = (await import("electron")) as {
-      nativeImage?: {
-        createFromBuffer(buffer: Buffer): {
-          isEmpty(): boolean;
-          getSize(): { width: number; height: number };
-          resize(options: { width?: number; height?: number; quality?: "good" | "better" | "best" }): {
-            toJPEG(quality: number): Buffer;
-            toPNG(): Buffer;
-          };
-          toJPEG(quality: number): Buffer;
-          toPNG(): Buffer;
-        };
-      };
-    };
-    const nativeImage = electronMod?.nativeImage;
-    if (!nativeImage || typeof nativeImage.createFromBuffer !== "function") return null;
-    const img = nativeImage.createFromBuffer(buf);
-    if (!img || img.isEmpty()) return null;
-    const { width } = img.getSize();
-    const resized = width > 360 ? img.resize({ width: 360, quality: "better" }) : img;
-    if (preferPng && typeof resized.toPNG === "function") {
+    const { nativeImage } = await import("electron");
+    const image = nativeImage.createFromBuffer(buf);
+    if (image.isEmpty()) return null;
+    const { width, height } = image.getSize();
+    for (const side of [360, 240, 192]) {
+      const ratio = Math.min(1, side / Math.max(width, height));
+      const resized = ratio === 1 ? image : image.resize({
+        width: Math.max(1, Math.round(width * ratio)),
+        height: Math.max(1, Math.round(height * ratio)),
+        quality: "better",
+      });
       const png = resized.toPNG();
-      if (png && png.length > 0 && png.length <= MAX_PERSISTED_PNG_BYTES) {
-        return { buffer: png, format: "png", mime: "image/png" };
-      }
+      if (png.length > 0 && png.length <= MAX_PERSISTED_PNG_BYTES) return png;
     }
-    const jpeg = resized.toJPEG(82);
-    if (!jpeg || jpeg.length === 0 || jpeg.length > MAX_COVER_DATA_URL_BYTES) return null;
-    return { buffer: jpeg, format: "jpeg", mime: "image/jpeg" };
+    return null;
   } catch {
     return null;
   }
 }
 
-async function readSafeImageCandidate(file: string): Promise<DecodedCoverCandidate | null> {
+async function tryEncodeCoverThumbnail(buf: Buffer, meta: ProbedImageInfo): Promise<Buffer | null> {
   try {
-    await assertNoSymlinkPath(file, { leaf: "file" });
-    const st = await lstat(file);
-    if (!st.isFile() || st.size <= 0 || st.size > MAX_COVER_FILE_BYTES) return null;
-    const buf = await readFile(file);
-    const meta = detectImageFormat(buf);
-    if (!meta) return null;
-    if (buf.byteLength <= MAX_COVER_DATA_URL_BYTES) {
-      return {
-        format: meta.format,
-        mime: meta.mime,
-        buffer: buf,
-        dataUrl: `data:${meta.mime};base64,${buf.toString("base64")}`,
-        width: meta.width,
-      };
+    const image = meta.extension === ".png" ? decodePngRgba(buf) : decodeImageRgba(buf);
+    const thumbnail = encodeCoverThumbnail(image);
+    if (thumbnail) return thumbnail;
+  } catch {
+    // Interlaced or 16-bit PNGs require Electron's raster decoder.
+  }
+  return meta.extension === ".png" ? tryResizeCoverWithElectron(buf) : null;
+}
+
+async function readSafeImageCandidate(file: string, bundledInAsar = false): Promise<CoverCandidate | null> {
+  try {
+    let buf: Buffer;
+    if (bundledInAsar) {
+      // Electron's virtual ASAR entries have no matching real file-handle identity.
+      await assertNoSymlinkPath(file, { leaf: "file" });
+      const st = await lstat(file);
+      if (!st.isFile() || st.size > MAX_IMAGE_BYTES) return null;
+      buf = await readFile(file);
+    } else {
+      buf = await readRegularFileBounded(file, MAX_IMAGE_BYTES);
     }
-    const downscaled =
-      (meta.format === "png" ? tryDownscalePngPureNode(buf) : null) ??
-      (await tryDownscaleCoverWithElectron(buf, meta.format === "png"));
-    if (!downscaled) return null;
-    return {
-      format: downscaled.format,
-      mime: downscaled.mime,
-      buffer: downscaled.buffer,
-      dataUrl: `data:${downscaled.mime};base64,${downscaled.buffer.toString("base64")}`,
-      width: meta.width,
-    };
+    const meta = probeImageBytes(buf, COVER_PROBE_OPTIONS);
+    let { extension, mediaType } = meta;
+    if (buf.byteLength > (extension === ".png" ? MAX_PERSISTED_PNG_BYTES : MAX_INLINE_COVER_BYTES)) {
+      const thumbnail = await tryEncodeCoverThumbnail(buf, meta);
+      if (!thumbnail) return null;
+      buf = thumbnail;
+      extension = ".png";
+      mediaType = "image/png";
+    } else if (extension === ".jpg") {
+      // The JPEG probe checks the container. The decoder also checks the scan data.
+      decodeImageRgba(buf);
+    }
+    return { extension, buffer: buf, dataUrl: `data:${mediaType};base64,${buf.toString("base64")}`, width: meta.width };
   } catch {
     return null;
   }
 }
 
-async function hasExistingPersistedCover(metaDir: string): Promise<boolean> {
-  for (const name of ["cover.png", "cover.webp", "cover.jpg"]) {
-    try {
-      const st = await lstat(path.join(metaDir, name));
-      if (st.isFile() && st.size > 0) return true;
-    } catch {
-      // missing
-    }
-  }
-  return false;
-}
-
-async function persistCoverThumbnail(projectDir: string, candidate: DecodedCoverCandidate): Promise<void> {
+async function persistCoverThumbnail(projectDir: string, candidate: CoverCandidate): Promise<void> {
   try {
-    const metaDir = path.join(path.resolve(projectDir), ".pressmake");
-    await assertNoSymlinkPath(metaDir, { leaf: "directory" });
-    const realMetaDir = await realpath(metaDir);
-    if (await hasExistingPersistedCover(realMetaDir)) return;
-
-    let writeBuf = candidate.buffer;
-    let ext: "png" | "webp" | "jpg" =
-      candidate.format === "png" ? "png" : candidate.format === "webp" ? "webp" : "jpg";
-
-    if (candidate.format !== "png") {
-      const pngConverted = await tryDownscaleCoverWithElectron(candidate.buffer, true);
-      if (pngConverted && pngConverted.format === "png") {
-        writeBuf = pngConverted.buffer;
-        ext = "png";
+    let { extension, buffer } = candidate;
+    if (extension === ".jpg") {
+      // Also make custom JPEG artwork available to the publisher, which consumes cover.png.
+      const png = await tryResizeCoverWithElectron(buffer);
+      if (png) {
+        buffer = png;
+        extension = ".png";
       }
-    } else if (writeBuf.byteLength > MAX_PERSISTED_PNG_BYTES) {
-      const downscaled = tryDownscalePngPureNode(writeBuf);
-      if (!downscaled) return;
-      writeBuf = downscaled.buffer;
     }
-
-    const targetPath = path.join(realMetaDir, `cover.${ext}`);
-    await assertNoSymlinkPath(targetPath, { leaf: "file", allowMissing: true });
-    const tmpPath = path.join(realMetaDir, `.cover-auto-${randomUUID()}.tmp`);
-    try {
-      await writeFile(tmpPath, writeBuf);
-      if (await hasExistingPersistedCover(realMetaDir)) {
-        await unlink(tmpPath).catch(() => {});
-        return;
-      }
-      await rename(tmpPath, targetPath);
-    } catch {
-      await unlink(tmpPath).catch(() => {});
-    }
+    await writeProjectCoverFile(projectDir, extension, buffer, { onlyIfMissing: true });
   } catch {
-    // Best-effort cache persistence; never fail project listing on read-only or symlinked dirs.
+    // A cache failure must not prevent the project from appearing in the rail.
   }
 }
 
 async function findTemplateCoverCandidate(
   skeletonId: string | undefined,
   templateMediaDirs: readonly string[],
-): Promise<DecodedCoverCandidate | null> {
+): Promise<CoverCandidate | null> {
   const key = typeof skeletonId === "string" ? skeletonId.trim() : "";
-  if (!key || key === "blank") return null;
+  if (!Object.hasOwn(KNOWN_TEMPLATE_COVER_FILES, key)) return null;
   const filename = KNOWN_TEMPLATE_COVER_FILES[key];
   if (!filename) return null;
   for (const dir of templateMediaDirs) {
-    const candidate = await readSafeImageCandidate(path.join(dir, filename));
+    const candidate = await readSafeImageCandidate(path.join(dir, filename), IN_APP_ASAR && dir === BUNDLED_MEDIA_DIR);
     if (candidate) return candidate;
   }
   return null;
 }
 
-async function findGenericAssetCover(projectDir: string): Promise<DecodedCoverCandidate | null> {
-  const assetsDir = path.join(projectDir, "assets");
+async function findGenericAssetCover(assetsDir: string): Promise<CoverCandidate | null> {
   const namedFallbacks = [
     "title-backdrop.png",
     "title-backdrop.webp",
@@ -420,7 +351,7 @@ async function findGenericAssetCover(projectDir: string): Promise<DecodedCoverCa
       if (!/\.(png|webp|jpe?g)$/i.test(ent.name)) continue;
       const full = path.join(assetsDir, ent.name);
       const st = await lstat(full).catch(() => null);
-      if (st && st.isFile() && st.size > 0 && st.size <= MAX_COVER_FILE_BYTES) {
+      if (st && st.isFile() && st.size > 0 && st.size <= MAX_IMAGE_BYTES) {
         imageFiles.push({ full, size: st.size });
       }
     }
@@ -445,57 +376,35 @@ export async function resolveProjectCoverDataUrl(
   projectDir: string,
   options: ResolveProjectCoverOptions = {},
 ): Promise<string | null> {
+  projectDir = path.resolve(projectDir);
+  try {
+    await assertNoSymlinkPath(projectDir, { leaf: "directory" });
+  } catch {
+    return null;
+  }
   // 1. Persisted cover inside `.pressmake/` always takes absolute priority.
-  const explicitCovers = [
-    path.join(projectDir, ".pressmake", "cover.png"),
-    path.join(projectDir, ".pressmake", "cover.webp"),
-    path.join(projectDir, ".pressmake", "cover.jpg"),
-  ];
-  for (const file of explicitCovers) {
-    const found = await readSafeImageCandidate(file);
+  for (const extension of PROJECT_COVER_EXTENSIONS) {
+    const found = await readSafeImageCandidate(path.join(projectDir, ".pressmake", `cover${extension}`));
     if (found) return found.dataUrl;
   }
 
   const persist = options.persistThumbnail !== false;
-  const knownTemplateKey =
-    typeof options.skeletonId === "string" &&
-    options.skeletonId.trim().length > 0 &&
-    options.skeletonId.trim() !== "blank" &&
-    Object.prototype.hasOwnProperty.call(KNOWN_TEMPLATE_COVER_FILES, options.skeletonId.trim());
+  const knownTemplateKey = Object.hasOwn(KNOWN_TEMPLATE_COVER_FILES, options.skeletonId?.trim() ?? "");
+  const assetsDir = path.join(projectDir, "assets");
+  const hasLocalAssets = await assertNoSymlinkPath(assetsDir, { leaf: "directory" }).then(() => true, () => false);
 
   // 2. Custom / high-res cover or title backdrop artwork inside `assets/`.
-  const backdropCandidates = [
-    path.join(projectDir, "assets", "cover.png"),
-    path.join(projectDir, "assets", "cover.webp"),
-    path.join(projectDir, "assets", "cover.jpg"),
-    path.join(projectDir, "assets", "poster.png"),
-    path.join(projectDir, "assets", "poster.webp"),
-    path.join(projectDir, "assets", "poster.jpg"),
-    path.join(projectDir, "assets", "title-backdrop.png"),
-    path.join(projectDir, "assets", "title-backdrop.webp"),
-    path.join(projectDir, "assets", "title-backdrop.jpg"),
-    path.join(projectDir, "assets", "backdrop.png"),
-    path.join(projectDir, "assets", "backdrop.webp"),
-    path.join(projectDir, "assets", "backdrop.jpg"),
-    path.join(projectDir, "assets", "thumbnail.png"),
-    path.join(projectDir, "assets", "thumbnail.webp"),
-    path.join(projectDir, "assets", "thumbnail.jpg"),
-    path.join(projectDir, "assets", "key-art.png"),
-    path.join(projectDir, "assets", "key-art.webp"),
-    path.join(projectDir, "assets", "key-art.jpg"),
-  ];
-  for (const file of backdropCandidates) {
-    const found = await readSafeImageCandidate(file);
-    if (!found) continue;
-    // Skip tiny built-in template placeholder backdrops (128x72 / 160x90) when a crisp 720x405 template cover exists.
-    const isTinyTemplatePlaceholder =
-      knownTemplateKey &&
-      path.basename(file).startsWith("title-backdrop.") &&
-      found.width !== null &&
-      found.width < MIN_CUSTOM_BACKDROP_WIDTH;
-    if (isTinyTemplatePlaceholder) continue;
-    if (persist) await persistCoverThumbnail(projectDir, found);
-    return found.dataUrl;
+  if (hasLocalAssets) {
+    for (const stem of ["cover", "poster", "title-backdrop", "backdrop", "thumbnail", "key-art"]) {
+      for (const extension of PROJECT_COVER_EXTENSIONS) {
+        const found = await readSafeImageCandidate(path.join(assetsDir, stem + extension));
+        if (!found) continue;
+        // Prefer the bundled cover over an engine's low-resolution placeholder.
+        if (knownTemplateKey && stem === "title-backdrop" && found.width < MIN_CUSTOM_BACKDROP_WIDTH) continue;
+        if (persist) await persistCoverThumbnail(projectDir, found);
+        return found.dataUrl;
+      }
+    }
   }
 
   // 3. Built-in known template 16:9 artwork matched by `skeletonId` (never applied to blank projects).
@@ -507,7 +416,7 @@ export async function resolveProjectCoverDataUrl(
   }
 
   // 4. Fallback to any remaining project hero/asset cover image inside `assets/`.
-  const assetFallback = await findGenericAssetCover(projectDir);
+  const assetFallback = hasLocalAssets ? await findGenericAssetCover(assetsDir) : null;
   if (assetFallback) {
     if (persist) await persistCoverThumbnail(projectDir, assetFallback);
     return assetFallback.dataUrl;
@@ -523,10 +432,14 @@ async function inspectProjectDir(
 ): Promise<ManagedProjectSummary | null> {
   const projJsonPath = path.join(dir, ".pressmake", "project.json");
   try {
-    await assertNoSymlinkPath(projJsonPath, { leaf: "file" });
+    await assertNoSymlinkPath(dir, { leaf: "directory" });
+    const directory = await lstat(dir, { bigint: true });
+    const canonicalDir = await realpath(dir);
+    const canonical = await lstat(canonicalDir, { bigint: true });
+    if (!directory.isDirectory() || canonical.dev !== directory.dev || canonical.ino !== directory.ino) return null;
+    const raw = await readRegularFileBounded(projJsonPath, 256 * 1024);
     const st = await lstat(projJsonPath);
-    if (!st.isFile() || st.size > 256 * 1024) return null;
-    const parsed = JSON.parse(await readFile(projJsonPath, "utf8")) as {
+    const parsed = JSON.parse(raw.toString("utf8")) as {
       projectId?: string;
       name?: string;
       engineId?: string;
@@ -535,7 +448,6 @@ async function inspectProjectDir(
       createdAt?: string;
     };
     if (typeof parsed.projectId !== "string" || typeof parsed.name !== "string") return null;
-    const canonicalDir = await realpath(dir);
     const ledgerPath = path.join(canonicalDir, ".pressmake", "ledger.sqlite");
     let ledgerStats: { name?: string; previewRev: number | null; revisionCount: number; updatedAt?: string } = {
       previewRev: null,

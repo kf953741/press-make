@@ -1188,6 +1188,7 @@ html[data-ui-mode="creator"] .chat-pane > .pane-header {
 /* Frosted Stage More Popover & Stage Overlay Chips / Drawers */
 .popover.stage-more-popover {
   width: min(184px, calc(100vw - 24px));
+  max-height: min(420px, calc(100dvh - 20px));
   padding: 5px;
   gap: 2px;
   border-radius: 12px;
@@ -1211,6 +1212,7 @@ html[data-ui-mode="creator"] .chat-pane > .pane-header {
 }
 
 .stage-more-popover .quiet-btn {
+  flex-shrink: 0;
   min-height: 29px;
   height: 29px;
   padding-inline: 9px;

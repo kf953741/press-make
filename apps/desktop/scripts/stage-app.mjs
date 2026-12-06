@@ -7,6 +7,7 @@ import { build } from "esbuild";
 import { runDesktopReleaseCheck } from "../dist/main/release-check.js";
 import { buildWindowsDriveHelper } from "../../../packages/core/scripts/build-win-drive-helper.mjs";
 import { buildWindowsGodotSandbox } from "../../../packages/engines/godot-4/scripts/build-win-godot-sandbox.mjs";
+import { assertBuiltWorkbenchAssets } from "../../workbench/scripts/build.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const desktopDir = path.resolve(__dirname, "..");
@@ -212,13 +213,13 @@ await Promise.all([
 
 // 2. Copy static Quiet Workbench renderer (`apps/workbench/dist`)
 const workbenchDistDir = path.join(repoRoot, "apps", "workbench", "dist");
-if (!existsSync(path.join(workbenchDistDir, "index.html")) || !existsSync(path.join(workbenchDistDir, "glb-webgl.js"))) {
-  throw new Error(`Missing built Quiet Workbench renderer (index.html / glb-webgl.js) at ${workbenchDistDir}; run pnpm build first`);
-}
-await cp(workbenchDistDir, path.join(stageDir, "renderer"), {
+const rendererDir = path.join(stageDir, "renderer");
+await assertBuiltWorkbenchAssets(workbenchDistDir);
+await cp(workbenchDistDir, rendererDir, {
   recursive: true,
   dereference: true,
 });
+await assertBuiltWorkbenchAssets(rendererDir);
 
 // 3. Stage unpacked `pressmake-runtime` resources (Phaser 2D, Three.js 3D, Godot 4 templates/skills/libs — ZERO symlinks!)
 await cp(path.join(phaserPkgDir, "templates"), path.join(extraRuntimeDir, "templates"), {

@@ -13,6 +13,7 @@ import {
 import { BUILTIN_PROVIDER_IDS } from "@pressmake/agent";
 import { AiEngineModeSchema } from "@pressmake/protocol";
 import { buildDeterministicZip } from "@pressmake/studio-host/main";
+import { writeProjectCoverFile } from "./project-cover-files.js";
 
 export const MAX_COVER_PNG_INPUT_BYTES = 12 * 1024 * 1024;
 export const MAX_COVER_PNG_OUTPUT_BYTES = 190 * 1024; // safely under recent-projects.ts 192 KiB cap
@@ -49,33 +50,7 @@ export function processProjectCoverPng(pngDataUrl: string): {
 }
 
 export async function writeProjectCoverAtomic(projectDir: string, pngBuffer: Buffer): Promise<string> {
-  const metaDir = path.join(path.resolve(projectDir), ".pressmake");
-  await assertNoSymlinkPath(metaDir, { leaf: "directory" });
-  const realMetaDir = await realpath(metaDir);
-  const dirIdentity = await lstat(realMetaDir, { bigint: true });
-  const targetPath = path.join(realMetaDir, "cover.png");
-  await assertNoSymlinkPath(targetPath, { leaf: "file", allowMissing: true });
-  const tmpPath = path.join(realMetaDir, `.cover-${randomUUID()}.tmp`);
-  try {
-    const fh = await open(tmpPath, "wx");
-    try {
-      await fh.writeFile(pngBuffer);
-      await fh.sync();
-    } finally {
-      await fh.close();
-    }
-    await assertNoSymlinkPath(realMetaDir, { leaf: "directory" });
-    await assertNoSymlinkPath(targetPath, { leaf: "file", allowMissing: true });
-    const currentDir = await lstat(realMetaDir, { bigint: true });
-    if (!currentDir.isDirectory() || currentDir.dev !== dirIdentity.dev || currentDir.ino !== dirIdentity.ino) {
-      throw new Error("Project metadata directory changed while writing cover");
-    }
-    await renameWithWindowsRetry(tmpPath, targetPath);
-  } catch (err) {
-    await rm(tmpPath, { force: true }).catch(() => {});
-    throw err;
-  }
-  return targetPath;
+  return writeProjectCoverFile(projectDir, ".png", pngBuffer);
 }
 
 export function verifyAndDecodeStageClipWebm(bytesBase64: string): Buffer {

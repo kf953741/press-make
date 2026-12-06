@@ -5,7 +5,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { assembleHtmlEntry, watchPartialsTree } from "./build.mjs";
+import { assembleHtmlEntry, assertBuiltWorkbenchAssets, watchPartialsTree } from "./build.mjs";
 
 const exec = promisify(execFile);
 const script = fileURLToPath(new URL("./build.mjs", import.meta.url));
@@ -50,6 +50,11 @@ it("builds production Workbench without sourcemaps, removes prior dev maps, and 
   expect(appBundle).not.toContain("GLTFLoader");
   expect(appBundle).not.toContain("RoomEnvironment");
   expect(webglBundle).toContain("__PRESSMAKE_GLB_WEBGL__");
+  await assertBuiltWorkbenchAssets(outDir);
+  await rm(path.join(outDir, "media", "tpl-cozy-garden.webp"));
+  await expect(assertBuiltWorkbenchAssets(outDir)).rejects.toThrow(/tpl-cozy-garden\.webp/);
+  await rm(path.join(outDir, "creator-craft", "creator-craft.css"));
+  await expect(assertBuiltWorkbenchAssets(outDir)).rejects.toThrow(/creator-craft\.css/);
 });
 
 it("builds the dev Workbench with linked external sourcemaps for both bundles", async () => {

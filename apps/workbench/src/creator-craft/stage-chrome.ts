@@ -56,27 +56,12 @@ export function computeStageMorePopoverLayout(
 
   const spaceBelow = viewport.height - anchor.bottom - safeMargin;
   const spaceAbove = anchor.top - safeMargin;
-
-  if (popover.height + safeGap <= spaceAbove && popover.height + safeGap > spaceBelow) {
-    return {
-      top: Math.max(safeMargin, Math.round(anchor.top - popover.height - safeGap)),
-      right: Math.round(right),
-      placement: "above",
-    };
-  }
-
-  if (popover.height + safeGap > spaceBelow && spaceAbove >= spaceBelow) {
-    return {
-      top: Math.max(safeMargin, Math.round(anchor.top - popover.height - safeGap)),
-      right: Math.round(right),
-      placement: "above",
-    };
-  }
-
+  const above = popover.height + safeGap > spaceBelow && spaceAbove >= spaceBelow;
+  const desiredTop = above ? anchor.top - popover.height - safeGap : anchor.bottom + safeGap;
   const maxTop = Math.max(safeMargin, viewport.height - popover.height - safeMargin);
   return {
-    top: Math.round(Math.min(anchor.bottom + safeGap, maxTop)),
-    right: Math.round(right),
-    placement: "below",
+    top: Math.min(Math.max(safeMargin, Math.round(desiredTop)), Math.floor(maxTop)),
+    right: Math.floor(right),
+    placement: above ? "above" : "below",
   };
 }

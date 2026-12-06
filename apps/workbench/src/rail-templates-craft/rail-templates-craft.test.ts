@@ -142,6 +142,7 @@ describe("Wave 1A: rail-templates-craft unit contracts", () => {
     }
     expect(resolveTemplateCoverImage({ skeletonId: "blank" })).toBeNull();
     expect(resolveTemplateCoverImage({ skeletonId: "custom-unmapped" })).toBeNull();
+    expect(resolveTemplateCoverImage({ skeletonId: "constructor" })).toBeNull();
   });
 
   it("resolves project covers with explicit cover priority and template fallback while keeping blank projects clean", () => {
@@ -163,6 +164,15 @@ describe("Wave 1A: rail-templates-craft unit contracts", () => {
         skeletonId: "blank",
       }),
     ).toBeNull();
+    expect(resolveProjectCoverUrl({
+      coverDataUrl: "data:image/svg+xml;base64,PHN2Zy8+",
+      previewImage: "./media/../other.png",
+      skeletonId: "sunlit-cove",
+    })).toBe("./media/tpl-sunlit-cove.png");
+    expect(resolveTemplateCoverImage({
+      skeletonId: "sunlit-cove",
+      coverImage: "https://images.example.test/art.png",
+    })).toBe("./media/tpl-sunlit-cove.png");
     expect(engineShortDimensionLabel("three-3d")).toBe("3D");
     expect(engineShortDimensionLabel("phaser-2d")).toBe("2D");
     expect(engineShortDimensionLabel("godot-4")).toBe("Godot");

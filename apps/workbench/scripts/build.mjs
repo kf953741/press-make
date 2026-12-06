@@ -1,5 +1,5 @@
 import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, watch as watchDirectory } from "node:fs";
-import { copyFile, cp, mkdir, rm, writeFile } from "node:fs/promises";
+import { copyFile, cp, lstat, mkdir, readdir, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
@@ -9,6 +9,7 @@ const scriptPath = fileURLToPath(import.meta.url);
 const pkgDir = path.resolve(path.dirname(scriptPath), "..");
 const srcDir = path.join(pkgDir, "src");
 const partialsDir = path.join(srcDir, "partials");
+const craftCoversSrc = path.join(srcDir, "rail-templates-craft", "covers");
 const distDir = path.join(pkgDir, "dist");
 const staticFiles = [
   "index.html",
@@ -234,9 +235,32 @@ async function copyStaticFiles(outDir, files = staticFiles) {
   if (existsSync(mediaSrc)) {
     await cp(mediaSrc, path.join(outDir, "media"), { recursive: true, force: true });
   }
-  const craftCoversSrc = path.join(srcDir, "rail-templates-craft", "covers");
-  if (existsSync(craftCoversSrc)) {
-    await cp(craftCoversSrc, path.join(outDir, "media"), { recursive: true, force: true });
+  const mediaOut = path.join(outDir, "media");
+  await mkdir(mediaOut, { recursive: true });
+  await Promise.all((await listCraftCovers()).map((name) =>
+    copyFile(path.join(craftCoversSrc, name), path.join(mediaOut, name))));
+}
+
+async function listCraftCovers() {
+  const covers = (await readdir(craftCoversSrc)).filter((name) => name.endsWith(".webp"));
+  if (covers.length === 0) throw new Error("Missing Wave 1 template cover sources");
+  return covers;
+}
+
+export async function assertBuiltWorkbenchAssets(outDir) {
+  const coverFiles = (await listCraftCovers()).map((name) => path.join("media", name));
+  // Match actual entry names as the ASAR renderer's URLs retain their case on every platform.
+  const filesByDir = new Map();
+  for (const file of [...staticFiles, ...bundleOutputs, ...coverFiles]) {
+    const missing = () => new Error(`Missing or empty Workbench asset ${file} in ${outDir}; run pnpm build first`);
+    let current = outDir;
+    for (const segment of path.normalize(file).split(path.sep)) {
+      if (!filesByDir.has(current)) filesByDir.set(current, await readdir(current).catch(() => []));
+      if (!filesByDir.get(current).includes(segment)) throw missing();
+      current = path.join(current, segment);
+    }
+    const st = await lstat(current);
+    if (!st.isFile() || st.size === 0) throw missing();
   }
 }
 

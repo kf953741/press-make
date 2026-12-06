@@ -1,7 +1,8 @@
-import { mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { linkSync } from "node:fs";
+import { mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, truncate, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { encodePngRgba } from "@pressmake/core";
 import { CANONICAL_TEMPLATE_CATALOG } from "@pressmake/protocol";
 import {
@@ -10,6 +11,12 @@ import {
   listAllProjects,
   resolveProjectCoverDataUrl,
 } from "./recent-projects.js";
+import { writeProjectCoverFile } from "./project-cover-files.js";
+
+vi.mock("node:fs", async (importOriginal) => {
+  const fs = await importOriginal<typeof import("node:fs")>();
+  return { ...fs, linkSync: vi.fn(fs.linkSync) };
+});
 
 function makeSolidPng(width: number, height: number, r: number, g: number, b: number): Buffer {
   const rgba = new Uint8Array(width * height * 4);
@@ -143,5 +150,78 @@ describe("recent-projects cover resolution & thumbnail persistence", () => {
     });
     // Symlinked .pressmake/cover.png must be rejected; safe asset fallback is returned instead.
     expect(url).toBe(`data:image/png;base64,${generatedScene.toString("base64")}`);
+  });
+
+  it("skips damaged and oversized explicit covers before returning safe project artwork", async () => {
+    const projectDir = path.join(root, "fallback");
+    const metaDir = path.join(projectDir, ".pressmake");
+    const assetsDir = path.join(projectDir, "assets");
+    await mkdir(metaDir, { recursive: true });
+    await mkdir(assetsDir);
+    const image = makeSolidPng(320, 180, 140, 190, 210);
+    const cover = path.join(metaDir, "cover.png");
+    const options = { skeletonId: "constructor", templateMediaDirs: [mediaDir] };
+
+    await writeFile(cover, image.subarray(0, image.length - 12));
+    expect(await resolveProjectCoverDataUrl(projectDir, options)).toBeNull();
+
+    await writeFile(cover, image);
+    await truncate(cover, 16 * 1024 * 1024 + 1);
+    await writeFile(path.join(assetsDir, "poster.png"), image);
+    expect(await resolveProjectCoverDataUrl(projectDir, options)).toBe(`data:image/png;base64,${image.toString("base64")}`);
+    expect((await stat(cover)).size).toBe(16 * 1024 * 1024 + 1);
+  });
+
+  it("refuses linked project, asset and metadata directories for cover IO", async () => {
+    const projectDir = path.join(root, "project");
+    const linkedProject = path.join(root, "linked-project");
+    const outside = path.join(root, "unrelated");
+    const image = makeSolidPng(320, 180, 100, 185, 230);
+    const directoryLink = process.platform === "win32" ? "junction" : "dir";
+    await mkdir(projectDir);
+    await mkdir(outside);
+    await writeFile(path.join(outside, "cover.png"), image);
+    await writeFile(path.join(mediaDir, "tpl-sunlit-cove.png"), image);
+    await symlink(outside, path.join(projectDir, "assets"), directoryLink);
+    await symlink(outside, path.join(projectDir, ".pressmake"), directoryLink);
+    await symlink(projectDir, linkedProject, directoryLink);
+
+    const options = { templateMediaDirs: [mediaDir] };
+    expect(await resolveProjectCoverDataUrl(projectDir, options)).toBeNull();
+    expect(await resolveProjectCoverDataUrl(linkedProject, { ...options, skeletonId: "sunlit-cove" })).toBeNull();
+    expect(await resolveProjectCoverDataUrl(projectDir, { ...options, skeletonId: "sunlit-cove" })).toMatch(/^data:image\/png;base64,/);
+    await expect(writeProjectCoverFile(projectDir, ".jpg", image)).rejects.toThrow(/symlink/i);
+    expect(await readdir(outside)).toEqual(["cover.png"]);
+    expect(await readFile(path.join(outside, "cover.png"))).toEqual(image);
+  });
+
+  it("keeps the manual capture when listing and removes temporary thumbnails on publication failure", async () => {
+    const projectDir = path.join(root, "capture");
+    const metaDir = path.join(projectDir, ".pressmake");
+    const template = makeSolidPng(320, 180, 100, 185, 230);
+    const capture = makeSolidPng(320, 180, 200, 30, 40);
+    await mkdir(metaDir, { recursive: true });
+    await writeFile(path.join(mediaDir, "tpl-sunlit-cove.png"), template);
+    const options = { skeletonId: "sunlit-cove", templateMediaDirs: [mediaDir] };
+
+    vi.mocked(linkSync).mockImplementationOnce(() => { throw new Error("simulated publication failure"); });
+    expect(await resolveProjectCoverDataUrl(projectDir, options)).toBe(`data:image/png;base64,${template.toString("base64")}`);
+    expect(await readdir(metaDir)).toEqual([]);
+
+    await Promise.all([
+      resolveProjectCoverDataUrl(projectDir, options),
+      writeProjectCoverFile(projectDir, ".png", capture),
+    ]);
+    expect(await readFile(path.join(metaDir, "cover.png"))).toEqual(capture);
+    expect(await readdir(metaDir)).toEqual(["cover.png"]);
+  });
+
+  it("decodes every bundled cover candidate, including WebP covers", async () => {
+    const projectDir = path.join(root, "templates");
+    await mkdir(projectDir);
+    for (const tpl of CANONICAL_TEMPLATE_CATALOG) {
+      const url = await resolveProjectCoverDataUrl(projectDir, { skeletonId: tpl.skeletonId, persistThumbnail: false });
+      expect(url, tpl.skeletonId).toMatch(/^data:image\/(png|webp);base64,/);
+    }
   });
 });

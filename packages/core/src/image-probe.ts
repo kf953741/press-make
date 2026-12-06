@@ -16,6 +16,12 @@ export interface ProbedImageInfo {
   bytes: number;
 }
 
+interface ImageProbeOptions {
+  maxDimension?: number;
+  maxPixels?: number;
+  stillOnly?: boolean;
+}
+
 export const MAX_IMAGE_BYTES = 16 * 1024 * 1024; // 16 MiB
 export const MAX_IMAGE_DIMENSION = 16_384;
 export const MAX_IMAGE_PIXELS = 67_108_864; // 64 MP
@@ -41,18 +47,20 @@ function computeCrc32(buf: Uint8Array, start: number, end: number): number {
   return (c ^ 0xffffffff) >>> 0;
 }
 
-function assertValidDimensions(width: number, height: number, format: string): void {
+function assertValidDimensions(width: number, height: number, format: string, options: ImageProbeOptions): void {
+  const maxDimension = Math.min(MAX_IMAGE_DIMENSION, options.maxDimension ?? MAX_IMAGE_DIMENSION);
+  const maxPixels = Math.min(MAX_IMAGE_PIXELS, options.maxPixels ?? MAX_IMAGE_PIXELS);
   if (
     !Number.isInteger(width) ||
     !Number.isInteger(height) ||
     width <= 0 ||
     height <= 0 ||
-    width > MAX_IMAGE_DIMENSION ||
-    height > MAX_IMAGE_DIMENSION ||
-    width * height > MAX_IMAGE_PIXELS
+    width > maxDimension ||
+    height > maxDimension ||
+    width * height > maxPixels
   ) {
     throw new ImageProbeError(
-      `${format} image dimensions (${width}x${height}) exceed allowed bounds (max ${MAX_IMAGE_DIMENSION}px / ${MAX_IMAGE_PIXELS}px^2)`,
+      `${format} image dimensions (${width}x${height}) exceed allowed bounds (max ${maxDimension}px / ${maxPixels}px^2)`,
     );
   }
 }
@@ -96,7 +104,7 @@ function asciiAt(buf: Uint8Array, offset: number, len: number): string {
   return out;
 }
 
-function validateAndDecodePng(bytes: Uint8Array): ProbedImageInfo {
+function validateAndDecodePng(bytes: Uint8Array, options: ImageProbeOptions): ProbedImageInfo {
   if (bytes.byteLength < 33) {
     throw new ImageProbeError("Truncated PNG stream");
   }
@@ -144,6 +152,9 @@ function validateAndDecodePng(bytes: Uint8Array): ProbedImageInfo {
     }
 
     const type = asciiAt(bytes, typeStart, 4);
+    if (options.stillOnly && (type === "acTL" || type === "fcTL" || type === "fdAT")) {
+      throw new ImageProbeError("Animated PNG is not supported here");
+    }
     for (let ti = 0; ti < 4; ti++) {
       const ch = bytes[typeStart + ti]!;
       const isAlpha = (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122);
@@ -168,7 +179,7 @@ function validateAndDecodePng(bytes: Uint8Array): ProbedImageInfo {
       if (!channelsByColorType[colorType] || !legalDepths[colorType]?.includes(bitDepth)) {
         throw new ImageProbeError(`Unsupported PNG colorType=${colorType} bitDepth=${bitDepth}`);
       }
-      assertValidDimensions(width, height, "PNG");
+      assertValidDimensions(width, height, "PNG", options);
       sawIhdr = true;
     } else if (type === "IHDR") {
       throw new ImageProbeError("Duplicate PNG IHDR chunk");
@@ -225,6 +236,7 @@ function validateAndDecodePng(bytes: Uint8Array): ProbedImageInfo {
   if (!sawIhdr || !sawIend || idatChunks.length === 0) {
     throw new ImageProbeError("Incomplete PNG: requires valid IHDR, at least one IDAT, and IEND");
   }
+  if (options.stillOnly && pos !== bytes.byteLength) throw new ImageProbeError("Unexpected data after PNG IEND");
   if (colorType === 3 && !sawPlte) {
     throw new ImageProbeError("Indexed-color PNG (colorType=3) missing required PLTE chunk");
   }
@@ -353,6 +365,45 @@ function validateAndDecodePng(bytes: Uint8Array): ProbedImageInfo {
   };
 }
 
+function readWebpFrame(chunk: string, payload: Uint8Array): { width: number; height: number } {
+  if (chunk === "VP8L") {
+    if (payload.length < 5 || payload[0] !== 0x2f) throw new ImageProbeError("Corrupted WebP VP8L header");
+    const bits = readUInt32LE(payload, 1);
+    return { width: (bits & 0x3fff) + 1, height: ((bits >>> 14) & 0x3fff) + 1 };
+  }
+  if (chunk === "VP8 ") {
+    if (payload.length < 10 || payload[3] !== 0x9d || payload[4] !== 0x01 || payload[5] !== 0x2a) {
+      throw new ImageProbeError("Corrupted WebP VP8 keyframe start code");
+    }
+    return { width: readUInt16LE(payload, 6) & 0x3fff, height: readUInt16LE(payload, 8) & 0x3fff };
+  }
+  throw new ImageProbeError(`Unsupported WebP chunk type: ${chunk}`);
+}
+
+function validateStillWebp(bytes: Uint8Array, riffEnd: number, width: number, height: number): void {
+  if (riffEnd !== bytes.length) throw new ImageProbeError("Invalid WebP RIFF length");
+  let offset = 12;
+  let foundFrame = false;
+  while (offset + 8 <= riffEnd) {
+    const type = asciiAt(bytes, offset, 4);
+    const size = readUInt32LE(bytes, offset + 4);
+    const start = offset + 8;
+    offset = start + size + (size & 1);
+    if (offset > riffEnd) throw new ImageProbeError(`Truncated WebP "${type}" chunk`);
+    if (type === "VP8X" && (start !== 20 || size !== 10)) throw new ImageProbeError("Invalid WebP VP8X header");
+    if (type === "ANIM" || type === "ANMF" || (type === "VP8X" && (bytes[start]! & 2) !== 0)) {
+      throw new ImageProbeError("Animated WebP is not supported here");
+    }
+    if (type !== "VP8 " && type !== "VP8L") continue;
+    if (foundFrame || size <= (type === "VP8L" ? 5 : 10)) throw new ImageProbeError("Invalid WebP frame");
+    if (type === "VP8L" && (bytes[start + 4]! >>> 5) !== 0) throw new ImageProbeError("Unsupported WebP VP8L version");
+    const frame = readWebpFrame(type, bytes.subarray(start, start + size));
+    if (frame.width !== width || frame.height !== height) throw new ImageProbeError("WebP frame dimensions do not match its canvas");
+    foundFrame = true;
+  }
+  if (!foundFrame || offset !== riffEnd) throw new ImageProbeError("Incomplete WebP container");
+}
+
 /**
  * Resource-bounded binary image validator & decoder for PNG, JPEG, and WebP.
  * - PNG: validates EVERY chunk length, IEEE 802.3 CRC-32, IHDR/IDAT/IEND structure, AND inflates
@@ -360,7 +411,7 @@ function validateAndDecodePng(bytes: Uint8Array): ProbedImageInfo {
  * - JPEG: walks markers, requires SOF dimension header, SOS scan data, and EOI marker (`FF D9`)
  * - WebP: validates RIFF container length + VP8/VP8L/VP8X payload bounds & dimensions
  */
-export function probeImageBytes(bytes: Uint8Array): ProbedImageInfo {
+export function probeImageBytes(bytes: Uint8Array, options: ImageProbeOptions = {}): ProbedImageInfo {
   if (bytes.byteLength === 0 || bytes.byteLength > MAX_IMAGE_BYTES) {
     throw new ImageProbeError(
       `Image size (${bytes.byteLength}B) out of allowed bounds (1..${MAX_IMAGE_BYTES}B)`,
@@ -379,7 +430,7 @@ export function probeImageBytes(bytes: Uint8Array): ProbedImageInfo {
     bytes[6] === 0x1a &&
     bytes[7] === 0x0a
   ) {
-    return validateAndDecodePng(bytes);
+    return validateAndDecodePng(bytes, options);
   }
 
   // 2. WebP: RIFF<u32le>WEBP + bounded chunk payload
@@ -397,36 +448,13 @@ export function probeImageBytes(bytes: Uint8Array): ProbedImageInfo {
     if (20 + chunkSize > bytes.byteLength) {
       throw new ImageProbeError(`Truncated WebP "${chunk}" chunk`);
     }
-    if (chunk === "VP8X") {
-      if (chunkSize < 10) throw new ImageProbeError("Truncated WebP VP8X header");
-      const width = readUInt24LE(bytes, 24) + 1;
-      const height = readUInt24LE(bytes, 27) + 1;
-      assertValidDimensions(width, height, "WebP(VP8X)");
-      return { mediaType: "image/webp", extension: ".webp", width, height, bytes: bytes.byteLength };
-    }
-    if (chunk === "VP8L") {
-      if (chunkSize < 5 || bytes[20] !== 0x2f) {
-        throw new ImageProbeError("Corrupted WebP VP8L header");
-      }
-      const b0 = bytes[21]!;
-      const b1 = bytes[22]!;
-      const b2 = bytes[23]!;
-      const b3 = bytes[24]!;
-      const width = 1 + (((b1 & 0x3f) << 8) | b0);
-      const height = 1 + (((b3 & 0x0f) << 10) | (b2 << 2) | ((b1 & 0xc0) >> 6));
-      assertValidDimensions(width, height, "WebP(VP8L)");
-      return { mediaType: "image/webp", extension: ".webp", width, height, bytes: bytes.byteLength };
-    }
-    if (chunk === "VP8 ") {
-      if (chunkSize < 10 || bytes[23] !== 0x9d || bytes[24] !== 0x01 || bytes[25] !== 0x2a) {
-        throw new ImageProbeError("Corrupted WebP VP8 keyframe start code");
-      }
-      const width = readUInt16LE(bytes, 26) & 0x3fff;
-      const height = readUInt16LE(bytes, 28) & 0x3fff;
-      assertValidDimensions(width, height, "WebP(VP8)");
-      return { mediaType: "image/webp", extension: ".webp", width, height, bytes: bytes.byteLength };
-    }
-    throw new ImageProbeError(`Unsupported WebP chunk type: ${chunk}`);
+    if (chunk === "VP8X" && chunkSize < 10) throw new ImageProbeError("Truncated WebP VP8X header");
+    const { width, height } = chunk === "VP8X"
+      ? { width: readUInt24LE(bytes, 24) + 1, height: readUInt24LE(bytes, 27) + 1 }
+      : readWebpFrame(chunk, bytes.subarray(20, 20 + chunkSize));
+    assertValidDimensions(width, height, `WebP(${chunk.trim()})`, options);
+    if (options.stillOnly) validateStillWebp(bytes, riffLen + 8, width, height);
+    return { mediaType: "image/webp", extension: ".webp", width, height, bytes: bytes.byteLength };
   }
 
   // 3. JPEG: FF D8 ... SOF + SOS + EOI (FF D9)
@@ -464,7 +492,7 @@ export function probeImageBytes(bytes: Uint8Array): ProbedImageInfo {
         if (segLen < 7) throw new ImageProbeError("Truncated JPEG SOF frame header");
         height = readUInt16BE(bytes, pos + 3);
         width = readUInt16BE(bytes, pos + 5);
-        assertValidDimensions(width, height, "JPEG");
+        assertValidDimensions(width, height, "JPEG", options);
       }
       if (marker === 0xda) {
         sawSos = true;
