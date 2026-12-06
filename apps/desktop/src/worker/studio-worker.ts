@@ -884,6 +884,10 @@ export function attachStudioHost(
         return host.readSealedArtifactEntries(
           req.params as Parameters<StudioHost["readSealedArtifactEntries"]>[0],
         );
+      case "prepareSealedArtifactForCloudPublish":
+        return host.prepareSealedArtifactForCloudPublish(
+          req.params as Parameters<StudioHost["prepareSealedArtifactForCloudPublish"]>[0],
+        );
       case "markRevisionPublished":
         return host.markRevisionPublished(
           req.params as Parameters<StudioHost["markRevisionPublished"]>[0],

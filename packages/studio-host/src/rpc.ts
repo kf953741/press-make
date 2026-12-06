@@ -1,4 +1,9 @@
 import { z } from "zod";
+import type {
+  CloudPublishManifestFile,
+  CloudSupportedEngineId,
+  CloudSupportedServingProfile,
+} from "@pressmake/cloud-contract";
 import type { FullShipVerificationResult, TurnExecutionResult } from "@pressmake/core";
 import {
   ArtDirectionSchema,
@@ -954,6 +959,34 @@ export interface ReadSealedArtifactEntriesResult {
   artifactDigestLabel: string;
   totalBytes: number;
   files: SealedArtifactEntryPayload[];
+}
+
+export const PrepareSealedArtifactForCloudPublishRequestSchema = z
+  .object({
+    ...ProjectSessionFields,
+    revision: z.number().int().positive(),
+    publication: z.enum(["public", "preview"]).default("public"),
+  })
+  .strict();
+export type PrepareSealedArtifactForCloudPublishRequest = z.input<
+  typeof PrepareSealedArtifactForCloudPublishRequestSchema
+>;
+
+export interface PrepareSealedArtifactForCloudPublishResult {
+  readonly revision: number;
+  readonly projectId: string;
+  readonly projectName: string;
+  readonly workspaceDir: string;
+  readonly engineId: CloudSupportedEngineId;
+  readonly servingProfile: CloudSupportedServingProfile;
+  readonly sourceRev: string;
+  readonly entry: string;
+  readonly artifactDigestHex: string;
+  readonly artifactDigestLabel: string;
+  readonly filesDir: string;
+  readonly totalBytes: number;
+  readonly files: readonly CloudPublishManifestFile[];
+  readonly coverImagePath?: string;
 }
 
 export const MarkRevisionPublishedRequestSchema = z

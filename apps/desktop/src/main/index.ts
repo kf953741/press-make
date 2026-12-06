@@ -36,6 +36,7 @@ import { createElectronSharedVerificationTransport } from "./electron-shared-ver
 import { GameServicesBroker } from "./game-services.js";
 import { DesktopGodotService } from "./godot-service.js";
 import { registerDesktopIpc, type DesktopIpcController } from "./ipc.js";
+import { CLOUD_SESSION_STORAGE_FILENAME } from "./cloud-auth-manager.js";
 import { verifyM4Workbench } from "./m4-smoke.js";
 import { createElectronSecretStore } from "./secrets.js";
 import { verifyDesktopSharedShip } from "./shared-verification-smoke.js";
@@ -2425,6 +2426,9 @@ async function bootstrapDesktopApp(): Promise<void> {
   registerWorkbenchProtocol(workbench, paths.rendererDir);
 
   const secretStore = createElectronSecretStore();
+  const cloudSecretStore = createElectronSecretStore(
+    path.join(app.getPath("userData"), CLOUD_SESSION_STORAGE_FILENAME),
+  );
   const godotService = new DesktopGodotService(
     path.join(app.getPath("userData"), "engine-settings.json"),
   );
@@ -2560,6 +2564,7 @@ async function bootstrapDesktopApp(): Promise<void> {
     mainWindow: win,
     worker,
     secretStore,
+    cloudSecretStore,
     aiRuntime,
     godotService,
     managedProjectsRoot,
@@ -2675,6 +2680,10 @@ app.on("before-quit", (ev) => {
       app.quit();
     }
   })();
+});
+
+app.on("will-quit", () => {
+  ipcController?.dispose();
 });
 
 app.on("window-all-closed", () => {

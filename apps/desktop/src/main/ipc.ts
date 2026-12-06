@@ -92,6 +92,7 @@ import {
   CloudflarePagesDeployAdapter,
   EXPORT_TARGET_PROFILES,
   GitHubPagesDeployAdapter,
+  InMemorySecretStore,
   S3R2DeployAdapter,
   assertStrictHttpsUrl,
   computeOnboardingCapabilities,
@@ -192,6 +193,7 @@ import {
 } from "./diagnostics.js";
 import type { DesktopGodotService } from "./godot-service.js";
 import { RecentProjectsStore, listAllProjects } from "./recent-projects.js";
+import { registerCloudPublishIpc } from "./cloud-publish-ipc.js";
 import type { StudioWorkerBridge } from "./worker-bridge.js";
 
 const StartDesktopDraftPreviewRequestSchema = StartDraftPreviewRequestSchema.omit({ frameAncestorsOrigin: true });
@@ -369,6 +371,10 @@ export function registerDesktopIpc(params: {
   mainWindow: BrowserWindow;
   worker: StudioWorkerBridge;
   secretStore: SecretStore;
+  cloudSecretStore?: SecretStore;
+  cloudEnv?: Readonly<Record<string, string | undefined>>;
+  cloudFetchImpl?: typeof fetch;
+  cloudOpenExternal?: (url: string) => Promise<void>;
   aiRuntime?: DesktopAiRuntime;
   godotService?: DesktopGodotService;
   recentProjectsFilePath?: string;
@@ -1918,6 +1924,8 @@ export function registerDesktopIpc(params: {
       const secret = await params.secretStore.getSecret(providerId).catch(() => null);
       if (secret) knownSecrets.push(secret);
     }
+    const cloudToken = await cloudIpc.getActiveTokenForRedaction().catch(() => null);
+    if (cloudToken) knownSecrets.push(cloudToken);
     const settings = params.aiRuntime
       ? await params.aiRuntime.getSettings().catch(() => AiSettingsSchema.parse({}))
       : AiSettingsSchema.parse({});
@@ -3008,6 +3016,20 @@ export function registerDesktopIpc(params: {
     return { delivered: false as const };
   });
 
+  const cloudIpc = registerCloudPublishIpc({
+    mainWindow: params.mainWindow,
+    worker: params.worker,
+    cloudSecretStore: params.cloudSecretStore ?? new InMemorySecretStore(),
+    handle,
+    getActiveProject: () => activeProject,
+    setActiveProject: (snapshot) => { activeProject = snapshot; },
+    currentSessionFor,
+    ...(params.driveHelperPath ? { driveHelperPath: params.driveHelperPath } : {}),
+    ...(params.cloudEnv ? { env: params.cloudEnv } : {}),
+    ...(params.cloudFetchImpl ? { fetchImpl: params.cloudFetchImpl } : {}),
+    ...(params.cloudOpenExternal ? { openExternal: params.cloudOpenExternal } : {}),
+  });
+
   const unsubscribeEvents = params.worker.onEvent((ev) => {
     if (!params.mainWindow.isDestroyed()) {
       params.mainWindow.webContents.send(IPC_CHANNELS.studioEventPush, ev);
@@ -3049,6 +3071,7 @@ export function registerDesktopIpc(params: {
     },
     dispose: () => {
       stopActiveStageCapture();
+      cloudIpc.dispose();
       void revokeActiveGameServices();
       if (typeof (params.mainWindow as unknown as { removeListener?: unknown }).removeListener === "function") {
         params.mainWindow.removeListener("closed", onMainWindowClosed);

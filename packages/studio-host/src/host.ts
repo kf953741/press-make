@@ -187,6 +187,8 @@ import {
   type ListWorkspaceFilesRequest,
   type MarkRevisionPublishedRequest,
   type OpenProjectRequest,
+  type PrepareSealedArtifactForCloudPublishRequest,
+  type PrepareSealedArtifactForCloudPublishResult,
   type ProcessWorkspaceImageRequest,
   type PruneProjectCacheRequest,
   type ReadSealedArtifactEntriesRequest,
@@ -236,6 +238,7 @@ import {
   markRevisionPublishedOp,
   readSealedArtifactEntriesOp,
 } from "./host/export-ops.js";
+import { prepareSealedArtifactForCloudPublishOp } from "./host/cloud-publish-ops.js";
 import {
   adoptInlineGeneratedImageOp,
   adoptVerifiedAssetToSessionOp,
@@ -1836,6 +1839,12 @@ export class StudioHost {
     rawReq: ReadSealedArtifactEntriesRequest,
   ): Promise<ReadSealedArtifactEntriesResult> {
     return readSealedArtifactEntriesOp(this.opsCtx, rawReq);
+  }
+
+  prepareSealedArtifactForCloudPublish(
+    rawReq: PrepareSealedArtifactForCloudPublishRequest,
+  ): Promise<PrepareSealedArtifactForCloudPublishResult> {
+    return prepareSealedArtifactForCloudPublishOp(this.opsCtx, rawReq);
   }
 
   markRevisionPublished(rawReq: MarkRevisionPublishedRequest): Promise<StudioProjectSnapshot> {
