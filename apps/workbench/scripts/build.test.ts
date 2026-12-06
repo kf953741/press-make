@@ -19,11 +19,12 @@ it("builds production Workbench without sourcemaps, removes prior dev maps, and 
   await writeFile(path.join(outDir, "glb-webgl.js.map"), "stale webgl dev map");
   await exec(process.execPath, [script, "--outdir", outDir]);
 
-  expect((await readdir(outDir)).sort()).toEqual(["app.js", "cloud-publish", "glb-webgl.js", "index.html", "media", "session", "studio-ux", "styles.css"]);
+  expect((await readdir(outDir)).sort()).toEqual(["app.js", "cloud-community", "cloud-publish", "glb-webgl.js", "index.html", "media", "session", "studio-ux", "styles.css"]);
   expect((await readdir(path.join(outDir, "media"))).sort()).toContain("home-hero-cove.jpg");
   expect((await readdir(path.join(outDir, "session"))).sort()).toContain("object-inspector.css");
   expect((await readdir(path.join(outDir, "studio-ux"))).sort()).toContain("studio-ux.css");
   expect((await readdir(path.join(outDir, "cloud-publish"))).sort()).toContain("cloud-publish.css");
+  expect((await readdir(path.join(outDir, "cloud-community"))).sort()).toContain("cloud-community.css");
   const appBundle = await readFile(path.join(outDir, "app.js"), "utf8");
   const webglBundle = await readFile(path.join(outDir, "glb-webgl.js"), "utf8");
 
