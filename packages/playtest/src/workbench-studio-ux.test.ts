@@ -41,7 +41,7 @@ let distFiles: Record<string, Buffer>;
 
 beforeAll(async () => {
   const { executablePath } = await resolveChromiumBinary();
-  const [launched, html, appJs, stylesCss, inspectorCss, studioUxCss, cloudPublishCss, cloudCommunityCss, versionHistoryCss, modelSwitcherCss] = await Promise.all([
+  const [launched, html, appJs, stylesCss, inspectorCss, studioUxCss, cloudPublishCss, cloudCommunityCss, versionHistoryCss, modelSwitcherCss, creatorCraftCss] = await Promise.all([
     chromium.launch({
       headless: true,
       chromiumSandbox: true,
@@ -56,6 +56,7 @@ beforeAll(async () => {
     readFile(new URL("cloud-community/cloud-community.css", DIST)),
     readFile(new URL("version-history/version-history-ux.css", DIST)),
     readFile(new URL("model-switcher/model-switcher.css", DIST)),
+    readFile(new URL("creator-craft/creator-craft.css", DIST)),
   ]);
   browser = launched;
   distFiles = {
@@ -68,6 +69,7 @@ beforeAll(async () => {
     "/cloud-community/cloud-community.css": cloudCommunityCss,
     "/version-history/version-history-ux.css": versionHistoryCss,
     "/model-switcher/model-switcher.css": modelSwitcherCss,
+    "/creator-craft/creator-craft.css": creatorCraftCss,
   };
 });
 
@@ -1889,6 +1891,125 @@ describe("Workbench Phase 2/3 Studio UX — Real Chromium Regression", () => {
     await verPopover.waitFor({ state: "visible" });
     await p.keyboard.press("Escape");
     await verPopover.waitFor({ state: "hidden" });
+
+    expect(pageErrors).toEqual([]);
+    expect(consoleErrors).toEqual([]);
+  });
+
+  it("applies Wave 1B Apple Craft tonal elevation, borderless stream/composer surfaces, frosted stage bars, light-theme parity, and 960px guard", async () => {
+    const { page: p, pageErrors, consoleErrors } = await openStudioUxWorkbench({ hasProject: true, aiReady: true });
+
+    // 1. Verify #0B0C0F / #101217 / #090A0D dark elevation ladder & de-nested stream/composer/stage surfaces
+    const darkMetrics = await p.evaluate(() => {
+      const win = getComputedStyle(document.getElementById("appWindow")!);
+      const chatPane = getComputedStyle(document.querySelector(".chat-pane")!);
+      const stageShell = getComputedStyle(document.querySelector(".stage-canvas-shell")!);
+      const composer = getComputedStyle(document.getElementById("composer-box")!);
+      const modelPill = getComputedStyle(document.getElementById("btn-composer-ai")!);
+      const hud = getComputedStyle(document.getElementById("stage-floating-hud")!);
+      const hudBtn = getComputedStyle(document.getElementById("btn-stage-more")!);
+      const artDock = getComputedStyle(document.getElementById("stage-art-recipe-bar")!);
+      const verifyPill = getComputedStyle(document.querySelector(".turn-verify-pill")!);
+      return {
+        winBg: win.backgroundColor,
+        chatBg: chatPane.backgroundColor,
+        stageShellBg: stageShell.backgroundColor,
+        composerBorderColor: composer.borderTopColor,
+        composerRadius: composer.borderTopLeftRadius,
+        modelPillBorderColor: modelPill.borderTopColor,
+        hudBg: hud.backgroundColor,
+        hudBackdrop: hud.backdropFilter,
+        hudBtnBorderWidth: hudBtn.borderTopWidth,
+        artDockBackdrop: artDock.backdropFilter,
+        verifyPillBorderWidth: verifyPill.borderTopWidth,
+      };
+    });
+    expect(darkMetrics.winBg).toBe("rgb(11, 12, 15)");
+    expect(darkMetrics.chatBg).toBe("rgb(16, 18, 23)");
+    expect(darkMetrics.stageShellBg).toBe("rgb(9, 10, 13)");
+    expect(darkMetrics.composerBorderColor).toBe("rgba(0, 0, 0, 0)");
+    expect(darkMetrics.composerRadius).toBe("14px");
+    expect(darkMetrics.modelPillBorderColor).toBe("rgba(0, 0, 0, 0)");
+    expect(darkMetrics.hudBg).toContain("rgba(16, 18, 23");
+    expect(darkMetrics.hudBackdrop).toContain("blur(18px)");
+    expect(darkMetrics.hudBtnBorderWidth).toBe("0px");
+    expect(darkMetrics.artDockBackdrop).toContain("blur(18px)");
+    expect(darkMetrics.verifyPillBorderWidth).toBe("0px");
+
+    // 2. Focus composer -> subtle focus ring appears cleanly; send a message -> borderless 14px user bubble
+    await p.locator("#composer-input").focus();
+    await expect.poll(
+      () => p.locator("#composer-box").evaluate((el) => getComputedStyle(el).borderTopColor),
+    ).not.toBe("rgba(0, 0, 0, 0)");
+
+    await p.locator("#composer-input").fill("让海浪光斑更柔和一点");
+    await p.locator("#btn-composer-send").click();
+    const userBubble = p.locator(".msg-user").last();
+    await userBubble.waitFor({ state: "visible" });
+    const bubbleStyle = await userBubble.evaluate((el) => {
+      const cs = getComputedStyle(el);
+      return {
+        radius: cs.borderTopLeftRadius,
+        borderWidth: cs.borderTopWidth,
+        bg: cs.backgroundColor,
+      };
+    });
+    expect(bubbleStyle.radius).toBe("14px");
+    expect(bubbleStyle.borderWidth).toBe("0px");
+    expect(bubbleStyle.bg).toContain("rgba(255, 255, 255");
+
+    // 3. Light theme preserves readable contrast on chat pane & composer
+    await p.locator("#btn-theme-toggle").click();
+    await expect.poll(() => p.locator("#appWindow").getAttribute("data-theme")).toBe("light");
+    const lightMetrics = await p.evaluate(() => ({
+      chatBg: getComputedStyle(document.querySelector(".chat-pane")!).backgroundColor,
+      hudBg: getComputedStyle(document.getElementById("stage-floating-hud")!).backgroundColor,
+    }));
+    expect(lightMetrics.chatBg).toBe("rgb(248, 248, 247)");
+    await expect.poll(
+      () => p.locator("#composer-box").evaluate((el) => getComputedStyle(el).backgroundColor),
+    ).toBe("rgb(255, 255, 255)");
+    expect(lightMetrics.hudBg).toContain("rgba(246, 246, 244");
+    await p.locator("#btn-theme-toggle").click();
+    await expect.poll(() => p.locator("#appWindow").getAttribute("data-theme")).toBe("dark");
+
+    // 4. 960x720 narrow window: zero horizontal overflow & every stage HUD + More popover stays in bounds
+    await p.setViewportSize({ width: 960, height: 720 });
+    await p.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+    const narrowCheck = await p.evaluate(() => {
+      const hud = document.getElementById("stage-floating-hud")!;
+      const hudRect = hud.getBoundingClientRect();
+      const buttons = Array.from(hud.querySelectorAll<HTMLButtonElement>(".stage-hud-actions > button")).filter(
+        (btn) => getComputedStyle(btn).display !== "none",
+      );
+      const allInsideHud = buttons.every((btn) => {
+        const r = btn.getBoundingClientRect();
+        return r.width > 0 && r.left >= hudRect.left - 0.5 && r.right <= Math.min(hudRect.right, window.innerWidth) + 0.5
+          && r.top >= hudRect.top - 0.5 && r.bottom <= hudRect.bottom + 0.5;
+      });
+      return {
+        docOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+        hudDensity: hud.dataset.hudDensity,
+        buttonCount: buttons.length,
+        allInsideHud,
+      };
+    });
+    expect(narrowCheck.docOverflow).toBeLessThanOrEqual(1);
+    expect(narrowCheck.hudDensity).toBe("compact");
+    expect(narrowCheck.buttonCount).toBeGreaterThanOrEqual(4);
+    expect(narrowCheck.allInsideHud).toBe(true);
+
+    // Stage More popover opens anchored cleanly inside 960x720 viewport
+    await p.locator("#btn-stage-more").click();
+    const morePop = p.locator("#stage-more-popover");
+    await morePop.waitFor({ state: "visible" });
+    const moreBox = await morePop.boundingBox();
+    expect(moreBox).not.toBeNull();
+    expect(moreBox!.x).toBeGreaterThanOrEqual(0);
+    expect(moreBox!.x + moreBox!.width).toBeLessThanOrEqual(960);
+    expect(moreBox!.y).toBeGreaterThanOrEqual(0);
+    expect(moreBox!.y + moreBox!.height).toBeLessThanOrEqual(720);
+    await p.keyboard.press("Escape");
 
     expect(pageErrors).toEqual([]);
     expect(consoleErrors).toEqual([]);

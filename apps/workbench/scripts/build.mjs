@@ -19,6 +19,7 @@ const staticFiles = [
   "cloud-community/cloud-community.css",
   "version-history/version-history-ux.css",
   "model-switcher/model-switcher.css",
+  "creator-craft/creator-craft.css",
 ];
 const bundleOutputs = ["app.js", "glb-webgl.js"];
 

@@ -4,6 +4,10 @@ import {
   computeStageProfilerSample,
   type BridgeMode,
 } from "./bridge-client.js";
+import {
+  computeStageMorePopoverLayout,
+  resolveStageHudDensity,
+} from "./creator-craft/index.js";
 import { getSelectedObjectAssetSlot, getSelectedObjectTuningKeys } from "./creator-flow.js";
 import { el } from "./dom.js";
 import { SingleStageController } from "./stage-controller.js";
@@ -240,6 +244,10 @@ export function createPreviewStage(context: PreviewStageContext) {
     const hud = document.getElementById("stage-floating-hud");
     if (!hud) return;
     hud.classList.toggle("hidden", localState.annotatorOpen || localState.pickMode);
+    const width = hud.clientWidth || dom.stagePane.clientWidth;
+    if (width > 0) {
+      hud.dataset.hudDensity = resolveStageHudDensity(width);
+    }
   }
 
   function closeStageAnnotator(): void {
@@ -803,6 +811,7 @@ export function createPreviewStage(context: PreviewStageContext) {
     dom.btnRecordClip.textContent = recordingActive
       ? `停止录制 · ${formatRecordingTimer(localState.stageRecordingSec)}`
       : stageRecording?.finalizing ? "正在保存录屏…" : stageRecording ? "正在启动录屏…" : "录制";
+    syncStageFloatingHud();
   }
 
   function resumeDeferredMount(): void {
@@ -992,25 +1001,27 @@ export function createPreviewStage(context: PreviewStageContext) {
   function setStageMoreOpen(open: boolean): void {
     if (open) {
       const anchor = dom.btnStageMore.getBoundingClientRect();
-      dom.stageMorePopover.style.right = `${Math.max(12, window.innerWidth - anchor.right)}px`;
+      dom.stageMorePopover.style.left = "auto";
+      dom.stageMorePopover.style.right = `${Math.max(10, Math.round(window.innerWidth - anchor.right))}px`;
       dom.stageMorePopover.style.bottom = "";
-      dom.stageMorePopover.style.top = `${anchor.bottom + 7}px`;
+      dom.stageMorePopover.style.top = `${Math.round(anchor.bottom + 8)}px`;
       dom.stageMorePopover.classList.add("open");
       dom.stageMorePopover.showPopover();
       const popRect = dom.stageMorePopover.getBoundingClientRect();
-      const spaceBelow = window.innerHeight - anchor.bottom - 12;
-      const spaceAbove = anchor.top - 12;
-      if (popRect.height > spaceBelow && spaceAbove > spaceBelow) {
-        dom.stageMorePopover.style.top = `${Math.max(12, anchor.top - popRect.height - 8)}px`;
-      } else {
-        const maxTop = Math.max(12, window.innerHeight - popRect.height - 12);
-        dom.stageMorePopover.style.top = `${Math.min(anchor.bottom + 7, maxTop)}px`;
-      }
+      const layout = computeStageMorePopoverLayout(
+        anchor,
+        { width: popRect.width, height: popRect.height },
+        { width: window.innerWidth, height: window.innerHeight },
+      );
+      dom.stageMorePopover.style.right = `${layout.right}px`;
+      dom.stageMorePopover.style.top = `${layout.top}px`;
+      dom.stageMorePopover.dataset.placement = layout.placement;
     } else {
       if (dom.stageMorePopover.matches(":popover-open")) {
         dom.stageMorePopover.hidePopover();
       }
       dom.stageMorePopover.classList.remove("open");
+      delete dom.stageMorePopover.dataset.placement;
     }
     dom.btnStageMore.setAttribute("aria-expanded", String(open));
   }
@@ -1898,7 +1909,16 @@ export function createPreviewStage(context: PreviewStageContext) {
   }
 
   function bindEvents(): void {
-    window.addEventListener("resize", () => setStageMoreOpen(false));
+    const onStageViewportResize = () => {
+      setStageMoreOpen(false);
+      syncStageFloatingHud();
+    };
+    window.addEventListener("resize", onStageViewportResize);
+    if (typeof ResizeObserver === "function") {
+      const hudObserver = new ResizeObserver(() => syncStageFloatingHud());
+      hudObserver.observe(dom.stagePane);
+    }
+    syncStageFloatingHud();
     document.addEventListener("fullscreenchange", () => {
       if (!document.fullscreenElement && stageState.stageFullscreen) {
         setStageFullscreen(false);

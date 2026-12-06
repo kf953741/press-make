@@ -1,0 +1,1436 @@
+/* ============================================================================
+ * Press Make Wave 1B — Apple Craft Creator Stream & Stage Deference
+ * Standalone scoped stylesheet (zero edits to styles.css)
+ * Aligns creator workspace with #0B0C0F community gallery & OhMyGame switcher.
+ * ============================================================================ */
+
+/* ----------------------------------------------------------------------------
+ * 1. Global Tonal Elevation Ladder (Dark Default + Light Theme Parity)
+ * ---------------------------------------------------------------------------- */
+
+:root {
+  --pm-app: #0b0c0f;
+  --pm-bg: #0f1116;
+  --pm-pane: #101217;
+  --pm-stage-bg: #090a0d;
+  --pm-surface: #16181f;
+  --pm-surface-2: #1d2028;
+  --pm-bubble: #1a1d24;
+  --pm-hover: rgba(255, 255, 255, 0.07);
+  --pm-line: rgba(255, 255, 255, 0.065);
+  --pm-line-strong: rgba(255, 255, 255, 0.11);
+  --pm-text: rgba(255, 255, 255, 0.92);
+  --pm-text-2: rgba(255, 255, 255, 0.56);
+  --pm-text-3: rgba(255, 255, 255, 0.36);
+  --pm-popover-bg: rgba(24, 26, 32, 0.90);
+
+  --pm-craft-titlebar: #0d0e12;
+  --pm-craft-hairline: rgba(255, 255, 255, 0.065);
+  --pm-craft-hairline-subtle: rgba(255, 255, 255, 0.055);
+  --pm-craft-user-bubble: rgba(255, 255, 255, 0.075);
+  --pm-craft-step-bg: rgba(255, 255, 255, 0.035);
+  --pm-craft-step-live-bg: rgba(255, 255, 255, 0.048);
+  --pm-craft-step-hover: rgba(255, 255, 255, 0.065);
+  --pm-craft-composer-bg: rgba(255, 255, 255, 0.045);
+  --pm-craft-composer-focus-bg: rgba(255, 255, 255, 0.058);
+  --pm-craft-composer-focus-border: rgba(255, 255, 255, 0.16);
+  --pm-craft-composer-focus-glow: rgba(255, 255, 255, 0.045);
+  --pm-craft-stage-glass: rgba(16, 18, 23, 0.78);
+  --pm-craft-menu-glass: rgba(24, 26, 32, 0.92);
+  --pm-craft-tonal-btn: rgba(255, 255, 255, 0.055);
+  --pm-craft-tonal-btn-hover: rgba(255, 255, 255, 0.105);
+  --pm-craft-tonal-btn-active: rgba(255, 255, 255, 0.13);
+}
+
+:root[data-theme="light"],
+[data-theme="light"],
+:root[data-theme="light"] .window {
+  --pm-app: #f3f3f1;
+  --pm-bg: #f6f6f4;
+  --pm-pane: #f8f8f7;
+  --pm-stage-bg: #111216;
+  --pm-surface: #ffffff;
+  --pm-surface-2: #efefe9;
+  --pm-bubble: #ecece8;
+  --pm-hover: rgba(15, 20, 28, 0.06);
+  --pm-line: rgba(15, 20, 28, 0.075);
+  --pm-line-strong: rgba(15, 20, 28, 0.13);
+  --pm-text: rgba(22, 22, 24, 0.92);
+  --pm-text-2: rgba(22, 22, 24, 0.58);
+  --pm-text-3: rgba(22, 22, 24, 0.40);
+  --pm-popover-bg: rgba(252, 252, 251, 0.94);
+
+  --pm-craft-titlebar: #f1f1ef;
+  --pm-craft-hairline: rgba(15, 20, 28, 0.075);
+  --pm-craft-hairline-subtle: rgba(15, 20, 28, 0.065);
+  --pm-craft-user-bubble: rgba(15, 20, 28, 0.058);
+  --pm-craft-step-bg: rgba(15, 20, 28, 0.038);
+  --pm-craft-step-live-bg: rgba(15, 20, 28, 0.052);
+  --pm-craft-step-hover: rgba(15, 20, 28, 0.068);
+  --pm-craft-composer-bg: #ffffff;
+  --pm-craft-composer-focus-bg: #ffffff;
+  --pm-craft-composer-focus-border: rgba(15, 20, 28, 0.22);
+  --pm-craft-composer-focus-glow: rgba(15, 20, 28, 0.05);
+  --pm-craft-stage-glass: rgba(246, 246, 244, 0.84);
+  --pm-craft-menu-glass: rgba(252, 252, 251, 0.94);
+  --pm-craft-tonal-btn: rgba(15, 20, 28, 0.055);
+  --pm-craft-tonal-btn-hover: rgba(15, 20, 28, 0.10);
+  --pm-craft-tonal-btn-active: rgba(15, 20, 28, 0.13);
+}
+
+/* Creator workspace canvas & subtle hairlines (leave community mode untouched) */
+.window:not(.mode-community) {
+  background: var(--pm-app);
+}
+
+.window:not(.mode-community) .titlebar {
+  background: var(--pm-craft-titlebar);
+  border-bottom: 1px solid var(--pm-craft-hairline);
+}
+
+.window:not(.mode-community) .tb-pick-btn,
+.window:not(.mode-community) .ui-mode-toggle-btn {
+  border-color: transparent;
+  background: var(--pm-craft-tonal-btn);
+  color: var(--pm-text-2);
+  transition:
+    background 150ms cubic-bezier(0.22, 1, 0.36, 1),
+    color 150ms ease;
+}
+
+.window:not(.mode-community) .tb-pick-btn:hover:not(:disabled),
+.window:not(.mode-community) .ui-mode-toggle-btn:hover:not(:disabled) {
+  border-color: transparent;
+  background: var(--pm-craft-tonal-btn-hover);
+  color: var(--pm-text);
+}
+
+.window:not(.mode-community) .tb-pick-btn.active {
+  border-color: transparent;
+  background: var(--pm-craft-tonal-btn-active);
+  color: var(--pm-text);
+}
+
+/* ----------------------------------------------------------------------------
+ * 2. Left Creation Stream — De-Nested Surfaces & Apple Typography
+ * ---------------------------------------------------------------------------- */
+
+.chat-pane {
+  background: var(--pm-pane);
+  border-right: 1px solid var(--pm-craft-hairline);
+}
+
+.chat-pane > .pane-header,
+.chat-pane-header {
+  background: transparent;
+  border-bottom: 1px solid var(--pm-craft-hairline);
+  height: 38px;
+  padding: 0 14px;
+  font-size: 12px;
+  font-weight: 560;
+  letter-spacing: -0.005em;
+  color: var(--pm-text-2);
+}
+
+html[data-ui-mode="creator"] .chat-pane-header,
+html[data-ui-mode="creator"] .chat-pane > .pane-header {
+  height: auto;
+  min-height: 32px;
+  padding: 10px 16px 4px;
+  border-bottom: 0;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--pm-text-3);
+}
+
+.chat-pane-header .pane-header-btn,
+.chat-pane > .pane-header .pane-header-btn {
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 7px;
+  border: 0;
+  background: transparent;
+  color: var(--pm-text-3);
+  font-size: 11.5px;
+  font-weight: 500;
+  transition: background 140ms ease, color 140ms ease;
+}
+
+.chat-pane-header .pane-header-btn:hover:not(:disabled),
+.chat-pane > .pane-header .pane-header-btn:hover:not(:disabled) {
+  background: var(--pm-craft-tonal-btn);
+  color: var(--pm-text);
+}
+
+.turn-progress-banner {
+  margin: 8px 14px 0;
+  padding: 8px 11px;
+  border-radius: 10px;
+  border: 0;
+  background: var(--pm-craft-step-live-bg);
+  box-shadow: inset 0 0 0 1px var(--pm-craft-hairline-subtle);
+}
+
+.turn-progress-banner .outline-btn {
+  border: 0;
+  background: var(--pm-craft-tonal-btn);
+  color: var(--pm-text-2);
+  border-radius: 6px;
+}
+
+.turn-progress-banner .outline-btn:hover:not(:disabled) {
+  background: var(--pm-craft-tonal-btn-hover);
+  color: var(--pm-text);
+}
+
+.chat-scroll {
+  padding: 12px 16px 18px;
+  gap: 16px;
+}
+
+/* User Message Bubble — Soft Tonal Surface, Zero Heavy Border, 14px Radius */
+.msg.user,
+.msg-user {
+  align-self: flex-end;
+  max-width: 88%;
+  background: var(--pm-craft-user-bubble);
+  border: 0;
+  box-shadow: none;
+  border-radius: 14px;
+  padding: 9px 13px;
+  color: var(--pm-text);
+  font-size: 13px;
+  line-height: 1.55;
+  letter-spacing: -0.005em;
+}
+
+[data-theme="light"] .msg.user,
+[data-theme="light"] .msg-user,
+:root[data-theme="light"] .msg.user,
+:root[data-theme="light"] .msg-user {
+  background: var(--pm-craft-user-bubble);
+  border: 0;
+  box-shadow: none;
+}
+
+.msg-user-thumb-btn {
+  border: 0;
+  background: rgba(0, 0, 0, 0.24);
+  box-shadow: inset 0 0 0 1px var(--pm-craft-hairline);
+  border-radius: 8px;
+  padding: 0;
+  overflow: hidden;
+}
+
+.msg-user-thumb-btn img {
+  border-radius: 8px;
+}
+
+/* AI Reply Prose — Frameless Typography Directly on #101217 Surface */
+.msg-agent {
+  gap: 8px;
+}
+
+.live-stream-card {
+  border: 0;
+  border-radius: 0;
+  padding: 0;
+  background: transparent;
+  box-shadow: none;
+  gap: 8px;
+}
+
+.agent-prose {
+  font-size: 13px;
+  line-height: 1.58;
+  letter-spacing: -0.004em;
+  color: var(--pm-text);
+}
+
+.agent-muted {
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--pm-text-2);
+}
+
+.md-prose .md-para {
+  margin: 0 0 8px;
+}
+
+.md-prose .md-para:last-child {
+  margin-bottom: 0;
+}
+
+.md-prose .md-heading {
+  font-size: 13.5px;
+  font-weight: 600;
+  letter-spacing: -0.012em;
+  color: var(--pm-text);
+  margin: 10px 0 5px;
+}
+
+.md-prose .md-list {
+  margin: 5px 0 8px;
+  padding-left: 18px;
+  gap: 4px;
+}
+
+.md-prose .md-inline-code {
+  border: 0;
+  background: var(--pm-craft-tonal-btn);
+  border-radius: 5px;
+  padding: 1px 5px;
+  font-size: 0.9em;
+  color: var(--pm-text);
+}
+
+.md-prose .md-code-block {
+  margin: 8px 0;
+  padding: 10px 12px;
+  border-radius: 9px;
+  border: 1px solid var(--pm-craft-hairline);
+  background: rgba(0, 0, 0, 0.28);
+  font-size: 11.5px;
+  line-height: 1.55;
+}
+
+[data-theme="light"] .md-prose .md-code-block,
+:root[data-theme="light"] .md-prose .md-code-block {
+  background: rgba(15, 20, 28, 0.04);
+}
+
+/* Linear / Cursor Minimalist Collapsible Step Capsules (Timeline & Verify) */
+.timeline-card {
+  border: 0;
+  border-radius: 10px;
+  background: var(--pm-craft-step-bg);
+  box-shadow: inset 0 0 0 1px var(--pm-craft-hairline-subtle);
+  margin-bottom: 0;
+  transition: background 150ms ease, box-shadow 150ms ease;
+}
+
+.timeline-card.is-live {
+  background: var(--pm-craft-step-live-bg);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.085);
+}
+
+[data-theme="light"] .timeline-card.is-live,
+:root[data-theme="light"] .timeline-card.is-live {
+  box-shadow: inset 0 0 0 1px rgba(15, 20, 28, 0.11);
+}
+
+.timeline-head {
+  min-height: 32px;
+  padding: 6px 10px;
+  gap: 8px;
+  font-size: 11.5px;
+  color: var(--pm-text-2);
+  transition: background 140ms cubic-bezier(0.22, 1, 0.36, 1), color 140ms ease;
+}
+
+.timeline-head:hover {
+  background: var(--pm-craft-step-hover);
+  color: var(--pm-text);
+}
+
+.timeline-head-left {
+  gap: 7px;
+}
+
+.timeline-headline {
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--pm-text);
+  opacity: 0.86;
+}
+
+.timeline-head-right {
+  gap: 7px;
+  font-size: 11px;
+  color: var(--pm-text-3);
+  font-variant-numeric: tabular-nums;
+}
+
+.timeline-count-pill {
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--pm-text-3);
+  font-variant-numeric: tabular-nums;
+}
+
+.timeline-wait-banner {
+  border-top: 1px solid var(--pm-craft-hairline-subtle);
+  padding: 5px 10px;
+  font-size: 11px;
+  background: transparent;
+}
+
+.timeline-body {
+  border-top: 1px solid var(--pm-craft-hairline-subtle);
+  padding: 7px 10px 9px;
+  gap: 6px;
+}
+
+.timeline-step {
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+
+.timeline-step-label {
+  color: var(--pm-text);
+  font-weight: 480;
+}
+
+.timeline-step-target {
+  border: 0;
+  background: var(--pm-craft-tonal-btn);
+  border-radius: 5px;
+  padding: 1px 6px;
+  color: var(--pm-text-2);
+}
+
+.timeline-step-meta {
+  font-variant-numeric: tabular-nums;
+  color: var(--pm-text-3);
+}
+
+.timeline-ok-badge {
+  font-size: 10.5px;
+  font-weight: 560;
+  padding: 1px 5px;
+}
+
+/* Verification / Proof Capsule (Sibling to Timeline Capsule) */
+.proof-line-row {
+  gap: 6px;
+}
+
+.proof-line.turn-verify-pill,
+.turn-verify-pill {
+  min-height: 32px;
+  padding: 6px 10px;
+  border-radius: 10px;
+  background: var(--pm-craft-step-bg);
+  border: 0;
+  box-shadow: inset 0 0 0 1px var(--pm-craft-hairline-subtle);
+  color: var(--pm-text-2);
+  font-size: 11.5px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  transition:
+    background 140ms cubic-bezier(0.22, 1, 0.36, 1),
+    box-shadow 140ms ease,
+    color 140ms ease;
+}
+
+.proof-line.turn-verify-pill:hover,
+.turn-verify-pill:hover {
+  background: var(--pm-craft-step-hover);
+  box-shadow: inset 0 0 0 1px var(--pm-line-strong);
+  color: var(--pm-text);
+}
+
+.turn-verify-pill.is-verify-failed,
+.turn-verify-pill[data-verify-status="failed"] {
+  background: rgba(248, 113, 113, 0.065);
+  box-shadow: inset 0 0 0 1px rgba(248, 113, 113, 0.24);
+}
+
+[data-theme="light"] .proof-line.turn-verify-pill,
+[data-theme="light"] .turn-verify-pill,
+:root[data-theme="light"] .proof-line.turn-verify-pill,
+:root[data-theme="light"] .turn-verify-pill {
+  background: var(--pm-craft-step-bg);
+  box-shadow: inset 0 0 0 1px var(--pm-craft-hairline-subtle);
+}
+
+.turn-verify-text {
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--pm-text);
+  opacity: 0.88;
+}
+
+.proof-line .vtag,
+.turn-verify-pill .vtag {
+  font-family: var(--pm-font-mono);
+  font-size: 11px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  color: var(--pm-text-3);
+}
+
+.turn-verify-detail {
+  font-size: 11px;
+  color: var(--pm-text-3);
+}
+
+.proof-line.rev-diff-btn {
+  height: 28px;
+  padding: 0 9px;
+  border-radius: 8px;
+  background: var(--pm-craft-step-bg);
+  color: var(--pm-text-2);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.proof-line.rev-diff-btn:hover {
+  background: var(--pm-craft-step-hover);
+  color: var(--pm-text);
+}
+
+.proof-drawer {
+  border: 0;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.024);
+  box-shadow: inset 0 0 0 1px var(--pm-craft-hairline-subtle);
+  padding: 10px;
+  gap: 8px;
+}
+
+[data-theme="light"] .proof-drawer,
+:root[data-theme="light"] .proof-drawer {
+  background: rgba(15, 20, 28, 0.025);
+}
+
+.pthumb {
+  border: 0;
+  border-radius: 7px;
+  padding: 0;
+  background: #090a0d;
+  box-shadow: inset 0 0 0 1px var(--pm-craft-hairline);
+  gap: 0;
+  transition: transform 160ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 160ms ease;
+}
+
+.pthumb:hover,
+.pthumb:focus-visible {
+  box-shadow: inset 0 0 0 1px var(--pm-line-strong);
+  transform: translateY(-1px);
+}
+
+.pthumb span {
+  padding: 4px 6px;
+  font-size: 11px;
+  color: rgba(255, 255, 255, 0.68);
+}
+
+/* Stream Action Pills (Compare / Rollback / Play vN) */
+.card-quick-actions {
+  gap: 6px;
+  margin-top: 2px;
+}
+
+.card-quick-actions .outline-btn,
+.pm-craft-action-btn.outline-btn {
+  height: 26px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 7px;
+  background: var(--pm-craft-tonal-btn);
+  color: var(--pm-text-2);
+  font-size: 11.5px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  transition: background 140ms ease, color 140ms ease;
+}
+
+.card-quick-actions .outline-btn:hover:not(:disabled),
+.pm-craft-action-btn.outline-btn:hover:not(:disabled) {
+  background: var(--pm-craft-tonal-btn-hover);
+  color: var(--pm-text);
+}
+
+.card-quick-actions .primary-btn,
+.pm-craft-action-btn.primary-btn {
+  height: 26px;
+  padding: 0 11px;
+  border-radius: 7px;
+  font-size: 11.5px;
+  font-weight: 560;
+  font-variant-numeric: tabular-nums;
+}
+
+.history-tool-pill {
+  border: 0;
+  border-radius: 8px;
+  background: var(--pm-craft-step-bg);
+  color: var(--pm-text-3);
+  padding: 4px 9px;
+  line-height: 1.45;
+  max-width: 100%;
+}
+
+/* Stream Dividers, Onboarding Guide & De-Nested Starter Prompts */
+.stream-divider-chip {
+  margin: 4px 0;
+  padding: 4px 8px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+}
+
+.stream-divider-title {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--pm-text-3);
+}
+
+.chat-guide-card {
+  padding: 12px 14px;
+  border-radius: 12px;
+  border: 0;
+  background: rgba(255, 255, 255, 0.026);
+  box-shadow: inset 0 0 0 1px var(--pm-craft-hairline-subtle);
+  gap: 9px;
+}
+
+[data-theme="light"] .chat-guide-card,
+:root[data-theme="light"] .chat-guide-card {
+  background: rgba(15, 20, 28, 0.026);
+}
+
+.chat-guide-title {
+  font-size: 12px;
+  font-weight: 560;
+  color: var(--pm-text);
+}
+
+.chat-guide-list {
+  gap: 6px;
+  font-size: 12px;
+  color: var(--pm-text-2);
+  line-height: 1.5;
+}
+
+.chat-guide-dot {
+  width: 4px;
+  height: 4px;
+  background: var(--pm-text-3);
+}
+
+.chat-ai-nudge {
+  border: 0;
+  border-radius: 9px;
+  padding: 8px 10px;
+  background: var(--pm-craft-tonal-btn);
+  font-size: 11.5px;
+}
+
+.starter-recipes-card {
+  margin-top: 2px;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  gap: 7px;
+}
+
+.starter-recipes-head {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--pm-text-3);
+  padding-left: 2px;
+}
+
+.starter-recipes-list {
+  gap: 6px;
+}
+
+.starter-recipe-chip {
+  padding: 8px 11px;
+  border-radius: 10px;
+  border: 0;
+  background: var(--pm-craft-step-bg);
+  box-shadow: inset 0 0 0 1px var(--pm-craft-hairline-subtle);
+  color: var(--pm-text-2);
+  font-size: 12px;
+  line-height: 1.48;
+  transition:
+    background 150ms cubic-bezier(0.22, 1, 0.36, 1),
+    box-shadow 150ms ease,
+    color 150ms ease;
+}
+
+.starter-recipe-chip:hover {
+  background: var(--pm-craft-step-hover);
+  box-shadow: inset 0 0 0 1px var(--pm-line-strong);
+  color: var(--pm-text);
+}
+
+/* Plan, Questionnaire, Interrupted Turn & Diagnostic Stream Cards (Single-Layer) */
+.plan-card,
+.questionnaire-card {
+  border: 0;
+  border-radius: 12px;
+  padding: 12px 13px;
+  background: var(--pm-craft-step-bg);
+  box-shadow: inset 0 0 0 1px var(--pm-craft-hairline);
+}
+
+.plan-director-spec {
+  border: 0;
+  border-radius: 9px;
+  background: rgba(255, 255, 255, 0.025);
+  box-shadow: inset 0 0 0 1px var(--pm-craft-hairline-subtle);
+}
+
+[data-theme="light"] .plan-director-spec,
+:root[data-theme="light"] .plan-director-spec {
+  background: rgba(15, 20, 28, 0.025);
+}
+
+.plan-rev-badge,
+.plan-director-spec-count {
+  background: var(--pm-craft-tonal-btn);
+  color: var(--pm-text-2);
+  font-variant-numeric: tabular-nums;
+}
+
+.q-opt-btn {
+  border: 0;
+  background: var(--pm-craft-tonal-btn);
+  color: var(--pm-text-2);
+  padding: 4px 10px;
+}
+
+.q-opt-btn:hover:not(:disabled) {
+  background: var(--pm-craft-tonal-btn-hover);
+  color: var(--pm-text);
+}
+
+.q-opt-btn.selected {
+  background: var(--pm-craft-tonal-btn-active);
+  box-shadow: inset 0 0 0 1px var(--pm-line-strong);
+  color: var(--pm-text);
+}
+
+.interrupted-turn-card {
+  border: 0;
+  border-radius: 12px;
+  padding: 11px 13px;
+  background: rgba(245, 158, 11, 0.065);
+  box-shadow: inset 0 0 0 1px rgba(245, 158, 11, 0.22);
+}
+
+.interrupted-turn-prompt {
+  border: 0;
+  border-radius: 8px;
+  background: rgba(0, 0, 0, 0.22);
+  padding: 7px 9px;
+}
+
+[data-theme="light"] .interrupted-turn-prompt,
+:root[data-theme="light"] .interrupted-turn-prompt {
+  background: rgba(15, 20, 28, 0.04);
+}
+
+.failure-diagnosis-card,
+.ai-error-card {
+  border: 0;
+  border-radius: 12px;
+  padding: 11px 13px;
+  background: rgba(248, 113, 113, 0.065);
+  box-shadow: inset 0 0 0 1px rgba(248, 113, 113, 0.22);
+}
+
+.failure-stage-badge {
+  border: 0;
+}
+
+.failure-raw-details {
+  border: 0;
+  border-radius: 8px;
+  background: rgba(0, 0, 0, 0.22);
+}
+
+[data-theme="light"] .failure-raw-details,
+:root[data-theme="light"] .failure-raw-details {
+  background: rgba(15, 20, 28, 0.04);
+}
+
+/* ----------------------------------------------------------------------------
+ * 3. Bottom Composer — Single Softly Elevated Surface (Zero Nested Double Borders)
+ * ---------------------------------------------------------------------------- */
+
+.composer-wrap {
+  padding: 8px 14px 14px;
+  background: transparent;
+}
+
+.composer-retry-banner {
+  border: 0;
+  border-radius: 10px;
+  background: rgba(245, 158, 11, 0.09);
+  box-shadow: inset 0 0 0 1px rgba(245, 158, 11, 0.24);
+}
+
+.composer-queue-bar {
+  border: 0;
+  border-radius: 10px;
+  background: var(--pm-craft-step-bg);
+  box-shadow: inset 0 0 0 1px var(--pm-craft-hairline);
+}
+
+.composer-queue-item {
+  border: 0;
+  background: var(--pm-craft-tonal-btn);
+}
+
+.composer {
+  background: var(--pm-craft-composer-bg);
+  border: 1px solid transparent;
+  border-radius: 14px;
+  padding: 10px 12px 9px;
+  gap: 8px;
+  box-shadow: none;
+  transition:
+    background 180ms cubic-bezier(0.22, 1, 0.36, 1),
+    border-color 180ms cubic-bezier(0.22, 1, 0.36, 1),
+    box-shadow 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.composer:focus-within {
+  background: var(--pm-craft-composer-focus-bg);
+  border-color: var(--pm-craft-composer-focus-border);
+  box-shadow: 0 0 0 3px var(--pm-craft-composer-focus-glow);
+}
+
+[data-theme="light"] .composer,
+:root[data-theme="light"] .composer {
+  background: var(--pm-craft-composer-bg);
+  border-color: rgba(15, 20, 28, 0.09);
+  box-shadow: 0 1px 3px rgba(15, 20, 28, 0.04);
+}
+
+[data-theme="light"] .composer:focus-within,
+:root[data-theme="light"] .composer:focus-within {
+  border-color: var(--pm-craft-composer-focus-border);
+  box-shadow: 0 0 0 3px var(--pm-craft-composer-focus-glow);
+}
+
+.composer-plan-banner {
+  border: 0;
+  border-radius: 9px;
+  background: var(--pm-craft-tonal-btn);
+  padding: 6px 9px;
+}
+
+.composer-selection-chip {
+  border: 0;
+  border-radius: 8px;
+  background: var(--pm-craft-tonal-btn);
+  padding: 4px 8px;
+}
+
+.composer-input {
+  font-size: 13px;
+  line-height: 1.54;
+  color: var(--pm-text);
+}
+
+.composer-input::placeholder {
+  color: var(--pm-text-3);
+}
+
+/* Zero nested double borders on OhMyGame model pill & composer inline controls */
+.composer .composer-attach-btn {
+  width: 28px;
+  height: 28px;
+  border-radius: 999px;
+  color: var(--pm-text-2);
+  transition: background 140ms ease, color 140ms ease;
+}
+
+.composer .composer-attach-btn:hover:not(:disabled) {
+  background: var(--pm-craft-tonal-btn-hover);
+  color: var(--pm-text);
+}
+
+.composer .composer-ai-btn.pm-model-pill {
+  border-color: transparent;
+  background: var(--pm-craft-tonal-btn);
+}
+
+.composer .composer-ai-btn.pm-model-pill:hover,
+.composer .composer-ai-btn.pm-model-pill.open {
+  border-color: transparent;
+  background: var(--pm-craft-tonal-btn-hover);
+}
+
+.composer .pm-art-pill-btn {
+  border-color: transparent;
+  background: transparent;
+  padding: 0 8px;
+  color: var(--pm-text-2);
+}
+
+.composer .pm-art-pill-btn:hover,
+.composer .pm-art-pill-btn.open {
+  border-color: transparent;
+  background: var(--pm-craft-tonal-btn-hover);
+  color: var(--pm-text);
+}
+
+.composer .pm-art-pill-btn.is-selected {
+  border-color: transparent;
+  background: var(--pm-craft-tonal-btn-active);
+  color: var(--pm-text);
+}
+
+/* Harmonize Art Style Popover Menu with OhMyGame Frosted Dark/Light Glass */
+.pm-art-pill-menu {
+  border-radius: 13px;
+  border: 1px solid rgba(255, 255, 255, 0.10);
+  background: rgba(24, 26, 32, 0.94);
+  backdrop-filter: blur(24px) saturate(180%);
+  -webkit-backdrop-filter: blur(24px) saturate(180%);
+  box-shadow:
+    0 18px 46px rgba(0, 0, 0, 0.52),
+    inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  padding: 5px;
+}
+
+.pm-art-pill-option.is-active {
+  background: rgba(255, 255, 255, 0.095);
+}
+
+.pm-art-pill-check {
+  color: rgba(255, 255, 255, 0.90);
+}
+
+[data-theme="light"] .pm-art-pill-menu,
+:root[data-theme="light"] .pm-art-pill-menu {
+  border-color: rgba(15, 20, 28, 0.10);
+  background: rgba(252, 252, 251, 0.96);
+  box-shadow:
+    0 16px 40px rgba(15, 20, 28, 0.14),
+    inset 0 1px 0 rgba(255, 255, 255, 0.80);
+}
+
+[data-theme="light"] .pm-art-pill-option.is-active,
+:root[data-theme="light"] .pm-art-pill-option.is-active {
+  background: rgba(15, 20, 28, 0.065);
+}
+
+[data-theme="light"] .pm-art-pill-check,
+:root[data-theme="light"] .pm-art-pill-check {
+  color: #161618;
+}
+
+.composer .composer-mode-seg {
+  border: 0;
+  background: var(--pm-craft-tonal-btn);
+  padding: 2px;
+}
+
+.composer .composer-mode-seg button.active {
+  background: var(--pm-craft-tonal-btn-active);
+  color: var(--pm-text);
+}
+
+.composer .send-circle {
+  width: 28px;
+  height: 28px;
+  background: rgba(255, 255, 255, 0.92);
+  color: #0b0c0f;
+}
+
+.composer .send-circle:hover:not(:disabled) {
+  background: #ffffff;
+}
+
+[data-theme="light"] .composer .send-circle,
+:root[data-theme="light"] .composer .send-circle {
+  background: #18181b;
+  color: #ffffff;
+}
+
+[data-theme="light"] .composer .send-circle:hover:not(:disabled),
+:root[data-theme="light"] .composer .send-circle:hover:not(:disabled) {
+  background: #27272a;
+}
+
+/* ----------------------------------------------------------------------------
+ * 4. Right Game Stage — Extreme Deference & Zero-Chrome Frosted Control Bars
+ * ---------------------------------------------------------------------------- */
+
+.stage-pane {
+  background: var(--pm-app);
+}
+
+.stage-canvas-shell {
+  background: var(--pm-stage-bg);
+  padding: 10px 14px;
+}
+
+#stage-frame {
+  background: var(--pm-stage-bg);
+}
+
+/* Borderless Artwork Frame — Maximum Contrast for Live Game */
+#stage-frame-box,
+.stage-frame-box {
+  border: 0;
+  border-radius: 12px;
+  box-shadow:
+    0 14px 40px rgba(0, 0, 0, 0.50),
+    0 0 0 1px rgba(255, 255, 255, 0.065);
+}
+
+[data-theme="light"] #stage-frame-box,
+[data-theme="light"] .stage-frame-box,
+:root[data-theme="light"] #stage-frame-box,
+:root[data-theme="light"] .stage-frame-box {
+  box-shadow:
+    0 10px 28px rgba(15, 20, 28, 0.16),
+    0 0 0 1px rgba(15, 20, 28, 0.08);
+}
+
+.window.stage-fullscreen #stage-frame-box,
+.window.stage-fullscreen .stage-frame-box,
+.window.stage-theatre #stage-frame-box,
+.window.stage-theatre .stage-frame-box {
+  border-radius: 0;
+  box-shadow: none;
+}
+
+/* Frosted Top Stage Dev Toolbar & A/B Compare Bar */
+.stage-tabs-bar,
+.stage-tabs-bar.stage-dev-toolbar {
+  min-height: 36px;
+  padding: 0 14px;
+  background: var(--pm-craft-stage-glass);
+  backdrop-filter: blur(18px) saturate(160%);
+  -webkit-backdrop-filter: blur(18px) saturate(160%);
+  border-bottom: 1px solid var(--pm-craft-hairline);
+}
+
+.stage-tabs-bar .quiet-btn {
+  height: 26px;
+  padding: 0 9px;
+  border-radius: 7px;
+  font-size: 12px;
+  color: var(--pm-text-2);
+}
+
+.stage-tabs-bar .quiet-btn:hover:not(:disabled),
+.stage-tabs-bar .quiet-btn.active {
+  background: var(--pm-craft-tonal-btn-hover);
+  color: var(--pm-text);
+}
+
+.ab-bar,
+.draft-preview-bar {
+  background: var(--pm-craft-stage-glass);
+  backdrop-filter: blur(18px) saturate(160%);
+  -webkit-backdrop-filter: blur(18px) saturate(160%);
+  border-bottom: 1px solid var(--pm-craft-hairline);
+  padding: 0 14px;
+}
+
+.ab-seg {
+  background: var(--pm-craft-tonal-btn);
+  border-radius: 7px;
+  padding: 2px;
+}
+
+/* Frosted Bottom Stage Control Bar — Borderless Ghost Controls */
+.stage-floating-hud,
+.stage-bottom-bar {
+  height: 38px;
+  min-height: 38px;
+  padding: 0 14px;
+  gap: 10px;
+  background: var(--pm-craft-stage-glass);
+  backdrop-filter: blur(18px) saturate(160%);
+  -webkit-backdrop-filter: blur(18px) saturate(160%);
+  border-top: 1px solid var(--pm-craft-hairline);
+}
+
+.stage-hud-hint {
+  flex: 1 1 0;
+  min-width: 0;
+  max-width: none;
+  color: var(--pm-text-3);
+  font-size: 11.5px;
+  letter-spacing: -0.004em;
+}
+
+.stage-hud-actions {
+  gap: 3px;
+  flex: 0 0 auto;
+}
+
+.stage-hud-actions > button {
+  height: 26px;
+  min-width: 26px;
+  padding: 0 9px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--pm-text-2);
+  font-size: 12px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  transition:
+    background 140ms cubic-bezier(0.22, 1, 0.36, 1),
+    color 140ms ease;
+}
+
+.stage-hud-actions > button.icon-btn,
+.stage-hud-actions > button.stage-hud-icon-btn {
+  width: 26px;
+  padding: 0;
+}
+
+.stage-hud-actions > button:hover:not(:disabled) {
+  background: var(--pm-craft-tonal-btn-hover);
+  border-color: transparent;
+  color: var(--pm-text);
+}
+
+.stage-hud-actions > button.active {
+  background: var(--pm-craft-tonal-btn-active);
+  border-color: transparent;
+  color: var(--pm-text);
+}
+
+.stage-hud-actions > #btn-record-clip.is-recording {
+  background: rgba(248, 113, 113, 0.16);
+  color: #fca5a5;
+  padding: 0 8px;
+  font-variant-numeric: tabular-nums;
+}
+
+.stage-hud-actions > #btn-record-clip.is-recording:hover:not(:disabled) {
+  background: rgba(248, 113, 113, 0.24);
+  color: #fecaca;
+}
+
+[data-theme="light"] .stage-hud-actions > #btn-record-clip.is-recording,
+:root[data-theme="light"] .stage-hud-actions > #btn-record-clip.is-recording {
+  background: rgba(220, 38, 38, 0.12);
+  color: #dc2626;
+}
+
+/* Frosted Stage Art Style Bar — Zero Heavy Capsule Borders & Zero Neon Blue */
+.pm-art-recipe-dock {
+  height: 36px;
+  min-height: 36px;
+  padding: 0 14px;
+  border-top: 1px solid rgba(255, 255, 255, 0.045);
+  background: var(--pm-craft-stage-glass);
+  backdrop-filter: blur(18px) saturate(160%);
+  -webkit-backdrop-filter: blur(18px) saturate(160%);
+}
+
+[data-theme="light"] .pm-art-recipe-dock,
+:root[data-theme="light"] .pm-art-recipe-dock {
+  border-top-color: rgba(15, 20, 28, 0.055);
+}
+
+.pm-art-switcher-title {
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--pm-text-3);
+}
+
+.pm-art-switcher-grid {
+  gap: 3px;
+}
+
+.pm-art-card {
+  height: 24px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--pm-text-2);
+  transition:
+    background 140ms cubic-bezier(0.22, 1, 0.36, 1),
+    color 140ms ease,
+    box-shadow 140ms ease;
+}
+
+.pm-art-card:hover:not(:disabled) {
+  border-color: transparent;
+  background: var(--pm-craft-tonal-btn-hover);
+  color: var(--pm-text);
+}
+
+.pm-art-card.is-active {
+  border-color: transparent;
+  background: var(--pm-craft-tonal-btn-active);
+  color: var(--pm-text);
+  box-shadow: inset 0 0 0 1px var(--pm-line-strong);
+}
+
+.pm-art-switcher-actions .pm-ux-mini-btn {
+  height: 24px;
+  padding: 0 7px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--pm-text-3);
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.pm-art-switcher-actions .pm-ux-mini-btn:hover:not(:disabled) {
+  background: var(--pm-craft-tonal-btn-hover);
+  color: var(--pm-text);
+}
+
+/* Frosted Stage More Popover & Stage Overlay Chips / Drawers */
+.popover.stage-more-popover {
+  width: min(184px, calc(100vw - 24px));
+  padding: 5px;
+  gap: 2px;
+  border-radius: 12px;
+  border: 1px solid rgba(255, 255, 255, 0.10);
+  background: var(--pm-craft-menu-glass);
+  backdrop-filter: blur(24px) saturate(180%);
+  -webkit-backdrop-filter: blur(24px) saturate(180%);
+  box-shadow:
+    0 18px 44px rgba(0, 0, 0, 0.52),
+    0 2px 10px rgba(0, 0, 0, 0.24),
+    inset 0 1px 0 rgba(255, 255, 255, 0.08);
+}
+
+[data-theme="light"] .popover.stage-more-popover,
+:root[data-theme="light"] .popover.stage-more-popover {
+  border-color: rgba(15, 20, 28, 0.10);
+  box-shadow:
+    0 16px 40px rgba(15, 20, 28, 0.14),
+    0 2px 8px rgba(15, 20, 28, 0.06),
+    inset 0 1px 0 rgba(255, 255, 255, 0.78);
+}
+
+.stage-more-popover .quiet-btn {
+  min-height: 29px;
+  height: 29px;
+  padding-inline: 9px;
+  border-radius: 7px;
+  font-size: 12px;
+  color: var(--pm-text);
+  opacity: 0.86;
+}
+
+.stage-more-popover .quiet-btn:hover:not(:disabled) {
+  opacity: 1;
+  background: var(--pm-craft-tonal-btn-hover);
+}
+
+.stage-more-sep {
+  background: var(--pm-craft-hairline);
+}
+
+.selection-chip,
+.fullscreen-exit-pill,
+.stage-annotator-toolbar {
+  background: rgba(20, 22, 28, 0.84);
+  backdrop-filter: blur(20px) saturate(170%);
+  -webkit-backdrop-filter: blur(20px) saturate(170%);
+  border: 1px solid rgba(255, 255, 255, 0.10);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.44);
+}
+
+.selection-chip button {
+  border: 0;
+  background: rgba(255, 255, 255, 0.10);
+  border-radius: 6px;
+}
+
+.selection-chip button:hover {
+  background: rgba(255, 255, 255, 0.20);
+}
+
+.quick-tune-strip,
+.stage-diag-drawer,
+.stage-console-drawer,
+.stage-inspector-drawer {
+  background: var(--pm-craft-stage-glass);
+  backdrop-filter: blur(18px) saturate(160%);
+  -webkit-backdrop-filter: blur(18px) saturate(160%);
+  border-top: 1px solid rgba(255, 255, 255, 0.045);
+}
+
+[data-theme="light"] .quick-tune-strip,
+[data-theme="light"] .stage-diag-drawer,
+[data-theme="light"] .stage-console-drawer,
+[data-theme="light"] .stage-inspector-drawer,
+:root[data-theme="light"] .quick-tune-strip,
+:root[data-theme="light"] .stage-diag-drawer,
+:root[data-theme="light"] .stage-console-drawer,
+:root[data-theme="light"] .stage-inspector-drawer {
+  border-top-color: rgba(15, 20, 28, 0.055);
+}
+
+.quick-tune-strip {
+  padding: 7px 14px;
+  gap: 12px;
+}
+
+.quick-tune-actions {
+  gap: 6px;
+}
+
+.quick-tune-actions .outline-btn {
+  height: 26px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 7px;
+  background: var(--pm-craft-tonal-btn);
+  color: var(--pm-text-2);
+  font-size: 11.5px;
+  font-weight: 500;
+}
+
+.quick-tune-actions .outline-btn:hover:not(:disabled) {
+  background: var(--pm-craft-tonal-btn-hover);
+  color: var(--pm-text);
+}
+
+.quick-tune-actions .primary-btn {
+  height: 26px;
+  padding: 0 11px;
+  border-radius: 7px;
+  font-size: 11.5px;
+  font-weight: 560;
+}
+
+.quick-tune-actions .primary-btn:disabled {
+  opacity: 0.26;
+}
+
+/* Docked & Floating Tuning Panel Harmonization */
+.stage-pane[data-active-tab="tuning"].is-tuning-docked > #view-tuning.tuning-floating-drawer.active,
+.stage-pane.is-tuning-docked:has(#view-tuning.active) > #view-tuning.tuning-floating-drawer.active {
+  background: var(--pm-pane);
+  border-left: 1px solid var(--pm-craft-hairline);
+}
+
+.stage-pane.is-tuning-overlay > #view-tuning.is-tuning-overlay.active,
+#view-tuning.tuning-floating-drawer.is-tuning-overlay.active {
+  background: var(--pm-craft-menu-glass);
+  border-color: rgba(255, 255, 255, 0.10);
+  backdrop-filter: blur(24px) saturate(180%);
+  -webkit-backdrop-filter: blur(24px) saturate(180%);
+}
+
+/* ----------------------------------------------------------------------------
+ * 5. Narrow Viewport Protection (960px & Compact Stage Widths — Zero Clipping)
+ * ---------------------------------------------------------------------------- */
+
+.stage-bottom-bar[data-hud-density="compact"] {
+  padding: 0 10px;
+  gap: 6px;
+}
+
+.stage-bottom-bar[data-hud-density="compact"] .stage-hud-actions {
+  gap: 2px;
+}
+
+.stage-bottom-bar[data-hud-density="compact"] .stage-hud-actions > button {
+  padding: 0 7px;
+  font-size: 11.5px;
+}
+
+.stage-bottom-bar[data-hud-density="compact"] .stage-hud-actions > button.stage-hud-icon-btn {
+  width: 26px;
+  padding: 0;
+}
+
+.stage-bottom-bar[data-hud-density="compact"]:has(#btn-record-clip.is-recording) .stage-hud-hint {
+  display: none;
+}
+
+@media (max-width: 1060px) {
+  .stage-canvas-shell {
+    padding: 8px 10px;
+  }
+
+  .stage-floating-hud,
+  .stage-bottom-bar {
+    padding: 0 10px;
+    gap: 6px;
+  }
+
+  .stage-hud-actions {
+    gap: 2px;
+  }
+
+  .stage-hud-actions > button {
+    padding: 0 7px;
+    font-size: 11.5px;
+  }
+
+  .stage-hud-actions > button.stage-hud-icon-btn {
+    width: 26px;
+    padding: 0;
+  }
+
+  .stage-floating-hud:has(#btn-record-clip.is-recording) .stage-hud-hint,
+  .stage-bottom-bar:has(#btn-record-clip.is-recording) .stage-hud-hint {
+    display: none;
+  }
+
+  .pm-art-recipe-dock {
+    padding: 0 10px;
+  }
+
+  .chat-scroll {
+    padding: 10px 13px 14px;
+    gap: 14px;
+  }
+
+  .composer-wrap {
+    padding: 6px 10px 10px;
+  }
+
+  .composer {
+    padding: 9px 10px 8px;
+  }
+
+  :root[data-ui-mode="creator"] .composer-foot,
+  body[data-ui-mode="creator"] .composer-foot {
+    gap: 4px;
+  }
+
+  :root[data-ui-mode="creator"] .composer-foot-left,
+  body[data-ui-mode="creator"] .composer-foot-left {
+    gap: 3px;
+  }
+
+  .composer .composer-attach-btn {
+    width: 26px;
+    height: 26px;
+  }
+
+  .composer .composer-ai-btn.pm-model-pill {
+    height: 26px;
+    padding: 0 6px 0 5px;
+    gap: 3px;
+    font-size: 11px;
+  }
+
+  .composer .pm-model-pill-effort {
+    font-size: 10.5px;
+  }
+
+  .composer .pm-art-pill-btn {
+    height: 26px;
+    padding: 0 6px;
+    gap: 3px;
+    font-size: 11px;
+  }
+
+  .composer .send-circle {
+    width: 26px;
+    height: 26px;
+  }
+}

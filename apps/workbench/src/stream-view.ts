@@ -10,6 +10,11 @@ import {
 } from "@pressmake/protocol";
 import type { WorkbenchAppContext } from "./app-context.js";
 import type { I18nKey } from "./i18n.js";
+import {
+  createCraftEmptyStreamIntro,
+  createCraftVerifyIcon,
+  resolveTimelineToneClass,
+} from "./creator-craft/index.js";
 import { auditedActionEvidenceFrames, buildPlaytestPolishPrompt, evidenceFrameLabel, selectPlayableEvidenceFrames, summarizeRevisionEvidence } from "./evidence.js";
 import { renderSafeMarkdown } from "./markdown.js";
 import type { SettingsModalTab } from "./settings-modal.js";
@@ -495,7 +500,7 @@ export function createStreamView(context: StreamViewContext) {
     onToggle: () => void;
   }): HTMLDivElement {
     const card = document.createElement("div");
-    card.className = `timeline-card${opts.isLive ? " is-live" : ""}`;
+    card.className = `timeline-card pm-craft-step-capsule ${resolveTimelineToneClass(opts.overallStatus)}${opts.isLive ? " is-live" : ""}`;
 
     const head = document.createElement("button");
     head.type = "button";
@@ -521,6 +526,7 @@ export function createStreamView(context: StreamViewContext) {
     const right = document.createElement("span");
     right.className = "timeline-head-right";
     const timerEl = document.createElement("span");
+    timerEl.className = "timeline-timer";
     timerEl.textContent = formatElapsedShort(opts.elapsedSec);
     const countEl = document.createElement("span");
     countEl.className = "timeline-count-pill";
@@ -951,7 +957,7 @@ export function createStreamView(context: StreamViewContext) {
   function ensureLiveTimelineElements(live: NonNullable<typeof liveAssistant>): void {
     if (live.timeline) return;
     const timeline = document.createElement("div");
-    timeline.className = "timeline-card is-live";
+    timeline.className = "timeline-card pm-craft-step-capsule is-running is-live";
 
     const head = document.createElement("button");
     head.type = "button";
@@ -968,6 +974,7 @@ export function createStreamView(context: StreamViewContext) {
     const right = document.createElement("span");
     right.className = "timeline-head-right";
     const timerEl = document.createElement("span");
+    timerEl.className = "timeline-timer";
     const countEl = document.createElement("span");
     countEl.className = "timeline-count-pill";
     const chev = document.createElement("span");
@@ -1267,20 +1274,7 @@ export function createStreamView(context: StreamViewContext) {
   }
 
   function createVerifyStatusIcon(status: VerifyPillStatus): HTMLSpanElement {
-    const icon = document.createElement("span");
-    icon.className = `turn-verify-icon is-${status}`;
-    icon.setAttribute("aria-hidden", "true");
-    if (status === "passed") {
-      icon.innerHTML =
-        '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="6.2" /><path d="M5.3 8.2l1.8 1.8 3.6-3.8" /></svg>';
-    } else if (status === "failed") {
-      icon.innerHTML =
-        '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="6.2" /><path d="M5.8 5.8l4.4 4.4M10.2 5.8l-4.4 4.4" /></svg>';
-    } else {
-      icon.innerHTML =
-        '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><circle cx="8" cy="8" r="6.2" /><path d="M5.6 8h4.8" /></svg>';
-    }
-    return icon;
+    return createCraftVerifyIcon(status);
   }
 
   function createAiRevisionActions(snap: StudioProjectSnapshot, rev: StudioProjectSnapshot["revisions"][number]): HTMLElement {
@@ -1305,7 +1299,9 @@ export function createStreamView(context: StreamViewContext) {
     for (const action of actions) {
       const button = document.createElement("button");
       button.type = "button";
-      button.className = action.primary && stageState.aiPreviewPending ? "primary-btn" : "outline-btn";
+      button.className = action.primary && stageState.aiPreviewPending
+        ? "primary-btn pm-craft-action-btn"
+        : "outline-btn pm-craft-action-btn";
       button.textContent = action.label;
       button.disabled = !isCurrent();
       button.addEventListener("click", () => { if (isCurrent()) action.run(); });
@@ -1317,14 +1313,12 @@ export function createStreamView(context: StreamViewContext) {
   function renderStream(): void {
     const follow = isChatNearBottom();
     const scrollTop = dom.chatScroll.scrollTop;
-    dom.chatScroll.innerHTML = "";
+    dom.chatScroll.replaceChildren();
     const snap = projectState.snapshot;
 
     if (!snap) {
       liveAssistant = null;
-      const intro = document.createElement("div");
-      intro.className = "msg-agent";
-      intro.innerHTML = `<div class="agent-prose">用右侧的精选模板开玩和调参。连接 AI 后，也可以用对话从空白开始。</div>`;
+      const intro = createCraftEmptyStreamIntro("用右侧的精选模板开玩和调参。连接 AI 后，也可以用对话从空白开始。");
       dom.chatScroll.appendChild(intro);
       return;
     }
@@ -1429,17 +1423,15 @@ export function createStreamView(context: StreamViewContext) {
         if (!hasAiCompletionNote) card.appendChild(createAiRevisionActions(snap, rev));
       } else if (rev.parentRevision && snap.pointers.previewRev === rev.revision) {
         const cmpPrevBtn = document.createElement("button");
-        cmpPrevBtn.className = "outline-btn";
-        cmpPrevBtn.style.height = "24px";
-        cmpPrevBtn.style.fontSize = "11px";
+        cmpPrevBtn.type = "button";
+        cmpPrevBtn.className = "outline-btn pm-craft-action-btn";
         cmpPrevBtn.textContent = `对比 v${rev.parentRevision}`;
         cmpPrevBtn.addEventListener("click", () => {
           void context.preview.startAbCompare(rev.parentRevision!, rev.revision);
         });
         const undoBtn = document.createElement("button");
-        undoBtn.className = "outline-btn";
-        undoBtn.style.height = "24px";
-        undoBtn.style.fontSize = "11px";
+        undoBtn.type = "button";
+        undoBtn.className = "outline-btn pm-craft-action-btn";
         undoBtn.textContent = `撤销回 v${rev.parentRevision}`;
         undoBtn.addEventListener("click", () => {
           void context.tuning.handleRollback(rev.parentRevision!);
@@ -1447,17 +1439,15 @@ export function createStreamView(context: StreamViewContext) {
         quickActions.append(cmpPrevBtn, undoBtn);
       } else if (snap.pointers.previewRev && snap.pointers.previewRev !== rev.revision) {
         const cmpBtn = document.createElement("button");
-        cmpBtn.className = "outline-btn";
-        cmpBtn.style.height = "24px";
-        cmpBtn.style.fontSize = "11px";
+        cmpBtn.type = "button";
+        cmpBtn.className = "outline-btn pm-craft-action-btn";
         cmpBtn.textContent = `对比 v${rev.revision}`;
         cmpBtn.addEventListener("click", () => {
           void context.preview.startAbCompare(rev.revision, snap.pointers.previewRev!);
         });
         const rbBtn = document.createElement("button");
-        rbBtn.className = "outline-btn";
-        rbBtn.style.height = "24px";
-        rbBtn.style.fontSize = "11px";
+        rbBtn.type = "button";
+        rbBtn.className = "outline-btn pm-craft-action-btn";
         rbBtn.textContent = `回到 v${rev.revision}`;
         rbBtn.addEventListener("click", () => {
           void context.tuning.handleRollback(rev.revision);
@@ -2047,9 +2037,7 @@ export function createStreamView(context: StreamViewContext) {
         nudgeText.textContent = "还没连接 AI？接入后即可用中文改游戏";
         const nudgeBtn = document.createElement("button");
         nudgeBtn.type = "button";
-        nudgeBtn.className = "primary-btn";
-        nudgeBtn.style.height = "24px";
-        nudgeBtn.style.fontSize = "11px";
+        nudgeBtn.className = "primary-btn pm-craft-action-btn";
         nudgeBtn.textContent = "去连接";
         nudgeBtn.addEventListener("click", () => void context.settings.openAiSettingsModal());
         nudge.append(nudgeText, nudgeBtn);
