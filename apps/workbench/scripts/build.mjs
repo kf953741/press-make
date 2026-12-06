@@ -10,7 +10,13 @@ const pkgDir = path.resolve(path.dirname(scriptPath), "..");
 const srcDir = path.join(pkgDir, "src");
 const partialsDir = path.join(srcDir, "partials");
 const distDir = path.join(pkgDir, "dist");
-const staticFiles = ["index.html", "styles.css", "session/object-inspector.css", "studio-ux/studio-ux.css"];
+const staticFiles = [
+  "index.html",
+  "styles.css",
+  "session/object-inspector.css",
+  "studio-ux/studio-ux.css",
+  "cloud-publish/cloud-publish.css",
+];
 const bundleOutputs = ["app.js", "glb-webgl.js"];
 
 const INCLUDE_LINE_RE = /^([ \t]*)<!--\s*@include\s+([^>\s]+?)\s*-->[ \t]*$/gm;

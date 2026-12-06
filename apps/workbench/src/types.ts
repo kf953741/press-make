@@ -1,3 +1,4 @@
+import type { PressMakeCloudDesktopBridge } from "@pressmake/cloud-contract";
 import type {
   AcpDiscoveryStatus,
   AiRequestErrorDiagnosis,
@@ -709,7 +710,7 @@ export interface WorkshopAssetWriteRequest extends WorkshopProjectSession {
 }
 export type WorkshopAssetWriteResult<T> = TurnExecutionResult & { assetResult?: T };
 
-export interface PressMakeDesktopBridge {
+export interface PressMakeDesktopBridge extends Partial<PressMakeCloudDesktopBridge> {
   getDesktopInfo(): Promise<DesktopInfo>;
   getHostStatus(): Promise<Record<string, unknown>>;
   getProjectState(): Promise<StudioProjectSnapshot>;
