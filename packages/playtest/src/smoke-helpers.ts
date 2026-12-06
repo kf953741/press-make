@@ -8,6 +8,15 @@ import {
   type ViewportPreset,
 } from "@pressmake/protocol";
 import { formatStoredEvidencePath } from "./core-assertions.js";
+import {
+  assessCanvasFrameHealth,
+  buildDeliveryHealthReport,
+  type CanvasFrameClassification,
+  type CanvasHealthAssessment,
+  type DeliveryFrameStats,
+  type DeliveryHealthReport,
+  type InPageDeliveryHealthSnapshot,
+} from "./delivery-health-gate.js";
 
 export const FAST_SMOKE_RENDER_ASSERTION_ID = "fast_smoke_render" as const;
 
@@ -26,6 +35,10 @@ export interface NonBlankCanvasAssessment {
   channelSpread: number;
   sampledPixels: number;
   reason?: string;
+  classification?: CanvasFrameClassification;
+  isDarkScene?: boolean;
+  webglContextLost?: boolean;
+  stats?: DeliveryFrameStats;
 }
 
 /**
@@ -57,102 +70,17 @@ export const IN_PAGE_FIND_LARGEST_CANVAS_RECT_FN = `(() => {
 })()`;
 
 /**
- * Inspects a decoded RGBA PNG screenshot within the primary `<canvas>` region to reject
- * blank, unrendered, or uniform solid-color frames during fast smoke verification.
+ * Inspects a decoded RGBA PNG screenshot within the primary `<canvas>` region (plus optional
+ * in-page WebGL/draw telemetry) to reject blank black/white/uniform/context-lost/never-drawn
+ * frames during fast smoke verification while passing valid dark/nocturnal game scenes.
  */
 export function assessNonBlankCanvasFrame(
   decoded: { width: number; height: number; channels: number; pixels: Uint8Array },
   canvasRect: CanvasFrameRect | null,
   viewport: Pick<ViewportPreset, "width" | "height">,
-): NonBlankCanvasAssessment {
-  if (!canvasRect || canvasRect.width <= 0 || canvasRect.height <= 0) {
-    return {
-      nonBlank: false,
-      distinctColorBins: 0,
-      channelSpread: 0,
-      sampledPixels: 0,
-      reason: "No visible <canvas> element with positive CSS dimensions",
-    };
-  }
-  if (canvasRect.backingWidth <= 0 || canvasRect.backingHeight <= 0) {
-    return {
-      nonBlank: false,
-      distinctColorBins: 0,
-      channelSpread: 0,
-      sampledPixels: 0,
-      reason: "<canvas> backing store has zero dimensions",
-    };
-  }
-  if (decoded.width <= 0 || decoded.height <= 0 || decoded.channels < 3) {
-    return {
-      nonBlank: false,
-      distinctColorBins: 0,
-      channelSpread: 0,
-      sampledPixels: 0,
-      reason: "Decoded screenshot image has invalid dimensions",
-    };
-  }
-
-  const scaleX = viewport.width > 0 ? decoded.width / viewport.width : 1;
-  const scaleY = viewport.height > 0 ? decoded.height / viewport.height : 1;
-  const minX = Math.max(0, Math.floor(canvasRect.x * scaleX));
-  const minY = Math.max(0, Math.floor(canvasRect.y * scaleY));
-  const maxX = Math.min(decoded.width - 1, Math.ceil((canvasRect.x + canvasRect.width) * scaleX) - 1);
-  const maxY = Math.min(decoded.height - 1, Math.ceil((canvasRect.y + canvasRect.height) * scaleY) - 1);
-
-  const regionW = maxX - minX + 1;
-  const regionH = maxY - minY + 1;
-  if (regionW <= 0 || regionH <= 0) {
-    return {
-      nonBlank: false,
-      distinctColorBins: 0,
-      channelSpread: 0,
-      sampledPixels: 0,
-      reason: "<canvas> region falls completely outside the captured viewport",
-    };
-  }
-
-  const stepX = Math.max(1, Math.floor(regionW / 48));
-  const stepY = Math.max(1, Math.floor(regionH / 48));
-  const bins = new Set<number>();
-  let minR = 255;
-  let maxR = 0;
-  let minG = 255;
-  let maxG = 0;
-  let minB = 255;
-  let maxB = 0;
-  let sampledPixels = 0;
-
-  for (let y = minY; y <= maxY; y += stepY) {
-    for (let x = minX; x <= maxX; x += stepX) {
-      const idx = (y * decoded.width + x) * decoded.channels;
-      const r = decoded.pixels[idx] ?? 0;
-      const g = decoded.pixels[idx + 1] ?? 0;
-      const b = decoded.pixels[idx + 2] ?? 0;
-      sampledPixels += 1;
-      if (r < minR) minR = r;
-      if (r > maxR) maxR = r;
-      if (g < minG) minG = g;
-      if (g > maxG) maxG = g;
-      if (b < minB) minB = b;
-      if (b > maxB) maxB = b;
-      bins.add(((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3));
-    }
-  }
-
-  const channelSpread = maxR - minR + (maxG - minG) + (maxB - minB);
-  const nonBlank = sampledPixels > 0 && (bins.size >= 2 || channelSpread >= 12);
-  return {
-    nonBlank,
-    distinctColorBins: bins.size,
-    channelSpread,
-    sampledPixels,
-    ...(nonBlank
-      ? {}
-      : {
-          reason: `Canvas appears blank or uniform (distinctColorBins=${bins.size}, channelSpread=${channelSpread})`,
-        }),
-  };
+  runtimeHealth?: InPageDeliveryHealthSnapshot | null,
+): CanvasHealthAssessment {
+  return assessCanvasFrameHealth(decoded, canvasRect, viewport, runtimeHealth);
 }
 
 export interface FastSmokeAssertionInput {
@@ -167,6 +95,8 @@ export interface FastSmokeAssertionInput {
   seedSceneMismatch?: string | undefined;
   pageErrors: readonly string[];
   consoleErrors: readonly string[];
+  missingAssets?: readonly string[] | undefined;
+  nonBlockingWarnings?: readonly string[] | undefined;
   capturedSmoke: boolean;
   canvasCheck: NonBlankCanvasAssessment;
   storedFrame?: string | undefined;
@@ -174,10 +104,38 @@ export interface FastSmokeAssertionInput {
   smokeTick?: number | undefined;
 }
 
+function toCanvasHealthAssessment(check: NonBlankCanvasAssessment): CanvasHealthAssessment {
+  const stats: DeliveryFrameStats = check.stats ?? {
+    sampledPixels: check.sampledPixels,
+    distinctColorBins: check.distinctColorBins,
+    channelSpread: check.channelSpread,
+    maxChannelDelta: check.channelSpread,
+    meanLuma: 0,
+    lumaStdDev: 0,
+    rgbStdDev: 0,
+    dominantBinRatio: check.nonBlank ? 0.5 : 1,
+    nonDominantPixels: check.nonBlank ? Math.max(2, check.distinctColorBins) : 0,
+    meaningfulDiffPixels: check.nonBlank ? Math.max(2, check.distinctColorBins) : 0,
+    brightAccentPixels: 0,
+  };
+  return {
+    nonBlank: check.nonBlank,
+    distinctColorBins: check.distinctColorBins,
+    channelSpread: check.channelSpread,
+    sampledPixels: check.sampledPixels,
+    classification: check.classification ?? (check.nonBlank ? "rendered" : "uniform_solid"),
+    isDarkScene: check.isDarkScene ?? false,
+    webglContextLost: check.webglContextLost ?? false,
+    stats,
+    ...(check.reason ? { reason: check.reason } : {}),
+  };
+}
+
 export function buildFastSmokeAssertions(input: FastSmokeAssertionInput): {
   bootPassed: boolean;
   renderPassed: boolean;
   assertions: AssertionResult[];
+  healthReport: DeliveryHealthReport;
 } {
   const {
     viewport,
@@ -197,6 +155,21 @@ export function buildFastSmokeAssertions(input: FastSmokeAssertionInput): {
     frameSha256Hex,
     smokeTick,
   } = input;
+  const missingAssets = input.missingAssets ?? [];
+  const fullCanvasCheck = toCanvasHealthAssessment(canvasCheck);
+
+  const healthReport = buildDeliveryHealthReport({
+    viewportId: viewport.id,
+    canvasCheck: fullCanvasCheck,
+    pageErrors,
+    consoleErrors,
+    missingAssets,
+    ...(input.nonBlockingWarnings ? { nonBlockingWarnings: input.nonBlockingWarnings } : {}),
+    navigationError,
+    inputError,
+    startTransitionError,
+    seedSceneMismatch,
+  });
 
   const bootPassed =
     !navigationError &&
@@ -205,17 +178,18 @@ export function buildFastSmokeAssertions(input: FastSmokeAssertionInput): {
     !seedSceneMismatch &&
     pageErrors.length === 0 &&
     consoleErrors.length === 0 &&
+    missingAssets.length === 0 &&
     hasCanvas &&
     (!profile.requiresPressMakeHook || hookDetected) &&
     (!profile.requiresWebGL || env.webgl2Available) &&
     (!profile.requireHardware3D || env.renderMode === "hardware");
 
   const bootFailureReasons: string[] = [];
-  if (navigationError) bootFailureReasons.push(`Navigation failed: ${navigationError}`);
-  if (inputError) bootFailureReasons.push(`Smoke input failed: ${inputError}`);
+  if (navigationError) bootFailureReasons.push(`[STARTUP_CRASH] Navigation failed: ${navigationError}`);
+  if (inputError) bootFailureReasons.push(`[STARTUP_CRASH] Smoke input failed: ${inputError}`);
   if (startTransitionError) bootFailureReasons.push(startTransitionError);
   if (seedSceneMismatch) bootFailureReasons.push(seedSceneMismatch);
-  if (!hasCanvas) bootFailureReasons.push("No <canvas> element rendered on boot");
+  if (!hasCanvas) bootFailureReasons.push("[BLANK_FRAME] No <canvas> element rendered on boot");
   if (profile.requiresPressMakeHook && !hookDetected) {
     bootFailureReasons.push("window.__PRESSMAKE__ hook not detected");
   }
@@ -225,11 +199,23 @@ export function buildFastSmokeAssertions(input: FastSmokeAssertionInput): {
   if (profile.requireHardware3D && env.renderMode !== "hardware") {
     bootFailureReasons.push(`Hardware 3D unavailable on smoke viewport "${viewport.id}"`);
   }
+  if (missingAssets.length > 0) {
+    bootFailureReasons.push(`Missing/broken critical assets: ${missingAssets.join(" | ")}`);
+  }
   if (pageErrors.length > 0 || consoleErrors.length > 0) {
-    bootFailureReasons.push(`Runtime errors: ${[...pageErrors, ...consoleErrors].join(" | ")}`);
+    bootFailureReasons.push(
+      `[STARTUP_CRASH] Runtime errors: ${[...pageErrors, ...consoleErrors].join(" | ")}`,
+    );
   }
 
-  const renderPassed = capturedSmoke && canvasCheck.nonBlank;
+  const renderPassed = capturedSmoke && fullCanvasCheck.nonBlank && !fullCanvasCheck.webglContextLost;
+  const blankRepairLine = healthReport.repairLines.find((l) => l.startsWith("[BLANK_FRAME:"));
+  const renderMessage = renderPassed
+    ? fullCanvasCheck.isDarkScene
+      ? `Canvas rendered valid dark scene (${fullCanvasCheck.distinctColorBins} color bins, spread=${fullCanvasCheck.channelSpread}, meanLuma=${fullCanvasCheck.stats.meanLuma}, lumaStdDev=${fullCanvasCheck.stats.lumaStdDev})`
+      : `Canvas rendered non-blank (${fullCanvasCheck.distinctColorBins} color bins, spread=${fullCanvasCheck.channelSpread}, meanLuma=${fullCanvasCheck.stats.meanLuma})`
+    : (blankRepairLine ?? fullCanvasCheck.reason ?? "Canvas appears blank or uniform");
+
   const assertions: AssertionResult[] = [
     {
       id: "boot_no_errors",
@@ -250,13 +236,11 @@ export function buildFastSmokeAssertions(input: FastSmokeAssertionInput): {
       ...(storedFrame ? { screenshotPath: storedFrame } : {}),
       ...(frameSha256Hex ? { screenshotSha256Hex: frameSha256Hex } : {}),
       ...(smokeTick !== undefined ? { tick: smokeTick } : {}),
-      message: renderPassed
-        ? `Canvas rendered non-blank (${canvasCheck.distinctColorBins} color bins, spread=${canvasCheck.channelSpread})`
-        : (canvasCheck.reason ?? "Canvas appears blank or uniform"),
+      message: renderMessage,
     },
   ];
 
-  return { bootPassed, renderPassed, assertions };
+  return { bootPassed, renderPassed, assertions, healthReport };
 }
 
 export interface FinalizeFastSmokeEvidenceInput {
@@ -284,6 +268,8 @@ export interface FinalizeFastSmokeEvidenceInput {
   consoleErrors: string[];
   waivedConsoleErrors: string[];
   pageErrors: string[];
+  missingAssets?: string[] | undefined;
+  nonBlockingWarnings?: string[] | undefined;
   durationMs: number;
 }
 
@@ -298,6 +284,7 @@ export function finalizeFastSmokeEvidence(
     ? formatStoredEvidencePath(input.frameSmokePath, input.evidenceBaseDir)
     : undefined;
   const storedTracePath = formatStoredEvidencePath(input.tracePath, input.evidenceBaseDir);
+  const missingAssets = input.missingAssets ?? [];
 
   const { bootPassed, renderPassed, assertions } = buildFastSmokeAssertions({
     viewport: input.viewport,
@@ -311,6 +298,8 @@ export function finalizeFastSmokeEvidence(
     seedSceneMismatch: input.seedSceneMismatch,
     pageErrors: input.pageErrors,
     consoleErrors: input.consoleErrors,
+    missingAssets,
+    nonBlockingWarnings: input.nonBlockingWarnings,
     capturedSmoke: input.capturedSmoke,
     canvasCheck: input.canvasCheck,
     storedFrame,
@@ -318,11 +307,21 @@ export function finalizeFastSmokeEvidence(
     smokeTick: input.smokeTick,
   });
 
+  // Merge critical missing-asset failures (deduplicated) into consoleErrors so every
+  // downstream promotion gate & self-repair consumer receives explicit missing-asset paths.
+  const effectiveConsoleErrors = [...input.consoleErrors];
+  for (const assetErr of missingAssets) {
+    if (!effectiveConsoleErrors.includes(assetErr)) {
+      effectiveConsoleErrors.push(assetErr);
+    }
+  }
+
   const provisionalOk =
     bootPassed &&
     renderPassed &&
     input.pageErrors.length === 0 &&
-    input.consoleErrors.length === 0;
+    effectiveConsoleErrors.length === 0 &&
+    missingAssets.length === 0;
 
   const candidateEvidence: PlaytestEvidence = {
     evidenceId: input.evidenceId,
@@ -341,7 +340,7 @@ export function finalizeFastSmokeEvidence(
     assertions,
     contactSheetPaths: storedFrame ? [storedFrame] : [],
     tracePath: storedTracePath,
-    consoleErrors: input.consoleErrors,
+    consoleErrors: effectiveConsoleErrors,
     waivedConsoleErrors: input.waivedConsoleErrors,
     pageErrors: input.pageErrors,
     durationMs: Math.max(0, input.durationMs),
