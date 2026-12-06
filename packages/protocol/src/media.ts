@@ -371,6 +371,8 @@ export const Model3dJobPollResultSchema = z
     mediaType: z.literal("model/gltf-binary").optional(),
     costUsd: z.number().finite().nonnegative().optional(),
     errorMessage: z.string().optional(),
+    exportFallbackReason: z.string().optional(),
+    warning: z.string().optional(),
   })
   .strict();
 export type Model3dJobPollResult = z.infer<typeof Model3dJobPollResultSchema>;
@@ -413,6 +415,8 @@ export type Model3dGenerationOutcome =
       rigged?: boolean;
       rigFallbackReason?: string;
       animationPresetApplied?: string;
+      exportFallbackReason?: string;
+      warning?: string;
     }
   | {
       outcome: "pending";
@@ -537,6 +541,8 @@ export const MediaJobCheckpointSchema = z
     voxaExportId: z.string().trim().regex(/^[A-Za-z0-9_-]{1,128}$/).optional(),
     voxaExportPolycount: z.number().int().min(100).max(300_000).optional(),
     voxaExportTextureSize: z.number().int().min(64).max(4096).optional(),
+    voxaExportStartedAt: z.string().datetime().optional(),
+    voxaExportFallbackReason: z.string().min(1).max(500).optional(),
   })
   .strict();
 export type MediaJobCheckpoint = z.infer<typeof MediaJobCheckpointSchema>;

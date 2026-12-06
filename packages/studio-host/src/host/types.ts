@@ -379,6 +379,8 @@ export interface StudioHostOptions {
   prebuiltSampleArtifact?: BuiltArtifact;
   /** Optional external staging base directory outside `.pressmake/` & `/tmp` for single-materialize zero-double-copy turns! */
   externalStagingBaseDir?: string;
+  /** Optional shared global `media-jobs.sqlite` path (e.g. desktop `userData/media-jobs.sqlite`) queried/adopted with strict `projectId` isolation. */
+  mediaJobsDbPath?: string;
   /** Optional studio methodology skills directory (`packages/agent/skills` or packaged `studio-skills`) mounted alongside engine skills. */
   studioSkillsDir?: string;
   engineOptions?: Phaser2DEngineOptions;

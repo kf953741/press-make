@@ -51,6 +51,195 @@ import { listChangedSourceEntries, openSourceSnapshotForCommit, readBoundedCasFi
 
 const LIVE_CHAT_REVISION = -1;
 
+const STAGING_WORK_MARKER_RE =
+  /(?:(?:pressmake-staging|candidate-staging)[/\\]run-[A-Za-z0-9._-]+|\.pressmake(?:[/\\]cas)?[/\\]staging[/\\]build-[A-Za-z0-9._-]+)[/\\]work(?:[/\\]|(?=$|[\s)'"\]`<>,;:!?，。；：！？、）]|\.(?=$|\s)))/gi;
+
+const STAGING_TARGET_EXTRACT_RE =
+  /(?:^|[/\\])(?:(?:pressmake-staging|candidate-staging)[/\\]run-[A-Za-z0-9._-]+|\.pressmake(?:[/\\]cas)?[/\\]staging[/\\]build-[A-Za-z0-9._-]+)[/\\]work(?:[/\\](.*))?$/i;
+
+const STAGING_HARD_STOP_RE = /[\r\n'"`()[\]<>,;!?，。；：！？（）【】《》、]/;
+const STAGING_ROOT_BOUNDARY_RE = /[\s(`"'[<=,:;：，。、！？（）【】《》]/;
+
+function safeDecodeUriComponent(raw: string): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+}
+
+function extractStagingRelativeTarget(rawUrlOrPath: string): string | null {
+  let working = rawUrlOrPath.trim();
+  if (/^file:\/\//i.test(working)) {
+    working = working.replace(/^file:\/\/(?:localhost(?=[/\\]))?/i, "");
+  } else if (!/^(?:\/|\\\\|[A-Za-z]:[/\\])/.test(working)) {
+    return null;
+  }
+  const hashIdx = working.indexOf("#");
+  const fragment = hashIdx >= 0 ? working.slice(hashIdx) : "";
+  const withoutHash = hashIdx >= 0 ? working.slice(0, hashIdx) : working;
+  const queryIdx = withoutHash.indexOf("?");
+  const rawPath = queryIdx >= 0 ? withoutHash.slice(0, queryIdx) : withoutHash;
+  const decodedPath = safeDecodeUriComponent(rawPath);
+  const match = STAGING_TARGET_EXTRACT_RE.exec(decodedPath);
+  if (!match) return null;
+  const rawRel = (match[1] ?? "").replace(/\\/g, "/").replace(/^\/+/, "");
+  const normalizedRel = rawRel || ".";
+  return `${normalizedRel}${fragment}`;
+}
+
+function findBareStagingPrefixStart(text: string, markerStart: number): number | null {
+  for (let pos = markerStart - 1; pos >= 0; pos -= 1) {
+    const ch = text[pos]!;
+    if (STAGING_HARD_STOP_RE.test(ch)) return null;
+    if (ch === "/" || ch === "\\") {
+      // Windows drive root: C:\ or C:/
+      if (
+        pos >= 2 &&
+        text[pos - 1] === ":" &&
+        /[A-Za-z]/.test(text[pos - 2]!) &&
+        (pos === 2 || STAGING_ROOT_BOUNDARY_RE.test(text[pos - 3]!))
+      ) {
+        return pos - 2;
+      }
+      // Skip URI schemes reached by the backwards scan, including ordinary HTTPS links.
+      if (text[pos - 1] === ":" && text[pos + 1] === "/" && /[A-Za-z][\w+.-]*:$/.test(text.slice(0, pos))) {
+        return null;
+      }
+      // POSIX root preceded by start-of-string or a delimiter/whitespace
+      if (pos === 0 || STAGING_ROOT_BOUNDARY_RE.test(text[pos - 1]!)) {
+        return pos;
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * Strips ephemeral candidate staging prefixes (both `file://` links and bare POSIX/Windows paths
+ * under `pressmake-staging/run-.../work/`, `candidate-staging/run-.../work/`, and
+ * `.pressmake/staging/build-.../work/`) into durable project-relative paths before persisting
+ * assistant replies into `visible_chat_entries`.
+ */
+export function sanitizeStagingPathsInChatText(text: string): string {
+  if (!text) return text;
+  if (!/pressmake-staging|candidate-staging|\.pressmake|file:\/\//i.test(text)) {
+    return text;
+  }
+
+  // 1. Rewrite Markdown links pointing at ephemeral staging locations.
+  let out = text.replace(
+    /\[([^\r\n\]]+)\]\([ \t]*(?:<([^>\r\n]+)>|([^\s)]+))(?:[ \t]+(?:"[^"\r\n]*"|'[^'\r\n]*'))?[ \t]*\)/g,
+    (full, rawLabel: string, angleUrl: string | undefined, bareUrl: string | undefined) => {
+      const relTarget = extractStagingRelativeTarget(angleUrl ?? bareUrl ?? "");
+      if (!relTarget) return full;
+      const cleanedLabel = sanitizeStagingPathsInChatText(rawLabel).trim();
+      const hadBackticks = /^`[^`]+`$/.test(cleanedLabel);
+      const unwrapped = hadBackticks ? cleanedLabel.slice(1, -1).trim() : cleanedLabel;
+      const relNoFragment = relTarget.replace(/#.*$/, "");
+      const relBase = relNoFragment.split("/").pop() ?? relNoFragment;
+      if (
+        !unwrapped ||
+        unwrapped === relTarget ||
+        unwrapped === relNoFragment ||
+        (unwrapped === relBase && relTarget.includes("/"))
+      ) {
+        return hadBackticks ? `\`${relTarget}\`` : relTarget;
+      }
+      return `${cleanedLabel} (${relTarget})`;
+    },
+  );
+
+  // 2. Rewrite angle-bracket autolinks `<file://...>` pointing at staging paths.
+  out = out.replace(/<(file:\/\/[^<>\r\n]+)>/gi, (full, rawUrl: string) => {
+    const relTarget = extractStagingRelativeTarget(rawUrl);
+    return relTarget ?? full;
+  });
+
+  // 3. Rewrite bare `file://` staging URLs while keeping trailing sentence punctuation intact.
+  out = out.replace(/file:\/\/[^\s)'"\]`<>，。；：！？、）]+/gi, (rawUrl) => {
+    const punctMatch = /[.,;!?]+$/.exec(rawUrl);
+    const trailingPunct = punctMatch ? punctMatch[0] : "";
+    const core = trailingPunct ? rawUrl.slice(0, -trailingPunct.length) : rawUrl;
+    const relTarget = extractStagingRelativeTarget(core);
+    return relTarget ? `${relTarget}${trailingPunct}` : rawUrl;
+  });
+
+  // 4. Rewrite bare POSIX/Windows staging filesystem paths using a backward-anchored scan.
+  const replacements: Array<{ start: number; end: number; value: string }> = [];
+  STAGING_WORK_MARKER_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = STAGING_WORK_MARKER_RE.exec(out)) !== null) {
+    const markerStart = match.index;
+    const markerEnd = markerStart + match[0].length;
+    if (markerStart === 0) continue;
+    const prevCh = out[markerStart - 1];
+    if (prevCh !== "/" && prevCh !== "\\") continue;
+    const prefixStart = findBareStagingPrefixStart(out, markerStart);
+    if (prefixStart === null) continue;
+    const lastMatchedChar = match[0][match[0].length - 1];
+    const hasTrailingSlash = lastMatchedChar === "/" || lastMatchedChar === "\\";
+    if (!hasTrailingSlash) {
+      replacements.push({ start: prefixStart, end: markerEnd, value: "." });
+      continue;
+    }
+    if (lastMatchedChar === "\\") {
+      // Normalize Windows backslashes inside the relative path token immediately following `work\`.
+      let relEnd = markerEnd;
+      while (relEnd < out.length && !/[\s)'"\]`<>.,;:!?，。；：！？、）]/.test(out[relEnd]!)) {
+        relEnd += 1;
+      }
+      // Allow dots inside file paths (e.g. `src\main.ts`), stopping only at trailing sentence punctuation.
+      while (
+        relEnd < out.length &&
+        out[relEnd] === "." &&
+        relEnd + 1 < out.length &&
+        !/[\s)'"\]`<>.,;:!?，。；：！？、）]/.test(out[relEnd + 1]!)
+      ) {
+        relEnd += 1;
+        while (relEnd < out.length && !/[\s)'"\]`<>.,;:!?，。；：！？、）]/.test(out[relEnd]!)) {
+          relEnd += 1;
+        }
+      }
+      const normalizedRel = out.slice(markerEnd, relEnd).replace(/\\/g, "/");
+      replacements.push({ start: prefixStart, end: relEnd, value: normalizedRel });
+    } else {
+      replacements.push({ start: prefixStart, end: markerEnd, value: "" });
+    }
+  }
+
+  if (replacements.length > 0) {
+    let rebuilt = "";
+    let cursor = 0;
+    for (const rep of replacements) {
+      if (rep.start < cursor) continue;
+      rebuilt += out.slice(cursor, rep.start) + rep.value;
+      cursor = rep.end;
+    }
+    rebuilt += out.slice(cursor);
+    out = rebuilt;
+  }
+
+  return out;
+}
+
+export function sanitizeVisibleChatItems(items: readonly ChatHistoryItem[]): ChatHistoryItem[] {
+  return items.map((item) => {
+    const cleanedText = sanitizeStagingPathsInChatText(item.text);
+    const cleanedToolSummary = item.toolSummary
+      ? sanitizeStagingPathsInChatText(item.toolSummary)
+      : undefined;
+    if (cleanedText === item.text && cleanedToolSummary === item.toolSummary) {
+      return item;
+    }
+    return {
+      ...item,
+      text: cleanedText,
+      ...(cleanedToolSummary !== undefined ? { toolSummary: cleanedToolSummary } : {}),
+    };
+  });
+}
+
 function alignSnapshotRevision(snapshot: SessionSnapshot, revision: number): SessionSnapshot {
   if (snapshot.adapterKind !== "codex-cli" && snapshot.adapterKind !== "acp-cli") return snapshot;
   try {
@@ -2782,8 +2971,9 @@ export class LocalLedger {
 
   private insertVisibleChatEntries(previous: number | null, items: readonly ChatHistoryItem[]): number | null {
     if (!items.length) return previous;
+    const sanitized = sanitizeVisibleChatItems(items);
     const row = this.db.prepare("INSERT INTO visible_chat_entries(previous_entry_id, items_json) VALUES (?, ?)")
-      .run(previous, JSON.stringify(items));
+      .run(previous, JSON.stringify(sanitized));
     return Number(row.lastInsertRowid);
   }
 

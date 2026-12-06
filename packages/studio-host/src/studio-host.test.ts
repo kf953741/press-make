@@ -3114,6 +3114,7 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
         cliSessionId: "thread-abc-123",
         payloadJson: JSON.stringify({
           revision: 1,
+          memoryIsolationVersion: 1,
           transcript: [
             { role: "user", content: "Add water shader" },
             { role: "assistant", content: "Implemented water shader in src/main.ts" },
@@ -3142,8 +3143,12 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
           expect(stored.restoreCapability).toBe("transcript-only");
           expect(stored.payloadJson).toContain("water shader");
           const payload = JSON.parse(stored.payloadJson) as {
+            summary?: unknown;
+            memoryIsolationVersion?: number;
             transcript?: Array<{ role?: string; text?: string; at?: string }>;
           };
+          expect(payload.summary).toBeUndefined();
+          expect(payload.memoryIsolationVersion).toBe(1);
           const adapterReadable = (payload.transcript ?? []).filter(
             (item) => (item.role === "user" || item.role === "assistant") && typeof item.text === "string",
           );
@@ -3152,11 +3157,62 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
             role: "assistant",
             text: expect.stringContaining("water shader"),
             at: expect.any(String),
+            kind: "compaction",
           });
         }
       } finally {
         checkLedger2.close();
       }
+
+      // Re-compacting a legacy snapshot that had identical `summary` and `transcript[0]` must not duplicate the summary snippet
+      const legacyDupSummary = `已压缩 codex-cli 会话上下文：保留水体着色器配置。\n${"保留水浪设置。".repeat(76)}\n保留末尾的泡沫材质。`;
+      const legacyDupSnap: SessionSnapshot = {
+        formatVersion: 1,
+        adapterKind: "codex-cli",
+        provider: "codex-cli",
+        modelId: "gpt-5.4",
+        restoreCapability: "transcript-only",
+        cliSessionId: null,
+        payloadJson: JSON.stringify({
+          compacted: true,
+          summary: legacyDupSummary,
+          transcript: [
+            { role: "assistant", text: legacyDupSummary.replace(/\s+/g, "  "), at: now },
+            { role: "user", text: "继续微调水面波浪幅度", at: now },
+          ],
+        }),
+        activeLeafId: null,
+        savedAt: now,
+      };
+      const extLedgerLegacy = new LocalLedger(ledgerPath);
+      try {
+        extLedgerLegacy.updateSessionSnapshot(snap.project.projectId, 1, legacyDupSnap);
+      } finally {
+        extLedgerLegacy.close();
+      }
+      const recompacted = await host.compactChatSession(ids);
+      expect(recompacted.ok).toBe(true);
+      expect(recompacted.summary.split("保留水体着色器配置").length - 1).toBe(1);
+      expect(recompacted.summary).toContain("保留末尾的泡沫材质");
+      expect(await host.compactChatSession(ids)).toMatchObject({ beforeEntries: 1, afterEntries: 1 });
+      const continuedLedger = new LocalLedger(ledgerPath);
+      try {
+        continuedLedger.updateSessionSnapshot(snap.project.projectId, 1, {
+          ...legacyDupSnap,
+          payloadJson: JSON.stringify({
+            transcript: [
+              { role: "assistant", text: recompacted.summary, at: now, kind: "compaction" },
+              { role: "user", text: "调整新的潮汐节奏", at: now },
+            ],
+          }),
+        });
+      } finally {
+        continuedLedger.close();
+      }
+      const thirdCompaction = await host.compactChatSession(ids);
+      expect(thirdCompaction.summary).toContain("调整新的潮汐节奏");
+      expect(thirdCompaction.summary).toContain("保留末尾的泡沫材质");
+      expect(thirdCompaction.summary.split("保留水体着色器配置")).toHaveLength(2);
 
       // Also verify claude-code compaction emits the exact adapter-readable transcript format
       const claudeSnap: SessionSnapshot = {
@@ -3199,6 +3255,7 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
               role: "assistant",
               text: expect.stringContaining("neon drift trail"),
               at: expect.any(String),
+              kind: "compaction",
             },
           ]);
         }
@@ -4092,4 +4149,99 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
     await writeFile(file, gzipSync(header));
     await expect(core.assertBlendHasNoLinkedLibraries(file)).rejects.toThrow(/decompressed preflight size/);
   });
+
+  it("P2-2: submitPlanTurn sanitizes ephemeral staging file:// and bare staging paths in both finalText and persisted chat history", async () => {
+    const projectDir = path.join(tmpRoot, "plan-sanitize-staging");
+    const host = new StudioHost({
+      playtest: makePassingPlaytestExecutor(),
+      codingSessionFactory: () => ({
+        adapterKind: "codex-cli",
+        provider: "codex-cli",
+        modelId: "gpt-5.4",
+        async run(req) {
+          const fakeStagingPath = `${req.workspaceDir}/src/main.ts`;
+          const fakeStagingFileUrl = `file://${fakeStagingPath}`;
+          return {
+            attemptId: req.attemptId,
+            provider: "codex-cli",
+            modelId: "gpt-5.4",
+            finalText: `建议修改 [src/main.ts](${fakeStagingFileUrl}#L12) 和 ${req.workspaceDir}/src/config.json，同时检查 /private/var/folders/ab/cd/T/pressmake-staging/run-88-feedbeef/work/assets/hero.glb。`,
+            changedFiles: [],
+            toolCalls: 0,
+            inputTokens: 10,
+            outputTokens: 10,
+            costUsd: 0,
+            settled: true,
+            cancelled: false,
+            disposition: "settled",
+            snapshot: {
+              formatVersion: 1,
+              adapterKind: "codex-cli",
+              provider: "codex-cli",
+              modelId: "gpt-5.4",
+              restoreCapability: "full",
+              cliSessionId: "plan-sess-1",
+              payloadJson: JSON.stringify({ transcript: [] }),
+              activeLeafId: null,
+              savedAt: new Date().toISOString(),
+            },
+          };
+        },
+        async awaitSettled() {},
+        async restore() {},
+        async exportSnapshot() {
+          return {
+            formatVersion: 1,
+            adapterKind: "codex-cli",
+            provider: "codex-cli",
+            modelId: "gpt-5.4",
+            restoreCapability: "full",
+            cliSessionId: "plan-sess-1",
+            payloadJson: JSON.stringify({ transcript: [] }),
+            activeLeafId: null,
+            savedAt: new Date().toISOString(),
+          };
+        },
+        async cancel() {},
+        async dispose() {},
+      }),
+    });
+
+    try {
+      const created = await host.createProject({
+        targetDir: projectDir,
+        name: "Plan Sanitizer Test",
+        engineId: "phaser-2d",
+        skeletonId: "sunlit-cove",
+        autoBootstrapV1: false,
+      });
+      const v1 = await host.ensureV1Bootstrapped({ projectId: created.project.projectId });
+      expect(v1?.committed).toBe(true);
+      const state = await host.getProjectState();
+      const planRes = await host.submitPlanTurn({
+        projectId: state.project.projectId,
+        projectSessionId: state.projectSessionId,
+        prompt: "帮我规划角色速度调整",
+        expectedRevision: state.pointers.previewRev!,
+        expectedCasVersion: state.pointers.casVersion,
+      });
+      expect(planRes.ok).toBe(true);
+      expect(planRes.finalText).toBe("建议修改 src/main.ts#L12 和 src/config.json，同时检查 assets/hero.glb。");
+      expect(planRes.finalText).not.toContain("file://");
+      expect(planRes.finalText).not.toContain("pressmake-staging");
+      expect(planRes.finalText).not.toContain(".pressmake/staging");
+
+      const chat = await host.getChatHistory({
+        projectId: state.project.projectId,
+        projectSessionId: state.projectSessionId,
+      });
+      const lastMsg = chat.items[chat.items.length - 1];
+      expect(lastMsg?.role).toBe("assistant");
+      expect(lastMsg?.text).toBe("建议修改 src/main.ts#L12 和 src/config.json，同时检查 assets/hero.glb。");
+      expect(lastMsg?.text).not.toContain("file://");
+      expect(lastMsg?.text).not.toContain("pressmake-staging");
+    } finally {
+      await host.closeProject().catch(() => {});
+    }
+  }, 60_000);
 });

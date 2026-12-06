@@ -121,6 +121,7 @@ export interface MediaJobJournalLike {
     params: { checkpoint: MediaJobCheckpoint; expectedVersion?: number },
   ): MediaJobRecord;
   claimRemoteProcessing(jobId: string, expectedVersion: number, ownerPid?: number): { claimed: boolean; job: MediaJobRecord };
+  releaseRemoteProcessing(jobId: string, expectedVersion: number): MediaJobRecord;
   claimMeshyRefine(jobId: string, params: {
     previewProviderJobId: string;
     expectedVersion: number;
@@ -209,7 +210,10 @@ export interface GenerateModel3dWithJournalParams {
   }) => Promise<{ localPath: string; contentHash?: string } | string>;
   readPersistedArtifact?: (job: MediaJobRecord) => Promise<Uint8Array>;
   sleepImpl?: (ms: number, signal?: AbortSignal) => Promise<void>;
+  nowImpl?: () => number;
   pollIntervalMs?: number;
+  exportMaxPolls?: number;
+  exportMaxWaitMs?: number;
   maxPollAttempts?: number;
   maxWaitMs?: number;
   maxBytes?: number;
@@ -1630,9 +1634,15 @@ export async function pollModel3dJob(
     targetPolycount?: number;
     waitSeconds?: number;
     exportPollIntervalMs?: number;
+    exportMaxPolls?: number;
+    exportStartedAtMs?: number;
+    exportMaxWaitMs?: number;
     existingExportId?: string;
+    existingExportFallbackReason?: string;
     beforeExportCreate?: () => boolean;
     onExportCreated?: (info: { exportId: string; targetPolycount: number; textureSize?: number }) => void;
+    onExportFallback?: (reason: string) => void;
+    nowImpl?: () => number;
     sleepImpl?: (ms: number, signal?: AbortSignal) => Promise<void>;
     signal?: AbortSignal;
   },
@@ -1643,9 +1653,15 @@ export async function pollModel3dJob(
       ...(opts?.targetPolycount !== undefined ? { targetPolycount: opts.targetPolycount } : {}),
       ...(opts?.waitSeconds !== undefined ? { waitSeconds: opts.waitSeconds } : {}),
       ...(opts?.exportPollIntervalMs !== undefined ? { exportPollIntervalMs: opts.exportPollIntervalMs } : {}),
+      ...(opts?.exportMaxPolls !== undefined ? { exportMaxPolls: opts.exportMaxPolls } : {}),
+      ...(opts?.exportStartedAtMs !== undefined ? { exportStartedAtMs: opts.exportStartedAtMs } : {}),
+      ...(opts?.exportMaxWaitMs !== undefined ? { exportMaxWaitMs: opts.exportMaxWaitMs } : {}),
       ...(opts?.existingExportId !== undefined ? { existingExportId: opts.existingExportId } : {}),
+      ...(opts?.existingExportFallbackReason !== undefined ? { existingExportFallbackReason: opts.existingExportFallbackReason } : {}),
       ...(opts?.beforeExportCreate !== undefined ? { beforeExportCreate: opts.beforeExportCreate } : {}),
       ...(opts?.onExportCreated !== undefined ? { onExportCreated: opts.onExportCreated } : {}),
+      ...(opts?.onExportFallback !== undefined ? { onExportFallback: opts.onExportFallback } : {}),
+      ...(opts?.nowImpl !== undefined ? { nowImpl: opts.nowImpl } : {}),
       ...(opts?.sleepImpl !== undefined ? { sleepImpl: opts.sleepImpl } : {}),
       ...(opts?.signal !== undefined ? { signal: opts.signal } : {}),
     });
@@ -1947,6 +1963,8 @@ function extractPersistedRigMeta(
   rigged?: boolean;
   rigFallbackReason?: string;
   animationPresetApplied?: string;
+  exportFallbackReason?: string;
+  warning?: string;
 } {
   if (!resultJson) return {};
   try {
@@ -1956,6 +1974,8 @@ function extractPersistedRigMeta(
       rigged?: boolean;
       rigFallbackReason?: string;
       animationPresetApplied?: string;
+      exportFallbackReason?: string;
+      warning?: string;
     } = {};
     if (typeof parsed.rigged === "boolean") out.rigged = parsed.rigged;
     if (typeof parsed.rigFallbackReason === "string" && parsed.rigFallbackReason.trim()) {
@@ -1963,6 +1983,12 @@ function extractPersistedRigMeta(
     }
     if (typeof parsed.animationPresetApplied === "string" && parsed.animationPresetApplied.trim()) {
       out.animationPresetApplied = parsed.animationPresetApplied;
+    }
+    if (typeof parsed.exportFallbackReason === "string" && parsed.exportFallbackReason.trim()) {
+      out.exportFallbackReason = safeErrorMessage(parsed.exportFallbackReason, config?.apiKey, config?.diagnosticSecrets);
+    }
+    if (typeof parsed.warning === "string" && parsed.warning.trim()) {
+      out.warning = safeErrorMessage(parsed.warning, config?.apiKey, config?.diagnosticSecrets);
     }
     return out;
   } catch {
@@ -1981,6 +2007,8 @@ async function completedModel3d(
     bytes = await opts.readPersistedArtifact(job);
   } else if (!job.localPath && config && job.providerJobId && opts.persistArtifact) {
     // Before the artifact cache existed, completed rows stored only the hash and task ID.
+    const checkpoint = job.checkpoint;
+    const exportFallback = checkpoint?.voxaExportFallbackReason ?? extractPersistedRigMeta(job.resultJson, config).exportFallbackReason;
     const poll = await pollModel3dJob(config, job.providerJobId, {
       mode: job.model3dResume?.mode ?? "text-to-3d",
       model: job.model,
@@ -1988,6 +2016,9 @@ async function completedModel3d(
         ? { targetPolycount: job.model3dResume.targetPolycount }
         : {}),
       ...(opts.pollIntervalMs !== undefined ? { exportPollIntervalMs: opts.pollIntervalMs } : {}),
+      ...(checkpoint?.voxaExportId ? { existingExportId: checkpoint.voxaExportId } : {}),
+      ...(exportFallback ? { existingExportFallbackReason: exportFallback } : {}),
+      beforeExportCreate: () => false,
       ...(opts.sleepImpl !== undefined ? { sleepImpl: opts.sleepImpl } : {}),
       ...(opts.signal ? { signal: opts.signal } : {}),
     });
@@ -2040,44 +2071,64 @@ async function continueModel3dJob(
   if (!processing.claimed) {
     return job.status === "completed" ? completedModel3d(opts, job, config) : currentJobResult(job, config);
   }
-  const buildPollOptions = () => ({
-    mode: settings.mode,
-    model: job.model,
-    ...(settings.targetPolycount !== undefined ? { targetPolycount: settings.targetPolycount } : {}),
-    ...(config.protocol === "voxa-3d-mcp" && opts.pollIntervalMs === undefined && !opts.sleepImpl
-      ? { waitSeconds: 10 }
-      : {}),
-    ...(opts.pollIntervalMs !== undefined ? { exportPollIntervalMs: opts.pollIntervalMs } : {}),
-    ...(job.checkpoint?.voxaExportId
-      ? { existingExportId: job.checkpoint.voxaExportId }
-      : {}),
-    ...(config.protocol === "voxa-3d-mcp"
-      ? {
-          beforeExportCreate: () => {
-            if (job.checkpoint?.voxaExportStarted) return false;
-            job = journal.recordCheckpoint(job.jobId, {
-              checkpoint: { voxaExportStarted: true },
-              expectedVersion: job.version,
-            });
-            return true;
-          },
-          onExportCreated: (info: { exportId: string; targetPolycount: number; textureSize?: number }) => {
-            job = journal.recordCheckpoint(job.jobId, {
-              checkpoint: {
-                voxaExportId: info.exportId,
-                voxaExportPolycount: info.targetPolycount,
-                ...(info.textureSize !== undefined ? { voxaExportTextureSize: info.textureSize } : {}),
-              },
-              expectedVersion: job.version,
-            });
-          },
-        }
-      : {}),
-    ...(opts.sleepImpl !== undefined ? { sleepImpl: opts.sleepImpl } : {}),
-    ...(signal ? { signal } : {}),
-  });
+  const now = opts.nowImpl ?? Date.now;
+  const buildPollOptions = () => {
+    const targetPolycount = job.checkpoint?.voxaExportPolycount ?? settings.targetPolycount;
+    const parsedExportStartedAt = job.checkpoint?.voxaExportStartedAt
+      ? Date.parse(job.checkpoint.voxaExportStartedAt)
+      : Number.NaN;
+    return {
+      mode: settings.mode,
+      model: job.model,
+      ...(targetPolycount !== undefined ? { targetPolycount } : {}),
+      ...(config.protocol === "voxa-3d-mcp" && opts.pollIntervalMs === undefined && !opts.sleepImpl
+        ? { waitSeconds: 10 }
+        : {}),
+      ...(opts.pollIntervalMs !== undefined ? { exportPollIntervalMs: opts.pollIntervalMs } : {}),
+      ...(opts.exportMaxPolls !== undefined ? { exportMaxPolls: opts.exportMaxPolls } : {}),
+      ...(opts.exportMaxWaitMs !== undefined ? { exportMaxWaitMs: opts.exportMaxWaitMs } : {}),
+      ...(Number.isFinite(parsedExportStartedAt) ? { exportStartedAtMs: parsedExportStartedAt } : {}),
+      ...(job.checkpoint?.voxaExportId
+        ? { existingExportId: job.checkpoint.voxaExportId }
+        : {}),
+      ...(job.checkpoint?.voxaExportFallbackReason
+        ? { existingExportFallbackReason: job.checkpoint.voxaExportFallbackReason }
+        : {}),
+      ...(config.protocol === "voxa-3d-mcp"
+        ? {
+            beforeExportCreate: () => {
+              if (job.checkpoint?.voxaExportStarted || job.checkpoint?.voxaExportId) return false;
+              job = journal.recordCheckpoint(job.jobId, {
+                checkpoint: { voxaExportStarted: true, voxaExportStartedAt: new Date(now()).toISOString() },
+                expectedVersion: job.version,
+              });
+              return true;
+            },
+            onExportCreated: (info: { exportId: string; targetPolycount: number; textureSize?: number }) => {
+              job = journal.recordCheckpoint(job.jobId, {
+                checkpoint: {
+                  voxaExportId: info.exportId,
+                  voxaExportPolycount: info.targetPolycount,
+                  ...(info.textureSize !== undefined ? { voxaExportTextureSize: info.textureSize } : {}),
+                },
+                expectedVersion: job.version,
+              });
+            },
+            onExportFallback: (reason: string) => {
+              job = journal.recordCheckpoint(job.jobId, {
+                checkpoint: { voxaExportFallbackReason: reason },
+                expectedVersion: job.version,
+              });
+            },
+          }
+        : {}),
+      ...(opts.nowImpl !== undefined ? { nowImpl: opts.nowImpl } : {}),
+      ...(opts.sleepImpl !== undefined ? { sleepImpl: opts.sleepImpl } : {}),
+      ...(signal ? { signal } : {}),
+    };
+  };
   const defaultMaxWait = config.protocol === "voxa-3d-mcp" ? DEFAULT_VOXA_MAX_WAIT_MS : DEFAULT_MAX_WAIT_MS;
-  const deadline = Date.now() + (opts.maxWaitMs ?? defaultMaxWait);
+  const deadline = now() + (opts.maxWaitMs ?? defaultMaxWait);
   const maxPollAttempts = opts.maxPollAttempts ?? DEFAULT_MAX_POLL_ATTEMPTS;
   const sleep = opts.sleepImpl ?? defaultSleep;
   const MAX_TRANSIENT_POLL_RETRIES = 4;
@@ -2101,8 +2152,16 @@ async function continueModel3dJob(
   };
   let consecutivePollErrors = 0;
   let transientDownloadErrors = 0;
+  let lastPollResult: Model3dJobPollResult | null = null;
   try {
-    for (let attempt = 0; attempt < maxPollAttempts && Date.now() <= deadline; attempt++) {
+    if (config.protocol === "voxa-3d-mcp" && job.checkpoint?.voxaExportId && !job.checkpoint.voxaExportStartedAt) {
+      // Legacy exports have no persisted clock. Start their bounded wait once, before making another call.
+      job = journal.recordCheckpoint(job.jobId, {
+        checkpoint: { voxaExportStartedAt: new Date(now()).toISOString() },
+        expectedVersion: job.version,
+      });
+    }
+    for (let attempt = 0; attempt < maxPollAttempts && now() <= deadline; attempt++) {
       const providerJobId = job.providerJobId;
       if (!providerJobId) return currentJobResult(job, config);
       signal?.throwIfAborted();
@@ -2115,7 +2174,7 @@ async function continueModel3dJob(
           isTransientRecoveryError(pollErr) &&
           consecutivePollErrors < MAX_TRANSIENT_POLL_RETRIES &&
           attempt + 1 < maxPollAttempts &&
-          Date.now() < deadline
+          now() < deadline
         ) {
           consecutivePollErrors += 1;
           const backoffMs =
@@ -2125,12 +2184,13 @@ async function continueModel3dJob(
         }
         throw pollErr;
       }
+      lastPollResult = pollResult;
       const { downloadUrl, ...poll } = pollResult;
       if (poll.errorMessage) poll.errorMessage = safeErrorMessage(poll.errorMessage, config.apiKey, config.diagnosticSecrets);
       opts.onProgress?.({ job, poll });
 
       if (poll.status === "pending" || poll.status === "running") {
-        if (attempt + 1 < maxPollAttempts && Date.now() < deadline) {
+        if (attempt + 1 < maxPollAttempts && now() < deadline) {
           await sleep(opts.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS, signal);
         }
         continue;
@@ -2181,7 +2241,7 @@ async function continueModel3dJob(
           isTransientRecoveryError(downloadErr) &&
           transientDownloadErrors < MAX_TRANSIENT_DOWNLOAD_RETRIES &&
           attempt + 1 < maxPollAttempts &&
-          Date.now() < deadline
+          now() < deadline
         ) {
           transientDownloadErrors += 1;
           const backoffMs =
@@ -2238,12 +2298,20 @@ async function continueModel3dJob(
         const persisted = await opts.persistArtifact({ ...finalArtifact, job, providerJobId });
         localPath = typeof persisted === "string" ? persisted : persisted.localPath;
       }
+      const exportWarningMeta: { exportFallbackReason?: string; warning?: string } = {
+        ...(poll.exportFallbackReason
+          ? { exportFallbackReason: safeErrorMessage(poll.exportFallbackReason, config.apiKey, config.diagnosticSecrets) }
+          : {}),
+        ...(poll.warning
+          ? { warning: safeErrorMessage(poll.warning, config.apiKey, config.diagnosticSecrets) }
+          : {}),
+      };
       job = journal.recordCompleted(job.jobId, {
         ...(localPath ? { localPath } : {}),
         contentHash: finalArtifact.contentHash,
         mediaType: finalArtifact.mediaType,
         ...(poll.costUsd !== undefined ? { costUsd: poll.costUsd } : {}),
-        resultJson: JSON.stringify({ bytes: finalArtifact.bytes.byteLength, ...rigMeta }),
+        resultJson: JSON.stringify({ bytes: finalArtifact.bytes.byteLength, ...rigMeta, ...exportWarningMeta }),
         expectedVersion: job.version,
       });
       return {
@@ -2254,11 +2322,32 @@ async function continueModel3dJob(
           mediaType: finalArtifact.mediaType,
           costUsd: job.costUsd,
           ...rigMeta,
+          ...exportWarningMeta,
         },
         job, reused: false, contentHash: finalArtifact.contentHash, ...(localPath ? { localPath } : {}),
       };
     }
-    throw new Error("Timed out waiting for remote 3D generation task");
+    if (
+      config.protocol === "voxa-3d-mcp" &&
+      job.checkpoint?.voxaExportId &&
+      !job.checkpoint.voxaExportFallbackReason &&
+      (lastPollResult?.status === "running" || lastPollResult?.status === "pending")
+    ) {
+      job = journal.releaseRemoteProcessing(job.jobId, job.version);
+      return {
+        job,
+        reused: false,
+        outcome: {
+          ...jobIdentity(job, config),
+          outcome: "pending",
+          jobId: job.jobId,
+          ...(lastPollResult.progressPct !== undefined ? { progressPct: lastPollResult.progressPct } : {}),
+        },
+      };
+    }
+    throw new Error(job.checkpoint?.voxaExportFallbackReason
+      ? `${job.checkpoint.voxaExportFallbackReason}; timed out waiting for a raw GLB download URL`
+      : "Timed out waiting for remote 3D generation task");
   } catch (err) {
     const latest = journal.getJob(job.jobId);
     if (latest && latest.version !== job.version) {

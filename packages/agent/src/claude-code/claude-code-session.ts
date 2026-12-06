@@ -24,7 +24,7 @@ import { resolveHealthyTempDir } from "../codex/discovery.js";
 import { normalizeDirectorSpecInput, type UnifiedHostToolCallbacks } from "../host-tools.js";
 import { downscalePngDataUrlForAi } from "../media-tools.js";
 import { StreamingSecretRedactor, redactSecrets } from "../redact.js";
-import { extractPortableTranscript } from "../snapshot-transcript.js";
+import { extractPortableTranscript, formatTranscriptHandoffPrefix, type PortableTranscriptEntry } from "../snapshot-transcript.js";
 import {
   buildClaudeCodeChildEnv,
   buildClaudeExecSpec,
@@ -36,11 +36,7 @@ import { AgentWaitStateTracker } from "../wait-state-tracker.js";
 const MAX_STAGE_IMAGE_BYTES = 12 * 1024 * 1024;
 const MAX_STDERR_BYTES = 4096;
 
-interface ClaudeTranscriptEntry {
-  role: "user" | "assistant";
-  text: string;
-  at: string;
-}
+type ClaudeTranscriptEntry = PortableTranscriptEntry;
 
 interface ClaudeStoredPayload {
   transcript: ClaudeTranscriptEntry[];
@@ -262,18 +258,7 @@ function parseStoredClaudeSnapshot(snapshot?: SessionSnapshot): {
   if (snapshot.adapterKind === "claude-code") {
     try {
       const parsed = JSON.parse(snapshot.payloadJson) as Partial<ClaudeStoredPayload>;
-      const transcript = Array.isArray(parsed.transcript)
-        ? parsed.transcript
-            .filter(
-              (item): item is ClaudeTranscriptEntry =>
-                Boolean(
-                  item &&
-                    (item.role === "user" || item.role === "assistant") &&
-                    typeof item.text === "string",
-                ),
-            )
-            .slice(-16)
-        : [];
+      const transcript = extractPortableTranscript(snapshot, { maxEntries: 16, maxEntryChars: 2000 });
       return {
         cliSessionId: snapshot.cliSessionId ?? null,
         revision:
@@ -350,14 +335,6 @@ function parseStoredClaudeSnapshot(snapshot?: SessionSnapshot): {
     }
   }
   return { cliSessionId: null, revision: null, transcript: [] };
-}
-
-function buildHandoffPrefix(transcript: readonly ClaudeTranscriptEntry[]): string {
-  if (transcript.length === 0) return "";
-  const lines = transcript
-    .slice(-8)
-    .map((t) => `[${t.role === "user" ? "Creator" : "Assistant"}]: ${t.text.slice(0, 400)}`);
-  return `Recent verified project conversation summary (for continuity):\n${lines.join("\n")}\n\nCurrent creator request:\n`;
 }
 
 function killChildTree(child: ChildProcess, signal: "SIGTERM" | "SIGKILL"): void {
@@ -769,7 +746,7 @@ export class ClaudeCodeCodingSession implements CodingSession {
         ? `[Attached Visual Context]\nThe following local image files have been staged for your inspection (you may inspect them with the Read tool):\n${stagedLines.join("\n")}`
         : "";
       const fullPrompt = [
-        `${resumeSessionId ? "" : buildHandoffPrefix(this.transcript)}${request.userPrompt}`,
+        `${resumeSessionId ? "" : formatTranscriptHandoffPrefix(this.transcript)}${request.userPrompt}`,
         answersBlock,
         visualContextBlock,
       ]

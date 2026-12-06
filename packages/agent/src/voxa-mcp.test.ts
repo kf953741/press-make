@@ -1,3 +1,6 @@
+import { mkdtemp, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { MAX_VOXA_PROMPT_CHARS } from "@pressmake/protocol";
 import { encodePngRgba, MediaJobJournal } from "@pressmake/core";
@@ -670,11 +673,330 @@ describe("Voxa 3D MCP adapter (voxa-mcp.ts)", () => {
         sleepImpl: async () => {}, maxPollAttempts: 4,
       });
       expect(result.outcome.outcome).toBe("completed");
-      expect(result.job.checkpoint).toEqual({ voxaExportStarted: true });
+      expect(result.job.checkpoint).toMatchObject({
+        voxaExportStarted: true,
+        voxaExportStartedAt: expect.any(String),
+        voxaExportFallbackReason: expect.stringContaining("Export reply was lost"),
+      });
     }
     expect(exports).toBe(2);
     expect(new Set(keys).size).toBe(2);
     expect(downloads).toBe(3);
     journal.close();
+  });
+
+  it("P1-2: keeps Voxa3D get_export pending across resume_media windows without silently falling back to rawGlbUrl", async () => {
+    const journal = new InMemoryMediaJobJournal();
+    const decimatedGlb = makeTinyGlb(96);
+    const rawGlb = makeTinyGlb(256);
+    let createExportCalls = 0;
+    let getExportCalls = 0;
+    let rawDownloadCalls = 0;
+    let decimatedDownloadCalls = 0;
+    let fakeNow = Date.parse("2026-12-06T12:00:00.000Z");
+
+    const fetchImpl: typeof fetch = vi.fn(async (input, init) => {
+      const url = String(input);
+      if (url.includes("/raw-70mb.glb")) {
+        rawDownloadCalls += 1;
+        return new Response(new Uint8Array(rawGlb), { status: 200, headers: { "Content-Type": "model/gltf-binary" } });
+      }
+      if (url.includes("/decimated-20k.glb")) {
+        decimatedDownloadCalls += 1;
+        return new Response(new Uint8Array(decimatedGlb), { status: 200, headers: { "Content-Type": "model/gltf-binary" } });
+      }
+      const rpc = JSON.parse(String(init?.body ?? "{}")) as {
+        id: number;
+        params: { name: string; arguments: Record<string, unknown> };
+      };
+      if (rpc.params.name === "text_to_3d") {
+        return mcpJsonResponse(rpc.id, mcpToolResult({ id: "task_voxa_p1_2", status: "PENDING" }));
+      }
+      if (rpc.params.name === "get_task") {
+        return mcpJsonResponse(
+          rpc.id,
+          mcpToolResult({
+            id: "task_voxa_p1_2",
+            mode: "textured",
+            status: "SUCCEEDED",
+            progress: 100,
+            model_urls: { glb: "https://cdn.voxa3d.ai/raw-70mb.glb" },
+          }),
+        );
+      }
+      if (rpc.params.name === "create_export") {
+        createExportCalls += 1;
+        return mcpJsonResponse(rpc.id, mcpToolResult({ id: "exp_resume_77", status: "queued" }));
+      }
+      if (rpc.params.name === "get_export") {
+        getExportCalls += 1;
+        expect(rpc.params.arguments.export_id).toBe("exp_resume_77");
+        if (getExportCalls === 4) {
+          // Transient 503 during cloud decimation must NOT trigger silent rawGlbUrl fallback
+          return new Response(JSON.stringify({ error: { message: "temporary gateway blip" } }), { status: 503 });
+        }
+        if (getExportCalls < 6) {
+          return mcpJsonResponse(rpc.id, mcpToolResult({ id: "exp_resume_77", status: "processing", progress: 65 }));
+        }
+        return mcpJsonResponse(
+          rpc.id,
+          mcpToolResult({ id: "exp_resume_77", status: "ready", model_url: "https://cdn.voxa3d.ai/decimated-20k.glb" }),
+        );
+      }
+      throw new Error(`Unexpected RPC tool: ${rpc.params.name}`);
+    });
+
+    const cfg = { protocol: "voxa-3d-mcp" as const, providerId: "voxa3d", apiKey: "vx_live_p1_2_resume", fetchImpl };
+
+    // Window 1: 60s window expires while get_export is still processing -> MUST stay pending with checkpointed voxaExportId!
+    const run1 = await generateModel3dWithJournal({
+      projectId: "proj-p1-2",
+      journal,
+      config: cfg,
+      request: {
+        idempotencyKey: "op-voxa-export-resume",
+        providerAccountId: "voxa3d",
+        prompt: "cute plush puppy fighter",
+        mode: "text-to-3d",
+        targetPolycount: 18_000,
+        texture: true,
+        pbr: true,
+        rig: false,
+      },
+      exportMaxPolls: 3,
+      maxPollAttempts: 1,
+      nowImpl: () => fakeNow,
+      sleepImpl: async () => {
+        fakeNow += 20_000; // 3 polls = 60s elapsed
+      },
+      persistArtifact: async () => ({ localPath: "assets/models/puppy.glb" }),
+      readPersistedArtifact: async () => decimatedGlb,
+    });
+    expect(run1.outcome.outcome).toBe("pending");
+    expect(run1.job.status).toBe("submitted");
+    expect(run1.job.ownerPid).toBeNull();
+    expect(run1.job.checkpoint).toMatchObject({
+      voxaExportId: "exp_resume_77",
+      voxaExportPolycount: 20_000,
+      voxaExportTextureSize: 1024,
+      voxaExportStartedAt: expect.any(String),
+    });
+    expect(createExportCalls).toBe(1);
+    expect(rawDownloadCalls).toBe(0);
+
+    // Window 2: hits a transient 503 on get_export -> STILL keeps pending, no create_export duplicate, no raw fallback!
+    fakeNow += 10_000;
+    const run2 = await resumeModel3dWithJournal(
+      {
+        journal,
+        exportMaxPolls: 2,
+        maxPollAttempts: 1,
+        nowImpl: () => fakeNow,
+        sleepImpl: async () => {
+          fakeNow += 5_000;
+        },
+        persistArtifact: async () => ({ localPath: "assets/models/puppy.glb" }),
+        readPersistedArtifact: async () => decimatedGlb,
+      },
+      run1.job.jobId,
+      cfg,
+    );
+    expect(run2.outcome.outcome).toBe("pending");
+    expect(createExportCalls).toBe(1);
+    expect(rawDownloadCalls).toBe(0);
+
+    // Window 3: resumes exact voxaExportId -> get_export becomes ready -> downloads decimated GLB cleanly!
+    fakeNow += 10_000;
+    const run3 = await resumeModel3dWithJournal(
+      {
+        journal,
+        exportMaxPolls: 3,
+        maxPollAttempts: 2,
+        nowImpl: () => fakeNow,
+        sleepImpl: async () => {
+          fakeNow += 2_500;
+        },
+        persistArtifact: async () => ({ localPath: "assets/models/puppy.glb" }),
+        readPersistedArtifact: async () => decimatedGlb,
+      },
+      run1.job.jobId,
+      cfg,
+    );
+    expect(run3.outcome.outcome).toBe("completed");
+    if (run3.outcome.outcome === "completed") {
+      expect(Buffer.from(run3.outcome.bytes)).toEqual(decimatedGlb);
+      expect(run3.outcome.warning).toBeUndefined();
+      expect(run3.outcome.exportFallbackReason).toBeUndefined();
+    }
+    expect(createExportCalls).toBe(1);
+    expect(decimatedDownloadCalls).toBe(1);
+    expect(rawDownloadCalls).toBe(0);
+    journal.close();
+  });
+
+  it("P1-2: falls back to rawGlbUrl with explicit redacted warning ONLY on terminal export failure or explicit long wait ceiling", async () => {
+    const secret = "vx_live_secret_fallback_999";
+    const rawGlb = makeTinyGlb(128);
+
+    // Case A: server explicitly reports export status="failed" -> falls back with redacted warning + exportFallbackReason
+    const journalA = new InMemoryMediaJobJournal();
+    const fetchFailed: typeof fetch = vi.fn(async (input, init) => {
+      if (String(input).includes("/raw-failed.glb")) {
+        return new Response(new Uint8Array(rawGlb), { status: 200, headers: { "Content-Type": "model/gltf-binary" } });
+      }
+      const rpc = JSON.parse(String(init?.body ?? "{}")) as { id: number; params: { name: string } };
+      if (rpc.params.name === "text_to_3d") {
+        return mcpJsonResponse(rpc.id, mcpToolResult({ id: "task_exp_fail", status: "PENDING" }));
+      }
+      if (rpc.params.name === "get_task") {
+        return mcpJsonResponse(
+          rpc.id,
+          mcpToolResult({ id: "task_exp_fail", mode: "textured", status: "SUCCEEDED", model_urls: { glb: "https://cdn.voxa3d.ai/raw-failed.glb" } }),
+        );
+      }
+      if (rpc.params.name === "create_export") {
+        return mcpJsonResponse(rpc.id, mcpToolResult({ id: "exp_fail_1", status: "queued" }));
+      }
+      if (rpc.params.name === "get_export") {
+        return mcpJsonResponse(
+          rpc.id,
+          mcpToolResult({ id: "exp_fail_1", status: "failed", error: { message: `Mesh manifold error for ${secret}` } }),
+        );
+      }
+      throw new Error(`Unexpected RPC tool: ${rpc.params.name}`);
+    });
+    const cfgA = { protocol: "voxa-3d-mcp" as const, providerId: "voxa3d", apiKey: secret, fetchImpl: fetchFailed };
+    const resA = await generateModel3dWithJournal({
+      projectId: "proj-p1-2-fail",
+      journal: journalA,
+      config: cfgA,
+      request: {
+        idempotencyKey: "op-voxa-export-fail",
+        providerAccountId: "voxa3d",
+        prompt: "spiky crystal crown",
+        mode: "text-to-3d",
+        texture: true,
+        pbr: true,
+        rig: false,
+      },
+      sleepImpl: async () => {},
+      persistArtifact: async () => ({ localPath: "assets/models/crown.glb" }),
+      readPersistedArtifact: async () => rawGlb,
+    });
+    expect(resA.outcome.outcome).toBe("completed");
+    if (resA.outcome.outcome === "completed") {
+      expect(resA.outcome.warning).toContain('status "failed"');
+      expect(resA.outcome.warning).toContain("Mesh manifold error");
+      expect(resA.outcome.warning).not.toContain(secret);
+      expect(resA.outcome.exportFallbackReason).toBe(resA.outcome.warning);
+    }
+    // Replaying completed job preserves the persisted export fallback warning
+    const replayedA = await resumeModel3dWithJournal(
+      { journal: journalA, readPersistedArtifact: async () => rawGlb },
+      resA.job.jobId,
+      cfgA,
+    );
+    expect(replayedA.outcome.outcome).toBe("completed");
+    if (replayedA.outcome.outcome === "completed") {
+      expect(replayedA.outcome.warning).toContain('status "failed"');
+      expect(replayedA.outcome.exportFallbackReason).toContain("Mesh manifold error");
+    }
+
+    // Case B: get_export exceeds explicit long ceiling (exportMaxWaitMs) -> falls back with explicit ceiling warning
+    let clock = Date.parse("2026-12-06T13:00:00.000Z");
+    const fetchSlow: typeof fetch = vi.fn(async (_input, init) => {
+      const rpc = JSON.parse(String(init?.body ?? "{}")) as { id: number; params: { name: string } };
+      if (rpc.params.name === "get_task") {
+        return mcpJsonResponse(
+          rpc.id,
+          mcpToolResult({ id: "task_exp_slow", mode: "textured", status: "SUCCEEDED", model_urls: { glb: "https://cdn.voxa3d.ai/raw-slow.glb" } }),
+        );
+      }
+      if (rpc.params.name === "get_export") {
+        return mcpJsonResponse(rpc.id, mcpToolResult({ id: "exp_slow_1", status: "processing" }));
+      }
+      throw new Error(`Unexpected RPC tool: ${rpc.params.name}`);
+    });
+    const cfgB = { protocol: "voxa-3d-mcp" as const, providerId: "voxa3d", apiKey: secret, fetchImpl: fetchSlow };
+    const startedAtMs = clock;
+    // Still within long ceiling (120s < 600s) -> stays running
+    clock = startedAtMs + 120_000;
+    const stillRunning = await pollVoxaMcpModel3dJob(cfgB, "task_exp_slow", {
+      existingExportId: "exp_slow_1",
+      exportStartedAtMs: startedAtMs,
+      exportMaxPolls: 2,
+      exportMaxWaitMs: 600_000,
+      nowImpl: () => clock,
+      sleepImpl: async () => {},
+    });
+    expect(stillRunning.status).toBe("running");
+    expect(stillRunning.downloadUrl).toBeUndefined();
+
+    // Past explicit long ceiling (605s >= 600s) -> explicit fallback with structured warning!
+    clock = startedAtMs + 605_000;
+    const timedOutFallback = await pollVoxaMcpModel3dJob(cfgB, "task_exp_slow", {
+      existingExportId: "exp_slow_1",
+      exportStartedAtMs: startedAtMs,
+      exportMaxPolls: 2,
+      exportMaxWaitMs: 600_000,
+      nowImpl: () => clock,
+      sleepImpl: async () => {},
+    });
+    expect(timedOutFallback).toMatchObject({
+      status: "completed",
+      downloadUrl: "https://cdn.voxa3d.ai/raw-slow.glb",
+      warning: expect.stringContaining("exceeded 600s limit"),
+      exportFallbackReason: expect.stringContaining("exceeded 600s limit"),
+    });
+    journalA.close();
+  });
+
+  it("migrates a legacy export clock once and persists the terminal HTTP warning across a journal reopen", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "pm-voxa-export-"));
+    const dbPath = path.join(dir, "media-jobs.sqlite");
+    let journal = new MediaJobJournal(dbPath);
+    let clock = Date.parse("2026-12-06T00:00:00Z");
+    const tools: string[] = [];
+    const rawGlb = makeTinyGlb();
+    const cfg = { protocol: "voxa-3d-mcp" as const, apiKey: "voxa-test-credential", fetchImpl: vi.fn<typeof fetch>(async (input, init) => {
+      if (String(input).endsWith("/raw.glb")) return new Response(new Uint8Array(rawGlb));
+      const rpc = JSON.parse(String(init?.body)) as { id: number; params: { name: string; arguments: { export_id?: string } } };
+      tools.push(rpc.params.name);
+      if (rpc.params.name === "get_export") {
+        expect(rpc.params.arguments.export_id).toBe("legacy-export-id");
+        return Response.json({ error: { message: "provider temporarily unavailable" } }, { status: 503 });
+      }
+      expect(rpc.params.name).toBe("get_task");
+      return mcpJsonResponse(rpc.id, mcpToolResult({ status: "SUCCEEDED", model_urls: { glb: "https://cdn.voxa3d.ai/raw.glb" } }));
+    }) };
+    try {
+      const { job } = journal.claimSubmission({
+        providerId: "voxa3d", providerAccountId: "default", projectId: "project-a", kind: "model3d",
+        idempotencyKey: "legacy-operation", requestFingerprint: "a".repeat(64), model: "textured",
+      });
+      const submitted = journal.recordRemoteSubmitted(job.jobId, { providerJobId: "task-a", expectedVersion: job.version });
+      journal.recordCheckpoint(job.jobId, {
+        checkpoint: { voxaExportStarted: true, voxaExportId: "legacy-export-id" }, expectedVersion: submitted.version,
+      });
+      const progress = vi.fn();
+      const options = { exportMaxWaitMs: 600_000, maxPollAttempts: 1, nowImpl: () => clock, onProgress: progress };
+      const pending = await resumeModel3dWithJournal({ ...options, journal }, job.jobId, cfg);
+      expect(pending.job.ownerPid).toBeNull();
+      expect(pending.job.checkpoint?.voxaExportStartedAt).toBe(new Date(clock).toISOString());
+      expect(progress).toHaveBeenCalledWith(expect.objectContaining({ poll: expect.objectContaining({
+        status: "running", warning: expect.stringContaining("will retry"),
+      }) }));
+
+      journal.close();
+      journal = new MediaJobJournal(dbPath);
+      clock += 601_000;
+      const completed = await resumeModel3dWithJournal({ ...options, journal }, job.jobId, cfg);
+      expect(completed.outcome).toMatchObject({ outcome: "completed", exportFallbackReason: expect.stringContaining("503") });
+      expect(completed.job.checkpoint?.voxaExportFallbackReason).toContain("provider temporarily unavailable");
+      expect(tools).toEqual(["get_export", "get_export", "get_task"]);
+    } finally {
+      journal.close();
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 });

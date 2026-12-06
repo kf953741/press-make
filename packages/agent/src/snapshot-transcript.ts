@@ -5,6 +5,11 @@ export interface PortableTranscriptEntry {
   role: "user" | "assistant";
   text: string;
   at: string;
+  kind?: "compaction";
+}
+
+function isLegacySummaryDuplicate(summary: string, text: string): boolean {
+  return summary.trim().replace(/\s+/g, " ") === text.trim().replace(/\s+/g, " ");
 }
 
 /**
@@ -81,33 +86,33 @@ export function extractPortableTranscript(
     snapshot.adapterKind === "opencode"
   ) {
     try {
-      const parsed = JSON.parse(snapshot.payloadJson) as {
-        summary?: unknown;
-        transcript?: Array<{ role?: string; text?: string; at?: string }>;
-      };
+      const parsed = JSON.parse(snapshot.payloadJson) as Record<string, unknown>;
       const out: PortableTranscriptEntry[] = [];
-      if (typeof parsed.summary === "string" && parsed.summary.trim()) {
-        out.push({
-          role: "assistant",
-          text: redactSecrets(parsed.summary.trim(), []).slice(0, maxEntryChars),
-          at: snapshot.savedAt,
-        });
+      const summary = typeof parsed.summary === "string" ? parsed.summary.trim() : "";
+      if (summary) {
+        out.push({ role: "assistant", text: redactSecrets(summary, []).slice(0, maxEntryChars), at: snapshot.savedAt,
+          ...(parsed.compacted === true ? { kind: "compaction" } : {}) });
       }
-      if (Array.isArray(parsed.transcript)) {
-        for (const item of parsed.transcript) {
-          if (
-            item &&
-            (item.role === "user" || item.role === "assistant") &&
-            typeof item.text === "string" &&
-            item.text.trim()
-          ) {
-            out.push({
-              role: item.role,
-              text: redactSecrets(item.text.trim(), []).slice(0, maxEntryChars),
-              at: typeof item.at === "string" && item.at ? item.at : snapshot.savedAt,
-            });
-          }
+      const transcript = [parsed.transcript, parsed.messages, parsed.turns, parsed.history]
+        .find((list): list is unknown[] => Array.isArray(list) && list.length > 0) ?? [];
+      for (const [index, item] of transcript.entries()) {
+        if (!item || typeof item !== "object") continue;
+        const { role, at, ...entry } = item as Record<string, unknown>;
+        if (role !== "user" && role !== "assistant") continue;
+        const rawText = [entry.text, entry.content, entry.prompt, entry.summary]
+          .find((value): value is string => typeof value === "string" && Boolean(value.trim()));
+        if (!rawText) continue;
+        const timestamp = typeof at === "string" && at ? at : snapshot.savedAt;
+        // Compare the full original messages before truncation and redaction.
+        if (index === 0 && summary && role === "assistant" && isLegacySummaryDuplicate(summary, rawText)) {
+          out[0]!.at = timestamp;
+          out[0]!.kind = "compaction";
+          continue;
         }
+        const isCompaction = role === "assistant" && (entry.kind === "compaction" ||
+          (parsed.compacted === true && !summary && index === 0));
+        out.push({ role, text: redactSecrets(rawText.trim(), []).slice(0, maxEntryChars), at: timestamp,
+          ...(isCompaction ? { kind: "compaction" } : {}) });
       }
       return out.slice(-maxEntries);
     } catch {
@@ -129,9 +134,10 @@ export function formatTranscriptHandoffPrefix(
     opts?.heading ?? "Recent verified project conversation summary (for continuity):";
   const lines = transcript
     .slice(-maxTurns)
-    .map(
-      (t) =>
-        `[${t.role === "user" ? "Creator" : "Assistant"}]: ${redactSecrets(t.text, []).slice(0, maxCharsPerTurn)}`,
-    );
+    .map((entry) => {
+      const label = entry.role === "user" ? "Creator" : "Assistant";
+      const limit = entry.kind === "compaction" ? 2000 : maxCharsPerTurn;
+      return `[${label}]: ${redactSecrets(entry.text, []).slice(0, limit)}`;
+    });
   return `${heading}\n${lines.join("\n")}\n\nCurrent creator request:\n`;
 }

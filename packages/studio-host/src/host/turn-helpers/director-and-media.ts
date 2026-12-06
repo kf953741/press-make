@@ -23,6 +23,7 @@ import {
   formatDesignConstraintsPromptBlock,
   readDesignConstraintsFromSourceRev,
   resolveInvokedSkills,
+  sanitizeStagingPathsInChatText,
   type TurnExecutionResult,
 } from "@pressmake/core";
 import { sha256Hex } from "@pressmake/protocol/node";
@@ -480,12 +481,13 @@ export async function submitPlanTurnOp(
           ...res.plan, planId: randomUUID(), baseSourceRev, baseRevision, prompt: req.prompt,
         })
       : undefined;
+    const sanitizedFinalText = sanitizeStagingPathsInChatText(res.finalText);
     if (ok) {
-      const reply = [
-        res.finalText.trim(),
+      const reply = sanitizeStagingPathsInChatText([
+        sanitizedFinalText.trim(),
         ...(boundPlan ? [boundPlan.title, boundPlan.summary, ...boundPlan.steps.map((step) => `${step.title} — ${step.detail}`)] : []),
         ...(res.questionnaire?.questions.map((question) => question.question) ?? []),
-      ].filter(Boolean).join("\n");
+      ].filter(Boolean).join("\n"));
       ctx.ledger.appendVisibleChat(
         ctx.project.projectId, baseRevision, req.expectedCasVersion,
         createVisibleChatTurn(req.prompt, reply || "规划完成（未提出修改步骤）。", res.snapshot.adapterKind),
@@ -514,7 +516,7 @@ export async function submitPlanTurnOp(
       ...(res.cancelled ? { cancelled: true } : {}),
       baseRevision,
       baseSourceRev,
-      finalText: res.finalText,
+      finalText: sanitizedFinalText,
       ...(boundPlan ? { plan: boundPlan } : {}),
       ...(ok && res.questionnaire ? { questionnaire: { ...res.questionnaire, baseSourceRev } } : {}),
       usage: {

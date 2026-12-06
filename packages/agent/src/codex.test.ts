@@ -2023,6 +2023,36 @@ rl.on("line", (line) => {
     expect(rStale.settled, rStale.errorMessage).toBe(true);
     expect(JSON.parse(rStale.finalText).method).toBe("thread/start");
 
+    const compactedText = `${"Retain the kart controls. ".repeat(20)}Keep the curb collision threshold.`;
+    const compactedSession = new CodexCodingSession({
+      modelId: "gpt-6.2-sol", sandboxBaseDir, projectDir: tempDir, env, spawnSpec,
+      initialSnapshot: {
+        ...r1.snapshot,
+        cliSessionId: null,
+        restoreCapability: "transcript-only",
+        payloadJson: JSON.stringify({
+          compacted: true,
+          memoryIsolationVersion: CODEX_MEMORY_ISOLATION_VERSION,
+          summary: compactedText,
+          transcript: [{ role: "assistant", text: compactedText, at: r1.snapshot.savedAt, kind: "compaction" }],
+        }),
+      },
+    });
+    const fromCompaction = await compactedSession.run({
+      attemptId: "att-iso-compacted",
+      mode: "execute",
+      baseRevision: 2,
+      nextRevision: 5,
+      command: { ...cmd, commandId: "cmd-iso-compacted" },
+      workspaceDir: ws,
+      systemPrompt: "Studio",
+      userPrompt: "Continue adjusting the track",
+    });
+    expect(fromCompaction.settled, fromCompaction.errorMessage).toBe(true);
+    const compactedOut = JSON.parse(fromCompaction.finalText) as { method: string; promptText: string };
+    expect(compactedOut.method).toBe("thread/start");
+    expect(compactedOut.promptText.split("Keep the curb collision threshold.")).toHaveLength(2);
+
     // Verify EVERY single thread/start and thread/fork across probe, image-provider, and sessions sent CODEX_ISOLATION_CONFIG!
     const entries = (await readFile(captureLog, "utf8"))
       .trim()
