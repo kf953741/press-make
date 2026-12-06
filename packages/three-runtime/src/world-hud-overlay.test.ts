@@ -176,6 +176,34 @@ describe("world-hud-overlay — safe-DOM 3D healthbars, combatJuice floating tex
     expect(src).not.toMatch(/insertAdjacentHTML/);
   });
 
+  it("releases stale tag nodes and renders delimiter and markup characters as literal text", () => {
+    const doc = new TestDocument();
+    const container = doc.createElement("div");
+    const camera = new THREE.PerspectiveCamera(50, 16 / 9, 0.5, 200);
+    camera.position.set(0, 0, 12);
+    const overlay = createWorldHudOverlay(container as unknown as HTMLElement, camera);
+    try {
+      const root = overlay.root as unknown as TestDomElement;
+      const bar = { position: [0, 0, 0] as const, hp: 10, maxHp: 10 };
+      const tags = () => root.findAll((el) => el.className === "pm-whud-tag").map((el) => el.textContent);
+      const markup = "<em>shield</em>";
+      overlay.setHealthBar("hero", { ...bar, name: markup, level: markup, statusTags: ["a", markup] });
+      overlay.update();
+      expect(tags()).toEqual(["a", markup]);
+      expect(root.findAll((el) => el.className === "pm-whud-name")[0]?.textContent).toBe(markup);
+      expect(root.findAll((el) => el.className === "pm-whud-level")[0]?.textContent).toBe(markup);
+      overlay.setHealthBar("hero", { ...bar, statusTags: [`a|warning:${markup}`] });
+      overlay.update();
+      expect(tags()).toEqual([`a|warning:${markup}`]);
+      overlay.removeHealthBar("hero");
+      expect(tags()).toEqual([]);
+    } finally {
+      overlay.dispose();
+    }
+    expect(container.children).toHaveLength(0);
+    expect(doc.head.children).toHaveLength(0);
+  });
+
   it("projects segmented healthbars with shields/tags, culls behind-camera targets, clamps edges, and consumes combatJuice floating feedback", () => {
     const doc = new TestDocument();
     const container = doc.createElement("div");
@@ -312,6 +340,7 @@ describe("world-hud-overlay — safe-DOM 3D healthbars, combatJuice floating tex
     vi.stubGlobal("cancelAnimationFrame", vi.fn());
 
     let overlay: ReturnType<typeof createWorldHudOverlay> | null = null;
+    let lateOverlay: ReturnType<typeof createWorldHudOverlay> | null = null;
     const game = createOriginalThreeGame({
       container: container as unknown as HTMLElement,
       title: "MOBA Clean Cover Link",
@@ -326,6 +355,17 @@ describe("world-hud-overlay — safe-DOM 3D healthbars, combatJuice floating tex
     try {
       expect(overlay).not.toBeNull();
       expect(overlay!.isCleanCoverHidden()).toBe(false);
+      const root = overlay!.root as unknown as TestDomElement;
+      const priorities = new Map([["visibility", "important"], ["display", ""]]);
+      Object.assign(root.style, {
+        visibility: "visible",
+        display: "inline-flex",
+        getPropertyPriority: (property: string) => priorities.get(property) ?? "",
+        setProperty: (property: string, value: string, priority: string) => {
+          root.style[property] = value;
+          priorities.set(property, priority);
+        },
+      });
 
       // Dispatch clean-cover hide request from parent Workbench
       win.dispatchEvent(
@@ -339,6 +379,10 @@ describe("world-hud-overlay — safe-DOM 3D healthbars, combatJuice floating tex
       expect(overlay!.isCleanCoverHidden()).toBe(true);
       expect((overlay!.root as unknown as TestDomElement).style.visibility).toBe("hidden");
       expect((overlay!.root as unknown as TestDomElement).style.display).toBe("none");
+      overlay!.setCleanCoverHidden(true);
+      lateOverlay = createWorldHudOverlay(container as unknown as HTMLElement, game.shell.camera);
+      expect(lateOverlay.isCleanCoverHidden()).toBe(true);
+      expect(lateOverlay.root?.style.display).toBe("none");
 
       // Flush 2 animation frames -> ready ack posted to parent
       for (let frame = 0; frame < 2; frame++) {
@@ -365,10 +409,18 @@ describe("world-hud-overlay — safe-DOM 3D healthbars, combatJuice floating tex
         }),
       );
 
+      expect(overlay!.isCleanCoverHidden()).toBe(true);
+      expect(root.style.display).toBe("none");
+      expect(lateOverlay.isCleanCoverHidden()).toBe(false);
+      expect(lateOverlay.root?.style.display).toBe("");
+      overlay!.setCleanCoverHidden(false);
       expect(overlay!.isCleanCoverHidden()).toBe(false);
-      expect((overlay!.root as unknown as TestDomElement).style.visibility).toBe("");
-      expect((overlay!.root as unknown as TestDomElement).style.display).toBe("");
+      expect(root.style.visibility).toBe("visible");
+      expect(root.style.display).toBe("inline-flex");
+      expect(priorities.get("visibility")).toBe("important");
+      expect(priorities.get("display")).toBe("");
     } finally {
+      lateOverlay?.dispose();
       overlay?.dispose();
       game.dispose();
     }

@@ -83,4 +83,17 @@ describe("SubmitManualFileEditRequestSchema multi-file & byte limits", () => {
       );
     }
   });
+
+  it("accepts 16 MiB of astral UTF-8 text and rejects one extra byte across the batch", () => {
+    const fullFile = "🙂".repeat(MAX_MANUAL_EDIT_BYTES / 4);
+    const files = Array.from({ length: 16 }, (_, i) => ({ path: `src/file-${i}.txt`, content: fullFile }));
+    expect(SubmitManualFileEditRequestSchema.safeParse(makeManualEditRequest(files)).success).toBe(true);
+    const result = SubmitManualFileEditRequestSchema.safeParse(makeManualEditRequest([
+      ...files,
+      { path: "src/one-byte.txt", content: "a" },
+    ]));
+    expect(result).toMatchObject({ success: false, error: { issues: [expect.objectContaining({
+      path: ["edits"], message: "Manual edit batch exceeds the 16 MiB total UTF-8 byte limit",
+    })] } });
+  });
 });

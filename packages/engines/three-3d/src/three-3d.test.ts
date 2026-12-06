@@ -61,9 +61,15 @@ describe("@pressmake/engine-three-3d — Skyward Drift scaffold, constrained Thr
 
   it("builds and runs the Three.js creator skill examples through public imports", async () => {
     const engine = new Three3DEngineAdapter();
-    const skill = await readFile(path.join(engine.skillsDir(), "three-3d-creator", "SKILL.md"), "utf8");
+    const skillDir = path.join(engine.skillsDir(), "three-3d-creator");
+    const [skill, reference] = await Promise.all([
+      readFile(path.join(skillDir, "SKILL.md"), "utf8"),
+      readFile(path.join(skillDir, "references", "three-runtime-api.md"), "utf8"),
+    ]);
     const snippets = Array.from(skill.matchAll(/\x60\x60\x60ts\n([\s\S]*?)\x60\x60\x60/g), (match) => match[1]!);
-    expect(snippets).toHaveLength(3);
+    expect(snippets).toHaveLength(2);
+    const clockwork = reference.match(/^### Clockwork RuntimeSession example\n\n\x60\x60\x60ts\n([\s\S]*?)\x60\x60\x60/m)?.[1];
+    expect(clockwork).toBeDefined();
     const jsonBlocks = Array.from(skill.matchAll(/\x60\x60\x60json\n([\s\S]*?)\x60\x60\x60/g), (match) => JSON.parse(match[1]!));
     expect(jsonBlocks).toHaveLength(3);
     expect(() => GameConfigSchema.parse(jsonBlocks[0])).not.toThrow();
@@ -72,6 +78,7 @@ describe("@pressmake/engine-three-3d — Skyward Drift scaffold, constrained Thr
     const ws = path.join(root, "skill-example");
     await engine.scaffold(ws, "blank", "Skill Example");
     await writeFile(path.join(ws, "src", "main.ts"), [
+      clockwork!,
       ...snippets,
       'import { Scene, PerspectiveCamera } from "three";',
       'const scene = new Scene();',

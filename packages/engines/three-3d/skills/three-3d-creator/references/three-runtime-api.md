@@ -1,7 +1,7 @@
 ---
 name: three-runtime-api
 description: Concise quick reference of verified @pressmake/three-runtime public exports, lifecycle callbacks, ArtRecipe, stylized cel/outline/VFX, actor animation, and craft helpers.
-triggers: [three-runtime, api, original-game, onfixedstep, onreset, art-recipe, stylized-cel, outline, animation-graph, humanoid, craft, three-3d]
+triggers: [three-runtime, api, original-game, onfixedstep, onreset, art-recipe, stylized-cel, outline, animation-graph, humanoid, craft, three-3d, runtimesession, runtime-session, clockwork]
 ---
 
 # `@pressmake/three-runtime` Public API Quick Reference
@@ -134,3 +134,41 @@ applyCharacterRimReadability(material: THREE.MeshStandardMaterial, opts?: Charac
 - `collectObjectMaterials(root)` collects visible mesh materials, skipping invisible ancestors, subtrees and materials.
 - `extractObject3dEditableState(obj)` / `applyObject3dEditablePatch(obj, patch)` power live inspector transform & material edits.
 - `createRuntimeSession(options?)` provides deterministic `step`, `present`, `applyEditCommand`, `createBookmark`, and `replayFromBookmark`.
+
+### Clockwork RuntimeSession example
+
+```ts
+import type * as THREE from "three";
+import { createRuntimeSession, type RuntimeEditCommandSource, type RuntimeGameDocument } from "@pressmake/three-runtime/runtime-session";
+import { createClockworkPuzzleCraftSuite, createMechanismGraphCapability, createTurnOrTickPuzzleCapability } from "@pressmake/three-runtime/capabilities/rule-puzzle-mechanics";
+
+export function mountClockwork(scene: THREE.Scene, camera: THREE.PerspectiveCamera) {
+  const s = createRuntimeSession();
+  const c = createClockworkPuzzleCraftSuite({ scene, recipe: "tactile-clockwork-diorama", session: s, viewport: { width: 1280, height: 720 } });
+  const g = createMechanismGraphCapability({ nodes: [{ id: "g1", label: "Gear", kind: "gear", initialStep: 0, targetStep: 2, pos3D: [-1, 0.3, 0] }], edges: [] });
+  const p = createTurnOrTickPuzzleCapability({ cameraStager: c.cameraStager });
+  const doc: RuntimeGameDocument = {
+    schemaVersion: 1, projectId: "vault", seed: 42, artRecipeId: "tactile-clockwork-diorama",
+    inputActions: { schemaVersion: 1, actions: [{ actionId: "actuate:g1", label: "Turn", kind: "trigger", bindings: { keyboard: ["Space"], touch: ["turn"] } }] },
+    entities: [{ entityId: "g1", label: "Gear", kind: "mechanism", editableProps: [{ key: "color", label: "Color", type: "color", group: "material", defaultValue: "#c69749", applyPolicy: "live" }] }],
+    behaviorModules: [g.module.contract, p.contract],
+  };
+  s.load(doc, [g.module, p]);
+  const bm = s.createBookmark("initial", "Open");
+  const dt0 = 1 / 60; let acc = 0, turn = false;
+  return {
+    session: s, craft: c, bm,
+    startFromGesture() { c.juice.unlockAudio(); c.cameraStager.setShot("core_action", { durationSec: 0.5 }); },
+    turnGear() { turn = true; },
+    setGearColor(color: string, op: string, src: RuntimeEditCommandSource = "inspector") {
+      return s.applyEditCommand({ operationId: op, source: src, projectSessionEpoch: s.getProjectSessionEpoch(), expectedDocumentRevision: s.getDocumentRevision(), target: { kind: "entity_prop", entityId: "g1" }, patch: { color } });
+    },
+    stepFrame(dt: number) {
+      const f = c.juice.consumeFrameDt(dt); acc += f.simDt;
+      while (!f.frozen && acc >= dt0) { s.step(turn ? [{ tick: 0, actionId: "actuate:g1", value: 1, pressed: true }] : []); turn = false; acc -= dt0; }
+      s.present(acc / dt0); c.cameraStager.step(f.vfxDt); c.cameraStager.applyToCamera(camera);
+    },
+    dispose: () => c.dispose(),
+  };
+}
+```

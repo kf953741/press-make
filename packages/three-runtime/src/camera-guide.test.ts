@@ -435,4 +435,37 @@ describe("top-down / isometric camera", () => {
 
     top.dispose();
   });
+
+  it("applies collision checks immediately and replays the same shake after reset", () => {
+    const camera = new THREE.PerspectiveCamera(50, 16 / 9, 0.1, 400);
+    const roof = new THREE.Mesh(new THREE.BoxGeometry(40, 0.5, 40), new THREE.MeshStandardMaterial());
+    roof.position.y = 8;
+    roof.updateMatrixWorld(true);
+    const top = createTopDownCamera(camera, { distance: 6, occluders: [roof], autoPortraitFraming: false });
+    const target = { x: 0, y: 0, z: 0 };
+    try {
+      top.reset(target);
+      expect(top.getTelemetry().occluded).toBe(false);
+      top.setDistance(30, { immediate: true });
+      expect(top.getTelemetry().occluded).toBe(true);
+      expect(camera.position.y).toBeLessThan(8);
+      const snapped = camera.position.clone();
+      top.update(target, 1 / 60);
+      expect(camera.position.toArray()).toEqual(snapped.toArray());
+
+      const firstShake = () => {
+        top.reset(target, { distance: 30 });
+        top.addTrauma(0.6);
+        top.update(target, 1 / 60);
+        return camera.quaternion.toArray();
+      };
+      const first = firstShake();
+      for (let i = 0; i < 12; i++) top.update(target, 1 / 60);
+      expect(firstShake()).toEqual(first);
+    } finally {
+      top.dispose();
+      roof.geometry.dispose();
+      roof.material.dispose();
+    }
+  });
 });

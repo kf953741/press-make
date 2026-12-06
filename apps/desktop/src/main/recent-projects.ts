@@ -40,7 +40,6 @@ const MAX_PERSISTED_PNG_BYTES = 190 * 1024;
 const MIN_CUSTOM_BACKDROP_WIDTH = 240;
 const COVER_PROBE_OPTIONS = { maxDimension: 4096, maxPixels: 4 * 1024 * 1024, stillOnly: true };
 const PERSISTED_COVER_FILENAMES = [
-  "cloud-cover.webp",
   "cloud-cover.png",
   "cloud-cover.jpg",
   ...PROJECT_COVER_EXTENSIONS.map((extension) => `cover${extension}`),
@@ -296,6 +295,17 @@ async function readSafeImageCandidate(file: string, bundledInAsar = false): Prom
   }
 }
 
+async function readInlineCloudWebp(projectDir: string): Promise<string | null> {
+  try {
+    const buffer = await readRegularFileBounded(path.join(projectDir, ".pressmake", "cloud-cover.webp"), MAX_INLINE_COVER_BYTES);
+    if (buffer.toString("latin1", 0, 4) !== "RIFF" || buffer.toString("latin1", 8, 12) !== "WEBP") return null;
+    const image = probeImageBytes(buffer, COVER_PROBE_OPTIONS);
+    return image.extension === ".webp" ? `data:image/webp;base64,${buffer.toString("base64")}` : null;
+  } catch {
+    return null;
+  }
+}
+
 async function persistCoverThumbnail(projectDir: string, candidate: CoverCandidate): Promise<void> {
   try {
     let { extension, buffer } = candidate;
@@ -391,6 +401,8 @@ export async function resolveProjectCoverDataUrl(
   // 1. Persisted cover inside `.pressmake/` always takes absolute priority.
   // Prefer `.pressmake/cloud-cover.webp` first so compact (<= 192 KiB) HD WebP covers
   // inline directly without decoding/resizing a larger `.pressmake/cover.png`.
+  const cloudWebp = await readInlineCloudWebp(projectDir);
+  if (cloudWebp) return cloudWebp;
   for (const filename of PERSISTED_COVER_FILENAMES) {
     const found = await readSafeImageCandidate(path.join(projectDir, ".pressmake", filename));
     if (found) return found.dataUrl;

@@ -236,9 +236,7 @@ export function evaluateSceneAuditFindings(
   }
 
   // 5. Hero framing check (clipped hero or tiny/oversized hero silhouette in camera frustum).
-  const isTopDownArena =
-    policy?.cameraStyle === "top-down-arena" ||
-    (policy?.cameraStyle === undefined && audit.cameraStyle === "top-down-arena");
+  const isTopDownArena = policy?.cameraStyle === "top-down-arena";
   const minHeroWidth = openWater
     ? 0.05
     : isTopDownArena

@@ -424,7 +424,36 @@ describe("3D Combat Juice & Arena Lighting Pack (@pressmake/three-runtime)", () 
       expect(stats.unlocked).toBe(false);
       expect(stats.cueCount).toBe(4);
       expect(stats.playedCount).toBe(0);
+      expect(synth.getAudioTelemetry()).toEqual({
+        audioMuted: false, audioUnlocked: false, audioContextState: "unavailable",
+        audioCueCount: 0, audioPeakDelta: 0, audioOutputPeak: 0,
+      });
       expect(() => synth.dispose()).not.toThrow();
+    });
+
+    it.each([false, true])("keeps the output connected when an optional analyser is missing or fails (%s)", (throws) => {
+      const mock = createMockCombatAudioContext();
+      if (throws) {
+        mock.ctx.createAnalyser = () => { throw new Error("Analyser unavailable"); };
+      } else {
+        delete mock.ctx.createAnalyser;
+      }
+      const compressor = mock.ctx.createDynamicsCompressor!();
+      mock.ctx.createDynamicsCompressor = () => compressor;
+      const synth = createCombatAudioSynth({ audioContext: mock.ctx });
+      try {
+        expect(synth.play("hit")).toBe(true);
+        expect(compressor.connect).toHaveBeenCalledWith(mock.ctx.destination);
+        expect(synth.getAudioTelemetry()).toEqual({
+          audioMuted: false, audioUnlocked: true, audioContextState: "running",
+          audioCueCount: 1, audioPeakDelta: 0, audioOutputPeak: 0,
+        });
+        synth.suspend();
+        expect(synth.getAudioTelemetry()).toMatchObject({ audioUnlocked: false, audioOutputPeak: 0 });
+      } finally {
+        synth.dispose();
+      }
+      expect(mock.getNodeCounts().disconnectedNodes).toBe(mock.getNodeCounts().createdNodes);
     });
 
     it("enforces autoplay unlock, mute control, concurrency cap, and zero AudioNode leaks across all 4 cues", async () => {
@@ -502,6 +531,9 @@ describe("3D Combat Juice & Arena Lighting Pack (@pressmake/three-runtime)", () 
         audioPeakDelta: 0.48,
         audioOutputPeak: 0.48,
       });
+      mock.setOutputPeak(Infinity);
+      expect(pack.getAudioTelemetry()).toMatchObject({ audioOutputPeak: 0, audioPeakDelta: 0.48 });
+      mock.setOutputPeak(0.48);
 
       // Muted zeroes audioOutputPeak and marks audioMuted=true
       pack.setMuted(true);

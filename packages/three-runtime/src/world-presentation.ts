@@ -876,7 +876,7 @@ export function createWorldPresentation(
       scene.fog = new THREE.FogExp2(fogColor, opts.fogDensity ?? pal.fogDensity);
     }
   }
-  if (!scene.background && (!shouldCreateSky || look !== "stylized-cel")) {
+  if (!scene.background && (look !== "stylized-cel" || (arenaPreset && !shouldCreateSky))) {
     scene.background = new THREE.Color(opts.fogColor ?? arenaPreset?.backgroundColor ?? pal.fogHex);
   }
   const worldFog = scene.fog;
@@ -1089,6 +1089,7 @@ export function createWorldPresentation(
       if (rimLight) {
         scene.remove(rimLight);
         scene.remove(rimLight.target);
+        rimLight.shadow.dispose();
       }
       sunLight.shadow.dispose();
       if (previousShadows) Object.assign(renderer.shadowMap, previousShadows);

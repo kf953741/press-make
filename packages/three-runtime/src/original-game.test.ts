@@ -1271,29 +1271,134 @@ describe("createOriginalThreeGame", () => {
     expect(collectObjectMaterials(heroRoot)).toEqual([]);
   });
 
-  it("handles pressmake:capture-clean-cover handshake, rejects untrusted origins/sources, enforces 2500ms watchdog, and merges audioTelemetry into snapshots", () => {
+  it("authenticates clean-cover requests and matching restores, and keeps a fixed watchdog under duplicate requests", () => {
     vi.useFakeTimers();
     const env = createMockBrowserEnv();
-    const parentReplies: Array<{ data: unknown; origin: string }> = [];
-    const parentWin = {
-      postMessage: vi.fn((data: unknown, origin: string) => {
-        parentReplies.push({ data, origin });
-      }),
+    const parent = { postMessage: vi.fn() };
+    const top = { postMessage: vi.fn() };
+    const opener = { postMessage: vi.fn() };
+    const devOrigin = "http://localhost:5173";
+    Object.assign(env.win, { parent, top, opener, location: { search: "", origin: devOrigin } });
+    const removeListener = vi.spyOn(env.win, "removeEventListener");
+    const origin = "pressmake://workbench";
+    const send = (type: string, requestId: unknown, source: unknown = parent, sender = origin) => {
+      env.win.dispatchEvent(Object.assign(new Event("message"), {
+        origin: sender, source, data: { type, requestId },
+      }));
     };
-    const rogueWin = { postMessage: vi.fn() };
-    Object.assign(env.win, {
-      location: { search: "", origin: "http://127.0.0.1:4173" },
-      parent: parentWin,
-      top: parentWin,
-    });
-
+    const { requestHideHud, ackHudHidden, restoreHud } = CLEAN_COVER_CAPTURE_EVENTS;
     const customHud = env.doc.createElement("div");
     customHud.style.visibility = "visible";
     customHud.style.display = "flex";
     env.containerEl.appendChild(customHud);
+    const onToggle = vi.fn();
+    const { renderer } = createMockWebGL2Renderer();
+    const game = createOriginalThreeGame({
+      container: env.container,
+      title: "Clean Cover",
+      shellOptions: { renderer, registerProbe: false },
+      cleanCoverHudElements: () => [customHud as unknown as HTMLElement],
+      onCleanCoverToggle: onToggle,
+    });
 
-    const toggleEvents: boolean[] = [];
-    const mockAudioTel = {
+    try {
+      const builtInHud = env.containerEl.findByAttr("data-pm-original-hud", "true")[0]!;
+      for (const source of [top, opener, env.win, null]) send(requestHideHud, "req-1", source);
+      for (const sender of ["null", "", "https://example.com", "pressmake://untrusted", "http://localhost:5174"]) {
+        send(requestHideHud, "req-1", parent, sender);
+      }
+      for (const invalidId of [undefined, null, 42, "", "req-1\n", "x".repeat(129)]) send(requestHideHud, invalidId);
+      expect(onToggle).not.toHaveBeenCalled();
+      expect(customHud.style.display).toBe("flex");
+
+      send(requestHideHud, "req-1");
+      expect(onToggle.mock.calls).toEqual([[true]]);
+      expect(builtInHud.style.visibility).toBe("hidden");
+      expect(builtInHud.style.display).toBe("none");
+      expect(customHud.style.visibility).toBe("hidden");
+      expect(customHud.style.display).toBe("none");
+
+      send(requestHideHud, "req-2");
+      send(restoreHud, "req-2");
+      send(restoreHud, "req-1", null);
+      send(restoreHud, "req-1", top);
+      send(restoreHud, "req-1", parent, "http://localhost:5173");
+      expect(customHud.style.display).toBe("none");
+      env.advanceRaf(16);
+      expect(parent.postMessage).not.toHaveBeenCalled();
+      env.advanceRaf(16);
+      expect(parent.postMessage.mock.calls).toEqual([[
+        { type: ackHudHidden, requestId: "req-1", hudHidden: true }, origin,
+      ]]);
+
+      send(restoreHud, "req-1");
+      expect(onToggle.mock.calls).toEqual([[true], [false]]);
+      expect(builtInHud.style.visibility).toBe("");
+      expect(builtInHud.style.display).toBe("");
+      expect(customHud.style.visibility).toBe("visible");
+      expect(customHud.style.display).toBe("flex");
+
+      send(requestHideHud, "req-watchdog", parent, devOrigin);
+      vi.advanceTimersByTime(2499);
+      send(requestHideHud, "req-watchdog", parent, devOrigin);
+      expect(customHud.style.display).toBe("none");
+      vi.advanceTimersByTime(1);
+      expect(onToggle.mock.calls).toEqual([[true], [false], [true], [false]]);
+      expect(customHud.style.visibility).toBe("visible");
+
+      send(requestHideHud, "req-dispose");
+      expect(customHud.style.display).toBe("none");
+      game.dispose();
+      expect(removeListener).toHaveBeenCalledWith("message", expect.any(Function));
+      expect(customHud.style.display).toBe("flex");
+      expect(env.rafQueue.size).toBe(0);
+      expect(vi.getTimerCount()).toBe(0);
+      send(requestHideHud, "req-late");
+      expect(onToggle.mock.calls).toEqual([[true], [false], [true], [false], [true], [false]]);
+      expect(parent.postMessage).toHaveBeenCalledOnce();
+    } finally {
+      game.dispose();
+      vi.useRealTimers();
+    }
+  });
+
+  it("restores a partially hidden HUD immediately when callbacks or the acknowledgement fail", () => {
+    vi.useFakeTimers();
+    const env = createMockBrowserEnv();
+    const parent = { postMessage: vi.fn(() => { throw new Error("parent closed"); }) };
+    Object.assign(env.win, { parent });
+    const send = (requestId: string) => env.win.dispatchEvent(Object.assign(new Event("message"), {
+      source: parent, origin: "pressmake://workbench",
+      data: { type: CLEAN_COVER_CAPTURE_EVENTS.requestHideHud, requestId },
+    }));
+    const onToggle = vi.fn().mockImplementationOnce(() => { throw new Error("custom HUD failed"); });
+    const { renderer } = createMockWebGL2Renderer();
+    const game = createOriginalThreeGame({
+      container: env.container, title: "Clean cover errors", shellOptions: { renderer, registerProbe: false },
+      onCleanCoverToggle: onToggle,
+    });
+    try {
+      const hud = env.containerEl.findByAttr("data-pm-original-hud", "true")[0]!;
+      send("callback-error");
+      expect(hud.style.display).toBe("");
+      expect(onToggle.mock.calls).toEqual([[true], [false]]);
+      expect(vi.getTimerCount()).toBe(0);
+      send("reply-error");
+      expect(hud.style.display).toBe("none");
+      env.advanceRaf(16);
+      env.advanceRaf(16);
+      expect(hud.style.display).toBe("");
+      expect(onToggle.mock.calls).toEqual([[true], [false], [true], [false]]);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      game.dispose();
+      vi.useRealTimers();
+    }
+  });
+
+  it("publishes all six audio quality metrics from the registered provider", () => {
+    const { renderer } = createMockWebGL2Renderer();
+    const audioTelemetry = {
       audioMuted: false,
       audioUnlocked: true,
       audioContextState: "running" as const,
@@ -1301,106 +1406,16 @@ describe("createOriginalThreeGame", () => {
       audioPeakDelta: 0.3125,
       audioOutputPeak: 0.425,
     };
-
-    const { renderer } = createMockWebGL2Renderer();
     const game = createOriginalThreeGame({
-      container: env.container as unknown as HTMLElement,
-      title: "Clean Cover + Audio Telemetry Test",
+      title: "Audio telemetry",
       shellOptions: { renderer, registerProbe: false },
-      cleanCoverHudElements: () => [customHud as unknown as HTMLElement],
-      onCleanCoverToggle: (hidden) => toggleEvents.push(hidden),
-      audioTelemetry: () => mockAudioTel,
+      audioTelemetry: () => audioTelemetry,
+      getState: () => ({ metrics: { audioMuted: true, audioOutputPeak: 0, score: 5 } }),
     });
-
     try {
-      // 1. Audio telemetry automatically merged into snapshot metrics
-      const snap = game.getSnapshot();
-      expect(snap.metrics.audioMuted).toBe(false);
-      expect(snap.metrics.audioUnlocked).toBe(true);
-      expect(snap.metrics.audioContextState).toBe("running");
-      expect(snap.metrics.audioCueCount).toBe(7);
-      expect(snap.metrics.audioPeakDelta).toBe(0.3125);
-      expect(snap.metrics.audioOutputPeak).toBe(0.425);
-
-      const builtInHud = env.containerEl.findByAttr("data-pm-original-hud", "true")[0]!;
-      expect(builtInHud).toBeDefined();
-
-      // 2. Reject untrusted external origin and rogue source window
-      env.win.dispatchEvent(
-        Object.assign(new Event("message"), {
-          origin: "https://evil.example",
-          source: parentWin,
-          data: { type: CLEAN_COVER_CAPTURE_EVENTS.requestHideHud, requestId: "evil-origin" },
-        }),
-      );
-      env.win.dispatchEvent(
-        Object.assign(new Event("message"), {
-          origin: "http://127.0.0.1:4173",
-          source: rogueWin,
-          data: { type: CLEAN_COVER_CAPTURE_EVENTS.requestHideHud, requestId: "rogue-src" },
-        }),
-      );
-      expect(toggleEvents).toEqual([]);
-      expect(builtInHud.style.visibility).not.toBe("hidden");
-      expect(customHud.style.display).toBe("flex");
-
-      // 3. Trusted parent request hides HUD, waits 2 RAFs, replies :ready, and restores on :restore
-      env.win.dispatchEvent(
-        Object.assign(new Event("message"), {
-          origin: "http://127.0.0.1:4173",
-          source: parentWin,
-          data: { type: CLEAN_COVER_CAPTURE_EVENTS.requestHideHud, requestId: "req-1" },
-        }),
-      );
-      expect(toggleEvents).toEqual([true]);
-      expect(builtInHud.style.visibility).toBe("hidden");
-      expect(builtInHud.style.display).toBe("none");
-      expect(customHud.style.visibility).toBe("hidden");
-      expect(customHud.style.display).toBe("none");
-      expect(parentReplies).toHaveLength(0);
-
-      // 1st RAF still waits for 2nd composite frame
-      env.advanceRaf(16);
-      expect(parentReplies).toHaveLength(0);
-      // 2nd RAF posts :ready ack
-      env.advanceRaf(16);
-      expect(parentReplies).toEqual([
-        {
-          data: { type: CLEAN_COVER_CAPTURE_EVENTS.ackHudHidden, requestId: "req-1", hudHidden: true },
-          origin: "http://127.0.0.1:4173",
-        },
-      ]);
-
-      // Restore brings back exact original inline visibility/display
-      env.win.dispatchEvent(
-        Object.assign(new Event("message"), {
-          origin: "http://127.0.0.1:4173",
-          source: parentWin,
-          data: { type: CLEAN_COVER_CAPTURE_EVENTS.restoreHud, requestId: "req-1" },
-        }),
-      );
-      expect(toggleEvents).toEqual([true, false]);
-      expect(builtInHud.style.visibility).toBe("");
-      expect(builtInHud.style.display).toBe("");
-      expect(customHud.style.visibility).toBe("visible");
-      expect(customHud.style.display).toBe("flex");
-
-      // 4. 2500ms watchdog automatically restores HUD if :restore never arrives
-      env.win.dispatchEvent(
-        Object.assign(new Event("message"), {
-          origin: "http://127.0.0.1:4173",
-          source: parentWin,
-          data: { type: CLEAN_COVER_CAPTURE_EVENTS.requestHideHud, requestId: "req-watchdog" },
-        }),
-      );
-      expect(customHud.style.display).toBe("none");
-      vi.advanceTimersByTime(2500);
-      expect(toggleEvents).toEqual([true, false, true, false]);
-      expect(customHud.style.visibility).toBe("visible");
-      expect(customHud.style.display).toBe("flex");
+      expect(game.getSnapshot().metrics).toMatchObject({ ...audioTelemetry, score: 5 });
     } finally {
       game.dispose();
-      vi.useRealTimers();
     }
   });
 });

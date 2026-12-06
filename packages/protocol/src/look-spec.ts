@@ -151,7 +151,9 @@ const LIT_WINDOW_CUE = /亮(?:着)?灯的?窗|\b(?:lit|glowing|illuminated)\s+wi
 const OPEN_WATER_CUE = /远洋|海上(?:航行|竞速)|\b(?:open (?:ocean|sea|water)|offshore (?:sailing|racing)|ocean skiff)\b/i;
 const LAND_ROUTE_CUE = /公路|山路|越野|\b(?:road|asphalt|downhill|off-road|desert driving)\b/i;
 const TOP_DOWN_ARENA_CUE =
-  /王者荣耀|王者峡谷|类王者|英雄联盟|峡谷|推塔|兵线|俯视角[^，,。！？；\n]{0,12}(?:竞技|对战|战斗|英雄|推塔|中路|动作|格斗|MOBA|峡谷)|俯拍竞技|中路(?:对战|竞技|推塔|对决|MOBA)|\bmoba\b|\btop[- ]?down[- ]?(?:arena|brawler|moba|hero(?:\s+arena)?|action\s+arena|combat\s+arena)\b|\bhero[- ]?arena\b|\b(?:battle|combat)\s+arena\b|\b(?:honor\s+of\s+kings|league\s+of\s+legends|arena\s+of\s+valor|dota)\b|\btower[- ]?push(?:ing|er)?\b|\blane\s+(?:push(?:ing|er)?|battle|brawler|moba)\b/i;
+  /王者荣耀|王者峡谷|类王者|英雄联盟|俯视角[^，,。！？；\n]{0,12}(?:竞技|对战|战斗|英雄|推塔|中路|动作|格斗|MOBA|峡谷)|俯拍竞技|中路(?:对战|竞技|推塔|对决|MOBA)|兵线[^。！？；\n]{0,20}(?:防御塔|推塔)|(?:防御塔|推塔)[^。！？；\n]{0,20}兵线|\bmoba\b|\btop[- ]?down[- ]?(?:arena|brawler|moba|hero(?:\s+arena)?|action\s+arena|combat\s+arena)\b|\b(?:honor\s+of\s+kings|league\s+of\s+legends|arena\s+of\s+valor|dota)\b|\btower[- ]?push(?:ing|er)?\b|\blane\s+(?:push(?:ing|er)?|battle|brawler|moba)\b/i;
+const NON_TOP_DOWN_CAMERA_CUE =
+  /第一人称|第三人称|越肩(?:视角|镜头)|\b(?:first|third|1st|3rd)[ -]person\b|\bover[- ]the[- ]shoulder\b|\bchase camera\b/i;
 const REALISTIC_ART_CUE = /写实|实拍感|逼真材质|照片级|摄影级|\b(?:photo[- ]?real(?:istic|ism)?|realistic (?:art|visuals|rendering|materials|lighting)|cinematic realism|physically based materials)\b/i;
 const CINEMATIC_QUALITY_CUE = /电影级|电影感|大片质感|(?:^|[^a-z0-9])(?:3a|aaa)(?![a-z0-9])|\b(?:film[- ]grade|cinematic (?:art|visuals|rendering|lighting))\b/i;
 const REALISTIC_SURFACES: readonly [RealisticSurfaceFamily, RegExp][] = [
@@ -209,9 +211,11 @@ export function resolveCameraStyleForPrompt(
   prompt: string,
   artDirectionHint?: string,
 ): SceneAuditCameraStyle | undefined {
-  const combined = `${artDirectionHint ?? ""}\n${prompt}`.trim();
-  if (!combined) return undefined;
-  const affirmative = affirmativeArtDirection(combined);
+  const hint = affirmativeArtDirection(artDirectionHint ?? "");
+  if (NON_TOP_DOWN_CAMERA_CUE.test(hint)) return undefined;
+  if (TOP_DOWN_ARENA_CUE.test(hint)) return "top-down-arena";
+  const affirmative = affirmativeArtDirection(prompt);
+  if (NON_TOP_DOWN_CAMERA_CUE.test(affirmative)) return undefined;
   return TOP_DOWN_ARENA_CUE.test(affirmative) ? "top-down-arena" : undefined;
 }
 

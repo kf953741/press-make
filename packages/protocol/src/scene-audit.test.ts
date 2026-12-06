@@ -120,14 +120,16 @@ describe("scene-audit HERO_FRAMING_OFF thresholds for third-person vs top-down-a
     );
   });
 
-  it("honors scene-declared cameraStyle='top-down-arena' when policy omits cameraStyle and respects explicit third-person policy override", () => {
+  it("keeps the default threshold when only the scene report declares an arena camera", () => {
     const normalized = normalizeSceneAuditViewportReport(
       { ...BASE_LIT_AUDIT, cameraStyle: "top-down-arena", heroViewportWidthRatio: 0.06 },
       "stylized-cel",
       { lighting: "daylight", setting: "land" },
     );
     expect(normalized.cameraStyle).toBe("top-down-arena");
-    expect(normalized.defects).toEqual([]);
+    expect(normalized.defects).toContainEqual(
+      expect.objectContaining({ code: "HERO_FRAMING_OFF", severity: "warning", metric: 0.06 }),
+    );
 
     // Explicit third-person policy overrides scene-declared cameraStyle.
     const overridden = evaluateSceneAuditFindings(

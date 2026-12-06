@@ -397,6 +397,14 @@ function validateStillWebp(bytes: Uint8Array, riffEnd: number, width: number, he
     if (type !== "VP8 " && type !== "VP8L") continue;
     if (foundFrame || size <= (type === "VP8L" ? 5 : 10)) throw new ImageProbeError("Invalid WebP frame");
     if (type === "VP8L" && (bytes[start + 4]! >>> 5) !== 0) throw new ImageProbeError("Unsupported WebP VP8L version");
+    if (type === "VP8 ") {
+      const tag = readUInt24LE(bytes, start);
+      const partitionBytes = tag >>> 5;
+      const visibleKeyframe = (tag & 1) === 0 && ((tag >>> 1) & 7) <= 3 && (tag & 16) !== 0;
+      if (!visibleKeyframe || partitionBytes === 0 || partitionBytes > size - 10) {
+        throw new ImageProbeError("Invalid WebP VP8 keyframe header or partition size");
+      }
+    }
     const frame = readWebpFrame(type, bytes.subarray(start, start + size));
     if (frame.width !== width || frame.height !== height) throw new ImageProbeError("WebP frame dimensions do not match its canvas");
     foundFrame = true;

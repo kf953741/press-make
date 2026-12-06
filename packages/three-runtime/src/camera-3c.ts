@@ -359,6 +359,7 @@ function createTraumaShake(config: { maxOffset: number; maxAngleRad: number; dec
       trauma = clamp(trauma + amount, 0, 1);
     },
     clear() { trauma = 0; },
+    reset() { trauma = 0; time = 0; used = false; },
     /** Advance and apply to a camera whose base pose is already set. Returns the shake intensity. */
     apply(camera: THREE.Camera, dt: number, reducedMotion: boolean, collisionConstrained = false): number {
       if (reducedMotion) {
@@ -1163,6 +1164,45 @@ export function createTopDownCamera(
     occluded: false, distance, framingPullback: 0, lookAheadX: 0, lookAheadZ: 0, clamped: false, trauma: 0, fov: camera.fov,
   };
 
+  function applyPose(step: number, snap: boolean, clamped: boolean): TopDownCameraTelemetry {
+    offsetDir.set(Math.sin(yawRad) * Math.cos(pitchRad), Math.sin(pitchRad), Math.cos(yawRad) * Math.cos(pitchRad));
+    lens.copy(focus).addScaledVector(offsetDir, distance);
+    camera.position.copy(lens);
+    camera.lookAt(focus);
+    const pull = framer.update(step, () => {
+      const { x, y, z } = lastTarget;
+      heroBox.min.set(x - framingRadius, y, z - framingRadius);
+      heroBox.max.set(x + framingRadius, y + 2, z + framingRadius);
+      return heroBox;
+    }, snap);
+    lens.copy(focus).addScaledVector(offsetDir, distance + pull);
+    let occluded = false;
+    if (opts.terrain) {
+      const floor = opts.terrain.heightAt(lens.x, lens.z) + clearance;
+      if (lens.y < floor) {
+        lens.y = floor;
+        occluded = true;
+      }
+    }
+    occluded = occlusion.resolve(focus, lens, step, lens).occluded || occluded;
+    camera.position.copy(lens);
+    camera.lookAt(focus);
+    shaker.apply(camera, step, reducedMotion, occlusion.enabled);
+    camera.updateMatrixWorld();
+    initialized = true;
+    lastTelemetry = {
+      occluded,
+      distance: Number(focus.distanceTo(lens).toFixed(3)),
+      framingPullback: Number(pull.toFixed(3)),
+      lookAheadX: Number(lookAhead.x.toFixed(3)),
+      lookAheadZ: Number(lookAhead.z.toFixed(3)),
+      clamped,
+      trauma: Number(shaker.trauma.toFixed(4)),
+      fov: Number(camera.fov.toFixed(2)),
+    };
+    return lastTelemetry;
+  }
+
   function solve(target: TopDownCameraTarget, dt: number, snap: boolean): TopDownCameraTelemetry {
     if (![target.x, target.y, target.z].every(Number.isFinite)) return lastTelemetry;
     const step = snap ? 0 : Math.max(0, Number.isFinite(dt) ? dt : 0);
@@ -1193,41 +1233,7 @@ export function createTopDownCamera(
     if (snap || !initialized) focus.copy(desiredFocus);
     else focus.lerp(desiredFocus, 1 - Math.exp(-followSharpness * step));
     distance += (targetDistance - distance) * (snap ? 1 : 1 - Math.exp(-8 * step));
-
-    offsetDir.set(Math.sin(yawRad) * Math.cos(pitchRad), Math.sin(pitchRad), Math.cos(yawRad) * Math.cos(pitchRad));
-    lens.copy(focus).addScaledVector(offsetDir, distance);
-    camera.position.copy(lens);
-    camera.lookAt(focus);
-    const pull = framer.update(step, () => heroBox.set(
-      new THREE.Vector3(target.x - framingRadius, target.y, target.z - framingRadius),
-      new THREE.Vector3(target.x + framingRadius, target.y + 2, target.z + framingRadius),
-    ), snap);
-    lens.copy(focus).addScaledVector(offsetDir, distance + pull);
-    let occluded = false;
-    if (opts.terrain) {
-      const floor = opts.terrain.heightAt(lens.x, lens.z) + clearance;
-      if (lens.y < floor) {
-        lens.y = floor;
-        occluded = true;
-      }
-    }
-    occluded = occlusion.resolve(focus, lens, step, lens).occluded || occluded;
-    camera.position.copy(lens);
-    camera.lookAt(focus);
-    shaker.apply(camera, step, reducedMotion, occlusion.enabled);
-    camera.updateMatrixWorld();
-    initialized = true;
-    lastTelemetry = {
-      occluded,
-      distance: Number(focus.distanceTo(lens).toFixed(3)),
-      framingPullback: Number(pull.toFixed(3)),
-      lookAheadX: Number(lookAhead.x.toFixed(3)),
-      lookAheadZ: Number(lookAhead.z.toFixed(3)),
-      clamped,
-      trauma: Number(shaker.trauma.toFixed(4)),
-      fov: Number(camera.fov.toFixed(2)),
-    };
-    return lastTelemetry;
+    return applyPose(step, snap, clamped);
   }
 
   return {
@@ -1243,24 +1249,10 @@ export function createTopDownCamera(
     setDistance(next, distanceOpts) {
       if (!Number.isFinite(next)) return;
       targetDistance = clamp(next, minDistance, maxDistance);
-      if (distanceOpts?.immediate) {
-        distance = targetDistance;
-        if (initialized) {
-          offsetDir.set(Math.sin(yawRad) * Math.cos(pitchRad), Math.sin(pitchRad), Math.cos(yawRad) * Math.cos(pitchRad));
-          lens.copy(focus).addScaledVector(offsetDir, distance + lastTelemetry.framingPullback);
-          if (opts.terrain) {
-            const floor = opts.terrain.heightAt(lens.x, lens.z) + clearance;
-            if (lens.y < floor) lens.y = floor;
-          }
-          camera.position.copy(lens);
-          camera.lookAt(focus);
-          camera.updateMatrixWorld();
-          lastTelemetry = {
-            ...lastTelemetry,
-            distance: Number(focus.distanceTo(lens).toFixed(3)),
-          };
-        }
-      }
+      if (!distanceOpts?.immediate) return;
+      distance = targetDistance;
+      if (initialized) applyPose(0, true, lastTelemetry.clamped);
+      else lastTelemetry = { ...lastTelemetry, distance };
     },
     setBounds(next) {
       bounds = next;
@@ -1289,7 +1281,7 @@ export function createTopDownCamera(
       distance = targetDistance;
       occlusion.reset();
       framer.reset();
-      shaker.clear();
+      shaker.reset();
       hasLastTarget = false;
       initialized = false;
       lookAhead.set(0, 0, 0);

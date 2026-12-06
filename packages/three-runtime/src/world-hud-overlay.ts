@@ -1,6 +1,7 @@
 import * as THREE from "three";
 import {
   CLEAN_COVER_HUD_ATTRIBUTE,
+  hideCleanCoverElement,
   registerCleanCoverToggleHandler,
 } from "./clean-cover-bridge.js";
 import type { CombatFeedbackTier, CombatFloatingFeedbackItem } from "./combat-juice.js";
@@ -295,7 +296,10 @@ export function createWorldHudOverlay(
   let lastSyncedCombatFloats: readonly CombatFloatingFeedbackItem[] = [];
 
   let disposed = false;
+  let manuallyHidden = false;
+  let captureHidden = false;
   let cleanCoverHidden = false;
+  let restoreRootStyles: (() => void) | null = null;
   let visibleHealthBarCount = 0;
   let visibleFloatingCount = 0;
 
@@ -378,7 +382,17 @@ export function createWorldHudOverlay(
     if (!dom) return;
     dom.visible = false;
     dom.root.style.display = "none";
+    removeUnusedTags(dom, 0);
+    dom.lastTagKey = "";
+    dom.tagsRow.style.display = "none";
     freeBarNodes.push(dom);
+  }
+
+  function removeUnusedTags(dom: HealthBarDomNode, keep: number): void {
+    while (dom.tagNodes.length > keep) {
+      const tag = dom.tagNodes.pop()!;
+      tag.parentNode?.removeChild(tag);
+    }
   }
 
   function ensureFloatNode(index: number): HTMLSpanElement | null {
@@ -550,15 +564,13 @@ export function createWorldHudOverlay(
       const t = tags[i]!;
       const txt = typeof t === "string" ? t.trim() : t.text.trim();
       const tone: WorldHudTagTone = typeof t === "string" ? "warning" : (t.tone ?? "warning");
-      if (txt) tagKey += `${tone}:${txt}|`;
+      if (txt) tagKey += `${tone}:${txt.length}:${txt}`;
     }
     if (dom.lastTagKey !== tagKey) {
       dom.lastTagKey = tagKey;
       if (!tagKey) {
         dom.tagsRow.style.display = "none";
-        for (let i = 0; i < dom.tagNodes.length; i++) {
-          dom.tagNodes[i]!.style.display = "none";
-        }
+        removeUnusedTags(dom, 0);
       } else if (doc) {
         dom.tagsRow.style.display = "flex";
         let used = 0;
@@ -582,9 +594,7 @@ export function createWorldHudOverlay(
           pill.style.display = "inline-block";
           used += 1;
         }
-        for (let i = used; i < dom.tagNodes.length; i++) {
-          dom.tagNodes[i]!.style.display = "none";
-        }
+        removeUnusedTags(dom, used);
       }
     }
   }
@@ -801,28 +811,32 @@ export function createWorldHudOverlay(
     renderAllFloatingItems(viewport);
   }
 
-  function setCleanCoverHidden(hidden: boolean): void {
-    const next = Boolean(hidden);
+  function syncCleanCoverHidden(): void {
+    if (disposed) return;
+    const next = manuallyHidden || captureHidden;
     if (cleanCoverHidden === next) return;
-    cleanCoverHidden = next;
-    if (root) {
-      if (next) {
-        root.style.visibility = "hidden";
-        root.style.display = "none";
-      } else {
-        root.style.visibility = "";
-        root.style.display = "";
-      }
-    }
     if (next) {
+      if (root) restoreRootStyles = hideCleanCoverElement(root);
+      cleanCoverHidden = true;
       visibleHealthBarCount = 0;
       visibleFloatingCount = 0;
-    } else if (!disposed) {
+    } else {
+      restoreRootStyles?.();
+      restoreRootStyles = null;
+      cleanCoverHidden = false;
       update();
     }
   }
 
-  const unregisterCleanCover = registerCleanCoverToggleHandler(container, setCleanCoverHidden);
+  function setCleanCoverHidden(hidden: boolean): void {
+    manuallyHidden = Boolean(hidden);
+    syncCleanCoverHidden();
+  }
+
+  const unregisterCleanCover = registerCleanCoverToggleHandler(container, (hidden) => {
+    captureHidden = hidden;
+    syncCleanCoverHidden();
+  });
   cleanups.push(unregisterCleanCover);
 
   function clear(): void {
@@ -853,6 +867,9 @@ export function createWorldHudOverlay(
   function dispose(): void {
     if (disposed) return;
     disposed = true;
+    restoreRootStyles?.();
+    restoreRootStyles = null;
+    cleanCoverHidden = false;
     clear();
     for (let i = cleanups.length - 1; i >= 0; i--) {
       try {

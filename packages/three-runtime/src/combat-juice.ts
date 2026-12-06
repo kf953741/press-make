@@ -1899,14 +1899,6 @@ export function createCombatAudioSynth(options: CombatAudioSynthOptions = {}): C
         outputTail.connect(comp);
         outputTail = comp;
       }
-      if (typeof audio.createAnalyser === "function") {
-        const nextAnalyser = audio.createAnalyser();
-        nextAnalyser.fftSize = analyserSamples.length;
-        busNodes.push(nextAnalyser);
-        outputTail.connect(nextAnalyser);
-        outputTail = nextAnalyser;
-        analyser = nextAnalyser;
-      }
       outputTail.connect(audio.destination);
       const sr = Math.max(8000, audio.sampleRate || 44100);
       const len = Math.max(1, Math.floor(sr * 0.4));
@@ -1918,6 +1910,18 @@ export function createCombatAudioSynth(options: CombatAudioSynthOptions = {}): C
       }
       noiseBuffer = buf;
       masterGain = gain;
+      // Meter the output on a side connection so optional telemetry cannot disable playback.
+      try {
+        const meter = audio.createAnalyser?.();
+        if (meter) {
+          busNodes.push(meter);
+          meter.fftSize = analyserSamples.length;
+          outputTail.connect(meter);
+          analyser = meter;
+        }
+      } catch {
+        // Contexts without an analyser still play audio through the destination.
+      }
       return gain;
     } catch {
       for (let i = 0; i < busNodes.length; i++) {
@@ -2120,6 +2124,7 @@ export function createCombatAudioSynth(options: CombatAudioSynthOptions = {}): C
     suspend(): void {
       if (disposed || !wantsAudio) return;
       wantsAudio = false;
+      previousPeak = 0;
       audioTransition += 1;
       resumePending = false;
       for (const voice of [...activeVoices]) cleanupVoice(voice, true);
@@ -2131,6 +2136,7 @@ export function createCombatAudioSynth(options: CombatAudioSynthOptions = {}): C
     setMuted(nextMuted: boolean): void {
       muted = Boolean(nextMuted);
       if (muted) {
+        previousPeak = 0;
         for (const voice of [...activeVoices]) cleanupVoice(voice, true);
         lastCueTime.clear();
       }
@@ -2168,22 +2174,19 @@ export function createCombatAudioSynth(options: CombatAudioSynthOptions = {}): C
 
     getAudioTelemetry(): CombatAudioTelemetry {
       const audio = ctx;
-      if (!disposed && wantsAudio && audio && audio.state === "running" && !masterGain) {
-        ensureBus(audio);
-      }
       const unlocked = !disposed && wantsAudio && audio?.state === "running";
+      let outputPeak = 0;
       if (unlocked && !muted && analyser && audio && audio.currentTime >= resetQuietUntilAudioTime) {
         try {
           analyser.getFloatTimeDomainData(analyserSamples);
-          let peak = 0;
           for (let i = 0; i < analyserSamples.length; i++) {
             const abs = Math.abs(analyserSamples[i]!);
-            if (abs > peak) peak = abs;
+            if (Number.isFinite(abs) && abs > outputPeak) outputPeak = abs;
           }
-          peakDelta = Math.max(peakDelta, Math.abs(peak - previousPeak));
-          previousPeak = peak;
+          peakDelta = Math.max(peakDelta, Math.abs(outputPeak - previousPeak));
+          previousPeak = outputPeak;
         } catch {
-          // Ignore partial AnalyserNode mocks in headless runtimes
+          previousPeak = 0;
         }
       }
       return {
@@ -2192,7 +2195,7 @@ export function createCombatAudioSynth(options: CombatAudioSynthOptions = {}): C
         audioContextState: audio?.state ?? "unavailable",
         audioCueCount: playedCount,
         audioPeakDelta: Number(peakDelta.toFixed(6)),
-        audioOutputPeak: unlocked && !muted ? Number(previousPeak.toFixed(6)) : 0,
+        audioOutputPeak: Number(outputPeak.toFixed(6)),
       };
     },
 

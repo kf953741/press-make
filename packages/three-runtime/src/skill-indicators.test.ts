@@ -1,5 +1,5 @@
 import * as THREE from "three";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { createGroundSkillIndicators } from "./index.js";
 
 describe("skill-indicators — pooled 3D MOBA / action ground indicators", () => {
@@ -136,5 +136,39 @@ describe("skill-indicators — pooled 3D MOBA / action ground indicators", () =>
 
     indicators.dispose();
     expect(scene.children).toHaveLength(0);
+  });
+
+  it("resets visual time and disposes every unique pooled GPU resource once", () => {
+    const scene = new THREE.Scene();
+    const indicators = createGroundSkillIndicators(scene, { maxCones: 1 });
+    const resources = new Set<THREE.BufferGeometry | THREE.Material>();
+    indicators.root.traverse((node) => {
+      if (!(node instanceof THREE.Mesh)) return;
+      resources.add(node.geometry);
+      resources.add(node.material);
+    });
+    const disposals = [...resources].map((resource) => {
+      const dispose = vi.fn();
+      resource.addEventListener("dispose", dispose);
+      return dispose;
+    });
+    const coneMaterial = [...resources].find((resource) => resource instanceof THREE.ShaderMaterial)!;
+    const cone = { origin: [0, 0, 0] as const, direction: [0, 0, 1] as const, radius: 4, angleDeg: 75 };
+    indicators.showCone(cone);
+    indicators.update(0.2);
+    expect(coneMaterial.uniforms.uTime?.value).toBeGreaterThan(0);
+    indicators.clear();
+    indicators.showCone(cone);
+    expect(coneMaterial.uniforms.uTime?.value).toBe(0);
+
+    const parent = new THREE.Group();
+    scene.add(parent);
+    parent.add(indicators.root);
+    indicators.dispose();
+    indicators.dispose();
+    expect(parent.children).toHaveLength(0);
+    expect(indicators.root.children).toHaveLength(0);
+    expect(disposals.length).toBeGreaterThan(0);
+    for (const dispose of disposals) expect(dispose).toHaveBeenCalledOnce();
   });
 });

@@ -431,6 +431,23 @@ describe("Phase 4 World Presentation & Lighting Suite", () => {
       shell.dispose();
       expect(scene.children.filter((c) => (c as THREE.Light).isLight)).toHaveLength(0);
     });
+
+    it("keeps the world rig and its transparent background when a stylized-cel game turns off sky", () => {
+      const { renderer } = createMockRenderer();
+      const scene = new THREE.Scene();
+      const world = createWorldPresentation(renderer, scene, new THREE.PerspectiveCamera(), { sky: false });
+      try {
+        expect(world.lightingPreset).toBe("world");
+        expect(world.rimLight).toBeNull();
+        expect(scene.background).toBeNull();
+        expect(scene.fog).toBeInstanceOf(THREE.FogExp2);
+        expect(world.sunLight.castShadow).toBe(true);
+        expect(world.sunLight.shadow.camera.near).toBe(10);
+        expect(world.sunLight.shadow.bias).toBe(-0.00085);
+      } finally {
+        world.dispose();
+      }
+    });
   });
 
   describe("createCelSky & GLSL ES 3.00 shader compliance", () => {
@@ -1265,6 +1282,44 @@ describe("Phase 4 World Presentation & Lighting Suite", () => {
       expect(scene.children).not.toContain(merged.mesh);
       foliageMat.dispose();
       (meshProp.material as THREE.Material).dispose();
+    });
+
+    it.each([true, false])("preserves outward normals for mirrored props with supplied normals = %s", (hasNormals) => {
+      const geometry = new THREE.PlaneGeometry(2, 2);
+      if (!hasNormals) geometry.deleteAttribute("normal");
+      const material = new THREE.MeshStandardMaterial();
+      const parent = new THREE.Group();
+      const prop = new THREE.Mesh(geometry, material);
+      parent.add(prop);
+      parent.position.x = 8;
+      prop.scale.x = -1;
+
+      const sourceDisposed = vi.fn();
+      const materialDisposed = vi.fn();
+      geometry.addEventListener("dispose", sourceDisposed);
+      material.addEventListener("dispose", materialDisposed);
+      const merged = mergeStaticProps([prop, prop], { disposeInputs: true, disposeMaterial: true });
+      const mergedDisposed = vi.fn();
+      merged.geometry.addEventListener("dispose", mergedDisposed);
+      try {
+        expect(sourceDisposed).toHaveBeenCalledOnce();
+        expect(merged.geometry.boundingBox?.min.x).toBe(7);
+        expect(merged.geometry.boundingBox?.max.x).toBe(9);
+        const position = merged.geometry.getAttribute("position");
+        const normal = merged.geometry.getAttribute("normal");
+        const index = merged.geometry.index!;
+        const a = new THREE.Vector3().fromBufferAttribute(position, index.getX(0));
+        const b = new THREE.Vector3().fromBufferAttribute(position, index.getX(1));
+        const c = new THREE.Vector3().fromBufferAttribute(position, index.getX(2));
+        const face = b.sub(a).cross(c.sub(a)).normalize();
+        expect(face.z).toBe(1);
+        expect(new THREE.Vector3().fromBufferAttribute(normal, index.getX(0)).dot(face)).toBe(1);
+      } finally {
+        merged.dispose();
+        merged.dispose();
+      }
+      expect(mergedDisposed).toHaveBeenCalledOnce();
+      expect(materialDisposed).toHaveBeenCalledOnce();
     });
   });
 });

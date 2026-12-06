@@ -987,6 +987,8 @@ export function createGroundSkillIndicators(
   }
 
   function clear(): void {
+    elapsedSec = 0;
+    rippleCursor = 0;
     for (let i = 0; i < linePool.length; i++) {
       linePool[i]!.active = false;
       linePool[i]!.group.visible = false;
@@ -1040,13 +1042,16 @@ export function createGroundSkillIndicators(
     if (disposed) return;
     disposed = true;
     clear();
-    scene.remove(root);
+    root.removeFromParent();
+    root.clear();
     for (let i = 0; i < sharedGeometries.length; i++) {
       sharedGeometries[i]!.dispose();
     }
     for (let i = 0; i < ownedMaterials.length; i++) {
       ownedMaterials[i]!.dispose();
     }
+    linePool.length = circlePool.length = conePool.length = rangeRingPool.length = ripplePool.length = 0;
+    sharedGeometries.length = ownedMaterials.length = 0;
   }
 
   return {

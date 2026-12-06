@@ -118,7 +118,7 @@ export function mergeStaticProps(
       srcGeo = item;
     } else if (isThreeMesh(item)) {
       srcGeo = item.geometry;
-      item.updateMatrixWorld(true);
+      item.updateWorldMatrix(true, false);
       matrix = tmpMatrix.copy(item.matrixWorld);
       if (!inferredMaterial && !Array.isArray(item.material)) {
         inferredMaterial = item.material;
@@ -138,13 +138,13 @@ export function mergeStaticProps(
     if (sourceGeosToDispose) sourceGeosToDispose.add(srcGeo);
 
     const cloned = srcGeo.clone();
+    if (computeNormals && !cloned.getAttribute("normal")) {
+      cloned.computeVertexNormals();
+    }
     let flipWinding = false;
     if (matrix) {
       flipWinding = matrix.determinant() < 0;
       cloned.applyMatrix4(matrix);
-    }
-    if (computeNormals && !cloned.getAttribute("normal")) {
-      cloned.computeVertexNormals();
     }
     parts.push({ geo: cloned, color: tint, flipWinding });
   }
@@ -184,11 +184,6 @@ export function mergeStaticProps(
       const col = colors ? geo.getAttribute("color") : null;
       const vCount = pos.count;
 
-      if (normals && !norm) {
-        geo.computeVertexNormals();
-      }
-      const resolvedNorm = normals ? geo.getAttribute("normal") : null;
-
       for (let v = 0; v < vCount; v++) {
         const i3 = (vertexOffset + v) * 3;
         positions[i3] = pos.getX(v);
@@ -196,11 +191,10 @@ export function mergeStaticProps(
         positions[i3 + 2] = pos.getZ(v);
 
         if (normals) {
-          if (resolvedNorm) {
-            const sign = flipWinding ? -1 : 1;
-            normals[i3] = resolvedNorm.getX(v) * sign;
-            normals[i3 + 1] = resolvedNorm.getY(v) * sign;
-            normals[i3 + 2] = resolvedNorm.getZ(v) * sign;
+          if (norm) {
+            normals[i3] = norm.getX(v);
+            normals[i3 + 1] = norm.getY(v);
+            normals[i3 + 2] = norm.getZ(v);
           } else {
             normals[i3] = 0;
             normals[i3 + 1] = 1;

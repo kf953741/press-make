@@ -838,10 +838,14 @@ describe("BoundThreeLookSpecSchema & buildBoundThreeLookSpec for original 3D pro
       "不要 MOBA，不要俯视角竞技，做一个第三人称赛车",
       "Avoid top-down arena and MOBA. Make a 3rd-person rally game.",
       "做一个像素微缩 3D 浮空岛竞技场",
+      "驾驶山地车穿越峡谷",
+      "A sword-fighting game in a combat arena",
+      "A third-person MOBA with shoulder-camera aiming",
     ]) {
       expect(resolveCameraStyleForPrompt(negated), negated).toBeUndefined();
       expect(resolveLookSpecForPrompt(negated, "three-3d").cameraStyle, negated).toBeUndefined();
       expect(resolveSceneAuditPolicy(negated, "stylized-cel").cameraStyle, negated).toBeUndefined();
     }
+    expect(resolveCameraStyleForPrompt("A lane pushing MOBA", "over-the-shoulder camera")).toBeUndefined();
   });
 });
