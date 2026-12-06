@@ -16,6 +16,7 @@ const staticFiles = [
   "session/object-inspector.css",
   "studio-ux/studio-ux.css",
   "cloud-publish/cloud-publish.css",
+  "cloud-community/cloud-community.css",
 ];
 const bundleOutputs = ["app.js", "glb-webgl.js"];
 

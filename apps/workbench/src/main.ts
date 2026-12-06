@@ -2,10 +2,14 @@ import type { ByokPresetId } from "@pressmake/protocol";
 import type { ProviderCapabilityFilter } from "./ai-config.js";
 import type { WorkbenchAppContext, WorkbenchShell } from "./app-context.js";
 import { createAssetsWorkshop } from "./assets-workshop.js";
+import {
+  createCloudCommunityGalleryView,
+  createCloudCommunityPlayerModal,
+} from "./cloud-community/index.js";
 import { createCodeDiff } from "./code-diff.js";
 import { bindWorkbenchDom, el } from "./dom.js";
 import { createExportPopover } from "./exports.js";
-import { createPreviewStage } from "./preview-stage.js";
+import { createPreviewStage, formatQrSvgDataUrl } from "./preview-stage.js";
 import { createProjectsWorkspace } from "./projects-workspace.js";
 import { createSettingsModal, type LegacySettingsModalTarget } from "./settings-modal.js";
 import { CreatorSessionClient } from "./session/creator-session-client.js";
@@ -263,7 +267,85 @@ function startWorkbench(): void {
     copyText: (text) => writeClipboardText(text),
     showToast,
   });
+  const communityPlayerModal = createCloudCommunityPlayerModal({
+    backdrop: dom.cloudCommunityPlayerModal,
+    bridge: desktop,
+    t: (key, params) => settings.t(key, params),
+    formatQrSvgDataUrl,
+    copyText: (text, label) => copyTextWithToast(text, label),
+    openExternalUrl: (url) => {
+      if (typeof desktop.openExternalUrl === "function") {
+        void desktop.openExternalUrl({ url });
+      } else {
+        void copyTextWithToast(url, settings.t("pmCommunity.player.playUrlLabel"));
+      }
+    },
+    showToast,
+    getSignedIn: () => communityGallery.isSignedIn(),
+    onRequestAuth: () => {
+      communityPlayerModal.close();
+      communityGallery.openAuthPrompt();
+    },
+    onEngagementUpdated: (releaseId, patch) => {
+      communityGallery.applyEngagementPatch(releaseId, patch);
+    },
+  });
+  const communityGallery = createCloudCommunityGalleryView({
+    container: dom.cloudCommunityOverlay,
+    bridge: desktop,
+    t: (key, params) => settings.t(key, params),
+    onSelectCard: (card) => {
+      communityPlayerModal.open(card);
+    },
+    onPortalOriginResolved: (info) => {
+      communityPlayerModal.setCachedOriginInfo(info);
+    },
+    onCardEngagementUpdated: (releaseId, patch) => {
+      communityPlayerModal.syncCardEngagement(releaseId, patch);
+    },
+    onClose: () => {
+      communityPlayerModal.close();
+      dom.btnRailCommunity.classList.remove("active");
+      dom.btnRailCommunity.setAttribute("aria-pressed", "false");
+    },
+    showToast,
+    openExternalUrl: (url) => {
+      if (typeof desktop.openExternalUrl === "function") {
+        void desktop.openExternalUrl({ url });
+      }
+    },
+  });
   controllersReady = true;
+
+  function openCommunityGallery(): void {
+    dom.verPopover.classList.remove("open");
+    dom.bridgePopover.classList.remove("open");
+    dom.exportPopover.classList.remove("open");
+    preview.setStageMoreOpen(false);
+    if (stageState.stageFullscreen) preview.setStageFullscreen(false);
+    if (stageState.theatreMode) preview.setStageTheatreMode(false);
+    communityGallery.open();
+    dom.btnRailCommunity.classList.add("active");
+    dom.btnRailCommunity.setAttribute("aria-pressed", "true");
+  }
+
+  function closeCommunityGallery(): void {
+    communityPlayerModal.close();
+    if (communityGallery.isOpen()) {
+      communityGallery.close();
+    } else {
+      dom.btnRailCommunity.classList.remove("active");
+      dom.btnRailCommunity.setAttribute("aria-pressed", "false");
+    }
+  }
+
+  function toggleCommunityGallery(): void {
+    if (communityGallery.isOpen()) {
+      closeCommunityGallery();
+    } else {
+      openCommunityGallery();
+    }
+  }
 
   let toastTimer: ReturnType<typeof setTimeout> | undefined;
   let redoRevisionStack: number[] = [];
@@ -310,6 +392,7 @@ function startWorkbench(): void {
 
   function hasOpenModal(opts?: { ignoreShortcutsHelp?: boolean }): boolean {
     const modals: Array<HTMLElement | null> = [
+      dom.cloudCommunityPlayerModal,
       dom.cloudPublishModal,
       dom.exportFactoryModal,
       dom.clipStudioModal,
@@ -472,6 +555,9 @@ function startWorkbench(): void {
   }
 
   function setActiveTab(tab: WorkbenchTab, refreshCode = true): void {
+    if (controllersReady && communityGallery.isOpen()) {
+      closeCommunityGallery();
+    }
     const prevTab = shellState.activeTab;
     shellState.activeTab = tab;
     dom.stagePane.dataset.activeTab = tab;
@@ -788,6 +874,7 @@ function startWorkbench(): void {
           aiSettings: settingsState.aiSettings,
           mediaCaps: settingsState.mediaCaps,
           consoleCount: stage.getConsoleEntries().length,
+          communityOpen: communityGallery.isOpen(),
         };
       },
       setTheme: (theme: WorkbenchTheme) => applyTheme(theme),
@@ -811,6 +898,9 @@ function startWorkbench(): void {
       closeExportFactory: () => exporter.closeExportFactoryModal(),
       openCloudPublish: () => exporter.openCloudPublishModal(),
       closeCloudPublish: () => exporter.closeCloudPublishModal(),
+      openCommunity: () => openCommunityGallery(),
+      closeCommunity: () => closeCommunityGallery(),
+      isCommunityOpen: () => communityGallery.isOpen(),
       openNewProjectModal: (
         engine?: "phaser-2d" | "three-3d" | "godot-4",
         mode?: "blank" | "template",
@@ -1008,6 +1098,33 @@ function startWorkbench(): void {
         preview.setStageMoreOpen(false);
       }
     });
+    dom.btnRailCommunity.addEventListener("click", () => {
+      toggleCommunityGallery();
+    });
+    dom.btnRailHome.addEventListener("click", () => {
+      closeCommunityGallery();
+    });
+    dom.btnHubHome.addEventListener("click", () => {
+      closeCommunityGallery();
+    });
+    dom.railProjects.addEventListener("click", (ev) => {
+      if ((ev.target as HTMLElement | null)?.closest("button")) {
+        closeCommunityGallery();
+      }
+    });
+    dom.btnRailHub.addEventListener("click", () => {
+      closeCommunityGallery();
+    });
+    dom.btnRailNew.addEventListener("click", () => {
+      closeCommunityGallery();
+    });
+    dom.btnOpenProjectTop.addEventListener("click", () => {
+      closeCommunityGallery();
+    });
+    dom.selStudioLocale.addEventListener("change", () => {
+      if (communityGallery.isOpen()) communityGallery.render();
+      if (communityPlayerModal.isOpen()) communityPlayerModal.render();
+    });
     document.getElementById("btn-rail-help")?.addEventListener("click", () => {
       toggleShortcutsHelpModal();
     });
@@ -1030,6 +1147,8 @@ function startWorkbench(): void {
       settings.stopGodotInstallPolling();
       preview.cancelStageRecording();
       preview.disposeWave3Tools();
+      communityPlayerModal.dispose();
+      communityGallery.dispose();
     });
     document.addEventListener("keydown", (ev) => {
       if (ev.key === "Escape") {
@@ -1037,6 +1156,7 @@ function startWorkbench(): void {
         // Priority 1: Topmost open foreground modal -> close and return focus to its trigger
         const modalLayers: ReadonlyArray<readonly [HTMLElement | null, () => void, () => HTMLElement | null]> = [
           [getShortcutsHelpModal(), () => closeShortcutsHelpModal(), () => document.getElementById("btn-rail-help")],
+          [dom.cloudCommunityPlayerModal, () => communityPlayerModal.close(), () => dom.btnRailCommunity],
           [dom.cloudPublishModal, () => exporter.closeCloudPublishModal(), () => dom.btnExportZip],
           [dom.exportFactoryModal, () => exporter.closeExportFactoryModal(), () => dom.btnExportZip],
           [dom.clipStudioModal, () => preview.closeClipStudioModal(), () => dom.btnStageMore],
@@ -1109,7 +1229,13 @@ function startWorkbench(): void {
           openPopover[1]();
           return;
         }
-        // Priority 3: Active annotation / pick mode / fullscreen / theatre
+        // Priority 3: Active community overlay / annotation / pick mode / fullscreen / theatre
+        if (communityGallery.isOpen()) {
+          ev.preventDefault();
+          closeCommunityGallery();
+          dom.btnRailCommunity.focus();
+          return;
+        }
         if (preview.isAnnotatorOpen()) {
           ev.preventDefault();
           preview.closeStageAnnotator();

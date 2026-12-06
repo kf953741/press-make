@@ -35,6 +35,7 @@ export function bindWorkbenchDom() {
     btnOpenProjectTop: el<HTMLButtonElement>("btn-open-project-top"),
     railProjects: el<HTMLDivElement>("rail-projects"),
     btnRailHome: el<HTMLButtonElement>("btn-rail-home"),
+    btnRailCommunity: el<HTMLButtonElement>("btn-rail-community"),
     btnRailHub: el<HTMLButtonElement>("btn-rail-hub"),
     btnRailNew: el<HTMLButtonElement>("btn-rail-new"),
     btnRailAiSettings: el<HTMLButtonElement>("btn-rail-ai-settings"),
@@ -680,6 +681,8 @@ export function bindWorkbenchDom() {
     cloudPublishResult: el<HTMLDivElement>("cloud-publish-result"),
     cloudPublishStatus: el<HTMLSpanElement>("cloud-publish-status"),
     btnCloudPublishRun: el<HTMLButtonElement>("btn-cloud-publish-run"),
+    cloudCommunityOverlay: el<HTMLElement>("cloud-community-overlay"),
+    cloudCommunityPlayerModal: el<HTMLDivElement>("cloud-community-player-modal"),
     toast: el<HTMLDivElement>("toast"),
   };
 }
