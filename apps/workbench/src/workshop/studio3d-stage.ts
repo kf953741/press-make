@@ -1,3 +1,4 @@
+import { MAX_MODEL3D_FILE_BYTES } from "@pressmake/protocol";
 import { AdaptiveGlbViewer, GlbViewerBudgetError } from "../glb-viewer.js";
 import { formatBytes, makeTurnToken } from "../state.js";
 import type { WorkspaceFileEntry, WorkspaceMediaAssetPreview } from "../types.js";
@@ -11,7 +12,6 @@ import {
   type PersistedMediaTask,
 } from "../workshop-helpers.js";
 import {
-  filterVisibleMediaTasks,
   formatPlain3dTaskLabel,
   isLargeGlbPreviewFile,
   isRawSourceModelPath,
@@ -45,6 +45,9 @@ export function createStudio3dStageController(
 
   let inlineGlbViewer: AdaptiveGlbViewer | null = null;
   let inlineGlbResizeObserver: ResizeObserver | null = null;
+  let loadGuardedPreview: (() => void | Promise<void>) | null = null;
+  let inlineAutoSpin = false;
+  let inlineWireframe = false;
 
   function syncInlineGlbCanvasClass(): void {
     const webglCanvas = inlineGlbViewer?.getWebGlCanvas();
@@ -54,6 +57,7 @@ export function createStudio3dStageController(
   }
 
   function initInlineViewer(): void {
+    if (inlineGlbViewer) return;
     const inlineCanvas = document.getElementById("studio3d-inline-canvas") as HTMLCanvasElement | null;
     if (!inlineCanvas) return;
     inlineGlbViewer = new AdaptiveGlbViewer(inlineCanvas, {
@@ -92,6 +96,8 @@ export function createStudio3dStageController(
         syncStudio3dViewportControls();
       },
     });
+    inlineGlbViewer.setAutoSpin(inlineAutoSpin);
+    inlineGlbViewer.setWireframe(inlineWireframe);
     const wrap = document.getElementById("studio3d-viewport-canvas-wrap");
     if (wrap && typeof ResizeObserver !== "undefined") {
       inlineGlbResizeObserver = new ResizeObserver(() => {
@@ -113,37 +119,37 @@ export function createStudio3dStageController(
     }
   }
 
-  function showLargeFileGuard(file: WorkspaceFileEntry, displayTitle: string): void {
+  function showLargeFileGuard(bytes: number, displayTitle: string, isRaw: boolean): void {
     const guardEl = document.getElementById("studio3d-large-guard");
     const badgeEl = document.getElementById("studio3d-large-guard-badge");
     const titleEl = document.getElementById("studio3d-large-guard-title");
     const descEl = document.getElementById("studio3d-large-guard-desc");
     const emptyEl = document.getElementById("studio3d-viewport-empty");
     const inlineCanvas = document.getElementById("studio3d-inline-canvas");
-    const isRaw = isRawSourceModelPath(file.path);
+    const loadButton = document.querySelector<HTMLButtonElement>("#btn-studio3d-force-load-large");
+    const overLimit = bytes > MAX_MODEL3D_FILE_BYTES;
+    if (overLimit) loadGuardedPreview = null;
 
     inlineCanvas?.classList.add("hidden");
     inlineGlbViewer?.getWebGlCanvas()?.classList.add("hidden");
     emptyEl?.classList.add("hidden");
 
     if (badgeEl) {
-      badgeEl.textContent = `${formatBytes(file.bytes)} · ${isRaw ? "原始高模文件较大" : "模型文件较大"}`;
+      badgeEl.textContent = `${formatBytes(bytes)} · ${isRaw ? "原始高模文件较大" : "模型文件较大"}`;
     }
     if (titleEl) titleEl.textContent = displayTitle;
     if (descEl) {
-      descEl.textContent = isRaw
-        ? "未压缩的原始高模体积较大，已跳过自动渲染以保持流畅。游戏运行时默认使用优化后的模型。"
-        : "该模型超过 20 MB，已跳过自动渲染以保持界面流畅，需要时可手动加载。";
+      descEl.textContent = overLimit
+        ? "该模型超过 100 MB 的预览上限。可以先简化模型，再重新打开。"
+        : "该模型超过 20 MB，已跳过自动预览。需要时可手动加载。";
     }
+    loadButton?.classList.toggle("hidden", overLimit);
     guardEl?.classList.remove("hidden");
   }
 
   function hideLargeFileGuard(): void {
+    loadGuardedPreview = null;
     document.getElementById("studio3d-large-guard")?.classList.add("hidden");
-  }
-
-  function resizeInlineViewer(): void {
-    inlineGlbViewer?.resize();
   }
 
   function resetInlineView(): void {
@@ -151,21 +157,30 @@ export function createStudio3dStageController(
   }
 
   function setInlineViewerPaused(paused: boolean): void {
-    inlineGlbViewer?.setPaused?.(paused);
-    if (!paused) {
-      inlineGlbViewer?.resize();
+    if (paused) {
+      inlineGlbResizeObserver?.disconnect();
+      inlineGlbResizeObserver = null;
+      inlineGlbViewer?.dispose();
+      inlineGlbViewer = null;
+      document.getElementById("studio3d-inline-canvas")?.classList.add("hidden");
+    } else if (!inlineGlbViewer) {
+      initInlineViewer();
+      const active = localState.studio3dActiveModel;
+      if (active) renderInlineModel(active);
     }
   }
 
   function setInlineWireframe(wireframe: boolean): void {
     if (!inlineGlbViewer) return;
+    inlineWireframe = wireframe;
     inlineGlbViewer.setWireframe(wireframe);
     syncStudio3dViewportControls();
   }
 
   function toggleInlineAutoSpin(): void {
     if (!inlineGlbViewer) return;
-    inlineGlbViewer.setAutoSpin(!inlineGlbViewer.getAutoSpin());
+    inlineAutoSpin = !inlineGlbViewer.getAutoSpin();
+    inlineGlbViewer.setAutoSpin(inlineAutoSpin);
     syncStudio3dViewportControls();
   }
 
@@ -246,28 +261,42 @@ export function createStudio3dStageController(
     syncStudio3dViewportControls();
   }
 
-  function loadModelIntoInlineViewport(model: Studio3dActiveModel): void {
+  function renderInlineModel(model: Studio3dActiveModel): void {
+    const viewer = inlineGlbViewer;
+    if (!viewer) return;
+    document.getElementById("studio3d-inline-canvas")?.classList.remove("hidden");
+    void viewer.loadGlbDataUrl(model.glbDataUrl).then(() => {
+      if (viewer !== inlineGlbViewer) return;
+      syncInlineGlbCanvasClass();
+      viewer.resize();
+    });
+  }
+
+  function loadModelIntoInlineViewport(model: Studio3dActiveModel, forceLargePreview = false): void {
+    localState.studio3dLoadSeq++;
+    inlineGlbViewer?.clear();
     localState.studio3dSelectedKey = model.key;
-    localState.studio3dActiveModel = model;
+    localState.studio3dActiveModel = null;
     localState.studio3dLargeGuardFile = null;
     hideLargeFileGuard();
     setViewportSizePill(model.bytes);
     const titleEl = document.getElementById("studio3d-viewport-title");
     const telemetryEl = document.getElementById("studio3d-telemetry");
     const emptyEl = document.getElementById("studio3d-viewport-empty");
-    const inlineCanvas = document.getElementById("studio3d-inline-canvas");
     if (titleEl) titleEl.textContent = model.title;
+    if (!forceLargePreview && model.bytes !== undefined && isLargeGlbPreviewFile(model.bytes)) {
+      loadGuardedPreview = () => loadModelIntoInlineViewport(model, true);
+      showLargeFileGuard(model.bytes, model.title, Boolean(model.relPath && isRawSourceModelPath(model.relPath)));
+      renderStudio3dShelf();
+      syncStudio3dViewportControls();
+      return;
+    }
+    localState.studio3dActiveModel = model;
     if (telemetryEl) telemetryEl.textContent = model.metaFallback ?? "正在加载 3D 预览…";
     emptyEl?.classList.add("hidden");
-    inlineCanvas?.classList.remove("hidden");
     renderStudio3dShelf();
     syncStudio3dViewportControls();
-    if (inlineGlbViewer) {
-      void inlineGlbViewer.loadGlbDataUrl(model.glbDataUrl).then(() => {
-        syncInlineGlbCanvasClass();
-        inlineGlbViewer?.resize();
-      });
-    }
+    renderInlineModel(model);
   }
 
   async function selectWorkspaceGlbFile(
@@ -276,6 +305,8 @@ export function createStudio3dStageController(
   ): Promise<void> {
     const snap = projectState.snapshot;
     if (!snap) return;
+    localState.studio3dActiveModel = null;
+    inlineGlbViewer?.clear();
     const key = `file:${file.path}`;
     localState.studio3dSelectedKey = key;
 
@@ -302,15 +333,14 @@ export function createStudio3dStageController(
 
     if (!options?.forceLargePreview && isLargeGlbPreviewFile(file.bytes)) {
       localState.studio3dLoadSeq++;
-      localState.studio3dActiveModel = null;
       localState.studio3dLargeGuardFile = file;
-      inlineGlbViewer?.clear();
       if (telemetryEl) {
         telemetryEl.textContent = isRawSourceModelPath(file.path)
           ? "未压缩源文件 · 已跳过自动预览"
           : "模型体积超过 20 MB · 已跳过自动预览";
       }
-      showLargeFileGuard(file, displayTitle);
+      loadGuardedPreview = () => selectWorkspaceGlbFile(file, { forceLargePreview: true });
+      showLargeFileGuard(file.bytes, displayTitle, isRawSourceModelPath(file.path));
       renderStudio3dShelf();
       syncStudio3dViewportControls();
       return;
@@ -319,6 +349,7 @@ export function createStudio3dStageController(
     localState.studio3dLargeGuardFile = null;
     hideLargeFileGuard();
     renderStudio3dShelf();
+    syncStudio3dViewportControls();
     if (telemetryEl) telemetryEl.textContent = "正在加载 3D 预览…";
 
     const loadSeq = ++localState.studio3dLoadSeq;
@@ -366,10 +397,10 @@ export function createStudio3dStageController(
         glbDataUrl: payload.dataUrl,
         bytes: payload.bytes,
         metaFallback: fallbackParts.join(" · "),
-      });
+      }, options?.forceLargePreview);
     };
 
-    if (cached) {
+    if (cached && (cached.dataUrl || !options?.forceLargePreview)) {
       applyPayload(cached);
       return;
     }
@@ -383,9 +414,12 @@ export function createStudio3dStageController(
         projectId: snap.project.projectId,
         projectSessionId: snap.projectSessionId,
         relPath: file.path,
+        ...(options?.forceLargePreview ? { allowLargeGlb: true } : {}),
       });
       if (loadSeq !== localState.studio3dLoadSeq || !shell.isCurrentWorkspaceRevision(snap)) return;
-      localState.mediaPreviewCache.set(cacheKey, payload);
+      if (!isLargeGlbPreviewFile(payload.bytes) || !payload.dataUrl) {
+        localState.mediaPreviewCache.set(cacheKey, payload);
+      }
       applyPayload(payload);
     } catch (err) {
       if (loadSeq !== localState.studio3dLoadSeq) return;
@@ -394,9 +428,7 @@ export function createStudio3dStageController(
   }
 
   async function forceLoadLargeGuardFile(): Promise<void> {
-    const file = localState.studio3dLargeGuardFile;
-    if (!file) return;
-    await selectWorkspaceGlbFile(file, { forceLargePreview: true });
+    await loadGuardedPreview?.();
   }
 
   function createStudio3dThumbIcon(variant: "mesh" | "procedural" | "pending" | "ready"): HTMLSpanElement {
@@ -538,9 +570,8 @@ export function createStudio3dStageController(
     const snap = projectState.snapshot;
     const glbFiles = localState.workspaceGlbFiles;
     const rawGlbFiles = localState.workspaceRawGlbFiles;
-    const existingPaths = callbacks.collectExistingWorkspacePaths();
-    const rawTasks = snap ? callbacks.readProjectMediaTasks(snap.project.projectId) : [];
-    const activeTasks = filterVisibleMediaTasks(rawTasks, existingPaths).visibleTasks.filter(
+    const tasks = snap ? callbacks.readProjectMediaTasks(snap.project.projectId) : [];
+    const activeTasks = tasks.filter(
       (t) => t.kind === "model3d" && (t.status === "pending" || t.status === "ready"),
     );
     const totalCount =
@@ -657,7 +688,9 @@ export function createStudio3dStageController(
       empty.className = "agent-muted";
       empty.style.padding = "10px 8px";
       empty.style.fontSize = "11.5px";
-      empty.textContent = snap ? "当前暂无可用的游戏 3D 模型，可在下方生成" : "打开项目后自动扫描 3D 模型";
+      empty.textContent = !snap ? "打开项目后自动扫描 3D 模型" : rawGlbFiles.length > 0
+        ? "此项目只有高模源文件。展开下方备份即可查看。"
+        : "当前暂无可用的游戏 3D 模型，可在下方生成";
       list.appendChild(empty);
     }
 
@@ -667,7 +700,7 @@ export function createStudio3dStageController(
       backupDetails.className = "studio3d-raw-backup-details";
       backupDetails.open = localState.studio3dRawBackupsExpanded;
       backupDetails.addEventListener("toggle", () => {
-        localState.studio3dRawBackupsExpanded = backupDetails.open;
+        if (backupDetails.isConnected) localState.studio3dRawBackupsExpanded = backupDetails.open;
       });
 
       const summary = document.createElement("summary");
@@ -950,12 +983,10 @@ export function createStudio3dStageController(
     forceLoadLargeGuardFile,
     handleEquipSelected3dModel,
     handleGenerateProcedural3DProp,
-    initInlineViewer,
     loadModelIntoInlineViewport,
     renderProcedural3DStudio,
     renderStudio3dShelf,
     resetInlineView,
-    resizeInlineViewer,
     selectWorkspaceGlbFile,
     setInlineViewerPaused,
     setInlineWireframe,

@@ -32,7 +32,7 @@ import {
   type RuntimeEvent,
   type SpeechAssetGenerationOutcome,
 } from "@pressmake/protocol";
-import type { SecretStore } from "@pressmake/studio-host/main";
+import type { SecretStore, WorkspaceMediaOperationRef } from "@pressmake/studio-host/main";
 import { DesktopMediaExecutor } from "./ai-runtime/media-execution.js";
 import {
   detectManagedCloudGateway,
@@ -179,6 +179,23 @@ export class DesktopAiRuntime {
 
   subscribeMediaJobReady(listener: (notice: MediaJobReadyNotice) => void): () => void {
     return this.backgroundMediaJobs.subscribe(listener);
+  }
+
+  readCompletedMediaOperationHashes(
+    projectId: string,
+    operations: readonly WorkspaceMediaOperationRef[],
+  ): Map<string, WorkspaceMediaOperationRef[]> {
+    const byHash = new Map<string, WorkspaceMediaOperationRef[]>();
+    const journal = this.getOrOpenMediaJobJournal();
+    for (const operation of operations) {
+      const job = journal.getJobByOperationId(projectId, operation.kind, operation.operationId);
+      if (job?.status !== "completed" || !job.contentHash) continue;
+      const key = job.contentHash.toLowerCase();
+      const existing = byHash.get(key) ?? [];
+      existing.push(operation);
+      byHash.set(key, existing);
+    }
+    return byHash;
   }
 
   disposeAll(): Promise<void> {

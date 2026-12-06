@@ -1,4 +1,5 @@
 import * as THREE from "three";
+import { MAX_AUTOMATIC_MODEL3D_PREVIEW_BYTES } from "@pressmake/protocol";
 import { GLTFLoader, type GLTF } from "three/examples/jsm/loaders/GLTFLoader.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
@@ -839,6 +840,18 @@ it("disposes shared skinned mesh skeletons and their bone textures exactly once"
 });
 
 describe("3D Previewer on-demand rendering, DPR cap, renderer reuse & pause lifecycle", () => {
+  it("decodes and preflights a valid GLB beyond the automatic preview limit", () => {
+    const small = buildTexturedAnimatedGlb();
+    const large = Buffer.alloc(MAX_AUTOMATIC_MODEL3D_PREVIEW_BYTES + 4);
+    large.set(small);
+    large.writeUInt32LE(large.length, 8);
+    large.writeUInt32LE(large.length - small.length - 8, small.length);
+    large.write("TEST", small.length + 4, "ascii");
+    const bytes = decodeGlbDataUrl(`data:model/gltf-binary;base64,${large.toString("base64")}`);
+    expect(bytes.byteLength).toBe(large.length);
+    expect(preflightGlbForViewer(bytes).root.meshes).toHaveLength(1);
+  });
+
   it("caps WebGL preview DPR at 1.5 and stops idle rAF loops on static Canvas2D / WebGL models", async () => {
     expect(MAX_WEBGL_PREVIEW_PIXEL_RATIO).toBe(1.5);
 
@@ -928,7 +941,7 @@ describe("3D Previewer on-demand rendering, DPR cap, renderer reuse & pause life
     const createViewerSpy = vi.fn(() => mockWebGlViewer);
     const fakeBundle: GlbWebGlBundleApi = {
       version: 1,
-      isWebGlAvailable: () => true,
+      isWebGlAvailable: vi.fn(() => true),
       createWebGlGlbViewer: createViewerSpy,
     };
 
@@ -944,6 +957,7 @@ describe("3D Previewer on-demand rendering, DPR cap, renderer reuse & pause life
     await viewer.loadGlbBytes(glb);
 
     expect(createViewerSpy).toHaveBeenCalledTimes(1);
+    expect(fakeBundle.isWebGlAvailable).toHaveBeenCalledOnce();
     expect(createdCanvases).toHaveLength(1);
     expect(mockWebGlViewer.loadGlbBytes).toHaveBeenCalledTimes(3);
     expect(mockWebGlViewer.setAutoSpin).toHaveBeenCalledWith(false);

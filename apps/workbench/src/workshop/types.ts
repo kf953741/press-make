@@ -40,6 +40,7 @@ export interface Studio3dActiveModel {
 export interface AudioStageItem {
   key: string;
   title: string;
+  operationId?: string;
   relPath?: string;
   dataUrl: string;
   meta: string;
@@ -70,6 +71,7 @@ export interface AssetsWorkshopLocalState {
   workspaceGlbFiles: WorkspaceFileEntry[];
   workspaceRawGlbFiles: WorkspaceFileEntry[];
   workspaceAudioFiles: WorkspaceFileEntry[];
+  collectedMediaOperations: Set<string>;
   studio3dSelectedKey: string | null;
   studio3dActiveModel: Studio3dActiveModel | null;
   studio3dRawBackupsExpanded: boolean;

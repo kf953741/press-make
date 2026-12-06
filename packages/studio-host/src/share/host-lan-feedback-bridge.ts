@@ -433,7 +433,7 @@ export async function startHostLanFeedbackPreview(
   const qrSvgByUrl: Record<string, string> = {};
   try {
     for (const candidateUrl of allUrls) {
-      qrSvgByUrl[candidateUrl] = renderSVG(candidateUrl, { ecc: "M", border: 2 });
+      qrSvgByUrl[candidateUrl] = renderSVG(candidateUrl, { ecc: "M", border: 4 });
     }
   } catch (error) {
     await handle.close();

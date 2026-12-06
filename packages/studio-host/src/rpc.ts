@@ -17,6 +17,7 @@ import {
   LockedRuleSchema,
   MAX_PIXEL_ART_TARGET_DIMENSION,
   MAX_SKILL_FILE_BYTES,
+  MediaOperationIdSchema,
   PlayableAdModeSchema,
   PlaytestShareFeedbackSchema,
   Prop3DPresetIdSchema,
@@ -526,9 +527,16 @@ export const UpdateLockedRulesRequestSchema = z
 export type UpdateLockedRulesRequest = z.infer<typeof UpdateLockedRulesRequestSchema>;
 
 // M4.1: Built-in Code Explorer & Verified Manual File Edit
+const WorkspaceMediaOperationRefSchema = z.object({
+  kind: z.enum(["model3d", "sfx", "music"]),
+  operationId: MediaOperationIdSchema,
+}).strict();
+export type WorkspaceMediaOperationRef = z.infer<typeof WorkspaceMediaOperationRefSchema>;
+
 export const ListWorkspaceFilesRequestSchema = z
   .object({
     ...ProjectSessionFields,
+    mediaOperations: z.array(WorkspaceMediaOperationRefSchema).max(12).optional(),
   })
   .strict();
 export type ListWorkspaceFilesRequest = z.infer<typeof ListWorkspaceFilesRequestSchema>;
@@ -545,6 +553,7 @@ export const ReadWorkspaceMediaAssetRequestSchema = z
   .object({
     ...ProjectSessionFields,
     relPath: z.string().trim().min(1).max(512),
+    allowLargeGlb: z.boolean().optional(),
   })
   .strict();
 export type ReadWorkspaceMediaAssetRequest = z.infer<typeof ReadWorkspaceMediaAssetRequestSchema>;

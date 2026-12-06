@@ -1,4 +1,4 @@
-import { MAX_MEDIA_FILE_BYTES } from "@pressmake/protocol";
+import { MAX_AUTOMATIC_MODEL3D_PREVIEW_BYTES } from "@pressmake/protocol";
 import type {
   AssetsManifest,
   AudioPresetId,
@@ -77,7 +77,7 @@ export const AUDIO_EXTS = new Set([".wav", ".ogg", ".mp3"]);
 export const MODEL3D_EXTS = new Set([".glb", ".gltf", ".blend", ".obj", ".fbx"]);
 export const MAX_AUDIO_PREVIEW_BYTES = 8 * 1024 * 1024;
 export const MAX_IMAGE_PREVIEW_BYTES = 4 * 1024 * 1024;
-export const MAX_GLB_PREVIEW_BYTES = MAX_MEDIA_FILE_BYTES;
+export const MAX_GLB_PREVIEW_BYTES = MAX_AUTOMATIC_MODEL3D_PREVIEW_BYTES;
 export const MAX_SOURCE_ZIP_TOTAL_BYTES = 256 * 1024 * 1024;
 export const MAX_LOCAL_IMPORT_BYTES = 16 * 1024 * 1024;
 export const MAX_TTS_AUDIO_BYTES = 32 * 1024 * 1024;
@@ -424,6 +424,8 @@ export interface WorkspaceFileEntry {
   bytes: number;
   kind: WorkspaceFileKind;
   editable: boolean;
+  sourceContentHash?: string;
+  collectedMediaOperations?: import("../rpc.js").WorkspaceMediaOperationRef[];
 }
 
 export interface WorkspaceFileContent {

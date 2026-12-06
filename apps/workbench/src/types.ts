@@ -117,6 +117,12 @@ export interface WorkspaceFileEntry {
   bytes: number;
   kind: "code" | "json" | "image" | "audio" | "model3d" | "other";
   editable: boolean;
+  collectedMediaOperations?: WorkspaceMediaOperationRef[];
+}
+
+export interface WorkspaceMediaOperationRef {
+  kind: "model3d" | "sfx" | "music";
+  operationId: string;
 }
 
 export interface WorkspaceFileContent {
@@ -1352,6 +1358,7 @@ export interface PressMakeDesktopBridge {
   listWorkspaceFiles(req: {
     projectId: string;
     projectSessionId: string;
+    mediaOperations?: WorkspaceMediaOperationRef[];
   }): Promise<WorkspaceFileEntry[]>;
   readWorkspaceFile(req: {
     projectId: string;
@@ -1362,6 +1369,7 @@ export interface PressMakeDesktopBridge {
     projectId: string;
     projectSessionId: string;
     relPath: string;
+    allowLargeGlb?: boolean;
   }): Promise<WorkspaceMediaAssetPreview>;
   submitManualFileEdit(req: {
     projectId: string;

@@ -188,6 +188,9 @@ it("caches and verifies a completed GLB larger than 16 MiB up to the 100 MiB 3D 
   await runtime.disposeAll();
   const noNetwork = vi.fn<typeof fetch>();
   const reopened = openRuntime(noNetwork, new InMemorySecretStore());
+  const operation = { kind: "model3d", operationId } as const;
+  expect(reopened.readCompletedMediaOperationHashes(projectId, [operation])).toEqual(new Map([[hash, [operation]]]));
+  expect(reopened.readCompletedMediaOperationHashes("other-project", [operation]).size).toBe(0);
   const res = await reopened.resumeMediaOperation(projectId, "model3d", operationId, signal);
   expect(res.kind).toBe("model3d");
   if (res.kind === "model3d" && res.result.outcome === "completed") expect(sha256Hex(res.result.bytes)).toBe(hash);

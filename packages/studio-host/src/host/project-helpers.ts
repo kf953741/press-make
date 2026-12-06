@@ -646,6 +646,15 @@ export async function listWorkspaceFilesOp(
     skipInvalidEntries: true,
     ignoreNestedNodeModules: true,
   });
+  const sourceFiles = new Map<string, { bytes: number; sha256Hex: string }>();
+  if (req.mediaOperations?.length) {
+    try {
+      const source = await ctx.store.openSourceSnapshot(host.resolveCurrentSourceRev(ctx).sourceRev);
+      for (const file of source.files) sourceFiles.set(file.path, file);
+    } catch {
+      // Keep the file list available during project recovery.
+    }
+  }
   const entries: WorkspaceFileEntry[] = [];
   for (const rel of relPaths) {
     try {
@@ -655,7 +664,13 @@ export async function listWorkspaceFilesOp(
       const ext = path.posix.extname(rel).toLowerCase();
       const kind = classifyWorkspaceFileKind(rel);
       const editable = EDITABLE_TEXT_EXTS.has(ext) && st.size <= MAX_MANUAL_EDIT_BYTES;
-      entries.push({ path: rel, bytes: st.size, kind, editable });
+      const sourceFile = sourceFiles.get(rel);
+      entries.push({
+        path: rel, bytes: st.size, kind, editable,
+        ...(sourceFile?.bytes === st.size && (kind === "model3d" || kind === "audio")
+          ? { sourceContentHash: sourceFile.sha256Hex }
+          : {}),
+      });
     } catch {
       // skip transient or unreadable entry
     }

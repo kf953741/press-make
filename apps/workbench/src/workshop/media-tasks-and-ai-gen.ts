@@ -14,6 +14,7 @@ import type {
 } from "../types.js";
 import {
   extractMediaTaskProgressPct,
+  mediaTaskQueueStorageKey,
   readMediaTaskQueue,
   removeMediaTask,
   upsertMediaTask,
@@ -23,7 +24,6 @@ import {
 import {
   filterVisibleMediaTasks,
   formatPlain3dTaskLabel,
-  isRawSourceModelPath,
   normalizeWorkshopRelPath,
 } from "./studio3d-models.js";
 import {
@@ -35,7 +35,6 @@ import {
 } from "./types.js";
 
 export interface MediaTasksAndAiGenCallbacks {
-  collectExistingWorkspacePaths(): Set<string>;
   loadModelIntoInlineViewport(model: Studio3dActiveModel): void;
   loadAudioIntoWaveformStage(
     item: AudioStageItem,
@@ -83,7 +82,13 @@ export function createMediaTasksAndAiGenController(
 
   function readProjectMediaTasks(projectId: string): PersistedMediaTask[] {
     let tasks = readMediaTaskQueue(window.localStorage, projectId);
-    if (tasks.length === 0) {
+    let hasQueue = false;
+    try {
+      hasQueue = window.localStorage.getItem(mediaTaskQueueStorageKey(projectId)) !== null;
+    } catch {
+      // Restricted storage can have neither a queue nor a legacy ID.
+    }
+    if (!hasQueue) {
       for (const kind of ["model3d", "sfx", "music"] as const) {
         const legacyId = readMediaOperationId(projectId, kind).trim();
         if (legacyId) {
@@ -102,10 +107,45 @@ export function createMediaTasksAndAiGenController(
     return tasks;
   }
 
+  function forgetLegacyMediaOperation(projectId: string, task: Pick<PersistedMediaTask, "kind" | "operationId">): void {
+    if (readMediaOperationId(projectId, task.kind).trim() !== task.operationId) return;
+    try {
+      window.localStorage.removeItem(mediaOperationStorageKey(projectId, task.kind));
+    } catch {
+      // The persisted queue also records that migration has already run.
+    }
+    const input = task.kind === "model3d" ? dom.ai3dOperationId : dom.aiAudioOperationId;
+    if (input.value.trim() === task.operationId) input.value = "";
+  }
+
+  function readVisibleProjectMediaTasks(projectId: string): PersistedMediaTask[] {
+    const tasks = readProjectMediaTasks(projectId);
+    const { visibleTasks, obsoleteTasks } = filterVisibleMediaTasks(tasks, localState.collectedMediaOperations);
+    if (obsoleteTasks.length > 0) {
+      writeMediaTaskQueue(window.localStorage, projectId, visibleTasks);
+      for (const task of obsoleteTasks) forgetLegacyMediaOperation(projectId, task);
+    }
+    return visibleTasks.filter((task) => !(
+      task.status === "ready" &&
+      task.operationId === (task.kind === "model3d"
+        ? localState.ai3dLastPreview?.operationId
+        : localState.aiAudioLastPreview?.operationId)
+    ));
+  }
+
+  function trackedMediaOperations(projectId: string) {
+    return readProjectMediaTasks(projectId).flatMap(({ kind, operationId }) =>
+      MediaOperationIdSchema.safeParse(operationId).success ? [{ kind, operationId }] : [],
+    );
+  }
+
   function recordMediaTask(
     projectId: string,
     entry: Omit<PersistedMediaTask, "createdAt" | "updatedAt">,
   ): void {
+    if (entry.status === "pending" && localState.mediaNotices.get(entry.kind)?.operationId === entry.operationId) {
+      return;
+    }
     const current = readProjectMediaTasks(projectId);
     const next = upsertMediaTask(current, entry);
     writeMediaTaskQueue(window.localStorage, projectId, next);
@@ -116,11 +156,7 @@ export function createMediaTasksAndAiGenController(
     const current = readProjectMediaTasks(projectId);
     const next = removeMediaTask(current, operationId, kind);
     writeMediaTaskQueue(window.localStorage, projectId, next);
-    if (kind === "model3d" && dom.ai3dOperationId.value.trim() === operationId) {
-      dom.ai3dOperationId.value = "";
-    } else if ((kind === "sfx" || kind === "music") && dom.aiAudioOperationId.value.trim() === operationId) {
-      dom.aiAudioOperationId.value = "";
-    }
+    forgetLegacyMediaOperation(projectId, { operationId, kind });
     renderMediaTaskStrips();
   }
 
@@ -140,7 +176,7 @@ export function createMediaTasksAndAiGenController(
     }
     container.classList.remove("hidden");
     const kindWord = kindGroup === "model3d" ? "3D 模型" : "音频";
-    for (const task of tasks.slice(0, 3)) {
+    for (const task of tasks) {
       const row = document.createElement("div");
       row.className = `studio3d-task-row is-${task.status}`;
       row.dataset.taskStatus = task.status;
@@ -258,12 +294,7 @@ export function createMediaTasksAndAiGenController(
 
   function renderMediaTaskStrips(): void {
     const projectId = projectState.snapshot?.project.projectId;
-    const allTasks = projectId ? readProjectMediaTasks(projectId) : [];
-    const existingPaths = callbacks.collectExistingWorkspacePaths();
-    const { visibleTasks, obsoleteTasks } = filterVisibleMediaTasks(allTasks, existingPaths);
-    if (projectId && obsoleteTasks.length > 0) {
-      writeMediaTaskQueue(window.localStorage, projectId, visibleTasks);
-    }
+    const visibleTasks = projectId ? readVisibleProjectMediaTasks(projectId) : [];
     const model3dTasks = visibleTasks.filter((t) => t.kind === "model3d");
     const audioTasks = visibleTasks.filter((t) => t.kind === "sfx" || t.kind === "music");
     renderTaskStripForContainer(
@@ -347,18 +378,8 @@ export function createMediaTasksAndAiGenController(
     }
     if (notice.kind === "model3d" || notice.kind === "sfx" || notice.kind === "music") {
       const normalizedOutput = notice.outputPath ? normalizeWorkshopRelPath(notice.outputPath) : "";
-      const existingPaths = callbacks.collectExistingWorkspacePaths();
-      const alreadyInProject =
-        notice.outcome === "completed" &&
-        Boolean(normalizedOutput) &&
-        (existingPaths.has(normalizedOutput) ||
-          (notice.kind === "model3d" && isRawSourceModelPath(normalizedOutput)));
-
-      if (alreadyInProject) {
-        deleteMediaTask(snap.project.projectId, notice.operationId, notice.kind);
-        void callbacks.refreshWorkspaceMediaSection();
-        return;
-      }
+      const input = notice.kind === "model3d" ? dom.ai3dOperationId : dom.aiAudioOperationId;
+      if (input.value.trim() === notice.operationId) localState.mediaNotices.set(notice.kind, notice);
 
       const nextStatus = notice.outcome === "completed" ? "ready" : "failed";
       const existingTask = readProjectMediaTasks(snap.project.projectId).find(
@@ -375,12 +396,17 @@ export function createMediaTasksAndAiGenController(
         ...(notice.errorMessage ? { detail: notice.errorMessage } : {}),
       });
       if (notice.outcome === "completed") {
-        shell.showToast(
-          notice.kind === "model3d"
-            ? "新 3D 模型已生成好，点击「放入项目」即可查看"
-            : "新音频已生成好，点击「放入项目」即可试听",
-          3200,
-        );
+        void callbacks.refreshWorkspaceMediaSection().then(() => {
+          if (projectState.snapshot?.projectSessionId !== notice.projectSessionId ||
+            !readVisibleProjectMediaTasks(notice.projectId).some((task) =>
+              task.kind === notice.kind && task.operationId === notice.operationId && task.status === "ready")) return;
+          shell.showToast(
+            notice.kind === "model3d"
+              ? "新 3D 模型已生成好，点击「放入项目」即可查看"
+              : "新音频已生成好，点击「放入项目」即可试听",
+            3200,
+          );
+        });
       }
     }
     if (
@@ -468,6 +494,7 @@ export function createMediaTasksAndAiGenController(
       const aiAudioStageItem: AudioStageItem = {
         key: "mem:ai-audio",
         title: taskLabel.slice(0, 24) || (kind === "music" ? "AI 背景音乐" : "AI 音效"),
+        operationId,
         dataUrl: aiAudioDataUrl,
         durationSec: res.durationSec,
         meta: aiAudioMetaText,
@@ -479,7 +506,7 @@ export function createMediaTasksAndAiGenController(
         operationId,
         kind,
         label: taskLabel,
-        status: "completed",
+        status: "ready",
         detail: `${res.durationSec.toFixed(1)}s`,
       });
     } catch (err) {
@@ -624,7 +651,9 @@ export function createMediaTasksAndAiGenController(
           ? `已生成 · 仅作源模型（${r.issues.map(issue => reasons[issue] ?? issue).join("、")}） · ${stats}`
           : `模型已生成，可直接预览并用到游戏里 · ${stats}`;
       } else {
-        dom.ai3dStatusHint.textContent = `模型已生成（${meta}），可直接预览并用到游戏里`;
+        dom.ai3dStatusHint.textContent = res.readinessUnavailable
+          ? `模型已生成（${meta}），暂时无法确认是否适合放进游戏`
+          : `模型已生成（${meta}）`;
       }
       const glbDataUrl = `data:model/gltf-binary;base64,${res.glbBase64}`;
       const cleanTaskLabel = formatPlain3dTaskLabel(taskLabel);
@@ -637,7 +666,7 @@ export function createMediaTasksAndAiGenController(
         prompt: cleanTaskLabel || modelTitle,
         operationId,
       };
-      deleteMediaTask(projectId, operationId, "model3d");
+      recordMediaTask(projectId, { operationId, kind: "model3d", label: taskLabel, status: "ready", assetProfile });
       callbacks.loadModelIntoInlineViewport({
         key: "mem:ai3d",
         title: modelTitle,
@@ -647,7 +676,7 @@ export function createMediaTasksAndAiGenController(
         operationId,
         metaFallback: meta,
       });
-      shell.showToast("新 3D 模型已就绪，点击「用到游戏里」即可接入游戏", 3000);
+      shell.showToast("新 3D 模型已生成", 3000);
     } catch (err) {
       if (isCurrent()) {
         const errMsg = err instanceof Error ? err.message : String(err);
@@ -865,7 +894,8 @@ export function createMediaTasksAndAiGenController(
     handleProbeBlender,
     handleRefreshAssetLibrary,
     readMediaOperationId,
-    readProjectMediaTasks,
+    readVisibleProjectMediaTasks,
+    trackedMediaOperations,
     renderMediaTaskStrips,
     setAi3dBusy,
     setBlenderBusy,

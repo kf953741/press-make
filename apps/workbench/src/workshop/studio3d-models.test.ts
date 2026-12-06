@@ -95,20 +95,28 @@ describe("3D Assets Workshop model partitioning, RAW hiding, zombie task cleanup
     }
   });
 
-  it("silently prunes completed zombie tasks and ready tasks whose files are already in the project", () => {
+  it("archives verified collected tasks and keeps recoverable tasks even when their destination exists", () => {
     const now = Date.now();
     const tasks: PersistedMediaTask[] = [
-      { operationId: "z1", kind: "model3d", label: "后台 3D 模型", status: "completed", detail: "71.0 MB", createdAt: now, updatedAt: now },
+      { operationId: "z1", kind: "model3d", label: "后台 3D 模型", status: "completed", outputPath: "art-source/char_bear_raw.glb", createdAt: now, updatedAt: now },
       { operationId: "z2", kind: "model3d", label: "后台 3D 模型", status: "ready", outputPath: "assets/models/char_bear.glb", createdAt: now, updatedAt: now },
       { operationId: "z3", kind: "model3d", label: "后台 3D 模型", status: "ready", outputPath: "art-source/char_cat_raw.glb", createdAt: now, updatedAt: now },
       { operationId: "active-1", kind: "model3d", label: "可爱柴犬", status: "pending", progressPct: 45, createdAt: now, updatedAt: now },
       { operationId: "ready-new", kind: "model3d", label: "后台 3D 模型", status: "ready", createdAt: now, updatedAt: now },
+      { operationId: "legacy-preview", kind: "music", label: "未保存的音乐", status: "completed", createdAt: now, updatedAt: now },
+      { operationId: "different-content", kind: "model3d", label: "不同文件", status: "ready", outputPath: "assets/models/char_bear.glb", createdAt: now, updatedAt: now },
     ];
-    const existing = new Set(["assets/models/char_bear.glb"]);
-    const { visibleTasks, obsoleteTasks } = filterVisibleMediaTasks(tasks, existing);
+    const collected = new Set(["model3d:z1", "model3d:z2", "sfx:active-1"]);
+    const { visibleTasks, obsoleteTasks } = filterVisibleMediaTasks(tasks, collected);
 
-    expect(obsoleteTasks.map((t) => t.operationId)).toEqual(["z1", "z2", "z3"]);
-    expect(visibleTasks.map((t) => t.operationId)).toEqual(["active-1", "ready-new"]);
+    expect(obsoleteTasks.map((t) => t.operationId)).toEqual(["z1", "z2"]);
+    expect(visibleTasks.map((t) => [t.operationId, t.status])).toEqual([
+      ["z3", "ready"],
+      ["active-1", "pending"],
+      ["ready-new", "ready"],
+      ["legacy-preview", "ready"],
+      ["different-content", "ready"],
+    ]);
     expect(formatPlain3dTaskLabel("后台 3D 模型")).toBe("");
     expect(formatPlain3dTaskLabel("可爱柴犬")).toBe("可爱柴犬");
   });
@@ -127,10 +135,12 @@ describe("3D Assets Workshop model partitioning, RAW hiding, zombie task cleanup
         [urlB]: "<svg id='qr-b'/>",
       },
     };
-    const dataUrlA = formatQrSvgDataUrl(resolveLanQrSvgForUrl(info, urlA));
-    const dataUrlB = formatQrSvgDataUrl(resolveLanQrSvgForUrl(info, urlB));
+    const dataUrlA = formatQrSvgDataUrl(resolveLanQrSvgForUrl(info, urlA)!);
+    const dataUrlB = formatQrSvgDataUrl(resolveLanQrSvgForUrl(info, urlB)!);
     expect(dataUrlA).toContain("qr-a");
     expect(dataUrlB).toContain("qr-b");
     expect(dataUrlB).not.toBe(dataUrlA);
+    expect(resolveLanQrSvgForUrl({ url: urlA, qrSvg: info.qrSvg }, urlA)).toBe(info.qrSvg);
+    expect(resolveLanQrSvgForUrl({ url: urlA, qrSvg: info.qrSvg }, urlB)).toBeNull();
   });
 });

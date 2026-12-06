@@ -2,7 +2,7 @@ import dgram from "node:dgram";
 import os from "node:os";
 
 export const VIRTUAL_LAN_INTERFACE_RE =
-  /^(lo|utun|tun|tap|bridge|vmenet|vmnet|vboxnet|docker|awdl|llw|anpi|gif|stf|tailscale|zt|wg|veth|virbr|br-|feth)/i;
+  /^(lo\d*$|utun|tun|tap|bridge|vmenet|vmnet|vboxnet|docker|awdl|llw|anpi|gif|stf|tailscale|zt|wg|veth|virbr|br-|feth|vEthernet|VMware|VirtualBox|Wintun|WireGuard|Npcap)/i;
 
 const IPV4_STRICT_RE = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/;
 
@@ -136,15 +136,17 @@ export function selectLanIpv4Addresses(options: SelectLanIpv4Options = {}): stri
   }
 
   const bestByIp = new Map<string, { ip: string; ifaceRank: number }>();
+  const enumeratedIpv4 = new Set<string>();
   for (const [ifaceName, entries] of Object.entries(ifaces)) {
-    if (!entries || isVirtualLanInterfaceName(ifaceName)) continue;
+    const virtual = isVirtualLanInterfaceName(ifaceName);
     const ifaceRank = lanInterfacePriority(ifaceName);
-    for (const entry of entries) {
-      if (!entry || entry.internal || !entry.address) continue;
+    for (const entry of entries ?? []) {
+      if (!entry?.address) continue;
       const fam = String(entry.family);
       if (fam !== "IPv4" && fam !== "4") continue;
       const ip = entry.address.trim();
-      if (!isValidLanIpv4(ip, entry.netmask)) continue;
+      enumeratedIpv4.add(ip);
+      if (virtual || entry.internal || !isValidLanIpv4(ip, entry.netmask)) continue;
       const prev = bestByIp.get(ip);
       if (!prev || ifaceRank < prev.ifaceRank) {
         bestByIp.set(ip, { ip, ifaceRank });
@@ -156,7 +158,8 @@ export function selectLanIpv4Addresses(options: SelectLanIpv4Options = {}): stri
   if (bestByIp.size === 0) {
     // Safe fallback ONLY when physical NIC enumeration yielded nothing AND the kernel
     // default route points to a valid private RFC 1918 unicast LAN address.
-    if (normalizedDefault && isValidLanIpv4(normalizedDefault) && isPrivateRfc1918Ipv4(normalizedDefault)) {
+    if (normalizedDefault && !enumeratedIpv4.has(normalizedDefault) &&
+      isValidLanIpv4(normalizedDefault) && isPrivateRfc1918Ipv4(normalizedDefault)) {
       return [normalizedDefault];
     }
     return [];
@@ -212,11 +215,11 @@ export function probeDefaultRouteIpv4(timeoutMs = 150): Promise<string | null> {
 
     try {
       socket = dgram.createSocket("udp4");
-      socket.unref?.();
-      timer = setTimeout(() => finish(null), Math.max(20, timeoutMs));
-      timer.unref?.();
-
-      socket.once("error", () => finish(null));
+      // Keep the deadline referenced until the promise settles, even in a CLI
+      // whose only pending work is this probe. Absorb errors through socket close.
+      timer = setTimeout(() => finish(null), Math.max(20, Math.min(1_000, timeoutMs || 150)));
+      socket.on("error", () => finish(null));
+      socket.unref();
       socket.once("connect", () => {
         try {
           const addr = socket?.address();

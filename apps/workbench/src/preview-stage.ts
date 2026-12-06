@@ -63,12 +63,12 @@ export function extractLanHostLabel(rawUrl: string): string {
 export function resolveLanQrSvgForUrl(
   info: { url: string; qrSvg: string; qrSvgByUrl?: Record<string, string> },
   targetUrl: string,
-): string {
+): string | null {
   const mapped = info.qrSvgByUrl?.[targetUrl];
   if (typeof mapped === "string" && mapped.trim().length > 0) {
     return mapped;
   }
-  return info.qrSvg;
+  return targetUrl === info.url ? info.qrSvg : null;
 }
 
 interface DeferredAbCommit {
@@ -1040,10 +1040,21 @@ export function createPreviewStage(context: PreviewStageContext) {
 
   let lanCopyFeedbackTimer: number | null = null;
 
+  function resetLanCopyFeedback(): void {
+    if (lanCopyFeedbackTimer !== null) {
+      window.clearTimeout(lanCopyFeedbackTimer);
+      lanCopyFeedbackTimer = null;
+    }
+    dom.btnLanCopyUrl.textContent = "复制链接";
+    dom.btnLanCopyUrl.classList.remove("is-copied");
+  }
+
   function applyLanModalSelectedUrl(pickedUrl: string, showSwitchHint: boolean): void {
     const info = stageState.lanPreview;
     if (!info || !info.active) return;
     const nextQrSvg = resolveLanQrSvgForUrl(info, pickedUrl);
+    if (!nextQrSvg) return;
+    resetLanCopyFeedback();
     dom.lanUrlInput.value = pickedUrl;
     dom.lanQrImg.src = formatQrSvgDataUrl(nextQrSvg);
     dom.lanQrImg.dataset.qrUrl = pickedUrl;
@@ -1058,21 +1069,18 @@ export function createPreviewStage(context: PreviewStageContext) {
 
   function renderLanPreviewModal(): void {
     const info = stageState.lanPreview;
-    if (lanCopyFeedbackTimer !== null) {
-      window.clearTimeout(lanCopyFeedbackTimer);
-      lanCopyFeedbackTimer = null;
-    }
-    dom.btnLanCopyUrl.textContent = "复制链接";
-    dom.btnLanCopyUrl.classList.remove("is-copied");
     dom.lanMetaLabel.textContent = "手机连同一个 Wi-Fi，微信或相机扫码即可试玩";
     dom.lanFootStatus.textContent = "30 分钟后自动关闭";
     if (!info || !info.active) {
+      resetLanCopyFeedback();
       dom.lanQrCard.classList.add("hidden");
       dom.lanUrlControls.classList.add("hidden");
       dom.lanAltIpDetails.classList.add("hidden");
       dom.lanAltIpDetails.open = false;
       dom.lanQrImg.removeAttribute("src");
       delete dom.lanQrImg.dataset.qrUrl;
+      dom.lanUrlInput.value = "";
+      dom.lanUrlSelect.replaceChildren();
       return;
     }
     dom.lanStatusText.classList.add("hidden");
@@ -1080,7 +1088,7 @@ export function createPreviewStage(context: PreviewStageContext) {
     dom.lanQrCard.classList.remove("hidden");
     dom.lanUrlControls.classList.remove("hidden");
 
-    const urls = info.allUrls.length > 0 ? info.allUrls : [info.url];
+    const urls = [...new Set([info.url, ...info.allUrls])].filter((url) => resolveLanQrSvgForUrl(info, url));
     dom.lanUrlSelect.replaceChildren();
     for (let i = 0; i < urls.length; i++) {
       const u = urls[i]!;
@@ -1145,6 +1153,7 @@ export function createPreviewStage(context: PreviewStageContext) {
     } catch (err) {
       if (!isCurrent()) return;
       stageState.lanPreview = null;
+      renderLanPreviewModal();
       dom.lanStatusText.textContent = `启动扫码试玩失败：${err instanceof Error ? err.message : String(err)}`;
       dom.lanStatusText.classList.remove("hidden");
       shell.updateStatusChrome();
@@ -1157,12 +1166,14 @@ export function createPreviewStage(context: PreviewStageContext) {
   }
 
   async function stopLanPreviewSession(): Promise<void> {
-    localState.lanPreviewSeq++;
+    const seq = ++localState.lanPreviewSeq;
     try {
       if (typeof desktop.stopLanPreview === "function") {
         await desktop.stopLanPreview();
       }
+      if (seq !== localState.lanPreviewSeq) return;
       stageState.lanPreview = null;
+      renderLanPreviewModal();
       closeLanPreviewModal();
       shell.updateStatusChrome();
       shell.showToast("已停止局域网扫码共享");
@@ -2137,6 +2148,7 @@ export function createPreviewStage(context: PreviewStageContext) {
       if (!text) return;
       try {
         await shell.writeClipboardText(text);
+        if (dom.lanUrlInput.value !== text) return;
         dom.btnLanCopyUrl.textContent = "已复制 ✓";
         dom.btnLanCopyUrl.classList.add("is-copied");
         if (lanCopyFeedbackTimer !== null) window.clearTimeout(lanCopyFeedbackTimer);
@@ -2238,6 +2250,7 @@ export function createPreviewStage(context: PreviewStageContext) {
 
   function resetLanPreview(): void {
     stageState.lanPreview = null;
+    renderLanPreviewModal();
     closeLanPreviewModal();
   }
 

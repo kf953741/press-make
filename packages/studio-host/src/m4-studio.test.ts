@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { deflateSync } from "node:zlib";
-import type { PlaytestEvidence } from "@pressmake/protocol";
+import { MAX_AUTOMATIC_MODEL3D_PREVIEW_BYTES, type PlaytestEvidence } from "@pressmake/protocol";
 import { buildMinimalValidGlb, LocalCasStore, LocalLedger, type PlaytestExecutor } from "@pressmake/core";
 import { sha256Hex } from "@pressmake/protocol/node";
 import { StudioHost, buildDeterministicZip, extractZipEntries, makeInitialEmptySessionSnapshot } from "./index.js";
@@ -292,6 +292,23 @@ describe("M4 — Code Explorer/Manual Edit Gate, Project Duplication, Clean Sour
       expect(glbPreview.kind).toBe("model3d");
       expect(glbPreview.glb?.triangleCount).toBe(8);
       expect(glbPreview.glb?.selfContained).toBe(true);
+
+      // A legal unknown GLB chunk makes the fixture exceed the automatic limit
+      // without adding unrelated mesh or texture complexity.
+      const smallModel = buildMinimalValidGlb();
+      const largeModel = Buffer.alloc(MAX_AUTOMATIC_MODEL3D_PREVIEW_BYTES + 4);
+      smallModel.copy(largeModel);
+      largeModel.writeUInt32LE(largeModel.length, 8);
+      largeModel.writeUInt32LE(largeModel.length - smallModel.length - 8, smallModel.length);
+      largeModel.write("TEST", smallModel.length + 4, "ascii");
+      const largeModelPath = "assets/large.glb";
+      await writeFile(path.join(projectDir, largeModelPath), largeModel);
+      const modelRequest = { ...base, relPath: largeModelPath };
+      expect((await host.readWorkspaceMediaAsset(modelRequest)).dataUrl).toBeUndefined();
+      const manualPreview = await host.readWorkspaceMediaAsset({ ...modelRequest, allowLargeGlb: true });
+      expect(manualPreview.bytes).toBe(largeModel.length);
+      expect(manualPreview.glb?.triangleCount).toBe(1);
+      expect(manualPreview.dataUrl?.length).toBe("data:model/gltf-binary;base64,".length + Math.ceil(largeModel.length / 3) * 4);
 
       // Open cloned project cleanly to prove full lifecycle independence
       const openedClone = await host.openProject({ projectDir: cloneDir, autoBootstrapV1: false });

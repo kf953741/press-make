@@ -1,11 +1,13 @@
 import { readFile } from "node:fs/promises";
 import { chromium, type Browser, type Page } from "playwright-core";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
-import { resolveChromiumBinary } from "./browser.js";
+import { chromiumPlatformArgs, resolveChromiumBinary } from "./browser.js";
 
 const WORKBENCH_ORIGIN = "http://workbench.lan3d.fixture";
 const GAME_ORIGIN = "http://game.lan3d.fixture";
 const DIST = new URL("../../../apps/workbench/dist/", import.meta.url);
+const ACTION_TIMEOUT_MS = 15_000;
+const SUITE_TIMEOUT_MS = 90_000;
 
 function makeMinimalGlbDataUrl(): string {
   // Minimal valid 1-triangle glTF 2.0 binary (.glb) so inline 3D viewer renders cleanly
@@ -65,8 +67,12 @@ const TINY_PNG_BUF = Buffer.from(
 
 interface Lan3dQaState {
   readMediaCalls: string[];
+  manualPreviewCalls: string[];
+  resumeCalls: string[];
   copiedTexts: string[];
-  lanMode: "single" | "multi";
+  lanMode: "single" | "multi" | "legacy";
+  paints: number;
+  controlKeyListeners?: Set<EventListenerOrEventListenerObject>;
 }
 
 type Lan3dFixtureWindow = typeof window & {
@@ -88,6 +94,7 @@ beforeAll(async () => {
     chromium.launch({
       headless: true,
       chromiumSandbox: true,
+      args: [...chromiumPlatformArgs(), "--enable-unsafe-swiftshader"],
       ...(executablePath ? { executablePath } : {}),
     }),
     readFile(new URL("index.html", DIST)),
@@ -106,7 +113,7 @@ beforeAll(async () => {
     "/session/object-inspector.css": inspectorCss,
     "/studio-ux/studio-ux.css": studioUxCss,
   };
-});
+}, SUITE_TIMEOUT_MS);
 
 afterEach(async () => {
   await page?.close();
@@ -116,9 +123,13 @@ afterAll(async () => {
   await browser?.close();
 });
 
-async function openLan3dWorkbench(opts: { lanMode?: "single" | "multi"; uiMode?: "creator" | "developer" } = {}) {
+async function openLan3dWorkbench(opts: {
+  lanMode?: Lan3dQaState["lanMode"];
+  uiMode?: "creator" | "developer";
+  rawOnly?: boolean;
+} = {}) {
   page = await browser.newPage({ viewport: { width: 1360, height: 880 } });
-  page.setDefaultTimeout(5000);
+  page.setDefaultTimeout(ACTION_TIMEOUT_MS);
   const pageErrors: string[] = [];
   const consoleErrors: string[] = [];
   page.on("pageerror", (err) => pageErrors.push(err.message));
@@ -149,11 +160,14 @@ async function openLan3dWorkbench(opts: { lanMode?: "single" | "multi"; uiMode?:
   });
 
   await page.addInitScript(
-    ({ gameOrigin, tinyGlbDataUrl, initialLanMode }) => {
+    ({ gameOrigin, tinyGlbDataUrl, initialLanMode, rawOnly }) => {
       const qaLan3d: Lan3dQaState = {
         readMediaCalls: [],
+        manualPreviewCalls: [],
+        resumeCalls: [],
         copiedTexts: [],
         lanMode: initialLanMode,
+        paints: 0,
       };
       const projectId = "proj-ux-3d";
       const sessionId = "session-ux-3d";
@@ -162,15 +176,16 @@ async function openLan3dWorkbench(opts: { lanMode?: "single" | "multi"; uiMode?:
       // Seed 4 completed zombie rows + 1 pending + 1 ready unimported task into localStorage
       localStorage.setItem(
         `pressmake.mediaTaskQueue.${projectId}`,
-        JSON.stringify([
-          { operationId: "z-1", kind: "model3d", label: "后台 3D 模型", status: "completed", detail: "71.0 MB", createdAt: now - 5000, updatedAt: now - 5000 },
-          { operationId: "z-2", kind: "model3d", label: "后台 3D 模型", status: "completed", detail: "66.5 MB", createdAt: now - 4000, updatedAt: now - 4000 },
-          { operationId: "z-3", kind: "model3d", label: "后台 3D 模型", status: "completed", detail: "64.9 MB", createdAt: now - 3000, updatedAt: now - 3000 },
-          { operationId: "z-4", kind: "model3d", label: "后台 3D 模型", status: "completed", detail: "68.7 MB", createdAt: now - 2000, updatedAt: now - 2000 },
+        JSON.stringify(rawOnly ? [{
+          operationId: "z-1", kind: "model3d", label: "后台 3D 模型", status: "completed",
+          outputPath: "art-source/char_bear_raw.glb", createdAt: now, updatedAt: now,
+        }] : [
+          { operationId: "z-1", kind: "model3d", label: "后台 3D 模型", status: "completed", outputPath: "art-source/char_bear_raw.glb", createdAt: now - 5000, updatedAt: now - 5000 },
           { operationId: "active-pending-1", kind: "model3d", label: "可爱机械猫", status: "pending", progressPct: 62, createdAt: now - 1000, updatedAt: now - 1000 },
-          { operationId: "ready-new-1", kind: "model3d", label: "后台 3D 模型", status: "ready", createdAt: now - 500, updatedAt: now - 500 },
+          { operationId: "ready-new-1", kind: "model3d", label: "后台 3D 模型", status: "ready", outputPath: "art-source/new_raw.glb", createdAt: now - 500, updatedAt: now - 500 },
         ]),
       );
+      localStorage.setItem(`pressmake.media-operation.${projectId}.model3d`, "z-1");
 
       const snapshot = {
         projectSessionId: sessionId,
@@ -187,7 +202,7 @@ async function openLan3dWorkbench(opts: { lanMode?: "single" | "multi"; uiMode?:
         config: null,
         assetsManifest: {
           version: 1,
-          slots: [
+          slots: rawOnly ? [] : [
             { slotId: "bear", kind: "model3d", label: "胖胖熊", adoptedPath: "assets/models/char_bear.glb", width: 0, height: 0 },
             { slotId: "cat", kind: "model3d", label: "布丁猫", adoptedPath: "assets/models/char_cat.glb", width: 0, height: 0 },
             { slotId: "duck", kind: "model3d", label: "嘎嘎鸭", adoptedPath: "assets/models/char_duck.glb", width: 0, height: 0 },
@@ -203,7 +218,8 @@ async function openLan3dWorkbench(opts: { lanMode?: "single" | "multi"; uiMode?:
       };
 
       const workspaceFiles = [
-        { path: "art-source/char_bear_raw.glb", kind: "model3d", bytes: 74_448_896, editable: false },
+        { path: "art-source/char_bear_raw.glb", kind: "model3d", bytes: 74_448_896, editable: false,
+          collectedMediaOperations: [{ kind: "model3d", operationId: "z-1" }] },
         { path: "art-source/char_cat_raw.glb", kind: "model3d", bytes: 69_730_304, editable: false },
         { path: "art-source/char_duck_raw.glb", kind: "model3d", bytes: 68_052_582, editable: false },
         { path: "art-source/char_shiba_raw.glb", kind: "model3d", bytes: 72_037_171, editable: false },
@@ -211,7 +227,7 @@ async function openLan3dWorkbench(opts: { lanMode?: "single" | "multi"; uiMode?:
         { path: "assets/models/char_cat.glb", kind: "model3d", bytes: 1_572_864, editable: false },
         { path: "assets/models/char_duck.glb", kind: "model3d", bytes: 1_468_006, editable: false },
         { path: "assets/models/char_shiba.glb", kind: "model3d", bytes: 3_670_016, editable: false },
-      ];
+      ].filter((file) => !rawOnly || file.path.startsWith("art-source/"));
 
       Object.assign(window, {
         qaLan3d,
@@ -233,14 +249,16 @@ async function openLan3dWorkbench(opts: { lanMode?: "single" | "multi"; uiMode?:
           getChatHistory: async () => ({ items: [] }),
           getProjectState: async () => snapshot,
           listWorkspaceFiles: async () => workspaceFiles,
-          readWorkspaceMediaAsset: async ({ relPath }: { relPath: string }) => {
+          readWorkspaceMediaAsset: async ({ relPath, allowLargeGlb }: { relPath: string; allowLargeGlb?: boolean }) => {
             qaLan3d.readMediaCalls.push(relPath);
             if (relPath.startsWith("art-source/")) {
+              if (allowLargeGlb) qaLan3d.manualPreviewCalls.push(relPath);
               return {
                 path: relPath,
                 kind: "model3d",
                 bytes: 74_448_896,
-                glb: { version: 2, meshCount: 1, triangleCount: 145000, materialCount: 2, animationCount: 0, selfContained: true },
+                ...(allowLargeGlb ? { dataUrl: tinyGlbDataUrl } : {}),
+                glb: { version: 2, meshCount: 1, triangleCount: 1, materialCount: 1, animationCount: 0, selfContained: true },
               };
             }
             return {
@@ -250,6 +268,16 @@ async function openLan3dWorkbench(opts: { lanMode?: "single" | "multi"; uiMode?:
               mimeType: "model/gltf-binary",
               dataUrl: tinyGlbDataUrl,
               glb: { version: 2, meshCount: 1, triangleCount: 8420, materialCount: 1, animationCount: 0, selfContained: true },
+            };
+          },
+          resumeMediaOperation: async ({ kind, operationId }: { kind: string; operationId: string }) => {
+            qaLan3d.resumeCalls.push(operationId);
+            return {
+              kind,
+              operationId,
+              result: operationId === "active-pending-1"
+                ? { outcome: "pending", progressPct: 74 }
+                : { outcome: "completed", bytes: 512, glbBase64: tinyGlbDataUrl.split(",")[1] },
             };
           },
           startPreview: async () => ({
@@ -293,7 +321,7 @@ async function openLan3dWorkbench(opts: { lanMode?: "single" | "multi"; uiMode?:
               seed: 42,
               sceneId: "main",
               qrSvg: qrA,
-              qrSvgByUrl: { [urlA]: qrA, [urlB]: qrB },
+              ...(qaLan3d.lanMode === "multi" ? { qrSvgByUrl: { [urlA]: qrA, [urlB]: qrB } } : {}),
               expiresAt: new Date(Date.now() + 30 * 60_000).toISOString(),
             };
           },
@@ -301,7 +329,7 @@ async function openLan3dWorkbench(opts: { lanMode?: "single" | "multi"; uiMode?:
         },
       });
     },
-    { gameOrigin: GAME_ORIGIN, tinyGlbDataUrl: TINY_GLB_DATA_URL, initialLanMode: opts.lanMode ?? "single" },
+    { gameOrigin: GAME_ORIGIN, tinyGlbDataUrl: TINY_GLB_DATA_URL, initialLanMode: opts.lanMode ?? "single", rawOnly: opts.rawOnly ?? false },
   );
 
   const query = opts.uiMode === "developer" ? "/?uiMode=developer" : "/";
@@ -344,6 +372,8 @@ describe("Workbench LAN Mobile QR Modal & 3D Assets Workshop UX", () => {
     // Close and reopen in multi-NIC mode
     await p.locator("#btn-lan-stop").click();
     await modal.waitFor({ state: "hidden" });
+    expect(await p.locator("#lan-qr-img").getAttribute("src")).toBeNull();
+    expect(await p.locator("#lan-url-input").inputValue()).toBe("");
     await p.evaluate(() => {
       (window as unknown as Lan3dFixtureWindow).qaLan3d.lanMode = "multi";
     });
@@ -373,9 +403,19 @@ describe("Workbench LAN Mobile QR Modal & 3D Assets Workshop UX", () => {
     await p.locator("#btn-lan-copy-url").click();
     expect(await p.evaluate(() => (window as unknown as Lan3dFixtureWindow).qaLan3d.copiedTexts.at(-1))).toBe(secondUrl);
 
+    // A legacy host cannot provide a matching QR for an alternate URL.
+    await p.locator("#btn-lan-stop").click();
+    await modal.waitFor({ state: "hidden" });
+    await p.evaluate(() => { (window as unknown as Lan3dFixtureWindow).qaLan3d.lanMode = "legacy"; });
+    await p.locator("#btn-stage-more").click();
+    await p.locator("#btn-lan-preview").click();
+    await p.locator("#lan-qr-card").waitFor({ state: "visible" });
+    expect(await altDetails.isVisible()).toBe(false);
+    expect(await p.locator("#lan-qr-img").getAttribute("src")).toBe(qrBefore);
+
     expect(pageErrors).toEqual([]);
     expect(consoleErrors).toEqual([]);
-  });
+  }, SUITE_TIMEOUT_MS);
 
   it("hides 71 MB RAW models, clears completed zombie rows, guards >20 MB files, removes jargon, and fits 960px cleanly", async () => {
     const { page: p, pageErrors, consoleErrors } = await openLan3dWorkbench({ uiMode: "creator" });
@@ -432,9 +472,14 @@ describe("Workbench LAN Mobile QR Modal & 3D Assets Workshop UX", () => {
     expect(stripText).not.toContain("已完成");
     expect(stripText).not.toContain("71.0 MB");
 
-    // Dismissing unimported ready task removes it immediately
-    await taskStrip.getByRole("button", { name: "暂不导入" }).click();
+    await taskStrip.getByRole("button", { name: "查看进度" }).click();
+    await expect.poll(() => taskStrip.innerText(), { timeout: ACTION_TIMEOUT_MS }).toContain("74%");
+    await taskStrip.getByRole("button", { name: "放入项目" }).click();
     await expect.poll(() => taskStrip.innerText()).not.toContain("新 3D 模型已生成好");
+    expect(await p.evaluate(() => (window as unknown as Lan3dFixtureWindow).qaLan3d.resumeCalls)).toEqual([
+      "active-pending-1",
+      "ready-new-1",
+    ]);
 
     // Plain-language jargon audit across the entire visible Assets panel
     const visibleAssetsText = await p.locator("#view-assets").innerText();
@@ -473,12 +518,93 @@ describe("Workbench LAN Mobile QR Modal & 3D Assets Workshop UX", () => {
       "assets/models/char_bear.glb",
     ]);
 
-    // Explicitly clicking "仍要加载 3D 预览" triggers the read
+    // Explicit approval reaches the host request and the resulting GLB renders.
     await p.locator("#btn-studio3d-force-load-large").click();
     await expect.poll(() => p.evaluate(() => (window as unknown as Lan3dFixtureWindow).qaLan3d.readMediaCalls)).toEqual([
       "assets/models/char_bear.glb",
       "art-source/char_bear_raw.glb",
     ]);
+    await expect.poll(() => p.locator("#studio3d-telemetry").textContent(), { timeout: ACTION_TIMEOUT_MS }).toContain("1 面");
+    expect(await guard.isVisible()).toBe(false);
+    expect(await p.evaluate(() => (window as unknown as Lan3dFixtureWindow).qaLan3d.manualPreviewCalls)).toEqual([
+      "art-source/char_bear_raw.glb",
+    ]);
+
+    const visibleCanvas = p.locator("#studio3d-viewport-canvas-wrap canvas:visible");
+    await visibleCanvas.waitFor();
+    await p.evaluate(() => {
+      const qa = (window as unknown as Lan3dFixtureWindow).qaLan3d;
+      const countPaint = (canvas: HTMLCanvasElement | OffscreenCanvas) => {
+        if (canvas instanceof HTMLCanvasElement && canvas.classList.contains("studio3d-inline-canvas")) qa.paints++;
+      };
+      const fill = CanvasRenderingContext2D.prototype.fillRect;
+      CanvasRenderingContext2D.prototype.fillRect = function (...args) {
+        countPaint(this.canvas);
+        return fill.apply(this, args);
+      };
+      if (typeof WebGL2RenderingContext !== "undefined") {
+        const clear = WebGL2RenderingContext.prototype.clear;
+        WebGL2RenderingContext.prototype.clear = function (mask) {
+          countPaint(this.canvas);
+          return clear.call(this, mask);
+        };
+      }
+    });
+    const paints = () => p.evaluate(() => (window as unknown as Lan3dFixtureWindow).qaLan3d.paints);
+    const bounds = (await visibleCanvas.boundingBox())!;
+    const x = bounds.x + bounds.width / 2;
+    const y = bounds.y + bounds.height / 2;
+    const beforeDrag = await paints();
+    await p.mouse.move(x, y);
+    await p.mouse.down();
+    await p.mouse.move(x + 48, y + 20, { steps: 5 });
+    await p.mouse.up();
+    await expect.poll(paints, { timeout: ACTION_TIMEOUT_MS }).toBeGreaterThan(beforeDrag);
+    await expect.poll(() => p.evaluate(async () => {
+      const qa = (window as unknown as Lan3dFixtureWindow).qaLan3d;
+      const before = qa.paints;
+      await new Promise((resolve) => setTimeout(resolve, 180));
+      return qa.paints - before;
+    }), { timeout: ACTION_TIMEOUT_MS }).toBe(0);
+
+    const beforeZoom = await paints();
+    await visibleCanvas.hover();
+    await p.mouse.wheel(0, -120);
+    await expect.poll(paints, { timeout: ACTION_TIMEOUT_MS }).toBeGreaterThan(beforeZoom);
+    await p.locator("#btn-studio3d-wire").click();
+    await p.locator("#btn-studio3d-reset").click();
+    const usesWebGl = await p.locator(".studio3d-inline-canvas.lightbox-glb-webgl-canvas").count() === 1;
+    if (usesWebGl) {
+      await p.evaluate(() => {
+        const listeners = new Set<EventListenerOrEventListenerObject>();
+        (window as unknown as Lan3dFixtureWindow).qaLan3d.controlKeyListeners = listeners;
+        const add = document.addEventListener.bind(document);
+        const remove = document.removeEventListener.bind(document);
+        document.addEventListener = (type: string, listener: EventListenerOrEventListenerObject, options?: boolean | AddEventListenerOptions) => {
+          if (type === "keyup" && (options === true || (typeof options === "object" && options.capture))) {
+            listeners.add(listener);
+          }
+          add(type, listener, options);
+        };
+        document.removeEventListener = (type: string, listener: EventListenerOrEventListenerObject, options?: boolean | EventListenerOptions) => {
+          if (type === "keyup") listeners.delete(listener);
+          remove(type, listener, options);
+        };
+      });
+      await p.keyboard.down("Control");
+      expect(await p.evaluate(() => (window as unknown as Lan3dFixtureWindow).qaLan3d.controlKeyListeners?.size)).toBe(1);
+    }
+    await p.evaluate(() => (window as unknown as Lan3dFixtureWindow).__PM_WORKBENCH_TEST__.setActiveTab("game"));
+    expect(await p.locator(".studio3d-inline-canvas.lightbox-glb-webgl-canvas").count()).toBe(0);
+    if (usesWebGl) {
+      expect(await p.evaluate(() => (window as unknown as Lan3dFixtureWindow).qaLan3d.controlKeyListeners?.size)).toBe(0);
+      await p.keyboard.up("Control");
+    }
+    const beforeResume = await paints();
+    await p.evaluate(() => (window as unknown as Lan3dFixtureWindow).__PM_WORKBENCH_TEST__.setActiveTab("assets"));
+    await visibleCanvas.waitFor();
+    await expect.poll(paints, { timeout: ACTION_TIMEOUT_MS }).toBeGreaterThan(beforeResume);
+    expect(await p.locator("#btn-studio3d-wire").getAttribute("aria-pressed")).toBe("true");
 
     // Verify 960px narrow viewport has zero horizontal overflow in both dark and light themes
     await p.setViewportSize({ width: 960, height: 700 });
@@ -502,5 +628,22 @@ describe("Workbench LAN Mobile QR Modal & 3D Assets Workshop UX", () => {
 
     expect(pageErrors).toEqual([]);
     expect(consoleErrors).toEqual([]);
-  });
+  }, SUITE_TIMEOUT_MS);
+
+  it("keeps a RAW-only project usable and never recreates an archived legacy task", async () => {
+    const { page: p } = await openLan3dWorkbench({ rawOnly: true });
+    await p.evaluate(() => (window as unknown as Lan3dFixtureWindow).__PM_WORKBENCH_TEST__.setActiveTab("assets"));
+    const details = p.locator("#studio3d-raw-backup-details");
+    await details.waitFor();
+    expect(await p.locator("#studio3d-shelf-list").innerText()).toContain("此项目只有高模源文件");
+    expect(await p.locator("#studio3d-task-strip").isVisible()).toBe(false);
+    await expect.poll(() => p.evaluate(() => [
+      localStorage.getItem("pressmake.mediaTaskQueue.proj-ux-3d"),
+      localStorage.getItem("pressmake.media-operation.proj-ux-3d.model3d"),
+    ]), { timeout: ACTION_TIMEOUT_MS }).toEqual(["[]", null]);
+    await details.locator("summary").click();
+    await details.locator('button[data-rel-path="art-source/char_bear_raw.glb"]').click();
+    await p.locator("#studio3d-large-guard").waitFor();
+    expect(await p.evaluate(() => (window as unknown as Lan3dFixtureWindow).qaLan3d.readMediaCalls)).toEqual([]);
+  }, SUITE_TIMEOUT_MS);
 });

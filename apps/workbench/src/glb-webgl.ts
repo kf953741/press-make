@@ -168,6 +168,9 @@ const LIGHTING_PRESETS: Record<GlbLightingPreset, LightingPresetSpec> = {
 };
 
 function toExactArrayBuffer(bytes: Uint8Array): ArrayBuffer {
+  if (bytes.buffer instanceof ArrayBuffer && bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength) {
+    return bytes.buffer;
+  }
   const out = new ArrayBuffer(bytes.byteLength);
   new Uint8Array(out).set(bytes);
   return out;
@@ -558,6 +561,8 @@ export function disposeObject3DResources(
   const skeletons = new Set<THREE.Skeleton>();
 
   root.traverse((obj) => {
+    const instanced = obj as THREE.InstancedMesh;
+    if (instanced.isInstancedMesh) instanced.dispose();
     const skinned = obj as THREE.SkinnedMesh;
     if (skinned.isSkinnedMesh && skinned.skeleton) skeletons.add(skinned.skeleton);
     const meshLike = obj as THREE.Mesh;
@@ -609,6 +614,14 @@ function parseGlbWithOfflineLoader(bytes: Uint8Array): Promise<GLTF> {
 }
 
 export const MAX_WEBGL_PREVIEW_PIXEL_RATIO = 1.5;
+const MAX_DAMPING_FRAMES = 120;
+
+function disposeOrbitControls(controls: OrbitControls, canvas: HTMLCanvasElement): void {
+  // Three r174 disconnects keydown but can leave this listener while Control is held.
+  const keyup = (controls as OrbitControls & { _interceptControlUp?: EventListener })._interceptControlUp;
+  if (keyup) canvas.getRootNode().removeEventListener("keyup", keyup, true);
+  controls.dispose();
+}
 
 export function createWebGlGlbViewer(
   canvas: HTMLCanvasElement,
@@ -637,10 +650,19 @@ export function createWebGlGlbViewer(
   controls.screenSpacePanning = true;
 
   const pmremGenerator = new THREE.PMREMGenerator(renderer);
-  pmremGenerator.compileEquirectangularShader();
   const roomEnv = new RoomEnvironment();
-  const envRenderTarget = pmremGenerator.fromScene(roomEnv, 0.04);
-  roomEnv.dispose();
+  let envRenderTarget: THREE.WebGLRenderTarget;
+  try {
+    envRenderTarget = pmremGenerator.fromScene(roomEnv, 0.04);
+  } catch (error) {
+    disposeOrbitControls(controls, canvas);
+    renderer.dispose();
+    renderer.forceContextLoss();
+    throw error;
+  } finally {
+    roomEnv.dispose();
+    pmremGenerator.dispose();
+  }
   scene.environment = envRenderTarget.texture;
 
   const hemiLight = new THREE.HemisphereLight(0xdce8ff, 0x1e2433, 0.65);
@@ -667,7 +689,6 @@ export function createWebGlGlbViewer(
   let rafId: number | null = null;
   let lastFrameTs = 0;
   let dampingFramesRemaining = 0;
-  let isUserInteracting = false;
   let isUpdatingControls = false;
   let lastCssW = 0;
   let lastCssH = 0;
@@ -728,7 +749,6 @@ export function createWebGlGlbViewer(
         currentModel &&
         (autoSpin ||
           (activeAction !== null && animationPlaying) ||
-          isUserInteracting ||
           dampingFramesRemaining > 0),
     );
 
@@ -751,7 +771,7 @@ export function createWebGlGlbViewer(
         prevCameraPos.distanceToSquared(camera.position) +
         prevControlsTarget.distanceToSquared(controls.target);
       if (dampingFramesRemaining > 0) {
-        if (!isUserInteracting && deltaSq <= 1e-8) {
+        if (deltaSq <= camera.position.distanceToSquared(controls.target) * 1e-8) {
           dampingFramesRemaining = 0;
         } else {
           dampingFramesRemaining--;
@@ -773,41 +793,19 @@ export function createWebGlGlbViewer(
     rafId = requestAnimationFrame(tick);
   };
 
-  const onControlsStart = () => {
-    if (!canRenderNow() || !currentModel) return;
-    isUserInteracting = true;
-    dampingFramesRemaining = 24;
-    ensureLoop();
-  };
-
-  const onControlsEnd = () => {
-    isUserInteracting = false;
-    if (!canRenderNow() || !currentModel) {
-      dampingFramesRemaining = 0;
-      stopLoop();
-      return;
-    }
-    dampingFramesRemaining = 24;
-    ensureLoop();
-  };
-
   const onControlsChange = () => {
     if (isUpdatingControls || !canRenderNow() || !currentModel) return;
-    dampingFramesRemaining = 20;
+    dampingFramesRemaining = MAX_DAMPING_FRAMES;
     renderSingleFrame();
     ensureLoop();
   };
-  controls.addEventListener("start", onControlsStart);
-  controls.addEventListener("end", onControlsEnd);
   controls.addEventListener("change", onControlsChange);
 
   const onVisibilityChange = () => {
     if (isDocumentHidden()) {
       stopLoop();
-    } else if (needsContinuousLoop()) {
-      ensureLoop();
-    } else if (currentModel) {
-      renderSingleFrame();
+    } else {
+      resize();
     }
   };
   if (typeof document !== "undefined") {
@@ -823,7 +821,7 @@ export function createWebGlGlbViewer(
   canvas.addEventListener("webglcontextlost", onContextLostEvent);
 
   const resize = () => {
-    if (disposed || contextLost || paused) return;
+    if (!canRenderNow()) return;
     const cssW = Math.max(1, canvas.clientWidth || canvas.width || 520);
     const cssH = Math.max(1, canvas.clientHeight || canvas.height || 360);
     const dpr = Math.min(
@@ -841,6 +839,7 @@ export function createWebGlGlbViewer(
     }
     if (currentModel) {
       renderSingleFrame();
+      ensureLoop();
     }
   };
 
@@ -855,6 +854,7 @@ export function createWebGlGlbViewer(
   }
 
   resize();
+  window.addEventListener("resize", resize);
 
   const applyWireframeToModel = (root: THREE.Object3D, enabled: boolean) => {
     root.traverse((obj) => {
@@ -870,7 +870,6 @@ export function createWebGlGlbViewer(
 
   const disposeCurrentModel = () => {
     stopLoop();
-    isUserInteracting = false;
     dampingFramesRemaining = 0;
     if (mixer) {
       mixer.stopAllAction();
@@ -884,12 +883,23 @@ export function createWebGlGlbViewer(
     clips = [];
 
     if (currentModel) {
+      flushControlDamping();
       scene.remove(currentModel);
       disposeObject3DResources(currentModel, envRenderTarget.texture);
       currentModel = null;
       renderer.renderLists?.dispose();
     }
     gridHelper.visible = false;
+  };
+
+  const flushControlDamping = () => {
+    isUpdatingControls = true;
+    controls.enableDamping = false;
+    controls.autoRotate = false;
+    controls.update();
+    controls.enableDamping = true;
+    controls.autoRotate = autoSpin;
+    isUpdatingControls = false;
   };
 
   const setAnimationClip = (index: number | null) => {
@@ -1086,8 +1096,6 @@ export function createWebGlGlbViewer(
     };
 
     resize();
-    renderSingleFrame();
-    ensureLoop();
     callbacks.onSceneLoaded?.(info);
     return info;
   };
@@ -1109,10 +1117,9 @@ export function createWebGlGlbViewer(
     disposed = true;
     loadToken++;
     disposeCurrentModel();
-    controls.removeEventListener("start", onControlsStart);
-    controls.removeEventListener("end", onControlsEnd);
     controls.removeEventListener("change", onControlsChange);
     canvas.removeEventListener("webglcontextlost", onContextLostEvent);
+    window.removeEventListener("resize", resize);
     if (typeof document !== "undefined") {
       document.removeEventListener("visibilitychange", onVisibilityChange);
     }
@@ -1123,10 +1130,10 @@ export function createWebGlGlbViewer(
     disposeObject3DResources(gridHelper, envRenderTarget.texture);
     scene.environment = null;
     envRenderTarget.dispose();
-    pmremGenerator.dispose();
-    controls.dispose();
+    disposeOrbitControls(controls, canvas);
     renderer.renderLists?.dispose();
     renderer.dispose();
+    if (!contextLost) renderer.forceContextLoss();
   };
 
   return {
@@ -1171,8 +1178,11 @@ export function createWebGlGlbViewer(
     },
     seekAnimation,
     resetView() {
+      flushControlDamping();
       isUpdatingControls = true;
+      controls.autoRotate = false;
       controls.reset();
+      controls.autoRotate = autoSpin;
       isUpdatingControls = false;
       dampingFramesRemaining = 0;
       renderSingleFrame();
@@ -1183,9 +1193,8 @@ export function createWebGlGlbViewer(
       paused = nextPaused;
       if (paused) {
         stopLoop();
-      } else if (currentModel) {
-        renderSingleFrame();
-        ensureLoop();
+      } else {
+        resize();
       }
     },
     isLoopRunning() {

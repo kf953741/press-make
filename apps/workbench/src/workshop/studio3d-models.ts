@@ -1,8 +1,9 @@
+import { MAX_AUTOMATIC_MODEL3D_PREVIEW_BYTES } from "@pressmake/protocol";
 import type { WorkspaceFileEntry } from "../types.js";
 import type { PersistedMediaTask } from "../workshop-helpers.js";
 
 /** Files above 20 MB require explicit user confirmation before loading into the 3D previewer. */
-export const LARGE_GLB_PREVIEW_THRESHOLD_BYTES = 20 * 1024 * 1024;
+export const LARGE_GLB_PREVIEW_THRESHOLD_BYTES = MAX_AUTOMATIC_MODEL3D_PREVIEW_BYTES;
 
 const RAW_SOURCE_DIR_RE = /(?:^|\/)art-source\//i;
 const RAW_SOURCE_STEM_RE = /(?:^|[_\-\s])raw$/i;
@@ -93,7 +94,9 @@ export function pickDefaultStudio3dSelection(params: {
   if (params.currentSelectedKey?.startsWith("file:")) {
     const targetPath = params.currentSelectedKey.slice("file:".length);
     const matchedGame = params.gameModels.find((f) => f.path === targetPath);
-    if (matchedGame) return matchedGame;
+    if (matchedGame) {
+      return params.hasActiveModel && isLargeGlbPreviewFile(matchedGame.bytes) ? null : matchedGame;
+    }
     // If the user explicitly opened a raw backup file, don't force-reload or hijack it on refresh.
     if (isRawSourceModelPath(targetPath) && params.hasActiveModel) return null;
   }
@@ -189,33 +192,19 @@ export interface FilteredStudio3dTasks {
  */
 export function filterVisibleMediaTasks(
   tasks: readonly PersistedMediaTask[],
-  existingWorkspacePaths: ReadonlySet<string>,
+  collectedMediaOperations: ReadonlySet<string>,
 ): FilteredStudio3dTasks {
-  const normalizedExisting = new Set<string>();
-  for (const p of existingWorkspacePaths) {
-    const norm = normalizeWorkshopRelPath(p).toLowerCase();
-    if (norm) normalizedExisting.add(norm);
-  }
-
   const visibleTasks: PersistedMediaTask[] = [];
   const obsoleteTasks: PersistedMediaTask[] = [];
 
   for (const task of tasks) {
-    if (task.status === "completed") {
+    const finished = task.status === "ready" || task.status === "completed";
+    if (finished && collectedMediaOperations.has(`${task.kind}:${task.operationId}`)) {
       obsoleteTasks.push(task);
       continue;
     }
-    if (task.status === "ready" && task.outputPath) {
-      const normOut = normalizeWorkshopRelPath(task.outputPath);
-      if (
-        normalizedExisting.has(normOut.toLowerCase()) ||
-        (task.kind === "model3d" && isRawSourceModelPath(normOut))
-      ) {
-        obsoleteTasks.push(task);
-        continue;
-      }
-    }
-    visibleTasks.push(task);
+    // A legacy "completed" row may refer to a preview that only lived in memory.
+    visibleTasks.push(task.status === "completed" ? { ...task, status: "ready" } : task);
   }
 
   return { visibleTasks, obsoleteTasks };

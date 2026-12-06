@@ -1401,6 +1401,11 @@
 }
 
 /* Compact, calm active/ready task strip */
+.studio3d-task-strip {
+  max-height: 150px;
+  overflow-y: auto;
+}
+
 .studio3d-viewport-pane .studio3d-task-strip {
   display: flex;
   flex-direction: column;

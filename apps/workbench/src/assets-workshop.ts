@@ -63,6 +63,7 @@ export function createAssetsWorkshop(context: AssetsWorkshopContext) {
     workspaceGlbFiles: [],
     workspaceRawGlbFiles: [],
     workspaceAudioFiles: [],
+    collectedMediaOperations: new Set(),
     studio3dSelectedKey: null,
     studio3dActiveModel: null,
     studio3dRawBackupsExpanded: false,
@@ -146,7 +147,7 @@ export function createAssetsWorkshop(context: AssetsWorkshopContext) {
     isDeveloperMode,
     collectExistingWorkspacePaths,
     insertInstructionIntoComposer,
-    readProjectMediaTasks: (projectId) => mediaTasks.readProjectMediaTasks(projectId),
+    readProjectMediaTasks: (projectId) => mediaTasks.readVisibleProjectMediaTasks(projectId),
     handleAi3d: (resume, taskLabelOverride) => mediaTasks.handleAi3d(resume, taskLabelOverride),
     resetWorkspaceMedia,
     renderAssetsPanel,
@@ -157,7 +158,7 @@ export function createAssetsWorkshop(context: AssetsWorkshopContext) {
     isDeveloperMode,
     collectExistingWorkspacePaths,
     insertInstructionIntoComposer,
-    readProjectMediaTasks: (projectId) => mediaTasks.readProjectMediaTasks(projectId),
+    readProjectMediaTasks: (projectId) => mediaTasks.readVisibleProjectMediaTasks(projectId),
     handleAiAudio: (resume, taskLabelOverride) => mediaTasks.handleAiAudio(resume, taskLabelOverride),
     renderMediaCapabilitiesUi,
     resetWorkspaceMedia,
@@ -166,7 +167,6 @@ export function createAssetsWorkshop(context: AssetsWorkshopContext) {
   });
 
   const mediaTasks = createMediaTasksAndAiGenController(context, localState, {
-    collectExistingWorkspacePaths,
     loadModelIntoInlineViewport: (model) => studio3dStage.loadModelIntoInlineViewport(model),
     loadAudioIntoWaveformStage: (item, opts) => audioStage.loadAudioIntoWaveformStage(item, opts),
     renderStudio3dShelf: () => studio3dStage.renderStudio3dShelf(),
@@ -184,7 +184,6 @@ export function createAssetsWorkshop(context: AssetsWorkshopContext) {
 
   function initializeViewers(): void {
     lightboxAndArtBible.initLightboxViewers();
-    studio3dStage.initInlineViewer();
     audioStage.initWaveformObservers();
     audioStage.populateTtsModelAndVoiceSelects();
     audioStage.renderProceduralSfxStudio();
@@ -399,7 +398,6 @@ export function createAssetsWorkshop(context: AssetsWorkshopContext) {
       if (dockOptions instanceof HTMLDetailsElement && cat === "all") {
         dockOptions.open = true;
       }
-      window.requestAnimationFrame(() => studio3dStage.resizeInlineViewer());
     } else {
       dom.assets3dSection.classList.add("hidden");
       dom.assetsAi3dSection.classList.add("hidden");
@@ -819,6 +817,7 @@ export function createAssetsWorkshop(context: AssetsWorkshopContext) {
     localState.workspaceGlbFiles = [];
     localState.workspaceRawGlbFiles = [];
     localState.workspaceAudioFiles = [];
+    localState.collectedMediaOperations.clear();
     localState.studio3dLargeGuardFile = null;
     localState.mediaPreviewCache.clear();
     localState.pixelArtCheckSeq++;
@@ -837,6 +836,7 @@ export function createAssetsWorkshop(context: AssetsWorkshopContext) {
       localState.workspaceGlbFiles = [];
       localState.workspaceRawGlbFiles = [];
       localState.workspaceAudioFiles = [];
+      localState.collectedMediaOperations.clear();
       localState.studio3dLargeGuardFile = null;
       studio3dStage.renderStudio3dShelf();
       audioStage.renderAudioStudioShelf();
@@ -848,8 +848,12 @@ export function createAssetsWorkshop(context: AssetsWorkshopContext) {
       const files = await desktop.listWorkspaceFiles({
         projectId: snap.project.projectId,
         projectSessionId: snap.projectSessionId,
+        mediaOperations: mediaTasks.trackedMediaOperations(snap.project.projectId),
       });
       if (!isCurrent()) return;
+      localState.collectedMediaOperations = new Set(files.flatMap((file) =>
+        file.collectedMediaOperations?.map(({ kind, operationId }) => `${kind}:${operationId}`) ?? [],
+      ));
       const { gameModels, rawSourceModels } = partitionStudio3dFiles(files, snap.assetsManifest?.slots);
       const audioFiles = files.filter((f) => f.kind === "audio");
       localState.workspaceHasGlb = gameModels.length + rawSourceModels.length > 0;

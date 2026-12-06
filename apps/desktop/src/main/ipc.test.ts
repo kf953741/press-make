@@ -1522,6 +1522,11 @@ it("fences paid media IPC, stages asset writes on the worker, and restricts work
   const generateMusic = vi.fn(async () => { await delayed.promise; return reply; });
   const generateModel3d = vi.fn(async () => { await delayed.promise; return { ...reply, providerJobId: "fixture-job" }; });
   const resumeMediaOperation = vi.fn(async () => ({ result: reply, kind: "sfx", operationId: "operation-1" }));
+  const mediaOperations = [{ kind: "sfx", operationId: "operation-1" }];
+  const completedHash = "a".repeat(64);
+  const readyFile = { path: "assets/collected.wav", bytes: 100, kind: "audio", editable: false, sourceContentHash: completedHash };
+  const previousFile = { ...readyFile, path: "assets/old-target.wav", sourceContentHash: "b".repeat(64) };
+  const readCompletedMediaOperationHashes = vi.fn(() => new Map([[completedHash, mediaOperations]]));
   let deliverNotice!: (notice: MediaJobReadyNotice) => void;
   const unsubscribeNotice = vi.fn();
   const call = vi.fn(async (method: string, req?: unknown) => {
@@ -1529,6 +1534,7 @@ it("fences paid media IPC, stages asset writes on the worker, and restricts work
       const workspaceDir = (req as { projectDir: string }).projectDir;
       return { workspaceDir, project: { projectId }, projectSessionId: workspaceDir === firstDir ? firstSession : secondSession };
     }
+    if (method === "listWorkspaceFiles") return [readyFile, previousFile];
     if (method === "useAssetFromLibrary" || method === "convertBlendToGlb") return { committed: true };
     return {};
   });
@@ -1536,7 +1542,7 @@ it("fences paid media IPC, stages asset writes on the worker, and restricts work
     mainWindow: { isDestroyed: () => false, webContents: sender } as unknown as BrowserWindow,
     worker: { call, onEvent: () => () => {} } as unknown as StudioWorkerBridge,
     aiRuntime: {
-      generateSfx, generateMusic, generateModel3d, resumeMediaOperation,
+      generateSfx, generateMusic, generateModel3d, resumeMediaOperation, readCompletedMediaOperationHashes,
       subscribeMediaJobReady: (listener: typeof deliverNotice) => { deliverNotice = listener; return unsubscribeNotice; },
       invalidateCodexProject: vi.fn(async () => {}), getLibraryRoots: () => [path.join(userData, "library")],
     } as unknown as DesktopAiRuntime,
@@ -1545,6 +1551,11 @@ it("fences paid media IPC, stages asset writes on the worker, and restricts work
 
   try {
     await invoke(IPC_CHANNELS.openProject, { projectDir: firstDir });
+    await expect(invoke(IPC_CHANNELS.listWorkspaceFiles, { ...ids, mediaOperations })).resolves.toEqual([
+      { ...readyFile, collectedMediaOperations: mediaOperations },
+      previousFile,
+    ]);
+    expect(readCompletedMediaOperationHashes).toHaveBeenCalledWith(projectId, mediaOperations);
     const adopt = { ...ids, assetId: "lib0:tracked.png", targetPath: "assets/imported.png" };
     const convert = { ...ids, inputRelPath: "assets/source.blend", outputRelPath: "assets/target.glb" };
     await expect(invoke(IPC_CHANNELS.useAssetFromLibrary, adopt)).rejects.toThrow(/expectedRevision/);

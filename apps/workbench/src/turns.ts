@@ -2132,7 +2132,9 @@ export function createTurnController(context: TurnControllerContext) {
         : notice.kind === "music" ? "背景音乐"
         : "音效";
       if (notice.outcome === "completed") {
-        shell.showToast(`新${kindLabel}已生成好，可在素材页查看并使用`);
+        if (notice.kind === "image" || notice.kind === "speech") {
+          shell.showToast(`新${kindLabel}已生成好，可在对话中取用`);
+        }
       } else if (notice.outcome === "failed") {
         shell.showToast(`${kindLabel}生成未完成${notice.errorMessage ? `：${notice.errorMessage}` : ""}`);
       } else {

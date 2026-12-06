@@ -5,6 +5,7 @@ import path from "node:path";
 import { Notification, app, clipboard, dialog, ipcMain, shell, type BrowserWindow, type IpcMainInvokeEvent } from "electron";
 import { z } from "zod";
 import { findGodotExecutable, pinGodotExecutable } from "@pressmake/engine-godot-4";
+import type { WorkspaceFileEntry } from "@pressmake/studio-host";
 import {
   assessGlbRuntimeIntake,
   assertLocalNonNetworkRoot,
@@ -2042,10 +2043,22 @@ export function registerDesktopIpc(params: {
     }),
   );
 
-  handle(IPC_CHANNELS.listWorkspaceFiles, (_ev, rawReq) => {
+  handle(IPC_CHANNELS.listWorkspaceFiles, async (_ev, rawReq) => {
     const req = ListWorkspaceFilesRequestSchema.parse(rawReq);
     const projectSessionId = currentSessionFor(req);
-    return params.worker.call("listWorkspaceFiles", { ...req, projectSessionId });
+    const files = await params.worker.call<WorkspaceFileEntry[]>("listWorkspaceFiles", { ...req, projectSessionId });
+    if (!req.mediaOperations?.length) return files;
+    currentSessionFor({ ...req, projectSessionId });
+    try {
+      const completedByHash = params.aiRuntime?.readCompletedMediaOperationHashes?.(req.projectId, req.mediaOperations);
+      return files.map((file) => {
+        const operations = file.sourceContentHash && completedByHash?.get(file.sourceContentHash);
+        return operations ? { ...file, collectedMediaOperations: operations } : file;
+      });
+    } catch {
+      // Keep file browsing and task recovery available if the journal cannot be read.
+      return files;
+    }
   });
 
   handle(IPC_CHANNELS.readWorkspaceFile, (_ev, rawReq) => {

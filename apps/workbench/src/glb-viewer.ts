@@ -6,14 +6,14 @@
  * - Strictly bounds-checked and unit-testable directly in Node/Vitest
  */
 
-import { MAX_MEDIA_FILE_BYTES } from "@pressmake/protocol";
+import { MAX_MODEL3D_FILE_BYTES } from "@pressmake/protocol";
 import { readGlbTextureDimensions } from "./glb-texture-budget.js";
 
 const GLB_MAGIC = 0x46546c67; // "glTF"
 const GLB_VERSION_2 = 2;
 const CHUNK_TYPE_JSON = 0x4e4f534a; // "JSON"
 const CHUNK_TYPE_BIN = 0x004e4942; // "BIN\0"
-const MAX_GLB_VIEWER_BYTES = MAX_MEDIA_FILE_BYTES;
+const MAX_GLB_VIEWER_BYTES = MAX_MODEL3D_FILE_BYTES;
 const MAX_GLB_DATA_URL_CHARS = 4 * Math.ceil(MAX_GLB_VIEWER_BYTES / 3) + 64;
 const MAX_GLB_VIEWER_JSON_BYTES = 1024 * 1024;
 const DEFAULT_MAX_TRIANGLES = 12_000;
@@ -907,6 +907,15 @@ export class GlbTurntableViewer {
     this.renderFrame();
   };
 
+  private readonly onVisibilityChange = () => {
+    if (this.canvas.ownerDocument?.hidden) {
+      this.stopLoop();
+    } else if (!this.paused && this.scene) {
+      this.renderFrame();
+      this.ensureLoop();
+    }
+  };
+
   constructor(canvas: HTMLCanvasElement, callbacks: GlbTurntableViewerCallbacks = {}) {
     this.canvas = canvas;
     this.callbacks = callbacks;
@@ -915,6 +924,7 @@ export class GlbTurntableViewer {
     this.canvas.addEventListener("pointerup", this.onPointerUp);
     this.canvas.addEventListener("pointercancel", this.onPointerUp);
     this.canvas.addEventListener("wheel", this.onWheel, { passive: false });
+    this.canvas.ownerDocument?.addEventListener?.("visibilitychange", this.onVisibilityChange);
   }
 
   loadGlbDataUrl(dataUrl: string): ParsedGlbViewerScene | null {
@@ -949,9 +959,8 @@ export class GlbTurntableViewer {
     this.autoSpin = enabled;
     if (enabled && this.scene && !this.paused) {
       this.ensureLoop();
-    } else if (!enabled && this.rafId !== null) {
-      cancelAnimationFrame(this.rafId);
-      this.rafId = null;
+    } else if (!enabled) {
+      this.stopLoop();
     }
   }
 
@@ -961,9 +970,8 @@ export class GlbTurntableViewer {
 
   setPaused(paused: boolean): void {
     this.paused = paused;
-    if (paused && this.rafId !== null) {
-      cancelAnimationFrame(this.rafId);
-      this.rafId = null;
+    if (paused) {
+      this.stopLoop();
     } else if (!paused && this.scene) {
       this.renderFrame();
       this.ensureLoop();
@@ -990,10 +998,18 @@ export class GlbTurntableViewer {
     this.renderFrame();
   }
 
-  clear(): void {
+  private stopLoop(): void {
     if (this.rafId !== null) {
       cancelAnimationFrame(this.rafId);
       this.rafId = null;
+    }
+  }
+
+  clear(): void {
+    this.stopLoop();
+    const pointerId = this.activePointerId;
+    if (pointerId !== null && this.canvas.hasPointerCapture(pointerId)) {
+      this.canvas.releasePointerCapture(pointerId);
     }
     this.scene = null;
     this.dragging = false;
@@ -1012,14 +1028,16 @@ export class GlbTurntableViewer {
     this.canvas.removeEventListener("pointerup", this.onPointerUp);
     this.canvas.removeEventListener("pointercancel", this.onPointerUp);
     this.canvas.removeEventListener("wheel", this.onWheel);
+    this.canvas.ownerDocument?.removeEventListener?.("visibilitychange", this.onVisibilityChange);
   }
 
   private ensureLoop(): void {
-    if (this.disposed || this.paused || !this.autoSpin || !this.scene || this.rafId !== null) return;
+    if (this.disposed || this.paused || this.canvas.ownerDocument?.hidden ||
+      !this.autoSpin || !this.scene || this.rafId !== null) return;
     this.lastFrameTs = performance.now();
     const tick = (now: number) => {
       this.rafId = null;
-      if (this.disposed || this.paused || !this.scene) return;
+      if (this.disposed || this.paused || this.canvas.ownerDocument?.hidden || !this.scene) return;
       const dt = Math.min(0.08, Math.max(0, (now - this.lastFrameTs) / 1000));
       this.lastFrameTs = now;
       if (this.autoSpin && !this.dragging) {
@@ -1539,7 +1557,7 @@ export class AdaptiveGlbViewer {
 
       if (!bundle) {
         fallbackReason = "webgl-bundle-unavailable";
-      } else if (!bundle.isWebGlAvailable()) {
+      } else if (!this.webglViewer && !bundle.isWebGlAvailable()) {
         fallbackReason = "webgl-unavailable";
       } else if (!this.canvas2d.parentElement) {
         fallbackReason = "missing-canvas-parent";
@@ -1560,8 +1578,7 @@ export class AdaptiveGlbViewer {
           fallbackReason = "webgl-init-failed";
         } catch (err) {
           if (this.disposed || seq !== this.loadSeq) return null;
-          this.webglViewer?.clear();
-          this.hideWebGlCanvas();
+          this.teardownWebGlViewer();
           fallbackReason = err instanceof Error ? err.message : String(err);
         }
       }

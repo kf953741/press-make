@@ -1,15 +1,19 @@
+import dgram from "node:dgram";
+import { EventEmitter } from "node:events";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { PlaytestExecutor } from "@pressmake/core";
 import { PlaytestEvidenceSchema } from "@pressmake/protocol";
+import { renderSVG } from "uqr";
 import { StudioHost } from "../host.js";
 import {
   isExcludedLanIpv4,
   isValidLanIpv4,
   isVirtualLanInterfaceName,
   lanIpv4Priority,
+  probeDefaultRouteIpv4,
   selectLanIpv4Addresses,
 } from "./lan-network.js";
 
@@ -50,6 +54,10 @@ describe("LAN IPv4 smart filtering, sorting & per-URL QR generation", () => {
       "tailscale0",
       "zt0",
       "wg0",
+      "vEthernet (Default Switch)",
+      "VMware Network Adapter VMnet8",
+      "VirtualBox Host-Only Network",
+      "Wintun Userspace Tunnel",
     ]) {
       expect(isVirtualLanInterfaceName(iface), iface).toBe(true);
     }
@@ -131,11 +139,54 @@ describe("LAN IPv4 smart filtering, sorting & per-URL QR generation", () => {
       selectLanIpv4Addresses({ networkInterfaces: onlyVirtualAndInvalid, defaultRouteIp: "192.168.97.0" }),
     ).toEqual([]);
     expect(
+      selectLanIpv4Addresses({ networkInterfaces: onlyVirtualAndInvalid, defaultRouteIp: "172.17.0.1" }),
+    ).toEqual([]);
+    expect(
       selectLanIpv4Addresses({ networkInterfaces: onlyVirtualAndInvalid, defaultRouteIp: "192.168.31.88" }),
     ).toEqual(["192.168.31.88"]);
   });
 
+  it("accepts an IPv4-only route hint with IPv6 interfaces and falls back when enumeration throws", () => {
+    const ipv6 = { ...nic("::1"), family: "IPv6", scopeid: 0 } as const;
+    expect(selectLanIpv4Addresses({ networkInterfaces: { en0: [ipv6] }, defaultRouteIp: "::1" })).toEqual([]);
+    vi.spyOn(os, "networkInterfaces").mockImplementation(() => { throw new Error("enumeration denied"); });
+    expect(selectLanIpv4Addresses({ defaultRouteIp: "10.0.0.15" })).toEqual(["10.0.0.15"]);
+  });
+
+  it.each(["success", "timeout", "async-error", "sync-error", "address-error"] as const)(
+    "settles the UDP route probe and closes its socket on %s",
+    async (scenario) => {
+      vi.useFakeTimers();
+      try {
+        const socket = Object.assign(new EventEmitter(), {
+          connect: vi.fn(() => {
+            if (scenario === "sync-error") throw new Error("socket denied");
+          }),
+          address: vi.fn(() => {
+            if (scenario === "address-error") throw new Error("no local address");
+            return { address: "10.0.0.15", family: "IPv4", port: 4567 };
+          }),
+          unref: vi.fn(),
+          close: vi.fn(),
+        });
+        vi.spyOn(dgram, "createSocket").mockReturnValue(socket as unknown as dgram.Socket);
+        const pending = probeDefaultRouteIpv4(25);
+        if (scenario === "success" || scenario === "address-error") socket.emit("connect");
+        if (scenario === "async-error") socket.emit("error", new Error("unreachable"));
+        if (scenario === "timeout") await vi.advanceTimersByTimeAsync(25);
+        expect(await pending).toBe(scenario === "success" ? "10.0.0.15" : null);
+        expect(socket.close).toHaveBeenCalledTimes(1);
+        expect(vi.getTimerCount()).toBe(0);
+        expect(() => socket.emit("error", new Error("closing socket"))).not.toThrow();
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+
   it("generates distinct scannable QR SVGs for every valid physical LAN URL in StudioHost.startLanPreview", async () => {
+    // Keep ordering independent of the host's actual VPN, firewall and routing table.
+    vi.spyOn(dgram, "createSocket").mockImplementation(() => { throw new Error("route probe unavailable"); });
     const tmpRoot = await mkdtemp(path.join(os.tmpdir(), "pm-lan-qr-multi-"));
     const projDir = path.join(tmpRoot, "proj");
     vi.spyOn(os, "networkInterfaces").mockReturnValue({
@@ -223,9 +274,14 @@ describe("LAN IPv4 smart filtering, sorting & per-URL QR generation", () => {
       expect(primaryQr).toContain("<svg");
       expect(secondaryQr).toContain("<svg");
       expect(secondaryQr).not.toBe(primaryQr);
+      expect(new URL(lan.allUrls[1]!).pathname).toBe(new URL(lan.url).pathname);
+      expect(new URL(lan.allUrls[1]!).search).toBe(new URL(lan.url).search);
+      for (const url of lan.allUrls) {
+        expect(lan.qrSvgByUrl?.[url]).toBe(renderSVG(url, { ecc: "M", border: 4 }));
+      }
     } finally {
       await host.closeProject();
       await rm(tmpRoot, { recursive: true, force: true });
     }
-  }, 45_000);
+  }, 60_000);
 });

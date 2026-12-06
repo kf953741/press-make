@@ -284,6 +284,12 @@ describe("M11: Procedural 3D (.glb) Prop Workshop & MRAID Playable Ad Single-Fil
       expect(readBack.dataUrl?.startsWith("data:model/gltf-binary;base64,")).toBe(true);
       expect(readBack.glb?.valid).toBe(true);
       expect(readBack.glb?.triangleCount).toBe(adopted.report.triangleCount);
+      const collected = await host.listWorkspaceFiles({
+        projectId: created.project.projectId,
+        projectSessionId: created.projectSessionId,
+        mediaOperations: [{ kind: "model3d", operationId: "hero-ship" }],
+      });
+      expect(collected.find((file) => file.path === adopted.outputPath)?.sourceContentHash).toMatch(/^[a-f0-9]{64}$/);
 
       // 4. Dirty workspace check protects external unpublished edits during adoption
       const snap2 = await host.getProjectState();

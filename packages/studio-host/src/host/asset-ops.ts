@@ -530,7 +530,9 @@ export async function readWorkspaceMediaAssetOp(
     const ops = createRestrictedWorkspaceOps(ctx.canonicalWorkspaceDir);
     let buf: Buffer | null = null;
     try {
-      buf = await ops.readBytes(rel, { maxFileBytes: MAX_GLB_PREVIEW_BYTES });
+      buf = await ops.readBytes(rel, {
+        maxFileBytes: req.allowLargeGlb ? MAX_MODEL3D_FILE_BYTES : MAX_GLB_PREVIEW_BYTES,
+      });
     } catch (err) {
       if (!(err instanceof Error) || !err.message.startsWith("File exceeds read limit (")) {
         throw err;
