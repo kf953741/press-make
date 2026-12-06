@@ -2,10 +2,12 @@ import { mkdir, mkdtemp, readFile, rm, truncate, writeFile } from "node:fs/promi
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AssetsManifestSchema, DesignConstraintsSchema, GameConfigSchema } from "@pressmake/protocol";
 import { computeTrackedSourceDigest, sha256FileStreaming } from "@pressmake/protocol/node";
 import { Three3DEngineAdapter } from "./index.js";
+import { VoxelArenaSim, type SimInput, type VoxelTuningValues } from "../templates/voxel-arena/src/game/sim.js";
+import { VoxelArenaThreeScene } from "../templates/voxel-arena/src/game/threeScene.js";
 
 describe("@pressmake/engine-three-3d — Skyward Drift scaffold, constrained Three.js build & sim propagation", () => {
   let root: string;
@@ -171,5 +173,138 @@ describe("@pressmake/engine-three-3d — Skyward Drift scaffold, constrained Thr
     const bundle = await readFile(path.join(root, "blank-built", "assets", "main.js"), "utf8");
     expect(built.manifest.engineId).toBe("three-3d");
     expect(bundle).toContain("world-art-recipe");
+  });
+
+  it("voxel-arena records every fixed simulation tick and resets timing cleanly across slow-frame restarts", async () => {
+    const noop = () => {};
+    const mockCtx = {
+      fillStyle: "",
+      strokeStyle: "",
+      lineWidth: 1,
+      createLinearGradient: () => ({ addColorStop: noop }),
+      fillRect: noop,
+      beginPath: noop,
+      moveTo: noop,
+      lineTo: noop,
+      closePath: noop,
+      fill: noop,
+      stroke: noop,
+      arc: noop,
+      ellipse: noop,
+    };
+    const makeCanvas = () => ({
+      width: 1280,
+      height: 720,
+      setAttribute: noop,
+      getContext: (kind: string) => (kind === "2d" ? mockCtx : null),
+    });
+    const container = {
+      innerHTML: "",
+      appendChild: noop,
+      clientWidth: 1280,
+      clientHeight: 720,
+    } as unknown as HTMLElement;
+
+    const tuning: VoxelTuningValues = {
+      mechSpeed: 12,
+      fireRate: 3.5,
+      pulseRadius: 9,
+      enemySpeed: 2.6,
+      reducedMotion: false,
+    };
+
+    const recorded: Array<{ tick: number; x: number; z: number }> = [];
+    let currentSim: VoxelArenaSim | null = null;
+    vi.stubGlobal("document", { createElement: () => makeCanvas() });
+    vi.stubGlobal("window", {
+      devicePixelRatio: 1,
+      innerWidth: 1280,
+      innerHeight: 720,
+      addEventListener: noop,
+      requestAnimationFrame: () => 1,
+      cancelAnimationFrame: noop,
+    });
+    vi.stubGlobal("__pmSampleNow", () => {
+      if (!currentSim || currentSim.state.phase !== "playing") return;
+      const { tick, player } = currentSim.state;
+      if (recorded.at(-1)?.tick !== tick) {
+        recorded.push({ tick, x: player.x, z: player.z });
+      }
+    });
+
+    try {
+      const input: SimInput = { left: false, right: false, up: false, down: false, boost: false };
+      const sim = new VoxelArenaSim(tuning, 42);
+      currentSim = sim;
+      const scene = new VoxelArenaThreeScene(container, sim, () => input, noop);
+      try {
+        // Phase A: Cold-start control run under SwiftShader-like slow frames (55ms -> 3 ticks/frame).
+        scene.resetTiming();
+        sim.start();
+        (globalThis as { __pmSampleNow?: () => void }).__pmSampleNow?.();
+        let now = 1000;
+        for (let frame = 0; frame < 10; frame++) {
+          scene.stepFrame(now);
+          now += 55;
+        }
+        const ctrlSamples = recorded.splice(0, recorded.length);
+        expect(ctrlSamples.map((s) => s.tick)).toEqual(Array.from({ length: 29 }, (_, i) => i));
+
+        // Phase B: Input run with non-aligned deltas leaving fractional accumulator residue.
+        input.right = true;
+        input.boost = true;
+        for (const deltaMs of [24, 58, 22, 61, 29, 55, 27, 58]) {
+          now += deltaMs;
+          scene.stepFrame(now);
+        }
+        expect(sim.state.player.x).toBeGreaterThan(1);
+        expect(sim.state.boostCharge).toBeLessThan(0.95);
+
+        // Phase C: Restart with shifted slow-frame cadence (67ms/frame).
+        recorded.length = 0;
+        input.right = false;
+        input.boost = false;
+        scene.resetTiming();
+        sim.restart(42, true);
+        (globalThis as { __pmSampleNow?: () => void }).__pmSampleNow?.();
+
+        let restartNow = now + 180;
+        scene.stepFrame(restartNow);
+        // First frame after resetTiming() must step exactly 1 tick (no leftover accumulator burst).
+        expect(sim.state.tick).toBe(1);
+        for (let frame = 0; frame < 8; frame++) {
+          restartNow += 67;
+          scene.stepFrame(restartNow);
+        }
+        const postRestartSamples = recorded.splice(0, recorded.length);
+        expect(postRestartSamples.map((s) => s.tick)).toEqual(Array.from({ length: 26 }, (_, i) => i));
+
+        const ctrlByTick = new Map(ctrlSamples.map((s) => [s.tick, s]));
+        const matched = postRestartSamples.filter((s) => s.tick >= 8 && s.tick <= 22 && ctrlByTick.has(s.tick));
+        expect(matched.map((s) => s.tick)).toEqual([8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22]);
+        for (const sample of matched) {
+          const baseline = ctrlByTick.get(sample.tick)!;
+          expect(sample.x).toBe(baseline.x);
+          expect(sample.z).toBe(baseline.z);
+        }
+      } finally {
+        scene.dispose();
+      }
+    } finally {
+      vi.unstubAllGlobals();
+    }
+
+    // Also verify voxel-arena scaffolds, validates, and bundles @pressmake/game-sdk cleanly.
+    const engine = new Three3DEngineAdapter();
+    const ws = path.join(root, "voxel-arena-proj");
+    await engine.scaffold(ws, "voxel-arena", "Voxel Arena Slow Frame Test");
+    const val = await engine.validate(ws, { timeoutMs: 30_000 });
+    expect(val.ok, JSON.stringify(val.issues)).toBe(true);
+    const out = path.join(root, "voxel-arena-out");
+    const built = await engine.build(ws, out, { timeoutMs: 30_000 });
+    const bundle = await readFile(path.join(out, "assets", "main.js"), "utf8");
+    expect(built.manifest.engineId).toBe("three-3d");
+    expect(bundle).toContain("__pmSampleNow");
+    expect(bundle).not.toMatch(/(?:from|import\s*\()\s*["'](?:node:|@pressmake\/)/);
   });
 });

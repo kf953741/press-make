@@ -182,6 +182,20 @@ export function actionRecordingEndTick(startTick: number, deliveryTick?: number,
   return Math.max(28, Math.max(startTick, deliveryTick ?? 0) + responseTicks);
 }
 
+export function postRestartRecordingEndTick(
+  afterRestartTick: number,
+  maxControlTick?: number,
+  minTicksAfterClear = 12,
+): number {
+  const safeAfter = Number.isFinite(afterRestartTick) ? Math.max(0, Math.floor(afterRestartTick)) : 0;
+  const desired = Math.max(22, safeAfter + minTicksAfterClear);
+  if (typeof maxControlTick === "number" && Number.isFinite(maxControlTick)) {
+    const safeMax = Math.floor(maxControlTick);
+    if (safeMax >= 22) return Math.min(desired, safeMax);
+  }
+  return desired;
+}
+
 function appendedEvents(before: readonly string[], after: readonly string[]): readonly string[] {
   // The telemetry event list retains a rolling tail. Match its surviving prefix before
   // attributing newly appended events, including a second occurrence of the same event.

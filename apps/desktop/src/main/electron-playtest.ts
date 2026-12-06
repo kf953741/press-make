@@ -28,6 +28,7 @@ import {
   canvasTouchDragTrace,
   type CanvasTouchDrag,
   actionRecordingEndTick,
+  postRestartRecordingEndTick,
   IN_PAGE_CLEAR_RECORDER_FN,
   IN_PAGE_DRAIN_RECORDER_FN,
   IN_PAGE_FIND_LARGEST_CANVAS_RECT_FN,
@@ -1750,6 +1751,7 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
           if (!snapAfterRes.ok) {
             postRestartDrained.violations.push(`post-restart snapshot malformed: ${snapAfterRes.error}`);
           }
+          const maxCtrlTick = ctrlDrained.points.at(-1)?.tick;
           if (snapAfterRestart && snapAfterRestart.phase === "menu") {
             await evalVoid(inputHandle, IN_PAGE_CLEAR_RECORDER_FN, params.signal);
             await triggerRealStart(inputHandle, vp, trace, params.signal);
@@ -1772,7 +1774,12 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
                   `post-restart start changed seed/scene: got (seed=${afterMenuStartRes.snapshot.seed}, scene=${afterMenuStartRes.snapshot.sceneId}), expected (seed=${params.seed}, scene=${params.startSceneId})`,
                 );
               }
-              const reachedRb = await waitForRecordedTick(inputHandle, 22, 3000, params.signal);
+              const reachedRb = await waitForRecordedTick(
+                inputHandle,
+                postRestartRecordingEndTick(afterMenuStartRes.snapshot.tick, maxCtrlTick),
+                3000,
+                params.signal,
+              );
               const drained = await drainRecordedTrajectory(inputHandle, params.signal, gameplayMode);
               tracePt(params.startMs, inputTag, `post-restart trajectory reachedTick=${reachedRb} samples=${drained.points.length}`);
               postRestartDrained = {
@@ -1781,7 +1788,12 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
               };
             }
           } else if (snapAfterRestart && snapAfterRestart.phase === "playing") {
-            const reachedRb = await waitForRecordedTick(inputHandle, 22, 3000, params.signal);
+            const reachedRb = await waitForRecordedTick(
+              inputHandle,
+              postRestartRecordingEndTick(snapAfterRestart.tick, maxCtrlTick),
+              3000,
+              params.signal,
+            );
             const drained = await drainRecordedTrajectory(inputHandle, params.signal, gameplayMode);
             tracePt(params.startMs, inputTag, `post-restart trajectory reachedTick=${reachedRb} samples=${drained.points.length}`);
             postRestartDrained = {

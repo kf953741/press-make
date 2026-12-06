@@ -1,3 +1,4 @@
+import { samplePlaytestSimulationTick } from "@pressmake/game-sdk";
 import assetsManifest from "./assets.manifest.json";
 import configFile from "./config.json";
 import { VoxelArenaAudio } from "./game/audio.js";
@@ -90,6 +91,7 @@ function renderUpgradeChoices(): void {
     btn.innerHTML = `<strong>${up.title}</strong><span>${up.desc}</span>`;
     btn.addEventListener("click", () => {
       audio.unlock();
+      threeScene.resetTiming();
       handleEvents(sim.selectUpgrade(up.id));
     });
     upgradeListEl.appendChild(btn);
@@ -125,21 +127,29 @@ function hudRaf(): void {
 }
 window.requestAnimationFrame(hudRaf);
 
-document.getElementById("btn-start")!.addEventListener("click", (e) => {
-  (e.currentTarget as HTMLElement | null)?.blur();
-  audio.unlock();
-  handleEvents(sim.start());
-});
-
-const doRestart = () => {
-  (document.activeElement as HTMLElement | null)?.blur?.();
-  audio.unlock();
+function clearInputs(): void {
   input.left = false;
   input.right = false;
   input.up = false;
   input.down = false;
   input.boost = false;
+}
+
+document.getElementById("btn-start")!.addEventListener("click", (e) => {
+  (e.currentTarget as HTMLElement | null)?.blur();
+  audio.unlock();
+  threeScene.resetTiming();
+  handleEvents(sim.start());
+  samplePlaytestSimulationTick();
+});
+
+const doRestart = () => {
+  (document.activeElement as HTMLElement | null)?.blur?.();
+  audio.unlock();
+  clearInputs();
+  threeScene.resetTiming();
   handleEvents(sim.restart(sim.state.seed, true));
+  samplePlaytestSimulationTick();
 };
 document.getElementById("btn-restart")!.addEventListener("click", doRestart);
 document.getElementById("btn-hud-restart")!.addEventListener("click", doRestart);
@@ -154,13 +164,21 @@ window.addEventListener("keydown", (e) => {
     e.preventDefault();
     input.boost = true;
     if (sim.state.phase === "menu") {
+      threeScene.resetTiming();
       handleEvents(sim.start());
+      samplePlaytestSimulationTick();
     }
   }
   if (e.code === "KeyR" && sim.state.phase !== "menu") doRestart();
   if (sim.state.phase === "upgrade") {
-    if (e.key === "1" && sim.upgrades[0]) handleEvents(sim.selectUpgrade(sim.upgrades[0].id));
-    if (e.key === "2" && sim.upgrades[1]) handleEvents(sim.selectUpgrade(sim.upgrades[1].id));
+    if (e.key === "1" && sim.upgrades[0]) {
+      threeScene.resetTiming();
+      handleEvents(sim.selectUpgrade(sim.upgrades[0].id));
+    }
+    if (e.key === "2" && sim.upgrades[1]) {
+      threeScene.resetTiming();
+      handleEvents(sim.selectUpgrade(sim.upgrades[1].id));
+    }
   }
 });
 
@@ -197,13 +215,7 @@ bindTouch("touch-up", "up");
 bindTouch("touch-down", "down");
 bindTouch("touch-boost", "boost");
 
-window.addEventListener("blur", () => {
-  input.left = false;
-  input.right = false;
-  input.up = false;
-  input.down = false;
-  input.boost = false;
-});
+window.addEventListener("blur", clearInputs);
 window.addEventListener("resize", () => syncUI());
 syncUI();
 
@@ -215,15 +227,14 @@ initDormantPreviewBridge({
   applyObjectPatch: (objectId, patch, meta) => threeScene.applyObjectPatch(objectId, patch, meta),
   pickAtNormalized: (nx, ny) => threeScene.pickAtNormalized(nx, ny),
   setSelectedObjectId: (objectId) => threeScene.setSelectedObjectId(objectId),
-  clearInputs: () => {
-    input.left = false;
-    input.right = false;
-    input.up = false;
-    input.down = false;
-    input.boost = false;
-  },
+  clearInputs,
   suspendAudio: () => audio.suspendAll(),
-  restartRun: (seed, autoPlay = true) => handleEvents(sim.restart(seed ?? sim.state.seed, autoPlay)),
+  restartRun: (seed, autoPlay = true) => {
+    clearInputs();
+    threeScene.resetTiming();
+    handleEvents(sim.restart(seed ?? sim.state.seed, autoPlay));
+    if (autoPlay) samplePlaytestSimulationTick();
+  },
 });
 
 declare global {
@@ -284,6 +295,8 @@ window.__PRESSMAKE__ = {
     };
   },
   reset(seed?: number) {
+    clearInputs();
+    threeScene.resetTiming();
     handleEvents(sim.restart(seed ?? initialSeed, false));
   },
   step(ticks: number, simInput?: Partial<SimInput>) {
@@ -298,6 +311,7 @@ window.__PRESSMAKE__ = {
     for (let i = 0; i < count; i++) {
       const evs = sim.step(merged);
       if (evs.length) handleEvents(evs);
+      samplePlaytestSimulationTick();
     }
     syncUI();
   },

@@ -293,6 +293,21 @@ describe("M9 — Multi-Genre Curated Playable Template Gallery", () => {
         expect(evidence.verificationLevel).toBe("gameplay_verified");
         expect(failures).toEqual([]);
 
+        if (target.skeletonId === "voxel-arena") {
+          for (const viewportId of ["desktop", "mobile"]) {
+            const assertion = (id: string) => evidence.assertions.find(a => a.viewportId === viewportId && a.id === id);
+            const movement = assertion("real_input_moves_player");
+            const restart = assertion("restart_resets_state_cleanly");
+            for (const result of [movement, restart]) {
+              expect(result?.passed).toBe(true);
+              const matches = /matchedDistinct=(\d+)/.exec(result?.message ?? "");
+              expect(Number(matches?.[1]), `${viewportId} ${result?.id}: ${result?.message}`).toBeGreaterThanOrEqual(8);
+            }
+            const distance = /movedDist=([\d.]+)/.exec(restart?.message ?? "");
+            expect(Number(distance?.[1])).toBeGreaterThan(20);
+          }
+        }
+
         if (target.skeletonId === "reedlight-post") {
           if (process.platform === "linux" && process.env.CI === "true" && process.env.PRESSMAKE_REQUIRE_HARDWARE_3D !== "1") {
             expect(evidence.environments).toEqual(["desktop", "mobile"].map(viewportId => expect.objectContaining({

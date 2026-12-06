@@ -1,4 +1,5 @@
 import * as THREE from "three";
+import { samplePlaytestSimulationTick } from "@pressmake/game-sdk";
 import {
   bindSceneLiveArtRecipe,
   type LiveArtRecipeBinding,
@@ -94,7 +95,7 @@ export class VoxelArenaThreeScene {
   private heroTextureLoaded = false;
   private ready = false;
   private accumSec = 0;
-  private lastTs = 0;
+  private lastTs: number | null = null;
   private rafId = 0;
 
   constructor(
@@ -114,9 +115,13 @@ export class VoxelArenaThreeScene {
     this.handleResize();
     window.addEventListener("resize", () => this.handleResize());
     this.ready = true;
-    this.lastTs = performance.now();
     this.renderFrame();
     this.rafId = window.requestAnimationFrame((t) => this.loop(t));
+  }
+
+  resetTiming(): void {
+    this.accumSec = 0;
+    this.lastTs = null;
   }
 
   private initRenderer(): void {
@@ -307,18 +312,27 @@ export class VoxelArenaThreeScene {
   }
 
   private loop(now: number): void {
-    const dt = Math.min(0.05, Math.max(0, (now - this.lastTs) / 1000));
+    this.stepFrame(now);
+    this.rafId = window.requestAnimationFrame((t) => this.loop(t));
+  }
+
+  stepFrame(now: number): void {
+    const dt = this.lastTs === null
+      ? 1 / 60
+      : Math.min(0.05, Math.max(0, (now - this.lastTs) / 1000));
     this.lastTs = now;
     if (this.sim.state.phase === "playing") {
       this.accumSec += dt;
-      while (this.accumSec >= 1 / 60) {
+      while (this.accumSec >= 1 / 60 && this.sim.state.phase === "playing") {
         this.accumSec -= 1 / 60;
         const evs = this.sim.step(this.readInput());
         if (evs.length > 0) this.onEvents(evs);
+        samplePlaytestSimulationTick();
       }
+    } else {
+      this.accumSec = 0;
     }
     this.renderFrame();
-    this.rafId = window.requestAnimationFrame((t) => this.loop(t));
   }
 
   private syncTransforms(): void {

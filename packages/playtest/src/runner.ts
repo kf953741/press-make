@@ -42,6 +42,7 @@ import {
   canvasTouchDragTrace,
   type CanvasTouchDrag,
   actionRecordingEndTick,
+  postRestartRecordingEndTick,
   IN_PAGE_ARM_INPUT_DELIVERY_FN,
   IN_PAGE_CLEAR_RECORDER_FN,
   IN_PAGE_DRAIN_RECORDER_FN,
@@ -1587,6 +1588,8 @@ export class PlaywrightPlaytestRunner {
           }
           // If restart returns to menu, re-enter playing via the real Start control so post-restart
           // dynamics and seed/scene binding are ALWAYS verified (never skipped!)
+          const maxCtrlTick = ctrlDrained.points.at(-1)?.tick;
+          const postRestartTimeoutMs = params.softwareWebgl ? 5000 : 3000;
           if (snapAfterRestart && snapAfterRestart.phase === "menu") {
             await page.evaluate(IN_PAGE_CLEAR_RECORDER_FN);
             await triggerRealStart(inputContext, page, vp, trace);
@@ -1609,7 +1612,11 @@ export class PlaywrightPlaytestRunner {
                   `post-restart start changed seed/scene: got (seed=${afterMenuStartRes.snapshot.seed}, scene=${afterMenuStartRes.snapshot.sceneId}), expected (seed=${params.seed}, scene=${params.startSceneId})`,
                 );
               }
-              await waitForRecordedTick(page, 22, 3000);
+              await waitForRecordedTick(
+                page,
+                postRestartRecordingEndTick(afterMenuStartRes.snapshot.tick, maxCtrlTick),
+                postRestartTimeoutMs,
+              );
               const drained = await drainRecordedTrajectory(page, gameplayMode);
               postRestartDrained = {
                 points: drained.points,
@@ -1617,7 +1624,11 @@ export class PlaywrightPlaytestRunner {
               };
             }
           } else if (snapAfterRestart && snapAfterRestart.phase === "playing") {
-            await waitForRecordedTick(page, 22, 3000);
+            await waitForRecordedTick(
+              page,
+              postRestartRecordingEndTick(snapAfterRestart.tick, maxCtrlTick),
+              postRestartTimeoutMs,
+            );
             const drained = await drainRecordedTrajectory(page, gameplayMode);
             postRestartDrained = {
               points: drained.points,

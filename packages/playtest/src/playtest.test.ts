@@ -21,6 +21,7 @@ import {
   evaluateSameTickDifferential,
   executeGameSelfTests,
   parseGameSelfTestsResult,
+  postRestartRecordingEndTick,
   recoverGenericControlCoverage,
   missingRequiredMetrics,
   parseDrainedTrajectory,
@@ -1785,6 +1786,89 @@ describe("@pressmake/playtest — exact same-tick differential, WS egress block,
     const capture = runInNewContext(IN_PAGE_DRAIN_RECORDER_FN, vm);
     expect(capture.samples.map((sample: { tick: number }) => sample.tick)).toEqual([0, 1, 2, 3]);
     expect(capture.errors).toEqual([]);
+  });
+
+  it("keeps exact-tick restart gating strict for out-of-phase slow frames while per-tick sampling and extended windows match cleanly", () => {
+    expect(postRestartRecordingEndTick(5, 90)).toBe(22);
+    expect(postRestartRecordingEndTick(18, 90)).toBe(30);
+    expect(postRestartRecordingEndTick(18, 26)).toBe(26);
+    expect(postRestartRecordingEndTick(2, 15)).toBe(22);
+
+    const makeSnap = (tick: number, playerX = 0, boostCharge = 1) => ({
+      schemaVersion: 1 as const,
+      phase: "playing" as const,
+      sceneId: "voxel-bastion",
+      seed: 42,
+      tick,
+      metrics: {
+        score: 0,
+        hull: 3,
+        maxHull: 3,
+        ringsPassed: 0,
+        playerX,
+        playerY: 104,
+        boostCharge,
+        upgradeCount: 0,
+      },
+      recentEvents: ["game_start"],
+      objects: [],
+    });
+
+    const inStart = makeSnap(1, 0, 1);
+    const inEnd = makeSnap(36, 96, 0.25);
+    const afterRestart = makeSnap(5, 0, 1);
+
+    // Out-of-phase stride-3 slow-frame trajectories only overlap at 1 tick >= 8 (tick 12) -> must still fail!
+    const sparseCtrl = parseDrainedTrajectory([0, 3, 6, 9, 12, 15, 18, 21, 24].map((t) => makeSnap(t)), [], "action");
+    const sparsePost = parseDrainedTrajectory([5, 8, 12, 16, 19, 22].map((t) => makeSnap(t)), [], "action");
+    const sparseResult = evaluateRestartCleanliness(
+      inStart,
+      inEnd,
+      afterRestart,
+      sparseCtrl.points,
+      sparsePost,
+      42,
+      "voxel-bastion",
+      "action",
+    );
+    expect(sparseResult.ok).toBe(false);
+    expect(sparseResult.reason).toContain("matchedDistinct=1");
+
+    // Recording each fixed simulation step via __pmSampleNow under 3-ticks-per-frame cadence yields dense exact matches.
+    const recordSlowRun = (frameStepCounts: number[]) => {
+      let tick = 0;
+      const hooks = {
+        __PRESSMAKE__: { getSnapshot: () => makeSnap(tick) },
+        requestAnimationFrame: vi.fn(),
+        __pmSampleNow: undefined as (() => void) | undefined,
+      };
+      const vm = { window: hooks, structuredClone };
+      runInNewContext(inPageInstallRecorder("action"), vm);
+      hooks.__pmSampleNow?.();
+      for (const steps of frameStepCounts) {
+        for (let i = 0; i < steps; i++) {
+          tick += 1;
+          hooks.__pmSampleNow?.();
+        }
+      }
+      const capture = runInNewContext(IN_PAGE_DRAIN_RECORDER_FN, vm);
+      return parseDrainedTrajectory(capture.samples, capture.errors, "action");
+    };
+
+    const denseCtrl = recordSlowRun([3, 3, 3, 3, 3, 3, 3, 3, 3]); // ticks 0..27
+    const densePost = recordSlowRun([1, 3, 3, 3, 3, 3, 3, 3]); // ticks 0..22 (shifted cadence)
+    const denseResult = evaluateRestartCleanliness(
+      inStart,
+      inEnd,
+      afterRestart,
+      denseCtrl.points,
+      densePost,
+      42,
+      "voxel-bastion",
+      "action",
+    );
+    expect(denseResult.ok).toBe(true);
+    expect(denseResult.detail).toContain("matchedDistinct=15");
   });
 
   it("recovers a generic-interactive sampling gap only with an agreeing independent exact-tick control", async () => {
