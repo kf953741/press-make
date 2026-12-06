@@ -917,6 +917,16 @@ describe("deploy/pressmake-cloud streaming client", () => {
         return;
       }
 
+      if (req.method === "GET" && url.pathname === CLOUD_API_ROUTES.projectDetail("taken-down-err")) {
+        sendJson(res, 451, cloudFail("RELEASE_TAKEN_DOWN", "Removed for policy violation"));
+        return;
+      }
+
+      if (req.method === "GET" && url.pathname === CLOUD_API_ROUTES.projectDetail("hidden-err")) {
+        sendJson(res, 423, cloudFail("RELEASE_HIDDEN", "Hidden pending safety review"));
+        return;
+      }
+
       if (req.method === "GET" && url.pathname === CLOUD_API_ROUTES.projectDetail("missing-game")) {
         sendJson(res, 404, cloudFail("PROJECT_NOT_FOUND", `No project for Bearer ${token}`));
         return;
@@ -1126,6 +1136,22 @@ describe("deploy/pressmake-cloud streaming client", () => {
       slug: "taken-down-game",
       status: "taken_down",
       message: "Removed by moderation",
+    });
+
+    const takenDownErr = await resolveCloudProject({ portalOrigin: origin, slug: "taken-down-err" });
+    expect(takenDownErr).toEqual({
+      available: false,
+      slug: "taken-down-err",
+      status: "taken_down",
+      message: "Removed for policy violation",
+    });
+
+    const hiddenErr = await resolveCloudProject({ portalOrigin: origin, slug: "hidden-err" });
+    expect(hiddenErr).toEqual({
+      available: false,
+      slug: "hidden-err",
+      status: "hidden_under_review",
+      message: "Hidden pending safety review",
     });
 
     let notFoundErr: unknown;

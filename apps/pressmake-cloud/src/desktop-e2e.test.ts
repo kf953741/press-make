@@ -13,7 +13,7 @@
 
 import { execFile } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import os from "node:os";
@@ -40,22 +40,30 @@ import {
   type CloudProjectResolveResponse,
   type CloudReleasePlayResponse,
   type CloudRemixBundleManifest,
+  type CloudRemixImportProgressEvent,
   type CloudUploadProgressEvent,
 } from "@pressmake/cloud-contract";
 import {
   PressMakeCloudApiError,
   exchangeDesktopAuthCode,
   fetchCloudCommunityFeed,
+  fetchCloudRemixBundle,
   listMyReleases,
   logoutCloudSession,
   publishArtifactToPressMakeCloud,
   recordCloudReleaseView,
   renderCloudPlayQrSvg,
+  resolveCloudProject,
   toggleCloudReleaseLike,
   unpublishRelease,
   updateRelease,
   verifySession,
 } from "../../../packages/studio-host/src/deploy/pressmake-cloud.js";
+import {
+  CLOUD_REMIX_ATTRIBUTION_FILENAME,
+  importCloudRemixProject,
+  readWorkspaceRemixAttribution,
+} from "../../desktop/src/main/cloud-remix-import.js";
 import type { ExecutionContext } from "./cf-types.js";
 import type { CloudGitHubProfile, CloudWorkerEnv } from "./env.js";
 import { createCloudWorker } from "./index.js";
@@ -2027,4 +2035,523 @@ describe("PressMake Cloud Phase 1.5 real HTTP cross-layer integration (2A <-> 2B
     expect(blockedProj.text()).not.toContain("Wire Quest");
     expect(blockedProj.text()).not.toContain(v1.releaseId);
   });
+
+  it("runs full Wave 3 cross-layer loopback E2E: v1 HD OG -> v2 in-place update & 409 conflict -> Desktop zero-execution Remix import & authoritative attribution republish -> fail-closed 451 takedown", async () => {
+    const cloud = await mountRealCloudWorkerOverHttp();
+    const creator = await signInDesktopViaGitHub(cloud, "gh-oauth-code-creator", 45131);
+    const remixer = await signInDesktopViaGitHub(cloud, "gh-oauth-code-rival", 45132);
+
+    const coverDir = await makeTempDir("pm-w3-cover-");
+    const v1CoverPng = makeValidPngBuffer(1280, 720, [24, 58, 96, 255]);
+    const v2CoverPng = makeValidPngBuffer(1280, 720, [14, 92, 84, 255]);
+    const remixCoverPng = makeValidPngBuffer(1280, 720, [96, 52, 28, 255]);
+    const v1CoverPath = path.join(coverDir, "v1-hd.png");
+    const v2CoverPath = path.join(coverDir, "v2-hd.png");
+    const remixCoverPath = path.join(coverDir, "remix-hd.png");
+    await writeFile(v1CoverPath, v1CoverPng);
+    await writeFile(v2CoverPath, v2CoverPng);
+    await writeFile(remixCoverPath, remixCoverPng);
+
+    // =========================================================================
+    // 1. Publish v1 via StudioHost (allowRemix: true + 1280x720 HD 16:9 cover)
+    // =========================================================================
+    const v1Dir = await makeTempDir("pm-w3-v1-");
+    await mkdir(path.join(v1Dir, "src"), { recursive: true });
+    await mkdir(path.join(v1Dir, "assets"), { recursive: true });
+    const v1Html = Buffer.from(
+      '<!doctype html><html><head><meta charset="utf-8"><title>Neon Harbor V1</title><link rel="stylesheet" href="./assets/theme.css"></head><body><h1>Neon Harbor V1</h1><script src="./src/main.js"></script></body></html>',
+      "utf8",
+    );
+    const v1Js = Buffer.from('export const version = "v1";\nconsole.log("Neon Harbor V1");\n', "utf8");
+    const v1Css = Buffer.from("body { margin: 0; background: #0d1117; color: #f5f5f7; }\n", "utf8");
+    const v1Level = Buffer.from(JSON.stringify({ version: 1, gravity: 9.8 }), "utf8");
+    await writeFile(path.join(v1Dir, "index.html"), v1Html);
+    await writeFile(path.join(v1Dir, "src", "main.js"), v1Js);
+    await writeFile(path.join(v1Dir, "assets", "theme.css"), v1Css);
+    await writeFile(path.join(v1Dir, "assets", "level.json"), v1Level);
+
+    const projectKey = "proj_wave3_neon_harbor";
+    const projectSlug = "neon-harbor";
+
+    const pubV1 = await publishArtifactToPressMakeCloud({
+      portalOrigin: cloud.portalOrigin,
+      accessToken: creator.accessToken,
+      publishOpId: "w3-e2e-publish-v1-op-001",
+      projectId: projectKey,
+      revision: 1,
+      filesDir: v1Dir,
+      engineId: "phaser-2d",
+      servingProfile: "standard-static",
+      entry: "index.html",
+      coverImagePath: v1CoverPath,
+      metadata: {
+        title: "Neon Harbor V1",
+        description: "Cozy coastal arcade prototype with HD cover and opt-in Remix",
+        tags: ["arcade", "coastal"],
+        visibility: "public",
+        projectKey,
+        projectSlug,
+        revisionNumber: 1,
+        allowRemix: true,
+      },
+    });
+
+    const v1 = pubV1.release;
+    expect(pubV1.coverUploaded).toBe(true);
+    expect(v1.projectSlug).toBe(projectSlug);
+    expect(v1.projectUrl).toBe(`${cloud.portalOrigin}/p/${projectSlug}`);
+    expect(v1.allowRemix).toBe(true);
+    expect(v1.coverWidth).toBe(1280);
+    expect(v1.coverHeight).toBe(720);
+
+    // Verify SSR OG 16:9 tags on BOTH /p/:slug AND /g/:v1
+    const v1ProjectPage = await rawHttpRequest({
+      port: cloud.port,
+      hostHeader: cloud.portalHost,
+      method: "GET",
+      path: CLOUD_API_ROUTES.portalProject(projectSlug),
+    });
+    expect(v1ProjectPage.status).toBe(200);
+    expect(v1ProjectPage.headers["x-robots-tag"]).toBeUndefined();
+    const v1ProjectHtml = v1ProjectPage.text();
+    expect(v1ProjectHtml).toContain(`<meta property="og:image" content="${v1.coverUrl}" />`);
+    expect(v1ProjectHtml).toContain('<meta property="og:image:width" content="1280" />');
+    expect(v1ProjectHtml).toContain('<meta property="og:image:height" content="720" />');
+    expect(v1ProjectHtml).toContain('<meta name="twitter:card" content="summary_large_image" />');
+    expect(v1ProjectHtml).toContain("Neon Harbor V1");
+
+    const v1ReleasePage = await rawHttpRequest({
+      port: cloud.port,
+      hostHeader: cloud.portalHost,
+      method: "GET",
+      path: CLOUD_API_ROUTES.portalPlay(v1.releaseId),
+    });
+    expect(v1ReleasePage.status).toBe(200);
+    expect(v1ReleasePage.headers["x-robots-tag"]).toBeUndefined();
+    const v1ReleaseHtml = v1ReleasePage.text();
+    expect(v1ReleaseHtml).toContain(`<meta property="og:image" content="${v1.coverUrl}" />`);
+    expect(v1ReleaseHtml).toContain('<meta property="og:image:width" content="1280" />');
+    expect(v1ReleaseHtml).toContain('<meta property="og:image:height" content="720" />');
+    expect(v1ReleaseHtml).toContain('<meta name="twitter:card" content="summary_large_image" />');
+
+    // Sanity-check unlisted boundary: zero OG tags and strict noindex on /p/:slug & /g/:id
+    const pubUnlisted = await publishArtifactToPressMakeCloud({
+      portalOrigin: cloud.portalOrigin,
+      accessToken: creator.accessToken,
+      publishOpId: "w3-e2e-publish-unlisted-001",
+      projectId: "proj_wave3_secret_vault",
+      revision: 1,
+      filesDir: v1Dir,
+      engineId: "phaser-2d",
+      servingProfile: "standard-static",
+      entry: "index.html",
+      coverImagePath: v1CoverPath,
+      metadata: {
+        title: "Secret Vault Prototype",
+        description: "Unlisted link-only build",
+        tags: ["private"],
+        visibility: "unlisted",
+        projectKey: "proj_wave3_secret_vault",
+        projectSlug: "secret-vault-proto",
+        revisionNumber: 1,
+        allowRemix: false,
+      },
+    });
+    const unlistedProjPage = await rawHttpRequest({
+      port: cloud.port,
+      hostHeader: cloud.portalHost,
+      method: "GET",
+      path: CLOUD_API_ROUTES.portalProject("secret-vault-proto"),
+    });
+    expect(unlistedProjPage.status).toBe(200);
+    expect(unlistedProjPage.headers["x-robots-tag"]).toBe("noindex, nofollow");
+    expect(unlistedProjPage.text()).toContain('<meta name="robots" content="noindex, nofollow" />');
+    expect(unlistedProjPage.text()).not.toContain('property="og:image"');
+    expect(unlistedProjPage.text()).not.toContain('property="og:title"');
+    expect(pubUnlisted.release.visibility).toBe("unlisted");
+
+    // =========================================================================
+    // 2. Same projectKey in-place update to v2 + immutable /g/<v1> + feed dedupe + 409 conflict
+    // =========================================================================
+    cloud.clock.advanceMs(5_000);
+    const v2Dir = await makeTempDir("pm-w3-v2-");
+    await mkdir(path.join(v2Dir, "src"), { recursive: true });
+    await mkdir(path.join(v2Dir, "assets"), { recursive: true });
+    const v2Html = Buffer.from(
+      '<!doctype html><html><head><meta charset="utf-8"><title>Neon Harbor V2</title><link rel="stylesheet" href="./assets/theme.css"></head><body><h1>Neon Harbor V2</h1><script src="./src/main.js"></script></body></html>',
+      "utf8",
+    );
+    const v2Js = Buffer.from('export const version = "v2";\nconsole.log("Neon Harbor V2");\n', "utf8");
+    const v2Css = Buffer.from("body { margin: 0; background: #101720; color: #f5f5f7; }\n", "utf8");
+    const v2Level = Buffer.from(JSON.stringify({ version: 2, gravity: 10.2, waves: 5 }), "utf8");
+    // Include a whitelisted .glb 3D model AND a non-whitelisted .wasm file in v2
+    // so we verify both 3D asset transfer and 17-extension Remix allowlist omission.
+    const v2Glb = makeSampleGlbBuffer(4096);
+    const v2Wasm = Buffer.from([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
+    await writeFile(path.join(v2Dir, "index.html"), v2Html);
+    await writeFile(path.join(v2Dir, "src", "main.js"), v2Js);
+    await writeFile(path.join(v2Dir, "assets", "theme.css"), v2Css);
+    await writeFile(path.join(v2Dir, "assets", "level.json"), v2Level);
+    await writeFile(path.join(v2Dir, "assets", "lighthouse.glb"), v2Glb);
+    await writeFile(path.join(v2Dir, "assets", "meshopt.wasm"), v2Wasm);
+
+    const pubV2 = await publishArtifactToPressMakeCloud({
+      portalOrigin: cloud.portalOrigin,
+      accessToken: creator.accessToken,
+      publishOpId: "w3-e2e-publish-v2-op-002",
+      projectId: projectKey,
+      revision: 2,
+      filesDir: v2Dir,
+      engineId: "three-3d",
+      servingProfile: "standard-static",
+      entry: "index.html",
+      coverImagePath: v2CoverPath,
+      metadata: {
+        title: "Neon Harbor V2",
+        description: "Updated wave physics and twilight lighting",
+        tags: ["arcade", "3d"],
+        visibility: "public",
+        projectKey,
+        expectedLatestReleaseId: v1.releaseId,
+        revisionNumber: 2,
+        allowRemix: true,
+      },
+    });
+
+    const v2 = pubV2.release;
+    expect(v2.releaseId).not.toBe(v1.releaseId);
+    expect(v2.projectSlug).toBe(projectSlug);
+    expect(v2.projectUrl).toBe(v1.projectUrl);
+    expect(v2.previousReleaseId).toBe(v1.releaseId);
+    expect(v2.allowRemix).toBe(true);
+
+    // /p/:slug atomically switches to v2 (API & SSR)
+    const resolvedV2 = await resolveCloudProject({
+      portalOrigin: cloud.portalOrigin,
+      slug: projectSlug,
+    });
+    expect(resolvedV2.available).toBe(true);
+    if (resolvedV2.available) {
+      expect(resolvedV2.project.slug).toBe(projectSlug);
+      expect(resolvedV2.project.latestReleaseId).toBe(v2.releaseId);
+      expect(resolvedV2.project.latestRevisionNumber).toBe(2);
+      expect(resolvedV2.project.releaseCount).toBe(2);
+      expect(resolvedV2.release.releaseId).toBe(v2.releaseId);
+      expect(resolvedV2.release.title).toBe("Neon Harbor V2");
+      expect(resolvedV2.remixEndpoint).toBe(CLOUD_API_ROUTES.releaseRemixBundle(v2.releaseId));
+    }
+
+    const v2ProjectPage = await rawHttpRequest({
+      port: cloud.port,
+      hostHeader: cloud.portalHost,
+      method: "GET",
+      path: CLOUD_API_ROUTES.portalProject(projectSlug),
+    });
+    expect(v2ProjectPage.status).toBe(200);
+    const v2ProjectHtml = v2ProjectPage.text();
+    expect(v2ProjectHtml).toContain("Neon Harbor V2");
+    expect(v2ProjectHtml).toContain(v2.releaseId);
+    expect(v2ProjectHtml).toContain(`<meta property="og:image" content="${v2.coverUrl}" />`);
+    expect(v2ProjectHtml).toContain('<meta property="og:image:width" content="1280" />');
+    expect(v2ProjectHtml).toContain('<meta property="og:image:height" content="720" />');
+
+    // /g/<v1> and g-<v1>.bigsmart.cc remain immutable & playable alongside v2
+    const v1ImmutablePortal = await rawHttpRequest({
+      port: cloud.port,
+      hostHeader: cloud.portalHost,
+      method: "GET",
+      path: CLOUD_API_ROUTES.portalPlay(v1.releaseId),
+    });
+    expect(v1ImmutablePortal.status).toBe(200);
+    expect(v1ImmutablePortal.text()).toContain("Neon Harbor V1");
+    expect(v1ImmutablePortal.text()).toContain(`g-${v1.releaseId}.bigsmart.cc`);
+
+    const v1SandboxHtml = await rawHttpRequest({
+      port: cloud.port,
+      hostHeader: `g-${v1.releaseId}.bigsmart.cc`,
+      method: "GET",
+      path: "/index.html",
+    });
+    expect(v1SandboxHtml.status).toBe(200);
+    expect(v1SandboxHtml.body.equals(v1Html)).toBe(true);
+
+    const v2SandboxHtml = await rawHttpRequest({
+      port: cloud.port,
+      hostHeader: `g-${v2.releaseId}.bigsmart.cc`,
+      method: "GET",
+      path: "/index.html",
+    });
+    expect(v2SandboxHtml.status).toBe(200);
+    expect(v2SandboxHtml.body.equals(v2Html)).toBe(true);
+
+    // Public plaza deduplicates by project: ONLY v2 card appears (never both v1 & v2)
+    const feedAfterV2 = await fetchCloudCommunityFeed({
+      portalOrigin: cloud.portalOrigin,
+      limit: 20,
+    });
+    const neonHarborCards = feedAfterV2.items.filter(
+      (item) => item.projectSlug === projectSlug || item.title.startsWith("Neon Harbor"),
+    );
+    expect(neonHarborCards).toHaveLength(1);
+    expect(neonHarborCards[0]?.releaseId).toBe(v2.releaseId);
+    expect(neonHarborCards[0]?.title).toBe("Neon Harbor V2");
+    expect(neonHarborCards[0]?.allowRemix).toBe(true);
+    expect(feedAfterV2.items.some((item) => item.releaseId === v1.releaseId)).toBe(false);
+    expect(feedAfterV2.items.some((item) => item.releaseId === pubUnlisted.release.releaseId)).toBe(false);
+
+    // Stale expectedLatestReleaseId (= v1) MUST fail with HTTP 409 REVISION_CONFLICT
+    let conflictErr: unknown;
+    try {
+      await publishArtifactToPressMakeCloud({
+        portalOrigin: cloud.portalOrigin,
+        accessToken: creator.accessToken,
+        publishOpId: "w3-e2e-publish-stale-conflict-003",
+        projectId: projectKey,
+        revision: 3,
+        filesDir: v2Dir,
+        engineId: "three-3d",
+        servingProfile: "standard-static",
+        entry: "index.html",
+        metadata: {
+          title: "Neon Harbor Stale Write",
+          description: "Should be rejected by optimistic lock",
+          tags: ["arcade"],
+          visibility: "public",
+          projectKey,
+          expectedLatestReleaseId: v1.releaseId,
+          revisionNumber: 3,
+          allowRemix: true,
+        },
+      });
+    } catch (err) {
+      conflictErr = err;
+    }
+    expect(conflictErr).toBeInstanceOf(PressMakeCloudApiError);
+    expect((conflictErr as PressMakeCloudApiError).status).toBe(409);
+    expect((conflictErr as PressMakeCloudApiError).code).toBe("REVISION_CONFLICT");
+
+    // =========================================================================
+    // 3. Desktop zero-execution Remix importer -> .pressmake/remix-attribution.json
+    //    -> Creator #2 republishes -> Cloud authoritatively writes original attribution
+    // =========================================================================
+    const fetchedBundle = await fetchCloudRemixBundle({
+      portalOrigin: cloud.portalOrigin,
+      releaseId: v2.releaseId,
+      accessToken: remixer.accessToken,
+    });
+    expect(fetchedBundle.sourceReleaseId).toBe(v2.releaseId);
+    expect(fetchedBundle.files.map((f) => f.path).sort()).toEqual([
+      "assets/level.json",
+      "assets/lighthouse.glb",
+      "assets/theme.css",
+      "index.html",
+      "src/main.js",
+    ]);
+    // Verify 17-extension allowlist skipped non-whitelisted .wasm cleanly
+    expect(fetchedBundle.omittedPaths).toEqual(["assets/meshopt.wasm"]);
+
+    const managedProjectsRoot = await makeTempDir("pm-w3-managed-");
+    const remixProgress: CloudRemixImportProgressEvent[] = [];
+    const imported = await importCloudRemixProject({
+      remixOpId: "w3-e2e-remix-import-001",
+      releaseId: v2.releaseId,
+      projectName: "Neon Harbor Twilight Remix",
+      portalOrigin: cloud.portalOrigin,
+      accessToken: remixer.accessToken,
+      managedProjectsRoot,
+      onProgress: (ev) => remixProgress.push(ev),
+    });
+
+    expect(imported.ok).toBe(true);
+    expect(imported.projectName).toBe("Neon Harbor Twilight Remix");
+    expect(imported.importedFiles).toBe(5);
+    expect(imported.skippedPaths).toEqual(["assets/meshopt.wasm"]);
+    expect(imported.attribution.remixedFromReleaseId).toBe(v2.releaseId);
+    expect(imported.attribution.remixedFromAuthorHandle).toBe("studio-creator");
+    expect(imported.attribution.remixedFromTitle).toBe("Neon Harbor V2");
+    expect(imported.attribution.remixedFromProjectSlug).toBe(projectSlug);
+
+    const remixStages = new Set(remixProgress.map((ev) => ev.stage));
+    expect(remixStages.has("fetching_manifest")).toBe(true);
+    expect(remixStages.has("validating_bundle")).toBe(true);
+    expect(remixStages.has("downloading_files")).toBe(true);
+    expect(remixStages.has("writing_project")).toBe(true);
+    expect(remixProgress[remixProgress.length - 1]?.stage).toBe("done");
+
+    // Verify static files on disk match v2 byte-for-byte, and omitted .wasm was NEVER written
+    expect((await readFile(path.join(imported.workspaceDir, "index.html"))).equals(v2Html)).toBe(true);
+    expect((await readFile(path.join(imported.workspaceDir, "src", "main.js"))).equals(v2Js)).toBe(true);
+    expect((await readFile(path.join(imported.workspaceDir, "assets", "theme.css"))).equals(v2Css)).toBe(true);
+    expect((await readFile(path.join(imported.workspaceDir, "assets", "level.json"))).equals(v2Level)).toBe(true);
+    expect((await readFile(path.join(imported.workspaceDir, "assets", "lighthouse.glb"))).equals(v2Glb)).toBe(true);
+    await expect(readFile(path.join(imported.workspaceDir, "assets", "meshopt.wasm"))).rejects.toMatchObject({
+      code: "ENOENT",
+    });
+
+    // Verify `.pressmake/remix-attribution.json` both raw and through Desktop reader
+    const rawAttrJson = JSON.parse(
+      await readFile(
+        path.join(imported.workspaceDir, ".pressmake", CLOUD_REMIX_ATTRIBUTION_FILENAME),
+        "utf8",
+      ),
+    ) as Record<string, unknown>;
+    expect(rawAttrJson.remixedFromReleaseId).toBe(v2.releaseId);
+    expect(rawAttrJson.remixedFromAuthorHandle).toBe("studio-creator");
+    expect(rawAttrJson.remixedFromTitle).toBe("Neon Harbor V2");
+
+    const diskAttribution = await readWorkspaceRemixAttribution(imported.workspaceDir, {
+      portalOrigin: cloud.portalOrigin,
+      allowLocalhostHttp: true,
+    });
+    expect(diskAttribution).not.toBeNull();
+    expect(diskAttribution?.remixedFromReleaseId).toBe(v2.releaseId);
+    expect(diskAttribution?.remixedFromAuthorHandle).toBe("studio-creator");
+    expect(diskAttribution?.remixedFromTitle).toBe("Neon Harbor V2");
+
+    // Creator #2 edits the imported game and publishes it with disk-derived remixedFromReleaseId
+    cloud.clock.advanceMs(5_000);
+    const remixBuildDir = await makeTempDir("pm-w3-remix-build-");
+    await mkdir(path.join(remixBuildDir, "src"), { recursive: true });
+    await mkdir(path.join(remixBuildDir, "assets"), { recursive: true });
+    await writeFile(
+      path.join(remixBuildDir, "index.html"),
+      Buffer.from(
+        '<!doctype html><html><head><meta charset="utf-8"><title>Neon Harbor Twilight Remix</title></head><body><h1>Twilight Remix</h1><script src="./src/main.js"></script></body></html>',
+        "utf8",
+      ),
+    );
+    await writeFile(path.join(remixBuildDir, "src", "main.js"), v2Js);
+    await writeFile(path.join(remixBuildDir, "assets", "theme.css"), v2Css);
+    await writeFile(path.join(remixBuildDir, "assets", "level.json"), v2Level);
+
+    const remixSlug = "neon-harbor-twilight";
+    const pubRemix = await publishArtifactToPressMakeCloud({
+      portalOrigin: cloud.portalOrigin,
+      accessToken: remixer.accessToken,
+      publishOpId: "w3-e2e-publish-remix-004",
+      projectId: imported.projectId,
+      revision: 1,
+      filesDir: remixBuildDir,
+      engineId: "three-3d",
+      servingProfile: "standard-static",
+      entry: "index.html",
+      coverImagePath: remixCoverPath,
+      metadata: {
+        title: "Neon Harbor Twilight Remix",
+        description: "Remixed with twilight palette and bonus stages",
+        tags: ["remix", "arcade"],
+        visibility: "public",
+        projectKey: imported.projectId,
+        projectSlug: remixSlug,
+        revisionNumber: 1,
+        allowRemix: true,
+        remixedFromReleaseId: diskAttribution!.remixedFromReleaseId,
+      },
+    });
+
+    const remixRelease = pubRemix.release;
+    expect(remixRelease.author.handle).toBe("pixel-artisan");
+    expect(remixRelease.projectSlug).toBe(remixSlug);
+    // Cloud authoritatively writes original creator handle & title from DB
+    expect(remixRelease.remixedFromReleaseId).toBe(v2.releaseId);
+    expect(remixRelease.remixedFromAuthorHandle).toBe("studio-creator");
+    expect(remixRelease.remixedFromTitle).toBe("Neon Harbor V2");
+
+    // Verify attribution via API /api/v1/projects/:remixSlug, community feed, and SSR /p/:remixSlug
+    const resolvedRemix = await resolveCloudProject({
+      portalOrigin: cloud.portalOrigin,
+      slug: remixSlug,
+    });
+    expect(resolvedRemix.available).toBe(true);
+    if (resolvedRemix.available) {
+      expect(resolvedRemix.release.remixedFromReleaseId).toBe(v2.releaseId);
+      expect(resolvedRemix.release.remixedFromAuthorHandle).toBe("studio-creator");
+      expect(resolvedRemix.release.remixedFromTitle).toBe("Neon Harbor V2");
+    }
+
+    const feedAfterRemix = await fetchCloudCommunityFeed({
+      portalOrigin: cloud.portalOrigin,
+      limit: 20,
+    });
+    const remixCard = feedAfterRemix.items.find((item) => item.releaseId === remixRelease.releaseId);
+    expect(remixCard?.remixedFromReleaseId).toBe(v2.releaseId);
+    expect(remixCard?.remixedFromAuthorHandle).toBe("studio-creator");
+    expect(remixCard?.remixedFromTitle).toBe("Neon Harbor V2");
+    const originCard = feedAfterRemix.items.find((item) => item.releaseId === v2.releaseId);
+    expect(originCard?.remixCount).toBe(1);
+
+    const remixProjectPage = await rawHttpRequest({
+      port: cloud.port,
+      hostHeader: cloud.portalHost,
+      method: "GET",
+      path: CLOUD_API_ROUTES.portalProject(remixSlug),
+    });
+    expect(remixProjectPage.status).toBe(200);
+    expect(remixProjectPage.text()).toContain('data-remix-attribution="true"');
+    expect(remixProjectPage.text()).toContain("@studio-creator");
+    expect(remixProjectPage.text()).toContain("Neon Harbor V2");
+
+    // =========================================================================
+    // 4. Takedown v2 -> /p/:slug returns 451 fail-closed (no v1 rollback, no OG/cover leak)
+    // =========================================================================
+    const tdRes = await rawHttpRequest({
+      port: cloud.port,
+      hostHeader: cloud.portalHost,
+      method: "POST",
+      path: CLOUD_API_ROUTES.adminTakedownRelease(v2.releaseId),
+      headers: {
+        authorization: `Bearer ${cloud.adminToken}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        reason: "Wave 3 E2E fail-closed takedown verification",
+        purgeAssets: true,
+        suspendAuthor: false,
+      }),
+    });
+    expect(tdRes.status).toBe(200);
+
+    const takenDownPage = await rawHttpRequest({
+      port: cloud.port,
+      hostHeader: cloud.portalHost,
+      method: "GET",
+      path: CLOUD_API_ROUTES.portalProject(projectSlug),
+    });
+    expect(takenDownPage.status).toBe(451);
+    expect(takenDownPage.headers["x-robots-tag"]).toBe("noindex, nofollow");
+    const takenDownHtml = takenDownPage.text();
+    expect(takenDownHtml).not.toContain("Neon Harbor");
+    expect(takenDownHtml).not.toContain(v1.releaseId);
+    expect(takenDownHtml).not.toContain(v2.releaseId);
+    expect(takenDownHtml).not.toContain('property="og:image"');
+    expect(takenDownHtml).not.toContain('property="og:title"');
+    expect(takenDownHtml).not.toContain("/cdn/covers/");
+
+    // StudioHost resolveCloudProject surfaces fail-closed taken_down state without leaking v1
+    const resolvedAfterTakedown = await resolveCloudProject({
+      portalOrigin: cloud.portalOrigin,
+      slug: projectSlug,
+    });
+    expect(resolvedAfterTakedown.available).toBe(false);
+    if (!resolvedAfterTakedown.available) {
+      expect(resolvedAfterTakedown.slug).toBe(projectSlug);
+      expect(resolvedAfterTakedown.status).toBe("taken_down");
+    }
+
+    // Cover & Remix bundle endpoints for taken-down v2 also fail closed with 451
+    const takenDownCover = await rawHttpRequest({
+      port: cloud.port,
+      hostHeader: cloud.portalHost,
+      method: "GET",
+      path: CLOUD_API_ROUTES.portalCover(v2.releaseId, "png"),
+    });
+    expect(takenDownCover.status).toBe(451);
+
+    await expect(
+      fetchCloudRemixBundle({
+        portalOrigin: cloud.portalOrigin,
+        releaseId: v2.releaseId,
+      }),
+    ).rejects.toMatchObject({ status: 451, code: "RELEASE_TAKEN_DOWN" });
+  }, 60_000);
 });

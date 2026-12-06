@@ -1494,15 +1494,45 @@ export async function resolveCloudProject(
   const { portalOrigin } = resolvePressMakeCloudPortalOrigin({
     ...(params.portalOrigin ? { portalOrigin: params.portalOrigin } : {}),
   });
-  return cloudFetchJson<CloudProjectResolveResponse>({
-    portalOrigin,
-    endpoint: CLOUD_API_ROUTES.projectDetail(slugCheck.value),
-    method: "GET",
-    ...(accessToken ? { accessToken } : {}),
-    ...(params.fetchImpl ? { fetchImpl: params.fetchImpl } : {}),
-    ...(params.signal ? { signal: params.signal } : {}),
-    allowUnavailableProjectStatus: true,
-  });
+  try {
+    return await cloudFetchJson<CloudProjectResolveResponse>({
+      portalOrigin,
+      endpoint: CLOUD_API_ROUTES.projectDetail(slugCheck.value),
+      method: "GET",
+      ...(accessToken ? { accessToken } : {}),
+      ...(params.fetchImpl ? { fetchImpl: params.fetchImpl } : {}),
+      ...(params.signal ? { signal: params.signal } : {}),
+      allowUnavailableProjectStatus: true,
+    });
+  } catch (err) {
+    if (err instanceof PressMakeCloudApiError) {
+      if (err.code === "RELEASE_TAKEN_DOWN") {
+        return {
+          available: false,
+          slug: slugCheck.value,
+          status: "taken_down",
+          message: err.message,
+        };
+      }
+      if (err.code === "RELEASE_HIDDEN") {
+        return {
+          available: false,
+          slug: slugCheck.value,
+          status: "hidden_under_review",
+          message: err.message,
+        };
+      }
+      if (err.code === "RELEASE_NOT_FOUND") {
+        return {
+          available: false,
+          slug: slugCheck.value,
+          status: "unpublished_by_author",
+          message: err.message,
+        };
+      }
+    }
+    throw err;
+  }
 }
 
 export interface FetchCloudRemixBundleParams {
