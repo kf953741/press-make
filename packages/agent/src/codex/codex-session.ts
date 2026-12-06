@@ -39,7 +39,7 @@ import {
 } from "../unified-tools.js";
 import { downscalePngDataUrlForAi } from "../media-tools.js";
 import { redactSecrets } from "../redact.js";
-import { extractPortableTranscript } from "../snapshot-transcript.js";
+import { extractPortableTranscript, formatTranscriptHandoffPrefix, type PortableTranscriptEntry } from "../snapshot-transcript.js";
 import {
   CODEX_ISOLATION_CONFIG,
   CODEX_MEMORY_ISOLATION_VERSION,
@@ -72,11 +72,7 @@ const NON_TIMELINE_CODEX_ITEM_TYPES = new Set([
   "exitedreviewmode",
 ]);
 
-interface CodexTranscriptEntry {
-  role: "user" | "assistant";
-  text: string;
-  at: string;
-}
+type CodexTranscriptEntry = PortableTranscriptEntry;
 
 interface CodexStoredPayload {
   transcript: CodexTranscriptEntry[];
@@ -392,18 +388,7 @@ function parseStoredPayload(snapshot?: SessionSnapshot): {
   if (snapshot.adapterKind === "codex-cli") {
     try {
       const parsed = JSON.parse(snapshot.payloadJson) as Partial<CodexStoredPayload>;
-      const transcript = Array.isArray(parsed.transcript)
-        ? parsed.transcript
-            .filter(
-              (item): item is CodexTranscriptEntry =>
-                Boolean(
-                  item &&
-                    (item.role === "user" || item.role === "assistant") &&
-                    typeof item.text === "string",
-                ),
-            )
-            .slice(-16)
-        : [];
+      const transcript = extractPortableTranscript(snapshot, { maxEntries: 16, maxEntryChars: 2000 });
       return {
         threadId: snapshot.cliSessionId ?? null,
         lastTurnId: typeof parsed.lastTurnId === "string" && parsed.lastTurnId.trim() ? parsed.lastTurnId : null,
@@ -504,11 +489,7 @@ function buildHandoffPrefix(
   opts?: { userOnly?: boolean },
 ): string {
   const entries = opts?.userOnly ? transcript.filter((t) => t.role === "user") : transcript;
-  if (entries.length === 0) return "";
-  const lines = entries
-    .slice(-8)
-    .map((t) => `[${t.role === "user" ? "Creator" : "Assistant"}]: ${t.text.slice(0, 400)}`);
-  return `Recent verified project conversation summary (for continuity):\n${lines.join("\n")}\n\nCurrent creator request:\n`;
+  return formatTranscriptHandoffPrefix(entries);
 }
 
 /**

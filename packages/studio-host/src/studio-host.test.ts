@@ -3114,6 +3114,7 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
         cliSessionId: "thread-abc-123",
         payloadJson: JSON.stringify({
           revision: 1,
+          memoryIsolationVersion: 1,
           transcript: [
             { role: "user", content: "Add water shader" },
             { role: "assistant", content: "Implemented water shader in src/main.ts" },
@@ -3143,9 +3144,11 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
           expect(stored.payloadJson).toContain("water shader");
           const payload = JSON.parse(stored.payloadJson) as {
             summary?: unknown;
+            memoryIsolationVersion?: number;
             transcript?: Array<{ role?: string; text?: string; at?: string }>;
           };
           expect(payload.summary).toBeUndefined();
+          expect(payload.memoryIsolationVersion).toBe(1);
           const adapterReadable = (payload.transcript ?? []).filter(
             (item) => (item.role === "user" || item.role === "assistant") && typeof item.text === "string",
           );
@@ -3154,6 +3157,7 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
             role: "assistant",
             text: expect.stringContaining("water shader"),
             at: expect.any(String),
+            kind: "compaction",
           });
         }
       } finally {
@@ -3161,7 +3165,7 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
       }
 
       // Re-compacting a legacy snapshot that had identical `summary` and `transcript[0]` must not duplicate the summary snippet
-      const legacyDupSummary = "已压缩 codex-cli 会话上下文：保留水体着色器配置。";
+      const legacyDupSummary = `已压缩 codex-cli 会话上下文：保留水体着色器配置。\n${"保留水浪设置。".repeat(76)}\n保留末尾的泡沫材质。`;
       const legacyDupSnap: SessionSnapshot = {
         formatVersion: 1,
         adapterKind: "codex-cli",
@@ -3173,7 +3177,7 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
           compacted: true,
           summary: legacyDupSummary,
           transcript: [
-            { role: "assistant", text: legacyDupSummary, at: now },
+            { role: "assistant", text: legacyDupSummary.replace(/\s+/g, "  "), at: now },
             { role: "user", text: "继续微调水面波浪幅度", at: now },
           ],
         }),
@@ -3189,6 +3193,26 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
       const recompacted = await host.compactChatSession(ids);
       expect(recompacted.ok).toBe(true);
       expect(recompacted.summary.split("保留水体着色器配置").length - 1).toBe(1);
+      expect(recompacted.summary).toContain("保留末尾的泡沫材质");
+      expect(await host.compactChatSession(ids)).toMatchObject({ beforeEntries: 1, afterEntries: 1 });
+      const continuedLedger = new LocalLedger(ledgerPath);
+      try {
+        continuedLedger.updateSessionSnapshot(snap.project.projectId, 1, {
+          ...legacyDupSnap,
+          payloadJson: JSON.stringify({
+            transcript: [
+              { role: "assistant", text: recompacted.summary, at: now, kind: "compaction" },
+              { role: "user", text: "调整新的潮汐节奏", at: now },
+            ],
+          }),
+        });
+      } finally {
+        continuedLedger.close();
+      }
+      const thirdCompaction = await host.compactChatSession(ids);
+      expect(thirdCompaction.summary).toContain("调整新的潮汐节奏");
+      expect(thirdCompaction.summary).toContain("保留末尾的泡沫材质");
+      expect(thirdCompaction.summary.split("保留水体着色器配置")).toHaveLength(2);
 
       // Also verify claude-code compaction emits the exact adapter-readable transcript format
       const claudeSnap: SessionSnapshot = {
@@ -3231,6 +3255,7 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
               role: "assistant",
               text: expect.stringContaining("neon drift trail"),
               at: expect.any(String),
+              kind: "compaction",
             },
           ]);
         }

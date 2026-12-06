@@ -51,8 +51,10 @@ export interface PollVoxaMcpOptions {
   exportStartedAtMs?: number;
   exportMaxWaitMs?: number;
   existingExportId?: string;
+  existingExportFallbackReason?: string;
   beforeExportCreate?: () => boolean;
   onExportCreated?: (info: { exportId: string; targetPolycount: number; textureSize?: number }) => void;
+  onExportFallback?: (reason: string) => void;
   nowImpl?: () => number;
   sleepImpl?: (ms: number, signal?: AbortSignal) => Promise<void>;
   signal?: AbortSignal;
@@ -69,6 +71,7 @@ type VoxaExportResolution =
       readonly exportId: string;
       readonly exportStatus: string;
       readonly exportProgressPct?: number;
+      readonly warning?: string;
     }
   | {
       readonly state: "fallback";
@@ -77,13 +80,7 @@ type VoxaExportResolution =
     };
 
 function isRetryableExportError(err: unknown): boolean {
-  if (err instanceof Model3dProviderError) {
-    if (err.retryable) return true;
-    if (err.category === "network" || err.category === "server" || err.category === "rate_limit") {
-      return true;
-    }
-    return err.httpStatus === 429 || (err.httpStatus !== undefined && err.httpStatus >= 500);
-  }
+  if (err instanceof Model3dProviderError) return err.retryable;
   if (err instanceof Error) {
     if (err.name === "AbortError") return false;
     return /timeout|timed out|econnreset|etimedout|eai_again|enotfound|fetch failed|network|socket|502|503|504|429/i.test(
@@ -721,7 +718,12 @@ async function resolveOptimizedVoxaExportUrl(
     let lastProgressPct: number | undefined;
     for (let i = 0; i < maxPolls; i++) {
       opts?.signal?.throwIfAborted();
-      if (i > 0) await sleep(pollIntervalMs, opts?.signal);
+      if (i > 0) {
+        const remaining = exportMaxWaitMs - (now() - startedAtMs);
+        if (remaining <= 0) break;
+        await sleep(Math.min(pollIntervalMs, remaining), opts?.signal);
+        if (now() - startedAtMs >= exportMaxWaitMs) break;
+      }
       let polled: Record<string, unknown>;
       try {
         polled = await callVoxaMcpTool(cfg, "get_export", { export_id: exportId }, opts?.signal);
@@ -742,6 +744,7 @@ async function resolveOptimizedVoxaExportUrl(
           state: "pending",
           exportId,
           exportStatus: "retrying",
+          warning: safeReason(`Voxa3D get_export (${exportId}) temporarily failed (${detail}); will retry`),
         };
       }
       const status = typeof polled.status === "string" ? polled.status.trim().toLowerCase() : "";
@@ -794,22 +797,22 @@ async function resolveOptimizedVoxaExportUrl(
     };
   };
 
+  if (opts?.existingExportFallbackReason) return { state: "fallback", reason: opts.existingExportFallbackReason };
+  const existingExportId = safeVoxaId(opts?.existingExportId, secrets);
+  if (existingExportId) return pollExistingExport(existingExportId, opts?.exportStartedAtMs ?? now());
+
+  opts?.signal?.throwIfAborted();
+  if (opts?.beforeExportCreate?.() === false) {
+    return {
+      state: "fallback",
+      reason:
+        "Previous Voxa3D create_export attempt did not return an export ID; fell back to raw GLB without creating a duplicate export",
+    };
+  }
+  const startedAtMs = now();
+  let exp: Record<string, unknown>;
   try {
-    const existingExportId = safeVoxaId(opts?.existingExportId, secrets);
-    if (existingExportId) {
-      const startedAtMs = opts?.exportStartedAtMs ?? now();
-      return await pollExistingExport(existingExportId, startedAtMs);
-    }
-    opts?.signal?.throwIfAborted();
-    if (opts?.beforeExportCreate?.() === false) {
-      return {
-        state: "fallback",
-        reason:
-          "Previous Voxa3D create_export attempt did not return an export ID; fell back to raw GLB without creating a duplicate export",
-      };
-    }
-    const startedAtMs = now();
-    const exp = await callVoxaMcpTool(
+    exp = await callVoxaMcpTool(
       cfg,
       "create_export",
       {
@@ -820,60 +823,76 @@ async function resolveOptimizedVoxaExportUrl(
       },
       opts?.signal,
     );
-    const exportId = safeVoxaId(exp.id ?? exp.export_id, secrets);
-    if (exportId) {
-      opts?.onExportCreated?.({
-        exportId,
-        targetPolycount: snappedPolycount,
-        ...(includeTexture ? { textureSize: 1024 } : {}),
-      });
-    }
-
-    const directStatus = typeof exp.status === "string" ? exp.status.trim().toLowerCase() : "";
-    const directUrl = pickUrlString(exp.model_url);
-    if (directStatus === "ready" && directUrl) {
-      return { state: "ready", url: directUrl, ...(exportId ? { exportId } : {}) };
-    }
-    if (
-      directStatus === "failed" ||
-      directStatus === "error" ||
-      directStatus === "canceled" ||
-      directStatus === "cancelled" ||
-      directStatus === "expired"
-    ) {
-      const errDetail = safeReason(
-        extractMessageFromErrorRecord(
-          exp.export_error ?? exp.error ?? exp.message,
-          `Voxa3D create_export ${directStatus}`,
-        ),
-      );
-      return {
-        state: "fallback",
-        ...(exportId ? { exportId } : {}),
-        reason: safeReason(
-          `Voxa3D optimized export (target ${snappedPolycount} tris) returned terminal status "${directStatus}" (${errDetail}); fell back to raw GLB`,
-        ),
-      };
-    }
-    if (!exportId) {
-      return {
-        state: "fallback",
-        reason: safeReason(
-          `Voxa3D create_export (target ${snappedPolycount} tris) did not return an export ID; fell back to raw GLB`,
-        ),
-      };
-    }
-    return await pollExistingExport(exportId, startedAtMs);
   } catch (err) {
     opts?.signal?.throwIfAborted();
     const detail = safeReason(err instanceof Error ? err.message : String(err));
     return {
       state: "fallback",
       reason: safeReason(
-        `Voxa3D optimized export (target ${snappedPolycount} tris) failed (${detail}); fell back to raw GLB`,
+        `Voxa3D optimized export (target ${snappedPolycount} tris) create_export failed (${detail}); fell back to raw GLB`,
       ),
     };
   }
+  const exportId = safeVoxaId(exp.id ?? exp.export_id, secrets);
+  if (exportId) {
+    opts?.onExportCreated?.({
+      exportId,
+      targetPolycount: snappedPolycount,
+      ...(includeTexture ? { textureSize: 1024 } : {}),
+    });
+  }
+
+  const directStatus = typeof exp.status === "string" ? exp.status.trim().toLowerCase() : "";
+  const directUrl = pickUrlString(exp.model_url);
+  if (directStatus === "ready" && directUrl) {
+    return { state: "ready", url: directUrl, ...(exportId ? { exportId } : {}) };
+  }
+  if (
+    directStatus === "failed" ||
+    directStatus === "error" ||
+    directStatus === "canceled" ||
+    directStatus === "cancelled" ||
+    directStatus === "expired"
+  ) {
+    const errDetail = safeReason(
+      extractMessageFromErrorRecord(
+        exp.export_error ?? exp.error ?? exp.message,
+        `Voxa3D create_export ${directStatus}`,
+      ),
+    );
+    return {
+      state: "fallback",
+      ...(exportId ? { exportId } : {}),
+      reason: safeReason(
+        `Voxa3D optimized export (target ${snappedPolycount} tris) returned terminal status "${directStatus}" (${errDetail}); fell back to raw GLB`,
+      ),
+    };
+  }
+  if (!exportId) {
+    return {
+      state: "fallback",
+      reason: safeReason(
+        `Voxa3D create_export (target ${snappedPolycount} tris) did not return an export ID; fell back to raw GLB`,
+      ),
+    };
+  }
+  return pollExistingExport(exportId, startedAtMs);
+}
+
+function exportPollResult(taskId: string, resolution: VoxaExportResolution): Model3dJobPollResult | undefined {
+  if (resolution.state === "pending") {
+    return {
+      status: "running", providerJobId: taskId, progressPct: resolution.exportProgressPct ?? 99,
+      ...(resolution.warning ? { warning: resolution.warning } : {}),
+    };
+  }
+  if (resolution.state === "ready") {
+    return Model3dJobPollResultSchema.parse({
+      status: "completed", providerJobId: taskId, progressPct: 100,
+      downloadUrl: resolution.url, mediaType: "model/gltf-binary",
+    });
+  }
+  return undefined;
 }
 
 export async function pollVoxaMcpModel3dJob(
@@ -892,6 +911,16 @@ export async function pollVoxaMcpModel3dJob(
     });
   }
 
+  let fallbackReason = opts?.existingExportFallbackReason;
+  if (opts?.existingExportId && !fallbackReason) {
+    const resolution = await resolveOptimizedVoxaExportUrl(cfg, taskId, opts.targetPolycount ?? DEFAULT_VOXA_EXPORT_POLYCOUNT, false, opts);
+    const result = exportPollResult(taskId, resolution);
+    if (result) return result;
+    if (resolution.state === "fallback") {
+      fallbackReason = resolution.reason;
+      opts.onExportFallback?.(fallbackReason);
+    }
+  }
   const getTaskArgs: Record<string, unknown> = { task_id: taskId };
   if (!opts?.existingExportId && opts?.waitSeconds !== undefined && opts.waitSeconds >= 1 && opts.waitSeconds <= 20) {
     getTaskArgs.wait_seconds = Math.round(opts.waitSeconds);
@@ -913,31 +942,26 @@ export async function pollVoxaMcpModel3dJob(
     const isLowpolyMode = modeLower === "lowpoly" || modeLower === "lowpoly_textured";
     const exportPolycount = isLowpolyMode ? undefined : (opts?.targetPolycount ?? DEFAULT_VOXA_EXPORT_POLYCOUNT);
 
-    const exportResolution = exportPolycount !== undefined
-      ? await resolveOptimizedVoxaExportUrl(cfg, taskId, exportPolycount, modeLower !== "mesh", opts)
-      : undefined;
-    if (exportResolution?.state === "pending") {
-      // Cloud decimation export is still actively processing/pending: keep the job
-      // running/pending with its persisted voxaExportId instead of silently falling back to rawGlbUrl.
-      return Model3dJobPollResultSchema.parse({
-        status: "running",
-        providerJobId: taskId,
-        progressPct: exportResolution.exportProgressPct ?? 99,
-      });
+    if (exportPolycount !== undefined && !fallbackReason) {
+      const resolution = await resolveOptimizedVoxaExportUrl(cfg, taskId, exportPolycount, modeLower !== "mesh", opts);
+      const result = exportPollResult(taskId, resolution);
+      if (result) return result;
+      if (resolution.state === "fallback") {
+        fallbackReason = resolution.reason;
+        opts?.onExportFallback?.(fallbackReason);
+      }
     }
-    const downloadUrl = exportResolution?.state === "ready" ? exportResolution.url : rawGlbUrl;
+    const fallbackWarning = fallbackReason ? redactMediaProviderText(fallbackReason, secrets).slice(0, 500) : undefined;
+    const downloadUrl = rawGlbUrl;
     if (!downloadUrl) {
       // Voxa3D spec: signed model_urls.glb can appear moments after SUCCEEDED; re-reading get_task fixes it.
       return Model3dJobPollResultSchema.parse({
         status: "running",
         providerJobId: taskId,
         progressPct: 99,
+        ...(fallbackWarning ? { warning: fallbackWarning } : {}),
       });
     }
-    const fallbackWarning =
-      exportResolution?.state === "fallback"
-        ? redactMediaProviderText(exportResolution.reason, secrets).slice(0, 500)
-        : undefined;
     return Model3dJobPollResultSchema.parse({
       status: "completed",
       providerJobId: taskId,

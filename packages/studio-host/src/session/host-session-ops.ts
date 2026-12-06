@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
@@ -18,7 +18,7 @@ import {
   type PersistedEditableDocument,
   type EditableAssetSlotBinding,
 } from "@pressmake/protocol";
-import { copyTrackedWorkspace, type TurnExecutionResult } from "@pressmake/core";
+import { copyTrackedWorkspace, readRegularFileBounded, type TurnExecutionResult } from "@pressmake/core";
 import type { OpenProjectSession } from "../host/types.js";
 import {
   AckStageRevisionRequestSchema,
@@ -44,8 +44,6 @@ import {
 } from "./host-asset-adoption.js";
 import { resolveDeclaredNaturalLanguageEdit } from "./natural-language-edit-router.js";
 
-const MAX_EDITABLE_DOC_FALLBACK_REVISIONS = 10;
-
 function tryParsePersistedEditableDocument(raw: string | null | undefined): PersistedEditableDocument | null {
   if (!raw) return null;
   try {
@@ -56,62 +54,21 @@ function tryParsePersistedEditableDocument(raw: string | null | undefined): Pers
   }
 }
 
-function mergeFallbackEditableDocFields(
-  base: PersistedEditableDocument | null,
-  older: PersistedEditableDocument,
-): PersistedEditableDocument {
-  if (!base) return older;
-  const entities = base.entities.length > 0 ? base.entities : older.entities;
-  const artRecipeId = base.artRecipeId || older.artRecipeId;
-  const cameraEntityId =
-    base.cameraEntityId || older.cameraEntityId || entities.find((e) => e.kind === "camera")?.entityId;
-  const assetSlots =
-    base.assetSlots && base.assetSlots.length > 0 ? base.assetSlots : older.assetSlots;
-  const entityPatchOverlay =
-    base.entities.length > 0
-      ? base.entityPatchOverlay
-      : { ...older.entityPatchOverlay, ...base.entityPatchOverlay };
-  return PersistedEditableDocumentSchema.parse({
-    schemaVersion: 1,
-    ...(cameraEntityId ? { cameraEntityId } : {}),
-    ...(artRecipeId ? { artRecipeId } : {}),
-    entities,
-    ...(assetSlots && assetSlots.length > 0 ? { assetSlots } : {}),
-    entityPatchOverlay,
-  });
-}
-
-async function loadLastValidEditableDocument(
+async function loadBaselineEditableDocument(
   ctx: Pick<OpenProjectSession, "project" | "canonicalWorkspaceDir" | "ledger" | "store">,
   workspaceOverrideDir?: string,
 ): Promise<PersistedEditableDocument | null> {
   const workspaceDir = workspaceOverrideDir ?? ctx.canonicalWorkspaceDir;
-  const rawFromWorkspace = await readFile(path.join(workspaceDir, "src", "editable-document.json"), "utf8").catch(
-    () => null,
-  );
-  let best = tryParsePersistedEditableDocument(rawFromWorkspace);
-  if (best && best.entities.length > 0 && Boolean(best.artRecipeId)) {
-    return best;
-  }
-
-  const revisions = ctx.ledger.listRevisions(ctx.project.projectId);
+  const rawFromWorkspace = await readRegularFileBounded(path.join(workspaceDir, "src", "editable-document.json"), 2 * 1024 * 1024)
+    .catch(() => null);
+  const workspaceDoc = tryParsePersistedEditableDocument(rawFromWorkspace?.toString("utf8"));
+  // A valid empty source document is authoritative. An older revision may contain deleted entities.
+  if (workspaceDoc) return workspaceDoc;
   const previewRev = ctx.ledger.getProject(ctx.project.projectId)?.pointers.previewRev;
-  const ordered =
-    previewRev != null
-      ? revisions.filter((rev) => rev.revision <= previewRev)
-      : revisions;
-  for (const rev of ordered.slice(0, MAX_EDITABLE_DOC_FALLBACK_REVISIONS)) {
-    const rawFromRev = await ctx.store
-      .readSourceFile(rev.sourceRev, "src/editable-document.json")
-      .catch(() => null);
-    const parsed = tryParsePersistedEditableDocument(rawFromRev);
-    if (!parsed) continue;
-    best = mergeFallbackEditableDocFields(best, parsed);
-    if (best.entities.length > 0 && Boolean(best.artRecipeId)) {
-      break;
-    }
-  }
-  return best;
+  const revision = previewRev == null ? null : ctx.ledger.getRevision(ctx.project.projectId, previewRev);
+  if (!revision) return null;
+  return tryParsePersistedEditableDocument(await ctx.store
+    .readSourceFile(revision.sourceRev, "src/editable-document.json").catch(() => null));
 }
 
 export function mergePersistedEditableDocumentForSave(params: {
@@ -120,9 +77,8 @@ export function mergePersistedEditableDocumentForSave(params: {
   readonly previousDoc: PersistedEditableDocument | null;
 }): PersistedEditableDocument {
   const { documentView, entityPatchOverlay, previousDoc } = params;
-  const preservePreviousEntities =
-    documentView.entities.length === 0 && Boolean(previousDoc && previousDoc.entities.length > 0);
-  const entities = preservePreviousEntities ? previousDoc!.entities : documentView.entities;
+  const preservePreviousEntities = documentView.entities.length === 0 && previousDoc !== null;
+  const entities = preservePreviousEntities ? previousDoc.entities : documentView.entities;
   const artRecipeId = documentView.artRecipeId || previousDoc?.artRecipeId;
   const cameraEntityId =
     documentView.cameraEntityId ||
@@ -199,7 +155,8 @@ export async function getCreatorSessionStateOp(
   bridge.assertNotClosing(ctx);
   bridge.assertMatchingProjectId(ctx, req.projectId, req.projectSessionId);
   const session = bridge.requireCreatorSession();
-  if (req.syncEntities && req.syncEntities.length > 0) {
+  // Stage projections add known bindings. An empty projection carries no source edit.
+  if (req.syncEntities?.length) {
     return session.syncRuntimeEntities(req.syncEntities, req.projectSessionEpoch ?? -1);
   }
   return session.getSnapshot();
@@ -305,8 +262,8 @@ export async function createCreatorCheckpointOp(
 
     let snap: CreatorSessionSnapshot = session.getSnapshot();
     let turnRes: TurnExecutionResult;
-    const previousEditableDoc = await loadLastValidEditableDocument(ctx);
     try {
+      const previousEditableDoc = await loadBaselineEditableDocument(ctx);
       const captured = await session.captureForPromotion(({ snapshot, configDraft, baseValues }) => {
         bridge.assertNotClosing(ctx);
         bridge.assertMatchingProjectId(bridge.requireProject(), req.projectId, req.projectSessionId);
@@ -318,7 +275,8 @@ export async function createCreatorCheckpointOp(
         const hasEditableDocPayload =
           snapshot.documentView.entities.length > 0 ||
           Boolean(snapshot.documentView.artRecipeId) ||
-          snapshot.documentView.assetSlots.length > 0;
+          snapshot.documentView.assetSlots.length > 0 ||
+          previousEditableDoc !== null;
         const editableDocument = hasEditableDocPayload
           ? mergePersistedEditableDocumentForSave({
               documentView: snapshot.documentView,
@@ -393,13 +351,14 @@ export async function createCreatorCheckpointOp(
           `${JSON.stringify(configDraft, null, 2)}\n`,
           "utf8",
         );
+        const previousEditableDoc = await loadBaselineEditableDocument(ctx, tmpDir);
         if (
           Object.keys(entityPatchOverlay).length > 0 ||
           documentView.entities.length > 0 ||
           Boolean(documentView.artRecipeId) ||
-          documentView.assetSlots.length > 0
+          documentView.assetSlots.length > 0 ||
+          previousEditableDoc !== null
         ) {
-          const previousEditableDoc = await loadLastValidEditableDocument(ctx, tmpDir);
           const mergedEditableDoc = mergePersistedEditableDocumentForSave({
             documentView,
             entityPatchOverlay,

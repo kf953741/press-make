@@ -220,6 +220,9 @@ export function compactExternalCliSnapshot(
   let beforeEntries = snap.cliSessionId ? 1 : 0;
   const snippets: string[] = [];
   let preservedAgentId: string | undefined;
+  let memoryIsolationVersion: number | undefined;
+  let previousSummary = "";
+  let previousInstructions: string | undefined;
 
   try {
     const parsed = JSON.parse(snap.payloadJson) as Record<string, unknown>;
@@ -227,53 +230,35 @@ export function compactExternalCliSnapshot(
       if (typeof parsed.agentId === "string" && parsed.agentId.trim()) {
         preservedAgentId = parsed.agentId.trim();
       }
-      let topLevelSummaryNorm: string | null = null;
-      if (typeof parsed.summary === "string" && parsed.summary.trim()) {
-        const trimmedSummary = parsed.summary.trim();
-        topLevelSummaryNorm = trimmedSummary.replace(/\s+/g, " ");
-        snippets.push(trimmedSummary.slice(0, 320));
+      if (snap.adapterKind === "codex-cli" && typeof parsed.memoryIsolationVersion === "number" &&
+        Number.isInteger(parsed.memoryIsolationVersion)) {
+        memoryIsolationVersion = parsed.memoryIsolationVersion;
       }
-      const listCandidate =
-        (Array.isArray(parsed.transcript) && parsed.transcript) ||
-        (Array.isArray(parsed.messages) && parsed.messages) ||
-        (Array.isArray(parsed.turns) && parsed.turns) ||
-        (Array.isArray(parsed.history) && parsed.history) ||
-        null;
-      if (listCandidate) {
-        beforeEntries = Math.max(beforeEntries, listCandidate.length);
-        let skippedLegacySummaryDup = false;
-        for (const item of listCandidate.slice(-8)) {
-          if (typeof item === "string" && item.trim()) {
-            const norm = item.trim().replace(/\s+/g, " ");
-            if (!skippedLegacySummaryDup && topLevelSummaryNorm && norm === topLevelSummaryNorm) {
-              skippedLegacySummaryDup = true;
-              continue;
-            }
-            snippets.push(item.trim().slice(0, 200));
-          } else if (item && typeof item === "object") {
-            const rec = item as Record<string, unknown>;
-            const role = typeof rec.role === "string" ? `[${rec.role}] ` : "";
-            const text =
-              (typeof rec.content === "string" && rec.content) ||
-              (typeof rec.text === "string" && rec.text) ||
-              (typeof rec.prompt === "string" && rec.prompt) ||
-              (typeof rec.summary === "string" && rec.summary) ||
-              "";
-            if (text.trim()) {
-              const norm = text.trim().replace(/\s+/g, " ");
-              if (
-                !skippedLegacySummaryDup &&
-                topLevelSummaryNorm &&
-                rec.role === "assistant" &&
-                norm === topLevelSummaryNorm
-              ) {
-                skippedLegacySummaryDup = true;
-                continue;
-              }
-              snippets.push(`${role}${norm.slice(0, 200)}`);
-            }
-          }
+      previousSummary = typeof parsed.summary === "string" ? parsed.summary.trim() : "";
+      previousInstructions = typeof parsed.customInstructions === "string" ? parsed.customInstructions.trim() : undefined;
+      const transcript = [parsed.transcript, parsed.messages, parsed.turns, parsed.history]
+        .find((list): list is unknown[] => Array.isArray(list) && list.length > 0) ?? [];
+      beforeEntries = Math.max(beforeEntries, transcript.length);
+      // Inspect the original head even if it falls outside the recent-turn window.
+      const head = transcript[0] as { role?: unknown; text?: unknown; content?: unknown; kind?: unknown } | undefined;
+      const headText = typeof head === "string" ? head
+        : [head?.text, head?.content].find((value): value is string => typeof value === "string" && Boolean(value.trim()));
+      const isAssistantHead = typeof head === "string" || head?.role === "assistant";
+      let firstTurn = 0;
+      if (isAssistantHead && typeof headText === "string" && headText.trim()) {
+        if (previousSummary && previousSummary.replace(/\s+/g, " ") === headText.trim().replace(/\s+/g, " ")) {
+          firstTurn = 1;
+        } else if (!previousSummary && (parsed.compacted === true || head?.kind === "compaction")) {
+          previousSummary = headText.trim();
+          firstTurn = 1;
         }
+      }
+      for (const item of transcript.slice(Math.max(firstTurn, transcript.length - 8))) {
+        const rec = item && typeof item === "object" ? item as Record<string, unknown> : null;
+        const role = typeof rec?.role === "string" ? `[${rec.role}] ` : "";
+        const text = [item, rec?.text, rec?.content, rec?.prompt, rec?.summary]
+          .find((value): value is string => typeof value === "string" && Boolean(value.trim()));
+        if (text) snippets.push(`${role}${text.trim().replace(/\s+/g, " ").slice(0, 200)}`);
       }
       if (typeof parsed.lastPrompt === "string" && parsed.lastPrompt.trim()) {
         snippets.push(`[lastPrompt] ${parsed.lastPrompt.trim().slice(0, 200)}`);
@@ -288,8 +273,9 @@ export function compactExternalCliSnapshot(
   const lines: string[] = [
     `已压缩 ${snap.adapterKind} 会话上下文，下一轮将以精简摘要开启干净线程（保留代码与版本历史）。`,
   ];
-  if (customInstructions?.trim()) {
-    lines.push(`保留重点：${customInstructions.trim()}`);
+  const instructions = customInstructions?.trim() || previousInstructions;
+  if (instructions) {
+    lines.push(`保留重点：${instructions.slice(0, 320)}`);
   }
   if (snippets.length > 0) {
     lines.push("提炼摘要：");
@@ -297,15 +283,23 @@ export function compactExternalCliSnapshot(
       lines.push(`- ${s}`);
     }
   }
-  const summary = lines.join("\n").slice(0, 2000);
+  const recentSummary = lines.join("\n").slice(0, 2000);
+  const historyHeading = "\n- 历史摘要：";
+  const historyBudget = 2000 - recentSummary.length - historyHeading.length;
+  const summary = previousSummary && snippets.length === 0 && instructions === previousInstructions
+    ? previousSummary.slice(0, 2000)
+    : previousSummary && historyBudget > 0
+      ? `${recentSummary}${historyHeading}${previousSummary.slice(0, historyBudget)}`
+      : recentSummary;
   const now = new Date().toISOString();
   const nextPayloadJson = JSON.stringify({
     compacted: true,
     compactedAt: now,
     ...(preservedAgentId ? { agentId: preservedAgentId } : {}),
+    ...(memoryIsolationVersion !== undefined ? { memoryIsolationVersion } : {}),
     ...(targetRev > 0 ? { revision: targetRev } : {}),
-    ...(customInstructions?.trim() ? { customInstructions: customInstructions.trim() } : {}),
-    transcript: [{ role: "assistant", text: summary, at: now }],
+    ...(instructions ? { customInstructions: instructions } : {}),
+    transcript: [{ role: "assistant", text: summary, at: now, kind: "compaction" }],
   });
 
   const nextSnapshot = ExternalCliSnapshotSchema.parse({

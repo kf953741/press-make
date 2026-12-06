@@ -542,6 +542,7 @@ export const MediaJobCheckpointSchema = z
     voxaExportPolycount: z.number().int().min(100).max(300_000).optional(),
     voxaExportTextureSize: z.number().int().min(64).max(4096).optional(),
     voxaExportStartedAt: z.string().datetime().optional(),
+    voxaExportFallbackReason: z.string().min(1).max(500).optional(),
   })
   .strict();
 export type MediaJobCheckpoint = z.infer<typeof MediaJobCheckpointSchema>;

@@ -4501,6 +4501,20 @@ describe("@pressmake/core — fenced old-worker workspace isolation, DB-trusted 
     expect(sanitized).not.toContain("candidate-staging");
     expect(sanitized).not.toContain(".pressmake/staging");
 
+    const windowsPath = String.raw`C:\Users\Alice\PressMake\pressmake-staging\run-123-a\work\src\main.ts`;
+    expect(sanitizeStagingPathsInChatText(`查看 ${windowsPath}。`)).toBe("查看 src/main.ts。");
+    expect(sanitizeStagingPathsInChatText(`[Main](${windowsPath})`)).toBe("Main (src/main.ts)");
+    expect(sanitizeStagingPathsInChatText(
+      "[Main](<file:///C:/Users/Alice/App Data/PressMake/PressMake-Staging/run-123-a/work/src/main.ts#L10> \"Open\")",
+    )).toBe("Main (src/main.ts#L10)");
+    expect(sanitizeStagingPathsInChatText(
+      "file:///private/var/%70ressmake-staging/run-123-a/work/src/main.ts",
+    )).toBe("src/main.ts");
+    const unrelated = "Read [docs](https://example.com/pressmake-staging/run-123-a/work/src/main.ts) " +
+      "or the relative path fixtures/pressmake-staging/run-123-a/work/src/main.ts. " +
+      "Leave the similarly named file /tmp/pressmake-staging/run-123-a/work.md alone.";
+    expect(sanitizeStagingPathsInChatText(unrelated)).toBe(unrelated);
+
     // 2. Persisted SQLite visible_chat_entries MUST store the sanitized text (never dead staging links)
     const root = await mkdtemp(path.join(os.tmpdir(), "pressmake-p2-2-chat-"));
     try {

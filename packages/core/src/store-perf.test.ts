@@ -351,7 +351,7 @@ describe("CAS store hot-path performance, bounded parallelism & safety", () => {
     const payload = randomBytes(128 * 1024);
     await writeFile(src, payload);
 
-    for (const errCode of ["EXDEV", "ENOTSUP", "EOPNOTSUPP", "ENOSYS"] as const) {
+    for (const errCode of ["EXDEV", "ENOTSUP", "EOPNOTSUPP", "ENOSYS", "EPERM", "EACCES", "EINVAL", "ENOTTY"] as const) {
       const dst = path.join(root, `fallback-${errCode}.glb`);
       const seenModes: Array<number | undefined> = [];
       const fallbackCopyImpl: typeof copyFile = async (from, to, mode) => {
@@ -380,9 +380,18 @@ describe("CAS store hot-path performance, bounded parallelism & safety", () => {
       code: "EEXIST",
     });
     expect(await readFile(existingDst, "utf8")).toBe("keep-me");
+
+    const racedDst = path.join(root, "concurrent.glb");
+    const outcomes = await Promise.allSettled([
+      copyFileCowOrStream(src, racedDst, 2 * 1024 * 1024),
+      copyFileCowOrStream(src, racedDst, 2 * 1024 * 1024),
+    ]);
+    expect(outcomes.filter((result) => result.status === "fulfilled")).toHaveLength(1);
+    expect(outcomes.find((result) => result.status === "rejected")).toMatchObject({ reason: { code: "EEXIST" } });
+    expect(await readFile(racedDst)).toEqual(payload);
   });
 
-  it("P1-3: stat-keyed hash cache avoids re-hashing large art-source files across snapshots/copies and catches 1-byte tampering even with forged mtime", async () => {
+  it("P1-3: reuses eligible file hashes and catches equal-size tampering with restored mtime", async () => {
     clearSourceStatHashCache();
     const root = await makeTempDir();
     const ws = path.join(root, "ws-cache");
@@ -399,24 +408,33 @@ describe("CAS store hot-path performance, bounded parallelism & safety", () => {
     const store = new LocalCasStore(casDir);
     await store.init();
 
-    // 1. First snapshot hashes the large asset once (cache miss)
-    const snap1 = await store.snapshotSource(ws);
-    const statsAfterFirst = getSourceStatHashCacheStats();
-    expect(statsAfterFirst.misses).toBeGreaterThanOrEqual(1);
-
-    // 2. Repeated digest + snapshot + copyTrackedWorkspace + snapshot(copiedWs) hit stat cache with ZERO extra misses
-    const digest1 = await store.computeSourceDigest(ws);
+    const fileStats = await stat(bigAssetPath, { bigint: true });
+    const eligible = process.platform !== "win32" && fileStats.dev !== 0n && fileStats.ino !== 0n &&
+      fileStats.ctimeNs % 1_000_000n !== 0n;
+    const currentMs = Number(fileStats.ctimeNs / 1_000_000n);
+    const clock = vi.spyOn(Date, "now").mockReturnValue(currentMs);
+    let snap1;
+    let digest1;
+    try {
+      snap1 = await store.snapshotSource(ws);
+      expect(getSourceStatHashCacheStats()).toMatchObject({ entries: 0, hits: 0, misses: 1 });
+      clock.mockReturnValue(currentMs + 1_500);
+      expect(await store.computeSourceDigest(ws)).toBe(snap1.sourceRev);
+      const beforeRepeat = getSourceStatHashCacheStats();
+      digest1 = await store.computeSourceDigest(ws);
+      expect(getSourceStatHashCacheStats().hits).toBe(beforeRepeat.hits + (eligible ? 1 : 0));
+      expect(getSourceStatHashCacheStats().misses).toBe(beforeRepeat.misses + (eligible ? 0 : 1));
+    } finally {
+      clock.mockRestore();
+    }
     expect(digest1).toBe(snap1.sourceRev);
     const statsAfterDigest = getSourceStatHashCacheStats();
-    expect(statsAfterDigest.hits).toBeGreaterThan(statsAfterFirst.hits);
-    expect(statsAfterDigest.misses).toBe(statsAfterFirst.misses);
 
     await copyTrackedWorkspace(ws, copiedWs);
     const copiedSnap = await store.snapshotSource(copiedWs);
     expect(copiedSnap.sourceRev).toBe(snap1.sourceRev);
     const statsAfterCopySnap = getSourceStatHashCacheStats();
-    expect(statsAfterCopySnap.hits).toBeGreaterThan(statsAfterDigest.hits);
-    expect(statsAfterCopySnap.misses).toBe(statsAfterDigest.misses);
+    expect(statsAfterCopySnap.misses).toBe(statsAfterDigest.misses + 1);
 
     // 3. Flip 1 SINGLE BYTE in-place (identical size) AND forge original mtime via utimes -> ctimeNs change MUST force rehash!
     const origStat = await stat(bigAssetPath);

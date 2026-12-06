@@ -52,10 +52,10 @@ import { listChangedSourceEntries, openSourceSnapshotForCommit, readBoundedCasFi
 const LIVE_CHAT_REVISION = -1;
 
 const STAGING_WORK_MARKER_RE =
-  /(?:(?:pressmake-staging|candidate-staging)[/\\]run-[A-Za-z0-9._-]+|\.pressmake(?:[/\\]cas)?[/\\]staging[/\\]build-[A-Za-z0-9._-]+)[/\\]work(?:[/\\]|(?=$|[\s)'"\]`<>.,;:!?，。；：！？、）]))/g;
+  /(?:(?:pressmake-staging|candidate-staging)[/\\]run-[A-Za-z0-9._-]+|\.pressmake(?:[/\\]cas)?[/\\]staging[/\\]build-[A-Za-z0-9._-]+)[/\\]work(?:[/\\]|(?=$|[\s)'"\]`<>,;:!?，。；：！？、）]|\.(?=$|\s)))/gi;
 
 const STAGING_TARGET_EXTRACT_RE =
-  /(?:^|[/\\])(?:(?:pressmake-staging|candidate-staging)[/\\]run-[A-Za-z0-9._-]+|\.pressmake(?:[/\\]cas)?[/\\]staging[/\\]build-[A-Za-z0-9._-]+)[/\\]work(?:[/\\](.*))?$/;
+  /(?:^|[/\\])(?:(?:pressmake-staging|candidate-staging)[/\\]run-[A-Za-z0-9._-]+|\.pressmake(?:[/\\]cas)?[/\\]staging[/\\]build-[A-Za-z0-9._-]+)[/\\]work(?:[/\\](.*))?$/i;
 
 const STAGING_HARD_STOP_RE = /[\r\n'"`()[\]<>,;!?，。；：！？（）【】《》、]/;
 const STAGING_ROOT_BOUNDARY_RE = /[\s(`"'[<=,:;：，。、！？（）【】《》]/;
@@ -71,7 +71,9 @@ function safeDecodeUriComponent(raw: string): string {
 function extractStagingRelativeTarget(rawUrlOrPath: string): string | null {
   let working = rawUrlOrPath.trim();
   if (/^file:\/\//i.test(working)) {
-    working = working.replace(/^file:\/\/(?:localhost)?/i, "");
+    working = working.replace(/^file:\/\/(?:localhost(?=[/\\]))?/i, "");
+  } else if (!/^(?:\/|\\\\|[A-Za-z]:[/\\])/.test(working)) {
+    return null;
   }
   const hashIdx = working.indexOf("#");
   const fragment = hashIdx >= 0 ? working.slice(hashIdx) : "";
@@ -86,16 +88,11 @@ function extractStagingRelativeTarget(rawUrlOrPath: string): string | null {
   return `${normalizedRel}${fragment}`;
 }
 
-function findBareStagingPrefixStart(text: string, markerStart: number): number {
-  let pos = markerStart - 1;
-  let leftmostSlash = pos;
-  while (pos >= 0) {
+function findBareStagingPrefixStart(text: string, markerStart: number): number | null {
+  for (let pos = markerStart - 1; pos >= 0; pos -= 1) {
     const ch = text[pos]!;
-    if (STAGING_HARD_STOP_RE.test(ch)) {
-      return leftmostSlash;
-    }
+    if (STAGING_HARD_STOP_RE.test(ch)) return null;
     if (ch === "/" || ch === "\\") {
-      leftmostSlash = pos;
       // Windows drive root: C:\ or C:/
       if (
         pos >= 2 &&
@@ -105,14 +102,17 @@ function findBareStagingPrefixStart(text: string, markerStart: number): number {
       ) {
         return pos - 2;
       }
+      // Skip URI schemes reached by the backwards scan, including ordinary HTTPS links.
+      if (text[pos - 1] === ":" && text[pos + 1] === "/" && /[A-Za-z][\w+.-]*:$/.test(text.slice(0, pos))) {
+        return null;
+      }
       // POSIX root preceded by start-of-string or a delimiter/whitespace
       if (pos === 0 || STAGING_ROOT_BOUNDARY_RE.test(text[pos - 1]!)) {
         return pos;
       }
     }
-    pos -= 1;
   }
-  return leftmostSlash;
+  return null;
 }
 
 /**
@@ -123,19 +123,15 @@ function findBareStagingPrefixStart(text: string, markerStart: number): number {
  */
 export function sanitizeStagingPathsInChatText(text: string): string {
   if (!text) return text;
-  if (
-    !text.includes("pressmake-staging") &&
-    !text.includes("candidate-staging") &&
-    !text.includes(".pressmake")
-  ) {
+  if (!/pressmake-staging|candidate-staging|\.pressmake|file:\/\//i.test(text)) {
     return text;
   }
 
-  // 1. Rewrite Markdown links pointing at ephemeral staging `file://` URLs.
+  // 1. Rewrite Markdown links pointing at ephemeral staging locations.
   let out = text.replace(
-    /\[([^\r\n\]]+)\]\((file:\/\/[^\r\n)]+)\)/gi,
-    (full, rawLabel: string, rawUrl: string) => {
-      const relTarget = extractStagingRelativeTarget(rawUrl);
+    /\[([^\r\n\]]+)\]\([ \t]*(?:<([^>\r\n]+)>|([^\s)]+))(?:[ \t]+(?:"[^"\r\n]*"|'[^'\r\n]*'))?[ \t]*\)/g,
+    (full, rawLabel: string, angleUrl: string | undefined, bareUrl: string | undefined) => {
+      const relTarget = extractStagingRelativeTarget(angleUrl ?? bareUrl ?? "");
       if (!relTarget) return full;
       const cleanedLabel = sanitizeStagingPathsInChatText(rawLabel).trim();
       const hadBackticks = /^`[^`]+`$/.test(cleanedLabel);
@@ -155,7 +151,7 @@ export function sanitizeStagingPathsInChatText(text: string): string {
   );
 
   // 2. Rewrite angle-bracket autolinks `<file://...>` pointing at staging paths.
-  out = out.replace(/<(file:\/\/[^\s<>]+)>/gi, (full, rawUrl: string) => {
+  out = out.replace(/<(file:\/\/[^<>\r\n]+)>/gi, (full, rawUrl: string) => {
     const relTarget = extractStagingRelativeTarget(rawUrl);
     return relTarget ?? full;
   });
@@ -180,6 +176,7 @@ export function sanitizeStagingPathsInChatText(text: string): string {
     const prevCh = out[markerStart - 1];
     if (prevCh !== "/" && prevCh !== "\\") continue;
     const prefixStart = findBareStagingPrefixStart(out, markerStart);
+    if (prefixStart === null) continue;
     const lastMatchedChar = match[0][match[0].length - 1];
     const hasTrailingSlash = lastMatchedChar === "/" || lastMatchedChar === "\\";
     if (!hasTrailingSlash) {

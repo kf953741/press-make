@@ -7,6 +7,7 @@ import { LocalCasStore, MediaJobJournal, type PlaytestExecutor } from "@pressmak
 import { PersistedEditableDocumentSchema, PlaytestEvidenceSchema } from "@pressmake/protocol";
 import { sha256Hex } from "@pressmake/protocol/node";
 import { StudioHost } from "../host.js";
+import { createDeterministicStudioSession } from "../project-lifecycle.js";
 import { CreatorSession } from "./creator-session.js";
 
 const tempDirs: string[] = [];
@@ -336,7 +337,20 @@ describe("StudioHost Production Verified Asset Adoption -> CreatorSession -> CAS
       const root = await mkdtemp(path.join(os.tmpdir(), "pm-host-p1-4-entities-"));
       tempDirs.push(root);
       const projectDir = path.join(root, "entity-preserve");
-      const host = new StudioHost({ playtest: makePassingPlaytest() });
+      const host = new StudioHost({
+        playtest: makePassingPlaytest(),
+        codingSessionFactory: ({ initialSnapshot }) => {
+          const base = createDeterministicStudioSession(initialSnapshot);
+          return {
+            ...base,
+            async run(req) {
+              await writeFile(path.join(req.workspaceDir, "src", "editable-document.json"),
+                JSON.stringify({ schemaVersion: 1, entities: [], entityPatchOverlay: {} }));
+              return base.run(req);
+            },
+          };
+        },
+      });
 
       try {
         const created = await host.createProject({
@@ -477,6 +491,51 @@ describe("StudioHost Production Verified Asset Adoption -> CreatorSession -> CAS
           values: Record<string, number | boolean>;
         };
         expect(v3Config.values[firstSpec!.key]).toBe(nextVal);
+
+        // A source edit can intentionally clear all entities. Subsequent saves must use that revision.
+        const v3Project = await host.getProjectState();
+        const v4 = await host.submitAgentTurn({
+          projectId, projectSessionId: v3Project.projectSessionId, prompt: "Clear the editable entities",
+          expectedRevision: 3, expectedCasVersion: v3Project.pointers.casVersion, maxAiRepairRounds: 0,
+        });
+        expect(v4.committed, v4.errorMessage).toBe(true);
+        await host.closeProject();
+        await host.openProject({ projectDir, autoBootstrapV1: false });
+        const cleared = await host.getCreatorSessionState({ projectId });
+        expect(cleared.documentView.entities).toEqual([]);
+        const beforeProjection = await host.getCreatorSessionState({
+          projectId, projectSessionEpoch: cleared.projectSessionEpoch, syncEntities: [],
+        });
+        expect(beforeProjection.documentView.entities).toEqual([]);
+        const retuned = await host.dispatchEditCommand({
+          projectId,
+          command: {
+            operationId: "tune-after-clearing-entities",
+            projectSessionEpoch: cleared.projectSessionEpoch,
+            expectedDocumentRevision: cleared.documentRevision,
+            target: { kind: "param", key: firstSpec!.key },
+            patch: { [firstSpec!.key]: currentVal },
+            applyPolicy: "live",
+            source: "inspector",
+          },
+        });
+        expect(retuned.result.status).toBe("accepted");
+        const clearedDraft = await host.createCreatorCheckpoint({ projectId, promoteToRevision: false });
+        expect(clearedDraft).toMatchObject({ ok: true, checkpointId: expect.any(String) });
+        const clearSession = (host as unknown as { activeCreatorSession: CreatorSession }).activeCreatorSession;
+        const draftRecord = await clearSession.getCheckpointRecord(clearedDraft.checkpointId!);
+        expect(draftRecord?.sourceRev).toBeDefined();
+        const cas = new LocalCasStore(path.join(projectDir, ".pressmake", "cas"));
+        const draftDoc = PersistedEditableDocumentSchema.parse(JSON.parse(
+          (await cas.readSourceFile(draftRecord!.sourceRev!, "src/editable-document.json"))!,
+        ));
+        expect(draftDoc.entities).toEqual([]);
+        expect(await host.createCreatorCheckpoint({ projectId, promoteToRevision: true })).toMatchObject({ ok: true });
+        const clearedDoc = PersistedEditableDocumentSchema.parse(JSON.parse(
+          await readFile(path.join(projectDir, "src", "editable-document.json"), "utf8"),
+        ));
+        expect(clearedDoc.entities).toEqual([]);
+        expect(clearedDoc.entityPatchOverlay).toEqual({});
       } finally {
         await host.closeProject().catch(() => {});
       }

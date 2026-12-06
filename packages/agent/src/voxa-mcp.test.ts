@@ -1,3 +1,6 @@
+import { mkdtemp, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { MAX_VOXA_PROMPT_CHARS } from "@pressmake/protocol";
 import { encodePngRgba, MediaJobJournal } from "@pressmake/core";
@@ -670,7 +673,11 @@ describe("Voxa 3D MCP adapter (voxa-mcp.ts)", () => {
         sleepImpl: async () => {}, maxPollAttempts: 4,
       });
       expect(result.outcome.outcome).toBe("completed");
-      expect(result.job.checkpoint).toEqual({ voxaExportStarted: true });
+      expect(result.job.checkpoint).toMatchObject({
+        voxaExportStarted: true,
+        voxaExportStartedAt: expect.any(String),
+        voxaExportFallbackReason: expect.stringContaining("Export reply was lost"),
+      });
     }
     expect(exports).toBe(2);
     expect(new Set(keys).size).toBe(2);
@@ -942,5 +949,54 @@ describe("Voxa 3D MCP adapter (voxa-mcp.ts)", () => {
       exportFallbackReason: expect.stringContaining("exceeded 600s limit"),
     });
     journalA.close();
+  });
+
+  it("migrates a legacy export clock once and persists the terminal HTTP warning across a journal reopen", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "pm-voxa-export-"));
+    const dbPath = path.join(dir, "media-jobs.sqlite");
+    let journal = new MediaJobJournal(dbPath);
+    let clock = Date.parse("2026-12-06T00:00:00Z");
+    const tools: string[] = [];
+    const rawGlb = makeTinyGlb();
+    const cfg = { protocol: "voxa-3d-mcp" as const, apiKey: "voxa-test-credential", fetchImpl: vi.fn<typeof fetch>(async (input, init) => {
+      if (String(input).endsWith("/raw.glb")) return new Response(new Uint8Array(rawGlb));
+      const rpc = JSON.parse(String(init?.body)) as { id: number; params: { name: string; arguments: { export_id?: string } } };
+      tools.push(rpc.params.name);
+      if (rpc.params.name === "get_export") {
+        expect(rpc.params.arguments.export_id).toBe("legacy-export-id");
+        return Response.json({ error: { message: "provider temporarily unavailable" } }, { status: 503 });
+      }
+      expect(rpc.params.name).toBe("get_task");
+      return mcpJsonResponse(rpc.id, mcpToolResult({ status: "SUCCEEDED", model_urls: { glb: "https://cdn.voxa3d.ai/raw.glb" } }));
+    }) };
+    try {
+      const { job } = journal.claimSubmission({
+        providerId: "voxa3d", providerAccountId: "default", projectId: "project-a", kind: "model3d",
+        idempotencyKey: "legacy-operation", requestFingerprint: "a".repeat(64), model: "textured",
+      });
+      const submitted = journal.recordRemoteSubmitted(job.jobId, { providerJobId: "task-a", expectedVersion: job.version });
+      journal.recordCheckpoint(job.jobId, {
+        checkpoint: { voxaExportStarted: true, voxaExportId: "legacy-export-id" }, expectedVersion: submitted.version,
+      });
+      const progress = vi.fn();
+      const options = { exportMaxWaitMs: 600_000, maxPollAttempts: 1, nowImpl: () => clock, onProgress: progress };
+      const pending = await resumeModel3dWithJournal({ ...options, journal }, job.jobId, cfg);
+      expect(pending.job.ownerPid).toBeNull();
+      expect(pending.job.checkpoint?.voxaExportStartedAt).toBe(new Date(clock).toISOString());
+      expect(progress).toHaveBeenCalledWith(expect.objectContaining({ poll: expect.objectContaining({
+        status: "running", warning: expect.stringContaining("will retry"),
+      }) }));
+
+      journal.close();
+      journal = new MediaJobJournal(dbPath);
+      clock += 601_000;
+      const completed = await resumeModel3dWithJournal({ ...options, journal }, job.jobId, cfg);
+      expect(completed.outcome).toMatchObject({ outcome: "completed", exportFallbackReason: expect.stringContaining("503") });
+      expect(completed.job.checkpoint?.voxaExportFallbackReason).toContain("provider temporarily unavailable");
+      expect(tools).toEqual(["get_export", "get_export", "get_task"]);
+    } finally {
+      journal.close();
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 });

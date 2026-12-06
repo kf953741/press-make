@@ -71,6 +71,7 @@ const O_NOFOLLOW = fsConstants.O_NOFOLLOW ?? 0;
 /** Minimum file size (64 KiB) eligible for stat-keyed SHA-256 caching on immutable/large workspace files. */
 export const SOURCE_STAT_HASH_CACHE_MIN_BYTES = 64 * 1024;
 const MAX_SOURCE_STAT_HASH_CACHE_ENTRIES = 2048;
+const SOURCE_STAT_CACHE_MIN_AGE_NS = 1_000_000_000n;
 
 const COW_FALLBACK_ERRNOS = new Set([
   "EXDEV",
@@ -119,10 +120,19 @@ function statHashCacheKey(st: { dev: bigint; ino: bigint }): string {
   return `${st.dev.toString()}:${st.ino.toString()}`;
 }
 
+function canCacheSourceStat(st: { dev: bigint; ino: bigint; size: bigint; ctimeNs: bigint }): boolean {
+  // Windows can report unstable IDs and delay file times until writer handles close.
+  // Coarse clocks can stamp successive writes with the same time. Let the change time age
+  // before caching so even a sub-millisecond stamp from a coarse kernel clock is safe.
+  return process.platform !== "win32" && st.dev !== 0n && st.ino !== 0n &&
+    st.ctimeNs % 1_000_000n !== 0n && st.size >= BigInt(SOURCE_STAT_HASH_CACHE_MIN_BYTES) &&
+    BigInt(Date.now()) * 1_000_000n - st.ctimeNs >= SOURCE_STAT_CACHE_MIN_AGE_NS;
+}
+
 function lookupSourceStatHashCache(
   st: { dev: bigint; ino: bigint; size: bigint; mtimeNs: bigint; ctimeNs: bigint },
 ): { sha256Hex: string; bytes: number } | null {
-  if (st.size < BigInt(SOURCE_STAT_HASH_CACHE_MIN_BYTES)) return null;
+  if (!canCacheSourceStat(st)) return null;
   const key = statHashCacheKey(st);
   const hit = sourceStatHashCache.get(key);
   if (
@@ -145,7 +155,7 @@ function storeSourceStatHashCache(
   st: { dev: bigint; ino: bigint; size: bigint; mtimeNs: bigint; ctimeNs: bigint },
   result: { sha256Hex: string; bytes: number },
 ): void {
-  if (st.size < BigInt(SOURCE_STAT_HASH_CACHE_MIN_BYTES)) return;
+  if (!canCacheSourceStat(st)) return;
   const key = statHashCacheKey(st);
   if (sourceStatHashCache.has(key)) {
     sourceStatHashCache.delete(key);
@@ -493,9 +503,7 @@ async function writeFileAtomicDurable(filePath: string, data: Uint8Array | strin
 
 /**
  * Streams a regular non-symlink file into SHA-256 without loading >64 MiB binary assets into RAM.
- * When `useStatCache` is enabled for large files (>= 64 KiB), validates `(path, dev, ino, size, mtimeNs, ctimeNs)`
- * after verifying no symlink segments so unchanged multi-hundred-MB art sources avoid redundant hashing,
- * while any 1-byte mutation (or timestamp/inode change) forces full streaming SHA-256 recomputation.
+ * Eligible large files reuse a hash for unchanged identity, size and file times on the verified handle.
  */
 async function hashRegularFileStreamingNoFollow(
   filePath: string,
@@ -503,17 +511,14 @@ async function hashRegularFileStreamingNoFollow(
   opts?: { useStatCache?: boolean },
 ): Promise<{ sha256Hex: string; bytes: number }> {
   signal?.throwIfAborted();
-  if (opts?.useStatCache) {
-    await assertNoSymlinkPath(filePath, { leaf: "file" });
-    const pre = await lstat(filePath, { bigint: true });
-    if (pre.isFile() && !pre.isSymbolicLink()) {
-      const cached = lookupSourceStatHashCache(pre);
-      if (cached) return cached;
-    }
-  }
   const fh = await openVerifiedRegularFile(filePath);
   try {
     const before = await fh.stat({ bigint: true });
+    signal?.throwIfAborted();
+    if (opts?.useStatCache) {
+      const cached = lookupSourceStatHashCache(before);
+      if (cached) return cached;
+    }
     const beforeSize = Number(before.size);
     const hash = createHash("sha256");
     let bytes = 0;
@@ -552,7 +557,7 @@ async function hashRegularFileStreamingNoFollow(
  * Materializes an independent writable file, preferring zero-copy Copy-on-Write:
  * - On macOS same-volume APFS for large files (>= 1 MiB), uses native `clonefile(2)` via `/bin/cp -c -P`
  *   (because libuv's `uv_fs_copyfile` on Darwin does not invoke `clonefile(2)`).
- * - On Linux (or filesystems supporting `COPYFILE_FICLONE_FORCE`), uses `copyFile(..., COPYFILE_EXCL | COPYFILE_FICLONE_FORCE)`.
+ * - On Linux, uses `copyFile(..., COPYFILE_EXCL | COPYFILE_FICLONE_FORCE)` to detect a successful clone.
  * - On all remaining paths/platforms, attempts `copyFile(..., COPYFILE_EXCL | COPYFILE_FICLONE)` and falls back
  *   safely to plain `copyFile(..., COPYFILE_EXCL)` whenever CoW flags are unsupported by the filesystem.
  */
@@ -597,21 +602,26 @@ export async function copyFileCowOrStream(
         await lstat(destPath);
       } catch (err) {
         if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+        const scratch = await mkdtemp(path.join(parent, ".pm-clone-"));
+        const cloned = path.join(scratch, "file");
         try {
-          await execFileAsync("/bin/cp", ["-c", "-P", "--", srcPath, destPath], { timeout: 15_000 });
-          const destStat = await lstat(destPath);
-          if (destStat.isSymbolicLink() || !destStat.isFile()) {
-            throw new SandboxViolationError(`CoW copy did not produce a regular file: ${destPath}`);
+          const clonedOk = await execFileAsync("/bin/cp", ["-c", "-P", "--", srcPath, cloned], { timeout: 15_000 })
+            .then(() => true, () => false);
+          if (clonedOk) {
+            const clonedStat = await lstat(cloned);
+            if (clonedStat.isSymbolicLink() || !clonedStat.isFile()) {
+              throw new SandboxViolationError(`CoW copy did not produce a regular file: ${destPath}`);
+            }
+            // Publish exclusively, including when another writer creates destPath during the clone.
+            await link(cloned, destPath);
+            mode = "cow";
           }
-          mode = "cow";
-        } catch (cpErr) {
-          if (cpErr instanceof SandboxViolationError) throw cpErr;
-          // Clean up any partial clone target and fall back cleanly to copyFile(COPYFILE_FICLONE / EXCL).
-          await rm(destPath, { force: true }).catch(() => {});
+        } finally {
+          await rm(scratch, { recursive: true, force: true });
         }
       }
     }
-  } else if (fsConstants.COPYFILE_FICLONE_FORCE && (process.platform !== "darwin" || Boolean(options?.copyFileImpl))) {
+  } else if (fsConstants.COPYFILE_FICLONE_FORCE && (process.platform === "linux" || options?.copyFileImpl)) {
     try {
       await copyFn(srcPath, destPath, fsConstants.COPYFILE_EXCL | fsConstants.COPYFILE_FICLONE_FORCE);
       mode = "cow";
@@ -672,7 +682,7 @@ export async function copyTrackedWorkspace(src: string, dest: string, signal?: A
       if (st.isSymbolicLink() || !st.isFile()) {
         throw new SandboxViolationError(`Symlink or non-regular file forbidden in workspace: ${rel}`);
       }
-      return { rel, input, destPath: path.join(canonicalDest, rel), size: Number(st.size), st };
+      return { input, destPath: path.join(canonicalDest, rel), size: Number(st.size) };
     },
     signal,
   );
@@ -680,34 +690,10 @@ export async function copyTrackedWorkspace(src: string, dest: string, signal?: A
   const copyOne = async (item: (typeof sized)[number]): Promise<void> => {
     signal?.throwIfAborted();
     await assertNoSymlinkPath(item.input, { leaf: "file" });
-    const cachedSrc =
-      item.st.size >= BigInt(SOURCE_STAT_HASH_CACHE_MIN_BYTES)
-        ? lookupSourceStatHashCache(item.st)
-        : null;
     await copyFileCowOrStream(item.input, item.destPath, item.size, {
       skipMkdir: true,
       destVolumeHint,
     });
-    if (cachedSrc) {
-      const [srcAfter, destAfter] = await Promise.all([
-        lstat(item.input, { bigint: true }),
-        lstat(item.destPath, { bigint: true }),
-      ]);
-      if (
-        srcAfter.isFile() &&
-        !srcAfter.isSymbolicLink() &&
-        srcAfter.dev === item.st.dev &&
-        srcAfter.ino === item.st.ino &&
-        srcAfter.size === item.st.size &&
-        srcAfter.mtimeNs === item.st.mtimeNs &&
-        srcAfter.ctimeNs === item.st.ctimeNs &&
-        destAfter.isFile() &&
-        !destAfter.isSymbolicLink() &&
-        destAfter.size === item.st.size
-      ) {
-        storeSourceStatHashCache(destAfter, cachedSrc);
-      }
-    }
   };
 
   if (process.platform === "darwin") {
@@ -948,27 +934,10 @@ export class LocalCasStore {
     deferShardSync?: Set<string>,
   ): Promise<string> {
     const target = await this.checkStorePath(this.blobPathFor(digestHex), "file", true);
-    const existingStat = await lstat(target, { bigint: true }).catch(() => null);
-    if (existingStat && existingStat.isFile() && !existingStat.isSymbolicLink() && existingStat.size === BigInt(expectedBytes)) {
-      const cached = lookupSourceStatHashCache(existingStat);
-      if (cached && cached.bytes === expectedBytes && cached.sha256Hex === digestHex) {
-        return target;
-      }
-      const existing = await sha256FileStreaming(target).catch(() => null);
+    const existingStat = await lstat(target).catch(() => null);
+    if (existingStat && existingStat.isFile() && !existingStat.isSymbolicLink() && existingStat.size === expectedBytes) {
+      const existing = await hashRegularFileStreamingNoFollow(target).catch(() => null);
       if (existing && existing.bytes === expectedBytes && existing.sha256Hex === digestHex) {
-        const afterStat = await lstat(target, { bigint: true }).catch(() => null);
-        if (
-          afterStat &&
-          afterStat.isFile() &&
-          !afterStat.isSymbolicLink() &&
-          afterStat.dev === existingStat.dev &&
-          afterStat.ino === existingStat.ino &&
-          afterStat.size === existingStat.size &&
-          afterStat.mtimeNs === existingStat.mtimeNs &&
-          afterStat.ctimeNs === existingStat.ctimeNs
-        ) {
-          storeSourceStatHashCache(afterStat, existing);
-        }
         return target;
       }
     }

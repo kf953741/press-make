@@ -1698,7 +1698,7 @@ describe("AcpCodingSession end-to-end lifecycle (execute, stdio relay, fork/fall
         compactedAt: ts,
         summary: longSummary,
         transcript: [
-          { role: "assistant", text: longSummary, at: ts },
+          { role: "assistant", content: longSummary.replace(/\s+/g, "  "), at: ts },
           { role: "user", text: "继续优化角色抓取动作", at: "2026-12-06T12:01:00.000Z" },
         ],
       }),
@@ -1751,5 +1751,15 @@ describe("AcpCodingSession end-to-end lifecycle (execute, stdio relay, fork/fall
       "Earlier milestone summary",
       "Follow-up assistant message",
     ]);
+
+    const sharedPrefix = "shared context ".repeat(50);
+    const sameTruncatedPrefix = ExternalCliSnapshotSchema.parse({
+      ...distinctSnap,
+      payloadJson: JSON.stringify({
+        summary: `${sharedPrefix}summary suffix`,
+        messages: [{ role: "assistant", content: `${sharedPrefix}distinct suffix`, at: ts }],
+      }),
+    });
+    expect(extractPortableTranscript(sameTruncatedPrefix, { maxEntryChars: 100 })).toHaveLength(2);
   });
 });
