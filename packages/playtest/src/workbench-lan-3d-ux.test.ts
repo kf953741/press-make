@@ -90,7 +90,7 @@ let distFiles: Record<string, Buffer>;
 
 beforeAll(async () => {
   const { executablePath } = await resolveChromiumBinary();
-  const [launched, html, appJs, glbWebglJs, stylesCss, inspectorCss, studioUxCss] = await Promise.all([
+  const [launched, html, appJs, glbWebglJs, stylesCss, inspectorCss, studioUxCss, cloudPublishCss] = await Promise.all([
     chromium.launch({
       headless: true,
       chromiumSandbox: true,
@@ -103,6 +103,7 @@ beforeAll(async () => {
     readFile(new URL("styles.css", DIST)),
     readFile(new URL("session/object-inspector.css", DIST)),
     readFile(new URL("studio-ux/studio-ux.css", DIST)),
+    readFile(new URL("cloud-publish/cloud-publish.css", DIST)),
   ]);
   browser = launched;
   distFiles = {
@@ -112,6 +113,7 @@ beforeAll(async () => {
     "/styles.css": stylesCss,
     "/session/object-inspector.css": inspectorCss,
     "/studio-ux/studio-ux.css": studioUxCss,
+    "/cloud-publish/cloud-publish.css": cloudPublishCss,
   };
 }, SUITE_TIMEOUT_MS);
 
