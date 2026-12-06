@@ -7,6 +7,13 @@ import path from "node:path";
 import { deflateSync } from "node:zlib";
 import { BrowserWindow, app, dialog, protocol, session, type Session } from "electron";
 import { redactMediaProviderText, resolveHealthyTempDir } from "@pressmake/agent";
+import {
+  buildDesktopWorkbenchCloudCspSources,
+  isAllowedDesktopCloudFrameUrl,
+  isAllowedDesktopCloudSubresourceUrl,
+  resolveDesktopCloudOriginConfigFromEnv,
+  type NormalizedCloudOriginConfig,
+} from "@pressmake/cloud-contract";
 import { inferArtifactContentType, type BuiltArtifact, type PlaytestProfile } from "@pressmake/protocol";
 import { normalizeAndHashManifest, sha256Hex } from "@pressmake/protocol/node";
 import {
@@ -135,19 +142,28 @@ const RENDERER_MIME: Record<string, string> = {
   ".json": "application/json; charset=utf-8",
 };
 
-const WORKBENCH_CSP = [
-  "default-src 'self'",
-  "script-src 'self'",
-  "style-src 'self' 'unsafe-inline'",
-  "img-src 'self' data: blob:",
-  "media-src data: blob:",
-  "font-src 'self'",
-  "connect-src 'none'",
-  "frame-src http://127.0.0.1:*",
-  "object-src 'none'",
-  "base-uri 'none'",
-  "frame-ancestors 'none'",
-].join("; ");
+const DESKTOP_CLOUD_ORIGINS: NormalizedCloudOriginConfig = resolveDesktopCloudOriginConfigFromEnv(process.env);
+
+function buildDesktopWorkbenchCsp(
+  cloudOrigins: NormalizedCloudOriginConfig = DESKTOP_CLOUD_ORIGINS,
+): string {
+  const cloudCsp = buildDesktopWorkbenchCloudCspSources(cloudOrigins);
+  return [
+    "default-src 'self'",
+    "script-src 'self'",
+    "style-src 'self' 'unsafe-inline'",
+    `img-src 'self' data: blob: ${cloudCsp.imgSrc.join(" ")}`,
+    "media-src data: blob:",
+    "font-src 'self'",
+    "connect-src 'none'",
+    `frame-src http://127.0.0.1:* ${cloudCsp.frameSrc.join(" ")}`,
+    "object-src 'none'",
+    "base-uri 'none'",
+    "frame-ancestors 'none'",
+  ].join("; ");
+}
+
+const WORKBENCH_CSP = buildDesktopWorkbenchCsp(DESKTOP_CLOUD_ORIGINS);
 
 let mainWindow: BrowserWindow | null = null;
 let workerBridge: StudioWorkerBridge | null = null;
@@ -227,6 +243,7 @@ function lockWorkbenchSession(
   getActivePreviewOrigin: () => string | null,
   onBlocked?: (url: string) => void,
   getGameServicesGrant?: DesktopIpcController["getPreviewGameServicesGrant"],
+  cloudOrigins: NormalizedCloudOriginConfig = DESKTOP_CLOUD_ORIGINS,
 ): void {
   workbench.setPermissionRequestHandler((_wc, _perm, cb) => cb(false));
   workbench.setPermissionCheckHandler(() => false);
@@ -250,6 +267,7 @@ function lockWorkbenchSession(
       allowed = previewOrigin !== null && URL.parse(url)?.origin === previewOrigin;
     }
     if (!allowed) allowed = getScopedToken(details) !== null;
+    if (!allowed) allowed = isAllowedDesktopCloudSubresourceUrl(url, details.resourceType, cloudOrigins);
     if (!allowed) onBlocked?.(url);
     callback({ cancel: !allowed });
   });
@@ -267,8 +285,13 @@ function lockWorkbenchSession(
   });
 }
 
-function registerWorkbenchProtocol(workbench: Session, rendererDir: string): void {
+function registerWorkbenchProtocol(
+  workbench: Session,
+  rendererDir: string,
+  cloudOrigins: NormalizedCloudOriginConfig = DESKTOP_CLOUD_ORIGINS,
+): void {
   const canonicalRendererDir = path.resolve(rendererDir);
+  const workbenchCsp = cloudOrigins === DESKTOP_CLOUD_ORIGINS ? WORKBENCH_CSP : buildDesktopWorkbenchCsp(cloudOrigins);
   workbench.protocol.handle(WORKBENCH_SCHEME, async (request) => {
     try {
       const url = new URL(request.url);
@@ -298,7 +321,7 @@ function registerWorkbenchProtocol(workbench: Session, rendererDir: string): voi
         status: 200,
         headers: {
           "content-type": contentType,
-          "content-security-policy": WORKBENCH_CSP,
+          "content-security-policy": workbenchCsp,
           "x-content-type-options": "nosniff",
           "cache-control": "no-store",
         },
@@ -314,7 +337,9 @@ function createWorkbenchWindow(params: {
   preloadPath: string;
   showWindow: boolean;
   getAllowedPreviewOrigin: () => string | null;
+  cloudOrigins?: NormalizedCloudOriginConfig;
 }): BrowserWindow {
+  const cloudOrigins = params.cloudOrigins ?? DESKTOP_CLOUD_ORIGINS;
   const platformChrome =
     process.platform === "darwin"
       ? {
@@ -376,7 +401,8 @@ function createWorkbenchWindow(params: {
     try {
       const targetOrigin = new URL(details.url).origin;
       const allowedPreview = params.getAllowedPreviewOrigin();
-      if (!allowedPreview || targetOrigin !== allowedPreview) {
+      const isAllowedPreview = Boolean(allowedPreview && targetOrigin === allowedPreview);
+      if (!isAllowedPreview && !isAllowedDesktopCloudFrameUrl(details.url, cloudOrigins)) {
         details.preventDefault();
       }
     } catch {
@@ -2416,14 +2442,16 @@ async function bootstrapDesktopApp(): Promise<void> {
       ? "pressmake-workbench-smoke"
       : "persist:pressmake-workbench";
   const workbench = session.fromPartition(workbenchPartition, { cache: false });
+  const cloudOrigins = resolveDesktopCloudOriginConfigFromEnv(process.env);
   const blockedWorkbenchRequests = new Set<string>();
   lockWorkbenchSession(
     workbench,
     () => ipcController?.getActivePreviewOrigin() ?? null,
     IS_SMOKE_TEST ? (url) => { blockedWorkbenchRequests.add(url); } : undefined,
     (origin) => ipcController?.getPreviewGameServicesGrant(origin) ?? null,
+    cloudOrigins,
   );
-  registerWorkbenchProtocol(workbench, paths.rendererDir);
+  registerWorkbenchProtocol(workbench, paths.rendererDir, cloudOrigins);
 
   const secretStore = createElectronSecretStore();
   const cloudSecretStore = createElectronSecretStore(
@@ -2524,6 +2552,7 @@ async function bootstrapDesktopApp(): Promise<void> {
     preloadPath: paths.preloadPath,
     showWindow: !IS_SMOKE_TEST && !IS_GPU_PROBE_SMOKE,
     getAllowedPreviewOrigin: () => ipcController?.getActivePreviewOrigin() ?? null,
+    cloudOrigins,
   });
   mainWindow = win;
 

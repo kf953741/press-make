@@ -11,11 +11,19 @@ import {
   CLOUD_API_ROUTES,
   CLOUD_IPC_CHANNELS,
   CLOUD_UPLOAD_HEADERS,
+  buildDesktopWorkbenchCloudCspSources,
   cloudFail,
   cloudOk,
+  isAllowedDesktopCloudFrameUrl,
+  isAllowedDesktopCloudSubresourceUrl,
+  resolveDesktopCloudOriginConfigFromEnv,
   type CloudAccountQuotaSnapshot,
+  type CloudDesktopPortalOriginInfo,
+  type CloudFeedResponse,
   type CloudLocalReleaseReceipt,
   type CloudPublishedRelease,
+  type CloudRecordViewResponse,
+  type CloudToggleLikeResponse,
   type CloudUploadProgressEvent,
   type CloudUserProfile,
 } from "@pressmake/cloud-contract";
@@ -888,5 +896,280 @@ describe("Desktop CloudAuthManager & CloudPublish IPC", () => {
     } finally {
       controller.dispose();
     }
+  });
+
+  it("handles Phase 1.5 community IPC channels (fetchFeed, toggleLike, recordView, getPortalOrigin) with strict auth, Zod, and redaction boundaries", async () => {
+    const root = await makeTempDir("pm-cloud-community-ipc-");
+    getAppPathMock.mockReturnValue(root);
+
+    const accessToken = "pm_community_ipc_bearer_secret_112233445566";
+    const releaseId = "relcomm012345678";
+    const requests: Array<{
+      method: string;
+      pathname: string;
+      search: string;
+      auth: string | undefined;
+      body?: unknown;
+    }> = [];
+
+    const server = http.createServer((req, res) => {
+      void (async () => {
+        const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+        const url = new URL(req.url ?? "/", origin);
+        const rawBody = req.method === "POST" ? (await readBodyBuffer(req)).toString("utf8") : "";
+        const body = rawBody ? JSON.parse(rawBody) : undefined;
+        requests.push({
+          method: req.method ?? "",
+          pathname: url.pathname,
+          search: url.search,
+          auth: req.headers.authorization,
+          ...(body !== undefined ? { body } : {}),
+        });
+
+        if (req.method === "GET" && url.pathname === CLOUD_API_ROUTES.feed) {
+          const isAuthed = req.headers.authorization === `Bearer ${accessToken}`;
+          if (url.searchParams.get("mine") === "1" && !isAuthed) {
+            sendJson(res, 401, cloudFail("UNAUTHORIZED", "Unauthorized"));
+            return;
+          }
+          sendJson(
+            res,
+            200,
+            cloudOk({
+              items: [
+                {
+                  releaseId,
+                  title: "Sunlit Cove",
+                  description: "Sailing arcade game",
+                  tags: ["2d", "arcade"],
+                  engineId: "phaser-2d",
+                  playUrl: `${origin}/g/${releaseId}`,
+                  coverUrl: `${origin}/cdn/covers/${releaseId}.png`,
+                  totalBytes: 220_000,
+                  author: { id: SAMPLE_USER.id, handle: SAMPLE_USER.handle, displayName: SAMPLE_USER.displayName },
+                  viewCount: 120,
+                  likeCount: 15,
+                  ...(isAuthed ? { viewerHasLiked: true } : {}),
+                  publishedAt: "2026-12-06T12:00:00.000Z",
+                },
+              ],
+              nextCursor: null,
+              generatedAt: "2026-12-06T12:01:00.000Z",
+              source: "d1" as const,
+            }),
+          );
+          return;
+        }
+
+        if (url.pathname === CLOUD_API_ROUTES.releaseLike(releaseId)) {
+          if (req.headers.authorization !== `Bearer ${accessToken}`) {
+            sendJson(res, 401, cloudFail("UNAUTHORIZED", `Rejected ${String(req.headers.authorization)}`));
+            return;
+          }
+          if (req.method === "POST") {
+            sendJson(
+              res,
+              200,
+              cloudOk({ releaseId, liked: true, viewerHasLiked: true, likeCount: 16, changed: true }),
+            );
+            return;
+          }
+          if (req.method === "DELETE") {
+            sendJson(
+              res,
+              200,
+              cloudOk({ releaseId, liked: false, viewerHasLiked: false, likeCount: 15, changed: true }),
+            );
+            return;
+          }
+        }
+
+        if (url.pathname === CLOUD_API_ROUTES.releaseLike("relleak012345678")) {
+          sendJson(res, 500, cloudFail("INTERNAL_ERROR", `Server crashed for Bearer ${accessToken}`));
+          return;
+        }
+
+        if (req.method === "POST" && url.pathname === CLOUD_API_ROUTES.releaseView(releaseId)) {
+          sendJson(
+            res,
+            200,
+            cloudOk({ releaseId, counted: true, viewCount: 121, dedupeWindowSeconds: 1800 }),
+          );
+          return;
+        }
+
+        sendJson(res, 404, cloudFail("INVALID_REQUEST", `Unexpected ${req.method} ${url.pathname}`));
+      })();
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+    activeServers.push(server);
+    const portalOrigin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+    const cloudSecretStore = new InMemorySecretStore();
+    const frame = { url: `${WORKBENCH_ORIGIN}/index.html` };
+    const sender = Object.assign(new EventEmitter(), {
+      mainFrame: frame,
+      isDestroyed: () => false,
+      send: vi.fn(),
+    });
+    const invoke = (channel: string, args?: unknown) =>
+      handlers.get(channel)!({ sender, senderFrame: frame }, args);
+
+    const controller = registerDesktopIpc({
+      mainWindow: { isDestroyed: () => false, webContents: sender } as unknown as BrowserWindow,
+      worker: { call: vi.fn(), onEvent: () => () => {} } as unknown as StudioWorkerBridge,
+      secretStore: new InMemorySecretStore(),
+      cloudSecretStore,
+      cloudEnv: { PRESSMAKE_CLOUD_PORTAL_ORIGIN: portalOrigin },
+      cloudOpenExternal: openExternalMock,
+      isPackaged: false,
+      managedProjectsRoot: root,
+    });
+
+    try {
+      // 1. Subframe callers are rejected on all 4 new channels
+      for (const ch of [
+        CLOUD_IPC_CHANNELS.fetchFeed,
+        CLOUD_IPC_CHANNELS.toggleLike,
+        CLOUD_IPC_CHANNELS.recordView,
+        CLOUD_IPC_CHANNELS.getPortalOrigin,
+      ]) {
+        await expect(
+          handlers.get(ch)!({ sender, senderFrame: { url: frame.url } }, {}),
+        ).rejects.toThrow(/non-main subframe/i);
+      }
+
+      // 2. getPortalOrigin returns resolved origin config
+      const originInfo = (await invoke(CLOUD_IPC_CHANNELS.getPortalOrigin)) as CloudDesktopPortalOriginInfo;
+      expect(originInfo).toEqual({
+        portalOrigin,
+        sandboxHostPattern: "g-{releaseId}.bigsmart.cc",
+        allowLocalhostHttp: true,
+      });
+
+      // 3. Anonymous fetchFeed works; mine=true and toggleLike are rejected when signed out
+      const anonFeed = (await invoke(CLOUD_IPC_CHANNELS.fetchFeed, {
+        sort: "views",
+        range: "month",
+        q: "cove",
+        limit: 10,
+      })) as CloudFeedResponse;
+      expect(anonFeed.items).toHaveLength(1);
+      expect(anonFeed.items[0]?.viewerHasLiked).toBeUndefined();
+      expect(requests[0]?.auth).toBeUndefined();
+
+      await expect(
+        invoke(CLOUD_IPC_CHANNELS.fetchFeed, { mine: true }),
+      ).rejects.toThrow(/登录|Sign in/i);
+
+      await expect(
+        invoke(CLOUD_IPC_CHANNELS.toggleLike, { releaseId, liked: true }),
+      ).rejects.toThrow(/登录|Sign in/i);
+
+      // 4. Anonymous recordView defaults source to "desktop_embed"
+      const anonView = (await invoke(CLOUD_IPC_CHANNELS.recordView, {
+        releaseId,
+        sessionNonce: "desktop_sess_01",
+      })) as CloudRecordViewResponse;
+      expect(anonView).toEqual({ releaseId, counted: true, viewCount: 121, dedupeWindowSeconds: 1800 });
+      expect(requests[1]?.body).toEqual({ source: "desktop_embed", sessionNonce: "desktop_sess_01" });
+
+      // 5. Strict Zod validation rejects extra keys and malformed params
+      await expect(
+        invoke(CLOUD_IPC_CHANNELS.fetchFeed, { sort: "views", extraKey: 1 }),
+      ).rejects.toThrow();
+      await expect(
+        invoke(CLOUD_IPC_CHANNELS.toggleLike, { releaseId: "INVALID_ID", liked: true }),
+      ).rejects.toThrow();
+      await expect(
+        invoke(CLOUD_IPC_CHANNELS.toggleLike, { releaseId, liked: "yes" }),
+      ).rejects.toThrow();
+      await expect(
+        invoke(CLOUD_IPC_CHANNELS.recordView, { releaseId, source: "unknown_source" }),
+      ).rejects.toThrow();
+      await expect(
+        invoke(CLOUD_IPC_CHANNELS.recordView, { releaseId, sessionNonce: "bad" }),
+      ).rejects.toThrow();
+
+      // 6. Sign in via stored encrypted session -> mine=true & toggleLike work & errors redact token
+      await cloudSecretStore.setSecret(
+        "pressmake-cloud-session",
+        JSON.stringify({
+          schemaVersion: 1,
+          portalOrigin,
+          accessToken,
+          expiresAt: "2027-12-06T00:00:00.000Z",
+          user: SAMPLE_USER,
+          quotas: SAMPLE_QUOTAS,
+          updatedAt: "2026-12-06T12:00:00.000Z",
+        }),
+      );
+
+      const myFeed = (await invoke(CLOUD_IPC_CHANNELS.fetchFeed, { mine: true, sort: "likes" })) as CloudFeedResponse;
+      expect(myFeed.items[0]?.viewerHasLiked).toBe(true);
+      expect(requests[2]?.auth).toBe(`Bearer ${accessToken}`);
+
+      const liked = (await invoke(CLOUD_IPC_CHANNELS.toggleLike, {
+        releaseId,
+        liked: true,
+      })) as CloudToggleLikeResponse;
+      expect(liked).toEqual({ releaseId, liked: true, viewerHasLiked: true, likeCount: 16, changed: true });
+
+      const unliked = (await invoke(CLOUD_IPC_CHANNELS.toggleLike, {
+        releaseId,
+        liked: false,
+      })) as CloudToggleLikeResponse;
+      expect(unliked).toEqual({ releaseId, liked: false, viewerHasLiked: false, likeCount: 15, changed: true });
+
+      // Token redaction on IPC error
+      let likeErr: unknown;
+      try {
+        await invoke(CLOUD_IPC_CHANNELS.toggleLike, {
+          releaseId: "relleak012345678",
+          liked: true,
+        });
+      } catch (err) {
+        likeErr = err;
+      }
+      expect(likeErr).toBeInstanceOf(Error);
+      expect((likeErr as Error).message).not.toContain(accessToken);
+      expect((likeErr as Error).message).toContain("[REDACTED]");
+    } finally {
+      controller.dispose();
+    }
+  });
+
+  it("enforces Desktop 4-layer cloud CSP, subresource, and frame navigation security boundaries", () => {
+    const prodOrigins = resolveDesktopCloudOriginConfigFromEnv({});
+    const cspSources = buildDesktopWorkbenchCloudCspSources(prodOrigins);
+    expect(cspSources.imgSrc).toEqual(["https://play.bigsmart.cc"]);
+    expect(cspSources.frameSrc).toEqual(["https://play.bigsmart.cc", "https://*.bigsmart.cc"]);
+
+    const id = "rel0123456789abc";
+    // Gate B: onBeforeRequest subresource allowlist
+    expect(isAllowedDesktopCloudSubresourceUrl(`https://play.bigsmart.cc/cdn/covers/${id}.png`, "image", prodOrigins)).toBe(true);
+    expect(isAllowedDesktopCloudSubresourceUrl(`https://play.bigsmart.cc/cdn/covers/${id}.webp`, "image", prodOrigins)).toBe(true);
+    expect(isAllowedDesktopCloudSubresourceUrl(`https://play.bigsmart.cc/g/${id}?embed=1`, "subFrame", prodOrigins)).toBe(true);
+    expect(isAllowedDesktopCloudSubresourceUrl("https://play.bigsmart.cc/assets/portal-client.js", "script", prodOrigins)).toBe(true);
+    expect(isAllowedDesktopCloudSubresourceUrl(`https://g-${id}.bigsmart.cc/index.html`, "subFrame", prodOrigins)).toBe(true);
+    expect(isAllowedDesktopCloudSubresourceUrl(`https://g-${id}.bigsmart.cc/assets/main.js`, "script", prodOrigins)).toBe(true);
+
+    // Gate B strict denials: trapOrigin, direct /api/v1/*, non-sandbox subdomains, mainFrame, external domains
+    expect(isAllowedDesktopCloudSubresourceUrl("http://127.0.0.1:54321/workbench-session", "xhr", prodOrigins)).toBe(false);
+    expect(isAllowedDesktopCloudSubresourceUrl("https://play.bigsmart.cc/api/v1/feed", "xhr", prodOrigins)).toBe(false);
+    expect(isAllowedDesktopCloudSubresourceUrl(`https://g-${id}.bigsmart.cc/api/v1/feed`, "xhr", prodOrigins)).toBe(false);
+    expect(isAllowedDesktopCloudSubresourceUrl("https://admin.bigsmart.cc/secret.png", "image", prodOrigins)).toBe(false);
+    expect(isAllowedDesktopCloudSubresourceUrl("https://evil.example/tracker.png", "image", prodOrigins)).toBe(false);
+    expect(isAllowedDesktopCloudSubresourceUrl(`https://play.bigsmart.cc/g/${id}`, "subFrame", prodOrigins)).toBe(false);
+    expect(isAllowedDesktopCloudSubresourceUrl(`https://play.bigsmart.cc/g/${id}?embed=1`, "mainFrame", prodOrigins)).toBe(false);
+
+    // Gate C: will-frame-navigate allowlist
+    expect(isAllowedDesktopCloudFrameUrl(`https://play.bigsmart.cc/g/${id}?embed=1`, prodOrigins)).toBe(true);
+    expect(isAllowedDesktopCloudFrameUrl(`https://g-${id}.bigsmart.cc/index.html`, prodOrigins)).toBe(true);
+    expect(isAllowedDesktopCloudFrameUrl(`https://play.bigsmart.cc/g/${id}`, prodOrigins)).toBe(false);
+    expect(isAllowedDesktopCloudFrameUrl("https://play.bigsmart.cc/", prodOrigins)).toBe(false);
+    expect(isAllowedDesktopCloudFrameUrl("https://play.bigsmart.cc/auth/desktop", prodOrigins)).toBe(false);
+    expect(isAllowedDesktopCloudFrameUrl(`https://g-${id}.bigsmart.cc/api/v1/health`, prodOrigins)).toBe(false);
+    expect(isAllowedDesktopCloudFrameUrl("https://evil.example/embed?embed=1", prodOrigins)).toBe(false);
   });
 });

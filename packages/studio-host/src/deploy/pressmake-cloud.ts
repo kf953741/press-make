@@ -20,7 +20,10 @@ import {
   scanTextForSecrets,
   validateCoverImageBytes,
   validateDesktopExchangeRequest,
+  validateFeedQuery,
   validatePublishManifest,
+  validateRecordViewRequest,
+  validateReleaseIdParam,
   validateReleaseMetadataInput,
   validateSafeRelativeArtifactPath,
   validateUpdateReleaseRequest,
@@ -30,22 +33,27 @@ import {
   type CloudCreatePublishSessionRequest,
   type CloudCreatePublishSessionResponse,
   type CloudDesktopExchangeResponse,
+  type CloudDesktopFetchFeedRequest,
   type CloudErrorCode,
+  type CloudFeedResponse,
   type CloudLogoutResponse,
   type CloudMyReleasesResponse,
   type CloudPublishedRelease,
   type CloudPublishManifest,
   type CloudPublishManifestFile,
+  type CloudRecordViewResponse,
   type CloudReleaseMetadataInput,
   type CloudSecretFinding,
   type CloudSupportedEngineId,
   type CloudSupportedServingProfile,
+  type CloudToggleLikeResponse,
   type CloudUnpublishReleaseResponse,
   type CloudUpdateReleaseRequest,
   type CloudUploadCoverReceipt,
   type CloudUploadFileReceipt,
   type CloudUploadProgressEvent,
   type CloudUploadStage,
+  type CloudViewSource,
   type ValidatedCoverImage,
 } from "@pressmake/cloud-contract";
 import { redactSecrets, renderDeployQrSvg } from "./audit.js";
@@ -1254,6 +1262,144 @@ export async function unpublishRelease(
   });
 }
 
+export interface FetchCloudCommunityFeedParams {
+  readonly portalOrigin?: string;
+  readonly accessToken?: string;
+  readonly query?: CloudDesktopFetchFeedRequest;
+  readonly fetchImpl?: typeof fetch;
+  readonly signal?: AbortSignal;
+}
+
+export async function fetchCloudCommunityFeed(
+  params: FetchCloudCommunityFeedParams = {},
+): Promise<CloudFeedResponse> {
+  const accessToken = params.accessToken?.trim() || undefined;
+  const query = params.query;
+  const validated = validateFeedQuery({
+    ...(query?.cursor !== undefined ? { cursor: query.cursor } : {}),
+    ...(query?.limit !== undefined ? { limit: query.limit } : {}),
+    ...(query?.engineId !== undefined ? { engine: query.engineId } : {}),
+    ...(query?.tag !== undefined ? { tag: query.tag } : {}),
+    ...(query?.q !== undefined ? { q: query.q } : {}),
+    ...(query?.sort !== undefined ? { sort: query.sort } : {}),
+    ...(query?.range !== undefined ? { range: query.range } : {}),
+    ...(query?.mine !== undefined ? { mine: query.mine } : {}),
+  });
+  if (!validated.ok) {
+    throw new PressMakeCloudApiError(validated.error.code, validated.error.message, {
+      secretsToRedact: [accessToken],
+    });
+  }
+
+  const { portalOrigin } = resolvePressMakeCloudPortalOrigin({
+    ...(params.portalOrigin ? { portalOrigin: params.portalOrigin } : {}),
+  });
+  const url = new URL(CLOUD_API_ROUTES.feed, portalOrigin);
+  if (query?.sort !== undefined) url.searchParams.set("sort", validated.value.sort);
+  if (query?.range !== undefined && validated.value.range) {
+    url.searchParams.set("range", validated.value.range);
+  }
+  if (validated.value.mine) url.searchParams.set("mine", "1");
+  if (validated.value.engineId) url.searchParams.set("engine", validated.value.engineId);
+  if (validated.value.tag) url.searchParams.set("tag", validated.value.tag);
+  if (validated.value.q) url.searchParams.set("q", validated.value.q);
+  if (validated.value.cursor) url.searchParams.set("cursor", validated.value.cursor);
+  if (query?.limit !== undefined) url.searchParams.set("limit", String(validated.value.limit));
+
+  return cloudFetchJson<CloudFeedResponse>({
+    portalOrigin,
+    endpoint: `${url.pathname}${url.search}`,
+    method: "GET",
+    ...(accessToken ? { accessToken } : {}),
+    ...(params.fetchImpl ? { fetchImpl: params.fetchImpl } : {}),
+    ...(params.signal ? { signal: params.signal } : {}),
+  });
+}
+
+export interface ToggleCloudReleaseLikeParams extends CloudClientRequestOptions {
+  readonly releaseId: string;
+  readonly liked: boolean;
+}
+
+export async function toggleCloudReleaseLike(
+  params: ToggleCloudReleaseLikeParams,
+): Promise<CloudToggleLikeResponse> {
+  const accessToken = params.accessToken?.trim();
+  if (!accessToken) {
+    throw new PressMakeCloudApiError(
+      "UNAUTHORIZED",
+      "Authentication required to like or unlike a release",
+      { status: 401 },
+    );
+  }
+  const idCheck = validateReleaseIdParam(params.releaseId);
+  if (!idCheck.ok) {
+    throw new PressMakeCloudApiError(idCheck.error.code, idCheck.error.message, {
+      secretsToRedact: [accessToken],
+    });
+  }
+  if (typeof params.liked !== "boolean") {
+    throw new PressMakeCloudApiError("INVALID_REQUEST", "liked must be a boolean", {
+      secretsToRedact: [accessToken],
+    });
+  }
+  const { portalOrigin } = resolvePressMakeCloudPortalOrigin({
+    ...(params.portalOrigin ? { portalOrigin: params.portalOrigin } : {}),
+  });
+  return cloudFetchJson<CloudToggleLikeResponse>({
+    portalOrigin,
+    endpoint: CLOUD_API_ROUTES.releaseLike(idCheck.value),
+    method: params.liked ? "POST" : "DELETE",
+    accessToken,
+    ...(params.liked ? { body: {} } : {}),
+    ...(params.fetchImpl ? { fetchImpl: params.fetchImpl } : {}),
+    ...(params.signal ? { signal: params.signal } : {}),
+  });
+}
+
+export interface RecordCloudReleaseViewParams {
+  readonly portalOrigin?: string;
+  readonly accessToken?: string;
+  readonly releaseId: string;
+  readonly source?: CloudViewSource;
+  readonly sessionNonce?: string;
+  readonly fetchImpl?: typeof fetch;
+  readonly signal?: AbortSignal;
+}
+
+export async function recordCloudReleaseView(
+  params: RecordCloudReleaseViewParams,
+): Promise<CloudRecordViewResponse> {
+  const accessToken = params.accessToken?.trim() || undefined;
+  const idCheck = validateReleaseIdParam(params.releaseId);
+  if (!idCheck.ok) {
+    throw new PressMakeCloudApiError(idCheck.error.code, idCheck.error.message, {
+      secretsToRedact: [accessToken],
+    });
+  }
+  const bodyCheck = validateRecordViewRequest({
+    ...(params.source !== undefined ? { source: params.source } : {}),
+    ...(params.sessionNonce !== undefined ? { sessionNonce: params.sessionNonce } : {}),
+  });
+  if (!bodyCheck.ok) {
+    throw new PressMakeCloudApiError(bodyCheck.error.code, bodyCheck.error.message, {
+      secretsToRedact: [accessToken],
+    });
+  }
+  const { portalOrigin } = resolvePressMakeCloudPortalOrigin({
+    ...(params.portalOrigin ? { portalOrigin: params.portalOrigin } : {}),
+  });
+  return cloudFetchJson<CloudRecordViewResponse>({
+    portalOrigin,
+    endpoint: CLOUD_API_ROUTES.releaseView(idCheck.value),
+    method: "POST",
+    ...(accessToken ? { accessToken } : {}),
+    body: bodyCheck.value,
+    ...(params.fetchImpl ? { fetchImpl: params.fetchImpl } : {}),
+    ...(params.signal ? { signal: params.signal } : {}),
+  });
+}
+
 export class PressMakeCloudClient {
   readonly portalOrigin: string;
   private readonly accessToken: string;
@@ -1329,6 +1475,53 @@ export class PressMakeCloudClient {
       portalOrigin: this.portalOrigin,
       accessToken: this.accessToken,
       ...(signal ? { signal } : {}),
+      ...(this.fetchImpl ? { fetchImpl: this.fetchImpl } : {}),
+    });
+  }
+
+  fetchCloudCommunityFeed(
+    query?: CloudDesktopFetchFeedRequest,
+    signal?: AbortSignal,
+  ): Promise<CloudFeedResponse> {
+    return fetchCloudCommunityFeed({
+      portalOrigin: this.portalOrigin,
+      accessToken: this.accessToken,
+      ...(query ? { query } : {}),
+      ...(signal ? { signal } : {}),
+      ...(this.fetchImpl ? { fetchImpl: this.fetchImpl } : {}),
+    });
+  }
+
+  toggleCloudReleaseLike(
+    releaseId: string,
+    liked: boolean,
+    signal?: AbortSignal,
+  ): Promise<CloudToggleLikeResponse> {
+    return toggleCloudReleaseLike({
+      portalOrigin: this.portalOrigin,
+      accessToken: this.accessToken,
+      releaseId,
+      liked,
+      ...(signal ? { signal } : {}),
+      ...(this.fetchImpl ? { fetchImpl: this.fetchImpl } : {}),
+    });
+  }
+
+  recordCloudReleaseView(
+    releaseId: string,
+    opts?: {
+      readonly source?: CloudViewSource;
+      readonly sessionNonce?: string;
+      readonly signal?: AbortSignal;
+    },
+  ): Promise<CloudRecordViewResponse> {
+    return recordCloudReleaseView({
+      portalOrigin: this.portalOrigin,
+      accessToken: this.accessToken,
+      releaseId,
+      ...(opts?.source !== undefined ? { source: opts.source } : {}),
+      ...(opts?.sessionNonce !== undefined ? { sessionNonce: opts.sessionNonce } : {}),
+      ...(opts?.signal ? { signal: opts.signal } : {}),
       ...(this.fetchImpl ? { fetchImpl: this.fetchImpl } : {}),
     });
   }
