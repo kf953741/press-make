@@ -1,14 +1,30 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type {
-  CloudBeginBrowserLoginResult,
-  CloudDesktopAuthStatus,
-  CloudDesktopPublishResult,
-  CloudLocalReleaseReceipt,
-  CloudPublishedRelease,
-  CloudUploadProgressEvent,
-  PressMakeCloudDesktopBridge,
+import {
+  CLOUD_CLEAN_COVER_BRIDGE_EVENTS,
+  type CloudBeginBrowserLoginResult,
+  type CloudDesktopAuthStatus,
+  type CloudDesktopPublishResult,
+  type CloudDesktopSaveCoverResult,
+  type CloudLocalReleaseReceipt,
+  type CloudPublishedRelease,
+  type CloudRemixAttributionRecord,
+  type CloudUploadProgressEvent,
+  type PressMakeCloudDesktopBridge,
 } from "@pressmake/cloud-contract";
 import { createWorkbenchI18n, I18N_DICTIONARIES, type I18nKey } from "../i18n.js";
+import {
+  captureCleanCloudCover,
+  computeCentered16x9CropPlan,
+  resolveLockedLocalPreviewOrigin,
+  type CleanCoverCanvasContextLike,
+  type CleanCoverCanvasLike,
+  type CleanCoverMessageEventLike,
+  type CleanCoverMessageTargetLike,
+} from "./clean-cover-capture.js";
+import {
+  type CloudPublishPanelOptions,
+  type CloudShipCheckState,
+} from "./cloud-publish-panel.js";
 import {
   createCloudPublishPanel,
   formatCloudUploadPercent,
@@ -368,6 +384,9 @@ describe("CloudPublishPanel (PressMake Cloud Phase 1 Workbench UI)", () => {
     bridge?: Partial<PressMakeCloudDesktopBridge>;
     locale?: "zh-CN" | "en-US";
     useExternalModeBar?: boolean;
+    onCaptureCleanCover?: CloudPublishPanelOptions["onCaptureCleanCover"];
+    onRunFullShipCheck?: CloudPublishPanelOptions["onRunFullShipCheck"];
+    getShipCheckState?: CloudPublishPanelOptions["getShipCheckState"];
   }) {
     let currentTarget: CloudPublishTargetInfo | null =
       options && "target" in options ? (options.target ?? null) : makeTarget();
@@ -439,6 +458,9 @@ describe("CloudPublishPanel (PressMake Cloud Phase 1 Workbench UI)", () => {
       onOpenLanShare,
       onOpenExportFallback,
       onCaptureCover,
+      ...(options?.onCaptureCleanCover ? { onCaptureCleanCover: options.onCaptureCleanCover } : {}),
+      ...(options?.onRunFullShipCheck ? { onRunFullShipCheck: options.onRunFullShipCheck } : {}),
+      ...(options?.getShipCheckState ? { getShipCheckState: options.getShipCheckState } : {}),
       onPublished,
       createPublishOpId: () => `op-${++opSeq}`,
     });
@@ -1006,5 +1028,628 @@ describe("CloudPublishPanel (PressMake Cloud Phase 1 Workbench UI)", () => {
       expect(zhVal, `jargon in zh-CN ${key}`).not.toMatch(forbiddenJargon);
       expect(enVal, `jargon in en-US ${key}`).not.toMatch(forbiddenJargon);
     }
+  });
+
+  // ============================================================================
+  // Phase 2 Tests: Draft Preservation, Stale Ship-Check Guard, Stable Updates, Opt-in Remix
+  // ============================================================================
+
+  it("preserves per-revision form drafts across full ship check, retries, clean cover capture, and snapshot refresh", async () => {
+    let shipState: CloudShipCheckState = {
+      status: "needs_check",
+      revKey: "sess-a:3",
+      message: "Run full ship check before publishing",
+    };
+    let shipCheckAttempt = 0;
+    const onRunFullShipCheck = vi.fn(async () => {
+      shipCheckAttempt += 1;
+      if (shipCheckAttempt === 1) {
+        shipState = {
+          status: "failed",
+          revKey: "sess-a:3",
+          message: "Runtime console error detected",
+          reasons: ["Uncaught error on startup"],
+        };
+      } else {
+        shipState = {
+          status: "passed",
+          revKey: "sess-a:3",
+          message: "All checks green",
+        };
+      }
+      h.panel.notifyShipCheckChanged();
+    });
+    const onCaptureCleanCover = vi.fn(
+      async (): Promise<CloudDesktopSaveCoverResult> => ({
+        ok: true,
+        mimeType: "image/webp",
+        extension: "webp",
+        width: 1280,
+        height: 720,
+        bytes: 84_000,
+        captureMode: "clean_hudless",
+        coverDataUrl: "data:image/webp;base64,UklGRkYAAABXRUJQ",
+      }),
+    );
+
+    const h = setupHarness({
+      getShipCheckState: () => shipState,
+      onRunFullShipCheck,
+      onCaptureCleanCover,
+    });
+    await h.panel.refreshAll();
+
+    // User fills every field in the publish form
+    const titleInput = h.container.querySelector('[data-cloud-input="title"]')!;
+    titleInput.value = "Sunlit Cove Deluxe";
+    titleInput.dispatchEvent("input");
+
+    const descInput = h.container.querySelector('[data-cloud-input="description"]')!;
+    descInput.value = "Draft description that must never vanish.";
+    descInput.dispatchEvent("input");
+
+    const tagInput1 = h.container.querySelector('[data-cloud-input="tag"]')!;
+    tagInput1.value = "cozy";
+    tagInput1.dispatchEvent("keydown", { key: "Enter" });
+    const tagInput2 = h.container.querySelector('[data-cloud-input="tag"]')!;
+    tagInput2.value = "sailing";
+    tagInput2.dispatchEvent("keydown", { key: "Enter" });
+
+    const slugInput = h.container.querySelector('[data-cloud-input="project-slug"]')!;
+    slugInput.value = "sunlit-cove-deluxe";
+    slugInput.dispatchEvent("input");
+
+    h.container.querySelector('[data-cloud-visibility="public"]')!.click();
+
+    const remixBox = h.container.querySelector('[data-cloud-input="allow-remix"]')!;
+    expect(remixBox.checked).toBe(false);
+    remixBox.checked = true;
+    remixBox.dispatchEvent("change");
+
+    // Publish is initially blocked until full ship check passes for sess-a:3
+    const publishBtnBefore = h.container.querySelector('[data-cloud-action="publish"]')!;
+    expect(publishBtnBefore.disabled).toBe(true);
+
+    // 1. Run full ship check -> fails first -> form draft stays intact
+    h.container.querySelector('[data-cloud-action="run-ship-check"]')!.click();
+    await flushMicrotasks();
+    expect(onRunFullShipCheck).toHaveBeenCalledTimes(1);
+    expect(h.container.querySelector('[data-cloud-ship-check="failed"]')).not.toBeNull();
+    expect(h.container.querySelector('[data-cloud-action="publish"]')!.disabled).toBe(true);
+    expect(h.container.querySelector('[data-cloud-input="title"]')!.value).toBe("Sunlit Cove Deluxe");
+    expect(h.container.querySelector('[data-cloud-input="description"]')!.value).toBe(
+      "Draft description that must never vanish.",
+    );
+    expect(h.container.querySelector('[data-cloud-input="project-slug"]')!.value).toBe(
+      "sunlit-cove-deluxe",
+    );
+    expect(h.container.querySelector('[data-cloud-input="allow-remix"]')!.checked).toBe(true);
+
+    // 2. Capture clean HD cover in-modal -> updates 16:9 preview & badge, preserves all drafts
+    h.container.querySelector('[data-cloud-action="capture-clean-cover"]')!.click();
+    await flushMicrotasks();
+    expect(onCaptureCleanCover).toHaveBeenCalledTimes(1);
+    const coverImg = h.container.querySelector(".pm-cloud-cover-thumb")!;
+    expect(coverImg.src).toBe("data:image/webp;base64,UklGRkYAAABXRUJQ");
+    expect(h.container.querySelector('[data-cloud-cover-mode="clean_hudless"]')).not.toBeNull();
+    expect(h.container.querySelector('[data-cloud-input="title"]')!.value).toBe("Sunlit Cove Deluxe");
+
+    // 3. Retry full ship check -> passes -> unlocks publish while preserving drafts
+    h.container.querySelector('[data-cloud-action="run-ship-check"]')!.click();
+    await flushMicrotasks();
+    expect(onRunFullShipCheck).toHaveBeenCalledTimes(2);
+    expect(h.container.querySelector('[data-cloud-ship-check="passed"]')).not.toBeNull();
+    expect(h.container.querySelector('[data-cloud-action="publish"]')!.disabled).toBe(false);
+
+    // 4. Snapshot refresh does not clobber draft fields for the same projectSessionId:revision
+    h.panel.syncTargetAndRefresh();
+    expect(h.container.querySelector('[data-cloud-input="title"]')!.value).toBe("Sunlit Cove Deluxe");
+    expect(h.container.querySelector('[data-cloud-input="description"]')!.value).toBe(
+      "Draft description that must never vanish.",
+    );
+    expect(h.container.querySelector('[data-cloud-input="project-slug"]')!.value).toBe(
+      "sunlit-cove-deluxe",
+    );
+    expect(h.container.querySelector('[data-cloud-input="allow-remix"]')!.checked).toBe(true);
+    expect(h.container.querySelector('[data-cloud-tag="cozy"]')).not.toBeNull();
+    expect(h.container.querySelector('[data-cloud-tag="sailing"]')).not.toBeNull();
+  });
+
+  it("blocks publishing when a ship-check receipt belongs to a stale revision or another project", async () => {
+    let shipState: CloudShipCheckState = {
+      status: "passed",
+      revKey: "sess-a:2",
+      message: "Passed for v2",
+    };
+    const h = setupHarness({
+      target: makeTarget({ projectSessionId: "sess-a", revision: 3 }),
+      getShipCheckState: () => shipState,
+      onRunFullShipCheck: vi.fn(async () => {}),
+    });
+    await h.panel.refreshAll();
+
+    // Receipt for sess-a:2 MUST NOT unlock publish for sess-a:3
+    expect(h.container.querySelector('[data-cloud-ship-check="needs_check"]')).not.toBeNull();
+    expect(h.container.querySelector('[data-cloud-action="publish"]')!.disabled).toBe(true);
+    await h.panel.publish();
+    expect(h.bridge.cloudPublishRevision).not.toHaveBeenCalled();
+
+    // Receipt for sess-a:3 unlocks sess-a:3
+    shipState = { status: "passed", revKey: "sess-a:3", message: "Passed for v3" };
+    h.panel.notifyShipCheckChanged();
+    expect(h.container.querySelector('[data-cloud-ship-check="passed"]')).not.toBeNull();
+    expect(h.container.querySelector('[data-cloud-action="publish"]')!.disabled).toBe(false);
+
+    // Switching to another project with same revision number invalidates the old receipt
+    h.setTarget(
+      makeTarget({
+        projectId: "proj-b",
+        projectSessionId: "sess-b",
+        projectName: "Other Project",
+        revision: 3,
+      }),
+    );
+    h.panel.resetForProjectSwitch();
+    expect(h.container.querySelector('[data-cloud-ship-check="needs_check"]')).not.toBeNull();
+    expect(h.container.querySelector('[data-cloud-action="publish"]')!.disabled).toBe(true);
+    await h.panel.publish();
+    expect(h.bridge.cloudPublishRevision).not.toHaveBeenCalled();
+  });
+
+  it("auto-detects existing stable projectSlug for in-place update (vN -> vN+1) and prioritizes /p/<slug> in result card", async () => {
+    const existingStable = makeRelease({
+      releaseId: "rel0123456789ab",
+      projectSlug: "sunlit-cove",
+      projectUrl: "https://play.bigsmart.cc/p/sunlit-cove",
+      revisionNumber: 3,
+      visibility: "public",
+    });
+    const nextRelease = makeRelease({
+      releaseId: "rel9999999999cd",
+      projectSlug: "sunlit-cove",
+      projectUrl: "https://play.bigsmart.cc/p/sunlit-cove",
+      previousReleaseId: "rel0123456789ab",
+      revisionNumber: 4,
+      playUrl: "https://play.bigsmart.cc/g/rel9999999999cd",
+    });
+    const nextReceipt = makeReceipt({
+      releaseId: "rel9999999999cd",
+      projectSlug: "sunlit-cove",
+      projectUrl: "https://play.bigsmart.cc/p/sunlit-cove",
+      previousReleaseId: "rel0123456789ab",
+      revision: 4,
+      playUrl: "https://play.bigsmart.cc/g/rel9999999999cd",
+    });
+    const stableQrSvg =
+      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 12 12"><rect width="12" height="12"/></svg>';
+
+    const h = setupHarness({
+      target: makeTarget({ revision: 4 }),
+      bridge: {
+        cloudListMyReleases: vi.fn(async () => ({ items: [existingStable], nextCursor: null })),
+        cloudPublishRevision: vi.fn(async (): Promise<CloudDesktopPublishResult> => ({
+          ok: true,
+          release: nextRelease,
+          receipt: nextReceipt,
+          projectUrl: "https://play.bigsmart.cc/p/sunlit-cove",
+          projectQrSvg: stableQrSvg,
+          ...(nextReceipt.qrSvg ? { qrSvg: nextReceipt.qrSvg } : {}),
+          warnings: [],
+        })),
+      },
+    });
+    await h.panel.refreshAll();
+
+    // Banner clearly communicates in-place stable link update v3 -> v4
+    const stableBanner = h.container.querySelector('[data-cloud-stable-update="true"]')!;
+    expect(stableBanner).not.toBeNull();
+    expect(stableBanner.textContent).toContain("play.bigsmart.cc/p/sunlit-cove");
+    expect(stableBanner.textContent).toContain("v3 → v4");
+    expect(h.container.querySelector('[data-cloud-input="project-slug"]')).toBeNull();
+
+    // Publish submits projectSlug + expectedLatestReleaseId
+    await h.panel.publish();
+    expect(h.bridge.cloudPublishRevision).toHaveBeenCalledWith(
+      expect.objectContaining({
+        projectSlug: "sunlit-cove",
+        expectedLatestReleaseId: "rel0123456789ab",
+      }),
+    );
+
+    // Result card prioritizes stable /p/<slug> URL & projectQrSvg while keeping /g/<releaseId> secondary link
+    const resultCard = h.container.querySelector('[data-cloud-section="result"]')!;
+    expect(resultCard.textContent).toContain("https://play.bigsmart.cc/p/sunlit-cove");
+    expect(resultCard.textContent).toContain("https://play.bigsmart.cc/g/rel9999999999cd");
+    const qrImg = resultCard.querySelector(".pm-cloud-result-qr")!;
+    expect(qrImg.src).toContain(encodeURIComponent(stableQrSvg));
+
+    resultCard.querySelector('[data-cloud-action="result-copy-link"]')!.click();
+    expect(h.copyText).toHaveBeenCalledWith(
+      "https://play.bigsmart.cc/p/sunlit-cove",
+      expect.any(String),
+    );
+
+    resultCard.querySelector('[data-cloud-action="result-copy-version-link"]')!.click();
+    expect(h.copyText).toHaveBeenCalledWith(
+      "https://play.bigsmart.cc/g/rel9999999999cd",
+      expect.any(String),
+    );
+  });
+
+  it("validates optional first-publish custom slug, renders read-only Remix attribution, and toggles allowRemix in My Releases", async () => {
+    const attribution: CloudRemixAttributionRecord = {
+      schemaVersion: 1,
+      remixedFromReleaseId: "relsrc000000001",
+      remixedFromTitle: "Lantern Harbor",
+      remixedFromAuthorHandle: "harbor_dev",
+      remixedFromAuthorDisplayName: "Harbor Dev",
+      remixedFromPlayUrl: "https://play.bigsmart.cc/g/relsrc000000001",
+      sourceEngineId: "phaser-2d",
+      sourceArtifactDigestHex: "b".repeat(64),
+      importedAt: "2026-12-07T01:00:00.000Z",
+      importedFileCount: 8,
+      importedTotalBytes: 240_000,
+    };
+
+    const existing = makeRelease({
+      releaseId: "relmanaged00001",
+      allowRemix: false,
+      projectSlug: "my-cove",
+      projectUrl: "https://play.bigsmart.cc/p/my-cove",
+    });
+
+    const cloudUpdateRelease = vi.fn(async (req) =>
+      makeRelease({
+        ...existing,
+        releaseId: req.releaseId,
+        ...(req.patch.allowRemix !== undefined ? { allowRemix: req.patch.allowRemix } : {}),
+      }),
+    );
+
+    const h = setupHarness({
+      target: makeTarget({ remixAttribution: attribution }),
+      bridge: {
+        cloudListMyReleases: vi.fn(async () => ({ items: [existing], nextCursor: null })),
+        cloudUpdateRelease,
+      },
+    });
+    await h.panel.refreshAll();
+
+    // Read-only attribution card is rendered for remixed projects
+    const attrBox = h.container.querySelector('[data-cloud-remix-attribution="true"]')!;
+    expect(attrBox).not.toBeNull();
+    expect(attrBox.textContent).toContain("@harbor_dev");
+    expect(attrBox.textContent).toContain("Lantern Harbor");
+
+    // Opt-in Remix checkbox defaults to unchecked (false)
+    const remixCheck = h.container.querySelector('[data-cloud-input="allow-remix"]')!;
+    expect(remixCheck.checked).toBe(false);
+
+    // Toggle allowRemix in "My Releases" list
+    const toggleBtn = h.container.querySelector('[data-cloud-release-action="toggle-remix"]')!;
+    toggleBtn.click();
+    await flushMicrotasks();
+    expect(cloudUpdateRelease).toHaveBeenCalledWith(
+      expect.objectContaining({
+        releaseId: "relmanaged00001",
+        patch: { allowRemix: true },
+      }),
+    );
+    expect(h.panel.getManagedReleases()[0]?.allowRemix).toBe(true);
+
+    // First-publish custom slug validation on a fresh project without existing releases
+    const hFresh = setupHarness({
+      target: makeTarget({ remixAttribution: attribution }),
+    });
+    await hFresh.panel.refreshAll();
+
+    const slugInput = hFresh.container.querySelector('[data-cloud-input="project-slug"]')!;
+    slugInput.value = "api"; // reserved slug
+    slugInput.dispatchEvent("input");
+    await hFresh.panel.publish();
+    expect(hFresh.bridge.cloudPublishRevision).not.toHaveBeenCalled();
+    expect(hFresh.container.querySelector('[data-cloud-alert="form-error"]')).not.toBeNull();
+
+    slugInput.value = "lantern-remix";
+    slugInput.dispatchEvent("input");
+    const freshRemixCheck = hFresh.container.querySelector('[data-cloud-input="allow-remix"]')!;
+    freshRemixCheck.checked = true;
+    freshRemixCheck.dispatchEvent("change");
+    await hFresh.panel.publish();
+
+    expect(hFresh.bridge.cloudPublishRevision).toHaveBeenCalledWith(
+      expect.objectContaining({
+        projectSlug: "lantern-remix",
+        allowRemix: true,
+        remixedFromReleaseId: "relsrc000000001",
+      }),
+    );
+  });
+});
+
+// ============================================================================
+// Phase 2 Clean HUD-less 16:9 Cover Capture Bridge Unit Tests
+// ============================================================================
+
+describe("captureCleanCloudCover (Phase 2 HUD-less 16:9 Cover Bridge)", () => {
+  function createFakeMessageBus() {
+    const listeners = new Set<(ev: CleanCoverMessageEventLike) => void>();
+    const target: CleanCoverMessageTargetLike = {
+      addEventListener: (_type, fn) => listeners.add(fn),
+      removeEventListener: (_type, fn) => listeners.delete(fn),
+    };
+    const emit = (ev: CleanCoverMessageEventLike) => {
+      for (const fn of [...listeners]) fn(ev);
+    };
+    return { target, emit, listenerCount: () => listeners.size };
+  }
+
+  function createFakeCanvas(options?: { readonly supportWebp?: boolean }) {
+    const drawCalls: Array<{
+      sx: number;
+      sy: number;
+      sw: number;
+      sh: number;
+      dx: number;
+      dy: number;
+      dw: number;
+      dh: number;
+    }> = [];
+    const ctx: CleanCoverCanvasContextLike = {
+      drawImage: (_img, sx, sy, sw, sh, dx, dy, dw, dh) => {
+        drawCalls.push({ sx, sy, sw, sh, dx, dy, dw, dh });
+      },
+    };
+    const canvas: CleanCoverCanvasLike = {
+      width: 0,
+      height: 0,
+      getContext: () => ctx,
+      toDataURL: (type?: string) => {
+        if (type === "image/webp" && options?.supportWebp !== false) {
+          return "data:image/webp;base64,UklGRkYAAABXRUJQ";
+        }
+        return "data:image/png;base64,iVBORw0KGgo=";
+      },
+    };
+    return { canvas, drawCalls };
+  }
+
+  it("captures HUD-less 16:9 HD WebP when locked local preview sends ack, and always restores HUD & modal visibility", async () => {
+    const bus = createFakeMessageBus();
+    const { canvas, drawCalls } = createFakeCanvas({ supportWebp: true });
+    const posted: Array<{ message: unknown; targetOrigin: string }> = [];
+    const iframeWindow = {
+      postMessage: vi.fn((message: unknown, targetOrigin: string) => {
+        posted.push({ message, targetOrigin });
+        const rec = message as { type?: string; requestId?: string };
+        if (rec.type === CLOUD_CLEAN_COVER_BRIDGE_EVENTS.requestHideHud) {
+          // Spoofed origin must be ignored
+          bus.emit({
+            origin: "https://evil.example",
+            source: iframeWindow,
+            data: {
+              type: CLOUD_CLEAN_COVER_BRIDGE_EVENTS.ackHudHidden,
+              requestId: rec.requestId,
+              hudHidden: true,
+            },
+          });
+          // Legitimate ack from locked local preview origin
+          queueMicrotask(() => {
+            bus.emit({
+              origin: "http://127.0.0.1:4123",
+              source: iframeWindow,
+              data: {
+                type: CLOUD_CLEAN_COVER_BRIDGE_EVENTS.ackHudHidden,
+                requestId: rec.requestId,
+                hudHidden: true,
+              },
+            });
+          });
+        }
+      }),
+    };
+
+    const occludingElement = { style: { visibility: "visible", pointerEvents: "auto" } };
+    let visibilityDuringCapture = "";
+    const captureStageFrame = vi.fn(async () => {
+      visibilityDuringCapture = occludingElement.style.visibility;
+      return { dataUrl: "data:image/png;base64,iVBORw0KGgo=" };
+    });
+    const saveCloudCover = vi.fn(
+      async (req): Promise<CloudDesktopSaveCoverResult> => ({
+        ok: true,
+        mimeType: "image/webp",
+        extension: "webp",
+        width: 1280,
+        height: 720,
+        bytes: 40_960,
+        captureMode: req.captureMode ?? "stage_fallback",
+        coverDataUrl: req.imageDataUrl,
+      }),
+    );
+
+    const res = await captureCleanCloudCover({
+      projectId: "proj-a",
+      projectSessionId: "sess-a",
+      stageFrameBox: {
+        getBoundingClientRect: () => ({ left: 10, top: 20, width: 1600, height: 1200 }),
+      },
+      iframe: { contentWindow: iframeWindow, src: "http://127.0.0.1:4123/index.html" },
+      previewOrigin: "http://127.0.0.1:4123",
+      occludingElement,
+      captureStageFrame,
+      saveCloudCover,
+      ackTimeoutMs: 200,
+      createRequestId: () => "req-clean-1",
+      messageTarget: bus.target,
+      loadImage: async () => ({ width: 1600, height: 1200, naturalWidth: 1600, naturalHeight: 1200 }),
+      createCanvas: () => canvas,
+      waitForRepaint: async () => {},
+    });
+
+    expect(res.captureMode).toBe("clean_hudless");
+    expect(visibilityDuringCapture).toBe("hidden");
+    expect(occludingElement.style.visibility).toBe("visible");
+    expect(occludingElement.style.pointerEvents).toBe("auto");
+
+    // Verify centered 16:9 crop of 1600x1200 -> 1600x900 (sy=150) scaled to 1280x720
+    expect(drawCalls).toEqual([
+      { sx: 0, sy: 150, sw: 1600, sh: 900, dx: 0, dy: 0, dw: 1280, dh: 720 },
+    ]);
+    expect(saveCloudCover).toHaveBeenCalledWith({
+      projectId: "proj-a",
+      projectSessionId: "sess-a",
+      imageDataUrl: "data:image/webp;base64,UklGRkYAAABXRUJQ",
+      captureMode: "clean_hudless",
+    });
+
+    // Strict origin locking on BOTH request and restore messages
+    expect(posted).toEqual([
+      {
+        message: {
+          type: CLOUD_CLEAN_COVER_BRIDGE_EVENTS.requestHideHud,
+          requestId: "req-clean-1",
+          targetWidth: 1280,
+          targetHeight: 720,
+        },
+        targetOrigin: "http://127.0.0.1:4123",
+      },
+      {
+        message: {
+          type: CLOUD_CLEAN_COVER_BRIDGE_EVENTS.restoreHud,
+          requestId: "req-clean-1",
+        },
+        targetOrigin: "http://127.0.0.1:4123",
+      },
+    ]);
+    expect(bus.listenerCount()).toBe(0);
+
+    // Pure helpers sanity checks
+    expect(resolveLockedLocalPreviewOrigin("https://evil.example")).toBeNull();
+    expect(resolveLockedLocalPreviewOrigin("http://127.0.0.1:5173/game")).toBe("http://127.0.0.1:5173");
+    expect(computeCentered16x9CropPlan(2560, 1440)).toEqual({
+      sx: 0,
+      sy: 0,
+      sw: 2560,
+      sh: 1440,
+      outWidth: 1280,
+      outHeight: 720,
+    });
+  });
+
+  it("gracefully degrades to stage_fallback on ack timeout (with PNG fallback) and still sends restore", async () => {
+    const bus = createFakeMessageBus();
+    const { canvas } = createFakeCanvas({ supportWebp: false });
+    const postMessage = vi.fn();
+    const saveCloudCover = vi.fn(
+      async (req): Promise<CloudDesktopSaveCoverResult> => ({
+        ok: true,
+        mimeType: "image/png",
+        extension: "png",
+        width: 1280,
+        height: 720,
+        bytes: 60_000,
+        captureMode: req.captureMode ?? "stage_fallback",
+        coverDataUrl: req.imageDataUrl,
+      }),
+    );
+
+    const res = await captureCleanCloudCover({
+      projectId: "proj-a",
+      stageFrameBox: {
+        getBoundingClientRect: () => ({ left: 0, top: 0, width: 1280, height: 720 }),
+      },
+      iframe: { contentWindow: { postMessage }, src: "http://localhost:4321/" },
+      previewOrigin: "http://localhost:4321",
+      captureStageFrame: async () => ({ dataUrl: "data:image/png;base64,iVBORw0KGgo=" }),
+      saveCloudCover,
+      ackTimeoutMs: 15,
+      createRequestId: () => "req-timeout-2",
+      messageTarget: bus.target,
+      loadImage: async () => ({ width: 1280, height: 720 }),
+      createCanvas: () => canvas,
+      waitForRepaint: async () => {},
+    });
+
+    expect(res.captureMode).toBe("stage_fallback");
+    expect(saveCloudCover).toHaveBeenCalledWith(
+      expect.objectContaining({
+        imageDataUrl: "data:image/png;base64,iVBORw0KGgo=",
+        captureMode: "stage_fallback",
+      }),
+    );
+    expect(postMessage).toHaveBeenNthCalledWith(
+      1,
+      expect.objectContaining({
+        type: CLOUD_CLEAN_COVER_BRIDGE_EVENTS.requestHideHud,
+        requestId: "req-timeout-2",
+      }),
+      "http://localhost:4321",
+    );
+    expect(postMessage).toHaveBeenNthCalledWith(
+      2,
+      {
+        type: CLOUD_CLEAN_COVER_BRIDGE_EVENTS.restoreHud,
+        requestId: "req-timeout-2",
+      },
+      "http://localhost:4321",
+    );
+    expect(bus.listenerCount()).toBe(0);
+  });
+
+  it("unconditionally sends restore and restores occluding element even when captureStageFrame throws", async () => {
+    const bus = createFakeMessageBus();
+    const postMessage = vi.fn((message: unknown) => {
+      const rec = message as { type?: string; requestId?: string };
+      if (rec.type === CLOUD_CLEAN_COVER_BRIDGE_EVENTS.requestHideHud) {
+        queueMicrotask(() => {
+          bus.emit({
+            origin: "http://127.0.0.1:4123",
+            source: iframeWindow,
+            data: {
+              type: CLOUD_CLEAN_COVER_BRIDGE_EVENTS.ackHudHidden,
+              requestId: rec.requestId,
+              hudHidden: true,
+            },
+          });
+        });
+      }
+    });
+    const iframeWindow = { postMessage };
+    const occludingElement = { style: { visibility: "", pointerEvents: "" } };
+    const saveCloudCover = vi.fn();
+
+    await expect(
+      captureCleanCloudCover({
+        projectId: "proj-a",
+        stageFrameBox: {
+          getBoundingClientRect: () => ({ left: 0, top: 0, width: 1280, height: 720 }),
+        },
+        iframe: { contentWindow: iframeWindow, src: "http://127.0.0.1:4123/" },
+        previewOrigin: "http://127.0.0.1:4123",
+        occludingElement,
+        captureStageFrame: async () => {
+          throw new Error("Simulated stage capture failure");
+        },
+        saveCloudCover,
+        ackTimeoutMs: 100,
+        createRequestId: () => "req-err-3",
+        messageTarget: bus.target,
+        waitForRepaint: async () => {},
+      }),
+    ).rejects.toThrow("Simulated stage capture failure");
+
+    // Restore MUST have fired in finally, modal visibility restored, and saveCloudCover skipped
+    expect(saveCloudCover).not.toHaveBeenCalled();
+    expect(occludingElement.style.visibility).toBe("");
+    expect(occludingElement.style.pointerEvents).toBe("");
+    expect(postMessage).toHaveBeenCalledWith(
+      {
+        type: CLOUD_CLEAN_COVER_BRIDGE_EVENTS.restoreHud,
+        requestId: "req-err-3",
+      },
+      "http://127.0.0.1:4123",
+    );
+    expect(bus.listenerCount()).toBe(0);
   });
 });

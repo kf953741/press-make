@@ -18,6 +18,7 @@ import type { I18nKey, I18nParams } from "../i18n.js";
 import {
   createEyeIcon,
   createHeartIcon,
+  createRemixForkIcon,
   createSvgIcon,
   formatCompactCount,
   getAuthorInitial,
@@ -1816,6 +1817,48 @@ export class CloudCommunityGalleryView {
 
     row2.append(authorBox, stats);
     meta.appendChild(row2);
+
+    // Row 3 (optional): Quiet borderless Remixable / Attribution micro-cues below cover (ZERO artwork stickers)
+    const allowRemix = card.allowRemix === true;
+    const remixedFromHandle =
+      typeof card.remixedFromAuthorHandle === "string"
+        ? card.remixedFromAuthorHandle.trim().replace(/^@+/, "")
+        : "";
+    if (allowRemix || remixedFromHandle) {
+      const row3 = document.createElement("div");
+      row3.className = "pm-community-meta-row-3";
+      row3.dataset.communityCardLineage = card.releaseId;
+
+      if (allowRemix) {
+        const remixCue = document.createElement("span");
+        remixCue.className = "pm-community-card-remix-cue";
+        remixCue.dataset.communityCardRemix = "true";
+        remixCue.appendChild(createRemixForkIcon(10));
+        const remixText = document.createElement("span");
+        remixText.textContent = t("pmCommunity.card.remixable");
+        remixCue.appendChild(remixText);
+        row3.appendChild(remixCue);
+      }
+
+      if (remixedFromHandle) {
+        const originCue = document.createElement("span");
+        originCue.className = "pm-community-card-origin-cue";
+        originCue.dataset.communityCardRemixedFrom = remixedFromHandle;
+        const label = t("pmCommunity.card.remixedFrom", { handle: remixedFromHandle });
+        originCue.textContent = label;
+        const trimmedSourceTitle = (card.remixedFromTitle ?? "").trim();
+        originCue.title = trimmedSourceTitle
+          ? t("pmCommunity.player.remixedFrom", {
+              handle: remixedFromHandle,
+              title: trimmedSourceTitle,
+            })
+          : label;
+        row3.appendChild(originCue);
+      }
+
+      meta.appendChild(row3);
+    }
+
     article.appendChild(meta);
 
     return article;

@@ -3,11 +3,18 @@ import {
   DEFAULT_PORTAL_ORIGIN,
   DEFAULT_SANDBOX_HOST_PATTERN,
   isAllowedCloudPlayUrl,
+  isAllowedCloudProjectUrl,
+  isAllowedCloudShareUrl,
   isAllowedDesktopCloudCoverUrl,
   isValidReleaseId,
+  validateRemixBundleManifest,
   type CloudCommunityReleaseCard,
+  type CloudDesktopImportRemixProjectResult,
   type CloudDesktopPortalOriginInfo,
   type CloudOriginConfigInput,
+  type CloudRemixBundleManifest,
+  type CloudRemixImportProgressEvent,
+  type CloudRemixImportStage,
   type PressMakeCloudDesktopBridge,
 } from "@pressmake/cloud-contract";
 import type { I18nKey, I18nParams } from "../i18n.js";
@@ -23,6 +30,7 @@ export interface CloudCommunityPlayerModalOptions {
   readonly bridge: Partial<PressMakeCloudDesktopBridge>;
   readonly t: (key: I18nKey, params?: I18nParams) => string;
   readonly formatQrSvgDataUrl?: (svg: string) => string;
+  readonly formatBytes?: (bytes: number) => string;
   readonly copyText?: (text: string, label: string) => Promise<void> | void;
   readonly openExternalUrl?: (url: string) => Promise<void> | void;
   readonly showToast?: (message: string, durationMs?: number) => void;
@@ -32,6 +40,11 @@ export interface CloudCommunityPlayerModalOptions {
     releaseId: string,
     patch: CloudCommunityEngagementPatch,
   ) => void;
+  readonly onRemixImported?: (
+    result: CloudDesktopImportRemixProjectResult,
+    card: CloudCommunityReleaseCard,
+  ) => Promise<void> | void;
+  readonly createRemixOpId?: () => string;
   readonly onClose?: (releaseId: string) => void;
 }
 
@@ -110,6 +123,124 @@ export function createHeartIcon(filled: boolean, size = 13): Element {
       },
     ],
   });
+}
+
+export function createRemixForkIcon(size = 12): Element {
+  return createSvgIcon({
+    size,
+    strokeWidth: "1.9",
+    paths: [
+      { tag: "circle", attrs: { cx: "6", cy: "6", r: "2.2" } },
+      { tag: "circle", attrs: { cx: "18", cy: "6", r: "2.2" } },
+      { tag: "circle", attrs: { cx: "12", cy: "18", r: "2.2" } },
+      { tag: "path", attrs: { d: "M6 8.2v1.8a3 3 0 0 0 3 3h6a3 3 0 0 0 3-3V8.2" } },
+      { tag: "line", attrs: { x1: "12", y1: "13", x2: "12", y2: "15.8" } },
+    ],
+  });
+}
+
+export interface PreferredCommunityShareUrl {
+  readonly url: string;
+  readonly isStableProjectUrl: boolean;
+}
+
+/**
+ * Resolves the preferred shareable URL for a community release card.
+ * Prefers the canonical stable project link (`/p/<slug>`) after validating it against
+ * `isAllowedCloudShareUrl` + `isAllowedCloudProjectUrl`, falling back to the immutable
+ * release play URL (`/g/<releaseId>`).
+ */
+export function getPreferredCommunityShareUrl(
+  card:
+    | Pick<CloudCommunityReleaseCard, "releaseId" | "playUrl" | "projectSlug" | "projectUrl">
+    | null
+    | undefined,
+  config?: CloudOriginConfigInput,
+): PreferredCommunityShareUrl | null {
+  if (!card) return null;
+  if (typeof card.projectUrl === "string" && card.projectUrl.trim()) {
+    const candidate = card.projectUrl.trim();
+    try {
+      if (
+        isAllowedCloudShareUrl(candidate, config) &&
+        isAllowedCloudProjectUrl(candidate, config, card.projectSlug)
+      ) {
+        return { url: candidate, isStableProjectUrl: true };
+      }
+    } catch {
+      // Fall through to playUrl validation
+    }
+  }
+  if (typeof card.playUrl === "string" && card.playUrl.trim()) {
+    const candidate = card.playUrl.trim();
+    try {
+      if (
+        isAllowedCloudShareUrl(candidate, config) &&
+        isAllowedCloudPlayUrl(candidate, config, card.releaseId)
+      ) {
+        return { url: candidate, isStableProjectUrl: false };
+      }
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+function defaultFormatRemixBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+  if (bytes < 1024) return `${Math.round(bytes)} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1).replace(/\.0$/, "")} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2).replace(/\.00$/, "")} MB`;
+}
+
+function remixErrorToMessage(err: unknown): string {
+  if (err instanceof Error && err.message) return err.message;
+  if (typeof err === "string") return err;
+  return String(err ?? "");
+}
+
+function getRemixStageI18nKey(stage: CloudRemixImportStage): I18nKey {
+  switch (stage) {
+    case "fetching_manifest":
+      return "pmCommunity.remix.stage.fetching_manifest";
+    case "validating_bundle":
+      return "pmCommunity.remix.stage.validating_bundle";
+    case "downloading_files":
+      return "pmCommunity.remix.stage.downloading_files";
+    case "writing_project":
+      return "pmCommunity.remix.stage.writing_project";
+    case "done":
+      return "pmCommunity.remix.stage.done";
+    case "canceled":
+      return "pmCommunity.remix.stage.canceled";
+    case "error":
+    default:
+      return "pmCommunity.remix.stage.error";
+  }
+}
+
+function computeRemixProgressPercent(progress: CloudRemixImportProgressEvent | null): number {
+  if (!progress) return 8;
+  if (progress.stage === "done") return 100;
+  if (progress.totalBytes > 0 && progress.downloadedBytes > 0) {
+    return Math.min(98, Math.max(8, Math.round((progress.downloadedBytes / progress.totalBytes) * 100)));
+  }
+  if (progress.totalFiles > 0 && progress.completedFiles > 0) {
+    return Math.min(98, Math.max(8, Math.round((progress.completedFiles / progress.totalFiles) * 100)));
+  }
+  switch (progress.stage) {
+    case "fetching_manifest":
+      return 12;
+    case "validating_bundle":
+      return 24;
+    case "downloading_files":
+      return 38;
+    case "writing_project":
+      return 90;
+    default:
+      return 0;
+  }
 }
 
 export function formatCompactCount(value: number | undefined): string {
@@ -691,12 +822,21 @@ export function renderPlayUrlQrSvg(url: string, quietZone = 3): string {
 // ============================================================================
 
 let viewNonceCounter = 0;
+let remixOpCounter = 0;
 
 function createViewSessionNonce(): string {
   viewNonceCounter += 1;
   const rand = Math.random().toString(36).slice(2, 10);
   return `pmv-${Date.now().toString(36)}-${viewNonceCounter}-${rand}`.slice(0, 48);
 }
+
+function createDefaultRemixOpId(): string {
+  remixOpCounter += 1;
+  const rand = Math.random().toString(36).slice(2, 8);
+  return `remix-${Date.now().toString(36)}-${remixOpCounter}-${rand}`.slice(0, 48);
+}
+
+type RemixUiState = "idle" | "fetching" | "confirm" | "importing" | "error";
 
 export class CloudCommunityPlayerModal {
   private opened = false;
@@ -713,6 +853,17 @@ export class CloudCommunityPlayerModal {
   private qrBtnEl: HTMLButtonElement | null = null;
   private qrPopoverEl: HTMLElement | null = null;
   private qrOpen = false;
+  private remixBtnEl: HTMLButtonElement | null = null;
+  private remixPopoverEl: HTMLElement | null = null;
+  private remixOpen = false;
+  private remixState: RemixUiState = "idle";
+  private remixManifest: CloudRemixBundleManifest | null = null;
+  private remixProjectNameDraft = "";
+  private remixError = "";
+  private activeRemixOpId: string | null = null;
+  private remixProgress: CloudRemixImportProgressEvent | null = null;
+  private remixFetchSeq = 0;
+  private unsubRemixProgress: (() => void) | null = null;
   private likeBusy = false;
   private readonly viewSessionNonce = createViewSessionNonce();
   private readonly onBackdropClick: (ev: MouseEvent) => void;
@@ -724,6 +875,11 @@ export class CloudCommunityPlayerModal {
       }
     };
     this.opts.backdrop?.addEventListener("click", this.onBackdropClick as EventListener);
+    if (typeof this.opts.bridge.onCloudRemixProgress === "function") {
+      this.unsubRemixProgress = this.opts.bridge.onCloudRemixProgress((event) => {
+        this.handleRemixProgressEvent(event);
+      });
+    }
   }
 
   isOpen(): boolean {
@@ -765,6 +921,14 @@ export class CloudCommunityPlayerModal {
     this.opened = true;
     this.currentCard = { ...card };
     this.qrOpen = false;
+    this.remixOpen = false;
+    this.remixState = "idle";
+    this.remixManifest = null;
+    this.remixProjectNameDraft = "";
+    this.remixError = "";
+    this.activeRemixOpId = null;
+    this.remixProgress = null;
+    this.remixFetchSeq += 1;
     this.likeBusy = false;
 
     backdrop.classList.add("open");
@@ -835,6 +999,14 @@ export class CloudCommunityPlayerModal {
     this.opened = false;
     this.currentCard = null;
     this.qrOpen = false;
+    this.remixOpen = false;
+    this.remixState = "idle";
+    this.remixManifest = null;
+    this.remixProjectNameDraft = "";
+    this.remixError = "";
+    this.activeRemixOpId = null;
+    this.remixProgress = null;
+    this.remixFetchSeq += 1;
     this.likeBusy = false;
 
     this.clearCopyResetTimer();
@@ -847,6 +1019,8 @@ export class CloudCommunityPlayerModal {
     this.copyBtnLabelEl = null;
     this.qrBtnEl = null;
     this.qrPopoverEl = null;
+    this.remixBtnEl = null;
+    this.remixPopoverEl = null;
 
     const backdrop = this.opts.backdrop;
     if (backdrop) {
@@ -864,10 +1038,14 @@ export class CloudCommunityPlayerModal {
   render(): void {
     if (!this.opened || !this.currentCard) return;
     this.updateMetricsDom();
+    if (this.qrPopoverEl) this.populateQrPopover(this.qrPopoverEl, this.currentCard);
+    if (this.remixOpen) this.renderRemixPopover();
   }
 
   dispose(): void {
     this.close();
+    this.unsubRemixProgress?.();
+    this.unsubRemixProgress = null;
     this.opts.backdrop?.removeEventListener("click", this.onBackdropClick as EventListener);
   }
 
@@ -939,6 +1117,30 @@ export class CloudCommunityPlayerModal {
     this.viewsValueEl = viewsVal;
     titleGrp.appendChild(viewsChip);
 
+    const remixedFromHandle =
+      typeof card.remixedFromAuthorHandle === "string"
+        ? card.remixedFromAuthorHandle.trim().replace(/^@+/, "")
+        : "";
+    if (card.remixedFromReleaseId && remixedFromHandle) {
+      const lineage = document.createElement("span");
+      lineage.className = "pm-community-player-lineage";
+      lineage.dataset.communityPlayerLineage = "true";
+      lineage.dataset.remixedFromReleaseId = card.remixedFromReleaseId;
+      const trimmedSourceTitle = (card.remixedFromTitle ?? "").trim();
+      const lineageText = trimmedSourceTitle
+        ? t("pmCommunity.player.remixedFrom", {
+            handle: remixedFromHandle,
+            title: trimmedSourceTitle,
+          })
+        : t("pmCommunity.player.remixedFromHandle", { handle: remixedFromHandle });
+      lineage.title = lineageText;
+      lineage.appendChild(createRemixForkIcon(11));
+      const lineageTextEl = document.createElement("span");
+      lineageTextEl.textContent = lineageText;
+      lineage.appendChild(lineageTextEl);
+      titleGrp.appendChild(lineage);
+    }
+
     head.appendChild(titleGrp);
 
     // Compact translucent right action buttons
@@ -952,6 +1154,24 @@ export class CloudCommunityPlayerModal {
     likeBtn.addEventListener("click", () => void this.handleToggleLike());
     this.likeBtnEl = likeBtn;
     actions.appendChild(likeBtn);
+
+    if (this.canRemixCard(card)) {
+      const remixBtn = document.createElement("button");
+      remixBtn.type = "button";
+      remixBtn.className = "pm-community-sheet-act is-remix";
+      remixBtn.dataset.communityPlayerAction = "remix";
+      remixBtn.setAttribute("aria-expanded", "false");
+      remixBtn.title = t("pmCommunity.player.remixTitle");
+      remixBtn.appendChild(createRemixForkIcon(12));
+      const remixLabel = document.createElement("span");
+      remixLabel.textContent = t("pmCommunity.player.remixBtn");
+      remixBtn.appendChild(remixLabel);
+      remixBtn.addEventListener("click", () => this.handleToggleRemixPopover());
+      this.remixBtnEl = remixBtn;
+      actions.appendChild(remixBtn);
+    } else {
+      this.remixBtnEl = null;
+    }
 
     const copyBtn = document.createElement("button");
     copyBtn.type = "button";
@@ -1079,6 +1299,17 @@ export class CloudCommunityPlayerModal {
     this.qrPopoverEl = qrPopover;
     dialog.appendChild(qrPopover);
 
+    // Frosted Glass Opt-In Remix Popover (anchored cleanly below top bar; never reloads iframe)
+    if (this.canRemixCard(card)) {
+      const remixPopover = document.createElement("div");
+      remixPopover.className = "pm-community-remix-popover hidden";
+      remixPopover.dataset.communityPlayerRemix = "popover";
+      this.remixPopoverEl = remixPopover;
+      dialog.appendChild(remixPopover);
+    } else {
+      this.remixPopoverEl = null;
+    }
+
     backdrop.replaceChildren(dialog);
     this.updateMetricsDom();
     closeBtn.focus?.();
@@ -1163,11 +1394,396 @@ export class CloudCommunityPlayerModal {
     }
   }
 
+  private canRemixCard(card: CloudCommunityReleaseCard): boolean {
+    return (
+      card.allowRemix === true &&
+      typeof this.opts.bridge.cloudFetchRemixBundle === "function" &&
+      typeof this.opts.bridge.cloudImportRemixProject === "function"
+    );
+  }
+
   private setQrOpen(next: boolean): void {
+    if (next && this.remixOpen && this.remixState !== "importing") {
+      this.setRemixOpen(false);
+    }
     this.qrOpen = next;
     this.qrPopoverEl?.classList.toggle("hidden", !next);
     this.qrBtnEl?.setAttribute("aria-expanded", next ? "true" : "false");
     this.qrBtnEl?.classList.toggle("is-active", next);
+  }
+
+  private setRemixOpen(next: boolean): void {
+    if (next && this.qrOpen) {
+      this.setQrOpen(false);
+    }
+    this.remixOpen = next;
+    this.remixPopoverEl?.classList.toggle("hidden", !next);
+    this.remixBtnEl?.setAttribute("aria-expanded", next ? "true" : "false");
+    this.remixBtnEl?.classList.toggle("is-active", next);
+  }
+
+  private handleToggleRemixPopover(): void {
+    if (!this.opened || !this.currentCard || !this.canRemixCard(this.currentCard)) return;
+    if (this.remixOpen) {
+      if (this.remixState !== "importing") {
+        this.setRemixOpen(false);
+      }
+      return;
+    }
+    this.setRemixOpen(true);
+    if (this.remixState === "idle" || this.remixState === "error" || !this.remixManifest) {
+      void this.fetchRemixManifest();
+    } else {
+      this.renderRemixPopover();
+    }
+  }
+
+  private handleRemixProgressEvent(event: CloudRemixImportProgressEvent): void {
+    if (!this.opened || !this.currentCard || !this.activeRemixOpId) return;
+    if (event.remixOpId !== this.activeRemixOpId) return;
+    if (event.sourceReleaseId !== this.currentCard.releaseId) return;
+    this.remixProgress = event;
+    if (this.remixOpen && this.remixState === "importing") {
+      this.renderRemixPopover();
+    }
+  }
+
+  private async fetchRemixManifest(): Promise<void> {
+    if (!this.opened || !this.currentCard || !this.canRemixCard(this.currentCard)) return;
+    const fetchBundle = this.opts.bridge.cloudFetchRemixBundle;
+    if (typeof fetchBundle !== "function") return;
+
+    const gen = this.openGeneration;
+    const fetchSeq = ++this.remixFetchSeq;
+    const releaseId = this.currentCard.releaseId;
+
+    this.remixState = "fetching";
+    this.remixError = "";
+    this.remixManifest = null;
+    this.renderRemixPopover();
+
+    try {
+      const raw = await fetchBundle({ releaseId });
+      if (
+        gen !== this.openGeneration ||
+        fetchSeq !== this.remixFetchSeq ||
+        !this.opened ||
+        !this.currentCard ||
+        this.currentCard.releaseId !== releaseId
+      ) {
+        return;
+      }
+
+      const validated = validateRemixBundleManifest(
+        raw,
+        this.cachedOriginInfo ? { originConfig: this.cachedOriginInfo } : {},
+      );
+      if (!validated.ok || validated.value.sourceReleaseId !== releaseId) {
+        this.remixState = "error";
+        this.remixError = this.opts.t("pmCommunity.remix.invalidBundle");
+        this.renderRemixPopover();
+        return;
+      }
+
+      this.remixManifest = validated.value;
+      this.remixProjectNameDraft = `${validated.value.sourceTitle} (Remix)`.slice(0, 80);
+      this.remixState = "confirm";
+      this.remixError = "";
+      this.renderRemixPopover();
+    } catch (err) {
+      if (
+        gen !== this.openGeneration ||
+        fetchSeq !== this.remixFetchSeq ||
+        !this.opened ||
+        !this.currentCard ||
+        this.currentCard.releaseId !== releaseId
+      ) {
+        return;
+      }
+      this.remixState = "error";
+      this.remixError = this.opts.t("pmCommunity.remix.errorPrefix", {
+        error: remixErrorToMessage(err),
+      });
+      this.renderRemixPopover();
+    }
+  }
+
+  private async handleConfirmRemixImport(): Promise<void> {
+    if (
+      !this.opened ||
+      !this.currentCard ||
+      !this.remixManifest ||
+      this.remixState === "importing"
+    ) {
+      return;
+    }
+    const importRemix = this.opts.bridge.cloudImportRemixProject;
+    if (typeof importRemix !== "function") return;
+
+    const gen = this.openGeneration;
+    const card = this.currentCard;
+    const manifest = this.remixManifest;
+    const releaseId = card.releaseId;
+    const remixOpId = this.opts.createRemixOpId?.() ?? createDefaultRemixOpId();
+    const projectName = this.remixProjectNameDraft.trim() || `${manifest.sourceTitle} (Remix)`;
+
+    this.activeRemixOpId = remixOpId;
+    this.remixState = "importing";
+    this.remixError = "";
+    this.remixProgress = {
+      remixOpId,
+      sourceReleaseId: releaseId,
+      stage: "fetching_manifest",
+      completedFiles: 0,
+      totalFiles: manifest.fileCount,
+      downloadedBytes: 0,
+      totalBytes: manifest.totalBytes,
+    };
+    this.renderRemixPopover();
+
+    try {
+      const result = await importRemix({
+        remixOpId,
+        releaseId,
+        projectName,
+      });
+      if (
+        gen !== this.openGeneration ||
+        !this.opened ||
+        !this.currentCard ||
+        this.currentCard.releaseId !== releaseId
+      ) {
+        return;
+      }
+      this.activeRemixOpId = null;
+      this.remixState = "idle";
+      this.opts.showToast?.(
+        this.opts.t("pmCommunity.remix.importedToast", { name: result.projectName }),
+        3000,
+      );
+      this.close();
+      await this.opts.onRemixImported?.(result, card);
+    } catch (err) {
+      if (
+        gen !== this.openGeneration ||
+        !this.opened ||
+        !this.currentCard ||
+        this.currentCard.releaseId !== releaseId
+      ) {
+        return;
+      }
+      this.activeRemixOpId = null;
+      this.remixState = "error";
+      this.remixError = this.opts.t("pmCommunity.remix.errorPrefix", {
+        error: remixErrorToMessage(err),
+      });
+      this.renderRemixPopover();
+    }
+  }
+
+  private renderRemixPopover(): void {
+    const popover = this.remixPopoverEl;
+    if (!popover) return;
+    const t = this.opts.t;
+    const formatBytes = this.opts.formatBytes ?? defaultFormatRemixBytes;
+    const importing = this.remixState === "importing";
+
+    const head = document.createElement("div");
+    head.className = "pm-community-remix-head";
+
+    const titleWrap = document.createElement("div");
+    titleWrap.className = "pm-community-remix-title";
+    titleWrap.appendChild(createRemixForkIcon(13));
+    const titleSpan = document.createElement("span");
+    titleSpan.textContent = t("pmCommunity.remix.popoverTitle");
+    titleWrap.appendChild(titleSpan);
+
+    const closeBtn = document.createElement("button");
+    closeBtn.type = "button";
+    closeBtn.className = "pm-community-sheet-act is-icon-only pm-community-qr-close";
+    closeBtn.textContent = "✕";
+    closeBtn.disabled = importing;
+    closeBtn.setAttribute("aria-label", t("pmCommunity.player.close"));
+    closeBtn.addEventListener("click", () => {
+      if (!importing) this.setRemixOpen(false);
+    });
+
+    head.append(titleWrap, closeBtn);
+
+    const body = document.createElement("div");
+    body.className = "pm-community-remix-body";
+    body.dataset.communityRemixState = this.remixState;
+
+    if (this.remixState === "fetching") {
+      const loadingRow = document.createElement("div");
+      loadingRow.className = "pm-community-remix-loading";
+      const spinner = document.createElement("div");
+      spinner.className = "pm-community-spinner pm-community-remix-spinner";
+      const label = document.createElement("span");
+      label.textContent = t("pmCommunity.remix.fetching");
+      loadingRow.append(spinner, label);
+      body.appendChild(loadingRow);
+    } else if (this.remixState === "confirm" && this.remixManifest) {
+      const manifest = this.remixManifest;
+
+      const authorLine = document.createElement("div");
+      authorLine.className = "pm-community-remix-author";
+      authorLine.dataset.communityRemixAuthor = "true";
+      authorLine.textContent = t("pmCommunity.remix.authorLine", {
+        displayName: manifest.sourceAuthor.displayName,
+        handle: manifest.sourceAuthor.handle,
+      });
+
+      const summary = document.createElement("div");
+      summary.className = "pm-community-remix-summary";
+      summary.dataset.communityRemixSummary = "true";
+      summary.textContent = t("pmCommunity.remix.bundleSummary", {
+        files: manifest.fileCount,
+        bytes: formatBytes(manifest.totalBytes),
+      });
+
+      body.append(authorLine, summary);
+
+      if (manifest.omittedPaths && manifest.omittedPaths.length > 0) {
+        const omitted = document.createElement("div");
+        omitted.className = "pm-community-remix-omitted";
+        omitted.dataset.communityRemixOmitted = "true";
+        omitted.textContent = t("pmCommunity.remix.omittedNotice", {
+          count: manifest.omittedPaths.length,
+        });
+        body.appendChild(omitted);
+      }
+
+      const safetyNote = document.createElement("p");
+      safetyNote.className = "pm-community-remix-safety";
+      safetyNote.textContent = t("pmCommunity.remix.safetyNote");
+      body.appendChild(safetyNote);
+
+      const field = document.createElement("div");
+      field.className = "pm-community-remix-field";
+      const label = document.createElement("label");
+      label.className = "pm-community-remix-label";
+      label.textContent = t("pmCommunity.remix.nameLabel");
+      const input = document.createElement("input");
+      input.type = "text";
+      input.className = "pm-community-remix-input";
+      input.dataset.communityRemixInput = "project-name";
+      input.maxLength = 80;
+      input.value = this.remixProjectNameDraft;
+      input.placeholder = t("pmCommunity.remix.namePlaceholder");
+      input.addEventListener("input", () => {
+        this.remixProjectNameDraft = input.value;
+      });
+      field.append(label, input);
+      body.appendChild(field);
+
+      const actionsRow = document.createElement("div");
+      actionsRow.className = "pm-community-remix-actions";
+
+      const cancelBtn = document.createElement("button");
+      cancelBtn.type = "button";
+      cancelBtn.className = "pm-community-sheet-act";
+      cancelBtn.dataset.communityRemixAction = "cancel";
+      cancelBtn.textContent = t("pmCommunity.remix.cancelBtn");
+      cancelBtn.addEventListener("click", () => this.setRemixOpen(false));
+
+      const confirmBtn = document.createElement("button");
+      confirmBtn.type = "button";
+      confirmBtn.className = "pm-community-remix-primary-btn";
+      confirmBtn.dataset.communityRemixAction = "confirm-import";
+      confirmBtn.textContent = t("pmCommunity.remix.confirmBtn");
+      confirmBtn.addEventListener("click", () => void this.handleConfirmRemixImport());
+
+      actionsRow.append(cancelBtn, confirmBtn);
+      body.appendChild(actionsRow);
+    } else if (this.remixState === "importing") {
+      const progress = this.remixProgress;
+      const stage: CloudRemixImportStage = progress?.stage ?? "fetching_manifest";
+      const pct = computeRemixProgressPercent(progress);
+
+      const stageRow = document.createElement("div");
+      stageRow.className = "pm-community-remix-stage-row";
+      const stageLabel = document.createElement("span");
+      stageLabel.className = "pm-community-remix-stage";
+      stageLabel.dataset.communityRemixStage = stage;
+      stageLabel.textContent = t(getRemixStageI18nKey(stage));
+      const pctLabel = document.createElement("span");
+      pctLabel.className = "pm-community-remix-pct";
+      pctLabel.textContent = `${pct}%`;
+      stageRow.append(stageLabel, pctLabel);
+
+      const track = document.createElement("div");
+      track.className = "pm-community-remix-progress-track";
+      track.setAttribute("role", "progressbar");
+      track.setAttribute("aria-valuemin", "0");
+      track.setAttribute("aria-valuemax", "100");
+      track.setAttribute("aria-valuenow", String(pct));
+      track.dataset.communityRemixProgress = "bar";
+      const fill = document.createElement("div");
+      fill.className = "pm-community-remix-progress-fill";
+      fill.style.width = `${pct}%`;
+      track.appendChild(fill);
+
+      body.append(stageRow, track);
+
+      if (progress && progress.totalFiles > 0) {
+        const counts = document.createElement("div");
+        counts.className = "pm-community-remix-counts";
+        counts.dataset.communityRemixCounts = "true";
+        const filesPart = t("pmCommunity.remix.filesProgress", {
+          completed: progress.completedFiles,
+          total: progress.totalFiles,
+        });
+        counts.textContent =
+          progress.totalBytes > 0
+            ? `${filesPart} · ${formatBytes(progress.downloadedBytes)} / ${formatBytes(progress.totalBytes)}`
+            : filesPart;
+        body.appendChild(counts);
+      }
+
+      if (progress?.currentFilePath) {
+        const currentFile = document.createElement("div");
+        currentFile.className = "pm-community-remix-file";
+        currentFile.dataset.communityRemixCurrentFile = "true";
+        currentFile.textContent = progress.currentFilePath;
+        currentFile.title = progress.currentFilePath;
+        body.appendChild(currentFile);
+      }
+    } else if (this.remixState === "error") {
+      const errBox = document.createElement("div");
+      errBox.className = "pm-community-remix-error";
+      errBox.dataset.communityRemixError = "true";
+      errBox.textContent = this.remixError;
+      body.appendChild(errBox);
+
+      const actionsRow = document.createElement("div");
+      actionsRow.className = "pm-community-remix-actions";
+
+      const cancelBtn = document.createElement("button");
+      cancelBtn.type = "button";
+      cancelBtn.className = "pm-community-sheet-act";
+      cancelBtn.dataset.communityRemixAction = "cancel";
+      cancelBtn.textContent = t("pmCommunity.remix.cancelBtn");
+      cancelBtn.addEventListener("click", () => this.setRemixOpen(false));
+
+      const retryBtn = document.createElement("button");
+      retryBtn.type = "button";
+      retryBtn.className = "pm-community-remix-primary-btn";
+      retryBtn.dataset.communityRemixAction = "retry";
+      retryBtn.textContent = t("pmCommunity.remix.retryBtn");
+      retryBtn.addEventListener("click", () => {
+        if (this.remixManifest) {
+          void this.handleConfirmRemixImport();
+        } else {
+          void this.fetchRemixManifest();
+        }
+      });
+
+      actionsRow.append(cancelBtn, retryBtn);
+      body.appendChild(actionsRow);
+    }
+
+    popover.replaceChildren(head, body);
   }
 
   private getSafePlayUrl(card = this.currentCard): string | null {
@@ -1177,10 +1793,15 @@ export class CloudCommunityPlayerModal {
     return card.playUrl;
   }
 
+  private getPreferredShareTarget(card = this.currentCard): PreferredCommunityShareUrl | null {
+    return getPreferredCommunityShareUrl(card, this.cachedOriginInfo ?? undefined);
+  }
+
   private populateQrPopover(popover: HTMLElement, card: CloudCommunityReleaseCard): void {
     popover.querySelector("[data-community-qr-content]")?.remove();
-    const url = this.getSafePlayUrl(card);
-    if (!url) return;
+    const preferred = this.getPreferredShareTarget(card);
+    if (!preferred) return;
+    const url = preferred.url;
     const content = document.createElement("div");
     content.dataset.communityQrContent = "true";
     try {
@@ -1289,9 +1910,12 @@ export class CloudCommunityPlayerModal {
   }
 
   private handleCopyLink(): void {
-    const url = this.getSafePlayUrl();
-    if (!url) return;
-    const label = this.opts.t("pmCommunity.player.playUrlLabel");
+    const preferred = this.getPreferredShareTarget();
+    if (!preferred) return;
+    const url = preferred.url;
+    const label = preferred.isStableProjectUrl
+      ? this.opts.t("pmCommunity.player.stableUrlLabel")
+      : this.opts.t("pmCommunity.player.playUrlLabel");
     if (this.copyBtnLabelEl) {
       this.copyBtnLabelEl.textContent = this.opts.t("pmCommunity.player.copiedShort");
       this.clearCopyResetTimer();
@@ -1316,17 +1940,21 @@ export class CloudCommunityPlayerModal {
   }
 
   private handleOpenInBrowser(): void {
-    const url = this.getSafePlayUrl();
-    if (!url) return;
+    const preferred = this.getPreferredShareTarget();
+    if (!preferred) return;
     if (this.opts.openExternalUrl) {
-      void this.opts.openExternalUrl(url);
+      void this.opts.openExternalUrl(preferred.url);
       return;
     }
     this.handleCopyLink();
   }
 
   private handleReport(): void {
-    const reportUrl = buildCommunityReportUrl(this.getSafePlayUrl(), this.cachedOriginInfo ?? undefined);
+    const reportUrl = buildCommunityReportUrl(
+      this.getSafePlayUrl(),
+      this.cachedOriginInfo ?? undefined,
+      this.currentCard?.releaseId,
+    );
     if (!reportUrl) return;
     if (this.opts.openExternalUrl) {
       void this.opts.openExternalUrl(reportUrl);
