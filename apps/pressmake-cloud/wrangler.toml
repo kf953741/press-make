@@ -1,0 +1,66 @@
+# PressMake Cloud Phase 1 — Cloudflare Workers + Private R2 + D1 deployment manifest
+#
+# Deployment topology (Cloudflare Free Universal SSL `*.bigsmart.cc` compatible):
+#   - Portal / API origin : https://play.bigsmart.cc
+#   - Game sandbox pattern: g-{releaseId}.bigsmart.cc  (1st-level wildcard only)
+#
+# CRITICAL SECURITY REQUIREMENTS BEFORE DEPLOYING:
+#   1. R2 bucket `pressmake-cloud-games` MUST remain strictly PRIVATE.
+#      - Do NOT enable `r2.dev` public URLs.
+#      - Do NOT attach a public custom domain directly to the R2 bucket.
+#      - All reads MUST flow through this Worker so status checks (active/hidden/taken_down),
+#        sandbox CSP, X-Robots-Tag, and edge cache purge remain strictly enforced.
+#   2. Never commit production secrets into this file. Set all secrets via `wrangler secret put`:
+#      - GITHUB_CLIENT_ID         (GitHub OAuth App Client ID)
+#      - GITHUB_CLIENT_SECRET     (GitHub OAuth App Client Secret)
+#      - RESEND_API_KEY           (Resend HTTP API key for 6-digit email OTP delivery)
+#      - EMAIL_FROM               (Verified sender, e.g. "PressMake Cloud <noreply@bigsmart.cc>")
+#      - TURNSTILE_SITE_KEY       (Cloudflare Turnstile public site key rendered in portal UI)
+#      - TURNSTILE_SECRET_KEY     (Cloudflare Turnstile server-side verification secret)
+#      - ADMIN_TOKEN              (High-entropy bearer token for /api/v1/admin/* moderation routes)
+#      - SECRET_HASH_PEPPER       (32+ byte random server pepper for OTP / IP / reporter hashing)
+#   3. Dual-domain migration requires changing only PORTAL_ORIGIN, SANDBOX_HOST_PATTERN,
+#      and the [[routes]] block below.
+
+name = "pressmake-cloud"
+main = "src/index.ts"
+compatibility_date = "2026-04-01"
+workers_dev = false
+
+[vars]
+PORTAL_ORIGIN = "https://play.bigsmart.cc"
+SANDBOX_HOST_PATTERN = "g-{releaseId}.bigsmart.cc"
+ALLOW_LOCALHOST_HTTP = "false"
+
+# Optional operational circuit-breaker / quota overrides (unset = contract defaults):
+# GLOBAL_PUBLISH_DISABLED = "false"
+# QUOTA_DAILY_PUBLISHES_PER_ACCOUNT = "10"
+# QUOTA_ACTIVE_RELEASES_PER_ACCOUNT = "50"
+# QUOTA_DAILY_UPLOAD_BYTES_PER_ACCOUNT = "157286400"
+# QUOTA_TOTAL_STORAGE_BYTES_PER_ACCOUNT = "524288000"
+# QUOTA_DAILY_PUBLISHES_PER_IP = "20"
+# QUOTA_GLOBAL_DAILY_PUBLISHES = "500"
+# QUOTA_GLOBAL_DAILY_UPLOAD_BYTES = "5368709120"
+
+# Portal/API + 1st-level sandbox wildcard routes (requires proxied DNS records in bigsmart.cc zone)
+routes = [
+  { pattern = "play.bigsmart.cc/*", zone_name = "bigsmart.cc" },
+  { pattern = "g-*.bigsmart.cc/*", zone_name = "bigsmart.cc" }
+]
+
+# Strictly private R2 bucket (keep r2.dev disabled and attach no public bucket domain)
+[[r2_buckets]]
+binding = "GAMES_BUCKET"
+bucket_name = "pressmake-cloud-games"
+preview_bucket_name = "pressmake-cloud-games-preview"
+
+# Cloudflare D1 relational metadata, auth, quotas, reports, and immutable audit logs
+[[d1_databases]]
+binding = "DB"
+database_name = "pressmake-cloud-db"
+database_id = "REPLACE_WITH_PROVISIONED_D1_DATABASE_ID"
+migrations_dir = "migrations"
+
+# Periodic cleanup for expired staging uploads, expired OTPs/auth codes, and expired sessions
+[triggers]
+crons = ["*/15 * * * *"]

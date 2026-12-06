@@ -1,0 +1,1480 @@
+/**
+ * Comprehensive end-to-end integration tests for `@pressmake/cloud` (Worker 2A).
+ * Runs cross-platform (macOS/Windows/Linux) with zero external services using `node:sqlite` +
+ * in-memory R2/Cache bindings.
+ */
+
+import {
+  CLOUD_COOKIE_NAMES,
+  CLOUD_UPLOAD_HEADERS,
+  type CloudApiFailure,
+  type CloudApiSuccess,
+  type CloudCommunityFeedSnapshot,
+  type CloudCreatePublishSessionResponse,
+  type CloudDesktopExchangeResponse,
+  type CloudEmailOtpVerifyResponse,
+  type CloudFeedResponse,
+  type CloudPublishedRelease,
+} from "@pressmake/cloud-contract";
+import { afterEach, describe, expect, it } from "vitest";
+import { computePkceS256Challenge, sha256Hex } from "./auth/pkce.js";
+import {
+  createTestCloudHarness,
+  type TestCloudHarness,
+} from "./test-harness/in-memory-bindings.js";
+
+const PORTAL = "https://play.bigsmart.cc";
+
+/** Builds a valid minimal PNG binary with exact header dimensions (passes `validateCoverImageBytes`). */
+function makeValidPngBytes(width = 320, height = 180): Uint8Array {
+  const bytes = new Uint8Array(33);
+  bytes.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a], 0); // PNG signature
+  bytes.set([0x00, 0x00, 0x00, 0x0d], 8); // IHDR length = 13
+  bytes.set([0x49, 0x48, 0x44, 0x52], 12); // "IHDR"
+  const view = new DataView(bytes.buffer);
+  view.setUint32(16, width, false);
+  view.setUint32(20, height, false);
+  bytes[24] = 8; // bit depth
+  bytes[25] = 6; // RGBA
+  return bytes;
+}
+
+function extractSetCookies(response: Response): string[] {
+  const headers = response.headers as Headers & { getSetCookie?: () => string[] };
+  if (typeof headers.getSetCookie === "function") {
+    return headers.getSetCookie();
+  }
+  const single = response.headers.get("set-cookie");
+  return single ? [single] : [];
+}
+
+function cookiePairFromSetCookie(setCookie: string): string {
+  return setCookie.split(";")[0]!.trim();
+}
+
+async function signInDesktopViaEmailOtp(
+  harness: TestCloudHarness,
+  email: string,
+  ip = "198.51.100.10",
+): Promise<{
+  readonly accessToken: string;
+  readonly sessionCookie: string;
+  readonly userId: string;
+}> {
+  const verifier = "verifier_abcdefghijklmnopqrstuvwxyz_0123456789_ABCDEF";
+  const challenge = await computePkceS256Challenge(verifier);
+  const desktopState = "desktop_state_token_1234567890";
+
+  const reqResp = await harness.fetch(`${PORTAL}/api/v1/auth/email/request-otp`, {
+    method: "POST",
+    headers: { "content-type": "application/json", "cf-connecting-ip": ip },
+    body: JSON.stringify({
+      email,
+      turnstileToken: "valid-turnstile-token",
+      intent: "desktop",
+      desktopState,
+      codeChallenge: challenge,
+      desktopCallbackPort: 41234,
+    }),
+  });
+  expect(reqResp.status).toBe(200);
+  const otp = harness.sentEmails[harness.sentEmails.length - 1]!.extractedOtp!;
+  expect(otp).toMatch(/^\d{6}$/);
+
+  const verifyResp = await harness.fetch(`${PORTAL}/api/v1/auth/email/verify-otp`, {
+    method: "POST",
+    headers: { "content-type": "application/json", "cf-connecting-ip": ip },
+    body: JSON.stringify({
+      email,
+      code: otp,
+      intent: "desktop",
+      desktopState,
+      codeChallenge: challenge,
+      desktopCallbackPort: 41234,
+    }),
+  });
+  expect(verifyResp.status).toBe(200);
+  const verifyJson = (await verifyResp.json()) as CloudApiSuccess<CloudEmailOtpVerifyResponse>;
+  expect(verifyJson.data.desktopAuthCode).toBeTruthy();
+  expect(verifyJson.data.desktopRedirectUrl).toContain("http://127.0.0.1:41234/auth/callback?");
+  const sessionCookie = cookiePairFromSetCookie(extractSetCookies(verifyResp)[0]!);
+
+  const exchangeResp = await harness.fetch(`${PORTAL}/api/v1/auth/desktop/exchange`, {
+    method: "POST",
+    headers: { "content-type": "application/json", "cf-connecting-ip": ip },
+    body: JSON.stringify({
+      code: verifyJson.data.desktopAuthCode,
+      codeVerifier: verifier,
+    }),
+  });
+  expect(exchangeResp.status).toBe(200);
+  const exchangeJson = (await exchangeResp.json()) as CloudApiSuccess<CloudDesktopExchangeResponse>;
+  return {
+    accessToken: exchangeJson.data.accessToken,
+    sessionCookie,
+    userId: exchangeJson.data.user.id,
+  };
+}
+
+async function publishSimpleGame(
+  harness: TestCloudHarness,
+  params: {
+    readonly accessToken: string;
+    readonly engineId?: "phaser-2d" | "three-3d";
+    readonly visibility?: "public" | "unlisted";
+    readonly title?: string;
+    readonly description?: string;
+    readonly tags?: readonly string[];
+    readonly withCover?: boolean;
+    readonly extraFiles?: Readonly<Record<string, { content: string | Uint8Array; contentType: string }>>;
+    readonly ip?: string;
+  },
+): Promise<CloudPublishedRelease> {
+  const ip = params.ip ?? "198.51.100.10";
+  const engineId = params.engineId ?? "phaser-2d";
+  const htmlBytes = new TextEncoder().encode(
+    `<!doctype html><html><body><h1>${params.title ?? "Test Game"}</h1><script src="./main.js"></script></body></html>`,
+  );
+  const jsBytes = new TextEncoder().encode(`console.log("PressMake game booted");`);
+
+  const fileMap = new Map<string, { bytes: Uint8Array; contentType: string }>([
+    ["index.html", { bytes: htmlBytes, contentType: "text/html; charset=utf-8" }],
+    ["main.js", { bytes: jsBytes, contentType: "text/javascript; charset=utf-8" }],
+  ]);
+
+  for (const [relPath, entry] of Object.entries(params.extraFiles ?? {})) {
+    const bytes =
+      typeof entry.content === "string"
+        ? new TextEncoder().encode(entry.content)
+        : entry.content;
+    fileMap.set(relPath, { bytes, contentType: entry.contentType });
+  }
+
+  const manifestFiles = [];
+  let totalBytes = 0;
+  for (const [path, entry] of fileMap.entries()) {
+    const sha = await sha256Hex(entry.bytes);
+    totalBytes += entry.bytes.byteLength;
+    manifestFiles.push({
+      path,
+      bytes: entry.bytes.byteLength,
+      sha256Hex: sha,
+      contentType: entry.contentType,
+    });
+  }
+  const artifactDigestHex = await sha256Hex(JSON.stringify(manifestFiles));
+
+  const coverBytes = params.withCover ? makeValidPngBytes(640, 360) : undefined;
+  const coverSha = coverBytes ? await sha256Hex(coverBytes) : undefined;
+
+  const createResp = await harness.fetch(`${PORTAL}/api/v1/publish/sessions`, {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${params.accessToken}`,
+      "content-type": "application/json",
+      "cf-connecting-ip": ip,
+    },
+    body: JSON.stringify({
+      manifest: {
+        schemaVersion: 1,
+        engineId,
+        servingProfile: "standard-static",
+        entry: "index.html",
+        artifactDigestHex,
+        files: manifestFiles,
+        totalBytes,
+      },
+      metadata: {
+        title: params.title ?? "Star Hopper",
+        description: params.description ?? "A crisp arcade test game.",
+        tags: params.tags ?? ["arcade", "indie"],
+        visibility: params.visibility ?? "public",
+      },
+      ...(coverBytes && coverSha
+        ? {
+            cover: {
+              bytes: coverBytes.byteLength,
+              sha256Hex: coverSha,
+              contentType: "image/png",
+            },
+          }
+        : {}),
+    }),
+  });
+  expect(createResp.status).toBe(201);
+  const created = (await createResp.json()) as CloudApiSuccess<CloudCreatePublishSessionResponse>;
+
+  for (const upload of created.data.uploadFiles) {
+    const entry = fileMap.get(upload.path)!;
+    const putResp = await harness.fetch(upload.uploadUrl, {
+      method: "PUT",
+      headers: {
+        authorization: `Bearer ${params.accessToken}`,
+        "content-type": upload.contentType,
+        [CLOUD_UPLOAD_HEADERS.sha256]: upload.sha256Hex,
+        [CLOUD_UPLOAD_HEADERS.contentLength]: String(upload.bytes),
+        "cf-connecting-ip": ip,
+      },
+      body: entry.bytes,
+    });
+    expect(putResp.status).toBe(200);
+  }
+
+  if (created.data.coverUpload && coverBytes) {
+    const coverResp = await harness.fetch(created.data.coverUpload.uploadUrl, {
+      method: "PUT",
+      headers: {
+        authorization: `Bearer ${params.accessToken}`,
+        "content-type": "image/png",
+        [CLOUD_UPLOAD_HEADERS.sha256]: created.data.coverUpload.sha256Hex,
+        "cf-connecting-ip": ip,
+      },
+      body: coverBytes,
+    });
+    expect(coverResp.status).toBe(200);
+  }
+
+  const commitResp = await harness.fetch(created.data.commitUrl, {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${params.accessToken}`,
+      "content-type": "application/json",
+      "cf-connecting-ip": ip,
+    },
+    body: JSON.stringify({}),
+  });
+  expect(commitResp.status).toBe(201);
+  const committed = (await commitResp.json()) as CloudApiSuccess<CloudPublishedRelease>;
+  return committed.data;
+}
+
+describe("PressMake Cloud Service (Worker 2A) end-to-end integration", () => {
+  const harnesses: TestCloudHarness[] = [];
+
+  function makeHarness(
+    opts?: Parameters<typeof createTestCloudHarness>[0],
+  ): TestCloudHarness {
+    const h = createTestCloudHarness(opts);
+    harnesses.push(h);
+    return h;
+  }
+
+  afterEach(() => {
+    while (harnesses.length > 0) {
+      harnesses.pop()!.close();
+    }
+  });
+
+  it("enforces strict 3-way Host routing isolation between portal, sandbox, and unknown hosts", async () => {
+    const h = makeHarness();
+
+    const health = await h.fetch(`${PORTAL}/api/v1/health`);
+    expect(health.status).toBe(200);
+    const healthJson = (await health.json()) as CloudApiSuccess<{ portalOrigin: string }>;
+    expect(healthJson.ok).toBe(true);
+    expect(healthJson.data.portalOrigin).toBe(PORTAL);
+
+    // Unknown hosts fail closed with 404
+    const evilHost = await h.fetch("https://evil.bigsmart.cc/api/v1/health");
+    expect(evilHost.status).toBe(404);
+    expect(evilHost.headers.get("cache-control")).toBe("no-store");
+
+    const nestedHost = await h.fetch("https://g-abcdefgh12345678.play.bigsmart.cc/");
+    expect(nestedHost.status).toBe(404);
+
+    // Sandbox host NEVER serves API endpoints or mutating methods
+    const sandboxApi = await h.fetch("https://g-abcdefgh12345678.bigsmart.cc/api/v1/health");
+    expect(sandboxApi.status).toBe(404);
+    expect(sandboxApi.headers.get("x-robots-tag")).toBe("noindex, nofollow, noarchive");
+
+    const sandboxPost = await h.fetch("https://g-abcdefgh12345678.bigsmart.cc/index.html", {
+      method: "POST",
+    });
+    expect(sandboxPost.status).toBe(405);
+  });
+
+  it("enforces __Host- OAuth CSRF cookies, GitHub OAuth web/desktop flows, and PKCE S256 single-use exchange", async () => {
+    const h = makeHarness();
+
+    // 1. Web GitHub OAuth start sets strict __Host- cookie without Domain=
+    const startResp = await h.fetch(`${PORTAL}/api/v1/auth/github/start?intent=web&return_to=/`);
+    expect(startResp.status).toBe(302);
+    const location = new URL(startResp.headers.get("location")!);
+    const oauthState = location.searchParams.get("state")!;
+    expect(oauthState.length).toBeGreaterThanOrEqual(16);
+
+    const startCookies = extractSetCookies(startResp);
+    expect(startCookies.length).toBe(1);
+    const stateSetCookie = startCookies[0]!;
+    expect(stateSetCookie).toContain(`${CLOUD_COOKIE_NAMES.oauthState}=`);
+    expect(stateSetCookie).toContain("Path=/");
+    expect(stateSetCookie).toContain("HttpOnly");
+    expect(stateSetCookie).toContain("Secure");
+    expect(stateSetCookie).toContain("SameSite=Lax");
+    expect(stateSetCookie.toLowerCase()).not.toContain("domain=");
+
+    // 2. Callback with missing or mismatched CSRF cookie is rejected
+    const csrfFail = await h.fetch(
+      `${PORTAL}/api/v1/auth/github/callback?code=gh-code-alice&state=${encodeURIComponent(oauthState)}`,
+    );
+    expect(csrfFail.status).toBe(400);
+    const csrfFailJson = (await csrfFail.json()) as CloudApiFailure;
+    expect(csrfFailJson.error.code).toBe("OAUTH_STATE_INVALID");
+
+    // 3. Valid callback succeeds, sets __Host-pm_session (no Domain=), and clears oauth state cookie
+    const cbResp = await h.fetch(
+      `${PORTAL}/api/v1/auth/github/callback?code=gh-code-alice&state=${encodeURIComponent(oauthState)}`,
+      { headers: { cookie: cookiePairFromSetCookie(stateSetCookie) } },
+    );
+    expect(cbResp.status).toBe(302);
+    expect(cbResp.headers.get("location")).toBe("/");
+    const cbCookies = extractSetCookies(cbResp);
+    const sessionSetCookie = cbCookies.find((c) => c.startsWith(`${CLOUD_COOKIE_NAMES.session}=`));
+    expect(sessionSetCookie).toBeTruthy();
+    expect(sessionSetCookie!.toLowerCase()).not.toContain("domain=");
+    expect(sessionSetCookie!).toContain("HttpOnly");
+    expect(sessionSetCookie!).toContain("Secure");
+    expect(sessionSetCookie!).toContain("Path=/");
+
+    // Replay of consumed OAuth state fails
+    const replayCb = await h.fetch(
+      `${PORTAL}/api/v1/auth/github/callback?code=gh-code-alice&state=${encodeURIComponent(oauthState)}`,
+      { headers: { cookie: cookiePairFromSetCookie(stateSetCookie) } },
+    );
+    expect(replayCb.status).toBe(400);
+
+    // /me works with __Host-pm_session cookie, logout revokes it
+    const meResp = await h.fetch(`${PORTAL}/api/v1/auth/me`, {
+      headers: { cookie: cookiePairFromSetCookie(sessionSetCookie!) },
+    });
+    expect(meResp.status).toBe(200);
+    const meJson = (await meResp.json()) as CloudApiSuccess<{ authenticated: boolean; user: { handle: string } }>;
+    expect(meJson.data.authenticated).toBe(true);
+    expect(meJson.data.user.handle).toBe("alice-dev");
+
+    const logoutResp = await h.fetch(`${PORTAL}/api/v1/auth/logout`, {
+      method: "POST",
+      headers: { cookie: cookiePairFromSetCookie(sessionSetCookie!) },
+    });
+    expect(logoutResp.status).toBe(200);
+    const meAfterLogout = await h.fetch(`${PORTAL}/api/v1/auth/me`, {
+      headers: { cookie: cookiePairFromSetCookie(sessionSetCookie!) },
+    });
+    const meAfterJson = (await meAfterLogout.json()) as CloudApiSuccess<{ authenticated: boolean }>;
+    expect(meAfterJson.data.authenticated).toBe(false);
+
+    // 4. Desktop GitHub OAuth + PKCE S256 wrong verifier & replay rejection
+    const verifier = "pkce_verifier_secret_value_0123456789_ABCDEFGHIJKLMN";
+    const challenge = await computePkceS256Challenge(verifier);
+    const desktopState = "desktop_state_github_9876543210";
+
+    const ghDesktopStart = await h.fetch(
+      `${PORTAL}/api/v1/auth/github/start?intent=desktop&state=${desktopState}&code_challenge=${challenge}&code_challenge_method=S256&callback_port=45678`,
+    );
+    expect(ghDesktopStart.status).toBe(302);
+    const ghDesktopState = new URL(ghDesktopStart.headers.get("location")!).searchParams.get("state")!;
+    const ghDesktopCookie = cookiePairFromSetCookie(extractSetCookies(ghDesktopStart)[0]!);
+
+    const ghDesktopCb = await h.fetch(
+      `${PORTAL}/api/v1/auth/github/callback?code=gh-code-alice&state=${encodeURIComponent(ghDesktopState)}`,
+      { headers: { cookie: ghDesktopCookie } },
+    );
+    expect(ghDesktopCb.status).toBe(302);
+    const loopbackLoc = new URL(ghDesktopCb.headers.get("location")!);
+    expect(loopbackLoc.origin).toBe("http://127.0.0.1:45678");
+    expect(loopbackLoc.pathname).toBe("/auth/callback");
+    expect(loopbackLoc.searchParams.get("state")).toBe(desktopState);
+    const authCode = loopbackLoc.searchParams.get("code")!;
+
+    // Wrong PKCE verifier rejected
+    const badVerifierResp = await h.fetch(`${PORTAL}/api/v1/auth/desktop/exchange`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        code: authCode,
+        codeVerifier: "wrong_verifier_abcdefghijklmnopqrstuvwxyz_0123456789",
+      }),
+    });
+    expect(badVerifierResp.status).toBe(400);
+    expect(((await badVerifierResp.json()) as CloudApiFailure).error.code).toBe("AUTH_CODE_INVALID");
+
+    // Valid PKCE verifier succeeds once
+    const goodExchange = await h.fetch(`${PORTAL}/api/v1/auth/desktop/exchange`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ code: authCode, codeVerifier: verifier }),
+    });
+    expect(goodExchange.status).toBe(200);
+    const goodData = (await goodExchange.json()) as CloudApiSuccess<CloudDesktopExchangeResponse>;
+    expect(goodData.data.tokenType).toBe("Bearer");
+
+    // Replay of consumed authorization code rejected with 409 AUTH_CODE_CONSUMED
+    const replayExchange = await h.fetch(`${PORTAL}/api/v1/auth/desktop/exchange`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ code: authCode, codeVerifier: verifier }),
+    });
+    expect(replayExchange.status).toBe(409);
+    expect(((await replayExchange.json()) as CloudApiFailure).error.code).toBe("AUTH_CODE_CONSUMED");
+  });
+
+  it("enforces Email 6-digit OTP Turnstile check, cooldown, max attempts lockout, expiry, and /auth/desktop page", async () => {
+    const h = makeHarness();
+
+    // /auth/desktop renders valid page with noindex & strict CSP
+    const verifier = "desktop_email_verifier_0123456789_ABCDEFGHIJKLMNOP";
+    const challenge = await computePkceS256Challenge(verifier);
+    const desktopPage = await h.fetch(
+      `${PORTAL}/auth/desktop?state=state_token_1234567890&code_challenge=${challenge}&callback_port=43210`,
+    );
+    expect(desktopPage.status).toBe(200);
+    expect(desktopPage.headers.get("x-robots-tag")).toBe("noindex, nofollow");
+    expect(desktopPage.headers.get("content-security-policy")).toContain("script-src 'self'");
+    const desktopHtml = await desktopPage.text();
+    expect(desktopHtml).toContain("Continue with GitHub");
+    expect(desktopHtml).toContain("Send 6-Digit Code");
+
+    // Turnstile failure rejected
+    const badTurnstile = await h.fetch(`${PORTAL}/api/v1/auth/email/request-otp`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        email: "creator@example.com",
+        turnstileToken: "invalid-turnstile-token",
+        intent: "web",
+      }),
+    });
+    expect(badTurnstile.status).toBe(403);
+    expect(((await badTurnstile.json()) as CloudApiFailure).error.code).toBe("TURNSTILE_FAILED");
+
+    // Valid OTP request succeeds, immediate resend triggers cooldown
+    const req1 = await h.fetch(`${PORTAL}/api/v1/auth/email/request-otp`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        email: "creator@example.com",
+        turnstileToken: "valid-turnstile-token",
+        intent: "web",
+      }),
+    });
+    expect(req1.status).toBe(200);
+
+    const cooldownResp = await h.fetch(`${PORTAL}/api/v1/auth/email/request-otp`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        email: "creator@example.com",
+        turnstileToken: "valid-turnstile-token",
+        intent: "web",
+      }),
+    });
+    expect(cooldownResp.status).toBe(429);
+    expect(((await cooldownResp.json()) as CloudApiFailure).error.code).toBe("OTP_COOLDOWN");
+
+    // 5 wrong attempts lock out the OTP
+    for (let i = 0; i < 4; i += 1) {
+      const wrong = await h.fetch(`${PORTAL}/api/v1/auth/email/verify-otp`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ email: "creator@example.com", code: "000001", intent: "web" }),
+      });
+      expect(wrong.status).toBe(400);
+      expect(((await wrong.json()) as CloudApiFailure).error.code).toBe("OTP_INVALID");
+    }
+    const fifthWrong = await h.fetch(`${PORTAL}/api/v1/auth/email/verify-otp`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ email: "creator@example.com", code: "000001", intent: "web" }),
+    });
+    expect(fifthWrong.status).toBe(429);
+    expect(((await fifthWrong.json()) as CloudApiFailure).error.code).toBe("OTP_TOO_MANY_ATTEMPTS");
+
+    // Advance past cooldown -> request new OTP -> advance past 10m TTL -> OTP_EXPIRED
+    h.clock.advanceSeconds(65);
+    const req2 = await h.fetch(`${PORTAL}/api/v1/auth/email/request-otp`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        email: "creator@example.com",
+        turnstileToken: "valid-turnstile-token",
+        intent: "web",
+      }),
+    });
+    expect(req2.status).toBe(200);
+    const expiredCode = h.sentEmails[h.sentEmails.length - 1]!.extractedOtp!;
+
+    h.clock.advanceSeconds(601);
+    const expiredVerify = await h.fetch(`${PORTAL}/api/v1/auth/email/verify-otp`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ email: "creator@example.com", code: expiredCode, intent: "web" }),
+    });
+    expect(expiredVerify.status).toBe(410);
+    expect(((await expiredVerify.json()) as CloudApiFailure).error.code).toBe("OTP_EXPIRED");
+  });
+
+  it("blocks unsupported engines/profiles, SHA-256 tampering, secret leaks, SVG covers, and enforces immutable sandbox CSP & edge cache", async () => {
+    const h = makeHarness();
+    const { accessToken } = await signInDesktopViaEmailOtp(h, "builder@example.com");
+
+    // 1. Rejects godot-4 & cross-origin-isolated
+    const dummySha = await sha256Hex("hello");
+    const godotResp = await h.fetch(`${PORTAL}/api/v1/publish/sessions`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${accessToken}`, "content-type": "application/json" },
+      body: JSON.stringify({
+        manifest: {
+          schemaVersion: 1,
+          engineId: "godot-4",
+          servingProfile: "standard-static",
+          entry: "index.html",
+          artifactDigestHex: dummySha,
+          files: [{ path: "index.html", bytes: 5, sha256Hex: dummySha, contentType: "text/html" }],
+          totalBytes: 5,
+        },
+        metadata: { title: "Godot Game", description: "", tags: [], visibility: "unlisted" },
+      }),
+    });
+    expect(godotResp.status).toBe(400);
+    expect(((await godotResp.json()) as CloudApiFailure).error.code).toBe("UNSUPPORTED_ENGINE");
+
+    const coiResp = await h.fetch(`${PORTAL}/api/v1/publish/sessions`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${accessToken}`, "content-type": "application/json" },
+      body: JSON.stringify({
+        manifest: {
+          schemaVersion: 1,
+          engineId: "phaser-2d",
+          servingProfile: "cross-origin-isolated",
+          entry: "index.html",
+          artifactDigestHex: dummySha,
+          files: [{ path: "index.html", bytes: 5, sha256Hex: dummySha, contentType: "text/html" }],
+          totalBytes: 5,
+        },
+        metadata: { title: "COI Game", description: "", tags: [], visibility: "unlisted" },
+      }),
+    });
+    expect(coiResp.status).toBe(400);
+    expect(((await coiResp.json()) as CloudApiFailure).error.code).toBe("UNSUPPORTED_SERVING_PROFILE");
+
+    // 2. Test SHA-256 tamper rejection, secret content scan blocking, and SVG cover blocking
+    const indexBytes = new TextEncoder().encode("<!doctype html><html><body>ok</body></html>");
+    const leakedJsBytes = new TextEncoder().encode(
+      `const key = "sk-proj-1234567890abcdefghijklmnop"; console.log(key);`,
+    );
+    const svgCoverBytes = new TextEncoder().encode(
+      `<svg xmlns="http://www.w3.org/2000/svg" width="320" height="180"><script>alert(1)</script></svg>`,
+    );
+
+    const indexSha = await sha256Hex(indexBytes);
+    const leakedSha = await sha256Hex(leakedJsBytes);
+    const svgSha = await sha256Hex(svgCoverBytes);
+    const digest = await sha256Hex(`${indexSha}:${leakedSha}`);
+
+    const sessResp = await h.fetch(`${PORTAL}/api/v1/publish/sessions`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${accessToken}`, "content-type": "application/json" },
+      body: JSON.stringify({
+        manifest: {
+          schemaVersion: 1,
+          engineId: "phaser-2d",
+          servingProfile: "standard-static",
+          entry: "index.html",
+          artifactDigestHex: digest,
+          files: [
+            { path: "index.html", bytes: indexBytes.byteLength, sha256Hex: indexSha, contentType: "text/html" },
+            { path: "main.js", bytes: leakedJsBytes.byteLength, sha256Hex: leakedSha, contentType: "text/javascript" },
+          ],
+          totalBytes: indexBytes.byteLength + leakedJsBytes.byteLength,
+        },
+        metadata: { title: "Security Check", description: "", tags: [], visibility: "unlisted" },
+        cover: { bytes: svgCoverBytes.byteLength, sha256Hex: svgSha, contentType: "image/png" },
+      }),
+    });
+    expect(sessResp.status).toBe(201);
+    const sess = ((await sessResp.json()) as CloudApiSuccess<CloudCreatePublishSessionResponse>).data;
+
+    // Tampered content (same byte length, wrong SHA-256) rejected
+    const tamperedIndex = new TextEncoder().encode("<!doctype html><html><body>NO</body></html>");
+    expect(tamperedIndex.byteLength).toBe(indexBytes.byteLength);
+    const tamperPut = await h.fetch(sess.uploadFiles[0]!.uploadUrl, {
+      method: "PUT",
+      headers: { authorization: `Bearer ${accessToken}`, "content-type": "text/html" },
+      body: tamperedIndex,
+    });
+    expect(tamperPut.status).toBe(400);
+    expect(((await tamperPut.json()) as CloudApiFailure).error.code).toBe("SHA256_MISMATCH");
+
+    // Secret-bearing JS rejected with SECRET_CONTENT_BLOCKED & ZERO bytes stored in R2
+    const secretPut = await h.fetch(sess.uploadFiles[1]!.uploadUrl, {
+      method: "PUT",
+      headers: { authorization: `Bearer ${accessToken}`, "content-type": "text/javascript" },
+      body: leakedJsBytes,
+    });
+    expect(secretPut.status).toBe(400);
+    const secretErr = (await secretPut.json()) as CloudApiFailure;
+    expect(secretErr.error.code).toBe("SECRET_CONTENT_BLOCKED");
+    expect(JSON.stringify(secretErr)).not.toContain("sk-proj-1234567890abcdefghijklmnop");
+
+    // SVG masquerading as image/png rejected with COVER_INVALID
+    const svgPut = await h.fetch(sess.coverUpload!.uploadUrl, {
+      method: "PUT",
+      headers: { authorization: `Bearer ${accessToken}`, "content-type": "image/png" },
+      body: svgCoverBytes,
+    });
+    expect(svgPut.status).toBe(400);
+    expect(((await svgPut.json()) as CloudApiFailure).error.code).toBe("COVER_INVALID");
+    expect(h.bucket.objects.size).toBe(0);
+
+    // Commit before uploading all files returns STAGING_INCOMPLETE
+    const incompleteCommit = await h.fetch(sess.commitUrl, {
+      method: "POST",
+      headers: { authorization: `Bearer ${accessToken}` },
+    });
+    expect(incompleteCommit.status).toBe(400);
+    expect(((await incompleteCommit.json()) as CloudApiFailure).error.code).toBe("STAGING_INCOMPLETE");
+
+    // Abort cleans up session & frees quota
+    const abortResp = await h.fetch(sess.abortUrl, {
+      method: "DELETE",
+      headers: { authorization: `Bearer ${accessToken}` },
+    });
+    expect(abortResp.status).toBe(200);
+
+    // 3. Publish valid Phaser 2D (no wasm-unsafe-eval) and Three 3D (with wasm-unsafe-eval) + cover
+    const game2d = await publishSimpleGame(h, {
+      accessToken,
+      engineId: "phaser-2d",
+      visibility: "public",
+      title: "Neon Runner 2D",
+      withCover: true,
+    });
+    const game3d = await publishSimpleGame(h, {
+      accessToken,
+      engineId: "three-3d",
+      visibility: "public",
+      title: "Voxel Drift 3D",
+    });
+
+    // Staging keys were deleted after commit
+    const stagingKeysLeft = Array.from(h.bucket.objects.keys()).filter((k) => k.startsWith("staging/"));
+    expect(stagingKeysLeft).toHaveLength(0);
+
+    // Sandbox headers for 2D: NO wasm-unsafe-eval; strict frame-ancestors + noindex + Edge Cache hit on 2nd fetch
+    const r2GetsBefore = h.bucket.getCalls;
+    const sb2dFirst = await h.fetch(`${game2d.sandboxOrigin}/`);
+    expect(sb2dFirst.status).toBe(200);
+    expect(sb2dFirst.headers.get("x-pm-cache")).toBe("MISS");
+    const csp2d = sb2dFirst.headers.get("content-security-policy")!;
+    expect(csp2d).toContain("default-src 'none'");
+    expect(csp2d).toContain("script-src 'self'");
+    expect(csp2d).not.toContain("wasm-unsafe-eval");
+    expect(csp2d).toContain("worker-src 'none'");
+    expect(csp2d).toContain(`frame-ancestors ${PORTAL}`);
+    expect(sb2dFirst.headers.get("x-robots-tag")).toBe("noindex, nofollow, noarchive");
+    expect(sb2dFirst.headers.get("cache-control")).toContain("immutable");
+    expect(h.bucket.getCalls).toBe(r2GetsBefore + 1);
+
+    // 2nd fetch serves directly from Edge Cache (0 R2 reads!)
+    const sb2dSecond = await h.fetch(`${game2d.sandboxOrigin}/`);
+    expect(sb2dSecond.status).toBe(200);
+    expect(sb2dSecond.headers.get("x-pm-cache")).toBe("HIT");
+    expect(h.bucket.getCalls).toBe(r2GetsBefore + 1);
+
+    // Sandbox headers for 3D: includes wasm-unsafe-eval
+    const sb3d = await h.fetch(`${game3d.sandboxOrigin}/`);
+    expect(sb3d.status).toBe(200);
+    expect(sb3d.headers.get("content-security-policy")).toContain("script-src 'self' 'wasm-unsafe-eval'");
+
+    // Cover image proxy serves validated PNG
+    expect(game2d.coverUrl).toBeTruthy();
+    const coverGet = await h.fetch(game2d.coverUrl!);
+    expect(coverGet.status).toBe(200);
+    expect(coverGet.headers.get("content-type")).toBe("image/png");
+
+    // Attempt to mutate immutable artifact fields via PATCH returns 409 RELEASE_IMMUTABLE
+    const mutateArtifact = await h.fetch(`${PORTAL}/api/v1/releases/${game2d.releaseId}`, {
+      method: "PATCH",
+      headers: { authorization: `Bearer ${accessToken}`, "content-type": "application/json" },
+      body: JSON.stringify({ files: [] }),
+    });
+    expect(mutateArtifact.status).toBe(409);
+    expect(((await mutateArtifact.json()) as CloudApiFailure).error.code).toBe("RELEASE_IMMUTABLE");
+  });
+
+  it("isolates unlisted releases with noindex, escapes HTML XSS, and serves static snapshot + indexed D1 cursor feed", async () => {
+    const h = makeHarness();
+    const { accessToken } = await signInDesktopViaEmailOtp(h, "square@example.com");
+
+    // Publish unlisted game with XSS payload in title & description
+    const unlisted = await publishSimpleGame(h, {
+      accessToken,
+      visibility: "unlisted",
+      title: `<script>alert("xss")</script> Secret Demo`,
+      description: `<img src=x onerror=alert(1)>`,
+      tags: ["stealth"],
+    });
+
+    // Publish 3 public games with distinct timestamps for deterministic keyset cursor order
+    h.clock.advanceSeconds(5);
+    const pub1 = await publishSimpleGame(h, {
+      accessToken,
+      engineId: "phaser-2d",
+      visibility: "public",
+      title: "Alpha Pixel Quest",
+      tags: ["arcade", "retro"],
+    });
+    h.clock.advanceSeconds(5);
+    const pub2 = await publishSimpleGame(h, {
+      accessToken,
+      engineId: "three-3d",
+      visibility: "public",
+      title: "Beta Orbital Racer",
+      tags: ["racing", "3d"],
+    });
+    h.clock.advanceSeconds(5);
+    const pub3 = await publishSimpleGame(h, {
+      accessToken,
+      engineId: "phaser-2d",
+      visibility: "public",
+      title: "Gamma Rocket Arena",
+      tags: ["arcade", "action"],
+    });
+
+    // Unlisted play shell has noindex header + meta tag + strict iframe sandbox + XSS escaped
+    const playPage = await h.fetch(`${PORTAL}/g/${unlisted.releaseId}`);
+    expect(playPage.status).toBe(200);
+    expect(playPage.headers.get("x-robots-tag")).toBe("noindex, nofollow");
+    const playHtml = await playPage.text();
+    expect(playHtml).toContain('<meta name="robots" content="noindex, nofollow" />');
+    expect(playHtml).toContain('sandbox="allow-scripts allow-same-origin"');
+    expect(playHtml).toContain('referrerpolicy="no-referrer"');
+    expect(playHtml).toContain("&lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt;");
+    expect(playHtml).not.toContain('<script>alert("xss")</script>');
+    expect(playHtml).toContain("data-open-report");
+
+    // Default /api/v1/feed serves from prebuilt static R2 snapshot & excludes unlisted release
+    const defaultFeed = await h.fetch(`${PORTAL}/api/v1/feed`);
+    expect(defaultFeed.status).toBe(200);
+    const defaultJson = (await defaultFeed.json()) as CloudApiSuccess<CloudFeedResponse>;
+    expect(defaultJson.data.source).toBe("snapshot");
+    const ids = defaultJson.data.items.map((i) => i.releaseId);
+    expect(ids).toEqual([pub3.releaseId, pub2.releaseId, pub1.releaseId]);
+    expect(ids).not.toContain(unlisted.releaseId);
+
+    // Direct static snapshot CDN endpoint matches
+    const snapResp = await h.fetch(`${PORTAL}/cdn/feed/snapshot.json`);
+    expect(snapResp.status).toBe(200);
+    const snapJson = (await snapResp.json()) as CloudCommunityFeedSnapshot;
+    expect(snapJson.schemaVersion).toBe(1);
+    expect(snapJson.items.map((i) => i.releaseId)).toEqual([pub3.releaseId, pub2.releaseId, pub1.releaseId]);
+
+    // Indexed D1 keyset cursor pagination (`limit=2` -> page 1 + page 2)
+    const page1Resp = await h.fetch(`${PORTAL}/api/v1/feed?limit=2`);
+    const page1 = (await page1Resp.json()) as CloudApiSuccess<CloudFeedResponse>;
+    expect(page1.data.source).toBe("d1");
+    expect(page1.data.items.map((i) => i.releaseId)).toEqual([pub3.releaseId, pub2.releaseId]);
+    expect(page1.data.nextCursor).toBeTruthy();
+
+    const page2Resp = await h.fetch(
+      `${PORTAL}/api/v1/feed?limit=2&cursor=${encodeURIComponent(page1.data.nextCursor!)}`,
+    );
+    const page2 = (await page2Resp.json()) as CloudApiSuccess<CloudFeedResponse>;
+    expect(page2.data.source).toBe("d1");
+    expect(page2.data.items.map((i) => i.releaseId)).toEqual([pub1.releaseId]);
+    expect(page2.data.nextCursor).toBeNull();
+
+    // Engine, tag, and search filters run on indexed D1
+    const threeOnly = (
+      (await (await h.fetch(`${PORTAL}/api/v1/feed?engine=three-3d`)).json()) as CloudApiSuccess<CloudFeedResponse>
+    ).data;
+    expect(threeOnly.items.map((i) => i.releaseId)).toEqual([pub2.releaseId]);
+
+    const tagOnly = (
+      (await (await h.fetch(`${PORTAL}/api/v1/feed?tag=arcade`)).json()) as CloudApiSuccess<CloudFeedResponse>
+    ).data;
+    expect(tagOnly.items.map((i) => i.releaseId)).toEqual([pub3.releaseId, pub1.releaseId]);
+
+    const searchOnly = (
+      (await (await h.fetch(`${PORTAL}/api/v1/feed?q=Rocket`)).json()) as CloudApiSuccess<CloudFeedResponse>
+    ).data;
+    expect(searchOnly.items.map((i) => i.releaseId)).toEqual([pub3.releaseId]);
+
+    // Portal homepage SSR renders public games cleanly
+    const homeResp = await h.fetch(`${PORTAL}/`);
+    expect(homeResp.status).toBe(200);
+    const homeHtml = await homeResp.text();
+    expect(homeHtml).toContain("Gamma Rocket Arena");
+    expect(homeHtml).not.toContain("Secret Demo");
+  });
+
+  it("handles abuse reports on unlisted/public games, deduplication, auto-hide, admin takedown with cache/R2 purge & audit logs, restore, and author unpublish", async () => {
+    const h = makeHarness();
+    const author = await signInDesktopViaEmailOtp(h, "author@example.com");
+
+    const unlisted = await publishSimpleGame(h, {
+      accessToken: author.accessToken,
+      visibility: "unlisted",
+      title: "Private Test Build",
+    });
+    const publicGame = await publishSimpleGame(h, {
+      accessToken: author.accessToken,
+      visibility: "public",
+      title: "Community Arcade Hit",
+      withCover: true,
+    });
+    const authorDelGame = await publishSimpleGame(h, {
+      accessToken: author.accessToken,
+      visibility: "public",
+      title: "Soon Unpublished",
+    });
+
+    // Warm edge cache for publicGame sandbox & cover
+    expect((await h.fetch(`${publicGame.sandboxOrigin}/`)).status).toBe(200);
+    expect((await h.fetch(`${publicGame.sandboxOrigin}/`)).headers.get("x-pm-cache")).toBe("HIT");
+    expect((await h.fetch(publicGame.coverUrl!)).status).toBe(200);
+
+    // 1. Report an UNLISTED release with normal category -> accepted, duplicate blocked
+    const rpt1 = await h.fetch(`${PORTAL}/api/v1/releases/${unlisted.releaseId}/reports`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "cf-connecting-ip": "203.0.113.1" },
+      body: JSON.stringify({
+        reason: "spam_or_broken",
+        details: "Game hangs on load",
+        turnstileToken: "valid-turnstile-token",
+      }),
+    });
+    expect(rpt1.status).toBe(201);
+    expect(((await rpt1.json()) as CloudApiSuccess<{ autoHidden: boolean }>).data.autoHidden).toBe(false);
+
+    const dupRpt = await h.fetch(`${PORTAL}/api/v1/releases/${unlisted.releaseId}/reports`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "cf-connecting-ip": "203.0.113.1" },
+      body: JSON.stringify({
+        reason: "spam_or_broken",
+        details: "Duplicate attempt",
+        turnstileToken: "valid-turnstile-token",
+      }),
+    });
+    expect(dupRpt.status).toBe(409);
+    expect(((await dupRpt.json()) as CloudApiFailure).error.code).toBe("REPORT_DUPLICATE");
+
+    // 2. High-confidence report on publicGame immediately triggers auto-hide + cache purge + snapshot rebuild
+    const highConfRpt = await h.fetch(`${PORTAL}/api/v1/releases/${publicGame.releaseId}/reports`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "cf-connecting-ip": "203.0.113.2" },
+      body: JSON.stringify({
+        reason: "malware_or_phishing",
+        details: "Attempts credential harvesting",
+        turnstileToken: "valid-turnstile-token",
+      }),
+    });
+    expect(highConfRpt.status).toBe(201);
+    expect(((await highConfRpt.json()) as CloudApiSuccess<{ autoHidden: boolean }>).data.autoHidden).toBe(true);
+
+    // Previously edge-cached sandbox immediately returns 423 Locked + Cache-Control: no-store
+    const hiddenSandbox = await h.fetch(`${publicGame.sandboxOrigin}/`);
+    expect(hiddenSandbox.status).toBe(423);
+    expect(hiddenSandbox.headers.get("cache-control")).toBe("no-store");
+
+    const hiddenPlay = await h.fetch(`${PORTAL}/g/${publicGame.releaseId}`);
+    expect(hiddenPlay.status).toBe(423);
+
+    const feedWhileHidden = (
+      (await (await h.fetch(`${PORTAL}/api/v1/feed`)).json()) as CloudApiSuccess<CloudFeedResponse>
+    ).data;
+    expect(feedWhileHidden.items.map((i) => i.releaseId)).not.toContain(publicGame.releaseId);
+
+    // 3. Admin restore brings hidden game back to active & back into snapshot
+    const adminHeaders = {
+      authorization: `Bearer ${h.env.ADMIN_TOKEN}`,
+      "content-type": "application/json",
+    };
+    const restoreResp = await h.fetch(
+      `${PORTAL}/api/v1/admin/releases/${publicGame.releaseId}/restore`,
+      {
+        method: "POST",
+        headers: adminHeaders,
+        body: JSON.stringify({ reason: "Verified false positive after manual inspection" }),
+      },
+    );
+    expect(restoreResp.status).toBe(200);
+    expect((await h.fetch(`${publicGame.sandboxOrigin}/`)).status).toBe(200);
+    // Warm cache again before takedown
+    expect((await h.fetch(`${publicGame.sandboxOrigin}/`)).headers.get("x-pm-cache")).toBe("HIT");
+
+    // 4. Author unpublishes their own game -> deletes R2 & purges cache
+    const unpubResp = await h.fetch(`${PORTAL}/api/v1/releases/${authorDelGame.releaseId}`, {
+      method: "DELETE",
+      headers: { authorization: `Bearer ${author.accessToken}` },
+    });
+    expect(unpubResp.status).toBe(200);
+    expect((await h.fetch(`${authorDelGame.sandboxOrigin}/`)).status).toBe(404);
+    expect(
+      Array.from(h.bucket.objects.keys()).filter((k) => k.startsWith(`releases/${authorDelGame.releaseId}/`)),
+    ).toHaveLength(0);
+
+    // 5. Admin one-click takedown: purges R2 assets, purges Edge Cache, suspends author, records immutable audit logs
+    const takedownResp = await h.fetch(
+      `${PORTAL}/api/v1/admin/releases/${publicGame.releaseId}/takedown`,
+      {
+        method: "POST",
+        headers: adminHeaders,
+        body: JSON.stringify({
+          reason: "Confirmed malicious payload",
+          purgeAssets: true,
+          suspendAuthor: true,
+        }),
+      },
+    );
+    expect(takedownResp.status).toBe(200);
+    const takedownJson = (await takedownResp.json()) as CloudApiSuccess<{
+      status: string;
+      assetsPurged: boolean;
+      cachePurged: boolean;
+      authorSuspended: boolean;
+      auditLogId: string;
+    }>;
+    expect(takedownJson.data.status).toBe("taken_down");
+    expect(takedownJson.data.assetsPurged).toBe(true);
+    expect(takedownJson.data.cachePurged).toBe(true);
+    expect(takedownJson.data.authorSuspended).toBe(true);
+
+    // R2 objects deleted & cached sandbox URL immediately returns 451 + no-store
+    expect(
+      Array.from(h.bucket.objects.keys()).filter((k) => k.startsWith(`releases/${publicGame.releaseId}/`)),
+    ).toHaveLength(0);
+    const takenDownSandbox = await h.fetch(`${publicGame.sandboxOrigin}/`);
+    expect(takenDownSandbox.status).toBe(451);
+    expect(takenDownSandbox.headers.get("cache-control")).toBe("no-store");
+    expect((await h.fetch(`${PORTAL}/g/${publicGame.releaseId}`)).status).toBe(451);
+
+    // Cannot restore after assets were purged
+    const restoreAfterPurge = await h.fetch(
+      `${PORTAL}/api/v1/admin/releases/${publicGame.releaseId}/restore`,
+      {
+        method: "POST",
+        headers: adminHeaders,
+        body: JSON.stringify({ reason: "Attempting restore after purge" }),
+      },
+    );
+    expect(restoreAfterPurge.status).toBe(409);
+
+    // Suspended author's revoked session is rejected
+    const authorAfterSuspend = await h.fetch(`${PORTAL}/api/v1/me/releases`, {
+      headers: { authorization: `Bearer ${author.accessToken}` },
+    });
+    expect([401, 403]).toContain(authorAfterSuspend.status);
+
+    // Immutable audit log records auto_hide, admin_restore, author_unpublish, account_suspend, admin_takedown
+    const logsResp = await h.fetch(`${PORTAL}/api/v1/admin/audit-logs`, {
+      headers: { authorization: `Bearer ${h.env.ADMIN_TOKEN}` },
+    });
+    expect(logsResp.status).toBe(200);
+    const logsJson = (await logsResp.json()) as CloudApiSuccess<{ items: Array<{ action: string }> }>;
+    const actions = logsJson.data.items.map((l) => l.action);
+    expect(actions).toContain("auto_hide");
+    expect(actions).toContain("admin_restore");
+    expect(actions).toContain("author_unpublish");
+    expect(actions).toContain("account_suspend");
+    expect(actions).toContain("admin_takedown");
+  });
+
+  it("enforces account/IP quotas, global circuit breaker, and scheduled cron cleanup of expired staging uploads", async () => {
+    // 1. Account daily quota + global circuit breaker
+    const h = makeHarness({
+      envOverrides: {
+        QUOTA_DAILY_PUBLISHES_PER_ACCOUNT: "2",
+        QUOTA_DAILY_PUBLISHES_PER_IP: "10",
+        QUOTA_GLOBAL_DAILY_PUBLISHES: "3",
+      },
+    });
+    const user1 = await signInDesktopViaEmailOtp(h, "u1@example.com", "198.51.100.1");
+    const user2 = await signInDesktopViaEmailOtp(h, "u2@example.com", "198.51.100.2");
+
+    await publishSimpleGame(h, { accessToken: user1.accessToken, title: "G1", ip: "198.51.100.1" });
+    await publishSimpleGame(h, { accessToken: user1.accessToken, title: "G2", ip: "198.51.100.1" });
+
+    // 3rd publish by user1 hits ACCOUNT_QUOTA_EXCEEDED (429)
+    const html = new TextEncoder().encode("<html></html>");
+    const sha = await sha256Hex(html);
+    const quotaReqBody = JSON.stringify({
+      manifest: {
+        schemaVersion: 1,
+        engineId: "phaser-2d",
+        servingProfile: "standard-static",
+        entry: "index.html",
+        artifactDigestHex: sha,
+        files: [{ path: "index.html", bytes: html.byteLength, sha256Hex: sha, contentType: "text/html" }],
+        totalBytes: html.byteLength,
+      },
+      metadata: { title: "Overflow", description: "", tags: [], visibility: "unlisted" },
+    });
+
+    const acctQuotaResp = await h.fetch(`${PORTAL}/api/v1/publish/sessions`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${user1.accessToken}`,
+        "content-type": "application/json",
+        "cf-connecting-ip": "198.51.100.1",
+      },
+      body: quotaReqBody,
+    });
+    expect(acctQuotaResp.status).toBe(429);
+    expect(((await acctQuotaResp.json()) as CloudApiFailure).error.code).toBe("ACCOUNT_QUOTA_EXCEEDED");
+
+    // user2 uses 3rd global publish slot (staging only) -> 4th global attempt hits GLOBAL_CIRCUIT_OPEN (503)
+    const u2SessResp = await h.fetch(`${PORTAL}/api/v1/publish/sessions`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${user2.accessToken}`,
+        "content-type": "application/json",
+        "cf-connecting-ip": "198.51.100.2",
+      },
+      body: quotaReqBody,
+    });
+    expect(u2SessResp.status).toBe(201);
+    const u2Sess = ((await u2SessResp.json()) as CloudApiSuccess<CloudCreatePublishSessionResponse>).data;
+
+    // Upload a staging file to R2 without committing
+    const putStage = await h.fetch(u2Sess.uploadFiles[0]!.uploadUrl, {
+      method: "PUT",
+      headers: { authorization: `Bearer ${user2.accessToken}`, "content-type": "text/html" },
+      body: html,
+    });
+    expect(putStage.status).toBe(200);
+    expect(
+      Array.from(h.bucket.objects.keys()).some((k) => k.startsWith(`staging/${u2Sess.sessionId}/`)),
+    ).toBe(true);
+
+    // Next publish attempt hits global circuit breaker (3/3 global publishes used)
+    const circuitResp = await h.fetch(`${PORTAL}/api/v1/publish/sessions`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${user2.accessToken}`,
+        "content-type": "application/json",
+        "cf-connecting-ip": "198.51.100.2",
+      },
+      body: quotaReqBody,
+    });
+    expect(circuitResp.status).toBe(503);
+    expect(((await circuitResp.json()) as CloudApiFailure).error.code).toBe("GLOBAL_CIRCUIT_OPEN");
+
+    // Advance clock past staging TTL (1800s) and trigger scheduled cron cleanup
+    h.clock.advanceSeconds(1850);
+    await h.runScheduled();
+
+    // Staging R2 object is deleted AND global quota reservation was released so user2 can create a new session!
+    expect(
+      Array.from(h.bucket.objects.keys()).some((k) => k.startsWith(`staging/${u2Sess.sessionId}/`)),
+    ).toBe(false);
+
+    const retryAfterCleanup = await h.fetch(`${PORTAL}/api/v1/publish/sessions`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${user2.accessToken}`,
+        "content-type": "application/json",
+        "cf-connecting-ip": "198.51.100.2",
+      },
+      body: quotaReqBody,
+    });
+    expect(retryAfterCleanup.status).toBe(201);
+  });
+
+  it("catches secrets split across streaming chunks, blocks traversal/oversize streams, and serves nested assets with 304/HEAD", async () => {
+    const h = makeHarness();
+    const { accessToken } = await signInDesktopViaEmailOtp(h, "stream@example.com");
+
+    // 1. Streaming secret split across two ReadableStream chunks is blocked before R2 write
+    const indexBytes = new TextEncoder().encode("<!doctype html><html><body>Hi</body></html>");
+    const chunkA = new TextEncoder().encode(`const token = "sk-proj-1234567890`);
+    const chunkB = new TextEncoder().encode(`abcdefghijklmnop9999"; console.log(token);`);
+    const combinedJs = new Uint8Array(chunkA.byteLength + chunkB.byteLength);
+    combinedJs.set(chunkA, 0);
+    combinedJs.set(chunkB, chunkA.byteLength);
+
+    const indexSha = await sha256Hex(indexBytes);
+    const jsSha = await sha256Hex(combinedJs);
+    const digest = await sha256Hex(`${indexSha}:${jsSha}`);
+
+    const createResp = await h.fetch(`${PORTAL}/api/v1/publish/sessions`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${accessToken}`, "content-type": "application/json" },
+      body: JSON.stringify({
+        manifest: {
+          schemaVersion: 1,
+          engineId: "phaser-2d",
+          servingProfile: "standard-static",
+          entry: "index.html",
+          artifactDigestHex: digest,
+          files: [
+            { path: "index.html", bytes: indexBytes.byteLength, sha256Hex: indexSha, contentType: "text/html" },
+            { path: "assets/scripts/boot.js", bytes: combinedJs.byteLength, sha256Hex: jsSha, contentType: "text/javascript" },
+          ],
+          totalBytes: indexBytes.byteLength + combinedJs.byteLength,
+        },
+        metadata: { title: "Stream Scan", description: "", tags: [], visibility: "unlisted" },
+      }),
+    });
+    expect(createResp.status).toBe(201);
+    const sess = ((await createResp.json()) as CloudApiSuccess<CloudCreatePublishSessionResponse>).data;
+
+    // Encoded traversal path on upload route rejected with PATH_UNSAFE
+    const travResp = await h.fetch(
+      `${PORTAL}/api/v1/publish/sessions/${sess.sessionId}/files/..%2F.env`,
+      {
+        method: "PUT",
+        headers: { authorization: `Bearer ${accessToken}`, "content-type": "text/plain" },
+        body: "SECRET=1",
+      },
+    );
+    expect(travResp.status).toBe(400);
+    expect(((await travResp.json()) as CloudApiFailure).error.code).toBe("PATH_UNSAFE");
+
+    // Oversize stream rejected with SIZE_MISMATCH
+    const oversized = new Uint8Array(indexBytes.byteLength + 10);
+    const oversizeResp = await h.fetch(sess.uploadFiles[0]!.uploadUrl, {
+      method: "PUT",
+      headers: { authorization: `Bearer ${accessToken}`, "content-type": "text/html" },
+      body: oversized,
+    });
+    expect(oversizeResp.status).toBe(400);
+    expect(((await oversizeResp.json()) as CloudApiFailure).error.code).toBe("SIZE_MISMATCH");
+
+    // Chunked stream with API key split right across chunk boundary is caught & never written to R2
+    const splitStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(chunkA);
+        controller.enqueue(chunkB);
+        controller.close();
+      },
+    });
+    const splitResp = await h.fetch(sess.uploadFiles[1]!.uploadUrl, {
+      method: "PUT",
+      headers: { authorization: `Bearer ${accessToken}`, "content-type": "text/javascript" },
+      body: splitStream,
+      duplex: "half",
+    } as RequestInit);
+    expect(splitResp.status).toBe(400);
+    expect(((await splitResp.json()) as CloudApiFailure).error.code).toBe("SECRET_CONTENT_BLOCKED");
+    expect(h.bucket.objects.size).toBe(0);
+
+    // 2. Valid nested assets publish + ETag 304 + HEAD support
+    const game = await publishSimpleGame(h, {
+      accessToken,
+      visibility: "public",
+      title: "Nested Assets Game",
+      extraFiles: {
+        "assets/levels/level1.json": {
+          content: JSON.stringify({ waves: 3 }),
+          contentType: "application/json",
+        },
+      },
+    });
+    const assetResp = await h.fetch(`${game.sandboxOrigin}/assets/levels/level1.json`);
+    expect(assetResp.status).toBe(200);
+    expect(assetResp.headers.get("content-type")).toBe("application/json; charset=utf-8");
+    const etag = assetResp.headers.get("etag")!;
+    expect(etag).toMatch(/^"sha256-[0-9a-f]{64}"$/);
+
+    const notMod = await h.fetch(`${game.sandboxOrigin}/assets/levels/level1.json`, {
+      headers: { "if-none-match": etag },
+    });
+    expect(notMod.status).toBe(304);
+
+    const headResp = await h.fetch(`${game.sandboxOrigin}/assets/levels/level1.json`, {
+      method: "HEAD",
+    });
+    expect(headResp.status).toBe(200);
+    expect((await headResp.text()).length).toBe(0);
+  });
+
+  it("supports unlisted<->public metadata PATCH snapshot sync, version lineage guard, and /me/releases pagination", async () => {
+    const h = makeHarness();
+    const alice = await signInDesktopViaEmailOtp(h, "alice-v@example.com", "198.51.100.31");
+    const bob = await signInDesktopViaEmailOtp(h, "bob-v@example.com", "198.51.100.32");
+
+    // Publish v1 as unlisted under projectKey
+    const html = new TextEncoder().encode("<!doctype html><html><body>v1</body></html>");
+    const sha = await sha256Hex(html);
+    const makeCreateBody = (opts: {
+      title: string;
+      visibility: "unlisted" | "public";
+      parentReleaseId?: string;
+      projectKey: string;
+      revisionNumber: number;
+    }) =>
+      JSON.stringify({
+        manifest: {
+          schemaVersion: 1,
+          engineId: "phaser-2d",
+          servingProfile: "standard-static",
+          entry: "index.html",
+          artifactDigestHex: sha,
+          files: [{ path: "index.html", bytes: html.byteLength, sha256Hex: sha, contentType: "text/html" }],
+          totalBytes: html.byteLength,
+        },
+        metadata: {
+          title: opts.title,
+          description: "Versioned build",
+          tags: ["puzzle"],
+          visibility: opts.visibility,
+          ...(opts.parentReleaseId ? { parentReleaseId: opts.parentReleaseId } : {}),
+          projectKey: opts.projectKey,
+          revisionNumber: opts.revisionNumber,
+        },
+      });
+
+    const createAndCommit = async (token: string, body: string): Promise<CloudPublishedRelease> => {
+      const c = await h.fetch(`${PORTAL}/api/v1/publish/sessions`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+        body,
+      });
+      expect(c.status).toBe(201);
+      const s = ((await c.json()) as CloudApiSuccess<CloudCreatePublishSessionResponse>).data;
+      const u = await h.fetch(s.uploadFiles[0]!.uploadUrl, {
+        method: "PUT",
+        headers: { authorization: `Bearer ${token}`, "content-type": "text/html" },
+        body: html,
+      });
+      expect(u.status).toBe(200);
+      const cm = await h.fetch(s.commitUrl, {
+        method: "POST",
+        headers: { authorization: `Bearer ${token}` },
+      });
+      expect(cm.status).toBe(201);
+      return ((await cm.json()) as CloudApiSuccess<CloudPublishedRelease>).data;
+    };
+
+    const v1 = await createAndCommit(
+      alice.accessToken,
+      makeCreateBody({ title: "Puzzle V1", visibility: "unlisted", projectKey: "proj_puzzle", revisionNumber: 1 }),
+    );
+    h.clock.advanceSeconds(3);
+    const v2 = await createAndCommit(
+      alice.accessToken,
+      makeCreateBody({
+        title: "Puzzle V2",
+        visibility: "unlisted",
+        parentReleaseId: v1.releaseId,
+        projectKey: "proj_puzzle",
+        revisionNumber: 2,
+      }),
+    );
+    expect(v2.parentReleaseId).toBe(v1.releaseId);
+
+    // Bob cannot publish a child referencing Alice's release
+    const crossAuthorParent = await h.fetch(`${PORTAL}/api/v1/publish/sessions`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${bob.accessToken}`, "content-type": "application/json" },
+      body: makeCreateBody({
+        title: "Hijack",
+        visibility: "unlisted",
+        parentReleaseId: v1.releaseId,
+        projectKey: "proj_puzzle",
+        revisionNumber: 3,
+      }),
+    });
+    expect(crossAuthorParent.status).toBe(403);
+
+    // PATCH v2 from unlisted -> public adds it to snapshot and clears noindex; toggling back restores noindex
+    const toPublic = await h.fetch(`${PORTAL}/api/v1/releases/${v2.releaseId}`, {
+      method: "PATCH",
+      headers: { authorization: `Bearer ${alice.accessToken}`, "content-type": "application/json" },
+      body: JSON.stringify({ visibility: "public", title: "Puzzle V2 Public" }),
+    });
+    expect(toPublic.status).toBe(200);
+    const feedPublic = (
+      (await (await h.fetch(`${PORTAL}/api/v1/feed`)).json()) as CloudApiSuccess<CloudFeedResponse>
+    ).data;
+    expect(feedPublic.items.map((i) => i.releaseId)).toContain(v2.releaseId);
+    expect((await h.fetch(`${PORTAL}/g/${v2.releaseId}`)).headers.get("x-robots-tag")).toBeNull();
+
+    const backUnlisted = await h.fetch(`${PORTAL}/api/v1/releases/${v2.releaseId}`, {
+      method: "PATCH",
+      headers: { authorization: `Bearer ${alice.accessToken}`, "content-type": "application/json" },
+      body: JSON.stringify({ visibility: "unlisted" }),
+    });
+    expect(backUnlisted.status).toBe(200);
+    const feedAfterUnlist = (
+      (await (await h.fetch(`${PORTAL}/api/v1/feed`)).json()) as CloudApiSuccess<CloudFeedResponse>
+    ).data;
+    expect(feedAfterUnlist.items.map((i) => i.releaseId)).not.toContain(v2.releaseId);
+    expect((await h.fetch(`${PORTAL}/g/${v2.releaseId}`)).headers.get("x-robots-tag")).toBe("noindex, nofollow");
+
+    // /api/v1/me/releases?projectKey=proj_puzzle&limit=1 paginates cleanly
+    const mine1 = (
+      (await (
+        await h.fetch(`${PORTAL}/api/v1/me/releases?projectKey=proj_puzzle&limit=1`, {
+          headers: { authorization: `Bearer ${alice.accessToken}` },
+        })
+      ).json()) as CloudApiSuccess<{ items: CloudPublishedRelease[]; nextCursor: string | null }>
+    ).data;
+    expect(mine1.items.map((i) => i.releaseId)).toEqual([v2.releaseId]);
+    expect(mine1.nextCursor).toBeTruthy();
+
+    const mine2 = (
+      (await (
+        await h.fetch(
+          `${PORTAL}/api/v1/me/releases?projectKey=proj_puzzle&limit=1&cursor=${encodeURIComponent(mine1.nextCursor!)}`,
+          { headers: { authorization: `Bearer ${alice.accessToken}` } },
+        )
+      ).json()) as CloudApiSuccess<{ items: CloudPublishedRelease[]; nextCursor: string | null }>
+    ).data;
+    expect(mine2.items.map((i) => i.releaseId)).toEqual([v1.releaseId]);
+    expect(mine2.nextCursor).toBeNull();
+  });
+
+  it("enforces 3-report auto-hide threshold, admin RBAC, expired PKCE code, GitHub manual code page, IP quota, kill switch, and localhost dev topology", async () => {
+    const h = makeHarness({
+      envOverrides: {
+        QUOTA_DAILY_PUBLISHES_PER_IP: "2",
+      },
+    });
+    const author = await signInDesktopViaEmailOtp(h, "multi@example.com", "198.51.100.50");
+    const unlistedWithCover = await publishSimpleGame(h, {
+      accessToken: author.accessToken,
+      visibility: "unlisted",
+      title: "Unlisted Threshold Target",
+      withCover: true,
+      ip: "198.51.100.50",
+    });
+
+    // Warm cover cache & sandbox cache
+    expect((await h.fetch(unlistedWithCover.coverUrl!)).status).toBe(200);
+    expect((await h.fetch(`${unlistedWithCover.sandboxOrigin}/`)).status).toBe(200);
+
+    // 3 distinct reporters submit normal reports -> 3rd triggers auto-hide on UNLISTED release + purges cover & sandbox cache
+    for (const [idx, ip] of ["203.0.113.11", "203.0.113.12", "203.0.113.13"].entries()) {
+      const r = await h.fetch(`${PORTAL}/api/v1/releases/${unlistedWithCover.releaseId}/reports`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "cf-connecting-ip": ip },
+        body: JSON.stringify({
+          reason: "spam_or_broken",
+          details: `Report #${idx + 1}`,
+          turnstileToken: "valid-turnstile-token",
+        }),
+      });
+      expect(r.status).toBe(201);
+      const body = (await r.json()) as CloudApiSuccess<{ autoHidden: boolean }>;
+      expect(body.data.autoHidden).toBe(idx === 2);
+    }
+
+    expect((await h.fetch(`${unlistedWithCover.sandboxOrigin}/`)).status).toBe(423);
+    expect((await h.fetch(unlistedWithCover.coverUrl!)).status).toBe(423);
+
+    // Non-admin cannot access /api/v1/admin/reports (403 ADMIN_REQUIRED); admin succeeds
+    const nonAdmin = await h.fetch(`${PORTAL}/api/v1/admin/reports`, {
+      headers: { authorization: `Bearer ${author.accessToken}` },
+    });
+    expect(nonAdmin.status).toBe(403);
+    expect(((await nonAdmin.json()) as CloudApiFailure).error.code).toBe("ADMIN_REQUIRED");
+
+    const adminReports = await h.fetch(
+      `${PORTAL}/api/v1/admin/reports?status=open&releaseId=${unlistedWithCover.releaseId}`,
+      { headers: { authorization: `Bearer ${h.env.ADMIN_TOKEN}` } },
+    );
+    expect(adminReports.status).toBe(200);
+    expect(
+      ((await adminReports.json()) as CloudApiSuccess<{ items: unknown[] }>).data.items.length,
+    ).toBe(3);
+
+    // GitHub Desktop OAuth without callback_port returns manual one-time code HTML page & expired code fails 410
+    const verifier = "manual_code_verifier_0123456789_ABCDEFGHIJKLMNOPQRS";
+    const challenge = await computePkceS256Challenge(verifier);
+    const startNoPort = await h.fetch(
+      `${PORTAL}/api/v1/auth/github/start?intent=desktop&state=manual_state_1234567890&code_challenge=${challenge}`,
+    );
+    expect(startNoPort.status).toBe(302);
+    const st = new URL(startNoPort.headers.get("location")!).searchParams.get("state")!;
+    const stCookie = cookiePairFromSetCookie(extractSetCookies(startNoPort)[0]!);
+
+    const manualCb = await h.fetch(
+      `${PORTAL}/api/v1/auth/github/callback?code=gh-code-bob&state=${encodeURIComponent(st)}`,
+      { headers: { cookie: stCookie } },
+    );
+    expect(manualCb.status).toBe(200);
+    expect(manualCb.headers.get("content-type")).toContain("text/html");
+    const manualHtml = await manualCb.text();
+    const extractedCode = /id="pm-desktop-code"[^>]*>([^<]+)</.exec(manualHtml)?.[1];
+    expect(extractedCode).toBeTruthy();
+
+    // Advance past 120s TTL -> 410 AUTH_CODE_EXPIRED
+    h.clock.advanceSeconds(125);
+    const expiredEx = await h.fetch(`${PORTAL}/api/v1/auth/desktop/exchange`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ code: extractedCode, codeVerifier: verifier }),
+    });
+    expect(expiredEx.status).toBe(410);
+    expect(((await expiredEx.json()) as CloudApiFailure).error.code).toBe("AUTH_CODE_EXPIRED");
+
+    // IP_QUOTA_EXCEEDED across distinct accounts sharing the same IP (limit = 2)
+    const otherUser = await signInDesktopViaEmailOtp(h, "shared-ip@example.com", "198.51.100.50");
+    await publishSimpleGame(h, { accessToken: otherUser.accessToken, title: "IP #2", ip: "198.51.100.50" });
+    const html = new TextEncoder().encode("<html></html>");
+    const sha = await sha256Hex(html);
+    const ipOverflow = await h.fetch(`${PORTAL}/api/v1/publish/sessions`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${otherUser.accessToken}`,
+        "content-type": "application/json",
+        "cf-connecting-ip": "198.51.100.50",
+      },
+      body: JSON.stringify({
+        manifest: {
+          schemaVersion: 1,
+          engineId: "phaser-2d",
+          servingProfile: "standard-static",
+          entry: "index.html",
+          artifactDigestHex: sha,
+          files: [{ path: "index.html", bytes: html.byteLength, sha256Hex: sha, contentType: "text/html" }],
+          totalBytes: html.byteLength,
+        },
+        metadata: { title: "IP #3", description: "", tags: [], visibility: "unlisted" },
+      }),
+    });
+    expect(ipOverflow.status).toBe(429);
+    expect(((await ipOverflow.json()) as CloudApiFailure).error.code).toBe("IP_QUOTA_EXCEEDED");
+
+    // Emergency kill switch GLOBAL_PUBLISH_DISABLED -> 503 GLOBAL_CIRCUIT_OPEN
+    const hKilled = makeHarness({ envOverrides: { GLOBAL_PUBLISH_DISABLED: "true" } });
+    const uKill = await signInDesktopViaEmailOtp(hKilled, "kill@example.com");
+    const killResp = await hKilled.fetch(`${PORTAL}/api/v1/publish/sessions`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${uKill.accessToken}`, "content-type": "application/json" },
+      body: JSON.stringify({
+        manifest: {
+          schemaVersion: 1,
+          engineId: "phaser-2d",
+          servingProfile: "standard-static",
+          entry: "index.html",
+          artifactDigestHex: sha,
+          files: [{ path: "index.html", bytes: html.byteLength, sha256Hex: sha, contentType: "text/html" }],
+          totalBytes: html.byteLength,
+        },
+        metadata: { title: "Paused", description: "", tags: [], visibility: "unlisted" },
+      }),
+    });
+    expect(killResp.status).toBe(503);
+    expect(((await killResp.json()) as CloudApiFailure).error.code).toBe("GLOBAL_CIRCUIT_OPEN");
+
+    // Localhost HTTP dev topology (`http://play.localhost:8787` + `g-{releaseId}.localhost:8787`)
+    const hLocal = makeHarness({
+      envOverrides: {
+        PORTAL_ORIGIN: "http://play.localhost:8787",
+        SANDBOX_HOST_PATTERN: "g-{releaseId}.localhost:8787",
+        ALLOW_LOCALHOST_HTTP: "true",
+      },
+    });
+    const localHealth = await hLocal.fetch("http://play.localhost:8787/api/v1/health");
+    expect(localHealth.status).toBe(200);
+    const localHealthJson = (await localHealth.json()) as CloudApiSuccess<{
+      portalOrigin: string;
+      sandboxHostPattern: string;
+    }>;
+    expect(localHealthJson.data.portalOrigin).toBe("http://play.localhost:8787");
+    expect(localHealthJson.data.sandboxHostPattern).toBe("g-{releaseId}.localhost:8787");
+  });
+});
