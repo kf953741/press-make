@@ -71,6 +71,10 @@
       "types": "./dist/render-pipeline.d.ts",
       "import": "./dist/render-pipeline.js"
     },
+    "./combat-juice": {
+      "types": "./dist/combat-juice.d.ts",
+      "import": "./dist/combat-juice.js"
+    },
     "./studio-ibl": {
       "types": "./dist/studio-ibl.d.ts",
       "import": "./dist/studio-ibl.js"
