@@ -6,73 +6,37 @@ triggers: [three-runtime, api, original-game, onfixedstep, onreset, art-recipe, 
 
 # `@pressmake/three-runtime` Public API Quick Reference
 
-All symbols below are exported from `@pressmake/three-runtime` (and matching subpaths). Keep gameplay simulation deterministic inside `onFixedStep` / `onReset(ctx, seed)` and presentation-only work in `onFrame`.
+Each section gives the public import paths. Keep gameplay simulation deterministic inside `onFixedStep` and `onReset`, with presentation updates in `onFrame`.
 
 ## 1. Shell & Deterministic Game Loop (`@pressmake/three-runtime` / `/original-game`)
 
 ```ts
-createOriginalThreeGame<TConfig>({
-  container,            // HTMLElement | null
-  lookSpec,             // src/look-spec.json -> auto-binds "world-art-recipe"
-  config,               // src/config.json ({ schemaVersion, specs, values, playtestMode })
-  title,
-  shellOptions?,        // { cameraPosition?, cameraLookAt?, ... }
-  touchActions?,        // [{ id, label, kind?: "button" | "hold", side?: "left" | "right", accent? }]
-  onInit?(ctx),
-  onReset?(ctx, seed),  // reset ALL simulation & entity state deterministically from seed / ctx.rng()
-  onStart?(ctx),
-  onFixedStep?(ctx, fixedDt, elapsed), // FIXED_DT = 1/60; all physics, AI, timers, gameplay transforms
-  onFrame?(ctx, dt, elapsed),          // render/camera/VFX interpolation only (never diverge state!)
-  onTuningChange?(values, changedKeys),
-  onObjectPatch?(entityId, patch, ctx, meta),
-  onTouchAction?(actionId, active),
-  onAudioUnlock?(audioCtx?),
-  getState?(ctx),       // -> { metrics?, recentEvents?, objects? }
-  runSelfTests?(ctx),
-}): OriginalThreeGameHandle<TConfig>
+createOriginalThreeGame<
+  TConfig extends Record<string, number | boolean> = Record<string, number | boolean>,
+>(options: OriginalThreeGameOptions<TConfig>): OriginalThreeGameHandle<TConfig>
 ```
 
-- `ctx`: `{ shell, scene, camera, renderer, phase, seed, sceneId, tick, elapsed, rng, tuning, getTuning, setTuning, setFocalObject, getOccluders, setPhase, setStatusText, pushEvent, isTouchActionActive, unlockAudio, start, pause, resume, restart, reset }`.
-- `markStageSelectable(object3d, { objectId, kind, label, assetSlotId?, tuningKeys? })` tags clickable objects for stage picking.
+- Pass `title` and the optional `container`, `lookSpec`, `config`, `shellOptions`, or `touchActions` in the options object. Pass `src/look-spec.json` as `lookSpec` for the shell's live `world-art-recipe` control when using the built-in loop.
+- Use `onInit(ctx)` to create the scene, `onReset(ctx, seed)` to reset simulation and entities from the seed or `ctx.rng()`, and `onFixedStep(ctx, dt, elapsed)` for physics, AI, timers and gameplay transforms at 60 Hz. `onFrame(ctx, dt, elapsed)` handles camera and presentation updates.
+- `getState(ctx)` can return metrics, recent events and objects. `onTuningChange(values, changedKeys)` receives live tuning edits. Read local tuning values through `ctx.tuning`.
+- `markStageSelectable(object, { objectId, kind, label })` is exported from the package root and returns the tagged object.
 
 ## 2. Live ArtRecipe (`@pressmake/three-runtime` / `/live-art-recipe`)
 
 ```ts
 LIVE_ART_RECIPE_OBJECT_ID // "world-art-recipe"
-bindSceneLiveArtRecipe({
-  scene,
-  extraScenes?,
-  renderer?,
-  world?,               // WorldPresentationHandle
-  skyRig?,              // AtmosphericSkyRig
-  lights?,
-  tintMaterials?,       // default true
-  materialTintStrength?,
-  fogMode?,             // "auto" | "preserve-null" | "exp2"
-  exactWorldRigIntensities?,
-  onApply?(recipe, recipeId),
-}): LiveArtRecipeBinding // { descriptor, getCurrentId, getCurrentRecipe, getDescriptor, apply, applyObjectPatch, dispose }
+bindSceneLiveArtRecipe(options: BindSceneLiveArtRecipeOptions): LiveArtRecipeBinding
 ```
 
-- Curated families: `"sunlit-craft-ceramic"`, `"kinetic-arcade-coastal"`, `"tactile-clockwork-diorama"`, `"atmospheric-twilight-noir"` (plus `"original"`).
+- Pass `scene`, with optional `extraScenes`, `renderer`, `world`, `skyRig` or `lights`. Call `binding.apply(recipeId)` for direct changes and `binding.getDescriptor(sceneId?)` to expose the inspector control.
+- Recipe IDs include `"original"`, `"sunlit-craft-ceramic"`, `"kinetic-arcade-coastal"`, `"tactile-clockwork-diorama"` and `"atmospheric-twilight-noir"`.
 
 ## 3. Stylized Cel, Smooth Outlines & Cel Smoke (`/cel-material`, `/stylized-vfx`)
 
 ```ts
 createCelLightingController(opts?: CelLightingOptions): CelLightingController
-createStylizedCelMaterial({
-  color,
-  scene?,               // auto-binds scene lighting controller
-  lighting?,            // or explicit CelLightingController
-  shadowTint?, midTint?, highlightTint?, sunWarmColor?,
-  shadowThreshold?, highlightThreshold?, highlightLift?,
-  halftoneShadows?,     // boolean | { scale?, intensity? }
-}): StylizedCelMaterial
-
-attachSmoothOutline(root: THREE.Object3D, opts?: {
-  thickness?, minWidth?, maxWidth?, color?, maxDistance?, fogFactor?,
-  scene?, lighting?, skipTransparent?, filter?(mesh),
-}): SmoothOutlineHandle
+createStylizedCelMaterial(opts: StylizedCelMaterialOptions): StylizedCelMaterial
+attachSmoothOutline(root: THREE.Object3D, opts?: SmoothOutlineOptions): SmoothOutlineHandle
 
 createMergedCelSmoke(
   scene: THREE.Scene,
@@ -81,12 +45,17 @@ createMergedCelSmoke(
 ): MergedCelSmokeHandle
 ```
 
-## 4. Actors, Animation Graph & Humanoid IK (`/actor-loader`, `/animation-graph`, `/rig`)
+## 4. Actors, Animation Graph & Humanoid IK
+
+Import `loadActorWithContract` from the root or `/actor-loader`, `createActorAnimationGraph` from the root, and the IK helpers from the root or `/rig`.
 
 ```ts
-loadActorWithContract({
-  glbUrl, contractUrl?, scene?, fallback?, onLoaded?,
-}): { container: THREE.Group; getState(): LoadedGlbAsset; ready: Promise<LoadedGlbAsset>; dispose(): void }
+loadActorWithContract(opts: LoadActorWithContractOptions): {
+  readonly container: THREE.Group;
+  getState(): LoadedGlbAsset;
+  readonly ready: Promise<LoadedGlbAsset>;
+  dispose(): void;
+}
 
 createActorAnimationGraph(
   root: THREE.Object3D,
@@ -101,24 +70,39 @@ createHumanoidPoseController(
 ): HumanoidPoseController
 // methods: updateLocomotion(input, dt), enforceFootLock(left, right), triggerHitStop(sec), triggerHitFlinch(dir, intensity, sec)
 
-createStylizedArticulatedRig(palette?: { suit?, accent?, scarf?, visor? }): THREE.Group
-solveTwoBoneIk(rootPos, midPos, endPos, targetPos, poleHint?): TwoBoneIkSolution
+createStylizedArticulatedRig(palette?: {
+  suit?: number; accent?: number; scarf?: number; visor?: number;
+}): THREE.Group
+solveTwoBoneIk(
+  rootPos: RigVec3Like, midPos: RigVec3Like, endPos: RigVec3Like,
+  targetPos: RigVec3Like, poleHint?: RigVec3Like,
+): TwoBoneIkSolution
 ```
+
+Pass `glbUrl` and optional `contractUrl`, `fallbackBuilder` or `onReady` to `loadActorWithContract`. Add the returned `container` to your scene.
 
 ## 5. Offline Craft Pack (`@pressmake/three-runtime/craft`)
 
 ```ts
-createCraftProceduralTextures(recipeOrFamily, opts?: CraftProceduralTextureOptions): CraftProceduralTextureSet
-createCraftMaterial(opts: CraftMaterialOptions): CraftMaterialHandle // { material, textures, setRecipe, dispose }
-createCraftSkyBackdrop(scene, recipeOrFamily, opts?: CraftSkyBackdropOptions): CraftSkyBackdropHandle
-applyCraftFinishToObject(object, recipeOrFamily, opts?: ApplyCraftFinishOptions): CraftObjectFinishHandle
+createCraftProceduralTextures(
+  recipeOrFamily: BoundArtRecipe | BoundArtRecipeFamilyId, opts?: CraftProceduralTextureOptions,
+): CraftProceduralTextureSet
+createCraftMaterial(opts: CraftMaterialOptions): CraftMaterialHandle
+createCraftSkyBackdrop(
+  scene: THREE.Scene, recipeOrFamily: BoundArtRecipe | BoundArtRecipeFamilyId, opts?: CraftSkyBackdropOptions,
+): CraftSkyBackdropHandle
+applyCraftFinishToObject(
+  object: THREE.Object3D, recipeOrFamily: BoundArtRecipe | BoundArtRecipeFamilyId, opts?: ApplyCraftFinishOptions,
+): CraftObjectFinishHandle
 createCraftCameraStager(options: CraftCameraStagerOptions): CraftCameraStagerHandle
 createCraftAudioSynth(options?: CraftAudioSynthOptions): CraftAudioSynthHandle
 createCraftJuiceController(options?: CraftJuiceControllerOptions): CraftJuiceControllerHandle
 ```
 
+`CraftMaterialHandle.applyRecipe(recipeOrFamily)` updates an existing craft material.
+
 ## 6. Editable Props & RuntimeSession (`/editable-props`, `/runtime-session`)
 
-- `collectObjectMaterials(root)` collects visible mesh materials (skipping `visible === false` subtrees so hidden VFX/victory props never override the hero's primary color).
+- `collectObjectMaterials(root)` collects visible mesh materials, skipping invisible ancestors, subtrees and materials.
 - `extractObject3dEditableState(obj)` / `applyObject3dEditablePatch(obj, patch)` power live inspector transform & material edits.
 - `createRuntimeSession(options?)` provides deterministic `step`, `present`, `applyEditCommand`, `createBookmark`, and `replayFromBookmark`.

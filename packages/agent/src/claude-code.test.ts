@@ -1144,7 +1144,6 @@ if (isPlan) {
   });
 
   it("executes JSON-RPC batch tool calls concurrently via Promise.all while preserving response order and error isolation", async () => {
-    const firstStarted = deferred<void>();
     const secondStarted = deferred<void>();
     const releaseFirst = deferred<void>();
     const order: string[] = [];
@@ -1154,11 +1153,16 @@ if (isPlan) {
       mode: "execute",
       toolSurface: "unified",
       tempDir: privateTmpDir,
+      onToolStarted: ({ args }) => {
+        if (args.prompt === "crash") throw new Error("fixture crash");
+      },
+      onToolFinished: ({ text }) => {
+        if (text.includes("fixture crash")) throw new Error("fixture listener failure");
+      },
       callbacks: {
         generateImage: async ({ prompt }) => {
           if (prompt === "first") {
             order.push("start:first");
-            firstStarted.resolve();
             // Wait until second call is ALSO in-flight — deadlocks under serial `for ... await`!
             await secondStarted.promise;
             await releaseFirst.promise;
@@ -1167,7 +1171,7 @@ if (isPlan) {
             order.push("start:second");
             secondStarted.resolve();
             order.push("end:second");
-            // Finish second BEFORE first so we prove response array keeps original [id=1, id=2, id=3] order!
+            // Complete the second call before releasing the first.
             releaseFirst.resolve();
           }
           return {
@@ -1180,39 +1184,59 @@ if (isPlan) {
       },
     });
     try {
-      const res = await fetch(bridge.url, {
+      const rpc = (message: unknown) => fetch(bridge.url, {
         method: "POST",
         headers: { Authorization: `Bearer ${bridge.authToken}`, "Content-Type": "application/json" },
-        body: JSON.stringify([
-          {
-            jsonrpc: "2.0",
-            id: "req-1",
-            method: "tools/call",
-            params: { name: "pressmake_asset", arguments: { action: "generate_image", prompt: "first", outputPath: "assets/first.png" } },
-          },
-          {
-            jsonrpc: "2.0",
-            id: "req-err",
-            method: "unknown/method",
-          },
-          {
-            jsonrpc: "2.0",
-            id: "req-2",
-            method: "tools/call",
-            params: { name: "pressmake_asset", arguments: { action: "generate_image", prompt: "second", outputPath: "assets/second.png" } },
-          },
-        ]),
+        body: JSON.stringify(message),
       });
+      const crash = {
+        jsonrpc: "2.0",
+        id: "crash",
+        method: "tools/call",
+        params: { name: "pressmake_asset", arguments: { action: "generate_image", prompt: "crash", outputPath: "assets/crash.png" } },
+      };
+      const notification = { jsonrpc: "2.0", method: "notifications/initialized" };
+      const res = await rpc([
+        {
+          jsonrpc: "2.0",
+          id: "req-1",
+          method: "tools/call",
+          params: { name: "pressmake_asset", arguments: { action: "generate_image", prompt: "first", outputPath: "assets/first.png" } },
+        },
+        { jsonrpc: "2.0", id: "req-err", method: "unknown/method" },
+        notification,
+        crash,
+        { jsonrpc: "2.0", id: true, method: "ping" },
+        {
+          jsonrpc: "2.0",
+          id: "req-2",
+          method: "tools/call",
+          params: { name: "pressmake_asset", arguments: { action: "generate_image", prompt: "second", outputPath: "assets/second.png" } },
+        },
+      ]);
       expect(res.status).toBe(200);
-      const body = (await res.json()) as Array<{ id: string; result?: { isError?: boolean }; error?: { code: number } }>;
-      // Exact input order preserved despite req-2 completing before req-1!
-      expect(body.map((item) => item.id)).toEqual(["req-1", "req-err", "req-2"]);
+      const body = (await res.json()) as Array<{ id: string | null; result?: { isError?: boolean }; error?: { code: number } }>;
+      expect(body.map((item) => item.id)).toEqual(["req-1", "req-err", "crash", null, "req-2"]);
       expect(body[0]?.result?.isError).toBe(false);
       expect(body[1]?.error?.code).toBe(-32601);
-      expect(body[2]?.result?.isError).toBe(false);
+      expect(body[2]?.error).toEqual({ code: -32603, message: "Internal error" });
+      expect(body[3]?.error?.code).toBe(-32600);
+      expect(body[4]?.result?.isError).toBe(false);
       // Both calls overlapped concurrently and second finished before first!
       expect(order.indexOf("start:second")).toBeLessThan(order.indexOf("end:first"));
       expect(order.indexOf("end:second")).toBeLessThan(order.indexOf("end:first"));
+
+      for (const message of [notification, [notification, { jsonrpc: "2.0", method: "ping" }]]) {
+        const response = await rpc(message);
+        expect(response.status).toBe(202);
+        expect(await response.text()).toBe("");
+      }
+      const emptyBatch = await rpc([]);
+      expect(await emptyBatch.json()).toEqual({ jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid Request" } });
+      const singleFailure = await rpc(crash);
+      expect(await singleFailure.json()).toEqual({ jsonrpc: "2.0", id: "crash", error: { code: -32603, message: "Internal error" } });
+      const nullId = await rpc({ jsonrpc: "2.0", id: null, method: "ping" });
+      expect(await nullId.json()).toEqual({ jsonrpc: "2.0", id: null, result: {} });
     } finally {
       releaseFirst.resolve();
       await bridge.close();

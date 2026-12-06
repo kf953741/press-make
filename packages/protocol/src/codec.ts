@@ -208,7 +208,7 @@ export function isOfflineArtSourceEntry(segment: string): boolean {
 }
 
 export function isOfflineArtSourcePath(relativePath: string): boolean {
-  return relativePath.split("/").slice(0, -1).some(isOfflineArtSourceEntry);
+  return relativePath.split(/[/\\]/).slice(0, -1).some(isOfflineArtSourceEntry);
 }
 
 /** Source tree exclusions. Godot's .godot cache is reserved only at the project root. */

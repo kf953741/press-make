@@ -718,17 +718,17 @@ function findLostTextureSlot(source: ReturnType<typeof inspectGlbTextures>, outp
 }
 
 export async function processActorGlbInWorkspace(options: ProcessActorGlbOptions): Promise<ProcessActorGlbResult> {
-  const inputPath = assertSafeRelativePosixPath(options.inputRelPath);
+  const inputPath = assertSafeRelativePosixPath(options.inputRelPath.replace(/\\/g, "/"));
   const isSourceMaster = isOfflineArtSourcePath(inputPath);
   if (isSourceMaster && (!options.outputRelPath || !options.outputRelPath.trim())) {
     throw new Error("Source models under art-source/ are read-only masters; specify a separate outputPath under assets/");
   }
-  const outputPath = assertTrackedSourcePath(options.outputRelPath ?? inputPath);
+  const outputPath = assertTrackedSourcePath(options.outputRelPath?.replace(/\\/g, "/") ?? inputPath);
   if (isOfflineArtSourcePath(outputPath)) {
     throw new Error("Actor output must be outside art-source/");
   }
   if (![inputPath, outputPath].every(p => /\.glb$/i.test(p))) throw new Error("Actor input and output must end in .glb");
-  const contractPath = assertTrackedSourcePath(options.contractRelPath ?? outputPath.replace(/\.glb$/i, ".actor.json"));
+  const contractPath = assertTrackedSourcePath(options.contractRelPath?.replace(/\\/g, "/") ?? outputPath.replace(/\.glb$/i, ".actor.json"));
   if (isOfflineArtSourcePath(contractPath)) throw new Error("Actor contract must be outside art-source/");
   const paths = [inputPath, outputPath, contractPath, manifestPath];
   const folded = paths.map(p => p.normalize("NFC").toLowerCase());
@@ -837,6 +837,7 @@ export async function processActorGlbInWorkspace(options: ProcessActorGlbOptions
         const args = options.spawnSpec?.args ?? ["--background", "--factory-startup", "--disable-autoexec", "--python-exit-code", "1", "--python", script];
         const extraFlags = ["--style-mode", styleMode];
         if (wantsSmoothNormals) extraFlags.push("--bake-smooth-normals");
+        else if (options.bakeSmoothNormals === false) extraFlags.push("--no-bake-smooth-normals");
         if (options.rigidAttachments === true || (options.rigidAttachments === undefined && role === "humanoid_actor" && Boolean(options.autoRig))) {
           extraFlags.push("--rigid-attachments");
         } else if (options.rigidAttachments === false) {

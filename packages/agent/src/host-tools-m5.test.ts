@@ -1099,6 +1099,16 @@ rl.on("line", (line) => {
     expect(conflict.ok).toBe(false);
     expect(conflict.text).toMatch(/Conflicting triangle limits/i);
 
+    for (const [tool, args] of [
+      ["pressmake_asset", { action: "process_3d_actor", maxGameTriangles: 300, maxTriangles: 300 }],
+      ["pressmake_process_3d_actor", { maxGameTriangles: 300 }],
+      ["pressmake_process_3d_actor", { maxTriangles: 300 }],
+    ] as const) {
+      expect(await executeUnifiedHostTool(ctx, tool, {
+        ...args, inputPath: "dense.glb", role: "environment_prop",
+      })).toMatchObject({ ok: true });
+    }
+
     // 4. Passing unknown/unconsumed keys on pressmake_asset sub-actions MUST NOT be silently dropped
     const unknownKey = await executeUnifiedHostTool(ctx, "pressmake_asset", {
       action: "process_3d_actor",

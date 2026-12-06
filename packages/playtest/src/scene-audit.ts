@@ -525,12 +525,16 @@ export const IN_PAGE_RUN_SCENE_AUDIT_FN = String.raw`(() => {
     return maxR > 1e-5 && (maxR - minR) / maxR < 0.08;
   };
 
+  const hasBoxTopology = (vCount, triCount) => (vCount === 8 || vCount === 24) && triCount === 12;
   const classifyPrimitiveFingerprint = (geom, vCount, iCount, triCount, localBox, hasTex) => {
     const rawType = typeof geom.type === "string" ? geom.type : "";
     const aspect = normalizeAspectKey(localBox);
     if (KNOWN_PRIMITIVE_RE.test(rawType)) {
       const canonType = rawType.replace(/BufferGeometry$/i, "Geometry");
       return "prim:" + canonType + ":" + vCount + ":" + iCount + ":" + aspect;
+    }
+    if (hasBoxTopology(vCount, triCount)) {
+      return "prim:BoxGeometry:" + vCount + ":" + iCount + ":" + aspect;
     }
     // Catch renamed BufferGeometry copies of classic low-poly primitives (e.g. 12-vert icosahedron).
     const isExactPolyhedron =
@@ -541,8 +545,7 @@ export const IN_PAGE_RUN_SCENE_AUDIT_FN = String.raw`(() => {
       ((vCount === 6 || vCount === 24) && triCount > 0 && triCount <= 8) ||
       ((vCount === 18 || vCount === 96) && triCount === 32) ||
       ((vCount === 4 || vCount === 12) && triCount > 0 && triCount <= 4) ||
-      ((vCount === 20 || vCount === 108) && triCount === 36) ||
-      ((vCount === 8 || vCount === 24) && (triCount === 12 || iCount === 36));
+      ((vCount === 20 || vCount === 108) && triCount === 36);
     if (isExactPolyhedron) {
       return "buf-poly:" + vCount + ":" + iCount + ":" + triCount + ":" + aspect;
     }
@@ -566,6 +569,7 @@ export const IN_PAGE_RUN_SCENE_AUDIT_FN = String.raw`(() => {
   let texturedWorldSurfaceCount = 0;
   let detectedCoastalKitInstances = 0;
   const primitiveCounts = new Map();
+  const structuralPrimitiveCounts = new Map();
   const texturedStructuralPrimitiveCounts = new Map();
   const litMaterials = new Set();
 
@@ -648,22 +652,22 @@ export const IN_PAGE_RUN_SCENE_AUDIT_FN = String.raw`(() => {
           }
 
           const isHeroSubpart = heroNodes.has(obj) || role === "hero";
-          const rawGeomType = typeof geom.type === "string" ? geom.type : "";
-          const isKnownPrimitive = KNOWN_PRIMITIVE_RE.test(rawGeomType);
-          const skipStructRole = !isKnownPrimitive && WORLD_STRUCT_ROLE_SET.has(role);
-          if (!isHeroSubpart && !skipStructRole && !isPureBackSide && vCount > 0) {
+          if (!isHeroSubpart && !isPureBackSide && vCount > 0) {
             const hasTex = mats.some(hasActiveTexture);
-            const isUnlitMaterial = mats.length > 0 && mats.filter(isBasicMaterial).length > mats.length * 0.5;
             const fp = classifyPrimitiveFingerprint(geom, vCount, iCount, baseTris, localBox, hasTex);
-            if (fp) {
-              const isStructuralBoxOrCylinder =
-                /^(?:Box|Cylinder)(?:Buffer)?Geometry$/i.test(rawGeomType) ||
-                (!isKnownPrimitive && (vCount === 8 || vCount === 24) && (baseTris === 12 || iCount === 36));
-              if (hasTex && !isUnlitMaterial && isStructuralBoxOrCylinder) {
-                texturedStructuralPrimitiveCounts.set(fp, (texturedStructuralPrimitiveCounts.get(fp) || 0) + instances);
-              } else {
-                primitiveCounts.set(fp, (primitiveCounts.get(fp) || 0) + instances);
+            if (fp && !(fp.startsWith("buf-lowpoly:") && WORLD_STRUCT_ROLE_SET.has(role))) {
+              const boxOrCylinder = /^prim:(?:Box|Cylinder)Geometry:/i.test(fp);
+              let counts = primitiveCounts;
+              if (boxOrCylinder && localBox) {
+                const lengths = [localBox.maxX - localBox.minX, localBox.maxY - localBox.minY, localBox.maxZ - localBox.minZ];
+                if (Math.min(...lengths) <= Math.max(...lengths) * 0.67) {
+                  // Allow four-corner symmetry and textured beams/posts without exempting chunky blocks.
+                  const fullyTexturedAndLit = mats.length > 0 &&
+                    mats.every(m => !isNonShadowMaterial(m) && hasActiveTexture(m));
+                  counts = fullyTexturedAndLit ? texturedStructuralPrimitiveCounts : structuralPrimitiveCounts;
+                }
               }
+              counts.set(fp, (counts.get(fp) || 0) + instances);
             }
           }
         }
@@ -756,7 +760,10 @@ export const IN_PAGE_RUN_SCENE_AUDIT_FN = String.raw`(() => {
 
   let repeatedPrimitiveDressingInstances = 0;
   for (const count of primitiveCounts.values()) {
-    if (count >= 6) repeatedPrimitiveDressingInstances += count;
+    if (count >= 4) repeatedPrimitiveDressingInstances += count;
+  }
+  for (const count of structuralPrimitiveCounts.values()) {
+    if (count >= 5) repeatedPrimitiveDressingInstances += count;
   }
   for (const count of texturedStructuralPrimitiveCounts.values()) {
     if (count >= 24) repeatedPrimitiveDressingInstances += count;

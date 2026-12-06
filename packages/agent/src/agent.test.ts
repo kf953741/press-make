@@ -510,7 +510,18 @@ describe("@pressmake/agent — Pi SDK 1.3.0 isolated resources, tools, cancel, 5
     await mkdir(path.join(customRoot, "references", "nested"), { recursive: true });
     await writeFile(secretFile, "TOP_SECRET", "utf8");
     await writeFile(path.join(customRoot, "references", "nested", "guide.md"), "# Nested Guide\n", "utf8");
-    await symlink(secretFile, path.join(customRoot, "references", "escape.md"));
+    const outsideDir = path.join(workspaceDir, "outside-directory");
+    await mkdir(outsideDir);
+    await writeFile(path.join(outsideDir, "secret.md"), "TOP_SECRET", "utf8");
+    await symlink(outsideDir, path.join(customRoot, "references", "escape-dir"), "junction");
+    const linkedRoot = path.join(workspaceDir, "linked-skill");
+    await symlink(customRoot, linkedRoot, "junction");
+    if (process.platform !== "win32") {
+      await symlink(secretFile, path.join(customRoot, "references", "escape.md"));
+      for (const unsafeName of ["..\\outside.md", "good.md:stream", "NUL.md", "trailing."]) {
+        await writeFile(path.join(customRoot, "references", unsafeName), "unsafe", "utf8");
+      }
+    }
 
     const stagedCustom = (await stageCodingSkills([
       {
@@ -519,6 +530,13 @@ describe("@pressmake/agent — Pi SDK 1.3.0 isolated resources, tools, cancel, 5
         body: "Use references/nested/guide.md",
         disableModelInvocation: false,
         sourceDir: customRoot,
+      },
+      {
+        slug: "linked-skill",
+        description: "Linked",
+        body: "Do not stage files through a linked skill root",
+        disableModelInvocation: false,
+        sourceDir: linkedRoot,
       },
     ]))!;
     try {
@@ -529,6 +547,7 @@ describe("@pressmake/agent — Pi SDK 1.3.0 isolated resources, tools, cancel, 5
       expect(nestedContent).toContain("Nested Guide");
       const topEntries = await readdir(path.join(stagedCustom.root, "custom-skill", "references"));
       expect(topEntries).toEqual(["nested"]);
+      expect(await readdir(path.join(stagedCustom.root, "linked-skill"))).toEqual(["SKILL.md"]);
     } finally {
       await stagedCustom.cleanup();
     }

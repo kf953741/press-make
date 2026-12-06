@@ -766,6 +766,7 @@ it("passes --bake-smooth-normals by default for stylized-cel, allows explicit ba
   });
   expect(celOptOutFlags).toContain("stylized-cel");
   expect(celOptOutFlags).not.toContain("--bake-smooth-normals");
+  expect(celOptOutFlags).toContain("--no-bake-smooth-normals");
 
   // 3. Explicit bakeSmoothNormals: true enables --bake-smooth-normals under pbr
   const pbrSmoothFlags = await runWithFlags("pbr-smooth", {
@@ -774,6 +775,22 @@ it("passes --bake-smooth-normals by default for stylized-cel, allows explicit ba
   });
   expect(pbrSmoothFlags).toContain("pbr");
   expect(pbrSmoothFlags).toContain("--bake-smooth-normals");
+
+  const parseFlags = [
+    "import json, runpy, sys",
+    "script, *cases = sys.argv[1:]",
+    "parse_args = runpy.run_path(script)['parse_args']",
+    "result = []",
+    "for flags in cases:",
+    "    sys.argv = [script, '--', 'input.glb', 'output.glb', 'environment_prop', '1', '0', 'pbr', *json.loads(flags)]",
+    "    result.append(parse_args()[7])",
+    "print(json.dumps(result))",
+  ].join("\n");
+  const { stdout } = await promisify(execFile)("python3", [
+    "-B", "-c", parseFlags, resolveActorScriptPath(),
+    ...[celDefaultFlags, celOptOutFlags, pbrSmoothFlags, ["--style-mode", "stylized-cel"]].map(flags => JSON.stringify(flags)),
+  ]);
+  expect(JSON.parse(stdout)).toEqual([true, false, true, true]);
 
   // 4. Error messages for skinned simplification & in-place reduction include art-source/ -> assets/models/ guidance
   const car = buildFourWheelGlb(84);

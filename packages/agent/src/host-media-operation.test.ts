@@ -629,16 +629,22 @@ it("auto-infers assetUsage='source' when writing 3D models under art-source/ wit
       callbacks: { generateModel3d, resumeMediaOperation },
     };
 
-    // 1. Direct generate_3d_model to art-source/ WITHOUT assetUsage -> auto-infers "source", writes cleanly!
+    // Windows-style input is normalized before intake and persistence.
     const directSource = await executeUnifiedHostTool(ctx, "pressmake_asset", {
       action: "generate_3d_model",
       prompt: "Chibi corgi brawler raw master",
-      outputPath: "art-source/corgi_raw.glb",
+      outputPath: "art-source\\corgi_raw.glb",
       operationId: "op-art-source-direct",
     });
     expect(directSource.ok, directSource.text).toBe(true);
     expect(directSource.details).toMatchObject({ outcome: "completed", assetUsage: "source", outputPath: "art-source/corgi_raw.glb" });
     expect(sha256Hex(await readFile(path.join(root, "art-source/corgi_raw.glb")))).toBe(sha256Hex(oversized));
+    const unsafeOutput = await executeUnifiedHostTool(ctx, "pressmake_asset", {
+      action: "generate_3d_model",
+      prompt: "Reject traversal",
+      outputPath: "art-source\\..\\outside.glb",
+    });
+    expect(unsafeOutput).toMatchObject({ ok: false, text: expect.stringContaining("unsafe segment") });
 
     // 2. Failed realtime attempt at assets/ -> resume_media to art-source/ WITHOUT assetUsage -> auto-infers "source"!
     const realtimeReject = await executeUnifiedHostTool(ctx, "pressmake_asset", {
@@ -654,7 +660,7 @@ it("auto-infers assetUsage='source' when writing 3D models under art-source/ wit
       action: "resume_media",
       kind: "model3d",
       operationId: "op-realtime-then-source",
-      outputPath: "art-source/husky_raw.glb",
+      outputPath: "art-source\\husky_raw.glb",
     });
     expect(recoveredToSource.ok, recoveredToSource.text).toBe(true);
     expect(recoveredToSource.details).toMatchObject({ outcome: "completed", assetUsage: "source", outputPath: "art-source/husky_raw.glb" });

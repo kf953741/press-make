@@ -201,12 +201,19 @@ export function isClockMetricKey(key: string): boolean {
   return CLOCK_METRIC_RE.test(key.replace(/[-_ ]/g, ""));
 }
 
-function formatDiffValue(value: unknown): string {
+function formatDiffValue(value: number | string | boolean | undefined, decimals?: number): string {
   if (typeof value === "number") {
-    return Number.isFinite(value) ? Number(value.toFixed(4)).toString() : String(value);
+    return Number.isFinite(value) && decimals !== undefined ? value.toFixed(decimals) : String(value);
   }
   if (value === undefined) return "undefined";
   return JSON.stringify(value);
+}
+
+function valuesDiffer(a: unknown, b: unknown, tolerance: number): boolean {
+  if (typeof a === "number" && typeof b === "number") {
+    return !Number.isFinite(a) || !Number.isFinite(b) || Math.abs(a - b) > tolerance;
+  }
+  return a !== b;
 }
 
 function formatObjectRef(obj: GameSnapshot["objects"][number]): string {
@@ -242,9 +249,15 @@ function describeObjectsDiff(
   if (duplicateKeys.length > 0) {
     diffs.push(`objects duplicate id in ${labelB}: ${[...new Set(duplicateKeys)].join(", ")}`);
   }
+  const seenA = new Set<string>();
   for (const oa of aObjs) {
     const key = objectKey(oa);
     const ref = formatObjectRef(oa);
+    if (seenA.has(key)) {
+      diffs.push(`objects duplicate id in ${labelA}: ${ref}`);
+      continue;
+    }
+    seenA.add(key);
     const ob = byId.get(key);
     if (!ob) {
       diffs.push(`object[${ref}] missing in ${labelB}`);
@@ -265,9 +278,9 @@ function describeObjectsDiff(
     }
     if (ba && bb) {
       for (const field of ["x", "y", "w", "h"] as const) {
-        if (Math.abs(ba[field] - bb[field]) > 0.005) {
+        if (valuesDiffer(ba[field], bb[field], 0.005)) {
           diffs.push(
-            `object[${ref}].screenBounds.${field} (${labelA}=${ba[field].toFixed(4)}, ${labelB}=${bb[field].toFixed(4)})`,
+            `object[${ref}].screenBounds.${field} (${labelA}=${formatDiffValue(ba[field], 4)}, ${labelB}=${formatDiffValue(bb[field], 4)})`,
           );
         }
       }
@@ -279,8 +292,11 @@ function describeObjectsDiff(
   return diffs;
 }
 
-function objectsDiffer(a: GameSnapshot, b: GameSnapshot): boolean {
-  return describeObjectsDiff(a, b).length > 0;
+function isClockTelemetry(a: GameSnapshot, b: GameSnapshot, key: string): boolean {
+  if (!isClockMetricKey(key)) return false;
+  // Allow clock telemetry to be sampled sparsely, but keep string/boolean state
+  // and malformed numeric telemetry in the comparison even under a clock name.
+  return [a.metrics[key], b.metrics[key]].every(value => value === undefined || Number.isFinite(value));
 }
 
 function describeMetricsDiff(
@@ -293,13 +309,9 @@ function describeMetricsDiff(
   const diffs: string[] = [];
   const keys = [...(allowedKeys ?? new Set([...Object.keys(a.metrics), ...Object.keys(b.metrics)]))].sort();
   for (const k of keys) {
-    const va = a.metrics[k];
-    const vb = b.metrics[k];
-    if (typeof va === "number" && typeof vb === "number") {
-      if (Number.isFinite(va) && Number.isFinite(vb) && Math.abs(va - vb) > 0.01) {
-        diffs.push(`metric.${k} (${labelA}=${formatDiffValue(va)}, ${labelB}=${formatDiffValue(vb)})`);
-      }
-    } else if (va !== vb) {
+    const va = Object.hasOwn(a.metrics, k) ? a.metrics[k] : undefined;
+    const vb = Object.hasOwn(b.metrics, k) ? b.metrics[k] : undefined;
+    if (!isClockTelemetry(a, b, k) && valuesDiffer(va, vb, 0.01)) {
       diffs.push(`metric.${k} (${labelA}=${formatDiffValue(va)}, ${labelB}=${formatDiffValue(vb)})`);
     }
   }
@@ -324,11 +336,7 @@ function describeInteractiveSnapshotDiff(
     diffs.push(`sceneId (${labelA}=${a.sceneId}, ${labelB}=${b.sceneId})`);
   }
   diffs.push(...describeObjectsDiff(a, b, labelA, labelB));
-  // Rendering and round/countdown clocks can disagree even at the same simulation tick.
-  const gameplayKeys = new Set(
-    [...Object.keys(a.metrics), ...Object.keys(b.metrics)].filter((key) => !isClockMetricKey(key)),
-  );
-  diffs.push(...describeMetricsDiff(a, b, gameplayKeys, labelA, labelB));
+  diffs.push(...describeMetricsDiff(a, b, undefined, labelA, labelB));
   if (
     includeBaselineFields &&
     (a.recentEvents.length !== b.recentEvents.length ||
@@ -941,6 +949,17 @@ export function evaluateRestartCleanliness(
     for (const pt of ctrlPoints) {
       if (!ctrlByTick.has(pt.tick)) ctrlByTick.set(pt.tick, pt);
     }
+    for (const { snapshot, tick } of postRestartDrained.points) {
+      const baseline = ctrlByTick.get(tick)?.snapshot;
+      if (!baseline || baseline.phase !== "playing" || snapshot.phase !== "playing") continue;
+      const diffs = describeInteractiveSnapshotDiff(baseline, snapshot, "ctrl", "postRestart");
+      if (diffs.length > 0) {
+        return {
+          ok: false,
+          reason: `Post-restart object identities or state diverged from clean baseline at tick ${tick}: ${formatSnapshotDiffSummary(diffs)}`,
+        };
+      }
+    }
     const postEnd = postRestartDrained.points[postRestartDrained.points.length - 1]!.snapshot;
     const exactEndBaseline = ctrlByTick.get(postEnd.tick)?.snapshot;
     const baselineRef =
@@ -952,37 +971,13 @@ export function evaluateRestartCleanliness(
         reason: `Post-restart object identities or state diverged from clean baseline at tick ${postEnd.tick} (baselineTick=${baselineRef.tick}): ${formatSnapshotDiffSummary(postRestartObjDiffs)}`,
       };
     }
-    const baselineEndScore = getFiniteMetric(baselineRef, "score");
-    const postEndScore = getFiniteMetric(postEnd, "score");
     const stableCtrlMetrics = constantControlMetricKeys(ctrlPoints);
-    if (
-      baselineEndScore !== null &&
-      postEndScore !== null &&
-      (Boolean(exactEndBaseline) || stableCtrlMetrics.has("score")) &&
-      Math.abs(postEndScore - baselineEndScore) > 0.01
-    ) {
+    const metricDiffs = describeMetricsDiff(baselineRef, postEnd, exactEndBaseline ? undefined : stableCtrlMetrics, "ctrl", "postRestart");
+    if (metricDiffs.length > 0) {
       return {
         ok: false,
-        reason: `Post-restart score diverged from clean baseline (baseline=${baselineEndScore}, postRestart=${postEndScore})`,
+        reason: `Post-restart metrics diverged from clean baseline at tick ${postEnd.tick} (baselineTick=${baselineRef.tick}): ${formatSnapshotDiffSummary(metricDiffs)}`,
       };
-    }
-    for (const key of stableCtrlMetrics) {
-      const sVal = inStart.metrics[key];
-      const eVal = inEnd.metrics[key];
-      const postVal = postEnd.metrics[key];
-      if (typeof sVal === "number" && typeof eVal === "number") {
-        if (Math.abs(eVal - sVal) > 0.01 && typeof postVal === "number" && Math.abs(postVal - sVal) > 0.01) {
-          return {
-            ok: false,
-            reason: `Metric "${key}" leaked across restart (baseline=${sVal}, preRestart=${eVal}, postRestart=${postVal})`,
-          };
-        }
-      } else if (sVal !== undefined && eVal !== sVal && postVal !== undefined && postVal !== sVal) {
-        return {
-          ok: false,
-          reason: `Metric "${key}" leaked across restart (baseline=${String(sVal)}, preRestart=${String(eVal)}, postRestart=${String(postVal)})`,
-        };
-      }
     }
     return { ok: true };
   }

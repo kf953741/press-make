@@ -1256,8 +1256,17 @@ describe("createOriginalThreeGame", () => {
     expect(`#${crownMat.color.getHexString()}`).toBe("#ffd700");
     expect(`#${vfxMat.color.getHexString()}`).toBe("#ff00ff");
 
-    // Root mesh itself toggled invisible still retains its own material props in inspector
+    expect(collectObjectMaterials(crownMesh)).toEqual([]);
+    expect(applyObject3dEditablePatch(crownMesh, { color: "#ffffff" })).toEqual([]);
+    heroRoot.visible = false;
+    expect(collectObjectMaterials(heroRoot)).toEqual([]);
+    expect(collectObjectMaterials(bodyMesh)).toEqual([]);
+    expect(extractObject3dEditableState(heroRoot).props).not.toHaveProperty("color");
+    expect(applyObject3dEditablePatch(heroRoot, { visible: true, color: "#336699" })).toEqual(["visible", "color"]);
+    expect(bodyMat.color.getHexString()).toBe("336699");
+
     bodyMesh.visible = false;
-    expect(collectObjectMaterials(bodyMesh)).toEqual([bodyMat]);
+    expect(collectObjectMaterials(bodyMesh)).toEqual([]);
+    expect(collectObjectMaterials(heroRoot)).toEqual([]);
   });
 });

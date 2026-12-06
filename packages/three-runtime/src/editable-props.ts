@@ -81,12 +81,15 @@ interface ColorMaterialLike {
 }
 
 export function collectObjectMaterials(root: THREE.Object3D): ColorMaterialLike[] {
+  for (let node: THREE.Object3D | null = root; node; node = node.parent) {
+    if (node.visible === false) return [];
+  }
   const materials: ColorMaterialLike[] = [];
   const seen = new Set<unknown>();
   const visit = (node: THREE.Object3D): void => {
     // Skip hidden child subtrees (e.g. hidden victory crowns, aura meshes, or inactive VFX)
     // so they never hijack the primary body color/material of a character or prop.
-    if (node !== root && node.visible === false) return;
+    if (node.visible === false) return;
     const mesh = node as THREE.Mesh;
     if (mesh.isMesh && mesh.material) {
       const list = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
@@ -316,6 +319,8 @@ export function applyObject3dEditablePatch(
   patch: Readonly<Record<string, RuntimeEditablePropValue>>,
 ): string[] {
   const applied: string[] = [];
+  // A patch can reveal an object and edit its newly visible materials together.
+  if (patch.visible === true) obj.visible = true;
   const materials = collectObjectMaterials(obj);
 
   if (typeof patch.posX === "number") {

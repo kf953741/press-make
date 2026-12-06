@@ -2341,6 +2341,34 @@ describe("hero line-of-sight occlusion & HUD safe-area audit", () => {
     expect(spamAudit.repeatedPrimitiveDressingInstances).toBe(24);
     expect(spamAudit.defects.some((d) => d.code === "PRIMITIVE_DRESSING_SPAM" && d.severity === "blocking")).toBe(true);
 
+    const grayboxFamilies = Array.from({ length: 6 }, (_, segments) => ({
+      ...grayboxSpam,
+      count: 4,
+      geometry: { ...grayboxSpam.geometry, attributes: { position: { count: 24 + 8 * segments } } },
+    }));
+    const variedGraybox = { type: "Scene", visible: true, children: [sunLight, arenaFloor, ...grayboxFamilies] };
+    linkParents(variedGraybox);
+    const variedAudit = runInPageAudit({ scene: variedGraybox }, "stylized-cel");
+    expect(variedAudit.repeatedPrimitiveDressingInstances).toBe(24);
+    expect(variedAudit.defects.some(d => d.code === "PRIMITIVE_DRESSING_SPAM" && d.severity === "blocking")).toBe(true);
+
+    const texturedCubes = {
+      type: "Scene",
+      visible: true,
+      children: [
+        sunLight,
+        arenaFloor,
+        ...[grayboxSpam.geometry, { ...grayboxSpam.geometry, type: "BufferGeometry" }].map(geometry => ({
+          ...grayboxSpam, count: 12, geometry, userData: { pressmakeRole: "terrain" },
+          material: { type: "MeshStandardMaterial", map: { isTexture: true } },
+        })),
+      ],
+    };
+    linkParents(texturedCubes);
+    const cubeAudit = runInPageAudit({ scene: texturedCubes }, "stylized-cel");
+    expect(cubeAudit.repeatedPrimitiveDressingInstances).toBe(24);
+    expect(cubeAudit.defects.some(d => d.code === "PRIMITIVE_DRESSING_SPAM" && d.severity === "blocking")).toBe(true);
+
     // 3. Even textured organic blob spam (24 textured IcosahedronGeometry bushes) MUST STILL fail!
     const texturedBlobSpam = {
       type: "InstancedMesh",

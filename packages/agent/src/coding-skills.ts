@@ -1,6 +1,7 @@
-import { lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readdir, realpath, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { readRegularFileBounded } from "@pressmake/core";
 import { SKILL_SLUG_PATTERN, type CodingSkill } from "@pressmake/protocol";
 import { resolveHealthyTempDir } from "./codex/discovery.js";
 
@@ -8,6 +9,7 @@ const MAX_REFERENCE_DEPTH = 6;
 const MAX_REFERENCE_FILES = 64;
 const MAX_REFERENCE_FILE_BYTES = 256 * 1024;
 const SAFE_REFERENCE_SLUG_RE = /^[a-z0-9][a-z0-9-]{0,47}$/;
+const WINDOWS_DEVICE_NAME_RE = /^(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|$)/i;
 
 export interface StageableCodingSkill extends CodingSkill {
   /** Optional skill root directory used to locate sibling `references/`. */
@@ -29,7 +31,7 @@ function isPathStrictlyInside(parentReal: string, candidateReal: string): boolea
 
 function isSafeEntryName(name: string): boolean {
   if (!name || name === "." || name === ".." || name.startsWith(".")) return false;
-  return !name.includes("/") && !name.includes("\\") && !name.includes("\0");
+  return !/[<>:"/\\|?*\x00-\x1f]|[. ]$/.test(name) && !WINDOWS_DEVICE_NAME_RE.test(name);
 }
 
 function getBuiltinSkillRoots(): string[] {
@@ -68,6 +70,7 @@ async function resolveSkillSourceDir(skill: StageableCodingSkill): Promise<strin
   }
   for (const rootDir of getBuiltinSkillRoots()) {
     const candidate = path.join(rootDir, skill.slug);
+    if (!(await lstat(candidate).catch(() => null))?.isDirectory()) continue;
     const refsCandidate = path.join(candidate, "references");
     const st = await lstat(refsCandidate).catch(() => null);
     if (st && !st.isSymbolicLink() && st.isDirectory()) {
@@ -115,8 +118,8 @@ async function copyReferencesRecursive(params: {
     }
 
     if (!srcLstat.isFile() || srcLstat.size > MAX_REFERENCE_FILE_BYTES) continue;
-    const bytes = await readFile(realSrcPath);
-    if (bytes.byteLength > MAX_REFERENCE_FILE_BYTES) continue;
+    const bytes = await readRegularFileBounded(srcPath, MAX_REFERENCE_FILE_BYTES).catch(() => null);
+    if (!bytes) continue;
     await mkdir(path.dirname(destPath), { mode: 0o700, recursive: true });
     await writeFile(destPath, bytes, { flag: "wx", mode: 0o600 });
     params.copiedCount.value += 1;
@@ -135,7 +138,7 @@ async function stageSkillReferences(
   const destRefsRoot = path.join(stagedSkillDir, "references");
   const copiedCount = { value: 0 };
 
-  if (sourceSkillDir) {
+  if (sourceSkillDir && (await lstat(sourceSkillDir).catch(() => null))?.isDirectory()) {
     const realSkillDir = await realpath(sourceSkillDir).catch(() => null);
     if (realSkillDir) {
       const rawRefsDir = path.join(realSkillDir, "references");

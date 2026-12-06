@@ -2126,7 +2126,8 @@ describe("@pressmake/playtest — exact same-tick differential, WS egress block,
     for (const key of [
       "score", "hp", "health", "hull", "playerX", "playerY", "kills",
       "koCount", "round", "roundNumber", "enemiesRemaining", "livesRemaining",
-      "dashCooldown", "boostCharge", "stamina",
+      "dashCooldown", "boostCharge", "stamina", "remainingDistance", "roundProgress",
+      "timeBonus", "distance", "raceTimePenalty", "timeTrialBest",
     ]) {
       expect(isClockMetricKey(key), `expected non-clock gameplay metric: ${key}`).toBe(false);
     }
@@ -2271,6 +2272,41 @@ describe("@pressmake/playtest — exact same-tick differential, WS egress block,
     expect(restartSandboxFail.reason).toContain("metric.hp");
     expect(restartSandboxFail.reason).toContain("ctrl=100");
     expect(restartSandboxFail.reason).toContain("postRestart=60");
+
+    // Exact ticks can verify changing metrics and catch missing fields before the last sample.
+    const changingControl = parseDrainedTrajectory([
+      makeSnap(2, { hp: 100, progress: 1 }),
+      makeSnap(10, { hp: 80, progress: 2 }),
+    ], [], "generic-interactive");
+    const missingMetricAfterRestart = parseDrainedTrajectory([
+      makeSnap(2, { hp: 100 }),
+      makeSnap(10, { hp: 80, progress: 2 }),
+    ], [], "generic-interactive");
+    expect(evaluateRestartCleanliness(ctrlStart, inEnd, ctrlStart, changingControl.points,
+      missingMetricAfterRestart, 42, "arena", "generic-interactive")).toMatchObject({
+      ok: false,
+      reason: expect.stringContaining("metric.progress (ctrl=1, postRestart=undefined)"),
+    });
+
+    // A game can expose state (e.g. an arm/disarm status) under a clock-shaped key.
+    const stateNamedTimer = parseDrainedTrajectory([
+      makeSnap(2, { score: 0, hp: 100, timer: "armed" }),
+    ], [], "generic-interactive");
+    expect(evaluateSameTickDifferential(ctrlTraj, stateNamedTimer, ctrlStart, ctrlStart,
+      { tick: 2, recentEvents: [] }, "generic-interactive")).toMatchObject({
+      ok: false,
+      reason: expect.stringContaining('metric.timer (ctrl=undefined, input="armed")'),
+    });
+
+    const malformedStart = makeSnap(1, { ...ctrlStart.metrics, hp: NaN }, NaN);
+    const invalidBaseline = evaluateSameTickDifferential(ctrlTraj, inputTrajWithClockJitter, ctrlStart,
+      malformedStart, { tick: 2, recentEvents: [] }, "generic-interactive");
+    expect(invalidBaseline).toMatchObject({ ok: false });
+    expect(invalidBaseline.reason).toContain("screenBounds.x (ctrl=0.2500, input=NaN)");
+    expect(invalidBaseline.reason).toContain("metric.hp (ctrl=100, input=NaN)");
+    expect(parseDrainedTrajectory([malformedStart], [], "generic-interactive").violations).toEqual([
+      expect.stringContaining("Malformed recorded snapshot"),
+    ]);
   });
 
   it("runs runMultiSeedSimulation over a minimal HTML fixture and reports multi-seed metrics and divergence", async () => {

@@ -634,7 +634,8 @@ function mediaOperationId(ctx: UnifiedHostToolContext, kind: MediaOperationKind,
 }
 
 function mediaToolOutputPath(value: unknown, kind: MediaOperationKind): string {
-  const outputPath = assertTrackedSourcePath(assertSafeRelativePosixPath(String(value ?? "").trim()));
+  const requestedPath = String(value ?? "").trim();
+  const outputPath = assertTrackedSourcePath(kind === "model3d" ? requestedPath.replace(/\\/g, "/") : requestedPath);
   if (kind === "model3d") {
     if (!/\.glb$/i.test(outputPath)) throw new Error("outputPath must end with .glb");
     return outputPath;
@@ -1785,7 +1786,7 @@ async function executeHostOperation(
     }
 
     if (canonicalOperationId === "asset.inspect_glb") {
-      const relPath = String(rawArgs.path ?? "").trim();
+      const relPath = String(rawArgs.path ?? "").trim().replace(/\\/g, "/");
       if (!relPath) throw new Error("path is required");
       const intake = modelIntakeOptions(rawArgs, relPath);
       if (rawArgs.assetProfile !== undefined || rawArgs.maxGameTriangles !== undefined) {
@@ -1915,18 +1916,7 @@ async function executeHostOperation(
       if (preserveOriginalGeometry !== undefined && typeof preserveOriginalGeometry !== "boolean") {
         throw new Error("preserveOriginalGeometry must be a boolean");
       }
-      const rawMaxTriangles = rawArgs.maxTriangles;
-      const rawMaxGameTriangles = rawArgs.maxGameTriangles;
-      if (
-        rawMaxTriangles !== undefined &&
-        rawMaxGameTriangles !== undefined &&
-        rawMaxTriangles !== rawMaxGameTriangles
-      ) {
-        throw new Error(
-          `Conflicting triangle limits for process_3d_actor: maxTriangles (${String(rawMaxTriangles)}) !== maxGameTriangles (${String(rawMaxGameTriangles)})`,
-        );
-      }
-      const effectiveMaxTriangles = rawMaxTriangles ?? rawMaxGameTriangles;
+      const maxTriangles = rawArgs.maxTriangles ?? rawArgs.maxGameTriangles;
       const res = await processActorGlbInWorkspace({
         workspaceDir: ctx.workspaceDir,
         inputRelPath: inputPath,
@@ -1938,9 +1928,7 @@ async function executeHostOperation(
         ...(styleMode ? { styleMode } : {}),
         ...(bakeSmoothNormals !== undefined ? { bakeSmoothNormals } : {}),
         ...(targetHeightMeters !== undefined ? { targetHeightMeters } : {}),
-        ...(effectiveMaxTriangles !== undefined
-          ? { maxTriangles: typeof effectiveMaxTriangles === "number" ? effectiveMaxTriangles : NaN }
-          : {}),
+        ...(typeof maxTriangles === "number" ? { maxTriangles } : {}),
         ...(rawArgs.maxTextureDimension !== undefined ? { maxTextureDimension: typeof rawArgs.maxTextureDimension === "number" ? rawArgs.maxTextureDimension : NaN } : {}),
         ...(textureEncoding ? { textureEncoding } : {}),
         ...(preserveOriginalGeometry !== undefined ? { preserveOriginalGeometry } : {}),

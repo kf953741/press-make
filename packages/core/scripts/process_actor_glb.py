@@ -3,7 +3,8 @@
 Usage (invoked by packages/core/src/actor-pipeline.ts):
   blender --background --factory-startup --disable-autoexec --python-exit-code 1 \
     --python process_actor_glb.py -- <input.glb> <output.glb> <role> <target_height> <auto_rig_0_or_1> <style_preset> \
-    [--style-mode stylized-cel|unbound-neon|pbr] [--bake-smooth-normals] [--max-triangles N] [--max-texture-dimension N] \
+    [--style-mode stylized-cel|unbound-neon|pbr] [--bake-smooth-normals|--no-bake-smooth-normals]
+    [--max-triangles N] [--max-texture-dimension N] \
     [--texture-encoding webp|preserve] [--texture-only]
     [--rigid-attachments|--no-rigid-attachments] [--smooth-weights|--no-smooth-weights]
 """
@@ -50,7 +51,7 @@ def parse_args():
     style_preset = args[5]
 
     style_mode = None
-    bake_smooth_normals = False
+    bake_smooth_normals = None
     sidecar_out = None
     max_triangles = None
     max_texture_dimension = None
@@ -75,6 +76,9 @@ def parse_args():
             i += 1
         elif flag == "--bake-smooth-normals":
             bake_smooth_normals = True
+            i += 1
+        elif flag == "--no-bake-smooth-normals":
+            bake_smooth_normals = False
             i += 1
         elif flag == "--rigid-attachments":
             rigid_attachments = True
@@ -135,8 +139,8 @@ def parse_args():
     if style_mode is None:
         style_mode = "stylized-cel" if style_preset == "cel-stylized" else "pbr"
     style_preset = "cel-stylized" if style_mode == "stylized-cel" else "pbr"
-    if style_mode == "stylized-cel":
-        bake_smooth_normals = True
+    if bake_smooth_normals is None:
+        bake_smooth_normals = style_mode == "stylized-cel"
     if rigid_attachments is None:
         rigid_attachments = role == "humanoid_actor" and auto_rig
     if smooth_weights is None:

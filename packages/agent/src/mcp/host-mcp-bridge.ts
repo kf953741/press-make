@@ -621,30 +621,7 @@ export class HostMcpBridge {
         });
         return;
       }
-      const settled = await Promise.all(
-        parsed.map(async (item): Promise<Record<string, unknown> | null> => {
-          if (this.closing) return null;
-          try {
-            return await this.dispatchJsonRpcMessage(item);
-          } catch (err) {
-            const msg = asRecord(item);
-            const hasId = Boolean(msg && Object.hasOwn(msg, "id") && msg.id !== undefined);
-            if (!hasId) return null;
-            const id =
-              typeof msg?.id === "string" || typeof msg?.id === "number" || msg?.id === null
-                ? msg.id
-                : null;
-            return {
-              jsonrpc: "2.0",
-              id,
-              error: {
-                code: -32603,
-                message: this.redactToken(err instanceof Error ? err.message : String(err)),
-              },
-            };
-          }
-        }),
-      );
+      const settled = await Promise.all(parsed.map(item => this.dispatchJsonRpcMessageSafely(item)));
       const responses = settled.filter((resp): resp is Record<string, unknown> => resp !== null);
       if (responses.length === 0) {
         writeEmptyResponse(res, 202);
@@ -654,7 +631,7 @@ export class HostMcpBridge {
       return;
     }
 
-    const response = await this.dispatchJsonRpcMessage(parsed);
+    const response = await this.dispatchJsonRpcMessageSafely(parsed);
     if (!response) {
       writeEmptyResponse(res, 202);
       return;
@@ -662,34 +639,37 @@ export class HostMcpBridge {
     writeJsonResponse(res, 200, response);
   }
 
+  private async dispatchJsonRpcMessageSafely(raw: unknown): Promise<Record<string, unknown> | null> {
+    try {
+      return await this.dispatchJsonRpcMessage(raw);
+    } catch {
+      if (this.closing) return null;
+      const id = asRecord(raw)?.id;
+      if (id === undefined) return null;
+      return { jsonrpc: "2.0", id, error: { code: -32603, message: "Internal error" } };
+    }
+  }
+
   private async dispatchJsonRpcMessage(
     raw: unknown,
   ): Promise<Record<string, unknown> | null> {
     const msg = asRecord(raw);
     if (this.closing) return null;
-    if (!msg || msg.jsonrpc !== "2.0" || typeof msg.method !== "string") {
-      const id =
-        msg && (typeof msg.id === "string" || typeof msg.id === "number") ? msg.id : null;
+    const id = msg?.id;
+    const validId = id === undefined || id === null || typeof id === "string" || Number.isFinite(id);
+    const paramsValue = msg?.params;
+    const validParams = paramsValue === undefined || Array.isArray(paramsValue) || Boolean(asRecord(paramsValue));
+    if (!msg || msg.jsonrpc !== "2.0" || typeof msg.method !== "string" || !validId || !validParams) {
       return {
         jsonrpc: "2.0",
-        id,
+        id: null,
         error: { code: -32600, message: "Invalid Request" },
       };
     }
 
-    const hasId = Object.hasOwn(msg, "id") && msg.id !== undefined;
-    const id = hasId ? (msg.id as string | number | null) : undefined;
     const method = msg.method;
-    const params = asRecord(msg.params) ?? {};
-
-    if (method === "notifications/initialized" || method.startsWith("notifications/")) {
-      if (!hasId) return null;
-      return { jsonrpc: "2.0", id, result: {} };
-    }
-
-    if (!hasId) {
-      return null;
-    }
+    if (id === undefined) return null;
+    const params = asRecord(paramsValue) ?? {};
 
     if (method === "initialize") {
       const requestedVersion =
