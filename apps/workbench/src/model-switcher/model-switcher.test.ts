@@ -674,6 +674,190 @@ describe("createCompactModelSwitcherController DOM interactions (zero innerHTML)
     expect(h.nodes.popover.classList.contains("hidden")).toBe(true);
     expect(h.nodes.btnComposerAi.getAttribute("aria-expanded")).toBe("false");
   });
+
+  it("handles minimal mock DOM without modelSwitcher* elements safely", () => {
+    const storage = createMemoryStorage();
+    const aiSettings = AiSettingsSchema.parse({});
+    const context = {
+      dom: {
+        composerModeLabel: new SafeDomNode("span"),
+      },
+      desktop: { saveAiSettings: vi.fn(async (next: AiSettings) => next) },
+      shell: { showToast: vi.fn() },
+      state: { settings: { aiSettings } },
+    } as unknown as SettingsModalContext;
+    const localState = {
+      byokPresets: [],
+      byokModelsByPreset: new Map(),
+      customLlmModelsById: new Map(),
+      configuredProviders: [],
+      codexProbeSequence: 0,
+      claudeProbeSequence: 0,
+      antigravityProbeSequence: 0,
+      modelSwitcherOpen: false,
+      modelSwitcherSearch: "",
+      codexStatus: null,
+      claudeStatus: null,
+      antigravityStatus: null,
+    } as unknown as SettingsLocalState;
+    const callbacks = {
+      getFallbackCatalogForPreset: vi.fn(),
+      loadByokModelsForPreset: vi.fn(),
+      refreshMediaCapabilities: vi.fn(async () => {}),
+      updateAiFooterChrome: vi.fn(),
+      openAiSettingsModal: vi.fn(async () => {}),
+    };
+
+    expect(() => {
+      const controller = createCompactModelSwitcherController(context, localState, callbacks, { storage });
+      controller.syncTriggerPill();
+      controller.openModelSwitcher();
+      controller.renderModelSwitcherList();
+      controller.closeModelSwitcher();
+    }).not.toThrow();
+  });
+
+  it("sends full AiSettings on Codex speed and BYOK thinking updates so replace-style save hosts keep activeEngine and codex state", async () => {
+    const h = buildControllerHarness();
+    let replaced: AiSettings = {
+      ...h.getAiSettings(),
+      activeEngine: "codex-cli",
+      codex: {
+        ...h.getAiSettings().codex,
+        enabled: true,
+        modelId: "gpt-6.2-sol",
+        reasoningEffort: "medium",
+      },
+    };
+    h.localState.codexStatus = {
+      found: true,
+      compatible: true,
+      signedIn: true,
+      models: [
+        {
+          id: "gpt-6.2-sol",
+          displayName: "GPT-6.2-Sol",
+          reasoningEfforts: ["medium", "high"],
+          serviceTiers: [
+            { id: "priority", name: "Fast", description: "2x speed" },
+            { id: "ultrafast", name: "Ultrafast", description: "Fastest" },
+          ],
+        },
+      ],
+    } as never;
+    h.desktop.saveAiSettings = vi.fn(async (next: AiSettings) => {
+      replaced = next;
+      return next;
+    }) as never;
+
+    // Point controller settings state at `replaced` via a fresh replace-style controller.
+    const storage = createMemoryStorage();
+    const speedPills = h.nodes.popover.querySelector("#model-switcher-speed-pills")!;
+    const speedRow = h.nodes.popover.querySelector("#model-switcher-speed-row")!;
+    const modelSpeed = h.nodes.btnComposerAi.querySelector("#composer-model-speed")!;
+    const modeLabel = h.nodes.btnComposerAi.querySelector("#composer-mode-label")!;
+    const updateAiFooterChrome = vi.fn(() => {
+      expect(replaced.activeEngine).toBeDefined();
+      expect(replaced.byok).toBeDefined();
+      expect(replaced.codex).toBeDefined();
+      const tier = replaced.codex.serviceTier;
+      modeLabel.textContent = tier === "ultrafast"
+        ? "本机 Codex · GPT-6.2-Sol · ⚡ Ultra Fast"
+        : tier === "priority"
+          ? "本机 Codex · GPT-6.2-Sol · ⚡ Fast"
+          : "本机 Codex · GPT-6.2-Sol";
+    });
+    const controller = createCompactModelSwitcherController(
+      {
+        dom: {
+          btnComposerAi: h.nodes.btnComposerAi,
+          composerModeLabel: modeLabel,
+          modelSwitcherPopover: h.nodes.popover,
+          inpSwitcherSearch: h.nodes.inpSearch,
+          btnSwitcherRefresh: h.nodes.popover.querySelector("#btn-switcher-refresh")!,
+          btnSwitcherOpenSettings: h.nodes.popover.querySelector("#btn-switcher-open-settings")!,
+          modelSwitcherList: h.nodes.list,
+          modelSwitcherThinkingPills: h.nodes.thinkingPills,
+          modelSwitcherSpeedRow: speedRow,
+          modelSwitcherSpeedPills: speedPills,
+        },
+        desktop: h.desktop,
+        shell: { showToast: vi.fn() },
+        state: {
+          settings: {
+            get aiSettings() { return replaced; },
+            set aiSettings(v: AiSettings) { replaced = v; },
+          },
+        },
+      } as unknown as SettingsModalContext,
+      h.localState,
+      {
+        getFallbackCatalogForPreset: vi.fn(),
+        loadByokModelsForPreset: vi.fn(),
+        refreshMediaCapabilities: vi.fn(async () => {}),
+        updateAiFooterChrome,
+        openAiSettingsModal: vi.fn(async () => {}),
+      },
+      { storage },
+    );
+
+    controller.openModelSwitcher();
+    speedPills.querySelector('[data-speed-value="priority"]')!.click();
+    await vi.waitFor(() => expect(modeLabel.textContent).toContain("Fast"));
+    expect(replaced.activeEngine).toBe("codex-cli");
+    expect(replaced.codex.serviceTier).toBe("priority");
+    expect(modelSpeed.textContent).toBe("⚡ Fast");
+
+    speedPills.querySelector('[data-speed-value="ultrafast"]')!.click();
+    await vi.waitFor(() => expect(modeLabel.textContent).toContain("Ultra Fast"));
+    expect(replaced.activeEngine).toBe("codex-cli");
+    expect(replaced.codex.serviceTier).toBe("ultrafast");
+    expect(modelSpeed.textContent).toBe("⚡ Ultra");
+
+    // Switch to BYOK, toggle thinking pill, then search for another BYOK model -> search renders cleanly.
+    const googlePreset = {
+      id: "google" as const,
+      providerId: "google",
+      displayName: "Google Gemini",
+      defaultModelId: "gemini-3.8-flash",
+      suggestedModels: ["gemini-4-argon", "gemini-3.8-flash"],
+      defaultBaseUrl: "https://generativelanguage.googleapis.com/v1beta",
+      defaultApiProtocol: "google-generative-ai" as const,
+      requiresBaseUrl: false,
+    };
+    h.localState.configuredProviders = ["google"];
+    h.localState.byokPresets = [googlePreset];
+    h.localState.byokModelsByPreset.set("google", {
+      presetId: "google",
+      providerId: "google",
+      source: "live",
+      fetchedAt: new Date().toISOString(),
+      models: [
+        { id: "gemini-4-argon", name: "Gemini 4 Argon", providerId: "google", reasoning: true, source: "live" },
+        { id: "gemini-3.8-flash", name: "Gemini 3.8 Flash", providerId: "google", reasoning: true, source: "live" },
+      ],
+    });
+    replaced = {
+      ...replaced,
+      activeEngine: "pi-byok",
+      byok: { presetId: "google", providerId: "google", modelId: "gemini-3.8-flash", thinkingLevel: "medium" },
+      codex: { ...replaced.codex, enabled: false },
+    };
+
+    controller.openModelSwitcher();
+    h.nodes.thinkingPills.querySelector('[data-thinking-value="high"]')!.click();
+    await vi.waitFor(() => expect(replaced.byok.thinkingLevel).toBe("high"));
+    expect(replaced.codex).toBeDefined();
+
+    h.localState.modelSwitcherSearch = "argon";
+    controller.renderModelSwitcherList();
+    const argonBtn = h.nodes.list.querySelector('[data-switcher-model="gemini-4-argon"]');
+    expect(argonBtn).not.toBeNull();
+    expect(argonBtn!.textContent).toContain("Gemini 4 Argon");
+    argonBtn!.click();
+    await vi.waitFor(() => expect(replaced.byok.modelId).toBe("gemini-4-argon"));
+    expect(replaced.byok.thinkingLevel).toBe("high");
+  });
 });
 
 describe("settings write and hydration order", () => {

@@ -204,18 +204,18 @@ export function createCompactModelSwitcherController(
     const effortSpec = getActiveEffortSpec(ai);
 
     if (ai.activeEngine === "codex-cli") {
-      const modelId = ai.codex.modelId ?? "";
+      const modelId = ai.codex?.modelId ?? "";
       const found = localState.codexStatus?.models.find((m) => m.id === modelId);
       return {
         ready,
         engine: "codex-cli",
         providerId: "codex-cli",
         modelId,
-        displayName: found?.displayName ?? (ai.codex.modelId || t("ms.defaultModel")),
+        displayName: found?.displayName ?? (modelId || t("ms.defaultModel")),
         vendor: "codex",
         effort: effortSpec.current,
         effortSupported: effortSpec.supported,
-        speedTier: ai.codex.serviceTier ?? "",
+        speedTier: ai.codex?.serviceTier ?? "",
       };
     }
 
@@ -258,22 +258,25 @@ export function createCompactModelSwitcherController(
       };
     }
 
-    const custom = (ai.customProviders ?? []).find((c) => c.id === ai.byok.providerId);
-    const modelId = ai.byok.modelId;
+    const byok = ai.byok;
+    const providerId = byok?.providerId ?? "";
+    const presetId = byok?.presetId;
+    const custom = (ai.customProviders ?? []).find((c) => c.id === providerId);
+    const modelId = byok?.modelId ?? "";
     const displayName = custom
       ? localState.customLlmModelsById.get(custom.id)?.models.find((m) => m.id === modelId)?.name ?? modelId
-      : localState.byokModelsByPreset.get(ai.byok.presetId)?.models.find((m) => m.id === modelId)?.name ?? modelId;
+      : (presetId ? localState.byokModelsByPreset.get(presetId)?.models.find((m) => m.id === modelId)?.name : undefined) ?? modelId;
     return {
       ready,
       engine: "pi-byok",
-      providerId: ai.byok.providerId,
-      presetId: ai.byok.presetId,
+      providerId,
+      ...(presetId ? { presetId } : {}),
       modelId,
       displayName,
       vendor: resolveVendorIconKey({
         engine: "pi-byok",
-        providerId: ai.byok.providerId,
-        presetId: ai.byok.presetId,
+        providerId,
+        ...(presetId ? { presetId } : {}),
         modelId,
       }),
       effort: effortSpec.current,
@@ -325,7 +328,7 @@ export function createCompactModelSwitcherController(
         speedSlot.classList.add("hidden");
       }
       dom.btnComposerAi.title = t("ms.triggerTitleDisconnected");
-      dom.btnComposerAi.setAttribute("aria-label", t("ms.disconnectedPill"));
+      dom.btnComposerAi.setAttribute?.("aria-label", t("ms.disconnectedPill"));
       return;
     }
 
@@ -359,7 +362,7 @@ export function createCompactModelSwitcherController(
     dom.btnComposerAi.title = t("ms.triggerTitleConnected", { summary });
     const visibleLabel = [active.displayName, formatCompactEffortLabel(active.effort, locale), speedSlot?.textContent]
       .filter(Boolean).join(" · ");
-    dom.btnComposerAi.setAttribute("aria-label", visibleLabel);
+    dom.btnComposerAi.setAttribute?.("aria-label", visibleLabel);
 
     const sig = `${active.engine}:${active.providerId}:${active.modelId}:${active.effort}`;
     if (sig !== lastSyncedSignature) {
@@ -376,7 +379,8 @@ export function createCompactModelSwitcherController(
   }
 
   function positionPopover(): void {
-    if (typeof window === "undefined") return;
+    if (typeof window === "undefined" || !dom.btnComposerAi || !dom.modelSwitcherPopover) return;
+    if (typeof dom.btnComposerAi.getBoundingClientRect !== "function") return;
     const anchorRect = dom.btnComposerAi.getBoundingClientRect();
     const measuredWidth = dom.modelSwitcherPopover.offsetWidth || 352;
     const pos = computeModelSwitcherPosition(
@@ -385,6 +389,7 @@ export function createCompactModelSwitcherController(
       window.innerWidth,
       window.innerHeight,
     );
+    if (!dom.modelSwitcherPopover.style) return;
     dom.modelSwitcherPopover.style.left = `${pos.left}px`;
     dom.modelSwitcherPopover.style.right = "auto";
     dom.modelSwitcherPopover.style.bottom = `${pos.bottom}px`;
@@ -400,19 +405,20 @@ export function createCompactModelSwitcherController(
 
   function closeModelSwitcher(opts?: { restoreFocus?: boolean }): void {
     if (!localState.modelSwitcherOpen) return;
-    const focusedInside = dom.modelSwitcherPopover.contains(document.activeElement);
+    const activeEl = typeof document !== "undefined" ? document.activeElement : null;
+    const focusedInside = Boolean(activeEl && dom.modelSwitcherPopover?.contains?.(activeEl));
     localState.modelSwitcherOpen = false;
     viewMode = "home";
     highlightedIndex = -1;
     navButtons = [];
-    dom.modelSwitcherPopover.classList.add("hidden");
-    dom.btnComposerAi.classList.remove("open");
-    dom.btnComposerAi.setAttribute("aria-expanded", "false");
+    dom.modelSwitcherPopover?.classList?.add("hidden");
+    dom.btnComposerAi?.classList?.remove("open");
+    dom.btnComposerAi?.setAttribute?.("aria-expanded", "false");
     if (typeof window !== "undefined") {
       window.removeEventListener("resize", handleWindowResize);
     }
     if (opts?.restoreFocus && focusedInside) {
-      dom.btnComposerAi.focus({ preventScroll: true });
+      dom.btnComposerAi?.focus?.({ preventScroll: true });
     }
   }
 
@@ -436,8 +442,8 @@ export function createCompactModelSwitcherController(
     if (thinkingLabelEl) thinkingLabelEl.textContent = t("ms.thinkingLabel");
     const speedLabelEl = dom.modelSwitcherPopover?.querySelector?.<HTMLElement>("#model-switcher-speed-label");
     if (speedLabelEl) speedLabelEl.textContent = t("ms.speedLabel");
-    dom.modelSwitcherThinkingPills.setAttribute?.("aria-label", t("ms.thinkingLabel"));
-    dom.modelSwitcherSpeedPills.setAttribute?.("aria-label", t("ms.speedLabel"));
+    dom.modelSwitcherThinkingPills?.setAttribute?.("aria-label", t("ms.thinkingLabel"));
+    dom.modelSwitcherSpeedPills?.setAttribute?.("aria-label", t("ms.speedLabel"));
   }
 
   async function loadCustomLlmModels(
@@ -471,21 +477,21 @@ export function createCompactModelSwitcherController(
   }
 
   function bindKeyboardNavigationOnce(): void {
-    if (keyListenerBound) return;
+    if (keyListenerBound || typeof document === "undefined") return;
     keyListenerBound = true;
 
     const dismissOutside = (ev: Event) => {
       const target = ev.target as Node | null;
-      if (localState.modelSwitcherOpen && target && !dom.modelSwitcherPopover.contains(target) &&
-          !dom.btnComposerAi.contains(target)) closeModelSwitcher();
+      if (localState.modelSwitcherOpen && target && !dom.modelSwitcherPopover?.contains?.(target) &&
+          !dom.btnComposerAi?.contains?.(target)) closeModelSwitcher();
     };
-    document.addEventListener("pointerdown", dismissOutside, true);
-    document.addEventListener("focusin", dismissOutside);
-    document.addEventListener("keydown", (ev) => {
+    document.addEventListener?.("pointerdown", dismissOutside, true);
+    document.addEventListener?.("focusin", dismissOutside);
+    document.addEventListener?.("keydown", (ev) => {
       if (!localState.modelSwitcherOpen || ev.isComposing) return;
       if (ev.key === "," && (ev.metaKey || ev.ctrlKey)) closeModelSwitcher();
       if (ev.key !== "Escape") return;
-      const focusInside = dom.modelSwitcherPopover.contains(document.activeElement) ||
+      const focusInside = Boolean(dom.modelSwitcherPopover?.contains?.(document.activeElement)) ||
         document.activeElement === dom.btnComposerAi;
       closeModelSwitcher({ restoreFocus: focusInside });
       if (focusInside) {
@@ -494,7 +500,7 @@ export function createCompactModelSwitcherController(
       }
     }, true);
 
-    dom.modelSwitcherPopover.addEventListener("keydown", (ev) => {
+    dom.modelSwitcherPopover?.addEventListener?.("keydown", (ev) => {
       if (!localState.modelSwitcherOpen || ev.isComposing || ev.metaKey || ev.ctrlKey || ev.altKey || ev.shiftKey) return;
       const active = document.activeElement;
       const group = active?.parentElement;
@@ -536,7 +542,7 @@ export function createCompactModelSwitcherController(
         ev.preventDefault();
         viewMode = "home";
         renderModelSwitcherList();
-        dom.inpSwitcherSearch.focus({ preventScroll: true });
+        dom.inpSwitcherSearch?.focus?.({ preventScroll: true });
       }
     });
   }
@@ -571,7 +577,7 @@ export function createCompactModelSwitcherController(
       }).catch(() => {});
     };
 
-    if (typeof desktop.probeCodexStatus === "function" && (forceRefresh || settingsState.aiSettings.codex.enabled)) {
+    if (typeof desktop.probeCodexStatus === "function" && (forceRefresh || settingsState.aiSettings.codex?.enabled)) {
       runProbe("codexStatus", "codexProbeSequence", () => desktop.probeCodexStatus({ forceRefresh }));
     }
     if (desktop.probeClaudeCodeStatus) {
@@ -590,15 +596,15 @@ export function createCompactModelSwitcherController(
     localState.modelSwitcherSearch = "";
     viewMode = "home";
     highlightedIndex = -1;
-    dom.inpSwitcherSearch.value = "";
+    if (dom.inpSwitcherSearch) dom.inpSwitcherSearch.value = "";
     syncStaticPopoverLabels();
     recordActiveToRecent();
-    dom.modelSwitcherPopover.classList.remove("hidden");
-    dom.btnComposerAi.classList.add("open");
-    dom.btnComposerAi.setAttribute("aria-expanded", "true");
+    dom.modelSwitcherPopover?.classList?.remove("hidden");
+    dom.btnComposerAi?.classList?.add("open");
+    dom.btnComposerAi?.setAttribute?.("aria-expanded", "true");
     renderModelSwitcherList();
     positionPopover();
-    dom.inpSwitcherSearch.focus({ preventScroll: true });
+    dom.inpSwitcherSearch?.focus?.({ preventScroll: true });
     if (typeof window !== "undefined") {
       window.addEventListener("resize", handleWindowResize);
     }
@@ -627,9 +633,11 @@ export function createCompactModelSwitcherController(
     update: (saved: AiSettings) => Partial<AiSettings> | undefined,
   ): Promise<boolean> {
     return enqueueAiSettingsWrite(settingsState, async () => {
-      const patch = update(settingsState.aiSettings);
+      const saved = settingsState.aiSettings;
+      const patch = update(saved);
       if (!patch) return false;
-      settingsState.aiSettings = await desktop.saveAiSettings(patch);
+      const nextSettings: AiSettings = { ...saved, ...patch };
+      settingsState.aiSettings = await desktop.saveAiSettings(nextSettings);
       refreshAfterSave();
       return true;
     });
@@ -818,11 +826,12 @@ export function createCompactModelSwitcherController(
   function renderModelSwitcherSpeedPills(): void {
     const { activeEngine, codex } = settingsState.aiSettings;
     const isCodex = activeEngine === "codex-cli";
-    dom.modelSwitcherSpeedRow.classList.toggle("hidden", !isCodex);
+    dom.modelSwitcherSpeedRow?.classList?.toggle("hidden", !isCodex);
+    if (!dom.modelSwitcherSpeedPills) return;
     dom.modelSwitcherSpeedPills.replaceChildren();
     if (!isCodex) return;
 
-    const modelId = codex.modelId;
+    const modelId = codex?.modelId;
     const knownTiers = getCodexSpeedTiers(modelId ?? "");
     const options = [
       { value: "", label: t("ms.speedNormal"), title: t("ms.speedNormalTitle") },
@@ -834,14 +843,14 @@ export function createCompactModelSwitcherController(
       const supported = !opt.value || knownTiers.length === 0 || knownTiers.some((tier) => tier.id === opt.value);
       addControlOption(dom.modelSwitcherSpeedPills, {
         ...opt,
-        current: codex.serviceTier ?? "",
+        current: codex?.serviceTier ?? "",
         disabled: !supported,
         title: supported ? opt.title : t("ms.speedUnsupportedTitle", { model: modelId || t("ms.defaultModel"), tier: opt.label }),
       }, async () => {
         try {
           const changed = await saveSwitcherSettings((saved) => {
-            if (saved.activeEngine !== "codex-cli" || saved.codex.modelId !== modelId ||
-                (saved.codex.serviceTier ?? "") === opt.value) return undefined;
+            if (saved.activeEngine !== "codex-cli" || saved.codex?.modelId !== modelId ||
+                (saved.codex?.serviceTier ?? "") === opt.value) return undefined;
             const tiers = getCodexSpeedTiers(modelId ?? "");
             if (opt.value && tiers.length > 0 && !tiers.some((tier) => tier.id === opt.value)) return undefined;
             return { codex: { ...saved.codex, serviceTier: opt.value || undefined } };
@@ -904,12 +913,12 @@ export function createCompactModelSwitcherController(
     const ai = settingsState.aiSettings;
     const effortSpec = getActiveEffortSpec(ai);
     const target = makeRecentModelKey(getActiveModelIdentity());
-    const thinkingRow = dom.modelSwitcherPopover.querySelector<HTMLElement>("#model-switcher-thinking-row");
-    const controlsContainer = dom.modelSwitcherPopover.querySelector<HTMLElement>("#model-switcher-foot");
+    const thinkingRow = dom.modelSwitcherPopover?.querySelector?.<HTMLElement>("#model-switcher-thinking-row") ?? null;
+    const controlsContainer = dom.modelSwitcherPopover?.querySelector?.<HTMLElement>("#model-switcher-foot") ?? null;
 
-    dom.modelSwitcherThinkingPills.replaceChildren();
+    dom.modelSwitcherThinkingPills?.replaceChildren();
     thinkingRow?.classList.toggle("hidden", !effortSpec.supported);
-    if (effortSpec.supported) {
+    if (effortSpec.supported && dom.modelSwitcherThinkingPills) {
       for (const level of ["", ...effortSpec.levels]) {
         const label = level ? formatCompactEffortLabel(level, locale) : t("ms.thinkingAuto");
         addControlOption(dom.modelSwitcherThinkingPills, { value: level, label, current: effortSpec.current, title: label }, async () => {
@@ -1008,11 +1017,11 @@ export function createCompactModelSwitcherController(
 
     // 2. Local Codex CLI
     const showCodex =
-      settingsState.aiSettings.codex.enabled ||
+      Boolean(settingsState.aiSettings.codex?.enabled) ||
       Boolean(localState.codexStatus?.found && localState.codexStatus.compatible && localState.codexStatus.signedIn);
     if (showCodex) {
       const codexModels = [...(localState.codexStatus?.models ?? [])];
-      const currentCodexId = settingsState.aiSettings.codex.modelId ?? "";
+      const currentCodexId = settingsState.aiSettings.codex?.modelId ?? "";
       if (currentCodexId && !codexModels.some((m) => m.id === currentCodexId)) {
         codexModels.unshift({ id: currentCodexId, displayName: currentCodexId, reasoningEfforts: [], serviceTiers: [] });
       }
@@ -1030,8 +1039,8 @@ export function createCompactModelSwitcherController(
         available: modelIsAvailable(discovered, m.id),
         active:
           settingsState.aiSettings.activeEngine === "codex-cli" &&
-          settingsState.aiSettings.codex.enabled &&
-          settingsState.aiSettings.codex.modelId === m.id,
+          Boolean(settingsState.aiSettings.codex?.enabled) &&
+          settingsState.aiSettings.codex?.modelId === m.id,
         onSelect: (eff) => quickSwitchCodexModel(m.id, m.displayName, eff),
       }));
       for (const item of allItems) register(item);
@@ -1298,7 +1307,7 @@ export function createCompactModelSwitcherController(
 
     btn.append(left, right);
     btn.addEventListener("click", () => {
-      if (localState.modelSwitcherOpen && dom.modelSwitcherList.contains(btn)) onClick();
+      if (localState.modelSwitcherOpen && dom.modelSwitcherList?.contains?.(btn)) onClick();
     });
     if (btn.disabled) return btn;
     const navIdx = navButtons.length;
@@ -1310,15 +1319,15 @@ export function createCompactModelSwitcherController(
   }
 
   function renderModelSwitcherList(): void {
-    const focused = document.activeElement as HTMLElement | null;
+    const focused = (typeof document !== "undefined" ? document.activeElement : null) as HTMLElement | null;
     const focusKey = focused && modelSwitcherFocusKey(focused);
     renderModelSwitcherContent();
     if (!localState.modelSwitcherOpen) return;
     positionPopover();
-    if (focusKey && !dom.modelSwitcherPopover.contains(focused)) {
-      const replacement = [...dom.modelSwitcherPopover.querySelectorAll<HTMLButtonElement>("button:not(:disabled)")]
+    if (focusKey && dom.modelSwitcherPopover && !dom.modelSwitcherPopover.contains?.(focused)) {
+      const replacement = [...(dom.modelSwitcherPopover.querySelectorAll?.<HTMLButtonElement>("button:not(:disabled)") ?? [])]
         .find((button) => modelSwitcherFocusKey(button) === focusKey);
-      (replacement ?? dom.inpSwitcherSearch).focus({ preventScroll: true });
+      (replacement ?? dom.inpSwitcherSearch)?.focus?.({ preventScroll: true });
     }
   }
 
@@ -1337,8 +1346,9 @@ export function createCompactModelSwitcherController(
 
     const q = localState.modelSwitcherSearch.trim();
     const showingAllOrSearch = viewMode === "all" || q.length > 0;
-    dom.btnSwitcherRefresh.classList.toggle("is-compact-hidden", !showingAllOrSearch);
+    dom.btnSwitcherRefresh?.classList?.toggle("is-compact-hidden", !showingAllOrSearch);
 
+    if (!dom.modelSwitcherList) return;
     dom.modelSwitcherList.replaceChildren();
     navButtons = [];
     highlightedIndex = -1;
@@ -1404,7 +1414,7 @@ export function createCompactModelSwitcherController(
           viewMode = "all";
           highlightedIndex = -1;
           renderModelSwitcherList();
-          dom.inpSwitcherSearch.focus({ preventScroll: true });
+          dom.inpSwitcherSearch?.focus?.({ preventScroll: true });
         });
         const allIdx = navButtons.length;
         navButtons.push(allModelsBtn);
@@ -1414,7 +1424,7 @@ export function createCompactModelSwitcherController(
         dom.modelSwitcherList.appendChild(allModelsBtn);
         return;
       }
-      dom.btnSwitcherRefresh.classList.remove("is-compact-hidden");
+      dom.btnSwitcherRefresh?.classList?.remove("is-compact-hidden");
     }
 
     // Expanded View ("all") or Live Search View
@@ -1433,7 +1443,7 @@ export function createCompactModelSwitcherController(
         viewMode = "home";
         highlightedIndex = -1;
         renderModelSwitcherList();
-        dom.inpSwitcherSearch.focus({ preventScroll: true });
+        dom.inpSwitcherSearch?.focus?.({ preventScroll: true });
       });
       backBar.appendChild(backBtn);
       dom.modelSwitcherList.appendChild(backBar);
@@ -1529,7 +1539,7 @@ export function createCompactModelSwitcherController(
 
   // Bidirectional sync observers: react immediately whenever Settings modal or i18n updates state
   if (typeof MutationObserver !== "undefined") {
-    if (dom.composerModeLabel) {
+    if (dom.composerModeLabel && (typeof Node === "undefined" || dom.composerModeLabel instanceof Node)) {
       const labelObserver = new MutationObserver(() => {
         syncTriggerPill();
         if (localState.modelSwitcherOpen) {
@@ -1543,7 +1553,7 @@ export function createCompactModelSwitcherController(
       });
     }
 
-    if (typeof document !== "undefined" && document.documentElement) {
+    if (typeof document !== "undefined" && document.documentElement && (typeof Node === "undefined" || document.documentElement instanceof Node)) {
       const langObserver = new MutationObserver(() => {
         syncStaticPopoverLabels();
         syncTriggerPill();
