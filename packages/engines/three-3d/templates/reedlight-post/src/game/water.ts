@@ -8,6 +8,25 @@ const FIELD_RES = 352;
 const WAKE_POINTS = 24;
 const RING_COUNT = 12;
 const HULL_PROFILE=HULL_SECTIONS.map(section=>`vec4(${section.map(value=>value.toFixed(4)).join(",")})`).join(",");
+export const HULL_WATER_MASK = `
+  uniform mat4 uHullFromWorld;
+  bool underDeck(vec3 world) {
+    const vec4 frames[${HULL_SECTIONS.length}] = vec4[](${HULL_PROFILE});
+    vec3 inside = (uHullFromWorld*vec4(world,1.)).xyz;
+    if (abs(inside.x) > .76 || inside.z < frames[0].x) return false;
+    for (int index=1; index<${HULL_SECTIONS.length}; ++index) {
+      vec4 next=frames[index];
+      if (inside.z >= next.x) continue;
+      vec4 previous=frames[index-1];
+      vec4 frame=mix(previous,next,(inside.z-previous.x)/(next.x-previous.x));
+      if (inside.y < frame.w || inside.y > frame.z) return false;
+      float crossSection=(frame.z-inside.y)/(frame.z-frame.w);
+      float hullWidth=frame.y-.008;
+      return inside.x*inside.x < hullWidth*hullWidth*(1.-crossSection*crossSection);
+    }
+    return false;
+  }
+`;
 const FULLSCREEN = `varying vec2 vUv;
 void main() { vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }`;
 
@@ -20,8 +39,6 @@ function screenPass(material: T.ShaderMaterial): T.Scene {
 }
 
 class WaveField {
-  private readonly res: number;
-  private readonly maxSteps: number;
   readonly texel: T.Vector2;
   private front: T.WebGLRenderTarget;
   private back: T.WebGLRenderTarget;
@@ -38,10 +55,8 @@ class WaveField {
   private readonly scene: T.Scene;
   private readonly camera = new T.Camera();
 
-  constructor(private readonly renderer: T.WebGLRenderer, bathymetry: T.Texture, softwareRasterizer = false) {
-    this.res = softwareRasterizer ? 128 : FIELD_RES;
-    this.maxSteps = softwareRasterizer ? 1 : 3;
-    this.texel = new T.Vector2(1 / this.res, 1 / this.res);
+  constructor(private readonly renderer: T.WebGLRenderer, bathymetry: T.Texture) {
+    this.texel = new T.Vector2(1 / FIELD_RES, 1 / FIELD_RES);
     this.front = this.createTarget();
     this.back = this.createTarget();
     this.uniforms = {
@@ -87,7 +102,7 @@ class WaveField {
   }
 
   private createTarget(): T.WebGLRenderTarget {
-    return new T.WebGLRenderTarget(this.res, this.res, {
+    return new T.WebGLRenderTarget(FIELD_RES, FIELD_RES, {
       type: T.HalfFloatType, depthBuffer: false,
       magFilter: T.LinearFilter, minFilter: T.LinearFilter,
     });
@@ -123,7 +138,7 @@ class WaveField {
 
   advance(dt: number): void {
     const oldTarget = this.renderer.getRenderTarget();
-    this.accumulated = Math.min(this.accumulated + dt, STEP * this.maxSteps);
+    this.accumulated = Math.min(this.accumulated + dt, STEP * 3);
     while (this.accumulated >= STEP) {
       this.uniforms.previous.value = this.front.texture;
       this.uniforms.count.value = this.dotCount;
@@ -172,7 +187,6 @@ const SURFACE_FRAGMENT = `
   uniform vec2 uTexel;
   uniform vec2 uNearFar;
   uniform vec4 uBoat;
-  uniform mat4 uHullFromWorld;
   uniform float uBoatSpeed;
   uniform float uAspect;
   uniform vec3 uLight;
@@ -211,22 +225,7 @@ const SURFACE_FRAGMENT = `
     return max(0.0,(distance-vClip.w)*metresPerViewUnit);
   }
 
-  bool underDeck(vec3 world) {
-    const vec4 frames[${HULL_SECTIONS.length}] = vec4[](${HULL_PROFILE});
-    vec3 inside = (uHullFromWorld*vec4(world,1.)).xyz;
-    if (abs(inside.x) > .76 || inside.z < frames[0].x) return false;
-    for (int index=1; index<${HULL_SECTIONS.length}; ++index) {
-      vec4 next=frames[index];
-      if (inside.z >= next.x) continue;
-      vec4 previous=frames[index-1];
-      vec4 frame=mix(previous,next,(inside.z-previous.x)/(next.x-previous.x));
-      if (inside.y < frame.w || inside.y > frame.z) return false;
-      float crossSection=(frame.z-inside.y)/(frame.z-frame.w);
-      float hullWidth=frame.y-.008;
-      return inside.x*inside.x < hullWidth*hullWidth*(1.-crossSection*crossSection);
-    }
-    return false;
-  }
+  ${HULL_WATER_MASK}
 
   vec2 trailFoam(vec2 p, float grain, float lace) {
     if (outside(p,uWakeBound)) return vec2(0.);
@@ -439,13 +438,12 @@ export class RiverSurface {
     private readonly renderer:T.WebGLRenderer,
     private readonly bed:T.Scene,
     scene:T.Scene,
-    private readonly softwareRasterizer = false,
   ) {
-    this.frameTarget = new T.WebGLRenderTarget(1,1,{type:T.HalfFloatType,samples:softwareRasterizer ? 0 : 2});
+    this.frameTarget = new T.WebGLRenderTarget(1,1,{type:T.HalfFloatType,samples:2});
     this.bloomUniforms.source.value = this.frameTarget.texture;
     this.finishUniforms.sceneColor.value = this.frameTarget.texture;
     const bathymetry = createBathymetry();
-    this.wave = new WaveField(renderer,bathymetry,softwareRasterizer);
+    this.wave = new WaveField(renderer,bathymetry);
     this.uniforms = {
       uHeight:{value:this.wave.texture}, uBed:{value:this.bedTarget.texture},
       uDepth:{value:this.bedTarget.depthTexture}, uBathymetry:{value:bathymetry}, uTexel:{value:this.wave.texel},
@@ -458,8 +456,7 @@ export class RiverSurface {
       uBoatSpeed:{value:0}, uAspect:{value:1},
       shallow:{value:new T.Color("#49a9c5")}, deep:{value:new T.Color("#246f98")}, sky:{value:new T.Color("#9ec8dc")},
     };
-    const waterSegs = softwareRasterizer ? 64 : 170;
-    const surface = new Reflector(new T.PlaneGeometry(142,142,waterSegs,waterSegs),{
+    const surface = new Reflector(new T.PlaneGeometry(142,142,170,170),{
       multisample:0, clipBias:.0015, textureWidth:1, textureHeight:1,
       shader:{
         name:"Reedlight water", vertexShader:SURFACE_VERTEX, fragmentShader:SURFACE_FRAGMENT,
@@ -511,12 +508,10 @@ export class RiverSurface {
 
   resize(width:number,height:number,ratio:number):void {
     const w = Math.max(1,Math.round(width*ratio)), h = Math.max(1,Math.round(height*ratio));
-    const bedScale = this.softwareRasterizer ? .5 : .79;
+    const bedScale = .79;
     this.bedTarget.setSize(Math.max(1,Math.round(w*bedScale)),Math.max(1,Math.round(h*bedScale)));
     this.frameTarget.setSize(w,h);
-    const mirrorScale = this.softwareRasterizer
-      ? Math.min(.25,320/Math.max(w,h))
-      : Math.min(.49,920/Math.max(w,h));
+    const mirrorScale = Math.min(.49,920/Math.max(w,h));
     this.surface.getRenderTarget().setSize(Math.max(1,Math.round(w*mirrorScale)),Math.max(1,Math.round(h*mirrorScale)));
     this.bloomTarget.setSize(Math.max(1,Math.round(w*.25)),Math.max(1,Math.round(h*.25)));
     this.bloomUniforms.stepUV.value.set(3.2/w,3.2/h);
@@ -582,8 +577,7 @@ export class RiverSurface {
     this.finishUniforms.focus.value.set(clamp(.5+.5*this.projected.x,.1,.9),clamp(.5+.5*this.projected.y,.14,.82));
     this.renderer.setRenderTarget(this.bedTarget);
     this.renderer.render(this.bed,camera);
-    const mirrorInterval = this.softwareRasterizer ? 8 : 2;
-    if (dt > 0 && this.frameNumber++ % mirrorInterval === 0) this.refreshMirror = true;
+    if (dt > 0 && this.frameNumber++ % 2 === 0) this.refreshMirror = true;
     this.renderer.setRenderTarget(this.frameTarget);
     this.renderer.render(scene,camera);
     this.renderer.setRenderTarget(this.bloomTarget);

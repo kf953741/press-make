@@ -7,8 +7,7 @@ export const FIELD_ORIGIN = `vec2(${WATER_CENTER.x.toFixed(1)}, ${WATER_CENTER.z
 export const FIELD_UV = `vec2 fieldUV(vec2 p) { return (p - ${FIELD_ORIGIN}) / ${FIELD_SIZE.toFixed(1)} + .5; }`;
 
 // Signed depth for the fixed riverbed. Moving fish and reeds only affect the refraction pass.
-export function createBathymetry(): T.DataTexture {
-  const size = 384;
+export function createBathymetry(size = 384): T.DataTexture {
   const depths = new Uint16Array(size * size);
   for (let row = 0; row < size; row++) {
     const z = WATER_CENTER.z + ((row + .5) / size - .5) * FIELD_SIZE;

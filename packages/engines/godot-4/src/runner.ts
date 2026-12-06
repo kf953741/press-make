@@ -1129,6 +1129,8 @@ export const PRESSMAKE_GODOT_WEB_BRIDGE_JS = `
             : Array.isArray(parsed.objects) ? parsed.objects : [];
           delete parsed.inspectorObjects;
           latestSnapshot = parsed;
+          // A browser frame may contain several Godot physics steps.
+          if (typeof window.__pmSampleNow === "function") window.__pmSampleNow();
           syncOverlayButtons();
           if (onSnapshot) onSnapshot();
         }

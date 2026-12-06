@@ -110,7 +110,7 @@ button.primary:disabled { opacity: .67; cursor: progress; }
   .parcels i { width: 7px; height: 10px; }
   #clock { font-size: 13px; padding-left: 7px; }
   .actions { gap: 4px; }
-  .actions button { min-width: 33px; min-height: 35px; }
+  .actions button { min-width: 36px; min-height: 36px; }
 }
 @media (max-width: 340px), (max-height: 340px) { #clock { display: none; } }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { transition: none !important; } }

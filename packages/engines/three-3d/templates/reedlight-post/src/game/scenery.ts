@@ -107,14 +107,13 @@ function illuminatedBed(uniforms:Uniforms,color:string,kind:"detail"|"sand"|"fis
   return material;
 }
 
-function light(scene: T.Scene, shadows: boolean, softwareRasterizer = false): T.DirectionalLight {
+function light(scene: T.Scene, shadows: boolean, intensity = shadows ? 2.65 : 1.48): T.DirectionalLight {
   scene.add(new T.HemisphereLight("#e5f5ff", "#629080", 1.65));
-  const sun = new T.DirectionalLight("#ffe4b0", shadows ? 2.65 : 1.48);
+  const sun = new T.DirectionalLight("#ffe4b0", intensity);
   sun.position.set(...SUN_OFFSET);
   sun.castShadow = shadows;
   if (shadows) {
-    const mapSize = softwareRasterizer ? 512 : 2048;
-    sun.shadow.mapSize.set(mapSize, mapSize);
+    sun.shadow.mapSize.set(2048, 2048);
     Object.assign(sun.shadow.camera, { left: -19, right: 19, top: 18, bottom: -18, near: .5, far: 55 });
     sun.shadow.bias = -.00023;
     sun.shadow.normalBias = .043;
@@ -132,8 +131,8 @@ function substrate(color:T.Color,x:number,z:number,y:number):T.Color {
     .lerp(moss,smooth(.11,.87,patch)*.35);
 }
 
-function riverbed(uniforms: Uniforms, softwareRasterizer = false): T.Mesh {
-  const segs = softwareRasterizer ? 64 : 174;
+function riverbed(uniforms: Uniforms): T.Mesh {
+  const segs = 174;
   const base = new T.PlaneGeometry(140, 140, segs, segs).rotateX(-Math.PI / 2);
   base.translate(WATER_CENTER.x,0,WATER_CENTER.z);
   const positions = base.getAttribute("position");
@@ -232,24 +231,26 @@ function softShadeTexture(): T.CanvasTexture {
   return texture;
 }
 
-function stones(land: T.Scene, bed: T.Scene, uniforms: Uniforms, rng: () => number): void {
+function stones(land: T.Scene, bed: T.Scene | null, uniforms: Uniforms, rng: () => number): void {
   const g = cobbleGeometry();
   const palettes = ["#8b9a83", "#e1ccab", "#c6ad96", "#a5c1a6", "#7f9492", "#b19480"].map((c) => new T.Color(c));
-  const under = new T.InstancedMesh(g, illuminatedBed(uniforms, "#f4faff"), SHORE.length*32);
-  const contact = new T.InstancedMesh(new T.PlaneGeometry(2,2).rotateX(-Math.PI/2),
-    new T.MeshBasicMaterial({map:softShadeTexture(),transparent:true,depthWrite:false,toneMapped:false}),under.count);
-  for (let i = 0; i < under.count; i++) {
-    const island = SHORE[i % SHORE.length]!;
-    const a = rng() * Math.PI * 2, radial = lerp(1.12, 1.78, rng());
-    const x = island.x + Math.cos(a)*island.rx*radial, z = island.z + Math.sin(a)*island.rz*radial;
-    const scale = .09 + rng() ** 3 * .88;
-    const ground = bottomAt(x,z);
-    const depth = lerp(.69,1.31,rng());
-    under.setMatrixAt(i, pose(x, ground + .09, z, a, scale, scale * .47, scale * depth));
-    contact.setMatrixAt(i,pose(x+.25*scale,ground-.083,z-.12*scale,a,1.33*scale,1,1.30*scale*depth));
-    under.setColorAt(i, palettes[i % palettes.length]!);
+  if (bed) {
+    const under = new T.InstancedMesh(g, illuminatedBed(uniforms, "#f4faff"), SHORE.length*32);
+    const contact = new T.InstancedMesh(new T.PlaneGeometry(2,2).rotateX(-Math.PI/2),
+      new T.MeshBasicMaterial({map:softShadeTexture(),transparent:true,depthWrite:false,toneMapped:false}),under.count);
+    for (let i = 0; i < under.count; i++) {
+      const island = SHORE[i % SHORE.length]!;
+      const a = rng() * Math.PI * 2, radial = lerp(1.12, 1.78, rng());
+      const x = island.x + Math.cos(a)*island.rx*radial, z = island.z + Math.sin(a)*island.rz*radial;
+      const scale = .09 + rng() ** 3 * .88;
+      const ground = bottomAt(x,z);
+      const depth = lerp(.69,1.31,rng());
+      under.setMatrixAt(i, pose(x, ground + .09, z, a, scale, scale * .47, scale * depth));
+      contact.setMatrixAt(i,pose(x+.25*scale,ground-.083,z-.12*scale,a,1.33*scale,1,1.30*scale*depth));
+      under.setColorAt(i, palettes[i % palettes.length]!);
+    }
+    bed.add(under,contact);
   }
-  bed.add(under,contact);
   const dry = new T.InstancedMesh(g, new T.MeshStandardMaterial({ color: "#ece3ce", roughness: .86 }), SHORE.length*6);
   for (let i = 0; i < dry.count; i++) {
     const island = SHORE[i % SHORE.length]!;
@@ -639,48 +640,53 @@ function fishSchool(bed:T.Scene,rng:()=>number,uniforms:Uniforms) {
   };
 }
 
-export function buildRiver(scene: T.Scene, bed: T.Scene, opts?: { softwareRasterizer?: boolean }) {
-  const softwareRasterizer = Boolean(opts?.softwareRasterizer);
+export function buildRiver(scene: T.Scene, bed: T.Scene | null) {
   const uniforms = { time: { value: 0 }, glow: { value: 1 } };
   const rng = randomStream(1208);
   scene.background = new T.Color("#538d87");
-  bed.background = new T.Color("#4a7890");
-  const sun=light(scene,true,softwareRasterizer);
-  light(bed,false,softwareRasterizer);
-  bed.add(riverbed(uniforms,softwareRasterizer));
-  const wetBanks=illuminatedBed(uniforms,"#ffffff","sand");
-  wetBanks.side=T.DoubleSide;
+  const sun=light(scene,bed !== null,2.65);
+  const wetBanks=bed ? illuminatedBed(uniforms,"#ffffff","sand") : null;
+  if (bed && wetBanks) {
+    bed.background = new T.Color("#4a7890");
+    light(bed,false);
+    bed.add(riverbed(uniforms));
+    wetBanks.side=T.DoubleSide;
+  }
   for(const island of SHORE){
     const bank=islandMesh(island);
-    const submerged=new T.Mesh(bank.geometry,wetBanks);
-    submerged.position.copy(bank.position);
     scene.add(bank);
-    bed.add(submerged);
+    if (bed && wetBanks) {
+      const submerged=new T.Mesh(bank.geometry,wetBanks);
+      submerged.position.copy(bank.position);
+      bed.add(submerged);
+    }
   }
   buildFences(scene);
   stones(scene,bed,uniforms,rng);
   weatheredBank(scene,rng);
   shorelineGrowth(scene,rng,uniforms);
   bankShrubs(scene,rng);
-  underwaterGarden(bed,rng,uniforms);
-  const leaves=illuminatedBed(uniforms,"#e0ebcc","plants");
-  leaves.side=T.DoubleSide;
-  const driftwood=illuminatedBed(uniforms,"#6c5037");
-  driftwood.side=T.DoubleSide;
-  addRiverbedDetails(bed,cobbleGeometry(),{
-    pebble:illuminatedBed(uniforms,"#eee6cf"),
-    leaves,
-    shell:illuminatedBed(uniforms,"#fff3dc","sand"),
-    wood:driftwood,
-    shade:new T.MeshBasicMaterial({map:softShadeTexture(),transparent:true,depthWrite:false,toneMapped:false}),
-  });
+  if (bed) {
+    underwaterGarden(bed,rng,uniforms);
+    const leaves=illuminatedBed(uniforms,"#e0ebcc","plants");
+    leaves.side=T.DoubleSide;
+    const driftwood=illuminatedBed(uniforms,"#6c5037");
+    driftwood.side=T.DoubleSide;
+    addRiverbedDetails(bed,cobbleGeometry(),{
+      pebble:illuminatedBed(uniforms,"#eee6cf"),
+      leaves,
+      shell:illuminatedBed(uniforms,"#fff3dc","sand"),
+      wood:driftwood,
+      shade:new T.MeshBasicMaterial({map:softShadeTexture(),transparent:true,depthWrite:false,toneMapped:false}),
+    });
+  }
   const timber=wood(false), rail=wood(true);
   makeBerth(scene,timber,rail);
   const markers=RIDER_STOPS.map((post,index)=>marker(scene,post,index,timber));
-  const fish=fishSchool(bed,rng,uniforms);
+  const fish=bed ? fishSchool(bed,rng,uniforms) : null;
   return {
     markers, timber, rail,
-    reset: fish.reset,
+    reset() { fish?.reset(); },
     update(seconds:number,pile:Pile,glow:number,boat:Pose,dt:number) {
       uniforms.time.value=seconds;
       uniforms.glow.value=glow;
@@ -694,7 +700,7 @@ export function buildRiver(scene: T.Scene, bed: T.Scene, opts?: { softwareRaster
         torus.scale.setScalar(1+ .12*(.5+.5*Math.sin(seconds*2.8+index)));
         torus.material.opacity=.51+.18*Math.sin(seconds*2.8+index);
       });
-      fish.update(seconds,dt,boat);
+      fish?.update(seconds,dt,boat);
     },
   };
 }

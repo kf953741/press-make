@@ -1322,21 +1322,29 @@ export class PlaywrightPlaytestRunner {
               violations: [...inputDrained.violations, ...drained.violations],
             };
           } else if (vp.hasTouch) {
+            const touchForward = page.locator('[data-pm-action="move-forward"], #touch-forward').first();
             const touchBoost = page.locator("#touch-boost");
             const touchRight = page.locator("#touch-right");
             const startTick = snapInputStart?.tick ?? 1;
             let sentCanonicalTouch = false;
+            if (await touchForward.isVisible()) {
+              sentCanonicalTouch = true;
+              const selector = await touchForward.getAttribute("data-pm-action") === "move-forward"
+                ? '[data-pm-action="move-forward"]' : "#touch-forward";
+              trace.push({ tick: startTick, action: "click_selector", selector });
+              await nativeTouchHoldForTicks(inputContext, page, touchForward, 28, 3500);
+            }
             if ((await touchBoost.count()) > 0 && (await touchBoost.isVisible())) {
               sentCanonicalTouch = true;
               trace.push({ tick: startTick, action: "click_selector", selector: "#touch-boost" });
-              await nativeTouchHoldUntilTick(inputContext, page, touchBoost.first(), startTick + 10, 2200);
+              await nativeTouchHoldForTicks(inputContext, page, touchBoost.first(), 10, 2200);
             }
             const midSnapRes = await readSnapshotSafe(page);
             const midTick = midSnapRes.ok ? midSnapRes.snapshot.tick : startTick + 10;
             if ((await touchRight.count()) > 0 && (await touchRight.isVisible())) {
               sentCanonicalTouch = true;
               trace.push({ tick: midTick, action: "click_selector", selector: "#touch-right" });
-              await nativeTouchHoldUntilTick(inputContext, page, touchRight.first(), midTick + 14, 2500);
+              await nativeTouchHoldForTicks(inputContext, page, touchRight.first(), 14, 2500);
             }
             if (!sentCanonicalTouch) {
               // Blank-project / custom games often name mobile D-pad buttons or canvas drag differently.
@@ -1345,7 +1353,7 @@ export class PlaywrightPlaytestRunner {
               const genericTouch = await findGenericMobileTouchTarget(page);
               if (genericTouch) {
                 trace.push({ tick: startTick, action: "click_selector", selector: genericTouch.selectorLabel });
-                await nativeTouchHoldUntilTick(inputContext, page, genericTouch.locator, startTick + 18, 2800);
+                await nativeTouchHoldForTicks(inputContext, page, genericTouch.locator, 18, 2800);
               }
               const afterBtnSnap = await readSnapshotSafe(page);
               const movedAfterBtn =
@@ -1450,7 +1458,7 @@ export class PlaywrightPlaytestRunner {
             await page.keyboard.down("ArrowRight");
             try {
               const delivery = await page.evaluate<InputDeliveryBoundary | null>(IN_PAGE_READ_INPUT_DELIVERY_FN);
-              await waitForRecordedTick(page, actionRecordingEndTick(snapInputStart?.tick ?? 0, delivery?.tick), 3500);
+              await waitForRecordedTick(page, actionRecordingEndTick(snapInputStart?.tick ?? 0, delivery?.tick, 24), 3500);
             } finally {
               await page.keyboard.up("ArrowRight").catch(() => {});
               await page.keyboard.up("Space").catch(() => {});
@@ -1532,13 +1540,16 @@ export class PlaywrightPlaytestRunner {
         passed: inputCheck.ok,
         ...(capturedAction ? { screenshotPath: frameAction } : {}),
         ...(snapInputEnd ? { tick: snapInputEnd.tick } : {}),
-        ...(inputCheck.reason ? { message: inputCheck.reason } : {}),
+        ...((inputCheck.reason ?? inputCheck.detail) ? { message: inputCheck.reason ?? inputCheck.detail } : {}),
       });
 
       // Phase C: Trigger REAL restart after non-trivial progress & verify clean reset + post-restart determinism!
+      let snapBeforeRestart = snapInputEnd;
       if (startOk && hookDetected && !inputInteractionError) {
         try {
-          const preRestartTick = snapInputEnd?.tick ?? 26;
+          const before = await readSnapshotSafe(page);
+          if (before.ok) snapBeforeRestart = before.snapshot;
+          const preRestartTick = snapBeforeRestart?.tick ?? 26;
           await page.evaluate(IN_PAGE_CLEAR_RECORDER_FN);
           await triggerRealRestart(inputContext, page, vp.hasTouch, trace, preRestartTick);
           const waitForReset = (timeout: number) =>
@@ -1637,7 +1648,7 @@ export class PlaywrightPlaytestRunner {
         ? { ok: false, reason: `Restart interaction failed: ${finalRestartError}` }
         : evaluateRestartCleanliness(
             snapInputStart,
-            snapInputEnd,
+            snapBeforeRestart,
             snapAfterRestart,
             ctrlDrained.points,
             postRestartDrained,
@@ -1653,7 +1664,7 @@ export class PlaywrightPlaytestRunner {
         passed: restartCheck.ok,
         ...(capturedRestart ? { screenshotPath: frameRestart } : {}),
         ...(snapAfterRestart ? { tick: snapAfterRestart.tick } : {}),
-        ...(restartCheck.reason ? { message: restartCheck.reason } : {}),
+        ...((restartCheck.reason ?? restartCheck.detail) ? { message: restartCheck.reason ?? restartCheck.detail } : {}),
       });
 
       quality = await collectViewportQuality({
@@ -2246,11 +2257,11 @@ async function nativeTouchTap(
   await nativeTouchTapAt(context, page, x, y);
 }
 
-async function nativeTouchHoldUntilTick(
+async function nativeTouchHoldForTicks(
   context: BrowserContext,
   page: Page,
   locator: Locator,
-  targetTick: number,
+  heldTicks: number,
   maxMs: number,
 ): Promise<void> {
   const box = await locator.boundingBox({ timeout: 12_000 });
@@ -2263,19 +2274,23 @@ async function nativeTouchHoldUntilTick(
       type: "touchStart",
       touchPoints: [{ x, y, radiusX: 14, radiusY: 14, force: 1, id: 1 }],
     });
-    const minHoldEnd = Date.now() + 180;
-    const deadline = Date.now() + maxMs;
-    while (Date.now() < deadline) {
-      const snap = await readSnapshotSafe(page);
-      if (snap.ok && snap.snapshot.tick >= targetTick && Date.now() >= minHoldEnd) {
-        break;
+    try {
+      // Hit testing and CDP scheduling may consume many ticks before the touch starts.
+      // Measure the hold from a snapshot taken after dispatch.
+      const started = await readSnapshotSafe(page);
+      const minHoldEnd = Date.now() + 180;
+      const deadline = Date.now() + maxMs;
+      while (Date.now() < deadline) {
+        const snap = await readSnapshotSafe(page);
+        if (snap.ok && Date.now() >= minHoldEnd && (
+          snap.snapshot.phase !== "playing" ||
+          (started.ok && snap.snapshot.tick >= started.snapshot.tick + heldTicks)
+        )) break;
+        await page.waitForTimeout(25);
       }
-      await page.waitForTimeout(25);
+    } finally {
+      await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
     }
-    await cdp.send("Input.dispatchTouchEvent", {
-      type: "touchEnd",
-      touchPoints: [],
-    });
   } finally {
     await cdp.detach().catch(() => {});
   }

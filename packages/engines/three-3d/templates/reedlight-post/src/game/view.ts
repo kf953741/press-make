@@ -7,6 +7,7 @@ import { PIER, SHORE, WATER_LEVEL, inWater } from "./river.ts";
 import { traceFenceLines } from "./fences.ts";
 import { RIDER_STOPS, type RiderMode } from "./stack.ts";
 import { RiverSurface } from "./water.ts";
+import { SoftwareRiverSurface } from "./software-water.ts";
 
 export interface ObjectRef {
   sceneId: string;
@@ -35,7 +36,7 @@ function isSoftwareWebGlContext(context: WebGL2RenderingContext): boolean {
   }
 }
 
-function spray(scene:T.Scene,water:RiverSurface) {
+function spray(scene:T.Scene,water:RiverSurface | SoftwareRiverSurface) {
   const size=76;
   const drops=new T.InstancedMesh(new T.SphereGeometry(1,8,6),new T.MeshPhysicalMaterial({
     color:"#def4ef",roughness:.22,metalness:.09,clearcoat:.85,clearcoatRoughness:.17,
@@ -180,24 +181,27 @@ function environment(renderer: T.WebGLRenderer): T.WebGLRenderTarget {
 export function createView(stage: HTMLElement): View {
   const canvas=document.createElement("canvas");
   const context=canvas.getContext("webgl2",{ alpha:false, antialias:false, powerPreference:"high-performance" });
-  if(!context || !context.getExtension("EXT_color_buffer_float")) return canvasFallback(stage,document.createElement("canvas"));
+  if(!context) return canvasFallback(stage,document.createElement("canvas"));
   const softwareRasterizer=isSoftwareWebGlContext(context);
+  if(!softwareRasterizer && !context.getExtension("EXT_color_buffer_float")) return canvasFallback(stage,document.createElement("canvas"));
   const renderer=new T.WebGLRenderer({canvas,context,alpha:false,antialias:false,powerPreference:"high-performance"});
   renderer.toneMapping=T.ACESFilmicToneMapping;
   renderer.toneMappingExposure=1.035;
-  renderer.shadowMap.enabled=true;
-  renderer.shadowMap.type=softwareRasterizer ? T.BasicShadowMap : T.PCFSoftShadowMap;
+  renderer.shadowMap.enabled=!softwareRasterizer;
+  renderer.shadowMap.type=T.PCFSoftShadowMap;
   canvas.setAttribute("aria-label","苇灯邮航三维水面");
   stage.append(canvas);
 
   const scene=new T.Scene(), bed=new T.Scene();
-  const scenery=buildRiver(scene,bed,{softwareRasterizer});
-  const reflection=environment(renderer);
-  scene.environment=reflection.texture;
-  scene.environmentIntensity=.57;
-  const water=new RiverSurface(renderer,bed,scene,softwareRasterizer);
+  const scenery=buildRiver(scene,softwareRasterizer ? null : bed);
+  const reflection=softwareRasterizer ? null : environment(renderer);
+  if (reflection) {
+    scene.environment=reflection.texture;
+    scene.environmentIntensity=.57;
+  }
+  const water=softwareRasterizer ? new SoftwareRiverSurface(renderer,scene) : new RiverSurface(renderer,bed,scene);
   const skiff=buildSkiff(scene,scenery.timber,scenery.rail);
-  const capys=createCapys(scene,skiff.deck,skiff.pilot);
+  const capys=createCapys(scene,skiff.deck,skiff.pilot,softwareRasterizer);
   const splashes=spray(scene,water);
   const camera=new T.PerspectiveCamera(38,1,.15,100);
   const position=new T.Vector3(), aim=new T.Vector3(), next=new T.Vector3(), look=new T.Vector3();
@@ -213,7 +217,7 @@ export function createView(stage: HTMLElement): View {
     const dpr=softwareRasterizer ? .5 : Math.min(window.devicePixelRatio||1, camera.aspect<.77?1.45:1.55);
     renderer.setPixelRatio(dpr);
     renderer.setSize(width,height,false);
-    water.resize(width,height,dpr);
+    if (water instanceof RiverSurface) water.resize(width,height,dpr);
     fresh=true;
   }
   window.addEventListener("resize",resize);
@@ -238,7 +242,7 @@ export function createView(stage: HTMLElement): View {
     dispose(){
       window.removeEventListener("resize",resize);
       water.dispose();
-      reflection.dispose();
+      reflection?.dispose();
       renderer.dispose();
     },
     objects(run) {
@@ -315,7 +319,11 @@ export function createView(stage: HTMLElement): View {
         sinceIdle=0;
       }
       skiff.deck.updateWorldMatrix(true,false);
-      water.render(scene,camera,pose,skiff.deck.matrixWorld,seconds,motion,tuning.waves,.62+passengers*.26);
+      if (water instanceof SoftwareRiverSurface) {
+        water.render(scene,camera,pose,skiff.deck.matrixWorld,seconds,tuning.waves,tuning.glow);
+      } else {
+        water.render(scene,camera,pose,skiff.deck.matrixWorld,seconds,motion,tuning.waves,.62+passengers*.26);
+      }
     },
   };
 }

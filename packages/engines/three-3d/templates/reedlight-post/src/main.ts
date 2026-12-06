@@ -1,3 +1,4 @@
+import { samplePlaytestSimulationTick } from "@pressmake/game-sdk";
 import config from "./config.json";
 import { SCENE, STEP, clamp, createRun, lerp, tickRun, type Drive, type Phase, type Pose, type Tuning } from "./game/state.ts";
 import { BERTH } from "./game/river.ts";
@@ -38,6 +39,10 @@ let causticOn = true;
 let automatic = true;
 let accumulator = 0;
 let audio: AudioContext | null = null;
+let audioOutput: AnalyserNode | null = null;
+const audioSamples = new Float32Array(1024);
+let audioCueCount = 0;
+let nextStrokeTick = 0;
 let shownPhase: Phase | null = null;
 let shownCargo = -1;
 let updateAfter = 0;
@@ -45,8 +50,8 @@ void view.ready.then(() => { startButton.disabled = false; }).catch(() => {
   find("welcome-note").textContent = "小水豚模型还没加载好。请重新打开这一版试玩。";
 });
 
-function cue(notes: readonly number[]): void {
-  if (!audio || audio.state !== "running") return;
+function cue(notes: readonly number[], volume = .105, duration = .24): boolean {
+  if (!audio || !audioOutput || audio.state !== "running") return false;
   for (let i = 0; i < notes.length; i++) {
     const source = audio.createOscillator();
     const gain = audio.createGain();
@@ -54,18 +59,25 @@ function cue(notes: readonly number[]): void {
     source.type = "sine";
     source.frequency.value = notes[i]!;
     gain.gain.setValueAtTime(.0001, start);
-    gain.gain.exponentialRampToValueAtTime(.105 / (i + 1), start + .016);
-    gain.gain.exponentialRampToValueAtTime(.0001, start + .23);
+    gain.gain.exponentialRampToValueAtTime(volume / (i + 1), start + .016);
+    gain.gain.exponentialRampToValueAtTime(.0001, start + duration - .01);
     source.connect(gain);
-    gain.connect(audio.destination);
+    gain.connect(audioOutput);
     source.start(start);
-    source.stop(start + .24);
+    source.stop(start + duration);
   }
+  audioCueCount += 1;
+  return true;
 }
 
 function enableAudio(): void {
   if (!window.AudioContext) return;
-  audio ??= new AudioContext();
+  if (!audio) {
+    audio = new AudioContext();
+    audioOutput = audio.createAnalyser();
+    audioOutput.fftSize = audioSamples.length;
+    audioOutput.connect(audio.destination);
+  }
   void audio.resume().catch(() => {});
 }
 
@@ -144,6 +156,7 @@ function restart(start?: Start | number, play = true) {
   accumulator = 0;
   updateAfter = 0;
   alertUntil = 0;
+  nextStrokeTick = 0;
   toast.textContent = "";
   view.reset();
   clearControls();
@@ -219,6 +232,9 @@ function step(input: Drive): void {
   const rescued = run.pile.recoveries;
   Object.assign(previous, run);
   tickRun(run,input,base);
+  if (input.gas !== 0 && run.tick >= nextStrokeTick && cue([196, 246.94], .075, .23)) {
+    nextStrokeTick = run.tick + 31;
+  }
   if (run.pile.drops > dropped) {
     toast.textContent = "有水豚落水了，掉头接它！";
     alertUntil = run.tick + 152;
@@ -241,6 +257,7 @@ function step(input: Drive): void {
     alertUntil = run.tick + 100;
   }
   if (run.phase === "cleared") { cue([523.25,659.26,783.99,1046.5]); clearControls(); }
+  samplePlaytestSimulationTick();
 }
 
 function stackSway(): number {
@@ -254,6 +271,11 @@ function snapshot() {
   const packed = run.pile.order.length;
   const top = run.pile.riders[run.pile.order.at(-1) ?? -1];
   const swimmers = run.pile.riders.filter((rider) => rider.mode === "swimming");
+  let audioOutputPeak = 0;
+  if (audio?.state === "running" && audioOutput) {
+    audioOutput.getFloatTimeDomainData(audioSamples);
+    for (const sample of audioSamples) audioOutputPeak = Math.max(audioOutputPeak, Math.abs(sample));
+  }
   return {
     schemaVersion: 1 as const, phase: run.phase, sceneId: run.sceneId, seed: run.seed, tick: run.tick,
     metrics: { playerX: run.x*48, playerY: run.z*48, hull: 100, maxHull: 100, boostCharge: 1, upgradeCount: 0,
@@ -261,7 +283,9 @@ function snapshot() {
       topOffset: Math.abs((top?.x ?? DECK_PILE.x)-DECK_PILE.x), topRoll: top?.roll ?? 0, topHeight: top?.y ?? 0,
       drops: run.pile.drops, recoveries: run.pile.recoveries, swimming: swimmers.length, fenceContacts: run.fenceContacts,
       swimmerX: swimmers[0]?.x ?? 0, swimmerZ: swimmers[0]?.z ?? 0,
-      speed: run.speed, yaw: run.yaw, timeSeconds: run.tick*STEP, renderer: view.renderer },
+      speed: run.speed, yaw: run.yaw, timeSeconds: run.tick*STEP, renderer: view.renderer,
+      audioContextState: audio?.state ?? "unavailable", audioUnlocked: audio?.state === "running",
+      audioMuted: false, audioCueCount, audioOutputPeak },
     recentEvents: [...run.events], objects: view.objects(run),
   };
 }
@@ -278,6 +302,7 @@ function applyConfigPatch(patch: Record<string, unknown>) {
 
 const hook = {
   schemaVersion: 1,
+  isReady: () => !startButton.disabled,
   getSnapshot: snapshot,
   getState: snapshot,
   restart,
@@ -317,6 +342,7 @@ window.addEventListener("pagehide", event => {
   if (event.persisted) return;
   cancelAnimationFrame(animation);
   cleanupBridge();
+  void audio?.close().catch(() => {});
   view.dispose();
 });
 

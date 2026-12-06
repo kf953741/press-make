@@ -293,6 +293,32 @@ describe("M9 — Multi-Genre Curated Playable Template Gallery", () => {
         expect(evidence.verificationLevel).toBe("gameplay_verified");
         expect(failures).toEqual([]);
 
+        if (target.skeletonId === "reedlight-post") {
+          if (process.platform === "linux" && process.env.CI === "true" && process.env.PRESSMAKE_REQUIRE_HARDWARE_3D !== "1") {
+            expect(evidence.environments).toEqual(["desktop", "mobile"].map(viewportId => expect.objectContaining({
+              viewportId, renderMode: "software", gameplayCanvasBackend: "webgl2",
+              gpuRenderer: expect.stringMatching(/swiftshader/i),
+            })));
+          }
+          for (const viewportId of ["desktop", "mobile"]) {
+            const assertion = (id: string) => evidence.assertions.find(a => a.viewportId === viewportId && a.id === id);
+            const movement = assertion("real_input_moves_player");
+            const restart = assertion("restart_resets_state_cleanly");
+            for (const result of [movement, restart]) {
+              expect(result?.passed).toBe(true);
+              const matches = /matchedDistinct=(\d+)/.exec(result?.message ?? "");
+              expect(Number(matches?.[1])).toBeGreaterThanOrEqual(2);
+            }
+            const distance = /movedDist=([\d.]+)/.exec(restart?.message ?? "");
+            expect(Number(distance?.[1])).toBeGreaterThan(20);
+          }
+          const check = (id: string) => evidence.qualityAssessment?.checks.find(c => c.id === id);
+          expect(check("visual_non_graybox_variance")).toMatchObject({ required: true, passed: true });
+          const audio = check("audio_responsiveness");
+          expect(audio).toMatchObject({ required: true, passed: true });
+          expect(audio?.detail.match(/hostAudioVerified=true/g)).toHaveLength(2);
+        }
+
         if (target.skeletonId === "sand-kite-rescue") await exerciseSandFallback(sealed);
         if (target.skeletonId === "pixel-dash") await exercisePixelDashControls(sealed);
 

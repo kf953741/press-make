@@ -34,6 +34,7 @@ describe("Layer 3 — Unified Archetype Catalog & One-Sentence Prompt Router", (
 
     const river = routePromptToArchetype("划船在河上接小动物送到上游的治愈 3D 游戏");
     expect(river.skeletonId).toBe("reedlight-post");
+    expect(river.runtimePackages).toContain("@pressmake/game-sdk");
 
     const ad = routePromptToArchetype("做一个 9:16 竖屏单指滑动试玩广告跑酷");
     expect(ad.engineId).toBe("phaser-2d");

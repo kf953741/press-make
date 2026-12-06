@@ -178,8 +178,8 @@ export function canvasTouchDragTrace(tick: number, drag: CanvasTouchDrag, width:
 }
 
 
-export function actionRecordingEndTick(startTick: number, deliveryTick?: number): number {
-  return Math.max(28, Math.max(startTick, deliveryTick ?? 0) + 18);
+export function actionRecordingEndTick(startTick: number, deliveryTick?: number, responseTicks = 18): number {
+  return Math.max(28, Math.max(startTick, deliveryTick ?? 0) + responseTicks);
 }
 
 function appendedEvents(before: readonly string[], after: readonly string[]): readonly string[] {
@@ -443,7 +443,7 @@ export function evaluateSameTickDifferential(
   snapInputStart: GameSnapshot | null,
   inputDelivery: InputDeliveryBoundary | null,
   gameplayMode: GameplayVerificationMode = "action",
-): { ok: boolean; reason?: string } {
+): { ok: boolean; reason?: string; detail?: string } {
   const allViolations = [...ctrl.violations, ...input.violations];
   if (allViolations.length > 0) {
     return {
@@ -702,7 +702,7 @@ export function evaluateSameTickDifferential(
   }
 
   if (bestDx >= 8 || bestDy >= 14 || bestDBoost >= 0.08 || inputBoostEvent) {
-    return { ok: true };
+    return { ok: true, detail: `matchedDistinct=${matchedTickSet.size}, maxDx=${bestDx.toFixed(2)}, maxDy=${bestDy.toFixed(2)}` };
   }
 
   return {
@@ -720,7 +720,7 @@ export function evaluateRestartCleanliness(
   expectedSeed: number,
   expectedSceneId: string,
   gameplayMode: GameplayVerificationMode = "action",
-): { ok: boolean; reason?: string } {
+): { ok: boolean; reason?: string; detail?: string } {
   if (postRestartDrained.violations.length > 0) {
     return {
       ok: false,
@@ -960,7 +960,7 @@ export function evaluateRestartCleanliness(
     };
   }
 
-  return { ok: true };
+  return { ok: true, detail: `beforeTick=${inEnd.tick}, movedDist=${movedDist.toFixed(2)}, matchedDistinct=${matchedPostRestartTicks.size}` };
 }
 
 /**

@@ -29,13 +29,13 @@
       <div class="actions">
         <button id="glow" type="button" aria-label="水底焦散" aria-pressed="true">焦散</button>
         <button id="pause" type="button" aria-label="暂停">Ⅱ</button>
-        <button id="restart" type="button" aria-label="重开邮航">↻</button>
+        <button id="restart" data-pm-action="restart" type="button" aria-label="重开邮航">↻</button>
       </div>
       <div class="toast" id="toast" role="status"></div>
       <p class="keys">↑／空格　划桨 <span>← →　转向</span> ↓　倒划</p>
       <div class="touch-pad" id="touch-pad">
         <div class="paddles" role="group" aria-label="前进和后退">
-          <button id="touch-boost" data-move="gas" type="button">前进</button>
+          <button id="touch-forward" data-pm-action="move-forward" data-move="gas" type="button">前进</button>
           <button id="touch-reverse" data-move="reverse" type="button">后退</button>
         </div>
         <div class="rudder" role="group" aria-label="转向">

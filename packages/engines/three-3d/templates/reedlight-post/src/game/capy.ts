@@ -26,7 +26,7 @@ function brushedFur(material: T.MeshStandardMaterial, tint: string): T.MeshPhysi
   return coat;
 }
 
-function decorate(prototype: T.Group, scarf: string, fur: string) {
+function decorate(prototype: T.Group, scarf: string, fur: string, softwareRasterizer: boolean) {
   const body = prototype.clone(true) as T.Group;
   const materials = new Map<T.Material, T.Material>();
   const eyes: T.Mesh[] = [];
@@ -37,7 +37,11 @@ function decorate(prototype: T.Group, scarf: string, fur: string) {
     let material = materials.get(source);
     if (!material) {
       const custom = source.clone();
-      if (source.name === "Sculpted Fur") material = brushedFur(source,fur);
+      if (source.name === "Sculpted Fur") {
+        material = softwareRasterizer
+          ? new T.MeshLambertMaterial({ color: fur, vertexColors: source.vertexColors })
+          : brushedFur(source,fur);
+      }
       else {
         if (source.name === "Linen Bandana") custom.color.set(scarf);
         if (source.name === "Bandana Stitch") custom.color.set("#eed7ab");
@@ -59,7 +63,7 @@ interface VisualRider {
   mode: RiderMode | null;
 }
 
-export function createCapys(scene: T.Scene, deck: T.Group, pilot: T.Group) {
+export function createCapys(scene: T.Scene, deck: T.Group, pilot: T.Group, softwareRasterizer: boolean) {
   const riders: VisualRider[] = [];
   let driver: ReturnType<typeof decorate> | undefined;
   const target = new T.Vector3();
@@ -68,11 +72,11 @@ export function createCapys(scene: T.Scene, deck: T.Group, pilot: T.Group) {
 
   const ready = new GLTFLoader().loadAsync(`./${modelPath}`).then(({ scene: character }) => {
     character.name = "Reedlight capybara";
-    driver = decorate(character, "#42837a", "#ffe7c4");
+    driver = decorate(character, "#42837a", "#ffe7c4", softwareRasterizer);
     driver.body.scale.setScalar(.67);
     pilot.add(driver.body);
     RIDER_STOPS.forEach((rider, id) => {
-      const { body, eyes } = decorate(character,rider.tint,rider.coat);
+      const { body, eyes } = decorate(character,rider.tint,rider.coat,softwareRasterizer);
       const root = new T.Group();
       root.name = rider.name;
       root.add(body);

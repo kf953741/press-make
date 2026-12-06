@@ -221,7 +221,7 @@ export const CANONICAL_TEMPLATE_CATALOG: readonly CanonicalTemplateSpec[] = [
       "增加黄昏场景，让码头灯笼点亮，并在水面留下暖色倒影",
       "为水豚设计不同的性格和重量，让接客顺序影响堆叠与转弯",
     ],
-    runtimePackages: ["three", "@pressmake/three-runtime"],
+    runtimePackages: ["three", "@pressmake/game-sdk", "@pressmake/three-runtime"],
     recommendedSkills: ["game-studio", "three-3d-creator", "3d-asset-pipeline", "game-playtest-qa"],
     coreVerbs: ["row", "balance", "pickup", "deliver"],
     cameraStyle: "3rd-person river follow",

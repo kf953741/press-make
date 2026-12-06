@@ -995,7 +995,7 @@ describe("@pressmake/engine-godot-4 — cross-platform discovery, HTTP Range 17M
         getTouchMask(): number;
         setTouchControlsVisible(visible: boolean | null): void;
       };
-      return { bridge, byId };
+      return { bridge, byId, win };
     };
 
     // 2. Touch viewport + default arcade config: hidden on menu (display:none), visible on playing
@@ -1010,6 +1010,14 @@ describe("@pressmake/engine-godot-4 — cross-platform discovery, HTTP Range 17M
     arcade.bridge.publishSnapshot(JSON.stringify({ phase: "playing", tick: 2 }));
     expect(arcadeTouch.hidden).toBe(false);
     expect(arcadeTouch.style.display).toBe("flex");
+
+    const sampledTicks: number[] = [];
+    const hook = arcade.win.__PRESSMAKE__ as { getSnapshot(): { tick: number } };
+    arcade.win.__pmSampleNow = () => sampledTicks.push(hook.getSnapshot().tick);
+    // Two physics updates can arrive between successive browser frames.
+    arcade.bridge.publishSnapshot(JSON.stringify({ phase: "playing", tick: 3 }));
+    arcade.bridge.publishSnapshot(JSON.stringify({ phase: "playing", tick: 4 }));
+    expect(sampledTicks).toEqual([3, 4]);
 
     // Runtime bridge toggle hides controls and clears active touchMask
     arcade.byId.get("touch-right")!.dispatch("pointerdown");
