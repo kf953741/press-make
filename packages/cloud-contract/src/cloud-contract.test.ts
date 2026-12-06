@@ -196,7 +196,7 @@ describe("@pressmake/cloud-contract origin, routing, cookie, iframe & CSP policy
     expect(cfg.sandboxHostPattern).toBe(DEFAULT_SANDBOX_HOST_PATTERN);
     expect(deriveCloudflareWorkerRoutes(cfg)).toEqual({
       portalRoute: "play.bigsmart.cc/*",
-      sandboxRoute: "g-*.bigsmart.cc/*",
+      sandboxRoute: "*.bigsmart.cc/*",
       universalSslPattern: "*.bigsmart.cc",
     });
 
@@ -652,6 +652,10 @@ describe("@pressmake/cloud-contract API validators", () => {
     expect(
       validateReleaseMetadataInput({ title: "x", visibility: "private" }),
     ).toMatchObject({ ok: false, error: { code: "INVALID_REQUEST" } });
+    const secretMetadata = { title: "Game", description: 'CLOUDFLARE_API_TOKEN="syntheticTestSecret012345"' };
+    expect(validateReleaseMetadataInput(secretMetadata)).toMatchObject({ ok: false, error: { code: "SECRET_CONTENT_BLOCKED" } });
+    expect(validateUpdateReleaseRequest(secretMetadata)).toMatchObject({ ok: false, error: { code: "SECRET_CONTENT_BLOCKED" } });
+    expect(validateSafeRelativeArtifactPath("api/v1/game.html")).toMatchObject({ ok: false, error: { code: "PATH_UNSAFE" } });
 
     const feedQ = validateFeedQuery({ limit: "20", engine: "three-3d", sort: "newest", q: "racing" });
     expect(feedQ).toMatchObject({

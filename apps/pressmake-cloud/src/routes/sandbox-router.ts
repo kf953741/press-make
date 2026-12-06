@@ -8,8 +8,7 @@
  *     unpublished/missing (`404`) return immediately with `Cache-Control: no-store`
  *   - Enforces `buildSandboxResponseHeaders()` (`default-src 'none'`, `worker-src 'none'`,
  *     conditional `'wasm-unsafe-eval'`, `frame-ancestors <PORTAL_ORIGIN>`, `X-Robots-Tag: noindex, nofollow, noarchive`)
- *   - Uses Cloudflare Edge Cache (`caches.default`) for immutable $0-egress asset hits,
- *     purged automatically on auto-hide, author unpublish, and admin takedown.
+ *   - Uses a canonical edge cache key after checking the current release status.
  */
 
 import {
@@ -50,6 +49,10 @@ export async function handleSandboxRequest(params: {
     return sandboxErrorResponse(405, "Method Not Allowed");
   }
 
+  if (url.pathname === "/api/v1" || url.pathname.startsWith("/api/v1/")) {
+    return sandboxErrorResponse(404, "Not Found");
+  }
+
   const isRoot = url.pathname === "/" || url.pathname === "";
   let requestedRelPath = "";
   if (!isRoot) {
@@ -65,11 +68,23 @@ export async function handleSandboxRequest(params: {
   const cacheReq = new Request(cacheUrl, { method: "GET" });
   const ifNoneMatch = request.headers.get("if-none-match")?.trim();
 
-  // 1. Edge Cache fast path (purged immediately on auto-hide / unpublish / admin takedown)
+  // Cache API deletion only affects the current data center.
+  const release = await repo.getReleaseWithAuthor(releaseId);
+  if (!release || release.status === "unpublished_by_author") {
+    return sandboxErrorResponse(404, "Release not found");
+  }
+  if (release.status === "hidden_under_review") {
+    return sandboxErrorResponse(423, "Release is hidden pending safety review");
+  }
+  if (release.status === "taken_down") {
+    return sandboxErrorResponse(451, "Release has been removed");
+  }
+
   if (deps.cache) {
     const cached = await deps.cache.match(cacheReq);
     if (cached) {
       const headers = new Headers(cached.headers);
+      headers.set("cache-control", "no-store");
       headers.set("x-pm-cache", "HIT");
       const cachedEtag = headers.get("etag");
       if (ifNoneMatch && cachedEtag && ifNoneMatch === cachedEtag) {
@@ -80,18 +95,6 @@ export async function handleSandboxRequest(params: {
         headers,
       });
     }
-  }
-
-  // 2. Authoritative D1 release status check (strictly allow only `active`)
-  const release = await repo.getReleaseWithAuthor(releaseId);
-  if (!release || release.status === "unpublished_by_author") {
-    return sandboxErrorResponse(404, "Release not found");
-  }
-  if (release.status === "hidden_under_review") {
-    return sandboxErrorResponse(423, "Release is hidden pending safety review");
-  }
-  if (release.status === "taken_down") {
-    return sandboxErrorResponse(451, "Release has been removed");
   }
 
   const targetRelPath = isRoot ? release.entry : requestedRelPath;
@@ -126,6 +129,7 @@ export async function handleSandboxRequest(params: {
   }
 
   const responseHeaders = new Headers(securityHeaders);
+  responseHeaders.set("cache-control", "no-store");
   responseHeaders.set("x-pm-cache", "MISS");
 
   if (ifNoneMatch && ifNoneMatch === etag) {

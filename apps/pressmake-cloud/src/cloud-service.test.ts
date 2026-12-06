@@ -16,8 +16,10 @@ import {
   type CloudFeedResponse,
   type CloudPublishedRelease,
 } from "@pressmake/cloud-contract";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { computePkceS256Challenge, sha256Hex } from "./auth/pkce.js";
+import { verifyTurnstileServerSide } from "./auth/turnstile.js";
+import { resolveDefaultRuntimeDeps } from "./env.js";
 import {
   createTestCloudHarness,
   type TestCloudHarness,
@@ -128,6 +130,7 @@ async function publishSimpleGame(
     readonly withCover?: boolean;
     readonly extraFiles?: Readonly<Record<string, { content: string | Uint8Array; contentType: string }>>;
     readonly ip?: string;
+    readonly beforeCommit?: (session: CloudCreatePublishSessionResponse) => void;
   },
 ): Promise<CloudPublishedRelease> {
   const ip = params.ip ?? "198.51.100.10";
@@ -234,6 +237,7 @@ async function publishSimpleGame(
     expect(coverResp.status).toBe(200);
   }
 
+  params.beforeCommit?.(created.data);
   const commitResp = await harness.fetch(created.data.commitUrl, {
     method: "POST",
     headers: {
@@ -281,6 +285,12 @@ describe("PressMake Cloud Service (Worker 2A) end-to-end integration", () => {
 
     const nestedHost = await h.fetch("https://g-abcdefgh12345678.play.bigsmart.cc/");
     expect(nestedHost.status).toBe(404);
+    expect((await h.fetch(`${PORTAL}/api/v1/health`, {
+      headers: { host: "g-abcdefgh12345678.bigsmart.cc" },
+    })).status).toBe(404);
+    expect((await h.fetch(`${PORTAL}/api/v1/health`, {
+      headers: { host: "PLAY.BIGSMART.CC:443", "x-forwarded-host": "irrelevant.example" },
+    })).status).toBe(200);
 
     // Sandbox host NEVER serves API endpoints or mutating methods
     const sandboxApi = await h.fetch("https://g-abcdefgh12345678.bigsmart.cc/api/v1/health");
@@ -352,9 +362,16 @@ describe("PressMake Cloud Service (Worker 2A) end-to-end integration", () => {
     expect(meJson.data.authenticated).toBe(true);
     expect(meJson.data.user.handle).toBe("alice-dev");
 
+    const cookie = cookiePairFromSetCookie(sessionSetCookie!);
+    const missingOrigin = await h.fetch(`${PORTAL}/api/v1/auth/logout`, { method: "POST", headers: { cookie } });
+    expect(missingOrigin.status).toBe(403);
+    const siblingOrigin = await h.fetch(`${PORTAL}/api/v1/auth/logout`, {
+      method: "POST", headers: { cookie, origin: "https://g-abcdefgh12345678.bigsmart.cc" },
+    });
+    expect(siblingOrigin.status).toBe(403);
     const logoutResp = await h.fetch(`${PORTAL}/api/v1/auth/logout`, {
       method: "POST",
-      headers: { cookie: cookiePairFromSetCookie(sessionSetCookie!) },
+      headers: { cookie, origin: PORTAL },
     });
     expect(logoutResp.status).toBe(200);
     const meAfterLogout = await h.fetch(`${PORTAL}/api/v1/auth/me`, {
@@ -399,11 +416,14 @@ describe("PressMake Cloud Service (Worker 2A) end-to-end integration", () => {
     expect(((await badVerifierResp.json()) as CloudApiFailure).error.code).toBe("AUTH_CODE_INVALID");
 
     // Valid PKCE verifier succeeds once
-    const goodExchange = await h.fetch(`${PORTAL}/api/v1/auth/desktop/exchange`, {
+    const exchange = () => h.fetch(`${PORTAL}/api/v1/auth/desktop/exchange`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ code: authCode, codeVerifier: verifier }),
     });
+    const exchanges = await Promise.all([exchange(), exchange()]);
+    expect(exchanges.map((r) => r.status).sort()).toEqual([200, 409]);
+    const goodExchange = exchanges.find((r) => r.status === 200)!;
     expect(goodExchange.status).toBe(200);
     const goodData = (await goodExchange.json()) as CloudApiSuccess<CloudDesktopExchangeResponse>;
     expect(goodData.data.tokenType).toBe("Bearer");
@@ -448,7 +468,7 @@ describe("PressMake Cloud Service (Worker 2A) end-to-end integration", () => {
     expect(((await badTurnstile.json()) as CloudApiFailure).error.code).toBe("TURNSTILE_FAILED");
 
     // Valid OTP request succeeds, immediate resend triggers cooldown
-    const req1 = await h.fetch(`${PORTAL}/api/v1/auth/email/request-otp`, {
+    const requestOtp = () => h.fetch(`${PORTAL}/api/v1/auth/email/request-otp`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
@@ -457,26 +477,20 @@ describe("PressMake Cloud Service (Worker 2A) end-to-end integration", () => {
         intent: "web",
       }),
     });
-    expect(req1.status).toBe(200);
-
-    const cooldownResp = await h.fetch(`${PORTAL}/api/v1/auth/email/request-otp`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        email: "creator@example.com",
-        turnstileToken: "valid-turnstile-token",
-        intent: "web",
-      }),
-    });
+    const requests = await Promise.all([requestOtp(), requestOtp()]);
+    expect(requests.map((r) => r.status).sort()).toEqual([200, 429]);
+    expect(h.sentEmails).toHaveLength(1);
+    const cooldownResp = requests.find((r) => r.status === 429)!;
     expect(cooldownResp.status).toBe(429);
     expect(((await cooldownResp.json()) as CloudApiFailure).error.code).toBe("OTP_COOLDOWN");
 
     // 5 wrong attempts lock out the OTP
+    const wrongCode = h.sentEmails[0]?.extractedOtp === "000001" ? "000002" : "000001";
     for (let i = 0; i < 4; i += 1) {
       const wrong = await h.fetch(`${PORTAL}/api/v1/auth/email/verify-otp`, {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ email: "creator@example.com", code: "000001", intent: "web" }),
+        body: JSON.stringify({ email: "creator@example.com", code: wrongCode, intent: "web" }),
       });
       expect(wrong.status).toBe(400);
       expect(((await wrong.json()) as CloudApiFailure).error.code).toBe("OTP_INVALID");
@@ -484,7 +498,7 @@ describe("PressMake Cloud Service (Worker 2A) end-to-end integration", () => {
     const fifthWrong = await h.fetch(`${PORTAL}/api/v1/auth/email/verify-otp`, {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ email: "creator@example.com", code: "000001", intent: "web" }),
+      body: JSON.stringify({ email: "creator@example.com", code: wrongCode, intent: "web" }),
     });
     expect(fifthWrong.status).toBe(429);
     expect(((await fifthWrong.json()) as CloudApiFailure).error.code).toBe("OTP_TOO_MANY_ATTEMPTS");
@@ -511,6 +525,21 @@ describe("PressMake Cloud Service (Worker 2A) end-to-end integration", () => {
     });
     expect(expiredVerify.status).toBe(410);
     expect(((await expiredVerify.json()) as CloudApiFailure).error.code).toBe("OTP_EXPIRED");
+  });
+
+  it("requires production Turnstile configuration and a verification bound to the portal", async () => {
+    const h = makeHarness();
+    const verification = vi.fn(async () => Response.json({ success: true, hostname: "other.example" }));
+    const params = {
+      env: h.env, token: "test-turnstile-token", portalOrigin: PORTAL, remoteIp: "192.0.2.1",
+      deps: resolveDefaultRuntimeDeps({ fetchImpl: verification }),
+    };
+    const { TURNSTILE_SECRET_KEY: _unused, ...withoutSecret } = h.env;
+    expect(await verifyTurnstileServerSide({ ...params, env: withoutSecret })).toMatchObject({ ok: false, code: "SERVICE_UNAVAILABLE" });
+    expect(verification).not.toHaveBeenCalled();
+    expect(await verifyTurnstileServerSide(params)).toMatchObject({ ok: false, code: "TURNSTILE_FAILED" });
+    verification.mockResolvedValueOnce(Response.json({ success: true, hostname: "play.bigsmart.cc" }));
+    expect(await verifyTurnstileServerSide(params)).toEqual({ ok: true });
   });
 
   it("blocks unsupported engines/profiles, SHA-256 tampering, secret leaks, SVG covers, and enforces immutable sandbox CSP & edge cache", async () => {
@@ -672,11 +701,12 @@ describe("PressMake Cloud Service (Worker 2A) end-to-end integration", () => {
     expect(csp2d).toContain("worker-src 'none'");
     expect(csp2d).toContain(`frame-ancestors ${PORTAL}`);
     expect(sb2dFirst.headers.get("x-robots-tag")).toBe("noindex, nofollow, noarchive");
-    expect(sb2dFirst.headers.get("cache-control")).toContain("immutable");
+    expect(sb2dFirst.headers.get("cache-control")).toBe("no-store");
+    expect(csp2d).toContain("sandbox allow-scripts allow-same-origin");
     expect(h.bucket.getCalls).toBe(r2GetsBefore + 1);
 
     // 2nd fetch serves directly from Edge Cache (0 R2 reads!)
-    const sb2dSecond = await h.fetch(`${game2d.sandboxOrigin}/`);
+    const sb2dSecond = await h.fetch(`${game2d.sandboxOrigin}/?assetVersion=2`);
     expect(sb2dSecond.status).toBe(200);
     expect(sb2dSecond.headers.get("x-pm-cache")).toBe("HIT");
     expect(h.bucket.getCalls).toBe(r2GetsBefore + 1);
@@ -806,6 +836,21 @@ describe("PressMake Cloud Service (Worker 2A) end-to-end integration", () => {
     const homeHtml = await homeResp.text();
     expect(homeHtml).toContain("Gamma Rocket Arena");
     expect(homeHtml).not.toContain("Secret Demo");
+
+    const snapshotUrl = `${PORTAL}/cdn/feed/snapshot.json`;
+    const otherEdgeSnapshot = (await h.cache.match(snapshotUrl))!;
+    const patched = await h.fetch(`${PORTAL}/api/v1/releases/${pub3.releaseId}`, {
+      method: "PATCH",
+      headers: { authorization: `Bearer ${accessToken}` },
+      body: JSON.stringify({ visibility: "unlisted" }),
+    });
+    expect(patched.status).toBe(200);
+    await h.cache.put(snapshotUrl, otherEdgeSnapshot);
+    const refreshed = await h.fetch(snapshotUrl);
+    expect(refreshed.headers.get("cache-control")).toBe("no-store");
+    expect((await refreshed.json() as CloudCommunityFeedSnapshot).items.map((i) => i.releaseId))
+      .not.toContain(pub3.releaseId);
+    expect((await h.fetch(`${PORTAL}/g/${pub3.releaseId}`)).headers.get("x-robots-tag")).toBe("noindex, nofollow");
   });
 
   it("handles abuse reports on unlisted/public games, deduplication, auto-hide, admin takedown with cache/R2 purge & audit logs, restore, and author unpublish", async () => {
@@ -833,6 +878,8 @@ describe("PressMake Cloud Service (Worker 2A) end-to-end integration", () => {
     expect((await h.fetch(`${publicGame.sandboxOrigin}/`)).status).toBe(200);
     expect((await h.fetch(`${publicGame.sandboxOrigin}/`)).headers.get("x-pm-cache")).toBe("HIT");
     expect((await h.fetch(publicGame.coverUrl!)).status).toBe(200);
+    const otherEdgeAsset = (await h.cache.match(`${publicGame.sandboxOrigin}/`))!;
+    const otherEdgeCover = (await h.cache.match(publicGame.coverUrl!))!;
 
     // 1. Report an UNLISTED release with normal category -> accepted, duplicate blocked
     const rpt1 = await h.fetch(`${PORTAL}/api/v1/releases/${unlisted.releaseId}/reports`, {
@@ -873,9 +920,12 @@ describe("PressMake Cloud Service (Worker 2A) end-to-end integration", () => {
     expect(((await highConfRpt.json()) as CloudApiSuccess<{ autoHidden: boolean }>).data.autoHidden).toBe(true);
 
     // Previously edge-cached sandbox immediately returns 423 Locked + Cache-Control: no-store
+    await h.cache.put(`${publicGame.sandboxOrigin}/`, otherEdgeAsset);
+    await h.cache.put(publicGame.coverUrl!, otherEdgeCover);
     const hiddenSandbox = await h.fetch(`${publicGame.sandboxOrigin}/`);
     expect(hiddenSandbox.status).toBe(423);
     expect(hiddenSandbox.headers.get("cache-control")).toBe("no-store");
+    expect((await h.fetch(publicGame.coverUrl!)).status).toBe(423);
 
     const hiddenPlay = await h.fetch(`${PORTAL}/g/${publicGame.releaseId}`);
     expect(hiddenPlay.status).toBe(423);
@@ -1024,7 +1074,7 @@ describe("PressMake Cloud Service (Worker 2A) end-to-end integration", () => {
     expect(((await acctQuotaResp.json()) as CloudApiFailure).error.code).toBe("ACCOUNT_QUOTA_EXCEEDED");
 
     // user2 uses 3rd global publish slot (staging only) -> 4th global attempt hits GLOBAL_CIRCUIT_OPEN (503)
-    const u2SessResp = await h.fetch(`${PORTAL}/api/v1/publish/sessions`, {
+    const reserveLastSlot = () => h.fetch(`${PORTAL}/api/v1/publish/sessions`, {
       method: "POST",
       headers: {
         authorization: `Bearer ${user2.accessToken}`,
@@ -1033,6 +1083,9 @@ describe("PressMake Cloud Service (Worker 2A) end-to-end integration", () => {
       },
       body: quotaReqBody,
     });
+    const reservations = await Promise.all([reserveLastSlot(), reserveLastSlot(), reserveLastSlot()]);
+    expect(reservations.map((r) => r.status).sort()).toEqual([201, 503, 503]);
+    const u2SessResp = reservations.find((r) => r.status === 201)!;
     expect(u2SessResp.status).toBe(201);
     const u2Sess = ((await u2SessResp.json()) as CloudApiSuccess<CloudCreatePublishSessionResponse>).data;
 
@@ -1064,11 +1117,13 @@ describe("PressMake Cloud Service (Worker 2A) end-to-end integration", () => {
     h.clock.advanceSeconds(1850);
     await h.runScheduled();
 
-    // Staging R2 object is deleted AND global quota reservation was released so user2 can create a new session!
+    // Storage is reclaimed. Upload work already admitted still counts against the daily circuit breaker.
     expect(
       Array.from(h.bucket.objects.keys()).some((k) => k.startsWith(`staging/${u2Sess.sessionId}/`)),
     ).toBe(false);
 
+    expect((await reserveLastSlot()).status).toBe(503);
+    h.clock.advanceSeconds(86_400);
     const retryAfterCleanup = await h.fetch(`${PORTAL}/api/v1/publish/sessions`, {
       method: "POST",
       headers: {
@@ -1079,6 +1134,72 @@ describe("PressMake Cloud Service (Worker 2A) end-to-end integration", () => {
       body: quotaReqBody,
     });
     expect(retryAfterCleanup.status).toBe(201);
+    const unusedSession = (await retryAfterCleanup.json() as CloudApiSuccess<CloudCreatePublishSessionResponse>).data;
+    await Promise.all([1, 2].map(() => h.fetch(unusedSession.abortUrl, {
+      method: "DELETE", headers: { authorization: `Bearer ${user2.accessToken}` },
+    })));
+    expect(h.db.sqlite.prepare("SELECT value FROM quota_counters WHERE scope_key = 'global' AND metric = 'publishes' ORDER BY window_key DESC LIMIT 1").get()?.value).toBe(0);
+  });
+
+  it("gives one commit exclusive ownership of staging and immutable release objects", async () => {
+    const h = makeHarness();
+    const { accessToken } = await signInDesktopViaEmailOtp(h, "commit-owner@example.com");
+    const headers = { authorization: `Bearer ${accessToken}` };
+    const started = Promise.withResolvers<CloudCreatePublishSessionResponse>();
+    const resume = Promise.withResolvers<void>();
+    const put = h.bucket.put.bind(h.bucket);
+    const publishing = publishSimpleGame(h, {
+      accessToken,
+      beforeCommit(session) {
+        vi.spyOn(h.bucket, "put").mockImplementationOnce(async (key, value, options) => {
+          started.resolve(session);
+          await resume.promise;
+          return put(key, value, options);
+        });
+      },
+    });
+    const session = await Promise.race([started.promise, publishing.then(() => { throw new Error("Commit did not pause"); })]);
+    try {
+      const [commit, abort] = await Promise.all([
+        h.fetch(session.commitUrl, { method: "POST", headers }),
+        h.fetch(session.abortUrl, { method: "DELETE", headers }),
+      ]);
+      expect(commit.status).toBe(409);
+      expect(abort.status).toBe(409);
+      expect(await h.bucket.head(`staging/${session.sessionId}/files/index.html`)).not.toBeNull();
+    } finally {
+      resume.resolve();
+    }
+    const release = await publishing;
+    expect((await h.fetch(`${release.sandboxOrigin}/`)).status).toBe(200);
+    expect(await h.bucket.head(`staging/${session.sessionId}/files/index.html`)).toBeNull();
+  });
+
+  it("records a takedown before storage deletion and retries failed purges from cron", async () => {
+    const h = makeHarness();
+    const author = await signInDesktopViaEmailOtp(h, "purge-owner@example.com");
+    const release = await publishSimpleGame(h, { accessToken: author.accessToken });
+    const key = `releases/${release.releaseId}/files/index.html`;
+    const snapshotUrl = `${PORTAL}/cdn/feed/snapshot.json`;
+    await h.fetch(snapshotUrl);
+    await h.fetch(`${release.sandboxOrigin}/`);
+
+    vi.spyOn(h.bucket, "delete").mockRejectedValueOnce(new Error("Storage temporarily unavailable"));
+    const takedown = await h.fetch(`${PORTAL}/api/v1/admin/releases/${release.releaseId}/takedown`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${h.env.ADMIN_TOKEN}` },
+      body: JSON.stringify({ reason: "Moderation decision", purgeAssets: true }),
+    });
+    expect(takedown.status).toBe(500);
+    expect((await h.fetch(`${release.sandboxOrigin}/`)).status).toBe(451);
+    expect(await h.bucket.head(key)).not.toBeNull();
+    expect((await (await h.fetch(snapshotUrl)).json() as CloudCommunityFeedSnapshot).items).toHaveLength(0);
+    expect(h.db.sqlite.prepare("SELECT action FROM moderation_audit_logs WHERE target_release_id = ?").get(release.releaseId)?.action).toBe("admin_takedown");
+    expect(() => h.db.sqlite.prepare("UPDATE moderation_audit_logs SET reason = ?").run("changed")).toThrow(/append-only/);
+
+    await h.runScheduled();
+    expect(await h.bucket.head(key)).toBeNull();
+    expect(h.db.sqlite.prepare("SELECT assets_purge_pending_at FROM releases WHERE release_id = ?").get(release.releaseId)?.assets_purge_pending_at).toBeNull();
   });
 
   it("catches secrets split across streaming chunks, blocks traversal/oversize streams, and serves nested assets with 304/HEAD", async () => {

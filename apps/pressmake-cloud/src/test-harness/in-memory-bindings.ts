@@ -6,7 +6,7 @@
  * - Controllable clock + Mock Turnstile / Resend / GitHub OAuth adapters
  */
 
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import { fileURLToPath } from "node:url";
@@ -37,7 +37,7 @@ import type {
 import { createCloudWorker } from "../index.js";
 
 const THIS_DIR = dirname(fileURLToPath(import.meta.url));
-const MIGRATION_0001_PATH = resolve(THIS_DIR, "../../migrations/0001_init.sql");
+const MIGRATIONS_DIR = resolve(THIS_DIR, "../../migrations");
 
 function toSqlValue(value: unknown): SQLInputValue {
   if (value === undefined || value === null) return null;
@@ -83,20 +83,31 @@ class SqliteD1Statement implements D1PreparedStatement {
   }
 
   public async run<T = Record<string, unknown>>(): Promise<D1Result<T>> {
+    return this.write<T>();
+  }
+
+  public write<T>(): D1Result<T> {
     const stmt = this.db.prepare(this.sql);
+    const totals = this.db.prepare("SELECT total_changes() AS count");
+    const before = Number(totals.get()?.count);
     const info = stmt.run(...this.boundValues);
+    const changes = Number(totals.get()?.count) - before;
     return {
       results: [],
       success: true,
       meta: {
-        changed_db: Number(info.changes) > 0,
-        changes: Number(info.changes),
+        changed_db: changes > 0,
+        changes,
         last_row_id: Number(info.lastInsertRowid),
       },
     };
   }
 
   public async all<T = Record<string, unknown>>(): Promise<D1Result<T>> {
+    return this.readAll<T>();
+  }
+
+  public readAll<T>(): D1Result<T> {
     const stmt = this.db.prepare(this.sql);
     const rows = stmt.all(...this.boundValues) as Record<string, unknown>[];
     return {
@@ -114,8 +125,9 @@ export class SqliteD1Database implements D1Database {
 
   public constructor() {
     this.sqlite = new DatabaseSync(":memory:");
-    const sql = readFileSync(MIGRATION_0001_PATH, "utf8");
-    this.sqlite.exec(sql);
+    for (const name of readdirSync(MIGRATIONS_DIR).filter((file) => file.endsWith(".sql")).sort()) {
+      this.sqlite.exec(readFileSync(resolve(MIGRATIONS_DIR, name), "utf8"));
+    }
   }
 
   public prepare(query: string): D1PreparedStatement {
@@ -131,11 +143,7 @@ export class SqliteD1Database implements D1Database {
       for (const stmt of statements) {
         const s = stmt as SqliteD1Statement;
         const trimmed = s.sql.trimStart().toUpperCase();
-        if (trimmed.startsWith("SELECT") || trimmed.startsWith("WITH")) {
-          results.push(await s.all<T>());
-        } else {
-          results.push(await s.run<T>());
-        }
+        results.push(trimmed.startsWith("SELECT") ? s.readAll<T>() : s.write<T>());
       }
       this.sqlite.exec("COMMIT");
       return results;
@@ -262,16 +270,21 @@ export class InMemoryR2Bucket implements R2Bucket {
     options?: R2PutOptions,
   ): Promise<R2Object | null> {
     this.putCalls += 1;
+    const condition = options?.onlyIf;
     const existing = this.objects.get(key);
-    if (options?.onlyIf?.etagDoesNotMatch === "*" && existing) {
+    const createOnly = condition instanceof Headers
+      ? condition.get("if-none-match") === "*"
+      : condition?.etagDoesNotMatch === "*";
+    if (createOnly && existing) {
       return null;
     }
-    if (options?.onlyIf?.etagMatches && existing?.etag !== options.onlyIf.etagMatches) {
+    if (condition && !(condition instanceof Headers) && condition.etagMatches && existing?.etag !== condition.etagMatches) {
       return null;
     }
 
     const bytes = await normalizePutValue(value);
     const digestHex = await sha256Hex(bytes);
+    if (createOnly && this.objects.has(key)) return null;
     if (typeof options?.sha256 === "string" && options.sha256.toLowerCase() !== digestHex) {
       throw new Error(`R2 SHA-256 mismatch for key ${key}`);
     }

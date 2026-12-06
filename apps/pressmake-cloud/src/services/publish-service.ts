@@ -26,10 +26,12 @@ import {
   type CloudUploadCoverReceipt,
   type CloudUploadFileReceipt,
 } from "@pressmake/cloud-contract";
-import { generateOpaqueId, hashWithPepper, sha256Hex } from "../auth/pkce.js";
+import { sha256 } from "@noble/hashes/sha256";
+import { bytesToHex, generateOpaqueId, hashWithPepper } from "../auth/pkce.js";
 import { requireAuthenticatedUser } from "../auth/session.js";
 import {
   extractClientIp,
+  utcDayKey,
   type CloudRuntimeDeps,
   type ResolvedCloudConfig,
 } from "../env.js";
@@ -41,9 +43,9 @@ import {
 } from "../storage/d1-repo.js";
 import { purgeReleaseEdgeCaches, type CloudR2Store } from "../storage/r2-store.js";
 import { rebuildCommunityFeedSnapshot } from "./feed-service.js";
-import { checkAndReservePublishQuota, releaseReservedPublishQuota } from "./quota-guard.js";
+import { explainPublishQuota } from "./quota-guard.js";
 
-const SECRET_SCAN_OVERLAP_CHARS = 512;
+const STALE_COMMIT_MS = 5 * 60 * 1000;
 
 type BoundedStreamOutcome =
   | {
@@ -59,9 +61,8 @@ type BoundedStreamOutcome =
     };
 
 /**
- * Streams a request body chunk-by-chunk with strict byte caps and incremental UTF-8 secret scanning
- * (with sliding-window overlap across chunk boundaries). Rejects oversized, tampered, or secret-bearing
- * payloads BEFORE writing a single byte into R2.
+ * Bounds request bytes and hashes them incrementally. Text and covers are buffered once
+ * for inspection, while binary objects can stream into a conditional R2 put.
  */
 async function readBoundedStreamAndVerify(params: {
   readonly request: Request;
@@ -69,6 +70,8 @@ async function readBoundedStreamAndVerify(params: {
   readonly maxAllowedBytes: number;
   readonly relPath?: string;
   readonly scanSecrets: boolean;
+  readonly expectedSha256: string;
+  readonly sink?: (chunk: Uint8Array) => Promise<void>;
 }): Promise<BoundedStreamOutcome> {
   const { request, expectedBytes, maxAllowedBytes, relPath, scanSecrets } = params;
 
@@ -108,82 +111,83 @@ async function readBoundedStreamAndVerify(params: {
     }
   }
 
-  if (!request.body) {
-    if (expectedBytes === 0) {
-      const empty = new Uint8Array(0);
-      return { ok: true, bytes: empty, sha256Hex: await sha256Hex(empty) };
+  const reader = request.body?.getReader();
+  const chunks = params.sink ? new Uint8Array(0) : new Uint8Array(expectedBytes);
+  const DigestStream = (crypto as typeof crypto & {
+    DigestStream?: new (algorithm: string) => WritableStream<Uint8Array> & { digest: Promise<ArrayBuffer> };
+  }).DigestStream;
+  const nativeDigest = DigestStream ? new DigestStream("SHA-256") : undefined;
+  const hashWriter = nativeDigest?.getWriter();
+  const portableDigest = nativeDigest ? undefined : sha256.create();
+  void nativeDigest?.digest.catch(() => {});
+  let totalRead = 0;
+  let lastByte = 0;
+
+  try {
+    if (reader) {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value.byteLength) continue;
+        const nextSize = totalRead + value.byteLength;
+        if (nextSize > expectedBytes) {
+          await reader.cancel().catch(() => {});
+          return {
+            ok: false,
+            code: nextSize > maxAllowedBytes ? "FILE_TOO_LARGE" : "SIZE_MISMATCH",
+            message: "Uploaded stream exceeds its allowed byte length",
+          };
+        }
+
+        if (hashWriter) await hashWriter.write(value);
+        else portableDigest!.update(value);
+        if (params.sink) {
+          // Hold the final byte until the input reaches EOF and the digest is verified.
+          const chunk = nextSize === expectedBytes ? value.subarray(0, -1) : value;
+          lastByte = value[value.byteLength - 1]!;
+          if (chunk.byteLength) await params.sink(chunk);
+        } else {
+          chunks.set(value, totalRead);
+        }
+        totalRead = nextSize;
+      }
     }
+    await hashWriter?.close();
+  } finally {
+    await hashWriter?.abort().catch(() => {});
+    hashWriter?.releaseLock();
+    if (reader) {
+      await reader.cancel().catch(() => {});
+      reader.releaseLock();
+    }
+  }
+
+  if (totalRead !== expectedBytes) {
     return {
       ok: false,
       code: "SIZE_MISMATCH",
-      message: `Missing request body (expected ${expectedBytes} bytes)`,
+      message: `Uploaded byte length (${totalRead}) does not match declared size (${expectedBytes})`,
     };
   }
 
-  const reader = request.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let totalRead = 0;
-  const decoder = scanSecrets ? new TextDecoder("utf-8", { fatal: false }) : null;
-  let scanTail = "";
-
-  const scanWindow = (text: string): CloudSecretFinding[] => {
-    if (!text) return [];
-    const combined = scanTail + text;
-    const findings = scanTextForSecrets(combined, relPath);
-    scanTail =
-      combined.length > SECRET_SCAN_OVERLAP_CHARS
-        ? combined.slice(combined.length - SECRET_SCAN_OVERLAP_CHARS)
-        : combined;
-    return findings;
-  };
-
-  try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (!value || value.byteLength === 0) continue;
-
-      totalRead += value.byteLength;
-      if (totalRead > maxAllowedBytes) {
-        await reader.cancel();
-        return {
-          ok: false,
-          code: "FILE_TOO_LARGE",
-          message: `Uploaded stream exceeds maximum file size (${maxAllowedBytes} bytes)`,
-        };
-      }
-      if (totalRead > expectedBytes) {
-        await reader.cancel();
-        return {
-          ok: false,
-          code: "SIZE_MISMATCH",
-          message: `Uploaded stream exceeds declared manifest size (${expectedBytes} bytes)`,
-        };
-      }
-
-      if (decoder) {
-        const chunkText = decoder.decode(value, { stream: true });
-        const findings = scanWindow(chunkText);
-        if (findings.length > 0) {
-          await reader.cancel();
-          return {
-            ok: false,
-            code: "SECRET_CONTENT_BLOCKED",
-            message: `Sensitive secret or private key detected in "${relPath ?? "upload"}"; remove credentials before publishing`,
-            details: { path: relPath, findings },
-          };
-        }
-      }
-
-      chunks.push(value);
-    }
-  } finally {
-    reader.releaseLock();
+  const actualSha256 = bytesToHex(nativeDigest ? new Uint8Array(await nativeDigest.digest) : portableDigest!.digest());
+  if (actualSha256 !== params.expectedSha256) {
+    return { ok: false, code: "SHA256_MISMATCH", message: "Upload does not match its declared SHA-256" };
   }
 
-  if (decoder) {
-    const flushed = decoder.decode();
-    const findings = scanWindow(flushed);
+  if (scanSecrets) {
+    // Scan the complete bounded text so rules with whitespace or variable-length tokens
+    // work independently of network chunk boundaries.
+    let text: string;
+    try {
+      text = new TextDecoder("utf-8", { fatal: true }).decode(chunks);
+    } catch {
+      return { ok: false, code: "MANIFEST_INVALID", message: "Text artifacts must use UTF-8" };
+    }
+    if (text.includes("\0")) {
+      return { ok: false, code: "MANIFEST_INVALID", message: "Text artifacts cannot contain NUL bytes" };
+    }
+    const findings = scanTextForSecrets(text, relPath);
     if (findings.length > 0) {
       return {
         ok: false,
@@ -194,24 +198,8 @@ async function readBoundedStreamAndVerify(params: {
     }
   }
 
-  if (totalRead !== expectedBytes) {
-    return {
-      ok: false,
-      code: "SIZE_MISMATCH",
-      message: `Uploaded byte length (${totalRead}) does not match declared size (${expectedBytes})`,
-      details: { actualBytes: totalRead, expectedBytes },
-    };
-  }
-
-  const combined = new Uint8Array(totalRead);
-  let offset = 0;
-  for (const chunk of chunks) {
-    combined.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-
-  const actualSha256 = await sha256Hex(combined);
-  return { ok: true, bytes: combined, sha256Hex: actualSha256 };
+  if (params.sink && expectedBytes > 0) await params.sink(Uint8Array.of(lastByte));
+  return { ok: true, bytes: chunks, sha256Hex: actualSha256 };
 }
 
 export async function handleCreatePublishSession(params: {
@@ -249,18 +237,8 @@ export async function handleCreatePublishSession(params: {
   const clientIpHash = await hashWithPepper(config.hashPepper, "ip", clientIp);
   const bundleBytes = manifest.totalBytes + (cover?.bytes ?? 0);
 
-  const quota = await checkAndReservePublishQuota({
-    repo,
-    config,
-    userId: auth.session.user.id,
-    clientIpHash,
-    bundleBytes,
-    now,
-  });
-  if (!quota.ok) {
-    return jsonFail(quota.code, quota.message, {
-      ...(quota.details !== undefined ? { details: quota.details } : {}),
-    });
+  if (config.quotas.globalPublishDisabled) {
+    return jsonFail("GLOBAL_CIRCUIT_OPEN", "Publishing is temporarily paused by global circuit breaker");
   }
 
   const sessionId = generateOpaqueId("pub");
@@ -271,45 +249,39 @@ export async function handleCreatePublishSession(params: {
     now.getTime() + CLOUD_LIMITS.stagingUploadTtlSeconds * 1000,
   ).toISOString();
 
-  try {
-    await repo.createPublishSession({
-      sessionId,
-      releaseId,
-      userId: auth.session.user.id,
-      engineId: manifest.engineId,
-      servingProfile: manifest.servingProfile,
-      entry: manifest.entry,
-      artifactDigestHex: manifest.artifactDigestHex,
-      requiresWasmEval: manifestRequiresWasmEval(manifest),
-      totalBytes: manifest.totalBytes,
-      files: manifest.files,
-      title: metadata.title,
-      description: metadata.description,
-      tags: metadata.tags,
-      visibility: metadata.visibility,
-      ...(metadata.parentReleaseId !== undefined
-        ? { parentReleaseId: metadata.parentReleaseId }
-        : {}),
-      ...(metadata.projectKey !== undefined ? { projectKey: metadata.projectKey } : {}),
-      ...(metadata.revisionNumber !== undefined
-        ? { revisionNumber: metadata.revisionNumber }
-        : {}),
-      ...(cover !== undefined ? { cover } : {}),
-      clientIpHash,
-      quotaWindowDay: quota.windowDay,
-      expiresAt,
-      nowIso,
-    });
-  } catch (err) {
-    await releaseReservedPublishQuota({
-      repo,
-      userId: auth.session.user.id,
-      clientIpHash,
-      bundleBytes,
-      windowDay: quota.windowDay,
-      now,
-    });
-    throw err;
+  const reserved = await repo.createPublishSession({
+    sessionId,
+    releaseId,
+    userId: auth.session.user.id,
+    engineId: manifest.engineId,
+    servingProfile: manifest.servingProfile,
+    entry: manifest.entry,
+    artifactDigestHex: manifest.artifactDigestHex,
+    requiresWasmEval: manifestRequiresWasmEval(manifest),
+    totalBytes: manifest.totalBytes,
+    files: manifest.files,
+    title: metadata.title,
+    description: metadata.description,
+    tags: metadata.tags,
+    visibility: metadata.visibility,
+    ...(metadata.parentReleaseId !== undefined
+      ? { parentReleaseId: metadata.parentReleaseId }
+      : {}),
+    ...(metadata.projectKey !== undefined ? { projectKey: metadata.projectKey } : {}),
+    ...(metadata.revisionNumber !== undefined
+      ? { revisionNumber: metadata.revisionNumber }
+      : {}),
+    ...(cover !== undefined ? { cover } : {}),
+    clientIpHash,
+    quotaWindowDay: utcDayKey(now),
+    quotas: config.quotas,
+    expiresAt,
+    nowIso,
+  });
+  if (!reserved) {
+    const quota = await explainPublishQuota({ repo, config, userId: auth.session.user.id, clientIpHash, bundleBytes, now });
+    if (quota.ok) return jsonFail("CONFLICT", "Publish reservation changed concurrently; please retry");
+    return jsonFail(quota.code, quota.message, quota.details ? { details: quota.details } : {});
   }
 
   const origin = config.origins.portalOrigin;
@@ -347,16 +319,20 @@ export async function handleUploadSessionFile(params: {
   readonly request: Request;
   readonly sessionId: string;
   readonly rawRelPath: string;
+  readonly config: ResolvedCloudConfig;
   readonly deps: CloudRuntimeDeps;
   readonly repo: CloudD1Repo;
   readonly r2: CloudR2Store;
 }): Promise<Response> {
-  const { request, sessionId, rawRelPath, deps, repo, r2 } = params;
+  const { request, sessionId, rawRelPath, config, deps, repo, r2 } = params;
   const now = deps.now();
   const nowIso = now.toISOString();
 
   const auth = await requireAuthenticatedUser(request, repo, nowIso);
   if (!auth.ok) return auth.response;
+  if (config.quotas.globalPublishDisabled) {
+    return jsonFail("GLOBAL_CIRCUIT_OPEN", "Publishing is temporarily paused by global circuit breaker");
+  }
 
   const pathCheck = validateStagingFileRoutePath(rawRelPath);
   if (!pathCheck.ok) return jsonFailFromPayload(pathCheck.error);
@@ -369,7 +345,7 @@ export async function handleUploadSessionFile(params: {
   if (session.user_id !== auth.session.user.id) {
     return jsonFail("FORBIDDEN", "Publish session belongs to another account");
   }
-  if (session.status !== "open") {
+  if (session.status !== "open" || session.commit_started_at !== null) {
     return jsonFail("CONFLICT", `Publish session is already ${session.status}`);
   }
   if (session.expires_at <= nowIso) {
@@ -389,66 +365,101 @@ export async function handleUploadSessionFile(params: {
     );
   }
 
-  const readRes = await readBoundedStreamAndVerify({
+  const readParams = {
     request,
     expectedBytes: fileRow.bytes,
+    expectedSha256: fileRow.sha256_hex,
     maxAllowedBytes: CLOUD_LIMITS.maxSingleFileBytes,
     relPath,
     scanSecrets: isScannableTextPath(relPath),
-  });
-  if (!readRes.ok) {
-    return jsonFail(readRes.code, readRes.message, {
-      ...(readRes.details !== undefined ? { details: readRes.details } : {}),
-    });
-  }
-
-  if (readRes.sha256Hex !== fileRow.sha256_hex) {
-    return jsonFail(
-      "SHA256_MISMATCH",
-      `Uploaded file content SHA-256 mismatch for "${relPath}"`,
-      {
-        details: {
-          path: relPath,
-          expectedSha256: fileRow.sha256_hex,
-          actualSha256: readRes.sha256Hex,
-        },
-      },
-    );
-  }
-
-  await r2.putStagingFile({
+  };
+  const put = (body: Uint8Array | ReadableStream<Uint8Array>) => r2.putStagingFile({
     sessionId,
     relPath,
-    body: readRes.bytes,
-    sha256Hex: readRes.sha256Hex,
+    body,
+    sha256Hex: fileRow.sha256_hex,
     contentType: fileRow.content_type,
   });
 
-  const counts = await repo.markPublishSessionFileUploaded(sessionId, relPath, nowIso);
-  const receipt: CloudUploadFileReceipt = {
-    path: relPath,
-    bytes: fileRow.bytes,
-    sha256Hex: readRes.sha256Hex,
-    uploaded: true,
-    uploadedCount: counts.uploadedCount,
-    totalCount: counts.totalCount,
-  };
-  return jsonOk(receipt);
+  const needsWrite = fileRow.uploaded !== 1;
+  if (needsWrite && !await repo.beginStagingUpload(sessionId, relPath, deps.now().toISOString())) {
+    return jsonFail("CONFLICT", "File upload is already in progress or publish session has closed");
+  }
+  try {
+    const streamed = needsWrite && !readParams.scanSecrets && fileRow.bytes > 0;
+    const readRes = streamed
+      ? await streamStagingFile(readParams, put)
+      : await readBoundedStreamAndVerify(readParams);
+    if (!readRes.ok) return jsonFail(readRes.code, readRes.message, readRes.details ? { details: readRes.details } : {});
+    if (needsWrite && !streamed) await put(readRes.bytes);
+
+    const counts = await repo.markPublishSessionFileUploaded(sessionId, relPath, deps.now().toISOString());
+    if (!counts) {
+      if (needsWrite) await r2.deleteStagingFile(sessionId, relPath);
+      return jsonFail("CONFLICT", "Publish session no longer accepts uploads");
+    }
+    const receipt: CloudUploadFileReceipt = {
+      path: relPath,
+      bytes: fileRow.bytes,
+      sha256Hex: fileRow.sha256_hex,
+      uploaded: true,
+      uploadedCount: counts.uploadedCount,
+      totalCount: counts.totalCount,
+    };
+    return jsonOk(receipt);
+  } finally {
+    if (needsWrite) await repo.endStagingUpload(sessionId, relPath);
+  }
+}
+
+async function streamStagingFile(
+  params: Parameters<typeof readBoundedStreamAndVerify>[0],
+  put: (body: ReadableStream<Uint8Array>) => Promise<void>,
+): Promise<BoundedStreamOutcome> {
+  const FixedLengthStream = (globalThis as {
+    FixedLengthStream?: new (length: number) => TransformStream<Uint8Array, Uint8Array>;
+  }).FixedLengthStream;
+  const stream = FixedLengthStream ? new FixedLengthStream(params.expectedBytes) : new TransformStream<Uint8Array, Uint8Array>();
+  const writer = stream.writable.getWriter();
+  let complete = false;
+  const result = put(stream.readable).then(() => { complete = true; });
+  void result.catch(() => {});
+  try {
+    const checked = await readBoundedStreamAndVerify({
+      ...params,
+      sink: async (chunk) => {
+        if (!complete) await Promise.race([writer.write(chunk), result]);
+      },
+    });
+    if (checked.ok) {
+      if (!complete) await Promise.race([writer.close(), result]);
+      await result;
+    }
+    return checked;
+  } finally {
+    await writer.abort().catch(() => {});
+    await result.catch(() => {});
+    writer.releaseLock();
+  }
 }
 
 export async function handleUploadSessionCover(params: {
   readonly request: Request;
   readonly sessionId: string;
+  readonly config: ResolvedCloudConfig;
   readonly deps: CloudRuntimeDeps;
   readonly repo: CloudD1Repo;
   readonly r2: CloudR2Store;
 }): Promise<Response> {
-  const { request, sessionId, deps, repo, r2 } = params;
+  const { request, sessionId, config, deps, repo, r2 } = params;
   const now = deps.now();
   const nowIso = now.toISOString();
 
   const auth = await requireAuthenticatedUser(request, repo, nowIso);
   if (!auth.ok) return auth.response;
+  if (config.quotas.globalPublishDisabled) {
+    return jsonFail("GLOBAL_CIRCUIT_OPEN", "Publishing is temporarily paused by global circuit breaker");
+  }
 
   const session = await repo.getPublishSession(sessionId);
   if (!session) {
@@ -457,7 +468,7 @@ export async function handleUploadSessionCover(params: {
   if (session.user_id !== auth.session.user.id) {
     return jsonFail("FORBIDDEN", "Publish session belongs to another account");
   }
-  if (session.status !== "open") {
+  if (session.status !== "open" || session.commit_started_at !== null) {
     return jsonFail("CONFLICT", `Publish session is already ${session.status}`);
   }
   if (session.expires_at <= nowIso) {
@@ -480,6 +491,7 @@ export async function handleUploadSessionCover(params: {
   const readRes = await readBoundedStreamAndVerify({
     request,
     expectedBytes: session.cover_expected_bytes,
+    expectedSha256: session.cover_expected_sha256,
     maxAllowedBytes: CLOUD_LIMITS.maxCoverBytes,
     scanSecrets: false,
   });
@@ -487,10 +499,6 @@ export async function handleUploadSessionCover(params: {
     return jsonFail(readRes.code, readRes.message, {
       ...(readRes.details !== undefined ? { details: readRes.details } : {}),
     });
-  }
-
-  if (readRes.sha256Hex !== session.cover_expected_sha256) {
-    return jsonFail("SHA256_MISMATCH", "Uploaded cover image SHA-256 does not match declaration");
   }
 
   const coverCheck = validateCoverImageBytes(readRes.bytes);
@@ -504,20 +512,33 @@ export async function handleUploadSessionCover(params: {
     );
   }
 
-  await r2.putStagingCover({
-    sessionId,
-    extension: coverCheck.value.extension,
-    body: readRes.bytes,
-    sha256Hex: readRes.sha256Hex,
-    contentType: coverCheck.value.mimeType,
-  });
-
-  await repo.markPublishSessionCoverUploaded({
-    sessionId,
-    extension: coverCheck.value.extension,
-    width: coverCheck.value.width,
-    height: coverCheck.value.height,
-  });
+  if (session.cover_uploaded !== 1) {
+    if (!await repo.beginStagingUpload(sessionId, null, deps.now().toISOString())) {
+      return jsonFail("CONFLICT", "Cover upload is already in progress or publish session has closed");
+    }
+    try {
+      await r2.putStagingCover({
+        sessionId,
+        extension: coverCheck.value.extension,
+        body: readRes.bytes,
+        sha256Hex: readRes.sha256Hex,
+        contentType: coverCheck.value.mimeType,
+      });
+      const marked = await repo.markPublishSessionCoverUploaded({
+        sessionId,
+        extension: coverCheck.value.extension,
+        width: coverCheck.value.width,
+        height: coverCheck.value.height,
+        nowIso: deps.now().toISOString(),
+      });
+      if (!marked) {
+        await r2.deleteStagingCover(sessionId, coverCheck.value.extension);
+        return jsonFail("CONFLICT", "Publish session no longer accepts uploads");
+      }
+    } finally {
+      await repo.endStagingUpload(sessionId, null);
+    }
+  }
 
   const receipt: CloudUploadCoverReceipt = {
     bytes: coverCheck.value.bytes,
@@ -565,7 +586,7 @@ export async function handleCommitPublishSession(params: {
   if (session.status === "committed") {
     return jsonFail("RELEASE_IMMUTABLE", "Publish session has already been committed");
   }
-  if (session.status !== "open") {
+  if (session.status !== "open" || session.commit_started_at !== null) {
     return jsonFail("CONFLICT", `Publish session is ${session.status} and cannot be committed`);
   }
   if (session.expires_at <= nowIso) {
@@ -584,6 +605,11 @@ export async function handleCommitPublishSession(params: {
   const existingRelease = await repo.getReleaseWithAuthor(session.release_id);
   if (existingRelease) {
     return jsonFail("RELEASE_IMMUTABLE", "Target releaseId already exists and is immutable");
+  }
+
+  const commitStartedAt = deps.now().toISOString();
+  if (!await repo.claimPublishCommit(sessionId, commitStartedAt)) {
+    return jsonFail("CONFLICT", "Publish session is already being committed or has closed");
   }
 
   const promoteRes = await r2.promoteStagingToRelease({
@@ -610,6 +636,7 @@ export async function handleCommitPublishSession(params: {
   });
 
   if (!promoteRes.ok) {
+    await repo.releasePublishCommit(sessionId, commitStartedAt);
     if (promoteRes.reason === "IMMUTABLE_EXISTS") {
       return jsonFail("RELEASE_IMMUTABLE", "Release storage keys already exist and cannot be overwritten");
     }
@@ -617,14 +644,19 @@ export async function handleCommitPublishSession(params: {
   }
 
   try {
-    await repo.commitPublishSessionAtomic({ session, files, nowIso });
+    await repo.commitPublishSessionAtomic({ session, files, commitStartedAt, nowIso: deps.now().toISOString() });
   } catch (err) {
-    await r2.deleteReleaseObjects(session.release_id);
-    throw err;
+    const current = await repo.getPublishSession(sessionId);
+    if (current?.status !== "committed") {
+      if (current?.status === "open" && current.commit_started_at === commitStartedAt) {
+        await r2.deleteReleaseObjects(session.release_id);
+        await repo.releasePublishCommit(sessionId, commitStartedAt);
+      }
+      throw err;
+    }
   }
 
-  // Clean up temporary staging objects after immutable commit
-  await r2.deleteStagingObjects(sessionId);
+  await cleanClosedStagingSession({ repo, r2, sessionId, nowIso }).catch(() => {});
 
   if (session.visibility === "public") {
     await rebuildCommunityFeedSnapshot({
@@ -633,7 +665,7 @@ export async function handleCommitPublishSession(params: {
       cache: deps.cache,
       origins: config.origins,
       now,
-    });
+    }).catch(() => {});
   }
 
   const committed = await repo.getReleaseWithAuthor(session.release_id);
@@ -652,8 +684,7 @@ export async function handleAbortPublishSession(params: {
   readonly r2: CloudR2Store;
 }): Promise<Response> {
   const { request, sessionId, deps, repo, r2 } = params;
-  const now = deps.now();
-  const nowIso = now.toISOString();
+  const nowIso = deps.now().toISOString();
 
   const auth = await requireAuthenticatedUser(request, repo, nowIso);
   if (!auth.ok) return auth.response;
@@ -669,18 +700,10 @@ export async function handleAbortPublishSession(params: {
     return jsonFail("CONFLICT", "Committed publish session cannot be aborted");
   }
 
-  await r2.deleteStagingObjects(sessionId);
-  const transitioned = await repo.markPublishSessionStatus(sessionId, "aborted");
-  if (transitioned && session.quota_reserved === 1) {
-    await releaseReservedPublishQuota({
-      repo,
-      userId: session.user_id,
-      clientIpHash: session.client_ip_hash,
-      bundleBytes: session.total_bytes + (session.cover_expected_bytes ?? 0),
-      windowDay: session.quota_window_day,
-      now,
-    });
+  if (session.status === "open" && !await repo.markPublishSessionStatus(session, "aborted", nowIso)) {
+    return jsonFail("CONFLICT", "Publish session is already being committed or has closed");
   }
+  await cleanClosedStagingSession({ repo, r2, sessionId, nowIso });
 
   return jsonOk({ aborted: true, sessionId });
 }
@@ -782,14 +805,16 @@ export async function handleUpdateAuthorRelease(params: {
   const nextTags = patch.tags ?? existingTags;
   const nextVisibility = patch.visibility ?? release.visibility;
 
-  await repo.updateReleaseMetadata({
+  const updatedMetadata = await repo.updateReleaseMetadata({
     releaseId,
     title: nextTitle,
     description: nextDescription,
     tags: nextTags,
     visibility: nextVisibility,
     nowIso,
+    previous: release,
   });
+  if (!updatedMetadata) return jsonFail("CONFLICT", "Release changed concurrently; refresh and retry");
 
   await repo.appendAuditLog({
     auditLogId: generateOpaqueId("aud"),
@@ -854,32 +879,33 @@ export async function handleUnpublishAuthorRelease(params: {
   }
 
   const files = await repo.listReleaseFiles(releaseId);
-  await repo.setReleaseStatus({
+  const transitioned = await repo.setReleaseStatus({
     releaseId,
     status: "unpublished_by_author",
     assetsPurged: true,
     nowIso,
+    from: ["active", "hidden_under_review", "unpublished_by_author"],
+    audit: {
+      auditLogId: generateOpaqueId("aud"),
+      action: "author_unpublish",
+      targetReleaseId: releaseId,
+      targetUserId: release.author_id,
+      actorId: auth.session.user.id,
+      actorRole: "author",
+      reason: "Author unpublished release",
+      nowIso,
+    },
   });
+  if (!transitioned) return jsonFail("CONFLICT", "Release changed concurrently; refresh and retry");
 
-  const deletedCount = await r2.deleteReleaseObjects(releaseId);
+  await r2.deleteReleaseObjects(releaseId);
+  await repo.markReleasePurgeComplete(releaseId);
   const cachePurged = await purgeReleaseEdgeCaches({
     cache: deps.cache,
     origins: config.origins,
     releaseId,
     filePaths: files.map((f) => f.rel_path),
     coverExtension: release.cover_extension,
-  });
-
-  await repo.appendAuditLog({
-    auditLogId: generateOpaqueId("aud"),
-    action: "author_unpublish",
-    targetReleaseId: releaseId,
-    targetUserId: release.author_id,
-    actorId: auth.session.user.id,
-    actorRole: "author",
-    reason: "Author unpublished release",
-    metadata: { deletedObjectCount: deletedCount, cachePurged },
-    nowIso,
   });
 
   if (release.visibility === "public") {
@@ -912,25 +938,34 @@ export async function runScheduledCleanup(params: {
   const { repo, r2, now } = params;
   const nowIso = now.toISOString();
 
-  const expiredSessions = await repo.listExpiredOpenPublishSessions(nowIso, 50);
+  const staleCommitCutoff = new Date(now.getTime() - STALE_COMMIT_MS).toISOString();
+  const expiredSessions = await repo.listExpiredOpenPublishSessions(nowIso, staleCommitCutoff);
   let expiredSessionsCleaned = 0;
   let stagingObjectsDeleted = 0;
 
   for (const session of expiredSessions) {
-    stagingObjectsDeleted += await r2.deleteStagingObjects(session.session_id);
-    const transitioned = await repo.markPublishSessionStatus(session.session_id, "expired");
-    if (transitioned) {
-      expiredSessionsCleaned += 1;
-      if (session.quota_reserved === 1) {
-        await releaseReservedPublishQuota({
-          repo,
-          userId: session.user_id,
-          clientIpHash: session.client_ip_hash,
-          bundleBytes: session.total_bytes + (session.cover_expected_bytes ?? 0),
-          windowDay: session.quota_window_day,
-          now,
-        });
+    const transitioned = await repo.markPublishSessionStatus(session, "expired", nowIso, staleCommitCutoff);
+    if (transitioned) expiredSessionsCleaned += 1;
+  }
+
+  for (const session of await repo.listPublishSessionsNeedingCleanup()) {
+    try {
+      if (session.status === "expired" && session.commit_started_at !== null &&
+          !await repo.getReleaseWithAuthor(session.release_id)) {
+        await r2.deleteReleaseObjects(session.release_id);
       }
+      stagingObjectsDeleted += await cleanClosedStagingSession({ repo, r2, sessionId: session.session_id, nowIso });
+    } catch {
+      // Keep the session eligible for the next cleanup run.
+    }
+  }
+
+  for (const releaseId of await repo.listReleasesNeedingPurge()) {
+    try {
+      await r2.deleteReleaseObjects(releaseId);
+      await repo.markReleasePurgeComplete(releaseId);
+    } catch {
+      // The durable purge marker lets a later run finish transient storage failures.
     }
   }
 
@@ -939,4 +974,15 @@ export async function runScheduledCleanup(params: {
   await repo.purgeExpiredEphemeralRecords(retentionCutoff);
 
   return { expiredSessionsCleaned, stagingObjectsDeleted };
+}
+
+async function cleanClosedStagingSession(params: {
+  readonly repo: CloudD1Repo;
+  readonly r2: CloudR2Store;
+  readonly sessionId: string;
+  readonly nowIso: string;
+}): Promise<number> {
+  const count = await params.r2.deleteStagingObjects(params.sessionId);
+  await params.repo.markPublishCleanupComplete(params.sessionId, params.nowIso);
+  return count;
 }

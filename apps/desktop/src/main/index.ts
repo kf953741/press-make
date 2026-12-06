@@ -2428,6 +2428,7 @@ async function bootstrapDesktopApp(): Promise<void> {
   const secretStore = createElectronSecretStore();
   const cloudSecretStore = createElectronSecretStore(
     path.join(app.getPath("userData"), CLOUD_SESSION_STORAGE_FILENAME),
+    true,
   );
   const godotService = new DesktopGodotService(
     path.join(app.getPath("userData"), "engine-settings.json"),

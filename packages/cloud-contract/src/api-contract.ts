@@ -22,6 +22,7 @@ import { validationFail, validationOk, type ValidationResult } from "./errors.js
 import {
   CLOUD_COVER_MIME_TO_EXTENSION,
   isValidSha256Hex,
+  scanTextForSecrets,
   validatePublishManifest,
   validateSafeRelativeArtifactPath,
   type CloudCoverExtension,
@@ -668,6 +669,13 @@ function validateVisibilityField(raw: unknown): ValidationResult<CloudVisibility
   return validationOk(raw as CloudVisibility);
 }
 
+function validateShareableMetadataText(fields: readonly string[]): ValidationResult<true> {
+  const findings = scanTextForSecrets(fields.join("\n"));
+  return findings.length
+    ? validationFail("SECRET_CONTENT_BLOCKED", "Remove credentials from the release metadata before publishing", { findings })
+    : validationOk(true);
+}
+
 export function validateReleaseMetadataInput(
   raw: unknown,
 ): ValidationResult<CloudReleaseMetadataInput> {
@@ -682,6 +690,9 @@ export function validateReleaseMetadataInput(
 
   const tags = validateTagsField(obj.tags);
   if (!tags.ok) return tags;
+
+  const shareable = validateShareableMetadataText([title.value, description.value, ...tags.value]);
+  if (!shareable.ok) return shareable;
 
   const visibility = validateVisibilityField(obj.visibility ?? "unlisted");
   if (!visibility.ok) return visibility;
@@ -853,6 +864,9 @@ export function validateUpdateReleaseRequest(
       "At least one mutable metadata field (visibility, title, description, tags) must be provided",
     );
   }
+
+  const shareable = validateShareableMetadataText([title ?? "", description ?? "", ...(tags ?? [])]);
+  if (!shareable.ok) return shareable;
 
   return validationOk({
     ...(visibility !== undefined ? { visibility } : {}),

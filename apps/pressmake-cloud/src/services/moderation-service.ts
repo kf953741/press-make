@@ -58,6 +58,7 @@ export async function handleSubmitReleaseReport(params: {
 
   const clientIp = extractClientIp(request);
   const turnstile = await verifyTurnstileServerSide({
+    portalOrigin: config.origins.portalOrigin,
     token: validated.value.turnstileToken,
     remoteIp: clientIp,
     env,
@@ -95,7 +96,7 @@ export async function handleSubmitReleaseReport(params: {
   }
 
   const reportId = generateOpaqueId("rpt");
-  await repo.insertReport({
+  const inserted = await repo.insertReport({
     reportId,
     releaseId,
     reason: validated.value.reason,
@@ -104,43 +105,51 @@ export async function handleSubmitReleaseReport(params: {
     reporterHash,
     reporterIpHash: ipHash,
     nowIso,
+    hour: hourKey,
+    hourlyLimit: config.quotas.reportsPerIpPerHour,
   });
-  await repo.incrementQuotaCounter(`report_ip:${ipHash}`, "reports", hourKey, 1, nowIso);
+  if (!inserted) {
+    if (await repo.hasReporterReportedRelease(releaseId, reporterHash)) {
+      return jsonFail("REPORT_DUPLICATE", "You have already submitted a report for this release");
+    }
+    const current = await repo.getReleaseWithAuthor(releaseId);
+    if (current?.status === "taken_down") return jsonFail("RELEASE_TAKEN_DOWN", "Release has already been taken down");
+    if (!current || current.status === "unpublished_by_author") return jsonFail("RELEASE_NOT_FOUND", "Release not found");
+    return jsonFail("RATE_LIMITED", "Too many abuse reports submitted from this IP address");
+  }
 
   const openReportCount = await repo.countOpenUniqueReports(releaseId);
   const isHighConfidence = HIGH_CONFIDENCE_SET.has(validated.value.reason);
-  const thresholdMet =
-    (isHighConfidence && openReportCount >= config.quotas.highConfidenceAutoHideThreshold) ||
-    openReportCount >= config.quotas.autoHideUniqueReportThreshold;
+  const minimumOpenReports = isHighConfidence
+    ? Math.min(config.quotas.highConfidenceAutoHideThreshold, config.quotas.autoHideUniqueReportThreshold)
+    : config.quotas.autoHideUniqueReportThreshold;
 
   let autoHidden = false;
-  if (release.status === "active" && thresholdMet) {
-    autoHidden = true;
-    const files = await repo.listReleaseFiles(releaseId);
-    await repo.setReleaseStatus({
+  if (release.status === "active" && openReportCount >= minimumOpenReports) {
+    autoHidden = await repo.setReleaseStatus({
       releaseId,
       status: "hidden_under_review",
       nowIso,
-    });
-    await repo.appendAuditLog({
-      auditLogId: generateOpaqueId("aud"),
-      action: "auto_hide",
-      targetReleaseId: releaseId,
-      targetUserId: release.author_id,
-      actorId: "system:auto-moderation",
-      actorRole: "system",
-      reason: isHighConfidence
-        ? `High-confidence abuse report (${validated.value.reason})`
-        : `Reached unique report auto-hide threshold (${openReportCount})`,
-      metadata: {
-        reportId,
-        reasonCategory: validated.value.reason,
-        openReportCount,
-        visibility: release.visibility,
+      from: ["active"],
+      minimumOpenReports,
+      audit: {
+        auditLogId: generateOpaqueId("aud"),
+        action: "auto_hide",
+        targetReleaseId: releaseId,
+        targetUserId: release.author_id,
+        actorId: "system:auto-moderation",
+        actorRole: "system",
+        reason: isHighConfidence
+          ? `High-confidence abuse report (${validated.value.reason})`
+          : `Reached unique report auto-hide threshold (${openReportCount})`,
+        metadata: { reportId, reasonCategory: validated.value.reason, openReportCount, visibility: release.visibility },
+        nowIso,
       },
-      nowIso,
     });
+  }
 
+  if (autoHidden) {
+    const files = await repo.listReleaseFiles(releaseId);
     await purgeReleaseEdgeCaches({
       cache: deps.cache,
       origins: config.origins,
@@ -259,26 +268,27 @@ export async function handleAdminTakedownRelease(params: {
   const files = await repo.listReleaseFiles(releaseId);
   const req = validated.value;
 
-  await repo.setReleaseStatus({
+  const auditLogId = generateOpaqueId("aud");
+  const transitioned = await repo.setReleaseStatus({
     releaseId,
     status: "taken_down",
-    assetsPurged: req.purgeAssets || release.assets_purged === 1,
+    assetsPurged: req.purgeAssets,
     nowIso,
+    from: [release.status],
+    resolveReports: "resolved",
+    audit: {
+      auditLogId,
+      action: "admin_takedown",
+      targetReleaseId: releaseId,
+      targetUserId: release.author_id,
+      actorId: admin.actorId,
+      actorRole: "admin",
+      reason: req.reason,
+      metadata: { purgeAssets: req.purgeAssets, suspendAuthor: req.suspendAuthor, previousStatus: release.status },
+      nowIso,
+    },
   });
-  await repo.resolveReportsForRelease(releaseId, "resolved", nowIso);
-
-  let deletedObjectCount = 0;
-  if (req.purgeAssets) {
-    deletedObjectCount = await r2.deleteReleaseObjects(releaseId);
-  }
-
-  const cachePurged = await purgeReleaseEdgeCaches({
-    cache: deps.cache,
-    origins: config.origins,
-    releaseId,
-    filePaths: files.map((f) => f.rel_path),
-    coverExtension: release.cover_extension,
-  });
+  if (!transitioned) return jsonFail("CONFLICT", "Release changed concurrently; refresh and retry");
 
   if (req.suspendAuthor) {
     await repo.suspendUserAndRevokeSessions(release.author_id, nowIso);
@@ -294,24 +304,17 @@ export async function handleAdminTakedownRelease(params: {
     });
   }
 
-  const auditLogId = generateOpaqueId("aud");
-  await repo.appendAuditLog({
-    auditLogId,
-    action: "admin_takedown",
-    targetReleaseId: releaseId,
-    targetUserId: release.author_id,
-    actorId: admin.actorId,
-    actorRole: "admin",
-    reason: req.reason,
-    metadata: {
-      purgeAssets: req.purgeAssets,
-      deletedObjectCount,
-      cachePurged,
-      suspendAuthor: req.suspendAuthor,
-      previousStatus: release.status,
-      visibility: release.visibility,
-    },
-    nowIso,
+  if (req.purgeAssets) {
+    await r2.deleteReleaseObjects(releaseId);
+    await repo.markReleasePurgeComplete(releaseId);
+  }
+
+  const cachePurged = await purgeReleaseEdgeCaches({
+    cache: deps.cache,
+    origins: config.origins,
+    releaseId,
+    filePaths: files.map((f) => f.rel_path),
+    coverExtension: release.cover_extension,
   });
 
   await rebuildCommunityFeedSnapshot({
@@ -369,25 +372,26 @@ export async function handleAdminRestoreRelease(params: {
     );
   }
 
-  await repo.setReleaseStatus({
+  const auditLogId = generateOpaqueId("aud");
+  const transitioned = await repo.setReleaseStatus({
     releaseId,
     status: "active",
     nowIso,
+    from: [release.status],
+    resolveReports: "dismissed",
+    audit: {
+      auditLogId,
+      action: "admin_restore",
+      targetReleaseId: releaseId,
+      targetUserId: release.author_id,
+      actorId: admin.actorId,
+      actorRole: "admin",
+      reason: validated.value.reason,
+      metadata: { previousStatus: release.status },
+      nowIso,
+    },
   });
-  await repo.resolveReportsForRelease(releaseId, "dismissed", nowIso);
-
-  const auditLogId = generateOpaqueId("aud");
-  await repo.appendAuditLog({
-    auditLogId,
-    action: "admin_restore",
-    targetReleaseId: releaseId,
-    targetUserId: release.author_id,
-    actorId: admin.actorId,
-    actorRole: "admin",
-    reason: validated.value.reason,
-    metadata: { previousStatus: release.status },
-    nowIso,
-  });
+  if (!transitioned) return jsonFail("CONFLICT", "Release changed concurrently; refresh and retry");
 
   if (release.visibility === "public") {
     await rebuildCommunityFeedSnapshot({

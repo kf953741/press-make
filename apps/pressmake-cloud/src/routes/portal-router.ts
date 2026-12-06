@@ -130,12 +130,7 @@ export async function handlePortalRequest(params: {
       query: effectiveQuery,
       source,
     });
-    const headers = buildPortalResponseHeaders({
-      cacheControl:
-        source === "snapshot"
-          ? `public, max-age=${CLOUD_LIMITS.feedSnapshotCacheMaxAgeSeconds}`
-          : "no-store",
-    });
+    const headers = buildPortalResponseHeaders();
     return new Response(method === "HEAD" ? null : html, { status: 200, headers });
   }
 
@@ -266,7 +261,6 @@ async function handlePlayShellPage(params: {
     sandboxOrigin,
     allowTurnstile: true,
     noindex,
-    cacheControl: release.visibility === "public" ? "public, max-age=30" : "no-store",
   });
   return new Response(method === "HEAD" ? null : html, { status: 200, headers });
 }
@@ -283,16 +277,6 @@ async function handleCoverProxy(params: {
   const { method, releaseId, ext, config, deps, repo, r2 } = params;
   const cacheUrl = buildPortalCoverUrl(releaseId, ext, config.origins);
   const cacheReq = new Request(cacheUrl, { method: "GET" });
-
-  if (deps.cache) {
-    const cached = await deps.cache.match(cacheReq);
-    if (cached) {
-      return new Response(method === "HEAD" ? null : cached.body, {
-        status: cached.status,
-        headers: cached.headers,
-      });
-    }
-  }
 
   const release = await repo.getReleaseWithAuthor(releaseId);
   if (!release || release.status === "unpublished_by_author" || release.cover_extension !== ext) {
@@ -314,6 +298,15 @@ async function handleCoverProxy(params: {
     });
   }
 
+  const noindex = shouldNoIndexPortalRelease(release.visibility);
+  const cached = await deps.cache?.match(cacheReq);
+  if (cached) {
+    const headers = new Headers(cached.headers);
+    headers.set("cache-control", "no-store");
+    if (noindex) headers.set("x-robots-tag", "noindex, nofollow");
+    return new Response(method === "HEAD" ? null : cached.body, { status: cached.status, headers });
+  }
+
   const obj = await r2.getReleaseCover(releaseId, ext);
   if (!obj) {
     return new Response("Not Found", {
@@ -330,13 +323,12 @@ async function handleCoverProxy(params: {
     "cross-origin-resource-policy": "same-origin",
     "cache-control": `public, max-age=${CLOUD_LIMITS.immutableAssetCacheMaxAgeSeconds}, immutable`,
   };
-  if (shouldNoIndexPortalRelease(release.visibility)) {
-    headers["x-robots-tag"] = "noindex, nofollow";
-  }
-
   if (deps.cache) {
     await deps.cache.put(cacheReq, new Response(bytes, { status: 200, headers }));
   }
+
+  headers["cache-control"] = "no-store";
+  if (noindex) headers["x-robots-tag"] = "noindex, nofollow";
 
   return new Response(method === "HEAD" ? null : bytes, { status: 200, headers });
 }

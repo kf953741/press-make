@@ -27,6 +27,14 @@ main = "src/index.ts"
 compatibility_date = "2026-04-01"
 workers_dev = false
 
+# Cloudflare permits a leading hostname wildcard. Add more-specific routes or
+# Worker exclusions for existing sibling hosts before enabling the wildcard.
+# The Worker admits only the portal and valid first-level sandbox hosts.
+routes = [
+  { pattern = "play.bigsmart.cc/*", zone_name = "bigsmart.cc" },
+  { pattern = "*.bigsmart.cc/*", zone_name = "bigsmart.cc" }
+]
+
 [vars]
 PORTAL_ORIGIN = "https://play.bigsmart.cc"
 SANDBOX_HOST_PATTERN = "g-{releaseId}.bigsmart.cc"
@@ -41,12 +49,6 @@ ALLOW_LOCALHOST_HTTP = "false"
 # QUOTA_DAILY_PUBLISHES_PER_IP = "20"
 # QUOTA_GLOBAL_DAILY_PUBLISHES = "500"
 # QUOTA_GLOBAL_DAILY_UPLOAD_BYTES = "5368709120"
-
-# Portal/API + 1st-level sandbox wildcard routes (requires proxied DNS records in bigsmart.cc zone)
-routes = [
-  { pattern = "play.bigsmart.cc/*", zone_name = "bigsmart.cc" },
-  { pattern = "g-*.bigsmart.cc/*", zone_name = "bigsmart.cc" }
-]
 
 # Strictly private R2 bucket (keep r2.dev disabled and attach no public bucket domain)
 [[r2_buckets]]

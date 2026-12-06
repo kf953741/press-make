@@ -402,8 +402,8 @@ describe("deploy/pressmake-cloud streaming client", () => {
     // 2. Secret content split across a 64 KiB stream boundary (must NOT leak raw token in error!)
     const contentDir = await makeTempDir("pm-cloud-secret-content-");
     await writeFile(path.join(contentDir, "index.html"), "<html></html>");
-    const leakedSecret = "ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
-    const paddedJs = `const pad = "${" ".repeat(65518)}"; const k = "${leakedSecret}";`;
+    const leakedSecret = "sampleCredential0123456789ABCDEF";
+    const paddedJs = `${" ".repeat(65500)}const CLOUDFLARE_API_TOKEN${" ".repeat(2048)}= "${leakedSecret}";`;
     await writeFile(path.join(contentDir, "main.js"), paddedJs);
     let secretErr: unknown;
     try {
@@ -455,10 +455,10 @@ describe("deploy/pressmake-cloud streaming client", () => {
 
     // 4. Symlink inside artifact directory
     const symDir = await makeTempDir("pm-cloud-symlink-");
-    const outsideFile = path.join(await makeTempDir("pm-cloud-outside-"), "outside.txt");
-    await writeFile(outsideFile, "secret");
+    const outsideDir = await makeTempDir("pm-cloud-outside-");
+    await writeFile(path.join(outsideDir, "outside.txt"), "secret");
     await writeFile(path.join(symDir, "index.html"), "<html></html>");
-    await symlink(outsideFile, path.join(symDir, "link.txt"));
+    await symlink(outsideDir, path.join(symDir, "linked-assets"), process.platform === "win32" ? "junction" : "dir");
     await expect(
       publishArtifactToPressMakeCloud({
         portalOrigin: "https://play.bigsmart.cc",

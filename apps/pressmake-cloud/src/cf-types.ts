@@ -55,7 +55,7 @@ export interface R2Conditional {
 }
 
 export interface R2PutOptions {
-  onlyIf?: R2Conditional;
+  onlyIf?: R2Conditional | Headers;
   httpMetadata?: R2HTTPMetadata;
   customMetadata?: Record<string, string>;
   sha256?: ArrayBuffer | string;

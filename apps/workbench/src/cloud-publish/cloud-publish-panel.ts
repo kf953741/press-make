@@ -109,6 +109,7 @@ export function isSafeExternalHttpUrl(raw: string | null | undefined): boolean {
   if (!trimmed) return false;
   try {
     const parsed = new URL(trimmed);
+    if (parsed.username || parsed.password || /[\u0000-\u001f\u007f]/.test(trimmed)) return false;
     if (parsed.protocol === "https:") return true;
     if (parsed.protocol === "http:") {
       const host = parsed.hostname.toLowerCase();

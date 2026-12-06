@@ -980,6 +980,7 @@ describe("CloudPublishPanel (PressMake Cloud Phase 1 Workbench UI)", () => {
     expect(isSafeExternalHttpUrl("http://play.localhost:8787/g/abc123456789")).toBe(true);
     expect(isSafeExternalHttpUrl("http://evil.example.com/phish")).toBe(false);
     expect(isSafeExternalHttpUrl("javascript:alert(1)")).toBe(false);
+    expect(isSafeExternalHttpUrl("https://user:password@play.bigsmart.cc/g/abc123456789")).toBe(false);
     expect(isSafeExternalHttpUrl("data:text/html,<script>alert(1)</script>")).toBe(false);
   });
 

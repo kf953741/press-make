@@ -108,7 +108,8 @@ function parseStoredSessionRecord(raw: string): StoredCloudSessionRecord | null 
       typeof parsed.user !== "object" ||
       typeof parsed.user.id !== "string" ||
       !parsed.quotas ||
-      typeof parsed.quotas !== "object"
+      typeof parsed.quotas !== "object" ||
+      JSON.stringify({ user: parsed.user, quotas: parsed.quotas, expiresAt: parsed.expiresAt }).includes(parsed.accessToken)
     ) {
       return null;
     }
@@ -168,7 +169,8 @@ function sendCallbackHtml(
     "content-length": String(body.byteLength),
     "cache-control": "no-store",
     "x-content-type-options": "nosniff",
-    "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'",
+    "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'",
+    "referrer-policy": "no-referrer",
     connection: "close",
   });
   res.end(body, onFinished);
@@ -180,6 +182,7 @@ function sendCallbackPlain(res: ServerResponse, status: number, text: string): v
     "content-type": "text/plain; charset=utf-8",
     "content-length": String(body.byteLength),
     "cache-control": "no-store",
+    "x-content-type-options": "nosniff",
     connection: "close",
   });
   res.end(body);
@@ -245,14 +248,32 @@ export class CloudAuthManager {
     }
   }
 
-  private async saveStoredSession(record: StoredCloudSessionRecord): Promise<void> {
-    await this.secretStore.setSecret(CLOUD_SESSION_SECRET_KEY, JSON.stringify(record));
-    this.cachedAccessToken = record.accessToken;
+  private sessionWrite: Promise<unknown> = Promise.resolve();
+  private loginGeneration = 0;
+  private sessionVersion = 0;
+
+  private queueSessionWrite<T>(operation: () => Promise<T>): Promise<T> {
+    const result = this.sessionWrite.then(operation);
+    this.sessionWrite = result.catch(() => {});
+    return result;
   }
 
-  private async clearStoredSession(): Promise<void> {
-    this.cachedAccessToken = null;
-    await this.secretStore.deleteSecret(CLOUD_SESSION_SECRET_KEY).catch(() => {});
+  private async saveStoredSession(record: StoredCloudSessionRecord, isCurrent: () => boolean, replace = true): Promise<boolean> {
+    return this.queueSessionWrite(async () => {
+      if (!isCurrent()) return false;
+      if (replace) this.sessionVersion += 1;
+      await this.secretStore.setSecret(CLOUD_SESSION_SECRET_KEY, JSON.stringify(record));
+      this.cachedAccessToken = record.accessToken;
+      return true;
+    });
+  }
+
+  private async clearStoredSession(version: number): Promise<void> {
+    await this.queueSessionWrite(async () => {
+      if (this.sessionVersion !== version) return;
+      this.sessionVersion += 1;
+      await this.secretStore.deleteSecret(CLOUD_SESSION_SECRET_KEY);
+    });
   }
 
   private closeLoopbackServer(active: PendingDesktopLogin): void {
@@ -345,6 +366,7 @@ export class CloudAuthManager {
     }
     // Replace any previous pending browser login attempt cleanly.
     this.teardownPendingLogin();
+    const generation = ++this.loginGeneration;
 
     const { codeVerifier, codeChallenge } = generatePkcePair();
     const state = generateDesktopState();
@@ -372,6 +394,10 @@ export class CloudAuthManager {
       timer,
       inFlightExchange: null,
     };
+    if (generation !== this.loginGeneration) {
+      this.teardownPendingLogin(createdPending);
+      throw new Error("PressMake Cloud sign-in was superseded");
+    }
     this.pendingLogin = createdPending;
 
     const authUrl = new URL(CLOUD_API_ROUTES.portalDesktopAuth, portalOrigin);
@@ -428,6 +454,18 @@ export class CloudAuthManager {
       return;
     }
 
+    const address = pending.server?.address() as AddressInfo | null | undefined;
+    if (req.headers.host !== `${LOOPBACK_HOST}:${address?.port}` || !req.url?.startsWith(`${LOOPBACK_CALLBACK_PATH}?`)) {
+      sendCallbackPlain(res, 400, "Invalid callback authority");
+      return;
+    }
+
+    const cbState = parsedUrl.searchParams.get("state")?.trim() || parsedUrl.searchParams.get("desktopState")?.trim() || "";
+    if (!cbState || !constantTimeEqual(cbState, pending.state)) {
+      sendCallbackPlain(res, 400, "Invalid sign-in callback state");
+      return;
+    }
+
     const cbError = parsedUrl.searchParams.get("error")?.trim();
     if (cbError) {
       const detail =
@@ -451,12 +489,7 @@ export class CloudAuthManager {
       parsedUrl.searchParams.get("code")?.trim() ||
       parsedUrl.searchParams.get("desktopAuthCode")?.trim() ||
       "";
-    const cbState =
-      parsedUrl.searchParams.get("state")?.trim() ||
-      parsedUrl.searchParams.get("desktopState")?.trim() ||
-      "";
-
-    if (!code || !cbState || !constantTimeEqual(cbState, pending.state)) {
+    if (!code) {
       sendCallbackHtml(
         res,
         400,
@@ -558,7 +591,15 @@ export class CloudAuthManager {
           quotas: exchanged.quotas,
           updatedAt: new Date().toISOString(),
         };
-        await this.saveStoredSession(record);
+        const saved = await this.saveStoredSession(record, () => this.pendingLogin === pending);
+        if (!saved || this.pendingLogin !== pending) {
+          await logoutCloudSession({
+            portalOrigin: record.portalOrigin,
+            accessToken: record.accessToken,
+            ...(this.fetchImpl ? { fetchImpl: this.fetchImpl } : {}),
+          }).catch(() => {});
+          throw new Error("PressMake Cloud sign-in was superseded");
+        }
         this.teardownPendingLogin(pending, { deferServerClose: opts.deferServerClose });
 
         const status: CloudDesktopAuthStatus = {
@@ -588,6 +629,8 @@ export class CloudAuthManager {
   }
 
   async getAuthStatus(opts?: { readonly verifyRemote?: boolean }): Promise<CloudDesktopAuthStatus> {
+    await this.sessionWrite;
+    const version = this.sessionVersion;
     const activePortalOrigin = this.getConfiguredPortalOrigin();
     const signedOut: CloudDesktopAuthStatus = {
       signedIn: false,
@@ -605,7 +648,7 @@ export class CloudAuthManager {
       return signedOut;
     }
     if (isIsoExpired(stored.expiresAt)) {
-      await this.clearStoredSession();
+      await this.clearStoredSession(version);
       return signedOut;
     }
 
@@ -625,8 +668,9 @@ export class CloudAuthManager {
         accessToken: stored.accessToken,
         ...(this.fetchImpl ? { fetchImpl: this.fetchImpl } : {}),
       });
+      if (version !== this.sessionVersion) return this.getAuthStatus({ verifyRemote: false });
       if (!me.authenticated) {
-        await this.clearStoredSession();
+        await this.clearStoredSession(version);
         return signedOut;
       }
       const updatedRecord: StoredCloudSessionRecord = {
@@ -636,7 +680,8 @@ export class CloudAuthManager {
         expiresAt: me.expiresAt,
         updatedAt: new Date().toISOString(),
       };
-      await this.saveStoredSession(updatedRecord).catch(() => {});
+      const saved = await this.saveStoredSession(updatedRecord, () => version === this.sessionVersion, false).catch(() => true);
+      if (!saved) return this.getAuthStatus({ verifyRemote: false });
       return {
         signedIn: true,
         portalOrigin: updatedRecord.portalOrigin,
@@ -645,13 +690,14 @@ export class CloudAuthManager {
         expiresAt: updatedRecord.expiresAt,
       };
     } catch (err) {
+      if (version !== this.sessionVersion) return this.getAuthStatus({ verifyRemote: false });
       if (
         err instanceof PressMakeCloudApiError &&
         (err.code === "UNAUTHORIZED" ||
           err.code === "SESSION_EXPIRED" ||
           err.code === "ACCOUNT_SUSPENDED")
       ) {
-        await this.clearStoredSession();
+        await this.clearStoredSession(version);
         return signedOut;
       }
       // Preserve local session across transient offline/network blips.
@@ -669,12 +715,14 @@ export class CloudAuthManager {
    * Main-process-only credential accessor. NEVER return its result over IPC!
    */
   async getActiveCredentials(): Promise<ActiveCloudCredentials | null> {
+    await this.sessionWrite;
+    const version = this.sessionVersion;
     const activePortalOrigin = this.getConfiguredPortalOrigin();
     const stored = await this.readStoredSession();
-    if (!stored) return null;
+    if (!stored || version !== this.sessionVersion) return null;
     if (stored.portalOrigin !== activePortalOrigin) return null;
     if (isIsoExpired(stored.expiresAt)) {
-      await this.clearStoredSession();
+      await this.clearStoredSession(version);
       return null;
     }
     return {
@@ -696,8 +744,14 @@ export class CloudAuthManager {
   }
 
   async logout(): Promise<{ readonly ok: true }> {
+    this.loginGeneration += 1;
+    this.sessionVersion += 1;
     this.teardownPendingLogin();
-    const stored = await this.readStoredSession();
+    const stored = await this.queueSessionWrite(async () => {
+      const current = await this.readStoredSession();
+      await this.secretStore.deleteSecret(CLOUD_SESSION_SECRET_KEY);
+      return current;
+    });
     if (stored) {
       await logoutCloudSession({
         portalOrigin: stored.portalOrigin,
@@ -705,7 +759,6 @@ export class CloudAuthManager {
         ...(this.fetchImpl ? { fetchImpl: this.fetchImpl } : {}),
       }).catch(() => {});
     }
-    await this.clearStoredSession();
     this.explicitPortalOrigin = null;
     this.onAuthStatusChanged?.({
       signedIn: false,
@@ -718,6 +771,7 @@ export class CloudAuthManager {
   }
 
   dispose(): void {
+    this.loginGeneration += 1;
     this.teardownPendingLogin();
     this.cachedAccessToken = null;
   }

@@ -135,11 +135,12 @@ function assertAllowedMetafileBundle(
   }
   const inputPaths = Object.keys(metafile.inputs);
   const forbiddenInputs = inputPaths.filter((inputPath) =>
-    /(^|[\\/])playwright(-core)?([\\/]|$)/i.test(inputPath),
+    /(^|[\\/])playwright(-core)?([\\/]|$)/i.test(inputPath) ||
+    (bundleName === "main.mjs" && /(^|[\\/])(?:esbuild|@esbuild)([\\/]|$)/i.test(inputPath)),
   );
   if (forbiddenInputs.length > 0) {
     throw new Error(
-      `Bundle ${bundleName} pulled forbidden playwright input(s): ${forbiddenInputs.join(", ")}`,
+      `Bundle ${bundleName} pulled forbidden input(s): ${forbiddenInputs.join(", ")}`,
     );
   }
   for (const requiredSubstr of options.requiredInputSubstrings ?? []) {

@@ -76,13 +76,34 @@ export async function readJsonBody(
   options: { readonly allowEmpty?: boolean; readonly maxBytes?: number } = {},
 ): Promise<{ readonly ok: true; readonly value: unknown } | { readonly ok: false; readonly response: Response }> {
   const maxBytes = options.maxBytes ?? 256 * 1024;
-  const text = await request.text();
-  if (text.length > maxBytes) {
-    return {
-      ok: false,
-      response: jsonFail("INVALID_REQUEST", `JSON body exceeds maximum allowed size (${maxBytes} bytes)`),
-    };
+  const reader = request.body?.getReader();
+  const decoder = new TextDecoder("utf-8", { fatal: true });
+  const textChunks: string[] = [];
+  let bytes = 0;
+  if (reader) {
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        bytes += value.byteLength;
+        if (bytes > maxBytes) {
+          await reader.cancel().catch(() => {});
+          return {
+            ok: false,
+            response: jsonFail("INVALID_REQUEST", `JSON body exceeds maximum allowed size (${maxBytes} bytes)`),
+          };
+        }
+        textChunks.push(decoder.decode(value, { stream: true }));
+      }
+      textChunks.push(decoder.decode());
+    } catch {
+      await reader.cancel().catch(() => {});
+      return { ok: false, response: jsonFail("INVALID_REQUEST", "Malformed JSON request body") };
+    } finally {
+      reader.releaseLock();
+    }
   }
+  const text = textChunks.join("");
   if (text.trim().length === 0) {
     if (options.allowEmpty) {
       return { ok: true, value: {} };

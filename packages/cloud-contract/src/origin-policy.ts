@@ -319,9 +319,7 @@ export function normalizeCloudOriginConfig(
     }
   }
 
-  // Enforce a non-empty prefix/suffix when sharing the exact same parent domain as the portal
-  // (e.g. `play.bigsmart.cc` + `g-{releaseId}.bigsmart.cc`) so routes like `g-*.bigsmart.cc/*`
-  // never shadow portal or sibling infrastructure subdomains (`api.`, `www.`, `mail.`).
+  // Reserve a recognizable label prefix or suffix for sandbox hosts on a shared parent domain.
   if (
     portalHostname.endsWith(`.${sandboxParentDomain}`) &&
     !portalHostname.slice(0, portalHostname.length - sandboxParentDomain.length - 1).includes(".") &&
@@ -335,6 +333,10 @@ export function normalizeCloudOriginConfig(
 
   const sandboxProtocol: "https:" | "http:" =
     allowLocalhostHttp && isLocalhostDomain(sandboxParentDomain) ? portalProtocol : "https:";
+  if (sandboxPort) {
+    sandboxPort = String(Number(sandboxPort));
+    if (sandboxPort === (sandboxProtocol === "https:" ? "443" : "80")) sandboxPort = "";
+  }
 
   return {
     portalOrigin,
@@ -371,7 +373,7 @@ export function deriveCloudflareWorkerRoutes(
   const cfg = ensureNormalizedConfig(config);
   return {
     portalRoute: `${cfg.portalHostname}/*`,
-    sandboxRoute: `${cfg.sandboxLabelPrefix}*${cfg.sandboxLabelSuffix}.${cfg.sandboxParentDomain}/*`,
+    sandboxRoute: `*.${cfg.sandboxParentDomain}/*`,
     universalSslPattern: `*.${cfg.sandboxParentDomain}`,
   };
 }
@@ -442,10 +444,11 @@ export function parseReleaseIdFromSandboxHost(
   if (colonIdx >= 0) {
     hostname = raw.slice(0, colonIdx);
     port = raw.slice(colonIdx + 1);
+    if (!port) return null;
   }
   if (cfg.sandboxPort) {
-    if (port && port !== cfg.sandboxPort) return null;
-  } else if (port && port !== "443" && !(cfg.allowLocalhostHttp && port === "80")) {
+    if (port !== cfg.sandboxPort) return null;
+  } else if (port && port !== (cfg.sandboxProtocol === "https:" ? "443" : "80")) {
     return null;
   }
 
@@ -478,11 +481,12 @@ export function classifyCloudRequestHost(
   const colonIdx = raw.lastIndexOf(":");
   const hostname = colonIdx >= 0 ? raw.slice(0, colonIdx) : raw;
   const port = colonIdx >= 0 ? raw.slice(colonIdx + 1) : "";
+  if (colonIdx >= 0 && !port) return { kind: "unknown" };
 
   const expectedPortalPort = cfg.portalPort;
   const portalPortMatches = expectedPortalPort
     ? port === expectedPortalPort
-    : port === "" || port === "443" || (cfg.allowLocalhostHttp && port === "80");
+    : port === "" || port === (cfg.portalProtocol === "https:" ? "443" : "80");
 
   if (hostname === cfg.portalHostname && portalPortMatches) {
     return { kind: "portal" };
@@ -575,6 +579,7 @@ export function buildSandboxCsp(options: {
     "object-src 'none'",
     "base-uri 'none'",
     "form-action 'none'",
+    `sandbox ${GAME_IFRAME_SANDBOX_VALUE}`,
     `frame-ancestors ${cfg.portalOrigin}`,
   ].join("; ");
 }

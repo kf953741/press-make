@@ -199,10 +199,15 @@ export function resolveCloudConfig(env: CloudWorkerEnv): ResolvedCloudConfig {
     ),
   };
 
+  const hashPepper = env.SECRET_HASH_PEPPER?.trim();
+  if (!hashPepper && !origins.portalOrigin.startsWith("http://")) {
+    throw new Error("SECRET_HASH_PEPPER is required for a production portal");
+  }
+
   return {
     origins,
     quotas,
-    hashPepper: env.SECRET_HASH_PEPPER?.trim() || "pressmake-cloud-dev-pepper-v1",
+    hashPepper: hashPepper || "pressmake-cloud-dev-pepper-v1",
     githubConfigured: Boolean(env.GITHUB_CLIENT_ID?.trim() && env.GITHUB_CLIENT_SECRET?.trim()),
     emailOtpConfigured: Boolean(env.RESEND_API_KEY?.trim() && env.EMAIL_FROM?.trim()),
     turnstileConfigured: Boolean(env.TURNSTILE_SECRET_KEY?.trim()),
@@ -225,11 +230,6 @@ export function resolveDefaultRuntimeDeps(overrides?: Partial<CloudRuntimeDeps>)
 export function extractClientIp(request: Request): string {
   const cfIp = request.headers.get("cf-connecting-ip")?.trim();
   if (cfIp) return cfIp;
-  const xff = request.headers.get("x-forwarded-for")?.trim();
-  if (xff) {
-    const first = xff.split(",")[0]?.trim();
-    if (first) return first;
-  }
   return "127.0.0.1";
 }
 

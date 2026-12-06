@@ -240,6 +240,9 @@ export function validateSafeRelativeArtifactPath(relPath: unknown): ValidationRe
       `Percent-encoding, query, or fragment characters are forbidden in artifact path: ${relPath}`,
     );
   }
+  if (relPath === "api/v1" || relPath.startsWith("api/v1/")) {
+    return validationFail("PATH_UNSAFE", "Artifact paths cannot use the reserved API namespace");
+  }
 
   const segments = relPath.split("/");
   if (segments.length > CLOUD_LIMITS.maxPathDepth) {

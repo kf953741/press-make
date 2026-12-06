@@ -28,13 +28,18 @@ function snapshotCacheRequest(origins: NormalizedCloudOriginConfig): Request {
   });
 }
 
-function buildSnapshotJsonResponse(snapshot: CloudCommunityFeedSnapshot): Response {
+function buildSnapshotJsonResponse(snapshot: CloudCommunityFeedSnapshot, revision?: number): Response {
   return new Response(JSON.stringify(snapshot), {
     status: 200,
     headers: {
       "content-type": "application/json; charset=utf-8",
       "x-content-type-options": "nosniff",
-      "cache-control": `public, max-age=${CLOUD_LIMITS.feedSnapshotCacheMaxAgeSeconds}, stale-while-revalidate=120`,
+      ...(revision === undefined
+        ? { "cache-control": "no-store" }
+        : {
+            "cache-control": `public, max-age=${CLOUD_LIMITS.feedSnapshotCacheMaxAgeSeconds}`,
+            "x-pm-feed-revision": String(revision),
+          }),
     },
   });
 }
@@ -45,7 +50,8 @@ export async function rebuildCommunityFeedSnapshot(params: {
   readonly cache: CfCache | null;
   readonly origins: NormalizedCloudOriginConfig;
   readonly now: Date;
-}): Promise<CloudCommunityFeedSnapshot> {
+}, revision?: number): Promise<CloudCommunityFeedSnapshot> {
+  revision ??= await params.repo.getCommunityFeedRevision();
   const { rows, nextCursor } = await params.repo.queryPublicFeed(
     {
       limit: CLOUD_LIMITS.defaultFeedPageSize,
@@ -62,7 +68,7 @@ export async function rebuildCommunityFeedSnapshot(params: {
     nextCursor,
   };
 
-  await params.r2.writeFeedSnapshot(snapshot);
+  await params.r2.writeFeedSnapshot(snapshot, revision);
   await purgeFeedEdgeCaches(params.cache, params.origins);
   return snapshot;
 }
@@ -75,12 +81,13 @@ export async function loadOrBuildFeedSnapshot(params: {
   readonly now: Date;
 }): Promise<{ readonly snapshot: CloudCommunityFeedSnapshot; readonly source: "snapshot" | "d1" }> {
   const cacheReq = snapshotCacheRequest(params.origins);
+  const revision = await params.repo.getCommunityFeedRevision();
 
   if (params.cache) {
     const cached = await params.cache.match(cacheReq);
-    if (cached) {
+    if (cached?.headers.get("x-pm-feed-revision") === String(revision)) {
       try {
-        const parsed = (await cached.clone().json()) as CloudCommunityFeedSnapshot;
+        const parsed = (await cached.json()) as CloudCommunityFeedSnapshot;
         if (parsed && parsed.schemaVersion === 1 && Array.isArray(parsed.items)) {
           return { snapshot: parsed, source: "snapshot" };
         }
@@ -90,17 +97,17 @@ export async function loadOrBuildFeedSnapshot(params: {
     }
   }
 
-  const fromR2 = await params.r2.readFeedSnapshot();
+  const fromR2 = await params.r2.readFeedSnapshot(revision);
   if (fromR2) {
     if (params.cache) {
-      await params.cache.put(cacheReq, buildSnapshotJsonResponse(fromR2));
+      await params.cache.put(cacheReq, buildSnapshotJsonResponse(fromR2, revision));
     }
     return { snapshot: fromR2, source: "snapshot" };
   }
 
-  const rebuilt = await rebuildCommunityFeedSnapshot(params);
+  const rebuilt = await rebuildCommunityFeedSnapshot(params, revision);
   if (params.cache) {
-    await params.cache.put(cacheReq, buildSnapshotJsonResponse(rebuilt));
+    await params.cache.put(cacheReq, buildSnapshotJsonResponse(rebuilt, revision));
   }
   return { snapshot: rebuilt, source: "d1" };
 }
@@ -141,7 +148,7 @@ export async function queryCommunityFeed(params: {
   let decodedCursor = null;
   if (query.cursor) {
     decodedCursor = decodeReleaseFeedCursor(query.cursor);
-    if (!decodedCursor) {
+    if (!decodedCursor || (query.sort === "featured") !== (decodedCursor.f !== undefined)) {
       return { ok: false, message: "Malformed pagination cursor" };
     }
   }

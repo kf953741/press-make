@@ -16,6 +16,7 @@ export type TurnstileCheckOutcome =
 export async function verifyTurnstileServerSide(params: {
   readonly token: string;
   readonly remoteIp: string;
+  readonly portalOrigin: string;
   readonly env: CloudWorkerEnv;
   readonly deps: CloudRuntimeDeps;
 }): Promise<TurnstileCheckOutcome> {
@@ -83,8 +84,8 @@ export async function verifyTurnstileServerSide(params: {
         message: `Turnstile verification service responded with HTTP ${resp.status}`,
       };
     }
-    const payload = (await resp.json()) as { success?: boolean };
-    if (payload && payload.success === true) {
+    const payload = (await resp.json()) as { success?: boolean; hostname?: string };
+    if (payload?.success === true && payload.hostname === new URL(params.portalOrigin).hostname) {
       return { ok: true };
     }
     return {

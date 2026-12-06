@@ -8,6 +8,7 @@ import {
   CLOUD_LIMITS,
   buildClearHostOnlyCookieHeader,
   buildHostOnlyCookieHeader,
+  isValidLoopbackCallbackPort,
   validateDesktopExchangeRequest,
   type CloudAccountQuotaSnapshot,
   type CloudAuthMeResponse,
@@ -53,7 +54,7 @@ export async function authenticateRequest(
   if (bearer) {
     const tokenHash = await sha256Hex(bearer);
     const session = await repo.findActiveSession(tokenHash, nowIso);
-    if (!session) {
+    if (!session || session.sessionType !== "desktop") {
       return { kind: "unauthenticated", hadCookie: false, hadBearer: true };
     }
     if (session.suspendedAt) {
@@ -70,7 +71,7 @@ export async function authenticateRequest(
 
   const tokenHash = await sha256Hex(cookieToken);
   const session = await repo.findActiveSession(tokenHash, nowIso);
-  if (!session) {
+  if (!session || session.sessionType !== "web") {
     return { kind: "unauthenticated", hadCookie: true, hadBearer: false };
   }
   if (session.suspendedAt) {
@@ -113,7 +114,9 @@ export async function authenticateAdminRequest(
 ): Promise<AdminAuthResult> {
   const bearer = extractBearerToken(request);
   const configuredAdminToken = env.ADMIN_TOKEN?.trim();
-  if (bearer && configuredAdminToken && timingSafeEqualText(bearer, configuredAdminToken)) {
+  if (bearer && configuredAdminToken && timingSafeEqualText(
+    await sha256Hex(bearer), await sha256Hex(configuredAdminToken),
+  )) {
     return { ok: true, actorId: "admin:token" };
   }
 
@@ -197,6 +200,9 @@ export async function issueDesktopAuthCode(params: {
   readonly expiresAt: string;
   readonly redirectUrl?: string;
 }> {
+  if (params.desktopCallbackPort !== undefined && !isValidLoopbackCallbackPort(params.desktopCallbackPort)) {
+    throw new Error("Invalid desktop loopback callback port");
+  }
   const rawCode = generateRandomToken(32);
   const codeHash = await sha256Hex(rawCode);
   const expiresAt = new Date(
@@ -260,7 +266,7 @@ export async function handleAuthLogout(
   const nowIso = now.toISOString();
   const bearer = extractBearerToken(request);
   const cookies = parseCookieHeader(request.headers.get("cookie"));
-  const cookieToken = cookies.get(CLOUD_COOKIE_NAMES.session);
+  const cookieToken = bearer ? undefined : cookies.get(CLOUD_COOKIE_NAMES.session);
 
   if (bearer) {
     await repo.revokeSession(await sha256Hex(bearer), nowIso);
@@ -307,11 +313,11 @@ export async function handleDesktopExchange(
 
   const pkceMatches = await verifyPkceS256(validated.value.codeVerifier, record.code_challenge);
   if (!pkceMatches) {
-    await repo.incrementDesktopAuthCodeFailures(codeHash);
+    await repo.incrementDesktopAuthCodeFailures(codeHash, nowIso, MAX_PKCE_EXCHANGE_FAILURES);
     return jsonFail("AUTH_CODE_INVALID", "PKCE codeVerifier does not match the registered codeChallenge");
   }
 
-  const consumed = await repo.consumeDesktopAuthCode(codeHash, nowIso);
+  const consumed = await repo.consumeDesktopAuthCode(codeHash, nowIso, MAX_PKCE_EXCHANGE_FAILURES);
   if (!consumed) {
     return jsonFail("AUTH_CODE_CONSUMED", "Desktop authorization code has already been used");
   }

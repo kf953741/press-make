@@ -54,7 +54,6 @@ const DEFAULT_JSON_TIMEOUT_MS = 30_000;
 const DEFAULT_UPLOAD_TIMEOUT_MS = 120_000;
 const ABORT_CLEANUP_TIMEOUT_MS = 5_000;
 const STREAM_CHUNK_BYTES = 64 * 1024;
-const SECRET_SCAN_OVERLAP_CHARS = 1024;
 
 export class PressMakeCloudApiError extends Error {
   readonly code: CloudErrorCode;
@@ -80,7 +79,8 @@ export class PressMakeCloudApiError extends Error {
     this.status = options?.status ?? getHttpStatusForCloudError(code);
     this.retryable = options?.retryable ?? isRetryableCloudError(code);
     if (options?.details !== undefined) {
-      this.details = options.details;
+      const details = JSON.stringify(options.details);
+      if (redactSecrets(details, options.secretsToRedact ?? []) === details) this.details = options.details;
     }
   }
 }
@@ -214,6 +214,10 @@ async function parseCloudJsonResponse<T>(
   if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
     const envelope = parsed as Partial<CloudApiResponse<T>>;
     if (envelope.ok === true && "data" in envelope && response.ok) {
+      const data = JSON.stringify(envelope.data);
+      if (secretsToRedact.some((secret) => secret && data.includes(secret))) {
+        throw new PressMakeCloudApiError("INTERNAL_ERROR", "PressMake Cloud returned credentials in a response field");
+      }
       return envelope.data as T;
     }
     if (envelope.ok === false && isCloudErrorPayload(envelope.error)) {
@@ -365,6 +369,11 @@ async function hashFileStreaming(
     stream.on("data", (chunk: Buffer | string) => {
       const buf = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
       bytes += buf.byteLength;
+      if (bytes > CLOUD_LIMITS.maxSingleFileBytes) {
+        stream.destroy();
+        finish(() => reject(new PressMakeCloudApiError("FILE_TOO_LARGE", "Artifact file grew beyond the file limit")));
+        return;
+      }
       hash.update(buf);
     });
     stream.on("error", (err) => finish(() => reject(err)));
@@ -378,43 +387,30 @@ async function scanTextFileStreamingForSecrets(
   signal?: AbortSignal,
 ): Promise<readonly CloudSecretFinding[]> {
   signal?.throwIfAborted();
-  return new Promise((resolve, reject) => {
-    const stream = createReadStream(absPath, {
-      encoding: "utf8",
-      highWaterMark: STREAM_CHUNK_BYTES,
-    });
-    const findingsByRule = new Map<string, CloudSecretFinding>();
-    let tail = "";
-    let settled = false;
-    const finish = (fn: () => void) => {
-      if (settled) return;
-      settled = true;
-      signal?.removeEventListener("abort", onAbort);
-      fn();
-    };
-    const onAbort = () => {
-      stream.destroy();
-      const abortErr = new Error("Secret scan aborted");
-      abortErr.name = "AbortError";
-      finish(() => reject(abortErr));
-    };
-    signal?.addEventListener("abort", onAbort, { once: true });
-
-    stream.on("data", (chunk: string | Buffer) => {
-      const text = typeof chunk === "string" ? chunk : chunk.toString("utf8");
-      const window = tail + text;
-      for (const finding of scanTextForSecrets(window, relPath)) {
-        if (!findingsByRule.has(finding.ruleId)) {
-          findingsByRule.set(finding.ruleId, finding);
-        }
-      }
-      tail = window.length > SECRET_SCAN_OVERLAP_CHARS
-        ? window.slice(window.length - SECRET_SCAN_OVERLAP_CHARS)
-        : window;
-    });
-    stream.on("error", (err) => finish(() => reject(err)));
-    stream.on("end", () => finish(() => resolve([...findingsByRule.values()])));
-  });
+  const stream = createReadStream(absPath, { highWaterMark: STREAM_CHUNK_BYTES, signal });
+  const decoder = new TextDecoder("utf-8", { fatal: true });
+  const chunks: string[] = [];
+  let bytes = 0;
+  const decode = (chunk?: Uint8Array) => {
+    try {
+      return decoder.decode(chunk, { stream: chunk !== undefined });
+    } catch {
+      throw new PressMakeCloudApiError("MANIFEST_INVALID", `Text artifact "${relPath}" must use UTF-8`);
+    }
+  };
+  for await (const chunk of stream) {
+    bytes += chunk.byteLength;
+    if (bytes > CLOUD_LIMITS.maxSingleFileBytes) {
+      throw new PressMakeCloudApiError("FILE_TOO_LARGE", `Text artifact "${relPath}" exceeds the file limit`);
+    }
+    chunks.push(decode(chunk));
+  }
+  chunks.push(decode());
+  const text = chunks.join("");
+  if (text.includes("\0")) {
+    throw new PressMakeCloudApiError("MANIFEST_INVALID", `Text artifact "${relPath}" contains NUL bytes`);
+  }
+  return scanTextForSecrets(text, relPath);
 }
 
 function createStreamingVerifiedUploadBody(params: {
@@ -1133,7 +1129,7 @@ export async function exchangeDesktopAuthCode(params: {
   const { portalOrigin } = resolvePressMakeCloudPortalOrigin({
     ...(params.portalOrigin ? { portalOrigin: params.portalOrigin } : {}),
   });
-  return cloudFetchJson<CloudDesktopExchangeResponse>({
+  const response = await cloudFetchJson<CloudDesktopExchangeResponse>({
     portalOrigin,
     endpoint: CLOUD_API_ROUTES.authDesktopExchange,
     method: "POST",
@@ -1142,6 +1138,15 @@ export async function exchangeDesktopAuthCode(params: {
     ...(params.signal ? { signal: params.signal } : {}),
     extraSecretsToRedact: [params.code, params.codeVerifier],
   });
+  const { accessToken, tokenType, expiresAt, user, quotas } = response ?? {};
+  const publicData = JSON.stringify({ expiresAt, user, quotas });
+  if (typeof accessToken !== "string" || !/^[A-Za-z0-9._~+/-]{16,512}={0,2}$/.test(accessToken) ||
+      tokenType !== "Bearer" || !Number.isFinite(Date.parse(expiresAt)) ||
+      !user || typeof user.id !== "string" || !quotas || typeof quotas !== "object" ||
+      publicData.includes(accessToken)) {
+    throw new PressMakeCloudApiError("INTERNAL_ERROR", "PressMake Cloud returned an invalid desktop session");
+  }
+  return { accessToken, tokenType, expiresAt, user, quotas };
 }
 
 export async function logoutCloudSession(

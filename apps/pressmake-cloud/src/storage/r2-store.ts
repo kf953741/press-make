@@ -20,6 +20,7 @@ import {
 import type { CfCache, R2Bucket, R2ObjectBody } from "../cf-types.js";
 
 export const FEED_SNAPSHOT_R2_KEY = "snapshots/feed-v1.json" as const;
+const CREATE_ONLY = new Headers({ "if-none-match": "*" });
 
 export function stagingFileKey(sessionId: string, relPath: string): string {
   return `staging/${sessionId}/files/${relPath}`;
@@ -62,11 +63,12 @@ export class CloudR2Store {
   public async putStagingFile(params: {
     readonly sessionId: string;
     readonly relPath: string;
-    readonly body: Uint8Array;
+    readonly body: Uint8Array | ReadableStream<Uint8Array>;
     readonly sha256Hex: string;
     readonly contentType: string;
   }): Promise<void> {
     await this.bucket.put(stagingFileKey(params.sessionId, params.relPath), params.body, {
+      onlyIf: CREATE_ONLY,
       sha256: params.sha256Hex,
       httpMetadata: { contentType: params.contentType },
       customMetadata: {
@@ -84,6 +86,7 @@ export class CloudR2Store {
     readonly contentType: string;
   }): Promise<void> {
     await this.bucket.put(stagingCoverKey(params.sessionId, params.extension), params.body, {
+      onlyIf: CREATE_ONLY,
       sha256: params.sha256Hex,
       httpMetadata: { contentType: params.contentType },
       customMetadata: {
@@ -95,7 +98,7 @@ export class CloudR2Store {
 
   /**
    * Promotes staged objects into immutable `releases/{releaseId}/...` keys without ever overwriting
-   * an existing key (`onlyIf: { etagDoesNotMatch: "*" }`). Rolls back promoted keys on failure.
+   * an existing key (`If-None-Match: *`). Rolls back promoted keys on failure.
    */
   public async promoteStagingToRelease(params: {
     readonly sessionId: string;
@@ -110,13 +113,7 @@ export class CloudR2Store {
     const writtenKeys: string[] = [];
 
     const rollback = async (): Promise<void> => {
-      if (writtenKeys.length > 0) {
-        try {
-          await this.bucket.delete(writtenKeys);
-        } catch {
-          // best effort rollback
-        }
-      }
+      if (writtenKeys.length > 0) await this.bucket.delete(writtenKeys);
     };
 
     try {
@@ -127,14 +124,14 @@ export class CloudR2Store {
           await rollback();
           return { ok: false, reason: "MISSING_STAGING" };
         }
-        const bytes = new Uint8Array(await src.arrayBuffer());
-        if (bytes.byteLength !== file.bytes) {
+        if (src.size !== file.bytes) {
+          await src.body.cancel().catch(() => {});
           await rollback();
           return { ok: false, reason: "MISSING_STAGING" };
         }
         const dstKey = releaseFileKey(params.releaseId, file.relPath);
-        const putRes = await this.bucket.put(dstKey, bytes, {
-          onlyIf: { etagDoesNotMatch: "*" },
+        const putRes = await this.bucket.put(dstKey, src.body, {
+          onlyIf: CREATE_ONLY,
           sha256: file.sha256Hex,
           httpMetadata: { contentType: file.contentType },
           customMetadata: {
@@ -156,10 +153,9 @@ export class CloudR2Store {
           await rollback();
           return { ok: false, reason: "MISSING_STAGING" };
         }
-        const coverBytes = new Uint8Array(await srcCover.arrayBuffer());
         const dstCoverKey = releaseCoverKey(params.releaseId, params.cover.extension);
-        const putRes = await this.bucket.put(dstCoverKey, coverBytes, {
-          onlyIf: { etagDoesNotMatch: "*" },
+        const putRes = await this.bucket.put(dstCoverKey, srcCover.body, {
+          onlyIf: CREATE_ONLY,
           sha256: params.cover.sha256Hex,
           httpMetadata: { contentType: params.cover.contentType },
           customMetadata: {
@@ -201,6 +197,14 @@ export class CloudR2Store {
     return this.deleteByPrefix(stagingPrefix(sessionId));
   }
 
+  public async deleteStagingFile(sessionId: string, relPath: string): Promise<void> {
+    await this.bucket.delete(stagingFileKey(sessionId, relPath));
+  }
+
+  public async deleteStagingCover(sessionId: string, ext: CloudCoverExtension): Promise<void> {
+    await this.bucket.delete(stagingCoverKey(sessionId, ext));
+  }
+
   public async deleteReleaseObjects(releaseId: string): Promise<number> {
     return this.deleteByPrefix(releasePrefix(releaseId));
   }
@@ -227,9 +231,13 @@ export class CloudR2Store {
     return deleted;
   }
 
-  public async readFeedSnapshot(): Promise<CloudCommunityFeedSnapshot | null> {
+  public async readFeedSnapshot(revision: number): Promise<CloudCommunityFeedSnapshot | null> {
     const obj = await this.bucket.get(FEED_SNAPSHOT_R2_KEY);
     if (!obj) return null;
+    if (obj.customMetadata?.feedRevision !== String(revision)) {
+      await obj.body.cancel().catch(() => {});
+      return null;
+    }
     try {
       const parsed = (await obj.json<CloudCommunityFeedSnapshot>()) as CloudCommunityFeedSnapshot;
       if (parsed && parsed.schemaVersion === 1 && Array.isArray(parsed.items)) {
@@ -241,8 +249,9 @@ export class CloudR2Store {
     }
   }
 
-  public async writeFeedSnapshot(snapshot: CloudCommunityFeedSnapshot): Promise<void> {
+  public async writeFeedSnapshot(snapshot: CloudCommunityFeedSnapshot, revision: number): Promise<void> {
     await this.bucket.put(FEED_SNAPSHOT_R2_KEY, JSON.stringify(snapshot), {
+      customMetadata: { feedRevision: String(revision) },
       httpMetadata: {
         contentType: "application/json; charset=utf-8",
         cacheControl: "public, max-age=60",

@@ -19,7 +19,7 @@ export type QuotaReservationResult =
       readonly details?: Readonly<Record<string, unknown>>;
     };
 
-export async function checkAndReservePublishQuota(params: {
+export async function explainPublishQuota(params: {
   readonly repo: CloudD1Repo;
   readonly config: ResolvedCloudConfig;
   readonly userId: string;
@@ -122,35 +122,5 @@ export async function checkAndReservePublishQuota(params: {
     };
   }
 
-  await Promise.all([
-    repo.incrementQuotaCounter("global", "publishes", day, 1, nowIso),
-    repo.incrementQuotaCounter("global", "upload_bytes", day, bundleBytes, nowIso),
-    repo.incrementQuotaCounter(userScope, "publishes", day, 1, nowIso),
-    repo.incrementQuotaCounter(userScope, "upload_bytes", day, bundleBytes, nowIso),
-    repo.incrementQuotaCounter(ipScope, "publishes", day, 1, nowIso),
-  ]);
-
   return { ok: true, windowDay: day };
-}
-
-export async function releaseReservedPublishQuota(params: {
-  readonly repo: CloudD1Repo;
-  readonly userId: string;
-  readonly clientIpHash: string;
-  readonly bundleBytes: number;
-  readonly windowDay: string;
-  readonly now: Date;
-}): Promise<void> {
-  const { repo, userId, clientIpHash, bundleBytes, windowDay, now } = params;
-  const nowIso = now.toISOString();
-  const userScope = `user:${userId}`;
-  const ipScope = `ip:${clientIpHash}`;
-
-  await Promise.all([
-    repo.decrementQuotaCounter("global", "publishes", windowDay, 1, nowIso),
-    repo.decrementQuotaCounter("global", "upload_bytes", windowDay, bundleBytes, nowIso),
-    repo.decrementQuotaCounter(userScope, "publishes", windowDay, 1, nowIso),
-    repo.decrementQuotaCounter(userScope, "upload_bytes", windowDay, bundleBytes, nowIso),
-    repo.decrementQuotaCounter(ipScope, "publishes", windowDay, 1, nowIso),
-  ]);
 }

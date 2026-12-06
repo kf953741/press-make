@@ -277,7 +277,8 @@ async function mountRealCloudWorkerOverHttp(opts?: {
     void (async () => {
       const host = req.headers.host || `127.0.0.1:${(server.address() as AddressInfo).port}`;
       const method = (req.method ?? "GET").toUpperCase();
-      const requestUrl = `http://${host}${req.url ?? "/"}`;
+      const scheme = host.endsWith(".bigsmart.cc") ? "https" : "http";
+      const requestUrl = `${scheme}://${host}${req.url ?? "/"}`;
       if (opts?.onRequest) {
         await opts.onRequest(method, new URL(requestUrl).pathname);
       }
@@ -605,7 +606,7 @@ describe("PressMake Cloud Phase 1 real HTTP cross-layer integration (2A <-> 2B)"
     expect(sbxHtml1.status).toBe(200);
     expect(sbxHtml1.body.equals(html3d)).toBe(true);
     expect(sbxHtml1.headers["content-type"]).toBe("text/html; charset=utf-8");
-    expect(sbxHtml1.headers["cache-control"]).toBe("public, max-age=31536000, immutable");
+    expect(sbxHtml1.headers["cache-control"]).toBe("no-store");
     expect(sbxHtml1.headers["x-content-type-options"]).toBe("nosniff");
     expect(sbxHtml1.headers["referrer-policy"]).toBe("no-referrer");
     expect(sbxHtml1.headers["cross-origin-resource-policy"]).toBe("same-origin");
@@ -657,7 +658,7 @@ describe("PressMake Cloud Phase 1 real HTTP cross-layer integration (2A <-> 2B)"
     });
     expect(sbxGlb.status).toBe(200);
     expect(sbxGlb.headers["content-type"]).toBe("model/gltf-binary");
-    expect(sbxGlb.headers["cache-control"]).toBe("public, max-age=31536000, immutable");
+    expect(sbxGlb.headers["cache-control"]).toBe("no-store");
     expect(sbxGlb.body.equals(glb3d)).toBe(true);
 
     // Sandbox host must fail closed on API routes
@@ -1030,14 +1031,16 @@ describe("PressMake Cloud Phase 1 real HTTP cross-layer integration (2A <-> 2B)"
     expect(sawDeleteAbort).toBe(true);
     expect(cloud.bucket.objects.size).toBe(0);
 
-    // Verify daily publish quota reservation was released on abort
+    // A canceled upload frees storage while keeping its admitted work in the daily budget.
     const afterAbortMe = await verifySession({
       portalOrigin: cloud.portalOrigin,
       accessToken: exchanged.accessToken,
     });
     expect(afterAbortMe.authenticated).toBe(true);
     if (afterAbortMe.authenticated) {
-      expect(afterAbortMe.quotas.dailyPublishesUsed).toBe(0);
+      expect(afterAbortMe.quotas.dailyPublishesUsed).toBe(1);
+      expect(afterAbortMe.quotas.activeReleasesUsed).toBe(0);
+      expect(afterAbortMe.quotas.totalStorageBytesUsed).toBe(0);
     }
   });
 });

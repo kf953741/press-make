@@ -246,10 +246,10 @@ export function registerCloudPublishIpc(
 
   params.handle(CLOUD_IPC_CHANNELS.beginBrowserLogin, async (_ev, rawReq) => {
     const req = CloudBeginBrowserLoginRequestSchema.parse(rawReq);
-    return authManager.beginBrowserLogin({
-      provider: req.provider,
-      ...(req.portalOrigin !== undefined ? { portalOrigin: req.portalOrigin } : {}),
-    });
+    if (req.portalOrigin !== undefined && authManager.getConfiguredPortalOrigin(req.portalOrigin) !== authManager.getConfiguredPortalOrigin()) {
+      throw new Error("Cloud sign-in origin must match the configured portal");
+    }
+    return authManager.beginBrowserLogin({ provider: req.provider });
   });
 
   params.handle(CLOUD_IPC_CHANNELS.completeDesktopLogin, async (_ev, rawReq) => {

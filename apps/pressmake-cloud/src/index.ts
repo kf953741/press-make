@@ -65,10 +65,18 @@ export function createCloudWorker(
       try {
         const config = resolveCloudConfig(env);
         const deps = resolveDefaultRuntimeDeps(depsOverrides);
-        const hostHeader = request.headers.get("host")?.trim() || url.host;
-        const routeClass = classifyCloudRequestHost(hostHeader, config.origins);
+        const routeClass = classifyCloudRequestHost(url.host, config.origins);
+        const hostHeader = request.headers.get("host")?.toLowerCase();
+        const defaultPort = url.protocol === "https:" ? "443" : "80";
+        const expectedProtocol = routeClass.kind === "sandbox"
+          ? config.origins.sandboxProtocol
+          : config.origins.portalProtocol;
 
-        if (routeClass.kind === "unknown") {
+        if (
+          routeClass.kind === "unknown" || url.protocol !== expectedProtocol ||
+          (hostHeader !== undefined && hostHeader !== url.host &&
+            (url.port !== "" || hostHeader !== `${url.host}:${defaultPort}`))
+        ) {
           return new Response("Unknown Host", {
             status: 404,
             headers: {

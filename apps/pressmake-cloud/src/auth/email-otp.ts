@@ -85,6 +85,7 @@ export async function handleEmailRequestOtp(
   const clientIp = extractClientIp(request);
 
   const turnstile = await verifyTurnstileServerSide({
+    portalOrigin: config.origins.portalOrigin,
     token: req.turnstileToken,
     remoteIp: clientIp,
     env,
@@ -144,7 +145,8 @@ export async function handleEmailRequestOtp(
   const otpId = generateOpaqueId("otp");
   const expiresAt = new Date(nowMs + CLOUD_LIMITS.emailOtpTtlSeconds * 1000).toISOString();
 
-  await repo.createEmailOtp({
+  const cooldownCutoff = new Date(nowMs - CLOUD_LIMITS.emailOtpResendCooldownSeconds * 1000).toISOString();
+  const created = await repo.createEmailOtp({
     id: otpId,
     email: req.email,
     codeHash,
@@ -153,7 +155,19 @@ export async function handleEmailRequestOtp(
     expiresAt,
     requestIpHash: ipHash,
     nowIso,
+    cooldownCutoff,
+    requestHour: hourKey,
+    emailScope: `otp_email:${emailHash}`,
+    emailLimit: config.quotas.otpRequestsPerEmailPerHour,
+    ipLimit: config.quotas.otpRequestsPerIpPerHour,
   });
+  if (!created) {
+    const recent = await repo.getLatestEmailOtp(req.email);
+    if (recent && recent.created_at > cooldownCutoff) {
+      return jsonFail("OTP_COOLDOWN", "Please wait before requesting another verification code");
+    }
+    return jsonFail("RATE_LIMITED", "Too many verification codes requested");
+  }
 
   try {
     await sendViaResendHttp(deps, {
@@ -169,12 +183,6 @@ export async function handleEmailRequestOtp(
     await repo.deleteEmailOtpById(otpId);
     return jsonFail("EMAIL_DELIVERY_FAILED", "Failed to deliver verification email; please retry");
   }
-
-  await Promise.all([
-    repo.incrementQuotaCounter(`otp_email:${emailHash}`, "otp_requests", hourKey, 1, nowIso),
-    repo.incrementQuotaCounter(`otp_ip:${ipHash}`, "otp_requests", hourKey, 1, nowIso),
-  ]);
-
   const payload: CloudEmailOtpRequestResponse = {
     sent: true,
     cooldownSeconds: CLOUD_LIMITS.emailOtpResendCooldownSeconds,
@@ -219,7 +227,7 @@ export async function handleEmailVerifyOtp(
     `${req.email}:${req.code}`,
   );
   if (!timingSafeEqualText(candidateHash, record.code_hash)) {
-    const newAttempts = await repo.incrementEmailOtpAttempts(record.id);
+    const newAttempts = await repo.incrementEmailOtpAttempts(record.id, nowIso);
     if (newAttempts >= record.max_attempts) {
       return jsonFail(
         "OTP_TOO_MANY_ATTEMPTS",

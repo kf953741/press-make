@@ -6,6 +6,7 @@
 import {
   CLOUD_API_ROUTES,
   CLOUD_CONTRACT_VERSION,
+  CLOUD_COOKIE_NAMES,
   CLOUD_LIMITS,
   buildGameIframeAttributes,
   isValidReleaseId,
@@ -16,7 +17,8 @@ import {
 } from "@pressmake/cloud-contract";
 import { handleEmailRequestOtp, handleEmailVerifyOtp } from "../auth/email-otp.js";
 import { handleGitHubOAuthCallback, handleGitHubOAuthStart } from "../auth/github-oauth.js";
-import { handleAuthLogout, handleAuthMe, handleDesktopExchange } from "../auth/session.js";
+import { extractBearerToken, handleAuthLogout, handleAuthMe, handleDesktopExchange } from "../auth/session.js";
+import { parseCookieHeader } from "../auth/pkce.js";
 import type { CloudRuntimeDeps, CloudWorkerEnv, ResolvedCloudConfig } from "../env.js";
 import { jsonFail, jsonFailFromPayload, jsonOk } from "../http-utils.js";
 import { queryCommunityFeed } from "../services/feed-service.js";
@@ -65,6 +67,15 @@ export async function handleApiRequest(params: {
   const method = request.method.toUpperCase();
   const pathname = url.pathname;
   const now = deps.now();
+
+  if (["POST", "PUT", "PATCH", "DELETE"].includes(method)) {
+    const origin = request.headers.get("origin");
+    const usesCookie = !extractBearerToken(request) &&
+      parseCookieHeader(request.headers.get("cookie")).has(CLOUD_COOKIE_NAMES.session);
+    if ((origin !== null || usesCookie) && origin !== config.origins.portalOrigin) {
+      return jsonFail("FORBIDDEN", "Request origin does not match the portal");
+    }
+  }
 
   // 1. Health & contract discovery
   if (pathname === CLOUD_API_ROUTES.health && method === "GET") {
@@ -129,7 +140,7 @@ export async function handleApiRequest(params: {
       const subPath = rest.slice(firstSlash + 1);
       if (sessionId) {
         if (subPath === "cover" && method === "PUT") {
-          return handleUploadSessionCover({ request, sessionId, deps, repo, r2 });
+          return handleUploadSessionCover({ request, sessionId, config, deps, repo, r2 });
         }
         if (subPath === "commit" && method === "POST") {
           return handleCommitPublishSession({ request, sessionId, config, deps, repo, r2 });
@@ -137,7 +148,7 @@ export async function handleApiRequest(params: {
         if (subPath.startsWith("files/") && method === "PUT") {
           // Intentionally keep rawRelPath un-decoded so `%2e%2e` / `%2f` fail path validation.
           const rawRelPath = subPath.slice("files/".length);
-          return handleUploadSessionFile({ request, sessionId, rawRelPath, deps, repo, r2 });
+          return handleUploadSessionFile({ request, sessionId, rawRelPath, config, deps, repo, r2 });
         }
       }
     }
@@ -168,14 +179,7 @@ export async function handleApiRequest(params: {
     if (!feedRes.ok) {
       return jsonFail("INVALID_REQUEST", feedRes.message);
     }
-    return jsonOk(feedRes.data, {
-      headers: {
-        "cache-control":
-          feedRes.data.source === "snapshot"
-            ? `public, max-age=${CLOUD_LIMITS.feedSnapshotCacheMaxAgeSeconds}, stale-while-revalidate=120`
-            : "public, max-age=15",
-      },
-    });
+    return jsonOk(feedRes.data);
   }
 
   if (pathname === CLOUD_API_ROUTES.myReleases && method === "GET") {
@@ -308,7 +312,6 @@ async function handleGetReleasePlay(params: {
 
   return jsonOk(payload, {
     headers: {
-      "cache-control": release.visibility === "public" ? "public, max-age=30" : "no-store",
       ...(noindex ? { "x-robots-tag": "noindex, nofollow" } : {}),
     },
   });

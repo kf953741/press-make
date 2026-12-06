@@ -486,6 +486,9 @@ describe("Desktop CloudAuthManager & CloudPublish IPC", () => {
       await expect(
         invoke(CLOUD_IPC_CHANNELS.beginBrowserLogin, { provider: "invalid-provider" }),
       ).rejects.toThrow();
+      await expect(invoke(CLOUD_IPC_CHANNELS.beginBrowserLogin, {
+        provider: "github", portalOrigin: "https://unconfigured.example",
+      })).rejects.toThrow(/configured portal/);
 
       // 2. Initial signed-out status
       const initial = (await invoke(CLOUD_IPC_CHANNELS.getAuthStatus)) as Record<string, unknown>;
@@ -566,6 +569,41 @@ describe("Desktop CloudAuthManager & CloudPublish IPC", () => {
       standaloneAuth.dispose();
     } finally {
       controller.dispose();
+    }
+  });
+
+  it("keeps logout authoritative over an in-flight PKCE exchange", async () => {
+    const started = Promise.withResolvers<void>();
+    const exchange = Promise.withResolvers<Response>();
+    const fetchImpl = vi.fn(async (input: Parameters<typeof fetch>[0]) => {
+      if (String(input).endsWith(CLOUD_API_ROUTES.authDesktopExchange)) {
+        started.resolve();
+        return exchange.promise;
+      }
+      return Response.json(cloudOk({ loggedOut: true }));
+    });
+    const manager = new CloudAuthManager({
+      secretStore: new InMemorySecretStore(), bindLoopback: false, openExternal: async () => {}, fetchImpl,
+    });
+    try {
+      const pending = await manager.beginBrowserLogin({ provider: "email" });
+      const result = manager.completeDesktopLogin({ code: "test-authorization-code-012345", state: pending.state });
+      const rejected = expect(result).rejects.toThrow(/superseded/);
+      await started.promise;
+      await manager.logout();
+      exchange.resolve(Response.json(cloudOk({
+        accessToken: "pm_desktop_session_0123456789",
+        tokenType: "Bearer",
+        expiresAt: new Date(Date.now() + 60_000).toISOString(),
+        user: SAMPLE_USER,
+        quotas: SAMPLE_QUOTAS,
+      })));
+      await rejected;
+      expect(await manager.getActiveCredentials()).toBeNull();
+      expect((await manager.getAuthStatus()).signedIn).toBe(false);
+      expect(fetchImpl).toHaveBeenCalledTimes(2);
+    } finally {
+      manager.dispose();
     }
   });
 

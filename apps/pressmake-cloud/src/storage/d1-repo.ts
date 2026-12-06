@@ -27,6 +27,7 @@ import {
   type NormalizedCloudOriginConfig,
 } from "@pressmake/cloud-contract";
 import type { D1Database, D1PreparedStatement } from "../cf-types.js";
+import type { ResolvedCloudQuotas } from "../env.js";
 
 // ============================================================================
 // Pure Web-Standard Base64url Cursor Codec
@@ -192,6 +193,8 @@ export interface DbDesktopAuthCodeRow {
 }
 
 export interface DbPublishSessionRow {
+  readonly commit_started_at: string | null;
+  readonly upload_started: number;
   readonly session_id: string;
   readonly release_id: string;
   readonly user_id: string;
@@ -296,6 +299,18 @@ export interface DbAuditLogRow {
   readonly reason: string;
   readonly metadata_json: string | null;
   readonly created_at: string;
+}
+
+interface AuditLogWrite {
+  readonly auditLogId: string;
+  readonly action: CloudModerationAction;
+  readonly targetReleaseId?: string;
+  readonly targetUserId?: string;
+  readonly actorId: string;
+  readonly actorRole: "system" | "admin" | "author";
+  readonly reason: string;
+  readonly metadata?: Readonly<Record<string, unknown>>;
+  readonly nowIso: string;
 }
 
 export function mapReleaseRowToPublished(
@@ -679,17 +694,23 @@ export class CloudD1Repo {
     readonly expiresAt: string;
     readonly requestIpHash: string;
     readonly nowIso: string;
-  }): Promise<void> {
-    await this.db.batch([
-      this.db
-        .prepare("UPDATE email_otps SET consumed_at = ? WHERE email = ? AND consumed_at IS NULL")
-        .bind(params.nowIso, params.email),
+    readonly cooldownCutoff: string;
+    readonly requestHour: string;
+    readonly emailScope: string;
+    readonly emailLimit: number;
+    readonly ipLimit: number;
+  }): Promise<boolean> {
+    const scopes = [params.emailScope, `otp_ip:${params.requestIpHash}`];
+    const [created] = await this.db.batch([
       this.db
         .prepare(
           `INSERT INTO email_otps (
              id, email, code_hash, salt, attempts, max_attempts,
              expires_at, consumed_at, request_ip_hash, created_at
-           ) VALUES (?, ?, ?, ?, 0, ?, ?, NULL, ?, ?)`,
+           ) SELECT ?, ?, ?, ?, 0, ?, ?, NULL, ?, ?
+           WHERE NOT EXISTS (SELECT 1 FROM email_otps WHERE email = ? AND created_at > ?)
+             AND COALESCE((SELECT value FROM quota_counters WHERE scope_key = ? AND metric = 'otp_requests' AND window_key = ?), 0) < ?
+             AND COALESCE((SELECT value FROM quota_counters WHERE scope_key = ? AND metric = 'otp_requests' AND window_key = ?), 0) < ?`,
         )
         .bind(
           params.id,
@@ -700,18 +721,31 @@ export class CloudD1Repo {
           params.expiresAt,
           params.requestIpHash,
           params.nowIso,
+          params.email, params.cooldownCutoff,
+          scopes[0], params.requestHour, params.emailLimit,
+          scopes[1], params.requestHour, params.ipLimit,
         ),
+      this.db.prepare(`UPDATE email_otps SET consumed_at = ? WHERE email = ? AND id <> ? AND consumed_at IS NULL
+                       AND EXISTS (SELECT 1 FROM email_otps WHERE id = ?)`)
+        .bind(params.nowIso, params.email, params.id, params.id),
+      ...scopes.map((scope) => this.db.prepare(
+        `INSERT INTO quota_counters (scope_key, metric, window_key, value, updated_at)
+         SELECT ?, 'otp_requests', ?, 1, ? WHERE EXISTS (SELECT 1 FROM email_otps WHERE id = ?)
+         ON CONFLICT(scope_key, metric, window_key) DO UPDATE SET value = value + 1, updated_at = excluded.updated_at`,
+      ).bind(scope, params.requestHour, params.nowIso, params.id)),
     ]);
+    return created?.meta.changes === 1;
   }
 
   public async deleteEmailOtpById(id: string): Promise<void> {
     await this.db.prepare("DELETE FROM email_otps WHERE id = ?").bind(id).run();
   }
 
-  public async incrementEmailOtpAttempts(id: string): Promise<number> {
+  public async incrementEmailOtpAttempts(id: string, nowIso: string): Promise<number> {
     await this.db
-      .prepare("UPDATE email_otps SET attempts = attempts + 1 WHERE id = ?")
-      .bind(id)
+      .prepare(`UPDATE email_otps SET attempts = attempts + 1
+                WHERE id = ? AND consumed_at IS NULL AND expires_at > ? AND attempts < max_attempts`)
+      .bind(id, nowIso)
       .run();
     const row = await this.db
       .prepare("SELECT attempts FROM email_otps WHERE id = ?")
@@ -722,8 +756,9 @@ export class CloudD1Repo {
 
   public async consumeEmailOtp(id: string, nowIso: string): Promise<boolean> {
     const res = await this.db
-      .prepare("UPDATE email_otps SET consumed_at = ? WHERE id = ? AND consumed_at IS NULL")
-      .bind(nowIso, id)
+      .prepare(`UPDATE email_otps SET consumed_at = ?
+                WHERE id = ? AND consumed_at IS NULL AND expires_at > ? AND attempts < max_attempts`)
+      .bind(nowIso, id, nowIso)
       .run();
     return (res.meta.changes ?? 0) === 1;
   }
@@ -765,24 +800,21 @@ export class CloudD1Repo {
       .first<DbDesktopAuthCodeRow>();
   }
 
-  public async incrementDesktopAuthCodeFailures(codeHash: string): Promise<number> {
+  public async incrementDesktopAuthCodeFailures(codeHash: string, nowIso: string, maxAttempts: number): Promise<void> {
     await this.db
-      .prepare("UPDATE desktop_auth_codes SET failed_attempts = failed_attempts + 1 WHERE code_hash = ?")
-      .bind(codeHash)
+      .prepare(`UPDATE desktop_auth_codes SET failed_attempts = failed_attempts + 1
+                WHERE code_hash = ? AND consumed_at IS NULL AND expires_at > ? AND failed_attempts < ?`)
+      .bind(codeHash, nowIso, maxAttempts)
       .run();
-    const row = await this.db
-      .prepare("SELECT failed_attempts FROM desktop_auth_codes WHERE code_hash = ?")
-      .bind(codeHash)
-      .first<{ failed_attempts: number }>();
-    return row?.failed_attempts ?? 0;
   }
 
-  public async consumeDesktopAuthCode(codeHash: string, nowIso: string): Promise<boolean> {
+  public async consumeDesktopAuthCode(codeHash: string, nowIso: string, maxAttempts: number): Promise<boolean> {
     const res = await this.db
       .prepare(
-        "UPDATE desktop_auth_codes SET consumed_at = ? WHERE code_hash = ? AND consumed_at IS NULL",
+        `UPDATE desktop_auth_codes SET consumed_at = ?
+         WHERE code_hash = ? AND consumed_at IS NULL AND expires_at > ? AND failed_attempts < ?`,
       )
-      .bind(nowIso, codeHash)
+      .bind(nowIso, codeHash, nowIso, maxAttempts)
       .run();
     return (res.meta.changes ?? 0) === 1;
   }
@@ -799,41 +831,6 @@ export class CloudD1Repo {
       .bind(scopeKey, metric, windowKey)
       .first<{ value: number }>();
     return row?.value ?? 0;
-  }
-
-  public async incrementQuotaCounter(
-    scopeKey: string,
-    metric: string,
-    windowKey: string,
-    delta: number,
-    nowIso: string,
-  ): Promise<void> {
-    await this.db
-      .prepare(
-        `INSERT INTO quota_counters (scope_key, metric, window_key, value, updated_at)
-         VALUES (?, ?, ?, ?, ?)
-         ON CONFLICT(scope_key, metric, window_key)
-         DO UPDATE SET value = value + excluded.value, updated_at = excluded.updated_at`,
-      )
-      .bind(scopeKey, metric, windowKey, delta, nowIso)
-      .run();
-  }
-
-  public async decrementQuotaCounter(
-    scopeKey: string,
-    metric: string,
-    windowKey: string,
-    delta: number,
-    nowIso: string,
-  ): Promise<void> {
-    await this.db
-      .prepare(
-        `UPDATE quota_counters
-         SET value = MAX(0, value - ?), updated_at = ?
-         WHERE scope_key = ? AND metric = ? AND window_key = ?`,
-      )
-      .bind(delta, nowIso, scopeKey, metric, windowKey)
-      .run();
   }
 
   public async getAccountStorageUsage(
@@ -895,7 +892,21 @@ export class CloudD1Repo {
     readonly quotaWindowDay: string;
     readonly expiresAt: string;
     readonly nowIso: string;
-  }): Promise<void> {
+    readonly quotas: ResolvedCloudQuotas;
+  }): Promise<boolean> {
+    const q = params.quotas;
+    const bytes = params.totalBytes + (params.cover?.bytes ?? 0);
+    const userScope = `user:${params.userId}`;
+    const ipScope = `ip:${params.clientIpHash}`;
+    const counters = [
+      ["global", "publishes", 1, q.globalDailyPublishes],
+      ["global", "upload_bytes", bytes, q.globalDailyUploadBytes],
+      [userScope, "publishes", 1, q.dailyPublishesPerAccount],
+      [userScope, "upload_bytes", bytes, q.dailyUploadBytesPerAccount],
+      [ipScope, "publishes", 1, q.dailyPublishesPerIp],
+    ] as const;
+    const canReserveCounter = `COALESCE((SELECT value FROM quota_counters
+      WHERE scope_key = ? AND metric = ? AND window_key = ?), 0) <= ?`;
     const stmts: D1PreparedStatement[] = [
       this.db
         .prepare(
@@ -907,7 +918,14 @@ export class CloudD1Repo {
              cover_required, cover_expected_bytes, cover_expected_sha256, cover_expected_mime,
              cover_uploaded, client_ip_hash, quota_window_day, quota_reserved,
              expires_at, created_at
-           ) VALUES (?, ?, ?, 'open', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, 1, ?, ?)`,
+           ) SELECT ?, ?, ?, 'open', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, 1, ?, ?
+           WHERE ${counters.map(() => canReserveCounter).join(" AND ")}
+             AND (SELECT COUNT(*) FROM releases WHERE author_id = ? AND status IN ('active', 'hidden_under_review'))
+                 + (SELECT COUNT(*) FROM publish_sessions WHERE user_id = ? AND status = 'open' AND expires_at > ?) < ?
+             AND (SELECT COALESCE(SUM(total_bytes + cover_bytes), 0) FROM releases
+                    WHERE author_id = ? AND status IN ('active', 'hidden_under_review'))
+                 + (SELECT COALESCE(SUM(total_bytes + COALESCE(cover_expected_bytes, 0)), 0) FROM publish_sessions
+                    WHERE user_id = ? AND status = 'open' AND expires_at > ?) <= ?`,
         )
         .bind(
           params.sessionId,
@@ -935,22 +953,28 @@ export class CloudD1Repo {
           params.quotaWindowDay,
           params.expiresAt,
           params.nowIso,
+          ...counters.flatMap(([scope, metric, delta, limit]) => [scope, metric, params.quotaWindowDay, limit - delta]),
+          params.userId, params.userId, params.nowIso, q.activeReleasesPerAccount,
+          params.userId, params.userId, params.nowIso, q.totalStorageBytesPerAccount - bytes,
         ),
     ];
 
-    for (const file of params.files) {
-      stmts.push(
-        this.db
-          .prepare(
-            `INSERT INTO publish_session_files (
-               session_id, rel_path, bytes, sha256_hex, content_type, uploaded, uploaded_at
-             ) VALUES (?, ?, ?, ?, ?, 0, NULL)`,
-          )
-          .bind(params.sessionId, file.path, file.bytes, file.sha256Hex, file.contentType),
-      );
-    }
+    stmts.push(this.db.prepare(`INSERT INTO publish_session_files
+      (session_id, rel_path, bytes, sha256_hex, content_type, uploaded, uploaded_at)
+      SELECT ?, value ->> '$.path', value ->> '$.bytes', value ->> '$.sha256Hex', value ->> '$.contentType', 0, NULL
+      FROM json_each(?) WHERE EXISTS (SELECT 1 FROM publish_sessions WHERE session_id = ?)`)
+      .bind(params.sessionId, JSON.stringify(params.files), params.sessionId));
 
-    await this.db.batch(stmts);
+    for (const [scope, metric, delta] of counters) {
+      stmts.push(this.db.prepare(
+        `INSERT INTO quota_counters (scope_key, metric, window_key, value, updated_at)
+         SELECT ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM publish_sessions WHERE session_id = ?)
+         ON CONFLICT(scope_key, metric, window_key)
+         DO UPDATE SET value = value + excluded.value, updated_at = excluded.updated_at`,
+      ).bind(scope, metric, params.quotaWindowDay, delta, params.nowIso, params.sessionId));
+    }
+    const [insert] = await this.db.batch(stmts);
+    return insert?.meta.changes === 1;
   }
 
   public async getPublishSession(sessionId: string): Promise<DbPublishSessionRow | null> {
@@ -958,6 +982,48 @@ export class CloudD1Repo {
       .prepare("SELECT * FROM publish_sessions WHERE session_id = ?")
       .bind(sessionId)
       .first<DbPublishSessionRow>();
+  }
+
+  public async beginStagingUpload(sessionId: string, relPath: string | null, nowIso: string): Promise<boolean> {
+    const open = "session_id = ? AND status = 'open' AND commit_started_at IS NULL AND expires_at > ?";
+    if (relPath === null) {
+      const cover = await this.db.prepare(`UPDATE publish_sessions SET cover_uploading = 1, upload_started = 1
+        WHERE ${open} AND cover_uploaded = 0 AND cover_uploading = 0`).bind(sessionId, nowIso).run();
+      return cover.meta.changes === 1;
+    }
+    const [file] = await this.db.batch([
+      this.db.prepare(`UPDATE publish_session_files SET uploading = 1
+        WHERE session_id = ? AND rel_path = ? AND uploaded = 0 AND uploading = 0
+          AND EXISTS (SELECT 1 FROM publish_sessions WHERE ${open})`)
+        .bind(sessionId, relPath, sessionId, nowIso),
+      this.db.prepare("UPDATE publish_sessions SET upload_started = 1 WHERE session_id = ? AND changes() = 1")
+        .bind(sessionId),
+    ]);
+    return file?.meta.changes === 1;
+  }
+
+  public async endStagingUpload(sessionId: string, relPath: string | null): Promise<void> {
+    if (relPath === null) {
+      await this.db.prepare("UPDATE publish_sessions SET cover_uploading = 0 WHERE session_id = ?").bind(sessionId).run();
+    } else {
+      await this.db.prepare("UPDATE publish_session_files SET uploading = 0 WHERE session_id = ? AND rel_path = ?")
+        .bind(sessionId, relPath).run();
+    }
+  }
+
+  public async claimPublishCommit(sessionId: string, nowIso: string): Promise<boolean> {
+    const res = await this.db.prepare(
+      `UPDATE publish_sessions SET commit_started_at = ?
+       WHERE session_id = ? AND status = 'open' AND commit_started_at IS NULL AND expires_at > ?`,
+    ).bind(nowIso, sessionId, nowIso).run();
+    return res.meta.changes === 1;
+  }
+
+  public async releasePublishCommit(sessionId: string, startedAt: string): Promise<void> {
+    await this.db.prepare(
+      `UPDATE publish_sessions SET commit_started_at = NULL
+       WHERE session_id = ? AND status = 'open' AND commit_started_at = ?`,
+    ).bind(sessionId, startedAt).run();
   }
 
   public async getPublishSessionFile(
@@ -982,13 +1048,17 @@ export class CloudD1Repo {
     sessionId: string,
     relPath: string,
     nowIso: string,
-  ): Promise<{ readonly uploadedCount: number; readonly totalCount: number }> {
-    await this.db
+  ): Promise<{ readonly uploadedCount: number; readonly totalCount: number } | null> {
+    const result = await this.db
       .prepare(
-        "UPDATE publish_session_files SET uploaded = 1, uploaded_at = ? WHERE session_id = ? AND rel_path = ?",
+        `UPDATE publish_session_files SET uploaded = 1, uploaded_at = COALESCE(uploaded_at, ?)
+         WHERE session_id = ? AND rel_path = ? AND EXISTS (
+           SELECT 1 FROM publish_sessions WHERE session_id = ? AND status = 'open'
+             AND commit_started_at IS NULL AND expires_at > ?)`,
       )
-      .bind(nowIso, sessionId, relPath)
+      .bind(nowIso, sessionId, relPath, sessionId, nowIso)
       .run();
+    if (result.meta.changes !== 1) return null;
     const counts = await this.db
       .prepare(
         `SELECT SUM(CASE WHEN uploaded = 1 THEN 1 ELSE 0 END) AS uploaded_cnt, COUNT(*) AS total_cnt
@@ -1008,46 +1078,77 @@ export class CloudD1Repo {
     readonly extension: CloudCoverExtension;
     readonly width: number;
     readonly height: number;
-  }): Promise<void> {
-    await this.db
+    readonly nowIso: string;
+  }): Promise<boolean> {
+    const result = await this.db
       .prepare(
         `UPDATE publish_sessions
          SET cover_uploaded = 1, cover_extension = ?, cover_width = ?, cover_height = ?
-         WHERE session_id = ?`,
+         WHERE session_id = ? AND status = 'open' AND commit_started_at IS NULL AND expires_at > ?`,
       )
-      .bind(params.extension, params.width, params.height, params.sessionId)
+      .bind(params.extension, params.width, params.height, params.sessionId, params.nowIso)
       .run();
+    return result.meta.changes === 1;
   }
 
   public async markPublishSessionStatus(
-    sessionId: string,
+    session: DbPublishSessionRow,
     nextStatus: "aborted" | "expired",
+    nowIso: string,
+    staleCommitCutoff?: string,
   ): Promise<boolean> {
-    const res = await this.db
-      .prepare(
-        "UPDATE publish_sessions SET status = ?, quota_reserved = 0 WHERE session_id = ? AND status = 'open'",
-      )
-      .bind(nextStatus, sessionId)
-      .run();
-    return (res.meta.changes ?? 0) === 1;
+    const guard = `session_id = ? AND status = 'open'
+      AND (commit_started_at IS NULL OR commit_started_at < ?)`;
+    const guardBindings = [session.session_id, staleCommitCutoff ?? ""];
+    const [ , transition ] = await this.db.batch([
+      this.db.prepare(`UPDATE quota_counters
+        SET value = MAX(0, value - CASE WHEN metric = 'publishes' THEN 1 ELSE ? END), updated_at = ?
+        WHERE (scope_key, metric, window_key) IN ((?, 'publishes', ?), (?, 'upload_bytes', ?),
+          ('global', 'publishes', ?), ('global', 'upload_bytes', ?), (?, 'publishes', ?))
+        AND EXISTS (SELECT 1 FROM publish_sessions WHERE ${guard} AND quota_reserved = 1 AND upload_started = 0)`
+      ).bind(session.total_bytes + (session.cover_expected_bytes ?? 0), nowIso,
+        `user:${session.user_id}`, session.quota_window_day,
+        `user:${session.user_id}`, session.quota_window_day,
+        session.quota_window_day, session.quota_window_day,
+        `ip:${session.client_ip_hash}`, session.quota_window_day, ...guardBindings),
+      this.db.prepare(`UPDATE publish_sessions SET status = ?, quota_reserved = 0 WHERE ${guard}`)
+        .bind(nextStatus, ...guardBindings),
+    ]);
+    return transition?.meta.changes === 1;
   }
 
-  public async listExpiredOpenPublishSessions(nowIso: string, limit = 50): Promise<DbPublishSessionRow[]> {
+  public async listExpiredOpenPublishSessions(nowIso: string, staleCommitCutoff: string): Promise<DbPublishSessionRow[]> {
     const res = await this.db
       .prepare(
         `SELECT * FROM publish_sessions
-         WHERE status = 'open' AND expires_at <= ?
+         WHERE status = 'open' AND expires_at <= ? AND (commit_started_at IS NULL OR commit_started_at < ?)
          ORDER BY expires_at ASC
-         LIMIT ?`,
+         LIMIT 50`,
       )
-      .bind(nowIso, limit)
+      .bind(nowIso, staleCommitCutoff)
       .all<DbPublishSessionRow>();
     return res.results;
+  }
+
+  public async listPublishSessionsNeedingCleanup(): Promise<DbPublishSessionRow[]> {
+    const result = await this.db.prepare(
+      `SELECT * FROM publish_sessions
+       WHERE status IN ('committed', 'aborted', 'expired') AND staging_cleaned_at IS NULL
+       ORDER BY expires_at ASC LIMIT 50`,
+    ).all<DbPublishSessionRow>();
+    return result.results;
+  }
+
+  public async markPublishCleanupComplete(sessionId: string, nowIso: string): Promise<void> {
+    await this.db.prepare(
+      "UPDATE publish_sessions SET staging_cleaned_at = ? WHERE session_id = ?",
+    ).bind(nowIso, sessionId).run();
   }
 
   public async commitPublishSessionAtomic(params: {
     readonly session: DbPublishSessionRow;
     readonly files: readonly DbPublishSessionFileRow[];
+    readonly commitStartedAt: string;
     readonly nowIso: string;
   }): Promise<void> {
     const s = params.session;
@@ -1064,11 +1165,15 @@ export class CloudD1Repo {
              cover_extension, cover_bytes, assets_purged,
              parent_release_id, project_key, revision_number,
              published_at, updated_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', 0, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)`,
+           ) VALUES (?, (SELECT user_id FROM publish_sessions
+             WHERE session_id = ? AND status = 'open' AND commit_started_at = ? AND expires_at > ?),
+             ?, ?, ?, ?, ?, ?, ?, ?, 'active', 0, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)`,
         )
         .bind(
           s.release_id,
-          s.user_id,
+          s.session_id,
+          params.commitStartedAt,
+          params.nowIso,
           s.title,
           s.title.toLowerCase(),
           s.description,
@@ -1092,31 +1197,17 @@ export class CloudD1Repo {
         ),
     ];
 
-    for (const file of params.files) {
-      stmts.push(
-        this.db
-          .prepare(
-            `INSERT INTO release_files (release_id, rel_path, bytes, sha256_hex, content_type)
-             VALUES (?, ?, ?, ?, ?)`,
-          )
-          .bind(s.release_id, file.rel_path, file.bytes, file.sha256_hex, file.content_type),
-      );
-    }
-
-    for (const tag of tags) {
-      stmts.push(
-        this.db
-          .prepare("INSERT OR IGNORE INTO release_tags (tag_lower, release_id) VALUES (?, ?)")
-          .bind(tag.toLowerCase(), s.release_id),
-      );
-    }
-
     stmts.push(
+      this.db.prepare(`INSERT INTO release_files (release_id, rel_path, bytes, sha256_hex, content_type)
+        SELECT ?, value ->> '$.rel_path', value ->> '$.bytes', value ->> '$.sha256_hex', value ->> '$.content_type'
+        FROM json_each(?)`).bind(s.release_id, JSON.stringify(params.files)),
+      this.db.prepare(`INSERT OR IGNORE INTO release_tags (tag_lower, release_id)
+        SELECT value, ? FROM json_each(?)`).bind(s.release_id, JSON.stringify(tags.map((tag) => tag.toLowerCase()))),
       this.db
         .prepare(
-          "UPDATE publish_sessions SET status = 'committed', committed_at = ? WHERE session_id = ? AND status = 'open'",
+          "UPDATE publish_sessions SET status = 'committed', committed_at = ? WHERE session_id = ? AND commit_started_at = ? AND status = 'open'",
         )
-        .bind(params.nowIso, s.session_id),
+        .bind(params.nowIso, s.session_id, params.commitStartedAt),
     );
 
     await this.db.batch(stmts);
@@ -1125,6 +1216,13 @@ export class CloudD1Repo {
   // --------------------------------------------------------------------------
   // Releases & Files
   // --------------------------------------------------------------------------
+
+  public async getCommunityFeedRevision(): Promise<number> {
+    const revision = await this.db.prepare("SELECT revision FROM community_feed_revision WHERE id = 1")
+      .first<number>("revision");
+    if (revision === null) throw new Error("Community feed revision is missing");
+    return revision;
+  }
 
   public async getReleaseWithAuthor(releaseId: string): Promise<DbReleaseWithAuthorRow | null> {
     return this.db
@@ -1160,37 +1258,43 @@ export class CloudD1Repo {
     readonly tags: readonly string[];
     readonly visibility: CloudVisibility;
     readonly nowIso: string;
-  }): Promise<void> {
+    readonly previous: DbReleaseWithAuthorRow;
+  }): Promise<boolean> {
+    const previous = params.previous;
+    const nextTags = JSON.stringify(params.tags);
+    // Keep the predicates for tag writes stable after the release row changes.
+    // Update tags and metadata in one transaction against the same prior state.
+    const unchanged = `release_id = ? AND status = 'active' AND title = ? AND description = ? AND tags_json = ? AND visibility = ?`;
+    const previousBindings = [params.releaseId, previous.title, previous.description, previous.tags_json, previous.visibility];
     const stmts: D1PreparedStatement[] = [
+      this.db.prepare(`DELETE FROM release_tags WHERE release_id = ? AND EXISTS (SELECT 1 FROM releases WHERE ${unchanged})`)
+        .bind(params.releaseId, ...previousBindings),
+    ];
+    for (const tag of params.tags) {
+      stmts.push(this.db.prepare(`INSERT OR IGNORE INTO release_tags (tag_lower, release_id)
+        SELECT ?, ? WHERE EXISTS (SELECT 1 FROM releases WHERE ${unchanged})`)
+        .bind(tag.toLowerCase(), params.releaseId, ...previousBindings));
+    }
+    stmts.push(
       this.db
         .prepare(
           `UPDATE releases
            SET title = ?, title_lower = ?, description = ?, description_lower = ?,
                tags_json = ?, visibility = ?, updated_at = ?
-           WHERE release_id = ?`,
+           WHERE ${unchanged}`,
         )
         .bind(
           params.title,
           params.title.toLowerCase(),
           params.description,
           params.description.toLowerCase(),
-          JSON.stringify(params.tags),
+          nextTags,
           params.visibility,
           params.nowIso,
-          params.releaseId,
+          ...previousBindings,
         ),
-      this.db.prepare("DELETE FROM release_tags WHERE release_id = ?").bind(params.releaseId),
-    ];
-
-    for (const tag of params.tags) {
-      stmts.push(
-        this.db
-          .prepare("INSERT OR IGNORE INTO release_tags (tag_lower, release_id) VALUES (?, ?)")
-          .bind(tag.toLowerCase(), params.releaseId),
-      );
-    }
-
-    await this.db.batch(stmts);
+    );
+    return ((await this.db.batch(stmts)).at(-1)?.meta.changes ?? 0) > 0;
   }
 
   public async setReleaseStatus(params: {
@@ -1198,20 +1302,40 @@ export class CloudD1Repo {
     readonly status: CloudReleaseStatus;
     readonly assetsPurged?: boolean;
     readonly nowIso: string;
-  }): Promise<void> {
-    if (params.assetsPurged !== undefined) {
-      await this.db
-        .prepare(
-          "UPDATE releases SET status = ?, assets_purged = ?, updated_at = ? WHERE release_id = ?",
-        )
-        .bind(params.status, params.assetsPurged ? 1 : 0, params.nowIso, params.releaseId)
-        .run();
-    } else {
-      await this.db
-        .prepare("UPDATE releases SET status = ?, updated_at = ? WHERE release_id = ?")
-        .bind(params.status, params.nowIso, params.releaseId)
-        .run();
+    readonly from: readonly CloudReleaseStatus[];
+    readonly audit: AuditLogWrite;
+    readonly resolveReports?: "resolved" | "dismissed";
+    readonly minimumOpenReports?: number;
+  }): Promise<boolean> {
+    const reportGuard = params.minimumOpenReports === undefined ? "" :
+      "AND (SELECT COUNT(*) FROM reports WHERE release_id = releases.release_id AND status = 'open') >= ?";
+    const purge = params.assetsPurged ? 1 : 0;
+    const stmts = [this.db.prepare(`UPDATE releases
+      SET status = ?, assets_purged = MAX(assets_purged, ?), updated_at = ?,
+          assets_purge_pending_at = CASE WHEN ? = 1 THEN COALESCE(assets_purge_pending_at, ?) ELSE assets_purge_pending_at END
+      WHERE release_id = ? AND status IN (${params.from.map(() => "?").join(", ")})
+        AND (? <> 'active' OR assets_purged = 0) ${reportGuard}`)
+      .bind(params.status, purge, params.nowIso, purge, params.nowIso, params.releaseId, ...params.from, params.status,
+        ...(params.minimumOpenReports === undefined ? [] : [params.minimumOpenReports])),
+      this.auditLogStatement(params.audit, true)];
+    if (params.resolveReports) {
+      stmts.push(this.db.prepare(`UPDATE reports SET status = ?, resolved_at = ?
+        WHERE release_id = ? AND status = 'open' AND changes() = 1`)
+        .bind(params.resolveReports, params.nowIso, params.releaseId));
     }
+    const [updated] = await this.db.batch(stmts);
+    return (updated?.meta.changes ?? 0) > 0;
+  }
+
+  public async listReleasesNeedingPurge(): Promise<string[]> {
+    const result = await this.db.prepare(`SELECT release_id FROM releases WHERE assets_purge_pending_at IS NOT NULL
+      ORDER BY assets_purge_pending_at LIMIT 20`).all<{ release_id: string }>();
+    return result.results.map((row) => row.release_id);
+  }
+
+  public async markReleasePurgeComplete(releaseId: string): Promise<void> {
+    await this.db.prepare("UPDATE releases SET assets_purge_pending_at = NULL WHERE release_id = ?")
+      .bind(releaseId).run();
   }
 
   public async queryPublicFeed(
@@ -1244,18 +1368,16 @@ export class CloudD1Repo {
     if (decodedCursor) {
       if (query.sort === "featured" && decodedCursor.f !== undefined) {
         conditions.push(
-          "(r.featured_rank < ? OR (r.featured_rank = ? AND (r.published_at < ? OR (r.published_at = ? AND r.release_id < ?))))",
+          "(r.featured_rank, r.published_at, r.release_id) < (?, ?, ?)",
         );
         bindings.push(
           decodedCursor.f,
-          decodedCursor.f,
-          decodedCursor.p,
           decodedCursor.p,
           decodedCursor.id,
         );
       } else {
-        conditions.push("(r.published_at < ? OR (r.published_at = ? AND r.release_id < ?))");
-        bindings.push(decodedCursor.p, decodedCursor.p, decodedCursor.id);
+        conditions.push("(r.published_at, r.release_id) < (?, ?)");
+        bindings.push(decodedCursor.p, decodedCursor.id);
       }
     }
 
@@ -1305,8 +1427,8 @@ export class CloudD1Repo {
     }
 
     if (params.cursor) {
-      conditions.push("(r.published_at < ? OR (r.published_at = ? AND r.release_id < ?))");
-      bindings.push(params.cursor.p, params.cursor.p, params.cursor.id);
+      conditions.push("(r.published_at, r.release_id) < (?, ?)");
+      bindings.push(params.cursor.p, params.cursor.id);
     }
 
     const sql = `
@@ -1350,13 +1472,19 @@ export class CloudD1Repo {
     readonly reporterHash: string;
     readonly reporterIpHash: string;
     readonly nowIso: string;
-  }): Promise<void> {
-    await this.db
+    readonly hour: string;
+    readonly hourlyLimit: number;
+  }): Promise<boolean> {
+    const scope = `report_ip:${params.reporterIpHash}`;
+    const [inserted] = await this.db.batch([this.db
       .prepare(
         `INSERT INTO reports (
            report_id, release_id, reason, details, status,
            reporter_type, reporter_hash, reporter_ip_hash, created_at, resolved_at
-         ) VALUES (?, ?, ?, ?, 'open', ?, ?, ?, ?, NULL)`,
+         ) SELECT ?, ?, ?, ?, 'open', ?, ?, ?, ?, NULL
+         WHERE EXISTS (SELECT 1 FROM releases WHERE release_id = ? AND status IN ('active', 'hidden_under_review'))
+           AND COALESCE((SELECT value FROM quota_counters WHERE scope_key = ? AND metric = 'reports' AND window_key = ?), 0) < ?
+         ON CONFLICT(release_id, reporter_hash) DO NOTHING`,
       )
       .bind(
         params.reportId,
@@ -1367,8 +1495,14 @@ export class CloudD1Repo {
         params.reporterHash,
         params.reporterIpHash,
         params.nowIso,
-      )
-      .run();
+        params.releaseId, scope, params.hour, params.hourlyLimit,
+      ),
+      this.db.prepare(`INSERT INTO quota_counters (scope_key, metric, window_key, value, updated_at)
+         SELECT ?, 'reports', ?, 1, ? WHERE changes() = 1
+         ON CONFLICT(scope_key, metric, window_key) DO UPDATE SET value = value + 1, updated_at = excluded.updated_at`)
+        .bind(scope, params.hour, params.nowIso),
+    ]);
+    return inserted?.meta.changes === 1;
   }
 
   public async countOpenUniqueReports(releaseId: string): Promise<number> {
@@ -1377,19 +1511,6 @@ export class CloudD1Repo {
       .bind(releaseId)
       .first<{ cnt: number }>();
     return row?.cnt ?? 0;
-  }
-
-  public async resolveReportsForRelease(
-    releaseId: string,
-    nextStatus: "resolved" | "dismissed",
-    nowIso: string,
-  ): Promise<void> {
-    await this.db
-      .prepare(
-        "UPDATE reports SET status = ?, resolved_at = ? WHERE release_id = ? AND status = 'open'",
-      )
-      .bind(nextStatus, nowIso, releaseId)
-      .run();
   }
 
   public async listReports(params: {
@@ -1410,8 +1531,8 @@ export class CloudD1Repo {
       bindings.push(params.releaseId);
     }
     if (params.cursor) {
-      conditions.push("(created_at < ? OR (created_at = ? AND report_id < ?))");
-      bindings.push(params.cursor.t, params.cursor.t, params.cursor.id);
+      conditions.push("(created_at, report_id) < (?, ?)");
+      bindings.push(params.cursor.t, params.cursor.id);
     }
 
     const where = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
@@ -1445,23 +1566,17 @@ export class CloudD1Repo {
   }
 
   /** Strictly append-only immutable audit log write. */
-  public async appendAuditLog(params: {
-    readonly auditLogId: string;
-    readonly action: CloudModerationAction;
-    readonly targetReleaseId?: string;
-    readonly targetUserId?: string;
-    readonly actorId: string;
-    readonly actorRole: "system" | "admin" | "author";
-    readonly reason: string;
-    readonly metadata?: Readonly<Record<string, unknown>>;
-    readonly nowIso: string;
-  }): Promise<void> {
-    await this.db
+  public async appendAuditLog(params: AuditLogWrite): Promise<void> {
+    await this.auditLogStatement(params).run();
+  }
+
+  private auditLogStatement(params: AuditLogWrite, whenChanged = false): D1PreparedStatement {
+    return this.db
       .prepare(
         `INSERT INTO moderation_audit_logs (
            audit_log_id, action, target_release_id, target_user_id,
            actor_id, actor_role, reason, metadata_json, created_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         ) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ? ${whenChanged ? "WHERE changes() = 1" : ""}`,
       )
       .bind(
         params.auditLogId,
@@ -1473,8 +1588,7 @@ export class CloudD1Repo {
         params.reason,
         params.metadata ? JSON.stringify(params.metadata) : null,
         params.nowIso,
-      )
-      .run();
+      );
   }
 
   public async listAuditLogs(params: {
@@ -1490,8 +1604,8 @@ export class CloudD1Repo {
       bindings.push(params.releaseId);
     }
     if (params.cursor) {
-      conditions.push("(created_at < ? OR (created_at = ? AND audit_log_id < ?))");
-      bindings.push(params.cursor.t, params.cursor.t, params.cursor.id);
+      conditions.push("(created_at, audit_log_id) < (?, ?)");
+      bindings.push(params.cursor.t, params.cursor.id);
     }
 
     const where = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
