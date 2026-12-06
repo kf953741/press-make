@@ -9,6 +9,7 @@
  */
 
 import {
+  CLOUD_COVER_CAPTURE_SPEC,
   CLOUD_LIMITS,
   CLOUD_PHASE1_SUPPORTED_ENGINES,
   CLOUD_PHASE1_SUPPORTED_SERVING_PROFILES,
@@ -164,6 +165,15 @@ export interface CoverValidationLimits {
   readonly minHeight?: number;
   readonly maxWidth?: number;
   readonly maxHeight?: number;
+}
+
+export interface CloudCoverQualityAssessment {
+  readonly isWidescreen16x9: boolean;
+  readonly isHdSocialReady: boolean;
+  readonly meetsOgRecommendedSize: boolean;
+  readonly isPreferredFormat: boolean;
+  readonly aspectRatio: number;
+  readonly warnings: readonly string[];
 }
 
 export function isValidSha256Hex(value: unknown): value is string {
@@ -773,4 +783,48 @@ export function validateCoverImageBytes(
     height: dims.height,
     bytes: bytes.byteLength,
   });
+}
+
+/**
+ * Pure advisory quality check for Phase 2 HD 16:9 covers (up to 1280x720 WebP/PNG).
+ * Strictly non-blocking: any cover passing `validateCoverImageBytes()` remains publishable
+ * for full backward compatibility with Phase 1 and `inspectAndValidateCoverFile()`.
+ */
+export function assessCoverForCloudPublish(
+  cover: ValidatedCoverImage,
+): CloudCoverQualityAssessment {
+  const aspectRatio = cover.width / cover.height;
+  const isWidescreen16x9 =
+    Math.abs(aspectRatio - CLOUD_COVER_CAPTURE_SPEC.aspectRatio) <=
+    CLOUD_COVER_CAPTURE_SPEC.aspectRatioTolerance;
+  const isHdSocialReady =
+    cover.width >= CLOUD_COVER_CAPTURE_SPEC.recommendedMinWidth &&
+    cover.height >= CLOUD_COVER_CAPTURE_SPEC.recommendedMinHeight;
+  const meetsOgRecommendedSize =
+    cover.width >= CLOUD_COVER_CAPTURE_SPEC.ogIdealWidth &&
+    cover.height >= CLOUD_COVER_CAPTURE_SPEC.ogIdealHeight;
+  const isPreferredFormat = (
+    CLOUD_COVER_CAPTURE_SPEC.preferredFormats as readonly string[]
+  ).includes(cover.mimeType);
+
+  const warnings: string[] = [];
+  if (!isWidescreen16x9) {
+    warnings.push(
+      `Cover aspect ratio (${cover.width}x${cover.height}) is not 16:9; 1280x720 is recommended for gallery and social cards.`,
+    );
+  }
+  if (!isHdSocialReady) {
+    warnings.push(
+      `Cover resolution (${cover.width}x${cover.height}) is below recommended 640x360 HD minimum (1280x720 ideal).`,
+    );
+  }
+
+  return {
+    isWidescreen16x9,
+    isHdSocialReady,
+    meetsOgRecommendedSize,
+    isPreferredFormat,
+    aspectRatio,
+    warnings,
+  };
 }

@@ -9,22 +9,29 @@ import {
   CLOUD_LIMITS,
   buildPortalCoverUrl,
   buildPortalPlayUrl,
+  buildPortalProjectUrl,
   buildSandboxOrigin,
+  computeNextMonotonicRevisionNumber,
+  formatProjectSlugCandidate,
   getCloudFeedTimeRangeCutoffIso,
   normalizeCloudFeedSort,
+  shouldDedupeFeedProjects,
   type CloudAuthIntent,
   type CloudAuthProvider,
   type CloudCommunityReleaseCard,
   type CloudCoverExtension,
+  type CloudErrorCode,
   type CloudFeedQuery,
   type CloudFeedTimeRange,
   type CloudModerationAction,
   type CloudModerationAuditLogEntry,
+  type CloudProjectRevisionSummary,
   type CloudPublishManifestFile,
   type CloudPublishedRelease,
   type CloudReleaseStatus,
   type CloudReportReason,
   type CloudReportRecord,
+  type CloudStableProjectPointer,
   type CloudSupportedEngineId,
   type CloudSupportedServingProfile,
   type CloudUserProfile,
@@ -33,6 +40,24 @@ import {
 } from "@pressmake/cloud-contract";
 import type { D1Database, D1PreparedStatement } from "../cf-types.js";
 import type { ResolvedCloudQuotas } from "../env.js";
+
+export class PublishCommitConflictError extends Error {
+  public readonly code: Extract<CloudErrorCode, "REVISION_CONFLICT" | "PROJECT_SLUG_CONFLICT">;
+  public readonly details?: Readonly<Record<string, unknown>>;
+
+  public constructor(
+    code: Extract<CloudErrorCode, "REVISION_CONFLICT" | "PROJECT_SLUG_CONFLICT">,
+    message: string,
+    details?: Readonly<Record<string, unknown>>,
+  ) {
+    super(message);
+    this.name = "PublishCommitConflictError";
+    this.code = code;
+    if (details !== undefined) {
+      this.details = details;
+    }
+  }
+}
 
 // ============================================================================
 // Pure Web-Standard Base64url Cursor Codec
@@ -243,6 +268,22 @@ export interface DbDesktopAuthCodeRow {
   readonly created_at: string;
 }
 
+export interface DbProjectRow {
+  readonly project_id: string;
+  readonly author_id: string;
+  readonly project_key: string;
+  readonly slug: string;
+  readonly latest_release_id: string;
+  readonly latest_revision_number: number;
+  readonly release_count: number;
+  readonly status: CloudReleaseStatus;
+  readonly visibility: CloudVisibility;
+  readonly total_view_count: number;
+  readonly total_like_count: number;
+  readonly created_at: string;
+  readonly updated_at: string;
+}
+
 export interface DbPublishSessionRow {
   readonly commit_started_at: string | null;
   readonly upload_started: number;
@@ -264,6 +305,13 @@ export interface DbPublishSessionRow {
   readonly parent_release_id: string | null;
   readonly project_key: string | null;
   readonly revision_number: number | null;
+  readonly project_slug: string | null;
+  readonly expected_latest_release_id: string | null;
+  readonly idempotency_key: string | null;
+  readonly allow_remix: number;
+  readonly remixed_from_release_id: string | null;
+  readonly remixed_from_title: string | null;
+  readonly remixed_from_author_handle: string | null;
   readonly cover_required: number;
   readonly cover_expected_bytes: number | null;
   readonly cover_expected_sha256: string | null;
@@ -310,10 +358,22 @@ export interface DbReleaseWithAuthorRow {
   readonly requires_wasm_eval: number;
   readonly cover_extension: CloudCoverExtension | null;
   readonly cover_bytes: number;
+  readonly cover_width: number | null;
+  readonly cover_height: number | null;
   readonly assets_purged: number;
   readonly parent_release_id: string | null;
+  readonly previous_release_id: string | null;
   readonly project_key: string | null;
+  readonly project_slug: string | null;
   readonly revision_number: number | null;
+  readonly is_project_latest: number;
+  readonly allow_remix: number;
+  readonly remixed_from_release_id: string | null;
+  readonly remixed_from_title: string | null;
+  readonly remixed_from_author_handle: string | null;
+  readonly remix_count: number;
+  readonly project_total_view_count: number | null;
+  readonly project_total_like_count: number | null;
   readonly published_at: string;
   readonly updated_at: string;
   readonly author_handle: string;
@@ -378,6 +438,9 @@ export function mapReleaseRowToPublished(
   const coverUrl = row.cover_extension
     ? buildPortalCoverUrl(row.release_id, row.cover_extension, origins)
     : undefined;
+  const projectUrl = row.project_slug
+    ? buildPortalProjectUrl(row.project_slug, origins)
+    : undefined;
   return {
     releaseId: row.release_id,
     title: row.title,
@@ -395,9 +458,15 @@ export function mapReleaseRowToPublished(
     playUrl: buildPortalPlayUrl(row.release_id, origins),
     sandboxOrigin: buildSandboxOrigin(row.release_id, origins),
     ...(coverUrl !== undefined ? { coverUrl } : {}),
+    ...(row.cover_width !== null ? { coverWidth: row.cover_width } : {}),
+    ...(row.cover_height !== null ? { coverHeight: row.cover_height } : {}),
     ...(row.parent_release_id !== null ? { parentReleaseId: row.parent_release_id } : {}),
+    ...(row.previous_release_id !== null ? { previousReleaseId: row.previous_release_id } : {}),
     ...(row.project_key !== null ? { projectKey: row.project_key } : {}),
+    ...(row.project_slug !== null ? { projectSlug: row.project_slug } : {}),
+    ...(projectUrl !== undefined ? { projectUrl } : {}),
     ...(row.revision_number !== null ? { revisionNumber: row.revision_number } : {}),
+    isLatestRelease: row.is_project_latest === 1,
     author: {
       id: row.author_id,
       handle: row.author_handle,
@@ -407,7 +476,22 @@ export function mapReleaseRowToPublished(
     ...(row.author_avatar_url !== null ? { authorAvatarUrl: row.author_avatar_url } : {}),
     viewCount: row.view_count,
     likeCount: row.like_count,
+    ...(row.project_total_view_count !== null
+      ? { projectTotalViewCount: row.project_total_view_count }
+      : {}),
+    ...(row.project_total_like_count !== null
+      ? { projectTotalLikeCount: row.project_total_like_count }
+      : {}),
     ...(options?.viewerHasLiked !== undefined ? { viewerHasLiked: options.viewerHasLiked } : {}),
+    allowRemix: row.allow_remix === 1,
+    ...(row.remixed_from_release_id !== null
+      ? { remixedFromReleaseId: row.remixed_from_release_id }
+      : {}),
+    ...(row.remixed_from_title !== null ? { remixedFromTitle: row.remixed_from_title } : {}),
+    ...(row.remixed_from_author_handle !== null
+      ? { remixedFromAuthorHandle: row.remixed_from_author_handle }
+      : {}),
+    remixCount: row.remix_count,
     publishedAt: row.published_at,
     updatedAt: row.updated_at,
   };
@@ -421,6 +505,9 @@ export function mapReleaseRowToFeedCard(
   const coverUrl = row.cover_extension
     ? buildPortalCoverUrl(row.release_id, row.cover_extension, origins)
     : undefined;
+  const projectUrl = row.project_slug
+    ? buildPortalProjectUrl(row.project_slug, origins)
+    : undefined;
   return {
     releaseId: row.release_id,
     title: row.title,
@@ -428,6 +515,9 @@ export function mapReleaseRowToFeedCard(
     tags: parseTagsJson(row.tags_json),
     engineId: row.engine_id,
     playUrl: buildPortalPlayUrl(row.release_id, origins),
+    ...(row.project_slug !== null ? { projectSlug: row.project_slug } : {}),
+    ...(projectUrl !== undefined ? { projectUrl } : {}),
+    ...(row.revision_number !== null ? { revisionNumber: row.revision_number } : {}),
     ...(coverUrl !== undefined ? { coverUrl } : {}),
     totalBytes: row.total_bytes,
     author: {
@@ -439,7 +529,65 @@ export function mapReleaseRowToFeedCard(
     ...(row.author_avatar_url !== null ? { authorAvatarUrl: row.author_avatar_url } : {}),
     viewCount: row.view_count,
     likeCount: row.like_count,
+    ...(row.project_total_view_count !== null
+      ? { projectTotalViewCount: row.project_total_view_count }
+      : {}),
+    ...(row.project_total_like_count !== null
+      ? { projectTotalLikeCount: row.project_total_like_count }
+      : {}),
     ...(options?.viewerHasLiked !== undefined ? { viewerHasLiked: options.viewerHasLiked } : {}),
+    allowRemix: row.allow_remix === 1,
+    ...(row.remixed_from_release_id !== null
+      ? { remixedFromReleaseId: row.remixed_from_release_id }
+      : {}),
+    ...(row.remixed_from_title !== null ? { remixedFromTitle: row.remixed_from_title } : {}),
+    ...(row.remixed_from_author_handle !== null
+      ? { remixedFromAuthorHandle: row.remixed_from_author_handle }
+      : {}),
+    remixCount: row.remix_count,
+    publishedAt: row.published_at,
+  };
+}
+
+export function mapProjectRowToPointer(
+  row: DbProjectRow,
+  latestRelease: Pick<DbReleaseWithAuthorRow, "previous_release_id">,
+  origins: NormalizedCloudOriginConfig,
+): CloudStableProjectPointer {
+  return {
+    slug: row.slug,
+    projectKey: row.project_key,
+    projectUrl: buildPortalProjectUrl(row.slug, origins),
+    latestReleaseId: row.latest_release_id,
+    latestRevisionNumber: row.latest_revision_number,
+    ...(latestRelease.previous_release_id !== null
+      ? { previousReleaseId: latestRelease.previous_release_id }
+      : {}),
+    releaseCount: row.release_count,
+    status: row.status,
+    visibility: row.visibility,
+    totalViewCount: row.total_view_count,
+    totalLikeCount: row.total_like_count,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+export function mapReleaseRowToRevisionSummary(
+  row: DbReleaseWithAuthorRow,
+  origins: NormalizedCloudOriginConfig,
+): CloudProjectRevisionSummary {
+  const coverUrl = row.cover_extension
+    ? buildPortalCoverUrl(row.release_id, row.cover_extension, origins)
+    : undefined;
+  return {
+    releaseId: row.release_id,
+    revisionNumber: row.revision_number ?? 1,
+    title: row.title,
+    visibility: row.visibility,
+    status: row.status,
+    playUrl: buildPortalPlayUrl(row.release_id, origins),
+    ...(coverUrl !== undefined ? { coverUrl } : {}),
     publishedAt: row.published_at,
   };
 }
@@ -453,10 +601,24 @@ const RELEASE_SELECT_COLUMNS = `
   r.engine_id, r.serving_profile, r.visibility, r.status, r.featured_rank,
   r.view_count, r.like_count,
   r.entry, r.total_bytes, r.file_count, r.artifact_digest_hex, r.requires_wasm_eval,
-  r.cover_extension, r.cover_bytes, r.assets_purged,
-  r.parent_release_id, r.project_key, r.revision_number,
+  r.cover_extension, r.cover_bytes, r.cover_width, r.cover_height, r.assets_purged,
+  r.parent_release_id, r.previous_release_id, r.project_key,
+  COALESCE(r.project_slug, p.slug) AS project_slug,
+  r.revision_number, r.is_project_latest,
+  r.allow_remix, r.remixed_from_release_id, r.remixed_from_title, r.remixed_from_author_handle, r.remix_count,
+  p.total_view_count AS project_total_view_count,
+  p.total_like_count AS project_total_like_count,
   r.published_at, r.updated_at,
   u.handle AS author_handle, u.display_name AS author_display_name, u.avatar_url AS author_avatar_url
+`;
+
+const RELEASE_JOIN_CLAUSE = `
+  FROM releases r
+  INNER JOIN users u ON u.id = r.author_id
+  LEFT JOIN projects p
+    ON r.project_key IS NOT NULL
+   AND p.author_id = r.author_id
+   AND p.project_key = r.project_key
 `;
 
 export class CloudD1Repo {
@@ -981,8 +1143,62 @@ export class CloudD1Repo {
   }
 
   // --------------------------------------------------------------------------
+  // Stable Projects (`/p/:slug`)
+  // --------------------------------------------------------------------------
+
+  public async getProjectByAuthorAndKey(
+    authorId: string,
+    projectKey: string,
+  ): Promise<DbProjectRow | null> {
+    return this.db
+      .prepare("SELECT * FROM projects WHERE author_id = ? AND project_key = ?")
+      .bind(authorId, projectKey)
+      .first<DbProjectRow>();
+  }
+
+  public async getProjectBySlug(slug: string): Promise<DbProjectRow | null> {
+    return this.db
+      .prepare("SELECT * FROM projects WHERE slug = ?")
+      .bind(slug)
+      .first<DbProjectRow>();
+  }
+
+  public async listProjectRevisions(params: {
+    readonly authorId: string;
+    readonly projectKey: string;
+    readonly publicOnly?: boolean;
+    readonly limit?: number;
+  }): Promise<DbReleaseWithAuthorRow[]> {
+    const conditions = ["r.author_id = ?", "r.project_key = ?"];
+    if (params.publicOnly) {
+      conditions.push("r.status = 'active'", "r.visibility = 'public'");
+    }
+    const res = await this.db
+      .prepare(
+        `SELECT ${RELEASE_SELECT_COLUMNS}
+         ${RELEASE_JOIN_CLAUSE}
+         WHERE ${conditions.join(" AND ")}
+         ORDER BY COALESCE(r.revision_number, 0) DESC, r.published_at DESC, r.release_id DESC
+         LIMIT ?`,
+      )
+      .bind(params.authorId, params.projectKey, params.limit ?? 10)
+      .all<DbReleaseWithAuthorRow>();
+    return res.results;
+  }
+
+  // --------------------------------------------------------------------------
   // Publish Staging Sessions
   // --------------------------------------------------------------------------
+
+  public async getPublishSessionByIdempotencyKey(
+    userId: string,
+    idempotencyKey: string,
+  ): Promise<DbPublishSessionRow | null> {
+    return this.db
+      .prepare("SELECT * FROM publish_sessions WHERE user_id = ? AND idempotency_key = ?")
+      .bind(userId, idempotencyKey)
+      .first<DbPublishSessionRow>();
+  }
 
   public async createPublishSession(params: {
     readonly sessionId: string;
@@ -1002,6 +1218,13 @@ export class CloudD1Repo {
     readonly parentReleaseId?: string;
     readonly projectKey?: string;
     readonly revisionNumber?: number;
+    readonly projectSlug?: string;
+    readonly expectedLatestReleaseId?: string;
+    readonly idempotencyKey?: string;
+    readonly allowRemix?: boolean;
+    readonly remixedFromReleaseId?: string;
+    readonly remixedFromTitle?: string;
+    readonly remixedFromAuthorHandle?: string;
     readonly cover?: {
       readonly bytes: number;
       readonly sha256Hex: string;
@@ -1012,7 +1235,7 @@ export class CloudD1Repo {
     readonly expiresAt: string;
     readonly nowIso: string;
     readonly quotas: ResolvedCloudQuotas;
-  }): Promise<boolean> {
+  }): Promise<"created" | "quota_exceeded" | "idempotency_conflict"> {
     const q = params.quotas;
     const bytes = params.totalBytes + (params.cover?.bytes ?? 0);
     const userScope = `user:${params.userId}`;
@@ -1034,10 +1257,12 @@ export class CloudD1Repo {
              entry, artifact_digest_hex, requires_wasm_eval, total_bytes, file_count,
              title, description, tags_json, visibility,
              parent_release_id, project_key, revision_number,
+             project_slug, expected_latest_release_id, idempotency_key,
+             allow_remix, remixed_from_release_id, remixed_from_title, remixed_from_author_handle,
              cover_required, cover_expected_bytes, cover_expected_sha256, cover_expected_mime,
              cover_uploaded, client_ip_hash, quota_window_day, quota_reserved,
              expires_at, created_at
-           ) SELECT ?, ?, ?, 'open', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, 1, ?, ?
+           ) SELECT ?, ?, ?, 'open', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, 1, ?, ?
            WHERE ${counters.map(() => canReserveCounter).join(" AND ")}
              AND (SELECT COUNT(*) FROM releases WHERE author_id = ? AND status IN ('active', 'hidden_under_review'))
                  + (SELECT COUNT(*) FROM publish_sessions WHERE user_id = ? AND status = 'open' AND expires_at > ?) < ?
@@ -1064,6 +1289,13 @@ export class CloudD1Repo {
           params.parentReleaseId ?? null,
           params.projectKey ?? null,
           params.revisionNumber ?? null,
+          params.projectSlug ?? null,
+          params.expectedLatestReleaseId ?? null,
+          params.idempotencyKey ?? null,
+          params.allowRemix ? 1 : 0,
+          params.remixedFromReleaseId ?? null,
+          params.remixedFromTitle ?? null,
+          params.remixedFromAuthorHandle ?? null,
           params.cover ? 1 : 0,
           params.cover?.bytes ?? null,
           params.cover?.sha256Hex ?? null,
@@ -1092,8 +1324,16 @@ export class CloudD1Repo {
          DO UPDATE SET value = value + excluded.value, updated_at = excluded.updated_at`,
       ).bind(scope, metric, params.quotaWindowDay, delta, params.nowIso, params.sessionId));
     }
-    const [insert] = await this.db.batch(stmts);
-    return insert?.meta.changes === 1;
+    try {
+      const [insert] = await this.db.batch(stmts);
+      return insert?.meta.changes === 1 ? "created" : "quota_exceeded";
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (params.idempotencyKey && /UNIQUE/i.test(msg) && /idempotency_key/i.test(msg)) {
+        return "idempotency_conflict";
+      }
+      throw err;
+    }
   }
 
   public async getPublishSession(sessionId: string): Promise<DbPublishSessionRow | null> {
@@ -1269,30 +1509,201 @@ export class CloudD1Repo {
     readonly files: readonly DbPublishSessionFileRow[];
     readonly commitStartedAt: string;
     readonly nowIso: string;
-  }): Promise<void> {
+    readonly newProjectId: string;
+  }): Promise<{ readonly previousVisibility: CloudVisibility | null; readonly projectSlug: string | null }> {
     const s = params.session;
     const tags = parseTagsJson(s.tags_json);
     const coverBytes = s.cover_uploaded === 1 && s.cover_expected_bytes ? s.cover_expected_bytes : 0;
+    const coverWidth = s.cover_uploaded === 1 ? s.cover_width : null;
+    const coverHeight = s.cover_uploaded === 1 ? s.cover_height : null;
 
-    const stmts: D1PreparedStatement[] = [
+    let existingProject: DbProjectRow | null = null;
+    let resolvedSlug: string | null = null;
+    let previousReleaseId: string | null = null;
+    let nextRevisionNumber: number | null = s.revision_number;
+    let legacyStats: { cnt: number; views: number; likes: number } | null = null;
+
+    if (s.project_key !== null) {
+      existingProject = await this.getProjectByAuthorAndKey(s.user_id, s.project_key);
+
+      if (existingProject && s.project_slug !== null && existingProject.slug !== s.project_slug) {
+        throw new PublishCommitConflictError(
+          "PROJECT_SLUG_CONFLICT",
+          `Project "${s.project_key}" is permanently bound to slug "${existingProject.slug}"`,
+          { boundSlug: existingProject.slug, requestedSlug: s.project_slug },
+        );
+      }
+
+      if (existingProject) {
+        if (
+          s.expected_latest_release_id !== null &&
+          existingProject.latest_release_id !== s.expected_latest_release_id
+        ) {
+          throw new PublishCommitConflictError(
+            "REVISION_CONFLICT",
+            "Project latest release changed concurrently; refresh latest revision and retry",
+            {
+              expectedLatestReleaseId: s.expected_latest_release_id,
+              actualLatestReleaseId: existingProject.latest_release_id,
+              latestRevisionNumber: existingProject.latest_revision_number,
+            },
+          );
+        }
+        resolvedSlug = existingProject.slug;
+        previousReleaseId = existingProject.latest_release_id;
+        nextRevisionNumber = computeNextMonotonicRevisionNumber({
+          currentLatestRevisionNumber: existingProject.latest_revision_number,
+          requestedRevisionNumber: s.revision_number,
+        });
+      } else {
+        const legacyLatest = await this.db
+          .prepare(
+            `SELECT release_id, revision_number
+             FROM releases
+             WHERE author_id = ? AND project_key = ? AND is_project_latest = 1
+             LIMIT 1`,
+          )
+          .bind(s.user_id, s.project_key)
+          .first<{ release_id: string; revision_number: number | null }>();
+
+        if (
+          s.expected_latest_release_id !== null &&
+          (!legacyLatest || legacyLatest.release_id !== s.expected_latest_release_id)
+        ) {
+          throw new PublishCommitConflictError(
+            "REVISION_CONFLICT",
+            "Project latest release does not match expectedLatestReleaseId",
+            {
+              expectedLatestReleaseId: s.expected_latest_release_id,
+              actualLatestReleaseId: legacyLatest?.release_id ?? null,
+            },
+          );
+        }
+
+        legacyStats = await this.db
+          .prepare(
+            `SELECT COUNT(*) AS cnt, COALESCE(SUM(view_count), 0) AS views, COALESCE(SUM(like_count), 0) AS likes
+             FROM releases
+             WHERE author_id = ? AND project_key = ?`,
+          )
+          .bind(s.user_id, s.project_key)
+          .first<{ cnt: number; views: number; likes: number }>();
+
+        resolvedSlug = s.project_slug ?? formatProjectSlugCandidate(s.title, s.release_id.slice(0, 6));
+        previousReleaseId = legacyLatest?.release_id ?? null;
+        nextRevisionNumber = computeNextMonotonicRevisionNumber({
+          currentLatestRevisionNumber: legacyLatest?.revision_number ?? 0,
+          requestedRevisionNumber: s.revision_number,
+        });
+      }
+    }
+
+    const stmts: D1PreparedStatement[] = [];
+
+    if (s.project_key !== null && existingProject !== null) {
+      stmts.push(
+        this.db
+          .prepare(
+            `UPDATE releases
+             SET is_project_latest = 0
+             WHERE author_id = ? AND project_key = ? AND is_project_latest = 1
+               AND EXISTS (
+                 SELECT 1 FROM projects p
+                 WHERE p.author_id = ? AND p.project_key = ? AND p.latest_release_id = ?
+               )
+               AND EXISTS (
+                 SELECT 1 FROM publish_sessions ps
+                 WHERE ps.session_id = ? AND ps.status = 'open' AND ps.commit_started_at = ? AND ps.expires_at > ?
+               )`,
+          )
+          .bind(
+            s.user_id,
+            s.project_key,
+            s.user_id,
+            s.project_key,
+            existingProject.latest_release_id,
+            s.session_id,
+            params.commitStartedAt,
+            params.nowIso,
+          ),
+      );
+    } else if (s.project_key !== null && previousReleaseId !== null) {
+      stmts.push(
+        this.db
+          .prepare(
+            `UPDATE releases
+             SET is_project_latest = 0
+             WHERE author_id = ? AND project_key = ? AND is_project_latest = 1
+               AND NOT EXISTS (SELECT 1 FROM projects p WHERE p.author_id = ? AND p.project_key = ?)
+               AND EXISTS (
+                 SELECT 1 FROM publish_sessions ps
+                 WHERE ps.session_id = ? AND ps.status = 'open' AND ps.commit_started_at = ? AND ps.expires_at > ?
+               )`,
+          )
+          .bind(
+            s.user_id,
+            s.project_key,
+            s.user_id,
+            s.project_key,
+            s.session_id,
+            params.commitStartedAt,
+            params.nowIso,
+          ),
+      );
+    }
+
+    const authorGuardSql =
+      s.project_key !== null && existingProject !== null
+        ? `(SELECT ps.user_id FROM publish_sessions ps
+            WHERE ps.session_id = ? AND ps.status = 'open' AND ps.commit_started_at = ? AND ps.expires_at > ?
+              AND EXISTS (
+                SELECT 1 FROM projects p
+                WHERE p.author_id = ps.user_id
+                  AND p.project_key = ?
+                  AND p.latest_release_id = ?
+                  AND p.slug = ?
+              ))`
+        : s.project_key !== null
+          ? `(SELECT ps.user_id FROM publish_sessions ps
+              WHERE ps.session_id = ? AND ps.status = 'open' AND ps.commit_started_at = ? AND ps.expires_at > ?
+                AND NOT EXISTS (
+                  SELECT 1 FROM projects p
+                  WHERE p.author_id = ps.user_id AND p.project_key = ?
+                ))`
+          : `(SELECT user_id FROM publish_sessions
+              WHERE session_id = ? AND status = 'open' AND commit_started_at = ? AND expires_at > ?)`;
+
+    const authorGuardBindings: unknown[] =
+      s.project_key !== null && existingProject !== null
+        ? [s.session_id, params.commitStartedAt, params.nowIso, s.project_key, existingProject.latest_release_id, existingProject.slug]
+        : s.project_key !== null
+          ? [s.session_id, params.commitStartedAt, params.nowIso, s.project_key]
+          : [s.session_id, params.commitStartedAt, params.nowIso];
+
+    stmts.push(
       this.db
         .prepare(
           `INSERT INTO releases (
              release_id, author_id, title, title_lower, description, description_lower,
              tags_json, engine_id, serving_profile, visibility, status, featured_rank,
              entry, total_bytes, file_count, artifact_digest_hex, requires_wasm_eval,
-             cover_extension, cover_bytes, assets_purged,
-             parent_release_id, project_key, revision_number,
+             cover_extension, cover_bytes, cover_width, cover_height, assets_purged,
+             parent_release_id, previous_release_id, project_key, project_slug,
+             revision_number, is_project_latest,
+             allow_remix, remixed_from_release_id, remixed_from_title, remixed_from_author_handle, remix_count,
              published_at, updated_at
-           ) VALUES (?, (SELECT user_id FROM publish_sessions
-             WHERE session_id = ? AND status = 'open' AND commit_started_at = ? AND expires_at > ?),
-             ?, ?, ?, ?, ?, ?, ?, ?, 'active', 0, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)`,
+           ) VALUES (?, ${authorGuardSql},
+             ?, ?, ?, ?, ?, ?, ?, ?, 'active', 0,
+             ?, ?, ?, ?, ?,
+             ?, ?, ?, ?, 0,
+             ?, ?, ?, ?,
+             ?, 1,
+             ?, ?, ?, ?, 0,
+             ?, ?)`,
         )
         .bind(
           s.release_id,
-          s.session_id,
-          params.commitStartedAt,
-          params.nowIso,
+          ...authorGuardBindings,
           s.title,
           s.title.toLowerCase(),
           s.description,
@@ -1308,13 +1719,21 @@ export class CloudD1Repo {
           s.requires_wasm_eval,
           s.cover_uploaded === 1 ? s.cover_extension : null,
           coverBytes,
+          coverWidth,
+          coverHeight,
           s.parent_release_id,
+          previousReleaseId,
           s.project_key,
-          s.revision_number,
+          resolvedSlug,
+          nextRevisionNumber,
+          s.allow_remix,
+          s.remixed_from_release_id,
+          s.remixed_from_title,
+          s.remixed_from_author_handle,
           params.nowIso,
           params.nowIso,
         ),
-    ];
+    );
 
     stmts.push(
       this.db.prepare(`INSERT INTO release_files (release_id, rel_path, bytes, sha256_hex, content_type)
@@ -1322,6 +1741,70 @@ export class CloudD1Repo {
         FROM json_each(?)`).bind(s.release_id, JSON.stringify(params.files)),
       this.db.prepare(`INSERT OR IGNORE INTO release_tags (tag_lower, release_id)
         SELECT value, ? FROM json_each(?)`).bind(s.release_id, JSON.stringify(tags.map((tag) => tag.toLowerCase()))),
+    );
+
+    if (s.project_key !== null && resolvedSlug !== null) {
+      if (existingProject !== null) {
+        stmts.push(
+          this.db
+            .prepare(
+              `UPDATE projects
+               SET latest_release_id = ?,
+                   latest_revision_number = ?,
+                   release_count = release_count + 1,
+                   status = 'active',
+                   visibility = ?,
+                   updated_at = ?
+               WHERE author_id = ? AND project_key = ? AND latest_release_id = ?`,
+            )
+            .bind(
+              s.release_id,
+              nextRevisionNumber ?? existingProject.latest_revision_number + 1,
+              s.visibility,
+              params.nowIso,
+              s.user_id,
+              s.project_key,
+              existingProject.latest_release_id,
+            ),
+        );
+      } else {
+        stmts.push(
+          this.db
+            .prepare(
+              `INSERT INTO projects (
+                 project_id, author_id, project_key, slug,
+                 latest_release_id, latest_revision_number, release_count,
+                 status, visibility, total_view_count, total_like_count,
+                 created_at, updated_at
+               ) VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?)`,
+            )
+            .bind(
+              params.newProjectId,
+              s.user_id,
+              s.project_key,
+              resolvedSlug,
+              s.release_id,
+              nextRevisionNumber ?? 1,
+              (legacyStats?.cnt ?? 0) + 1,
+              s.visibility,
+              legacyStats?.views ?? 0,
+              legacyStats?.likes ?? 0,
+              params.nowIso,
+              params.nowIso,
+            ),
+        );
+      }
+    }
+
+    if (s.remixed_from_release_id !== null && s.visibility === "public") {
+      stmts.push(
+        this.db
+          .prepare("UPDATE releases SET remix_count = remix_count + 1 WHERE release_id = ?")
+          .bind(s.remixed_from_release_id),
+      );
+    }
+
+    stmts.push(
       this.db
         .prepare(
           "UPDATE publish_sessions SET status = 'committed', committed_at = ? WHERE session_id = ? AND commit_started_at = ? AND status = 'open'",
@@ -1329,7 +1812,47 @@ export class CloudD1Repo {
         .bind(params.nowIso, s.session_id, params.commitStartedAt),
     );
 
-    await this.db.batch(stmts);
+    try {
+      await this.db.batch(stmts);
+    } catch (err) {
+      if (s.project_key !== null) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (resolvedSlug !== null) {
+          const slugOwner = await this.getProjectBySlug(resolvedSlug);
+          if (
+            /projects\.slug/i.test(msg) ||
+            (slugOwner !== null && !(slugOwner.author_id === s.user_id && slugOwner.project_key === s.project_key))
+          ) {
+            throw new PublishCommitConflictError(
+              "PROJECT_SLUG_CONFLICT",
+              `Project slug "${resolvedSlug}" is already in use`,
+              { slug: resolvedSlug },
+            );
+          }
+        }
+        const currentProject = await this.getProjectByAuthorAndKey(s.user_id, s.project_key);
+        if (
+          /author_project_revision|projects\.author_id/i.test(msg) ||
+          (existingProject !== null && currentProject?.latest_release_id !== existingProject.latest_release_id) ||
+          (existingProject === null && currentProject !== null)
+        ) {
+          throw new PublishCommitConflictError(
+            "REVISION_CONFLICT",
+            "Project revision conflicted with a concurrent publish; refresh and retry",
+            {
+              actualLatestReleaseId: currentProject?.latest_release_id ?? null,
+              latestRevisionNumber: currentProject?.latest_revision_number ?? null,
+            },
+          );
+        }
+      }
+      throw err;
+    }
+
+    return {
+      previousVisibility: existingProject?.visibility ?? null,
+      projectSlug: resolvedSlug,
+    };
   }
 
   // --------------------------------------------------------------------------
@@ -1347,8 +1870,7 @@ export class CloudD1Repo {
     return this.db
       .prepare(
         `SELECT ${RELEASE_SELECT_COLUMNS}
-         FROM releases r
-         INNER JOIN users u ON u.id = r.author_id
+         ${RELEASE_JOIN_CLAUSE}
          WHERE r.release_id = ?`,
       )
       .bind(releaseId)
@@ -1376,15 +1898,24 @@ export class CloudD1Repo {
     readonly description: string;
     readonly tags: readonly string[];
     readonly visibility: CloudVisibility;
+    readonly allowRemix: boolean;
     readonly nowIso: string;
     readonly previous: DbReleaseWithAuthorRow;
   }): Promise<boolean> {
     const previous = params.previous;
     const nextTags = JSON.stringify(params.tags);
+    const nextAllowRemix = params.allowRemix ? 1 : 0;
     // Keep the predicates for tag writes stable after the release row changes.
-    // Update tags and metadata in one transaction against the same prior state.
-    const unchanged = `release_id = ? AND status = 'active' AND title = ? AND description = ? AND tags_json = ? AND visibility = ?`;
-    const previousBindings = [params.releaseId, previous.title, previous.description, previous.tags_json, previous.visibility];
+    // Update tags, release metadata, and latest project visibility in one transaction.
+    const unchanged = `release_id = ? AND status = 'active' AND title = ? AND description = ? AND tags_json = ? AND visibility = ? AND allow_remix = ?`;
+    const previousBindings = [
+      params.releaseId,
+      previous.title,
+      previous.description,
+      previous.tags_json,
+      previous.visibility,
+      previous.allow_remix,
+    ];
     const stmts: D1PreparedStatement[] = [
       this.db.prepare(`DELETE FROM release_tags WHERE release_id = ? AND EXISTS (SELECT 1 FROM releases WHERE ${unchanged})`)
         .bind(params.releaseId, ...previousBindings),
@@ -1394,12 +1925,13 @@ export class CloudD1Repo {
         SELECT ?, ? WHERE EXISTS (SELECT 1 FROM releases WHERE ${unchanged})`)
         .bind(tag.toLowerCase(), params.releaseId, ...previousBindings));
     }
+    const releaseUpdateIdx = stmts.length;
     stmts.push(
       this.db
         .prepare(
           `UPDATE releases
            SET title = ?, title_lower = ?, description = ?, description_lower = ?,
-               tags_json = ?, visibility = ?, updated_at = ?
+               tags_json = ?, visibility = ?, allow_remix = ?, updated_at = ?
            WHERE ${unchanged}`,
         )
         .bind(
@@ -1409,11 +1941,47 @@ export class CloudD1Repo {
           params.description.toLowerCase(),
           nextTags,
           params.visibility,
+          nextAllowRemix,
           params.nowIso,
           ...previousBindings,
         ),
     );
-    return ((await this.db.batch(stmts)).at(-1)?.meta.changes ?? 0) > 0;
+    stmts.push(
+      this.db
+        .prepare(
+          `UPDATE projects
+           SET visibility = ?, updated_at = ?
+           WHERE latest_release_id = ? AND changes() = 1`,
+        )
+        .bind(params.visibility, params.nowIso, params.releaseId),
+    );
+    if (previous.remixed_from_release_id !== null && previous.visibility !== params.visibility) {
+      if (params.visibility === "public") {
+        stmts.push(
+          this.db
+            .prepare(
+              `UPDATE releases
+               SET remix_count = remix_count + 1
+               WHERE release_id = ?
+                 AND EXISTS (SELECT 1 FROM releases WHERE release_id = ? AND visibility = 'public')`,
+            )
+            .bind(previous.remixed_from_release_id, params.releaseId),
+        );
+      } else {
+        stmts.push(
+          this.db
+            .prepare(
+              `UPDATE releases
+               SET remix_count = MAX(0, remix_count - 1)
+               WHERE release_id = ?
+                 AND EXISTS (SELECT 1 FROM releases WHERE release_id = ? AND visibility = 'unlisted')`,
+            )
+            .bind(previous.remixed_from_release_id, params.releaseId),
+        );
+      }
+    }
+    const results = await this.db.batch(stmts);
+    return (results[releaseUpdateIdx]?.meta.changes ?? 0) > 0;
   }
 
   public async setReleaseStatus(params: {
@@ -1442,6 +2010,17 @@ export class CloudD1Repo {
         WHERE release_id = ? AND status = 'open' AND changes() = 1`)
         .bind(params.resolveReports, params.nowIso, params.releaseId));
     }
+    // Fail-closed project status sync: NEVER roll back projects.latest_release_id to an older release.
+    stmts.push(
+      this.db
+        .prepare(
+          `UPDATE projects
+           SET status = ?, updated_at = ?
+           WHERE latest_release_id = ?
+             AND EXISTS (SELECT 1 FROM moderation_audit_logs WHERE audit_log_id = ?)`,
+        )
+        .bind(params.status, params.nowIso, params.releaseId, params.audit.auditLogId),
+    );
     const [updated] = await this.db.batch(stmts);
     return (updated?.meta.changes ?? 0) > 0;
   }
@@ -1479,6 +2058,10 @@ export class CloudD1Repo {
       bindings.push(options.authorId);
     } else {
       conditions.push("r.visibility = 'public'");
+    }
+
+    if (shouldDedupeFeedProjects(query)) {
+      conditions.push("r.is_project_latest = 1");
     }
 
     const cutoffIso = getCloudFeedTimeRangeCutoffIso(query.range, options?.now ?? new Date());
@@ -1535,8 +2118,7 @@ export class CloudD1Repo {
 
     const sql = `
       SELECT ${RELEASE_SELECT_COLUMNS}
-      FROM releases r
-      INNER JOIN users u ON u.id = r.author_id
+      ${RELEASE_JOIN_CLAUSE}
       WHERE ${conditions.join(" AND ")}
       ORDER BY ${orderBy}
       LIMIT ?
@@ -1591,7 +2173,7 @@ export class CloudD1Repo {
     readonly userId: string;
     readonly nowIso: string;
   }): Promise<{ readonly active: boolean; readonly changed: boolean; readonly likeCount: number }> {
-    const [inserted, , rowRes] = await this.db.batch([
+    const [inserted, , , rowRes] = await this.db.batch([
       this.db
         .prepare(
           `INSERT OR IGNORE INTO release_likes (release_id, user_id, created_at)
@@ -1604,6 +2186,17 @@ export class CloudD1Repo {
           `UPDATE releases
            SET like_count = like_count + 1
            WHERE release_id = ? AND status = 'active' AND changes() = 1`,
+        )
+        .bind(params.releaseId),
+      this.db
+        .prepare(
+          `UPDATE projects
+           SET total_like_count = total_like_count + 1
+           WHERE EXISTS (
+             SELECT 1 FROM releases r
+             WHERE r.release_id = ? AND r.project_key IS NOT NULL
+               AND r.author_id = projects.author_id AND r.project_key = projects.project_key
+           ) AND changes() = 1`,
         )
         .bind(params.releaseId),
       this.db
@@ -1625,7 +2218,7 @@ export class CloudD1Repo {
     readonly releaseId: string;
     readonly userId: string;
   }): Promise<{ readonly active: boolean; readonly changed: boolean; readonly likeCount: number }> {
-    const [deleted, , rowRes] = await this.db.batch([
+    const [deleted, , , rowRes] = await this.db.batch([
       this.db
         .prepare(
           `DELETE FROM release_likes
@@ -1638,6 +2231,17 @@ export class CloudD1Repo {
           `UPDATE releases
            SET like_count = MAX(0, like_count - 1)
            WHERE release_id = ? AND status = 'active' AND changes() = 1`,
+        )
+        .bind(params.releaseId),
+      this.db
+        .prepare(
+          `UPDATE projects
+           SET total_like_count = MAX(0, total_like_count - 1)
+           WHERE EXISTS (
+             SELECT 1 FROM releases r
+             WHERE r.release_id = ? AND r.project_key IS NOT NULL
+               AND r.author_id = projects.author_id AND r.project_key = projects.project_key
+           ) AND changes() = 1`,
         )
         .bind(params.releaseId),
       this.db
@@ -1661,7 +2265,7 @@ export class CloudD1Repo {
     readonly windowBucket: number;
     readonly nowIso: string;
   }): Promise<{ readonly active: boolean; readonly counted: boolean; readonly viewCount: number }> {
-    const [inserted, , rowRes] = await this.db.batch([
+    const [inserted, , , rowRes] = await this.db.batch([
       this.db
         .prepare(
           `INSERT OR IGNORE INTO release_view_dedupe (release_id, viewer_hash, window_bucket, created_at)
@@ -1680,6 +2284,17 @@ export class CloudD1Repo {
           `UPDATE releases
            SET view_count = view_count + 1
            WHERE release_id = ? AND status = 'active' AND changes() = 1`,
+        )
+        .bind(params.releaseId),
+      this.db
+        .prepare(
+          `UPDATE projects
+           SET total_view_count = total_view_count + 1
+           WHERE EXISTS (
+             SELECT 1 FROM releases r
+             WHERE r.release_id = ? AND r.project_key IS NOT NULL
+               AND r.author_id = projects.author_id AND r.project_key = projects.project_key
+           ) AND changes() = 1`,
         )
         .bind(params.releaseId),
       this.db
@@ -1718,8 +2333,7 @@ export class CloudD1Repo {
 
     const sql = `
       SELECT ${RELEASE_SELECT_COLUMNS}
-      FROM releases r
-      INNER JOIN users u ON u.id = r.author_id
+      ${RELEASE_JOIN_CLAUSE}
       WHERE ${conditions.join(" AND ")}
       ORDER BY r.published_at DESC, r.release_id DESC
       LIMIT ?
@@ -1946,6 +2560,8 @@ export class CloudD1Repo {
       this.db.prepare("DELETE FROM desktop_auth_codes WHERE expires_at < ?").bind(cutoffIso),
       this.db.prepare("DELETE FROM release_view_dedupe WHERE window_bucket < ?").bind(bucketCutoff),
       this.db.prepare("DELETE FROM quota_counters WHERE metric IN ('like_actions', 'view_records') AND updated_at < ?")
+        .bind(cutoffIso),
+      this.db.prepare("DELETE FROM quota_counters WHERE metric IN ('remix_bundles', 'remix_files') AND updated_at < ?")
         .bind(cutoffIso),
     ]);
   }

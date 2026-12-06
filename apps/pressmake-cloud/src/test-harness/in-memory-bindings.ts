@@ -39,6 +39,13 @@ import { createCloudWorker } from "../index.js";
 const THIS_DIR = dirname(fileURLToPath(import.meta.url));
 const MIGRATIONS_DIR = resolve(THIS_DIR, "../../migrations");
 
+export const CLOUD_REGISTERED_MIGRATIONS = [
+  "0001_init.sql",
+  "0002_security_boundaries.sql",
+  "0003_community_engagement.sql",
+  "0004_stable_projects_and_remix.sql",
+] as const;
+
 function toSqlValue(value: unknown): SQLInputValue {
   if (value === undefined || value === null) return null;
   if (typeof value === "boolean") return value ? 1 : 0;
@@ -129,6 +136,11 @@ export class SqliteD1Database implements D1Database {
     const migrationFiles = readdirSync(MIGRATIONS_DIR)
       .filter((file) => file.endsWith(".sql"))
       .sort();
+    for (const required of CLOUD_REGISTERED_MIGRATIONS) {
+      if (!migrationFiles.includes(required)) {
+        throw new Error(`Missing required D1 migration file: ${required}`);
+      }
+    }
     for (const name of migrationFiles) {
       this.sqlite.exec(readFileSync(resolve(MIGRATIONS_DIR, name), "utf8"));
     }

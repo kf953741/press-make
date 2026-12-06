@@ -10,20 +10,28 @@ import {
   buildGameIframeAttributes,
   buildPortalCoverResponseHeaders,
   buildPortalCoverUrl,
+  buildPortalPlayUrl,
+  buildPortalProjectUrl,
   buildPortalResponseHeaders,
   buildSandboxOrigin,
   isValidLoopbackCallbackPort,
   isValidPkceChallenge,
   isValidReleaseId,
   isPortalEmbedQuery,
+  resolveStableProjectAccess,
   shouldNoIndexPortalRelease,
   validateFeedQuery,
+  validateProjectSlugParam,
   type CloudCoverExtension,
 } from "@pressmake/cloud-contract";
 import { authenticateRequest } from "../auth/session.js";
 import type { CloudRuntimeDeps, CloudWorkerEnv, ResolvedCloudConfig } from "../env.js";
 import { handleFeedSnapshotEndpoint, queryCommunityFeed } from "../services/feed-service.js";
-import { mapReleaseRowToPublished, type CloudD1Repo } from "../storage/d1-repo.js";
+import {
+  mapProjectRowToPointer,
+  mapReleaseRowToPublished,
+  type CloudD1Repo,
+} from "../storage/d1-repo.js";
 import type { CloudR2Store } from "../storage/r2-store.js";
 import { PORTAL_CLIENT_JS } from "../web/portal-client.js";
 import {
@@ -113,6 +121,7 @@ export async function handlePortalRequest(params: {
       sort: sp.get("sort") ?? undefined,
       range: sp.get("range") ?? undefined,
       mine: sp.get("mine") ?? undefined,
+      dedupeProjects: sp.get("dedupeProjects") ?? undefined,
     });
     const effectiveQuery = validated.ok
       ? validated.value
@@ -170,6 +179,23 @@ export async function handlePortalRequest(params: {
     const releaseId = playMatch[1]!;
     const isEmbed = isPortalEmbedQuery(url.search);
     return handlePlayShellPage({ request, method, releaseId, isEmbed, env, config, deps, repo, now });
+  }
+
+  // 5b. Stable Project Play Shell (`/p/{slug}` and `/p/{slug}?embed=1`)
+  if (pathname.startsWith("/p/")) {
+    const rawSlug = pathname.slice("/p/".length);
+    const isEmbed = isPortalEmbedQuery(url.search);
+    return handleProjectPlayShellPage({
+      request,
+      method,
+      rawSlug,
+      isEmbed,
+      env,
+      config,
+      deps,
+      repo,
+      now,
+    });
   }
 
   // 6. Desktop PKCE Sign-In Landing Page (`/auth/desktop`)
@@ -334,6 +360,7 @@ async function handlePlayShellPage(params: {
 
   const html = renderPlayShellHtml({
     release,
+    canonicalUrl: buildPortalPlayUrl(release.releaseId, config.origins),
     iframe,
     noindex,
     viewer,
@@ -346,6 +373,150 @@ async function handlePlayShellPage(params: {
     allowTurnstile: Boolean(turnstileSiteKey),
     allowGithubAvatars: true,
     noindex,
+  });
+  return new Response(method === "HEAD" ? null : html, { status: 200, headers });
+}
+
+async function handleProjectPlayShellPage(params: {
+  readonly request: Request;
+  readonly method: string;
+  readonly rawSlug: string;
+  readonly isEmbed: boolean;
+  readonly env: CloudWorkerEnv;
+  readonly config: ResolvedCloudConfig;
+  readonly deps: CloudRuntimeDeps;
+  readonly repo: CloudD1Repo;
+  readonly now: Date;
+}): Promise<Response> {
+  const { request, method, rawSlug, isEmbed, env, config, deps, repo, now } = params;
+  if (!rawSlug || rawSlug.includes("/")) {
+    const html = renderReleaseUnavailableHtml({ status: "not_found", embed: isEmbed });
+    return new Response(method === "HEAD" ? null : html, {
+      status: 404,
+      headers: buildPortalResponseHeaders({
+        allowDesktopEmbed: isEmbed,
+        noindex: true,
+        cacheControl: "no-store",
+      }),
+    });
+  }
+
+  const slugCheck = validateProjectSlugParam(rawSlug);
+  if (!slugCheck.ok) {
+    const html = renderReleaseUnavailableHtml({ status: "not_found", embed: isEmbed });
+    return new Response(method === "HEAD" ? null : html, {
+      status: 404,
+      headers: buildPortalResponseHeaders({
+        allowDesktopEmbed: isEmbed,
+        noindex: true,
+        cacheControl: "no-store",
+      }),
+    });
+  }
+
+  const project = await repo.getProjectBySlug(slugCheck.value);
+  if (!project) {
+    const html = renderReleaseUnavailableHtml({ status: "not_found", embed: isEmbed });
+    return new Response(method === "HEAD" ? null : html, {
+      status: 404,
+      headers: buildPortalResponseHeaders({
+        allowDesktopEmbed: isEmbed,
+        noindex: true,
+        cacheControl: "no-store",
+      }),
+    });
+  }
+
+  const row = await repo.getReleaseWithAuthor(project.latest_release_id);
+  if (!row) {
+    const html = renderReleaseUnavailableHtml({ status: "not_found", embed: isEmbed });
+    return new Response(method === "HEAD" ? null : html, {
+      status: 404,
+      headers: buildPortalResponseHeaders({
+        allowDesktopEmbed: isEmbed,
+        noindex: true,
+        cacheControl: "no-store",
+      }),
+    });
+  }
+
+  const access = resolveStableProjectAccess({
+    projectStatus: project.status,
+    latestReleaseStatus: row.status,
+    latestReleaseVisibility: row.visibility,
+  });
+
+  if (!access.available) {
+    // Fail-closed: NEVER roll back to an older version and NEVER leak title/cover/OG.
+    const unavailableStatus =
+      access.status === "unpublished_by_author" ? "not_found" : access.status;
+    const html = renderReleaseUnavailableHtml({
+      status: unavailableStatus,
+      embed: isEmbed,
+    });
+    return new Response(method === "HEAD" ? null : html, {
+      status: access.httpStatus,
+      headers: buildPortalResponseHeaders({
+        allowDesktopEmbed: isEmbed,
+        noindex: true,
+        cacheControl: "no-store",
+      }),
+    });
+  }
+
+  const sandboxOrigin = buildSandboxOrigin(row.release_id, config.origins);
+  const iframe = buildGameIframeAttributes({
+    releaseId: row.release_id,
+    title: row.title,
+    entryPath: row.entry,
+    config: config.origins,
+  });
+
+  if (isEmbed) {
+    const release = mapReleaseRowToPublished(row, config.origins);
+    const html = renderPlayEmbedHtml({ release, iframe });
+    const headers = buildPortalResponseHeaders({
+      sandboxOrigin,
+      allowDesktopEmbed: true,
+      allowTurnstile: false,
+      noindex: true,
+    });
+    return new Response(method === "HEAD" ? null : html, { status: 200, headers });
+  }
+
+  const auth = await authenticateRequest(request, repo, now.toISOString());
+  const viewer = auth.kind === "authenticated" ? auth.session.user : null;
+  let viewerHasLiked: boolean | undefined;
+  if (viewer) {
+    const likedIds = await repo.getViewerLikedReleaseIds(viewer.id, [row.release_id]);
+    viewerHasLiked = likedIds.has(row.release_id);
+  }
+
+  const release = mapReleaseRowToPublished(
+    row,
+    config.origins,
+    viewerHasLiked !== undefined ? { viewerHasLiked } : undefined,
+  );
+  const projectPointer = mapProjectRowToPointer(project, row, config.origins);
+  const turnstileSiteKey = env.TURNSTILE_SITE_KEY?.trim() || undefined;
+  const githubAvailable = config.githubConfigured || Boolean(deps.exchangeGitHubCode);
+
+  const html = renderPlayShellHtml({
+    release,
+    project: projectPointer,
+    canonicalUrl: buildPortalProjectUrl(project.slug, config.origins),
+    iframe,
+    noindex: access.noindex,
+    viewer,
+    origins: config.origins,
+    githubAvailable,
+    ...(turnstileSiteKey !== undefined ? { turnstileSiteKey } : {}),
+  });
+  const headers = buildPortalResponseHeaders({
+    sandboxOrigin,
+    allowTurnstile: Boolean(turnstileSiteKey),
+    allowGithubAvatars: true,
+    noindex: access.noindex,
   });
   return new Response(method === "HEAD" ? null : html, { status: 200, headers });
 }

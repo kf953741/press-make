@@ -9,10 +9,14 @@ import {
   CLOUD_COOKIE_NAMES,
   CLOUD_LIMITS,
   buildGameIframeAttributes,
+  canReleaseBeRemixed,
   isValidReleaseId,
+  resolveStableProjectAccess,
   shouldNoIndexPortalRelease,
   validateFeedQuery,
+  validateProjectSlugParam,
   type CloudHealthResponse,
+  type CloudProjectResolveResponse,
   type CloudReleasePlayResponse,
 } from "@pressmake/cloud-contract";
 import { handleEmailRequestOtp, handleEmailVerifyOtp } from "../auth/email-otp.js";
@@ -50,7 +54,16 @@ import {
   handleUploadSessionCover,
   handleUploadSessionFile,
 } from "../services/publish-service.js";
-import { mapReleaseRowToPublished, type CloudD1Repo } from "../storage/d1-repo.js";
+import {
+  handleGetRemixBundle,
+  handleGetRemixFile,
+} from "../services/remix-service.js";
+import {
+  mapProjectRowToPointer,
+  mapReleaseRowToPublished,
+  mapReleaseRowToRevisionSummary,
+  type CloudD1Repo,
+} from "../storage/d1-repo.js";
 import type { CloudR2Store } from "../storage/r2-store.js";
 
 function decodePathSegment(raw: string): string | null {
@@ -98,6 +111,9 @@ export async function handleApiRequest(params: {
         githubOAuth: config.githubConfigured || Boolean(deps.exchangeGitHubCode),
         emailOtp: config.emailOtpConfigured || Boolean(deps.sendEmail),
         turnstileRequired: true,
+        stableProjectLinks: true,
+        remixBundles: true,
+        socialOpenGraph: true,
       },
       limits: {
         maxTotalBytes: CLOUD_LIMITS.maxTotalBytes,
@@ -178,6 +194,7 @@ export async function handleApiRequest(params: {
       sort: sp.get("sort") ?? undefined,
       range: sp.get("range") ?? undefined,
       mine: sp.get("mine") ?? undefined,
+      dedupeProjects: sp.get("dedupeProjects") ?? undefined,
     };
     const validated = validateFeedQuery(rawQuery);
     if (!validated.ok) return jsonFailFromPayload(validated.error);
@@ -250,6 +267,40 @@ export async function handleApiRequest(params: {
       if (releaseId && action === "reports" && method === "POST") {
         return handleSubmitReleaseReport({ request, releaseId, env, config, deps, repo, r2 });
       }
+      if (releaseId && action === "remix-bundle" && method === "GET") {
+        return handleGetRemixBundle({ request, releaseId, config, deps, repo });
+      }
+      if (
+        releaseId &&
+        action.startsWith("remix-bundle/files/") &&
+        (method === "GET" || method === "HEAD")
+      ) {
+        // Intentionally keep rawRelPath un-decoded so `%2e%2e` / `%2f` fail path validation.
+        const rawRelPath = action.slice("remix-bundle/files/".length);
+        return handleGetRemixFile({
+          request,
+          method,
+          releaseId,
+          rawRelPath,
+          config,
+          deps,
+          repo,
+          r2,
+        });
+      }
+    }
+  }
+
+  // 5b. Stable Project Pointers (`/api/v1/projects/:slug`)
+  const projectsPrefix = "/api/v1/projects/";
+  if (pathname.startsWith(projectsPrefix) && method === "GET") {
+    const rest = pathname.slice(projectsPrefix.length);
+    if (!rest.includes("/")) {
+      const rawSlug = decodePathSegment(rest);
+      if (!rawSlug) {
+        return jsonFail("PROJECT_SLUG_INVALID", "Project slug is invalid");
+      }
+      return handleGetProjectDetail({ request, rawSlug, config, repo, now });
     }
   }
 
@@ -355,17 +406,139 @@ async function handleGetReleasePlay(params: {
     config: config.origins,
   });
 
+  const remixAllowed = canReleaseBeRemixed({
+    status: release.status,
+    visibility: release.visibility,
+    allowRemix: release.allowRemix === true,
+  });
+
   const payload: CloudReleasePlayResponse = {
     available: true,
     release,
     iframe,
     noindex,
     reportEndpoint: CLOUD_API_ROUTES.releaseReport(release.releaseId),
+    ...(remixAllowed.ok
+      ? { remixEndpoint: CLOUD_API_ROUTES.releaseRemixBundle(release.releaseId) }
+      : {}),
   };
 
   return jsonOk(payload, {
     headers: {
       ...(noindex ? { "x-robots-tag": "noindex, nofollow" } : {}),
+    },
+  });
+}
+
+async function handleGetProjectDetail(params: {
+  readonly request: Request;
+  readonly rawSlug: string;
+  readonly config: ResolvedCloudConfig;
+  readonly repo: CloudD1Repo;
+  readonly now: Date;
+}): Promise<Response> {
+  const { request, rawSlug, config, repo, now } = params;
+  const slugCheck = validateProjectSlugParam(rawSlug);
+  if (!slugCheck.ok) {
+    return jsonFailFromPayload(slugCheck.error);
+  }
+  const slug = slugCheck.value;
+
+  const project = await repo.getProjectBySlug(slug);
+  if (!project) {
+    return jsonFail("PROJECT_NOT_FOUND", `Project "${slug}" not found`, {
+      headers: { "x-robots-tag": "noindex, nofollow" },
+    });
+  }
+
+  const latestRow = await repo.getReleaseWithAuthor(project.latest_release_id);
+  if (!latestRow) {
+    return jsonFail("RELEASE_NOT_FOUND", "Project latest release not found", {
+      headers: { "x-robots-tag": "noindex, nofollow" },
+    });
+  }
+
+  const access = resolveStableProjectAccess({
+    projectStatus: project.status,
+    latestReleaseStatus: latestRow.status,
+    latestReleaseVisibility: latestRow.visibility,
+  });
+
+  if (!access.available) {
+    const message =
+      access.status === "taken_down"
+        ? "This project has been removed for violating PressMake Cloud safety policies."
+        : access.status === "hidden_under_review"
+          ? "This project is temporarily hidden pending safety review."
+          : "This project is no longer available.";
+    return jsonFail(access.errorCode, message, {
+      headers: {
+        "cache-control": "no-store",
+        "x-robots-tag": "noindex, nofollow",
+      },
+    });
+  }
+
+  const auth = await authenticateRequest(request, repo, now.toISOString());
+  const viewerUserId = auth.kind === "authenticated" ? auth.session.user.id : undefined;
+  let viewerHasLiked: boolean | undefined;
+  if (viewerUserId) {
+    const likedIds = await repo.getViewerLikedReleaseIds(viewerUserId, [latestRow.release_id]);
+    viewerHasLiked = likedIds.has(latestRow.release_id);
+  }
+
+  const release = mapReleaseRowToPublished(
+    latestRow,
+    config.origins,
+    viewerHasLiked !== undefined ? { viewerHasLiked } : undefined,
+  );
+  const projectPointer = mapProjectRowToPointer(project, latestRow, config.origins);
+  const iframe = buildGameIframeAttributes({
+    releaseId: release.releaseId,
+    title: release.title,
+    entryPath: release.entry,
+    config: config.origins,
+  });
+
+  const remixAllowed = canReleaseBeRemixed({
+    status: release.status,
+    visibility: release.visibility,
+    allowRemix: release.allowRemix === true,
+  });
+
+  const revisionRows =
+    viewerUserId === project.author_id
+      ? await repo.listProjectRevisions({
+          authorId: project.author_id,
+          projectKey: project.project_key,
+          limit: 10,
+        })
+      : latestRow.visibility === "public"
+        ? await repo.listProjectRevisions({
+            authorId: project.author_id,
+            projectKey: project.project_key,
+            publicOnly: true,
+            limit: 10,
+          })
+        : [latestRow];
+
+  const payload: CloudProjectResolveResponse = {
+    available: true,
+    project: projectPointer,
+    release,
+    iframe,
+    noindex: access.noindex,
+    reportEndpoint: CLOUD_API_ROUTES.releaseReport(release.releaseId),
+    ...(remixAllowed.ok
+      ? { remixEndpoint: CLOUD_API_ROUTES.releaseRemixBundle(release.releaseId) }
+      : {}),
+    recentRevisions: revisionRows.map((r) => mapReleaseRowToRevisionSummary(r, config.origins)),
+  };
+
+  return jsonOk(payload, {
+    headers: {
+      "cache-control": "no-store",
+      ...(access.noindex ? { "x-robots-tag": "noindex, nofollow" } : {}),
     },
   });
 }

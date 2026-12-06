@@ -8,6 +8,7 @@ import { runInNewContext } from "node:vm";
 import {
   CLOUD_COOKIE_NAMES,
   CLOUD_UPLOAD_HEADERS,
+  validateRemixBundleManifest,
   type CloudApiFailure,
   type CloudApiSuccess,
   type CloudCommunityFeedSnapshot,
@@ -15,9 +16,12 @@ import {
   type CloudDesktopExchangeResponse,
   type CloudEmailOtpVerifyResponse,
   type CloudFeedResponse,
+  type CloudHealthResponse,
+  type CloudProjectResolveResponse,
   type CloudPublishedRelease,
   type CloudRecordViewResponse,
   type CloudReleasePlayResponse,
+  type CloudRemixBundleManifest,
   type CloudToggleLikeResponse,
 } from "@pressmake/cloud-contract";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -160,6 +164,15 @@ async function publishSimpleGame(
     readonly description?: string;
     readonly tags?: readonly string[];
     readonly withCover?: boolean;
+    readonly coverSize?: { readonly width: number; readonly height: number };
+    readonly projectKey?: string;
+    readonly projectSlug?: string;
+    readonly expectedLatestReleaseId?: string;
+    readonly idempotencyKey?: string;
+    readonly revisionNumber?: number;
+    readonly allowRemix?: boolean;
+    readonly remixedFromReleaseId?: string;
+    readonly extraMetadata?: Readonly<Record<string, unknown>>;
     readonly extraFiles?: Readonly<Record<string, { content: string | Uint8Array; contentType: string }>>;
     readonly ip?: string;
     readonly beforeCommit?: (session: CloudCreatePublishSessionResponse) => void;
@@ -199,7 +212,9 @@ async function publishSimpleGame(
   }
   const artifactDigestHex = await sha256Hex(JSON.stringify(manifestFiles));
 
-  const coverBytes = params.withCover ? makeValidPngBytes(640, 360) : undefined;
+  const coverBytes = params.withCover
+    ? makeValidPngBytes(params.coverSize?.width ?? 640, params.coverSize?.height ?? 360)
+    : undefined;
   const coverSha = coverBytes ? await sha256Hex(coverBytes) : undefined;
 
   const createResp = await harness.fetch(`${PORTAL}/api/v1/publish/sessions`, {
@@ -224,6 +239,18 @@ async function publishSimpleGame(
         description: params.description ?? "A crisp arcade test game.",
         tags: params.tags ?? ["arcade", "indie"],
         visibility: params.visibility ?? "public",
+        ...(params.projectKey !== undefined ? { projectKey: params.projectKey } : {}),
+        ...(params.projectSlug !== undefined ? { projectSlug: params.projectSlug } : {}),
+        ...(params.expectedLatestReleaseId !== undefined
+          ? { expectedLatestReleaseId: params.expectedLatestReleaseId }
+          : {}),
+        ...(params.idempotencyKey !== undefined ? { idempotencyKey: params.idempotencyKey } : {}),
+        ...(params.revisionNumber !== undefined ? { revisionNumber: params.revisionNumber } : {}),
+        ...(params.allowRemix !== undefined ? { allowRemix: params.allowRemix } : {}),
+        ...(params.remixedFromReleaseId !== undefined
+          ? { remixedFromReleaseId: params.remixedFromReleaseId }
+          : {}),
+        ...(params.extraMetadata ?? {}),
       },
       ...(coverBytes && coverSha
         ? {
@@ -2482,5 +2509,960 @@ describe("external portal client", () => {
     expect(turnstile.remove).toHaveBeenCalledWith("report-widget-1");
     expect(background.inert).toBe(false);
     expect(open.focus).toHaveBeenCalled();
+  });
+});
+
+describe("PressMake Cloud Phase 2 (Worker 3A): stable projects, fail-closed, SSR OG 16:9 & opt-in Remix", () => {
+  const harnesses: TestCloudHarness[] = [];
+
+  function makeHarness(
+    opts?: Parameters<typeof createTestCloudHarness>[0],
+  ): TestCloudHarness {
+    const h = createTestCloudHarness(opts);
+    harnesses.push(h);
+    return h;
+  }
+
+  afterEach(() => {
+    while (harnesses.length > 0) {
+      harnesses.pop()!.close();
+    }
+  });
+
+  it("applies migration 0004 with indexed deduped feed, switches /p/:slug atomically v1->v2, handles concurrency/idempotency/slug conflicts, and tracks dual engagement totals", async () => {
+    const h = makeHarness({ initialTimeIso: "2026-06-10T10:00:00.000Z" });
+
+    // 1. Migration 0004 applied + composite deduped indexes verified with EXPLAIN QUERY PLAN
+    expect(h.db.appliedMigrations).toContain("0004_stable_projects_and_remix.sql");
+    const newestDedupPlan = h.db.sqlite
+      .prepare(
+        `EXPLAIN QUERY PLAN
+         SELECT r.release_id FROM releases r
+         WHERE r.status = 'active' AND r.visibility = 'public' AND r.is_project_latest = 1
+         ORDER BY r.published_at DESC, r.release_id DESC
+         LIMIT 25`,
+      )
+      .all() as Array<{ detail: string }>;
+    expect(newestDedupPlan.some((p) => p.detail.includes("idx_releases_public_latest_newest"))).toBe(true);
+
+    const viewsDedupPlan = h.db.sqlite
+      .prepare(
+        `EXPLAIN QUERY PLAN
+         SELECT r.release_id FROM releases r
+         WHERE r.status = 'active' AND r.visibility = 'public' AND r.is_project_latest = 1
+         ORDER BY r.view_count DESC, r.published_at DESC, r.release_id DESC
+         LIMIT 25`,
+      )
+      .all() as Array<{ detail: string }>;
+    expect(viewsDedupPlan.some((p) => p.detail.includes("idx_releases_public_latest_views"))).toBe(true);
+
+    const likesDedupPlan = h.db.sqlite
+      .prepare(
+        `EXPLAIN QUERY PLAN
+         SELECT r.release_id FROM releases r
+         WHERE r.status = 'active' AND r.visibility = 'public' AND r.is_project_latest = 1
+         ORDER BY r.like_count DESC, r.published_at DESC, r.release_id DESC
+         LIMIT 25`,
+      )
+      .all() as Array<{ detail: string }>;
+    expect(likesDedupPlan.some((p) => p.detail.includes("idx_releases_public_latest_likes"))).toBe(true);
+
+    // Health advertises Phase 2 capabilities
+    const healthJson = (await (await h.fetch(`${PORTAL}/api/v1/health`)).json()) as CloudApiSuccess<CloudHealthResponse>;
+    expect(healthJson.data.features.stableProjectLinks).toBe(true);
+    expect(healthJson.data.features.remixBundles).toBe(true);
+    expect(healthJson.data.features.socialOpenGraph).toBe(true);
+
+    const alice = await signInDesktopViaEmailOtp(h, "alice-p2@example.com", "198.51.100.71");
+    const bob = await signInDesktopViaEmailOtp(h, "bob-p2@example.com", "198.51.100.72");
+
+    // 2. Publish v1 with custom projectSlug + cover
+    const v1 = await publishSimpleGame(h, {
+      accessToken: alice.accessToken,
+      visibility: "public",
+      title: "Nebula Runner",
+      description: "First stable release",
+      projectKey: "proj_nebula_runner",
+      projectSlug: "nebula-runner",
+      withCover: true,
+      coverSize: { width: 1280, height: 720 },
+      ip: "198.51.100.71",
+    });
+    expect(v1.projectSlug).toBe("nebula-runner");
+    expect(v1.projectUrl).toBe(`${PORTAL}/p/nebula-runner`);
+    expect(v1.revisionNumber).toBe(1);
+    expect(v1.isLatestRelease).toBe(true);
+    expect(v1.coverWidth).toBe(1280);
+    expect(v1.coverHeight).toBe(720);
+
+    // Record 1 view + 1 like on v1 from Bob
+    expect(
+      (
+        await h.fetch(`${PORTAL}/api/v1/releases/${v1.releaseId}/view`, {
+          method: "POST",
+          headers: { authorization: `Bearer ${bob.accessToken}`, "content-type": "application/json" },
+          body: JSON.stringify({ source: "portal" }),
+        })
+      ).status,
+    ).toBe(200);
+    expect(
+      (
+        await h.fetch(`${PORTAL}/api/v1/releases/${v1.releaseId}/like`, {
+          method: "POST",
+          headers: { authorization: `Bearer ${bob.accessToken}`, "content-type": "application/json" },
+          body: "{}",
+        })
+      ).status,
+    ).toBe(200);
+
+    // 3. Publish v2 on the same projectKey (with expectedLatestReleaseId = v1) -> /p/nebula-runner switches atomically to v2
+    h.clock.advanceSeconds(10);
+    const v2 = await publishSimpleGame(h, {
+      accessToken: alice.accessToken,
+      visibility: "public",
+      title: "Nebula Runner Turbo",
+      description: "Second stable release",
+      projectKey: "proj_nebula_runner",
+      expectedLatestReleaseId: v1.releaseId,
+      withCover: true,
+      coverSize: { width: 1280, height: 720 },
+      ip: "198.51.100.71",
+    });
+    expect(v2.releaseId).not.toBe(v1.releaseId);
+    expect(v2.projectSlug).toBe("nebula-runner");
+    expect(v2.projectUrl).toBe(`${PORTAL}/p/nebula-runner`);
+    expect(v2.previousReleaseId).toBe(v1.releaseId);
+    expect(v2.revisionNumber).toBe(2);
+    expect(v2.isLatestRelease).toBe(true);
+    expect(v2.projectTotalViewCount).toBe(1);
+    expect(v2.projectTotalLikeCount).toBe(1);
+
+    // /api/v1/projects/nebula-runner resolves to v2 with dual-count semantics
+    const projRes = await h.fetch(`${PORTAL}/api/v1/projects/nebula-runner`, {
+      headers: { authorization: `Bearer ${bob.accessToken}` },
+    });
+    expect(projRes.status).toBe(200);
+    const projJson = (await projRes.json()) as CloudApiSuccess<CloudProjectResolveResponse>;
+    expect(projJson.data.available).toBe(true);
+    if (projJson.data.available) {
+      expect(projJson.data.project.slug).toBe("nebula-runner");
+      expect(projJson.data.project.latestReleaseId).toBe(v2.releaseId);
+      expect(projJson.data.project.latestRevisionNumber).toBe(2);
+      expect(projJson.data.project.previousReleaseId).toBe(v1.releaseId);
+      expect(projJson.data.project.releaseCount).toBe(2);
+      expect(projJson.data.project.totalViewCount).toBe(1);
+      expect(projJson.data.project.totalLikeCount).toBe(1);
+      expect(projJson.data.release.releaseId).toBe(v2.releaseId);
+      // Release-scoped engagement for v2 starts at 0 and viewerHasLiked is false (Bob liked v1, not v2)
+      expect(projJson.data.release.viewCount).toBe(0);
+      expect(projJson.data.release.likeCount).toBe(0);
+      expect(projJson.data.release.viewerHasLiked).toBe(false);
+      expect(projJson.data.release.projectTotalViewCount).toBe(1);
+      expect(projJson.data.release.projectTotalLikeCount).toBe(1);
+      expect(projJson.data.recentRevisions?.map((r) => r.releaseId)).toEqual([v2.releaseId, v1.releaseId]);
+    }
+
+    // Bob views & likes v2 -> v2 gets 1/1 and project totals accumulate to 2/2; unlike drops projectTotalLikeCount to 1
+    expect(
+      (
+        await h.fetch(`${PORTAL}/api/v1/releases/${v2.releaseId}/view`, {
+          method: "POST",
+          headers: { authorization: `Bearer ${bob.accessToken}`, "content-type": "application/json" },
+          body: JSON.stringify({ source: "portal" }),
+        })
+      ).status,
+    ).toBe(200);
+    expect(
+      (
+        await h.fetch(`${PORTAL}/api/v1/releases/${v2.releaseId}/like`, {
+          method: "POST",
+          headers: { authorization: `Bearer ${bob.accessToken}`, "content-type": "application/json" },
+          body: "{}",
+        })
+      ).status,
+    ).toBe(200);
+    const projAfterV2Engage = (await (
+      await h.fetch(`${PORTAL}/api/v1/projects/nebula-runner`, {
+        headers: { authorization: `Bearer ${bob.accessToken}` },
+      })
+    ).json()) as CloudApiSuccess<CloudProjectResolveResponse>;
+    if (projAfterV2Engage.data.available) {
+      expect(projAfterV2Engage.data.release.viewCount).toBe(1);
+      expect(projAfterV2Engage.data.release.likeCount).toBe(1);
+      expect(projAfterV2Engage.data.release.viewerHasLiked).toBe(true);
+      expect(projAfterV2Engage.data.project.totalViewCount).toBe(2);
+      expect(projAfterV2Engage.data.project.totalLikeCount).toBe(2);
+    }
+    expect(
+      (
+        await h.fetch(`${PORTAL}/api/v1/releases/${v2.releaseId}/like`, {
+          method: "DELETE",
+          headers: { authorization: `Bearer ${bob.accessToken}`, "content-type": "application/json" },
+          body: "{}",
+        })
+      ).status,
+    ).toBe(200);
+    const projAfterUnlike = (await (
+      await h.fetch(`${PORTAL}/api/v1/projects/nebula-runner`)
+    ).json()) as CloudApiSuccess<CloudProjectResolveResponse>;
+    if (projAfterUnlike.data.available) {
+      expect(projAfterUnlike.data.release.likeCount).toBe(0);
+      expect(projAfterUnlike.data.project.totalLikeCount).toBe(1);
+    }
+
+    // /p/nebula-runner serves v2, while immutable /g/<v1> and g-<v1>.bigsmart.cc remain playable
+    const projectHtml = await (await h.fetch(`${PORTAL}/p/nebula-runner`)).text();
+    expect(projectHtml).toContain(`https://g-${v2.releaseId}.bigsmart.cc/index.html`);
+    expect(projectHtml).toContain("Nebula Runner Turbo");
+    expect(projectHtml).toContain('data-copy-project-url="true"');
+    expect(projectHtml).toContain(`data-copy-text="${PORTAL}/p/nebula-runner"`);
+    expect(projectHtml).toContain('data-release-revision="v2"');
+
+    const immutableV1Html = await (await h.fetch(`${PORTAL}/g/${v1.releaseId}`)).text();
+    expect(immutableV1Html).toContain(`https://g-${v1.releaseId}.bigsmart.cc/index.html`);
+    expect(immutableV1Html).toContain("Nebula Runner");
+    const v1Sandbox = await h.fetch(`https://g-${v1.releaseId}.bigsmart.cc/index.html`);
+    expect(v1Sandbox.status).toBe(200);
+    expect(await v1Sandbox.text()).toContain("Nebula Runner");
+
+    // 4. Public community square deduplicates to ONLY v2; mine=1 shows all history [v2, v1]; mine=1&dedupeProjects=1 shows [v2]
+    const publicFeed = (await (await h.fetch(`${PORTAL}/api/v1/feed`)).json()) as CloudApiSuccess<CloudFeedResponse>;
+    expect(publicFeed.data.items.map((i) => i.releaseId)).toEqual([v2.releaseId]);
+    expect(publicFeed.data.items[0]!.projectSlug).toBe("nebula-runner");
+    expect(publicFeed.data.items[0]!.projectUrl).toBe(`${PORTAL}/p/nebula-runner`);
+    expect(publicFeed.data.items[0]!.revisionNumber).toBe(2);
+
+    const publicUndeduped = (await (
+      await h.fetch(`${PORTAL}/api/v1/feed?dedupeProjects=0`)
+    ).json()) as CloudApiSuccess<CloudFeedResponse>;
+    expect(publicUndeduped.data.source).toBe("d1");
+    expect(publicUndeduped.data.items.map((i) => i.releaseId)).toEqual([v2.releaseId, v1.releaseId]);
+
+    const mineAll = (await (
+      await h.fetch(`${PORTAL}/api/v1/feed?mine=1`, {
+        headers: { authorization: `Bearer ${alice.accessToken}` },
+      })
+    ).json()) as CloudApiSuccess<CloudFeedResponse>;
+    expect(mineAll.data.items.map((i) => i.releaseId)).toEqual([v2.releaseId, v1.releaseId]);
+
+    const mineDeduped = (await (
+      await h.fetch(`${PORTAL}/api/v1/feed?mine=1&dedupeProjects=1`, {
+        headers: { authorization: `Bearer ${alice.accessToken}` },
+      })
+    ).json()) as CloudApiSuccess<CloudFeedResponse>;
+    expect(mineDeduped.data.items.map((i) => i.releaseId)).toEqual([v2.releaseId]);
+
+    // 5. Concurrent expectedLatestReleaseId conflict returns 409 REVISION_CONFLICT (retryable) AND rolls back R2
+    const htmlBytes = new TextEncoder().encode("<!doctype html><html><body>v3 race</body></html>");
+    const htmlSha = await sha256Hex(htmlBytes);
+    const makeRaceSession = async (title: string) => {
+      const resp = await h.fetch(`${PORTAL}/api/v1/publish/sessions`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${alice.accessToken}`,
+          "content-type": "application/json",
+          "cf-connecting-ip": "198.51.100.71",
+        },
+        body: JSON.stringify({
+          manifest: {
+            schemaVersion: 1,
+            engineId: "phaser-2d",
+            servingProfile: "standard-static",
+            entry: "index.html",
+            artifactDigestHex: htmlSha,
+            files: [{ path: "index.html", bytes: htmlBytes.byteLength, sha256Hex: htmlSha, contentType: "text/html" }],
+            totalBytes: htmlBytes.byteLength,
+          },
+          metadata: {
+            title,
+            description: "Race candidate",
+            tags: ["arcade"],
+            visibility: "public",
+            projectKey: "proj_nebula_runner",
+            expectedLatestReleaseId: v2.releaseId,
+          },
+        }),
+      });
+      expect(resp.status).toBe(201);
+      const sess = ((await resp.json()) as CloudApiSuccess<CloudCreatePublishSessionResponse>).data;
+      const putResp = await h.fetch(sess.uploadFiles[0]!.uploadUrl, {
+        method: "PUT",
+        headers: {
+          authorization: `Bearer ${alice.accessToken}`,
+          "content-type": "text/html; charset=utf-8",
+          [CLOUD_UPLOAD_HEADERS.sha256]: htmlSha,
+          "cf-connecting-ip": "198.51.100.71",
+        },
+        body: htmlBytes,
+      });
+      expect(putResp.status).toBe(200);
+      return sess;
+    };
+
+    const raceA = await makeRaceSession("Nebula Runner V3 Winner");
+    const raceB = await makeRaceSession("Nebula Runner V3 Loser");
+
+    const commitA = await h.fetch(raceA.commitUrl, {
+      method: "POST",
+      headers: { authorization: `Bearer ${alice.accessToken}`, "cf-connecting-ip": "198.51.100.71" },
+    });
+    expect(commitA.status).toBe(201);
+
+    const commitB = await h.fetch(raceB.commitUrl, {
+      method: "POST",
+      headers: { authorization: `Bearer ${alice.accessToken}`, "cf-connecting-ip": "198.51.100.71" },
+    });
+    expect(commitB.status).toBe(409);
+    const conflictJson = (await commitB.json()) as CloudApiFailure;
+    expect(conflictJson.error.code).toBe("REVISION_CONFLICT");
+    expect(conflictJson.error.retryable).toBe(true);
+    // Verify R2 rollback deleted any promoted release objects for raceB
+    const leftoverB = await h.bucket.list({ prefix: `releases/${raceB.releaseId}/` });
+    expect(leftoverB.objects).toHaveLength(0);
+
+    // 6. idempotencyKey reuses open session without double quota and returns RELEASE_IMMUTABLE after commit
+    const idemKey = "idem_op_star_hopper_0001";
+    const idemCreateBody = JSON.stringify({
+      manifest: {
+        schemaVersion: 1,
+        engineId: "phaser-2d",
+        servingProfile: "standard-static",
+        entry: "index.html",
+        artifactDigestHex: htmlSha,
+        files: [{ path: "index.html", bytes: htmlBytes.byteLength, sha256Hex: htmlSha, contentType: "text/html" }],
+        totalBytes: htmlBytes.byteLength,
+      },
+      metadata: {
+        title: "Idempotent Quest",
+        description: "Retry-safe publish",
+        tags: ["quest"],
+        visibility: "public",
+        projectKey: "proj_idem_quest",
+        idempotencyKey: idemKey,
+      },
+    });
+    const idem1 = await h.fetch(`${PORTAL}/api/v1/publish/sessions`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${bob.accessToken}`, "content-type": "application/json" },
+      body: idemCreateBody,
+    });
+    expect(idem1.status).toBe(201);
+    const idemSess1 = ((await idem1.json()) as CloudApiSuccess<CloudCreatePublishSessionResponse>).data;
+
+    const idem2 = await h.fetch(`${PORTAL}/api/v1/publish/sessions`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${bob.accessToken}`, "content-type": "application/json" },
+      body: idemCreateBody,
+    });
+    expect(idem2.status).toBe(200);
+    const idemSess2 = ((await idem2.json()) as CloudApiSuccess<CloudCreatePublishSessionResponse>).data;
+    expect(idemSess2.sessionId).toBe(idemSess1.sessionId);
+    expect(idemSess2.releaseId).toBe(idemSess1.releaseId);
+
+    // Upload + commit the idempotent session
+    expect(
+      (
+        await h.fetch(idemSess1.uploadFiles[0]!.uploadUrl, {
+          method: "PUT",
+          headers: { authorization: `Bearer ${bob.accessToken}`, "content-type": "text/html; charset=utf-8" },
+          body: htmlBytes,
+        })
+      ).status,
+    ).toBe(200);
+    expect(
+      (
+        await h.fetch(idemSess1.commitUrl, {
+          method: "POST",
+          headers: { authorization: `Bearer ${bob.accessToken}` },
+        })
+      ).status,
+    ).toBe(201);
+
+    // Retrying with same idempotencyKey after commit returns 409 RELEASE_IMMUTABLE
+    const idem3 = await h.fetch(`${PORTAL}/api/v1/publish/sessions`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${bob.accessToken}`, "content-type": "application/json" },
+      body: idemCreateBody,
+    });
+    expect(idem3.status).toBe(409);
+    expect(((await idem3.json()) as CloudApiFailure).error.code).toBe("RELEASE_IMMUTABLE");
+
+    // 7. Slug conflicts: taken by another author, attempting to rebind existing projectKey, reserved slug
+    const takenSlugResp = await h.fetch(`${PORTAL}/api/v1/publish/sessions`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${bob.accessToken}`, "content-type": "application/json" },
+      body: JSON.stringify({
+        manifest: {
+          schemaVersion: 1,
+          engineId: "phaser-2d",
+          servingProfile: "standard-static",
+          entry: "index.html",
+          artifactDigestHex: htmlSha,
+          files: [{ path: "index.html", bytes: htmlBytes.byteLength, sha256Hex: htmlSha, contentType: "text/html" }],
+          totalBytes: htmlBytes.byteLength,
+        },
+        metadata: {
+          title: "Hijack Slug",
+          description: "Duplicate slug",
+          tags: ["arcade"],
+          visibility: "public",
+          projectKey: "proj_bob_hijack",
+          projectSlug: "nebula-runner",
+        },
+      }),
+    });
+    expect(takenSlugResp.status).toBe(409);
+    expect(((await takenSlugResp.json()) as CloudApiFailure).error.code).toBe("PROJECT_SLUG_CONFLICT");
+
+    const rebindSlugResp = await h.fetch(`${PORTAL}/api/v1/publish/sessions`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${alice.accessToken}`, "content-type": "application/json" },
+      body: JSON.stringify({
+        manifest: {
+          schemaVersion: 1,
+          engineId: "phaser-2d",
+          servingProfile: "standard-static",
+          entry: "index.html",
+          artifactDigestHex: htmlSha,
+          files: [{ path: "index.html", bytes: htmlBytes.byteLength, sha256Hex: htmlSha, contentType: "text/html" }],
+          totalBytes: htmlBytes.byteLength,
+        },
+        metadata: {
+          title: "Attempt Rebind",
+          description: "Changed slug",
+          tags: ["arcade"],
+          visibility: "public",
+          projectKey: "proj_nebula_runner",
+          projectSlug: "nebula-runner-v4",
+        },
+      }),
+    });
+    expect(rebindSlugResp.status).toBe(409);
+    expect(((await rebindSlugResp.json()) as CloudApiFailure).error.code).toBe("PROJECT_SLUG_CONFLICT");
+
+    const reservedSlugApi = await h.fetch(`${PORTAL}/api/v1/projects/api`);
+    expect(reservedSlugApi.status).toBe(400);
+    expect(((await reservedSlugApi.json()) as CloudApiFailure).error.code).toBe("PROJECT_SLUG_INVALID");
+    expect((await h.fetch(`${PORTAL}/api/v1/projects/missing-slug-404`)).status).toBe(404);
+  });
+
+  it("enforces fail-closed blocking on /p/:slug & /api/v1/projects/:slug for hide (423), takedown (451), author unpublish (404) with zero rollback or metadata leak, and isolates unlisted updates", async () => {
+    const h = makeHarness();
+    const author = await signInDesktopViaEmailOtp(h, "failclosed@example.com", "198.51.100.81");
+
+    // Project A: v1 public -> v2 public -> test auto-hide (423), restore (200), takedown (451)
+    const aV1 = await publishSimpleGame(h, {
+      accessToken: author.accessToken,
+      visibility: "public",
+      title: "Vault Secret V1 Title",
+      description: "Vault Secret V1 Desc",
+      projectKey: "proj_vault_a",
+      projectSlug: "vault-project-a",
+      withCover: true,
+    });
+    h.clock.advanceSeconds(5);
+    const aV2 = await publishSimpleGame(h, {
+      accessToken: author.accessToken,
+      visibility: "public",
+      title: "Vault Secret V2 Title",
+      description: "Vault Secret V2 Desc",
+      projectKey: "proj_vault_a",
+      withCover: true,
+    });
+
+    // High-confidence report auto-hides aV2 -> 423 RELEASE_HIDDEN (NO rollback to aV1, NO title/cover/OG leak)
+    const reportResp = await h.fetch(`${PORTAL}/api/v1/releases/${aV2.releaseId}/reports`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "cf-connecting-ip": "203.0.113.44" },
+      body: JSON.stringify({
+        reason: "malware_or_phishing",
+        details: "Malicious redirect",
+        turnstileToken: "valid-turnstile-token",
+      }),
+    });
+    expect(reportResp.status).toBe(201);
+
+    const hiddenApi = await h.fetch(`${PORTAL}/api/v1/projects/vault-project-a`);
+    expect(hiddenApi.status).toBe(423);
+    expect(hiddenApi.headers.get("x-robots-tag")).toBe("noindex, nofollow");
+    const hiddenApiBody = await hiddenApi.text();
+    expect(JSON.parse(hiddenApiBody).error.code).toBe("RELEASE_HIDDEN");
+    expect(hiddenApiBody).not.toContain("Vault Secret");
+    expect(hiddenApiBody).not.toContain(aV1.releaseId);
+    expect(hiddenApiBody).not.toContain("/cdn/covers/");
+
+    const hiddenPage = await h.fetch(`${PORTAL}/p/vault-project-a`);
+    expect(hiddenPage.status).toBe(423);
+    expect(hiddenPage.headers.get("x-robots-tag")).toBe("noindex, nofollow");
+    const hiddenHtml = await hiddenPage.text();
+    expect(hiddenHtml).not.toContain("Vault Secret");
+    expect(hiddenHtml).not.toContain("og:title");
+    expect(hiddenHtml).not.toContain("og:image");
+    expect(hiddenHtml).not.toContain(aV1.releaseId);
+
+    const hiddenEmbed = await h.fetch(`${PORTAL}/p/vault-project-a?embed=1`);
+    expect(hiddenEmbed.status).toBe(423);
+    expect(hiddenEmbed.headers.get("content-security-policy")).toContain("frame-ancestors pressmake:");
+
+    // Public feed does NOT fall back to aV1
+    const feedWhileHidden = (await (await h.fetch(`${PORTAL}/api/v1/feed`)).json()) as CloudApiSuccess<CloudFeedResponse>;
+    expect(feedWhileHidden.data.items.map((i) => i.releaseId)).not.toContain(aV1.releaseId);
+    expect(feedWhileHidden.data.items.map((i) => i.releaseId)).not.toContain(aV2.releaseId);
+
+    // Admin restore recovers /p/vault-project-a to 200 pointing to aV2
+    const restoreResp = await h.fetch(`${PORTAL}/api/v1/admin/releases/${aV2.releaseId}/restore`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${h.env.ADMIN_TOKEN}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ reason: "False positive verified" }),
+    });
+    expect(restoreResp.status).toBe(200);
+    expect((await h.fetch(`${PORTAL}/api/v1/projects/vault-project-a`)).status).toBe(200);
+    expect((await h.fetch(`${PORTAL}/p/vault-project-a`)).status).toBe(200);
+
+    // Admin takedown on aV2 -> 451 RELEASE_TAKEN_DOWN (NO rollback, NO leak)
+    const takedownResp = await h.fetch(`${PORTAL}/api/v1/admin/releases/${aV2.releaseId}/takedown`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${h.env.ADMIN_TOKEN}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ reason: "Policy violation confirmed", purgeAssets: true, suspendAuthor: false }),
+    });
+    expect(takedownResp.status).toBe(200);
+
+    const takenDownApi = await h.fetch(`${PORTAL}/api/v1/projects/vault-project-a`);
+    expect(takenDownApi.status).toBe(451);
+    expect(takenDownApi.headers.get("x-robots-tag")).toBe("noindex, nofollow");
+    const takenDownApiText = await takenDownApi.text();
+    expect(JSON.parse(takenDownApiText).error.code).toBe("RELEASE_TAKEN_DOWN");
+    expect(takenDownApiText).not.toContain("Vault Secret");
+    expect(takenDownApiText).not.toContain(aV1.releaseId);
+
+    const takenDownPage = await h.fetch(`${PORTAL}/p/vault-project-a`);
+    expect(takenDownPage.status).toBe(451);
+    expect(takenDownPage.headers.get("x-robots-tag")).toBe("noindex, nofollow");
+    const takenDownHtml = await takenDownPage.text();
+    expect(takenDownHtml).not.toContain("Vault Secret");
+    expect(takenDownHtml).not.toContain("og:title");
+    expect(takenDownHtml).not.toContain("og:image");
+    expect(takenDownHtml).not.toContain(aV1.releaseId);
+
+    // Project B: v1 public -> v2 public -> Author unpublish v2 -> 404 (no rollback) -> publish v3 -> recovers to 200 v3!
+    const bV1 = await publishSimpleGame(h, {
+      accessToken: author.accessToken,
+      visibility: "public",
+      title: "Phoenix V1",
+      projectKey: "proj_phoenix",
+      projectSlug: "phoenix-quest",
+    });
+    h.clock.advanceSeconds(5);
+    const bV2 = await publishSimpleGame(h, {
+      accessToken: author.accessToken,
+      visibility: "public",
+      title: "Phoenix V2",
+      projectKey: "proj_phoenix",
+    });
+    const unpubResp = await h.fetch(`${PORTAL}/api/v1/releases/${bV2.releaseId}`, {
+      method: "DELETE",
+      headers: { authorization: `Bearer ${author.accessToken}` },
+    });
+    expect(unpubResp.status).toBe(200);
+
+    const unpubApi = await h.fetch(`${PORTAL}/api/v1/projects/phoenix-quest`);
+    expect(unpubApi.status).toBe(404);
+    expect(unpubApi.headers.get("x-robots-tag")).toBe("noindex, nofollow");
+    expect(((await unpubApi.json()) as CloudApiFailure).error.code).toBe("RELEASE_NOT_FOUND");
+    const unpubPage = await h.fetch(`${PORTAL}/p/phoenix-quest`);
+    expect(unpubPage.status).toBe(404);
+    const unpubHtml = await unpubPage.text();
+    expect(unpubHtml).not.toContain("Phoenix V1");
+    expect(unpubHtml).not.toContain("Phoenix V2");
+    expect(unpubHtml).not.toContain("og:title");
+
+    // Author publishes v3 -> pointer recovers to active v3
+    h.clock.advanceSeconds(5);
+    const bV3 = await publishSimpleGame(h, {
+      accessToken: author.accessToken,
+      visibility: "public",
+      title: "Phoenix V3 Reborn",
+      projectKey: "proj_phoenix",
+    });
+    expect(bV3.revisionNumber).toBe(3);
+    const recovered = (await (
+      await h.fetch(`${PORTAL}/api/v1/projects/phoenix-quest`)
+    ).json()) as CloudApiSuccess<CloudProjectResolveResponse>;
+    expect(recovered.data.available).toBe(true);
+    if (recovered.data.available) {
+      expect(recovered.data.project.latestReleaseId).toBe(bV3.releaseId);
+      expect(recovered.data.project.latestRevisionNumber).toBe(3);
+      expect(recovered.data.project.status).toBe("active");
+    }
+
+    // Project C: v1 public -> v2 unlisted -> /p/:slug has X-Robots-Tag noindex + ZERO OG tags + v1 does NOT leak to feed!
+    const cV1 = await publishSimpleGame(h, {
+      accessToken: author.accessToken,
+      visibility: "public",
+      title: "Shadow Public V1",
+      projectKey: "proj_shadow",
+      projectSlug: "shadow-shift",
+      withCover: true,
+    });
+    h.clock.advanceSeconds(5);
+    const cV2 = await publishSimpleGame(h, {
+      accessToken: author.accessToken,
+      visibility: "unlisted",
+      title: "Shadow Private V2",
+      projectKey: "proj_shadow",
+      withCover: true,
+    });
+
+    const unlistedProjPage = await h.fetch(`${PORTAL}/p/shadow-shift`);
+    expect(unlistedProjPage.status).toBe(200);
+    expect(unlistedProjPage.headers.get("x-robots-tag")).toBe("noindex, nofollow");
+    const unlistedProjHtml = await unlistedProjPage.text();
+    expect(unlistedProjHtml).toContain('<meta name="robots" content="noindex, nofollow" />');
+    expect(unlistedProjHtml).toContain(`https://g-${cV2.releaseId}.bigsmart.cc/index.html`);
+    expect(unlistedProjHtml).not.toContain('property="og:');
+    expect(unlistedProjHtml).not.toContain('name="twitter:');
+
+    const feedAfterUnlistedV2 = (await (
+      await h.fetch(`${PORTAL}/api/v1/feed`)
+    ).json()) as CloudApiSuccess<CloudFeedResponse>;
+    expect(feedAfterUnlistedV2.data.items.map((i) => i.releaseId)).not.toContain(cV1.releaseId);
+    expect(feedAfterUnlistedV2.data.items.map((i) => i.releaseId)).not.toContain(cV2.releaseId);
+    expect(bV1.releaseId).not.toBe(bV3.releaseId);
+  });
+
+  it("renders SSR Open Graph 16:9 social cards on active public /g/:id and /p/:slug, falls back to summary without cover, and escapes malicious quotes/angle brackets", async () => {
+    const h = makeHarness();
+    const author = await signInDesktopViaEmailOtp(h, "og-creator@example.com", "198.51.100.85");
+
+    const maliciousTitle = `Star "Quote" <script>alert(1)</script> 'Single'`;
+    const maliciousDesc = `Desc " onmouseover="alert(2)" <img src=x onerror=alert(3)>`;
+
+    const withCover = await publishSimpleGame(h, {
+      accessToken: author.accessToken,
+      visibility: "public",
+      title: maliciousTitle,
+      description: maliciousDesc,
+      projectKey: "proj_og_cover",
+      projectSlug: "og-cover-game",
+      withCover: true,
+      coverSize: { width: 1280, height: 720 },
+    });
+
+    const withoutCover = await publishSimpleGame(h, {
+      accessToken: author.accessToken,
+      visibility: "public",
+      title: "Text Only Arcade",
+      description: "Clean summary fallback",
+      projectKey: "proj_og_nocover",
+      projectSlug: "og-nocover-game",
+      withCover: false,
+    });
+
+    // 1. Active public /p/:slug with 1280x720 cover -> summary_large_image + og:image + exact dimensions + escaped attributes
+    const projOgResp = await h.fetch(`${PORTAL}/p/og-cover-game`);
+    expect(projOgResp.status).toBe(200);
+    expect(projOgResp.headers.get("x-robots-tag")).toBeNull();
+    const projOgHtml = await projOgResp.text();
+    expect(projOgHtml).toContain('<meta property="og:type" content="website" />');
+    expect(projOgHtml).toContain(`<meta property="og:url" content="${PORTAL}/p/og-cover-game" />`);
+    expect(projOgHtml).toContain(
+      `<meta property="og:image" content="${PORTAL}/cdn/covers/${withCover.releaseId}.png" />`,
+    );
+    expect(projOgHtml).toContain('<meta property="og:image:width" content="1280" />');
+    expect(projOgHtml).toContain('<meta property="og:image:height" content="720" />');
+    expect(projOgHtml).toContain('<meta name="twitter:card" content="summary_large_image" />');
+    expect(projOgHtml).toContain(
+      `<meta name="twitter:image" content="${PORTAL}/cdn/covers/${withCover.releaseId}.png" />`,
+    );
+    // Strict HTML attribute escaping (no quote breakout or raw script tag)
+    expect(projOgHtml).toContain(
+      `content="Star &quot;Quote&quot; &lt;script&gt;alert(1)&lt;/script&gt; &#39;Single&#39;"`,
+    );
+    expect(projOgHtml).not.toContain("<script>alert(1)</script>");
+    expect(projOgHtml).not.toContain('onmouseover="alert(2)"');
+    expect(projOgHtml).not.toContain("#7c3aed");
+    expect(projOgHtml.match(/<script\b(?![^>]*\bsrc=)/gi)).toBeNull();
+
+    // 2. Active public /g/:id with cover uses canonical /g/:id in og:url
+    const releaseOgHtml = await (await h.fetch(`${PORTAL}/g/${withCover.releaseId}`)).text();
+    expect(releaseOgHtml).toContain(
+      `<meta property="og:url" content="${PORTAL}/g/${withCover.releaseId}" />`,
+    );
+    expect(releaseOgHtml).toContain('<meta name="twitter:card" content="summary_large_image" />');
+
+    // 3. Active public without cover degrades cleanly to twitter:card=summary and omits og:image/twitter:image
+    const noCoverHtml = await (await h.fetch(`${PORTAL}/p/og-nocover-game`)).text();
+    expect(noCoverHtml).toContain('<meta property="og:title" content="Text Only Arcade" />');
+    expect(noCoverHtml).toContain('<meta name="twitter:card" content="summary" />');
+    expect(noCoverHtml).not.toContain('property="og:image"');
+    expect(noCoverHtml).not.toContain('name="twitter:image"');
+    expect(withoutCover.coverUrl).toBeUndefined();
+  });
+
+  it("enforces opt-in whitelist Remix (403 default, non-whitelist omittedPaths, %2e%2e traversal block, attachment/nosniff/noindex/no-store headers, 429 rate limits, authoritative attribution)", async () => {
+    const h = makeHarness({
+      envOverrides: {
+        QUOTA_REMIX_BUNDLES_PER_IP_PER_HOUR: "2",
+        QUOTA_REMIX_FILES_PER_IP_PER_HOUR: "2",
+      },
+    });
+    const alice = await signInDesktopViaEmailOtp(h, "alice-remix@example.com", "198.51.100.91");
+    const bob = await signInDesktopViaEmailOtp(h, "bob-remix@example.com", "198.51.100.92");
+
+    // 1. Default allowRemix is false -> 403 REMIX_NOT_ALLOWED on bundle, file, and remix publish
+    const lockedGame = await publishSimpleGame(h, {
+      accessToken: alice.accessToken,
+      visibility: "public",
+      title: "Closed Source Arcade",
+      ip: "198.51.100.91",
+    });
+    expect(lockedGame.allowRemix).toBe(false);
+
+    const lockedDetail = (await (
+      await h.fetch(`${PORTAL}/api/v1/releases/${lockedGame.releaseId}`)
+    ).json()) as CloudApiSuccess<CloudReleasePlayResponse>;
+    if (lockedDetail.data.available) {
+      expect(lockedDetail.data.remixEndpoint).toBeUndefined();
+    }
+
+    const lockedBundle = await h.fetch(`${PORTAL}/api/v1/releases/${lockedGame.releaseId}/remix-bundle`);
+    expect(lockedBundle.status).toBe(403);
+    expect(((await lockedBundle.json()) as CloudApiFailure).error.code).toBe("REMIX_NOT_ALLOWED");
+
+    const lockedFile = await h.fetch(
+      `${PORTAL}/api/v1/releases/${lockedGame.releaseId}/remix-bundle/files/index.html`,
+    );
+    expect(lockedFile.status).toBe(403);
+    expect(((await lockedFile.json()) as CloudApiFailure).error.code).toBe("REMIX_NOT_ALLOWED");
+
+    // Unlisted release even with allowRemix: true still blocks Remix with 403
+    const unlistedRemix = await publishSimpleGame(h, {
+      accessToken: alice.accessToken,
+      visibility: "unlisted",
+      title: "Unlisted Remixable",
+      allowRemix: true,
+      ip: "198.51.100.91",
+    });
+    expect(
+      (await h.fetch(`${PORTAL}/api/v1/releases/${unlistedRemix.releaseId}/remix-bundle`)).status,
+    ).toBe(403);
+
+    // 2. Public opt-in allowRemix=true 3D game with whitelisted + non-whitelisted files (.wasm, .hdr, .bin)
+    const glbBytes = new Uint8Array([0x67, 0x6c, 0x54, 0x46, 0x02, 0x00, 0x00, 0x00]);
+    const wasmBytes = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
+    const hdrBytes = new TextEncoder().encode("#?RADIANCE\n");
+    const binBytes = new Uint8Array([1, 2, 3, 4]);
+
+    const openGame = await publishSimpleGame(h, {
+      accessToken: alice.accessToken,
+      engineId: "three-3d",
+      visibility: "public",
+      title: `Alice's <3D> Sandbox`,
+      description: "Remix-enabled 3D playground",
+      projectKey: "proj_alice_open3d",
+      projectSlug: "alice-open-3d",
+      allowRemix: true,
+      withCover: true,
+      extraFiles: {
+        "assets/mesh.glb": { content: glbBytes, contentType: "model/gltf-binary" },
+        "assets/meshopt.wasm": { content: wasmBytes, contentType: "application/wasm" },
+        "assets/env.hdr": { content: hdrBytes, contentType: "application/octet-stream" },
+        "assets/raw.bin": { content: binBytes, contentType: "application/octet-stream" },
+      },
+      ip: "198.51.100.91",
+    });
+    expect(openGame.allowRemix).toBe(true);
+
+    // Play detail & project detail expose remixEndpoint
+    const openPlayDetail = (await (
+      await h.fetch(`${PORTAL}/api/v1/releases/${openGame.releaseId}`)
+    ).json()) as CloudApiSuccess<CloudReleasePlayResponse>;
+    if (openPlayDetail.data.available) {
+      expect(openPlayDetail.data.remixEndpoint).toBe(
+        `/api/v1/releases/${openGame.releaseId}/remix-bundle`,
+      );
+    }
+
+    // Play page shows Apple Craft Remix opt-in badge
+    const openPlayHtml = await (await h.fetch(`${PORTAL}/p/alice-open-3d`)).text();
+    expect(openPlayHtml).toContain('data-allow-remix="true"');
+    expect(openPlayHtml).toContain("可改编 · Remix");
+
+    // 3. GET /remix-bundle filters out .wasm/.hdr/.bin into omittedPaths and passes contract validator
+    const bundleResp = await h.fetch(`${PORTAL}/api/v1/releases/${openGame.releaseId}/remix-bundle`, {
+      headers: { "cf-connecting-ip": "203.0.113.55" },
+    });
+    expect(bundleResp.status).toBe(200);
+    expect(bundleResp.headers.get("cache-control")).toBe("no-store");
+    expect(bundleResp.headers.get("x-robots-tag")).toBe("noindex, nofollow");
+    const bundleJson = (await bundleResp.json()) as CloudApiSuccess<CloudRemixBundleManifest>;
+    const manifestCheck = validateRemixBundleManifest(bundleJson.data);
+    expect(manifestCheck.ok).toBe(true);
+    expect(bundleJson.data.files.map((f) => f.path)).toEqual([
+      "assets/mesh.glb",
+      "index.html",
+      "main.js",
+    ]);
+    expect(bundleJson.data.omittedPaths).toEqual([
+      "assets/env.hdr",
+      "assets/meshopt.wasm",
+      "assets/raw.bin",
+    ]);
+
+    // 4. GET /remix-bundle/files/<rawPath>: blocks %2e%2e traversal, dotfiles, build configs & disallowed extensions; serves allowed file with strict headers
+    const encodedTraversalResp = await h.fetch(
+      `${PORTAL}/api/v1/releases/${openGame.releaseId}/remix-bundle/files/%2e%2e%2findex.html`,
+      { headers: { "cf-connecting-ip": "203.0.113.55" } },
+    );
+    expect(encodedTraversalResp.status).toBe(400);
+    expect(((await encodedTraversalResp.json()) as CloudApiFailure).error.code).toBe("PATH_UNSAFE");
+
+    const collapsedTraversalResp = await h.fetch(
+      `${PORTAL}/api/v1/releases/${openGame.releaseId}/remix-bundle/files/%2e%2e/index.html`,
+      { headers: { "cf-connecting-ip": "203.0.113.55" } },
+    );
+    expect([400, 404]).toContain(collapsedTraversalResp.status);
+
+    const dotfileResp = await h.fetch(
+      `${PORTAL}/api/v1/releases/${openGame.releaseId}/remix-bundle/files/.env`,
+      { headers: { "cf-connecting-ip": "203.0.113.55" } },
+    );
+    expect(dotfileResp.status).toBe(400);
+    expect(((await dotfileResp.json()) as CloudApiFailure).error.code).toBe("SECRET_FILE_BLOCKED");
+
+    const buildConfigResp = await h.fetch(
+      `${PORTAL}/api/v1/releases/${openGame.releaseId}/remix-bundle/files/package.json`,
+      { headers: { "cf-connecting-ip": "203.0.113.55" } },
+    );
+    expect(buildConfigResp.status).toBe(400);
+    expect(((await buildConfigResp.json()) as CloudApiFailure).error.code).toBe("PATH_UNSAFE");
+
+    const blockedWasmResp = await h.fetch(
+      `${PORTAL}/api/v1/releases/${openGame.releaseId}/remix-bundle/files/assets/meshopt.wasm`,
+      { headers: { "cf-connecting-ip": "203.0.113.55" } },
+    );
+    expect(blockedWasmResp.status).toBe(400);
+    expect(((await blockedWasmResp.json()) as CloudApiFailure).error.code).toBe("EXTENSION_NOT_ALLOWED");
+
+    const meshFileResp = await h.fetch(
+      `${PORTAL}/api/v1/releases/${openGame.releaseId}/remix-bundle/files/assets/mesh.glb`,
+      { headers: { "cf-connecting-ip": "203.0.113.55" } },
+    );
+    expect(meshFileResp.status).toBe(200);
+    expect(meshFileResp.headers.get("content-disposition")).toBe('attachment; filename="mesh.glb"');
+    expect(meshFileResp.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(meshFileResp.headers.get("x-robots-tag")).toBe("noindex, nofollow");
+    expect(meshFileResp.headers.get("cache-control")).toBe("no-store");
+    expect(meshFileResp.headers.get(CLOUD_UPLOAD_HEADERS.sha256)).toBe(await sha256Hex(glbBytes));
+    expect(new Uint8Array(await meshFileResp.arrayBuffer())).toEqual(glbBytes);
+
+    // 5. Rate limits on bundle & file downloads return 429 REMIX_RATE_LIMITED (retryable)
+    expect(
+      (
+        await h.fetch(`${PORTAL}/api/v1/releases/${openGame.releaseId}/remix-bundle`, {
+          headers: { "cf-connecting-ip": "203.0.113.55" },
+        })
+      ).status,
+    ).toBe(200);
+    const bundleRateLimited = await h.fetch(
+      `${PORTAL}/api/v1/releases/${openGame.releaseId}/remix-bundle`,
+      { headers: { "cf-connecting-ip": "203.0.113.55" } },
+    );
+    expect(bundleRateLimited.status).toBe(429);
+    const bundleRlJson = (await bundleRateLimited.json()) as CloudApiFailure;
+    expect(bundleRlJson.error.code).toBe("REMIX_RATE_LIMITED");
+    expect(bundleRlJson.error.retryable).toBe(true);
+
+    expect(
+      (
+        await h.fetch(`${PORTAL}/api/v1/releases/${openGame.releaseId}/remix-bundle/files/index.html`, {
+          headers: { "cf-connecting-ip": "203.0.113.55" },
+        })
+      ).status,
+    ).toBe(200);
+    const fileRateLimited = await h.fetch(
+      `${PORTAL}/api/v1/releases/${openGame.releaseId}/remix-bundle/files/main.js`,
+      { headers: { "cf-connecting-ip": "203.0.113.55" } },
+    );
+    expect(fileRateLimited.status).toBe(429);
+    expect(((await fileRateLimited.json()) as CloudApiFailure).error.code).toBe("REMIX_RATE_LIMITED");
+
+    // 6. Bob publishes a Remix referencing openGame while attempting to forge remixedFromTitle / remixedFromAuthorHandle
+    const bobRemix = await publishSimpleGame(h, {
+      accessToken: bob.accessToken,
+      engineId: "three-3d",
+      visibility: "public",
+      title: "Bob's Turbo Remix",
+      projectKey: "proj_bob_remix",
+      projectSlug: "bob-turbo-remix",
+      remixedFromReleaseId: openGame.releaseId,
+      extraMetadata: {
+        remixedFromTitle: "FORGED FAKE TITLE",
+        remixedFromAuthorHandle: "forged-hacker",
+      },
+      ip: "198.51.100.92",
+    });
+
+    // Server MUST ignore client-forged attribution and copy authoritative D1 source metadata
+    expect(bobRemix.remixedFromReleaseId).toBe(openGame.releaseId);
+    expect(bobRemix.remixedFromTitle).toBe(`Alice's <3D> Sandbox`);
+    expect(bobRemix.remixedFromAuthorHandle).toBe(openGame.author.handle);
+
+    // Source release remixCount incremented to 1
+    const sourceAfterRemix = (await (
+      await h.fetch(`${PORTAL}/api/v1/releases/${openGame.releaseId}`)
+    ).json()) as CloudApiSuccess<CloudReleasePlayResponse>;
+    if (sourceAfterRemix.data.available) {
+      expect(sourceAfterRemix.data.release.remixCount).toBe(1);
+    }
+
+    // Bob's play page displays escaped attribution bar "改编自 @handle · 原作名"
+    const bobPlayHtml = await (await h.fetch(`${PORTAL}/p/bob-turbo-remix`)).text();
+    expect(bobPlayHtml).toContain('data-remix-attribution="true"');
+    expect(bobPlayHtml).toContain(
+      `改编自 @${openGame.author.handle} · Alice&#39;s &lt;3D&gt; Sandbox`,
+    );
+    expect(bobPlayHtml).not.toContain("FORGED FAKE TITLE");
+    expect(bobPlayHtml).not.toContain("forged-hacker");
+
+    // PATCH allowRemix toggle on lockedGame immediately enables and disables Remix
+    const enableRemix = await h.fetch(`${PORTAL}/api/v1/releases/${lockedGame.releaseId}`, {
+      method: "PATCH",
+      headers: {
+        authorization: `Bearer ${alice.accessToken}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ allowRemix: true }),
+    });
+    expect(enableRemix.status).toBe(200);
+    expect(
+      (
+        await h.fetch(`${PORTAL}/api/v1/releases/${lockedGame.releaseId}/remix-bundle`, {
+          headers: { "cf-connecting-ip": "203.0.113.66" },
+        })
+      ).status,
+    ).toBe(200);
+    const disableRemix = await h.fetch(`${PORTAL}/api/v1/releases/${lockedGame.releaseId}`, {
+      method: "PATCH",
+      headers: {
+        authorization: `Bearer ${alice.accessToken}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ allowRemix: false }),
+    });
+    expect(disableRemix.status).toBe(200);
+    expect(
+      (
+        await h.fetch(`${PORTAL}/api/v1/releases/${lockedGame.releaseId}/remix-bundle`, {
+          headers: { "cf-connecting-ip": "203.0.113.66" },
+        })
+      ).status,
+    ).toBe(403);
   });
 });

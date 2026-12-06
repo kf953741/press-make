@@ -7,6 +7,8 @@ import {
   CLOUD_API_ROUTES,
   CLOUD_LIMITS,
   CLOUD_UPLOAD_HEADERS,
+  canReleaseBeRemixed,
+  formatProjectSlugCandidate,
   formatReleaseIdFromBytes,
   isScannableTextPath,
   isValidReleaseId,
@@ -17,10 +19,13 @@ import {
   validateCreatePublishSessionRequest,
   validateStagingFileRoutePath,
   validateUpdateReleaseRequest,
+  type CloudCoverDeclaration,
   type CloudCreatePublishSessionResponse,
   type CloudErrorCode,
   type CloudMyReleasesResponse,
+  type CloudPublishManifest,
   type CloudPublishedRelease,
+  type CloudReleaseMetadataInput,
   type CloudSecretFinding,
   type CloudUnpublishReleaseResponse,
   type CloudUploadCoverReceipt,
@@ -37,11 +42,17 @@ import {
 } from "../env.js";
 import { jsonFail, jsonFailFromPayload, jsonOk, readJsonBody } from "../http-utils.js";
 import {
+  PublishCommitConflictError,
   decodeReleaseFeedCursor,
   mapReleaseRowToPublished,
   type CloudD1Repo,
+  type DbPublishSessionRow,
 } from "../storage/d1-repo.js";
-import { purgeReleaseEdgeCaches, type CloudR2Store } from "../storage/r2-store.js";
+import {
+  purgeProjectEdgeCaches,
+  purgeReleaseEdgeCaches,
+  type CloudR2Store,
+} from "../storage/r2-store.js";
 import { rebuildCommunityFeedSnapshot } from "./feed-service.js";
 import { explainPublishQuota } from "./quota-guard.js";
 
@@ -202,6 +213,119 @@ async function readBoundedStreamAndVerify(params: {
   return { ok: true, bytes: chunks, sha256Hex: actualSha256 };
 }
 
+function buildCreatePublishSessionPayload(params: {
+  readonly origin: string;
+  readonly sessionId: string;
+  readonly releaseId: string;
+  readonly expiresAt: string;
+  readonly files: readonly {
+    readonly path: string;
+    readonly bytes: number;
+    readonly sha256Hex: string;
+    readonly contentType: string;
+  }[];
+  readonly cover?: CloudCoverDeclaration;
+}): CloudCreatePublishSessionResponse {
+  return {
+    sessionId: params.sessionId,
+    releaseId: params.releaseId,
+    expiresAt: params.expiresAt,
+    uploadFiles: params.files.map((file) => ({
+      path: file.path,
+      bytes: file.bytes,
+      sha256Hex: file.sha256Hex,
+      contentType: file.contentType,
+      method: "PUT",
+      uploadUrl: `${params.origin}${CLOUD_API_ROUTES.publishSessionFile(params.sessionId, file.path)}`,
+    })),
+    ...(params.cover
+      ? {
+          coverUpload: {
+            bytes: params.cover.bytes,
+            sha256Hex: params.cover.sha256Hex,
+            contentType: params.cover.contentType,
+            method: "PUT" as const,
+            uploadUrl: `${params.origin}${CLOUD_API_ROUTES.publishSessionCover(params.sessionId)}`,
+          },
+        }
+      : {}),
+    commitUrl: `${params.origin}${CLOUD_API_ROUTES.publishSessionCommit(params.sessionId)}`,
+    abortUrl: `${params.origin}${CLOUD_API_ROUTES.publishSessionAbort(params.sessionId)}`,
+  };
+}
+
+async function resolveIdempotentPublishSessionResponse(params: {
+  readonly existing: DbPublishSessionRow;
+  readonly manifest: CloudPublishManifest;
+  readonly metadata: CloudReleaseMetadataInput;
+  readonly config: ResolvedCloudConfig;
+  readonly repo: CloudD1Repo;
+  readonly nowIso: string;
+}): Promise<Response> {
+  const { existing, manifest, metadata, config, repo, nowIso } = params;
+  if (existing.status === "committed") {
+    return jsonFail(
+      "RELEASE_IMMUTABLE",
+      "Publish session with this idempotencyKey has already been committed",
+      {
+        details: {
+          sessionId: existing.session_id,
+          releaseId: existing.release_id,
+        },
+      },
+    );
+  }
+  if (existing.status === "aborted") {
+    return jsonFail(
+      "CONFLICT",
+      "Publish session for this idempotencyKey was aborted; start a new publish operation",
+    );
+  }
+  if (existing.status === "expired" || existing.expires_at <= nowIso) {
+    return jsonFail(
+      "STAGING_EXPIRED",
+      "Publish session for this idempotencyKey has expired; start a new publish operation",
+    );
+  }
+  if (
+    existing.artifact_digest_hex !== manifest.artifactDigestHex ||
+    existing.project_key !== (metadata.projectKey ?? null)
+  ) {
+    return jsonFail(
+      "CONFLICT",
+      "idempotencyKey was already used for a different publish payload",
+    );
+  }
+
+  const existingFiles = await repo.listPublishSessionFiles(existing.session_id);
+  const existingCover: CloudCoverDeclaration | undefined =
+    existing.cover_required === 1 &&
+    existing.cover_expected_bytes !== null &&
+    existing.cover_expected_sha256 !== null &&
+    existing.cover_expected_mime !== null
+      ? {
+          bytes: existing.cover_expected_bytes,
+          sha256Hex: existing.cover_expected_sha256,
+          contentType: existing.cover_expected_mime as CloudCoverDeclaration["contentType"],
+        }
+      : undefined;
+
+  const payload = buildCreatePublishSessionPayload({
+    origin: config.origins.portalOrigin,
+    sessionId: existing.session_id,
+    releaseId: existing.release_id,
+    expiresAt: existing.expires_at,
+    files: existingFiles.map((f) => ({
+      path: f.rel_path,
+      bytes: f.bytes,
+      sha256Hex: f.sha256_hex,
+      contentType: f.content_type,
+    })),
+    ...(existingCover !== undefined ? { cover: existingCover } : {}),
+  });
+  return jsonOk(payload, { status: 200 });
+}
+
 export async function handleCreatePublishSession(params: {
   readonly request: Request;
   readonly config: ResolvedCloudConfig;
@@ -223,6 +347,33 @@ export async function handleCreatePublishSession(params: {
 
   const { manifest, metadata, cover } = validated.value;
 
+  if (metadata.projectSlug !== undefined && metadata.projectKey === undefined) {
+    return jsonFail("INVALID_REQUEST", "projectKey is required when specifying projectSlug");
+  }
+  if (metadata.expectedLatestReleaseId !== undefined && metadata.projectKey === undefined) {
+    return jsonFail(
+      "INVALID_REQUEST",
+      "projectKey is required when specifying expectedLatestReleaseId",
+    );
+  }
+
+  if (metadata.idempotencyKey !== undefined) {
+    const existingByIdem = await repo.getPublishSessionByIdempotencyKey(
+      auth.session.user.id,
+      metadata.idempotencyKey,
+    );
+    if (existingByIdem) {
+      return resolveIdempotentPublishSessionResponse({
+        existing: existingByIdem,
+        manifest,
+        metadata,
+        config,
+        repo,
+        nowIso,
+      });
+    }
+  }
+
   if (metadata.parentReleaseId) {
     const parent = await repo.getReleaseWithAuthor(metadata.parentReleaseId);
     if (!parent) {
@@ -231,6 +382,29 @@ export async function handleCreatePublishSession(params: {
     if (parent.author_id !== auth.session.user.id) {
       return jsonFail("FORBIDDEN", "Cannot publish a child version of another creator's release");
     }
+  }
+
+  let remixedFromTitle: string | undefined;
+  let remixedFromAuthorHandle: string | undefined;
+  if (metadata.remixedFromReleaseId) {
+    const sourceRelease = await repo.getReleaseWithAuthor(metadata.remixedFromReleaseId);
+    if (!sourceRelease) {
+      return jsonFail(
+        "RELEASE_NOT_FOUND",
+        `Source release "${metadata.remixedFromReleaseId}" not found`,
+      );
+    }
+    const remixAllowed = canReleaseBeRemixed({
+      status: sourceRelease.status,
+      visibility: sourceRelease.visibility,
+      allowRemix: sourceRelease.allow_remix === 1,
+    });
+    if (!remixAllowed.ok) {
+      return jsonFailFromPayload(remixAllowed.error);
+    }
+    // Authoritatively copy attribution from D1 source release (ignore any client forgery).
+    remixedFromTitle = sourceRelease.title;
+    remixedFromAuthorHandle = sourceRelease.author_handle;
   }
 
   const clientIp = extractClientIp(request);
@@ -249,7 +423,46 @@ export async function handleCreatePublishSession(params: {
     now.getTime() + CLOUD_LIMITS.stagingUploadTtlSeconds * 1000,
   ).toISOString();
 
-  const reserved = await repo.createPublishSession({
+  let resolvedProjectSlug: string | undefined;
+  if (metadata.projectKey !== undefined) {
+    const existingProject = await repo.getProjectByAuthorAndKey(
+      auth.session.user.id,
+      metadata.projectKey,
+    );
+    if (existingProject) {
+      if (metadata.projectSlug !== undefined && metadata.projectSlug !== existingProject.slug) {
+        return jsonFail(
+          "PROJECT_SLUG_CONFLICT",
+          `Project "${metadata.projectKey}" is permanently bound to slug "${existingProject.slug}"`,
+          {
+            details: {
+              boundSlug: existingProject.slug,
+              requestedSlug: metadata.projectSlug,
+            },
+          },
+        );
+      }
+      resolvedProjectSlug = existingProject.slug;
+    } else if (metadata.projectSlug !== undefined) {
+      const slugTaken = await repo.getProjectBySlug(metadata.projectSlug);
+      if (slugTaken) {
+        return jsonFail(
+          "PROJECT_SLUG_CONFLICT",
+          `Project slug "${metadata.projectSlug}" is already taken`,
+          { details: { slug: metadata.projectSlug } },
+        );
+      }
+      resolvedProjectSlug = metadata.projectSlug;
+    } else {
+      let candidate = formatProjectSlugCandidate(metadata.title, releaseId.slice(0, 6));
+      if (await repo.getProjectBySlug(candidate)) {
+        candidate = formatProjectSlugCandidate(metadata.title, releaseId.slice(0, 10));
+      }
+      resolvedProjectSlug = candidate;
+    }
+  }
+
+  const reservation = await repo.createPublishSession({
     sessionId,
     releaseId,
     userId: auth.session.user.id,
@@ -271,6 +484,19 @@ export async function handleCreatePublishSession(params: {
     ...(metadata.revisionNumber !== undefined
       ? { revisionNumber: metadata.revisionNumber }
       : {}),
+    ...(resolvedProjectSlug !== undefined ? { projectSlug: resolvedProjectSlug } : {}),
+    ...(metadata.expectedLatestReleaseId !== undefined
+      ? { expectedLatestReleaseId: metadata.expectedLatestReleaseId }
+      : {}),
+    ...(metadata.idempotencyKey !== undefined
+      ? { idempotencyKey: metadata.idempotencyKey }
+      : {}),
+    allowRemix: metadata.allowRemix === true,
+    ...(metadata.remixedFromReleaseId !== undefined
+      ? { remixedFromReleaseId: metadata.remixedFromReleaseId }
+      : {}),
+    ...(remixedFromTitle !== undefined ? { remixedFromTitle } : {}),
+    ...(remixedFromAuthorHandle !== undefined ? { remixedFromAuthorHandle } : {}),
     ...(cover !== undefined ? { cover } : {}),
     clientIpHash,
     quotaWindowDay: utcDayKey(now),
@@ -278,39 +504,39 @@ export async function handleCreatePublishSession(params: {
     expiresAt,
     nowIso,
   });
-  if (!reserved) {
+
+  if (reservation === "idempotency_conflict" && metadata.idempotencyKey !== undefined) {
+    const existing = await repo.getPublishSessionByIdempotencyKey(
+      auth.session.user.id,
+      metadata.idempotencyKey,
+    );
+    if (existing) {
+      return resolveIdempotentPublishSessionResponse({
+        existing,
+        manifest,
+        metadata,
+        config,
+        repo,
+        nowIso,
+      });
+    }
+    return jsonFail("CONFLICT", "Publish session idempotency key raced concurrently; please retry");
+  }
+
+  if (reservation !== "created") {
     const quota = await explainPublishQuota({ repo, config, userId: auth.session.user.id, clientIpHash, bundleBytes, now });
     if (quota.ok) return jsonFail("CONFLICT", "Publish reservation changed concurrently; please retry");
     return jsonFail(quota.code, quota.message, quota.details ? { details: quota.details } : {});
   }
 
-  const origin = config.origins.portalOrigin;
-  const payload: CloudCreatePublishSessionResponse = {
+  const payload = buildCreatePublishSessionPayload({
+    origin: config.origins.portalOrigin,
     sessionId,
     releaseId,
     expiresAt,
-    uploadFiles: manifest.files.map((file) => ({
-      path: file.path,
-      bytes: file.bytes,
-      sha256Hex: file.sha256Hex,
-      contentType: file.contentType,
-      method: "PUT",
-      uploadUrl: `${origin}${CLOUD_API_ROUTES.publishSessionFile(sessionId, file.path)}`,
-    })),
-    ...(cover
-      ? {
-          coverUpload: {
-            bytes: cover.bytes,
-            sha256Hex: cover.sha256Hex,
-            contentType: cover.contentType,
-            method: "PUT" as const,
-            uploadUrl: `${origin}${CLOUD_API_ROUTES.publishSessionCover(sessionId)}`,
-          },
-        }
-      : {}),
-    commitUrl: `${origin}${CLOUD_API_ROUTES.publishSessionCommit(sessionId)}`,
-    abortUrl: `${origin}${CLOUD_API_ROUTES.publishSessionAbort(sessionId)}`,
-  };
+    files: manifest.files,
+    ...(cover !== undefined ? { cover } : {}),
+  });
 
   return jsonOk(payload, { status: 201 });
 }
@@ -643,8 +869,19 @@ export async function handleCommitPublishSession(params: {
     return jsonFail("STAGING_INCOMPLETE", "One or more staged objects are missing in R2");
   }
 
+  let commitOutcome: {
+    readonly previousVisibility: "unlisted" | "public" | null;
+    readonly projectSlug: string | null;
+  } = { previousVisibility: null, projectSlug: session.project_slug };
+
   try {
-    await repo.commitPublishSessionAtomic({ session, files, commitStartedAt, nowIso: deps.now().toISOString() });
+    commitOutcome = await repo.commitPublishSessionAtomic({
+      session,
+      files,
+      commitStartedAt,
+      nowIso: deps.now().toISOString(),
+      newProjectId: generateOpaqueId("prj"),
+    });
   } catch (err) {
     const current = await repo.getPublishSession(sessionId);
     if (current?.status !== "committed") {
@@ -652,13 +889,26 @@ export async function handleCommitPublishSession(params: {
         await r2.deleteReleaseObjects(session.release_id);
         await repo.releasePublishCommit(sessionId, commitStartedAt);
       }
+      if (err instanceof PublishCommitConflictError) {
+        return jsonFail(err.code, err.message, {
+          ...(err.details !== undefined ? { details: err.details } : {}),
+        });
+      }
       throw err;
     }
   }
 
   await cleanClosedStagingSession({ repo, r2, sessionId, nowIso }).catch(() => {});
 
-  if (session.visibility === "public") {
+  if (commitOutcome.projectSlug) {
+    await purgeProjectEdgeCaches({
+      cache: deps.cache,
+      origins: config.origins,
+      projectSlug: commitOutcome.projectSlug,
+    }).catch(() => {});
+  }
+
+  if (session.visibility === "public" || commitOutcome.previousVisibility === "public") {
     await rebuildCommunityFeedSnapshot({
       repo,
       r2,
@@ -804,6 +1054,7 @@ export async function handleUpdateAuthorRelease(params: {
   const nextDescription = patch.description ?? release.description;
   const nextTags = patch.tags ?? existingTags;
   const nextVisibility = patch.visibility ?? release.visibility;
+  const nextAllowRemix = patch.allowRemix ?? (release.allow_remix === 1);
 
   const updatedMetadata = await repo.updateReleaseMetadata({
     releaseId,
@@ -811,6 +1062,7 @@ export async function handleUpdateAuthorRelease(params: {
     description: nextDescription,
     tags: nextTags,
     visibility: nextVisibility,
+    allowRemix: nextAllowRemix,
     nowIso,
     previous: release,
   });
@@ -827,9 +1079,19 @@ export async function handleUpdateAuthorRelease(params: {
     metadata: {
       previousVisibility: release.visibility,
       nextVisibility,
+      previousAllowRemix: release.allow_remix === 1,
+      nextAllowRemix,
     },
     nowIso,
   });
+
+  if (release.project_slug) {
+    await purgeProjectEdgeCaches({
+      cache: deps.cache,
+      origins: config.origins,
+      projectSlug: release.project_slug,
+    });
+  }
 
   if (release.visibility === "public" || nextVisibility === "public") {
     await rebuildCommunityFeedSnapshot({
@@ -906,6 +1168,7 @@ export async function handleUnpublishAuthorRelease(params: {
     releaseId,
     filePaths: files.map((f) => f.rel_path),
     coverExtension: release.cover_extension,
+    projectSlug: release.project_slug,
   });
 
   if (release.visibility === "public") {
