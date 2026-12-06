@@ -1,4 +1,8 @@
 import type { PlayableAdMode } from "@pressmake/protocol";
+import {
+  validateRemixAttributionRecord,
+  type CloudRemixAttributionRecord,
+} from "@pressmake/cloud-contract";
 import type { WorkbenchAppContext } from "./app-context.js";
 import { el } from "./dom.js";
 import { setLocalizedText, type I18nKey, type I18nParams } from "./i18n.js";
@@ -16,7 +20,9 @@ import {
   createCloudPublishPanel,
   type CloudPublishPanel,
   type CloudPublishTargetInfo,
-} from "./cloud-publish/index.js";
+  type CloudShipCheckState,
+} from "./cloud-publish/cloud-publish-panel.js";
+import { captureCleanCloudCover } from "./cloud-publish/clean-cover-capture.js";
 import type { ExportTargetsGroupedResponse, FourLayerQualificationReportResponse } from "./types.js";
 
 type ExportPopoverContext = Pick<WorkbenchAppContext,
@@ -100,6 +106,9 @@ export function createExportPopover(
   let shipCheckOwnerKey: string | null = null;
   const shipCheckVerifiedKeys = new Set<string>();
   const shipCheckFailureMessages = new Map<string, string>();
+  const shipCheckFailureReasons = new Map<string, readonly string[]>();
+  const shipCheckStateByKey = new Map<string, CloudShipCheckState>();
+  const projectRemixAttributions = new Map<string, CloudRemixAttributionRecord>();
   let cloudUploadInFlight: {
     sessionId: string;
     revision: number;
@@ -128,6 +137,8 @@ export function createExportPopover(
     shipCheckOwnerKey = null;
     shipCheckVerifiedKeys.clear();
     shipCheckFailureMessages.clear();
+    shipCheckFailureReasons.clear();
+    shipCheckStateByKey.clear();
     cloudUploadInFlight = null;
     cloudPublishBusy = false;
     pressmakeCloudPanel?.resetForProjectSwitch();
@@ -262,12 +273,16 @@ export function createExportPopover(
     target?: ReturnType<typeof getExportTarget>,
   ): void {
     renderBannerInto(dom.exportShipCheckBanner, stateInfo, target, "btn-run-full-ship-check");
-    renderBannerInto(
-      document.getElementById("cloud-publish-readiness-banner"),
-      stateInfo,
-      target,
-      "btn-cloud-run-full-ship-check",
-    );
+    const cloudReadinessBanner =
+      typeof document !== "undefined"
+        ? document.getElementById("cloud-publish-readiness-banner")
+        : null;
+    if (pressmakeCloudPanel?.getMode() === "pressmake-cloud") {
+      renderBannerInto(cloudReadinessBanner, null, target, "btn-cloud-run-full-ship-check");
+      pressmakeCloudPanel.notifyShipCheckChanged();
+    } else {
+      renderBannerInto(cloudReadinessBanner, stateInfo, target, "btn-cloud-run-full-ship-check");
+    }
   }
 
   function renderConfirmedTargetMeta(
@@ -320,14 +335,20 @@ export function createExportPopover(
       target,
     );
     let failureMessage: string | undefined;
+    let failureReasons: readonly string[] | undefined;
     try {
       const res = await desktop.runFullShipVerification({
         ...target.scope,
         revision: target.revision,
       });
-      if (!res.ok || res.needsFullShipCheck) failureMessage = formatShipCheckFailMessage(res.reasons);
+      if (!res.ok || res.needsFullShipCheck) {
+        failureReasons = (res.reasons ?? []).map((item) => item.trim()).filter(Boolean);
+        failureMessage = formatShipCheckFailMessage(failureReasons);
+      }
     } catch (err) {
-      failureMessage = formatShipCheckFailMessage([err instanceof Error ? err.message : String(err)]);
+      const msg = err instanceof Error ? err.message : String(err);
+      failureReasons = [msg];
+      failureMessage = formatShipCheckFailMessage(failureReasons);
     } finally {
       if (shipCheckOwnerSeq === ownerSeq) {
         fullShipCheckBusy = false;
@@ -340,9 +361,26 @@ export function createExportPopover(
     if (failureMessage) {
       shipCheckVerifiedKeys.delete(revKey);
       shipCheckFailureMessages.set(revKey, failureMessage);
+      if (failureReasons && failureReasons.length > 0) {
+        shipCheckFailureReasons.set(revKey, failureReasons);
+      } else {
+        shipCheckFailureReasons.delete(revKey);
+      }
+      shipCheckStateByKey.set(revKey, {
+        revKey,
+        status: "failed",
+        message: failureMessage,
+        ...(failureReasons && failureReasons.length > 0 ? { reasons: failureReasons } : {}),
+      });
     } else {
       shipCheckVerifiedKeys.add(revKey);
       shipCheckFailureMessages.delete(revKey);
+      shipCheckFailureReasons.delete(revKey);
+      shipCheckStateByKey.set(revKey, {
+        revKey,
+        status: "passed",
+        message: "已通过双视口发布体检，可直接在线分享",
+      });
     }
 
     const selected = getExportTarget();
@@ -452,6 +490,13 @@ export function createExportPopover(
           const failMessage =
             shipCheckFailureMessages.get(revKey) ??
             formatShipCheckFailMessage(summary.readiness.reasonZh ? [summary.readiness.reasonZh] : undefined);
+          const reasons = shipCheckFailureReasons.get(revKey) ?? (summary.readiness.reasonZh ? [summary.readiness.reasonZh] : undefined);
+          shipCheckStateByKey.set(revKey, {
+            revKey,
+            status: "failed",
+            message: failMessage,
+            ...(reasons && reasons.length > 0 ? { reasons } : {}),
+          });
           renderShipCheckBannerState(
             {
               tone: "fail",
@@ -463,10 +508,12 @@ export function createExportPopover(
           );
         } else if (readinessStatus === "unverified") {
           shipCheckVerifiedKeys.delete(revKey);
+          const msg = summary.readiness.reasonZh || "尚未记录当前版本的试玩验收证据，建议先运行发布前全量体检";
+          shipCheckStateByKey.set(revKey, { revKey, status: "needs_check", message: msg });
           renderShipCheckBannerState(
             {
               tone: "warn",
-              message: summary.readiness.reasonZh || "尚未记录当前版本的试玩验收证据，建议先运行发布前全量体检",
+              message: msg,
               showRunButton: true,
             },
             target,
@@ -477,10 +524,16 @@ export function createExportPopover(
           const failMessage =
             shipCheckFailureMessages.get(revKey) ??
             formatShipCheckFailMessage(summary.readiness.reasonZh ? [summary.readiness.reasonZh] : undefined);
+          const msg = isFail ? failMessage : "当前版本经快轨微调生成（仅快速冒烟检查，建议发布前全量体检）";
+          shipCheckStateByKey.set(revKey, {
+            revKey,
+            status: isFail ? "failed" : "needs_check",
+            message: msg,
+          });
           renderShipCheckBannerState(
             {
               tone: isFail ? "fail" : "warn",
-              message: isFail ? failMessage : "当前版本经快轨微调生成（仅快速冒烟检查，建议发布前全量体检）",
+              message: msg,
               showRunButton: true,
               ...(isFail ? { runButtonLabel: "重试发布前全量体检" } : {}),
             },
@@ -489,6 +542,12 @@ export function createExportPopover(
         } else if (summary.readiness.readyForInstantShare) {
           shipCheckVerifiedKeys.add(revKey);
           shipCheckFailureMessages.delete(revKey);
+          shipCheckFailureReasons.delete(revKey);
+          shipCheckStateByKey.set(revKey, {
+            revKey,
+            status: "passed",
+            message: "已通过双视口发布体检，可直接在线分享",
+          });
           renderShipCheckBannerState(
             { tone: "pass", message: "已通过双视口发布体检，可直接在线分享", showRunButton: false },
             target,
@@ -640,6 +699,103 @@ export function createExportPopover(
   let cloudPublishBusy = false;
   let pressmakeCloudPanel: CloudPublishPanel | null = null;
 
+  function setProjectRemixAttribution(
+    projectId: string,
+    attribution: CloudRemixAttributionRecord,
+  ): void {
+    projectRemixAttributions.set(projectId, attribution);
+  }
+
+  function resolveSnapshotRemixAttribution(
+    projectId: string,
+    snap: NonNullable<typeof projectState.snapshot>,
+    managed: (typeof projectState.managedProjects)[number] | undefined,
+  ): CloudRemixAttributionRecord | null {
+    const cached = projectRemixAttributions.get(projectId);
+    if (cached) return cached;
+    const rawCandidates: unknown[] = [
+      (snap as unknown as Record<string, unknown>).remixAttribution,
+      (snap.project as unknown as Record<string, unknown>).remixAttribution,
+      (managed as unknown as Record<string, unknown> | undefined)?.remixAttribution,
+    ];
+    for (const raw of rawCandidates) {
+      if (!raw) continue;
+      const checked = validateRemixAttributionRecord(raw);
+      if (checked.ok) return checked.value;
+    }
+    return null;
+  }
+
+  function getShipCheckStateForCloudTarget(
+    target: CloudPublishTargetInfo,
+  ): CloudShipCheckState | null {
+    if (!target.revision) return null;
+    const revKey = `${target.projectSessionId}:${target.revision}`;
+    if (fullShipCheckBusy && shipCheckOwnerKey === revKey) {
+      return { revKey, status: "running", message: "正在运行发布前全量体检…" };
+    }
+    if (shipCheckVerifiedKeys.has(revKey)) {
+      return { revKey, status: "passed", message: "已通过双视口发布体检，可直接在线分享" };
+    }
+    const cachedFail = shipCheckFailureMessages.get(revKey);
+    if (cachedFail) {
+      const reasons = shipCheckFailureReasons.get(revKey);
+      return {
+        revKey,
+        status: "failed",
+        message: cachedFail,
+        ...(reasons && reasons.length > 0 ? { reasons } : {}),
+      };
+    }
+    const tracked = shipCheckStateByKey.get(revKey);
+    if (tracked && tracked.revKey === revKey) {
+      return tracked;
+    }
+
+    const snap = projectState.snapshot;
+    if (!snap || snap.projectSessionId !== target.projectSessionId) {
+      return {
+        revKey,
+        status: "needs_check",
+        message: "当前版本尚未完成发布前全量体检，建议先运行检查后再公开发布",
+      };
+    }
+    const revRecord = snap.revisions.find((r) => r.revision === target.revision);
+    const revVerificationLevel = (revRecord as { verificationLevel?: string } | undefined)?.verificationLevel
+      ?.trim()
+      .toLowerCase();
+    if (revVerificationLevel === "failed") {
+      return { revKey, status: "failed", message: formatShipCheckFailMessage() };
+    }
+    const localFastTrack = Boolean(
+      revRecord?.needsFullShipCheck ||
+        revRecord?.verificationTrack === "fast_tweak" ||
+        revVerificationLevel === "boot_smoke_only",
+    );
+    if (localFastTrack) {
+      return {
+        revKey,
+        status: "needs_check",
+        message: "当前版本经快轨微调生成（仅快速冒烟检查，建议发布前全量体检）",
+      };
+    }
+    const hasConfirmedFullEvidence =
+      ((revVerificationLevel === "gameplay_verified" || revVerificationLevel === "full") &&
+        !revRecord?.needsFullShipCheck) ||
+      (revRecord?.verificationTrack === "full_gate" &&
+        !revRecord?.needsFullShipCheck &&
+        revVerificationLevel !== "failed" &&
+        revVerificationLevel !== "boot_smoke_only");
+    if (hasConfirmedFullEvidence) {
+      return { revKey, status: "passed", message: "已通过双视口发布体检，可直接在线分享" };
+    }
+    return {
+      revKey,
+      status: "needs_check",
+      message: "当前版本尚未完成发布前全量体检，建议先运行检查后再公开发布",
+    };
+  }
+
   function getCloudPublishTargetInfo(): CloudPublishTargetInfo | null {
     const target = getExportTarget();
     const snap = projectState.snapshot;
@@ -647,6 +803,7 @@ export function createExportPopover(
     const managed = projectState.managedProjects.find((p) => p.projectId === target.scope.projectId);
     const revRecord = snap.revisions.find((r) => r.revision === target.revision);
     const servingProfile = (snap.project as { servingProfile?: string }).servingProfile;
+    const remixAttribution = resolveSnapshotRemixAttribution(target.scope.projectId, snap, managed);
     return {
       projectId: target.scope.projectId,
       projectSessionId: target.scope.projectSessionId,
@@ -657,6 +814,7 @@ export function createExportPopover(
       ...(managed?.coverDataUrl ? { hasCover: true, coverDataUrl: managed.coverDataUrl } : {}),
       abSide: target.abSide,
       needsFullShipCheck: Boolean(revRecord?.needsFullShipCheck),
+      ...(remixAttribution ? { remixAttribution } : {}),
     };
   }
 
@@ -700,12 +858,45 @@ export function createExportPopover(
         closeCloudPublishModal();
         dom.btnCaptureCover?.click();
       },
+      ...(typeof desktop.cloudSaveCloudCover === "function"
+        ? {
+            onCaptureCleanCover: async (cloudTarget: CloudPublishTargetInfo) => {
+              const saved = await captureCleanCloudCover({
+                projectId: cloudTarget.projectId,
+                projectSessionId: cloudTarget.projectSessionId,
+                stageFrameBox: dom.stageFrameBox,
+                iframe: dom.stageFrame,
+                previewOrigin: stage.getCurrentPreview()?.origin ?? null,
+                occludingElement: dom.cloudPublishModal,
+                captureStageFrame: (req) => desktop.captureStageFrame(req),
+                saveCloudCover: (req) => desktop.cloudSaveCloudCover!(req),
+              });
+              void context.projects.refreshManagedProjects?.();
+              return saved;
+            },
+          }
+        : {}),
+      getShipCheckState: (cloudTarget) => getShipCheckStateForCloudTarget(cloudTarget),
+      onRunFullShipCheck: async (cloudTarget) => {
+        const exportTarget = getExportTarget();
+        if (
+          !exportTarget ||
+          exportTarget.scope.projectSessionId !== cloudTarget.projectSessionId ||
+          exportTarget.revision !== cloudTarget.revision
+        ) {
+          return;
+        }
+        await handleRunFullShipVerification(exportTarget);
+      },
+      onModeChange: () => {
+        refreshExportShipReadiness(getExportTarget());
+      },
       onPublished: (result, target) => {
         if (projectState.snapshot?.projectSessionId === target.projectSessionId) {
           context.stream.addNote(
             "agent",
             t("pmCloud.result.publishedToast"),
-            { subtext: result.release.playUrl },
+            { subtext: result.projectUrl ?? result.release.projectUrl ?? result.release.playUrl },
           );
           void context.projects.refreshSnapshot(target.projectSessionId);
         }
@@ -1700,5 +1891,6 @@ export function createExportPopover(
     openExportFactoryModal,
     refreshStudioUxPublishSurfaces,
     renderExportPopover,
+    setProjectRemixAttribution,
   };
 }

@@ -3,13 +3,17 @@ import type {
   CloudBeginBrowserLoginResult,
   CloudCommunityReleaseCard,
   CloudDesktopAuthStatus,
+  CloudDesktopImportRemixProjectResult,
   CloudDesktopPortalOriginInfo,
   CloudFeedResponse,
   CloudRecordViewResponse,
+  CloudRemixBundleManifest,
+  CloudRemixImportProgressEvent,
   CloudToggleLikeResponse,
   PressMakeCloudDesktopBridge,
 } from "@pressmake/cloud-contract";
 import { createWorkbenchI18n, I18N_DICTIONARIES, type I18nKey } from "../i18n.js";
+import { getPreferredCommunityShareUrl } from "./community-player-modal.js";
 import {
   buildCommunityReportUrl,
   createCloudCommunityGalleryView,
@@ -376,6 +380,10 @@ describe("PressMake Cloud Phase 1.5 — Community Gallery & Sandboxed Player UI"
     bridge?: Partial<PressMakeCloudDesktopBridge>;
     locale?: "zh-CN" | "en-US";
     searchDebounceMs?: number;
+    onRemixImported?: (
+      result: CloudDesktopImportRemixProjectResult,
+      card: CloudCommunityReleaseCard,
+    ) => Promise<void> | void;
   }) {
     const i18n = createWorkbenchI18n({ initialLocale: options?.locale ?? "zh-CN", storage: null });
     const overlay = new FakeElement("section");
@@ -387,6 +395,9 @@ describe("PressMake Cloud Phase 1.5 — Community Gallery & Sandboxed Player UI"
     const openExternalUrl = vi.fn();
     const showToast = vi.fn();
     const onSelectCard = vi.fn();
+    const onRemixImported = vi.fn(options?.onRemixImported ?? (async () => {}));
+    const remixProgressListeners = new Set<(ev: CloudRemixImportProgressEvent) => void>();
+    let remixOpSeq = 0;
 
     const bridge: Partial<PressMakeCloudDesktopBridge> = {
       cloudGetAuthStatus: vi.fn(async () => makeSignedInStatus()),
@@ -429,6 +440,10 @@ describe("PressMake Cloud Phase 1.5 — Community Gallery & Sandboxed Player UI"
         viewCount: 129,
         dedupeWindowSeconds: 1800,
       })),
+      onCloudRemixProgress: vi.fn((cb) => {
+        remixProgressListeners.add(cb);
+        return () => remixProgressListeners.delete(cb);
+      }),
       ...options?.bridge,
     };
 
@@ -447,6 +462,8 @@ describe("PressMake Cloud Phase 1.5 — Community Gallery & Sandboxed Player UI"
       onEngagementUpdated: (releaseId, patch) => {
         gallery.applyEngagementPatch(releaseId, patch);
       },
+      onRemixImported,
+      createRemixOpId: () => `remix-op-${++remixOpSeq}`,
     });
 
     const gallery = createCloudCommunityGalleryView({
@@ -480,6 +497,10 @@ describe("PressMake Cloud Phase 1.5 — Community Gallery & Sandboxed Player UI"
       openExternalUrl,
       showToast,
       onSelectCard,
+      onRemixImported,
+      emitRemixProgress: (ev: CloudRemixImportProgressEvent) => {
+        for (const fn of [...remixProgressListeners]) fn(ev);
+      },
     };
   }
 
@@ -1018,9 +1039,326 @@ describe("PressMake Cloud Phase 1.5 — Community Gallery & Sandboxed Player UI"
       (k) => k.startsWith("pmCommunity.") || k.startsWith("titlebar.workspaceMode") || k.startsWith("titlebar.mode"),
     );
     expect(communityKeys.length).toBeGreaterThanOrEqual(50);
+    const placeholders = (s: string) => [...s.matchAll(/\{([A-Za-z0-9_]+)\}/g)].map((m) => m[1]!).sort();
+    const forbiddenJargon = /\b(?:PKCE|R2|D1|staging|manifest|SHA-256|CAS|RPC|Worker)\b/i;
     for (const key of communityKeys) {
-      expect(I18N_DICTIONARIES["zh-CN"][key].trim().length).toBeGreaterThan(0);
-      expect(I18N_DICTIONARIES["en-US"][key].trim().length).toBeGreaterThan(0);
+      const zhVal = I18N_DICTIONARIES["zh-CN"][key];
+      const enVal = I18N_DICTIONARIES["en-US"][key];
+      expect(zhVal.trim().length).toBeGreaterThan(0);
+      expect(enVal.trim().length).toBeGreaterThan(0);
+      expect(placeholders(enVal), `placeholder mismatch for ${key}`).toEqual(placeholders(zhVal));
+      expect(zhVal, `jargon in zh-CN ${key}`).not.toMatch(forbiddenJargon);
+      expect(enVal, `jargon in en-US ${key}`).not.toMatch(forbiddenJargon);
     }
+  });
+
+  // ============================================================================
+  // Phase 2 Tests: Quiet Gallery Lineage Cues, Stable Link Priority & Opt-In Remix
+  // ============================================================================
+
+  it("renders quiet Remixable & attribution cues strictly below the 16:9 cover with zero artwork stickers", async () => {
+    const remixableCard = makeCard({
+      releaseId: "relremixcard001",
+      title: "Lantern Harbor Remix",
+      allowRemix: true,
+      remixedFromReleaseId: "relorig00000001",
+      remixedFromTitle: '<script>alert("xss")</script>',
+      remixedFromAuthorHandle: "harbor_dev",
+    });
+    const plainCard = makeCard({
+      releaseId: "relplaincard002",
+      title: "Quiet Island",
+      allowRemix: false,
+    });
+
+    const h = setupHarness({
+      bridge: {
+        cloudFetchFeed: vi.fn(async () => makeFeedResponse([remixableCard, plainCard])),
+      },
+    });
+    h.gallery.open();
+    await flushMicrotasks();
+
+    const remixEl = h.overlay.querySelector('[data-release-id="relremixcard001"]')!;
+    const remixCover = remixEl.querySelector(".pm-community-card-cover")!;
+    const remixMeta = remixEl.querySelector(".pm-community-card-meta")!;
+
+    // Zero plastic stickers on the 16:9 artwork cover
+    expect(remixCover.querySelector("[data-community-card-remix]")).toBeNull();
+    expect(remixCover.querySelector("[data-community-card-remixed-from]")).toBeNull();
+
+    // Quiet secondary cues live cleanly inside metadata below the cover
+    const remixCue = remixMeta.querySelector('[data-community-card-remix="true"]')!;
+    const originCue = remixMeta.querySelector('[data-community-card-remixed-from="harbor_dev"]')!;
+    expect(remixCue).not.toBeNull();
+    expect(remixCue.textContent).toContain("可改编");
+    expect(originCue).not.toBeNull();
+    expect(originCue.textContent).toContain("@harbor_dev");
+    expect(remixEl.querySelectorAll("script")).toHaveLength(0);
+
+    // Non-remixable original card omits row 3 completely
+    const plainEl = h.overlay.querySelector('[data-release-id="relplaincard002"]')!;
+    expect(plainEl.querySelector(".pm-community-meta-row-3")).toBeNull();
+  });
+
+  it("prefers validated stable projectUrl (/p/<slug>) for Copy, QR, and Open in Browser, falling back to playUrl safely", async () => {
+    const stableCard = makeCard({
+      releaseId: "relstable000001",
+      projectSlug: "sunlit-cove",
+      projectUrl: "https://play.bigsmart.cc/p/sunlit-cove",
+      playUrl: "https://play.bigsmart.cc/g/relstable000001",
+      remixedFromReleaseId: "relorigin000001",
+      remixedFromAuthorHandle: "ocean_dev",
+      remixedFromTitle: "Ocean Prototype",
+      allowRemix: false,
+    });
+
+    expect(getPreferredCommunityShareUrl(stableCard)).toEqual({
+      url: "https://play.bigsmart.cc/p/sunlit-cove",
+      isStableProjectUrl: true,
+    });
+    expect(
+      getPreferredCommunityShareUrl({
+        ...stableCard,
+        projectUrl: "https://evil.example/p/sunlit-cove",
+      }),
+    ).toEqual({
+      url: "https://play.bigsmart.cc/g/relstable000001",
+      isStableProjectUrl: false,
+    });
+
+    const h = setupHarness();
+    h.playerModal.open(stableCard);
+    await flushMicrotasks();
+
+    // Lineage pill displays attribution; Remix button is hidden because allowRemix is false
+    const lineage = h.modalBackdrop.querySelector('[data-community-player-lineage="true"]')!;
+    expect(lineage).not.toBeNull();
+    expect(lineage.textContent).toContain("@ocean_dev");
+    expect(lineage.textContent).toContain("Ocean Prototype");
+    expect(h.modalBackdrop.querySelector('[data-community-player-action="remix"]')).toBeNull();
+
+    // Copy Link & Open in Browser prefer /p/<slug>
+    h.modalBackdrop.querySelector('[data-community-player-action="copy-link"]')!.click();
+    expect(h.copyText).toHaveBeenCalledWith(
+      "https://play.bigsmart.cc/p/sunlit-cove",
+      expect.any(String),
+    );
+
+    h.modalBackdrop.querySelector('[data-community-player-action="open-browser"]')!.click();
+    expect(h.openExternalUrl).toHaveBeenCalledWith("https://play.bigsmart.cc/p/sunlit-cove");
+
+    // QR popover encodes/shows stable /p/<slug> URL
+    expect(h.modalBackdrop.querySelector(".pm-community-qr-url")!.textContent).toBe(
+      "https://play.bigsmart.cc/p/sunlit-cove",
+    );
+
+    // Report still targets the specific immutable release /g/<releaseId>#report
+    h.modalBackdrop.querySelector('[data-community-player-action="report"]')!.click();
+    expect(h.openExternalUrl).toHaveBeenCalledWith(
+      "https://play.bigsmart.cc/g/relstable000001#report",
+    );
+
+    // Untrusted projectUrl safely falls back to playUrl
+    h.playerModal.open(
+      makeCard({
+        releaseId: "relfallback0002",
+        projectSlug: "phish-slug",
+        projectUrl: "https://evil.example/p/phish-slug",
+        playUrl: "https://play.bigsmart.cc/g/relfallback0002",
+      }),
+    );
+    await flushMicrotasks();
+    h.modalBackdrop.querySelector('[data-community-player-action="copy-link"]')!.click();
+    expect(h.copyText).toHaveBeenLastCalledWith(
+      "https://play.bigsmart.cc/g/relfallback0002",
+      expect.any(String),
+    );
+  });
+
+  it("handles opt-in Remix end-to-end: blocks tampered manifest, streams progress without reloading iframe, and triggers onRemixImported", async () => {
+    const releaseId = "relremixflow001";
+    const card = makeCard({
+      releaseId,
+      title: "Lantern Harbor",
+      allowRemix: true,
+    });
+
+    const validManifest: CloudRemixBundleManifest = {
+      schemaVersion: 1,
+      sourceReleaseId: releaseId,
+      sourceTitle: "Lantern Harbor",
+      sourceDescription: "Cozy sailing game",
+      sourceTags: ["cozy"],
+      sourceEngineId: "phaser-2d",
+      sourceServingProfile: "standard-static",
+      sourceAuthor: {
+        id: "usr_orig",
+        handle: "harbor_dev",
+        displayName: "Harbor Dev",
+      },
+      sourcePlayUrl: `https://play.bigsmart.cc/g/${releaseId}`,
+      sourcePublishedAt: "2026-12-06T10:00:00.000Z",
+      entry: "index.html",
+      artifactDigestHex: "c".repeat(64),
+      fileCount: 2,
+      totalBytes: 12_288,
+      files: [
+        {
+          path: "index.html",
+          bytes: 2048,
+          sha256Hex: "d".repeat(64),
+          contentType: "text/html; charset=utf-8",
+          downloadUrl: `/api/v1/releases/${releaseId}/remix-bundle/files/index.html`,
+        },
+        {
+          path: "game.js",
+          bytes: 10_240,
+          sha256Hex: "e".repeat(64),
+          contentType: "text/javascript; charset=utf-8",
+          downloadUrl: `/api/v1/releases/${releaseId}/remix-bundle/files/game.js`,
+        },
+      ],
+      omittedPaths: ["debug.wasm"],
+    };
+
+    const tamperedManifest = {
+      ...validManifest,
+      files: [
+        ...validManifest.files,
+        {
+          path: "../escape.sh",
+          bytes: 128,
+          sha256Hex: "f".repeat(64),
+          contentType: "text/plain",
+          downloadUrl: "https://evil.example/payload.sh",
+        },
+      ],
+      fileCount: 3,
+      totalBytes: 12_416,
+    } as unknown as CloudRemixBundleManifest;
+
+    const importDeferred = deferred<CloudDesktopImportRemixProjectResult>();
+    const cloudFetchRemixBundle = vi
+      .fn<NonNullable<PressMakeCloudDesktopBridge["cloudFetchRemixBundle"]>>()
+      .mockResolvedValueOnce(tamperedManifest)
+      .mockResolvedValueOnce(validManifest);
+    const cloudImportRemixProject = vi.fn(() => importDeferred.promise);
+
+    const h = setupHarness({
+      bridge: {
+        cloudFetchRemixBundle,
+        cloudImportRemixProject,
+      },
+    });
+
+    h.playerModal.open(card);
+    await flushMicrotasks();
+
+    const iframeBefore = h.playerModal.getActiveIframe();
+    expect(iframeBefore).not.toBeNull();
+
+    // 1. Click Remix -> tampered manifest is rejected safely
+    const remixBtn = h.modalBackdrop.querySelector('[data-community-player-action="remix"]')!;
+    expect(remixBtn).not.toBeNull();
+    remixBtn.click();
+    await flushMicrotasks();
+
+    expect(cloudFetchRemixBundle).toHaveBeenCalledWith({ releaseId });
+    const errEl = h.modalBackdrop.querySelector('[data-community-remix-error="true"]')!;
+    expect(errEl).not.toBeNull();
+    expect(errEl.textContent).toContain("未通过安全校验");
+    expect(cloudImportRemixProject).not.toHaveBeenCalled();
+
+    // 2. Retry fetches valid manifest and renders confirmation summary + omitted notice
+    h.modalBackdrop.querySelector('[data-community-remix-action="retry"]')!.click();
+    await flushMicrotasks();
+
+    expect(h.modalBackdrop.querySelector('[data-community-remix-author="true"]')!.textContent).toContain(
+      "@harbor_dev",
+    );
+    expect(h.modalBackdrop.querySelector('[data-community-remix-summary="true"]')!.textContent).toContain(
+      "2",
+    );
+    expect(h.modalBackdrop.querySelector('[data-community-remix-omitted="true"]')!.textContent).toContain(
+      "1",
+    );
+
+    const nameInput = h.modalBackdrop.querySelector('[data-community-remix-input="project-name"]')!;
+    expect(nameInput.value).toBe("Lantern Harbor (Remix)");
+    nameInput.value = "My Harbor Remix";
+    nameInput.dispatchEvent("input");
+
+    // 3. Confirm import -> streams live progress without reloading active game iframe
+    h.modalBackdrop.querySelector('[data-community-remix-action="confirm-import"]')!.click();
+    expect(cloudImportRemixProject).toHaveBeenCalledWith({
+      remixOpId: "remix-op-1",
+      releaseId,
+      projectName: "My Harbor Remix",
+    });
+
+    // Foreign remixOpId event is ignored
+    h.emitRemixProgress({
+      remixOpId: "other-op-999",
+      sourceReleaseId: releaseId,
+      stage: "writing_project",
+      completedFiles: 2,
+      totalFiles: 2,
+      downloadedBytes: 12_288,
+      totalBytes: 12_288,
+    });
+    expect(h.modalBackdrop.querySelector('[data-community-remix-stage="writing_project"]')).toBeNull();
+
+    // Matching remixOpId event updates progress bar and current file path in place
+    h.emitRemixProgress({
+      remixOpId: "remix-op-1",
+      sourceReleaseId: releaseId,
+      stage: "downloading_files",
+      completedFiles: 1,
+      totalFiles: 2,
+      downloadedBytes: 6_144,
+      totalBytes: 12_288,
+      currentFilePath: "game.js",
+    });
+
+    const bar = h.modalBackdrop.querySelector('[data-community-remix-progress="bar"]')!;
+    expect(bar.getAttribute("aria-valuenow")).toBe("50");
+    expect(h.modalBackdrop.querySelector('[data-community-remix-current-file="true"]')!.textContent).toBe(
+      "game.js",
+    );
+    // Game iframe was NEVER disrupted or recreated during Remix download!
+    expect(h.playerModal.getActiveIframe()).toBe(iframeBefore);
+
+    // 4. Resolve import -> toast, closes modal (unloading iframe), invokes onRemixImported
+    const importResult: CloudDesktopImportRemixProjectResult = {
+      ok: true,
+      projectId: "proj-remix-99",
+      projectName: "My Harbor Remix",
+      workspaceDir: "/tmp/projects/my-harbor-remix",
+      engineId: "phaser-2d",
+      importedFiles: 2,
+      importedBytes: 12_288,
+      skippedPaths: ["debug.wasm"],
+      attribution: {
+        schemaVersion: 1,
+        remixedFromReleaseId: releaseId,
+        remixedFromTitle: "Lantern Harbor",
+        remixedFromAuthorHandle: "harbor_dev",
+        remixedFromAuthorDisplayName: "Harbor Dev",
+        remixedFromPlayUrl: `https://play.bigsmart.cc/g/${releaseId}`,
+        sourceEngineId: "phaser-2d",
+        sourceArtifactDigestHex: "c".repeat(64),
+        importedAt: "2026-12-07T02:00:00.000Z",
+        importedFileCount: 2,
+        importedTotalBytes: 12_288,
+      },
+    };
+    importDeferred.resolve(importResult);
+    await flushMicrotasks();
+
+    expect(h.playerModal.isOpen()).toBe(false);
+    expect(h.playerModal.getActiveIframe()).toBeNull();
+    expect(h.showToast).toHaveBeenCalled();
+    expect(h.onRemixImported).toHaveBeenCalledWith(importResult, expect.objectContaining({ releaseId }));
   });
 });
