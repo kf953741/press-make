@@ -5,9 +5,20 @@
       <span id="top-project-name">Press Make</span>
       <span class="proj-engine" id="top-project-engine" data-dev-only="true">Phaser 2D</span>
     </button>
-    <button class="quiet-btn tb-ver-pill" id="verBtn" title="版本历史与一键撤销" disabled>
+    <button class="quiet-btn tb-ver-pill" id="verBtn" type="button" title="版本历史与一键撤销" aria-haspopup="dialog" aria-controls="verPopover" aria-expanded="false" disabled>
+      <span class="tb-ver-pill-icon" aria-hidden="true">
+        <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+          <circle cx="8" cy="8" r="5.8" />
+          <path d="M8 4.8v3.4l2.2 1.4" />
+        </svg>
+      </span>
       <span class="status-dot is-clean hidden" id="verBtnDot"></span>
       <span id="verBtnLabel">v0</span>
+      <span class="tb-ver-pill-caret" aria-hidden="true">
+        <svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M4.2 6.2L8 10l3.8-3.8" />
+        </svg>
+      </span>
     </button>
     <span class="state-pill" id="stage-state-pill" data-dev-only="true">
       <span class="status-dot" id="stage-state-dot"></span>

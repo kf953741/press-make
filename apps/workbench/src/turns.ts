@@ -31,6 +31,7 @@ import {
 } from "./state.js";
 import type { StudioProjectSnapshot } from "./types.js";
 import type { UiModeController } from "./ui-mode.js";
+import { getPendingAiSettingsWrite, waitForAiSettingsWrites } from "./settings/ai-settings-sync.js";
 
 type TurnControllerContext = Pick<WorkbenchAppContext,
   "assets" | "desktop" | "dom" | "preview" | "projects" | "revisions" | "settings" | "shell"
@@ -1025,6 +1026,7 @@ export function createTurnController(context: TurnControllerContext) {
         context.preview.hasUsableStageBox() && Boolean(stage.getCurrentPreview())
           ? await context.preview.captureStageFreezeUrl().catch(() => null)
           : null;
+      if (getPendingAiSettingsWrite(state.settings)) await waitForAiSettingsWrites(state.settings);
       if (
         turnState.activeTurnCancelledLocally ||
         turnState.activeTurnToken !== turnToken ||
@@ -1218,6 +1220,7 @@ export function createTurnController(context: TurnControllerContext) {
         !approvingLockedRules && context.preview.hasUsableStageBox() && Boolean(stage.getCurrentPreview())
           ? await context.preview.captureStageFreezeUrl().catch(() => null)
           : null;
+      if (getPendingAiSettingsWrite(state.settings)) await waitForAiSettingsWrites(state.settings);
       // If the user clicked Cancel or switched projects while capturing screenshot, abort BEFORE submitting!
       if (
         turnState.activeTurnCancelledLocally ||
@@ -1249,6 +1252,7 @@ export function createTurnController(context: TurnControllerContext) {
         } catch {
           // Best-effort silent background compaction in Creator Mode; never block the turn.
         }
+        if (getPendingAiSettingsWrite(state.settings)) await waitForAiSettingsWrites(state.settings);
         if (
           turnState.activeTurnCancelledLocally ||
           turnState.activeTurnToken !== turnToken ||
@@ -1582,13 +1586,24 @@ export function createTurnController(context: TurnControllerContext) {
   }
 
   let localTuningPending = false;
+  let waitingToSubmit = false;
 
   async function handleComposerSubmit(): Promise<void> {
-    if (localState.enhancingPrompt && localState.activeEnhanceSilent) return;
+    if (waitingToSubmit || (localState.enhancingPrompt && localState.activeEnhanceSilent)) return;
     const draft = dom.composerInput.value;
     const rawInput = draft.trim();
     const attachments = [...localState.composerAttachments];
     if (!rawInput && attachments.length === 0) return;
+    if (getPendingAiSettingsWrite(state.settings)) {
+      const sessionId = projectState.snapshot?.projectSessionId;
+      waitingToSubmit = true;
+      try {
+        await waitForAiSettingsWrites(state.settings);
+      } finally {
+        waitingToSubmit = false;
+      }
+      if (sessionId !== projectState.snapshot?.projectSessionId || projectState.projectSwitching) return;
+    }
     const basePrompt = rawInput || "请参考我附上的参考图片来调整当前游戏。";
     const decorate = () => shell.decorateComposerPrompt?.(basePrompt) ?? basePrompt;
     const raw = decorate();

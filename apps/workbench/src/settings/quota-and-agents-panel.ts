@@ -3,6 +3,7 @@ import type {
   AiEngineMode,
   ByokPresetId,
 } from "@pressmake/protocol";
+import { resolveClaudeCodeModelEfforts, resolveCodexModelEfforts, sanitizeEffortForModel } from "../model-switcher/effort-catalog.js";
 import {
   getActiveConversationModelSummaryFrom,
   getAntigravitySettingsFrom,
@@ -616,6 +617,18 @@ export function createAgentsPanelController(
     }
   }
 
+  function renderCodexEffortOptions(modelId: string, preference: string | undefined): void {
+    const levels = resolveCodexModelEfforts(modelId, localState.codexStatus);
+    const options = ["", ...levels].map((level) => {
+      const option = document.createElement("option");
+      option.value = level;
+      option.textContent = level ? `${THINKING_SHORT_LABELS[level] ?? level} (${level})` : "自动";
+      return option;
+    });
+    dom.selCodexEffort.replaceChildren(...options);
+    dom.selCodexEffort.value = sanitizeEffortForModel(preference, levels) ?? "";
+  }
+
   function renderCodexStatusBox(initial?: { modelId: string; allowedMcpServers: readonly string[] }): void {
     const modelId = initial?.modelId ??
       (localState.codexModelEdited ? dom.selCodexModel.value : settingsState.aiSettings.codex.modelId ?? "");
@@ -652,6 +665,8 @@ export function createAgentsPanelController(
       dom.selCodexModel.appendChild(opt);
     }
     if (modelId) dom.selCodexModel.value = modelId;
+    renderCodexEffortOptions(modelId, initial || !localState.codexModelEdited
+      ? settingsState.aiSettings.codex.reasoningEffort : dom.selCodexEffort.value);
 
     const caps = st?.capabilities;
     const capLabels: string[] = [];
@@ -711,11 +726,14 @@ export function createAgentsPanelController(
   }
 
   function renderClaudeEffortPills(): void {
+    const levels = resolveClaudeCodeModelEfforts(dom.selClaudeModel.value);
+    localState.claudeEffortDraft = sanitizeEffortForModel(localState.claudeEffortDraft, levels) ?? "";
     for (const btn of dom.claudeEffortPills.querySelectorAll<HTMLButtonElement>("[data-claude-effort]")) {
       const val = btn.dataset.claudeEffort ?? "";
       const active = localState.claudeEffortDraft === val;
       btn.classList.toggle("active", active);
       btn.setAttribute("aria-checked", String(active));
+      btn.disabled = Boolean(val) && !levels.some((level) => level === val);
     }
   }
 
@@ -935,6 +953,9 @@ export function createAgentsPanelController(
       renderAgentOverviewList();
     }
   }
+
+  dom?.selCodexModel?.addEventListener("change", () => renderCodexEffortOptions(dom.selCodexModel.value, dom.selCodexEffort.value));
+  dom?.selClaudeModel?.addEventListener("change", renderClaudeEffortPills);
 
   return {
     probeAntigravitySettings,

@@ -5,6 +5,7 @@ import type {
   ByokThinkingLevel,
 } from "@pressmake/protocol";
 import { resolveByokProfileForPreset } from "../ai-config.js";
+import { resolveByokModelEfforts, sanitizeEffortForModel } from "../model-switcher/effort-catalog.js";
 import type { ByokModelCatalogItem, ByokModelDiscoveryResult } from "../types.js";
 import { hasConfiguredByokProviderFrom } from "./agent-persistence.js";
 import {
@@ -46,6 +47,7 @@ export function createByokFormController(
 ) {
   const { dom, desktop, state } = context;
   const { settings: settingsState } = state;
+  const modelRequests = new Map<ByokPresetId, number>();
 
   function getFallbackCatalogForPreset(presetId: ByokPresetId): ByokModelDiscoveryResult {
     const preset = localState.byokPresets.find((p) => p.id === presetId) ?? localState.byokPresets[0];
@@ -75,6 +77,21 @@ export function createByokFormController(
     const selectedId = dom.inpByokModel.value.trim();
     const catalog = localState.byokModelsByPreset.get(presetId) ?? getFallbackCatalogForPreset(presetId);
     const found = catalog.models.find((m) => m.id === selectedId);
+    const preset = localState.byokPresets.find((item) => item.id === presetId);
+    const protocol = (presetId === "custom-openai" ? dom.selByokProtocol.value as ByokApiProtocol : undefined) ||
+      preset?.defaultApiProtocol;
+    const levels = resolveByokModelEfforts(selectedId, {
+      ...(protocol ? { protocol } : {}),
+      catalogItem: found ?? null,
+    });
+    const select = dom.selByokThinking;
+    if (select?.options) {
+      const selectedEffort = sanitizeEffortForModel(select.value, levels);
+      for (const option of select.options) {
+        option.disabled = Boolean(option.value) && !levels.some((level) => level === option.value);
+      }
+      select.value = selectedEffort ?? "";
+    }
     dom.byokSelectedModelName.textContent = found?.name ?? (selectedId || "未选择");
     dom.byokSelectedModelId.textContent =
       selectedId && found && found.name !== selectedId ? selectedId : selectedId ? "" : "";
@@ -262,6 +279,12 @@ export function createByokFormController(
     const preset = localState.byokPresets.find((p) => p.id === presetId);
     const isCustom = presetId === "custom-openai";
     const seq = ++localState.byokModelLoadSeq;
+    modelRequests.set(presetId, seq);
+    const useForm = dom.aiSettingsModal.classList.contains("open") && dom.selByokPreset.value === presetId;
+    const profile = resolveByokProfileForPreset(settingsState.aiSettings, localState.byokPresets, presetId);
+    const url = isCustom ? (useForm ? dom.inpByokBaseUrl.value.trim() : profile.baseUrl) : "";
+    const protocol = (isCustom ? (useForm ? dom.selByokProtocol.value as ByokApiProtocol : profile.apiProtocol) : "") ||
+      preset?.defaultApiProtocol;
     if (!opts?.silent) {
       localState.byokModelsLoadingPreset = presetId;
       if (dom.selByokPreset.value === presetId) {
@@ -272,14 +295,11 @@ export function createByokFormController(
       const res = await desktop.listByokModels({
         presetId,
         ...(preset ? { providerId: preset.providerId } : {}),
-        ...(isCustom && dom.inpByokBaseUrl.value.trim() ? { baseUrl: dom.inpByokBaseUrl.value.trim() } : {}),
-        ...(isCustom && dom.selByokProtocol.value
-          ? { apiProtocol: dom.selByokProtocol.value as ByokApiProtocol }
-          : preset?.defaultApiProtocol
-            ? { apiProtocol: preset.defaultApiProtocol }
-            : {}),
+        ...(url ? { baseUrl: url } : {}),
+        ...(protocol ? { apiProtocol: protocol } : {}),
         ...(opts?.forceRefresh ? { forceRefresh: true } : {}),
       });
+      if (modelRequests.get(presetId) !== seq) return null;
       localState.byokModelsByPreset.set(presetId, res);
       if (seq === localState.byokModelLoadSeq && localState.byokModelsLoadingPreset === presetId) {
         localState.byokModelsLoadingPreset = null;

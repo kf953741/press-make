@@ -73,6 +73,7 @@ export function createCodeDiff(context: CodeDiffContext) {
 
   let codeEditor: CodeEditorController | null = null;
   let buildingDraftSession: string | null = null;
+  let versionPopover: { renderPopover(): void; closePopover(): void } | null = null;
 
   function getCodeDraftEdits(snap: StudioProjectSnapshot) {
     const dirty = [...localState.codeDrafts.entries()].filter(([, draft]) => isDirtyCodeDraft(draft));
@@ -878,96 +879,11 @@ export function createCodeDiff(context: CodeDiffContext) {
   }
 
   function renderVersionPopover(): void {
-    dom.verList.innerHTML = "";
-    dom.rollbackLatencyBadge.textContent = localState.lastRollbackBadge;
-    const snap = projectState.snapshot;
-    if (!snap || snap.revisions.length === 0) {
-      const empty = document.createElement("div");
-      empty.className = "pop-row";
-      empty.textContent = "暂无已验证版本";
-      dom.verList.appendChild(empty);
-      return;
-    }
+    versionPopover?.renderPopover();
+  }
 
-    const currentPreview = stage.getCurrentPreview();
-    const mountedRev = currentPreview ? currentPreview.revision : snap.pointers.previewRev;
-    const syncPending = shell.isSyncPendingSnapshot(snap);
-    const sorted = [...snap.revisions].sort((a, b) => b.revision - a.revision);
-    for (const rev of sorted) {
-      const row = document.createElement("div");
-      row.className = "pop-row";
-      if (rev.revision === mountedRev) row.classList.add("current");
-
-      const main = document.createElement("div");
-      main.className = "pop-main";
-      const strong = document.createElement("strong");
-      strong.textContent = `v${rev.revision} · ${rev.summary}`;
-      const sub = document.createElement("span");
-      sub.textContent =
-        rev.revision === snap.pointers.previewRev
-          ? mountedRev === null
-            ? `已就绪版本（舞台仍显示草稿） · ${rev.artifactDigestLabel}`
-            : `当前线上版本 · ${rev.artifactDigestLabel}`
-          : `已通过试玩验收 · ${rev.artifactDigestLabel}`;
-      main.append(strong, sub);
-
-      const actions = document.createElement("div");
-      actions.className = "pop-actions";
-
-      if (snap.revisions.length >= 2 && rev.revision !== snap.pointers.previewRev && snap.pointers.previewRev !== null) {
-        const abBtn = document.createElement("button");
-        abBtn.className = "outline-btn";
-        abBtn.style.height = "21px";
-        abBtn.style.padding = "0 7px";
-        abBtn.style.fontSize = "10px";
-        abBtn.textContent = "A/B";
-        abBtn.disabled = shell.isAnyWriteRunning() || syncPending;
-        abBtn.addEventListener("click", (e) => {
-          e.stopPropagation();
-          dom.verPopover.classList.remove("open");
-          void context.preview.startAbCompare(rev.revision, snap.pointers.previewRev!);
-        });
-        actions.appendChild(abBtn);
-      }
-
-      if (rev.revision === snap.pointers.previewRev) {
-        if (mountedRev === null) {
-          const mountBtn = document.createElement("button");
-          mountBtn.className = "outline-btn";
-          mountBtn.style.height = "21px";
-          mountBtn.style.padding = "0 7px";
-          mountBtn.style.fontSize = "10px";
-          mountBtn.textContent = `切到 v${rev.revision}`;
-          mountBtn.addEventListener("click", (e) => {
-            e.stopPropagation();
-            dom.verPopover.classList.remove("open");
-            void context.preview.mountPreviewRevision({ revision: rev.revision, captureFreeze: true });
-          });
-          actions.appendChild(mountBtn);
-        } else {
-          const dot = document.createElement("span");
-          dot.className = "status-dot";
-          actions.appendChild(dot);
-        }
-      } else {
-        const rbBtn = document.createElement("button");
-        rbBtn.className = "outline-btn";
-        rbBtn.style.height = "21px";
-        rbBtn.style.padding = "0 7px";
-        rbBtn.style.fontSize = "10px";
-        rbBtn.textContent = "回退";
-        rbBtn.disabled = shell.isAnyWriteRunning() || syncPending;
-        rbBtn.addEventListener("click", (e) => {
-          e.stopPropagation();
-          dom.verPopover.classList.remove("open");
-          void context.tuning.handleRollback(rev.revision);
-        });
-        actions.appendChild(rbBtn);
-      }
-
-      row.append(main, actions);
-      dom.verList.appendChild(row);
-    }
+  function closeVersionPopover(): void {
+    versionPopover?.closePopover();
   }
 
   function selectFourEvidenceFrames(
@@ -1076,6 +992,7 @@ export function createCodeDiff(context: CodeDiffContext) {
   function resetRevisionEvidence(): void {
     localState.evidenceCache.clear();
     localState.openProofRevs.clear();
+    localState.lastRollbackBadge = "";
   }
 
   function resetDiffComparison(): void {
@@ -1107,8 +1024,19 @@ export function createCodeDiff(context: CodeDiffContext) {
     localState.lastRollbackBadge = text;
   }
 
+  function getLastRollbackBadge(): string {
+    return localState.lastRollbackBadge;
+  }
+
+  function setVersionPopover(controller: NonNullable<typeof versionPopover>): void {
+    versionPopover = controller;
+  }
+
   return {
+    getLastRollbackBadge,
     setRollbackBadge,
+    setVersionPopover,
+    closeVersionPopover,
     readRevisionDrawers,
     clearRevisionDiffs,
     closeRevisionDiffs,

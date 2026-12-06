@@ -29,29 +29,45 @@
   <!-- Always Visible IME-Safe Bottom Composer -->
   <div class="composer-wrap">
     <!-- Quick Model Switcher Popover (anchored above composer) -->
-    <div class="model-switcher-popover hidden" id="model-switcher-popover" role="dialog" aria-label="快速切换模型">
+    <div class="model-switcher-popover hidden" id="model-switcher-popover" role="dialog" aria-label="快速切换模型与思考深度">
       <div class="model-switcher-head">
+        <span class="pm-ms-search-icon" aria-hidden="true">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="11" cy="11" r="7" />
+            <path d="M20 20l-3.8-3.8" />
+          </svg>
+        </span>
         <input
           id="inp-switcher-search"
           class="text-field model-switcher-search"
           type="text"
-          placeholder="搜索可用模型（如 3.8、flash、sonnet…）"
+          placeholder="搜索模型"
           autocomplete="off"
         />
-        <button class="icon-btn" id="btn-switcher-refresh" type="button" title="刷新在线模型列表">↻</button>
-        <button class="outline-btn model-switcher-settings-btn" id="btn-switcher-open-settings" type="button" title="管理 AI 服务商与本地模型">设置</button>
+        <button class="pm-ms-head-icon-btn is-compact-hidden" id="btn-switcher-refresh" type="button" title="刷新在线与本机模型列表" aria-label="刷新在线与本机模型列表">
+          <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M13 8a5 5 0 1 1-1.4-3.5" />
+            <path d="M13 3.2v2.9h-2.9" />
+          </svg>
+        </button>
+        <button class="pm-ms-head-icon-btn model-switcher-settings-btn" id="btn-switcher-open-settings" type="button" title="管理 AI 模型与服务商设置" aria-label="管理 AI 模型与服务商设置">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="3" />
+            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
+          </svg>
+        </button>
       </div>
-      <div class="model-switcher-list" id="model-switcher-list" role="menu"></div>
-      <div class="model-switcher-foot" id="model-switcher-foot">
-        <div class="model-switcher-foot-row">
-          <span class="model-switcher-foot-label">思考强度</span>
-          <div class="model-switcher-thinking-pills" id="model-switcher-thinking-pills" role="radiogroup" aria-label="思考强度"></div>
+      <div class="model-switcher-foot pm-ms-controls" id="model-switcher-foot">
+        <div class="model-switcher-foot-row" id="model-switcher-thinking-row">
+          <span class="model-switcher-foot-label" id="model-switcher-thinking-label">思考</span>
+          <div class="model-switcher-thinking-pills" id="model-switcher-thinking-pills" role="radiogroup" aria-label="思考"></div>
         </div>
         <div class="model-switcher-foot-row hidden" id="model-switcher-speed-row">
-          <span class="model-switcher-foot-label">响应速度</span>
+          <span class="model-switcher-foot-label" id="model-switcher-speed-label">速度</span>
           <div class="model-switcher-thinking-pills" id="model-switcher-speed-pills" role="radiogroup" aria-label="Codex 响应速度"></div>
         </div>
       </div>
+      <div class="model-switcher-list" id="model-switcher-list"></div>
     </div>
 
     <!-- M10: $skill Autocomplete Popover (anchored above composer) -->
@@ -112,10 +128,18 @@
               <path d="M8 3.2v9.6M3.2 8h9.6" />
             </svg>
           </button>
-          <button class="composer-ai-btn" id="btn-composer-ai" type="button" title="切换 AI 模型或打开设置">
+          <button class="composer-ai-btn pm-model-pill" id="btn-composer-ai" type="button" title="切换 AI 模型或打开设置" aria-haspopup="dialog" aria-controls="model-switcher-popover" aria-expanded="false">
             <span class="status-dot composer-ai-dot-subtle" id="composer-ai-dot"></span>
-            <span id="composer-mode-label">未连接 AI · 点击设置</span>
-            <span class="composer-ai-caret hidden" id="composer-ai-caret" aria-hidden="true">▾</span>
+            <span class="pm-model-pill-icon hidden" id="composer-model-vendor-icon" aria-hidden="true"></span>
+            <span class="pm-model-pill-name" id="composer-model-name">未连接 AI · 点击设置</span>
+            <span class="pm-model-pill-effort hidden" id="composer-model-effort"></span>
+            <span class="pm-model-pill-speed hidden" id="composer-model-speed"></span>
+            <span id="composer-mode-label" class="pm-sr-only">未连接 AI · 点击设置</span>
+            <span class="composer-ai-caret hidden" id="composer-ai-caret" aria-hidden="true">
+              <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M4.2 6.2L8 10l3.8-3.8" />
+              </svg>
+            </span>
           </button>
           <div class="pm-art-pill-host pm-art-pill-composer" id="composer-fast-brief-bar"></div>
           <span class="composer-cost" id="composer-cost-label" data-dev-only="true"></span>

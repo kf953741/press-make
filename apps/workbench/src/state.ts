@@ -1,6 +1,5 @@
 import type {
   AiRequestErrorDiagnosis,
-  AiSettings,
   ExecutionPlanProposal,
   FailedPlaytestDiagnosis,
   GeneratedTurnImage,
@@ -10,6 +9,7 @@ import type {
   UserPromptImageAttachment,
 } from "@pressmake/protocol";
 import { DEFAULT_AI_SETTINGS } from "./ai-config.js";
+import { createAiSettingsState } from "./settings/ai-settings-sync.js";
 import type {
   DesktopInfo,
   EnginePluginItem,
@@ -171,14 +171,13 @@ export function createWorkbenchState() {
         retry: () => void;
       } | null,
     },
-    settings: {
-      aiSettings: { ...DEFAULT_AI_SETTINGS } as AiSettings,
+    settings: Object.assign(createAiSettingsState({ ...DEFAULT_AI_SETTINGS }), {
       mediaCaps: null as MediaCapabilitiesStatus | null,
       godotStatus: null as GodotEnvironmentStatus | null,
       enginePlugins: [] as EnginePluginItem[],
       godotPluginEnabled: false,
       onboardingCapabilities: null as OnboardingCapabilitiesResponse | null,
-    },
+    }),
   };
 }
 

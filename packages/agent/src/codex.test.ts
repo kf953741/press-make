@@ -2306,10 +2306,10 @@ rl.on("line", (line) => {
     await mkdir(privTmp, { recursive: true });
     const pool = new CodexServerPool();
     try {
-      const makeSession = () =>
+      const makeSession = (model: { modelId: string; reasoningEffort?: string } =
+        { modelId: "gpt-6.2-sol", reasoningEffort: "xhigh" }) =>
         new CodexCodingSession({
-          modelId: "gpt-6.2-sol",
-          reasoningEffort: "xhigh",
+          ...model,
           sandboxBaseDir: path.join(tempDir, "effort-mode-sandbox"),
           serverPool: pool,
           projectKey: "effort-mode-proj",
@@ -2317,8 +2317,9 @@ rl.on("line", (line) => {
           spawnSpec: { command: process.execPath, args: [serverScript] },
         });
 
-      const runOne = (kind: "create" | "edit", expectedRevision: number, effortMode: "auto" | "fast" | "deep") =>
-        makeSession().run({
+      const runOne = (kind: "create" | "edit", expectedRevision: number, effortMode: "auto" | "fast" | "deep",
+        model?: Parameters<typeof makeSession>[0]) =>
+        makeSession(model).run({
           attemptId: `att-${kind}-${effortMode}-${expectedRevision}`,
           mode: "execute",
           effortMode,
@@ -2377,6 +2378,10 @@ rl.on("line", (line) => {
         hasEfficiencyRule: true,
         bansPolling: true,
       });
+
+      const withoutEffort = await runOne("edit", 1, "auto", { modelId: "gpt-4.1" });
+      expect(withoutEffort.settled, withoutEffort.errorMessage).toBe(true);
+      expect(JSON.parse(withoutEffort.finalText)).not.toHaveProperty("effort");
     } finally {
       await pool.disposeAll();
     }

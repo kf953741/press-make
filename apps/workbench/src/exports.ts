@@ -1598,7 +1598,6 @@ export function createExportPopover(
     dom.btnExportZip.addEventListener("click", (e) => {
       e.stopPropagation();
       context.preview.setStageMoreOpen(false);
-      dom.verPopover.classList.remove("open");
       dom.bridgePopover.classList.remove("open");
       renderExportPopover();
       el<HTMLDetailsElement>("export-advanced-details").open = false;

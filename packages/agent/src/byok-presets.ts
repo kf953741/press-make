@@ -1,11 +1,12 @@
 import {
   InMemoryCredentialStore,
   InMemoryModelsStore,
+  getSupportedThinkingLevels,
   type Api,
   type Model,
 } from "@earendil-works/pi-ai";
 import { ModelRuntime } from "@earendil-works/pi-coding-agent";
-import { isDeployCredentialId, type ByokApiProtocol, type ByokPresetId } from "@pressmake/protocol";
+import { isDeployCredentialId, type ByokApiProtocol, type ByokPresetId, type ByokThinkingLevel } from "@pressmake/protocol";
 import { isLoopbackBaseUrl } from "./provider-registry.js";
 import { redactSecrets } from "./redact.js";
 
@@ -427,6 +428,7 @@ export interface ByokModelCatalogItem {
   contextWindow?: number;
   maxTokens?: number;
   reasoning?: boolean;
+  thinkingLevels?: ByokThinkingLevel[];
   supportsImages?: boolean;
   source: "live" | "builtin" | "preset";
   recommended?: boolean;
@@ -574,6 +576,7 @@ export async function listBuiltinByokModels(
         contextWindow: m.contextWindow,
         maxTokens: m.maxTokens,
         reasoning: Boolean(m.reasoning),
+        thinkingLevels: m.reasoning ? getSupportedThinkingLevels(m) : [],
         supportsImages: Array.isArray(m.input) && m.input.includes("image"),
         source: "builtin",
       });
@@ -698,6 +701,7 @@ function parseLiveModelEntry(
     ...(contextWindow !== undefined ? { contextWindow } : {}),
     ...(maxTokens !== undefined ? { maxTokens } : {}),
     ...(reasoning !== undefined ? { reasoning } : {}),
+    ...(known?.reasoning && reasoning ? { thinkingLevels: getSupportedThinkingLevels(known) } : {}),
     ...(supportsImages !== undefined ? { supportsImages } : {}),
     source: "live",
   };
@@ -741,7 +745,9 @@ export async function discoverByokModels(
           }))
       : null;
   const fallbackSource: "builtin" | "preset" = customFallbackModels ? "preset" : builtin.source;
-  const fallbackModels = customFallbackModels ?? builtin.models;
+  const fallbackModels = customFallbackModels ?? (resolved.baseUrl
+    ? builtin.models.map(({ thinkingLevels: _ignored, ...model }) => model)
+    : builtin.models);
   const effectiveBaseUrl = resolved.baseUrl?.trim() || preset.defaultBaseUrl;
   const apiKey = params.apiKey?.trim() || "";
   const loopback = isLoopbackBaseUrl(effectiveBaseUrl);
@@ -783,7 +789,7 @@ export async function discoverByokModels(
   }
 
   const groupedBuiltin = await getBuiltinPiModelsByProvider();
-  const builtinMap = groupedBuiltin.get(resolved.providerId);
+  const builtinMap = resolved.baseUrl ? undefined : groupedBuiltin.get(resolved.providerId);
   const discovered = new Map<string, ByokModelCatalogItem>();
   const seenCursors = new Set<string>();
   const signal = AbortSignal.timeout(params.timeoutMs ?? 12_000);

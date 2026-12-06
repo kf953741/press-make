@@ -90,7 +90,7 @@ let distFiles: Record<string, Buffer>;
 
 beforeAll(async () => {
   const { executablePath } = await resolveChromiumBinary();
-  const [launched, html, appJs, glbWebglJs, stylesCss, inspectorCss, studioUxCss, cloudPublishCss, cloudCommunityCss] = await Promise.all([
+  const [launched, html, appJs, glbWebglJs, stylesCss, inspectorCss, studioUxCss, cloudPublishCss, cloudCommunityCss, versionHistoryCss, modelSwitcherCss] = await Promise.all([
     chromium.launch({
       headless: true,
       chromiumSandbox: true,
@@ -105,6 +105,8 @@ beforeAll(async () => {
     readFile(new URL("studio-ux/studio-ux.css", DIST)),
     readFile(new URL("cloud-publish/cloud-publish.css", DIST)),
     readFile(new URL("cloud-community/cloud-community.css", DIST)),
+    readFile(new URL("version-history/version-history-ux.css", DIST)),
+    readFile(new URL("model-switcher/model-switcher.css", DIST)),
   ]);
   browser = launched;
   distFiles = {
@@ -116,6 +118,8 @@ beforeAll(async () => {
     "/studio-ux/studio-ux.css": studioUxCss,
     "/cloud-publish/cloud-publish.css": cloudPublishCss,
     "/cloud-community/cloud-community.css": cloudCommunityCss,
+    "/version-history/version-history-ux.css": versionHistoryCss,
+    "/model-switcher/model-switcher.css": modelSwitcherCss,
   };
 }, SUITE_TIMEOUT_MS);
 

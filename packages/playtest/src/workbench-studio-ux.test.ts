@@ -40,7 +40,7 @@ let distFiles: Record<string, Buffer>;
 
 beforeAll(async () => {
   const { executablePath } = await resolveChromiumBinary();
-  const [launched, html, appJs, stylesCss, inspectorCss, studioUxCss, cloudPublishCss, cloudCommunityCss] = await Promise.all([
+  const [launched, html, appJs, stylesCss, inspectorCss, studioUxCss, cloudPublishCss, cloudCommunityCss, versionHistoryCss, modelSwitcherCss] = await Promise.all([
     chromium.launch({
       headless: true,
       chromiumSandbox: true,
@@ -53,6 +53,8 @@ beforeAll(async () => {
     readFile(new URL("studio-ux/studio-ux.css", DIST)),
     readFile(new URL("cloud-publish/cloud-publish.css", DIST)),
     readFile(new URL("cloud-community/cloud-community.css", DIST)),
+    readFile(new URL("version-history/version-history-ux.css", DIST)),
+    readFile(new URL("model-switcher/model-switcher.css", DIST)),
   ]);
   browser = launched;
   distFiles = {
@@ -63,6 +65,8 @@ beforeAll(async () => {
     "/studio-ux/studio-ux.css": studioUxCss,
     "/cloud-publish/cloud-publish.css": cloudPublishCss,
     "/cloud-community/cloud-community.css": cloudCommunityCss,
+    "/version-history/version-history-ux.css": versionHistoryCss,
+    "/model-switcher/model-switcher.css": modelSwitcherCss,
   };
 });
 
@@ -1064,6 +1068,564 @@ describe("Workbench Phase 2/3 Studio UX — Real Chromium Regression", () => {
     await expect.poll(() =>
       p.evaluate(() => (window as UxFixtureWindow).uxQa.selectedOnStage),
     ).toContain("hero-kart");
+
+    expect(pageErrors).toEqual([]);
+    expect(consoleErrors).toEqual([]);
+  });
+
+  it("anchors #verPopover below #verBtn, keeps template draft clickable with Save as v1, and executes 1-click rollback to v(N-1)", async () => {
+    page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+    page.setDefaultTimeout(8000);
+    const pageErrors: string[] = [];
+    const consoleErrors: string[] = [];
+    page.on("pageerror", (err) => pageErrors.push(err.message));
+    page.on("console", (msg) => {
+      if (msg.type() === "error") consoleErrors.push(msg.text());
+    });
+
+    await page.route("**/*", async (route) => {
+      const url = new URL(route.request().url());
+      if (url.origin === GAME_ORIGIN) {
+        return route.fulfill({ contentType: "text/html; charset=utf-8", body: "<!doctype html><title>Game</title>" });
+      }
+      if (url.origin !== WORKBENCH_ORIGIN) return route.abort();
+      const buf = distFiles[url.pathname];
+      if (buf) {
+        const contentType = url.pathname.endsWith(".js")
+          ? "application/javascript"
+          : url.pathname.endsWith(".css")
+            ? "text/css"
+            : "text/html";
+        return route.fulfill({ contentType, body: buf });
+      }
+      if (url.pathname.startsWith("/media/") && !url.pathname.includes("..")) {
+        const contentType = url.pathname.endsWith(".jpg")
+          ? "image/jpeg"
+          : url.pathname.endsWith(".webp")
+            ? "image/webp"
+            : "image/png";
+        return readFile(new URL(url.pathname.slice(1), DIST))
+          .then((body) => route.fulfill({ contentType, body }))
+          .catch(() => route.abort());
+      }
+      return route.abort();
+    });
+
+    await page.addInitScript(({ gameOrigin, session }) => {
+      window.localStorage.setItem("pressmake.uiMode", "creator");
+      window.localStorage.removeItem("pressmake.locale");
+      const now = () => new Date().toISOString();
+      let casVersion = 1;
+      let previewRev: number | null = null;
+      let revisions: Array<{
+        revision: number;
+        parentRevision: number | null;
+        summary: string;
+        sourceRev: string;
+        artifactDigestHex: string;
+        artifactDigestLabel: string;
+        evidenceId: string;
+        piActiveLeafId: null;
+        createdAt: string;
+      }> = [];
+      const calls = { bootstraps: 0, rollbacks: [] as number[] };
+
+      const makeSnap = () => ({
+        projectSessionId: session,
+        project: { projectId: "ver-ux-1", name: "Sunlit Cove", engineId: "phaser-2d", skeletonId: "sunlit-cove" },
+        workspaceDir: "/fixture/sunlit-cove",
+        pointers: { previewRev, casVersion, updatedAt: now() },
+        syncState: { syncedCasVersion: casVersion, pendingSyncSourceRev: null },
+        bootstrapState: revisions.length > 0 ? "ready" : "uninitialized",
+        config: {
+          schemaVersion: 1,
+          specs: [{ key: "turnRate", label: "舵向灵敏度", type: "number", min: 1.5, max: 5, step: 0.1, defaultValue: 3.1 }],
+          values: { turnRate: 3.1 },
+        },
+        assetsManifest: null,
+        constraints: null,
+        preview: null,
+        revisions: [...revisions],
+        busyByOtherProcess: false,
+        needsRepair: false,
+        activeTurn: null,
+      });
+
+      Object.assign(window, {
+        verUxQa: {
+          calls,
+          seedThreeRevisions: () => {
+            revisions = [
+              { revision: 1, parentRevision: null, summary: "初始可玩版", sourceRev: "a".repeat(64), artifactDigestHex: "1".repeat(64), artifactDigestLabel: "111111111111", evidenceId: "e1", piActiveLeafId: null, createdAt: now() },
+              { revision: 2, parentRevision: 1, summary: "强化漂移手感", sourceRev: "b".repeat(64), artifactDigestHex: "2".repeat(64), artifactDigestLabel: "222222222222", evidenceId: "e2", piActiveLeafId: null, createdAt: now() },
+              { revision: 3, parentRevision: 2, summary: "新增海湾灯塔", sourceRev: "c".repeat(64), artifactDigestHex: "3".repeat(64), artifactDigestLabel: "333333333333", evidenceId: "e3", piActiveLeafId: null, createdAt: now() },
+            ];
+            previewRev = 3;
+            casVersion = 5;
+          },
+        },
+        pressmakeDesktop: {
+          onStudioEvent: () => () => {},
+          getDesktopInfo: async () => ({ platform: "darwin", arch: "arm64", appVersion: "0.2.0", electronVersion: "35", nodeVersion: "22" }),
+          setWindowTheme: async ({ theme }: { theme: string }) => ({ ok: true, theme }),
+          getAiSettings: async () => ({ activeEngine: "pi-byok", byok: { presetId: "openai", providerId: "openai", modelId: "gpt-4.1" }, codex: { enabled: false, projectPermissions: {} } }),
+          listConfiguredProviders: async () => [],
+          getByokPresets: async () => [],
+          listEngineCatalog: async () => [],
+          listManagedProjects: async () => [],
+          getProjectStorageStats: async () => null,
+          getProjectState: async () => makeSnap(),
+          getChatHistory: async () => ({ revision: previewRev ?? 0, items: [] }),
+          listProjectSkills: async () => [],
+          startPreview: async ({ revision }: { revision?: number }) => ({
+            projectSessionId: session,
+            baseUrl: `${gameOrigin}/`,
+            origin: gameOrigin,
+            bridgeNonce: "",
+            revision: revision ?? previewRev,
+            isPrebuiltSample: (revision ?? previewRev) === null,
+            seed: 42,
+            sceneId: "main",
+          }),
+          ensureV1Bootstrapped: async () => {
+            calls.bootstraps += 1;
+            revisions = [
+              { revision: 1, parentRevision: null, summary: "模板首版 v1", sourceRev: "a".repeat(64), artifactDigestHex: "1".repeat(64), artifactDigestLabel: "111111111111", evidenceId: "e1", piActiveLeafId: null, createdAt: now() },
+            ];
+            previewRev = 1;
+            casVersion += 1;
+            return { committed: true, revision: revisions[0] };
+          },
+          submitRollback: async ({ targetRevision }: { targetRevision: number }) => {
+            calls.rollbacks.push(targetRevision);
+            previewRev = targetRevision;
+            casVersion += 1;
+            const rev = revisions.find((r) => r.revision === targetRevision)!;
+            return { committed: true, revision: rev, rollbackTimingMs: { sqlCommitMs: 4, totalMs: 12 } };
+          },
+        },
+      });
+    }, { gameOrigin: GAME_ORIGIN, session: SESSION });
+
+    await page.goto(WORKBENCH_ORIGIN);
+    await page.evaluate(() => (window as unknown as UxFixtureWindow).__PM_WORKBENCH_TEST__.waitForInit());
+
+    // 1. Template draft before v1: #verBtn is clickable, shows "草稿 · 未保存", opens directly below #verBtn on left!
+    const verBtn = page.locator("#verBtn");
+    await expect.poll(() => verBtn.isEnabled()).toBe(true);
+    expect(await page.locator("#verBtnLabel").textContent()).toBe("草稿 · 未保存");
+    expect(await page.locator("#verBtnDot").evaluate((el) => el.classList.contains("amber"))).toBe(true);
+
+    await verBtn.click();
+    const verPop = page.locator("#verPopover");
+    await verPop.waitFor({ state: "visible" });
+
+    const btnBox = await verBtn.boundingBox();
+    const popBox = await verPop.boundingBox();
+    expect(btnBox).not.toBeNull();
+    expect(popBox).not.toBeNull();
+    // Anchored directly below #verBtn on the left (NEVER top-right!)
+    expect(Math.abs(popBox!.x - btnBox!.x)).toBeLessThanOrEqual(24);
+    expect(popBox!.x).toBeLessThan(400);
+    expect(popBox!.y).toBeGreaterThanOrEqual(btnBox!.y + btnBox!.height);
+    expect(popBox!.y).toBeLessThanOrEqual(btnBox!.y + btnBox!.height + 24);
+    expect(await verPop.textContent()).toContain("当前为模板试玩草稿");
+
+    // Click "立即保存为 v1" -> triggers bootstrap and updates pill to "v1"
+    await verPop.locator('[data-ver-action="save-template-v1"]').click();
+    await expect.poll(() => page.evaluate(() => (window as unknown as { verUxQa: { calls: { bootstraps: number } } }).verUxQa.calls.bootstraps)).toBe(1);
+    await expect.poll(() => page.locator("#verBtnLabel").textContent()).toBe("v1");
+
+    // 2. Multi-revision state (v1..v3): #verBtn shows "v3", popover anchors below #verBtn & 1-click rollback goes to v2!
+    await page.evaluate(async () => {
+      (window as unknown as { verUxQa: { seedThreeRevisions(): void } }).verUxQa.seedThreeRevisions();
+      await (window as unknown as { __PM_WORKBENCH_TEST__: { syncFromHost(): Promise<unknown> } }).__PM_WORKBENCH_TEST__.syncFromHost();
+    });
+    await page.evaluate(async () => {
+      await (window as unknown as { __PM_WORKBENCH_TEST__: { mountPreview(p: unknown, b: boolean): Promise<unknown> } }).__PM_WORKBENCH_TEST__.mountPreview(
+        { projectSessionId: "ux-fixture-session", baseUrl: "http://game.studio-ux.fixture/", origin: "http://game.studio-ux.fixture", bridgeNonce: "", revision: 3, isPrebuiltSample: false, seed: 42, sceneId: "main" },
+        false,
+      );
+      await (window as unknown as { __PM_WORKBENCH_TEST__: { syncFromHost(): Promise<unknown> } }).__PM_WORKBENCH_TEST__.syncFromHost();
+    });
+    await expect.poll(() => page.locator("#verBtnLabel").textContent()).toBe("v3");
+
+    await verBtn.click();
+    await verPop.waitFor({ state: "visible" });
+    expect(await verPop.locator('[data-ver-action="quick-rollback"]').textContent()).toContain("一键回退到 v2");
+    expect(await verPop.locator("#ver-list .pop-row.current").textContent()).toContain("当前");
+
+    // Resize keeps popover clamped and anchored
+    await page.setViewportSize({ width: 340, height: 205 });
+    const resizedBox = await verPop.boundingBox();
+    expect(resizedBox).not.toBeNull();
+    expect(resizedBox!.x).toBeGreaterThanOrEqual(8);
+    expect(resizedBox!.x + resizedBox!.width).toBeLessThanOrEqual(340 - 8 + 1);
+    expect(resizedBox!.y + resizedBox!.height).toBeLessThanOrEqual(205 - 8 + 1);
+    expect(await verPop.evaluate((el) => el.style.right)).toBe("auto");
+    await page.setViewportSize({ width: 960, height: 720 });
+
+    // Leaving the popover for the composer preserves the text field's undo shortcut.
+    await page.locator("#composer-input").focus();
+    await verPop.waitFor({ state: "hidden" });
+    await page.keyboard.press("Meta+z");
+    expect(await page.evaluate(() => (window as unknown as { verUxQa: { calls: { rollbacks: number[] } } }).verUxQa.calls.rollbacks)).toEqual([]);
+
+    // The trigger's arrow key enters the version actions, and Enter performs 1-click rollback.
+    await verBtn.focus();
+    await page.keyboard.press("ArrowDown");
+    expect(await page.evaluate(() => (document.activeElement as HTMLElement).dataset.verAction)).toBe("quick-rollback");
+    await page.keyboard.press("Enter");
+    await expect.poll(() => page.evaluate(() => (window as unknown as { verUxQa: { calls: { rollbacks: number[] } } }).verUxQa.calls.rollbacks)).toEqual([2]);
+    await expect.poll(() => page.locator("#verBtnLabel").textContent()).toBe("v2");
+
+    // Esc closes popover and returns focus to #verBtn
+    await verBtn.click();
+    await verPop.waitFor({ state: "visible" });
+    await page.keyboard.press("Escape");
+    await verPop.waitFor({ state: "hidden" });
+    expect(await page.evaluate(() => document.activeElement?.id)).toBe("verBtn");
+
+    // Switch to en-US -> clean English copy, zero raw i18n keys
+    await page.evaluate(() => (window as unknown as { __PM_WORKBENCH_TEST__: { setLocale(l: "en-US"): void } }).__PM_WORKBENCH_TEST__.setLocale("en-US"));
+    await verBtn.click();
+    await verPop.waitFor({ state: "visible" });
+    const enPopText = await verPop.textContent();
+    expect(enPopText).toContain("Roll back to v1");
+    expect(enPopText).toContain("Current");
+    expect(enPopText).not.toContain("ver.pop.");
+
+    expect(pageErrors).toEqual([]);
+    expect(consoleErrors).toEqual([]);
+  });
+
+  it("renders OhMyGame-style compact model & thinking depth switcher with search, recent recall, all-models expand, settings sync, and Esc close", async () => {
+    page = await browser.newPage({ viewport: { width: 1360, height: 860 } });
+    page.setDefaultTimeout(8000);
+    const pageErrors: string[] = [];
+    const consoleErrors: string[] = [];
+    page.on("pageerror", (err) => pageErrors.push(err.message));
+    page.on("console", (msg) => {
+      if (msg.type() === "error") consoleErrors.push(msg.text());
+    });
+
+    await page.route("**/*", async (route) => {
+      const url = new URL(route.request().url());
+      if (url.origin !== WORKBENCH_ORIGIN) return route.abort();
+      const buf = distFiles[url.pathname];
+      if (buf) {
+        const contentType = url.pathname.endsWith(".js")
+          ? "application/javascript"
+          : url.pathname.endsWith(".css")
+            ? "text/css"
+            : "text/html";
+        return route.fulfill({ contentType, body: buf });
+      }
+      if (url.pathname.startsWith("/media/") && !url.pathname.includes("..")) {
+        const contentType = url.pathname.endsWith(".jpg")
+          ? "image/jpeg"
+          : url.pathname.endsWith(".webp")
+            ? "image/webp"
+            : "image/png";
+        return readFile(new URL(url.pathname.slice(1), DIST))
+          .then((body) => route.fulfill({ contentType, body }))
+          .catch(() => route.abort());
+      }
+      return route.abort();
+    });
+
+    await page.addInitScript(() => {
+      window.localStorage.setItem("pressmake.uiMode", "creator");
+      window.localStorage.removeItem("pressmake.locale");
+      window.localStorage.removeItem("pressmake.modelSwitcher.recent.v1");
+
+      let settings: Record<string, unknown> = {
+        activeEngine: "acp-cli",
+        byok: { presetId: "openai", providerId: "openai", modelId: "gpt-4.1" },
+        codex: {
+          enabled: true,
+          modelId: "gpt-6.2-sol",
+          reasoningEffort: "xhigh",
+          imageGenerationEnabled: false,
+          webSearchMode: "cached",
+          projectPermissions: {},
+        },
+        claudeCode: { enabled: false, permissionMode: "acceptEdits" },
+        acp: {
+          activeAgentId: "antigravity",
+          agents: {
+            antigravity: {
+              enabled: true,
+              modelId: "gemini-4-neon",
+              effort: "xhigh",
+              permissionMode: "accept-edits",
+              sandbox: true,
+            },
+          },
+        },
+      };
+      const savedHistory: Record<string, unknown>[] = [];
+      const submittedWithSettings: Record<string, unknown>[] = [];
+      let openBlankProject = false;
+      let holdSave: Promise<void> | undefined;
+      let releaseSave: (() => void) | undefined;
+
+      Object.assign(window, {
+        msQa: {
+          getSettings: () => settings,
+          savedHistory,
+          submittedWithSettings,
+          openBlankProject: () => { openBlankProject = true; },
+          deferNextSave: () => { holdSave = new Promise((resolve) => { releaseSave = resolve; }); },
+          releaseSave: () => releaseSave?.(),
+        },
+        pressmakeDesktop: {
+          onStudioEvent: () => () => {},
+          getDesktopInfo: async () => ({ platform: "darwin", arch: "arm64", appVersion: "0.2.0", electronVersion: "35", nodeVersion: "22" }),
+          setWindowTheme: async ({ theme }: { theme: string }) => ({ ok: true, theme }),
+          getAiSettings: async () => settings,
+          saveAiSettings: async (next: Record<string, unknown>) => {
+            const wait = holdSave;
+            holdSave = undefined;
+            if (wait) await wait;
+            settings = { ...settings, ...structuredClone(next) };
+            savedHistory.push(settings);
+            return settings;
+          },
+          listConfiguredProviders: async () => ["openai"],
+          getByokPresets: async () => [
+            {
+              id: "openai",
+              displayName: "OpenAI",
+              providerId: "openai",
+              defaultModelId: "gpt-4.1",
+              suggestedModels: ["gpt-4.1"],
+              defaultBaseUrl: "https://api.openai.com/v1",
+              defaultApiProtocol: "openai-responses",
+              requiresBaseUrl: false,
+            },
+          ],
+          listByokModels: async () => ({
+            presetId: "openai",
+            providerId: "openai",
+            source: "live",
+            fetchedAt: new Date().toISOString(),
+            models: [
+              { id: "gpt-4.1", name: "GPT-4.1", providerId: "openai", reasoning: false, source: "live" },
+            ],
+          }),
+          probeCodexStatus: async () => ({
+            found: true,
+            compatible: true,
+            signedIn: true,
+            binaryPath: "/usr/local/bin/codex",
+            realPath: "/usr/local/bin/codex",
+            source: "path",
+            version: "0.180.0",
+            accountEmail: null,
+            imageGenerationAvailable: false,
+            discoveredMcpServers: [],
+            diagnostic: null,
+            checkedAt: new Date().toISOString(),
+            models: [
+              { id: "gpt-6.2-sol", displayName: "GPT-6.2-Sol", reasoningEfforts: ["low", "medium", "high", "xhigh"], serviceTiers: [] },
+            ],
+          }),
+          probeClaudeCodeStatus: async () => ({
+            found: false,
+            compatible: false,
+            signedIn: false,
+            binaryPath: null,
+            realPath: null,
+            source: "none",
+            version: null,
+            accountEmail: null,
+            models: [],
+            diagnostic: null,
+            checkedAt: new Date().toISOString(),
+          }),
+          probeAcpAgentStatus: async () => ({
+            agentId: "antigravity",
+            displayName: "Antigravity CLI",
+            found: true,
+            compatible: true,
+            signedIn: true,
+            authStatus: "signed-in",
+            binaryPath: "/usr/local/bin/agy",
+            realPath: "/usr/local/bin/agy",
+            source: "path",
+            version: "1.5.0",
+            supportsHttpMcp: true,
+            supportsFork: true,
+            supportsImages: true,
+            modes: ["accept-edits"],
+            diagnostic: null,
+            checkedAt: new Date().toISOString(),
+            models: [
+              { id: "gemini-4-neon", displayName: "Gemini 4 Neon", reasoningEfforts: ["low", "medium", "high", "xhigh"] },
+              { id: "gemini-pro-orchestrator-neon", displayName: "Orchestrator", reasoningEfforts: [] },
+            ],
+          }),
+          listEngineCatalog: async () => [],
+          listManagedProjects: async () => [],
+          getProjectStorageStats: async () => null,
+          getProjectState: async () => openBlankProject ? {
+            projectSessionId: "model-switcher-blank",
+            project: { projectId: "model-switcher-blank-project", name: "Blank draft", engineId: "phaser-2d", skeletonId: "blank" },
+            workspaceDir: "/fixture/blank-draft", pointers: { previewRev: null, casVersion: 1 },
+            syncState: { syncedCasVersion: 1, pendingSyncSourceRev: null },
+            bootstrapState: "uninitialized", config: null, constraints: null, assetsManifest: null, preview: null,
+            revisions: [], busyByOtherProcess: false, needsRepair: false, activeTurn: null,
+          } : null,
+          getChatHistory: async () => ({ revision: 0, items: [] }),
+          listProjectSkills: async () => [],
+          submitAgentTurn: async () => {
+            submittedWithSettings.push(structuredClone(settings));
+            return { attemptId: "fixture-model-turn", committed: false, keptRevision: null, errorCode: "CANCELLED" };
+          },
+        },
+      });
+    });
+
+    await page.goto(WORKBENCH_ORIGIN);
+    await page.evaluate(() => (window as unknown as UxFixtureWindow).__PM_WORKBENCH_TEST__.waitForInit());
+
+    // 1. Trigger pill displays vendor SVG + model display name + compact effort ("极高")
+    const pill = page.locator("#btn-composer-ai");
+    await expect.poll(() => page.locator("#composer-model-name").textContent()).toBe("Gemini 4 Neon");
+    expect(await page.locator("#composer-model-effort").textContent()).toBe("极高");
+    expect(await page.locator("#composer-model-vendor-icon svg").count()).toBe(1);
+
+    // 2. Click pill -> opens upward compact popover directly above trigger pill & auto-focuses search
+    await pill.click();
+    const popover = page.locator("#model-switcher-popover");
+    await popover.waitFor({ state: "visible" });
+    expect(await page.evaluate(() => document.activeElement?.id)).toBe("inp-switcher-search");
+
+    const pillBox = await pill.boundingBox();
+    const popBox = await popover.boundingBox();
+    expect(pillBox).not.toBeNull();
+    expect(popBox).not.toBeNull();
+    expect(popBox!.y).toBeGreaterThanOrEqual(0);
+    expect(popBox!.y + popBox!.height).toBeLessThanOrEqual(pillBox!.y + 1);
+    expect(popBox!.x).toBeGreaterThanOrEqual(8);
+
+    // Row 2 segmented thinking pills match Antigravity Gemini 4 Neon efforts (低 | 中 | 高 | 极高)
+    const thinkingPills = page.locator("#model-switcher-thinking-pills button");
+    expect(await thinkingPills.allTextContents()).toEqual(["自动", "低", "中", "高", "极高"]);
+    expect(await page.locator('#model-switcher-thinking-pills button[data-thinking-value="xhigh"]').getAttribute("aria-checked")).toBe("true");
+
+    // 3. Switch thinking depth to 中 -> immediately persists & updates pill
+    await page.locator('#model-switcher-thinking-pills button[data-thinking-value="medium"]').click();
+    await expect.poll(() => page.locator("#composer-model-effort").textContent()).toBe("中");
+
+    // 4. Expand "全部模型 >" -> select GPT-6.2-Sol (Codex) -> verify switch & recent memory
+    await popover.locator('[data-switcher-action="all-models"]').click();
+    await popover.locator('[data-switcher-action="back"]').waitFor({ state: "visible" });
+    await popover.locator('[data-switcher-model="gpt-6.2-sol"]').click();
+    await popover.waitFor({ state: "hidden" });
+    await expect.poll(() => page.locator("#composer-model-name").textContent()).toBe("GPT-6.2-Sol");
+    expect(await page.locator("#composer-model-effort").textContent()).toBe("极高");
+
+    // 5. Reopen -> Recent shows BOTH GPT-6.2-Sol (极高) and Gemini 4 Neon (中); 1-click recall restores model + medium effort!
+    await pill.click();
+    await popover.waitFor({ state: "visible" });
+    const recentGemini = popover.locator('[data-switcher-source="recent"][data-switcher-model="gemini-4-neon"]');
+    await recentGemini.waitFor({ state: "visible" });
+    expect(await recentGemini.textContent()).toContain("中");
+    await recentGemini.click();
+    await popover.waitFor({ state: "hidden" });
+    await expect.poll(() => page.locator("#composer-model-name").textContent()).toBe("Gemini 4 Neon");
+    expect(await page.locator("#composer-model-effort").textContent()).toBe("中");
+
+    // 6. Live search + Enter selects non-thinking model (Orchestrator) -> hides Thinking row & hides pill effort!
+    await pill.click();
+    await popover.waitFor({ state: "visible" });
+    await page.locator("#inp-switcher-search").fill("orchestrator");
+    await popover.locator('[data-switcher-model="gemini-pro-orchestrator-neon"]').waitFor({ state: "visible" });
+    await page.keyboard.press("Enter");
+    await popover.waitFor({ state: "hidden" });
+    await expect.poll(() => page.locator("#composer-model-name").textContent()).toBe("Orchestrator");
+    expect(await page.locator("#composer-model-effort").isVisible()).toBe(false);
+
+    await pill.click();
+    await popover.waitFor({ state: "visible" });
+    expect(await page.locator("#model-switcher-thinking-row").isVisible()).toBe(false);
+
+    // 7. Esc closes popover
+    await page.keyboard.press("Escape");
+    await popover.waitFor({ state: "hidden" });
+    expect(await page.evaluate(() => document.activeElement?.id)).toBe("btn-composer-ai");
+    expect(await pill.getAttribute("aria-expanded")).toBe("false");
+
+    // 8. Gear icon closes popover and opens Settings modal; changing model/effort in Settings syncs back to pill!
+    await pill.click();
+    await popover.waitFor({ state: "visible" });
+    await page.locator("#btn-switcher-open-settings").click();
+    await popover.waitFor({ state: "hidden" });
+    const settingsModal = page.locator("#ai-settings-modal");
+    await settingsModal.waitFor({ state: "visible" });
+
+    // Switch back to Antigravity Gemini 4 Neon + high in Settings modal
+    await settingsModal.locator('[data-overview-engine="acp-cli"]').click();
+    await page.locator("#sel-antigravity-model").selectOption("gemini-4-neon");
+    await page.locator('#antigravity-effort-pills button[data-antigravity-effort="high"]').click();
+    await page.locator("#btn-ai-save-apply").click();
+    await settingsModal.waitFor({ state: "hidden" });
+    await expect.poll(() => page.locator("#composer-model-name").textContent()).toBe("Gemini 4 Neon");
+    await expect.poll(() => page.locator("#composer-model-effort").textContent()).toBe("高");
+
+    // 9. en-US localization check
+    await page.evaluate(() => (window as unknown as { __PM_WORKBENCH_TEST__: { setLocale(l: "en-US"): void } }).__PM_WORKBENCH_TEST__.setLocale("en-US"));
+    await expect.poll(() => page.locator("#composer-model-effort").textContent()).toBe("High");
+    await pill.click();
+    await popover.waitFor({ state: "visible" });
+    expect(await page.locator("#inp-switcher-search").getAttribute("placeholder")).toBe("Search models");
+    expect(await page.locator("#model-switcher-thinking-label").textContent()).toBe("Thinking");
+    expect(await popover.textContent()).toContain("Recent");
+    expect(await popover.textContent()).toContain("All models");
+    expect(await popover.textContent()).not.toContain("ms.");
+
+    // Immediately opening Settings after a delayed quick switch hydrates the committed model.
+    type ModelQaWindow = typeof window & {
+      msQa: {
+        deferNextSave(): void;
+        releaseSave(): void;
+        openBlankProject(): void;
+        submittedWithSettings: Record<string, unknown>[];
+      };
+      __PM_WORKBENCH_TEST__: { syncFromHost(): Promise<unknown> };
+    };
+    await page.evaluate(() => (window as ModelQaWindow).msQa.deferNextSave());
+    await popover.locator('[data-switcher-source="recent"][data-switcher-model="gpt-6.2-sol"]').click();
+    await page.keyboard.press("Meta+,");
+    expect(await settingsModal.isVisible()).toBe(false);
+    await page.evaluate(() => (window as ModelQaWindow).msQa.releaseSave());
+    await settingsModal.waitFor({ state: "visible" });
+    await expect.poll(() => page.locator("#composer-model-name").textContent()).toBe("GPT-6.2-Sol");
+    await settingsModal.locator('[data-overview-engine="codex-cli"]').click();
+    await expect.poll(() => page.locator("#sel-codex-effort").inputValue()).toBe("xhigh");
+    await page.locator("#btn-ai-save-apply").click();
+    await settingsModal.waitFor({ state: "hidden" });
+
+    // Send during a delayed effort save, using the normal composer entry point.
+    await page.evaluate(async () => {
+      const fixture = window as ModelQaWindow;
+      fixture.msQa.openBlankProject();
+      await fixture.__PM_WORKBENCH_TEST__.syncFromHost();
+      fixture.msQa.deferNextSave();
+    });
+    await pill.click();
+    await popover.locator('[data-thinking-value="low"]').click();
+    const composer = page.locator("#composer-input");
+    await composer.fill("Add a clear tutorial introducing the movement controls to the player.");
+    await composer.press("Enter");
+    expect(await page.evaluate(() => (window as ModelQaWindow).msQa.submittedWithSettings)).toEqual([]);
+    await page.evaluate(() => (window as ModelQaWindow).msQa.releaseSave());
+    await expect.poll(() => page.evaluate(() => (window as ModelQaWindow).msQa.submittedWithSettings[0])).toMatchObject({
+      activeEngine: "codex-cli", codex: { modelId: "gpt-6.2-sol", reasoningEffort: "low" },
+    });
+    expect(await page.locator("#composer-model-effort").textContent()).toBe("Low");
 
     expect(pageErrors).toEqual([]);
     expect(consoleErrors).toEqual([]);

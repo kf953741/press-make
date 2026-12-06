@@ -436,6 +436,7 @@ export class CreatorSession {
 
   private baseSourceRev: string;
   private baseConfig: GameConfig;
+  private readonly baseDocument: EditableDocumentView;
   private documentView: EditableDocumentView;
   private documentRevision: number;
   private activeRuntimeRevision: number;
@@ -482,6 +483,7 @@ export class CreatorSession {
     syncWorkspaceConfig: boolean;
     baseSourceRev: string;
     baseConfig: GameConfig;
+    baseDocument: EditableDocumentView;
     documentView: EditableDocumentView;
     documentRevision: number;
     activeRuntimeRevision: number;
@@ -504,6 +506,7 @@ export class CreatorSession {
     if (params.assetAdoptionVerifier) this.assetAdoptionVerifier = params.assetAdoptionVerifier;
     this.baseSourceRev = params.baseSourceRev;
     this.baseConfig = structuredClone(params.baseConfig);
+    this.baseDocument = cloneDocumentView(params.baseDocument);
     this.documentView = cloneDocumentView(params.documentView);
     this.documentRevision = params.documentRevision;
     this.activeRuntimeRevision = params.activeRuntimeRevision;
@@ -660,6 +663,7 @@ export class CreatorSession {
           syncWorkspaceConfig: options.syncWorkspaceConfig === true,
           baseSourceRev,
           baseConfig: parsedConfig,
+          baseDocument: defaultDoc,
           documentView: mergedView,
           documentRevision: Math.max(0, persisted.documentRevision),
           // A new epoch has no attached runtime. Historical ACKs cannot certify a new stage instance.
@@ -692,6 +696,7 @@ export class CreatorSession {
       syncWorkspaceConfig: options.syncWorkspaceConfig === true,
       baseSourceRev,
       baseConfig: parsedConfig,
+      baseDocument: defaultDoc,
       documentView: defaultDoc,
       documentRevision: 0,
       activeRuntimeRevision: 0,
@@ -1513,6 +1518,36 @@ export class CreatorSession {
 
   undo(projectSessionEpoch = this.projectSessionEpoch): Promise<DispatchEditCommandResponse & { appliedCommand?: EditCommand }> {
     return this.serialize(() => this.undoLocked(projectSessionEpoch));
+  }
+
+  discardDraft(projectSessionEpoch: number, documentRevision: number): Promise<DispatchEditCommandResponse> {
+    return this.serialize(async () => {
+      const startMs = performance.now();
+      const operationId = `discard-draft-${randomUUID().slice(0, 8)}`;
+      if (this.closed || projectSessionEpoch !== this.projectSessionEpoch || documentRevision !== this.documentRevision) {
+        return this.reject(operationId, "STALE_EPOCH", "The draft changed before it could be discarded", "unknown");
+      }
+
+      this.documentRevision++;
+      this.documentView = { ...cloneDocumentView(this.baseDocument), documentRevision: this.documentRevision, updatedAt: new Date().toISOString() };
+      this.dirty = false;
+      this.entityPatchOverlay = {};
+      this.undoStack = [];
+      this.redoStack = [];
+      this.activeRuntimeRevision = 0;
+      this.lastStageAckRevision = 0;
+      this.processedOpResults.clear();
+      this.processedOpFingerprints.clear();
+      await this.persistAtomic();
+      this.emitSnapshot();
+      return {
+        result: EditCommandResultSchema.parse({
+          status: "accepted", operationId, impactScope: "unknown", documentRevision: this.documentRevision,
+          requiresBuild: false, applyPolicy: "live", persistedMs: Math.round(performance.now() - startMs),
+        }),
+        snapshot: this.getSnapshot(),
+      };
+    });
   }
 
   undoIfCurrent(operationId: string, expectedDocumentRevision: number): Promise<void> {

@@ -8,7 +8,6 @@ import {
   type ByokApiProtocol,
   type ByokPresetId,
   type ByokProviderProfile,
-  type ByokThinkingLevel,
   type ClaudeCodePermissionMode,
   type CustomProviderConfig,
   type MediaCapabilitiesStatus,
@@ -20,7 +19,15 @@ import {
 } from "../ai-config.js";
 import type { I18nKey, I18nParams } from "../i18n.js";
 import {
-  FALLBACK_ANTIGRAVITY_MODELS,
+  resolveActiveModelEffortSpec,
+  resolveAntigravityModelEfforts,
+  resolveByokEffortsForSettings,
+  resolveClaudeCodeModelEfforts,
+  resolveCodexModelEfforts,
+  sanitizeEffortForModel,
+} from "../model-switcher/effort-catalog.js";
+import { AI_SETTINGS_UPDATED_EVENT, enqueueAiSettingsWrite } from "./ai-settings-sync.js";
+import {
   THINKING_SHORT_LABELS,
   type CapturedAgentFormSnapshot,
   type SettingsLocalState,
@@ -56,17 +63,8 @@ export function getAntigravitySupportedEffortsFrom(
   dom: SettingsModalContext["dom"],
   modelId?: string,
 ): string[] {
-  const models = localState.antigravityStatus?.models ?? [];
   const targetId = modelId ?? (dom.selAntigravityModel.value || getAntigravitySettingsFrom(aiSettings).modelId || "");
-  const liveMatch = models.find((m) => m.id === targetId);
-  if (liveMatch && Array.isArray(liveMatch.reasoningEfforts)) {
-    return [...liveMatch.reasoningEfforts];
-  }
-  const fallbackMatch = FALLBACK_ANTIGRAVITY_MODELS.find((m) => m.id === targetId);
-  if (fallbackMatch) {
-    return [...fallbackMatch.efforts];
-  }
-  return ["low", "medium", "high", "xhigh"];
+  return resolveAntigravityModelEfforts(targetId, localState.antigravityStatus);
 }
 
 export function getConnectedCustomLlmProvidersFrom(
@@ -139,12 +137,12 @@ export function getActiveConversationModelSummaryFrom(
   localState: SettingsLocalState,
 ): string {
   const ready = isAiReadyForSettings(aiSettings, localState.configuredProviders);
+  const { current: effort } = resolveActiveModelEffortSpec({ aiSettings, ...localState });
+  const effortSuffix = effort ? ` · ${THINKING_SHORT_LABELS[effort] ?? effort}` : "";
   if (aiSettings.activeEngine === "codex-cli") {
     const modelId = aiSettings.codex.modelId || "Codex 默认模型";
     const codexFound = localState.codexStatus?.models.find((m) => m.id === modelId);
     const modelLabel = codexFound?.displayName ?? modelId;
-    const eff = aiSettings.codex.reasoningEffort;
-    const effSuffix = eff ? ` · ${THINKING_SHORT_LABELS[eff] ?? eff}` : "";
     const speed = aiSettings.codex.serviceTier;
     const speedSuffix =
       speed === "ultrafast"
@@ -155,7 +153,7 @@ export function getActiveConversationModelSummaryFrom(
             ? ` · ${speed}`
             : "";
     return aiSettings.codex.enabled
-      ? `本机 Codex · ${modelLabel}${effSuffix}${speedSuffix}`
+      ? `本机 Codex · ${modelLabel}${effortSuffix}${speedSuffix}`
       : "本机 Codex（未开启）";
   }
   if (aiSettings.activeEngine === "claude-code") {
@@ -163,18 +161,14 @@ export function getActiveConversationModelSummaryFrom(
     const modelId = cc?.modelId || "Claude 默认模型";
     const found = localState.claudeStatus?.models.find((m) => m.id === modelId);
     const modelLabel = found?.displayName ?? modelId;
-    const eff = cc?.effort;
-    const effSuffix = eff ? ` · ${THINKING_SHORT_LABELS[eff] ?? eff}` : "";
-    return cc?.enabled ? `Claude Code · ${modelLabel}${effSuffix}` : "Claude Code（未开启）";
+    return cc?.enabled ? `Claude Code · ${modelLabel}${effortSuffix}` : "Claude Code（未开启）";
   }
   if (aiSettings.activeEngine === "acp-cli") {
     const ag = getAntigravitySettingsFrom(aiSettings);
     const modelId = ag.modelId || "Antigravity 默认模型";
     const found = localState.antigravityStatus?.models.find((m) => m.id === modelId);
     const modelLabel = found?.displayName ?? modelId;
-    const eff = ag.effort;
-    const effSuffix = eff ? ` · ${THINKING_SHORT_LABELS[eff] ?? eff}` : "";
-    return ag.enabled ? `Antigravity · ${modelLabel}${effSuffix}` : "Antigravity（未开启）";
+    return ag.enabled ? `Antigravity · ${modelLabel}${effortSuffix}` : "Antigravity（未开启）";
   }
   const custom = (aiSettings.customProviders ?? []).find(
     (c) => c.id === aiSettings.byok.providerId,
@@ -185,9 +179,7 @@ export function getActiveConversationModelSummaryFrom(
     ? localState.customLlmModelsById.get(custom.id)?.models.find((m) => m.id === aiSettings.byok.modelId)?.name ??
       aiSettings.byok.modelId
     : resolveByokModelDisplayNameFrom(localState, aiSettings.byok.presetId, aiSettings.byok.modelId);
-  const tl = aiSettings.byok.thinkingLevel;
-  const tlSuffix = tl ? ` · ${THINKING_SHORT_LABELS[tl] ?? tl}` : "";
-  return ready ? `${label} · ${modelLabel}${tlSuffix}` : "未连接 AI · 点击设置";
+  return ready ? `${label} · ${modelLabel}${effortSuffix}` : "未连接 AI · 点击设置";
 }
 
 export function mergeCapturedAgentSettings(
@@ -210,7 +202,7 @@ export function mergeCapturedAgentSettings(
         modelId: snap.chosenModelId,
         ...(snap.chosenBaseUrl ? { baseUrl: snap.chosenBaseUrl } : {}),
         ...(snap.chosenProtocol ? { apiProtocol: snap.chosenProtocol } : {}),
-        ...(snap.chosenThinking ? { thinkingLevel: snap.chosenThinking } : {}),
+        thinkingLevel: snap.chosenThinking,
         providerProfiles: mergedProfiles,
       }
     : {
@@ -251,7 +243,7 @@ export function mergeCapturedAgentSettings(
       ...(snap.claudeEffort ? { effort: snap.claudeEffort } : {}),
     },
     acp: {
-      activeAgentId: targetActiveEngine === "acp-cli" ? "antigravity" : prevAcp.activeAgentId || "antigravity",
+      activeAgentId: opts?.overrideActiveEngine === "acp-cli" ? "antigravity" : prevAcp.activeAgentId || "antigravity",
       agents: {
         ...(prevAcp.agents ?? {}),
         antigravity: {
@@ -291,6 +283,7 @@ export function createAgentAutosaveController(
   let agentAutosaveNeedsRefreshCaps = false;
   let agentPendingByokActivation = false;
   let agentSaveQueue: Promise<void> = Promise.resolve();
+  let pendingSaves = 0;
 
   function updateAutosaveStatusFooter(): void {
     const hintEl = dom.aiModalFootHint;
@@ -336,9 +329,10 @@ export function createAgentAutosaveController(
       isCustom && dom.selByokProtocol?.value
         ? (dom.selByokProtocol.value as ByokApiProtocol)
         : preset?.defaultApiProtocol;
-    const chosenThinking = dom.selByokThinking?.value
-      ? (dom.selByokThinking.value as ByokThinkingLevel)
-      : undefined;
+    const chosenThinking = sanitizeEffortForModel(dom.selByokThinking?.value, resolveByokEffortsForSettings({
+      presetId, providerId, modelId: chosenModelId, apiProtocol: chosenProtocol,
+    }, localState));
+    if (dom.selByokThinking) dom.selByokThinking.value = chosenThinking ?? "";
 
     const claudePermRaw = dom.selClaudePermission?.value ?? settingsState.aiSettings.claudeCode?.permissionMode;
     const claudePermissionMode: ClaudeCodePermissionMode =
@@ -353,10 +347,7 @@ export function createAgentAutosaveController(
       ? (dom.selAntigravityModel?.value || undefined)
       : (getAntigravitySettingsFrom(settingsState.aiSettings).modelId || undefined);
     const agSupportedEfforts = getAntigravitySupportedEffortsFrom(settingsState.aiSettings, localState, dom, agModelId ?? "");
-    const agEffort =
-      localState.antigravityEffortDraft && agSupportedEfforts.includes(localState.antigravityEffortDraft)
-        ? localState.antigravityEffortDraft
-        : undefined;
+    const agEffort = sanitizeEffortForModel(localState.antigravityEffortDraft, agSupportedEfforts);
 
     const codexModelId = localState.codexModelEdited
       ? (dom.selCodexModel?.value || undefined)
@@ -364,6 +355,12 @@ export function createAgentAutosaveController(
     const claudeModelId = localState.claudeModelEdited
       ? (dom.selClaudeModel?.value || undefined)
       : (settingsState.aiSettings.claudeCode?.modelId || undefined);
+    const codexEffort = sanitizeEffortForModel(dom.selCodexEffort?.value,
+      resolveCodexModelEfforts(codexModelId, localState.codexStatus));
+    const claudeEffort = sanitizeEffortForModel(localState.claudeEffortDraft, resolveClaudeCodeModelEfforts(claudeModelId));
+    if (dom.selCodexEffort) dom.selCodexEffort.value = codexEffort ?? "";
+    localState.claudeEffortDraft = claudeEffort ?? "";
+    localState.antigravityEffortDraft = agEffort ?? "";
 
     const draftsCopy: Record<string, ByokProviderProfile> = {};
     for (const [k, v] of Object.entries(localState.byokProfileDrafts)) {
@@ -395,13 +392,13 @@ export function createAgentAutosaveController(
       codexWebSearch: ((dom.selCodexWebSearch?.value as "cached" | "live" | "disabled") || "cached"),
       ...(dom.inpCodexBinary?.value.trim() ? { codexBinary: dom.inpCodexBinary.value.trim() } : {}),
       ...(codexModelId ? { codexModelId } : {}),
-      ...(dom.selCodexEffort?.value ? { codexEffort: dom.selCodexEffort.value } : {}),
+      ...(codexEffort ? { codexEffort } : {}),
       ...(dom.selCodexSpeed?.value ? { codexSpeed: dom.selCodexSpeed.value } : {}),
       claudeEnabled: opts?.overrideActiveEngine === "claude-code" ? true : Boolean(dom.chkClaudeEnabled?.checked),
       claudePermissionMode,
       ...(dom.inpClaudeBinary?.value.trim() ? { claudeBinary: dom.inpClaudeBinary.value.trim() } : {}),
       ...(claudeModelId ? { claudeModelId } : {}),
-      ...(localState.claudeEffortDraft ? { claudeEffort: localState.claudeEffortDraft } : {}),
+      ...(claudeEffort ? { claudeEffort } : {}),
       agEnabled: opts?.overrideActiveEngine === "acp-cli" ? true : Boolean(dom.chkAntigravityEnabled?.checked),
       agPermissionMode,
       agSandbox: dom.chkAntigravitySandbox ? dom.chkAntigravitySandbox.checked : true,
@@ -439,20 +436,40 @@ export function createAgentAutosaveController(
     localState.agentAutosaveError = "";
     updateAutosaveStatusFooter();
 
-    const nextRun = agentSaveQueue.then(async () => {
+    pendingSaves++;
+    const nextRun = enqueueAiSettingsWrite(settingsState, async () => {
       try {
         const nextSettings = mergeCapturedAgentSettings(settingsState.aiSettings, captured, {
           ...(opts?.overrideActiveEngine ? { overrideActiveEngine: opts.overrideActiveEngine } : {}),
           promoteSelectedByok: shouldPromoteByok,
         });
+        // The catalog can finish refreshing while this form snapshot waits behind an earlier write.
+        nextSettings.codex.reasoningEffort = sanitizeEffortForModel(captured.codexEffort,
+          resolveCodexModelEfforts(captured.codexModelId, localState.codexStatus));
+        const antigravity = nextSettings.acp?.agents.antigravity;
+        if (antigravity) antigravity.effort = sanitizeEffortForModel(captured.agEffort,
+          resolveAntigravityModelEfforts(captured.agModelId, localState.antigravityStatus));
+        const profile = nextSettings.byok.providerProfiles?.[captured.presetId];
+        if (profile) {
+          profile.thinkingLevel = sanitizeEffortForModel(captured.chosenThinking, resolveByokEffortsForSettings({
+            presetId: captured.presetId, providerId: captured.providerId, modelId: captured.chosenModelId,
+            apiProtocol: captured.chosenProtocol,
+          }, localState));
+          if (nextSettings.byok.presetId === captured.presetId && nextSettings.byok.providerId === captured.providerId) {
+            nextSettings.byok.thinkingLevel = profile.thinkingLevel;
+          }
+        }
         settingsState.aiSettings = await desktop.saveAiSettings(nextSettings);
+        callbacks.updateAiFooterChrome();
+        if (typeof window !== "undefined" && typeof CustomEvent !== "undefined") {
+          window.dispatchEvent(new CustomEvent(AI_SETTINGS_UPDATED_EVENT));
+        }
         if (shouldRefreshCaps) {
           await callbacks.refreshMediaCapabilities();
           void callbacks.refreshOnboardingCapabilities();
         }
-        localState.agentAutosaveStatus = "saved";
+        localState.agentAutosaveStatus = pendingSaves > 1 || agentAutosaveDirty ? "saving" : "saved";
         localState.agentAutosaveError = "";
-        callbacks.updateAiFooterChrome();
         callbacks.updateSettingsNavBadges();
         updateAutosaveStatusFooter();
         callbacks.renderAgentOverviewList();
@@ -462,10 +479,12 @@ export function createAgentAutosaveController(
         }
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
-        localState.agentAutosaveStatus = "error";
+        localState.agentAutosaveStatus = pendingSaves > 1 || agentAutosaveDirty ? "saving" : "error";
         localState.agentAutosaveError = `保存失败：${msg}`;
         updateAutosaveStatusFooter();
         shell.showToast(`自动保存设置失败：${msg}`, 3600);
+      } finally {
+        pendingSaves--;
       }
     });
     agentSaveQueue = nextRun.catch(() => {});
@@ -519,7 +538,7 @@ export function createAgentAutosaveController(
   }
 
   function hasPendingAutosave(): boolean {
-    return agentAutosaveTimer !== null || agentAutosaveDirty;
+    return agentAutosaveTimer !== null || agentAutosaveDirty || pendingSaves > 0;
   }
 
   return {

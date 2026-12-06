@@ -1457,13 +1457,12 @@ export class CodexCodingSession implements CodingSession {
         }
       }
 
-      const effectiveEffort = resolveEffectiveTurnEffort(this.options.reasoningEffort, {
+      const effectiveEffort = this.options.reasoningEffort && resolveEffectiveTurnEffort(this.options.reasoningEffort, {
         mode,
         ...(request.effortMode ? { effortMode: request.effortMode } : {}),
         isInitialCreate:
           request.command.kind === "create" ||
           (request.baseRevision ?? request.command.expectedRevision) === 0,
-        fallback: "medium",
       });
       turnStarting = true;
       const turnStart = await server.request<{ turn?: { id?: string } }>(
@@ -1471,7 +1470,7 @@ export class CodexCodingSession implements CodingSession {
         {
           threadId: activeThreadId,
           input: inputItems,
-          effort: effectiveEffort,
+          ...(effectiveEffort ? { effort: effectiveEffort } : {}),
           ...(effectiveServiceTier ? { serviceTier: effectiveServiceTier } : {}),
         },
         20_000,

@@ -133,7 +133,7 @@ export interface HostCreatorSessionBridge {
   assertMatchingProjectId(ctx: OpenProjectSession, projectId: string, sessionId?: string): void;
   requireCreatorSession(): CreatorSession;
   getMediaContext?(): HostProjectMediaContext | null;
-  runCheckpoint(ctx: OpenProjectSession, task: () => Promise<CreatorCheckpointResult>): Promise<CreatorCheckpointResult>;
+  runCheckpoint<T>(ctx: OpenProjectSession, task: () => Promise<T>): Promise<T>;
   submitTuningSave(req: SubmitTuningSaveRequest): Promise<{ committed: boolean; revision?: { revision: number } }>;
   promoteDocumentToRevision(params: {
     session: CreatorSession;
@@ -206,6 +206,10 @@ export async function undoEditCommandOp(
   bridge.assertWritable(ctx);
   bridge.assertMatchingProjectId(ctx, req.projectId, req.projectSessionId);
   const session = bridge.requireCreatorSession();
+  if (req.discardDraftAtRevision !== undefined) {
+    const revision = req.discardDraftAtRevision;
+    return bridge.runCheckpoint(ctx, () => session.discardDraft(req.projectSessionEpoch ?? session.getEpoch(), revision));
+  }
   return session.undo(req.projectSessionEpoch ?? session.getEpoch());
 }
 
@@ -249,14 +253,14 @@ export async function createCreatorCheckpointOp(
       });
     }
     const proj = ctx.ledger.getProject(ctx.project.projectId);
-    if (!proj || proj.pointers.previewRev === null) {
+    if (!proj || (proj.pointers.previewRev === null && ctx.project.skeletonId === "blank")) {
       return CreatorCheckpointResultSchema.parse({
         ok: false,
         documentRevision: session.getDocumentRevision(),
         committedRevision: null,
         persistedMs: Math.round((performance.now() - startMs) * 100) / 100,
         snapshot: session.getSnapshot(),
-        reason: "Cannot promote revision before initial v1 exists; save a draft checkpoint first",
+        reason: "Create the first playable version of the blank project before promoting a draft",
       });
     }
 

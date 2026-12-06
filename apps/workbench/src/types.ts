@@ -185,6 +185,7 @@ export interface ByokModelCatalogItem {
   contextWindow?: number;
   maxTokens?: number;
   reasoning?: boolean;
+  thinkingLevels?: NonNullable<AiSettings["byok"]["thinkingLevel"]>[];
   supportsImages?: boolean;
   source: "live" | "builtin" | "preset";
   recommended?: boolean;
@@ -805,6 +806,7 @@ export interface PressMakeDesktopBridge extends Partial<PressMakeCloudDesktopBri
     projectId: string;
     projectSessionId?: string;
     projectSessionEpoch?: number;
+    discardDraftAtRevision?: number;
   }): Promise<DispatchEditCommandResponse & { appliedCommand?: EditCommand }>;
   redoEditCommand?(req: {
     projectId: string;
