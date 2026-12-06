@@ -297,13 +297,20 @@ window.__PRESSMAKE__ = {
   setInput(input?: Partial<SandKiteInput>) {
     scriptedInput = input ? { ...neutralInput, ...input } : null;
   },
+  getProjectionObjects: () => [...view.objects(sim), view.getArtRecipeDescriptor(sim.sceneId)],
+  applyObjectPatch: (
+    objectId: string,
+    patch: Readonly<Record<string, unknown>>,
+    meta?: { documentRevision?: number; operationId?: string; applyPolicy?: "live" | "next_restart" },
+  ) => view.applyObjectPatch(objectId, patch, meta),
 };
 
 const cleanupBridge = initDormantPreviewBridge({
   sim, applyTuningPatch: applyConfigPatch,
   specs: configFile.specs as readonly TuningSpecLike[],
   isReady: () => true,
-  projectObjects: () => view.objects(sim),
+  projectObjects: () => [...view.objects(sim), view.getArtRecipeDescriptor(sim.sceneId)],
+  applyObjectPatch: (objectId, patch, meta) => view.applyObjectPatch(objectId, patch, meta),
   pickAtNormalized: (nx, ny) => view.pickAtNormalized(nx, ny, sim),
   setSelectedObjectId: (id) => view.setSelectedObjectId(id),
   clearInputs: clearControls,

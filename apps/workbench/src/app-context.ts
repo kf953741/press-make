@@ -25,6 +25,10 @@ export interface WorkbenchShell {
   isAnyWriteRunning(): boolean;
   isSyncPendingSnapshot(snapshot: StudioProjectSnapshot | null): boolean;
   isCurrentWorkspaceRevision(snapshot: StudioProjectSnapshot): boolean;
+  decorateWelcomePrompt?(prompt: string): string;
+  decorateComposerPrompt?(prompt: string): string;
+  clearWelcomePromptStyle?(): void;
+  clearComposerPromptStyle?(): void;
 }
 
 export interface WorkbenchAppContext {

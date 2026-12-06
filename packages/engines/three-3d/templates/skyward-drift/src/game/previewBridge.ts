@@ -1,3 +1,4 @@
+import type { LiveArtRecipePatchResponse } from "@pressmake/three-runtime/live-art-recipe";
 import type { ProjectedObject } from "./threeScene.js";
 import type { SkywardDriftSim, SkywardTuningValues } from "./sim.js";
 
@@ -22,6 +23,11 @@ export interface BridgeControllerDeps {
   specs: readonly TuningSpecLike[];
   isReady?: () => boolean;
   projectObjects: () => ProjectedObject[];
+  applyObjectPatch?: (
+    objectId: string,
+    patch: Readonly<Record<string, unknown>>,
+    meta?: { documentRevision?: number; operationId?: string; applyPolicy?: "live" | "next_restart" },
+  ) => LiveArtRecipePatchResponse | null;
   pickAtNormalized?: (normX: number, normY: number) => ProjectedObject | null;
   setSelectedObjectId: (objectId: string | null) => void;
   clearInputs: () => void;
@@ -173,6 +179,60 @@ export function initDormantPreviewBridge(deps: BridgeControllerDeps): () => void
         appliedKeys,
         tuning: { ...deps.sim.tuning },
       });
+      pushProjection();
+    } else if (msg.type === "pm:bridge:patch_object") {
+      const objectId = typeof msg.objectId === "string" ? msg.objectId : "";
+      const documentRevision =
+        typeof msg.documentRevision === "number" && Number.isSafeInteger(msg.documentRevision) && msg.documentRevision >= 0
+          ? msg.documentRevision
+          : undefined;
+      const operationId = typeof msg.operationId === "string" && msg.operationId.trim() ? msg.operationId.trim() : undefined;
+      const applyPolicy = msg.applyPolicy === "next_restart" ? "next_restart" : "live";
+      const patched = deps.applyObjectPatch?.(objectId, (msg.patch ?? {}) as Record<string, unknown>, {
+        ...(documentRevision !== undefined ? { documentRevision } : {}),
+        ...(operationId ? { operationId } : {}),
+        applyPolicy,
+      });
+      if (patched) {
+        activePort.postMessage({
+          type: "pm:bridge:object_patched",
+          ...(reqId ? { reqId } : {}),
+          ok: patched.ok,
+          objectId: patched.objectId,
+          appliedKeys: patched.appliedKeys,
+          rejectedKeys: patched.rejectedKeys,
+          props: patched.props,
+          appliedRevision: patched.appliedRevision,
+          applyPolicy: patched.applyPolicy,
+          ...(patched.operationId ? { operationId: patched.operationId } : {}),
+          ...(patched.error ? { error: patched.error } : {}),
+          ack: patched.ack,
+        });
+      } else {
+        const error = `Unknown editable object "${objectId}"`;
+        activePort.postMessage({
+          type: "pm:bridge:object_patched",
+          ...(reqId ? { reqId } : {}),
+          ok: false,
+          objectId,
+          appliedKeys: [],
+          rejectedKeys: Object.keys((msg.patch ?? {}) as Record<string, unknown>),
+          props: {},
+          appliedRevision: documentRevision ?? 0,
+          applyPolicy,
+          ...(operationId ? { operationId } : {}),
+          error,
+          ack: {
+            ok: false,
+            ...(operationId ? { operationId } : {}),
+            appliedRevision: documentRevision ?? 0,
+            entityId: objectId || "unknown",
+            appliedProps: {},
+            applyPolicy,
+            error,
+          },
+        });
+      }
       pushProjection();
     } else if (msg.type === "pm:bridge:pick") {
       const normX = typeof msg.normX === "number" ? msg.normX : Number.NaN;

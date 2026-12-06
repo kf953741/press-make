@@ -1,3 +1,4 @@
+import type { LiveArtRecipePatchResponse } from "@pressmake/three-runtime/live-art-recipe";
 import type { ProjectedObject } from "./threeScene.js";
 import { TOTAL_TARGET_KILLS, type VoxelArenaSim, type VoxelTuningValues } from "./sim.js";
 
@@ -22,6 +23,11 @@ export interface BridgeControllerDeps {
   specs: readonly TuningSpecLike[];
   isReady?: () => boolean;
   projectObjects: () => ProjectedObject[];
+  applyObjectPatch?: (
+    objectId: string,
+    patch: Readonly<Record<string, unknown>>,
+    meta?: { documentRevision?: number; operationId?: string; applyPolicy?: "live" | "next_restart" },
+  ) => LiveArtRecipePatchResponse | null;
   pickAtNormalized: (normX: number, normY: number) => ProjectedObject | null;
   setSelectedObjectId: (objectId: string | null) => void;
   clearInputs: () => void;
@@ -104,8 +110,9 @@ export function initDormantPreviewBridge(deps: BridgeControllerDeps): () => void
     const s = deps.sim.state;
     const objects = deps.projectObjects();
     const viewport = { cssWidth: window.innerWidth, cssHeight: window.innerHeight, dpr: window.devicePixelRatio || 1 };
+    const artProp = objects.find((o) => o.objectId === "world-art-recipe")?.props?.artRecipeId ?? "";
     const key = [s.phase, s.tick, s.score, s.kills, s.coreHp, selectedObjectId,
-      objects.length, viewport.cssWidth, viewport.cssHeight, viewport.dpr].join(":");
+      artProp, objects.length, viewport.cssWidth, viewport.cssHeight, viewport.dpr].join(":");
     if (!force && key === lastSentKey) return;
     lastSentKey = key;
     activePort.postMessage({
@@ -161,6 +168,62 @@ export function initDormantPreviewBridge(deps: BridgeControllerDeps): () => void
             const appliedKeys = Object.keys(clean);
             if (appliedKeys.length > 0) deps.sim.applyTuningPatch(clean);
             port.postMessage({ type: "pm:bridge:tuned", ...(reqId ? { reqId } : {}), appliedKeys, tuning: deps.sim.getTuning() });
+            return;
+          }
+          if (msg.type === "pm:bridge:patch_object") {
+            const objectId = typeof msg.objectId === "string" ? msg.objectId : "";
+            const documentRevision =
+              typeof msg.documentRevision === "number" && Number.isSafeInteger(msg.documentRevision) && msg.documentRevision >= 0
+                ? msg.documentRevision
+                : undefined;
+            const operationId = typeof msg.operationId === "string" && msg.operationId.trim() ? msg.operationId.trim() : undefined;
+            const applyPolicy = msg.applyPolicy === "next_restart" ? "next_restart" : "live";
+            const patched = deps.applyObjectPatch?.(objectId, (msg.patch ?? {}) as Record<string, unknown>, {
+              ...(documentRevision !== undefined ? { documentRevision } : {}),
+              ...(operationId ? { operationId } : {}),
+              applyPolicy,
+            });
+            if (patched) {
+              port.postMessage({
+                type: "pm:bridge:object_patched",
+                ...(reqId ? { reqId } : {}),
+                ok: patched.ok,
+                objectId: patched.objectId,
+                appliedKeys: patched.appliedKeys,
+                rejectedKeys: patched.rejectedKeys,
+                props: patched.props,
+                appliedRevision: patched.appliedRevision,
+                applyPolicy: patched.applyPolicy,
+                ...(patched.operationId ? { operationId: patched.operationId } : {}),
+                ...(patched.error ? { error: patched.error } : {}),
+                ack: patched.ack,
+              });
+            } else {
+              const error = `Unknown editable object "${objectId}"`;
+              port.postMessage({
+                type: "pm:bridge:object_patched",
+                ...(reqId ? { reqId } : {}),
+                ok: false,
+                objectId,
+                appliedKeys: [],
+                rejectedKeys: Object.keys((msg.patch ?? {}) as Record<string, unknown>),
+                props: {},
+                appliedRevision: documentRevision ?? 0,
+                applyPolicy,
+                ...(operationId ? { operationId } : {}),
+                error,
+                ack: {
+                  ok: false,
+                  ...(operationId ? { operationId } : {}),
+                  appliedRevision: documentRevision ?? 0,
+                  entityId: objectId || "unknown",
+                  appliedProps: {},
+                  applyPolicy,
+                  error,
+                },
+              });
+            }
+            emitProjection(true);
             return;
           }
           if (msg.type === "pm:bridge:pick") {

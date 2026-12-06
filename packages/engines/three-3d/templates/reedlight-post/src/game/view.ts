@@ -1,4 +1,10 @@
 import * as T from "three";
+import {
+  bindSceneLiveArtRecipe,
+  type LiveArtRecipeDescriptor,
+  type LiveArtRecipePatchResponse,
+} from "@pressmake/three-runtime/live-art-recipe";
+import type { BoundArtRecipe } from "@pressmake/three-runtime/look-spec-adapter";
 import { buildSkiff } from "./boat.ts";
 import { createCapys } from "./capy.ts";
 import { buildRiver } from "./scenery.ts";
@@ -21,6 +27,12 @@ interface View {
   render(run: Run, pose: Pose, dt: number, tuning: Tuning): void;
   reset(): void;
   objects(run: Run): ObjectRef[];
+  getArtRecipeDescriptor(sceneId: string): LiveArtRecipeDescriptor;
+  applyObjectPatch(
+    objectId: string,
+    patch: Readonly<Record<string, unknown>>,
+    meta?: { documentRevision?: number; operationId?: string; applyPolicy?: "live" | "next_restart" },
+  ): LiveArtRecipePatchResponse | null;
   dispose(): void;
   readonly ready: Promise<void>;
   readonly renderer: string;
@@ -97,6 +109,12 @@ function canvasFallback(stage: HTMLElement, canvas: HTMLCanvasElement): View {
   const ctx = canvas.getContext("2d")!;
   stage.append(canvas);
   let seconds=0;
+  let activeRecipe: BoundArtRecipe | null = null;
+  const fallbackArt = bindSceneLiveArtRecipe({
+    scene: new T.Scene(),
+    tintMaterials: false,
+    onApply: (recipe) => { activeRecipe = recipe; },
+  });
   const resize=()=>{ canvas.width=stage.clientWidth; canvas.height=stage.clientHeight; };
   window.addEventListener("resize",resize);
   resize();
@@ -105,14 +123,17 @@ function canvasFallback(stage: HTMLElement, canvas: HTMLCanvasElement): View {
     ready:Promise.resolve(),
     reset(){seconds=0;},
     objects:()=>[],
-    dispose(){window.removeEventListener("resize",resize);},
+    getArtRecipeDescriptor:(sceneId)=>fallbackArt.getDescriptor(sceneId),
+    applyObjectPatch:(objectId,patch,meta)=>fallbackArt.applyObjectPatch(objectId,patch,meta),
+    dispose(){window.removeEventListener("resize",resize);fallbackArt.dispose();},
     render(run,pose,dt) {
       seconds+=dt;
       const w=canvas.width,h=canvas.height;
       const unit=Math.min(w/23,h/18);
       const p=(x:number,z:number)=>[w*.5+(x-pose.x)*unit,h*.59+(z-pose.z)*unit] as const;
       const fade=ctx.createLinearGradient(0,0,w,h);
-      fade.addColorStop(0,"#40958f"); fade.addColorStop(1,"#165d70");
+      fade.addColorStop(0,activeRecipe ? activeRecipe.palette.skyHorizon : "#40958f");
+      fade.addColorStop(1,activeRecipe ? activeRecipe.palette.skyZenith : "#165d70");
       ctx.fillStyle=fade; ctx.fillRect(0,0,w,h);
       for(let j=0;j<50;j++) {
         const x=(j*87.1+seconds*12)%w,y=(j*17.39+Math.sin(seconds+j)*4)%h;
@@ -203,6 +224,13 @@ export function createView(stage: HTMLElement): View {
   const skiff=buildSkiff(scene,scenery.timber,scenery.rail);
   const capys=createCapys(scene,skiff.deck,skiff.pilot,softwareRasterizer);
   const splashes=spray(scene,water);
+  const liveArt=bindSceneLiveArtRecipe({
+    scene,
+    extraScenes: softwareRasterizer ? [] : [bed],
+    renderer,
+    tintMaterials: true,
+    onApply: (recipe) => water.setArtRecipePalette(recipe),
+  });
   const camera=new T.PerspectiveCamera(38,1,.15,100);
   const position=new T.Vector3(), aim=new T.Vector3(), next=new T.Vector3(), look=new T.Vector3();
   const world=new T.Vector3(), projected=new T.Vector3();
@@ -241,9 +269,16 @@ export function createView(stage: HTMLElement): View {
     reset(){ seconds=0; sinceIdle=0; sinceBow=0; water.reset(); scenery.reset(); skiff.reset(); splashes.reset(); capys.reset(); previousModes.length=0; fresh=true; },
     dispose(){
       window.removeEventListener("resize",resize);
+      liveArt.dispose();
       water.dispose();
       reflection?.dispose();
       renderer.dispose();
+    },
+    getArtRecipeDescriptor(sceneId) {
+      return liveArt.getDescriptor(sceneId);
+    },
+    applyObjectPatch(objectId, patch, meta) {
+      return liveArt.applyObjectPatch(objectId, patch, meta);
     },
     objects(run) {
       const refs=[reference(run,"post-skiff","水豚渡船","player",run.x,run.z,2.9),

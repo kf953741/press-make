@@ -1598,7 +1598,9 @@ export function createTurnController(context: TurnControllerContext) {
       !shell.isSyncPendingSnapshot(activeSnap) &&
       !activeSnap.needsRepair
     ) {
-      const rawQueued = rawInput || "请参考我附上的参考图片来调整当前游戏。";
+      const rawQueued = rawInput
+        ? (shell.decorateComposerPrompt ? shell.decorateComposerPrompt(rawInput) : rawInput)
+        : "请参考我附上的参考图片来调整当前游戏。";
       const selectedObj = stageState.selectedObject;
       const selectedRef = toStableSelectedObject(selectedObj);
       try {
@@ -1619,6 +1621,7 @@ export function createTurnController(context: TurnControllerContext) {
         clearComposerEnhanceUndo();
         context.skills.closeSkillMentionPopover();
       }
+      shell.clearComposerPromptStyle?.();
       localState.composerAttachments = localState.composerAttachments.filter((item) => !attachments.includes(item));
       renderComposerAttachments();
       if (stageState.selectedObject === selectedObj && selectedObj) context.preview.clearSelectionUi();
@@ -1632,7 +1635,9 @@ export function createTurnController(context: TurnControllerContext) {
       shell.showToast("正在等待舞台确认调参");
       return;
     }
-    const raw = rawInput || "请参考我附上的参考图片来调整当前游戏。";
+    const raw = rawInput
+      ? (shell.decorateComposerPrompt ? shell.decorateComposerPrompt(rawInput) : rawInput)
+      : "请参考我附上的参考图片来调整当前游戏。";
     const selectedObj = stageState.selectedObject;
 
     const creatorPolicies = getCreatorPolicies();
@@ -1731,6 +1736,7 @@ export function createTurnController(context: TurnControllerContext) {
         clearComposerEnhanceUndo();
         context.skills.closeSkillMentionPopover();
       }
+      shell.clearComposerPromptStyle?.();
       localState.composerAttachments = localState.composerAttachments.filter((item) => !attachments.includes(item));
       renderComposerAttachments();
       if (stageState.selectedObject === selectedObj && selectedObj) context.preview.clearSelectionUi();

@@ -1,4 +1,11 @@
 import * as THREE from "three";
+import {
+  bindSceneLiveArtRecipe,
+  type LiveArtRecipeBinding,
+  type LiveArtRecipeDescriptor,
+  type LiveArtRecipePatchResponse,
+} from "@pressmake/three-runtime/live-art-recipe";
+import type { BoundArtRecipe } from "@pressmake/three-runtime/look-spec-adapter";
 import { ARENA_HALF_EXTENT, type SimEvent, type SimInput, type VoxelArenaSim } from "./sim.js";
 
 export interface ProjectedObject {
@@ -7,9 +14,11 @@ export interface ProjectedObject {
   parentId?: string;
   worldPos?: { x: number; y: number; z: number };
   visible?: boolean;
-  props?: Record<string, string | number | boolean>;
+  pickable?: boolean;
+  editableProps?: LiveArtRecipeDescriptor["editableProps"];
+  props?: Record<string, string | number | boolean | null>;
   label: string;
-  kind: "scene" | "player" | "goal" | "hazard" | "collectible" | "prop";
+  kind: "scene" | "player" | "goal" | "hazard" | "collectible" | "prop" | "art_recipe";
   screenBounds?: ScreenBounds;
 }
 
@@ -80,6 +89,8 @@ export class VoxelArenaThreeScene {
   private readonly boltMat = new THREE.MeshBasicMaterial({ color: 0x38bdf8 });
 
   private selectedObjectId: string | null = null;
+  private activeArtRecipe: BoundArtRecipe | null = null;
+  private liveArt!: LiveArtRecipeBinding;
   private heroTextureLoaded = false;
   private ready = false;
   private accumSec = 0;
@@ -270,6 +281,15 @@ export class VoxelArenaThreeScene {
     this.selectionRing.position.y = 0.08;
     this.selectionRing.visible = false;
     this.scene.add(this.selectionRing);
+
+    this.liveArt = bindSceneLiveArtRecipe({
+      scene: this.scene,
+      renderer: this.renderer,
+      tintMaterials: true,
+      onApply: (recipe) => {
+        this.activeArtRecipe = recipe;
+      },
+    });
   }
 
   private handleResize(): void {
@@ -462,8 +482,13 @@ export class VoxelArenaThreeScene {
     const s = this.sim.state;
 
     const grad = ctx.createLinearGradient(0, 0, 0, h);
-    grad.addColorStop(0, "#0b1220");
-    grad.addColorStop(1, "#1e293b");
+    if (this.activeArtRecipe) {
+      grad.addColorStop(0, this.activeArtRecipe.palette.skyZenith);
+      grad.addColorStop(1, this.activeArtRecipe.palette.skyHorizon);
+    } else {
+      grad.addColorStop(0, "#0b1220");
+      grad.addColorStop(1, "#1e293b");
+    }
     ctx.fillStyle = grad;
     ctx.fillRect(0, 0, w, h);
 
@@ -474,8 +499,8 @@ export class VoxelArenaThreeScene {
       this.projectPoint(new THREE.Vector3(ARENA_HALF_EXTENT, 0, ARENA_HALF_EXTENT)),
       this.projectPoint(new THREE.Vector3(-ARENA_HALF_EXTENT, 0, ARENA_HALF_EXTENT)),
     ];
-    ctx.fillStyle = "#162033";
-    ctx.strokeStyle = "rgba(56, 189, 248, 0.35)";
+    ctx.fillStyle = this.activeArtRecipe ? this.activeArtRecipe.palette.surfaceBase : "#162033";
+    ctx.strokeStyle = this.activeArtRecipe ? this.activeArtRecipe.palette.primary : "rgba(56, 189, 248, 0.35)";
     ctx.lineWidth = 2;
     ctx.beginPath();
     corners.forEach((c, idx) => {
@@ -557,13 +582,22 @@ export class VoxelArenaThreeScene {
 
   projectObjects(): ProjectedObject[] {
     this.syncTransforms();
-    const entries = this.allPickables().slice(0, 127);
+    const entries = this.allPickables().slice(0, 126);
     const visible = new Map(this.visiblePickables(entries).map(({ entry, screenBounds }) => [entry, screenBounds]));
     return [{
       sceneId: this.sim.sceneId, objectId: SCENE_ROOT_ID, label: "Voxel Arena", kind: "scene",
       worldPos: { x: 0, y: 0, z: 0 }, visible: this.scene.visible,
       props: { renderer: this.getRendererType() },
-    }, ...entries.map((entry) => this.describePickable(entry, visible.get(entry)))];
+    }, ...entries.map((entry) => this.describePickable(entry, visible.get(entry))),
+    { ...this.liveArt.getDescriptor(this.sim.sceneId), sceneId: this.sim.sceneId }];
+  }
+
+  applyObjectPatch(
+    objectId: string,
+    patch: Readonly<Record<string, unknown>>,
+    meta?: { documentRevision?: number; operationId?: string; applyPolicy?: "live" | "next_restart" },
+  ): LiveArtRecipePatchResponse | null {
+    return this.liveArt.applyObjectPatch(objectId, patch, meta);
   }
 
   pickAtNormalized(normX: number, normY: number): ProjectedObject | null {
@@ -614,6 +648,7 @@ export class VoxelArenaThreeScene {
 
   dispose(): void {
     window.cancelAnimationFrame(this.rafId);
+    this.liveArt?.dispose();
     this.renderer?.dispose();
   }
 }

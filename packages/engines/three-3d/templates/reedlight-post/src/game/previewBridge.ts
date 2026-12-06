@@ -1,3 +1,4 @@
+import type { LiveArtRecipeDescriptor, LiveArtRecipePatchResponse } from "@pressmake/three-runtime/live-art-recipe";
 import type { Run, Tuning } from "./state.ts";
 import { RIDER_STOPS } from "./stack.ts";
 import type { ObjectRef } from "./view.ts";
@@ -24,7 +25,12 @@ export interface BridgeControllerDeps {
   applyTuningPatch: (patch: Partial<Tuning>) => void;
   specs: readonly TuningSpecLike[];
   isReady?: () => boolean;
-  projectObjects: () => ObjectRef[];
+  projectObjects: () => ReadonlyArray<ObjectRef | LiveArtRecipeDescriptor>;
+  applyObjectPatch?: (
+    objectId: string,
+    patch: Readonly<Record<string, unknown>>,
+    meta?: { documentRevision?: number; operationId?: string; applyPolicy?: "live" | "next_restart" },
+  ) => LiveArtRecipePatchResponse | null;
   clearInputs: () => void;
   suspendAudio: () => void;
   restartRun: (seed?: number, autoPlay?: boolean) => void;
@@ -70,11 +76,13 @@ function sanitizeWhitelistedTuningPatch(
   return out as Partial<Tuning>;
 }
 
-function hitTestObjectRefs(objects: readonly ObjectRef[], normX: number, normY: number): ObjectRef | null {
+function hitTestObjectRefs(objects: ReadonlyArray<ObjectRef | LiveArtRecipeDescriptor>, normX: number, normY: number): ObjectRef | null {
   if (!Number.isFinite(normX) || !Number.isFinite(normY)) return null;
   if (normX < 0 || normX > 1 || normY < 0 || normY > 1) return null;
   const candidates: Array<{ obj: ObjectRef; exact: boolean; area: number; distSq: number }> = [];
-  for (const obj of objects) {
+  for (const raw of objects) {
+    if (!("screenBounds" in raw)) continue;
+    const obj = raw as ObjectRef;
     const b = obj.screenBounds;
     if (!b || b.w <= 0 || b.h <= 0) continue;
     const exact = normX >= b.x && normX <= b.x + b.w && normY >= b.y && normY <= b.y + b.h;
@@ -174,6 +182,60 @@ export function initDormantPreviewBridge(deps: BridgeControllerDeps): () => void
         appliedKeys,
         tuning: { ...deps.getTuning() },
       });
+      pushProjection();
+    } else if (msg.type === "pm:bridge:patch_object") {
+      const objectId = typeof msg.objectId === "string" ? msg.objectId : "";
+      const documentRevision =
+        typeof msg.documentRevision === "number" && Number.isSafeInteger(msg.documentRevision) && msg.documentRevision >= 0
+          ? msg.documentRevision
+          : undefined;
+      const operationId = typeof msg.operationId === "string" && msg.operationId.trim() ? msg.operationId.trim() : undefined;
+      const applyPolicy = msg.applyPolicy === "next_restart" ? "next_restart" : "live";
+      const patched = deps.applyObjectPatch?.(objectId, (msg.patch ?? {}) as Record<string, unknown>, {
+        ...(documentRevision !== undefined ? { documentRevision } : {}),
+        ...(operationId ? { operationId } : {}),
+        applyPolicy,
+      });
+      if (patched) {
+        activePort.postMessage({
+          type: "pm:bridge:object_patched",
+          ...(reqId ? { reqId } : {}),
+          ok: patched.ok,
+          objectId: patched.objectId,
+          appliedKeys: patched.appliedKeys,
+          rejectedKeys: patched.rejectedKeys,
+          props: patched.props,
+          appliedRevision: patched.appliedRevision,
+          applyPolicy: patched.applyPolicy,
+          ...(patched.operationId ? { operationId: patched.operationId } : {}),
+          ...(patched.error ? { error: patched.error } : {}),
+          ack: patched.ack,
+        });
+      } else {
+        const error = `Unknown editable object "${objectId}"`;
+        activePort.postMessage({
+          type: "pm:bridge:object_patched",
+          ...(reqId ? { reqId } : {}),
+          ok: false,
+          objectId,
+          appliedKeys: [],
+          rejectedKeys: Object.keys((msg.patch ?? {}) as Record<string, unknown>),
+          props: {},
+          appliedRevision: documentRevision ?? 0,
+          applyPolicy,
+          ...(operationId ? { operationId } : {}),
+          error,
+          ack: {
+            ok: false,
+            ...(operationId ? { operationId } : {}),
+            appliedRevision: documentRevision ?? 0,
+            entityId: objectId || "unknown",
+            appliedProps: {},
+            applyPolicy,
+            error,
+          },
+        });
+      }
       pushProjection();
     } else if (msg.type === "pm:bridge:pick") {
       const normX = typeof msg.normX === "number" ? msg.normX : Number.NaN;

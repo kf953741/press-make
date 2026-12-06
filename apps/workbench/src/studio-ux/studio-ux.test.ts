@@ -21,7 +21,11 @@ import type {
   StudioProjectSnapshot,
 } from "../types.js";
 import { createArtRecipeSwitcher } from "./art-recipe-switcher.js";
-import { buildLocalFallbackFastPlan, createFastBriefBar } from "./fast-brief-bar.js";
+import {
+  applyArtRecipePreferenceToPrompt,
+  buildLocalFallbackFastPlan,
+  createFastBriefBar,
+} from "./fast-brief-bar.js";
 import { createFeelABPanel } from "./feel-ab-panel.js";
 import {
   buildFallbackExportTargetsGrouped,
@@ -153,6 +157,14 @@ class FakeElement {
 
   focus(): void {
     // no-op
+  }
+
+  contains(target: unknown): boolean {
+    if (target === this) return true;
+    for (const child of this.children) {
+      if (child.contains(target)) return true;
+    }
+    return false;
   }
 
   findAll(predicate: (node: FakeElement) => boolean): FakeElement[] {
@@ -313,9 +325,23 @@ function makeCreatorSnap(overrides?: Partial<CreatorSessionSnapshot>): CreatorSe
 }
 
 describe("Workbench Phase 2/3 Modular Studio UX", () => {
+  const docListeners = new Map<string, Array<(ev?: unknown) => void>>();
+
   beforeEach(() => {
+    docListeners.clear();
     vi.stubGlobal("document", {
       createElement: (tag: string) => new FakeElement(tag),
+      addEventListener: (type: string, fn: (ev?: unknown) => void) => {
+        const list = docListeners.get(type) ?? [];
+        list.push(fn);
+        docListeners.set(type, list);
+      },
+      removeEventListener: (type: string, fn: (ev?: unknown) => void) => {
+        const list = docListeners.get(type);
+        if (!list) return;
+        const idx = list.indexOf(fn);
+        if (idx >= 0) list.splice(idx, 1);
+      },
     });
   });
 
@@ -323,64 +349,84 @@ describe("Workbench Phase 2/3 Modular Studio UX", () => {
     vi.unstubAllGlobals();
   });
 
-  it("1. FastBriefBar renders compact 1-line summary with lane, visual family override, explicit requirements count, and collapsible scope", async () => {
-    const container = new FakeElement("div");
-    const planSpy = vi.fn(async ({ prompt, preferredArtRecipeFamily }) =>
-      buildLocalFallbackFastPlan(prompt, preferredArtRecipeFamily),
-    );
-    const brief = createFastBriefBar({
-      container: container as unknown as HTMLElement,
-      desktop: { planFastFirstPlayable: planSpy },
-    });
-
-    await brief.updateForPrompt("做一款海边卡丁车漂移竞速，包含 6 条赛道，明确不要微交易");
-    expect(planSpy).toHaveBeenCalledTimes(1);
-    expect(container.classList.contains("hidden")).toBe(false);
-    const text = container.allText();
-    expect(text).toContain("能力包组合");
-    expect(text).toContain("动作驾驶");
-    expect(text).toContain("识别 3 条需求");
-    expect(text).toContain("首版范围 vs 后续扩展");
-
-    // Details section is collapsed by default (zero modal questionnaires!)
-    const details = container.findAll((n) => n.tagName === "DETAILS")[0]!;
-    expect(details.open).toBe(false);
-
-    // Click another visual family pill -> updates preference immediately
-    const noirBtn = container.findAll((n) => n.dataset.briefRecipe === "atmospheric-twilight-noir")[0]!;
-    noirBtn.click();
-    await Promise.resolve();
-    await Promise.resolve();
-    expect(brief.getSelectedRecipeFamily()).toBe("atmospheric-twilight-noir");
-    expect(planSpy).toHaveBeenLastCalledWith(
-      expect.objectContaining({ preferredArtRecipeFamily: "atmospheric-twilight-noir" }),
-    );
-  });
-
-  it("discards a prior brief while the next input is still debouncing and after cancellation", async () => {
+  it("1. Calm Art Style pill selector mounts once with plain-language options, zero typing flicker, and clean prompt binding", () => {
     const container = new FakeElement("div");
     const input = new FakeElement("textarea");
-    let finish!: (plan: FastFirstPlayablePlanResponse) => void;
-    const onPlanReady = vi.fn();
-    const brief = createFastBriefBar({
+    const planSpy = vi.fn();
+    const onSelect = vi.fn();
+    const pill = createFastBriefBar({
       container: container as unknown as HTMLElement,
       inputEl: input as unknown as HTMLTextAreaElement,
-      desktop: { planFastFirstPlayable: () => new Promise((resolve) => { finish = resolve; }) },
-      onPlanReady,
+      desktop: { planFastFirstPlayable: planSpy },
+      placement: "composer",
+      onSelectRecipeFamily: onSelect,
     });
-    input.value = "做海岸赛车";
-    const old = brief.updateForPrompt(input.value);
-    input.value = "做陶艺展台";
-    input.dispatch("input");
-    finish(buildLocalFallbackFastPlan("做海岸赛车"));
-    await expect(old).resolves.toBeNull();
-    expect(onPlanReady).not.toHaveBeenCalled();
 
-    const cancelled = brief.updateForPrompt(input.value);
-    brief.dispose();
-    finish(buildLocalFallbackFastPlan(input.value));
-    await expect(cancelled).resolves.toBeNull();
-    expect(input.value).toBe("做陶艺展台");
+    const trigger = container.findAll((n) => n.dataset.artPillTrigger === "true")[0]!;
+    const menu = container.findAll((n) => n.classList.contains("pm-art-pill-menu"))[0]!;
+    expect(trigger.allText()).toContain("画风：自动");
+    expect(menu.classList.contains("hidden")).toBe(true);
+
+    // Typing causes zero DOM rebuilds, zero planning RPCs, and zero internal engineering jargon
+    input.value = "做一个漂移赛车游戏";
+    input.dispatch("input");
+    input.value = "做一个漂移赛车游戏，不要弹窗";
+    input.dispatch("input");
+    expect(planSpy).not.toHaveBeenCalled();
+    expect(container.findAll((n) => n.dataset.artPillTrigger === "true")[0]).toBe(trigger);
+
+    const allText = container.allText();
+    expect(allText).not.toContain("全新自研规则");
+    expect(allText).not.toContain("能力包组合");
+    expect(allText).not.toContain("显式需求");
+    expect(allText).not.toContain("首版范围 vs 后续扩展");
+    expect(allText).not.toContain("创作前规划");
+    expect(allText).toContain("自动匹配");
+    expect(allText).toContain("温暖粘土");
+    expect(allText).toContain("明快卡通");
+    expect(allText).toContain("精致微缩");
+    expect(allText).toContain("暮光氛围");
+
+    // Open menu -> select 暮光氛围 -> updates pill without mutating live input text
+    trigger.click();
+    expect(pill.isMenuOpen()).toBe(true);
+    expect(menu.classList.contains("hidden")).toBe(false);
+
+    const noirBtn = container.findAll((n) => n.dataset.briefRecipe === "atmospheric-twilight-noir")[0]!;
+    noirBtn.click();
+    expect(pill.getSelectedRecipeFamily()).toBe("atmospheric-twilight-noir");
+    expect(pill.isMenuOpen()).toBe(false);
+    expect(trigger.allText()).toContain("画风：暮光氛围");
+    expect(input.value).toBe("做一个漂移赛车游戏，不要弹窗");
+    expect(onSelect).toHaveBeenLastCalledWith("atmospheric-twilight-noir");
+    expect(pill.decoratePrompt(input.value)).toBe("做一个漂移赛车游戏，不要弹窗；画风：暮光氛围。");
+
+    // Open menu and close via Escape & outside pointerdown
+    trigger.click();
+    expect(pill.isMenuOpen()).toBe(true);
+    for (const fn of docListeners.get("keydown") ?? []) fn({ key: "Escape", preventDefault: vi.fn() });
+    expect(pill.isMenuOpen()).toBe(false);
+
+    trigger.click();
+    expect(pill.isMenuOpen()).toBe(true);
+    for (const fn of docListeners.get("pointerdown") ?? []) fn({ target: new FakeElement("div") });
+    expect(pill.isMenuOpen()).toBe(false);
+
+    // Switch back to 自动匹配 clears preference
+    trigger.click();
+    const autoBtn = container.findAll((n) => n.dataset.briefRecipe === "auto")[0]!;
+    autoBtn.click();
+    expect(pill.getSelectedRecipeFamily()).toBeNull();
+    expect(trigger.allText()).toContain("画风：自动");
+    expect(pill.decoratePrompt("做一个漂移赛车游戏")).toBe("做一个漂移赛车游戏");
+    expect(applyArtRecipePreferenceToPrompt("旧文本；画风：暮光氛围。", null)).toBe("旧文本");
+
+    // Deterministic fallback plan helper still works cleanly for silent director routing
+    const fallback = buildLocalFallbackFastPlan("做一款海边卡丁车漂移竞速，包含 6 条赛道，不要微交易");
+    expect(fallback.artRecipeFamily).toBe("kinetic-arcade-coastal");
+    expect(fallback.intentRecord.explicitRequirements.length).toBeGreaterThanOrEqual(3);
+
+    pill.dispose();
   });
 
   it("2. ArtRecipeSwitcher renders 4 curated visual family cards with swatches, applies via EditCommand, and supports undo", async () => {
@@ -517,6 +563,14 @@ describe("Workbench Phase 2/3 Modular Studio UX", () => {
     expect(cards).toHaveLength(4);
     expect(cards.map((c) => c.dataset.artRecipeId)).toEqual([...ART_RECIPE_FAMILY_IDS]);
     expect(container.findAll((n) => n.className === "pm-art-swatch")).toHaveLength(12);
+    const barText = container.allText();
+    expect(barText).toContain("画风");
+    expect(barText).toContain("温暖粘土");
+    expect(barText).toContain("明快卡通");
+    expect(barText).toContain("精致微缩");
+    expect(barText).toContain("暮光氛围");
+    expect(barText).not.toContain("ArtRecipe");
+    expect(barText).not.toContain("温润陶艺手作");
 
     // Switch to sunlit-craft-ceramic
     const ceramicCard = cards.find((c) => c.dataset.artRecipeId === "sunlit-craft-ceramic")!;

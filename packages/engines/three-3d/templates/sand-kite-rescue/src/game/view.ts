@@ -1,6 +1,7 @@
 import * as THREE from "three";
 import {
   FrameTimeTracker,
+  bindSceneLiveArtRecipe,
   createAtmosphericSkyRig,
   createContactVfxSystem,
   createFollowCamera3C,
@@ -9,7 +10,10 @@ import {
   createStylizedArticulatedRig,
   createSurfaceTrailSystem,
   createTieredRenderer,
+  type BoundArtRecipe,
   type LayeredAudioEngine,
+  type LiveArtRecipeDescriptor,
+  type LiveArtRecipePatchResponse,
 } from "@pressmake/three-runtime";
 import type { ObjectRef, QualityRuntimeMetrics, SandKiteRescueSim, SandKiteTuning } from "./sim.js";
 
@@ -19,6 +23,12 @@ export interface SandKiteViewHandle {
   reset(sim: SandKiteRescueSim, present?: boolean): void;
   setTuning(tuning: SandKiteTuning): void;
   objects(sim: SandKiteRescueSim): ObjectRef[];
+  getArtRecipeDescriptor(sceneId: string): LiveArtRecipeDescriptor;
+  applyObjectPatch(
+    objectId: string,
+    patch: Readonly<Record<string, unknown>>,
+    meta?: { documentRevision?: number; operationId?: string; applyPolicy?: "live" | "next_restart" },
+  ): LiveArtRecipePatchResponse | null;
   pickAtNormalized(nx: number, ny: number, sim: SandKiteRescueSim): ObjectRef | null;
   setSelectedObjectId(id: string | null): void;
   getQualityMetrics(): QualityRuntimeMetrics;
@@ -326,6 +336,17 @@ export function createSandKiteView(stageEl: HTMLElement, sim: SandKiteRescueSim)
   selectionRing.visible = false;
   scene.add(selectionRing);
 
+  let activeArtRecipe: BoundArtRecipe | null = null;
+  const liveArt = bindSceneLiveArtRecipe({
+    scene,
+    renderer: rt.renderer,
+    skyRig: sky,
+    tintMaterials: true,
+    onApply: (recipe) => {
+      activeArtRecipe = recipe;
+    },
+  });
+
   let selectedObjectId: string | null = null;
   let elapsed = 0;
   let lastPoseTel = pose.getTelemetry();
@@ -358,14 +379,14 @@ export function createSandKiteView(stageEl: HTMLElement, sim: SandKiteRescueSim)
     const w = rt.canvas.width;
     const h = rt.canvas.height;
     const skyGrad = ctx.createLinearGradient(0, 0, 0, h * 0.55);
-    skyGrad.addColorStop(0, "#1d4e89");
-    skyGrad.addColorStop(1, "#f9c784");
+    skyGrad.addColorStop(0, activeArtRecipe ? activeArtRecipe.palette.skyZenith : "#1d4e89");
+    skyGrad.addColorStop(1, activeArtRecipe ? activeArtRecipe.palette.skyHorizon : "#f9c784");
     ctx.fillStyle = skyGrad;
     ctx.fillRect(0, 0, w, h * 0.55);
 
     const sandGrad = ctx.createLinearGradient(0, h * 0.52, 0, h);
-    sandGrad.addColorStop(0, "#ebb977");
-    sandGrad.addColorStop(1, "#b46b37");
+    sandGrad.addColorStop(0, activeArtRecipe ? activeArtRecipe.palette.surfaceBase : "#ebb977");
+    sandGrad.addColorStop(1, activeArtRecipe ? activeArtRecipe.palette.shadowTint : "#b46b37");
     ctx.fillStyle = sandGrad;
     ctx.fillRect(0, h * 0.52, w, h * 0.48);
 
@@ -618,6 +639,9 @@ export function createSandKiteView(stageEl: HTMLElement, sim: SandKiteRescueSim)
         rebuildTerrainMesh(s);
         rebuildWorldProps(s);
         builtWorldSeed = s.seed;
+        if (liveArt.getCurrentId() !== "original") {
+          liveArt.apply(liveArt.getCurrentId());
+        }
       } else {
         for (const tr of s.travelers) {
           const mesh = travelerMeshes.get(tr.id);
@@ -637,6 +661,12 @@ export function createSandKiteView(stageEl: HTMLElement, sim: SandKiteRescueSim)
       frameTracker.reset();
     },
     objects,
+    getArtRecipeDescriptor(sceneId: string) {
+      return liveArt.getDescriptor(sceneId);
+    },
+    applyObjectPatch(objectId, patch, meta) {
+      return liveArt.applyObjectPatch(objectId, patch, meta);
+    },
     pickAtNormalized,
     setSelectedObjectId(id: string | null) {
       selectedObjectId = id;
@@ -662,6 +692,7 @@ export function createSandKiteView(stageEl: HTMLElement, sim: SandKiteRescueSim)
     },
     dispose() {
       window.removeEventListener("resize", onResize);
+      liveArt.dispose();
       sky.dispose();
       sandRipple?.dispose();
       beamMask.dispose();

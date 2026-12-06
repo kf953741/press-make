@@ -6,39 +6,64 @@ import {
 } from "@pressmake/protocol";
 import type { FastFirstPlayablePlanResponse, PressMakeDesktopBridge } from "../types.js";
 
-export const CREATION_LANE_LABELS: Readonly<
-  Record<FastFirstPlayablePlanResponse["creationLane"], string>
-> = {
-  capability_composition: "能力包组合",
-  hybrid_new_rules: "混合新规则",
-  brand_new_rules: "全新自研规则",
-};
+export interface ArtRecipeUiCopy {
+  readonly shortName: string;
+  readonly description: string;
+}
 
-export const CAPABILITY_PACK_LABELS: Readonly<Record<string, string>> = {
-  "action-driving": "动作驾驶",
-  "tactile-object-studio": "静物手作",
-  "rule-puzzle-mechanics": "机关解谜",
+export const ART_RECIPE_UI_COPY: Readonly<Record<ArtRecipeFamilyId, ArtRecipeUiCopy>> = {
+  "sunlit-craft-ceramic": {
+    shortName: "温暖粘土",
+    description: "暖阳手作、柔和陶土质感",
+  },
+  "kinetic-arcade-coastal": {
+    shortName: "明快卡通",
+    description: "高饱和亮色、清爽明快质感",
+  },
+  "tactile-clockwork-diorama": {
+    shortName: "精致微缩",
+    description: "精巧玩具盒、微缩模型质感",
+  },
+  "atmospheric-twilight-noir": {
+    shortName: "暮光氛围",
+    description: "日落霓虹与深色光影氛围",
+  },
 };
 
 export const ART_RECIPE_SHORT_NAMES: Readonly<Record<ArtRecipeFamilyId, string>> = {
-  "sunlit-craft-ceramic": "温润陶艺手作",
-  "kinetic-arcade-coastal": "明快动感街机",
-  "tactile-clockwork-diorama": "精致微缩机关盒",
-  "atmospheric-twilight-noir": "氛围暮光剪影",
+  "sunlit-craft-ceramic": ART_RECIPE_UI_COPY["sunlit-craft-ceramic"].shortName,
+  "kinetic-arcade-coastal": ART_RECIPE_UI_COPY["kinetic-arcade-coastal"].shortName,
+  "tactile-clockwork-diorama": ART_RECIPE_UI_COPY["tactile-clockwork-diorama"].shortName,
+  "atmospheric-twilight-noir": ART_RECIPE_UI_COPY["atmospheric-twilight-noir"].shortName,
 };
+
+const STYLE_PREF_SUFFIX_RE = /(?:\n|；)(?:画风|视觉偏好)[：:][^\n；。]+。$/u;
+
+/**
+ * Cleanly attaches or clears the selected plain-language style preference onto an outgoing prompt
+ * without mutating the creator's live typing buffer.
+ */
+export function applyArtRecipePreferenceToPrompt(
+  rawPrompt: string,
+  family: ArtRecipeFamilyId | null,
+): string {
+  const base = rawPrompt.trim().replace(STYLE_PREF_SUFFIX_RE, "").trim();
+  if (!base || !family) return base;
+  return `${base}；画风：${ART_RECIPE_SHORT_NAMES[family]}。`;
+}
 
 export interface FastBriefBarOptions {
   readonly container: HTMLElement | null;
-  readonly desktop: Pick<PressMakeDesktopBridge, "planFastFirstPlayable">;
+  readonly desktop?: Pick<PressMakeDesktopBridge, "planFastFirstPlayable">;
   readonly inputEl?: HTMLInputElement | HTMLTextAreaElement | null;
   readonly debounceMs?: number;
-  readonly onSelectRecipeFamily?: (family: ArtRecipeFamilyId) => void;
+  readonly placement?: "composer" | "welcome";
+  readonly onSelectRecipeFamily?: (family: ArtRecipeFamilyId | null) => void;
   readonly onPlanReady?: (plan: FastFirstPlayablePlanResponse) => void;
 }
 
 /**
- * Pure protocol-level deterministic fallback used when the desktop bridge does not expose
- * `planFastFirstPlayable` (e.g. legacy mock fixtures or isolated renderer unit tests).
+ * Pure protocol-level deterministic helper kept for silent director planning.
  */
 export function buildLocalFallbackFastPlan(
   rawPrompt: string,
@@ -98,7 +123,7 @@ export function buildLocalFallbackFastPlan(
     laneReason:
       packs.length > 0
         ? "匹配内置高质感能力包，直接组合进入快速首玩。"
-        : "识别为原创自研规则，直接按受控行为模块进入快速首玩。",
+        : "直接按受控行为模块进入快速首玩。",
     matchedCapabilityPacks: packs,
     capabilityModules: [],
     artRecipeFamily: recipe.family,
@@ -121,7 +146,7 @@ export function buildLocalFallbackFastPlan(
         hasDeferredExplicitScope: isDeferredScope && deferredIds.length > 0,
         firstPlayableDeliverables: [
           "核心玩法可玩闭环",
-          `统一视觉家族：${ART_RECIPE_SHORT_NAMES[recipe.family]}`,
+          `画风：${ART_RECIPE_SHORT_NAMES[recipe.family]}`,
         ],
         deferredPhases:
           isDeferredScope && deferredIds.length > 0
@@ -148,296 +173,263 @@ export function buildLocalFallbackFastPlan(
   };
 }
 
+/**
+ * Calm, fixed-height Art Style light pill selector.
+ * Renders once on mount with zero keystroke DOM rebuilds, zero height jumps, and zero engineering jargon.
+ */
 export class FastBriefBarController {
-  private lastPlan: FastFirstPlayablePlanResponse | null = null;
   private selectedRecipeOverride: ArtRecipeFamilyId | null = null;
-  private lastPrompt = "";
-  private debounceTimer: ReturnType<typeof setTimeout> | null = null;
-  private reqSeq = 0;
-  private scopeExpanded = false;
-  private readonly inputHandler: (() => void) | null = null;
-  private readonly blurOrResetHandler: (() => void) | null = null;
+  private menuOpen = false;
+  private wrapEl: HTMLElement | null = null;
+  private triggerBtn: HTMLButtonElement | null = null;
+  private triggerDot: HTMLElement | null = null;
+  private triggerLabel: HTMLElement | null = null;
+  private menuEl: HTMLElement | null = null;
+  private readonly optionButtons = new Map<string, HTMLButtonElement>();
+  private readonly onDocumentPointerDown: (ev: Event) => void;
+  private readonly onDocumentKeyDown: (ev: Event) => void;
+  private docListenersAttached = false;
 
   constructor(private readonly opts: FastBriefBarOptions) {
-    if (opts.inputEl) {
-      this.inputHandler = () => {
-        const text = opts.inputEl?.value ?? "";
-        this.scheduleUpdate(text);
-      };
-      this.blurOrResetHandler = () => {
-        if ((opts.inputEl?.value ?? "").trim().length < 3) {
-          this.clear();
-        }
-      };
-      opts.inputEl.addEventListener("input", this.inputHandler);
-      opts.inputEl.addEventListener("change", this.blurOrResetHandler);
-    }
-  }
-
-  syncWithInput(): void {
-    if (!this.opts.inputEl) return;
-    if (this.opts.inputEl.value.trim().length < 3) {
-      this.clear();
-    }
-  }
-
-  getLastPlan(): FastFirstPlayablePlanResponse | null {
-    return this.lastPlan;
+    this.onDocumentPointerDown = (ev: Event) => {
+      if (!this.menuOpen) return;
+      const target = (ev as { target?: Node | null }).target ?? null;
+      const root = this.opts.container;
+      if (root && target && typeof root.contains === "function" && root.contains(target)) {
+        return;
+      }
+      this.setMenuOpen(false);
+    };
+    this.onDocumentKeyDown = (ev: Event) => {
+      if (!this.menuOpen) return;
+      if ((ev as KeyboardEvent).key === "Escape") {
+        (ev as KeyboardEvent).preventDefault?.();
+        this.setMenuOpen(false);
+        this.triggerBtn?.focus?.();
+      }
+    };
+    this.mount();
   }
 
   getSelectedRecipeFamily(): ArtRecipeFamilyId | null {
-    return this.selectedRecipeOverride ?? this.lastPlan?.artRecipeFamily ?? null;
+    return this.selectedRecipeOverride;
+  }
+
+  isMenuOpen(): boolean {
+    return this.menuOpen;
+  }
+
+  decoratePrompt(rawPrompt: string): string {
+    return applyArtRecipePreferenceToPrompt(rawPrompt, this.selectedRecipeOverride);
+  }
+
+  syncWithInput(): void {
+    // Intentionally a no-op during typing so keystrokes & IME composition cause zero layout shifts or flicker.
+  }
+
+  setMenuOpen(open: boolean): void {
+    if (this.menuOpen === open) return;
+    this.menuOpen = open;
+    this.menuEl?.classList.toggle("hidden", !open);
+    this.triggerBtn?.classList.toggle("open", open);
+    this.triggerBtn?.setAttribute("aria-expanded", String(open));
+  }
+
+  selectRecipeFamily(family: ArtRecipeFamilyId | null): void {
+    this.selectedRecipeOverride = family;
+    this.syncTriggerAndOptions();
+    this.setMenuOpen(false);
+    this.opts.onSelectRecipeFamily?.(family);
   }
 
   clear(): void {
-    if (this.debounceTimer) {
-      clearTimeout(this.debounceTimer);
-      this.debounceTimer = null;
-    }
-    this.reqSeq += 1;
-    this.lastPrompt = "";
-    this.lastPlan = null;
     this.selectedRecipeOverride = null;
-    this.scopeExpanded = false;
-    const root = this.opts.container;
-    if (root) {
-      root.classList.add("hidden");
-      root.replaceChildren();
-    }
+    this.syncTriggerAndOptions();
+    this.setMenuOpen(false);
   }
 
   dispose(): void {
-    this.clear();
-    if (this.opts.inputEl && this.inputHandler) {
-      this.opts.inputEl.removeEventListener("input", this.inputHandler);
+    this.setMenuOpen(false);
+    if (this.docListenersAttached && typeof document !== "undefined" && typeof document.removeEventListener === "function") {
+      document.removeEventListener("pointerdown", this.onDocumentPointerDown);
+      document.removeEventListener("keydown", this.onDocumentKeyDown);
+      this.docListenersAttached = false;
     }
-    if (this.opts.inputEl && this.blurOrResetHandler) {
-      this.opts.inputEl.removeEventListener("change", this.blurOrResetHandler);
-    }
+    this.optionButtons.clear();
+    this.wrapEl = null;
+    this.triggerBtn = null;
+    this.triggerDot = null;
+    this.triggerLabel = null;
+    this.menuEl = null;
+    this.opts.container?.replaceChildren();
   }
 
-  scheduleUpdate(rawPrompt: string): void {
-    if (this.debounceTimer) clearTimeout(this.debounceTimer);
-    const trimmed = rawPrompt.trim();
-    if (trimmed.length < 3) {
-      this.clear();
-      return;
-    }
-    this.reqSeq += 1;
-    if (trimmed !== this.lastPrompt) {
-      this.lastPlan = null;
-      this.opts.container?.classList.add("hidden");
-    }
-    const delay = this.opts.debounceMs ?? 120;
-    this.debounceTimer = setTimeout(() => {
-      this.debounceTimer = null;
-      const liveText = this.opts.inputEl ? this.opts.inputEl.value.trim() : trimmed;
-      if (liveText.length < 3) {
-        this.clear();
-        return;
-      }
-      void this.updateForPrompt(liveText);
-    }, delay);
-  }
-
-  async updateForPrompt(rawPrompt: string): Promise<FastFirstPlayablePlanResponse | null> {
-    const trimmed = rawPrompt.trim();
-    if (trimmed.length < 3) {
-      this.clear();
-      return null;
-    }
-    if (this.opts.inputEl && this.opts.inputEl.value.trim() !== trimmed) return null;
-    if (trimmed !== this.lastPrompt) {
-      this.lastPrompt = trimmed;
-    }
-    const seq = ++this.reqSeq;
-    let plan: FastFirstPlayablePlanResponse;
-    try {
-      if (typeof this.opts.desktop.planFastFirstPlayable === "function") {
-        plan = await this.opts.desktop.planFastFirstPlayable({
-          prompt: trimmed,
-          ...(this.selectedRecipeOverride
-            ? { preferredArtRecipeFamily: this.selectedRecipeOverride }
-            : {}),
-        });
-      } else {
-        plan = buildLocalFallbackFastPlan(trimmed, this.selectedRecipeOverride ?? undefined);
-      }
-    } catch {
-      plan = buildLocalFallbackFastPlan(trimmed, this.selectedRecipeOverride ?? undefined);
-    }
-    if (seq !== this.reqSeq || (this.opts.inputEl && this.opts.inputEl.value.trim() !== trimmed)) return null;
-    this.lastPlan = plan;
-    this.render(plan);
-    this.opts.onPlanReady?.(plan);
-    return plan;
-  }
-
-  selectRecipeFamily(family: ArtRecipeFamilyId): void {
-    this.selectedRecipeOverride = family;
-    this.opts.onSelectRecipeFamily?.(family);
-    const prompt = this.opts.inputEl?.value.trim() ?? this.lastPrompt;
-    if (prompt.length >= 3) {
-      void this.updateForPrompt(prompt);
-    } else if (this.lastPlan) {
-      const recipe = ART_RECIPE_PRESETS[family];
-      this.lastPlan = { ...this.lastPlan, artRecipeFamily: family, artRecipe: recipe };
-      this.render(this.lastPlan);
-    }
-  }
-
-  private render(plan: FastFirstPlayablePlanResponse): void {
+  private mount(): void {
     const root = this.opts.container;
     if (!root) return;
     root.classList.remove("hidden");
     root.replaceChildren();
+    this.optionButtons.clear();
 
-    const bar = document.createElement("div");
-    bar.className = "pm-fast-brief-inner";
-    bar.dataset.creationLane = plan.creationLane;
-    bar.dataset.artRecipeFamily = plan.artRecipeFamily;
+    const wrap = document.createElement("div");
+    wrap.className = `pm-art-pill-wrap${this.opts.placement === "welcome" ? " is-welcome" : " is-composer"}`;
+    wrap.dataset.artRecipeFamily = "auto";
+    this.wrapEl = wrap;
 
-    const topRow = document.createElement("div");
-    topRow.className = "pm-fast-brief-row";
+    const trigger = document.createElement("button");
+    trigger.type = "button";
+    trigger.className = "pm-art-pill-btn";
+    trigger.dataset.artPillTrigger = "true";
+    trigger.setAttribute("aria-haspopup", "menu");
+    trigger.setAttribute("aria-expanded", "false");
+    trigger.title = "选择创作画风（默认按玩法自动匹配）";
 
-    // Lane + capability pack badge
-    const laneWrap = document.createElement("div");
-    laneWrap.className = "pm-fast-brief-badges";
+    const dot = document.createElement("span");
+    dot.className = "pm-swatch-dot pm-art-pill-dot hidden";
+    dot.setAttribute("aria-hidden", "true");
 
-    const laneChip = document.createElement("span");
-    laneChip.className = "pm-studio-pill pm-studio-pill-lane";
-    laneChip.textContent = CREATION_LANE_LABELS[plan.creationLane];
-    laneChip.title = plan.laneReason;
-    laneWrap.appendChild(laneChip);
+    const label = document.createElement("span");
+    label.className = "pm-art-pill-label";
+    label.textContent = "画风：自动";
 
-    for (const packId of plan.matchedCapabilityPacks) {
-      const packChip = document.createElement("span");
-      packChip.className = "pm-studio-pill pm-studio-pill-pack";
-      packChip.textContent = CAPABILITY_PACK_LABELS[packId] ?? packId;
-      laneWrap.appendChild(packChip);
-    }
+    const caret = document.createElement("span");
+    caret.className = "pm-art-pill-caret";
+    caret.setAttribute("aria-hidden", "true");
+    caret.textContent = "▾";
 
-    const reqCount = plan.intentRecord.explicitRequirements.length;
-    const deferredCount = plan.intentRecord.explicitRequirements.filter(
-      (r) => !r.deliveredInFirstPlayable,
-    ).length;
-    const reqChip = document.createElement("span");
-    reqChip.className = "pm-studio-pill pm-studio-pill-req";
-    reqChip.dataset.explicitCount = String(reqCount);
-    reqChip.textContent =
-      deferredCount > 0
-        ? `识别 ${reqCount} 条需求（建议 ${deferredCount} 条后续扩展）`
-        : `识别 ${reqCount} 条显式需求`;
-    laneWrap.appendChild(reqChip);
-
-    topRow.appendChild(laneWrap);
-
-    // Inline 4-family quick art recipe picker (zero modal questionnaires)
-    const familyGroup = document.createElement("div");
-    familyGroup.className = "pm-fast-brief-families";
-    familyGroup.setAttribute("role", "radiogroup");
-    familyGroup.setAttribute("aria-label", "快速微调视觉家族");
-
-    for (const familyId of ART_RECIPE_FAMILY_IDS) {
-      const preset = ART_RECIPE_PRESETS[familyId];
-      const active = plan.artRecipeFamily === familyId;
-      const btn = document.createElement("button");
-      btn.type = "button";
-      btn.className = `pm-fast-brief-family-chip${active ? " is-active" : ""}`;
-      btn.dataset.briefRecipe = familyId;
-      btn.setAttribute("aria-pressed", String(active));
-      btn.title = `${ART_RECIPE_SHORT_NAMES[familyId]}：${preset.summary}`;
-
-      const dot = document.createElement("span");
-      dot.className = "pm-swatch-dot";
-      dot.style.background = `linear-gradient(135deg, ${preset.palette.primary}, ${preset.palette.accent})`;
-      const label = document.createElement("span");
-      label.textContent = ART_RECIPE_SHORT_NAMES[familyId];
-      btn.append(dot, label);
-      btn.addEventListener("click", () => this.selectRecipeFamily(familyId));
-      familyGroup.appendChild(btn);
-    }
-
-    topRow.appendChild(familyGroup);
-    bar.appendChild(topRow);
-
-    // Collapsible First-Playable Scope vs Follow-up Expansion
-    const details = document.createElement("details");
-    details.className = "pm-fast-brief-scope";
-    details.open = this.scopeExpanded;
-    details.addEventListener("toggle", () => {
-      this.scopeExpanded = details.open;
+    trigger.append(dot, label, caret);
+    trigger.addEventListener("click", (ev) => {
+      ev?.stopPropagation?.();
+      this.setMenuOpen(!this.menuOpen);
     });
 
-    const summary = document.createElement("summary");
-    summary.className = "pm-fast-brief-scope-summary";
-    const summaryLeft = document.createElement("span");
-    summaryLeft.textContent = plan.intentRecord.stagedDelivery.hasDeferredExplicitScope
-      ? "首版范围 vs 后续扩展（含分阶段保留需求）"
-      : "首版范围 vs 后续扩展";
-    const summaryRight = document.createElement("span");
-    summaryRight.className = "pm-fast-brief-async-tag";
-    summaryRight.textContent = "创作前规划";
-    summary.append(summaryLeft, summaryRight);
-    details.appendChild(summary);
+    const menu = document.createElement("div");
+    menu.className = "pm-art-pill-menu hidden";
+    menu.setAttribute("role", "menu");
+    menu.setAttribute("aria-label", "选择画风");
 
-    const scopeBody = document.createElement("div");
-    scopeBody.className = "pm-fast-brief-scope-body";
+    // 1. Auto option
+    const autoBtn = document.createElement("button");
+    autoBtn.type = "button";
+    autoBtn.className = "pm-art-pill-option is-active";
+    autoBtn.dataset.briefRecipe = "auto";
+    autoBtn.setAttribute("role", "menuitemradio");
+    autoBtn.setAttribute("aria-checked", "true");
 
-    const firstCol = document.createElement("div");
-    firstCol.className = "pm-fast-brief-col";
-    const firstTitle = document.createElement("strong");
-    firstTitle.textContent = "建议首版范围";
-    const firstDesc = document.createElement("p");
-    firstDesc.textContent = plan.intentRecord.firstPlayableScope.summary;
-    const reqList = document.createElement("ul");
-    reqList.className = "pm-fast-brief-list";
-    for (const req of plan.intentRecord.explicitRequirements.slice(0, 6)) {
-      const li = document.createElement("li");
-      const tag = document.createElement("span");
-      tag.className = req.deliveredInFirstPlayable
-        ? "pm-brief-tag is-first"
-        : "pm-brief-tag is-deferred";
-      tag.textContent = req.deliveredInFirstPlayable ? "首版" : "后续阶段";
-      const txt = document.createElement("span");
-      txt.textContent = req.text;
-      li.append(tag, txt);
-      reqList.appendChild(li);
-    }
-    firstCol.append(firstTitle, firstDesc, reqList);
+    const autoIcon = document.createElement("span");
+    autoIcon.className = "pm-art-pill-auto-icon";
+    autoIcon.setAttribute("aria-hidden", "true");
+    autoIcon.textContent = "✦";
 
-    const nextCol = document.createElement("div");
-    nextCol.className = "pm-fast-brief-col";
-    const nextTitle = document.createElement("strong");
-    nextTitle.textContent = "后续扩展与异步补全";
-    const nextList = document.createElement("ul");
-    nextList.className = "pm-fast-brief-list";
-    if (plan.intentRecord.stagedDelivery.deferredPhases.length > 0) {
-      for (const phase of plan.intentRecord.stagedDelivery.deferredPhases) {
-        const li = document.createElement("li");
-        li.textContent = `阶段 ${phase.phase}：${phase.title}`;
-        nextList.appendChild(li);
+    const autoMeta = document.createElement("span");
+    autoMeta.className = "pm-art-pill-option-meta";
+    const autoTitle = document.createElement("strong");
+    autoTitle.textContent = "自动匹配";
+    const autoDesc = document.createElement("span");
+    autoDesc.textContent = "按玩法自动决定画风";
+    autoMeta.append(autoTitle, autoDesc);
+
+    const autoCheck = document.createElement("span");
+    autoCheck.className = "pm-art-pill-check";
+    autoCheck.setAttribute("aria-hidden", "true");
+    autoCheck.textContent = "✓";
+
+    autoBtn.append(autoIcon, autoMeta, autoCheck);
+    autoBtn.addEventListener("click", (ev) => {
+      ev?.stopPropagation?.();
+      this.selectRecipeFamily(null);
+    });
+    this.optionButtons.set("auto", autoBtn);
+    menu.appendChild(autoBtn);
+
+    // 2. Four curated plain-language art styles with 3 color swatches each
+    for (const familyId of ART_RECIPE_FAMILY_IDS) {
+      const preset = ART_RECIPE_PRESETS[familyId];
+      const copy = ART_RECIPE_UI_COPY[familyId];
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "pm-art-pill-option";
+      btn.dataset.briefRecipe = familyId;
+      btn.setAttribute("role", "menuitemradio");
+      btn.setAttribute("aria-checked", "false");
+
+      const swatches = document.createElement("span");
+      swatches.className = "pm-art-pill-swatches";
+      swatches.setAttribute("aria-hidden", "true");
+      for (const hex of [preset.palette.primary, preset.palette.secondary, preset.palette.accent]) {
+        const sw = document.createElement("span");
+        sw.className = "pm-swatch-dot";
+        sw.style.backgroundColor = hex;
+        sw.dataset.hex = hex;
+        swatches.appendChild(sw);
       }
-    } else if (plan.intentRecord.followUpSuggestions.length > 0) {
-      for (const item of plan.intentRecord.followUpSuggestions.slice(0, 3)) {
-        const li = document.createElement("li");
-        li.textContent = item;
-        nextList.appendChild(li);
-      }
-    } else {
-      const li = document.createElement("li");
-      li.textContent = "首玩可玩后可在不破坏主循环的前提下继续扩展关卡与细节素材。";
-      nextList.appendChild(li);
-    }
-    const asyncNote = document.createElement("p");
-    asyncNote.className = "pm-studio-muted";
-    asyncNote.textContent = plan.deferredAsyncDoc.reason;
-    nextCol.append(nextTitle, nextList, asyncNote);
 
-    scopeBody.append(firstCol, nextCol);
-    details.appendChild(scopeBody);
-    bar.appendChild(details);
-    root.appendChild(bar);
+      const meta = document.createElement("span");
+      meta.className = "pm-art-pill-option-meta";
+      const name = document.createElement("strong");
+      name.textContent = copy.shortName;
+      const desc = document.createElement("span");
+      desc.textContent = copy.description;
+      meta.append(name, desc);
+
+      const check = document.createElement("span");
+      check.className = "pm-art-pill-check";
+      check.setAttribute("aria-hidden", "true");
+      check.textContent = "✓";
+
+      btn.append(swatches, meta, check);
+      btn.addEventListener("click", (ev) => {
+        ev?.stopPropagation?.();
+        this.selectRecipeFamily(familyId);
+      });
+      this.optionButtons.set(familyId, btn);
+      menu.appendChild(btn);
+    }
+
+    wrap.append(trigger, menu);
+    root.appendChild(wrap);
+
+    this.triggerBtn = trigger;
+    this.triggerDot = dot;
+    this.triggerLabel = label;
+    this.menuEl = menu;
+
+    if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+      document.addEventListener("pointerdown", this.onDocumentPointerDown);
+      document.addEventListener("keydown", this.onDocumentKeyDown);
+      this.docListenersAttached = true;
+    }
+
+    this.syncTriggerAndOptions();
+  }
+
+  private syncTriggerAndOptions(): void {
+    const selected = this.selectedRecipeOverride;
+    if (this.wrapEl) {
+      this.wrapEl.dataset.artRecipeFamily = selected ?? "auto";
+    }
+    if (this.triggerBtn) {
+      this.triggerBtn.classList.toggle("is-selected", selected !== null);
+    }
+    if (this.triggerDot) {
+      if (selected) {
+        const preset = ART_RECIPE_PRESETS[selected];
+        this.triggerDot.classList.remove("hidden");
+        this.triggerDot.style.background = `linear-gradient(135deg, ${preset.palette.primary}, ${preset.palette.accent})`;
+      } else {
+        this.triggerDot.classList.add("hidden");
+        this.triggerDot.style.background = "";
+      }
+    }
+    if (this.triggerLabel) {
+      this.triggerLabel.textContent = selected ? `画风：${ART_RECIPE_SHORT_NAMES[selected]}` : "画风：自动";
+    }
+    const activeKey = selected ?? "auto";
+    for (const [key, btn] of this.optionButtons) {
+      const active = key === activeKey;
+      btn.classList.toggle("is-active", active);
+      btn.setAttribute("aria-checked", String(active));
+    }
   }
 }
 

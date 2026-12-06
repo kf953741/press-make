@@ -1,7 +1,8 @@
-import {createFixedStepPresentation,lerpPresentationAngle,lerpPresentationValue,samplePlaytestSimulationTick} from "@pressmake/game-sdk";
+import {createFixedStepPresentation,createStageDirectEditBridge,lerpPresentationAngle,lerpPresentationValue,samplePlaytestSimulationTick} from "@pressmake/game-sdk";
 import * as T from "three";
 import { loadKartFleetRacer } from "@pressmake/three-runtime/kart-fleet-art";
 import { ContactBus } from "@pressmake/three-runtime";
+import { bindSceneLiveArtRecipe } from "@pressmake/three-runtime/live-art-recipe";
 import { createWorldPresentation } from "@pressmake/three-runtime/world-presentation";
 import { createTerrainSurface } from "@pressmake/three-runtime/terrain-surface";
 import { createPathSurface } from "@pressmake/three-runtime/path-surface";
@@ -393,6 +394,74 @@ async function mount(renderer:T.WebGLRenderer){
     l=Math.max(0,l);t=Math.max(0,t);r=Math.min(1,r);b=Math.min(1,b);
     if(r>l&&b>t) return {x:l,y:t,w:r-l,h:b-t};
   }
+  const liveArt = bindSceneLiveArtRecipe({
+    scene,
+    renderer,
+    world,
+    tintMaterials: true,
+  });
+  function getSceneObjects() {
+    return [
+      ...fleet.map((f,i)=>({sceneId,objectId:f.id,kind:i===0?"player":"rival",label:f.name,screenBounds:bounds(actors[i].root,i)})),
+      {sceneId,objectId:"finish-line",kind:"finish",label:"起点 / 终点",screenBounds:bounds(finish)},
+    ];
+  }
+  function getProjectionObjects() {
+    return [...getSceneObjects(), liveArt.getDescriptor(sceneId)];
+  }
+  const stageBridge = createStageDirectEditBridge({
+    getObjects: () => getProjectionObjects(),
+    tuningSpecs: [],
+    getTuning: () => ({}),
+    onLiveObjectPatch: (objectId, patch, meta) => {
+      const res = liveArt.applyObjectPatch(objectId, patch, {
+        ...(meta.documentRevision !== undefined ? { documentRevision: meta.documentRevision } : {}),
+        ...(meta.operationId ? { operationId: meta.operationId } : {}),
+        applyPolicy: meta.applyPolicy,
+      });
+      if (!res) {
+        return {
+          ok: false,
+          appliedRevision: meta.documentRevision ?? 0,
+          applyPolicy: meta.applyPolicy,
+          error: `Unsupported object patch target "${objectId}"`,
+        };
+      }
+      return {
+        ok: res.ok,
+        appliedRevision: res.appliedRevision,
+        applyPolicy: res.applyPolicy,
+        props: res.props,
+        ...(res.error ? { error: res.error } : {}),
+      };
+    },
+    onRestart: () => {
+      reset();
+    },
+    clearInputs: clearInput,
+    suspendAudio: () => {
+      audio.updateContinuous({speed:0,carveIntensity:0,grounded:true,boosting:false,surface:"asphalt"});
+    },
+    getStateSummary: () => ({
+      sceneId,
+      seed,
+      phase,
+      tick: activeTick,
+      score: Math.round(player.lapProgress * 1000),
+      ringsPassed: player.checkpointIndex,
+      totalRings: 4,
+      hull: 1,
+      maxHull: 1,
+      boostCharge: Math.min(1, (player.nitroSlots + player.nitroGauge) / 2),
+    }),
+    isReady: () => true,
+  });
+  const cleanupBridge = stageBridge.mountPreviewBridge();
+  window.addEventListener("pagehide", (event) => {
+    if (event.persisted) return;
+    cleanupBridge();
+    liveArt.dispose();
+  });
   Object.assign(window,{__PRESSMAKE__:{getSnapshot(){
     const w=world.getTelemetry();
     return {schemaVersion:1,sceneId,seed,phase,tick:activeTick,
@@ -407,8 +476,29 @@ async function mount(renderer:T.WebGLRenderer){
         turn:displayedTurn,contactEventsCount:contacts,articulatedWheels:hero.getHeroInfo().articulatedWheels,
         surfaceTrailPoints:effects.getStats().skidPoints,...audio.getTelemetry()},
       recentEvents:[...recentEvents],
-      objects:[...fleet.map((f,i)=>({sceneId,objectId:f.id,kind:i===0?"player":"rival",label:f.name,screenBounds:bounds(actors[i].root,i)})),
-        {sceneId,objectId:"finish-line",kind:"finish",label:"起点 / 终点",screenBounds:bounds(finish)}],
+      objects:getSceneObjects(),
+    };
+  },
+  getProjectionObjects,
+  applyObjectPatch(objectId: string, patch: Record<string, unknown>, meta?: { documentRevision?: number; operationId?: string; applyPolicy?: "live" | "next_restart" }) {
+    return liveArt.applyObjectPatch(objectId, patch, meta) ?? {
+      ok: false,
+      objectId,
+      appliedKeys: [],
+      rejectedKeys: Object.keys(patch ?? {}),
+      props: {},
+      appliedRevision: meta?.documentRevision ?? 0,
+      applyPolicy: meta?.applyPolicy ?? "live",
+      error: `Unknown object "${objectId}"`,
+      ack: {
+        ok: false,
+        ...(meta?.operationId ? { operationId: meta.operationId } : {}),
+        appliedRevision: meta?.documentRevision ?? 0,
+        entityId: objectId,
+        appliedProps: {},
+        applyPolicy: meta?.applyPolicy ?? "live",
+        error: `Unknown object "${objectId}"`,
+      },
     };
   }}});
   (document.getElementById("btn-start") as HTMLButtonElement).disabled=false;

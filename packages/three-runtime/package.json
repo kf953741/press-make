@@ -131,6 +131,10 @@
       "types": "./dist/look-spec-adapter.d.ts",
       "import": "./dist/look-spec-adapter.js"
     },
+    "./live-art-recipe": {
+      "types": "./dist/live-art-recipe.d.ts",
+      "import": "./dist/live-art-recipe.js"
+    },
     "./original-game": {
       "types": "./dist/original-game.d.ts",
       "import": "./dist/original-game.js"

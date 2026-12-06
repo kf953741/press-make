@@ -1720,13 +1720,14 @@ ${reason}`, 5400);
         cancelOriginalPreparation();
         return;
       }
-      const idea = dom.inpWelcomeHeroIdea?.value.trim() ?? "";
-      if (!idea) {
+      const rawIdea = dom.inpWelcomeHeroIdea?.value.trim() ?? "";
+      if (!rawIdea) {
         dom.inpWelcomeHeroIdea?.focus();
         shell.showToast("先用一句话描述你想做的游戏，或点击下方精选模板立即试玩！", 2800);
         return;
       }
       if (shell.isAnyWriteRunning() || projectState.projectSwitching) return;
+      const idea = shell.decorateWelcomePrompt ? shell.decorateWelcomePrompt(rawIdea) : rawIdea;
       const route = resolvePromptStart(idea);
       let prepared: { id: string; engineId: typeof route.engineId; title?: string } | undefined;
       if (route.skeletonId === "blank" && context.settings.isAiReady() && desktop.enhancePrompt) {
@@ -1738,7 +1739,7 @@ ${reason}`, 5400);
         try {
           const preparation = await desktop.enhancePrompt({ prompt: idea, scope: "prepare-original", requestId });
           if (pendingOriginalRequest !== requestId || projectState.snapshot?.projectSessionId !== startingSession ||
-              dom.inpWelcomeHeroIdea?.value.trim() !== idea || shell.isAnyWriteRunning() || projectState.projectSwitching) return;
+              dom.inpWelcomeHeroIdea?.value.trim() !== rawIdea || shell.isAnyWriteRunning() || projectState.projectSwitching) return;
           if (!preparation.preparationId || !preparation.engineId) throw new Error("游戏方案未准备完成");
           prepared = {
             id: preparation.preparationId,
@@ -1780,6 +1781,7 @@ ${reason}`, 5400);
           autoBootstrapV1: false,
         });
         if (dom.inpWelcomeHeroIdea) dom.inpWelcomeHeroIdea.value = "";
+        shell.clearWelcomePromptStyle?.();
         projectState.projectSwitching = false;
         await activateNewProjectSnapshot(snap, idea);
         if (skeletonId !== "blank" || !context.settings.isAiReady()) {

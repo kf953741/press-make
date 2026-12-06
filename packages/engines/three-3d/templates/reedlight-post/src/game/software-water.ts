@@ -1,4 +1,5 @@
 import * as T from "three";
+import type { BoundArtRecipe } from "@pressmake/three-runtime/look-spec-adapter";
 import { FIELD_UV, createBathymetry } from "./bathymetry.ts";
 import { WATER_CENTER, WATER_LEVEL, inWater } from "./river.ts";
 import type { Pose } from "./state.ts";
@@ -81,6 +82,9 @@ export class SoftwareRiverSurface {
       }
     `,
   }));
+  private readonly baseShallow = new T.Color("#57afad");
+  private readonly baseDeep = new T.Color("#246f98");
+  private readonly baseSand = new T.Color("#caba8c");
   private nextRipple = 0;
 
   constructor(private readonly renderer: T.WebGLRenderer, scene: T.Scene) {
@@ -94,6 +98,25 @@ export class SoftwareRiverSurface {
     this.uniforms.time.value = 0;
     this.nextRipple = 0;
     for (const ripple of this.ripples) ripple.z = -10;
+  }
+
+  setArtRecipePalette(recipe: BoundArtRecipe | null): void {
+    if (!recipe) {
+      this.uniforms.shallow.value.copy(this.baseShallow);
+      this.uniforms.deep.value.copy(this.baseDeep);
+      this.uniforms.sand.value.copy(this.baseSand);
+      return;
+    }
+    const isNoir = recipe.family === "atmospheric-twilight-noir";
+    this.uniforms.shallow.value
+      .copy(this.baseShallow)
+      .lerp(new T.Color(recipe.palette.skyHorizon), isNoir ? 0.58 : 0.36);
+    this.uniforms.deep.value
+      .copy(this.baseDeep)
+      .lerp(new T.Color(isNoir ? recipe.palette.skyZenith : recipe.palette.shadowTint), isNoir ? 0.62 : 0.38);
+    this.uniforms.sand.value
+      .copy(this.baseSand)
+      .lerp(new T.Color(recipe.palette.surfaceBase), isNoir ? 0.55 : 0.34);
   }
 
   disturb(x: number, z: number, strength: number, radius: number, visibleRing = false): void {

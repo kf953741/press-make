@@ -1,4 +1,11 @@
 import * as THREE from "three";
+import {
+  bindSceneLiveArtRecipe,
+  type LiveArtRecipeBinding,
+  type LiveArtRecipeDescriptor,
+  type LiveArtRecipePatchResponse,
+} from "@pressmake/three-runtime/live-art-recipe";
+import type { BoundArtRecipe } from "@pressmake/three-runtime/look-spec-adapter";
 import type { SkywardDriftSim, SimEvent, SimInput } from "./sim.js";
 
 export interface ProjectedObject {
@@ -7,9 +14,11 @@ export interface ProjectedObject {
   parentId?: string;
   worldPos?: { x: number; y: number; z: number };
   visible?: boolean;
-  props?: Record<string, string | number | boolean>;
+  pickable?: boolean;
+  editableProps?: LiveArtRecipeDescriptor["editableProps"];
+  props?: Record<string, string | number | boolean | null>;
   label: string;
-  kind: "scene" | "player" | "goal" | "hazard" | "collectible" | "prop";
+  kind: "scene" | "player" | "goal" | "hazard" | "collectible" | "prop" | "art_recipe";
   screenBounds?: { x: number; y: number; w: number; h: number };
 }
 
@@ -53,6 +62,8 @@ export class SkywardThreeScene {
   private beaconGroup!: THREE.Group;
 
   private selectedObjectId: string | null = null;
+  private activeArtRecipe: BoundArtRecipe | null = null;
+  private liveArt!: LiveArtRecipeBinding;
   private heroTextureLoaded = false;
   private ready = false;
   private accumSec = 0;
@@ -255,6 +266,15 @@ export class SkywardThreeScene {
       object3d: this.beaconGroup,
       radius: 3.5,
     });
+
+    this.liveArt = bindSceneLiveArtRecipe({
+      scene: this.scene,
+      renderer: this.renderer,
+      tintMaterials: true,
+      onApply: (recipe) => {
+        this.activeArtRecipe = recipe;
+      },
+    });
   }
 
   private handleResize(): void {
@@ -344,9 +364,15 @@ export class SkywardThreeScene {
     const h = canvas.height;
 
     const grad = ctx.createLinearGradient(0, 0, 0, h);
-    grad.addColorStop(0, "#1d4e89");
-    grad.addColorStop(0.58, "#3a86ff");
-    grad.addColorStop(1, "#bde0fe");
+    if (this.activeArtRecipe) {
+      grad.addColorStop(0, this.activeArtRecipe.palette.skyZenith);
+      grad.addColorStop(0.62, this.activeArtRecipe.palette.skyHorizon);
+      grad.addColorStop(1, this.activeArtRecipe.palette.fogColor);
+    } else {
+      grad.addColorStop(0, "#1d4e89");
+      grad.addColorStop(0.58, "#3a86ff");
+      grad.addColorStop(1, "#bde0fe");
+    }
     ctx.fillStyle = grad;
     ctx.fillRect(0, 0, w, h);
 
@@ -463,7 +489,7 @@ export class SkywardThreeScene {
     }];
     const passed = new Set(this.sim.state.passedRingIds);
     const world = new THREE.Vector3();
-    for (const entry of this.pickables.slice(0, 127)) {
+    for (const entry of this.pickables.slice(0, 126)) {
       entry.object3d.getWorldPosition(world);
       const proj = this.projectPoint(world);
       const halfNorm = Math.min(0.22, Math.max(0.03, (entry.radius * 0.85) / proj.depth));
@@ -486,7 +512,16 @@ export class SkywardThreeScene {
         } } : {}),
       });
     }
+    out.push({ ...this.liveArt.getDescriptor(sceneId), sceneId });
     return out;
+  }
+
+  applyObjectPatch(
+    objectId: string,
+    patch: Readonly<Record<string, unknown>>,
+    meta?: { documentRevision?: number; operationId?: string; applyPolicy?: "live" | "next_restart" },
+  ): LiveArtRecipePatchResponse | null {
+    return this.liveArt.applyObjectPatch(objectId, patch, meta);
   }
 
   /**
@@ -532,6 +567,7 @@ export class SkywardThreeScene {
 
   dispose(): void {
     window.cancelAnimationFrame(this.rafId);
+    this.liveArt?.dispose();
     this.renderer?.dispose();
   }
 }

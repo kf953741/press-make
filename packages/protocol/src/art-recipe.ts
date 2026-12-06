@@ -874,6 +874,13 @@ export function projectArtRecipeToRuntimeBinding(recipe: ArtRecipe): ProjectedRu
   };
 }
 
+const EXPLICIT_STYLE_PREF_PATTERNS: ReadonlyArray<readonly [ArtRecipeFamilyId, RegExp]> = [
+  ["sunlit-craft-ceramic", /(?:画风|视觉偏好)[：:]\s*(?:温暖粘土|温润陶艺手作)/u],
+  ["kinetic-arcade-coastal", /(?:画风|视觉偏好)[：:]\s*(?:明快卡通|明快动感街机)/u],
+  ["tactile-clockwork-diorama", /(?:画风|视觉偏好)[：:]\s*(?:精致微缩|精致微缩机关盒)/u],
+  ["atmospheric-twilight-noir", /(?:画风|视觉偏好)[：:]\s*(?:暮光氛围|氛围暮光剪影)/u],
+];
+
 const CERAMIC_CRAFT_CUE =
   /陶艺|捏陶|陶轮|瓷器|陶器|黏土|粘土|手作|雕塑|花瓶|器皿|\b(?:ceramic|pottery|clay|wheel[- ]thrown|stoneware|sculpt(?:ing)?|terracotta|kiln)\b/i;
 const CLOCKWORK_DIORAMA_CUE =
@@ -887,6 +894,11 @@ const TWILIGHT_NOIR_CUE =
  */
 export function resolveArtRecipeForPrompt(prompt: string, artDirectionHint?: string): ArtRecipe {
   const combined = `${artDirectionHint ?? ""}\n${prompt}`.trim();
+  for (const [family, pattern] of EXPLICIT_STYLE_PREF_PATTERNS) {
+    if (pattern.test(combined)) {
+      return ART_RECIPE_PRESETS[family];
+    }
+  }
   if (CERAMIC_CRAFT_CUE.test(combined)) {
     return ART_RECIPE_PRESETS["sunlit-craft-ceramic"];
   }

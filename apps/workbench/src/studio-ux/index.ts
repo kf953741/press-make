@@ -1,10 +1,9 @@
 import type { ProjectedStageObject, PressMakeDesktopBridge, StudioProjectSnapshot } from "../types.js";
-import type { ArtRecipeFamilyId } from "@pressmake/protocol";
 import type { CreatorSessionClient } from "../session/creator-session-client.js";
 import type { StageObjectInspectorPanel } from "../session/object-inspector.js";
 import type { SingleStageController } from "../stage-controller.js";
 import { createArtRecipeSwitcher, type ArtRecipeSwitcherPanel } from "./art-recipe-switcher.js";
-import { ART_RECIPE_SHORT_NAMES, createFastBriefBar, type FastBriefBarController } from "./fast-brief-bar.js";
+import { createFastBriefBar, type FastBriefBarController } from "./fast-brief-bar.js";
 import { createFeelABPanel, type FeelABPanel } from "./feel-ab-panel.js";
 import {
   createShareFeedbackPanel,
@@ -40,6 +39,10 @@ export interface StudioUxCoordinator {
   readonly artRecipeSwitcher: ArtRecipeSwitcherPanel;
   readonly feelAbPanel: FeelABPanel;
   readonly shareFeedbackPanel: ShareFeedbackPanel;
+  decorateWelcomePrompt(prompt: string): string;
+  decorateComposerPrompt(prompt: string): string;
+  clearWelcomePromptStyle(): void;
+  clearComposerPromptStyle(): void;
   syncProjectState(snap: StudioProjectSnapshot | null): void;
   renderAll(): void;
   syncEditAvailability(): void;
@@ -51,59 +54,52 @@ export function createStudioUxCoordinator(
 ): StudioUxCoordinator {
   const welcomeInput = document.getElementById("inp-welcome-hero-idea") as HTMLInputElement | null;
   const composerInputEl = document.getElementById("composer-input") as HTMLTextAreaElement | null;
-  function applyBriefPreference(input: HTMLInputElement | HTMLTextAreaElement | null, family: ArtRecipeFamilyId): void {
-    if (!input || input.disabled || input.readOnly) return;
-    const cue = "视觉偏好：";
-    const value = input.value.trim().replace(/(?:\n|；)视觉偏好：[^\n；。]+。$/, "");
-    const next = value + "；" + cue + ART_RECIPE_SHORT_NAMES[family] + "。";
-    if (input.maxLength > 0 && next.length > input.maxLength) return;
-    input.value = next;
-    input.dispatchEvent(new Event("input", { bubbles: true }));
-  }
 
   const welcomeBrief = createFastBriefBar({
     container: document.getElementById("welcome-fast-brief-bar"),
     inputEl: welcomeInput,
     desktop: opts.desktop,
-    onSelectRecipeFamily: (family) => applyBriefPreference(welcomeInput, family),
+    placement: "welcome",
   });
 
   const composerBrief = createFastBriefBar({
     container: document.getElementById("composer-fast-brief-bar"),
     inputEl: composerInputEl,
     desktop: opts.desktop,
-    onSelectRecipeFamily: (family) => applyBriefPreference(composerInputEl, family),
+    placement: "composer",
   });
 
-  const welcomeFormEl = document.getElementById("welcome-hero-form");
-  const onWelcomeSubmit = () => welcomeBrief.clear();
-  welcomeFormEl?.addEventListener("submit", onWelcomeSubmit);
-
-  const composerSendBtn = document.getElementById("btn-composer-send");
-  const onComposerSend = () => composerBrief.clear();
-  composerSendBtn?.addEventListener("click", onComposerSend);
-
   const chatNewBtn = document.getElementById("btn-chat-new");
-  chatNewBtn?.addEventListener("click", onComposerSend);
+  const onChatNew = () => composerBrief.clear();
+  chatNewBtn?.addEventListener("click", onChatNew);
 
-  const onComposerKeydown = (ev: KeyboardEvent) => {
-    if (ev.key === "Enter" && !ev.shiftKey && !ev.isComposing) {
-      queueMicrotask(() => composerBrief.syncWithInput());
-    }
-  };
-  composerInputEl?.addEventListener("keydown", onComposerKeydown);
+  const isStageBindingLive = () =>
+    Boolean(
+      opts.stage.getLastProjection()?.objects.some(
+        (object) =>
+          object.objectId === "world-art-recipe" &&
+          object.editableProps?.some((spec) => spec.key === "artRecipeId"),
+      ),
+    );
 
   const artRecipeSwitcher = createArtRecipeSwitcher({
     container: document.getElementById("stage-art-recipe-bar"),
     desktop: opts.desktop,
     creatorSession: opts.creatorSession,
     stage: opts.stage,
-    isStageBindingLive: () => Boolean(opts.stage.getLastProjection()?.objects.some((object) =>
-      object.objectId === "world-art-recipe" &&
-      object.editableProps?.some((spec) => spec.key === "artRecipeId"))),
+    isStageBindingLive,
     getProjectSnapshot: opts.getProjectSnapshot,
     onApplied: () => opts.onStatusChange(),
     ...(opts.showToast ? { showToast: opts.showToast } : {}),
+  });
+
+  let wasStageArtLive = isStageBindingLive();
+  const unsubscribeProjection = opts.stage.bridge?.onProjection?.(() => {
+    const nextLive = isStageBindingLive();
+    if (nextLive !== wasStageArtLive) {
+      wasStageArtLive = nextLive;
+      artRecipeSwitcher.render();
+    }
   });
 
   const feelAbPanel = createFeelABPanel({
@@ -174,24 +170,35 @@ export function createStudioUxCoordinator(
     artRecipeSwitcher,
     feelAbPanel,
     shareFeedbackPanel,
+    decorateWelcomePrompt(prompt) {
+      return welcomeBrief.decoratePrompt(prompt);
+    },
+    decorateComposerPrompt(prompt) {
+      return composerBrief.decoratePrompt(prompt);
+    },
+    clearWelcomePromptStyle() {
+      welcomeBrief.clear();
+    },
+    clearComposerPromptStyle() {
+      composerBrief.clear();
+    },
     syncProjectState(snap) {
       const nextSessionId = snap?.projectSessionId ?? null;
       if (nextSessionId !== lastSessionId) {
         lastSessionId = nextSessionId;
+        wasStageArtLive = isStageBindingLive();
         welcomeBrief.clear();
         composerBrief.clear();
         feelAbPanel.reset();
         artRecipeSwitcher.reset();
         shareFeedbackPanel.reset();
-      } else {
-        welcomeBrief.syncWithInput();
-        composerBrief.syncWithInput();
       }
       artRecipeSwitcher.setVisibleForProject(Boolean(snap));
       feelAbPanel.render();
       shareFeedbackPanel.render();
     },
     renderAll() {
+      wasStageArtLive = isStageBindingLive();
       artRecipeSwitcher.render();
       feelAbPanel.render();
       shareFeedbackPanel.render();
@@ -201,16 +208,15 @@ export function createStudioUxCoordinator(
         opts.creatorSession.canEditLive(),
         opts.stage.getBridgeMode(),
         opts.getShareRevision(),
+        isStageBindingLive(),
       ]);
       if (key === lastAvailability) return;
       lastAvailability = key;
       this.renderAll();
     },
     dispose() {
-      welcomeFormEl?.removeEventListener("submit", onWelcomeSubmit);
-      composerSendBtn?.removeEventListener("click", onComposerSend);
-      chatNewBtn?.removeEventListener("click", onComposerSend);
-      composerInputEl?.removeEventListener("keydown", onComposerKeydown);
+      chatNewBtn?.removeEventListener("click", onChatNew);
+      unsubscribeProjection?.();
       welcomeBrief.dispose();
       composerBrief.dispose();
       artRecipeSwitcher.dispose();

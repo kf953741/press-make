@@ -22,6 +22,8 @@ interface UxQaState {
   importedFeedbackIds: string[];
   selectedOnStage: Array<string | null>;
   stageArtPatches: Array<Record<string, unknown>>;
+  createdProjects: Array<{ name?: string; skeletonId?: string; initialPrompt?: string }>;
+  submittedTurns: Array<{ prompt?: string }>;
 }
 
 type UxFixtureWindow = typeof window & {
@@ -68,7 +70,7 @@ afterAll(async () => {
   await browser?.close();
 });
 
-async function openStudioUxWorkbench(opts: { hasProject: boolean }): Promise<{
+async function openStudioUxWorkbench(opts: { hasProject: boolean; aiReady?: boolean }): Promise<{
   page: Page;
   pageErrors: string[];
   consoleErrors: string[];
@@ -207,7 +209,7 @@ async function openStudioUxWorkbench(opts: { hasProject: boolean }): Promise<{
   const recipesPayload = ART_RECIPE_FAMILY_IDS.map((id) => ART_RECIPE_PRESETS[id]);
 
   await page.addInitScript(
-    ({ hasProject, gameOrigin, session, recipes }) => {
+    ({ hasProject, aiReady, gameOrigin, session, recipes }) => {
       window.localStorage.setItem("pressmake.uiMode", "creator");
       const uxQa: UxQaState = {
         artApplies: [],
@@ -218,6 +220,8 @@ async function openStudioUxWorkbench(opts: { hasProject: boolean }): Promise<{
         importedFeedbackIds: [],
         selectedOnStage: [],
         stageArtPatches: [],
+        createdProjects: [],
+        submittedTurns: [],
       };
       window.addEventListener("message", ({ data }) => {
         if (data?.type === "qa:stage-selected") uxQa.selectedOnStage.push(data.objectId);
@@ -403,12 +407,24 @@ async function openStudioUxWorkbench(opts: { hasProject: boolean }): Promise<{
           getAiSettings: async () => ({
             activeEngine: "codex-cli",
             byok: { presetId: "openai", providerId: "openai", modelId: "gpt-4.1" },
-            codex: { enabled: false, modelId: "gpt-6.2-sol", imageGenerationEnabled: false, projectPermissions: {} },
+            codex: { enabled: Boolean(aiReady), modelId: "gpt-6.2-sol", imageGenerationEnabled: false, projectPermissions: {} },
           }),
           listConfiguredProviders: async () => [],
           getByokPresets: async () => [],
           listEngineCatalog: async () => [],
           listManagedProjects: async () => [],
+          createManagedProject: async (req: { name?: string; skeletonId?: string; initialPrompt?: string }) => {
+            uxQa.createdProjects.push({
+              ...(req.name !== undefined ? { name: req.name } : {}),
+              ...(req.skeletonId !== undefined ? { skeletonId: req.skeletonId } : {}),
+              ...(req.initialPrompt !== undefined ? { initialPrompt: req.initialPrompt } : {}),
+            });
+            return makeProjectSnap();
+          },
+          submitAgentTurn: async (req: { prompt?: string }) => {
+            uxQa.submittedTurns.push({ ...(req.prompt !== undefined ? { prompt: req.prompt } : {}) });
+            return { ok: true, turnId: "turn-ux-1" };
+          },
           getProjectStorageStats: async () => null,
           getProjectState: async () => (hasProject ? makeProjectSnap() : null),
           getChatHistory: async () => ({ revision: 1, items: [] }),
@@ -657,7 +673,7 @@ async function openStudioUxWorkbench(opts: { hasProject: boolean }): Promise<{
         },
       });
     },
-    { hasProject: opts.hasProject, gameOrigin: GAME_ORIGIN, session: SESSION, recipes: recipesPayload },
+    { hasProject: opts.hasProject, aiReady: Boolean(opts.aiReady), gameOrigin: GAME_ORIGIN, session: SESSION, recipes: recipesPayload },
   );
 
   await page.goto(`${WORKBENCH_ORIGIN}/`);
@@ -666,62 +682,165 @@ async function openStudioUxWorkbench(opts: { hasProject: boolean }): Promise<{
 }
 
 describe("Workbench Phase 2/3 Studio UX — Real Chromium Regression", () => {
-  it("shows the 1-line Fast Brief Bar on Welcome input without modal questionnaires and lets creators tweak ArtRecipe inline", async () => {
+  it("keeps Welcome & Composer inputs 0-jump and 0-flicker while typing with a calm plain-language style pill and zero internal jargon", async () => {
     const { page: p, pageErrors, consoleErrors } = await openStudioUxWorkbench({ hasProject: false });
 
-    const briefBar = p.locator("#welcome-fast-brief-bar");
-    expect(await briefBar.isVisible()).toBe(false);
+    const welcomePill = p.locator("#welcome-fast-brief-bar");
+    await welcomePill.waitFor({ state: "visible" });
+    const welcomeTrigger = welcomePill.locator('[data-art-pill-trigger="true"]');
+    expect(await welcomeTrigger.textContent()).toContain("画风：自动");
 
-    await p.locator("#inp-welcome-hero-idea").fill("做一款海边卡丁车漂移竞速，包含 6 条赛道，不要微交易");
-    await briefBar.waitFor({ state: "visible" });
+    const welcomeInput = p.locator("#inp-welcome-hero-idea");
+    const beforeWelcomeRect = await welcomeInput.boundingBox();
+    const beforeTriggerHandle = await welcomeTrigger.elementHandle();
 
-    const briefText = await briefBar.textContent();
-    expect(briefText).toContain("能力包组合");
-    expect(briefText).toContain("动作驾驶");
-    expect(briefText).toContain("识别 3 条需求");
-    expect(briefText).toContain("首版范围 vs 后续扩展");
+    // Type, simulate IME composition, and delete characters — assert 0px jump & 0 DOM flicker
+    await welcomeInput.click();
+    await p.keyboard.type("做一款海边卡丁车漂移竞速", { delay: 15 });
+    await welcomeInput.evaluate((el) => {
+      el.dispatchEvent(new CompositionEvent("compositionstart", { data: "saiche" }));
+      el.dispatchEvent(new InputEvent("input", { bubbles: true, isComposing: true }));
+      el.dispatchEvent(new CompositionEvent("compositionend", { data: "赛车" }));
+    });
+    await p.waitForTimeout(220);
+    await p.keyboard.press("Backspace");
+    await p.keyboard.press("Backspace");
+    await p.waitForTimeout(160);
 
-    // Scope details starts collapsed
-    expect(await briefBar.locator("details.pm-fast-brief-scope").evaluate((el: HTMLDetailsElement) => el.open)).toBe(false);
+    const afterWelcomeRect = await welcomeInput.boundingBox();
+    expect(afterWelcomeRect?.y).toBe(beforeWelcomeRect?.y);
+    expect(afterWelcomeRect?.height).toBe(beforeWelcomeRect?.height);
+    const sameWelcomeTrigger = await p.evaluate(
+      (prev) => document.querySelector('#welcome-fast-brief-bar [data-art-pill-trigger="true"]') === prev,
+      beforeTriggerHandle,
+    );
+    expect(sameWelcomeTrigger).toBe(true);
 
-    // Inline visual family tweak updates attribute without opening any modal
-    await briefBar.locator('[data-brief-recipe="atmospheric-twilight-noir"]').click();
+    // Zero internal engineering jargon anywhere on the page
+    const welcomeBodyText = await p.locator("#welcome-overlay").textContent();
+    expect(welcomeBodyText).not.toContain("全新自研规则");
+    expect(welcomeBodyText).not.toContain("显式需求");
+    expect(welcomeBodyText).not.toContain("首版范围 vs 后续扩展");
+    expect(welcomeBodyText).not.toContain("创作前规划");
+
+    // Open style pill menu -> verify 4 plain-language styles + 自动匹配 -> close with Esc & outside click
+    await welcomeTrigger.click();
+    const welcomeMenu = welcomePill.locator(".pm-art-pill-menu");
+    await welcomeMenu.waitFor({ state: "visible" });
+    const menuText = await welcomeMenu.textContent();
+    expect(menuText).toContain("自动匹配");
+    expect(menuText).toContain("温暖粘土");
+    expect(menuText).toContain("暖阳手作、柔和陶土质感");
+    expect(menuText).toContain("明快卡通");
+    expect(menuText).toContain("高饱和亮色、清爽明快质感");
+    expect(menuText).toContain("精致微缩");
+    expect(menuText).toContain("精巧玩具盒、微缩模型质感");
+    expect(menuText).toContain("暮光氛围");
+    expect(menuText).toContain("日落霓虹与深色光影氛围");
+    expect(await welcomeMenu.locator(".pm-swatch-dot").count()).toBe(12);
+
+    await p.keyboard.press("Escape");
+    await welcomeMenu.waitFor({ state: "hidden" });
+
+    // Reopen and pick 暮光氛围 -> pill updates cleanly without disturbing user input text
+    await welcomeTrigger.click();
+    await welcomeMenu.locator('[data-brief-recipe="atmospheric-twilight-noir"]').click();
+    await welcomeMenu.waitFor({ state: "hidden" });
+    expect(await welcomeTrigger.textContent()).toContain("画风：暮光氛围");
+    expect(await welcomeInput.inputValue()).toBe("做一款海边卡丁车漂移");
+
+    // Submit form -> style preference cleanly attached to outgoing prompt & pill resets to auto
+    await p.locator("#btn-welcome-hero-create").click();
     await expect.poll(() =>
-      briefBar.locator(".pm-fast-brief-inner").getAttribute("data-art-recipe-family"),
-    ).toBe("atmospheric-twilight-noir");
-    expect(await page.locator("#inp-welcome-hero-idea").inputValue()).toContain("视觉偏好：氛围暮光剪影");
+      p.evaluate(() => (window as UxFixtureWindow).uxQa.createdProjects.length),
+    ).toBe(1);
+    const created = await p.evaluate(() => (window as UxFixtureWindow).uxQa.createdProjects[0]);
+    expect(created?.initialPrompt).toContain("做一款海边卡丁车漂移");
+    expect(created?.initialPrompt).toContain("画风：暮光氛围");
+    expect(await welcomeTrigger.textContent()).toContain("画风：自动");
 
-    // Expand scope details cleanly
-    await briefBar.locator("summary.pm-fast-brief-scope-summary").click();
-    expect(await briefBar.locator("details.pm-fast-brief-scope").evaluate((el: HTMLDetailsElement) => el.open)).toBe(true);
-    expect(await briefBar.textContent()).toContain("阶段 2");
+    // Also verify Composer calm pill inside .composer-foot-left: 0px jump while typing + Esc + clean binding
+    const composerInput = p.locator("#composer-input");
+    // Welcome creation without connected AI pre-fills composer with the decorated welcome idea
+    expect(await composerInput.inputValue()).toContain("画风：暮光氛围");
+    await composerInput.fill("");
+    const composerPill = p.locator("#composer-fast-brief-bar");
+    const composerTrigger = composerPill.locator('[data-art-pill-trigger="true"]');
+    await composerTrigger.waitFor({ state: "visible" });
+    expect(await composerTrigger.textContent()).toContain("画风：自动");
+
+    const beforeComposerBox = await p.locator("#composer-box").boundingBox();
+    const beforeComposerInputBox = await composerInput.boundingBox();
+    const beforeComposerTrigger = await composerTrigger.elementHandle();
+
+    await composerInput.click();
+    await p.keyboard.type("给赛道加上雨夜霓虹路灯", { delay: 15 });
+    await p.waitForTimeout(220);
+
+    const afterComposerBox = await p.locator("#composer-box").boundingBox();
+    const afterComposerInputBox = await composerInput.boundingBox();
+    expect(afterComposerBox?.height).toBe(beforeComposerBox?.height);
+    expect(afterComposerInputBox?.y).toBe(beforeComposerInputBox?.y);
+    expect(afterComposerInputBox?.height).toBe(beforeComposerInputBox?.height);
+    const sameComposerTrigger = await p.evaluate(
+      (prev) => document.querySelector('#composer-fast-brief-bar [data-art-pill-trigger="true"]') === prev,
+      beforeComposerTrigger,
+    );
+    expect(sameComposerTrigger).toBe(true);
+
+    const composerPaneText = await p.locator(".chat-pane").textContent();
+    expect(composerPaneText).not.toContain("全新自研规则");
+    expect(composerPaneText).not.toContain("显式需求");
+    expect(composerPaneText).not.toContain("首版范围 vs 后续扩展");
+    expect(composerPaneText).not.toContain("创作前规划");
+
+    await composerTrigger.click();
+    const composerMenu = composerPill.locator(".pm-art-pill-menu");
+    await composerMenu.waitFor({ state: "visible" });
+    await composerMenu.locator('[data-brief-recipe="kinetic-arcade-coastal"]').click();
+    await composerMenu.waitFor({ state: "hidden" });
+    expect(await composerTrigger.textContent()).toContain("画风：明快卡通");
+    expect(await composerInput.inputValue()).toBe("给赛道加上雨夜霓虹路灯");
+
+    // Click back to 自动匹配 clears selection cleanly
+    await composerTrigger.click();
+    await composerMenu.locator('[data-brief-recipe="auto"]').click();
+    expect(await composerTrigger.textContent()).toContain("画风：自动");
 
     expect(pageErrors).toEqual([]);
     expect(consoleErrors).toEqual([]);
   });
 
-  it("keeps the stage and all four visual presets reachable at a narrow dark viewport", async () => {
+  it("keeps the stage, composer style pill, and all four plain-language presets reachable without overflow at 960px and 560px dark viewports", async () => {
     const { page: p } = await openStudioUxWorkbench({ hasProject: true });
-    await p.setViewportSize({ width: 560, height: 760 });
     await p.emulateMedia({ colorScheme: "dark" });
-    const dock = p.locator("#stage-art-recipe-bar");
-    await dock.waitFor({ state: "visible" });
-    const layout = await dock.evaluate((node) => {
-      const grid = node.querySelector(".pm-art-switcher-grid")!;
-      const stage = document.querySelector("iframe")!;
-      return {
-        dockWidth: node.clientWidth,
-        gridWidth: grid.clientWidth,
-        dockHeight: node.clientHeight,
-        stageHeight: stage.getBoundingClientRect().height,
-      };
-    });
-    expect(layout.gridWidth).toBeLessThanOrEqual(layout.dockWidth);
-    expect(layout.dockHeight).toBeLessThan(100);
-    expect(layout.stageHeight).toBeGreaterThan(0);
-    const lastPreset = dock.locator(".pm-art-card").last();
-    await lastPreset.scrollIntoViewIfNeeded();
-    expect(await lastPreset.isVisible()).toBe(true);
+
+    for (const vp of [{ width: 960, height: 720 }, { width: 560, height: 760 }]) {
+      await p.setViewportSize(vp);
+      const dock = p.locator("#stage-art-recipe-bar");
+      await dock.waitFor({ state: "visible" });
+      const layout = await dock.evaluate((node) => {
+        const grid = node.querySelector(".pm-art-switcher-grid")!;
+        const stage = document.querySelector("iframe")!;
+        const composerFoot = document.querySelector(".composer-foot")!;
+        return {
+          dockWidth: node.clientWidth,
+          dockScrollWidth: node.scrollWidth,
+          gridWidth: grid.clientWidth,
+          dockHeight: node.clientHeight,
+          stageHeight: stage.getBoundingClientRect().height,
+          composerFootOverflow: composerFoot.scrollWidth - composerFoot.clientWidth,
+        };
+      });
+      expect(layout.dockScrollWidth).toBeLessThanOrEqual(layout.dockWidth + 1);
+      expect(layout.gridWidth).toBeLessThanOrEqual(layout.dockWidth);
+      expect(layout.dockHeight).toBeLessThanOrEqual(48);
+      expect(layout.stageHeight).toBeGreaterThan(0);
+      expect(layout.composerFootOverflow).toBeLessThanOrEqual(2);
+      const lastPreset = dock.locator(".pm-art-card").last();
+      await lastPreset.scrollIntoViewIfNeeded();
+      expect(await lastPreset.isVisible()).toBe(true);
+    }
   });
 
   it("mounts ArtRecipe switcher, Feel A/B replay, 4-layer honest qualification, grouped exports, and share feedback reflow cleanly in Creator Mode", async () => {
@@ -730,6 +849,14 @@ describe("Workbench Phase 2/3 Studio UX — Real Chromium Regression", () => {
     // 1. ArtRecipe 4-family switcher visible right below stage in Creator Mode + Undo support
     const artBar = p.locator("#stage-art-recipe-bar");
     await artBar.waitFor({ state: "visible" });
+    const artBarText = await artBar.textContent();
+    expect(artBarText).toContain("画风");
+    expect(artBarText).toContain("温暖粘土");
+    expect(artBarText).toContain("明快卡通");
+    expect(artBarText).toContain("精致微缩");
+    expect(artBarText).toContain("暮光氛围");
+    expect(artBarText).not.toContain("ArtRecipe");
+    expect(artBarText).not.toContain("温润陶艺手作");
     expect(await artBar.locator(".pm-art-card").count()).toBe(4);
     expect(await artBar.locator(".pm-art-swatch").count()).toBe(12);
 

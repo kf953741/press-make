@@ -92,6 +92,11 @@ describe("ArtRecipe visual family contracts & deterministic LookSpec projection"
     expect(resolveArtRecipeForPrompt("做一个黄铜齿轮微缩机关盒解谜").family).toBe("tactile-clockwork-diorama");
     expect(resolveArtRecipeForPrompt("雨夜霓虹剪影屋顶送信").family).toBe("atmospheric-twilight-noir");
     expect(resolveArtRecipeForPrompt("阳光明快的3D漂移竞速赛道").family).toBe("kinetic-arcade-coastal");
+    // Explicit plain-language style preference suffix overrides incidental keywords in prompt text
+    expect(resolveArtRecipeForPrompt("雨夜陶艺赛车；画风：明快卡通。").family).toBe("kinetic-arcade-coastal");
+    expect(resolveArtRecipeForPrompt("阳光赛车；画风：温暖粘土。").family).toBe("sunlit-craft-ceramic");
+    expect(resolveArtRecipeForPrompt("阳光赛车；画风：精致微缩。").family).toBe("tactile-clockwork-diorama");
+    expect(resolveArtRecipeForPrompt("阳光赛车；画风：暮光氛围。").family).toBe("atmospheric-twilight-noir");
   });
 
   it("keeps art-recipe.ts browser-safe with zero node:* imports and exposes canonical enum catalog", async () => {

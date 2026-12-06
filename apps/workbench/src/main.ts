@@ -159,6 +159,10 @@ function startWorkbench(): void {
     isSyncPendingSnapshot,
     copyTextWithToast,
     writeClipboardText,
+    decorateWelcomePrompt: (prompt) => (controllersReady ? studioUx.decorateWelcomePrompt(prompt) : prompt),
+    decorateComposerPrompt: (prompt) => (controllersReady ? studioUx.decorateComposerPrompt(prompt) : prompt),
+    clearWelcomePromptStyle: () => { if (controllersReady) studioUx.clearWelcomePromptStyle(); },
+    clearComposerPromptStyle: () => { if (controllersReady) studioUx.clearComposerPromptStyle(); },
   };
 
   // Controllers are constructed synchronously. Cross-panel calls begin after event wiring.

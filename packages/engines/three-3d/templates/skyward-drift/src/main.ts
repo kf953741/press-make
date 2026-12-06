@@ -208,6 +208,7 @@ initDormantPreviewBridge({
   specs: configFile.specs as readonly TuningSpecLike[],
   isReady: () => threeScene.isSceneReady(),
   projectObjects: () => threeScene.projectObjects(),
+  applyObjectPatch: (objectId, patch, meta) => threeScene.applyObjectPatch(objectId, patch, meta),
   pickAtNormalized: (nx, ny) => threeScene.pickAtNormalized(nx, ny),
   setSelectedObjectId: (objectId) => threeScene.setSelectedObjectId(objectId),
   clearInputs: () => {
@@ -227,6 +228,12 @@ declare global {
       reset(seed?: number): void;
       step(ticks: number, simInput?: Partial<SimInput>): void;
       applyConfigPatch(patch: Partial<SkywardTuningValues>): void;
+      getProjectionObjects?(): unknown[];
+      applyObjectPatch?(
+        objectId: string,
+        patch: Readonly<Record<string, unknown>>,
+        meta?: { documentRevision?: number; operationId?: string; applyPolicy?: "live" | "next_restart" },
+      ): unknown;
     };
   }
 }
@@ -286,5 +293,11 @@ window.__PRESSMAKE__ = {
   },
   applyConfigPatch(patch: Partial<SkywardTuningValues>) {
     sim.applyTuningPatch(patch);
+  },
+  getProjectionObjects() {
+    return threeScene.projectObjects();
+  },
+  applyObjectPatch(objectId, patch, meta) {
+    return threeScene.applyObjectPatch(objectId, patch, meta);
   },
 };

@@ -322,6 +322,12 @@ const hook = {
     return snapshot();
   },
   setInput(input?: Partial<Drive>) { scripted = input ? { ...neutral, ...input } : null; },
+  getProjectionObjects: () => [...view.objects(run), view.getArtRecipeDescriptor(run.sceneId)],
+  applyObjectPatch: (
+    objectId: string,
+    patch: Readonly<Record<string, unknown>>,
+    meta?: { documentRevision?: number; operationId?: string; applyPolicy?: "live" | "next_restart" },
+  ) => view.applyObjectPatch(objectId, patch, meta),
 };
 (window as Window & { __PRESSMAKE__?: typeof hook }).__PRESSMAKE__ = hook;
 
@@ -331,7 +337,8 @@ const cleanupBridge = initDormantPreviewBridge({
   applyTuningPatch: (patch) => { applyConfigPatch({ ...patch }); },
   specs: config.specs as readonly TuningSpecLike[],
   isReady: () => !startButton.disabled,
-  projectObjects: () => view.objects(run),
+  projectObjects: () => [...view.objects(run), view.getArtRecipeDescriptor(run.sceneId)],
+  applyObjectPatch: (objectId, patch, meta) => view.applyObjectPatch(objectId, patch, meta),
   clearInputs: clearControls,
   suspendAudio: () => { void audio?.suspend().catch(() => {}); },
   restartRun: (seed, autoPlay) => { restart(seed, autoPlay); },

@@ -1,5 +1,6 @@
 import * as T from "three";
 import { Reflector } from "three/addons/objects/Reflector.js";
+import type { BoundArtRecipe } from "@pressmake/three-runtime/look-spec-adapter";
 import { FIELD_SIZE, FIELD_UV, createBathymetry } from "./bathymetry.ts";
 import { STEP, clamp, type Pose } from "./state.ts";
 import { HULL_SECTIONS, SUN_OFFSET, WATER_CENTER, WATER_LEVEL, inWater } from "./river.ts";
@@ -429,6 +430,9 @@ export class RiverSurface {
   private readonly screen = new T.Camera();
   private readonly projected = new T.Vector3();
   private readonly previousClear = new T.Color();
+  private readonly baseShallow = new T.Color("#49a9c5");
+  private readonly baseDeep = new T.Color("#246f98");
+  private readonly baseSky = new T.Color("#9ec8dc");
   private nextStamp = 0;
   private time = 0;
   private frameNumber = 0;
@@ -494,6 +498,27 @@ export class RiverSurface {
     this.impacts.length = 0;
     this.nextStamp = 0;
     this.time = 0;
+    this.refreshMirror = true;
+  }
+
+  setArtRecipePalette(recipe: BoundArtRecipe | null): void {
+    if (!recipe) {
+      this.uniforms.shallow.value.copy(this.baseShallow);
+      this.uniforms.deep.value.copy(this.baseDeep);
+      this.uniforms.sky.value.copy(this.baseSky);
+      this.refreshMirror = true;
+      return;
+    }
+    const isNoir = recipe.family === "atmospheric-twilight-noir";
+    this.uniforms.shallow.value
+      .copy(this.baseShallow)
+      .lerp(new T.Color(isNoir ? recipe.palette.skyHorizon : recipe.palette.skyHorizon), isNoir ? 0.58 : 0.36);
+    this.uniforms.deep.value
+      .copy(this.baseDeep)
+      .lerp(new T.Color(isNoir ? recipe.palette.skyZenith : recipe.palette.shadowTint), isNoir ? 0.62 : 0.38);
+    this.uniforms.sky.value
+      .copy(this.baseSky)
+      .lerp(new T.Color(recipe.palette.skyZenith), isNoir ? 0.68 : 0.48);
     this.refreshMirror = true;
   }
 

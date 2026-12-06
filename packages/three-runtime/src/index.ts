@@ -437,6 +437,19 @@ export {
 } from "./look-spec-adapter.js";
 
 export {
+  LIVE_ART_RECIPE_OBJECT_ID,
+  LIVE_ART_RECIPE_OPTIONS,
+  bindSceneLiveArtRecipe,
+  createLiveArtRecipe,
+  type BindSceneLiveArtRecipeOptions,
+  type LiveArtRecipeBinding,
+  type LiveArtRecipeDescriptor,
+  type LiveArtRecipePatchResponse,
+  type LiveArtRecipeStageAck,
+  type LiveArtRecipeValue,
+} from "./live-art-recipe.js";
+
+export {
   createStagePicker,
   createThreeGameShell,
   markStageSelectable,
