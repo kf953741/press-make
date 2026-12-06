@@ -10,12 +10,17 @@
 import {
   CLOUD_ENV_VARS,
   CLOUD_LIMITS,
+  CLOUD_RESERVED_PROJECT_SLUGS,
   DEFAULT_PORTAL_ORIGIN,
   DEFAULT_SANDBOX_HOST_PATTERN,
+  type CloudReleaseStatus,
   type CloudVisibility,
 } from "./constants.js";
+import type { CloudErrorCode } from "./errors.js";
 
 const RELEASE_ID_RE = /^[a-z0-9]{12,32}$/;
+const PROJECT_SLUG_RE = /^[a-z0-9](?:[a-z0-9]|-(?=[a-z0-9])){1,62}[a-z0-9]$/;
+const RESERVED_PROJECT_SLUG_SET = new Set<string>(CLOUD_RESERVED_PROJECT_SLUGS);
 const DNS_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 const DNS_DOMAIN_RE = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/;
 const LABEL_FRAGMENT_RE = /^[a-z0-9-]*$/;
@@ -834,6 +839,7 @@ export function buildDesktopWorkbenchCloudCspSources(
 
 const PORTAL_COVER_PATH_RE = /^\/cdn\/covers\/([a-z0-9]{12,32})\.(png|jpg|webp)$/;
 const PORTAL_PLAY_PATH_RE = /^\/g\/([a-z0-9]{12,32})$/;
+const PORTAL_PROJECT_PATH_RE = /^\/p\/([a-z0-9](?:[a-z0-9]|-(?=[a-z0-9])){1,62}[a-z0-9])$/;
 
 function parseSafeHttpUrl(rawUrl: string): URL | null {
   if (!rawUrl || /[\r\n\t\0]/.test(rawUrl)) return null;
@@ -996,4 +1002,379 @@ export function escapeHtmlText(raw: string): string {
     .replaceAll(">", "&gt;")
     .replaceAll('"', "&quot;")
     .replaceAll("'", "&#39;");
+}
+
+// ============================================================================
+// Phase 2: Stable Project Slugs (`/p/:slug`), Access Policy & SSR Open Graph
+// ============================================================================
+
+export function isValidProjectSlug(value: string): boolean {
+  if (
+    value.length < CLOUD_LIMITS.minProjectSlugLength ||
+    value.length > CLOUD_LIMITS.maxProjectSlugLength
+  ) {
+    return false;
+  }
+  if (!PROJECT_SLUG_RE.test(value)) return false;
+  if (RESERVED_PROJECT_SLUG_SET.has(value)) return false;
+  return true;
+}
+
+export function assertValidProjectSlug(value: string): string {
+  const trimmed = value.trim().toLowerCase();
+  if (!isValidProjectSlug(trimmed)) {
+    throw new Error(
+      `Invalid project slug "${value}": expected ${CLOUD_LIMITS.minProjectSlugLength}-${CLOUD_LIMITS.maxProjectSlugLength} lowercase alphanumeric/single-hyphen characters (not reserved)`,
+    );
+  }
+  return trimmed;
+}
+
+/**
+ * Deterministically derives a valid `/p/:slug` candidate from an arbitrary game title
+ * and optional uniqueness suffix (e.g. short random/base32 disambiguator).
+ * Guaranteed to satisfy `isValidProjectSlug()`.
+ */
+export function formatProjectSlugCandidate(title: string, suffix?: string): string {
+  const cleanPart = (raw: string): string =>
+    raw
+      .normalize("NFKD")
+      .replace(/[\u0300-\u036f]/g, "")
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-+|-+$/g, "")
+      .replace(/-{2,}/g, "-");
+
+  const cleanSuffix = suffix ? cleanPart(suffix).slice(0, 12).replace(/^-+|-+$/g, "") : "";
+  let base = cleanPart(title);
+
+  if (!base) {
+    base = "game";
+  }
+
+  const maxLen = CLOUD_LIMITS.maxProjectSlugLength;
+  let candidate: string;
+  if (cleanSuffix) {
+    const maxBaseLen = Math.max(1, maxLen - cleanSuffix.length - 1);
+    const trimmedBase = base.slice(0, maxBaseLen).replace(/-+$/g, "") || "game";
+    candidate = `${trimmedBase}-${cleanSuffix}`;
+  } else {
+    candidate = base.slice(0, maxLen).replace(/-+$/g, "") || "game";
+  }
+
+  if (candidate.length < CLOUD_LIMITS.minProjectSlugLength) {
+    candidate = `game-${candidate}`;
+  }
+  if (RESERVED_PROJECT_SLUG_SET.has(candidate)) {
+    const prefixed = `game-${candidate}`;
+    candidate = prefixed.slice(0, maxLen).replace(/-+$/g, "");
+  }
+  return assertValidProjectSlug(candidate);
+}
+
+export function buildPortalProjectUrl(
+  slug: string,
+  config?: CloudOriginConfigInput | NormalizedCloudOriginConfig,
+): string {
+  const cfg = ensureNormalizedConfig(config);
+  const valid = assertValidProjectSlug(slug);
+  return `${cfg.portalOrigin}/p/${valid}`;
+}
+
+export function buildPortalProjectEmbedUrl(
+  slug: string,
+  config?: CloudOriginConfigInput | NormalizedCloudOriginConfig,
+): string {
+  return `${buildPortalProjectUrl(slug, config)}?embed=1`;
+}
+
+/** Checks a canonical stable project URL (`https://play.bigsmart.cc/p/<slug>`). */
+export function isAllowedCloudProjectUrl(
+  rawUrl: string,
+  config?: CloudOriginConfigInput | NormalizedCloudOriginConfig,
+  slug?: string,
+): boolean {
+  const cfg = ensureNormalizedConfig(config);
+  const parsed = parseSafeHttpUrl(rawUrl);
+  if (!parsed || parsed.origin !== cfg.portalOrigin || parsed.search || parsed.hash) return false;
+  const match = PORTAL_PROJECT_PATH_RE.exec(parsed.pathname);
+  if (!match) return false;
+  const extracted = match[1]!;
+  if (!isValidProjectSlug(extracted)) return false;
+  return slug === undefined || extracted === slug;
+}
+
+/**
+ * Checks whether a URL is a canonical shareable PressMake Cloud play link:
+ * either an immutable version link (`/g/<releaseId>`) or a stable project link (`/p/<slug>`).
+ */
+export function isAllowedCloudShareUrl(
+  rawUrl: string,
+  config?: CloudOriginConfigInput | NormalizedCloudOriginConfig,
+): boolean {
+  return isAllowedCloudPlayUrl(rawUrl, config) || isAllowedCloudProjectUrl(rawUrl, config);
+}
+
+export type StableProjectAccessDecision =
+  | {
+      readonly available: true;
+      readonly httpStatus: 200;
+      readonly noindex: boolean;
+      readonly allowOpenGraph: boolean;
+      readonly exposeInPublicFeed: boolean;
+    }
+  | {
+      readonly available: false;
+      readonly httpStatus: 404 | 423 | 451;
+      readonly errorCode: Extract<
+        CloudErrorCode,
+        "RELEASE_NOT_FOUND" | "RELEASE_HIDDEN" | "RELEASE_TAKEN_DOWN"
+      >;
+      readonly status: Exclude<CloudReleaseStatus, "active">;
+      readonly noindex: true;
+      readonly allowOpenGraph: false;
+      readonly exposeInPublicFeed: false;
+    };
+
+/**
+ * Authoritative fail-closed access policy for stable project pointers (`/p/:slug` and
+ * `GET /api/v1/projects/:slug`).
+ *
+ * Security & moderation invariants:
+ * - NEVER silently rolls back to an earlier release when the latest release is
+ *   `taken_down` (451), `hidden_under_review` (423), or `unpublished_by_author` (404).
+ * - Preserves strict `unlisted` isolation (`noindex: true`, `allowOpenGraph: false`,
+ *   `exposeInPublicFeed: false`).
+ */
+export function resolveStableProjectAccess(params: {
+  readonly latestReleaseStatus: CloudReleaseStatus;
+  readonly latestReleaseVisibility: CloudVisibility;
+  readonly projectStatus?: CloudReleaseStatus;
+}): StableProjectAccessDecision {
+  const statuses: readonly CloudReleaseStatus[] =
+    params.projectStatus !== undefined
+      ? [params.projectStatus, params.latestReleaseStatus]
+      : [params.latestReleaseStatus];
+
+  if (statuses.includes("taken_down")) {
+    return {
+      available: false,
+      httpStatus: 451,
+      errorCode: "RELEASE_TAKEN_DOWN",
+      status: "taken_down",
+      noindex: true,
+      allowOpenGraph: false,
+      exposeInPublicFeed: false,
+    };
+  }
+  if (statuses.includes("hidden_under_review")) {
+    return {
+      available: false,
+      httpStatus: 423,
+      errorCode: "RELEASE_HIDDEN",
+      status: "hidden_under_review",
+      noindex: true,
+      allowOpenGraph: false,
+      exposeInPublicFeed: false,
+    };
+  }
+  if (statuses.includes("unpublished_by_author")) {
+    return {
+      available: false,
+      httpStatus: 404,
+      errorCode: "RELEASE_NOT_FOUND",
+      status: "unpublished_by_author",
+      noindex: true,
+      allowOpenGraph: false,
+      exposeInPublicFeed: false,
+    };
+  }
+
+  const isPublic = params.latestReleaseVisibility === "public";
+  return {
+    available: true,
+    httpStatus: 200,
+    noindex: shouldNoIndexPortalRelease(params.latestReleaseVisibility),
+    allowOpenGraph: isPublic,
+    exposeInPublicFeed: isPublic,
+  };
+}
+
+export interface PortalOpenGraphTag {
+  readonly attr: "property" | "name";
+  readonly key: string;
+  readonly content: string;
+}
+
+export interface PortalOpenGraphInput {
+  readonly status: CloudReleaseStatus;
+  readonly visibility: CloudVisibility;
+  readonly releaseId: string;
+  readonly title: string;
+  readonly description?: string;
+  readonly authorDisplayName?: string;
+  /** Canonical share URL (`/p/<slug>` for stable link pages, `/g/<releaseId>` for version pages). */
+  readonly canonicalUrl?: string;
+  readonly projectSlug?: string;
+  /** Must be a verified same-origin `/cdn/covers/<releaseId>.<png|jpg|webp>` URL; ignored otherwise. */
+  readonly coverUrl?: string;
+  readonly coverWidth?: number;
+  readonly coverHeight?: number;
+  readonly siteName?: string;
+  readonly config?: CloudOriginConfigInput | NormalizedCloudOriginConfig;
+}
+
+export interface PortalOpenGraphMetadata {
+  readonly enabled: boolean;
+  readonly reason: "ok" | "release_unavailable" | "unlisted_release";
+  readonly noindex: boolean;
+  readonly hasCoverImage: boolean;
+  readonly twitterCard: "summary_large_image" | "summary" | null;
+  readonly canonicalUrl: string | null;
+  readonly tags: readonly PortalOpenGraphTag[];
+  readonly html: string;
+}
+
+function sanitizeMetaText(raw: string, maxLength: number): string {
+  const collapsed = raw
+    .replace(/[\x00-\x1f\x7f]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (collapsed.length <= maxLength) return collapsed;
+  return `${collapsed.slice(0, Math.max(1, maxLength - 1)).trimEnd()}…`;
+}
+
+function isValidCoverDimension(value: unknown, min: number, max: number): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value >= min && value <= max;
+}
+
+function renderOpenGraphTagsHtml(tags: readonly PortalOpenGraphTag[]): string {
+  return tags
+    .map(
+      (tag) =>
+        `<meta ${tag.attr}="${escapeHtmlText(tag.key)}" content="${escapeHtmlText(tag.content)}" />`,
+    )
+    .join("\n  ");
+}
+
+/**
+ * Pure SSR Open Graph & Twitter Card metadata builder for `/g/:id` and `/p/:slug`.
+ *
+ * Security red lines:
+ * 1. Non-active (`taken_down`, `hidden_under_review`, `unpublished_by_author`) releases emit ZERO
+ *    OG/Twitter tags and NEVER leak original title, description, or cover URL.
+ * 2. `unlisted` releases emit ZERO indexing/social-preview tags and enforce `noindex: true`.
+ * 3. `og:image` / `twitter:image` ONLY accept same-origin `/cdn/covers/<releaseId>.<png|jpg|webp>`
+ *    validated by `isAllowedDesktopCloudCoverUrl()`; public releases without a valid cover fall
+ *    back to `twitter:card="summary"` without emitting a broken `og:image`.
+ * 4. Every rendered `<meta>` attribute is escaped via `escapeHtmlText()` to defeat attribute injection.
+ */
+export function buildPortalOpenGraphMetadata(
+  input: PortalOpenGraphInput,
+): PortalOpenGraphMetadata {
+  if (input.status !== "active") {
+    return {
+      enabled: false,
+      reason: "release_unavailable",
+      noindex: true,
+      hasCoverImage: false,
+      twitterCard: null,
+      canonicalUrl: null,
+      tags: [],
+      html: "",
+    };
+  }
+
+  if (input.visibility !== "public") {
+    return {
+      enabled: false,
+      reason: "unlisted_release",
+      noindex: true,
+      hasCoverImage: false,
+      twitterCard: null,
+      canonicalUrl: null,
+      tags: [],
+      html: "",
+    };
+  }
+
+  const cfg = ensureNormalizedConfig(input.config);
+  let canonicalUrl: string;
+  if (input.canonicalUrl && isAllowedCloudShareUrl(input.canonicalUrl, cfg)) {
+    canonicalUrl = input.canonicalUrl;
+  } else if (input.projectSlug && isValidProjectSlug(input.projectSlug)) {
+    canonicalUrl = buildPortalProjectUrl(input.projectSlug, cfg);
+  } else {
+    canonicalUrl = buildPortalPlayUrl(input.releaseId, cfg);
+  }
+
+  const siteName = sanitizeMetaText(input.siteName ?? "PressMake", 48) || "PressMake";
+  const safeTitle =
+    sanitizeMetaText(input.title, CLOUD_LIMITS.maxOgTitleLength) || siteName;
+  const safeAuthor = input.authorDisplayName
+    ? sanitizeMetaText(input.authorDisplayName, CLOUD_LIMITS.maxDisplayNameLength)
+    : "";
+  const fallbackDescription = safeAuthor
+    ? `Play ${safeTitle} by ${safeAuthor} in your browser on ${siteName}.`
+    : `Play ${safeTitle} in your browser on ${siteName}.`;
+  const safeDescription =
+    sanitizeMetaText(input.description ?? "", CLOUD_LIMITS.maxOgDescriptionLength) ||
+    sanitizeMetaText(fallbackDescription, CLOUD_LIMITS.maxOgDescriptionLength);
+
+  const safeCoverUrl =
+    typeof input.coverUrl === "string" && isAllowedDesktopCloudCoverUrl(input.coverUrl, cfg)
+      ? input.coverUrl
+      : null;
+
+  const hasCoverImage = safeCoverUrl !== null;
+  const twitterCard: "summary_large_image" | "summary" = hasCoverImage
+    ? "summary_large_image"
+    : "summary";
+
+  const tags: PortalOpenGraphTag[] = [
+    { attr: "property", key: "og:type", content: "website" },
+    { attr: "property", key: "og:site_name", content: siteName },
+    { attr: "property", key: "og:title", content: safeTitle },
+    { attr: "property", key: "og:description", content: safeDescription },
+    { attr: "property", key: "og:url", content: canonicalUrl },
+  ];
+
+  if (safeCoverUrl) {
+    tags.push({ attr: "property", key: "og:image", content: safeCoverUrl });
+    if (
+      isValidCoverDimension(input.coverWidth, CLOUD_LIMITS.minCoverWidth, CLOUD_LIMITS.maxCoverWidth) &&
+      isValidCoverDimension(input.coverHeight, CLOUD_LIMITS.minCoverHeight, CLOUD_LIMITS.maxCoverHeight)
+    ) {
+      tags.push(
+        { attr: "property", key: "og:image:width", content: String(input.coverWidth) },
+        { attr: "property", key: "og:image:height", content: String(input.coverHeight) },
+      );
+    }
+    tags.push({ attr: "property", key: "og:image:alt", content: safeTitle });
+  }
+
+  tags.push(
+    { attr: "name", key: "twitter:card", content: twitterCard },
+    { attr: "name", key: "twitter:title", content: safeTitle },
+    { attr: "name", key: "twitter:description", content: safeDescription },
+  );
+
+  if (safeCoverUrl) {
+    tags.push({ attr: "name", key: "twitter:image", content: safeCoverUrl });
+  }
+
+  return {
+    enabled: true,
+    reason: "ok",
+    noindex: false,
+    hasCoverImage,
+    twitterCard,
+    canonicalUrl,
+    tags,
+    html: renderOpenGraphTagsHtml(tags),
+  };
+}
+
+export function renderPortalOpenGraphHtml(input: PortalOpenGraphInput): string {
+  return buildPortalOpenGraphMetadata(input).html;
 }

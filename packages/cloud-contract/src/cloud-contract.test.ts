@@ -1,8 +1,11 @@
 import { describe, expect, it } from "vitest";
 import {
   CLOUD_API_ROUTES,
+  CLOUD_CLEAN_COVER_BRIDGE_EVENTS,
+  CLOUD_CONTRACT_PHASE,
   CLOUD_CONTRACT_VERSION,
   CLOUD_COOKIE_NAMES,
+  CLOUD_COVER_CAPTURE_SPEC,
   CLOUD_DEFAULT_QUOTAS,
   CLOUD_ERROR_CODES,
   CLOUD_FEED_PRIMARY_SORT_VALUES,
@@ -10,13 +13,19 @@ import {
   CLOUD_FEED_TIME_RANGE_VALUES,
   CLOUD_IPC_CHANNELS,
   CLOUD_LIMITS,
+  CLOUD_PROJECT_UNAVAILABLE_POLICY,
+  CLOUD_REMIX_ALLOWED_EXTENSIONS,
+  CLOUD_REMIX_LIMITS,
+  CLOUD_RESERVED_PROJECT_SLUGS,
   CLOUD_VIEW_SOURCES,
   DEFAULT_PORTAL_ORIGIN,
   DEFAULT_SANDBOX_HOST_PATTERN,
   DESKTOP_EMBED_ANCESTOR_SCHEME,
   GAME_IFRAME_SANDBOX_VALUE,
   GITHUB_AVATAR_ORIGIN,
+  assertValidProjectSlug,
   assertValidReleaseId,
+  assessCoverForCloudPublish,
   buildClearHostOnlyCookieHeader,
   buildDesktopWorkbenchCloudCspSources,
   buildGameIframeAttributes,
@@ -26,40 +35,56 @@ import {
   buildPortalCsp,
   buildPortalEmbedIframeAttributes,
   buildPortalEmbedPlayUrl,
+  buildPortalOpenGraphMetadata,
   buildPortalPlayUrl,
+  buildPortalProjectEmbedUrl,
+  buildPortalProjectUrl,
   buildPortalResponseHeaders,
+  buildRemixAttributionRecord,
   buildSandboxAssetUrl,
   buildSandboxCsp,
   buildSandboxCspWildcardOrigin,
   buildSandboxHostname,
   buildSandboxOrigin,
   buildSandboxResponseHeaders,
+  canReleaseBeRemixed,
   classifyCloudRequestHost,
   cloudFail,
   cloudOk,
+  computeNextMonotonicRevisionNumber,
   createCloudError,
   deriveCloudflareWorkerRoutes,
   detectBlockedSecretFilePath,
   escapeHtmlText,
+  formatProjectSlugCandidate,
   formatReleaseIdFromBytes,
   getCloudFeedTimeRangeCutoffIso,
   getHttpStatusForCloudError,
   inferAllowedCloudContentType,
+  inferAllowedRemixContentType,
+  isAllowedCloudProjectUrl,
+  isAllowedCloudShareUrl,
   isAllowedContentTypeForPath,
   isAllowedDesktopCloudCoverUrl,
   isAllowedDesktopCloudFrameUrl,
   isAllowedDesktopCloudSubresourceUrl,
+  isAllowedRemixFileExtension,
   isCloudErrorPayload,
   isSafeCloudAvatarUrl,
   isScannableTextPath,
+  isValidProjectSlug,
   isValidReleaseId,
   manifestRequiresWasmEval,
   normalizeCloudFeedSort,
   normalizeCloudOriginConfig,
   parseReleaseIdFromSandboxHost,
+  renderPortalOpenGraphHtml,
   resolveCloudOriginConfigFromEnv,
   resolveDesktopCloudOriginConfigFromEnv,
+  resolveRemixImportPathSegments,
+  resolveStableProjectAccess,
   scanTextForSecrets,
+  shouldDedupeFeedProjects,
   shouldNoIndexPortalRelease,
   validateAdminRestoreRequest,
   validateAdminTakedownRequest,
@@ -71,16 +96,22 @@ import {
   validateEmailOtpRequest,
   validateEmailOtpVerifyRequest,
   validateFeedQuery,
+  validateProjectSlugParam,
   validatePublishManifest,
   validateRecordViewRequest,
   validateReleaseIdParam,
   validateReleaseLikeBody,
   validateReleaseMetadataInput,
+  validateRemixAttributionRecord,
+  validateRemixBundleManifest,
+  validateRemixFileRoutePath,
   validateSafeRelativeArtifactPath,
+  validateSafeRemixRelativePath,
   validateUpdateReleaseRequest,
   type CloudCommunityReleaseCard,
   type CloudPublishedRelease,
   type PressMakeCloudDesktopBridgeComplete,
+  type PressMakeCloudDesktopBridgePhase2Complete,
 } from "./index.js";
 
 const SAMPLE_SHA = "a".repeat(64);
@@ -1047,5 +1078,557 @@ describe("@pressmake/cloud-contract Phase 1.5 gallery, engagement & desktop embe
     expect(isSafeCloudAvatarUrl("https://play.bigsmart.cc/cdn/avatars/u1.png")).toBe(true);
     expect(isSafeCloudAvatarUrl("https://evil.com/avatar.png")).toBe(false);
     expect(isSafeCloudAvatarUrl("javascript:alert(1)")).toBe(false);
+  });
+});
+
+describe("@pressmake/cloud-contract Phase 2 stable project links, SSR OG, HD covers & opt-in Remix", () => {
+  it("validates stable /p/:slug links, monotonic revisions, feed deduplication & fail-closed unavailable policy", () => {
+    expect(CLOUD_CONTRACT_PHASE).toBe("phase-2");
+    expect(CLOUD_PROJECT_UNAVAILABLE_POLICY).toBe("fail_closed_no_rollback");
+    expect(CLOUD_RESERVED_PROJECT_SLUGS).toContain("api");
+    expect(CLOUD_RESERVED_PROJECT_SLUGS).toContain("admin");
+
+    expect(isValidProjectSlug("sunlit-cove")).toBe(true);
+    expect(isValidProjectSlug("a1b")).toBe(true);
+    expect(isValidProjectSlug("ab")).toBe(false); // too short
+    expect(isValidProjectSlug("sunlit--cove")).toBe(false); // consecutive hyphens
+    expect(isValidProjectSlug("-sunlit")).toBe(false);
+    expect(isValidProjectSlug("sunlit-")).toBe(false);
+    expect(isValidProjectSlug("Sunlit-Cove")).toBe(false); // uppercase rejected by isValidProjectSlug
+    expect(isValidProjectSlug("admin")).toBe(false); // reserved
+    expect(isValidProjectSlug("api")).toBe(false); // reserved
+    expect(assertValidProjectSlug("  Sunlit-Cove  ")).toBe("sunlit-cove");
+
+    // Deterministic slug candidate derivation (ASCII, diacritics, CJK, reserved, long)
+    expect(formatProjectSlugCandidate("Sunlit Cove 3D!")).toBe("sunlit-cove-3d");
+    expect(formatProjectSlugCandidate("Café Racer", "k9m4")).toBe("cafe-racer-k9m4");
+    expect(formatProjectSlugCandidate("方块防御 3D", "x7q2")).toBe("3d-x7q2");
+    expect(formatProjectSlugCandidate("星海漂流", "p9r1")).toBe("game-p9r1");
+    expect(formatProjectSlugCandidate("admin")).toBe("game-admin");
+    expect(formatProjectSlugCandidate("a".repeat(80), "k9m4").length).toBeLessThanOrEqual(
+      CLOUD_LIMITS.maxProjectSlugLength,
+    );
+    expect(isValidProjectSlug(formatProjectSlugCandidate("a".repeat(80), "k9m4"))).toBe(true);
+
+    // Routes & canonical URL guards
+    expect(CLOUD_API_ROUTES.projectDetail("sunlit-cove")).toBe("/api/v1/projects/sunlit-cove");
+    expect(CLOUD_API_ROUTES.portalProject("sunlit-cove")).toBe("/p/sunlit-cove");
+    expect(CLOUD_API_ROUTES.portalProjectEmbed("sunlit-cove")).toBe("/p/sunlit-cove?embed=1");
+    expect(buildPortalProjectUrl("sunlit-cove")).toBe("https://play.bigsmart.cc/p/sunlit-cove");
+    expect(buildPortalProjectEmbedUrl("sunlit-cove")).toBe(
+      "https://play.bigsmart.cc/p/sunlit-cove?embed=1",
+    );
+    expect(isAllowedCloudProjectUrl("https://play.bigsmart.cc/p/sunlit-cove")).toBe(true);
+    expect(isAllowedCloudProjectUrl("https://play.bigsmart.cc/p/sunlit-cove", undefined, "other")).toBe(
+      false,
+    );
+    expect(isAllowedCloudProjectUrl("https://play.bigsmart.cc/p/admin")).toBe(false);
+    expect(isAllowedCloudProjectUrl("https://evil.com/p/sunlit-cove")).toBe(false);
+    expect(isAllowedCloudShareUrl(`https://play.bigsmart.cc/g/${SAMPLE_RELEASE_ID}`)).toBe(true);
+    expect(isAllowedCloudShareUrl("https://play.bigsmart.cc/p/sunlit-cove")).toBe(true);
+    expect(isAllowedCloudShareUrl("https://play.bigsmart.cc/p/sunlit-cove?foo=1")).toBe(false);
+
+    // Fail-closed stable project access policy (NEVER silently falls back on takedown/hide/unpublish)
+    expect(
+      resolveStableProjectAccess({ latestReleaseStatus: "active", latestReleaseVisibility: "public" }),
+    ).toEqual({
+      available: true,
+      httpStatus: 200,
+      noindex: false,
+      allowOpenGraph: true,
+      exposeInPublicFeed: true,
+    });
+    expect(
+      resolveStableProjectAccess({ latestReleaseStatus: "active", latestReleaseVisibility: "unlisted" }),
+    ).toEqual({
+      available: true,
+      httpStatus: 200,
+      noindex: true,
+      allowOpenGraph: false,
+      exposeInPublicFeed: false,
+    });
+    expect(
+      resolveStableProjectAccess({
+        latestReleaseStatus: "taken_down",
+        latestReleaseVisibility: "public",
+      }),
+    ).toEqual({
+      available: false,
+      httpStatus: 451,
+      errorCode: "RELEASE_TAKEN_DOWN",
+      status: "taken_down",
+      noindex: true,
+      allowOpenGraph: false,
+      exposeInPublicFeed: false,
+    });
+    expect(
+      resolveStableProjectAccess({
+        latestReleaseStatus: "hidden_under_review",
+        latestReleaseVisibility: "public",
+      }),
+    ).toEqual({
+      available: false,
+      httpStatus: 423,
+      errorCode: "RELEASE_HIDDEN",
+      status: "hidden_under_review",
+      noindex: true,
+      allowOpenGraph: false,
+      exposeInPublicFeed: false,
+    });
+    expect(
+      resolveStableProjectAccess({
+        latestReleaseStatus: "unpublished_by_author",
+        latestReleaseVisibility: "public",
+      }),
+    ).toEqual({
+      available: false,
+      httpStatus: 404,
+      errorCode: "RELEASE_NOT_FOUND",
+      status: "unpublished_by_author",
+      noindex: true,
+      allowOpenGraph: false,
+      exposeInPublicFeed: false,
+    });
+
+    // Strict monotonic revision numbering
+    expect(computeNextMonotonicRevisionNumber({})).toBe(1);
+    expect(computeNextMonotonicRevisionNumber({ requestedRevisionNumber: 3 })).toBe(3);
+    expect(
+      computeNextMonotonicRevisionNumber({
+        currentLatestRevisionNumber: 3,
+        requestedRevisionNumber: 3,
+      }),
+    ).toBe(4);
+    expect(
+      computeNextMonotonicRevisionNumber({
+        currentLatestRevisionNumber: 3,
+        requestedRevisionNumber: 1,
+      }),
+    ).toBe(4);
+    expect(
+      computeNextMonotonicRevisionNumber({
+        currentLatestRevisionNumber: 3,
+        requestedRevisionNumber: 6,
+      }),
+    ).toBe(6);
+
+    // Feed deduplication semantics & query validation
+    expect(shouldDedupeFeedProjects({})).toBe(true);
+    expect(shouldDedupeFeedProjects({ mine: true })).toBe(false);
+    expect(shouldDedupeFeedProjects({ mine: true, dedupeProjects: true })).toBe(true);
+    expect(shouldDedupeFeedProjects({ dedupeProjects: false })).toBe(false);
+    expect(validateFeedQuery({ dedupeProjects: "0" })).toMatchObject({
+      ok: true,
+      value: { dedupeProjects: false },
+    });
+    expect(validateFeedQuery({ dedupeProjects: "1" })).toMatchObject({
+      ok: true,
+      value: { dedupeProjects: true },
+    });
+    expect(validateFeedQuery({ dedupeProjects: "invalid" })).toMatchObject({
+      ok: false,
+      error: { code: "INVALID_REQUEST" },
+    });
+
+    // Slug param & Phase 2 metadata / update validators
+    expect(validateProjectSlugParam("Sunlit-Cove")).toEqual({ ok: true, value: "sunlit-cove" });
+    expect(validateProjectSlugParam("admin")).toMatchObject({
+      ok: false,
+      error: { code: "PROJECT_SLUG_INVALID" },
+    });
+
+    const p2Meta = validateReleaseMetadataInput({
+      title: "Sunlit Cove v2",
+      description: "In-place update with Remix enabled",
+      tags: ["3D"],
+      visibility: "public",
+      projectKey: "proj_sunlit_cove",
+      projectSlug: "Sunlit-Cove",
+      expectedLatestReleaseId: SAMPLE_RELEASE_ID,
+      idempotencyKey: "pmpub-20261207-abcdef1234",
+      allowRemix: true,
+      remixedFromReleaseId: SAMPLE_RELEASE_ID,
+    });
+    expect(p2Meta).toMatchObject({
+      ok: true,
+      value: {
+        projectSlug: "sunlit-cove",
+        expectedLatestReleaseId: SAMPLE_RELEASE_ID,
+        idempotencyKey: "pmpub-20261207-abcdef1234",
+        allowRemix: true,
+        remixedFromReleaseId: SAMPLE_RELEASE_ID,
+      },
+    });
+    expect(
+      validateReleaseMetadataInput({ title: "Bad Slug", visibility: "public", projectSlug: "api" }),
+    ).toMatchObject({ ok: false, error: { code: "PROJECT_SLUG_INVALID" } });
+    expect(
+      validateReleaseMetadataInput({ title: "Bad Remix", visibility: "public", allowRemix: "yes" }),
+    ).toMatchObject({ ok: false, error: { code: "INVALID_REQUEST" } });
+    expect(
+      validateReleaseMetadataInput({
+        title: "Bad Idem",
+        visibility: "public",
+        idempotencyKey: "short",
+      }),
+    ).toMatchObject({ ok: false, error: { code: "INVALID_REQUEST" } });
+
+    expect(validateUpdateReleaseRequest({ allowRemix: true })).toEqual({
+      ok: true,
+      value: { allowRemix: true },
+    });
+    expect(validateUpdateReleaseRequest({ remixedFromReleaseId: SAMPLE_RELEASE_ID })).toMatchObject({
+      ok: false,
+      error: { code: "RELEASE_IMMUTABLE" },
+    });
+    expect(validateUpdateReleaseRequest({ projectSlug: "hijack-slug" })).toMatchObject({
+      ok: false,
+      error: { code: "RELEASE_IMMUTABLE" },
+    });
+  });
+
+  it("renders SSR Open Graph / Twitter 16:9 tags strictly for public active releases and blocks leaks/XSS", () => {
+    const coverUrl = buildPortalCoverUrl(SAMPLE_RELEASE_ID, "webp");
+
+    // 1. Public active with verified same-origin cover -> summary_large_image + og:image
+    const publicOg = buildPortalOpenGraphMetadata({
+      status: "active",
+      visibility: "public",
+      releaseId: SAMPLE_RELEASE_ID,
+      title: 'Sunlit "Cove" <3D>',
+      description: "Sail & explore a bright cove with 1-click Remix!",
+      authorDisplayName: "Ada",
+      projectSlug: "sunlit-cove",
+      coverUrl,
+      coverWidth: 1280,
+      coverHeight: 720,
+    });
+    expect(publicOg.enabled).toBe(true);
+    expect(publicOg.noindex).toBe(false);
+    expect(publicOg.hasCoverImage).toBe(true);
+    expect(publicOg.twitterCard).toBe("summary_large_image");
+    expect(publicOg.canonicalUrl).toBe("https://play.bigsmart.cc/p/sunlit-cove");
+    expect(publicOg.html).toContain('property="og:image"');
+    expect(publicOg.html).toContain(coverUrl);
+    expect(publicOg.html).toContain('property="og:image:width" content="1280"');
+    expect(publicOg.html).toContain('property="og:image:height" content="720"');
+    expect(publicOg.html).toContain('name="twitter:card" content="summary_large_image"');
+    expect(publicOg.html).toContain(
+      'property="og:title" content="Sunlit &quot;Cove&quot; &lt;3D&gt;"',
+    );
+    expect(publicOg.html).not.toContain("<3D>");
+
+    // 2. Public active WITHOUT cover (or with untrusted third-party cover) -> summary without og:image
+    const noCoverOg = buildPortalOpenGraphMetadata({
+      status: "active",
+      visibility: "public",
+      releaseId: SAMPLE_RELEASE_ID,
+      title: "Text Adventure",
+      coverUrl: "https://evil.com/spoofed.png",
+    });
+    expect(noCoverOg.enabled).toBe(true);
+    expect(noCoverOg.hasCoverImage).toBe(false);
+    expect(noCoverOg.twitterCard).toBe("summary");
+    expect(noCoverOg.canonicalUrl).toBe(`https://play.bigsmart.cc/g/${SAMPLE_RELEASE_ID}`);
+    expect(noCoverOg.html).not.toContain("og:image");
+    expect(noCoverOg.html).not.toContain("evil.com");
+
+    // 3. Unlisted -> ZERO OG/Twitter tags & noindex preserved
+    const unlistedOg = buildPortalOpenGraphMetadata({
+      status: "active",
+      visibility: "unlisted",
+      releaseId: SAMPLE_RELEASE_ID,
+      title: "Secret Prototype",
+      description: "Private internal playtest",
+      coverUrl,
+    });
+    expect(unlistedOg.enabled).toBe(false);
+    expect(unlistedOg.reason).toBe("unlisted_release");
+    expect(unlistedOg.noindex).toBe(true);
+    expect(unlistedOg.tags).toEqual([]);
+    expect(unlistedOg.html).toBe("");
+
+    // 4. Taken down / hidden / unpublished -> ZERO OG tags & zero title/cover leakage
+    for (const badStatus of ["taken_down", "hidden_under_review", "unpublished_by_author"] as const) {
+      const html = renderPortalOpenGraphHtml({
+        status: badStatus,
+        visibility: "public",
+        releaseId: SAMPLE_RELEASE_ID,
+        title: "Leaked Title",
+        description: "Leaked Desc",
+        coverUrl,
+      });
+      expect(html).toBe("");
+    }
+
+    // 5. Attribute injection attack in title/description is fully escaped
+    const injected = renderPortalOpenGraphHtml({
+      status: "active",
+      visibility: "public",
+      releaseId: SAMPLE_RELEASE_ID,
+      title: '" /><script>alert(1)</script>',
+      description: "x' onclick='alert(2)",
+    });
+    expect(injected).not.toContain("<script>");
+    expect(injected).toContain("&quot; /&gt;&lt;script&gt;alert(1)&lt;/script&gt;");
+    expect(injected).toContain("x&#39; onclick=&#39;alert(2)");
+  });
+
+  it("assesses HD 16:9 covers without breaking Phase 1 cover validation compatibility", () => {
+    expect(CLOUD_COVER_CAPTURE_SPEC.targetWidth).toBe(1280);
+    expect(CLOUD_COVER_CAPTURE_SPEC.targetHeight).toBe(720);
+    expect(CLOUD_COVER_CAPTURE_SPEC.cleanCaptureEventName).toBe("pressmake:capture-clean-cover");
+    expect(CLOUD_CLEAN_COVER_BRIDGE_EVENTS.requestHideHud).toBe("pressmake:capture-clean-cover");
+
+    const hdWebp = validateCoverImageBytes(makeMinimalWebpVp8x(1280, 720));
+    expect(hdWebp.ok).toBe(true);
+    if (hdWebp.ok) {
+      expect(assessCoverForCloudPublish(hdWebp.value)).toMatchObject({
+        isWidescreen16x9: true,
+        isHdSocialReady: true,
+        meetsOgRecommendedSize: true,
+        isPreferredFormat: true,
+        warnings: [],
+      });
+    }
+
+    // Legacy 480x480 JPEG still validates cleanly, with advisory quality warnings only
+    const legacyJpeg = validateCoverImageBytes(makeMinimalJpeg(480, 480));
+    expect(legacyJpeg.ok).toBe(true);
+    if (legacyJpeg.ok) {
+      const assessment = assessCoverForCloudPublish(legacyJpeg.value);
+      expect(assessment.isWidescreen16x9).toBe(false);
+      expect(assessment.isHdSocialReady).toBe(false);
+      expect(assessment.warnings.length).toBeGreaterThan(0);
+    }
+  });
+
+  it("enforces strict opt-in Remix gate, extension allowlist, traversal/build-trap blocking & SSRF-proof manifests", () => {
+    expect(CLOUD_REMIX_ALLOWED_EXTENSIONS).toEqual([
+      ".html",
+      ".js",
+      ".mjs",
+      ".css",
+      ".json",
+      ".svg",
+      ".png",
+      ".jpg",
+      ".jpeg",
+      ".webp",
+      ".wav",
+      ".ogg",
+      ".mp3",
+      ".glb",
+      ".gltf",
+      ".txt",
+      ".md",
+    ]);
+
+    // 1. Strict opt-in gate (default false!)
+    expect(
+      canReleaseBeRemixed({ status: "active", visibility: "public", allowRemix: true }),
+    ).toEqual({ ok: true, value: true });
+    expect(canReleaseBeRemixed({ status: "active", visibility: "public" })).toMatchObject({
+      ok: false,
+      error: { code: "REMIX_NOT_ALLOWED" },
+    });
+    expect(
+      canReleaseBeRemixed({ status: "active", visibility: "public", allowRemix: false }),
+    ).toMatchObject({ ok: false, error: { code: "REMIX_NOT_ALLOWED" } });
+    expect(
+      canReleaseBeRemixed({ status: "active", visibility: "unlisted", allowRemix: true }),
+    ).toMatchObject({ ok: false, error: { code: "REMIX_NOT_ALLOWED" } });
+    expect(
+      canReleaseBeRemixed({ status: "taken_down", visibility: "public", allowRemix: true }),
+    ).toMatchObject({ ok: false, error: { code: "RELEASE_TAKEN_DOWN" } });
+    expect(
+      canReleaseBeRemixed({ status: "hidden_under_review", visibility: "public", allowRemix: true }),
+    ).toMatchObject({ ok: false, error: { code: "RELEASE_HIDDEN" } });
+
+    // 2. Strict path & extension allowlist
+    expect(isAllowedRemixFileExtension("README.md")).toBe(true);
+    expect(isAllowedRemixFileExtension("assets/hero.glb")).toBe(true);
+    expect(isAllowedRemixFileExtension("assets/decoder.wasm")).toBe(false);
+    expect(isAllowedRemixFileExtension("scripts/run.sh")).toBe(false);
+    expect(inferAllowedRemixContentType("notes/README.md")).toMatchObject({
+      ok: true,
+      value: { extension: ".md", contentType: "text/markdown; charset=utf-8" },
+    });
+    expect(resolveRemixImportPathSegments("assets/models/hero.glb")).toEqual({
+      ok: true,
+      value: ["assets", "models", "hero.glb"],
+    });
+    expect(validateRemixFileRoutePath("src/game.mjs")).toEqual({ ok: true, value: "src/game.mjs" });
+
+    // Path traversal, hidden/dotfile, node_modules, build-hook traps, dangerous binaries
+    for (const badPath of [
+      "../escape.js",
+      "assets/../../escape.js",
+      "/etc/passwd",
+      "assets\\evil.js",
+      "index.html\0.png",
+      "%2e%2e/index.html",
+      "assets/CON.txt",
+      "node_modules/evil/index.js",
+      "package.json",
+      "sub/vite.config.js",
+      "api/v1/fake.json",
+    ]) {
+      expect(validateSafeRemixRelativePath(badPath)).toMatchObject({
+        ok: false,
+        error: { code: "PATH_UNSAFE" },
+      });
+    }
+    for (const secretPath of [".env", ".pressmake/project.json", ".git/config", "keys/id_rsa"]) {
+      expect(validateSafeRemixRelativePath(secretPath)).toMatchObject({
+        ok: false,
+        error: { code: "SECRET_FILE_BLOCKED" },
+      });
+    }
+    for (const badExtPath of [
+      "bin/payload.exe",
+      "run.sh",
+      "install.bat",
+      "mod.wasm",
+      "data.bin",
+      "archive.zip",
+      "game.pck",
+    ]) {
+      expect(validateSafeRemixRelativePath(badExtPath)).toMatchObject({
+        ok: false,
+        error: { code: "EXTENSION_NOT_ALLOWED" },
+      });
+    }
+
+    // 3. Full Remix bundle manifest validation & SSRF defense
+    const makeValidRemixManifest = (overrides: Record<string, unknown> = {}) => ({
+      schemaVersion: 1,
+      sourceReleaseId: SAMPLE_RELEASE_ID,
+      sourceTitle: "Sunlit Cove",
+      sourceDescription: "Remixable starter",
+      sourceTags: ["3D", "Cozy"],
+      sourceEngineId: "three-3d",
+      sourceServingProfile: "standard-static",
+      sourceAuthor: { id: "usr_1", handle: "ada", displayName: "Ada" },
+      sourcePlayUrl: buildPortalProjectUrl("sunlit-cove"),
+      sourceProjectSlug: "sunlit-cove",
+      sourceProjectUrl: buildPortalProjectUrl("sunlit-cove"),
+      sourceCoverUrl: buildPortalCoverUrl(SAMPLE_RELEASE_ID, "webp"),
+      sourcePublishedAt: "2026-12-07T00:00:00.000Z",
+      entry: "index.html",
+      artifactDigestHex: SAMPLE_SHA,
+      fileCount: 3,
+      totalBytes: 512 + 2048 + 256,
+      files: [
+        {
+          path: "index.html",
+          bytes: 512,
+          sha256Hex: SAMPLE_SHA,
+          contentType: "text/html; charset=utf-8",
+          downloadUrl: CLOUD_API_ROUTES.releaseRemixFile(SAMPLE_RELEASE_ID, "index.html"),
+        },
+        {
+          path: "assets/main.js",
+          bytes: 2048,
+          sha256Hex: SAMPLE_SHA_B,
+          contentType: "text/javascript; charset=utf-8",
+          downloadUrl: `${DEFAULT_PORTAL_ORIGIN}${CLOUD_API_ROUTES.releaseRemixFile(SAMPLE_RELEASE_ID, "assets/main.js")}`,
+        },
+        {
+          path: "README.md",
+          bytes: 256,
+          sha256Hex: SAMPLE_SHA,
+          contentType: "text/markdown; charset=utf-8",
+          downloadUrl: CLOUD_API_ROUTES.releaseRemixFile(SAMPLE_RELEASE_ID, "README.md"),
+        },
+      ],
+      omittedPaths: ["assets/meshopt.wasm"],
+      ...overrides,
+    });
+
+    const validBundle = validateRemixBundleManifest(makeValidRemixManifest());
+    expect(validBundle.ok).toBe(true);
+    if (validBundle.ok) {
+      const attr = buildRemixAttributionRecord(validBundle.value, "2026-12-07T02:00:00.000Z");
+      expect(validateRemixAttributionRecord(attr)).toEqual({ ok: true, value: attr });
+    }
+
+    // SSRF downloadUrl to attacker origin blocked
+    const ssrfBundle = validateRemixBundleManifest(
+      makeValidRemixManifest({
+        files: [
+          {
+            path: "index.html",
+            bytes: 512,
+            sha256Hex: SAMPLE_SHA,
+            contentType: "text/html; charset=utf-8",
+            downloadUrl: `https://evil.com/api/v1/releases/${SAMPLE_RELEASE_ID}/remix-bundle/files/index.html`,
+          },
+        ],
+        fileCount: 1,
+        totalBytes: 512,
+      }),
+    );
+    expect(ssrfBundle).toMatchObject({ ok: false, error: { code: "REMIX_BUNDLE_INVALID" } });
+
+    // Oversized file & oversized total blocked
+    const hugeSingle = validateRemixBundleManifest(
+      makeValidRemixManifest({
+        files: [
+          {
+            path: "index.html",
+            bytes: 512,
+            sha256Hex: SAMPLE_SHA,
+            contentType: "text/html; charset=utf-8",
+            downloadUrl: CLOUD_API_ROUTES.releaseRemixFile(SAMPLE_RELEASE_ID, "index.html"),
+          },
+          {
+            path: "assets/huge.glb",
+            bytes: CLOUD_REMIX_LIMITS.maxSingleFileBytes + 1,
+            sha256Hex: SAMPLE_SHA_B,
+            contentType: "model/gltf-binary",
+            downloadUrl: CLOUD_API_ROUTES.releaseRemixFile(SAMPLE_RELEASE_ID, "assets/huge.glb"),
+          },
+        ],
+        fileCount: 2,
+        totalBytes: 512 + CLOUD_REMIX_LIMITS.maxSingleFileBytes + 1,
+      }),
+    );
+    expect(hugeSingle).toMatchObject({ ok: false, error: { code: "FILE_TOO_LARGE" } });
+
+    // 4. Phase 2 error codes, quotas, IPC channels & strict bridge backward compatibility
+    expect(CLOUD_API_ROUTES.releaseRemixBundle(SAMPLE_RELEASE_ID)).toBe(
+      `/api/v1/releases/${SAMPLE_RELEASE_ID}/remix-bundle`,
+    );
+    expect(getHttpStatusForCloudError("PROJECT_NOT_FOUND")).toBe(404);
+    expect(getHttpStatusForCloudError("PROJECT_SLUG_INVALID")).toBe(400);
+    expect(getHttpStatusForCloudError("PROJECT_SLUG_CONFLICT")).toBe(409);
+    expect(getHttpStatusForCloudError("REVISION_CONFLICT")).toBe(409);
+    expect(getHttpStatusForCloudError("REMIX_NOT_ALLOWED")).toBe(403);
+    expect(getHttpStatusForCloudError("REMIX_RATE_LIMITED")).toBe(429);
+    expect(getHttpStatusForCloudError("REMIX_BUNDLE_INVALID")).toBe(400);
+    expect(createCloudError("REVISION_CONFLICT", "race").retryable).toBe(true);
+    expect(createCloudError("REMIX_RATE_LIMITED", "slow").retryable).toBe(true);
+    expect(createCloudError("REMIX_NOT_ALLOWED", "disabled").retryable).toBe(false);
+
+    expect(CLOUD_DEFAULT_QUOTAS.remixBundlesPerIpPerHour).toBeGreaterThan(0);
+    expect(CLOUD_DEFAULT_QUOTAS.remixFilesPerIpPerHour).toBeGreaterThan(
+      CLOUD_DEFAULT_QUOTAS.remixBundlesPerIpPerHour,
+    );
+
+    expect(CLOUD_IPC_CHANNELS.resolveProject).toBe("pressmake:cloud:resolveProject");
+    expect(CLOUD_IPC_CHANNELS.saveCloudCover).toBe("pressmake:cloud:saveCloudCover");
+    expect(CLOUD_IPC_CHANNELS.fetchRemixBundle).toBe("pressmake:cloud:fetchRemixBundle");
+    expect(CLOUD_IPC_CHANNELS.importRemixProject).toBe("pressmake:cloud:importRemixProject");
+    expect(CLOUD_IPC_CHANNELS.remixProgressPush).toBe("pressmake:cloud:remixProgress");
+
+    type AssertPhase2CompleteHasRemix =
+      PressMakeCloudDesktopBridgePhase2Complete["cloudImportRemixProject"] extends (
+        ...args: never[]
+      ) => unknown
+        ? true
+        : never;
+    const phase2BridgeCheck: AssertPhase2CompleteHasRemix = true;
+    expect(phase2BridgeCheck).toBe(true);
   });
 });

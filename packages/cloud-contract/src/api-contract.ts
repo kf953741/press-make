@@ -34,7 +34,12 @@ import {
   type CloudPublishManifest,
   type ManifestValidationLimits,
 } from "./manifest-security.js";
-import { isValidReleaseId, type GameIframeAttributes } from "./origin-policy.js";
+import {
+  isValidProjectSlug,
+  isValidReleaseId,
+  type GameIframeAttributes,
+} from "./origin-policy.js";
+import { validateSafeRemixRelativePath } from "./remix-security.js";
 
 const EMAIL_RE = /^[^\s@]{1,64}@[^\s@]{1,253}\.[^\s@]{2,63}$/;
 const OTP_CODE_RE = /^\d{6}$/;
@@ -44,6 +49,7 @@ const OPAQUE_TOKEN_RE = /^[A-Za-z0-9._~-]{16,256}$/;
 const CONTROL_CHAR_RE = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/;
 const TAG_RE = /^[\p{L}\p{N}][\p{L}\p{N}\s_-]{0,23}$/u;
 const PROJECT_KEY_RE = /^[a-zA-Z0-9._-]{1,128}$/;
+const IDEMPOTENCY_KEY_RE = /^[A-Za-z0-9._:-]{16,128}$/;
 const VIEW_SESSION_NONCE_RE = /^[A-Za-z0-9._-]{8,64}$/;
 
 export const CLOUD_API_ROUTES = {
@@ -73,6 +79,12 @@ export const CLOUD_API_ROUTES = {
     `/api/v1/releases/${encodeURIComponent(releaseId)}/view`,
   releaseReport: (releaseId: string): string =>
     `/api/v1/releases/${encodeURIComponent(releaseId)}/reports`,
+  // Phase 2: stable project resolution & opt-in Remix download routes
+  projectDetail: (slug: string): string => `/api/v1/projects/${encodeURIComponent(slug)}`,
+  releaseRemixBundle: (releaseId: string): string =>
+    `/api/v1/releases/${encodeURIComponent(releaseId)}/remix-bundle`,
+  releaseRemixFile: (releaseId: string, relPath: string): string =>
+    `/api/v1/releases/${encodeURIComponent(releaseId)}/remix-bundle/files/${relPath}`,
   myReleases: "/api/v1/me/releases",
   adminReports: "/api/v1/admin/reports",
   adminTakedownRelease: (releaseId: string): string =>
@@ -86,6 +98,8 @@ export const CLOUD_API_ROUTES = {
   portalDesktopAuth: "/auth/desktop",
   portalPlay: (releaseId: string): string => `/g/${encodeURIComponent(releaseId)}`,
   portalPlayEmbed: (releaseId: string): string => `/g/${encodeURIComponent(releaseId)}?embed=1`,
+  portalProject: (slug: string): string => `/p/${encodeURIComponent(slug)}`,
+  portalProjectEmbed: (slug: string): string => `/p/${encodeURIComponent(slug)}?embed=1`,
   portalCover: (releaseId: string, ext: CloudCoverExtension): string =>
     `/cdn/covers/${encodeURIComponent(releaseId)}.${ext}`,
 } as const;
@@ -102,6 +116,9 @@ export interface CloudHealthResponse {
     readonly githubOAuth: boolean;
     readonly emailOtp: boolean;
     readonly turnstileRequired: boolean;
+    readonly stableProjectLinks?: boolean;
+    readonly remixBundles?: boolean;
+    readonly socialOpenGraph?: boolean;
   };
   readonly limits: {
     readonly maxTotalBytes: number;
@@ -212,6 +229,17 @@ export interface CloudReleaseMetadataInput {
   readonly parentReleaseId?: string;
   readonly projectKey?: string;
   readonly revisionNumber?: number;
+  // Phase 2: stable project slug, concurrency/idempotency & opt-in Remix attribution
+  /** Optional preferred `/p/:slug` on initial project creation (or confirmation on updates). */
+  readonly projectSlug?: string;
+  /** Optional optimistic concurrency guard verifying current `latest_release_id` before switching pointer. */
+  readonly expectedLatestReleaseId?: string;
+  /** Optional retry-safe idempotency key (16..128 URL-safe chars) to deduplicate publish sessions. */
+  readonly idempotencyKey?: string;
+  /** Explicit creator opt-in allowing community Remix download (defaults to `false`). */
+  readonly allowRemix?: boolean;
+  /** Cross-author attribution lineage pointing to a public, active, `allowRemix === true` release. */
+  readonly remixedFromReleaseId?: string;
 }
 
 export interface CloudCoverDeclaration {
@@ -300,15 +328,37 @@ export interface CloudPublishedRelease {
   readonly playUrl: string;
   readonly sandboxOrigin: string;
   readonly coverUrl?: string;
+  readonly coverWidth?: number;
+  readonly coverHeight?: number;
   readonly parentReleaseId?: string;
+  /** Immediately superseded release within the same `(author, projectKey)` stable project lineage. */
+  readonly previousReleaseId?: string;
   readonly projectKey?: string;
+  /** Canonical stable project slug backing `/p/<projectSlug>`. */
+  readonly projectSlug?: string;
+  /** Canonical stable share URL (`https://play.bigsmart.cc/p/<projectSlug>`). */
+  readonly projectUrl?: string;
   readonly revisionNumber?: number;
+  /** True when this immutable release is currently the active pointer target of `/p/<projectSlug>`. */
+  readonly isLatestRelease?: boolean;
   readonly author: CloudReleaseAuthorSummary;
   /** Convenience mirror of `author.avatarUrl` for direct card/player rendering. */
   readonly authorAvatarUrl?: string;
+  /** Current release view count (authoritative for `/releases/:id/view`). */
   readonly viewCount?: number;
+  /** Current release like count (authoritative for `/releases/:id/like`). */
   readonly likeCount?: number;
+  /** Sum of views across all releases belonging to this stable project. */
+  readonly projectTotalViewCount?: number;
+  /** Sum of likes across all releases belonging to this stable project. */
+  readonly projectTotalLikeCount?: number;
   readonly viewerHasLiked?: boolean;
+  /** Explicit creator opt-in flag for Remix (defaults to `false` when omitted). */
+  readonly allowRemix?: boolean;
+  readonly remixedFromReleaseId?: string;
+  readonly remixedFromTitle?: string;
+  readonly remixedFromAuthorHandle?: string;
+  readonly remixCount?: number;
   readonly publishedAt: string;
   readonly updatedAt: string;
 }
@@ -318,6 +368,7 @@ export interface CloudUpdateReleaseRequest {
   readonly title?: string;
   readonly description?: string;
   readonly tags?: readonly string[];
+  readonly allowRemix?: boolean;
 }
 
 export interface CloudUnpublishReleaseResponse {
@@ -343,14 +394,31 @@ export interface CloudCommunityReleaseCard {
   readonly tags: readonly string[];
   readonly engineId: CloudSupportedEngineId;
   readonly playUrl: string;
+  /** Stable project slug (`/p/<projectSlug>`) when this release belongs to a stable project. */
+  readonly projectSlug?: string;
+  /** Canonical stable share URL (`https://play.bigsmart.cc/p/<projectSlug>`). */
+  readonly projectUrl?: string;
+  readonly revisionNumber?: number;
   readonly coverUrl?: string;
   readonly totalBytes: number;
   readonly author: CloudReleaseAuthorSummary;
   /** Convenience mirror of `author.avatarUrl` for direct card rendering. */
   readonly authorAvatarUrl?: string;
+  /** Current release view count (paired with `releaseId` for engagement endpoints). */
   readonly viewCount?: number;
+  /** Current release like count (paired with `releaseId` and `viewerHasLiked`). */
   readonly likeCount?: number;
+  /** Cumulative view count across all revisions of this stable project. */
+  readonly projectTotalViewCount?: number;
+  /** Cumulative like count across all revisions of this stable project. */
+  readonly projectTotalLikeCount?: number;
   readonly viewerHasLiked?: boolean;
+  /** True only when the creator explicitly enabled opt-in Remix on this release. */
+  readonly allowRemix?: boolean;
+  readonly remixedFromReleaseId?: string;
+  readonly remixedFromTitle?: string;
+  readonly remixedFromAuthorHandle?: string;
+  readonly remixCount?: number;
   readonly publishedAt: string;
 }
 
@@ -363,6 +431,12 @@ export interface CloudFeedQuery {
   readonly sort: CloudFeedSort;
   readonly range?: CloudFeedTimeRange;
   readonly mine?: boolean;
+  /**
+   * Controls per-project deduplication in feed results.
+   * When omitted, `shouldDedupeFeedProjects()` defaults to `true` for the public community
+   * square (`!mine`) and `false` for creator history (`mine === true`).
+   */
+  readonly dedupeProjects?: boolean;
 }
 
 export interface CloudToggleLikeResponse {
@@ -409,10 +483,57 @@ export type CloudReleasePlayResponse =
       readonly iframe: GameIframeAttributes;
       readonly noindex: boolean;
       readonly reportEndpoint: string;
+      /** Present ONLY when `release.status === "active" && release.visibility === "public" && release.allowRemix === true`. */
+      readonly remixEndpoint?: string;
     }
   | {
       readonly available: false;
       readonly releaseId: string;
+      readonly status: Exclude<CloudReleaseStatus, "active">;
+      readonly message: string;
+    };
+
+export interface CloudProjectRevisionSummary {
+  readonly releaseId: string;
+  readonly revisionNumber: number;
+  readonly title: string;
+  readonly visibility: CloudVisibility;
+  readonly status: CloudReleaseStatus;
+  readonly playUrl: string;
+  readonly coverUrl?: string;
+  readonly publishedAt: string;
+}
+
+export interface CloudStableProjectPointer {
+  readonly slug: string;
+  readonly projectKey: string;
+  readonly projectUrl: string;
+  readonly latestReleaseId: string;
+  readonly latestRevisionNumber: number;
+  readonly previousReleaseId?: string;
+  readonly releaseCount: number;
+  readonly status: CloudReleaseStatus;
+  readonly visibility: CloudVisibility;
+  readonly totalViewCount: number;
+  readonly totalLikeCount: number;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export type CloudProjectResolveResponse =
+  | {
+      readonly available: true;
+      readonly project: CloudStableProjectPointer;
+      readonly release: CloudPublishedRelease;
+      readonly iframe: GameIframeAttributes;
+      readonly noindex: boolean;
+      readonly reportEndpoint: string;
+      readonly remixEndpoint?: string;
+      readonly recentRevisions?: readonly CloudProjectRevisionSummary[];
+    }
+  | {
+      readonly available: false;
+      readonly slug: string;
       readonly status: Exclude<CloudReleaseStatus, "active">;
       readonly message: string;
     };
@@ -775,6 +896,71 @@ export function validateReleaseMetadataInput(
     revisionNumber = obj.revisionNumber;
   }
 
+  let projectSlug: string | undefined;
+  if (obj.projectSlug !== undefined) {
+    if (typeof obj.projectSlug !== "string") {
+      return validationFail("PROJECT_SLUG_INVALID", "projectSlug must be a string");
+    }
+    const normalizedSlug = obj.projectSlug.trim().toLowerCase();
+    if (!isValidProjectSlug(normalizedSlug)) {
+      return validationFail(
+        "PROJECT_SLUG_INVALID",
+        `projectSlug "${obj.projectSlug}" must be ${CLOUD_LIMITS.minProjectSlugLength}-${CLOUD_LIMITS.maxProjectSlugLength} lowercase alphanumeric/single-hyphen characters and not reserved`,
+      );
+    }
+    projectSlug = normalizedSlug;
+  }
+
+  let expectedLatestReleaseId: string | undefined;
+  if (obj.expectedLatestReleaseId !== undefined) {
+    if (
+      typeof obj.expectedLatestReleaseId !== "string" ||
+      !isValidReleaseId(obj.expectedLatestReleaseId)
+    ) {
+      return validationFail(
+        "INVALID_REQUEST",
+        "expectedLatestReleaseId is not a valid releaseId",
+      );
+    }
+    expectedLatestReleaseId = obj.expectedLatestReleaseId;
+  }
+
+  let idempotencyKey: string | undefined;
+  if (obj.idempotencyKey !== undefined) {
+    if (
+      typeof obj.idempotencyKey !== "string" ||
+      !IDEMPOTENCY_KEY_RE.test(obj.idempotencyKey.trim())
+    ) {
+      return validationFail(
+        "INVALID_REQUEST",
+        `idempotencyKey must be ${CLOUD_LIMITS.minIdempotencyKeyLength}-${CLOUD_LIMITS.maxIdempotencyKeyLength} URL-safe characters`,
+      );
+    }
+    idempotencyKey = obj.idempotencyKey.trim();
+  }
+
+  let allowRemix: boolean | undefined;
+  if (obj.allowRemix !== undefined) {
+    if (typeof obj.allowRemix !== "boolean") {
+      return validationFail("INVALID_REQUEST", "allowRemix must be a boolean");
+    }
+    allowRemix = obj.allowRemix;
+  }
+
+  let remixedFromReleaseId: string | undefined;
+  if (obj.remixedFromReleaseId !== undefined) {
+    if (
+      typeof obj.remixedFromReleaseId !== "string" ||
+      !isValidReleaseId(obj.remixedFromReleaseId)
+    ) {
+      return validationFail(
+        "INVALID_REQUEST",
+        "remixedFromReleaseId is not a valid releaseId",
+      );
+    }
+    remixedFromReleaseId = obj.remixedFromReleaseId;
+  }
+
   return validationOk({
     title: title.value,
     description: description.value,
@@ -783,6 +969,11 @@ export function validateReleaseMetadataInput(
     ...(parentReleaseId !== undefined ? { parentReleaseId } : {}),
     ...(projectKey !== undefined ? { projectKey } : {}),
     ...(revisionNumber !== undefined ? { revisionNumber } : {}),
+    ...(projectSlug !== undefined ? { projectSlug } : {}),
+    ...(expectedLatestReleaseId !== undefined ? { expectedLatestReleaseId } : {}),
+    ...(idempotencyKey !== undefined ? { idempotencyKey } : {}),
+    ...(allowRemix !== undefined ? { allowRemix } : {}),
+    ...(remixedFromReleaseId !== undefined ? { remixedFromReleaseId } : {}),
   });
 }
 
@@ -865,12 +1056,23 @@ export function validateUpdateReleaseRequest(
   const obj = asPlainRecord(raw);
   if (!obj) return validationFail("INVALID_REQUEST", "Update body must be a JSON object");
 
-  // Guard immutability explicitly if a caller attempts to mutate release artifacts.
-  for (const forbidden of ["files", "manifest", "artifactDigestHex", "releaseId", "entry", "engineId"]) {
+  // Guard immutability explicitly if a caller attempts to mutate release artifacts or lineage.
+  for (const forbidden of [
+    "files",
+    "manifest",
+    "artifactDigestHex",
+    "releaseId",
+    "entry",
+    "engineId",
+    "remixedFromReleaseId",
+    "projectSlug",
+    "projectKey",
+    "previousReleaseId",
+  ]) {
     if (Object.prototype.hasOwnProperty.call(obj, forbidden)) {
       return validationFail(
         "RELEASE_IMMUTABLE",
-        `Release artifact field "${forbidden}" is immutable; publish a new release version instead`,
+        `Release field "${forbidden}" is immutable; publish a new release version instead`,
       );
     }
   }
@@ -903,15 +1105,24 @@ export function validateUpdateReleaseRequest(
     tags = res.value;
   }
 
+  let allowRemix: boolean | undefined;
+  if (obj.allowRemix !== undefined) {
+    if (typeof obj.allowRemix !== "boolean") {
+      return validationFail("INVALID_REQUEST", "allowRemix must be a boolean");
+    }
+    allowRemix = obj.allowRemix;
+  }
+
   if (
     visibility === undefined &&
     title === undefined &&
     description === undefined &&
-    tags === undefined
+    tags === undefined &&
+    allowRemix === undefined
   ) {
     return validationFail(
       "INVALID_REQUEST",
-      "At least one mutable metadata field (visibility, title, description, tags) must be provided",
+      "At least one mutable metadata field (visibility, title, description, tags, allowRemix) must be provided",
     );
   }
 
@@ -923,6 +1134,7 @@ export function validateUpdateReleaseRequest(
     ...(title !== undefined ? { title } : {}),
     ...(description !== undefined ? { description } : {}),
     ...(tags !== undefined ? { tags } : {}),
+    ...(allowRemix !== undefined ? { allowRemix } : {}),
   });
 }
 
@@ -1038,16 +1250,87 @@ export function validateFeedQuery(
     }
   }
 
+  let dedupeProjects: boolean | undefined;
+  if (raw.dedupeProjects !== undefined && raw.dedupeProjects !== "") {
+    if (typeof raw.dedupeProjects === "boolean") {
+      dedupeProjects = raw.dedupeProjects;
+    } else {
+      const dedupeStr = String(raw.dedupeProjects).trim().toLowerCase();
+      if (dedupeStr === "true" || dedupeStr === "1") {
+        dedupeProjects = true;
+      } else if (dedupeStr === "false" || dedupeStr === "0") {
+        dedupeProjects = false;
+      } else {
+        return validationFail(
+          "INVALID_REQUEST",
+          'dedupeProjects must be a boolean ("true", "false", "1", or "0")',
+        );
+      }
+    }
+  }
+
   return validationOk({
     limit,
     sort,
     range,
     ...(mine ? { mine: true } : {}),
+    ...(dedupeProjects !== undefined ? { dedupeProjects } : {}),
     ...(cursor !== undefined ? { cursor } : {}),
     ...(engineId !== undefined ? { engineId } : {}),
     ...(tag !== undefined ? { tag } : {}),
     ...(q !== undefined ? { q } : {}),
   });
+}
+
+/**
+ * Resolves effective feed project-deduplication mode:
+ * - Public community square (`!query.mine`) defaults to `true` (one latest active card per project)
+ * - Creator "My Games" (`query.mine === true`) defaults to `false` unless explicitly enabled
+ */
+export function shouldDedupeFeedProjects(
+  query: Pick<CloudFeedQuery, "mine" | "dedupeProjects">,
+): boolean {
+  if (query.dedupeProjects !== undefined) return query.dedupeProjects;
+  return !query.mine;
+}
+
+/**
+ * Computes the strictly monotonically increasing cloud revision number for an in-place
+ * project update. Preserves an explicit initial revision hint (e.g. local revision 3 on
+ * first publish) while guaranteeing every subsequent publish strictly exceeds the prior
+ * `latestRevisionNumber`.
+ */
+export function computeNextMonotonicRevisionNumber(params: {
+  readonly currentLatestRevisionNumber?: number | null;
+  readonly requestedRevisionNumber?: number | null;
+}): number {
+  const current =
+    typeof params.currentLatestRevisionNumber === "number" &&
+    Number.isInteger(params.currentLatestRevisionNumber) &&
+    params.currentLatestRevisionNumber > 0
+      ? params.currentLatestRevisionNumber
+      : 0;
+  const requested =
+    typeof params.requestedRevisionNumber === "number" &&
+    Number.isInteger(params.requestedRevisionNumber) &&
+    params.requestedRevisionNumber > 0
+      ? params.requestedRevisionNumber
+      : 1;
+  return Math.max(current + 1, requested);
+}
+
+export function validateProjectSlugParam(raw: unknown): ValidationResult<string> {
+  if (typeof raw !== "string") {
+    return validationFail("PROJECT_SLUG_INVALID", "project slug must be a string");
+  }
+  const trimmed = raw.trim().toLowerCase();
+  if (!isValidProjectSlug(trimmed)) {
+    return validationFail(
+      "PROJECT_SLUG_INVALID",
+      `project slug "${raw}" is invalid or reserved`,
+    );
+  }
+  return validationOk(trimmed);
 }
 
 export function validateReleaseIdParam(raw: unknown): ValidationResult<string> {
@@ -1209,4 +1492,12 @@ export function validateAdminRestoreRequest(
  */
 export function validateStagingFileRoutePath(rawRelPath: string): ValidationResult<string> {
   return validateSafeRelativeArtifactPath(rawRelPath);
+}
+
+/**
+ * Convenience validator for Remix file download route path parameters
+ * (`/api/v1/releases/:id/remix-bundle/files/<relPath>`).
+ */
+export function validateRemixFileRoutePath(rawRelPath: string): ValidationResult<string> {
+  return validateSafeRemixRelativePath(rawRelPath);
 }

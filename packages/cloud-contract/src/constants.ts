@@ -5,6 +5,66 @@
  */
 
 export const CLOUD_CONTRACT_VERSION = 1 as const;
+export const CLOUD_CONTRACT_PHASE = "phase-2" as const;
+
+export const CLOUD_PROJECT_UNAVAILABLE_POLICY = "fail_closed_no_rollback" as const;
+
+/**
+ * Reserved lowercase slugs blocked from `/p/:slug` so stable project links can never
+ * shadow portal routes, API namespaces, or well-known web endpoints.
+ */
+export const CLOUD_RESERVED_PROJECT_SLUGS = [
+  "api",
+  "cdn",
+  "auth",
+  "admin",
+  "assets",
+  "health",
+  "feed",
+  "new",
+  "edit",
+  "login",
+  "logout",
+  "me",
+  "play",
+  "p",
+  "g",
+  "remix",
+  "report",
+  "reports",
+  "settings",
+  "static",
+  "robots",
+  "sitemap",
+  "favicon",
+  "well-known",
+] as const;
+
+/**
+ * Strict declarative/web-game file extension allowlist for Phase 2 opt-in Remix bundles.
+ * Explicitly excludes executable binaries, shell scripts, native libraries, archives,
+ * WASM blobs, source maps, and secret/config files.
+ */
+export const CLOUD_REMIX_ALLOWED_EXTENSIONS = [
+  ".html",
+  ".js",
+  ".mjs",
+  ".css",
+  ".json",
+  ".svg",
+  ".png",
+  ".jpg",
+  ".jpeg",
+  ".webp",
+  ".wav",
+  ".ogg",
+  ".mp3",
+  ".glb",
+  ".gltf",
+  ".txt",
+  ".md",
+] as const;
+export type CloudRemixAllowedExtension = (typeof CLOUD_REMIX_ALLOWED_EXTENSIONS)[number];
 
 export const CLOUD_PHASE1_SUPPORTED_ENGINES = ["phaser-2d", "three-3d"] as const;
 export type CloudSupportedEngineId = (typeof CLOUD_PHASE1_SUPPORTED_ENGINES)[number];
@@ -156,6 +216,49 @@ export const CLOUD_LIMITS = {
   viewDedupeWindowSeconds: 1800,
   minViewSessionNonceLength: 8,
   maxViewSessionNonceLength: 64,
+  // Phase 2: stable project slugs, idempotency, Open Graph & Remix bounds
+  minProjectSlugLength: 3,
+  maxProjectSlugLength: 64,
+  maxProjectKeyLength: 128,
+  minIdempotencyKeyLength: 16,
+  maxIdempotencyKeyLength: 128,
+  maxOgTitleLength: 120,
+  maxOgDescriptionLength: 200,
+} as const;
+
+/**
+ * Recommended HD 16:9 cover specification for clean HUD-less stage capture and
+ * Open Graph / Twitter `summary_large_image` social previews.
+ * Compatible with existing `CLOUD_LIMITS` & `validateCoverImageBytes`.
+ */
+export const CLOUD_COVER_CAPTURE_SPEC = {
+  targetWidth: 1280,
+  targetHeight: 720,
+  recommendedMinWidth: 640,
+  recommendedMinHeight: 360,
+  ogIdealWidth: 1200,
+  ogIdealHeight: 630,
+  aspectRatio: 16 / 9,
+  aspectRatioTolerance: 0.08,
+  preferredFormats: ["image/webp", "image/png"] as const,
+  maxBytes: 2 * MIB,
+  cleanCaptureEventName: "pressmake:capture-clean-cover" as const,
+  cleanCaptureReadyEventName: "pressmake:capture-clean-cover:ready" as const,
+  cleanCaptureRestoreEventName: "pressmake:capture-clean-cover:restore" as const,
+  cleanCaptureAckTimeoutMs: 350,
+} as const;
+
+/**
+ * Hard resource caps enforced on both server Remix bundle responses and local
+ * Desktop static import to prevent disk-fill or zip-bomb style abuse.
+ */
+export const CLOUD_REMIX_LIMITS = {
+  maxFilesPerRemix: 64,
+  maxSingleFileBytes: 15 * MIB,
+  maxTotalBytes: 30 * MIB,
+  maxPathLength: 240,
+  maxPathDepth: 8,
+  maxOmittedPathsListed: 64,
 } as const;
 
 export const CLOUD_DEFAULT_QUOTAS = {
@@ -175,4 +278,9 @@ export const CLOUD_DEFAULT_QUOTAS = {
   likeActionsPerIpPerHour: 180,
   viewRecordsPerIpPerHour: 120,
   viewRecordsPerAccountPerHour: 240,
+  // Phase 2: opt-in Remix manifest & file download rate limits
+  remixBundlesPerIpPerHour: 30,
+  remixBundlesPerAccountPerHour: 60,
+  remixFilesPerIpPerHour: 600,
+  remixFilesPerAccountPerHour: 1200,
 } as const;
