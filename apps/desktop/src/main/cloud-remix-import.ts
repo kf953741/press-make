@@ -14,7 +14,8 @@
  */
 
 import { randomUUID } from "node:crypto";
-import { lstat, mkdir, open, readFile, realpath, rm } from "node:fs/promises";
+import { lstatSync, rmSync, type BigIntStats } from "node:fs";
+import { lstat, mkdir, mkdtemp, open, realpath } from "node:fs/promises";
 import path from "node:path";
 import {
   CLOUD_REMIX_LIMITS,
@@ -36,6 +37,9 @@ import {
   LocalLedger,
   assertLocalNonNetworkRootAsync,
   assertNoSymlinkPath,
+  assertNoSymlinkPathSync,
+  isOutsideRoot,
+  readRegularFileBounded,
   renameWithWindowsRetry,
 } from "@pressmake/core";
 import type { ProjectMeta, SessionSnapshot } from "@pressmake/protocol";
@@ -63,7 +67,7 @@ function isAbortError(err: unknown, signal?: AbortSignal): boolean {
 
 function isStrictlyInsideDir(canonicalRoot: string, canonicalTarget: string): boolean {
   const rel = path.relative(canonicalRoot, canonicalTarget);
-  return Boolean(rel && !rel.startsWith("..") && !path.isAbsolute(rel));
+  return Boolean(rel && !isOutsideRoot(rel));
 }
 
 function resolveImportedProjectName(sourceTitle: string, requestedName?: string): string {
@@ -91,36 +95,14 @@ function sanitizeProjectDirSlug(name: string): string {
   return slug || "remix-game";
 }
 
-function assertNoPathHierarchyCollisions(files: readonly { readonly path: string }[]): void {
-  const lowerFiles = new Set<string>();
-  const lowerDirs = new Set<string>();
-  for (const file of files) {
-    const segCheck = resolveRemixImportPathSegments(file.path);
-    if (!segCheck.ok) {
-      throw new PressMakeCloudApiError("REMIX_BUNDLE_INVALID", segCheck.error.message, {
-        details: { validationCode: segCheck.error.code, ...(segCheck.error.details ?? {}) },
-      });
-    }
-    const lowerPath = file.path.toLowerCase();
-    if (lowerFiles.has(lowerPath) || lowerDirs.has(lowerPath)) {
-      throw new PressMakeCloudApiError(
-        "REMIX_BUNDLE_INVALID",
-        `Remix bundle contains colliding file/directory path: ${file.path}`,
-      );
-    }
-    lowerFiles.add(lowerPath);
-    const segments = segCheck.value;
-    let prefix = "";
-    for (let i = 0; i < segments.length - 1; i++) {
-      prefix = prefix ? `${prefix}/${segments[i]!.toLowerCase()}` : segments[i]!.toLowerCase();
-      if (lowerFiles.has(prefix)) {
-        throw new PressMakeCloudApiError(
-          "REMIX_BUNDLE_INVALID",
-          `Remix bundle path "${file.path}" collides with file "${prefix}"`,
-        );
-      }
-      lowerDirs.add(prefix);
-    }
+function isSameFilesystemEntry(current: BigIntStats, original: BigIntStats): boolean {
+  return current.dev === original.dev && current.ino === original.ino;
+}
+
+function assertOriginalDirectory(dir: string, identity: BigIntStats): void {
+  assertNoSymlinkPathSync(dir, { leaf: "directory" });
+  if (!isSameFilesystemEntry(lstatSync(dir, { bigint: true }), identity)) {
+    throw new PressMakeCloudApiError("PATH_UNSAFE", "Remix import directory changed during the operation");
   }
 }
 
@@ -141,7 +123,7 @@ async function allocateUniqueProjectDir(
   const slug = sanitizeProjectDirSlug(projectName);
   const stamp = Date.now().toString(36);
   for (let attempt = 0; attempt < 8; attempt++) {
-    const suffix = randomUUID().slice(0, 6);
+    const suffix = randomUUID();
     const candidate = path.join(canonicalManagedRoot, `${slug}-remix-${stamp}-${suffix}`);
     if (path.dirname(candidate) !== canonicalManagedRoot) {
       throw new PressMakeCloudApiError("PATH_UNSAFE", "Computed Remix project directory escapes managed root");
@@ -193,16 +175,13 @@ export async function readWorkspaceRemixAttribution(
 
     const attrPath = path.join(canonicalMetaDir, CLOUD_REMIX_ATTRIBUTION_FILENAME);
     await assertNoSymlinkPath(attrPath, { leaf: "file" });
-    const st = await lstat(attrPath);
-    if (!st.isFile() || st.size <= 0 || st.size > MAX_ATTRIBUTION_FILE_BYTES) {
-      return null;
-    }
     const canonicalAttrPath = await realpath(attrPath);
     if (!isStrictlyInsideDir(canonicalMetaDir, canonicalAttrPath)) {
       return null;
     }
 
-    const raw = JSON.parse(await readFile(canonicalAttrPath, "utf8")) as unknown;
+    const bytes = await readRegularFileBounded(attrPath, MAX_ATTRIBUTION_FILE_BYTES);
+    const raw = JSON.parse(bytes.toString("utf8")) as unknown;
     const validated = validateRemixAttributionRecord(raw, originConfig);
     return validated.ok ? validated.value : null;
   } catch {
@@ -253,7 +232,7 @@ export async function importCloudRemixProject(
       stage,
       completedFiles,
       totalFiles,
-      downloadedBytes: Math.min(downloadedBytes, Math.max(totalBytes, downloadedBytes)),
+      downloadedBytes: Math.min(downloadedBytes, totalBytes),
       totalBytes,
       ...(extra?.currentFilePath !== undefined ? { currentFilePath: extra.currentFilePath } : {}),
       ...(extra?.message !== undefined
@@ -262,8 +241,9 @@ export async function importCloudRemixProject(
     });
   };
 
-  let stagingDirToCleanup: string | null = null;
-  let promotedDirToCleanup: string | null = null;
+  let dirToCleanup: string | null = null;
+  let managedRootIdentity: BigIntStats | undefined;
+  let importDirIdentity: BigIntStats | undefined;
 
   try {
     params.signal?.throwIfAborted();
@@ -314,8 +294,6 @@ export async function importCloudRemixProject(
         { secretsToRedact: secrets },
       );
     }
-    assertNoPathHierarchyCollisions(manifest.files);
-
     totalFiles = manifest.files.length;
     totalBytes = manifest.totalBytes;
 
@@ -324,18 +302,20 @@ export async function importCloudRemixProject(
       params.managedProjectsRoot,
       params.driveHelperPath ? { driveHelperPath: params.driveHelperPath } : undefined,
     );
+    await assertNoSymlinkPath(verifiedManagedRoot, { leaf: "directory", allowMissing: true });
     await mkdir(verifiedManagedRoot, { recursive: true });
     await assertNoSymlinkPath(verifiedManagedRoot, { leaf: "directory" });
     const canonicalManagedRoot = await realpath(verifiedManagedRoot);
 
-    const stagingDir = path.join(canonicalManagedRoot, `.pm-remix-tmp-${randomUUID()}`);
-    await mkdir(stagingDir, { mode: 0o700 });
+    managedRootIdentity = lstatSync(canonicalManagedRoot, { bigint: true });
+    const stagingDir = await mkdtemp(path.join(canonicalManagedRoot, ".pm-remix-tmp-"));
+    dirToCleanup = stagingDir;
+    importDirIdentity = lstatSync(stagingDir, { bigint: true });
     await assertNoSymlinkPath(stagingDir, { leaf: "directory" });
     const canonicalStagingDir = await realpath(stagingDir);
     if (!isStrictlyInsideDir(canonicalManagedRoot, canonicalStagingDir)) {
       throw new PressMakeCloudApiError("PATH_UNSAFE", "Remix staging directory escaped managed projects root");
     }
-    stagingDirToCleanup = canonicalStagingDir;
 
     // 3. Stream, verify, and statically write every whitelisted file into staging
     let cumulativeWrittenBytes = 0;
@@ -369,6 +349,9 @@ export async function importCloudRemixProject(
           emitProgress("downloading_files", { currentFilePath: file.path });
         },
       });
+      params.signal?.throwIfAborted();
+      assertOriginalDirectory(canonicalManagedRoot, managedRootIdentity);
+      assertOriginalDirectory(canonicalStagingDir, importDirIdentity);
 
       if (
         downloaded.byteLength !== file.bytes ||
@@ -485,11 +468,25 @@ export async function importCloudRemixProject(
 
     params.signal?.throwIfAborted();
 
-    // Atomically move staging directory into final project directory inside `managedProjectsRoot`
+    // Write the complete readiness marker under a temporary name so the project list
+    // only discovers it at its final path.
+    await assertNoSymlinkPath(stagingMetaDir, { leaf: "directory" });
+    const metaIdentity = lstatSync(stagingMetaDir, { bigint: true });
+    const markerName = ".project-ready.tmp";
+    const markerPath = path.join(stagingMetaDir, markerName);
+    await writeExclusiveFileDurable(markerPath, `${JSON.stringify(projectMeta, null, 2)}\n`);
+    const markerIdentity = lstatSync(markerPath, { bigint: true });
     const finalDir = await allocateUniqueProjectDir(canonicalManagedRoot, projectName);
-    await renameWithWindowsRetry(canonicalStagingDir, finalDir);
-    stagingDirToCleanup = null;
-    promotedDirToCleanup = finalDir;
+    const rootIdentity = managedRootIdentity;
+    const stagingIdentity = importDirIdentity;
+    await renameWithWindowsRetry(canonicalStagingDir, finalDir, params.signal, () => {
+      assertOriginalDirectory(canonicalManagedRoot, rootIdentity);
+      assertOriginalDirectory(canonicalStagingDir, stagingIdentity);
+      if (lstatSync(finalDir, { throwIfNoEntry: false })) {
+        throw new PressMakeCloudApiError("CONFLICT", "Remix target directory already exists");
+      }
+    });
+    dirToCleanup = finalDir;
 
     await assertNoSymlinkPath(finalDir, { leaf: "directory" });
     const canonicalFinalDir = await realpath(finalDir);
@@ -497,16 +494,25 @@ export async function importCloudRemixProject(
       throw new PressMakeCloudApiError("PATH_UNSAFE", "Final Remix project directory escaped managed root");
     }
 
-    // Publish `.pressmake/project.json` LAST as the atomic readiness marker
     const finalMetaDir = path.join(canonicalFinalDir, ".pressmake");
-    await assertNoSymlinkPath(finalMetaDir, { leaf: "directory" });
-    const projectJsonPath = path.join(finalMetaDir, "project.json");
-    await assertNoSymlinkPath(projectJsonPath, { leaf: "file", allowMissing: true });
-    await writeExclusiveFileDurable(projectJsonPath, `${JSON.stringify(projectMeta, null, 2)}\n`);
+    const finalMarker = path.join(finalMetaDir, markerName);
+    const projectJson = path.join(finalMetaDir, "project.json");
+    await renameWithWindowsRetry(finalMarker, projectJson, params.signal, () => {
+      assertOriginalDirectory(canonicalManagedRoot, rootIdentity);
+      assertOriginalDirectory(canonicalFinalDir, stagingIdentity);
+      assertOriginalDirectory(finalMetaDir, metaIdentity);
+      assertNoSymlinkPathSync(finalMarker, { leaf: "file" });
+      if (!isSameFilesystemEntry(lstatSync(finalMarker, { bigint: true }), markerIdentity) ||
+          lstatSync(projectJson, { throwIfNoEntry: false })) {
+        throw new PressMakeCloudApiError("PATH_UNSAFE", "Remix project readiness marker changed during import");
+      }
+    });
 
+    params.signal?.throwIfAborted();
     if (params.authorizeProjectDir) {
       await params.authorizeProjectDir(canonicalFinalDir);
     }
+    params.signal?.throwIfAborted();
     if (params.recentProjects) {
       await params.recentProjects.record({
         workspaceDir: canonicalFinalDir,
@@ -519,7 +525,7 @@ export async function importCloudRemixProject(
     }
 
     // Fully committed and registered: disarm rollback cleanup
-    promotedDirToCleanup = null;
+    dirToCleanup = null;
 
     emitProgress("done", { message: "Remix project imported" });
 
@@ -535,11 +541,14 @@ export async function importCloudRemixProject(
       attribution: attrCheck.value,
     };
   } catch (err) {
-    if (stagingDirToCleanup) {
-      await rm(stagingDirToCleanup, { recursive: true, force: true }).catch(() => {});
-    }
-    if (promotedDirToCleanup) {
-      await rm(promotedDirToCleanup, { recursive: true, force: true }).catch(() => {});
+    if (dirToCleanup && managedRootIdentity && importDirIdentity) {
+      try {
+        assertOriginalDirectory(path.dirname(dirToCleanup), managedRootIdentity);
+        assertOriginalDirectory(dirToCleanup, importDirIdentity);
+        rmSync(dirToCleanup, { recursive: true, force: true });
+      } catch {
+        // A replaced or inaccessible directory no longer belongs to this operation.
+      }
     }
 
     const aborted = isAbortError(err, params.signal);

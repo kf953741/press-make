@@ -915,6 +915,7 @@ export class CloudCommunityPlayerModal {
     if (!backdrop) return;
 
     // Tear down any previous iframe immediately before mounting the new game
+    this.cancelActiveRemixImport();
     this.teardownIframe();
 
     const gen = ++this.openGeneration;
@@ -995,6 +996,7 @@ export class CloudCommunityPlayerModal {
 
   close(): void {
     const closedCard = this.currentCard;
+    this.cancelActiveRemixImport();
     this.openGeneration += 1;
     this.opened = false;
     this.currentCard = null;
@@ -1032,6 +1034,11 @@ export class CloudCommunityPlayerModal {
     if (closedCard) {
       this.opts.onClose?.(closedCard.releaseId);
     }
+  }
+
+  private cancelActiveRemixImport(): void {
+    if (!this.activeRemixOpId) return;
+    void this.opts.bridge.cloudCancelRemixImport?.({ remixOpId: this.activeRemixOpId }).catch(() => {});
   }
 
   /** Re-renders static labels (e.g. after locale switch) without disrupting the active iframe. */

@@ -566,6 +566,8 @@ export const CloudImportRemixProjectRequestSchema = z
   })
   .strict();
 
+export const CloudCancelRemixImportRequestSchema = CloudImportRemixProjectRequestSchema.pick({ remixOpId: true });
+
 export const CheckGodotDesktopTemplatesIpcRequestSchema = z
   .object({
     projectId: z.string().min(1).max(128),

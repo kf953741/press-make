@@ -55,6 +55,7 @@ export const CLOUD_IPC_CHANNELS = {
   saveCloudCover: "pressmake:cloud:saveCloudCover",
   fetchRemixBundle: "pressmake:cloud:fetchRemixBundle",
   importRemixProject: "pressmake:cloud:importRemixProject",
+  cancelRemixImport: "pressmake:cloud:cancelRemixImport",
   remixProgressPush: "pressmake:cloud:remixProgress",
 } as const;
 
@@ -374,6 +375,7 @@ export interface PressMakeCloudDesktopBridge extends PressMakeCloudDesktopBridge
   cloudImportRemixProject?(
     req: CloudDesktopImportRemixProjectRequest,
   ): Promise<CloudDesktopImportRemixProjectResult>;
+  cloudCancelRemixImport?(req: { readonly remixOpId: string }): Promise<{ readonly canceled: boolean }>;
   onCloudRemixProgress?(callback: (event: CloudRemixImportProgressEvent) => void): () => void;
 }
 

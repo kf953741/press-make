@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type {
   CloudBeginBrowserLoginResult,
@@ -1174,6 +1175,13 @@ describe("PressMake Cloud Phase 1.5 — Community Gallery & Sandboxed Player UI"
       "https://play.bigsmart.cc/g/relfallback0002",
       expect.any(String),
     );
+  });
+
+  it("refreshes the Workbench project list after Remix without opening the imported workspace", () => {
+    const main = readFileSync(new URL("../main.ts", import.meta.url), "utf8");
+    const callback = main.match(/onRemixImported: async \(result\) => \{([\s\S]*?)\n\s*\},/)?.[1];
+    expect(callback).toContain("refreshManagedProjects()");
+    expect(callback).not.toMatch(/openProjectByPath|openProject|preview/);
   });
 
   it("handles opt-in Remix end-to-end: blocks tampered manifest, streams progress without reloading iframe, and triggers onRemixImported", async () => {

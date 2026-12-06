@@ -1177,6 +1177,18 @@ describe("deploy/pressmake-cloud streaming client", () => {
       fetchCloudRemixBundle({ portalOrigin: origin, releaseId: "relbadmanifest01" }),
     ).rejects.toMatchObject({ code: "REMIX_BUNDLE_INVALID" });
 
+    const cancelOversizedManifest = vi.fn();
+    const oversizedManifest = new ReadableStream<Uint8Array>({
+      start(controller) { controller.enqueue(new Uint8Array(300 * 1024)); },
+      cancel: cancelOversizedManifest,
+    });
+    await expect(fetchCloudRemixBundle({
+      portalOrigin: origin,
+      releaseId,
+      fetchImpl: async () => new Response(oversizedManifest),
+    })).rejects.toMatchObject({ code: "REMIX_BUNDLE_INVALID" });
+    expect(cancelOversizedManifest).toHaveBeenCalledOnce();
+
     // 3. downloadAndVerifyRemixFile: streaming verified download + SSRF/redirect/size/hash blocks
     let chunkProgressTotal = 0;
     const downloaded = await downloadAndVerifyRemixFile({

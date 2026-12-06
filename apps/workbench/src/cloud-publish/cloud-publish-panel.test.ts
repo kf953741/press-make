@@ -1156,7 +1156,7 @@ describe("CloudPublishPanel (PressMake Cloud Phase 1 Workbench UI)", () => {
   });
 
   it("blocks publishing when a ship-check receipt belongs to a stale revision or another project", async () => {
-    let shipState: CloudShipCheckState = {
+    let shipState: CloudShipCheckState | null = {
       status: "passed",
       revKey: "sess-a:2",
       message: "Passed for v2",
@@ -1170,6 +1170,12 @@ describe("CloudPublishPanel (PressMake Cloud Phase 1 Workbench UI)", () => {
 
     // Receipt for sess-a:2 MUST NOT unlock publish for sess-a:3
     expect(h.container.querySelector('[data-cloud-ship-check="needs_check"]')).not.toBeNull();
+    expect(h.container.querySelector('[data-cloud-action="publish"]')!.disabled).toBe(true);
+    await h.panel.publish();
+    expect(h.bridge.cloudPublishRevision).not.toHaveBeenCalled();
+
+    shipState = null;
+    h.panel.notifyShipCheckChanged();
     expect(h.container.querySelector('[data-cloud-action="publish"]')!.disabled).toBe(true);
     await h.panel.publish();
     expect(h.bridge.cloudPublishRevision).not.toHaveBeenCalled();
@@ -1527,6 +1533,7 @@ describe("captureCleanCloudCover (Phase 2 HUD-less 16:9 Cover Bridge)", () => {
     // Pure helpers sanity checks
     expect(resolveLockedLocalPreviewOrigin("https://evil.example")).toBeNull();
     expect(resolveLockedLocalPreviewOrigin("http://127.0.0.1:5173/game")).toBe("http://127.0.0.1:5173");
+    expect(resolveLockedLocalPreviewOrigin("http://127.0.0.1:5173", "http://127.0.0.1:5174/game")).toBeNull();
     expect(computeCentered16x9CropPlan(2560, 1440)).toEqual({
       sx: 0,
       sy: 0,

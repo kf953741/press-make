@@ -705,57 +705,11 @@ export class CloudPublishPanel {
     }
     const expectedKey = makeDraftKey(target)!;
     const provider = this.opts.getShipCheckState;
-    if (provider) {
-      const raw = provider(target);
-      if (raw && raw.revKey === expectedKey) {
-        if (this.shipCheckBusyLocal && raw.status !== "passed") {
-          return {
-            required: true,
-            state: {
-              revKey: expectedKey,
-              status: "running",
-              message: this.opts.t("pmCloud.shipCheck.running"),
-            },
-            canPublish: false,
-          };
-        }
-        return {
-          required: true,
-          state: raw,
-          canPublish: raw.status === "passed",
-        };
-      }
-      // Stale receipt for a different projectSessionId:revision MUST NOT unlock publishing.
-      if (raw && raw.revKey !== expectedKey) {
-        return {
-          required: true,
-          state: {
-            revKey: expectedKey,
-            status: this.shipCheckBusyLocal ? "running" : "needs_check",
-            message: this.opts.t(
-              this.shipCheckBusyLocal ? "pmCloud.shipCheck.running" : "pmCloud.shipCheck.needsCheck",
-            ),
-          },
-          canPublish: false,
-        };
-      }
-      if (target.needsFullShipCheck) {
-        return {
-          required: true,
-          state: {
-            revKey: expectedKey,
-            status: this.shipCheckBusyLocal ? "running" : "needs_check",
-            message: this.opts.t(
-              this.shipCheckBusyLocal ? "pmCloud.shipCheck.running" : "pmCloud.shipCheck.needsCheck",
-            ),
-          },
-          canPublish: false,
-        };
-      }
-      return { required: false, state: null, canPublish: true };
+    const receipt = provider?.(target);
+    if (!this.shipCheckBusyLocal && receipt?.revKey === expectedKey) {
+      return { required: true, state: receipt, canPublish: receipt.status === "passed" };
     }
-
-    if (target.needsFullShipCheck) {
+    if (provider || target.needsFullShipCheck || this.shipCheckBusyLocal) {
       return {
         required: true,
         state: {
@@ -1187,6 +1141,7 @@ export class CloudPublishPanel {
 
   async publish(): Promise<CloudDesktopPublishResult | null> {
     if (this.publishBusy) return null;
+    this.syncDraftWithTarget();
     const target = this.opts.getTarget();
     if (!target || !target.revision) {
       this.formError = this.opts.t("pmCloud.preflight.noRevision");

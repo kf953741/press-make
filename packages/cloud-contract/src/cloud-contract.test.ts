@@ -1553,6 +1553,14 @@ describe("@pressmake/cloud-contract Phase 2 stable project links, SSR OG, HD cov
       expect(validateRemixAttributionRecord(attr)).toEqual({ ok: true, value: attr });
     }
 
+    const manifest = makeValidRemixManifest();
+    expect(validateRemixBundleManifest(makeValidRemixManifest({
+      files: [
+        ...manifest.files.slice(0, 2),
+        { ...manifest.files[2], path: "Assets/README.md", downloadUrl: CLOUD_API_ROUTES.releaseRemixFile(SAMPLE_RELEASE_ID, "Assets/README.md") },
+      ],
+    }))).toMatchObject({ ok: false, error: { code: "REMIX_BUNDLE_INVALID" } });
+
     // SSRF downloadUrl to attacker origin blocked
     const ssrfBundle = validateRemixBundleManifest(
       makeValidRemixManifest({
@@ -1620,6 +1628,7 @@ describe("@pressmake/cloud-contract Phase 2 stable project links, SSR OG, HD cov
     expect(CLOUD_IPC_CHANNELS.saveCloudCover).toBe("pressmake:cloud:saveCloudCover");
     expect(CLOUD_IPC_CHANNELS.fetchRemixBundle).toBe("pressmake:cloud:fetchRemixBundle");
     expect(CLOUD_IPC_CHANNELS.importRemixProject).toBe("pressmake:cloud:importRemixProject");
+    expect(CLOUD_IPC_CHANNELS.cancelRemixImport).toBe("pressmake:cloud:cancelRemixImport");
     expect(CLOUD_IPC_CHANNELS.remixProgressPush).toBe("pressmake:cloud:remixProgress");
 
     type AssertPhase2CompleteHasRemix =

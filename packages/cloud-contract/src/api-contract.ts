@@ -888,10 +888,10 @@ export function validateReleaseMetadataInput(
   if (obj.revisionNumber !== undefined) {
     if (
       typeof obj.revisionNumber !== "number" ||
-      !Number.isInteger(obj.revisionNumber) ||
+      !Number.isSafeInteger(obj.revisionNumber) ||
       obj.revisionNumber <= 0
     ) {
-      return validationFail("INVALID_REQUEST", "revisionNumber must be a positive integer");
+      return validationFail("INVALID_REQUEST", "revisionNumber must be a positive safe integer");
     }
     revisionNumber = obj.revisionNumber;
   }

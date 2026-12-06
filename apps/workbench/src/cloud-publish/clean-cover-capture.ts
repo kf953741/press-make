@@ -127,23 +127,23 @@ export function resolveLockedLocalPreviewOrigin(
   rawOrigin: string | null | undefined,
   iframeSrc?: string,
 ): string | null {
-  const candidates = [rawOrigin, iframeSrc];
-  for (const raw of candidates) {
-    if (!raw || typeof raw !== "string") continue;
-    const trimmed = raw.trim();
-    if (!trimmed || trimmed === "about:blank") continue;
+  const parseLocalOrigin = (raw: string | null | undefined): string | null => {
+    if (!raw) return null;
     try {
-      const parsed = new URL(trimmed);
-      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") continue;
-      const host = parsed.hostname.toLowerCase();
-      const isLocal = host === "127.0.0.1" || host === "localhost" || host.endsWith(".localhost") || host === "::1" || host === "[::1]";
-      if (!isLocal) continue;
-      return parsed.origin;
+      const parsed = new URL(raw);
+      if ((parsed.protocol !== "http:" && parsed.protocol !== "https:") || parsed.username || parsed.password) return null;
+      const host = parsed.hostname;
+      return host === "127.0.0.1" || host === "localhost" || host.endsWith(".localhost") || host === "[::1]"
+        ? parsed.origin
+        : null;
     } catch {
-      // Ignore malformed candidate and try next
+      return null;
     }
-  }
-  return null;
+  };
+  const frameOrigin = parseLocalOrigin(iframeSrc);
+  if (!rawOrigin) return frameOrigin;
+  const expectedOrigin = parseLocalOrigin(rawOrigin);
+  return iframeSrc && expectedOrigin !== frameOrigin ? null : expectedOrigin;
 }
 
 /**
@@ -397,7 +397,7 @@ export async function captureCleanCloudCover(
     throw new Error("Stage container is unavailable for cover capture");
   }
   const rect = stageBox.getBoundingClientRect();
-  if (!Number.isFinite(rect.width) || !Number.isFinite(rect.height) || rect.width < 16 || rect.height < 16) {
+  if (![rect.left, rect.top, rect.width, rect.height].every(Number.isFinite) || rect.width < 16 || rect.height < 16) {
     throw new Error("Stage preview is not visible; switch to the Play tab and try again");
   }
 

@@ -147,6 +147,8 @@ const api = {
     ipcRenderer.invoke(CLOUD_IPC_CHANNELS.fetchRemixBundle, req),
   cloudImportRemixProject: (req: unknown) =>
     ipcRenderer.invoke(CLOUD_IPC_CHANNELS.importRemixProject, req),
+  cloudCancelRemixImport: (req: unknown) =>
+    ipcRenderer.invoke(CLOUD_IPC_CHANNELS.cancelRemixImport, req),
   onCloudRemixProgress: (callback: (event: CloudRemixImportProgressEvent) => void) => {
     const handler = (_event: Electron.IpcRendererEvent, payload: unknown) =>
       callback(payload as CloudRemixImportProgressEvent);

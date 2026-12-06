@@ -23,9 +23,7 @@ import {
   type CloudCreatePublishSessionResponse,
   type CloudErrorCode,
   type CloudMyReleasesResponse,
-  type CloudPublishManifest,
   type CloudPublishedRelease,
-  type CloudReleaseMetadataInput,
   type CloudSecretFinding,
   type CloudUnpublishReleaseResponse,
   type CloudUploadCoverReceipt,
@@ -256,13 +254,15 @@ function buildCreatePublishSessionPayload(params: {
 
 async function resolveIdempotentPublishSessionResponse(params: {
   readonly existing: DbPublishSessionRow;
-  readonly manifest: CloudPublishManifest;
-  readonly metadata: CloudReleaseMetadataInput;
+  readonly payloadHash: string;
   readonly config: ResolvedCloudConfig;
   readonly repo: CloudD1Repo;
   readonly nowIso: string;
 }): Promise<Response> {
-  const { existing, manifest, metadata, config, repo, nowIso } = params;
+  const { existing, payloadHash, config, repo, nowIso } = params;
+  if (existing.idempotency_payload_hash !== payloadHash) {
+    return jsonFail("CONFLICT", "idempotencyKey was already used for a different publish payload");
+  }
   if (existing.status === "committed") {
     return jsonFail(
       "RELEASE_IMMUTABLE",
@@ -287,16 +287,6 @@ async function resolveIdempotentPublishSessionResponse(params: {
       "Publish session for this idempotencyKey has expired; start a new publish operation",
     );
   }
-  if (
-    existing.artifact_digest_hex !== manifest.artifactDigestHex ||
-    existing.project_key !== (metadata.projectKey ?? null)
-  ) {
-    return jsonFail(
-      "CONFLICT",
-      "idempotencyKey was already used for a different publish payload",
-    );
-  }
-
   const existingFiles = await repo.listPublishSessionFiles(existing.session_id);
   const existingCover: CloudCoverDeclaration | undefined =
     existing.cover_required === 1 &&
@@ -357,16 +347,19 @@ export async function handleCreatePublishSession(params: {
     );
   }
 
-  if (metadata.idempotencyKey !== undefined) {
+  const idempotency = metadata.idempotencyKey === undefined ? null : {
+    key: metadata.idempotencyKey,
+    payloadHash: bytesToHex(sha256(new TextEncoder().encode(JSON.stringify(validated.value)))),
+  };
+  if (idempotency) {
     const existingByIdem = await repo.getPublishSessionByIdempotencyKey(
       auth.session.user.id,
-      metadata.idempotencyKey,
+      idempotency.key,
     );
     if (existingByIdem) {
       return resolveIdempotentPublishSessionResponse({
         existing: existingByIdem,
-        manifest,
-        metadata,
+        payloadHash: idempotency.payloadHash,
         config,
         repo,
         nowIso,
@@ -401,6 +394,9 @@ export async function handleCreatePublishSession(params: {
     });
     if (!remixAllowed.ok) {
       return jsonFailFromPayload(remixAllowed.error);
+    }
+    if (sourceRelease.assets_purged === 1) {
+      return jsonFail("RELEASE_NOT_FOUND", "Source release assets are no longer available");
     }
     // Authoritatively copy attribution from D1 source release (ignore any client forgery).
     remixedFromTitle = sourceRelease.title;
@@ -488,8 +484,8 @@ export async function handleCreatePublishSession(params: {
     ...(metadata.expectedLatestReleaseId !== undefined
       ? { expectedLatestReleaseId: metadata.expectedLatestReleaseId }
       : {}),
-    ...(metadata.idempotencyKey !== undefined
-      ? { idempotencyKey: metadata.idempotencyKey }
+    ...(idempotency
+      ? { idempotencyKey: idempotency.key, idempotencyPayloadHash: idempotency.payloadHash }
       : {}),
     allowRemix: metadata.allowRemix === true,
     ...(metadata.remixedFromReleaseId !== undefined
@@ -505,16 +501,15 @@ export async function handleCreatePublishSession(params: {
     nowIso,
   });
 
-  if (reservation === "idempotency_conflict" && metadata.idempotencyKey !== undefined) {
+  if (reservation === "idempotency_conflict" && idempotency) {
     const existing = await repo.getPublishSessionByIdempotencyKey(
       auth.session.user.id,
-      metadata.idempotencyKey,
+      idempotency.key,
     );
     if (existing) {
       return resolveIdempotentPublishSessionResponse({
         existing,
-        manifest,
-        metadata,
+        payloadHash: idempotency.payloadHash,
         config,
         repo,
         nowIso,
@@ -838,43 +833,39 @@ export async function handleCommitPublishSession(params: {
     return jsonFail("CONFLICT", "Publish session is already being committed or has closed");
   }
 
-  const promoteRes = await r2.promoteStagingToRelease({
-    sessionId,
-    releaseId: session.release_id,
-    files: files.map((f) => ({
-      relPath: f.rel_path,
-      bytes: f.bytes,
-      sha256Hex: f.sha256_hex,
-      contentType: f.content_type,
-    })),
-    ...(session.cover_required === 1 &&
-    session.cover_extension &&
-    session.cover_expected_mime &&
-    session.cover_expected_sha256
-      ? {
-          cover: {
-            extension: session.cover_extension,
-            contentType: session.cover_expected_mime,
-            sha256Hex: session.cover_expected_sha256,
-          },
-        }
-      : {}),
-  });
-
-  if (!promoteRes.ok) {
-    await repo.releasePublishCommit(sessionId, commitStartedAt);
-    if (promoteRes.reason === "IMMUTABLE_EXISTS") {
-      return jsonFail("RELEASE_IMMUTABLE", "Release storage keys already exist and cannot be overwritten");
-    }
-    return jsonFail("STAGING_INCOMPLETE", "One or more staged objects are missing in R2");
-  }
-
   let commitOutcome: {
     readonly previousVisibility: "unlisted" | "public" | null;
     readonly projectSlug: string | null;
   } = { previousVisibility: null, projectSlug: session.project_slug };
 
   try {
+    const promoteRes = await r2.promoteStagingToRelease({
+      sessionId,
+      releaseId: session.release_id,
+      files: files.map((f) => ({
+        relPath: f.rel_path,
+        bytes: f.bytes,
+        sha256Hex: f.sha256_hex,
+        contentType: f.content_type,
+      })),
+      ...(session.cover_required === 1 &&
+      session.cover_extension &&
+      session.cover_expected_mime &&
+      session.cover_expected_sha256
+        ? {
+            cover: {
+              extension: session.cover_extension,
+              contentType: session.cover_expected_mime,
+              sha256Hex: session.cover_expected_sha256,
+            },
+          }
+        : {}),
+    });
+    if (!promoteRes.ok) {
+      throw promoteRes.reason === "IMMUTABLE_EXISTS"
+        ? new PublishCommitConflictError("RELEASE_IMMUTABLE", "Release storage keys already exist and cannot be overwritten")
+        : new PublishCommitConflictError("STAGING_INCOMPLETE", "One or more staged objects are missing in R2");
+    }
     commitOutcome = await repo.commitPublishSessionAtomic({
       session,
       files,
@@ -885,9 +876,18 @@ export async function handleCommitPublishSession(params: {
   } catch (err) {
     const current = await repo.getPublishSession(sessionId);
     if (current?.status !== "committed") {
-      if (current?.status === "open" && current.commit_started_at === commitStartedAt) {
-        await r2.deleteReleaseObjects(session.release_id);
-        await repo.releasePublishCommit(sessionId, commitStartedAt);
+      if (current?.commit_started_at === commitStartedAt) {
+        // Keep the claim until rollback succeeds. An unresolved rollback remains eligible
+        // for expired-session cleanup if R2 or the Worker becomes unavailable.
+        try {
+          await r2.deleteUncommittedReleaseObjects(session.release_id, sessionId);
+        } catch (cleanupError) {
+          await repo.retryExpiredPublishCleanup(sessionId, commitStartedAt);
+          throw cleanupError;
+        }
+        if (current.status === "open") {
+          await repo.releasePublishCommit(sessionId, commitStartedAt);
+        }
       }
       if (err instanceof PublishCommitConflictError) {
         return jsonFail(err.code, err.message, {

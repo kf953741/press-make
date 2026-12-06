@@ -25,8 +25,9 @@ import {
   isValidSha256Hex,
 } from "./manifest-security.js";
 import {
+  buildPortalPlayUrl,
+  buildPortalProjectUrl,
   isAllowedCloudProjectUrl,
-  isAllowedCloudShareUrl,
   isAllowedDesktopCloudCoverUrl,
   isSafeCloudAvatarUrl,
   isValidProjectSlug,
@@ -357,19 +358,22 @@ function isExpectedRemixDownloadUrl(
 ): boolean {
   const expectedPath = `/api/v1/releases/${encodeURIComponent(sourceReleaseId)}/remix-bundle/files/${relPath}`;
   if (downloadUrl === expectedPath) return true;
-  if (/[\r\n\t\0]/.test(downloadUrl)) return false;
-  try {
-    const parsed = new URL(downloadUrl);
-    if (parsed.username || parsed.password || parsed.search || parsed.hash) return false;
-    if (parsed.pathname !== expectedPath) return false;
-    const expectedOrigin =
-      originConfig && "portalHostname" in originConfig
-        ? originConfig.portalOrigin
-        : normalizeCloudOriginConfig(originConfig).portalOrigin;
-    return parsed.origin === expectedOrigin;
-  } catch {
-    return false;
-  }
+  const expectedOrigin =
+    originConfig && "portalHostname" in originConfig
+      ? originConfig.portalOrigin
+      : normalizeCloudOriginConfig(originConfig).portalOrigin;
+  return downloadUrl === `${expectedOrigin}${expectedPath}`;
+}
+
+function isSourcePlayUrl(
+  url: unknown,
+  releaseId: string,
+  projectSlug: unknown,
+  originConfig?: CloudOriginConfigInput | NormalizedCloudOriginConfig,
+): url is string {
+  return url === buildPortalPlayUrl(releaseId, originConfig) ||
+    (typeof projectSlug === "string" && isValidProjectSlug(projectSlug) &&
+      url === buildPortalProjectUrl(projectSlug, originConfig));
 }
 
 /**
@@ -477,10 +481,7 @@ export function validateRemixBundleManifest(
     ...(safeAvatarUrl !== undefined ? { avatarUrl: safeAvatarUrl } : {}),
   };
 
-  if (
-    typeof obj.sourcePlayUrl !== "string" ||
-    !isAllowedCloudShareUrl(obj.sourcePlayUrl, limits.originConfig)
-  ) {
+  if (!isSourcePlayUrl(obj.sourcePlayUrl, sourceReleaseId, obj.sourceProjectSlug, limits.originConfig)) {
     return validationFail("REMIX_BUNDLE_INVALID", "sourcePlayUrl must be a valid canonical PressMake Cloud play URL");
   }
   const sourcePlayUrl = obj.sourcePlayUrl;
@@ -546,8 +547,8 @@ export function validateRemixBundleManifest(
     );
   }
 
-  const seenPaths = new Set<string>();
-  const seenLowerPaths = new Set<string>();
+  const filePaths = new Set<string>();
+  const directoryPaths = new Map<string, string>();
   const validatedFiles: CloudRemixBundleFile[] = [];
   let sumBytes = 0;
   let hasEntry = false;
@@ -561,15 +562,20 @@ export function validateRemixBundleManifest(
     if (!pathCheck.ok) return pathCheck;
     const relPath = pathCheck.value;
 
-    if (seenPaths.has(relPath)) {
-      return validationFail("REMIX_BUNDLE_INVALID", `Duplicate file path in Remix bundle: ${relPath}`);
-    }
     const lowerPath = relPath.toLowerCase();
-    if (seenLowerPaths.has(lowerPath)) {
-      return validationFail("REMIX_BUNDLE_INVALID", `Case-insensitive file path collision in Remix bundle: ${relPath}`);
+    if (filePaths.has(lowerPath) || directoryPaths.has(lowerPath)) {
+      return validationFail("REMIX_BUNDLE_INVALID", `File path collision in Remix bundle: ${relPath}`);
     }
-    seenPaths.add(relPath);
-    seenLowerPaths.add(lowerPath);
+    filePaths.add(lowerPath);
+    for (let end = relPath.indexOf("/"); end !== -1; end = relPath.indexOf("/", end + 1)) {
+      const dir = relPath.slice(0, end);
+      const lowerDir = dir.toLowerCase();
+      const existing = directoryPaths.get(lowerDir);
+      if (filePaths.has(lowerDir) || (existing !== undefined && existing !== dir)) {
+        return validationFail("REMIX_BUNDLE_INVALID", `Directory path collision in Remix bundle: ${dir}`);
+      }
+      directoryPaths.set(lowerDir, dir);
+    }
 
     const extCheck = inferAllowedRemixContentType(relPath);
     if (!extCheck.ok) return extCheck;
@@ -748,10 +754,7 @@ export function validateRemixAttributionRecord(
   ) {
     return validationFail("REMIX_BUNDLE_INVALID", "remixedFromAuthorDisplayName is invalid");
   }
-  if (
-    typeof obj.remixedFromPlayUrl !== "string" ||
-    !isAllowedCloudShareUrl(obj.remixedFromPlayUrl, originConfig)
-  ) {
+  if (!isSourcePlayUrl(obj.remixedFromPlayUrl, obj.remixedFromReleaseId, obj.remixedFromProjectSlug, originConfig)) {
     return validationFail("REMIX_BUNDLE_INVALID", "remixedFromPlayUrl is invalid");
   }
   if (

@@ -66,6 +66,7 @@ export interface R2ListOptions {
   prefix?: string;
   cursor?: string;
   delimiter?: string;
+  include?: ("httpMetadata" | "customMetadata")[];
 }
 
 export interface R2Object {

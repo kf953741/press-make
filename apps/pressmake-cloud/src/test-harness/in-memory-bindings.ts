@@ -131,7 +131,7 @@ export class SqliteD1Database implements D1Database {
   public readonly sqlite: DatabaseSync;
   public readonly appliedMigrations: readonly string[];
 
-  public constructor() {
+  public constructor(throughMigration?: string) {
     this.sqlite = new DatabaseSync(":memory:");
     const migrationFiles = readdirSync(MIGRATIONS_DIR)
       .filter((file) => file.endsWith(".sql"))
@@ -141,10 +141,10 @@ export class SqliteD1Database implements D1Database {
         throw new Error(`Missing required D1 migration file: ${required}`);
       }
     }
-    for (const name of migrationFiles) {
+    this.appliedMigrations = migrationFiles.filter((name) => throughMigration === undefined || name <= throughMigration);
+    for (const name of this.appliedMigrations) {
       this.sqlite.exec(readFileSync(resolve(MIGRATIONS_DIR, name), "utf8"));
     }
-    this.appliedMigrations = migrationFiles;
   }
 
   public prepare(query: string): D1PreparedStatement {
@@ -398,6 +398,7 @@ export interface SentTestEmail extends CloudEmailSendInput {
 }
 
 export interface TestCloudHarnessOptions {
+  readonly throughMigration?: string;
   readonly envOverrides?: Partial<CloudWorkerEnv>;
   readonly initialTimeIso?: string;
   readonly validTurnstileTokens?: readonly string[];
@@ -424,7 +425,7 @@ export interface TestCloudHarness {
 }
 
 export function createTestCloudHarness(options: TestCloudHarnessOptions = {}): TestCloudHarness {
-  const db = new SqliteD1Database();
+  const db = new SqliteD1Database(options.throughMigration);
   const bucket = new InMemoryR2Bucket();
   const cache = new InMemoryCfCache();
   const sentEmails: SentTestEmail[] = [];

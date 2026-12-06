@@ -4,6 +4,7 @@
  * in-memory R2/Cache bindings.
  */
 
+import { readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
 import {
   CLOUD_COOKIE_NAMES,
@@ -154,7 +155,7 @@ async function signInDesktopViaEmailOtp(
   };
 }
 
-async function publishSimpleGame(
+async function stageSimpleGame(
   harness: TestCloudHarness,
   params: {
     readonly accessToken: string;
@@ -177,7 +178,7 @@ async function publishSimpleGame(
     readonly ip?: string;
     readonly beforeCommit?: (session: CloudCreatePublishSessionResponse) => void;
   },
-): Promise<CloudPublishedRelease> {
+): Promise<CloudCreatePublishSessionResponse> {
   const ip = params.ip ?? "198.51.100.10";
   const engineId = params.engineId ?? "phaser-2d";
   const htmlBytes = new TextEncoder().encode(
@@ -296,13 +297,21 @@ async function publishSimpleGame(
     expect(coverResp.status).toBe(200);
   }
 
-  params.beforeCommit?.(created.data);
-  const commitResp = await harness.fetch(created.data.commitUrl, {
+  return created.data;
+}
+
+async function publishSimpleGame(
+  harness: TestCloudHarness,
+  params: Parameters<typeof stageSimpleGame>[1],
+): Promise<CloudPublishedRelease> {
+  const staged = await stageSimpleGame(harness, params);
+  params.beforeCommit?.(staged);
+  const commitResp = await harness.fetch(staged.commitUrl, {
     method: "POST",
     headers: {
       authorization: `Bearer ${params.accessToken}`,
       "content-type": "application/json",
-      "cf-connecting-ip": ip,
+      "cf-connecting-ip": params.ip ?? "198.51.100.10",
     },
     body: JSON.stringify({}),
   });
@@ -2529,6 +2538,109 @@ describe("PressMake Cloud Phase 2 (Worker 3A): stable projects, fail-closed, SSR
     }
   });
 
+  it("upgrades a populated Phase 1.5 database without renumbering releases or breaking existing games", async () => {
+    const h = makeHarness({ throughMigration: "0003_community_engagement.sql" });
+    const author = await signInDesktopViaEmailOtp(h, "legacy-creator@example.com");
+    const html = "<!doctype html><p>Legacy game</p>";
+    const digest = await sha256Hex(html);
+    const insertRelease = h.db.sqlite.prepare(`INSERT INTO releases (
+      release_id, author_id, title, title_lower, description, description_lower, tags_json,
+      engine_id, serving_profile, visibility, status, entry, total_bytes, file_count,
+      artifact_digest_hex, project_key, revision_number, view_count, like_count, published_at, updated_at
+    ) VALUES (?, ?, ?, LOWER(?), '', '', '[]', 'phaser-2d', 'standard-static', 'public',
+      'active', 'index.html', ?, 1, ?, ?, ?, ?, ?, ?, ?)`);
+    const files = h.db.sqlite.prepare(`INSERT INTO release_files (release_id, rel_path, bytes, sha256_hex, content_type)
+      VALUES (?, 'index.html', ?, ?, 'text/html; charset=utf-8')`);
+    const releases = [
+      { id: "legacy00000001", title: "Original Game", key: "legacy-game", revision: 2, views: 4, likes: 1 },
+      { id: "legacy00000002", title: "Second Release", key: "legacy-game", revision: 2, views: 7, likes: 2 },
+      { id: "legacy00000003", title: "Standalone Game", key: null, revision: null, views: 9, likes: 3 },
+    ];
+    for (const [index, release] of releases.entries()) {
+      const at = `2026-05-0${index + 1}T12:00:00.000Z`;
+      insertRelease.run(release.id, author.userId, release.title, release.title, html.length, digest,
+        release.key, release.revision, release.views, release.likes, at, at);
+      files.run(release.id, html.length, digest);
+      await h.bucket.put(`releases/${release.id}/files/index.html`, html);
+    }
+
+    const phase2 = readFileSync(new URL("../migrations/0004_stable_projects_and_remix.sql", import.meta.url), "utf8");
+    h.db.sqlite.exec(`BEGIN IMMEDIATE; ${phase2} COMMIT;`);
+    expect(h.db.sqlite.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
+    expect(h.db.sqlite.prepare("SELECT revision_number FROM releases ORDER BY release_id").all())
+      .toEqual([{ revision_number: 2 }, { revision_number: 2 }, { revision_number: null }]);
+    for (const { id } of releases) {
+      expect((await h.fetch(`${PORTAL}/g/${id}`)).status).toBe(200);
+      expect(await (await h.fetch(`https://g-${id}.bigsmart.cc/index.html`)).text()).toBe(html);
+    }
+
+    const slug = "project-legacy00000002";
+    const resolved = await h.fetch(`${PORTAL}/api/v1/projects/${slug}`);
+    expect(resolved.status).toBe(200);
+    expect(await resolved.json()).toMatchObject({ data: { available: true, project: {
+      slug, latestReleaseId: "legacy00000002", latestRevisionNumber: 2,
+      releaseCount: 2, totalViewCount: 11, totalLikeCount: 3,
+    } } });
+    const feed = (await (await h.fetch(`${PORTAL}/api/v1/feed`)).json()) as CloudApiSuccess<CloudFeedResponse>;
+    expect(feed.data.items.map(({ releaseId }) => releaseId)).toEqual(["legacy00000003", "legacy00000002"]);
+
+    const updated = await publishSimpleGame(h, {
+      accessToken: author.accessToken,
+      projectKey: "legacy-game",
+      expectedLatestReleaseId: "legacy00000002",
+    });
+    expect(updated).toMatchObject({ projectSlug: slug, revisionNumber: 3, previousReleaseId: "legacy00000002" });
+  });
+
+  it("cleans partial R2 promotion after an ambiguous write and releases the claim for retry", async () => {
+    const h = makeHarness();
+    const author = await signInDesktopViaEmailOtp(h, "r2-retry@example.com");
+    const staged = await stageSimpleGame(h, {
+      accessToken: author.accessToken, projectKey: "r2-retry", projectSlug: "r2-retry",
+    });
+    const releasePrefix = `releases/${staged.releaseId}/`;
+    const originalPut = h.bucket.put.bind(h.bucket);
+    let failed = false;
+    const put = vi.spyOn(h.bucket, "put").mockImplementation(async (key, value, options) => {
+      const written = await originalPut(key, value, options);
+      if (!failed && key.startsWith(releasePrefix)) {
+        failed = true;
+        throw new Error("Simulated lost storage acknowledgement");
+      }
+      return written;
+    });
+    const commit = () => h.fetch(staged.commitUrl, {
+      method: "POST", headers: { authorization: `Bearer ${author.accessToken}` },
+    });
+    expect((await commit()).status).toBe(500);
+    put.mockRestore();
+    expect((await h.bucket.list({ prefix: releasePrefix })).objects).toHaveLength(0);
+    expect((await h.fetch(`${PORTAL}/p/r2-retry`)).status).toBe(404);
+    expect((await commit()).status).toBe(201);
+    expect((await h.fetch(`${PORTAL}/p/r2-retry`)).status).toBe(200);
+  });
+
+  it("checks source opt-in at commit and rolls back staged Remix promotion after revocation", async () => {
+    const h = makeHarness();
+    const author = await signInDesktopViaEmailOtp(h, "source-creator@example.com");
+    const remixer = await signInDesktopViaEmailOtp(h, "remix-creator@example.com");
+    const source = await publishSimpleGame(h, { accessToken: author.accessToken, allowRemix: true });
+    const staged = await stageSimpleGame(h, { accessToken: remixer.accessToken, remixedFromReleaseId: source.releaseId });
+    const revoke = await h.fetch(`${PORTAL}/api/v1/releases/${source.releaseId}`, {
+      method: "PATCH",
+      headers: { authorization: `Bearer ${author.accessToken}`, "content-type": "application/json" },
+      body: JSON.stringify({ allowRemix: false }),
+    });
+    expect(revoke.status).toBe(200);
+
+    const committed = await h.fetch(staged.commitUrl, {
+      method: "POST", headers: { authorization: `Bearer ${remixer.accessToken}` },
+    });
+    expect(await committed.json()).toMatchObject({ ok: false, error: { code: "REMIX_NOT_ALLOWED" } });
+    expect((await h.bucket.list({ prefix: `releases/${staged.releaseId}/` })).objects).toHaveLength(0);
+    expect((await h.fetch(`${PORTAL}/g/${staged.releaseId}`)).status).toBe(404);
+  });
+
   it("applies migration 0004 with indexed deduped feed, switches /p/:slug atomically v1->v2, handles concurrency/idempotency/slug conflicts, and tracks dual engagement totals", async () => {
     const h = makeHarness({ initialTimeIso: "2026-06-10T10:00:00.000Z" });
 
@@ -2841,23 +2953,23 @@ describe("PressMake Cloud Phase 2 (Worker 3A): stable projects, fail-closed, SSR
         idempotencyKey: idemKey,
       },
     });
-    const idem1 = await h.fetch(`${PORTAL}/api/v1/publish/sessions`, {
+    const createIdempotentSession = (body: string) => h.fetch(`${PORTAL}/api/v1/publish/sessions`, {
       method: "POST",
       headers: { authorization: `Bearer ${bob.accessToken}`, "content-type": "application/json" },
-      body: idemCreateBody,
+      body,
     });
-    expect(idem1.status).toBe(201);
+    const [idem1, idem2] = await Promise.all([createIdempotentSession(idemCreateBody), createIdempotentSession(idemCreateBody)]);
+    expect([idem1.status, idem2.status].sort()).toEqual([200, 201]);
     const idemSess1 = ((await idem1.json()) as CloudApiSuccess<CloudCreatePublishSessionResponse>).data;
-
-    const idem2 = await h.fetch(`${PORTAL}/api/v1/publish/sessions`, {
-      method: "POST",
-      headers: { authorization: `Bearer ${bob.accessToken}`, "content-type": "application/json" },
-      body: idemCreateBody,
-    });
-    expect(idem2.status).toBe(200);
     const idemSess2 = ((await idem2.json()) as CloudApiSuccess<CloudCreatePublishSessionResponse>).data;
     expect(idemSess2.sessionId).toBe(idemSess1.sessionId);
     expect(idemSess2.releaseId).toBe(idemSess1.releaseId);
+
+    const changedPayload = JSON.parse(idemCreateBody);
+    changedPayload.metadata.visibility = "unlisted";
+    const changed = await createIdempotentSession(JSON.stringify(changedPayload));
+    expect(changed.status).toBe(409);
+    expect(await changed.json()).toMatchObject({ ok: false, error: { code: "CONFLICT" } });
 
     // Upload + commit the idempotent session
     expect(
@@ -3110,6 +3222,20 @@ describe("PressMake Cloud Phase 2 (Worker 3A): stable projects, fail-closed, SSR
       projectSlug: "shadow-shift",
       withCover: true,
     });
+    await (await h.fetch(`${PORTAL}/api/v1/feed`)).json();
+    let finishCacheRead!: () => void;
+    const cacheReadPaused = new Promise<void>((resolve) => { finishCacheRead = resolve; });
+    let cacheReadStarted!: () => void;
+    const cacheReadReady = new Promise<void>((resolve) => { cacheReadStarted = resolve; });
+    const readCache = h.cache.match.bind(h.cache);
+    const pauseCachedRead = vi.spyOn(h.cache, "match").mockImplementationOnce(async (request) => {
+      const cached = await readCache(request);
+      cacheReadStarted();
+      await cacheReadPaused;
+      return cached;
+    });
+    const inFlightFeed = h.fetch(`${PORTAL}/api/v1/feed`);
+    await cacheReadReady;
     h.clock.advanceSeconds(5);
     const cV2 = await publishSimpleGame(h, {
       accessToken: author.accessToken,
@@ -3118,6 +3244,10 @@ describe("PressMake Cloud Phase 2 (Worker 3A): stable projects, fail-closed, SSR
       projectKey: "proj_shadow",
       withCover: true,
     });
+    finishCacheRead();
+    const concurrentFeed = (await (await inFlightFeed).json()) as CloudApiSuccess<CloudFeedResponse>;
+    expect(concurrentFeed.data.items.map(({ releaseId }) => releaseId)).not.toContain(cV1.releaseId);
+    pauseCachedRead.mockRestore();
 
     const unlistedProjPage = await h.fetch(`${PORTAL}/p/shadow-shift`);
     expect(unlistedProjPage.status).toBe(200);
@@ -3133,6 +3263,11 @@ describe("PressMake Cloud Phase 2 (Worker 3A): stable projects, fail-closed, SSR
     ).json()) as CloudApiSuccess<CloudFeedResponse>;
     expect(feedAfterUnlistedV2.data.items.map((i) => i.releaseId)).not.toContain(cV1.releaseId);
     expect(feedAfterUnlistedV2.data.items.map((i) => i.releaseId)).not.toContain(cV2.releaseId);
+    const history = (await (await h.fetch(`${PORTAL}/api/v1/feed?dedupeProjects=0`)).json()) as CloudApiSuccess<CloudFeedResponse>;
+    const historicalCard = history.data.items.find(({ releaseId }) => releaseId === cV1.releaseId);
+    expect(historicalCard?.playUrl).toBe(cV1.playUrl);
+    expect(historicalCard?.projectUrl).toBeUndefined();
+    expect(history.data.items.map(({ releaseId }) => releaseId)).not.toContain(cV2.releaseId);
     expect(bV1.releaseId).not.toBe(bV3.releaseId);
   });
 

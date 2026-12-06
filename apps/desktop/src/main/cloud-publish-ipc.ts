@@ -51,6 +51,7 @@ import {
 import {
   CloudBeginBrowserLoginRequestSchema,
   CloudCancelPublishRequestSchema,
+  CloudCancelRemixImportRequestSchema,
   CloudCompleteDesktopLoginRequestSchema,
   CloudDesktopPublishRequestSchema,
   CloudFetchFeedRequestSchema,
@@ -886,12 +887,13 @@ export function registerCloudPublishIpc(
       if (activeRemixImports.has(req.remixOpId)) {
         throw new Error(`Remix import operation "${req.remixOpId}" is already in progress`);
       }
-      const portalOrigin = authManager.getConfiguredPortalOrigin();
-      const creds = await authManager.getActiveCredentials();
-      const secrets = [creds?.accessToken];
       const ac = new AbortController();
       activeRemixImports.set(req.remixOpId, ac);
+      let accessToken: string | undefined;
       try {
+        const portalOrigin = authManager.getConfiguredPortalOrigin();
+        const creds = await authManager.getActiveCredentials();
+        accessToken = creds?.accessToken;
         return await importCloudRemixProject({
           remixOpId: req.remixOpId,
           releaseId: req.releaseId,
@@ -909,12 +911,19 @@ export function registerCloudPublishIpc(
           onProgress: pushRemixProgress,
         });
       } catch (err) {
-        throw formatSafeCloudIpcError(err, secrets);
+        throw formatSafeCloudIpcError(err, [accessToken]);
       } finally {
         activeRemixImports.delete(req.remixOpId);
       }
     },
   );
+
+  params.handle(CLOUD_IPC_CHANNELS.cancelRemixImport, (_ev, rawReq) => {
+    const req = CloudCancelRemixImportRequestSchema.parse(rawReq);
+    const controller = activeRemixImports.get(req.remixOpId);
+    controller?.abort();
+    return { canceled: controller !== undefined };
+  });
 
   return {
     authManager,

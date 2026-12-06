@@ -48,14 +48,11 @@ function buildSnapshotJsonResponse(snapshot: CloudCommunityFeedSnapshot, revisio
   });
 }
 
-export async function rebuildCommunityFeedSnapshot(params: {
+async function queryCommunityFeedSnapshot(params: {
   readonly repo: CloudD1Repo;
-  readonly r2: CloudR2Store;
-  readonly cache: CfCache | null;
   readonly origins: NormalizedCloudOriginConfig;
   readonly now: Date;
-}, revision?: number): Promise<CloudCommunityFeedSnapshot> {
-  revision ??= await params.repo.getCommunityFeedRevision();
+}): Promise<CloudCommunityFeedSnapshot> {
   const { rows, nextCursor } = await params.repo.queryPublicFeed(
     {
       limit: CLOUD_LIMITS.defaultFeedPageSize,
@@ -66,14 +63,24 @@ export async function rebuildCommunityFeedSnapshot(params: {
     { now: params.now },
   );
 
-  const snapshot: CloudCommunityFeedSnapshot = {
+  return {
     schemaVersion: 1,
     generatedAt: params.now.toISOString(),
     portalOrigin: params.origins.portalOrigin,
     items: rows.map((row) => mapReleaseRowToFeedCard(row, params.origins)),
     nextCursor,
   };
+}
 
+export async function rebuildCommunityFeedSnapshot(params: {
+  readonly repo: CloudD1Repo;
+  readonly r2: CloudR2Store;
+  readonly cache: CfCache | null;
+  readonly origins: NormalizedCloudOriginConfig;
+  readonly now: Date;
+}, revision?: number): Promise<CloudCommunityFeedSnapshot> {
+  revision ??= await params.repo.getCommunityFeedRevision();
+  const snapshot = await queryCommunityFeedSnapshot(params);
   await params.r2.writeFeedSnapshot(snapshot, revision);
   await purgeFeedEdgeCaches(params.cache, params.origins);
   return snapshot;
@@ -86,8 +93,18 @@ export async function loadOrBuildFeedSnapshot(params: {
   readonly origins: NormalizedCloudOriginConfig;
   readonly now: Date;
 }): Promise<{ readonly snapshot: CloudCommunityFeedSnapshot; readonly source: "snapshot" | "d1" }> {
-  const cacheReq = snapshotCacheRequest(params.origins);
   const revision = await params.repo.getCommunityFeedRevision();
+  const loaded = await loadFeedSnapshotAtRevision(params, revision);
+  if (await params.repo.getCommunityFeedRevision() === revision) return loaded;
+  // A visibility change can commit while the cache or R2 is returning an old snapshot.
+  return { snapshot: await queryCommunityFeedSnapshot(params), source: "d1" };
+}
+
+async function loadFeedSnapshotAtRevision(
+  params: Parameters<typeof loadOrBuildFeedSnapshot>[0],
+  revision: number,
+): ReturnType<typeof loadOrBuildFeedSnapshot> {
+  const cacheReq = snapshotCacheRequest(params.origins);
 
   if (params.cache) {
     const cached = await params.cache.match(cacheReq);

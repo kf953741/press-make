@@ -32,6 +32,7 @@ CREATE INDEX IF NOT EXISTS idx_projects_latest_release
 ALTER TABLE publish_sessions ADD COLUMN project_slug TEXT;
 ALTER TABLE publish_sessions ADD COLUMN expected_latest_release_id TEXT;
 ALTER TABLE publish_sessions ADD COLUMN idempotency_key TEXT;
+ALTER TABLE publish_sessions ADD COLUMN idempotency_payload_hash TEXT;
 ALTER TABLE publish_sessions ADD COLUMN allow_remix INTEGER NOT NULL DEFAULT 0 CHECK (allow_remix IN (0, 1));
 ALTER TABLE publish_sessions ADD COLUMN remixed_from_release_id TEXT;
 ALTER TABLE publish_sessions ADD COLUMN remixed_from_title TEXT;
@@ -53,26 +54,37 @@ ALTER TABLE releases ADD COLUMN remixed_from_title TEXT;
 ALTER TABLE releases ADD COLUMN remixed_from_author_handle TEXT;
 ALTER TABLE releases ADD COLUMN remix_count INTEGER NOT NULL DEFAULT 0;
 
--- 4. Idempotent Backfill: keep is_project_latest = 1 only for the newest release per (author_id, project_key)
+-- 4. Backfill stable projects for releases with a pre-existing project key. Preserve the
+-- original revisions and immutable release URLs, including duplicate legacy revision hints.
+WITH ranked AS (
+  SELECT release_id,
+         ROW_NUMBER() OVER (
+           PARTITION BY author_id, project_key
+           ORDER BY COALESCE(revision_number, 0) DESC, published_at DESC, release_id DESC
+         ) AS position
+  FROM releases WHERE project_key IS NOT NULL
+)
 UPDATE releases
 SET is_project_latest = 0
-WHERE project_key IS NOT NULL
-  AND release_id NOT IN (
-    SELECT r1.release_id
-    FROM releases r1
-    WHERE r1.project_key IS NOT NULL
-      AND NOT EXISTS (
-        SELECT 1
-        FROM releases r2
-        WHERE r2.author_id = r1.author_id
-          AND r2.project_key = r1.project_key
-          AND (
-            COALESCE(r2.revision_number, 0) > COALESCE(r1.revision_number, 0)
-            OR (COALESCE(r2.revision_number, 0) = COALESCE(r1.revision_number, 0) AND r2.published_at > r1.published_at)
-            OR (COALESCE(r2.revision_number, 0) = COALESCE(r1.revision_number, 0) AND r2.published_at = r1.published_at AND r2.release_id > r1.release_id)
-          )
-      )
-  );
+WHERE release_id IN (SELECT release_id FROM ranked WHERE position > 1);
+
+WITH history AS (
+  SELECT author_id, project_key, COUNT(*) AS release_count,
+         SUM(view_count) AS views, SUM(like_count) AS likes, MIN(published_at) AS created_at
+  FROM releases WHERE project_key IS NOT NULL GROUP BY author_id, project_key
+)
+INSERT INTO projects (
+  project_id, author_id, project_key, slug, latest_release_id, latest_revision_number,
+  release_count, status, visibility, total_view_count, total_like_count, created_at, updated_at
+)
+SELECT 'prj_legacy_' || r.release_id, r.author_id, r.project_key, 'project-' || r.release_id,
+       r.release_id, COALESCE(r.revision_number, 1), h.release_count, r.status, r.visibility,
+       h.views, h.likes, h.created_at, r.updated_at
+FROM releases r JOIN history h USING (author_id, project_key)
+WHERE r.is_project_latest = 1;
+
+-- Invalidate snapshots built before the stable project URLs were available.
+UPDATE community_feed_revision SET revision = revision + 1 WHERE id = 1;
 
 -- 5. Composite Cursor Indexes for Deduplicated Community Square (zero full-table scans)
 CREATE INDEX IF NOT EXISTS idx_releases_public_latest_newest
@@ -99,14 +111,11 @@ CREATE INDEX IF NOT EXISTS idx_releases_public_latest_engine_likes
 CREATE INDEX IF NOT EXISTS idx_releases_public_latest_engine_featured
   ON releases(status, visibility, is_project_latest, engine_id, featured_rank DESC, published_at DESC, release_id DESC);
 
--- 6. Monotonic Revision Uniqueness, Project Latest Lookup, Remix Lineage & Quota Cleanup Indexes
-CREATE UNIQUE INDEX IF NOT EXISTS idx_releases_author_project_revision
-  ON releases(author_id, project_key, revision_number)
-  WHERE project_key IS NOT NULL AND revision_number IS NOT NULL;
-
-CREATE INDEX IF NOT EXISTS idx_releases_author_project_latest
-  ON releases(author_id, project_key, is_project_latest)
-  WHERE project_key IS NOT NULL;
+-- 6. Enforce one latest release per project. The publish transaction allocates the
+-- next revision while guarding the latest pointer, so historical numbers can stay intact.
+CREATE UNIQUE INDEX IF NOT EXISTS idx_releases_author_project_latest
+  ON releases(author_id, project_key)
+  WHERE project_key IS NOT NULL AND is_project_latest = 1;
 
 CREATE INDEX IF NOT EXISTS idx_releases_remixed_from
   ON releases(remixed_from_release_id, published_at DESC, release_id DESC)
@@ -115,3 +124,27 @@ CREATE INDEX IF NOT EXISTS idx_releases_remixed_from
 CREATE INDEX IF NOT EXISTS idx_remix_quota_expiry
   ON quota_counters(updated_at)
   WHERE metric IN ('remix_bundles', 'remix_files');
+
+-- A creator may revoke Remix or moderate the source while a dependent upload is staged.
+CREATE TRIGGER release_remix_requires_opt_in BEFORE INSERT ON releases
+WHEN NEW.remixed_from_release_id IS NOT NULL AND NOT EXISTS (
+  SELECT 1 FROM releases src WHERE src.release_id = NEW.remixed_from_release_id
+    AND src.status = 'active' AND src.visibility = 'public' AND src.allow_remix = 1 AND src.assets_purged = 0
+)
+BEGIN
+  SELECT RAISE(ABORT, 'Remix source is no longer available for remixing');
+END;
+
+CREATE TRIGGER release_remix_count_insert AFTER INSERT ON releases
+WHEN NEW.remixed_from_release_id IS NOT NULL AND NEW.status = 'active' AND NEW.visibility = 'public'
+BEGIN
+  UPDATE releases SET remix_count = remix_count + 1 WHERE release_id = NEW.remixed_from_release_id;
+END;
+
+CREATE TRIGGER release_remix_count_update AFTER UPDATE OF status, visibility ON releases
+WHEN NEW.remixed_from_release_id IS NOT NULL
+  AND (NEW.status = 'active' AND NEW.visibility = 'public') <> (OLD.status = 'active' AND OLD.visibility = 'public')
+BEGIN
+  UPDATE releases SET remix_count = MAX(0, remix_count + CASE WHEN NEW.status = 'active' AND NEW.visibility = 'public' THEN 1 ELSE -1 END)
+  WHERE release_id = NEW.remixed_from_release_id;
+END;

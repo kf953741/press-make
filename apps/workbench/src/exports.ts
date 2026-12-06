@@ -861,15 +861,34 @@ export function createExportPopover(
       ...(typeof desktop.cloudSaveCloudCover === "function"
         ? {
             onCaptureCleanCover: async (cloudTarget: CloudPublishTargetInfo) => {
+              const mountedPreview = stage.getCurrentPreview();
+              const mountGeneration = stage.getMountGeneration();
+              const assertCurrentPreview = () => {
+                const selected = getExportTarget();
+                if (!mountedPreview || mountedPreview.isDraft ||
+                    mountedPreview.projectSessionId !== cloudTarget.projectSessionId ||
+                    mountedPreview.revision !== cloudTarget.revision ||
+                    stage.getMountGeneration() !== mountGeneration || stage.getCurrentPreview() !== mountedPreview ||
+                    selected?.scope.projectSessionId !== cloudTarget.projectSessionId || selected.revision !== cloudTarget.revision) {
+                  throw new Error("The preview changed before the cloud cover could be saved");
+                }
+              };
+              assertCurrentPreview();
               const saved = await captureCleanCloudCover({
                 projectId: cloudTarget.projectId,
                 projectSessionId: cloudTarget.projectSessionId,
                 stageFrameBox: dom.stageFrameBox,
                 iframe: dom.stageFrame,
-                previewOrigin: stage.getCurrentPreview()?.origin ?? null,
+                previewOrigin: mountedPreview?.origin ?? null,
                 occludingElement: dom.cloudPublishModal,
-                captureStageFrame: (req) => desktop.captureStageFrame(req),
-                saveCloudCover: (req) => desktop.cloudSaveCloudCover!(req),
+                captureStageFrame: (req) => {
+                  assertCurrentPreview();
+                  return desktop.captureStageFrame(req);
+                },
+                saveCloudCover: (req) => {
+                  assertCurrentPreview();
+                  return desktop.cloudSaveCloudCover!(req);
+                },
               });
               void context.projects.refreshManagedProjects?.();
               return saved;

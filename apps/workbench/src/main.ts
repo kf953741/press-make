@@ -384,7 +384,6 @@ function startWorkbench(): void {
       exporter.setProjectRemixAttribution(result.projectId, result.attribution);
       closeCommunityGallery();
       await projects.refreshManagedProjects();
-      await projects.openProjectByPath(result.workspaceDir);
     },
     onClose: (releaseId) => {
       dom.workbenchTitlebar.inert = false;

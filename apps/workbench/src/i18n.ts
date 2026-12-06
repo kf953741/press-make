@@ -685,7 +685,7 @@ const ZH_CN_DICTIONARY = {
   "pmCommunity.remix.stage.canceled": "已取消导入",
   "pmCommunity.remix.stage.error": "导入未完成",
   "pmCommunity.remix.filesProgress": "{completed} / {total} 个文件",
-  "pmCommunity.remix.importedToast": "已导入「{name}」，正在创作区打开…",
+  "pmCommunity.remix.importedToast": "已导入「{name}」，可从项目列表打开",
   "pmCommunity.remix.errorPrefix": "无法导入改编：{error}",
   "pmCommunity.remix.invalidBundle": "该作品的改编文件列表未通过安全校验，已中止导入。",
 
@@ -1456,7 +1456,7 @@ const EN_US_DICTIONARY: Readonly<Record<I18nKey, string>> = {
   "pmCommunity.remix.stage.canceled": "Import canceled",
   "pmCommunity.remix.stage.error": "Import failed",
   "pmCommunity.remix.filesProgress": "{completed} / {total} files",
-  "pmCommunity.remix.importedToast": "Imported \"{name}\" — opening in Create…",
+  "pmCommunity.remix.importedToast": "Imported \"{name}\". Open it from your project list.",
   "pmCommunity.remix.errorPrefix": "Remix import failed: {error}",
   "pmCommunity.remix.invalidBundle": "The remix package did not pass safety checks and was blocked.",
 

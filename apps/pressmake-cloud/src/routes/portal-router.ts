@@ -414,8 +414,8 @@ async function handleProjectPlayShellPage(params: {
     });
   }
 
-  const project = await repo.getProjectBySlug(slugCheck.value);
-  if (!project) {
+  const resolved = await repo.resolveProjectBySlug(slugCheck.value);
+  if (!resolved) {
     const html = renderReleaseUnavailableHtml({ status: "not_found", embed: isEmbed });
     return new Response(method === "HEAD" ? null : html, {
       status: 404,
@@ -426,23 +426,13 @@ async function handleProjectPlayShellPage(params: {
       }),
     });
   }
-
-  const row = await repo.getReleaseWithAuthor(project.latest_release_id);
-  if (!row) {
-    const html = renderReleaseUnavailableHtml({ status: "not_found", embed: isEmbed });
-    return new Response(method === "HEAD" ? null : html, {
-      status: 404,
-      headers: buildPortalResponseHeaders({
-        allowDesktopEmbed: isEmbed,
-        noindex: true,
-        cacheControl: "no-store",
-      }),
-    });
-  }
+  const { project, release: row } = resolved;
 
   const access = resolveStableProjectAccess({
     projectStatus: project.status,
-    latestReleaseStatus: row.status,
+    latestReleaseStatus: row.status === "active" && row.assets_purged === 1
+      ? "unpublished_by_author"
+      : row.status,
     latestReleaseVisibility: row.visibility,
   });
 

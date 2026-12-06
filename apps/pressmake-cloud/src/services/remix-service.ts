@@ -31,7 +31,7 @@ import {
   type ResolvedCloudConfig,
 } from "../env.js";
 import { jsonFail, jsonFailFromPayload, jsonOk } from "../http-utils.js";
-import type { CloudD1Repo } from "../storage/d1-repo.js";
+import type { CloudD1Repo, DbReleaseWithAuthorRow } from "../storage/d1-repo.js";
 import type { CloudR2Store } from "../storage/r2-store.js";
 
 function parseTagsJson(raw: string): string[] {
@@ -41,6 +41,25 @@ function parseTagsJson(raw: string): string[] {
   } catch {
     return [];
   }
+}
+
+async function requireRemixableRelease(repo: CloudD1Repo, releaseId: string): Promise<
+  | { readonly ok: true; readonly release: DbReleaseWithAuthorRow }
+  | { readonly ok: false; readonly response: Response }
+> {
+  const release = await repo.getReleaseWithAuthor(releaseId);
+  const noindex = { headers: { "x-robots-tag": "noindex, nofollow" } };
+  if (!release) return { ok: false, response: jsonFail("RELEASE_NOT_FOUND", "Release not found", noindex) };
+  const access = canReleaseBeRemixed({
+    status: release.status,
+    visibility: release.visibility,
+    allowRemix: release.allow_remix === 1,
+  });
+  if (!access.ok) return { ok: false, response: jsonFailFromPayload(access.error, noindex) };
+  if (release.assets_purged === 1) {
+    return { ok: false, response: jsonFail("RELEASE_NOT_FOUND", "Release assets are no longer available", noindex) };
+  }
+  return { ok: true, release };
 }
 
 export async function handleGetRemixBundle(params: {
@@ -58,25 +77,8 @@ export async function handleGetRemixBundle(params: {
     return jsonFail("RELEASE_NOT_FOUND", "Release not found");
   }
 
-  const row = await repo.getReleaseWithAuthor(releaseId);
-  if (!row) {
-    return jsonFail("RELEASE_NOT_FOUND", "Release not found");
-  }
-
-  const remixCheck = canReleaseBeRemixed({
-    status: row.status,
-    visibility: row.visibility,
-    allowRemix: row.allow_remix === 1,
-  });
-  if (!remixCheck.ok) {
-    return jsonFailFromPayload(remixCheck.error, {
-      headers: { "x-robots-tag": "noindex, nofollow" },
-    });
-  }
-
-  if (row.assets_purged === 1) {
-    return jsonFail("RELEASE_NOT_FOUND", "Release assets are no longer available");
-  }
+  const access = await requireRemixableRelease(repo, releaseId);
+  if (!access.ok) return access.response;
 
   const auth = await authenticateRequest(request, repo, nowIso);
   const viewerUserId = auth.kind === "authenticated" ? auth.session.user.id : undefined;
@@ -113,6 +115,9 @@ export async function handleGetRemixBundle(params: {
   }
 
   const allFiles = await repo.listReleaseFiles(releaseId);
+  const current = await requireRemixableRelease(repo, releaseId);
+  if (!current.ok) return current.response;
+  const row = current.release;
   const allowedFiles: CloudRemixBundleFile[] = [];
   const omittedPaths: string[] = [];
   let totalBytes = 0;
@@ -162,7 +167,7 @@ export async function handleGetRemixBundle(params: {
       ...(safeAvatarUrl !== undefined ? { avatarUrl: safeAvatarUrl } : {}),
     },
     sourcePlayUrl: buildPortalPlayUrl(row.release_id, config.origins),
-    ...(row.project_slug !== null
+    ...(row.is_project_latest === 1 && row.project_slug !== null
       ? {
           sourceProjectSlug: row.project_slug,
           sourceProjectUrl: buildPortalProjectUrl(row.project_slug, config.origins),
@@ -220,25 +225,8 @@ export async function handleGetRemixFile(params: {
   }
   const relPath = pathCheck.value;
 
-  const row = await repo.getReleaseWithAuthor(releaseId);
-  if (!row) {
-    return jsonFail("RELEASE_NOT_FOUND", "Release not found");
-  }
-
-  const remixCheck = canReleaseBeRemixed({
-    status: row.status,
-    visibility: row.visibility,
-    allowRemix: row.allow_remix === 1,
-  });
-  if (!remixCheck.ok) {
-    return jsonFailFromPayload(remixCheck.error, {
-      headers: { "x-robots-tag": "noindex, nofollow" },
-    });
-  }
-
-  if (row.assets_purged === 1) {
-    return jsonFail("RELEASE_NOT_FOUND", "Release assets are no longer available");
-  }
+  const access = await requireRemixableRelease(repo, releaseId);
+  if (!access.ok) return access.response;
 
   const auth = await authenticateRequest(request, repo, nowIso);
   const viewerUserId = auth.kind === "authenticated" ? auth.session.user.id : undefined;
@@ -278,6 +266,9 @@ export async function handleGetRemixFile(params: {
   if (!fileRow) {
     return jsonFail("RELEASE_NOT_FOUND", `Remix file "${relPath}" not found`);
   }
+  if (fileRow.bytes > CLOUD_REMIX_LIMITS.maxSingleFileBytes) {
+    return jsonFail("FILE_TOO_LARGE", "File exceeds the Remix download limit");
+  }
 
   const extCheck = inferAllowedRemixContentType(relPath);
   if (!extCheck.ok) {
@@ -288,16 +279,23 @@ export async function handleGetRemixFile(params: {
   if (!r2Obj) {
     return jsonFail("RELEASE_NOT_FOUND", "Remix file unavailable in storage");
   }
-
-  if (method === "HEAD") {
+  if (r2Obj.size !== fileRow.bytes) {
     await r2Obj.body.cancel().catch(() => {});
+    return jsonFail("SIZE_MISMATCH", "Remix file size does not match its release manifest");
   }
+  const current = await requireRemixableRelease(repo, releaseId).catch((err: unknown) => {
+    void r2Obj.body.cancel().catch(() => {});
+    throw err;
+  });
+  if (!current.ok || method === "HEAD") await r2Obj.body.cancel().catch(() => {});
+  if (!current.ok) return current.response;
 
   const basename = relPath.slice(relPath.lastIndexOf("/") + 1);
   const headers = new Headers({
     "content-type": extCheck.value.contentType,
     "content-length": String(r2Obj.size),
     "content-disposition": `attachment; filename="${basename}"`,
+    "content-security-policy": "sandbox; default-src 'none'; frame-ancestors 'none'",
     "x-content-type-options": "nosniff",
     "x-robots-tag": "noindex, nofollow",
     "cache-control": "no-store",

@@ -70,6 +70,7 @@ const DEFAULT_UPLOAD_TIMEOUT_MS = 120_000;
 const ABORT_CLEANUP_TIMEOUT_MS = 5_000;
 const STREAM_CHUNK_BYTES = 64 * 1024;
 const MAX_ERROR_BODY_BYTES = 64 * 1024;
+const MAX_REMIX_MANIFEST_RESPONSE_BYTES = 256 * 1024;
 const REMIX_FILE_ROUTE_RE = /^\/api\/v1\/releases\/([a-z0-9]{12,32})\/remix-bundle\/files\/(.+)$/;
 const UNAVAILABLE_PROJECT_STATUSES = new Set(["taken_down", "hidden_under_review", "unpublished_by_author"]);
 
@@ -215,7 +216,11 @@ function mapHttpStatusToCloudErrorCode(status: number): CloudErrorCode {
   return "INTERNAL_ERROR";
 }
 
-async function readBoundedTextSnippet(response: Response, maxBytes = MAX_ERROR_BODY_BYTES): Promise<string> {
+async function readBoundedTextSnippet(
+  response: Response,
+  maxBytes = MAX_ERROR_BODY_BYTES,
+  rejectOversize = false,
+): Promise<string> {
   if (!response.body) {
     return "";
   }
@@ -223,20 +228,24 @@ async function readBoundedTextSnippet(response: Response, maxBytes = MAX_ERROR_B
   const chunks: Uint8Array[] = [];
   let total = 0;
   try {
-    while (total < maxBytes) {
+    while (rejectOversize || total < maxBytes) {
       const { done, value } = await reader.read();
       if (done) break;
       if (!value || value.byteLength === 0) continue;
       const remaining = maxBytes - total;
       if (value.byteLength > remaining) {
+        await reader.cancel().catch(() => {});
+        if (rejectOversize) {
+          throw new PressMakeCloudApiError("REMIX_BUNDLE_INVALID", "Remix manifest response exceeds its byte limit");
+        }
         chunks.push(value.subarray(0, remaining));
         total += remaining;
-        await reader.cancel().catch(() => {});
         break;
       }
       chunks.push(value);
       total += value.byteLength;
     }
+    if (!rejectOversize && total === maxBytes) await reader.cancel().catch(() => {});
   } finally {
     reader.releaseLock();
   }
@@ -265,9 +274,11 @@ function isUnavailableProjectResolveData(value: unknown): boolean {
 async function parseCloudJsonResponse<T>(
   response: Response,
   secretsToRedact: readonly (string | undefined)[],
-  options?: { readonly allowUnavailableProjectStatus?: boolean },
+  options?: { readonly allowUnavailableProjectStatus?: boolean; readonly maxResponseBytes?: number },
 ): Promise<T> {
-  const rawText = await response.text();
+  const rawText = options?.maxResponseBytes === undefined
+    ? await response.text()
+    : await readBoundedTextSnippet(response, options.maxResponseBytes, true);
   let parsed: unknown = null;
   if (rawText.trim().length > 0) {
     try {
@@ -331,6 +342,7 @@ async function cloudFetchJson<T>(params: {
   readonly timeoutMs?: number;
   readonly extraSecretsToRedact?: readonly (string | undefined)[];
   readonly allowUnavailableProjectStatus?: boolean;
+  readonly maxResponseBytes?: number;
 }): Promise<T> {
   const secrets = [params.accessToken, ...(params.extraSecretsToRedact ?? [])];
   const url = resolvePortalEndpointUrl(params.portalOrigin, params.endpoint);
@@ -371,11 +383,7 @@ async function cloudFetchJson<T>(params: {
     );
   }
 
-  return parseCloudJsonResponse<T>(
-    response,
-    secrets,
-    params.allowUnavailableProjectStatus ? { allowUnavailableProjectStatus: true } : undefined,
-  );
+  return parseCloudJsonResponse<T>(response, secrets, params);
 }
 
 async function assertNoSymlinkLeafInsideRoot(
@@ -1564,6 +1572,7 @@ export async function fetchCloudRemixBundle(
     portalOrigin,
     endpoint: CLOUD_API_ROUTES.releaseRemixBundle(idCheck.value),
     method: "GET",
+    maxResponseBytes: MAX_REMIX_MANIFEST_RESPONSE_BYTES,
     ...(accessToken ? { accessToken } : {}),
     ...(params.fetchImpl ? { fetchImpl: params.fetchImpl } : {}),
     ...(params.signal ? { signal: params.signal } : {}),
@@ -1624,10 +1633,10 @@ function validateRemixFileDownloadEndpoint(
   }
   const resolvedStr = resolvePortalEndpointUrl(portalOrigin, rawDownloadUrl);
   const parsed = new URL(resolvedStr);
-  if (parsed.username || parsed.password || parsed.search || parsed.hash) {
+  if (rawDownloadUrl !== parsed.pathname && rawDownloadUrl !== `${parsed.origin}${parsed.pathname}`) {
     throw new PressMakeCloudApiError(
       "FORBIDDEN",
-      "Remix downloadUrl must not include credentials, query strings, or fragments",
+      "Remix downloadUrl must match the canonical route without credentials, queries, or fragments",
       { secretsToRedact: secrets },
     );
   }

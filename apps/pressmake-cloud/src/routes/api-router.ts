@@ -444,23 +444,19 @@ async function handleGetProjectDetail(params: {
   }
   const slug = slugCheck.value;
 
-  const project = await repo.getProjectBySlug(slug);
-  if (!project) {
+  const resolved = await repo.resolveProjectBySlug(slug);
+  if (!resolved) {
     return jsonFail("PROJECT_NOT_FOUND", `Project "${slug}" not found`, {
       headers: { "x-robots-tag": "noindex, nofollow" },
     });
   }
-
-  const latestRow = await repo.getReleaseWithAuthor(project.latest_release_id);
-  if (!latestRow) {
-    return jsonFail("RELEASE_NOT_FOUND", "Project latest release not found", {
-      headers: { "x-robots-tag": "noindex, nofollow" },
-    });
-  }
+  const { project, release: latestRow } = resolved;
 
   const access = resolveStableProjectAccess({
     projectStatus: project.status,
-    latestReleaseStatus: latestRow.status,
+    latestReleaseStatus: latestRow.status === "active" && latestRow.assets_purged === 1
+      ? "unpublished_by_author"
+      : latestRow.status,
     latestReleaseVisibility: latestRow.visibility,
   });
 

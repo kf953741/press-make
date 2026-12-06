@@ -100,7 +100,7 @@ export class CloudR2Store {
 
   /**
    * Promotes staged objects into immutable `releases/{releaseId}/...` keys without ever overwriting
-   * an existing key (`If-None-Match: *`). Rolls back promoted keys on failure.
+   * an existing key (`If-None-Match: *`). Tag each write for rollback by the commit owner.
    */
   public async promoteStagingToRelease(params: {
     readonly sessionId: string;
@@ -112,71 +112,48 @@ export class CloudR2Store {
       readonly sha256Hex: string;
     };
   }): Promise<{ readonly ok: true } | { readonly ok: false; readonly reason: "IMMUTABLE_EXISTS" | "MISSING_STAGING" }> {
-    const writtenKeys: string[] = [];
-
-    const rollback = async (): Promise<void> => {
-      if (writtenKeys.length > 0) await this.bucket.delete(writtenKeys);
-    };
-
-    try {
-      for (const file of params.files) {
-        const srcKey = stagingFileKey(params.sessionId, file.relPath);
-        const src = await this.bucket.get(srcKey);
-        if (!src) {
-          await rollback();
-          return { ok: false, reason: "MISSING_STAGING" };
-        }
-        if (src.size !== file.bytes) {
-          await src.body.cancel().catch(() => {});
-          await rollback();
-          return { ok: false, reason: "MISSING_STAGING" };
-        }
-        const dstKey = releaseFileKey(params.releaseId, file.relPath);
-        const putRes = await this.bucket.put(dstKey, src.body, {
-          onlyIf: CREATE_ONLY,
-          sha256: file.sha256Hex,
-          httpMetadata: { contentType: file.contentType },
-          customMetadata: {
-            releaseId: params.releaseId,
-            sha256Hex: file.sha256Hex,
-          },
-        });
-        if (!putRes) {
-          await rollback();
-          return { ok: false, reason: "IMMUTABLE_EXISTS" };
-        }
-        writtenKeys.push(dstKey);
+    for (const file of params.files) {
+      const src = await this.bucket.get(stagingFileKey(params.sessionId, file.relPath));
+      if (!src || src.size !== file.bytes) {
+        await src?.body.cancel().catch(() => {});
+        return { ok: false, reason: "MISSING_STAGING" };
       }
-
-      if (params.cover) {
-        const srcCoverKey = stagingCoverKey(params.sessionId, params.cover.extension);
-        const srcCover = await this.bucket.get(srcCoverKey);
-        if (!srcCover) {
-          await rollback();
-          return { ok: false, reason: "MISSING_STAGING" };
-        }
-        const dstCoverKey = releaseCoverKey(params.releaseId, params.cover.extension);
-        const putRes = await this.bucket.put(dstCoverKey, srcCover.body, {
-          onlyIf: CREATE_ONLY,
-          sha256: params.cover.sha256Hex,
-          httpMetadata: { contentType: params.cover.contentType },
-          customMetadata: {
-            releaseId: params.releaseId,
-            sha256Hex: params.cover.sha256Hex,
-          },
-        });
-        if (!putRes) {
-          await rollback();
-          return { ok: false, reason: "IMMUTABLE_EXISTS" };
-        }
-        writtenKeys.push(dstCoverKey);
+      const putRes = await this.bucket.put(releaseFileKey(params.releaseId, file.relPath), src.body, {
+        onlyIf: CREATE_ONLY,
+        sha256: file.sha256Hex,
+        httpMetadata: { contentType: file.contentType },
+        customMetadata: {
+          sessionId: params.sessionId,
+          releaseId: params.releaseId,
+          sha256Hex: file.sha256Hex,
+        },
+      });
+      if (!putRes) {
+        await src.body.cancel().catch(() => {});
+        return { ok: false, reason: "IMMUTABLE_EXISTS" };
       }
-
-      return { ok: true };
-    } catch (err) {
-      await rollback();
-      throw err;
     }
+
+    if (params.cover) {
+      const src = await this.bucket.get(stagingCoverKey(params.sessionId, params.cover.extension));
+      if (!src) return { ok: false, reason: "MISSING_STAGING" };
+      const putRes = await this.bucket.put(releaseCoverKey(params.releaseId, params.cover.extension), src.body, {
+        onlyIf: CREATE_ONLY,
+        sha256: params.cover.sha256Hex,
+        httpMetadata: { contentType: params.cover.contentType },
+        customMetadata: {
+          sessionId: params.sessionId,
+          releaseId: params.releaseId,
+          sha256Hex: params.cover.sha256Hex,
+        },
+      });
+      if (!putRes) {
+        await src.body.cancel().catch(() => {});
+        return { ok: false, reason: "IMMUTABLE_EXISTS" };
+      }
+    }
+
+    return { ok: true };
   }
 
   public async getReleaseFile(releaseId: string, relPath: string): Promise<R2ObjectBody | null> {
@@ -211,26 +188,34 @@ export class CloudR2Store {
     return this.deleteByPrefix(releasePrefix(releaseId));
   }
 
-  public async deleteByPrefix(prefix: string): Promise<number> {
-    let deleted = 0;
+  public async deleteUncommittedReleaseObjects(releaseId: string, sessionId: string): Promise<number> {
+    return this.deleteByPrefix(releasePrefix(releaseId), sessionId);
+  }
+
+  public async deleteByPrefix(prefix: string, sessionId?: string): Promise<number> {
+    const keys: string[] = [];
     let cursor: string | undefined;
     for (;;) {
       const list = await this.bucket.list({
         prefix,
         limit: 1000,
+        ...(sessionId !== undefined ? { include: ["customMetadata"] } : {}),
         ...(cursor !== undefined ? { cursor } : {}),
       });
-      if (list.objects.length > 0) {
-        const keys = list.objects.map((o) => o.key);
-        await this.bucket.delete(keys);
-        deleted += keys.length;
+      for (const object of list.objects) {
+        if (sessionId === undefined || object.customMetadata?.sessionId === sessionId) {
+          keys.push(object.key);
+        }
       }
       if (!list.truncated || !list.cursor) {
         break;
       }
       cursor = list.cursor;
     }
-    return deleted;
+    for (let i = 0; i < keys.length; i += 1000) {
+      await this.bucket.delete(keys.slice(i, i + 1000));
+    }
+    return keys.length;
   }
 
   public async readFeedSnapshot(revision: number): Promise<CloudCommunityFeedSnapshot | null> {

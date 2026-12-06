@@ -1603,12 +1603,13 @@ describe("Desktop CloudAuthManager & CloudPublish IPC", () => {
       handlers.get(channel)!({ sender, senderFrame: frame }, args);
 
     try {
-      // 1. Subframe callers rejected on all 4 new Phase 2 channels
+      // 1. Subframe callers are rejected on every Phase 2 request channel.
       for (const ch of [
         CLOUD_IPC_CHANNELS.resolveProject,
         CLOUD_IPC_CHANNELS.saveCloudCover,
         CLOUD_IPC_CHANNELS.fetchRemixBundle,
         CLOUD_IPC_CHANNELS.importRemixProject,
+        CLOUD_IPC_CHANNELS.cancelRemixImport,
       ]) {
         await expect(
           handlers.get(ch)!({ sender, senderFrame: { url: frame.url } }, {}),
@@ -1706,6 +1707,12 @@ describe("Desktop CloudAuthManager & CloudPublish IPC", () => {
           imageDataUrl: `data:image/webp;base64,${oversizedBuf.toString("base64")}`,
         }),
       ).rejects.toThrow(/COVER_INVALID/);
+      await expect(invoke(CLOUD_IPC_CHANNELS.saveCloudCover, {
+        projectId: openedProjectId,
+        projectSessionId,
+        imageDataUrl: `data:image/webp;base64,${makeValidCoverWebp(640, 640).toString("base64")}`,
+        captureMode: "clean_hudless",
+      })).rejects.toThrow(/COVER_INVALID/);
 
       // Existing cloud-cover.webp still intact after failed attempts
       await expect(lstat(path.join(activeWsDir, ".pressmake", "cloud-cover.webp"))).resolves.toBeTruthy();
@@ -1736,6 +1743,13 @@ describe("Desktop CloudAuthManager & CloudPublish IPC", () => {
       })) as CloudRemixBundleManifest;
       expect(bundle.sourceReleaseId).toBe(sourceReleaseId);
       expect(bundle.omittedPaths).toEqual(["native.wasm"]);
+
+      const importRequest = { remixOpId: "remix-ipc-canceled", releaseId: sourceReleaseId };
+      const canceledImport = expect(invoke(CLOUD_IPC_CHANNELS.importRemixProject, importRequest)).rejects.toThrow(/abort|cancel/i);
+      const duplicate = expect(invoke(CLOUD_IPC_CHANNELS.importRemixProject, importRequest)).rejects.toThrow(/already in progress/i);
+      await expect(invoke(CLOUD_IPC_CHANNELS.cancelRemixImport, { remixOpId: importRequest.remixOpId }))
+        .resolves.toEqual({ canceled: true });
+      await Promise.all([canceledImport, duplicate]);
 
       const imported = (await invoke(CLOUD_IPC_CHANNELS.importRemixProject, {
         remixOpId: "remix-ipc-op-1",
