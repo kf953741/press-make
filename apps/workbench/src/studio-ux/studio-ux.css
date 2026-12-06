@@ -120,9 +120,13 @@
   position: relative;
 }
 
-/* Match autoResizeComposerInput()'s 44px floor so typing/clearing the first character never jumps by 4px */
 .composer-input {
   min-height: 44px;
+}
+
+[data-ui-mode="creator"] .composer-input {
+  height: 44px;
+  max-height: 44px;
 }
 
 .pm-art-pill-host {
@@ -255,6 +259,12 @@
   background: var(--pm-hover, rgba(255, 255, 255, 0.08));
 }
 
+.pm-art-pill-btn:focus-visible,
+.pm-art-pill-option:focus-visible {
+  outline: 2px solid var(--pm-switch-on, #2f81f7);
+  outline-offset: -2px;
+}
+
 .pm-art-pill-option.is-active {
   background: var(--pm-accent-soft, rgba(47, 129, 247, 0.14));
 }
@@ -298,7 +308,7 @@
 
 .pm-art-pill-option-meta span {
   font-size: 11px;
-  color: var(--pm-text-3, #8b949e);
+  color: var(--pm-text-2, #a1a1aa);
   line-height: 1.3;
   white-space: nowrap;
   overflow: hidden;
@@ -359,7 +369,7 @@
 .pm-art-switcher-title {
   font-size: 11.5px;
   font-weight: 600;
-  color: var(--pm-text-3, #8b949e);
+  color: var(--pm-text-2, #a1a1aa);
   white-space: nowrap;
   flex: 0 0 auto;
 }

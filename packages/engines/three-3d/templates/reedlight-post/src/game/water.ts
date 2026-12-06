@@ -512,7 +512,7 @@ export class RiverSurface {
     const isNoir = recipe.family === "atmospheric-twilight-noir";
     this.uniforms.shallow.value
       .copy(this.baseShallow)
-      .lerp(new T.Color(isNoir ? recipe.palette.skyHorizon : recipe.palette.skyHorizon), isNoir ? 0.58 : 0.36);
+      .lerp(new T.Color(recipe.palette.skyHorizon), isNoir ? 0.58 : 0.36);
     this.uniforms.deep.value
       .copy(this.baseDeep)
       .lerp(new T.Color(isNoir ? recipe.palette.skyZenith : recipe.palette.shadowTint), isNoir ? 0.62 : 0.38);

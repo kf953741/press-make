@@ -165,6 +165,34 @@ describe("bindSceneLiveArtRecipe", () => {
     expect((bedScene.background as THREE.Color).getHexString()).toBe("4a7890");
   });
 
+  it("releases replaced props and captures fresh authored values after returning to the default", () => {
+    const scene = new THREE.Scene();
+    const background = new THREE.Color("#111111");
+    scene.background = background;
+    const light = new THREE.PointLight("#ffd495", 2);
+    const material = new THREE.MeshStandardMaterial({ color: "#447799" });
+    const mesh = new THREE.Mesh(new THREE.BoxGeometry(), material);
+    scene.add(mesh, light);
+
+    const binding = bindSceneLiveArtRecipe({ scene });
+    binding.apply("atmospheric-twilight-noir");
+    expect(material.color.getHexString()).not.toBe("447799");
+    scene.remove(mesh, light);
+    binding.apply("sunlit-craft-ceramic");
+    expect(material.color.getHexString()).toBe("447799");
+    expect(light.intensity).toBe(2);
+
+    binding.apply("original");
+    expect(scene.background).toBe(background);
+    scene.add(mesh, light);
+    material.color.set("#229988");
+    light.intensity = 3;
+    binding.apply("kinetic-arcade-coastal");
+    binding.apply("original");
+    expect(material.color.getHexString()).toBe("229988");
+    expect(light.intensity).toBe(3);
+  });
+
   it("handles applyObjectPatch with strict StagePatchAck validation and rejects unknown values safely", () => {
     const scene = new THREE.Scene();
     scene.background = new THREE.Color("#192536");

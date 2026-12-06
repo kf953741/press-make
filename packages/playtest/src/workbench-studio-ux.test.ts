@@ -228,9 +228,9 @@ async function openStudioUxWorkbench(opts: { hasProject: boolean; aiReady?: bool
         if (data?.type === "qa:stage-art-patch") uxQa.stageArtPatches.push(data.patch);
       });
 
-      let currentRecipeId: ArtRecipeFamilyId = "kinetic-arcade-coastal";
-      const recipeHistory: ArtRecipeFamilyId[] = [];
-      const redoRecipes: ArtRecipeFamilyId[] = [];
+      let currentRecipeId: ArtRecipeFamilyId | "original" = "kinetic-arcade-coastal";
+      const recipeHistory: (ArtRecipeFamilyId | "original")[] = [];
+      const redoRecipes: (ArtRecipeFamilyId | "original")[] = [];
       let docRevision = 1;
       const paramValues: Record<string, number | boolean> = { steerResponsiveness: 1.8 };
       const now = () => new Date().toISOString();
@@ -301,7 +301,7 @@ async function openStudioUxWorkbench(opts: { hasProject: boolean; aiReady?: bool
                   label: "视觉家族",
                   group: "material",
                   type: "string",
-                  options: recipes.map((r) => r.family),
+                  options: ["original", ...recipes.map((r) => r.family)],
                   defaultValue: "kinetic-arcade-coastal",
                   applyPolicy: "live",
                 },
@@ -423,7 +423,7 @@ async function openStudioUxWorkbench(opts: { hasProject: boolean; aiReady?: bool
           },
           submitAgentTurn: async (req: { prompt?: string }) => {
             uxQa.submittedTurns.push({ ...(req.prompt !== undefined ? { prompt: req.prompt } : {}) });
-            return { ok: true, turnId: "turn-ux-1" };
+            return { committed: true, turnId: "turn-ux-1", revision: { revision: 1, summary: "更新已完成" } };
           },
           getProjectStorageStats: async () => null,
           getProjectState: async () => (hasProject ? makeProjectSnap() : null),
@@ -442,7 +442,7 @@ async function openStudioUxWorkbench(opts: { hasProject: boolean; aiReady?: bool
           dispatchEditCommand: async ({
             command,
           }: {
-            command: { operationId: string; target: unknown; patch: Record<string, number | boolean>; source: string };
+            command: { operationId: string; target: unknown; patch: Record<string, number | boolean | string>; source: string };
           }) => {
             uxQa.dispatchedEdits.push({
               target: command.target,
@@ -451,6 +451,11 @@ async function openStudioUxWorkbench(opts: { hasProject: boolean; aiReady?: bool
             });
             for (const [k, v] of Object.entries(command.patch)) {
               if (typeof v === "number" || typeof v === "boolean") paramValues[k] = v;
+            }
+            if (command.patch.artRecipeId === "original") {
+              recipeHistory.push(currentRecipeId);
+              redoRecipes.length = 0;
+              currentRecipeId = "original";
             }
             docRevision += 1;
             return {
@@ -697,15 +702,13 @@ describe("Workbench Phase 2/3 Studio UX — Real Chromium Regression", () => {
     // Type, simulate IME composition, and delete characters — assert 0px jump & 0 DOM flicker
     await welcomeInput.click();
     await p.keyboard.type("做一款海边卡丁车漂移竞速", { delay: 15 });
-    await welcomeInput.evaluate((el) => {
-      el.dispatchEvent(new CompositionEvent("compositionstart", { data: "saiche" }));
-      el.dispatchEvent(new InputEvent("input", { bubbles: true, isComposing: true }));
-      el.dispatchEvent(new CompositionEvent("compositionend", { data: "赛车" }));
-    });
-    await p.waitForTimeout(220);
+    const cdp = await p.context().newCDPSession(p);
+    await cdp.send("Input.imeSetComposition", { text: "saiche", selectionStart: 6, selectionEnd: 6 });
+    await welcomeInput.evaluate((el) => (el as HTMLInputElement).form!.requestSubmit());
+    expect(await p.evaluate(() => (window as UxFixtureWindow).uxQa.createdProjects)).toEqual([]);
+    await cdp.send("Input.imeSetComposition", { text: "", selectionStart: 0, selectionEnd: 0 });
     await p.keyboard.press("Backspace");
     await p.keyboard.press("Backspace");
-    await p.waitForTimeout(160);
 
     const afterWelcomeRect = await welcomeInput.boundingBox();
     expect(afterWelcomeRect?.y).toBe(beforeWelcomeRect?.y);
@@ -741,10 +744,18 @@ describe("Workbench Phase 2/3 Studio UX — Real Chromium Regression", () => {
 
     await p.keyboard.press("Escape");
     await welcomeMenu.waitFor({ state: "hidden" });
+    expect(await welcomeTrigger.evaluate((el) => el === document.activeElement)).toBe(true);
+    await welcomeTrigger.click();
+    await welcomeInput.click();
+    await welcomeMenu.waitFor({ state: "hidden" });
 
     // Reopen and pick 暮光氛围 -> pill updates cleanly without disturbing user input text
-    await welcomeTrigger.click();
-    await welcomeMenu.locator('[data-brief-recipe="atmospheric-twilight-noir"]').click();
+    await welcomeTrigger.focus();
+    await p.keyboard.press("ArrowDown");
+    await p.keyboard.press("End");
+    expect(await welcomeMenu.locator('[data-brief-recipe="atmospheric-twilight-noir"]')
+      .evaluate((el) => el === document.activeElement)).toBe(true);
+    await p.keyboard.press("Enter");
     await welcomeMenu.waitFor({ state: "hidden" });
     expect(await welcomeTrigger.textContent()).toContain("画风：暮光氛围");
     expect(await welcomeInput.inputValue()).toBe("做一款海边卡丁车漂移");
@@ -761,13 +772,12 @@ describe("Workbench Phase 2/3 Studio UX — Real Chromium Regression", () => {
 
     // Also verify Composer calm pill inside .composer-foot-left: 0px jump while typing + Esc + clean binding
     const composerInput = p.locator("#composer-input");
-    // Welcome creation without connected AI pre-fills composer with the decorated welcome idea
-    expect(await composerInput.inputValue()).toContain("画风：暮光氛围");
+    expect(await composerInput.inputValue()).toBe("做一款海边卡丁车漂移");
     await composerInput.fill("");
     const composerPill = p.locator("#composer-fast-brief-bar");
     const composerTrigger = composerPill.locator('[data-art-pill-trigger="true"]');
     await composerTrigger.waitFor({ state: "visible" });
-    expect(await composerTrigger.textContent()).toContain("画风：自动");
+    expect(await composerTrigger.textContent()).toContain("画风：暮光氛围");
 
     const beforeComposerBox = await p.locator("#composer-box").boundingBox();
     const beforeComposerInputBox = await composerInput.boundingBox();
@@ -775,7 +785,14 @@ describe("Workbench Phase 2/3 Studio UX — Real Chromium Regression", () => {
 
     await composerInput.click();
     await p.keyboard.type("给赛道加上雨夜霓虹路灯", { delay: 15 });
-    await p.waitForTimeout(220);
+    await cdp.send("Input.imeSetComposition", { text: "deng", selectionStart: 4, selectionEnd: 4 });
+    await composerInput.dispatchEvent("keydown", { key: "Enter", code: "Enter", isComposing: true });
+    expect(await p.evaluate(() => (window as UxFixtureWindow).uxQa.submittedTurns)).toEqual([]);
+    await cdp.send("Input.imeSetComposition", { text: "", selectionStart: 0, selectionEnd: 0 });
+    for (let line = 0; line < 4; line++) await p.keyboard.press("Shift+Enter");
+    expect(await composerInput.inputValue()).toContain("\n\n\n\n");
+    expect((await composerInput.boundingBox())?.height).toBe(beforeComposerInputBox?.height);
+    for (let line = 0; line < 4; line++) await p.keyboard.press("Backspace");
 
     const afterComposerBox = await p.locator("#composer-box").boundingBox();
     const afterComposerInputBox = await composerInput.boundingBox();
@@ -811,9 +828,31 @@ describe("Workbench Phase 2/3 Studio UX — Real Chromium Regression", () => {
     expect(consoleErrors).toEqual([]);
   });
 
-  it("keeps the stage, composer style pill, and all four plain-language presets reachable without overflow at 960px and 560px dark viewports", async () => {
+  it("opens a named template with the chosen style kept in the Composer pill", async () => {
+    const { page: p } = await openStudioUxWorkbench({ hasProject: false, aiReady: true });
+    const welcome = p.locator("#welcome-fast-brief-bar");
+    await p.locator("#inp-welcome-hero-idea").fill("reedlight-post");
+    await welcome.locator("[data-art-pill-trigger]").click();
+    await welcome.locator('[data-brief-recipe="tactile-clockwork-diorama"]').click();
+    await p.locator("#inp-welcome-hero-idea").press("Enter");
+    await expect.poll(() => p.evaluate(() => (window as UxFixtureWindow).uxQa.createdProjects[0]?.skeletonId))
+      .toBe("reedlight-post");
+    const composer = p.locator("#composer-input");
+    await expect.poll(() => composer.inputValue()).toBe("reedlight-post");
+    const trigger = p.locator("#composer-fast-brief-bar [data-art-pill-trigger]");
+    expect(await trigger.textContent()).toContain("精致微缩");
+    await composer.fill("让邮船经过木桥时响起一声铃铛");
+    const height = (await composer.boundingBox())?.height;
+    await composer.press("Enter");
+    await expect.poll(() => p.evaluate(() => (window as UxFixtureWindow).uxQa.submittedTurns[0]?.prompt))
+      .toBe("让邮船经过木桥时响起一声铃铛；画风：精致微缩。");
+    await expect.poll(() => composer.inputValue()).toBe("");
+    expect(await trigger.textContent()).toContain("画风：自动");
+    expect((await composer.boundingBox())?.height).toBe(height);
+  });
+
+  it("keeps stage presets and the Composer menu reachable at 960px and 560px in both themes", async () => {
     const { page: p } = await openStudioUxWorkbench({ hasProject: true });
-    await p.emulateMedia({ colorScheme: "dark" });
 
     for (const vp of [{ width: 960, height: 720 }, { width: 560, height: 760 }]) {
       await p.setViewportSize(vp);
@@ -840,6 +879,33 @@ describe("Workbench Phase 2/3 Studio UX — Real Chromium Regression", () => {
       const lastPreset = dock.locator(".pm-art-card").last();
       await lastPreset.scrollIntoViewIfNeeded();
       expect(await lastPreset.isVisible()).toBe(true);
+
+      const pill = p.locator("#composer-fast-brief-bar");
+      const trigger = pill.locator("[data-art-pill-trigger]");
+      const menu = pill.getByRole("menu");
+      for (const theme of ["dark", "light"] as const) {
+        await p.evaluate((value) => { document.documentElement.dataset.theme = value; }, theme);
+        await trigger.click();
+        const menuRect = await menu.boundingBox();
+        expect(menuRect?.x).toBeGreaterThanOrEqual(0);
+        expect(menuRect!.x + menuRect!.width).toBeLessThanOrEqual(vp.width);
+        expect(menuRect?.y).toBeGreaterThanOrEqual(0);
+        const option = menu.locator('[data-brief-recipe="sunlit-craft-ceramic"]');
+        const contrast = await option.evaluate((node) => {
+          const rgb = (value: string) => value.match(/\d+/g)!.slice(0, 3).map(Number);
+          const lumen = (values: number[]) => values.reduce((total, value, i) => {
+            const channel = value / 255;
+            return total + (channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4)
+              * [0.2126, 0.7152, 0.0722][i]!;
+          }, 0);
+          const text = lumen(rgb(getComputedStyle(node.querySelector(".pm-art-pill-option-meta span")!).color));
+          const bg = lumen(rgb(getComputedStyle(node.closest('[role="menu"]')!).backgroundColor));
+          return (Math.max(text, bg) + 0.05) / (Math.min(text, bg) + 0.05);
+        });
+        expect(contrast).toBeGreaterThanOrEqual(4.5);
+        await option.click();
+        expect(await trigger.textContent()).toContain("温暖粘土");
+      }
     }
   });
 
@@ -882,6 +948,13 @@ describe("Workbench Phase 2/3 Studio UX — Real Chromium Regression", () => {
     await expect.poll(() =>
       p.evaluate(() => (window as UxFixtureWindow).uxQa.stageArtPatches.map((patch) => patch.artRecipeId)),
     ).toEqual(["sunlit-craft-ceramic", "kinetic-arcade-coastal", "sunlit-craft-ceramic"]);
+    await artBar.locator('[data-art-action="reset"]').click();
+    await expect.poll(() => p.evaluate(() => (window as UxFixtureWindow).uxQa.stageArtPatches.at(-1)?.artRecipeId))
+      .toBe("original");
+    expect(await artBar.locator('.pm-art-card[aria-pressed="true"]').count()).toBe(0);
+    await p.keyboard.press("ControlOrMeta+z");
+    await expect.poll(() => p.evaluate(() => (window as UxFixtureWindow).uxQa.stageArtPatches.at(-1)?.artRecipeId))
+      .toBe("sunlit-craft-ceramic");
 
     // 2. Feel A/B zero-wall-clock replay inside 调手感 tab + EditCommand adoption
     await p.locator('#stage-tabs [data-tab="tuning"]').click();
@@ -893,7 +966,7 @@ describe("Workbench Phase 2/3 Studio UX — Real Chromium Regression", () => {
 
     await feelPanel.locator('[data-feel-action="adopt"]').click();
     await expect.poll(() =>
-      p.evaluate(() => (window as UxFixtureWindow).uxQa.dispatchedEdits.length),
+      p.evaluate(() => (window as UxFixtureWindow).uxQa.dispatchedEdits.filter((edit) => (edit.target as { kind: string }).kind === "param").length),
     ).toBe(1);
 
     // 3. Publish popover -> 4-layer honest qualification -> grouped export modal & feedback reflow

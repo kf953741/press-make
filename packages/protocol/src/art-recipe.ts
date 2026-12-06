@@ -881,6 +881,13 @@ const EXPLICIT_STYLE_PREF_PATTERNS: ReadonlyArray<readonly [ArtRecipeFamilyId, R
   ["atmospheric-twilight-noir", /(?:画风|视觉偏好)[：:]\s*(?:暮光氛围|氛围暮光剪影)/u],
 ];
 
+export function readArtRecipePromptPreference(prompt: string): { family: ArtRecipeFamilyId; brief: string } | undefined {
+  const suffix = /；(画风：[\p{Script=Han}]+)。$/u.exec(prompt.trimEnd());
+  if (!suffix) return undefined;
+  const selected = EXPLICIT_STYLE_PREF_PATTERNS.find(([, pattern]) => pattern.exec(suffix[1]!)?.[0] === suffix[1]);
+  if (selected) return { family: selected[0], brief: prompt.slice(0, suffix.index) };
+}
+
 const CERAMIC_CRAFT_CUE =
   /陶艺|捏陶|陶轮|瓷器|陶器|黏土|粘土|手作|雕塑|花瓶|器皿|\b(?:ceramic|pottery|clay|wheel[- ]thrown|stoneware|sculpt(?:ing)?|terracotta|kiln)\b/i;
 const CLOCKWORK_DIORAMA_CUE =
@@ -894,6 +901,8 @@ const TWILIGHT_NOIR_CUE =
  */
 export function resolveArtRecipeForPrompt(prompt: string, artDirectionHint?: string): ArtRecipe {
   const combined = `${artDirectionHint ?? ""}\n${prompt}`.trim();
+  const preference = readArtRecipePromptPreference(prompt);
+  if (preference) return ART_RECIPE_PRESETS[preference.family];
   for (const [family, pattern] of EXPLICIT_STYLE_PREF_PATTERNS) {
     if (pattern.test(combined)) {
       return ART_RECIPE_PRESETS[family];

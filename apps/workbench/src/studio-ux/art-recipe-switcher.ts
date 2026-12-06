@@ -100,13 +100,17 @@ export class ArtRecipeSwitcherPanel {
     this.request += 1;
     this.busy = false;
     this.statusText = "";
+    this.statusRevision = undefined;
     this.activeFamilyId = null;
   }
 
   private canSwitch(): boolean {
     return this.opts.creatorSession.canEditLive() &&
       this.opts.stage.getBridgeMode() === "connected" &&
-      (this.opts.isStageBindingLive?.() ?? true);
+      (this.opts.isStageBindingLive?.() ?? true) &&
+      Boolean(this.opts.creatorSession.getSnapshot()?.documentView.entities.some((entity) =>
+        entity.entityId === "world-art-recipe" && entity.editableProps.some((prop) => prop.key === "artRecipeId"),
+      ));
   }
 
   async applyRecipe(recipeId: ArtRecipeFamilyId): Promise<boolean> {
@@ -133,6 +137,9 @@ export class ArtRecipeSwitcherPanel {
         : "已保存 · 等待舞台同步";
       this.opts.onApplied?.(card.recipe);
       return true;
+    } catch (error) {
+      if (current()) this.reportError(error);
+      return false;
     } finally {
       if (current()) {
         this.busy = false;
@@ -168,12 +175,21 @@ export class ArtRecipeSwitcherPanel {
       this.statusText = outcome.stageAck?.ok ? "已还原默认" : "已保存默认";
       this.opts.onApplied?.(null);
       return true;
+    } catch (error) {
+      if (current()) this.reportError(error);
+      return false;
     } finally {
       if (current()) {
         this.busy = false;
         this.render();
       }
     }
+  }
+
+  private reportError(error: unknown): void {
+    this.statusRevision = this.opts.creatorSession.getSnapshot()?.documentRevision;
+    this.statusText = error instanceof Error ? error.message : "画风切换未生效";
+    this.opts.showToast?.(this.statusText, 2600);
   }
 
   render(): void {
@@ -213,7 +229,7 @@ export class ArtRecipeSwitcherPanel {
 
     const grid = document.createElement("div");
     grid.className = "pm-art-switcher-grid";
-    grid.setAttribute("role", "radiogroup");
+    grid.setAttribute("role", "group");
     grid.setAttribute("aria-label", "画风实时切换");
 
     for (const card of this.cards) {

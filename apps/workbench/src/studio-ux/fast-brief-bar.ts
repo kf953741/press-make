@@ -37,19 +37,17 @@ export const ART_RECIPE_SHORT_NAMES: Readonly<Record<ArtRecipeFamilyId, string>>
   "atmospheric-twilight-noir": ART_RECIPE_UI_COPY["atmospheric-twilight-noir"].shortName,
 };
 
-const STYLE_PREF_SUFFIX_RE = /(?:\n|；)(?:画风|视觉偏好)[：:][^\n；。]+。$/u;
-
 /**
- * Cleanly attaches or clears the selected plain-language style preference onto an outgoing prompt
- * without mutating the creator's live typing buffer.
+ * Attach the selected style to the outgoing prompt while preserving the creator's text.
  */
 export function applyArtRecipePreferenceToPrompt(
   rawPrompt: string,
   family: ArtRecipeFamilyId | null,
 ): string {
-  const base = rawPrompt.trim().replace(STYLE_PREF_SUFFIX_RE, "").trim();
+  const base = rawPrompt.trim();
   if (!base || !family) return base;
-  return `${base}；画风：${ART_RECIPE_SHORT_NAMES[family]}。`;
+  const preference = `；画风：${ART_RECIPE_SHORT_NAMES[family]}。`;
+  return base.endsWith(preference) ? base : base + preference;
 }
 
 export interface FastBriefBarOptions {
@@ -202,11 +200,11 @@ export class FastBriefBarController {
     };
     this.onDocumentKeyDown = (ev: Event) => {
       if (!this.menuOpen) return;
-      if ((ev as KeyboardEvent).key === "Escape") {
-        (ev as KeyboardEvent).preventDefault?.();
-        this.setMenuOpen(false);
-        this.triggerBtn?.focus?.();
-      }
+      const key = ev as KeyboardEvent;
+      if (key.defaultPrevented || key.isComposing || key.key !== "Escape") return;
+      key.preventDefault();
+      this.setMenuOpen(false);
+      this.triggerBtn?.focus();
     };
     this.mount();
   }
@@ -221,10 +219,6 @@ export class FastBriefBarController {
 
   decoratePrompt(rawPrompt: string): string {
     return applyArtRecipePreferenceToPrompt(rawPrompt, this.selectedRecipeOverride);
-  }
-
-  syncWithInput(): void {
-    // Intentionally a no-op during typing so keystrokes & IME composition cause zero layout shifts or flicker.
   }
 
   setMenuOpen(open: boolean): void {
@@ -243,9 +237,18 @@ export class FastBriefBarController {
   }
 
   clear(): void {
-    this.selectedRecipeOverride = null;
-    this.syncTriggerAndOptions();
+    if (this.selectedRecipeOverride !== null) {
+      this.selectedRecipeOverride = null;
+      this.syncTriggerAndOptions();
+    }
     this.setMenuOpen(false);
+  }
+
+  private openMenu(key?: "ArrowDown" | "ArrowUp"): void {
+    this.setMenuOpen(true);
+    const options = [...this.optionButtons.values()];
+    const selected = this.optionButtons.get(this.selectedRecipeOverride ?? "auto");
+    (key === "ArrowDown" ? options[0] : key === "ArrowUp" ? options.at(-1) : selected)?.focus();
   }
 
   dispose(): void {
@@ -298,19 +301,50 @@ export class FastBriefBarController {
     caret.textContent = "▾";
 
     trigger.append(dot, label, caret);
-    trigger.addEventListener("click", (ev) => {
-      ev?.stopPropagation?.();
-      this.setMenuOpen(!this.menuOpen);
+    trigger.addEventListener("click", () => {
+      if (this.menuOpen) this.setMenuOpen(false);
+      else this.openMenu();
+    });
+    trigger.addEventListener("keydown", (ev) => {
+      if (ev.key !== "ArrowDown" && ev.key !== "ArrowUp") return;
+      ev.preventDefault();
+      this.openMenu(ev.key);
     });
 
     const menu = document.createElement("div");
     menu.className = "pm-art-pill-menu hidden";
     menu.setAttribute("role", "menu");
     menu.setAttribute("aria-label", "选择画风");
+    menu.addEventListener("keydown", (ev) => {
+      const options = [...this.optionButtons.values()];
+      const index = options.indexOf(ev.target as HTMLButtonElement);
+      if (index < 0) return;
+      let next: number;
+      switch (ev.key) {
+        case "ArrowDown": next = (index + 1) % options.length; break;
+        case "ArrowUp": next = (index + options.length - 1) % options.length; break;
+        case "Home": next = 0; break;
+        case "End": next = options.length - 1; break;
+        default: return;
+      }
+      ev.preventDefault();
+      options[next]?.focus();
+    });
+    wrap.addEventListener("focusout", (ev) => {
+      if (ev.relatedTarget === trigger || (ev.relatedTarget && !wrap.contains(ev.relatedTarget as Node))) {
+        this.setMenuOpen(false);
+      }
+    });
+
+    const choose = (family: ArtRecipeFamilyId | null) => {
+      this.selectRecipeFamily(family);
+      trigger.focus();
+    };
 
     // 1. Auto option
     const autoBtn = document.createElement("button");
     autoBtn.type = "button";
+    autoBtn.tabIndex = -1;
     autoBtn.className = "pm-art-pill-option is-active";
     autoBtn.dataset.briefRecipe = "auto";
     autoBtn.setAttribute("role", "menuitemradio");
@@ -335,10 +369,7 @@ export class FastBriefBarController {
     autoCheck.textContent = "✓";
 
     autoBtn.append(autoIcon, autoMeta, autoCheck);
-    autoBtn.addEventListener("click", (ev) => {
-      ev?.stopPropagation?.();
-      this.selectRecipeFamily(null);
-    });
+    autoBtn.addEventListener("click", () => choose(null));
     this.optionButtons.set("auto", autoBtn);
     menu.appendChild(autoBtn);
 
@@ -348,6 +379,7 @@ export class FastBriefBarController {
       const copy = ART_RECIPE_UI_COPY[familyId];
       const btn = document.createElement("button");
       btn.type = "button";
+      btn.tabIndex = -1;
       btn.className = "pm-art-pill-option";
       btn.dataset.briefRecipe = familyId;
       btn.setAttribute("role", "menuitemradio");
@@ -378,10 +410,7 @@ export class FastBriefBarController {
       check.textContent = "✓";
 
       btn.append(swatches, meta, check);
-      btn.addEventListener("click", (ev) => {
-        ev?.stopPropagation?.();
-        this.selectRecipeFamily(familyId);
-      });
+      btn.addEventListener("click", () => choose(familyId));
       this.optionButtons.set(familyId, btn);
       menu.appendChild(btn);
     }

@@ -92,11 +92,11 @@ describe("StudioHost Phase 2/3 thin Studio UX RPCs", () => {
             key: "artRecipeId",
             type: "string",
             group: "material",
-            defaultValue: "kinetic-arcade-coastal",
-            options: [...ART_RECIPE_FAMILY_IDS],
+            defaultValue: "original",
+            options: ["original", ...ART_RECIPE_FAMILY_IDS],
             applyPolicy: "live",
           }],
-          props: { artRecipeId: "kinetic-arcade-coastal" },
+          props: { artRecipeId: "original" },
         }],
       });
       const applied = await host.applyArtRecipe({
@@ -125,9 +125,20 @@ describe("StudioHost Phase 2/3 thin Studio UX RPCs", () => {
       const artEntityUndone = undone.snapshot.documentView.entities.find(
         (e) => e.entityId === "world-art-recipe",
       );
-      expect(artEntityUndone?.props.artRecipeId).toBe("kinetic-arcade-coastal");
+      expect(artEntityUndone?.props.artRecipeId).toBe("original");
       const redone = await host.redoEditCommand(scope);
       expect(redone.result.normalizedPatch?.artRecipeId).toBe("sunlit-craft-ceramic");
+      const restored = await host.dispatchEditCommand({ ...scope, command: {
+        operationId: "reset-authored-style",
+        projectSessionEpoch: declared.projectSessionEpoch,
+        expectedDocumentRevision: redone.snapshot.documentRevision,
+        target: { kind: "material", entityId: "world-art-recipe" },
+        patch: { artRecipeId: "original" },
+        applyPolicy: "live",
+        source: "inspector",
+      } });
+      expect(restored.result.normalizedPatch).toEqual({ artRecipeId: "original" });
+      expect((await host.undoEditCommand(scope)).result.normalizedPatch).toEqual({ artRecipeId: "sunlit-craft-ceramic" });
 
       // 2. Zero-wall-clock deterministic Feel A/B replay from fixed bookmark
       const replay = await host.runFeelABReplay({

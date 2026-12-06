@@ -11,6 +11,7 @@ import {
   projectArtRecipeToLookSpec,
   projectArtRecipeToRuntimeBinding,
   resolveArtRecipeForPrompt,
+  readArtRecipePromptPreference,
   type ArtRecipe,
   type ArtRecipeCameraComposition,
   type ArtRecipeFamilyId,
@@ -796,7 +797,10 @@ export function planFastFirstPlayable(input: FastFirstPlayableDirectorInput): Fa
     throw new Error("FastFirstPlayableDirector requires a non-empty prompt.");
   }
 
-  const positiveText = positiveGameplayText(rawPrompt);
+  const preference = readArtRecipePromptPreference(rawPrompt);
+  const gameplayBrief = preference?.brief ?? rawPrompt;
+  const preferredFamily = input.preferredArtRecipeFamily ?? preference?.family;
+  const positiveText = positiveGameplayText(gameplayBrief);
   const explicitEngine = input.engineId ?? detectExplicitEngine(rawPrompt);
   const inferredDimension: "2d" | "3d" = (() => {
     if (explicitEngine === "phaser-2d") return "2d";
@@ -807,16 +811,16 @@ export function planFastFirstPlayable(input: FastFirstPlayableDirectorInput): Fa
   })();
   const engineId: FastDirectorEngineId = explicitEngine ?? (inferredDimension === "3d" ? "three-3d" : "phaser-2d");
 
-  const normalizedTitle = deriveConciseTitle(rawPrompt, input.projectName);
+  const normalizedTitle = deriveConciseTitle(gameplayBrief, input.projectName);
   const { requirements, deferredPhases } = extractExplicitRequirements(rawPrompt, explicitEngine);
-  const routing = routeCreationLane(positiveText, rawPrompt, engineId, inferredDimension);
+  const routing = routeCreationLane(positiveText, gameplayBrief, engineId, inferredDimension);
 
   const artRecipe = ArtRecipeSchema.parse(
     resolveCuratedArtRecipe({
       prompt: rawPrompt,
       positiveText,
       ...(input.artDirectionHint ? { artDirectionHint: input.artDirectionHint } : {}),
-      ...(input.preferredArtRecipeFamily ? { preferredFamily: input.preferredArtRecipeFamily } : {}),
+      ...(preferredFamily ? { preferredFamily } : {}),
       matchedPacks: routing.matchedCapabilityPacks,
     }),
   );
@@ -846,7 +850,7 @@ export function planFastFirstPlayable(input: FastFirstPlayableDirectorInput): Fa
     {
       field: "artRecipeFamily",
       value: artRecipe.family,
-      confidence: input.preferredArtRecipeFamily ? 1.0 : 0.9,
+      confidence: preferredFamily ? 1.0 : 0.9,
       rationale: `装配 ${artRecipe.displayName} 视觉家族与三机位构图（开场/核心动作/高潮结算）。`,
     },
   ];

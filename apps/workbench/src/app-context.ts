@@ -1,3 +1,4 @@
+import type { ArtRecipeFamilyId } from "@pressmake/protocol";
 import type { WorkbenchDom } from "./dom.js";
 import type { SingleStageController } from "./stage-controller.js";
 import type { StudioProjectSnapshot, PressMakeDesktopBridge, WorkbenchTab } from "./types.js";
@@ -25,8 +26,9 @@ export interface WorkbenchShell {
   isAnyWriteRunning(): boolean;
   isSyncPendingSnapshot(snapshot: StudioProjectSnapshot | null): boolean;
   isCurrentWorkspaceRevision(snapshot: StudioProjectSnapshot): boolean;
-  decorateWelcomePrompt?(prompt: string): string;
+  getWelcomePromptStyle?(): ArtRecipeFamilyId | null;
   decorateComposerPrompt?(prompt: string): string;
+  setComposerPromptStyle?(family: ArtRecipeFamilyId | null): void;
   clearWelcomePromptStyle?(): void;
   clearComposerPromptStyle?(): void;
 }

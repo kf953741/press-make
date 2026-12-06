@@ -228,6 +228,17 @@ describe("FastFirstPlayableDirector — Phase 2B fast routing, intent preservati
     expect(fastOriginal.result.outputTokens).toBe(0);
   });
 
+  it("uses the picker style before lighting inference and leaves gameplay routing intact", () => {
+    const brief = "做一个 3D 雨夜卡丁车漂移竞速游戏";
+    const base = planFastFirstPlayable({ prompt: brief });
+    const prompt = `${brief}；画风：温暖粘土。`;
+    const styled = planFastFirstPlayable({ prompt });
+    expect(base.artRecipe.family).toBe("atmospheric-twilight-noir");
+    expect(styled.artRecipe.family).toBe("sunlit-craft-ceramic");
+    expect(styled.matchedCapabilityPacks).toEqual(base.matchedCapabilityPacks);
+    expect(styled.intentRecord.rawPrompt).toBe(prompt);
+  });
+
   it("preserves long and late requirements and the exact raw prompt in the submitted block", () => {
     const late = "最后必须按月相变化交换玩家和终点的空间位置";
     const prompt = `  做一个 3D 卡丁车游戏，${"蓝色陶器的轮廓需要完整保留".repeat(30)}，不要海边，${late}  `;

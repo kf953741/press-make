@@ -419,7 +419,9 @@ describe("Workbench Phase 2/3 Modular Studio UX", () => {
     expect(pill.getSelectedRecipeFamily()).toBeNull();
     expect(trigger.allText()).toContain("画风：自动");
     expect(pill.decoratePrompt("做一个漂移赛车游戏")).toBe("做一个漂移赛车游戏");
-    expect(applyArtRecipePreferenceToPrompt("旧文本；画风：暮光氛围。", null)).toBe("旧文本");
+    expect(applyArtRecipePreferenceToPrompt("旧文本；画风：手绘水彩。", null)).toBe("旧文本；画风：手绘水彩。");
+    expect(applyArtRecipePreferenceToPrompt("旧文本；画风：手绘水彩。", "atmospheric-twilight-noir"))
+      .toBe("旧文本；画风：手绘水彩。；画风：暮光氛围。");
 
     // Deterministic fallback plan helper still works cleanly for silent director routing
     const fallback = buildLocalFallbackFastPlan("做一款海边卡丁车漂移竞速，包含 6 条赛道，不要微交易");

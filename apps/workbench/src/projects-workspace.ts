@@ -1,4 +1,5 @@
 import { STUDIO_ENGINE_CATALOG, meetsGodotMinimumVersion, minimumGodotVersionForTemplate, resolvePromptStart } from "@pressmake/protocol";
+import { applyArtRecipePreferenceToPrompt } from "./studio-ux/fast-brief-bar.js";
 import type { WorkbenchAppContext } from "./app-context.js";
 import { el } from "./dom.js";
 import {
@@ -1727,8 +1728,9 @@ ${reason}`, 5400);
         return;
       }
       if (shell.isAnyWriteRunning() || projectState.projectSwitching) return;
-      const idea = shell.decorateWelcomePrompt ? shell.decorateWelcomePrompt(rawIdea) : rawIdea;
-      const route = resolvePromptStart(idea);
+      const style = shell.getWelcomePromptStyle?.() ?? null;
+      const idea = applyArtRecipePreferenceToPrompt(rawIdea, style);
+      const route = resolvePromptStart(rawIdea);
       let prepared: { id: string; engineId: typeof route.engineId; title?: string } | undefined;
       if (route.skeletonId === "blank" && context.settings.isAiReady() && desktop.enhancePrompt) {
         const requestId = crypto.randomUUID();
@@ -1739,7 +1741,8 @@ ${reason}`, 5400);
         try {
           const preparation = await desktop.enhancePrompt({ prompt: idea, scope: "prepare-original", requestId });
           if (pendingOriginalRequest !== requestId || projectState.snapshot?.projectSessionId !== startingSession ||
-              dom.inpWelcomeHeroIdea?.value.trim() !== rawIdea || shell.isAnyWriteRunning() || projectState.projectSwitching) return;
+              dom.inpWelcomeHeroIdea?.value.trim() !== rawIdea || (shell.getWelcomePromptStyle?.() ?? null) !== style ||
+              shell.isAnyWriteRunning() || projectState.projectSwitching) return;
           if (!preparation.preparationId || !preparation.engineId) throw new Error("游戏方案未准备完成");
           prepared = {
             id: preparation.preparationId,
@@ -1785,7 +1788,8 @@ ${reason}`, 5400);
         projectState.projectSwitching = false;
         await activateNewProjectSnapshot(snap, idea);
         if (skeletonId !== "blank" || !context.settings.isAiReady()) {
-          context.turns.setComposerPromptText?.(idea, true);
+          context.turns.setComposerPromptText?.(rawIdea, true);
+          shell.setComposerPromptStyle?.(style);
         }
       } catch (err) {
         projectState.projectSwitching = false;
@@ -1796,9 +1800,15 @@ ${reason}`, 5400);
       }
     };
     dom.inpWelcomeHeroIdea?.addEventListener("input", cancelOriginalPreparation);
+    let welcomeImeComposing = false;
+    dom.inpWelcomeHeroIdea?.addEventListener("compositionstart", () => { welcomeImeComposing = true; });
+    dom.inpWelcomeHeroIdea?.addEventListener("compositionend", () => { welcomeImeComposing = false; });
+    dom.inpWelcomeHeroIdea?.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && e.keyCode === 229 && !e.isComposing && !welcomeImeComposing) e.preventDefault();
+    });
     dom.welcomeHeroForm?.addEventListener("submit", (e) => {
       e.preventDefault();
-      void handleWelcomeHeroSubmit();
+      if (!welcomeImeComposing) void handleWelcomeHeroSubmit();
     });
     for (const card of dom.welcomeQuickTemplates.querySelectorAll<HTMLButtonElement>("[data-quick-skeleton]")) {
       card.addEventListener("click", () => {

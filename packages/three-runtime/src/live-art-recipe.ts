@@ -358,6 +358,8 @@ export function bindSceneLiveArtRecipe(options: BindSceneLiveArtRecipeOptions): 
   }
 
   function snapshotDynamicSceneEntities(): void {
+    const currentLights = new Set<THREE.Light>();
+    const currentMaterials = new Set<TintableMaterial>();
     const reservedLights = new Set<THREE.Light>();
     if (world) {
       reservedLights.add(world.sunLight);
@@ -370,7 +372,9 @@ export function bindSceneLiveArtRecipe(options: BindSceneLiveArtRecipeOptions): 
     }
 
     const collectLight = (light: THREE.Light) => {
-      if (reservedLights.has(light) || lightBaselines.has(light)) return;
+      if (reservedLights.has(light)) return;
+      currentLights.add(light);
+      if (lightBaselines.has(light)) return;
       lightBaselines.set(light, {
         color: light.color.clone(),
         ...(light instanceof THREE.HemisphereLight ? { groundColor: light.groundColor.clone() } : {}),
@@ -385,10 +389,7 @@ export function bindSceneLiveArtRecipe(options: BindSceneLiveArtRecipeOptions): 
     for (const targetScene of allScenes) {
       if (!sceneBaselines.has(targetScene)) {
         sceneBaselines.set(targetScene, {
-          background:
-            targetScene.background instanceof THREE.Color
-              ? targetScene.background.clone()
-              : targetScene.background,
+          background: targetScene.background,
           fog: targetScene.fog,
         });
       }
@@ -402,7 +403,9 @@ export function bindSceneLiveArtRecipe(options: BindSceneLiveArtRecipeOptions): 
         if (!mesh.isMesh || !mesh.material) return;
         const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
         for (const mat of mats) {
-          if (!isTintableLitMaterial(mat) || materialBaselines.has(mat)) continue;
+          if (!isTintableLitMaterial(mat)) continue;
+          currentMaterials.add(mat);
+          if (materialBaselines.has(mat)) continue;
           materialBaselines.set(mat, {
             ...(mat.color instanceof THREE.Color ? { color: mat.color.clone() } : {}),
             ...(mat.emissive instanceof THREE.Color ? { emissive: mat.emissive.clone() } : {}),
@@ -412,6 +415,19 @@ export function bindSceneLiveArtRecipe(options: BindSceneLiveArtRecipeOptions): 
           });
         }
       });
+    }
+
+    // A seed change can replace entire terrain and prop groups. Release their snapshots
+    // after restoring any shared material or light that could be attached again later.
+    for (const [light, base] of lightBaselines) {
+      if (currentLights.has(light)) continue;
+      restoreLight(light, base);
+      lightBaselines.delete(light);
+    }
+    for (const [mat, base] of materialBaselines) {
+      if (currentMaterials.has(mat)) continue;
+      restoreMaterial(mat, base);
+      materialBaselines.delete(mat);
     }
   }
 
@@ -429,8 +445,7 @@ export function bindSceneLiveArtRecipe(options: BindSceneLiveArtRecipeOptions): 
     if (!hasCapturedBaseline) return;
 
     for (const [targetScene, base] of sceneBaselines) {
-      targetScene.background =
-        base.background instanceof THREE.Color ? base.background.clone() : base.background;
+      targetScene.background = base.background;
       targetScene.fog = base.fog;
     }
 
@@ -488,26 +503,37 @@ export function bindSceneLiveArtRecipe(options: BindSceneLiveArtRecipeOptions): 
     }
 
     for (const [light, base] of lightBaselines) {
-      light.color.copy(base.color);
-      if (light instanceof THREE.HemisphereLight && base.groundColor) {
-        light.groundColor.copy(base.groundColor);
-      }
-      light.intensity = base.intensity;
+      restoreLight(light, base);
     }
 
     for (const [mat, base] of materialBaselines) {
-      if (base.color && mat.color) mat.color.copy(base.color);
-      if (base.emissive && mat.emissive) mat.emissive.copy(base.emissive);
-      if (base.emissiveIntensity !== undefined && typeof mat.emissiveIntensity === "number") {
-        mat.emissiveIntensity = base.emissiveIntensity;
-      }
-      if (base.roughness !== undefined && typeof mat.roughness === "number") {
-        mat.roughness = base.roughness;
-      }
-      if (base.metalness !== undefined && typeof mat.metalness === "number") {
-        mat.metalness = base.metalness;
-      }
+      restoreMaterial(mat, base);
     }
+  }
+
+  function restoreLight(light: THREE.Light, base: LightBaseline): void {
+    light.color.copy(base.color);
+    if (light instanceof THREE.HemisphereLight && base.groundColor) {
+      light.groundColor.copy(base.groundColor);
+    }
+    light.intensity = base.intensity;
+  }
+
+  function restoreMaterial(mat: TintableMaterial, base: MaterialBaseline): void {
+    if (base.color && mat.color) mat.color.copy(base.color);
+    if (base.emissiveIntensity !== undefined) mat.emissiveIntensity = base.emissiveIntensity;
+    if (base.roughness !== undefined) mat.roughness = base.roughness;
+    if (base.metalness !== undefined) mat.metalness = base.metalness;
+  }
+
+  function clearBaseline(): void {
+    sceneBaselines.clear();
+    lightBaselines.clear();
+    materialBaselines.clear();
+    rendererBaseline = null;
+    worldBaseline = null;
+    skyRigBaseline = null;
+    hasCapturedBaseline = false;
   }
 
   function applyFogForScene(targetScene: THREE.Scene, recipe: BoundArtRecipe, grade: MaterialMoodGrade): void {
@@ -542,7 +568,7 @@ export function bindSceneLiveArtRecipe(options: BindSceneLiveArtRecipeOptions): 
     }
   }
 
-  function applyMaterialGrade(recipe: BoundArtRecipe, grade: MaterialMoodGrade): void {
+  function applyMaterialGrade(grade: MaterialMoodGrade): void {
     if (!tintMaterials || strength <= 0) return;
     tmpTint.set(grade.tintHex);
     const blend = Math.min(0.65, grade.tintBlend * strength);
@@ -590,6 +616,7 @@ export function bindSceneLiveArtRecipe(options: BindSceneLiveArtRecipeOptions): 
     const recipe = coerceBoundArtRecipe(value);
     if (!recipe) {
       restoreBaseline();
+      clearBaseline();
       currentId = "original";
       descriptor.props.artRecipeId = "original";
       onApply?.(null, "original");
@@ -711,7 +738,7 @@ export function bindSceneLiveArtRecipe(options: BindSceneLiveArtRecipeOptions): 
     }
 
     // 8. Key materials atmosphere grade
-    applyMaterialGrade(recipe, grade);
+    applyMaterialGrade(grade);
 
     currentId = recipe.family;
     descriptor.props.artRecipeId = recipe.family;
@@ -811,15 +838,7 @@ export function bindSceneLiveArtRecipe(options: BindSceneLiveArtRecipeOptions): 
     }),
     apply,
     applyObjectPatch,
-    dispose() {
-      sceneBaselines.clear();
-      lightBaselines.clear();
-      materialBaselines.clear();
-      rendererBaseline = null;
-      worldBaseline = null;
-      skyRigBaseline = null;
-      hasCapturedBaseline = false;
-    },
+    dispose: clearBaseline,
   };
 }
 

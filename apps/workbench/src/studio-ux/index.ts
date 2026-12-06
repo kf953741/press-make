@@ -39,7 +39,6 @@ export interface StudioUxCoordinator {
   readonly artRecipeSwitcher: ArtRecipeSwitcherPanel;
   readonly feelAbPanel: FeelABPanel;
   readonly shareFeedbackPanel: ShareFeedbackPanel;
-  decorateWelcomePrompt(prompt: string): string;
   decorateComposerPrompt(prompt: string): string;
   clearWelcomePromptStyle(): void;
   clearComposerPromptStyle(): void;
@@ -170,9 +169,6 @@ export function createStudioUxCoordinator(
     artRecipeSwitcher,
     feelAbPanel,
     shareFeedbackPanel,
-    decorateWelcomePrompt(prompt) {
-      return welcomeBrief.decoratePrompt(prompt);
-    },
     decorateComposerPrompt(prompt) {
       return composerBrief.decoratePrompt(prompt);
     },

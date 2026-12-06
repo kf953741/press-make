@@ -351,6 +351,10 @@ export function createTurnController(context: TurnControllerContext) {
 
   function autoResizeComposerInput(): void {
     const input = dom.composerInput;
+    if (context.uiMode?.getMode?.() === "creator") {
+      if (input.style.height) input.style.height = "";
+      return;
+    }
     input.style.height = "auto";
     if (!input.value) {
       input.style.height = "";
@@ -1585,6 +1589,12 @@ export function createTurnController(context: TurnControllerContext) {
     const rawInput = draft.trim();
     const attachments = [...localState.composerAttachments];
     if (!rawInput && attachments.length === 0) return;
+    const basePrompt = rawInput || "请参考我附上的参考图片来调整当前游戏。";
+    const decorate = () => shell.decorateComposerPrompt?.(basePrompt) ?? basePrompt;
+    const raw = decorate();
+    const clearStyleIfConsumed = () => {
+      if (decorate() === raw) shell.clearComposerPromptStyle?.();
+    };
     retryAfter.cancel("user_submit");
 
     // If a write/turn is currently running for the active project, enqueue into PromptQueueController
@@ -1598,15 +1608,12 @@ export function createTurnController(context: TurnControllerContext) {
       !shell.isSyncPendingSnapshot(activeSnap) &&
       !activeSnap.needsRepair
     ) {
-      const rawQueued = rawInput
-        ? (shell.decorateComposerPrompt ? shell.decorateComposerPrompt(rawInput) : rawInput)
-        : "请参考我附上的参考图片来调整当前游戏。";
       const selectedObj = stageState.selectedObject;
       const selectedRef = toStableSelectedObject(selectedObj);
       try {
         promptQueue.enqueue({
           projectSessionId: activeSnap.projectSessionId,
-          prompt: rawQueued,
+          prompt: raw,
           mode: localState.composerMode,
           attachments,
           ...(selectedRef ? { selectedObject: selectedRef } : {}),
@@ -1620,8 +1627,8 @@ export function createTurnController(context: TurnControllerContext) {
         autoResizeComposerInput();
         clearComposerEnhanceUndo();
         context.skills.closeSkillMentionPopover();
+        clearStyleIfConsumed();
       }
-      shell.clearComposerPromptStyle?.();
       localState.composerAttachments = localState.composerAttachments.filter((item) => !attachments.includes(item));
       renderComposerAttachments();
       if (stageState.selectedObject === selectedObj && selectedObj) context.preview.clearSelectionUi();
@@ -1635,9 +1642,6 @@ export function createTurnController(context: TurnControllerContext) {
       shell.showToast("正在等待舞台确认调参");
       return;
     }
-    const raw = rawInput
-      ? (shell.decorateComposerPrompt ? shell.decorateComposerPrompt(rawInput) : rawInput)
-      : "请参考我附上的参考图片来调整当前游戏。";
     const selectedObj = stageState.selectedObject;
 
     const creatorPolicies = getCreatorPolicies();
@@ -1661,7 +1665,7 @@ export function createTurnController(context: TurnControllerContext) {
       !localState.enhancingPrompt &&
       localState.enhanceUndoOriginal === null &&
       rawInput.length > 0 &&
-      shouldAutoEnhancePrompt(raw);
+      shouldAutoEnhancePrompt(rawInput);
     if (shouldAutoEnhance) {
       const reqSeq = ++localState.enhanceRequestSeq;
       const requestId = makeTurnToken("auto-enh");
@@ -1735,8 +1739,8 @@ export function createTurnController(context: TurnControllerContext) {
         autoResizeComposerInput();
         clearComposerEnhanceUndo();
         context.skills.closeSkillMentionPopover();
+        clearStyleIfConsumed();
       }
-      shell.clearComposerPromptStyle?.();
       localState.composerAttachments = localState.composerAttachments.filter((item) => !attachments.includes(item));
       renderComposerAttachments();
       if (stageState.selectedObject === selectedObj && selectedObj) context.preview.clearSelectionUi();
@@ -1929,7 +1933,7 @@ export function createTurnController(context: TurnControllerContext) {
           shell.showToast(`取消请求失败：${err instanceof Error ? err.message : String(err)}`);
         });
     });
-    dom.composerInput.addEventListener("input", () => autoResizeComposerInput());
+    dom.composerInput.addEventListener("input", autoResizeComposerInput);
     dom.btnComposerEnhance.addEventListener("click", () => void handleComposerEnhance());
     dom.btnComposerAutoEnhance?.addEventListener("click", () =>
       setAutoEnhanceFirstTurn(!localState.autoEnhanceFirstTurn, true),

@@ -4,7 +4,7 @@ import path from "node:path";
 import { chromium, type Browser } from "playwright-core";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { Three3DEngineAdapter } from "@pressmake/engine-three-3d";
-import { resolveChromiumBinary } from "@pressmake/playtest";
+import { chromiumPlatformArgs, resolveChromiumBinary } from "@pressmake/playtest";
 import {
   ART_RECIPE_FAMILY_IDS,
   GameSnapshotSchema,
@@ -14,6 +14,7 @@ import {
 const ORIGIN = "http://127.0.0.1:31929";
 const NONCE = "curated-3d-art-recipe-bridge-nonce";
 const three = new Three3DEngineAdapter();
+const softwareWebgl = process.env.CI === "true";
 
 const CURATED_THREE_TEMPLATES = [
   "toy-warehouse-night-race",
@@ -31,7 +32,10 @@ beforeAll(async () => {
     headless: true,
     chromiumSandbox: true,
     ...(executablePath ? { executablePath } : {}),
-    args: ["--enable-unsafe-swiftshader", "--use-angle=swiftshader"],
+    args: [
+      ...chromiumPlatformArgs(), "--enable-unsafe-swiftshader",
+      ...(softwareWebgl ? ["--use-gl=angle", "--use-angle=swiftshader"] : []),
+    ],
   });
 });
 
@@ -44,7 +48,7 @@ describe("Curated 3D Templates — Live world-art-recipe Switching & Restore", (
     "%s exposes world-art-recipe in live bridge projection, switches all 4 art recipes with strict StagePatchAck, and restores original",
     async (template) => {
       const temp = await mkdtemp(path.join(os.tmpdir(), `pm-art-3d-${template}-`));
-      const page = await browser.newPage({ viewport: { width: 960, height: 540 } });
+      const page = await browser.newPage({ viewport: { width: 720, height: 440 } });
       const pageErrors: string[] = [];
       const consoleErrors: string[] = [];
       page.on("pageerror", (err) => pageErrors.push(err.message));
@@ -53,6 +57,15 @@ describe("Curated 3D Templates — Live world-art-recipe Switching & Restore", (
       });
 
       try {
+        await page.addInitScript(() => {
+          const requestFrame = window.requestAnimationFrame.bind(window);
+          let frozenAt: number | undefined;
+          window.requestAnimationFrame = (callback) => requestFrame((now) => callback(frozenAt ?? now));
+          Object.assign(window, {
+            freezeArtTestFrames: () => { frozenAt = performance.now(); },
+            resumeArtTestFrames: () => { frozenAt = undefined; },
+          });
+        });
         const projectDir = path.join(temp, "workspace");
         const outDir = path.join(temp, "artifact");
         await three.scaffold(projectDir, template, `Live Art Test ${template}`);
@@ -68,7 +81,7 @@ describe("Curated 3D Templates — Live world-art-recipe Switching & Restore", (
           if (pathname === "/host") {
             return route.fulfill({
               contentType: "text/html",
-              body: `<iframe title="Game" src="/${entry}?pm_bridge=1&seed=42" width="850" height="480"></iframe>`,
+              body: `<iframe title="Game" src="/${entry}?pm_bridge=1&seed=42" width="640" height="360"></iframe>`,
             });
           }
           if (pathname === "/__pm_bridge_nonce") {
@@ -97,20 +110,25 @@ describe("Curated 3D Templates — Live world-art-recipe Switching & Restore", (
         expect(frame, `Expected iframe matching ${frameUrlRe}`).toBeTruthy();
         await frame!.waitForLoadState("domcontentloaded", { timeout: 60_000 });
 
-        const bridgeTimeoutMs = process.env.CI ? 45_000 : 20_000;
-        const iframeEl = page.locator("iframe");
+        const bridgeTimeoutMs = softwareWebgl ? 60_000 : 30_000;
         const result = await frame!.evaluate(
           ({ nonce, families, timeoutMs }) =>
             new Promise<{
               initialProjection: Record<string, unknown>;
+              originalPixels: number[];
+              renderer: string | null;
+              resumedTick: number;
+              frozenTick: number;
               patches: Array<{
                 target: string;
                 reply: Record<string, unknown>;
                 projectedArtId: unknown;
+                pixels: number[];
               }>;
               restored: {
                 reply: Record<string, unknown>;
                 projectedArtId: unknown;
+                pixels: number[];
               };
             }>((resolve, reject) => {
               let port: MessagePort | null = null;
@@ -155,11 +173,27 @@ describe("Curated 3D Templates — Live world-art-recipe Switching & Restore", (
                   artRecipeId,
                 );
 
-              const waitTwoFrames = () =>
-                new Promise<void>((res) =>
-                  requestAnimationFrame(() => requestAnimationFrame(() => res())),
-                );
-
+              const waitTwoFrames = () => new Promise<void>((resolve) => {
+                requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
+              });
+              const afterRendering = <T>(read: () => T) => waitTwoFrames().then(read);
+              const hooks = () => window as unknown as {
+                freezeArtTestFrames(): void;
+                resumeArtTestFrames(): void;
+                __PRESSMAKE__: { getSnapshot(): { tick: number } };
+              };
+              const canvas = () => Array.from(document.querySelectorAll("canvas"))
+                .filter((el) => el.clientWidth > 0 && el.clientHeight > 0)
+                .sort((a, b) => b.clientWidth * b.clientHeight - a.clientWidth * a.clientHeight)[0]!;
+              const sample = document.createElement("canvas");
+              sample.width = 48;
+              sample.height = 27;
+              const ctx = sample.getContext("2d", { willReadFrequently: true })!;
+              const readPixels = () => {
+                ctx.clearRect(0, 0, sample.width, sample.height);
+                ctx.drawImage(canvas(), 0, 0, sample.width, sample.height);
+                return Array.from(ctx.getImageData(0, 0, sample.width, sample.height).data);
+              };
               let startedFlow = false;
               const runFlow = async () => {
                 if (startedFlow || !lastProjection) return;
@@ -168,40 +202,56 @@ describe("Curated 3D Templates — Live world-art-recipe Switching & Restore", (
                 const initialProjection = lastProjection;
                 await sendReq({ type: "pm:bridge:restart", seed: 42, autoPlay: true }, "pm:bridge:restarted", "restart");
                 await waitTwoFrames();
+                const gl = canvas().getContext("webgl2");
+                const debugInfo = gl?.getExtension("WEBGL_debug_renderer_info");
+                const renderer = debugInfo ? String(gl?.getParameter(debugInfo.UNMASKED_RENDERER_WEBGL)) : null;
+                hooks().freezeArtTestFrames();
+                await waitTwoFrames();
+                const originalPixels = await afterRendering(readPixels);
+                const frozenTick = hooks().__PRESSMAKE__.getSnapshot().tick;
 
                 const patches: Array<{
                   target: string;
                   reply: Record<string, unknown>;
                   projectedArtId: unknown;
+                  pixels: number[];
                 }> = [];
 
                 let rev = 1;
                 for (const family of families) {
                   const reply = await sendPatch(family, rev, `op-${family}-${rev}`);
-                  await waitTwoFrames();
+                  const pixels = await afterRendering(readPixels);
                   const objects = ((lastProjection?.objects as Array<Record<string, unknown>>) ?? []);
                   const artObj = objects.find((o) => o.objectId === "world-art-recipe");
                   patches.push({
                     target: family,
                     reply,
                     projectedArtId: (artObj?.props as Record<string, unknown> | undefined)?.artRecipeId,
+                    pixels,
                   });
                   rev += 1;
                 }
 
                 const restoreReply = await sendPatch("original", rev, `op-restore-${rev}`);
-                await waitTwoFrames();
+                const restoredPixels = await afterRendering(readPixels);
                 const restoredObjects = ((lastProjection?.objects as Array<Record<string, unknown>>) ?? []);
                 const restoredArtObj = restoredObjects.find((o) => o.objectId === "world-art-recipe");
 
+                hooks().resumeArtTestFrames();
+                const resumedTick = await afterRendering(() => hooks().__PRESSMAKE__.getSnapshot().tick);
                 clearTimeout(overallTimer);
                 port?.close();
                 resolve({
                   initialProjection,
+                  originalPixels,
+                  renderer,
+                  resumedTick,
+                  frozenTick,
                   patches,
                   restored: {
                     reply: restoreReply,
                     projectedArtId: (restoredArtObj?.props as Record<string, unknown> | undefined)?.artRecipeId,
+                    pixels: restoredPixels,
                   },
                 });
               };
@@ -251,30 +301,18 @@ describe("Curated 3D Templates — Live world-art-recipe Switching & Restore", (
           { nonce: NONCE, families: [...ART_RECIPE_FAMILY_IDS], timeoutMs: bridgeTimeoutMs },
         );
 
-        // Visually verify rendered canvas actually changes between daylight vs twilight recipes
-        await frame!.evaluate(() => {
-          const hook = (window as unknown as {
-            __PRESSMAKE__?: { applyObjectPatch?: (id: string, patch: Record<string, unknown>) => unknown };
-          }).__PRESSMAKE__;
-          hook?.applyObjectPatch?.("world-art-recipe", { artRecipeId: "kinetic-arcade-coastal" });
-        });
-        await page.waitForTimeout(80);
-        const brightShot = await iframeEl.screenshot({ type: "png" });
-        await frame!.evaluate(() => {
-          const hook = (window as unknown as {
-            __PRESSMAKE__?: { applyObjectPatch?: (id: string, patch: Record<string, unknown>) => unknown };
-          }).__PRESSMAKE__;
-          hook?.applyObjectPatch?.("world-art-recipe", { artRecipeId: "atmospheric-twilight-noir" });
-        });
-        await page.waitForTimeout(80);
-        const noirShot = await iframeEl.screenshot({ type: "png" });
-        expect(Buffer.compare(brightShot, noirShot), `${template} canvas pixels did not visually change across art recipes`).not.toBe(0);
-        await frame!.evaluate(() => {
-          const hook = (window as unknown as {
-            __PRESSMAKE__?: { applyObjectPatch?: (id: string, patch: Record<string, unknown>) => unknown };
-          }).__PRESSMAKE__;
-          hook?.applyObjectPatch?.("world-art-recipe", { artRecipeId: "original" });
-        });
+        if (softwareWebgl) expect(result.renderer).toMatch(/swiftshader/i);
+        expect(result.resumedTick).toBeGreaterThan(result.frozenTick);
+        const rgbDifference = (a: number[], b: number[]) =>
+          a.reduce((sum, value, i) => i % 4 === 3 ? sum : sum + Math.abs(value - b[i]!), 0) / (a.length * 0.75);
+        expect(result.originalPixels.some((value, i) => i % 4 === 3 && value > 0)).toBe(true);
+        expect(rgbDifference(result.originalPixels, result.restored.pixels), `${template} failed to restore the authored colors`)
+          .toBeLessThan(3);
+        for (const [index, style] of result.patches.entries()) {
+          for (const previous of [result.originalPixels, ...result.patches.slice(0, index).map((patch) => patch.pixels)]) {
+            expect(rgbDifference(style.pixels, previous), `${template} ${style.target} rendered almost identically`).toBeGreaterThan(3);
+          }
+        }
 
         // 1. Initial projection exposes world-art-recipe with artRecipeId live editable prop
         const initialObjects = (result.initialProjection.objects as Array<Record<string, unknown>>) ?? [];
