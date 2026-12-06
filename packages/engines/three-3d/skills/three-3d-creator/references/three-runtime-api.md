@@ -101,7 +101,20 @@ createCraftJuiceController(options?: CraftJuiceControllerOptions): CraftJuiceCon
 
 `CraftMaterialHandle.applyRecipe(recipeOrFamily)` updates an existing craft material.
 
-## 6. Editable Props & RuntimeSession (`/editable-props`, `/runtime-session`)
+## 6. Combat Juice & Arena Lighting (`/combat-juice`, `/render-pipeline`)
+
+```ts
+createCombatJuicePack(options?: CombatJuicePackOptions): CombatJuicePack
+// methods: triggerSwing, triggerHit, triggerSkill, triggerKill, emitFloatingFeedback, stepFixed, step, unlockAudio, setMuted, setReducedMotion, dispose
+
+createArenaLightingRig(scene: THREE.Scene, opts?: ArenaLightingRigOptions): ArenaLightingRigHandle
+// presets: "arena-crisp" | "hero-daylight" | "twilight-clash"
+createContactShadowPool(scene: THREE.Scene, opts?: ContactShadowPoolOptions): ContactShadowPoolHandle
+createGroundingContactShadow(opts?: GroundingContactShadowOptions): GroundingContactShadowHandle
+applyCharacterRimReadability(material: THREE.MeshStandardMaterial, opts?: CharacterRimReadabilityOptions)
+```
+
+## 7. Editable Props & RuntimeSession (`/editable-props`, `/runtime-session`)
 
 - `collectObjectMaterials(root)` collects visible mesh materials, skipping invisible ancestors, subtrees and materials.
 - `extractObject3dEditableState(obj)` / `applyObject3dEditablePatch(obj, patch)` power live inspector transform & material edits.

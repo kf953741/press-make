@@ -1,12 +1,23 @@
 import * as THREE from "three";
 import { samplePlaytestSimulationTick } from "@pressmake/game-sdk";
 import {
+  createCombatJuicePack,
+  type CombatJuicePack,
+} from "@pressmake/three-runtime/combat-juice";
+import {
   bindSceneLiveArtRecipe,
   type LiveArtRecipeBinding,
   type LiveArtRecipeDescriptor,
   type LiveArtRecipePatchResponse,
 } from "@pressmake/three-runtime/live-art-recipe";
 import type { BoundArtRecipe } from "@pressmake/three-runtime/look-spec-adapter";
+import {
+  applyCharacterRimReadability,
+  createArenaLightingRig,
+  createContactShadowPool,
+  type ArenaLightingRigHandle,
+  type ContactShadowPoolHandle,
+} from "@pressmake/three-runtime/render-pipeline";
 import { ARENA_HALF_EXTENT, type SimEvent, type SimInput, type VoxelArenaSim } from "./sim.js";
 
 export interface ProjectedObject {
@@ -81,13 +92,24 @@ export class VoxelArenaThreeScene {
   private readonly droneMeshes = new Map<string, THREE.Mesh>();
   private readonly boltMeshes = new Map<string, THREE.Mesh>();
   private readonly droneGeo = new THREE.OctahedronGeometry(0.85, 0);
-  private readonly droneMat = new THREE.MeshStandardMaterial({
-    color: 0xfb7185,
-    emissive: 0x5c1122,
-    roughness: 0.35,
-  });
+  private readonly droneMat = applyCharacterRimReadability(
+    new THREE.MeshStandardMaterial({
+      color: 0xfb7185,
+      emissive: 0x5c1122,
+      roughness: 0.34,
+      metalness: 0.18,
+    }),
+    { color: "#ff9bb3", strength: 0.5, power: 2.5 },
+  );
   private readonly boltGeo = new THREE.SphereGeometry(0.24, 6, 6);
   private readonly boltMat = new THREE.MeshBasicMaterial({ color: 0x38bdf8 });
+
+  private lightingRig: ArenaLightingRigHandle | null = null;
+  private contactShadows: ContactShadowPoolHandle | null = null;
+  private combatJuice: CombatJuicePack | null = null;
+  private readonly prevDroneTrack = new Map<string, { x: number; z: number; hp: number }>();
+  private readonly nextDroneTrack = new Map<string, { x: number; z: number; hp: number }>();
+  private firstKillTriggered = false;
 
   private selectedObjectId: string | null = null;
   private activeArtRecipe: BoundArtRecipe | null = null;
@@ -122,6 +144,10 @@ export class VoxelArenaThreeScene {
   resetTiming(): void {
     this.accumSec = 0;
     this.lastTs = null;
+    this.prevDroneTrack.clear();
+    this.nextDroneTrack.clear();
+    this.firstKillTriggered = false;
+    this.combatJuice?.reset(this.sim.state.seed);
   }
 
   private initRenderer(): void {
@@ -158,21 +184,19 @@ export class VoxelArenaThreeScene {
   }
 
   private buildScene(heroAssetUrl?: string): void {
-    this.scene.background = new THREE.Color(0x0b1220);
-    this.scene.fog = new THREE.Fog(0x0b1220, 38, 120);
-
-    const hemi = new THREE.HemisphereLight(0xbae6fd, 0x1e293b, 1.1);
-    this.scene.add(hemi);
-    const keyLight = new THREE.DirectionalLight(0xfef3c7, 1.25);
-    keyLight.position.set(16, 28, 18);
-    this.scene.add(keyLight);
+    this.lightingRig = createArenaLightingRig(this.scene, {
+      preset: "twilight-clash",
+      renderer: this.renderer,
+      shadowExtent: ARENA_HALF_EXTENT + 4,
+    });
 
     // Floating voxel bastion deck
     const deck = new THREE.Mesh(
       new THREE.BoxGeometry(ARENA_HALF_EXTENT * 2, 1.2, ARENA_HALF_EXTENT * 2),
-      new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.78, metalness: 0.15 }),
+      new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.72, metalness: 0.16 }),
     );
     deck.position.y = -0.6;
+    deck.receiveShadow = true;
     this.scene.add(deck);
 
     const grid = new THREE.GridHelper(ARENA_HALF_EXTENT * 2, 14, 0x38bdf8, 0x334155);
@@ -180,14 +204,20 @@ export class VoxelArenaThreeScene {
     this.scene.add(grid);
 
     // Corner crystal pylons
-    const pylonMat = new THREE.MeshStandardMaterial({ color: 0x475569, roughness: 0.6 });
-    const crystalMat = new THREE.MeshStandardMaterial({ color: 0x38bdf8, emissive: 0x0c4a6e, roughness: 0.25 });
+    const pylonMat = new THREE.MeshStandardMaterial({ color: 0x475569, roughness: 0.56, metalness: 0.22 });
+    const crystalMat = applyCharacterRimReadability(
+      new THREE.MeshStandardMaterial({ color: 0x38bdf8, emissive: 0x0c4a6e, roughness: 0.22, metalness: 0.2 }),
+      { color: "#7ceeff", strength: 0.45, power: 2.4 },
+    );
     for (const p of this.sim.pylons) {
       const g = new THREE.Group();
       const base = new THREE.Mesh(new THREE.BoxGeometry(1.8, p.height, 1.8), pylonMat);
       base.position.y = p.height * 0.5;
+      base.castShadow = true;
+      base.receiveShadow = true;
       const tip = new THREE.Mesh(new THREE.OctahedronGeometry(0.9, 0), crystalMat);
       tip.position.y = p.height + 0.9;
+      tip.castShadow = true;
       g.add(base, tip);
       g.position.set(p.x, 0, p.z);
       this.scene.add(g);
@@ -203,14 +233,20 @@ export class VoxelArenaThreeScene {
     this.coreGroup = new THREE.Group();
     const pedestal = new THREE.Mesh(
       new THREE.CylinderGeometry(1.7, 2.1, 0.9, 6),
-      new THREE.MeshStandardMaterial({ color: 0x334155, roughness: 0.5 }),
+      new THREE.MeshStandardMaterial({ color: 0x334155, roughness: 0.48, metalness: 0.25 }),
     );
     pedestal.position.y = 0.45;
+    pedestal.castShadow = true;
+    pedestal.receiveShadow = true;
     const coreGem = new THREE.Mesh(
       new THREE.OctahedronGeometry(1.45, 0),
-      new THREE.MeshStandardMaterial({ color: 0xfbbf24, emissive: 0x78350f, roughness: 0.2 }),
+      applyCharacterRimReadability(
+        new THREE.MeshStandardMaterial({ color: 0xfbbf24, emissive: 0x78350f, roughness: 0.2, metalness: 0.25 }),
+        { color: "#ffe58f", strength: 0.52, power: 2.3 },
+      ),
     );
     coreGem.position.y = 2.4;
+    coreGem.castShadow = true;
     this.coreGroup.add(pedestal, coreGem);
     this.scene.add(this.coreGroup);
     this.staticPickables.push({
@@ -224,19 +260,24 @@ export class VoxelArenaThreeScene {
     this.mechGroup = new THREE.Group();
     const body = new THREE.Mesh(
       new THREE.BoxGeometry(1.4, 1.35, 1.25),
-      new THREE.MeshStandardMaterial({ color: 0x38bdf8, roughness: 0.3, metalness: 0.2 }),
+      applyCharacterRimReadability(
+        new THREE.MeshStandardMaterial({ color: 0x38bdf8, roughness: 0.28, metalness: 0.24 }),
+        { color: "#8ef2ff", strength: 0.55, power: 2.4 },
+      ),
     );
     body.position.y = 0.7;
+    body.castShadow = true;
     const visor = new THREE.Mesh(
       new THREE.BoxGeometry(1.0, 0.35, 0.25),
-      new THREE.MeshStandardMaterial({ color: 0xfbbf24, emissive: 0x92400e }),
+      new THREE.MeshStandardMaterial({ color: 0xfbbf24, emissive: 0x92400e, roughness: 0.25 }),
     );
     visor.position.set(0, 0.95, 0.62);
     const leftArm = new THREE.Mesh(
       new THREE.BoxGeometry(0.4, 0.85, 0.55),
-      new THREE.MeshStandardMaterial({ color: 0xe2e8f0, roughness: 0.4 }),
+      new THREE.MeshStandardMaterial({ color: 0xe2e8f0, roughness: 0.36, metalness: 0.22 }),
     );
     leftArm.position.set(-0.95, 0.65, 0.15);
+    leftArm.castShadow = true;
     const rightArm = leftArm.clone();
     rightArm.position.x = 0.95;
     this.mechGroup.add(body, visor, leftArm, rightArm);
@@ -247,6 +288,24 @@ export class VoxelArenaThreeScene {
       kind: "player",
       object3d: this.mechGroup,
     });
+
+    // Pooled grounding contact shadows + 3D combat juice VFX (single-draw-call pools, zero GC churn)
+    this.contactShadows = createContactShadowPool(this.scene, {
+      maxShadows: 32,
+      color: this.lightingRig.getPreset().contactShadowColor,
+      opacity: this.lightingRig.getPreset().contactShadowOpacity,
+      yOffset: 0.032,
+    });
+    this.combatJuice = createCombatJuicePack({
+      scene: this.scene,
+      seed: this.sim.state.seed,
+      groundY: 0.08,
+      reducedMotion: Boolean(this.sim.tuning.reducedMotion),
+      cameraShake: { maxOffsetX: 0.28, maxOffsetY: 0.2, maxOffsetZ: 0.14, decayPerSec: 2.8 },
+      vfx: { maxRings: 24, maxSparks: 160, maxFloating: 16 },
+    });
+    this.combatJuice.actors.registerActor(this.mechGroup);
+    this.combatJuice.actors.registerActor(this.coreGroup);
 
     if (heroAssetUrl) {
       const img = new Image();
@@ -321,18 +380,70 @@ export class VoxelArenaThreeScene {
       ? 1 / 60
       : Math.min(0.05, Math.max(0, (now - this.lastTs) / 1000));
     this.lastTs = now;
+    if (this.combatJuice) {
+      this.combatJuice.setReducedMotion(Boolean(this.sim.tuning.reducedMotion));
+    }
     if (this.sim.state.phase === "playing") {
       this.accumSec += dt;
       while (this.accumSec >= 1 / 60 && this.sim.state.phase === "playing") {
         this.accumSec -= 1 / 60;
         const evs = this.sim.step(this.readInput());
-        if (evs.length > 0) this.onEvents(evs);
+        if (evs.length > 0) {
+          this.handleCombatFeedback(evs);
+          this.onEvents(evs);
+        }
         samplePlaytestSimulationTick();
       }
     } else {
       this.accumSec = 0;
     }
+    if (dt > 0) {
+      this.combatJuice?.step(dt);
+    }
     this.renderFrame();
+  }
+
+  private handleCombatFeedback(events: SimEvent[]): void {
+    const juice = this.combatJuice;
+    if (!juice) return;
+    const s = this.sim.state;
+    for (const ev of events) {
+      if (ev.event === "game_start") {
+        this.firstKillTriggered = false;
+        continue;
+      }
+      if (ev.event === "pulse_burst") {
+        juice.triggerSkill({
+          position: [s.player.x, 0.8, s.player.z],
+          target: this.mechGroup,
+          colorHex: 0x38bdf8,
+          accentHex: 0xfef08a,
+          intensity: 1.05,
+          skipHitStop: true,
+          skipAudio: true,
+        });
+      } else if (ev.event === "core_hit") {
+        juice.triggerHit({
+          tier: "heavy",
+          position: [0, 1.5, 0],
+          target: this.coreGroup,
+          colorHex: 0xfb7185,
+          accentHex: 0xfbbf24,
+          intensity: 1.15,
+          skipHitStop: true,
+          skipAudio: true,
+        });
+      } else if (ev.event === "run_clear") {
+        juice.triggerKill({
+          position: [0, 2.2, 0],
+          label: "BASTION SECURED",
+          colorHex: 0xfde047,
+          accentHex: 0x38bdf8,
+          skipHitStop: true,
+          skipAudio: true,
+        });
+      }
+    }
   }
 
   private syncTransforms(): void {
@@ -342,7 +453,11 @@ export class VoxelArenaThreeScene {
     this.coreGroup.rotation.y = s.tick * 0.02;
 
     const follow = this.sim.tuning.reducedMotion || this.camera.aspect < 1 ? 0 : 0.25;
-    this.camera.position.set(s.player.x * follow, 21.5, 22.5 + s.player.z * follow);
+    const shake = this.combatJuice?.cameraShake.getState();
+    const shakeX = shake ? shake.offsetX : 0;
+    const shakeY = shake ? shake.offsetY : 0;
+    const shakeZ = shake ? shake.offsetZ : 0;
+    this.camera.position.set(s.player.x * follow + shakeX, 21.5 + shakeY, 22.5 + s.player.z * follow + shakeZ);
     this.camera.lookAt(s.player.x * follow * 0.6, 0, s.player.z * follow * 0.6);
     this.camera.updateMatrixWorld(true);
     this.fitArenaInCamera();
@@ -357,24 +472,79 @@ export class VoxelArenaThreeScene {
       this.pulseRing.visible = false;
     }
 
-    // Sync drone meshes
+    // Sync drone meshes & emit pooled combat impact feedback on hit/kill
+    this.nextDroneTrack.clear();
     const activeDroneIds = new Set<string>();
     for (const e of s.enemies) {
       activeDroneIds.add(e.id);
       let mesh = this.droneMeshes.get(e.id);
       if (!mesh) {
         mesh = new THREE.Mesh(this.droneGeo, this.droneMat);
+        mesh.castShadow = true;
         this.scene.add(mesh);
         this.droneMeshes.set(e.id, mesh);
       }
-      mesh.position.set(e.x, 1.05, e.z);
+      const prev = this.prevDroneTrack.get(e.id);
+      if (prev && e.hp < prev.hp && this.combatJuice && s.phase === "playing") {
+        this.combatJuice.triggerHit({
+          tier: "normal",
+          position: [e.x, 1.05, e.z],
+          target: mesh,
+          direction: [e.x - s.player.x, 0, e.z - s.player.z],
+          colorHex: 0x38bdf8,
+          accentHex: 0xfef08a,
+          skipHitStop: true,
+          skipAudio: true,
+        });
+      }
+      this.nextDroneTrack.set(e.id, { x: e.x, z: e.z, hp: e.hp });
+      const knock = this.combatJuice?.actors.getKnockbackOffset(mesh);
+      mesh.position.set(e.x + (knock ? knock.x : 0), 1.05 + (knock ? knock.y * 0.35 : 0), e.z + (knock ? knock.z : 0));
       mesh.rotation.y = s.tick * 0.05;
+    }
+    for (const [id, prev] of this.prevDroneTrack) {
+      if (!this.nextDroneTrack.has(id) && this.combatJuice && s.phase === "playing") {
+        // Distinguish killed drones from core impacts (core impact happens near origin r <= 2.1)
+        if (Math.hypot(prev.x, prev.z) > 2.2) {
+          const isFirst = !this.firstKillTriggered && s.kills >= 1;
+          if (isFirst) this.firstKillTriggered = true;
+          this.combatJuice.triggerHit({
+            tier: isFirst ? "ko" : "normal",
+            position: [prev.x, 1.0, prev.z],
+            colorHex: isFirst ? 0xfde047 : 0xfb7185,
+            accentHex: 0x38bdf8,
+            ...(isFirst ? { label: "FIRST BLOOD" } : {}),
+            intensity: isFirst ? 1.1 : 0.9,
+            skipHitStop: true,
+            skipAudio: true,
+          });
+        }
+      }
+    }
+    this.prevDroneTrack.clear();
+    for (const [id, rec] of this.nextDroneTrack) {
+      this.prevDroneTrack.set(id, rec);
     }
     for (const [id, mesh] of this.droneMeshes) {
       if (!activeDroneIds.has(id)) {
+        this.combatJuice?.actors.restoreActor(mesh);
         this.scene.remove(mesh);
         this.droneMeshes.delete(id);
       }
+    }
+
+    // Grounding contact shadows for mech, star core, pylons, and every active drone (1 draw call!)
+    if (this.contactShadows) {
+      this.contactShadows.beginFrame();
+      this.contactShadows.pushShadow(0, 0, 2.65, 2.65);
+      for (const p of this.sim.pylons) {
+        this.contactShadows.pushShadow(p.x, p.z, 1.68, 1.68);
+      }
+      this.contactShadows.pushShadow(s.player.x, s.player.z, 1.48, 1.48);
+      for (const e of s.enemies) {
+        this.contactShadows.pushShadow(e.x, e.z, 1.12, 1.12);
+      }
+      this.contactShadows.commit();
     }
 
     // Sync laser bolts
@@ -662,6 +832,9 @@ export class VoxelArenaThreeScene {
 
   dispose(): void {
     window.cancelAnimationFrame(this.rafId);
+    this.combatJuice?.dispose();
+    this.contactShadows?.dispose();
+    this.lightingRig?.dispose();
     this.liveArt?.dispose();
     this.renderer?.dispose();
   }

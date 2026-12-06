@@ -23,7 +23,7 @@ Use `setDepth` constants, never insertion order; test silhouettes in grayscale.
 - Pixel art: `pixelArt: true`, integer zoom, `roundPixels: true`, `interpolation: "nearest"`. Add squash/stretch (0.85↔1.15, 80–120 ms) and attack anticipation.
 
 ## 4. Feel: hit-stop, input buffer, shake, particles
-- Use `createJuice2D` from `@pressmake/game-sdk` with its `FEEL_PRESETS` (`light`/`medium`/`heavy`), `HitStopController` (freeze combatants only; replay buffered inputs on resume), `CameraShake2D` (trauma², applied to camera scroll).
+- Use `createJuice2D` from `@pressmake/game-sdk` with its `FEEL_PRESETS` (`light`/`medium`/`heavy`), `HitStopController` (freeze combatants only; replay buffered inputs on resume), `CameraShake2D` (trauma², applied to camera scroll), plus `createCombatFeel2D` / `synthesizeCombatFeel2DBuffers` from `@pressmake/engine-phaser-2d/combat-feel` to clearly distinguish first kill / enemy kills (high-frequency transient pop, soft micro hit-stop, expanding rings & shatter shards) from player damage (low-frequency warning thud, crimson screen-edge flash, directional knockback recoil).
 - Hit-stop 45–120 ms; input buffer 100–150 ms; coyote time 80–120 ms for platformers.
 - Pooled `this.add.particles` emitters (6–24/burst, 250–600 ms); reduced motion caps shake to 25% and skips full-screen flashes.
 

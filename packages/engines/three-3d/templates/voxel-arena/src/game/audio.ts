@@ -1,74 +1,61 @@
+import {
+  createCombatAudioSynth,
+  type CombatAudioSynth,
+  type CombatAudioSynthStats,
+} from "@pressmake/three-runtime/combat-juice";
 import type { SimEvent } from "./sim.js";
 
 export class VoxelArenaAudio {
-  private ctx: AudioContext | null = null;
+  private readonly synth: CombatAudioSynth;
+  private killCount = 0;
+
+  constructor(synth?: CombatAudioSynth) {
+    this.synth = synth ?? createCombatAudioSynth({ masterVolume: 0.52 });
+  }
 
   unlock(): void {
-    try {
-      const AudioCtor = window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-      if (!AudioCtor) return;
-      if (!this.ctx) this.ctx = new AudioCtor();
-      if (this.ctx.state === "suspended") void this.ctx.resume().catch(() => {});
-    } catch {
-      // Ignore in headless environments
-    }
+    this.synth.unlock();
   }
 
   suspendAll(): void {
-    if (this.ctx && this.ctx.state === "running") {
-      void this.ctx.suspend().catch(() => {});
-    }
+    this.killCount = 0;
+    this.synth.suspend();
+  }
+
+  setMuted(muted: boolean): void {
+    this.synth.setMuted(muted);
+  }
+
+  isMuted(): boolean {
+    return this.synth.isMuted();
+  }
+
+  getStats(): CombatAudioSynthStats {
+    return this.synth.getStats();
   }
 
   playEvent(ev: SimEvent): void {
-    if (!this.ctx || this.ctx.state !== "running") return;
-    const now = this.ctx.currentTime;
-    const osc = this.ctx.createOscillator();
-    const gain = this.ctx.createGain();
-    osc.connect(gain);
-    gain.connect(this.ctx.destination);
-
+    if (ev.event === "game_start") {
+      this.killCount = 0;
+      return;
+    }
     if (ev.event === "laser_shot") {
-      osc.type = "triangle";
-      osc.frequency.setValueAtTime(760, now);
-      osc.frequency.exponentialRampToValueAtTime(340, now + 0.06);
-      gain.gain.setValueAtTime(0.04, now);
-      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.065);
-      osc.start(now);
-      osc.stop(now + 0.07);
+      this.synth.play("swing", { intensity: 0.55, pitchScale: 1.35 });
     } else if (ev.event === "enemy_destroyed") {
-      osc.type = "square";
-      osc.frequency.setValueAtTime(420, now);
-      osc.frequency.exponentialRampToValueAtTime(840, now + 0.1);
-      gain.gain.setValueAtTime(0.06, now);
-      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.11);
-      osc.start(now);
-      osc.stop(now + 0.12);
+      this.killCount += 1;
+      if (this.killCount === 1 || this.killCount % 5 === 0) {
+        this.synth.play("kill_announce", { intensity: 0.85 });
+      } else {
+        this.synth.play("hit", { intensity: 0.9, pitchScale: 1.05 + (this.killCount % 4) * 0.05 });
+      }
     } else if (ev.event === "pulse_burst") {
-      osc.type = "sawtooth";
-      osc.frequency.setValueAtTime(220, now);
-      osc.frequency.exponentialRampToValueAtTime(90, now + 0.24);
-      gain.gain.setValueAtTime(0.09, now);
-      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.25);
-      osc.start(now);
-      osc.stop(now + 0.26);
+      this.synth.play("heavy_skill", { intensity: 1.0, pitchScale: 1.05 });
     } else if (ev.event === "core_hit") {
-      osc.type = "sawtooth";
-      osc.frequency.setValueAtTime(160, now);
-      osc.frequency.linearRampToValueAtTime(80, now + 0.2);
-      gain.gain.setValueAtTime(0.1, now);
-      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.22);
-      osc.start(now);
-      osc.stop(now + 0.23);
+      this.synth.play("heavy_skill", { intensity: 1.15, pitchScale: 0.62 });
     } else if (ev.event === "run_clear" || ev.event === "upgrade_selected") {
-      osc.type = "sine";
-      osc.frequency.setValueAtTime(523.25, now);
-      osc.frequency.setValueAtTime(659.25, now + 0.08);
-      osc.frequency.setValueAtTime(783.99, now + 0.16);
-      gain.gain.setValueAtTime(0.07, now);
-      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.3);
-      osc.start(now);
-      osc.stop(now + 0.31);
+      this.synth.play("kill_announce", { intensity: 1.0, pitchScale: 1.08 });
+    } else if (ev.event === "run_fail") {
+      this.synth.play("heavy_skill", { intensity: 1.1, pitchScale: 0.52 });
     }
   }
 }
