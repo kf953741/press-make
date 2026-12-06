@@ -157,11 +157,14 @@ it("scopes Wave 2 asset controls, stored operation IDs and delayed responses to 
     await button("btn-library-refresh").click();
     await button("btn-ai-audio-generate").click();
     const meshPrompt = button("ai-3d-prompt-input");
-    const voxaChoice = button("ai-3d-model-select").locator("option:not([value=''])").filter({ hasText: /Voxa.*textured/i }).first();
+    const voxaChoice = button("ai-3d-model-select").locator('option[data-provider-id="voxa3d"][data-model-id="textured"]').first();
     await expect.poll(() => voxaChoice.count()).toBe(1);
-    await button("ai-3d-model-select").selectOption({label: (await voxaChoice.textContent())!});
+    const voxaText = (await voxaChoice.textContent())!;
+    expect(voxaText).not.toMatch(/Voxa|textured/i);
+    await button("ai-3d-model-select").selectOption((await voxaChoice.getAttribute("value"))!);
     await meshPrompt.fill("x".repeat(601));
     expect(await button("ai-3d-prompt-limit").textContent()).toContain("601/600");
+    expect(await button("ai-3d-prompt-limit").textContent()).not.toContain("Voxa");
     expect(await meshPrompt.getAttribute("aria-invalid")).toBe("true");
     expect(await button("btn-ai-3d-generate").isDisabled()).toBe(true);
     expect((await calls()).some((x) => x.kind === "model3d")).toBe(false);

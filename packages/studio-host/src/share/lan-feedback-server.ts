@@ -1,7 +1,5 @@
 import { createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { createServer, request as httpRequest, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import os from "node:os";
-import { isIPv4 } from "node:net";
 import { z } from "zod";
 import {
   DevicePerformanceTelemetryReportSchema,
@@ -22,6 +20,7 @@ import {
   createFixedVersionSharePayload,
   type StoredPlaytestShareFeedback,
 } from "./stateful-share-feedback.js";
+import { detectLanIpv4Addresses, isValidLanIpv4 } from "./lan-network.js";
 
 // ============================================================================
 // 1. Per-Share Anti-Forgery Feedback Token (HMAC-SHA256)
@@ -357,15 +356,7 @@ export interface LanFeedbackServerHandle {
 }
 
 function detectFirstNonLoopbackIpv4(): string | null {
-  const ifaces = os.networkInterfaces();
-  for (const entries of Object.values(ifaces)) {
-    for (const addr of entries ?? []) {
-      if (addr.family === "IPv4" && !addr.internal && !addr.address.startsWith("127.") && !addr.address.startsWith("169.254.")) {
-        return addr.address;
-      }
-    }
-  }
-  return null;
+  return detectLanIpv4Addresses()[0] ?? null;
 }
 
 const DEFAULT_MAX_FEEDBACK_BODY_BYTES = 64 * 1024;
@@ -452,8 +443,7 @@ export async function startLanFeedbackServer(
   if (allowedSceneIds.length === 0) {
     throw new Error("startLanFeedbackServer requires at least one allowedSceneId");
   }
-  const validLanHost = (host: string): boolean => isIPv4(host) && host !== "0.0.0.0" &&
-    !host.startsWith("127.") && !host.startsWith("169.254.");
+  const validLanHost = (host: string): boolean => isValidLanIpv4(host);
   const lanHost = options.lanHost?.trim() || detectFirstNonLoopbackIpv4();
   if (!lanHost || !validLanHost(lanHost)) {
     throw new Error("No non-loopback LAN IPv4 address available for LAN QR share");

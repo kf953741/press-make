@@ -20,6 +20,7 @@ import {
   type GlbWebGlViewerCallbacks,
 } from "./glb-viewer.js";
 import {
+  MAX_WEBGL_PREVIEW_PIXEL_RATIO,
   decodeGlbImageBufferViaImageElement,
   disposeObject3DResources,
   installOfflineCspTexturePlugin,
@@ -835,4 +836,127 @@ it("disposes shared skinned mesh skeletons and their bone textures exactly once"
   expect(geometryDispose).toHaveBeenCalledOnce();
   expect(materialDispose).toHaveBeenCalledOnce();
   expect(skeleton.boneTexture).toBeNull();
+});
+
+describe("3D Previewer on-demand rendering, DPR cap, renderer reuse & pause lifecycle", () => {
+  it("caps WebGL preview DPR at 1.5 and stops idle rAF loops on static Canvas2D / WebGL models", async () => {
+    expect(MAX_WEBGL_PREVIEW_PIXEL_RATIO).toBe(1.5);
+
+    const rafSpy = vi.fn(() => 77);
+    const cafSpy = vi.fn();
+    vi.stubGlobal("requestAnimationFrame", rafSpy);
+    vi.stubGlobal("cancelAnimationFrame", cafSpy);
+
+    const { primary } = createFakeDomHarness();
+    const viewer = new AdaptiveGlbViewer(
+      primary.canvas as unknown as HTMLCanvasElement,
+      {},
+      { loadBundle: async () => null },
+    );
+
+    // Default autoSpin must be false -> zero idle rAF scheduled after initial static render!
+    expect(viewer.getAutoSpin()).toBe(false);
+    await viewer.loadGlbBytes(buildTexturedAnimatedGlb());
+    expect(rafSpy).not.toHaveBeenCalled();
+    expect(viewer.isLoopRunning()).toBe(false);
+
+    // Enabling autoSpin starts the loop; pausing or disabling stops it cleanly
+    viewer.setAutoSpin(true);
+    expect(rafSpy).toHaveBeenCalledTimes(1);
+    expect(viewer.isLoopRunning()).toBe(true);
+
+    viewer.setPaused(true);
+    expect(cafSpy).toHaveBeenCalledWith(77);
+    expect(viewer.isLoopRunning()).toBe(false);
+
+    viewer.setPaused(false);
+    expect(rafSpy).toHaveBeenCalledTimes(2);
+    expect(viewer.isLoopRunning()).toBe(true);
+
+    viewer.setAutoSpin(false);
+    expect(cafSpy).toHaveBeenCalledTimes(2);
+    expect(viewer.isLoopRunning()).toBe(false);
+
+    viewer.dispose();
+  });
+
+  it("reuses a single WebGL viewer instance across model switches and forwards pause state", async () => {
+    const { primary, createdCanvases } = createFakeDomHarness();
+    const glb = buildTexturedAnimatedGlb();
+    let loopRunning = false;
+    let pausedState = false;
+    const mockWebGlViewer: GlbWebGlViewer = {
+      loadGlbBytes: vi.fn(async (): Promise<GlbViewerSceneInfo> => ({
+        renderer: "webgl",
+        meshCount: 1,
+        materialCount: 1,
+        totalTriangles: 1,
+        truncated: false,
+        textureCount: 1,
+        animations: [],
+        bounds: { min: [0, 0, 0], max: [1, 1, 0], size: [1, 1, 0], center: [0.5, 0.5, 0], radius: 0.7 },
+        diagnostics: { minY: 0, grounded: true, hasDraco: false, hasBlendAlpha: false },
+      })),
+      loadGlbDataUrl: vi.fn(),
+      setAutoSpin: vi.fn((enabled: boolean) => {
+        loopRunning = enabled && !pausedState;
+      }),
+      getAutoSpin: vi.fn(() => false),
+      setWireframe: vi.fn(),
+      getWireframe: vi.fn(() => false),
+      setLightingPreset: vi.fn(),
+      getLightingPreset: vi.fn((): GlbLightingPreset => "studio"),
+      setAnimationClip: vi.fn(),
+      getAnimationClip: vi.fn(() => null),
+      setAnimationPlaying: vi.fn(),
+      isAnimationPlaying: vi.fn(() => false),
+      seekAnimation: vi.fn(),
+      resetView: vi.fn(),
+      resize: vi.fn(),
+      setPaused: vi.fn((p: boolean) => {
+        pausedState = p;
+        if (p) loopRunning = false;
+      }),
+      isLoopRunning: vi.fn(() => loopRunning),
+      clear: vi.fn(() => {
+        loopRunning = false;
+      }),
+      dispose: vi.fn(() => {
+        loopRunning = false;
+      }),
+    };
+    const createViewerSpy = vi.fn(() => mockWebGlViewer);
+    const fakeBundle: GlbWebGlBundleApi = {
+      version: 1,
+      isWebGlAvailable: () => true,
+      createWebGlGlbViewer: createViewerSpy,
+    };
+
+    const viewer = new AdaptiveGlbViewer(
+      primary.canvas as unknown as HTMLCanvasElement,
+      {},
+      { loadBundle: async () => fakeBundle },
+    );
+
+    // Load 3 different models sequentially -> MUST reuse the single WebGL viewer & canvas!
+    await viewer.loadGlbBytes(glb);
+    await viewer.loadGlbBytes(glb);
+    await viewer.loadGlbBytes(glb);
+
+    expect(createViewerSpy).toHaveBeenCalledTimes(1);
+    expect(createdCanvases).toHaveLength(1);
+    expect(mockWebGlViewer.loadGlbBytes).toHaveBeenCalledTimes(3);
+    expect(mockWebGlViewer.setAutoSpin).toHaveBeenCalledWith(false);
+    expect(viewer.isLoopRunning()).toBe(false);
+
+    // Pause stops active loop when tab switches away
+    viewer.setAutoSpin(true);
+    expect(viewer.isLoopRunning()).toBe(true);
+    viewer.setPaused(true);
+    expect(mockWebGlViewer.setPaused).toHaveBeenCalledWith(true);
+    expect(viewer.isLoopRunning()).toBe(false);
+
+    viewer.dispose();
+    expect(mockWebGlViewer.dispose).toHaveBeenCalledTimes(1);
+  });
 });

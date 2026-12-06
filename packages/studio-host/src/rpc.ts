@@ -651,6 +651,7 @@ export interface LanPreviewSessionInfo {
   seed: number;
   sceneId: string;
   qrSvg: string;
+  qrSvgByUrl?: Record<string, string>;
   expiresAt?: string;
 }
 

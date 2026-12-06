@@ -267,7 +267,7 @@ import {
 import {
   compactChatSessionOp,
   deriveProjectPreviewPort,
-  detectLanIpv4Addresses,
+  detectLanIpv4AddressesAsync,
   getChatHistoryOp,
   getProjectStorageStatsOp,
   getRevisionEvidenceOp,
@@ -1462,7 +1462,7 @@ export class StudioHost {
       await this.stopLanPreviewUnlocked();
       this.assertNotClosing(ctx);
 
-      const ips = detectLanIpv4Addresses();
+      const ips = await detectLanIpv4AddressesAsync();
       if (ips.length === 0) throw new Error("LAN preview requires a non-loopback IPv4 network interface");
       const profile = ctx.engine.playtestProfile(ctx.project);
       const seed = req.seed ?? profile.defaultSeed;
@@ -1504,7 +1504,11 @@ export class StudioHost {
         artifactDigestHex: artifact.artifactDigestHex,
         expiryTimer,
       };
-      return { ...context.info, allUrls: [...context.info.allUrls] };
+      return {
+        ...context.info,
+        allUrls: [...context.info.allUrls],
+        ...(context.info.qrSvgByUrl ? { qrSvgByUrl: { ...context.info.qrSvgByUrl } } : {}),
+      };
     });
   }
 
@@ -1526,6 +1530,7 @@ export class StudioHost {
     return {
       ...this.activeLanPreview.info,
       allUrls: [...this.activeLanPreview.info.allUrls],
+      ...(this.activeLanPreview.info.qrSvgByUrl ? { qrSvgByUrl: { ...this.activeLanPreview.info.qrSvgByUrl } } : {}),
     };
   }
 

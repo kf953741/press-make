@@ -377,6 +377,7 @@ export interface PersistedMediaTask {
   label: string;
   status: "pending" | "ready" | "completed" | "failed";
   detail?: string;
+  outputPath?: string;
   assetProfile?: string;
   progressPct?: number;
   providerLabel?: string;
@@ -428,6 +429,9 @@ export function readMediaTaskQueue(
           status,
           ...(typeof rec.detail === "string" && rec.detail.trim()
             ? { detail: rec.detail.trim().slice(0, 160) }
+            : {}),
+          ...(typeof rec.outputPath === "string" && rec.outputPath.trim()
+            ? { outputPath: rec.outputPath.trim().slice(0, 260) }
             : {}),
           ...(typeof rec.assetProfile === "string" && rec.assetProfile.trim()
             ? { assetProfile: rec.assetProfile.trim() }
@@ -484,6 +488,8 @@ export function upsertMediaTask(
   );
   const nextDetail =
     entry.detail !== undefined ? entry.detail.trim().slice(0, 160) : existing?.detail;
+  const nextOutputPath =
+    entry.outputPath !== undefined ? entry.outputPath.trim().slice(0, 260) : existing?.outputPath;
   const nextProfile =
     entry.assetProfile !== undefined ? entry.assetProfile.trim() : existing?.assetProfile;
   const nextProgress =
@@ -498,6 +504,7 @@ export function upsertMediaTask(
     label: entry.label.trim().slice(0, 80) || existing?.label || entry.operationId.slice(0, 16),
     status: entry.status,
     ...(nextDetail ? { detail: nextDetail } : {}),
+    ...(nextOutputPath ? { outputPath: nextOutputPath } : {}),
     ...(nextProfile ? { assetProfile: nextProfile } : {}),
     ...(nextProgress !== undefined ? { progressPct: nextProgress } : {}),
     ...(nextProvider ? { providerLabel: nextProvider } : {}),

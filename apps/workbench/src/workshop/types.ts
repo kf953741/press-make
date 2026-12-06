@@ -68,9 +68,12 @@ export interface AssetsWorkshopLocalState {
   audioStudioMode: "sfx" | "ai-audio" | "tts";
   workspaceHasGlb: boolean | null;
   workspaceGlbFiles: WorkspaceFileEntry[];
+  workspaceRawGlbFiles: WorkspaceFileEntry[];
   workspaceAudioFiles: WorkspaceFileEntry[];
   studio3dSelectedKey: string | null;
   studio3dActiveModel: Studio3dActiveModel | null;
+  studio3dRawBackupsExpanded: boolean;
+  studio3dLargeGuardFile: WorkspaceFileEntry | null;
   studio3dLoadSeq: number;
   audioStageSelectedKey: string | null;
   audioStageItem: AudioStageItem | null;
@@ -159,7 +162,7 @@ export function mediaOperationStatus(result: {
   elapsedMs?: number;
 }): string {
   if (isVoxaGenerationFeatureDisabled(result.errorMessage)) {
-    return "Voxa3D 暂停本次模型生成（feature_disabled）。当前没有可用模型，请保留任务 ID 核对，不要重新提交。";
+    return "3D 模型生成服务暂时不可用，请稍后再试，无需重复提交。";
   }
   if (result.outcome === "pending") {
     const stats: string[] = [];
@@ -170,9 +173,9 @@ export function mediaOperationStatus(result: {
       stats.push(`已耗时 ${Math.round(result.elapsedMs / 1000)}s`);
     }
     const suffix = stats.length ? `（${stats.join(" · ")}）` : "";
-    const label = `任务后台处理中${suffix}，可继续其他操作并稍后点击「读取结果」`;
+    const label = `正在生成中${suffix}，完成后会第一时间提醒你`;
     return result.errorMessage ? `${label}：${result.errorMessage}` : label;
   }
-  const label = result.outcome === "unknown_outcome" ? "结果待服务商核对" : "任务失败";
+  const label = result.outcome === "unknown_outcome" ? "生成状态待确认" : "生成未完成";
   return result.errorMessage ? `${label}：${result.errorMessage}` : label;
 }

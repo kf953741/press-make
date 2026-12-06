@@ -851,8 +851,9 @@ export class GlbTurntableViewer {
   private yaw = -0.65;
   private pitch = 0.42;
   private distance = 2.85;
-  private autoSpin = true;
+  private autoSpin = false;
   private wireframe = false;
+  private paused = false;
   private dragging = false;
   private activePointerId: number | null = null;
   private lastPointerX = 0;
@@ -946,7 +947,7 @@ export class GlbTurntableViewer {
 
   setAutoSpin(enabled: boolean): void {
     this.autoSpin = enabled;
-    if (enabled && this.scene) {
+    if (enabled && this.scene && !this.paused) {
       this.ensureLoop();
     } else if (!enabled && this.rafId !== null) {
       cancelAnimationFrame(this.rafId);
@@ -956,6 +957,21 @@ export class GlbTurntableViewer {
 
   getAutoSpin(): boolean {
     return this.autoSpin;
+  }
+
+  setPaused(paused: boolean): void {
+    this.paused = paused;
+    if (paused && this.rafId !== null) {
+      cancelAnimationFrame(this.rafId);
+      this.rafId = null;
+    } else if (!paused && this.scene) {
+      this.renderFrame();
+      this.ensureLoop();
+    }
+  }
+
+  isLoopRunning(): boolean {
+    return this.rafId !== null;
   }
 
   setWireframe(enabled: boolean): void {
@@ -999,18 +1015,18 @@ export class GlbTurntableViewer {
   }
 
   private ensureLoop(): void {
-    if (this.disposed || !this.autoSpin || !this.scene || this.rafId !== null) return;
+    if (this.disposed || this.paused || !this.autoSpin || !this.scene || this.rafId !== null) return;
     this.lastFrameTs = performance.now();
     const tick = (now: number) => {
       this.rafId = null;
-      if (this.disposed || !this.scene) return;
+      if (this.disposed || this.paused || !this.scene) return;
       const dt = Math.min(0.08, Math.max(0, (now - this.lastFrameTs) / 1000));
       this.lastFrameTs = now;
       if (this.autoSpin && !this.dragging) {
         this.yaw += dt * 0.62;
         this.renderFrame();
       }
-      if (this.autoSpin) {
+      if (this.autoSpin && !this.paused) {
         this.rafId = requestAnimationFrame(tick);
       }
     };
@@ -1022,7 +1038,7 @@ export class GlbTurntableViewer {
     if (!ctx) return;
     const cssW = this.canvas.clientWidth || this.canvas.width || 480;
     const cssH = this.canvas.clientHeight || this.canvas.height || 360;
-    const dpr = Math.min(2, typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1);
+    const dpr = Math.min(1.5, typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1);
     const targetW = Math.max(1, Math.round(cssW * dpr));
     const targetH = Math.max(1, Math.round(cssH * dpr));
     if (this.canvas.width !== targetW || this.canvas.height !== targetH) {
@@ -1235,6 +1251,8 @@ export interface GlbWebGlViewer {
   seekAnimation(timeSec: number): void;
   resetView(): void;
   resize(): void;
+  setPaused?(paused: boolean): void;
+  isLoopRunning?(): boolean;
   clear(): void;
   dispose(): void;
 }
@@ -1463,8 +1481,9 @@ export class AdaptiveGlbViewer {
   private loadSeq = 0;
   private disposed = false;
 
-  private autoSpin = true;
+  private autoSpin = false;
   private wireframe = false;
+  private paused = false;
   private lightingPreset: GlbLightingPreset = "studio";
   private animationClip: number | null = 0;
   private animationPlaying = true;
@@ -1615,11 +1634,28 @@ export class AdaptiveGlbViewer {
   }
 
   resize(): void {
+    if (this.paused) return;
     if (this.activeRenderer === "webgl") {
       this.webglViewer?.resize();
     } else if (this.activeRenderer === "canvas2d") {
       this.canvas2dViewer?.renderFrame();
     }
+  }
+
+  setPaused(paused: boolean): void {
+    this.paused = paused;
+    this.webglViewer?.setPaused?.(paused);
+    this.canvas2dViewer?.setPaused(paused);
+  }
+
+  isLoopRunning(): boolean {
+    if (this.activeRenderer === "webgl") {
+      return Boolean(this.webglViewer?.isLoopRunning?.());
+    }
+    if (this.activeRenderer === "canvas2d") {
+      return Boolean(this.canvas2dViewer?.isLoopRunning());
+    }
+    return false;
   }
 
   clear(): void {
@@ -1676,6 +1712,7 @@ export class AdaptiveGlbViewer {
       viewer.setWireframe(this.wireframe);
       viewer.setLightingPreset(this.lightingPreset);
       viewer.setAnimationPlaying(this.animationPlaying);
+      viewer.setPaused?.(this.paused);
       this.webglCanvas = webglCanvas;
       this.webglViewer = viewer;
       return viewer;
@@ -1752,6 +1789,7 @@ export class AdaptiveGlbViewer {
     }
     this.canvas2dViewer.setAutoSpin(this.autoSpin);
     this.canvas2dViewer.setWireframe(this.wireframe);
+    this.canvas2dViewer.setPaused(this.paused);
 
     const parsed = this.canvas2dViewer.loadGlbBytes(bytes);
     if (!parsed) {

@@ -13,12 +13,19 @@ import type {
   WorkshopAssetWriteResult,
 } from "../types.js";
 import {
+  extractMediaTaskProgressPct,
   readMediaTaskQueue,
   removeMediaTask,
   upsertMediaTask,
   writeMediaTaskQueue,
   type PersistedMediaTask,
 } from "../workshop-helpers.js";
+import {
+  filterVisibleMediaTasks,
+  formatPlain3dTaskLabel,
+  isRawSourceModelPath,
+  normalizeWorkshopRelPath,
+} from "./studio3d-models.js";
 import {
   mediaOperationStatus,
   type AssetsWorkshopContext,
@@ -28,6 +35,7 @@ import {
 } from "./types.js";
 
 export interface MediaTasksAndAiGenCallbacks {
+  collectExistingWorkspacePaths(): Set<string>;
   loadModelIntoInlineViewport(model: Studio3dActiveModel): void;
   loadAudioIntoWaveformStage(
     item: AudioStageItem,
@@ -122,6 +130,7 @@ export function createMediaTasksAndAiGenController(
     tasks: readonly PersistedMediaTask[],
     onRecover: (task: PersistedMediaTask) => void,
     busy: boolean,
+    kindGroup: "model3d" | "audio",
   ): void {
     if (!container) return;
     container.replaceChildren();
@@ -130,67 +139,119 @@ export function createMediaTasksAndAiGenController(
       return;
     }
     container.classList.remove("hidden");
-    const statusLabels: Record<PersistedMediaTask["status"], string> = {
-      pending: "后台生成中",
-      ready: "已就绪",
-      completed: "已完成",
-      failed: "待核对",
-    };
-    for (const task of tasks.slice(0, 4)) {
+    const kindWord = kindGroup === "model3d" ? "3D 模型" : "音频";
+    for (const task of tasks.slice(0, 3)) {
       const row = document.createElement("div");
-      row.style.display = "flex";
-      row.style.alignItems = "center";
-      row.style.justifyContent = "space-between";
-      row.style.gap = "8px";
-      row.style.width = "100%";
+      row.className = `studio3d-task-row is-${task.status}`;
+      row.dataset.taskStatus = task.status;
 
       const info = document.createElement("div");
-      info.style.display = "flex";
-      info.style.alignItems = "center";
-      info.style.gap = "6px";
-      info.style.minWidth = "0";
-      info.style.flex = "1";
+      info.className = "studio3d-task-info";
 
-      const badge = document.createElement("span");
-      badge.className = `secret-badge${task.status === "ready" || task.status === "completed" ? " saved" : task.status === "failed" ? " warn" : ""}`;
-      badge.textContent = statusLabels[task.status];
+      const cleanLabel = formatPlain3dTaskLabel(task.label);
+      const pct = extractMediaTaskProgressPct(task.detail, task.progressPct);
 
-      const text = document.createElement("span");
-      text.style.overflow = "hidden";
-      text.style.textOverflow = "ellipsis";
-      text.style.whiteSpace = "nowrap";
-      text.style.fontSize = "12px";
-      text.textContent = task.detail ? `${task.label} · ${task.detail}` : task.label;
-      text.title = `${task.label} (${task.operationId})`;
+      if (task.status === "pending") {
+        const dot = document.createElement("span");
+        dot.className = "studio3d-task-spinner";
+        dot.setAttribute("aria-hidden", "true");
 
-      info.append(badge, text);
+        const textWrap = document.createElement("div");
+        textWrap.className = "studio3d-task-text-wrap";
 
-      const actions = document.createElement("div");
-      actions.style.display = "flex";
-      actions.style.alignItems = "center";
-      actions.style.gap = "6px";
-      actions.style.flexShrink = "0";
+        const text = document.createElement("span");
+        text.className = "studio3d-task-title";
+        const pctSuffix = pct !== null ? ` (${pct}%)` : "";
+        text.textContent = cleanLabel
+          ? `正在生成 ${kindWord}「${cleanLabel}」…${pctSuffix}`
+          : `正在生成 ${kindWord}…${pctSuffix}`;
 
-      const recoverBtn = document.createElement("button");
-      recoverBtn.type = "button";
-      recoverBtn.className = task.status === "ready" ? "primary-btn" : "outline-btn";
-      recoverBtn.style.height = "24px";
-      recoverBtn.style.fontSize = "11px";
-      recoverBtn.textContent = "恢复 / 拉取结果";
-      recoverBtn.disabled = busy;
-      recoverBtn.addEventListener("click", () => onRecover(task));
+        const track = document.createElement("div");
+        track.className = "studio3d-task-progress";
+        const fill = document.createElement("div");
+        fill.className = `studio3d-task-progress-fill${pct !== null ? "" : " is-indeterminate"}`;
+        if (pct !== null) {
+          fill.style.width = `${Math.max(6, Math.min(100, pct))}%`;
+        }
+        track.appendChild(fill);
+        textWrap.append(text, track);
+        info.append(dot, textWrap);
 
-      const clearBtn = document.createElement("button");
-      clearBtn.type = "button";
-      clearBtn.className = "quiet-btn";
-      clearBtn.style.height = "24px";
-      clearBtn.style.fontSize = "11px";
-      clearBtn.textContent = "清除";
-      clearBtn.disabled = busy;
-      clearBtn.addEventListener("click", () => deleteMediaTask(projectId, task.operationId, task.kind));
+        const actions = document.createElement("div");
+        actions.className = "studio3d-task-actions";
+        const checkBtn = document.createElement("button");
+        checkBtn.type = "button";
+        checkBtn.className = "quiet-btn studio3d-task-btn";
+        checkBtn.textContent = "查看进度";
+        checkBtn.disabled = busy;
+        checkBtn.addEventListener("click", () => onRecover(task));
+        actions.appendChild(checkBtn);
+        row.append(info, actions);
+      } else if (task.status === "ready") {
+        const badge = document.createElement("span");
+        badge.className = "studio3d-task-ready-dot";
+        badge.setAttribute("aria-hidden", "true");
 
-      actions.append(recoverBtn, clearBtn);
-      row.append(info, actions);
+        const text = document.createElement("span");
+        text.className = "studio3d-task-title";
+        text.textContent = cleanLabel
+          ? `新 ${kindWord}「${cleanLabel}」已生成好`
+          : `新 ${kindWord}已生成好`;
+
+        info.append(badge, text);
+
+        const actions = document.createElement("div");
+        actions.className = "studio3d-task-actions";
+
+        const importBtn = document.createElement("button");
+        importBtn.type = "button";
+        importBtn.className = "primary-btn studio3d-task-btn";
+        importBtn.textContent = "放入项目";
+        importBtn.disabled = busy;
+        importBtn.addEventListener("click", () => onRecover(task));
+
+        const dismissBtn = document.createElement("button");
+        dismissBtn.type = "button";
+        dismissBtn.className = "quiet-btn studio3d-task-btn";
+        dismissBtn.textContent = "暂不导入";
+        dismissBtn.disabled = busy;
+        dismissBtn.addEventListener("click", () => deleteMediaTask(projectId, task.operationId, task.kind));
+
+        actions.append(importBtn, dismissBtn);
+        row.append(info, actions);
+      } else {
+        const badge = document.createElement("span");
+        badge.className = "secret-badge warn";
+        badge.textContent = "未完成";
+
+        const text = document.createElement("span");
+        text.className = "studio3d-task-title";
+        text.textContent = cleanLabel ? `${kindWord}「${cleanLabel}」生成未完成` : `${kindWord}生成未完成`;
+        if (task.detail) text.title = task.detail;
+
+        info.append(badge, text);
+
+        const actions = document.createElement("div");
+        actions.className = "studio3d-task-actions";
+
+        const retryBtn = document.createElement("button");
+        retryBtn.type = "button";
+        retryBtn.className = "outline-btn studio3d-task-btn";
+        retryBtn.textContent = "重新检查";
+        retryBtn.disabled = busy;
+        retryBtn.addEventListener("click", () => onRecover(task));
+
+        const clearBtn = document.createElement("button");
+        clearBtn.type = "button";
+        clearBtn.className = "quiet-btn studio3d-task-btn";
+        clearBtn.textContent = "忽略";
+        clearBtn.disabled = busy;
+        clearBtn.addEventListener("click", () => deleteMediaTask(projectId, task.operationId, task.kind));
+
+        actions.append(retryBtn, clearBtn);
+        row.append(info, actions);
+      }
+
       container.appendChild(row);
     }
   }
@@ -198,8 +259,13 @@ export function createMediaTasksAndAiGenController(
   function renderMediaTaskStrips(): void {
     const projectId = projectState.snapshot?.project.projectId;
     const allTasks = projectId ? readProjectMediaTasks(projectId) : [];
-    const model3dTasks = allTasks.filter((t) => t.kind === "model3d");
-    const audioTasks = allTasks.filter((t) => t.kind === "sfx" || t.kind === "music");
+    const existingPaths = callbacks.collectExistingWorkspacePaths();
+    const { visibleTasks, obsoleteTasks } = filterVisibleMediaTasks(allTasks, existingPaths);
+    if (projectId && obsoleteTasks.length > 0) {
+      writeMediaTaskQueue(window.localStorage, projectId, visibleTasks);
+    }
+    const model3dTasks = visibleTasks.filter((t) => t.kind === "model3d");
+    const audioTasks = visibleTasks.filter((t) => t.kind === "sfx" || t.kind === "music");
     renderTaskStripForContainer(
       document.getElementById("studio3d-task-strip"),
       projectId,
@@ -210,6 +276,7 @@ export function createMediaTasksAndAiGenController(
         void handleAi3d(true, task.label);
       },
       localState.ai3dBusy,
+      "model3d",
     );
     renderTaskStripForContainer(
       document.getElementById("ai-audio-task-strip"),
@@ -221,6 +288,7 @@ export function createMediaTasksAndAiGenController(
         void handleAiAudio(true, task.label);
       },
       localState.aiAudioBusy,
+      "audio",
     );
     callbacks.renderStudio3dShelf();
     callbacks.renderAudioStudioShelf();
@@ -263,7 +331,7 @@ export function createMediaTasksAndAiGenController(
     const status = notice?.operationId === operationId && result.outcome === "pending" ? notice : result;
     const element = kind === "model3d" ? dom.ai3dStatusHint : dom.aiAudioStatusHint;
     element.textContent = status.outcome === "completed"
-      ? (kind === "model3d" ? "后台 3D 模型已就绪，点击「读取结果」预览" : "后台音频已就绪，点击「读取结果」试听")
+      ? (kind === "model3d" ? "新 3D 模型已生成好，点击「放入项目」即可预览" : "新音频已生成好，点击「放入项目」即可试听")
       : mediaOperationStatus(status);
   }
 
@@ -278,25 +346,40 @@ export function createMediaTasksAndAiGenController(
       return;
     }
     if (notice.kind === "model3d" || notice.kind === "sfx" || notice.kind === "music") {
+      const normalizedOutput = notice.outputPath ? normalizeWorkshopRelPath(notice.outputPath) : "";
+      const existingPaths = callbacks.collectExistingWorkspacePaths();
+      const alreadyInProject =
+        notice.outcome === "completed" &&
+        Boolean(normalizedOutput) &&
+        (existingPaths.has(normalizedOutput) ||
+          (notice.kind === "model3d" && isRawSourceModelPath(normalizedOutput)));
+
+      if (alreadyInProject) {
+        deleteMediaTask(snap.project.projectId, notice.operationId, notice.kind);
+        void callbacks.refreshWorkspaceMediaSection();
+        return;
+      }
+
       const nextStatus = notice.outcome === "completed" ? "ready" : "failed";
       const existingTask = readProjectMediaTasks(snap.project.projectId).find(
         (t) => t.operationId === notice.operationId && t.kind === notice.kind,
       );
       const fallbackLabel =
-        notice.kind === "model3d" ? "后台 3D 模型" : notice.kind === "music" ? "后台背景音乐" : "后台游戏音效";
+        notice.kind === "model3d" ? "新 3D 模型" : notice.kind === "music" ? "新背景音乐" : "新游戏音效";
       recordMediaTask(snap.project.projectId, {
         operationId: notice.operationId,
         kind: notice.kind,
         label: existingTask?.label ?? fallbackLabel,
         status: nextStatus,
+        ...(normalizedOutput ? { outputPath: normalizedOutput } : {}),
         ...(notice.errorMessage ? { detail: notice.errorMessage } : {}),
       });
       if (notice.outcome === "completed") {
         shell.showToast(
           notice.kind === "model3d"
-            ? "后台 3D 模型已就绪，点击「恢复 / 拉取结果」即可 360° 预览"
-            : "后台音频已就绪，点击「恢复 / 拉取结果」即可试听",
-          3600,
+            ? "新 3D 模型已生成好，点击「放入项目」即可查看"
+            : "新音频已生成好，点击「放入项目」即可试听",
+          3200,
         );
       }
     }
@@ -430,7 +513,7 @@ export function createMediaTasksAndAiGenController(
     const tooLong = isVoxa && length > MAX_VOXA_PROMPT_CHARS;
     dom.ai3dPromptLimit.hidden = !isVoxa;
     dom.ai3dPromptLimit.textContent = isVoxa
-      ? `Voxa3D 描述 ${length}/${MAX_VOXA_PROMPT_CHARS}${tooLong ? " · 超长，缩短后才能提交" : ""}`
+      ? `${length}/${MAX_VOXA_PROMPT_CHARS}${tooLong ? " · 字数超出上限" : ""}`
       : "";
     if (tooLong) dom.ai3dPromptInput.setAttribute("aria-invalid", "true");
     else dom.ai3dPromptInput.removeAttribute("aria-invalid");
@@ -523,58 +606,48 @@ export function createMediaTasksAndAiGenController(
         showPendingMediaStatus("model3d", operationId, res);
         return;
       }
-      const meta = `${res.provider} · ${res.model} · ${formatBytes(res.bytes)}`;
+      const meta = formatBytes(res.bytes);
       const r = res.readiness;
       if (r) {
         const reasons: Record<(typeof r.issues)[number], string> = {
-          "not-self-contained": "依赖外部资源或 GLB 无效",
-          "no-drawable-geometry": "无可渲染几何",
-          "triangle-budget": "超过实时面数预算",
-          "byte-budget": "超过实时体积预算",
-          "texture-dimension-budget": "超过实时贴图尺寸预算",
+          "not-self-contained": "依赖外部资源或文件不完整",
+          "no-drawable-geometry": "没有可显示的模型结构",
+          "triangle-budget": "面数偏高，建议简化后使用",
+          "byte-budget": "文件体积偏大",
+          "texture-dimension-budget": "贴图尺寸偏大",
           "missing-humanoid-rig": "未检测到可用人体骨骼",
-          "missing-independent-wheels": "没有四个独立车轮",
-          "unverified-compressed-geometry": "包含未解码的压缩几何（如 Draco/Meshopt），需先规范化为通用运行资产",
+          "missing-independent-wheels": "未检测到独立车轮结构",
+          "unverified-compressed-geometry": "包含压缩网格，需要进一步转换",
         };
-        const stats = `${r.actual.triangles.toLocaleString("zh-CN")} 三角面 · ${formatBytes(r.actual.bytes)}`;
+        const stats = `${r.actual.triangles.toLocaleString("zh-CN")} 面 · ${formatBytes(r.actual.bytes)}`;
         dom.ai3dStatusHint.textContent = r.status === "source-only"
           ? `已生成 · 仅作源模型（${r.issues.map(issue => reasons[issue] ?? issue).join("、")}） · ${stats}`
-          : `已生成 · 通过导入检查，仍需在游戏里验收 · ${stats}`;
+          : `模型已生成，可直接预览并用到游戏里 · ${stats}`;
       } else {
-        dom.ai3dStatusHint.textContent = `3D 模型已生成（${meta}）${res.readinessUnavailable ? " · 无法确认导入条件" : ""}`;
+        dom.ai3dStatusHint.textContent = `模型已生成（${meta}），可直接预览并用到游戏里`;
       }
       const glbDataUrl = `data:model/gltf-binary;base64,${res.glbBase64}`;
-      const modelTitle = resume ? taskLabel.slice(0, 24) : prompt.slice(0, 28);
-      const providerLabel = /voxa/i.test(res.provider) ? "Voxa3D" : res.provider;
+      const cleanTaskLabel = formatPlain3dTaskLabel(taskLabel);
+      const modelTitle = resume ? (cleanTaskLabel || "新 3D 模型") : prompt.slice(0, 28);
       localState.ai3dLastPreview = {
         title: modelTitle,
         meta,
         glbDataUrl,
         bytes: res.bytes,
-        prompt: taskLabel,
+        prompt: cleanTaskLabel || modelTitle,
         operationId,
-        providerLabel,
       };
-      recordMediaTask(projectId, {
-        operationId,
-        kind: "model3d",
-        label: taskLabel,
-        status: "completed",
-        detail: formatBytes(res.bytes),
-        assetProfile,
-        progressPct: 100,
-        providerLabel,
-      });
+      deleteMediaTask(projectId, operationId, "model3d");
       callbacks.loadModelIntoInlineViewport({
         key: "mem:ai3d",
         title: modelTitle,
         glbDataUrl,
         bytes: res.bytes,
-        promptHint: taskLabel,
+        promptHint: cleanTaskLabel || modelTitle,
         operationId,
         metaFallback: meta,
       });
-      shell.showToast("3D 模型已就绪，点击「添加到对话」即可带入对话接入场景", 3000);
+      shell.showToast("新 3D 模型已就绪，点击「用到游戏里」即可接入游戏", 3000);
     } catch (err) {
       if (isCurrent()) {
         const errMsg = err instanceof Error ? err.message : String(err);

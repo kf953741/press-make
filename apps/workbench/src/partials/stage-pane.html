@@ -477,7 +477,6 @@
           <button class="assets-cat-pill" data-assets-cat="all" data-dev-only="true" type="button" role="tab" aria-selected="false">全部素材</button>
         </div>
         <div class="assets-subnav-right">
-          <button class="outline-btn hidden" id="btn-studio3d-blender-toggle" type="button" title="将本地 .blend 文件转换为 .glb">Blender 转换</button>
           <button class="secret-badge media-cap-badge" id="assets-img-cap-badge" type="button" title="查看或配置 AI 生图服务商">
             检测中…
           </button>
@@ -591,72 +590,92 @@
             </button>
           </div>
           <div class="studio3d-shelf-list" id="studio3d-shelf-list" style="display:flex;flex-direction:column;gap:4px;flex:1;min-height:0;overflow-y:auto;">
-            <div class="agent-muted" style="padding:10px 8px;font-size:11.5px;">打开项目后自动扫描 .glb 模型</div>
+            <div class="agent-muted" style="padding:10px 8px;font-size:11.5px;">打开项目后自动扫描 3D 模型</div>
           </div>
-          <button class="studio3d-shelf-item studio3d-shelf-new" id="btn-studio3d-new" type="button">
-            <span>＋ 新建 3D</span>
-          </button>
+          <div class="studio3d-shelf-foot">
+            <button class="studio3d-shelf-item studio3d-shelf-new" id="btn-studio3d-new" type="button">
+              <span>＋ 新建 3D</span>
+            </button>
+            <button class="studio3d-shelf-secondary" id="btn-studio3d-import-local" type="button">导入本地模型</button>
+          </div>
         </aside>
 
         <section class="studio3d-viewport-pane" id="studio3d-viewport-pane">
           <div class="studio3d-viewport-head">
             <div class="studio3d-viewport-info" style="min-width:0;flex:1;">
-              <strong id="studio3d-viewport-title" style="display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">3D 模型预览台</strong>
-              <div class="studio3d-telemetry" id="studio3d-telemetry">选择左侧模型或在下方生成，即时 360° 预览材质与结构</div>
+              <div class="studio3d-title-row">
+                <strong id="studio3d-viewport-title" style="display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">3D 模型预览</strong>
+                <span class="studio3d-size-pill hidden" id="studio3d-size-pill"></span>
+              </div>
+              <div class="studio3d-telemetry" id="studio3d-telemetry">点选左侧模型即可拖拽旋转查看</div>
             </div>
-            <div class="studio3d-viewport-actions" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;pointer-events:auto;">
-              <div class="studio3d-render-seg" role="group" aria-label="3D 渲染模式">
+            <div class="studio3d-viewport-actions" style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;pointer-events:auto;">
+              <div class="studio3d-render-seg" role="group" aria-label="3D 显示模式">
                 <button type="button" class="studio3d-seg-btn active" id="btn-studio3d-solid" aria-pressed="true" disabled>材质</button>
                 <button type="button" class="studio3d-seg-btn" id="btn-studio3d-wire" aria-pressed="false" disabled>线框</button>
               </div>
-              <button class="icon-btn studio3d-tool-icon active" id="btn-studio3d-spin" type="button" title="切换 360° 自动旋转" aria-label="切换 360° 自动旋转" disabled>
+              <button class="icon-btn studio3d-tool-icon" id="btn-studio3d-reset" type="button" title="重置视角" aria-label="重置视角" disabled>
+                <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M3 8a5 5 0 1 1 1.4 3.5" />
+                  <path d="M3 4.8V8h3.2" />
+                </svg>
+              </button>
+              <button class="icon-btn studio3d-tool-icon" id="btn-studio3d-spin" type="button" title="开启 / 关闭自动旋转" aria-label="切换自动旋转" aria-pressed="false" disabled>
                 <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                   <ellipse cx="8" cy="8" rx="6" ry="2.8" />
                   <path d="M11.6 5.9l1.8.8-.8 1.8" />
                   <circle cx="8" cy="8" r="1.3" fill="currentColor" stroke="none" />
                 </svg>
               </button>
-              <button class="icon-btn studio3d-tool-icon" id="btn-studio3d-fullscreen" type="button" title="在大窗口全屏检视器中查看动画与光照" aria-label="放大全屏检视" disabled>
+              <button class="icon-btn studio3d-tool-icon" id="btn-studio3d-fullscreen" type="button" title="全屏查看" aria-label="全屏查看" disabled>
                 <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                   <path d="M2.5 6V2.5H6M10 2.5h3.5V6M13.5 10v3.5H10M6 13.5H2.5V10" />
                 </svg>
               </button>
-              <button class="outline-btn hidden" id="btn-studio3d-replace-local" type="button" title="用本地 .glb 文件替换此槽位模型">替换本地 GLB</button>
-              <button class="primary-btn" id="btn-studio3d-equip" type="button" title="将此 3D 模型路径与说明添加到 AI 对话输入框" disabled>添加到对话</button>
+              <button class="outline-btn hidden" id="btn-studio3d-replace-local" type="button" title="用本地 3D 模型文件替换此模型">替换模型</button>
+              <button class="primary-btn" id="btn-studio3d-equip" type="button" title="将此 3D 模型带入对话并用到游戏里" disabled>用到游戏里</button>
             </div>
           </div>
 
           <div class="studio3d-viewport-canvas-wrap" id="studio3d-viewport-canvas-wrap">
-            <canvas class="studio3d-inline-canvas hidden" id="studio3d-inline-canvas" width="640" height="320" aria-label="嵌入式 360° 3D 模型预览"></canvas>
+            <canvas class="studio3d-inline-canvas hidden" id="studio3d-inline-canvas" width="640" height="320" aria-label="3D 模型交互预览"></canvas>
             <div class="studio3d-viewport-empty" id="studio3d-viewport-empty" style="display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px;text-align:center;padding:24px;">
               <svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" style="opacity:0.55;" aria-hidden="true">
                 <path d="M12 2.8L20 7.2v9.6L12 21.2 4 16.8V7.2L12 2.8z" />
                 <path d="M12 12v9.2M12 12L4 7.2M12 12l8-4.8" />
               </svg>
-              <strong id="studio3d-empty-title" style="font-size:13.5px;">360° WebGL PBR 实时预览台</strong>
-              <span class="agent-muted" id="studio3d-empty-sub">点击左侧模型立即旋转检视，或在下方输入描述 / 选择预设生成新 3D 模型</span>
+              <strong id="studio3d-empty-title" style="font-size:13.5px;">3D 模型预览</strong>
+              <span class="agent-muted" id="studio3d-empty-sub">点选左侧模型即可拖拽旋转查看，或在下方输入描述生成新模型</span>
+            </div>
+            <div class="studio3d-large-guard hidden" id="studio3d-large-guard" role="region" aria-label="大文件预览提示">
+              <div class="studio3d-large-guard-card">
+                <span class="studio3d-large-guard-badge" id="studio3d-large-guard-badge">原始高模文件较大</span>
+                <strong class="studio3d-large-guard-title" id="studio3d-large-guard-title"></strong>
+                <p class="studio3d-large-guard-desc" id="studio3d-large-guard-desc">为避免界面卡顿，已跳过自动 3D 加载。游戏运行时默认使用优化后的轻量模型。</p>
+                <button class="outline-btn studio3d-large-guard-btn" id="btn-studio3d-force-load-large" type="button">仍要加载 3D 预览</button>
+              </div>
             </div>
           </div>
 
-          <!-- Automatic Background Task Queue Strip -->
-          <div class="studio3d-task-strip hidden" id="studio3d-task-strip" role="region" aria-label="后台 3D 生成任务队列"></div>
+          <!-- Active 3D Generation Progress / Ready-to-Import Strip -->
+          <div class="studio3d-task-strip hidden" id="studio3d-task-strip" role="region" aria-label="3D 生成进度"></div>
 
           <!-- Bottom Floating Frosted-Glass Omni-Dock -->
           <div class="studio3d-omni-dock" id="studio3d-omni-dock">
             <div class="studio3d-dock-header" style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
               <div id="studio3d-mode-tabs" class="studio3d-mode-tabs" role="tablist" aria-label="3D 创建模式" style="display:flex;gap:4px;">
-                <button class="filter-pill active" data-studio3d-mode="ai" type="button" role="tab" aria-selected="true">AI 3D</button>
+                <button class="filter-pill active" data-studio3d-mode="ai" type="button" role="tab" aria-selected="true">AI 生成</button>
                 <button class="filter-pill" data-studio3d-mode="procedural" type="button" role="tab" aria-selected="false">免费低模</button>
               </div>
               <span class="agent-muted studio3d-prompt-limit" id="ai-3d-prompt-limit" hidden></span>
             </div>
 
-            <!-- AI High-Detail 3D (Voxa3D / Tripo / Meshy) -->
+            <!-- AI High-Detail 3D -->
             <div id="assets-ai-3d-section">
               <div class="studio3d-prompt-bar" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
-                <input id="ai-3d-prompt-input" class="text-field studio3d-prompt-input" style="flex:1;min-width:180px;" type="text" aria-describedby="ai-3d-prompt-limit" placeholder="描述你想生成的 3D 模型，或拖入参考图…" />
-                <select id="ai-3d-model-select" class="text-field studio3d-model-select" aria-label="3D 服务商" style="width:auto;max-width:210px;">
-                  <option value="">默认（未配置 3D 服务）</option>
+                <input id="ai-3d-prompt-input" class="text-field studio3d-prompt-input" style="flex:1;min-width:160px;" type="text" aria-describedby="ai-3d-prompt-limit" placeholder="描述你想生成的 3D 模型，例如：Q 版胖胖熊、木质宝箱…" />
+                <select id="ai-3d-model-select" class="text-field studio3d-model-select" aria-label="模型样式" style="width:auto;max-width:190px;">
+                  <option value="">带贴图（未配置服务）</option>
                 </select>
                 <button class="primary-btn studio3d-gen-btn" id="btn-ai-3d-generate" type="button">生成 3D</button>
               </div>
@@ -681,17 +700,17 @@
                       </select>
                     </label>
                     <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;align-self:end;padding-bottom:2px;">
-                      <label class="checkbox-inline"><input id="ai-3d-pbr-check" type="checkbox" checked /> PBR 材质贴图</label>
-                      <button class="cap-status-badge" id="ai-3d-cap-badge" type="button" title="查看或配置 AI 3D 服务商">配置 3D 服务</button>
+                      <label class="checkbox-inline"><input id="ai-3d-pbr-check" type="checkbox" checked /> 带表面贴图</label>
+                      <button class="cap-status-badge" id="ai-3d-cap-badge" type="button" title="查看或配置 AI 3D 服务">配置 3D 服务</button>
                     </div>
                   </div>
                   <div class="tts-actions-row" style="margin-top:6px;">
-                    <span class="agent-muted" id="ai-3d-status-hint">支持 Voxa3D、Tripo 与 Meshy；生成后自动在此预览并可一键添加到对话</span>
+                    <span class="agent-muted" id="ai-3d-status-hint">输入描述即可生成 3D 模型，生成后可直接预览并用到游戏里</span>
                   </div>
                   <div class="secret-row" data-dev-only="true" style="margin-top:6px;">
                     <label for="ai-3d-operation-id">任务 ID</label>
                     <input id="ai-3d-operation-id" class="text-field" type="text" maxlength="128" spellcheck="false" />
-                    <button class="outline-btn" id="btn-ai-3d-resume" type="button">读取任务结果</button>
+                    <button class="outline-btn" id="btn-ai-3d-resume" type="button">查询任务</button>
                   </div>
                 </div>
               </details>
@@ -744,9 +763,9 @@
               </div>
             </div>
 
-            <!-- Collapsed Advanced Tools: Blender .blend -> .glb & Custom Output Paths -->
+            <!-- Collapsed Local Model Conversion & Custom Paths -->
             <details class="adv-details" id="studio3d-adv-details" style="margin-top:10px;">
-              <summary>进阶工具：Blender .blend 转换与自定义路径</summary>
+              <summary>导入本地模型与格式转换</summary>
               <div style="padding-top:8px;display:flex;flex-direction:column;gap:8px;">
                 <label class="field-label" data-dev-only="true">
                   <span>自定义程序化 3D 输出路径（.glb，留空自动生成防覆盖唯一路径）</span>
@@ -754,20 +773,20 @@
                 </label>
                 <div class="tts-grid">
                   <label class="field-label">
-                    <span>工作区 .blend 输入路径</span>
+                    <span>本地 .blend 文件路径</span>
                     <input id="blender-input-path" class="text-field" type="text" placeholder="assets/models/hero.blend" />
                   </label>
                   <label class="field-label">
-                    <span>输出 .glb 路径</span>
+                    <span>导出 .glb 路径</span>
                     <div class="secret-row">
                       <input id="blender-output-path" class="text-field" type="text" placeholder="assets/models/hero.glb" />
-                      <button class="outline-btn" id="btn-blender-convert" type="button">转换 .glb</button>
+                      <button class="outline-btn" id="btn-blender-convert" type="button">转为 .glb</button>
                     </div>
                   </label>
                 </div>
                 <div class="tts-actions-row">
-                  <span class="agent-muted" id="blender-status-hint" role="status">调用本机 Blender 4.0+ CLI 将 .blend 转为离线 .glb</span>
-                  <button class="outline-btn" id="btn-blender-probe" type="button">检测 Blender</button>
+                  <span class="agent-muted" id="blender-status-hint" role="status">将本地 .blend 模型转换为游戏可直接使用的 .glb 文件</span>
+                  <button class="outline-btn" id="btn-blender-probe" type="button">检测转换环境</button>
                 </div>
               </div>
             </details>

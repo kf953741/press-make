@@ -281,34 +281,38 @@
   <div class="modal-card lan-modal-card" role="dialog" aria-modal="true" aria-labelledby="lan-modal-title">
     <div class="modal-head">
       <div>
-        <h3 id="lan-modal-title">手机扫码试玩（同一局域网）</h3>
-        <p class="modal-sub" id="lan-meta-label">同一局域网下的手机或平板扫码即可只读试玩 · 30 分钟后自动过期停服</p>
+        <h3 id="lan-modal-title">手机扫码试玩</h3>
+        <p class="modal-sub" id="lan-meta-label">手机连同一个 Wi-Fi，微信或相机扫码即可试玩</p>
       </div>
       <button class="icon-btn" id="btn-close-lan-modal" type="button" title="关闭">×</button>
     </div>
     <div class="modal-body lan-modal-body">
-      <p class="agent-muted" id="lan-status-text">正在启动同一局域网预览服务…</p>
-      <div class="lan-scope-note" id="lan-scope-note">仅限同一局域网（Wi-Fi / 内网）访问 · 一次性只读令牌 · 30 分钟自动过期</div>
+      <p class="agent-muted lan-status-text" id="lan-status-text">正在准备扫码试玩链接…</p>
       <div class="lan-qr-card hidden" id="lan-qr-card">
-        <img id="lan-qr-img" alt="局域网手机扫码试玩二维码" />
+        <img id="lan-qr-img" alt="手机扫码试玩二维码" />
       </div>
       <div class="lan-url-controls hidden" id="lan-url-controls">
-        <label class="field-label hidden" id="lan-url-select-wrap">
-          <span>检测到多个局域网地址（切换网卡）</span>
-          <select id="lan-url-select" class="text-field"></select>
-        </label>
-        <div class="secret-row">
-          <input id="lan-url-input" class="text-field lan-url-input" type="text" readonly />
-          <button class="outline-btn" id="btn-lan-copy-url" type="button">复制链接</button>
+        <input id="lan-url-input" class="hidden" type="text" readonly aria-hidden="true" tabindex="-1" />
+        <div class="lan-primary-actions">
+          <button class="primary-btn lan-copy-btn" id="btn-lan-copy-url" type="button">复制链接</button>
         </div>
-        <p class="agent-muted hidden" id="lan-alt-ip-hint"></p>
+        <details class="lan-alt-details hidden" id="lan-alt-ip-details">
+          <summary class="lan-alt-summary" id="lan-alt-ip-summary">扫码打不开？切换网络地址</summary>
+          <div class="lan-alt-panel">
+            <label class="field-label lan-alt-select-label" id="lan-url-select-wrap">
+              <span>选择本机局域网地址</span>
+              <select id="lan-url-select" class="text-field"></select>
+            </label>
+            <p class="agent-muted hidden" id="lan-alt-ip-hint"></p>
+          </div>
+        </details>
       </div>
     </div>
-    <div class="modal-foot">
-      <span class="agent-muted">仅向同一局域网开放当前版本，点击停止服务将立即关闭端口</span>
-      <div style="display:flex;gap:8px;">
-        <button class="outline-btn" id="btn-lan-close-keep" type="button">后台保持运行</button>
-        <button class="primary-btn" id="btn-lan-stop" type="button">停止局域网服务</button>
+    <div class="modal-foot lan-modal-foot">
+      <span class="agent-muted" id="lan-foot-status">30 分钟后自动关闭</span>
+      <div class="lan-foot-actions">
+        <button class="outline-btn" id="btn-lan-close-keep" type="button">后台保持</button>
+        <button class="outline-btn lan-stop-btn" id="btn-lan-stop" type="button">停止分享</button>
       </div>
     </div>
   </div>
@@ -419,7 +423,7 @@
               <option value="warm">暖色日光</option>
               <option value="neutral">中性棚光</option>
             </select>
-            <button class="outline-btn active" id="btn-lightbox-glb-spin" type="button">自动旋转</button>
+            <button class="outline-btn" id="btn-lightbox-glb-spin" type="button">自动旋转</button>
             <button class="outline-btn" id="btn-lightbox-glb-wire" type="button">线框模式</button>
             <button class="outline-btn" id="btn-lightbox-glb-reset" type="button">重置视角</button>
           </div>

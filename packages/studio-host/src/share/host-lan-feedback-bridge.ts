@@ -430,13 +430,16 @@ export async function startHostLanFeedbackPreview(
     (ip) => `http://${ip}:${handle.port}/s/${handle.sessionToken}/?${queryString}`,
   );
   const url = allUrls[0]!;
-  let qrSvg: string;
+  const qrSvgByUrl: Record<string, string> = {};
   try {
-    qrSvg = renderSVG(url, { ecc: "M", border: 2 });
+    for (const candidateUrl of allUrls) {
+      qrSvgByUrl[candidateUrl] = renderSVG(candidateUrl, { ecc: "M", border: 2 });
+    }
   } catch (error) {
     await handle.close();
     throw error;
   }
+  const qrSvg = qrSvgByUrl[url]!;
 
   const info: LanPreviewSessionInfo = {
     active: true,
@@ -449,6 +452,7 @@ export async function startHostLanFeedbackPreview(
     seed: input.seed,
     sceneId: input.sceneId,
     qrSvg,
+    qrSvgByUrl,
     expiresAt: handle.expiresAt,
   };
 

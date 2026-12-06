@@ -21,6 +21,11 @@ import { createLightboxAndArtBibleController } from "./workshop/lightbox-and-art
 import { createMediaTasksAndAiGenController } from "./workshop/media-tasks-and-ai-gen.js";
 import { createStudio3dStageController } from "./workshop/studio3d-stage.js";
 import {
+  formatPlain3dModelOptionLabels,
+  partitionStudio3dFiles,
+  pickDefaultStudio3dSelection,
+} from "./workshop/studio3d-models.js";
+import {
   formatAudioDuration,
   formatSlotImageErrorZh,
   isVisualSlotKind,
@@ -56,9 +61,12 @@ export function createAssetsWorkshop(context: AssetsWorkshopContext) {
     audioStudioMode: "sfx",
     workspaceHasGlb: null,
     workspaceGlbFiles: [],
+    workspaceRawGlbFiles: [],
     workspaceAudioFiles: [],
     studio3dSelectedKey: null,
     studio3dActiveModel: null,
+    studio3dRawBackupsExpanded: false,
+    studio3dLargeGuardFile: null,
     studio3dLoadSeq: 0,
     audioStageSelectedKey: null,
     audioStageItem: null,
@@ -110,6 +118,7 @@ export function createAssetsWorkshop(context: AssetsWorkshopContext) {
   function collectExistingWorkspacePaths(): Set<string> {
     const out = new Set<string>();
     for (const f of localState.workspaceGlbFiles) out.add(f.path.replace(/^\.?\//, ""));
+    for (const f of localState.workspaceRawGlbFiles) out.add(f.path.replace(/^\.?\//, ""));
     for (const f of localState.workspaceAudioFiles) out.add(f.path.replace(/^\.?\//, ""));
     for (const f of localState.workspaceImages) out.add(f.path.replace(/^\.?\//, ""));
     for (const slot of projectState.snapshot?.assetsManifest?.slots ?? []) {
@@ -157,6 +166,7 @@ export function createAssetsWorkshop(context: AssetsWorkshopContext) {
   });
 
   const mediaTasks = createMediaTasksAndAiGenController(context, localState, {
+    collectExistingWorkspacePaths,
     loadModelIntoInlineViewport: (model) => studio3dStage.loadModelIntoInlineViewport(model),
     loadAudioIntoWaveformStage: (item, opts) => audioStage.loadAudioIntoWaveformStage(item, opts),
     renderStudio3dShelf: () => studio3dStage.renderStudio3dShelf(),
@@ -296,7 +306,7 @@ export function createAssetsWorkshop(context: AssetsWorkshopContext) {
         ? `当前模型：${activeSpeechModel.providerName} · ${activeSpeechModel.displayName}（支持 WAV / MP3 试听与导入）`
         : "先连接一个支持配音的服务商，即可生成游戏旁白与角色台词";
 
-    // AI 3D capability status & provider/mode selector
+    // AI 3D capability status & plain-language style selector
     const model3dModels = caps.availableModels.model3d;
     if (localState.ai3dModelOverride) {
       const ref = decodeMediaModelRef(localState.ai3dModelOverride);
@@ -304,27 +314,23 @@ export function createAssetsWorkshop(context: AssetsWorkshopContext) {
         localState.ai3dModelOverride = "";
       }
     }
-    const normalizeVoxaProviderName = (providerName: string): string =>
-      providerName.replace(/\s*\(MCP\)\s*/gi, "").replace(/^Voxa\s+3D$/i, "Voxa3D").trim();
-    const formatShort3dLabel = (providerName: string, displayName: string): string => {
-      const shortProv = normalizeVoxaProviderName(providerName);
-      const shortDisp = displayName
-        .replace(/^高精\s*PBR\s*贴图$/, "高精 PBR")
-        .replace(/^低模\s*PBR\s*贴图$/, "低模 PBR")
-        .trim();
-      return `${shortProv} · ${shortDisp}`;
-    };
+    const plainLabels = formatPlain3dModelOptionLabels(model3dModels);
     const resolved3d = caps.resolvedDefaults.model3d ?? model3dModels[0] ?? null;
     const default3dOpt = document.createElement("option");
     default3dOpt.value = "";
-    default3dOpt.textContent = resolved3d
-      ? formatShort3dLabel(resolved3d.providerName, resolved3d.displayName)
+    const resolvedLabel = resolved3d
+      ? plainLabels.get(`${resolved3d.providerId}::${resolved3d.modelId}`) ?? "带贴图（推荐）"
+      : "";
+    default3dOpt.textContent = resolvedLabel
+      ? `默认 · ${resolvedLabel}`
       : "未配置 3D 服务";
     const model3dOpts: HTMLOptionElement[] = [default3dOpt];
     for (const m of model3dModels) {
       const opt = document.createElement("option");
       opt.value = encodeMediaModelRef({ providerId: m.providerId, modelId: m.modelId });
-      opt.textContent = formatShort3dLabel(m.providerName, m.displayName);
+      opt.dataset.providerId = m.providerId;
+      opt.dataset.modelId = m.modelId;
+      opt.textContent = plainLabels.get(`${m.providerId}::${m.modelId}`) ?? "带贴图模型";
       model3dOpts.push(opt);
     }
     dom.ai3dModelSelect.replaceChildren(...model3dOpts);
@@ -333,11 +339,13 @@ export function createAssetsWorkshop(context: AssetsWorkshopContext) {
     dom.ai3dModelSelect.disabled = model3dModels.length === 0 || localState.ai3dBusy;
 
     if (caps.model3dAvailable && resolved3d) {
-      dom.ai3dCapBadge.textContent = `默认 3D · ${normalizeVoxaProviderName(resolved3d.providerName)} / ${resolved3d.displayName}`;
+      dom.ai3dCapBadge.textContent = "3D 服务已连接";
+      dom.ai3dCapBadge.title = `当前在设置中配置的 3D 服务：${resolved3d.providerName} / ${resolved3d.displayName}`;
       dom.ai3dCapBadge.classList.add("saved");
       dom.ai3dCapBadge.classList.remove("warn");
     } else {
       dom.ai3dCapBadge.textContent = "配置 3D 服务";
+      dom.ai3dCapBadge.title = "点击前往服务商设置连接 3D 模型生成服务";
       dom.ai3dCapBadge.classList.remove("saved");
       dom.ai3dCapBadge.classList.add("warn");
     }
@@ -378,13 +386,13 @@ export function createAssetsWorkshop(context: AssetsWorkshopContext) {
     const showLibrary = cat === "all" || cat === "library";
 
     dom.assetsImgCapBadge.classList.toggle("hidden", !showVisual);
-    const btnBlenderToggle = document.getElementById("btn-studio3d-blender-toggle");
-    btnBlenderToggle?.classList.toggle("hidden", !showModel3d);
     dom.assetsVisualSection.classList.toggle("hidden", !showVisual);
     dom.assetsArtBibleSection.classList.toggle("hidden", !showVisual);
 
     const studio3dShell = document.getElementById("studio3d-shell");
     studio3dShell?.classList.toggle("hidden", !showModel3d);
+    const shouldRender3d = showModel3d && shellState.activeTab === "assets";
+    studio3dStage.setInlineViewerPaused(!shouldRender3d);
     if (showModel3d) {
       studio3dStage.applyStudio3dDockMode();
       const dockOptions = document.getElementById("studio3d-dock-options");
@@ -809,7 +817,9 @@ export function createAssetsWorkshop(context: AssetsWorkshopContext) {
     localState.mediaLoadSeq++;
     localState.workspaceImages = [];
     localState.workspaceGlbFiles = [];
+    localState.workspaceRawGlbFiles = [];
     localState.workspaceAudioFiles = [];
+    localState.studio3dLargeGuardFile = null;
     localState.mediaPreviewCache.clear();
     localState.pixelArtCheckSeq++;
     localState.pixelArtCheckingPath = null;
@@ -825,7 +835,9 @@ export function createAssetsWorkshop(context: AssetsWorkshopContext) {
     if (!snap || projectState.projectSwitching || shell.isSyncPendingSnapshot(snap)) {
       localState.workspaceImages = [];
       localState.workspaceGlbFiles = [];
+      localState.workspaceRawGlbFiles = [];
       localState.workspaceAudioFiles = [];
+      localState.studio3dLargeGuardFile = null;
       studio3dStage.renderStudio3dShelf();
       audioStage.renderAudioStudioShelf();
       showWorkspaceMediaMessage(dom.workspaceMediaList, "打开项目后将自动扫描音频资产。");
@@ -838,27 +850,29 @@ export function createAssetsWorkshop(context: AssetsWorkshopContext) {
         projectSessionId: snap.projectSessionId,
       });
       if (!isCurrent()) return;
-      const glbFiles = files.filter((f) => f.kind === "model3d" && /\.glb$/i.test(f.path));
+      const { gameModels, rawSourceModels } = partitionStudio3dFiles(files, snap.assetsManifest?.slots);
       const audioFiles = files.filter((f) => f.kind === "audio");
-      localState.workspaceHasGlb = glbFiles.length > 0;
-      localState.workspaceGlbFiles = glbFiles;
+      localState.workspaceHasGlb = gameModels.length + rawSourceModels.length > 0;
+      localState.workspaceGlbFiles = gameModels;
+      localState.workspaceRawGlbFiles = rawSourceModels;
       localState.workspaceAudioFiles = audioFiles;
       localState.workspaceImages = files.filter(
         (f) => f.kind === "image" && /\.(png|jpg|jpeg|webp)$/i.test(f.path),
       );
       renderAssetsPanel();
 
-      if (glbFiles.length > 0) {
-        const selectedFile =
-          localState.studio3dSelectedKey?.startsWith("file:")
-            ? glbFiles.find((f) => `file:${f.path}` === localState.studio3dSelectedKey)
-            : null;
-        if (selectedFile) {
-          void studio3dStage.selectWorkspaceGlbFile(selectedFile);
-        } else if (!localState.studio3dActiveModel && localState.studio3dSelectedKey !== "__new__") {
-          void studio3dStage.selectWorkspaceGlbFile(glbFiles[0]!);
-        }
-      } else if (localState.studio3dSelectedKey?.startsWith("file:")) {
+      const autoSelectFile = pickDefaultStudio3dSelection({
+        gameModels,
+        currentSelectedKey: localState.studio3dSelectedKey,
+        hasActiveModel: Boolean(localState.studio3dActiveModel || localState.studio3dLargeGuardFile),
+      });
+      if (autoSelectFile) {
+        void studio3dStage.selectWorkspaceGlbFile(autoSelectFile);
+      } else if (
+        gameModels.length === 0 &&
+        localState.studio3dSelectedKey?.startsWith("file:") &&
+        !rawSourceModels.some((f) => `file:${f.path}` === localState.studio3dSelectedKey)
+      ) {
         localState.studio3dSelectedKey = null;
         studio3dStage.clearInlineStudio3dViewport();
       }
@@ -882,7 +896,7 @@ export function createAssetsWorkshop(context: AssetsWorkshopContext) {
       const slotLabelByPath = new Map(
         (snap.assetsManifest?.slots ?? []).map((s) => [s.adoptedPath.replace(/^\.?\//, ""), s.label]),
       );
-      const mediaFiles = [...audioFiles, ...glbFiles];
+      const mediaFiles = [...audioFiles, ...gameModels];
       if (mediaFiles.length === 0) {
         showWorkspaceMediaMessage(dom.workspaceMediaList, "当前项目暂无 .wav/.ogg/.mp3 音效或音频文件。");
         return;
@@ -1379,21 +1393,21 @@ export function createAssetsWorkshop(context: AssetsWorkshopContext) {
     document.getElementById("btn-studio3d-wire")?.addEventListener("click", () => {
       studio3dStage.setInlineWireframe(true);
     });
-    const btnBlenderToggle = document.getElementById("btn-studio3d-blender-toggle");
+    document.getElementById("btn-studio3d-reset")?.addEventListener("click", () => {
+      studio3dStage.resetInlineView();
+    });
+    document.getElementById("btn-studio3d-force-load-large")?.addEventListener("click", () => {
+      void studio3dStage.forceLoadLargeGuardFile();
+    });
+    const btnImportLocal3d = document.getElementById("btn-studio3d-import-local");
     const studio3dAdvDetails = document.getElementById("studio3d-adv-details");
-    btnBlenderToggle?.addEventListener("click", () => {
+    btnImportLocal3d?.addEventListener("click", () => {
       if (studio3dAdvDetails instanceof HTMLDetailsElement) {
         studio3dAdvDetails.open = !studio3dAdvDetails.open;
-        btnBlenderToggle.classList.toggle("active", studio3dAdvDetails.open);
         if (studio3dAdvDetails.open) {
           studio3dAdvDetails.scrollIntoView({ behavior: "smooth", block: "nearest" });
           dom.blenderInputPath.focus();
         }
-      }
-    });
-    studio3dAdvDetails?.addEventListener("toggle", () => {
-      if (studio3dAdvDetails instanceof HTMLDetailsElement) {
-        btnBlenderToggle?.classList.toggle("active", studio3dAdvDetails.open);
       }
     });
     document.getElementById("btn-studio3d-spin")?.addEventListener("click", () => {
@@ -1570,6 +1584,8 @@ export function createAssetsWorkshop(context: AssetsWorkshopContext) {
     localState.prop3dLastPreview = null;
     localState.ai3dLastPreview = null;
     localState.studio3dSelectedKey = null;
+    localState.studio3dRawBackupsExpanded = false;
+    localState.studio3dLargeGuardFile = null;
     localState.audioStageSelectedKey = null;
     localState.sfxLastPreview = null;
     localState.aiAudioLastPreview = null;
@@ -1622,8 +1638,16 @@ export function createAssetsWorkshop(context: AssetsWorkshopContext) {
     localState.assetsCategory = "visual";
   }
 
+  function setTabActive(active: boolean): void {
+    const showModel3d =
+      active &&
+      (localState.assetsCategory === "model3d" || localState.assetsCategory === "all");
+    studio3dStage.setInlineViewerPaused(!showModel3d);
+  }
+
   return {
     selectVisualCategory,
+    setTabActive,
     refreshOpenSlotDrawer,
     invalidateImageCandidates,
     syncArtBibleSnapshot: lightboxAndArtBible.syncArtBibleSnapshot,

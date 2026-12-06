@@ -1,6 +1,5 @@
 import { renameSync } from "node:fs";
 import { lstat, readFile, realpath, rm, writeFile } from "node:fs/promises";
-import os from "node:os";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import type {
@@ -90,31 +89,11 @@ export function deriveProjectPreviewPort(projectId: string): number {
   return 41000 + (num % 18000);
 }
 
-export function lanIpv4Priority(ip: string): number {
-  if (ip.startsWith("192.168.")) return 0;
-  if (ip.startsWith("10.")) return 1;
-  const parts = ip.split(".").map((n) => Number.parseInt(n, 10));
-  if (parts[0] === 172 && parts[1] !== undefined && parts[1] >= 16 && parts[1] <= 31) return 2;
-  if (!ip.startsWith("169.254.")) return 3;
-  return 4;
-}
-
-export function detectLanIpv4Addresses(): string[] {
-  const ifaces = os.networkInterfaces();
-  const candidates: string[] = [];
-  for (const entries of Object.values(ifaces)) {
-    if (!entries) continue;
-    for (const entry of entries) {
-      const fam = String(entry.family);
-      if ((fam === "IPv4" || fam === "4") && !entry.internal && entry.address) {
-        candidates.push(entry.address);
-      }
-    }
-  }
-  const unique = [...new Set(candidates)];
-  unique.sort((a, b) => lanIpv4Priority(a) - lanIpv4Priority(b) || a.localeCompare(b));
-  return unique;
-}
+export {
+  detectLanIpv4Addresses,
+  detectLanIpv4AddressesAsync,
+  lanIpv4Priority,
+} from "../share/lan-network.js";
 
 export async function renameProjectOp(
   host: StudioHostOpsContext,

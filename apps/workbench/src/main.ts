@@ -477,6 +477,7 @@ function startWorkbench(): void {
     dom.stagePane.dataset.activeTab = tab;
     syncTopbarTabChrome();
     if (controllersReady) {
+      assets.setTabActive(tab === "assets");
       if (tab === "assets") {
         preview.setPickMode(false);
       }

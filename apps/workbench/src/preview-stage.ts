@@ -51,6 +51,26 @@ export function formatQrSvgDataUrl(qrSvg: string): string {
   return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(qrSvg)}`;
 }
 
+export function extractLanHostLabel(rawUrl: string): string {
+  try {
+    const parsed = new URL(rawUrl);
+    return parsed.hostname || rawUrl;
+  } catch {
+    return rawUrl;
+  }
+}
+
+export function resolveLanQrSvgForUrl(
+  info: { url: string; qrSvg: string; qrSvgByUrl?: Record<string, string> },
+  targetUrl: string,
+): string {
+  const mapped = info.qrSvgByUrl?.[targetUrl];
+  if (typeof mapped === "string" && mapped.trim().length > 0) {
+    return mapped;
+  }
+  return info.qrSvg;
+}
+
 interface DeferredAbCommit {
   reqSeq: number;
   revA: number;
@@ -1018,44 +1038,70 @@ export function createPreviewStage(context: PreviewStageContext) {
     }
   }
 
+  let lanCopyFeedbackTimer: number | null = null;
+
+  function applyLanModalSelectedUrl(pickedUrl: string, showSwitchHint: boolean): void {
+    const info = stageState.lanPreview;
+    if (!info || !info.active) return;
+    const nextQrSvg = resolveLanQrSvgForUrl(info, pickedUrl);
+    dom.lanUrlInput.value = pickedUrl;
+    dom.lanQrImg.src = formatQrSvgDataUrl(nextQrSvg);
+    dom.lanQrImg.dataset.qrUrl = pickedUrl;
+    if (showSwitchHint) {
+      dom.lanAltIpHint.textContent = `已切换到 ${extractLanHostLabel(pickedUrl)}，上方二维码已同步更新`;
+      dom.lanAltIpHint.classList.remove("hidden");
+    } else {
+      dom.lanAltIpHint.textContent = "";
+      dom.lanAltIpHint.classList.add("hidden");
+    }
+  }
+
   function renderLanPreviewModal(): void {
     const info = stageState.lanPreview;
+    if (lanCopyFeedbackTimer !== null) {
+      window.clearTimeout(lanCopyFeedbackTimer);
+      lanCopyFeedbackTimer = null;
+    }
+    dom.btnLanCopyUrl.textContent = "复制链接";
+    dom.btnLanCopyUrl.classList.remove("is-copied");
+    dom.lanMetaLabel.textContent = "手机连同一个 Wi-Fi，微信或相机扫码即可试玩";
+    dom.lanFootStatus.textContent = "30 分钟后自动关闭";
     if (!info || !info.active) {
       dom.lanQrCard.classList.add("hidden");
       dom.lanUrlControls.classList.add("hidden");
+      dom.lanAltIpDetails.classList.add("hidden");
+      dom.lanAltIpDetails.open = false;
       dom.lanQrImg.removeAttribute("src");
+      delete dom.lanQrImg.dataset.qrUrl;
       return;
     }
-    const revTxt = info.revision !== null ? `v${info.revision}` : "草稿";
-    const expLabel = info.expiresAt
-      ? ` · ${new Date(info.expiresAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })} 自动过期`
-      : "";
-    dom.lanMetaLabel.textContent = `当前共享：${revTxt} · seed=${info.seed} · 场景 ${info.sceneId}${expLabel}`;
-    dom.lanStatusText.textContent = "已启用一次性会话令牌，同一局域网下的手机或平板扫码即可只读试玩（30 分钟后自动停服）";
-    dom.lanQrImg.src = formatQrSvgDataUrl(info.qrSvg);
+    dom.lanStatusText.classList.add("hidden");
+    dom.lanStatusText.textContent = "";
     dom.lanQrCard.classList.remove("hidden");
     dom.lanUrlControls.classList.remove("hidden");
 
     const urls = info.allUrls.length > 0 ? info.allUrls : [info.url];
     dom.lanUrlSelect.replaceChildren();
-    for (const u of urls) {
+    for (let i = 0; i < urls.length; i++) {
+      const u = urls[i]!;
       const opt = document.createElement("option");
       opt.value = u;
-      opt.textContent = u === info.url ? `${u}（主推荐）` : u;
+      const hostLabel = extractLanHostLabel(u);
+      opt.textContent = i === 0 ? `${hostLabel}（推荐）` : hostLabel;
       dom.lanUrlSelect.appendChild(opt);
     }
     dom.lanUrlSelect.value = info.url;
+    dom.lanAltIpDetails.open = false;
+    dom.lanAltIpDetails.classList.toggle("hidden", urls.length <= 1);
     dom.lanUrlSelectWrap.classList.toggle("hidden", urls.length <= 1);
-    dom.lanUrlInput.value = info.url;
-    dom.lanAltIpHint.classList.add("hidden");
-    dom.lanAltIpHint.textContent = "";
+    applyLanModalSelectedUrl(info.url, false);
   }
 
   async function openLanPreviewModal(): Promise<void> {
     const snap = projectState.snapshot;
     if (!snap) return;
     if (typeof desktop.startLanPreview !== "function") {
-      shell.showToast("当前宿主暂不支持局域网扫码试玩");
+      shell.showToast("当前宿主暂不支持手机扫码试玩");
       return;
     }
     const origSessionId = snap.projectSessionId;
@@ -1066,9 +1112,13 @@ export function createPreviewStage(context: PreviewStageContext) {
       !projectState.projectSwitching;
     dom.lanPreviewModal.classList.add("open");
     dom.lanPreviewModal.setAttribute("aria-hidden", "false");
-    dom.lanStatusText.textContent = "正在启动局域网预览服务并生成二维码…";
+    dom.lanMetaLabel.textContent = "手机连同一个 Wi-Fi，微信或相机扫码即可试玩";
+    dom.lanStatusText.textContent = "正在准备扫码试玩链接…";
+    dom.lanStatusText.classList.remove("hidden");
     dom.lanQrCard.classList.add("hidden");
     dom.lanUrlControls.classList.add("hidden");
+    dom.lanAltIpDetails.classList.add("hidden");
+    dom.lanAltIpDetails.open = false;
 
     try {
       const cur = stage.getCurrentPreview();
@@ -1095,7 +1145,8 @@ export function createPreviewStage(context: PreviewStageContext) {
     } catch (err) {
       if (!isCurrent()) return;
       stageState.lanPreview = null;
-      dom.lanStatusText.textContent = `启动局域网预览失败：${err instanceof Error ? err.message : String(err)}`;
+      dom.lanStatusText.textContent = `启动扫码试玩失败：${err instanceof Error ? err.message : String(err)}`;
+      dom.lanStatusText.classList.remove("hidden");
       shell.updateStatusChrome();
     }
   }
@@ -2078,22 +2129,25 @@ export function createPreviewStage(context: PreviewStageContext) {
     dom.btnLanStop.addEventListener("click", () => void stopLanPreviewSession());
     dom.lanUrlSelect.addEventListener("change", () => {
       const pickedUrl = dom.lanUrlSelect.value;
-      dom.lanUrlInput.value = pickedUrl;
-      const isPrimary = !stageState.lanPreview || pickedUrl === stageState.lanPreview.url;
-      dom.lanAltIpHint.classList.toggle("hidden", isPrimary);
-      if (!isPrimary) {
-        dom.lanAltIpHint.textContent = "已切换备选局域网地址：上方二维码对应主推荐 IP，可点右侧「复制链接」发送到手机打开。";
-      }
+      if (!pickedUrl) return;
+      applyLanModalSelectedUrl(pickedUrl, true);
     });
     dom.btnLanCopyUrl.addEventListener("click", async () => {
       const text = dom.lanUrlInput.value.trim();
       if (!text) return;
       try {
         await shell.writeClipboardText(text);
-        shell.showToast("已复制局域网试玩链接");
+        dom.btnLanCopyUrl.textContent = "已复制 ✓";
+        dom.btnLanCopyUrl.classList.add("is-copied");
+        if (lanCopyFeedbackTimer !== null) window.clearTimeout(lanCopyFeedbackTimer);
+        lanCopyFeedbackTimer = window.setTimeout(() => {
+          lanCopyFeedbackTimer = null;
+          dom.btnLanCopyUrl.textContent = "复制链接";
+          dom.btnLanCopyUrl.classList.remove("is-copied");
+        }, 1800);
+        shell.showToast("已复制试玩链接");
       } catch {
-        dom.lanUrlInput.select();
-        shell.showToast("请按 Cmd/Ctrl+C 复制链接");
+        shell.showToast("复制失败，请检查剪贴板权限");
       }
     });
     // Live Runtime Console / JS Error Drawer

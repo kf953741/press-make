@@ -180,10 +180,10 @@ export function createLightboxAndArtBibleController(
     dom.assetLightboxModal.classList.add("open");
     dom.assetLightboxModal.setAttribute("aria-hidden", "false");
     if (glbViewer) {
-      glbViewer.setAutoSpin(true);
+      glbViewer.setAutoSpin(false);
       glbViewer.setWireframe(false);
       glbViewer.setLightingPreset("studio");
-      dom.btnLightboxGlbSpin.classList.add("active");
+      dom.btnLightboxGlbSpin.classList.remove("active");
       dom.btnLightboxGlbWire.classList.remove("active");
       void glbViewer.loadGlbDataUrl(glbDataUrl);
     }

@@ -2131,13 +2131,12 @@ export function createTurnController(context: TurnControllerContext) {
         : notice.kind === "speech" ? "语音"
         : notice.kind === "music" ? "背景音乐"
         : "音效";
-      const target = notice.outputPath ? ` (${notice.outputPath})` : "";
       if (notice.outcome === "completed") {
-        shell.showToast(`后台${kindLabel}已就绪${target}，可在对话或素材工坊直接取用`);
+        shell.showToast(`新${kindLabel}已生成好，可在素材页查看并使用`);
       } else if (notice.outcome === "failed") {
-        shell.showToast(`后台${kindLabel}生成失败${target}${notice.errorMessage ? `：${notice.errorMessage}` : ""}`);
+        shell.showToast(`${kindLabel}生成未完成${notice.errorMessage ? `：${notice.errorMessage}` : ""}`);
       } else {
-        shell.showToast(`后台${kindLabel}状态待核对${target}（ID: ${notice.operationId.slice(0, 12)}）`);
+        shell.showToast(`${kindLabel}状态待确认，稍后可在素材页查看`);
       }
     });
     desktop.onStudioEvent((seqEv) => {
