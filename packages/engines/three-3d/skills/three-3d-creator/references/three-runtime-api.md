@@ -16,7 +16,8 @@ createOriginalThreeGame<
 >(options: OriginalThreeGameOptions<TConfig>): OriginalThreeGameHandle<TConfig>
 ```
 
-- Pass `title` and the optional `container`, `lookSpec`, `config`, `shellOptions`, or `touchActions` in the options object. Pass `src/look-spec.json` as `lookSpec` for the shell's live `world-art-recipe` control when using the built-in loop.
+- Pass `title` and the optional `container`, `lookSpec`, `config`, `shellOptions`, `touchActions`, `audioTelemetry`, `onCleanCoverToggle`, or `cleanCoverHudElements`. Pass `src/look-spec.json` as `lookSpec` for the shell's live `world-art-recipe` control, and set `shellOptions: { lightingPreset: "arena-crisp" | "hero-daylight" | "twilight-clash" }` for calibrated 3-point arena lighting without stacking duplicate light rigs.
+- `createOriginalThreeGame` natively handles the `pressmake:capture-clean-cover` / `:ready` / `:restore` clean-cover handshake (hiding `.pm-orig-hud`, `cleanCoverHudElements()`, and any mounted `createWorldHudOverlay` with a 2500ms restore watchdog). Pass `audioTelemetry: () => combatJuice.getAudioTelemetry()` to auto-merge the 6 standard audio metrics into snapshots.
 - Use `onInit(ctx)` to create the scene, `onReset(ctx, seed)` to reset simulation and entities from the seed or `ctx.rng()`, and `onFixedStep(ctx, dt, elapsed)` for physics, AI, timers and gameplay transforms at 60 Hz. `onFrame(ctx, dt, elapsed)` handles camera and presentation updates.
 - `getState(ctx)` can return metrics, recent events and objects. `onTuningChange(values, changedKeys)` receives live tuning edits. Read local tuning values through `ctx.tuning`.
 - `markStageSelectable(object, { objectId, kind, label })` is exported from the package root and returns the tagged object.
@@ -101,14 +102,28 @@ createCraftJuiceController(options?: CraftJuiceControllerOptions): CraftJuiceCon
 
 `CraftMaterialHandle.applyRecipe(recipeOrFamily)` updates an existing craft material.
 
-## 6. Combat Juice & Arena Lighting (`/combat-juice`, `/render-pipeline`)
+## 6. Combat Juice, Arena Lighting, Skill Indicators, World HUD & Static Batching
+
+Import from `/combat-juice`, `/render-pipeline`, `/skill-indicators`, `/world-hud-overlay`, `/scene-dressing`, and `/camera`:
 
 ```ts
 createCombatJuicePack(options?: CombatJuicePackOptions): CombatJuicePack
-// methods: triggerSwing, triggerHit, triggerSkill, triggerKill, emitFloatingFeedback, stepFixed, step, unlockAudio, setMuted, setReducedMotion, dispose
+// methods: triggerSwing, triggerHit, triggerSkill, triggerKill, emitFloatingFeedback, getActiveFloatingFeedback, getAudioTelemetry, stepFixed, step, unlockAudio, setMuted, setReducedMotion, dispose
+
+createGroundSkillIndicators(scene: THREE.Scene, opts?: GroundSkillIndicatorsOptions): GroundSkillIndicatorsHandle
+// methods: showLine, hideLine, showCircle, hideCircle, showCone, hideCone, setRangeRing, removeRangeRing, spawnClickRipple, update, clear, dispose
+
+createWorldHudOverlay(container: HTMLElement | null, camera: THREE.Camera, opts?: WorldHudOverlayOptions): WorldHudOverlayHandle
+// safe DOM (no innerHTML): setHealthBar, syncHealthBars, syncFloatingFeedback, spawnFloatingText, setCleanCoverHidden, update, clear, dispose
+
+mergeStaticProps(inputs: readonly StaticPropMergeInput[], opts?: MergeStaticPropsOptions): MergedStaticPropsResult
+// merges geometries/entries/meshes into 1 indexed BufferGeometry + optional Mesh (prevents PRIMITIVE_DRESSING_SPAM)
+
+createTopDownCamera(camera: THREE.PerspectiveCamera, opts?: TopDownCameraOptions): TopDownCamera
+// setDistance(next, { immediate: true }) and reset(target, { distance }) snap lens distance cleanly without cold-start drift
 
 createArenaLightingRig(scene: THREE.Scene, opts?: ArenaLightingRigOptions): ArenaLightingRigHandle
-// presets: "arena-crisp" | "hero-daylight" | "twilight-clash"
+// presets: "arena-crisp" | "hero-daylight" | "twilight-clash" (prefer shellOptions.lightingPreset when using createOriginalThreeGame)
 createContactShadowPool(scene: THREE.Scene, opts?: ContactShadowPoolOptions): ContactShadowPoolHandle
 createGroundingContactShadow(opts?: GroundingContactShadowOptions): GroundingContactShadowHandle
 applyCharacterRimReadability(material: THREE.MeshStandardMaterial, opts?: CharacterRimReadabilityOptions)

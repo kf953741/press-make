@@ -38,3 +38,11 @@ export {
   type KitbashPlacementZone,
   type UpgradeStylizedAssetMaterialOptions,
 } from "./kitbash-dressing.js";
+
+export {
+  mergeStaticProps,
+  type MergeStaticPropEntry,
+  type MergeStaticPropsOptions,
+  type MergedStaticPropsResult,
+  type StaticPropMergeInput,
+} from "./static-prop-batching.js";

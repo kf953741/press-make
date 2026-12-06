@@ -21,6 +21,8 @@ import {
 import {
   createCinemaPostPipeline,
   detectRenderCapabilityTier,
+  getArenaLightingPreset,
+  type ArenaLightingPresetId,
   type CinemaLookPreset,
   type CinemaPostPipelineHandle,
   type CinemaPostTelemetry,
@@ -36,6 +38,8 @@ import {
 } from "./studio-ibl.js";
 
 export type CelSkyMood = "golden-hour" | "alpine-day" | "desert-dusk" | "night-city";
+
+export type WorldLightingPresetId = "world" | ArenaLightingPresetId;
 
 export interface CelSkyOptions {
   readonly preset?: CelSkyMood;
@@ -79,6 +83,12 @@ export interface WorldPresentationUpdateParams {
 export interface WorldPresentationOptions {
   readonly look?: CinemaLookPreset;
   readonly preset?: StudioIblPreset | CelSkyMood;
+  /**
+   * Lighting rig preset: `"world"` (default sun + hemi) or an arena 3-point preset
+   * (`"arena-crisp"` | `"hero-daylight"` | `"twilight-clash"`). Selecting an arena preset
+   * configures key/hemi/rim directly on the presentation rig so games never stack duplicate light rigs.
+   */
+  readonly lightingPreset?: WorldLightingPresetId;
   readonly tier?: RenderCapabilityTier;
   readonly width?: number;
   readonly height?: number;
@@ -121,6 +131,7 @@ export interface WorldPresentationOptions {
 
 export interface WorldPresentationTelemetry extends CinemaPostTelemetry {
   readonly lookPreset: CinemaLookPreset;
+  readonly lightingPreset: WorldLightingPresetId;
   readonly pixelDiorama: PixelDioramaTelemetry | null;
   readonly iblLoaded: boolean;
   readonly iblSource: StudioIblSource;
@@ -136,8 +147,10 @@ export interface WorldPresentationTelemetry extends CinemaPostTelemetry {
 export interface WorldPresentationHandle {
   readonly ready: Promise<void>;
   readonly look: CinemaLookPreset;
+  readonly lightingPreset: WorldLightingPresetId;
   readonly sunLight: THREE.DirectionalLight;
   readonly hemiLight: THREE.HemisphereLight;
+  readonly rimLight: THREE.DirectionalLight | null;
   readonly lighting: CelLightingController;
   readonly post: CinemaPostPipelineHandle;
   readonly pixelDiorama: PixelDioramaPipelineHandle | null;
@@ -723,6 +736,11 @@ export function createWorldPresentation(
   opts: WorldPresentationOptions = {},
 ): WorldPresentationHandle {
   const look: CinemaLookPreset = opts.look ?? "stylized-cel";
+  const arenaPreset =
+    opts.lightingPreset && opts.lightingPreset !== "world"
+      ? getArenaLightingPreset(opts.lightingPreset)
+      : null;
+  const resolvedLightingPreset: WorldLightingPresetId = arenaPreset ? arenaPreset.id : "world";
   const skyMood = resolveSkyMood(look, opts.preset);
   const pal = SKY_PALETTES[skyMood];
   const tier = opts.tier ?? detectRenderCapabilityTier(renderer, {
@@ -736,8 +754,10 @@ export function createWorldPresentation(
   const resolvedShadowMapSize = resolveShadowMapSize(tier, opts.shadowMapSize);
   const shadowMapSize = softwareRasterizer ? Math.min(resolvedShadowMapSize, 512) : resolvedShadowMapSize;
   const shadowExtent = resolveShadowExtent(opts);
-  const sunDistance = Math.max(30, opts.sunDistance ?? 95);
+  const sunDistance = Math.max(30, opts.sunDistance ?? (arenaPreset ? 42 : 95));
+  const rimDistance = Math.max(18, Math.min(sunDistance, 34));
   const texelWorldSize = (shadowExtent * 2) / shadowMapSize;
+  const resolvedExposure = opts.exposure ?? arenaPreset?.exposure;
 
   const previousShadows = renderer.shadowMap && { enabled: renderer.shadowMap.enabled, type: renderer.shadowMap.type };
   const previousFog = scene.fog;
@@ -755,7 +775,7 @@ export function createWorldPresentation(
     ...(opts.height !== undefined ? { height: opts.height } : {}),
     ...(opts.dpr !== undefined ? { dpr: opts.dpr } : {}),
     manageOutputSize: isPixelDiorama ? false : (opts.manageOutputSize ?? true),
-    ...(opts.exposure !== undefined ? { exposure: opts.exposure } : {}),
+    ...(resolvedExposure !== undefined ? { exposure: resolvedExposure } : {}),
     ...(opts.reducedMotion !== undefined ? { reducedMotion: opts.reducedMotion } : {}),
     ...(opts.bloom !== undefined ? { bloom: opts.bloom } : {}),
     autoDowngrade: isPixelDiorama ? false : (opts.autoDowngrade ?? true),
@@ -768,7 +788,7 @@ export function createWorldPresentation(
         ...(opts.height !== undefined ? { height: opts.height } : {}),
         ...(opts.dpr !== undefined ? { dpr: opts.dpr } : {}),
         ...(opts.manageOutputSize !== undefined ? { manageOutputSize: opts.manageOutputSize } : {}),
-        ...(opts.exposure !== undefined ? { exposure: opts.exposure } : {}),
+        ...(resolvedExposure !== undefined ? { exposure: resolvedExposure } : {}),
         ...(opts.reducedMotion !== undefined ? { reducedMotion: opts.reducedMotion } : {}),
         ...(opts.pixelDiorama ?? {}),
       })
@@ -787,54 +807,81 @@ export function createWorldPresentation(
     ...(opts.iblLoader !== undefined ? { loader: opts.iblLoader } : {}),
   });
 
-  const sunDir = toNormalizedDir(opts.sunDirection ?? pal.defaultSunDir, pal.defaultSunDir);
-  const sunColor = new THREE.Color(opts.sunColor ?? pal.sunColor);
-  const sunIntensity = opts.sunIntensity ?? pal.sunIntensity;
+  const sunDir = toNormalizedDir(
+    opts.sunDirection ?? arenaPreset?.keyDirection ?? pal.defaultSunDir,
+    arenaPreset?.keyDirection ?? pal.defaultSunDir,
+  );
+  const sunColor = new THREE.Color(opts.sunColor ?? arenaPreset?.keyColor ?? pal.sunColor);
+  const sunIntensity = opts.sunIntensity ?? arenaPreset?.keyIntensity ?? pal.sunIntensity;
   const shadowTint = opts.shadowTint ?? pal.shadowTint;
-  const fogWarmColor = opts.fogWarmColor ?? pal.fogWarm;
-  const fogCoolColor = opts.fogCoolColor ?? pal.fogCool;
-  const fogStart = opts.fogStart ?? 185;
-  const fogEnd = opts.fogEnd ?? 1180;
+  const fogWarmColor = opts.fogWarmColor ?? arenaPreset?.fogColor ?? pal.fogWarm;
+  const fogCoolColor = opts.fogCoolColor ?? arenaPreset?.fogColor ?? pal.fogCool;
+  const fogStart = opts.fogStart ?? arenaPreset?.fogNear ?? 185;
+  const fogEnd = opts.fogEnd ?? arenaPreset?.fogFar ?? 1180;
 
   const sunLight = new THREE.DirectionalLight(sunColor, sunIntensity);
   sunLight.name = "PressMakeWorldSunLight";
   sunLight.castShadow = shadowsEnabled;
   sunLight.shadow.mapSize.set(shadowMapSize, shadowMapSize);
-  sunLight.shadow.camera.near = 10;
+  sunLight.shadow.camera.near = arenaPreset ? 2 : 10;
   sunLight.shadow.camera.far = Math.max(260, sunDistance * 2.6 + shadowExtent * 2);
   sunLight.shadow.camera.left = -shadowExtent;
   sunLight.shadow.camera.right = shadowExtent;
   sunLight.shadow.camera.top = shadowExtent;
   sunLight.shadow.camera.bottom = -shadowExtent;
-  sunLight.shadow.bias = opts.shadowBias ?? -0.00085;
-  sunLight.shadow.normalBias = opts.shadowNormalBias ?? 0.085;
+  sunLight.shadow.bias = opts.shadowBias ?? (arenaPreset ? -0.0006 : -0.00085);
+  sunLight.shadow.normalBias = opts.shadowNormalBias ?? (arenaPreset ? 0.04 : 0.085);
   sunLight.shadow.camera.updateProjectionMatrix();
   scene.add(sunLight);
   scene.add(sunLight.target);
 
   const hemiLight = new THREE.HemisphereLight(
-    opts.hemiSkyColor ?? pal.hemiSky,
-    opts.hemiGroundColor ?? pal.hemiGround,
-    opts.hemiIntensity ?? pal.hemiIntensity,
+    opts.hemiSkyColor ?? arenaPreset?.hemiSkyColor ?? pal.hemiSky,
+    opts.hemiGroundColor ?? arenaPreset?.hemiGroundColor ?? pal.hemiGround,
+    opts.hemiIntensity ?? arenaPreset?.hemiIntensity ?? pal.hemiIntensity,
   );
   hemiLight.name = "PressMakeWorldHemiLight";
   scene.add(hemiLight);
+
+  let rimLight: THREE.DirectionalLight | null = null;
+  const rimDir = arenaPreset ? toNormalizedDir(arenaPreset.rimDirection, [-0.58, 0.46, -0.68]) : null;
+  if (arenaPreset) {
+    rimLight = new THREE.DirectionalLight(arenaPreset.rimColor, arenaPreset.rimIntensity);
+    rimLight.name = "PressMakeWorldRimLight";
+    rimLight.castShadow = false;
+    scene.add(rimLight);
+    scene.add(rimLight.target);
+  }
 
   const lighting = getCelLightingController(scene);
   lighting.updateSunLight(sunDir, sunColor, shadowTint, sunIntensity);
   lighting.updateFog(fogWarmColor, fogCoolColor, fogStart, fogEnd);
 
+  const shouldCreateSky =
+    opts.sky !== undefined
+      ? opts.sky !== false
+      : arenaPreset
+        ? arenaPreset.id === "hero-daylight" && look === "stylized-cel"
+        : look === "stylized-cel";
+
   if (!scene.fog) {
-    const fogColor = new THREE.Color(opts.fogColor ?? pal.fogHex);
-    scene.fog = new THREE.FogExp2(fogColor, opts.fogDensity ?? pal.fogDensity);
+    if (arenaPreset && opts.fogDensity === undefined) {
+      scene.fog = new THREE.Fog(
+        new THREE.Color(opts.fogColor ?? arenaPreset.fogColor),
+        opts.fogStart ?? arenaPreset.fogNear,
+        opts.fogEnd ?? arenaPreset.fogFar,
+      );
+    } else {
+      const fogColor = new THREE.Color(opts.fogColor ?? arenaPreset?.fogColor ?? pal.fogHex);
+      scene.fog = new THREE.FogExp2(fogColor, opts.fogDensity ?? pal.fogDensity);
+    }
   }
-  if (!scene.background && look !== "stylized-cel") {
-    scene.background = new THREE.Color(opts.fogColor ?? pal.fogHex);
+  if (!scene.background && (!shouldCreateSky || look !== "stylized-cel")) {
+    scene.background = new THREE.Color(opts.fogColor ?? arenaPreset?.backgroundColor ?? pal.fogHex);
   }
   const worldFog = scene.fog;
   const worldBackground = scene.background;
 
-  const shouldCreateSky = opts.sky !== undefined ? opts.sky !== false : look === "stylized-cel";
   let sky: CelSkyHandle | null = null;
   if (shouldCreateSky) {
     const skyOpts: CelSkyOptions = typeof opts.sky === "object" ? opts.sky : {};
@@ -877,6 +924,13 @@ export function createWorldPresentation(
     sunLight.position.copy(snappedTarget).addScaledVector(lightZ, sunDistance);
     sunLight.target.updateMatrixWorld();
     sunLight.updateMatrixWorld();
+
+    if (rimLight && rimDir) {
+      rimLight.target.position.copy(focusVec);
+      rimLight.position.copy(focusVec).addScaledVector(rimDir, rimDistance);
+      rimLight.target.updateMatrixWorld();
+      rimLight.updateMatrixWorld();
+    }
   }
 
   snapSunToFocus([0, 0, 0]);
@@ -917,8 +971,10 @@ export function createWorldPresentation(
   return {
     ready: ibl.ready,
     look,
+    lightingPreset: resolvedLightingPreset,
     sunLight,
     hemiLight,
+    rimLight,
     lighting,
     post,
     pixelDiorama,
@@ -1003,6 +1059,7 @@ export function createWorldPresentation(
             }
           : {}),
         lookPreset: look,
+        lightingPreset: resolvedLightingPreset,
         pixelDiorama: pixelTel,
         iblLoaded: ibl.iblLoaded(),
         iblSource: ibl.source(),
@@ -1029,6 +1086,10 @@ export function createWorldPresentation(
       scene.remove(sunLight);
       scene.remove(sunLight.target);
       scene.remove(hemiLight);
+      if (rimLight) {
+        scene.remove(rimLight);
+        scene.remove(rimLight.target);
+      }
       sunLight.shadow.dispose();
       if (previousShadows) Object.assign(renderer.shadowMap, previousShadows);
       if (scene.fog === worldFog) scene.fog = previousFog;

@@ -6,6 +6,7 @@ import {
 import { getActiveSceneProbe, type PressMakeSceneProbeEntry } from "./scene-probe.js";
 import {
   createWorldPresentation,
+  type WorldLightingPresetId,
   type WorldPresentationHandle,
   type WorldPresentationOptions,
   type WorldPresentationTelemetry,
@@ -94,6 +95,11 @@ export interface ThreeGameShellOptions extends Omit<WorldPresentationOptions, "w
   readonly autoResize?: boolean;
   /** Dispose the renderer on `dispose()` (defaults to true when the shell created it). */
   readonly disposeRenderer?: boolean;
+  /**
+   * Optional arena or world lighting preset forwarded to `createWorldPresentation`
+   * (`"world"` | `"arena-crisp"` | `"hero-daylight"` | `"twilight-clash"`).
+   */
+  readonly lightingPreset?: WorldLightingPresetId;
   /** Optional project LookSpec (`src/look-spec.json`) auto-bound underneath explicit overrides. */
   readonly lookSpec?: BoundThreeLookSpecInput | null;
   /** Nested world options (top-level world options take precedence when both are supplied). */

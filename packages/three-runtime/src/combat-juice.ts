@@ -1744,6 +1744,11 @@ export interface CombatGainNodeLike extends CombatAudioNodeLike {
   gain: CombatAudioParamLike;
 }
 
+export interface CombatAnalyserNodeLike extends CombatAudioNodeLike {
+  fftSize: number;
+  getFloatTimeDomainData(array: Float32Array<ArrayBuffer>): void;
+}
+
 export interface CombatAudioContextLike {
   readonly currentTime: number;
   readonly sampleRate: number;
@@ -1758,6 +1763,16 @@ export interface CombatAudioContextLike {
   createBuffer(numberOfChannels: number, length: number, sampleRate: number): AudioBuffer;
   createBufferSource(): CombatBufferSourceLike;
   createDynamicsCompressor?(): CombatAudioNodeLike;
+  createAnalyser?(): CombatAnalyserNodeLike;
+}
+
+export interface CombatAudioTelemetry {
+  readonly audioMuted: boolean;
+  readonly audioUnlocked: boolean;
+  readonly audioContextState: AudioContextState | "unavailable";
+  readonly audioCueCount: number;
+  readonly audioPeakDelta: number;
+  readonly audioOutputPeak: number;
 }
 
 export interface CombatAudioSynthOptions {
@@ -1788,6 +1803,7 @@ export interface CombatAudioSynth {
   setVolume(volume: number): void;
   play(cue: CombatAudioCueId, opts?: { readonly intensity?: number; readonly pitchScale?: number }): boolean;
   getStats(): CombatAudioSynthStats;
+  getAudioTelemetry(): CombatAudioTelemetry;
   reset(seed?: number): void;
   dispose(): void;
 }
@@ -1831,6 +1847,8 @@ export function createCombatAudioSynth(options: CombatAudioSynthOptions = {}): C
   let ctx: CombatAudioContextLike | null = options.audioContext ?? null;
   const ownsContext = !options.audioContext;
   let masterGain: CombatGainNodeLike | null = null;
+  let analyser: CombatAnalyserNodeLike | null = null;
+  const analyserSamples = new Float32Array(256);
   let noiseBuffer: AudioBuffer | null = null;
   const busNodes: CombatAudioNodeLike[] = [];
   const activeVoices: CombatVoiceRecord[] = [];
@@ -1839,6 +1857,9 @@ export function createCombatAudioSynth(options: CombatAudioSynthOptions = {}): C
   let cueCount = 0;
   let playedCount = 0;
   let lastCue: CombatAudioCueId | null = null;
+  let peakDelta = 0;
+  let previousPeak = 0;
+  let resetQuietUntilAudioTime = 0;
 
   function cleanupVoice(voice: CombatVoiceRecord, forceStop: boolean): void {
     if (voice.cleaned) return;
@@ -1871,14 +1892,22 @@ export function createCombatAudioSynth(options: CombatAudioSynthOptions = {}): C
       const gain = audio.createGain();
       gain.gain.value = muted ? 0 : masterVolume;
       busNodes.push(gain);
+      let outputTail: CombatAudioNodeLike = gain;
       if (audio.createDynamicsCompressor) {
         const comp = audio.createDynamicsCompressor();
         busNodes.push(comp);
-        gain.connect(comp);
-        comp.connect(audio.destination);
-      } else {
-        gain.connect(audio.destination);
+        outputTail.connect(comp);
+        outputTail = comp;
       }
+      if (typeof audio.createAnalyser === "function") {
+        const nextAnalyser = audio.createAnalyser();
+        nextAnalyser.fftSize = analyserSamples.length;
+        busNodes.push(nextAnalyser);
+        outputTail.connect(nextAnalyser);
+        outputTail = nextAnalyser;
+        analyser = nextAnalyser;
+      }
+      outputTail.connect(audio.destination);
       const sr = Math.max(8000, audio.sampleRate || 44100);
       const len = Math.max(1, Math.floor(sr * 0.4));
       const buf = audio.createBuffer(1, len, sr);
@@ -1899,6 +1928,7 @@ export function createCombatAudioSynth(options: CombatAudioSynthOptions = {}): C
         }
       }
       busNodes.length = 0;
+      analyser = null;
       return null;
     }
   }
@@ -2051,6 +2081,7 @@ export function createCombatAudioSynth(options: CombatAudioSynthOptions = {}): C
 
     activeVoices.push(voice);
     playedCount += 1;
+    resetQuietUntilAudioTime = 0;
     return true;
   }
 
@@ -2069,10 +2100,17 @@ export function createCombatAudioSynth(options: CombatAudioSynthOptions = {}): C
           const transition = ++audioTransition;
           void ctx
             .resume()
+            .then(() => {
+              if (!disposed && wantsAudio && transition === audioTransition && ctx?.state === "running") {
+                ensureBus(ctx);
+              }
+            })
             .catch(() => {})
             .finally(() => {
               if (transition === audioTransition) resumePending = false;
             });
+        } else if (ctx && ctx.state === "running") {
+          ensureBus(ctx);
         }
       } catch {
         resumePending = false;
@@ -2128,6 +2166,36 @@ export function createCombatAudioSynth(options: CombatAudioSynthOptions = {}): C
       };
     },
 
+    getAudioTelemetry(): CombatAudioTelemetry {
+      const audio = ctx;
+      if (!disposed && wantsAudio && audio && audio.state === "running" && !masterGain) {
+        ensureBus(audio);
+      }
+      const unlocked = !disposed && wantsAudio && audio?.state === "running";
+      if (unlocked && !muted && analyser && audio && audio.currentTime >= resetQuietUntilAudioTime) {
+        try {
+          analyser.getFloatTimeDomainData(analyserSamples);
+          let peak = 0;
+          for (let i = 0; i < analyserSamples.length; i++) {
+            const abs = Math.abs(analyserSamples[i]!);
+            if (abs > peak) peak = abs;
+          }
+          peakDelta = Math.max(peakDelta, Math.abs(peak - previousPeak));
+          previousPeak = peak;
+        } catch {
+          // Ignore partial AnalyserNode mocks in headless runtimes
+        }
+      }
+      return {
+        audioMuted: muted,
+        audioUnlocked: unlocked,
+        audioContextState: audio?.state ?? "unavailable",
+        audioCueCount: playedCount,
+        audioPeakDelta: Number(peakDelta.toFixed(6)),
+        audioOutputPeak: unlocked && !muted ? Number(previousPeak.toFixed(6)) : 0,
+      };
+    },
+
     reset(seed?: number): void {
       rng.reset(seed ?? initialSeed);
       lastCueTime.clear();
@@ -2137,6 +2205,9 @@ export function createCombatAudioSynth(options: CombatAudioSynthOptions = {}): C
       cueCount = 0;
       playedCount = 0;
       lastCue = null;
+      peakDelta = 0;
+      previousPeak = 0;
+      resetQuietUntilAudioTime = ctx ? ctx.currentTime + 0.12 : 0;
     },
 
     dispose(): void {
@@ -2155,7 +2226,10 @@ export function createCombatAudioSynth(options: CombatAudioSynthOptions = {}): C
       }
       busNodes.length = 0;
       masterGain = null;
+      analyser = null;
       noiseBuffer = null;
+      peakDelta = 0;
+      previousPeak = 0;
       lastCueTime.clear();
       if (ctx && ownsContext) {
         try {
@@ -2240,6 +2314,7 @@ export interface CombatJuicePack<TInput = unknown> {
   suspendAudio(): void;
   setMuted(muted: boolean): void;
   setReducedMotion(reduced: boolean): void;
+  getAudioTelemetry(): CombatAudioTelemetry;
   getStats(): CombatJuicePackStats;
   reset(seed?: number): void;
   dispose(): void;
@@ -2413,6 +2488,10 @@ export function createCombatJuicePack<TInput = unknown>(
       actors.setReducedMotion(reducedMotion);
       vfx.setReducedMotion(reducedMotion);
       cameraShake.setReducedMotion(reducedMotion);
+    },
+
+    getAudioTelemetry(): CombatAudioTelemetry {
+      return audio.getAudioTelemetry();
     },
 
     getStats(): CombatJuicePackStats {

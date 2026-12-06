@@ -1097,7 +1097,7 @@ export interface TopDownCamera {
   update(target: TopDownCameraTarget, dt: number): TopDownCameraTelemetry;
   setYawDeg(yawDeg: number): void;
   zoom(delta: number): void;
-  setDistance(distance: number): void;
+  setDistance(distance: number, opts?: { readonly immediate?: boolean }): void;
   setBounds(bounds: TopDownCameraBounds | null): void;
   /** Screen-up direction projected on the ground (for camera-relative input on rotated/isometric views). */
   getForward(out?: THREE.Vector3): THREE.Vector3;
@@ -1105,7 +1105,7 @@ export interface TopDownCamera {
   addTrauma(amount: number): void;
   setReducedMotion(reduced: boolean): void;
   setOccluders(occluders: readonly THREE.Object3D[]): void;
-  reset(target: TopDownCameraTarget): void;
+  reset(target: TopDownCameraTarget, opts?: { readonly distance?: number }): void;
   getTelemetry(): TopDownCameraTelemetry;
   dispose(): void;
 }
@@ -1215,6 +1215,7 @@ export function createTopDownCamera(
     camera.position.copy(lens);
     camera.lookAt(focus);
     shaker.apply(camera, step, reducedMotion, occlusion.enabled);
+    camera.updateMatrixWorld();
     initialized = true;
     lastTelemetry = {
       occluded,
@@ -1239,8 +1240,27 @@ export function createTopDownCamera(
     zoom(delta) {
       if (Number.isFinite(delta)) targetDistance = clamp(targetDistance + delta, minDistance, maxDistance);
     },
-    setDistance(next) {
-      if (Number.isFinite(next)) targetDistance = clamp(next, minDistance, maxDistance);
+    setDistance(next, distanceOpts) {
+      if (!Number.isFinite(next)) return;
+      targetDistance = clamp(next, minDistance, maxDistance);
+      if (distanceOpts?.immediate) {
+        distance = targetDistance;
+        if (initialized) {
+          offsetDir.set(Math.sin(yawRad) * Math.cos(pitchRad), Math.sin(pitchRad), Math.cos(yawRad) * Math.cos(pitchRad));
+          lens.copy(focus).addScaledVector(offsetDir, distance + lastTelemetry.framingPullback);
+          if (opts.terrain) {
+            const floor = opts.terrain.heightAt(lens.x, lens.z) + clearance;
+            if (lens.y < floor) lens.y = floor;
+          }
+          camera.position.copy(lens);
+          camera.lookAt(focus);
+          camera.updateMatrixWorld();
+          lastTelemetry = {
+            ...lastTelemetry,
+            distance: Number(focus.distanceTo(lens).toFixed(3)),
+          };
+        }
+      }
     },
     setBounds(next) {
       bounds = next;
@@ -1262,7 +1282,11 @@ export function createTopDownCamera(
       occlusion.setOccluders(next);
       occlusion.reset();
     },
-    reset(target) {
+    reset(target, resetOpts) {
+      if (typeof resetOpts?.distance === "number" && Number.isFinite(resetOpts.distance)) {
+        targetDistance = clamp(resetOpts.distance, minDistance, maxDistance);
+      }
+      distance = targetDistance;
       occlusion.reset();
       framer.reset();
       shaker.clear();
