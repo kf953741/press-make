@@ -1,0 +1,583 @@
+import { readFile } from "node:fs/promises";
+import path from "node:path";
+import type { BrowserWindow, IpcMainInvokeEvent } from "electron";
+import { assertNoSymlinkPath } from "@pressmake/core";
+import {
+  CLOUD_IPC_CHANNELS,
+  CLOUD_RELEASE_STATUS_VALUES,
+  CLOUD_VISIBILITY_VALUES,
+  isValidReleaseId,
+  type CloudDesktopPublishResult,
+  type CloudLocalReleaseReceipt,
+  type CloudMyReleasesResponse,
+  type CloudPublishedRelease,
+  type CloudReleaseStatus,
+  type CloudUnpublishDesktopReleaseResult,
+  type CloudUploadProgressEvent,
+  type CloudVisibility,
+} from "@pressmake/cloud-contract";
+import {
+  listMyReleases,
+  publishArtifactToPressMakeCloud,
+  redactSecrets,
+  renderCloudPlayQrSvg,
+  unpublishRelease,
+  updateRelease,
+  type PrepareSealedArtifactForCloudPublishResult,
+  type SecretStore,
+  type StudioProjectSnapshot,
+} from "@pressmake/studio-host/main";
+import {
+  CloudBeginBrowserLoginRequestSchema,
+  CloudCancelPublishRequestSchema,
+  CloudCompleteDesktopLoginRequestSchema,
+  CloudDesktopPublishRequestSchema,
+  CloudListLocalReceiptsRequestSchema,
+  CloudListMyReleasesRequestSchema,
+  CloudUnpublishDesktopReleaseRequestSchema,
+  CloudUpdateDesktopReleaseRequestSchema,
+} from "../shared/ipc-contract.js";
+import { CloudAuthManager } from "./cloud-auth-manager.js";
+import { writeFileAtomicBytes } from "./diagnostics.js";
+import type { StudioWorkerBridge } from "./worker-bridge.js";
+
+export const CLOUD_RELEASES_RECEIPTS_FILENAME = "cloud-releases.json" as const;
+const MAX_LOCAL_CLOUD_RECEIPTS = 64;
+
+const VALID_VISIBILITY_SET = new Set<string>(CLOUD_VISIBILITY_VALUES);
+const VALID_STATUS_SET = new Set<string>(CLOUD_RELEASE_STATUS_VALUES);
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
+
+function isValidIsoTimestamp(raw: unknown): raw is string {
+  if (typeof raw !== "string" || !raw.trim()) return false;
+  const ms = Date.parse(raw);
+  return Number.isFinite(ms);
+}
+
+function normalizeStoredReceipt(raw: unknown): CloudLocalReleaseReceipt | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const rec = raw as Record<string, unknown>;
+  if (
+    rec.schemaVersion !== 1 ||
+    typeof rec.releaseId !== "string" ||
+    !isValidReleaseId(rec.releaseId) ||
+    typeof rec.portalOrigin !== "string" ||
+    !rec.portalOrigin.trim() ||
+    typeof rec.playUrl !== "string" ||
+    !rec.playUrl.trim() ||
+    typeof rec.sandboxOrigin !== "string" ||
+    !rec.sandboxOrigin.trim() ||
+    typeof rec.visibility !== "string" ||
+    !VALID_VISIBILITY_SET.has(rec.visibility) ||
+    typeof rec.status !== "string" ||
+    !VALID_STATUS_SET.has(rec.status) ||
+    typeof rec.title !== "string" ||
+    !rec.title.trim() ||
+    typeof rec.description !== "string" ||
+    !Array.isArray(rec.tags) ||
+    !rec.tags.every((t) => typeof t === "string") ||
+    typeof rec.revision !== "number" ||
+    !Number.isInteger(rec.revision) ||
+    rec.revision <= 0 ||
+    typeof rec.artifactDigestHex !== "string" ||
+    !SHA256_HEX_RE.test(rec.artifactDigestHex) ||
+    typeof rec.fileCount !== "number" ||
+    !Number.isInteger(rec.fileCount) ||
+    rec.fileCount <= 0 ||
+    typeof rec.totalBytes !== "number" ||
+    !Number.isSafeInteger(rec.totalBytes) ||
+    rec.totalBytes <= 0 ||
+    !isValidIsoTimestamp(rec.publishedAt) ||
+    !isValidIsoTimestamp(rec.updatedAt)
+  ) {
+    return null;
+  }
+
+  return {
+    schemaVersion: 1,
+    releaseId: rec.releaseId,
+    portalOrigin: rec.portalOrigin,
+    playUrl: rec.playUrl,
+    sandboxOrigin: rec.sandboxOrigin,
+    ...(typeof rec.coverUrl === "string" && rec.coverUrl.trim() ? { coverUrl: rec.coverUrl } : {}),
+    visibility: rec.visibility as CloudVisibility,
+    status: rec.status as CloudReleaseStatus,
+    title: rec.title,
+    description: rec.description,
+    tags: [...rec.tags],
+    revision: rec.revision,
+    artifactDigestHex: rec.artifactDigestHex.toLowerCase(),
+    fileCount: rec.fileCount,
+    totalBytes: rec.totalBytes,
+    publishedAt: rec.publishedAt,
+    updatedAt: rec.updatedAt,
+    ...(typeof rec.qrSvg === "string" && rec.qrSvg.trim() ? { qrSvg: rec.qrSvg } : {}),
+  };
+}
+
+function sortReceiptsNewestFirst(receipts: readonly CloudLocalReleaseReceipt[]): CloudLocalReleaseReceipt[] {
+  return [...receipts].sort((a, b) => {
+    const cmp = b.publishedAt.localeCompare(a.publishedAt);
+    if (cmp !== 0) return cmp;
+    return b.releaseId.localeCompare(a.releaseId);
+  });
+}
+
+export async function readCloudLocalReleaseReceipts(
+  workspaceDir: string,
+): Promise<readonly CloudLocalReleaseReceipt[]> {
+  const metaDir = path.join(workspaceDir, ".pressmake");
+  const receiptsPath = path.join(metaDir, CLOUD_RELEASES_RECEIPTS_FILENAME);
+  try {
+    await assertNoSymlinkPath(metaDir, { leaf: "directory" });
+    await assertNoSymlinkPath(receiptsPath, { leaf: "file" });
+    const raw = await readFile(receiptsPath, "utf8");
+    const parsed = JSON.parse(raw) as { schemaVersion?: unknown; receipts?: unknown } | null;
+    if (parsed?.schemaVersion !== 1 || !Array.isArray(parsed.receipts)) {
+      return [];
+    }
+    const normalized: CloudLocalReleaseReceipt[] = [];
+    for (const item of parsed.receipts) {
+      const valid = normalizeStoredReceipt(item);
+      if (valid) normalized.push(valid);
+    }
+    return sortReceiptsNewestFirst(normalized);
+  } catch {
+    return [];
+  }
+}
+
+export interface RegisterCloudPublishIpcParams {
+  readonly mainWindow: BrowserWindow;
+  readonly worker: StudioWorkerBridge;
+  readonly cloudSecretStore: SecretStore;
+  readonly handle: (
+    channel: string,
+    fn: (event: IpcMainInvokeEvent, ...args: unknown[]) => Promise<unknown> | unknown,
+  ) => void;
+  readonly getActiveProject: () => StudioProjectSnapshot | null;
+  readonly setActiveProject: (snapshot: StudioProjectSnapshot) => void;
+  readonly currentSessionFor: (req: {
+    projectId: string;
+    projectSessionId?: string | undefined;
+  }) => string;
+  readonly driveHelperPath?: string;
+  readonly env?: Readonly<Record<string, string | undefined>>;
+  readonly fetchImpl?: typeof fetch;
+  readonly openExternal?: (url: string) => Promise<void>;
+  readonly authManager?: CloudAuthManager;
+}
+
+export interface CloudPublishIpcController {
+  readonly authManager: CloudAuthManager;
+  getActiveTokenForRedaction(): Promise<string | null>;
+  dispose(): void;
+}
+
+export function registerCloudPublishIpc(
+  params: RegisterCloudPublishIpcParams,
+): CloudPublishIpcController {
+  const authManager =
+    params.authManager ??
+    new CloudAuthManager({
+      secretStore: params.cloudSecretStore,
+      ...(params.env ? { env: params.env } : {}),
+      ...(params.fetchImpl ? { fetchImpl: params.fetchImpl } : {}),
+      ...(params.openExternal ? { openExternal: params.openExternal } : {}),
+    });
+
+  const activePublishes = new Map<string, AbortController>();
+  let receiptWriteChain: Promise<void> = Promise.resolve();
+
+  const mutateLocalReceipts = async (
+    workspaceDir: string,
+    updater: (existing: readonly CloudLocalReleaseReceipt[]) => readonly CloudLocalReleaseReceipt[] | null,
+  ): Promise<void> => {
+    const task = receiptWriteChain.then(async () => {
+      const metaDir = path.join(workspaceDir, ".pressmake");
+      const receiptsPath = path.join(metaDir, CLOUD_RELEASES_RECEIPTS_FILENAME);
+      await assertNoSymlinkPath(metaDir, { leaf: "directory", allowMissing: true });
+      await assertNoSymlinkPath(receiptsPath, { leaf: "file", allowMissing: true });
+      const existing = await readCloudLocalReleaseReceipts(workspaceDir);
+      const next = updater(existing);
+      if (!next) return;
+      const bounded = sortReceiptsNewestFirst(next).slice(0, MAX_LOCAL_CLOUD_RECEIPTS);
+      await writeFileAtomicBytes(
+        receiptsPath,
+        Buffer.from(`${JSON.stringify({ schemaVersion: 1, receipts: bounded }, null, 2)}\n`, "utf8"),
+        {
+          syncParentDir: true,
+          ...(params.driveHelperPath ? { driveHelperPath: params.driveHelperPath } : {}),
+        },
+      );
+    });
+    receiptWriteChain = task.then(
+      () => undefined,
+      () => undefined,
+    );
+    await task;
+  };
+
+  const pushProgress = (event: CloudUploadProgressEvent): void => {
+    if (!params.mainWindow.isDestroyed()) {
+      params.mainWindow.webContents.send(CLOUD_IPC_CHANNELS.publishProgressPush, event);
+    }
+  };
+
+  const resolveSyncWorkspaceDir = (req: {
+    readonly projectId?: string;
+    readonly projectSessionId?: string;
+  }): string | null => {
+    const active = params.getActiveProject();
+    if (req.projectId && req.projectSessionId) {
+      params.currentSessionFor({
+        projectId: req.projectId,
+        projectSessionId: req.projectSessionId,
+      });
+      return params.getActiveProject()?.workspaceDir ?? null;
+    }
+    if (req.projectId) {
+      return active && active.project.projectId === req.projectId ? active.workspaceDir : null;
+    }
+    return active?.workspaceDir ?? null;
+  };
+
+  params.handle(CLOUD_IPC_CHANNELS.getAuthStatus, async () => authManager.getAuthStatus());
+
+  params.handle(CLOUD_IPC_CHANNELS.beginBrowserLogin, async (_ev, rawReq) => {
+    const req = CloudBeginBrowserLoginRequestSchema.parse(rawReq);
+    return authManager.beginBrowserLogin({
+      provider: req.provider,
+      ...(req.portalOrigin !== undefined ? { portalOrigin: req.portalOrigin } : {}),
+    });
+  });
+
+  params.handle(CLOUD_IPC_CHANNELS.completeDesktopLogin, async (_ev, rawReq) => {
+    const req = CloudCompleteDesktopLoginRequestSchema.parse(rawReq);
+    return authManager.completeDesktopLogin(req);
+  });
+
+  params.handle(CLOUD_IPC_CHANNELS.logout, async () => authManager.logout());
+
+  params.handle(
+    CLOUD_IPC_CHANNELS.publishRevision,
+    async (_ev, rawReq): Promise<CloudDesktopPublishResult> => {
+      const req = CloudDesktopPublishRequestSchema.parse(rawReq);
+      const projectSessionId = params.currentSessionFor(req);
+      const activeProject = params.getActiveProject();
+      if (!activeProject) {
+        throw new Error("No active Press Make project");
+      }
+      const targetWorkspaceDir = activeProject.workspaceDir;
+
+      const creds = await authManager.getActiveCredentials();
+      if (!creds) {
+        throw new Error("请先登录 PressMake Cloud 账号后再发布 (Sign in to PressMake Cloud first)");
+      }
+      const secrets = [creds.accessToken];
+
+      if (activePublishes.has(req.publishOpId)) {
+        throw new Error(`Publish operation "${req.publishOpId}" is already in progress`);
+      }
+
+      const ac = new AbortController();
+      activePublishes.set(req.publishOpId, ac);
+      let delegatedToClient = false;
+
+      try {
+        pushProgress({
+          publishOpId: req.publishOpId,
+          projectId: req.projectId,
+          revision: req.revision,
+          stage: "preflight",
+          completedFiles: 0,
+          totalFiles: 0,
+          uploadedBytes: 0,
+          totalBytes: 0,
+          message: "Verifying sealed artifact and publish gates",
+        });
+
+        const prepared = await params.worker.call<PrepareSealedArtifactForCloudPublishResult>(
+          "prepareSealedArtifactForCloudPublish",
+          {
+            projectId: req.projectId,
+            projectSessionId,
+            revision: req.revision,
+            publication: req.allowPreviewShare === true ? "preview" : "public",
+          },
+        );
+
+        params.currentSessionFor({ projectId: req.projectId, projectSessionId });
+        ac.signal.throwIfAborted();
+
+        delegatedToClient = true;
+        const published = await publishArtifactToPressMakeCloud({
+          portalOrigin: creds.portalOrigin,
+          accessToken: creds.accessToken,
+          publishOpId: req.publishOpId,
+          projectId: req.projectId,
+          revision: req.revision,
+          filesDir: prepared.filesDir,
+          engineId: prepared.engineId,
+          servingProfile: prepared.servingProfile,
+          entry: prepared.entry,
+          artifactDigestHex: prepared.artifactDigestHex,
+          expectedFiles: prepared.files,
+          metadata: {
+            title: req.title,
+            description: req.description ?? "",
+            tags: req.tags ?? [],
+            visibility: req.visibility,
+            ...(req.parentReleaseId ? { parentReleaseId: req.parentReleaseId } : {}),
+            projectKey: req.projectId,
+            revisionNumber: req.revision,
+          },
+          ...(req.includeCover !== false && prepared.coverImagePath
+            ? { coverImagePath: prepared.coverImagePath }
+            : {}),
+          signal: ac.signal,
+          ...(params.fetchImpl ? { fetchImpl: params.fetchImpl } : {}),
+          onProgress: pushProgress,
+        });
+
+        const warnings = [...published.warnings];
+        let qrSvg: string | undefined;
+        try {
+          qrSvg = renderCloudPlayQrSvg(published.release.playUrl);
+        } catch (err) {
+          warnings.push(
+            `Release published, but QR code generation failed: ${redactSecrets(String(err), secrets)}`,
+          );
+        }
+
+        const receipt: CloudLocalReleaseReceipt = {
+          schemaVersion: 1,
+          releaseId: published.release.releaseId,
+          portalOrigin: creds.portalOrigin,
+          playUrl: published.release.playUrl,
+          sandboxOrigin: published.release.sandboxOrigin,
+          ...(published.release.coverUrl ? { coverUrl: published.release.coverUrl } : {}),
+          visibility: published.release.visibility,
+          status: published.release.status,
+          title: published.release.title,
+          description: published.release.description,
+          tags: [...published.release.tags],
+          revision: req.revision,
+          artifactDigestHex: prepared.artifactDigestHex,
+          fileCount: published.release.fileCount,
+          totalBytes: published.release.totalBytes,
+          publishedAt: published.release.publishedAt,
+          updatedAt: published.release.updatedAt,
+          ...(qrSvg ? { qrSvg } : {}),
+        };
+
+        try {
+          await mutateLocalReceipts(targetWorkspaceDir, (existing) => [
+            receipt,
+            ...existing.filter((item) => item.releaseId !== receipt.releaseId),
+          ]);
+        } catch (err) {
+          warnings.push(
+            `Release published, but local cloud receipt could not be saved: ${redactSecrets(String(err), secrets)}`,
+          );
+        }
+
+        if (
+          !req.allowPreviewShare &&
+          params.getActiveProject()?.projectSessionId === projectSessionId
+        ) {
+          try {
+            const updatedSnapshot = await params.worker.call<StudioProjectSnapshot>(
+              "markRevisionPublished",
+              {
+                projectId: req.projectId,
+                projectSessionId,
+                revision: req.revision,
+                expectedDigestHex: prepared.artifactDigestHex,
+              },
+            );
+            if (params.getActiveProject()?.projectSessionId === updatedSnapshot.projectSessionId) {
+              params.setActiveProject(updatedSnapshot);
+            }
+          } catch (err) {
+            warnings.push(
+              `Release published, but local published revision status could not be updated: ${redactSecrets(String(err), secrets)}`,
+            );
+          }
+        }
+
+        return {
+          ok: true,
+          release: published.release,
+          receipt,
+          ...(qrSvg ? { qrSvg } : {}),
+          warnings,
+        };
+      } catch (err) {
+        const safeMessage = redactSecrets(err instanceof Error ? err.message : String(err), secrets);
+        if (!delegatedToClient) {
+          pushProgress({
+            publishOpId: req.publishOpId,
+            projectId: req.projectId,
+            revision: req.revision,
+            stage: ac.signal.aborted ? "canceled" : "error",
+            completedFiles: 0,
+            totalFiles: 0,
+            uploadedBytes: 0,
+            totalBytes: 0,
+            message: ac.signal.aborted ? "Publish canceled" : safeMessage,
+          });
+        }
+        throw new Error(safeMessage);
+      } finally {
+        activePublishes.delete(req.publishOpId);
+      }
+    },
+  );
+
+  params.handle(CLOUD_IPC_CHANNELS.cancelPublish, (_ev, rawReq) => {
+    const req = CloudCancelPublishRequestSchema.parse(rawReq);
+    const controller = activePublishes.get(req.publishOpId);
+    if (!controller) {
+      return { canceled: false };
+    }
+    controller.abort(new Error("Publish canceled by user"));
+    return { canceled: true };
+  });
+
+  params.handle(
+    CLOUD_IPC_CHANNELS.listMyReleases,
+    async (_ev, rawReq): Promise<CloudMyReleasesResponse> => {
+      const req = CloudListMyReleasesRequestSchema.parse(rawReq);
+      const creds = await authManager.getActiveCredentials();
+      if (!creds) {
+        throw new Error("请先登录 PressMake Cloud 账号 (Sign in to PressMake Cloud first)");
+      }
+      return listMyReleases({
+        portalOrigin: creds.portalOrigin,
+        accessToken: creds.accessToken,
+        ...(req?.cursor ? { cursor: req.cursor } : {}),
+        ...(req?.limit !== undefined ? { limit: req.limit } : {}),
+        ...(req?.projectId ? { projectKey: req.projectId } : {}),
+        ...(params.fetchImpl ? { fetchImpl: params.fetchImpl } : {}),
+      });
+    },
+  );
+
+  params.handle(
+    CLOUD_IPC_CHANNELS.listLocalReceipts,
+    async (_ev, rawReq): Promise<readonly CloudLocalReleaseReceipt[]> => {
+      const req = CloudListLocalReceiptsRequestSchema.parse(rawReq);
+      params.currentSessionFor(req);
+      const active = params.getActiveProject();
+      if (!active) return [];
+      return readCloudLocalReleaseReceipts(active.workspaceDir);
+    },
+  );
+
+  params.handle(
+    CLOUD_IPC_CHANNELS.updateRelease,
+    async (_ev, rawReq): Promise<CloudPublishedRelease> => {
+      const req = CloudUpdateDesktopReleaseRequestSchema.parse(rawReq);
+      const targetWorkspaceDir = resolveSyncWorkspaceDir({
+        ...(req.projectId !== undefined ? { projectId: req.projectId } : {}),
+        ...(req.projectSessionId !== undefined ? { projectSessionId: req.projectSessionId } : {}),
+      });
+      const creds = await authManager.getActiveCredentials();
+      if (!creds) {
+        throw new Error("请先登录 PressMake Cloud 账号 (Sign in to PressMake Cloud first)");
+      }
+
+      const patch = {
+        ...(req.patch.visibility !== undefined ? { visibility: req.patch.visibility } : {}),
+        ...(req.patch.title !== undefined ? { title: req.patch.title } : {}),
+        ...(req.patch.description !== undefined ? { description: req.patch.description } : {}),
+        ...(req.patch.tags !== undefined ? { tags: req.patch.tags } : {}),
+      };
+
+      const updated = await updateRelease({
+        portalOrigin: creds.portalOrigin,
+        accessToken: creds.accessToken,
+        releaseId: req.releaseId,
+        patch,
+        ...(params.fetchImpl ? { fetchImpl: params.fetchImpl } : {}),
+      });
+
+      if (targetWorkspaceDir) {
+        await mutateLocalReceipts(targetWorkspaceDir, (existing) => {
+          const idx = existing.findIndex((item) => item.releaseId === updated.releaseId);
+          if (idx < 0) return null;
+          const prev = existing[idx]!;
+          const nextReceipt: CloudLocalReleaseReceipt = {
+            ...prev,
+            visibility: updated.visibility,
+            status: updated.status,
+            title: updated.title,
+            description: updated.description,
+            tags: [...updated.tags],
+            updatedAt: updated.updatedAt,
+            ...(updated.coverUrl ? { coverUrl: updated.coverUrl } : {}),
+          };
+          return existing.map((item, i) => (i === idx ? nextReceipt : item));
+        }).catch(() => {});
+      }
+
+      return updated;
+    },
+  );
+
+  params.handle(
+    CLOUD_IPC_CHANNELS.unpublishRelease,
+    async (_ev, rawReq): Promise<CloudUnpublishDesktopReleaseResult> => {
+      const req = CloudUnpublishDesktopReleaseRequestSchema.parse(rawReq);
+      const targetWorkspaceDir = resolveSyncWorkspaceDir({
+        ...(req.projectId !== undefined ? { projectId: req.projectId } : {}),
+        ...(req.projectSessionId !== undefined ? { projectSessionId: req.projectSessionId } : {}),
+      });
+      const creds = await authManager.getActiveCredentials();
+      if (!creds) {
+        throw new Error("请先登录 PressMake Cloud 账号 (Sign in to PressMake Cloud first)");
+      }
+
+      const unpublished = await unpublishRelease({
+        portalOrigin: creds.portalOrigin,
+        accessToken: creds.accessToken,
+        releaseId: req.releaseId,
+        ...(params.fetchImpl ? { fetchImpl: params.fetchImpl } : {}),
+      });
+
+      if (targetWorkspaceDir) {
+        const nowIso = new Date().toISOString();
+        await mutateLocalReceipts(targetWorkspaceDir, (existing) => {
+          const idx = existing.findIndex((item) => item.releaseId === req.releaseId);
+          if (idx < 0) return null;
+          const prev = existing[idx]!;
+          const nextReceipt: CloudLocalReleaseReceipt = {
+            ...prev,
+            status: unpublished.status,
+            updatedAt: nowIso,
+          };
+          return existing.map((item, i) => (i === idx ? nextReceipt : item));
+        }).catch(() => {});
+      }
+
+      return {
+        ok: true,
+        releaseId: unpublished.releaseId,
+        cachePurged: unpublished.cachePurged,
+      };
+    },
+  );
+
+  return {
+    authManager,
+    getActiveTokenForRedaction: () => authManager.getActiveTokenForRedaction(),
+    dispose: () => {
+      for (const controller of activePublishes.values()) {
+        controller.abort(new Error("Desktop application shutting down"));
+      }
+      activePublishes.clear();
+      authManager.dispose();
+    },
+  };
+}

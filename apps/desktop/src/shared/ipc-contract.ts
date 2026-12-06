@@ -1,4 +1,21 @@
 import { z } from "zod";
+import {
+  CLOUD_IPC_CHANNELS,
+  type CloudBeginBrowserLoginRequest,
+  type CloudBeginBrowserLoginResult,
+  type CloudCompleteDesktopLoginRequest,
+  type CloudDesktopAuthStatus,
+  type CloudDesktopPublishRequest,
+  type CloudDesktopPublishResult,
+  type CloudListLocalReceiptsRequest,
+  type CloudListMyReleasesRequest,
+  type CloudLocalReleaseReceipt,
+  type CloudUnpublishDesktopReleaseRequest,
+  type CloudUnpublishDesktopReleaseResult,
+  type CloudUpdateDesktopReleaseRequest,
+  type CloudUploadProgressEvent,
+  type PressMakeCloudDesktopBridge,
+} from "@pressmake/cloud-contract";
 import type {
   BuiltArtifact,
   CodingRunRequest,
@@ -29,6 +46,23 @@ import type {
 } from "@pressmake/playtest/kernel";
 
 export type { CompactChatSessionResult, EnhancePromptRequest, EnhancePromptResult, LanPreviewSessionInfo };
+export {
+  CLOUD_IPC_CHANNELS,
+  type CloudBeginBrowserLoginRequest,
+  type CloudBeginBrowserLoginResult,
+  type CloudCompleteDesktopLoginRequest,
+  type CloudDesktopAuthStatus,
+  type CloudDesktopPublishRequest,
+  type CloudDesktopPublishResult,
+  type CloudListLocalReceiptsRequest,
+  type CloudListMyReleasesRequest,
+  type CloudLocalReleaseReceipt,
+  type CloudUnpublishDesktopReleaseRequest,
+  type CloudUnpublishDesktopReleaseResult,
+  type CloudUpdateDesktopReleaseRequest,
+  type CloudUploadProgressEvent,
+  type PressMakeCloudDesktopBridge,
+};
 
 export const WORKBENCH_SCHEME = "pressmake" as const;
 export const WORKBENCH_HOST = "workbench" as const;
@@ -331,6 +365,92 @@ export const PublishProjectToCloudRequestSchema = z
   .strict();
 export type PublishProjectToCloudRequest = z.infer<typeof PublishProjectToCloudRequestSchema>;
 
+const CLOUD_RELEASE_ID_PATTERN = /^[a-z0-9]{12,32}$/;
+
+export const CloudBeginBrowserLoginRequestSchema = z
+  .object({
+    provider: z.enum(["github", "email"]),
+    portalOrigin: z.string().trim().min(1).max(256).optional(),
+  })
+  .strict();
+
+export const CloudCompleteDesktopLoginRequestSchema = z
+  .object({
+    code: z.string().trim().min(16).max(256),
+    state: z.string().trim().min(16).max(256),
+  })
+  .strict();
+
+export const CloudDesktopPublishRequestSchema = z
+  .object({
+    publishOpId: z.string().trim().min(1).max(128),
+    projectId: z.string().min(1).max(128),
+    projectSessionId: z.string().uuid().optional(),
+    revision: z.number().int().positive(),
+    title: z.string().trim().min(1).max(80),
+    description: z.string().trim().max(500).optional(),
+    tags: z.array(z.string().trim().min(1).max(24)).max(6).optional(),
+    visibility: z.enum(["unlisted", "public"]),
+    includeCover: z.boolean().optional(),
+    parentReleaseId: z.string().trim().regex(CLOUD_RELEASE_ID_PATTERN).optional(),
+    allowPreviewShare: z.boolean().optional(),
+  })
+  .strict();
+
+export const CloudCancelPublishRequestSchema = z
+  .object({
+    publishOpId: z.string().trim().min(1).max(128),
+  })
+  .strict();
+
+export const CloudListMyReleasesRequestSchema = z
+  .object({
+    cursor: z.string().trim().min(1).max(256).optional(),
+    limit: z.number().int().min(1).max(48).optional(),
+    projectId: z.string().min(1).max(128).optional(),
+  })
+  .strict()
+  .optional();
+
+export const CloudListLocalReceiptsRequestSchema = z
+  .object({
+    projectId: z.string().min(1).max(128),
+    projectSessionId: z.string().uuid().optional(),
+  })
+  .strict();
+
+export const CloudUpdateDesktopReleaseRequestSchema = z
+  .object({
+    releaseId: z.string().trim().regex(CLOUD_RELEASE_ID_PATTERN),
+    patch: z
+      .object({
+        visibility: z.enum(["unlisted", "public"]).optional(),
+        title: z.string().trim().min(1).max(80).optional(),
+        description: z.string().trim().max(500).optional(),
+        tags: z.array(z.string().trim().min(1).max(24)).max(6).optional(),
+      })
+      .strict()
+      .refine(
+        (patch) =>
+          patch.visibility !== undefined ||
+          patch.title !== undefined ||
+          patch.description !== undefined ||
+          patch.tags !== undefined,
+        "At least one mutable release metadata field must be provided",
+      ),
+    projectId: z.string().min(1).max(128).optional(),
+    projectSessionId: z.string().uuid().optional(),
+  })
+  .strict();
+
+export const CloudUnpublishDesktopReleaseRequestSchema = z
+  .object({
+    releaseId: z.string().trim().regex(CLOUD_RELEASE_ID_PATTERN),
+    projectId: z.string().min(1).max(128).optional(),
+    projectSessionId: z.string().uuid().optional(),
+  })
+  .strict();
+
 export const CheckGodotDesktopTemplatesIpcRequestSchema = z
   .object({
     projectId: z.string().min(1).max(128),
@@ -562,6 +682,7 @@ export interface MainToWorkerRpcRequest {
     | "checkGodotDesktopTemplates"
     | "exportGodotDesktop"
     | "readSealedArtifactEntries"
+    | "prepareSealedArtifactForCloudPublish"
     | "markRevisionPublished"
     | "listInstalledPlugins"
     | "duplicateProject"

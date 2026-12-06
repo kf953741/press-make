@@ -5,6 +5,7 @@ export * from "./cloudflare-pages.js";
 export * from "./s3-r2.js";
 export * from "./github-pages.js";
 export * from "./byo-zip.js";
+export * from "./pressmake-cloud.js";
 
 import { ByoZipDeployAdapter } from "./byo-zip.js";
 import { CloudflarePagesDeployAdapter } from "./cloudflare-pages.js";

@@ -10,6 +10,25 @@ export * from "./credentials.js";
 export * from "./rpc.js";
 export * from "./engine-catalog.js";
 export * from "./deploy/index.js";
+export {
+  PressMakeCloudApiError,
+  PressMakeCloudClient,
+  exchangeDesktopAuthCode,
+  inspectAndValidateCoverFile,
+  listMyReleases,
+  logoutCloudSession,
+  prepareAndScanCloudPublishManifest,
+  publishArtifactToPressMakeCloud,
+  renderCloudPlayQrSvg,
+  resolvePressMakeCloudPortalOrigin,
+  unpublishRelease,
+  updateRelease,
+  verifySession,
+} from "./deploy/pressmake-cloud.js";
+export type {
+  PrepareSealedArtifactForCloudPublishRequest,
+  PrepareSealedArtifactForCloudPublishResult,
+} from "./rpc.js";
 export * from "./export-targets/profiles.js";
 export type { DraftPreviewSessionInfo, BuildDraftPreviewResult } from "./dev-preview.js";
 export type {

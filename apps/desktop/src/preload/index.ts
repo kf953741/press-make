@@ -1,5 +1,9 @@
 import { contextBridge, ipcRenderer } from "electron";
-import { IPC_CHANNELS } from "../shared/ipc-contract.js";
+import {
+  CLOUD_IPC_CHANNELS,
+  IPC_CHANNELS,
+  type CloudUploadProgressEvent,
+} from "../shared/ipc-contract.js";
 
 /**
  * Hardened sandboxed preload bridge for Press Make Workbench (`pressmake://workbench`).
@@ -105,6 +109,32 @@ const api = {
     ipcRenderer.invoke(IPC_CHANNELS.exportTargetPackage, req),
   publishProjectToCloud: (req: unknown) =>
     ipcRenderer.invoke(IPC_CHANNELS.publishProjectToCloud, req),
+  cloudGetAuthStatus: () => ipcRenderer.invoke(CLOUD_IPC_CHANNELS.getAuthStatus),
+  cloudBeginBrowserLogin: (req: unknown) =>
+    ipcRenderer.invoke(CLOUD_IPC_CHANNELS.beginBrowserLogin, req),
+  cloudCompleteDesktopLogin: (req: unknown) =>
+    ipcRenderer.invoke(CLOUD_IPC_CHANNELS.completeDesktopLogin, req),
+  cloudLogout: () => ipcRenderer.invoke(CLOUD_IPC_CHANNELS.logout),
+  cloudPublishRevision: (req: unknown) =>
+    ipcRenderer.invoke(CLOUD_IPC_CHANNELS.publishRevision, req),
+  cloudCancelPublish: (req: unknown) =>
+    ipcRenderer.invoke(CLOUD_IPC_CHANNELS.cancelPublish, req),
+  cloudListMyReleases: (req?: unknown) =>
+    ipcRenderer.invoke(CLOUD_IPC_CHANNELS.listMyReleases, req),
+  cloudListLocalReceipts: (req: unknown) =>
+    ipcRenderer.invoke(CLOUD_IPC_CHANNELS.listLocalReceipts, req),
+  cloudUpdateRelease: (req: unknown) =>
+    ipcRenderer.invoke(CLOUD_IPC_CHANNELS.updateRelease, req),
+  cloudUnpublishRelease: (req: unknown) =>
+    ipcRenderer.invoke(CLOUD_IPC_CHANNELS.unpublishRelease, req),
+  onCloudPublishProgress: (callback: (event: CloudUploadProgressEvent) => void) => {
+    const handler = (_event: Electron.IpcRendererEvent, payload: unknown) =>
+      callback(payload as CloudUploadProgressEvent);
+    ipcRenderer.on(CLOUD_IPC_CHANNELS.publishProgressPush, handler);
+    return () => {
+      ipcRenderer.removeListener(CLOUD_IPC_CHANNELS.publishProgressPush, handler);
+    };
+  },
   checkGodotDesktopTemplates: (req: unknown) =>
     ipcRenderer.invoke(IPC_CHANNELS.checkGodotDesktopTemplates, req),
   exportGodotDesktop: (req: unknown) =>
