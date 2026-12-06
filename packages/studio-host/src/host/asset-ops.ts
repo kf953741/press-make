@@ -24,6 +24,7 @@ import {
 import {
   CommandPayloadMismatchError,
   LedgerConflictError,
+  MAX_IMAGE_BYTES,
   checkPixelArtInWorkspace,
   classifyLibraryAssetKind,
   convertBlendToGlb,
@@ -78,6 +79,7 @@ import {
 } from "../rpc.js";
 import {
   adoptAndPromoteViaCreatorSessionOp,
+  decodeRasterSlotReference,
   prepareVerifiedRasterSlotTarget,
   resolveEligibleSessionAssetSlot,
   stageBaselineSlotBytesForUndo,
@@ -320,7 +322,7 @@ export async function runVerifiedAssetWriteOp<T>(
 
 async function importLocalModelForSlotOp(
   host: StudioHostOpsContext,
-  req: ImportLocalAssetRequest,
+  req: ImportLocalAssetRequest & { sourceFilePath: string },
   turnToken?: string,
 ): Promise<TurnExecutionResult> {
   return runVerifiedAssetWriteOp<{ targetPath: string; sha256: string }>(
@@ -384,18 +386,21 @@ export async function importAndAdoptLocalAssetOp(
     throw new Error(`Project needs repair before adopting asset: ${ctx.repairReason ?? "unknown"}`);
   }
   const turnToken = req.turnToken ?? turnOpts?.turnToken;
-  if (/\.glb$/i.test(req.sourceFilePath)) {
-    const eligibleGlb = resolveEligibleSessionAssetSlot(host, req.slotId, req.expectedRevision);
+  const eligible = resolveEligibleSessionAssetSlot(host, req.slotId, req.expectedRevision);
+  if (req.promoteToRevision === false && !eligible) {
+    throw new Error("Asset preview requires a declared slot in the active CreatorSession");
+  }
+  if ("sourceFilePath" in req && /\.glb$/i.test(req.sourceFilePath)) {
+    const sourceFilePath = req.sourceFilePath;
     if (
-      eligibleGlb &&
-      eligibleGlb.declaredSlot.kind === "model3d" &&
-      /^assets\/.+\.glb$/i.test(eligibleGlb.declaredSlot.adoptedPath)
+      eligible?.declaredSlot.kind === "model3d" &&
+      /^assets\/.+\.glb$/i.test(eligible.declaredSlot.adoptedPath)
     ) {
       return host.trackProjectWrite(ctx, turnToken, async (abortController) =>
         adoptAndPromoteViaCreatorSessionOp({
           host,
           ctx,
-          eligible: eligibleGlb,
+          eligible,
           expectedRevision: req.expectedRevision,
           expectedCasVersion: req.expectedCasVersion,
           turnToken,
@@ -406,8 +411,8 @@ export async function importAndAdoptLocalAssetOp(
             projectId: ctx.project.projectId,
             projectSessionId: ctx.projectSessionId,
             slotId: req.slotId,
-            sourceFilePath: req.sourceFilePath,
-            adoptedPath: eligibleGlb.declaredSlot.adoptedPath,
+            sourceFilePath,
+            adoptedPath: eligible.declaredSlot.adoptedPath,
             source: "inspector",
             label: `替换 3D 模型槽位 ${req.slotId}`,
           },
@@ -420,6 +425,7 @@ export async function importAndAdoptLocalAssetOp(
         }),
       );
     }
+    if (req.promoteToRevision === false) throw new Error("Asset preview requires a declared GLB slot");
     return importLocalModelForSlotOp(host, req, turnToken);
   }
   const proj = ctx.ledger.getProject(ctx.project.projectId);
@@ -427,19 +433,21 @@ export async function importAndAdoptLocalAssetOp(
 
   return host.trackProjectWrite(ctx, turnToken, async (abortController) => {
     const { signal } = abortController;
-    const bytes = await readRegularFileBounded(path.resolve(req.sourceFilePath), MAX_LOCAL_IMPORT_BYTES, signal);
+    if ("referenceImageDataUrl" in req && !eligible) {
+      throw new Error("Reference import requires a declared raster slot in the active CreatorSession");
+    }
+    const { bytes, mediaType: referenceType } = "referenceImageDataUrl" in req
+      ? decodeRasterSlotReference(req.referenceImageDataUrl)
+      : { bytes: await readRegularFileBounded(path.resolve(req.sourceFilePath), MAX_IMAGE_BYTES, signal), mediaType: undefined };
     signal.throwIfAborted();
     host.assertNotClosing(ctx);
-    const candidate = await importLocalCandidateAsset({
+    const importCandidate = () => importLocalCandidateAsset({
       projectId: ctx.project.projectId,
       slotId: req.slotId,
       bytes,
       ledger: ctx.ledger,
       store: ctx.store,
     });
-    signal.throwIfAborted();
-
-    const eligible = resolveEligibleSessionAssetSlot(host, req.slotId, req.expectedRevision);
     if (eligible) {
       const latestProj = ctx.ledger.getProject(ctx.project.projectId);
       if (!latestProj) throw new Error("Project missing from ledger");
@@ -454,18 +462,14 @@ export async function importAndAdoptLocalAssetOp(
       const baselineSourceRev =
         ctx.ledger.getRevision(ctx.project.projectId, req.expectedRevision)?.sourceRev ??
         host.resolveCurrentSourceRev(ctx).sourceRev;
-      const targetAdoptedPath =
-        eligible.declaredSlot.kind === "audio"
-          ? eligible.declaredSlot.adoptedPath
-          : (
-              await prepareVerifiedRasterSlotTarget({
-                ctx,
-                baselineSourceRev,
-                slotId: req.slotId,
-                declaredSlot: eligible.declaredSlot,
-                bytes,
-              })
-            ).adoptedPath;
+      const target = referenceType || eligible.declaredSlot.kind !== "audio"
+        ? await prepareVerifiedRasterSlotTarget({ ctx, baselineSourceRev, slotId: req.slotId, declaredSlot: eligible.declaredSlot, bytes })
+        : null;
+      if (referenceType && target?.mediaType !== referenceType) {
+        throw new Error("Reference image format does not match the data URL media type");
+      }
+      signal.throwIfAborted();
+      const candidate = await importCandidate();
       return adoptAndPromoteViaCreatorSessionOp({
         host,
         ctx,
@@ -481,7 +485,7 @@ export async function importAndAdoptLocalAssetOp(
           projectSessionId: ctx.projectSessionId,
           slotId: req.slotId,
           candidateId: candidate.candidateId,
-          adoptedPath: targetAdoptedPath,
+          adoptedPath: target?.adoptedPath ?? eligible.declaredSlot.adoptedPath,
           source: "inspector",
           label: `采用本地资产 ${req.slotId}`,
         },
@@ -489,6 +493,8 @@ export async function importAndAdoptLocalAssetOp(
       });
     }
 
+    const candidate = await importCandidate();
+    signal.throwIfAborted();
     const res = await host.runOrchestratedTurn({
       ctx,
       kind: "adopt_asset",
@@ -1544,6 +1550,9 @@ async function commitGeneratedSlotCandidateOp(
     : adoptCommandBase;
 
   const eligible = resolveEligibleSessionAssetSlot(host, req.slotId, req.expectedRevision);
+  if (req.promoteToRevision === false && !eligible) {
+    throw new Error("Asset preview requires a declared slot in the active CreatorSession");
+  }
   let res: SessionAssetAdoptionOutcome;
   if (eligible) {
     if (!candidate.localPath || path.dirname(candidate.localPath) !== ctx.store.candidatesDir || !candidate.contentHash) {
@@ -1951,6 +1960,10 @@ export async function adoptInlineGeneratedImageOp(
   if (!proj) throw new Error("Project missing from ledger");
 
   const turnToken = req.turnToken ?? turnOpts?.turnToken;
+  const eligible = resolveEligibleSessionAssetSlot(host, req.slotId, req.expectedRevision);
+  if (req.promoteToRevision === false && !eligible) {
+    throw new Error("Asset preview requires a declared slot in the active CreatorSession");
+  }
   return host.trackProjectWrite(ctx, turnToken, async (abortController) => {
     const { signal } = abortController;
     const cleanB64 = req.dataBase64.trim().replace(/^data:image\/(?:png|jpeg|webp);base64,/i, "");
@@ -1979,7 +1992,6 @@ export async function adoptInlineGeneratedImageOp(
     });
     signal.throwIfAborted();
 
-    const eligible = resolveEligibleSessionAssetSlot(host, req.slotId, req.expectedRevision);
     if (eligible) {
       const latestProj = ctx.ledger.getProject(ctx.project.projectId);
       if (!latestProj) throw new Error("Project missing from ledger");

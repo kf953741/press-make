@@ -121,10 +121,43 @@ export async function verifyDesktopSharedShip(worker: StudioWorkerBridge, target
     if (failing.ok || failing.promotable || !failing.reasons.some((reason) => reason.includes("shared_verification"))) {
       throw new Error(`Shared ship assertion failure was not recorded: ${JSON.stringify(failing.reasons)}`);
     }
+
+    // Delivery crash guard check: a broken candidate (startup throw) MUST be rejected before
+    // commit so the previously committed playable revision remains untouched.
+    const beforeBroken = await worker.call<StudioProjectSnapshot>("getProjectState");
+    const mainPath = path.join(targetDir, "src/main.ts");
+    const beforeSource = await readFile(mainPath);
+    const fault = "Intentional delivery crash guard smoke fault";
+    const brokenTurn = await worker.call<TurnExecutionResult>("submitManualFileEdit", {
+      ...project,
+      expectedRevision: failingRev,
+      expectedCasVersion: beforeBroken.pointers.casVersion,
+      summary: "Verify delivery crash guard blocks broken candidate",
+      edits: [
+        {
+          path: "src/main.ts",
+          content: `throw new Error(${JSON.stringify(fault)});\n${script}`,
+        },
+      ],
+    });
+    if (brokenTurn.committed || brokenTurn.keptRevision !== failingRev) {
+      throw new Error(
+        `Delivery crash guard failed to isolate broken candidate (committed=${String(brokenTurn.committed)}, keptRevision=${String(brokenTurn.keptRevision)})`,
+      );
+    }
+    const afterBroken = await worker.call<StudioProjectSnapshot>("getProjectState");
+    if (afterBroken.pointers.previewRev !== failingRev || afterBroken.pointers.casVersion !== beforeBroken.pointers.casVersion ||
+        !beforeSource.equals(await readFile(mainPath))) {
+      throw new Error("Delivery crash guard changed the playable preview pointer or workspace bytes");
+    }
+    if (!brokenTurn.evidence?.pageErrors.some((error) => error.includes(fault))) {
+      throw new Error("Delivery crash guard did not report the candidate startup exception");
+    }
+
     if (BrowserWindow.getAllWindows().some((win) => !before.has(win.id))) {
       throw new Error("Shared browser verification left an offscreen window open");
     }
-    return `Trusted input observed on tick 4 in both viewports, signed evidence ${marker.message}, failing revision refused`;
+    return `Trusted input observed on tick 4 in both viewports, signed evidence ${marker.message}, failing revision refused, broken candidate isolated`;
   } finally {
     await worker.call("closeProject");
   }

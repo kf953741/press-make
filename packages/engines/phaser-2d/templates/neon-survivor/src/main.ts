@@ -143,11 +143,12 @@ const game = new Phaser.Game({
   scene: [phaserScene],
 });
 
+let hudFrame = 0;
 function hudRaf(): void {
   if (sim.state.phase === "playing") syncUI();
-  window.requestAnimationFrame(hudRaf);
+  hudFrame = window.requestAnimationFrame(hudRaf);
 }
-window.requestAnimationFrame(hudRaf);
+hudFrame = window.requestAnimationFrame(hudRaf);
 
 document.getElementById("btn-start")!.addEventListener("click", (e) => {
   (e.currentTarget as HTMLElement | null)?.blur();
@@ -215,7 +216,7 @@ window.addEventListener("blur", () => {
 window.addEventListener("resize", () => syncUI());
 syncUI();
 
-initDormantPreviewBridge({
+const disposePreviewBridge = initDormantPreviewBridge({
   sim,
   specs: configFile.specs as readonly TuningSpecLike[],
   isReady: () => phaserScene.isSceneReady(),
@@ -228,6 +229,15 @@ initDormantPreviewBridge({
     phaserScene.handleJuiceEvents(evs);
     handleEvents(evs);
   },
+});
+
+window.addEventListener("pagehide", ({ persisted }) => {
+  if (persisted) return;
+  window.cancelAnimationFrame(hudFrame);
+  window.clearTimeout(toastTimer);
+  disposePreviewBridge();
+  game.destroy(true);
+  void audio.dispose();
 });
 
 declare global {
@@ -290,18 +300,10 @@ window.__PRESSMAKE__ = {
       boost: simInput?.boost ?? input.boost,
     };
     const count = Math.max(0, Math.min(600, Math.floor(ticks)));
-    for (let i = 0; i < count; i++) {
-      const evs = sim.step(merged);
-      if (evs.length) {
-        phaserScene.handleJuiceEvents(evs);
-        handleEvents(evs);
-      }
-    }
+    for (let i = 0; i < count; i++) phaserScene.stepSimulation(merged);
     syncUI();
   },
   applyConfigPatch(patch: Partial<SurvivorTuningValues>) {
     sim.applyTuningPatch(patch);
   },
 };
-
-void game;

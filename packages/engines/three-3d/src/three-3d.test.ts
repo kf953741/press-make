@@ -35,7 +35,9 @@ describe("@pressmake/engine-three-3d — Skyward Drift scaffold, constrained Thr
       'import { collectObjectMaterials } from "@pressmake/three-runtime/editable-props";',
       'import { mountSeatedDriver } from "@pressmake/three-runtime/hero-presentation";',
       'import { createVolumetricBeacon, createKitbashDressing as legacyDressing } from "@pressmake/three-runtime/scene-dressing";',
-      'console.log(RuntimeSession, createDrivingPhysicsCapability, createSurfaceSculptPaintCapability, createMechanismGraphCapability, capabilities, createCraftMaterial, createKitbashDressing === legacyDressing, collectObjectMaterials, mountSeatedDriver, createVolumetricBeacon);',
+      'import { createCombatJuicePack } from "@pressmake/three-runtime/combat-juice";',
+      'import { createArenaLightingRig, createContactShadowPool } from "@pressmake/three-runtime/render-pipeline";',
+      'console.log(RuntimeSession, createDrivingPhysicsCapability, createSurfaceSculptPaintCapability, createMechanismGraphCapability, capabilities, createCraftMaterial, createKitbashDressing === legacyDressing, collectObjectMaterials, mountSeatedDriver, createVolumetricBeacon, createCombatJuicePack, createArenaLightingRig, createContactShadowPool);',
     ].join("\n"));
     const validated = await engine.validate(ws, { timeoutMs: 30_000 });
     expect(validated.ok, JSON.stringify(validated.issues)).toBe(true);
@@ -46,6 +48,8 @@ describe("@pressmake/engine-three-3d — Skyward Drift scaffold, constrained Thr
     expect(js).toContain("cap.tactile-studio.sculpt-paint");
     expect(js).toContain("cap.rule-puzzle.mechanism-graph");
     expect(js).toContain("PressMakeCraft_");
+    expect(js).toContain("PressMakeCombatImpactRings");
+    expect(js).toContain("PressMakeArenaKeyLight");
     expect(js).not.toMatch(/require\(["'](?:node:|@pressmake\/)/);
     expect(js).not.toMatch(/(?:from|import\s*\()\s*["'](?:node:|@pressmake\/)/);
   });
@@ -196,11 +200,11 @@ describe("@pressmake/engine-three-3d — Skyward Drift scaffold, constrained Thr
       width: 1280,
       height: 720,
       setAttribute: noop,
+      remove: noop,
       getContext: (kind: string) => (kind === "2d" ? mockCtx : null),
     });
     const container = {
-      innerHTML: "",
-      appendChild: noop,
+      replaceChildren: noop,
       clientWidth: 1280,
       clientHeight: 720,
     } as unknown as HTMLElement;
@@ -214,6 +218,7 @@ describe("@pressmake/engine-three-3d — Skyward Drift scaffold, constrained Thr
     };
 
     const recorded: Array<{ tick: number; x: number; z: number }> = [];
+    const removeEventListener = vi.fn();
     let currentSim: VoxelArenaSim | null = null;
     vi.stubGlobal("document", { createElement: () => makeCanvas() });
     vi.stubGlobal("window", {
@@ -221,6 +226,7 @@ describe("@pressmake/engine-three-3d — Skyward Drift scaffold, constrained Thr
       innerWidth: 1280,
       innerHeight: 720,
       addEventListener: noop,
+      removeEventListener,
       requestAnimationFrame: () => 1,
       cancelAnimationFrame: noop,
     });
@@ -287,8 +293,22 @@ describe("@pressmake/engine-three-3d — Skyward Drift scaffold, constrained Thr
           expect(sample.x).toBe(baseline.x);
           expect(sample.z).toBe(baseline.z);
         }
+
+        // A presentation freeze cannot change the state for identical replay inputs.
+        const headless = new VoxelArenaSim(tuning, 42);
+        headless.start();
+        scene.resetTiming();
+        sim.restart(42, true);
+        const replayInput = { ...input, right: true, boost: true };
+        for (let i = 0; i < 120; i++) {
+          scene.stepSimulation(replayInput);
+          headless.step(replayInput);
+          expect(sim.state).toEqual(headless.state);
+        }
       } finally {
         scene.dispose();
+        scene.dispose();
+        expect(removeEventListener).toHaveBeenCalledOnce();
       }
     } finally {
       vi.unstubAllGlobals();

@@ -224,17 +224,20 @@ export const SubmitRollbackRequestSchema = z
   .strict();
 export type SubmitRollbackRequest = z.infer<typeof SubmitRollbackRequestSchema>;
 
-export const ImportLocalAssetRequestSchema = z
+const ImportLocalAssetFields = z
   .object({
     ...ProjectSessionFields,
     slotId: z.string().min(1).max(128),
-    sourceFilePath: z.string().min(1).max(1024),
     expectedRevision: z.number().int().positive(),
     expectedCasVersion: SafeNonNegativeIntSchema,
     promoteToRevision: z.boolean().optional(),
     turnToken: z.string().min(1).max(128).optional(),
   })
   .strict();
+export const ImportLocalAssetRequestSchema = z.union([
+  ImportLocalAssetFields.extend({ sourceFilePath: z.string().min(1).max(1024) }),
+  ImportLocalAssetFields.extend({ referenceImageDataUrl: z.string().min(16).max(24 * 1024 * 1024) }),
+]);
 export type ImportLocalAssetRequest = z.infer<typeof ImportLocalAssetRequestSchema>;
 
 export const AdoptVerifiedAssetToSessionRequestSchema = z
@@ -1089,6 +1092,7 @@ export const UndoEditCommandRequestSchema = z
     ...ProjectSessionFields,
     projectSessionEpoch: SafeNonNegativeIntSchema.optional(),
     discardDraftAtRevision: SafeNonNegativeIntSchema.optional(),
+    expectedOperationId: z.string().trim().min(1).max(128).optional(),
   })
   .strict();
 export type UndoEditCommandRequest = z.input<typeof UndoEditCommandRequestSchema>;
@@ -1107,6 +1111,13 @@ export const CreateCreatorCheckpointRequestSchema = z
     projectSessionEpoch: SafeNonNegativeIntSchema.optional(),
     label: z.string().trim().min(1).max(200).optional(),
     promoteToRevision: z.boolean().optional(),
+    expectedSlotPreview: z.object({
+      revision: z.number().int().positive(),
+      casVersion: SafeNonNegativeIntSchema,
+      slotId: z.string().min(1).max(128),
+      adoptedHash: z.string().regex(/^[a-f0-9]{64}$/),
+      adoptedPath: z.string().min(1).max(1024),
+    }).strict().optional(),
     turnToken: z.string().trim().min(1).max(128).optional(),
   })
   .strict();

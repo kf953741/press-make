@@ -8,7 +8,12 @@ import {
   type ParticleBurstDescriptor,
   type StageEditablePropSpec,
 } from "@pressmake/game-sdk";
-import type { NeonSurvivorSim, SimEvent, SimInput } from "./sim.js";
+import {
+  createCombatFeel2D,
+  type CombatFeel2DController,
+  type CombatFeel2DSnapshot,
+} from "@pressmake/engine-phaser-2d/combat-feel";
+import { createMulberry32, type NeonSurvivorSim, type SimEvent, type SimInput } from "./sim.js";
 
 export interface ProjectedObject {
   sceneId: string;
@@ -29,7 +34,7 @@ export interface ProjectedObject {
 
 interface PooledParticle {
   active: boolean;
-  kind: "spark" | "circle" | "ring";
+  kind: "spark" | "circle" | "ring" | "shard";
   x: number;
   y: number;
   vx: number;
@@ -41,6 +46,8 @@ interface PooledParticle {
   alpha: number;
   gravity: number;
   drag: number;
+  angle: number;
+  spin: number;
 }
 
 function parseHexColor(hex: string, fallback = 0xffffff): number {
@@ -70,12 +77,15 @@ class PooledParticleSystem {
       alpha: 1,
       gravity: 0,
       drag: 0.92,
+      angle: 0,
+      spin: 0,
     }));
   }
 
-  emitBurst(burst: ParticleBurstDescriptor | null, kind: "spark" | "circle" = "spark"): void {
+  emitBurst(burst: ParticleBurstDescriptor | null, kind: "spark" | "circle" | "shard" = "spark"): void {
     if (!burst || burst.particles.length === 0) return;
-    for (const p of burst.particles) {
+    for (let i = 0; i < burst.particles.length; i++) {
+      const p = burst.particles[i]!;
       const slot = this.nextSlot();
       slot.active = true;
       slot.kind = kind;
@@ -90,6 +100,8 @@ class PooledParticleSystem {
       slot.alpha = p.alpha;
       slot.gravity = p.gravity;
       slot.drag = p.drag;
+      slot.angle = Math.atan2(p.vy, p.vx);
+      slot.spin = ((i & 1) === 0 ? 1 : -1) * 9.5;
     }
   }
 
@@ -126,6 +138,9 @@ class PooledParticleSystem {
         slot.vy = slot.vy * damp + slot.gravity * dtSec;
         slot.x += slot.vx * dtSec;
         slot.y += slot.vy * dtSec;
+        if (slot.kind === "shard") {
+          slot.angle += slot.spin * dtSec;
+        }
       }
     }
   }
@@ -140,6 +155,20 @@ class PooledParticleSystem {
         const r = Math.max(4, slot.radius * (0.28 + 0.72 * t));
         gfx.lineStyle(2.5 * (1 - t * 0.6), slot.color, alpha);
         gfx.strokeCircle(slot.x, slot.y, r);
+      } else if (slot.kind === "shard") {
+        const len = Math.max(2.6, slot.radius * 2.2 * (1 - t * 0.55));
+        const wid = Math.max(1.2, slot.radius * 0.85 * (1 - t * 0.55));
+        const ca = Math.cos(slot.angle);
+        const sa = Math.sin(slot.angle);
+        gfx.fillStyle(slot.color, alpha);
+        gfx.fillTriangle(
+          slot.x + ca * len,
+          slot.y + sa * len,
+          slot.x - ca * len * 0.55 - sa * wid,
+          slot.y - sa * len * 0.55 + ca * wid,
+          slot.x - ca * len * 0.55 + sa * wid,
+          slot.y - sa * len * 0.55 - ca * wid,
+        );
       } else if (slot.kind === "spark") {
         const r = Math.max(1.2, slot.radius * (1 - t * 0.55));
         gfx.fillStyle(slot.color, alpha);
@@ -193,6 +222,7 @@ export class NeonSurvivorScene extends Phaser.Scene {
   private midBgGfx!: Phaser.GameObjects.Graphics;
   private gfx!: Phaser.GameObjects.Graphics;
   private fxGfx!: Phaser.GameObjects.Graphics;
+  private edgeFxGfx!: Phaser.GameObjects.Graphics;
   private heroSprite: Phaser.GameObjects.Image | null = null;
   private baseHeroScaleX = 1;
   private baseHeroScaleY = 1;
@@ -200,11 +230,21 @@ export class NeonSurvivorScene extends Phaser.Scene {
   private sceneReady = false;
   private selectedObjectId: string | null = null;
   private accumMs = 0;
+  private readonly motionPreference = typeof window === "object" && typeof window.matchMedia === "function"
+    ? window.matchMedia("(prefers-reduced-motion: reduce)") : null;
+  private reducedMotion = false;
+  private particleRng: () => number;
+  private readonly randomParticle = () => this.particleRng();
   private readonly juice: Juice2D<SimInput>;
+  private readonly combatFeel: CombatFeel2DController;
   private readonly particlePool = new PooledParticleSystem(160);
   private lastJuiceSnap: Juice2DStepSnapshot<SimInput> | null = null;
+  private lastCombatFeelSnap: CombatFeel2DSnapshot | null = null;
+  private pendingFirstKillFx = false;
   private prevEnemies = new Map<string, { x: number; y: number; kind: string }>();
+  private currEnemiesScratch = new Map<string, { x: number; y: number; kind: string }>();
   private prevGems = new Map<string, { x: number; y: number }>();
+  private currGemsScratch = new Map<string, { x: number; y: number }>();
 
   constructor(
     private readonly sim: NeonSurvivorSim,
@@ -213,11 +253,17 @@ export class NeonSurvivorScene extends Phaser.Scene {
     private readonly heroUrl?: string,
   ) {
     super("NeonSurvivorScene");
+    this.particleRng = createMulberry32(sim.state.seed);
+    this.reducedMotion = Boolean(sim.tuning.reducedMotion || this.motionPreference?.matches);
     this.juice = createJuice2D<SimInput>({
-      reducedMotion: Boolean(sim.tuning.reducedMotion),
+      reducedMotion: this.reducedMotion,
+      random: this.randomParticle,
       shake: { maxOffsetX: 16, maxOffsetY: 16, maxAngleRad: 0.04, decayPerSec: 2.2 },
       squash: { stiffness: 320, damping: 18 },
       flashColor: "#ffffff",
+    });
+    this.combatFeel = createCombatFeel2D({
+      reducedMotion: this.reducedMotion,
     });
   }
 
@@ -232,6 +278,7 @@ export class NeonSurvivorScene extends Phaser.Scene {
     this.midBgGfx = this.add.graphics().setDepth(1).setScrollFactor(0);
     this.gfx = this.add.graphics().setDepth(3);
     this.fxGfx = this.add.graphics().setDepth(12);
+    this.edgeFxGfx = this.add.graphics().setDepth(20).setScrollFactor(0);
     if (this.textures.exists("hero-drone")) {
       this.heroLoaded = true;
       this.heroSprite = this.add.image(0, 0, "hero-drone").setDisplaySize(44, 44).setDepth(5);
@@ -240,6 +287,12 @@ export class NeonSurvivorScene extends Phaser.Scene {
     }
     this.cameras.main.setBackgroundColor("#0b0e1e");
     this.sceneReady = true;
+    this.events.once("shutdown", () => {
+      this.sceneReady = false;
+      this.heroLoaded = false;
+      this.heroSprite = null;
+      this.particlePool.clear();
+    });
   }
 
   isSceneReady(): boolean {
@@ -262,30 +315,73 @@ export class NeonSurvivorScene extends Phaser.Scene {
     return this.lastJuiceSnap;
   }
 
+  getCombatFeelSnapshot(): CombatFeel2DSnapshot | null {
+    return this.lastCombatFeelSnap ?? this.combatFeel.getState();
+  }
+
   getParticleCount(): number {
     return this.particlePool.activeCount();
   }
 
   handleJuiceEvents(events: SimEvent[]): void {
-    const reduced = Boolean(this.sim.tuning.reducedMotion);
-    this.juice.setReducedMotion(reduced);
+    this.syncMotionPreference();
+    const reduced = this.reducedMotion;
     const s = this.sim.state;
     for (const ev of events) {
       if (ev.event === "game_start" || ev.event === "game_restart") {
         this.juice.reset();
+        this.combatFeel.reset();
         this.particlePool.clear();
+        this.particleRng = createMulberry32(s.seed);
+        this.lastJuiceSnap = null;
+        this.lastCombatFeelSnap = null;
         this.prevEnemies.clear();
+        this.currEnemiesScratch.clear();
         this.prevGems.clear();
+        this.currGemsScratch.clear();
+        this.pendingFirstKillFx = false;
         continue;
       }
       if (ev.event === "hazard_hit") {
-        const impact = this.juice.triggerImpact("heavy", {
+        let nearestX: number | undefined;
+        let nearestY: number | undefined;
+        let bestDistSq = Infinity;
+        for (let i = 0; i < s.enemies.length; i++) {
+          const e = s.enemies[i]!;
+          const dSq = (e.x - s.player.x) ** 2 + (e.y - s.player.y) ** 2;
+          if (dSq < bestDistSq) {
+            bestDistSq = dSq;
+            nearestX = e.x;
+            nearestY = e.y;
+          }
+        }
+        const hit = this.combatFeel.triggerPlayerHit({
+          playerX: s.player.x,
+          playerY: s.player.y,
+          ...(nearestX !== undefined && nearestY !== undefined ? { sourceX: nearestX, sourceY: nearestY } : {}),
+          fallbackDirX: -Math.cos(s.player.angle),
+          fallbackDirY: -Math.sin(s.player.angle),
+        });
+        if (hit.hitStopMs > 0) this.juice.hitStop.trigger(hit.hitStopMs);
+        if (hit.trauma > 0) this.juice.shake.addTrauma(hit.trauma);
+        this.juice.squash.impulse(1.34, 0.72);
+        this.juice.flash.trigger(FEEL_PRESETS.heavy.flashMs, "#ff4f6d");
+        const burst = createParticleBurst({
+          random: this.randomParticle,
           x: s.player.x,
           y: s.player.y,
-          colors: ["#ff4f6d", "#ffd43b", "#ffffff"],
+          intensity: "heavy",
+          count: hit.shardCount,
+          directionRad: Math.atan2(hit.dirY, hit.dirX),
+          spreadRad: Math.PI * 1.15,
+          gravity: 0,
+          colors: hit.shardColors,
+          reducedMotion: reduced,
         });
-        this.particlePool.emitBurst(impact.burst, "spark");
-        if (!reduced) this.particlePool.emitRing(s.player.x, s.player.y, 64, 0xff4f6d, 0.34);
+        this.particlePool.emitBurst(burst, "spark");
+        if (!reduced) {
+          this.particlePool.emitRing(s.player.x, s.player.y, hit.ringRadius, hit.ringColor, hit.ringDurationSec);
+        }
       } else if (ev.event === "upgrade_selected") {
         const impact = this.juice.triggerImpact("medium", {
           x: s.player.x,
@@ -296,17 +392,21 @@ export class NeonSurvivorScene extends Phaser.Scene {
         this.particlePool.emitBurst(impact.burst, "circle");
         if (!reduced) this.particlePool.emitRing(s.player.x, s.player.y, 72, 0x38f2ff, 0.36);
       } else if (ev.event === "objective_hit") {
-        this.juice.triggerImpact("light", {
+        const kill = this.combatFeel.triggerKill({
           x: s.player.x,
           y: s.player.y,
-          particles: false,
-          flash: false,
-          squash: false,
         });
+        if (kill.hitStopMs > 0) this.juice.hitStop.trigger(kill.hitStopMs);
+        if (kill.trauma > 0) this.juice.shake.addTrauma(kill.trauma);
+        if (kill.isFirstKill) {
+          this.pendingFirstKillFx = true;
+          this.juice.squash.impulse(1.14, 0.88);
+        }
       } else if (ev.event === "boost") {
         this.juice.shake.addTrauma(FEEL_PRESETS.light.trauma * 0.75);
         this.juice.squash.impulse(1.26, 0.79);
         const burst = createParticleBurst({
+          random: this.randomParticle,
           x: s.player.x - Math.cos(s.player.angle) * 14,
           y: s.player.y - Math.sin(s.player.angle) * 14,
           intensity: "light",
@@ -321,6 +421,7 @@ export class NeonSurvivorScene extends Phaser.Scene {
       } else if (ev.event === "run_clear") {
         this.juice.shake.addTrauma(FEEL_PRESETS.medium.trauma);
         const burst = createParticleBurst({
+          random: this.randomParticle,
           x: s.player.x,
           y: s.player.y,
           intensity: "heavy",
@@ -334,6 +435,7 @@ export class NeonSurvivorScene extends Phaser.Scene {
         this.juice.shake.addTrauma(FEEL_PRESETS.heavy.trauma);
         this.juice.flash.trigger(FEEL_PRESETS.heavy.flashMs);
         const burst = createParticleBurst({
+          random: this.randomParticle,
           x: s.player.x,
           y: s.player.y,
           intensity: "heavy",
@@ -346,66 +448,100 @@ export class NeonSurvivorScene extends Phaser.Scene {
     }
   }
 
-  update(_time: number, delta: number): void {
-    const clamped = Math.min(delta, 50);
-    this.accumMs += clamped;
-    const stepMs = 1000 / 60;
-    const stepDt = 1 / 60;
-    this.juice.setReducedMotion(Boolean(this.sim.tuning.reducedMotion));
+  private syncMotionPreference(): void {
+    const reduced = Boolean(this.sim.tuning.reducedMotion || this.motionPreference?.matches);
+    if (this.reducedMotion === reduced) return;
+    this.reducedMotion = reduced;
+    this.juice.setReducedMotion(reduced);
+    this.combatFeel.setReducedMotion(reduced);
+    if (reduced) this.particlePool.clear();
+  }
 
+  stepSimulation(input: SimInput): void {
+    this.syncMotionPreference();
+    const stepDt = 1 / 60;
+    const step = this.juice.step(stepDt);
+    this.lastJuiceSnap = step;
+    this.lastCombatFeelSnap = this.combatFeel.step(stepDt);
+    // Hit-stop affects presentation only. Both live play and replay consume one input per tick.
+    const events = this.sim.step(input);
+    if (events.length > 0) {
+      this.handleJuiceEvents(events);
+      this.onEvents(events);
+    }
+    if (this.sim.state.phase !== "playing" && this.juice.hitStop.active) this.juice.hitStop.reset();
+    this.emitDiffParticles();
+    if (!step.hitStop.combatFrozen && !this.juice.hitStop.active) this.particlePool.step(stepDt);
+  }
+
+  update(_time: number, delta: number): void {
+    this.syncMotionPreference();
+    this.accumMs += Math.min(delta, 50);
+    const stepMs = 1000 / 60;
     while (this.accumMs >= stepMs) {
       this.accumMs -= stepMs;
-      this.lastJuiceSnap = this.juice.step(stepDt);
-      // Hit-stop affects presentation. The live and headless paths consume the same simulation inputs.
-      const evs = this.sim.step(this.readInput());
-      if (evs.length > 0) {
-        this.handleJuiceEvents(evs);
-        this.onEvents(evs);
-      }
-      if (this.sim.state.phase !== "playing" && this.juice.hitStop.active) {
-        this.juice.hitStop.reset();
-      }
+      this.stepSimulation(this.readInput());
     }
-
-    if (!this.lastJuiceSnap?.hitStop.combatFrozen) this.particlePool.step(clamped / 1000);
     this.drawWorld();
   }
 
   private emitDiffParticles(): void {
     const s = this.sim.state;
-    const reduced = Boolean(this.sim.tuning.reducedMotion);
-    const currEnemies = new Map<string, { x: number; y: number; kind: string }>();
-    for (const e of s.enemies) currEnemies.set(e.id, { x: e.x, y: e.y, kind: e.kind });
+    const reduced = this.reducedMotion;
+    const currEnemies = this.currEnemiesScratch;
+    currEnemies.clear();
+    for (let i = 0; i < s.enemies.length; i++) {
+      const e = s.enemies[i]!;
+      currEnemies.set(e.id, { x: e.x, y: e.y, kind: e.kind });
+    }
     for (const [id, prev] of this.prevEnemies) {
       if (!currEnemies.has(id) && s.phase === "playing") {
-        const colorSet =
-          prev.kind === "brute"
+        const isFirstKill = this.pendingFirstKillFx;
+        if (isFirstKill) this.pendingFirstKillFx = false;
+        const colorSet = isFirstKill
+          ? ["#38f2ff", "#ffd43b", "#ffffff"]
+          : prev.kind === "brute"
             ? ["#8b5cf6", "#ffd43b", "#ffffff"]
             : prev.kind === "dasher"
               ? ["#ff922b", "#ffd43b", "#ffffff"]
               : ["#ff4fd8", "#38f2ff", "#ffffff"];
         const burst = createParticleBurst({
+          random: this.randomParticle,
           x: prev.x,
           y: prev.y,
-          intensity: prev.kind === "brute" ? "medium" : "light",
+          intensity: isFirstKill || prev.kind === "brute" ? "medium" : "light",
+          count: isFirstKill ? 12 : prev.kind === "brute" ? 11 : 8,
+          speedMin: isFirstKill ? 130 : 100,
+          speedMax: isFirstKill ? 290 : 225,
           gravity: 0,
           colors: colorSet,
           reducedMotion: reduced,
         });
-        this.particlePool.emitBurst(burst, "spark");
+        this.particlePool.emitBurst(burst, "shard");
         if (!reduced) {
-          const ringColor = prev.kind === "brute" ? 0x8b5cf6 : prev.kind === "dasher" ? 0xff922b : 0xff4fd8;
-          this.particlePool.emitRing(prev.x, prev.y, prev.kind === "brute" ? 44 : 28, ringColor, 0.24);
+          if (isFirstKill) {
+            this.particlePool.emitRing(prev.x, prev.y, 56, 0x38f2ff, 0.3);
+            this.particlePool.emitRing(prev.x, prev.y, 34, 0xffd43b, 0.22);
+          } else {
+            const ringColor = prev.kind === "brute" ? 0x8b5cf6 : prev.kind === "dasher" ? 0xff922b : 0xff4fd8;
+            this.particlePool.emitRing(prev.x, prev.y, prev.kind === "brute" ? 46 : 32, ringColor, 0.24);
+          }
         }
       }
     }
+    this.currEnemiesScratch = this.prevEnemies;
     this.prevEnemies = currEnemies;
 
-    const currGems = new Map<string, { x: number; y: number }>();
-    for (const g of s.gems) currGems.set(g.id, { x: g.x, y: g.y });
+    const currGems = this.currGemsScratch;
+    currGems.clear();
+    for (let i = 0; i < s.gems.length; i++) {
+      const g = s.gems[i]!;
+      currGems.set(g.id, { x: g.x, y: g.y });
+    }
     for (const [id, prev] of this.prevGems) {
       if (!currGems.has(id) && (s.phase === "playing" || s.phase === "upgrade")) {
         const burst = createParticleBurst({
+          random: this.randomParticle,
           x: prev.x,
           y: prev.y,
           intensity: "light",
@@ -417,10 +553,12 @@ export class NeonSurvivorScene extends Phaser.Scene {
         this.particlePool.emitBurst(burst, "circle");
       }
     }
+    this.currGemsScratch = this.prevGems;
     this.prevGems = currGems;
 
     if (!reduced && s.phase === "playing" && s.boostTicksLeft > 0 && s.tick % 2 === 0) {
       const trail = createParticleBurst({
+        random: this.randomParticle,
         x: s.player.x - Math.cos(s.player.angle) * 14,
         y: s.player.y - Math.sin(s.player.angle) * 14,
         intensity: "light",
@@ -508,28 +646,29 @@ export class NeonSurvivorScene extends Phaser.Scene {
   }
 
   private drawWorld(): void {
-    this.emitDiffParticles();
     const s = this.sim.state;
     const cam = this.cameras.main;
     const w = cam.width;
     const h = cam.height;
     const shakeSample = this.juice.shake.sample();
+    const feel = this.combatFeel.getState();
     const sq = this.juice.squash.getState();
     const flash = this.juice.flash.getState();
 
     cam.centerOn(s.player.x, s.player.y);
-    if (shakeSample.shake > 0) {
-      cam.scrollX += shakeSample.offsetX;
-      cam.scrollY += shakeSample.offsetY;
+    if (shakeSample.shake > 0 || feel.recoilX !== 0 || feel.recoilY !== 0) {
+      cam.scrollX += shakeSample.offsetX + feel.recoilX;
+      cam.scrollY += shakeSample.offsetY + feel.recoilY;
       cam.setRotation(shakeSample.angleRad * 0.35);
     } else {
       cam.setRotation(0);
     }
 
-    this.drawParallaxBackdrop(cam.scrollX, cam.scrollY, w, h);
+    this.drawParallaxBackdrop(this.reducedMotion ? 0 : cam.scrollX, this.reducedMotion ? 0 : cam.scrollY, w, h);
 
     this.gfx.clear();
     this.fxGfx.clear();
+    this.edgeFxGfx.clear();
 
     // Foreground cyber grid (1.0x)
     const gridStep = 64;
@@ -631,27 +770,29 @@ export class NeonSurvivorScene extends Phaser.Scene {
       }
     }
 
-    // Hero glow + sprite with SquashStretchSpring + HitFlashTimer
-    const blink = s.invulnTicks > 0 && Math.floor(s.invulnTicks / 4) % 2 === 0;
+    // Hero glow + sprite with SquashStretchSpring + HitFlashTimer + directional damage recoil
+    const heroDrawX = s.player.x + feel.recoilX * 0.35;
+    const heroDrawY = s.player.y + feel.recoilY * 0.35;
+    const blink = s.invulnTicks > 0 && (this.reducedMotion || Math.floor(s.invulnTicks / 4) % 2 === 0);
     this.gfx.lineStyle(2, 0x38f2ff, s.boostTicksLeft > 0 ? 0.92 : 0.38);
-    this.gfx.strokeCircle(s.player.x, s.player.y, s.boostTicksLeft > 0 ? 28 : 22);
+    this.gfx.strokeCircle(heroDrawX, heroDrawY, s.boostTicksLeft > 0 ? 28 : 22);
     if (this.heroSprite) {
-      this.heroSprite.setPosition(s.player.x, s.player.y);
+      this.heroSprite.setPosition(heroDrawX, heroDrawY);
       this.heroSprite.setRotation(s.player.angle + Math.PI / 2);
       this.heroSprite.setScale(this.baseHeroScaleX * sq.scaleX, this.baseHeroScaleY * sq.scaleY);
       this.heroSprite.setAlpha(blink ? 0.45 : 1);
       if (flash.active && flash.alpha > 0.35 && typeof this.heroSprite.setTintFill === "function") {
-        this.heroSprite.setTintFill(0xffffff);
+        this.heroSprite.setTintFill(parseHexColor(flash.color, 0xffffff));
       } else if (typeof this.heroSprite.clearTint === "function") {
         this.heroSprite.clearTint();
       }
     } else {
-      this.gfx.fillStyle(flash.active && flash.alpha > 0.4 ? 0xffffff : 0x38f2ff, blink ? 0.45 : 1);
-      this.gfx.fillEllipse(s.player.x, s.player.y, 32 * sq.scaleX, 32 * sq.scaleY);
+      this.gfx.fillStyle(flash.active && flash.alpha > 0.4 ? parseHexColor(flash.color, 0xffffff) : 0x38f2ff, blink ? 0.45 : 1);
+      this.gfx.fillEllipse(heroDrawX, heroDrawY, 32 * sq.scaleX, 32 * sq.scaleY);
     }
     if (flash.active && flash.alpha > 0.05) {
-      this.fxGfx.fillStyle(0xffffff, flash.alpha * 0.55);
-      this.fxGfx.fillCircle(s.player.x, s.player.y, 26);
+      this.fxGfx.fillStyle(parseHexColor(flash.color, 0xffffff), flash.alpha * 0.55);
+      this.fxGfx.fillCircle(heroDrawX, heroDrawY, 26);
     }
     if (this.selectedObjectId === "hero-drone") {
       this.gfx.lineStyle(2, 0xffd43b, 1);
@@ -659,6 +800,30 @@ export class NeonSurvivorScene extends Phaser.Scene {
     }
 
     this.particlePool.draw(this.fxGfx);
+
+    // Subtle crimson screen-edge danger vignette flash on player damage (0 draw calls on normal frames!)
+    if (feel.edgeFlashAlpha > 0.01) {
+      const edgeA = feel.edgeFlashAlpha;
+      const baseThick = Math.max(14, Math.round(Math.min(w, h) * 0.032));
+      const bands: readonly [number, number][] = [
+        [0, edgeA * 0.72],
+        [baseThick, edgeA * 0.36],
+        [baseThick * 2, edgeA * 0.14],
+      ];
+      for (let i = 0; i < bands.length; i++) {
+        const inset = bands[i]![0];
+        const alpha = bands[i]![1];
+        const spanW = Math.max(0, w - inset * 2);
+        const spanH = Math.max(0, h - inset * 2 - baseThick * 2);
+        this.edgeFxGfx.fillStyle(feel.edgeFlashColor, alpha);
+        this.edgeFxGfx.fillRect(inset, inset, spanW, baseThick);
+        this.edgeFxGfx.fillRect(inset, h - inset - baseThick, spanW, baseThick);
+        this.edgeFxGfx.fillRect(inset, inset + baseThick, baseThick, spanH);
+        this.edgeFxGfx.fillRect(w - inset - baseThick, inset + baseThick, baseThick, spanH);
+      }
+      this.edgeFxGfx.lineStyle(2, 0xff6b81, Math.min(0.8, edgeA * 1.35));
+      this.edgeFxGfx.strokeRect(1, 1, Math.max(1, w - 2), Math.max(1, h - 2));
+    }
   }
 
   projectObjects(): ProjectedObject[] {

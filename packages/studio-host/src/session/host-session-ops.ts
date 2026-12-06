@@ -210,7 +210,7 @@ export async function undoEditCommandOp(
     const revision = req.discardDraftAtRevision;
     return bridge.runCheckpoint(ctx, () => session.discardDraft(req.projectSessionEpoch ?? session.getEpoch(), revision));
   }
-  return session.undo(req.projectSessionEpoch ?? session.getEpoch());
+  return session.undo(req.projectSessionEpoch ?? session.getEpoch(), req.expectedOperationId);
 }
 
 export async function redoEditCommandOp(
@@ -272,6 +272,15 @@ export async function createCreatorCheckpointOp(
         bridge.assertNotClosing(ctx);
         bridge.assertMatchingProjectId(bridge.requireProject(), req.projectId, req.projectSessionId);
         bridge.assertWritable(ctx);
+        if (req.expectedSlotPreview) {
+          const expected = req.expectedSlotPreview;
+          const pointers = ctx.ledger.getProject(ctx.project.projectId)?.pointers;
+          const slot = snapshot.documentView.assetSlots.find((entry) => entry.slotId === expected.slotId);
+          if (pointers?.previewRev !== expected.revision || pointers.casVersion !== expected.casVersion ||
+              slot?.adoptedHash !== expected.adoptedHash || slot.adoptedPath !== expected.adoptedPath) {
+            throw new Error("The asset slot or its base revision changed before saving the preview");
+          }
+        }
         const tuningPatch: Record<string, number | boolean> = {};
         for (const [key, value] of Object.entries(configDraft.values)) {
           if (baseValues[key] !== value) tuningPatch[key] = value;

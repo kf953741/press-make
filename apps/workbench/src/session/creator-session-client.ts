@@ -14,6 +14,7 @@ import type {
 import type { SingleStageController } from "../stage-controller.js";
 import type {
   PressMakeDesktopBridge,
+  SlotPreviewExpectation,
   StageProjectionSnapshot,
   StudioProjectSnapshot,
 } from "../types.js";
@@ -549,10 +550,10 @@ export class CreatorSessionClient {
     };
   }
 
-  undo(): Promise<ClientDispatchEditOutcome> {
+  undo(expectedOperationId?: string): Promise<ClientDispatchEditOutcome> {
     const project = this.opts.getProjectSnapshot();
     return this.serialize(() => project && this.isCurrent(project)
-      ? this.undoLocked() : Promise.resolve({ ok: false, reason: "Project session changed" }));
+      ? this.undoLocked(expectedOperationId) : Promise.resolve({ ok: false, reason: "Project session changed" }));
   }
 
   discardDraft(project: StudioProjectSnapshot): Promise<ClientDispatchEditOutcome> {
@@ -583,7 +584,7 @@ export class CreatorSessionClient {
     });
   }
 
-  private async undoLocked(): Promise<ClientDispatchEditOutcome> {
+  private async undoLocked(expectedOperationId?: string): Promise<ClientDispatchEditOutcome> {
     const projectSnap = this.opts.getProjectSnapshot();
     if (this.opts.canEdit?.() === false) return { ok: false, reason: "Editing is currently read-only" };
     if (!projectSnap || typeof this.opts.desktop.undoEditCommand !== "function" || !this.snapshot) {
@@ -594,6 +595,7 @@ export class CreatorSessionClient {
       projectId: projectSnap.project.projectId,
       projectSessionId: projectSnap.projectSessionId,
       projectSessionEpoch: current.projectSessionEpoch,
+      ...(expectedOperationId ? { expectedOperationId } : {}),
     });
     return this.finishEdit(projectSnap, current, response.appliedCommand?.target, response);
   }
@@ -743,6 +745,7 @@ export class CreatorSessionClient {
     label?: string;
     promoteToRevision?: boolean;
     turnToken?: string;
+    expectedSlotPreview?: SlotPreviewExpectation;
   }): Promise<CreatorCheckpointResult | null> {
     const project = this.opts.getProjectSnapshot();
     const pending = this.mutationChain.then(() => project && this.isCurrent(project)
@@ -758,6 +761,7 @@ export class CreatorSessionClient {
     label?: string;
     promoteToRevision?: boolean;
     turnToken?: string;
+    expectedSlotPreview?: SlotPreviewExpectation;
   }): Promise<CreatorCheckpointResult | null> {
     const projectSnap = this.opts.getProjectSnapshot();
     if (!projectSnap || typeof this.opts.desktop.createCreatorCheckpoint !== "function") {
@@ -770,6 +774,7 @@ export class CreatorSessionClient {
       ...(opts?.label ? { label: opts.label } : {}),
       ...(opts?.turnToken ? { turnToken: opts.turnToken } : {}),
       ...(opts?.promoteToRevision !== undefined ? { promoteToRevision: opts.promoteToRevision } : {}),
+      ...(opts?.expectedSlotPreview ? { expectedSlotPreview: opts.expectedSlotPreview } : {}),
     });
     if (this.opts.getProjectSnapshot()?.projectSessionId === projectSnap.projectSessionId) {
       this.setSnapshot(res.snapshot);

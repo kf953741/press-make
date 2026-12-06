@@ -6,9 +6,10 @@ import {
   type AudioDirector,
   type AudioMetrics,
 } from "@pressmake/game-sdk";
+import { synthesizeCombatFeel2DBuffers } from "@pressmake/engine-phaser-2d/combat-feel";
 import type { SimEvent } from "./sim.js";
 
-const SYNTH_NOTES = [440, 523.25, 587.33, 659.25, 783.99, 880, 1046.5];
+const KILL_PITCH_SCALE = [0.96, 1.0, 1.05, 1.12, 1.18, 1.24, 1.32];
 
 function synthTonePool(
   ctx: AudioContext,
@@ -54,12 +55,16 @@ export interface NeonAudioOptions {
 
 export class NeonAudio {
   private readonly director: AudioDirector;
+  private readonly ownDirector: boolean;
   private rawCtx: AudioContext | null = null;
   private poolsRegistered = false;
   private unlockAttempted: boolean;
+  private disposed = false;
   private step = 0;
+  private killsInRun = 0;
 
   constructor(options: NeonAudioOptions = {}) {
+    this.ownDirector = !options.director;
     if (options.director) {
       this.director = options.director;
       this.unlockAttempted = true;
@@ -78,6 +83,7 @@ export class NeonAudio {
   }
 
   unlock(): Promise<boolean> {
+    if (this.disposed) return Promise.resolve(false);
     this.unlockAttempted = true;
     const res = this.director.unlock();
     this.ensurePools();
@@ -86,11 +92,13 @@ export class NeonAudio {
 
   suspendAll(): void {
     this.step = 0;
+    this.killsInRun = 0;
     this.director.stopAll();
   }
 
   setMuted(muted: boolean): void {
     this.director.setMuted(muted);
+    if (muted) this.director.stopAll();
   }
 
   isMuted(): boolean {
@@ -115,9 +123,14 @@ export class NeonAudio {
     }
     try {
       this.director.registerBuffer(
+        "first_kill",
+        synthesizeCombatFeel2DBuffers<AudioBufferLike>(this.rawCtx, "first_kill"),
+        { bus: "sfx", gainDb: 2.5, pitchJitter: 0.15 },
+      );
+      this.director.registerBuffer(
         "objective_hit",
-        synthTonePool(this.rawCtx, [659.25, 698.46, 740.0], 0.13, "triangle"),
-        { bus: "sfx", gainDb: 1.5, pitchJitter: 0.45 },
+        synthesizeCombatFeel2DBuffers<AudioBufferLike>(this.rawCtx, "enemy_kill"),
+        { bus: "sfx", gainDb: 1.5, pitchJitter: 0.4 },
       );
       this.director.registerBuffer(
         "boost",
@@ -126,8 +139,8 @@ export class NeonAudio {
       );
       this.director.registerBuffer(
         "hazard_hit",
-        synthTonePool(this.rawCtx, [175, 160, 190], 0.2, "noise"),
-        { bus: "sfx", gainDb: 2.5, pitchJitter: 0.35 },
+        synthesizeCombatFeel2DBuffers<AudioBufferLike>(this.rawCtx, "player_hit"),
+        { bus: "sfx", gainDb: 3.0, pitchJitter: 0.2 },
       );
       this.director.registerBuffer(
         "upgrade_selected",
@@ -156,23 +169,32 @@ export class NeonAudio {
   }
 
   playEvent(ev: SimEvent): void {
-    if (!this.unlockAttempted) return;
+    if (this.disposed || !this.unlockAttempted || this.isMuted()) return;
     this.ensurePools();
     switch (ev.event) {
       case "game_start":
-        if (this.director.has("game_start")) {
-          this.director.play("game_start", { bus: "music" });
-        } else {
-          this.director.playSynthCue("confirm", 0.45, { bus: "music" });
+      case "game_restart":
+        this.step = 0;
+        this.killsInRun = 0;
+        if (ev.event === "game_start") {
+          if (this.director.has("game_start")) {
+            this.director.play("game_start", { bus: "music" });
+          } else {
+            this.director.playSynthCue("confirm", 0.45, { bus: "music" });
+          }
         }
         break;
       case "objective_hit": {
-        const hz = SYNTH_NOTES[this.step % SYNTH_NOTES.length]!;
-        this.step += 1;
-        if (this.director.has("objective_hit")) {
-          this.director.play("objective_hit", { playbackRate: hz / 659.25 });
+        this.killsInRun += 1;
+        const isFirstKill = this.killsInRun === 1;
+        if (isFirstKill && this.director.has("first_kill")) {
+          this.director.play("first_kill", { playbackRate: 1.0 });
+        } else if (this.director.has("objective_hit")) {
+          const rate = KILL_PITCH_SCALE[this.step % KILL_PITCH_SCALE.length]!;
+          this.step += 1;
+          this.director.play("objective_hit", { playbackRate: rate });
         } else {
-          this.director.playSynthCue("collect", 0.7, { bus: "sfx" });
+          this.director.playSynthCue("collect", isFirstKill ? 0.92 : 0.72, { bus: "sfx" });
         }
         break;
       }
@@ -218,5 +240,12 @@ export class NeonAudio {
       default:
         break;
     }
+  }
+
+  async dispose(): Promise<void> {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.rawCtx = null;
+    if (this.ownDirector) await this.director.dispose();
   }
 }

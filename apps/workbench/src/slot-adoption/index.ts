@@ -1,0 +1,30 @@
+export {
+  SLOT_ADOPT_MAX_IMAGE_BYTES,
+  SLOT_ADOPT_POPOVER_WIDTH_PX,
+  canMutateSlotAdoption,
+  computeSlotAdoptionPopoverLayout,
+  extractSessionReferenceImages,
+  formatShortHash,
+  formatSlotBytes,
+  isAdoptableVisualSlotKind,
+  isRasterSlotKind,
+  isUnverifiedInlineRejection,
+  resolveExplicitStageSlot,
+  validateReferenceImageDataUrlForSlot,
+  type ReferenceImageDomContainer,
+  type ReferenceImageValidationResult,
+  type SessionReferenceImage,
+  type SessionReferenceSource,
+  type SlotAdoptionPreviewState,
+  type SlotAdoptionStatus,
+  type SlotAnchorRect,
+  type SlotPopoverLayout,
+  type SlotPopoverSize,
+  type SlotViewportSize,
+} from "./slot-adoption-model.js";
+
+export {
+  createSlotAdoptionController,
+  type SlotAdoptionController,
+  type SlotAdoptionControllerOptions,
+} from "./slot-adoption-popover.js";

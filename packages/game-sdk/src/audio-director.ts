@@ -281,6 +281,7 @@ export function createAudioDirector(options: AudioDirectorOptions = {}): AudioDi
   const voices = new Set<Voice>();
   let muted = options.muted === true;
   let unlocked = false;
+  let pendingUnlock: Promise<boolean> | null = null;
   let disposed = false;
   let droppedVoices = 0;
   let playedCount = 0;
@@ -571,18 +572,30 @@ export function createAudioDirector(options: AudioDirectorOptions = {}): AudioDi
     async unlock() {
       const g = ensureGraph();
       if (!g) return false;
-      try {
-        if (g.ctx.state !== "running") await g.ctx.resume();
-        // iOS Safari only unlocks after a buffer actually starts inside the gesture.
-        const src = g.ctx.createBufferSource();
-        src.buffer = g.ctx.createBuffer(1, 1, g.ctx.sampleRate);
-        src.connect(g.master);
-        src.start(0);
-        unlocked = g.ctx.state === "running";
-      } catch {
-        unlocked = false;
-      }
-      return unlocked;
+      if (unlocked && g.ctx.state === "running") return true;
+      if (pendingUnlock) return pendingUnlock;
+      pendingUnlock = (async () => {
+        let primer: ScheduledSourceLike | null = null;
+        try {
+          // Safari needs the silent buffer scheduled in the same gesture as resume().
+          const src = g.ctx.createBufferSource();
+          primer = src;
+          src.buffer = g.ctx.createBuffer(1, 1, g.ctx.sampleRate);
+          src.connect(g.master);
+          src.onended = () => { src.onended = null; src.disconnect(); };
+          src.start(0);
+          if (g.ctx.state !== "running") await g.ctx.resume();
+          unlocked = !disposed && g.ctx.state === "running";
+        } catch {
+          if (primer) {
+            primer.onended = null;
+            try { primer.disconnect(); } catch { /* The context may have closed. */ }
+          }
+          unlocked = false;
+        }
+        return unlocked;
+      })().finally(() => { pendingUnlock = null; });
+      return pendingUnlock;
     },
 
     registerBuffer(id, buffers, opts = {}) {
@@ -712,7 +725,7 @@ export function createAudioDirector(options: AudioDirectorOptions = {}): AudioDi
     setBusVolume(bus, db) {
       if (!isBus(bus)) throw new Error(`Unknown audio bus: ${String(bus)}`);
       busDb[bus] = clamp(finiteOr(db, busDb[bus]), -96, 12);
-      const g = ensureGraph();
+      const g = graph;
       if (!g) return;
       const t = now(g);
       const param = g.buses[bus].gain;
@@ -727,7 +740,7 @@ export function createAudioDirector(options: AudioDirectorOptions = {}): AudioDi
 
     setMuted(next) {
       muted = next === true;
-      const g = ensureGraph();
+      const g = graph;
       if (!g) return;
       const t = now(g);
       const param = g.master.gain;
@@ -752,13 +765,13 @@ export function createAudioDirector(options: AudioDirectorOptions = {}): AudioDi
     },
 
     getAudioMetrics() {
-      const g = ensureGraph();
+      const g = graph;
       const t = g ? now(g) : 0;
       const depth = g ? currentDuckDepth(t) : 0;
       const reduction = g?.limiter.reduction;
       return {
-        available: g !== null,
-        unlocked,
+        available: Boolean(g),
+        unlocked: unlocked && g?.ctx.state === "running",
         contextState: g ? g.ctx.state : disposed ? "closed" : "unavailable",
         muted,
         busDb: { ...busDb },

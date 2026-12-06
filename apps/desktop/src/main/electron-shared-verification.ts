@@ -1,11 +1,25 @@
 import { randomUUID } from "node:crypto";
 import { release } from "node:os";
 import { BrowserWindow, session } from "electron";
-import { canonicalJson } from "@pressmake/protocol";
+import { canonicalJson, type BuiltArtifact } from "@pressmake/protocol";
 import { sha256Hex } from "@pressmake/protocol/node";
 import {
-  classifyRenderMode,
+  IN_PAGE_FIND_LARGEST_CANVAS_RECT_FN,
+  IN_PAGE_INSTALL_DELIVERY_HEALTH_PROBE_FN,
   IN_PAGE_PROBE_RUNTIME_FN,
+  IN_PAGE_READ_DELIVERY_HEALTH_PROBE_FN,
+  assessNonBlankCanvasFrame,
+  classifyAssetUrlKind,
+  classifyHttpResponseAssetFailure,
+  classifyRenderMode,
+  collectInPageHealthFailures,
+  decodeStandardPngRgba,
+  formatCdpExceptionDetails,
+  inspectSealedArtifactBinaryAsset,
+  isHarmlessAssetPath,
+  parseCanvasFrameRect,
+  parseInPageDeliveryHealthSnapshot,
+  sanitizeDiagnosticUrl,
   startSealedArtifactServer,
   type RuntimeProbeResult,
   type SealedArtifactServer,
@@ -22,7 +36,7 @@ import {
 import { ELECTRON_OFFLINE_SCRIPT } from "./electron-offline-script.js";
 
 export const ELECTRON_SHARED_VERIFICATION_DRIVER_VERSION =
-  "electron-shared-verification@1.1.0";
+  "electron-shared-verification@1.2.0";
 
 // Electron keeps named in-memory sessions for the lifetime of the app.
 // Reuse scrubbed sessions so successive milestone pages do not accumulate them.
@@ -78,6 +92,8 @@ export interface ElectronSharedVerificationPageLike {
   dispatchKey(key: string, signal?: AbortSignal): Promise<void>;
   dispatchMouseClick(x: number, y: number, signal?: AbortSignal): Promise<void>;
   dispatchTouchTap(x: number, y: number, signal?: AbortSignal): Promise<void>;
+  captureFramePng?(signal?: AbortSignal): Promise<Buffer | null>;
+  drainPendingChecks?(): Promise<void>;
   close(): Promise<void>;
 }
 
@@ -88,6 +104,7 @@ export interface ElectronSharedVerificationOptions {
     readonly allowedOrigin: string;
     readonly requiresWebGL: boolean;
     readonly requireHardware3D?: boolean;
+    readonly artifact?: Pick<BuiltArtifact, "outDir" | "manifest">;
     readonly callbacks: ElectronSharedVerificationPageCallbacks;
     readonly signal?: AbortSignal;
   }) => Promise<ElectronSharedVerificationPageLike>;
@@ -247,6 +264,7 @@ async function createElectronOffscreenPage(params: {
   readonly requiresWebGL: boolean;
   readonly requireHardware3D?: boolean;
   readonly forceCanvas2d?: boolean;
+  readonly artifact?: Pick<BuiltArtifact, "outDir" | "manifest">;
   readonly callbacks: ElectronSharedVerificationPageCallbacks;
   readonly signal?: AbortSignal;
 }): Promise<ElectronSharedVerificationPageLike> {
@@ -254,6 +272,23 @@ async function createElectronOffscreenPage(params: {
   const { viewport, allowedOrigin, callbacks } = params;
   const partition = idlePartitions.pop() ?? `pm-shared-verify-${randomUUID()}`;
   const sess = session.fromPartition(partition, { cache: false });
+  const pendingAssetChecks: Promise<void>[] = [];
+  const checkedAssetPaths = new Set<string>();
+  const seenHarmlessFailedUrls = new Set<string>();
+  const seenCriticalFailedUrls = new Set<string>();
+  const readHeaderValue = (
+    headers: Record<string, string[]> | undefined,
+    name: string,
+  ): string | undefined => {
+    if (!headers) return undefined;
+    const lower = name.toLowerCase();
+    for (const [k, v] of Object.entries(headers)) {
+      if (k.toLowerCase() === lower) {
+        return Array.isArray(v) ? v[0] : String(v);
+      }
+    }
+    return undefined;
+  };
 
   sess.setPermissionRequestHandler((_wc, _perm, cb) => cb(false));
   sess.setPermissionCheckHandler(() => false);
@@ -281,9 +316,72 @@ async function createElectronOffscreenPage(params: {
   });
 
   sess.webRequest.onCompleted((details) => {
-    if (details.statusCode >= 400 && isSameOriginUrl(details.url, allowedOrigin)) {
-      callbacks.onMissingAsset(`HTTP ${details.statusCode} ${details.url}`);
+    if (
+      !details.url ||
+      details.url.startsWith("data:") ||
+      details.url.startsWith("blob:") ||
+      details.url.startsWith("about:") ||
+      !isSameOriginUrl(details.url, allowedOrigin)
+    ) {
+      return;
     }
+    if (isHarmlessAssetPath(details.url)) {
+      if (details.statusCode >= 400) seenHarmlessFailedUrls.add(details.url);
+      return;
+    }
+    const contentType = readHeaderValue(details.responseHeaders, "content-type");
+    const rawLen = readHeaderValue(details.responseHeaders, "content-length");
+    const contentLength = rawLen !== undefined && /^\d+$/.test(rawLen) ? Number(rawLen) : undefined;
+    const httpFailure = classifyHttpResponseAssetFailure({
+      url: details.url,
+      statusCode: details.statusCode,
+      contentType,
+      contentLength,
+      resourceType: details.resourceType,
+      allowedOrigin,
+    });
+    if (httpFailure?.blocking) {
+      seenCriticalFailedUrls.add(details.url);
+      callbacks.onMissingAsset(httpFailure.formatted);
+      return;
+    }
+    if (details.statusCode >= 200 && details.statusCode < 300 && params.artifact) {
+      const assetPath = new URL(details.url).pathname;
+      if (checkedAssetPaths.has(assetPath)) return;
+      checkedAssetPaths.add(assetPath);
+      const checkPromise = inspectSealedArtifactBinaryAsset(params.artifact, details.url, allowedOrigin)
+        .then((corrupt) => {
+          if (corrupt?.blocking) {
+            seenCriticalFailedUrls.add(details.url);
+            callbacks.onMissingAsset(corrupt.formatted);
+          }
+        })
+        .catch(() => {});
+      pendingAssetChecks.push(checkPromise);
+    }
+  });
+
+  sess.webRequest.onErrorOccurred?.((details) => {
+    if (
+      !details.url ||
+      details.url.startsWith("data:") ||
+      details.url.startsWith("blob:") ||
+      details.url.startsWith("about:") ||
+      !isSameOriginUrl(details.url, allowedOrigin)
+    ) {
+      return;
+    }
+    if (/ERR_ABORTED|ERR_BLOCKED_BY_CLIENT|NS_BINDING_ABORTED/i.test(details.error)) return;
+    if (isHarmlessAssetPath(details.url)) {
+      seenHarmlessFailedUrls.add(details.url);
+      return;
+    }
+    const kind = classifyAssetUrlKind(details.url);
+    if (kind === "harmless") return;
+    seenCriticalFailedUrls.add(details.url);
+    callbacks.onMissingAsset(
+      `[MISSING_ASSET:${kind}] Network failure (${details.error}) loading ${sanitizeDiagnosticUrl(details.url, allowedOrigin)}`,
+    );
   });
 
   const disableWebgl =
@@ -327,9 +425,30 @@ async function createElectronOffscreenPage(params: {
       callbacks.onOfflineBlocked(`blocked navigation outside sealed origin: ${navUrl}`);
     }
   });
-  win.webContents.on("console-message", ({ level, message }) => {
+  win.webContents.on("console-message", ({ level, message, lineNumber, sourceId }) => {
     if (level === "error") {
-      callbacks.onConsoleError(message);
+      if (
+        /Failed to load resource/i.test(message) &&
+        ((sourceId && isHarmlessAssetPath(sourceId)) ||
+          (seenHarmlessFailedUrls.size > 0 &&
+            seenCriticalFailedUrls.size === 0 &&
+            (!sourceId || seenHarmlessFailedUrls.has(sourceId))))
+      ) {
+        return;
+      }
+      const locSuffix =
+        sourceId && lineNumber > 0 && !/Failed to load resource/i.test(message)
+          ? ` @ ${sanitizeDiagnosticUrl(sourceId, allowedOrigin)}:${lineNumber}`
+          : "";
+      callbacks.onConsoleError(`${message}${locSuffix}`);
+    }
+  });
+
+  let latestPaintImage: Electron.NativeImage | null = null;
+  const getLatestPaint = () => latestPaintImage;
+  win.webContents.on("paint", (_ev, _dirty, image) => {
+    if (image && !image.isEmpty()) {
+      latestPaintImage = image;
     }
   });
 
@@ -349,6 +468,8 @@ async function createElectronOffscreenPage(params: {
     sess.webRequest.onBeforeRequest(null);
     sess.webRequest.onBeforeSendHeaders(null);
     sess.webRequest.onCompleted(null);
+    sess.webRequest.onErrorOccurred?.(null);
+    await Promise.allSettled(pendingAssetChecks);
     await sess.closeAllConnections();
     await sess.clearStorageData();
     await sess.clearData();
@@ -419,15 +540,17 @@ async function createElectronOffscreenPage(params: {
     cdp.attach("1.3");
     cdp.on("message", (_ev, method, payload) => {
       if (method === "Runtime.exceptionThrown") {
-        const desc =
-          payload?.exceptionDetails?.exception?.description ||
-          payload?.exceptionDetails?.text ||
-          "Uncaught page exception";
-        callbacks.onPageError(String(desc));
+        callbacks.onPageError(formatCdpExceptionDetails(payload?.exceptionDetails, allowedOrigin));
       }
     });
     await cdpSend("Page.enable", undefined, 8_000, params.signal);
     await cdpSend("Runtime.enable", undefined, 8_000, params.signal);
+    await cdpSend(
+      "Page.addScriptToEvaluateOnNewDocument",
+      { source: IN_PAGE_INSTALL_DELIVERY_HEALTH_PROBE_FN },
+      8_000,
+      params.signal,
+    );
     await cdpSend("Page.addScriptToEvaluateOnNewDocument", { source: ELECTRON_OFFLINE_SCRIPT }, 8_000, params.signal);
     if (viewport.isMobile) {
       await cdpSend(
@@ -535,6 +658,44 @@ async function createElectronOffscreenPage(params: {
         8_000,
         signal,
       );
+    },
+    async captureFramePng(signal) {
+      if (signal?.aborted) throw makeAbortError();
+      if (closing || win.isDestroyed()) return null;
+      latestPaintImage = null;
+      try {
+        win.webContents.invalidate();
+      } catch {
+        // ignore invalidate errors
+      }
+      await sleep(20, signal);
+      const deadline = Date.now() + 2_500;
+      while (Date.now() < deadline) {
+        if (signal?.aborted) throw makeAbortError();
+        if (closing || win.isDestroyed()) return null;
+        const paint = getLatestPaint();
+        if (paint && !paint.isEmpty()) {
+          const buf = paint.toPNG();
+          if (buf.byteLength > 0) return buf;
+        }
+        try {
+          const captured = await Promise.race([
+            win.webContents.capturePage(),
+            sleep(400, signal).then(() => null),
+          ]);
+          if (captured && !captured.isEmpty()) {
+            const buf = captured.toPNG();
+            if (buf.byteLength > 0) return buf;
+          }
+        } catch (err) {
+          if ((err as Error).name === "AbortError") throw err;
+        }
+        await sleep(40, signal);
+      }
+      return null;
+    },
+    async drainPendingChecks() {
+      await Promise.allSettled(pendingAssetChecks);
     },
     close,
   };
@@ -790,6 +951,7 @@ export function createElectronSharedVerificationTransport(
                 ...(request.requireHardware3D !== undefined
                   ? { requireHardware3D: request.requireHardware3D }
                   : {}),
+                artifact: request.artifact,
                 callbacks: {
                   onConsoleError: (msg) => consoleErrors.push(`[${vp.id}] ${msg}`),
                   onPageError: (msg) => pageErrors.push(`[${vp.id}] ${msg}`),
@@ -878,6 +1040,61 @@ export function createElectronSharedVerificationTransport(
                   signal,
                 );
                 if (final.tick !== endTick) throw new Error("Game advanced outside the verification clock");
+
+                if (replayEvents) {
+                  let canvasRect: ReturnType<typeof parseCanvasFrameRect> = null;
+                  let pngBytes: Buffer | null = null;
+                  if (page.captureFramePng) {
+                    const rawRect = await page.evaluate<unknown>(IN_PAGE_FIND_LARGEST_CANVAS_RECT_FN, 3_000, signal)
+                      .catch((err) => {
+                        if ((err as Error).name === "AbortError") throw err;
+                        return null;
+                      });
+                    canvasRect = parseCanvasFrameRect(rawRect);
+                    pngBytes = await page.captureFramePng(signal).catch((err) => {
+                      if ((err as Error).name === "AbortError") throw err;
+                      return null;
+                    });
+                  }
+                  const rawHealth = await page
+                    .evaluate<unknown>(IN_PAGE_READ_DELIVERY_HEALTH_PROBE_FN, 3_000, signal)
+                    .catch((err) => {
+                      if ((err as Error).name === "AbortError") throw err;
+                      return null;
+                    });
+                  const runtimeHealth = parseInPageDeliveryHealthSnapshot(rawHealth);
+                  await page.drainPendingChecks?.();
+                  const extraHealth = collectInPageHealthFailures({
+                    snapshot: runtimeHealth,
+                    viewportId: vp.id,
+                    allowedOrigin,
+                    existingPageErrors: pageErrors,
+                    existingConsoleErrors: consoleErrors,
+                    existingMissingAssets: missingAssets,
+                  });
+                  for (const pe of extraHealth.extraPageErrors) pageErrors.push(pe);
+                  for (const ma of extraHealth.extraMissingAssets) missingAssets.push(ma);
+
+                  if (page.captureFramePng) {
+                    if (!pngBytes) {
+                      pageErrors.push(
+                        `[${vp.id}] [BLANK_FRAME:NEVER_DRAWN] Failed to capture rendered frame for blank-canvas check`,
+                      );
+                    } else {
+                      const decoded = decodeStandardPngRgba(pngBytes);
+                      const canvasCheck = assessNonBlankCanvasFrame(decoded, canvasRect, vp, runtimeHealth);
+                      if (!canvasCheck.nonBlank) {
+                        pageErrors.push(
+                          `[${vp.id}] [BLANK_FRAME:${canvasCheck.classification.toUpperCase()}] ${canvasCheck.reason ?? "Canvas appears blank or uniform"}`,
+                        );
+                      }
+                    }
+                  } else if (runtimeHealth?.webglContextLost) {
+                    pageErrors.push(
+                      `[${vp.id}] [BLANK_FRAME:CONTEXT_LOST] WebGL rendering context lost during shared verification`,
+                    );
+                  }
+                }
                 return final;
               } finally {
                 try {

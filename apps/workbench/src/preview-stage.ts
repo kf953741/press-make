@@ -10,6 +10,7 @@ import {
 } from "./creator-craft/index.js";
 import { getSelectedObjectAssetSlot, getSelectedObjectTuningKeys } from "./creator-flow.js";
 import { el } from "./dom.js";
+import { createSlotAdoptionController } from "./slot-adoption/index.js";
 import { SingleStageController } from "./stage-controller.js";
 import { StageClipRecorder, type StageClip, type StageClipFrameSessionAdapter } from "./stage-recorder.js";
 import { StageAnnotatorController, type AnnotatorTool } from "./stage-annotator.js";
@@ -144,6 +145,7 @@ export function createPreviewStage(context: PreviewStageContext) {
     inspectorOpen: false,
     stageTransitioning: false,
     clipExportBusy: false,
+    pendingReselectEntityId: null as string | null,
   };
 
   let lastRecordedClip: { projectSessionId: string; clip: StageClip } | null = null;
@@ -170,7 +172,13 @@ export function createPreviewStage(context: PreviewStageContext) {
     getFallbackFps: () => localState.profilerSample?.fps ?? undefined,
     requestProjection: () => stage.bridge.requestProjection(),
     onSelectNode: (nodeId) => {
-      void stage.bridge.select(nodeId);
+      const preview = stage.getCurrentPreview();
+      void stage.bridge.select(nodeId).then((selectedId) => {
+        if (!selectedId || !preview || stage.getCurrentPreview() !== preview ||
+            !studioOwnsSession(preview.projectSessionId)) return;
+        const matched = stage.bridge.getLastProjection()?.objects.find((o) => o.objectId === selectedId);
+        if (matched) renderSelectedObjectUi(matched);
+      });
     },
     onSnapshot: (snapshot) => {
       if (isSceneInspectorVisible()) {
@@ -178,6 +186,49 @@ export function createPreviewStage(context: PreviewStageContext) {
       }
     },
     pollIntervalMs: 600,
+  });
+
+  const slotAdoption = createSlotAdoptionController({
+    appWindow: dom.appWindow,
+    stageFrameBox: dom.stageFrameBox,
+    selectionChip: dom.selectionChip,
+    btnSelAsset: dom.btnSelAsset,
+    composerSelectionChip: dom.composerSelectionChip,
+    btnClearComposerSelection: dom.btnClearComposerSelection,
+    composerAttachmentsRow: dom.composerAttachmentsRow,
+    chatScroll: dom.chatScroll,
+    desktop,
+    stage,
+    state,
+    ...(context.creatorSession ? { creatorSession: context.creatorSession } : {}),
+    t: (key, params) => context.settings.t(key, params),
+    isAnyWriteRunning: () => shell.isAnyWriteRunning(),
+    isSyncPendingSnapshot: (snap) => shell.isSyncPendingSnapshot(snap),
+    showToast: (msg, durationMs) => shell.showToast(msg, durationMs),
+    updateStatusChrome: () => shell.updateStatusChrome(),
+    refreshSnapshot: (projectSessionId) => context.projects.refreshSnapshot(projectSessionId),
+    mountPreviewRevision: (mountOpts) => mountPreviewRevision(mountOpts),
+    onOpenAssetsWorkshop: () => jumpToSelectedObject("assets"),
+    onAfterMutationSync: () => {
+      context.tuning.syncDraftFromSnapshot();
+      context.assets.renderAssetsPanel();
+      context.revisions.renderVersionPopover();
+      context.stream.renderStream();
+      shell.updateStatusChrome();
+    },
+    onReselectEntityAfterMount: (entityId) => {
+      if (stage.getBridgeMode() !== "connected") return;
+      const matched = stage.getLastProjection()?.objects.find((o) => o.objectId === entityId);
+      if (matched) {
+        localState.pendingReselectEntityId = null;
+        void stage.bridge.select(entityId);
+        renderSelectedObjectUi(matched);
+      } else {
+        localState.pendingReselectEntityId = entityId;
+        void stage.bridge.requestProjection();
+      }
+    },
+    isImageGenReady: () => Boolean(context.settings.getEffectiveMediaCapabilities().imageAvailable && context.settings.isAiReady()),
   });
 
   function readStageFrameCssRect(): { x: number; y: number; width: number; height: number } | null {
@@ -285,6 +336,7 @@ export function createPreviewStage(context: PreviewStageContext) {
       closeStageAnnotator();
       return;
     }
+    slotAdoption.closePopover();
     if (shellState.activeTab === "tuning") {
       const genBeforeSwitch = ++localState.annotatorGeneration;
       shell.setActiveTab("game");
@@ -767,16 +819,23 @@ export function createPreviewStage(context: PreviewStageContext) {
     dom.btnClipStudio.disabled = !hasProject || projectState.projectSwitching;
     dom.btnTheatreToggle.disabled = !currentPreview || projectState.projectSwitching;
     dom.btnTheatreToggle.classList.toggle("active", stageState.theatreMode);
+    slotAdoption.syncProjectSession(projectState.snapshot);
+    if (shellState.activeTab === "game") {
+      slotAdoption.resumeForActiveTab();
+    }
   }
 
   function pauseWave3ForInactiveTab(): void {
     closeStageAnnotator();
+    slotAdoption.pauseForInactiveTab();
     syncSceneInspectorVisibility();
     if (stageState.theatreMode) setStageTheatreMode(false);
   }
 
   function resetWave3Tools(): void {
+    localState.pendingReselectEntityId = null;
     pauseWave3ForInactiveTab();
+    slotAdoption.resetForProjectChange();
     setSceneInspectorOpen(false);
     resetSceneInspector();
     closeClipStudioModal();
@@ -792,6 +851,7 @@ export function createPreviewStage(context: PreviewStageContext) {
 
   function disposeWave3Tools(): void {
     resetWave3Tools();
+    slotAdoption.dispose();
     sceneInspector.dispose();
   }
 
@@ -1573,6 +1633,7 @@ export function createPreviewStage(context: PreviewStageContext) {
     }
 
     const reqSeq = ++localState.abRequestSeq;
+    slotAdoption.closePopover();
     shell.setActiveTab("game");
     stage.setAbState({
       active: true,
@@ -1842,6 +1903,7 @@ export function createPreviewStage(context: PreviewStageContext) {
       dom.selectionChip.classList.remove("visible");
       dom.composerSelectionChip.classList.remove("open");
       context.objectInspector?.render(null);
+      slotAdoption.syncSelectedObject(null);
       return;
     }
 
@@ -1862,9 +1924,11 @@ export function createPreviewStage(context: PreviewStageContext) {
     dom.composerSelectionLabel.textContent = `舞台选中：${obj.label}`;
     dom.composerSelectionChip.classList.add("open");
     context.objectInspector?.render(obj);
+    slotAdoption.syncSelectedObject(obj);
   }
 
   function clearSelectionUi(): void {
+    localState.pendingReselectEntityId = null;
     setPickMode(false);
     renderSelectedObjectUi(null);
     if (stage.getBridgeMode() === "connected") {
@@ -2245,6 +2309,16 @@ export function createPreviewStage(context: PreviewStageContext) {
       }
       scheduleInspectorRefresh();
       void context.creatorSession?.syncStageProjection(proj);
+      slotAdoption.onStageProjection(proj);
+      if (localState.pendingReselectEntityId) {
+        const reselected = proj.objects.find((o) => o.objectId === localState.pendingReselectEntityId);
+        if (reselected) {
+          localState.pendingReselectEntityId = null;
+          void stage.bridge.select(reselected.objectId);
+          renderSelectedObjectUi(reselected);
+          return;
+        }
+      }
       if (stageState.selectedObject && proj.selectedObjectId === stageState.selectedObject.objectId) {
         const updated = proj.objects.find((o) => o.objectId === stageState.selectedObject?.objectId);
         if (updated) {

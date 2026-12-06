@@ -127,6 +127,26 @@ it.for([
     if (adapter !== phaser && template !== "lantern-hopper") {
       expect(child?.worldPos?.z).toEqual(expect.any(Number));
     }
+    if (template === "voxel-arena" || template === "neon-survivor") {
+      const errors: string[] = [];
+      page.on("pageerror", (error) => errors.push(error.message));
+      page.on("console", (message) => {
+        if (message.type() === "error") errors.push(message.text());
+      });
+      await frame!.locator("#btn-start").click();
+      const combat = await frame!.evaluate(async () => {
+        const hook = (window as unknown as {
+          __PRESSMAKE__: { step(ticks: number, input: { boost: boolean }): void; getSnapshot(): unknown };
+        }).__PRESSMAKE__;
+        hook.step(2, { boost: true });
+        await new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+        return hook.getSnapshot();
+      });
+      const state = GameSnapshotSchema.parse(combat);
+      expect(state.phase).toBe("playing");
+      expect(state.recentEvents).toContain(template === "voxel-arena" ? "pulse_burst" : "boost");
+      expect(errors).toEqual([]);
+    }
   } finally {
     await page.close();
     await rm(temp, { recursive: true, force: true });

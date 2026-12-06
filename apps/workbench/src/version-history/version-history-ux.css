@@ -127,11 +127,12 @@
 
 /* Anchored Frosted Version History Popover */
 #verPopover.popover {
+  --pm-version-popover-width: min(352px, calc(100vw - 16px));
   position: fixed;
   top: 44px;
   left: 12px;
   right: auto;
-  width: min(352px, calc(100vw - 16px));
+  width: var(--pm-version-popover-width);
   max-height: min(460px, calc(100vh - 64px));
   padding: 0;
   gap: 0;

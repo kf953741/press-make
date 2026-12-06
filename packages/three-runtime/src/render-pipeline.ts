@@ -1118,3 +1118,613 @@ export function createCinemaPostPipeline(
     },
   };
 }
+
+/* -------------------------------------------------------------------------- */
+/*  Arena / MOBA Lighting Presets, Grounding Contact Shadows & Rim Clarity    */
+/* -------------------------------------------------------------------------- */
+
+export const ARENA_LIGHTING_PRESET_IDS = [
+  "arena-crisp",
+  "hero-daylight",
+  "twilight-clash",
+] as const;
+
+export type ArenaLightingPresetId = (typeof ARENA_LIGHTING_PRESET_IDS)[number];
+
+export interface ArenaLightingPreset {
+  readonly id: ArenaLightingPresetId;
+  readonly keyColor: string;
+  readonly keyIntensity: number;
+  readonly keyDirection: readonly [number, number, number];
+  readonly hemiSkyColor: string;
+  readonly hemiGroundColor: string;
+  readonly hemiIntensity: number;
+  readonly rimColor: string;
+  readonly rimIntensity: number;
+  readonly rimDirection: readonly [number, number, number];
+  readonly exposure: number;
+  readonly backgroundColor: string;
+  readonly fogColor: string;
+  readonly fogNear: number;
+  readonly fogFar: number;
+  readonly contactShadowColor: string;
+  readonly contactShadowOpacity: number;
+  readonly contactShadowSoftness: number;
+}
+
+export const ARENA_LIGHTING_PRESETS: Readonly<Record<ArenaLightingPresetId, ArenaLightingPreset>> = Object.freeze({
+  "arena-crisp": Object.freeze({
+    id: "arena-crisp",
+    keyColor: "#fff0d4",
+    keyIntensity: 2.25,
+    keyDirection: Object.freeze([0.52, 0.82, 0.42] as const),
+    hemiSkyColor: "#9fd4ff",
+    hemiGroundColor: "#1e2f4d",
+    hemiIntensity: 0.92,
+    rimColor: "#5ce1ff",
+    rimIntensity: 1.2,
+    rimDirection: Object.freeze([-0.58, 0.46, -0.68] as const),
+    exposure: 1.08,
+    backgroundColor: "#0f1a2e",
+    fogColor: "#162540",
+    fogNear: 44,
+    fogFar: 135,
+    contactShadowColor: "#070d1a",
+    contactShadowOpacity: 0.62,
+    contactShadowSoftness: 1.75,
+  }),
+  "hero-daylight": Object.freeze({
+    id: "hero-daylight",
+    keyColor: "#ffe6b5",
+    keyIntensity: 2.45,
+    keyDirection: Object.freeze([0.58, 0.78, 0.36] as const),
+    hemiSkyColor: "#bde4ff",
+    hemiGroundColor: "#3c4f4a",
+    hemiIntensity: 0.98,
+    rimColor: "#ffe09a",
+    rimIntensity: 1.1,
+    rimDirection: Object.freeze([-0.6, 0.5, -0.62] as const),
+    exposure: 1.05,
+    backgroundColor: "#1d3557",
+    fogColor: "#8ecae6",
+    fogNear: 50,
+    fogFar: 155,
+    contactShadowColor: "#111b2e",
+    contactShadowOpacity: 0.56,
+    contactShadowSoftness: 1.65,
+  }),
+  "twilight-clash": Object.freeze({
+    id: "twilight-clash",
+    keyColor: "#ffd9a8",
+    keyIntensity: 2.15,
+    keyDirection: Object.freeze([0.5, 0.8, 0.48] as const),
+    hemiSkyColor: "#8ec5ff",
+    hemiGroundColor: "#1b1f3b",
+    hemiIntensity: 0.95,
+    rimColor: "#38d9ff",
+    rimIntensity: 1.35,
+    rimDirection: Object.freeze([-0.62, 0.44, -0.65] as const),
+    exposure: 1.08,
+    backgroundColor: "#0b1220",
+    fogColor: "#0d172b",
+    fogNear: 40,
+    fogFar: 128,
+    contactShadowColor: "#040814",
+    contactShadowOpacity: 0.68,
+    contactShadowSoftness: 1.8,
+  }),
+});
+
+export function getArenaLightingPreset(id?: ArenaLightingPresetId | string): ArenaLightingPreset {
+  if (id && Object.hasOwn(ARENA_LIGHTING_PRESETS, id)) {
+    return ARENA_LIGHTING_PRESETS[id as ArenaLightingPresetId];
+  }
+  return ARENA_LIGHTING_PRESETS["arena-crisp"];
+}
+
+export interface ArenaLightingRigOptions {
+  readonly preset?: ArenaLightingPresetId;
+  readonly renderer?: THREE.WebGLRenderer | null;
+  /** Enable real-time directional shadows (defaults to true on real GPU, false on SwiftShader software WebGL). */
+  readonly enableShadows?: boolean;
+  readonly shadowExtent?: number;
+  readonly shadowMapSize?: number;
+  readonly keyDistance?: number;
+  readonly rimDistance?: number;
+  readonly applyBackground?: boolean;
+  readonly applyFog?: boolean;
+}
+
+export interface ArenaLightingRigHandle {
+  readonly keyLight: THREE.DirectionalLight;
+  readonly hemiLight: THREE.HemisphereLight;
+  readonly rimLight: THREE.DirectionalLight;
+  readonly shadowsEnabled: boolean;
+  readonly softwareRasterizer: boolean;
+  getPreset(): ArenaLightingPreset;
+  applyPreset(presetId: ArenaLightingPresetId): ArenaLightingPreset;
+  setFocus(x: number, y: number, z: number): void;
+  dispose(): void;
+}
+
+function normalizeTuple(dir: readonly [number, number, number], target: THREE.Vector3): THREE.Vector3 {
+  target.set(dir[0], dir[1], dir[2]);
+  if (target.lengthSq() <= 1e-8) {
+    target.set(0.5, 0.8, 0.4);
+  }
+  return target.normalize();
+}
+
+/**
+ * Calibrated 3-point top-down Arena / MOBA lighting rig with warm-key / cool-fill separation,
+ * silhouette-carving rim light, ACES Filmic exposure calibration, and SwiftShader-aware shadows.
+ */
+export function createArenaLightingRig(
+  scene: THREE.Scene,
+  opts: ArenaLightingRigOptions = {},
+): ArenaLightingRigHandle {
+  let currentPreset = getArenaLightingPreset(opts.preset);
+  const renderer = opts.renderer ?? null;
+  const softwareRasterizer = isSoftwareWebGlContext(
+    renderer && typeof renderer.getContext === "function" ? renderer.getContext() : null,
+  );
+  const shadowsEnabled = opts.enableShadows ?? !softwareRasterizer;
+  const shadowExtent = Math.max(8, Math.min(120, typeof opts.shadowExtent === "number" && Number.isFinite(opts.shadowExtent) ? opts.shadowExtent : 22));
+  const rawMapSize = typeof opts.shadowMapSize === "number" && Number.isFinite(opts.shadowMapSize)
+    ? Math.max(256, Math.min(2048, Math.round(opts.shadowMapSize)))
+    : softwareRasterizer
+      ? 512
+      : 1024;
+  const shadowMapSize = softwareRasterizer ? Math.min(rawMapSize, 512) : rawMapSize;
+  const keyDistance = Math.max(18, typeof opts.keyDistance === "number" && Number.isFinite(opts.keyDistance) ? opts.keyDistance : 38);
+  const rimDistance = Math.max(14, typeof opts.rimDistance === "number" && Number.isFinite(opts.rimDistance) ? opts.rimDistance : 28);
+  const applyBackground = opts.applyBackground ?? true;
+  const applyFog = opts.applyFog ?? true;
+
+  const previousToneMapping = renderer?.toneMapping;
+  const previousExposure = renderer?.toneMappingExposure;
+  const previousColorSpace = renderer?.outputColorSpace;
+  const previousShadowState = renderer?.shadowMap
+    ? { enabled: renderer.shadowMap.enabled, type: renderer.shadowMap.type }
+    : null;
+  const previousBackground = scene.background;
+  const previousFog = scene.fog;
+  const previousClearColor = applyBackground && typeof renderer?.getClearColor === "function"
+    ? renderer.getClearColor(new THREE.Color()) : null;
+  const previousClearAlpha = previousClearColor ? renderer?.getClearAlpha?.() : undefined;
+
+  const keyDir = normalizeTuple(currentPreset.keyDirection, new THREE.Vector3());
+  const rimDir = normalizeTuple(currentPreset.rimDirection, new THREE.Vector3());
+  const focusPos = new THREE.Vector3(0, 0, 0);
+
+  const hemiLight = new THREE.HemisphereLight(
+    currentPreset.hemiSkyColor,
+    currentPreset.hemiGroundColor,
+    currentPreset.hemiIntensity,
+  );
+  hemiLight.name = "PressMakeArenaHemiLight";
+  scene.add(hemiLight);
+
+  const keyLight = new THREE.DirectionalLight(currentPreset.keyColor, currentPreset.keyIntensity);
+  keyLight.name = "PressMakeArenaKeyLight";
+  keyLight.castShadow = shadowsEnabled;
+  keyLight.shadow.mapSize.set(shadowMapSize, shadowMapSize);
+  keyLight.shadow.camera.near = 2;
+  keyLight.shadow.camera.far = keyDistance * 2.5 + shadowExtent * 2;
+  keyLight.shadow.camera.left = -shadowExtent;
+  keyLight.shadow.camera.right = shadowExtent;
+  keyLight.shadow.camera.top = shadowExtent;
+  keyLight.shadow.camera.bottom = -shadowExtent;
+  keyLight.shadow.bias = -0.0006;
+  keyLight.shadow.normalBias = 0.04;
+  keyLight.shadow.camera.updateProjectionMatrix();
+  scene.add(keyLight);
+  scene.add(keyLight.target);
+
+  const rimLight = new THREE.DirectionalLight(currentPreset.rimColor, currentPreset.rimIntensity);
+  rimLight.name = "PressMakeArenaRimLight";
+  rimLight.castShadow = false;
+  scene.add(rimLight);
+  scene.add(rimLight.target);
+
+  let rigBackground: THREE.Color | null = null;
+  let rigFog: THREE.Fog | null = null;
+  let disposed = false;
+
+  function syncPositions(): void {
+    keyLight.target.position.copy(focusPos);
+    keyLight.position.copy(focusPos).addScaledVector(keyDir, keyDistance);
+    keyLight.target.updateMatrixWorld();
+    keyLight.updateMatrixWorld();
+
+    rimLight.target.position.copy(focusPos);
+    rimLight.position.copy(focusPos).addScaledVector(rimDir, rimDistance);
+    rimLight.target.updateMatrixWorld();
+    rimLight.updateMatrixWorld();
+  }
+
+  function applyPresetInternal(preset: ArenaLightingPreset): void {
+    currentPreset = preset;
+    normalizeTuple(preset.keyDirection, keyDir);
+    normalizeTuple(preset.rimDirection, rimDir);
+
+    hemiLight.color.set(preset.hemiSkyColor);
+    hemiLight.groundColor.set(preset.hemiGroundColor);
+    hemiLight.intensity = preset.hemiIntensity;
+
+    keyLight.color.set(preset.keyColor);
+    keyLight.intensity = preset.keyIntensity;
+
+    rimLight.color.set(preset.rimColor);
+    rimLight.intensity = preset.rimIntensity;
+
+    if (applyBackground) {
+      rigBackground = new THREE.Color(preset.backgroundColor);
+      scene.background = rigBackground;
+    }
+    if (applyFog) {
+      rigFog = new THREE.Fog(preset.fogColor, preset.fogNear, preset.fogFar);
+      scene.fog = rigFog;
+    }
+
+    if (renderer) {
+      try {
+        renderer.toneMapping = THREE.ACESFilmicToneMapping;
+        renderer.toneMappingExposure = preset.exposure;
+        renderer.outputColorSpace = THREE.SRGBColorSpace;
+        if (renderer.shadowMap) {
+          renderer.shadowMap.enabled = shadowsEnabled;
+          renderer.shadowMap.type = softwareRasterizer ? THREE.BasicShadowMap : THREE.PCFSoftShadowMap;
+        }
+        if (applyBackground && typeof renderer.setClearColor === "function") {
+          renderer.setClearColor(preset.backgroundColor, 1);
+        }
+      } catch {
+        // Allow minimal mock renderers without full property setters
+      }
+    }
+
+    syncPositions();
+  }
+
+  applyPresetInternal(currentPreset);
+
+  return {
+    keyLight,
+    hemiLight,
+    rimLight,
+    shadowsEnabled,
+    softwareRasterizer,
+    getPreset: () => currentPreset,
+    applyPreset(presetId: ArenaLightingPresetId): ArenaLightingPreset {
+      if (disposed) return currentPreset;
+      const next = getArenaLightingPreset(presetId);
+      applyPresetInternal(next);
+      return next;
+    },
+    setFocus(x: number, y: number, z: number): void {
+      if (disposed) return;
+      focusPos.set(
+        Number.isFinite(x) ? x : 0,
+        Number.isFinite(y) ? y : 0,
+        Number.isFinite(z) ? z : 0,
+      );
+      syncPositions();
+    },
+    dispose(): void {
+      if (disposed) return;
+      disposed = true;
+      keyLight.shadow.dispose();
+      scene.remove(keyLight, keyLight.target, hemiLight, rimLight, rimLight.target);
+      if (rigBackground && scene.background === rigBackground) {
+        scene.background = previousBackground;
+      }
+      if (rigFog && scene.fog === rigFog) {
+        scene.fog = previousFog;
+      }
+      if (renderer) {
+        try {
+          if (previousToneMapping !== undefined) renderer.toneMapping = previousToneMapping;
+          if (previousExposure !== undefined) renderer.toneMappingExposure = previousExposure;
+          if (previousColorSpace !== undefined) renderer.outputColorSpace = previousColorSpace;
+          if (previousShadowState && renderer.shadowMap) {
+            renderer.shadowMap.enabled = previousShadowState.enabled;
+            renderer.shadowMap.type = previousShadowState.type;
+          }
+          if (previousClearColor && renderer.getClearAlpha() === 1 &&
+              renderer.getClearColor(new THREE.Color()).equals(rigBackground!)) {
+            renderer.setClearColor(previousClearColor, previousClearAlpha);
+          }
+        } catch {
+          // Ignore mock renderer teardown errors
+        }
+      }
+    },
+  };
+}
+
+let cachedContactShadowTexture: THREE.DataTexture | null = null;
+let contactShadowTextureUsers = 0;
+
+function acquireGroundingShadowTexture(): THREE.DataTexture {
+  contactShadowTextureUsers += 1;
+  if (cachedContactShadowTexture) return cachedContactShadowTexture;
+  const size = 64;
+  const data = new Uint8Array(size * size * 4);
+  for (let y = 0; y < size; y++) {
+    const ny = ((y + 0.5) / size) * 2 - 1;
+    for (let x = 0; x < size; x++) {
+      const nx = ((x + 0.5) / size) * 2 - 1;
+      const d = Math.hypot(nx, ny);
+      // Dense crisp core under the base + smooth natural penumbra falloff
+      const alpha = d >= 1 ? 0 : Math.pow(Math.max(0, 1 - d * d), 1.85);
+      const idx = (y * size + x) * 4;
+      data[idx] = 255;
+      data[idx + 1] = 255;
+      data[idx + 2] = 255;
+      data[idx + 3] = Math.round(Math.max(0, Math.min(1, alpha)) * 255);
+    }
+  }
+  const tex = new THREE.DataTexture(data, size, size, THREE.RGBAFormat);
+  tex.magFilter = THREE.LinearFilter;
+  tex.minFilter = THREE.LinearFilter;
+  tex.generateMipmaps = false;
+  tex.needsUpdate = true;
+  cachedContactShadowTexture = tex;
+  return tex;
+}
+
+function releaseGroundingShadowTexture(): void {
+  contactShadowTextureUsers -= 1;
+  if (contactShadowTextureUsers !== 0) return;
+  cachedContactShadowTexture?.dispose();
+  cachedContactShadowTexture = null;
+}
+
+export interface GroundingContactShadowOptions {
+  readonly radiusX?: number;
+  readonly radiusZ?: number;
+  readonly color?: THREE.ColorRepresentation;
+  readonly opacity?: number;
+  readonly yOffset?: number;
+}
+
+export interface GroundingContactShadowHandle {
+  readonly mesh: THREE.Mesh;
+  setOpacity(opacity: number): void;
+  setRadius(radiusX: number, radiusZ?: number): void;
+  dispose(): void;
+}
+
+/**
+ * Creates a lightweight, zero-DOM-dependency radial-feathered grounding contact shadow decal
+ * so characters, towers, and props read as anchored on the arena deck under both real GPUs and SwiftShader.
+ */
+export function createGroundingContactShadow(
+  opts: GroundingContactShadowOptions = {},
+): GroundingContactShadowHandle {
+  const rx = Math.max(0.1, typeof opts.radiusX === "number" && Number.isFinite(opts.radiusX) ? opts.radiusX : 1.15);
+  const rz = Math.max(0.1, typeof opts.radiusZ === "number" && Number.isFinite(opts.radiusZ) ? opts.radiusZ : rx);
+  const opacity = Math.max(0, Math.min(1, typeof opts.opacity === "number" && Number.isFinite(opts.opacity) ? opts.opacity : 0.62));
+  const yOffset = typeof opts.yOffset === "number" && Number.isFinite(opts.yOffset) ? opts.yOffset : 0.03;
+
+  const geo = new THREE.PlaneGeometry(2, 2);
+  geo.rotateX(-Math.PI / 2);
+  const mat = new THREE.MeshBasicMaterial({
+    color: opts.color ?? 0x050914,
+    map: acquireGroundingShadowTexture(),
+    transparent: true,
+    opacity,
+    depthWrite: false,
+    polygonOffset: true,
+    polygonOffsetFactor: -1,
+  });
+  mat.userData.pmIgnoreArtRecipe = true;
+
+  const mesh = new THREE.Mesh(geo, mat);
+  mesh.name = "PressMakeGroundingContactShadow";
+  mesh.userData.pressmakeRole = "contact-shadow";
+  mesh.userData.pmIgnoreArtRecipe = true;
+  mesh.position.set(0, yOffset, 0);
+  mesh.scale.set(rx, 1, rz);
+  mesh.renderOrder = 2;
+  let disposed = false;
+
+  return {
+    mesh,
+    setOpacity(nextOpacity: number): void {
+      if (Number.isFinite(nextOpacity)) {
+        mat.opacity = Math.max(0, Math.min(1, nextOpacity));
+      }
+    },
+    setRadius(nextRx: number, nextRz?: number): void {
+      const sx = Math.max(0.1, Number.isFinite(nextRx) ? nextRx : rx);
+      const sz = Math.max(0.1, typeof nextRz === "number" && Number.isFinite(nextRz) ? nextRz : sx);
+      mesh.scale.set(sx, 1, sz);
+    },
+    dispose(): void {
+      if (disposed) return;
+      disposed = true;
+      mesh.removeFromParent();
+      geo.dispose();
+      mat.dispose();
+      releaseGroundingShadowTexture();
+    },
+  };
+}
+
+export interface ContactShadowPoolOptions {
+  readonly maxShadows?: number;
+  readonly color?: THREE.ColorRepresentation;
+  readonly opacity?: number;
+  readonly yOffset?: number;
+}
+
+export interface ContactShadowPoolHandle {
+  readonly mesh: THREE.InstancedMesh;
+  readonly capacity: number;
+  beginFrame(): void;
+  pushShadow(x: number, z: number, radiusX: number, radiusZ?: number, yOffset?: number): boolean;
+  commit(): number;
+  setColor(color: THREE.ColorRepresentation): void;
+  setOpacity(opacity: number): void;
+  dispose(): void;
+}
+
+/**
+ * Single-draw-call instanced grounding contact shadow pool for dynamic arena actors
+ * (heroes, minions, drones, pylons) with zero per-frame allocations.
+ */
+export function createContactShadowPool(
+  scene: THREE.Scene,
+  opts: ContactShadowPoolOptions = {},
+): ContactShadowPoolHandle {
+  const maxShadows = typeof opts.maxShadows === "number" && Number.isFinite(opts.maxShadows) ? opts.maxShadows : 64;
+  const capacity = Math.max(4, Math.min(256, Math.floor(maxShadows)));
+  const defaultY = typeof opts.yOffset === "number" && Number.isFinite(opts.yOffset) ? opts.yOffset : 0.032;
+  const opacity = Math.max(0, Math.min(1, typeof opts.opacity === "number" && Number.isFinite(opts.opacity) ? opts.opacity : 0.64));
+
+  const geo = new THREE.PlaneGeometry(2, 2);
+  geo.rotateX(-Math.PI / 2);
+  const mat = new THREE.MeshBasicMaterial({
+    color: opts.color ?? 0x050914,
+    map: acquireGroundingShadowTexture(),
+    transparent: true,
+    opacity,
+    depthWrite: false,
+    polygonOffset: true,
+    polygonOffsetFactor: -1,
+  });
+  mat.userData.pmIgnoreArtRecipe = true;
+
+  const mesh = new THREE.InstancedMesh(geo, mat, capacity);
+  mesh.name = "PressMakeContactShadowPool";
+  mesh.userData.pressmakeRole = "contact-shadow";
+  mesh.userData.pmIgnoreArtRecipe = true;
+  mesh.frustumCulled = false;
+  mesh.renderOrder = 2;
+  mesh.count = 0;
+  scene.add(mesh);
+
+  const dummy = new THREE.Object3D();
+  let cursor = 0;
+  let disposed = false;
+
+  return {
+    mesh,
+    capacity,
+    beginFrame(): void {
+      cursor = 0;
+    },
+    pushShadow(x: number, z: number, radiusX: number, radiusZ?: number, yOffset?: number): boolean {
+      if (disposed || cursor >= capacity) return false;
+      const sx = Math.max(0.08, Number.isFinite(radiusX) ? radiusX : 1);
+      const sz = Math.max(0.08, typeof radiusZ === "number" && Number.isFinite(radiusZ) ? radiusZ : sx);
+      const y = typeof yOffset === "number" && Number.isFinite(yOffset) ? yOffset : defaultY;
+      dummy.position.set(Number.isFinite(x) ? x : 0, y, Number.isFinite(z) ? z : 0);
+      dummy.rotation.set(0, 0, 0);
+      dummy.scale.set(sx, 1, sz);
+      dummy.updateMatrix();
+      mesh.setMatrixAt(cursor, dummy.matrix);
+      cursor += 1;
+      return true;
+    },
+    commit(): number {
+      if (disposed) return 0;
+      mesh.count = cursor;
+      mesh.instanceMatrix.needsUpdate = true;
+      return cursor;
+    },
+    setColor(color: THREE.ColorRepresentation): void {
+      mat.color.set(color);
+    },
+    setOpacity(nextOpacity: number): void {
+      if (Number.isFinite(nextOpacity)) {
+        mat.opacity = Math.max(0, Math.min(1, nextOpacity));
+      }
+    },
+    dispose(): void {
+      if (disposed) return;
+      disposed = true;
+      mesh.removeFromParent();
+      mesh.dispose();
+      geo.dispose();
+      mat.dispose();
+      releaseGroundingShadowTexture();
+    },
+  };
+}
+
+export interface CharacterRimReadabilityOptions {
+  readonly color?: THREE.ColorRepresentation;
+  readonly strength?: number;
+  readonly power?: number;
+}
+
+export interface CharacterRimUniforms {
+  readonly uPmRimColor: THREE.IUniform<THREE.Color>;
+  readonly uPmRimStrength: THREE.IUniform<number>;
+  readonly uPmRimPower: THREE.IUniform<number>;
+}
+
+/**
+ * Enhances PBR `MeshStandardMaterial` / `MeshPhysicalMaterial` with a lightweight Fresnel edge rim
+ * for crisp character & turret silhouette readability against busy arena backgrounds (zero extra draw calls).
+ */
+export function applyCharacterRimReadability<T extends THREE.MeshStandardMaterial>(
+  material: T,
+  opts: CharacterRimReadabilityOptions = {},
+): T {
+  const existing = material.userData.pressmakeRimUniforms as CharacterRimUniforms | undefined;
+  const color = new THREE.Color(opts.color ?? "#7de8ff");
+  const strength = Math.max(0, Math.min(2.5, typeof opts.strength === "number" && Number.isFinite(opts.strength) ? opts.strength : 0.42));
+  const power = Math.max(1.0, Math.min(6.0, typeof opts.power === "number" && Number.isFinite(opts.power) ? opts.power : 2.6));
+
+  if (existing?.uPmRimColor.value instanceof THREE.Color) {
+    existing.uPmRimColor.value.copy(color);
+    existing.uPmRimStrength.value = strength;
+    existing.uPmRimPower.value = power;
+    return material;
+  }
+
+  const uniforms: CharacterRimUniforms = {
+    uPmRimColor: { value: color },
+    uPmRimStrength: { value: strength },
+    uPmRimPower: { value: power },
+  };
+  material.userData.pressmakeRimUniforms = uniforms;
+
+  const prevCompile = material.onBeforeCompile;
+  const prevCacheKey = material.customProgramCacheKey;
+  material.customProgramCacheKey = () =>
+    `${typeof prevCacheKey === "function" ? prevCacheKey.call(material) : "std"}-pm-rim-v1`;
+
+  material.onBeforeCompile = (shader, renderer) => {
+    if (typeof prevCompile === "function") {
+      prevCompile.call(material, shader, renderer);
+    }
+    shader.uniforms.uPmRimColor = uniforms.uPmRimColor;
+    shader.uniforms.uPmRimStrength = uniforms.uPmRimStrength;
+    shader.uniforms.uPmRimPower = uniforms.uPmRimPower;
+    shader.fragmentShader = shader.fragmentShader
+      .replace(
+        "#include <common>",
+        `#include <common>
+uniform vec3 uPmRimColor;
+uniform float uPmRimStrength;
+uniform float uPmRimPower;`,
+      )
+      .replace(
+        "#include <dithering_fragment>",
+        `{
+  vec3 pmViewDir = normalize( vViewPosition + vec3( 1e-5 ) );
+  float pmNdv = clamp( dot( normalize( normal ), pmViewDir ), 0.0, 1.0 );
+  float pmRim = pow( max( 1.0 - pmNdv, 1e-4 ), uPmRimPower ) * uPmRimStrength;
+  gl_FragColor.rgb += uPmRimColor * pmRim;
+}
+#include <dithering_fragment>`,
+      );
+  };
+  material.needsUpdate = true;
+  return material;
+}

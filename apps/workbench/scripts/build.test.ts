@@ -19,7 +19,7 @@ it("builds production Workbench without sourcemaps, removes prior dev maps, and 
   await writeFile(path.join(outDir, "glb-webgl.js.map"), "stale webgl dev map");
   await exec(process.execPath, [script, "--outdir", outDir]);
 
-  expect((await readdir(outDir)).sort()).toEqual(["app.js", "cloud-community", "cloud-publish", "creator-craft", "glb-webgl.js", "index.html", "media", "model-switcher", "rail-templates-craft", "session", "studio-ux", "styles.css", "version-history"]);
+  expect((await readdir(outDir)).sort()).toEqual(["app.js", "cloud-community", "cloud-publish", "creator-craft", "glb-webgl.js", "index.html", "media", "model-switcher", "rail-templates-craft", "session", "slot-adoption", "studio-ux", "styles.css", "version-history"]);
   const mediaFiles = (await readdir(path.join(outDir, "media"))).sort();
   expect(mediaFiles).toContain("home-hero-cove.jpg");
   for (const cover of [
@@ -42,6 +42,7 @@ it("builds production Workbench without sourcemaps, removes prior dev maps, and 
   expect((await readdir(path.join(outDir, "model-switcher"))).sort()).toContain("model-switcher.css");
   expect((await readdir(path.join(outDir, "rail-templates-craft"))).sort()).toContain("rail-templates-craft.css");
   expect((await readdir(path.join(outDir, "creator-craft"))).sort()).toContain("creator-craft.css");
+  expect((await readdir(path.join(outDir, "slot-adoption"))).sort()).toContain("slot-adoption.css");
   const appBundle = await readFile(path.join(outDir, "app.js"), "utf8");
   const webglBundle = await readFile(path.join(outDir, "glb-webgl.js"), "utf8");
 
@@ -53,6 +54,8 @@ it("builds production Workbench without sourcemaps, removes prior dev maps, and 
   await assertBuiltWorkbenchAssets(outDir);
   await rm(path.join(outDir, "media", "tpl-cozy-garden.webp"));
   await expect(assertBuiltWorkbenchAssets(outDir)).rejects.toThrow(/tpl-cozy-garden\.webp/);
+  await rm(path.join(outDir, "slot-adoption", "slot-adoption.css"));
+  await expect(assertBuiltWorkbenchAssets(outDir)).rejects.toThrow(/slot-adoption\.css/);
   await rm(path.join(outDir, "creator-craft", "creator-craft.css"));
   await expect(assertBuiltWorkbenchAssets(outDir)).rejects.toThrow(/creator-craft\.css/);
 });

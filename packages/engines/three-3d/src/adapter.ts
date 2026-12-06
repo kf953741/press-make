@@ -130,6 +130,7 @@ const THREE_RUNTIME_IMPORTS = new Set([
   `${THREE_RUNTIME_PACKAGE}/arcade-car-physics`,
   `${THREE_RUNTIME_PACKAGE}/street-track`,
   `${THREE_RUNTIME_PACKAGE}/render-pipeline`,
+  `${THREE_RUNTIME_PACKAGE}/combat-juice`,
   `${THREE_RUNTIME_PACKAGE}/studio-ibl`,
   `${THREE_RUNTIME_PACKAGE}/cel-material`,
   `${THREE_RUNTIME_PACKAGE}/planar-wet-road`,

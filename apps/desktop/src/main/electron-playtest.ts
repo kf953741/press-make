@@ -32,10 +32,21 @@ import {
   IN_PAGE_CLEAR_RECORDER_FN,
   IN_PAGE_DRAIN_RECORDER_FN,
   IN_PAGE_FIND_LARGEST_CANVAS_RECT_FN,
+  IN_PAGE_INSTALL_DELIVERY_HEALTH_PROBE_FN,
   IN_PAGE_INSTALL_GAMEPLAY_CANVAS_PROBE_FN,
+  IN_PAGE_READ_DELIVERY_HEALTH_PROBE_FN,
   IN_PAGE_READ_GAMEPLAY_CANVAS_FN,
   assessNonBlankCanvasFrame,
+  classifyAssetUrlKind,
+  classifyHttpResponseAssetFailure,
+  collectInPageHealthFailures,
   finalizeFastSmokeEvidence,
+  formatCdpExceptionDetails,
+  inspectSealedArtifactBinaryAsset,
+  isHarmlessAssetPath,
+  parseCanvasFrameRect,
+  parseInPageDeliveryHealthSnapshot,
+  sanitizeDiagnosticUrl,
   type CanvasFrameRect,
   type NonBlankCanvasAssessment,
   PlaytestSessionLifecycle,
@@ -355,6 +366,7 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
           baseUrl: server.baseUrl,
           viewport: vp,
           profile: params.profile,
+          artifact: params.artifact,
           seed: params.seed,
           startSceneId: params.startSceneId,
           framesDir,
@@ -479,6 +491,9 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
     const consoleErrors: string[] = [];
     const waivedConsoleErrors: string[] = [];
     const pageErrors: string[] = [];
+    const missingAssets: string[] = [];
+    const nonBlockingWarnings: string[] = [];
+    const pendingAssetChecks: Promise<void>[] = [];
     const trace: InputTraceStep[] = [];
     const frameSmoke = path.join(framesDir, `01-${vp.id}-smoke.png`);
     let navigationError: string | undefined;
@@ -516,9 +531,13 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
       viewport: vp,
       allowedOrigin,
       profile: params.profile,
+      artifact: params.artifact,
       consoleErrors,
       waivedConsoleErrors,
       pageErrors,
+      missingAssets,
+      nonBlockingWarnings,
+      pendingAssetChecks,
       activeHandles,
       signal,
     });
@@ -690,7 +709,7 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
         }
       }
 
-      const canvasRect = await evalJson<CanvasFrameRect | null>(
+      const rawCanvasRect = await evalJson<unknown>(
         handle,
         IN_PAGE_FIND_LARGEST_CANVAS_RECT_FN,
         signal,
@@ -698,29 +717,52 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
         if ((err as Error).name === "AbortError") throw err;
         return null;
       });
+      const canvasRect = parseCanvasFrameRect(rawCanvasRect);
       if (canvasRect) hasCanvas = true;
 
+      let decoded: ReturnType<typeof decodeStandardPngRgba> | undefined;
       try {
         const pngBytes = await capturePngBytes(handle, startMs, "01-smoke", signal);
-        if (!pngBytes) {
-          pageErrors.push(`[${vp.id}] Failed to capture fast smoke evidence screenshot`);
-        } else {
-          const decoded = decodeStandardPngRgba(pngBytes);
-          if (decoded.width !== vp.width || decoded.height !== vp.height) {
-            throw new Error(`PNG dimensions ${decoded.width}x${decoded.height} do not match ${vp.width}x${vp.height}`);
-          }
-          await writeFile(frameSmoke, pngBytes, { signal });
-          frameSha256Hex = sha256Hex(pngBytes);
-          capturedSmoke = true;
-          canvasCheck = assessNonBlankCanvasFrame(decoded, canvasRect, vp);
+        if (!pngBytes) throw new Error("No valid PNG frame");
+        const frame = decodeStandardPngRgba(pngBytes);
+        if (frame.width !== vp.width || frame.height !== vp.height) {
+          throw new Error(`PNG dimensions ${frame.width}x${frame.height} do not match ${vp.width}x${vp.height}`);
         }
+        await writeFile(frameSmoke, pngBytes, { signal });
+        frameSha256Hex = sha256Hex(pngBytes);
+        capturedSmoke = true;
+        decoded = frame;
       } catch (err) {
         if ((err as Error).name === "AbortError") throw err;
         pageErrors.push(
           `[${vp.id}] Failed to capture fast smoke evidence screenshot: ${err instanceof Error ? err.message : String(err)}`,
         );
       }
+      const rawHealth = await evalJson<unknown>(
+        handle,
+        IN_PAGE_READ_DELIVERY_HEALTH_PROBE_FN,
+        signal,
+      ).catch((err) => {
+        if ((err as Error).name === "AbortError") throw err;
+        return null;
+      });
+      const runtimeHealth = parseInPageDeliveryHealthSnapshot(rawHealth);
+      if (decoded) canvasCheck = assessNonBlankCanvasFrame(decoded, canvasRect, vp, runtimeHealth);
+
+      await Promise.allSettled(pendingAssetChecks);
+      const extraHealth = collectInPageHealthFailures({
+        snapshot: runtimeHealth,
+        viewportId: vp.id,
+        allowedOrigin,
+        existingPageErrors: pageErrors,
+        existingConsoleErrors: consoleErrors,
+        existingMissingAssets: missingAssets,
+      });
+      for (const pe of extraHealth.extraPageErrors) pageErrors.push(pe);
+      for (const ma of extraHealth.extraMissingAssets) missingAssets.push(ma);
+
     } finally {
+      await Promise.allSettled(pendingAssetChecks);
       await handle.close().catch(() => {});
     }
 
@@ -765,6 +807,8 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
       consoleErrors,
       waivedConsoleErrors,
       pageErrors,
+      missingAssets,
+      nonBlockingWarnings,
       durationMs: Math.max(0, Date.now() - startMs),
     });
 
@@ -784,9 +828,13 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
     viewport: ViewportPreset;
     allowedOrigin: string;
     profile: Pick<PlaytestProfile, "engineId" | "requireHardware3D" | "requiresWebGL" | "waivedConsolePatterns">;
+    artifact?: Pick<BuiltArtifact, "outDir" | "manifest">;
     consoleErrors: string[];
     waivedConsoleErrors: string[];
     pageErrors: string[];
+    missingAssets?: string[];
+    nonBlockingWarnings?: string[];
+    pendingAssetChecks?: Promise<void>[];
     onConsoleError?: (message: string) => void;
     onPageError?: (message: string) => void;
     activeHandles: Set<ElectronPlaytestPageHandle>;
@@ -801,6 +849,30 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
     const pushPageError = (message: string) => {
       if (params.onPageError) params.onPageError(message);
       else params.pageErrors.push(`[${vp.id}] ${message}`);
+    };
+    const pushMissingAsset = (formatted: string) => {
+      const tagged = `[${vp.id}] ${formatted}`;
+      if (params.missingAssets) {
+        if (!params.missingAssets.includes(tagged)) params.missingAssets.push(tagged);
+      } else {
+        pushConsoleError(formatted);
+      }
+    };
+    const seenHarmlessFailedUrls = new Set<string>();
+    const seenCriticalFailedUrls = new Set<string>();
+    const checkedAssetPaths = new Set<string>();
+    const readHeaderValue = (
+      headers: Record<string, string[]> | undefined,
+      name: string,
+    ): string | undefined => {
+      if (!headers) return undefined;
+      const lower = name.toLowerCase();
+      for (const [k, v] of Object.entries(headers)) {
+        if (k.toLowerCase() === lower) {
+          return Array.isArray(v) ? v[0] : String(v);
+        }
+      }
+      return undefined;
     };
     // Non-persistent partition (no `persist:` prefix): zero disk state, zero cookies/cache shared!
     const partition = `pm-playtest-${randomUUID()}`;
@@ -836,6 +908,85 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
         return;
       }
       callback({ cancel: false });
+    });
+
+    sess.webRequest.onCompleted?.((details) => {
+      if (
+        !details.url ||
+        details.url.startsWith("data:") ||
+        details.url.startsWith("blob:") ||
+        details.url.startsWith("about:") ||
+        !isAllowedEgressUrl(details.url, params.allowedOrigin)
+      ) {
+        return;
+      }
+      if (isHarmlessAssetPath(details.url)) {
+        if (details.statusCode >= 400) {
+          seenHarmlessFailedUrls.add(details.url);
+          params.nonBlockingWarnings?.push(
+            `[${vp.id}] Ignored harmless HTTP ${details.statusCode} for ${sanitizeDiagnosticUrl(details.url, params.allowedOrigin)}`,
+          );
+        }
+        return;
+      }
+      const contentType = readHeaderValue(details.responseHeaders, "content-type");
+      const rawLen = readHeaderValue(details.responseHeaders, "content-length");
+      const contentLength = rawLen !== undefined && /^\d+$/.test(rawLen) ? Number(rawLen) : undefined;
+      const httpFailure = classifyHttpResponseAssetFailure({
+        url: details.url,
+        statusCode: details.statusCode,
+        contentType,
+        contentLength,
+        resourceType: details.resourceType,
+        allowedOrigin: params.allowedOrigin,
+      });
+      if (httpFailure?.blocking) {
+        seenCriticalFailedUrls.add(details.url);
+        tracePt(params.startMs, params.tag, `missingAsset: ${httpFailure.formatted}`);
+        pushMissingAsset(httpFailure.formatted);
+        return;
+      }
+      if (details.statusCode >= 200 && details.statusCode < 300 && params.artifact) {
+        const assetPath = new URL(details.url).pathname;
+        if (checkedAssetPaths.has(assetPath)) return;
+        checkedAssetPaths.add(assetPath);
+        const checkPromise = inspectSealedArtifactBinaryAsset(params.artifact, details.url, params.allowedOrigin)
+          .then((corrupt) => {
+            if (corrupt?.blocking) {
+              seenCriticalFailedUrls.add(details.url);
+              tracePt(params.startMs, params.tag, `corruptAsset: ${corrupt.formatted}`);
+              pushMissingAsset(corrupt.formatted);
+            }
+          })
+          .catch(() => {});
+        params.pendingAssetChecks?.push(checkPromise);
+      }
+    });
+
+    sess.webRequest.onErrorOccurred?.((details) => {
+      if (
+        !details.url ||
+        details.url.startsWith("data:") ||
+        details.url.startsWith("blob:") ||
+        details.url.startsWith("about:") ||
+        !isAllowedEgressUrl(details.url, params.allowedOrigin)
+      ) {
+        return;
+      }
+      if (/ERR_ABORTED|ERR_BLOCKED_BY_CLIENT|NS_BINDING_ABORTED/i.test(details.error)) return;
+      if (isHarmlessAssetPath(details.url)) {
+        seenHarmlessFailedUrls.add(details.url);
+        params.nonBlockingWarnings?.push(
+          `[${vp.id}] Ignored harmless request failure (${details.error}) for ${sanitizeDiagnosticUrl(details.url, params.allowedOrigin)}`,
+        );
+        return;
+      }
+      const kind = classifyAssetUrlKind(details.url);
+      if (kind === "harmless") return;
+      seenCriticalFailedUrls.add(details.url);
+      const formatted = `[MISSING_ASSET:${kind}] Network failure (${details.error}) loading ${sanitizeDiagnosticUrl(details.url, params.allowedOrigin)}`;
+      tracePt(params.startMs, params.tag, `missingAsset: ${formatted}`);
+      pushMissingAsset(formatted);
     });
 
     const disableWebgl = !params.profile.requiresWebGL && !params.profile.requireHardware3D &&
@@ -961,6 +1112,8 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
           for (const fn of pendingWaiters) fn(null);
           sess.webRequest.onBeforeRequest(null);
           sess.webRequest.onBeforeSendHeaders(null);
+          sess.webRequest.onCompleted?.(null);
+          sess.webRequest.onErrorOccurred?.(null);
           let timeout: NodeJS.Timeout | undefined;
           try {
             await Promise.race([
@@ -992,6 +1145,13 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
       await cdpSendWithTimeout(handle, "Page.enable", undefined, 8_000, params.signal);
       await cdpSendWithTimeout(handle, "Runtime.enable", undefined, 8_000, params.signal);
       await cdpSendWithTimeout(handle, "Log.enable", undefined, 8_000, params.signal);
+      await cdpSendWithTimeout(
+        handle,
+        "Page.addScriptToEvaluateOnNewDocument",
+        { source: IN_PAGE_INSTALL_DELIVERY_HEALTH_PROBE_FN },
+        8_000,
+        params.signal,
+      );
       if (params.profile.engineId === "three-3d" || params.profile.requiresWebGL || params.profile.requireHardware3D) {
         await cdpSendWithTimeout(handle, "Page.addScriptToEvaluateOnNewDocument",
           { source: IN_PAGE_INSTALL_GAMEPLAY_CANVAS_PROBE_FN }, 8_000, params.signal);
@@ -1047,12 +1207,9 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
 
       cdp.on("message", (_event, method, payload) => {
         if (method === "Runtime.exceptionThrown") {
-          const desc =
-            payload?.exceptionDetails?.exception?.description ||
-            payload?.exceptionDetails?.text ||
-            "Uncaught exception";
-          tracePt(params.startMs, params.tag, `pageError: ${String(desc)}`);
-          pushPageError(String(desc));
+          const formatted = formatCdpExceptionDetails(payload?.exceptionDetails, params.allowedOrigin);
+          tracePt(params.startMs, params.tag, `pageError: ${formatted}`);
+          pushPageError(formatted);
         } else if (method === "Runtime.consoleAPICalled" && payload?.type === "error") {
           const args = Array.isArray(payload.args)
             ? payload.args
@@ -1065,7 +1222,19 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
           recordConsoleError("console.error", args || "console.error");
         } else if (method === "Log.entryAdded" && payload?.entry?.level === "error") {
           const entrySource = String(payload.entry.source ?? "browser");
-          recordConsoleError(`Log:${entrySource}`, String(payload.entry.text ?? "Browser log error"));
+          const entryText = String(payload.entry.text ?? "Browser log error");
+          const entryUrl = typeof payload.entry.url === "string" ? payload.entry.url : "";
+          if (
+            /Failed to load resource/i.test(entryText) &&
+            ((entryUrl && isHarmlessAssetPath(entryUrl)) ||
+              (seenHarmlessFailedUrls.size > 0 &&
+                seenCriticalFailedUrls.size === 0 &&
+                (!entryUrl || seenHarmlessFailedUrls.has(entryUrl))))
+          ) {
+            params.nonBlockingWarnings?.push(`[${vp.id}] ${entryText}`);
+            return;
+          }
+          recordConsoleError(`Log:${entrySource}`, entryText);
         }
       });
 
@@ -1082,6 +1251,7 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
     baseUrl: string;
     viewport: ViewportPreset;
     profile: PlaytestProfile;
+    artifact?: Pick<BuiltArtifact, "outDir" | "manifest">;
     seed: number;
     startSceneId: string;
     framesDir: string;
@@ -1140,15 +1310,18 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
     // Phase A: Cold-Start Zero-Input Control Run in Isolated Partition A
     // =========================================================================
     const ctrlTag = `${vp.id}:ctrl`;
+    const ctrlPendingAssetChecks: Promise<void>[] = [];
     const ctrlHandle = await this.openIsolatedPage({
       startMs: params.startMs,
       tag: ctrlTag,
       viewport: vp,
       allowedOrigin,
       profile: params.profile,
+      ...(params.artifact ? { artifact: params.artifact } : {}),
       consoleErrors,
       waivedConsoleErrors,
       pageErrors,
+      pendingAssetChecks: ctrlPendingAssetChecks,
       activeHandles: params.activeHandles,
       ...(params.signal ? { signal: params.signal } : {}),
     });
@@ -1342,6 +1515,32 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
         frames.push(framePlaying);
       } else if (startOk) {
         pageErrors.push(`[${vp.id}] Failed to capture valid playing evidence screenshot (02-playing)`);
+      }
+
+      await Promise.allSettled(ctrlPendingAssetChecks);
+      const ctrlRawHealth = await evalJson<unknown>(
+        ctrlHandle,
+        IN_PAGE_READ_DELIVERY_HEALTH_PROBE_FN,
+        params.signal,
+      ).catch((err) => {
+        if ((err as Error).name === "AbortError") throw err;
+        return null;
+      });
+      const ctrlHealth = parseInPageDeliveryHealthSnapshot(ctrlRawHealth);
+      const ctrlExtraHealth = collectInPageHealthFailures({
+        snapshot: ctrlHealth,
+        viewportId: vp.id,
+        allowedOrigin,
+        existingPageErrors: pageErrors,
+        existingConsoleErrors: consoleErrors,
+      });
+      for (const pe of ctrlExtraHealth.extraPageErrors) pageErrors.push(pe);
+      for (const ma of ctrlExtraHealth.extraMissingAssets) {
+        if (!consoleErrors.includes(ma)) consoleErrors.push(ma);
+      }
+      if (ctrlHealth?.webglContextLost) {
+        const lostMsg = `[${vp.id}] [BLANK_FRAME:CONTEXT_LOST] WebGL rendering context was lost during gameplay`;
+        if (!pageErrors.includes(lostMsg)) pageErrors.push(lostMsg);
       }
 
       assertions.push({

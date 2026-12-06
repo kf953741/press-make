@@ -22,6 +22,8 @@ triggers: [combat, fight, fighter, brawl, sword, melee, attack, enemy, boss, sho
 | Medium (standard hit) | 70–90 ms | 0.3–0.45 | 0.6 | 12–16 |
 | Heavy (finisher, boss) | 100–120 ms | 0.6–0.75 | 1.0 | 20–24 |
 - Camera: `createFollowCamera3C(...).addTrauma(amount)` (squared falloff, exponential decay, respects `reducedMotion`). For on-foot games prefer `createThirdPersonOrbitCamera` (spring-arm occlusion pull-in) or `createTopDownCamera` (look-ahead + bounds clamp); both support `autoPortraitFraming` and `occluders`.
+- Turnkey 3D combat juice (`@pressmake/three-runtime/combat-juice`): `createCombatJuicePack({ scene, fixedDt, seed })` bundles fixed-step-safe `CombatHitStopController`, pooled emissive hit-flash + elastic squash-stretch + knockback (`CombatActorFeedbackController`), 3-tier (`normal` / `heavy` / `ko`) instanced ground shockwave rings + spark pool + floating KO/damage stream (`CombatImpactVfxPool`), clamped `CombatCameraShake`, and 4-voice zero-asset WebAudio combat SFX (`swing` / `hit` / `heavy_skill` / `kill_announce`).
+- Top-down arena/MOBA depth lighting (`@pressmake/three-runtime/render-pipeline`): `createArenaLightingRig(scene, { preset: "arena-crisp" | "hero-daylight" | "twilight-clash", renderer })`, single-draw-call `createContactShadowPool(scene)`, and `applyCharacterRimReadability(material)` eliminate flat grey plastic block lighting across both real GPU and SwiftShader.
 - Freeze only combatants during hit-stop (not UI/camera); buffer inputs during the freeze and replay on resume.
 - Every hit drives anim event → ContactBus → VFX + audio + trauma from the same tick.
 

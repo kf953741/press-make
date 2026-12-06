@@ -1516,8 +1516,8 @@ export class CreatorSession {
     return { result, snapshot: this.getSnapshot() };
   }
 
-  undo(projectSessionEpoch = this.projectSessionEpoch): Promise<DispatchEditCommandResponse & { appliedCommand?: EditCommand }> {
-    return this.serialize(() => this.undoLocked(projectSessionEpoch));
+  undo(projectSessionEpoch = this.projectSessionEpoch, expectedOperationId?: string): Promise<DispatchEditCommandResponse & { appliedCommand?: EditCommand }> {
+    return this.serialize(() => this.undoLocked(projectSessionEpoch, expectedOperationId));
   }
 
   discardDraft(projectSessionEpoch: number, documentRevision: number): Promise<DispatchEditCommandResponse> {
@@ -1560,6 +1560,7 @@ export class CreatorSession {
 
   private async undoLocked(
     projectSessionEpoch = this.projectSessionEpoch,
+    expectedOperationId?: string,
   ): Promise<DispatchEditCommandResponse & { appliedCommand?: EditCommand }> {
     const startMs = performance.now();
     const opId = `undo-${randomUUID().slice(0, 8)}`;
@@ -1573,6 +1574,9 @@ export class CreatorSession {
         `Stale projectSessionEpoch=${projectSessionEpoch}; active epoch is ${this.projectSessionEpoch}`,
         "unknown",
       );
+    }
+    if (expectedOperationId !== undefined && this.undoStack.at(-1)?.forwardCommand.operationId !== expectedOperationId) {
+      return this.reject(opId, "REVISION_CONFLICT", "The asset preview is no longer the latest edit", "asset_slot");
     }
     const entry = this.undoStack.pop();
     if (!entry) {

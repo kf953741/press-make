@@ -711,6 +711,14 @@ export interface WorkshopAssetWriteRequest extends WorkshopProjectSession {
 }
 export type WorkshopAssetWriteResult<T> = TurnExecutionResult & { assetResult?: T };
 
+export interface SlotPreviewExpectation {
+  revision: number;
+  casVersion: number;
+  slotId: string;
+  adoptedHash: string;
+  adoptedPath: string;
+}
+
 export interface PressMakeDesktopBridge extends Partial<PressMakeCloudDesktopBridge> {
   getDesktopInfo(): Promise<DesktopInfo>;
   getHostStatus(): Promise<Record<string, unknown>>;
@@ -807,6 +815,7 @@ export interface PressMakeDesktopBridge extends Partial<PressMakeCloudDesktopBri
     projectSessionId?: string;
     projectSessionEpoch?: number;
     discardDraftAtRevision?: number;
+    expectedOperationId?: string;
   }): Promise<DispatchEditCommandResponse & { appliedCommand?: EditCommand }>;
   redoEditCommand?(req: {
     projectId: string;
@@ -819,6 +828,7 @@ export interface PressMakeDesktopBridge extends Partial<PressMakeCloudDesktopBri
     projectSessionEpoch?: number;
     label?: string;
     promoteToRevision?: boolean;
+    expectedSlotPreview?: SlotPreviewExpectation;
     turnToken?: string;
   }): Promise<CreatorCheckpointResult>;
   resolveDeclaredNaturalLanguageEdit?(req: {
@@ -897,12 +907,11 @@ export interface PressMakeDesktopBridge extends Partial<PressMakeCloudDesktopBri
     projectId: string;
     projectSessionId: string;
     slotId: string;
-    sourceFilePath: string;
     expectedRevision: number;
     expectedCasVersion: number;
     promoteToRevision?: boolean;
     turnToken?: string;
-  }): Promise<TurnExecutionResult>;
+  } & ({ sourceFilePath: string } | { referenceImageDataUrl: string })): Promise<TurnExecutionResult>;
   adoptVerifiedAssetToSession?(req: {
     projectId: string;
     projectSessionId?: string;

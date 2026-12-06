@@ -6,6 +6,11 @@ import { computeTrackedSourceDigest, sha256FileStreaming } from "@pressmake/prot
 import { AssetsManifestSchema, BuiltArtifactSchema, GameConfigSchema, isValidBase32Digest } from "@pressmake/protocol";
 import { Phaser2DEngineAdapter } from "./adapter.js";
 import {
+  COMBAT_FEEL_2D_PROFILES,
+  createCombatFeel2D,
+  synthesizeCombatFeel2DBuffers,
+} from "./combat-feel-2d.js";
+import {
   SunlitCoveSim,
   type CoveLevelData,
   type SunlitTuningValues,
@@ -554,5 +559,126 @@ describe("@pressmake/engine-phaser-2d — Sunlit Cove scaffold, constrained buil
     expect(dashAudio.getAudioMetrics().limiterThresholdDb).toBe(-3);
     neonAudio.suspendAll();
     dashAudio.suspendAll();
+  });
+
+  it("distinguishes first kill / enemy kills from player damage in CombatFeel2D and neon-survivor while respecting reducedMotion", async () => {
+    const feel = createCombatFeel2D({ reducedMotion: false });
+
+    // First kill vs normal kill vs player hit profile hierarchy
+    expect(COMBAT_FEEL_2D_PROFILES.first_kill.hitStopMs).toBeGreaterThan(
+      COMBAT_FEEL_2D_PROFILES.enemy_kill.hitStopMs,
+    );
+    expect(COMBAT_FEEL_2D_PROFILES.player_hit.hitStopMs).toBeGreaterThan(
+      COMBAT_FEEL_2D_PROFILES.first_kill.hitStopMs,
+    );
+    expect(COMBAT_FEEL_2D_PROFILES.first_kill.edgeFlashAlpha).toBe(0);
+    expect(COMBAT_FEEL_2D_PROFILES.player_hit.edgeFlashAlpha).toBeGreaterThan(0.3);
+
+    const firstKill = feel.triggerKill({ x: 120, y: -40 });
+    expect(firstKill.isFirstKill).toBe(true);
+    expect(firstKill.kind).toBe("first_kill");
+    expect(firstKill.secondaryRingRadius).toBeGreaterThan(0);
+    expect(feel.getState().edgeFlashAlpha).toBe(0);
+    expect(feel.getState().recoilX).toBe(0);
+
+    const secondKill = feel.triggerKill({ x: 80, y: 10, enemyTier: "normal" });
+    expect(secondKill.isFirstKill).toBe(false);
+    expect(secondKill.kind).toBe("enemy_kill");
+    expect(secondKill.secondaryRingRadius).toBe(0);
+
+    // Player hit from attacker on the right (+100, 0) recoils hero/camera toward -X and triggers crimson edge vignette
+    const dmg = feel.triggerPlayerHit({ playerX: 0, playerY: 0, sourceX: 100, sourceY: 0 });
+    expect(dmg.dirX).toBeCloseTo(-1, 5);
+    expect(dmg.dirY).toBeCloseTo(0, 5);
+    expect(dmg.edgeFlashAlpha).toBeGreaterThan(0.3);
+    expect(feel.getState().recoilX).toBeLessThan(-5);
+    expect(feel.getState().edgeFlashAlpha).toBeGreaterThan(0.3);
+
+    // Recoil & edge vignette decay cleanly over time
+    for (let i = 0; i < 45; i++) feel.step(1 / 60);
+    expect(feel.getState().edgeFlashAlpha).toBe(0);
+    expect(Math.abs(feel.getState().recoilX)).toBeLessThan(0.1);
+
+    // Reduced motion disables hit-stop & knockback recoil and softens edge flash
+    feel.reset();
+    feel.setReducedMotion(true);
+    const rmKill = feel.triggerKill({ x: 0, y: 0 });
+    expect(rmKill.hitStopMs).toBe(0);
+    expect(rmKill.trauma).toBe(0);
+    const rmHit = feel.triggerPlayerHit({ playerX: 0, playerY: 0, sourceX: 50, sourceY: 0 });
+    expect(rmHit.hitStopMs).toBe(0);
+    expect(rmHit.recoilPx).toBe(0);
+    expect(rmHit.edgeFlashAlpha).toBeLessThanOrEqual(0.18);
+    expect(feel.getState().recoilX).toBe(0);
+
+    // Verify spectral contrast between bright high-frequency kill SFX and dark low-frequency player_hit warning SFX
+    const fakeAudioCtx = {
+      sampleRate: 22050,
+      createBuffer(_ch: number, len: number, sr: number) {
+        const data = new Float32Array(len);
+        return { duration: len / sr, length: len, sampleRate: sr, numberOfChannels: 1, getChannelData: () => data };
+      },
+    };
+    const zeroCrossingRate = (samples: Float32Array) => {
+      let crossings = 0;
+      for (let i = 1; i < samples.length; i++) {
+        if ((samples[i - 1]! >= 0) !== (samples[i]! >= 0)) crossings += 1;
+      }
+      return crossings / samples.length;
+    };
+    const killBufs = synthesizeCombatFeel2DBuffers(fakeAudioCtx, "enemy_kill");
+    const firstKillBufs = synthesizeCombatFeel2DBuffers(fakeAudioCtx, "first_kill");
+    const hitBufs = synthesizeCombatFeel2DBuffers(fakeAudioCtx, "player_hit");
+    expect(killBufs.length).toBeGreaterThanOrEqual(2);
+    expect(firstKillBufs.length).toBeGreaterThanOrEqual(2);
+    expect(hitBufs.length).toBeGreaterThanOrEqual(2);
+    // Kill SFX must have markedly higher frequency content (ZCR) than the low-frequency damage warning thud
+    expect(zeroCrossingRate(killBufs[0]!.getChannelData(0))).toBeGreaterThan(
+      zeroCrossingRate(hitBufs[0]!.getChannelData(0)) * 2.5,
+    );
+    expect(zeroCrossingRate(firstKillBufs[0]!.getChannelData(0))).toBeGreaterThan(
+      zeroCrossingRate(hitBufs[0]!.getChannelData(0)) * 2.5,
+    );
+
+    // Verify NeonSurvivorScene wires first_kill & hazard_hit distinctly without breaking sim determinism
+    const neonCfg = JSON.parse(
+      await readFile(new URL("../templates/neon-survivor/src/config.json", import.meta.url), "utf8"),
+    ) as { values: SurvivorTuningValues };
+    const sim = new NeonSurvivorSim(neonCfg.values, 42);
+    sim.start();
+    const scene = new NeonSurvivorScene(
+      sim,
+      () => ({ left: false, right: false, up: false, down: false, boost: false }),
+      () => {},
+    );
+    scene.handleJuiceEvents([{ tick: 10, event: "objective_hit" }]);
+    expect(scene.getCombatFeelSnapshot()?.firstKillTriggered).toBe(true);
+    expect(scene.getCombatFeelSnapshot()?.edgeFlashAlpha).toBe(0);
+    expect(scene.getJuice().hitStop.active).toBe(true);
+
+    sim.state.enemies.push({
+      id: "enemy-test",
+      kind: "swarmer",
+      x: sim.state.player.x + 12,
+      y: sim.state.player.y,
+      hp: 2,
+      maxHp: 2,
+      speed: 80,
+      radius: 14,
+      flashTicks: 0,
+    });
+    scene.handleJuiceEvents([{ tick: 12, event: "hazard_hit" }]);
+    expect(scene.getCombatFeelSnapshot()?.edgeFlashAlpha).toBeGreaterThan(0.3);
+    expect(scene.getCombatFeelSnapshot()?.recoilX).toBeLessThan(-5);
+
+    const input = { left: false, right: true, up: false, down: false, boost: true };
+    const headless = new NeonSurvivorSim(neonCfg.values, 42);
+    headless.start();
+    headless.state.enemies.push({ ...sim.state.enemies.at(-1)! });
+    for (let tick = 0; tick < 120; tick++) {
+      scene.stepSimulation(input);
+      headless.step(input);
+      expect(sim.state).toEqual(headless.state);
+    }
   });
 });
