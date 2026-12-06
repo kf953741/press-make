@@ -11,6 +11,7 @@
  *   -> admin one-click takedown & edge cache purge -> sandbox returns 451.
  */
 
+import { execFile } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
@@ -18,25 +19,35 @@ import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { Readable } from "node:stream";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import { deflateSync } from "node:zlib";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   CLOUD_API_ROUTES,
   CLOUD_COOKIE_NAMES,
+  buildPortalEmbedPlayUrl,
+  isAllowedDesktopCloudCoverUrl,
+  isAllowedDesktopCloudFrameUrl,
+  isAllowedDesktopCloudSubresourceUrl,
   type CloudAdminAuditLogsResponse,
   type CloudAdminTakedownResponse,
   type CloudApiResponse,
   type CloudCommunityFeedSnapshot,
   type CloudCreateReportResponse,
+  type CloudReleasePlayResponse,
   type CloudUploadProgressEvent,
 } from "@pressmake/cloud-contract";
 import {
   PressMakeCloudApiError,
   exchangeDesktopAuthCode,
+  fetchCloudCommunityFeed,
   listMyReleases,
   logoutCloudSession,
   publishArtifactToPressMakeCloud,
+  recordCloudReleaseView,
   renderCloudPlayQrSvg,
+  toggleCloudReleaseLike,
   unpublishRelease,
   updateRelease,
   verifySession,
@@ -220,6 +231,11 @@ function extractCookieValue(setCookies: readonly string[], name: string): string
   return null;
 }
 
+const execFileAsync = promisify(execFile);
+const SEED_SCRIPT_PATH = fileURLToPath(
+  new URL("../../../scripts/seed-cloud-community.mjs", import.meta.url),
+);
+
 interface MountedCloudHttpServer {
   readonly port: number;
   readonly portalOrigin: string;
@@ -230,6 +246,11 @@ interface MountedCloudHttpServer {
   readonly db: SqliteD1Database;
   readonly bucket: InMemoryR2Bucket;
   readonly cache: InMemoryCfCache;
+  readonly clock: {
+    now(): Date;
+    set(isoOrMs: string | number): void;
+    advanceMs(deltaMs: number): void;
+  };
 }
 
 async function mountRealCloudWorkerOverHttp(opts?: {
@@ -252,9 +273,28 @@ async function mountRealCloudWorkerOverHttp(opts?: {
         email: "creator@example.com",
       },
     ],
+    [
+      "gh-oauth-code-rival",
+      {
+        id: "77002",
+        login: "pixel-artisan",
+        name: "Pixel Artisan",
+        avatarUrl: "https://avatars.githubusercontent.com/u/77002",
+        email: "artisan@example.com",
+      },
+    ],
   ]);
 
-  const currentMs = Date.parse("2026-12-06T12:00:00.000Z");
+  let currentMs = Date.parse("2026-12-06T12:00:00.000Z");
+  const clock = {
+    now: () => new Date(currentMs),
+    set: (isoOrMs: string | number) => {
+      currentMs = typeof isoOrMs === "string" ? Date.parse(isoOrMs) : isoOrMs;
+    },
+    advanceMs: (deltaMs: number) => {
+      currentMs += deltaMs;
+    },
+  };
 
   const worker = createCloudWorker({
     cache,
@@ -399,7 +439,51 @@ async function mountRealCloudWorkerOverHttp(opts?: {
     db,
     bucket,
     cache,
+    clock,
   };
+}
+
+async function signInDesktopViaGitHub(
+  cloud: MountedCloudHttpServer,
+  githubCode: string,
+  callbackPort = 45124,
+) {
+  const { codeVerifier, codeChallenge } = generatePkcePair();
+  const desktopState = randomBytes(24).toString("base64url");
+
+  const oauthStartRes = await rawHttpRequest({
+    port: cloud.port,
+    hostHeader: cloud.portalHost,
+    method: "GET",
+    path: `${CLOUD_API_ROUTES.authGithubStart}?intent=desktop&state=${encodeURIComponent(desktopState)}&code_challenge=${encodeURIComponent(codeChallenge)}&code_challenge_method=S256&callback_port=${callbackPort}`,
+  });
+  expect(oauthStartRes.status).toBe(302);
+  const githubLocation = new URL(String(oauthStartRes.headers.location));
+  const oauthState = githubLocation.searchParams.get("state")!;
+  const oauthStateCookie = extractCookieValue(
+    oauthStartRes.setCookies,
+    CLOUD_COOKIE_NAMES.oauthState,
+  );
+  expect(oauthStateCookie).toBe(oauthState);
+
+  const oauthCbRes = await rawHttpRequest({
+    port: cloud.port,
+    hostHeader: cloud.portalHost,
+    method: "GET",
+    path: `${CLOUD_API_ROUTES.authGithubCallback}?code=${encodeURIComponent(githubCode)}&state=${encodeURIComponent(oauthState)}`,
+    headers: {
+      cookie: `${CLOUD_COOKIE_NAMES.oauthState}=${oauthStateCookie}`,
+    },
+  });
+  expect(oauthCbRes.status).toBe(302);
+  const loopbackRedirect = new URL(String(oauthCbRes.headers.location));
+  const desktopAuthCode = loopbackRedirect.searchParams.get("code")!;
+
+  return exchangeDesktopAuthCode({
+    portalOrigin: cloud.portalOrigin,
+    code: desktopAuthCode,
+    codeVerifier,
+  });
 }
 
 describe("PressMake Cloud Phase 1 real HTTP cross-layer integration (2A <-> 2B)", () => {
@@ -1043,4 +1127,697 @@ describe("PressMake Cloud Phase 1 real HTTP cross-layer integration (2A <-> 2B)"
       expect(afterAbortMe.quotas.totalStorageBytesUsed).toBe(0);
     }
   });
+});
+
+describe("PressMake Cloud Phase 1.5 real HTTP cross-layer integration (2A <-> 2B <-> Seed CLI)", () => {
+  it("exercises 2B fetchCloudCommunityFeed/toggleCloudReleaseLike/recordCloudReleaseView, /g/:id?embed=1 + sandbox header chain, and /cdn/covers/ CORP over real HTTP", async () => {
+    const cloud = await mountRealCloudWorkerOverHttp();
+
+    // Helper to write a minimal valid 2D/3D static artifact + 16:9 PNG cover
+    const createSimpleBundle = async (label: string, engineId: "phaser-2d" | "three-3d") => {
+      const dir = await makeTempDir(`pm-e2e-p15-${label}-`);
+      await writeFile(
+        path.join(dir, "index.html"),
+        `<!doctype html><html><head><meta charset="utf-8"><title>${label}</title></head><body><script src="./game.js"></script></body></html>`,
+      );
+      await writeFile(path.join(dir, "game.js"), `console.log(${JSON.stringify(label)});\n`);
+      if (engineId === "three-3d") {
+        await writeFile(path.join(dir, "mesh.glb"), makeSampleGlbBuffer(4 * 1024));
+      }
+      const coverDir = await makeTempDir(`pm-e2e-p15-cover-${label}-`);
+      const coverPath = path.join(coverDir, "cover.png");
+      const coverPng = makeValidPngBuffer(320, 180);
+      await writeFile(coverPath, coverPng);
+      return { dir, coverPath, coverPng };
+    };
+
+    // 1. Publish releases across three time windows (47d ago, 14d ago, 1d ago) + two unlisted builds
+    cloud.clock.set("2026-10-20T12:00:00.000Z");
+    const creatorAOldSession = await signInDesktopViaGitHub(cloud, "gh-oauth-code-creator");
+    const oldBundle = await createSimpleBundle("old-ruin", "phaser-2d");
+    const oldGame = await publishArtifactToPressMakeCloud({
+      portalOrigin: cloud.portalOrigin,
+      accessToken: creatorAOldSession.accessToken,
+      publishOpId: "p15-op-old",
+      projectId: "proj-p15-old",
+      revision: 1,
+      filesDir: oldBundle.dir,
+      engineId: "phaser-2d",
+      servingProfile: "standard-static",
+      coverImagePath: oldBundle.coverPath,
+      metadata: {
+        title: "Ancient Ruin Run",
+        description: "Classic retro dungeon crawler",
+        tags: ["2d", "retro"],
+        visibility: "public",
+        projectKey: "proj-p15-old",
+        revisionNumber: 1,
+      },
+    });
+
+    // Advance to 2026-11-22 (14 days before Dec 6 -> inside `month`, outside `week`)
+    cloud.clock.set("2026-11-22T12:00:00.000Z");
+    const creatorA = await signInDesktopViaGitHub(cloud, "gh-oauth-code-creator");
+    const creatorB = await signInDesktopViaGitHub(cloud, "gh-oauth-code-rival");
+    const midBundle = await createSimpleBundle("orbital-3d", "three-3d");
+    const midGame = await publishArtifactToPressMakeCloud({
+      portalOrigin: cloud.portalOrigin,
+      accessToken: creatorB.accessToken,
+      publishOpId: "p15-op-mid",
+      projectId: "proj-p15-mid",
+      revision: 2,
+      filesDir: midBundle.dir,
+      engineId: "three-3d",
+      servingProfile: "standard-static",
+      coverImagePath: midBundle.coverPath,
+      metadata: {
+        title: "Orbital Drift 3D",
+        description: "Zero-gravity circuit racer",
+        tags: ["3d", "racing"],
+        visibility: "public",
+        projectKey: "proj-p15-mid",
+        revisionNumber: 2,
+      },
+    });
+
+    // Advance to 2026-12-05 (1 day before Dec 6 -> inside `week` & `month`)
+    cloud.clock.set("2026-12-05T12:00:00.000Z");
+    const newBundle = await createSimpleBundle("neon-dash", "phaser-2d");
+    const newGame = await publishArtifactToPressMakeCloud({
+      portalOrigin: cloud.portalOrigin,
+      accessToken: creatorA.accessToken,
+      publishOpId: "p15-op-new",
+      projectId: "proj-p15-new",
+      revision: 1,
+      filesDir: newBundle.dir,
+      engineId: "phaser-2d",
+      servingProfile: "standard-static",
+      coverImagePath: newBundle.coverPath,
+      metadata: {
+        title: "Neon Sky Dash",
+        description: "High-speed arcade sprint",
+        tags: ["2d", "arcade"],
+        visibility: "public",
+        projectKey: "proj-p15-new",
+        revisionNumber: 1,
+      },
+    });
+
+    cloud.clock.set("2026-12-05T13:00:00.000Z");
+    const unlistedABundle = await createSimpleBundle("secret-a", "phaser-2d");
+    const unlistedA = await publishArtifactToPressMakeCloud({
+      portalOrigin: cloud.portalOrigin,
+      accessToken: creatorA.accessToken,
+      publishOpId: "p15-op-unlisted-a",
+      projectId: "proj-p15-unlisted-a",
+      revision: 1,
+      filesDir: unlistedABundle.dir,
+      engineId: "phaser-2d",
+      servingProfile: "standard-static",
+      metadata: {
+        title: "Creator A Secret Prototype",
+        description: "Private WIP by Studio Creator",
+        tags: ["wip"],
+        visibility: "unlisted",
+        projectKey: "proj-p15-unlisted-a",
+        revisionNumber: 1,
+      },
+    });
+
+    cloud.clock.set("2026-12-05T13:30:00.000Z");
+    const unlistedBBundle = await createSimpleBundle("secret-b", "phaser-2d");
+    const unlistedB = await publishArtifactToPressMakeCloud({
+      portalOrigin: cloud.portalOrigin,
+      accessToken: creatorB.accessToken,
+      publishOpId: "p15-op-unlisted-b",
+      projectId: "proj-p15-unlisted-b",
+      revision: 1,
+      filesDir: unlistedBBundle.dir,
+      engineId: "phaser-2d",
+      servingProfile: "standard-static",
+      metadata: {
+        title: "Creator B Secret Prototype",
+        description: "Private WIP by Pixel Artisan",
+        tags: ["wip"],
+        visibility: "unlisted",
+        projectKey: "proj-p15-unlisted-b",
+        revisionNumber: 1,
+      },
+    });
+
+    // Anchor "now" at 2026-12-06T12:00:00.000Z (clean boundary for 30-min view window bucket)
+    cloud.clock.set("2026-12-06T12:00:00.000Z");
+
+    const oldId = oldGame.release.releaseId;
+    const midId = midGame.release.releaseId;
+    const newId = newGame.release.releaseId;
+    const unlistedAId = unlistedA.release.releaseId;
+    const unlistedBId = unlistedB.release.releaseId;
+
+    // 2. Real HTTP 2B `recordCloudReleaseView` with 30-min deduplication anti-spam
+    const oldView1 = await recordCloudReleaseView({
+      portalOrigin: cloud.portalOrigin,
+      accessToken: creatorA.accessToken,
+      releaseId: oldId,
+      source: "desktop_embed",
+      sessionNonce: "e2e-nonce-window1-a",
+    });
+    expect(oldView1).toEqual({
+      releaseId: oldId,
+      counted: true,
+      viewCount: 1,
+      dedupeWindowSeconds: 1800,
+    });
+
+    // Repeat inside same 30-min window (even with a different sessionNonce) MUST be deduplicated
+    const oldView1Dup = await recordCloudReleaseView({
+      portalOrigin: cloud.portalOrigin,
+      accessToken: creatorA.accessToken,
+      releaseId: oldId,
+      source: "desktop_embed",
+      sessionNonce: "e2e-nonce-window1-b",
+    });
+    expect(oldView1Dup).toEqual({
+      releaseId: oldId,
+      counted: false,
+      viewCount: 1,
+      dedupeWindowSeconds: 1800,
+    });
+
+    // Distinct viewer (Creator B) counts independently in the same window
+    const oldView2 = await recordCloudReleaseView({
+      portalOrigin: cloud.portalOrigin,
+      accessToken: creatorB.accessToken,
+      releaseId: oldId,
+      source: "desktop_gallery",
+    });
+    expect(oldView2.counted).toBe(true);
+    expect(oldView2.viewCount).toBe(2);
+
+    // Advance 15 minutes (still inside 12:00..12:30 bucket) -> Creator A still deduped
+    cloud.clock.advanceMs(15 * 60 * 1000);
+    const oldViewStillDeduped = await recordCloudReleaseView({
+      portalOrigin: cloud.portalOrigin,
+      accessToken: creatorA.accessToken,
+      releaseId: oldId,
+      source: "desktop_embed",
+    });
+    expect(oldViewStillDeduped.counted).toBe(false);
+    expect(oldViewStillDeduped.viewCount).toBe(2);
+
+    // Advance 20 more minutes (now 12:35 UTC -> next 30-min bucket) -> Creator A counts again
+    cloud.clock.advanceMs(20 * 60 * 1000);
+    const oldViewNextBucket = await recordCloudReleaseView({
+      portalOrigin: cloud.portalOrigin,
+      accessToken: creatorA.accessToken,
+      releaseId: oldId,
+      source: "desktop_embed",
+    });
+    expect(oldViewNextBucket.counted).toBe(true);
+    expect(oldViewNextBucket.viewCount).toBe(3);
+
+    // Record 2 views on newGame and 1 anonymous deduplicated view on midGame
+    expect(
+      (
+        await recordCloudReleaseView({
+          portalOrigin: cloud.portalOrigin,
+          accessToken: creatorA.accessToken,
+          releaseId: newId,
+          source: "desktop_embed",
+        })
+      ).viewCount,
+    ).toBe(1);
+    expect(
+      (
+        await recordCloudReleaseView({
+          portalOrigin: cloud.portalOrigin,
+          accessToken: creatorB.accessToken,
+          releaseId: newId,
+          source: "portal",
+        })
+      ).viewCount,
+    ).toBe(2);
+
+    const midAnonView1 = await recordCloudReleaseView({
+      portalOrigin: cloud.portalOrigin,
+      releaseId: midId,
+      source: "desktop_embed",
+    });
+    expect(midAnonView1.counted).toBe(true);
+    expect(midAnonView1.viewCount).toBe(1);
+    const midAnonView2 = await recordCloudReleaseView({
+      portalOrigin: cloud.portalOrigin,
+      releaseId: midId,
+      source: "desktop_embed",
+    });
+    expect(midAnonView2.counted).toBe(false);
+    expect(midAnonView2.viewCount).toBe(1);
+
+    // 3. Real HTTP 2B `toggleCloudReleaseLike` (auth guard + idempotency + viewerHasLiked sync)
+    await expect(
+      toggleCloudReleaseLike({
+        portalOrigin: cloud.portalOrigin,
+        accessToken: "",
+        releaseId: midId,
+        liked: true,
+      }),
+    ).rejects.toMatchObject({ code: "UNAUTHORIZED" });
+
+    const likeMidA1 = await toggleCloudReleaseLike({
+      portalOrigin: cloud.portalOrigin,
+      accessToken: creatorA.accessToken,
+      releaseId: midId,
+      liked: true,
+    });
+    expect(likeMidA1).toEqual({
+      releaseId: midId,
+      liked: true,
+      viewerHasLiked: true,
+      likeCount: 1,
+      changed: true,
+    });
+
+    // Idempotent repeat like does not double-count
+    const likeMidA2 = await toggleCloudReleaseLike({
+      portalOrigin: cloud.portalOrigin,
+      accessToken: creatorA.accessToken,
+      releaseId: midId,
+      liked: true,
+    });
+    expect(likeMidA2).toEqual({
+      releaseId: midId,
+      liked: true,
+      viewerHasLiked: true,
+      likeCount: 1,
+      changed: false,
+    });
+
+    const likeMidB = await toggleCloudReleaseLike({
+      portalOrigin: cloud.portalOrigin,
+      accessToken: creatorB.accessToken,
+      releaseId: midId,
+      liked: true,
+    });
+    expect(likeMidB).toEqual({
+      releaseId: midId,
+      liked: true,
+      viewerHasLiked: true,
+      likeCount: 2,
+      changed: true,
+    });
+
+    const likeOldB = await toggleCloudReleaseLike({
+      portalOrigin: cloud.portalOrigin,
+      accessToken: creatorB.accessToken,
+      releaseId: oldId,
+      liked: true,
+    });
+    expect(likeOldB.likeCount).toBe(1);
+
+    // Like -> unlike -> repeat unlike idempotency on newGame
+    expect(
+      (
+        await toggleCloudReleaseLike({
+          portalOrigin: cloud.portalOrigin,
+          accessToken: creatorA.accessToken,
+          releaseId: newId,
+          liked: true,
+        })
+      ).likeCount,
+    ).toBe(1);
+    const unlikeNew1 = await toggleCloudReleaseLike({
+      portalOrigin: cloud.portalOrigin,
+      accessToken: creatorA.accessToken,
+      releaseId: newId,
+      liked: false,
+    });
+    expect(unlikeNew1).toEqual({
+      releaseId: newId,
+      liked: false,
+      viewerHasLiked: false,
+      likeCount: 0,
+      changed: true,
+    });
+    const unlikeNew2 = await toggleCloudReleaseLike({
+      portalOrigin: cloud.portalOrigin,
+      accessToken: creatorA.accessToken,
+      releaseId: newId,
+      liked: false,
+    });
+    expect(unlikeNew2).toEqual({
+      releaseId: newId,
+      liked: false,
+      viewerHasLiked: false,
+      likeCount: 0,
+      changed: false,
+    });
+
+    // 4. Real HTTP 2B `fetchCloudCommunityFeed` across sort/range/search/mine + viewerHasLiked sync
+    const feedLatestAnon = await fetchCloudCommunityFeed({
+      portalOrigin: cloud.portalOrigin,
+      query: { sort: "latest" },
+    });
+    expect(feedLatestAnon.items.map((item) => item.releaseId)).toEqual([newId, midId, oldId]);
+    expect(feedLatestAnon.items.map((item) => item.releaseId)).not.toContain(unlistedAId);
+    expect(feedLatestAnon.items.map((item) => item.releaseId)).not.toContain(unlistedBId);
+    expect(feedLatestAnon.items.map((item) => [item.releaseId, item.viewCount, item.likeCount])).toEqual([
+      [newId, 2, 0],
+      [midId, 1, 2],
+      [oldId, 3, 1],
+    ]);
+
+    // Authenticated default feed hits R2/edge snapshot while syncing per-viewer `viewerHasLiked`
+    const feedSnapshotA = await fetchCloudCommunityFeed({
+      portalOrigin: cloud.portalOrigin,
+      accessToken: creatorA.accessToken,
+    });
+    expect(feedSnapshotA.source).toBe("snapshot");
+    expect(feedSnapshotA.items.map((i) => [i.releaseId, i.viewerHasLiked])).toEqual([
+      [newId, false],
+      [midId, true],
+      [oldId, false],
+    ]);
+
+    const feedSnapshotB = await fetchCloudCommunityFeed({
+      portalOrigin: cloud.portalOrigin,
+      accessToken: creatorB.accessToken,
+    });
+    expect(feedSnapshotB.items.map((i) => [i.releaseId, i.viewerHasLiked])).toEqual([
+      [newId, false],
+      [midId, true],
+      [oldId, true],
+    ]);
+
+    // `sort=views` with keyset cursor pagination (`oldGame:3`, `newGame:2`, `midGame:1`)
+    const viewsP1 = await fetchCloudCommunityFeed({
+      portalOrigin: cloud.portalOrigin,
+      query: { sort: "views", limit: 2 },
+    });
+    expect(viewsP1.items.map((i) => i.releaseId)).toEqual([oldId, newId]);
+    expect(viewsP1.nextCursor).toBeTruthy();
+    const viewsP2 = await fetchCloudCommunityFeed({
+      portalOrigin: cloud.portalOrigin,
+      query: { sort: "views", limit: 2, cursor: viewsP1.nextCursor! },
+    });
+    expect(viewsP2.items.map((i) => i.releaseId)).toEqual([midId]);
+    expect(viewsP2.nextCursor).toBeNull();
+
+    // `sort=likes` (`midGame:2`, `oldGame:1`, `newGame:0`) with `viewerHasLiked`
+    const likesFeedA = await fetchCloudCommunityFeed({
+      portalOrigin: cloud.portalOrigin,
+      accessToken: creatorA.accessToken,
+      query: { sort: "likes" },
+    });
+    expect(likesFeedA.items.map((i) => [i.releaseId, i.likeCount, i.viewerHasLiked])).toEqual([
+      [midId, 2, true],
+      [oldId, 1, false],
+      [newId, 0, false],
+    ]);
+
+    // `range=week` & `range=month`
+    const weekFeed = await fetchCloudCommunityFeed({
+      portalOrigin: cloud.portalOrigin,
+      query: { sort: "latest", range: "week" },
+    });
+    expect(weekFeed.items.map((i) => i.releaseId)).toEqual([newId]);
+
+    const monthFeed = await fetchCloudCommunityFeed({
+      portalOrigin: cloud.portalOrigin,
+      query: { sort: "latest", range: "month" },
+    });
+    expect(monthFeed.items.map((i) => i.releaseId)).toEqual([newId, midId]);
+
+    // `q` searching by creator handle and display name (must never leak unlisted games)
+    const searchByHandle = await fetchCloudCommunityFeed({
+      portalOrigin: cloud.portalOrigin,
+      query: { q: "pixel-artisan" },
+    });
+    expect(searchByHandle.items.map((i) => i.releaseId)).toEqual([midId]);
+
+    const searchByDisplayName = await fetchCloudCommunityFeed({
+      portalOrigin: cloud.portalOrigin,
+      query: { q: "Studio Creator" },
+    });
+    expect(searchByDisplayName.items.map((i) => i.releaseId)).toEqual([newId, oldId]);
+
+    // `mine=true` auth enforcement & strict unlisted isolation across accounts
+    let mineAnonErr: unknown;
+    try {
+      await fetchCloudCommunityFeed({
+        portalOrigin: cloud.portalOrigin,
+        query: { mine: true },
+      });
+    } catch (err) {
+      mineAnonErr = err;
+    }
+    expect(mineAnonErr).toBeInstanceOf(PressMakeCloudApiError);
+    expect((mineAnonErr as PressMakeCloudApiError).code).toBe("UNAUTHORIZED");
+
+    const mineA = await fetchCloudCommunityFeed({
+      portalOrigin: cloud.portalOrigin,
+      accessToken: creatorA.accessToken,
+      query: { mine: true, sort: "latest" },
+    });
+    expect(mineA.items.map((i) => i.releaseId)).toEqual([unlistedAId, newId, oldId]);
+    expect(mineA.items.map((i) => i.releaseId)).not.toContain(unlistedBId);
+    expect(mineA.items.map((i) => i.releaseId)).not.toContain(midId);
+
+    const mineB = await fetchCloudCommunityFeed({
+      portalOrigin: cloud.portalOrigin,
+      accessToken: creatorB.accessToken,
+      query: { mine: true, sort: "latest" },
+    });
+    expect(mineB.items.map((i) => i.releaseId)).toEqual([unlistedBId, midId]);
+    expect(mineB.items.map((i) => i.releaseId)).not.toContain(unlistedAId);
+
+    // Release detail endpoint also reflects live viewCount, likeCount, and viewerHasLiked
+    const detailMidA = await rawHttpRequest({
+      port: cloud.port,
+      hostHeader: cloud.portalHost,
+      method: "GET",
+      path: CLOUD_API_ROUTES.releaseDetail(midId),
+      headers: { authorization: `Bearer ${creatorA.accessToken}` },
+    });
+    expect(detailMidA.status).toBe(200);
+    const detailBody = detailMidA.json<CloudApiResponse<CloudReleasePlayResponse>>();
+    expect(detailBody.ok).toBe(true);
+    if (detailBody.ok && detailBody.data.available) {
+      expect(detailBody.data.release.viewCount).toBe(1);
+      expect(detailBody.data.release.likeCount).toBe(2);
+      expect(detailBody.data.release.viewerHasLiked).toBe(true);
+    }
+
+    // 5. `/g/:id?embed=1` (`frame-ancestors pressmake:`, zero XFO) + `g-{id}` sandbox header chain
+    const embedRes = await rawHttpRequest({
+      port: cloud.port,
+      hostHeader: cloud.portalHost,
+      method: "GET",
+      path: `${CLOUD_API_ROUTES.portalPlay(midId)}?embed=1`,
+    });
+    expect(embedRes.status).toBe(200);
+    expect(embedRes.headers["x-frame-options"]).toBeUndefined();
+    expect(embedRes.headers["x-robots-tag"]).toBe("noindex, nofollow");
+    const embedCsp = String(embedRes.headers["content-security-policy"] ?? "");
+    expect(embedCsp).toContain("frame-ancestors pressmake:");
+    expect(embedCsp).toContain(`frame-src https://g-${midId}.bigsmart.cc`);
+    const embedHtml = embedRes.text();
+    expect(embedHtml).toContain(`src="https://g-${midId}.bigsmart.cc/index.html"`);
+    expect(embedHtml).toContain('sandbox="allow-scripts allow-same-origin"');
+    expect(embedHtml).toContain('referrerpolicy="no-referrer"');
+
+    // Non-embed `/g/:id` keeps strict `X-Frame-Options: DENY` + `frame-ancestors 'none'`
+    const standardPlayRes = await rawHttpRequest({
+      port: cloud.port,
+      hostHeader: cloud.portalHost,
+      method: "GET",
+      path: CLOUD_API_ROUTES.portalPlay(midId),
+    });
+    expect(standardPlayRes.status).toBe(200);
+    expect(standardPlayRes.headers["x-frame-options"]).toBe("DENY");
+    expect(String(standardPlayRes.headers["content-security-policy"] ?? "")).toContain(
+      "frame-ancestors 'none'",
+    );
+
+    // Sandbox host `g-{id}.bigsmart.cc` permits nested framing by both PORTAL_ORIGIN and `pressmake:`
+    const sandboxHostMid = `g-${midId}.bigsmart.cc`;
+    const sandboxMidRes = await rawHttpRequest({
+      port: cloud.port,
+      hostHeader: sandboxHostMid,
+      method: "GET",
+      path: "/index.html",
+    });
+    expect(sandboxMidRes.status).toBe(200);
+    const sandboxMidCsp = String(sandboxMidRes.headers["content-security-policy"] ?? "");
+    expect(sandboxMidCsp).toContain(`frame-ancestors ${cloud.portalOrigin} pressmake:`);
+    expect(sandboxMidCsp).toContain("default-src 'none'");
+    expect(sandboxMidCsp).toContain("script-src 'self' 'wasm-unsafe-eval'");
+    expect(sandboxMidCsp).toContain("worker-src 'none'");
+    expect(sandboxMidCsp).toContain("sandbox allow-scripts allow-same-origin");
+    expect(sandboxMidRes.headers["cross-origin-resource-policy"]).toBe("same-origin");
+    expect(sandboxMidRes.headers["x-robots-tag"]).toBe("noindex, nofollow, noarchive");
+
+    // Verify Desktop origin/frame/subresource allowlists match the real 2A URLs end-to-end
+    const desktopOriginCfg = {
+      portalOrigin: cloud.portalOrigin,
+      sandboxHostPattern: "g-{releaseId}.bigsmart.cc",
+      allowLocalhostHttp: true,
+    };
+    const embedUrl = buildPortalEmbedPlayUrl(midId, desktopOriginCfg);
+    expect(isAllowedDesktopCloudFrameUrl(embedUrl, desktopOriginCfg)).toBe(true);
+    expect(isAllowedDesktopCloudFrameUrl(midGame.release.playUrl, desktopOriginCfg)).toBe(false);
+    expect(
+      isAllowedDesktopCloudFrameUrl(`https://${sandboxHostMid}/index.html`, desktopOriginCfg),
+    ).toBe(true);
+    expect(
+      isAllowedDesktopCloudSubresourceUrl(
+        `https://${sandboxHostMid}/mesh.glb`,
+        "other",
+        desktopOriginCfg,
+      ),
+    ).toBe(true);
+    expect(
+      isAllowedDesktopCloudSubresourceUrl(
+        `${cloud.portalOrigin}${CLOUD_API_ROUTES.feed}`,
+        "xhr",
+        desktopOriginCfg,
+      ),
+    ).toBe(false);
+
+    // 6. `/cdn/covers/` returns `Cross-Origin-Resource-Policy: cross-origin` on both MISS and cache HIT
+    const coverPath = CLOUD_API_ROUTES.portalCover(midId, "png");
+    expect(isAllowedDesktopCloudCoverUrl(midGame.release.coverUrl!, desktopOriginCfg)).toBe(true);
+    const coverMiss = await rawHttpRequest({
+      port: cloud.port,
+      hostHeader: cloud.portalHost,
+      method: "GET",
+      path: coverPath,
+    });
+    expect(coverMiss.status).toBe(200);
+    expect(coverMiss.headers["content-type"]).toBe("image/png");
+    expect(coverMiss.headers["cross-origin-resource-policy"]).toBe("cross-origin");
+    expect(coverMiss.headers["x-content-type-options"]).toBe("nosniff");
+    expect(coverMiss.body.equals(midBundle.coverPng)).toBe(true);
+
+    const coverHit = await rawHttpRequest({
+      port: cloud.port,
+      hostHeader: cloud.portalHost,
+      method: "GET",
+      path: coverPath,
+    });
+    expect(coverHit.status).toBe(200);
+    expect(coverHit.headers["cross-origin-resource-policy"]).toBe("cross-origin");
+    expect(coverHit.body.equals(midBundle.coverPng)).toBe(true);
+  });
+
+  it("runs scripts/seed-cloud-community.mjs end-to-end against loopback 2A and enforces --skip-existing idempotency", async () => {
+    const cloud = await mountRealCloudWorkerOverHttp();
+    const officialAccount = await signInDesktopViaGitHub(cloud, "gh-oauth-code-creator");
+
+    interface SeedCliResultItem {
+      readonly skeletonId: string;
+      readonly engineId: "phaser-2d" | "three-3d";
+      readonly status: string;
+      readonly releaseId?: string;
+      readonly playUrl?: string;
+      readonly coverUrl?: string;
+      readonly coverUploaded?: boolean;
+    }
+    interface SeedCliSummary {
+      readonly ok: boolean;
+      readonly portalOrigin: string;
+      readonly counts: {
+        readonly total: number;
+        readonly published: number;
+        readonly skippedExisting: number;
+        readonly failed: number;
+      };
+      readonly results: readonly SeedCliResultItem[];
+    }
+
+    const runSeedCli = async (extraArgs: readonly string[]) => {
+      const { stdout, stderr } = await execFileAsync(
+        process.execPath,
+        [SEED_SCRIPT_PATH, "--portal", cloud.portalOrigin, ...extraArgs, "--json"],
+        {
+          env: {
+            PATH: process.env.PATH ?? "",
+            PRESSMAKE_CLOUD_TOKEN: officialAccount.accessToken,
+          },
+          maxBuffer: 10 * 1024 * 1024,
+        },
+      );
+      expect(stdout).not.toContain(officialAccount.accessToken);
+      expect(stderr).not.toContain(officialAccount.accessToken);
+      return JSON.parse(stdout) as SeedCliSummary;
+    };
+
+    // 1. First run scaffolds, compiles, scans, validates 16:9 covers, and publishes 1 Phaser 2D + 1 Three.js 3D template
+    const first = await runSeedCli(["--only", "sunlit-cove,sand-kite-rescue"]);
+    expect(first.ok).toBe(true);
+    expect(first.portalOrigin).toBe(cloud.portalOrigin);
+    expect(first.counts).toMatchObject({ total: 2, published: 2, skippedExisting: 0, failed: 0 });
+    expect(first.results.map((r) => r.skeletonId)).toEqual(["sunlit-cove", "sand-kite-rescue"]);
+    expect(first.results.every((r) => r.status === "published" && r.coverUploaded === true)).toBe(true);
+
+    const seeded2d = first.results[0]!;
+    const seeded3d = first.results[1]!;
+    expect(seeded2d.releaseId).toBeTruthy();
+    expect(seeded3d.releaseId).toBeTruthy();
+
+    // Seeded games are immediately discoverable in 2B `fetchCloudCommunityFeed`
+    const feedAfterSeed = await fetchCloudCommunityFeed({
+      portalOrigin: cloud.portalOrigin,
+      query: { sort: "latest" },
+    });
+    expect(new Set(feedAfterSeed.items.map((item) => item.releaseId))).toEqual(
+      new Set([seeded2d.releaseId!, seeded3d.releaseId!]),
+    );
+
+    // Seeded covers serve with `CORP: cross-origin` and sandboxes enforce 2D/3D WASM CSP + desktop embed frame-ancestors
+    for (const seeded of [seeded2d, seeded3d]) {
+      const coverUrl = new URL(seeded.coverUrl!);
+      const coverRes = await rawHttpRequest({
+        port: cloud.port,
+        hostHeader: cloud.portalHost,
+        method: "GET",
+        path: coverUrl.pathname,
+      });
+      expect(coverRes.status).toBe(200);
+      expect(coverRes.headers["cross-origin-resource-policy"]).toBe("cross-origin");
+
+      const sbxRes = await rawHttpRequest({
+        port: cloud.port,
+        hostHeader: `g-${seeded.releaseId!}.bigsmart.cc`,
+        method: "GET",
+        path: "/index.html",
+      });
+      expect(sbxRes.status).toBe(200);
+      const sbxCsp = String(sbxRes.headers["content-security-policy"] ?? "");
+      expect(sbxCsp).toContain(`frame-ancestors ${cloud.portalOrigin} pressmake:`);
+      if (seeded.engineId === "three-3d") {
+        expect(sbxCsp).toContain("'wasm-unsafe-eval'");
+      } else {
+        expect(sbxCsp).not.toContain("wasm-unsafe-eval");
+      }
+    }
+
+    // 2. Second run with explicit `--skip-existing` skips both idempotently with zero new releases
+    const second = await runSeedCli(["--only", "sunlit-cove,sand-kite-rescue", "--skip-existing"]);
+    expect(second.ok).toBe(true);
+    expect(second.counts).toMatchObject({ total: 2, published: 0, skippedExisting: 2, failed: 0 });
+    expect(second.results.map((r) => [r.skeletonId, r.status, r.releaseId])).toEqual([
+      ["sunlit-cove", "skipped_existing", seeded2d.releaseId],
+      ["sand-kite-rescue", "skipped_existing", seeded3d.releaseId],
+    ]);
+
+    const meAfterSecond = await verifySession({
+      portalOrigin: cloud.portalOrigin,
+      accessToken: officialAccount.accessToken,
+    });
+    expect(meAfterSecond.authenticated).toBe(true);
+    if (meAfterSecond.authenticated) {
+      expect(meAfterSecond.quotas.activeReleasesUsed).toBe(2);
+      expect(meAfterSecond.quotas.dailyPublishesUsed).toBe(2);
+    }
+  }, 60_000);
 });
