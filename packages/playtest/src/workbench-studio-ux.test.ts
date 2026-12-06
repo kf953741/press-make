@@ -10,6 +10,7 @@ import { resolveChromiumBinary } from "./browser.js";
 
 const WORKBENCH_ORIGIN = "http://workbench.studio-ux.fixture";
 const GAME_ORIGIN = "http://game.studio-ux.fixture";
+const COMMUNITY_PLAY_URL = "https://play.bigsmart.cc/g/community0001";
 const SESSION = "ux-fixture-session";
 const DIST = new URL("../../../apps/workbench/dist/", import.meta.url);
 
@@ -78,7 +79,7 @@ afterAll(async () => {
   await browser?.close();
 });
 
-async function openStudioUxWorkbench(opts: { hasProject: boolean; aiReady?: boolean }): Promise<{
+async function openStudioUxWorkbench(opts: { hasProject: boolean; aiReady?: boolean; communityFixture?: boolean }): Promise<{
   page: Page;
   pageErrors: string[];
   consoleErrors: string[];
@@ -94,6 +95,9 @@ async function openStudioUxWorkbench(opts: { hasProject: boolean; aiReady?: bool
 
   await page.route("**/*", async (route) => {
     const url = new URL(route.request().url());
+    if (opts.communityFixture && url.href === `${COMMUNITY_PLAY_URL}?embed=1`) {
+      return route.fulfill({ contentType: "text/html", body: "<!doctype html><p>Community game fixture</p>" });
+    }
     if (url.origin === GAME_ORIGIN) {
       return route.fulfill({
         contentType: "text/html; charset=utf-8",
@@ -217,7 +221,7 @@ async function openStudioUxWorkbench(opts: { hasProject: boolean; aiReady?: bool
   const recipesPayload = ART_RECIPE_FAMILY_IDS.map((id) => ART_RECIPE_PRESETS[id]);
 
   await page.addInitScript(
-    ({ hasProject, aiReady, gameOrigin, session, recipes }) => {
+    ({ hasProject, aiReady, gameOrigin, session, recipes, communityPlayUrl }) => {
       window.localStorage.setItem("pressmake.uiMode", "creator");
       const uxQa: UxQaState = {
         artApplies: [],
@@ -680,13 +684,51 @@ async function openStudioUxWorkbench(opts: { hasProject: boolean; aiReady?: bool
           copyTextToClipboard: async () => ({ ok: true }),
           setWindowTheme: async ({ theme }: { theme: string }) => ({ ok: true, theme }),
           notifyTurnFinished: async () => ({ ok: true }),
-          captureStageFrame: async () => ({ dataUrl: null }),
+          captureStageFrame: async () => {
+            if (!communityPlayUrl) return { dataUrl: null };
+            const canvas = document.createElement("canvas");
+            canvas.width = 160;
+            canvas.height = 90;
+            return { dataUrl: canvas.toDataURL() };
+          },
           listWorkspaceFiles: async () => [],
           listExportTargetProfiles: async () => [],
+          ...(communityPlayUrl ? {
+            listProjectSkills: async () => ({ skills: [{
+              slug: "fixture-skill", name: "Fixture Skill", description: "Fixture skill for completion",
+              scope: "project", editable: true,
+            }] }),
+            cloudGetAuthStatus: async () => ({
+              signedIn: true,
+              portalOrigin: new URL(communityPlayUrl).origin,
+              user: { id: "fixture-author", handle: "fixture", displayName: "Fixture Author" },
+            }),
+            cloudFetchFeed: async () => ({
+              source: "d1",
+              nextCursor: null,
+              items: [{
+                releaseId: "community0001",
+                title: "Community Game",
+                engineId: "phaser-2d",
+                tags: [],
+                author: { id: "fixture-author", handle: "fixture", displayName: "Fixture Author" },
+                playUrl: communityPlayUrl,
+                viewCount: 0,
+              }],
+            }),
+            cloudRecordView: async () => ({ counted: true, viewCount: 1 }),
+          } : {}),
         },
       });
     },
-    { hasProject: opts.hasProject, aiReady: Boolean(opts.aiReady), gameOrigin: GAME_ORIGIN, session: SESSION, recipes: recipesPayload },
+    {
+      hasProject: opts.hasProject,
+      aiReady: Boolean(opts.aiReady),
+      gameOrigin: GAME_ORIGIN,
+      session: SESSION,
+      recipes: recipesPayload,
+      communityPlayUrl: opts.communityFixture ? COMMUNITY_PLAY_URL : null,
+    },
   );
 
   await page.goto(`${WORKBENCH_ORIGIN}/`);
@@ -1666,6 +1708,109 @@ describe("Workbench Phase 2/3 Studio UX — Real Chromium Regression", () => {
     expect(await p.locator("#btn-export-zip").isVisible()).toBe(true);
     expect(await p.locator("#verBtn").isVisible()).toBe(true);
     expect(await p.locator("#cloud-community-overlay").isVisible()).toBe(false);
+
+    expect(pageErrors).toEqual([]);
+    expect(consoleErrors).toEqual([]);
+  });
+
+  it("keeps focus in the active workspace and restores it after closing a community game", async () => {
+    const { page: p, pageErrors, consoleErrors } = await openStudioUxWorkbench({
+      hasProject: true,
+      communityFixture: true,
+    });
+    const create = p.locator("#nav-mode-create");
+    const community = p.locator("#nav-mode-community");
+    const gallery = p.locator("#cloud-community-overlay");
+    const composer = p.locator("#composer-input");
+    await community.click();
+    await composer.evaluate((el: HTMLTextAreaElement) => el.focus());
+    expect(await composer.evaluate((el) => document.activeElement === el)).toBe(false);
+
+    const card = gallery.locator('.pm-community-card[data-release-id="community0001"]');
+    await card.focus();
+    const originalCard = await card.elementHandle();
+    await p.keyboard.press("Enter");
+    const modal = p.locator("#cloud-community-player-modal");
+    const close = modal.locator('[data-community-player-action="close"]');
+    await modal.waitFor({ state: "visible" });
+    expect(await close.evaluate((el) => document.activeElement === el)).toBe(true);
+    await expect.poll(() => originalCard.evaluate((el) => el.isConnected)).toBe(false);
+    await expect.poll(() => p.frame({ url: `${COMMUNITY_PLAY_URL}?embed=1` }) !== null).toBe(true);
+    const gameFrame = p.frame({ url: `${COMMUNITY_PLAY_URL}?embed=1` })!;
+
+    await close.click();
+    expect(await modal.locator("iframe").count()).toBe(0);
+    await expect.poll(() => gameFrame.isDetached()).toBe(true);
+    expect(await card.evaluate((el) => document.activeElement === el)).toBe(true);
+
+    await p.keyboard.press("Enter");
+    await p.keyboard.press("Escape");
+    expect(await modal.isVisible()).toBe(false);
+    expect(await card.evaluate((el) => document.activeElement === el)).toBe(true);
+
+    const account = p.locator('[data-community-action="toggle-account-menu"]');
+    const accountMenu = p.locator('[data-community-account-popover]');
+    await account.focus();
+    await p.keyboard.press("Enter");
+    await accountMenu.waitFor({ state: "visible" });
+    await accountMenu.locator('[data-community-filter="mine"]').focus();
+    await p.keyboard.press("Escape");
+    expect(await accountMenu.isVisible()).toBe(false);
+    expect(await account.evaluate((el) => document.activeElement === el)).toBe(true);
+    await account.click();
+    await create.click();
+    expect(await gallery.isVisible()).toBe(false);
+    expect(await accountMenu.count()).toBe(0);
+    await composer.focus();
+    expect(await composer.evaluate((el) => document.activeElement === el)).toBe(true);
+
+    expect(pageErrors).toEqual([]);
+    expect(consoleErrors).toEqual([]);
+  });
+
+  it("closes creator suggestions and gates stage undo and redo while browsing the community", async () => {
+    const { page: p, pageErrors, consoleErrors } = await openStudioUxWorkbench({
+      hasProject: true,
+      aiReady: true,
+      communityFixture: true,
+    });
+    const create = p.locator("#nav-mode-create");
+    const community = p.locator("#nav-mode-community");
+    const gallery = p.locator("#cloud-community-overlay");
+    const skillMention = p.locator("#skill-mention-popover");
+    await p.locator("#composer-input").fill("$fixture");
+    await skillMention.waitFor({ state: "visible" });
+    await community.evaluate((button: HTMLButtonElement) => button.click());
+    expect(await skillMention.evaluate((el) => el.classList.contains("hidden"))).toBe(true);
+    await create.click();
+
+    await p.locator("#btn-stage-more").click();
+    await p.locator("#btn-more-annotate").click();
+    const canvas = p.locator("#stage-annotator-canvas");
+    await canvas.waitFor({ state: "visible" });
+    const bounds = (await canvas.boundingBox())!;
+    await p.mouse.move(bounds.x + bounds.width * 0.4, bounds.y + bounds.height * 0.4);
+    await p.mouse.down();
+    await p.mouse.move(bounds.x + bounds.width * 0.6, bounds.y + bounds.height * 0.6, { steps: 3 });
+    await p.mouse.up();
+    const annotationUndo = p.locator("#btn-ann-undo");
+    await expect.poll(() => annotationUndo.isEnabled()).toBe(true);
+
+    await community.click();
+    await p.keyboard.press("ControlOrMeta+z");
+    expect(await annotationUndo.isEnabled()).toBe(true);
+    await p.keyboard.press("ControlOrMeta+2");
+    expect(await gallery.isVisible()).toBe(true);
+    await create.click();
+    await p.keyboard.press("ControlOrMeta+z");
+    expect(await annotationUndo.isEnabled()).toBe(false);
+
+    await community.click();
+    await p.keyboard.press("ControlOrMeta+Shift+z");
+    expect(await annotationUndo.isEnabled()).toBe(false);
+    await create.click();
+    await p.keyboard.press("ControlOrMeta+Shift+z");
+    expect(await annotationUndo.isEnabled()).toBe(true);
 
     expect(pageErrors).toEqual([]);
     expect(consoleErrors).toEqual([]);

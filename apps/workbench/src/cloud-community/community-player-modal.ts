@@ -32,7 +32,7 @@ export interface CloudCommunityPlayerModalOptions {
     releaseId: string,
     patch: CloudCommunityEngagementPatch,
   ) => void;
-  readonly onClose?: () => void;
+  readonly onClose?: (releaseId: string) => void;
 }
 
 // ============================================================================
@@ -767,9 +767,9 @@ export class CloudCommunityPlayerModal {
     this.qrOpen = false;
     this.likeBusy = false;
 
-    this.buildModalDom(this.currentCard);
     backdrop.classList.add("open");
     backdrop.setAttribute("aria-hidden", "false");
+    this.buildModalDom(this.currentCard);
 
     if (!isValidReleaseId(card.releaseId)) {
       this.renderStageError(this.opts.t("pmCommunity.player.invalidRelease"));
@@ -830,7 +830,7 @@ export class CloudCommunityPlayerModal {
   }
 
   close(): void {
-    const wasOpen = this.opened;
+    const closedCard = this.currentCard;
     this.openGeneration += 1;
     this.opened = false;
     this.currentCard = null;
@@ -855,8 +855,8 @@ export class CloudCommunityPlayerModal {
       backdrop.replaceChildren();
     }
 
-    if (wasOpen) {
-      this.opts.onClose?.();
+    if (closedCard) {
+      this.opts.onClose?.(closedCard.releaseId);
     }
   }
 

@@ -33,6 +33,8 @@ export function bindWorkbenchDom() {
     btnOpenExportFactory: el<HTMLButtonElement>("btn-open-export-factory"),
     btnOpenCloudPublish: el<HTMLButtonElement>("btn-open-cloud-publish"),
     btnOpenProjectTop: el<HTMLButtonElement>("btn-open-project-top"),
+    workbenchTitlebar: el<HTMLElement>("workbench-titlebar"),
+    creatorWorkspace: el<HTMLDivElement>("creator-workspace"),
     workspaceModeSeg: el<HTMLDivElement>("workspace-mode-seg"),
     navModeCreate: el<HTMLButtonElement>("nav-mode-create"),
     navModeCommunity: el<HTMLButtonElement>("nav-mode-community"),

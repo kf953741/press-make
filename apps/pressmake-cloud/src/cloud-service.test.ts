@@ -4,6 +4,7 @@
  * in-memory R2/Cache bindings.
  */
 
+import { runInNewContext } from "node:vm";
 import {
   CLOUD_COOKIE_NAMES,
   CLOUD_UPLOAD_HEADERS,
@@ -27,6 +28,7 @@ import {
   createTestCloudHarness,
   type TestCloudHarness,
 } from "./test-harness/in-memory-bindings.js";
+import { PORTAL_CLIENT_JS } from "./web/portal-client.js";
 
 const PORTAL = "https://play.bigsmart.cc";
 
@@ -55,6 +57,33 @@ function extractSetCookies(response: Response): string[] {
 
 function cookiePairFromSetCookie(setCookie: string): string {
   return setCookie.split(";")[0]!.trim();
+}
+
+function startPortalClient(params: {
+  readonly fetch: typeof fetch;
+  readonly window?: object;
+  readonly document?: object;
+  readonly ids?: Readonly<Record<string, object>>;
+  readonly selectors?: Readonly<Record<string, object>>;
+  readonly groups?: Readonly<Record<string, readonly object[]>>;
+}) {
+  const document = Object.assign(new EventTarget(), {
+    getElementById: (id: string) => params.ids?.[id] ?? null,
+    querySelector: (selector: string) => params.selectors?.[selector] ?? null,
+    querySelectorAll: (selector: string) => params.groups?.[selector] ?? [],
+  }, params.document);
+  runInNewContext(PORTAL_CLIENT_JS, {
+    document,
+    window: params.window ?? {},
+    fetch: params.fetch,
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+  });
+  return (selector: string, node: object) => {
+    const event = new Event("click", { cancelable: true });
+    Object.defineProperty(event, "target", { value: { closest: (sel: string) => sel === selector ? node : null } });
+    document.dispatchEvent(event);
+  };
 }
 
 async function signInDesktopViaEmailOtp(
@@ -2242,6 +2271,15 @@ describe("PressMake Cloud Service (Worker 2A) end-to-end integration", () => {
     expect(embedHtml).not.toContain("pm-nav");
     expect(embedHtml.match(/<script\b/gi)).toBeNull();
 
+    const playPath = `/g/${pubGame.releaseId}`;
+    const signedInPlay = await h.fetch(`${PORTAL}${playPath}`, {
+      headers: { cookie: author.sessionCookie },
+    });
+    const signedInHtml = await signedInPlay.text();
+    expect(signedInHtml).toContain('data-popover-toggle="pm-acct-pop"');
+    expect(signedInHtml).toContain('href="/?mine=1"');
+    expect(signedInHtml).toContain('data-logout-btn="true"');
+
     // 3. Normal `/g/:id` (and `/g/:id?embed=2`) strictly keeps `X-Frame-Options: DENY` + `frame-ancestors 'none'`
     for (const search of ["", "?embed=2", "?embed=1&embed=0", "?embed=1&extra=1", "?embed=%31"]) {
       const playUrl = `${PORTAL}/g/${pubGame.releaseId}${search}`;
@@ -2260,7 +2298,13 @@ describe("PressMake Cloud Service (Worker 2A) end-to-end integration", () => {
       expect(playHtml).toContain("pm-play-nav");
       expect(playHtml).toContain("pm-cinema-stage");
       expect(playHtml).toContain('id="pm-report-modal"');
+      expect(playHtml).toContain('data-popover-toggle="pm-login-pop"');
+      expect(playHtml).toContain(`return_to=${encodeURIComponent(playPath)}`);
+      expect(playHtml).toContain('src="/assets/portal-client.js?v=2"');
+      expect(playHtml).not.toContain('src="https://challenges.cloudflare.com/turnstile/');
+      expect(playHtml).toContain('data-report-turnstile data-sitekey="test-turnstile-site-key"');
       expect(playHtml.match(/<script\b(?![^>]*\bsrc=)/gi)).toBeNull();
+      expect(playHtml.match(/\son[a-z]+\s*=/gi)).toBeNull();
     }
 
     // 4. Sandbox `g-{id}` maintains `frame-ancestors PORTAL pressmake:` + `CORP: same-origin`
@@ -2273,7 +2317,7 @@ describe("PressMake Cloud Service (Worker 2A) end-to-end integration", () => {
     );
 
     // 5. Portal client script parses as valid JS and contains like, view, and #report auto-open wiring
-    const clientJs = await (await h.fetch(`${PORTAL}/assets/portal-client.js`)).text();
+    const clientJs = await (await h.fetch(`${PORTAL}/assets/portal-client.js?v=2`)).text();
     expect(() => new Function(clientJs)).not.toThrow();
     expect(clientJs).toContain("/like");
     expect(clientJs).toContain("/view");
@@ -2281,10 +2325,162 @@ describe("PressMake Cloud Service (Worker 2A) end-to-end integration", () => {
 
     // 6. Untrusted author avatar URLs in DB are never rendered as <img src> on portal SSR
     h.db.sqlite
-      .prepare("UPDATE users SET avatar_url = ? WHERE id = ?")
-      .run("https://evil.example/pixel.png", author.userId);
-    const homeWithBadAvatar = await (await h.fetch(`${PORTAL}/?sort=views`)).text();
-    expect(homeWithBadAvatar).not.toContain("https://evil.example/pixel.png");
-    expect(homeWithBadAvatar).toContain("pm-avatar-fallback");
+      .prepare("UPDATE users SET display_name = ? WHERE id = ?")
+      .run('Creator "<Name>" & Friends', author.userId);
+    const setAvatar = h.db.sqlite.prepare("UPDATE users SET avatar_url = ? WHERE id = ?");
+    for (const avatarUrl of ["https://evil.example/pixel.png", "javascript:invalid-avatar"]) {
+      setAvatar.run(avatarUrl, author.userId);
+      const homeWithBadAvatar = await (await h.fetch(`${PORTAL}/?sort=views`)).text();
+      expect(homeWithBadAvatar).not.toContain(avatarUrl);
+      expect(homeWithBadAvatar).toContain("pm-avatar-fallback");
+      expect(homeWithBadAvatar).toContain("Creator &quot;&lt;Name&gt;&quot; &amp; Friends");
+    }
+    const search = new URLSearchParams({ q: '"<search>&' });
+    const searchHtml = await (await h.fetch(`${PORTAL}/?${search}`)).text();
+    expect(searchHtml).toContain('value="&quot;&lt;search&gt;&amp;"');
+  });
+});
+
+describe("external portal client", () => {
+  it("serializes likes by release, prompts on unauthorized, and keeps failed logout retryable", async () => {
+    const fetch = vi.fn<typeof globalThis.fetch>();
+    const navigate = vi.fn();
+    const toast = { textContent: "", hidden: true, dataset: {} };
+    const makeLikeButton = () => {
+      const attrs = new Map([["data-like-release-id", "release0000001"]]);
+      return {
+        attrs,
+        getAttribute: (name: string) => attrs.get(name),
+        setAttribute: (name: string, value: string) => attrs.set(name, value),
+        removeAttribute: (name: string) => attrs.delete(name),
+        querySelector: () => null,
+        classList: { add: vi.fn(), remove: vi.fn() },
+      };
+    };
+    const likeA = makeLikeButton();
+    const likeB = makeLikeButton();
+    const click = startPortalClient({
+      fetch,
+      window: { location: { assign: navigate } },
+      ids: { "pm-toast": toast },
+      groups: { "[data-like-release-id]": [likeA, likeB] },
+    });
+
+    fetch.mockResolvedValueOnce(new Response("Sign in", { status: 401 }));
+    click("[data-like-release-id]", likeA);
+    click("[data-like-release-id]", likeB);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    await vi.waitFor(() => expect(likeA.attrs.has("data-pending")).toBe(false));
+    expect(toast.textContent).toContain("请先登录");
+
+    fetch.mockResolvedValueOnce(Response.json({ ok: true, data: { liked: true, likeCount: 3 } }));
+    click("[data-like-release-id]", likeB);
+    await vi.waitFor(() => expect(likeB.attrs.has("data-pending")).toBe(false));
+    for (const button of [likeA, likeB]) {
+      expect(button.attrs.get("aria-pressed")).toBe("true");
+      expect(button.attrs.get("data-like-count")).toBe("3");
+    }
+
+    const logout = { disabled: false };
+    fetch.mockResolvedValueOnce(new Response(null, { status: 503 }));
+    click("[data-logout-btn]", logout);
+    click("[data-logout-btn]", logout);
+    expect(fetch).toHaveBeenCalledTimes(3);
+    await vi.waitFor(() => expect(logout.disabled).toBe(false));
+    expect(navigate).not.toHaveBeenCalled();
+    expect(toast.textContent).toContain("退出登录失败");
+    fetch.mockResolvedValueOnce(new Response(null, { status: 204 }));
+    click("[data-logout-btn]", logout);
+    await vi.waitFor(() => expect(navigate).toHaveBeenCalledWith("/"));
+  });
+
+  it("mounts report verification on demand and renews the token after submitting", async () => {
+    const endpoint = "/api/v1/releases/release0000001/reports";
+    const token = { value: "" };
+    const widget = { clientWidth: 360, getAttribute: () => "report-site-key" };
+    const submit = { disabled: false };
+    const status = { textContent: "", hidden: true, dataset: {} };
+    const modal = Object.assign(new EventTarget(), { hidden: true });
+    const open = Object.assign(new EventTarget(), { focus: vi.fn() });
+    const close = Object.assign(new EventTarget(), { focus: vi.fn() });
+    const background = { inert: false };
+    const fields: Record<string, object> = {
+      "[data-report-turnstile]": widget,
+      "button[type='submit']": submit,
+      "[name='cf-turnstile-response']": token,
+    };
+    const form = Object.assign(new EventTarget(), {
+      getAttribute: () => endpoint,
+      querySelector: (sel: string) => fields[sel] ?? null,
+      reset: vi.fn(),
+    });
+    const readyCallbacks: Array<() => void> = [];
+    const turnstile = {
+      ready: (f: () => void) => readyCallbacks.push(f),
+      render: vi.fn(() => "report-widget-1"),
+      reset: vi.fn(() => { token.value = ""; }),
+      remove: vi.fn(),
+    };
+    const window = Object.assign(new EventTarget(), {
+      location: { hash: "" }, turnstile: undefined as typeof turnstile | undefined,
+    });
+    const script = Object.assign(new EventTarget(), { src: "" });
+    const appendChild = vi.fn();
+    const fetch = vi.fn<typeof globalThis.fetch>();
+    startPortalClient({
+      fetch, window,
+      document: { createElement: () => script, head: { appendChild } },
+      ids: { "pm-report-modal": modal, "pm-report-form": form, "pm-report-status": status },
+      selectors: { "[data-open-report]": open, "[data-close-report]": close },
+      groups: { ".pm-play-nav, .pm-play-main": [background] },
+    });
+    expect(readyCallbacks).toHaveLength(0);
+    expect(appendChild).not.toHaveBeenCalled();
+    open.dispatchEvent(new Event("click"));
+    expect(appendChild).toHaveBeenCalledWith(script);
+    expect(script.src).toBe("https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit");
+    close.dispatchEvent(new Event("click"));
+    window.turnstile = turnstile;
+    script.dispatchEvent(new Event("load"));
+    expect(readyCallbacks).toHaveLength(0);
+
+    open.dispatchEvent(new Event("click"));
+    close.dispatchEvent(new Event("click"));
+    readyCallbacks.shift()!();
+    expect(turnstile.render).not.toHaveBeenCalled();
+
+    window.location.hash = "#report";
+    window.dispatchEvent(new Event("hashchange"));
+    expect(modal.hidden).toBe(false);
+    expect(background.inert).toBe(true);
+    expect(close.focus).toHaveBeenCalled();
+    readyCallbacks.shift()!();
+    expect(turnstile.render).toHaveBeenCalledWith(widget, { sitekey: "report-site-key", size: "normal" });
+    form.dispatchEvent(new Event("submit"));
+    expect(fetch).not.toHaveBeenCalled();
+
+    const errorText = '<b>Report could not be accepted & retried</b>';
+    token.value = "report-token";
+    fetch.mockResolvedValueOnce(Response.json({ ok: false, error: { message: errorText } }, { status: 400 }));
+    form.dispatchEvent(new Event("submit"));
+    form.dispatchEvent(new Event("submit"));
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(fetch).toHaveBeenCalledWith(endpoint, expect.objectContaining({
+      body: JSON.stringify({ reason: "other", details: "", turnstileToken: "report-token" }),
+    }));
+    await vi.waitFor(() => expect(turnstile.reset).toHaveBeenCalledWith("report-widget-1"));
+    expect(submit.disabled).toBe(false);
+    expect(status.textContent).toBe(errorText);
+    expect(token.value).toBe("");
+
+    token.value = "renewed-report-token";
+    fetch.mockResolvedValueOnce(Response.json({ ok: true }));
+    form.dispatchEvent(new Event("submit"));
+    await vi.waitFor(() => expect(turnstile.reset).toHaveBeenCalledTimes(2));
+    expect(form.reset).toHaveBeenCalledOnce();
+    close.dispatchEvent(new Event("click"));
+    expect(turnstile.remove).toHaveBeenCalledWith("report-widget-1");
+    expect(background.inert).toBe(false);
+    expect(open.focus).toHaveBeenCalled();
   });
 });

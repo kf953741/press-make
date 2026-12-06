@@ -1,5 +1,5 @@
 <!-- Top Frameless Title Bar -->
-<header class="titlebar">
+<header class="titlebar" id="workbench-titlebar">
   <div class="tb-left">
     <button class="proj-trigger" id="btn-open-project-top" title="管理与切换全部项目">
       <span id="top-project-name">Press Make</span>
@@ -39,6 +39,7 @@
         id="nav-mode-create"
         type="button"
         role="tab"
+        aria-controls="creator-workspace"
         aria-selected="true"
         data-workspace-mode="create"
         data-i18n="titlebar.modeCreate"
@@ -48,7 +49,9 @@
         id="nav-mode-community"
         type="button"
         role="tab"
+        aria-controls="cloud-community-overlay"
         aria-selected="false"
+        tabindex="-1"
         data-workspace-mode="community"
         data-i18n="titlebar.modeCommunity"
       >社区</button>
@@ -86,7 +89,7 @@
 </header>
 
 <!-- Main 3-Zone Workspace -->
-<div class="workspace">
+<div class="workspace" id="creator-workspace" role="tabpanel" aria-labelledby="nav-mode-create">
   <!-- 1. Slim Project Rail -->
   <aside class="rail">
     <div class="rail-top">

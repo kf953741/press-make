@@ -380,6 +380,13 @@ function startWorkbench(): void {
     onEngagementUpdated: (releaseId, patch) => {
       communityGallery.applyEngagementPatch(releaseId, patch);
     },
+    onClose: (releaseId) => {
+      dom.workbenchTitlebar.inert = false;
+      dom.cloudCommunityOverlay.inert = false;
+      if (communityGallery.isOpen() && !communityGallery.focusCard(releaseId)) {
+        dom.navModeCommunity.focus();
+      }
+    },
   });
   const communityGallery = createCloudCommunityGalleryView({
     container: dom.cloudCommunityOverlay,
@@ -387,6 +394,9 @@ function startWorkbench(): void {
     bridge: desktop,
     t: (key, params) => settings.t(key, params),
     onSelectCard: (card) => {
+      communityGallery.closeActivePopovers();
+      dom.workbenchTitlebar.inert = true;
+      dom.cloudCommunityOverlay.inert = true;
       communityPlayerModal.open(card);
     },
     onPortalOriginResolved: (info) => {
@@ -398,6 +408,7 @@ function startWorkbench(): void {
     onClose: () => {
       communityPlayerModal.close();
       syncWorkspaceModeUi(false);
+      if (document.activeElement === document.body) dom.navModeCreate.focus();
     },
     showToast,
     openExternalUrl: (url) => {
@@ -416,6 +427,9 @@ function startWorkbench(): void {
 
   function syncWorkspaceModeUi(isCommunity: boolean): void {
     dom.appWindow.classList.toggle("mode-community", isCommunity);
+    dom.creatorWorkspace.inert = isCommunity;
+    dom.navModeCreate.tabIndex = isCommunity ? -1 : 0;
+    dom.navModeCommunity.tabIndex = isCommunity ? 0 : -1;
     dom.navModeCreate.classList.toggle("is-active", !isCommunity);
     dom.navModeCreate.setAttribute("aria-selected", isCommunity ? "false" : "true");
     dom.navModeCommunity.classList.toggle("is-active", isCommunity);
@@ -436,10 +450,10 @@ function startWorkbench(): void {
   }
 
   function closeCommunityGallery(): void {
-    communityPlayerModal.close();
     if (communityGallery.isOpen()) {
       communityGallery.close();
     } else {
+      communityPlayerModal.close();
       syncWorkspaceModeUi(false);
     }
   }
@@ -1381,7 +1395,7 @@ function startWorkbench(): void {
 
       // Cmd/Ctrl + K : Focus community spotlight search when browsing community
       if (mod && !ev.altKey && !ev.shiftKey && keyLower === "k") {
-        if (communityGallery.isOpen() && !communityPlayerModal.isOpen()) {
+        if (communityGallery.isOpen() && !hasOpenModal()) {
           ev.preventDefault();
           communityGallery.focusSearch();
           return;
@@ -1434,7 +1448,7 @@ function startWorkbench(): void {
         !ev.shiftKey &&
         (ev.key === "1" || ev.key === "2" || ev.key === "3" || ev.key === "4" || ev.key === "5")
       ) {
-        if (!hasOpenModal() && projectState.snapshot) {
+        if (!hasOpenModal() && !communityGallery.isOpen() && projectState.snapshot) {
           const tabMap: Record<string, WorkbenchTab | null> = {
             "1": "game",
             "2": "tuning",
@@ -1453,7 +1467,7 @@ function startWorkbench(): void {
 
       // Cmd/Ctrl + R : Restart Current Playtest
       if (mod && !ev.altKey && !ev.shiftKey && keyLower === "r") {
-        if (!hasOpenModal() && stage.getCurrentPreview() && !dom.btnStageRestart.disabled) {
+        if (!hasOpenModal() && !communityGallery.isOpen() && stage.getCurrentPreview() && !dom.btnStageRestart.disabled) {
           ev.preventDefault();
           if (shellState.activeTab !== "game") {
             setActiveTab("game");
@@ -1484,11 +1498,12 @@ function startWorkbench(): void {
         (mod && !ev.altKey && ev.shiftKey && keyLower === "z") ||
         (!isMac && ev.ctrlKey && !ev.metaKey && !ev.altKey && !ev.shiftKey && keyLower === "y");
       if (isUndo || isRedo) {
+        if (communityGallery.isOpen()) return;
         if (preview.handleAnnotatorUndo(isRedo)) {
           ev.preventDefault();
           return;
         }
-        if (hasOpenModal() || communityGallery.isOpen() || versionHistory.hasActionInFlight()) return;
+        if (hasOpenModal() || versionHistory.hasActionInFlight()) return;
         if (isUndo) {
           if (
             creatorSession.canUndoDraft() &&

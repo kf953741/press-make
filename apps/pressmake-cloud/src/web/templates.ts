@@ -747,6 +747,7 @@ button,input,select,textarea{font:inherit;color:inherit}
   overflow:hidden;
   text-overflow:ellipsis;
   flex-shrink:0;
+  max-width:min(32ch,30vw);
 }
 .pm-play-actions{
   display:flex;
@@ -886,6 +887,7 @@ button,input,select,textarea{font:inherit;color:inherit}
 @media (max-width:820px){
   .pm-play-nav-in{height:auto;min-height:48px;padding:8px 0;flex-wrap:wrap;gap:8px 12px}
   .pm-play-by{display:none}
+  .pm-play-actions{flex-wrap:wrap;flex-shrink:1}
   .pm-cinema-stage,.pm-cinema-meta{width:100%}
   .pm-cinema-meta-right{align-items:flex-start}
   .pm-quiet-tags{justify-content:flex-start}
@@ -905,7 +907,9 @@ button,input,select,textarea{font:inherit;color:inherit}
 }
 .pm-modal{
   max-width:440px;
+  max-height:calc(100dvh - 40px);
   width:100%;
+  overflow:auto;
   background:rgba(28,30,38,0.88);
   backdrop-filter:blur(28px) saturate(180%);
   -webkit-backdrop-filter:blur(28px) saturate(180%);
@@ -1123,7 +1127,8 @@ function renderLayout(params: {
   readonly origins?: NormalizedCloudOriginConfig;
   readonly githubAvailable?: boolean;
   readonly activeNav?: "square" | "mine" | "play" | "other";
-  readonly customHeaderHtml?: string;
+  readonly loginReturnTo?: string;
+  readonly renderHeader?: (authControlHtml: string) => string;
   readonly mainClass?: string;
   readonly bodyHtml: string;
 }): string {
@@ -1157,14 +1162,14 @@ function renderLayout(params: {
                <div class="pm-pop-name">登录 PressMake</div>
                <div class="pm-pop-sub">同步你的发布作品与点赞收藏</div>
              </div>
-             <a class="pm-pop-cta" role="menuitem" href="${escapeHtmlText(`${CLOUD_API_ROUTES.authGithubStart}?intent=web&return_to=${encodeURIComponent("/")}`)}">${GITHUB_ICON_SVG}<span>使用 GitHub 登录</span></a>
+             <a class="pm-pop-cta" role="menuitem" href="${escapeHtmlText(`${CLOUD_API_ROUTES.authGithubStart}?intent=web&return_to=${encodeURIComponent(params.loginReturnTo ?? "/")}`)}">${GITHUB_ICON_SVG}<span>使用 GitHub 登录</span></a>
              <div class="pm-pop-foot">支持在 PressMake 桌面端一键发布 2D / 3D 作品</div>
            </div>
          </div>`
       : "";
 
   const headerHtml =
-    params.customHeaderHtml ??
+    params.renderHeader?.(authControlHtml) ??
     `<header class="pm-nav">
       <div class="pm-wrap pm-nav-in">
         <a class="pm-brand" href="/" aria-label="PressMake 首页">
@@ -1191,7 +1196,7 @@ function renderLayout(params: {
     ${params.bodyHtml}
   </main>
   <div id="pm-toast" class="pm-toast" role="status" aria-live="polite" hidden></div>
-  <script src="/assets/portal-client.js" defer></script>
+  <script src="/assets/portal-client.js?v=2" defer></script>
 </body>
 </html>`;
 }
@@ -1462,7 +1467,7 @@ export function renderPlayShellHtml(params: {
     .join("");
 
   const turnstileBlock = turnstileSiteKey
-    ? `<div class="cf-turnstile" data-sitekey="${escapeHtmlText(turnstileSiteKey)}"></div>`
+    ? `<div data-report-turnstile data-sitekey="${escapeHtmlText(turnstileSiteKey)}"></div>`
     : `<label class="pm-field"><span>Verification token</span>
          <input class="pm-input" name="turnstileToken" placeholder="Turnstile token" required />
        </label>`;
@@ -1471,7 +1476,7 @@ export function renderPlayShellHtml(params: {
     (code) => `<option value="${escapeHtmlText(code)}">${escapeHtmlText(REPORT_REASON_LABELS[code])}</option>`,
   ).join("");
 
-  const cinemaHeaderHtml = `<header class="pm-nav pm-play-nav">
+  const renderCinemaHeader = (authControlHtml: string) => `<header class="pm-nav pm-play-nav">
     <div class="pm-wrap pm-play-nav-in">
       <div class="pm-play-left">
         <a class="pm-back-link" href="/" aria-label="返回社区">${BACK_ARROW_SVG}<span>社区</span></a>
@@ -1487,6 +1492,7 @@ export function renderPlayShellHtml(params: {
         <button class="pm-play-act" type="button" data-copy-text="${escapeHtmlText(release.playUrl)}">${LINK_ICON_SVG}<span data-copy-label="true">复制链接</span></button>
         <button class="pm-play-act" type="button" data-fullscreen-target="pm-game-iframe">${FULLSCREEN_ICON_SVG}<span>全屏</span></button>
         <button class="pm-play-act pm-play-report" type="button" data-open-report="true">举报</button>
+        ${authControlHtml}
       </div>
     </div>
   </header>`;
@@ -1544,7 +1550,7 @@ export function renderPlayShellHtml(params: {
             <textarea class="pm-textarea" name="details" rows="3" maxlength="1000" placeholder="Describe what happened..."></textarea>
           </label>
           ${turnstileBlock}
-          <div id="pm-report-status" class="pm-status" hidden></div>
+          <div id="pm-report-status" class="pm-status" role="status" hidden></div>
           <button class="pm-btn danger" type="submit">提交举报</button>
         </form>
       </div>
@@ -1554,12 +1560,12 @@ export function renderPlayShellHtml(params: {
   return renderLayout({
     title: `${release.title} — PressMake`,
     noindex,
-    includeTurnstileScript: Boolean(turnstileSiteKey),
     viewer: viewer ?? null,
     ...(origins !== undefined ? { origins } : {}),
     ...(githubAvailable !== undefined ? { githubAvailable } : {}),
     activeNav: "play",
-    customHeaderHtml: cinemaHeaderHtml,
+    loginReturnTo: CLOUD_API_ROUTES.portalPlay(release.releaseId),
+    renderHeader: renderCinemaHeader,
     bodyHtml,
   });
 }
@@ -1715,7 +1721,7 @@ export function renderDesktopAuthHtml(params: {
   return renderLayout({
     title: "Sign in to PressMake Desktop — PressMake",
     noindex: true,
-    includeTurnstileScript: Boolean(params.turnstileSiteKey),
+    includeTurnstileScript: Boolean(params.turnstileSiteKey && params.emailAvailable),
     activeNav: "other",
     bodyHtml,
   });

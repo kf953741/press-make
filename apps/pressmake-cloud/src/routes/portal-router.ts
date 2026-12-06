@@ -343,7 +343,7 @@ async function handlePlayShellPage(params: {
   });
   const headers = buildPortalResponseHeaders({
     sandboxOrigin,
-    allowTurnstile: true,
+    allowTurnstile: Boolean(turnstileSiteKey),
     allowGithubAvatars: true,
     noindex,
   });

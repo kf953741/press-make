@@ -274,6 +274,13 @@ export class CloudCommunityGalleryView {
     this.searchInputEl?.select?.();
   }
 
+  focusCard(releaseId: string): boolean {
+    const cards = this.contentHostEl?.querySelectorAll<HTMLElement>(".pm-community-card");
+    const card = cards && Array.from(cards).find((node) => node.dataset.releaseId === releaseId);
+    card?.focus();
+    return Boolean(card);
+  }
+
   setSort(nextSort: CloudFeedPrimarySort): void {
     if (this.sort === nextSort) return;
     this.sort = nextSort;
@@ -954,6 +961,7 @@ export class CloudCommunityGalleryView {
       return;
     }
 
+    const restoreTriggerFocus = host.contains?.(document.activeElement);
     const t = this.opts.t;
     const originConfig = this.getOriginConfig();
 
@@ -1081,6 +1089,7 @@ export class CloudCommunityGalleryView {
 
       wrap.appendChild(popover);
       host.replaceChildren(wrap);
+      if (restoreTriggerFocus) avatarBtn.focus();
       return;
     }
 
@@ -1101,6 +1110,7 @@ export class CloudCommunityGalleryView {
         this.renderAuthBanner();
       });
       host.replaceChildren(signInBtn);
+      if (restoreTriggerFocus && !signInBtn.disabled) signInBtn.focus();
       return;
     }
 

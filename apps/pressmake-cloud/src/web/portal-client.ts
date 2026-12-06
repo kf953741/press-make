@@ -56,16 +56,18 @@ export const PORTAL_CLIENT_JS = `(function () {
   });
 
   // 2. Apple frosted-glass popovers (account menu, login popover, ghost filter dropdowns)
-  function closeAllPopovers(exceptId) {
+  function closeAllPopovers(exceptId, restoreFocus) {
     qsa("[data-popover-toggle]").forEach(function (trigger) {
       var id = trigger.getAttribute("data-popover-toggle");
       if (!id || id === exceptId) return;
       var panel = document.getElementById(id);
+      var focusTrigger = restoreFocus && panel && panel.contains(document.activeElement);
       if (panel) {
         panel.hidden = true;
         panel.style.transform = "";
       }
       trigger.setAttribute("aria-expanded", "false");
+      if (focusTrigger) trigger.focus();
     });
   }
 
@@ -113,7 +115,7 @@ export const PORTAL_CLIENT_JS = `(function () {
 
   document.addEventListener("keydown", function (ev) {
     if (ev.key === "Escape") {
-      closeAllPopovers(null);
+      closeAllPopovers(null, true);
       var activeSearch = document.activeElement;
       if (activeSearch && activeSearch.classList && activeSearch.classList.contains("pm-search-input")) {
         activeSearch.blur();
@@ -141,18 +143,25 @@ export const PORTAL_CLIENT_JS = `(function () {
   // 4. Logout button
   document.addEventListener("click", function (ev) {
     var logoutBtn = ev.target && ev.target.closest ? ev.target.closest("[data-logout-btn]") : null;
-    if (!logoutBtn) return;
+    if (!logoutBtn || logoutBtn.disabled) return;
     logoutBtn.disabled = true;
     fetch("/api/v1/auth/logout", {
       method: "POST",
       credentials: "same-origin",
       headers: { "content-type": "application/json" }
     })
-      .then(function () { window.location.assign("/"); })
-      .catch(function () { logoutBtn.disabled = false; });
+      .then(function (res) {
+        if (!res.ok) throw new Error("Logout failed");
+        window.location.assign("/");
+      })
+      .catch(function () {
+        logoutBtn.disabled = false;
+        showToast("退出登录失败，请稍后重试。", true);
+      });
   });
 
   // 5. One-click Like / Unlike toggle on gallery cards & /g/{releaseId}
+  var pendingLikes = new Set();
   function applyLikeState(releaseId, liked, count) {
     qsa("[data-like-release-id]").forEach(function (btn) {
       if (btn.getAttribute("data-like-release-id") !== releaseId) return;
@@ -178,13 +187,12 @@ export const PORTAL_CLIENT_JS = `(function () {
     if (!btn) return;
     ev.preventDefault();
     ev.stopPropagation();
-    if (btn.getAttribute("data-pending") === "true") return;
-
     var releaseId = btn.getAttribute("data-like-release-id");
-    if (!releaseId) return;
+    if (!releaseId || pendingLikes.has(releaseId)) return;
     var currentlyLiked = btn.getAttribute("data-liked") === "true";
     var method = currentlyLiked ? "DELETE" : "POST";
 
+    pendingLikes.add(releaseId);
     btn.setAttribute("data-pending", "true");
     fetch("/api/v1/releases/" + encodeURIComponent(releaseId) + "/like", {
       method: method,
@@ -193,17 +201,18 @@ export const PORTAL_CLIENT_JS = `(function () {
       body: "{}"
     })
       .then(function (r) {
-        return r.json().then(function (body) {
-          return { status: r.status, body: body };
-        });
-      })
-      .then(function (res) {
-        if (res.body && res.body.ok && res.body.data) {
-          applyLikeState(releaseId, Boolean(res.body.data.liked), Number(res.body.data.likeCount) || 0);
-        } else if (res.status === 401) {
+        if (r.status === 401) {
           showToast("请先登录 PressMake 后再点赞。", true);
+          return null;
+        }
+        return r.json();
+      })
+      .then(function (body) {
+        if (!body) return;
+        if (body.ok && body.data) {
+          applyLikeState(releaseId, Boolean(body.data.liked), Number(body.data.likeCount) || 0);
         } else {
-          var errMsg = (res.body && res.body.error && res.body.error.message) || "点赞操作失败，请稍后重试。";
+          var errMsg = (body.error && body.error.message) || "点赞操作失败，请稍后重试。";
           showToast(errMsg, true);
         }
       })
@@ -211,6 +220,7 @@ export const PORTAL_CLIENT_JS = `(function () {
         showToast("网络异常，点赞失败。", true);
       })
       .finally(function () {
+        pendingLikes.delete(releaseId);
         btn.removeAttribute("data-pending");
       });
   });
@@ -267,11 +277,70 @@ export const PORTAL_CLIENT_JS = `(function () {
   var reportModal = document.getElementById("pm-report-modal");
   var openReportBtn = qs("[data-open-report]");
   var closeReportBtn = qs("[data-close-report]");
+  var reportForm = document.getElementById("pm-report-form");
+  var reportStatus = document.getElementById("pm-report-status");
+  var reportWidget = reportForm ? qs("[data-report-turnstile]", reportForm) : null;
+  var reportSubmit = reportForm ? qs("button[type='submit']", reportForm) : null;
+  var reportBackground = reportModal ? qsa(".pm-play-nav, .pm-play-main") : [];
+  var reportScript = null;
+  var reportWidgetId = null;
+  var reportPending = false;
+
+  function loadReportTurnstile() {
+    if (reportScript) return;
+    if (reportStatus) reportStatus.hidden = true;
+    var script = document.createElement("script");
+    reportScript = script;
+    script.src = "https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit";
+    function onScriptFailure() {
+      script.remove();
+      reportScript = null;
+      showStatus(reportStatus, "Verification could not load. Reopen the report to try again.", true);
+    }
+    script.addEventListener("error", onScriptFailure);
+    script.addEventListener("load", function () {
+      if (!window.turnstile) onScriptFailure();
+      else if (!reportModal.hidden) mountReportWidget();
+    });
+    document.head.appendChild(script);
+  }
+
+  function mountReportWidget() {
+    if (!reportWidget || reportWidgetId !== null) return;
+    var turnstile = window.turnstile;
+    if (!turnstile) {
+      loadReportTurnstile();
+      return;
+    }
+    turnstile.ready(function () {
+      if (reportModal.hidden || reportWidgetId !== null) return;
+      try {
+        reportWidgetId = turnstile.render(reportWidget, {
+          sitekey: reportWidget.getAttribute("data-sitekey"),
+          size: reportWidget.clientWidth < 300 ? "compact" : "normal"
+        }) || null;
+      } catch (_err) {
+        showStatus(reportStatus, "Verification could not load. Refresh the page and try again.", true);
+      }
+    });
+  }
   function openReportModal() {
-    if (reportModal) reportModal.hidden = false;
+    if (!reportModal || !reportModal.hidden) return;
+    closeAllPopovers(null);
+    reportModal.hidden = false;
+    reportBackground.forEach(function (el) { el.inert = true; });
+    if (closeReportBtn) closeReportBtn.focus();
+    mountReportWidget();
   }
   function closeReportModal() {
-    if (reportModal) reportModal.hidden = true;
+    if (!reportModal || reportModal.hidden) return;
+    reportModal.hidden = true;
+    if (reportWidgetId !== null) {
+      window.turnstile.remove(reportWidgetId);
+      reportWidgetId = null;
+    }
+    reportBackground.forEach(function (el) { el.inert = false; });
+    if (openReportBtn) openReportBtn.focus();
   }
   if (reportModal && openReportBtn) {
     openReportBtn.addEventListener("click", openReportModal);
@@ -294,18 +363,24 @@ export const PORTAL_CLIENT_JS = `(function () {
     });
   }
 
-  var reportForm = document.getElementById("pm-report-form");
   if (reportForm) {
     reportForm.addEventListener("submit", function (ev) {
       ev.preventDefault();
+      if (reportPending) return;
       var endpoint = reportForm.getAttribute("data-endpoint");
-      var statusEl = document.getElementById("pm-report-status");
       var reasonEl = qs("[name='reason']", reportForm);
       var detailsEl = qs("[name='details']", reportForm);
       var tokenEl = qs("[name='cf-turnstile-response']", reportForm) || qs("[name='turnstileToken']", reportForm);
       var token = tokenEl ? String(tokenEl.value || "").trim() : "";
       if (!endpoint) return;
-      showStatus(statusEl, "Submitting report...", false);
+      if (!token) {
+        showStatus(reportStatus, "Complete the verification before submitting.", true);
+        return;
+      }
+      var submittedWidgetId = reportWidgetId;
+      reportPending = true;
+      if (reportSubmit) reportSubmit.disabled = true;
+      showStatus(reportStatus, "Submitting report...", false);
       fetch(endpoint, {
         method: "POST",
         credentials: "same-origin",
@@ -320,7 +395,7 @@ export const PORTAL_CLIENT_JS = `(function () {
         .then(function (data) {
           if (data && data.ok) {
             showStatus(
-              statusEl,
+              reportStatus,
               data.data && data.data.autoHidden
                 ? "Report received. This game has been automatically hidden pending review."
                 : "Report received. Thank you for helping keep PressMake Cloud safe.",
@@ -328,11 +403,18 @@ export const PORTAL_CLIENT_JS = `(function () {
             );
             reportForm.reset();
           } else {
-            showStatus(statusEl, (data && data.error && data.error.message) || "Failed to submit report.", true);
+            showStatus(reportStatus, (data && data.error && data.error.message) || "Failed to submit report.", true);
           }
         })
         .catch(function () {
-          showStatus(statusEl, "Network error while submitting report.", true);
+          showStatus(reportStatus, "Network error while submitting report.", true);
+        })
+        .finally(function () {
+          reportPending = false;
+          if (reportSubmit) reportSubmit.disabled = false;
+          if (submittedWidgetId !== null && submittedWidgetId === reportWidgetId) {
+            window.turnstile.reset(submittedWidgetId);
+          }
         });
     });
   }
