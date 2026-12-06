@@ -3,24 +3,34 @@ import path from "node:path";
 import type { BrowserWindow, IpcMainInvokeEvent } from "electron";
 import { assertNoSymlinkPath } from "@pressmake/core";
 import {
+  CLOUD_ENV_VARS,
   CLOUD_IPC_CHANNELS,
   CLOUD_RELEASE_STATUS_VALUES,
   CLOUD_VISIBILITY_VALUES,
   isValidReleaseId,
+  resolveDesktopCloudOriginConfigFromEnv,
+  type CloudDesktopFetchFeedRequest,
+  type CloudDesktopPortalOriginInfo,
   type CloudDesktopPublishResult,
+  type CloudFeedResponse,
   type CloudLocalReleaseReceipt,
   type CloudMyReleasesResponse,
   type CloudPublishedRelease,
+  type CloudRecordViewResponse,
   type CloudReleaseStatus,
+  type CloudToggleLikeResponse,
   type CloudUnpublishDesktopReleaseResult,
   type CloudUploadProgressEvent,
   type CloudVisibility,
 } from "@pressmake/cloud-contract";
 import {
+  fetchCloudCommunityFeed,
   listMyReleases,
   publishArtifactToPressMakeCloud,
+  recordCloudReleaseView,
   redactSecrets,
   renderCloudPlayQrSvg,
+  toggleCloudReleaseLike,
   unpublishRelease,
   updateRelease,
   type PrepareSealedArtifactForCloudPublishResult,
@@ -32,8 +42,11 @@ import {
   CloudCancelPublishRequestSchema,
   CloudCompleteDesktopLoginRequestSchema,
   CloudDesktopPublishRequestSchema,
+  CloudFetchFeedRequestSchema,
   CloudListLocalReceiptsRequestSchema,
   CloudListMyReleasesRequestSchema,
+  CloudRecordViewRequestSchema,
+  CloudToggleLikeRequestSchema,
   CloudUnpublishDesktopReleaseRequestSchema,
   CloudUpdateDesktopReleaseRequestSchema,
 } from "../shared/ipc-contract.js";
@@ -565,6 +578,108 @@ export function registerCloudPublishIpc(
         ok: true,
         releaseId: unpublished.releaseId,
         cachePurged: unpublished.cachePurged,
+      };
+    },
+  );
+
+  params.handle(
+    CLOUD_IPC_CHANNELS.fetchFeed,
+    async (_ev, rawReq): Promise<CloudFeedResponse> => {
+      const req = CloudFetchFeedRequestSchema.parse(rawReq);
+      const portalOrigin = authManager.getConfiguredPortalOrigin();
+      const creds = await authManager.getActiveCredentials();
+      if (req?.mine && !creds) {
+        throw new Error(
+          "请先登录 PressMake Cloud 账号后再查看「我的游戏」 (Sign in to PressMake Cloud to view your games)",
+        );
+      }
+      const secrets = [creds?.accessToken];
+      const query: CloudDesktopFetchFeedRequest = {
+        ...(req?.sort !== undefined ? { sort: req.sort } : {}),
+        ...(req?.range !== undefined ? { range: req.range } : {}),
+        ...(req?.q !== undefined && req.q.length > 0 ? { q: req.q } : {}),
+        ...(req?.mine !== undefined ? { mine: req.mine } : {}),
+        ...(req?.tag !== undefined && req.tag.length > 0 ? { tag: req.tag } : {}),
+        ...(req?.engineId !== undefined ? { engineId: req.engineId } : {}),
+        ...(req?.cursor !== undefined ? { cursor: req.cursor } : {}),
+        ...(req?.limit !== undefined ? { limit: req.limit } : {}),
+      };
+      try {
+        return await fetchCloudCommunityFeed({
+          portalOrigin: creds?.portalOrigin ?? portalOrigin,
+          ...(creds?.accessToken ? { accessToken: creds.accessToken } : {}),
+          query,
+          ...(params.fetchImpl ? { fetchImpl: params.fetchImpl } : {}),
+        });
+      } catch (err) {
+        const safeMessage = redactSecrets(err instanceof Error ? err.message : String(err), secrets);
+        throw new Error(safeMessage);
+      }
+    },
+  );
+
+  params.handle(
+    CLOUD_IPC_CHANNELS.toggleLike,
+    async (_ev, rawReq): Promise<CloudToggleLikeResponse> => {
+      const req = CloudToggleLikeRequestSchema.parse(rawReq);
+      const creds = await authManager.getActiveCredentials();
+      if (!creds) {
+        throw new Error(
+          "请先登录 PressMake Cloud 账号后再点赞 (Sign in to PressMake Cloud to like games)",
+        );
+      }
+      const secrets = [creds.accessToken];
+      try {
+        return await toggleCloudReleaseLike({
+          portalOrigin: creds.portalOrigin,
+          accessToken: creds.accessToken,
+          releaseId: req.releaseId,
+          liked: req.liked,
+          ...(params.fetchImpl ? { fetchImpl: params.fetchImpl } : {}),
+        });
+      } catch (err) {
+        const safeMessage = redactSecrets(err instanceof Error ? err.message : String(err), secrets);
+        throw new Error(safeMessage);
+      }
+    },
+  );
+
+  params.handle(
+    CLOUD_IPC_CHANNELS.recordView,
+    async (_ev, rawReq): Promise<CloudRecordViewResponse> => {
+      const req = CloudRecordViewRequestSchema.parse(rawReq);
+      const portalOrigin = authManager.getConfiguredPortalOrigin();
+      const creds = await authManager.getActiveCredentials();
+      const secrets = [creds?.accessToken];
+      try {
+        return await recordCloudReleaseView({
+          portalOrigin: creds?.portalOrigin ?? portalOrigin,
+          ...(creds?.accessToken ? { accessToken: creds.accessToken } : {}),
+          releaseId: req.releaseId,
+          source: req.source ?? "desktop_embed",
+          ...(req.sessionNonce !== undefined ? { sessionNonce: req.sessionNonce } : {}),
+          ...(params.fetchImpl ? { fetchImpl: params.fetchImpl } : {}),
+        });
+      } catch (err) {
+        const safeMessage = redactSecrets(err instanceof Error ? err.message : String(err), secrets);
+        throw new Error(safeMessage);
+      }
+    },
+  );
+
+  params.handle(
+    CLOUD_IPC_CHANNELS.getPortalOrigin,
+    async (): Promise<CloudDesktopPortalOriginInfo> => {
+      const baseEnv = params.env ?? process.env;
+      const configuredPortalOrigin = authManager.getConfiguredPortalOrigin();
+      const resolved = resolveDesktopCloudOriginConfigFromEnv({
+        ...baseEnv,
+        [CLOUD_ENV_VARS.desktopPortalOriginOverride]: configuredPortalOrigin,
+      });
+      return {
+        portalOrigin: resolved.portalOrigin,
+        sandboxHostPattern: resolved.sandboxHostPattern,
+        allowLocalhostHttp: resolved.allowLocalhostHttp,
       };
     },
   );

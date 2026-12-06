@@ -3,6 +3,7 @@ import {
   CLOUD_IPC_CHANNELS,
   IPC_CHANNELS,
   type CloudUploadProgressEvent,
+  type PressMakeCloudDesktopBridgeComplete,
 } from "../shared/ipc-contract.js";
 
 /**
@@ -135,6 +136,10 @@ const api = {
       ipcRenderer.removeListener(CLOUD_IPC_CHANNELS.publishProgressPush, handler);
     };
   },
+  cloudFetchFeed: (req?: unknown) => ipcRenderer.invoke(CLOUD_IPC_CHANNELS.fetchFeed, req),
+  cloudToggleLike: (req: unknown) => ipcRenderer.invoke(CLOUD_IPC_CHANNELS.toggleLike, req),
+  cloudRecordView: (req: unknown) => ipcRenderer.invoke(CLOUD_IPC_CHANNELS.recordView, req),
+  cloudGetPortalOrigin: () => ipcRenderer.invoke(CLOUD_IPC_CHANNELS.getPortalOrigin),
   checkGodotDesktopTemplates: (req: unknown) =>
     ipcRenderer.invoke(IPC_CHANNELS.checkGodotDesktopTemplates, req),
   exportGodotDesktop: (req: unknown) =>
@@ -245,5 +250,8 @@ const api = {
     };
   },
 };
+
+const _cloudBridgeCheck: PressMakeCloudDesktopBridgeComplete = api;
+void _cloudBridgeCheck;
 
 contextBridge.exposeInMainWorld("pressmakeDesktop", Object.freeze(api));

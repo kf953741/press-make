@@ -1,12 +1,21 @@
 import { z } from "zod";
 import {
+  CLOUD_FEED_SORT_VALUES,
+  CLOUD_FEED_TIME_RANGE_VALUES,
   CLOUD_IPC_CHANNELS,
+  CLOUD_LIMITS,
+  CLOUD_PHASE1_SUPPORTED_ENGINES,
+  CLOUD_VIEW_SOURCES,
   type CloudBeginBrowserLoginRequest,
   type CloudBeginBrowserLoginResult,
   type CloudCompleteDesktopLoginRequest,
   type CloudDesktopAuthStatus,
+  type CloudDesktopFetchFeedRequest,
+  type CloudDesktopPortalOriginInfo,
   type CloudDesktopPublishRequest,
   type CloudDesktopPublishResult,
+  type CloudDesktopRecordViewRequest,
+  type CloudDesktopToggleLikeRequest,
   type CloudListLocalReceiptsRequest,
   type CloudListMyReleasesRequest,
   type CloudLocalReleaseReceipt,
@@ -15,6 +24,7 @@ import {
   type CloudUpdateDesktopReleaseRequest,
   type CloudUploadProgressEvent,
   type PressMakeCloudDesktopBridge,
+  type PressMakeCloudDesktopBridgeComplete,
 } from "@pressmake/cloud-contract";
 import type {
   BuiltArtifact,
@@ -52,8 +62,12 @@ export {
   type CloudBeginBrowserLoginResult,
   type CloudCompleteDesktopLoginRequest,
   type CloudDesktopAuthStatus,
+  type CloudDesktopFetchFeedRequest,
+  type CloudDesktopPortalOriginInfo,
   type CloudDesktopPublishRequest,
   type CloudDesktopPublishResult,
+  type CloudDesktopRecordViewRequest,
+  type CloudDesktopToggleLikeRequest,
   type CloudListLocalReceiptsRequest,
   type CloudListMyReleasesRequest,
   type CloudLocalReleaseReceipt,
@@ -62,6 +76,7 @@ export {
   type CloudUpdateDesktopReleaseRequest,
   type CloudUploadProgressEvent,
   type PressMakeCloudDesktopBridge,
+  type PressMakeCloudDesktopBridgeComplete,
 };
 
 export const WORKBENCH_SCHEME = "pressmake" as const;
@@ -448,6 +463,37 @@ export const CloudUnpublishDesktopReleaseRequestSchema = z
     releaseId: z.string().trim().regex(CLOUD_RELEASE_ID_PATTERN),
     projectId: z.string().min(1).max(128).optional(),
     projectSessionId: z.string().uuid().optional(),
+  })
+  .strict();
+
+const CLOUD_VIEW_SESSION_NONCE_PATTERN = /^[A-Za-z0-9._-]{8,64}$/;
+
+export const CloudFetchFeedRequestSchema = z
+  .object({
+    sort: z.enum(CLOUD_FEED_SORT_VALUES).optional(),
+    range: z.enum(CLOUD_FEED_TIME_RANGE_VALUES).optional(),
+    q: z.string().trim().max(CLOUD_LIMITS.maxSearchQueryLength).optional(),
+    mine: z.boolean().optional(),
+    tag: z.string().trim().max(CLOUD_LIMITS.maxTagLength).optional(),
+    engineId: z.enum(CLOUD_PHASE1_SUPPORTED_ENGINES).optional(),
+    cursor: z.string().trim().min(1).max(256).optional(),
+    limit: z.number().int().min(1).max(CLOUD_LIMITS.maxFeedPageSize).optional(),
+  })
+  .strict()
+  .optional();
+
+export const CloudToggleLikeRequestSchema = z
+  .object({
+    releaseId: z.string().trim().regex(CLOUD_RELEASE_ID_PATTERN),
+    liked: z.boolean(),
+  })
+  .strict();
+
+export const CloudRecordViewRequestSchema = z
+  .object({
+    releaseId: z.string().trim().regex(CLOUD_RELEASE_ID_PATTERN),
+    source: z.enum(CLOUD_VIEW_SOURCES).optional(),
+    sessionNonce: z.string().trim().regex(CLOUD_VIEW_SESSION_NONCE_PATTERN).optional(),
   })
   .strict();
 

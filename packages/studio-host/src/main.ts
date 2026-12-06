@@ -14,16 +14,24 @@ export {
   PressMakeCloudApiError,
   PressMakeCloudClient,
   exchangeDesktopAuthCode,
+  fetchCloudCommunityFeed,
   inspectAndValidateCoverFile,
   listMyReleases,
   logoutCloudSession,
   prepareAndScanCloudPublishManifest,
   publishArtifactToPressMakeCloud,
+  recordCloudReleaseView,
   renderCloudPlayQrSvg,
   resolvePressMakeCloudPortalOrigin,
+  toggleCloudReleaseLike,
   unpublishRelease,
   updateRelease,
   verifySession,
+} from "./deploy/pressmake-cloud.js";
+export type {
+  FetchCloudCommunityFeedParams,
+  RecordCloudReleaseViewParams,
+  ToggleCloudReleaseLikeParams,
 } from "./deploy/pressmake-cloud.js";
 export type {
   PrepareSealedArtifactForCloudPublishRequest,

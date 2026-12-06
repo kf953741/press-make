@@ -16,9 +16,13 @@ import {
 import { PromotionGateError, encodePngRgba } from "@pressmake/core";
 import {
   PressMakeCloudApiError,
+  PressMakeCloudClient,
+  fetchCloudCommunityFeed,
   listMyReleases,
   publishArtifactToPressMakeCloud,
+  recordCloudReleaseView,
   renderCloudPlayQrSvg,
+  toggleCloudReleaseLike,
   unpublishRelease,
   updateRelease,
   verifySession,
@@ -611,6 +615,209 @@ describe("deploy/pressmake-cloud streaming client", () => {
     expect(renderCloudPlayQrSvg("https://play.bigsmart.cc/g/rel0123456789abc")).toContain("<svg");
     expect(renderCloudPlayQrSvg("http://play.localhost:8787/g/rel0123456789abc")).toContain("<svg");
     expect(() => renderCloudPlayQrSvg("http://example.com/g/rel0123456789abc")).toThrow(/https/i);
+  });
+
+  it("supports Phase 1.5 community feed, like toggle, view recording, client methods, and strict token redaction", async () => {
+    const token = "pm_community_secret_bearer_token_445566778899";
+    const releaseId = "rel0123456789abc";
+    const observed: Array<{
+      method: string;
+      pathname: string;
+      search: string;
+      auth: string | undefined;
+      body?: unknown;
+    }> = [];
+
+    const { origin } = await startMockCloudServer(async (req, res) => {
+      const url = new URL(req.url ?? "/", origin);
+      const auth = req.headers.authorization;
+      const rawBody =
+        req.method === "POST" || req.method === "PATCH"
+          ? (await readBodyBuffer(req)).toString("utf8")
+          : "";
+      const parsedBody = rawBody ? JSON.parse(rawBody) : undefined;
+      observed.push({
+        method: req.method ?? "",
+        pathname: url.pathname,
+        search: url.search,
+        auth,
+        ...(parsedBody !== undefined ? { body: parsedBody } : {}),
+      });
+
+      if (req.method === "GET" && url.pathname === CLOUD_API_ROUTES.feed) {
+        if (url.searchParams.get("q") === "trigger-leak") {
+          sendJson(res, 500, cloudFail("INTERNAL_ERROR", `Failed with Bearer ${token}`));
+          return;
+        }
+        sendJson(
+          res,
+          200,
+          cloudOk({
+            items: [
+              {
+                releaseId,
+                title: "Starlit Drift",
+                description: "Cozy arcade drift game",
+                tags: ["arcade", "2d"],
+                engineId: "phaser-2d",
+                playUrl: `${origin}/g/${releaseId}`,
+                coverUrl: `${origin}/cdn/covers/${releaseId}.png`,
+                totalBytes: 150_000,
+                author: { id: "usr_1", handle: "maker", displayName: "Maker" },
+                viewCount: 42,
+                likeCount: 7,
+                ...(auth === `Bearer ${token}` ? { viewerHasLiked: true } : {}),
+                publishedAt: "2026-12-06T10:00:00.000Z",
+              },
+            ],
+            nextCursor: "next_cursor_1",
+            generatedAt: "2026-12-06T10:05:00.000Z",
+            source: "d1" as const,
+          }),
+        );
+        return;
+      }
+
+      if (url.pathname === CLOUD_API_ROUTES.releaseLike(releaseId)) {
+        if (auth !== `Bearer ${token}`) {
+          sendJson(res, 401, cloudFail("UNAUTHORIZED", `Invalid token ${String(auth)}`));
+          return;
+        }
+        if (req.method === "POST") {
+          sendJson(
+            res,
+            200,
+            cloudOk({
+              releaseId,
+              liked: true,
+              viewerHasLiked: true,
+              likeCount: 8,
+              changed: true,
+            }),
+          );
+          return;
+        }
+        if (req.method === "DELETE") {
+          sendJson(
+            res,
+            200,
+            cloudOk({
+              releaseId,
+              liked: false,
+              viewerHasLiked: false,
+              likeCount: 7,
+              changed: true,
+            }),
+          );
+          return;
+        }
+      }
+
+      if (req.method === "POST" && url.pathname === CLOUD_API_ROUTES.releaseView(releaseId)) {
+        sendJson(
+          res,
+          200,
+          cloudOk({
+            releaseId,
+            counted: parsedBody?.sessionNonce !== "repeatnonce1",
+            viewCount: 43,
+            dedupeWindowSeconds: 1800,
+          }),
+        );
+        return;
+      }
+
+      sendJson(res, 404, cloudFail("INVALID_REQUEST", `Unexpected ${req.method} ${url.pathname}`));
+    });
+
+    // 1. Anonymous community feed fetch with filters
+    const anonFeed = await fetchCloudCommunityFeed({
+      portalOrigin: origin,
+      query: {
+        sort: "views",
+        range: "week",
+        q: "  starlit  ",
+        tag: "arcade",
+        engineId: "phaser-2d",
+        cursor: "cur_0",
+        limit: 12,
+      },
+    });
+    expect(anonFeed.items).toHaveLength(1);
+    expect(anonFeed.items[0]?.viewerHasLiked).toBeUndefined();
+    expect(anonFeed.nextCursor).toBe("next_cursor_1");
+    expect(observed[0]?.auth).toBeUndefined();
+    const firstSearch = new URLSearchParams(observed[0]?.search);
+    expect(firstSearch.get("sort")).toBe("views");
+    expect(firstSearch.get("range")).toBe("week");
+    expect(firstSearch.get("q")).toBe("starlit");
+    expect(firstSearch.get("tag")).toBe("arcade");
+    expect(firstSearch.get("engine")).toBe("phaser-2d");
+    expect(firstSearch.get("cursor")).toBe("cur_0");
+    expect(firstSearch.get("limit")).toBe("12");
+
+    // 2. Authenticated feed fetch with `mine: true`
+    const client = new PressMakeCloudClient({ portalOrigin: origin, accessToken: token });
+    const myFeed = await client.fetchCloudCommunityFeed({ sort: "likes", mine: true });
+    expect(myFeed.items[0]?.viewerHasLiked).toBe(true);
+    expect(observed[1]?.auth).toBe(`Bearer ${token}`);
+    expect(new URLSearchParams(observed[1]?.search).get("mine")).toBe("1");
+
+    // 3. Like & unlike via standalone function and client
+    const likedRes = await toggleCloudReleaseLike({
+      portalOrigin: origin,
+      accessToken: token,
+      releaseId,
+      liked: true,
+    });
+    expect(likedRes).toMatchObject({ releaseId, liked: true, viewerHasLiked: true, likeCount: 8, changed: true });
+
+    const unlikedRes = await client.toggleCloudReleaseLike(releaseId, false);
+    expect(unlikedRes).toMatchObject({ releaseId, liked: false, viewerHasLiked: false, likeCount: 7, changed: true });
+
+    // 4. Record view anonymously and via authenticated client
+    const viewRes = await recordCloudReleaseView({
+      portalOrigin: origin,
+      releaseId,
+      source: "desktop_embed",
+      sessionNonce: "sess_nonce_01",
+    });
+    expect(viewRes).toMatchObject({ releaseId, counted: true, viewCount: 43, dedupeWindowSeconds: 1800 });
+
+    const dedupedView = await client.recordCloudReleaseView(releaseId, {
+      source: "desktop_gallery",
+      sessionNonce: "repeatnonce1",
+    });
+    expect(dedupedView.counted).toBe(false);
+
+    // 5. Validation errors fail before network call
+    await expect(
+      fetchCloudCommunityFeed({ portalOrigin: origin, query: { limit: 999 } }),
+    ).rejects.toMatchObject({ code: "INVALID_REQUEST" });
+    await expect(
+      toggleCloudReleaseLike({ portalOrigin: origin, accessToken: "", releaseId, liked: true }),
+    ).rejects.toMatchObject({ code: "UNAUTHORIZED" });
+    await expect(
+      toggleCloudReleaseLike({ portalOrigin: origin, accessToken: token, releaseId: "bad!", liked: true }),
+    ).rejects.toMatchObject({ code: "INVALID_REQUEST" });
+    await expect(
+      recordCloudReleaseView({ portalOrigin: origin, releaseId, sessionNonce: "short" }),
+    ).rejects.toMatchObject({ code: "INVALID_REQUEST" });
+
+    // 6. Server error messages strictly redact Bearer tokens
+    let leakedErr: unknown;
+    try {
+      await fetchCloudCommunityFeed({
+        portalOrigin: origin,
+        accessToken: token,
+        query: { q: "trigger-leak" },
+      });
+    } catch (err) {
+      leakedErr = err;
+    }
+    expect(leakedErr).toBeInstanceOf(PressMakeCloudApiError);
+    expect((leakedErr as Error).message).not.toContain(token);
+    expect((leakedErr as Error).message).toContain("[REDACTED]");
   });
 });
 
