@@ -26,12 +26,17 @@ export function computeVersionPopoverPosition(
   const margin = opts?.margin ?? 8;
   const gap = opts?.gap ?? 6;
   const maxPanelHeight = opts?.maxPanelHeight ?? 460;
-  const effectiveWidth = Math.min(popoverWidth, Math.max(180, viewportWidth - margin * 2));
+  const effectiveWidth = Math.min(popoverWidth, Math.max(0, viewportWidth - margin * 2));
   const maxLeft = Math.max(margin, viewportWidth - effectiveWidth - margin);
   const left = Math.round(Math.min(Math.max(anchorRect.left, margin), maxLeft));
-  const rawTop = Math.round(anchorRect.bottom + gap);
-  const top = Math.max(margin, Math.min(rawTop, Math.max(margin, viewportHeight - 160)));
-  const maxHeight = Math.max(180, Math.min(maxPanelHeight, viewportHeight - top - margin));
+  const bottomLimit = Math.max(margin, viewportHeight - margin);
+  const belowTop = Math.round(Math.max(margin, Math.min(anchorRect.bottom + gap, bottomLimit)));
+  const aboveBottom = Math.round(Math.max(margin, Math.min(anchorRect.top - gap, bottomLimit)));
+  const belowSpace = Math.max(0, bottomLimit - belowTop);
+  const aboveSpace = aboveBottom - margin;
+  const placeAbove = belowSpace < maxPanelHeight && belowSpace < aboveSpace;
+  const maxHeight = Math.min(maxPanelHeight, placeAbove ? aboveSpace : belowSpace);
+  const top = placeAbove ? aboveBottom - maxHeight : belowTop;
   return { left, top, maxHeight };
 }
 
@@ -149,17 +154,6 @@ export function resolveQuickRollbackTarget(
   return older[0] ?? null;
 }
 
-function isMacPlatform(): boolean {
-  if (typeof document !== "undefined") {
-    const attr = document.getElementById("appWindow")?.getAttribute("data-platform");
-    if (attr) return attr === "darwin";
-  }
-  if (typeof navigator !== "undefined") {
-    return /mac/i.test(navigator.platform || navigator.userAgent);
-  }
-  return false;
-}
-
 export interface VersionHistoryControllerDeps {
   verBtn: HTMLButtonElement;
   verBtnDot: HTMLElement;
@@ -173,17 +167,19 @@ export interface VersionHistoryControllerDeps {
   isBlankPreV1(): boolean;
   isSyncPending(): boolean;
   isWriteRunning(): boolean;
+  isProjectSwitching(): boolean;
   isInAbCompare(): boolean;
   canSaveTemplateV1(): boolean;
   getLastRollbackBadge(): string;
   getLocale(): WorkbenchLocale;
   t(key: I18nKey, params?: I18nParams): string;
-  onDiscardUnsavedDraft(): Promise<void>;
-  onRollbackToRevision(targetRevision: number): Promise<void>;
-  onMountRevision(targetRevision: number): Promise<void>;
+  onDiscardUnsavedDraft(snapshot: StudioProjectSnapshot): Promise<void>;
+  onRollbackToRevision(targetRevision: number, snapshot: StudioProjectSnapshot): Promise<void>;
+  onMountRevision(targetRevision: number, snapshot: StudioProjectSnapshot): Promise<void>;
   onStartAbCompare(revA: number, revB: number): Promise<void>;
-  onSaveTemplateAsV1(): Promise<void>;
+  onSaveTemplateAsV1(snapshot: StudioProjectSnapshot): Promise<void>;
   onCloseSiblingPopovers?(): void;
+  showToast(message: string): void;
 }
 
 export interface VersionHistoryController {
@@ -194,6 +190,7 @@ export interface VersionHistoryController {
   closePopover(opts?: { restoreFocus?: boolean }): void;
   togglePopover(): void;
   isOpen(): boolean;
+  hasActionInFlight(): boolean;
   dispose(): void;
 }
 
@@ -201,16 +198,13 @@ export function createVersionHistoryController(
   deps: VersionHistoryControllerDeps,
 ): VersionHistoryController {
   let actionInFlight = false;
+  let openedSessionId: string | null = null;
 
   const getHeaderTitleEl = () => deps.verPopover.querySelector<HTMLElement>("#ver-pop-status-title");
   const getHeaderSubEl = () => deps.verPopover.querySelector<HTMLElement>("#ver-pop-status-sub");
   const getQuickActionsEl = () => deps.verPopover.querySelector<HTMLElement>("#ver-pop-quick-actions");
   const getDividerEl = () => deps.verPopover.querySelector<HTMLElement>("#ver-pop-divider");
   const getListLabelEl = () => deps.verPopover.querySelector<HTMLElement>("#ver-pop-list-label");
-
-  function getUndoShortcutLabel(): string {
-    return isMacPlatform() ? "⌘Z" : "Ctrl+Z";
-  }
 
   function syncPill(): void {
     const snap = deps.getSnapshot();
@@ -227,7 +221,8 @@ export function createVersionHistoryController(
       t: deps.t,
     });
 
-    deps.verBtn.disabled = display.disabled;
+    const switching = deps.isProjectSwitching();
+    deps.verBtn.disabled = display.disabled || switching;
     deps.verBtnLabel.textContent = display.label;
     deps.verBtnDot.className = display.dotClass;
     deps.verBtn.title = display.title;
@@ -236,7 +231,7 @@ export function createVersionHistoryController(
     deps.verBtn.setAttribute("aria-haspopup", "dialog");
     deps.verBtn.setAttribute("aria-expanded", String(isOpen()));
 
-    if (display.disabled && isOpen()) {
+    if (isOpen() && (deps.verBtn.disabled || openedSessionId !== snap?.projectSessionId)) {
       closePopover();
     } else if (isOpen()) {
       renderPopover();
@@ -260,16 +255,34 @@ export function createVersionHistoryController(
     deps.verPopover.style.maxHeight = `${pos.maxHeight}px`;
   }
 
-  function runGuardedAction(fn: () => Promise<void>): void {
-    if (actionInFlight || deps.isWriteRunning()) return;
+  function mutationsBlocked(snap: StudioProjectSnapshot): boolean {
+    return actionInFlight || deps.isWriteRunning() || deps.isProjectSwitching() || deps.isSyncPending() ||
+      deps.isInAbCompare() || Boolean(snap.needsRepair || snap.busyByOtherProcess || snap.activeTurn);
+  }
+
+  async function runGuardedAction(
+    button: HTMLButtonElement,
+    expected: StudioProjectSnapshot,
+    fn: () => Promise<void>,
+  ): Promise<void> {
+    const current = deps.getSnapshot();
+    if (!isOpen() || openedSessionId !== expected.projectSessionId || !deps.verPopover.contains(button) ||
+        !current || mutationsBlocked(current) ||
+        current.projectSessionId !== expected.projectSessionId ||
+        current.pointers.casVersion !== expected.pointers.casVersion ||
+        current.pointers.previewRev !== expected.pointers.previewRev) return;
     actionInFlight = true;
-    closePopover();
-    void Promise.resolve()
-      .then(() => fn())
-      .finally(() => {
-        actionInFlight = false;
-        syncPill();
-      });
+    closePopover({ restoreFocus: true });
+    try {
+      await fn();
+    } catch (error) {
+      if (!deps.isProjectSwitching() && deps.getSnapshot()?.projectSessionId === expected.projectSessionId) {
+        deps.showToast(deps.t("ver.pop.actionFailed", { error: error instanceof Error ? error.message : String(error) }));
+      }
+    } finally {
+      actionInFlight = false;
+      syncPill();
+    }
   }
 
   function createUndoIconSvg(): SVGSVGElement {
@@ -311,16 +324,25 @@ export function createVersionHistoryController(
   }
 
   function renderPopover(): void {
+    const focused = document.activeElement as HTMLElement | null;
+    const action = focused?.dataset.verAction;
+    const targetRev = focused?.dataset.targetRev;
+    const restoreFocus = Boolean(action && deps.verPopover.contains(focused));
+    renderPopoverContent();
+    if (isOpen() && restoreFocus) {
+      const buttons = actionButtons();
+      const replacement = buttons.find((button) => button.dataset.verAction === action && button.dataset.targetRev === targetRev);
+      (replacement ?? buttons[0] ?? deps.verPopover).focus({ preventScroll: true });
+    }
+  }
+
+  function renderPopoverContent(): void {
     const { t } = deps;
     const snap = deps.getSnapshot();
     const mountedRev = deps.getMountedRevision();
     const hasDirty = deps.hasUnsavedDraft();
     const isBlankPreV1 = deps.isBlankPreV1();
-    const syncPending = deps.isSyncPending();
-    const writeBusy = actionInFlight || deps.isWriteRunning();
-    const inAb = deps.isInAbCompare();
-    const mutationsBlocked = writeBusy || syncPending || inAb || Boolean(snap?.needsRepair);
-    const shortcutLabel = getUndoShortcutLabel();
+    const blocked = snap ? mutationsBlocked(snap) : true;
 
     deps.rollbackLatencyBadge.textContent = deps.getLastRollbackBadge();
     deps.verList.replaceChildren();
@@ -378,97 +400,61 @@ export function createVersionHistoryController(
       }
     }
 
-    // 2. Quick action bar
     if (quickEl) {
-      quickEl.replaceChildren();
       const btnRow = document.createElement("div");
       btnRow.className = "pm-ver-quick-btn-row";
 
-      if (hasDirty && activeRev !== null) {
-        const discardBtn = document.createElement("button");
-        discardBtn.type = "button";
-        discardBtn.className = "pm-ver-quick-primary";
-        discardBtn.dataset.verAction = "discard-unsaved";
-        discardBtn.disabled = mutationsBlocked;
-        const left = document.createElement("span");
-        left.className = "pm-ver-quick-primary-left";
-        left.append(createUndoIconSvg());
-        const txt = document.createElement("span");
-        txt.textContent = t("ver.pop.discardUnsaved");
-        left.append(txt);
-        const kbd = document.createElement("span");
-        kbd.className = "pm-ver-kbd";
-        kbd.textContent = shortcutLabel;
-        discardBtn.append(left, kbd);
-        discardBtn.addEventListener("click", (ev) => {
-          ev.stopPropagation();
-          runGuardedAction(() => deps.onDiscardUnsavedDraft());
-        });
-        btnRow.appendChild(discardBtn);
-
-        if (prevRollbackRev !== null) {
-          const prevBtn = document.createElement("button");
-          prevBtn.type = "button";
-          prevBtn.className = "pm-ver-quick-secondary";
-          prevBtn.dataset.verAction = "quick-rollback";
-          prevBtn.dataset.targetRev = String(prevRollbackRev);
-          prevBtn.disabled = mutationsBlocked;
-          prevBtn.textContent = t("ver.pop.rollbackShort", { version: prevRollbackRev });
-          prevBtn.addEventListener("click", (ev) => {
-            ev.stopPropagation();
-            runGuardedAction(() => deps.onRollbackToRevision(prevRollbackRev));
-          });
-          btnRow.appendChild(prevBtn);
+      const addQuickAction = (
+        action: string,
+        label: string,
+        fn: () => Promise<void>,
+        opt?: { icon?: "undo" | "save"; targetRev?: number },
+      ) => {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = opt?.icon ? "pm-ver-quick-primary" : "pm-ver-quick-secondary";
+        button.dataset.verAction = action;
+        if (opt?.targetRev !== undefined) button.dataset.targetRev = String(opt.targetRev);
+        button.disabled = blocked;
+        if (opt?.icon) {
+          const content = document.createElement("span");
+          content.className = "pm-ver-quick-primary-left";
+          const text = document.createElement("span");
+          text.textContent = label;
+          content.append(opt.icon === "save" ? createSaveIconSvg() : createUndoIconSvg(), text);
+          button.appendChild(content);
+        } else {
+          button.textContent = label;
         }
-        quickEl.appendChild(btnRow);
-        quickEl.classList.remove("hidden");
-      } else if (prevRollbackRev !== null) {
-        const rbBtn = document.createElement("button");
-        rbBtn.type = "button";
-        rbBtn.className = "pm-ver-quick-primary";
-        rbBtn.dataset.verAction = "quick-rollback";
-        rbBtn.dataset.targetRev = String(prevRollbackRev);
-        rbBtn.disabled = mutationsBlocked;
-        const left = document.createElement("span");
-        left.className = "pm-ver-quick-primary-left";
-        left.append(createUndoIconSvg());
-        const txt = document.createElement("span");
-        txt.textContent = t("ver.pop.quickRollbackTo", { version: prevRollbackRev });
-        left.append(txt);
-        const kbd = document.createElement("span");
-        kbd.className = "pm-ver-kbd";
-        kbd.textContent = shortcutLabel;
-        rbBtn.append(left, kbd);
-        rbBtn.addEventListener("click", (ev) => {
+        button.addEventListener("click", (ev) => {
           ev.stopPropagation();
-          runGuardedAction(() => deps.onRollbackToRevision(prevRollbackRev));
+          void runGuardedAction(button, snap, fn);
         });
-        btnRow.appendChild(rbBtn);
-        quickEl.appendChild(btnRow);
-        quickEl.classList.remove("hidden");
-      } else if (snap.revisions.length === 0 && !isBlankPreV1 && deps.canSaveTemplateV1()) {
-        const saveV1Btn = document.createElement("button");
-        saveV1Btn.type = "button";
-        saveV1Btn.className = "pm-ver-quick-primary";
-        saveV1Btn.dataset.verAction = "save-template-v1";
-        saveV1Btn.disabled = writeBusy || syncPending || Boolean(snap.busyByOtherProcess) || Boolean(snap.needsRepair);
-        const left = document.createElement("span");
-        left.className = "pm-ver-quick-primary-left";
-        left.append(createSaveIconSvg());
-        const txt = document.createElement("span");
-        txt.textContent = t("ver.pop.saveTemplateV1");
-        left.append(txt);
-        saveV1Btn.append(left);
-        saveV1Btn.addEventListener("click", (ev) => {
-          ev.stopPropagation();
-          runGuardedAction(() => deps.onSaveTemplateAsV1());
-        });
-        btnRow.appendChild(saveV1Btn);
-        quickEl.appendChild(btnRow);
-        quickEl.classList.remove("hidden");
-      } else {
-        quickEl.classList.add("hidden");
+        btnRow.appendChild(button);
+      };
+
+      const canSaveV1 = snap.revisions.length === 0 && !isBlankPreV1 && deps.canSaveTemplateV1();
+      if (canSaveV1) {
+        addQuickAction("save-template-v1", t("ver.pop.saveTemplateV1"), async () => {
+          if (deps.canSaveTemplateV1()) await deps.onSaveTemplateAsV1(snap);
+        }, { icon: "save" });
       }
+      if (hasDirty && !isBlankPreV1) {
+        addQuickAction("discard-unsaved", t("ver.pop.discardUnsaved"), async () => {
+          if (deps.hasUnsavedDraft()) await deps.onDiscardUnsavedDraft(snap);
+        }, canSaveV1 ? undefined : { icon: "undo" });
+      }
+      if (prevRollbackRev !== null) {
+        addQuickAction(
+          "quick-rollback",
+          t(hasDirty ? "ver.pop.rollbackShort" : "ver.pop.quickRollbackTo", { version: prevRollbackRev }),
+          () => deps.onRollbackToRevision(prevRollbackRev, snap),
+          { targetRev: prevRollbackRev, ...(!hasDirty ? { icon: "undo" } : {}) },
+        );
+      }
+      const hasActions = btnRow.childElementCount > 0;
+      quickEl.replaceChildren(...(hasActions ? [btnRow] : []));
+      quickEl.classList.toggle("hidden", !hasActions);
     }
 
     // 3. Revision list
@@ -530,12 +516,12 @@ export function createVersionHistoryController(
         abBtn.dataset.verAction = "ab-compare";
         abBtn.dataset.targetRev = String(rev.revision);
         abBtn.textContent = t("ver.pop.abCompare");
-        abBtn.disabled = writeBusy || syncPending;
+        abBtn.disabled = blocked;
         abBtn.addEventListener("click", (ev) => {
           ev.stopPropagation();
           const currentPtr = snap.pointers.previewRev;
           if (currentPtr === null) return;
-          runGuardedAction(() => deps.onStartAbCompare(rev.revision, currentPtr));
+          void runGuardedAction(abBtn, snap, () => deps.onStartAbCompare(rev.revision, currentPtr));
         });
         actions.appendChild(abBtn);
       }
@@ -548,10 +534,10 @@ export function createVersionHistoryController(
           mountBtn.dataset.verAction = "mount-rev";
           mountBtn.dataset.targetRev = String(rev.revision);
           mountBtn.textContent = t("ver.pop.switchToRev", { version: rev.revision });
-          mountBtn.disabled = writeBusy;
+          mountBtn.disabled = blocked;
           mountBtn.addEventListener("click", (ev) => {
             ev.stopPropagation();
-            runGuardedAction(() => deps.onMountRevision(rev.revision));
+            void runGuardedAction(mountBtn, snap, () => deps.onMountRevision(rev.revision, snap));
           });
           actions.appendChild(mountBtn);
         }
@@ -562,10 +548,10 @@ export function createVersionHistoryController(
         rbBtn.dataset.verAction = "rollback-row";
         rbBtn.dataset.targetRev = String(rev.revision);
         rbBtn.textContent = t("ver.pop.rollbackHere");
-        rbBtn.disabled = writeBusy || syncPending;
+        rbBtn.disabled = blocked;
         rbBtn.addEventListener("click", (ev) => {
           ev.stopPropagation();
-          runGuardedAction(() => deps.onRollbackToRevision(rev.revision));
+          void runGuardedAction(rbBtn, snap, () => deps.onRollbackToRevision(rev.revision, snap));
         });
         actions.appendChild(rbBtn);
       }
@@ -586,32 +572,39 @@ export function createVersionHistoryController(
   }
 
   function openPopover(): void {
-    if (deps.verBtn.disabled) return;
+    const snap = deps.getSnapshot();
+    if (deps.verBtn.disabled || deps.isProjectSwitching() || !snap) return;
+    openedSessionId = snap.projectSessionId;
     deps.onCloseSiblingPopovers?.();
     renderPopover();
     deps.verPopover.classList.add("open");
     deps.verBtn.classList.add("open");
     deps.verBtn.setAttribute("aria-expanded", "true");
     positionPopover();
+    if (document.activeElement === deps.verBtn) {
+      (actionButtons()[0] ?? deps.verPopover).focus({ preventScroll: true });
+    }
+    document.addEventListener("click", dismissOutside, true);
+    document.addEventListener("focusin", dismissOutside);
     if (typeof window !== "undefined") {
       window.addEventListener("resize", handleWindowResize);
     }
   }
 
   function closePopover(opts?: { restoreFocus?: boolean }): void {
-    if (!isOpen()) {
-      deps.verBtn.classList.remove("open");
-      deps.verBtn.setAttribute("aria-expanded", "false");
-      return;
-    }
+    const wasOpen = isOpen();
+    const focusedInside = wasOpen && deps.verPopover.contains(document.activeElement);
+    openedSessionId = null;
     deps.verPopover.classList.remove("open");
     deps.verBtn.classList.remove("open");
     deps.verBtn.setAttribute("aria-expanded", "false");
+    document.removeEventListener("click", dismissOutside, true);
+    document.removeEventListener("focusin", dismissOutside);
     if (typeof window !== "undefined") {
       window.removeEventListener("resize", handleWindowResize);
     }
-    if (opts?.restoreFocus) {
-      deps.verBtn.focus();
+    if (opts?.restoreFocus && focusedInside && !deps.verBtn.disabled) {
+      deps.verBtn.focus({ preventScroll: true });
     }
   }
 
@@ -624,10 +617,39 @@ export function createVersionHistoryController(
   }
 
   function dispose(): void {
-    if (typeof window !== "undefined") {
-      window.removeEventListener("resize", handleWindowResize);
-    }
+    closePopover();
+    deps.verPopover.removeEventListener("keydown", navigateActions);
+    deps.verBtn.removeEventListener("keydown", navigateActions);
   }
+
+  function dismissOutside(event: Event): void {
+    const target = event.target as Node | null;
+    if (target && !deps.verPopover.contains(target) && !deps.verBtn.contains(target)) closePopover();
+  }
+
+  function actionButtons(): HTMLButtonElement[] {
+    return [...deps.verPopover.querySelectorAll<HTMLButtonElement>("button[data-ver-action]:not(:disabled)")];
+  }
+
+  function navigateActions(event: KeyboardEvent): void {
+    if (event.isComposing || event.altKey || event.metaKey || event.ctrlKey || event.shiftKey ||
+        (event.key !== "ArrowUp" && event.key !== "ArrowDown")) return;
+    event.preventDefault();
+    if (!isOpen()) {
+      openPopover();
+      return;
+    }
+    const choices = actionButtons();
+    if (!choices.length) return;
+    const activeIndex = choices.indexOf(document.activeElement as HTMLButtonElement);
+    const next = event.key === "ArrowDown"
+      ? (activeIndex + 1) % choices.length
+      : (activeIndex <= 0 ? choices.length - 1 : activeIndex - 1);
+    choices[next]?.focus();
+  }
+
+  deps.verPopover.addEventListener("keydown", navigateActions);
+  deps.verBtn.addEventListener("keydown", navigateActions);
 
   return {
     syncPill,
@@ -637,6 +659,7 @@ export function createVersionHistoryController(
     closePopover,
     togglePopover,
     isOpen,
+    hasActionInFlight: () => actionInFlight,
     dispose,
   };
 }

@@ -554,23 +554,25 @@ export function createTuningPanel(context: TuningPanelContext) {
         projectState.projectSwitching || stageState.aiPreviewPending || stage.getAbState()?.active ||
         shell.isSyncPendingSnapshot(projectState.snapshot)) return;
     const patch = getDirtyPatch();
-    const hasEntityOverlay = Boolean(context.creatorSession?.hasEntityOverlayChanges());
-    if (Object.keys(patch).length === 0 && !hasEntityOverlay) return;
+    const hasCreatorDraft = Boolean(context.creatorSession?.hasDirtyDraft());
+    const hasDocumentChanges = Boolean(context.creatorSession?.hasEntityOverlayChanges()) ||
+      (hasCreatorDraft && Object.keys(patch).length === 0);
+    if (Object.keys(patch).length === 0 && !hasCreatorDraft) return;
 
     const token = makeTurnToken("tune");
     try {
       turnState.isMutatingTurn = true;
       turnState.activeTurnToken = token;
-      turnState.activeTurnPhase = hasEntityOverlay ? "保存完整作品文档并验证" : "构建与试玩验证";
+      turnState.activeTurnPhase = hasDocumentChanges ? "保存完整作品文档并验证" : "构建与试玩验证";
       shell.updateStatusChrome();
 
       if (
         context.creatorSession?.isSupported() &&
         typeof desktop.createCreatorCheckpoint === "function" &&
-        (hasEntityOverlay || context.creatorSession.hasDirtyDraft())
+        hasCreatorDraft
       ) {
         const promoted = await context.creatorSession.createCheckpoint({
-          label: hasEntityOverlay ? "保存对象与手感正式版本" : "保存手感正式版本",
+          label: hasDocumentChanges ? "保存对象与手感正式版本" : "保存手感正式版本",
           promoteToRevision: true,
           turnToken: token,
         });
@@ -665,7 +667,9 @@ export function createTuningPanel(context: TuningPanelContext) {
 
   async function handleRollback(targetRevision: number, draftToKeep?: Record<string, number | boolean>): Promise<void> {
     const snap = projectState.snapshot;
-    if (!snap || projectState.projectSwitching || snap.pointers.previewRev === null || shell.isAnyWriteRunning() || shell.isSyncPendingSnapshot(snap)) {
+    if (!snap || projectState.projectSwitching || snap.pointers.previewRev === null || snap.needsRepair ||
+        snap.busyByOtherProcess || snap.activeTurn || shell.isAnyWriteRunning() || shell.isSyncPendingSnapshot(snap) ||
+        snap.pointers.previewRev === targetRevision || !snap.revisions.some((rev) => rev.revision === targetRevision)) {
       return;
     }
 
@@ -738,8 +742,8 @@ export function createTuningPanel(context: TuningPanelContext) {
         }
       } else if (res.errorCode === "TURN_CANCELLED") {
         shell.showToast("回退已取消");
-      } else if (!res.workspaceConflict) {
-        shell.showToast(`回退失败：${res.errorMessage ?? "未知错误"}`, 4000);
+      } else {
+        shell.showToast(`回退失败：${res.errorMessage ?? (res.workspaceConflict ? "工作区已变更，请刷新后重试" : "未知错误")}`, 4000);
       }
 
     } catch (err) {

@@ -3,6 +3,7 @@ import {
   DEFAULT_CLAUDE_CODE_SETTINGS,
   type AiEngineMode,
   type AiSettings,
+  type ByokApiProtocol,
   type ByokPresetId,
   type ByokProviderProfile,
   type ByokThinkingLevel,
@@ -19,6 +20,7 @@ import {
   getAntigravitySettingsFrom,
   getConnectedCustomLlmProvidersFrom,
 } from "../settings/agent-persistence.js";
+import { AI_SETTINGS_UPDATED_EVENT, enqueueAiSettingsWrite } from "../settings/ai-settings-sync.js";
 import type { ModelSwitcherCallbacks } from "../settings/model-switcher.js";
 import {
   FALLBACK_ANTIGRAVITY_MODELS,
@@ -34,6 +36,10 @@ import type {
 import {
   formatCompactEffortLabel,
   resolveActiveModelEffortSpec,
+  resolveAntigravityModelEfforts,
+  resolveByokEffortsForSettings,
+  resolveClaudeCodeModelEfforts,
+  resolveCodexModelEfforts,
   resolveSupportedEffortsForTarget,
   sanitizeEffortForModel,
 } from "./effort-catalog.js";
@@ -80,8 +86,6 @@ export {
   type VendorIconKey,
 } from "./vendor-icons.js";
 
-export const AI_SETTINGS_UPDATED_EVENT = "pressmake:ai-settings-updated";
-
 export interface PopoverRectLike {
   left: number;
   top: number;
@@ -107,11 +111,12 @@ export function computeModelSwitcherPosition(
   const margin = opts?.margin ?? 8;
   const gap = opts?.gap ?? 8;
   const maxPanelHeight = opts?.maxPanelHeight ?? 440;
-  const effectiveWidth = Math.min(popoverWidth, Math.max(200, viewportWidth - margin * 2));
+  const effectiveWidth = Math.min(popoverWidth, Math.max(0, viewportWidth - margin * 2));
   const maxLeft = Math.max(margin, viewportWidth - effectiveWidth - margin);
   const left = Math.round(Math.min(Math.max(anchorRect.left, margin), maxLeft));
-  const availableAbove = Math.max(120, Math.round(anchorRect.top - gap - margin));
-  const bottom = Math.max(margin, Math.round(viewportHeight - anchorRect.top + gap));
+  const anchorTop = Math.max(margin, Math.min(anchorRect.top - gap, viewportHeight - margin));
+  const availableAbove = anchorTop - margin;
+  const bottom = Math.round(viewportHeight - anchorTop);
   const maxHeight = Math.min(maxPanelHeight, availableAbove);
   return { left, bottom, maxHeight };
 }
@@ -132,6 +137,10 @@ function translateKey(locale: WorkbenchLocale, key: I18nKey, params?: I18nParams
   );
 }
 
+function modelIsAvailable(models: readonly { id: string }[] | undefined, modelId: string): boolean {
+  return !models?.length || models.some((model) => model.id === modelId);
+}
+
 interface CatalogCandidate {
   engine: AiEngineMode;
   providerId: string;
@@ -142,6 +151,8 @@ interface CatalogCandidate {
   displayName: string;
   vendor: VendorIconKey;
   active: boolean;
+  available?: boolean;
+  apiProtocol?: ByokApiProtocol;
   onSelect: (overrideEffort?: string) => Promise<void>;
 }
 
@@ -170,6 +181,7 @@ export function createCompactModelSwitcherController(
   let highlightedIndex = -1;
   let lastSyncedSignature = "";
   let keyListenerBound = false;
+  const customModelRequests = new Map<string, object>();
 
   const t = (key: I18nKey, params?: I18nParams) => translateKey(readDocumentLocale(), key, params);
 
@@ -187,16 +199,10 @@ export function createCompactModelSwitcherController(
   } {
     const ai = settingsState.aiSettings;
     const ready = isAiReadyForSettings(ai, localState.configuredProviders);
-    const effortSpec = resolveActiveModelEffortSpec({
-      aiSettings: ai,
-      codexStatus: localState.codexStatus,
-      antigravityStatus: localState.antigravityStatus,
-      byokModelsByPreset: localState.byokModelsByPreset,
-      customLlmModelsById: localState.customLlmModelsById,
-    });
+    const effortSpec = getActiveEffortSpec(ai);
 
     if (ai.activeEngine === "codex-cli") {
-      const modelId = ai.codex.modelId || localState.codexStatus?.models[0]?.id || "gpt-6.2-sol";
+      const modelId = ai.codex.modelId ?? "";
       const found = localState.codexStatus?.models.find((m) => m.id === modelId);
       return {
         ready,
@@ -213,7 +219,7 @@ export function createCompactModelSwitcherController(
 
     if (ai.activeEngine === "claude-code") {
       const cc = ai.claudeCode;
-      const modelId = cc?.modelId || localState.claudeStatus?.models[0]?.id || FALLBACK_CLAUDE_CODE_MODELS[0].id;
+      const modelId = cc?.modelId ?? "";
       const found =
         localState.claudeStatus?.models.find((m) => m.id === modelId) ??
         FALLBACK_CLAUDE_CODE_MODELS.find((m) => m.id === modelId);
@@ -222,7 +228,7 @@ export function createCompactModelSwitcherController(
         engine: "claude-code",
         providerId: "claude-code",
         modelId,
-        displayName: found?.displayName ?? modelId,
+        displayName: found?.displayName ?? (modelId || t("ms.defaultModel")),
         vendor: "claude",
         effort: effortSpec.current,
         effortSupported: effortSpec.supported,
@@ -231,18 +237,19 @@ export function createCompactModelSwitcherController(
     }
 
     if (ai.activeEngine === "acp-cli") {
-      const ag = getAntigravitySettingsFrom(ai);
-      const modelId = ag.modelId || localState.antigravityStatus?.models[0]?.id || FALLBACK_ANTIGRAVITY_MODELS[0].id;
-      const found =
-        localState.antigravityStatus?.models.find((m) => m.id === modelId) ??
-        FALLBACK_ANTIGRAVITY_MODELS.find((m) => m.id === modelId);
+      const agentId = ai.acp?.activeAgentId ?? "antigravity";
+      const modelId = ai.acp?.agents[agentId]?.modelId ?? "";
+      const found = agentId === "antigravity"
+        ? localState.antigravityStatus?.models.find((m) => m.id === modelId) ??
+          FALLBACK_ANTIGRAVITY_MODELS.find((m) => m.id === modelId)
+        : undefined;
       return {
         ready,
         engine: "acp-cli",
-        providerId: "antigravity-cli",
+        providerId: agentId === "antigravity" ? "antigravity-cli" : agentId,
         modelId,
-        displayName: found?.displayName ?? modelId,
-        vendor: "antigravity",
+        displayName: found?.displayName ?? (modelId || t("ms.defaultModel")),
+        vendor: agentId === "antigravity" ? "antigravity" : "custom",
         effort: effortSpec.current,
         effortSupported: effortSpec.supported,
         speedTier: "",
@@ -273,19 +280,7 @@ export function createCompactModelSwitcherController(
     };
   }
 
-  function recordActiveToRecent(explicit?: {
-    engine: AiEngineMode;
-    providerId: string;
-    presetId?: ByokPresetId;
-    modelId: string;
-    displayName: string;
-    effort?: string;
-  }): void {
-    if (explicit) {
-      recentEntries = upsertRecentModel(recentEntries, explicit);
-      saveRecentModels(recentEntries, options?.storage);
-      return;
-    }
+  function recordActiveToRecent(): void {
     const active = getActiveModelIdentity();
     if (!active.ready || !active.modelId) return;
     recentEntries = upsertRecentModel(recentEntries, {
@@ -328,6 +323,7 @@ export function createCompactModelSwitcherController(
         speedSlot.classList.add("hidden");
       }
       dom.btnComposerAi.title = t("ms.triggerTitleDisconnected");
+      dom.btnComposerAi.setAttribute("aria-label", t("ms.disconnectedPill"));
       return;
     }
 
@@ -359,6 +355,9 @@ export function createCompactModelSwitcherController(
 
     const summary = dom.composerModeLabel?.textContent?.trim() || active.displayName;
     dom.btnComposerAi.title = t("ms.triggerTitleConnected", { summary });
+    const visibleLabel = [active.displayName, formatCompactEffortLabel(active.effort, locale), speedSlot?.textContent]
+      .filter(Boolean).join(" · ");
+    dom.btnComposerAi.setAttribute("aria-label", visibleLabel);
 
     const sig = `${active.engine}:${active.providerId}:${active.modelId}:${active.effort}`;
     if (sig !== lastSyncedSignature) {
@@ -399,6 +398,7 @@ export function createCompactModelSwitcherController(
 
   function closeModelSwitcher(opts?: { restoreFocus?: boolean }): void {
     if (!localState.modelSwitcherOpen) return;
+    const focusedInside = dom.modelSwitcherPopover.contains(document.activeElement);
     localState.modelSwitcherOpen = false;
     viewMode = "home";
     highlightedIndex = -1;
@@ -409,8 +409,8 @@ export function createCompactModelSwitcherController(
     if (typeof window !== "undefined") {
       window.removeEventListener("resize", handleWindowResize);
     }
-    if (opts?.restoreFocus) {
-      dom.btnComposerAi.focus();
+    if (opts?.restoreFocus && focusedInside) {
+      dom.btnComposerAi.focus({ preventScroll: true });
     }
   }
 
@@ -434,6 +434,8 @@ export function createCompactModelSwitcherController(
     if (thinkingLabelEl) thinkingLabelEl.textContent = t("ms.thinkingLabel");
     const speedLabelEl = dom.modelSwitcherPopover?.querySelector?.<HTMLElement>("#model-switcher-speed-label");
     if (speedLabelEl) speedLabelEl.textContent = t("ms.speedLabel");
+    dom.modelSwitcherThinkingPills.setAttribute?.("aria-label", t("ms.thinkingLabel"));
+    dom.modelSwitcherSpeedPills.setAttribute?.("aria-label", t("ms.speedLabel"));
   }
 
   async function loadCustomLlmModels(
@@ -441,6 +443,8 @@ export function createCompactModelSwitcherController(
     opts?: { forceRefresh?: boolean },
   ): Promise<ByokModelDiscoveryResult | null> {
     if (typeof desktop.listByokModels !== "function") return null;
+    const request = {};
+    customModelRequests.set(custom.id, request);
     try {
       const res = await desktop.listByokModels({
         presetId: "custom-openai",
@@ -449,6 +453,9 @@ export function createCompactModelSwitcherController(
         apiProtocol: custom.llmProtocol,
         ...(opts?.forceRefresh ? { forceRefresh: true } : {}),
       });
+      const latest = settingsState.aiSettings.customProviders?.find((provider) => provider.id === custom.id);
+      if (customModelRequests.get(custom.id) !== request || latest?.baseUrl !== custom.baseUrl ||
+          latest.llmProtocol !== custom.llmProtocol) return null;
       localState.customLlmModelsById.set(custom.id, res);
       if (localState.modelSwitcherOpen) renderModelSwitcherList();
       callbacks.updateAiFooterChrome();
@@ -456,65 +463,78 @@ export function createCompactModelSwitcherController(
       return res;
     } catch {
       return null;
+    } finally {
+      if (customModelRequests.get(custom.id) === request) customModelRequests.delete(custom.id);
     }
   }
 
   function bindKeyboardNavigationOnce(): void {
     if (keyListenerBound) return;
     keyListenerBound = true;
+
+    const dismissOutside = (ev: Event) => {
+      const target = ev.target as Node | null;
+      if (localState.modelSwitcherOpen && target && !dom.modelSwitcherPopover.contains(target) &&
+          !dom.btnComposerAi.contains(target)) closeModelSwitcher();
+    };
+    document.addEventListener("pointerdown", dismissOutside, true);
+    document.addEventListener("focusin", dismissOutside);
+    document.addEventListener("keydown", (ev) => {
+      if (!localState.modelSwitcherOpen || ev.isComposing) return;
+      if (ev.key === "," && (ev.metaKey || ev.ctrlKey)) closeModelSwitcher();
+      if (ev.key !== "Escape") return;
+      const focusInside = dom.modelSwitcherPopover.contains(document.activeElement) ||
+        document.activeElement === dom.btnComposerAi;
+      closeModelSwitcher({ restoreFocus: focusInside });
+      if (focusInside) {
+        ev.preventDefault();
+        ev.stopImmediatePropagation();
+      }
+    }, true);
+
     dom.modelSwitcherPopover.addEventListener("keydown", (ev) => {
-      if (!localState.modelSwitcherOpen) return;
-      if (ev.key === "ArrowDown") {
-        if (navButtons.length === 0) return;
+      if (!localState.modelSwitcherOpen || ev.isComposing || ev.metaKey || ev.ctrlKey || ev.altKey || ev.shiftKey) return;
+      const active = document.activeElement;
+      const group = active?.parentElement;
+      if (ev.key.startsWith("Arrow") && group &&
+          (group === dom.modelSwitcherThinkingPills || group === dom.modelSwitcherSpeedPills)) {
+        const choices = [...group.querySelectorAll<HTMLButtonElement>("button:not(:disabled)")];
+        const delta = ev.key === "ArrowLeft" || ev.key === "ArrowUp" ? -1 : 1;
+        const next = choices[(choices.indexOf(active as HTMLButtonElement) + delta + choices.length) % choices.length];
+        if (!next) return;
         ev.preventDefault();
-        setHighlight(highlightedIndex < 0 ? 0 : (highlightedIndex + 1) % navButtons.length);
+        next.focus();
+        next.click();
         return;
       }
-      if (ev.key === "ArrowUp") {
-        if (navButtons.length === 0) return;
+      if ((ev.key === "ArrowDown" || ev.key === "ArrowUp") && navButtons.length > 0) {
+        const index = navButtons.indexOf(active as HTMLButtonElement);
+        const delta = ev.key === "ArrowDown" ? 1 : -1;
+        const next = index < 0
+          ? (delta === 1 ? 0 : navButtons.length - 1)
+          : (index + delta + navButtons.length) % navButtons.length;
         ev.preventDefault();
-        setHighlight(
-          highlightedIndex < 0 ? navButtons.length - 1 : (highlightedIndex - 1 + navButtons.length) % navButtons.length,
-        );
+        setHighlight(next);
+        navButtons[next]?.focus({ preventScroll: true });
         return;
       }
-      if (ev.key === "Enter") {
-        const activeEl = document.activeElement as { tagName?: string } | null;
-        if (
-          activeEl &&
-          activeEl.tagName === "BUTTON" &&
-          activeEl !== (dom.btnComposerAi as unknown) &&
-          dom.modelSwitcherPopover.contains(activeEl as unknown as Node)
-        ) {
-          return;
-        }
-        const target =
-          (highlightedIndex >= 0 ? navButtons[highlightedIndex] : undefined) ??
-          (localState.modelSwitcherSearch.trim() ? navButtons[0] : undefined);
+      if (ev.key === "Enter" && active === dom.inpSwitcherSearch && localState.modelSwitcherSearch.trim()) {
+        const target = navButtons[highlightedIndex] ?? navButtons[0];
         if (target) {
           ev.preventDefault();
           target.click();
         }
         return;
       }
-      if (ev.key === "ArrowRight" && viewMode === "home" && !localState.modelSwitcherSearch.trim()) {
-        const target = highlightedIndex >= 0 ? navButtons[highlightedIndex] : undefined;
-        if (target?.dataset.switcherAction === "all-models") {
-          ev.preventDefault();
-          viewMode = "all";
-          highlightedIndex = -1;
-          renderModelSwitcherList();
-        }
-        return;
-      }
-      if (ev.key === "ArrowLeft" && viewMode === "all" && !localState.modelSwitcherSearch.trim()) {
-        if (document.activeElement === dom.inpSwitcherSearch && (dom.inpSwitcherSearch.selectionStart ?? 0) > 0) {
-          return;
-        }
+      if (ev.key === "ArrowRight" && (active as HTMLElement | null)?.dataset.switcherAction === "all-models") {
+        ev.preventDefault();
+        (active as HTMLButtonElement).click();
+      } else if (ev.key === "ArrowLeft" && viewMode === "all" && !localState.modelSwitcherSearch.trim() &&
+                 active !== dom.inpSwitcherSearch) {
         ev.preventDefault();
         viewMode = "home";
-        highlightedIndex = -1;
         renderModelSwitcherList();
+        dom.inpSwitcherSearch.focus({ preventScroll: true });
       }
     });
   }
@@ -528,6 +548,38 @@ export function createCompactModelSwitcherController(
         btn.scrollIntoView({ block: "nearest" });
       }
     });
+  }
+
+  function refreshLocalModelSources(forceRefresh: boolean): void {
+    type StatusKey = "codexStatus" | "claudeStatus" | "antigravityStatus";
+    type SequenceKey = "codexProbeSequence" | "claudeProbeSequence" | "antigravityProbeSequence";
+    const runProbe = <K extends StatusKey>(
+      key: K,
+      sequenceKey: SequenceKey,
+      load: () => Promise<SettingsLocalState[K]>,
+    ) => {
+      if (localState[key] && !forceRefresh) return;
+      const sequence = ++localState[sequenceKey];
+      void load().then((status) => {
+        if (localState[sequenceKey] !== sequence) return;
+        localState[key] = status;
+        callbacks.updateAiFooterChrome();
+        syncTriggerPill();
+        if (localState.modelSwitcherOpen) renderModelSwitcherList();
+      }).catch(() => {});
+    };
+
+    if (typeof desktop.probeCodexStatus === "function" && (forceRefresh || settingsState.aiSettings.codex.enabled)) {
+      runProbe("codexStatus", "codexProbeSequence", () => desktop.probeCodexStatus({ forceRefresh }));
+    }
+    if (desktop.probeClaudeCodeStatus) {
+      const probe = desktop.probeClaudeCodeStatus;
+      runProbe("claudeStatus", "claudeProbeSequence", () => probe({ forceRefresh }));
+    }
+    if (desktop.probeAcpAgentStatus) {
+      const probe = desktop.probeAcpAgentStatus;
+      runProbe("antigravityStatus", "antigravityProbeSequence", () => probe({ agentId: "antigravity", forceRefresh }));
+    }
   }
 
   function openModelSwitcher(): void {
@@ -544,44 +596,12 @@ export function createCompactModelSwitcherController(
     dom.btnComposerAi.setAttribute("aria-expanded", "true");
     renderModelSwitcherList();
     positionPopover();
-    dom.inpSwitcherSearch.focus();
+    dom.inpSwitcherSearch.focus({ preventScroll: true });
     if (typeof window !== "undefined") {
       window.addEventListener("resize", handleWindowResize);
     }
 
-    if (!localState.codexStatus && settingsState.aiSettings.codex.enabled) {
-      void desktop
-        .probeCodexStatus()
-        .then((st) => {
-          localState.codexStatus = st;
-          if (localState.modelSwitcherOpen) renderModelSwitcherList();
-          callbacks.updateAiFooterChrome();
-          syncTriggerPill();
-        })
-        .catch(() => {});
-    }
-    if (!localState.claudeStatus && typeof desktop.probeClaudeCodeStatus === "function") {
-      void desktop
-        .probeClaudeCodeStatus()
-        .then((st) => {
-          localState.claudeStatus = st;
-          if (localState.modelSwitcherOpen) renderModelSwitcherList();
-          callbacks.updateAiFooterChrome();
-          syncTriggerPill();
-        })
-        .catch(() => {});
-    }
-    if (!localState.antigravityStatus && typeof desktop.probeAcpAgentStatus === "function") {
-      void desktop
-        .probeAcpAgentStatus({ agentId: "antigravity" })
-        .then((st) => {
-          localState.antigravityStatus = st;
-          if (localState.modelSwitcherOpen) renderModelSwitcherList();
-          callbacks.updateAiFooterChrome();
-          syncTriggerPill();
-        })
-        .catch(() => {});
-    }
+    refreshLocalModelSources(false);
     for (const preset of localState.byokPresets) {
       if (localState.configuredProviders.includes(preset.providerId) && !localState.byokModelsByPreset.has(preset.id)) {
         void callbacks.loadByokModelsForPreset(preset.id, { forceRefresh: false, silent: true });
@@ -594,483 +614,320 @@ export function createCompactModelSwitcherController(
     }
   }
 
-  async function persistQuickSwitch(
-    nextSettings: AiSettings,
-    recentRecord: {
-      engine: AiEngineMode;
-      providerId: string;
-      presetId?: ByokPresetId;
-      modelId: string;
-      displayName: string;
-      effort?: string;
-    },
-    toastTarget: string,
-  ): Promise<void> {
-    closeModelSwitcher();
-    try {
-      settingsState.aiSettings = await desktop.saveAiSettings(nextSettings);
-      recordActiveToRecent(recentRecord);
-      await callbacks.refreshMediaCapabilities();
-      callbacks.updateAiFooterChrome();
-      syncTriggerPill();
-      shell.showToast(t("ms.switchedToast", { target: toastTarget }));
-    } catch (err) {
-      shell.showToast(t("ms.switchFailedToast", { error: err instanceof Error ? err.message : String(err) }));
-    }
+  function refreshAfterSave(): void {
+    recordActiveToRecent();
+    callbacks.updateAiFooterChrome();
+    syncTriggerPill();
+    if (localState.modelSwitcherOpen) renderModelSwitcherList();
   }
 
-  async function quickSwitchCustomLlmModel(
-    custom: CustomProviderConfig,
+  function saveSwitcherSettings(
+    update: (saved: AiSettings) => Partial<AiSettings> | undefined,
+  ): Promise<boolean> {
+    return enqueueAiSettingsWrite(settingsState, async () => {
+      const patch = update(settingsState.aiSettings);
+      if (!patch) return false;
+      settingsState.aiSettings = await desktop.saveAiSettings(patch);
+      refreshAfterSave();
+      return true;
+    });
+  }
+
+  async function persistQuickSwitch(
+    update: (saved: AiSettings) => Partial<AiSettings> | undefined,
+    toastTarget: string,
+  ): Promise<void> {
+    closeModelSwitcher({ restoreFocus: true });
+    try {
+      if (!await saveSwitcherSettings(update)) return;
+    } catch (err) {
+      shell.showToast(t("ms.switchFailedToast", { error: err instanceof Error ? err.message : String(err) }));
+      return;
+    }
+    shell.showToast(t("ms.switchedToast", { target: toastTarget }));
+    void callbacks.refreshMediaCapabilities().catch(() => {});
+  }
+
+  function resolveRememberedEffort<T extends string>(
+    target: Pick<RecentModelEntry, "engine" | "providerId" | "modelId">,
+    supported: readonly T[],
+    override: string | undefined,
+    fallback: string | undefined,
+  ): T | undefined {
+    if (override !== undefined) return sanitizeEffortForModel(override, supported);
+    const recent = findRecentModelEntry(recentEntries, target);
+    return recent
+      ? sanitizeEffortForModel(recent.effort, supported)
+      : sanitizeEffortForModel(fallback, supported);
+  }
+
+  function buildByokSwitch(
+    saved: AiSettings,
+    target: Omit<AiSettings["byok"], "providerProfiles" | "thinkingLevel">,
+    overrideEffort?: string,
+  ): Partial<AiSettings> {
+    const profileKey = resolveByokProfileStorageKey(target);
+    const currentKey = resolveByokProfileStorageKey(saved.byok);
+    const profiles: Record<string, ByokProviderProfile> = {
+      ...saved.byok.providerProfiles,
+      [currentKey]: {
+        modelId: saved.byok.modelId,
+        baseUrl: saved.byok.baseUrl,
+        apiProtocol: saved.byok.apiProtocol,
+        thinkingLevel: sanitizeEffortForModel(saved.byok.thinkingLevel, resolveByokEffortsForSettings(saved.byok, localState)),
+      },
+    };
+    const supported = resolveByokEffortsForSettings(target, localState);
+    const thinkingLevel = resolveRememberedEffort(
+      { ...target, engine: "pi-byok" }, supported, overrideEffort, profiles[profileKey]?.thinkingLevel,
+    );
+    profiles[profileKey] = {
+      modelId: target.modelId,
+      baseUrl: target.baseUrl,
+      apiProtocol: target.apiProtocol,
+      thinkingLevel,
+    };
+    // An explicit undefined clears inherited thinking when switching provider profiles in the host.
+    return {
+      activeEngine: "pi-byok",
+      byok: { ...target, thinkingLevel, providerProfiles: profiles },
+    };
+  }
+
+  function quickSwitchCustomLlmModel(
+    customId: string,
     modelId: string,
-    modelName: string,
+    label: string,
     overrideEffort?: string,
   ): Promise<void> {
-    const prevProfiles: Record<string, ByokProviderProfile> = {
-      ...(settingsState.aiSettings.byok.providerProfiles ?? {}),
-    };
-    const currentKey = resolveByokProfileStorageKey(settingsState.aiSettings.byok);
-    prevProfiles[currentKey] = {
-      ...prevProfiles[currentKey],
-      modelId: settingsState.aiSettings.byok.modelId,
-      ...(settingsState.aiSettings.byok.baseUrl ? { baseUrl: settingsState.aiSettings.byok.baseUrl } : {}),
-      ...(settingsState.aiSettings.byok.apiProtocol ? { apiProtocol: settingsState.aiSettings.byok.apiProtocol } : {}),
-      ...(settingsState.aiSettings.byok.thinkingLevel ? { thinkingLevel: settingsState.aiSettings.byok.thinkingLevel } : {}),
-    };
-
-    const savedCustomProfile = prevProfiles[custom.id];
-    const recentMatch = findRecentModelEntry(recentEntries, {
-      engine: "pi-byok",
-      providerId: custom.id,
-      modelId,
-    });
-    const catalogItem = localState.customLlmModelsById.get(custom.id)?.models.find((m) => m.id === modelId) ?? null;
-    const supported = resolveSupportedEffortsForTarget({
-      engine: "pi-byok",
-      providerId: custom.id,
-      presetId: "custom-openai",
-      modelId,
-      apiProtocol: custom.llmProtocol,
-      byokCatalogItem: catalogItem,
-    });
-    const rawCandidate =
-      overrideEffort !== undefined
-        ? overrideEffort
-        : recentMatch?.effort ??
-          (settingsState.aiSettings.byok.providerId === custom.id
-            ? settingsState.aiSettings.byok.thinkingLevel ?? savedCustomProfile?.thinkingLevel
-            : savedCustomProfile?.thinkingLevel);
-    const resolvedThinking = sanitizeEffortForModel(rawCandidate, supported) as ByokThinkingLevel | undefined;
-
-    prevProfiles[custom.id] = {
-      ...prevProfiles[custom.id],
-      modelId,
-      baseUrl: custom.baseUrl,
-      apiProtocol: custom.llmProtocol,
-      ...(resolvedThinking ? { thinkingLevel: resolvedThinking } : {}),
-    };
-
-    const nextSettings: AiSettings = {
-      ...settingsState.aiSettings,
-      activeEngine: "pi-byok",
-      byok: {
+    return persistQuickSwitch((saved) => {
+      const custom = getConnectedCustomLlmProvidersFrom(saved, localState.configuredProviders)
+        .find((provider) => provider.id === customId);
+      if (!custom) return undefined;
+      const catalog = localState.customLlmModelsById.get(customId);
+      if (catalog?.source === "live" && !catalog.models.some((model) => model.id === modelId) &&
+          !custom.llmModels.includes(modelId)) return undefined;
+      return buildByokSwitch(saved, {
         presetId: "custom-openai",
         providerId: custom.id,
         modelId,
         baseUrl: custom.baseUrl,
         apiProtocol: custom.llmProtocol,
-        ...(resolvedThinking ? { thinkingLevel: resolvedThinking } : {}),
-        providerProfiles: prevProfiles,
-      },
-    };
-    await persistQuickSwitch(
-      nextSettings,
-      {
-        engine: "pi-byok",
-        providerId: custom.id,
-        presetId: "custom-openai",
-        modelId,
-        displayName: modelName,
-        ...(resolvedThinking ? { effort: resolvedThinking } : {}),
-      },
-      `${custom.displayName} · ${modelName}`,
-    );
+      }, overrideEffort);
+    }, label);
   }
 
-  async function quickSwitchCodexModel(
-    modelId: string,
-    label: string,
-    overrideEffort?: string,
-  ): Promise<void> {
-    const recentMatch = findRecentModelEntry(recentEntries, {
-      engine: "codex-cli",
-      providerId: "codex-cli",
-      modelId,
-    });
-    const supported = resolveSupportedEffortsForTarget({
-      engine: "codex-cli",
-      modelId,
-      codexStatus: localState.codexStatus,
-    });
-    const rawCandidate =
-      overrideEffort !== undefined ? overrideEffort : recentMatch?.effort ?? settingsState.aiSettings.codex.reasoningEffort;
-    const resolvedEffort = sanitizeEffortForModel(rawCandidate, supported);
-    const nextSettings: AiSettings = {
-      ...settingsState.aiSettings,
-      activeEngine: "codex-cli",
-      codex: {
-        ...settingsState.aiSettings.codex,
-        enabled: true,
-        modelId,
-        ...(resolvedEffort ? { reasoningEffort: resolvedEffort } : { reasoningEffort: undefined }),
-      },
-    };
-    await persistQuickSwitch(
-      nextSettings,
-      {
-        engine: "codex-cli",
-        providerId: "codex-cli",
-        modelId,
-        displayName: label,
-        ...(resolvedEffort ? { effort: resolvedEffort } : {}),
-      },
-      `Codex · ${label}`,
-    );
+  function quickSwitchCodexModel(modelId: string, label: string, overrideEffort?: string): Promise<void> {
+    return persistQuickSwitch((saved) => {
+      if (!modelIsAvailable(localState.codexStatus?.models, modelId)) return undefined;
+      const supported = resolveCodexModelEfforts(modelId, localState.codexStatus);
+      const reasoningEffort = resolveRememberedEffort(
+        { engine: "codex-cli", providerId: "codex-cli", modelId }, supported, overrideEffort, saved.codex.reasoningEffort,
+      );
+      const tiers = localState.codexStatus?.models.find((model) => model.id === modelId)?.serviceTiers;
+      const savedTier = saved.codex.serviceTier;
+      const serviceTier = savedTier && (!tiers?.length || tiers.some((tier) => tier.id === savedTier))
+        ? savedTier
+        : undefined;
+      return {
+        activeEngine: "codex-cli",
+        codex: { ...saved.codex, enabled: true, modelId, reasoningEffort, serviceTier },
+      };
+    }, `Codex · ${label}`);
   }
 
-  async function quickSwitchClaudeCodeModel(
-    modelId: string,
-    label: string,
-    overrideEffort?: string,
-  ): Promise<void> {
-    const prevClaude = settingsState.aiSettings.claudeCode ?? { ...DEFAULT_CLAUDE_CODE_SETTINGS };
-    const recentMatch = findRecentModelEntry(recentEntries, {
-      engine: "claude-code",
-      providerId: "claude-code",
-      modelId,
-    });
-    const supported = resolveSupportedEffortsForTarget({
-      engine: "claude-code",
-      modelId,
-    });
-    const rawCandidate = overrideEffort !== undefined ? overrideEffort : recentMatch?.effort ?? prevClaude.effort;
-    const resolvedEffort = sanitizeEffortForModel(rawCandidate, supported) as ClaudeCodeEffort | undefined;
-    const nextSettings: AiSettings = {
-      ...settingsState.aiSettings,
-      activeEngine: "claude-code",
-      claudeCode: {
-        ...prevClaude,
-        enabled: true,
-        modelId,
-        ...(resolvedEffort ? { effort: resolvedEffort } : { effort: undefined }),
-      },
-    };
-    await persistQuickSwitch(
-      nextSettings,
-      {
-        engine: "claude-code",
-        providerId: "claude-code",
-        modelId,
-        displayName: label,
-        ...(resolvedEffort ? { effort: resolvedEffort } : {}),
-      },
-      `Claude Code · ${label}`,
-    );
+  function quickSwitchClaudeCodeModel(modelId: string, label: string, overrideEffort?: string): Promise<void> {
+    return persistQuickSwitch((saved) => {
+      if (!modelIsAvailable(localState.claudeStatus?.models, modelId)) return undefined;
+      const prev: NonNullable<AiSettings["claudeCode"]> = saved.claudeCode ?? DEFAULT_CLAUDE_CODE_SETTINGS;
+      const effort = resolveRememberedEffort(
+        { engine: "claude-code", providerId: "claude-code", modelId },
+        resolveClaudeCodeModelEfforts(modelId), overrideEffort, prev.effort,
+      );
+      return { activeEngine: "claude-code", claudeCode: { ...prev, enabled: true, modelId, effort } };
+    }, `Claude Code · ${label}`);
   }
 
-  async function quickSwitchAntigravityModel(
-    modelId: string,
-    label: string,
-    overrideEffort?: string,
-  ): Promise<void> {
-    const prevAcp = settingsState.aiSettings.acp ?? DEFAULT_ACP_SETTINGS;
-    const prevAg = getAntigravitySettingsFrom(settingsState.aiSettings);
-    const recentMatch = findRecentModelEntry(recentEntries, {
-      engine: "acp-cli",
-      providerId: "antigravity-cli",
-      modelId,
-    });
-    const supported = resolveSupportedEffortsForTarget({
-      engine: "acp-cli",
-      modelId,
-      antigravityStatus: localState.antigravityStatus,
-    });
-    const rawCandidate = overrideEffort !== undefined ? overrideEffort : recentMatch?.effort ?? prevAg.effort;
-    const keepEffort = sanitizeEffortForModel(rawCandidate, supported);
-    const nextSettings: AiSettings = {
-      ...settingsState.aiSettings,
-      activeEngine: "acp-cli",
-      acp: {
-        activeAgentId: "antigravity",
-        agents: {
-          ...(prevAcp.agents ?? {}),
-          antigravity: {
-            ...prevAg,
-            enabled: true,
-            modelId,
-            ...(keepEffort ? { effort: keepEffort } : { effort: undefined }),
-          },
+  function quickSwitchAntigravityModel(modelId: string, label: string, overrideEffort?: string): Promise<void> {
+    return persistQuickSwitch((saved) => {
+      if (!modelIsAvailable(localState.antigravityStatus?.models, modelId)) return undefined;
+      const prev = getAntigravitySettingsFrom(saved);
+      const effort = resolveRememberedEffort(
+        { engine: "acp-cli", providerId: "antigravity-cli", modelId },
+        resolveAntigravityModelEfforts(modelId, localState.antigravityStatus), overrideEffort, prev.effort,
+      );
+      return {
+        activeEngine: "acp-cli",
+        acp: {
+          activeAgentId: "antigravity",
+          agents: { ...saved.acp?.agents, antigravity: { ...prev, enabled: true, modelId, effort } },
         },
-      },
-    };
-    await persistQuickSwitch(
-      nextSettings,
-      {
-        engine: "acp-cli",
-        providerId: "antigravity-cli",
-        modelId,
-        displayName: label,
-        ...(keepEffort ? { effort: keepEffort } : {}),
-      },
-      `Antigravity · ${label}`,
-    );
+      };
+    }, `Antigravity · ${label}`);
   }
 
-  async function quickSwitchByokModel(
+  function quickSwitchByokModel(
     preset: ByokPresetDefinition,
     model: ByokModelCatalogItem,
     overrideEffort?: string,
   ): Promise<void> {
-    const prevProfiles: Record<string, ByokProviderProfile> = {
-      ...(settingsState.aiSettings.byok.providerProfiles ?? {}),
-    };
-    const currentProfileKey = resolveByokProfileStorageKey(settingsState.aiSettings.byok);
-    prevProfiles[currentProfileKey] = {
-      ...prevProfiles[currentProfileKey],
-      modelId: settingsState.aiSettings.byok.modelId,
-      ...(settingsState.aiSettings.byok.baseUrl ? { baseUrl: settingsState.aiSettings.byok.baseUrl } : {}),
-      ...(settingsState.aiSettings.byok.apiProtocol ? { apiProtocol: settingsState.aiSettings.byok.apiProtocol } : {}),
-      ...(settingsState.aiSettings.byok.thinkingLevel ? { thinkingLevel: settingsState.aiSettings.byok.thinkingLevel } : {}),
-    };
-
-    const targetProfile = resolveByokProfileForPreset(settingsState.aiSettings, localState.byokPresets, preset.id);
-    const resolvedBaseUrl = preset.id === "custom-openai" ? targetProfile.baseUrl : "";
-    const resolvedProtocol =
-      (preset.id === "custom-openai" && targetProfile.apiProtocol ? targetProfile.apiProtocol : undefined) ??
-      preset.defaultApiProtocol;
-    const isSameActivePreset =
-      preset.id === settingsState.aiSettings.byok.presetId &&
-      preset.providerId === settingsState.aiSettings.byok.providerId;
-    const recentMatch = findRecentModelEntry(recentEntries, {
-      engine: "pi-byok",
-      providerId: preset.providerId,
-      modelId: model.id,
-    });
-    const supported = resolveSupportedEffortsForTarget({
-      engine: "pi-byok",
-      presetId: preset.id,
-      providerId: preset.providerId,
-      modelId: model.id,
-      apiProtocol: resolvedProtocol,
-      byokCatalogItem: model,
-    });
-    const rawCandidate =
-      overrideEffort !== undefined
-        ? overrideEffort
-        : recentMatch?.effort ??
-          (isSameActivePreset
-            ? settingsState.aiSettings.byok.thinkingLevel ?? (targetProfile.thinkingLevel || undefined)
-            : targetProfile.thinkingLevel || undefined);
-    const resolvedThinking = sanitizeEffortForModel(rawCandidate, supported) as ByokThinkingLevel | undefined;
-
-    prevProfiles[preset.id] = {
-      ...prevProfiles[preset.id],
-      modelId: model.id,
-      ...(resolvedBaseUrl ? { baseUrl: resolvedBaseUrl } : {}),
-      ...(resolvedProtocol ? { apiProtocol: resolvedProtocol } : {}),
-      ...(resolvedThinking ? { thinkingLevel: resolvedThinking } : {}),
-    };
-
-    const nextSettings: AiSettings = {
-      ...settingsState.aiSettings,
-      activeEngine: "pi-byok",
-      byok: {
+    return persistQuickSwitch((saved) => {
+      if (!localState.configuredProviders.includes(preset.providerId) ||
+          saved.providers?.[preset.providerId]?.enabled === false) return undefined;
+      const profile = resolveByokProfileForPreset(saved, localState.byokPresets, preset.id);
+      const custom = preset.id === "custom-openai";
+      const catalog = localState.byokModelsByPreset.get(preset.id);
+      if (!custom && catalog?.source === "live" && !catalog.models.some((item) => item.id === model.id)) return undefined;
+      return buildByokSwitch(saved, {
         presetId: preset.id,
         providerId: preset.providerId,
         modelId: model.id,
-        ...(resolvedBaseUrl ? { baseUrl: resolvedBaseUrl } : {}),
-        apiProtocol: resolvedProtocol,
-        ...(resolvedThinking ? { thinkingLevel: resolvedThinking } : {}),
-        providerProfiles: prevProfiles,
-      },
-    };
-    await persistQuickSwitch(
-      nextSettings,
-      {
-        engine: "pi-byok",
-        providerId: preset.providerId,
-        presetId: preset.id,
-        modelId: model.id,
-        displayName: model.name,
-        ...(resolvedThinking ? { effort: resolvedThinking } : {}),
-      },
-      `${preset.displayName} · ${model.name}`,
-    );
+        ...(custom && profile.baseUrl ? { baseUrl: profile.baseUrl } : {}),
+        apiProtocol: (custom && profile.apiProtocol) || preset.defaultApiProtocol,
+      }, overrideEffort);
+    }, `${preset.displayName} · ${model.name}`);
+  }
+
+  function addControlOption(
+    group: HTMLElement,
+    opt: { value: string; label: string; current: string; title: string; disabled?: boolean },
+    update: () => Promise<void>,
+  ): void {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.role = "radio";
+    btn.className = "switcher-thinking-pill";
+    const selected = opt.value === opt.current;
+    btn.classList.toggle("active", selected);
+    btn.setAttribute("aria-checked", String(selected));
+    if (group === dom.modelSwitcherSpeedPills) btn.dataset.speedValue = opt.value;
+    else btn.dataset.thinkingValue = opt.value;
+    btn.disabled = opt.disabled ?? false;
+    btn.title = opt.title;
+    btn.textContent = opt.label;
+    btn.addEventListener("click", () => void update());
+    group.appendChild(btn);
+  }
+
+  function getCodexSpeedTiers(activeModelId: string): readonly { id: string }[] {
+    return localState.codexStatus?.models.find((m) => m.id === activeModelId)?.serviceTiers ?? [];
   }
 
   function renderModelSwitcherSpeedPills(): void {
-    const isCodex = settingsState.aiSettings.activeEngine === "codex-cli";
+    const { activeEngine, codex } = settingsState.aiSettings;
+    const isCodex = activeEngine === "codex-cli";
     dom.modelSwitcherSpeedRow.classList.toggle("hidden", !isCodex);
+    dom.modelSwitcherSpeedPills.replaceChildren();
     if (!isCodex) return;
 
-    const current = settingsState.aiSettings.codex.serviceTier ?? "";
-    const activeModelId = settingsState.aiSettings.codex.modelId ?? "";
-    const probedModel = localState.codexStatus?.models.find((m) => m.id === activeModelId);
-    const knownTiers = probedModel?.serviceTiers ?? [];
-    const supportsTier = (tierId: string): boolean =>
-      !tierId || knownTiers.length === 0 || knownTiers.some((tier) => tier.id === tierId);
-
-    const speedOptions: Array<{ value: string; label: string; title: string }> = [
+    const modelId = codex.modelId;
+    const knownTiers = getCodexSpeedTiers(modelId ?? "");
+    const options = [
       { value: "", label: t("ms.speedNormal"), title: t("ms.speedNormalTitle") },
       { value: "priority", label: "Fast", title: t("ms.speedFastTitle") },
       { value: "ultrafast", label: "Ultra Fast", title: t("ms.speedUltraTitle") },
     ];
-    dom.modelSwitcherSpeedPills.replaceChildren();
-    for (const opt of speedOptions) {
-      const supported = supportsTier(opt.value);
-      const btn = document.createElement("button");
-      btn.type = "button";
-      btn.role = "radio";
-      btn.className = "switcher-thinking-pill";
-      const active = current === opt.value;
-      btn.classList.toggle("active", active);
-      btn.setAttribute("aria-checked", String(active));
-      btn.dataset.speedValue = opt.value;
-      btn.disabled = !supported && !active;
-      btn.title = supported ? opt.title : t("ms.speedUnsupportedTitle", { model: activeModelId || t("ms.defaultModel"), tier: opt.label });
-      btn.textContent = opt.label;
-      btn.addEventListener("click", async () => {
-        if (current === opt.value) return;
-        const nextSettings: AiSettings = {
-          ...settingsState.aiSettings,
-          codex: {
-            ...settingsState.aiSettings.codex,
-            ...(opt.value ? { serviceTier: opt.value } : { serviceTier: undefined }),
-          },
-        };
+
+    for (const opt of options) {
+      const supported = !opt.value || knownTiers.length === 0 || knownTiers.some((tier) => tier.id === opt.value);
+      addControlOption(dom.modelSwitcherSpeedPills, {
+        ...opt,
+        current: codex.serviceTier ?? "",
+        disabled: !supported,
+        title: supported ? opt.title : t("ms.speedUnsupportedTitle", { model: modelId || t("ms.defaultModel"), tier: opt.label }),
+      }, async () => {
         try {
-          settingsState.aiSettings = await desktop.saveAiSettings(nextSettings);
-          callbacks.updateAiFooterChrome();
-          syncTriggerPill();
-          renderModelSwitcherSpeedPills();
-          shell.showToast(t("ms.speedUpdatedToast", { label: opt.label }));
+          const changed = await saveSwitcherSettings((saved) => {
+            if (saved.activeEngine !== "codex-cli" || saved.codex.modelId !== modelId ||
+                (saved.codex.serviceTier ?? "") === opt.value) return undefined;
+            const tiers = getCodexSpeedTiers(modelId ?? "");
+            if (opt.value && tiers.length > 0 && !tiers.some((tier) => tier.id === opt.value)) return undefined;
+            return { codex: { ...saved.codex, serviceTier: opt.value || undefined } };
+          });
+          if (changed) shell.showToast(t("ms.speedUpdatedToast", { label: opt.label }));
         } catch (err) {
           shell.showToast(t("ms.speedFailedToast", { error: err instanceof Error ? err.message : String(err) }));
         }
       });
-      dom.modelSwitcherSpeedPills.appendChild(btn);
     }
   }
 
-  function renderModelSwitcherThinkingPills(): void {
-    const locale = readDocumentLocale();
-    const engine = settingsState.aiSettings.activeEngine;
-    const isCodex = engine === "codex-cli";
-    const isClaude = engine === "claude-code";
-    const isAcp = engine === "acp-cli";
-    const effortSpec = resolveActiveModelEffortSpec({
-      aiSettings: settingsState.aiSettings,
+  function getActiveEffortSpec(aiSettings: AiSettings) {
+    return resolveActiveModelEffortSpec({
+      aiSettings,
       codexStatus: localState.codexStatus,
       antigravityStatus: localState.antigravityStatus,
       byokModelsByPreset: localState.byokModelsByPreset,
       customLlmModelsById: localState.customLlmModelsById,
     });
+  }
 
+  function buildThinkingPatch(saved: AiSettings, effort: string): Partial<AiSettings> {
+    if (saved.activeEngine === "codex-cli") {
+      return { codex: { ...saved.codex, reasoningEffort: effort || undefined } };
+    }
+    if (saved.activeEngine === "claude-code") {
+      return {
+        claudeCode: { ...(saved.claudeCode ?? DEFAULT_CLAUDE_CODE_SETTINGS), effort: (effort || undefined) as ClaudeCodeEffort | undefined },
+      };
+    }
+    if (saved.activeEngine === "acp-cli") {
+      return {
+        acp: {
+          activeAgentId: "antigravity",
+          agents: {
+            ...saved.acp?.agents,
+            antigravity: { ...getAntigravitySettingsFrom(saved), effort: effort || undefined },
+          },
+        },
+      };
+    }
+    const byok = saved.byok;
+    const thinkingLevel = (effort || undefined) as ByokThinkingLevel | undefined;
+    const profileKey = resolveByokProfileStorageKey(byok);
+    return {
+      byok: {
+        ...byok,
+        thinkingLevel,
+        providerProfiles: {
+          ...byok.providerProfiles,
+          [profileKey]: { modelId: byok.modelId, baseUrl: byok.baseUrl, apiProtocol: byok.apiProtocol, thinkingLevel },
+        },
+      },
+    };
+  }
+
+  function renderModelSwitcherThinkingPills(): void {
+    const locale = readDocumentLocale();
+    const ai = settingsState.aiSettings;
+    const effortSpec = getActiveEffortSpec(ai);
+    const target = makeRecentModelKey(getActiveModelIdentity());
     const thinkingRow = dom.modelSwitcherPopover.querySelector<HTMLElement>("#model-switcher-thinking-row");
     const controlsContainer = dom.modelSwitcherPopover.querySelector<HTMLElement>("#model-switcher-foot");
 
     dom.modelSwitcherThinkingPills.replaceChildren();
-    if (thinkingRow) {
-      thinkingRow.classList.toggle("hidden", !effortSpec.supported);
-    }
-
+    thinkingRow?.classList.toggle("hidden", !effortSpec.supported);
     if (effortSpec.supported) {
-      for (const level of effortSpec.levels) {
-        const label = formatCompactEffortLabel(level, locale);
-        const btn = document.createElement("button");
-        btn.type = "button";
-        btn.role = "radio";
-        btn.className = "switcher-thinking-pill";
-        const active = effortSpec.current === level;
-        btn.classList.toggle("active", active);
-        btn.setAttribute("aria-checked", String(active));
-        btn.dataset.thinkingValue = level;
-        btn.textContent = label;
-        btn.addEventListener("click", async () => {
-          if (effortSpec.current === level) return;
-          let nextSettings: AiSettings;
-          if (isCodex) {
-            nextSettings = {
-              ...settingsState.aiSettings,
-              codex: {
-                ...settingsState.aiSettings.codex,
-                reasoningEffort: level,
-              },
-            };
-          } else if (isClaude) {
-            const prevClaude = settingsState.aiSettings.claudeCode ?? { ...DEFAULT_CLAUDE_CODE_SETTINGS };
-            nextSettings = {
-              ...settingsState.aiSettings,
-              claudeCode: {
-                ...prevClaude,
-                effort: level as ClaudeCodeEffort,
-              },
-            };
-          } else if (isAcp) {
-            const prevAcp = settingsState.aiSettings.acp ?? DEFAULT_ACP_SETTINGS;
-            const prevAg = getAntigravitySettingsFrom(settingsState.aiSettings);
-            nextSettings = {
-              ...settingsState.aiSettings,
-              acp: {
-                activeAgentId: prevAcp.activeAgentId || "antigravity",
-                agents: {
-                  ...(prevAcp.agents ?? {}),
-                  antigravity: {
-                    ...prevAg,
-                    effort: level,
-                  },
-                },
-              },
-            };
-          } else {
-            const profileKey = resolveByokProfileStorageKey(settingsState.aiSettings.byok);
-            const prevProfiles: Record<string, ByokProviderProfile> = {
-              ...(settingsState.aiSettings.byok.providerProfiles ?? {}),
-            };
-            prevProfiles[profileKey] = {
-              ...prevProfiles[profileKey],
-              modelId: settingsState.aiSettings.byok.modelId,
-              thinkingLevel: level as ByokThinkingLevel,
-            };
-            nextSettings = {
-              ...settingsState.aiSettings,
-              byok: {
-                ...settingsState.aiSettings.byok,
-                thinkingLevel: level as ByokThinkingLevel,
-                providerProfiles: prevProfiles,
-              },
-            };
-          }
+      for (const level of ["", ...effortSpec.levels]) {
+        const label = level ? formatCompactEffortLabel(level, locale) : t("ms.thinkingAuto");
+        addControlOption(dom.modelSwitcherThinkingPills, { value: level, label, current: effortSpec.current, title: label }, async () => {
           try {
-            settingsState.aiSettings = await desktop.saveAiSettings(nextSettings);
-            recordActiveToRecent();
-            callbacks.updateAiFooterChrome();
-            syncTriggerPill();
-            renderModelSwitcherList();
-            shell.showToast(t("ms.thinkingUpdatedToast", { label }));
+            const changed = await saveSwitcherSettings((saved) => {
+              if (target !== makeRecentModelKey(getActiveModelIdentity())) return undefined;
+              const current = getActiveEffortSpec(saved);
+              if (!current.supported || (level && (current.current === level || !current.levels.includes(level)))) return undefined;
+              return buildThinkingPatch(saved, level);
+            });
+            if (changed) shell.showToast(t("ms.thinkingUpdatedToast", { label }));
           } catch (err) {
             shell.showToast(t("ms.thinkingFailedToast", { error: err instanceof Error ? err.message : String(err) }));
           }
         });
-        dom.modelSwitcherThinkingPills.appendChild(btn);
       }
     }
 
     renderModelSwitcherSpeedPills();
-
-    if (controlsContainer) {
-      const hasAnyControlRow = effortSpec.supported || isCodex;
-      controlsContainer.classList.toggle("hidden", !hasAnyControlRow);
-    }
+    controlsContainer?.classList.toggle("hidden", !effortSpec.supported && ai.activeEngine !== "codex-cli");
   }
 
   function collectAllProviderGroups(query: string): {
@@ -1082,6 +939,7 @@ export function createCompactModelSwitcherController(
     const candidateByKey = new Map<string, CatalogCandidate>();
 
     const register = (item: CatalogCandidate) => {
+      if (item.available === false) return;
       const key = makeRecentModelKey({
         engine: item.engine,
         providerId: item.providerId,
@@ -1111,17 +969,20 @@ export function createCompactModelSwitcherController(
       if (currentAgId && !agModels.some((m) => m.id === currentAgId)) {
         agModels.unshift({ id: currentAgId, displayName: currentAgId });
       }
-      const allItems: CatalogCandidate[] = agModels.map((m, idx) => ({
+      const discovered = localState.antigravityStatus?.models ?? [];
+      const allItems: CatalogCandidate[] = agModels.map((m) => ({
         engine: "acp-cli",
         providerId: "antigravity-cli",
         providerLabel: "Antigravity CLI",
         modelId: m.id,
         displayName: m.displayName,
         vendor: "antigravity",
+        available: modelIsAvailable(discovered, m.id),
         active:
           settingsState.aiSettings.activeEngine === "acp-cli" &&
+          (settingsState.aiSettings.acp?.activeAgentId ?? "antigravity") === "antigravity" &&
           Boolean(agSettings.enabled) &&
-          (agSettings.modelId === m.id || (!agSettings.modelId && idx === 0)),
+          agSettings.modelId === m.id,
         onSelect: (eff) => quickSwitchAntigravityModel(m.id, m.displayName, eff),
       }));
       for (const item of allItems) register(item);
@@ -1156,17 +1017,19 @@ export function createCompactModelSwitcherController(
       if (codexModels.length === 0) {
         codexModels.push({ id: "gpt-6.2-sol", displayName: "GPT-6.2-Sol", reasoningEfforts: [], serviceTiers: [] });
       }
-      const allItems: CatalogCandidate[] = codexModels.map((m, idx) => ({
+      const discovered = localState.codexStatus?.models ?? [];
+      const allItems: CatalogCandidate[] = codexModels.map((m) => ({
         engine: "codex-cli",
         providerId: "codex-cli",
         providerLabel: "Codex CLI",
         modelId: m.id,
         displayName: m.displayName,
         vendor: "codex",
+        available: modelIsAvailable(discovered, m.id),
         active:
           settingsState.aiSettings.activeEngine === "codex-cli" &&
           settingsState.aiSettings.codex.enabled &&
-          (settingsState.aiSettings.codex.modelId === m.id || (!settingsState.aiSettings.codex.modelId && idx === 0)),
+          settingsState.aiSettings.codex.modelId === m.id,
         onSelect: (eff) => quickSwitchCodexModel(m.id, m.displayName, eff),
       }));
       for (const item of allItems) register(item);
@@ -1199,18 +1062,19 @@ export function createCompactModelSwitcherController(
       if (currentClaudeId && !claudeModels.some((m) => m.id === currentClaudeId)) {
         claudeModels.unshift({ id: currentClaudeId, displayName: currentClaudeId });
       }
-      const allItems: CatalogCandidate[] = claudeModels.map((m, idx) => ({
+      const discovered = localState.claudeStatus?.models ?? [];
+      const allItems: CatalogCandidate[] = claudeModels.map((m) => ({
         engine: "claude-code",
         providerId: "claude-code",
         providerLabel: "Claude Code CLI",
         modelId: m.id,
         displayName: m.displayName,
         vendor: "claude",
+        available: modelIsAvailable(discovered, m.id),
         active:
           settingsState.aiSettings.activeEngine === "claude-code" &&
           Boolean(settingsState.aiSettings.claudeCode?.enabled) &&
-          (settingsState.aiSettings.claudeCode?.modelId === m.id ||
-            (!settingsState.aiSettings.claudeCode?.modelId && idx === 0)),
+          settingsState.aiSettings.claudeCode?.modelId === m.id,
         onSelect: (eff) => quickSwitchClaudeCodeModel(m.id, m.displayName, eff),
       }));
       for (const item of allItems) register(item);
@@ -1249,6 +1113,8 @@ export function createCompactModelSwitcherController(
 
     for (const preset of configuredPresets) {
       const catalog = localState.byokModelsByPreset.get(preset.id) ?? callbacks.getFallbackCatalogForPreset(preset.id);
+      const profile = resolveByokProfileForPreset(settingsState.aiSettings, localState.byokPresets, preset.id);
+      const apiProtocol = (preset.id === "custom-openai" && profile.apiProtocol) || preset.defaultApiProtocol;
       const items = [...catalog.models];
       const savedProfile = settingsState.aiSettings.byok.providerProfiles?.[preset.id];
       const preferredId =
@@ -1271,6 +1137,8 @@ export function createCompactModelSwitcherController(
         providerLabel: preset.displayName,
         modelId: m.id,
         displayName: m.name,
+        apiProtocol,
+        available: preset.id === "custom-openai" || catalog.source !== "live" || catalog.models.some((model) => model.id === m.id),
         vendor: resolveVendorIconKey({
           engine: "pi-byok",
           providerId: preset.providerId,
@@ -1325,10 +1193,11 @@ export function createCompactModelSwitcherController(
         modelList.push({ id: trimmed, name: name?.trim() || trimmed });
       };
       if (settingsState.aiSettings.byok.providerId === custom.id && settingsState.aiSettings.byok.modelId) {
-        addModel(settingsState.aiSettings.byok.modelId);
+        const modelId = settingsState.aiSettings.byok.modelId;
+        addModel(modelId, discovered?.models.find((model) => model.id === modelId)?.name);
       }
-      for (const id of custom.llmModels ?? []) addModel(id);
       for (const m of discovered?.models ?? []) addModel(m.id, m.name);
+      for (const id of custom.llmModels ?? []) addModel(id);
       if (modelList.length === 0) continue;
 
       const allItems: CatalogCandidate[] = modelList.map((m) => ({
@@ -1339,11 +1208,14 @@ export function createCompactModelSwitcherController(
         modelId: m.id,
         displayName: m.name,
         vendor: "custom",
+        apiProtocol: custom.llmProtocol,
+        available: discovered?.source !== "live" || discovered.models.some((model) => model.id === m.id) ||
+          custom.llmModels.includes(m.id),
         active:
           settingsState.aiSettings.activeEngine === "pi-byok" &&
           settingsState.aiSettings.byok.providerId === custom.id &&
           settingsState.aiSettings.byok.modelId === m.id,
-        onSelect: (eff) => quickSwitchCustomLlmModel(custom, m.id, m.name, eff),
+        onSelect: (eff) => quickSwitchCustomLlmModel(custom.id, m.id, `${custom.displayName} · ${m.name}`, eff),
       }));
       for (const item of allItems) register(item);
       const filtered = q
@@ -1377,10 +1249,10 @@ export function createCompactModelSwitcherController(
     const { candidate, effortBadge, showSubId, source, onClick } = opts;
     const btn = document.createElement("button");
     btn.type = "button";
-    btn.role = "menuitemradio";
     btn.className = "model-switcher-item";
+    btn.disabled = candidate.available === false;
     btn.classList.toggle("active", candidate.active);
-    btn.setAttribute("aria-checked", String(candidate.active));
+    if (candidate.active) btn.setAttribute("aria-current", "true");
     btn.dataset.switcherSource = source;
     btn.dataset.switcherEngine = candidate.engine;
     btn.dataset.switcherProvider = candidate.providerId;
@@ -1423,7 +1295,10 @@ export function createCompactModelSwitcherController(
     }
 
     btn.append(left, right);
-    btn.addEventListener("click", onClick);
+    btn.addEventListener("click", () => {
+      if (localState.modelSwitcherOpen && dom.modelSwitcherList.contains(btn)) onClick();
+    });
+    if (btn.disabled) return btn;
     const navIdx = navButtons.length;
     navButtons.push(btn);
     btn.addEventListener("mouseenter", () => {
@@ -1433,6 +1308,27 @@ export function createCompactModelSwitcherController(
   }
 
   function renderModelSwitcherList(): void {
+    const focused = document.activeElement as HTMLElement | null;
+    const focusKey = focused && modelSwitcherFocusKey(focused);
+    renderModelSwitcherContent();
+    if (!localState.modelSwitcherOpen) return;
+    positionPopover();
+    if (focusKey && !dom.modelSwitcherPopover.contains(focused)) {
+      const replacement = [...dom.modelSwitcherPopover.querySelectorAll<HTMLButtonElement>("button:not(:disabled)")]
+        .find((button) => modelSwitcherFocusKey(button) === focusKey);
+      (replacement ?? dom.inpSwitcherSearch).focus({ preventScroll: true });
+    }
+  }
+
+  function modelSwitcherFocusKey(target: HTMLElement): string | undefined {
+    const { switcherModel, switcherEngine, switcherProvider, switcherAction, thinkingValue, speedValue } = target.dataset;
+    if (switcherModel) return JSON.stringify([switcherEngine, switcherProvider, switcherModel]);
+    if (thinkingValue !== undefined) return `thinking:${thinkingValue}`;
+    if (speedValue !== undefined) return `speed:${speedValue}`;
+    return switcherAction;
+  }
+
+  function renderModelSwitcherContent(): void {
     const locale = readDocumentLocale();
     syncStaticPopoverLabels();
     renderModelSwitcherThinkingPills();
@@ -1466,11 +1362,14 @@ export function createCompactModelSwitcherController(
         dom.modelSwitcherList.appendChild(caption);
 
         for (const { entry, candidate } of availableRecents) {
-          const supportedEfforts = resolveSupportedEffortsForTarget({
+          const supportedEfforts = candidate.presetId ? resolveByokEffortsForSettings({
+            presetId: candidate.presetId,
+            providerId: candidate.providerId,
+            modelId: candidate.modelId,
+            ...(candidate.apiProtocol ? { apiProtocol: candidate.apiProtocol } : {}),
+          }, localState) : resolveSupportedEffortsForTarget({
             engine: candidate.engine,
             modelId: candidate.modelId,
-            ...(candidate.presetId ? { presetId: candidate.presetId } : {}),
-            providerId: candidate.providerId,
             codexStatus: localState.codexStatus,
             antigravityStatus: localState.antigravityStatus,
           });
@@ -1484,7 +1383,7 @@ export function createCompactModelSwitcherController(
             effortBadge,
             showSubId: false,
             source: "recent",
-            onClick: () => void candidate.onSelect(validRememberedEffort ?? ""),
+            onClick: () => void candidate.onSelect(entry.effort ?? ""),
           });
           dom.modelSwitcherList.appendChild(row);
         }
@@ -1503,8 +1402,7 @@ export function createCompactModelSwitcherController(
           viewMode = "all";
           highlightedIndex = -1;
           renderModelSwitcherList();
-          positionPopover();
-          dom.inpSwitcherSearch.focus();
+          dom.inpSwitcherSearch.focus({ preventScroll: true });
         });
         const allIdx = navButtons.length;
         navButtons.push(allModelsBtn);
@@ -1514,6 +1412,7 @@ export function createCompactModelSwitcherController(
         dom.modelSwitcherList.appendChild(allModelsBtn);
         return;
       }
+      dom.btnSwitcherRefresh.classList.remove("is-compact-hidden");
     }
 
     // Expanded View ("all") or Live Search View
@@ -1532,11 +1431,11 @@ export function createCompactModelSwitcherController(
         viewMode = "home";
         highlightedIndex = -1;
         renderModelSwitcherList();
-        positionPopover();
-        dom.inpSwitcherSearch.focus();
+        dom.inpSwitcherSearch.focus({ preventScroll: true });
       });
       backBar.appendChild(backBtn);
       dom.modelSwitcherList.appendChild(backBar);
+      navButtons.push(backBtn);
     }
 
     let totalShown = 0;
@@ -1582,6 +1481,7 @@ export function createCompactModelSwitcherController(
         const row = document.createElement("button");
         row.type = "button";
         row.className = "model-switcher-setup-row";
+        row.dataset.switcherAction = `configure:${preset.id}`;
         const nameSpan = document.createElement("span");
         nameSpan.textContent = preset.displayName;
         const hintSpan = document.createElement("span");
@@ -1621,39 +1521,7 @@ export function createCompactModelSwitcherController(
     for (const custom of getConnectedCustomLlmProvidersFrom(settingsState.aiSettings, localState.configuredProviders)) {
       void loadCustomLlmModels(custom, { forceRefresh: true });
     }
-    if (settingsState.aiSettings.codex.enabled) {
-      void desktop
-        .probeCodexStatus({ forceRefresh: true })
-        .then((st) => {
-          localState.codexStatus = st;
-          if (localState.modelSwitcherOpen) renderModelSwitcherList();
-          callbacks.updateAiFooterChrome();
-          syncTriggerPill();
-        })
-        .catch(() => {});
-    }
-    if (typeof desktop.probeClaudeCodeStatus === "function") {
-      void desktop
-        .probeClaudeCodeStatus({ forceRefresh: true })
-        .then((st) => {
-          localState.claudeStatus = st;
-          if (localState.modelSwitcherOpen) renderModelSwitcherList();
-          callbacks.updateAiFooterChrome();
-          syncTriggerPill();
-        })
-        .catch(() => {});
-    }
-    if (typeof desktop.probeAcpAgentStatus === "function") {
-      void desktop
-        .probeAcpAgentStatus({ agentId: "antigravity", forceRefresh: true })
-        .then((st) => {
-          localState.antigravityStatus = st;
-          if (localState.modelSwitcherOpen) renderModelSwitcherList();
-          callbacks.updateAiFooterChrome();
-          syncTriggerPill();
-        })
-        .catch(() => {});
-    }
+    refreshLocalModelSources(true);
     shell.showToast(t("ms.refreshingToast"));
   }
 

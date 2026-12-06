@@ -1,11 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { AiSettings } from "@pressmake/protocol";
+import { AiSettingsSchema, type AiSettings } from "@pressmake/protocol";
+import { createAiSettingsState, enqueueAiSettingsWrite, waitForAiSettingsWrites } from "../settings/ai-settings-sync.js";
 import type { SettingsLocalState, SettingsModalContext } from "../settings/types.js";
 import {
   computeModelSwitcherPosition,
   createCompactModelSwitcherController,
   formatCompactEffortLabel,
   loadRecentModels,
+  RECENT_MODELS_STORAGE_KEY,
   resolveActiveModelEffortSpec,
   resolveAntigravityModelEfforts,
   resolveByokModelEfforts,
@@ -63,6 +65,7 @@ class SafeDomNode {
   title = "";
   offsetWidth = 352;
   focused = false;
+  parentElement: SafeDomNode | null = null;
   readonly classList = new FakeClassList();
   readonly dataset: Record<string, string> = {};
   readonly style: Record<string, string> = {};
@@ -105,15 +108,17 @@ class SafeDomNode {
     return this.attrs.get(name) ?? null;
   }
   append(...nodes: SafeDomNode[]): void {
-    for (const n of nodes) this.children.push(n);
+    for (const node of nodes) this.appendChild(node);
   }
   appendChild(node: SafeDomNode): SafeDomNode {
+    node.parentElement = this;
     this.children.push(node);
     return node;
   }
   replaceChildren(...nodes: SafeDomNode[]): void {
+    for (const node of this.children) node.parentElement = null;
     this.children.length = 0;
-    for (const n of nodes) this.children.push(n);
+    this.append(...nodes);
   }
   addEventListener(type: string, fn: (ev: Record<string, unknown>) => void): void {
     const list = this.listeners.get(type) ?? [];
@@ -132,6 +137,7 @@ class SafeDomNode {
   }
   focus(): void {
     this.focused = true;
+    Object.assign(document, { activeElement: this });
   }
   scrollIntoView(): void {}
   getBoundingClientRect() {
@@ -140,6 +146,9 @@ class SafeDomNode {
   contains(node: unknown): boolean {
     if (node === this) return true;
     return this.children.some((c) => c.contains(node));
+  }
+  querySelectorAll<T extends SafeDomNode = SafeDomNode>(_selector: string): T[] {
+    return this.findAll((node) => node.tagName === "BUTTON" && !node.disabled) as T[];
   }
   querySelector<T extends SafeDomNode = SafeDomNode>(selector: string): T | null {
     if (selector.startsWith("#")) {
@@ -194,10 +203,18 @@ describe("model-switcher effort catalog & sanitization", () => {
     expect(resolveCodexModelEfforts("gpt-6.2-sol", codexStatus)).toEqual(["low", "medium", "high", "xhigh"]);
     expect(resolveCodexModelEfforts("gpt-6.2-astra", codexStatus)).toEqual(["medium", "high"]);
     expect(resolveCodexModelEfforts("gpt-4.1", null)).toEqual([]);
+    expect(resolveCodexModelEfforts("gpt-6.2-sol", { models: [
+      { id: "gpt-6.2-sol", reasoningEfforts: [] },
+    ] } as never)).toEqual([]);
+    expect(resolveCodexModelEfforts("gpt-6.2-astra", { models: [
+      { id: "gpt-6.2-astra", reasoningEfforts: ["high", "garbage", "  ", "high"] },
+    ] } as never)).toEqual(["high"]);
+    expect(resolveAntigravityModelEfforts("unknown-or-private-model", null)).toEqual([]);
 
     // Claude Code: strictly matches ClaudeCodeEffortSchema ("low" | "medium" | "high" | "max")
     expect(resolveClaudeCodeModelEfforts("claude-opus-4-6")).toEqual(["low", "medium", "high", "max"]);
     expect(resolveClaudeCodeModelEfforts("claude-3-5-haiku")).toEqual([]);
+    expect(resolveClaudeCodeModelEfforts("claude-haiku-4-5-20251001")).toEqual([]);
 
     // BYOK: mirrors inferFallbackModelCapabilities & respects catalogItem.reasoning === false
     expect(resolveByokModelEfforts("gemini-4-neon", { protocol: "google-generative-ai" })).toEqual([
@@ -213,6 +230,10 @@ describe("model-switcher effort catalog & sanitization", () => {
       "high",
     ]);
     expect(resolveByokModelEfforts("gpt-4.1", { protocol: "openai-responses" })).toEqual([]);
+    expect(resolveByokModelEfforts("gpt-5-pro", { protocol: "openai-responses" })).toEqual(["high"]);
+    expect(resolveByokModelEfforts("gpt-6.2-astra", { catalogItem: {
+      reasoning: true, thinkingLevels: ["medium", "high"],
+    } })).toEqual(["medium", "high"]);
     expect(resolveByokModelEfforts("deepseek-chat", { protocol: "openai-completions" })).toEqual([]);
     expect(resolveByokModelEfforts("deepseek-reasoner", { protocol: "openai-completions" })).toEqual([
       "low",
@@ -292,6 +313,16 @@ describe("recent models persistence", () => {
     expect(reloaded[0]).toMatchObject({ modelId: "model-3", effort: "low" });
     expect(reloaded).toHaveLength(5);
   });
+
+  it("ignores unreadable, corrupt and quota-limited storage", () => {
+    const storage = createMemoryStorage();
+    storage.setItem(RECENT_MODELS_STORAGE_KEY, "{invalid JSON");
+    expect(loadRecentModels(storage)).toEqual([]);
+    storage.setItem(RECENT_MODELS_STORAGE_KEY, JSON.stringify([null, { engine: "unknown", modelId: "bad" }]));
+    expect(loadRecentModels(storage)).toEqual([]);
+    expect(loadRecentModels({ ...storage, getItem: () => { throw new DOMException("Storage disabled"); } })).toEqual([]);
+    expect(() => saveRecentModels([], { ...storage, setItem: () => { throw new DOMException("Storage full", "QuotaExceededError"); } })).not.toThrow();
+  });
 });
 
 describe("createCompactModelSwitcherController DOM interactions (zero innerHTML)", () => {
@@ -302,6 +333,7 @@ describe("createCompactModelSwitcherController DOM interactions (zero innerHTML)
     (globalThis as unknown as { document: unknown }).document = {
       documentElement: { lang: "zh-CN" },
       activeElement: null,
+      addEventListener() {},
       createElement: (tag: string) => new SafeDomNode(tag),
       createElementNS: (_ns: string, tag: string) => new SafeDomNode(tag),
     };
@@ -318,8 +350,9 @@ describe("createCompactModelSwitcherController DOM interactions (zero innerHTML)
     (globalThis as unknown as { window: unknown }).window = prevWin;
   });
 
-  function buildControllerHarness() {
+  function buildControllerHarness(stored?: unknown[]) {
     const storage = createMemoryStorage();
+    if (stored) storage.setItem(RECENT_MODELS_STORAGE_KEY, JSON.stringify(stored));
     const btnComposerAi = new SafeDomNode("button");
     btnComposerAi.id = "btn-composer-ai";
     const vendorIcon = new SafeDomNode("span");
@@ -392,10 +425,10 @@ describe("createCompactModelSwitcherController DOM interactions (zero innerHTML)
 
     const savedLog: AiSettings[] = [];
     const desktop = {
-      saveAiSettings: vi.fn(async (next: AiSettings) => {
-        aiSettings = next;
-        savedLog.push(next);
-        return next;
+      saveAiSettings: vi.fn(async (next: Partial<AiSettings>) => {
+        aiSettings = AiSettingsSchema.parse({ ...aiSettings, ...structuredClone(next) });
+        savedLog.push(aiSettings);
+        return aiSettings;
       }),
       probeCodexStatus: vi.fn(async () => localState.codexStatus),
       probeClaudeCodeStatus: vi.fn(async () => null),
@@ -407,6 +440,9 @@ describe("createCompactModelSwitcherController DOM interactions (zero innerHTML)
       byokModelsByPreset: new Map(),
       customLlmModelsById: new Map(),
       configuredProviders: [],
+      codexProbeSequence: 0,
+      claudeProbeSequence: 0,
+      antigravityProbeSequence: 0,
       modelSwitcherOpen: false,
       modelSwitcherSearch: "",
       codexStatus: {
@@ -476,6 +512,7 @@ describe("createCompactModelSwitcherController DOM interactions (zero innerHTML)
       controller,
       storage,
       savedLog,
+      desktop,
       localState,
       getAiSettings: () => aiSettings,
       nodes: { btnComposerAi, modelName, modelEffort, popover, inpSearch, thinkingRow, thinkingPills, list },
@@ -493,15 +530,14 @@ describe("createCompactModelSwitcherController DOM interactions (zero innerHTML)
     // Open popover -> auto-focuses search, shows 4 segmented thinking buttons (低/中/高/极高)
     h.controller.openModelSwitcher();
     expect(h.nodes.inpSearch.focused).toBe(true);
-    expect(h.nodes.thinkingPills.children.map((b) => b.textContent)).toEqual(["低", "中", "高", "极高"]);
+    expect(h.nodes.thinkingPills.children.map((b) => b.textContent)).toEqual(["自动", "低", "中", "高", "极高"]);
     expect(h.nodes.list.textContent).toContain("最近");
     expect(h.nodes.list.textContent).toContain("全部模型");
 
     // Click thinking "中" -> persists immediately and updates pill
     const medBtn = h.nodes.thinkingPills.querySelector('[data-thinking-value="medium"]')!;
     medBtn.click();
-    await Promise.resolve();
-    await Promise.resolve();
+    await vi.waitFor(() => expect(h.nodes.modelEffort.textContent).toBe("中"));
     expect(h.getAiSettings().acp?.agents.antigravity?.effort).toBe("medium");
     expect(h.nodes.modelEffort.textContent).toBe("中");
 
@@ -511,8 +547,7 @@ describe("createCompactModelSwitcherController DOM interactions (zero innerHTML)
     expect(h.nodes.list.querySelector('[data-switcher-action="back"]')).not.toBeNull();
     const codexBtn = h.nodes.list.querySelector('[data-switcher-model="gpt-6.2-sol"]')!;
     codexBtn.click();
-    await Promise.resolve();
-    await Promise.resolve();
+    await vi.waitFor(() => expect(h.nodes.modelName.textContent).toBe("GPT-6.2-Sol"));
     expect(h.getAiSettings().activeEngine).toBe("codex-cli");
     expect(h.getAiSettings().codex.modelId).toBe("gpt-6.2-sol");
     expect(h.nodes.modelName.textContent).toBe("GPT-6.2-Sol");
@@ -525,8 +560,7 @@ describe("createCompactModelSwitcherController DOM interactions (zero innerHTML)
 
     // 1-click recall restores Antigravity + Gemini 4 Neon + medium effort!
     recentGemini.click();
-    await Promise.resolve();
-    await Promise.resolve();
+    await vi.waitFor(() => expect(h.nodes.modelName.textContent).toBe("Gemini 4 Neon"));
     expect(h.getAiSettings().activeEngine).toBe("acp-cli");
     expect(h.getAiSettings().acp?.agents.antigravity?.modelId).toBe("gemini-4-neon");
     expect(h.getAiSettings().acp?.agents.antigravity?.effort).toBe("medium");
@@ -539,8 +573,7 @@ describe("createCompactModelSwitcherController DOM interactions (zero innerHTML)
     const orchBtn = h.nodes.list.querySelector('[data-switcher-model="gemini-pro-orchestrator-neon"]')!;
     expect(orchBtn).not.toBeNull();
     orchBtn.click();
-    await Promise.resolve();
-    await Promise.resolve();
+    await vi.waitFor(() => expect(h.nodes.modelName.textContent).toBe("Orchestrator"));
     expect(h.getAiSettings().acp?.agents.antigravity?.modelId).toBe("gemini-pro-orchestrator-neon");
     expect(h.getAiSettings().acp?.agents.antigravity?.effort).toBeUndefined();
     expect(h.nodes.modelEffort.classList.contains("hidden")).toBe(true);
@@ -563,14 +596,82 @@ describe("createCompactModelSwitcherController DOM interactions (zero innerHTML)
 
     h.controller.openModelSwitcher();
     expect(h.nodes.inpSearch.placeholder).toBe("Search models");
-    expect(h.nodes.thinkingPills.children.map((b) => b.textContent)).toEqual(["Low", "Med", "High", "XHigh"]);
+    expect(h.nodes.thinkingPills.children.map((b) => b.textContent)).toEqual(["Auto", "Low", "Med", "High", "XHigh"]);
     expect(h.nodes.list.textContent).toContain("Recent");
     expect(h.nodes.list.textContent).toContain("All models");
 
     // ArrowDown twice -> lands on "All models", Enter expands All models view
     h.nodes.popover.dispatch("keydown", { key: "ArrowDown" });
     h.nodes.popover.dispatch("keydown", { key: "ArrowDown" });
-    h.nodes.popover.dispatch("keydown", { key: "Enter" });
+    const focused = document.activeElement as unknown as SafeDomNode;
+    expect(focused.dataset.switcherAction).toBe("all-models");
+    focused.click();
     expect(h.nodes.list.querySelector('[data-switcher-action="back"]')).not.toBeNull();
+  });
+
+  it("serializes rapid engine switches, keeps newer settings and omits removed models from recents", async () => {
+    const h = buildControllerHarness([{ engine: "codex-cli", providerId: "codex-cli", modelId: "removed", effort: "max" }]);
+    h.controller.openModelSwitcher();
+    expect(h.nodes.list.querySelector('[data-switcher-model="removed"]')).toBeNull();
+    const first = h.controller.quickSwitchCodexModel("gpt-6.2-sol", "Codex", "max");
+    const last = h.controller.quickSwitchAntigravityModel("gemini-pro-orchestrator-neon", "Orchestrator", "high");
+    await Promise.all([first, last]);
+    expect(h.savedLog).toHaveLength(2);
+    expect(h.savedLog[0]?.codex.reasoningEffort).toBe("xhigh");
+    expect(h.getAiSettings().activeEngine).toBe("acp-cli");
+    expect(h.getAiSettings().codex.reasoningEffort).toBe("xhigh");
+    expect(h.getAiSettings().acp?.agents.antigravity?.effort).toBeUndefined();
+  });
+
+  it("writes an explicit BYOK effort clear on both settings and provider profile", async () => {
+    const h = buildControllerHarness([{ engine: "pi-byok", providerId: "google", modelId: "gemini-4-neon", effort: "xhigh" }]);
+    const preset = {
+      id: "google", providerId: "google", displayName: "Google", defaultModelId: "gemini-4-neon",
+      suggestedModels: [], defaultBaseUrl: "https://generativelanguage.googleapis.com", defaultApiProtocol: "google-generative-ai", requiresBaseUrl: false,
+    } as const;
+    h.localState.configuredProviders = ["google"];
+    h.localState.byokPresets = [{ ...preset, suggestedModels: [] }];
+    const saved = h.getAiSettings();
+    saved.byok.providerProfiles = { google: { modelId: "gemini-4-neon", thinkingLevel: "xhigh" } };
+    const target = { id: "gemini-2.5-flash", name: "Gemini 2.5 Flash", providerId: "google", source: "live" } as const;
+    await h.controller.quickSwitchByokModel({ ...preset, suggestedModels: [] }, target, "max");
+    const final = AiSettingsSchema.parse(h.getAiSettings());
+    expect(final.byok).toMatchObject({ providerId: "google", modelId: target.id });
+    expect(final.byok.thinkingLevel).toBeUndefined();
+    expect(final.byok.providerProfiles?.google?.thinkingLevel).toBeUndefined();
+    expect(Object.hasOwn(h.desktop.saveAiSettings.mock.calls[0]![0].byok!, "thinkingLevel")).toBe(true);
+  });
+
+  it("persists only schema-valid Claude Code effort when recalling a stale cross-engine tier", async () => {
+    const h = buildControllerHarness();
+    await h.controller.quickSwitchClaudeCodeModel("claude-opus-4-6", "Opus", "xhigh");
+    expect(h.getAiSettings().claudeCode?.effort).toBe("max");
+    await h.controller.quickSwitchClaudeCodeModel("claude-haiku-4-5", "Haiku", "max");
+    expect(h.getAiSettings().claudeCode?.effort).toBeUndefined();
+    expect(h.nodes.modelEffort.classList.contains("hidden")).toBe(true);
+  });
+});
+
+describe("settings write and hydration order", () => {
+  it("lets a second save read the first and rejects a late Settings hydration result", async () => {
+    const initial = AiSettingsSchema.parse({});
+    const state = createAiSettingsState(initial);
+    let finishRead!: (settings: AiSettings) => void;
+    const beforeWrite = state.readAiSettings(() => new Promise((resolve) => { finishRead = resolve; }));
+    await vi.waitFor(() => expect(finishRead).toBeTypeOf("function"));
+    const first = enqueueAiSettingsWrite(state, async () => {
+      state.aiSettings = { ...state.aiSettings, activeEngine: "codex-cli" };
+    });
+    const second = enqueueAiSettingsWrite(state, async () => {
+      expect(state.aiSettings.activeEngine).toBe("codex-cli");
+      state.aiSettings = { ...state.aiSettings, codex: { ...initial.codex, modelId: "gpt-6.2-sol" } };
+    });
+    const duringWrite = state.readAiSettings(async () => state.aiSettings);
+    await waitForAiSettingsWrites(state);
+    finishRead(initial);
+    state.aiSettings = await beforeWrite;
+    expect(state.aiSettings.codex.modelId).toBe("gpt-6.2-sol");
+    expect((await duringWrite).activeEngine).toBe("codex-cli");
+    await Promise.all([first, second]);
   });
 });

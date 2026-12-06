@@ -1,21 +1,18 @@
-import type {
-  AcpDiscoveryStatus,
-  AiEngineMode,
-  AiSettings,
-  ByokApiProtocol,
-  ByokPresetId,
-  ByokThinkingLevel,
-  ClaudeCodeEffort,
-  CodexDiscoveryStatus,
+import {
+  ByokThinkingLevelSchema,
+  ClaudeCodeEffortSchema,
+  type AcpDiscoveryStatus,
+  type AiEngineMode,
+  type AiSettings,
+  type ByokApiProtocol,
+  type ByokPresetId,
+  type ByokThinkingLevel,
+  type ClaudeCodeEffort,
+  type CodexDiscoveryStatus,
 } from "@pressmake/protocol";
 import type { WorkbenchLocale } from "../i18n.js";
 import { FALLBACK_ANTIGRAVITY_MODELS } from "../settings/types.js";
 import type { ByokModelCatalogItem, ByokModelDiscoveryResult } from "../types.js";
-
-export interface ModelEffortOption {
-  value: string;
-  label: string;
-}
 
 export interface ResolvedModelEffortSpec {
   supported: boolean;
@@ -25,48 +22,51 @@ export interface ResolvedModelEffortSpec {
 
 const COMPACT_EFFORT_LABELS_ZH: Readonly<Record<string, string>> = {
   off: "关",
+  none: "关",
   minimal: "极低",
   low: "低",
   medium: "中",
   high: "高",
   xhigh: "极高",
   max: "极高",
+  ultra: "超高",
 };
 
 const COMPACT_EFFORT_LABELS_EN: Readonly<Record<string, string>> = {
   off: "Off",
+  none: "Off",
   minimal: "Min",
   low: "Low",
   medium: "Med",
   high: "High",
   xhigh: "XHigh",
   max: "Max",
+  ultra: "Ultra",
 };
 
-const VALID_BYOK_LEVELS = new Set<string>(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
-const VALID_CLAUDE_LEVELS = new Set<string>(["low", "medium", "high", "max"]);
+const CODEX_FALLBACK_MODEL = "gpt-6.2-sol";
+const CODEX_EFFORTS = new Set(["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]);
+
+function discoveredEfforts(levels: readonly string[]): string[] {
+  return [...new Set(levels.filter((level) => level.trim() === level && level.length > 0))];
+}
 
 export function formatCompactEffortLabel(effort: string | undefined, locale: WorkbenchLocale): string {
   const key = (effort ?? "").trim().toLowerCase();
   if (!key) return "";
   const map = locale === "en-US" ? COMPACT_EFFORT_LABELS_EN : COMPACT_EFFORT_LABELS_ZH;
-  return map[key] ?? effort!.trim();
+  return Object.hasOwn(map, key) ? map[key]! : effort!.trim();
 }
 
-export function sanitizeEffortForModel(
+export function sanitizeEffortForModel<T extends string>(
   candidate: string | undefined,
-  supportedLevels: readonly string[],
-): string | undefined {
+  supportedLevels: readonly T[],
+): T | undefined {
   const trimmed = candidate?.trim();
-  if (!trimmed || supportedLevels.length === 0) return undefined;
-  if (supportedLevels.includes(trimmed)) return trimmed;
+  if (!trimmed) return undefined;
   const lower = trimmed.toLowerCase();
-  const exactLower = supportedLevels.find((lvl) => lvl.toLowerCase() === lower);
-  if (exactLower) return exactLower;
-  // Translate between xhigh and max only when the target model explicitly supports the equivalent tier.
-  if (lower === "max" && supportedLevels.includes("xhigh")) return "xhigh";
-  if (lower === "xhigh" && supportedLevels.includes("max")) return "max";
-  return undefined;
+  return supportedLevels.find((level) => level.toLowerCase() === lower) ??
+    supportedLevels.find((level) => (lower === "max" && level === "xhigh") || (lower === "xhigh" && level === "max"));
 }
 
 export function resolveAntigravityModelEfforts(
@@ -76,17 +76,10 @@ export function resolveAntigravityModelEfforts(
   const targetId = (modelId ?? "").trim();
   const liveModels = antigravityStatus?.models ?? [];
   const liveMatch = liveModels.find((m) => m.id === targetId);
-  if (liveMatch && Array.isArray(liveMatch.reasoningEfforts)) {
-    return [...new Set(liveMatch.reasoningEfforts.filter(Boolean))];
-  }
+  if (liveMatch) return discoveredEfforts(liveMatch.reasoningEfforts);
+  if (liveModels.length) return [];
   const fallbackMatch = FALLBACK_ANTIGRAVITY_MODELS.find((m) => m.id === targetId);
-  if (fallbackMatch) {
-    return [...fallbackMatch.efforts];
-  }
-  if (/orchestrator/i.test(targetId)) {
-    return [];
-  }
-  return ["low", "medium", "high", "xhigh"];
+  return fallbackMatch ? [...fallbackMatch.efforts] : [];
 }
 
 export function resolveCodexModelEfforts(
@@ -95,21 +88,16 @@ export function resolveCodexModelEfforts(
 ): string[] {
   const targetId = (modelId ?? "").trim();
   const liveMatch = codexStatus?.models.find((m) => m.id === targetId);
-  if (liveMatch && Array.isArray(liveMatch.reasoningEfforts) && liveMatch.reasoningEfforts.length > 0) {
-    return [...new Set(liveMatch.reasoningEfforts.filter(Boolean))];
-  }
-  if (targetId && /^(?:gpt-4(?:o|\.1)|gpt-3\.5)/i.test(targetId)) {
-    return [];
-  }
-  return ["low", "medium", "high", "xhigh"];
+  if (liveMatch) return discoveredEfforts(liveMatch.reasoningEfforts).filter((level) => CODEX_EFFORTS.has(level));
+  if (codexStatus?.models.length) return [];
+  return targetId === CODEX_FALLBACK_MODEL ? ["low", "medium", "high", "xhigh"] : [];
 }
 
 export function resolveClaudeCodeModelEfforts(modelId: string | undefined): ClaudeCodeEffort[] {
-  const lower = (modelId ?? "").trim().toLowerCase();
-  if (/claude-3(?:-|\.)5?-haiku|claude-3-opus|claude-3-sonnet/.test(lower)) {
-    return [];
-  }
-  return ["low", "medium", "high", "max"];
+  const id = (modelId ?? "").trim().toLowerCase();
+  const supportsEffort = /^(?:opus|sonnet)(?:\[1m\])?$/.test(id) ||
+    /claude-(?:(?:opus|sonnet)-4[-.]6|opus-4[-.][78]|(?:opus|sonnet|fable)-5|haiku-5[-.]5)(?=[-.:@\[]|$)/.test(id);
+  return supportsEffort ? [...ClaudeCodeEffortSchema.options] : [];
 }
 
 /**
@@ -121,7 +109,7 @@ export function resolveByokModelEfforts(
   modelId: string | undefined,
   opts?: {
     protocol?: ByokApiProtocol;
-    catalogItem?: Pick<ByokModelCatalogItem, "reasoning"> | null;
+    catalogItem?: Pick<ByokModelCatalogItem, "reasoning" | "thinkingLevels"> | null;
   },
 ): ByokThinkingLevel[] {
   const id = (modelId ?? "").trim().toLowerCase();
@@ -129,6 +117,8 @@ export function resolveByokModelEfforts(
   if (opts?.catalogItem?.reasoning === false) {
     return [];
   }
+  const advertised = opts?.catalogItem?.thinkingLevels;
+  if (advertised) return ByokThinkingLevelSchema.options.filter((level) => advertised.includes(level));
 
   const proto = opts?.protocol;
   if (proto === "google-generative-ai" || /gemini|gemma-?4/.test(id)) {
@@ -158,15 +148,18 @@ export function resolveByokModelEfforts(
   }
 
   if (proto === "anthropic-messages" || /claude/.test(id)) {
-    if (/claude-(?:[5-9]|(?:opus|sonnet|haiku|fable)-(?:5|4-[6-9]))/.test(id)) {
-      return ["low", "medium", "high", "max"];
+    if (/claude-(?:opus-4[-.][78]|(?:opus|sonnet|fable|mythos)-5|haiku-5[-.]5)(?=[-.:@\[]|$)/.test(id)) {
+      return ["low", "medium", "high", "xhigh", "max"];
     }
-    if (/claude-(?:3-7|4|opus-4|sonnet-4|haiku-4-5)/.test(id) || opts?.catalogItem?.reasoning === true) {
+    if (/claude-(?:opus|sonnet)-4[-.]6/.test(id)) return ["low", "medium", "high", "max"];
+    if (/claude-opus-4[-.]5/.test(id) || (!/claude/.test(id) && opts?.catalogItem?.reasoning === true)) {
       return ["low", "medium", "high"];
     }
     return [];
   }
 
+  if (/(?:^|\/)gpt-[5-9](?:\.\d+)?-chat(?:-|$)/.test(id)) return [];
+  if (/(?:^|\/)(?:gpt-5-pro|o1-pro)(?:-|$)/.test(id)) return ["high"];
   if (/(?:^|\/)(?:gpt-[5-9]|o[134](?:$|[-.]))/.test(id)) {
     return ["low", "medium", "high", "xhigh"];
   }
@@ -174,7 +167,7 @@ export function resolveByokModelEfforts(
     return ["low", "medium", "high"];
   }
   if (/reasoning|thinking/.test(id) || opts?.catalogItem?.reasoning === true) {
-    return ["low", "medium", "high", "xhigh"];
+    return ["low", "medium", "high"];
   }
   return [];
 }
@@ -182,12 +175,10 @@ export function resolveByokModelEfforts(
 export function resolveSupportedEffortsForTarget(input: {
   engine: AiEngineMode;
   modelId: string;
-  presetId?: ByokPresetId;
-  providerId?: string;
   apiProtocol?: ByokApiProtocol;
   codexStatus?: CodexDiscoveryStatus | null;
   antigravityStatus?: AcpDiscoveryStatus | null;
-  byokCatalogItem?: Pick<ByokModelCatalogItem, "reasoning"> | null;
+  byokCatalogItem?: Pick<ByokModelCatalogItem, "reasoning" | "thinkingLevels"> | null;
 }): string[] {
   if (input.engine === "acp-cli") {
     return resolveAntigravityModelEfforts(input.modelId, input.antigravityStatus);
@@ -204,6 +195,25 @@ export function resolveSupportedEffortsForTarget(input: {
   });
 }
 
+export function resolveByokEffortsForSettings(
+  byok: Pick<AiSettings["byok"], "presetId" | "providerId" | "modelId" | "apiProtocol">,
+  catalogs: {
+    byokModelsByPreset?: ReadonlyMap<ByokPresetId, ByokModelDiscoveryResult>;
+    customLlmModelsById?: ReadonlyMap<string, ByokModelDiscoveryResult>;
+  },
+): ByokThinkingLevel[] {
+  const catalog = byok.presetId === "custom-openai" && byok.providerId !== byok.presetId
+    ? catalogs.customLlmModelsById?.get(byok.providerId)
+    : catalogs.byokModelsByPreset?.get(byok.presetId);
+  const catalogItem = catalog && catalog.providerId === byok.providerId
+    ? catalog.models.find((model) => model.id === byok.modelId)
+    : undefined;
+  return resolveByokModelEfforts(byok.modelId, {
+    ...(byok.apiProtocol ? { protocol: byok.apiProtocol } : {}),
+    catalogItem: catalogItem ?? null,
+  });
+}
+
 export function resolveActiveModelEffortSpec(input: {
   aiSettings: AiSettings;
   codexStatus?: CodexDiscoveryStatus | null;
@@ -215,38 +225,32 @@ export function resolveActiveModelEffortSpec(input: {
   const engine = aiSettings.activeEngine;
 
   if (engine === "acp-cli") {
+    if (aiSettings.acp?.activeAgentId && aiSettings.acp.activeAgentId !== "antigravity") {
+      return { supported: false, levels: [], current: "" };
+    }
     const ag = aiSettings.acp?.agents?.antigravity;
     const levels = resolveAntigravityModelEfforts(ag?.modelId ?? "", input.antigravityStatus);
-    const current = sanitizeEffortForModel(ag?.effort, levels) ?? "";
+    const current = ag?.effort && levels.includes(ag.effort) ? ag.effort : "";
     return { supported: levels.length > 0, levels, current };
   }
 
   if (engine === "codex-cli") {
     const levels = resolveCodexModelEfforts(aiSettings.codex.modelId ?? "", input.codexStatus);
-    const current = sanitizeEffortForModel(aiSettings.codex.reasoningEffort, levels) ?? "";
+    const effort = aiSettings.codex.reasoningEffort;
+    const current = effort && levels.includes(effort) ? effort : "";
     return { supported: levels.length > 0, levels, current };
   }
 
   if (engine === "claude-code") {
     const levels = resolveClaudeCodeModelEfforts(aiSettings.claudeCode?.modelId ?? "");
     const raw = aiSettings.claudeCode?.effort;
-    const current = raw && VALID_CLAUDE_LEVELS.has(raw) ? (sanitizeEffortForModel(raw, levels) ?? "") : "";
+    const current = raw && levels.includes(raw) ? raw : "";
     return { supported: levels.length > 0, levels, current };
   }
 
   const byok = aiSettings.byok;
-  const presetCatalog = input.byokModelsByPreset?.get(byok.presetId);
-  const customCatalog = input.customLlmModelsById?.get(byok.providerId);
-  const catalogItem =
-    presetCatalog?.models.find((m) => m.id === byok.modelId) ??
-    customCatalog?.models.find((m) => m.id === byok.modelId) ??
-    null;
-
-  const levels = resolveByokModelEfforts(byok.modelId, {
-    ...(byok.apiProtocol ? { protocol: byok.apiProtocol } : {}),
-    catalogItem,
-  });
+  const levels = resolveByokEffortsForSettings(byok, input);
   const raw = byok.thinkingLevel;
-  const current = raw && VALID_BYOK_LEVELS.has(raw) ? (sanitizeEffortForModel(raw, levels) ?? "") : "";
+  const current = raw && levels.includes(raw) ? raw : "";
   return { supported: levels.length > 0, levels, current };
 }

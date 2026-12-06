@@ -1,4 +1,4 @@
-import type { AiEngineMode, ByokPresetId } from "@pressmake/protocol";
+import { AiEngineModeSchema, ByokPresetIdSchema, type AiEngineMode, type ByokPresetId } from "@pressmake/protocol";
 
 export const RECENT_MODELS_STORAGE_KEY = "pressmake.modelSwitcher.recent.v1";
 export const MAX_RECENT_MODELS = 5;
@@ -18,8 +18,6 @@ export interface StorageLike {
   setItem(key: string, value: string): void;
 }
 
-const VALID_ENGINES = new Set<string>(["pi-byok", "codex-cli", "claude-code", "acp-cli"]);
-
 function getDefaultStorage(): StorageLike | null {
   try {
     if (typeof window !== "undefined" && window.localStorage) {
@@ -32,7 +30,7 @@ function getDefaultStorage(): StorageLike | null {
 }
 
 export function makeRecentModelKey(entry: Pick<RecentModelEntry, "engine" | "providerId" | "modelId">): string {
-  return `${entry.engine}::${entry.providerId}::${entry.modelId}`;
+  return JSON.stringify([entry.engine, entry.providerId.trim(), entry.modelId.trim()]);
 }
 
 export function loadRecentModels(storage?: StorageLike | null): RecentModelEntry[] {
@@ -48,9 +46,7 @@ export function loadRecentModels(storage?: StorageLike | null): RecentModelEntry
     for (const item of parsed) {
       if (!item || typeof item !== "object" || Array.isArray(item)) continue;
       const rec = item as Record<string, unknown>;
-      const engine = typeof rec.engine === "string" && VALID_ENGINES.has(rec.engine)
-        ? (rec.engine as AiEngineMode)
-        : null;
+      const engine = AiEngineModeSchema.safeParse(rec.engine).data;
       const providerId = typeof rec.providerId === "string" ? rec.providerId.trim() : "";
       const modelId = typeof rec.modelId === "string" ? rec.modelId.trim() : "";
       const displayName = typeof rec.displayName === "string" && rec.displayName.trim()
@@ -61,9 +57,7 @@ export function loadRecentModels(storage?: StorageLike | null): RecentModelEntry
       if (seen.has(key)) continue;
       seen.add(key);
       const effort = typeof rec.effort === "string" && rec.effort.trim() ? rec.effort.trim() : undefined;
-      const presetId = typeof rec.presetId === "string" && rec.presetId.trim()
-        ? (rec.presetId.trim() as ByokPresetId)
-        : undefined;
+      const presetId = ByokPresetIdSchema.safeParse(rec.presetId).data;
       const updatedAt = typeof rec.updatedAt === "number" && Number.isFinite(rec.updatedAt) ? rec.updatedAt : 0;
       out.push({
         engine,

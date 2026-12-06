@@ -58,6 +58,10 @@ class SafeElement {
   get className(): string {
     return this.classList.toString();
   }
+
+  get childElementCount(): number {
+    return this.children.length;
+  }
   set className(val: string) {
     this.classList.setFromString(val);
   }
@@ -101,6 +105,10 @@ class SafeElement {
     const list = this.listeners.get(type) ?? [];
     list.push(fn);
     this.listeners.set(type, list);
+  }
+  removeEventListener(): void {}
+  contains(node: unknown): boolean {
+    return node === this || this.children.some((child) => child.contains(node));
   }
   click(): void {
     if (this.disabled) return;
@@ -216,6 +224,13 @@ describe("version-history pure helpers", () => {
       768,
     );
     expect(offLeft.left).toBe(8);
+
+    const short = computeVersionPopoverPosition(
+      { left: 215, top: 78, right: 240, bottom: 106, width: 25, height: 28 }, 352, 245, 135,
+    );
+    expect(short.left).toBe(8);
+    expect(short.top + short.maxHeight).toBeLessThan(78);
+    expect(short.top).toBeGreaterThanOrEqual(8);
   });
 
   it("derives honest bilingual pill labels and keeps template draft clickable", () => {
@@ -340,7 +355,9 @@ describe("createVersionHistoryController DOM behavior (zero innerHTML)", () => {
     (globalThis as unknown as { document: unknown }).document = {
       createElement: (tag: string) => new SafeElement(tag),
       createElementNS: (_ns: string, tag: string) => new SafeElement(tag),
-      getElementById: () => null,
+      activeElement: null,
+      addEventListener() {},
+      removeEventListener() {},
     };
     (globalThis as unknown as { window: unknown }).window = {
       innerWidth: 1440,
@@ -410,11 +427,13 @@ describe("createVersionHistoryController DOM behavior (zero innerHTML)", () => {
       isBlankPreV1: () => false,
       isSyncPending: () => false,
       isWriteRunning: () => false,
+      isProjectSwitching: () => false,
       isInAbCompare: () => false,
       canSaveTemplateV1: () => false,
       getLastRollbackBadge: () => "",
       getLocale: () => i18n.getLocale(),
       t: i18n.t,
+      showToast: vi.fn(),
       onDiscardUnsavedDraft: vi.fn(async () => {}),
       onRollbackToRevision,
       onMountRevision: vi.fn(async () => {}),
@@ -446,7 +465,7 @@ describe("createVersionHistoryController DOM behavior (zero innerHTML)", () => {
     quickRb!.click();
     await Promise.resolve();
     expect(onRollbackToRevision).toHaveBeenCalledTimes(1);
-    expect(onRollbackToRevision).toHaveBeenCalledWith(2);
+    expect(onRollbackToRevision).toHaveBeenCalledWith(2, snap);
 
     resolveRollback();
     await Promise.resolve();
@@ -456,7 +475,8 @@ describe("createVersionHistoryController DOM behavior (zero innerHTML)", () => {
   it("allows opening template draft popover and offers Save as v1 action", async () => {
     const h = createHarness();
     const i18n = createWorkbenchI18n({ initialLocale: "zh-CN", storage: null });
-    const onSaveTemplateAsV1 = vi.fn(async () => {});
+    const onSaveTemplateAsV1 = vi.fn(async () => {}).mockRejectedValueOnce(new Error("disk unavailable"));
+    const showToast = vi.fn();
     const snap = makeSnapshot({ revisions: [], previewRev: null, skeletonId: "sunlit-cove" });
 
     const controller = createVersionHistoryController({
@@ -468,15 +488,17 @@ describe("createVersionHistoryController DOM behavior (zero innerHTML)", () => {
       rollbackLatencyBadge: h.rollbackLatencyBadge as unknown as HTMLElement,
       getSnapshot: () => snap,
       getMountedRevision: () => null,
-      hasUnsavedDraft: () => false,
+      hasUnsavedDraft: () => true,
       isBlankPreV1: () => false,
       isSyncPending: () => false,
       isWriteRunning: () => false,
+      isProjectSwitching: () => false,
       isInAbCompare: () => false,
       canSaveTemplateV1: () => true,
       getLastRollbackBadge: () => "",
       getLocale: () => i18n.getLocale(),
       t: i18n.t,
+      showToast,
       onDiscardUnsavedDraft: vi.fn(async () => {}),
       onRollbackToRevision: vi.fn(async () => {}),
       onMountRevision: vi.fn(async () => {}),
@@ -493,9 +515,62 @@ describe("createVersionHistoryController DOM behavior (zero innerHTML)", () => {
     const saveV1Btn = h.verPopover.querySelector('[data-ver-action="save-template-v1"]');
     expect(saveV1Btn).not.toBeNull();
     expect(saveV1Btn!.textContent).toContain("立即保存为 v1");
+    expect(h.verPopover.querySelector('[data-ver-action="discard-unsaved"]')).not.toBeNull();
     saveV1Btn!.click();
-    await Promise.resolve();
-    expect(onSaveTemplateAsV1).toHaveBeenCalledTimes(1);
+    await vi.waitFor(() => expect(showToast).toHaveBeenCalledWith(expect.stringContaining("disk unavailable")));
+    expect(controller.hasActionInFlight()).toBe(false);
+    controller.openPopover();
+    h.verPopover.querySelector('[data-ver-action="save-template-v1"]')!.click();
+    expect(onSaveTemplateAsV1).toHaveBeenCalledTimes(2);
+    controller.dispose();
+  });
+
+  it("closes for a different session and rejects a stale row even when the target revision exists there", () => {
+    const h = createHarness();
+    const i18n = createWorkbenchI18n({ initialLocale: "en-US", storage: null });
+    let snap = makeSnapshot({ revisions: [
+      { revision: 1, parentRevision: null, summary: "<v1>" },
+      { revision: 2, parentRevision: 1, summary: "Second version" },
+    ] });
+    const onRollbackToRevision = vi.fn(async () => {});
+    const controller = createVersionHistoryController({
+      verBtn: h.verBtn as unknown as HTMLButtonElement,
+      verBtnDot: h.verBtnDot as unknown as HTMLElement,
+      verBtnLabel: h.verBtnLabel as unknown as HTMLElement,
+      verPopover: h.verPopover as unknown as HTMLElement,
+      verList: h.verList as unknown as HTMLElement,
+      rollbackLatencyBadge: h.rollbackLatencyBadge as unknown as HTMLElement,
+      getSnapshot: () => snap,
+      getMountedRevision: () => snap.pointers.previewRev,
+      hasUnsavedDraft: () => false,
+      isBlankPreV1: () => false,
+      isSyncPending: () => false,
+      isWriteRunning: () => false,
+      isProjectSwitching: () => false,
+      isInAbCompare: () => false,
+      canSaveTemplateV1: () => false,
+      getLastRollbackBadge: () => "",
+      getLocale: () => i18n.getLocale(),
+      t: i18n.t,
+      showToast: vi.fn(),
+      onDiscardUnsavedDraft: vi.fn(async () => {}),
+      onRollbackToRevision,
+      onMountRevision: vi.fn(async () => {}),
+      onStartAbCompare: vi.fn(async () => {}),
+      onSaveTemplateAsV1: vi.fn(async () => {}),
+    });
+    controller.openPopover();
+    const stale = h.verPopover.querySelector('[data-ver-action="quick-rollback"]')!;
+    expect(h.verList.textContent).toContain("<v1>");
+    snap = { ...snap, projectSessionId: "sess-2" };
+    stale.click();
+    expect(onRollbackToRevision).not.toHaveBeenCalled();
+    controller.syncPill();
+    expect(controller.isOpen()).toBe(false);
+    expect(h.verBtn.getAttribute("aria-expanded")).toBe("false");
+    controller.openPopover();
+    stale.click();
+    expect(onRollbackToRevision).not.toHaveBeenCalled();
     controller.dispose();
   });
 });

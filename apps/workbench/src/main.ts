@@ -240,7 +240,13 @@ function startWorkbench(): void {
   const exporter = createExportPopover(context, () => studioUx.shareFeedbackPanel.generateShareBundle("lan_qr"));
   const stream = createStreamView(context);
   const turns = createTurnController(context);
-  const settings = createSettingsModal(context);
+  const settings = createSettingsModal({
+    dom, stage, state, shell, uiMode, projects, preview, assets, turns,
+    desktop: {
+      ...desktop,
+      getAiSettings: () => settingsState.readAiSettings(() => desktop.getAiSettings()),
+    },
+  });
   const studioUx = createStudioUxCoordinator({
     desktop,
     creatorSession,
@@ -278,13 +284,15 @@ function startWorkbench(): void {
     getSnapshot: () => projectState.snapshot,
     getMountedRevision: () => {
       const currentPreview = stage.getCurrentPreview();
-      return currentPreview ? currentPreview.revision : (projectState.snapshot?.pointers.previewRev ?? null);
+      return currentPreview && currentPreview.projectSessionId === projectState.snapshot?.projectSessionId
+        ? currentPreview.revision : (projectState.snapshot?.pointers.previewRev ?? null);
     },
     hasUnsavedDraft: () =>
-      !stage.getAbState()?.active && (tuningState.dirtyKeys.size > 0 || creatorSession.hasEntityOverlayChanges()),
+      !stage.getAbState()?.active && (tuningState.dirtyKeys.size > 0 || creatorSession.hasDirtyDraft()),
     isBlankPreV1: () => isBlankUninitializedProject(projectState.snapshot),
     isSyncPending: () => isSyncPendingSnapshot(projectState.snapshot),
     isWriteRunning: () => isAnyWriteRunning() || shortcutRollbackInFlight,
+    isProjectSwitching: () => projectState.projectSwitching,
     isInAbCompare: () => Boolean(stage.getAbState()?.active),
     canSaveTemplateV1: () => {
       const snap = projectState.snapshot;
@@ -293,51 +301,47 @@ function startWorkbench(): void {
           snap.revisions.length === 0 &&
           snap.project.skeletonId !== "blank" &&
           snap.project.engineId !== "godot-4" &&
-          !snap.busyByOtherProcess &&
-          (typeof desktop.ensureV1Bootstrapped === "function" ||
-            typeof desktop.createCreatorCheckpoint === "function"),
+          typeof desktop.ensureV1Bootstrapped === "function",
       );
     },
     getLastRollbackBadge: () => revisions.getLastRollbackBadge(),
     getLocale: () => settings.getLocale(),
     t: (key, params) => settings.t(key, params),
-    onDiscardUnsavedDraft: async () => {
-      if (tuningState.dirtyKeys.size > 0) {
+    showToast,
+    onDiscardUnsavedDraft: async (snap) => {
+      if (!creatorSession.isSupported()) {
         await tuning.handleResetDraft();
+        return;
       }
-      if (creatorSession.hasEntityOverlayChanges() && creatorSession.canUndoDraft()) {
-        let steps = 0;
-        while (creatorSession.hasEntityOverlayChanges() && creatorSession.canUndoDraft() && steps < 32) {
-          const out = await creatorSession.undo();
-          if (!out.ok) break;
-          steps++;
-        }
-        if (steps > 0) {
-          showToast(settings.getLocale() === "en-US" ? "Discarded unsaved live edits" : "已撤回未保存的实时改动");
-        }
+      const result = await creatorSession.discardDraft(snap);
+      if (!isCurrentWorkspaceRevision(snap)) return;
+      if (!result.ok) throw new Error(result.reason);
+      if (stage.getCurrentPreview()) {
+        await preview.mountPreviewRevision({ projectSessionId: snap.projectSessionId, captureFreeze: true });
       }
-      updateStatusChrome();
+      if (isCurrentWorkspaceRevision(snap)) {
+        showToast(settings.t("ver.pop.unsavedDiscarded"));
+      }
     },
-    onRollbackToRevision: async (targetRevision) => {
-      const snap = projectState.snapshot;
-      const prevRev = snap?.pointers.previewRev ?? null;
-      const curRecord = prevRev !== null ? snap?.revisions.find((r) => r.revision === prevRev) : undefined;
+    onRollbackToRevision: async (targetRevision, snap) => {
+      const prevRev = snap.pointers.previewRev;
+      const curRecord = snap.revisions.find((r) => r.revision === prevRev);
       if (curRecord?.parentRevision === targetRevision && prevRev !== null) {
         await handleShortcutUndoRevision();
         return;
       }
       await tuning.handleRollback(targetRevision);
     },
-    onMountRevision: async (targetRevision) => {
-      await preview.mountPreviewRevision({ revision: targetRevision, captureFreeze: true });
+    onMountRevision: async (targetRevision, snap) => {
+      await preview.mountPreviewRevision({ projectSessionId: snap.projectSessionId, revision: targetRevision, captureFreeze: true });
     },
     onStartAbCompare: async (revA, revB) => {
       await preview.startAbCompare(revA, revB);
     },
-    onSaveTemplateAsV1: async () => {
-      const snap = projectState.snapshot;
-      if (!snap) return;
-      const hasDirty = tuningState.dirtyKeys.size > 0 || creatorSession.hasEntityOverlayChanges();
+    onSaveTemplateAsV1: async (snap) => {
+      await creatorSession.flushPendingEdits();
+      if (!isCurrentWorkspaceRevision(snap)) return;
+      const hasDirty = tuningState.dirtyKeys.size > 0 || creatorSession.hasDirtyDraft();
       if (hasDirty) {
         await tuning.handleSaveTuning();
       } else {
@@ -350,7 +354,7 @@ function startWorkbench(): void {
       dom.exportPopover.classList.remove("open");
     },
   });
-  revisions.setVersionPopoverRenderer(() => versionHistory.renderPopover());
+  revisions.setVersionPopover(versionHistory);
   const communityPlayerModal = createCloudCommunityPlayerModal({
     backdrop: dom.cloudCommunityPlayerModal,
     bridge: desktop,
@@ -1162,9 +1166,6 @@ function startWorkbench(): void {
     });
     document.addEventListener("click", (e) => {
       const target = e.target as Node | null;
-      if (target && !dom.verPopover.contains(target) && !dom.verBtn.contains(target)) {
-        versionHistory.closePopover();
-      }
       if (target && !dom.bridgePopover.contains(target) && !dom.bridgeIcon.contains(target)) {
         dom.bridgePopover.classList.remove("open");
       }
@@ -1230,6 +1231,7 @@ function startWorkbench(): void {
       versionHistory.dispose();
     });
     document.addEventListener("keydown", (ev) => {
+      if (ev.isComposing) return;
       if (ev.key === "Escape") {
         if (ev.defaultPrevented) return;
         // Priority 1: Topmost open foreground modal -> close and return focus to its trigger
@@ -1271,16 +1273,6 @@ function startWorkbench(): void {
           ev.stopImmediatePropagation();
           skills.closeSkillMentionPopover();
           dom.composerInput.focus();
-          return;
-        }
-        if (!dom.modelSwitcherPopover.classList.contains("hidden")) {
-          ev.preventDefault();
-          // Let settings-modal.ts listener sync its internal modelSwitcherOpen flag, then restore focus.
-          queueMicrotask(() => {
-            dom.modelSwitcherPopover.classList.add("hidden");
-            dom.btnComposerAi.classList.remove("open");
-            dom.btnComposerAi.focus();
-          });
           return;
         }
         const popoverLayers: ReadonlyArray<readonly [HTMLElement | null, () => void]> = [
@@ -1359,6 +1351,7 @@ function startWorkbench(): void {
       // Cmd/Ctrl + , : Open Settings
       if (mod && !ev.altKey && !ev.shiftKey && ev.key === ",") {
         ev.preventDefault();
+        versionHistory.closePopover();
         if (!dom.aiSettingsModal.classList.contains("open")) {
           closeShortcutsHelpModal();
           if (!hasOpenModal({ ignoreShortcutsHelp: true })) {
@@ -1454,7 +1447,7 @@ function startWorkbench(): void {
           ev.preventDefault();
           return;
         }
-        if (hasOpenModal()) return;
+        if (hasOpenModal() || versionHistory.hasActionInFlight()) return;
         if (isUndo) {
           if (
             creatorSession.canUndoDraft() &&

@@ -547,6 +547,61 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
     expect(await store.listConfiguredProviders()).toEqual([]);
   });
 
+  it("promotes an edited template directly to verified v1 and durably discards a later draft", async () => {
+    const host = new StudioHost({ playtest: makePassingPlaytestExecutor() });
+    const projectDir = path.join(tmpRoot, "template-draft-v1");
+    try {
+      let project = await host.createProject({
+        targetDir: projectDir, name: "Template draft", skeletonId: "sunlit-cove", autoBootstrapV1: false,
+      });
+      const ids = () => ({ projectId: project.project.projectId, projectSessionId: project.projectSessionId });
+      const editTurnRate = async (operationId: string, turnRate: number) => {
+        const before = await host.getCreatorSessionState(ids());
+        const result = await host.dispatchEditCommand({ ...ids(), command: {
+          operationId, projectSessionEpoch: before.projectSessionEpoch, expectedDocumentRevision: before.documentRevision,
+          target: { kind: "param" }, patch: { turnRate }, source: "slider",
+        } });
+        expect(result.result.status).toBe("accepted");
+        return result.snapshot;
+      };
+      const firstDraft = await editTurnRate("edit-v1", 4.1);
+      const promoted = await host.createCreatorCheckpoint({
+        ...ids(), projectSessionEpoch: firstDraft.projectSessionEpoch, promoteToRevision: true,
+      });
+      expect(promoted, promoted.reason).toMatchObject({ ok: true, committedRevision: 1 });
+      const committed = await host.getProjectState();
+      expect(committed.config?.values.turnRate).toBe(4.1);
+      expect(committed.pointers.previewRev).toBe(1);
+      expect(committed.revisions.map((revision) => revision.revision)).toEqual([1]);
+
+      const secondDraft = await editTurnRate("edit-after-v1", 4.7);
+      const stale = await host.undoEditCommand({ ...ids(), projectSessionEpoch: secondDraft.projectSessionEpoch,
+        discardDraftAtRevision: secondDraft.documentRevision - 1 });
+      expect(stale.result.status).toBe("rejected");
+      expect(stale.snapshot.documentView.values.turnRate).toBe(4.7);
+
+      await host.closeProject();
+      project = await host.openProject({ projectDir, autoBootstrapV1: false });
+      const savedPointers = project.pointers;
+      const reopened = await host.getCreatorSessionState(ids());
+      expect(reopened.documentView.values.turnRate).toBe(4.7);
+      const discarded = await host.undoEditCommand({ ...ids(), projectSessionEpoch: reopened.projectSessionEpoch,
+        discardDraftAtRevision: reopened.documentRevision });
+      expect(discarded.result.status).toBe("accepted");
+      expect(discarded.snapshot).toMatchObject({ dirty: false, canUndo: false, documentView: { values: { turnRate: 4.1 } } });
+      expect((await host.getProjectState()).pointers).toMatchObject({
+        previewRev: savedPointers.previewRev, casVersion: savedPointers.casVersion,
+        publishedRev: savedPointers.publishedRev,
+      });
+
+      await host.closeProject();
+      project = await host.openProject({ projectDir, autoBootstrapV1: false });
+      expect(await host.getCreatorSessionState(ids())).toMatchObject({ dirty: false, documentView: { values: { turnRate: 4.1 } } });
+    } finally {
+      await host.closeProject();
+    }
+  });
+
   it("runs zero-key v1 bootstrap, desktop-preview CSP server, tuning save, local user-upload adopt, rollback, ZIP export, cancel, and repair detection", async () => {
     let gatePlaytest: (() => void) | null = null;
     let enteredPlaytest: (() => void) | null = null;

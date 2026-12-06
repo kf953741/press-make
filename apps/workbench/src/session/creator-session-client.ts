@@ -555,6 +555,34 @@ export class CreatorSessionClient {
       ? this.undoLocked() : Promise.resolve({ ok: false, reason: "Project session changed" }));
   }
 
+  discardDraft(project: StudioProjectSnapshot): Promise<ClientDispatchEditOutcome> {
+    const epoch = this.snapshot?.projectSessionEpoch;
+    return this.serialize(async () => {
+      const current = this.snapshot;
+      const active = this.opts.getProjectSnapshot();
+      if (!this.opts.desktop.undoEditCommand || !current || !this.isCurrent(project) ||
+          current.projectSessionId !== project.projectSessionId || current.projectSessionEpoch !== epoch ||
+          active?.pointers.casVersion !== project.pointers.casVersion) {
+        return { ok: false, reason: "Draft session changed" };
+      }
+      const response = await this.opts.desktop.undoEditCommand({
+        projectId: project.project.projectId,
+        projectSessionId: project.projectSessionId,
+        projectSessionEpoch: current.projectSessionEpoch,
+        discardDraftAtRevision: current.documentRevision,
+      });
+      if (!this.isCurrent(project, current.projectSessionEpoch) || response.snapshot.projectSessionId !== project.projectSessionId ||
+          response.snapshot.projectSessionEpoch !== current.projectSessionEpoch) {
+        return { ok: false, reason: "Draft session changed" };
+      }
+      this.setSnapshot(response.snapshot);
+      return {
+        ok: response.result.status === "accepted",
+        ...(response.result.reason ? { reason: response.result.reason } : {}),
+      };
+    });
+  }
+
   private async undoLocked(): Promise<ClientDispatchEditOutcome> {
     const projectSnap = this.opts.getProjectSnapshot();
     if (this.opts.canEdit?.() === false) return { ok: false, reason: "Editing is currently read-only" };

@@ -577,16 +577,17 @@ export class StudioHost {
       submitTuningSave: (req) => this.submitTuningSave(req),
       promoteDocumentToRevision: async ({ ctx, session, documentRevision, tuningPatch, editableDocument, turnToken }) => {
         const proj = ctx.ledger.getProject(ctx.project.projectId);
-        if (!proj || proj.pointers.previewRev === null) {
-          throw new Error("Cannot promote revision before initial v1 exists");
-        }
-        const expectedRevision = proj.pointers.previewRev;
+        if (!proj) throw new Error("Project missing from ledger");
+        const expectedRevision = proj.pointers.previewRev ?? 0;
         return this.trackProjectWrite(ctx, turnToken, async (abortController) => {
-          const revision = ctx.ledger.getRevision(ctx.project.projectId, expectedRevision);
-          if (!revision) throw new Error("Cannot resolve source for checkpoint promotion");
+          const baselineSourceRev = expectedRevision > 0
+            ? ctx.ledger.getRevision(ctx.project.projectId, expectedRevision)?.sourceRev
+            : ctx.ledger.getProjectSyncState(ctx.project.projectId)?.baselineSourceRev ??
+              (await ctx.store.snapshotSource(ctx.canonicalWorkspaceDir, abortController.signal)).sourceRev;
+          if (!baselineSourceRev) throw new Error("Cannot resolve source for checkpoint promotion");
           const { applyVerifiedAssets } = await preparePromotedAssetSlotSync({
             ctx,
-            baselineSourceRev: revision.sourceRev,
+            baselineSourceRev,
             slots: editableDocument?.assetSlots ?? [],
             mediaContext: this.activeMediaContext,
           });

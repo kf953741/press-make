@@ -1088,6 +1088,7 @@ export const UndoEditCommandRequestSchema = z
   .object({
     ...ProjectSessionFields,
     projectSessionEpoch: SafeNonNegativeIntSchema.optional(),
+    discardDraftAtRevision: SafeNonNegativeIntSchema.optional(),
   })
   .strict();
 export type UndoEditCommandRequest = z.input<typeof UndoEditCommandRequestSchema>;

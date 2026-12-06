@@ -1256,14 +1256,26 @@ describe("Workbench Phase 2/3 Studio UX — Real Chromium Regression", () => {
     expect(await verPop.locator("#ver-list .pop-row.current").textContent()).toContain("当前");
 
     // Resize keeps popover clamped and anchored
-    await page.setViewportSize({ width: 960, height: 720 });
+    await page.setViewportSize({ width: 340, height: 205 });
     const resizedBox = await verPop.boundingBox();
     expect(resizedBox).not.toBeNull();
     expect(resizedBox!.x).toBeGreaterThanOrEqual(8);
-    expect(resizedBox!.x + resizedBox!.width).toBeLessThanOrEqual(960 - 8 + 1);
+    expect(resizedBox!.x + resizedBox!.width).toBeLessThanOrEqual(340 - 8 + 1);
+    expect(resizedBox!.y + resizedBox!.height).toBeLessThanOrEqual(205 - 8 + 1);
+    expect(await verPop.evaluate((el) => el.style.right)).toBe("auto");
+    await page.setViewportSize({ width: 960, height: 720 });
 
-    // Click 1-click rollback -> calls submitRollback(2) and updates label to v2
-    await verPop.locator('[data-ver-action="quick-rollback"]').click();
+    // Leaving the popover for the composer preserves the text field's undo shortcut.
+    await page.locator("#composer-input").focus();
+    await verPop.waitFor({ state: "hidden" });
+    await page.keyboard.press("Meta+z");
+    expect(await page.evaluate(() => (window as unknown as { verUxQa: { calls: { rollbacks: number[] } } }).verUxQa.calls.rollbacks)).toEqual([]);
+
+    // The trigger's arrow key enters the version actions, and Enter performs 1-click rollback.
+    await verBtn.focus();
+    await page.keyboard.press("ArrowDown");
+    expect(await page.evaluate(() => (document.activeElement as HTMLElement).dataset.verAction)).toBe("quick-rollback");
+    await page.keyboard.press("Enter");
     await expect.poll(() => page.evaluate(() => (window as unknown as { verUxQa: { calls: { rollbacks: number[] } } }).verUxQa.calls.rollbacks)).toEqual([2]);
     await expect.poll(() => page.locator("#verBtnLabel").textContent()).toBe("v2");
 
@@ -1353,11 +1365,19 @@ describe("Workbench Phase 2/3 Studio UX — Real Chromium Regression", () => {
         },
       };
       const savedHistory: Record<string, unknown>[] = [];
+      const submittedWithSettings: Record<string, unknown>[] = [];
+      let openBlankProject = false;
+      let holdSave: Promise<void> | undefined;
+      let releaseSave: (() => void) | undefined;
 
       Object.assign(window, {
         msQa: {
           getSettings: () => settings,
           savedHistory,
+          submittedWithSettings,
+          openBlankProject: () => { openBlankProject = true; },
+          deferNextSave: () => { holdSave = new Promise((resolve) => { releaseSave = resolve; }); },
+          releaseSave: () => releaseSave?.(),
         },
         pressmakeDesktop: {
           onStudioEvent: () => () => {},
@@ -1365,7 +1385,10 @@ describe("Workbench Phase 2/3 Studio UX — Real Chromium Regression", () => {
           setWindowTheme: async ({ theme }: { theme: string }) => ({ ok: true, theme }),
           getAiSettings: async () => settings,
           saveAiSettings: async (next: Record<string, unknown>) => {
-            settings = JSON.parse(JSON.stringify(next));
+            const wait = holdSave;
+            holdSave = undefined;
+            if (wait) await wait;
+            settings = { ...settings, ...structuredClone(next) };
             savedHistory.push(settings);
             return settings;
           },
@@ -1446,7 +1469,20 @@ describe("Workbench Phase 2/3 Studio UX — Real Chromium Regression", () => {
           listEngineCatalog: async () => [],
           listManagedProjects: async () => [],
           getProjectStorageStats: async () => null,
-          getProjectState: async () => null,
+          getProjectState: async () => openBlankProject ? {
+            projectSessionId: "model-switcher-blank",
+            project: { projectId: "model-switcher-blank-project", name: "Blank draft", engineId: "phaser-2d", skeletonId: "blank" },
+            workspaceDir: "/fixture/blank-draft", pointers: { previewRev: null, casVersion: 1 },
+            syncState: { syncedCasVersion: 1, pendingSyncSourceRev: null },
+            bootstrapState: "uninitialized", config: null, constraints: null, assetsManifest: null, preview: null,
+            revisions: [], busyByOtherProcess: false, needsRepair: false, activeTurn: null,
+          } : null,
+          getChatHistory: async () => ({ revision: 0, items: [] }),
+          listProjectSkills: async () => [],
+          submitAgentTurn: async () => {
+            submittedWithSettings.push(structuredClone(settings));
+            return { attemptId: "fixture-model-turn", committed: false, keptRevision: null, errorCode: "CANCELLED" };
+          },
         },
       });
     });
@@ -1476,7 +1512,7 @@ describe("Workbench Phase 2/3 Studio UX — Real Chromium Regression", () => {
 
     // Row 2 segmented thinking pills match Antigravity Gemini 4 Neon efforts (低 | 中 | 高 | 极高)
     const thinkingPills = page.locator("#model-switcher-thinking-pills button");
-    expect(await thinkingPills.allTextContents()).toEqual(["低", "中", "高", "极高"]);
+    expect(await thinkingPills.allTextContents()).toEqual(["自动", "低", "中", "高", "极高"]);
     expect(await page.locator('#model-switcher-thinking-pills button[data-thinking-value="xhigh"]').getAttribute("aria-checked")).toBe("true");
 
     // 3. Switch thinking depth to 中 -> immediately persists & updates pill
@@ -1519,6 +1555,8 @@ describe("Workbench Phase 2/3 Studio UX — Real Chromium Regression", () => {
     // 7. Esc closes popover
     await page.keyboard.press("Escape");
     await popover.waitFor({ state: "hidden" });
+    expect(await page.evaluate(() => document.activeElement?.id)).toBe("btn-composer-ai");
+    expect(await pill.getAttribute("aria-expanded")).toBe("false");
 
     // 8. Gear icon closes popover and opens Settings modal; changing model/effort in Settings syncs back to pill!
     await pill.click();
@@ -1547,6 +1585,47 @@ describe("Workbench Phase 2/3 Studio UX — Real Chromium Regression", () => {
     expect(await popover.textContent()).toContain("Recent");
     expect(await popover.textContent()).toContain("All models");
     expect(await popover.textContent()).not.toContain("ms.");
+
+    // Immediately opening Settings after a delayed quick switch hydrates the committed model.
+    type ModelQaWindow = typeof window & {
+      msQa: {
+        deferNextSave(): void;
+        releaseSave(): void;
+        openBlankProject(): void;
+        submittedWithSettings: Record<string, unknown>[];
+      };
+      __PM_WORKBENCH_TEST__: { syncFromHost(): Promise<unknown> };
+    };
+    await page.evaluate(() => (window as ModelQaWindow).msQa.deferNextSave());
+    await popover.locator('[data-switcher-source="recent"][data-switcher-model="gpt-6.2-sol"]').click();
+    await page.keyboard.press("Meta+,");
+    expect(await settingsModal.isVisible()).toBe(false);
+    await page.evaluate(() => (window as ModelQaWindow).msQa.releaseSave());
+    await settingsModal.waitFor({ state: "visible" });
+    await expect.poll(() => page.locator("#composer-model-name").textContent()).toBe("GPT-6.2-Sol");
+    await settingsModal.locator('[data-overview-engine="codex-cli"]').click();
+    await expect.poll(() => page.locator("#sel-codex-effort").inputValue()).toBe("xhigh");
+    await page.locator("#btn-ai-save-apply").click();
+    await settingsModal.waitFor({ state: "hidden" });
+
+    // Send during a delayed effort save, using the normal composer entry point.
+    await page.evaluate(async () => {
+      const fixture = window as ModelQaWindow;
+      fixture.msQa.openBlankProject();
+      await fixture.__PM_WORKBENCH_TEST__.syncFromHost();
+      fixture.msQa.deferNextSave();
+    });
+    await pill.click();
+    await popover.locator('[data-thinking-value="low"]').click();
+    const composer = page.locator("#composer-input");
+    await composer.fill("Add a clear tutorial introducing the movement controls to the player.");
+    await composer.press("Enter");
+    expect(await page.evaluate(() => (window as ModelQaWindow).msQa.submittedWithSettings)).toEqual([]);
+    await page.evaluate(() => (window as ModelQaWindow).msQa.releaseSave());
+    await expect.poll(() => page.evaluate(() => (window as ModelQaWindow).msQa.submittedWithSettings[0])).toMatchObject({
+      activeEngine: "codex-cli", codex: { modelId: "gpt-6.2-sol", reasoningEffort: "low" },
+    });
+    expect(await page.locator("#composer-model-effort").textContent()).toBe("Low");
 
     expect(pageErrors).toEqual([]);
     expect(consoleErrors).toEqual([]);
