@@ -9,6 +9,7 @@
 import {
   CLOUD_API_ROUTES,
   CLOUD_LIMITS,
+  normalizeCloudFeedSort,
   type CloudCommunityFeedSnapshot,
   type CloudFeedQuery,
   type CloudFeedResponse,
@@ -17,8 +18,10 @@ import {
 import type { CfCache } from "../cf-types.js";
 import {
   decodeReleaseFeedCursor,
+  isCursorCompatibleWithSort,
   mapReleaseRowToFeedCard,
   type CloudD1Repo,
+  type ReleaseFeedCursor,
 } from "../storage/d1-repo.js";
 import { purgeFeedEdgeCaches, type CloudR2Store } from "../storage/r2-store.js";
 
@@ -55,9 +58,11 @@ export async function rebuildCommunityFeedSnapshot(params: {
   const { rows, nextCursor } = await params.repo.queryPublicFeed(
     {
       limit: CLOUD_LIMITS.defaultFeedPageSize,
-      sort: "newest",
+      sort: "latest",
+      range: "all",
     },
     null,
+    { now: params.now },
   );
 
   const snapshot: CloudCommunityFeedSnapshot = {
@@ -119,25 +124,40 @@ export async function queryCommunityFeed(params: {
   readonly cache: CfCache | null;
   readonly origins: NormalizedCloudOriginConfig;
   readonly now: Date;
+  readonly viewerUserId?: string;
 }): Promise<
   | { readonly ok: true; readonly data: CloudFeedResponse }
   | { readonly ok: false; readonly message: string }
 > {
-  const { query } = params;
+  const { query, viewerUserId } = params;
+  const normalizedSort = normalizeCloudFeedSort(query.sort);
   const isDefaultFirstPage =
+    normalizedSort === "latest" &&
+    (!query.range || query.range === "all") &&
+    !query.mine &&
     !query.cursor &&
     !query.engineId &&
     !query.tag &&
     !query.q &&
-    query.sort === "newest" &&
     query.limit === CLOUD_LIMITS.defaultFeedPageSize;
 
   if (isDefaultFirstPage) {
     const loaded = await loadOrBuildFeedSnapshot(params);
+    let items = loaded.snapshot.items;
+    if (viewerUserId && items.length > 0) {
+      const likedIds = await params.repo.getViewerLikedReleaseIds(
+        viewerUserId,
+        items.map((item) => item.releaseId),
+      );
+      items = items.map((item) => ({
+        ...item,
+        viewerHasLiked: likedIds.has(item.releaseId),
+      }));
+    }
     return {
       ok: true,
       data: {
-        items: loaded.snapshot.items,
+        items,
         nextCursor: loaded.snapshot.nextCursor,
         generatedAt: loaded.snapshot.generatedAt,
         source: loaded.source,
@@ -145,19 +165,41 @@ export async function queryCommunityFeed(params: {
     };
   }
 
-  let decodedCursor = null;
+  if (query.mine && !viewerUserId) {
+    return { ok: false, message: "Authentication required" };
+  }
+
+  let decodedCursor: ReleaseFeedCursor | null = null;
   if (query.cursor) {
     decodedCursor = decodeReleaseFeedCursor(query.cursor);
-    if (!decodedCursor || (query.sort === "featured") !== (decodedCursor.f !== undefined)) {
+    if (!decodedCursor || !isCursorCompatibleWithSort(decodedCursor, query.sort)) {
       return { ok: false, message: "Malformed pagination cursor" };
     }
   }
 
-  const { rows, nextCursor } = await params.repo.queryPublicFeed(query, decodedCursor);
+  const { rows, nextCursor } = await params.repo.queryPublicFeed(query, decodedCursor, {
+    now: params.now,
+    ...(query.mine && viewerUserId ? { authorId: viewerUserId } : {}),
+  });
+
+  const likedIds =
+    viewerUserId && rows.length > 0
+      ? await params.repo.getViewerLikedReleaseIds(
+          viewerUserId,
+          rows.map((row) => row.release_id),
+        )
+      : null;
+
   return {
     ok: true,
     data: {
-      items: rows.map((row) => mapReleaseRowToFeedCard(row, params.origins)),
+      items: rows.map((row) =>
+        mapReleaseRowToFeedCard(
+          row,
+          params.origins,
+          likedIds ? { viewerHasLiked: likedIds.has(row.release_id) } : undefined,
+        ),
+      ),
       nextCursor,
       generatedAt: params.now.toISOString(),
       source: "d1",

@@ -5,14 +5,18 @@
  */
 
 import {
+  CLOUD_LIMITS,
   buildPortalCoverUrl,
   buildPortalPlayUrl,
   buildSandboxOrigin,
+  getCloudFeedTimeRangeCutoffIso,
+  normalizeCloudFeedSort,
   type CloudAuthIntent,
   type CloudAuthProvider,
   type CloudCommunityReleaseCard,
   type CloudCoverExtension,
   type CloudFeedQuery,
+  type CloudFeedSort,
   type CloudModerationAction,
   type CloudModerationAuditLogEntry,
   type CloudPublishManifestFile,
@@ -60,6 +64,8 @@ export interface ReleaseFeedCursor {
   readonly p: string;
   readonly id: string;
   readonly f?: number;
+  readonly v?: number;
+  readonly l?: number;
 }
 
 export interface TimestampIdCursor {
@@ -80,14 +86,52 @@ export function decodeReleaseFeedCursor(raw: string): ReleaseFeedCursor | null {
     if (parsed.f !== undefined && (typeof parsed.f !== "number" || !Number.isInteger(parsed.f))) {
       return null;
     }
+    if (
+      parsed.v !== undefined &&
+      (typeof parsed.v !== "number" || !Number.isInteger(parsed.v) || parsed.v < 0)
+    ) {
+      return null;
+    }
+    if (
+      parsed.l !== undefined &&
+      (typeof parsed.l !== "number" || !Number.isInteger(parsed.l) || parsed.l < 0)
+    ) {
+      return null;
+    }
+    const sortKeyCount =
+      (parsed.f !== undefined ? 1 : 0) +
+      (parsed.v !== undefined ? 1 : 0) +
+      (parsed.l !== undefined ? 1 : 0);
+    if (sortKeyCount > 1) {
+      return null;
+    }
     return {
       p: parsed.p,
       id: parsed.id,
       ...(parsed.f !== undefined ? { f: parsed.f } : {}),
+      ...(parsed.v !== undefined ? { v: parsed.v } : {}),
+      ...(parsed.l !== undefined ? { l: parsed.l } : {}),
     };
   } catch {
     return null;
   }
+}
+
+export function isCursorCompatibleWithSort(
+  cursor: ReleaseFeedCursor,
+  sort: CloudFeedSort,
+): boolean {
+  const normalized = normalizeCloudFeedSort(sort);
+  if (normalized === "views") {
+    return cursor.v !== undefined && cursor.f === undefined && cursor.l === undefined;
+  }
+  if (normalized === "likes") {
+    return cursor.l !== undefined && cursor.f === undefined && cursor.v === undefined;
+  }
+  if (normalized === "featured") {
+    return cursor.f !== undefined && cursor.v === undefined && cursor.l === undefined;
+  }
+  return cursor.f === undefined && cursor.v === undefined && cursor.l === undefined;
 }
 
 export function encodeTimestampIdCursor(cursor: TimestampIdCursor): string {
@@ -250,6 +294,8 @@ export interface DbReleaseWithAuthorRow {
   readonly visibility: CloudVisibility;
   readonly status: CloudReleaseStatus;
   readonly featured_rank: number;
+  readonly view_count: number;
+  readonly like_count: number;
   readonly entry: string;
   readonly total_bytes: number;
   readonly file_count: number;
@@ -313,9 +359,14 @@ interface AuditLogWrite {
   readonly nowIso: string;
 }
 
+export interface MapReleaseEngagementOptions {
+  readonly viewerHasLiked?: boolean;
+}
+
 export function mapReleaseRowToPublished(
   row: DbReleaseWithAuthorRow,
   origins: NormalizedCloudOriginConfig,
+  options?: MapReleaseEngagementOptions,
 ): CloudPublishedRelease {
   const coverUrl = row.cover_extension
     ? buildPortalCoverUrl(row.release_id, row.cover_extension, origins)
@@ -346,6 +397,10 @@ export function mapReleaseRowToPublished(
       displayName: row.author_display_name,
       ...(row.author_avatar_url !== null ? { avatarUrl: row.author_avatar_url } : {}),
     },
+    ...(row.author_avatar_url !== null ? { authorAvatarUrl: row.author_avatar_url } : {}),
+    viewCount: row.view_count,
+    likeCount: row.like_count,
+    ...(options?.viewerHasLiked !== undefined ? { viewerHasLiked: options.viewerHasLiked } : {}),
     publishedAt: row.published_at,
     updatedAt: row.updated_at,
   };
@@ -354,6 +409,7 @@ export function mapReleaseRowToPublished(
 export function mapReleaseRowToFeedCard(
   row: DbReleaseWithAuthorRow,
   origins: NormalizedCloudOriginConfig,
+  options?: MapReleaseEngagementOptions,
 ): CloudCommunityReleaseCard {
   const coverUrl = row.cover_extension
     ? buildPortalCoverUrl(row.release_id, row.cover_extension, origins)
@@ -373,6 +429,10 @@ export function mapReleaseRowToFeedCard(
       displayName: row.author_display_name,
       ...(row.author_avatar_url !== null ? { avatarUrl: row.author_avatar_url } : {}),
     },
+    ...(row.author_avatar_url !== null ? { authorAvatarUrl: row.author_avatar_url } : {}),
+    viewCount: row.view_count,
+    likeCount: row.like_count,
+    ...(options?.viewerHasLiked !== undefined ? { viewerHasLiked: options.viewerHasLiked } : {}),
     publishedAt: row.published_at,
   };
 }
@@ -384,6 +444,7 @@ export function mapReleaseRowToFeedCard(
 const RELEASE_SELECT_COLUMNS = `
   r.release_id, r.author_id, r.title, r.description, r.tags_json,
   r.engine_id, r.serving_profile, r.visibility, r.status, r.featured_rank,
+  r.view_count, r.like_count,
   r.entry, r.total_bytes, r.file_count, r.artifact_digest_hex, r.requires_wasm_eval,
   r.cover_extension, r.cover_bytes, r.assets_purged,
   r.parent_release_id, r.project_key, r.revision_number,
@@ -831,6 +892,57 @@ export class CloudD1Repo {
       .bind(scopeKey, metric, windowKey)
       .first<{ value: number }>();
     return row?.value ?? 0;
+  }
+
+  public async consumeHourlyRateLimit(params: {
+    readonly checks: readonly {
+      readonly scopeKey: string;
+      readonly metric: string;
+      readonly limit: number;
+    }[];
+    readonly windowKey: string;
+    readonly nowIso: string;
+  }): Promise<boolean> {
+    if (params.checks.length === 0) return true;
+    const [first, ...rest] = params.checks;
+    const predicates = params.checks.map(
+      () =>
+        "COALESCE((SELECT value FROM quota_counters WHERE scope_key = ? AND metric = ? AND window_key = ?), 0) < ?",
+    );
+    const stmts: D1PreparedStatement[] = [
+      this.db
+        .prepare(
+          `INSERT INTO quota_counters (scope_key, metric, window_key, value, updated_at)
+           SELECT ?, ?, ?, 1, ?
+           WHERE ${predicates.join(" AND ")}
+           ON CONFLICT(scope_key, metric, window_key)
+           DO UPDATE SET value = value + 1, updated_at = excluded.updated_at`,
+        )
+        .bind(
+          first!.scopeKey,
+          first!.metric,
+          params.windowKey,
+          params.nowIso,
+          ...params.checks.flatMap((c) => [c.scopeKey, c.metric, params.windowKey, c.limit]),
+        ),
+    ];
+
+    for (const check of rest) {
+      stmts.push(
+        this.db
+          .prepare(
+            `INSERT INTO quota_counters (scope_key, metric, window_key, value, updated_at)
+             SELECT ?, ?, ?, 1, ?
+             WHERE changes() = 1
+             ON CONFLICT(scope_key, metric, window_key)
+             DO UPDATE SET value = value + 1, updated_at = excluded.updated_at`,
+          )
+          .bind(check.scopeKey, check.metric, params.windowKey, params.nowIso),
+      );
+    }
+
+    const [primary] = await this.db.batch(stmts);
+    return (primary?.meta.changes ?? 0) === 1;
   }
 
   public async getAccountStorageUsage(
@@ -1341,9 +1453,32 @@ export class CloudD1Repo {
   public async queryPublicFeed(
     query: CloudFeedQuery,
     decodedCursor: ReleaseFeedCursor | null,
+    options?: {
+      readonly now?: Date;
+      readonly authorId?: string;
+    },
   ): Promise<{ readonly rows: DbReleaseWithAuthorRow[]; readonly nextCursor: string | null }> {
-    const conditions: string[] = ["r.status = 'active'", "r.visibility = 'public'"];
+    const conditions: string[] = ["r.status = 'active'"];
     const bindings: unknown[] = [];
+
+    if (query.mine) {
+      if (!options?.authorId) {
+        throw new Error("authorId is required when querying mine feed");
+      }
+      conditions.push("r.author_id = ?");
+      bindings.push(options.authorId);
+    } else if (options?.authorId) {
+      conditions.push("r.author_id = ?");
+      bindings.push(options.authorId);
+    } else {
+      conditions.push("r.visibility = 'public'");
+    }
+
+    const cutoffIso = getCloudFeedTimeRangeCutoffIso(query.range, options?.now ?? new Date());
+    if (cutoffIso !== null) {
+      conditions.push("r.published_at >= ?");
+      bindings.push(cutoffIso);
+    }
 
     if (query.engineId) {
       conditions.push("r.engine_id = ?");
@@ -1360,21 +1495,22 @@ export class CloudD1Repo {
     if (query.q) {
       const pattern = `%${escapeSqlLike(query.q.toLowerCase())}%`;
       conditions.push(
-        "(r.title_lower LIKE ? ESCAPE '\\' OR r.description_lower LIKE ? ESCAPE '\\')",
+        "(r.title_lower LIKE ? ESCAPE '\\' OR r.description_lower LIKE ? ESCAPE '\\' OR LOWER(u.handle) LIKE ? ESCAPE '\\' OR LOWER(u.display_name) LIKE ? ESCAPE '\\')",
       );
-      bindings.push(pattern, pattern);
+      bindings.push(pattern, pattern, pattern, pattern);
     }
 
+    const normalizedSort = normalizeCloudFeedSort(query.sort);
     if (decodedCursor) {
-      if (query.sort === "featured" && decodedCursor.f !== undefined) {
-        conditions.push(
-          "(r.featured_rank, r.published_at, r.release_id) < (?, ?, ?)",
-        );
-        bindings.push(
-          decodedCursor.f,
-          decodedCursor.p,
-          decodedCursor.id,
-        );
+      if (normalizedSort === "views" && decodedCursor.v !== undefined) {
+        conditions.push("(r.view_count, r.published_at, r.release_id) < (?, ?, ?)");
+        bindings.push(decodedCursor.v, decodedCursor.p, decodedCursor.id);
+      } else if (normalizedSort === "likes" && decodedCursor.l !== undefined) {
+        conditions.push("(r.like_count, r.published_at, r.release_id) < (?, ?, ?)");
+        bindings.push(decodedCursor.l, decodedCursor.p, decodedCursor.id);
+      } else if (normalizedSort === "featured" && decodedCursor.f !== undefined) {
+        conditions.push("(r.featured_rank, r.published_at, r.release_id) < (?, ?, ?)");
+        bindings.push(decodedCursor.f, decodedCursor.p, decodedCursor.id);
       } else {
         conditions.push("(r.published_at, r.release_id) < (?, ?)");
         bindings.push(decodedCursor.p, decodedCursor.id);
@@ -1382,9 +1518,13 @@ export class CloudD1Repo {
     }
 
     const orderBy =
-      query.sort === "featured"
-        ? "r.featured_rank DESC, r.published_at DESC, r.release_id DESC"
-        : "r.published_at DESC, r.release_id DESC";
+      normalizedSort === "views"
+        ? "r.view_count DESC, r.published_at DESC, r.release_id DESC"
+        : normalizedSort === "likes"
+          ? "r.like_count DESC, r.published_at DESC, r.release_id DESC"
+          : normalizedSort === "featured"
+            ? "r.featured_rank DESC, r.published_at DESC, r.release_id DESC"
+            : "r.published_at DESC, r.release_id DESC";
 
     const sql = `
       SELECT ${RELEASE_SELECT_COLUMNS}
@@ -1405,11 +1545,148 @@ export class CloudD1Repo {
         ? encodeReleaseFeedCursor({
             p: last.published_at,
             id: last.release_id,
-            ...(query.sort === "featured" ? { f: last.featured_rank } : {}),
+            ...(normalizedSort === "views"
+              ? { v: last.view_count }
+              : normalizedSort === "likes"
+                ? { l: last.like_count }
+                : normalizedSort === "featured"
+                  ? { f: last.featured_rank }
+                  : {}),
           })
         : null;
 
     return { rows, nextCursor };
+  }
+
+  // --------------------------------------------------------------------------
+  // Engagement (Likes & Deduplicated Views)
+  // --------------------------------------------------------------------------
+
+  public async getViewerLikedReleaseIds(
+    userId: string,
+    releaseIds: readonly string[],
+  ): Promise<Set<string>> {
+    const uniqueIds = Array.from(new Set(releaseIds));
+    if (uniqueIds.length === 0) return new Set();
+    const placeholders = uniqueIds.map(() => "?").join(", ");
+    const res = await this.db
+      .prepare(
+        `SELECT release_id FROM release_likes WHERE user_id = ? AND release_id IN (${placeholders})`,
+      )
+      .bind(userId, ...uniqueIds)
+      .all<{ release_id: string }>();
+    return new Set(res.results.map((r) => r.release_id));
+  }
+
+  public async addReleaseLike(params: {
+    readonly releaseId: string;
+    readonly userId: string;
+    readonly nowIso: string;
+  }): Promise<{ readonly active: boolean; readonly changed: boolean; readonly likeCount: number }> {
+    const [inserted, , rowRes] = await this.db.batch([
+      this.db
+        .prepare(
+          `INSERT OR IGNORE INTO release_likes (release_id, user_id, created_at)
+           SELECT ?, ?, ?
+           WHERE EXISTS (SELECT 1 FROM releases WHERE release_id = ? AND status = 'active')`,
+        )
+        .bind(params.releaseId, params.userId, params.nowIso, params.releaseId),
+      this.db
+        .prepare(
+          `UPDATE releases
+           SET like_count = like_count + 1
+           WHERE release_id = ? AND status = 'active' AND changes() = 1`,
+        )
+        .bind(params.releaseId),
+      this.db
+        .prepare("SELECT status, like_count FROM releases WHERE release_id = ?")
+        .bind(params.releaseId),
+    ]);
+    const row = rowRes?.results?.[0] as { status: CloudReleaseStatus; like_count: number } | undefined;
+    if (!row || row.status !== "active") {
+      return { active: false, changed: false, likeCount: row?.like_count ?? 0 };
+    }
+    return {
+      active: true,
+      changed: (inserted?.meta.changes ?? 0) === 1,
+      likeCount: row.like_count,
+    };
+  }
+
+  public async removeReleaseLike(params: {
+    readonly releaseId: string;
+    readonly userId: string;
+  }): Promise<{ readonly active: boolean; readonly changed: boolean; readonly likeCount: number }> {
+    const [deleted, , rowRes] = await this.db.batch([
+      this.db
+        .prepare(
+          `DELETE FROM release_likes
+           WHERE release_id = ? AND user_id = ?
+             AND EXISTS (SELECT 1 FROM releases WHERE release_id = ? AND status = 'active')`,
+        )
+        .bind(params.releaseId, params.userId, params.releaseId),
+      this.db
+        .prepare(
+          `UPDATE releases
+           SET like_count = MAX(0, like_count - 1)
+           WHERE release_id = ? AND status = 'active' AND changes() = 1`,
+        )
+        .bind(params.releaseId),
+      this.db
+        .prepare("SELECT status, like_count FROM releases WHERE release_id = ?")
+        .bind(params.releaseId),
+    ]);
+    const row = rowRes?.results?.[0] as { status: CloudReleaseStatus; like_count: number } | undefined;
+    if (!row || row.status !== "active") {
+      return { active: false, changed: false, likeCount: row?.like_count ?? 0 };
+    }
+    return {
+      active: true,
+      changed: (deleted?.meta.changes ?? 0) === 1,
+      likeCount: row.like_count,
+    };
+  }
+
+  public async recordReleaseViewIfFresh(params: {
+    readonly releaseId: string;
+    readonly viewerHash: string;
+    readonly windowBucket: number;
+    readonly nowIso: string;
+  }): Promise<{ readonly active: boolean; readonly counted: boolean; readonly viewCount: number }> {
+    const [inserted, , rowRes] = await this.db.batch([
+      this.db
+        .prepare(
+          `INSERT OR IGNORE INTO release_view_dedupe (release_id, viewer_hash, window_bucket, created_at)
+           SELECT ?, ?, ?, ?
+           WHERE EXISTS (SELECT 1 FROM releases WHERE release_id = ? AND status = 'active')`,
+        )
+        .bind(
+          params.releaseId,
+          params.viewerHash,
+          params.windowBucket,
+          params.nowIso,
+          params.releaseId,
+        ),
+      this.db
+        .prepare(
+          `UPDATE releases
+           SET view_count = view_count + 1
+           WHERE release_id = ? AND status = 'active' AND changes() = 1`,
+        )
+        .bind(params.releaseId),
+      this.db
+        .prepare("SELECT status, view_count FROM releases WHERE release_id = ?")
+        .bind(params.releaseId),
+    ]);
+    const row = rowRes?.results?.[0] as { status: CloudReleaseStatus; view_count: number } | undefined;
+    if (!row || row.status !== "active") {
+      return { active: false, counted: false, viewCount: row?.view_count ?? 0 };
+    }
+    return {
+      active: true,
+      counted: (inserted?.meta.changes ?? 0) === 1,
+      viewCount: row.view_count,
+    };
   }
 
   public async listAuthorReleases(params: {
@@ -1650,11 +1927,16 @@ export class CloudD1Repo {
   // --------------------------------------------------------------------------
 
   public async purgeExpiredEphemeralRecords(cutoffIso: string): Promise<void> {
+    const cutoffMs = Date.parse(cutoffIso);
+    const bucketCutoff = Number.isFinite(cutoffMs)
+      ? Math.floor(cutoffMs / (CLOUD_LIMITS.viewDedupeWindowSeconds * 1000))
+      : 0;
     await this.db.batch([
       this.db.prepare("DELETE FROM sessions WHERE expires_at < ?").bind(cutoffIso),
       this.db.prepare("DELETE FROM oauth_states WHERE expires_at < ?").bind(cutoffIso),
       this.db.prepare("DELETE FROM email_otps WHERE expires_at < ?").bind(cutoffIso),
       this.db.prepare("DELETE FROM desktop_auth_codes WHERE expires_at < ?").bind(cutoffIso),
+      this.db.prepare("DELETE FROM release_view_dedupe WHERE window_bucket < ?").bind(bucketCutoff),
     ]);
   }
 }

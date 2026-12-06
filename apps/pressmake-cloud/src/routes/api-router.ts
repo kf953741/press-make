@@ -17,10 +17,21 @@ import {
 } from "@pressmake/cloud-contract";
 import { handleEmailRequestOtp, handleEmailVerifyOtp } from "../auth/email-otp.js";
 import { handleGitHubOAuthCallback, handleGitHubOAuthStart } from "../auth/github-oauth.js";
-import { extractBearerToken, handleAuthLogout, handleAuthMe, handleDesktopExchange } from "../auth/session.js";
+import {
+  authenticateRequest,
+  extractBearerToken,
+  handleAuthLogout,
+  handleAuthMe,
+  handleDesktopExchange,
+} from "../auth/session.js";
 import { parseCookieHeader } from "../auth/pkce.js";
 import type { CloudRuntimeDeps, CloudWorkerEnv, ResolvedCloudConfig } from "../env.js";
 import { jsonFail, jsonFailFromPayload, jsonOk } from "../http-utils.js";
+import {
+  handleLikeRelease,
+  handleRecordReleaseView,
+  handleUnlikeRelease,
+} from "../services/engagement-service.js";
 import { queryCommunityFeed } from "../services/feed-service.js";
 import {
   handleAdminListAuditLogs,
@@ -161,12 +172,31 @@ export async function handleApiRequest(params: {
       cursor: sp.get("cursor") ?? undefined,
       limit: sp.get("limit") ?? undefined,
       engine: sp.get("engine") ?? undefined,
+      engineId: sp.get("engineId") ?? undefined,
       tag: sp.get("tag") ?? undefined,
       q: sp.get("q") ?? undefined,
       sort: sp.get("sort") ?? undefined,
+      range: sp.get("range") ?? undefined,
+      mine: sp.get("mine") ?? undefined,
     };
     const validated = validateFeedQuery(rawQuery);
     if (!validated.ok) return jsonFailFromPayload(validated.error);
+
+    const auth = await authenticateRequest(request, repo, now.toISOString());
+    if (validated.value.mine) {
+      if (auth.kind === "suspended") {
+        return jsonFail("ACCOUNT_SUSPENDED", "This account has been suspended");
+      }
+      if (auth.kind !== "authenticated") {
+        return jsonFail(
+          auth.hadBearer || auth.hadCookie ? "SESSION_EXPIRED" : "UNAUTHORIZED",
+          auth.hadBearer || auth.hadCookie
+            ? "Session is invalid or expired; please sign in again"
+            : "Authentication required to view your games",
+        );
+      }
+    }
+    const viewerUserId = auth.kind === "authenticated" ? auth.session.user.id : undefined;
 
     const feedRes = await queryCommunityFeed({
       query: validated.value,
@@ -175,6 +205,7 @@ export async function handleApiRequest(params: {
       cache: deps.cache,
       origins: config.origins,
       now,
+      ...(viewerUserId !== undefined ? { viewerUserId } : {}),
     });
     if (!feedRes.ok) {
       return jsonFail("INVALID_REQUEST", feedRes.message);
@@ -186,7 +217,7 @@ export async function handleApiRequest(params: {
     return handleListMyReleases({ request, config, deps, repo });
   }
 
-  // 5. Releases (Detail, Author Update/Unpublish, Reports)
+  // 5. Releases (Detail, Author Update/Unpublish, Engagement, Reports)
   const releasesPrefix = "/api/v1/releases/";
   if (pathname.startsWith(releasesPrefix)) {
     const rest = pathname.slice(releasesPrefix.length);
@@ -195,7 +226,7 @@ export async function handleApiRequest(params: {
       const releaseId = decodePathSegment(rest);
       if (releaseId) {
         if (method === "GET") {
-          return handleGetReleasePlay({ releaseId, config, repo });
+          return handleGetReleasePlay({ request, releaseId, config, repo, now });
         }
         if (method === "PATCH") {
           return handleUpdateAuthorRelease({ request, releaseId, config, deps, repo, r2 });
@@ -207,6 +238,15 @@ export async function handleApiRequest(params: {
     } else {
       const releaseId = decodePathSegment(rest.slice(0, slashIdx));
       const action = rest.slice(slashIdx + 1);
+      if (releaseId && action === "like" && method === "POST") {
+        return handleLikeRelease({ request, releaseId, config, deps, repo });
+      }
+      if (releaseId && action === "like" && method === "DELETE") {
+        return handleUnlikeRelease({ request, releaseId, config, deps, repo });
+      }
+      if (releaseId && action === "view" && method === "POST") {
+        return handleRecordReleaseView({ request, releaseId, config, deps, repo });
+      }
       if (releaseId && action === "reports" && method === "POST") {
         return handleSubmitReleaseReport({ request, releaseId, env, config, deps, repo, r2 });
       }
@@ -258,11 +298,13 @@ export async function handleApiRequest(params: {
 }
 
 async function handleGetReleasePlay(params: {
+  readonly request: Request;
   readonly releaseId: string;
   readonly config: ResolvedCloudConfig;
   readonly repo: CloudD1Repo;
+  readonly now: Date;
 }): Promise<Response> {
-  const { releaseId, config, repo } = params;
+  const { request, releaseId, config, repo, now } = params;
   if (!isValidReleaseId(releaseId)) {
     return jsonFail("RELEASE_NOT_FOUND", "Release not found");
   }
@@ -293,7 +335,18 @@ async function handleGetReleasePlay(params: {
     });
   }
 
-  const release = mapReleaseRowToPublished(row, config.origins);
+  const auth = await authenticateRequest(request, repo, now.toISOString());
+  let viewerHasLiked: boolean | undefined;
+  if (auth.kind === "authenticated") {
+    const likedIds = await repo.getViewerLikedReleaseIds(auth.session.user.id, [row.release_id]);
+    viewerHasLiked = likedIds.has(row.release_id);
+  }
+
+  const release = mapReleaseRowToPublished(
+    row,
+    config.origins,
+    viewerHasLiked !== undefined ? { viewerHasLiked } : undefined,
+  );
   const noindex = shouldNoIndexPortalRelease(release.visibility);
   const iframe = buildGameIframeAttributes({
     releaseId: release.releaseId,

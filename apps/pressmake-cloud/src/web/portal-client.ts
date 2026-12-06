@@ -11,11 +11,28 @@ export const PORTAL_CLIENT_JS = `(function () {
     return (root || document).querySelector(sel);
   }
 
+  function qsa(sel, root) {
+    return Array.prototype.slice.call((root || document).querySelectorAll(sel));
+  }
+
   function showStatus(el, msg, isError) {
     if (!el) return;
     el.textContent = msg;
     el.dataset.state = isError ? "error" : "ok";
     el.hidden = false;
+  }
+
+  var toastTimer = null;
+  function showToast(msg, isError) {
+    var toast = document.getElementById("pm-toast");
+    if (!toast) return;
+    toast.textContent = msg;
+    toast.dataset.state = isError ? "error" : "ok";
+    toast.hidden = false;
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(function () {
+      toast.hidden = true;
+    }, 3200);
   }
 
   // 1. Copy buttons (play links & manual one-time desktop auth codes)
@@ -31,12 +48,131 @@ export const PORTAL_CLIENT_JS = `(function () {
     if (!text || !navigator.clipboard) return;
     var original = btn.textContent;
     navigator.clipboard.writeText(text).then(function () {
-      btn.textContent = "Copied!";
+      btn.textContent = "已复制!";
       setTimeout(function () { btn.textContent = original; }, 1600);
     }).catch(function () {});
   });
 
-  // 2. Fullscreen toggle on /g/{releaseId}
+  // 2. Auto-submit time range dropdown on gallery filter bar
+  qsa("[data-auto-submit='true']").forEach(function (selectEl) {
+    selectEl.addEventListener("change", function () {
+      var form = selectEl.form || (selectEl.closest ? selectEl.closest("form") : null);
+      if (form && form.submit) form.submit();
+    });
+  });
+
+  // 3. Logout button
+  document.addEventListener("click", function (ev) {
+    var logoutBtn = ev.target && ev.target.closest ? ev.target.closest("[data-logout-btn]") : null;
+    if (!logoutBtn) return;
+    logoutBtn.disabled = true;
+    fetch("/api/v1/auth/logout", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "content-type": "application/json" }
+    })
+      .then(function () { window.location.assign("/"); })
+      .catch(function () { logoutBtn.disabled = false; });
+  });
+
+  // 4. One-click Like / Unlike toggle on gallery cards & /g/{releaseId}
+  function applyLikeState(releaseId, liked, count) {
+    qsa("[data-like-release-id]").forEach(function (btn) {
+      if (btn.getAttribute("data-like-release-id") !== releaseId) return;
+      btn.setAttribute("data-liked", liked ? "true" : "false");
+      btn.setAttribute("data-like-count", String(count));
+      btn.setAttribute("aria-pressed", liked ? "true" : "false");
+      if (liked) {
+        btn.classList.add("is-liked");
+      } else {
+        btn.classList.remove("is-liked");
+      }
+      var iconEl = qs(".pm-like-icon", btn);
+      var countEl = qs(".pm-like-count", btn);
+      if (iconEl) iconEl.textContent = liked ? "\\u2665" : "\\u2661";
+      if (countEl) countEl.textContent = String(count);
+    });
+  }
+
+  document.addEventListener("click", function (ev) {
+    var btn = ev.target && ev.target.closest ? ev.target.closest("[data-like-release-id]") : null;
+    if (!btn) return;
+    ev.preventDefault();
+    ev.stopPropagation();
+    if (btn.getAttribute("data-pending") === "true") return;
+
+    var releaseId = btn.getAttribute("data-like-release-id");
+    if (!releaseId) return;
+    var currentlyLiked = btn.getAttribute("data-liked") === "true";
+    var method = currentlyLiked ? "DELETE" : "POST";
+
+    btn.setAttribute("data-pending", "true");
+    fetch("/api/v1/releases/" + encodeURIComponent(releaseId) + "/like", {
+      method: method,
+      credentials: "same-origin",
+      headers: { "content-type": "application/json" },
+      body: "{}"
+    })
+      .then(function (r) {
+        return r.json().then(function (body) {
+          return { status: r.status, body: body };
+        });
+      })
+      .then(function (res) {
+        if (res.body && res.body.ok && res.body.data) {
+          applyLikeState(releaseId, Boolean(res.body.data.liked), Number(res.body.data.likeCount) || 0);
+        } else if (res.status === 401) {
+          showToast("请先登录 PressMake Cloud 后再点赞。", true);
+        } else {
+          var errMsg = (res.body && res.body.error && res.body.error.message) || "点赞操作失败，请稍后重试。";
+          showToast(errMsg, true);
+        }
+      })
+      .catch(function () {
+        showToast("网络异常，点赞失败。", true);
+      })
+      .finally(function () {
+        btn.removeAttribute("data-pending");
+      });
+  });
+
+  // 5. Automatic deduplicated view recording on /g/{releaseId}
+  var playShell = qs("[data-play-release-id]");
+  if (playShell) {
+    var playReleaseId = playShell.getAttribute("data-play-release-id");
+    if (playReleaseId) {
+      var nonce = "";
+      try {
+        nonce = window.sessionStorage.getItem("pm_view_nonce") || "";
+        if (!nonce) {
+          nonce = "web_" + Math.random().toString(36).slice(2, 12) + "_" + Date.now().toString(36);
+          window.sessionStorage.setItem("pm_view_nonce", nonce);
+        }
+      } catch (_e) {
+        nonce = "";
+      }
+      var viewPayload = { source: "portal" };
+      if (nonce && nonce.length >= 8) {
+        viewPayload.sessionNonce = nonce.slice(0, 64);
+      }
+      fetch("/api/v1/releases/" + encodeURIComponent(playReleaseId) + "/view", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(viewPayload)
+      })
+        .then(function (r) { return r.json(); })
+        .then(function (res) {
+          if (res && res.ok && res.data && typeof res.data.viewCount === "number") {
+            var counterEl = qs("[data-play-view-count]");
+            if (counterEl) counterEl.textContent = String(res.data.viewCount);
+          }
+        })
+        .catch(function () {});
+    }
+  }
+
+  // 6. Fullscreen toggle on /g/{releaseId}
   var fsBtn = qs("[data-fullscreen-target]");
   if (fsBtn) {
     fsBtn.addEventListener("click", function () {
@@ -48,18 +184,34 @@ export const PORTAL_CLIENT_JS = `(function () {
     });
   }
 
-  // 3. Report modal & submission on /g/{releaseId}
+  // 7. Report modal & submission on /g/{releaseId} (supports auto-open via #report)
   var reportModal = document.getElementById("pm-report-modal");
   var openReportBtn = qs("[data-open-report]");
   var closeReportBtn = qs("[data-close-report]");
+  function openReportModal() {
+    if (reportModal) reportModal.hidden = false;
+  }
+  function closeReportModal() {
+    if (reportModal) reportModal.hidden = true;
+  }
   if (reportModal && openReportBtn) {
-    openReportBtn.addEventListener("click", function () {
-      reportModal.hidden = false;
-    });
+    openReportBtn.addEventListener("click", openReportModal);
   }
   if (reportModal && closeReportBtn) {
-    closeReportBtn.addEventListener("click", function () {
-      reportModal.hidden = true;
+    closeReportBtn.addEventListener("click", closeReportModal);
+  }
+  if (reportModal) {
+    reportModal.addEventListener("click", function (ev) {
+      if (ev.target === reportModal) closeReportModal();
+    });
+    document.addEventListener("keydown", function (ev) {
+      if (ev.key === "Escape" && !reportModal.hidden) closeReportModal();
+    });
+    if (window.location.hash === "#report") {
+      openReportModal();
+    }
+    window.addEventListener("hashchange", function () {
+      if (window.location.hash === "#report") openReportModal();
     });
   }
 
@@ -77,6 +229,7 @@ export const PORTAL_CLIENT_JS = `(function () {
       showStatus(statusEl, "Submitting report...", false);
       fetch(endpoint, {
         method: "POST",
+        credentials: "same-origin",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
           reason: reasonEl ? reasonEl.value : "other",
@@ -105,7 +258,7 @@ export const PORTAL_CLIENT_JS = `(function () {
     });
   }
 
-  // 4. Desktop Sign-In Email OTP flow on /auth/desktop
+  // 8. Desktop Sign-In Email OTP flow on /auth/desktop
   var authRoot = document.getElementById("pm-desktop-auth");
   if (authRoot) {
     var intent = authRoot.getAttribute("data-intent") || "desktop";
@@ -141,6 +294,7 @@ export const PORTAL_CLIENT_JS = `(function () {
         showStatus(authStatus, "Sending 6-digit verification code...", false);
         fetch("/api/v1/auth/email/request-otp", {
           method: "POST",
+          credentials: "same-origin",
           headers: { "content-type": "application/json" },
           body: JSON.stringify(payload)
         })
@@ -180,6 +334,7 @@ export const PORTAL_CLIENT_JS = `(function () {
         showStatus(authStatus, "Verifying code...", false);
         fetch("/api/v1/auth/email/verify-otp", {
           method: "POST",
+          credentials: "same-origin",
           headers: { "content-type": "application/json" },
           body: JSON.stringify(payload)
         })

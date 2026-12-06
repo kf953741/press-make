@@ -8,6 +8,7 @@ import {
   CLOUD_API_ROUTES,
   CLOUD_LIMITS,
   buildGameIframeAttributes,
+  buildPortalCoverResponseHeaders,
   buildPortalCoverUrl,
   buildPortalResponseHeaders,
   buildSandboxOrigin,
@@ -18,6 +19,7 @@ import {
   validateFeedQuery,
   type CloudCoverExtension,
 } from "@pressmake/cloud-contract";
+import { authenticateRequest } from "../auth/session.js";
 import type { CloudRuntimeDeps, CloudWorkerEnv, ResolvedCloudConfig } from "../env.js";
 import { handleFeedSnapshotEndpoint, queryCommunityFeed } from "../services/feed-service.js";
 import { mapReleaseRowToPublished, type CloudD1Repo } from "../storage/d1-repo.js";
@@ -26,6 +28,7 @@ import { PORTAL_CLIENT_JS } from "../web/portal-client.js";
 import {
   renderCommunitySquareHtml,
   renderDesktopAuthHtml,
+  renderPlayEmbedHtml,
   renderPlayShellHtml,
   renderReleaseUnavailableHtml,
 } from "../web/templates.js";
@@ -34,7 +37,7 @@ const COVER_ROUTE_RE = /^\/cdn\/covers\/([a-z0-9]{12,32})\.(png|jpg|webp)$/;
 const PLAY_ROUTE_RE = /^\/g\/([a-z0-9]{12,32})$/;
 const OPAQUE_STATE_RE = /^[A-Za-z0-9._~-]{16,256}$/;
 
-const COVER_EXT_TO_MIME: Readonly<Record<CloudCoverExtension, string>> = {
+const COVER_EXT_TO_MIME: Readonly<Record<CloudCoverExtension, "image/png" | "image/jpeg" | "image/webp">> = {
   png: "image/png",
   jpg: "image/jpeg",
   webp: "image/webp",
@@ -103,13 +106,35 @@ export async function handlePortalRequest(params: {
       cursor: sp.get("cursor") ?? undefined,
       limit: sp.get("limit") ?? undefined,
       engine: sp.get("engine") ?? undefined,
+      engineId: sp.get("engineId") ?? undefined,
       tag: sp.get("tag") ?? undefined,
       q: sp.get("q") ?? undefined,
       sort: sp.get("sort") ?? undefined,
+      range: sp.get("range") ?? undefined,
+      mine: sp.get("mine") ?? undefined,
     });
     const effectiveQuery = validated.ok
       ? validated.value
-      : { limit: CLOUD_LIMITS.defaultFeedPageSize, sort: "newest" as const };
+      : { limit: CLOUD_LIMITS.defaultFeedPageSize, sort: "latest" as const, range: "all" as const };
+
+    const auth = await authenticateRequest(request, repo, now.toISOString());
+    const viewer = auth.kind === "authenticated" ? auth.session.user : null;
+    const githubAvailable = config.githubConfigured || Boolean(deps.exchangeGitHubCode);
+
+    if (effectiveQuery.mine && !viewer) {
+      const html = renderCommunitySquareHtml({
+        items: [],
+        nextCursor: null,
+        query: effectiveQuery,
+        source: "d1",
+        viewer: null,
+        origins: config.origins,
+        githubAvailable,
+        mineRequiresAuth: true,
+      });
+      const headers = buildPortalResponseHeaders({ allowGithubAvatars: true });
+      return new Response(method === "HEAD" ? null : html, { status: 200, headers });
+    }
 
     const feedRes = await queryCommunityFeed({
       query: effectiveQuery,
@@ -118,6 +143,7 @@ export async function handlePortalRequest(params: {
       cache: deps.cache,
       origins: config.origins,
       now,
+      ...(viewer ? { viewerUserId: viewer.id } : {}),
     });
 
     const items = feedRes.ok ? feedRes.data.items : [];
@@ -129,16 +155,20 @@ export async function handlePortalRequest(params: {
       nextCursor,
       query: effectiveQuery,
       source,
+      viewer,
+      origins: config.origins,
+      githubAvailable,
     });
-    const headers = buildPortalResponseHeaders();
+    const headers = buildPortalResponseHeaders({ allowGithubAvatars: true });
     return new Response(method === "HEAD" ? null : html, { status: 200, headers });
   }
 
-  // 5. Game Play Shell (`/g/{releaseId}`)
+  // 5. Game Play Shell (`/g/{releaseId}` and `/g/{releaseId}?embed=1`)
   const playMatch = PLAY_ROUTE_RE.exec(pathname);
   if (playMatch) {
     const releaseId = playMatch[1]!;
-    return handlePlayShellPage({ method, releaseId, env, config, repo });
+    const isEmbed = url.searchParams.get("embed") === "1";
+    return handlePlayShellPage({ request, method, releaseId, isEmbed, env, config, deps, repo, now });
   }
 
   // 6. Desktop PKCE Sign-In Landing Page (`/auth/desktop`)
@@ -202,64 +232,118 @@ export async function handlePortalRequest(params: {
 }
 
 async function handlePlayShellPage(params: {
+  readonly request: Request;
   readonly method: string;
   readonly releaseId: string;
+  readonly isEmbed: boolean;
   readonly env: CloudWorkerEnv;
   readonly config: ResolvedCloudConfig;
+  readonly deps: CloudRuntimeDeps;
   readonly repo: CloudD1Repo;
+  readonly now: Date;
 }): Promise<Response> {
-  const { method, releaseId, env, config, repo } = params;
+  const { request, method, releaseId, isEmbed, env, config, deps, repo, now } = params;
   if (!isValidReleaseId(releaseId)) {
-    const html = renderReleaseUnavailableHtml({ status: "not_found" });
+    const html = renderReleaseUnavailableHtml({ status: "not_found", embed: isEmbed });
     return new Response(method === "HEAD" ? null : html, {
       status: 404,
-      headers: buildPortalResponseHeaders({ noindex: true, cacheControl: "no-store" }),
+      headers: buildPortalResponseHeaders({
+        allowDesktopEmbed: isEmbed,
+        noindex: true,
+        cacheControl: "no-store",
+      }),
     });
   }
 
   const row = await repo.getReleaseWithAuthor(releaseId);
   if (!row || row.status === "unpublished_by_author") {
-    const html = renderReleaseUnavailableHtml({ status: "not_found", releaseId });
+    const html = renderReleaseUnavailableHtml({ status: "not_found", releaseId, embed: isEmbed });
     return new Response(method === "HEAD" ? null : html, {
       status: 404,
-      headers: buildPortalResponseHeaders({ noindex: true, cacheControl: "no-store" }),
+      headers: buildPortalResponseHeaders({
+        allowDesktopEmbed: isEmbed,
+        noindex: true,
+        cacheControl: "no-store",
+      }),
     });
   }
   if (row.status === "hidden_under_review") {
-    const html = renderReleaseUnavailableHtml({ status: "hidden_under_review", releaseId });
+    const html = renderReleaseUnavailableHtml({
+      status: "hidden_under_review",
+      releaseId,
+      embed: isEmbed,
+    });
     return new Response(method === "HEAD" ? null : html, {
       status: 423,
-      headers: buildPortalResponseHeaders({ noindex: true, cacheControl: "no-store" }),
+      headers: buildPortalResponseHeaders({
+        allowDesktopEmbed: isEmbed,
+        noindex: true,
+        cacheControl: "no-store",
+      }),
     });
   }
   if (row.status === "taken_down") {
-    const html = renderReleaseUnavailableHtml({ status: "taken_down", releaseId });
+    const html = renderReleaseUnavailableHtml({ status: "taken_down", releaseId, embed: isEmbed });
     return new Response(method === "HEAD" ? null : html, {
       status: 451,
-      headers: buildPortalResponseHeaders({ noindex: true, cacheControl: "no-store" }),
+      headers: buildPortalResponseHeaders({
+        allowDesktopEmbed: isEmbed,
+        noindex: true,
+        cacheControl: "no-store",
+      }),
     });
   }
 
-  const release = mapReleaseRowToPublished(row, config.origins);
-  const noindex = shouldNoIndexPortalRelease(release.visibility);
-  const sandboxOrigin = buildSandboxOrigin(release.releaseId, config.origins);
+  const sandboxOrigin = buildSandboxOrigin(row.release_id, config.origins);
   const iframe = buildGameIframeAttributes({
-    releaseId: release.releaseId,
-    title: release.title,
-    entryPath: release.entry,
+    releaseId: row.release_id,
+    title: row.title,
+    entryPath: row.entry,
     config: config.origins,
   });
+
+  if (isEmbed) {
+    const release = mapReleaseRowToPublished(row, config.origins);
+    const html = renderPlayEmbedHtml({ release, iframe });
+    const headers = buildPortalResponseHeaders({
+      sandboxOrigin,
+      allowDesktopEmbed: true,
+      allowTurnstile: false,
+      noindex: true,
+    });
+    return new Response(method === "HEAD" ? null : html, { status: 200, headers });
+  }
+
+  const auth = await authenticateRequest(request, repo, now.toISOString());
+  const viewer = auth.kind === "authenticated" ? auth.session.user : null;
+  let viewerHasLiked: boolean | undefined;
+  if (viewer) {
+    const likedIds = await repo.getViewerLikedReleaseIds(viewer.id, [row.release_id]);
+    viewerHasLiked = likedIds.has(row.release_id);
+  }
+
+  const release = mapReleaseRowToPublished(
+    row,
+    config.origins,
+    viewerHasLiked !== undefined ? { viewerHasLiked } : undefined,
+  );
+  const noindex = shouldNoIndexPortalRelease(release.visibility);
   const turnstileSiteKey = env.TURNSTILE_SITE_KEY?.trim() || undefined;
+  const githubAvailable = config.githubConfigured || Boolean(deps.exchangeGitHubCode);
 
   const html = renderPlayShellHtml({
     release,
     iframe,
     noindex,
+    viewer,
+    origins: config.origins,
+    githubAvailable,
     ...(turnstileSiteKey !== undefined ? { turnstileSiteKey } : {}),
   });
   const headers = buildPortalResponseHeaders({
     sandboxOrigin,
     allowTurnstile: true,
+    allowGithubAvatars: true,
     noindex,
   });
   return new Response(method === "HEAD" ? null : html, { status: 200, headers });
@@ -302,8 +386,14 @@ async function handleCoverProxy(params: {
   const cached = await deps.cache?.match(cacheReq);
   if (cached) {
     const headers = new Headers(cached.headers);
+    headers.set("cross-origin-resource-policy", "cross-origin");
+    headers.set("x-content-type-options", "nosniff");
     headers.set("cache-control", "no-store");
-    if (noindex) headers.set("x-robots-tag", "noindex, nofollow");
+    if (noindex) {
+      headers.set("x-robots-tag", "noindex, nofollow");
+    } else {
+      headers.delete("x-robots-tag");
+    }
     return new Response(method === "HEAD" ? null : cached.body, { status: cached.status, headers });
   }
 
@@ -316,19 +406,21 @@ async function handleCoverProxy(params: {
   }
 
   const bytes = new Uint8Array(await obj.arrayBuffer());
-  const headers: Record<string, string> = {
-    "content-type": COVER_EXT_TO_MIME[ext],
-    "content-length": String(bytes.byteLength),
-    "x-content-type-options": "nosniff",
-    "cross-origin-resource-policy": "same-origin",
-    "cache-control": `public, max-age=${CLOUD_LIMITS.immutableAssetCacheMaxAgeSeconds}, immutable`,
-  };
+  const cacheHeaders = buildPortalCoverResponseHeaders({
+    contentType: COVER_EXT_TO_MIME[ext],
+    contentLength: bytes.byteLength,
+    noindex,
+  });
   if (deps.cache) {
-    await deps.cache.put(cacheReq, new Response(bytes, { status: 200, headers }));
+    await deps.cache.put(cacheReq, new Response(bytes, { status: 200, headers: cacheHeaders }));
   }
 
-  headers["cache-control"] = "no-store";
-  if (noindex) headers["x-robots-tag"] = "noindex, nofollow";
+  const responseHeaders = buildPortalCoverResponseHeaders({
+    contentType: COVER_EXT_TO_MIME[ext],
+    contentLength: bytes.byteLength,
+    noindex,
+    cacheControl: "no-store",
+  });
 
-  return new Response(method === "HEAD" ? null : bytes, { status: 200, headers });
+  return new Response(method === "HEAD" ? null : bytes, { status: 200, headers: responseHeaders });
 }

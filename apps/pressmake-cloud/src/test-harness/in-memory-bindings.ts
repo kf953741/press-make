@@ -122,12 +122,17 @@ class SqliteD1Statement implements D1PreparedStatement {
 
 export class SqliteD1Database implements D1Database {
   public readonly sqlite: DatabaseSync;
+  public readonly appliedMigrations: readonly string[];
 
   public constructor() {
     this.sqlite = new DatabaseSync(":memory:");
-    for (const name of readdirSync(MIGRATIONS_DIR).filter((file) => file.endsWith(".sql")).sort()) {
+    const migrationFiles = readdirSync(MIGRATIONS_DIR)
+      .filter((file) => file.endsWith(".sql"))
+      .sort();
+    for (const name of migrationFiles) {
       this.sqlite.exec(readFileSync(resolve(MIGRATIONS_DIR, name), "utf8"));
     }
+    this.appliedMigrations = migrationFiles;
   }
 
   public prepare(query: string): D1PreparedStatement {

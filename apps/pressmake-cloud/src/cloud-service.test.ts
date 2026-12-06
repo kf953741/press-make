@@ -15,6 +15,9 @@ import {
   type CloudEmailOtpVerifyResponse,
   type CloudFeedResponse,
   type CloudPublishedRelease,
+  type CloudRecordViewResponse,
+  type CloudReleasePlayResponse,
+  type CloudToggleLikeResponse,
 } from "@pressmake/cloud-contract";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { computePkceS256Challenge, sha256Hex } from "./auth/pkce.js";
@@ -1597,5 +1600,649 @@ describe("PressMake Cloud Service (Worker 2A) end-to-end integration", () => {
     }>;
     expect(localHealthJson.data.portalOrigin).toBe("http://play.localhost:8787");
     expect(localHealthJson.data.sandboxHostPattern).toBe("g-{releaseId}.localhost:8787");
+  });
+
+  it("applies migration 0003 with indexed queries, supports views/likes/latest sorting, week/month ranges, creator search, and mine=1 isolation", async () => {
+    const h = makeHarness({ initialTimeIso: "2026-06-01T12:00:00.000Z" });
+
+    // 1. Migration 0003 automatically applied + composite indexes verified (zero full-table scan)
+    expect(h.db.appliedMigrations).toContain("0003_community_engagement.sql");
+    const indexRows = h.db.sqlite
+      .prepare("SELECT name FROM sqlite_master WHERE type = 'index'")
+      .all() as Array<{ name: string }>;
+    const indexNames = new Set(indexRows.map((r) => r.name));
+    expect(indexNames.has("idx_releases_public_views")).toBe(true);
+    expect(indexNames.has("idx_releases_public_likes")).toBe(true);
+    expect(indexNames.has("idx_releases_public_engine_views")).toBe(true);
+    expect(indexNames.has("idx_releases_public_engine_likes")).toBe(true);
+    expect(indexNames.has("idx_release_likes_user")).toBe(true);
+    expect(indexNames.has("idx_release_view_dedupe_bucket")).toBe(true);
+
+    const viewsPlan = h.db.sqlite
+      .prepare(
+        `EXPLAIN QUERY PLAN
+         SELECT r.release_id FROM releases r
+         WHERE r.status = 'active' AND r.visibility = 'public'
+         ORDER BY r.view_count DESC, r.published_at DESC, r.release_id DESC
+         LIMIT 25`,
+      )
+      .all() as Array<{ detail: string }>;
+    expect(viewsPlan.some((p) => p.detail.includes("idx_releases_public_views"))).toBe(true);
+
+    const likesPlan = h.db.sqlite
+      .prepare(
+        `EXPLAIN QUERY PLAN
+         SELECT r.release_id FROM releases r
+         WHERE r.status = 'active' AND r.visibility = 'public'
+         ORDER BY r.like_count DESC, r.published_at DESC, r.release_id DESC
+         LIMIT 25`,
+      )
+      .all() as Array<{ detail: string }>;
+    expect(likesPlan.some((p) => p.detail.includes("idx_releases_public_likes"))).toBe(true);
+
+    // 2. Sign in Alice (GitHub with avatarUrl) and Bob (GitHub without avatarUrl)
+    const signInGithubDesktop = async (code: string, state: string, verifier: string) => {
+      const challenge = await computePkceS256Challenge(verifier);
+      const start = await h.fetch(
+        `${PORTAL}/api/v1/auth/github/start?intent=desktop&state=${state}&code_challenge=${challenge}&code_challenge_method=S256&callback_port=45999`,
+      );
+      expect(start.status).toBe(302);
+      const oauthState = new URL(start.headers.get("location")!).searchParams.get("state")!;
+      const oauthCookie = cookiePairFromSetCookie(extractSetCookies(start)[0]!);
+      const cb = await h.fetch(
+        `${PORTAL}/api/v1/auth/github/callback?code=${code}&state=${encodeURIComponent(oauthState)}`,
+        { headers: { cookie: oauthCookie } },
+      );
+      expect(cb.status).toBe(302);
+      const authCode = new URL(cb.headers.get("location")!).searchParams.get("code")!;
+      const webCookie = extractSetCookies(cb)
+        .find((c) => c.startsWith(`${CLOUD_COOKIE_NAMES.session}=`))
+        ?.split(";")[0]!;
+      const ex = await h.fetch(`${PORTAL}/api/v1/auth/desktop/exchange`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ code: authCode, codeVerifier: verifier }),
+      });
+      expect(ex.status).toBe(200);
+      const exJson = (await ex.json()) as CloudApiSuccess<CloudDesktopExchangeResponse>;
+      return {
+        accessToken: exJson.data.accessToken,
+        userId: exJson.data.user.id,
+        webCookie,
+      };
+    };
+
+    const alice = await signInGithubDesktop(
+      "gh-code-alice",
+      "state_alice_phase15_0001",
+      "verifier_alice_phase15_0123456789_ABCDEFGHIJKLMN",
+    );
+    const bob = await signInGithubDesktop(
+      "gh-code-bob",
+      "state_bob_phase15_0002",
+      "verifier_bob_phase15_0123456789_ABCDEFGHIJKLMNOP",
+    );
+
+    // Publish 4 releases across time buckets:
+    // - oldGame: 40 days ago (Alice, public) -> 3 views, 1 like
+    // - midGame: 15 days ago (Bob, public) -> 1 view, 2 likes
+    // - newGame: 1 day ago (Alice, public) -> 2 views, 0 likes
+    // - secretGame: 1 day ago (Alice, unlisted) -> MUST NEVER leak to public feeds
+    h.clock.set(new Date("2026-04-22T12:00:00.000Z"));
+    const oldGame = await publishSimpleGame(h, {
+      accessToken: alice.accessToken,
+      visibility: "public",
+      title: "Ancient Ruin Explorer",
+      description: "Classic 40-day-old dungeon crawler",
+      engineId: "phaser-2d",
+      tags: ["dungeon"],
+      withCover: true,
+    });
+
+    h.clock.set(new Date("2026-05-17T12:00:00.000Z"));
+    const midGame = await publishSimpleGame(h, {
+      accessToken: bob.accessToken,
+      visibility: "public",
+      title: "Orbital Drift 3D",
+      description: "Published 15 days ago by Bob",
+      engineId: "three-3d",
+      tags: ["racing"],
+      withCover: true,
+    });
+
+    h.clock.set(new Date("2026-05-31T12:00:00.000Z"));
+    const newGame = await publishSimpleGame(h, {
+      accessToken: alice.accessToken,
+      visibility: "public",
+      title: "Neon Sky Dash",
+      description: "Brand new arcade sprint <script>alert(1)</script>",
+      engineId: "phaser-2d",
+      tags: ["arcade"],
+      withCover: true,
+    });
+
+    h.clock.set(new Date("2026-05-31T13:00:00.000Z"));
+    const secretGame = await publishSimpleGame(h, {
+      accessToken: alice.accessToken,
+      visibility: "unlisted",
+      title: "Alice Private Prototype",
+      description: "Unlisted work in progress",
+      engineId: "phaser-2d",
+      tags: ["wip"],
+    });
+
+    // Advance "now" to 2026-06-01T12:00:00.000Z
+    h.clock.set(new Date("2026-06-01T12:00:00.000Z"));
+
+    // Record views: oldGame=3, newGame=2, midGame=1
+    for (const ip of ["203.0.113.1", "203.0.113.2", "203.0.113.3"]) {
+      const r = await h.fetch(`${PORTAL}/api/v1/releases/${oldGame.releaseId}/view`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "cf-connecting-ip": ip },
+        body: JSON.stringify({ source: "portal" }),
+      });
+      expect(r.status).toBe(200);
+    }
+    for (const ip of ["203.0.113.4", "203.0.113.5"]) {
+      const r = await h.fetch(`${PORTAL}/api/v1/releases/${newGame.releaseId}/view`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "cf-connecting-ip": ip },
+        body: JSON.stringify({ source: "desktop_embed" }),
+      });
+      expect(r.status).toBe(200);
+    }
+    expect(
+      (
+        await h.fetch(`${PORTAL}/api/v1/releases/${midGame.releaseId}/view`, {
+          method: "POST",
+          headers: { "content-type": "application/json", "cf-connecting-ip": "203.0.113.6" },
+          body: JSON.stringify({ source: "desktop_gallery" }),
+        })
+      ).status,
+    ).toBe(200);
+
+    // Record likes: midGame=2 (alice+bob), oldGame=1 (bob), newGame=0
+    for (const token of [alice.accessToken, bob.accessToken]) {
+      expect(
+        (
+          await h.fetch(`${PORTAL}/api/v1/releases/${midGame.releaseId}/like`, {
+            method: "POST",
+            headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+            body: "{}",
+          })
+        ).status,
+      ).toBe(200);
+    }
+    expect(
+      (
+        await h.fetch(`${PORTAL}/api/v1/releases/${oldGame.releaseId}/like`, {
+          method: "POST",
+          headers: { authorization: `Bearer ${bob.accessToken}` },
+        })
+      ).status,
+    ).toBe(200);
+
+    // 3. Verify sort=latest, sort=views, sort=likes + cursor pagination + cross-sort cursor rejection
+    const latestFeed = (
+      (await (await h.fetch(`${PORTAL}/api/v1/feed?sort=latest`)).json()) as CloudApiSuccess<CloudFeedResponse>
+    ).data;
+    expect(latestFeed.items.map((i) => i.releaseId)).toEqual([
+      newGame.releaseId,
+      midGame.releaseId,
+      oldGame.releaseId,
+    ]);
+    expect(latestFeed.items.map((i) => i.releaseId)).not.toContain(secretGame.releaseId);
+    expect(latestFeed.items[0]?.authorAvatarUrl).toBe("https://avatars.githubusercontent.com/u/10001");
+    expect(latestFeed.items[0]?.viewCount).toBe(2);
+    expect(latestFeed.items[0]?.likeCount).toBe(0);
+
+    // Authenticated default feed (hitting R2 snapshot on 2nd read) still overlays viewerHasLiked!
+    const snapshotWithAuth = (
+      (await (
+        await h.fetch(`${PORTAL}/api/v1/feed`, {
+          headers: { authorization: `Bearer ${alice.accessToken}` },
+        })
+      ).json()) as CloudApiSuccess<CloudFeedResponse>
+    ).data;
+    expect(snapshotWithAuth.source).toBe("snapshot");
+    const aliceLikedMap = new Map(
+      snapshotWithAuth.items.map((item) => [item.releaseId, item.viewerHasLiked]),
+    );
+    expect(aliceLikedMap.get(midGame.releaseId)).toBe(true);
+    expect(aliceLikedMap.get(oldGame.releaseId)).toBe(false);
+    expect(aliceLikedMap.get(newGame.releaseId)).toBe(false);
+
+    // sort=views with cursor pagination (`limit=2`)
+    const viewsP1 = (
+      (await (await h.fetch(`${PORTAL}/api/v1/feed?sort=views&limit=2`)).json()) as CloudApiSuccess<CloudFeedResponse>
+    ).data;
+    expect(viewsP1.items.map((i) => i.releaseId)).toEqual([oldGame.releaseId, newGame.releaseId]);
+    expect(viewsP1.nextCursor).toBeTruthy();
+
+    const viewsP2 = (
+      (await (
+        await h.fetch(`${PORTAL}/api/v1/feed?sort=views&limit=2&cursor=${encodeURIComponent(viewsP1.nextCursor!)}`)
+      ).json()) as CloudApiSuccess<CloudFeedResponse>
+    ).data;
+    expect(viewsP2.items.map((i) => i.releaseId)).toEqual([midGame.releaseId]);
+    expect(viewsP2.nextCursor).toBeNull();
+
+    // Cross-sort cursor (views cursor passed to sort=likes or sort=latest) rejected with 400
+    const badCursorLikes = await h.fetch(
+      `${PORTAL}/api/v1/feed?sort=likes&cursor=${encodeURIComponent(viewsP1.nextCursor!)}`,
+    );
+    expect(badCursorLikes.status).toBe(400);
+    expect(((await badCursorLikes.json()) as CloudApiFailure).error.code).toBe("INVALID_REQUEST");
+
+    // sort=likes order: midGame(2), oldGame(1), newGame(0)
+    const likesFeed = (
+      (await (await h.fetch(`${PORTAL}/api/v1/feed?sort=likes`)).json()) as CloudApiSuccess<CloudFeedResponse>
+    ).data;
+    expect(likesFeed.items.map((i) => i.releaseId)).toEqual([
+      midGame.releaseId,
+      oldGame.releaseId,
+      newGame.releaseId,
+    ]);
+
+    // 4. Time range filtering (`range=week`, `range=month`, `range=all`)
+    const weekFeed = (
+      (await (await h.fetch(`${PORTAL}/api/v1/feed?range=week`)).json()) as CloudApiSuccess<CloudFeedResponse>
+    ).data;
+    expect(weekFeed.items.map((i) => i.releaseId)).toEqual([newGame.releaseId]);
+
+    const monthFeed = (
+      (await (await h.fetch(`${PORTAL}/api/v1/feed?range=month`)).json()) as CloudApiSuccess<CloudFeedResponse>
+    ).data;
+    expect(monthFeed.items.map((i) => i.releaseId)).toEqual([newGame.releaseId, midGame.releaseId]);
+
+    const allFeed = (
+      (await (await h.fetch(`${PORTAL}/api/v1/feed?range=all`)).json()) as CloudApiSuccess<CloudFeedResponse>
+    ).data;
+    expect(allFeed.items.map((i) => i.releaseId)).toEqual([
+      newGame.releaseId,
+      midGame.releaseId,
+      oldGame.releaseId,
+    ]);
+
+    // 5. Search `q` matches creator displayName and handle (while never leaking unlisted games)
+    const byCreatorName = (
+      (await (await h.fetch(`${PORTAL}/api/v1/feed?q=${encodeURIComponent("Bob Maker")}`)).json()) as CloudApiSuccess<CloudFeedResponse>
+    ).data;
+    expect(byCreatorName.items.map((i) => i.releaseId)).toEqual([midGame.releaseId]);
+
+    const byCreatorHandle = (
+      (await (await h.fetch(`${PORTAL}/api/v1/feed?q=alice-dev`)).json()) as CloudApiSuccess<CloudFeedResponse>
+    ).data;
+    expect(byCreatorHandle.items.map((i) => i.releaseId)).toEqual([newGame.releaseId, oldGame.releaseId]);
+    expect(byCreatorHandle.items.map((i) => i.releaseId)).not.toContain(secretGame.releaseId);
+
+    // 6. `mine=1` requires auth (401 UNAUTHORIZED), and when authenticated returns caller's public + unlisted active games only
+    const mineAnon = await h.fetch(`${PORTAL}/api/v1/feed?mine=1`);
+    expect(mineAnon.status).toBe(401);
+    expect(((await mineAnon.json()) as CloudApiFailure).error.code).toBe("UNAUTHORIZED");
+
+    const mineAlice = (
+      (await (
+        await h.fetch(`${PORTAL}/api/v1/feed?mine=1&sort=latest`, {
+          headers: { authorization: `Bearer ${alice.accessToken}` },
+        })
+      ).json()) as CloudApiSuccess<CloudFeedResponse>
+    ).data;
+    expect(mineAlice.items.map((i) => i.releaseId)).toEqual([
+      secretGame.releaseId,
+      newGame.releaseId,
+      oldGame.releaseId,
+    ]);
+    expect(mineAlice.items.map((i) => i.releaseId)).not.toContain(midGame.releaseId);
+
+    // 7. Release detail `/api/v1/releases/:id` includes viewCount, likeCount, viewerHasLiked, authorAvatarUrl
+    const detailResp = await h.fetch(`${PORTAL}/api/v1/releases/${oldGame.releaseId}`, {
+      headers: { authorization: `Bearer ${bob.accessToken}` },
+    });
+    expect(detailResp.status).toBe(200);
+    const detailJson = (await detailResp.json()) as CloudApiSuccess<CloudReleasePlayResponse>;
+    expect(detailJson.data.available).toBe(true);
+    if (detailJson.data.available) {
+      expect(detailJson.data.release.viewCount).toBe(3);
+      expect(detailJson.data.release.likeCount).toBe(1);
+      expect(detailJson.data.release.viewerHasLiked).toBe(true);
+      expect(detailJson.data.release.authorAvatarUrl).toBe(
+        "https://avatars.githubusercontent.com/u/10001",
+      );
+    }
+
+    // 8. Portal dark 4-column gallery HTML + XSS escaping + `/?mine=1` auth prompt vs signed-in cookie
+    const galleryResp = await h.fetch(`${PORTAL}/?sort=views&range=month`);
+    expect(galleryResp.status).toBe(200);
+    expect(galleryResp.headers.get("x-frame-options")).toBe("DENY");
+    expect(galleryResp.headers.get("content-security-policy")).toContain("frame-ancestors 'none'");
+    expect(galleryResp.headers.get("content-security-policy")).toContain(
+      "https://avatars.githubusercontent.com",
+    );
+    const galleryHtml = await galleryResp.text();
+    expect(galleryHtml).toContain("最新发布");
+    expect(galleryHtml).toContain("最多浏览");
+    expect(galleryHtml).toContain("最多点赞");
+    expect(galleryHtml).toContain("不限时间");
+    expect(galleryHtml).toContain("本周");
+    expect(galleryHtml).toContain("本月");
+    expect(galleryHtml).toContain("游戏或创作者");
+    expect(galleryHtml).toContain("我的游戏");
+    expect(galleryHtml).toContain("grid-template-columns:repeat(4,minmax(0,1fr))");
+    expect(galleryHtml).toContain("pm-card-tooltip");
+    expect(galleryHtml).toContain("&lt;script&gt;alert(1)&lt;/script&gt;");
+    expect(galleryHtml).not.toContain("<script>alert(1)</script>");
+    expect(galleryHtml).not.toContain("Alice Private Prototype");
+    // Zero inline scripts
+    expect(galleryHtml.match(/<script\b(?![^>]*\bsrc=)/gi)).toBeNull();
+
+    const mineWebAnon = await h.fetch(`${PORTAL}/?mine=1`);
+    expect(mineWebAnon.status).toBe(200);
+    const mineWebAnonHtml = await mineWebAnon.text();
+    expect(mineWebAnonHtml).toContain('data-mine-auth-prompt="true"');
+    expect(mineWebAnonHtml).not.toContain("Alice Private Prototype");
+
+    const mineWebAuthed = await h.fetch(`${PORTAL}/?mine=1`, {
+      headers: { cookie: alice.webCookie },
+    });
+    expect(mineWebAuthed.status).toBe(200);
+    const mineWebAuthedHtml = await mineWebAuthed.text();
+    expect(mineWebAuthedHtml).toContain("Alice Private Prototype");
+    expect(mineWebAuthedHtml).toContain("Neon Sky Dash");
+    expect(mineWebAuthedHtml).not.toContain("Orbital Drift 3D");
+  });
+
+  it("enforces atomic idempotent like/unlike, 30-min anti-spam view deduplication, salted hashes, and engagement rate limits", async () => {
+    const h = makeHarness({
+      envOverrides: {
+        QUOTA_LIKE_ACTIONS_PER_ACCOUNT_PER_HOUR: "4",
+        QUOTA_LIKE_ACTIONS_PER_IP_PER_HOUR: "10",
+        QUOTA_VIEW_RECORDS_PER_IP_PER_HOUR: "3",
+        QUOTA_VIEW_RECORDS_PER_ACCOUNT_PER_HOUR: "10",
+      },
+    });
+    const author = await signInDesktopViaEmailOtp(h, "engage-author@example.com", "198.51.100.70");
+    const player = await signInDesktopViaEmailOtp(h, "engage-player@example.com", "198.51.100.71");
+    const game = await publishSimpleGame(h, {
+      accessToken: author.accessToken,
+      visibility: "public",
+      title: "Engagement Arena",
+      ip: "198.51.100.70",
+    });
+
+    // 1. Unauthenticated like rejected with 401 UNAUTHORIZED
+    const anonLike = await h.fetch(`${PORTAL}/api/v1/releases/${game.releaseId}/like`, {
+      method: "POST",
+    });
+    expect(anonLike.status).toBe(401);
+    expect(((await anonLike.json()) as CloudApiFailure).error.code).toBe("UNAUTHORIZED");
+
+    // 2. Concurrent POST /like is strictly atomic & idempotent (never double-increments)
+    const doLike = () =>
+      h.fetch(`${PORTAL}/api/v1/releases/${game.releaseId}/like`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${player.accessToken}`,
+          "content-type": "application/json",
+          "cf-connecting-ip": "198.51.100.71",
+        },
+        body: "{}",
+      });
+    const likeResps = await Promise.all([doLike(), doLike()]);
+    expect(likeResps.map((r) => r.status)).toEqual([200, 200]);
+    const likePayloads = (await Promise.all(
+      likeResps.map((r) => r.json()),
+    )) as CloudApiSuccess<CloudToggleLikeResponse>[];
+    expect(likePayloads.map((p) => p.data.changed).sort()).toEqual([false, true]);
+    expect(likePayloads.every((p) => p.data.liked && p.data.viewerHasLiked && p.data.likeCount === 1)).toBe(true);
+
+    // 3. Concurrent DELETE /like is strictly atomic & never drops below 0
+    const doUnlike = () =>
+      h.fetch(`${PORTAL}/api/v1/releases/${game.releaseId}/like`, {
+        method: "DELETE",
+        headers: {
+          authorization: `Bearer ${player.accessToken}`,
+          "cf-connecting-ip": "198.51.100.71",
+        },
+      });
+    const unlikeResps = await Promise.all([doUnlike(), doUnlike()]);
+    expect(unlikeResps.map((r) => r.status)).toEqual([200, 200]);
+    const unlikePayloads = (await Promise.all(
+      unlikeResps.map((r) => r.json()),
+    )) as CloudApiSuccess<CloudToggleLikeResponse>[];
+    expect(unlikePayloads.map((p) => p.data.changed).sort()).toEqual([false, true]);
+    expect(unlikePayloads.every((p) => !p.data.liked && !p.data.viewerHasLiked && p.data.likeCount === 0)).toBe(true);
+
+    // 4. 5th like action in same hour exceeds QUOTA_LIKE_ACTIONS_PER_ACCOUNT_PER_HOUR (4) -> 429 LIKE_RATE_LIMITED
+    const rateLimitedLike = await doLike();
+    expect(rateLimitedLike.status).toBe(429);
+    expect(((await rateLimitedLike.json()) as CloudApiFailure).error.code).toBe("LIKE_RATE_LIMITED");
+
+    // 5. Web cookie CSRF guard still blocks cross-origin / missing-origin POST /like
+    const csrfBlockedLike = await h.fetch(`${PORTAL}/api/v1/releases/${game.releaseId}/like`, {
+      method: "POST",
+      headers: {
+        cookie: player.sessionCookie,
+        origin: `https://g-${game.releaseId}.bigsmart.cc`,
+      },
+    });
+    expect(csrfBlockedLike.status).toBe(403);
+
+    // 6. Concurrent anonymous POST /view deduplicates within 30-min window & never stores plaintext IP
+    const viewerIp = "203.0.113.88";
+    const sendView = (nonce: string) =>
+      h.fetch(`${PORTAL}/api/v1/releases/${game.releaseId}/view`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "cf-connecting-ip": viewerIp },
+        body: JSON.stringify({ source: "portal", sessionNonce: nonce }),
+      });
+    const viewResps = await Promise.all([sendView("sess_nonce_aaaa1111"), sendView("sess_nonce_bbbb2222")]);
+    expect(viewResps.map((r) => r.status)).toEqual([200, 200]);
+    const viewPayloads = (await Promise.all(
+      viewResps.map((r) => r.json()),
+    )) as CloudApiSuccess<CloudRecordViewResponse>[];
+    expect(viewPayloads.map((p) => p.data.counted).sort()).toEqual([false, true]);
+    expect(viewPayloads.every((p) => p.data.viewCount === 1 && p.data.dedupeWindowSeconds === 1800)).toBe(true);
+
+    const dedupeRows = h.db.sqlite
+      .prepare("SELECT viewer_hash FROM release_view_dedupe WHERE release_id = ?")
+      .all(game.releaseId) as Array<{ viewer_hash: string }>;
+    expect(dedupeRows).toHaveLength(1);
+    expect(dedupeRows[0]!.viewer_hash).toMatch(/^[0-9a-f]{64}$/);
+    expect(dedupeRows[0]!.viewer_hash).not.toContain(viewerIp);
+
+    // 7. Advancing past the 30-minute window allows the same viewer to count again (3rd request within hour)
+    h.clock.advanceSeconds(1801);
+    const nextWindowView = await sendView("sess_nonce_cccc3333");
+    expect(nextWindowView.status).toBe(200);
+    const nextWindowJson = (await nextWindowView.json()) as CloudApiSuccess<CloudRecordViewResponse>;
+    expect(nextWindowJson.data.counted).toBe(true);
+    expect(nextWindowJson.data.viewCount).toBe(2);
+
+    // 8. 4th view request from same IP in same hour hits QUOTA_VIEW_RECORDS_PER_IP_PER_HOUR (3) -> 429 VIEW_RATE_LIMITED
+    const viewRateLimited = await sendView("sess_nonce_dddd4444");
+    expect(viewRateLimited.status).toBe(429);
+    expect(((await viewRateLimited.json()) as CloudApiFailure).error.code).toBe("VIEW_RATE_LIMITED");
+
+    // 9. Authenticated view deduplicates by user id across different IPs
+    const authedView1 = await h.fetch(`${PORTAL}/api/v1/releases/${game.releaseId}/view`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${author.accessToken}`,
+        "content-type": "application/json",
+        "cf-connecting-ip": "203.0.113.90",
+      },
+      body: JSON.stringify({ source: "desktop_embed" }),
+    });
+    expect(((await authedView1.json()) as CloudApiSuccess<CloudRecordViewResponse>).data).toMatchObject({
+      counted: true,
+      viewCount: 3,
+    });
+    const authedView2 = await h.fetch(`${PORTAL}/api/v1/releases/${game.releaseId}/view`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${author.accessToken}`,
+        "content-type": "application/json",
+        "cf-connecting-ip": "203.0.113.91",
+      },
+      body: JSON.stringify({ source: "desktop_embed" }),
+    });
+    expect(((await authedView2.json()) as CloudApiSuccess<CloudRecordViewResponse>).data).toMatchObject({
+      counted: false,
+      viewCount: 3,
+    });
+
+    // 10. Inactive releases return 404/423/451 on like and view
+    const missingLike = await h.fetch(`${PORTAL}/api/v1/releases/aaaaaaaaaaaa1234/like`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${author.accessToken}` },
+    });
+    expect(missingLike.status).toBe(404);
+    expect(((await missingLike.json()) as CloudApiFailure).error.code).toBe("RELEASE_NOT_FOUND");
+
+    const hideRpt = await h.fetch(`${PORTAL}/api/v1/releases/${game.releaseId}/reports`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "cf-connecting-ip": "203.0.113.99" },
+      body: JSON.stringify({
+        reason: "malware_or_phishing",
+        details: "Trigger hidden state for engagement check",
+        turnstileToken: "valid-turnstile-token",
+      }),
+    });
+    expect(hideRpt.status).toBe(201);
+    const hiddenLike = await h.fetch(`${PORTAL}/api/v1/releases/${game.releaseId}/like`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${author.accessToken}`, "cf-connecting-ip": "198.51.100.70" },
+    });
+    expect(hiddenLike.status).toBe(423);
+    expect(((await hiddenLike.json()) as CloudApiFailure).error.code).toBe("RELEASE_HIDDEN");
+    const hiddenView = await h.fetch(`${PORTAL}/api/v1/releases/${game.releaseId}/view`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "cf-connecting-ip": "203.0.113.92" },
+      body: JSON.stringify({ source: "portal" }),
+    });
+    expect(hiddenView.status).toBe(423);
+    expect(((await hiddenView.json()) as CloudApiFailure).error.code).toBe("RELEASE_HIDDEN");
+
+    const takedown = await h.fetch(`${PORTAL}/api/v1/admin/releases/${game.releaseId}/takedown`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${h.env.ADMIN_TOKEN}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ reason: "Test takedown engagement rejection", purgeAssets: false, suspendAuthor: false }),
+    });
+    expect(takedown.status).toBe(200);
+    const takenDownLike = await h.fetch(`${PORTAL}/api/v1/releases/${game.releaseId}/like`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${author.accessToken}`, "cf-connecting-ip": "198.51.100.70" },
+    });
+    expect(takenDownLike.status).toBe(451);
+    expect(((await takenDownLike.json()) as CloudApiFailure).error.code).toBe("RELEASE_TAKEN_DOWN");
+    const takenDownView = await h.fetch(`${PORTAL}/api/v1/releases/${game.releaseId}/view`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "cf-connecting-ip": "203.0.113.93" },
+      body: JSON.stringify({ source: "portal" }),
+    });
+    expect(takenDownView.status).toBe(451);
+    expect(((await takenDownView.json()) as CloudApiFailure).error.code).toBe("RELEASE_TAKEN_DOWN");
+
+    // 11. Scheduled cleanup purges stale view dedupe rows older than 24h
+    h.clock.advanceSeconds(90_000);
+    await h.runScheduled();
+    const dedupeAfterCleanup = h.db.sqlite
+      .prepare("SELECT COUNT(*) AS cnt FROM release_view_dedupe")
+      .get() as { cnt: number };
+    expect(dedupeAfterCleanup.cnt).toBe(0);
+  });
+
+  it("enforces all 3 desktop embed cloud security header policies (/cdn/covers, /g/:id?embed=1, /g/:id, g-{id})", async () => {
+    const h = makeHarness();
+    const author = await signInDesktopViaEmailOtp(h, "embed-sec@example.com");
+    const pubGame = await publishSimpleGame(h, {
+      accessToken: author.accessToken,
+      visibility: "public",
+      title: "Embed Policy Game",
+      withCover: true,
+    });
+    const unlistedGame = await publishSimpleGame(h, {
+      accessToken: author.accessToken,
+      visibility: "unlisted",
+      title: "Unlisted Embed Target",
+      withCover: true,
+    });
+
+    // 1. `/cdn/covers/{id}.png` uses CORP: cross-origin (both MISS and HIT) + noindex for unlisted
+    const coverMiss = await h.fetch(pubGame.coverUrl!);
+    expect(coverMiss.status).toBe(200);
+    expect(coverMiss.headers.get("cross-origin-resource-policy")).toBe("cross-origin");
+    expect(coverMiss.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(coverMiss.headers.get("x-robots-tag")).toBeNull();
+
+    const coverHit = await h.fetch(pubGame.coverUrl!);
+    expect(coverHit.status).toBe(200);
+    expect(coverHit.headers.get("cross-origin-resource-policy")).toBe("cross-origin");
+    expect(coverHit.headers.get("x-content-type-options")).toBe("nosniff");
+
+    const unlistedCover = await h.fetch(unlistedGame.coverUrl!);
+    expect(unlistedCover.status).toBe(200);
+    expect(unlistedCover.headers.get("cross-origin-resource-policy")).toBe("cross-origin");
+    expect(unlistedCover.headers.get("x-robots-tag")).toBe("noindex, nofollow");
+
+    // 2. `/g/:id?embed=1` renders chromeless embed shell with `frame-ancestors pressmake:`, NO X-Frame-Options, and noindex
+    const embedResp = await h.fetch(`${PORTAL}/g/${pubGame.releaseId}?embed=1`);
+    expect(embedResp.status).toBe(200);
+    expect(embedResp.headers.get("x-frame-options")).toBeNull();
+    expect(embedResp.headers.get("x-robots-tag")).toBe("noindex, nofollow");
+    const embedCsp = embedResp.headers.get("content-security-policy")!;
+    expect(embedCsp).toContain("frame-ancestors pressmake:");
+    expect(embedCsp).toContain(`frame-src ${pubGame.sandboxOrigin}`);
+    expect(embedCsp).not.toContain("challenges.cloudflare.com");
+    const embedHtml = await embedResp.text();
+    expect(embedHtml).toContain('id="pm-embed-iframe"');
+    expect(embedHtml).toContain(`src="${pubGame.sandboxOrigin}/index.html"`);
+    expect(embedHtml).toContain('sandbox="allow-scripts allow-same-origin"');
+    expect(embedHtml).not.toContain("pm-nav");
+    expect(embedHtml.match(/<script\b/gi)).toBeNull();
+
+    // 3. Normal `/g/:id` (and `/g/:id?embed=2`) strictly keeps `X-Frame-Options: DENY` + `frame-ancestors 'none'`
+    for (const playUrl of [`${PORTAL}/g/${pubGame.releaseId}`, `${PORTAL}/g/${pubGame.releaseId}?embed=2`]) {
+      const normalPlay = await h.fetch(playUrl);
+      expect(normalPlay.status).toBe(200);
+      expect(normalPlay.headers.get("x-frame-options")).toBe("DENY");
+      const playCsp = normalPlay.headers.get("content-security-policy")!;
+      expect(playCsp).toContain("frame-ancestors 'none'");
+      expect(playCsp).toContain(`frame-src ${pubGame.sandboxOrigin}`);
+      expect(playCsp).toContain("https://challenges.cloudflare.com");
+      const playHtml = await normalPlay.text();
+      expect(playHtml).toContain(`data-play-release-id="${pubGame.releaseId}"`);
+      expect(playHtml).toContain(`data-like-release-id="${pubGame.releaseId}"`);
+      expect(playHtml).toContain("data-play-view-count");
+      expect(playHtml).toContain("data-open-report");
+    }
+
+    // 4. Sandbox `g-{id}` maintains `frame-ancestors PORTAL pressmake:` + `CORP: same-origin`
+    const sandboxResp = await h.fetch(`${pubGame.sandboxOrigin}/`);
+    expect(sandboxResp.status).toBe(200);
+    expect(sandboxResp.headers.get("cross-origin-resource-policy")).toBe("same-origin");
+    expect(sandboxResp.headers.get("x-robots-tag")).toBe("noindex, nofollow, noarchive");
+    expect(sandboxResp.headers.get("content-security-policy")).toContain(
+      `frame-ancestors ${PORTAL} pressmake:`,
+    );
+
+    // 5. Portal client script parses as valid JS and contains like, view, and #report auto-open wiring
+    const clientJs = await (await h.fetch(`${PORTAL}/assets/portal-client.js`)).text();
+    expect(() => new Function(clientJs)).not.toThrow();
+    expect(clientJs).toContain("/like");
+    expect(clientJs).toContain("/view");
+    expect(clientJs).toContain("#report");
+
+    // 6. Untrusted author avatar URLs in DB are never rendered as <img src> on portal SSR
+    h.db.sqlite
+      .prepare("UPDATE users SET avatar_url = ? WHERE id = ?")
+      .run("https://evil.example/pixel.png", author.userId);
+    const homeWithBadAvatar = await (await h.fetch(`${PORTAL}/?sort=views`)).text();
+    expect(homeWithBadAvatar).not.toContain("https://evil.example/pixel.png");
+    expect(homeWithBadAvatar).toContain("pm-avatar-fallback");
   });
 });

@@ -51,6 +51,10 @@ export interface CloudWorkerEnv {
   readonly QUOTA_REPORTS_PER_IP_PER_HOUR?: string;
   readonly QUOTA_AUTO_HIDE_UNIQUE_REPORTS?: string;
   readonly QUOTA_HIGH_CONFIDENCE_AUTO_HIDE?: string;
+  readonly QUOTA_LIKE_ACTIONS_PER_ACCOUNT_PER_HOUR?: string;
+  readonly QUOTA_LIKE_ACTIONS_PER_IP_PER_HOUR?: string;
+  readonly QUOTA_VIEW_RECORDS_PER_IP_PER_HOUR?: string;
+  readonly QUOTA_VIEW_RECORDS_PER_ACCOUNT_PER_HOUR?: string;
 }
 
 export interface ResolvedCloudQuotas {
@@ -67,6 +71,10 @@ export interface ResolvedCloudQuotas {
   readonly reportsPerIpPerHour: number;
   readonly autoHideUniqueReportThreshold: number;
   readonly highConfidenceAutoHideThreshold: number;
+  readonly likeActionsPerAccountPerHour: number;
+  readonly likeActionsPerIpPerHour: number;
+  readonly viewRecordsPerIpPerHour: number;
+  readonly viewRecordsPerAccountPerHour: number;
 }
 
 export interface CloudTurnstileVerifyInput {
@@ -196,6 +204,22 @@ export function resolveCloudConfig(env: CloudWorkerEnv): ResolvedCloudConfig {
     highConfidenceAutoHideThreshold: parsePositiveIntEnv(
       env.QUOTA_HIGH_CONFIDENCE_AUTO_HIDE,
       CLOUD_DEFAULT_QUOTAS.highConfidenceAutoHideThreshold,
+    ),
+    likeActionsPerAccountPerHour: parsePositiveIntEnv(
+      env.QUOTA_LIKE_ACTIONS_PER_ACCOUNT_PER_HOUR,
+      CLOUD_DEFAULT_QUOTAS.likeActionsPerAccountPerHour,
+    ),
+    likeActionsPerIpPerHour: parsePositiveIntEnv(
+      env.QUOTA_LIKE_ACTIONS_PER_IP_PER_HOUR,
+      CLOUD_DEFAULT_QUOTAS.likeActionsPerIpPerHour,
+    ),
+    viewRecordsPerIpPerHour: parsePositiveIntEnv(
+      env.QUOTA_VIEW_RECORDS_PER_IP_PER_HOUR,
+      CLOUD_DEFAULT_QUOTAS.viewRecordsPerIpPerHour,
+    ),
+    viewRecordsPerAccountPerHour: parsePositiveIntEnv(
+      env.QUOTA_VIEW_RECORDS_PER_ACCOUNT_PER_HOUR,
+      CLOUD_DEFAULT_QUOTAS.viewRecordsPerAccountPerHour,
     ),
   };
 
