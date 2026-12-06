@@ -86,6 +86,8 @@ export {
   type VendorIconKey,
 } from "./vendor-icons.js";
 
+export const MODEL_SWITCHER_DISMISS_EVENT = "pressmake:dismiss-model-switcher";
+
 export interface PopoverRectLike {
   left: number;
   top: number;
@@ -1562,6 +1564,9 @@ export function createCompactModelSwitcherController(
       if (localState.modelSwitcherOpen) {
         renderModelSwitcherList();
       }
+    });
+    window.addEventListener(MODEL_SWITCHER_DISMISS_EVENT, () => {
+      closeModelSwitcher();
     });
   }
 

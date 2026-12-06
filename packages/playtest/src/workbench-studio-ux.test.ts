@@ -1630,4 +1630,122 @@ describe("Workbench Phase 2/3 Studio UX — Real Chromium Regression", () => {
     expect(pageErrors).toEqual([]);
     expect(consoleErrors).toEqual([]);
   });
+
+  it("supports Plan A titlebar segmented switch (创作 | 社区) with pure project rail collapse and Apple Craft gallery", async () => {
+    const { page: p, pageErrors, consoleErrors } = await openStudioUxWorkbench({ hasProject: true });
+
+    // Left rail is strictly pure projects (NO Safari compass #btn-rail-community)
+    expect(await p.locator("#btn-rail-community").count()).toBe(0);
+    const railWidthCreate = await p.locator(".rail").evaluate((el) => el.getBoundingClientRect().width);
+    expect(railWidthCreate).toBeGreaterThanOrEqual(48);
+
+    // Titlebar segmented switch defaults to 创作 active
+    const createBtn = p.locator("#nav-mode-create");
+    const communityBtn = p.locator("#nav-mode-community");
+    expect(await createBtn.getAttribute("aria-selected")).toBe("true");
+    expect(await communityBtn.getAttribute("aria-selected")).toBe("false");
+    expect(await p.locator("#appWindow").evaluate((el) => el.classList.contains("mode-community"))).toBe(false);
+
+    // Switch to 社区 -> collapses left rail, hides creation titlebar buttons, opens full-width community overlay
+    await communityBtn.click();
+    await expect.poll(() => p.locator("#appWindow").evaluate((el) => el.classList.contains("mode-community"))).toBe(true);
+    expect(await communityBtn.getAttribute("aria-selected")).toBe("true");
+    expect(await createBtn.getAttribute("aria-selected")).toBe("false");
+    await expect.poll(() => p.locator(".rail").evaluate((el) => el.getBoundingClientRect().width)).toBe(0);
+    expect(await p.locator("#btn-export-zip").isVisible()).toBe(false);
+    expect(await p.locator("#verBtn").isVisible()).toBe(false);
+    expect(await p.locator("#stage-tabs").isVisible()).toBe(false);
+    expect(await p.locator("#cloud-community-overlay").isVisible()).toBe(true);
+    const overlayLeft = await p.locator("#cloud-community-overlay").evaluate((el) => el.getBoundingClientRect().left);
+    expect(overlayLeft).toBe(0);
+
+    // Switch back to 创作 -> restores left rail and creation workspace without reloading stage
+    await createBtn.click();
+    await expect.poll(() => p.locator("#appWindow").evaluate((el) => el.classList.contains("mode-community"))).toBe(false);
+    await expect.poll(() => p.locator(".rail").evaluate((el) => el.getBoundingClientRect().width)).toBeGreaterThanOrEqual(48);
+    expect(await p.locator("#btn-export-zip").isVisible()).toBe(true);
+    expect(await p.locator("#verBtn").isVisible()).toBe(true);
+    expect(await p.locator("#cloud-community-overlay").isVisible()).toBe(false);
+
+    expect(pageErrors).toEqual([]);
+    expect(consoleErrors).toEqual([]);
+  });
+
+  it("coexists version capsule & model switcher with Plan A community switch without center jitter or popover residue", async () => {
+    const { page: p, pageErrors, consoleErrors } = await openStudioUxWorkbench({ hasProject: true, aiReady: true });
+
+    const verBtn = p.locator("#verBtn");
+    const verPopover = p.locator("#verPopover");
+    const seg = p.locator("#workspace-mode-seg");
+    const createBtn = p.locator("#nav-mode-create");
+    const communityBtn = p.locator("#nav-mode-community");
+    const modelPill = p.locator("#btn-composer-ai");
+    const modelPopover = p.locator("#model-switcher-popover");
+
+    await verBtn.waitFor({ state: "visible" });
+    await seg.waitFor({ state: "visible" });
+    expect(await p.locator("#btn-rail-community").count()).toBe(0);
+
+    // .tb-center stays horizontally stable even when left project name + version label grow wide
+    const tbCenterBefore = await p.locator(".tb-center").boundingBox();
+    expect(tbCenterBefore).not.toBeNull();
+    await p.evaluate(() => {
+      const nameEl = document.getElementById("top-project-name");
+      const labelEl = document.getElementById("verBtnLabel");
+      if (nameEl) nameEl.textContent = "超长测试项目名称用于验证顶栏中间分段绝不抖动偏移的截断行为";
+      if (labelEl) labelEl.textContent = "草稿 · 未保存";
+    });
+    const tbCenterAfter = await p.locator(".tb-center").boundingBox();
+    expect(tbCenterAfter).not.toBeNull();
+    expect(Math.abs(tbCenterAfter!.x - tbCenterBefore!.x)).toBeLessThanOrEqual(0.5);
+
+    // #verPopover anchors directly below #verBtn without overlapping #workspace-mode-seg
+    await verBtn.click();
+    await verPopover.waitFor({ state: "visible" });
+    const verBtnBox = await verBtn.boundingBox();
+    const verPopBox = await verPopover.boundingBox();
+    const segBox = await seg.boundingBox();
+    expect(verBtnBox && verPopBox && segBox).toBeTruthy();
+    expect(verPopBox!.y).toBeGreaterThanOrEqual(verBtnBox!.y + verBtnBox!.height + 2);
+    expect(verPopBox!.y).toBeGreaterThanOrEqual(segBox!.y + segBox!.height);
+    expect(Math.abs(verPopBox!.x - verBtnBox!.x)).toBeLessThanOrEqual(24);
+
+    // Switching to Community mode while #verPopover is open auto-closes #verPopover cleanly
+    await communityBtn.click();
+    await expect.poll(() => p.locator("#appWindow").evaluate((el) => el.classList.contains("mode-community"))).toBe(true);
+    expect(await verPopover.isVisible()).toBe(false);
+    expect(await verBtn.getAttribute("aria-expanded")).toBe("false");
+    expect(await verBtn.isVisible()).toBe(false);
+
+    // Return to Create, open model switcher popover, then switch to Community via keyboard ArrowRight (no pointerdown!)
+    await createBtn.click();
+    await expect.poll(() => p.locator("#appWindow").evaluate((el) => el.classList.contains("mode-community"))).toBe(false);
+    await modelPill.click();
+    await modelPopover.waitFor({ state: "visible" });
+    expect(await modelPill.getAttribute("aria-expanded")).toBe("true");
+
+    await p.evaluate(() => {
+      document.getElementById("workspace-mode-seg")?.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true, cancelable: true }),
+      );
+    });
+    await expect.poll(() => p.locator("#appWindow").evaluate((el) => el.classList.contains("mode-community"))).toBe(true);
+    expect(await modelPopover.isVisible()).toBe(false);
+    expect(await modelPopover.evaluate((el) => el.classList.contains("hidden"))).toBe(true);
+    expect(await modelPill.getAttribute("aria-expanded")).toBe("false");
+    expect(await p.locator("#cloud-community-overlay").isVisible()).toBe(true);
+
+    // Switch back to Create: left rail, version pill, and popovers restore smoothly
+    await createBtn.click();
+    await expect.poll(() => p.locator("#appWindow").evaluate((el) => el.classList.contains("mode-community"))).toBe(false);
+    await expect.poll(() => p.locator(".rail").evaluate((el) => el.getBoundingClientRect().width)).toBeGreaterThanOrEqual(48);
+    expect(await verBtn.isVisible()).toBe(true);
+    await verBtn.click();
+    await verPopover.waitFor({ state: "visible" });
+    await p.keyboard.press("Escape");
+    await verPopover.waitFor({ state: "hidden" });
+
+    expect(pageErrors).toEqual([]);
+    expect(consoleErrors).toEqual([]);
+  });
 });

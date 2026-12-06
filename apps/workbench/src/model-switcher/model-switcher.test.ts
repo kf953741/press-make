@@ -3,6 +3,7 @@ import { AiSettingsSchema, type AiSettings } from "@pressmake/protocol";
 import { createAiSettingsState, enqueueAiSettingsWrite, waitForAiSettingsWrites } from "../settings/ai-settings-sync.js";
 import type { SettingsLocalState, SettingsModalContext } from "../settings/types.js";
 import {
+  MODEL_SWITCHER_DISMISS_EVENT,
   computeModelSwitcherPosition,
   createCompactModelSwitcherController,
   formatCompactEffortLabel,
@@ -649,6 +650,29 @@ describe("createCompactModelSwitcherController DOM interactions (zero innerHTML)
     await h.controller.quickSwitchClaudeCodeModel("claude-haiku-4-5", "Haiku", "max");
     expect(h.getAiSettings().claudeCode?.effort).toBeUndefined();
     expect(h.nodes.modelEffort.classList.contains("hidden")).toBe(true);
+  });
+
+  it("closes an open model switcher popover when MODEL_SWITCHER_DISMISS_EVENT fires", () => {
+    const listeners = new Map<string, Array<() => void>>();
+    const win = globalThis.window as unknown as {
+      addEventListener: (ev: string, fn: () => void) => void;
+    };
+    win.addEventListener = (ev: string, fn: () => void) => {
+      const list = listeners.get(ev) ?? [];
+      list.push(fn);
+      listeners.set(ev, list);
+    };
+    const h = buildControllerHarness();
+    h.controller.openModelSwitcher();
+    expect(h.localState.modelSwitcherOpen).toBe(true);
+    expect(h.nodes.popover.classList.contains("hidden")).toBe(false);
+    expect(h.nodes.btnComposerAi.getAttribute("aria-expanded")).toBe("true");
+
+    for (const fn of listeners.get(MODEL_SWITCHER_DISMISS_EVENT) ?? []) fn();
+
+    expect(h.localState.modelSwitcherOpen).toBe(false);
+    expect(h.nodes.popover.classList.contains("hidden")).toBe(true);
+    expect(h.nodes.btnComposerAi.getAttribute("aria-expanded")).toBe("false");
   });
 });
 

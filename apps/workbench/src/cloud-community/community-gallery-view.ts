@@ -20,7 +20,6 @@ import {
   createHeartIcon,
   createSvgIcon,
   formatCompactCount,
-  getAuthorAvatarColor,
   getAuthorInitial,
   isSafeDesktopCoverImageSrc,
   isUnauthorizedCloudError,
@@ -30,6 +29,7 @@ import {
 
 export interface CloudCommunityGalleryViewOptions {
   readonly container: HTMLElement | null;
+  readonly accountSlot?: HTMLElement | null;
   readonly bridge: Partial<PressMakeCloudDesktopBridge>;
   readonly t: (key: I18nKey, params?: I18nParams) => string;
   readonly onSelectCard?: (card: CloudCommunityReleaseCard) => void;
@@ -63,10 +63,36 @@ interface PendingBrowserLogin {
   readonly result: CloudBeginBrowserLoginResult;
 }
 
+type OpenFilterMenu = "range" | "engine" | null;
+
 function errorToMessage(err: unknown): string {
   if (err instanceof Error && err.message) return err.message;
   if (typeof err === "string") return err;
   return String(err ?? "");
+}
+
+function extractPortalHost(rawOrigin: string | null | undefined): string {
+  try {
+    return new URL(rawOrigin || DEFAULT_PORTAL_ORIGIN).host;
+  } catch {
+    return "play.bigsmart.cc";
+  }
+}
+
+function createChevronDownIcon(size = 12): Element {
+  return createSvgIcon({
+    size,
+    strokeWidth: "1.7",
+    paths: [{ tag: "polyline", attrs: { points: "6 9 12 15 18 9" } }],
+  });
+}
+
+function createCheckIcon(size = 12): Element {
+  return createSvgIcon({
+    size,
+    strokeWidth: "2",
+    paths: [{ tag: "polyline", attrs: { points: "20 6 9 17 4 12" } }],
+  });
 }
 
 export class CloudCommunityGalleryView {
@@ -95,7 +121,7 @@ export class CloudCommunityGalleryView {
   private loadError = "";
   private hasLoadedOnce = false;
 
-  // Auth & portal origin state
+  // Auth, popovers & portal origin state
   private authStatus: CloudDesktopAuthStatus | null = null;
   private authLoading = false;
   private authBusy = false;
@@ -105,6 +131,8 @@ export class CloudCommunityGalleryView {
   private manualCodeOpen = false;
   private manualCodeDraft = "";
   private originInfo: CloudDesktopPortalOriginInfo | null = null;
+  private acctPopoverOpen = false;
+  private openFilterMenu: OpenFilterMenu = null;
 
   // Optimistic like tracking
   private readonly likeInFlight = new Set<string>();
@@ -113,16 +141,49 @@ export class CloudCommunityGalleryView {
   private searchTimer: ReturnType<typeof setTimeout> | null = null;
 
   // Persistent DOM slots inside container (keeps search input & IME focus intact)
-  private titleEl: HTMLElement | null = null;
-  private subtitleEl: HTMLElement | null = null;
-  private headerActionsEl: HTMLElement | null = null;
   private toolbarLeftEl: HTMLElement | null = null;
   private searchInputEl: HTMLInputElement | null = null;
+  private searchKbdEl: HTMLElement | null = null;
   private searchClearBtnEl: HTMLButtonElement | null = null;
+  private standaloneAccountHostEl: HTMLElement | null = null;
   private authBannerHostEl: HTMLElement | null = null;
   private contentHostEl: HTMLElement | null = null;
 
-  constructor(private readonly opts: CloudCommunityGalleryViewOptions) {}
+  private readonly onDocumentClick: (ev: Event) => void;
+
+  constructor(private readonly opts: CloudCommunityGalleryViewOptions) {
+    this.onDocumentClick = (ev: Event) => {
+      if (!this.opened) return;
+      if (!this.acctPopoverOpen && this.openFilterMenu === null) return;
+      const target = ev.target as Node | null;
+      const accountHost = this.getAccountHost();
+      const insideAccount = Boolean(
+        target && accountHost && typeof accountHost.contains === "function" && accountHost.contains(target),
+      );
+      const insideToolbar = Boolean(
+        target &&
+          this.toolbarLeftEl &&
+          typeof this.toolbarLeftEl.contains === "function" &&
+          this.toolbarLeftEl.contains(target),
+      );
+      let changed = false;
+      if (this.acctPopoverOpen && !insideAccount) {
+        this.acctPopoverOpen = false;
+        changed = true;
+      }
+      if (this.openFilterMenu !== null && !insideToolbar) {
+        this.openFilterMenu = null;
+        changed = true;
+      }
+      if (changed) {
+        this.renderAccountSlot();
+        this.renderToolbar();
+      }
+    };
+    if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+      document.addEventListener("click", this.onDocumentClick);
+    }
+  }
 
   isOpen(): boolean {
     return this.opened;
@@ -156,6 +217,8 @@ export class CloudCommunityGalleryView {
     const container = this.opts.container;
     if (!container) return;
     this.opened = true;
+    this.acctPopoverOpen = false;
+    this.openFilterMenu = null;
     container.classList.remove("hidden");
     container.setAttribute("aria-hidden", "false");
     this.ensureShellDom();
@@ -169,6 +232,8 @@ export class CloudCommunityGalleryView {
     this.feedSeq += 1;
     this.loading = false;
     this.loadingMore = false;
+    this.acctPopoverOpen = false;
+    this.openFilterMenu = null;
     if (this.mine) {
       this.items = [];
       this.nextCursor = null;
@@ -180,27 +245,60 @@ export class CloudCommunityGalleryView {
       container.classList.add("hidden");
       container.setAttribute("aria-hidden", "true");
     }
+    this.renderAccountSlot();
     if (wasOpen) {
       this.opts.onClose?.();
     }
   }
 
+  /** Closes any open account or filter dropdown popover; returns true if one was dismissed. */
+  closeActivePopovers(): boolean {
+    let closed = false;
+    if (this.acctPopoverOpen) {
+      this.acctPopoverOpen = false;
+      closed = true;
+    }
+    if (this.openFilterMenu !== null) {
+      this.openFilterMenu = null;
+      closed = true;
+    }
+    if (closed) {
+      this.renderAccountSlot();
+      this.renderToolbar();
+    }
+    return closed;
+  }
+
+  focusSearch(): void {
+    this.searchInputEl?.focus?.();
+    this.searchInputEl?.select?.();
+  }
+
   setSort(nextSort: CloudFeedPrimarySort): void {
     if (this.sort === nextSort) return;
     this.sort = nextSort;
+    this.openFilterMenu = null;
     this.renderToolbar();
     void this.fetchFeed({ reset: true });
   }
 
   setRange(nextRange: CloudFeedTimeRange): void {
-    if (this.range === nextRange) return;
+    this.openFilterMenu = null;
+    if (this.range === nextRange) {
+      this.renderToolbar();
+      return;
+    }
     this.range = nextRange;
     this.renderToolbar();
     void this.fetchFeed({ reset: true });
   }
 
   setEngine(nextEngine: CloudSupportedEngineId | null): void {
-    if (this.engineId === nextEngine) return;
+    this.openFilterMenu = null;
+    if (this.engineId === nextEngine) {
+      this.renderToolbar();
+      return;
+    }
     this.engineId = nextEngine;
     this.renderToolbar();
     void this.fetchFeed({ reset: true });
@@ -215,12 +313,16 @@ export class CloudCommunityGalleryView {
   }
 
   setMine(nextMine: boolean): void {
-    if (this.mine === nextMine) return;
+    this.acctPopoverOpen = false;
+    if (this.mine === nextMine) {
+      this.renderAccountSlot();
+      return;
+    }
     this.mine = nextMine;
     this.items = [];
     this.nextCursor = null;
     this.loadError = "";
-    this.renderHeaderActions();
+    this.renderAccountSlot();
     this.renderToolbar();
     if (this.mine && !this.isSignedIn()) {
       this.feedSeq += 1;
@@ -277,9 +379,55 @@ export class CloudCommunityGalleryView {
   }
 
   openAuthPrompt(): void {
+    this.acctPopoverOpen = false;
+    this.openFilterMenu = null;
     this.authDrawerOpen = true;
     this.authError = "";
+    this.renderAccountSlot();
     this.renderAuthBanner();
+  }
+
+  async logout(): Promise<void> {
+    if (this.authBusy || typeof this.opts.bridge.cloudLogout !== "function") return;
+    const seq = ++this.authSeq;
+    this.authBusy = true;
+    this.acctPopoverOpen = false;
+    this.authError = "";
+    this.renderAccountSlot();
+    try {
+      await this.opts.bridge.cloudLogout();
+      if (seq !== this.authSeq) return;
+      this.authStatus = {
+        signedIn: false,
+        portalOrigin: this.authStatus?.portalOrigin ?? this.originInfo?.portalOrigin ?? DEFAULT_PORTAL_ORIGIN,
+        user: null,
+        quotas: null,
+        expiresAt: null,
+      };
+      this.pendingLogin = null;
+      this.manualCodeOpen = false;
+      this.manualCodeDraft = "";
+      this.authDrawerOpen = false;
+      if (this.mine) {
+        this.mine = false;
+        this.items = [];
+        this.nextCursor = null;
+      }
+      this.opts.showToast?.(this.opts.t("pmCommunity.auth.signedOutToast"), 2400);
+      if (this.opened) {
+        void this.fetchFeed({ reset: true });
+      }
+    } catch (err) {
+      if (seq !== this.authSeq) return;
+      this.authError = this.opts.t("pmCloud.auth.error", { error: errorToMessage(err) });
+    } finally {
+      if (seq === this.authSeq) {
+        this.authBusy = false;
+        this.renderAccountSlot();
+        this.renderToolbar();
+        this.renderAuthBanner();
+      }
+    }
   }
 
   async refresh(): Promise<void> {
@@ -321,8 +469,6 @@ export class CloudCommunityGalleryView {
     if (!this.opts.container) return;
     this.ensureShellDom();
     const t = this.opts.t;
-    if (this.titleEl) this.titleEl.textContent = t("pmCommunity.title");
-    if (this.subtitleEl) this.subtitleEl.textContent = t("pmCommunity.subtitle");
     if (this.searchInputEl) {
       this.searchInputEl.placeholder = t("pmCommunity.search.placeholder");
       this.searchInputEl.setAttribute("aria-label", t("pmCommunity.search.aria"));
@@ -331,7 +477,7 @@ export class CloudCommunityGalleryView {
       }
     }
     this.syncSearchClearButton();
-    this.renderHeaderActions();
+    this.renderAccountSlot();
     this.renderToolbar();
     this.renderAuthBanner();
     this.renderContent();
@@ -344,12 +490,36 @@ export class CloudCommunityGalleryView {
     this.originSeq += 1;
     this.opened = false;
     this.shellMounted = false;
+    this.acctPopoverOpen = false;
+    this.openFilterMenu = null;
+    if (typeof document !== "undefined" && typeof document.removeEventListener === "function") {
+      document.removeEventListener("click", this.onDocumentClick);
+    }
+    this.opts.accountSlot?.replaceChildren();
     this.opts.container?.replaceChildren();
   }
 
   // ============================================================================
   // Async Data & Auth Orchestration (Generation-Fenced)
   // ============================================================================
+
+  private getAccountHost(): HTMLElement | null {
+    return this.opts.accountSlot ?? this.standaloneAccountHostEl;
+  }
+
+  private getOriginConfig(): CloudOriginConfigInput {
+    return this.originInfo
+      ? {
+          portalOrigin: this.originInfo.portalOrigin,
+          sandboxHostPattern: this.originInfo.sandboxHostPattern,
+          allowLocalhostHttp: this.originInfo.allowLocalhostHttp,
+        }
+      : {
+          portalOrigin: DEFAULT_PORTAL_ORIGIN,
+          sandboxHostPattern: DEFAULT_SANDBOX_HOST_PATTERN,
+          allowLocalhostHttp: false,
+        };
+  }
 
   private async openAndSync(): Promise<void> {
     if (typeof this.opts.bridge.cloudGetAuthStatus === "function") {
@@ -374,8 +544,11 @@ export class CloudCommunityGalleryView {
       if (seq !== this.originSeq || !info) return;
       this.originInfo = info;
       this.opts.onPortalOriginResolved?.(info);
-      if (this.opened && this.items.length > 0) {
-        this.renderContent();
+      if (this.opened) {
+        this.renderAccountSlot();
+        if (this.items.length > 0) {
+          this.renderContent();
+        }
       }
     } catch {
       // Keep default origin policy fallback
@@ -391,7 +564,7 @@ export class CloudCommunityGalleryView {
     this.authLoading = true;
     this.authError = "";
     if (this.opened) {
-      this.renderHeaderActions();
+      this.renderAccountSlot();
       this.renderAuthBanner();
     }
     try {
@@ -420,7 +593,7 @@ export class CloudCommunityGalleryView {
       if (seq === this.authSeq) {
         this.authLoading = false;
         if (this.opened) {
-          this.renderHeaderActions();
+          this.renderAccountSlot();
           this.renderAuthBanner();
           if (this.mine) this.renderContent();
         }
@@ -497,7 +670,7 @@ export class CloudCommunityGalleryView {
     } finally {
       if (seq === this.authSeq) {
         this.authBusy = false;
-        this.renderHeaderActions();
+        this.renderAccountSlot();
         this.renderAuthBanner();
         if (this.mine && !this.isSignedIn()) this.renderContent();
       }
@@ -570,7 +743,7 @@ export class CloudCommunityGalleryView {
         this.items = [];
         this.nextCursor = null;
         this.loadError = "";
-        this.renderHeaderActions();
+        this.renderAccountSlot();
       } else {
         this.loadError = this.opts.t("pmCommunity.error.loadFailed", {
           error: errorToMessage(err),
@@ -592,7 +765,6 @@ export class CloudCommunityGalleryView {
       return;
     }
 
-    // If we know the viewer is signed out, guide them to sign in without mutating state
     if (this.authStatus !== null && !this.authStatus.signedIn) {
       this.opts.showToast?.(t("pmCommunity.like.signInRequired"), 3000);
       this.openAuthPrompt();
@@ -612,7 +784,6 @@ export class CloudCommunityGalleryView {
     const viewerId = this.authStatus?.user?.id;
     this.likeInFlight.add(releaseId);
 
-    // Optimistic update
     this.applyEngagementPatch(releaseId, {
       viewerHasLiked: nextLiked,
       likeCount: optimisticCount,
@@ -635,7 +806,6 @@ export class CloudCommunityGalleryView {
       });
     } catch (err) {
       if (this.authStatus?.user?.id !== viewerId) return;
-      // Rollback optimistic update on failure
       this.applyEngagementPatch(releaseId, {
         viewerHasLiked: prevLiked,
         likeCount: prevCount,
@@ -672,49 +842,7 @@ export class CloudCommunityGalleryView {
     const shell = document.createElement("div");
     shell.className = "pm-community-shell";
 
-    // 1. Top Header
-    const header = document.createElement("header");
-    header.className = "pm-community-header";
-
-    const brandBlock = document.createElement("div");
-    brandBlock.className = "pm-community-brand-block";
-
-    const brandIcon = document.createElement("div");
-    brandIcon.className = "pm-community-brand-icon";
-    brandIcon.appendChild(
-      createSvgIcon({
-        size: 19,
-        paths: [
-          { tag: "circle", attrs: { cx: "12", cy: "12", r: "9.2" } },
-          { tag: "polygon", attrs: { points: "15.8 8.2 13.7 13.7 8.2 15.8 10.3 10.3 15.8 8.2" } },
-        ],
-      }),
-    );
-
-    const headingWrap = document.createElement("div");
-    headingWrap.className = "pm-community-heading-wrap";
-
-    const title = document.createElement("h2");
-    title.className = "pm-community-title";
-    title.textContent = t("pmCommunity.title");
-    this.titleEl = title;
-
-    const subtitle = document.createElement("p");
-    subtitle.className = "pm-community-subtitle";
-    subtitle.textContent = t("pmCommunity.subtitle");
-    this.subtitleEl = subtitle;
-
-    headingWrap.append(title, subtitle);
-    brandBlock.append(brandIcon, headingWrap);
-
-    const headerActions = document.createElement("div");
-    headerActions.className = "pm-community-header-actions";
-    this.headerActionsEl = headerActions;
-
-    header.append(brandBlock, headerActions);
-    shell.appendChild(header);
-
-    // 2. Filter Toolbar
+    // 1. Quiet Typographic Filter Strip (ZERO outer box border, single 1px bottom hairline)
     const toolbar = document.createElement("div");
     toolbar.className = "pm-community-toolbar";
 
@@ -725,16 +853,17 @@ export class CloudCommunityGalleryView {
     const toolbarRight = document.createElement("div");
     toolbarRight.className = "pm-community-toolbar-right";
 
-    const searchWrap = document.createElement("div");
+    const searchWrap = document.createElement("label");
     searchWrap.className = "pm-community-search-wrap";
 
     const searchIcon = document.createElement("span");
     searchIcon.className = "pm-community-search-icon";
     searchIcon.appendChild(
       createSvgIcon({
-        size: 14,
+        size: 13,
+        strokeWidth: "1.6",
         paths: [
-          { tag: "circle", attrs: { cx: "11", cy: "11", r: "7" } },
+          { tag: "circle", attrs: { cx: "11", cy: "11", r: "6.8" } },
           { tag: "line", attrs: { x1: "20", y1: "20", x2: "16.2", y2: "16.2" } },
         ],
       }),
@@ -763,30 +892,45 @@ export class CloudCommunityGalleryView {
     });
     this.searchInputEl = searchInput;
 
+    const searchKbd = document.createElement("span");
+    searchKbd.className = "pm-community-search-kbd";
+    searchKbd.setAttribute("aria-hidden", "true");
+    searchKbd.textContent = "⌘K";
+    this.searchKbdEl = searchKbd;
+
     const searchClear = document.createElement("button");
     searchClear.type = "button";
     searchClear.className = "pm-community-search-clear hidden";
     searchClear.dataset.communityAction = "clear-search";
     searchClear.textContent = "×";
     searchClear.setAttribute("aria-label", t("pmCommunity.search.clear"));
-    searchClear.addEventListener("click", () => {
+    searchClear.addEventListener("click", (ev) => {
+      ev.preventDefault();
       this.setSearchQuery("", true);
       this.searchInputEl?.focus?.();
     });
     this.searchClearBtnEl = searchClear;
 
-    searchWrap.append(searchIcon, searchInput, searchClear);
+    searchWrap.append(searchIcon, searchInput, searchKbd, searchClear);
     toolbarRight.appendChild(searchWrap);
+
+    if (!this.opts.accountSlot) {
+      const standaloneAcct = document.createElement("div");
+      standaloneAcct.className = "pm-community-standalone-acct";
+      this.standaloneAccountHostEl = standaloneAcct;
+      toolbarRight.appendChild(standaloneAcct);
+    }
+
     toolbar.append(toolbarLeft, toolbarRight);
     shell.appendChild(toolbar);
 
-    // 3. Collapsible Inline Auth Drawer
+    // 2. Collapsible Inline Auth Drawer
     const authBannerHost = document.createElement("div");
     authBannerHost.dataset.communityAuthHost = "true";
     this.authBannerHostEl = authBannerHost;
     shell.appendChild(authBannerHost);
 
-    // 4. Main Gallery / State Host
+    // 3. Main Gallery / State Host
     const contentHost = document.createElement("div");
     contentHost.dataset.communityContent = "true";
     this.contentHostEl = contentHost;
@@ -797,105 +941,170 @@ export class CloudCommunityGalleryView {
   }
 
   private syncSearchClearButton(): void {
-    if (!this.searchClearBtnEl) return;
-    this.searchClearBtnEl.classList.toggle("hidden", this.searchDraft.length === 0);
+    const hasQuery = this.searchDraft.length > 0;
+    this.searchClearBtnEl?.classList.toggle("hidden", !hasQuery);
+    this.searchKbdEl?.classList.toggle("hidden", hasQuery);
   }
 
-  private renderHeaderActions(): void {
-    const host = this.headerActionsEl;
+  private renderAccountSlot(): void {
+    const host = this.getAccountHost();
     if (!host) return;
+    if (!this.opened) {
+      host.replaceChildren();
+      return;
+    }
+
     const t = this.opts.t;
-    const nodes: HTMLElement[] = [];
+    const originConfig = this.getOriginConfig();
 
-    // "My Games" toggle button
-    const mineBtn = document.createElement("button");
-    mineBtn.type = "button";
-    mineBtn.className = `pm-community-btn${this.mine ? " is-active" : ""}`;
-    mineBtn.dataset.communityFilter = "mine";
-    mineBtn.setAttribute("aria-pressed", this.mine ? "true" : "false");
-    mineBtn.appendChild(
-      createSvgIcon({
-        size: 13,
-        paths: [
-          { tag: "rect", attrs: { x: "3", y: "4", width: "18", height: "16", rx: "3" } },
-          { tag: "path", attrs: { d: "M8 10h2m-1-1v2M14.5 11.5h.01M16.5 9.5h.01" } },
-        ],
-      }),
-    );
-    const mineLabel = document.createElement("span");
-    mineLabel.textContent = t("pmCommunity.filter.mine");
-    mineBtn.appendChild(mineLabel);
-    mineBtn.addEventListener("click", () => this.setMine(!this.mine));
-    nodes.push(mineBtn);
-
-    // Auth chip or Sign-in button
     if (this.authStatus?.signedIn && this.authStatus.user) {
-      const chip = document.createElement("div");
-      chip.className = "pm-community-account-chip";
-      chip.dataset.communityAuthStatus = "signed-in";
+      const user = this.authStatus.user;
+      const wrap = document.createElement("div");
+      wrap.className = "pm-community-acct-wrap";
 
-      const badge = document.createElement("span");
-      badge.className = "pm-community-avatar-fallback";
-      badge.style.background = getAuthorAvatarColor(
-        this.authStatus.user.id || this.authStatus.user.handle,
-      );
-      badge.textContent = getAuthorInitial(this.authStatus.user);
+      // Restrained 28px titanium-gray circular avatar button (NO neon purple!)
+      const avatarBtn = document.createElement("button");
+      avatarBtn.type = "button";
+      avatarBtn.className = `pm-community-acct-btn${this.acctPopoverOpen ? " is-open" : ""}`;
+      avatarBtn.dataset.communityAction = "toggle-account-menu";
+      avatarBtn.dataset.communityAuthStatus = "signed-in";
+      avatarBtn.setAttribute("aria-haspopup", "menu");
+      avatarBtn.setAttribute("aria-expanded", this.acctPopoverOpen ? "true" : "false");
+      avatarBtn.setAttribute("aria-label", t("pmCommunity.auth.accountAria"));
+      avatarBtn.title = `${user.displayName || user.handle} · ${t("pmCommunity.auth.accountAria")}`;
 
-      const name = document.createElement("span");
-      name.className = "pm-community-account-name";
-      name.textContent = this.authStatus.user.displayName || this.authStatus.user.handle;
-      name.title = `@${this.authStatus.user.handle}`;
+      const initialsText = getAuthorInitial(user);
+      if (isSafeDesktopCoverImageSrc(user.avatarUrl, originConfig)) {
+        const img = document.createElement("img");
+        img.className = "pm-community-acct-avatar-img";
+        img.alt = user.displayName || user.handle;
+        img.src = user.avatarUrl!.trim();
+        img.addEventListener("error", () => {
+          avatarBtn.replaceChildren();
+          avatarBtn.textContent = initialsText;
+        });
+        avatarBtn.appendChild(img);
+      } else {
+        avatarBtn.textContent = initialsText;
+      }
 
-      chip.append(badge, name);
-      nodes.push(chip);
-    } else if (typeof this.opts.bridge.cloudBeginBrowserLogin === "function") {
+      avatarBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        this.openFilterMenu = null;
+        this.acctPopoverOpen = !this.acctPopoverOpen;
+        this.renderToolbar();
+        this.renderAccountSlot();
+      });
+      wrap.appendChild(avatarBtn);
+
+      // macOS Frosted Glass Account Popover
+      const popover = document.createElement("div");
+      popover.className = `pm-community-acct-popover${this.acctPopoverOpen ? "" : " hidden"}`;
+      popover.dataset.communityAccountPopover = "true";
+      popover.setAttribute("role", "menu");
+
+      const head = document.createElement("div");
+      head.className = "pm-community-acct-head";
+
+      const nameEl = document.createElement("div");
+      nameEl.className = "pm-community-acct-name";
+      nameEl.textContent = user.displayName || user.handle;
+
+      const subEl = document.createElement("div");
+      subEl.className = "pm-community-acct-sub";
+      const portalHost = extractPortalHost(this.originInfo?.portalOrigin ?? this.authStatus.portalOrigin);
+      subEl.textContent = t("pmCommunity.auth.connectedSub", { host: portalHost });
+
+      head.append(nameEl, subEl);
+      popover.appendChild(head);
+
+      // Item 1: My Releases
+      const mineItem = document.createElement("button");
+      mineItem.type = "button";
+      mineItem.className = `pm-community-acct-item${this.mine ? " is-active" : ""}`;
+      mineItem.dataset.communityFilter = "mine";
+      mineItem.setAttribute("role", "menuitemradio");
+      mineItem.setAttribute("aria-checked", this.mine ? "true" : "false");
+      const mineText = document.createElement("span");
+      mineText.textContent = t("pmCommunity.filter.mine");
+      mineItem.appendChild(mineText);
+      if (typeof this.authStatus.quotas?.activeReleasesUsed === "number") {
+        const countEl = document.createElement("span");
+        countEl.className = "pm-community-acct-count";
+        countEl.textContent = String(this.authStatus.quotas.activeReleasesUsed);
+        mineItem.appendChild(countEl);
+      }
+      mineItem.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        this.setMine(true);
+      });
+      popover.appendChild(mineItem);
+
+      // Item 2: All Community Games
+      const allItem = document.createElement("button");
+      allItem.type = "button";
+      allItem.className = `pm-community-acct-item${!this.mine ? " is-active" : ""}`;
+      allItem.dataset.communityFilter = "all";
+      allItem.setAttribute("role", "menuitemradio");
+      allItem.setAttribute("aria-checked", !this.mine ? "true" : "false");
+      const allText = document.createElement("span");
+      allText.textContent = t("pmCommunity.filter.allGames");
+      allItem.appendChild(allText);
+      allItem.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        this.setMine(false);
+      });
+      popover.appendChild(allItem);
+
+      // Item 3: Sign Out
+      if (typeof this.opts.bridge.cloudLogout === "function") {
+        const sep = document.createElement("div");
+        sep.className = "pm-community-acct-sep";
+        sep.setAttribute("aria-hidden", "true");
+        popover.appendChild(sep);
+
+        const logoutItem = document.createElement("button");
+        logoutItem.type = "button";
+        logoutItem.className = "pm-community-acct-item is-muted";
+        logoutItem.dataset.communityAction = "logout";
+        logoutItem.setAttribute("role", "menuitem");
+        logoutItem.disabled = this.authBusy;
+        const logoutText = document.createElement("span");
+        logoutText.textContent = t("pmCommunity.auth.signOut");
+        logoutItem.appendChild(logoutText);
+        logoutItem.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          void this.logout();
+        });
+        popover.appendChild(logoutItem);
+      }
+
+      wrap.appendChild(popover);
+      host.replaceChildren(wrap);
+      return;
+    }
+
+    if (typeof this.opts.bridge.cloudBeginBrowserLogin === "function") {
       const signInBtn = document.createElement("button");
       signInBtn.type = "button";
-      signInBtn.className = `pm-community-btn${this.authDrawerOpen ? " is-active" : ""}`;
+      signInBtn.className = `pm-community-signin-btn${this.authDrawerOpen ? " is-active" : ""}`;
       signInBtn.dataset.communityAction = "toggle-auth";
       signInBtn.disabled = this.authLoading;
       signInBtn.textContent = this.authLoading
         ? t("pmCloud.auth.loading")
         : t("pmCommunity.auth.signInBtn");
-      signInBtn.addEventListener("click", () => {
+      signInBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
         this.authDrawerOpen = !this.authDrawerOpen;
         this.authError = "";
-        this.renderHeaderActions();
+        this.renderAccountSlot();
         this.renderAuthBanner();
       });
-      nodes.push(signInBtn);
+      host.replaceChildren(signInBtn);
+      return;
     }
 
-    // Refresh button
-    const refreshBtn = document.createElement("button");
-    refreshBtn.type = "button";
-    refreshBtn.className = "pm-community-btn is-icon-only";
-    refreshBtn.dataset.communityAction = "refresh";
-    refreshBtn.title = t("pmCommunity.action.refresh");
-    refreshBtn.setAttribute("aria-label", t("pmCommunity.action.refresh"));
-    refreshBtn.disabled = this.loading;
-    refreshBtn.appendChild(
-      createSvgIcon({
-        size: 14,
-        paths: [
-          { tag: "polyline", attrs: { points: "23 4 23 10 17 10" } },
-          { tag: "path", attrs: { d: "M20.49 15a9 9 0 1 1-2.12-9.36L23 10" } },
-        ],
-      }),
-    );
-    refreshBtn.addEventListener("click", () => void this.refresh());
-    nodes.push(refreshBtn);
-
-    // Return / Close button
-    const closeBtn = document.createElement("button");
-    closeBtn.type = "button";
-    closeBtn.className = "pm-community-btn is-ghost";
-    closeBtn.dataset.communityAction = "close";
-    closeBtn.textContent = t("pmCommunity.action.back");
-    closeBtn.addEventListener("click", () => this.close());
-    nodes.push(closeBtn);
-
-    host.replaceChildren(...nodes);
+    host.replaceChildren();
   }
 
   private renderToolbar(): void {
@@ -904,8 +1113,8 @@ export class CloudCommunityGalleryView {
     const t = this.opts.t;
     const nodes: HTMLElement[] = [];
 
-    // 1. Sort Segmented Tabs (最新发布 / 最多浏览 / 最多点赞)
-    const sortGroup = document.createElement("div");
+    // 1. Pure Typographic Sort Nav (最新 · 最多浏览 · 最多点赞)
+    const sortGroup = document.createElement("nav");
     sortGroup.className = "pm-community-sort-group";
     sortGroup.setAttribute("role", "tablist");
     sortGroup.setAttribute("aria-label", t("pmCommunity.sort.aria"));
@@ -928,60 +1137,74 @@ export class CloudCommunityGalleryView {
     }
     nodes.push(sortGroup);
 
-    // 2. Time Range Dropdown (不限时间 / 本周 / 本月)
-    const rangeSelect = document.createElement("select");
-    rangeSelect.className = "pm-community-select";
-    rangeSelect.dataset.communityRange = "true";
-    rangeSelect.setAttribute("aria-label", t("pmCommunity.range.aria"));
+    // Subtle hairline vertical divider
+    const vdiv = document.createElement("span");
+    vdiv.className = "pm-community-vdiv";
+    vdiv.setAttribute("aria-hidden", "true");
+    nodes.push(vdiv);
 
+    // 2. Frameless Ghost Filter: Time Range (全部时间 ⌄)
     const rangeDefs: ReadonlyArray<{ readonly id: CloudFeedTimeRange; readonly labelKey: I18nKey }> = [
       { id: "all", labelKey: "pmCommunity.range.all" },
       { id: "week", labelKey: "pmCommunity.range.week" },
       { id: "month", labelKey: "pmCommunity.range.month" },
     ];
-    for (const def of rangeDefs) {
-      const opt = document.createElement("option");
-      opt.value = def.id;
-      opt.textContent = t(def.labelKey);
-      if (this.range === def.id) {
-        opt.selected = true;
-      }
-      rangeSelect.appendChild(opt);
-    }
-    rangeSelect.value = this.range;
-    rangeSelect.addEventListener("change", () => {
-      const val = rangeSelect.value;
-      if (val === "all" || val === "week" || val === "month") {
-        this.setRange(val);
-      }
-    });
-    nodes.push(rangeSelect);
+    const activeRangeDef = rangeDefs.find((d) => d.id === this.range) ?? rangeDefs[0]!;
+    nodes.push(
+      this.buildGhostFilterDropdown({
+        menuKey: "range",
+        ariaLabel: t("pmCommunity.range.aria"),
+        label: t(activeRangeDef.labelKey),
+        filtered: this.range !== "all",
+        options: rangeDefs.map((def) => ({
+          value: def.id,
+          label: t(def.labelKey),
+          selected: this.range === def.id,
+          dataAttrName: "communityRangeOption",
+          onSelect: () => this.setRange(def.id),
+        })),
+      }),
+    );
 
-    // 3. Engine filter pills (全部 / 2D / 3D)
-    const engineGroup = document.createElement("div");
-    engineGroup.className = "pm-community-engine-pills";
+    // 3. Frameless Ghost Filter: Engine Type (全部类型 ⌄)
     const engineDefs: ReadonlyArray<{
       readonly id: CloudSupportedEngineId | null;
       readonly attr: string;
       readonly labelKey: I18nKey;
     }> = [
       { id: null, attr: "all", labelKey: "pmCommunity.engine.all" },
-      { id: "phaser-2d", attr: "phaser-2d", labelKey: "pmCommunity.engine.2d" },
       { id: "three-3d", attr: "three-3d", labelKey: "pmCommunity.engine.3d" },
+      { id: "phaser-2d", attr: "phaser-2d", labelKey: "pmCommunity.engine.2d" },
     ];
-    for (const def of engineDefs) {
-      const btn = document.createElement("button");
-      btn.type = "button";
-      btn.className = `pm-community-pill-btn${this.engineId === def.id ? " is-active" : ""}`;
-      btn.dataset.communityEngine = def.attr;
-      btn.setAttribute("aria-pressed", this.engineId === def.id ? "true" : "false");
-      btn.textContent = t(def.labelKey);
-      btn.addEventListener("click", () => this.setEngine(def.id));
-      engineGroup.appendChild(btn);
-    }
-    nodes.push(engineGroup);
+    const activeEngineDef = engineDefs.find((d) => d.id === this.engineId) ?? engineDefs[0]!;
+    nodes.push(
+      this.buildGhostFilterDropdown({
+        menuKey: "engine",
+        ariaLabel: t("pmCommunity.engine.aria"),
+        label: t(activeEngineDef.labelKey),
+        filtered: this.engineId !== null,
+        options: engineDefs.map((def) => ({
+          value: def.attr,
+          label: t(def.labelKey),
+          selected: this.engineId === def.id,
+          dataAttrName: "communityEngineOption",
+          onSelect: () => this.setEngine(def.id),
+        })),
+      }),
+    );
 
-    // 4. Active tag pill (if filtering by a tag)
+    // 4. Dismissible "My Releases ×" chip (ONLY when filtering mine: true)
+    if (this.mine) {
+      const mineChip = document.createElement("button");
+      mineChip.type = "button";
+      mineChip.className = "pm-community-mine-chip";
+      mineChip.dataset.communityAction = "clear-mine";
+      mineChip.textContent = `${t("pmCommunity.filter.mineChip")} ×`;
+      mineChip.addEventListener("click", () => this.setMine(false));
+      nodes.push(mineChip);
+    }
+
+    // 5. Active tag chip (if filtering by a tag)
     if (this.tag) {
       const tagChip = document.createElement("span");
       tagChip.className = "pm-community-active-tag";
@@ -1002,10 +1225,81 @@ export class CloudCommunityGalleryView {
     left.replaceChildren(...nodes);
   }
 
+  private buildGhostFilterDropdown(params: {
+    readonly menuKey: "range" | "engine";
+    readonly ariaLabel: string;
+    readonly label: string;
+    readonly filtered: boolean;
+    readonly options: ReadonlyArray<{
+      readonly value: string;
+      readonly label: string;
+      readonly selected: boolean;
+      readonly dataAttrName: "communityRangeOption" | "communityEngineOption";
+      readonly onSelect: () => void;
+    }>;
+  }): HTMLElement {
+    const isOpen = this.openFilterMenu === params.menuKey;
+    const wrap = document.createElement("div");
+    wrap.className = "pm-community-filter-wrap";
+
+    const trigger = document.createElement("button");
+    trigger.type = "button";
+    trigger.className = `pm-community-ghost-btn${params.filtered ? " is-filtered" : ""}${isOpen ? " is-open" : ""}`;
+    trigger.dataset.communityFilterTrigger = params.menuKey;
+    trigger.setAttribute("aria-label", params.ariaLabel);
+    trigger.setAttribute("aria-haspopup", "menu");
+    trigger.setAttribute("aria-expanded", isOpen ? "true" : "false");
+
+    const labelSpan = document.createElement("span");
+    labelSpan.textContent = params.label;
+    trigger.append(labelSpan, createChevronDownIcon(12));
+    trigger.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      this.acctPopoverOpen = false;
+      this.openFilterMenu = this.openFilterMenu === params.menuKey ? null : params.menuKey;
+      this.renderAccountSlot();
+      this.renderToolbar();
+    });
+    wrap.appendChild(trigger);
+
+    const menu = document.createElement("div");
+    menu.className = `pm-community-filter-menu${isOpen ? "" : " hidden"}`;
+    menu.dataset.communityFilterMenu = params.menuKey;
+    menu.setAttribute("role", "menu");
+
+    for (const opt of params.options) {
+      const item = document.createElement("button");
+      item.type = "button";
+      item.className = `pm-community-filter-option${opt.selected ? " is-selected" : ""}`;
+      item.dataset[opt.dataAttrName] = opt.value;
+      item.setAttribute("role", "menuitemradio");
+      item.setAttribute("aria-checked", opt.selected ? "true" : "false");
+
+      const optText = document.createElement("span");
+      optText.textContent = opt.label;
+      item.appendChild(optText);
+
+      if (opt.selected) {
+        const checkWrap = document.createElement("span");
+        checkWrap.className = "pm-community-filter-check";
+        checkWrap.appendChild(createCheckIcon(12));
+        item.appendChild(checkWrap);
+      }
+
+      item.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        opt.onSelect();
+      });
+      menu.appendChild(item);
+    }
+
+    wrap.appendChild(menu);
+    return wrap;
+  }
+
   private renderAuthBanner(): void {
     const host = this.authBannerHostEl;
     if (!host) return;
-    // Hide top drawer when signed in, closed, or already showing the dedicated Mine signed-out card
     if (!this.authDrawerOpen || this.isSignedIn() || (this.mine && !this.isSignedIn())) {
       host.replaceChildren();
       return;
@@ -1025,24 +1319,13 @@ export class CloudCommunityGalleryView {
     }
 
     if (params.embeddedInMine) {
-      const iconWrap = document.createElement("div");
-      iconWrap.className = "pm-community-state-icon";
-      iconWrap.appendChild(
-        createSvgIcon({
-          size: 20,
-          paths: [
-            { tag: "path", attrs: { d: "M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2" } },
-            { tag: "circle", attrs: { cx: "12", cy: "7", r: "4" } },
-          ],
-        }),
-      );
       const heading = document.createElement("h3");
       heading.className = "pm-community-state-title";
       heading.textContent = t("pmCommunity.mine.signedOutTitle");
       const desc = document.createElement("p");
       desc.className = "pm-community-state-desc";
       desc.textContent = t("pmCommunity.mine.signedOutDesc");
-      panel.append(iconWrap, heading, desc);
+      panel.append(heading, desc);
     } else {
       const head = document.createElement("div");
       head.className = "pm-community-auth-panel-head";
@@ -1057,7 +1340,7 @@ export class CloudCommunityGalleryView {
       closeBtn.textContent = t("pmCloud.auth.cancelLogin");
       closeBtn.addEventListener("click", () => {
         this.authDrawerOpen = false;
-        this.renderHeaderActions();
+        this.renderAccountSlot();
         this.renderAuthBanner();
       });
       head.append(title, closeBtn);
@@ -1200,7 +1483,7 @@ export class CloudCommunityGalleryView {
       return;
     }
 
-    // 3. Initial loading skeleton
+    // 3. Initial loading skeleton (borderless 16:9 poster placeholders)
     if (this.loading && this.items.length === 0) {
       const grid = document.createElement("div");
       grid.className = "pm-community-grid";
@@ -1280,7 +1563,7 @@ export class CloudCommunityGalleryView {
             stateAttr: "empty",
             title: t("pmCommunity.empty.title"),
             desc: t("pmCommunity.empty.desc"),
-            actionLabel: t("pmCommunity.action.refresh"),
+            actionLabel: t("pmCommunity.action.retry"),
             actionName: "retry",
             onAction: () => void this.refresh(),
           }),
@@ -1289,11 +1572,9 @@ export class CloudCommunityGalleryView {
       return;
     }
 
-    // 6. Responsive 4-column 16:9 Card Grid
+    // 6. Apple TV+ / Arcade 4-Column Borderless 16:9 Poster Wall
     const wrapper = document.createElement("div");
-    wrapper.style.display = "flex";
-    wrapper.style.flexDirection = "column";
-    wrapper.style.gap = "16px";
+    wrapper.className = "pm-community-grid-wrap";
 
     if (this.loadError) {
       const errBanner = document.createElement("div");
@@ -1307,18 +1588,7 @@ export class CloudCommunityGalleryView {
     grid.className = "pm-community-grid";
     grid.dataset.communityGrid = "true";
 
-    const originConfig: CloudOriginConfigInput = this.originInfo
-      ? {
-          portalOrigin: this.originInfo.portalOrigin,
-          sandboxHostPattern: this.originInfo.sandboxHostPattern,
-          allowLocalhostHttp: this.originInfo.allowLocalhostHttp,
-        }
-      : {
-          portalOrigin: DEFAULT_PORTAL_ORIGIN,
-          sandboxHostPattern: DEFAULT_SANDBOX_HOST_PATTERN,
-          allowLocalhostHttp: false,
-        };
-
+    const originConfig = this.getOriginConfig();
     for (const card of this.items) {
       grid.appendChild(this.buildReleaseCard(card, originConfig));
     }
@@ -1348,6 +1618,8 @@ export class CloudCommunityGalleryView {
     originConfig: CloudOriginConfigInput,
   ): HTMLElement {
     const t = this.opts.t;
+    const engineShort = card.engineId === "three-3d" ? "3D" : "2D";
+
     const article = document.createElement("article");
     article.className = "pm-community-card";
     article.dataset.releaseId = card.releaseId;
@@ -1366,7 +1638,7 @@ export class CloudCommunityGalleryView {
       }
     });
 
-    // 1. 16:9 Cover
+    // 1. Full-Bleed Borderless 16:9 Artwork Frame (NO outer card shell, NO corner 3D sticker!)
     const coverBox = document.createElement("div");
     coverBox.className = "pm-community-card-cover";
 
@@ -1397,38 +1669,74 @@ export class CloudCommunityGalleryView {
       coverBox.appendChild(buildFallbackCover());
     }
 
-    const engineBadge = document.createElement("span");
-    engineBadge.className = "pm-community-engine-badge";
-    engineBadge.textContent = card.engineId === "three-3d" ? "3D" : "2D";
-    coverBox.appendChild(engineBadge);
+    // Apple-style bottom hover scrim + description + frosted white Play pill
+    const hoverScrim = document.createElement("div");
+    hoverScrim.className = "pm-community-art-hover";
+    hoverScrim.dataset.communityCardHover = card.releaseId;
+
+    const trimmedDesc = (card.description ?? "").trim();
+    if (trimmedDesc.length > 0) {
+      const descEl = document.createElement("div");
+      descEl.className = "pm-community-hover-desc";
+      descEl.textContent = trimmedDesc;
+      hoverScrim.appendChild(descEl);
+    }
+
+    if (card.tags.length > 0) {
+      const tagsEl = document.createElement("div");
+      tagsEl.className = "pm-community-hover-tags";
+      tagsEl.textContent = card.tags
+        .slice(0, CLOUD_LIMITS.maxTagsPerRelease)
+        .map((tg) => `#${tg}`)
+        .join("  ");
+      hoverScrim.appendChild(tagsEl);
+    }
+
+    const hoverFoot = document.createElement("div");
+    hoverFoot.className = "pm-community-hover-foot";
 
     const playPill = document.createElement("span");
     playPill.className = "pm-community-play-pill";
     playPill.textContent = t("pmCommunity.card.playBadge");
-    coverBox.appendChild(playPill);
 
+    const hoverEngine = document.createElement("span");
+    hoverEngine.className = "pm-community-hover-engine";
+    hoverEngine.textContent = engineShort;
+
+    hoverFoot.append(playPill, hoverEngine);
+    hoverScrim.appendChild(hoverFoot);
+    coverBox.appendChild(hoverScrim);
     article.appendChild(coverBox);
 
-    // 2. Card Meta & Footer (title, author avatar/initial + name, views, clickable like)
+    // 2. Quiet 2-Line Typography Directly on #0B0C0F Canvas
     const meta = document.createElement("div");
     meta.className = "pm-community-card-meta";
+
+    // Row 1: Title + muted frameless 3D / 2D indicator
+    const row1 = document.createElement("div");
+    row1.className = "pm-community-meta-row-1";
 
     const titleEl = document.createElement("h3");
     titleEl.className = "pm-community-card-title";
     titleEl.textContent = card.title;
     titleEl.title = card.title;
-    meta.appendChild(titleEl);
 
-    const foot = document.createElement("div");
-    foot.className = "pm-community-card-foot";
+    const dimEl = document.createElement("span");
+    dimEl.className = "pm-community-card-dim";
+    dimEl.textContent = engineShort;
 
-    // Author
+    row1.append(titleEl, dimEl);
+    meta.appendChild(row1);
+
+    // Row 2: Neutral 16px micro-avatar + creator name | tabular views + clickable Apple Red heart
+    const row2 = document.createElement("div");
+    row2.className = "pm-community-meta-row-2";
+
     const authorBox = document.createElement("div");
     authorBox.className = "pm-community-card-author";
 
     const authorFallback = document.createElement("span");
     authorFallback.className = "pm-community-avatar-fallback";
-    authorFallback.style.background = getAuthorAvatarColor(card.author.id || card.author.handle);
     authorFallback.textContent = getAuthorInitial(card.author);
 
     const avatarUrl = card.authorAvatarUrl ?? card.author.avatarUrl;
@@ -1452,7 +1760,6 @@ export class CloudCommunityGalleryView {
     authorName.title = `@${card.author.handle}`;
     authorBox.appendChild(authorName);
 
-    // Engagement stats (views + direct like button)
     const stats = document.createElement("div");
     stats.className = "pm-community-card-stats";
 
@@ -1461,7 +1768,7 @@ export class CloudCommunityGalleryView {
     viewsEl.className = "pm-community-stat-views";
     viewsEl.dataset.communityCardViews = card.releaseId;
     viewsEl.title = t("pmCommunity.metrics.viewsTitle", { count: rawViews });
-    viewsEl.appendChild(createEyeIcon(13));
+    viewsEl.appendChild(createEyeIcon(12));
     const viewsNum = document.createElement("span");
     viewsNum.textContent = formatCompactCount(rawViews);
     viewsEl.appendChild(viewsNum);
@@ -1481,7 +1788,7 @@ export class CloudCommunityGalleryView {
       liked ? t("pmCommunity.like.unlikeTitle") : t("pmCommunity.like.likeTitle"),
     );
     likeBtn.title = liked ? t("pmCommunity.like.unlikeTitle") : t("pmCommunity.like.likeTitle");
-    likeBtn.appendChild(createHeartIcon(liked, 13));
+    likeBtn.appendChild(createHeartIcon(liked, 12));
     const likesNum = document.createElement("span");
     likesNum.dataset.communityCardLikes = card.releaseId;
     likesNum.textContent = formatCompactCount(rawLikes);
@@ -1497,39 +1804,9 @@ export class CloudCommunityGalleryView {
     });
     stats.appendChild(likeBtn);
 
-    foot.append(authorBox, stats);
-    meta.appendChild(foot);
+    row2.append(authorBox, stats);
+    meta.appendChild(row2);
     article.appendChild(meta);
-
-    // 3. Hover Description Floating Tooltip Bubble (unclipped, pure textContent)
-    const trimmedDesc = (card.description ?? "").trim();
-    if (trimmedDesc.length > 0 || card.tags.length > 0) {
-      const tooltip = document.createElement("div");
-      tooltip.className = "pm-community-card-tooltip";
-      tooltip.dataset.communityCardTooltip = card.releaseId;
-      tooltip.setAttribute("role", "tooltip");
-
-      if (trimmedDesc.length > 0) {
-        const descP = document.createElement("p");
-        descP.className = "pm-community-card-tooltip-text";
-        descP.textContent = trimmedDesc;
-        tooltip.appendChild(descP);
-      }
-
-      if (card.tags.length > 0) {
-        const tagsRow = document.createElement("div");
-        tagsRow.className = "pm-community-card-tooltip-tags";
-        for (const tag of card.tags.slice(0, CLOUD_LIMITS.maxTagsPerRelease)) {
-          const chip = document.createElement("span");
-          chip.className = "pm-community-tag-chip";
-          chip.textContent = `#${tag}`;
-          tagsRow.appendChild(chip);
-        }
-        tooltip.appendChild(tagsRow);
-      }
-
-      article.appendChild(tooltip);
-    }
 
     return article;
   }
