@@ -22,6 +22,7 @@ const staticFiles = [
   "model-switcher/model-switcher.css",
   "rail-templates-craft/rail-templates-craft.css",
   "creator-craft/creator-craft.css",
+  "slot-adoption/slot-adoption.css",
 ];
 const bundleOutputs = ["app.js", "glb-webgl.js"];
 

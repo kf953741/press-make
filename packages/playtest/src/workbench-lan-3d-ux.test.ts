@@ -90,7 +90,7 @@ let distFiles: Record<string, Buffer>;
 
 beforeAll(async () => {
   const { executablePath } = await resolveChromiumBinary();
-  const [launched, html, appJs, glbWebglJs, stylesCss, inspectorCss, studioUxCss, cloudPublishCss, cloudCommunityCss, versionHistoryCss, modelSwitcherCss, railTemplatesCraftCss, creatorCraftCss] = await Promise.all([
+  const [launched, html, appJs, glbWebglJs, stylesCss, inspectorCss, studioUxCss, cloudPublishCss, cloudCommunityCss, versionHistoryCss, modelSwitcherCss, railTemplatesCraftCss, creatorCraftCss, slotAdoptionCss] = await Promise.all([
     chromium.launch({
       headless: true,
       chromiumSandbox: true,
@@ -109,6 +109,7 @@ beforeAll(async () => {
     readFile(new URL("model-switcher/model-switcher.css", DIST)),
     readFile(new URL("rail-templates-craft/rail-templates-craft.css", DIST)),
     readFile(new URL("creator-craft/creator-craft.css", DIST)),
+    readFile(new URL("slot-adoption/slot-adoption.css", DIST)),
   ]);
   browser = launched;
   distFiles = {
@@ -124,6 +125,7 @@ beforeAll(async () => {
     "/model-switcher/model-switcher.css": modelSwitcherCss,
     "/rail-templates-craft/rail-templates-craft.css": railTemplatesCraftCss,
     "/creator-craft/creator-craft.css": creatorCraftCss,
+    "/slot-adoption/slot-adoption.css": slotAdoptionCss,
   };
 }, SUITE_TIMEOUT_MS);
 
