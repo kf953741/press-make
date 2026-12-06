@@ -25,6 +25,7 @@
   },
   "dependencies": {
     "@pressmake/agent": "workspace:*",
+    "@pressmake/cloud-contract": "workspace:*",
     "@pressmake/core": "workspace:*",
     "@pressmake/engine-godot-4": "workspace:*",
     "@pressmake/engine-phaser-2d": "workspace:*",

@@ -1,0 +1,31 @@
+{
+  "name": "@pressmake/cloud",
+  "version": "0.1.0",
+  "private": true,
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/kf953741/press-make.git",
+    "directory": "apps/pressmake-cloud"
+  },
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "dependencies": {
+    "@pressmake/cloud-contract": "workspace:*"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "clean": "rm -rf dist",
+    "dev": "wrangler dev --local --port 8787 --var PORTAL_ORIGIN:http://play.localhost:8787 --var SANDBOX_HOST_PATTERN:g-{releaseId}.localhost:8787 --var ALLOW_LOCALHOST_HTTP:true",
+    "deploy": "wrangler deploy",
+    "db:migrate:local": "wrangler d1 migrations apply pressmake-cloud-db --local",
+    "db:migrate:remote": "wrangler d1 migrations apply pressmake-cloud-db --remote"
+  }
+}

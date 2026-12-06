@@ -27,6 +27,7 @@
     "clean": "rm -rf dist"
   },
   "dependencies": {
+    "@pressmake/cloud-contract": "workspace:*",
     "@pressmake/core": "workspace:*",
     "@pressmake/engine-godot-4": "workspace:*",
     "@pressmake/engine-phaser-2d": "workspace:*",

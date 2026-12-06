@@ -1,0 +1,139 @@
+/**
+ * Isolated per-release game sandbox router (`g-{releaseId}.bigsmart.cc`).
+ *
+ * Security guarantees:
+ *   - Read-only `GET`/`HEAD` static asset serving ONLY; ignores Cookie & Authorization headers
+ *   - Never exposes portal routes or `/api/v1/*`
+ *   - Serves ONLY `status === "active"` releases; hidden (`423`), taken down (`451`), or
+ *     unpublished/missing (`404`) return immediately with `Cache-Control: no-store`
+ *   - Enforces `buildSandboxResponseHeaders()` (`default-src 'none'`, `worker-src 'none'`,
+ *     conditional `'wasm-unsafe-eval'`, `frame-ancestors <PORTAL_ORIGIN>`, `X-Robots-Tag: noindex, nofollow, noarchive`)
+ *   - Uses Cloudflare Edge Cache (`caches.default`) for immutable $0-egress asset hits,
+ *     purged automatically on auto-hide, author unpublish, and admin takedown.
+ */
+
+import {
+  buildSandboxAssetUrl,
+  buildSandboxResponseHeaders,
+  validateSafeRelativeArtifactPath,
+} from "@pressmake/cloud-contract";
+import type { CloudRuntimeDeps, ResolvedCloudConfig } from "../env.js";
+import type { CloudD1Repo } from "../storage/d1-repo.js";
+import type { CloudR2Store } from "../storage/r2-store.js";
+
+function sandboxErrorResponse(status: number, message: string): Response {
+  return new Response(message, {
+    status,
+    headers: {
+      "content-type": "text/plain; charset=utf-8",
+      "x-content-type-options": "nosniff",
+      "referrer-policy": "no-referrer",
+      "x-robots-tag": "noindex, nofollow, noarchive",
+      "cache-control": "no-store",
+    },
+  });
+}
+
+export async function handleSandboxRequest(params: {
+  readonly request: Request;
+  readonly url: URL;
+  readonly releaseId: string;
+  readonly config: ResolvedCloudConfig;
+  readonly deps: CloudRuntimeDeps;
+  readonly repo: CloudD1Repo;
+  readonly r2: CloudR2Store;
+}): Promise<Response> {
+  const { request, url, releaseId, config, deps, repo, r2 } = params;
+  const method = request.method.toUpperCase();
+
+  if (method !== "GET" && method !== "HEAD") {
+    return sandboxErrorResponse(405, "Method Not Allowed");
+  }
+
+  const isRoot = url.pathname === "/" || url.pathname === "";
+  let requestedRelPath = "";
+  if (!isRoot) {
+    const rawRelPath = url.pathname.slice(1);
+    const pathCheck = validateSafeRelativeArtifactPath(rawRelPath);
+    if (!pathCheck.ok) {
+      return sandboxErrorResponse(404, "Not Found");
+    }
+    requestedRelPath = pathCheck.value;
+  }
+
+  const cacheUrl = buildSandboxAssetUrl(releaseId, isRoot ? "" : requestedRelPath, config.origins);
+  const cacheReq = new Request(cacheUrl, { method: "GET" });
+  const ifNoneMatch = request.headers.get("if-none-match")?.trim();
+
+  // 1. Edge Cache fast path (purged immediately on auto-hide / unpublish / admin takedown)
+  if (deps.cache) {
+    const cached = await deps.cache.match(cacheReq);
+    if (cached) {
+      const headers = new Headers(cached.headers);
+      headers.set("x-pm-cache", "HIT");
+      const cachedEtag = headers.get("etag");
+      if (ifNoneMatch && cachedEtag && ifNoneMatch === cachedEtag) {
+        return new Response(null, { status: 304, headers });
+      }
+      return new Response(method === "HEAD" ? null : cached.body, {
+        status: cached.status,
+        headers,
+      });
+    }
+  }
+
+  // 2. Authoritative D1 release status check (strictly allow only `active`)
+  const release = await repo.getReleaseWithAuthor(releaseId);
+  if (!release || release.status === "unpublished_by_author") {
+    return sandboxErrorResponse(404, "Release not found");
+  }
+  if (release.status === "hidden_under_review") {
+    return sandboxErrorResponse(423, "Release is hidden pending safety review");
+  }
+  if (release.status === "taken_down") {
+    return sandboxErrorResponse(451, "Release has been removed");
+  }
+
+  const targetRelPath = isRoot ? release.entry : requestedRelPath;
+  const fileRow = await repo.getReleaseFile(releaseId, targetRelPath);
+  if (!fileRow) {
+    return sandboxErrorResponse(404, "Asset not found");
+  }
+
+  const r2Obj = await r2.getReleaseFile(releaseId, targetRelPath);
+  if (!r2Obj) {
+    return sandboxErrorResponse(404, "Asset unavailable");
+  }
+
+  const etag = `"sha256-${fileRow.sha256_hex}"`;
+  const securityHeaders = buildSandboxResponseHeaders({
+    config: config.origins,
+    contentType: fileRow.content_type,
+    allowWasmEval: release.requires_wasm_eval === 1,
+    cacheMode: "immutable",
+    contentLength: r2Obj.size,
+    etag,
+  });
+
+  const payloadBytes = new Uint8Array(await r2Obj.arrayBuffer());
+
+  if (deps.cache) {
+    const cacheable = new Response(payloadBytes, {
+      status: 200,
+      headers: securityHeaders,
+    });
+    await deps.cache.put(cacheReq, cacheable);
+  }
+
+  const responseHeaders = new Headers(securityHeaders);
+  responseHeaders.set("x-pm-cache", "MISS");
+
+  if (ifNoneMatch && ifNoneMatch === etag) {
+    return new Response(null, { status: 304, headers: responseHeaders });
+  }
+
+  return new Response(method === "HEAD" ? null : payloadBytes, {
+    status: 200,
+    headers: responseHeaders,
+  });
+}
