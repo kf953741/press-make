@@ -567,6 +567,8 @@ export const ReadWorkspaceMediaAssetRequestSchema = z
 export type ReadWorkspaceMediaAssetRequest = z.infer<typeof ReadWorkspaceMediaAssetRequestSchema>;
 
 export const MAX_MANUAL_EDIT_BYTES = 1024 * 1024;
+export const MAX_MANUAL_EDIT_FILES = 64;
+export const MAX_MANUAL_EDIT_TOTAL_BYTES = 16 * 1024 * 1024;
 
 export const SubmitManualFileEditRequestSchema = z
   .object({
@@ -588,7 +590,13 @@ export const SubmitManualFileEditRequestSchema = z
           .strict(),
       )
       .min(1)
-      .max(16),
+      .max(MAX_MANUAL_EDIT_FILES)
+      .refine(
+        (edits) =>
+          edits.reduce((total, edit) => total + Buffer.byteLength(edit.content, "utf8"), 0) <=
+          MAX_MANUAL_EDIT_TOTAL_BYTES,
+        "Manual edit batch exceeds the 16 MiB total UTF-8 byte limit",
+      ),
     summary: z.string().trim().min(1).max(200).optional(),
     turnToken: z.string().min(1).max(128).optional(),
   })

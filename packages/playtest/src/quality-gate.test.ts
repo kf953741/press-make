@@ -1,7 +1,7 @@
 import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { VISUAL_CRAFT_POLICY } from "@pressmake/protocol";
+import { VISUAL_CRAFT_POLICY, resolveProjectSceneAuditPolicy } from "@pressmake/protocol";
 import { sha256Hex } from "@pressmake/protocol/node";
 import { deflateSync } from "node:zlib";
 import { createContext, runInContext } from "node:vm";
@@ -1604,5 +1604,175 @@ describe("Visual Craft Pipeline Gate & Authoritative VisualAssessment in finaliz
       runtime: craftRuntime,
     });
     expect(flatGrayboxCraft.tier).toBe("graybox_rejected");
+  });
+
+  it("formats clear lookPreset mismatch diagnostics with both runtime and expected presets across quality & visual assessments", async () => {
+    const richFrames = { ...pair, playingPng: makeRichScenePng(0), actionPng: makeRichScenePng(10) };
+
+    const mismatch = evaluateDeliverableQuality({
+      artifactDigestHex: DIGEST,
+      suiteVersion: "2.0.0",
+      archetypeId: "custom-3d-runtime",
+      lookPreset: "stylized-cel",
+      frames: richFrames,
+      runtime: {
+        ...BASE_RUNTIME,
+        postProcessActive: true,
+        iblLoaded: true,
+        lookPreset: "standard-pbr",
+        renderCapabilityTier: "high-desktop",
+        heroAssetKind: "procedural-hero",
+        foregroundBoxCityRatio: 0.08,
+      },
+    });
+    expect(mismatch.tier).toBe("graybox_rejected");
+    const craftCheck = mismatch.checks.find((c) => c.id === "visual_craft_pipeline");
+    expect(craftCheck?.passed).toBe(false);
+    expect(craftCheck?.detail).toContain('lookPreset mismatch: runtime="standard-pbr", expected="stylized-cel"');
+    expect(craftCheck?.detail).not.toContain("lookPreset=standard-pbr");
+    expect(mismatch.rejectionReasons.join(" ")).toContain(
+      'lookPreset mismatch: runtime="standard-pbr", expected="stylized-cel"',
+    );
+
+    const missingPreset = evaluateDeliverableQuality({
+      artifactDigestHex: DIGEST,
+      suiteVersion: "2.0.0",
+      archetypeId: "custom-3d-runtime",
+      lookPreset: "stylized-cel",
+      frames: richFrames,
+      runtime: {
+        ...BASE_RUNTIME,
+        postProcessActive: true,
+        iblLoaded: true,
+        renderCapabilityTier: "high-desktop",
+        heroAssetKind: "procedural-hero",
+        foregroundBoxCityRatio: 0.08,
+      },
+    });
+    expect(missingPreset.tier).toBe("unverified");
+    expect(missingPreset.checks.find((c) => c.id === "visual_craft_pipeline")?.detail).toContain(
+      'missing lookPreset (expected="stylized-cel")',
+    );
+
+    // End-to-end finalizeGatedEvidence also surfaces the clear diagnostic on visualAssessment.blockingIssues.
+    const root = await mkdtemp(path.join(os.tmpdir(), "pm-lookpreset-diag-"));
+    try {
+      const framesDir = path.join(root, "frames");
+      await mkdir(framesDir, { recursive: true });
+      const mobaPolicy = resolveProjectSceneAuditPolicy(
+        "做一个类《王者荣耀》3D MOBA 俯视角中路竞技游戏",
+        "stylized-cel",
+        "custom-3d-runtime",
+      );
+      const profile: PlaytestProfile = {
+        ...BLANK_PROFILE,
+        lookPreset: "stylized-cel",
+        sceneAuditPolicy: mobaPolicy,
+        mandatoryAssertions: ["boot"],
+      };
+      const screenshots = ["frames/desktop.png", "frames/mobile.png"];
+      const makeRuns = (runtimeLookPreset: string): ViewportQuality[] =>
+        profile.viewports.map(({ id }) => ({
+          viewport: id,
+          frames: { ...richFrames, playingViewport: id, actionViewport: id },
+          runtime: {
+            ...BASE_RUNTIME,
+            lookPreset: runtimeLookPreset,
+            postProcessActive: true,
+            iblLoaded: true,
+            heroAssetKind: "procedural-hero",
+            foregroundBoxCityRatio: 0.08,
+            renderCapabilityTier: id === "desktop" ? "high-desktop" : "mobile-portrait",
+            sceneAudit: {
+              schemaVersion: 2,
+              viewportId: id,
+              actionFrame: { tick: richFrames.actionTick, sha256Hex: sha256Hex(richFrames.actionPng) },
+              probeDetected: true,
+              shadowMapEnabled: true,
+              activeShadowLightCount: 1,
+              visibleShadowCasterCount: 4,
+              visibleShadowReceiverCount: 4,
+              shadowReceiverDeltaRatio: 0.08,
+              unlitOpaqueWorldMeshRatio: 0,
+              unlitOpaqueWorldTriangleRatio: 0,
+              repeatedPrimitiveDressingInstances: 4,
+              texturedWorldSurfaceCount: 4,
+              heroViewportWidthRatio: 0.0749,
+              heroClipped: false,
+              focalGeometry: "detailed",
+              foregroundBoxScreenCoverage: 0.08,
+              worldLuminanceSpreadP95P10: 0.42,
+              defects: [],
+            },
+          },
+        }));
+
+      const mismatchedRuns = makeRuns("standard-pbr");
+      for (const run of mismatchedRuns) await persistViewportQualityFrames(run, framesDir, root);
+      const blocked = finalizeGatedEvidence({
+        evidenceId: "ev-lookpreset-mismatch",
+        artifactDigestHex: DIGEST,
+        suiteVersion: "2.0.0",
+        profile,
+        seed: 42,
+        startSceneId: "main",
+        environments,
+        assertions: profile.viewports.map((vp, i) => ({
+          id: "boot",
+          viewportId: vp.id,
+          name: "Boot",
+          mandatory: true,
+          passed: true,
+          screenshotPath: screenshots[i]!,
+        })),
+        contactSheetPaths: screenshots,
+        tracePath: "trace.json",
+        consoleErrors: [],
+        waivedConsoleErrors: [],
+        pageErrors: [],
+        allViewportsDetectedHook: true,
+        durationMs: 700,
+        qualityRuns: mismatchedRuns,
+      });
+      expect(blocked.promotable).toBe(false);
+      expect(blocked.visualAssessment?.blockingIssues).toContain(
+        'desktop: lookPreset mismatch: runtime="standard-pbr", expected="stylized-cel"',
+      );
+
+      // Once aligned to stylized-cel, MOBA top-down-arena heroViewportWidthRatio=0.0749 ships with zero HERO_FRAMING_OFF!
+      const alignedRuns = makeRuns("stylized-cel");
+      for (const run of alignedRuns) await persistViewportQualityFrames(run, framesDir, root);
+      const shipped = finalizeGatedEvidence({
+        evidenceId: "ev-moba-aligned",
+        artifactDigestHex: DIGEST,
+        suiteVersion: "2.0.0",
+        profile,
+        seed: 42,
+        startSceneId: "main",
+        environments,
+        assertions: profile.viewports.map((vp, i) => ({
+          id: "boot",
+          viewportId: vp.id,
+          name: "Boot",
+          mandatory: true,
+          passed: true,
+          screenshotPath: screenshots[i]!,
+        })),
+        contactSheetPaths: screenshots,
+        tracePath: "trace.json",
+        consoleErrors: [],
+        waivedConsoleErrors: [],
+        pageErrors: [],
+        allViewportsDetectedHook: true,
+        durationMs: 700,
+        qualityRuns: alignedRuns,
+      });
+      expect(shipped.promotable).toBe(true);
+      expect(shipped.visualAssessment?.verdict).toBe("ship");
+      expect(shipped.visualAssessment?.score0to100).toBeGreaterThanOrEqual(VISUAL_CRAFT_POLICY.minimumScore);
+      expect(shipped.sceneAudit?.warningDefectCodes).not.toContain("HERO_FRAMING_OFF");
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
   });
 });

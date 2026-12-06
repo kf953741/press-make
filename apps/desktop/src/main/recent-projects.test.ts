@@ -29,6 +29,43 @@ function makeSolidPng(width: number, height: number, r: number, g: number, b: nu
   return encodePngRgba({ width, height, rgba });
 }
 
+function makeValidStillVp8Webp(width: number, height: number, extraPayloadBytes = 0): Buffer {
+  const payloadLen = 12 + extraPayloadBytes;
+  const payload = Buffer.alloc(payloadLen);
+  payload[0] = 0x10; // keyframe frame tag
+  payload[3] = 0x9d;
+  payload[4] = 0x01;
+  payload[5] = 0x2a;
+  payload.writeUInt16LE(width & 0x3fff, 6);
+  payload.writeUInt16LE(height & 0x3fff, 8);
+  const paddedChunkLen = payloadLen + (payloadLen & 1);
+  const riffSize = 4 + 8 + paddedChunkLen;
+  const out = Buffer.alloc(8 + riffSize);
+  out.write("RIFF", 0, "ascii");
+  out.writeUInt32LE(riffSize, 4);
+  out.write("WEBP", 8, "ascii");
+  out.write("VP8 ", 12, "ascii");
+  out.writeUInt32LE(payloadLen, 16);
+  payload.copy(out, 20);
+  return out;
+}
+
+function makeAnimatedVp8xWebp(width: number, height: number): Buffer {
+  const vp8x = Buffer.alloc(10);
+  vp8x[0] = 0x02; // animation bit set
+  vp8x.writeUIntLE(width - 1, 4, 3);
+  vp8x.writeUIntLE(height - 1, 7, 3);
+  const riffSize = 4 + 8 + vp8x.length;
+  const out = Buffer.alloc(8 + riffSize);
+  out.write("RIFF", 0, "ascii");
+  out.writeUInt32LE(riffSize, 4);
+  out.write("WEBP", 8, "ascii");
+  out.write("VP8X", 12, "ascii");
+  out.writeUInt32LE(vp8x.length, 16);
+  vp8x.copy(out, 20);
+  return out;
+}
+
 describe("recent-projects cover resolution & thumbnail persistence", () => {
   let root: string;
   let mediaDir: string;
@@ -223,5 +260,79 @@ describe("recent-projects cover resolution & thumbnail persistence", () => {
       const url = await resolveProjectCoverDataUrl(projectDir, { skeletonId: tpl.skeletonId, persistThumbnail: false });
       expect(url, tpl.skeletonId).toMatch(/^data:image\/(png|webp);base64,/);
     }
+  });
+
+  it("prioritizes .pressmake/cloud-cover.webp (inline <= 192 KiB without decoding) over cloud-cover.png and cover.png", async () => {
+    const projectDir = path.join(root, "proj-cloud-webp");
+    const metaDir = path.join(projectDir, ".pressmake");
+    await mkdir(metaDir, { recursive: true });
+
+    const cloudWebp = makeValidStillVp8Webp(1280, 720, 4096);
+    const cloudPng = makeSolidPng(64, 36, 40, 140, 240);
+    const fallbackCoverPng = makeSolidPng(64, 36, 220, 80, 50);
+
+    await writeFile(path.join(metaDir, "cloud-cover.webp"), cloudWebp);
+    await writeFile(path.join(metaDir, "cloud-cover.png"), cloudPng);
+    await writeFile(path.join(metaDir, "cover.png"), fallbackCoverPng);
+
+    // 1. Compact <= 192 KiB cloud-cover.webp wins directly without decoding cover.png.
+    expect(cloudWebp.byteLength).toBeLessThanOrEqual(192 * 1024);
+    const webpUrl = await resolveProjectCoverDataUrl(projectDir, {
+      skeletonId: "blank",
+      templateMediaDirs: [mediaDir],
+    });
+    expect(webpUrl).toBe(`data:image/webp;base64,${cloudWebp.toString("base64")}`);
+
+    // 2. When cloud-cover.webp is absent, cloud-cover.png takes priority over cover.png.
+    await rm(path.join(metaDir, "cloud-cover.webp"));
+    const cloudPngUrl = await resolveProjectCoverDataUrl(projectDir, {
+      skeletonId: "blank",
+      templateMediaDirs: [mediaDir],
+    });
+    expect(cloudPngUrl).toBe(`data:image/png;base64,${cloudPng.toString("base64")}`);
+  });
+
+  it("falls back safely from symlinked, malformed, animated, or oversized .pressmake/cloud-cover.webp to .pressmake/cover.png", async () => {
+    const projectDir = path.join(root, "proj-cloud-webp-fallback");
+    const metaDir = path.join(projectDir, ".pressmake");
+    await mkdir(metaDir, { recursive: true });
+
+    const safeCoverPng = makeSolidPng(64, 36, 55, 195, 120);
+    const expectedFallbackUrl = `data:image/png;base64,${safeCoverPng.toString("base64")}`;
+    await writeFile(path.join(metaDir, "cover.png"), safeCoverPng);
+
+    const cloudWebpPath = path.join(metaDir, "cloud-cover.webp");
+    const resolve = () =>
+      resolveProjectCoverDataUrl(projectDir, { skeletonId: "blank", templateMediaDirs: [mediaDir] });
+
+    // 1. Symlink escape pointing to an outside valid WebP -> rejected, falls back to cover.png.
+    const outsideWebp = path.join(root, "outside-secret.webp");
+    await writeFile(outsideWebp, makeValidStillVp8Webp(1280, 720));
+    await symlink(outsideWebp, cloudWebpPath);
+    expect(await resolve()).toBe(expectedFallbackUrl);
+    await rm(cloudWebpPath);
+
+    // 2. SVG/HTML masquerading as cloud-cover.webp -> rejected by magic MIME probe, falls back.
+    await writeFile(cloudWebpPath, "<svg><script>alert(1)</script></svg>", "utf8");
+    expect(await resolve()).toBe(expectedFallbackUrl);
+
+    // 3. Animated WebP -> rejected by stillOnly probe, falls back.
+    await writeFile(cloudWebpPath, makeAnimatedVp8xWebp(640, 360));
+    expect(await resolve()).toBe(expectedFallbackUrl);
+
+    // 4. Oversized dimensions (> 4096px) -> rejected by dimension probe, falls back.
+    await writeFile(cloudWebpPath, makeValidStillVp8Webp(4097, 720));
+    expect(await resolve()).toBe(expectedFallbackUrl);
+
+    // 5. Oversized lossy VP8 WebP (> 192 KiB inline limit) -> rejected, falls back to cover.png.
+    const oversizedInlineWebp = makeValidStillVp8Webp(1280, 720, 192 * 1024 + 64);
+    expect(oversizedInlineWebp.byteLength).toBeGreaterThan(192 * 1024);
+    await writeFile(cloudWebpPath, oversizedInlineWebp);
+    expect(await resolve()).toBe(expectedFallbackUrl);
+
+    // 6. Huge file (> 16 MiB bounded read limit) -> rejected before decoding, falls back.
+    await writeFile(cloudWebpPath, makeValidStillVp8Webp(1280, 720));
+    await truncate(cloudWebpPath, 16 * 1024 * 1024 + 1);
+    expect(await resolve()).toBe(expectedFallbackUrl);
   });
 });

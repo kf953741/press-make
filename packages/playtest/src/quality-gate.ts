@@ -466,6 +466,30 @@ function hasGameplayMotion(stats: ViewportFrameMotionStats): boolean {
   return stats.meanDelta >= 0.012 || (stats.meanDelta >= 0.0012 && stats.changedPixelRatio >= 0.006);
 }
 
+function formatVisualCraftMissing(
+  missing: readonly string[],
+  expectedLookPreset: string | undefined,
+): string[] {
+  return missing.map((key) =>
+    key === "lookPreset" && expectedLookPreset
+      ? `missing lookPreset (expected="${expectedLookPreset}")`
+      : `missing ${key}`,
+  );
+}
+
+function formatVisualCraftViolations(
+  violations: readonly string[],
+  runtimeLookPreset: string | undefined,
+  expectedLookPreset: string | undefined,
+): string[] {
+  if (!expectedLookPreset || !runtimeLookPreset || runtimeLookPreset === expectedLookPreset) {
+    return [...violations];
+  }
+  const rawLookPresetViolation = `lookPreset=${runtimeLookPreset}`;
+  const formattedMismatch = `lookPreset mismatch: runtime="${runtimeLookPreset}", expected="${expectedLookPreset}"`;
+  return violations.map((violation) => (violation === rawLookPresetViolation ? formattedMismatch : violation));
+}
+
 export function evaluateDeliverableQuality(input: QualityGateInput): QualityAssessment {
   return evaluateQuality(input, resolveQualityRequirements(input, [input.runtime]));
 }
@@ -529,7 +553,7 @@ function evaluateQuality(input: QualityGateInput, requirements: ReturnType<typeo
   const geometry = boundSceneAudit ? rawSceneAudit : undefined;
   const craft = checkVisualCraftTelemetry(input.lookPreset ?? "", rt, geometry);
   const craftViolations = [
-    ...craft.violations,
+    ...formatVisualCraftViolations(craft.violations, rt.lookPreset, input.lookPreset),
     ...sceneAuditBlocking.filter(f => f.code === "UNLIT_WORLD_MATERIALS" || f.code === "PRIMITIVE_DRESSING_SPAM")
       .map(f => `${f.code}: ${f.message}`),
   ];
@@ -540,7 +564,7 @@ function evaluateQuality(input: QualityGateInput, requirements: ReturnType<typeo
   check("visual_craft_pipeline", "3D post-process, IBL, and non-box craft pipeline",
     requirements.requiresVisualCraftPipeline, missingCraft.length === 0 || craftViolations.length > 0,
     missingCraft.length === 0 && craftViolations.length === 0,
-    [...missingCraft.map(key => "missing " + key), ...craftViolations].join(", ") ||
+    [...formatVisualCraftMissing(missingCraft, input.lookPreset), ...craftViolations].join(", ") ||
       [rt.lookPreset, rt.renderCapabilityTier, geometry?.focalGeometry ?? rt.heroAssetKind, "foreground ratio=" + craft.foregroundBoxRatio].join(", "));
   const uiLayout = rt.uiLayoutAudit;
   const uiLayoutDetected = Boolean(uiLayout?.probeDetected);
@@ -667,7 +691,10 @@ function scoreVisualViewport(
   const rawAudit = sample.sceneAudit ?? run?.runtime.sceneAudit;
   const boundGeometry = sceneAuditMatchesFrame(rawAudit, sample.viewportId, sample.action) ? rawAudit : undefined;
   const craft = checkVisualCraftTelemetry(lookPreset, rt, boundGeometry);
-  const issues = [...craft.missing.map(key => "missing " + key), ...craft.violations];
+  const issues = [
+    ...formatVisualCraftMissing(craft.missing, lookPreset),
+    ...formatVisualCraftViolations(craft.violations, rt.lookPreset, lookPreset),
+  ];
   const { playingPng, actionPng } = run?.frames ?? {};
   let contrast = 0, colors = 0, coverage = 0, motion = 0;
   let motionStats: ViewportFrameMotionStats | undefined;
