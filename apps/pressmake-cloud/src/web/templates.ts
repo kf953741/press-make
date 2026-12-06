@@ -1,7 +1,7 @@
 /**
- * Server-rendered HTML templates for PressMake Cloud Portal:
- *   - `/` OhMyGame-aligned dark 4-column 16:9 Community Gallery
- *   - `/g/{releaseId}` Game Play Shell (strict sandbox iframe + engagement bar + always-on report modal)
+ * Server-rendered HTML templates for PressMake Cloud Portal (`play.bigsmart.cc`):
+ *   - `/` Apple Craft 4-column borderless 16:9 Community Gallery
+ *   - `/g/{releaseId}` Cinema-grade Game Play Shell (strict sandbox iframe + 48px cinema bar + frosted report modal)
  *   - `/g/{releaseId}?embed=1` Chromeless 100vw×100vh Desktop Embed Shell
  *   - `/auth/desktop` Desktop PKCE Sign-In Landing Page (GitHub OAuth + Email 6-Digit OTP + Turnstile)
  *   - Unavailable / Hidden / Taken Down status views
@@ -28,136 +28,1051 @@ import {
 
 const SHARED_STYLES = `
 :root{
-  --bg:#080a0f;
-  --bg-elev:#0e121b;
-  --panel:#131825;
-  --panel-2:#1a2133;
-  --panel-hover:#202940;
-  --line:rgba(255,255,255,.08);
-  --line-strong:rgba(255,255,255,.16);
-  --text:#f3f6ff;
-  --muted:#8f9db9;
-  --accent:#6b7cff;
-  --accent-soft:rgba(107,124,255,.18);
-  --accent-2:#39d0a4;
-  --like:#ff5b84;
-  --like-soft:rgba(255,91,132,.16);
-  --danger:#ff647c;
-  --radius-lg:16px;
-  --radius-md:12px;
-  --radius-sm:9px;
+  --c-bg:#0B0C0F;
+  --c-surface:#13151B;
+  --c-bar:rgba(14,15,19,0.86);
+  --c-glass:rgba(28,30,38,0.86);
+  --c-text:rgba(255,255,255,0.93);
+  --c-text-2:rgba(255,255,255,0.54);
+  --c-text-3:rgba(255,255,255,0.34);
+  --c-line:rgba(255,255,255,0.065);
+  --c-line-strong:rgba(255,255,255,0.12);
+  --c-rose:#FF453A;
+  --c-blue:#0A84FF;
+  --c-green:#30D158;
+  --c-ease:cubic-bezier(0.22,1,0.36,1);
 }
-*{box-sizing:border-box}
-html{color-scheme:dark}
-body{margin:0;font-family:system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hiragino Sans GB",sans-serif;background:radial-gradient(circle at 18% -10%,rgba(107,124,255,.14),transparent 42%),radial-gradient(circle at 86% 0%,rgba(57,208,164,.08),transparent 36%),var(--bg);color:var(--text);min-height:100vh;-webkit-font-smoothing:antialiased}
+*,*::before,*::after{box-sizing:border-box}
+html{color-scheme:dark;background:var(--c-bg)}
+body{
+  margin:0;
+  min-height:100vh;
+  background:var(--c-bg);
+  color:var(--c-text);
+  font-family:-apple-system,BlinkMacSystemFont,"SF Pro Display","SF Pro Text","PingFang SC",sans-serif;
+  -webkit-font-smoothing:antialiased;
+  -moz-osx-font-smoothing:grayscale;
+  line-height:1.45;
+}
 a{color:inherit;text-decoration:none}
-button,input,select,textarea{font:inherit}
-.pm-wrap{max-width:1360px;margin:0 auto;padding:0 24px}
+button,input,select,textarea{font:inherit;color:inherit}
+[hidden]{display:none !important}
+.pm-wrap{max-width:1400px;margin:0 auto;padding:0 32px}
+.pm-tabular{font-variant-numeric:tabular-nums}
 
-/* Top Navigation */
-.pm-nav{border-bottom:1px solid var(--line);background:rgba(8,10,15,.84);backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);position:sticky;top:0;z-index:30}
-.pm-nav-in{display:flex;align-items:center;justify-content:space-between;gap:16px;height:62px}
-.pm-brand{font-weight:800;letter-spacing:-.02em;font-size:17px;display:inline-flex;align-items:center;gap:10px}
-.pm-brand-mark{width:28px;height:28px;border-radius:8px;background:linear-gradient(135deg,#6b7cff,#39d0a4);display:inline-flex;align-items:center;justify-content:center;font-size:14px;font-weight:900;color:#080a0f;box-shadow:0 4px 14px rgba(107,124,255,.35)}
-.pm-nav-actions{display:flex;align-items:center;gap:8px}
-.pm-pill{display:inline-flex;align-items:center;gap:6px;padding:6px 12px;border-radius:999px;font-size:13px;font-weight:500;border:1px solid var(--line);background:rgba(255,255,255,.03);color:var(--muted);transition:all .16s ease}
-.pm-pill:hover{border-color:var(--line-strong);color:var(--text);background:rgba(255,255,255,.07)}
-.pm-pill.active{border-color:rgba(107,124,255,.55);color:#fff;background:var(--accent-soft)}
-.pm-btn{display:inline-flex;align-items:center;justify-content:center;gap:7px;padding:8px 14px;border-radius:10px;border:1px solid var(--line-strong);background:var(--panel-2);color:var(--text);font-size:13px;font-weight:600;cursor:pointer;transition:all .16s ease}
-.pm-btn:hover{background:var(--panel-hover);border-color:rgba(255,255,255,.26)}
-.pm-btn.primary{background:var(--accent);border-color:var(--accent);color:#fff}
-.pm-btn.primary:hover{background:#7b8aff;border-color:#7b8aff}
-.pm-btn.danger{border-color:rgba(255,100,124,.45);color:#ffd5dc;background:rgba(255,100,124,.08)}
-.pm-btn.danger:hover{background:rgba(255,100,124,.18)}
-.pm-btn.ghost{background:transparent;border-color:var(--line);color:var(--muted)}
-.pm-btn.ghost:hover{color:var(--text);border-color:var(--line-strong)}
+/* Minimalist 52px Apple Craft Top Bar */
+.pm-nav{
+  position:sticky;
+  top:0;
+  z-index:30;
+  background:var(--c-bar);
+  backdrop-filter:blur(20px) saturate(180%);
+  -webkit-backdrop-filter:blur(20px) saturate(180%);
+  border-bottom:1px solid var(--c-line);
+}
+.pm-nav-in{
+  height:52px;
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:16px;
+}
+.pm-brand{
+  display:inline-flex;
+  align-items:center;
+  gap:9px;
+  color:var(--c-text);
+  font-size:15px;
+  font-weight:600;
+  letter-spacing:-0.02em;
+  transition:opacity 160ms ease;
+}
+.pm-brand:hover{opacity:0.86}
+.pm-brand-mark{
+  width:18px;
+  height:18px;
+  display:inline-flex;
+  align-items:center;
+  justify-content:center;
+  color:#fff;
+  flex-shrink:0;
+}
+.pm-nav-end{
+  display:flex;
+  align-items:center;
+  justify-content:flex-end;
+  gap:10px;
+}
 
-/* Gallery Hero & Filter Bar */
-.pm-hero{padding:26px 0 14px}
-.pm-hero-head{display:flex;align-items:flex-end;justify-content:space-between;gap:16px;flex-wrap:wrap;margin-bottom:18px}
-.pm-hero h1{margin:0 0 6px;font-size:26px;font-weight:800;letter-spacing:-.025em}
-.pm-hero p{margin:0;color:var(--muted);font-size:14px}
+/* Sign-In Trigger & 28px Titanium Avatar */
+.pm-signin-btn{
+  appearance:none;
+  border:none;
+  height:28px;
+  padding:0 13px;
+  border-radius:999px;
+  background:rgba(255,255,255,0.08);
+  box-shadow:inset 0 0 0 1px rgba(255,255,255,0.12);
+  color:rgba(255,255,255,0.9);
+  font-size:12.5px;
+  font-weight:500;
+  letter-spacing:-0.01em;
+  cursor:pointer;
+  display:inline-flex;
+  align-items:center;
+  justify-content:center;
+  transition:background 160ms ease,color 160ms ease,box-shadow 160ms ease;
+}
+.pm-signin-btn:hover{
+  background:rgba(255,255,255,0.14);
+  box-shadow:inset 0 0 0 1px rgba(255,255,255,0.2);
+  color:#fff;
+}
+.pm-avatar-trigger{
+  appearance:none;
+  border:none;
+  padding:0;
+  width:28px;
+  height:28px;
+  border-radius:50%;
+  background:linear-gradient(145deg,#323642,#1e2129);
+  box-shadow:inset 0 0 0 1px rgba(255,255,255,0.15);
+  color:rgba(255,255,255,0.92);
+  font-size:11px;
+  font-weight:600;
+  letter-spacing:-0.01em;
+  cursor:pointer;
+  overflow:hidden;
+  display:inline-grid;
+  place-items:center;
+  position:relative;
+  transition:transform 160ms var(--c-ease),box-shadow 160ms ease;
+}
+.pm-avatar-trigger:hover,.pm-avatar-trigger[aria-expanded="true"]{
+  transform:scale(1.05);
+  box-shadow:inset 0 0 0 1px rgba(255,255,255,0.3);
+}
+.pm-avatar-trigger img{
+  width:100%;
+  height:100%;
+  object-fit:cover;
+  display:block;
+}
+.pm-avatar-trigger::after{
+  content:"";
+  position:absolute;
+  inset:0;
+  border-radius:50%;
+  box-shadow:inset 0 0 0 1px rgba(255,255,255,0.15);
+  pointer-events:none;
+}
 
-.pm-filter-bar{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;padding:12px 14px;border-radius:14px;background:var(--panel);border:1px solid var(--line);margin-bottom:14px}
-.pm-filter-left,.pm-filter-right{display:flex;flex-wrap:wrap;align-items:center;gap:10px}
-.pm-seg{display:inline-flex;align-items:center;gap:4px;padding:3px;border-radius:11px;background:var(--bg-elev);border:1px solid var(--line)}
-.pm-seg-item{padding:6px 13px;border-radius:8px;font-size:13px;font-weight:600;color:var(--muted);transition:all .15s ease;white-space:nowrap}
-.pm-seg-item:hover{color:var(--text)}
-.pm-seg-item.active{background:var(--accent);color:#fff;box-shadow:0 2px 10px rgba(107,124,255,.35)}
+/* Frosted macOS Popovers (Account Menu, Login Sheet, Ghost Filter Dropdowns) */
+.pm-popover-wrap{position:relative;display:inline-flex;align-items:center}
+.pm-popover{
+  position:absolute;
+  top:calc(100% + 9px);
+  right:0;
+  min-width:214px;
+  max-width:calc(100vw - 24px);
+  background:var(--c-glass);
+  backdrop-filter:blur(24px) saturate(180%);
+  -webkit-backdrop-filter:blur(24px) saturate(180%);
+  border-radius:12px;
+  padding:6px;
+  box-shadow:0 18px 44px rgba(0,0,0,0.6),inset 0 0 0 1px rgba(255,255,255,0.12);
+  z-index:45;
+  transform-origin:top right;
+}
+.pm-popover.pm-popover-left{
+  right:auto;
+  left:0;
+  min-width:152px;
+  transform-origin:top left;
+}
+.pm-pop-head{
+  padding:8px 10px 9px;
+  border-bottom:1px solid rgba(255,255,255,0.07);
+  margin-bottom:4px;
+}
+.pm-pop-name{
+  font-size:12.5px;
+  font-weight:600;
+  color:#fff;
+  white-space:nowrap;
+  overflow:hidden;
+  text-overflow:ellipsis;
+}
+.pm-pop-sub{
+  font-size:11px;
+  color:var(--c-text-3);
+  margin-top:2px;
+  white-space:nowrap;
+  overflow:hidden;
+  text-overflow:ellipsis;
+}
+.pm-pop-item{
+  width:100%;
+  appearance:none;
+  border:none;
+  background:transparent;
+  color:rgba(255,255,255,0.84);
+  font-size:12.5px;
+  font-weight:500;
+  text-align:left;
+  padding:7px 10px;
+  border-radius:7px;
+  cursor:pointer;
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:10px;
+  transition:background 140ms ease,color 140ms ease;
+}
+.pm-pop-item:hover{background:rgba(255,255,255,0.09);color:#fff}
+.pm-pop-item.is-active{background:rgba(10,132,255,0.18);color:#64B5FF}
+.pm-pop-sep{height:1px;background:rgba(255,255,255,0.07);margin:4px 6px}
+.pm-pop-muted{color:rgba(255,255,255,0.52)}
+.pm-pop-muted:hover{color:rgba(255,255,255,0.9)}
+.pm-pop-check{font-size:11px;opacity:0.95}
+.pm-pop-cta{
+  width:100%;
+  display:flex;
+  align-items:center;
+  justify-content:center;
+  gap:8px;
+  padding:8px 12px;
+  border-radius:8px;
+  background:rgba(255,255,255,0.92);
+  color:#0B0C0F;
+  font-size:12.5px;
+  font-weight:600;
+  letter-spacing:-0.01em;
+  margin-top:4px;
+  transition:background 150ms ease,transform 150ms ease;
+}
+.pm-pop-cta:hover{background:#fff}
+.pm-pop-foot{
+  padding:8px 10px 4px;
+  font-size:11px;
+  line-height:1.45;
+  color:var(--c-text-3);
+}
 
-.pm-input,.pm-select,.pm-textarea{background:var(--bg-elev);border:1px solid var(--line-strong);border-radius:10px;color:var(--text);padding:8px 12px;font-size:13px;outline:none;transition:border-color .15s ease}
-.pm-input:focus,.pm-select:focus,.pm-textarea:focus{border-color:var(--accent)}
-.pm-search-group{display:inline-flex;align-items:center;gap:6px}
-.pm-search-input{width:230px}
+/* Gallery Stage: Generous Breathing Room, ZERO Nested Borders */
+.pm-gallery-stage{
+  padding:22px 0 56px;
+  display:flex;
+  flex-direction:column;
+  gap:26px;
+}
 
-.pm-subfilters{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-bottom:20px}
+/* Quiet Typographic Filter Strip (Single Hairline Bottom Border Only) */
+.pm-filter-strip{
+  display:flex;
+  flex-wrap:wrap;
+  align-items:center;
+  justify-content:space-between;
+  gap:14px 20px;
+  min-height:44px;
+  border-bottom:1px solid var(--c-line);
+}
+.pm-filter-left{
+  display:flex;
+  flex-wrap:wrap;
+  align-items:center;
+  gap:16px;
+}
+.pm-sort-nav{
+  display:inline-flex;
+  align-items:center;
+  gap:22px;
+}
+.pm-sort-tab{
+  position:relative;
+  height:44px;
+  display:inline-flex;
+  align-items:center;
+  color:var(--c-text-2);
+  font-size:14px;
+  font-weight:500;
+  letter-spacing:-0.01em;
+  white-space:nowrap;
+  transition:color 160ms ease;
+}
+.pm-sort-tab:hover{color:rgba(255,255,255,0.84)}
+.pm-sort-tab.is-active{
+  color:#fff;
+  font-weight:600;
+}
+.pm-sort-tab.is-active::after{
+  content:"";
+  position:absolute;
+  left:0;
+  right:0;
+  bottom:-1px;
+  height:2px;
+  border-radius:2px;
+  background:#fff;
+}
+.pm-v-div{
+  width:1px;
+  height:14px;
+  background:rgba(255,255,255,0.10);
+  flex-shrink:0;
+}
+.pm-ghost-controls{
+  display:inline-flex;
+  flex-wrap:wrap;
+  align-items:center;
+  gap:4px;
+}
+.pm-ghost-btn{
+  appearance:none;
+  border:none;
+  background:transparent;
+  color:var(--c-text-2);
+  font-size:12.5px;
+  font-weight:500;
+  padding:5px 9px;
+  border-radius:7px;
+  cursor:pointer;
+  display:inline-flex;
+  align-items:center;
+  gap:5px;
+  white-space:nowrap;
+  transition:background 150ms ease,color 150ms ease;
+}
+.pm-ghost-btn:hover,.pm-ghost-btn[aria-expanded="true"]{
+  background:rgba(255,255,255,0.06);
+  color:var(--c-text);
+}
+.pm-ghost-btn.is-filtered{
+  background:rgba(255,255,255,0.08);
+  color:#fff;
+}
+.pm-ghost-chip{
+  display:inline-flex;
+  align-items:center;
+  gap:5px;
+  padding:5px 10px;
+  border-radius:7px;
+  background:rgba(255,255,255,0.08);
+  color:#fff;
+  font-size:12.5px;
+  font-weight:500;
+  white-space:nowrap;
+  transition:background 150ms ease;
+}
+.pm-ghost-chip:hover{background:rgba(255,255,255,0.14)}
+.pm-chev{opacity:0.6;transition:transform 150ms ease}
+.pm-ghost-btn[aria-expanded="true"] .pm-chev{transform:rotate(180deg);opacity:0.9}
 
-/* 4-Column 16:9 Gallery Grid */
-.pm-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:20px;padding-bottom:44px}
-@media (max-width:1180px){.pm-grid{grid-template-columns:repeat(3,minmax(0,1fr))}}
-@media (max-width:820px){.pm-grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}}
-@media (max-width:540px){.pm-grid{grid-template-columns:1fr}.pm-search-input{width:170px}.pm-wrap{padding:0 16px}}
+/* Borderless Spotlight Search Field */
+.pm-search-box{
+  display:flex;
+  align-items:center;
+  gap:7px;
+  width:236px;
+  height:32px;
+  padding:0 10px 0 11px;
+  border-radius:9px;
+  background:rgba(255,255,255,0.048);
+  transition:background 160ms ease,box-shadow 160ms ease;
+}
+.pm-search-box:focus-within{
+  background:rgba(255,255,255,0.075);
+  box-shadow:inset 0 0 0 1px rgba(255,255,255,0.18);
+}
+.pm-search-icon{color:rgba(255,255,255,0.42);flex-shrink:0}
+.pm-search-input{
+  width:100%;
+  min-width:0;
+  border:none;
+  outline:none;
+  background:transparent;
+  color:#fff;
+  font-size:12.5px;
+}
+.pm-search-input::placeholder{color:var(--c-text-3)}
+.pm-search-input::-webkit-search-cancel-button{-webkit-appearance:none}
+.pm-kbd{
+  font-size:10px;
+  font-weight:500;
+  color:var(--c-text-3);
+  padding:1.5px 5px;
+  border-radius:4px;
+  background:rgba(255,255,255,0.06);
+  flex-shrink:0;
+  pointer-events:none;
+}
+.pm-search-clear{
+  width:18px;
+  height:18px;
+  border-radius:50%;
+  display:inline-grid;
+  place-items:center;
+  font-size:13px;
+  line-height:1;
+  color:var(--c-text-2);
+  background:rgba(255,255,255,0.08);
+  flex-shrink:0;
+  transition:background 140ms ease,color 140ms ease;
+}
+.pm-search-clear:hover{background:rgba(255,255,255,0.16);color:#fff}
 
-.pm-card{position:relative;background:var(--panel);border:1px solid var(--line);border-radius:14px;overflow:visible;display:flex;flex-direction:column;transition:transform .18s ease,border-color .18s ease,box-shadow .18s ease}
-.pm-card:hover,.pm-card:focus-within{transform:translateY(-3px);border-color:rgba(107,124,255,.45);box-shadow:0 16px 36px rgba(0,0,0,.46);z-index:5}
-.pm-cover-wrap{position:relative}
-.pm-cover{position:relative;aspect-ratio:16/9;border-radius:13px 13px 0 0;background:radial-gradient(circle at 22% 20%,#24345c,#0f1422 74%);display:flex;align-items:center;justify-content:center;overflow:hidden}
-.pm-cover img{width:100%;height:100%;object-fit:cover;display:block;transition:transform .28s ease}
-.pm-card:hover .pm-cover img{transform:scale(1.04)}
-.pm-cover-fallback{font-size:13px;font-weight:600;color:var(--muted);padding:12px;text-align:center}
-.pm-engine-badge{position:absolute;top:10px;right:10px;padding:3px 8px;border-radius:999px;font-size:11px;font-weight:700;letter-spacing:.02em;background:rgba(8,10,15,.72);border:1px solid rgba(255,255,255,.14);color:#dce5ff;backdrop-filter:blur(8px);pointer-events:none}
+/* 4-Column Full-Bleed Borderless 16:9 Art Poster Wall */
+.pm-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));column-gap:24px;row-gap:32px}
+@media (max-width:1160px){.pm-grid{grid-template-columns:repeat(3,minmax(0,1fr))}}
+@media (max-width:820px){
+  .pm-wrap{padding:0 20px}
+  .pm-grid{grid-template-columns:repeat(2,minmax(0,1fr));column-gap:18px;row-gap:26px}
+  .pm-search-box{width:200px}
+}
+@media (max-width:540px){
+  .pm-wrap{padding:0 16px}
+  .pm-grid{grid-template-columns:1fr;row-gap:26px}
+  .pm-filter-strip{padding-bottom:10px;gap:10px}
+  .pm-search-box{width:100%;margin-bottom:0}
+}
 
-/* Hover Description Tooltip Bubble */
-.pm-card-tooltip{position:absolute;left:10px;right:10px;bottom:10px;padding:10px 12px;border-radius:11px;background:rgba(9,12,20,.92);border:1px solid rgba(255,255,255,.16);box-shadow:0 10px 26px rgba(0,0,0,.55);color:#e6edff;font-size:12px;line-height:1.48;backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);opacity:0;transform:translateY(6px);transition:opacity .16s ease,transform .16s ease;pointer-events:none;z-index:8;display:-webkit-box;-webkit-line-clamp:4;-webkit-box-orient:vertical;overflow:hidden}
-.pm-card:hover .pm-card-tooltip,.pm-card:focus-within .pm-card-tooltip{opacity:1;transform:translateY(0)}
+.pm-game-item{
+  display:flex;
+  flex-direction:column;
+  min-width:0;
+}
+.pm-art-frame{
+  position:relative;
+  display:block;
+  aspect-ratio:16/9;
+  border-radius:12px;
+  overflow:hidden;
+  background:#14161C;
+  box-shadow:0 10px 28px rgba(0,0,0,0.45),inset 0 0 0 1px rgba(255,255,255,0.09);
+  transition:transform 220ms var(--c-ease),box-shadow 220ms var(--c-ease);
+  will-change:transform;
+}
+.pm-art-frame::after{
+  content:"";
+  position:absolute;
+  inset:0;
+  border-radius:inherit;
+  box-shadow:inset 0 0 0 1px rgba(255,255,255,0.09);
+  pointer-events:none;
+  z-index:3;
+  transition:box-shadow 220ms var(--c-ease);
+}
+.pm-game-item:hover .pm-art-frame,.pm-art-frame:focus-visible{
+  transform:translateY(-2px) scale(1.018);
+  box-shadow:0 18px 38px rgba(0,0,0,0.62),inset 0 0 0 1px rgba(255,255,255,0.18);
+  outline:none;
+}
+.pm-game-item:hover .pm-art-frame::after,.pm-art-frame:focus-visible::after{
+  box-shadow:inset 0 0 0 1px rgba(255,255,255,0.18);
+}
+.pm-art-frame img{
+  width:100%;
+  height:100%;
+  object-fit:cover;
+  display:block;
+}
+.pm-art-fallback{
+  width:100%;
+  height:100%;
+  background:linear-gradient(145deg,#1A1D26,#111319);
+  display:flex;
+  flex-direction:column;
+  align-items:center;
+  justify-content:center;
+  gap:6px;
+  padding:16px;
+  text-align:center;
+}
+.pm-art-fallback-title{
+  font-size:13px;
+  font-weight:560;
+  color:rgba(255,255,255,0.72);
+  max-width:84%;
+  white-space:nowrap;
+  overflow:hidden;
+  text-overflow:ellipsis;
+}
+.pm-art-fallback-dim{
+  font-size:11px;
+  color:var(--c-text-3);
+  letter-spacing:0.04em;
+}
 
-.pm-card-body{padding:12px 14px 13px;display:flex;flex-direction:column;gap:10px;flex:1}
-.pm-card-title{font-weight:700;font-size:15px;margin:0;line-height:1.35;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.pm-card-title a:hover{color:#c9d3ff}
-.pm-tags{display:flex;flex-wrap:wrap;gap:5px}
-.pm-tag{font-size:11px;padding:2px 8px;border-radius:999px;background:rgba(255,255,255,.04);border:1px solid var(--line);color:var(--muted)}
-.pm-tag:hover{border-color:var(--line-strong);color:var(--text)}
+/* Hover Scrim + 1-2 Line Description + Frosted White Play Pill */
+.pm-art-hover{
+  position:absolute;
+  inset:0;
+  z-index:2;
+  background:linear-gradient(180deg,rgba(11,12,15,0) 16%,rgba(11,12,15,0.48) 56%,rgba(11,12,15,0.88) 100%);
+  opacity:0;
+  transition:opacity 200ms ease;
+  padding:12px;
+  display:flex;
+  flex-direction:column;
+  justify-content:flex-end;
+  gap:8px;
+  pointer-events:none;
+}
+.pm-game-item:hover .pm-art-hover,.pm-game-item:focus-within .pm-art-hover{opacity:1}
+.pm-hover-desc{
+  font-size:11.5px;
+  line-height:1.42;
+  color:rgba(255,255,255,0.92);
+  text-shadow:0 1px 4px rgba(0,0,0,0.6);
+  display:-webkit-box;
+  -webkit-line-clamp:2;
+  -webkit-box-orient:vertical;
+  overflow:hidden;
+}
+.pm-hover-foot{
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:8px;
+}
+.pm-play-glass{
+  display:inline-flex;
+  align-items:center;
+  gap:5px;
+  padding:4.5px 11px;
+  border-radius:999px;
+  background:rgba(255,255,255,0.92);
+  color:#0B0C0F;
+  font-size:11px;
+  font-weight:600;
+  letter-spacing:-0.01em;
+  box-shadow:0 4px 14px rgba(0,0,0,0.35);
+}
+.pm-hover-engine{
+  font-size:10.5px;
+  font-weight:500;
+  color:rgba(255,255,255,0.7);
+}
 
-.pm-card-footer{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:auto;padding-top:9px;border-top:1px solid var(--line)}
-.pm-author{display:inline-flex;align-items:center;gap:7px;min-width:0;font-size:12px;color:var(--muted)}
-.pm-author-name{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.pm-avatar{width:22px;height:22px;border-radius:999px;object-fit:cover;flex:0 0 22px;border:1px solid var(--line-strong);background:var(--panel-2)}
-.pm-avatar-fallback{width:22px;height:22px;border-radius:999px;flex:0 0 22px;display:inline-flex;align-items:center;justify-content:center;font-size:11px;font-weight:700;color:#fff;background:linear-gradient(135deg,#5a6cff,#2fb996);border:1px solid rgba(255,255,255,.16)}
-.pm-stats{display:inline-flex;align-items:center;gap:8px;flex-shrink:0}
-.pm-stat{display:inline-flex;align-items:center;gap:4px;font-size:12px;color:var(--muted);font-variant-numeric:tabular-nums}
-.pm-like-btn{display:inline-flex;align-items:center;gap:4px;padding:3px 8px;border-radius:999px;border:1px solid var(--line);background:rgba(255,255,255,.03);color:var(--muted);font-size:12px;font-weight:600;font-variant-numeric:tabular-nums;cursor:pointer;transition:all .15s ease}
-.pm-like-btn:hover{border-color:rgba(255,91,132,.45);color:#ffd0dd;background:var(--like-soft)}
-.pm-like-btn.is-liked{border-color:rgba(255,91,132,.55);color:var(--like);background:var(--like-soft)}
-.pm-like-btn[data-pending="true"]{opacity:.65;cursor:wait}
+/* Quiet 2-Row Canvas Typography */
+.pm-meta-block{padding:10px 2px 0}
+.pm-meta-row-1{
+  display:flex;
+  align-items:baseline;
+  justify-content:space-between;
+  gap:8px;
+}
+.pm-g-title{
+  margin:0;
+  font-size:14px;
+  font-weight:550;
+  letter-spacing:-0.015em;
+  color:var(--c-text);
+  white-space:nowrap;
+  overflow:hidden;
+  text-overflow:ellipsis;
+  min-width:0;
+}
+.pm-g-title a:hover{color:#fff}
+.pm-g-dim{
+  font-size:10.5px;
+  font-weight:500;
+  color:var(--c-text-3);
+  flex-shrink:0;
+}
+.pm-meta-row-2{
+  margin-top:4px;
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:8px;
+  font-size:12px;
+  color:rgba(255,255,255,0.52);
+}
+.pm-author-cell{
+  display:inline-flex;
+  align-items:center;
+  gap:6px;
+  min-width:0;
+}
+.pm-mini-av{
+  width:16px;
+  height:16px;
+  border-radius:50%;
+  object-fit:cover;
+  flex:0 0 16px;
+  background:rgba(255,255,255,0.11);
+}
+.pm-avatar-fallback{
+  width:16px;
+  height:16px;
+  border-radius:50%;
+  flex:0 0 16px;
+  background:rgba(255,255,255,0.11);
+  color:rgba(255,255,255,0.78);
+  font-size:9px;
+  font-weight:600;
+  display:inline-grid;
+  place-items:center;
+  letter-spacing:-0.02em;
+}
+.pm-author-name{
+  white-space:nowrap;
+  overflow:hidden;
+  text-overflow:ellipsis;
+}
+.pm-stats-cell{
+  display:inline-flex;
+  align-items:center;
+  gap:10px;
+  font-variant-numeric:tabular-nums;
+  color:var(--c-text-3);
+  flex-shrink:0;
+}
+.pm-view-stat{
+  display:inline-flex;
+  align-items:center;
+  gap:3.5px;
+  font-variant-numeric:tabular-nums;
+}
+.pm-like-btn{
+  appearance:none;
+  border:none;
+  background:transparent;
+  color:inherit;
+  display:inline-flex;
+  align-items:center;
+  gap:3.5px;
+  padding:2px 4px;
+  margin:-2px -4px;
+  border-radius:6px;
+  font-size:12px;
+  font-variant-numeric:tabular-nums;
+  cursor:pointer;
+  transition:color 150ms ease,transform 150ms ease,background 150ms ease;
+}
+.pm-like-btn:hover{color:rgba(255,255,255,0.84)}
+.pm-like-btn:active{transform:scale(1.18)}
+.pm-like-btn.is-liked{color:var(--c-rose)}
+.pm-like-btn.is-liked .pm-heart-svg{fill:currentColor}
+.pm-like-btn[data-pending="true"]{opacity:0.6;cursor:wait}
+.pm-like-icon{display:inline-flex;align-items:center}
 
-/* Play Shell */
-.pm-stage-shell{margin:20px 0;background:#04060c;border:1px solid var(--line-strong);border-radius:16px;overflow:hidden;box-shadow:0 20px 50px rgba(0,0,0,.45)}
-.pm-stage-frame{width:100%;aspect-ratio:16/9;max-height:76vh;border:0;display:block;background:#000}
-.pm-toolbar{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:12px;padding:14px 18px;background:var(--panel);border-top:1px solid var(--line)}
-.pm-toolbar-title{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
-.pm-toolbar-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
-.pm-info-panel{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:18px 20px;margin-bottom:36px}
-.pm-info-head{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:12px;color:var(--muted);font-size:13px}
+/* Pagination / Quiet Action Button */
+.pm-load-more{display:flex;justify-content:center;padding-top:6px}
+.pm-btn{
+  appearance:none;
+  border:none;
+  display:inline-flex;
+  align-items:center;
+  justify-content:center;
+  gap:7px;
+  height:34px;
+  padding:0 15px;
+  border-radius:9px;
+  background:rgba(255,255,255,0.075);
+  box-shadow:inset 0 0 0 1px rgba(255,255,255,0.11);
+  color:var(--c-text);
+  font-size:13px;
+  font-weight:500;
+  cursor:pointer;
+  transition:background 150ms ease,color 150ms ease,box-shadow 150ms ease;
+}
+.pm-btn:hover{background:rgba(255,255,255,0.13);color:#fff}
+.pm-btn.primary{
+  background:rgba(255,255,255,0.92);
+  box-shadow:none;
+  color:#0B0C0F;
+  font-weight:600;
+}
+.pm-btn.primary:hover{background:#fff}
+.pm-btn.danger{
+  background:rgba(255,69,58,0.16);
+  box-shadow:inset 0 0 0 1px rgba(255,69,58,0.34);
+  color:#FF8B84;
+}
+.pm-btn.danger:hover{background:rgba(255,69,58,0.24);color:#FFB3AE}
 
-/* Modals, Auth & Empty States */
-.pm-modal-backdrop{position:fixed;inset:0;background:rgba(4,6,12,.78);backdrop-filter:blur(6px);display:grid;place-items:center;padding:20px;z-index:50}
-.pm-modal-backdrop[hidden]{display:none}
-.pm-modal{max-width:480px;width:100%;background:var(--panel);border:1px solid var(--line-strong);border-radius:16px;padding:22px;display:flex;flex-direction:column;gap:12px;box-shadow:0 20px 60px rgba(0,0,0,.6)}
-.pm-status{font-size:13px;padding:10px 12px;border-radius:10px;background:rgba(57,208,164,.12);border:1px solid rgba(57,208,164,.35);color:#b9f8e4}
-.pm-status[data-state="error"]{background:rgba(255,100,124,.12);border-color:rgba(255,100,124,.4);color:#ffd5dc}
-.pm-auth-card{max-width:480px;margin:48px auto;background:var(--panel);border:1px solid var(--line-strong);border-radius:16px;padding:26px;display:flex;flex-direction:column;gap:14px}
-.pm-divider{display:flex;align-items:center;gap:10px;color:var(--muted);font-size:12px}
-.pm-divider::before,.pm-divider::after{content:"";flex:1;height:1px;background:var(--line)}
-.pm-code-box{background:#090d17;border:1px solid var(--line-strong);border-radius:10px;padding:12px;font-family:ui-monospace,SFMono-Regular,monospace;font-size:13px;word-break:break-all;color:#8ef0c0}
-.pm-empty{padding:52px 24px;text-align:center;color:var(--muted);background:var(--panel);border:1px dashed var(--line-strong);border-radius:16px;display:flex;flex-direction:column;align-items:center;gap:12px}
-.pm-empty h2{margin:0;color:var(--text);font-size:18px}
-.pm-empty p{margin:0;max-width:460px;font-size:14px;line-height:1.5}
-.pm-toast{position:fixed;left:50%;bottom:24px;transform:translateX(-50%);padding:10px 16px;border-radius:999px;background:rgba(16,21,34,.96);border:1px solid var(--line-strong);color:var(--text);font-size:13px;font-weight:500;box-shadow:0 12px 32px rgba(0,0,0,.5);z-index:60}
-.pm-toast[data-state="error"]{border-color:rgba(255,100,124,.5);color:#ffd5dc}
-.pm-toast[hidden]{display:none}
+/* Cinema-Grade Independent Play Page (/g/:id) */
+.pm-play-nav{
+  background:rgba(11,12,15,0.88);
+}
+.pm-play-nav-in{
+  height:48px;
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:16px;
+}
+.pm-play-left{
+  display:flex;
+  align-items:center;
+  gap:12px;
+  min-width:0;
+}
+.pm-back-link{
+  display:inline-flex;
+  align-items:center;
+  gap:5px;
+  padding:5px 9px 5px 6px;
+  margin-left:-6px;
+  border-radius:7px;
+  color:var(--c-text-2);
+  font-size:12.5px;
+  font-weight:500;
+  flex-shrink:0;
+  transition:background 150ms ease,color 150ms ease;
+}
+.pm-back-link:hover{background:rgba(255,255,255,0.06);color:#fff}
+.pm-play-heading{
+  display:flex;
+  align-items:baseline;
+  gap:9px;
+  min-width:0;
+}
+.pm-play-title{
+  margin:0;
+  font-size:14px;
+  font-weight:600;
+  letter-spacing:-0.015em;
+  color:var(--c-text);
+  white-space:nowrap;
+  overflow:hidden;
+  text-overflow:ellipsis;
+}
+.pm-play-by{
+  font-size:12px;
+  color:var(--c-text-3);
+  white-space:nowrap;
+  overflow:hidden;
+  text-overflow:ellipsis;
+  flex-shrink:0;
+}
+.pm-play-actions{
+  display:flex;
+  align-items:center;
+  gap:6px;
+  flex-shrink:0;
+}
+.pm-play-stat{
+  display:inline-flex;
+  align-items:center;
+  gap:4.5px;
+  padding:0 8px;
+  height:28px;
+  font-size:12px;
+  color:var(--c-text-2);
+  font-variant-numeric:tabular-nums;
+}
+.pm-play-act{
+  appearance:none;
+  border:none;
+  height:28px;
+  padding:0 10px;
+  border-radius:7px;
+  background:rgba(255,255,255,0.06);
+  color:rgba(255,255,255,0.84);
+  font-size:12px;
+  font-weight:500;
+  display:inline-flex;
+  align-items:center;
+  gap:5px;
+  cursor:pointer;
+  white-space:nowrap;
+  transition:background 150ms ease,color 150ms ease;
+}
+.pm-play-act:hover{background:rgba(255,255,255,0.12);color:#fff}
+.pm-play-act.pm-like-btn{margin:0;padding:0 10px;border-radius:7px}
+.pm-play-act.pm-like-btn.is-liked{background:rgba(255,69,58,0.14);color:var(--c-rose)}
+.pm-play-act.pm-play-report{background:transparent;color:var(--c-text-3)}
+.pm-play-act.pm-play-report:hover{background:rgba(255,69,58,0.12);color:#FF7B73}
+
+.pm-play-main{
+  padding:20px 0 44px;
+}
+.pm-cinema-stage{
+  width:min(100%,1280px,calc((100vh - 136px) * 16 / 9));
+  aspect-ratio:16/9;
+  margin:0 auto;
+  border-radius:14px;
+  overflow:hidden;
+  position:relative;
+  background:#050608;
+  box-shadow:0 28px 80px rgba(0,0,0,0.72),inset 0 0 0 1px rgba(255,255,255,0.08);
+}
+.pm-cinema-stage::after{
+  content:"";
+  position:absolute;
+  inset:0;
+  border-radius:inherit;
+  box-shadow:inset 0 0 0 1px rgba(255,255,255,0.08);
+  pointer-events:none;
+}
+.pm-stage-frame{
+  display:block;
+  width:100%;
+  height:100%;
+  border:0;
+  background:#000;
+}
+.pm-cinema-meta{
+  width:min(100%,1280px,calc((100vh - 136px) * 16 / 9));
+  margin:18px auto 0;
+  padding-top:16px;
+  border-top:1px solid var(--c-line);
+  display:flex;
+  flex-wrap:wrap;
+  align-items:flex-start;
+  justify-content:space-between;
+  gap:14px 28px;
+}
+.pm-cinema-meta-left{
+  display:flex;
+  flex-direction:column;
+  gap:8px;
+  min-width:0;
+  flex:1 1 420px;
+}
+.pm-cinema-creator{
+  display:inline-flex;
+  align-items:center;
+  gap:8px;
+  font-size:13px;
+  color:var(--c-text-2);
+}
+.pm-cinema-creator .pm-mini-av,.pm-cinema-creator .pm-avatar-fallback{
+  width:22px;
+  height:22px;
+  flex:0 0 22px;
+  font-size:10px;
+}
+.pm-cinema-creator strong{color:var(--c-text);font-weight:560}
+.pm-cinema-desc{
+  margin:0;
+  font-size:13.5px;
+  line-height:1.6;
+  color:rgba(255,255,255,0.68);
+  max-width:72ch;
+}
+.pm-cinema-meta-right{
+  display:flex;
+  flex-direction:column;
+  align-items:flex-end;
+  gap:8px;
+  flex-shrink:0;
+}
+.pm-quiet-tags{
+  display:flex;
+  flex-wrap:wrap;
+  justify-content:flex-end;
+  gap:8px;
+}
+.pm-quiet-tag{
+  font-size:12px;
+  color:var(--c-text-2);
+  padding:2px 8px;
+  border-radius:6px;
+  background:rgba(255,255,255,0.045);
+  transition:background 150ms ease,color 150ms ease;
+}
+.pm-quiet-tag:hover{background:rgba(255,255,255,0.1);color:#fff}
+.pm-cinema-release-id{
+  font-size:11.5px;
+  color:var(--c-text-3);
+  font-variant-numeric:tabular-nums;
+}
+.pm-cinema-release-id code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;color:rgba(255,255,255,0.46)}
+
+@media (max-width:820px){
+  .pm-play-nav-in{height:auto;min-height:48px;padding:8px 0;flex-wrap:wrap;gap:8px 12px}
+  .pm-play-by{display:none}
+  .pm-cinema-stage,.pm-cinema-meta{width:100%}
+  .pm-cinema-meta-right{align-items:flex-start}
+  .pm-quiet-tags{justify-content:flex-start}
+}
+
+/* macOS Frosted-Glass Modals, Auth & Empty States */
+.pm-modal-backdrop{
+  position:fixed;
+  inset:0;
+  background:rgba(5,6,9,0.72);
+  backdrop-filter:blur(18px);
+  -webkit-backdrop-filter:blur(18px);
+  display:grid;
+  place-items:center;
+  padding:20px;
+  z-index:60;
+}
+.pm-modal{
+  max-width:440px;
+  width:100%;
+  background:rgba(28,30,38,0.88);
+  backdrop-filter:blur(28px) saturate(180%);
+  -webkit-backdrop-filter:blur(28px) saturate(180%);
+  border-radius:16px;
+  padding:22px 24px;
+  display:flex;
+  flex-direction:column;
+  gap:14px;
+  box-shadow:0 28px 80px rgba(0,0,0,0.68),inset 0 0 0 1px rgba(255,255,255,0.12);
+}
+.pm-modal-head{
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:12px;
+}
+.pm-modal-head h2{margin:0;font-size:16px;font-weight:600;letter-spacing:-0.015em}
+.pm-icon-close{
+  appearance:none;
+  border:none;
+  width:28px;
+  height:28px;
+  border-radius:50%;
+  background:rgba(255,255,255,0.07);
+  color:var(--c-text-2);
+  display:inline-grid;
+  place-items:center;
+  font-size:13px;
+  cursor:pointer;
+  transition:background 140ms ease,color 140ms ease;
+}
+.pm-icon-close:hover{background:rgba(255,255,255,0.14);color:#fff}
+.pm-modal-note{margin:0;font-size:12.5px;line-height:1.5;color:var(--c-text-2)}
+.pm-field{display:flex;flex-direction:column;gap:6px;font-size:12.5px;color:rgba(255,255,255,0.78)}
+.pm-input,.pm-select,.pm-textarea{
+  width:100%;
+  background:rgba(255,255,255,0.055);
+  border:none;
+  box-shadow:inset 0 0 0 1px rgba(255,255,255,0.10);
+  border-radius:9px;
+  color:#fff;
+  padding:9px 11px;
+  font-size:13px;
+  outline:none;
+  transition:background 150ms ease,box-shadow 150ms ease;
+}
+.pm-input:focus,.pm-select:focus,.pm-textarea:focus{
+  background:rgba(255,255,255,0.08);
+  box-shadow:inset 0 0 0 1px rgba(255,255,255,0.28);
+}
+.pm-select-wrap{position:relative;display:block}
+.pm-select{appearance:none;-webkit-appearance:none;padding-right:32px;cursor:pointer}
+.pm-select-chev{position:absolute;right:11px;top:50%;transform:translateY(-50%);pointer-events:none;color:var(--c-text-2)}
+.pm-select option{background:#181A22;color:#fff}
+.pm-textarea{resize:vertical;min-height:82px}
+.pm-form-stack{display:flex;flex-direction:column;gap:12px}
+
+.pm-status{
+  font-size:12.5px;
+  padding:10px 12px;
+  border-radius:9px;
+  background:rgba(48,209,88,0.12);
+  box-shadow:inset 0 0 0 1px rgba(48,209,88,0.28);
+  color:#8CF0A6;
+}
+.pm-status[data-state="error"]{
+  background:rgba(255,69,58,0.12);
+  box-shadow:inset 0 0 0 1px rgba(255,69,58,0.32);
+  color:#FF9C96;
+}
+
+.pm-auth-card{
+  max-width:440px;
+  margin:56px auto;
+  background:rgba(22,24,31,0.88);
+  backdrop-filter:blur(24px) saturate(180%);
+  -webkit-backdrop-filter:blur(24px) saturate(180%);
+  border-radius:16px;
+  padding:26px;
+  display:flex;
+  flex-direction:column;
+  gap:14px;
+  box-shadow:0 24px 64px rgba(0,0,0,0.55),inset 0 0 0 1px rgba(255,255,255,0.10);
+}
+.pm-auth-card h1{margin:0;font-size:20px;font-weight:600;letter-spacing:-0.02em}
+.pm-auth-card p{margin:0;color:var(--c-text-2);font-size:13.5px;line-height:1.55}
+.pm-divider{display:flex;align-items:center;gap:10px;color:var(--c-text-3);font-size:12px}
+.pm-divider::before,.pm-divider::after{content:"";flex:1;height:1px;background:var(--c-line)}
+.pm-code-box{
+  background:#090A0D;
+  box-shadow:inset 0 0 0 1px rgba(255,255,255,0.10);
+  border-radius:10px;
+  padding:12px;
+  font-family:ui-monospace,SFMono-Regular,Menlo,monospace;
+  font-size:13px;
+  word-break:break-all;
+  color:#8CF0A6;
+}
+
+.pm-empty{
+  padding:72px 24px;
+  text-align:center;
+  display:flex;
+  flex-direction:column;
+  align-items:center;
+  gap:10px;
+}
+.pm-empty h2{margin:0;color:var(--c-text);font-size:16px;font-weight:600;letter-spacing:-0.015em}
+.pm-empty p{margin:0;max-width:420px;color:var(--c-text-2);font-size:13.5px;line-height:1.55}
+.pm-empty-actions{display:flex;gap:10px;flex-wrap:wrap;justify-content:center;margin-top:8px}
+
+.pm-toast{
+  position:fixed;
+  left:50%;
+  bottom:24px;
+  transform:translateX(-50%);
+  padding:9px 16px;
+  border-radius:999px;
+  background:rgba(28,30,38,0.92);
+  backdrop-filter:blur(20px) saturate(180%);
+  -webkit-backdrop-filter:blur(20px) saturate(180%);
+  box-shadow:0 14px 36px rgba(0,0,0,0.58),inset 0 0 0 1px rgba(255,255,255,0.12);
+  color:var(--c-text);
+  font-size:12.5px;
+  font-weight:500;
+  z-index:70;
+}
+.pm-toast[data-state="error"]{
+  box-shadow:0 14px 36px rgba(0,0,0,0.58),inset 0 0 0 1px rgba(255,69,58,0.42);
+  color:#FF9C96;
+}
 `;
 
-function renderAvatarHtml(params: {
+const BRAND_PLAY_SVG = `<svg width="17" height="17" viewBox="0 0 20 20" fill="none" aria-hidden="true"><rect x="1.5" y="1.5" width="17" height="17" rx="5.2" stroke="currentColor" stroke-width="1.5" stroke-opacity="0.92"/><path d="M8.1 6.75L13.75 10L8.1 13.25V6.75Z" fill="currentColor"/></svg>`;
+
+const SEARCH_ICON_SVG = `<svg class="pm-search-icon" width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><circle cx="7" cy="7" r="4.8"/><path d="M10.8 10.8L14 14" stroke-linecap="round"/></svg>`;
+
+const CHEVRON_DOWN_SVG = `<svg class="pm-chev" width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 4.5L6 7.5L9 4.5"/></svg>`;
+
+const BACK_ARROW_SVG = `<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9.75 3.5L5.25 8L9.75 12.5"/></svg>`;
+
+const PLAY_TRIANGLE_SVG = `<svg width="8" height="9" viewBox="0 0 8 9" fill="currentColor" aria-hidden="true"><path d="M1 1.1L7.2 4.5L1 7.9V1.1Z"/></svg>`;
+
+const EYE_ICON_SVG = `<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" aria-hidden="true"><path d="M1.6 8C2.9 5.3 5.2 4 8 4s5.1 1.3 6.4 4c-1.3 2.7-3.6 4-6.4 4S2.9 10.7 1.6 8Z"/><circle cx="8" cy="8" r="1.9"/></svg>`;
+
+const HEART_ICON_SVG = `<svg class="pm-heart-svg" width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" aria-hidden="true"><path d="M8 13.4C7.7 13.15 2 9.45 2 5.65C2 3.7 3.45 2.35 5.25 2.35C6.42 2.35 7.42 2.95 8 3.9C8.58 2.95 9.58 2.35 10.75 2.35C12.55 2.35 14 3.7 14 5.65C14 9.45 8.3 13.15 8 13.4Z"/></svg>`;
+
+const GITHUB_ICON_SVG = `<svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 0.5A7.5 7.5 0 0 0 5.63 15.12c.38.07.52-.16.52-.36v-1.3c-2.09.45-2.53-.89-2.53-.89-.34-.87-.84-1.1-.84-1.1-.68-.47.05-.46.05-.46.75.05 1.15.77 1.15.77.67 1.15 1.76.82 2.19.63.07-.49.26-.82.48-1.01-1.67-.19-3.42-.83-3.42-3.71 0-.82.29-1.49.77-2.01-.08-.19-.34-.96.07-2 0 0 .63-.2 2.06.77a7.16 7.16 0 0 1 3.76 0c1.43-.97 2.06-.77 2.06-.77.41 1.04.15 1.81.07 2 .48.52.77 1.19.77 2.01 0 2.89-1.76 3.52-3.43 3.7.27.23.51.69.51 1.39v2.06c0 .2.14.44.52.36A7.5 7.5 0 0 0 8 0.5Z"/></svg>`;
+
+const FULLSCREEN_ICON_SVG = `<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 6V2.5H6M10 2.5H13.5V6M13.5 10V13.5H10M6 13.5H2.5V10"/></svg>`;
+
+const LINK_ICON_SVG = `<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M6.7 9.3L9.3 6.7M6 10.6L4.9 11.7a2.1 2.1 0 0 1-3-3L3 7.6M10 5.4l1.1-1.1a2.1 2.1 0 0 1 3 3L13 8.4"/></svg>`;
+
+function computeInitials(displayName: string, handle: string): string {
+  const source = (displayName || handle || "P").trim();
+  const parts = source.split(/\s+/).filter(Boolean);
+  if (parts.length >= 2) {
+    const first = Array.from(parts[0]!)[0] ?? "";
+    const second = Array.from(parts[1]!)[0] ?? "";
+    if (/^[A-Za-z0-9]$/.test(first) && /^[A-Za-z0-9]$/.test(second)) {
+      return `${first}${second}`.toUpperCase();
+    }
+  }
+  return Array.from(source)[0]?.toUpperCase() || "P";
+}
+
+function renderMiniAvatarHtml(params: {
   readonly displayName: string;
   readonly handle: string;
   readonly avatarUrl?: string;
@@ -168,11 +1083,24 @@ function renderAvatarHtml(params: {
       ? params.avatarUrl
       : undefined;
   if (safeAvatar) {
-    return `<img class="pm-avatar" src="${escapeHtmlText(safeAvatar)}" alt="${escapeHtmlText(params.displayName)}" loading="lazy" referrerpolicy="no-referrer" />`;
+    return `<img class="pm-mini-av" src="${escapeHtmlText(safeAvatar)}" alt="${escapeHtmlText(params.displayName)}" loading="lazy" referrerpolicy="no-referrer" />`;
   }
-  const initialSource = (params.displayName || params.handle || "P").trim();
-  const initial = Array.from(initialSource)[0]?.toUpperCase() || "P";
+  const initial = computeInitials(params.displayName, params.handle);
   return `<span class="pm-avatar-fallback" aria-hidden="true">${escapeHtmlText(initial)}</span>`;
+}
+
+function renderHeaderAvatarButtonHtml(params: {
+  readonly viewer: CloudUserProfile;
+  readonly origins?: NormalizedCloudOriginConfig;
+}): string {
+  const safeAvatar =
+    params.viewer.avatarUrl && isSafeCloudAvatarUrl(params.viewer.avatarUrl, params.origins)
+      ? params.viewer.avatarUrl
+      : undefined;
+  const inner = safeAvatar
+    ? `<img src="${escapeHtmlText(safeAvatar)}" alt="${escapeHtmlText(params.viewer.displayName)}" referrerpolicy="no-referrer" />`
+    : `<span class="pm-avatar-fallback" style="width:100%;height:100%;background:transparent;font-size:11px;color:rgba(255,255,255,0.92)" aria-hidden="true">${escapeHtmlText(computeInitials(params.viewer.displayName, params.viewer.handle))}</span>`;
+  return `<button class="pm-avatar-trigger" type="button" data-popover-toggle="pm-acct-pop" aria-haspopup="menu" aria-expanded="false" aria-controls="pm-acct-pop" title="${escapeHtmlText(params.viewer.displayName)} · 账号与我的发布">${inner}</button>`;
 }
 
 function renderLikeButtonHtml(params: {
@@ -184,8 +1112,7 @@ function renderLikeButtonHtml(params: {
   const cls = ["pm-like-btn", params.liked ? "is-liked" : "", params.extraClass ?? ""]
     .filter(Boolean)
     .join(" ");
-  const icon = params.liked ? "♥" : "♡";
-  return `<button class="${cls}" type="button" data-like-release-id="${escapeHtmlText(params.releaseId)}" data-liked="${params.liked ? "true" : "false"}" data-like-count="${params.likeCount}" aria-pressed="${params.liked ? "true" : "false"}" aria-label="点赞"><span class="pm-like-icon" aria-hidden="true">${icon}</span><span class="pm-like-count">${params.likeCount}</span></button>`;
+  return `<button class="${cls}" type="button" data-like-release-id="${escapeHtmlText(params.releaseId)}" data-liked="${params.liked ? "true" : "false"}" data-like-count="${params.likeCount}" aria-pressed="${params.liked ? "true" : "false"}" aria-label="点赞"><span class="pm-like-icon" aria-hidden="true">${HEART_ICON_SVG}</span><span class="pm-like-count">${params.likeCount}</span></button>`;
 }
 
 function renderLayout(params: {
@@ -196,6 +1123,8 @@ function renderLayout(params: {
   readonly origins?: NormalizedCloudOriginConfig;
   readonly githubAvailable?: boolean;
   readonly activeNav?: "square" | "mine" | "play" | "other";
+  readonly customHeaderHtml?: string;
+  readonly mainClass?: string;
   readonly bodyHtml: string;
 }): string {
   const robotsTag = params.noindex ? '<meta name="robots" content="noindex, nofollow" />' : "";
@@ -204,16 +1133,47 @@ function renderLayout(params: {
     : "";
 
   const authControlHtml = params.viewer
-    ? `<span class="pm-pill" title="@${escapeHtmlText(params.viewer.handle)}">${renderAvatarHtml({
-        displayName: params.viewer.displayName,
-        handle: params.viewer.handle,
-        ...(params.viewer.avatarUrl !== undefined ? { avatarUrl: params.viewer.avatarUrl } : {}),
-        ...(params.origins !== undefined ? { origins: params.origins } : {}),
-      })}<span>${escapeHtmlText(params.viewer.displayName)}</span></span>
-       <button class="pm-btn ghost" type="button" data-logout-btn="true">退出</button>`
+    ? `<div class="pm-popover-wrap">
+         ${renderHeaderAvatarButtonHtml({
+           viewer: params.viewer,
+           ...(params.origins !== undefined ? { origins: params.origins } : {}),
+         })}
+         <div class="pm-popover" id="pm-acct-pop" role="menu" hidden>
+           <div class="pm-pop-head">
+             <div class="pm-pop-name">${escapeHtmlText(params.viewer.displayName)}</div>
+             <div class="pm-pop-sub">@${escapeHtmlText(params.viewer.handle)} · play.bigsmart.cc</div>
+           </div>
+           <a class="pm-pop-item${params.activeNav === "mine" ? " is-active" : ""}" role="menuitem" href="/?mine=1"><span>我的发布</span>${params.activeNav === "mine" ? '<span class="pm-pop-check" aria-hidden="true">✓</span>' : ""}</a>
+           <a class="pm-pop-item${params.activeNav === "square" ? " is-active" : ""}" role="menuitem" href="/"><span>全部社区作品</span>${params.activeNav === "square" ? '<span class="pm-pop-check" aria-hidden="true">✓</span>' : ""}</a>
+           <div class="pm-pop-sep" role="separator"></div>
+           <button class="pm-pop-item pm-pop-muted" role="menuitem" type="button" data-logout-btn="true"><span>退出登录</span></button>
+         </div>
+       </div>`
     : params.githubAvailable
-      ? `<a class="pm-btn primary" href="${escapeHtmlText(`${CLOUD_API_ROUTES.authGithubStart}?intent=web&return_to=${encodeURIComponent("/")}`)}">GitHub 登录</a>`
+      ? `<div class="pm-popover-wrap">
+           <button class="pm-signin-btn" type="button" data-popover-toggle="pm-login-pop" aria-haspopup="menu" aria-expanded="false" aria-controls="pm-login-pop">登录</button>
+           <div class="pm-popover" id="pm-login-pop" role="menu" hidden>
+             <div class="pm-pop-head">
+               <div class="pm-pop-name">登录 PressMake</div>
+               <div class="pm-pop-sub">同步你的发布作品与点赞收藏</div>
+             </div>
+             <a class="pm-pop-cta" role="menuitem" href="${escapeHtmlText(`${CLOUD_API_ROUTES.authGithubStart}?intent=web&return_to=${encodeURIComponent("/")}`)}">${GITHUB_ICON_SVG}<span>使用 GitHub 登录</span></a>
+             <div class="pm-pop-foot">支持在 PressMake 桌面端一键发布 2D / 3D 作品</div>
+           </div>
+         </div>`
       : "";
+
+  const headerHtml =
+    params.customHeaderHtml ??
+    `<header class="pm-nav">
+      <div class="pm-wrap pm-nav-in">
+        <a class="pm-brand" href="/" aria-label="PressMake 首页">
+          <span class="pm-brand-mark">${BRAND_PLAY_SVG}</span>
+          <span>PressMake</span>
+        </a>
+        <div class="pm-nav-end">${authControlHtml}</div>
+      </div>
+    </header>`;
 
   return `<!doctype html>
 <html lang="zh-CN">
@@ -226,20 +1186,8 @@ function renderLayout(params: {
   ${turnstileScript}
 </head>
 <body>
-  <header class="pm-nav">
-    <div class="pm-wrap pm-nav-in">
-      <a class="pm-brand" href="/">
-        <span class="pm-brand-mark" aria-hidden="true">P</span>
-        <span>PressMake Cloud</span>
-      </a>
-      <nav class="pm-nav-actions" aria-label="主导航">
-        <a class="pm-pill ${params.activeNav === "square" ? "active" : ""}" href="/">发现广场</a>
-        <a class="pm-pill ${params.activeNav === "mine" ? "active" : ""}" href="/?mine=1">我的游戏</a>
-        ${authControlHtml}
-      </nav>
-    </div>
-  </header>
-  <main class="pm-wrap">
+  ${headerHtml}
+  <main class="${escapeHtmlText(params.mainClass ?? "pm-wrap")}">
     ${params.bodyHtml}
   </main>
   <div id="pm-toast" class="pm-toast" role="status" aria-live="polite" hidden></div>
@@ -261,6 +1209,7 @@ export function renderCommunitySquareHtml(params: {
   const { items, nextCursor, query, source, viewer, origins, githubAvailable, mineRequiresAuth } = params;
   const activeSort = normalizeCloudFeedSort(query.sort);
   const activeRange = query.range ?? "all";
+  const activeEngine = query.engineId ?? "";
 
   const buildFilterHref = (overrides: {
     readonly sort?: string | undefined;
@@ -291,77 +1240,82 @@ export function renderCommunitySquareHtml(params: {
     return qs ? `/?${qs}` : "/";
   };
 
+  const rangeLabel =
+    activeRange === "week" ? "本周" : activeRange === "month" ? "本月" : "全部时间";
+  const engineFilterLabel =
+    activeEngine === "three-3d" ? "仅看 3D" : activeEngine === "phaser-2d" ? "仅看 2D" : "全部类型";
+
   const loginHref = `${CLOUD_API_ROUTES.authGithubStart}?intent=web&return_to=${encodeURIComponent("/?mine=1")}`;
 
   let cardsHtml: string;
   if (mineRequiresAuth) {
     cardsHtml = `<section class="pm-empty" data-mine-auth-prompt="true">
-      <h2>登录查看我的游戏</h2>
-      <p>登录 PressMake Cloud 账号后，可浏览你发布的所有公开与私密（Unlisted）作品，并实时查看浏览量与点赞数。</p>
-      <div style="display:flex;gap:10px;flex-wrap:wrap;justify-content:center">
-        ${githubAvailable ? `<a class="pm-btn primary" href="${escapeHtmlText(loginHref)}">使用 GitHub 登录</a>` : ""}
-        <a class="pm-btn" href="/">返回发现广场</a>
+      <h2>登录查看我的发布</h2>
+      <p>登录 PressMake 账号后，可管理并预览你发布的所有公开与私密（Unlisted）作品。</p>
+      <div class="pm-empty-actions">
+        ${githubAvailable ? `<a class="pm-btn primary" href="${escapeHtmlText(loginHref)}">${GITHUB_ICON_SVG}<span>使用 GitHub 登录</span></a>` : ""}
+        <a class="pm-btn" href="/">返回全部社区作品</a>
       </div>
     </section>`;
   } else if (items.length === 0) {
     cardsHtml = `<section class="pm-empty">
-      <h2>${query.mine ? "还没有发布的游戏" : "暂未找到匹配的作品"}</h2>
+      <h2>${query.mine ? "还没有发布的作品" : "没有找到符合条件的作品"}</h2>
       <p>${
         query.mine
-          ? "在 PressMake 桌面端一键发布你的第一个 2D / 3D 网页游戏，即可在此管理和分享。"
-          : "试试切换时间范围、排序方式或清空搜索关键词。"
+          ? "在 PressMake 桌面端一键发布你的第一个 2D / 3D 网页游戏，即可在此浏览与分享。"
+          : "试试切换时间范围、作品类型或清空搜索关键词。"
       }</p>
-      <a class="pm-btn" href="/">查看全部公开游戏</a>
+      <div class="pm-empty-actions">
+        <a class="pm-btn" href="/">查看全部社区作品</a>
+      </div>
     </section>`;
   } else {
     cardsHtml = `<div class="pm-grid">${items
       .map((item) => {
         const playHref = CLOUD_API_ROUTES.portalPlay(item.releaseId);
         const engineLabel = item.engineId === "three-3d" ? "3D" : "2D";
-        const coverHtml = item.coverUrl && isAllowedDesktopCloudCoverUrl(item.coverUrl, origins)
-          ? `<img src="${escapeHtmlText(item.coverUrl)}" alt="${escapeHtmlText(item.title)}" loading="lazy" />`
-          : `<div class="pm-cover-fallback">${escapeHtmlText(item.engineId === "three-3d" ? "3D Web Game" : "2D Web Game")}</div>`;
+        const coverHtml =
+          item.coverUrl && isAllowedDesktopCloudCoverUrl(item.coverUrl, origins)
+            ? `<img src="${escapeHtmlText(item.coverUrl)}" alt="${escapeHtmlText(item.title)}" loading="lazy" />`
+            : `<div class="pm-art-fallback"><span class="pm-art-fallback-title">${escapeHtmlText(item.title)}</span><span class="pm-art-fallback-dim">${engineLabel}</span></div>`;
         const avatarUrl = item.authorAvatarUrl ?? item.author.avatarUrl;
         const viewCount = item.viewCount ?? 0;
         const likeCount = item.likeCount ?? 0;
         const liked = item.viewerHasLiked === true;
-        const tooltipId = `pm-tip-${item.releaseId}`;
-        const tooltipHtml = item.description
-          ? `<div class="pm-card-tooltip" id="${escapeHtmlText(tooltipId)}" role="tooltip">${escapeHtmlText(item.description)}</div>`
+        const descId = `pm-desc-${item.releaseId}`;
+        const hoverDescHtml = item.description
+          ? `<div class="pm-hover-desc" id="${escapeHtmlText(descId)}">${escapeHtmlText(item.description)}</div>`
           : "";
-        const tagsHtml = item.tags
-          .slice(0, 3)
-          .map(
-            (t) =>
-              `<a class="pm-tag" href="${escapeHtmlText(buildFilterHref({ tag: t, cursor: undefined }))}">#${escapeHtmlText(t)}</a>`,
-          )
-          .join("");
-
-        return `<article class="pm-card" data-release-id="${escapeHtmlText(item.releaseId)}">
-  <div class="pm-cover-wrap">
-    <a class="pm-cover" href="${escapeHtmlText(playHref)}"${item.description ? ` aria-describedby="${escapeHtmlText(tooltipId)}"` : ""}>
-      ${coverHtml}
-      <span class="pm-engine-badge">${engineLabel}</span>
-    </a>
-    ${tooltipHtml}
-  </div>
-  <div class="pm-card-body">
-    <h2 class="pm-card-title" title="${escapeHtmlText(item.title)}"><a href="${escapeHtmlText(playHref)}">${escapeHtmlText(item.title)}</a></h2>
-    ${tagsHtml ? `<div class="pm-tags">${tagsHtml}</div>` : ""}
-    <div class="pm-card-footer">
-      <div class="pm-author" title="${escapeHtmlText(item.author.displayName)} (@${escapeHtmlText(item.author.handle)})">
-        ${renderAvatarHtml({
+        return `<article class="pm-game-item" data-release-id="${escapeHtmlText(item.releaseId)}">
+  <a class="pm-art-frame" href="${escapeHtmlText(playHref)}"${item.description ? ` aria-describedby="${escapeHtmlText(descId)}"` : ""}>
+    ${coverHtml}
+    <div class="pm-art-hover">
+      ${hoverDescHtml}
+      <div class="pm-hover-foot">
+        <span class="pm-play-glass">${PLAY_TRIANGLE_SVG}<span>试玩</span></span>
+        <span class="pm-hover-engine">${engineLabel}</span>
+      </div>
+    </div>
+  </a>
+  <div class="pm-meta-block">
+    <div class="pm-meta-row-1">
+      <h2 class="pm-g-title" title="${escapeHtmlText(item.title)}"><a href="${escapeHtmlText(playHref)}">${escapeHtmlText(item.title)}</a></h2>
+      <span class="pm-g-dim">${engineLabel}</span>
+    </div>
+    <div class="pm-meta-row-2">
+      <span class="pm-author-cell" title="${escapeHtmlText(item.author.displayName)} (@${escapeHtmlText(item.author.handle)})">
+        ${renderMiniAvatarHtml({
           displayName: item.author.displayName,
           handle: item.author.handle,
           ...(avatarUrl !== undefined ? { avatarUrl } : {}),
           ...(origins !== undefined ? { origins } : {}),
         })}
         <span class="pm-author-name">${escapeHtmlText(item.author.displayName)}</span>
-      </div>
-      <div class="pm-stats">
-        <span class="pm-stat" title="浏览量"><span aria-hidden="true">👁</span> <span class="pm-view-count">${viewCount}</span></span>
+      </span>
+      <span class="pm-stats-cell">
+        <span class="pm-view-stat" title="浏览量">${EYE_ICON_SVG}<span class="pm-view-count">${viewCount}</span></span>
         ${renderLikeButtonHtml({ releaseId: item.releaseId, likeCount, liked })}
-      </div>
+      </span>
     </div>
   </div>
 </article>`;
@@ -370,67 +1324,74 @@ export function renderCommunitySquareHtml(params: {
   }
 
   const nextPageHtml = nextCursor
-    ? `<div style="display:flex;justify-content:center;padding-bottom:48px">
-        <a class="pm-btn" href="${escapeHtmlText(buildFilterHref({ cursor: nextCursor }))}">加载更多</a>
+    ? `<div class="pm-load-more">
+         <a class="pm-btn" href="${escapeHtmlText(buildFilterHref({ cursor: nextCursor }))}">加载更多</a>
        </div>`
     : "";
 
   const bodyHtml = `
-    <section class="pm-hero" data-feed-source="${escapeHtmlText(source)}">
-      <div class="pm-hero-head">
-        <div>
-          <h1>${query.mine ? "我的游戏" : "PressMake 社区游戏广场"}</h1>
-          <p>${
-            query.mine
-              ? "你发布的所有活跃作品（含公开与 Unlisted 链接）"
-              : "即点即玩的 2D &amp; 3D 网页小游戏，运行在独立隔离沙箱中。"
-          }</p>
-        </div>
-      </div>
-
-      <form class="pm-filter-bar" method="get" action="/" data-gallery-filter-form="true">
+    <section class="pm-gallery-stage" data-feed-source="${escapeHtmlText(source)}">
+      <div class="pm-filter-strip">
         <div class="pm-filter-left">
-          <div class="pm-seg" role="tablist" aria-label="排序方式">
-            <a class="pm-seg-item ${activeSort === "latest" ? "active" : ""}" role="tab" aria-selected="${activeSort === "latest" ? "true" : "false"}" href="${escapeHtmlText(buildFilterHref({ sort: "latest", cursor: undefined }))}">最新发布</a>
-            <a class="pm-seg-item ${activeSort === "views" ? "active" : ""}" role="tab" aria-selected="${activeSort === "views" ? "true" : "false"}" href="${escapeHtmlText(buildFilterHref({ sort: "views", cursor: undefined }))}">最多浏览</a>
-            <a class="pm-seg-item ${activeSort === "likes" ? "active" : ""}" role="tab" aria-selected="${activeSort === "likes" ? "true" : "false"}" href="${escapeHtmlText(buildFilterHref({ sort: "likes", cursor: undefined }))}">最多点赞</a>
+          <nav class="pm-sort-nav" role="tablist" aria-label="排序方式">
+            <a class="pm-sort-tab${activeSort === "latest" ? " is-active" : ""}" role="tab" aria-selected="${activeSort === "latest" ? "true" : "false"}" href="${escapeHtmlText(buildFilterHref({ sort: "latest", cursor: undefined }))}">最新</a>
+            <a class="pm-sort-tab${activeSort === "views" ? " is-active" : ""}" role="tab" aria-selected="${activeSort === "views" ? "true" : "false"}" href="${escapeHtmlText(buildFilterHref({ sort: "views", cursor: undefined }))}">最多浏览</a>
+            <a class="pm-sort-tab${activeSort === "likes" ? " is-active" : ""}" role="tab" aria-selected="${activeSort === "likes" ? "true" : "false"}" href="${escapeHtmlText(buildFilterHref({ sort: "likes", cursor: undefined }))}">最多点赞</a>
+          </nav>
+
+          <span class="pm-v-div" aria-hidden="true"></span>
+
+          <div class="pm-ghost-controls">
+            <div class="pm-popover-wrap">
+              <button class="pm-ghost-btn${activeRange !== "all" ? " is-filtered" : ""}" type="button" data-popover-toggle="pm-range-menu" aria-haspopup="menu" aria-expanded="false" aria-controls="pm-range-menu">
+                <span>${rangeLabel}</span>${CHEVRON_DOWN_SVG}
+              </button>
+              <div class="pm-popover pm-popover-left" id="pm-range-menu" role="menu" hidden>
+                <a class="pm-pop-item${activeRange === "all" ? " is-active" : ""}" role="menuitem" href="${escapeHtmlText(buildFilterHref({ range: "all", cursor: undefined }))}"><span>全部时间</span>${activeRange === "all" ? '<span class="pm-pop-check" aria-hidden="true">✓</span>' : ""}</a>
+                <a class="pm-pop-item${activeRange === "week" ? " is-active" : ""}" role="menuitem" href="${escapeHtmlText(buildFilterHref({ range: "week", cursor: undefined }))}"><span>本周</span>${activeRange === "week" ? '<span class="pm-pop-check" aria-hidden="true">✓</span>' : ""}</a>
+                <a class="pm-pop-item${activeRange === "month" ? " is-active" : ""}" role="menuitem" href="${escapeHtmlText(buildFilterHref({ range: "month", cursor: undefined }))}"><span>本月</span>${activeRange === "month" ? '<span class="pm-pop-check" aria-hidden="true">✓</span>' : ""}</a>
+              </div>
+            </div>
+
+            <div class="pm-popover-wrap">
+              <button class="pm-ghost-btn${activeEngine ? " is-filtered" : ""}" type="button" data-popover-toggle="pm-engine-menu" aria-haspopup="menu" aria-expanded="false" aria-controls="pm-engine-menu">
+                <span>${engineFilterLabel}</span>${CHEVRON_DOWN_SVG}
+              </button>
+              <div class="pm-popover pm-popover-left" id="pm-engine-menu" role="menu" hidden>
+                <a class="pm-pop-item${!activeEngine ? " is-active" : ""}" role="menuitem" href="${escapeHtmlText(buildFilterHref({ engine: "", cursor: undefined }))}"><span>全部类型</span>${!activeEngine ? '<span class="pm-pop-check" aria-hidden="true">✓</span>' : ""}</a>
+                <a class="pm-pop-item${activeEngine === "three-3d" ? " is-active" : ""}" role="menuitem" href="${escapeHtmlText(buildFilterHref({ engine: "three-3d", cursor: undefined }))}"><span>仅看 3D</span>${activeEngine === "three-3d" ? '<span class="pm-pop-check" aria-hidden="true">✓</span>' : ""}</a>
+                <a class="pm-pop-item${activeEngine === "phaser-2d" ? " is-active" : ""}" role="menuitem" href="${escapeHtmlText(buildFilterHref({ engine: "phaser-2d", cursor: undefined }))}"><span>仅看 2D</span>${activeEngine === "phaser-2d" ? '<span class="pm-pop-check" aria-hidden="true">✓</span>' : ""}</a>
+              </div>
+            </div>
+
+            ${query.mine ? `<a class="pm-ghost-chip" href="${escapeHtmlText(buildFilterHref({ mine: "", cursor: undefined }))}"><span>仅看我的发布</span><span aria-hidden="true">×</span></a>` : ""}
+            ${query.tag ? `<a class="pm-ghost-chip" href="${escapeHtmlText(buildFilterHref({ tag: "", cursor: undefined }))}"><span>#${escapeHtmlText(query.tag)}</span><span aria-hidden="true">×</span></a>` : ""}
           </div>
-          <select class="pm-select" name="range" aria-label="时间范围" data-auto-submit="true">
-            <option value="all"${activeRange === "all" ? " selected" : ""}>不限时间</option>
-            <option value="week"${activeRange === "week" ? " selected" : ""}>本周</option>
-            <option value="month"${activeRange === "month" ? " selected" : ""}>本月</option>
-          </select>
         </div>
 
-        <div class="pm-filter-right">
+        <form class="pm-search-box" method="get" action="/" role="search" data-gallery-filter-form="true">
           ${activeSort !== "latest" ? `<input type="hidden" name="sort" value="${escapeHtmlText(activeSort)}" />` : ""}
-          ${query.engineId ? `<input type="hidden" name="engine" value="${escapeHtmlText(query.engineId)}" />` : ""}
+          ${activeRange !== "all" ? `<input type="hidden" name="range" value="${escapeHtmlText(activeRange)}" />` : ""}
+          ${activeEngine ? `<input type="hidden" name="engine" value="${escapeHtmlText(activeEngine)}" />` : ""}
           ${query.tag ? `<input type="hidden" name="tag" value="${escapeHtmlText(query.tag)}" />` : ""}
           ${query.mine ? '<input type="hidden" name="mine" value="1" />' : ""}
-          <div class="pm-search-group">
-            <input class="pm-input pm-search-input" type="search" name="q" placeholder="游戏或创作者" aria-label="搜索游戏或创作者" value="${escapeHtmlText(query.q ?? "")}" />
-            <button class="pm-btn primary" type="submit">搜索</button>
-          </div>
-          <a class="pm-pill ${query.mine ? "active" : ""}" href="${escapeHtmlText(buildFilterHref({ mine: query.mine ? "" : "1", cursor: undefined }))}">我的游戏</a>
-        </div>
-      </form>
-
-      <div class="pm-subfilters">
-        <a class="pm-pill ${!query.engineId ? "active" : ""}" href="${escapeHtmlText(buildFilterHref({ engine: "", cursor: undefined }))}">全部引擎</a>
-        <a class="pm-pill ${query.engineId === "phaser-2d" ? "active" : ""}" href="${escapeHtmlText(buildFilterHref({ engine: "phaser-2d", cursor: undefined }))}">Phaser 2D</a>
-        <a class="pm-pill ${query.engineId === "three-3d" ? "active" : ""}" href="${escapeHtmlText(buildFilterHref({ engine: "three-3d", cursor: undefined }))}">Three 3D</a>
-        ${query.tag ? `<a class="pm-pill active" href="${escapeHtmlText(buildFilterHref({ tag: "", cursor: undefined }))}">#${escapeHtmlText(query.tag)} ×</a>` : ""}
-        ${query.q ? `<a class="pm-pill" href="${escapeHtmlText(buildFilterHref({ q: "", cursor: undefined }))}">清除搜索 ×</a>` : ""}
+          ${SEARCH_ICON_SVG}
+          <input class="pm-search-input" type="search" name="q" placeholder="搜索作品或创作者" aria-label="搜索作品或创作者" value="${escapeHtmlText(query.q ?? "")}" />
+          ${
+            query.q
+              ? `<a class="pm-search-clear" href="${escapeHtmlText(buildFilterHref({ q: "", cursor: undefined }))}" aria-label="清除搜索">×</a>`
+              : '<span class="pm-kbd" aria-hidden="true">⌘K</span>'
+          }
+        </form>
       </div>
+
+      ${cardsHtml}
+      ${nextPageHtml}
     </section>
-    ${cardsHtml}
-    ${nextPageHtml}
   `;
 
   return renderLayout({
-    title: query.mine
-      ? "我的游戏 — PressMake Cloud"
-      : "PressMake Cloud — Community Square",
+    title: query.mine ? "我的发布 — PressMake" : "PressMake — 社区画廊",
     viewer: viewer ?? null,
     ...(origins !== undefined ? { origins } : {}),
     ...(githubAvailable !== undefined ? { githubAvailable } : {}),
@@ -493,79 +1454,94 @@ export function renderPlayShellHtml(params: {
   const likeCount = release.likeCount ?? 0;
   const liked = release.viewerHasLiked === true;
   const avatarUrl = release.authorAvatarUrl ?? release.author.avatarUrl;
+  const engineLabel = release.engineId === "three-3d" ? "3D" : "2D";
+  const visibilityNote = release.visibility === "unlisted" ? " · 私密链接" : "";
 
   const tagsHtml = release.tags
-    .map((t) => `<a class="pm-tag" href="/?tag=${encodeURIComponent(t)}">#${escapeHtmlText(t)}</a>`)
+    .map((t) => `<a class="pm-quiet-tag" href="/?tag=${encodeURIComponent(t)}">#${escapeHtmlText(t)}</a>`)
     .join("");
 
   const turnstileBlock = turnstileSiteKey
     ? `<div class="cf-turnstile" data-sitekey="${escapeHtmlText(turnstileSiteKey)}"></div>`
-    : `<label style="font-size:12px;color:var(--muted)">Verification token
-         <input class="pm-input" style="width:100%;margin-top:4px" name="turnstileToken" placeholder="Turnstile token" required />
+    : `<label class="pm-field"><span>Verification token</span>
+         <input class="pm-input" name="turnstileToken" placeholder="Turnstile token" required />
        </label>`;
 
   const reasonOptions = CLOUD_REPORT_REASONS.map(
     (code) => `<option value="${escapeHtmlText(code)}">${escapeHtmlText(REPORT_REASON_LABELS[code])}</option>`,
   ).join("");
 
-  const bodyHtml = `
-    <section class="pm-stage-shell" data-play-release-id="${escapeHtmlText(release.releaseId)}">
-      <iframe
-        id="pm-game-iframe"
-        class="pm-stage-frame"
-        src="${escapeHtmlText(iframe.src)}"
-        sandbox="${escapeHtmlText(iframe.sandbox)}"
-        allow="${escapeHtmlText(iframe.allow)}"
-        referrerpolicy="${escapeHtmlText(iframe.referrerpolicy)}"
-        title="${escapeHtmlText(iframe.title)}"
-        loading="${escapeHtmlText(iframe.loading)}"
-      ></iframe>
-      <div class="pm-toolbar">
-        <div class="pm-toolbar-title">
-          <strong style="font-size:17px">${escapeHtmlText(release.title)}</strong>
-          <span class="pm-pill">${escapeHtmlText(release.visibility === "unlisted" ? "Unlisted" : "Public")}</span>
-          <span class="pm-pill">${escapeHtmlText(release.engineId)}</span>
-        </div>
-        <div class="pm-toolbar-actions">
-          <span class="pm-pill" title="浏览量"><span aria-hidden="true">👁</span> <span data-play-view-count="true">${viewCount}</span></span>
-          ${renderLikeButtonHtml({ releaseId: release.releaseId, likeCount, liked })}
-          <button class="pm-btn" type="button" data-fullscreen-target="pm-game-iframe">全屏</button>
-          <button class="pm-btn" type="button" data-copy-text="${escapeHtmlText(release.playUrl)}">复制链接</button>
-          <button class="pm-btn danger" type="button" data-open-report="true">举报</button>
+  const cinemaHeaderHtml = `<header class="pm-nav pm-play-nav">
+    <div class="pm-wrap pm-play-nav-in">
+      <div class="pm-play-left">
+        <a class="pm-back-link" href="/" aria-label="返回社区">${BACK_ARROW_SVG}<span>社区</span></a>
+        <span class="pm-v-div" aria-hidden="true"></span>
+        <div class="pm-play-heading">
+          <h1 class="pm-play-title" title="${escapeHtmlText(release.title)}">${escapeHtmlText(release.title)}</h1>
+          <span class="pm-play-by">by ${escapeHtmlText(release.author.displayName)} · ${engineLabel}${visibilityNote}</span>
         </div>
       </div>
-    </section>
+      <div class="pm-play-actions">
+        <span class="pm-play-stat" title="浏览量">${EYE_ICON_SVG}<span data-play-view-count="true">${viewCount}</span></span>
+        ${renderLikeButtonHtml({ releaseId: release.releaseId, likeCount, liked, extraClass: "pm-play-act" })}
+        <button class="pm-play-act" type="button" data-copy-text="${escapeHtmlText(release.playUrl)}">${LINK_ICON_SVG}<span data-copy-label="true">复制链接</span></button>
+        <button class="pm-play-act" type="button" data-fullscreen-target="pm-game-iframe">${FULLSCREEN_ICON_SVG}<span>全屏</span></button>
+        <button class="pm-play-act pm-play-report" type="button" data-open-report="true">举报</button>
+      </div>
+    </div>
+  </header>`;
 
-    <section class="pm-info-panel">
-      <div class="pm-info-head">
-        <div class="pm-author">
-          ${renderAvatarHtml({
-            displayName: release.author.displayName,
-            handle: release.author.handle,
-            ...(avatarUrl !== undefined ? { avatarUrl } : {}),
-            ...(origins !== undefined ? { origins } : {}),
-          })}
-          <span>创作者 <strong style="color:var(--text)">${escapeHtmlText(release.author.displayName)}</strong> (@${escapeHtmlText(release.author.handle)})</span>
+  const bodyHtml = `
+    <div class="pm-play-main">
+      <section class="pm-cinema-stage" data-play-release-id="${escapeHtmlText(release.releaseId)}">
+        <iframe
+          id="pm-game-iframe"
+          class="pm-stage-frame"
+          src="${escapeHtmlText(iframe.src)}"
+          sandbox="${escapeHtmlText(iframe.sandbox)}"
+          allow="${escapeHtmlText(iframe.allow)}"
+          referrerpolicy="${escapeHtmlText(iframe.referrerpolicy)}"
+          title="${escapeHtmlText(iframe.title)}"
+          loading="${escapeHtmlText(iframe.loading)}"
+        ></iframe>
+      </section>
+
+      <section class="pm-cinema-meta">
+        <div class="pm-cinema-meta-left">
+          <div class="pm-cinema-creator">
+            ${renderMiniAvatarHtml({
+              displayName: release.author.displayName,
+              handle: release.author.handle,
+              ...(avatarUrl !== undefined ? { avatarUrl } : {}),
+              ...(origins !== undefined ? { origins } : {}),
+            })}
+            <span><strong>${escapeHtmlText(release.author.displayName)}</strong> (@${escapeHtmlText(release.author.handle)})</span>
+          </div>
+          ${release.description ? `<p class="pm-cinema-desc">${escapeHtmlText(release.description)}</p>` : ""}
         </div>
-        <span>Release ID: <code>${escapeHtmlText(release.releaseId)}</code></span>
-      </div>
-      ${release.description ? `<p style="margin:0 0 12px;line-height:1.6;color:#dbe4ff">${escapeHtmlText(release.description)}</p>` : ""}
-      ${tagsHtml ? `<div class="pm-tags">${tagsHtml}</div>` : ""}
-    </section>
+        <div class="pm-cinema-meta-right">
+          ${tagsHtml ? `<div class="pm-quiet-tags">${tagsHtml}</div>` : ""}
+          <span class="pm-cinema-release-id">隔离沙箱 · <code>${escapeHtmlText(release.releaseId)}</code></span>
+        </div>
+      </section>
+    </div>
 
     <div class="pm-modal-backdrop" id="pm-report-modal" hidden>
       <div class="pm-modal" role="dialog" aria-modal="true" aria-labelledby="pm-report-heading">
-        <div style="display:flex;justify-content:space-between;align-items:center">
-          <h2 id="pm-report-heading" style="margin:0;font-size:18px">举报作品</h2>
-          <button class="pm-btn" type="button" data-close-report="true">关闭</button>
+        <div class="pm-modal-head">
+          <h2 id="pm-report-heading">举报作品</h2>
+          <button class="pm-icon-close" type="button" data-close-report="true" aria-label="关闭">✕</button>
         </div>
-        <p style="margin:0;font-size:13px;color:var(--muted)">Reports work on both public and unlisted links. High-severity or repeated reports trigger automatic hiding pending review.</p>
-        <form id="pm-report-form" data-endpoint="${escapeHtmlText(reportEndpoint)}" style="display:flex;flex-direction:column;gap:10px">
-          <label style="font-size:13px">Reason
-            <select class="pm-select" name="reason" style="width:100%;margin-top:4px">${reasonOptions}</select>
+        <p class="pm-modal-note">Reports work on both public and unlisted links. High-severity or repeated reports trigger automatic hiding pending review.</p>
+        <form id="pm-report-form" class="pm-form-stack" data-endpoint="${escapeHtmlText(reportEndpoint)}">
+          <label class="pm-field"><span>Reason</span>
+            <span class="pm-select-wrap">
+              <select class="pm-select" name="reason">${reasonOptions}</select>
+              <span class="pm-select-chev" aria-hidden="true">${CHEVRON_DOWN_SVG}</span>
+            </span>
           </label>
-          <label style="font-size:13px">Details (optional)
-            <textarea class="pm-textarea" name="details" rows="3" maxlength="1000" style="width:100%;margin-top:4px" placeholder="Describe what happened..."></textarea>
+          <label class="pm-field"><span>Details (optional)</span>
+            <textarea class="pm-textarea" name="details" rows="3" maxlength="1000" placeholder="Describe what happened..."></textarea>
           </label>
           ${turnstileBlock}
           <div id="pm-report-status" class="pm-status" hidden></div>
@@ -576,13 +1552,14 @@ export function renderPlayShellHtml(params: {
   `;
 
   return renderLayout({
-    title: `${release.title} — PressMake Cloud`,
+    title: `${release.title} — PressMake`,
     noindex,
     includeTurnstileScript: Boolean(turnstileSiteKey),
     viewer: viewer ?? null,
     ...(origins !== undefined ? { origins } : {}),
     ...(githubAvailable !== undefined ? { githubAvailable } : {}),
     activeNav: "play",
+    customHeaderHtml: cinemaHeaderHtml,
     bodyHtml,
   });
 }
@@ -627,15 +1604,15 @@ export function renderReleaseUnavailableHtml(params: {
 
   const bodyHtml = `
     <section class="pm-auth-card">
-      <h1 style="margin:0;font-size:22px">${escapeHtmlText(heading)}</h1>
-      <p style="margin:0;color:var(--muted);line-height:1.5">${escapeHtmlText(copy)}</p>
-      ${params.releaseId ? `<p style="margin:0;font-size:12px;color:var(--muted)">Release: <code>${escapeHtmlText(params.releaseId)}</code></p>` : ""}
-      <div><a class="pm-btn primary" href="/">返回发现广场</a></div>
+      <h1>${escapeHtmlText(heading)}</h1>
+      <p>${escapeHtmlText(copy)}</p>
+      ${params.releaseId ? `<p style="font-size:12px;color:var(--c-text-3)">Release: <code>${escapeHtmlText(params.releaseId)}</code></p>` : ""}
+      <div><a class="pm-btn primary" href="/">返回社区画廊</a></div>
     </section>
   `;
 
   return renderLayout({
-    title: `${heading} — PressMake Cloud`,
+    title: `${heading} — PressMake`,
     noindex: true,
     activeNav: "other",
     bodyHtml,
@@ -654,12 +1631,12 @@ export function renderDesktopAuthHtml(params: {
 }): string {
   if (!params.valid || !params.desktopState || !params.codeChallenge) {
     return renderLayout({
-      title: "Invalid Desktop Sign-In Request — PressMake Cloud",
+      title: "Invalid Desktop Sign-In Request — PressMake",
       noindex: true,
       activeNav: "other",
       bodyHtml: `<section class="pm-auth-card">
-        <h1 style="margin:0;font-size:20px">Invalid Desktop Sign-In Link</h1>
-        <p style="margin:0;color:var(--muted)">${escapeHtmlText(params.errorMessage || "Please start sign-in again from PressMake Desktop.")}</p>
+        <h1>Invalid Desktop Sign-In Link</h1>
+        <p>${escapeHtmlText(params.errorMessage || "Please start sign-in again from PressMake Desktop.")}</p>
       </section>`,
     });
   }
@@ -677,8 +1654,8 @@ export function renderDesktopAuthHtml(params: {
 
   const turnstileBlock = params.turnstileSiteKey
     ? `<div class="cf-turnstile" data-sitekey="${escapeHtmlText(params.turnstileSiteKey)}"></div>`
-    : `<label style="font-size:12px;color:var(--muted)">Verification token
-         <input class="pm-input" style="width:100%;margin-top:4px" name="turnstileToken" placeholder="Turnstile token" required />
+    : `<label class="pm-field"><span>Verification token</span>
+         <input class="pm-input" name="turnstileToken" placeholder="Turnstile token" required />
        </label>`;
 
   const bodyHtml = `
@@ -690,8 +1667,8 @@ export function renderDesktopAuthHtml(params: {
       data-code-challenge="${escapeHtmlText(params.codeChallenge)}"
       data-callback-port="${params.callbackPort !== undefined ? escapeHtmlText(String(params.callbackPort)) : ""}"
     >
-      <h1 style="margin:0;font-size:22px">Sign in to PressMake Desktop</h1>
-      <p style="margin:0;color:var(--muted);font-size:14px">
+      <h1>Sign in to PressMake Desktop</h1>
+      <p>
         ${
           params.callbackPort !== undefined
             ? "After signing in, your browser will return automatically to PressMake Desktop (or you can copy the one-time authorization code)."
@@ -701,7 +1678,7 @@ export function renderDesktopAuthHtml(params: {
 
       ${
         params.githubAvailable
-          ? `<a class="pm-btn primary" href="${escapeHtmlText(githubHref)}">Continue with GitHub</a>`
+          ? `<a class="pm-btn primary" href="${escapeHtmlText(githubHref)}">${GITHUB_ICON_SVG}<span>Continue with GitHub</span></a>`
           : ""
       }
 
@@ -709,16 +1686,16 @@ export function renderDesktopAuthHtml(params: {
 
       ${
         params.emailAvailable
-          ? `<form id="pm-otp-request-form" style="display:flex;flex-direction:column;gap:10px">
-               <label style="font-size:13px">Email address
-                 <input class="pm-input" style="width:100%;margin-top:4px" type="email" name="email" placeholder="you@example.com" required />
+          ? `<form id="pm-otp-request-form" class="pm-form-stack">
+               <label class="pm-field"><span>Email address</span>
+                 <input class="pm-input" type="email" name="email" placeholder="you@example.com" required />
                </label>
                ${turnstileBlock}
                <button class="pm-btn" type="submit">Send 6-Digit Code</button>
              </form>
-             <form id="pm-otp-verify-form" style="display:flex;flex-direction:column;gap:10px" hidden>
-               <label style="font-size:13px">6-digit verification code
-                 <input class="pm-input" style="width:100%;margin-top:4px" type="text" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" name="code" placeholder="123456" required />
+             <form id="pm-otp-verify-form" class="pm-form-stack" hidden>
+               <label class="pm-field"><span>6-digit verification code</span>
+                 <input class="pm-input" type="text" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" name="code" placeholder="123456" required />
                </label>
                <button class="pm-btn primary" type="submit">Verify &amp; Continue</button>
              </form>`
@@ -728,15 +1705,15 @@ export function renderDesktopAuthHtml(params: {
       <div id="pm-auth-status" class="pm-status" hidden></div>
 
       <div id="pm-manual-code-panel" hidden>
-        <p style="margin:0 0 6px;font-size:13px;color:var(--muted)">One-time desktop authorization code (valid 2 minutes):</p>
+        <p style="margin:0 0 6px;font-size:12.5px">One-time desktop authorization code (valid 2 minutes):</p>
         <div class="pm-code-box" id="pm-desktop-code-value"></div>
-        <button class="pm-btn" type="button" style="margin-top:8px" data-copy-target="pm-desktop-code-value">Copy Code</button>
+        <button class="pm-btn" type="button" style="margin-top:10px" data-copy-target="pm-desktop-code-value">Copy Code</button>
       </div>
     </section>
   `;
 
   return renderLayout({
-    title: "Sign in to PressMake Desktop — PressMake Cloud",
+    title: "Sign in to PressMake Desktop — PressMake",
     noindex: true,
     includeTurnstileScript: Boolean(params.turnstileSiteKey),
     activeNav: "other",
