@@ -32,11 +32,15 @@ export const BriefFidelityPolicySchema = z.object({
 }).strict();
 export type BriefFidelityPolicy = z.infer<typeof BriefFidelityPolicySchema>;
 
+export const SceneAuditCameraStyleSchema = z.enum(["third-person", "top-down-arena"]);
+export type SceneAuditCameraStyle = z.infer<typeof SceneAuditCameraStyleSchema>;
+
 export const SceneAuditPolicySchema = z.object({
   lighting: z.enum(["daylight", "nocturnal"]),
   setting: z.enum(["land", "open-water"]),
   worldTheme: WorldThemeIdSchema.optional(),
   artMedium: ArtMediumSchema.optional(),
+  cameraStyle: SceneAuditCameraStyleSchema.optional(),
   briefFidelity: BriefFidelityPolicySchema.optional(),
 }).strict();
 export type SceneAuditPolicy = z.infer<typeof SceneAuditPolicySchema>;
@@ -61,6 +65,7 @@ export const LookSpecSchema = z
     realisticSurfaceFamilies: z.array(RealisticSurfaceFamilySchema).max(2).optional(),
     iblPreset: IblPresetIdSchema,
     worldTheme: WorldThemeIdSchema.optional(),
+    cameraStyle: SceneAuditCameraStyleSchema.optional(),
     postProcess: z
       .object({
         bloom: z.boolean(),
@@ -86,6 +91,7 @@ export const BoundThreeLookSpecSchema = z
     lighting: z.enum(["daylight", "nocturnal"]).default("daylight"),
     setting: z.enum(["land", "open-water"]).default("land"),
     artMedium: ArtMediumSchema.optional(),
+    cameraStyle: SceneAuditCameraStyleSchema.optional(),
     postProcess: z
       .object({
         bloom: z.boolean(),
@@ -144,6 +150,8 @@ const WET_ROOFTOP_CUE =
 const LIT_WINDOW_CUE = /亮(?:着)?灯的?窗|\b(?:lit|glowing|illuminated)\s+windows?\b/i;
 const OPEN_WATER_CUE = /远洋|海上(?:航行|竞速)|\b(?:open (?:ocean|sea|water)|offshore (?:sailing|racing)|ocean skiff)\b/i;
 const LAND_ROUTE_CUE = /公路|山路|越野|\b(?:road|asphalt|downhill|off-road|desert driving)\b/i;
+const TOP_DOWN_ARENA_CUE =
+  /王者荣耀|王者峡谷|类王者|英雄联盟|峡谷|推塔|兵线|俯视角[^，,。！？；\n]{0,12}(?:竞技|对战|战斗|英雄|推塔|中路|动作|格斗|MOBA|峡谷)|俯拍竞技|中路(?:对战|竞技|推塔|对决|MOBA)|\bmoba\b|\btop[- ]?down[- ]?(?:arena|brawler|moba|hero(?:\s+arena)?|action\s+arena|combat\s+arena)\b|\bhero[- ]?arena\b|\b(?:battle|combat)\s+arena\b|\b(?:honor\s+of\s+kings|league\s+of\s+legends|arena\s+of\s+valor|dota)\b|\btower[- ]?push(?:ing|er)?\b|\blane\s+(?:push(?:ing|er)?|battle|brawler|moba)\b/i;
 const REALISTIC_ART_CUE = /写实|实拍感|逼真材质|照片级|摄影级|\b(?:photo[- ]?real(?:istic|ism)?|realistic (?:art|visuals|rendering|materials|lighting)|cinematic realism|physically based materials)\b/i;
 const CINEMATIC_QUALITY_CUE = /电影级|电影感|大片质感|(?:^|[^a-z0-9])(?:3a|aaa)(?![a-z0-9])|\b(?:film[- ]grade|cinematic (?:art|visuals|rendering|lighting))\b/i;
 const REALISTIC_SURFACES: readonly [RealisticSurfaceFamily, RegExp][] = [
@@ -197,6 +205,16 @@ function inferNocturnalLighting(prompt: string, lookPreset?: LookPresetId, artDi
   );
 }
 
+export function resolveCameraStyleForPrompt(
+  prompt: string,
+  artDirectionHint?: string,
+): SceneAuditCameraStyle | undefined {
+  const combined = `${artDirectionHint ?? ""}\n${prompt}`.trim();
+  if (!combined) return undefined;
+  const affirmative = affirmativeArtDirection(combined);
+  return TOP_DOWN_ARENA_CUE.test(affirmative) ? "top-down-arena" : undefined;
+}
+
 export function resolveSceneAuditPolicy(
   prompt: string,
   lookPreset?: LookPresetId,
@@ -208,10 +226,12 @@ export function resolveSceneAuditPolicy(
   const openWater = archetypeId === "ocean-skiff-3d" ||
     ((!archetypeId || archetypeId === "custom-3d-runtime") && OPEN_WATER_CUE.test(affirmative) && !LAND_ROUTE_CUE.test(affirmative));
   const medium = lookPreset === "standard-pbr" ? findDistinctMedium(affirmative) : undefined;
+  const cameraStyle = resolveCameraStyleForPrompt(prompt, artDirectionHint);
   return {
     lighting: inferNocturnalLighting(prompt, lookPreset, artDirectionHint) ? "nocturnal" : "daylight",
     setting: openWater ? "open-water" : "land",
     ...(medium ? { artMedium: medium[0] } : {}),
+    ...(cameraStyle ? { cameraStyle } : {}),
   };
 }
 
@@ -352,10 +372,25 @@ function inferIblForPrompt(text: string, fallback: IblPresetId): IblPresetId {
 
 export function getLookSpecForPreset(
   presetId: LookPresetId,
-  opts?: { prompt?: string; iblPreset?: IblPresetId; worldTheme?: WorldThemeId; artDirectionHint?: string; artMedium?: ArtMedium | null; lighting?: SceneAuditPolicy["lighting"] },
+  opts?: {
+    prompt?: string;
+    iblPreset?: IblPresetId;
+    worldTheme?: WorldThemeId;
+    artDirectionHint?: string;
+    artMedium?: ArtMedium | null;
+    cameraStyle?: SceneAuditCameraStyle | null;
+    lighting?: SceneAuditPolicy["lighting"];
+  },
 ): LookSpec {
   const text = (opts?.prompt ?? "").trim();
   const worldTheme = opts?.worldTheme ?? resolveWorldThemeForPrompt(text, presetId, opts?.artDirectionHint);
+  const cameraStyle: SceneAuditCameraStyle | undefined =
+    opts?.cameraStyle === null
+      ? undefined
+      : opts?.cameraStyle ?? resolveCameraStyleForPrompt(text, opts?.artDirectionHint);
+  const isTopDownArena = cameraStyle === "top-down-arena";
+  const topDownArenaCameraHint =
+    "45° top-down tactical arena camera (createTopDownCamera) framing the hero, lane landmarks, minions/turrets, and ground skill indicators; keep hero viewport width >= 0.055 and widen ~15% on portrait 9:16 mobile";
 
   if (presetId === "godot-forward-plus") {
     const iblPreset = opts?.iblPreset ?? inferIblForPrompt(`${opts?.artDirectionHint ?? ""}\n${text}`.trim(), "golden-coast");
@@ -365,6 +400,7 @@ export function getLookSpecForPreset(
       presetId: "godot-forward-plus",
       iblPreset,
       worldTheme,
+      ...(cameraStyle ? { cameraStyle } : {}),
       postProcess: { bloom: true, grade: "aces-clean" },
       outlines: "none",
       wetReflections: isNight ? "ssr-hybrid" : "ibl-only",
@@ -392,8 +428,9 @@ export function getLookSpecForPreset(
       signatureVfx: isNight
         ? "Godot Forward+ volumetric headlight cones + HDR plasma exhaust + collision-bouncing GPU sparks"
         : "Godot Forward+ volumetric sun shafts + ACES specular highlights + crisp GPU surface particles",
-      cameraHint:
-        "Native Forward+ chase or diorama camera with 4x MSAA + TAA, ACES Filmic tonemap, and clean horizon framing",
+      cameraHint: isTopDownArena
+        ? "Native Forward+ 45° top-down tactical arena camera with 4x MSAA + TAA, ACES Filmic tonemap, and readable hero/lane/skill-indicator framing"
+        : "Native Forward+ chase or diorama camera with 4x MSAA + TAA, ACES Filmic tonemap, and clean horizon framing",
       directorBrief:
         "Use Godot 4 Forward+ desktop profile (ACES Filmic, IBL PanoramaSky, SSR, SSAO, selective HDR Glow) while preserving gl_compatibility Web export fallback.",
     });
@@ -410,6 +447,7 @@ export function getLookSpecForPreset(
       presetId: "unbound-neon",
       iblPreset,
       worldTheme,
+      ...(cameraStyle ? { cameraStyle } : {}),
       postProcess: { bloom: true, grade: "unbound-lens" },
       outlines: "none",
       wetReflections: "planar-coplanar",
@@ -423,8 +461,9 @@ export function getLookSpecForPreset(
       ],
       signatureVfx:
         "Calligraphic 3D slipstream graffiti wings + layered cobalt plasma exhaust + parabolic drift sparks (createUnboundGraffitiVfx)",
-      cameraHint:
-        "Low, aggressive wide chase camera with subtle speed-linked FOV kick and action-only lens blur (disabled under reducedMotion); pull back ~15% on 9:16 mobile",
+      cameraHint: isTopDownArena
+        ? topDownArenaCameraHint
+        : "Low, aggressive wide chase camera with subtle speed-linked FOV kick and action-only lens blur (disabled under reducedMotion); pull back ~15% on 9:16 mobile",
       directorBrief:
         `Route A (Unbound Neon): Pair createCinemaPostPipeline('unbound-neon') + createStudioIblEnvironment('${iblPreset}') + createPlanarWetRoad (coplanar reflections on desktop, IBL fallback on mobile) + createUnboundGraffitiVfx. Never use plain BoxGeometry foreground city blocks.`,
     });
@@ -443,6 +482,7 @@ export function getLookSpecForPreset(
       presetId: "pixel-diorama-3d",
       iblPreset,
       worldTheme,
+      ...(cameraStyle ? { cameraStyle } : {}),
       postProcess: { bloom: false, grade: "pixel-diorama" },
       outlines: "depth-pixel",
       wetReflections: "ibl-only",
@@ -474,6 +514,7 @@ export function getLookSpecForPreset(
       ...(realisticSurfaceFamilies.length ? { realisticSurfaceFamilies } : {}),
       iblPreset,
       worldTheme,
+      ...(cameraStyle ? { cameraStyle } : {}),
       postProcess: { bloom: true, grade: "aces-clean" },
       outlines: "none",
       wetReflections: "ibl-only",
@@ -483,10 +524,13 @@ export function getLookSpecForPreset(
       ],
       signatureVfx: medium ? "Use restrained, material-specific feedback tied to the core interaction; skip stock sparks, ink outlines and neon trails."
         : "Use physically motivated action feedback (light, dust, water or contact), not permanent bloom, motion blur or screen shake.",
-      cameraHint: "Choose framing and camera response for the mechanic; keep the player, next objective and hazard readable during input, on desktop and in portrait.",
+      cameraHint: isTopDownArena
+        ? topDownArenaCameraHint
+        : "Choose framing and camera response for the mechanic; keep the player, next objective and hazard readable during input, on desktop and in portrait.",
       directorBrief: [
         "Use createCinemaPostPipeline(renderer, scene, camera, { preset: 'standard-pbr' }) with neutral ACES/bloom and createStudioIblEnvironment. Retain the requested lighting, surfaces and silhouette instead of warm cel grading or preset vehicle/road/city assets.",
         medium ? medium[2] : "Build coherent scale, physically grounded material response and motivated key/fill lighting. Use original or suitable detailed meshes for what the player sees up close.",
+        ...(isTopDownArena ? ["Frame the battleground from a 45° top-down tactical arena camera with clear team silhouettes, grounded shadows, and crisp ground skill indicators."] : []),
         ...(realisticSurfaceFamilies.length ? ["Use the requested offline surface maps selectively at a consistent world scale. Albedo is sRGB; normal and roughness maps are linear. Keep the hero and actionable features distinguishable from repeated background material; don't confuse texture detail with physical traversal or collision."] : []),
         "Spend the budget on one polished playable loop: build a clear focal point, reveal the objective through the environment, and show the same craft during movement and action rather than only on the title screen.",
       ].join(" "),
@@ -521,21 +565,25 @@ export function getLookSpecForPreset(
       ? `Route B (Stylized Cel — Cartoon Circuit): Use createWorldPresentation with look 'stylized-cel' and preset '${iblPreset}', createPathSurface({ surfaceStyle:'stylized-circuit', boostPads:true }), and createKitbashDressing({ style:'cartoon-circuit' }). For kart racing consider KartDriftController. When the creator requests a visible driver or rivals, use mountSeatedDriver for the seated character and shared assets for a cohesive fleet. NEVER import coastal_kit or dark realistic cracked asphalt.`
       : worldTheme === "coastal"
         ? "Route B (Stylized Cel — Coastal): Pair createCinemaPostPipeline('stylized-cel') + createStudioIblEnvironment + createStylizedCelMaterial (3-step ramp + luminous colored shadows) + attachSmoothOutline on hero & landmarks + createMergedCelSmoke + coastal_kit."
-        : "Route B (Stylized Cel): Pair createCinemaPostPipeline('stylized-cel') + createStudioIblEnvironment + createStylizedCelMaterial (3-step ramp + luminous colored shadows, never muddy black) + attachSmoothOutline on hero & landmarks + createMergedCelSmoke. Match scenery and materials to the creator's exact theme — do NOT default to Mediterranean coastal villas or gritty dark asphalt unless requested.";
+        : isTopDownArena
+          ? "Route B (Stylized Cel — Top-Down Arena / MOBA): Pair createCinemaPostPipeline('stylized-cel') + createStudioIblEnvironment + createTopDownCamera + createStylizedCelMaterial (3-step ramp + luminous colored shadows, never muddy black) + cast shadows. Keep blue/red team silhouettes, lane terrain, turrets, and ground skill indicators high-contrast and readable from a 45° top-down angle; batch static scenery props to avoid primitive dressing spam."
+          : "Route B (Stylized Cel): Pair createCinemaPostPipeline('stylized-cel') + createStudioIblEnvironment + createStylizedCelMaterial (3-step ramp + luminous colored shadows, never muddy black) + attachSmoothOutline on hero & landmarks + createMergedCelSmoke. Match scenery and materials to the creator's exact theme — do NOT default to Mediterranean coastal villas or gritty dark asphalt unless requested.";
 
   return LookSpecSchema.parse({
     schemaVersion: 1,
     presetId: "stylized-cel",
     iblPreset,
     worldTheme,
+    ...(cameraStyle ? { cameraStyle } : {}),
     postProcess: { bloom: true, grade: "warm-anime" },
     outlines: "hero-and-landmarks",
     wetReflections: "ibl-only",
     recommendedArtKit,
     signatureVfx:
       "Two-pass merged-silhouette cel smoke (zero internal seams) + 3-step cel fire/spray ribbons + smooth inverted-hull ink outlines (createMergedCelSmoke, attachSmoothOutline)",
-    cameraHint:
-      "Hero-flattering 3/4 or dynamic chase camera anchoring a sculpted north-star landmark on the horizon; widen framing ~15% on portrait 9:16 mobile",
+    cameraHint: isTopDownArena
+      ? topDownArenaCameraHint
+      : "Hero-flattering 3/4 or dynamic chase camera anchoring a sculpted north-star landmark on the horizon; widen framing ~15% on portrait 9:16 mobile",
     directorBrief,
   });
 }
@@ -597,6 +645,7 @@ export function buildBoundThreeLookSpec(params: {
     ...(worldTheme ? { worldTheme } : {}),
     lighting: auditPolicy.lighting,
     artMedium: auditPolicy.artMedium ?? null,
+    cameraStyle: auditPolicy.cameraStyle ?? null,
   });
 
   return BoundThreeLookSpecSchema.parse({
@@ -607,6 +656,7 @@ export function buildBoundThreeLookSpec(params: {
     lighting: auditPolicy.lighting,
     setting: auditPolicy.setting,
     ...(baseSpec.artMedium ? { artMedium: baseSpec.artMedium } : {}),
+    ...(baseSpec.cameraStyle ? { cameraStyle: baseSpec.cameraStyle } : {}),
     postProcess: baseSpec.postProcess,
     outlines: baseSpec.outlines,
     wetReflections: baseSpec.wetReflections,
@@ -624,35 +674,46 @@ export function getRecommendedArtKitMaterializeIds(spec: LookSpec): string[] {
 
 export function formatLookSpecPromptBlock(spec: LookSpec): string {
   const materializeIds = getRecommendedArtKitMaterializeIds(spec);
-  const runtimeModules =
-    spec.presetId === "pixel-diorama-3d"
+  const topDownArenaModules =
+    spec.cameraStyle === "top-down-arena" && spec.presetId !== "godot-forward-plus"
+      ? [
+          "@pressmake/three-runtime/camera (createTopDownCamera)",
+          "@pressmake/three-runtime/combat-juice (createCombatJuicePack)",
+        ]
+      : [];
+  const runtimeModules = [
+    ...(spec.presetId === "pixel-diorama-3d"
       ? [
           "@pressmake/three-runtime/pixel-diorama (createPixelDioramaPipeline, createCutawayController)",
           "@pressmake/three-runtime/world-presentation (createWorldPresentation)",
           "@pressmake/three-runtime/hero-presentation (createHeroPresentation, createSignatureEffects)",
           "@pressmake/three-runtime/vfx-audio (createLayeredAudioEngine)",
         ]
-      : spec.presetId === "standard-pbr" ? [
-      "@pressmake/three-runtime/render-pipeline (createCinemaPostPipeline)",
-      "@pressmake/three-runtime/studio-ibl (createStudioIblEnvironment)",
-      "@pressmake/three-runtime/world-presentation (createWorldPresentation, optional; supply lighting/background appropriate to the scene)",
-    ] : spec.presetId !== "godot-forward-plus"
-      ? [
-          "@pressmake/three-runtime/world-presentation (createWorldPresentation, createCelSky)",
-          "@pressmake/three-runtime/terrain-surface (createTerrainSurface)",
-          "@pressmake/three-runtime/path-surface (createPathSurface)",
-          "@pressmake/three-runtime/mirror-water (createMirrorWaterSurface)",
-          "@pressmake/three-runtime/facade-material (createWindowFacadeMaterial)",
-          "@pressmake/three-runtime/hero-presentation (createHeroPresentation, mountSeatedDriver, createSignatureEffects)",
-          "@pressmake/three-runtime/scene-dressing (createKitbashDressing)",
-          "@pressmake/three-runtime/stylized-vfx (createComicOnomatopoeiaSystem)",
-          ...(spec.worldTheme === "cartoon-circuit"
-            ? ["@pressmake/three-runtime/kart-drift-physics (KartDriftController)"]
-            : []),
-        ]
-      : [];
+      : spec.presetId === "standard-pbr"
+        ? [
+            "@pressmake/three-runtime/render-pipeline (createCinemaPostPipeline)",
+            "@pressmake/three-runtime/studio-ibl (createStudioIblEnvironment)",
+            "@pressmake/three-runtime/world-presentation (createWorldPresentation, optional; supply lighting/background appropriate to the scene)",
+          ]
+        : spec.presetId !== "godot-forward-plus"
+          ? [
+              "@pressmake/three-runtime/world-presentation (createWorldPresentation, createCelSky)",
+              "@pressmake/three-runtime/terrain-surface (createTerrainSurface)",
+              "@pressmake/three-runtime/path-surface (createPathSurface)",
+              "@pressmake/three-runtime/mirror-water (createMirrorWaterSurface)",
+              "@pressmake/three-runtime/facade-material (createWindowFacadeMaterial)",
+              "@pressmake/three-runtime/hero-presentation (createHeroPresentation, mountSeatedDriver, createSignatureEffects)",
+              "@pressmake/three-runtime/scene-dressing (createKitbashDressing)",
+              "@pressmake/three-runtime/stylized-vfx (createComicOnomatopoeiaSystem)",
+              ...(spec.worldTheme === "cartoon-circuit"
+                ? ["@pressmake/three-runtime/kart-drift-physics (KartDriftController)"]
+                : []),
+            ]
+          : []),
+    ...topDownArenaModules,
+  ];
   return [
-    `<pressmake-look-spec preset="${spec.presetId}" ibl="${spec.iblPreset}"${spec.worldTheme ? ` theme="${spec.worldTheme}"` : ""}${spec.artMedium ? ` artMedium="${spec.artMedium}"` : ""} grade="${spec.postProcess.grade}" outlines="${spec.outlines}" wetReflections="${spec.wetReflections}">`,
+    `<pressmake-look-spec preset="${spec.presetId}" ibl="${spec.iblPreset}"${spec.worldTheme ? ` theme="${spec.worldTheme}"` : ""}${spec.artMedium ? ` artMedium="${spec.artMedium}"` : ""}${spec.cameraStyle ? ` cameraStyle="${spec.cameraStyle}"` : ""} grade="${spec.postProcess.grade}" outlines="${spec.outlines}" wetReflections="${spec.wetReflections}">`,
     `Director Brief: ${spec.directorBrief}`,
     ...(runtimeModules.length > 0
       ? [`Recommended Phase 4 Runtime Modules: ${runtimeModules.join(", ")}`]

@@ -39,6 +39,12 @@ const MAX_INLINE_COVER_BYTES = 192 * 1024;
 const MAX_PERSISTED_PNG_BYTES = 190 * 1024;
 const MIN_CUSTOM_BACKDROP_WIDTH = 240;
 const COVER_PROBE_OPTIONS = { maxDimension: 4096, maxPixels: 4 * 1024 * 1024, stillOnly: true };
+const PERSISTED_COVER_FILENAMES = [
+  "cloud-cover.webp",
+  "cloud-cover.png",
+  "cloud-cover.jpg",
+  ...PROJECT_COVER_EXTENSIONS.map((extension) => `cover${extension}`),
+] as const;
 
 interface CoverCandidate {
   extension: ProbedImageInfo["extension"];
@@ -383,8 +389,10 @@ export async function resolveProjectCoverDataUrl(
     return null;
   }
   // 1. Persisted cover inside `.pressmake/` always takes absolute priority.
-  for (const extension of PROJECT_COVER_EXTENSIONS) {
-    const found = await readSafeImageCandidate(path.join(projectDir, ".pressmake", `cover${extension}`));
+  // Prefer `.pressmake/cloud-cover.webp` first so compact (<= 192 KiB) HD WebP covers
+  // inline directly without decoding/resizing a larger `.pressmake/cover.png`.
+  for (const filename of PERSISTED_COVER_FILENAMES) {
+    const found = await readSafeImageCandidate(path.join(projectDir, ".pressmake", filename));
     if (found) return found.dataUrl;
   }
 

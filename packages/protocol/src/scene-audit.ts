@@ -1,5 +1,5 @@
 import { z } from "zod";
-import type { LookPresetId, SceneAuditPolicy } from "./look-spec.js";
+import { SceneAuditCameraStyleSchema, type LookPresetId, type SceneAuditPolicy } from "./look-spec.js";
 
 export const SCENE_AUDIT_THRESHOLDS = Object.freeze({
   minShadowReceiverDeltaRatio: 0.005,
@@ -8,6 +8,7 @@ export const SCENE_AUDIT_THRESHOLDS = Object.freeze({
   maxRepeatedPrimitiveDressingInstances: 24,
   maxForegroundBoxRatio: 0.35,
   minHeroViewportWidthRatio: 0.08,
+  topDownArenaMinHeroViewportWidthRatio: 0.055,
   maxHeroViewportWidthRatio: 0.72,
   blockingMinHeroViewportWidthRatio: 0.04,
   blockingMaxHeroViewportWidthRatio: 0.85,
@@ -79,6 +80,8 @@ export const SceneAuditViewportReportSchema = z
     heroSafeAreaClipped: z.boolean().optional(),
     /** Fraction (0..1) of camera→hero rays blocked by opaque world geometry. */
     heroOcclusionRatio: z.number().finite().min(0).max(1).optional(),
+    /** Optional framing style hint declared by the live scene probe (e.g. top-down MOBA arena). */
+    cameraStyle: SceneAuditCameraStyleSchema.optional(),
     defects: z.array(SceneAuditFindingSchema).default([]),
   })
   .strict();
@@ -233,7 +236,14 @@ export function evaluateSceneAuditFindings(
   }
 
   // 5. Hero framing check (clipped hero or tiny/oversized hero silhouette in camera frustum).
-  const minHeroWidth = openWater ? 0.05 : SCENE_AUDIT_THRESHOLDS.minHeroViewportWidthRatio;
+  const isTopDownArena =
+    policy?.cameraStyle === "top-down-arena" ||
+    (policy?.cameraStyle === undefined && audit.cameraStyle === "top-down-arena");
+  const minHeroWidth = openWater
+    ? 0.05
+    : isTopDownArena
+      ? SCENE_AUDIT_THRESHOLDS.topDownArenaMinHeroViewportWidthRatio
+      : SCENE_AUDIT_THRESHOLDS.minHeroViewportWidthRatio;
   if (audit.heroClipped === true) {
     findings.push({
       code: "HERO_FRAMING_OFF",
@@ -399,6 +409,7 @@ export function normalizeSceneAuditViewportReport(
     ...(audit.heroInSafeArea !== undefined ? { heroInSafeArea: audit.heroInSafeArea } : {}),
     ...(audit.heroSafeAreaClipped !== undefined ? { heroSafeAreaClipped: audit.heroSafeAreaClipped } : {}),
     ...(audit.heroOcclusionRatio !== undefined ? { heroOcclusionRatio: audit.heroOcclusionRatio } : {}),
+    ...(audit.cameraStyle !== undefined ? { cameraStyle: audit.cameraStyle } : {}),
     defects,
   });
 }

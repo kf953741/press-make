@@ -22,10 +22,12 @@ import {
   getRecommendedArtKitMaterializeIds,
   requiresVisualCraft,
   resolveBriefFidelityPolicy,
+  resolveCameraStyleForPrompt,
   resolveLookSpecForPrompt,
   resolveProjectSceneAuditPolicy,
   resolveSceneAuditPolicy,
   resolveWorldThemeForPrompt,
+  SceneAuditCameraStyleSchema,
   shouldAutoEnhancePrompt,
   type PlaytestEvidence,
   type PlaytestProfile,
@@ -779,5 +781,67 @@ describe("BoundThreeLookSpecSchema & buildBoundThreeLookSpec for original 3D pro
     expect(
       BoundThreeLookSpecSchema.safeParse({ ...blankDefault, unexpectedKey: true }).success,
     ).toBe(false);
+  });
+
+  it("recognizes MOBA / top-down arena prompts and emits cameraStyle='top-down-arena' without breaking existing prompts", () => {
+    expect(SceneAuditCameraStyleSchema.options).toEqual(["third-person", "top-down-arena"]);
+
+    for (const prompt of [
+      "做一个类《王者荣耀》3D MOBA 俯视角中路竞技游戏",
+      "王者峡谷·星辰对决，3D 推塔中路竞技",
+      "3D 峡谷英雄对战，带兵线和防御塔",
+      "3D 俯视角竞技场格斗",
+      "A 3D top-down arena hero brawler with lane minions",
+      "Build a 3D hero arena MOBA with skill shots",
+    ]) {
+      expect(resolveCameraStyleForPrompt(prompt), prompt).toBe("top-down-arena");
+      const spec = resolveLookSpecForPrompt(prompt, "three-3d");
+      expect(LookSpecSchema.parse(spec)).toEqual(spec);
+      expect(spec.cameraStyle, prompt).toBe("top-down-arena");
+      expect(spec.cameraHint).toContain("0.055");
+      expect(spec.worldTheme).toBe("daylight-general");
+      expect(getRecommendedArtKitMaterializeIds(spec)).not.toContain("models/coastal_kit");
+
+      const policy = resolveProjectSceneAuditPolicy(prompt, spec.presetId, "custom-3d-runtime");
+      expect(policy.cameraStyle, prompt).toBe("top-down-arena");
+      expect(policy.lighting).toBe("daylight");
+      expect(policy.setting).toBe("land");
+
+      const bound = buildBoundThreeLookSpec({ prompt });
+      expect(BoundThreeLookSpecSchema.parse(bound)).toEqual(bound);
+      expect(bound.cameraStyle, prompt).toBe("top-down-arena");
+
+      const block = formatLookSpecPromptBlock(spec);
+      expect(block).toContain('cameraStyle="top-down-arena"');
+      expect(block).toContain("@pressmake/three-runtime/camera (createTopDownCamera)");
+    }
+
+    // Respects artDirectionHint camera style and realistic PBR MOBA combinations.
+    const hinted = resolveLookSpecForPrompt("3D 写实英雄对战", "three-3d", "top-down-arena");
+    expect(hinted.presetId).toBe("standard-pbr");
+    expect(hinted.cameraStyle).toBe("top-down-arena");
+    expect(resolveSceneAuditPolicy("3D 写实英雄对战", hinted.presetId, undefined, "top-down-arena")).toEqual({
+      lighting: "daylight",
+      setting: "land",
+      cameraStyle: "top-down-arena",
+    });
+
+    // Explicit policy cameraStyle propagates into buildBoundThreeLookSpec even without MOBA words in prompt.
+    const explicitPolicyBound = buildBoundThreeLookSpec({
+      prompt: "3D fantasy duel",
+      sceneAuditPolicy: { lighting: "daylight", setting: "land", cameraStyle: "top-down-arena" },
+    });
+    expect(explicitPolicyBound.cameraStyle).toBe("top-down-arena");
+
+    // Negated MOBA / top-down arena clauses must NOT trigger top-down-arena cameraStyle.
+    for (const negated of [
+      "不要 MOBA，不要俯视角竞技，做一个第三人称赛车",
+      "Avoid top-down arena and MOBA. Make a 3rd-person rally game.",
+      "做一个像素微缩 3D 浮空岛竞技场",
+    ]) {
+      expect(resolveCameraStyleForPrompt(negated), negated).toBeUndefined();
+      expect(resolveLookSpecForPrompt(negated, "three-3d").cameraStyle, negated).toBeUndefined();
+      expect(resolveSceneAuditPolicy(negated, "stylized-cel").cameraStyle, negated).toBeUndefined();
+    }
   });
 });
