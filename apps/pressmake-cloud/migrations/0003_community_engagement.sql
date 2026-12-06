@@ -51,3 +51,6 @@ CREATE TABLE IF NOT EXISTS release_view_dedupe (
 
 CREATE INDEX IF NOT EXISTS idx_release_view_dedupe_bucket
   ON release_view_dedupe(window_bucket);
+
+CREATE INDEX IF NOT EXISTS idx_community_quota_expiry
+  ON quota_counters(updated_at) WHERE metric IN ('like_actions', 'view_records');

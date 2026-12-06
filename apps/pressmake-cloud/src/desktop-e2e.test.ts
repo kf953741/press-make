@@ -1709,7 +1709,7 @@ describe("PressMake Cloud Phase 1.5 real HTTP cross-layer integration (2A <-> 2B
     expect(coverHit.body.equals(midBundle.coverPng)).toBe(true);
   });
 
-  it("runs scripts/seed-cloud-community.mjs end-to-end against loopback 2A and enforces --skip-existing idempotency", async () => {
+  it("publishes all ten official seeds within default quotas and skips them on a rerun", async () => {
     const cloud = await mountRealCloudWorkerOverHttp();
     const officialAccount = await signInDesktopViaGitHub(cloud, "gh-oauth-code-creator");
 
@@ -1751,18 +1751,13 @@ describe("PressMake Cloud Phase 1.5 real HTTP cross-layer integration (2A <-> 2B
       return JSON.parse(stdout) as SeedCliSummary;
     };
 
-    // 1. First run scaffolds, compiles, scans, validates 16:9 covers, and publishes 1 Phaser 2D + 1 Three.js 3D template
-    const first = await runSeedCli(["--only", "sunlit-cove,sand-kite-rescue"]);
+    const first = await runSeedCli([]);
     expect(first.ok).toBe(true);
     expect(first.portalOrigin).toBe(cloud.portalOrigin);
-    expect(first.counts).toMatchObject({ total: 2, published: 2, skippedExisting: 0, failed: 0 });
-    expect(first.results.map((r) => r.skeletonId)).toEqual(["sunlit-cove", "sand-kite-rescue"]);
+    expect(first.counts).toMatchObject({ total: 10, published: 10, skippedExisting: 0, failed: 0 });
     expect(first.results.every((r) => r.status === "published" && r.coverUploaded === true)).toBe(true);
-
-    const seeded2d = first.results[0]!;
-    const seeded3d = first.results[1]!;
-    expect(seeded2d.releaseId).toBeTruthy();
-    expect(seeded3d.releaseId).toBeTruthy();
+    expect(first.results.filter((r) => r.engineId === "phaser-2d")).toHaveLength(5);
+    expect(first.results.filter((r) => r.engineId === "three-3d")).toHaveLength(5);
 
     // Seeded games are immediately discoverable in 2B `fetchCloudCommunityFeed`
     const feedAfterSeed = await fetchCloudCommunityFeed({
@@ -1770,11 +1765,11 @@ describe("PressMake Cloud Phase 1.5 real HTTP cross-layer integration (2A <-> 2B
       query: { sort: "latest" },
     });
     expect(new Set(feedAfterSeed.items.map((item) => item.releaseId))).toEqual(
-      new Set([seeded2d.releaseId!, seeded3d.releaseId!]),
+      new Set(first.results.map((item) => item.releaseId)),
     );
 
     // Seeded covers serve with `CORP: cross-origin` and sandboxes enforce 2D/3D WASM CSP + desktop embed frame-ancestors
-    for (const seeded of [seeded2d, seeded3d]) {
+    for (const seeded of first.results) {
       const coverUrl = new URL(seeded.coverUrl!);
       const coverRes = await rawHttpRequest({
         port: cloud.port,
@@ -1801,14 +1796,12 @@ describe("PressMake Cloud Phase 1.5 real HTTP cross-layer integration (2A <-> 2B
       }
     }
 
-    // 2. Second run with explicit `--skip-existing` skips both idempotently with zero new releases
-    const second = await runSeedCli(["--only", "sunlit-cove,sand-kite-rescue", "--skip-existing"]);
+    const second = await runSeedCli(["--skip-existing"]);
     expect(second.ok).toBe(true);
-    expect(second.counts).toMatchObject({ total: 2, published: 0, skippedExisting: 2, failed: 0 });
-    expect(second.results.map((r) => [r.skeletonId, r.status, r.releaseId])).toEqual([
-      ["sunlit-cove", "skipped_existing", seeded2d.releaseId],
-      ["sand-kite-rescue", "skipped_existing", seeded3d.releaseId],
-    ]);
+    expect(second.counts).toMatchObject({ total: 10, published: 0, skippedExisting: 10, failed: 0 });
+    expect(second.results.map((r) => [r.skeletonId, r.status, r.releaseId])).toEqual(
+      first.results.map((r) => [r.skeletonId, "skipped_existing", r.releaseId]),
+    );
 
     const meAfterSecond = await verifySession({
       portalOrigin: cloud.portalOrigin,
@@ -1816,8 +1809,9 @@ describe("PressMake Cloud Phase 1.5 real HTTP cross-layer integration (2A <-> 2B
     });
     expect(meAfterSecond.authenticated).toBe(true);
     if (meAfterSecond.authenticated) {
-      expect(meAfterSecond.quotas.activeReleasesUsed).toBe(2);
-      expect(meAfterSecond.quotas.dailyPublishesUsed).toBe(2);
+      expect(meAfterSecond.quotas.activeReleasesUsed).toBe(10);
+      expect(meAfterSecond.quotas.dailyPublishesUsed).toBe(10);
+      expect(meAfterSecond.quotas.dailyUploadBytesUsed).toBeLessThanOrEqual(meAfterSecond.quotas.dailyUploadBytesLimit);
     }
   }, 60_000);
 });

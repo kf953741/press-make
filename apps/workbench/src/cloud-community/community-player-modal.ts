@@ -2,6 +2,7 @@ import {
   buildPortalEmbedIframeAttributes,
   DEFAULT_PORTAL_ORIGIN,
   DEFAULT_SANDBOX_HOST_PATTERN,
+  isAllowedCloudPlayUrl,
   isAllowedDesktopCloudCoverUrl,
   isValidReleaseId,
   type CloudCommunityReleaseCard,
@@ -120,33 +121,44 @@ export function formatCompactCount(value: number | undefined): string {
   return `${(n / 1_000_000).toFixed(1).replace(/\.0$/, "")}m`;
 }
 
-export function isSafeCommunityExternalUrl(raw: string | null | undefined): boolean {
-  if (!raw || typeof raw !== "string") return false;
-  const trimmed = raw.trim();
-  if (!trimmed || /[\u0000-\u001f\u007f]/.test(trimmed)) return false;
+export function isSafeCommunityExternalUrl(
+  raw: string | null | undefined,
+  config?: CloudOriginConfigInput,
+  releaseId?: string,
+): boolean {
+  if (typeof raw !== "string") return false;
   try {
-    const parsed = new URL(trimmed);
-    if (parsed.username || parsed.password) return false;
-    if (parsed.protocol === "https:") return true;
-    if (parsed.protocol === "http:") {
-      const host = parsed.hostname.toLowerCase();
-      return host === "localhost" || host === "127.0.0.1" || host.endsWith(".localhost");
-    }
-    return false;
+    return isAllowedCloudPlayUrl(raw, config, releaseId);
   } catch {
     return false;
   }
 }
 
-export function buildCommunityReportUrl(playUrl: string | null | undefined): string | null {
-  if (!isSafeCommunityExternalUrl(playUrl)) return null;
-  try {
-    const parsed = new URL(playUrl!.trim());
-    parsed.hash = "report";
-    return parsed.toString();
-  } catch {
-    return null;
+export function buildCommunityReportUrl(
+  playUrl: string | null | undefined,
+  config?: CloudOriginConfigInput,
+  releaseId?: string,
+): string | null {
+  if (!isSafeCommunityExternalUrl(playUrl, config, releaseId)) return null;
+  const parsed = new URL(playUrl!);
+  parsed.hash = "report";
+  return parsed.toString();
+}
+
+const pendingLikes = new WeakMap<Partial<PressMakeCloudDesktopBridge>, Set<string>>();
+
+export function lockCommunityLike(
+  bridge: Partial<PressMakeCloudDesktopBridge>,
+  releaseId: string,
+): (() => void) | null {
+  let pending = pendingLikes.get(bridge);
+  if (!pending) {
+    pending = new Set();
+    pendingLikes.set(bridge, pending);
   }
+  if (pending.has(releaseId)) return null;
+  pending.add(releaseId);
+  return () => pending.delete(releaseId);
 }
 
 export function isSafeDesktopCoverImageSrc(
@@ -724,6 +736,7 @@ export class CloudCommunityPlayerModal {
 
   setCachedOriginInfo(info: CloudDesktopPortalOriginInfo | null): void {
     this.cachedOriginInfo = info;
+    if (this.qrPopoverEl && this.currentCard) this.populateQrPopover(this.qrPopoverEl, this.currentCard);
   }
 
   syncCardEngagement(releaseId: string, patch: CloudCommunityEngagementPatch): void {
@@ -766,7 +779,7 @@ export class CloudCommunityPlayerModal {
         .cloudGetPortalOrigin()
         .then((originInfo) => {
           if (gen !== this.openGeneration || !this.opened || !this.currentCard) return;
-          this.cachedOriginInfo = originInfo;
+          this.setCachedOriginInfo(originInfo);
           this.mountEmbedIframe(this.currentCard, originInfo);
         })
         .catch(() => {
@@ -797,8 +810,8 @@ export class CloudCommunityPlayerModal {
           if (gen !== this.openGeneration || !this.opened || !this.currentCard) return;
           if (this.currentCard.releaseId !== card.releaseId) return;
           if (res && typeof res.viewCount === "number" && Number.isFinite(res.viewCount)) {
-            const nextCount = Math.max(0, Math.floor(res.viewCount));
             const prevCount = this.currentCard.viewCount ?? 0;
+            const nextCount = Math.max(prevCount, Math.floor(res.viewCount));
             this.currentCard = { ...this.currentCard, viewCount: nextCount };
             this.updateMetricsDom();
             if (res.counted || nextCount !== prevCount) {
@@ -978,26 +991,7 @@ export class CloudCommunityPlayerModal {
     qrHead.append(qrTitle, qrClose);
     qrPopover.appendChild(qrHead);
 
-    if (isSafeCommunityExternalUrl(card.playUrl)) {
-      try {
-        const qrSvg = renderPlayUrlQrSvg(card.playUrl);
-        const qrImg = document.createElement("img");
-        qrImg.className = "pm-community-qr-img";
-        qrImg.alt = t("pmCommunity.player.qrAlt");
-        qrImg.src = (this.opts.formatQrSvgDataUrl ?? defaultFormatQrSvgDataUrl)(qrSvg);
-        qrPopover.appendChild(qrImg);
-      } catch {
-        // URL exceeded QR capacity; fallback to URL text below
-      }
-      const qrCaption = document.createElement("p");
-      qrCaption.className = "pm-community-qr-caption";
-      qrCaption.textContent = t("pmCommunity.player.qrHint");
-      const qrUrl = document.createElement("div");
-      qrUrl.className = "pm-community-qr-url";
-      qrUrl.textContent = card.playUrl;
-      qrUrl.title = card.playUrl;
-      qrPopover.append(qrCaption, qrUrl);
-    }
+    this.populateQrPopover(qrPopover, card);
 
     this.qrPopoverEl = qrPopover;
     dialog.appendChild(qrPopover);
@@ -1177,7 +1171,7 @@ export class CloudCommunityPlayerModal {
       iframe.setAttribute("loading", attrs.loading);
 
       iframe.addEventListener("load", () => {
-        this.loadingEl?.classList.add("is-hidden");
+        if (this.activeIframe === iframe) this.loadingEl?.classList.add("is-hidden");
       });
 
       this.activeIframe = iframe;
@@ -1234,6 +1228,39 @@ export class CloudCommunityPlayerModal {
     this.qrBtnEl?.classList.toggle("is-active", next);
   }
 
+  private getSafePlayUrl(card = this.currentCard): string | null {
+    if (!card || !isSafeCommunityExternalUrl(card.playUrl, this.cachedOriginInfo ?? undefined, card.releaseId)) {
+      return null;
+    }
+    return card.playUrl;
+  }
+
+  private populateQrPopover(popover: HTMLElement, card: CloudCommunityReleaseCard): void {
+    popover.querySelector("[data-community-qr-content]")?.remove();
+    const url = this.getSafePlayUrl(card);
+    if (!url) return;
+    const content = document.createElement("div");
+    content.dataset.communityQrContent = "true";
+    try {
+      const qrImg = document.createElement("img");
+      qrImg.className = "pm-community-qr-img";
+      qrImg.alt = this.opts.t("pmCommunity.player.qrAlt");
+      qrImg.src = (this.opts.formatQrSvgDataUrl ?? defaultFormatQrSvgDataUrl)(renderPlayUrlQrSvg(url));
+      content.appendChild(qrImg);
+    } catch {
+      // Long links may exceed QR capacity. The URL remains available below.
+    }
+    const caption = document.createElement("p");
+    caption.className = "pm-community-qr-caption";
+    caption.textContent = this.opts.t("pmCommunity.player.qrHint");
+    const link = document.createElement("div");
+    link.className = "pm-community-qr-url";
+    link.textContent = url;
+    link.title = url;
+    content.append(caption, link);
+    popover.appendChild(content);
+  }
+
   private async handleToggleLike(): Promise<void> {
     if (this.likeBusy || !this.opened || !this.currentCard) return;
     const t = this.opts.t;
@@ -1251,6 +1278,8 @@ export class CloudCommunityPlayerModal {
 
     const gen = this.openGeneration;
     const releaseId = this.currentCard.releaseId;
+    const unlock = lockCommunityLike(this.opts.bridge, releaseId);
+    if (!unlock) return;
     const prevLiked = Boolean(this.currentCard.viewerHasLiked);
     const prevCount = Math.max(0, Math.floor(this.currentCard.likeCount ?? 0));
     const nextLiked = !prevLiked;
@@ -1299,6 +1328,7 @@ export class CloudCommunityPlayerModal {
         viewerHasLiked: prevLiked,
         likeCount: prevCount,
       });
+      if (gen !== this.openGeneration) return;
       if (isUnauthorizedCloudError(err)) {
         this.opts.showToast?.(t("pmCommunity.like.signInRequired"), 3000);
         this.opts.onRequestAuth?.();
@@ -1306,42 +1336,45 @@ export class CloudCommunityPlayerModal {
         this.opts.showToast?.(t("pmCommunity.like.failed"), 2800);
       }
     } finally {
+      unlock();
       if (gen === this.openGeneration) {
         this.likeBusy = false;
         this.updateMetricsDom();
+      } else if (this.currentCard?.releaseId === releaseId) {
+        this.syncCardEngagement(releaseId, {});
       }
     }
   }
 
   private handleCopyLink(): void {
-    const url = this.currentCard?.playUrl;
-    if (!isSafeCommunityExternalUrl(url)) return;
+    const url = this.getSafePlayUrl();
+    if (!url) return;
     const label = this.opts.t("pmCommunity.player.playUrlLabel");
     if (this.opts.copyText) {
-      void this.opts.copyText(url!, label);
+      void this.opts.copyText(url, label);
       return;
     }
     const navClip = (
       globalThis as { navigator?: { clipboard?: { writeText?: (v: string) => Promise<void> } } }
     ).navigator?.clipboard;
     if (navClip && typeof navClip.writeText === "function") {
-      void navClip.writeText(url!).catch(() => {});
+      void navClip.writeText(url).catch(() => {});
     }
     this.opts.showToast?.(this.opts.t("pmCommunity.player.copiedToast"), 2200);
   }
 
   private handleOpenInBrowser(): void {
-    const url = this.currentCard?.playUrl;
-    if (!isSafeCommunityExternalUrl(url)) return;
+    const url = this.getSafePlayUrl();
+    if (!url) return;
     if (this.opts.openExternalUrl) {
-      void this.opts.openExternalUrl(url!);
+      void this.opts.openExternalUrl(url);
       return;
     }
     this.handleCopyLink();
   }
 
   private handleReport(): void {
-    const reportUrl = buildCommunityReportUrl(this.currentCard?.playUrl);
+    const reportUrl = buildCommunityReportUrl(this.getSafePlayUrl(), this.cachedOriginInfo ?? undefined);
     if (!reportUrl) return;
     if (this.opts.openExternalUrl) {
       void this.opts.openExternalUrl(reportUrl);

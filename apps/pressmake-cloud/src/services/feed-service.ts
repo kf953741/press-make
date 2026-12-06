@@ -18,7 +18,7 @@ import {
 import type { CfCache } from "../cf-types.js";
 import {
   decodeReleaseFeedCursor,
-  isCursorCompatibleWithSort,
+  isCursorCompatibleWithFeedQuery,
   mapReleaseRowToFeedCard,
   type CloudD1Repo,
   type ReleaseFeedCursor,
@@ -172,7 +172,7 @@ export async function queryCommunityFeed(params: {
   let decodedCursor: ReleaseFeedCursor | null = null;
   if (query.cursor) {
     decodedCursor = decodeReleaseFeedCursor(query.cursor);
-    if (!decodedCursor || !isCursorCompatibleWithSort(decodedCursor, query.sort)) {
+    if (!decodedCursor || !isCursorCompatibleWithFeedQuery(decodedCursor, query)) {
       return { ok: false, message: "Malformed pagination cursor" };
     }
   }

@@ -491,6 +491,10 @@ export function buildPortalEmbedPlayUrl(
   return `${buildPortalPlayUrl(releaseId, config)}?embed=1`;
 }
 
+export function isPortalEmbedQuery(search: string): boolean {
+  return search === "?embed=1";
+}
+
 export function buildSandboxCspWildcardOrigin(
   config?: CloudOriginConfigInput | NormalizedCloudOriginConfig,
 ): string {
@@ -751,11 +755,11 @@ export function buildPortalCsp(options: {
     "style-src 'self' 'unsafe-inline'",
     `img-src ${imgParts.join(" ")}`,
     "font-src 'self' data:",
-    `connect-src ${connectParts.join(" ")}`,
+    `connect-src ${options.allowDesktopEmbed ? "'none'" : connectParts.join(" ")}`,
     `frame-src ${frameParts.length > 0 ? frameParts.join(" ") : "'none'"}`,
     "object-src 'none'",
     "base-uri 'none'",
-    "form-action 'self'",
+    `form-action ${options.allowDesktopEmbed ? "'none'" : "'self'"}`,
     frameAncestors,
   ].join("; ");
 }
@@ -823,8 +827,8 @@ export function buildDesktopWorkbenchCloudCspSources(
 ): DesktopWorkbenchCloudCspSources {
   const cfg = ensureNormalizedConfig(config);
   return {
-    imgSrc: [cfg.portalOrigin],
-    frameSrc: [cfg.portalOrigin, buildSandboxCspWildcardOrigin(cfg)],
+    imgSrc: [`${cfg.portalOrigin}/cdn/covers/`],
+    frameSrc: [`${cfg.portalOrigin}/g/`, buildSandboxCspWildcardOrigin(cfg)],
   };
 }
 
@@ -847,8 +851,25 @@ function isSandboxUrlAllowed(parsed: URL, cfg: NormalizedCloudOriginConfig): boo
   if (parsed.protocol !== cfg.sandboxProtocol) return false;
   const hostClass = classifyCloudRequestHost(parsed.host, cfg);
   if (hostClass.kind !== "sandbox") return false;
-  if (parsed.pathname === "/api/v1" || parsed.pathname.startsWith("/api/v1/")) return false;
-  return true;
+  try {
+    const pathname = decodeURIComponent(parsed.pathname);
+    return pathname !== "/api/v1" && !pathname.startsWith("/api/v1/");
+  } catch {
+    return false;
+  }
+}
+
+/** Checks a canonical public play link before copying, opening, or generating a QR code. */
+export function isAllowedCloudPlayUrl(
+  rawUrl: string,
+  config?: CloudOriginConfigInput | NormalizedCloudOriginConfig,
+  releaseId?: string,
+): boolean {
+  const cfg = ensureNormalizedConfig(config);
+  const parsed = parseSafeHttpUrl(rawUrl);
+  if (!parsed || parsed.origin !== cfg.portalOrigin || parsed.search || parsed.hash) return false;
+  const match = PORTAL_PLAY_PATH_RE.exec(parsed.pathname);
+  return Boolean(match && (releaseId === undefined || match[1] === releaseId));
 }
 
 /**
@@ -880,8 +901,7 @@ export function isAllowedDesktopCloudFrameUrl(
   const parsed = parseSafeHttpUrl(rawUrl);
   if (!parsed) return false;
   if (parsed.origin === cfg.portalOrigin) {
-    const match = PORTAL_PLAY_PATH_RE.exec(parsed.pathname);
-    return Boolean(match && isValidReleaseId(match[1]!) && parsed.searchParams.get("embed") === "1");
+    return PORTAL_PLAY_PATH_RE.test(parsed.pathname) && isPortalEmbedQuery(parsed.search);
   }
   return isSandboxUrlAllowed(parsed, cfg);
 }
@@ -908,13 +928,41 @@ export function isAllowedDesktopCloudSubresourceUrl(
     if (isAllowedDesktopCloudCoverUrl(rawUrl, cfg)) return true;
     return isSandboxUrlAllowed(parsed, cfg);
   }
-  if (resourceType === "script") {
-    if (parsed.origin === cfg.portalOrigin && parsed.pathname === "/assets/portal-client.js") {
-      return true;
-    }
-    return isSandboxUrlAllowed(parsed, cfg);
-  }
   return isSandboxUrlAllowed(parsed, cfg);
+}
+
+/** Identifies cloud documents even when their current path is not an allowed asset. */
+export function isDesktopCloudDocumentOrigin(
+  rawOrigin: string | undefined,
+  config?: CloudOriginConfigInput | NormalizedCloudOriginConfig,
+): boolean {
+  if (!rawOrigin) return false;
+  const cfg = ensureNormalizedConfig(config);
+  const parsed = parseSafeHttpUrl(rawOrigin);
+  return Boolean(parsed && (
+    parsed.origin === cfg.portalOrigin ||
+    (parsed.protocol === cfg.sandboxProtocol && classifyCloudRequestHost(parsed.host, cfg).kind === "sandbox")
+  ));
+}
+
+/** Restricts cloud requests to the Workbench, its embed shell, and each sandbox's own assets. */
+export function isAllowedDesktopCloudRequest(params: {
+  readonly url: string;
+  readonly resourceType: string;
+  readonly method: string;
+  readonly initiatorOrigin?: string | undefined;
+  readonly workbenchOrigin: string;
+  readonly config?: NormalizedCloudOriginConfig;
+}): boolean {
+  const cfg = ensureNormalizedConfig(params.config);
+  if (params.method !== "GET" && params.method !== "HEAD") return false;
+  if (!isAllowedDesktopCloudSubresourceUrl(params.url, params.resourceType, cfg)) return false;
+
+  const { origin } = new URL(params.url);
+  if (params.initiatorOrigin === params.workbenchOrigin) return true;
+  if (origin === cfg.portalOrigin) return false;
+  if (params.initiatorOrigin === origin) return true;
+  return params.initiatorOrigin === cfg.portalOrigin && params.resourceType === "subFrame";
 }
 
 /**

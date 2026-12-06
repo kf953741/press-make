@@ -43,6 +43,7 @@ import {
   CloudCompleteDesktopLoginRequestSchema,
   CloudDesktopPublishRequestSchema,
   CloudFetchFeedRequestSchema,
+  CloudGetPortalOriginRequestSchema,
   CloudListLocalReceiptsRequestSchema,
   CloudListMyReleasesRequestSchema,
   CloudRecordViewRequestSchema,
@@ -669,7 +670,8 @@ export function registerCloudPublishIpc(
 
   params.handle(
     CLOUD_IPC_CHANNELS.getPortalOrigin,
-    async (): Promise<CloudDesktopPortalOriginInfo> => {
+    async (_ev, rawReq): Promise<CloudDesktopPortalOriginInfo> => {
+      CloudGetPortalOriginRequestSchema.parse(rawReq);
       const baseEnv = params.env ?? process.env;
       const configuredPortalOrigin = authManager.getConfiguredPortalOrigin();
       const resolved = resolveDesktopCloudOriginConfigFromEnv({

@@ -708,10 +708,15 @@ describe("PressMake Cloud Service (Worker 2A) end-to-end integration", () => {
     expect(csp2d).toContain("sandbox allow-scripts allow-same-origin");
     expect(h.bucket.getCalls).toBe(r2GetsBefore + 1);
 
-    // 2nd fetch serves directly from Edge Cache (0 R2 reads!)
+    // An entry cached by a previous deployment serves the same bytes under the current policy.
+    const oldCache = (await h.cache.match(`${game2d.sandboxOrigin}/`))!;
+    const oldHeaders = new Headers(oldCache.headers);
+    oldHeaders.set("content-security-policy", `frame-ancestors ${PORTAL}`);
+    await h.cache.put(`${game2d.sandboxOrigin}/`, new Response(oldCache.body, { headers: oldHeaders }));
     const sb2dSecond = await h.fetch(`${game2d.sandboxOrigin}/?assetVersion=2`);
     expect(sb2dSecond.status).toBe(200);
     expect(sb2dSecond.headers.get("x-pm-cache")).toBe("HIT");
+    expect(sb2dSecond.headers.get("content-security-policy")).toContain(`frame-ancestors ${PORTAL} pressmake:`);
     expect(h.bucket.getCalls).toBe(r2GetsBefore + 1);
 
     // Sandbox headers for 3D: includes wasm-unsafe-eval
@@ -1855,6 +1860,15 @@ describe("PressMake Cloud Service (Worker 2A) end-to-end integration", () => {
     ).data;
     expect(monthFeed.items.map((i) => i.releaseId)).toEqual([newGame.releaseId, midGame.releaseId]);
 
+    const monthPage = await h.fetch(`${PORTAL}/api/v1/feed?range=month&limit=1`);
+    const monthCursor = (await monthPage.json() as CloudApiSuccess<CloudFeedResponse>).data.nextCursor;
+    expect(monthCursor).toBeTruthy();
+    const monthNext = await h.fetch(`${PORTAL}/api/v1/feed?range=month&limit=1&cursor=${monthCursor}`);
+    expect((await monthNext.json() as CloudApiSuccess<CloudFeedResponse>).data.items[0]?.releaseId).toBe(midGame.releaseId);
+    for (const range of ["week", "all"]) {
+      expect((await h.fetch(`${PORTAL}/api/v1/feed?range=${range}&cursor=${monthCursor}`)).status).toBe(400);
+    }
+
     const allFeed = (
       (await (await h.fetch(`${PORTAL}/api/v1/feed?range=all`)).json()) as CloudApiSuccess<CloudFeedResponse>
     ).data;
@@ -1875,6 +1889,10 @@ describe("PressMake Cloud Service (Worker 2A) end-to-end integration", () => {
     ).data;
     expect(byCreatorHandle.items.map((i) => i.releaseId)).toEqual([newGame.releaseId, oldGame.releaseId]);
     expect(byCreatorHandle.items.map((i) => i.releaseId)).not.toContain(secretGame.releaseId);
+    for (const q of ["%", "_", "\\"]) {
+      const response = await h.fetch(`${PORTAL}/api/v1/feed?q=${encodeURIComponent(q)}&mine=false`);
+      expect((await response.json() as CloudApiSuccess<CloudFeedResponse>).data.items).toEqual([]);
+    }
 
     // 6. `mine=1` requires auth (401 UNAUTHORIZED), and when authenticated returns caller's public + unlisted active games only
     const mineAnon = await h.fetch(`${PORTAL}/api/v1/feed?mine=1`);
@@ -2018,15 +2036,16 @@ describe("PressMake Cloud Service (Worker 2A) end-to-end integration", () => {
     expect(rateLimitedLike.status).toBe(429);
     expect(((await rateLimitedLike.json()) as CloudApiFailure).error.code).toBe("LIKE_RATE_LIMITED");
 
-    // 5. Web cookie CSRF guard still blocks cross-origin / missing-origin POST /like
-    const csrfBlockedLike = await h.fetch(`${PORTAL}/api/v1/releases/${game.releaseId}/like`, {
-      method: "POST",
-      headers: {
-        cookie: player.sessionCookie,
-        origin: `https://g-${game.releaseId}.bigsmart.cc`,
-      },
-    });
-    expect(csrfBlockedLike.status).toBe(403);
+    // 5. Cookie-authenticated writes require the exact portal Origin.
+    for (const [action, method] of [["like", "POST"], ["like", "DELETE"], ["view", "POST"]]) {
+      for (const origin of [undefined, "null", `https://g-${game.releaseId}.bigsmart.cc`]) {
+        const response = await h.fetch(`${PORTAL}/api/v1/releases/${game.releaseId}/${action}`, {
+          method,
+          headers: { cookie: player.sessionCookie, ...(origin !== undefined ? { origin } : {}) },
+        });
+        expect(response.status).toBe(403);
+      }
+    }
 
     // 6. Concurrent anonymous POST /view deduplicates within 30-min window & never stores plaintext IP
     const viewerIp = "203.0.113.88";
@@ -2154,6 +2173,10 @@ describe("PressMake Cloud Service (Worker 2A) end-to-end integration", () => {
       .prepare("SELECT COUNT(*) AS cnt FROM release_view_dedupe")
       .get() as { cnt: number };
     expect(dedupeAfterCleanup.cnt).toBe(0);
+    const staleCounters = h.db.sqlite
+      .prepare("SELECT COUNT(*) AS cnt FROM quota_counters WHERE metric IN ('like_actions', 'view_records')")
+      .get() as { cnt: number };
+    expect(staleCounters.cnt).toBe(0);
   });
 
   it("enforces all 3 desktop embed cloud security header policies (/cdn/covers, /g/:id?embed=1, /g/:id, g-{id})", async () => {
@@ -2196,6 +2219,8 @@ describe("PressMake Cloud Service (Worker 2A) end-to-end integration", () => {
     expect(embedResp.headers.get("x-robots-tag")).toBe("noindex, nofollow");
     const embedCsp = embedResp.headers.get("content-security-policy")!;
     expect(embedCsp).toContain("frame-ancestors pressmake:");
+    expect(embedCsp).toContain("connect-src 'none'");
+    expect(embedCsp).toContain("form-action 'none'");
     expect(embedCsp).toContain(`frame-src ${pubGame.sandboxOrigin}`);
     expect(embedCsp).not.toContain("challenges.cloudflare.com");
     const embedHtml = await embedResp.text();
@@ -2206,7 +2231,8 @@ describe("PressMake Cloud Service (Worker 2A) end-to-end integration", () => {
     expect(embedHtml.match(/<script\b/gi)).toBeNull();
 
     // 3. Normal `/g/:id` (and `/g/:id?embed=2`) strictly keeps `X-Frame-Options: DENY` + `frame-ancestors 'none'`
-    for (const playUrl of [`${PORTAL}/g/${pubGame.releaseId}`, `${PORTAL}/g/${pubGame.releaseId}?embed=2`]) {
+    for (const search of ["", "?embed=2", "?embed=1&embed=0", "?embed=1&extra=1", "?embed=%31"]) {
+      const playUrl = `${PORTAL}/g/${pubGame.releaseId}${search}`;
       const normalPlay = await h.fetch(playUrl);
       expect(normalPlay.status).toBe(200);
       expect(normalPlay.headers.get("x-frame-options")).toBe("DENY");

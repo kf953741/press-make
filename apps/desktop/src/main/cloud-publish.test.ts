@@ -15,6 +15,7 @@ import {
   cloudFail,
   cloudOk,
   isAllowedDesktopCloudFrameUrl,
+  isAllowedDesktopCloudRequest,
   isAllowedDesktopCloudSubresourceUrl,
   resolveDesktopCloudOriginConfigFromEnv,
   type CloudAccountQuotaSnapshot,
@@ -1075,6 +1076,7 @@ describe("Desktop CloudAuthManager & CloudPublish IPC", () => {
       expect(requests[1]?.body).toEqual({ source: "desktop_embed", sessionNonce: "desktop_sess_01" });
 
       // 5. Strict Zod validation rejects extra keys and malformed params
+      await expect(invoke(CLOUD_IPC_CHANNELS.getPortalOrigin, {})).rejects.toThrow();
       await expect(
         invoke(CLOUD_IPC_CHANNELS.fetchFeed, { sort: "views", extraKey: 1 }),
       ).rejects.toThrow();
@@ -1142,15 +1144,15 @@ describe("Desktop CloudAuthManager & CloudPublish IPC", () => {
   it("enforces Desktop 4-layer cloud CSP, subresource, and frame navigation security boundaries", () => {
     const prodOrigins = resolveDesktopCloudOriginConfigFromEnv({});
     const cspSources = buildDesktopWorkbenchCloudCspSources(prodOrigins);
-    expect(cspSources.imgSrc).toEqual(["https://play.bigsmart.cc"]);
-    expect(cspSources.frameSrc).toEqual(["https://play.bigsmart.cc", "https://*.bigsmart.cc"]);
+    expect(cspSources.imgSrc).toEqual(["https://play.bigsmart.cc/cdn/covers/"]);
+    expect(cspSources.frameSrc).toEqual(["https://play.bigsmart.cc/g/", "https://*.bigsmart.cc"]);
 
     const id = "rel0123456789abc";
     // Gate B: onBeforeRequest subresource allowlist
     expect(isAllowedDesktopCloudSubresourceUrl(`https://play.bigsmart.cc/cdn/covers/${id}.png`, "image", prodOrigins)).toBe(true);
     expect(isAllowedDesktopCloudSubresourceUrl(`https://play.bigsmart.cc/cdn/covers/${id}.webp`, "image", prodOrigins)).toBe(true);
     expect(isAllowedDesktopCloudSubresourceUrl(`https://play.bigsmart.cc/g/${id}?embed=1`, "subFrame", prodOrigins)).toBe(true);
-    expect(isAllowedDesktopCloudSubresourceUrl("https://play.bigsmart.cc/assets/portal-client.js", "script", prodOrigins)).toBe(true);
+    expect(isAllowedDesktopCloudSubresourceUrl("https://play.bigsmart.cc/assets/portal-client.js", "script", prodOrigins)).toBe(false);
     expect(isAllowedDesktopCloudSubresourceUrl(`https://g-${id}.bigsmart.cc/index.html`, "subFrame", prodOrigins)).toBe(true);
     expect(isAllowedDesktopCloudSubresourceUrl(`https://g-${id}.bigsmart.cc/assets/main.js`, "script", prodOrigins)).toBe(true);
 
@@ -1171,5 +1173,22 @@ describe("Desktop CloudAuthManager & CloudPublish IPC", () => {
     expect(isAllowedDesktopCloudFrameUrl("https://play.bigsmart.cc/auth/desktop", prodOrigins)).toBe(false);
     expect(isAllowedDesktopCloudFrameUrl(`https://g-${id}.bigsmart.cc/api/v1/health`, prodOrigins)).toBe(false);
     expect(isAllowedDesktopCloudFrameUrl("https://evil.example/embed?embed=1", prodOrigins)).toBe(false);
+
+    const portal = prodOrigins.portalOrigin;
+    const sandbox = `https://g-${id}.bigsmart.cc`;
+    const embed = `${portal}/g/${id}?embed=1`;
+    const requestAllowed = (url: string, initiatorOrigin: string, resourceType = "subFrame", method = "GET") =>
+      isAllowedDesktopCloudRequest({ url, initiatorOrigin, resourceType, method, workbenchOrigin: WORKBENCH_ORIGIN, config: prodOrigins });
+    expect(requestAllowed(embed, WORKBENCH_ORIGIN)).toBe(true);
+    expect(requestAllowed(`${sandbox}/index.html`, portal)).toBe(true);
+    expect(requestAllowed(`${sandbox}/data.json`, sandbox, "xhr")).toBe(true);
+    expect(requestAllowed(`${sandbox}/data.json`, sandbox, "xhr", "POST")).toBe(false);
+    expect(requestAllowed(embed, sandbox)).toBe(false);
+    expect(requestAllowed(`${sandbox}/index.html`, "https://g-aaaaaaaaaaaa.bigsmart.cc")).toBe(false);
+    expect(requestAllowed(`${sandbox}/index.html`, "null")).toBe(false);
+    expect(requestAllowed("https://assets.snapto.bigsmart.cc/index.html", WORKBENCH_ORIGIN)).toBe(false);
+    expect(requestAllowed(`${sandbox}/%61pi/v1/health`, sandbox, "xhr")).toBe(false);
+    expect(requestAllowed(`${portal}/api/v1/feed`, WORKBENCH_ORIGIN)).toBe(false);
+    expect(requestAllowed(`${embed}&embed=0`, WORKBENCH_ORIGIN)).toBe(false);
   });
 });

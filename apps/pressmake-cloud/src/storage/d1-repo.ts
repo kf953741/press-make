@@ -5,6 +5,7 @@
  */
 
 import {
+  CLOUD_FEED_TIME_RANGE_VALUES,
   CLOUD_LIMITS,
   buildPortalCoverUrl,
   buildPortalPlayUrl,
@@ -16,7 +17,7 @@ import {
   type CloudCommunityReleaseCard,
   type CloudCoverExtension,
   type CloudFeedQuery,
-  type CloudFeedSort,
+  type CloudFeedTimeRange,
   type CloudModerationAction,
   type CloudModerationAuditLogEntry,
   type CloudPublishManifestFile,
@@ -63,6 +64,7 @@ function decodeBase64UrlUtf8(raw: string): string | null {
 export interface ReleaseFeedCursor {
   readonly p: string;
   readonly id: string;
+  readonly r?: CloudFeedTimeRange;
   readonly f?: number;
   readonly v?: number;
   readonly l?: number;
@@ -83,6 +85,9 @@ export function decodeReleaseFeedCursor(raw: string): ReleaseFeedCursor | null {
   try {
     const parsed = JSON.parse(text) as Record<string, unknown>;
     if (typeof parsed.p !== "string" || typeof parsed.id !== "string") return null;
+    if (parsed.r !== undefined && !CLOUD_FEED_TIME_RANGE_VALUES.includes(parsed.r as CloudFeedTimeRange)) {
+      return null;
+    }
     if (parsed.f !== undefined && (typeof parsed.f !== "number" || !Number.isInteger(parsed.f))) {
       return null;
     }
@@ -108,6 +113,7 @@ export function decodeReleaseFeedCursor(raw: string): ReleaseFeedCursor | null {
     return {
       p: parsed.p,
       id: parsed.id,
+      ...(parsed.r !== undefined ? { r: parsed.r as CloudFeedTimeRange } : {}),
       ...(parsed.f !== undefined ? { f: parsed.f } : {}),
       ...(parsed.v !== undefined ? { v: parsed.v } : {}),
       ...(parsed.l !== undefined ? { l: parsed.l } : {}),
@@ -117,11 +123,12 @@ export function decodeReleaseFeedCursor(raw: string): ReleaseFeedCursor | null {
   }
 }
 
-export function isCursorCompatibleWithSort(
+export function isCursorCompatibleWithFeedQuery(
   cursor: ReleaseFeedCursor,
-  sort: CloudFeedSort,
+  query: CloudFeedQuery,
 ): boolean {
-  const normalized = normalizeCloudFeedSort(sort);
+  if ((cursor.r ?? "all") !== (query.range ?? "all")) return false;
+  const normalized = normalizeCloudFeedSort(query.sort);
   if (normalized === "views") {
     return cursor.v !== undefined && cursor.f === undefined && cursor.l === undefined;
   }
@@ -1545,6 +1552,7 @@ export class CloudD1Repo {
         ? encodeReleaseFeedCursor({
             p: last.published_at,
             id: last.release_id,
+            ...(query.range && query.range !== "all" ? { r: query.range } : {}),
             ...(normalizedSort === "views"
               ? { v: last.view_count }
               : normalizedSort === "likes"
@@ -1937,6 +1945,8 @@ export class CloudD1Repo {
       this.db.prepare("DELETE FROM email_otps WHERE expires_at < ?").bind(cutoffIso),
       this.db.prepare("DELETE FROM desktop_auth_codes WHERE expires_at < ?").bind(cutoffIso),
       this.db.prepare("DELETE FROM release_view_dedupe WHERE window_bucket < ?").bind(bucketCutoff),
+      this.db.prepare("DELETE FROM quota_counters WHERE metric IN ('like_actions', 'view_records') AND updated_at < ?")
+        .bind(cutoffIso),
     ]);
   }
 }

@@ -83,10 +83,18 @@ export async function handleSandboxRequest(params: {
   if (deps.cache) {
     const cached = await deps.cache.match(cacheReq);
     if (cached) {
-      const headers = new Headers(cached.headers);
-      headers.set("cache-control", "no-store");
+      // Cached bytes can outlive a worker deployment. Apply the current sandbox policy on every hit.
+      const cachedLength = cached.headers.get("content-length");
+      const cachedEtag = cached.headers.get("etag");
+      const headers = new Headers(buildSandboxResponseHeaders({
+        config: config.origins,
+        contentType: cached.headers.get("content-type") ?? "application/octet-stream",
+        allowWasmEval: release.requires_wasm_eval === 1,
+        cacheMode: "no-store",
+        ...(cachedLength !== null ? { contentLength: Number(cachedLength) } : {}),
+        ...(cachedEtag !== null ? { etag: cachedEtag } : {}),
+      }));
       headers.set("x-pm-cache", "HIT");
-      const cachedEtag = headers.get("etag");
       if (ifNoneMatch && cachedEtag && ifNoneMatch === cachedEtag) {
         return new Response(null, { status: 304, headers });
       }

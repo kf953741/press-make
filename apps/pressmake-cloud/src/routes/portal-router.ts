@@ -15,6 +15,7 @@ import {
   isValidLoopbackCallbackPort,
   isValidPkceChallenge,
   isValidReleaseId,
+  isPortalEmbedQuery,
   shouldNoIndexPortalRelease,
   validateFeedQuery,
   type CloudCoverExtension,
@@ -167,7 +168,7 @@ export async function handlePortalRequest(params: {
   const playMatch = PLAY_ROUTE_RE.exec(pathname);
   if (playMatch) {
     const releaseId = playMatch[1]!;
-    const isEmbed = url.searchParams.get("embed") === "1";
+    const isEmbed = isPortalEmbedQuery(url.search);
     return handlePlayShellPage({ request, method, releaseId, isEmbed, env, config, deps, repo, now });
   }
 

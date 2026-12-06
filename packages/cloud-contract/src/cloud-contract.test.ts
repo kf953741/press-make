@@ -974,8 +974,8 @@ describe("@pressmake/cloud-contract Phase 1.5 gallery, engagement & desktop embe
     // 7. Desktop Workbench CSP sources & Electron URL guards
     expect(buildSandboxCspWildcardOrigin()).toBe("https://*.bigsmart.cc");
     expect(buildDesktopWorkbenchCloudCspSources()).toEqual({
-      imgSrc: ["https://play.bigsmart.cc"],
-      frameSrc: ["https://play.bigsmart.cc", "https://*.bigsmart.cc"],
+      imgSrc: ["https://play.bigsmart.cc/cdn/covers/"],
+      frameSrc: ["https://play.bigsmart.cc/g/", "https://*.bigsmart.cc"],
     });
 
     const devDesktopCfg = resolveDesktopCloudOriginConfigFromEnv({
@@ -985,8 +985,8 @@ describe("@pressmake/cloud-contract Phase 1.5 gallery, engagement & desktop embe
     expect(devDesktopCfg.portalOrigin).toBe("http://play.localhost:8787");
     expect(devDesktopCfg.allowLocalhostHttp).toBe(true);
     expect(buildDesktopWorkbenchCloudCspSources(devDesktopCfg)).toEqual({
-      imgSrc: ["http://play.localhost:8787"],
-      frameSrc: ["http://play.localhost:8787", "http://*.localhost:8787"],
+      imgSrc: ["http://play.localhost:8787/cdn/covers/"],
+      frameSrc: ["http://play.localhost:8787/g/", "http://*.localhost:8787"],
     });
     expect(() =>
       resolveDesktopCloudOriginConfigFromEnv({

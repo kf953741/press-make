@@ -344,6 +344,31 @@ test("runs real scaffold + compile + manifest scan + 16:9 cover validation in --
   assert.equal(parsed.results[0].skeletonId, "sunlit-cove");
 });
 
+test("skips an existing seed found on a later creator-library page", async () => {
+  const cursors = [];
+  const result = await runSeedCloudCommunity({
+    argv: ["--only", "sunlit-cove"],
+    env: { PRESSMAKE_CLOUD_TOKEN: "test-paginated-seed-credentials" },
+    fetchImpl: async (input, init) => {
+      const url = new URL(input);
+      assert.equal(init.method, "GET");
+      assert.equal(url.pathname, CLOUD_API_ROUTES.myReleases);
+      const cursor = url.searchParams.get("cursor");
+      cursors.push(cursor);
+      if (!cursor) return Response.json(cloudOk({ items: [], nextCursor: "second-page" }));
+      return Response.json(cloudOk({ items: [{
+        projectKey: seedProjectKeyFor("sunlit-cove"),
+        releaseId: "relseed0000000001",
+        playUrl: "https://play.bigsmart.cc/g/relseed0000000001",
+        status: "active",
+        visibility: "public",
+      }], nextCursor: null }));
+    },
+  });
+  assert.deepEqual(cursors, [null, "second-page"]);
+  assert.equal(result.counts.skippedExisting, 1);
+});
+
 test("publishes end-to-end against loopback portal, skips existing idempotently, supports --force & --capture-live, and redacts token", async (t) => {
   const secretToken = "pm_seed_super_secret_token_9876543210abcdef";
   const server = await startMockSeedCloudServer({ expectedToken: secretToken });

@@ -871,7 +871,10 @@ describe("PressMake Cloud Phase 1.5 — Community Gallery & Sandboxed Player UI"
     expect(h.modalBackdrop.querySelector(".pm-community-player-error")).not.toBeNull();
 
     expect(isSafeCommunityExternalUrl("https://play.bigsmart.cc/g/rel0123456789ab")).toBe(true);
-    expect(isSafeCommunityExternalUrl("http://localhost:8787/g/rel0123456789ab")).toBe(true);
+    expect(isSafeCommunityExternalUrl("http://localhost:8787/g/rel0123456789ab")).toBe(false);
+    expect(isSafeCommunityExternalUrl("https://evil.example/g/rel0123456789ab")).toBe(false);
+    expect(isSafeCommunityExternalUrl("https://play.bigsmart.cc/auth/desktop")).toBe(false);
+    expect(isSafeCommunityExternalUrl("https://play.bigsmart.cc/g/rel0123456789ab", undefined, "rel000000000001")).toBe(false);
     expect(isSafeCommunityExternalUrl("http://evil.example/g/rel0123456789ab")).toBe(false);
     expect(isSafeCommunityExternalUrl("javascript:alert(1)")).toBe(false);
     expect(buildCommunityReportUrl("https://play.bigsmart.cc/g/rel0123456789ab")).toBe(
@@ -881,6 +884,49 @@ describe("PressMake Cloud Phase 1.5 — Community Gallery & Sandboxed Player UI"
     expect(formatCompactCount(0)).toBe("0");
     expect(formatCompactCount(999)).toBe("999");
     expect(formatCompactCount(1250)).toBe("1.3k");
+  });
+
+  it("drops private cards immediately and leaves them hidden if the public feed fails", async () => {
+    const publicFeed = deferred<CloudFeedResponse>();
+    const secret = makeCard({ title: "Unlisted seed" });
+    const cloudFetchFeed = vi.fn<NonNullable<PressMakeCloudDesktopBridge["cloudFetchFeed"]>>()
+      .mockResolvedValueOnce(makeFeedResponse([]))
+      .mockResolvedValueOnce(makeFeedResponse([secret]))
+      .mockReturnValueOnce(publicFeed.promise);
+    const h = setupHarness({ bridge: { cloudFetchFeed } });
+    h.gallery.open();
+    await flushMicrotasks();
+    h.gallery.setMine(true);
+    await flushMicrotasks();
+    expect(h.overlay.textContent).toContain(secret.title);
+    h.gallery.setMine(false);
+    expect(h.overlay.textContent).not.toContain(secret.title);
+    publicFeed.reject(new Error("Offline"));
+    await flushMicrotasks();
+    expect(h.gallery.getItems()).toEqual([]);
+  });
+
+  it("shares the pending like lock across the player and gallery and ignores a closed iframe's load", async () => {
+    const pending = deferred<CloudToggleLikeResponse>();
+    const cloudToggleLike = vi.fn(() => pending.promise);
+    const h = setupHarness({ bridge: { cloudToggleLike } });
+    h.gallery.open();
+    await flushMicrotasks();
+    const first = h.gallery.getItems()[0]!;
+    const second = h.gallery.getItems()[1]!;
+    h.playerModal.open(first);
+    const oldFrame = h.modalBackdrop.querySelector("iframe")!;
+    h.modalBackdrop.querySelector('[data-community-player-action="like"]')!.click();
+    h.overlay.querySelector('[data-community-action="card-like"]')!.click();
+    expect(cloudToggleLike).toHaveBeenCalledTimes(1);
+    h.playerModal.open(second);
+    const loading = h.modalBackdrop.querySelector(".pm-community-player-loading")!;
+    oldFrame.dispatchEvent("load");
+    expect(loading.classList.contains("is-hidden")).toBe(false);
+    pending.reject(new Error("UNAUTHORIZED"));
+    await flushMicrotasks();
+    expect(h.playerModal.getCurrentCard()?.releaseId).toBe(second.releaseId);
+    expect(h.showToast).not.toHaveBeenCalled();
   });
 
   it("generates standards-compliant QR SVG with finder patterns and maintains complete zh-CN / en-US community i18n keys", () => {

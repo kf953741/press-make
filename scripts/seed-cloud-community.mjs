@@ -631,6 +631,23 @@ async function compileOfficialTemplate({ spec, adapter, tempDir }) {
   return compiled.artifact;
 }
 
+async function findActivePublicSeedRelease({ portalOrigin, accessToken, projectKey, fetchImpl }) {
+  const seen = new Set();
+  let cursor;
+  do {
+    const page = await listMyReleases({ portalOrigin, accessToken, projectKey, limit: 20, cursor, fetchImpl });
+    const existing = page.items.find((item) =>
+      item.status === "active" && item.visibility === "public" &&
+      (!item.projectKey || item.projectKey === projectKey),
+    );
+    if (existing) return existing;
+    cursor = page.nextCursor;
+    if (cursor && seen.has(cursor)) throw new Error("PressMake Cloud returned a repeated creator-library cursor");
+    if (cursor) seen.add(cursor);
+  } while (cursor);
+  return null;
+}
+
 export async function runSeedCloudCommunity(options = {}) {
   const env = options.env ?? process.env;
   const repoRoot = options.repoRoot ?? DEFAULT_REPO_ROOT;
@@ -670,19 +687,12 @@ export async function runSeedCloudCommunity(options = {}) {
 
       try {
         if (!parsed.dryRun && parsed.skipExisting) {
-          const existing = await listMyReleases({
+          const activePublic = await findActivePublicSeedRelease({
             portalOrigin,
             accessToken,
             projectKey,
-            limit: 20,
-            ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
+            fetchImpl: options.fetchImpl,
           });
-          const activePublic = existing.items.find(
-            (item) =>
-              item.status === "active" &&
-              item.visibility === "public" &&
-              (!item.projectKey || item.projectKey === projectKey),
-          );
           if (activePublic) {
             results.push({
               skeletonId: spec.skeletonId,

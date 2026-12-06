@@ -24,6 +24,7 @@ import {
   getAuthorInitial,
   isSafeDesktopCoverImageSrc,
   isUnauthorizedCloudError,
+  lockCommunityLike,
   type CloudCommunityEngagementPatch,
 } from "./community-player-modal.js";
 
@@ -107,7 +108,6 @@ export class CloudCommunityGalleryView {
 
   // Optimistic like tracking
   private readonly likeInFlight = new Set<string>();
-  private readonly likeGeneration = new Map<string, number>();
 
   // Debounce timer
   private searchTimer: ReturnType<typeof setTimeout> | null = null;
@@ -169,6 +169,10 @@ export class CloudCommunityGalleryView {
     this.feedSeq += 1;
     this.loading = false;
     this.loadingMore = false;
+    if (this.mine) {
+      this.items = [];
+      this.nextCursor = null;
+    }
     const wasOpen = this.opened;
     this.opened = false;
     const container = this.opts.container;
@@ -213,6 +217,8 @@ export class CloudCommunityGalleryView {
   setMine(nextMine: boolean): void {
     if (this.mine === nextMine) return;
     this.mine = nextMine;
+    this.items = [];
+    this.nextCursor = null;
     this.loadError = "";
     this.renderHeaderActions();
     this.renderToolbar();
@@ -377,6 +383,7 @@ export class CloudCommunityGalleryView {
   }
 
   async refreshAuthStatus(): Promise<CloudDesktopAuthStatus | null> {
+    if (this.authBusy) return this.authStatus;
     if (typeof this.opts.bridge.cloudGetAuthStatus !== "function") {
       return null;
     }
@@ -390,6 +397,13 @@ export class CloudCommunityGalleryView {
     try {
       const status = await this.opts.bridge.cloudGetAuthStatus();
       if (seq !== this.authSeq) return null;
+      if (this.mine && status.user?.id !== this.authStatus?.user?.id) {
+        this.feedSeq += 1;
+        this.items = [];
+        this.nextCursor = null;
+        this.loading = false;
+        this.loadingMore = false;
+      }
       this.authStatus = status;
       if (status.signedIn) {
         this.pendingLogin = null;
@@ -418,6 +432,7 @@ export class CloudCommunityGalleryView {
     if (this.authBusy || typeof this.opts.bridge.cloudBeginBrowserLogin !== "function") return null;
     const seq = ++this.authSeq;
     this.authBusy = true;
+    this.authLoading = false;
     this.authError = "";
     this.renderAuthBanner();
     if (this.mine && !this.isSignedIn()) this.renderContent();
@@ -458,6 +473,7 @@ export class CloudCommunityGalleryView {
     const seq = ++this.authSeq;
     const state = this.pendingLogin.result.state;
     this.authBusy = true;
+    this.authLoading = false;
     this.authError = "";
     this.renderAuthBanner();
     if (this.mine && !this.isSignedIn()) this.renderContent();
@@ -584,7 +600,8 @@ export class CloudCommunityGalleryView {
     }
 
     const releaseId = card.releaseId;
-    if (this.likeInFlight.has(releaseId)) return;
+    const unlock = lockCommunityLike(this.opts.bridge, releaseId);
+    if (!unlock) return;
 
     const current = this.items.find((it) => it.releaseId === releaseId) ?? card;
     const prevLiked = Boolean(current.viewerHasLiked);
@@ -592,8 +609,7 @@ export class CloudCommunityGalleryView {
     const nextLiked = !prevLiked;
     const optimisticCount = Math.max(0, prevCount + (nextLiked ? 1 : -1));
 
-    const likeGen = (this.likeGeneration.get(releaseId) ?? 0) + 1;
-    this.likeGeneration.set(releaseId, likeGen);
+    const viewerId = this.authStatus?.user?.id;
     this.likeInFlight.add(releaseId);
 
     // Optimistic update
@@ -608,7 +624,7 @@ export class CloudCommunityGalleryView {
 
     try {
       const res = await this.opts.bridge.cloudToggleLike({ releaseId, liked: nextLiked });
-      if (this.likeGeneration.get(releaseId) !== likeGen) return;
+      if (this.authStatus?.user?.id !== viewerId) return;
       this.applyEngagementPatch(releaseId, {
         viewerHasLiked: res.viewerHasLiked,
         likeCount: res.likeCount,
@@ -618,7 +634,7 @@ export class CloudCommunityGalleryView {
         likeCount: res.likeCount,
       });
     } catch (err) {
-      if (this.likeGeneration.get(releaseId) !== likeGen) return;
+      if (this.authStatus?.user?.id !== viewerId) return;
       // Rollback optimistic update on failure
       this.applyEngagementPatch(releaseId, {
         viewerHasLiked: prevLiked,
@@ -628,6 +644,7 @@ export class CloudCommunityGalleryView {
         viewerHasLiked: prevLiked,
         likeCount: prevCount,
       });
+      if (!this.opened) return;
       if (isUnauthorizedCloudError(err)) {
         this.opts.showToast?.(t("pmCommunity.like.signInRequired"), 3000);
         this.openAuthPrompt();
@@ -635,6 +652,7 @@ export class CloudCommunityGalleryView {
         this.opts.showToast?.(t("pmCommunity.like.failed"), 2800);
       }
     } finally {
+      unlock();
       this.likeInFlight.delete(releaseId);
       if (this.opened) {
         this.renderContent();

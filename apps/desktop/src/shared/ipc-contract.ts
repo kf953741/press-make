@@ -497,6 +497,8 @@ export const CloudRecordViewRequestSchema = z
   })
   .strict();
 
+export const CloudGetPortalOriginRequestSchema = z.undefined();
+
 export const CheckGodotDesktopTemplatesIpcRequestSchema = z
   .object({
     projectId: z.string().min(1).max(128),

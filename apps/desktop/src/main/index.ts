@@ -9,8 +9,8 @@ import { BrowserWindow, app, dialog, protocol, session, type Session } from "ele
 import { redactMediaProviderText, resolveHealthyTempDir } from "@pressmake/agent";
 import {
   buildDesktopWorkbenchCloudCspSources,
-  isAllowedDesktopCloudFrameUrl,
-  isAllowedDesktopCloudSubresourceUrl,
+  isAllowedDesktopCloudRequest,
+  isDesktopCloudDocumentOrigin,
   resolveDesktopCloudOriginConfigFromEnv,
   type NormalizedCloudOriginConfig,
 } from "@pressmake/cloud-contract";
@@ -260,14 +260,19 @@ function lockWorkbenchSession(
   };
   workbench.webRequest.onBeforeRequest((details, callback) => {
     const { url } = details;
-    let allowed = isTrustedWorkbenchUrl(url) ||
-      url.startsWith("devtools://") || url.startsWith("data:") || url.startsWith("blob:");
-    if (!allowed) {
-      const previewOrigin = getActivePreviewOrigin();
-      allowed = previewOrigin !== null && URL.parse(url)?.origin === previewOrigin;
+    const fromCloud = isDesktopCloudDocumentOrigin(details.initiatorOrigin, cloudOrigins);
+    let allowed = url.startsWith("data:") || url.startsWith("blob:");
+    if (!allowed && !fromCloud) {
+      allowed = isTrustedWorkbenchUrl(url) || url.startsWith("devtools://");
+      if (!allowed) {
+        const previewOrigin = getActivePreviewOrigin();
+        allowed = previewOrigin !== null && URL.parse(url)?.origin === previewOrigin;
+      }
+      if (!allowed) allowed = getScopedToken(details) !== null;
     }
-    if (!allowed) allowed = getScopedToken(details) !== null;
-    if (!allowed) allowed = isAllowedDesktopCloudSubresourceUrl(url, details.resourceType, cloudOrigins);
+    if (!allowed) {
+      allowed = isAllowedDesktopCloudRequest({ ...details, workbenchOrigin: WORKBENCH_ORIGIN, config: cloudOrigins });
+    }
     if (!allowed) onBlocked?.(url);
     callback({ cancel: !allowed });
   });
@@ -391,24 +396,31 @@ function createWorkbenchWindow(params: {
       ev.preventDefault();
     }
   });
-  win.webContents.on("will-frame-navigate", (details) => {
+  const guardFrameNavigation = (details: Electron.Event<Electron.WebContentsWillFrameNavigateEventParams>) => {
     if (details.isMainFrame) {
       if (!isTrustedWorkbenchUrl(details.url)) {
         details.preventDefault();
       }
       return;
     }
-    try {
-      const targetOrigin = new URL(details.url).origin;
-      const allowedPreview = params.getAllowedPreviewOrigin();
-      const isAllowedPreview = Boolean(allowedPreview && targetOrigin === allowedPreview);
-      if (!isAllowedPreview && !isAllowedDesktopCloudFrameUrl(details.url, cloudOrigins)) {
-        details.preventDefault();
-      }
-    } catch {
-      details.preventDefault();
+    if (details.url === "about:blank") return;
+    const initiatorOrigin = details.initiator?.origin;
+    const allowedPreview = params.getAllowedPreviewOrigin();
+    if (allowedPreview && URL.parse(details.url)?.origin === allowedPreview &&
+        !isDesktopCloudDocumentOrigin(initiatorOrigin, cloudOrigins)) {
+      return;
     }
-  });
+    if (!isAllowedDesktopCloudRequest({
+      url: details.url,
+      resourceType: "subFrame",
+      method: "GET",
+      initiatorOrigin,
+      workbenchOrigin: WORKBENCH_ORIGIN,
+      config: cloudOrigins,
+    })) details.preventDefault();
+  };
+  win.webContents.on("will-frame-navigate", guardFrameNavigation);
+  win.webContents.on("will-redirect", guardFrameNavigation);
 
   return win;
 }

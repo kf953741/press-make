@@ -14,6 +14,7 @@ import {
   CLOUD_API_ROUTES,
   CLOUD_REPORT_REASONS,
   escapeHtmlText,
+  isAllowedDesktopCloudCoverUrl,
   isSafeCloudAvatarUrl,
   normalizeCloudFeedSort,
   type CloudCommunityReleaseCard,
@@ -317,7 +318,7 @@ export function renderCommunitySquareHtml(params: {
       .map((item) => {
         const playHref = CLOUD_API_ROUTES.portalPlay(item.releaseId);
         const engineLabel = item.engineId === "three-3d" ? "3D" : "2D";
-        const coverHtml = item.coverUrl
+        const coverHtml = item.coverUrl && isAllowedDesktopCloudCoverUrl(item.coverUrl, origins)
           ? `<img src="${escapeHtmlText(item.coverUrl)}" alt="${escapeHtmlText(item.title)}" loading="lazy" />`
           : `<div class="pm-cover-fallback">${escapeHtmlText(item.engineId === "three-3d" ? "3D Web Game" : "2D Web Game")}</div>`;
         const avatarUrl = item.authorAvatarUrl ?? item.author.avatarUrl;
