@@ -1938,16 +1938,22 @@ describe("PressMake Cloud Service (Worker 2A) end-to-end integration", () => {
       "https://avatars.githubusercontent.com",
     );
     const galleryHtml = await galleryResp.text();
-    expect(galleryHtml).toContain("最新发布");
+    expect(galleryHtml).toContain("最新");
     expect(galleryHtml).toContain("最多浏览");
     expect(galleryHtml).toContain("最多点赞");
-    expect(galleryHtml).toContain("不限时间");
+    expect(galleryHtml).toContain("全部时间");
     expect(galleryHtml).toContain("本周");
     expect(galleryHtml).toContain("本月");
-    expect(galleryHtml).toContain("游戏或创作者");
-    expect(galleryHtml).toContain("我的游戏");
+    expect(galleryHtml).toContain("全部类型");
+    expect(galleryHtml).toContain("搜索作品或创作者");
+    expect(galleryHtml).toContain("登录");
     expect(galleryHtml).toContain("grid-template-columns:repeat(4,minmax(0,1fr))");
-    expect(galleryHtml).toContain("pm-card-tooltip");
+    expect(galleryHtml).toContain("--c-bg:#0B0C0F");
+    expect(galleryHtml).toContain("pm-art-hover");
+    expect(galleryHtml).toContain("pm-play-glass");
+    expect(galleryHtml).not.toContain("pm-engine-badge");
+    expect(galleryHtml).not.toContain("pm-filter-bar");
+    expect(galleryHtml).not.toContain("#7c3aed");
     expect(galleryHtml).toContain("&lt;script&gt;alert(1)&lt;/script&gt;");
     expect(galleryHtml).not.toContain("<script>alert(1)</script>");
     expect(galleryHtml).not.toContain("Alice Private Prototype");
@@ -1968,6 +1974,12 @@ describe("PressMake Cloud Service (Worker 2A) end-to-end integration", () => {
     expect(mineWebAuthedHtml).toContain("Alice Private Prototype");
     expect(mineWebAuthedHtml).toContain("Neon Sky Dash");
     expect(mineWebAuthedHtml).not.toContain("Orbital Drift 3D");
+    expect(mineWebAuthedHtml).toContain('id="pm-acct-pop"');
+    expect(mineWebAuthedHtml).toContain("我的发布");
+    expect(mineWebAuthedHtml).toContain("全部社区作品");
+    expect(mineWebAuthedHtml).toContain("退出登录");
+    expect(mineWebAuthedHtml).toContain("仅看我的发布");
+    expect(mineWebAuthedHtml).not.toContain("#7c3aed");
   });
 
   it("enforces atomic idempotent like/unlike, 30-min anti-spam view deduplication, salted hashes, and engagement rate limits", async () => {
@@ -2245,6 +2257,10 @@ describe("PressMake Cloud Service (Worker 2A) end-to-end integration", () => {
       expect(playHtml).toContain(`data-like-release-id="${pubGame.releaseId}"`);
       expect(playHtml).toContain("data-play-view-count");
       expect(playHtml).toContain("data-open-report");
+      expect(playHtml).toContain("pm-play-nav");
+      expect(playHtml).toContain("pm-cinema-stage");
+      expect(playHtml).toContain('id="pm-report-modal"');
+      expect(playHtml.match(/<script\b(?![^>]*\bsrc=)/gi)).toBeNull();
     }
 
     // 4. Sandbox `g-{id}` maintains `frame-ancestors PORTAL pressmake:` + `CORP: same-origin`

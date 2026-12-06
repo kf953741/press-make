@@ -46,14 +46,91 @@ export const PORTAL_CLIENT_JS = `(function () {
       text = target ? (target.textContent || "").trim() : "";
     }
     if (!text || !navigator.clipboard) return;
-    var original = btn.textContent;
+    var labelEl = qs("[data-copy-label]", btn) || btn;
+    var original = labelEl.textContent;
     navigator.clipboard.writeText(text).then(function () {
-      btn.textContent = "已复制!";
-      setTimeout(function () { btn.textContent = original; }, 1600);
+      labelEl.textContent = "已复制 \\u2713";
+      showToast("已复制链接", false);
+      setTimeout(function () { labelEl.textContent = original; }, 1600);
     }).catch(function () {});
   });
 
-  // 2. Auto-submit time range dropdown on gallery filter bar
+  // 2. Apple frosted-glass popovers (account menu, login popover, ghost filter dropdowns)
+  function closeAllPopovers(exceptId) {
+    qsa("[data-popover-toggle]").forEach(function (trigger) {
+      var id = trigger.getAttribute("data-popover-toggle");
+      if (!id || id === exceptId) return;
+      var panel = document.getElementById(id);
+      if (panel) {
+        panel.hidden = true;
+        panel.style.transform = "";
+      }
+      trigger.setAttribute("aria-expanded", "false");
+    });
+  }
+
+  function clampPopoverToViewport(panel) {
+    if (!panel || panel.hidden) return;
+    panel.style.transform = "";
+    var rect = panel.getBoundingClientRect();
+    var pad = 12;
+    var shiftX = 0;
+    if (rect.right > window.innerWidth - pad) {
+      shiftX = (window.innerWidth - pad) - rect.right;
+    } else if (rect.left < pad) {
+      shiftX = pad - rect.left;
+    }
+    if (shiftX !== 0) {
+      panel.style.transform = "translateX(" + Math.round(shiftX) + "px)";
+    }
+  }
+
+  document.addEventListener("click", function (ev) {
+    var trigger = ev.target && ev.target.closest ? ev.target.closest("[data-popover-toggle]") : null;
+    if (trigger) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      var targetId = trigger.getAttribute("data-popover-toggle");
+      var panel = targetId ? document.getElementById(targetId) : null;
+      if (!panel) return;
+      var willOpen = panel.hidden;
+      closeAllPopovers(willOpen ? targetId : null);
+      panel.hidden = !willOpen;
+      trigger.setAttribute("aria-expanded", willOpen ? "true" : "false");
+      if (willOpen) {
+        clampPopoverToViewport(panel);
+      } else {
+        panel.style.transform = "";
+      }
+      return;
+    }
+
+    var insidePopover = ev.target && ev.target.closest ? ev.target.closest(".pm-popover") : null;
+    if (!insidePopover) {
+      closeAllPopovers(null);
+    }
+  });
+
+  document.addEventListener("keydown", function (ev) {
+    if (ev.key === "Escape") {
+      closeAllPopovers(null);
+      var activeSearch = document.activeElement;
+      if (activeSearch && activeSearch.classList && activeSearch.classList.contains("pm-search-input")) {
+        activeSearch.blur();
+      }
+      return;
+    }
+    if ((ev.metaKey || ev.ctrlKey) && ev.key && ev.key.toLowerCase() === "k") {
+      var searchInput = qs(".pm-search-input");
+      if (searchInput) {
+        ev.preventDefault();
+        searchInput.focus();
+        searchInput.select();
+      }
+    }
+  });
+
+  // 3. Auto-submit select elements if present
   qsa("[data-auto-submit='true']").forEach(function (selectEl) {
     selectEl.addEventListener("change", function () {
       var form = selectEl.form || (selectEl.closest ? selectEl.closest("form") : null);
@@ -61,7 +138,7 @@ export const PORTAL_CLIENT_JS = `(function () {
     });
   });
 
-  // 3. Logout button
+  // 4. Logout button
   document.addEventListener("click", function (ev) {
     var logoutBtn = ev.target && ev.target.closest ? ev.target.closest("[data-logout-btn]") : null;
     if (!logoutBtn) return;
@@ -75,7 +152,7 @@ export const PORTAL_CLIENT_JS = `(function () {
       .catch(function () { logoutBtn.disabled = false; });
   });
 
-  // 4. One-click Like / Unlike toggle on gallery cards & /g/{releaseId}
+  // 5. One-click Like / Unlike toggle on gallery cards & /g/{releaseId}
   function applyLikeState(releaseId, liked, count) {
     qsa("[data-like-release-id]").forEach(function (btn) {
       if (btn.getAttribute("data-like-release-id") !== releaseId) return;
@@ -89,7 +166,9 @@ export const PORTAL_CLIENT_JS = `(function () {
       }
       var iconEl = qs(".pm-like-icon", btn);
       var countEl = qs(".pm-like-count", btn);
-      if (iconEl) iconEl.textContent = liked ? "\\u2665" : "\\u2661";
+      if (iconEl && !qs("svg", iconEl)) {
+        iconEl.textContent = liked ? "\\u2665" : "\\u2661";
+      }
       if (countEl) countEl.textContent = String(count);
     });
   }
@@ -122,7 +201,7 @@ export const PORTAL_CLIENT_JS = `(function () {
         if (res.body && res.body.ok && res.body.data) {
           applyLikeState(releaseId, Boolean(res.body.data.liked), Number(res.body.data.likeCount) || 0);
         } else if (res.status === 401) {
-          showToast("请先登录 PressMake Cloud 后再点赞。", true);
+          showToast("请先登录 PressMake 后再点赞。", true);
         } else {
           var errMsg = (res.body && res.body.error && res.body.error.message) || "点赞操作失败，请稍后重试。";
           showToast(errMsg, true);
@@ -136,7 +215,7 @@ export const PORTAL_CLIENT_JS = `(function () {
       });
   });
 
-  // 5. Automatic deduplicated view recording on /g/{releaseId}
+  // 6. Automatic deduplicated view recording on /g/{releaseId}
   var playShell = qs("[data-play-release-id]");
   if (playShell) {
     var playReleaseId = playShell.getAttribute("data-play-release-id");
@@ -172,7 +251,7 @@ export const PORTAL_CLIENT_JS = `(function () {
     }
   }
 
-  // 6. Fullscreen toggle on /g/{releaseId}
+  // 7. Fullscreen toggle on /g/{releaseId}
   var fsBtn = qs("[data-fullscreen-target]");
   if (fsBtn) {
     fsBtn.addEventListener("click", function () {
@@ -184,7 +263,7 @@ export const PORTAL_CLIENT_JS = `(function () {
     });
   }
 
-  // 7. Report modal & submission on /g/{releaseId} (supports auto-open via #report)
+  // 8. Report modal & submission on /g/{releaseId} (supports auto-open via #report)
   var reportModal = document.getElementById("pm-report-modal");
   var openReportBtn = qs("[data-open-report]");
   var closeReportBtn = qs("[data-close-report]");
@@ -258,7 +337,7 @@ export const PORTAL_CLIENT_JS = `(function () {
     });
   }
 
-  // 8. Desktop Sign-In Email OTP flow on /auth/desktop
+  // 9. Desktop Sign-In Email OTP flow on /auth/desktop
   var authRoot = document.getElementById("pm-desktop-auth");
   if (authRoot) {
     var intent = authRoot.getAttribute("data-intent") || "desktop";
