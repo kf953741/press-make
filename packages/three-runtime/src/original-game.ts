@@ -1,5 +1,11 @@
 import * as THREE from "three";
 import {
+  CLEAN_COVER_CAPTURE_EVENTS,
+  CLEAN_COVER_HUD_ATTRIBUTE,
+  CLEAN_COVER_WATCHDOG_MS,
+  notifyCleanCoverToggleHandlers,
+} from "./clean-cover-bridge.js";
+import {
   applyCameraEditablePatch,
   applyObject3dEditablePatch,
   extractCameraEditableState,
@@ -31,7 +37,18 @@ import type {
 } from "./runtime-session.js";
 import { createRuntimeShellInput } from "./runtime-shell-input.js";
 
+export { CLEAN_COVER_CAPTURE_EVENTS };
+
 export type OriginalGamePhase = "menu" | "playing" | "paused" | "upgrade" | "cleared" | "failed";
+
+export interface OriginalGameAudioTelemetry {
+  readonly audioMuted: boolean;
+  readonly audioUnlocked: boolean;
+  readonly audioContextState: AudioContextState | "unavailable" | (string & {});
+  readonly audioCueCount: number;
+  readonly audioPeakDelta: number;
+  readonly audioOutputPeak: number;
+}
 
 export interface OriginalGameTuningSpec {
   readonly key: string;
@@ -244,6 +261,12 @@ export interface OriginalThreeGameOptions<
   ) => boolean | void;
   readonly onTouchAction?: (actionId: string, active: boolean) => void;
   readonly onAudioUnlock?: (audioCtx?: AudioContext) => void;
+  /** Optional 6-field audio telemetry provider (e.g. `() => combatJuice.getAudioTelemetry()`) auto-merged into snapshot `metrics`. */
+  readonly audioTelemetry?: (() => OriginalGameAudioTelemetry | null | undefined) | null;
+  /** Optional callback invoked when `pressmake:capture-clean-cover` hides (`true`) or restores (`false`) HUD chrome. */
+  readonly onCleanCoverToggle?: (hidden: boolean) => void;
+  /** Optional supplier of custom game HUD elements to hide/restore during `pressmake:capture-clean-cover`. */
+  readonly cleanCoverHudElements?: () => readonly (HTMLElement | null | undefined)[];
   readonly getState?: (ctx: OriginalThreeGameContext<TConfig>) => OriginalGameStateContribution | void;
   readonly runSelfTests?: (
     ctx: OriginalThreeGameContext<TConfig>,
@@ -732,6 +755,51 @@ function isNarrowOrTouchViewport(): boolean {
   const narrow = typeof window.innerWidth === "number" && window.innerWidth > 0 && window.innerWidth <= 768;
   const touch = typeof navigator !== "undefined" && typeof navigator.maxTouchPoints === "number" && navigator.maxTouchPoints > 0;
   return narrow || touch;
+}
+
+function isTrustedCleanCoverOrigin(origin: unknown): boolean {
+  if (typeof origin !== "string" || origin.length === 0 || origin === "null") return true;
+  const winOrigin = typeof window !== "undefined" ? window.location?.origin : undefined;
+  if (winOrigin && winOrigin !== "null" && origin === winOrigin) return true;
+  try {
+    const parsed = new URL(origin);
+    if (parsed.protocol === "file:" || parsed.protocol === "app:" || parsed.protocol === "pressmake:") {
+      return true;
+    }
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+    const host = parsed.hostname;
+    return host === "127.0.0.1" || host === "localhost" || host.endsWith(".localhost") || host === "[::1]";
+  } catch {
+    return false;
+  }
+}
+
+interface CleanCoverPostMessageSource {
+  postMessage(message: unknown, targetOrigin: string): void;
+}
+
+function isTrustedCleanCoverSource(source: unknown): source is CleanCoverPostMessageSource {
+  if (!source || typeof (source as { postMessage?: unknown }).postMessage !== "function") return false;
+  if (typeof window === "undefined") return false;
+  return (
+    source === window.parent ||
+    source === window.top ||
+    source === window.opener ||
+    source === window
+  );
+}
+
+function scheduleCleanCoverFrame(callback: () => void): () => void {
+  if (typeof globalThis.requestAnimationFrame === "function") {
+    const id = globalThis.requestAnimationFrame(() => callback());
+    return () => {
+      if (typeof globalThis.cancelAnimationFrame === "function") {
+        globalThis.cancelAnimationFrame(id);
+      }
+    };
+  }
+  const timer = setTimeout(callback, 0);
+  return () => clearTimeout(timer);
 }
 
 /**
@@ -1249,6 +1317,175 @@ export function createOriginalThreeGame<
     }
   };
 
+  const mountCleanCoverListener = (): void => {
+    if (typeof window === "undefined" || typeof window.addEventListener !== "function") return;
+
+    const savedStyles = new Map<HTMLElement, { visibility: string; display: string }>();
+    let hidden = false;
+    let captureSeq = 0;
+    let cancelPendingFrame: (() => void) | null = null;
+    let watchdogTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const clearPending = (): void => {
+      if (cancelPendingFrame) {
+        cancelPendingFrame();
+        cancelPendingFrame = null;
+      }
+      if (watchdogTimer !== null) {
+        clearTimeout(watchdogTimer);
+        watchdogTimer = null;
+      }
+    };
+
+    const collectHudElements = (): HTMLElement[] => {
+      const unique = new Set<HTMLElement>();
+      if (hudRoot) unique.add(hudRoot);
+      if (typeof options.cleanCoverHudElements === "function") {
+        try {
+          const custom = options.cleanCoverHudElements();
+          if (Array.isArray(custom)) {
+            for (const el of custom) {
+              if (el && typeof el === "object" && "style" in el) unique.add(el);
+            }
+          }
+        } catch {
+          // Ignore custom element collector errors during capture
+        }
+      }
+      if (container && typeof container.querySelectorAll === "function") {
+        try {
+          const marked = container.querySelectorAll(`[${CLEAN_COVER_HUD_ATTRIBUTE}="true"]`);
+          for (let i = 0; i < marked.length; i++) {
+            const el = marked[i] as HTMLElement | undefined;
+            if (el && typeof el === "object" && "style" in el) unique.add(el);
+          }
+        } catch {
+          // Ignore partial DOM mock querySelectorAll errors
+        }
+      }
+      return [...unique];
+    };
+
+    const restoreCleanCover = (): void => {
+      captureSeq += 1;
+      clearPending();
+      for (const [el, prev] of savedStyles) {
+        try {
+          el.style.visibility = prev.visibility;
+          el.style.display = prev.display;
+        } catch {
+          // Ignore detached or partial DOM elements
+        }
+      }
+      savedStyles.clear();
+      if (hidden) {
+        hidden = false;
+        notifyCleanCoverToggleHandlers(container, false);
+        try {
+          options.onCleanCoverToggle?.(false);
+        } catch {
+          // Never prevent restore completion
+        }
+      }
+    };
+
+    const hideCleanCover = (): void => {
+      const elements = collectHudElements();
+      for (const el of elements) {
+        if (!savedStyles.has(el)) {
+          savedStyles.set(el, {
+            visibility: el.style?.visibility ?? "",
+            display: el.style?.display ?? "",
+          });
+        }
+        try {
+          el.style.visibility = "hidden";
+          el.style.display = "none";
+        } catch {
+          // Ignore read-only style mocks
+        }
+      }
+      if (!hidden) {
+        hidden = true;
+        notifyCleanCoverToggleHandlers(container, true);
+        try {
+          options.onCleanCoverToggle?.(true);
+        } catch {
+          // Never block capture handshake if callback throws
+        }
+      } else {
+        notifyCleanCoverToggleHandlers(container, true);
+      }
+    };
+
+    const onCleanCoverMessage = (event: MessageEvent): void => {
+      if (disposed) return;
+      const data = event?.data;
+      if (!data || typeof data !== "object" || Array.isArray(data)) return;
+      const rec = data as Record<string, unknown>;
+      const type = rec.type;
+      if (
+        type !== CLEAN_COVER_CAPTURE_EVENTS.requestHideHud &&
+        type !== CLEAN_COVER_CAPTURE_EVENTS.restoreHud
+      ) {
+        return;
+      }
+      if (!isTrustedCleanCoverOrigin(event.origin)) return;
+
+      if (type === CLEAN_COVER_CAPTURE_EVENTS.restoreHud) {
+        if (event.source != null && !isTrustedCleanCoverSource(event.source)) return;
+        restoreCleanCover();
+        return;
+      }
+
+      const requestId = typeof rec.requestId === "string" ? rec.requestId.trim() : "";
+      if (!requestId) return;
+      if (!isTrustedCleanCoverSource(event.source)) return;
+
+      const replySource = event.source;
+      const replyOrigin =
+        typeof event.origin === "string" && event.origin.length > 0 && event.origin !== "null"
+          ? event.origin
+          : "*";
+
+      captureSeq += 1;
+      const seq = captureSeq;
+      clearPending();
+      hideCleanCover();
+
+      watchdogTimer = setTimeout(() => {
+        watchdogTimer = null;
+        if (hidden) restoreCleanCover();
+      }, CLEAN_COVER_WATCHDOG_MS);
+
+      cancelPendingFrame = scheduleCleanCoverFrame(() => {
+        if (disposed || seq !== captureSeq || !hidden) return;
+        cancelPendingFrame = scheduleCleanCoverFrame(() => {
+          cancelPendingFrame = null;
+          if (disposed || seq !== captureSeq || !hidden) return;
+          try {
+            replySource.postMessage(
+              {
+                type: CLEAN_COVER_CAPTURE_EVENTS.ackHudHidden,
+                requestId,
+                hudHidden: true,
+              },
+              replyOrigin,
+            );
+          } catch {
+            // Ignore closed host window errors; watchdog will restore HUD cleanly
+          }
+        });
+      });
+    };
+
+    window.addEventListener("message", onCleanCoverMessage);
+    domCleanups.push(() => {
+      window.removeEventListener("message", onCleanCoverMessage);
+      restoreCleanCover();
+    });
+  };
+
   // --- Projection, Picking & Snapshot ---
   const collectProjectedEntries = (
     descriptors: readonly OriginalGameObjectDescriptor[] = [],
@@ -1613,6 +1850,29 @@ export function createOriginalThreeGame<
       const rtDiag = options.runtimeSession.getDiagnostics();
       metrics.runtimeCapabilityMode = rtDiag.capabilityMode;
       metrics.runtimeVerificationCoverage = rtDiag.verificationCoverage;
+    }
+    if (typeof options.audioTelemetry === "function") {
+      try {
+        const audioTel = options.audioTelemetry();
+        if (audioTel && typeof audioTel === "object") {
+          if (typeof audioTel.audioMuted === "boolean") metrics.audioMuted = audioTel.audioMuted;
+          if (typeof audioTel.audioUnlocked === "boolean") metrics.audioUnlocked = audioTel.audioUnlocked;
+          if (typeof audioTel.audioContextState === "string" && audioTel.audioContextState.length > 0) {
+            metrics.audioContextState = audioTel.audioContextState;
+          }
+          if (typeof audioTel.audioCueCount === "number" && Number.isFinite(audioTel.audioCueCount)) {
+            metrics.audioCueCount = audioTel.audioCueCount;
+          }
+          if (typeof audioTel.audioPeakDelta === "number" && Number.isFinite(audioTel.audioPeakDelta)) {
+            metrics.audioPeakDelta = audioTel.audioPeakDelta;
+          }
+          if (typeof audioTel.audioOutputPeak === "number" && Number.isFinite(audioTel.audioOutputPeak)) {
+            metrics.audioOutputPeak = audioTel.audioOutputPeak;
+          }
+        }
+      } catch {
+        // Keep snapshots resilient if audio telemetry provider throws
+      }
     }
     if (state?.metrics) {
       for (const [key, val] of Object.entries(state.metrics)) {
@@ -2101,6 +2361,7 @@ export function createOriginalThreeGame<
   try {
     hookHost.__PRESSMAKE__ = installedHook;
     mountHud();
+    mountCleanCoverListener();
     attachAudioGestureListeners();
     options.onInit?.(ctx);
     rng = createSeededRng(seed);

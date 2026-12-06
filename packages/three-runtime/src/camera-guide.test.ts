@@ -398,4 +398,41 @@ describe("top-down / isometric camera", () => {
     expect(top.update({ x: 0, y: 0, z: 0 }, 1 / 60).trauma).toBeGreaterThan(0.4);
     top.dispose();
   });
+
+  it("supports immediate setDistance snapping and reset(target, { distance }) with zero cold-start drift", () => {
+    const camera = new THREE.PerspectiveCamera(50, 16 / 9, 0.1, 400);
+    const top = createTopDownCamera(camera, { distance: 17.5, autoPortraitFraming: false });
+    const origin = { x: 0, y: 0, z: 0 };
+
+    top.reset(origin);
+    expect(top.getTelemetry().distance).toBeCloseTo(17.5, 3);
+
+    // Non-immediate setDistance still smoothly interpolates over frames
+    top.setDistance(22);
+    const lerped = top.update(origin, 1 / 60);
+    expect(lerped.distance).toBeGreaterThan(17.5);
+    expect(lerped.distance).toBeLessThan(21.5);
+
+    // Immediate setDistance snaps camera position & telemetry on the same call with zero drift across next frames
+    top.setDistance(18.8, { immediate: true });
+    expect(top.getTelemetry().distance).toBeCloseTo(18.8, 3);
+    const snapPos = camera.position.clone();
+    for (let i = 0; i < 4; i++) {
+      const tel = top.update(origin, 1 / 60);
+      expect(tel.distance).toBeCloseTo(18.8, 3);
+      expect(camera.position.distanceTo(snapPos)).toBeLessThan(1e-6);
+    }
+
+    // reset(target, { distance }) aligns targetDistance & distance in one deterministic frame
+    top.reset({ x: 4, y: 0, z: -3 }, { distance: 16.2 });
+    expect(top.getTelemetry().distance).toBeCloseTo(16.2, 3);
+    const resetPos = camera.position.clone();
+    for (let i = 0; i < 4; i++) {
+      const tel = top.update({ x: 4, y: 0, z: -3 }, 1 / 60);
+      expect(tel.distance).toBeCloseTo(16.2, 3);
+      expect(camera.position.distanceTo(resetPos)).toBeLessThan(1e-6);
+    }
+
+    top.dispose();
+  });
 });

@@ -153,6 +153,7 @@ export {
   createProceduralTextureSet,
   createVolumetricBeacon,
   createWhirlpoolVortex,
+  mergeStaticProps,
   scatterInstancedOceanProps,
   upgradeStylizedAssetMaterial,
   type InstancedSeaPropsHandle,
@@ -163,7 +164,11 @@ export {
   type KitbashPlacementCluster,
   type KitbashPlacementRecord,
   type KitbashPlacementZone,
+  type MergeStaticPropEntry,
+  type MergeStaticPropsOptions,
+  type MergedStaticPropsResult,
   type ProceduralTextureSet,
+  type StaticPropMergeInput,
   type UpgradeStylizedAssetMaterialOptions,
   type VolumetricBeaconHandle,
   type WhirlpoolVortexHandle,
@@ -235,6 +240,7 @@ export {
   type ActorHitTriggerOptions,
   type CombatActorFeedbackController,
   type CombatActorFeedbackOptions,
+  type CombatAnalyserNodeLike,
   type CombatAudioContextLike,
   type CombatAudioCueId,
   type CombatAudioNodeLike,
@@ -242,6 +248,7 @@ export {
   type CombatAudioSynth,
   type CombatAudioSynthOptions,
   type CombatAudioSynthStats,
+  type CombatAudioTelemetry,
   type CombatBiquadFilterLike,
   type CombatBufferSourceLike,
   type CombatCameraShake,
@@ -266,6 +273,35 @@ export {
   type CombatTriggerHitOptions,
   type EmitImpactVfxOptions,
 } from "./combat-juice.js";
+
+export {
+  createGroundSkillIndicators,
+  type GroundCircleIndicatorOptions,
+  type GroundClickRippleOptions,
+  type GroundConeIndicatorOptions,
+  type GroundIndicatorVec3Like,
+  type GroundLineIndicatorOptions,
+  type GroundRangeRingOptions,
+  type GroundRangeRingState,
+  type GroundSkillIndicatorsHandle,
+  type GroundSkillIndicatorsOptions,
+  type GroundSkillIndicatorsStats,
+} from "./skill-indicators.js";
+
+export {
+  createWorldHudOverlay,
+  type WorldFloatingTextOptions,
+  type WorldHealthBarEntry,
+  type WorldHealthBarState,
+  type WorldHudFaction,
+  type WorldHudOverlayHandle,
+  type WorldHudOverlayOptions,
+  type WorldHudOverlayStats,
+  type WorldHudStatusTag,
+  type WorldHudTagTone,
+  type WorldHudUpdateOptions,
+  type WorldHudVec3Like,
+} from "./world-hud-overlay.js";
 
 export {
   createStudioIblEnvironment,
@@ -344,6 +380,7 @@ export {
   type CelSkyHandle,
   type CelSkyMood,
   type CelSkyOptions,
+  type WorldLightingPresetId,
   type WorldPresentationAssets,
   type WorldPresentationHandle,
   type WorldPresentationOptions,
@@ -604,7 +641,9 @@ export * from "./capabilities/index.js";
 export * from "./craft/index.js";
 
 export {
+  CLEAN_COVER_CAPTURE_EVENTS,
   createOriginalThreeGame,
+  type OriginalGameAudioTelemetry,
   type OriginalGameConfigInput,
   type OriginalGameNormalizedRect,
   type OriginalGameObjectDescriptor,

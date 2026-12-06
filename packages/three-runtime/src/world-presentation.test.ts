@@ -4,10 +4,12 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { SplineRoadTrack } from "./arcade-car-physics.js";
 import { createCelLightingController, getCelLightingController } from "./cel-material.js";
 import { createWindowFacadeMaterial } from "./facade-material.js";
+import { createThreeGameShell } from "./game-shell.js";
 import { OceanWaveField } from "./ocean-physics.js";
 import { createOceanSurface, sampleRenderedOceanHeight } from "./ocean-surface.js";
 import { createPathSurface } from "./path-surface.js";
-import { createKitbashDressing, upgradeStylizedAssetMaterial } from "./scene-dressing.js";
+import { ARENA_LIGHTING_PRESETS } from "./render-pipeline.js";
+import { createKitbashDressing, mergeStaticProps, upgradeStylizedAssetMaterial } from "./scene-dressing.js";
 import {
   attachPressMakeSceneProbe,
   getActiveSceneProbe,
@@ -392,6 +394,43 @@ describe("Phase 4 World Presentation & Lighting Suite", () => {
       expect(world.getTelemetry().preset).toBe("unbound-neon");
       world.dispose();
     });
+
+    it("supports native arena lightingPreset on WorldPresentation & ThreeGameShell without stacking duplicate light rigs", () => {
+      const { renderer } = createMockRenderer();
+      const scene = new THREE.Scene();
+      const shell = createThreeGameShell({
+        renderer,
+        scene,
+        look: "standard-pbr",
+        lightingPreset: "arena-crisp",
+        registerProbe: false,
+      });
+
+      const preset = ARENA_LIGHTING_PRESETS["arena-crisp"];
+      expect(shell.world.lightingPreset).toBe("arena-crisp");
+      expect(shell.getTelemetry().lightingPreset).toBe("arena-crisp");
+      expect(shell.world.rimLight).not.toBeNull();
+      expect(shell.world.sunLight.intensity).toBeCloseTo(preset.keyIntensity, 5);
+      expect(shell.world.sunLight.castShadow).toBe(true);
+      expect(shell.world.hemiLight.intensity).toBeCloseTo(preset.hemiIntensity, 5);
+      expect(shell.world.rimLight!.intensity).toBeCloseTo(preset.rimIntensity, 5);
+      expect(shell.world.rimLight!.castShadow).toBe(false);
+      expect(shell.world.sky).toBeNull();
+      expect(scene.fog).toBeInstanceOf(THREE.Fog);
+
+      // Exactly 3 lights total (sun key + hemi fill + rim), zero duplicate rig stacking
+      const lightsInScene = scene.children.filter((c) => (c as THREE.Light).isLight);
+      expect(lightsInScene).toHaveLength(3);
+      const shadowLights = lightsInScene.filter((l) => l.castShadow);
+      expect(shadowLights).toHaveLength(1);
+
+      shell.update({ focus: [6, 0, -4] });
+      expect(shell.world.rimLight!.target.position.x).toBeCloseTo(6, 4);
+      expect(shell.world.rimLight!.target.position.z).toBeCloseTo(-4, 4);
+
+      shell.dispose();
+      expect(scene.children.filter((c) => (c as THREE.Light).isLight)).toHaveLength(0);
+    });
   });
 
   describe("createCelSky & GLSL ES 3.00 shader compliance", () => {
@@ -426,6 +465,7 @@ describe("Phase 4 World Presentation & Lighting Suite", () => {
         "./ocean-surface.ts",
         "./path-surface.ts",
         "./terrain-surface.ts",
+        "./skill-indicators.ts",
       ];
       let totalChecked = 0;
       for (const rel of files) {
@@ -1168,6 +1208,63 @@ describe("Phase 4 World Presentation & Lighting Suite", () => {
       expect(customFailed.placements).toHaveLength(0);
       expect(customFailed.instancedMeshes).toHaveLength(0);
       customFailed.dispose();
+    });
+
+    it("batches repeated static props via mergeStaticProps into a single indexed BufferGeometry & Mesh with vertex colors", () => {
+      const scene = new THREE.Scene();
+      const cone = new THREE.ConeGeometry(0.9, 2.4, 7);
+      const nonIndexedTri = new THREE.BoxGeometry(0.6, 0.6, 0.6).toNonIndexed();
+      const meshProp = new THREE.Mesh(new THREE.CylinderGeometry(0.25, 0.35, 1.4, 6), new THREE.MeshStandardMaterial());
+      meshProp.position.set(5, 0.7, -3);
+      meshProp.updateMatrixWorld(true);
+
+      const foliageMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.85 });
+      const entries = [
+        ...Array.from({ length: 16 }, (_, idx) => ({
+          geometry: cone,
+          position: [idx * 2 - 16, 1.2, (idx % 2 === 0 ? -1 : 1) * 9] as const,
+          rotation: [0, idx * 0.4, 0] as const,
+          scale: idx % 3 === 0 ? [-1, 1, 1] as const : 1 + (idx % 3) * 0.15,
+          color: idx % 2 === 0 ? 0x2d6a4f : 0x40916c,
+        })),
+        { geometry: nonIndexedTri, position: [0, 0.3, 4] as const, color: 0x52b788 },
+        meshProp,
+      ];
+
+      const merged = mergeStaticProps(entries, {
+        material: foliageMat,
+        scene,
+        name: "MergedArenaFoliage",
+        castShadow: true,
+        receiveShadow: true,
+        disposeInputs: true,
+      });
+
+      expect(merged.mergedCount).toBe(18);
+      expect(merged.mesh).not.toBeNull();
+      expect(merged.mesh!.name).toBe("MergedArenaFoliage");
+      expect(merged.geometry.type).toBe("BufferGeometry");
+      expect(merged.geometry.index).not.toBeNull();
+      expect(merged.geometry.getAttribute("position").count).toBe(merged.vertexCount);
+      expect(merged.geometry.getAttribute("normal")).toBeDefined();
+      expect(merged.geometry.getAttribute("uv")).toBeDefined();
+      expect(merged.geometry.getAttribute("color")).toBeDefined();
+      expect(merged.hasVertexColors).toBe(true);
+      expect(foliageMat.vertexColors).toBe(true);
+      expect(merged.triangleCount).toBeGreaterThan(200);
+      expect(scene.children).toContain(merged.mesh);
+
+      // Empty input returns safe empty result without throwing
+      const empty = mergeStaticProps([]);
+      expect(empty.mergedCount).toBe(0);
+      expect(empty.mesh).toBeNull();
+      empty.dispose();
+
+      merged.dispose();
+      merged.dispose();
+      expect(scene.children).not.toContain(merged.mesh);
+      foliageMat.dispose();
+      (meshProp.material as THREE.Material).dispose();
     });
   });
 });

@@ -28,6 +28,7 @@ function createMockCombatAudioContext(initialState: AudioContextState = "running
   let currentTime = 1.0;
   let createdNodes = 0;
   let disconnectedNodes = 0;
+  let mockOutputPeak = 0;
   const activeSources: Array<{ onended: (() => void) | null; stopped: boolean }> = [];
 
   const makeParam = (initial = 0) => ({
@@ -124,12 +125,25 @@ function createMockCombatAudioContext(initialState: AudioContextState = "running
     createDynamicsCompressor() {
       return makeNode();
     },
+    createAnalyser() {
+      return {
+        ...makeNode(),
+        fftSize: 256,
+        getFloatTimeDomainData(array: Float32Array<ArrayBuffer>) {
+          array.fill(0);
+          if (array.length > 0) array[0] = mockOutputPeak;
+        },
+      };
+    },
   };
 
   return {
     ctx,
     advanceTime(sec: number) {
       currentTime += sec;
+    },
+    setOutputPeak(peak: number) {
+      mockOutputPeak = peak;
     },
     finishAllSources() {
       for (const src of activeSources.splice(0)) {
@@ -445,6 +459,63 @@ describe("3D Combat Juice & Arena Lighting Pack (@pressmake/three-runtime)", () 
       mock.finishAllSources();
       expect(synth.getStats().activeVoiceCount).toBe(0);
       synth.dispose();
+      const counts = mock.getNodeCounts();
+      expect(counts.createdNodes).toBeGreaterThan(0);
+      expect(counts.disconnectedNodes).toBe(counts.createdNodes);
+    });
+
+    it("exposes 6-field quality-gate audio telemetry via AnalyserNode on both createCombatAudioSynth and createCombatJuicePack", async () => {
+      const mock = createMockCombatAudioContext("suspended");
+      const pack = createCombatJuicePack({
+        seed: 99,
+        audio: { audioContextFactory: () => mock.ctx },
+      });
+
+      // Before unlock: unavailable & zero output
+      expect(pack.getAudioTelemetry()).toEqual({
+        audioMuted: false,
+        audioUnlocked: false,
+        audioContextState: "unavailable",
+        audioCueCount: 0,
+        audioPeakDelta: 0,
+        audioOutputPeak: 0,
+      });
+
+      pack.unlockAudio();
+      await Promise.resolve();
+      // Baseline silent sample after unlock
+      const idleTel = pack.getAudioTelemetry();
+      expect(idleTel.audioUnlocked).toBe(true);
+      expect(idleTel.audioContextState).toBe("running");
+      expect(idleTel.audioPeakDelta).toBe(0);
+
+      // Trigger combat hit with active analyser waveform output
+      mock.advanceTime(0.2);
+      pack.triggerHit({ position: [0, 1, 0] });
+      mock.setOutputPeak(0.48);
+      const activeTel = pack.getAudioTelemetry();
+      expect(activeTel).toEqual({
+        audioMuted: false,
+        audioUnlocked: true,
+        audioContextState: "running",
+        audioCueCount: 1,
+        audioPeakDelta: 0.48,
+        audioOutputPeak: 0.48,
+      });
+
+      // Muted zeroes audioOutputPeak and marks audioMuted=true
+      pack.setMuted(true);
+      expect(pack.getAudioTelemetry().audioMuted).toBe(true);
+      expect(pack.getAudioTelemetry().audioOutputPeak).toBe(0);
+      pack.setMuted(false);
+
+      // Reset clears counters & peak tracking
+      pack.reset();
+      expect(pack.getAudioTelemetry().audioCueCount).toBe(0);
+      expect(pack.getAudioTelemetry().audioPeakDelta).toBe(0);
+
+      mock.finishAllSources();
+      pack.dispose();
       const counts = mock.getNodeCounts();
       expect(counts.createdNodes).toBeGreaterThan(0);
       expect(counts.disconnectedNodes).toBe(counts.createdNodes);

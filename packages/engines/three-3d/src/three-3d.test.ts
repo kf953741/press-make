@@ -34,10 +34,12 @@ describe("@pressmake/engine-three-3d — Skyward Drift scaffold, constrained Thr
       'import { createKitbashDressing } from "@pressmake/three-runtime/capabilities/world-dressing";',
       'import { collectObjectMaterials } from "@pressmake/three-runtime/editable-props";',
       'import { mountSeatedDriver } from "@pressmake/three-runtime/hero-presentation";',
-      'import { createVolumetricBeacon, createKitbashDressing as legacyDressing } from "@pressmake/three-runtime/scene-dressing";',
+      'import { createVolumetricBeacon, createKitbashDressing as legacyDressing, mergeStaticProps } from "@pressmake/three-runtime/scene-dressing";',
       'import { createCombatJuicePack } from "@pressmake/three-runtime/combat-juice";',
+      'import { createGroundSkillIndicators } from "@pressmake/three-runtime/skill-indicators";',
+      'import { createWorldHudOverlay } from "@pressmake/three-runtime/world-hud-overlay";',
       'import { createArenaLightingRig, createContactShadowPool } from "@pressmake/three-runtime/render-pipeline";',
-      'console.log(RuntimeSession, createDrivingPhysicsCapability, createSurfaceSculptPaintCapability, createMechanismGraphCapability, capabilities, createCraftMaterial, createKitbashDressing === legacyDressing, collectObjectMaterials, mountSeatedDriver, createVolumetricBeacon, createCombatJuicePack, createArenaLightingRig, createContactShadowPool);',
+      'console.log(RuntimeSession, createDrivingPhysicsCapability, createSurfaceSculptPaintCapability, createMechanismGraphCapability, capabilities, createCraftMaterial, createKitbashDressing === legacyDressing, collectObjectMaterials, mountSeatedDriver, createVolumetricBeacon, mergeStaticProps, createCombatJuicePack, createGroundSkillIndicators, createWorldHudOverlay, createArenaLightingRig, createContactShadowPool);',
     ].join("\n"));
     const validated = await engine.validate(ws, { timeoutMs: 30_000 });
     expect(validated.ok, JSON.stringify(validated.issues)).toBe(true);
@@ -49,6 +51,9 @@ describe("@pressmake/engine-three-3d — Skyward Drift scaffold, constrained Thr
     expect(js).toContain("cap.rule-puzzle.mechanism-graph");
     expect(js).toContain("PressMakeCraft_");
     expect(js).toContain("PressMakeCombatImpactRings");
+    expect(js).toContain("PressMakeGroundSkillIndicators");
+    expect(js).toContain("pm-world-hud-overlay");
+    expect(js).toContain("PressMakeMergedStaticProps");
     expect(js).toContain("PressMakeArenaKeyLight");
     expect(js).not.toMatch(/require\(["'](?:node:|@pressmake\/)/);
     expect(js).not.toMatch(/(?:from|import\s*\()\s*["'](?:node:|@pressmake\/)/);

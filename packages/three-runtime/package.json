@@ -75,6 +75,14 @@
       "types": "./dist/combat-juice.d.ts",
       "import": "./dist/combat-juice.js"
     },
+    "./skill-indicators": {
+      "types": "./dist/skill-indicators.d.ts",
+      "import": "./dist/skill-indicators.js"
+    },
+    "./world-hud-overlay": {
+      "types": "./dist/world-hud-overlay.d.ts",
+      "import": "./dist/world-hud-overlay.js"
+    },
     "./studio-ibl": {
       "types": "./dist/studio-ibl.d.ts",
       "import": "./dist/studio-ibl.js"
