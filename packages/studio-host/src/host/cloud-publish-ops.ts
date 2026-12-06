@@ -31,28 +31,49 @@ function isSupportedCloudServingProfile(
   return (CLOUD_PHASE1_SUPPORTED_SERVING_PROFILES as readonly string[]).includes(profile);
 }
 
-async function resolveOptionalProjectCoverPath(
+export const CLOUD_COVER_CANDIDATE_FILENAMES = [
+  "cloud-cover.webp",
+  "cloud-cover.png",
+  "cloud-cover.jpg",
+  "cover.png",
+] as const;
+
+export async function resolveOptionalProjectCoverPath(
   canonicalWorkspaceDir: string,
 ): Promise<string | undefined> {
   const metaDir = path.join(canonicalWorkspaceDir, META_DIR_NAME);
-  const coverPath = path.join(metaDir, "cover.png");
+  let canonicalMetaDir: string;
   try {
+    const realWorkspaceDir = await realpath(canonicalWorkspaceDir);
     await assertNoSymlinkPath(metaDir, { leaf: "directory" });
-    await assertNoSymlinkPath(coverPath, { leaf: "file" });
-    const st = await lstat(coverPath);
-    if (!st.isFile() || st.size <= 0 || st.size > CLOUD_LIMITS.maxCoverBytes) {
+    canonicalMetaDir = await realpath(metaDir);
+    const relMeta = path.relative(realWorkspaceDir, canonicalMetaDir);
+    if (!relMeta || relMeta.startsWith("..") || path.isAbsolute(relMeta)) {
       return undefined;
     }
-    const canonicalMetaDir = await realpath(metaDir);
-    const canonicalCover = await realpath(coverPath);
-    const rel = path.relative(canonicalMetaDir, canonicalCover);
-    if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) {
-      return undefined;
-    }
-    return canonicalCover;
   } catch {
     return undefined;
   }
+
+  for (const filename of CLOUD_COVER_CANDIDATE_FILENAMES) {
+    const coverPath = path.join(canonicalMetaDir, filename);
+    try {
+      await assertNoSymlinkPath(coverPath, { leaf: "file" });
+      const st = await lstat(coverPath);
+      if (!st.isFile() || st.size <= 0 || st.size > CLOUD_LIMITS.maxCoverBytes) {
+        continue;
+      }
+      const canonicalCover = await realpath(coverPath);
+      const rel = path.relative(canonicalMetaDir, canonicalCover);
+      if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) {
+        continue;
+      }
+      return canonicalCover;
+    } catch {
+      // Try next cover candidate
+    }
+  }
+  return undefined;
 }
 
 /**

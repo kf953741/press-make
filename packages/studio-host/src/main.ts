@@ -13,8 +13,10 @@ export * from "./deploy/index.js";
 export {
   PressMakeCloudApiError,
   PressMakeCloudClient,
+  downloadAndVerifyRemixFile,
   exchangeDesktopAuthCode,
   fetchCloudCommunityFeed,
+  fetchCloudRemixBundle,
   inspectAndValidateCoverFile,
   listMyReleases,
   logoutCloudSession,
@@ -22,6 +24,7 @@ export {
   publishArtifactToPressMakeCloud,
   recordCloudReleaseView,
   renderCloudPlayQrSvg,
+  resolveCloudProject,
   resolvePressMakeCloudPortalOrigin,
   toggleCloudReleaseLike,
   unpublishRelease,
@@ -29,8 +32,12 @@ export {
   verifySession,
 } from "./deploy/pressmake-cloud.js";
 export type {
+  DownloadAndVerifyRemixFileParams,
+  DownloadedRemixFile,
   FetchCloudCommunityFeedParams,
+  FetchCloudRemixBundleParams,
   RecordCloudReleaseViewParams,
+  ResolveCloudProjectParams,
   ToggleCloudReleaseLikeParams,
 } from "./deploy/pressmake-cloud.js";
 export type {

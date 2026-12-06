@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import os from "node:os";
@@ -19,11 +19,17 @@ import {
   isAllowedDesktopCloudSubresourceUrl,
   resolveDesktopCloudOriginConfigFromEnv,
   type CloudAccountQuotaSnapshot,
+  type CloudDesktopImportRemixProjectResult,
   type CloudDesktopPortalOriginInfo,
+  type CloudDesktopPublishResult,
+  type CloudDesktopSaveCoverResult,
   type CloudFeedResponse,
   type CloudLocalReleaseReceipt,
+  type CloudProjectResolveResponse,
   type CloudPublishedRelease,
   type CloudRecordViewResponse,
+  type CloudRemixBundleManifest,
+  type CloudRemixImportProgressEvent,
   type CloudToggleLikeResponse,
   type CloudUploadProgressEvent,
   type CloudUserProfile,
@@ -119,6 +125,24 @@ function makeValidCoverPng(width = 320, height = 180): Buffer {
   const rgba = new Uint8Array(width * height * 4);
   rgba.fill(160);
   return encodePngRgba({ width, height, rgba });
+}
+
+function makeValidCoverWebp(width = 1280, height = 720): Buffer {
+  const buf = Buffer.alloc(30);
+  buf.write("RIFF", 0, "ascii");
+  buf.writeUInt32LE(22, 4);
+  buf.write("WEBP", 8, "ascii");
+  buf.write("VP8X", 12, "ascii");
+  buf.writeUInt32LE(10, 16);
+  const wMinus1 = width - 1;
+  const hMinus1 = height - 1;
+  buf[24] = wMinus1 & 0xff;
+  buf[25] = (wMinus1 >> 8) & 0xff;
+  buf[26] = (wMinus1 >> 16) & 0xff;
+  buf[27] = hMinus1 & 0xff;
+  buf[28] = (hMinus1 >> 8) & 0xff;
+  buf[29] = (hMinus1 >> 16) & 0xff;
+  return buf;
 }
 
 async function readBodyBuffer(req: IncomingMessage): Promise<Buffer> {
@@ -1190,5 +1214,609 @@ describe("Desktop CloudAuthManager & CloudPublish IPC", () => {
     expect(requestAllowed(`${sandbox}/%61pi/v1/health`, sandbox, "xhr")).toBe(false);
     expect(requestAllowed(`${portal}/api/v1/feed`, WORKBENCH_ORIGIN)).toBe(false);
     expect(requestAllowed(`${embed}&embed=0`, WORKBENCH_ORIGIN)).toBe(false);
+  });
+
+  it("handles Phase 2 IPC channels (saveCloudCover, resolveProject, fetchRemixBundle, importRemixProject), attribution auto-carry, and allowRemix updates", async () => {
+    const userDataDir = await makeTempDir("pm-cloud-p2-userdata-");
+    const managedRoot = path.join(userDataDir, "managed-projects");
+    const activeWsDir = path.join(managedRoot, "active-project");
+    const filesDir = await makeTempDir("pm-cloud-p2-files-");
+    await mkdir(path.join(activeWsDir, ".pressmake"), { recursive: true });
+    getAppPathMock.mockReturnValue(userDataDir);
+
+    const accessToken = "pm_phase2_ipc_bearer_secret_776655443322";
+    const sourceReleaseId = "relsrc0123456789";
+    const newReleaseId = "relnew0123456789";
+    const htmlBuf = Buffer.from("<!doctype html><html><body><p>Remixable</p></body></html>");
+    const jsBuf = Buffer.from("console.log('remix');\n");
+    await writeFile(path.join(filesDir, "index.html"), htmlBuf);
+    await writeFile(path.join(filesDir, "game.js"), jsBuf);
+
+    let capturedPublishMetadata: Record<string, unknown> | null = null;
+    let capturedPatch: Record<string, unknown> | null = null;
+
+    const server = http.createServer((req, res) => {
+      void (async () => {
+        const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+        const url = new URL(req.url ?? "/", origin);
+
+        if (req.method === "GET" && url.pathname === CLOUD_API_ROUTES.projectDetail("neon-harbor")) {
+          sendJson(
+            res,
+            200,
+            cloudOk({
+              available: true,
+              project: {
+                slug: "neon-harbor",
+                projectKey: "proj-harbor",
+                projectUrl: `${origin}/p/neon-harbor`,
+                latestReleaseId: sourceReleaseId,
+                latestRevisionNumber: 3,
+                releaseCount: 3,
+                status: "active",
+                visibility: "public",
+                totalViewCount: 420,
+                totalLikeCount: 55,
+                createdAt: "2026-12-01T00:00:00.000Z",
+                updatedAt: "2026-12-06T12:00:00.000Z",
+              },
+              release: {
+                releaseId: sourceReleaseId,
+                title: "Neon Harbor",
+                description: "Harbor puzzle",
+                tags: ["puzzle"],
+                engineId: "phaser-2d",
+                servingProfile: "standard-static",
+                visibility: "public",
+                status: "active",
+                entry: "index.html",
+                totalBytes: htmlBuf.byteLength + jsBuf.byteLength,
+                fileCount: 2,
+                artifactDigestHex: "a".repeat(64),
+                requiresWasmEval: false,
+                playUrl: `${origin}/g/${sourceReleaseId}`,
+                sandboxOrigin: `http://g-${sourceReleaseId}.localhost`,
+                projectSlug: "neon-harbor",
+                projectUrl: `${origin}/p/neon-harbor`,
+                allowRemix: true,
+                author: { id: SAMPLE_USER.id, handle: "harbormaker", displayName: "Harbor Maker" },
+                publishedAt: "2026-12-06T12:00:00.000Z",
+                updatedAt: "2026-12-06T12:00:00.000Z",
+              },
+              iframe: {
+                src: `http://g-${sourceReleaseId}.localhost/index.html`,
+                sandbox: "allow-scripts allow-same-origin",
+                allow: "fullscreen; autoplay; gamepad",
+                referrerpolicy: "no-referrer",
+                title: "Neon Harbor",
+                loading: "eager",
+              },
+              noindex: false,
+              reportEndpoint: CLOUD_API_ROUTES.releaseReport(sourceReleaseId),
+              remixEndpoint: CLOUD_API_ROUTES.releaseRemixBundle(sourceReleaseId),
+            }),
+          );
+          return;
+        }
+
+        if (req.method === "GET" && url.pathname === CLOUD_API_ROUTES.projectDetail("removed-game")) {
+          sendJson(
+            res,
+            451,
+            cloudOk({
+              available: false,
+              slug: "removed-game",
+              status: "taken_down",
+              message: "Taken down by moderation",
+            }),
+          );
+          return;
+        }
+
+        if (req.method === "GET" && url.pathname === CLOUD_API_ROUTES.releaseRemixBundle(sourceReleaseId)) {
+          const manifest: CloudRemixBundleManifest = {
+            schemaVersion: 1,
+            sourceReleaseId,
+            sourceTitle: "Neon Harbor",
+            sourceDescription: "Harbor puzzle",
+            sourceTags: ["puzzle"],
+            sourceEngineId: "phaser-2d",
+            sourceServingProfile: "standard-static",
+            sourceAuthor: { id: "usr_orig", handle: "harbormaker", displayName: "Harbor Maker" },
+            sourcePlayUrl: `${origin}/g/${sourceReleaseId}`,
+            sourceProjectSlug: "neon-harbor",
+            sourceProjectUrl: `${origin}/p/neon-harbor`,
+            sourcePublishedAt: "2026-12-06T12:00:00.000Z",
+            entry: "index.html",
+            artifactDigestHex: "a".repeat(64),
+            fileCount: 2,
+            totalBytes: htmlBuf.byteLength + jsBuf.byteLength,
+            files: [
+              {
+                path: "index.html",
+                bytes: htmlBuf.byteLength,
+                sha256Hex: sha256(htmlBuf),
+                contentType: "text/html; charset=utf-8",
+                downloadUrl: CLOUD_API_ROUTES.releaseRemixFile(sourceReleaseId, "index.html"),
+              },
+              {
+                path: "game.js",
+                bytes: jsBuf.byteLength,
+                sha256Hex: sha256(jsBuf),
+                contentType: "text/javascript; charset=utf-8",
+                downloadUrl: CLOUD_API_ROUTES.releaseRemixFile(sourceReleaseId, "game.js"),
+              },
+            ],
+            omittedPaths: ["native.wasm"],
+          };
+          sendJson(res, 200, cloudOk(manifest));
+          return;
+        }
+
+        if (req.method === "GET" && url.pathname === CLOUD_API_ROUTES.releaseRemixFile(sourceReleaseId, "index.html")) {
+          res.writeHead(200, {
+            "content-type": "text/html; charset=utf-8",
+            "content-length": String(htmlBuf.byteLength),
+            [CLOUD_UPLOAD_HEADERS.sha256]: sha256(htmlBuf),
+            connection: "close",
+          });
+          res.end(htmlBuf);
+          return;
+        }
+
+        if (req.method === "GET" && url.pathname === CLOUD_API_ROUTES.releaseRemixFile(sourceReleaseId, "game.js")) {
+          res.writeHead(200, {
+            "content-type": "text/javascript; charset=utf-8",
+            "content-length": String(jsBuf.byteLength),
+            [CLOUD_UPLOAD_HEADERS.sha256]: sha256(jsBuf),
+            connection: "close",
+          });
+          res.end(jsBuf);
+          return;
+        }
+
+        if (req.method === "POST" && url.pathname === CLOUD_API_ROUTES.publishSessions) {
+          if (req.headers.authorization !== `Bearer ${accessToken}`) {
+            sendJson(res, 401, cloudFail("UNAUTHORIZED", "Auth required"));
+            return;
+          }
+          const body = JSON.parse((await readBodyBuffer(req)).toString("utf8")) as {
+            manifest: { files: Array<{ path: string; bytes: number; sha256Hex: string; contentType: string }> };
+            metadata: Record<string, unknown>;
+          };
+          capturedPublishMetadata = body.metadata;
+          sendJson(
+            res,
+            201,
+            cloudOk({
+              sessionId: "sess_p2_ipc",
+              releaseId: newReleaseId,
+              expiresAt: "2026-12-06T14:00:00.000Z",
+              uploadFiles: body.manifest.files.map((f) => ({
+                ...f,
+                method: "PUT" as const,
+                uploadUrl: CLOUD_API_ROUTES.publishSessionFile("sess_p2_ipc", f.path),
+              })),
+              commitUrl: CLOUD_API_ROUTES.publishSessionCommit("sess_p2_ipc"),
+              abortUrl: CLOUD_API_ROUTES.publishSessionAbort("sess_p2_ipc"),
+            }),
+          );
+          return;
+        }
+
+        if (req.method === "PUT" && url.pathname.startsWith("/api/v1/publish/sessions/sess_p2_ipc/files/")) {
+          const relPath = url.pathname.slice("/api/v1/publish/sessions/sess_p2_ipc/files/".length);
+          const buf = await readBodyBuffer(req);
+          sendJson(
+            res,
+            200,
+            cloudOk({ path: relPath, bytes: buf.byteLength, sha256Hex: sha256(buf), uploaded: true, uploadedCount: 1, totalCount: 2 }),
+          );
+          return;
+        }
+
+        if (req.method === "POST" && url.pathname === CLOUD_API_ROUTES.publishSessionCommit("sess_p2_ipc")) {
+          sendJson(
+            res,
+            200,
+            cloudOk({
+              releaseId: newReleaseId,
+              title: "Neon Harbor Remix",
+              description: "My remix",
+              tags: ["remix"],
+              engineId: "phaser-2d",
+              servingProfile: "standard-static",
+              visibility: "public",
+              status: "active",
+              entry: "index.html",
+              totalBytes: htmlBuf.byteLength + jsBuf.byteLength,
+              fileCount: 2,
+              artifactDigestHex: "f".repeat(64),
+              requiresWasmEval: false,
+              playUrl: `${origin}/g/${newReleaseId}`,
+              sandboxOrigin: `http://g-${newReleaseId}.localhost`,
+              projectSlug: "neon-harbor-remix",
+              projectUrl: `${origin}/p/neon-harbor-remix`,
+              previousReleaseId: "relprev012345678",
+              allowRemix: true,
+              remixedFromReleaseId: String(capturedPublishMetadata?.remixedFromReleaseId ?? ""),
+              remixedFromTitle: "Neon Harbor",
+              remixedFromAuthorHandle: "harbormaker",
+              author: { id: SAMPLE_USER.id, handle: SAMPLE_USER.handle, displayName: SAMPLE_USER.displayName },
+              publishedAt: "2026-12-06T13:00:00.000Z",
+              updatedAt: "2026-12-06T13:00:00.000Z",
+            }),
+          );
+          return;
+        }
+
+        if (req.method === "PATCH" && url.pathname === CLOUD_API_ROUTES.releaseDetail(newReleaseId)) {
+          capturedPatch = JSON.parse((await readBodyBuffer(req)).toString("utf8")) as Record<string, unknown>;
+          sendJson(
+            res,
+            200,
+            cloudOk({
+              releaseId: newReleaseId,
+              title: "Neon Harbor Remix",
+              description: "My remix",
+              tags: ["remix"],
+              engineId: "phaser-2d",
+              servingProfile: "standard-static",
+              visibility: "public",
+              status: "active",
+              entry: "index.html",
+              totalBytes: htmlBuf.byteLength + jsBuf.byteLength,
+              fileCount: 2,
+              artifactDigestHex: "f".repeat(64),
+              requiresWasmEval: false,
+              playUrl: `${origin}/g/${newReleaseId}`,
+              sandboxOrigin: `http://g-${newReleaseId}.localhost`,
+              projectSlug: "neon-harbor-remix",
+              projectUrl: `${origin}/p/neon-harbor-remix`,
+              allowRemix: Boolean(capturedPatch.allowRemix),
+              author: { id: SAMPLE_USER.id, handle: SAMPLE_USER.handle, displayName: SAMPLE_USER.displayName },
+              publishedAt: "2026-12-06T13:00:00.000Z",
+              updatedAt: "2026-12-06T13:10:00.000Z",
+            }),
+          );
+          return;
+        }
+
+        sendJson(res, 404, cloudFail("INVALID_REQUEST", `Unexpected ${req.method} ${url.pathname}`));
+      })();
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+    activeServers.push(server);
+    const portalOrigin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+    const projectSessionId = "33333333-3333-4333-8333-333333333333";
+    let openedWorkspaceDir = activeWsDir;
+    let openedProjectId = "proj-p2-active";
+
+    const remixProgressEvents: CloudRemixImportProgressEvent[] = [];
+    const frame = { url: `${WORKBENCH_ORIGIN}/index.html` };
+    const sender = Object.assign(new EventEmitter(), {
+      mainFrame: frame,
+      isDestroyed: () => false,
+      send: vi.fn((channel: string, payload: unknown) => {
+        if (channel === CLOUD_IPC_CHANNELS.remixProgressPush) {
+          remixProgressEvents.push(payload as CloudRemixImportProgressEvent);
+        }
+      }),
+    });
+
+    const workerCall = vi.fn(async (method: string, params: unknown) => {
+      if (method === "openProject") {
+        const p = params as { projectDir: string };
+        openedWorkspaceDir = p.projectDir;
+        try {
+          const pj = JSON.parse(
+            await readFile(path.join(p.projectDir, ".pressmake", "project.json"), "utf8"),
+          ) as { projectId: string; name: string };
+          openedProjectId = pj.projectId;
+        } catch {
+          // keep default for mock activeWsDir
+        }
+        return {
+          project: {
+            projectId: openedProjectId,
+            name: "Neon Harbor Remix",
+            engineId: "phaser-2d",
+            skeletonId: "blank",
+            createdAt: "2026-12-06T12:00:00.000Z",
+          },
+          projectSessionId,
+          workspaceDir: openedWorkspaceDir,
+          pointers: { previewRev: 1, publishedRev: null },
+          revisions: [],
+          bootstrapState: "ready",
+        };
+      }
+      if (method === "prepareSealedArtifactForCloudPublish") {
+        const prepared: PrepareSealedArtifactForCloudPublishResult = {
+          revision: 1,
+          projectId: openedProjectId,
+          projectName: "Neon Harbor Remix",
+          workspaceDir: openedWorkspaceDir,
+          engineId: "phaser-2d",
+          servingProfile: "standard-static",
+          sourceRev: "c".repeat(64),
+          entry: "index.html",
+          artifactDigestHex: "f".repeat(64),
+          artifactDigestLabel: "f".repeat(16),
+          filesDir,
+          totalBytes: htmlBuf.byteLength + jsBuf.byteLength,
+          files: [
+            { path: "game.js", bytes: jsBuf.byteLength, sha256Hex: sha256(jsBuf), contentType: "text/javascript; charset=utf-8" },
+            { path: "index.html", bytes: htmlBuf.byteLength, sha256Hex: sha256(htmlBuf), contentType: "text/html; charset=utf-8" },
+          ],
+        };
+        return prepared;
+      }
+      if (method === "markRevisionPublished") {
+        return {
+          project: {
+            projectId: openedProjectId,
+            name: "Neon Harbor Remix",
+            engineId: "phaser-2d",
+            skeletonId: "blank",
+            createdAt: "2026-12-06T12:00:00.000Z",
+          },
+          projectSessionId,
+          workspaceDir: openedWorkspaceDir,
+          pointers: { previewRev: 1, publishedRev: 1 },
+          revisions: [],
+          bootstrapState: "ready",
+        };
+      }
+      throw new Error(`Unexpected worker RPC: ${method}`);
+    });
+
+    const cloudSecretStore = new InMemorySecretStore();
+    await cloudSecretStore.setSecret(
+      "pressmake-cloud-session",
+      JSON.stringify({
+        schemaVersion: 1,
+        portalOrigin,
+        accessToken,
+        expiresAt: "2027-12-06T00:00:00.000Z",
+        user: SAMPLE_USER,
+        quotas: SAMPLE_QUOTAS,
+        updatedAt: "2026-12-06T12:00:00.000Z",
+      }),
+    );
+
+    const recentProjectsFile = path.join(userDataDir, "recent-projects.json");
+    const controller = registerDesktopIpc({
+      mainWindow: { isDestroyed: () => false, webContents: sender } as unknown as BrowserWindow,
+      worker: { call: workerCall, onEvent: () => () => {} } as unknown as StudioWorkerBridge,
+      secretStore: new InMemorySecretStore(),
+      cloudSecretStore,
+      cloudEnv: { PRESSMAKE_CLOUD_PORTAL_ORIGIN: portalOrigin },
+      cloudOpenExternal: openExternalMock,
+      isPackaged: false,
+      managedProjectsRoot: managedRoot,
+      recentProjectsFilePath: recentProjectsFile,
+    });
+
+    const invoke = (channel: string, args?: unknown) =>
+      handlers.get(channel)!({ sender, senderFrame: frame }, args);
+
+    try {
+      // 1. Subframe callers rejected on all 4 new Phase 2 channels
+      for (const ch of [
+        CLOUD_IPC_CHANNELS.resolveProject,
+        CLOUD_IPC_CHANNELS.saveCloudCover,
+        CLOUD_IPC_CHANNELS.fetchRemixBundle,
+        CLOUD_IPC_CHANNELS.importRemixProject,
+      ]) {
+        await expect(
+          handlers.get(ch)!({ sender, senderFrame: { url: frame.url } }, {}),
+        ).rejects.toThrow(/non-main subframe/i);
+      }
+
+      // 2. Strict Zod rejections (reserved slugs, extra keys, bad releaseId)
+      await expect(invoke(CLOUD_IPC_CHANNELS.resolveProject, { slug: "admin" })).rejects.toThrow();
+      await expect(
+        invoke(CLOUD_IPC_CHANNELS.resolveProject, { slug: "neon-harbor", extra: true }),
+      ).rejects.toThrow();
+      await expect(
+        invoke(CLOUD_IPC_CHANNELS.fetchRemixBundle, { releaseId: "INVALID!" }),
+      ).rejects.toThrow();
+      await expect(
+        invoke(CLOUD_IPC_CHANNELS.importRemixProject, {
+          remixOpId: "op1",
+          releaseId: sourceReleaseId,
+          extra: 1,
+        }),
+      ).rejects.toThrow();
+
+      // 3. resolveProject: active and fail-closed 451 unavailable
+      const resolved = (await invoke(CLOUD_IPC_CHANNELS.resolveProject, {
+        slug: "neon-harbor",
+      })) as CloudProjectResolveResponse;
+      expect(resolved.available).toBe(true);
+      if (resolved.available) {
+        expect(resolved.project.slug).toBe("neon-harbor");
+      }
+      const removed = (await invoke(CLOUD_IPC_CHANNELS.resolveProject, {
+        slug: "removed-game",
+      })) as CloudProjectResolveResponse;
+      expect(removed).toEqual({
+        available: false,
+        slug: "removed-game",
+        status: "taken_down",
+        message: "Taken down by moderation",
+      });
+
+      // 4. saveCloudCover: WebP atomic write -> PNG overwrite cleans stale .webp + updates cover.png; rejects SVG/HTML/oversized
+      await controller.authorizeProjectDir(activeWsDir);
+      await invoke(IPC_CHANNELS.openProject, { projectDir: activeWsDir });
+
+      const webpDataUrl = `data:image/webp;base64,${makeValidCoverWebp(1280, 720).toString("base64")}`;
+      const savedWebp = (await invoke(CLOUD_IPC_CHANNELS.saveCloudCover, {
+        projectId: openedProjectId,
+        projectSessionId,
+        imageDataUrl: webpDataUrl,
+        captureMode: "clean_hudless",
+      })) as CloudDesktopSaveCoverResult;
+      expect(savedWebp).toMatchObject({
+        ok: true,
+        mimeType: "image/webp",
+        extension: "webp",
+        width: 1280,
+        height: 720,
+        captureMode: "clean_hudless",
+      });
+      await expect(lstat(path.join(activeWsDir, ".pressmake", "cloud-cover.webp"))).resolves.toBeTruthy();
+
+      // Reject SVG, HTML, MIME-spoofed PNG, and > 2 MiB payloads without corrupting existing cloud-cover.webp
+      const svgDataUrl = `data:image/svg+xml;base64,${Buffer.from("<svg><script>alert(1)</script></svg>").toString("base64")}`;
+      await expect(
+        invoke(CLOUD_IPC_CHANNELS.saveCloudCover, {
+          projectId: openedProjectId,
+          projectSessionId,
+          imageDataUrl: svgDataUrl,
+        }),
+      ).rejects.toThrow(/COVER_INVALID/);
+
+      const htmlDataUrl = `data:text/html;base64,${Buffer.from("<html><body>bad</body></html>").toString("base64")}`;
+      await expect(
+        invoke(CLOUD_IPC_CHANNELS.saveCloudCover, {
+          projectId: openedProjectId,
+          projectSessionId,
+          imageDataUrl: htmlDataUrl,
+        }),
+      ).rejects.toThrow(/COVER_INVALID/);
+
+      const spoofedPngDataUrl = `data:image/png;base64,${makeValidCoverWebp(1280, 720).toString("base64")}`;
+      await expect(
+        invoke(CLOUD_IPC_CHANNELS.saveCloudCover, {
+          projectId: openedProjectId,
+          projectSessionId,
+          imageDataUrl: spoofedPngDataUrl,
+        }),
+      ).rejects.toThrow(/COVER_INVALID/);
+
+      const oversizedBuf = Buffer.concat([makeValidCoverWebp(1280, 720), Buffer.alloc(2 * 1024 * 1024 + 16)]);
+      await expect(
+        invoke(CLOUD_IPC_CHANNELS.saveCloudCover, {
+          projectId: openedProjectId,
+          projectSessionId,
+          imageDataUrl: `data:image/webp;base64,${oversizedBuf.toString("base64")}`,
+        }),
+      ).rejects.toThrow(/COVER_INVALID/);
+
+      // Existing cloud-cover.webp still intact after failed attempts
+      await expect(lstat(path.join(activeWsDir, ".pressmake", "cloud-cover.webp"))).resolves.toBeTruthy();
+
+      // Saving a valid PNG replaces .webp cleanly and best-effort updates .pressmake/cover.png
+      const pngDataUrl = `data:image/png;base64,${makeValidCoverPng(640, 360).toString("base64")}`;
+      const savedPng = (await invoke(CLOUD_IPC_CHANNELS.saveCloudCover, {
+        projectId: openedProjectId,
+        projectSessionId,
+        imageDataUrl: pngDataUrl,
+        captureMode: "stage_fallback",
+      })) as CloudDesktopSaveCoverResult;
+      expect(savedPng).toMatchObject({
+        ok: true,
+        mimeType: "image/png",
+        extension: "png",
+        width: 640,
+        height: 360,
+        captureMode: "stage_fallback",
+      });
+      await expect(lstat(path.join(activeWsDir, ".pressmake", "cloud-cover.png"))).resolves.toBeTruthy();
+      await expect(lstat(path.join(activeWsDir, ".pressmake", "cloud-cover.webp"))).rejects.toThrow();
+      await expect(lstat(path.join(activeWsDir, ".pressmake", "cover.png"))).resolves.toBeTruthy();
+
+      // 5. fetchRemixBundle + importRemixProject -> pushes progress, authorizes dir, records recent project
+      const bundle = (await invoke(CLOUD_IPC_CHANNELS.fetchRemixBundle, {
+        releaseId: sourceReleaseId,
+      })) as CloudRemixBundleManifest;
+      expect(bundle.sourceReleaseId).toBe(sourceReleaseId);
+      expect(bundle.omittedPaths).toEqual(["native.wasm"]);
+
+      const imported = (await invoke(CLOUD_IPC_CHANNELS.importRemixProject, {
+        remixOpId: "remix-ipc-op-1",
+        releaseId: sourceReleaseId,
+        projectName: "Neon Harbor Remix",
+      })) as CloudDesktopImportRemixProjectResult;
+      expect(imported.ok).toBe(true);
+      expect(imported.projectName).toBe("Neon Harbor Remix");
+      expect(imported.importedFiles).toBe(2);
+      expect(imported.skippedPaths).toEqual(["native.wasm"]);
+      expect(imported.attribution.remixedFromReleaseId).toBe(sourceReleaseId);
+      expect(remixProgressEvents.some((e) => e.stage === "downloading_files")).toBe(true);
+      expect(remixProgressEvents[remixProgressEvents.length - 1]?.stage).toBe("done");
+
+      // Recent projects store recorded the newly imported project
+      const recentRaw = JSON.parse(await readFile(recentProjectsFile, "utf8")) as {
+        entries: Array<{ workspaceDir: string; projectId: string }>;
+      };
+      expect(recentRaw.entries.some((e) => e.projectId === imported.projectId)).toBe(true);
+
+      // 6. Open imported project (already authorized!) and publish WITHOUT specifying remixedFromReleaseId -> auto-carried from .pressmake/remix-attribution.json!
+      await invoke(IPC_CHANNELS.openProject, { projectDir: imported.workspaceDir });
+
+      const pubRes = (await invoke(CLOUD_IPC_CHANNELS.publishRevision, {
+        publishOpId: "op-phase2-publish-uuid-00001",
+        projectId: imported.projectId,
+        projectSessionId,
+        revision: 1,
+        title: "Neon Harbor Remix",
+        description: "My remix",
+        tags: ["remix"],
+        visibility: "public",
+        includeCover: false,
+        projectSlug: "neon-harbor-remix",
+        expectedLatestReleaseId: "relprev012345678",
+        allowRemix: true,
+      })) as CloudDesktopPublishResult;
+
+      expect(pubRes.ok).toBe(true);
+      expect(pubRes.projectUrl).toBe(`${portalOrigin}/p/neon-harbor-remix`);
+      expect(pubRes.projectQrSvg).toContain("<svg");
+      expect(capturedPublishMetadata).toMatchObject({
+        projectSlug: "neon-harbor-remix",
+        expectedLatestReleaseId: "relprev012345678",
+        idempotencyKey: "op-phase2-publish-uuid-00001",
+        allowRemix: true,
+        remixedFromReleaseId: sourceReleaseId,
+      });
+
+      const receipts = (await invoke(CLOUD_IPC_CHANNELS.listLocalReceipts, {
+        projectId: imported.projectId,
+        projectSessionId,
+      })) as CloudLocalReleaseReceipt[];
+      expect(receipts[0]).toMatchObject({
+        releaseId: newReleaseId,
+        projectSlug: "neon-harbor-remix",
+        projectUrl: `${portalOrigin}/p/neon-harbor-remix`,
+        previousReleaseId: "relprev012345678",
+        allowRemix: true,
+        remixedFromReleaseId: sourceReleaseId,
+        remixedFromTitle: "Neon Harbor",
+        remixedFromAuthorHandle: "harbormaker",
+      });
+
+      // 7. updateRelease supports toggling allowRemix alone and syncs local receipt
+      const updatedRel = (await invoke(CLOUD_IPC_CHANNELS.updateRelease, {
+        releaseId: newReleaseId,
+        projectId: imported.projectId,
+        projectSessionId,
+        patch: { allowRemix: false },
+      })) as CloudPublishedRelease;
+      expect(updatedRel.allowRemix).toBe(false);
+      expect(capturedPatch).toEqual({ allowRemix: false });
+
+      const receiptsAfterToggle = (await invoke(CLOUD_IPC_CHANNELS.listLocalReceipts, {
+        projectId: imported.projectId,
+        projectSessionId,
+      })) as CloudLocalReleaseReceipt[];
+      expect(receiptsAfterToggle[0]?.allowRemix).toBe(false);
+    } finally {
+      controller.dispose();
+    }
   });
 });

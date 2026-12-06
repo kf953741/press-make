@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import type { BrowserWindow, IpcMainInvokeEvent } from "electron";
@@ -7,29 +8,39 @@ import {
   CLOUD_IPC_CHANNELS,
   CLOUD_RELEASE_STATUS_VALUES,
   CLOUD_VISIBILITY_VALUES,
+  isValidProjectSlug,
   isValidReleaseId,
   resolveDesktopCloudOriginConfigFromEnv,
   type CloudDesktopFetchFeedRequest,
+  type CloudDesktopImportRemixProjectResult,
   type CloudDesktopPortalOriginInfo,
   type CloudDesktopPublishResult,
+  type CloudDesktopSaveCoverResult,
   type CloudFeedResponse,
   type CloudLocalReleaseReceipt,
   type CloudMyReleasesResponse,
+  type CloudProjectResolveResponse,
   type CloudPublishedRelease,
   type CloudRecordViewResponse,
   type CloudReleaseStatus,
+  type CloudRemixBundleManifest,
+  type CloudRemixImportProgressEvent,
   type CloudToggleLikeResponse,
   type CloudUnpublishDesktopReleaseResult,
   type CloudUploadProgressEvent,
   type CloudVisibility,
 } from "@pressmake/cloud-contract";
 import {
+  PressMakeCloudApiError,
   fetchCloudCommunityFeed,
+  fetchCloudRemixBundle,
   listMyReleases,
   publishArtifactToPressMakeCloud,
   recordCloudReleaseView,
   redactSecrets,
   renderCloudPlayQrSvg,
+  resolveCloudProject,
+  resolvePressMakeCloudPortalOrigin,
   toggleCloudReleaseLike,
   unpublishRelease,
   updateRelease,
@@ -43,16 +54,23 @@ import {
   CloudCompleteDesktopLoginRequestSchema,
   CloudDesktopPublishRequestSchema,
   CloudFetchFeedRequestSchema,
+  CloudFetchRemixBundleRequestSchema,
   CloudGetPortalOriginRequestSchema,
+  CloudImportRemixProjectRequestSchema,
   CloudListLocalReceiptsRequestSchema,
   CloudListMyReleasesRequestSchema,
   CloudRecordViewRequestSchema,
+  CloudResolveProjectRequestSchema,
+  CloudSaveCloudCoverRequestSchema,
   CloudToggleLikeRequestSchema,
   CloudUnpublishDesktopReleaseRequestSchema,
   CloudUpdateDesktopReleaseRequestSchema,
 } from "../shared/ipc-contract.js";
 import { CloudAuthManager } from "./cloud-auth-manager.js";
+import { saveProjectCloudCoverAtomic } from "./cloud-cover-ops.js";
+import { importCloudRemixProject, readWorkspaceRemixAttribution } from "./cloud-remix-import.js";
 import { writeFileAtomicBytes } from "./diagnostics.js";
+import type { RecentProjectRecord } from "./recent-projects.js";
 import type { StudioWorkerBridge } from "./worker-bridge.js";
 
 export const CLOUD_RELEASES_RECEIPTS_FILENAME = "cloud-releases.json" as const;
@@ -61,6 +79,27 @@ const MAX_LOCAL_CLOUD_RECEIPTS = 64;
 const VALID_VISIBILITY_SET = new Set<string>(CLOUD_VISIBILITY_VALUES);
 const VALID_STATUS_SET = new Set<string>(CLOUD_RELEASE_STATUS_VALUES);
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
+const IDEMPOTENCY_KEY_RE = /^[A-Za-z0-9._:-]{16,128}$/;
+
+function resolvePublishIdempotencyKey(publishOpId: string): string {
+  const trimmed = publishOpId.trim();
+  if (IDEMPOTENCY_KEY_RE.test(trimmed)) {
+    return trimmed;
+  }
+  return `pm-pub-${createHash("sha256").update(trimmed).digest("hex").slice(0, 32)}`;
+}
+
+function formatSafeCloudIpcError(
+  err: unknown,
+  secrets: readonly (string | undefined)[],
+): Error {
+  const rawMessage = err instanceof Error ? err.message : String(err);
+  const safeMessage = redactSecrets(rawMessage, secrets);
+  if (err instanceof PressMakeCloudApiError && !safeMessage.startsWith(`[${err.code}]`)) {
+    return new Error(`[${err.code}] ${safeMessage}`);
+  }
+  return new Error(safeMessage);
+}
 
 function isValidIsoTimestamp(raw: unknown): raw is string {
   if (typeof raw !== "string" || !raw.trim()) return false;
@@ -126,6 +165,25 @@ function normalizeStoredReceipt(raw: unknown): CloudLocalReleaseReceipt | null {
     publishedAt: rec.publishedAt,
     updatedAt: rec.updatedAt,
     ...(typeof rec.qrSvg === "string" && rec.qrSvg.trim() ? { qrSvg: rec.qrSvg } : {}),
+    ...(typeof rec.projectSlug === "string" && isValidProjectSlug(rec.projectSlug)
+      ? { projectSlug: rec.projectSlug }
+      : {}),
+    ...(typeof rec.projectUrl === "string" && rec.projectUrl.trim()
+      ? { projectUrl: rec.projectUrl }
+      : {}),
+    ...(typeof rec.previousReleaseId === "string" && isValidReleaseId(rec.previousReleaseId)
+      ? { previousReleaseId: rec.previousReleaseId }
+      : {}),
+    ...(typeof rec.allowRemix === "boolean" ? { allowRemix: rec.allowRemix } : {}),
+    ...(typeof rec.remixedFromReleaseId === "string" && isValidReleaseId(rec.remixedFromReleaseId)
+      ? { remixedFromReleaseId: rec.remixedFromReleaseId }
+      : {}),
+    ...(typeof rec.remixedFromTitle === "string" && rec.remixedFromTitle.trim()
+      ? { remixedFromTitle: rec.remixedFromTitle }
+      : {}),
+    ...(typeof rec.remixedFromAuthorHandle === "string" && rec.remixedFromAuthorHandle.trim()
+      ? { remixedFromAuthorHandle: rec.remixedFromAuthorHandle }
+      : {}),
   };
 }
 
@@ -175,6 +233,9 @@ export interface RegisterCloudPublishIpcParams {
     projectId: string;
     projectSessionId?: string | undefined;
   }) => string;
+  readonly managedProjectsRoot?: string;
+  readonly recentProjects?: { readonly record: (entry: RecentProjectRecord) => Promise<void> };
+  readonly authorizeProjectDir?: (dirPath: string) => Promise<void>;
   readonly driveHelperPath?: string;
   readonly env?: Readonly<Record<string, string | undefined>>;
   readonly fetchImpl?: typeof fetch;
@@ -201,6 +262,7 @@ export function registerCloudPublishIpc(
     });
 
   const activePublishes = new Map<string, AbortController>();
+  const activeRemixImports = new Map<string, AbortController>();
   let receiptWriteChain: Promise<void> = Promise.resolve();
 
   const mutateLocalReceipts = async (
@@ -235,6 +297,12 @@ export function registerCloudPublishIpc(
   const pushProgress = (event: CloudUploadProgressEvent): void => {
     if (!params.mainWindow.isDestroyed()) {
       params.mainWindow.webContents.send(CLOUD_IPC_CHANNELS.publishProgressPush, event);
+    }
+  };
+
+  const pushRemixProgress = (event: CloudRemixImportProgressEvent): void => {
+    if (!params.mainWindow.isDestroyed()) {
+      params.mainWindow.webContents.send(CLOUD_IPC_CHANNELS.remixProgressPush, event);
     }
   };
 
@@ -324,6 +392,20 @@ export function registerCloudPublishIpc(
         params.currentSessionFor({ projectId: req.projectId, projectSessionId });
         ac.signal.throwIfAborted();
 
+        const { allowLocalhostHttp } = resolvePressMakeCloudPortalOrigin({
+          portalOrigin: creds.portalOrigin,
+        });
+        let remixedFromReleaseId = req.remixedFromReleaseId;
+        if (!remixedFromReleaseId) {
+          const attribution = await readWorkspaceRemixAttribution(targetWorkspaceDir, {
+            portalOrigin: creds.portalOrigin,
+            allowLocalhostHttp,
+          });
+          if (attribution) {
+            remixedFromReleaseId = attribution.remixedFromReleaseId;
+          }
+        }
+
         delegatedToClient = true;
         const published = await publishArtifactToPressMakeCloud({
           portalOrigin: creds.portalOrigin,
@@ -345,6 +427,13 @@ export function registerCloudPublishIpc(
             ...(req.parentReleaseId ? { parentReleaseId: req.parentReleaseId } : {}),
             projectKey: req.projectId,
             revisionNumber: req.revision,
+            idempotencyKey: resolvePublishIdempotencyKey(req.publishOpId),
+            ...(req.projectSlug !== undefined ? { projectSlug: req.projectSlug } : {}),
+            ...(req.expectedLatestReleaseId !== undefined
+              ? { expectedLatestReleaseId: req.expectedLatestReleaseId }
+              : {}),
+            ...(req.allowRemix !== undefined ? { allowRemix: req.allowRemix } : {}),
+            ...(remixedFromReleaseId !== undefined ? { remixedFromReleaseId } : {}),
           },
           ...(req.includeCover !== false && prepared.coverImagePath
             ? { coverImagePath: prepared.coverImagePath }
@@ -362,6 +451,18 @@ export function registerCloudPublishIpc(
           warnings.push(
             `Release published, but QR code generation failed: ${redactSecrets(String(err), secrets)}`,
           );
+        }
+
+        const projectUrl = published.release.projectUrl?.trim() || undefined;
+        let projectQrSvg: string | undefined;
+        if (projectUrl) {
+          try {
+            projectQrSvg = renderCloudPlayQrSvg(projectUrl);
+          } catch (err) {
+            warnings.push(
+              `Release published, but stable project QR code generation failed: ${redactSecrets(String(err), secrets)}`,
+            );
+          }
         }
 
         const receipt: CloudLocalReleaseReceipt = {
@@ -383,6 +484,23 @@ export function registerCloudPublishIpc(
           publishedAt: published.release.publishedAt,
           updatedAt: published.release.updatedAt,
           ...(qrSvg ? { qrSvg } : {}),
+          ...(published.release.projectSlug ? { projectSlug: published.release.projectSlug } : {}),
+          ...(projectUrl ? { projectUrl } : {}),
+          ...(published.release.previousReleaseId
+            ? { previousReleaseId: published.release.previousReleaseId }
+            : {}),
+          ...(published.release.allowRemix !== undefined
+            ? { allowRemix: published.release.allowRemix }
+            : {}),
+          ...(published.release.remixedFromReleaseId
+            ? { remixedFromReleaseId: published.release.remixedFromReleaseId }
+            : {}),
+          ...(published.release.remixedFromTitle
+            ? { remixedFromTitle: published.release.remixedFromTitle }
+            : {}),
+          ...(published.release.remixedFromAuthorHandle
+            ? { remixedFromAuthorHandle: published.release.remixedFromAuthorHandle }
+            : {}),
         };
 
         try {
@@ -425,10 +543,12 @@ export function registerCloudPublishIpc(
           release: published.release,
           receipt,
           ...(qrSvg ? { qrSvg } : {}),
+          ...(projectUrl ? { projectUrl } : {}),
+          ...(projectQrSvg ? { projectQrSvg } : {}),
           warnings,
         };
       } catch (err) {
-        const safeMessage = redactSecrets(err instanceof Error ? err.message : String(err), secrets);
+        const safeErr = formatSafeCloudIpcError(err, secrets);
         if (!delegatedToClient) {
           pushProgress({
             publishOpId: req.publishOpId,
@@ -439,10 +559,10 @@ export function registerCloudPublishIpc(
             totalFiles: 0,
             uploadedBytes: 0,
             totalBytes: 0,
-            message: ac.signal.aborted ? "Publish canceled" : safeMessage,
+            message: ac.signal.aborted ? "Publish canceled" : safeErr.message,
           });
         }
-        throw new Error(safeMessage);
+        throw safeErr;
       } finally {
         activePublishes.delete(req.publishOpId);
       }
@@ -507,6 +627,7 @@ export function registerCloudPublishIpc(
         ...(req.patch.title !== undefined ? { title: req.patch.title } : {}),
         ...(req.patch.description !== undefined ? { description: req.patch.description } : {}),
         ...(req.patch.tags !== undefined ? { tags: req.patch.tags } : {}),
+        ...(req.patch.allowRemix !== undefined ? { allowRemix: req.patch.allowRemix } : {}),
       };
 
       const updated = await updateRelease({
@@ -531,6 +652,7 @@ export function registerCloudPublishIpc(
             tags: [...updated.tags],
             updatedAt: updated.updatedAt,
             ...(updated.coverUrl ? { coverUrl: updated.coverUrl } : {}),
+            ...(updated.allowRemix !== undefined ? { allowRemix: updated.allowRemix } : {}),
           };
           return existing.map((item, i) => (i === idx ? nextReceipt : item));
         }).catch(() => {});
@@ -686,6 +808,114 @@ export function registerCloudPublishIpc(
     },
   );
 
+  params.handle(
+    CLOUD_IPC_CHANNELS.resolveProject,
+    async (_ev, rawReq): Promise<CloudProjectResolveResponse> => {
+      const req = CloudResolveProjectRequestSchema.parse(rawReq);
+      const portalOrigin = authManager.getConfiguredPortalOrigin();
+      const creds = await authManager.getActiveCredentials();
+      const secrets = [creds?.accessToken];
+      try {
+        return await resolveCloudProject({
+          portalOrigin: creds?.portalOrigin ?? portalOrigin,
+          slug: req.slug,
+          ...(creds?.accessToken ? { accessToken: creds.accessToken } : {}),
+          ...(params.fetchImpl ? { fetchImpl: params.fetchImpl } : {}),
+        });
+      } catch (err) {
+        throw formatSafeCloudIpcError(err, secrets);
+      }
+    },
+  );
+
+  params.handle(
+    CLOUD_IPC_CHANNELS.saveCloudCover,
+    async (_ev, rawReq): Promise<CloudDesktopSaveCoverResult> => {
+      const req = CloudSaveCloudCoverRequestSchema.parse(rawReq);
+      const projectSessionId = params.currentSessionFor(req);
+      const targetProject = params.getActiveProject();
+      if (!targetProject) {
+        throw new Error("No active Press Make project");
+      }
+      try {
+        return await saveProjectCloudCoverAtomic({
+          workspaceDir: targetProject.workspaceDir,
+          imageDataUrl: req.imageDataUrl,
+          ...(req.captureMode !== undefined ? { captureMode: req.captureMode } : {}),
+          ...(params.driveHelperPath ? { driveHelperPath: params.driveHelperPath } : {}),
+          verifyActiveWorkspace: () => {
+            params.currentSessionFor({ projectId: req.projectId, projectSessionId });
+            if (params.getActiveProject()?.workspaceDir !== targetProject.workspaceDir) {
+              throw new Error("Active project changed while saving cloud cover");
+            }
+          },
+        });
+      } catch (err) {
+        throw formatSafeCloudIpcError(err, []);
+      }
+    },
+  );
+
+  params.handle(
+    CLOUD_IPC_CHANNELS.fetchRemixBundle,
+    async (_ev, rawReq): Promise<CloudRemixBundleManifest> => {
+      const req = CloudFetchRemixBundleRequestSchema.parse(rawReq);
+      const portalOrigin = authManager.getConfiguredPortalOrigin();
+      const creds = await authManager.getActiveCredentials();
+      const secrets = [creds?.accessToken];
+      try {
+        return await fetchCloudRemixBundle({
+          portalOrigin: creds?.portalOrigin ?? portalOrigin,
+          releaseId: req.releaseId,
+          ...(creds?.accessToken ? { accessToken: creds.accessToken } : {}),
+          ...(params.fetchImpl ? { fetchImpl: params.fetchImpl } : {}),
+        });
+      } catch (err) {
+        throw formatSafeCloudIpcError(err, secrets);
+      }
+    },
+  );
+
+  params.handle(
+    CLOUD_IPC_CHANNELS.importRemixProject,
+    async (_ev, rawReq): Promise<CloudDesktopImportRemixProjectResult> => {
+      const req = CloudImportRemixProjectRequestSchema.parse(rawReq);
+      if (!params.managedProjectsRoot) {
+        throw new Error("Managed projects root is not configured for Remix import");
+      }
+      if (activeRemixImports.has(req.remixOpId)) {
+        throw new Error(`Remix import operation "${req.remixOpId}" is already in progress`);
+      }
+      const portalOrigin = authManager.getConfiguredPortalOrigin();
+      const creds = await authManager.getActiveCredentials();
+      const secrets = [creds?.accessToken];
+      const ac = new AbortController();
+      activeRemixImports.set(req.remixOpId, ac);
+      try {
+        return await importCloudRemixProject({
+          remixOpId: req.remixOpId,
+          releaseId: req.releaseId,
+          ...(req.projectName !== undefined ? { projectName: req.projectName } : {}),
+          portalOrigin: creds?.portalOrigin ?? portalOrigin,
+          ...(creds?.accessToken ? { accessToken: creds.accessToken } : {}),
+          managedProjectsRoot: params.managedProjectsRoot,
+          ...(params.driveHelperPath ? { driveHelperPath: params.driveHelperPath } : {}),
+          ...(params.recentProjects ? { recentProjects: params.recentProjects } : {}),
+          ...(params.authorizeProjectDir
+            ? { authorizeProjectDir: params.authorizeProjectDir }
+            : {}),
+          ...(params.fetchImpl ? { fetchImpl: params.fetchImpl } : {}),
+          signal: ac.signal,
+          onProgress: pushRemixProgress,
+        });
+      } catch (err) {
+        throw formatSafeCloudIpcError(err, secrets);
+      } finally {
+        activeRemixImports.delete(req.remixOpId);
+      }
+    },
+  );
+
   return {
     authManager,
     getActiveTokenForRedaction: () => authManager.getActiveTokenForRedaction(),
@@ -694,6 +924,10 @@ export function registerCloudPublishIpc(
         controller.abort(new Error("Desktop application shutting down"));
       }
       activePublishes.clear();
+      for (const controller of activeRemixImports.values()) {
+        controller.abort(new Error("Desktop application shutting down"));
+      }
+      activeRemixImports.clear();
       authManager.dispose();
     },
   };

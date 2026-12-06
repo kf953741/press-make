@@ -7,6 +7,7 @@ import {
   CLOUD_API_ROUTES,
   CLOUD_ENV_VARS,
   CLOUD_LIMITS,
+  CLOUD_REMIX_LIMITS,
   CLOUD_UPLOAD_HEADERS,
   DEFAULT_PORTAL_ORIGIN,
   detectBlockedSecretFilePath,
@@ -16,15 +17,19 @@ import {
   isRetryableCloudError,
   isScannableTextPath,
   isValidReleaseId,
+  isValidSha256Hex,
   normalizeCloudOriginConfig,
   scanTextForSecrets,
   validateCoverImageBytes,
   validateDesktopExchangeRequest,
   validateFeedQuery,
+  validateProjectSlugParam,
   validatePublishManifest,
   validateRecordViewRequest,
   validateReleaseIdParam,
   validateReleaseMetadataInput,
+  validateRemixBundleManifest,
+  validateRemixFileRoutePath,
   validateSafeRelativeArtifactPath,
   validateUpdateReleaseRequest,
   type CloudApiResponse,
@@ -38,11 +43,13 @@ import {
   type CloudFeedResponse,
   type CloudLogoutResponse,
   type CloudMyReleasesResponse,
+  type CloudProjectResolveResponse,
   type CloudPublishedRelease,
   type CloudPublishManifest,
   type CloudPublishManifestFile,
   type CloudRecordViewResponse,
   type CloudReleaseMetadataInput,
+  type CloudRemixBundleManifest,
   type CloudSecretFinding,
   type CloudSupportedEngineId,
   type CloudSupportedServingProfile,
@@ -62,6 +69,9 @@ const DEFAULT_JSON_TIMEOUT_MS = 30_000;
 const DEFAULT_UPLOAD_TIMEOUT_MS = 120_000;
 const ABORT_CLEANUP_TIMEOUT_MS = 5_000;
 const STREAM_CHUNK_BYTES = 64 * 1024;
+const MAX_ERROR_BODY_BYTES = 64 * 1024;
+const REMIX_FILE_ROUTE_RE = /^\/api\/v1\/releases\/([a-z0-9]{12,32})\/remix-bundle\/files\/(.+)$/;
+const UNAVAILABLE_PROJECT_STATUSES = new Set(["taken_down", "hidden_under_review", "unpublished_by_author"]);
 
 export class PressMakeCloudApiError extends Error {
   readonly code: CloudErrorCode;
@@ -205,9 +215,57 @@ function mapHttpStatusToCloudErrorCode(status: number): CloudErrorCode {
   return "INTERNAL_ERROR";
 }
 
+async function readBoundedTextSnippet(response: Response, maxBytes = MAX_ERROR_BODY_BYTES): Promise<string> {
+  if (!response.body) {
+    return "";
+  }
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (total < maxBytes) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      const remaining = maxBytes - total;
+      if (value.byteLength > remaining) {
+        chunks.push(value.subarray(0, remaining));
+        total += remaining;
+        await reader.cancel().catch(() => {});
+        break;
+      }
+      chunks.push(value);
+      total += value.byteLength;
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const combined = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    combined.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder("utf-8", { fatal: false }).decode(combined);
+}
+
+function isUnavailableProjectResolveData(value: unknown): boolean {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const rec = value as Record<string, unknown>;
+  return (
+    rec.available === false &&
+    typeof rec.slug === "string" &&
+    rec.slug.length > 0 &&
+    typeof rec.status === "string" &&
+    UNAVAILABLE_PROJECT_STATUSES.has(rec.status) &&
+    typeof rec.message === "string"
+  );
+}
+
 async function parseCloudJsonResponse<T>(
   response: Response,
   secretsToRedact: readonly (string | undefined)[],
+  options?: { readonly allowUnavailableProjectStatus?: boolean },
 ): Promise<T> {
   const rawText = await response.text();
   let parsed: unknown = null;
@@ -221,12 +279,18 @@ async function parseCloudJsonResponse<T>(
 
   if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
     const envelope = parsed as Partial<CloudApiResponse<T>>;
-    if (envelope.ok === true && "data" in envelope && response.ok) {
-      const data = JSON.stringify(envelope.data);
-      if (secretsToRedact.some((secret) => secret && data.includes(secret))) {
-        throw new PressMakeCloudApiError("INTERNAL_ERROR", "PressMake Cloud returned credentials in a response field");
+    if (envelope.ok === true && "data" in envelope) {
+      const allowUnavailableOkEnvelope =
+        options?.allowUnavailableProjectStatus === true &&
+        (response.status === 404 || response.status === 423 || response.status === 451) &&
+        isUnavailableProjectResolveData(envelope.data);
+      if (response.ok || allowUnavailableOkEnvelope) {
+        const data = JSON.stringify(envelope.data);
+        if (secretsToRedact.some((secret) => secret && data.includes(secret))) {
+          throw new PressMakeCloudApiError("INTERNAL_ERROR", "PressMake Cloud returned credentials in a response field");
+        }
+        return envelope.data as T;
       }
-      return envelope.data as T;
     }
     if (envelope.ok === false && isCloudErrorPayload(envelope.error)) {
       throw new PressMakeCloudApiError(envelope.error.code, envelope.error.message, {
@@ -266,6 +330,7 @@ async function cloudFetchJson<T>(params: {
   readonly signal?: AbortSignal;
   readonly timeoutMs?: number;
   readonly extraSecretsToRedact?: readonly (string | undefined)[];
+  readonly allowUnavailableProjectStatus?: boolean;
 }): Promise<T> {
   const secrets = [params.accessToken, ...(params.extraSecretsToRedact ?? [])];
   const url = resolvePortalEndpointUrl(params.portalOrigin, params.endpoint);
@@ -306,7 +371,11 @@ async function cloudFetchJson<T>(params: {
     );
   }
 
-  return parseCloudJsonResponse<T>(response, secrets);
+  return parseCloudJsonResponse<T>(
+    response,
+    secrets,
+    params.allowUnavailableProjectStatus ? { allowUnavailableProjectStatus: true } : undefined,
+  );
 }
 
 async function assertNoSymlinkLeafInsideRoot(
@@ -1400,6 +1469,358 @@ export async function recordCloudReleaseView(
   });
 }
 
+export interface ResolveCloudProjectParams {
+  readonly portalOrigin?: string;
+  readonly slug: string;
+  readonly accessToken?: string;
+  readonly fetchImpl?: typeof fetch;
+  readonly signal?: AbortSignal;
+}
+
+/**
+ * Resolves a stable `/p/:slug` project pointer via `GET /api/v1/projects/:slug`.
+ * Preserves fail-closed unavailable states (451 taken down, 423 hidden, 404 unpublished/not found).
+ */
+export async function resolveCloudProject(
+  params: ResolveCloudProjectParams,
+): Promise<CloudProjectResolveResponse> {
+  const accessToken = params.accessToken?.trim() || undefined;
+  const slugCheck = validateProjectSlugParam(params.slug);
+  if (!slugCheck.ok) {
+    throw new PressMakeCloudApiError(slugCheck.error.code, slugCheck.error.message, {
+      secretsToRedact: [accessToken],
+    });
+  }
+  const { portalOrigin } = resolvePressMakeCloudPortalOrigin({
+    ...(params.portalOrigin ? { portalOrigin: params.portalOrigin } : {}),
+  });
+  return cloudFetchJson<CloudProjectResolveResponse>({
+    portalOrigin,
+    endpoint: CLOUD_API_ROUTES.projectDetail(slugCheck.value),
+    method: "GET",
+    ...(accessToken ? { accessToken } : {}),
+    ...(params.fetchImpl ? { fetchImpl: params.fetchImpl } : {}),
+    ...(params.signal ? { signal: params.signal } : {}),
+    allowUnavailableProjectStatus: true,
+  });
+}
+
+export interface FetchCloudRemixBundleParams {
+  readonly portalOrigin?: string;
+  readonly releaseId: string;
+  readonly accessToken?: string;
+  readonly fetchImpl?: typeof fetch;
+  readonly signal?: AbortSignal;
+}
+
+/**
+ * Fetches an opt-in Remix bundle manifest and strictly validates every path, extension,
+ * size bound, SHA-256 format, and same-origin download URL via `validateRemixBundleManifest`.
+ */
+export async function fetchCloudRemixBundle(
+  params: FetchCloudRemixBundleParams,
+): Promise<CloudRemixBundleManifest> {
+  const accessToken = params.accessToken?.trim() || undefined;
+  const idCheck = validateReleaseIdParam(params.releaseId);
+  if (!idCheck.ok) {
+    throw new PressMakeCloudApiError(idCheck.error.code, idCheck.error.message, {
+      secretsToRedact: [accessToken],
+    });
+  }
+  const { portalOrigin, allowLocalhostHttp } = resolvePressMakeCloudPortalOrigin({
+    ...(params.portalOrigin ? { portalOrigin: params.portalOrigin } : {}),
+  });
+  const rawManifest = await cloudFetchJson<unknown>({
+    portalOrigin,
+    endpoint: CLOUD_API_ROUTES.releaseRemixBundle(idCheck.value),
+    method: "GET",
+    ...(accessToken ? { accessToken } : {}),
+    ...(params.fetchImpl ? { fetchImpl: params.fetchImpl } : {}),
+    ...(params.signal ? { signal: params.signal } : {}),
+  });
+
+  const validated = validateRemixBundleManifest(rawManifest, {
+    originConfig: { portalOrigin, allowLocalhostHttp },
+  });
+  if (!validated.ok) {
+    throw new PressMakeCloudApiError("REMIX_BUNDLE_INVALID", validated.error.message, {
+      details: {
+        validationCode: validated.error.code,
+        ...(validated.error.details ?? {}),
+      },
+      secretsToRedact: [accessToken],
+    });
+  }
+  if (validated.value.sourceReleaseId !== idCheck.value) {
+    throw new PressMakeCloudApiError(
+      "REMIX_BUNDLE_INVALID",
+      `Remix bundle sourceReleaseId "${validated.value.sourceReleaseId}" does not match requested release "${idCheck.value}"`,
+      { secretsToRedact: [accessToken] },
+    );
+  }
+  return validated.value;
+}
+
+export interface DownloadAndVerifyRemixFileParams {
+  readonly portalOrigin?: string;
+  readonly downloadUrl: string;
+  readonly expectedBytes: number;
+  readonly expectedSha256Hex: string;
+  readonly accessToken?: string;
+  readonly fetchImpl?: typeof fetch;
+  readonly signal?: AbortSignal;
+  readonly timeoutMs?: number;
+  readonly onChunkBytes?: (deltaBytes: number) => void;
+}
+
+export interface DownloadedRemixFile {
+  readonly bytes: Uint8Array;
+  readonly byteLength: number;
+  readonly sha256Hex: string;
+  readonly contentType: string | null;
+}
+
+function validateRemixFileDownloadEndpoint(
+  portalOrigin: string,
+  rawDownloadUrl: string,
+  secrets: readonly (string | undefined)[],
+): string {
+  if (!rawDownloadUrl || /[\r\n\t\0]/.test(rawDownloadUrl)) {
+    throw new PressMakeCloudApiError(
+      "FORBIDDEN",
+      "Remix downloadUrl contains forbidden control characters or is empty",
+      { secretsToRedact: secrets },
+    );
+  }
+  const resolvedStr = resolvePortalEndpointUrl(portalOrigin, rawDownloadUrl);
+  const parsed = new URL(resolvedStr);
+  if (parsed.username || parsed.password || parsed.search || parsed.hash) {
+    throw new PressMakeCloudApiError(
+      "FORBIDDEN",
+      "Remix downloadUrl must not include credentials, query strings, or fragments",
+      { secretsToRedact: secrets },
+    );
+  }
+  const match = REMIX_FILE_ROUTE_RE.exec(parsed.pathname);
+  if (!match) {
+    throw new PressMakeCloudApiError(
+      "FORBIDDEN",
+      `Refusing non-remix download endpoint "${parsed.pathname}"`,
+      { secretsToRedact: secrets },
+    );
+  }
+  const releaseId = match[1]!;
+  const rawRelPath = match[2]!;
+  if (!isValidReleaseId(releaseId)) {
+    throw new PressMakeCloudApiError("FORBIDDEN", `Invalid releaseId in Remix downloadUrl`, {
+      secretsToRedact: secrets,
+    });
+  }
+  const relCheck = validateRemixFileRoutePath(rawRelPath);
+  if (!relCheck.ok) {
+    throw new PressMakeCloudApiError(
+      "FORBIDDEN",
+      `Unsafe or disallowed Remix file path in downloadUrl: ${relCheck.error.message}`,
+      { secretsToRedact: secrets },
+    );
+  }
+  return parsed.toString();
+}
+
+/**
+ * Downloads a single whitelisted Remix file over a strict same-origin Remix API route
+ * (blocking cross-origin SSRF, redirects, and arbitrary portal routes), enforcing an exact
+ * streaming byte ceiling and incremental SHA-256 verification.
+ */
+export async function downloadAndVerifyRemixFile(
+  params: DownloadAndVerifyRemixFileParams,
+): Promise<DownloadedRemixFile> {
+  const accessToken = params.accessToken?.trim() || undefined;
+  const secrets = [accessToken];
+
+  if (
+    typeof params.expectedBytes !== "number" ||
+    !Number.isSafeInteger(params.expectedBytes) ||
+    params.expectedBytes < 0
+  ) {
+    throw new PressMakeCloudApiError("INVALID_REQUEST", "expectedBytes must be a non-negative safe integer", {
+      secretsToRedact: secrets,
+    });
+  }
+  if (params.expectedBytes > CLOUD_REMIX_LIMITS.maxSingleFileBytes) {
+    throw new PressMakeCloudApiError(
+      "FILE_TOO_LARGE",
+      `Remix file exceeds maximum single-file limit (${CLOUD_REMIX_LIMITS.maxSingleFileBytes} bytes)`,
+      { secretsToRedact: secrets },
+    );
+  }
+  const normalizedExpectedSha = params.expectedSha256Hex.trim().toLowerCase();
+  if (!isValidSha256Hex(normalizedExpectedSha)) {
+    throw new PressMakeCloudApiError(
+      "INVALID_REQUEST",
+      "expectedSha256Hex must be a 64-character lowercase SHA-256 hex digest",
+      { secretsToRedact: secrets },
+    );
+  }
+
+  const { portalOrigin } = resolvePressMakeCloudPortalOrigin({
+    ...(params.portalOrigin ? { portalOrigin: params.portalOrigin } : {}),
+  });
+  const url = validateRemixFileDownloadEndpoint(portalOrigin, params.downloadUrl, secrets);
+  const fetchFn = params.fetchImpl ?? globalThis.fetch;
+
+  params.signal?.throwIfAborted();
+
+  const headers: Record<string, string> = {};
+  if (accessToken) {
+    headers.authorization = `Bearer ${accessToken}`;
+  }
+
+  let response: Response;
+  try {
+    response = await fetchFn(url, {
+      method: "GET",
+      headers,
+      redirect: "error",
+      signal: combineAbortSignals(params.signal, params.timeoutMs ?? DEFAULT_UPLOAD_TIMEOUT_MS),
+    });
+  } catch (err) {
+    if (isAbortError(err, params.signal)) {
+      const msg = err instanceof Error ? err.message : "Remix download aborted";
+      const abortErr = new Error(redactSecrets(msg, secrets));
+      abortErr.name = "AbortError";
+      throw abortErr;
+    }
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new PressMakeCloudApiError(
+      "SERVICE_UNAVAILABLE",
+      `Failed to download Remix file from PressMake Cloud: ${detail}`,
+      { status: 503, retryable: true, secretsToRedact: secrets, cause: err },
+    );
+  }
+
+  if (!response.ok) {
+    const rawText = await readBoundedTextSnippet(response);
+    let parsed: unknown = null;
+    if (rawText.trim().length > 0) {
+      try {
+        parsed = JSON.parse(rawText);
+      } catch {
+        parsed = null;
+      }
+    }
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      const envelope = parsed as Partial<CloudApiResponse<unknown>>;
+      if (envelope.ok === false && isCloudErrorPayload(envelope.error)) {
+        throw new PressMakeCloudApiError(envelope.error.code, envelope.error.message, {
+          status: response.status,
+          retryable: envelope.error.retryable,
+          ...(envelope.error.details ? { details: envelope.error.details } : {}),
+          secretsToRedact: secrets,
+        });
+      }
+    }
+    const snippet = rawText.trim().slice(0, 240);
+    throw new PressMakeCloudApiError(
+      mapHttpStatusToCloudErrorCode(response.status),
+      snippet
+        ? `PressMake Cloud Remix download HTTP ${response.status}: ${snippet}`
+        : `PressMake Cloud Remix download failed with HTTP ${response.status}`,
+      { status: response.status, secretsToRedact: secrets },
+    );
+  }
+
+  const contentLengthHeader = response.headers.get("content-length");
+  if (contentLengthHeader !== null && /^\d+$/.test(contentLengthHeader.trim())) {
+    const declaredLength = Number(contentLengthHeader.trim());
+    if (
+      !Number.isSafeInteger(declaredLength) ||
+      declaredLength > CLOUD_REMIX_LIMITS.maxSingleFileBytes ||
+      declaredLength !== params.expectedBytes
+    ) {
+      await response.body?.cancel().catch(() => {});
+      throw new PressMakeCloudApiError(
+        "SIZE_MISMATCH",
+        `Remix file Content-Length (${declaredLength}) does not match expected byte length (${params.expectedBytes})`,
+        { secretsToRedact: secrets },
+      );
+    }
+  }
+
+  const headerSha = response.headers.get(CLOUD_UPLOAD_HEADERS.sha256)?.trim().toLowerCase();
+  if (headerSha && headerSha !== normalizedExpectedSha) {
+    await response.body?.cancel().catch(() => {});
+    throw new PressMakeCloudApiError(
+      "SHA256_MISMATCH",
+      "Remix file x-pm-sha256 response header does not match manifest digest",
+      { secretsToRedact: secrets },
+    );
+  }
+
+  const hash = createHash("sha256");
+  const buffer = new Uint8Array(params.expectedBytes);
+  let totalRead = 0;
+
+  if (response.body) {
+    const reader = response.body.getReader();
+    try {
+      while (true) {
+        params.signal?.throwIfAborted();
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value || value.byteLength === 0) continue;
+        if (totalRead + value.byteLength > params.expectedBytes) {
+          await reader.cancel().catch(() => {});
+          throw new PressMakeCloudApiError(
+            "SIZE_MISMATCH",
+            `Remix file stream exceeded expected byte length (${params.expectedBytes})`,
+            { secretsToRedact: secrets },
+          );
+        }
+        buffer.set(value, totalRead);
+        totalRead += value.byteLength;
+        hash.update(value);
+        params.onChunkBytes?.(value.byteLength);
+      }
+    } catch (err) {
+      if (isAbortError(err, params.signal)) {
+        await reader.cancel().catch(() => {});
+        const msg = err instanceof Error ? err.message : "Remix download aborted";
+        const abortErr = new Error(redactSecrets(msg, secrets));
+        abortErr.name = "AbortError";
+        throw abortErr;
+      }
+      throw err;
+    } finally {
+      reader.releaseLock();
+    }
+  }
+
+  if (totalRead !== params.expectedBytes) {
+    throw new PressMakeCloudApiError(
+      "SIZE_MISMATCH",
+      `Remix file byte length mismatch (expected ${params.expectedBytes}, received ${totalRead})`,
+      { secretsToRedact: secrets },
+    );
+  }
+
+  const actualSha256 = hash.digest("hex");
+  if (actualSha256 !== normalizedExpectedSha) {
+    throw new PressMakeCloudApiError(
+      "SHA256_MISMATCH",
+      "Downloaded Remix file SHA-256 digest does not match manifest",
+      { secretsToRedact: secrets },
+    );
+  }
+
+  return {
+    bytes: buffer,
+    byteLength: totalRead,
+    sha256Hex: actualSha256,
+    contentType: response.headers.get("content-type"),
+  };
+}
+
 export class PressMakeCloudClient {
   readonly portalOrigin: string;
   private readonly accessToken: string;
@@ -1522,6 +1943,43 @@ export class PressMakeCloudClient {
       ...(opts?.source !== undefined ? { source: opts.source } : {}),
       ...(opts?.sessionNonce !== undefined ? { sessionNonce: opts.sessionNonce } : {}),
       ...(opts?.signal ? { signal: opts.signal } : {}),
+      ...(this.fetchImpl ? { fetchImpl: this.fetchImpl } : {}),
+    });
+  }
+
+  resolveProject(
+    slug: string,
+    signal?: AbortSignal,
+  ): Promise<CloudProjectResolveResponse> {
+    return resolveCloudProject({
+      portalOrigin: this.portalOrigin,
+      slug,
+      accessToken: this.accessToken,
+      ...(signal ? { signal } : {}),
+      ...(this.fetchImpl ? { fetchImpl: this.fetchImpl } : {}),
+    });
+  }
+
+  fetchRemixBundle(
+    releaseId: string,
+    signal?: AbortSignal,
+  ): Promise<CloudRemixBundleManifest> {
+    return fetchCloudRemixBundle({
+      portalOrigin: this.portalOrigin,
+      releaseId,
+      accessToken: this.accessToken,
+      ...(signal ? { signal } : {}),
+      ...(this.fetchImpl ? { fetchImpl: this.fetchImpl } : {}),
+    });
+  }
+
+  downloadAndVerifyRemixFile(
+    params: Omit<DownloadAndVerifyRemixFileParams, "portalOrigin" | "accessToken" | "fetchImpl">,
+  ): Promise<DownloadedRemixFile> {
+    return downloadAndVerifyRemixFile({
+      ...params,
+      portalOrigin: this.portalOrigin,
+      accessToken: this.accessToken,
       ...(this.fetchImpl ? { fetchImpl: this.fetchImpl } : {}),
     });
   }
