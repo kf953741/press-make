@@ -41,6 +41,8 @@ import {
   readPlaytestFailedFrames,
   readPlaytestScreenshotDataUrls,
   resolveWorkspacePath,
+  sanitizeStagingPathsInChatText,
+  createVisibleChatTurn,
   type PlaytestExecutor,
 } from "./index.js";
 
@@ -4469,6 +4471,77 @@ describe("@pressmake/core — fenced old-worker workspace isolation, DB-trusted 
         );
         expect(staleRes.committed).toBe(false);
         expect(staleRes.errorCode).toBe("STALE_FAILURE_CANDIDATE");
+      } finally {
+        ledger.close();
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("P2-2: sanitizes ephemeral staging file:// and bare filesystem links before persisting visible_chat_entries", async () => {
+    // 1. Direct unit coverage across macOS, Linux, Windows, spaces, Markdown links, autolinks, and non-staging URLs
+    const rawReply = [
+      "已更新 [src/main.ts](file:///private/var/folders/ab/cd/T/pressmake-staging/run-42-abcd1234/work/src/main.ts) 与 [`arena.ts`](file:///private/var/folders/ab/cd/T/pressmake-staging/run-42-abcd1234/work/src/game/arena.ts#L10-L35)。",
+      "同时调整了 [物理系统](file:///Users/alice/.pressmake-runtime/candidate-staging/run-99-ef01/work/src/game/physics.ts#L50) 和 <file:///Users/alice/Game/.pressmake/staging/build-777/work/index.html>。",
+      "裸链接：file:///private/var/folders/ab/cd/T/pressmake-staging/run-42-abcd1234/work/assets/hero%20pup.glb。",
+      "裸路径：/private/var/folders/ab/cd/T/pressmake-staging/run-42-abcd1234/work/src/config.json 和 /Users/alice/Library/Application Support/PressMake/candidate-staging/run-42-abcd1234/work/src/style.css。",
+      "Windows 路径：C:\\Users\\alice\\AppData\\Local\\PressMake\\candidate-staging\\run-42-abcd1234\\work\\src\\game\\fighter.ts。",
+      "保留非临时路径：/usr/local/bin/node、https://example.com/docs、[notes](file:///Users/alice/notes.md)。",
+    ].join("\n");
+
+    const sanitized = sanitizeStagingPathsInChatText(rawReply);
+    expect(sanitized).toContain("已更新 src/main.ts 与 `src/game/arena.ts#L10-L35`。");
+    expect(sanitized).toContain("同时调整了 物理系统 (src/game/physics.ts#L50) 和 index.html。");
+    expect(sanitized).toContain("裸链接：assets/hero pup.glb。");
+    expect(sanitized).toContain("裸路径：src/config.json 和 src/style.css。");
+    expect(sanitized).toContain("Windows 路径：src/game/fighter.ts。");
+    expect(sanitized).toContain("保留非临时路径：/usr/local/bin/node、https://example.com/docs、[notes](file:///Users/alice/notes.md)。");
+    expect(sanitized).not.toContain("pressmake-staging");
+    expect(sanitized).not.toContain("candidate-staging");
+    expect(sanitized).not.toContain(".pressmake/staging");
+
+    // 2. Persisted SQLite visible_chat_entries MUST store the sanitized text (never dead staging links)
+    const root = await mkdtemp(path.join(os.tmpdir(), "pressmake-p2-2-chat-"));
+    try {
+      const ledgerPath = path.join(root, "ledger.sqlite");
+      const ledger = new LocalLedger(ledgerPath);
+      try {
+        const meta: ProjectMeta = {
+          projectId: "proj-p2-2-chat",
+          name: "Staging Link Sanitizer",
+          engineId: "three-3d",
+          skeletonId: "skyward-drift",
+          servingProfile: "standard-static",
+          createdAt: "2026-12-06T00:00:00.000Z",
+        };
+        ledger.createProject(meta);
+        ledger.appendVisibleChat(
+          meta.projectId,
+          0,
+          0,
+          createVisibleChatTurn(
+            "检查主循环",
+            "修改了 [主入口](file:///private/var/folders/ab/cd/T/pressmake-staging/run-55-deadbeef/work/src/main.ts#L12) 以及 /private/var/folders/ab/cd/T/pressmake-staging/run-55-deadbeef/work/src/config.json",
+            "codex-cli",
+          ),
+        );
+        const visible = ledger.getVisibleChat(meta.projectId);
+        expect(visible).toHaveLength(2);
+        expect(visible?.[1]?.text).toBe("修改了 主入口 (src/main.ts#L12) 以及 src/config.json");
+
+        // Verify raw SQLite row itself contains ZERO dead staging paths
+        const rawDb = new DatabaseSync(ledgerPath);
+        try {
+          const rows = rawDb.prepare("SELECT items_json FROM visible_chat_entries").all() as Array<{ items_json: string }>;
+          expect(rows.length).toBeGreaterThan(0);
+          for (const row of rows) {
+            expect(row.items_json).not.toContain("pressmake-staging");
+            expect(row.items_json).not.toContain("file://");
+          }
+        } finally {
+          rawDb.close();
+        }
       } finally {
         ledger.close();
       }

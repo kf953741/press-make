@@ -19,6 +19,7 @@ export {
   preparePromotedAssetSlotSync,
   syncStagedAssetsIntoCheckpointDir,
   type HostProjectMediaContext,
+  type HostProjectMediaContextOptions,
   type StagedSlotProvenance,
 } from "./host-asset-adoption.js";
 

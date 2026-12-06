@@ -227,8 +227,11 @@ export function compactExternalCliSnapshot(
       if (typeof parsed.agentId === "string" && parsed.agentId.trim()) {
         preservedAgentId = parsed.agentId.trim();
       }
+      let topLevelSummaryNorm: string | null = null;
       if (typeof parsed.summary === "string" && parsed.summary.trim()) {
-        snippets.push(parsed.summary.trim().slice(0, 320));
+        const trimmedSummary = parsed.summary.trim();
+        topLevelSummaryNorm = trimmedSummary.replace(/\s+/g, " ");
+        snippets.push(trimmedSummary.slice(0, 320));
       }
       const listCandidate =
         (Array.isArray(parsed.transcript) && parsed.transcript) ||
@@ -238,8 +241,14 @@ export function compactExternalCliSnapshot(
         null;
       if (listCandidate) {
         beforeEntries = Math.max(beforeEntries, listCandidate.length);
+        let skippedLegacySummaryDup = false;
         for (const item of listCandidate.slice(-8)) {
           if (typeof item === "string" && item.trim()) {
+            const norm = item.trim().replace(/\s+/g, " ");
+            if (!skippedLegacySummaryDup && topLevelSummaryNorm && norm === topLevelSummaryNorm) {
+              skippedLegacySummaryDup = true;
+              continue;
+            }
             snippets.push(item.trim().slice(0, 200));
           } else if (item && typeof item === "object") {
             const rec = item as Record<string, unknown>;
@@ -251,7 +260,17 @@ export function compactExternalCliSnapshot(
               (typeof rec.summary === "string" && rec.summary) ||
               "";
             if (text.trim()) {
-              snippets.push(`${role}${text.trim().replace(/\s+/g, " ").slice(0, 200)}`);
+              const norm = text.trim().replace(/\s+/g, " ");
+              if (
+                !skippedLegacySummaryDup &&
+                topLevelSummaryNorm &&
+                rec.role === "assistant" &&
+                norm === topLevelSummaryNorm
+              ) {
+                skippedLegacySummaryDup = true;
+                continue;
+              }
+              snippets.push(`${role}${norm.slice(0, 200)}`);
             }
           }
         }
@@ -286,7 +305,6 @@ export function compactExternalCliSnapshot(
     ...(preservedAgentId ? { agentId: preservedAgentId } : {}),
     ...(targetRev > 0 ? { revision: targetRev } : {}),
     ...(customInstructions?.trim() ? { customInstructions: customInstructions.trim() } : {}),
-    summary,
     transcript: [{ role: "assistant", text: summary, at: now }],
   });
 

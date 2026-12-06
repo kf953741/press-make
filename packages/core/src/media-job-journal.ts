@@ -802,6 +802,36 @@ export class MediaJobJournal {
     });
   }
 
+  /** Release live polling ownership while keeping a remote job durably resumable in `submitted` (pending) state. */
+  releaseRemoteProcessing(jobId: string, expectedVersion: number): MediaJobRecord {
+    return this.runTransaction(() => {
+      const existing = this.requireExistingJob(jobId, expectedVersion);
+      if (existing.status !== "submitted") {
+        return existing;
+      }
+      const now = new Date().toISOString();
+      const nextVersion = existing.version + 1;
+      const res = this.db
+        .prepare(
+          `UPDATE media_jobs
+           SET owner_pid = NULL,
+               version = ?,
+               updated_at = ?
+           WHERE job_id = ? AND version = ? AND status = 'submitted'`,
+        )
+        .run(nextVersion, now, existing.jobId, existing.version);
+      if (res.changes !== 1) {
+        throw new MediaJobConflictError(`Concurrent modification on media job "${jobId}"`);
+      }
+      return MediaJobRecordSchema.parse({
+        ...existing,
+        ownerPid: null,
+        version: nextVersion,
+        updatedAt: now,
+      });
+    });
+  }
+
   /** Claim the paid transition before making the refine POST. A crash leaves only the preview ID. */
   claimMeshyRefine(
     jobId: string,

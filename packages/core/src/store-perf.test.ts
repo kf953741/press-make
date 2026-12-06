@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
-import { mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { constants as fsConstants } from "node:fs";
+import { copyFile, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
@@ -9,8 +10,12 @@ import { sha256FileStreaming, sha256Hex } from "@pressmake/protocol/node";
 import { SandboxViolationError } from "./sandbox.js";
 import {
   LocalCasStore,
+  SOURCE_STAT_HASH_CACHE_MIN_BYTES,
   assertNoCaseEquivalentPaths,
+  clearSourceStatHashCache,
+  copyFileCowOrStream,
   copyTrackedWorkspace,
+  getSourceStatHashCacheStats,
   runBoundedParallel,
 } from "./store.js";
 
@@ -338,5 +343,92 @@ describe("CAS store hot-path performance, bounded parallelism & safety", () => {
       spy.mockRestore();
     }
     expect(await readdir(abortExt)).toEqual([]);
+  });
+
+  it("P1-3: copyFileCowOrStream safely falls back from COPYFILE_FICLONE on unsupported filesystems while preserving EEXIST protection", async () => {
+    const root = await makeTempDir();
+    const src = path.join(root, "source.glb");
+    const payload = randomBytes(128 * 1024);
+    await writeFile(src, payload);
+
+    for (const errCode of ["EXDEV", "ENOTSUP", "EOPNOTSUPP", "ENOSYS"] as const) {
+      const dst = path.join(root, `fallback-${errCode}.glb`);
+      const seenModes: Array<number | undefined> = [];
+      const fallbackCopyImpl: typeof copyFile = async (from, to, mode) => {
+        seenModes.push(mode);
+        if (mode && (mode & (fsConstants.COPYFILE_FICLONE_FORCE | fsConstants.COPYFILE_FICLONE)) !== 0) {
+          const err = new Error(`Simulated ${errCode}`) as NodeJS.ErrnoException;
+          err.code = errCode;
+          throw err;
+        }
+        return copyFile(from, to, mode);
+      };
+
+      const usedMode = await copyFileCowOrStream(src, dst, payload.byteLength, {
+        copyFileImpl: fallbackCopyImpl,
+      });
+      expect(usedMode).toBe("copy");
+      expect(seenModes).toContain(fsConstants.COPYFILE_EXCL | fsConstants.COPYFILE_FICLONE);
+      expect(seenModes[seenModes.length - 1]).toBe(fsConstants.COPYFILE_EXCL);
+      expect((await readFile(dst)).equals(payload)).toBe(true);
+    }
+
+    // Existing destination must still fail closed with EEXIST (never silently overwritten)
+    const existingDst = path.join(root, "already-exists.glb");
+    await writeFile(existingDst, "keep-me");
+    await expect(copyFileCowOrStream(src, existingDst, payload.byteLength)).rejects.toMatchObject({
+      code: "EEXIST",
+    });
+    expect(await readFile(existingDst, "utf8")).toBe("keep-me");
+  });
+
+  it("P1-3: stat-keyed hash cache avoids re-hashing large art-source files across snapshots/copies and catches 1-byte tampering even with forged mtime", async () => {
+    clearSourceStatHashCache();
+    const root = await makeTempDir();
+    const ws = path.join(root, "ws-cache");
+    const copiedWs = path.join(root, "ws-copied");
+    const casDir = path.join(root, "cas-cache");
+    await mkdir(path.join(ws, "art-source"), { recursive: true });
+    await mkdir(path.join(ws, "src"), { recursive: true });
+
+    const bigAssetPath = path.join(ws, "art-source", "hero-raw.glb");
+    const bigPayload = randomBytes(Math.max(256 * 1024, SOURCE_STAT_HASH_CACHE_MIN_BYTES * 2));
+    await writeFile(bigAssetPath, bigPayload);
+    await writeFile(path.join(ws, "src", "config.json"), '{"schemaVersion":1,"specs":[],"values":{"speed":1}}\n', "utf8");
+
+    const store = new LocalCasStore(casDir);
+    await store.init();
+
+    // 1. First snapshot hashes the large asset once (cache miss)
+    const snap1 = await store.snapshotSource(ws);
+    const statsAfterFirst = getSourceStatHashCacheStats();
+    expect(statsAfterFirst.misses).toBeGreaterThanOrEqual(1);
+
+    // 2. Repeated digest + snapshot + copyTrackedWorkspace + snapshot(copiedWs) hit stat cache with ZERO extra misses
+    const digest1 = await store.computeSourceDigest(ws);
+    expect(digest1).toBe(snap1.sourceRev);
+    const statsAfterDigest = getSourceStatHashCacheStats();
+    expect(statsAfterDigest.hits).toBeGreaterThan(statsAfterFirst.hits);
+    expect(statsAfterDigest.misses).toBe(statsAfterFirst.misses);
+
+    await copyTrackedWorkspace(ws, copiedWs);
+    const copiedSnap = await store.snapshotSource(copiedWs);
+    expect(copiedSnap.sourceRev).toBe(snap1.sourceRev);
+    const statsAfterCopySnap = getSourceStatHashCacheStats();
+    expect(statsAfterCopySnap.hits).toBeGreaterThan(statsAfterDigest.hits);
+    expect(statsAfterCopySnap.misses).toBe(statsAfterDigest.misses);
+
+    // 3. Flip 1 SINGLE BYTE in-place (identical size) AND forge original mtime via utimes -> ctimeNs change MUST force rehash!
+    const origStat = await stat(bigAssetPath);
+    const tampered = Buffer.from(bigPayload);
+    const midIdx = Math.floor(tampered.length / 2);
+    tampered[midIdx] = (tampered[midIdx] ?? 0) ^ 0xff;
+    await writeFile(bigAssetPath, tampered);
+    await utimes(bigAssetPath, origStat.atime, origStat.mtime);
+
+    const snap2 = await store.snapshotSource(ws);
+    expect(snap2.sourceRev).not.toBe(snap1.sourceRev);
+    const statsAfterTamper = getSourceStatHashCacheStats();
+    expect(statsAfterTamper.misses).toBe(statsAfterCopySnap.misses + 1);
   });
 });

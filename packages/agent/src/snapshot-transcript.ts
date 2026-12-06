@@ -86,14 +86,20 @@ export function extractPortableTranscript(
         transcript?: Array<{ role?: string; text?: string; at?: string }>;
       };
       const out: PortableTranscriptEntry[] = [];
+      let topLevelSummaryText: string | null = null;
       if (typeof parsed.summary === "string" && parsed.summary.trim()) {
-        out.push({
-          role: "assistant",
-          text: redactSecrets(parsed.summary.trim(), []).slice(0, maxEntryChars),
-          at: snapshot.savedAt,
-        });
+        const redactedSummary = redactSecrets(parsed.summary.trim(), []).slice(0, maxEntryChars);
+        if (redactedSummary) {
+          topLevelSummaryText = redactedSummary;
+          out.push({
+            role: "assistant",
+            text: redactedSummary,
+            at: snapshot.savedAt,
+          });
+        }
       }
       if (Array.isArray(parsed.transcript)) {
+        let dedupedTopSummary = false;
         for (const item of parsed.transcript) {
           if (
             item &&
@@ -101,10 +107,26 @@ export function extractPortableTranscript(
             typeof item.text === "string" &&
             item.text.trim()
           ) {
+            const entryText = redactSecrets(item.text.trim(), []).slice(0, maxEntryChars);
+            if (!entryText) continue;
+            const entryAt = typeof item.at === "string" && item.at ? item.at : snapshot.savedAt;
+            // Backwards-compatible dedup: legacy compacted snapshots stored identical text
+            // in both top-level `summary` and `transcript[0]`.
+            if (
+              !dedupedTopSummary &&
+              topLevelSummaryText !== null &&
+              out.length === 1 &&
+              item.role === "assistant" &&
+              entryText === topLevelSummaryText
+            ) {
+              dedupedTopSummary = true;
+              out[0] = { role: "assistant", text: topLevelSummaryText, at: entryAt };
+              continue;
+            }
             out.push({
               role: item.role,
-              text: redactSecrets(item.text.trim(), []).slice(0, maxEntryChars),
-              at: typeof item.at === "string" && item.at ? item.at : snapshot.savedAt,
+              text: entryText,
+              at: entryAt,
             });
           }
         }

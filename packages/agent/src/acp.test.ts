@@ -1680,4 +1680,76 @@ describe("AcpCodingSession end-to-end lifecycle (execute, stdio relay, fork/fall
     expect(lingerRes.errorMessage).toContain("fatal crash before close");
     expect(elapsed).toBeLessThan(1_800);
   });
+
+  it("P1-5: extractPortableTranscript deduplicates legacy snapshots that stored identical text in both summary and transcript[0]", () => {
+    const ts = "2026-12-06T12:00:00.000Z";
+    const longSummary = `已压缩 acp-cli 会话上下文，下一轮将以精简摘要开启干净线程。\n提炼摘要：\n- ${"保留派对竞技场核心物理手感和角色碰撞参数 ".repeat(40)}`;
+
+    // 1. Legacy compacted snapshot containing BOTH top-level `summary` and duplicate `transcript[0]`
+    const legacyCompacted = ExternalCliSnapshotSchema.parse({
+      formatVersion: 1,
+      adapterKind: "acp-cli",
+      provider: "acp-cli",
+      modelId: "gemini-4-neon",
+      restoreCapability: "transcript-only",
+      cliSessionId: null,
+      payloadJson: JSON.stringify({
+        compacted: true,
+        compactedAt: ts,
+        summary: longSummary,
+        transcript: [
+          { role: "assistant", text: longSummary, at: ts },
+          { role: "user", text: "继续优化角色抓取动作", at: "2026-12-06T12:01:00.000Z" },
+        ],
+      }),
+      activeLeafId: null,
+      savedAt: ts,
+    });
+    const deduped = extractPortableTranscript(legacyCompacted, { maxEntryChars: 400 });
+    expect(deduped).toHaveLength(2);
+    expect(deduped[0]).toMatchObject({ role: "assistant", at: ts });
+    expect(deduped[0]?.text).toContain("已压缩 acp-cli 会话上下文");
+    expect(deduped[1]).toMatchObject({ role: "user", text: "继续优化角色抓取动作" });
+
+    // 2. Newly compacted snapshot storing summary only in transcript[0]
+    const modernCompacted = ExternalCliSnapshotSchema.parse({
+      formatVersion: 1,
+      adapterKind: "codex-cli",
+      provider: "codex-cli",
+      modelId: "gpt-5.4",
+      restoreCapability: "transcript-only",
+      cliSessionId: null,
+      payloadJson: JSON.stringify({
+        compacted: true,
+        compactedAt: ts,
+        transcript: [{ role: "assistant", text: longSummary, at: ts }],
+      }),
+      activeLeafId: null,
+      savedAt: ts,
+    });
+    const modernEntries = extractPortableTranscript(modernCompacted, { maxEntryChars: 400 });
+    expect(modernEntries).toHaveLength(1);
+    expect(modernEntries[0]?.text).toBe(deduped[0]?.text);
+
+    // 3. Distinct top-level summary + unrelated assistant message are both preserved
+    const distinctSnap = ExternalCliSnapshotSchema.parse({
+      formatVersion: 1,
+      adapterKind: "claude-code",
+      provider: "claude-code",
+      modelId: "claude-sonnet-4-6",
+      restoreCapability: "transcript-only",
+      cliSessionId: null,
+      payloadJson: JSON.stringify({
+        summary: "Earlier milestone summary",
+        transcript: [{ role: "assistant", text: "Follow-up assistant message", at: ts }],
+      }),
+      activeLeafId: null,
+      savedAt: ts,
+    });
+    const distinctEntries = extractPortableTranscript(distinctSnap);
+    expect(distinctEntries.map((e) => e.text)).toEqual([
+      "Earlier milestone summary",
+      "Follow-up assistant message",
+    ]);
+  });
 });

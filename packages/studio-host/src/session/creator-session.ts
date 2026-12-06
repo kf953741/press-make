@@ -633,7 +633,11 @@ export class CreatorSession {
       const parsedView = EditableDocumentViewSchema.safeParse(persisted.documentView);
       if (parsedView.success) {
         const restoredView = parsedView.data;
-        // Ensure latest asset slots and specs stay coherent while preserving draft values/entities
+        // Ensure latest asset slots, declared entities, and art recipe stay coherent while preserving draft edits
+        const restoredEntities =
+          restoredView.entities.length > 0 ? restoredView.entities : defaultDoc.entities;
+        const restoredCameraEntityId =
+          restoredView.cameraEntityId ?? defaultDoc.cameraEntityId;
         const mergedView = EditableDocumentViewSchema.parse({
           ...restoredView,
           engineId: options.engineId,
@@ -643,6 +647,8 @@ export class CreatorSession {
             : defaultDoc.artRecipeId
               ? { artRecipeId: defaultDoc.artRecipeId }
               : {}),
+          entities: restoredEntities,
+          ...(restoredCameraEntityId ? { cameraEntityId: restoredCameraEntityId } : {}),
           assetSlots:
             restoredView.assetSlots.length > 0 ? restoredView.assetSlots : defaultDoc.assetSlots,
         });

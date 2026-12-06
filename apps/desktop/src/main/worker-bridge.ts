@@ -140,6 +140,7 @@ export class StudioWorkerBridge {
       workerEntryPath: string;
       driveHelperPath?: string;
       studioSkillsDir?: string;
+      mediaJobsDbPath?: string;
       libraryRoots?: readonly string[];
       engineOptions: Phaser2DEngineOptions;
       enginesOptions?: StudioEnginesOptions;
@@ -187,6 +188,9 @@ export class StudioWorkerBridge {
     const userDataDir = app.getPath("userData");
     const workerTempDir = path.join(userDataDir, "worker-tmp");
     const externalStagingBaseDir = await resolveExternalStagingBaseDir(userDataDir);
+    const mediaJobsDbPath = this.opts.mediaJobsDbPath?.trim()
+      ? path.resolve(this.opts.mediaJobsDbPath.trim())
+      : path.join(userDataDir, "media-jobs.sqlite");
     await mkdir(workerTempDir, { recursive: true });
     await mkdir(externalStagingBaseDir, { recursive: true, mode: 0o700 });
     await pruneOrphanedExternalStaging(externalStagingBaseDir);
@@ -612,6 +616,7 @@ export class StudioWorkerBridge {
         enginesOptions: this.opts.enginesOptions,
         driveHelperPath: this.opts.driveHelperPath,
         externalStagingBaseDir,
+        mediaJobsDbPath,
         studioSkillsDir: this.opts.studioSkillsDir,
         libraryRoots: this.opts.libraryRoots,
         hasNativePlaySessions: Boolean(playSessions),

@@ -49,6 +49,7 @@ vi.mock("electron", async () => {
     postMessage(
       input: {
         externalStagingBaseDir?: string;
+        mediaJobsDbPath?: string;
         sharedVerification?: {
           driverKind: "browser_electron" | "browser_playwright";
           driverVersion: string;
@@ -66,6 +67,7 @@ vi.mock("electron", async () => {
         undefined,
         undefined,
         input.sharedVerification,
+        input.mediaJobsDbPath,
       );
     }
     kill() { this.emit("exit", 0); }
@@ -1024,6 +1026,10 @@ it("wires Electron shared verification transport and CreatorSession verified ass
     }>("undoEditCommand", ids);
     expect(undoneToV3.result.status).toBe("accepted");
     expect(undoneToV3.snapshot.documentView.assetSlots.find((s) => s.slotId === "hero-boat")?.adoptedHash).toBe(crimsonHash);
+
+    // P2-1: Desktop worker injects shared `<userData>/media-jobs.sqlite` and NEVER creates a project-local ghost DB!
+    await expect(lstat(path.join(projectDir, ".pressmake", "media-jobs.sqlite"))).rejects.toMatchObject({ code: "ENOENT" });
+    expect((await lstat(path.join(fixture.root, "media-jobs.sqlite"))).isFile()).toBe(true);
   } finally {
     await bridge.stop();
     await rm(fixture.root, { recursive: true, force: true });

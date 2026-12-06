@@ -120,6 +120,7 @@ function startWorker(): void {
       enginesOptions?: StudioEnginesOptions;
       driveHelperPath?: string;
       externalStagingBaseDir?: string;
+      mediaJobsDbPath?: string;
       studioSkillsDir?: string;
       libraryRoots?: readonly string[];
       hasNativePlaySessions?: boolean;
@@ -141,6 +142,7 @@ function startWorker(): void {
       msg.libraryRoots,
       msg.hasNativePlaySessions,
       msg.sharedVerification,
+      msg.mediaJobsDbPath,
     );
   });
 }
@@ -158,6 +160,7 @@ export function attachStudioHost(
     driverKind: "browser_electron" | "browser_playwright";
     driverVersion: string;
   },
+  mediaJobsDbPath?: string,
 ): void {
   const post = (msg: WorkerToMainMessage) => port.postMessage(msg);
 
@@ -615,6 +618,7 @@ export function attachStudioHost(
     ...(enginesOptions ? { enginesOptions } : {}),
     ...(driveHelperPath ? { driveHelperPath } : {}),
     ...(externalStagingBaseDir ? { externalStagingBaseDir } : {}),
+    ...(mediaJobsDbPath ? { mediaJobsDbPath } : {}),
     ...(studioSkillsDir ? { studioSkillsDir } : {}),
   });
   host.subscribe((ev) => {

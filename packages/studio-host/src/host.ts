@@ -396,6 +396,7 @@ export class StudioHost {
   private enginesOptions?: StudioEnginesOptions;
   private readonly prebuiltSampleArtifact?: BuiltArtifact;
   private readonly externalStagingBaseDir?: string;
+  private readonly mediaJobsDbPath?: string;
   private readonly studioSkillsDir?: string;
   private readonly pendingPlans = new Map<string, PendingPlan>();
   private readonly imagePreviewCandidates = new Map<string, ImagePreviewCandidateRecord>();
@@ -464,6 +465,7 @@ export class StudioHost {
       this.prebuiltSampleArtifact = options.prebuiltSampleArtifact;
     }
     if (options.externalStagingBaseDir) this.externalStagingBaseDir = options.externalStagingBaseDir;
+    if (options.mediaJobsDbPath) this.mediaJobsDbPath = options.mediaJobsDbPath;
     const defaultStudioSkillsDir = path.resolve(
       path.dirname(fileURLToPath(import.meta.url)),
       "../../agent/skills",
@@ -934,7 +936,10 @@ export class StudioHost {
     this.enginePluginRegistry.ensureEnabledForProject(opened.project.engineId);
     this.activeProject = { ...opened, projectSessionId: randomUUID() };
     try {
-      this.activeMediaContext = createHostProjectMediaContext(this.activeProject);
+      this.activeMediaContext = createHostProjectMediaContext(
+        this.activeProject,
+        this.mediaJobsDbPath ? { mediaJobsDbPath: this.mediaJobsDbPath } : undefined,
+      );
       this.activeCreatorSession = await openHostCreatorSession({
         workspaceDir: opened.canonicalWorkspaceDir,
         projectId: opened.project.projectId,

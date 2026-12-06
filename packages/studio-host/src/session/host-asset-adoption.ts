@@ -34,8 +34,18 @@ const MAX_STAGED_ASSET_BYTES = 64 * 1024 * 1024;
 export type StagedSlotProvenance = Readonly<Pick<AssetProvenance, "source"> &
   Partial<Pick<AssetProvenance, "license" | "provider" | "model" | "prompt">>>;
 
+export interface HostProjectMediaContextOptions {
+  /**
+   * Optional shared global `media-jobs.sqlite` path injected by the desktop host.
+   * All media job reads/writes stay scoped by `projectId`. When omitted (standalone CLI/tests),
+   * falls back to `<project>/.pressmake/media-jobs.sqlite`.
+   */
+  readonly mediaJobsDbPath?: string;
+}
+
 export interface HostProjectMediaContext {
   readonly projectId: string;
+  readonly mediaJobsDbPath: string;
   readonly mediaJobJournal: MediaJobJournal;
   readonly verifiedIntakeRegistry: Map<string, VerifiedAssetIntakeRecord>;
   readonly stagingAssetRootDir: string;
@@ -70,9 +80,14 @@ export interface HostProjectMediaContext {
 
 export function createHostProjectMediaContext(
   ctx: Pick<OpenProjectSession, "project" | "metaDir" | "canonicalWorkspaceDir">,
+  options?: HostProjectMediaContextOptions,
 ): HostProjectMediaContext {
   const projectId = ctx.project.projectId;
-  const mediaJobJournal = new MediaJobJournal(path.join(ctx.metaDir, "media-jobs.sqlite"));
+  const configuredDbPath = options?.mediaJobsDbPath?.trim();
+  const mediaJobsDbPath = configuredDbPath
+    ? path.resolve(configuredDbPath)
+    : path.join(ctx.metaDir, "media-jobs.sqlite");
+  const mediaJobJournal = new MediaJobJournal(mediaJobsDbPath);
   const verifiedIntakeRegistry = new Map<string, VerifiedAssetIntakeRecord>();
   const stagingAssetRootDir = path.join(ctx.metaDir, "staged-assets");
   const assetAdoptionVerifier = createMediaJobAndIntakeAssetVerifier({
@@ -88,6 +103,7 @@ export function createHostProjectMediaContext(
 
   return {
     projectId,
+    mediaJobsDbPath: mediaJobJournal.dbPath,
     mediaJobJournal,
     verifiedIntakeRegistry,
     stagingAssetRootDir,
