@@ -14,7 +14,12 @@ import { assessNonBlankCanvasFrame } from "./kernel.js";
 function makeFastSmokeGameHtml(opts?: {
   includeHook?: boolean;
   blankCanvas?: boolean;
+  blankWhiteCanvas?: boolean;
+  darkNocturnalScene?: boolean;
   throwOnBoot?: boolean;
+  unhandledRejection?: boolean;
+  missingTexture404?: boolean;
+  harmlessWarnings?: boolean;
   throwOnInput?: boolean;
   inertStartButton?: boolean;
   requireTouchInput?: boolean;
@@ -23,6 +28,8 @@ function makeFastSmokeGameHtml(opts?: {
 }): string {
   const includeHook = opts?.includeHook ?? true;
   const blankCanvas = opts?.blankCanvas ?? false;
+  const blankWhiteCanvas = opts?.blankWhiteCanvas ?? false;
+  const darkNocturnalScene = opts?.darkNocturnalScene ?? false;
   return `<!doctype html>
 <html>
 <head>
@@ -40,7 +47,10 @@ function makeFastSmokeGameHtml(opts?: {
   <button id="btn-start">Start</button>
   <script>
     ${opts?.throwOnBoot ? 'throw new Error("Broken tweak runtime crash");' : ""}
+    ${opts?.unhandledRejection ? 'Promise.reject(new TypeError("Unhandled spawn hero failure"));' : ""}
     ${opts?.logConsoleError ? 'console.error("Shader uniform binding failed");' : ""}
+    ${opts?.missingTexture404 ? 'const missingTex = new Image(); missingTex.src = "/assets/missing-hero.png"; document.body.appendChild(missingTex);' : ""}
+    ${opts?.harmlessWarnings ? 'console.warn("THREE.WebGLRenderer: deprecated setting"); void fetch("/assets/bundle.js.map").catch(() => {});' : ""}
     const qs = new URLSearchParams(window.location.search);
     const rawSeed = qs.get("seed");
     const seed = ${
@@ -56,7 +66,18 @@ function makeFastSmokeGameHtml(opts?: {
       ${
         blankCanvas
           ? 'ctx.fillStyle = "#000000"; ctx.fillRect(0, 0, canvas.width, canvas.height);'
-          : `const grad = ctx.createLinearGradient(0, 0, 0, canvas.height);
+          : blankWhiteCanvas
+            ? 'ctx.fillStyle = "#ffffff"; ctx.fillRect(0, 0, canvas.width, canvas.height);'
+            : darkNocturnalScene
+              ? `ctx.fillStyle = "#040812";
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      ctx.fillStyle = "#0a1324";
+      ctx.fillRect(0, canvas.height * 0.72, canvas.width, canvas.height * 0.28);
+      ctx.fillStyle = "#00f5d4";
+      ctx.fillRect(state.playerX, state.playerY, 44, 48);
+      ctx.fillStyle = "#ffb703";
+      ctx.fillRect(460, 140, 20, 20);`
+              : `const grad = ctx.createLinearGradient(0, 0, 0, canvas.height);
       grad.addColorStop(0, "#1b4965");
       grad.addColorStop(1, "#f4a261");
       ctx.fillStyle = grad;
@@ -339,6 +360,31 @@ describe("PlaywrightPlaytestRunner fastSmoke mode", () => {
         verify: (ev) => {
           const canvasAssertion = ev.assertions.find((a) => a.id === "fast_smoke_render");
           expect(canvasAssertion?.passed).toBe(false);
+          expect(canvasAssertion?.message).toMatch(/BLANK_BLACK/i);
+        },
+      },
+      {
+        name: "blank solid-white canvas",
+        html: makeFastSmokeGameHtml({ blankWhiteCanvas: true }),
+        verify: (ev) => {
+          const canvasAssertion = ev.assertions.find((a) => a.id === "fast_smoke_render");
+          expect(canvasAssertion?.passed).toBe(false);
+          expect(canvasAssertion?.message).toMatch(/BLANK_WHITE/i);
+        },
+      },
+      {
+        name: "unhandled promise rejection",
+        html: makeFastSmokeGameHtml({ unhandledRejection: true }),
+        verify: (ev) => {
+          expect(ev.pageErrors.length).toBeGreaterThan(0);
+          expect(ev.pageErrors.join("\n")).toContain("Unhandled spawn hero failure");
+        },
+      },
+      {
+        name: "missing 404 texture asset",
+        html: makeFastSmokeGameHtml({ missingTexture404: true }),
+        verify: (ev) => {
+          expect(ev.consoleErrors.join("\n")).toContain("/assets/missing-hero.png");
         },
       },
       {
@@ -430,5 +476,29 @@ describe("PlaywrightPlaytestRunner fastSmoke mode", () => {
         allowFastTrackSmoke: true,
       }),
     ).toEqual({ promotable: true, reasons: [] });
+  }, 30_000);
+
+  it("100% passes dark-scene nocturnal games with harmless warnings and .map probes (zero false positives)", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "pm-fast-smoke-dark-"));
+    tempDirs.push(root);
+    const artifact = await buildSealedTestArtifact(
+      root,
+      makeFastSmokeGameHtml({ darkNocturnalScene: true, harmlessWarnings: true }),
+    );
+    const runner = new PlaywrightPlaytestRunner();
+    const evidence = await runner.run({
+      artifact,
+      profile: STRICT_DUAL_VIEWPORT_PROFILE,
+      seed: 42,
+      startSceneId: "cove-main",
+      evidenceOutputDir: path.join(root, "evidence"),
+      fastSmoke: true,
+    });
+    expect(evidence.promotable).toBe(true);
+    expect(evidence.pageErrors).toEqual([]);
+    expect(evidence.consoleErrors).toEqual([]);
+    const render = evidence.assertions.find((a) => a.id === "fast_smoke_render");
+    expect(render?.passed).toBe(true);
+    expect(render?.message).toContain("valid dark scene");
   }, 30_000);
 });
