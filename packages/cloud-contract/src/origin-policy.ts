@@ -31,6 +31,14 @@ export const GAME_IFRAME_SANDBOX_TOKENS = ["allow-scripts", "allow-same-origin"]
 export const GAME_IFRAME_SANDBOX_VALUE = GAME_IFRAME_SANDBOX_TOKENS.join(" ");
 export const GAME_IFRAME_ALLOW_VALUE = "fullscreen; autoplay; gamepad" as const;
 
+/**
+ * Custom desktop protocol scheme permitted alongside `PORTAL_ORIGIN` in sandbox/embed
+ * `frame-ancestors` policies so PressMake Desktop (`pressmake://workbench`) can host
+ * in-app sandboxed game playback without ever opening framing to public third-party sites.
+ */
+export const DESKTOP_EMBED_ANCESTOR_SCHEME = "pressmake:" as const;
+export const GITHUB_AVATAR_ORIGIN = "https://avatars.githubusercontent.com" as const;
+
 export interface CloudOriginConfigInput {
   readonly portalOrigin?: string;
   readonly sandboxHostPattern?: string;
@@ -83,6 +91,12 @@ export interface SandboxResponseHeaderOptions {
   readonly config?: CloudOriginConfigInput | NormalizedCloudOriginConfig;
   readonly contentType: string;
   readonly allowWasmEval: boolean;
+  /**
+   * Permits the desktop custom protocol (`pressmake:`) in `frame-ancestors` alongside
+   * `PORTAL_ORIGIN` so PressMake Desktop can embed `/g/<id>?embed=1` or the sandbox directly.
+   * Defaults to `true`; NEVER opens `*` or third-party web origins.
+   */
+  readonly allowDesktopEmbed?: boolean;
   readonly cacheMode?: "immutable" | "no-store";
   readonly contentLength?: number;
   readonly etag?: string;
@@ -91,9 +105,29 @@ export interface SandboxResponseHeaderOptions {
 export interface PortalResponseHeaderOptions {
   readonly sandboxOrigin?: string;
   readonly allowTurnstile?: boolean;
+  /**
+   * Opt-in strictly for the chromeless desktop embed shell (`GET /g/<releaseId>?embed=1`).
+   * Sets `frame-ancestors pressmake:` and omits `X-Frame-Options: DENY` while keeping public web
+   * framing completely blocked. MUST stay false/omitted for `/`, `/g/<id>`, and `/auth/desktop`.
+   */
+  readonly allowDesktopEmbed?: boolean;
+  /** Narrowly allows `https://avatars.githubusercontent.com` in `img-src` for GitHub OAuth avatars. */
+  readonly allowGithubAvatars?: boolean;
   readonly noindex?: boolean;
   readonly contentType?: string;
   readonly cacheControl?: string;
+}
+
+export interface PortalCoverResponseHeaderOptions {
+  readonly contentType: "image/png" | "image/jpeg" | "image/webp";
+  readonly contentLength?: number;
+  readonly noindex?: boolean;
+  readonly cacheControl?: string;
+}
+
+export interface DesktopWorkbenchCloudCspSources {
+  readonly imgSrc: readonly string[];
+  readonly frameSrc: readonly string[];
 }
 
 function isLocalhostDomain(hostname: string): boolean {
@@ -367,6 +401,36 @@ export function resolveCloudOriginConfigFromEnv(
   });
 }
 
+/**
+ * Resolves the cloud origin configuration for PressMake Desktop Main process.
+ * Automatically enables `allowLocalhostHttp` ONLY when the configured portal override points
+ * to a loopback/localhost hostname (`localhost`, `127.0.0.1`, `*.localhost`), while strictly
+ * requiring `https://` for every non-localhost portal origin.
+ */
+export function resolveDesktopCloudOriginConfigFromEnv(
+  env: Readonly<Record<string, string | undefined>>,
+): NormalizedCloudOriginConfig {
+  const rawPortal =
+    env[CLOUD_ENV_VARS.desktopPortalOriginOverride]?.trim() ||
+    env[CLOUD_ENV_VARS.portalOrigin]?.trim();
+  const rawSandbox = env[CLOUD_ENV_VARS.sandboxHostPattern]?.trim();
+
+  let allowLocalhostHttp = false;
+  if (rawPortal) {
+    try {
+      allowLocalhostHttp = isLocalhostDomain(new URL(rawPortal).hostname.toLowerCase());
+    } catch {
+      allowLocalhostHttp = false;
+    }
+  }
+
+  return normalizeCloudOriginConfig({
+    ...(rawPortal !== undefined ? { portalOrigin: rawPortal } : {}),
+    ...(rawSandbox !== undefined ? { sandboxHostPattern: rawSandbox } : {}),
+    allowLocalhostHttp,
+  });
+}
+
 export function deriveCloudflareWorkerRoutes(
   config?: CloudOriginConfigInput | NormalizedCloudOriginConfig,
 ): CloudflareWorkerRouteTopology {
@@ -418,6 +482,21 @@ export function buildPortalPlayUrl(
   const cfg = ensureNormalizedConfig(config);
   const id = assertValidReleaseId(releaseId);
   return `${cfg.portalOrigin}/g/${id}`;
+}
+
+export function buildPortalEmbedPlayUrl(
+  releaseId: string,
+  config?: CloudOriginConfigInput | NormalizedCloudOriginConfig,
+): string {
+  return `${buildPortalPlayUrl(releaseId, config)}?embed=1`;
+}
+
+export function buildSandboxCspWildcardOrigin(
+  config?: CloudOriginConfigInput | NormalizedCloudOriginConfig,
+): string {
+  const cfg = ensureNormalizedConfig(config);
+  const portSuffix = cfg.sandboxPort ? `:${cfg.sandboxPort}` : "";
+  return `${cfg.sandboxProtocol}//*.${cfg.sandboxParentDomain}${portSuffix}`;
 }
 
 export function buildPortalCoverUrl(
@@ -550,22 +629,44 @@ export function buildGameIframeAttributes(params: {
   };
 }
 
+export function buildPortalEmbedIframeAttributes(params: {
+  readonly releaseId: string;
+  readonly title: string;
+  readonly config?: CloudOriginConfigInput | NormalizedCloudOriginConfig;
+  readonly loading?: "eager" | "lazy";
+}): GameIframeAttributes {
+  return {
+    src: buildPortalEmbedPlayUrl(params.releaseId, params.config),
+    sandbox: GAME_IFRAME_SANDBOX_VALUE,
+    allow: GAME_IFRAME_ALLOW_VALUE,
+    referrerpolicy: "no-referrer",
+    title: params.title,
+    loading: params.loading ?? "eager",
+  };
+}
+
 /**
  * Builds the strict Content-Security-Policy header for game sandbox origins (`g-{releaseId}.*`).
  * - Blocks all external network egress (`default-src 'none'`, `connect-src 'self' data: blob:`)
  * - Blocks Service Workers / nested workers (`worker-src 'none'`, `child-src 'none'`)
  * - Blocks plugins, `<base>` hijacking, and form submissions
- * - Locks framing strictly to `PORTAL_ORIGIN` via `frame-ancestors`
+ * - Locks framing strictly to `PORTAL_ORIGIN` and (by default) the `pressmake:` desktop scheme
+ *   via `frame-ancestors`, blocking every third-party website on the public internet
  * - Grants `'wasm-unsafe-eval'` ONLY when needed (Three.js Meshopt decoder or explicit `.wasm` file)
  */
 export function buildSandboxCsp(options: {
   readonly config?: CloudOriginConfigInput | NormalizedCloudOriginConfig;
   readonly allowWasmEval: boolean;
+  readonly allowDesktopEmbed?: boolean;
 }): string {
   const cfg = ensureNormalizedConfig(options.config);
   const scriptSrc = options.allowWasmEval
     ? "script-src 'self' 'wasm-unsafe-eval'"
     : "script-src 'self'";
+  const frameAncestors =
+    options.allowDesktopEmbed === false
+      ? `frame-ancestors ${cfg.portalOrigin}`
+      : `frame-ancestors ${cfg.portalOrigin} ${DESKTOP_EMBED_ANCESTOR_SCHEME}`;
   return [
     "default-src 'none'",
     scriptSrc,
@@ -580,7 +681,7 @@ export function buildSandboxCsp(options: {
     "base-uri 'none'",
     "form-action 'none'",
     `sandbox ${GAME_IFRAME_SANDBOX_VALUE}`,
-    `frame-ancestors ${cfg.portalOrigin}`,
+    frameAncestors,
   ].join("; ");
 }
 
@@ -593,6 +694,9 @@ export function buildSandboxResponseHeaders(
     "content-security-policy": buildSandboxCsp({
       ...(options.config !== undefined ? { config: options.config } : {}),
       allowWasmEval: options.allowWasmEval,
+      ...(options.allowDesktopEmbed !== undefined
+        ? { allowDesktopEmbed: options.allowDesktopEmbed }
+        : {}),
     }),
     "x-content-type-options": "nosniff",
     "referrer-policy": "no-referrer",
@@ -616,9 +720,12 @@ export function buildSandboxResponseHeaders(
 export function buildPortalCsp(options: {
   readonly sandboxOrigin?: string;
   readonly allowTurnstile?: boolean;
+  readonly allowDesktopEmbed?: boolean;
+  readonly allowGithubAvatars?: boolean;
 } = {}): string {
   const turnstileOrigin = "https://challenges.cloudflare.com";
   const scriptParts = ["'self'"];
+  const imgParts = ["'self'", "data:", "blob:"];
   const connectParts = ["'self'"];
   const frameParts: string[] = [];
 
@@ -630,19 +737,26 @@ export function buildPortalCsp(options: {
     connectParts.push(turnstileOrigin);
     frameParts.push(turnstileOrigin);
   }
+  if (options.allowGithubAvatars) {
+    imgParts.push(GITHUB_AVATAR_ORIGIN);
+  }
+
+  const frameAncestors = options.allowDesktopEmbed
+    ? `frame-ancestors ${DESKTOP_EMBED_ANCESTOR_SCHEME}`
+    : "frame-ancestors 'none'";
 
   return [
     "default-src 'self'",
     `script-src ${scriptParts.join(" ")}`,
     "style-src 'self' 'unsafe-inline'",
-    "img-src 'self' data: blob:",
+    `img-src ${imgParts.join(" ")}`,
     "font-src 'self' data:",
     `connect-src ${connectParts.join(" ")}`,
     `frame-src ${frameParts.length > 0 ? frameParts.join(" ") : "'none'"}`,
     "object-src 'none'",
     "base-uri 'none'",
     "form-action 'self'",
-    "frame-ancestors 'none'",
+    frameAncestors,
   ].join("; ");
 }
 
@@ -654,8 +768,14 @@ export function buildPortalResponseHeaders(
     "content-security-policy": buildPortalCsp({
       ...(options.sandboxOrigin !== undefined ? { sandboxOrigin: options.sandboxOrigin } : {}),
       ...(options.allowTurnstile !== undefined ? { allowTurnstile: options.allowTurnstile } : {}),
+      ...(options.allowDesktopEmbed !== undefined
+        ? { allowDesktopEmbed: options.allowDesktopEmbed }
+        : {}),
+      ...(options.allowGithubAvatars !== undefined
+        ? { allowGithubAvatars: options.allowGithubAvatars }
+        : {}),
     }),
-    "x-frame-options": "DENY",
+    ...(options.allowDesktopEmbed ? {} : { "x-frame-options": "DENY" }),
     "x-content-type-options": "nosniff",
     "referrer-policy": "strict-origin-when-cross-origin",
     "permissions-policy": "camera=(), microphone=(), geolocation=(), payment=(), usb=()",
@@ -665,6 +785,156 @@ export function buildPortalResponseHeaders(
     headers["x-robots-tag"] = "noindex, nofollow";
   }
   return headers;
+}
+
+/**
+ * Builds response headers for `/cdn/covers/{releaseId}.{png|jpg|webp}`.
+ * Uses `Cross-Origin-Resource-Policy: cross-origin` so the desktop gallery (`pressmake://workbench`)
+ * can render 16:9 cover thumbnails without triggering Chromium CORP blocks, while keeping game
+ * sandbox assets locked to `same-origin`.
+ */
+export function buildPortalCoverResponseHeaders(
+  options: PortalCoverResponseHeaderOptions,
+): Readonly<Record<string, string>> {
+  const headers: Record<string, string> = {
+    "content-type": options.contentType,
+    "x-content-type-options": "nosniff",
+    "cross-origin-resource-policy": "cross-origin",
+    "cache-control":
+      options.cacheControl ??
+      `public, max-age=${CLOUD_LIMITS.immutableAssetCacheMaxAgeSeconds}, immutable`,
+  };
+  if (options.contentLength !== undefined) {
+    headers["content-length"] = String(options.contentLength);
+  }
+  if (options.noindex) {
+    headers["x-robots-tag"] = "noindex, nofollow";
+  }
+  return headers;
+}
+
+/**
+ * Returns the narrow CSP source additions needed by PressMake Desktop (`pressmake://workbench`)
+ * to load 16:9 community covers (`img-src`) and embed `/g/<id>?embed=1` + sandbox games (`frame-src`).
+ * Note: Desktop Workbench MUST keep `connect-src 'none'` — all API traffic stays in Main IPC.
+ */
+export function buildDesktopWorkbenchCloudCspSources(
+  config?: CloudOriginConfigInput | NormalizedCloudOriginConfig,
+): DesktopWorkbenchCloudCspSources {
+  const cfg = ensureNormalizedConfig(config);
+  return {
+    imgSrc: [cfg.portalOrigin],
+    frameSrc: [cfg.portalOrigin, buildSandboxCspWildcardOrigin(cfg)],
+  };
+}
+
+const PORTAL_COVER_PATH_RE = /^\/cdn\/covers\/([a-z0-9]{12,32})\.(png|jpg|webp)$/;
+const PORTAL_PLAY_PATH_RE = /^\/g\/([a-z0-9]{12,32})$/;
+
+function parseSafeHttpUrl(rawUrl: string): URL | null {
+  if (!rawUrl || /[\r\n\t\0]/.test(rawUrl)) return null;
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return null;
+    if (parsed.username || parsed.password) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function isSandboxUrlAllowed(parsed: URL, cfg: NormalizedCloudOriginConfig): boolean {
+  if (parsed.protocol !== cfg.sandboxProtocol) return false;
+  const hostClass = classifyCloudRequestHost(parsed.host, cfg);
+  if (hostClass.kind !== "sandbox") return false;
+  if (parsed.pathname === "/api/v1" || parsed.pathname.startsWith("/api/v1/")) return false;
+  return true;
+}
+
+/**
+ * Strict allowlist for `<img src>` cover loads inside PressMake Desktop's locked Workbench session.
+ */
+export function isAllowedDesktopCloudCoverUrl(
+  rawUrl: string,
+  config?: CloudOriginConfigInput | NormalizedCloudOriginConfig,
+): boolean {
+  const cfg = ensureNormalizedConfig(config);
+  const parsed = parseSafeHttpUrl(rawUrl);
+  if (!parsed) return false;
+  if (parsed.origin !== cfg.portalOrigin) return false;
+  return PORTAL_COVER_PATH_RE.test(parsed.pathname);
+}
+
+/**
+ * Strict allowlist for Electron `will-frame-navigate` and `subFrame` requests when playing a
+ * PressMake Cloud game inside `pressmake://workbench`.
+ * Permits ONLY:
+ * 1) `${portalOrigin}/g/<validReleaseId>?embed=1`
+ * 2) Exact sandbox release hosts (`g-{releaseId}.<sandboxParentDomain>/*`, excluding `/api/v1/*`)
+ */
+export function isAllowedDesktopCloudFrameUrl(
+  rawUrl: string,
+  config?: CloudOriginConfigInput | NormalizedCloudOriginConfig,
+): boolean {
+  const cfg = ensureNormalizedConfig(config);
+  const parsed = parseSafeHttpUrl(rawUrl);
+  if (!parsed) return false;
+  if (parsed.origin === cfg.portalOrigin) {
+    const match = PORTAL_PLAY_PATH_RE.exec(parsed.pathname);
+    return Boolean(match && isValidReleaseId(match[1]!) && parsed.searchParams.get("embed") === "1");
+  }
+  return isSandboxUrlAllowed(parsed, cfg);
+}
+
+/**
+ * Strict allowlist for Electron `session.webRequest.onBeforeRequest` inside PressMake Desktop's
+ * locked Workbench session. Keeps every non-cloud external domain, non-sandbox `*.bigsmart.cc`
+ * host, and direct renderer `/api/v1/*` request strictly blocked.
+ */
+export function isAllowedDesktopCloudSubresourceUrl(
+  rawUrl: string,
+  resourceType: string,
+  config?: CloudOriginConfigInput | NormalizedCloudOriginConfig,
+): boolean {
+  if (resourceType === "mainFrame") return false;
+  const cfg = ensureNormalizedConfig(config);
+  const parsed = parseSafeHttpUrl(rawUrl);
+  if (!parsed) return false;
+
+  if (resourceType === "subFrame") {
+    return isAllowedDesktopCloudFrameUrl(rawUrl, cfg);
+  }
+  if (resourceType === "image") {
+    if (isAllowedDesktopCloudCoverUrl(rawUrl, cfg)) return true;
+    return isSandboxUrlAllowed(parsed, cfg);
+  }
+  if (resourceType === "script") {
+    if (parsed.origin === cfg.portalOrigin && parsed.pathname === "/assets/portal-client.js") {
+      return true;
+    }
+    return isSandboxUrlAllowed(parsed, cfg);
+  }
+  return isSandboxUrlAllowed(parsed, cfg);
+}
+
+/**
+ * Validates whether an author avatar URL is safe to render without opening arbitrary third-party
+ * image origins (strictly GitHub OAuth avatars or same-origin portal `/cdn/*` paths).
+ */
+export function isSafeCloudAvatarUrl(
+  rawUrl: string,
+  config?: CloudOriginConfigInput | NormalizedCloudOriginConfig,
+): boolean {
+  const cfg = ensureNormalizedConfig(config);
+  const parsed = parseSafeHttpUrl(rawUrl);
+  if (!parsed) return false;
+  if (parsed.origin === GITHUB_AVATAR_ORIGIN && parsed.protocol === "https:") {
+    return true;
+  }
+  if (parsed.origin === cfg.portalOrigin && parsed.pathname.startsWith("/cdn/")) {
+    return true;
+  }
+  return false;
 }
 
 export function shouldNoIndexPortalRelease(visibility: CloudVisibility): boolean {

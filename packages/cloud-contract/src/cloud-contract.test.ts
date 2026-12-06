@@ -3,22 +3,34 @@ import {
   CLOUD_API_ROUTES,
   CLOUD_CONTRACT_VERSION,
   CLOUD_COOKIE_NAMES,
+  CLOUD_DEFAULT_QUOTAS,
   CLOUD_ERROR_CODES,
+  CLOUD_FEED_PRIMARY_SORT_VALUES,
+  CLOUD_FEED_SORT_VALUES,
+  CLOUD_FEED_TIME_RANGE_VALUES,
   CLOUD_IPC_CHANNELS,
   CLOUD_LIMITS,
+  CLOUD_VIEW_SOURCES,
   DEFAULT_PORTAL_ORIGIN,
   DEFAULT_SANDBOX_HOST_PATTERN,
+  DESKTOP_EMBED_ANCESTOR_SCHEME,
   GAME_IFRAME_SANDBOX_VALUE,
+  GITHUB_AVATAR_ORIGIN,
   assertValidReleaseId,
   buildClearHostOnlyCookieHeader,
+  buildDesktopWorkbenchCloudCspSources,
   buildGameIframeAttributes,
   buildHostOnlyCookieHeader,
+  buildPortalCoverResponseHeaders,
   buildPortalCoverUrl,
   buildPortalCsp,
+  buildPortalEmbedIframeAttributes,
+  buildPortalEmbedPlayUrl,
   buildPortalPlayUrl,
   buildPortalResponseHeaders,
   buildSandboxAssetUrl,
   buildSandboxCsp,
+  buildSandboxCspWildcardOrigin,
   buildSandboxHostname,
   buildSandboxOrigin,
   buildSandboxResponseHeaders,
@@ -30,16 +42,23 @@ import {
   detectBlockedSecretFilePath,
   escapeHtmlText,
   formatReleaseIdFromBytes,
+  getCloudFeedTimeRangeCutoffIso,
   getHttpStatusForCloudError,
   inferAllowedCloudContentType,
   isAllowedContentTypeForPath,
+  isAllowedDesktopCloudCoverUrl,
+  isAllowedDesktopCloudFrameUrl,
+  isAllowedDesktopCloudSubresourceUrl,
   isCloudErrorPayload,
+  isSafeCloudAvatarUrl,
   isScannableTextPath,
   isValidReleaseId,
   manifestRequiresWasmEval,
+  normalizeCloudFeedSort,
   normalizeCloudOriginConfig,
   parseReleaseIdFromSandboxHost,
   resolveCloudOriginConfigFromEnv,
+  resolveDesktopCloudOriginConfigFromEnv,
   scanTextForSecrets,
   shouldNoIndexPortalRelease,
   validateAdminRestoreRequest,
@@ -53,9 +72,15 @@ import {
   validateEmailOtpVerifyRequest,
   validateFeedQuery,
   validatePublishManifest,
+  validateRecordViewRequest,
+  validateReleaseIdParam,
+  validateReleaseLikeBody,
   validateReleaseMetadataInput,
   validateSafeRelativeArtifactPath,
   validateUpdateReleaseRequest,
+  type CloudCommunityReleaseCard,
+  type CloudPublishedRelease,
+  type PressMakeCloudDesktopBridgeComplete,
 } from "./index.js";
 
 const SAMPLE_SHA = "a".repeat(64);
@@ -687,5 +712,340 @@ describe("@pressmake/cloud-contract API validators", () => {
     expect(validateAdminRestoreRequest({ reason: "Reviewed and cleared" })).toMatchObject({
       ok: true,
     });
+  });
+});
+
+describe("@pressmake/cloud-contract Phase 1.5 gallery, engagement & desktop embed policy", () => {
+  it("supports Phase 1.5 feed sort/range/mine filters while preserving Phase 1 legacy compatibility", () => {
+    expect(CLOUD_FEED_PRIMARY_SORT_VALUES).toEqual(["latest", "views", "likes"]);
+    expect(CLOUD_FEED_SORT_VALUES).toEqual(["latest", "views", "likes", "newest", "featured"]);
+    expect(CLOUD_FEED_TIME_RANGE_VALUES).toEqual(["all", "week", "month"]);
+    expect(CLOUD_VIEW_SOURCES).toEqual(["portal", "desktop_embed", "desktop_gallery"]);
+
+    // Default query normalizes to Phase 1.5 canonical defaults (`sort: "latest"`, `range: "all"`)
+    expect(validateFeedQuery({})).toEqual({
+      ok: true,
+      value: {
+        limit: CLOUD_LIMITS.defaultFeedPageSize,
+        sort: "latest",
+        range: "all",
+      },
+    });
+
+    expect(
+      validateFeedQuery({
+        sort: "likes",
+        range: "week",
+        q: "Cove",
+        mine: "1",
+        tag: "3D",
+        engineId: "three-3d",
+        cursor: "opaque_cursor_abc",
+        limit: 16,
+      }),
+    ).toEqual({
+      ok: true,
+      value: {
+        limit: 16,
+        sort: "likes",
+        range: "week",
+        mine: true,
+        cursor: "opaque_cursor_abc",
+        engineId: "three-3d",
+        tag: "3D",
+        q: "Cove",
+      },
+    });
+
+    expect(validateFeedQuery({ sort: "views", range: "month", mine: true })).toMatchObject({
+      ok: true,
+      value: { sort: "views", range: "month", mine: true },
+    });
+    expect(validateFeedQuery({ mine: "false" })).toEqual({
+      ok: true,
+      value: { limit: CLOUD_LIMITS.defaultFeedPageSize, sort: "latest", range: "all" },
+    });
+    expect(validateFeedQuery({ range: "year" })).toMatchObject({
+      ok: false,
+      error: { code: "INVALID_REQUEST" },
+    });
+    expect(validateFeedQuery({ mine: "maybe" })).toMatchObject({
+      ok: false,
+      error: { code: "INVALID_REQUEST" },
+    });
+    expect(validateFeedQuery({ sort: "trending" })).toMatchObject({
+      ok: false,
+      error: { code: "INVALID_REQUEST" },
+    });
+
+    expect(normalizeCloudFeedSort("newest")).toBe("latest");
+    expect(normalizeCloudFeedSort("latest")).toBe("latest");
+    expect(normalizeCloudFeedSort("views")).toBe("views");
+    expect(normalizeCloudFeedSort("likes")).toBe("likes");
+    expect(normalizeCloudFeedSort("featured")).toBe("featured");
+
+    const anchor = new Date("2026-12-06T12:00:00.000Z");
+    expect(getCloudFeedTimeRangeCutoffIso("all", anchor)).toBeNull();
+    expect(getCloudFeedTimeRangeCutoffIso("week", anchor)).toBe("2026-11-29T12:00:00.000Z");
+    expect(getCloudFeedTimeRangeCutoffIso("month", anchor)).toBe("2026-11-06T12:00:00.000Z");
+  });
+
+  it("defines like/unlike and anti-spam view routes, validators, quotas, error codes, and IPC bridge channels", () => {
+    expect(CLOUD_API_ROUTES.releaseLike(SAMPLE_RELEASE_ID)).toBe(
+      `/api/v1/releases/${SAMPLE_RELEASE_ID}/like`,
+    );
+    expect(CLOUD_API_ROUTES.releaseView(SAMPLE_RELEASE_ID)).toBe(
+      `/api/v1/releases/${SAMPLE_RELEASE_ID}/view`,
+    );
+    expect(CLOUD_API_ROUTES.portalPlayEmbed(SAMPLE_RELEASE_ID)).toBe(
+      `/g/${SAMPLE_RELEASE_ID}?embed=1`,
+    );
+
+    expect(getHttpStatusForCloudError("LIKE_RATE_LIMITED")).toBe(429);
+    expect(getHttpStatusForCloudError("VIEW_RATE_LIMITED")).toBe(429);
+    expect(createCloudError("LIKE_RATE_LIMITED", "too many likes").retryable).toBe(true);
+    expect(createCloudError("VIEW_RATE_LIMITED", "too many views").retryable).toBe(true);
+
+    expect(CLOUD_LIMITS.viewDedupeWindowSeconds).toBe(1800);
+    expect(CLOUD_DEFAULT_QUOTAS.likeActionsPerAccountPerHour).toBeGreaterThan(0);
+    expect(CLOUD_DEFAULT_QUOTAS.viewRecordsPerIpPerHour).toBeGreaterThan(0);
+
+    expect(validateReleaseIdParam(SAMPLE_RELEASE_ID)).toEqual({ ok: true, value: SAMPLE_RELEASE_ID });
+    expect(validateReleaseIdParam("bad_id")).toMatchObject({
+      ok: false,
+      error: { code: "INVALID_REQUEST" },
+    });
+    expect(validateReleaseLikeBody(undefined)).toEqual({ ok: true, value: {} });
+    expect(validateReleaseLikeBody({})).toEqual({ ok: true, value: {} });
+    expect(validateReleaseLikeBody("invalid")).toMatchObject({
+      ok: false,
+      error: { code: "INVALID_REQUEST" },
+    });
+
+    expect(validateRecordViewRequest(undefined)).toEqual({ ok: true, value: { source: "portal" } });
+    expect(
+      validateRecordViewRequest({
+        source: "desktop_embed",
+        sessionNonce: "play_sess_2026_abcd1234",
+      }),
+    ).toEqual({
+      ok: true,
+      value: { source: "desktop_embed", sessionNonce: "play_sess_2026_abcd1234" },
+    });
+    expect(validateRecordViewRequest({ source: "third_party" })).toMatchObject({
+      ok: false,
+      error: { code: "INVALID_REQUEST" },
+    });
+    expect(validateRecordViewRequest({ sessionNonce: "short" })).toMatchObject({
+      ok: false,
+      error: { code: "INVALID_REQUEST" },
+    });
+    expect(validateRecordViewRequest({ sessionNonce: "bad space token!" })).toMatchObject({
+      ok: false,
+      error: { code: "INVALID_REQUEST" },
+    });
+    expect(validateRecordViewRequest(["not-an-object"])).toMatchObject({
+      ok: false,
+      error: { code: "INVALID_REQUEST" },
+    });
+
+    // IPC channels for Phase 1.5 desktop community gallery & engagement
+    expect(CLOUD_IPC_CHANNELS.fetchFeed).toBe("pressmake:cloud:fetchFeed");
+    expect(CLOUD_IPC_CHANNELS.toggleLike).toBe("pressmake:cloud:toggleLike");
+    expect(CLOUD_IPC_CHANNELS.recordView).toBe("pressmake:cloud:recordView");
+    expect(CLOUD_IPC_CHANNELS.getPortalOrigin).toBe("pressmake:cloud:getPortalOrigin");
+
+    // Type-level check: extended metrics on cards & published releases remain backward-compatible
+    const cardWithMetrics: CloudCommunityReleaseCard = {
+      releaseId: SAMPLE_RELEASE_ID,
+      title: "Neon Survivor",
+      description: "Fast 2D arena survivor",
+      tags: ["2D", "Action"],
+      engineId: "phaser-2d",
+      playUrl: buildPortalPlayUrl(SAMPLE_RELEASE_ID),
+      coverUrl: buildPortalCoverUrl(SAMPLE_RELEASE_ID, "webp"),
+      totalBytes: 123456,
+      author: {
+        id: "usr_1",
+        handle: "pressmake",
+        displayName: "PressMake Official",
+        avatarUrl: `${GITHUB_AVATAR_ORIGIN}/u/1?v=4`,
+      },
+      authorAvatarUrl: `${GITHUB_AVATAR_ORIGIN}/u/1?v=4`,
+      viewCount: 1204,
+      likeCount: 89,
+      viewerHasLiked: true,
+      publishedAt: "2026-12-06T00:00:00.000Z",
+    };
+    expect(cardWithMetrics.viewCount).toBe(1204);
+    expect(cardWithMetrics.likeCount).toBe(89);
+    expect(cardWithMetrics.viewerHasLiked).toBe(true);
+
+    const legacyReleaseWithoutMetrics: CloudPublishedRelease = {
+      releaseId: SAMPLE_RELEASE_ID,
+      title: "Legacy Release",
+      description: "",
+      tags: [],
+      engineId: "phaser-2d",
+      servingProfile: "standard-static",
+      visibility: "public",
+      status: "active",
+      entry: "index.html",
+      totalBytes: 1024,
+      fileCount: 1,
+      artifactDigestHex: SAMPLE_SHA,
+      requiresWasmEval: false,
+      playUrl: buildPortalPlayUrl(SAMPLE_RELEASE_ID),
+      sandboxOrigin: buildSandboxOrigin(SAMPLE_RELEASE_ID),
+      author: { id: "usr_1", handle: "legacy", displayName: "Legacy" },
+      publishedAt: "2026-12-01T00:00:00.000Z",
+      updatedAt: "2026-12-01T00:00:00.000Z",
+    };
+    expect(legacyReleaseWithoutMetrics.viewCount).toBeUndefined();
+
+    // Ensure complete bridge type requires all Phase 1.5 methods
+    type AssertCompleteBridgeHasPhase15 = PressMakeCloudDesktopBridgeComplete["cloudFetchFeed"] extends (
+      ...args: never[]
+    ) => unknown
+      ? true
+      : never;
+    const bridgeCheck: AssertCompleteBridgeHasPhase15 = true;
+    expect(bridgeCheck).toBe(true);
+  });
+
+  it("enforces strict desktop embed CSP / frame-ancestors / CORP without opening wildcard framing", () => {
+    // 1. Sandbox CSP allows PORTAL_ORIGIN + pressmake: ONLY (never `*`)
+    const sandboxCsp = buildSandboxCsp({ allowWasmEval: false });
+    expect(sandboxCsp).toContain(`frame-ancestors ${DEFAULT_PORTAL_ORIGIN} ${DESKTOP_EMBED_ANCESTOR_SCHEME}`);
+    expect(sandboxCsp).not.toContain("frame-ancestors *");
+
+    const portalOnlySandboxCsp = buildSandboxCsp({ allowWasmEval: false, allowDesktopEmbed: false });
+    expect(portalOnlySandboxCsp).toContain(`frame-ancestors ${DEFAULT_PORTAL_ORIGIN}`);
+    expect(portalOnlySandboxCsp).not.toContain(DESKTOP_EMBED_ANCESTOR_SCHEME);
+
+    // 2. Portal default pages remain locked to frame-ancestors 'none' + X-Frame-Options: DENY
+    const defaultPortalHeaders = buildPortalResponseHeaders();
+    expect(defaultPortalHeaders["x-frame-options"]).toBe("DENY");
+    expect(defaultPortalHeaders["content-security-policy"]).toContain("frame-ancestors 'none'");
+    expect(defaultPortalHeaders["content-security-policy"]).toContain("img-src 'self' data: blob:;");
+
+    // 3. Portal `/g/<id>?embed=1` allows framing strictly from `pressmake:` only and omits XFO
+    const sandboxOrigin = buildSandboxOrigin(SAMPLE_RELEASE_ID);
+    const embedPortalHeaders = buildPortalResponseHeaders({
+      sandboxOrigin,
+      allowDesktopEmbed: true,
+      allowTurnstile: false,
+      noindex: true,
+    });
+    expect(embedPortalHeaders["x-frame-options"]).toBeUndefined();
+    expect(embedPortalHeaders["content-security-policy"]).toContain(
+      `frame-ancestors ${DESKTOP_EMBED_ANCESTOR_SCHEME}`,
+    );
+    expect(embedPortalHeaders["content-security-policy"]).toContain(`frame-src ${sandboxOrigin}`);
+    expect(embedPortalHeaders["content-security-policy"]).not.toContain("frame-ancestors *");
+    expect(embedPortalHeaders["x-robots-tag"]).toBe("noindex, nofollow");
+
+    // 4. Narrow GitHub avatar opt-in for portal SSR pages
+    const portalWithAvatars = buildPortalCsp({ allowGithubAvatars: true });
+    expect(portalWithAvatars).toContain(`img-src 'self' data: blob: ${GITHUB_AVATAR_ORIGIN};`);
+
+    // 5. Cover images allow cross-origin <img> loading into pressmake://workbench
+    const coverHeaders = buildPortalCoverResponseHeaders({
+      contentType: "image/webp",
+      contentLength: 12345,
+      noindex: true,
+    });
+    expect(coverHeaders["cross-origin-resource-policy"]).toBe("cross-origin");
+    expect(coverHeaders["x-content-type-options"]).toBe("nosniff");
+    expect(coverHeaders["x-robots-tag"]).toBe("noindex, nofollow");
+
+    // 6. Embed iframe attributes stay locked to strict sandbox tokens
+    expect(buildPortalEmbedPlayUrl(SAMPLE_RELEASE_ID)).toBe(
+      `https://play.bigsmart.cc/g/${SAMPLE_RELEASE_ID}?embed=1`,
+    );
+    const embedIframe = buildPortalEmbedIframeAttributes({
+      releaseId: SAMPLE_RELEASE_ID,
+      title: "Sunlit Cove",
+    });
+    expect(embedIframe.src).toBe(`https://play.bigsmart.cc/g/${SAMPLE_RELEASE_ID}?embed=1`);
+    expect(embedIframe.sandbox).toBe(GAME_IFRAME_SANDBOX_VALUE);
+    expect(embedIframe.referrerpolicy).toBe("no-referrer");
+
+    // 7. Desktop Workbench CSP sources & Electron URL guards
+    expect(buildSandboxCspWildcardOrigin()).toBe("https://*.bigsmart.cc");
+    expect(buildDesktopWorkbenchCloudCspSources()).toEqual({
+      imgSrc: ["https://play.bigsmart.cc"],
+      frameSrc: ["https://play.bigsmart.cc", "https://*.bigsmart.cc"],
+    });
+
+    const devDesktopCfg = resolveDesktopCloudOriginConfigFromEnv({
+      PRESSMAKE_CLOUD_PORTAL_ORIGIN: "http://play.localhost:8787",
+      SANDBOX_HOST_PATTERN: "g-{releaseId}.localhost:8787",
+    });
+    expect(devDesktopCfg.portalOrigin).toBe("http://play.localhost:8787");
+    expect(devDesktopCfg.allowLocalhostHttp).toBe(true);
+    expect(buildDesktopWorkbenchCloudCspSources(devDesktopCfg)).toEqual({
+      imgSrc: ["http://play.localhost:8787"],
+      frameSrc: ["http://play.localhost:8787", "http://*.localhost:8787"],
+    });
+    expect(() =>
+      resolveDesktopCloudOriginConfigFromEnv({
+        PRESSMAKE_CLOUD_PORTAL_ORIGIN: "http://play.bigsmart.cc",
+      }),
+    ).toThrow(/must use https/);
+
+    // Frame navigation allowlist
+    expect(isAllowedDesktopCloudFrameUrl(`https://play.bigsmart.cc/g/${SAMPLE_RELEASE_ID}?embed=1`)).toBe(true);
+    expect(isAllowedDesktopCloudFrameUrl(`https://g-${SAMPLE_RELEASE_ID}.bigsmart.cc/index.html`)).toBe(true);
+    expect(isAllowedDesktopCloudFrameUrl(`https://play.bigsmart.cc/g/${SAMPLE_RELEASE_ID}`)).toBe(false);
+    expect(isAllowedDesktopCloudFrameUrl("https://play.bigsmart.cc/")).toBe(false);
+    expect(isAllowedDesktopCloudFrameUrl("https://play.bigsmart.cc/auth/desktop")).toBe(false);
+    expect(isAllowedDesktopCloudFrameUrl(`https://g-${SAMPLE_RELEASE_ID}.bigsmart.cc/api/v1/feed`)).toBe(false);
+    expect(isAllowedDesktopCloudFrameUrl("https://evil.bigsmart.cc/index.html")).toBe(false);
+    expect(isAllowedDesktopCloudFrameUrl("https://evil.com/phish")).toBe(false);
+
+    // Cover & subresource allowlist
+    expect(
+      isAllowedDesktopCloudCoverUrl(`https://play.bigsmart.cc/cdn/covers/${SAMPLE_RELEASE_ID}.webp`),
+    ).toBe(true);
+    expect(
+      isAllowedDesktopCloudCoverUrl(`https://play.bigsmart.cc/cdn/covers/${SAMPLE_RELEASE_ID}.svg`),
+    ).toBe(false);
+    expect(
+      isAllowedDesktopCloudSubresourceUrl(
+        `https://play.bigsmart.cc/cdn/covers/${SAMPLE_RELEASE_ID}.png`,
+        "image",
+      ),
+    ).toBe(true);
+    expect(
+      isAllowedDesktopCloudSubresourceUrl(
+        `https://play.bigsmart.cc/g/${SAMPLE_RELEASE_ID}?embed=1`,
+        "subFrame",
+      ),
+    ).toBe(true);
+    expect(
+      isAllowedDesktopCloudSubresourceUrl(
+        `https://g-${SAMPLE_RELEASE_ID}.bigsmart.cc/assets/main.js`,
+        "script",
+      ),
+    ).toBe(true);
+    expect(
+      isAllowedDesktopCloudSubresourceUrl("https://play.bigsmart.cc/api/v1/feed", "xhr"),
+    ).toBe(false);
+    expect(
+      isAllowedDesktopCloudSubresourceUrl("https://evil.com/tracker.png", "image"),
+    ).toBe(false);
+    expect(
+      isAllowedDesktopCloudSubresourceUrl(
+        `https://play.bigsmart.cc/g/${SAMPLE_RELEASE_ID}?embed=1`,
+        "mainFrame",
+      ),
+    ).toBe(false);
+
+    // Safe avatar check
+    expect(isSafeCloudAvatarUrl("https://avatars.githubusercontent.com/u/12345?v=4")).toBe(true);
+    expect(isSafeCloudAvatarUrl("https://play.bigsmart.cc/cdn/avatars/u1.png")).toBe(true);
+    expect(isSafeCloudAvatarUrl("https://evil.com/avatar.png")).toBe(false);
+    expect(isSafeCloudAvatarUrl("javascript:alert(1)")).toBe(false);
   });
 });

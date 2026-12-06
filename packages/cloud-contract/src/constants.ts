@@ -59,8 +59,30 @@ export const CLOUD_MODERATION_ACTIONS = [
 ] as const;
 export type CloudModerationAction = (typeof CLOUD_MODERATION_ACTIONS)[number];
 
-export const CLOUD_FEED_SORT_VALUES = ["newest", "featured"] as const;
+/** Canonical Phase 1.5 community gallery sort modes. */
+export const CLOUD_FEED_PRIMARY_SORT_VALUES = ["latest", "views", "likes"] as const;
+export type CloudFeedPrimarySort = (typeof CLOUD_FEED_PRIMARY_SORT_VALUES)[number];
+
+/**
+ * Supported community feed sort values:
+ * - Phase 1.5 canonical values: `"latest" | "views" | "likes"`
+ * - Phase 1 legacy values preserved for strict backward compatibility:
+ *   `"newest"` (alias of `"latest"`) and `"featured"`
+ */
+export const CLOUD_FEED_SORT_VALUES = [
+  "latest",
+  "views",
+  "likes",
+  "newest",
+  "featured",
+] as const;
 export type CloudFeedSort = (typeof CLOUD_FEED_SORT_VALUES)[number];
+
+export const CLOUD_FEED_TIME_RANGE_VALUES = ["all", "week", "month"] as const;
+export type CloudFeedTimeRange = (typeof CLOUD_FEED_TIME_RANGE_VALUES)[number];
+
+export const CLOUD_VIEW_SOURCES = ["portal", "desktop_embed", "desktop_gallery"] as const;
+export type CloudViewSource = (typeof CLOUD_VIEW_SOURCES)[number];
 
 export const DEFAULT_PORTAL_ORIGIN = "https://play.bigsmart.cc" as const;
 
@@ -129,6 +151,11 @@ export const CLOUD_LIMITS = {
   stagingUploadTtlSeconds: 1800,
   immutableAssetCacheMaxAgeSeconds: 31_536_000,
   feedSnapshotCacheMaxAgeSeconds: 60,
+  feedWeekWindowDays: 7,
+  feedMonthWindowDays: 30,
+  viewDedupeWindowSeconds: 1800,
+  minViewSessionNonceLength: 8,
+  maxViewSessionNonceLength: 64,
 } as const;
 
 export const CLOUD_DEFAULT_QUOTAS = {
@@ -144,4 +171,8 @@ export const CLOUD_DEFAULT_QUOTAS = {
   reportsPerIpPerHour: 10,
   autoHideUniqueReportThreshold: 3,
   highConfidenceAutoHideThreshold: 1,
+  likeActionsPerAccountPerHour: 120,
+  likeActionsPerIpPerHour: 180,
+  viewRecordsPerIpPerHour: 120,
+  viewRecordsPerAccountPerHour: 240,
 } as const;

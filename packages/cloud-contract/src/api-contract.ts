@@ -5,17 +5,21 @@
 import {
   CLOUD_CONTRACT_VERSION,
   CLOUD_FEED_SORT_VALUES,
+  CLOUD_FEED_TIME_RANGE_VALUES,
   CLOUD_LIMITS,
   CLOUD_PHASE1_SUPPORTED_ENGINES,
   CLOUD_REPORT_REASONS,
+  CLOUD_VIEW_SOURCES,
   CLOUD_VISIBILITY_VALUES,
   type CloudAuthProvider,
   type CloudFeedSort,
+  type CloudFeedTimeRange,
   type CloudModerationAction,
   type CloudReleaseStatus,
   type CloudReportReason,
   type CloudSupportedEngineId,
   type CloudSupportedServingProfile,
+  type CloudViewSource,
   type CloudVisibility,
 } from "./constants.js";
 import { validationFail, validationOk, type ValidationResult } from "./errors.js";
@@ -40,6 +44,7 @@ const OPAQUE_TOKEN_RE = /^[A-Za-z0-9._~-]{16,256}$/;
 const CONTROL_CHAR_RE = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/;
 const TAG_RE = /^[\p{L}\p{N}][\p{L}\p{N}\s_-]{0,23}$/u;
 const PROJECT_KEY_RE = /^[a-zA-Z0-9._-]{1,128}$/;
+const VIEW_SESSION_NONCE_RE = /^[A-Za-z0-9._-]{8,64}$/;
 
 export const CLOUD_API_ROUTES = {
   health: "/api/v1/health",
@@ -62,6 +67,10 @@ export const CLOUD_API_ROUTES = {
   feed: "/api/v1/feed",
   feedSnapshot: "/cdn/feed/snapshot.json",
   releaseDetail: (releaseId: string): string => `/api/v1/releases/${encodeURIComponent(releaseId)}`,
+  releaseLike: (releaseId: string): string =>
+    `/api/v1/releases/${encodeURIComponent(releaseId)}/like`,
+  releaseView: (releaseId: string): string =>
+    `/api/v1/releases/${encodeURIComponent(releaseId)}/view`,
   releaseReport: (releaseId: string): string =>
     `/api/v1/releases/${encodeURIComponent(releaseId)}/reports`,
   myReleases: "/api/v1/me/releases",
@@ -76,6 +85,7 @@ export const CLOUD_API_ROUTES = {
   portalHome: "/",
   portalDesktopAuth: "/auth/desktop",
   portalPlay: (releaseId: string): string => `/g/${encodeURIComponent(releaseId)}`,
+  portalPlayEmbed: (releaseId: string): string => `/g/${encodeURIComponent(releaseId)}?embed=1`,
   portalCover: (releaseId: string, ext: CloudCoverExtension): string =>
     `/cdn/covers/${encodeURIComponent(releaseId)}.${ext}`,
 } as const;
@@ -294,6 +304,11 @@ export interface CloudPublishedRelease {
   readonly projectKey?: string;
   readonly revisionNumber?: number;
   readonly author: CloudReleaseAuthorSummary;
+  /** Convenience mirror of `author.avatarUrl` for direct card/player rendering. */
+  readonly authorAvatarUrl?: string;
+  readonly viewCount?: number;
+  readonly likeCount?: number;
+  readonly viewerHasLiked?: boolean;
   readonly publishedAt: string;
   readonly updatedAt: string;
 }
@@ -315,6 +330,12 @@ export interface CloudUnpublishReleaseResponse {
 // Community Feed & Release Playback
 // ============================================================================
 
+export interface CloudReleaseEngagementMetrics {
+  readonly viewCount: number;
+  readonly likeCount: number;
+  readonly viewerHasLiked?: boolean;
+}
+
 export interface CloudCommunityReleaseCard {
   readonly releaseId: string;
   readonly title: string;
@@ -325,6 +346,11 @@ export interface CloudCommunityReleaseCard {
   readonly coverUrl?: string;
   readonly totalBytes: number;
   readonly author: CloudReleaseAuthorSummary;
+  /** Convenience mirror of `author.avatarUrl` for direct card rendering. */
+  readonly authorAvatarUrl?: string;
+  readonly viewCount?: number;
+  readonly likeCount?: number;
+  readonly viewerHasLiked?: boolean;
   readonly publishedAt: string;
 }
 
@@ -335,6 +361,30 @@ export interface CloudFeedQuery {
   readonly tag?: string;
   readonly q?: string;
   readonly sort: CloudFeedSort;
+  readonly range?: CloudFeedTimeRange;
+  readonly mine?: boolean;
+}
+
+export interface CloudToggleLikeResponse {
+  readonly releaseId: string;
+  readonly liked: boolean;
+  readonly viewerHasLiked: boolean;
+  readonly likeCount: number;
+  /** True when this call mutated the viewer's like state; false for idempotent retries. */
+  readonly changed: boolean;
+}
+
+export interface CloudRecordViewRequest {
+  readonly source?: CloudViewSource;
+  readonly sessionNonce?: string;
+}
+
+export interface CloudRecordViewResponse {
+  readonly releaseId: string;
+  /** True when the view incremented `viewCount`; false if deduplicated within the anti-spam window. */
+  readonly counted: boolean;
+  readonly viewCount: number;
+  readonly dedupeWindowSeconds: number;
 }
 
 export interface CloudFeedResponse {
@@ -876,8 +926,25 @@ export function validateUpdateReleaseRequest(
   });
 }
 
+export function normalizeCloudFeedSort(
+  sort?: CloudFeedSort,
+): "latest" | "views" | "likes" | "featured" {
+  if (!sort || sort === "newest") return "latest";
+  return sort;
+}
+
+export function getCloudFeedTimeRangeCutoffIso(
+  range?: CloudFeedTimeRange,
+  now: Date = new Date(),
+): string | null {
+  if (!range || range === "all") return null;
+  const days =
+    range === "week" ? CLOUD_LIMITS.feedWeekWindowDays : CLOUD_LIMITS.feedMonthWindowDays;
+  return new Date(now.getTime() - days * 24 * 60 * 60 * 1000).toISOString();
+}
+
 export function validateFeedQuery(
-  raw: Readonly<Record<string, string | number | undefined>>,
+  raw: Readonly<Record<string, string | number | boolean | undefined>>,
 ): ValidationResult<CloudFeedQuery> {
   let limit: number = CLOUD_LIMITS.defaultFeedPageSize;
   if (raw.limit !== undefined && raw.limit !== "") {
@@ -901,8 +968,9 @@ export function validateFeedQuery(
   }
 
   let engineId: CloudSupportedEngineId | undefined;
-  if (raw.engine !== undefined && raw.engine !== "") {
-    const eng = String(raw.engine).trim();
+  const rawEngine = raw.engine !== undefined && raw.engine !== "" ? raw.engine : raw.engineId;
+  if (rawEngine !== undefined && rawEngine !== "") {
+    const eng = String(rawEngine).trim();
     if (!(CLOUD_PHASE1_SUPPORTED_ENGINES as readonly string[]).includes(eng)) {
       return validationFail("UNSUPPORTED_ENGINE", `Unsupported feed engine filter "${eng}"`);
     }
@@ -930,7 +998,7 @@ export function validateFeedQuery(
     q = queryStr;
   }
 
-  let sort: CloudFeedSort = "newest";
+  let sort: CloudFeedSort = "latest";
   if (raw.sort !== undefined && raw.sort !== "") {
     const sortStr = String(raw.sort).trim();
     if (!(CLOUD_FEED_SORT_VALUES as readonly string[]).includes(sortStr)) {
@@ -939,13 +1007,112 @@ export function validateFeedQuery(
     sort = sortStr as CloudFeedSort;
   }
 
+  let range: CloudFeedTimeRange = "all";
+  if (raw.range !== undefined && raw.range !== "") {
+    const rangeStr = String(raw.range).trim();
+    if (!(CLOUD_FEED_TIME_RANGE_VALUES as readonly string[]).includes(rangeStr)) {
+      return validationFail(
+        "INVALID_REQUEST",
+        `range must be one of ${CLOUD_FEED_TIME_RANGE_VALUES.join(", ")}`,
+      );
+    }
+    range = rangeStr as CloudFeedTimeRange;
+  }
+
+  let mine: boolean | undefined;
+  if (raw.mine !== undefined && raw.mine !== "") {
+    if (typeof raw.mine === "boolean") {
+      if (raw.mine) mine = true;
+    } else {
+      const mineStr = String(raw.mine).trim().toLowerCase();
+      if (mineStr === "true" || mineStr === "1") {
+        mine = true;
+      } else if (mineStr === "false" || mineStr === "0") {
+        mine = undefined;
+      } else {
+        return validationFail(
+          "INVALID_REQUEST",
+          'mine must be a boolean ("true", "false", "1", or "0")',
+        );
+      }
+    }
+  }
+
   return validationOk({
     limit,
     sort,
+    range,
+    ...(mine ? { mine: true } : {}),
     ...(cursor !== undefined ? { cursor } : {}),
     ...(engineId !== undefined ? { engineId } : {}),
     ...(tag !== undefined ? { tag } : {}),
     ...(q !== undefined ? { q } : {}),
+  });
+}
+
+export function validateReleaseIdParam(raw: unknown): ValidationResult<string> {
+  if (typeof raw !== "string") {
+    return validationFail("INVALID_REQUEST", "releaseId must be a string");
+  }
+  const trimmed = raw.trim();
+  if (!isValidReleaseId(trimmed)) {
+    return validationFail("INVALID_REQUEST", "releaseId is not a valid release identifier");
+  }
+  return validationOk(trimmed);
+}
+
+export function validateReleaseLikeBody(raw: unknown): ValidationResult<Record<string, never>> {
+  if (raw === undefined || raw === null) return validationOk({});
+  const obj = asPlainRecord(raw);
+  if (!obj) return validationFail("INVALID_REQUEST", "Like request body must be a JSON object");
+  return validationOk({});
+}
+
+export function validateRecordViewRequest(raw: unknown): ValidationResult<CloudRecordViewRequest> {
+  if (raw === undefined || raw === null) {
+    return validationOk({ source: "portal" });
+  }
+  const obj = asPlainRecord(raw);
+  if (!obj) {
+    return validationFail("INVALID_REQUEST", "View request body must be a JSON object");
+  }
+
+  let source: CloudViewSource = "portal";
+  if (obj.source !== undefined) {
+    if (
+      typeof obj.source !== "string" ||
+      !(CLOUD_VIEW_SOURCES as readonly string[]).includes(obj.source)
+    ) {
+      return validationFail(
+        "INVALID_REQUEST",
+        `source must be one of ${CLOUD_VIEW_SOURCES.join(", ")}`,
+      );
+    }
+    source = obj.source as CloudViewSource;
+  }
+
+  let sessionNonce: string | undefined;
+  if (obj.sessionNonce !== undefined && obj.sessionNonce !== "") {
+    if (typeof obj.sessionNonce !== "string") {
+      return validationFail("INVALID_REQUEST", "sessionNonce must be a string");
+    }
+    const trimmed = obj.sessionNonce.trim();
+    if (
+      trimmed.length < CLOUD_LIMITS.minViewSessionNonceLength ||
+      trimmed.length > CLOUD_LIMITS.maxViewSessionNonceLength ||
+      !VIEW_SESSION_NONCE_RE.test(trimmed)
+    ) {
+      return validationFail(
+        "INVALID_REQUEST",
+        `sessionNonce must be ${CLOUD_LIMITS.minViewSessionNonceLength}-${CLOUD_LIMITS.maxViewSessionNonceLength} URL-safe characters`,
+      );
+    }
+    sessionNonce = trimmed;
+  }
+
+  return validationOk({
+    source,
+    ...(sessionNonce !== undefined ? { sessionNonce } : {}),
   });
 }
 

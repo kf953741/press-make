@@ -9,13 +9,20 @@
 
 import type {
   CloudAuthProvider,
+  CloudFeedSort,
+  CloudFeedTimeRange,
   CloudReleaseStatus,
+  CloudSupportedEngineId,
+  CloudViewSource,
   CloudVisibility,
 } from "./constants.js";
 import type {
   CloudAccountQuotaSnapshot,
+  CloudFeedResponse,
   CloudMyReleasesResponse,
   CloudPublishedRelease,
+  CloudRecordViewResponse,
+  CloudToggleLikeResponse,
   CloudUpdateReleaseRequest,
   CloudUserProfile,
 } from "./api-contract.js";
@@ -32,6 +39,11 @@ export const CLOUD_IPC_CHANNELS = {
   updateRelease: "pressmake:cloud:updateRelease",
   unpublishRelease: "pressmake:cloud:unpublishRelease",
   publishProgressPush: "pressmake:cloud:publishProgress",
+  // Phase 1.5 community gallery & engagement channels
+  fetchFeed: "pressmake:cloud:fetchFeed",
+  toggleLike: "pressmake:cloud:toggleLike",
+  recordView: "pressmake:cloud:recordView",
+  getPortalOrigin: "pressmake:cloud:getPortalOrigin",
 } as const;
 
 export type CloudUploadStage =
@@ -158,10 +170,40 @@ export interface CloudUnpublishDesktopReleaseResult {
   readonly cachePurged: boolean;
 }
 
+export interface CloudDesktopFetchFeedRequest {
+  readonly sort?: CloudFeedSort;
+  readonly range?: CloudFeedTimeRange;
+  readonly q?: string;
+  readonly mine?: boolean;
+  readonly tag?: string;
+  readonly engineId?: CloudSupportedEngineId;
+  readonly cursor?: string;
+  readonly limit?: number;
+}
+
+export interface CloudDesktopToggleLikeRequest {
+  readonly releaseId: string;
+  /** Desired like state (`true` -> `POST /api/v1/releases/:id/like`, `false` -> `DELETE`). */
+  readonly liked: boolean;
+}
+
+export interface CloudDesktopRecordViewRequest {
+  readonly releaseId: string;
+  readonly source?: CloudViewSource;
+  readonly sessionNonce?: string;
+}
+
+export interface CloudDesktopPortalOriginInfo {
+  readonly portalOrigin: string;
+  readonly sandboxHostPattern: string;
+  readonly allowLocalhostHttp: boolean;
+}
+
 /**
- * Typed preload bridge subset exposed on `window.pressmakeDesktop` for PressMake Cloud Phase 1.
- * Worker 2B implements these methods in `apps/desktop/src/preload/index.ts` and `main/ipc.ts`;
- * Worker 2C consumes them cleanly in `apps/workbench/src/cloud-publish/*`.
+ * Typed preload bridge subset exposed on `window.pressmakeDesktop` for PressMake Cloud
+ * (Phase 1 + Phase 1.5 community gallery & engagement).
+ * Phase 1.5 methods remain optional on this interface for strict Phase 1 backward compatibility;
+ * use `PressMakeCloudDesktopBridgeComplete` where full Phase 1.5 implementation is enforced.
  */
 export interface PressMakeCloudDesktopBridge {
   cloudGetAuthStatus(): Promise<CloudDesktopAuthStatus>;
@@ -179,4 +221,13 @@ export interface PressMakeCloudDesktopBridge {
     req: CloudUnpublishDesktopReleaseRequest,
   ): Promise<CloudUnpublishDesktopReleaseResult>;
   onCloudPublishProgress(callback: (event: CloudUploadProgressEvent) => void): () => void;
+
+  // Phase 1.5 community gallery & engagement methods
+  cloudFetchFeed?(req?: CloudDesktopFetchFeedRequest): Promise<CloudFeedResponse>;
+  cloudToggleLike?(req: CloudDesktopToggleLikeRequest): Promise<CloudToggleLikeResponse>;
+  cloudRecordView?(req: CloudDesktopRecordViewRequest): Promise<CloudRecordViewResponse>;
+  cloudGetPortalOrigin?(): Promise<CloudDesktopPortalOriginInfo>;
 }
+
+/** Strict Phase 1.5 bridge contract requiring every Phase 1 + Phase 1.5 method. */
+export type PressMakeCloudDesktopBridgeComplete = Required<PressMakeCloudDesktopBridge>;
