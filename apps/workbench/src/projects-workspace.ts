@@ -15,6 +15,16 @@ import {
 } from "./template-catalog.js";
 import type { CasStorageUsage, StudioEngineCatalogItem, StudioProjectSnapshot } from "./types.js";
 import {
+  buildRailMonogramTile,
+  clearElementChildren,
+  createBlankStartCard,
+  createRailHoverCardController,
+  createSelectedCheckBadge,
+  engineShortDimensionLabel,
+  resolveProjectCoverUrl,
+  resolveTemplateCoverImage,
+} from "./rail-templates-craft/index.js";
+import {
   buildWelcomeRemixCards,
   renderWelcomeRemixFilters,
   renderWelcomeRemixGallery,
@@ -73,129 +83,72 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
 
   let managedProjectsRefreshSeq = 0;
 
-  function hashRailSeed(text: string): number {
-    let h = 2166136261;
-    for (let i = 0; i < text.length; i++) {
-      h ^= text.charCodeAt(i);
-      h = Math.imul(h, 16777619);
-    }
-    return Math.abs(h);
-  }
+  const railHoverCard = createRailHoverCardController({
+    host: dom?.appWindow ?? null,
+    scrollContainer: (dom?.railProjects?.parentElement as HTMLElement | null) ?? null,
+    getLocale: () => context.settings?.getLocale?.() ?? "zh-CN",
+    t: (key, params) =>
+      context.settings?.t ? context.settings.t(key, params) : key === "rail.hoverActive" ? "当前" : key,
+  });
 
-  function engineRailCoverGradient(engineId: string, seedText: string): string {
-    const idx = hashRailSeed(`${engineId}:${seedText}`) % 3;
-    const matteSurfaces = [
-      "linear-gradient(155deg, #222226 0%, #1B1B1F 100%)",
-      "linear-gradient(155deg, #1E1E22 0%, #18181B 100%)",
-      "linear-gradient(155deg, #242428 0%, #1E1E22 100%)",
-    ];
-    return matteSurfaces[idx] ?? "#1E1E22";
-  }
-
-  function engineRailEmblemSvg(engineId: string): string {
-    if (engineId === "three-3d") {
-      return (
-        '<svg class="rail-proj-emblem-svg" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" aria-hidden="true" style="position:absolute;right:-3px;bottom:-3px;opacity:0.12;pointer-events:none;color:#f4f4f5;">' +
-        '<path d="M12 3l7.5 4.2v8.6L12 20l-7.5-4.2V7.2L12 3z" />' +
-        '<path d="M12 11.6V20M12 11.6L4.5 7.2M12 11.6l7.5-4.4" />' +
-        "</svg>"
-      );
-    }
-    if (engineId === "phaser-2d") {
-      return (
-        '<svg class="rail-proj-emblem-svg" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="position:absolute;right:-3px;bottom:-3px;opacity:0.12;pointer-events:none;color:#f4f4f5;">' +
-        '<rect x="3.5" y="6.5" width="17" height="11" rx="4.5" />' +
-        '<path d="M8.5 10v4M6.5 12h4" />' +
-        '<circle cx="15.4" cy="10.8" r="0.9" fill="currentColor" stroke="none" />' +
-        '<circle cx="17.4" cy="12.8" r="0.9" fill="currentColor" stroke="none" />' +
-        "</svg>"
-      );
-    }
-    return (
-      '<svg class="rail-proj-emblem-svg" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" aria-hidden="true" style="position:absolute;right:-3px;bottom:-3px;opacity:0.12;pointer-events:none;color:#f4f4f5;">' +
-      '<path d="M12 3.5l2.4 5.4 5.8.7-4.3 3.9 1.2 5.7L12 16.3l-5.1 2.9 1.2-5.7-4.3-3.9 5.8-.7L12 3.5z" />' +
-      "</svg>"
-    );
-  }
-
-  function formatRailMonogram(projName: string): string {
-    const trimmed = projName.trim();
-    if (!trimmed) return "PM";
-    if (/[\u4e00-\u9fff]/.test(trimmed[0]!)) {
-      return trimmed.slice(0, 1);
-    }
-    const words = trimmed
-      .split(/[\s_\-·•/|]+/)
-      .map((w) => w.replace(/[^A-Za-z0-9\u4e00-\u9fff]/g, ""))
-      .filter(Boolean);
-    if (words.length >= 2 && /^[A-Za-z0-9]+$/.test(words[0]!) && /^[A-Za-z0-9]+$/.test(words[1]!)) {
-      return `${words[0]![0] ?? ""}${words[1]![0] ?? ""}`.toUpperCase();
-    }
-    return (words[0] ?? trimmed).slice(0, 2).toUpperCase();
-  }
-
-  function applyRailEngineEmblem(btn: HTMLButtonElement, projName: string, engineId: string): void {
-    btn.classList.add("has-cover", "rail-proj-emblem");
+  function applyRailTitaniumMonogram(btn: HTMLButtonElement, projName: string, engineId: string): void {
+    btn.classList.add("has-cover");
+    btn.classList.remove("rail-proj-emblem");
     btn.style.width = "";
     btn.style.height = "";
     btn.style.borderRadius = "";
     btn.style.background = "";
-    btn.replaceChildren();
-    const tile = document.createElement("span");
-    tile.className = "rail-proj-cover is-fallback";
-    tile.dataset.engine = engineId;
-    tile.style.position = "relative";
-    tile.style.display = "grid";
-    tile.style.placeItems = "center";
-    tile.style.overflow = "hidden";
-    tile.style.background = engineRailCoverGradient(engineId, `${engineId}:${projName}`);
-    tile.innerHTML = engineRailEmblemSvg(engineId);
-    const initial = document.createElement("span");
-    initial.className = "rail-proj-initial";
-    initial.style.position = "relative";
-    initial.style.zIndex = "1";
-    initial.style.fontWeight = "650";
-    initial.style.fontSize = "13px";
-    initial.style.letterSpacing = "-0.01em";
-    initial.style.color = "#f4f4f5";
-    initial.style.textShadow = "none";
-    initial.textContent = formatRailMonogram(projName);
-    tile.appendChild(initial);
-    btn.appendChild(tile);
+    clearElementChildren(btn);
+    btn.appendChild(buildRailMonogramTile(projName, engineId));
   }
 
   function renderRail(): void {
-    dom.railProjects.innerHTML = "";
+    railHoverCard.hide();
+    clearElementChildren(dom.railProjects);
     const activeId = projectState.snapshot?.project.projectId;
     for (const proj of projectState.managedProjects.filter((p) => !p.missing).slice(0, 8)) {
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = "game-thumb";
       btn.dataset.engine = proj.engineId;
-      if (proj.projectId === activeId) btn.classList.add("active");
+      btn.dataset.projectId = proj.projectId;
+      const isActive = proj.projectId === activeId;
+      if (isActive) btn.classList.add("active");
       btn.title = `${proj.name} · ${engineDisplayName(proj.engineId)} (${formatBytes(proj.diskBytes)})`;
       btn.setAttribute("aria-label", proj.name);
 
-      const coverSrc =
-        proj.coverDataUrl?.trim() ||
-        (proj as { previewImage?: string | null }).previewImage?.trim() ||
-        "";
+      const coverSrc = resolveProjectCoverUrl({
+        coverDataUrl: proj.coverDataUrl,
+        previewImage: (proj as { previewImage?: string | null }).previewImage,
+        skeletonId: proj.skeletonId,
+      });
       if (coverSrc) {
         btn.classList.add("has-cover");
         btn.style.background = "";
+        const wrap = document.createElement("span");
+        wrap.className = "rail-proj-cover-wrap";
         const img = document.createElement("img");
         img.className = "rail-proj-cover";
         img.src = coverSrc;
         img.alt = proj.name;
-        img.width = 40;
-        img.height = 40;
+        img.width = 36;
+        img.height = 36;
         img.addEventListener("error", () => {
-          applyRailEngineEmblem(btn, proj.name, proj.engineId);
+          applyRailTitaniumMonogram(btn, proj.name, proj.engineId);
         });
-        btn.appendChild(img);
+        wrap.appendChild(img);
+        btn.appendChild(wrap);
       } else {
-        applyRailEngineEmblem(btn, proj.name, proj.engineId);
+        applyRailTitaniumMonogram(btn, proj.name, proj.engineId);
       }
+
+      railHoverCard.attach(btn, {
+        projectId: proj.projectId,
+        name: proj.name,
+        engineId: proj.engineId,
+        updatedAt: proj.updatedAt,
+        isActive,
+      });
 
       btn.addEventListener("click", () => {
         if (proj.projectId === projectState.snapshot?.project.projectId) {
@@ -217,7 +170,7 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
     const valid = projectState.managedProjects.filter((p) => !p.missing);
     dom.welcomeRecents.classList.toggle("hidden", valid.length === 0);
     if (valid.length === 0) return;
-    dom.welcomeRecentsList.innerHTML = "";
+    clearElementChildren(dom.welcomeRecentsList);
     for (const proj of valid.slice(0, 4)) {
       const btn = document.createElement("button");
       btn.type = "button";
@@ -382,7 +335,7 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
     const totalBytes = projectState.managedProjects.reduce((acc, p) => acc + (p.diskBytes ?? 0), 0);
     dom.hubModalSub.textContent = `共 ${projectState.managedProjects.length} 个项目 · 总占用 ${formatBytes(totalBytes)} · 删除操作安全移入系统废纸篓`;
 
-    dom.hubProjectGrid.innerHTML = "";
+    clearElementChildren(dom.hubProjectGrid);
     if (filtered.length === 0) {
       const empty = document.createElement("div");
       empty.className = "hub-empty";
@@ -403,9 +356,14 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
       const cover = document.createElement("div");
       cover.className = "proj-cover";
       cover.setAttribute("data-engine", proj.engineId);
-      if (proj.coverDataUrl) {
+      const hubCoverSrc = resolveProjectCoverUrl({
+        coverDataUrl: proj.coverDataUrl,
+        previewImage: (proj as { previewImage?: string | null }).previewImage,
+        skeletonId: proj.skeletonId,
+      });
+      if (hubCoverSrc) {
         const img = document.createElement("img");
-        img.src = proj.coverDataUrl;
+        img.src = hubCoverSrc;
         img.alt = proj.name;
         cover.appendChild(img);
       }
@@ -688,6 +646,7 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
 
   function renderWelcomeRemixGalleryView(): void {
     const godotVisible = isGodotVisible();
+    const locale = context.settings.getLocale?.() ?? "zh-CN";
     if (!godotVisible && localState.welcomeRemixFilter === "godot-4") {
       localState.welcomeRemixFilter = "all";
     }
@@ -700,6 +659,7 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
         localState.welcomeRemixFilter = nextFilter;
         renderWelcomeRemixGalleryView();
       },
+      { locale },
     );
     const cards = buildWelcomeRemixCards({
       catalog: projectState.engineCatalog,
@@ -709,6 +669,7 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
     const disabled = projectState.projectSwitching || turnState.isBootstrapping;
     renderWelcomeRemixGallery(dom.welcomeQuickTemplates, cards, {
       disabled,
+      locale,
       onPlay: (card) => {
         void startZeroKeyQuickStart({
           engineId: card.engineId,
@@ -723,6 +684,9 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
           name: card.name,
           remixPrompt: card.remixPrompt,
         });
+      },
+      onBlankStart: () => {
+        void openNewProjectModal(undefined, "blank", true);
       },
     });
   }
@@ -755,6 +719,8 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
     }
 
     const isBlank = localState.newProjStarterMode === "blank";
+    const modalCard = dom.newProjectModal.querySelector?.<HTMLElement>(".modal-card-new-proj");
+    modalCard?.setAttribute("data-modal-starter-mode", localState.newProjStarterMode);
     const engineTemplates = resolveTemplatesForEngine(catalog, localState.newProjEngineId);
     if (!isBlank && !engineTemplates.some((t) => t.skeletonId === localState.newProjSkeletonId)) {
       localState.newProjSkeletonId = defaultSkeleton(localState.newProjEngineId);
@@ -764,7 +730,7 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
     el("new-proj-template-badge").textContent = context.settings.isAiReady() ? "可试玩" : "推荐入门";
     el("new-proj-engine-label").textContent = isBlank ? "选择游戏引擎" : "按引擎筛选";
 
-    dom.newProjEngineGrid.innerHTML = "";
+    clearElementChildren(dom.newProjEngineGrid);
     dom.newProjEngineGrid.classList.toggle("template-engine-filters", !isBlank);
     const templates = catalog.flatMap((item) => resolveTemplatesForEngine(catalog, item.engineId));
     if (!isBlank) {
@@ -841,73 +807,113 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
     }
 
     dom.newProjTemplateSection.classList.toggle("hidden", isBlank);
-    dom.newProjTemplateGrid.innerHTML = "";
+    clearElementChildren(dom.newProjTemplateGrid);
     if (!isBlank) {
+      const locale = context.settings.getLocale?.() ?? "zh-CN";
+      const isEn = locale === "en-US";
       const filter = localState.newProjTemplateFilter;
       const visibleTemplates = filter === "all" ? templates : resolveTemplatesForEngine(catalog, filter);
       el("new-proj-template-count").textContent = `${visibleTemplates.length} 套 · 支持实时调参`;
       for (const tpl of visibleTemplates) {
+        const isSelected = localState.newProjSkeletonId === tpl.skeletonId;
         const card = document.createElement("button");
         card.type = "button";
         card.dataset.skeletonId = tpl.skeletonId;
-        card.className = `template-card${localState.newProjSkeletonId === tpl.skeletonId ? " selected" : ""}`;
-        card.setAttribute("aria-pressed", String(localState.newProjSkeletonId === tpl.skeletonId));
+        card.className = `template-card pm-arcade-tpl-card${isSelected ? " selected" : ""}`;
+        card.setAttribute("aria-pressed", String(isSelected));
         if (tpl.palette[0]) {
           card.style.setProperty("--tpl-accent", tpl.palette[0]);
         }
 
-        const top = document.createElement("div");
-        top.className = "template-card-top";
-        const title = document.createElement("span");
-        title.className = "template-card-title";
-        title.textContent = `${tpl.nameZh} · ${tpl.name}`;
-        const badges = document.createElement("div");
-        badges.className = "template-card-badges";
-        const genrePill = document.createElement("span");
-        genrePill.className = "template-genre-pill";
-        genrePill.textContent = tpl.genre;
-        badges.appendChild(genrePill);
-        if (!tpl.genre.includes(tpl.aspect)) {
-          const aspectPill = document.createElement("span");
-          aspectPill.className = `template-aspect-pill${tpl.aspect === "9:16" ? " portrait" : ""}`;
-          aspectPill.textContent = tpl.aspect;
-          badges.appendChild(aspectPill);
-        }
-        top.append(title, badges);
-
-        const desc = document.createElement("span");
-        desc.className = "template-card-desc";
-        desc.textContent = tpl.tagline;
-
-        const meta = document.createElement("div");
-        meta.className = "template-card-meta";
-        const engineTag = document.createElement("span");
-        engineTag.className = "template-aspect-pill";
-        const minimum = minimumGodotVersionForTemplate(tpl.skeletonId);
-        const godotStatus = settingsState.godotStatus;
-        engineTag.textContent = tpl.engineId === "godot-4" &&
-          (!godotStatus?.available || !meetsGodotMinimumVersion(godotStatus.version, minimum))
-          ? `需本机 Godot ${minimum}+ 与 Web 模板`
-          : engineDisplayName(tpl.engineId);
-        const dots = document.createElement("span");
-        dots.className = "template-palette-dots";
-        for (const hex of tpl.palette) {
-          const dot = document.createElement("span");
-          dot.className = "template-palette-dot";
-          dot.style.background = hex;
-          dots.appendChild(dot);
-        }
-        meta.append(engineTag, dots);
-
-        if (tpl.coverImage) {
+        const coverFrame = document.createElement("div");
+        coverFrame.className = "pm-arcade-cover";
+        const coverSrc = resolveTemplateCoverImage(tpl);
+        const buildFallback = () => {
+          const fb = document.createElement("div");
+          fb.className = "welcome-remix-fallback-cover";
+          const [c0, c1, c2] = tpl.palette;
+          fb.style.background = `linear-gradient(135deg, ${c0} 0%, ${c1} 58%, ${c2} 100%)`;
+          const fbTitle = document.createElement("span");
+          fbTitle.className = "welcome-remix-fallback-title";
+          fbTitle.textContent = isEn ? tpl.name : tpl.nameZh;
+          fb.appendChild(fbTitle);
+          return fb;
+        };
+        if (coverSrc) {
           const cover = document.createElement("img");
-          cover.className = "template-card-cover";
-          cover.src = tpl.coverImage;
+          cover.className = "template-card-cover pm-arcade-cover-img";
+          cover.src = coverSrc;
           cover.alt = "";
           cover.loading = "lazy";
-          card.appendChild(cover);
+          cover.addEventListener("error", () => {
+            cover.remove();
+            if (!coverFrame.querySelector(".welcome-remix-fallback-cover")) {
+              coverFrame.prepend(buildFallback());
+            }
+          });
+          coverFrame.appendChild(cover);
+        } else {
+          coverFrame.appendChild(buildFallback());
         }
-        card.append(top, desc, meta);
+
+        // Apple Arcade hover scrim: concise tagline + pure white frosted Play Now capsule (zero corner badges)
+        const scrim = document.createElement("div");
+        scrim.className = "pm-arcade-hover-scrim";
+        const hoverDesc = document.createElement("p");
+        hoverDesc.className = "pm-arcade-hover-desc";
+        hoverDesc.textContent = tpl.tagline;
+        const hoverActions = document.createElement("div");
+        hoverActions.className = "pm-arcade-hover-actions";
+        const playPill = document.createElement("span");
+        playPill.className = "pm-arcade-play-pill";
+        playPill.setAttribute("data-i18n", "tpl.playNow");
+        playPill.textContent = isEn ? "▶ Play Now" : "▶ 立刻开玩";
+        hoverActions.appendChild(playPill);
+        scrim.append(hoverDesc, hoverActions);
+
+        coverFrame.append(scrim, createSelectedCheckBadge());
+
+        // Quiet below-canvas Apple Arcade typography
+        const metaWrap = document.createElement("div");
+        metaWrap.className = "pm-arcade-meta";
+
+        const top = document.createElement("div");
+        top.className = "template-card-top pm-arcade-meta-row1";
+        const title = document.createElement("span");
+        title.className = "template-card-title pm-arcade-title";
+        title.textContent = tpl.nameZh;
+        const enSep = document.createElement("span");
+        enSep.className = "pm-arcade-en-sub";
+        enSep.textContent = ` · ${tpl.name}`;
+        title.appendChild(enSep);
+
+        const dimLabel = document.createElement("span");
+        dimLabel.className = "pm-arcade-dim";
+        dimLabel.textContent = engineShortDimensionLabel(tpl.engineId);
+        top.append(title, dimLabel);
+
+        const metaRow2 = document.createElement("div");
+        metaRow2.className = "template-card-meta pm-arcade-meta-row2";
+        const genreSpan = document.createElement("span");
+        genreSpan.textContent = tpl.genre;
+        const dot = document.createElement("span");
+        dot.className = "pm-arcade-meta-dot";
+        dot.setAttribute("aria-hidden", "true");
+        dot.textContent = "·";
+        const engineTag = document.createElement("span");
+        engineTag.className = "pm-arcade-engine-text";
+        const minimum = minimumGodotVersionForTemplate(tpl.skeletonId);
+        const godotStatus = settingsState.godotStatus;
+        engineTag.textContent =
+          tpl.engineId === "godot-4" &&
+          (!godotStatus?.available || !meetsGodotMinimumVersion(godotStatus.version, minimum))
+            ? `需本机 Godot ${minimum}+ 与 Web 模板`
+            : engineDisplayName(tpl.engineId);
+        metaRow2.append(genreSpan, dot, engineTag);
+
+        metaWrap.append(top, metaRow2);
+        card.append(coverFrame, metaWrap);
+
         card.addEventListener("click", () => {
           localState.newProjEngineId = tpl.engineId;
           localState.newProjSkeletonId = tpl.skeletonId;
@@ -918,8 +924,37 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
           renderNewProjectEngineCards();
           dom.newProjTemplateGrid.querySelector<HTMLButtonElement>(".template-card.selected")?.focus();
         });
+        card.addEventListener("dblclick", () => {
+          localState.newProjEngineId = tpl.engineId;
+          localState.newProjSkeletonId = tpl.skeletonId;
+          localState.newProjTemplatePicked = true;
+          if (!localState.newProjNameEdited) {
+            dom.inpNewProjName.value = tpl.name;
+          }
+          void handleCreateProjectFromModal();
+        });
         dom.newProjTemplateGrid.appendChild(card);
       }
+
+      dom.newProjTemplateGrid.appendChild(
+        createBlankStartCard({
+          locale,
+          onClick: () => {
+            localState.newProjStarterMode = "blank";
+            localState.newProjStarterModeUserLocked = true;
+            localState.newProjTemplatePicked = false;
+            if (!localState.newProjNameEdited) {
+              dom.inpNewProjName.value = getDefaultNewProjectName(
+                localState.newProjEngineId,
+                "blank",
+                "blank",
+              );
+            }
+            renderNewProjectEngineCards();
+            dom.inpNewProjPrompt.focus();
+          },
+        }),
+      );
     }
 
     const hasIdea = Boolean(dom.inpNewProjPrompt.value.trim());

@@ -114,21 +114,22 @@ describe("Welcome Remix-First Playable Gallery", () => {
     ]);
   });
 
-  it("pairs featured Web 3D and 2D templates with real cover thumbnails and curated Chinese remix prompts", () => {
-    const featured = buildWelcomeRemixCards({ godotEnabled: false, filter: "all", maxFeaturedAll: 5 });
-    expect(featured).toHaveLength(5);
-    expect(featured.some((c) => c.engineId === "three-3d")).toBe(true);
-    expect(featured.some((c) => c.engineId === "phaser-2d")).toBe(true);
-    for (const card of featured) {
+  it("pairs ALL built-in Web 2D/3D and Godot templates with real 16:9 cover thumbnails and curated remix prompts", () => {
+    const allCards = buildWelcomeRemixCards({ godotEnabled: true, filter: "all", maxFeaturedAll: 20 });
+    expect(allCards.length).toBeGreaterThanOrEqual(10);
+    expect(allCards.some((c) => c.engineId === "three-3d")).toBe(true);
+    expect(allCards.some((c) => c.engineId === "phaser-2d")).toBe(true);
+    for (const card of allCards) {
       expect(card.coverImage).toMatch(/^\.\/media\/tpl-.*\.(webp|png)$/);
       expect(card.remixPrompt.length).toBeGreaterThan(8);
-      expect(card.badgeText).toMatch(/(3D|2D) · (16:9|9:16)/);
+      expect(card.badgeText).toMatch(/(3D|2D|Godot 4) · (16:9|9:16)/);
     }
-    // Templates without a static cover file cleanly resolve null so fallback gradient renders
-    expect(resolveTemplateCoverImage({ skeletonId: "gate-rush" })).toBeNull();
+    // Unknown or blank skeletons cleanly resolve null so gradient fallback renders
+    expect(resolveTemplateCoverImage({ skeletonId: "blank" })).toBeNull();
+    expect(resolveTemplateCoverImage({ skeletonId: "unknown-custom-skeleton" })).toBeNull();
   });
 
-  it("renders playable cards with both 试玩 and 一键 Remix actions plus gradient fallback", () => {
+  it("renders borderless Apple Arcade cards with Play Now, Remix, gradient fallback, zero corner badges, and blank-start entry", () => {
     vi.stubGlobal("document", {
       createElement: (tag: string) => new FakeNode(tag),
     });
@@ -138,6 +139,7 @@ describe("Welcome Remix-First Playable Gallery", () => {
     const played: WelcomeRemixCardSpec[] = [];
     const remixed: WelcomeRemixCardSpec[] = [];
     const selectedFilters: string[] = [];
+    let blankClicks = 0;
 
     renderWelcomeRemixFilters(filterBar as unknown as HTMLElement, "all", false, (f) => selectedFilters.push(f));
     const filterBtns = filterBar.findAll((n) => n.tagName === "BUTTON");
@@ -145,18 +147,25 @@ describe("Welcome Remix-First Playable Gallery", () => {
     filterBtns[1]!.click();
     expect(selectedFilters).toEqual(["three-3d"]);
 
-    const cards = [
-      ...buildWelcomeRemixCards({ godotEnabled: false, filter: "all", maxFeaturedAll: 2 }),
-      ...buildWelcomeRemixCards({ godotEnabled: false, filter: "phaser-2d" }).filter((c) => c.coverImage === null).slice(0, 1),
+    const baseCards = buildWelcomeRemixCards({ godotEnabled: false, filter: "all", maxFeaturedAll: 3 });
+    const cards: WelcomeRemixCardSpec[] = [
+      baseCards[0]!,
+      baseCards[1]!,
+      { ...baseCards[2]!, coverImage: null },
     ];
     renderWelcomeRemixGallery(container as unknown as HTMLElement, cards, {
       onPlay: (c) => played.push(c),
       onRemix: (c) => remixed.push(c),
+      onBlankStart: () => {
+        blankClicks += 1;
+      },
     });
 
     const articles = container.findAll((n) => n.tagName === "ARTICLE");
     expect(articles).toHaveLength(3);
-    // Real image on first card, palette fallback on card without coverImage
+    // Zero plastic corner badges obstructing artwork
+    expect(container.querySelector(".welcome-remix-badge")).toBeNull();
+    // Real image on first card, palette fallback on card with null coverImage
     expect(articles[0]!.findAll((n) => n.tagName === "IMG")).toHaveLength(1);
     expect(articles[2]!.querySelector(".welcome-remix-fallback-cover")).not.toBeNull();
 
@@ -164,7 +173,7 @@ describe("Welcome Remix-First Playable Gallery", () => {
     const remixBtns = container.findAll((n) => n.dataset.remixAction === "remix");
     expect(playBtns).toHaveLength(3);
     expect(remixBtns).toHaveLength(3);
-    expect(playBtns[0]!.textContent).toBe("试玩");
+    expect(playBtns[0]!.textContent).toBe("▶ 立刻开玩");
     expect(remixBtns[0]!.textContent).toBe("一键 Remix");
 
     playBtns[0]!.click();
@@ -174,5 +183,10 @@ describe("Welcome Remix-First Playable Gallery", () => {
     expect(remixed).toHaveLength(1);
     expect(remixed[0]!.skeletonId).toBe(cards[1]!.skeletonId);
     expect(remixed[0]!.remixPrompt).toBe(cards[1]!.remixPrompt);
+
+    const blankBtn = container.findAll((n) => n.dataset.action === "start-blank")[0];
+    expect(blankBtn).toBeDefined();
+    blankBtn!.click();
+    expect(blankClicks).toBe(1);
   });
 });

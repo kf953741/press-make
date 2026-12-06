@@ -41,7 +41,7 @@ let distFiles: Record<string, Buffer>;
 
 beforeAll(async () => {
   const { executablePath } = await resolveChromiumBinary();
-  const [launched, html, appJs, stylesCss, inspectorCss, studioUxCss, cloudPublishCss, cloudCommunityCss, versionHistoryCss, modelSwitcherCss] = await Promise.all([
+  const [launched, html, appJs, stylesCss, inspectorCss, studioUxCss, cloudPublishCss, cloudCommunityCss, versionHistoryCss, modelSwitcherCss, railTemplatesCraftCss] = await Promise.all([
     chromium.launch({
       headless: true,
       chromiumSandbox: true,
@@ -56,6 +56,7 @@ beforeAll(async () => {
     readFile(new URL("cloud-community/cloud-community.css", DIST)),
     readFile(new URL("version-history/version-history-ux.css", DIST)),
     readFile(new URL("model-switcher/model-switcher.css", DIST)),
+    readFile(new URL("rail-templates-craft/rail-templates-craft.css", DIST)),
   ]);
   browser = launched;
   distFiles = {
@@ -68,6 +69,7 @@ beforeAll(async () => {
     "/cloud-community/cloud-community.css": cloudCommunityCss,
     "/version-history/version-history-ux.css": versionHistoryCss,
     "/model-switcher/model-switcher.css": modelSwitcherCss,
+    "/rail-templates-craft/rail-templates-craft.css": railTemplatesCraftCss,
   };
 });
 
@@ -79,7 +81,25 @@ afterAll(async () => {
   await browser?.close();
 });
 
-async function openStudioUxWorkbench(opts: { hasProject: boolean; aiReady?: boolean; communityFixture?: boolean }): Promise<{
+async function openStudioUxWorkbench(opts: {
+  hasProject: boolean;
+  aiReady?: boolean;
+  communityFixture?: boolean;
+  managedProjects?: Array<{
+    projectId: string;
+    name: string;
+    engineId: string;
+    skeletonId: string;
+    workspaceDir: string;
+    updatedAt: string;
+    previewRev: number | null;
+    revisionCount: number;
+    diskBytes: number;
+    isExternal: boolean;
+    missing: boolean;
+    coverDataUrl: string | null;
+  }>;
+}): Promise<{
   page: Page;
   pageErrors: string[];
   consoleErrors: string[];
@@ -221,7 +241,7 @@ async function openStudioUxWorkbench(opts: { hasProject: boolean; aiReady?: bool
   const recipesPayload = ART_RECIPE_FAMILY_IDS.map((id) => ART_RECIPE_PRESETS[id]);
 
   await page.addInitScript(
-    ({ hasProject, aiReady, gameOrigin, session, recipes, communityPlayUrl }) => {
+    ({ hasProject, aiReady, gameOrigin, session, recipes, communityPlayUrl, managedProjects }) => {
       window.localStorage.setItem("pressmake.uiMode", "creator");
       const uxQa: UxQaState = {
         artApplies: [],
@@ -424,7 +444,7 @@ async function openStudioUxWorkbench(opts: { hasProject: boolean; aiReady?: bool
           listConfiguredProviders: async () => [],
           getByokPresets: async () => [],
           listEngineCatalog: async () => [],
-          listManagedProjects: async () => [],
+          listManagedProjects: async () => managedProjects ?? [],
           createManagedProject: async (req: { name?: string; skeletonId?: string; initialPrompt?: string }) => {
             uxQa.createdProjects.push({
               ...(req.name !== undefined ? { name: req.name } : {}),
@@ -728,6 +748,7 @@ async function openStudioUxWorkbench(opts: { hasProject: boolean; aiReady?: bool
       session: SESSION,
       recipes: recipesPayload,
       communityPlayUrl: opts.communityFixture ? COMMUNITY_PLAY_URL : null,
+      managedProjects: opts.managedProjects ?? [],
     },
   );
 
@@ -1889,6 +1910,91 @@ describe("Workbench Phase 2/3 Studio UX — Real Chromium Regression", () => {
     await verPopover.waitFor({ state: "visible" });
     await p.keyboard.press("Escape");
     await verPopover.waitFor({ state: "hidden" });
+
+    expect(pageErrors).toEqual([]);
+    expect(consoleErrors).toEqual([]);
+  });
+
+  it("Wave 1A: renders pure project rail covers, dark-titanium monograms, frosted hover cards, and Apple Arcade 16:9 template gallery", async () => {
+    const now = Date.now();
+    const { page: p, pageErrors, consoleErrors } = await openStudioUxWorkbench({
+      hasProject: false,
+      aiReady: true,
+      managedProjects: [
+        {
+          projectId: "proj-rail-tpl",
+          name: "Toy Warehouse Night Race",
+          engineId: "three-3d",
+          skeletonId: "toy-warehouse-night-race",
+          workspaceDir: "/tmp/pm-toy-warehouse",
+          updatedAt: new Date(now - 5 * 60_000).toISOString(),
+          previewRev: 2,
+          revisionCount: 2,
+          diskBytes: 420_000,
+          isExternal: false,
+          missing: false,
+          coverDataUrl: null,
+        },
+        {
+          projectId: "proj-rail-blank",
+          name: "深夜修表铺",
+          engineId: "phaser-2d",
+          skeletonId: "blank",
+          workspaceDir: "/tmp/pm-watchmaker",
+          updatedAt: new Date(now - 3600_000).toISOString(),
+          previewRev: null,
+          revisionCount: 0,
+          diskBytes: 48_000,
+          isExternal: false,
+          missing: false,
+          coverDataUrl: null,
+        },
+      ],
+    });
+
+    // 1. Left rail: template project resolves real <img> cover; blank project renders titanium monogram without SVG clutter
+    const railBtns = p.locator("#rail-projects .game-thumb");
+    await expect.poll(() => railBtns.count()).toBe(2);
+    const tplBtn = railBtns.nth(0);
+    const blankBtn = railBtns.nth(1);
+    await expect.poll(() => tplBtn.locator("img.rail-proj-cover").count()).toBe(1);
+    expect(await tplBtn.locator("img.rail-proj-cover").getAttribute("src")).toContain("tpl-toy-warehouse-night-race.webp");
+    await expect.poll(() => blankBtn.locator(".pm-rail-titanium").count()).toBe(1);
+    expect(await blankBtn.locator("svg").count()).toBe(0);
+    expect(await blankBtn.locator(".rail-proj-initial").textContent()).toBe("深");
+
+    // 2. Hovering rail thumbnail displays dynamically anchored macOS frosted glass card within viewport bounds
+    await tplBtn.hover();
+    const hoverCard = p.locator("#pm-rail-hover-card");
+    await expect.poll(() => hoverCard.evaluate((el) => el.classList.contains("is-visible"))).toBe(true);
+    const [btnRect, cardRect] = await Promise.all([tplBtn.boundingBox(), hoverCard.boundingBox()]);
+    expect(btnRect && cardRect).toBeTruthy();
+    expect(cardRect!.x).toBeGreaterThanOrEqual(btnRect!.x + btnRect!.width + 4);
+    expect(cardRect!.y).toBeGreaterThanOrEqual(8);
+    expect(cardRect!.y + cardRect!.height).toBeLessThanOrEqual(900 - 8);
+    expect(await hoverCard.textContent()).toContain("Toy Warehouse Night Race");
+    expect(await hoverCard.textContent()).toContain("3D · Three.js");
+    await p.keyboard.press("Escape");
+    await expect.poll(() => hoverCard.evaluate((el) => el.classList.contains("is-visible"))).toBe(false);
+
+    // 3. Welcome overlay & New Project Modal Apple Arcade 16:9 borderless poster wall
+    expect(await p.locator("#welcome-quick-templates .welcome-remix-badge").count()).toBe(0);
+    expect(await p.locator("#welcome-quick-templates .pm-arcade-blank-card").count()).toBe(1);
+
+    await p.locator("#btn-welcome-start").click();
+    const modal = p.locator("#new-project-modal");
+    await expect.poll(() => modal.evaluate((el) => el.classList.contains("open"))).toBe(true);
+    const tplCards = modal.locator("#new-proj-template-grid .template-card");
+    const tplCount = await tplCards.count();
+    expect(tplCount).toBeGreaterThanOrEqual(10);
+    const loadedImgCount = await modal.locator("#new-proj-template-grid .template-card img.pm-arcade-cover-img").count();
+    expect(loadedImgCount).toBe(tplCount);
+    expect(await modal.locator("#new-proj-template-grid .pm-arcade-blank-card").count()).toBe(1);
+
+    // Clicking the clean "从空白开始" card switches cleanly into blank starter mode
+    await modal.locator("#new-proj-template-grid .pm-arcade-blank-card").click();
+    await expect.poll(() => modal.locator('[data-starter-mode="blank"]').getAttribute("aria-pressed")).toBe("true");
+    await p.locator("#btn-close-new-proj-modal").click();
 
     expect(pageErrors).toEqual([]);
     expect(consoleErrors).toEqual([]);
