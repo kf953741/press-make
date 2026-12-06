@@ -1,6 +1,6 @@
 ---
 name: phaser-2d-game
-description: Professional Phaser 3 2D craft for Press Make — deterministic sim/render split, ArtRecipe craft v1, reversible assetSlotId slots, sprite animation, hit-stop, trauma shake, particles, Light2D, AudioDirector, 390×844 safe areas, and 0-token direct editing.
+description: Phaser 3 2D craft for Press Make — deterministic sim/render split, ArtRecipe v1, reversible assetSlotId slots, sprites, hit-stop, shake, particles, Light2D, AudioDirector, 390×844 safe areas, 0-token direct editing.
 ---
 
 # Press Make Phaser 2D Craft Guide
@@ -8,7 +8,7 @@ description: Professional Phaser 3 2D craft for Press Make — deterministic sim
 ## 1. Architecture-first invariants (never break)
 - Read `design-constraints.json` first; keep `lockedRules[]`, `ArtRecipe` palette (`sunlit-craft-ceramic`, `kinetic-arcade-coastal`, `tactile-clockwork-diorama`, `atmospheric-twilight-noir`), readability hierarchy, UI safe zones, and `creatorRequest`.
 - Separate pure deterministic simulation modules (`init` / `step` / `snapshot` / `restore` / `migrate`, fixed `1/60`, seeded `mulberry32(seed)`) from Phaser rendering so edits stay incremental. Gameplay events (`objective_hit`, `hazard_hit`, `upgrade_selected`, `run_clear`, `run_fail`…) drive particles, camera, and audio from one source.
-- **Visual reference → procedural v1 → reversible `assetSlotId` swap**: Ship a cohesive playable v1 immediately with `ArtRecipe` palettes, layered gradients, and `createAudioDirector()` synth fallbacks while queuing slow sprites/tiles (`waitSeconds: 0` → `resume_media` → `normalize_frames`), then adopt them into reversible `assetSlotId` slots in `src/assets.manifest.json` without shifting `(0.5, 1)` anchors, hurtboxes, or feel.
+- **Reference → procedural v1 → reversible `assetSlotId` swap**: Ship a cohesive playable v1 using `ArtRecipe` palettes, layered gradients, and `createAudioDirector()` synth fallbacks while queuing sprites/tiles (`waitSeconds: 0` → `resume_media` → `normalize_frames`), then adopt into `src/assets.manifest.json` slots without shifting `(0.5, 1)` anchors, hurtboxes, or feel.
 - Stable `sceneId` / `objectId`; `src/config.json` `specs[]` ↔ `values` in sync and on-grid; restart resets everything; `window.__PRESSMAKE__` stays diagnostic only.
 
 ## 2. Visual layering (back → front)
@@ -18,12 +18,12 @@ description: Professional Phaser 3 2D craft for Press Make — deterministic sim
 Use `setDepth` constants, never insertion order; test silhouettes in grayscale.
 
 ## 3. Sprite animation
-- Run `pressmake_asset` (`action: "process_image"`) `op: "normalize_frames"` (union bbox, `bottom-center` anchor) (legacy tool: `pressmake_image_process`) before `this.anims.create({ key, frames, frameRate: 10–14, repeat })`.
+- Run `pressmake_asset` (`action: "process_image"`, `op: "normalize_frames"`, union bbox, `bottom-center` anchor) before `this.anims.create({ key, frames, frameRate: 10–14, repeat })`.
 - Origin `(0.5, 1)` for grounded actors; flip with `setFlipX`, not negative physics scale.
 - Pixel art: `pixelArt: true`, integer zoom, `roundPixels: true`, `interpolation: "nearest"`. Add squash/stretch (0.85↔1.15, 80–120 ms) and attack anticipation.
 
 ## 4. Feel: hit-stop, input buffer, shake, particles
-- Use `createJuice2D` from `@pressmake/game-sdk` with its `FEEL_PRESETS` (`light`/`medium`/`heavy`), `HitStopController` (freeze combatants only; replay buffered inputs on resume), `CameraShake2D` (trauma², applied to camera scroll), plus `createCombatFeel2D` / `synthesizeCombatFeel2DBuffers` from `@pressmake/engine-phaser-2d/combat-feel` to clearly distinguish first kill / enemy kills (high-frequency transient pop, soft micro hit-stop, expanding rings & shatter shards) from player damage (low-frequency warning thud, crimson screen-edge flash, directional knockback recoil).
+- Use `createJuice2D` (`@pressmake/game-sdk`: `FEEL_PRESETS` `light`/`medium`/`heavy`, `HitStopController` freezing combatants and replaying buffered inputs, `CameraShake2D` trauma² scroll) plus `createCombatFeel2D` / `synthesizeCombatFeel2DBuffers` (`@pressmake/engine-phaser-2d/combat-feel`) to distinguish first/enemy kills (high-freq transient pop, micro hit-stop, expanding rings & shatter shards) from player damage (low-freq warning thud, crimson edge flash, directional knockback recoil).
 - Hit-stop 45–120 ms; input buffer 100–150 ms; coyote time 80–120 ms for platformers.
 - Pooled `this.add.particles` emitters (6–24/burst, 250–600 ms); reduced motion caps shake to 25% and skips full-screen flashes.
 
@@ -33,7 +33,7 @@ Use `setDepth` constants, never insertion order; test silhouettes in grayscale.
 
 ## 6. Audio — `AudioDirector`
 - One `createAudioDirector()` instance (`@pressmake/game-sdk`): buses `music` (-18 dBFS), `sfx` (-10), `ui` (-12), `voice` (-6) into a master compressor; `unlock()` on first input, visible `setMuted()` toggle, `duckMusic(...)` on heavy cues.
-- Register `pressmake_audio` (`action: "sfx" | "music"`) or `playSynthCue` procedural fallbacks (collect pending assets via `pressmake_asset` `action: "resume_media"`, `waitSeconds: 0` before verify). Map `getAudioMetrics().unlocked` to snapshot `audioUnlocked` and `playedCount` to `audioCueCount`. Report `audioPeakDelta` from actual output measurements when instrumented.
+- Register `pressmake_audio` (`action: "sfx" | "music"`) or `playSynthCue` fallbacks (collect pending assets via `pressmake_asset` `action: "resume_media"`, `waitSeconds: 0` before verify). Map `getAudioMetrics().unlocked` → `audioUnlocked`, `playedCount` → `audioCueCount`, and report measured `audioPeakDelta` when instrumented.
 
 ## 7. Layout, safe areas & touch
 - Design for 1280×720 and 390×844 (`Phaser.Scale.FIT` + `autoCenter` or explicit `RESIZE` relayout); HUD inside `env(safe-area-inset-*)` (≥16 px), zero horizontal overflow, text ≥14 px on phone.

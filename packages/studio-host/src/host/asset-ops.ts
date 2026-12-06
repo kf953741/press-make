@@ -470,6 +470,7 @@ export async function importAndAdoptLocalAssetOp(
       }
       signal.throwIfAborted();
       const candidate = await importCandidate();
+      signal.throwIfAborted();
       return adoptAndPromoteViaCreatorSessionOp({
         host,
         ctx,
@@ -1597,7 +1598,7 @@ async function commitGeneratedSlotCandidateOp(
       },
       adoptViaSession: (adoptReq, sig) => adoptVerifiedAssetToSessionOp(host, adoptReq, sig),
     });
-    if (req.promoteToRevision === false) {
+    if (req.promoteToRevision === false || res.sessionAdoption?.result.status !== "accepted") {
       return res;
     }
   } else {
@@ -2142,6 +2143,7 @@ export async function adoptVerifiedAssetToSessionOp(
   signal?: AbortSignal,
 ): Promise<DispatchEditCommandResponse & { readonly assetId: string; readonly adoptedPath: string; readonly contentHash: string }> {
   const req = AdoptVerifiedAssetToSessionRequestSchema.parse(rawReq);
+  signal?.throwIfAborted();
   const ctx = host.requireProject();
   host.assertNotClosing(ctx);
   host.assertMatchingProjectId(ctx, req.projectId, req.projectSessionId);

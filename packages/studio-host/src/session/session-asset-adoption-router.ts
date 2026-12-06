@@ -411,6 +411,7 @@ export async function adoptAndPromoteViaCreatorSessionOp(params: {
   const { signal } = abortController;
   const { session, mediaContext, declaredSlot } = eligible;
 
+  signal.throwIfAborted();
   assertActiveSessionBinding(host, ctx, eligible);
   const proj = ctx.ledger.getProject(ctx.project.projectId);
   if (!proj) throw new Error("Project missing from ledger");
@@ -472,7 +473,7 @@ export async function adoptAndPromoteViaCreatorSessionOp(params: {
     throw err;
   }
 
-  if (!promoteToRevision || adopted.result.coalesced) {
+  if (!promoteToRevision) {
     const previewMeta = await buildVerifiedPreviewMeta(
       mediaContext,
       declaredSlot,
