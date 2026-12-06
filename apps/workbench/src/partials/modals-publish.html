@@ -134,8 +134,11 @@
       <button class="icon-btn" id="btn-close-cloud-publish" type="button" title="关闭" data-i18n-title="export.close">×</button>
     </div>
     <div class="modal-body cloud-publish-body">
+      <div class="pm-cloud-mode-bar" id="cloud-publish-mode-bar" role="tablist" aria-label="发布方式" data-i18n-aria-label="pmCloud.mode.aria"></div>
       <div class="export-ship-check-banner hidden" id="cloud-publish-readiness-banner" role="status" aria-live="polite"></div>
       <div class="pm-qual-popover-host hidden" id="cloud-publish-qualification" aria-live="polite"></div>
+      <section class="pm-cloud-publish-root" id="pressmake-cloud-publish-root" aria-label="PressMake Cloud 公网发布" data-i18n-aria-label="pmCloud.rootAria"></section>
+      <div class="pm-cloud-legacy-host hidden" id="cloud-publish-legacy-host">
       <section class="settings-section-card">
         <label class="field-label">
           <span data-i18n="cloud.provider">选择发布方式</span>
@@ -265,6 +268,7 @@
       </label>
 
       <div class="cloud-publish-result hidden" id="cloud-publish-result"></div>
+      </div>
     </div>
     <div class="modal-foot">
       <span class="agent-muted" id="cloud-publish-status">准备就绪</span>

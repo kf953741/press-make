@@ -12,6 +12,11 @@ import {
   renderGroupedExportTargets,
   renderQualificationBadges,
 } from "./studio-ux/qualification-badge.js";
+import {
+  createCloudPublishPanel,
+  type CloudPublishPanel,
+  type CloudPublishTargetInfo,
+} from "./cloud-publish/index.js";
 import type { ExportTargetsGroupedResponse, FourLayerQualificationReportResponse } from "./types.js";
 
 type ExportPopoverContext = Pick<WorkbenchAppContext,
@@ -125,6 +130,7 @@ export function createExportPopover(
     shipCheckFailureMessages.clear();
     cloudUploadInFlight = null;
     cloudPublishBusy = false;
+    pressmakeCloudPanel?.resetForProjectSwitch();
     closeExportFactoryModal();
     closeCloudPublishModal();
   }
@@ -632,6 +638,81 @@ export function createExportPopover(
   let configuredDeployProviders = new Set<string>();
   let exportFactoryBusy = false;
   let cloudPublishBusy = false;
+  let pressmakeCloudPanel: CloudPublishPanel | null = null;
+
+  function getCloudPublishTargetInfo(): CloudPublishTargetInfo | null {
+    const target = getExportTarget();
+    const snap = projectState.snapshot;
+    if (!target || !snap) return null;
+    const managed = projectState.managedProjects.find((p) => p.projectId === target.scope.projectId);
+    const revRecord = snap.revisions.find((r) => r.revision === target.revision);
+    const servingProfile = (snap.project as { servingProfile?: string }).servingProfile;
+    return {
+      projectId: target.scope.projectId,
+      projectSessionId: target.scope.projectSessionId,
+      projectName: target.projectName,
+      revision: target.revision,
+      engineId: target.engineId,
+      ...(servingProfile ? { servingProfile } : {}),
+      ...(managed?.coverDataUrl ? { hasCover: true, coverDataUrl: managed.coverDataUrl } : {}),
+      abSide: target.abSide,
+      needsFullShipCheck: Boolean(revRecord?.needsFullShipCheck),
+    };
+  }
+
+  function ensurePressMakeCloudPanel(): CloudPublishPanel | null {
+    if (pressmakeCloudPanel) return pressmakeCloudPanel;
+    if (typeof document === "undefined") return null;
+    const container = document.getElementById("pressmake-cloud-publish-root");
+    if (!container) return null;
+    pressmakeCloudPanel = createCloudPublishPanel({
+      container,
+      modeBar: document.getElementById("cloud-publish-mode-bar"),
+      legacyHost: document.getElementById("cloud-publish-legacy-host"),
+      legacyFooterElements: [dom.btnCloudPublishRun, dom.cloudPublishStatus],
+      bridge: desktop,
+      getTarget: getCloudPublishTargetInfo,
+      t,
+      formatBytes,
+      formatQrSvgDataUrl,
+      copyText: (text, label) => shell.copyTextWithToast(text, label),
+      openExternalUrl: (url) => {
+        if (typeof desktop.openExternalUrl === "function") {
+          void desktop.openExternalUrl({ url });
+        } else {
+          void shell.copyTextWithToast(url, t("pmCloud.result.playUrlLabel"));
+        }
+      },
+      showToast: (msg, ms) => shell.showToast(msg, ms),
+      onOpenLanShare: () => {
+        closeCloudPublishModal();
+        if (dom.btnLanPreview && !dom.btnLanPreview.disabled) {
+          dom.btnLanPreview.click();
+        } else if (generateLanShare) {
+          void generateLanShare();
+        }
+      },
+      onOpenExportFallback: () => {
+        closeCloudPublishModal();
+        openExportFactoryModal();
+      },
+      onCaptureCover: () => {
+        closeCloudPublishModal();
+        dom.btnCaptureCover?.click();
+      },
+      onPublished: (result, target) => {
+        if (projectState.snapshot?.projectSessionId === target.projectSessionId) {
+          context.stream.addNote(
+            "agent",
+            t("pmCloud.result.publishedToast"),
+            { subtext: result.release.playUrl },
+          );
+          void context.projects.refreshSnapshot(target.projectSessionId);
+        }
+      },
+    });
+    return pressmakeCloudPanel;
+  }
 
   function createCheckRow(
     status: "pass" | "warn" | "fail",
@@ -1132,6 +1213,12 @@ export function createExportPopover(
     syncCloudflareTechDetails(true);
     dom.cloudPublishModal.classList.add("open");
     dom.cloudPublishModal.setAttribute("aria-hidden", "false");
+    const cloudPanel = ensurePressMakeCloudPanel();
+    if (cloudPanel) {
+      cloudPanel.syncTargetAndRefresh({
+        defaultMode: liveUpload ? "self-host" : "pressmake-cloud",
+      });
+    }
     refreshStudioUxPublishSurfaces(target);
     void refreshCloudConfiguredProviders();
   }
