@@ -90,7 +90,7 @@ let distFiles: Record<string, Buffer>;
 
 beforeAll(async () => {
   const { executablePath } = await resolveChromiumBinary();
-  const [launched, html, appJs, glbWebglJs, stylesCss, inspectorCss, studioUxCss, cloudPublishCss, cloudCommunityCss, versionHistoryCss, modelSwitcherCss, railTemplatesCraftCss] = await Promise.all([
+  const [launched, html, appJs, glbWebglJs, stylesCss, inspectorCss, studioUxCss, cloudPublishCss, cloudCommunityCss, versionHistoryCss, modelSwitcherCss, railTemplatesCraftCss, creatorCraftCss] = await Promise.all([
     chromium.launch({
       headless: true,
       chromiumSandbox: true,
@@ -108,6 +108,7 @@ beforeAll(async () => {
     readFile(new URL("version-history/version-history-ux.css", DIST)),
     readFile(new URL("model-switcher/model-switcher.css", DIST)),
     readFile(new URL("rail-templates-craft/rail-templates-craft.css", DIST)),
+    readFile(new URL("creator-craft/creator-craft.css", DIST)),
   ]);
   browser = launched;
   distFiles = {
@@ -122,6 +123,7 @@ beforeAll(async () => {
     "/version-history/version-history-ux.css": versionHistoryCss,
     "/model-switcher/model-switcher.css": modelSwitcherCss,
     "/rail-templates-craft/rail-templates-craft.css": railTemplatesCraftCss,
+    "/creator-craft/creator-craft.css": creatorCraftCss,
   };
 }, SUITE_TIMEOUT_MS);
 

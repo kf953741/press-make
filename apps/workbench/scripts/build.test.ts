@@ -19,11 +19,21 @@ it("builds production Workbench without sourcemaps, removes prior dev maps, and 
   await writeFile(path.join(outDir, "glb-webgl.js.map"), "stale webgl dev map");
   await exec(process.execPath, [script, "--outdir", outDir]);
 
-  expect((await readdir(outDir)).sort()).toEqual(["app.js", "cloud-community", "cloud-publish", "glb-webgl.js", "index.html", "media", "model-switcher", "rail-templates-craft", "session", "studio-ux", "styles.css", "version-history"]);
+  expect((await readdir(outDir)).sort()).toEqual(["app.js", "cloud-community", "cloud-publish", "creator-craft", "glb-webgl.js", "index.html", "media", "model-switcher", "rail-templates-craft", "session", "studio-ux", "styles.css", "version-history"]);
   const mediaFiles = (await readdir(path.join(outDir, "media"))).sort();
   expect(mediaFiles).toContain("home-hero-cove.jpg");
-  expect(mediaFiles).toContain("tpl-pixel-dash.webp");
-  expect(mediaFiles).toContain("tpl-sand-kite-rescue.webp");
+  for (const cover of [
+    "tpl-cozy-garden.webp",
+    "tpl-forward-plus-3d.webp",
+    "tpl-gate-rush.webp",
+    "tpl-lantern-hopper.webp",
+    "tpl-pixel-dash.webp",
+    "tpl-puzzle-room-3d.webp",
+    "tpl-sand-kite-rescue.webp",
+    "tpl-skyward-drift.webp",
+  ]) {
+    expect(mediaFiles).toContain(cover);
+  }
   expect((await readdir(path.join(outDir, "session"))).sort()).toContain("object-inspector.css");
   expect((await readdir(path.join(outDir, "studio-ux"))).sort()).toContain("studio-ux.css");
   expect((await readdir(path.join(outDir, "cloud-publish"))).sort()).toContain("cloud-publish.css");
@@ -31,6 +41,7 @@ it("builds production Workbench without sourcemaps, removes prior dev maps, and 
   expect((await readdir(path.join(outDir, "version-history"))).sort()).toContain("version-history-ux.css");
   expect((await readdir(path.join(outDir, "model-switcher"))).sort()).toContain("model-switcher.css");
   expect((await readdir(path.join(outDir, "rail-templates-craft"))).sort()).toContain("rail-templates-craft.css");
+  expect((await readdir(path.join(outDir, "creator-craft"))).sort()).toContain("creator-craft.css");
   const appBundle = await readFile(path.join(outDir, "app.js"), "utf8");
   const webglBundle = await readFile(path.join(outDir, "glb-webgl.js"), "utf8");
 

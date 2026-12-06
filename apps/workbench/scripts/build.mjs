@@ -20,6 +20,7 @@ const staticFiles = [
   "version-history/version-history-ux.css",
   "model-switcher/model-switcher.css",
   "rail-templates-craft/rail-templates-craft.css",
+  "creator-craft/creator-craft.css",
 ];
 const bundleOutputs = ["app.js", "glb-webgl.js"];
 
