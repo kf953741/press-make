@@ -2243,4 +2243,119 @@ describe("hero line-of-sight occlusion & HUD safe-area audit", () => {
     const parsed = parseSceneAuditViewportReport({ ...base, heroOcclusionRatio: 7, heroSafeAreaClipped: false, heroInSafeArea: true }, "desktop");
     expect(parsed).toMatchObject({ heroOcclusionRatio: 1, heroSafeAreaClipped: false, heroInSafeArea: true });
   });
+
+  it("does not false-positive PRIMITIVE_DRESSING_SPAM on 4-corner arena symmetry or lit textured structural meshes while still catching untextured graybox spam (P2-3)", () => {
+    const sunLight = { type: "DirectionalLight", isDirectionalLight: true, visible: true, castShadow: true, intensity: 2.4 };
+    const arenaFloor = {
+      type: "Mesh",
+      name: "ArenaDeck",
+      visible: true,
+      receiveShadow: true,
+      geometry: { type: "BufferGeometry", attributes: { position: { count: 900 } }, index: { count: 2700 } },
+      material: { type: "MeshStandardMaterial", map: { isTexture: true } },
+    };
+
+    // 1. 6 distinct 4-corner structural sets (4 each = 24 total) + 16 instanced lit textured fence posts + 12 lit textured beams -> 0 spam!
+    const cornerGroups = [
+      { prefix: "CornerPost", type: "CylinderGeometry", v: 68, i: 192, box: { min: { x: -0.2, y: 0, z: -0.2 }, max: { x: 0.2, y: 2.4, z: 0.2 } } },
+      { prefix: "CornerPad", type: "BoxGeometry", v: 24, i: 36, box: { min: { x: -0.35, y: 0, z: -0.35 }, max: { x: 0.35, y: 0.4, z: 0.35 } } },
+      { prefix: "Turnbuckle", type: "CylinderGeometry", v: 44, i: 120, box: { min: { x: -0.1, y: 0, z: -0.1 }, max: { x: 0.1, y: 0.5, z: 0.1 } } },
+      { prefix: "StepSlab", type: "BoxGeometry", v: 24, i: 36, box: { min: { x: -0.9, y: 0, z: -0.3 }, max: { x: 0.9, y: 0.25, z: 0.3 } } },
+      { prefix: "LightPole", type: "CylinderGeometry", v: 52, i: 144, box: { min: { x: -0.08, y: 0, z: -0.08 }, max: { x: 0.08, y: 4.5, z: 0.08 } } },
+      { prefix: "BumperGuard", type: "BoxGeometry", v: 24, i: 36, box: { min: { x: -0.5, y: 0, z: -0.15 }, max: { x: 0.5, y: 0.35, z: 0.15 } } },
+    ];
+    const fourCornerMeshes = cornerGroups.flatMap((g) =>
+      Array.from({ length: 4 }, (_, idx) => ({
+        type: "Mesh",
+        name: `${g.prefix}_${idx}`,
+        visible: true,
+        castShadow: true,
+        receiveShadow: true,
+        geometry: { type: g.type, attributes: { position: { count: g.v } }, index: { count: g.i }, boundingBox: g.box },
+        material: { type: "MeshStandardMaterial" },
+      })),
+    );
+    const instancedTexturedFencePosts = {
+      type: "InstancedMesh",
+      isInstancedMesh: true,
+      name: "ArenaFencePosts",
+      visible: true,
+      count: 16,
+      castShadow: true,
+      receiveShadow: true,
+      geometry: {
+        type: "CylinderGeometry",
+        attributes: { position: { count: 68 } },
+        index: { count: 192 },
+        boundingBox: { min: { x: -0.12, y: 0, z: -0.12 }, max: { x: 0.12, y: 1.5, z: 0.12 } },
+      },
+      material: { type: "MeshStandardMaterial", map: { isTexture: true } },
+    };
+    const instancedTexturedBeams = {
+      type: "InstancedMesh",
+      isInstancedMesh: true,
+      name: "ArenaTimberBeams",
+      visible: true,
+      count: 12,
+      castShadow: true,
+      receiveShadow: true,
+      geometry: {
+        type: "BoxGeometry",
+        attributes: { position: { count: 24 } },
+        index: { count: 36 },
+        boundingBox: { min: { x: -2.0, y: -0.1, z: -0.1 }, max: { x: 2.0, y: 0.1, z: 0.1 } },
+      },
+      material: { type: "MeshStandardMaterial", map: { isTexture: true } },
+    };
+
+    const arenaScene = {
+      type: "Scene",
+      visible: true,
+      children: [sunLight, arenaFloor, ...fourCornerMeshes, instancedTexturedFencePosts, instancedTexturedBeams],
+    };
+    linkParents(arenaScene);
+    const arenaAudit = runInPageAudit({ scene: arenaScene }, "stylized-cel");
+    expect(arenaAudit.repeatedPrimitiveDressingInstances).toBe(0);
+    expect(arenaAudit.defects.map((d) => d.code)).not.toContain("PRIMITIVE_DRESSING_SPAM");
+
+    // 2. Genuine untextured graybox spam (24 untextured BoxGeometry cubes) MUST STILL fail with blocking PRIMITIVE_DRESSING_SPAM!
+    const grayboxSpam = {
+      type: "InstancedMesh",
+      isInstancedMesh: true,
+      name: "GrayboxBlocks",
+      visible: true,
+      count: 24,
+      castShadow: true,
+      receiveShadow: true,
+      geometry: {
+        type: "BoxGeometry",
+        attributes: { position: { count: 24 } },
+        index: { count: 36 },
+        boundingBox: { min: { x: -0.5, y: -0.5, z: -0.5 }, max: { x: 0.5, y: 0.5, z: 0.5 } },
+      },
+      material: { type: "MeshStandardMaterial" },
+    };
+    const spamScene = { type: "Scene", visible: true, children: [sunLight, arenaFloor, grayboxSpam] };
+    linkParents(spamScene);
+    const spamAudit = runInPageAudit({ scene: spamScene }, "stylized-cel");
+    expect(spamAudit.repeatedPrimitiveDressingInstances).toBe(24);
+    expect(spamAudit.defects.some((d) => d.code === "PRIMITIVE_DRESSING_SPAM" && d.severity === "blocking")).toBe(true);
+
+    // 3. Even textured organic blob spam (24 textured IcosahedronGeometry bushes) MUST STILL fail!
+    const texturedBlobSpam = {
+      type: "InstancedMesh",
+      isInstancedMesh: true,
+      name: "TexturedBushes",
+      visible: true,
+      count: 24,
+      castShadow: true,
+      geometry: { type: "IcosahedronGeometry", attributes: { position: { count: 60 } } },
+      material: { type: "MeshStandardMaterial", map: { isTexture: true } },
+    };
+    const blobScene = { type: "Scene", visible: true, children: [sunLight, arenaFloor, texturedBlobSpam] };
+    linkParents(blobScene);
+    const blobAudit = runInPageAudit({ scene: blobScene }, "stylized-cel");
+    expect(blobAudit.repeatedPrimitiveDressingInstances).toBe(24);
+    expect(blobAudit.defects.some((d) => d.code === "PRIMITIVE_DRESSING_SPAM" && d.severity === "blocking")).toBe(true);
+  });
 });

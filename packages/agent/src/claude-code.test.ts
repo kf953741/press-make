@@ -1058,19 +1058,48 @@ if (isPlan) {
     // Temp MCP config file MUST be deleted on completion
     await expect(stat(execCaptured.cfgPath)).rejects.toThrow();
   });
-  it("stops a parsed MCP batch and drains an in-flight media call before releasing its private dir", async () => {
-    const started = deferred<AbortSignal>();
+  it("aborts an in-flight concurrent MCP batch, rejects post-close batches, and drains before releasing its private dir", async () => {
+    const startedImg = deferred<AbortSignal>();
+    const startedPlaytest = deferred<AbortSignal>();
     const release = deferred<void>();
     const abandoned = path.join(privateTmpDir, "pressmake-claude-mcp-2147483647-retired");
     await mkdir(abandoned, { mode: 0o700 });
     await writeFile(path.join(abandoned, "mcp.json"), "expired");
-    const playtestCandidate = vi.fn();
+    const latePlaytest = vi.fn();
+    let playtestCalls = 0;
     const bridge = await ClaudeHostMcpBridge.start({
       workspaceDir, ops: createRestrictedWorkspaceOps(workspaceDir), mode: "execute", tempDir: privateTmpDir,
       callbacks: {
-        playtestCandidate,
+        playtestCandidate: async (opts) => {
+          playtestCalls += 1;
+          if (playtestCalls === 1) {
+            startedPlaytest.resolve(opts!.signal!);
+            await release.promise;
+            return {
+              ok: false,
+              promotable: false,
+              passedCount: 0,
+              totalCount: 1,
+              failedAssertions: ["aborted"],
+              consoleErrors: [],
+              summary: "aborted",
+              screenshotDataUrls: [],
+            };
+          }
+          latePlaytest();
+          return {
+            ok: true,
+            promotable: true,
+            passedCount: 1,
+            totalCount: 1,
+            failedAssertions: [],
+            consoleErrors: [],
+            summary: "unexpected",
+            screenshotDataUrls: [],
+          };
+        },
         generateImage: async ({ signal }) => {
-          started.resolve(signal!);
+          startedImg.resolve(signal!);
           await release.promise;
           return {
             bytesBase64: makeTinyPngDataUrl().split(",")[1]!, mediaType: "image/png",
@@ -1091,18 +1120,101 @@ if (isPlan) {
       ]),
     }).then(response => response.text(), () => "");
     try {
-      const signal = await started.promise;
+      const [imgSignal, playtestSignal] = await Promise.all([startedImg.promise, startedPlaytest.promise]);
       const closed = vi.fn();
       const closing = bridge.close().then(closed);
-      expect(signal.aborted).toBe(true);
+      expect(imgSignal.aborted).toBe(true);
+      expect(playtestSignal.aborted).toBe(true);
+      // Any new request sent after close() starts MUST be rejected without invoking tools
+      await fetch(bridge.url, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${bridge.authToken}`, "Content-Type": "application/json" },
+        body: JSON.stringify([{ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "pressmake_playtest_candidate" } }]),
+      }).catch(() => {});
       await queued;
       expect(closed).not.toHaveBeenCalled();
       release.resolve();
       await closing;
-      expect(playtestCandidate).not.toHaveBeenCalled();
+      expect(latePlaytest).not.toHaveBeenCalled();
       await expect(stat(path.join(workspaceDir, "assets", "late.png"))).rejects.toThrow();
     } finally {
       release.resolve();
+      await bridge.close();
+    }
+  });
+
+  it("executes JSON-RPC batch tool calls concurrently via Promise.all while preserving response order and error isolation", async () => {
+    const firstStarted = deferred<void>();
+    const secondStarted = deferred<void>();
+    const releaseFirst = deferred<void>();
+    const order: string[] = [];
+    const bridge = await ClaudeHostMcpBridge.start({
+      workspaceDir,
+      ops: createRestrictedWorkspaceOps(workspaceDir),
+      mode: "execute",
+      toolSurface: "unified",
+      tempDir: privateTmpDir,
+      callbacks: {
+        generateImage: async ({ prompt }) => {
+          if (prompt === "first") {
+            order.push("start:first");
+            firstStarted.resolve();
+            // Wait until second call is ALSO in-flight — deadlocks under serial `for ... await`!
+            await secondStarted.promise;
+            await releaseFirst.promise;
+            order.push("end:first");
+          } else {
+            order.push("start:second");
+            secondStarted.resolve();
+            order.push("end:second");
+            // Finish second BEFORE first so we prove response array keeps original [id=1, id=2, id=3] order!
+            releaseFirst.resolve();
+          }
+          return {
+            bytesBase64: makeTinyPngDataUrl().split(",")[1]!,
+            mediaType: "image/png",
+            provider: "fixture",
+            model: "fixture",
+          };
+        },
+      },
+    });
+    try {
+      const res = await fetch(bridge.url, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${bridge.authToken}`, "Content-Type": "application/json" },
+        body: JSON.stringify([
+          {
+            jsonrpc: "2.0",
+            id: "req-1",
+            method: "tools/call",
+            params: { name: "pressmake_asset", arguments: { action: "generate_image", prompt: "first", outputPath: "assets/first.png" } },
+          },
+          {
+            jsonrpc: "2.0",
+            id: "req-err",
+            method: "unknown/method",
+          },
+          {
+            jsonrpc: "2.0",
+            id: "req-2",
+            method: "tools/call",
+            params: { name: "pressmake_asset", arguments: { action: "generate_image", prompt: "second", outputPath: "assets/second.png" } },
+          },
+        ]),
+      });
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as Array<{ id: string; result?: { isError?: boolean }; error?: { code: number } }>;
+      // Exact input order preserved despite req-2 completing before req-1!
+      expect(body.map((item) => item.id)).toEqual(["req-1", "req-err", "req-2"]);
+      expect(body[0]?.result?.isError).toBe(false);
+      expect(body[1]?.error?.code).toBe(-32601);
+      expect(body[2]?.result?.isError).toBe(false);
+      // Both calls overlapped concurrently and second finished before first!
+      expect(order.indexOf("start:second")).toBeLessThan(order.indexOf("end:first"));
+      expect(order.indexOf("end:second")).toBeLessThan(order.indexOf("end:first"));
+    } finally {
+      releaseFirst.resolve();
       await bridge.close();
     }
   });

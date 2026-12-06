@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { AssetsManifestSchema, DesignConstraintsSchema, GameConfigSchema } from "@pressmake/protocol";
 import { computeTrackedSourceDigest, sha256FileStreaming } from "@pressmake/protocol/node";
 import { Three3DEngineAdapter } from "./index.js";
 
@@ -51,7 +52,12 @@ describe("@pressmake/engine-three-3d — Skyward Drift scaffold, constrained Thr
     const engine = new Three3DEngineAdapter();
     const skill = await readFile(path.join(engine.skillsDir(), "three-3d-creator", "SKILL.md"), "utf8");
     const snippets = Array.from(skill.matchAll(/\x60\x60\x60ts\n([\s\S]*?)\x60\x60\x60/g), (match) => match[1]!);
-    expect(snippets).toHaveLength(2);
+    expect(snippets).toHaveLength(3);
+    const jsonBlocks = Array.from(skill.matchAll(/\x60\x60\x60json\n([\s\S]*?)\x60\x60\x60/g), (match) => JSON.parse(match[1]!));
+    expect(jsonBlocks).toHaveLength(3);
+    expect(() => GameConfigSchema.parse(jsonBlocks[0])).not.toThrow();
+    expect(() => DesignConstraintsSchema.parse(jsonBlocks[1])).not.toThrow();
+    expect(() => AssetsManifestSchema.parse(jsonBlocks[2])).not.toThrow();
     const ws = path.join(root, "skill-example");
     await engine.scaffold(ws, "blank", "Skill Example");
     await writeFile(path.join(ws, "src", "main.ts"), [
@@ -145,5 +151,25 @@ describe("@pressmake/engine-three-3d — Skyward Drift scaffold, constrained Thr
     expect(sceneSrc).toContain('getContext("webgl2"');
     expect(sceneSrc).not.toContain('getContext("webgl"');
     expect(sceneSrc).toContain('document.createElement("canvas")');
+  });
+
+  it("blank 3D template demonstrates deterministic onFixedStep/onReset(ctx, seed) while preserving lookSpec and world-art-recipe", async () => {
+    const engine = new Three3DEngineAdapter();
+    const ws = path.join(root, "blank-3d-template");
+    await engine.scaffold(ws, "blank", "Blank Deterministic 3D");
+
+    const mainSrc = await readFile(path.join(ws, "src", "main.ts"), "utf8");
+    expect(mainSrc).toContain("lookSpec");
+    expect(mainSrc).toContain("onFixedStep(ctx, fixedDt)");
+    expect(mainSrc).toContain("onReset(ctx, seed)");
+    expect(mainSrc).toContain("onFrame(ctx, dt)");
+    expect(mainSrc).toContain("createOriginalThreeGame");
+
+    const validated = await engine.validate(ws, { timeoutMs: 30_000 });
+    expect(validated.ok, JSON.stringify(validated.issues)).toBe(true);
+    const built = await engine.build(ws, path.join(root, "blank-built"), { timeoutMs: 30_000 });
+    const bundle = await readFile(path.join(root, "blank-built", "assets", "main.js"), "utf8");
+    expect(built.manifest.engineId).toBe("three-3d");
+    expect(bundle).toContain("world-art-recipe");
   });
 });

@@ -1,4 +1,4 @@
-import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -448,5 +448,89 @@ describe("@pressmake/agent — Pi SDK 1.3.0 isolated resources, tools, cancel, 5
       providerId: "my-local-gw",
       baseUrl: "http://127.0.0.1:8000/v1",
     });
+  });
+
+  it("recursively stages skill references/ (including three-runtime-api.md) while blocking symlink escapes", async () => {
+    const engineSkillsDir = fileURLToPath(new URL("../../engines/three-3d/skills/", import.meta.url));
+    const available = await listAvailableSkills({ engineSkillsDir, engineId: "three-3d" });
+    const threeSkill = available.find((s) => s.slug === "three-3d-creator")!;
+    expect(threeSkill).toBeDefined();
+
+    // 1. Staging with LoadedSkillEntry (with filePath) copies references/ including three-runtime-api.md
+    const stagedWithPath = (await stageCodingSkills([threeSkill]))!;
+    try {
+      const refDir = path.join(stagedWithPath.root, "three-3d-creator", "references");
+      const entries = (await readdir(refDir)).sort();
+      expect(entries).toEqual([
+        "combat-and-telemetry.md",
+        "driving-presets.md",
+        "three-runtime-api.md",
+        "vib3-visual-kits.md",
+      ]);
+      const apiDoc = await readFile(path.join(refDir, "three-runtime-api.md"), "utf8");
+      expect(apiDoc).toContain("createOriginalThreeGame");
+      expect(apiDoc).toContain("onFixedStep");
+      expect(apiDoc).toContain("onReset");
+      expect(apiDoc).toContain("bindSceneLiveArtRecipe");
+      expect(apiDoc).toContain("createStylizedCelMaterial");
+      expect(apiDoc).toContain("attachSmoothOutline");
+      expect(apiDoc).toContain("createMergedCelSmoke");
+      expect(apiDoc).toContain("createActorAnimationGraph");
+      expect(apiDoc).toContain("createHumanoidPoseController");
+      expect(stagedWithPath.referenceFiles.has(path.join(refDir, "three-runtime-api.md"))).toBe(true);
+      // staged.files stays strictly SKILL.md entries so IsolatedPressMakeResourceLoader loads cleanly with 0 diagnostics
+      const loader = new IsolatedPressMakeResourceLoader("Turn prompt", stagedWithPath.files);
+      await loader.reload();
+      expect(loader.getSkills().diagnostics).toEqual([]);
+      expect(loader.getSkills().skills.map((s) => s.name)).toEqual(["three-3d-creator"]);
+    } finally {
+      await stagedWithPath.cleanup();
+    }
+
+    // 2. Staging stripped CodingSkill (like studio-host toCodingSkills) still resolves built-in three-3d-creator references/
+    const stripped = {
+      slug: threeSkill.slug,
+      description: threeSkill.description,
+      body: threeSkill.body,
+      disableModelInvocation: threeSkill.disableModelInvocation,
+    };
+    const stagedStripped = (await stageCodingSkills([stripped]))!;
+    try {
+      const refDir = path.join(stagedStripped.root, "three-3d-creator", "references");
+      const entries = (await readdir(refDir)).sort();
+      expect(entries).toContain("three-runtime-api.md");
+      expect(entries).toContain("combat-and-telemetry.md");
+    } finally {
+      await stagedStripped.cleanup();
+    }
+
+    // 3. Recursive nested references + anti-symlink escape guard
+    const customRoot = path.join(workspaceDir, "custom-skill");
+    const secretFile = path.join(workspaceDir, "outside-secret.txt");
+    await mkdir(path.join(customRoot, "references", "nested"), { recursive: true });
+    await writeFile(secretFile, "TOP_SECRET", "utf8");
+    await writeFile(path.join(customRoot, "references", "nested", "guide.md"), "# Nested Guide\n", "utf8");
+    await symlink(secretFile, path.join(customRoot, "references", "escape.md"));
+
+    const stagedCustom = (await stageCodingSkills([
+      {
+        slug: "custom-skill",
+        description: "Custom",
+        body: "Use references/nested/guide.md",
+        disableModelInvocation: false,
+        sourceDir: customRoot,
+      },
+    ]))!;
+    try {
+      const nestedContent = await readFile(
+        path.join(stagedCustom.root, "custom-skill", "references", "nested", "guide.md"),
+        "utf8",
+      );
+      expect(nestedContent).toContain("Nested Guide");
+      const topEntries = await readdir(path.join(stagedCustom.root, "custom-skill", "references"));
+      expect(topEntries).toEqual(["nested"]);
+    } finally {
+      await stagedCustom.cleanup();
+    }
   });
 });

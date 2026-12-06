@@ -267,6 +267,7 @@ describe("Project skill mutation and discovery", () => {
     expect(threeSkills.find((s) => s.slug === "three-3d-creator")!.references?.map((r) => r.slug).sort()).toEqual([
       "combat-and-telemetry",
       "driving-presets",
+      "three-runtime-api",
       "vib3-visual-kits",
     ]);
     expect(phaserSkills.find((s) => s.slug === "phaser-2d")!.content.length).toBeLessThanOrEqual(5_500);

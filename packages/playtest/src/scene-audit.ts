@@ -566,6 +566,7 @@ export const IN_PAGE_RUN_SCENE_AUDIT_FN = String.raw`(() => {
   let texturedWorldSurfaceCount = 0;
   let detectedCoastalKitInstances = 0;
   const primitiveCounts = new Map();
+  const texturedStructuralPrimitiveCounts = new Map();
   const litMaterials = new Set();
 
   const visit = (obj) => {
@@ -647,13 +648,22 @@ export const IN_PAGE_RUN_SCENE_AUDIT_FN = String.raw`(() => {
           }
 
           const isHeroSubpart = heroNodes.has(obj) || role === "hero";
-          const isKnownPrimitive = KNOWN_PRIMITIVE_RE.test(typeof geom.type === "string" ? geom.type : "");
+          const rawGeomType = typeof geom.type === "string" ? geom.type : "";
+          const isKnownPrimitive = KNOWN_PRIMITIVE_RE.test(rawGeomType);
           const skipStructRole = !isKnownPrimitive && WORLD_STRUCT_ROLE_SET.has(role);
           if (!isHeroSubpart && !skipStructRole && !isPureBackSide && vCount > 0) {
             const hasTex = mats.some(hasActiveTexture);
+            const isUnlitMaterial = mats.length > 0 && mats.filter(isBasicMaterial).length > mats.length * 0.5;
             const fp = classifyPrimitiveFingerprint(geom, vCount, iCount, baseTris, localBox, hasTex);
             if (fp) {
-              primitiveCounts.set(fp, (primitiveCounts.get(fp) || 0) + instances);
+              const isStructuralBoxOrCylinder =
+                /^(?:Box|Cylinder)(?:Buffer)?Geometry$/i.test(rawGeomType) ||
+                (!isKnownPrimitive && (vCount === 8 || vCount === 24) && (baseTris === 12 || iCount === 36));
+              if (hasTex && !isUnlitMaterial && isStructuralBoxOrCylinder) {
+                texturedStructuralPrimitiveCounts.set(fp, (texturedStructuralPrimitiveCounts.get(fp) || 0) + instances);
+              } else {
+                primitiveCounts.set(fp, (primitiveCounts.get(fp) || 0) + instances);
+              }
             }
           }
         }
@@ -746,7 +756,10 @@ export const IN_PAGE_RUN_SCENE_AUDIT_FN = String.raw`(() => {
 
   let repeatedPrimitiveDressingInstances = 0;
   for (const count of primitiveCounts.values()) {
-    if (count >= 4) repeatedPrimitiveDressingInstances += count;
+    if (count >= 6) repeatedPrimitiveDressingInstances += count;
+  }
+  for (const count of texturedStructuralPrimitiveCounts.values()) {
+    if (count >= 24) repeatedPrimitiveDressingInstances += count;
   }
 
   // Inspect hero vehicle for visible seated driver & textured/GLB hero craft.

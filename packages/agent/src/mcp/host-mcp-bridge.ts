@@ -621,12 +621,31 @@ export class HostMcpBridge {
         });
         return;
       }
-      const responses: Array<Record<string, unknown>> = [];
-      for (const item of parsed) {
-        if (this.closing) break;
-        const resp = await this.dispatchJsonRpcMessage(item);
-        if (resp) responses.push(resp);
-      }
+      const settled = await Promise.all(
+        parsed.map(async (item): Promise<Record<string, unknown> | null> => {
+          if (this.closing) return null;
+          try {
+            return await this.dispatchJsonRpcMessage(item);
+          } catch (err) {
+            const msg = asRecord(item);
+            const hasId = Boolean(msg && Object.hasOwn(msg, "id") && msg.id !== undefined);
+            if (!hasId) return null;
+            const id =
+              typeof msg?.id === "string" || typeof msg?.id === "number" || msg?.id === null
+                ? msg.id
+                : null;
+            return {
+              jsonrpc: "2.0",
+              id,
+              error: {
+                code: -32603,
+                message: this.redactToken(err instanceof Error ? err.message : String(err)),
+              },
+            };
+          }
+        }),
+      );
+      const responses = settled.filter((resp): resp is Record<string, unknown> => resp !== null);
       if (responses.length === 0) {
         writeEmptyResponse(res, 202);
         return;

@@ -3,16 +3,14 @@ name: three-3d-creator
 description: Three.js capability packs, ArtRecipe craft, RuntimeSession, offline assets, live edits and verification.
 ---
 
-# Press Make Three.js 3D Creator — Core Contract
+# Three.js 3D Creator
 
 ## 1. Imports (offline only)
-Use relative imports, `three`, `three/addons/*`, `@pressmake/game-sdk` and `@pressmake/three-runtime`. Prefer the public subpaths `/craft`, `/runtime-session`, `/look-spec-adapter`, `/editable-props` and the capability paths below. Keep `/hero-presentation` and `/scene-dressing` imports in existing projects. Browser games cannot import `node:*` or additional npm dependencies.
+Use relative imports, `three`, `three/addons/*`, `@pressmake/game-sdk`, `@pressmake/three-runtime` (`/craft`, `/runtime-session`, `/look-spec-adapter`, `/editable-props`, `/capabilities/*`). No `node:*` or extra npm deps. Full signatures: `references/three-runtime-api.md`.
 
-## 2. Capabilities, ArtRecipe and RuntimeSession
-Keep module `step` deterministic and render in `present`.
-- **4 `ArtRecipe`s**: `sunlit-craft-ceramic`, `kinetic-arcade-coastal`, `tactile-clockwork-diorama`, `atmospheric-twilight-noir`.
-- **Capability subpaths**: `/capabilities/action-driving` (`createActionDrivingCraftSuite`), `/capabilities/tactile-object-studio` (`createTactileStudioCraftSuite`), `/capabilities/rule-puzzle-mechanics` (`createClockworkPuzzleCraftSuite`), and `/capabilities/world-dressing` (`createKitbashDressing`).
-- **Offline craft**: `createCraftMaterial` (use `low-capability` on software WebGL), `createCraftSkyBackdrop`, `createCraftCameraStager` (16:9/9:16 HUD safe frames), and `createCraftJuiceController` (audio, particles, shake and hit-stop). Unlock audio from a user gesture and dispose the handles.
+## 2. ArtRecipe, Capabilities & RuntimeSession
+- **ArtRecipes**: `sunlit-craft-ceramic`, `kinetic-arcade-coastal`, `tactile-clockwork-diorama`, `atmospheric-twilight-noir`.
+- **Capabilities**: `/capabilities/{action-driving,tactile-object-studio,rule-puzzle-mechanics,world-dressing}`; **Craft**: `createCraftMaterial`, `createCraftSkyBackdrop`, `createCraftCameraStager`, `createCraftJuiceController`.
 
 ```ts
 import type * as THREE from "three";
@@ -26,78 +24,79 @@ export function mountClockwork(scene: THREE.Scene, camera: THREE.PerspectiveCame
   const puzzle = createTurnOrTickPuzzleCapability({ cameraStager: craft.cameraStager });
   const doc: RuntimeGameDocument = {
     schemaVersion: 1, projectId: "vault", seed: 42, artRecipeId: "tactile-clockwork-diorama",
-    inputActions: { schemaVersion: 1, actions: [
-      { actionId: "actuate:g1", label: "Turn gear", kind: "trigger", bindings: { keyboard: ["Space"], touch: ["turn"] } },
-    ] },
-    entities: [{
-      entityId: "g1", label: "Gear", kind: "mechanism",
-      editableProps: [{ key: "color", label: "Gear color", type: "color", group: "material", defaultValue: "#c69749", applyPolicy: "live" }],
-    }],
+    inputActions: { schemaVersion: 1, actions: [{ actionId: "actuate:g1", label: "Turn", kind: "trigger", bindings: { keyboard: ["Space"], touch: ["turn"] } }] },
+    entities: [{ entityId: "g1", label: "Gear", kind: "mechanism", editableProps: [{ key: "color", label: "Color", type: "color", group: "material", defaultValue: "#c69749", applyPolicy: "live" }] }],
     behaviorModules: [graph.module.contract, puzzle.contract],
   };
   session.load(doc, [graph.module, puzzle]);
-  const bm = session.createBookmark("initial", "Opening");
-  const fixedDt = 1 / 60;
-  let accumulator = 0;
-  let turnPending = false;
+  const bm = session.createBookmark("initial", "Open");
+  const dt0 = 1 / 60; let acc = 0, turn = false;
   return {
     session, craft, bm,
-    startFromGesture() {
-      craft.juice.unlockAudio();
-      craft.cameraStager.setShot("core_action", { durationSec: 0.5 });
-    },
-    turnGear() { turnPending = true; },
+    startFromGesture() { craft.juice.unlockAudio(); craft.cameraStager.setShot("core_action", { durationSec: 0.5 }); },
+    turnGear() { turn = true; },
     setGearColor(color: string, operationId: string, source: RuntimeEditCommandSource = "inspector") {
-      return session.applyEditCommand({
-        operationId, source,
-        projectSessionEpoch: session.getProjectSessionEpoch(),
-        expectedDocumentRevision: session.getDocumentRevision(),
-        target: { kind: "entity_prop", entityId: "g1" },
-        patch: { color },
-      });
+      return session.applyEditCommand({ operationId, source, projectSessionEpoch: session.getProjectSessionEpoch(), expectedDocumentRevision: session.getDocumentRevision(), target: { kind: "entity_prop", entityId: "g1" }, patch: { color } });
     },
     stepFrame(dt: number) {
-      const f = craft.juice.consumeFrameDt(dt);
-      accumulator += f.simDt;
-      while (!f.frozen && accumulator >= fixedDt) {
-        session.step(turnPending ? [{ tick: 0, actionId: "actuate:g1", value: 1, pressed: true }] : []);
-        turnPending = false;
-        accumulator -= fixedDt;
-      }
-      session.present(accumulator / fixedDt);
-      craft.cameraStager.step(f.vfxDt);
-      craft.cameraStager.applyToCamera(camera);
+      const f = craft.juice.consumeFrameDt(dt); acc += f.simDt;
+      while (!f.frozen && acc >= dt0) { session.step(turn ? [{ tick: 0, actionId: "actuate:g1", value: 1, pressed: true }] : []); turn = false; acc -= dt0; }
+      session.present(acc / dt0); craft.cameraStager.step(f.vfxDt); craft.cameraStager.applyToCamera(camera);
     },
     dispose: () => craft.dispose(),
   };
 }
 ```
 
-Bind the input callbacks to desktop and touch controls. Render the mechanism state and `session.getEntityProps("g1").color`. For A/B, use one `RuntimeReplayBookmark` and `RuntimeInputActionTrace` with `session.replayFromBookmark(bookmark, trace, options)`.
+## 3. LookSpec, `onFixedStep` / `onReset(ctx, seed)` & Core Packs
+Pass `src/look-spec.json` as `lookSpec` to `createOriginalThreeGame` (keeps `world-art-recipe`, or `bindSceneLiveArtRecipe`). Put all sim in `onFixedStep(ctx, fixedDt)` and reset state in `onReset(ctx, seed)`; keep `onFrame(ctx, dt)` render-only. Pair `ArtRecipe`, `Craft`, `StylizedCel`, `SmoothOutline`, `ActorAnimationGraph`:
 
-## 3. LookSpec, shell & 0-token refinement
-- Pass `src/look-spec.json` as `lookSpec` to `createOriginalThreeGame`. Materialize its art kit with `pressmake_asset` (`action: "materialize_art_kit"`).
-- Use `createOriginalThreeGame` for the WebGL shell, `touchActions` and `onAudioUnlock`. Pass `runtimeSession` to bind stage edits, or use `createStageDirectEditBridge` from `@pressmake/game-sdk` with a custom shell.
-- **0-token edits**: Set `userData.pressmakeSelectable`, declare entity `editableProps` and `tuningKeys`, module contract `declaredParameters`, and entity `assetSlotId` matching the manifest `slots[].slotId`. Save and fixed `RuntimeReplayBookmark`s (`initial`, `core_action`, `error_recovery`, `success`); keep code edits in hot-swappable `RuntimeBehaviorModule`s (`migrate()`).
+```ts
+import { BoxGeometry, Group, Mesh, type AnimationClip } from "three";
+import { attachSmoothOutline, createActorAnimationGraph, createOriginalThreeGame, createStylizedCelMaterial, markStageSelectable } from "@pressmake/three-runtime";
+import { createCraftMaterial } from "@pressmake/three-runtime/craft";
 
-## 4. Visual ref → craft v1 → reversible Hero slots & cameras
-- Dress v1 with `ArtRecipe` while queuing `pressmake_asset` (`action: "generate_3d_model"`, `waitSeconds: 0`). Use `resume_media` then `process_3d_actor`. Pass `contractUrl` and `glbUrl` and keep the collider fixed when adopting the slot.
-- Animation: `createActorAnimationGraph(root, clips)` + `createHumanoidPoseController` IK (no static statues). Cameras: `createCraftCameraStager` (`opening`/`core_action`/`climax_result`) + `createFollowCamera3C` / `createThirdPersonOrbitCamera` / `createTopDownCamera` (`occluders`, `autoPortraitFraming`, `addTrauma`, `createObjectiveScreenGuide`).
+export function mountOriginalSample(container: HTMLElement, clips: readonly AnimationClip[] = []) {
+  const hero = new Group(); let t = 0, yaw = 0, graph: ReturnType<typeof createActorAnimationGraph> | null = null;
+  return createOriginalThreeGame({
+    container, title: "3D Sample",
+    onInit(ctx) {
+      ctx.scene.add(new Mesh(new BoxGeometry(10, 0.4, 10), createCraftMaterial({ recipe: "sunlit-craft-ceramic", role: "primary" }).material));
+      hero.add(new Mesh(new BoxGeometry(0.8, 1.2, 0.8), createStylizedCelMaterial({ color: 0xf59e0b, scene: ctx.scene })));
+      attachSmoothOutline(hero, { scene: ctx.scene, thickness: 0.6 });
+      markStageSelectable(hero, { objectId: "hero-focus", kind: "hero", label: "Hero" });
+      ctx.scene.add(hero); ctx.setFocalObject(hero); graph = createActorAnimationGraph(hero, clips);
+    },
+    onReset(_ctx, seed) { void seed; t = 0; yaw = 0; hero.rotation.set(0, 0, 0); },
+    onFixedStep(_ctx, fixedDt) { t += fixedDt; yaw = t * 0.6; hero.rotation.y = yaw; graph?.update(fixedDt); },
+    onFrame(_ctx, dt) { void dt; hero.rotation.y = yaw; },
+    getState() { return { metrics: { t: Number(t.toFixed(3)) }, objects: [{ objectId: "hero-focus", kind: "hero", label: "Hero", object3d: hero }] }; },
+  });
+}
+```
 
-## 5. Coordinates & ContactBus
-- `+Y` up, `-Z` forward; chase camera `+Z` (detail backs/tails). Separate sim (`FIXED_DT = 1/60`, deterministic `reset()`) from presentation; ground foundations; CCW `THREE.DoubleSide` ribbons. Emit each contact once:
+Minimal valid JSON skeletons (`src/config.json`: numeric `defaultValue`/`values[key]` MUST align to `min + k * step` with 1:1 keys):
+```json
+{"schemaVersion":1,"playtestMode":"generic-interactive","specs":[{"key":"moveSpeed","label":"Speed","type":"number","min":2,"max":12,"step":0.5,"defaultValue":6,"category":"feel"},{"key":"reducedMotion","label":"Reduced Motion","type":"boolean","defaultValue":false,"category":"accessibility"}],"values":{"moveSpeed":6,"reducedMotion":false}}
+```
+`design-constraints.json`:
+```json
+{"schemaVersion":1,"gameTitle":"My 3D","engineId":"three-3d","coreFantasy":"3D arena.","coreLoop":"Move, clash, score.","keyChoices":["Risk vs position"],"lockedRules":[],"visualDirection":{"palette":["#f59e0b","#38bdf8"],"camera":"Third-person","readabilityHierarchy":["Hero","Arena"],"uiSafeZones":"Clear center.","referenceAssetHashes":[]},"audioDirection":{"mood":"Playful","eventCues":["hit"]},"accessibility":{"reducedMotionDefault":false,"reducedFlashDefault":false}}
+```
+`src/assets.manifest.json`:
+```json
+{"schemaVersion":1,"slots":[{"slotId":"hero","kind":"model3d","label":"Hero","adoptedPath":"assets/models/hero.glb","adoptedHash":"0000000000000000000000000000000000000000000000000000000000000000","provenance":{"source":"generated","license":"original"}}]}
+```
+
+## 4. Assets, ContactBus & Verification
+- Queue `pressmake_asset` (`generate_3d_model`, `waitSeconds: 0`) → `resume_media` → `process_3d_actor`. `+Y` up, `-Z` forward.
 
 ```ts
 import { ContactBus, type ArcadeCarState } from "@pressmake/three-runtime";
-
 export function reportLanding(bus: ContactBus, s: ArcadeCarState, vy: number): void {
   bus.emit({ kind: "land", tick: s.tick, position: [s.x, s.y, s.z], normal: s.normal, velocity: [s.vx, vy, s.vz], speed: s.speed, surface: s.surface, intensity: Math.min(1, Math.abs(vy) / 8) });
 }
 ```
 
-- Wire `src/config.json` through `onTuningChange`, and use the craft suite’s `setReducedMotion(reduced)`. Pass the HUD notice element to `createCheckpointRetryNotice` from `@pressmake/game-sdk`.
-
-## 6. Visual audit and telemetry
-- Check grounding, cast shadows, textured world surfaces, camera framing and fleet cohesion in rendered frames. Avoid primitive dressing spam. For racers, use `mountSeatedDriver`, `cloneHeroAssetForOpponent` and `createSignatureEffects` from `/capabilities/action-driving`.
-- Report flat metrics + `audioUnlocked`/`audioCueCount`/`audioPeakDelta` (from `createLayeredAudioEngine(contactBus).getTelemetry()` when using the layered mixer); verify via `pressmake_verify` (`action: "playtest_candidate"`).
-- References: `driving-presets`, `vib3-visual-kits`, `combat-and-telemetry`.
+- Verify shadows, textured surfaces, framing, flat metrics + audio via `pressmake_verify` (`action: "playtest_candidate"`).
+- References: `three-runtime-api`, `driving-presets`, `vib3-visual-kits`, `combat-and-telemetry`.

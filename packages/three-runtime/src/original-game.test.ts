@@ -1213,4 +1213,51 @@ describe("createOriginalThreeGame", () => {
       legacy.dispose();
     }
   });
+
+  it("skips visible=false child meshes and hidden child groups when picking/patching primary object materials", async () => {
+    const { collectObjectMaterials, extractObject3dEditableState, applyObject3dEditablePatch } = await import(
+      "./editable-props.js"
+    );
+
+    const heroRoot = new THREE.Group();
+    heroRoot.name = "fighter-hero";
+
+    // Hidden victory crown group inserted BEFORE body mesh
+    const crownGroup = new THREE.Group();
+    crownGroup.name = "victory-crown-group";
+    crownGroup.visible = false;
+    const crownMat = new THREE.MeshStandardMaterial({ color: "#ffd700", roughness: 0.2, metalness: 0.9 });
+    const crownMesh = new THREE.Mesh(new THREE.BoxGeometry(0.3, 0.2, 0.3), crownMat);
+    crownGroup.add(crownMesh);
+    heroRoot.add(crownGroup);
+
+    // Direct hidden VFX mesh inserted BEFORE body mesh
+    const vfxMat = new THREE.MeshStandardMaterial({ color: "#ff00ff" });
+    const hiddenVfx = new THREE.Mesh(new THREE.BoxGeometry(0.2, 0.2, 0.2), vfxMat);
+    hiddenVfx.visible = false;
+    heroRoot.add(hiddenVfx);
+
+    // Visible character body mesh
+    const bodyMat = new THREE.MeshStandardMaterial({ color: "#3b82f6", roughness: 0.65, metalness: 0.1 });
+    const bodyMesh = new THREE.Mesh(new THREE.BoxGeometry(0.6, 1.2, 0.6), bodyMat);
+    heroRoot.add(bodyMesh);
+
+    const collected = collectObjectMaterials(heroRoot);
+    expect(collected).toEqual([bodyMat]);
+
+    const extracted = extractObject3dEditableState(heroRoot);
+    expect(extracted.props.color).toBe("#3b82f6");
+    expect(extracted.props.roughness).toBe(0.65);
+
+    const applied = applyObject3dEditablePatch(heroRoot, { color: "#ef4444" });
+    expect(applied).toContain("color");
+    expect(`#${bodyMat.color.getHexString()}`).toBe("#ef4444");
+    // Hidden crown & VFX materials remain completely untouched!
+    expect(`#${crownMat.color.getHexString()}`).toBe("#ffd700");
+    expect(`#${vfxMat.color.getHexString()}`).toBe("#ff00ff");
+
+    // Root mesh itself toggled invisible still retains its own material props in inspector
+    bodyMesh.visible = false;
+    expect(collectObjectMaterials(bodyMesh)).toEqual([bodyMat]);
+  });
 });

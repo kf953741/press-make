@@ -730,3 +730,61 @@ it("auto-rigs a 1:2 chibi mesh in Blender with adaptive bone heights instead of 
   expect(headRatio).toBeGreaterThan(neckRatio);
   expect(headRatio).toBeLessThan(0.75);
 }, 60_000);
+
+it("passes --bake-smooth-normals by default for stylized-cel, allows explicit bakeSmoothNormals=false override, and includes recovery hints on in-place/skinned errors", async () => {
+  const f = await fixture();
+  const flagRecorder = [
+    "const fs = require('node:fs');",
+    "const sep = process.argv.indexOf('--');",
+    "const rest = process.argv.slice(sep + 1);",
+    "const [source, output] = rest;",
+    "fs.writeFileSync(process.argv[1], JSON.stringify(rest.slice(6)));",
+    "fs.copyFileSync(source, output);",
+  ].join("\n");
+
+  const runWithFlags = async (name: string, extra: Partial<Parameters<typeof processActorGlbInWorkspace>[0]>) => {
+    const flagsFile = path.join(f.workspaceDir, `${name}.flags.json`);
+    await processActorGlbInWorkspace({
+      ...f,
+      outputRelPath: `assets/${name}.glb`,
+      spawnSpec: { command: process.execPath, args: ["-e", flagRecorder, flagsFile] },
+      ...extra,
+    });
+    return JSON.parse(await readFile(flagsFile, "utf8")) as string[];
+  };
+
+  // 1. styleMode: "stylized-cel" automatically passes --bake-smooth-normals
+  const celDefaultFlags = await runWithFlags("cel-default", { styleMode: "stylized-cel" });
+  expect(celDefaultFlags).toContain("--style-mode");
+  expect(celDefaultFlags).toContain("stylized-cel");
+  expect(celDefaultFlags).toContain("--bake-smooth-normals");
+
+  // 2. Explicit bakeSmoothNormals: false disables --bake-smooth-normals even under stylized-cel
+  const celOptOutFlags = await runWithFlags("cel-no-smooth", {
+    styleMode: "stylized-cel",
+    bakeSmoothNormals: false,
+  });
+  expect(celOptOutFlags).toContain("stylized-cel");
+  expect(celOptOutFlags).not.toContain("--bake-smooth-normals");
+
+  // 3. Explicit bakeSmoothNormals: true enables --bake-smooth-normals under pbr
+  const pbrSmoothFlags = await runWithFlags("pbr-smooth", {
+    styleMode: "pbr",
+    bakeSmoothNormals: true,
+  });
+  expect(pbrSmoothFlags).toContain("pbr");
+  expect(pbrSmoothFlags).toContain("--bake-smooth-normals");
+
+  // 4. Error messages for skinned simplification & in-place reduction include art-source/ -> assets/models/ guidance
+  const car = buildFourWheelGlb(84);
+  const fCar = await fixture(car);
+  await expect(
+    processActorGlbInWorkspace({ ...fCar, role: "vehicle_prop", maxTriangles: 12000 }),
+  ).rejects.toThrow(/separate output path.*art-source\/.*assets\/models\//s);
+
+  const rider = buildSkinnedHumanoidGlb();
+  const fRider = await fixture(rider);
+  await expect(
+    processActorGlbInWorkspace({ ...fRider, outputRelPath: "assets/reduced.glb", maxTriangles: 100 }),
+  ).rejects.toThrow(/skinned actor.*art-source\/.*assets\/models\//s);
+});

@@ -42,6 +42,7 @@ import {
   buildSlotImagePrompt,
   enrichImagePrompt,
   inferSlotAspectRatio,
+  isOfflineArtSourcePath,
   isVoxaGenerationFeatureDisabled,
   type ArtDirection,
   type AudioAssetGenerationOutcome,
@@ -724,8 +725,16 @@ function modelIntakeOptions(args: Record<string, unknown>, outputPath: string) {
   if (n !== undefined && (typeof n !== "number" || !Number.isSafeInteger(n) || n < 100 || n > 300_000)) {
     throw new Error("maxGameTriangles must be an integer from 100 through 300000");
   }
-  const usage: "realtime" | "source" = args.assetUsage === "source" ? "source" : "realtime";
-  if (usage === "source" && !outputPath.startsWith("art-source/")) {
+  const isOfflineSource = isOfflineArtSourcePath(outputPath);
+  const usage: "realtime" | "source" =
+    args.assetUsage === "source"
+      ? "source"
+      : args.assetUsage === "realtime"
+        ? "realtime"
+        : isOfflineSource
+          ? "source"
+          : "realtime";
+  if (usage === "source" && !isOfflineSource) {
     throw new Error("Offline GLB source outputs must be in art-source/, outside the packaged assets/ tree");
   }
   return { usage, profile: modelAssetProfile(args.assetProfile), ...(typeof n === "number" ? { maxTriangles: n } : {}) };
@@ -765,9 +774,10 @@ async function finishMediaTool(
     const modelIntake =
       result.kind === "model3d"
         ? {
-            usage:
-              opts?.isResume && intakeInput?.explicitUsage
-                ? intakeInput.usage
+            usage: intakeInput?.explicitUsage
+              ? intakeInput.usage
+              : isOfflineArtSourcePath(outputPath)
+                ? "source"
                 : (persistedOpts?.assetUsage ?? intakeInput?.usage ?? "realtime"),
             profile:
               opts?.isResume && intakeInput?.explicitProfile
@@ -971,7 +981,7 @@ async function finishMediaTool(
     if (result.kind !== "model3d") {
       throw new Error(`Unsupported media operation kind: ${String((result as { kind?: unknown }).kind)}`);
     }
-    if (modelIntake?.usage === "source" && !outputPath.startsWith("art-source/")) {
+    if (modelIntake?.usage === "source" && !isOfflineArtSourcePath(outputPath)) {
       throw new Error("Offline GLB source outputs must be in art-source/, outside the packaged assets/ tree");
     }
     const generated = result.result;
@@ -1905,6 +1915,18 @@ async function executeHostOperation(
       if (preserveOriginalGeometry !== undefined && typeof preserveOriginalGeometry !== "boolean") {
         throw new Error("preserveOriginalGeometry must be a boolean");
       }
+      const rawMaxTriangles = rawArgs.maxTriangles;
+      const rawMaxGameTriangles = rawArgs.maxGameTriangles;
+      if (
+        rawMaxTriangles !== undefined &&
+        rawMaxGameTriangles !== undefined &&
+        rawMaxTriangles !== rawMaxGameTriangles
+      ) {
+        throw new Error(
+          `Conflicting triangle limits for process_3d_actor: maxTriangles (${String(rawMaxTriangles)}) !== maxGameTriangles (${String(rawMaxGameTriangles)})`,
+        );
+      }
+      const effectiveMaxTriangles = rawMaxTriangles ?? rawMaxGameTriangles;
       const res = await processActorGlbInWorkspace({
         workspaceDir: ctx.workspaceDir,
         inputRelPath: inputPath,
@@ -1916,7 +1938,9 @@ async function executeHostOperation(
         ...(styleMode ? { styleMode } : {}),
         ...(bakeSmoothNormals !== undefined ? { bakeSmoothNormals } : {}),
         ...(targetHeightMeters !== undefined ? { targetHeightMeters } : {}),
-        ...(rawArgs.maxTriangles !== undefined ? { maxTriangles: typeof rawArgs.maxTriangles === "number" ? rawArgs.maxTriangles : NaN } : {}),
+        ...(effectiveMaxTriangles !== undefined
+          ? { maxTriangles: typeof effectiveMaxTriangles === "number" ? effectiveMaxTriangles : NaN }
+          : {}),
         ...(rawArgs.maxTextureDimension !== undefined ? { maxTextureDimension: typeof rawArgs.maxTextureDimension === "number" ? rawArgs.maxTextureDimension : NaN } : {}),
         ...(textureEncoding ? { textureEncoding } : {}),
         ...(preserveOriginalGeometry !== undefined ? { preserveOriginalGeometry } : {}),

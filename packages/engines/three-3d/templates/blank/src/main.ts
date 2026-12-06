@@ -17,7 +17,9 @@ const root = document.getElementById("three-root");
 if (root) {
   let game: OriginalThreeGameHandle | null = null;
   let heroGroup: THREE.Group | null = null;
-  let elapsedAnim = 0;
+  let simTime = 0;
+  let heroYaw = 0;
+  let heroY = 0.95;
 
   try {
     game = createOriginalThreeGame({
@@ -82,19 +84,31 @@ if (root) {
         heroGroup = hero;
         ctx.shell.setReducedMotion(Boolean(ctx.tuning.reducedMotion));
       },
-      onReset() {
-        elapsedAnim = 0;
+      onReset(ctx, seed) {
+        void seed;
+        simTime = 0;
+        heroYaw = 0;
+        heroY = 0.95;
         if (heroGroup) {
-          heroGroup.position.y = 0.95;
-          heroGroup.rotation.set(0, 0, 0);
+          heroGroup.position.y = heroY;
+          heroGroup.rotation.set(0, heroYaw, 0);
         }
+        ctx.shell.setReducedMotion(Boolean(ctx.tuning.reducedMotion));
+      },
+      onFixedStep(ctx, fixedDt) {
+        if (!heroGroup || ctx.tuning.reducedMotion) return;
+        simTime += fixedDt;
+        heroYaw = simTime * 0.55;
+        heroY = 0.95 + Math.sin(simTime * 1.8) * 0.08;
+        heroGroup.rotation.y = heroYaw;
+        heroGroup.position.y = heroY;
       },
       onFrame(ctx, dt) {
+        // Presentation/interpolation only; keep deterministic gameplay state inside onFixedStep.
+        void dt;
         if (!heroGroup) return;
-        if (ctx.tuning.reducedMotion) return;
-        elapsedAnim += dt;
-        heroGroup.rotation.y = elapsedAnim * 0.55;
-        heroGroup.position.y = 0.95 + Math.sin(elapsedAnim * 1.8) * 0.08;
+        heroGroup.rotation.y = ctx.tuning.reducedMotion ? 0 : heroYaw;
+        heroGroup.position.y = ctx.tuning.reducedMotion ? 0.95 : heroY;
       },
       onTuningChange(values) {
         game?.shell.setReducedMotion(Boolean(values.reducedMotion));

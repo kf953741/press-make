@@ -193,60 +193,156 @@ function appendedEvents(before: readonly string[], after: readonly string[]): re
   return after;
 }
 
-function objectsDiffer(a: GameSnapshot, b: GameSnapshot): boolean {
-  const aObjs = a.objects;
-  const bObjs = b.objects;
-  if (aObjs.length !== bObjs.length) return true;
-  const objectKey = (obj: GameSnapshot["objects"][number]) => JSON.stringify([obj.sceneId, obj.objectId]);
-  const byId = new Map(bObjs.map(obj => [objectKey(obj), obj]));
-  if (byId.size !== bObjs.length) return true;
-  for (const oa of aObjs) {
-    const key = objectKey(oa);
-    const ob = byId.get(key);
-    if (!ob || oa.kind !== ob.kind || oa.label !== ob.label) return true;
-    byId.delete(key);
-    const ba = oa.screenBounds;
-    const bb = ob.screenBounds;
-    if (Boolean(ba) !== Boolean(bb)) return true;
-    if (
-      ba &&
-      bb &&
-      (Math.abs(ba.x - bb.x) > 0.005 ||
-        Math.abs(ba.y - bb.y) > 0.005 ||
-        Math.abs(ba.w - bb.w) > 0.005 ||
-        Math.abs(ba.h - bb.h) > 0.005)
-    ) {
-      return true;
-    }
-  }
-  return false;
+const CLOCK_METRIC_RE =
+  /^(?:tick|fps|frames?|framecount|timestamp|(?:(?:elapsed|delta|wall|wallclock|game|sim|simulation|play|total|round|match|level|stage|wave|turn|run|session|remaining|countdown)?time(?:left|remaining)?|(?:round|match|level|stage|wave|turn|game|sim|play|countdown)?timer|(?:round|match|level|stage|wave|turn|game)?countdown|elapsed|clock|deltatime)(?:ms|s|sec|seconds)?)$/i;
+
+/** Returns true for rendering/round/countdown clock telemetry keys that may legitimately differ across runs. */
+export function isClockMetricKey(key: string): boolean {
+  return CLOCK_METRIC_RE.test(key.replace(/[-_ ]/g, ""));
 }
 
-function metricsDiffer(
+function formatDiffValue(value: unknown): string {
+  if (typeof value === "number") {
+    return Number.isFinite(value) ? Number(value.toFixed(4)).toString() : String(value);
+  }
+  if (value === undefined) return "undefined";
+  return JSON.stringify(value);
+}
+
+function formatObjectRef(obj: GameSnapshot["objects"][number]): string {
+  return obj.sceneId ? `${obj.sceneId}/${obj.objectId}` : obj.objectId;
+}
+
+function formatSnapshotDiffSummary(diffs: readonly string[], maxItems = 6): string {
+  if (diffs.length === 0) return "no field-level diff captured";
+  const shown = diffs.slice(0, maxItems).join("; ");
+  return diffs.length > maxItems ? `${shown} (+${diffs.length - maxItems} more)` : shown;
+}
+
+function describeObjectsDiff(
+  a: GameSnapshot,
+  b: GameSnapshot,
+  labelA = "ctrl",
+  labelB = "input",
+): string[] {
+  const diffs: string[] = [];
+  const aObjs = a.objects;
+  const bObjs = b.objects;
+  if (aObjs.length !== bObjs.length) {
+    diffs.push(`objects.length (${labelA}=${aObjs.length}, ${labelB}=${bObjs.length})`);
+  }
+  const objectKey = (obj: GameSnapshot["objects"][number]) => JSON.stringify([obj.sceneId, obj.objectId]);
+  const byId = new Map<string, GameSnapshot["objects"][number]>();
+  const duplicateKeys: string[] = [];
+  for (const obj of bObjs) {
+    const key = objectKey(obj);
+    if (byId.has(key)) duplicateKeys.push(formatObjectRef(obj));
+    byId.set(key, obj);
+  }
+  if (duplicateKeys.length > 0) {
+    diffs.push(`objects duplicate id in ${labelB}: ${[...new Set(duplicateKeys)].join(", ")}`);
+  }
+  for (const oa of aObjs) {
+    const key = objectKey(oa);
+    const ref = formatObjectRef(oa);
+    const ob = byId.get(key);
+    if (!ob) {
+      diffs.push(`object[${ref}] missing in ${labelB}`);
+      continue;
+    }
+    byId.delete(key);
+    if (oa.kind !== ob.kind) {
+      diffs.push(`object[${ref}].kind (${labelA}=${formatDiffValue(oa.kind)}, ${labelB}=${formatDiffValue(ob.kind)})`);
+    }
+    if (oa.label !== ob.label) {
+      diffs.push(`object[${ref}].label (${labelA}=${formatDiffValue(oa.label)}, ${labelB}=${formatDiffValue(ob.label)})`);
+    }
+    const ba = oa.screenBounds;
+    const bb = ob.screenBounds;
+    if (Boolean(ba) !== Boolean(bb)) {
+      diffs.push(`object[${ref}].screenBounds (${labelA}=${ba ? "present" : "missing"}, ${labelB}=${bb ? "present" : "missing"})`);
+      continue;
+    }
+    if (ba && bb) {
+      for (const field of ["x", "y", "w", "h"] as const) {
+        if (Math.abs(ba[field] - bb[field]) > 0.005) {
+          diffs.push(
+            `object[${ref}].screenBounds.${field} (${labelA}=${ba[field].toFixed(4)}, ${labelB}=${bb[field].toFixed(4)})`,
+          );
+        }
+      }
+    }
+  }
+  for (const extra of byId.values()) {
+    diffs.push(`object[${formatObjectRef(extra)}] unexpected in ${labelB}`);
+  }
+  return diffs;
+}
+
+function objectsDiffer(a: GameSnapshot, b: GameSnapshot): boolean {
+  return describeObjectsDiff(a, b).length > 0;
+}
+
+function describeMetricsDiff(
   a: GameSnapshot,
   b: GameSnapshot,
   allowedKeys?: ReadonlySet<string>,
-): boolean {
-  const keys = allowedKeys ?? new Set([...Object.keys(a.metrics), ...Object.keys(b.metrics)]);
+  labelA = "ctrl",
+  labelB = "input",
+): string[] {
+  const diffs: string[] = [];
+  const keys = [...(allowedKeys ?? new Set([...Object.keys(a.metrics), ...Object.keys(b.metrics)]))].sort();
   for (const k of keys) {
     const va = a.metrics[k];
     const vb = b.metrics[k];
     if (typeof va === "number" && typeof vb === "number") {
-      if (Number.isFinite(va) && Number.isFinite(vb) && Math.abs(va - vb) > 0.01) return true;
+      if (Number.isFinite(va) && Number.isFinite(vb) && Math.abs(va - vb) > 0.01) {
+        diffs.push(`metric.${k} (${labelA}=${formatDiffValue(va)}, ${labelB}=${formatDiffValue(vb)})`);
+      }
     } else if (va !== vb) {
-      return true;
+      diffs.push(`metric.${k} (${labelA}=${formatDiffValue(va)}, ${labelB}=${formatDiffValue(vb)})`);
     }
   }
-  return false;
+  return diffs;
+}
+
+function describeInteractiveSnapshotDiff(
+  a: GameSnapshot,
+  b: GameSnapshot,
+  labelA = "ctrl",
+  labelB = "input",
+  includeBaselineFields = false,
+): string[] {
+  const diffs: string[] = [];
+  if (includeBaselineFields && a.seed !== b.seed) {
+    diffs.push(`seed (${labelA}=${a.seed}, ${labelB}=${b.seed})`);
+  }
+  if (a.phase !== b.phase) {
+    diffs.push(`phase (${labelA}=${a.phase}, ${labelB}=${b.phase})`);
+  }
+  if (a.sceneId !== b.sceneId) {
+    diffs.push(`sceneId (${labelA}=${a.sceneId}, ${labelB}=${b.sceneId})`);
+  }
+  diffs.push(...describeObjectsDiff(a, b, labelA, labelB));
+  // Rendering and round/countdown clocks can disagree even at the same simulation tick.
+  const gameplayKeys = new Set(
+    [...Object.keys(a.metrics), ...Object.keys(b.metrics)].filter((key) => !isClockMetricKey(key)),
+  );
+  diffs.push(...describeMetricsDiff(a, b, gameplayKeys, labelA, labelB));
+  if (
+    includeBaselineFields &&
+    (a.recentEvents.length !== b.recentEvents.length ||
+      !a.recentEvents.every((event, index) => event === b.recentEvents[index]))
+  ) {
+    diffs.push(
+      `recentEvents (${labelA}=${JSON.stringify(a.recentEvents)}, ${labelB}=${JSON.stringify(b.recentEvents)})`,
+    );
+  }
+  return diffs;
 }
 
 function interactiveSnapshotsDiffer(a: GameSnapshot, b: GameSnapshot): boolean {
-  if (a.phase !== b.phase || a.sceneId !== b.sceneId || objectsDiffer(a, b)) return true;
-  // Rendering clocks can disagree even at the same simulation tick.
-  const clockMetric = /^(?:tick|fps|frames?|framecount|timestamp|(?:(?:elapsed|delta|wall|wallclock|game|sim|simulation|play|total)?time|elapsed|clock|deltatime)(?:ms|s|sec|seconds)?)$/i;
-  const gameplayKeys = new Set([...Object.keys(a.metrics), ...Object.keys(b.metrics)]
-    .filter(key => !clockMetric.test(key.replace(/[-_ ]/g, ""))));
-  return metricsDiffer(a, b, gameplayKeys);
+  return describeInteractiveSnapshotDiff(a, b).length > 0;
 }
 
 export const GENERIC_IDLE_REPLAY_BUDGET_MS = 4500;
@@ -255,9 +351,7 @@ const MISSING_BOUNDARY_CONTROL = "No same-tick control observation at the truste
 const MISSING_POST_INPUT_CONTROL = "No same-tick control observations after trusted interactive input";
 
 function sameInteractiveBaseline(control: GameSnapshot, input: GameSnapshot): boolean {
-  return control.seed === input.seed && !interactiveSnapshotsDiffer(control, input) &&
-    control.recentEvents.length === input.recentEvents.length &&
-    control.recentEvents.every((event, index) => event === input.recentEvents[index]);
+  return describeInteractiveSnapshotDiff(control, input, "ctrl", "input", true).length === 0;
 }
 
 /** Recover sparse frame sampling without treating neighboring simulation ticks as evidence. */
@@ -294,7 +388,11 @@ export async function recoverGenericControlCoverage(
       const first = observed.get(sample.tick);
       if (!first) continue;
       if (!sameInteractiveBaseline(first, sample)) {
-        return { ok: false, reason: "Independent idle replays disagreed at the same simulation tick" };
+        const diffs = describeInteractiveSnapshotDiff(first, sample, "ctrl", "replay", true);
+        return {
+          ok: false,
+          reason: `Independent idle replays disagreed at the same simulation tick ${sample.tick}: ${formatSnapshotDiffSummary(diffs)}`,
+        };
       }
       if (sample.tick <= delivery.tick && sample.phase === "playing") confirmsEarlyBaseline = true;
     }
@@ -351,8 +449,14 @@ function evaluateInteractiveDifferential(
   ];
   for (const input of baselineObservations) {
     const control = controlByTick.get(input.tick);
-    if (control && !sameInteractiveBaseline(control, input)) {
-      return { ok: false, reason: `Cold-start baseline state diverged before input at tick ${input.tick}` };
+    if (control) {
+      const diffs = describeInteractiveSnapshotDiff(control, input, "ctrl", "input", true);
+      if (diffs.length > 0) {
+        return {
+          ok: false,
+          reason: `Cold-start baseline state diverged before input at tick ${input.tick}: ${formatSnapshotDiffSummary(diffs)}`,
+        };
+      }
     }
   }
 
@@ -524,9 +628,17 @@ export function evaluateSameTickDifferential(
     ctrlStartHull !== inStartHull ||
     ctrlStartUpgrades !== inStartUpgrades
   ) {
+    const divergedFields: string[] = [];
+    if (startDx > 4) divergedFields.push(`metric.playerX (ctrl=${formatDiffValue(ctrlStartX)}, input=${formatDiffValue(inStartX)})`);
+    if (startDy > maxAllowedStartDy) divergedFields.push(`metric.playerY (ctrl=${formatDiffValue(ctrlStartY)}, input=${formatDiffValue(inStartY)})`);
+    if (startDBoost > 0.06) divergedFields.push(`metric.boostCharge (ctrl=${formatDiffValue(ctrlStartBoost)}, input=${formatDiffValue(inStartBoost)})`);
+    if (ctrlStartScore !== inStartScore) divergedFields.push(`metric.score (ctrl=${ctrlStartScore}, input=${inStartScore})`);
+    if (ctrlStartRings !== inStartRings) divergedFields.push(`metric.ringsPassed (ctrl=${ctrlStartRings}, input=${inStartRings})`);
+    if (ctrlStartHull !== inStartHull) divergedFields.push(`metric.hull (ctrl=${ctrlStartHull}, input=${inStartHull})`);
+    if (ctrlStartUpgrades !== inStartUpgrades) divergedFields.push(`metric.upgradeCount (ctrl=${ctrlStartUpgrades}, input=${inStartUpgrades})`);
     return {
       ok: false,
-      reason: `Cold-start baseline state diverged before input (startDx=${startDx.toFixed(2)}, startDy=${startDy.toFixed(2)}, startDBoost=${startDBoost.toFixed(2)}, score=${ctrlStartScore}/${inStartScore}, tickGap=${tickGap})`,
+      reason: `Cold-start baseline state diverged before input (startDx=${startDx.toFixed(2)}, startDy=${startDy.toFixed(2)}, startDBoost=${startDBoost.toFixed(2)}, score=${ctrlStartScore}/${inStartScore}, tickGap=${tickGap}): ${formatSnapshotDiffSummary(divergedFields)}`,
     };
   }
 
@@ -554,9 +666,13 @@ export function evaluateSameTickDifferential(
     const refDy = Math.abs(inStartY - ctrlAtInStart.y);
     const refDBoost = Math.abs(inStartBoost - ctrlAtInStart.boostCharge);
     if (refDx > 4 || refDy > 6 || refDBoost > 0.06) {
+      const divergedFields: string[] = [];
+      if (refDx > 4) divergedFields.push(`metric.playerX (ctrl=${formatDiffValue(ctrlAtInStart.x)}, input=${formatDiffValue(inStartX)})`);
+      if (refDy > 6) divergedFields.push(`metric.playerY (ctrl=${formatDiffValue(ctrlAtInStart.y)}, input=${formatDiffValue(inStartY)})`);
+      if (refDBoost > 0.06) divergedFields.push(`metric.boostCharge (ctrl=${formatDiffValue(ctrlAtInStart.boostCharge)}, input=${formatDiffValue(inStartBoost)})`);
       return {
         ok: false,
-        reason: `Pre-input baseline diverged at input start tick ${snapInputStart.tick} (dx=${refDx.toFixed(2)}, dy=${refDy.toFixed(2)}, dBoost=${refDBoost.toFixed(2)})`,
+        reason: `Pre-input baseline diverged at input start tick ${snapInputStart.tick} (dx=${refDx.toFixed(2)}, dy=${refDy.toFixed(2)}, dBoost=${refDBoost.toFixed(2)}): ${formatSnapshotDiffSummary(divergedFields)}`,
       };
     }
     sameRefStart = {
@@ -645,13 +761,22 @@ export function evaluateSameTickDifferential(
     const earlyDx = Math.abs(pt.x - baseline.x);
     const earlyDy = Math.abs(pt.y - baseline.y);
     const earlyDBoost = Math.abs(pt.boostCharge - baseline.boostCharge);
-    const stateDiverged = ["score", "hull", "maxHull", "ringsPassed", "upgradeCount"].some(
+    const divergedStateKeys = ["score", "hull", "maxHull", "ringsPassed", "upgradeCount"].filter(
       (metric) => pt.snapshot.metrics[metric] !== baseline.snapshot.metrics[metric],
     );
-    if (earlyDx > 4 || earlyDy > 6 || earlyDBoost > 0.06 || stateDiverged) {
+    if (earlyDx > 4 || earlyDy > 6 || earlyDBoost > 0.06 || divergedStateKeys.length > 0) {
+      const divergedFields: string[] = [];
+      if (earlyDx > 4) divergedFields.push(`metric.playerX (ctrl=${formatDiffValue(baseline.x)}, input=${formatDiffValue(pt.x)})`);
+      if (earlyDy > 6) divergedFields.push(`metric.playerY (ctrl=${formatDiffValue(baseline.y)}, input=${formatDiffValue(pt.y)})`);
+      if (earlyDBoost > 0.06) divergedFields.push(`metric.boostCharge (ctrl=${formatDiffValue(baseline.boostCharge)}, input=${formatDiffValue(pt.boostCharge)})`);
+      for (const metric of divergedStateKeys) {
+        divergedFields.push(
+          `metric.${metric} (ctrl=${formatDiffValue(baseline.snapshot.metrics[metric])}, input=${formatDiffValue(pt.snapshot.metrics[metric])})`,
+        );
+      }
       return {
         ok: false,
-        reason: `Pre-input baseline diverged at matched pre-input tick ${pt.tick} (dx=${earlyDx.toFixed(2)}, dy=${earlyDy.toFixed(2)}, dBoost=${earlyDBoost.toFixed(2)})`,
+        reason: `Pre-input baseline diverged at matched pre-input tick ${pt.tick} (dx=${earlyDx.toFixed(2)}, dy=${earlyDy.toFixed(2)}, dBoost=${earlyDBoost.toFixed(2)}): ${formatSnapshotDiffSummary(divergedFields)}`,
       };
     }
   }
@@ -767,8 +892,12 @@ export function evaluateRestartCleanliness(
       const clean = controlByTick.get(point.tick);
       if (!clean) continue;
       compared++;
-      if (interactiveSnapshotsDiffer(clean, point.snapshot)) {
-        return { ok: false, reason: `Post-restart gameplay state diverged from clean baseline at tick ${point.tick}` };
+      const restartDiffs = describeInteractiveSnapshotDiff(clean, point.snapshot, "ctrl", "postRestart", false);
+      if (restartDiffs.length > 0) {
+        return {
+          ok: false,
+          reason: `Post-restart gameplay state diverged from clean baseline at tick ${point.tick}: ${formatSnapshotDiffSummary(restartDiffs)}`,
+        };
       }
     }
     if (!compared) {
@@ -816,8 +945,12 @@ export function evaluateRestartCleanliness(
     const exactEndBaseline = ctrlByTick.get(postEnd.tick)?.snapshot;
     const baselineRef =
       exactEndBaseline ?? findNearestTrajectoryPoint(ctrlPoints, postEnd.tick).snapshot;
-    if (objectsDiffer(baselineRef, postEnd)) {
-      return { ok: false, reason: "Post-restart object identities or state diverged from clean baseline" };
+    const postRestartObjDiffs = describeObjectsDiff(baselineRef, postEnd, "ctrl", "postRestart");
+    if (postRestartObjDiffs.length > 0) {
+      return {
+        ok: false,
+        reason: `Post-restart object identities or state diverged from clean baseline at tick ${postEnd.tick} (baselineTick=${baselineRef.tick}): ${formatSnapshotDiffSummary(postRestartObjDiffs)}`,
+      };
     }
     const baselineEndScore = getFiniteMetric(baselineRef, "score");
     const postEndScore = getFiniteMetric(postEnd, "score");
@@ -947,9 +1080,12 @@ export function evaluateRestartCleanliness(
     const dx = Math.abs(pt.x - baseline.x);
     const dy = Math.abs(pt.y - baseline.y);
     if (dx > 6 || dy > 12) {
+      const divergedFields: string[] = [];
+      if (dx > 6) divergedFields.push(`metric.playerX (ctrl=${formatDiffValue(baseline.x)}, postRestart=${formatDiffValue(pt.x)})`);
+      if (dy > 12) divergedFields.push(`metric.playerY (ctrl=${formatDiffValue(baseline.y)}, postRestart=${formatDiffValue(pt.y)})`);
       return {
         ok: false,
-        reason: `Post-restart zero-input dynamics diverged from cold-start baseline at tick ${pt.tick} (dx=${dx.toFixed(2)}, dy=${dy.toFixed(2)}) — state leaked across restart`,
+        reason: `Post-restart zero-input dynamics diverged from cold-start baseline at tick ${pt.tick} (dx=${dx.toFixed(2)}, dy=${dy.toFixed(2)}): ${formatSnapshotDiffSummary(divergedFields)} — state leaked across restart`,
       };
     }
   }

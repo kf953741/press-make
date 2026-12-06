@@ -769,8 +769,12 @@ export async function processActorGlbInWorkspace(options: ProcessActorGlbOptions
   const hardTriangleLimit = !hasDeformation || explicitMaxTriangles ? maxTriangles : undefined;
   const needsSimplify = hardTriangleLimit !== undefined && inspection.triangleCount > hardTriangleLimit;
   const warnings: string[] = [];
+  const separateOutputHint =
+    "Use an offline master such as art-source/<name>_raw.glb as inputPath and write the normalized runtime output to a separate path under assets/models/<name>.glb.";
   if (needsSimplify && hasDeformation) {
-    throw new Error("Cannot simplify a skinned actor or morph-target geometry automatically");
+    throw new Error(
+      "Cannot simplify a skinned actor or morph-target geometry automatically. Keep an unrigged raw master under art-source/<name>_raw.glb as inputPath, simplify/normalize it to assets/models/<name>.glb (with autoRig: true if needed), or omit explicit maxTriangles to preserve the existing rig.",
+    );
   }
   const textureLimit = options.maxTextureDimension ?? defaultBudget?.maxTextureDimension;
   if (textureLimit !== undefined && (!Number.isSafeInteger(textureLimit) || textureLimit < 256 || textureLimit > 4096)) {
@@ -780,22 +784,30 @@ export async function processActorGlbInWorkspace(options: ProcessActorGlbOptions
     options.textureEncoding ?? (defaultBudget ? "webp" : "preserve");
   const needsMaterialUpgrade = inspection.extensionsUsed?.includes("KHR_materials_pbrSpecularGlossiness") === true;
   if (needsMaterialUpgrade && outputPath === inputPath) {
-    throw new Error("Converting legacy specular-glossiness materials requires a separate output path");
+    throw new Error(`Converting legacy specular-glossiness materials requires a separate output path. ${separateOutputHint}`);
   }
   const sourceTextures = textureLimit !== undefined || textureEncoding === "webp" || needsMaterialUpgrade
     ? inspectGlbTextures(input) : undefined;
   const needsTextureResize = textureLimit !== undefined &&
     sourceTextures?.images.some(t => Math.max(t.width, t.height) > textureLimit) === true;
   const needsTextureEncode = textureEncoding === "webp" && sourceTextures?.canEncodeWebp === true;
-  if (needsTextureResize && outputPath === inputPath) throw new Error("Texture resizing requires a separate output path; original source is preserved");
-  if (needsSimplify && outputPath === inputPath) throw new Error("Triangle reduction requires a separate output path; original source is preserved");
-  if (needsTextureEncode && outputPath === inputPath) throw new Error("Texture WebP optimization requires a separate output path; original source is preserved");
+  if (needsTextureResize && outputPath === inputPath) {
+    throw new Error(`Texture resizing requires a separate output path; original source is preserved. ${separateOutputHint}`);
+  }
+  if (needsSimplify && outputPath === inputPath) {
+    throw new Error(`Triangle reduction requires a separate output path; original source is preserved. ${separateOutputHint}`);
+  }
+  if (needsTextureEncode && outputPath === inputPath) {
+    throw new Error(`Texture WebP optimization requires a separate output path; original source is preserved. ${separateOutputHint}`);
+  }
   const needsDecompress = inspection.geometryVerified === false;
-  if (needsDecompress && outputPath === inputPath) throw new Error("Decoding a compressed source GLB requires a separate output path; original source is preserved");
+  if (needsDecompress && outputPath === inputPath) {
+    throw new Error(`Decoding a compressed source GLB requires a separate output path; original source is preserved. ${separateOutputHint}`);
+  }
   let hasSmoothNormals = inspectGlbSmoothNormals(input);
   let mode: ProcessActorGlbResult["mode"] = "contract-sidecar";
   let blenderVersion: string | null = null;
-  const wantsSmoothNormals = Boolean(options.bakeSmoothNormals || styleMode === "stylized-cel");
+  const wantsSmoothNormals = options.bakeSmoothNormals ?? (styleMode === "stylized-cel");
   const needsStylePass = Boolean(
     (wantsSmoothNormals && !hasSmoothNormals) ||
     styleMode !== "pbr",
@@ -807,7 +819,7 @@ export async function processActorGlbInWorkspace(options: ProcessActorGlbOptions
     needsStylePass;
   const needsBlender = needsGeometryPass || needsTextureResize || needsTextureEncode;
   if (needsBlender && (options.budgetTier !== undefined || options.textureEncoding === "webp") && outputPath === inputPath) {
-    throw new Error("Actor optimization requires a separate output path; original source is preserved");
+    throw new Error(`Actor optimization requires a separate output path; original source is preserved. ${separateOutputHint}`);
   }
   if (needsBlender) {
     const blender = options.spawnSpec
@@ -824,7 +836,7 @@ export async function processActorGlbInWorkspace(options: ProcessActorGlbOptions
         await writeFile(source, input, { flag: "wx", mode: 0o600, signal });
         const args = options.spawnSpec?.args ?? ["--background", "--factory-startup", "--disable-autoexec", "--python-exit-code", "1", "--python", script];
         const extraFlags = ["--style-mode", styleMode];
-        if (options.bakeSmoothNormals) extraFlags.push("--bake-smooth-normals");
+        if (wantsSmoothNormals) extraFlags.push("--bake-smooth-normals");
         if (options.rigidAttachments === true || (options.rigidAttachments === undefined && role === "humanoid_actor" && Boolean(options.autoRig))) {
           extraFlags.push("--rigid-attachments");
         } else if (options.rigidAttachments === false) {

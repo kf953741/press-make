@@ -14,7 +14,7 @@ import {
 import { normalizeAndHashManifest, sha256Hex } from "@pressmake/protocol/node";
 import { assessExperienceResult, replayExperience } from "./experience-replay.js";
 import { resolveChromiumBinary } from "./browser.js";
-import { IN_PAGE_DRAIN_RECORDER_FN, inPageInstallRecorder } from "./core-assertions.js";
+import { IN_PAGE_DRAIN_RECORDER_FN, inPageInstallRecorder, isClockMetricKey } from "./core-assertions.js";
 import {
   PlaywrightPlaytestRunner,
   evaluateRestartCleanliness,
@@ -2111,6 +2111,166 @@ describe("@pressmake/playtest — exact same-tick differential, WS egress block,
         "generic-interactive",
       ).ok,
     ).toBe(false);
+  });
+
+  it("reports exact diverged metric/object/bounds fields on cold-start & restart failures and recognizes round/countdown clock metrics", () => {
+    // 1. Verify clockMetric regex covers round/match/countdown timers without weakening real gameplay metrics
+    for (const key of [
+      "roundTime", "round_time_sec", "roundTimeMs", "roundTimeSeconds",
+      "matchTime", "matchTimeS", "remainingTime", "remaining_time_s",
+      "timeLeft", "timeLeftSec", "timeRemaining", "timer", "roundTimer",
+      "countdown", "countdownSeconds", "elapsedSec", "deltaTimeMs", "fps", "tick",
+    ]) {
+      expect(isClockMetricKey(key), `expected clock metric: ${key}`).toBe(true);
+    }
+    for (const key of [
+      "score", "hp", "health", "hull", "playerX", "playerY", "kills",
+      "koCount", "round", "roundNumber", "enemiesRemaining", "livesRemaining",
+      "dashCooldown", "boostCharge", "stamina",
+    ]) {
+      expect(isClockMetricKey(key), `expected non-clock gameplay metric: ${key}`).toBe(false);
+    }
+
+    const makeSnap = (
+      tick: number,
+      metrics: Record<string, number | string | boolean>,
+      boundsX = 0.25,
+      events: string[] = [],
+    ) => ({
+      schemaVersion: 1 as const,
+      phase: "playing" as const,
+      tick,
+      seed: 42,
+      sceneId: "arena",
+      metrics,
+      objects: [
+        {
+          sceneId: "arena",
+          objectId: "hero",
+          label: "Hero",
+          kind: "actor",
+          screenBounds: { x: boundsX, y: 0.4, w: 0.12, h: 0.2 },
+        },
+      ],
+      recentEvents: events,
+    });
+
+    // 2. Clock metrics (roundTime, matchTime, remainingTime, timeLeft, timer, countdown) differing at cold-start do NOT cause false baseline divergence!
+    const ctrlStart = makeSnap(1, { score: 0, hp: 100, roundTime: 60.0, matchTime: 120.0, remainingTime: 59.9, timeLeft: 59.9, timer: 1.0, countdown: 3.0 });
+    const inputStart = makeSnap(1, { score: 0, hp: 100, roundTime: 59.4, matchTime: 119.5, remainingTime: 59.2, timeLeft: 59.1, timer: 1.6, countdown: 2.5 });
+    const ctrlTraj = parseDrainedTrajectory(
+      [
+        makeSnap(2, { score: 0, hp: 100, roundTime: 59.9, matchTime: 119.9, remainingTime: 59.8 }),
+        makeSnap(10, { score: 0, hp: 100, roundTime: 59.7, matchTime: 119.7, remainingTime: 59.6 }),
+      ],
+      [],
+      "generic-interactive",
+    );
+    const inputTrajWithClockJitter = parseDrainedTrajectory(
+      [
+        makeSnap(2, { score: 0, hp: 100, roundTime: 59.2, matchTime: 119.2, remainingTime: 59.0 }),
+        makeSnap(10, { score: 10, hp: 100, roundTime: 59.0, matchTime: 119.0, remainingTime: 58.8 }, 0.42),
+      ],
+      [],
+      "generic-interactive",
+    );
+    expect(
+      evaluateSameTickDifferential(
+        ctrlTraj,
+        inputTrajWithClockJitter,
+        ctrlStart,
+        inputStart,
+        { tick: 2, recentEvents: [] },
+        "generic-interactive",
+      ),
+    ).toEqual({ ok: true });
+
+    // 3. Cold-start baseline failure reports exact diverged metric key & ctrl/input values
+    const metricDivergedInput = parseDrainedTrajectory(
+      [
+        makeSnap(2, { score: 0, hp: 85, roundTime: 59.9 }),
+        makeSnap(10, { score: 10, hp: 85, roundTime: 59.7 }),
+      ],
+      [],
+      "generic-interactive",
+    );
+    const metricFail = evaluateSameTickDifferential(
+      ctrlTraj,
+      metricDivergedInput,
+      ctrlStart,
+      ctrlStart,
+      { tick: 2, recentEvents: [] },
+      "generic-interactive",
+    );
+    expect(metricFail.ok).toBe(false);
+    expect(metricFail.reason).toContain("Cold-start baseline state diverged before input at tick 2");
+    expect(metricFail.reason).toContain("metric.hp");
+    expect(metricFail.reason).toContain("ctrl=100");
+    expect(metricFail.reason).toContain("input=85");
+
+    // 4. Cold-start baseline failure reports exact diverged object screenBounds field & ctrl/input values
+    const boundsDivergedInput = parseDrainedTrajectory(
+      [
+        makeSnap(2, { score: 0, hp: 100 }, 0.37),
+        makeSnap(10, { score: 10, hp: 100 }, 0.45),
+      ],
+      [],
+      "generic-interactive",
+    );
+    const boundsFail = evaluateSameTickDifferential(
+      ctrlTraj,
+      boundsDivergedInput,
+      ctrlStart,
+      ctrlStart,
+      { tick: 2, recentEvents: [] },
+      "generic-interactive",
+    );
+    expect(boundsFail.ok).toBe(false);
+    expect(boundsFail.reason).toContain("object[arena/hero].screenBounds.x");
+    expect(boundsFail.reason).toContain("ctrl=0.2500");
+    expect(boundsFail.reason).toContain("input=0.3700");
+
+    // 5. restart_resets_state_cleanly reports exact diverged object/bounds/metric diff details
+    const inEnd = makeSnap(20, { score: 25, hp: 70 }, 0.55);
+    const dirtyRestartObj = parseDrainedTrajectory(
+      [makeSnap(10, { score: 0, hp: 100 }, 0.41)],
+      [],
+      "generic-interactive",
+    );
+    const restartObjFail = evaluateRestartCleanliness(
+      ctrlStart,
+      inEnd,
+      ctrlStart,
+      ctrlTraj.points,
+      dirtyRestartObj,
+      42,
+      "arena",
+      "generic-interactive",
+    );
+    expect(restartObjFail.ok).toBe(false);
+    expect(restartObjFail.reason).toContain("object[arena/hero].screenBounds.x");
+    expect(restartObjFail.reason).toContain("ctrl=0.2500");
+    expect(restartObjFail.reason).toContain("postRestart=0.4100");
+
+    const dirtySandboxRestart = parseDrainedTrajectory(
+      [makeSnap(10, { score: 0, hp: 60 }, 0.25)],
+      [],
+      "sandbox-pointer",
+    );
+    const restartSandboxFail = evaluateRestartCleanliness(
+      ctrlStart,
+      inEnd,
+      ctrlStart,
+      ctrlTraj.points,
+      dirtySandboxRestart,
+      42,
+      "arena",
+      "sandbox-pointer",
+    );
+    expect(restartSandboxFail.ok).toBe(false);
+    expect(restartSandboxFail.reason).toContain("metric.hp");
+    expect(restartSandboxFail.reason).toContain("ctrl=100");
+    expect(restartSandboxFail.reason).toContain("postRestart=60");
   });
 
   it("runs runMultiSeedSimulation over a minimal HTML fixture and reports multi-seed metrics and divergence", async () => {

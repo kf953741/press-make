@@ -83,16 +83,24 @@ interface ColorMaterialLike {
 export function collectObjectMaterials(root: THREE.Object3D): ColorMaterialLike[] {
   const materials: ColorMaterialLike[] = [];
   const seen = new Set<unknown>();
-  root.traverse((node) => {
+  const visit = (node: THREE.Object3D): void => {
+    // Skip hidden child subtrees (e.g. hidden victory crowns, aura meshes, or inactive VFX)
+    // so they never hijack the primary body color/material of a character or prop.
+    if (node !== root && node.visible === false) return;
     const mesh = node as THREE.Mesh;
-    if (!mesh.isMesh || !mesh.material) return;
-    const list = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
-    for (const mat of list) {
-      if (!mat || seen.has(mat)) continue;
-      seen.add(mat);
-      materials.push(mat as unknown as ColorMaterialLike);
+    if (mesh.isMesh && mesh.material) {
+      const list = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+      for (const mat of list) {
+        if (!mat || seen.has(mat) || (mat as { visible?: boolean }).visible === false) continue;
+        seen.add(mat);
+        materials.push(mat as unknown as ColorMaterialLike);
+      }
     }
-  });
+    if (Array.isArray(node.children)) {
+      for (const child of node.children) visit(child);
+    }
+  };
+  visit(root);
   return materials;
 }
 

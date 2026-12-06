@@ -237,7 +237,9 @@ it("reports provider-disabled separately and keeps a resumable operation without
         resumeMediaOperation:async(_kind:string,operationId:string)=>({kind:"model3d",operationId,result:response} as const) } };
     const args = { prompt:"Kart", outputPath:"assets/kart.glb", operationId:"feature-off-receipt" };
     const submit = await executeUnifiedHostTool(context,"pressmake_generate_3d_model",args);
-    const read = await executeUnifiedHostTool(context,"pressmake_resume_media_operation",{ ...args, kind:"model3d" });
+    const read = await executeUnifiedHostTool(context,"pressmake_resume_media_operation",{
+      operationId: args.operationId, outputPath: args.outputPath, kind: "model3d",
+    });
     for (const result of [submit,read]) expect(result).toMatchObject({ok:false,details:{
       operationId:args.operationId, outcome:"unknown_outcome", blockedBy:"provider_generation_disabled",
       nextStep:expect.stringContaining("Do not submit again"),
@@ -575,6 +577,98 @@ it("unifies image (with in-memory bg_remove + art direction), speech, waitSecond
     });
     expect(badWait.ok).toBe(false);
     expect(badWait.text).toContain("waitSeconds");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+it("auto-infers assetUsage='source' when writing 3D models under art-source/ without explicit assetUsage", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "pressmake-art-source-infer-"));
+  try {
+    // Build an oversized GLB (> 12 MiB) that would be rejected under realtime budget
+    const raw = generateProceduralGlbBuffer({ preset: "crate" }).glbBuffer;
+    const extra = Buffer.alloc(13 * 1024 * 1024);
+    const jsonLen = raw.readUInt32LE(12);
+    const doc = JSON.parse(raw.toString("utf8", 20, 20 + jsonLen));
+    const binStart = 20 + jsonLen + 8;
+    const bin = Buffer.concat([raw.subarray(binStart), extra]);
+    doc.buffers[0].byteLength = bin.byteLength;
+    const nextJson = Buffer.from(JSON.stringify(doc));
+    const pad = Buffer.alloc((4 - (nextJson.length % 4)) % 4, 32);
+    const header = Buffer.from(raw.subarray(0, 20));
+    header.writeUInt32LE(nextJson.length + pad.length, 12);
+    header.writeUInt32LE(20 + nextJson.length + pad.length + 8 + bin.length, 8);
+    const binHeader = Buffer.alloc(8);
+    binHeader.writeUInt32LE(bin.length, 0);
+    binHeader.writeUInt32LE(0x004e4942, 4);
+    const oversized = Buffer.concat([header, nextJson, pad, binHeader, bin]);
+
+    const providerResult = {
+      outcome: "completed" as const,
+      bytes: oversized,
+      mediaType: "model/gltf-binary" as const,
+      provider: "voxa3d",
+      model: "sculpt",
+      costUsd: 0.2,
+    };
+    const persisted = new Map<string, any>();
+    const generateModel3d = vi.fn(async (args: any) => {
+      persisted.set(args.operationId, args.collectionOptions);
+      return providerResult;
+    });
+    const resumeMediaOperation = vi.fn(async (_kind: string, operationId: string) => ({
+      kind: "model3d" as const,
+      operationId,
+      collectionOptions: persisted.get(operationId),
+      result: providerResult,
+    }));
+    const ctx = {
+      workspaceDir: root,
+      ops: createRestrictedWorkspaceOps(root),
+      mode: "execute" as const,
+      callbacks: { generateModel3d, resumeMediaOperation },
+    };
+
+    // 1. Direct generate_3d_model to art-source/ WITHOUT assetUsage -> auto-infers "source", writes cleanly!
+    const directSource = await executeUnifiedHostTool(ctx, "pressmake_asset", {
+      action: "generate_3d_model",
+      prompt: "Chibi corgi brawler raw master",
+      outputPath: "art-source/corgi_raw.glb",
+      operationId: "op-art-source-direct",
+    });
+    expect(directSource.ok, directSource.text).toBe(true);
+    expect(directSource.details).toMatchObject({ outcome: "completed", assetUsage: "source", outputPath: "art-source/corgi_raw.glb" });
+    expect(sha256Hex(await readFile(path.join(root, "art-source/corgi_raw.glb")))).toBe(sha256Hex(oversized));
+
+    // 2. Failed realtime attempt at assets/ -> resume_media to art-source/ WITHOUT assetUsage -> auto-infers "source"!
+    const realtimeReject = await executeUnifiedHostTool(ctx, "pressmake_asset", {
+      action: "generate_3d_model",
+      prompt: "Chibi husky brawler",
+      outputPath: "assets/models/husky.glb",
+      operationId: "op-realtime-then-source",
+    });
+    expect(realtimeReject.ok).toBe(false);
+    expect(realtimeReject.details).toMatchObject({ outcome: "game_asset_budget_rejected" });
+
+    const recoveredToSource = await executeUnifiedHostTool(ctx, "pressmake_asset", {
+      action: "resume_media",
+      kind: "model3d",
+      operationId: "op-realtime-then-source",
+      outputPath: "art-source/husky_raw.glb",
+    });
+    expect(recoveredToSource.ok, recoveredToSource.text).toBe(true);
+    expect(recoveredToSource.details).toMatchObject({ outcome: "completed", assetUsage: "source", outputPath: "art-source/husky_raw.glb" });
+
+    // 3. Explicit assetUsage: "realtime" under art-source/ is still honored (rejects oversized GLB)
+    const explicitRealtime = await executeUnifiedHostTool(ctx, "pressmake_asset", {
+      action: "generate_3d_model",
+      prompt: "Explicit realtime check",
+      outputPath: "art-source/strict_rt.glb",
+      assetUsage: "realtime",
+      operationId: "op-explicit-rt",
+    });
+    expect(explicitRealtime.ok).toBe(false);
+    expect(explicitRealtime.details).toMatchObject({ outcome: "game_asset_budget_rejected" });
   } finally {
     await rm(root, { recursive: true, force: true });
   }

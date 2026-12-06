@@ -1020,4 +1020,96 @@ rl.on("line", (line) => {
     const copiedBytes = await readFile(path.join(workspaceDir, "assets/art-kit/hdri/golden-coast.hdr"));
     expect(copiedBytes.byteLength).toBeGreaterThan(10_000);
   });
+
+  it("honors maxGameTriangles on process_3d_actor, rejects conflicting limits, and rejects unknown pressmake_asset parameters", async () => {
+    const ops = createRestrictedWorkspaceOps(workspaceDir);
+    const ctx = { workspaceDir, ops, mode: "execute" as const };
+    const { DEFAULT_OPERATION_REGISTRY } = await import("./index.js");
+
+    // 1. Schema documents both maxTriangles and maxGameTriangles as aliases
+    const procSpec = DEFAULT_OPERATION_REGISTRY.get("asset.process_3d_actor")!;
+    expect(procSpec.inputSchema.properties.maxTriangles).toBeDefined();
+    expect(procSpec.inputSchema.properties.maxGameTriangles).toBeDefined();
+
+    // 2. Passing maxGameTriangles genuinely enforces the triangle budget (not silently dropped!)
+    const bigMesh = generateProceduralGlbBuffer({ preset: "spaceship" }).glbBuffer;
+    await writeFile(path.join(workspaceDir, "spaceship.glb"), bigMesh);
+    // In-place simplification triggers separate output path error ONLY when maxGameTriangles is honored and < triangleCount!
+    // Use a 256-tri GLB or verify against maxGameTriangles=100 vs crate (12 tris) -> spaceship/tower/tree check:
+    const treeGlb = generateProceduralGlbBuffer({ preset: "tree" }).glbBuffer;
+    const { inspectGlbBuffer } = await import("@pressmake/core");
+    const treeReport = inspectGlbBuffer(treeGlb);
+    // Build a >100-triangle GLB using generateProceduralGlbBuffer or minimal multi-tri buffer so maxGameTriangles=100 triggers reduction!
+    const denseGlb = (() => {
+      const tris = 140;
+      const verts = tris * 3;
+      const pos = new Float32Array(verts * 3);
+      for (let t = 0; t < tris; t++) {
+        const x = (t % 10) * 0.1;
+        const z = Math.floor(t / 10) * 0.1;
+        pos.set([x, 0, z, x + 0.08, 0, z, x, 1, z + 0.08], t * 9);
+      }
+      const bin = Buffer.from(pos.buffer);
+      const doc = {
+        asset: { version: "2.0" },
+        scene: 0,
+        scenes: [{ nodes: [0] }],
+        nodes: [{ mesh: 0 }],
+        meshes: [{ primitives: [{ attributes: { POSITION: 0 } }] }],
+        accessors: [{ bufferView: 0, componentType: 5126, count: verts, type: "VEC3", min: [0, 0, 0], max: [1, 1, 2] }],
+        bufferViews: [{ buffer: 0, byteOffset: 0, byteLength: bin.byteLength, target: 34962 }],
+        buffers: [{ byteLength: bin.byteLength }],
+      };
+      const json = Buffer.from(JSON.stringify(doc));
+      const pad = Buffer.alloc((4 - (json.length % 4)) % 4, 32);
+      const binPad = Buffer.alloc((4 - (bin.length % 4)) % 4, 0);
+      const header = Buffer.alloc(12);
+      header.writeUInt32LE(0x46546c67, 0);
+      header.writeUInt32LE(2, 4);
+      header.writeUInt32LE(12 + 8 + json.length + pad.length + 8 + bin.length + binPad.length, 8);
+      const jh = Buffer.alloc(8);
+      jh.writeUInt32LE(json.length + pad.length, 0);
+      jh.writeUInt32LE(0x4e4f534a, 4);
+      const bh = Buffer.alloc(8);
+      bh.writeUInt32LE(bin.length + binPad.length, 0);
+      bh.writeUInt32LE(0x004e4942, 4);
+      return Buffer.concat([header, jh, json, pad, bh, bin, binPad]);
+    })();
+    expect(inspectGlbBuffer(denseGlb).triangleCount).toBe(140);
+    await writeFile(path.join(workspaceDir, "dense.glb"), denseGlb);
+
+    // Passing maxGameTriangles=100 in-place MUST trigger the triangle-reduction separate-output-path check!
+    const enforced = await executeUnifiedHostTool(ctx, "pressmake_asset", {
+      action: "process_3d_actor",
+      inputPath: "dense.glb",
+      role: "environment_prop",
+      maxGameTriangles: 100,
+    });
+    expect(enforced.ok).toBe(false);
+    expect(enforced.text).toMatch(/Triangle reduction requires a separate output path/i);
+
+    // 3. Passing conflicting maxTriangles and maxGameTriangles MUST fail explicitly
+    const conflict = await executeUnifiedHostTool(ctx, "pressmake_asset", {
+      action: "process_3d_actor",
+      inputPath: "dense.glb",
+      outputPath: "assets/out.glb",
+      maxTriangles: 1000,
+      maxGameTriangles: 2000,
+    });
+    expect(conflict.ok).toBe(false);
+    expect(conflict.text).toMatch(/Conflicting triangle limits/i);
+
+    // 4. Passing unknown/unconsumed keys on pressmake_asset sub-actions MUST NOT be silently dropped
+    const unknownKey = await executeUnifiedHostTool(ctx, "pressmake_asset", {
+      action: "process_3d_actor",
+      inputPath: "dense.glb",
+      targetPolycount: 5000,
+      decimateRatio: 0.5,
+    });
+    expect(unknownKey.ok).toBe(false);
+    expect(unknownKey.text).toContain("Unsupported parameter(s)");
+    expect(unknownKey.text).toContain("targetPolycount");
+    expect(unknownKey.text).toContain("decimateRatio");
+    expect(treeReport.valid).toBe(true);
+  });
 });

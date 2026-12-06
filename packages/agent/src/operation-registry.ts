@@ -634,7 +634,27 @@ export class OperationRegistry {
       const { action, ...args } = normalizedArgs;
       return schemaViolation(operation.inputSchema, { ...args, sessionAction: action });
     }
-    return schemaViolation(operation.inputSchema, normalizedArgs);
+    const violation = schemaViolation(operation.inputSchema, normalizedArgs);
+    if (violation) return violation;
+    if (operation.unifiedTool === "pressmake_asset") {
+      const allowedKeys = new Set(Object.keys(operation.inputSchema.properties));
+      const unknownKeys = Object.keys(normalizedArgs).filter(
+        (key) => normalizedArgs[key] !== undefined && !allowedKeys.has(key),
+      );
+      if (unknownKeys.length > 0) {
+        const actionLabel = operation.action ?? operation.operationId;
+        return `Unsupported parameter(s) for pressmake_asset action "${actionLabel}": ${unknownKeys.join(", ")}. Allowed parameters: ${[...allowedKeys].join(", ")}`;
+      }
+      if (
+        operation.operationId === "asset.process_3d_actor" &&
+        normalizedArgs.maxTriangles !== undefined &&
+        normalizedArgs.maxGameTriangles !== undefined &&
+        normalizedArgs.maxTriangles !== normalizedArgs.maxGameTriangles
+      ) {
+        return `Conflicting triangle limits for process_3d_actor: maxTriangles (${String(normalizedArgs.maxTriangles)}) !== maxGameTriangles (${String(normalizedArgs.maxGameTriangles)})`;
+      }
+    }
+    return null;
   }
 
   /**
@@ -1189,7 +1209,8 @@ const CANONICAL_CORE_OPERATIONS: readonly CanonicalOperationSpecInput[] = [
           type: "integer",
           minimum: 100,
           maximum: 300000,
-          description: "Maximum realtime triangle budget.",
+          description:
+            "Maximum realtime triangle budget (inspect_glb / generate_3d_model / resume_media / process_3d_actor; alias of maxTriangles on process_3d_actor).",
         },
       },
       required: ["path"],
@@ -1426,7 +1447,18 @@ const CANONICAL_CORE_OPERATIONS: readonly CanonicalOperationSpecInput[] = [
         styleMode: { type: "string", enum: ["stylized-cel", "unbound-neon", "pbr"] },
         bakeSmoothNormals: { type: "boolean" },
         targetHeightMeters: { type: "number" },
-        maxTriangles: { type: "integer", minimum: 100, maximum: 300000 },
+        maxTriangles: {
+          type: "integer",
+          minimum: 100,
+          maximum: 300000,
+          description: "process_3d_actor: maximum runtime triangle budget (compatible alias of maxGameTriangles).",
+        },
+        maxGameTriangles: {
+          type: "integer",
+          minimum: 100,
+          maximum: 300000,
+          description: "process_3d_actor: maximum runtime triangle budget (compatible alias of maxTriangles).",
+        },
         maxTextureDimension: { type: "integer", minimum: 256, maximum: 4096 },
         textureEncoding: { type: "string", enum: ["webp", "preserve"] },
         preserveOriginalGeometry: { type: "boolean" },
