@@ -23,6 +23,9 @@ importers:
       '@pressmake/agent':
         specifier: workspace:*
         version: link:../../packages/agent
+      '@pressmake/cloud-contract':
+        specifier: workspace:*
+        version: link:../../packages/cloud-contract
       '@pressmake/core':
         specifier: workspace:*
         version: link:../../packages/core
@@ -108,6 +111,9 @@ importers:
       '@lezer/highlight':
         specifier: ^1.2.5
         version: 1.2.5
+      '@pressmake/cloud-contract':
+        specifier: workspace:*
+        version: link:../../packages/cloud-contract
       '@pressmake/protocol':
         specifier: workspace:*
         version: link:../../packages/protocol
@@ -193,6 +199,8 @@ importers:
       typebox:
         specifier: 1.3.27
         version: 1.3.27
+
+  packages/cloud-contract: {}
 
   packages/core:
     dependencies:
@@ -281,6 +289,9 @@ importers:
 
   packages/studio-host:
     dependencies:
+      '@pressmake/cloud-contract':
+        specifier: workspace:*
+        version: link:../cloud-contract
       '@pressmake/core':
         specifier: workspace:*
         version: link:../core

@@ -1,0 +1,147 @@
+/**
+ * PressMake Cloud Phase 1 shared constants, quotas, security defaults, and enums.
+ * Strictly zero runtime dependencies and zero `node:*` imports so this package runs
+ * identically in Cloudflare Workers, Node.js 22 (Desktop/Host), and Browser (Workbench).
+ */
+
+export const CLOUD_CONTRACT_VERSION = 1 as const;
+
+export const CLOUD_PHASE1_SUPPORTED_ENGINES = ["phaser-2d", "three-3d"] as const;
+export type CloudSupportedEngineId = (typeof CLOUD_PHASE1_SUPPORTED_ENGINES)[number];
+
+export const CLOUD_PHASE1_SUPPORTED_SERVING_PROFILES = ["standard-static"] as const;
+export type CloudSupportedServingProfile = (typeof CLOUD_PHASE1_SUPPORTED_SERVING_PROFILES)[number];
+
+export const CLOUD_VISIBILITY_VALUES = ["unlisted", "public"] as const;
+export type CloudVisibility = (typeof CLOUD_VISIBILITY_VALUES)[number];
+
+export const CLOUD_RELEASE_STATUS_VALUES = [
+  "active",
+  "hidden_under_review",
+  "unpublished_by_author",
+  "taken_down",
+] as const;
+export type CloudReleaseStatus = (typeof CLOUD_RELEASE_STATUS_VALUES)[number];
+
+export const CLOUD_AUTH_PROVIDERS = ["github", "email"] as const;
+export type CloudAuthProvider = (typeof CLOUD_AUTH_PROVIDERS)[number];
+
+export const CLOUD_REPORT_REASONS = [
+  "malware_or_phishing",
+  "copyright_or_dmca",
+  "nsfw_or_violence",
+  "harassment_or_hate",
+  "spam_or_broken",
+  "privacy_or_secrets",
+  "illegal_or_csam",
+  "other",
+] as const;
+export type CloudReportReason = (typeof CLOUD_REPORT_REASONS)[number];
+
+/**
+ * Severe/high-confidence abuse categories that trigger immediate auto-hide pending review
+ * (threshold = `CLOUD_DEFAULT_QUOTAS.highConfidenceAutoHideThreshold`).
+ */
+export const CLOUD_HIGH_CONFIDENCE_AUTO_HIDE_REASONS: readonly CloudReportReason[] = [
+  "illegal_or_csam",
+  "malware_or_phishing",
+  "privacy_or_secrets",
+] as const;
+
+export const CLOUD_MODERATION_ACTIONS = [
+  "auto_hide",
+  "admin_takedown",
+  "admin_restore",
+  "author_unpublish",
+  "author_update_metadata",
+  "account_suspend",
+  "account_unsuspend",
+] as const;
+export type CloudModerationAction = (typeof CLOUD_MODERATION_ACTIONS)[number];
+
+export const CLOUD_FEED_SORT_VALUES = ["newest", "featured"] as const;
+export type CloudFeedSort = (typeof CLOUD_FEED_SORT_VALUES)[number];
+
+export const DEFAULT_PORTAL_ORIGIN = "https://play.bigsmart.cc" as const;
+
+/**
+ * Must remain a 1st-level subdomain pattern (`<prefix>{releaseId}<suffix>.<apex-domain>`)
+ * so Cloudflare free Universal SSL (`*.bigsmart.cc`) and Worker Route (`g-*.bigsmart.cc/*`)
+ * work out of the box without ACM / multi-level wildcards.
+ */
+export const DEFAULT_SANDBOX_HOST_PATTERN = "g-{releaseId}.bigsmart.cc" as const;
+
+export const CLOUD_ENV_VARS = {
+  portalOrigin: "PORTAL_ORIGIN",
+  sandboxHostPattern: "SANDBOX_HOST_PATTERN",
+  desktopPortalOriginOverride: "PRESSMAKE_CLOUD_PORTAL_ORIGIN",
+} as const;
+
+/**
+ * Strictly `__Host-` prefixed cookies (Path=/, Secure, HttpOnly, NO Domain attribute)
+ * to eliminate subdomain Cookie Tossing between `g-{releaseId}.bigsmart.cc` and `play.bigsmart.cc`.
+ */
+export const CLOUD_COOKIE_NAMES = {
+  session: "__Host-pm_session",
+  oauthState: "__Host-pm_oauth_state",
+} as const;
+
+export const CLOUD_UPLOAD_HEADERS = {
+  sha256: "x-pm-sha256",
+  contentLength: "x-pm-content-length",
+} as const;
+
+const MIB = 1024 * 1024;
+const GIB = 1024 * MIB;
+
+export const CLOUD_LIMITS = {
+  maxTotalBytes: 30 * MIB,
+  maxSingleFileBytes: 15 * MIB,
+  maxFilesPerRelease: 64,
+  maxCoverBytes: 2 * MIB,
+  minCoverWidth: 160,
+  minCoverHeight: 90,
+  maxCoverWidth: 2560,
+  maxCoverHeight: 2560,
+  minTitleLength: 1,
+  maxTitleLength: 80,
+  maxDescriptionLength: 500,
+  maxTagsPerRelease: 6,
+  minTagLength: 1,
+  maxTagLength: 24,
+  maxReportDetailsLength: 1000,
+  maxModerationReasonLength: 500,
+  maxPathLength: 240,
+  maxPathDepth: 8,
+  minReleaseIdLength: 12,
+  maxReleaseIdLength: 32,
+  defaultFeedPageSize: 24,
+  maxFeedPageSize: 48,
+  maxSearchQueryLength: 80,
+  maxDisplayNameLength: 48,
+  emailOtpLength: 6,
+  emailOtpTtlSeconds: 600,
+  emailOtpMaxAttempts: 5,
+  emailOtpResendCooldownSeconds: 60,
+  desktopAuthCodeTtlSeconds: 120,
+  webSessionTtlSeconds: 60 * 60 * 24 * 14,
+  desktopSessionTtlSeconds: 60 * 60 * 24 * 30,
+  stagingUploadTtlSeconds: 1800,
+  immutableAssetCacheMaxAgeSeconds: 31_536_000,
+  feedSnapshotCacheMaxAgeSeconds: 60,
+} as const;
+
+export const CLOUD_DEFAULT_QUOTAS = {
+  dailyPublishesPerAccount: 10,
+  activeReleasesPerAccount: 50,
+  dailyUploadBytesPerAccount: 150 * MIB,
+  totalStorageBytesPerAccount: 500 * MIB,
+  dailyPublishesPerIp: 20,
+  globalDailyPublishes: 500,
+  globalDailyUploadBytes: 5 * GIB,
+  otpRequestsPerEmailPerHour: 5,
+  otpRequestsPerIpPerHour: 15,
+  reportsPerIpPerHour: 10,
+  autoHideUniqueReportThreshold: 3,
+  highConfidenceAutoHideThreshold: 1,
+} as const;

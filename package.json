@@ -17,7 +17,7 @@
     "dev:ui": "pnpm --filter @pressmake/desktop dev:ui",
     "typecheck": "pnpm -r --if-present typecheck",
     "test": "vitest run && node --test scripts/dev-check.test.mjs evals/generation/run-measurement.test.mjs",
-    "test:unit": "vitest run apps/ packages/protocol/ packages/game-sdk/ packages/three-runtime/ packages/core/ packages/agent/ packages/engines/ --exclude \"packages/engines/wave3-template-projections.test.ts\" && node --test scripts/dev-check.test.mjs evals/generation/run-measurement.test.mjs",
+    "test:unit": "vitest run apps/ packages/cloud-contract/ packages/protocol/ packages/game-sdk/ packages/three-runtime/ packages/core/ packages/agent/ packages/engines/ --exclude \"packages/engines/wave3-template-projections.test.ts\" && node --test scripts/dev-check.test.mjs evals/generation/run-measurement.test.mjs",
     "test:ci:host-core": "vitest run packages/studio-host/ --exclude \"packages/studio-host/src/m9-templates.test.ts\" --exclude \"packages/studio-host/src/m9-toy-warehouse-night-race.test.ts\" --exclude \"packages/studio-host/src/session/phase1-e2e-real.test.ts\" --exclude \"packages/studio-host/src/curated-3d-art-recipe.test.ts\"",
     "test:ci:host-templates": "vitest run packages/studio-host/src/m9-templates.test.ts",
     "test:ci:host-warehouse": "vitest run packages/studio-host/src/m9-toy-warehouse-night-race.test.ts packages/studio-host/src/session/phase1-e2e-real.test.ts packages/studio-host/src/curated-3d-art-recipe.test.ts",

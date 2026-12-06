@@ -1,0 +1,1031 @@
+/**
+ * PressMake Cloud Phase 1 HTTP API routes, request/response contracts, and pure runtime validators.
+ */
+
+import {
+  CLOUD_CONTRACT_VERSION,
+  CLOUD_FEED_SORT_VALUES,
+  CLOUD_LIMITS,
+  CLOUD_PHASE1_SUPPORTED_ENGINES,
+  CLOUD_REPORT_REASONS,
+  CLOUD_VISIBILITY_VALUES,
+  type CloudAuthProvider,
+  type CloudFeedSort,
+  type CloudModerationAction,
+  type CloudReleaseStatus,
+  type CloudReportReason,
+  type CloudSupportedEngineId,
+  type CloudSupportedServingProfile,
+  type CloudVisibility,
+} from "./constants.js";
+import { validationFail, validationOk, type ValidationResult } from "./errors.js";
+import {
+  CLOUD_COVER_MIME_TO_EXTENSION,
+  isValidSha256Hex,
+  validatePublishManifest,
+  validateSafeRelativeArtifactPath,
+  type CloudCoverExtension,
+  type CloudCoverMimeType,
+  type CloudPublishManifest,
+  type ManifestValidationLimits,
+} from "./manifest-security.js";
+import { isValidReleaseId, type GameIframeAttributes } from "./origin-policy.js";
+
+const EMAIL_RE = /^[^\s@]{1,64}@[^\s@]{1,253}\.[^\s@]{2,63}$/;
+const OTP_CODE_RE = /^\d{6}$/;
+const PKCE_VERIFIER_RE = /^[A-Za-z0-9._~-]{43,128}$/;
+const PKCE_CHALLENGE_RE = /^[A-Za-z0-9_-]{43,128}$/;
+const OPAQUE_TOKEN_RE = /^[A-Za-z0-9._~-]{16,256}$/;
+const CONTROL_CHAR_RE = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/;
+const TAG_RE = /^[\p{L}\p{N}][\p{L}\p{N}\s_-]{0,23}$/u;
+const PROJECT_KEY_RE = /^[a-zA-Z0-9._-]{1,128}$/;
+
+export const CLOUD_API_ROUTES = {
+  health: "/api/v1/health",
+  authMe: "/api/v1/auth/me",
+  authLogout: "/api/v1/auth/logout",
+  authGithubStart: "/api/v1/auth/github/start",
+  authGithubCallback: "/api/v1/auth/github/callback",
+  authEmailRequestOtp: "/api/v1/auth/email/request-otp",
+  authEmailVerifyOtp: "/api/v1/auth/email/verify-otp",
+  authDesktopExchange: "/api/v1/auth/desktop/exchange",
+  publishSessions: "/api/v1/publish/sessions",
+  publishSessionFile: (sessionId: string, relPath: string): string =>
+    `/api/v1/publish/sessions/${encodeURIComponent(sessionId)}/files/${relPath}`,
+  publishSessionCover: (sessionId: string): string =>
+    `/api/v1/publish/sessions/${encodeURIComponent(sessionId)}/cover`,
+  publishSessionCommit: (sessionId: string): string =>
+    `/api/v1/publish/sessions/${encodeURIComponent(sessionId)}/commit`,
+  publishSessionAbort: (sessionId: string): string =>
+    `/api/v1/publish/sessions/${encodeURIComponent(sessionId)}`,
+  feed: "/api/v1/feed",
+  feedSnapshot: "/cdn/feed/snapshot.json",
+  releaseDetail: (releaseId: string): string => `/api/v1/releases/${encodeURIComponent(releaseId)}`,
+  releaseReport: (releaseId: string): string =>
+    `/api/v1/releases/${encodeURIComponent(releaseId)}/reports`,
+  myReleases: "/api/v1/me/releases",
+  adminReports: "/api/v1/admin/reports",
+  adminTakedownRelease: (releaseId: string): string =>
+    `/api/v1/admin/releases/${encodeURIComponent(releaseId)}/takedown`,
+  adminRestoreRelease: (releaseId: string): string =>
+    `/api/v1/admin/releases/${encodeURIComponent(releaseId)}/restore`,
+  adminAuditLogs: "/api/v1/admin/audit-logs",
+
+  // Portal HTML & static routes
+  portalHome: "/",
+  portalDesktopAuth: "/auth/desktop",
+  portalPlay: (releaseId: string): string => `/g/${encodeURIComponent(releaseId)}`,
+  portalCover: (releaseId: string, ext: CloudCoverExtension): string =>
+    `/cdn/covers/${encodeURIComponent(releaseId)}.${ext}`,
+} as const;
+
+// ============================================================================
+// Health & Discovery
+// ============================================================================
+
+export interface CloudHealthResponse {
+  readonly contractVersion: typeof CLOUD_CONTRACT_VERSION;
+  readonly portalOrigin: string;
+  readonly sandboxHostPattern: string;
+  readonly features: {
+    readonly githubOAuth: boolean;
+    readonly emailOtp: boolean;
+    readonly turnstileRequired: boolean;
+  };
+  readonly limits: {
+    readonly maxTotalBytes: number;
+    readonly maxSingleFileBytes: number;
+    readonly maxFilesPerRelease: number;
+    readonly maxCoverBytes: number;
+  };
+}
+
+// ============================================================================
+// Auth & Session Contracts
+// ============================================================================
+
+export type CloudAuthIntent = "web" | "desktop";
+
+export interface CloudUserProfile {
+  readonly id: string;
+  readonly handle: string;
+  readonly displayName: string;
+  readonly avatarUrl?: string;
+  readonly providers: readonly CloudAuthProvider[];
+  readonly isAdmin: boolean;
+  readonly createdAt: string;
+}
+
+export interface CloudAccountQuotaSnapshot {
+  readonly dailyPublishesUsed: number;
+  readonly dailyPublishesLimit: number;
+  readonly activeReleasesUsed: number;
+  readonly activeReleasesLimit: number;
+  readonly dailyUploadBytesUsed: number;
+  readonly dailyUploadBytesLimit: number;
+  readonly totalStorageBytesUsed: number;
+  readonly totalStorageBytesLimit: number;
+}
+
+export type CloudAuthMeResponse =
+  | {
+      readonly authenticated: true;
+      readonly user: CloudUserProfile;
+      readonly quotas: CloudAccountQuotaSnapshot;
+      readonly expiresAt: string;
+    }
+  | {
+      readonly authenticated: false;
+      readonly user: null;
+    };
+
+export interface CloudEmailOtpRequest {
+  readonly email: string;
+  readonly turnstileToken: string;
+  readonly intent: CloudAuthIntent;
+  readonly desktopState?: string;
+  readonly codeChallenge?: string;
+  readonly desktopCallbackPort?: number;
+}
+
+export interface CloudEmailOtpRequestResponse {
+  readonly sent: true;
+  readonly cooldownSeconds: number;
+  readonly expiresInSeconds: number;
+}
+
+export interface CloudEmailOtpVerifyRequest {
+  readonly email: string;
+  readonly code: string;
+  readonly intent: CloudAuthIntent;
+  readonly desktopState?: string;
+  readonly codeChallenge?: string;
+  readonly desktopCallbackPort?: number;
+}
+
+export interface CloudEmailOtpVerifyResponse {
+  readonly user: CloudUserProfile;
+  readonly expiresAt: string;
+  /** Present only when `intent === "desktop"`; short-lived single-use code for `/auth/desktop/exchange`. */
+  readonly desktopAuthCode?: string;
+  readonly desktopState?: string;
+  readonly desktopRedirectUrl?: string;
+}
+
+export interface CloudDesktopExchangeRequest {
+  readonly code: string;
+  readonly codeVerifier: string;
+}
+
+export interface CloudDesktopExchangeResponse {
+  readonly accessToken: string;
+  readonly tokenType: "Bearer";
+  readonly expiresAt: string;
+  readonly user: CloudUserProfile;
+  readonly quotas: CloudAccountQuotaSnapshot;
+}
+
+export interface CloudLogoutResponse {
+  readonly loggedOut: true;
+}
+
+// ============================================================================
+// Publish, Staging & Release Contracts
+// ============================================================================
+
+export interface CloudReleaseMetadataInput {
+  readonly title: string;
+  readonly description: string;
+  readonly tags: readonly string[];
+  readonly visibility: CloudVisibility;
+  readonly parentReleaseId?: string;
+  readonly projectKey?: string;
+  readonly revisionNumber?: number;
+}
+
+export interface CloudCoverDeclaration {
+  readonly bytes: number;
+  readonly sha256Hex: string;
+  readonly contentType: CloudCoverMimeType;
+}
+
+export interface CloudCreatePublishSessionRequest {
+  readonly manifest: CloudPublishManifest;
+  readonly metadata: CloudReleaseMetadataInput;
+  readonly cover?: CloudCoverDeclaration;
+}
+
+export interface CloudPlannedFileUpload {
+  readonly path: string;
+  readonly bytes: number;
+  readonly sha256Hex: string;
+  readonly contentType: string;
+  readonly method: "PUT";
+  readonly uploadUrl: string;
+}
+
+export interface CloudPlannedCoverUpload {
+  readonly bytes: number;
+  readonly sha256Hex: string;
+  readonly contentType: CloudCoverMimeType;
+  readonly method: "PUT";
+  readonly uploadUrl: string;
+}
+
+export interface CloudCreatePublishSessionResponse {
+  readonly sessionId: string;
+  readonly releaseId: string;
+  readonly expiresAt: string;
+  readonly uploadFiles: readonly CloudPlannedFileUpload[];
+  readonly coverUpload?: CloudPlannedCoverUpload;
+  readonly commitUrl: string;
+  readonly abortUrl: string;
+}
+
+export interface CloudUploadFileReceipt {
+  readonly path: string;
+  readonly bytes: number;
+  readonly sha256Hex: string;
+  readonly uploaded: true;
+  readonly uploadedCount: number;
+  readonly totalCount: number;
+}
+
+export interface CloudUploadCoverReceipt {
+  readonly bytes: number;
+  readonly sha256Hex: string;
+  readonly mimeType: CloudCoverMimeType;
+  readonly extension: CloudCoverExtension;
+  readonly width: number;
+  readonly height: number;
+  readonly uploaded: true;
+}
+
+export interface CloudCommitPublishSessionRequest {
+  readonly turnstileToken?: string;
+}
+
+export interface CloudReleaseAuthorSummary {
+  readonly id: string;
+  readonly handle: string;
+  readonly displayName: string;
+  readonly avatarUrl?: string;
+}
+
+export interface CloudPublishedRelease {
+  readonly releaseId: string;
+  readonly title: string;
+  readonly description: string;
+  readonly tags: readonly string[];
+  readonly engineId: CloudSupportedEngineId;
+  readonly servingProfile: CloudSupportedServingProfile;
+  readonly visibility: CloudVisibility;
+  readonly status: CloudReleaseStatus;
+  readonly entry: string;
+  readonly totalBytes: number;
+  readonly fileCount: number;
+  readonly artifactDigestHex: string;
+  readonly requiresWasmEval: boolean;
+  readonly playUrl: string;
+  readonly sandboxOrigin: string;
+  readonly coverUrl?: string;
+  readonly parentReleaseId?: string;
+  readonly projectKey?: string;
+  readonly revisionNumber?: number;
+  readonly author: CloudReleaseAuthorSummary;
+  readonly publishedAt: string;
+  readonly updatedAt: string;
+}
+
+export interface CloudUpdateReleaseRequest {
+  readonly visibility?: CloudVisibility;
+  readonly title?: string;
+  readonly description?: string;
+  readonly tags?: readonly string[];
+}
+
+export interface CloudUnpublishReleaseResponse {
+  readonly releaseId: string;
+  readonly status: "unpublished_by_author";
+  readonly cachePurged: boolean;
+}
+
+// ============================================================================
+// Community Feed & Release Playback
+// ============================================================================
+
+export interface CloudCommunityReleaseCard {
+  readonly releaseId: string;
+  readonly title: string;
+  readonly description: string;
+  readonly tags: readonly string[];
+  readonly engineId: CloudSupportedEngineId;
+  readonly playUrl: string;
+  readonly coverUrl?: string;
+  readonly totalBytes: number;
+  readonly author: CloudReleaseAuthorSummary;
+  readonly publishedAt: string;
+}
+
+export interface CloudFeedQuery {
+  readonly cursor?: string;
+  readonly limit: number;
+  readonly engineId?: CloudSupportedEngineId;
+  readonly tag?: string;
+  readonly q?: string;
+  readonly sort: CloudFeedSort;
+}
+
+export interface CloudFeedResponse {
+  readonly items: readonly CloudCommunityReleaseCard[];
+  readonly nextCursor: string | null;
+  readonly generatedAt: string;
+  readonly source: "snapshot" | "d1";
+}
+
+export interface CloudCommunityFeedSnapshot {
+  readonly schemaVersion: 1;
+  readonly generatedAt: string;
+  readonly portalOrigin: string;
+  readonly items: readonly CloudCommunityReleaseCard[];
+  readonly nextCursor: string | null;
+}
+
+export type CloudReleasePlayResponse =
+  | {
+      readonly available: true;
+      readonly release: CloudPublishedRelease;
+      readonly iframe: GameIframeAttributes;
+      readonly noindex: boolean;
+      readonly reportEndpoint: string;
+    }
+  | {
+      readonly available: false;
+      readonly releaseId: string;
+      readonly status: Exclude<CloudReleaseStatus, "active">;
+      readonly message: string;
+    };
+
+export interface CloudMyReleasesResponse {
+  readonly items: readonly CloudPublishedRelease[];
+  readonly nextCursor: string | null;
+}
+
+// ============================================================================
+// Reports & Moderation Contracts
+// ============================================================================
+
+export interface CloudCreateReportRequest {
+  readonly reason: CloudReportReason;
+  readonly details: string;
+  readonly turnstileToken: string;
+}
+
+export interface CloudCreateReportResponse {
+  readonly reportId: string;
+  readonly releaseId: string;
+  readonly accepted: true;
+  readonly autoHidden: boolean;
+}
+
+export interface CloudReportRecord {
+  readonly reportId: string;
+  readonly releaseId: string;
+  readonly reason: CloudReportReason;
+  readonly details: string;
+  readonly status: "open" | "resolved" | "dismissed";
+  readonly reporterType: "user" | "anonymous";
+  readonly createdAt: string;
+}
+
+export interface CloudAdminReportsResponse {
+  readonly items: readonly CloudReportRecord[];
+  readonly nextCursor: string | null;
+}
+
+export interface CloudAdminTakedownRequest {
+  readonly reason: string;
+  readonly purgeAssets: boolean;
+  readonly suspendAuthor: boolean;
+}
+
+export interface CloudAdminTakedownResponse {
+  readonly releaseId: string;
+  readonly status: "taken_down";
+  readonly assetsPurged: boolean;
+  readonly cachePurged: boolean;
+  readonly authorSuspended: boolean;
+  readonly auditLogId: string;
+}
+
+export interface CloudAdminRestoreRequest {
+  readonly reason: string;
+}
+
+export interface CloudAdminRestoreResponse {
+  readonly releaseId: string;
+  readonly status: "active";
+  readonly auditLogId: string;
+}
+
+export interface CloudModerationAuditLogEntry {
+  readonly auditLogId: string;
+  readonly action: CloudModerationAction;
+  readonly targetReleaseId?: string;
+  readonly targetUserId?: string;
+  readonly actorId: string;
+  readonly actorRole: "system" | "admin" | "author";
+  readonly reason: string;
+  readonly metadata?: Readonly<Record<string, unknown>>;
+  readonly createdAt: string;
+}
+
+export interface CloudAdminAuditLogsResponse {
+  readonly items: readonly CloudModerationAuditLogEntry[];
+  readonly nextCursor: string | null;
+}
+
+// ============================================================================
+// Pure Runtime Validators (Zero External Dependencies)
+// ============================================================================
+
+function asPlainRecord(raw: unknown): Record<string, unknown> | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  return raw as Record<string, unknown>;
+}
+
+export function isValidEmailAddress(value: unknown): value is string {
+  if (typeof value !== "string") return false;
+  const trimmed = value.trim().toLowerCase();
+  return trimmed.length >= 5 && trimmed.length <= 254 && EMAIL_RE.test(trimmed);
+}
+
+export function isValidPkceChallenge(value: unknown): value is string {
+  return typeof value === "string" && PKCE_CHALLENGE_RE.test(value);
+}
+
+export function isValidPkceVerifier(value: unknown): value is string {
+  return typeof value === "string" && PKCE_VERIFIER_RE.test(value);
+}
+
+export function isValidLoopbackCallbackPort(port: unknown): port is number {
+  return typeof port === "number" && Number.isInteger(port) && port >= 1024 && port <= 65535;
+}
+
+function validateDesktopAuthParams(
+  obj: Record<string, unknown>,
+  intent: CloudAuthIntent,
+): ValidationResult<{
+  readonly desktopState?: string;
+  readonly codeChallenge?: string;
+  readonly desktopCallbackPort?: number;
+}> {
+  if (intent === "web") {
+    return validationOk({});
+  }
+  const desktopState = obj.desktopState;
+  if (typeof desktopState !== "string" || !OPAQUE_TOKEN_RE.test(desktopState)) {
+    return validationFail(
+      "INVALID_REQUEST",
+      "desktopState must be a 16-256 char URL-safe opaque token for desktop login",
+    );
+  }
+  const codeChallenge = obj.codeChallenge;
+  if (!isValidPkceChallenge(codeChallenge)) {
+    return validationFail(
+      "INVALID_REQUEST",
+      "codeChallenge must be a valid PKCE S256 challenge (43-128 base64url chars) for desktop login",
+    );
+  }
+  let desktopCallbackPort: number | undefined;
+  if (obj.desktopCallbackPort !== undefined) {
+    if (!isValidLoopbackCallbackPort(obj.desktopCallbackPort)) {
+      return validationFail("INVALID_REQUEST", "desktopCallbackPort must be an integer in 1024..65535");
+    }
+    desktopCallbackPort = obj.desktopCallbackPort;
+  }
+  return validationOk({
+    desktopState,
+    codeChallenge,
+    ...(desktopCallbackPort !== undefined ? { desktopCallbackPort } : {}),
+  });
+}
+
+export function validateEmailOtpRequest(raw: unknown): ValidationResult<CloudEmailOtpRequest> {
+  const obj = asPlainRecord(raw);
+  if (!obj) return validationFail("INVALID_REQUEST", "Request body must be a JSON object");
+
+  if (!isValidEmailAddress(obj.email)) {
+    return validationFail("INVALID_REQUEST", "A valid email address is required");
+  }
+  const email = obj.email.trim().toLowerCase();
+
+  if (typeof obj.turnstileToken !== "string" || obj.turnstileToken.trim().length < 8) {
+    return validationFail("TURNSTILE_REQUIRED", "A valid Turnstile verification token is required");
+  }
+  const turnstileToken = obj.turnstileToken.trim();
+
+  const intentRaw = obj.intent ?? "web";
+  if (intentRaw !== "web" && intentRaw !== "desktop") {
+    return validationFail("INVALID_REQUEST", 'intent must be "web" or "desktop"');
+  }
+  const desktop = validateDesktopAuthParams(obj, intentRaw);
+  if (!desktop.ok) return desktop;
+
+  return validationOk({
+    email,
+    turnstileToken,
+    intent: intentRaw,
+    ...desktop.value,
+  });
+}
+
+export function validateEmailOtpVerifyRequest(
+  raw: unknown,
+): ValidationResult<CloudEmailOtpVerifyRequest> {
+  const obj = asPlainRecord(raw);
+  if (!obj) return validationFail("INVALID_REQUEST", "Request body must be a JSON object");
+
+  if (!isValidEmailAddress(obj.email)) {
+    return validationFail("INVALID_REQUEST", "A valid email address is required");
+  }
+  const email = obj.email.trim().toLowerCase();
+
+  if (typeof obj.code !== "string" || !OTP_CODE_RE.test(obj.code.trim())) {
+    return validationFail("OTP_INVALID", "Verification code must be a 6-digit number");
+  }
+  const code = obj.code.trim();
+
+  const intentRaw = obj.intent ?? "web";
+  if (intentRaw !== "web" && intentRaw !== "desktop") {
+    return validationFail("INVALID_REQUEST", 'intent must be "web" or "desktop"');
+  }
+  const desktop = validateDesktopAuthParams(obj, intentRaw);
+  if (!desktop.ok) return desktop;
+
+  return validationOk({
+    email,
+    code,
+    intent: intentRaw,
+    ...desktop.value,
+  });
+}
+
+export function validateDesktopExchangeRequest(
+  raw: unknown,
+): ValidationResult<CloudDesktopExchangeRequest> {
+  const obj = asPlainRecord(raw);
+  if (!obj) return validationFail("INVALID_REQUEST", "Request body must be a JSON object");
+
+  if (typeof obj.code !== "string" || !OPAQUE_TOKEN_RE.test(obj.code.trim())) {
+    return validationFail("AUTH_CODE_INVALID", "Desktop authorization code is invalid");
+  }
+  if (!isValidPkceVerifier(obj.codeVerifier)) {
+    return validationFail("AUTH_CODE_INVALID", "PKCE codeVerifier is invalid");
+  }
+  return validationOk({
+    code: obj.code.trim(),
+    codeVerifier: obj.codeVerifier,
+  });
+}
+
+function validateTitleField(raw: unknown): ValidationResult<string> {
+  if (typeof raw !== "string") {
+    return validationFail("INVALID_REQUEST", "Title must be a string");
+  }
+  const trimmed = raw.trim();
+  if (trimmed.length < CLOUD_LIMITS.minTitleLength || trimmed.length > CLOUD_LIMITS.maxTitleLength) {
+    return validationFail(
+      "INVALID_REQUEST",
+      `Title must be ${CLOUD_LIMITS.minTitleLength}-${CLOUD_LIMITS.maxTitleLength} characters`,
+    );
+  }
+  if (CONTROL_CHAR_RE.test(trimmed)) {
+    return validationFail("INVALID_REQUEST", "Title contains forbidden control characters");
+  }
+  return validationOk(trimmed);
+}
+
+function validateDescriptionField(raw: unknown): ValidationResult<string> {
+  if (raw === undefined || raw === null) return validationOk("");
+  if (typeof raw !== "string") {
+    return validationFail("INVALID_REQUEST", "Description must be a string");
+  }
+  const trimmed = raw.trim();
+  if (trimmed.length > CLOUD_LIMITS.maxDescriptionLength) {
+    return validationFail(
+      "INVALID_REQUEST",
+      `Description cannot exceed ${CLOUD_LIMITS.maxDescriptionLength} characters`,
+    );
+  }
+  if (CONTROL_CHAR_RE.test(trimmed)) {
+    return validationFail("INVALID_REQUEST", "Description contains forbidden control characters");
+  }
+  return validationOk(trimmed);
+}
+
+function validateTagsField(raw: unknown): ValidationResult<readonly string[]> {
+  if (raw === undefined || raw === null) return validationOk([]);
+  if (!Array.isArray(raw)) {
+    return validationFail("INVALID_REQUEST", "Tags must be an array of strings");
+  }
+  if (raw.length > CLOUD_LIMITS.maxTagsPerRelease) {
+    return validationFail(
+      "INVALID_REQUEST",
+      `At most ${CLOUD_LIMITS.maxTagsPerRelease} tags are allowed`,
+    );
+  }
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (typeof item !== "string") {
+      return validationFail("INVALID_REQUEST", "Each tag must be a string");
+    }
+    const normalized = item.trim().replace(/\s+/g, " ");
+    if (
+      normalized.length < CLOUD_LIMITS.minTagLength ||
+      normalized.length > CLOUD_LIMITS.maxTagLength ||
+      !TAG_RE.test(normalized)
+    ) {
+      return validationFail(
+        "INVALID_REQUEST",
+        `Invalid tag "${item}": use 1-${CLOUD_LIMITS.maxTagLength} letters, numbers, spaces, hyphens, or underscores`,
+      );
+    }
+    const dedupeKey = normalized.toLowerCase();
+    if (!seen.has(dedupeKey)) {
+      seen.add(dedupeKey);
+      out.push(normalized);
+    }
+  }
+  return validationOk(out);
+}
+
+function validateVisibilityField(raw: unknown): ValidationResult<CloudVisibility> {
+  if (typeof raw !== "string" || !(CLOUD_VISIBILITY_VALUES as readonly string[]).includes(raw)) {
+    return validationFail("INVALID_REQUEST", 'visibility must be "unlisted" or "public"');
+  }
+  return validationOk(raw as CloudVisibility);
+}
+
+export function validateReleaseMetadataInput(
+  raw: unknown,
+): ValidationResult<CloudReleaseMetadataInput> {
+  const obj = asPlainRecord(raw);
+  if (!obj) return validationFail("INVALID_REQUEST", "Release metadata must be a JSON object");
+
+  const title = validateTitleField(obj.title);
+  if (!title.ok) return title;
+
+  const description = validateDescriptionField(obj.description);
+  if (!description.ok) return description;
+
+  const tags = validateTagsField(obj.tags);
+  if (!tags.ok) return tags;
+
+  const visibility = validateVisibilityField(obj.visibility ?? "unlisted");
+  if (!visibility.ok) return visibility;
+
+  let parentReleaseId: string | undefined;
+  if (obj.parentReleaseId !== undefined) {
+    if (typeof obj.parentReleaseId !== "string" || !isValidReleaseId(obj.parentReleaseId)) {
+      return validationFail("INVALID_REQUEST", "parentReleaseId is not a valid releaseId");
+    }
+    parentReleaseId = obj.parentReleaseId;
+  }
+
+  let projectKey: string | undefined;
+  if (obj.projectKey !== undefined) {
+    if (typeof obj.projectKey !== "string" || !PROJECT_KEY_RE.test(obj.projectKey)) {
+      return validationFail("INVALID_REQUEST", "projectKey must be 1-128 safe identifier characters");
+    }
+    projectKey = obj.projectKey;
+  }
+
+  let revisionNumber: number | undefined;
+  if (obj.revisionNumber !== undefined) {
+    if (
+      typeof obj.revisionNumber !== "number" ||
+      !Number.isInteger(obj.revisionNumber) ||
+      obj.revisionNumber <= 0
+    ) {
+      return validationFail("INVALID_REQUEST", "revisionNumber must be a positive integer");
+    }
+    revisionNumber = obj.revisionNumber;
+  }
+
+  return validationOk({
+    title: title.value,
+    description: description.value,
+    tags: tags.value,
+    visibility: visibility.value,
+    ...(parentReleaseId !== undefined ? { parentReleaseId } : {}),
+    ...(projectKey !== undefined ? { projectKey } : {}),
+    ...(revisionNumber !== undefined ? { revisionNumber } : {}),
+  });
+}
+
+function validateCoverDeclaration(raw: unknown): ValidationResult<CloudCoverDeclaration> {
+  const obj = asPlainRecord(raw);
+  if (!obj) return validationFail("COVER_INVALID", "Cover declaration must be an object");
+
+  if (
+    typeof obj.bytes !== "number" ||
+    !Number.isSafeInteger(obj.bytes) ||
+    obj.bytes <= 0 ||
+    obj.bytes > CLOUD_LIMITS.maxCoverBytes
+  ) {
+    return validationFail(
+      "COVER_INVALID",
+      `Cover byte length must be within 1..${CLOUD_LIMITS.maxCoverBytes}`,
+    );
+  }
+  if (!isValidSha256Hex(obj.sha256Hex)) {
+    return validationFail("COVER_INVALID", "Cover sha256Hex must be a 64-character lowercase SHA-256 hex digest");
+  }
+  if (typeof obj.contentType !== "string" || !(obj.contentType in CLOUD_COVER_MIME_TO_EXTENSION)) {
+    return validationFail(
+      "COVER_INVALID",
+      "Cover contentType must be one of image/png, image/jpeg, or image/webp",
+    );
+  }
+  return validationOk({
+    bytes: obj.bytes,
+    sha256Hex: obj.sha256Hex,
+    contentType: obj.contentType as CloudCoverMimeType,
+  });
+}
+
+export function validateCreatePublishSessionRequest(
+  raw: unknown,
+  limits?: ManifestValidationLimits,
+): ValidationResult<CloudCreatePublishSessionRequest> {
+  const obj = asPlainRecord(raw);
+  if (!obj) return validationFail("INVALID_REQUEST", "Publish session request must be a JSON object");
+
+  const manifest = validatePublishManifest(obj.manifest, limits);
+  if (!manifest.ok) return manifest;
+
+  const metadata = validateReleaseMetadataInput(obj.metadata);
+  if (!metadata.ok) return metadata;
+
+  let cover: CloudCoverDeclaration | undefined;
+  if (obj.cover !== undefined) {
+    const coverCheck = validateCoverDeclaration(obj.cover);
+    if (!coverCheck.ok) return coverCheck;
+    cover = coverCheck.value;
+  }
+
+  return validationOk({
+    manifest: manifest.value,
+    metadata: metadata.value,
+    ...(cover !== undefined ? { cover } : {}),
+  });
+}
+
+export function validateCommitPublishSessionRequest(
+  raw: unknown,
+): ValidationResult<CloudCommitPublishSessionRequest> {
+  if (raw === undefined || raw === null) return validationOk({});
+  const obj = asPlainRecord(raw);
+  if (!obj) return validationFail("INVALID_REQUEST", "Commit body must be a JSON object");
+  if (obj.turnstileToken !== undefined) {
+    if (typeof obj.turnstileToken !== "string" || obj.turnstileToken.trim().length < 8) {
+      return validationFail("TURNSTILE_REQUIRED", "Invalid Turnstile token");
+    }
+    return validationOk({ turnstileToken: obj.turnstileToken.trim() });
+  }
+  return validationOk({});
+}
+
+export function validateUpdateReleaseRequest(
+  raw: unknown,
+): ValidationResult<CloudUpdateReleaseRequest> {
+  const obj = asPlainRecord(raw);
+  if (!obj) return validationFail("INVALID_REQUEST", "Update body must be a JSON object");
+
+  // Guard immutability explicitly if a caller attempts to mutate release artifacts.
+  for (const forbidden of ["files", "manifest", "artifactDigestHex", "releaseId", "entry", "engineId"]) {
+    if (Object.prototype.hasOwnProperty.call(obj, forbidden)) {
+      return validationFail(
+        "RELEASE_IMMUTABLE",
+        `Release artifact field "${forbidden}" is immutable; publish a new release version instead`,
+      );
+    }
+  }
+
+  let visibility: CloudVisibility | undefined;
+  if (obj.visibility !== undefined) {
+    const res = validateVisibilityField(obj.visibility);
+    if (!res.ok) return res;
+    visibility = res.value;
+  }
+
+  let title: string | undefined;
+  if (obj.title !== undefined) {
+    const res = validateTitleField(obj.title);
+    if (!res.ok) return res;
+    title = res.value;
+  }
+
+  let description: string | undefined;
+  if (obj.description !== undefined) {
+    const res = validateDescriptionField(obj.description);
+    if (!res.ok) return res;
+    description = res.value;
+  }
+
+  let tags: readonly string[] | undefined;
+  if (obj.tags !== undefined) {
+    const res = validateTagsField(obj.tags);
+    if (!res.ok) return res;
+    tags = res.value;
+  }
+
+  if (
+    visibility === undefined &&
+    title === undefined &&
+    description === undefined &&
+    tags === undefined
+  ) {
+    return validationFail(
+      "INVALID_REQUEST",
+      "At least one mutable metadata field (visibility, title, description, tags) must be provided",
+    );
+  }
+
+  return validationOk({
+    ...(visibility !== undefined ? { visibility } : {}),
+    ...(title !== undefined ? { title } : {}),
+    ...(description !== undefined ? { description } : {}),
+    ...(tags !== undefined ? { tags } : {}),
+  });
+}
+
+export function validateFeedQuery(
+  raw: Readonly<Record<string, string | number | undefined>>,
+): ValidationResult<CloudFeedQuery> {
+  let limit: number = CLOUD_LIMITS.defaultFeedPageSize;
+  if (raw.limit !== undefined && raw.limit !== "") {
+    const num = typeof raw.limit === "number" ? raw.limit : Number(raw.limit);
+    if (!Number.isInteger(num) || num < 1 || num > CLOUD_LIMITS.maxFeedPageSize) {
+      return validationFail(
+        "INVALID_REQUEST",
+        `limit must be an integer between 1 and ${CLOUD_LIMITS.maxFeedPageSize}`,
+      );
+    }
+    limit = num;
+  }
+
+  let cursor: string | undefined;
+  if (raw.cursor !== undefined && raw.cursor !== "") {
+    const str = String(raw.cursor).trim();
+    if (str.length > 256 || CONTROL_CHAR_RE.test(str)) {
+      return validationFail("INVALID_REQUEST", "Invalid pagination cursor");
+    }
+    cursor = str;
+  }
+
+  let engineId: CloudSupportedEngineId | undefined;
+  if (raw.engine !== undefined && raw.engine !== "") {
+    const eng = String(raw.engine).trim();
+    if (!(CLOUD_PHASE1_SUPPORTED_ENGINES as readonly string[]).includes(eng)) {
+      return validationFail("UNSUPPORTED_ENGINE", `Unsupported feed engine filter "${eng}"`);
+    }
+    engineId = eng as CloudSupportedEngineId;
+  }
+
+  let tag: string | undefined;
+  if (raw.tag !== undefined && raw.tag !== "") {
+    const normalizedTag = String(raw.tag).trim();
+    if (normalizedTag.length > CLOUD_LIMITS.maxTagLength || !TAG_RE.test(normalizedTag)) {
+      return validationFail("INVALID_REQUEST", `Invalid tag filter "${normalizedTag}"`);
+    }
+    tag = normalizedTag;
+  }
+
+  let q: string | undefined;
+  if (raw.q !== undefined && raw.q !== "") {
+    const queryStr = String(raw.q).trim();
+    if (queryStr.length > CLOUD_LIMITS.maxSearchQueryLength || CONTROL_CHAR_RE.test(queryStr)) {
+      return validationFail(
+        "INVALID_REQUEST",
+        `Search query cannot exceed ${CLOUD_LIMITS.maxSearchQueryLength} characters`,
+      );
+    }
+    q = queryStr;
+  }
+
+  let sort: CloudFeedSort = "newest";
+  if (raw.sort !== undefined && raw.sort !== "") {
+    const sortStr = String(raw.sort).trim();
+    if (!(CLOUD_FEED_SORT_VALUES as readonly string[]).includes(sortStr)) {
+      return validationFail("INVALID_REQUEST", `sort must be one of ${CLOUD_FEED_SORT_VALUES.join(", ")}`);
+    }
+    sort = sortStr as CloudFeedSort;
+  }
+
+  return validationOk({
+    limit,
+    sort,
+    ...(cursor !== undefined ? { cursor } : {}),
+    ...(engineId !== undefined ? { engineId } : {}),
+    ...(tag !== undefined ? { tag } : {}),
+    ...(q !== undefined ? { q } : {}),
+  });
+}
+
+export function validateCreateReportRequest(raw: unknown): ValidationResult<CloudCreateReportRequest> {
+  const obj = asPlainRecord(raw);
+  if (!obj) return validationFail("INVALID_REQUEST", "Report request must be a JSON object");
+
+  if (
+    typeof obj.reason !== "string" ||
+    !(CLOUD_REPORT_REASONS as readonly string[]).includes(obj.reason)
+  ) {
+    return validationFail(
+      "INVALID_REQUEST",
+      `reason must be one of ${CLOUD_REPORT_REASONS.join(", ")}`,
+    );
+  }
+  const reason = obj.reason as CloudReportReason;
+
+  const detailsRaw = obj.details ?? "";
+  if (typeof detailsRaw !== "string") {
+    return validationFail("INVALID_REQUEST", "details must be a string");
+  }
+  const details = detailsRaw.trim();
+  if (details.length > CLOUD_LIMITS.maxReportDetailsLength) {
+    return validationFail(
+      "INVALID_REQUEST",
+      `details cannot exceed ${CLOUD_LIMITS.maxReportDetailsLength} characters`,
+    );
+  }
+  if (CONTROL_CHAR_RE.test(details)) {
+    return validationFail("INVALID_REQUEST", "details contains forbidden control characters");
+  }
+
+  if (typeof obj.turnstileToken !== "string" || obj.turnstileToken.trim().length < 8) {
+    return validationFail("TURNSTILE_REQUIRED", "A valid Turnstile token is required to submit a report");
+  }
+
+  return validationOk({
+    reason,
+    details,
+    turnstileToken: obj.turnstileToken.trim(),
+  });
+}
+
+export function validateAdminTakedownRequest(
+  raw: unknown,
+): ValidationResult<CloudAdminTakedownRequest> {
+  const obj = asPlainRecord(raw);
+  if (!obj) return validationFail("INVALID_REQUEST", "Takedown request must be a JSON object");
+
+  if (typeof obj.reason !== "string") {
+    return validationFail("INVALID_REQUEST", "Takedown reason is required");
+  }
+  const reason = obj.reason.trim();
+  if (reason.length < 3 || reason.length > CLOUD_LIMITS.maxModerationReasonLength) {
+    return validationFail(
+      "INVALID_REQUEST",
+      `Takedown reason must be 3-${CLOUD_LIMITS.maxModerationReasonLength} characters`,
+    );
+  }
+  if (CONTROL_CHAR_RE.test(reason)) {
+    return validationFail("INVALID_REQUEST", "Takedown reason contains forbidden control characters");
+  }
+
+  const purgeAssets = obj.purgeAssets !== undefined ? Boolean(obj.purgeAssets) : true;
+  const suspendAuthor = obj.suspendAuthor !== undefined ? Boolean(obj.suspendAuthor) : false;
+
+  return validationOk({ reason, purgeAssets, suspendAuthor });
+}
+
+export function validateAdminRestoreRequest(
+  raw: unknown,
+): ValidationResult<CloudAdminRestoreRequest> {
+  const obj = asPlainRecord(raw);
+  if (!obj) return validationFail("INVALID_REQUEST", "Restore request must be a JSON object");
+  if (typeof obj.reason !== "string") {
+    return validationFail("INVALID_REQUEST", "Restore reason is required");
+  }
+  const reason = obj.reason.trim();
+  if (reason.length < 3 || reason.length > CLOUD_LIMITS.maxModerationReasonLength) {
+    return validationFail(
+      "INVALID_REQUEST",
+      `Restore reason must be 3-${CLOUD_LIMITS.maxModerationReasonLength} characters`,
+    );
+  }
+  if (CONTROL_CHAR_RE.test(reason)) {
+    return validationFail("INVALID_REQUEST", "Restore reason contains forbidden control characters");
+  }
+  return validationOk({ reason });
+}
+
+/**
+ * Convenience validator for staging file upload route path parameters.
+ */
+export function validateStagingFileRoutePath(rawRelPath: string): ValidationResult<string> {
+  return validateSafeRelativeArtifactPath(rawRelPath);
+}
