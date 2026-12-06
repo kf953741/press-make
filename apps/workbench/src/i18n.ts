@@ -687,6 +687,19 @@ const ZH_CN_DICTIONARY = {
   "ms.noMatch": "未找到匹配的模型",
   "ms.emptyCatalog": "尚未配置可用模型，点击右上角齿轮前往设置",
   "ms.refreshingToast": "正在刷新在线与本机模型列表…",
+
+  // Wave 1A: Pure Project Left Rail & Apple Arcade Template Gallery
+  "rail.hoverActive": "当前",
+  "tpl.playNow": "▶ 立刻开玩",
+  "tpl.remixAction": "一键 Remix",
+  "tpl.blankCardTitle": "从空白开始",
+  "tpl.blankCardSub": "用一句话从零创作",
+  "tpl.blankCardAria": "从空白画布开始新游戏",
+  "tpl.filterAll": "精选推荐",
+  "tpl.filter3d": "3D 精选",
+  "tpl.filter2d": "2D 精选",
+  "tpl.filterGodot": "Godot 4",
+  "tpl.selectedAria": "已选中模板",
 } as const;
 
 export type I18nKey = keyof typeof ZH_CN_DICTIONARY;
@@ -1374,6 +1387,19 @@ const EN_US_DICTIONARY: Readonly<Record<I18nKey, string>> = {
   "ms.noMatch": "No matching models found",
   "ms.emptyCatalog": "No models configured yet — click the gear icon to open Settings",
   "ms.refreshingToast": "Refreshing online and local model lists…",
+
+  // Wave 1A: Pure Project Left Rail & Apple Arcade Template Gallery
+  "rail.hoverActive": "Active",
+  "tpl.playNow": "▶ Play Now",
+  "tpl.remixAction": "Remix",
+  "tpl.blankCardTitle": "Start from Blank",
+  "tpl.blankCardSub": "Create from a prompt",
+  "tpl.blankCardAria": "Start a new game from a blank canvas",
+  "tpl.filterAll": "Featured",
+  "tpl.filter3d": "3D",
+  "tpl.filter2d": "2D",
+  "tpl.filterGodot": "Godot 4",
+  "tpl.selectedAria": "Selected template",
 };
 
 export const I18N_DICTIONARIES: Readonly<Record<WorkbenchLocale, Readonly<Record<I18nKey, string>>>> = {

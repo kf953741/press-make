@@ -19,6 +19,7 @@ const staticFiles = [
   "cloud-community/cloud-community.css",
   "version-history/version-history-ux.css",
   "model-switcher/model-switcher.css",
+  "rail-templates-craft/rail-templates-craft.css",
 ];
 const bundleOutputs = ["app.js", "glb-webgl.js"];
 
@@ -231,6 +232,10 @@ async function copyStaticFiles(outDir, files = staticFiles) {
   const mediaSrc = path.join(srcDir, "media");
   if (existsSync(mediaSrc)) {
     await cp(mediaSrc, path.join(outDir, "media"), { recursive: true, force: true });
+  }
+  const craftCoversSrc = path.join(srcDir, "rail-templates-craft", "covers");
+  if (existsSync(craftCoversSrc)) {
+    await cp(craftCoversSrc, path.join(outDir, "media"), { recursive: true, force: true });
   }
 }
 
