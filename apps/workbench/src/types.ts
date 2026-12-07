@@ -22,6 +22,7 @@ import type {
   FixedVersionSharePayload,
   ImageAssetGenerationOutcome,
   MediaOperationKind,
+  Model3dAssetTier,
   Model3dGenerationOutcome,
   NaturalLanguageEditResolution,
   PlaytestFeedbackCategory,
@@ -1135,6 +1136,7 @@ export interface PressMakeDesktopBridge extends Partial<PressMakeCloudDesktopBri
       | { dataBase64: string; mediaType: "image/png" | "image/jpeg" | "image/webp" }
       | { sourceFilePath: string };
     targetPolycount?: number;
+    assetTier?: Model3dAssetTier;
     assetProfile?: GlbRuntimeProfile;
     texture?: boolean;
     pbr?: boolean;

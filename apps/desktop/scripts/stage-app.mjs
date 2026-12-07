@@ -41,9 +41,97 @@ function resolveTargetEsbuildSubpkg() {
   return pkg;
 }
 
+function resolveTargetSharpPackages() {
+  const map = {
+    "darwin-arm64": { native: "@img/sharp-darwin-arm64", libvips: "@img/sharp-libvips-darwin-arm64" },
+    "darwin-x64": { native: "@img/sharp-darwin-x64", libvips: "@img/sharp-libvips-darwin-x64" },
+    "win32-x64": { native: "@img/sharp-win32-x64", libvips: null },
+    "win32-arm64": { native: "@img/sharp-win32-arm64", libvips: null },
+    "linux-x64": { native: "@img/sharp-linux-x64", libvips: "@img/sharp-libvips-linux-x64" },
+    "linux-arm64": { native: "@img/sharp-linux-arm64", libvips: "@img/sharp-libvips-linux-arm64" },
+  };
+  const target = map[`${targetPlatform}-${targetArch}`];
+  if (!target) throw new Error(`Unsupported Sharp target: ${targetPlatform}-${targetArch}`);
+  return target;
+}
+
+async function resolvePackageRootFromEntry(req, spec) {
+  let dir = path.dirname(await realpath(req.resolve(spec)));
+  while (dir !== path.dirname(dir) && !existsSync(path.join(dir, "package.json"))) {
+    dir = path.dirname(dir);
+  }
+  if (!existsSync(path.join(dir, "package.json"))) {
+    throw new Error(`Could not locate package.json for resolved specifier "${spec}"`);
+  }
+  return dir;
+}
+
 await rm(stageDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 await mkdir(path.join(stageDir, "dist"), { recursive: true });
 await mkdir(workerStageDir, { recursive: true });
+
+const stagedSharpPlugin = {
+  name: "pressmake-staged-sharp",
+  setup(build) {
+    build.onResolve({ filter: /^sharp$/ }, () => ({
+      path: "sharp",
+      namespace: "pressmake-staged-sharp",
+    }));
+    build.onLoad({ filter: /.*/, namespace: "pressmake-staged-sharp" }, () => ({
+      loader: "js",
+      contents: `
+        import { existsSync } from "node:fs";
+        import { createRequire } from "node:module";
+        import path from "node:path";
+        import { fileURLToPath } from "node:url";
+        const _req = createRequire(import.meta.url);
+        let _cached;
+        function _load() {
+          if (_cached !== undefined) return _cached;
+          const candidates = [];
+          const resPath = process.resourcesPath;
+          if (resPath) {
+            candidates.push(path.join(resPath, "pressmake-runtime", "sharp", "node_modules", "sharp"));
+          }
+          try {
+            const here = path.dirname(fileURLToPath(import.meta.url));
+            candidates.push(path.resolve(here, "../sharp/node_modules/sharp"));
+            candidates.push(path.resolve(here, "../extra-runtime/sharp/node_modules/sharp"));
+            candidates.push(path.resolve(here, "../../extra-runtime/sharp/node_modules/sharp"));
+          } catch {}
+          candidates.push("sharp");
+          for (const c of candidates) {
+            if (c !== "sharp" && !existsSync(c)) continue;
+            try {
+              const mod = _req(c);
+              const fn = typeof mod === "function" ? mod : mod?.default;
+              if (typeof fn === "function") {
+                _cached = fn;
+                return fn;
+              }
+            } catch {}
+          }
+          _cached = null;
+          return null;
+        }
+        const sharpProxy = new Proxy(
+          function sharpLazy(...args) {
+            const fn = _load();
+            if (!fn) throw new Error("sharp native module is unavailable");
+            return fn(...args);
+          },
+          {
+            get(_target, prop) {
+              const fn = _load();
+              return fn ? Reflect.get(fn, prop) : undefined;
+            },
+          },
+        );
+        export default sharpProxy;
+      `,
+    }));
+  },
+};
 
 // 1. Bundle Main (ESM) & Preload (CJS) into ASAR app, and Studio UtilityProcess Worker (ESM)
 //    into unpacked `extra-runtime/worker/` so esbuild's native binary NEVER lives inside `app.asar`!
@@ -57,6 +145,7 @@ const [mainBuild, preloadBuild, workerBuild, mcpBuild, acpRelayBuild] = await Pr
     format: "esm",
     target: "node22",
     external: ["electron", "bufferutil", "utf-8-validate"],
+    plugins: [stagedSharpPlugin],
     banner: {
       js: 'import { createRequire as __pmCreateRequire } from "node:module"; const require = __pmCreateRequire(import.meta.url);',
     },
@@ -80,6 +169,7 @@ const [mainBuild, preloadBuild, workerBuild, mcpBuild, acpRelayBuild] = await Pr
     format: "esm",
     target: "node22",
     external: ["esbuild"],
+    plugins: [stagedSharpPlugin],
     banner: {
       js: 'import { createRequire as __pmCreateRequire } from "node:module"; const require = __pmCreateRequire(import.meta.url);',
     },
@@ -93,6 +183,7 @@ const [mainBuild, preloadBuild, workerBuild, mcpBuild, acpRelayBuild] = await Pr
     format: "esm",
     target: "node22",
     external: ["esbuild"],
+    plugins: [stagedSharpPlugin],
     banner: {
       js: 'import { createRequire as __pmCreateRequire } from "node:module"; const require = __pmCreateRequire(import.meta.url);',
     },
@@ -157,14 +248,14 @@ assertAllowedMetafileBundle(
   "main.mjs",
   mainBuild,
   new Set(["electron", "bufferutil", "utf-8-validate"]),
-  { requiredInputSubstrings: ["electron-shared-verification"] },
+  { requiredInputSubstrings: ["electron-shared-verification", "glb-wasm-optimizer"] },
 );
 assertAllowedMetafileBundle("preload.cjs", preloadBuild, new Set(["electron"]));
 assertAllowedMetafileBundle(
   "studio-worker.mjs",
   workerBuild,
   new Set(["esbuild"]),
-  { requiredInputSubstrings: ["desktop-browser-transport"] },
+  { requiredInputSubstrings: ["desktop-browser-transport", "glb-wasm-optimizer"] },
 );
 assertAllowedMetafileBundle("pressmake-mcp.mjs", mcpBuild, new Set(["esbuild"]));
 assertAllowedMetafileBundle("acp-stdio-relay.mjs", acpRelayBuild, new Set());
@@ -210,6 +301,72 @@ await Promise.all([
   cp(behaviorWasm, path.join(workerStageDir, "behavior-module-quickjs.wasm")),
   cp(behaviorWasm, path.join(stageDir, "dist", "behavior-module-quickjs.wasm")),
 ]);
+
+// Ship Draco glue and WASM together. Its CommonJS factory uses __dirname while
+// initializing and must run in Node's module loader outside the ESM bundles.
+const coreRequire = createRequire(path.join(repoRoot, "packages", "core", "package.json"));
+const dracoSourceDir = await resolvePackageRootFromEntry(coreRequire, "draco3dgltf");
+const dracoStageDir = path.join(extraRuntimeDir, "draco", "node_modules", "draco3dgltf");
+await mkdir(dracoStageDir, { recursive: true });
+await Promise.all([
+  "package.json", "README.md", "draco3dgltf.js",
+  "draco_decoder_gltf_nodejs.js", "draco_decoder_gltf.wasm",
+  "draco_encoder_gltf_nodejs.js", "draco_encoder.wasm",
+].map((file) => cp(path.join(dracoSourceDir, file), path.join(dracoStageDir, file), { dereference: true })));
+const stagedDraco = createRequire(path.join(dracoStageDir, "package.json"))(dracoStageDir);
+const [dracoDecoder, dracoEncoder] = await Promise.all([
+  stagedDraco.createDecoderModule(),
+  stagedDraco.createEncoderModule(),
+]);
+if (typeof dracoDecoder.Decoder !== "function" || typeof dracoEncoder.Encoder !== "function") {
+  throw new Error("Staged Draco encoder or decoder could not initialize");
+}
+
+// Keep native Sharp and all of its dependencies in extraResources. Windows loads
+// the .node and its adjacent DLLs directly from disk, just as macOS/Linux load libvips.
+const sharpTarget = resolveTargetSharpPackages();
+const sharpStageNodeModules = path.join(extraRuntimeDir, "sharp", "node_modules");
+const sharpPkgDir = await resolvePackageRootFromEntry(coreRequire, "sharp");
+const sharpRequire = createRequire(path.join(sharpPkgDir, "package.json"));
+const skipNestedNodeModules = (src) => path.basename(src) !== "node_modules";
+const copySharpPackage = async (source, name) => cp(source, path.join(sharpStageNodeModules, name), {
+  recursive: true,
+  dereference: true,
+  filter: skipNestedNodeModules,
+});
+
+await mkdir(path.join(sharpStageNodeModules, "@img"), { recursive: true });
+await copySharpPackage(sharpPkgDir, "sharp");
+for (const dep of ["detect-libc", "semver", "@img/colour"]) {
+  await copySharpPackage(await resolvePackageRootFromEntry(sharpRequire, dep), dep);
+}
+const nativeSpecifier = `${sharpTarget.native}/sharp.node`;
+const nativeDir = await resolvePackageRootFromEntry(sharpRequire, nativeSpecifier);
+await copySharpPackage(nativeDir, sharpTarget.native);
+if (sharpTarget.libvips) {
+  const nativeRequire = createRequire(path.join(nativeDir, "package.json"));
+  const libvipsDir = await resolvePackageRootFromEntry(nativeRequire, `${sharpTarget.libvips}/package`);
+  await copySharpPackage(libvipsDir, sharpTarget.libvips);
+}
+const stagedSharpDir = path.join(sharpStageNodeModules, "sharp");
+const stagedSharpRequire = createRequire(path.join(stagedSharpDir, "package.json"));
+for (const spec of [nativeSpecifier, "detect-libc", "semver", "@img/colour"]) {
+  const resolved = await realpath(stagedSharpRequire.resolve(spec));
+  const relative = path.relative(await realpath(sharpStageNodeModules), resolved);
+  if (path.isAbsolute(relative) || relative === ".." || relative.startsWith(`..${path.sep}`)) {
+    throw new Error(`Sharp dependency did not resolve from staged resources: ${spec}`);
+  }
+}
+const nativeFiles = await readdir(path.join(sharpStageNodeModules, sharpTarget.native, "lib"));
+if (!nativeFiles.some((file) => file.endsWith(".node")) ||
+    (targetPlatform === "win32" && !nativeFiles.some((file) => file.toLowerCase().endsWith(".dll")))) {
+  throw new Error(`Missing native Sharp payload for ${targetPlatform}-${targetArch}`);
+}
+if (targetPlatform === process.platform && targetArch === process.arch) {
+  const sharp = stagedSharpRequire(stagedSharpDir);
+  // Force the target binary and libvips to load, and run a real conversion.
+  await sharp({ create: { width: 2, height: 2, channels: 3, background: "#808080" } }).webp().toBuffer();
+}
 
 // 2. Copy static Quiet Workbench renderer (`apps/workbench/dist`)
 const workbenchDistDir = path.join(repoRoot, "apps", "workbench", "dist");
@@ -389,7 +546,7 @@ await writeFile(
 );
 await writeFile(
   path.join(stageDir, "stage-meta.json"),
-  `${JSON.stringify({ platform: targetPlatform, arch: targetArch, esbuildSubPkg: subPkgName }, null, 2)}\n`,
+  `${JSON.stringify({ platform: targetPlatform, arch: targetArch, esbuildSubPkg: subPkgName, sharpNativePkg: sharpTarget.native, dracoWasmStaged: true }, null, 2)}\n`,
   "utf8",
 );
 await cp(path.join(desktopDir, "electron-builder.yml"), path.join(stageDir, "electron-builder.yml"));

@@ -1209,7 +1209,7 @@ describe("@pressmake/playtest — exact same-tick differential, WS egress block,
     }
   });
 
-  it("P0-5 regression: emits wasm-unsafe-eval CSP only for godot-4 artifacts and rejects empty-canvas Godot builds", async () => {
+  it("P0-5 regression: emits wasm-unsafe-eval CSP for godot-4 and three-3d artifacts (not phaser-2d) and rejects empty-canvas Godot builds", async () => {
     const tmpDir = await mkdtemp(path.join(os.tmpdir(), "pressmake-godot-csp-"));
     try {
       const emptyCanvasHtml = "<!doctype html><html><body><canvas width='800' height='600'></canvas></body></html>";
@@ -1238,6 +1238,11 @@ describe("@pressmake/playtest — exact same-tick differential, WS egress block,
       };
 
       const phaserSrv = await startSealedArtifactServer(makeArt("phaser-2d"));
+      const threePlaytestSrv = await startSealedArtifactServer(makeArt("three-3d"));
+      const threePreviewSrv = await startSealedArtifactServer(makeArt("three-3d"), {
+        mode: "desktop-preview",
+        frameAncestorsOrigin: "pressmake://workbench",
+      });
       const godotPlaytestSrv = await startSealedArtifactServer(makeArt("godot-4"));
       const godotPreviewSrv = await startSealedArtifactServer(makeArt("godot-4"), {
         mode: "desktop-preview",
@@ -1245,16 +1250,24 @@ describe("@pressmake/playtest — exact same-tick differential, WS egress block,
       });
       try {
         const phaserCsp = (await fetch(`${phaserSrv.baseUrl}/index.html`)).headers.get("content-security-policy") ?? "";
+        const threePtCsp = (await fetch(`${threePlaytestSrv.baseUrl}/index.html`)).headers.get("content-security-policy") ?? "";
+        const threePvCsp = (await fetch(`${threePreviewSrv.baseUrl}/index.html`)).headers.get("content-security-policy") ?? "";
         const godotPtCsp = (await fetch(`${godotPlaytestSrv.baseUrl}/index.html`)).headers.get("content-security-policy") ?? "";
         const godotPvCsp = (await fetch(`${godotPreviewSrv.baseUrl}/index.html`)).headers.get("content-security-policy") ?? "";
         expect(phaserCsp).not.toContain("wasm-unsafe-eval");
         expect(phaserCsp).not.toContain("unsafe-eval");
+        expect(threePtCsp).toContain("'wasm-unsafe-eval'");
+        expect(threePtCsp).not.toContain("'unsafe-eval'");
+        expect(threePvCsp).toContain("'wasm-unsafe-eval'");
+        expect(threePvCsp).not.toContain("'unsafe-eval'");
         expect(godotPtCsp).toContain("'wasm-unsafe-eval'");
         expect(godotPtCsp).not.toContain("'unsafe-eval'");
         expect(godotPvCsp).toContain("'wasm-unsafe-eval'");
         expect(godotPvCsp).not.toContain("'unsafe-eval'");
       } finally {
         await phaserSrv.close();
+        await threePlaytestSrv.close();
+        await threePreviewSrv.close();
         await godotPlaytestSrv.close();
         await godotPreviewSrv.close();
       }

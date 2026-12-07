@@ -1,3 +1,6 @@
+import { readFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import vm from "node:vm";
 import * as THREE from "three";
 import { MAX_AUTOMATIC_MODEL3D_PREVIEW_BYTES } from "@pressmake/protocol";
 import { GLTFLoader, type GLTF } from "three/examples/jsm/loaders/GLTFLoader.js";
@@ -25,6 +28,7 @@ import {
   decodeGlbImageBufferViaImageElement,
   disposeObject3DResources,
   installOfflineCspTexturePlugin,
+  parseGlbWithOfflineLoader,
 } from "./glb-webgl.js";
 
 // Valid 1x1 red RGBA PNG (70 bytes).
@@ -972,5 +976,191 @@ describe("3D Previewer on-demand rendering, DPR cap, renderer reuse & pause life
 
     viewer.dispose();
     expect(mockWebGlViewer.dispose).toHaveBeenCalledTimes(1);
+  });
+
+  it("decodes a real Draco + EXT_texture_webp GLB offline with ZERO fetch() and ZERO Workers, and shows a clear Canvas2D fallback message", async () => {
+    // 1x1 static VP8 WebP image
+    const TINY_WEBP_BYTES = Buffer.from(
+      "UklGRiIAAABXRUJQVlA4IBYAAAAwAQCdASoBAAEADsD+JaQAA3AAAAAA",
+      "base64",
+    );
+
+    const req = createRequire(import.meta.url);
+    const encPath = req.resolve("three/examples/jsm/libs/draco/gltf/draco_encoder.js");
+    const encSrc = readFileSync(encPath, "utf8");
+    const modBox = { exports: {} as unknown };
+    const DracoEncoderModule = vm.runInThisContext(
+      `(function(module, exports) {\n${encSrc}\nreturn module.exports;\n})`,
+      { filename: encPath },
+    )(modBox, modBox.exports) as (opts: { onModuleLoaded: (m: Record<string, unknown>) => void }) => void;
+
+    const enc = await new Promise<Record<string, unknown>>((resolve) => {
+      DracoEncoderModule({
+        onModuleLoaded: (m) => {
+          delete m.then;
+          resolve(m);
+        },
+      });
+    });
+
+    type EncCtor = new () => Record<string, (...args: unknown[]) => unknown>;
+    const builder = new (enc.MeshBuilder as EncCtor)();
+    const mesh = new (enc.Mesh as EncCtor)();
+    const encoder = new (enc.Encoder as EncCtor)();
+    const outBuf = new (enc.DracoInt8Array as EncCtor)();
+    let dracoBytes: Buffer;
+    let posId: number;
+    let normId: number;
+    let uvId: number;
+    try {
+      const positions = new Float32Array([0, 0, 0, 2, 0, 0, 0, 3, 0]);
+      const normals = new Float32Array([0, 0, 1, 0, 0, 1, 0, 0, 1]);
+      const uvs = new Float32Array([0, 0, 1, 0, 0, 1]);
+      const indices = new Uint32Array([0, 1, 2]);
+      builder.AddFacesToMesh!(mesh, 1, indices);
+      posId = builder.AddFloatAttribute!(mesh, enc.POSITION, 3, 3, positions) as number;
+      normId = builder.AddFloatAttribute!(mesh, enc.NORMAL, 3, 3, normals) as number;
+      uvId = builder.AddFloatAttribute!(mesh, enc.TEX_COORD, 3, 2, uvs) as number;
+      encoder.SetAttributeQuantization!(enc.POSITION, 14);
+      const len = encoder.EncodeMeshToDracoBuffer!(mesh, outBuf) as number;
+      dracoBytes = Buffer.alloc(len);
+      for (let i = 0; i < len; i++) {
+        dracoBytes[i] = (outBuf.GetValue!(i) as number) & 0xff;
+      }
+    } finally {
+      (enc.destroy as (o: unknown) => void)(outBuf);
+      (enc.destroy as (o: unknown) => void)(encoder);
+      (enc.destroy as (o: unknown) => void)(mesh);
+      (enc.destroy as (o: unknown) => void)(builder);
+    }
+
+    const paddedDraco = pad4(dracoBytes, 0);
+    const paddedWebp = pad4(TINY_WEBP_BYTES, 0);
+    const binChunk = Buffer.concat([paddedDraco, paddedWebp]);
+    const gltf = {
+      asset: { version: "2.0", generator: "pressmake-draco-webp-test" },
+      extensionsUsed: ["KHR_draco_mesh_compression", "EXT_texture_webp"],
+      extensionsRequired: ["KHR_draco_mesh_compression", "EXT_texture_webp"],
+      scene: 0,
+      scenes: [{ nodes: [0] }],
+      nodes: [{ name: "DracoWebpHero", mesh: 0 }],
+      meshes: [
+        {
+          name: "DracoTri",
+          primitives: [
+            {
+              attributes: { POSITION: 0, NORMAL: 1, TEXCOORD_0: 2 },
+              indices: 3,
+              material: 0,
+              mode: 4,
+              extensions: {
+                KHR_draco_mesh_compression: {
+                  bufferView: 0,
+                  attributes: { POSITION: posId, NORMAL: normId, TEXCOORD_0: uvId },
+                },
+              },
+            },
+          ],
+        },
+      ],
+      materials: [
+        {
+          name: "WebpMat",
+          pbrMetallicRoughness: {
+            baseColorTexture: { index: 0 },
+          },
+        },
+      ],
+      textures: [{ extensions: { EXT_texture_webp: { source: 0 } } }],
+      images: [{ bufferView: 1, mimeType: "image/webp" }],
+      buffers: [{ byteLength: binChunk.length }],
+      bufferViews: [
+        { buffer: 0, byteOffset: 0, byteLength: dracoBytes.length },
+        { buffer: 0, byteOffset: paddedDraco.length, byteLength: TINY_WEBP_BYTES.length },
+      ],
+      accessors: [
+        { componentType: 5126, count: 3, type: "VEC3", min: [0, 0, 0], max: [2, 3, 0] },
+        { componentType: 5126, count: 3, type: "VEC3" },
+        { componentType: 5126, count: 3, type: "VEC2" },
+        { componentType: 5123, count: 3, type: "SCALAR" },
+      ],
+    };
+    const jsonChunk = pad4(Buffer.from(JSON.stringify(gltf), "utf8"), 0x20);
+    const totalLen = 12 + 8 + jsonChunk.length + 8 + binChunk.length;
+    const glb = Buffer.alloc(totalLen);
+    glb.writeUInt32LE(0x46546c67, 0);
+    glb.writeUInt32LE(2, 4);
+    glb.writeUInt32LE(totalLen, 8);
+    glb.writeUInt32LE(jsonChunk.length, 12);
+    glb.writeUInt32LE(0x4e4f534a, 16);
+    jsonChunk.copy(glb, 20);
+    const binStart = 20 + jsonChunk.length;
+    glb.writeUInt32LE(binChunk.length, binStart);
+    glb.writeUInt32LE(0x004e4942, binStart + 4);
+    binChunk.copy(glb, binStart + 8);
+    const dracoWebpBytes = new Uint8Array(glb.buffer, glb.byteOffset, glb.byteLength);
+
+    // 1. Preflight passes for Draco + WebP GLB and detects hasDraco === true
+    expect(preflightGlbForViewer(dracoWebpBytes).root.meshes).toHaveLength(1);
+    expect(inspectGlbViewerMetadata(dracoWebpBytes).hasDraco).toBe(true);
+
+    // 2. Offline WebGL parser decodes BOTH Draco geometry AND WebP texture with ZERO fetch() and ZERO Worker
+    const fetchSpy = vi.fn(() => {
+      throw new Error("fetch() MUST NOT be called under connect-src 'none'");
+    });
+    const workerSpy = vi.fn(() => {
+      throw new Error("Worker MUST NOT be constructed");
+    });
+    vi.stubGlobal("fetch", fetchSpy);
+    vi.stubGlobal("Worker", workerSpy);
+
+    const revoked: string[] = [];
+    vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:draco-webp-tex");
+    vi.spyOn(URL, "revokeObjectURL").mockImplementation((u) => {
+      revoked.push(u);
+    });
+    class FakeImage {
+      decoding = "auto";
+      width = 1;
+      height = 1;
+      onload: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      set src(_value: string) {
+        queueMicrotask(() => this.onload?.());
+      }
+    }
+    vi.stubGlobal("Image", FakeImage);
+
+    const decoded = await parseGlbWithOfflineLoader(dracoWebpBytes);
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(workerSpy).not.toHaveBeenCalled();
+    expect(revoked).toEqual(["blob:draco-webp-tex"]);
+
+    const box = new THREE.Box3().setFromObject(decoded.scene);
+    expect(box.max.x).toBeCloseTo(2, 2);
+    expect(box.max.y).toBeCloseTo(3, 2);
+    let foundWebpTex = false;
+    decoded.scene.traverse((obj) => {
+      const m = obj as THREE.Mesh;
+      if (!m.isMesh) return;
+      const mat = m.material as THREE.MeshStandardMaterial;
+      if (mat.map?.userData.mimeType === "image/webp") foundWebpTex = true;
+    });
+    expect(foundWebpTex).toBe(true);
+
+    // 3. When WebGL is unavailable, Canvas2D fallback reports a clear Draco hint instead of a generic crash
+    const { primary } = createFakeDomHarness();
+    const onError = vi.fn();
+    const viewer = new AdaptiveGlbViewer(
+      primary.canvas as unknown as HTMLCanvasElement,
+      { onError },
+      { loadBundle: async () => null },
+    );
+    expect(await viewer.loadGlbBytes(dracoWebpBytes)).toBeNull();
+    expect(onError).toHaveBeenCalledOnce();
+    const reportedErr = onError.mock.calls[0]?.[0] as Error;
+    expect(reportedErr.message).toContain("启用 3D 加速");
+    expect(reportedErr.message).toContain("压缩模型");
+    viewer.dispose();
   });
 });

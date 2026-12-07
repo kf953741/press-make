@@ -7,12 +7,13 @@ import { z } from "zod";
 import { findGodotExecutable, pinGodotExecutable } from "@pressmake/engine-godot-4";
 import type { WorkspaceFileEntry } from "@pressmake/studio-host";
 import {
-  assessGlbRuntimeIntake,
+  assessGlbRuntimeIntakeAsync,
   assertLocalNonNetworkRoot,
   assertLocalNonNetworkRootAsync,
   assertNoSymlinkPath,
   classifyLibraryAssetKind,
   createRestrictedWorkspaceOps,
+  ensureGlbDracoDecoderReady,
   importAssetToUserLibrary,
   isOutsideRoot,
   probeImageBytes,
@@ -131,6 +132,7 @@ import {
   MAX_MODEL3D_FILE_BYTES,
   MAX_WORKBENCH_MODEL3D_PROMPT_CHARS,
   MediaOperationIdSchema,
+  Model3dAssetTierSchema,
   GLB_RUNTIME_PROFILES,
   type GlbRuntimeProfile,
   MediaOperationKindSchema,
@@ -492,6 +494,7 @@ export const model3dRequestSchema = z
     mode: z.enum(["text-to-3d", "image-to-3d"]).optional(),
     referenceImage: Model3dReferenceImageIpcSchema.optional(),
     assetProfile: z.enum(GLB_RUNTIME_PROFILES).optional(),
+    assetTier: Model3dAssetTierSchema.optional(),
     targetPolycount: z.number().int().min(100).max(300_000).optional(),
     texture: z.boolean().optional(),
     pbr: z.boolean().optional(),
@@ -1415,17 +1418,20 @@ export function registerDesktopIpc(params: {
     return parsed;
   };
 
+  // Warm up Draco WASM decoder asynchronously so GLB inspection & intake verify Draco meshes immediately.
+  void ensureGlbDracoDecoderReady();
+
   const requireAiRuntime = () => {
     if (!params.aiRuntime) throw new Error("AI runtime is unavailable");
     return params.aiRuntime;
   };
-  const serializeModel3d = (outcome: Model3dGenerationOutcome, profile?: GlbRuntimeProfile) => {
+  const serializeModel3d = async (outcome: Model3dGenerationOutcome, profile?: GlbRuntimeProfile) => {
     if (outcome.outcome !== "completed") return outcome;
     const { bytes, ...metadata } = outcome;
     const buffer = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
     const payload = { ...metadata, bytes: bytes.byteLength, glbBase64: buffer.toString("base64") };
     try {
-      return { ...payload, readiness: assessGlbRuntimeIntake(buffer, profile ? { profile } : {}) };
+      return { ...payload, readiness: await assessGlbRuntimeIntakeAsync(buffer, profile ? { profile } : {}) };
     } catch {
       // Keep a completed provider receipt recoverable even if local GLB inspection fails.
       return { ...payload, readinessUnavailable: true };
@@ -1452,7 +1458,14 @@ export function registerDesktopIpc(params: {
       }
       throw new Error("3D 生成请求无效，请检查模型描述和参考图格式（PNG、JPG 或 WebP，最大 10 MB）");
     }
-    const { projectSessionId, assetProfile, waitSeconds, referenceImage, ...req } = parsed.data;
+    const { projectSessionId, assetProfile, assetTier, waitSeconds, referenceImage, ...req } = parsed.data;
+    const collectionOptions =
+      assetProfile || assetTier
+        ? {
+            ...(assetProfile ? { assetProfile } : {}),
+            ...(assetTier ? { assetTier } : {}),
+          }
+        : undefined;
     const result = await withActiveSession({ projectId: req.projectId, projectSessionId }, async () => {
       const resolvedReferenceImage = await resolveModel3dReferenceImage(referenceImage, activeProject!.workspaceDir);
       currentSessionFor({ projectId: req.projectId, projectSessionId });
@@ -1464,13 +1477,13 @@ export function registerDesktopIpc(params: {
           prompt: effectivePrompt,
           ...(effectiveMode !== undefined ? { mode: effectiveMode } : {}),
           ...(resolvedReferenceImage ? { referenceImage: resolvedReferenceImage } : {}),
-          ...(assetProfile ? { collectionOptions: { assetProfile } } : {}),
+          ...(collectionOptions ? { collectionOptions } : {}),
         },
         new AbortController().signal,
         ...mediaWait(waitSeconds),
       );
     });
-    return serializeModel3d(result, assetProfile);
+    return await serializeModel3d(result, assetProfile);
   });
 
   handle(IPC_CHANNELS.resumeMediaOperation, async (_ev, rawReq) => {
@@ -1488,7 +1501,7 @@ export function registerDesktopIpc(params: {
         ...mediaWait(req.waitSeconds),
       ));
     return result.kind === "model3d"
-      ? { ...result, result: serializeModel3d(result.result, req.assetProfile ?? result.collectionOptions?.assetProfile) }
+      ? { ...result, result: await serializeModel3d(result.result, req.assetProfile ?? result.collectionOptions?.assetProfile) }
       : result;
   });
 

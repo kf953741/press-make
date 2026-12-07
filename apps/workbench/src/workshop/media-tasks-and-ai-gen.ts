@@ -1,9 +1,12 @@
 import {
   MAX_VOXA_PROMPT_CHARS,
   MAX_WORKBENCH_MODEL3D_PROMPT_CHARS,
+  MODEL3D_HERO_POLYCOUNT,
+  MODEL3D_STANDARD_POLYCOUNT,
   MediaOperationIdSchema,
   type GlbRuntimeProfile,
   type MediaOperationKind,
+  type Model3dAssetTier,
 } from "@pressmake/protocol";
 import { decodeMediaModelRef } from "../ai-config.js";
 import { formatBytes, makeTurnToken } from "../state.js";
@@ -39,6 +42,12 @@ import {
 
 export const OPEN_3D_AI_GENERATOR_EVENT = "pressmake:open-3d-ai-generator";
 export const MAX_AI3D_REFERENCE_IMAGE_BYTES = 10 * 1024 * 1024;
+export const DEFAULT_AI3D_TARGET_POLYCOUNT = MODEL3D_STANDARD_POLYCOUNT;
+export const HERO_AI3D_TARGET_POLYCOUNT = MODEL3D_HERO_POLYCOUNT;
+
+export function resolveAi3dAssetTier(targetPolycount: number): Model3dAssetTier {
+  return targetPolycount >= HERO_AI3D_TARGET_POLYCOUNT ? "hero" : "standard";
+}
 const RASTER_PREVIEW_URL_RE = /^data:image\/(?:png|jpeg|webp);base64,/i;
 
 export interface Open3dAiGeneratorEventDetail {
@@ -136,13 +145,15 @@ export function buildAi3dGeneratePayload(params: {
   readonly providerId?: string;
   readonly modelId?: string;
   readonly targetPolycount?: number;
+  readonly assetTier?: Model3dAssetTier;
   readonly pbr: boolean;
   readonly waitSeconds?: number;
 }) {
   const targetPolycount =
     typeof params.targetPolycount === "number" && Number.isFinite(params.targetPolycount) && params.targetPolycount >= 100
       ? Math.round(params.targetPolycount)
-      : 10000;
+      : params.assetTier === "hero" ? HERO_AI3D_TARGET_POLYCOUNT : DEFAULT_AI3D_TARGET_POLYCOUNT;
+  const assetTier: Model3dAssetTier = params.assetTier ?? resolveAi3dAssetTier(targetPolycount);
   const composedPrompt = composeAi3dPrompt(params.rawPrompt, params.activePresets, params.maxPromptChars);
   const referencePayload = params.referenceImage
     ? params.referenceImage.workspaceRelPath
@@ -170,6 +181,7 @@ export function buildAi3dGeneratePayload(params: {
     ...(params.providerId ? { providerId: params.providerId } : {}),
     ...(params.modelId ? { modelId: params.modelId } : {}),
     targetPolycount,
+    assetTier,
     texture: true,
     pbr: params.pbr,
   };
@@ -249,8 +261,10 @@ export function createMediaTasksAndAiGenController(
     localState.ai3dBusy = false;
     dom.ai3dOperationId.disabled = false;
     dom.ai3dProfileSelect.disabled = false;
+    dom.ai3dPolySelect.disabled = false;
     dom.btnAi3dResume.disabled = false;
     renderPresetChipsState();
+    renderPolyTierState();
     renderReferenceImageUi();
     renderSlotContextBanner();
     setRefPickerOpen(false);
@@ -481,6 +495,35 @@ export function createMediaTasksAndAiGenController(
     }
   }
 
+  function resolveSelectedTargetPolycount(): number {
+    const parsed = Number(dom.ai3dPolySelect.value);
+    return Number.isFinite(parsed) && parsed >= 100
+      ? Math.round(parsed)
+      : DEFAULT_AI3D_TARGET_POLYCOUNT;
+  }
+
+  function renderPolyTierState(): void {
+    const activePoly = resolveSelectedTargetPolycount();
+    const container = document.getElementById("ai-3d-tier-seg");
+    if (!container) return;
+    for (const btn of container.querySelectorAll<HTMLButtonElement>("[data-ai3d-poly]")) {
+      const poly = Number(btn.dataset.ai3dPoly);
+      const active = Number.isFinite(poly) && poly === activePoly;
+      btn.classList.toggle("is-active", active);
+      btn.setAttribute("aria-checked", String(active));
+      btn.disabled = localState.ai3dBusy;
+    }
+  }
+
+  function setTargetPolycount(polycount: number): void {
+    const normalized =
+      Number.isFinite(polycount) && polycount >= 100
+        ? Math.round(polycount)
+        : DEFAULT_AI3D_TARGET_POLYCOUNT;
+    dom.ai3dPolySelect.value = String(normalized);
+    renderPolyTierState();
+  }
+
   function togglePromptPreset(id: Ai3dPromptPresetId): void {
     if (activePresetIds.has(id)) activePresetIds.delete(id);
     else activePresetIds.add(id);
@@ -567,6 +610,21 @@ export function createMediaTasksAndAiGenController(
         btn.addEventListener("click", () => togglePromptPreset(id));
       }
     }
+
+    const tierContainer = document.getElementById("ai-3d-tier-seg");
+    if (tierContainer) {
+      for (const btn of tierContainer.querySelectorAll<HTMLButtonElement>("[data-ai3d-poly]")) {
+        const poly = Number(btn.dataset.ai3dPoly);
+        if (!Number.isFinite(poly) || poly < 100) continue;
+        btn.addEventListener("click", () => {
+          if (localState.ai3dBusy) return;
+          setTargetPolycount(poly);
+        });
+      }
+    }
+    dom.ai3dPolySelect?.addEventListener("change", () => {
+      renderPolyTierState();
+    });
 
     dom.ai3dPromptInput?.addEventListener("input", () => {
       autoGrowAi3dTextarea(dom.ai3dPromptInput);
@@ -661,6 +719,7 @@ export function createMediaTasksAndAiGenController(
     }
 
     renderPresetChipsState();
+    renderPolyTierState();
     renderReferenceImageUi();
     renderSlotContextBanner();
     autoGrowAi3dTextarea(dom.ai3dPromptInput);
@@ -1196,7 +1255,9 @@ export function createMediaTasksAndAiGenController(
     dom.ai3dModelSelect.disabled = busy || dom.ai3dModelSelect.options.length <= 1;
     dom.ai3dOperationId.disabled = busy;
     dom.ai3dProfileSelect.disabled = busy;
+    dom.ai3dPolySelect.disabled = busy;
     renderPresetChipsState();
+    renderPolyTierState();
     renderReferenceImageUi();
     syncAi3dPromptLimit();
     dom.btnAi3dResume.disabled = busy;
@@ -1273,7 +1334,7 @@ export function createMediaTasksAndAiGenController(
         referenceImage: reference,
         assetProfile,
         ...(selected3dRef ? { providerId: selected3dRef.providerId, modelId: selected3dRef.modelId } : {}),
-        targetPolycount: Number(dom.ai3dPolySelect.value) || 10000,
+        targetPolycount: resolveSelectedTargetPolycount(),
         pbr: dom.ai3dPbrCheck.checked,
         waitSeconds: 0,
       });
@@ -1557,6 +1618,7 @@ export function createMediaTasksAndAiGenController(
     clearSelectedReferenceImage,
     getActivePromptPresets: () => [...activePresetIds],
     getSelectedReferenceImage: () => selectedRefImage,
+    getTargetPolycount: resolveSelectedTargetPolycount,
     handleAi3d,
     handleAiAudio,
     handleConvertBlend,
@@ -1571,6 +1633,7 @@ export function createMediaTasksAndAiGenController(
     setAi3dBusy,
     setBlenderBusy,
     setSelectedReferenceImage,
+    setTargetPolycount,
     syncAi3dPromptLimit,
     syncAiAudioKind,
     togglePromptPreset,

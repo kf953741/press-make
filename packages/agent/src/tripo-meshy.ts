@@ -5,6 +5,8 @@ import { BlockList, isIP } from "node:net";
 import { Readable } from "node:stream";
 import {
   MAX_MODEL3D_FILE_BYTES,
+  MODEL3D_DRACO_DEFAULT,
+  MODEL3D_TARGET_TEXTURE_SIZE,
   Model3dGenerationRequestSchema,
   Model3dJobPollResultSchema,
   type MediaJobCheckpoint,
@@ -18,11 +20,17 @@ import {
   type Model3dResumeSettings,
 } from "@pressmake/protocol";
 import { computeCanonicalFingerprint, sha256Hex } from "@pressmake/protocol/node";
+import {
+  classifyModel3dAssetTier,
+  inspectGlbBufferAsync,
+  inspectGlbTextures,
+  optimizeGlbZeroBlender,
+  resolveModel3dTargetPolycount,
+} from "@pressmake/core";
 import { sniffImageMediaType } from "./codex/images.js";
 import { isLoopbackBaseUrl } from "./provider-registry.js";
 import { normalizeMediaProviderBaseUrl, parseMediaTransportUrl, redactMediaProviderText } from "./media-network.js";
 import {
-  DEFAULT_VOXA_EXPORT_POLYCOUNT,
   DEFAULT_VOXA_MAX_WAIT_MS,
   DEFAULT_VOXA_MCP_URL,
   DEFAULT_VOXA_MODEL,
@@ -228,6 +236,8 @@ export interface GenerateModel3dWithJournalParams {
   maxBytes?: number;
   /** For Meshy v2 text-to-3d when texture=true, automatically run stage-2 refine (default true). */
   meshyRefine?: boolean;
+  /** Skip local zero-Blender WASM post-processing (defaults to false). */
+  skipLocalOptimization?: boolean;
   ownerPid?: number;
   initialStatus?: "claimed" | "queued";
   collectionOptions?: MediaJobCollectionOptions;
@@ -1689,6 +1699,140 @@ function hasValidGlbHeader(bytes: Uint8Array): boolean {
     header.getUint32(8, true) === bytes.byteLength;
 }
 
+async function readGlbDownload(response: Response, maxBytes: number, signal: AbortSignal): Promise<Buffer> {
+  const limitError = () => new Error(`Downloaded 3D GLB artifact exceeds maximum allowed limit (${maxBytes}B)`);
+  if (Number(response.headers.get("content-length")) > maxBytes) {
+    void response.body?.cancel().catch(() => {});
+    throw limitError();
+  }
+  if (!response.body) throw new Error("3D GLB artifact has an empty body");
+  const reader = response.body.getReader();
+  const header = Buffer.alloc(12);
+  let bytes: Buffer | undefined;
+  let received = 0;
+  let complete = false;
+  const cancel = () => { void reader.cancel().catch(() => {}); };
+  signal.addEventListener("abort", cancel, { once: true });
+  try {
+    while (true) {
+      signal.throwIfAborted();
+      const { done, value } = await reader.read();
+      signal.throwIfAborted();
+      if (done) break;
+      let chunk = value;
+      if (chunk.byteLength > maxBytes - received) throw limitError();
+      if (!bytes) {
+        const prefix = Math.min(header.byteLength - received, chunk.byteLength);
+        header.set(chunk.subarray(0, prefix), received);
+        received += prefix;
+        chunk = chunk.subarray(prefix);
+        if (received !== header.byteLength) continue;
+        const declaredBytes = header.readUInt32LE(8);
+        if (header.readUInt32LE(0) !== 0x46546c67 || header.readUInt32LE(4) !== 2 || declaredBytes < header.byteLength) {
+          throw new Error('Downloaded 3D artifact failed GLB magic byte check (expected "glTF")');
+        }
+        if (declaredBytes > maxBytes) throw limitError();
+        bytes = Buffer.allocUnsafe(declaredBytes);
+        bytes.set(header);
+      }
+      if (chunk.byteLength > bytes.byteLength - received) throw new Error("GLB download exceeds its declared length");
+      bytes.set(chunk, received);
+      received += chunk.byteLength;
+    }
+    if (!bytes || received !== bytes.byteLength) throw new Error("GLB download is truncated");
+    complete = true;
+    return bytes;
+  } finally {
+    signal.removeEventListener("abort", cancel);
+    if (!complete) cancel();
+    reader.releaseLock();
+  }
+}
+
+function isFullGlbDocument(bytes: Uint8Array): boolean {
+  if (!hasValidGlbHeader(bytes) || bytes.byteLength < 28) return false;
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const jsonChunkLen = dv.getUint32(12, true);
+  const jsonChunkType = dv.getUint32(16, true);
+  return jsonChunkType === 0x4e4f534a && jsonChunkLen >= 2 && 20 + jsonChunkLen <= bytes.byteLength;
+}
+
+async function optimizeDownloadedModel3dArtifact(
+  artifact: DownloadedModel3dArtifact,
+  opts: {
+    targetPolycount: number;
+    maxBytes?: number;
+    skipLocalOptimization?: boolean;
+    signal?: AbortSignal;
+  },
+): Promise<{ artifact: DownloadedModel3dArtifact; warning?: string }> {
+  if (opts.skipLocalOptimization || !isFullGlbDocument(artifact.bytes)) {
+    return { artifact };
+  }
+  const buf = Buffer.isBuffer(artifact.bytes)
+    ? artifact.bytes
+    : Buffer.from(artifact.bytes.buffer, artifact.bytes.byteOffset, artifact.bytes.byteLength);
+  let inspection;
+  try {
+    inspection = await inspectGlbBufferAsync(buf, opts.signal ? { signal: opts.signal } : {});
+  } catch (err) {
+    opts.signal?.throwIfAborted();
+    return { artifact };
+  }
+  if (!inspection.valid || !inspection.selfContained || inspection.triangleCount < 1) {
+    return { artifact };
+  }
+  const needsSimplify = inspection.triangleCount > Math.ceil(opts.targetPolycount * 1.02);
+  const hasDraco = inspection.extensionsUsed?.includes("KHR_draco_mesh_compression") === true;
+  const needsDraco = MODEL3D_DRACO_DEFAULT && !hasDraco;
+  let needsTextureOptimization = false;
+  if (inspection.textureCount > 0) {
+    try {
+      const texInfo = inspectGlbTextures(buf);
+      needsTextureOptimization =
+        texInfo.canEncodeWebp ||
+        texInfo.images.some((img) => Math.max(img.width, img.height) > MODEL3D_TARGET_TEXTURE_SIZE);
+    } catch {
+      needsTextureOptimization = false;
+    }
+  }
+  if (!needsSimplify && !needsDraco && !needsTextureOptimization) {
+    return { artifact };
+  }
+  try {
+    const optimized = await optimizeGlbZeroBlender(buf, {
+      targetPolycount: opts.targetPolycount,
+      maxTextureDimension: MODEL3D_TARGET_TEXTURE_SIZE,
+      draco: MODEL3D_DRACO_DEFAULT,
+      textureEncoding: "webp",
+      preserveDeformationGeometry: true,
+      ...(opts.signal ? { signal: opts.signal } : {}),
+    });
+    const outBytes = Buffer.from(
+      optimized.bytes.buffer,
+      optimized.bytes.byteOffset,
+      optimized.bytes.byteLength,
+    );
+    if (outBytes.byteLength > Math.min(opts.maxBytes ?? DEFAULT_MODEL3D_MAX_BYTES, DEFAULT_MODEL3D_MAX_BYTES)) {
+      return { artifact, warning: "优化后的文件超出大小上限，已保留原模型。" };
+    }
+    return {
+      artifact: {
+        bytes: outBytes,
+        mediaType: "model/gltf-binary",
+        contentHash: sha256Hex(outBytes),
+      },
+      ...(optimized.warnings.length > 0 ? { warning: "模型已生成，部分内容保留原样。" } : {}),
+    };
+  } catch {
+    opts.signal?.throwIfAborted();
+    return {
+      artifact,
+      warning: "本机优化未完成，已保留原模型。",
+    };
+  }
+}
+
 const nonPublicV4 = new BlockList();
 for (const [address, prefix] of [
   ["0.0.0.0", 8], ["10.0.0.0", 8], ["100.64.0.0", 10], ["127.0.0.0", 8],
@@ -1755,7 +1899,12 @@ async function requestPublicArtifact(
 ): Promise<Response> {
   const hostname = downloadHostname(url);
   const family = isIP(hostname);
-  const addresses = family ? [{ address: hostname, family }] : await lookup(hostname, { all: true });
+  signal.throwIfAborted();
+  const addresses = family ? [{ address: hostname, family }] : await new Promise<{ address: string; family: number }[]>((resolve, reject) => {
+    const abort = () => reject(signal.reason);
+    signal.addEventListener("abort", abort, { once: true });
+    void lookup(hostname, { all: true }).then(resolve, reject).finally(() => signal.removeEventListener("abort", abort));
+  });
   const isLoopback = (address: string) => address === "127.0.0.1" || address === "::1";
   let reachable = addresses.filter((entry) =>
     allowLoopback ? isLoopback(entry.address) : isPublicDownloadAddress(entry.address, entry.family));
@@ -1813,6 +1962,7 @@ export async function downloadModel3dArtifact(
     (cfg.baseUrl ?? DEFAULT_VOXA_MCP_URL).trim().replace(/\/+$/, "") === DEFAULT_VOXA_MCP_URL;
   let url = assertValidDownloadUrl(downloadUrl, loopbackOrigin);
   const maxBytes = Math.min(opts?.maxBytes ?? DEFAULT_MODEL3D_MAX_BYTES, DEFAULT_MODEL3D_MAX_BYTES);
+  if (!Number.isSafeInteger(maxBytes) || maxBytes < 12) throw new Error("Invalid 3D download byte limit");
   const signal = combineSignal(opts?.signal, opts?.timeoutMs ?? cfg.timeoutMs ?? DEFAULT_DOWNLOAD_TIMEOUT_MS);
   let buf: Buffer;
   for (let redirects = 0; ; redirects++) {
@@ -1847,15 +1997,11 @@ export async function downloadModel3dArtifact(
       throw new Error(`Failed to download 3D GLB artifact (HTTP ${response.status})`);
     }
     try {
-      buf = await readBoundedResponseBytes(response, maxBytes, cfg.apiKey, "Downloaded 3D GLB artifact");
+      buf = await readGlbDownload(response, maxBytes, signal);
     } catch (err) {
       throw makeRedactedError(safeErrorMessage(err, cfg.apiKey), cfg.apiKey, err);
     }
     break;
-  }
-
-  if (!hasValidGlbHeader(buf)) {
-    throw new Error('Downloaded 3D artifact failed GLB magic byte check (expected "glTF")');
   }
 
   const bytes = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
@@ -2072,7 +2218,7 @@ async function continueModel3dJob(
   opts: Model3dExecutionOptions,
   initialJob: MediaJobRecord,
   config: Model3dProviderConfig,
-  settings: Pick<Model3dResumeSettings, "mode" | "refine" | "pbr" | "targetPolycount" | "rig" | "animationPreset">,
+  settings: Pick<Model3dResumeSettings, "mode" | "refine" | "pbr" | "targetPolycount" | "assetTier" | "rig" | "animationPreset">,
 ): Promise<GenerateModel3dWithJournalResult> {
   const { journal, signal } = opts;
   const processing = journal.claimRemoteProcessing(initialJob.jobId, initialJob.version, opts.ownerPid);
@@ -2081,10 +2227,17 @@ async function continueModel3dJob(
     return job.status === "completed" ? completedModel3d(opts, job, config) : currentJobResult(job, config);
   }
   const now = opts.nowImpl ?? Date.now;
+  const resolveEffectiveTargetPolycount = () =>
+    resolveModel3dTargetPolycount({
+      targetPolycount:
+        job.checkpoint?.voxaExportPolycount ??
+        settings.targetPolycount ??
+        job.collectionOptions?.requestedPolycount,
+      assetTier: settings.assetTier ?? job.collectionOptions?.assetTier,
+      outputPath: job.collectionOptions?.outputPath,
+    });
   const buildPollOptions = () => {
-    // Persisted pre-default Voxa jobs used the 20k export tier.
-    const targetPolycount = job.checkpoint?.voxaExportPolycount ?? settings.targetPolycount ??
-      (config.protocol === "voxa-3d-mcp" ? 20_000 : undefined);
+    const targetPolycount = resolveEffectiveTargetPolycount();
     const parsedExportStartedAt = job.checkpoint?.voxaExportStartedAt
       ? Date.parse(job.checkpoint.voxaExportStartedAt)
       : Number.NaN;
@@ -2241,9 +2394,9 @@ async function continueModel3dJob(
         continue;
       }
 
-      let baseArtifact: Awaited<ReturnType<typeof downloadModel3dArtifact>>;
+      let finalArtifact: DownloadedModel3dArtifact;
       try {
-        baseArtifact = await downloadModel3dArtifact(config, downloadUrl, {
+        finalArtifact = await downloadModel3dArtifact(config, downloadUrl, {
           ...(opts.maxBytes !== undefined ? { maxBytes: opts.maxBytes } : {}),
           ...(signal ? { signal } : {}),
         });
@@ -2263,7 +2416,6 @@ async function continueModel3dJob(
         }
         throw downloadErr;
       }
-      let finalArtifact = baseArtifact;
       let rigMeta: {
         rigged?: boolean;
         rigFallbackReason?: string;
@@ -2304,17 +2456,27 @@ async function continueModel3dJob(
           };
         }
       }
+      const optimized = await optimizeDownloadedModel3dArtifact(finalArtifact, {
+        targetPolycount: resolveEffectiveTargetPolycount(),
+        ...(opts.maxBytes !== undefined ? { maxBytes: opts.maxBytes } : {}),
+        ...(opts.skipLocalOptimization ? { skipLocalOptimization: true } : {}),
+        ...(signal ? { signal } : {}),
+      });
+      finalArtifact = optimized.artifact;
       let localPath: string | undefined;
       if (opts.persistArtifact) {
         const persisted = await opts.persistArtifact({ ...finalArtifact, job, providerJobId });
         localPath = typeof persisted === "string" ? persisted : persisted.localPath;
       }
+      const combinedWarning = [poll.warning, optimized.warning]
+        .filter((item): item is string => typeof item === "string" && item.trim().length > 0)
+        .join(" ");
       const exportWarningMeta: { exportFallbackReason?: string; warning?: string } = {
         ...(poll.exportFallbackReason
           ? { exportFallbackReason: safeErrorMessage(poll.exportFallbackReason, config.apiKey, config.diagnosticSecrets) }
           : {}),
-        ...(poll.warning
-          ? { warning: safeErrorMessage(poll.warning, config.apiKey, config.diagnosticSecrets) }
+        ...(combinedWarning
+          ? { warning: safeErrorMessage(combinedWarning, config.apiKey, config.diagnosticSecrets) }
           : {}),
       };
       job = journal.recordCompleted(job.jobId, {
@@ -2409,29 +2571,46 @@ export function claimModel3dSubmission(
     config.protocol === "voxa-3d-mcp"
       ? resolveVoxaMode(rawModel, req.texture)
       : rawModel;
-  const effectiveTargetPolycount =
-    req.targetPolycount ?? (config.protocol === "voxa-3d-mcp" ? DEFAULT_VOXA_EXPORT_POLYCOUNT : undefined);
+  const resolvedAssetTier =
+    req.assetTier ??
+    params.collectionOptions?.assetTier ??
+    classifyModel3dAssetTier({
+      outputPath: params.collectionOptions?.outputPath,
+      prompt: req.prompt,
+    });
+  const effectiveTargetPolycount = resolveModel3dTargetPolycount({
+    targetPolycount: req.targetPolycount ?? params.collectionOptions?.requestedPolycount,
+    assetTier: req.assetTier ?? params.collectionOptions?.assetTier,
+    outputPath: params.collectionOptions?.outputPath,
+    prompt: req.prompt,
+  });
   const model3dResume: Model3dResumeSettings = {
     protocol: config.protocol,
     endpointFingerprint: model3dEndpointFingerprint(config),
     mode: req.mode,
     refine: config.protocol === "meshy-3d" && req.mode === "text-to-3d" && req.texture && params.meshyRefine !== false,
     pbr: req.texture && req.pbr,
-    ...(effectiveTargetPolycount !== undefined ? { targetPolycount: effectiveTargetPolycount } : {}),
+    targetPolycount: effectiveTargetPolycount,
+    assetTier: resolvedAssetTier,
     ...(req.rig ? { rig: true } : {}),
     ...(req.animationPreset !== undefined ? { animationPreset: req.animationPreset } : {}),
   };
-  const existing = config.protocol === "voxa-3d-mcp"
-    ? journal.getJobByOperationId?.(params.projectId, "model3d", req.idempotencyKey)
-    : null;
+  const existing = journal.getJobByOperationId?.(params.projectId, "model3d", req.idempotencyKey);
   // Old Voxa rows hashed the configured mode, while new rows hash the submitted mode.
-  const fingerprintModel = existing && resolveVoxaMode(existing.model, req.texture) === model ? existing.model : model;
+  const fingerprintModel = config.protocol === "voxa-3d-mcp" && existing &&
+    resolveVoxaMode(existing.model, req.texture) === model ? existing.model : model;
   const legacyRequestFingerprint = computeModel3dRequestFingerprint({
     protocol: config.protocol, providerId, model: fingerprintModel, request: req,
   });
+  const semanticFingerprint = existing && !existing.model3dResume?.assetTier
+    ? legacyRequestFingerprint
+    : computeModel3dRequestFingerprint({
+        protocol: config.protocol, providerId, model: fingerprintModel,
+        request: { ...req, targetPolycount: effectiveTargetPolycount },
+      });
   const secrets = [...(config.apiKey ? [config.apiKey] : []), ...(config.diagnosticSecrets ?? [])];
   const requestFingerprint = computeCanonicalFingerprint({
-    request: legacyRequestFingerprint,
+    request: semanticFingerprint,
     endpoint: model3dResume.endpointFingerprint,
     refine: model3dResume.refine,
   });

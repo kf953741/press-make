@@ -157,18 +157,21 @@ describe("configured GLTF loader & GLB animations", () => {
   it("synchronously attaches meshopt support (eager or cached) and can opt out", async () => {
     const immediateLoader = createConfiguredGltfLoader();
     const immediateAttached = (immediateLoader as unknown as { meshoptDecoder: { supported?: boolean } | null }).meshoptDecoder;
+    const immediateDraco = (immediateLoader as unknown as { dracoLoader: { decodeDracoFile?: unknown } | null }).dracoLoader;
     if (typeof WebAssembly === "object") {
       expect(immediateAttached?.supported).toBe(true);
+      expect(typeof immediateDraco?.decodeDracoFile).toBe("function");
     }
     const decoder = await loadMeshoptDecoder();
     const cachedLoader = createConfiguredGltfLoader();
-    const plain = createConfiguredGltfLoader({ meshopt: false });
+    const plain = createConfiguredGltfLoader({ meshopt: false, draco: false });
     const attached = (cachedLoader as unknown as { meshoptDecoder: unknown }).meshoptDecoder;
     if (typeof WebAssembly === "object") {
       expect(decoder).not.toBeNull();
       expect(attached).toBe(decoder);
     }
     expect((plain as unknown as { meshoptDecoder: unknown }).meshoptDecoder ?? null).toBeNull();
+    expect((plain as unknown as { dracoLoader: unknown }).dracoLoader ?? null).toBeNull();
   });
 
   it("preserves gltf.animations on LoadedGlbAsset for createActorAnimationGraph", async () => {

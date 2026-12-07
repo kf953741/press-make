@@ -3,6 +3,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   AI3D_PROMPT_PRESET_CHIPS,
   DEFAULT_AI3D_PRESET_IDS,
+  DEFAULT_AI3D_TARGET_POLYCOUNT,
+  HERO_AI3D_TARGET_POLYCOUNT,
   autoGrowAi3dTextarea,
   buildAi3dGeneratePayload,
   composeAi3dPrompt,
@@ -115,6 +117,7 @@ class FakeElement {
     const out: FakeElement[] = [];
     const match = (el: FakeElement): boolean => {
       if (selector === "[data-ai3d-preset]") return typeof el.dataset.ai3dPreset === "string";
+      if (selector === "[data-ai3d-poly]") return typeof el.dataset.ai3dPoly === "string";
       if (selector === "[data-assets-cat]") return typeof el.dataset.assetsCat === "string";
       if (selector.startsWith(".")) return el.className.split(/\s+/).includes(selector.slice(1));
       return false;
@@ -239,6 +242,24 @@ describe("P0-3, P1-6 & P2-10: Workshop 3D Reference Image, Auto-Grow Textarea, P
     expect(textOnly.mode).toBe("text-to-3d");
     expect("referenceImage" in textOnly).toBe(false);
     expect(textOnly.prompt).toBe("木质宝箱");
+    expect(DEFAULT_AI3D_TARGET_POLYCOUNT).toBe(50_000);
+    expect(HERO_AI3D_TARGET_POLYCOUNT).toBe(100_000);
+    expect(textOnly.targetPolycount).toBe(50_000);
+    expect(textOnly.assetTier).toBe("standard");
+
+    const heroPayload = buildAi3dGeneratePayload({
+      projectId: "proj-1",
+      projectSessionId: "11111111-1111-4111-8111-111111111111",
+      idempotencyKey: "op-hero",
+      rawPrompt: "极光赛车",
+      activePresets: [],
+      referenceImage: null,
+      assetProfile: "static",
+      assetTier: "hero",
+      pbr: true,
+    });
+    expect(heroPayload.targetPolycount).toBe(100_000);
+    expect(heroPayload.assetTier).toBe("hero");
   });
 
   it("P0-3 & P2-10: controller submits mode=image-to-3d + referenceImage, applies preset chips without polluting visible textarea, and auto-grows textarea", async () => {
@@ -257,6 +278,12 @@ describe("P0-3, P1-6 & P2-10: Workshop 3D Reference Image, Auto-Grow Textarea, P
       btn.dataset.ai3dPreset = chip.id;
       presetGroup.appendChild(btn);
     }
+    const tierSeg = reg("div", "ai-3d-tier-seg");
+    const stdTierBtn = new FakeElement("button");
+    stdTierBtn.dataset.ai3dPoly = "50000";
+    const heroTierBtn = new FakeElement("button");
+    heroTierBtn.dataset.ai3dPoly = "100000";
+    tierSeg.append(stdTierBtn, heroTierBtn);
     const refEmpty = reg("div", "ai-3d-ref-empty");
     const refSelected = reg("div", "ai-3d-ref-selected");
     refSelected.classList.add("hidden");
@@ -309,7 +336,7 @@ describe("P0-3, P1-6 & P2-10: Workshop 3D Reference Image, Auto-Grow Textarea, P
 
     const modelSelect = new FakeElement("select");
     const polySelect = new FakeElement("select");
-    polySelect.value = "10000";
+    polySelect.value = "50000";
     const pbrCheck = new FakeElement("input");
     pbrCheck.checked = true;
     const profileSelect = new FakeElement("select");
@@ -429,12 +456,23 @@ describe("P0-3, P1-6 & P2-10: Workshop 3D Reference Image, Auto-Grow Textarea, P
     expect(firstCall.mode).toBe("image-to-3d");
     expect(firstCall.referenceImage).toEqual({ workspaceRelPath: "assets/valkyrie-concept.png" });
     expect(firstCall.prompt).toBe("根据参考图生成 3D 模型");
+    expect(firstCall.targetPolycount).toBe(50_000);
+    expect(firstCall.assetTier).toBe("standard");
+    expect(stdTierBtn.classList.contains("is-active")).toBe(true);
+    expect(heroTierBtn.classList.contains("is-active")).toBe(false);
     // Visible textarea MUST remain clean (unpolluted by preset English clauses!)
     expect(promptTextarea.value).toBe("绯红战姬双刃角色");
     // Status hint reflects friendly stage message
     expect(statusHint.textContent).toContain("排队等待空位");
 
-    // 3) Toggle off "no-base" & "game-poly", toggle on "natural-pose", clear reference image -> text-to-3d with ONLY natural-pose!
+    // 3) Switch detail tier to Hero (100,000), toggle presets, clear reference image -> text-to-3d with targetPolycount=100000!
+    heroTierBtn.click();
+    expect(polySelect.value).toBe("100000");
+    expect(heroTierBtn.classList.contains("is-active")).toBe(true);
+    expect(heroTierBtn.getAttribute("aria-checked")).toBe("true");
+    expect(stdTierBtn.classList.contains("is-active")).toBe(false);
+    expect(ctrl.getTargetPolycount()).toBe(100_000);
+
     ctrl.togglePromptPreset("no-base");
     ctrl.togglePromptPreset("game-poly");
     ctrl.togglePromptPreset("natural-pose");
@@ -447,10 +485,17 @@ describe("P0-3, P1-6 & P2-10: Workshop 3D Reference Image, Auto-Grow Textarea, P
     const secondCall = (generateModel3dAsset.mock.calls[1] as unknown as [Record<string, unknown>])[0];
     expect(secondCall.mode).toBe("text-to-3d");
     expect(secondCall.referenceImage).toBeUndefined();
+    expect(secondCall.targetPolycount).toBe(100_000);
+    expect(secondCall.assetTier).toBe("hero");
     expect(secondCall.prompt).toContain("A-pose");
     expect(secondCall.prompt).not.toContain("no base");
     expect(secondCall.prompt).not.toContain("game-ready");
     expect(promptTextarea.value).toBe("绯红战姬双刃角色");
+
+    // Switching back to standard tier restores 50,000
+    stdTierBtn.click();
+    expect(polySelect.value).toBe("50000");
+    expect(ctrl.getTargetPolycount()).toBe(50_000);
 
     // 4) Default preset chips must not lock out a valid 600-char Voxa prompt, while 601 chars remains blocked.
     ctrl.togglePromptPreset("no-base");
@@ -496,7 +541,11 @@ describe("P0-3, P1-6 & P2-10: Workshop 3D Reference Image, Auto-Grow Textarea, P
     expect(stagePaneHtml).toContain("不要底座");
     expect(stagePaneHtml).toContain("自然站姿");
     expect(stagePaneHtml).toContain("游戏流畅面数");
-    expect(stagePaneHtml).toContain("标准（推荐，流畅省体积）");
+    expect(stagePaneHtml).toContain("普通资产（默认 · 5 万面）");
+    expect(stagePaneHtml).toContain("主角 / 车 / 船（精细 · 10 万面）");
+    expect(stagePaneHtml).toContain('value="50000" selected');
+    expect(stagePaneHtml).toContain('data-ai3d-poly="50000"');
+    expect(stagePaneHtml).toContain('data-ai3d-poly="100000"');
 
     const tsSource = await readFile(new URL("./media-tasks-and-ai-gen.ts", import.meta.url), "utf8");
     expect(tsSource).not.toMatch(/\.innerHTML\s*=/);

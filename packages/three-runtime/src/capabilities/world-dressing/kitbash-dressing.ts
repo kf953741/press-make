@@ -1,5 +1,5 @@
 import * as THREE from "three";
-import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
+import { createConfiguredGltfLoader } from "../../actor-loader.js";
 import type { SplineRoadTrack } from "../../arcade-car-physics.js";
 import {
   attachSmoothOutline,
@@ -1062,7 +1062,7 @@ export function createKitbashDressing(
     ready = Promise.resolve();
   } else if (opts.glbUrl) {
     const glbUrl = opts.glbUrl;
-    const loader: KitbashGltfLoaderLike = opts.gltfLoader ?? new GLTFLoader();
+    const loader: KitbashGltfLoaderLike = opts.gltfLoader ?? createConfiguredGltfLoader();
     ready = (async () => {
       try {
         const gltf = await loader.loadAsync(glbUrl);

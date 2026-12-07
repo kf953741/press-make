@@ -1,10 +1,401 @@
+import { readFile } from "node:fs/promises";
+import { createRequire } from "node:module";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { CHUNK_TYPE_BIN, CHUNK_TYPE_JSON, GLB_MAGIC, GLB_VERSION_2, parseGlbDocumentJson, readGlbLayout } from "@pressmake/protocol/node";
+import {
+  boundDracoWasmMemory,
+  forgetDracoBorrowedHandle,
+  isBoundedDracoInput,
+  MAX_DRACO_OUTPUT_BYTES,
+  MAX_DRACO_TRIANGLES,
+  MAX_DRACO_VERTICES,
+  type DracoBorrowedHandle,
+} from "@pressmake/three-runtime/draco-wasm";
 import { probeImageBytes } from "./image-probe.js";
-import { createAccessorReader, dequantizeAccessorVec3, MESHOPT_EXTENSIONS, parseGltfDataUri } from "./gltf-accessors.js";
+import { createAccessorReader, dequantizeAccessorComponent, dequantizeAccessorVec3, MESHOPT_EXTENSIONS, parseGltfDataUri } from "./gltf-accessors.js";
 import { openVerifiedRegularFile, resolveWorkspacePath } from "./sandbox.js";
 
 export const DEFAULT_MAX_GLB_FILE_BYTES = 256 * 1024 * 1024;
-const DRACO_EXTENSION = "KHR_draco_mesh_compression";
+export const DRACO_EXTENSION = "KHR_draco_mesh_compression";
+
+interface DracoWasmStatus extends DracoBorrowedHandle {
+  ok(): boolean;
+  error_msg?(): string;
+}
+
+interface DracoAttributeHandle extends DracoBorrowedHandle {
+  num_components(): number;
+}
+
+interface DracoGeometryHandle {
+  ptr: number;
+  num_points(): number;
+  num_faces(): number;
+}
+
+interface DracoDecoderInstance {
+  ptr: number;
+  GetEncodedGeometryType(buf: Int8Array): number;
+  DecodeArrayToMesh(buf: Int8Array, size: number, mesh: DracoGeometryHandle): DracoWasmStatus;
+  GetAttributeByUniqueId(geom: DracoGeometryHandle, uniqueId: number): DracoAttributeHandle | null;
+  GetAttributeDataArrayForAllPoints(
+    geom: DracoGeometryHandle,
+    attr: DracoAttributeHandle,
+    dataType: number,
+    outSize: number,
+    outPtr: number,
+  ): boolean;
+  GetTrianglesUInt32Array(geom: DracoGeometryHandle, outSize: number, outPtr: number): boolean;
+}
+
+interface DracoDecoderModuleLike {
+  Decoder: new () => DracoDecoderInstance;
+  Mesh: new () => DracoGeometryHandle;
+  TRIANGULAR_MESH: number;
+  DT_INT8: number;
+  DT_UINT8: number;
+  DT_INT16: number;
+  DT_UINT16: number;
+  DT_UINT32: number;
+  DT_FLOAT32: number;
+  HEAPU8: Uint8Array<ArrayBuffer>;
+  _malloc(size: number): number;
+  _free(ptr: number): void;
+  getCache?(type: object): Record<number, unknown>;
+  destroy(obj: unknown): void;
+}
+
+const coreRequire = createRequire(import.meta.url);
+const DRACO_PACKAGE = "draco3dgltf";
+const dracoWasmCache = new Map<string, Uint8Array>();
+let cachedDracoDecoder: DracoDecoderModuleLike | null = null;
+let dracoDecoderInitPromise: Promise<DracoDecoderModuleLike | null> | null = null;
+let dracoEncoderInitPromise: Promise<unknown | null> | null = null;
+
+function resolveDracoPackageEntry(): string {
+  const here = path.dirname(fileURLToPath(import.meta.url));
+  const resourcesPath = (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath;
+  const stagedRoots = [
+    ...(resourcesPath ? [path.join(resourcesPath, "pressmake-runtime", "draco")] : []),
+    path.resolve(here, "../draco"),
+    path.resolve(here, "../extra-runtime/draco"),
+  ];
+  const candidates = [...stagedRoots.map((dir) => path.join(dir, "node_modules", DRACO_PACKAGE)), DRACO_PACKAGE];
+  for (const candidate of candidates) {
+    try {
+      return coreRequire.resolve(candidate);
+    } catch {
+      // Development and packaged apps resolve the same CommonJS package from different roots.
+    }
+  }
+  throw new Error("Draco package is missing");
+}
+
+/** Loads a Draco WASM binary from node_modules or staged Desktop runtime paths. */
+export async function resolveDracoWasmBinary(
+  filename: "draco_decoder_gltf.wasm" | "draco_encoder.wasm",
+): Promise<Uint8Array | undefined> {
+  const cached = dracoWasmCache.get(filename);
+  if (cached) return cached;
+  try {
+    const bytes = await readFile(path.join(path.dirname(resolveDracoPackageEntry()), filename));
+    const out = new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    dracoWasmCache.set(filename, out);
+    return out;
+  } catch {
+    return undefined;
+  }
+}
+
+function loadDraco3dGltfFactory(): {
+  createDecoderModule: (opts?: { wasmBinary?: Uint8Array }) => Promise<DracoDecoderModuleLike>;
+  createEncoderModule: (opts?: { wasmBinary?: Uint8Array }) => Promise<unknown>;
+} {
+  return coreRequire(resolveDracoPackageEntry());
+}
+
+/** Returns the singleton initialized Draco decoder module (used by `inspectGlbBuffer` and `@gltf-transform`). */
+export async function getDracoDecoderModule(): Promise<DracoDecoderModuleLike | null> {
+  if (cachedDracoDecoder) return cachedDracoDecoder;
+  if (!dracoDecoderInitPromise) {
+    dracoDecoderInitPromise = (async () => {
+      try {
+        const wasmBinary = await resolveDracoWasmBinary("draco_decoder_gltf.wasm");
+        if (!wasmBinary) throw new Error("Draco WASM decoder is missing");
+        const draco3d = loadDraco3dGltfFactory();
+        const instance = await draco3d.createDecoderModule({ wasmBinary: boundDracoWasmMemory(wasmBinary) });
+        cachedDracoDecoder = instance;
+        return instance;
+      } catch {
+        dracoDecoderInitPromise = null;
+        return null;
+      }
+    })();
+  }
+  return dracoDecoderInitPromise;
+}
+
+/** Returns the singleton initialized Draco encoder module (used by `@gltf-transform`). */
+export async function getDracoEncoderModule(): Promise<unknown | null> {
+  if (!dracoEncoderInitPromise) {
+    dracoEncoderInitPromise = (async () => {
+      try {
+        const wasmBinary = await resolveDracoWasmBinary("draco_encoder.wasm");
+        if (!wasmBinary) throw new Error("Draco WASM encoder is missing");
+        const draco3d = loadDraco3dGltfFactory();
+        return await draco3d.createEncoderModule({ wasmBinary: boundDracoWasmMemory(wasmBinary) });
+      } catch {
+        dracoEncoderInitPromise = null;
+        return null;
+      }
+    })();
+  }
+  return dracoEncoderInitPromise;
+}
+
+/** Pre-initializes the Node Draco WASM decoder so both async and sync `inspectGlbBuffer` verify Draco GLBs. */
+export async function ensureGlbDracoDecoderReady(): Promise<boolean> {
+  return (await getDracoDecoderModule()) !== null;
+}
+
+interface DecodedAccessorView {
+  count: number;
+  read: (vertex: number, component: number) => number;
+}
+
+const DRACO_COMPONENTS = new Map<string, number>([["SCALAR", 1], ["VEC2", 2], ["VEC3", 3], ["VEC4", 4]]);
+type DracoArray = Int8Array<ArrayBuffer> | Uint8Array<ArrayBuffer> | Int16Array<ArrayBuffer> |
+  Uint16Array<ArrayBuffer> | Uint32Array<ArrayBuffer> | Float32Array<ArrayBuffer>;
+const DRACO_ARRAYS = new Map<number, Int8ArrayConstructor | Uint8ArrayConstructor | Int16ArrayConstructor |
+  Uint16ArrayConstructor | Uint32ArrayConstructor | Float32ArrayConstructor>([
+  [5120, Int8Array], [5121, Uint8Array], [5122, Int16Array], [5123, Uint16Array], [5125, Uint32Array], [5126, Float32Array],
+]);
+
+interface DecodedDracoAccessor extends DecodedAccessorView {
+  array: DracoArray;
+}
+
+interface DecodedDracoPrimitive {
+  indices: DecodedDracoAccessor;
+  attributes: Map<string, DecodedDracoAccessor>;
+  decodedBytes: number;
+}
+
+function getBufferViewSlice(
+  viewIndex: number,
+  views: unknown[],
+  buffers: unknown[],
+  binary: Buffer | undefined,
+  dataUriCache: Map<number, Buffer>,
+): Buffer | undefined {
+  const view = asRecord(views[viewIndex]);
+  if (!view || typeof view.buffer !== "number") return undefined;
+  const bufferIndex = view.buffer;
+  const buffer = asRecord(buffers[bufferIndex]);
+  if (!buffer || typeof buffer.byteLength !== "number") return undefined;
+  let bytes: Buffer | undefined;
+  if (buffer.uri === undefined) {
+    bytes = bufferIndex === 0 ? binary : undefined;
+  } else if (typeof buffer.uri === "string") {
+    if (!dataUriCache.has(bufferIndex)) {
+      const parsed = parseGltfDataUri(buffer.uri);
+      if (parsed) dataUriCache.set(bufferIndex, parsed.bytes);
+    }
+    bytes = dataUriCache.get(bufferIndex);
+  }
+  if (!bytes) return undefined;
+  const start = typeof view.byteOffset === "number" ? view.byteOffset : 0;
+  const length = typeof view.byteLength === "number" ? view.byteLength : 0;
+  if (!Number.isSafeInteger(start) || start < 0 || !Number.isSafeInteger(length) || length <= 0) return undefined;
+  if (start + length > Math.min(bytes.length, buffer.byteLength)) return undefined;
+  return bytes.subarray(start, start + length);
+}
+
+function readDracoAttribute(
+  draco: DracoDecoderModuleLike,
+  decoder: DracoDecoderInstance,
+  geom: DracoGeometryHandle,
+  attribute: DracoAttributeHandle,
+  count: number,
+  components: number,
+  componentType: number,
+  normalized: boolean,
+): DecodedDracoAccessor {
+  const Ctor = DRACO_ARRAYS.get(componentType)!;
+  const dataType = componentType === 5126 ? draco.DT_FLOAT32
+    : componentType === 5120 ? draco.DT_INT8
+      : componentType === 5121 ? draco.DT_UINT8
+        : componentType === 5122 ? draco.DT_INT16
+          : componentType === 5123 ? draco.DT_UINT16 : draco.DT_UINT32;
+  const totalValues = count * components;
+  const byteLength = totalValues * Ctor.BYTES_PER_ELEMENT;
+  const ptr = draco._malloc(byteLength);
+  if (!ptr) throw new Error("Draco vertex allocation failed");
+  try {
+    if (!decoder.GetAttributeDataArrayForAllPoints(geom, attribute, dataType, byteLength, ptr)) {
+      throw new Error("Invalid Draco vertex data");
+    }
+    const data = new Ctor(draco.HEAPU8.buffer, ptr, totalValues);
+    if (data instanceof Float32Array && data.some((value) => !Number.isFinite(value))) {
+      throw new Error("Non-finite Draco vertex data");
+    }
+    const array = data.slice();
+    return {
+      array,
+      count,
+      read: (v, c) => dequantizeAccessorComponent(array[v * components + c]!, componentType, normalized),
+    };
+  } finally {
+    draco._free(ptr);
+  }
+}
+
+function readDracoIndices(
+  draco: DracoDecoderModuleLike,
+  decoder: DracoDecoderInstance,
+  geom: DracoGeometryHandle,
+  count: number,
+  vertexCount: number,
+  Ctor: Uint8ArrayConstructor | Uint16ArrayConstructor | Uint32ArrayConstructor,
+): DecodedDracoAccessor {
+  const byteLength = count * Uint32Array.BYTES_PER_ELEMENT;
+  const ptr = draco._malloc(byteLength);
+  if (!ptr) throw new Error("Draco index allocation failed");
+  try {
+    if (!decoder.GetTrianglesUInt32Array(geom, byteLength, ptr)) throw new Error("Invalid Draco triangle data");
+    const source = new Uint32Array(draco.HEAPU8.buffer, ptr, count);
+    const maxIndex = Math.min(vertexCount - 1, 2 ** (Ctor.BYTES_PER_ELEMENT * 8) - 1);
+    if (source.some((value) => value > maxIndex)) throw new Error("Invalid Draco triangle index");
+    const array = new Ctor(source);
+    return { array, count, read: (i) => array[i]! };
+  } finally {
+    draco._free(ptr);
+  }
+}
+
+export function decodeDracoPrimitive(
+  draco: DracoDecoderModuleLike,
+  slice: Uint8Array,
+  dracoExt: Record<string, unknown>,
+  prim: Record<string, unknown>,
+  accessors: (Record<string, unknown> | undefined)[],
+  byteBudget = MAX_DRACO_OUTPUT_BYTES,
+  strictLimits?: { maxTriangles: number; maxVertices: number },
+): DecodedDracoPrimitive {
+  const dracoAttrs = asRecord(dracoExt.attributes);
+  const primAttrs = asRecord(prim.attributes);
+  const mode = prim.mode ?? 4;
+  // Both installed glTF consumers receive triangle lists from the Draco decoder.
+  if (!dracoAttrs || !primAttrs || !isBoundedDracoInput(slice) || mode !== 4) {
+    throw new Error("Invalid or unsupported compressed glTF geometry");
+  }
+  const position = typeof primAttrs.POSITION === "number" ? accessors[primAttrs.POSITION] : undefined;
+  const numPoints = nonnegativeInteger(position?.count, "Draco position accessor count", 1);
+  if (position?.type !== "VEC3") throw new Error("Invalid Draco position accessor");
+  const maxVertices = Math.min(strictLimits?.maxVertices ?? MAX_DRACO_VERTICES, MAX_DRACO_VERTICES);
+  const maxTriangles = Math.min(strictLimits?.maxTriangles ?? MAX_DRACO_TRIANGLES, MAX_DRACO_TRIANGLES);
+  const maxIndices = strictLimits?.maxVertices ?? MAX_DRACO_TRIANGLES * 3;
+  if (numPoints > maxVertices) throw new Error("Draco geometry exceeds its vertex budget");
+
+  let indexCtor: Uint8ArrayConstructor | Uint16ArrayConstructor | Uint32ArrayConstructor = Uint32Array;
+  let declaredIndexCount: number | undefined;
+  if (prim.indices !== undefined) {
+    const idx = accessors[nonnegativeInteger(prim.indices, "Draco index accessor")];
+    if (idx?.type !== "SCALAR" || idx.normalized || idx.sparse !== undefined) {
+      throw new Error("Invalid Draco index accessor");
+    }
+    switch (idx.componentType) {
+      case 5121: indexCtor = Uint8Array; break;
+      case 5123: indexCtor = Uint16Array; break;
+      case 5125: break;
+      default: throw new Error("Invalid Draco index component type");
+    }
+    declaredIndexCount = nonnegativeInteger(idx.count, "Draco index count", 3);
+    if (declaredIndexCount % 3 !== 0) throw new Error("Invalid Draco index count");
+    if (declaredIndexCount > maxIndices || declaredIndexCount / 3 > maxTriangles) {
+      throw new Error("Draco geometry exceeds its triangle or index budget");
+    }
+  }
+
+  let decodedBytes = (declaredIndexCount ?? 0) * indexCtor.BYTES_PER_ELEMENT;
+  const descriptors = Object.entries(dracoAttrs).map(([semantic, value]) => {
+    const id = nonnegativeInteger(value, "Draco attribute ID");
+    const acc = accessors[nonnegativeInteger(primAttrs[semantic], "Draco attribute accessor")];
+    const components = typeof acc?.type === "string" ? DRACO_COMPONENTS.get(acc.type) : undefined;
+    const componentType = acc?.componentType;
+    const Ctor = typeof componentType === "number" ? DRACO_ARRAYS.get(componentType) : undefined;
+    const normalized = acc?.normalized === true;
+    const validShape = /^(?:POSITION|NORMAL)$/.test(semantic) ? components === 3
+      : /^(?:TANGENT|JOINTS_\d+|WEIGHTS_\d+)$/.test(semantic) ? components === 4
+        : /^TEXCOORD_\d+$/.test(semantic) ? components === 2
+          : /^COLOR_\d+$/.test(semantic) ? components === 3 || components === 4 : true;
+    if (id > 0xffff_ffff || !components || !validShape || typeof componentType !== "number" || !Ctor || acc?.count !== numPoints ||
+        acc.sparse !== undefined || (normalized && (componentType === 5125 || componentType === 5126))) {
+      throw new Error("Invalid Draco attribute accessor");
+    }
+    decodedBytes += numPoints * components * Ctor.BYTES_PER_ELEMENT;
+    if (decodedBytes > byteBudget) throw new Error("Draco geometry exceeds its decoded byte budget");
+    return { semantic, id, components, componentType, normalized };
+  });
+  if (descriptors.length === 0) throw new Error("Missing Draco attribute map");
+
+  const input = new Int8Array(slice.buffer, slice.byteOffset, slice.byteLength);
+  const decoder = new draco.Decoder();
+  let geom: DracoGeometryHandle | undefined;
+  try {
+    if (!decoder.ptr) throw new Error("Could not allocate a Draco decoder");
+    if (decoder.GetEncodedGeometryType(input) !== draco.TRIANGULAR_MESH) {
+      throw new Error("Unsupported compressed glTF geometry type");
+    }
+    geom = new draco.Mesh();
+    if (!geom.ptr) throw new Error("Could not allocate a Draco mesh");
+    const status = decoder.DecodeArrayToMesh(input, input.byteLength, geom);
+    try {
+      if (!status.ptr || !status.ok()) throw new Error("Cannot decode compressed glTF geometry");
+    } finally {
+      forgetDracoBorrowedHandle(draco, status);
+    }
+    const numFaces = geom.num_faces();
+    const numIndices = numFaces * 3;
+    if (numFaces > maxTriangles || numIndices > maxIndices) {
+      throw new Error("Draco geometry exceeds its triangle or index budget");
+    }
+    if (numFaces < 1 || geom.num_points() !== numPoints ||
+        (declaredIndexCount !== undefined && numIndices !== declaredIndexCount)) {
+      throw new Error("Draco geometry counts do not match the glTF accessors");
+    }
+    if (declaredIndexCount === undefined) decodedBytes += numIndices * indexCtor.BYTES_PER_ELEMENT;
+    if (decodedBytes > byteBudget) throw new Error("Draco geometry exceeds its decoded byte budget");
+
+    const attributes = new Map<string, DecodedDracoAccessor>();
+    for (const { semantic, id, components, componentType, normalized } of descriptors) {
+      const attribute = decoder.GetAttributeByUniqueId(geom, id);
+      if (!attribute?.ptr) throw new Error("Missing Draco vertex attribute");
+      try {
+        if (attribute.num_components() !== components) throw new Error("Invalid Draco attribute size");
+        attributes.set(semantic, readDracoAttribute(draco, decoder, geom, attribute, numPoints, components, componentType, normalized));
+      } finally {
+        forgetDracoBorrowedHandle(draco, attribute);
+      }
+    }
+    const indices = readDracoIndices(draco, decoder, geom, numIndices, numPoints, indexCtor);
+    return { indices, attributes, decodedBytes };
+  } catch (error) {
+    // A WASM trap may leave temporary C++ allocations live. Retire the cached module.
+    if (error instanceof Error && error.name === "RuntimeError") {
+      cachedDracoDecoder = null;
+      dracoDecoderInitPromise = null;
+    }
+    throw error;
+  } finally {
+    try {
+      if (geom) draco.destroy(geom);
+    } finally {
+      draco.destroy(decoder);
+    }
+  }
+}
 
 export interface GlbBounds {
   min: [number, number, number];
@@ -197,7 +588,7 @@ function parseGlbJsonChunk(
   const extensionsUsed = optionalArray(root, "extensionsUsed").filter((e): e is string => typeof e === "string");
   const extensionsRequired = optionalArray(root, "extensionsRequired").filter((e): e is string => typeof e === "string");
   const compressedExtensionsFound = new Set(
-    [...extensionsUsed, ...extensionsRequired].filter(e => e === DRACO_EXTENSION || MESHOPT_EXTENSIONS.some(name => name === e)),
+    [...extensionsUsed, ...extensionsRequired].filter(e => MESHOPT_EXTENSIONS.some(name => name === e)),
   );
   const meshoptFallbacks = new Set<number>();
   const realBuffers = new Set<number>();
@@ -278,11 +669,44 @@ function parseGlbJsonChunk(
     }
   }
 
+  // The renderer can load any authored scene. Validate each Draco primitive once,
+  // including those outside the default scene, under one decoded byte budget.
+  const dracoPrimitives = new Map<Record<string, unknown>, DecodedDracoPrimitive>();
+  const dracoDataUriCache = new Map<number, Buffer>();
+  let dracoBytesRemaining = MAX_DRACO_OUTPUT_BYTES;
+  for (const mesh of meshes) {
+    for (const item of asArray(asRecord(mesh)?.primitives)) {
+      signal?.throwIfAborted();
+      const prim = asRecord(item);
+      const extension = asRecord(prim?.extensions)?.[DRACO_EXTENSION];
+      if (!prim || extension === undefined) continue;
+      try {
+        const ext = asRecord(extension);
+        const view = ext && nonnegativeInteger(ext.bufferView, "Draco bufferView");
+        const slice = view === undefined ? undefined : getBufferViewSlice(view, views, buffers, binary, dracoDataUriCache);
+        if (!ext || !slice || !cachedDracoDecoder || !extensionsUsed.includes(DRACO_EXTENSION)) {
+          throw new Error("Cannot verify compressed glTF geometry");
+        }
+        const decoded = decodeDracoPrimitive(cachedDracoDecoder, slice, ext, prim, accessors, dracoBytesRemaining, strictGeometry);
+        dracoPrimitives.set(prim, decoded);
+        dracoBytesRemaining -= decoded.decodedBytes;
+      } catch (err) {
+        if (strictGeometry) throw err;
+        compressedExtensionsFound.add(DRACO_EXTENSION);
+      }
+    }
+  }
+  if (extensionsRequired.includes(DRACO_EXTENSION) && dracoPrimitives.size === 0) {
+    compressedExtensionsFound.add(DRACO_EXTENSION);
+  }
+  if (strictGeometry && compressedExtensionsFound.size > 0) throw new Error("Cannot verify compressed glTF geometry");
+
   let primitiveCount = 0;
   let vertexCount = 0;
   let triangleCount = 0;
   let checkedVertices = 0;
   let checkedElements = 0;
+  let referencedDracoVertices = 0;
   let hasSkinningAttributes = false;
   let hasMorphTargets = false;
   let minX = Infinity;
@@ -333,12 +757,19 @@ function parseGlbJsonChunk(
       vertexCount += posCount;
 
       const hasDraco = asRecord(prim.extensions)?.[DRACO_EXTENSION] !== undefined;
-      if (hasDraco) compressedExtensionsFound.add(DRACO_EXTENSION);
+      const dracoDecoded = dracoPrimitives.get(prim);
+      if (dracoDecoded && !strictGeometry) {
+        referencedDracoVertices += posCount;
+        if (referencedDracoVertices > MAX_DRACO_VERTICES) throw new Error("Draco scene exceeds its vertex budget");
+      }
       const mode = typeof prim.mode === "number" ? prim.mode : 4; // 4 = TRIANGLES
       const idxAccIdx = typeof prim.indices === "number" ? prim.indices : -1;
       const idxAcc = idxAccIdx >= 0 ? accessors[idxAccIdx] : undefined;
-      const elemCount =
-        typeof idxAcc?.count === "number" && idxAcc.count >= 0 ? Math.floor(idxAcc.count) : posCount;
+      const elemCount = dracoDecoded?.indices
+        ? dracoDecoded.indices.count
+        : typeof idxAcc?.count === "number" && idxAcc.count >= 0
+          ? Math.floor(idxAcc.count)
+          : posCount;
 
       if (mode === 4) {
         triangleCount += Math.floor(elemCount / 3);
@@ -347,18 +778,24 @@ function parseGlbJsonChunk(
       }
 
       if (strictGeometry) {
-        if (compressedExtensionsFound.size > 0) throw new Error("Cannot verify compressed glTF geometry");
         if (triangleCount > strictGeometry.maxTriangles) throw new Error("glTF geometry exceeds its triangle budget");
         checkedElements += elemCount;
         if (checkedElements > strictGeometry.maxVertices || checkedVertices + posCount > strictGeometry.maxVertices) {
           throw new Error("glTF geometry exceeds its vertex budget");
         }
       }
-      const positions = hasDraco || (!strictGeometry && node.skin === undefined)
-        ? undefined
-        : readAccessor(posIdx, "VEC3");
+      const dracoPos = dracoDecoded?.attributes.get("POSITION");
+      const positions = dracoPos
+        ? dracoPos
+        : (hasDraco && !dracoDecoded) || (!strictGeometry && node.skin === undefined)
+          ? undefined
+          : readAccessor(posIdx, "VEC3");
       if (strictGeometry) {
-        if (!positions || (!posAcc?.sparse && posAcc?.bufferView === undefined) || ![0, 1, 2, 3, 4, 5, 6].includes(mode)) {
+        if (
+          !positions ||
+          (!dracoPos && !posAcc?.sparse && posAcc?.bufferView === undefined) ||
+          ![0, 1, 2, 3, 4, 5, 6].includes(mode)
+        ) {
           throw new Error("Invalid or missing glTF mesh positions");
         }
         const validatePositions = (accessor: NonNullable<typeof positions>, visit?: typeof extendBounds) => {
@@ -382,10 +819,14 @@ function parseGlbJsonChunk(
           if (morph?.count !== positions.count) throw new Error("Invalid glTF morph positions");
           validatePositions(morph);
         }
-        if (prim.indices !== undefined) {
-          const indices = readAccessor(idxAccIdx, "SCALAR");
-          if (!indices || !idxAcc || ![5121, 5123, 5125].includes(Number(idxAcc.componentType)) || idxAcc.normalized ||
-              (!idxAcc.sparse && idxAcc.bufferView === undefined) || indices.count > strictGeometry.maxVertices) {
+        if (prim.indices !== undefined || dracoDecoded?.indices) {
+          const indices = dracoDecoded?.indices ?? readAccessor(idxAccIdx, "SCALAR");
+          if (
+            !indices ||
+            (!dracoDecoded?.indices && (!idxAcc || ![5121, 5123, 5125].includes(Number(idxAcc.componentType)) || idxAcc.normalized ||
+              (!idxAcc.sparse && idxAcc.bufferView === undefined))) ||
+            indices.count > strictGeometry.maxVertices
+          ) {
             throw new Error("Invalid or oversized glTF mesh indices");
           }
           for (let i = 0; i < indices.count; i++) {
@@ -407,11 +848,13 @@ function parseGlbJsonChunk(
             return inverseBind ? multiplyMatrices(world, IDENTITY.map((_, k) => inverseBind.read(i, k))) : world;
           });
           const influences = Object.keys(attrs ?? {}).filter(key => /^JOINTS_\d+$/.test(key)).map(key => {
-            const j = attrs![key], w = attrs!["WEIGHTS_" + key.slice(7)];
+            const weightsKey = "WEIGHTS_" + key.slice(7);
+            const j = attrs![key], w = attrs![weightsKey];
             const jointsAcc = accessors[Number(j)], weightsAcc = accessors[Number(w)];
             if (!jointsAcc || !weightsAcc || ![5121,5123].includes(Number(jointsAcc.componentType)) || jointsAcc.normalized ||
                 !(weightsAcc.componentType === 5126 || ([5121,5123].includes(Number(weightsAcc.componentType)) && weightsAcc.normalized === true))) return;
-            const indices = readAccessor(j, "VEC4"), weights = readAccessor(w, "VEC4");
+            const indices = dracoDecoded?.attributes.get(key) ?? readAccessor(j, "VEC4");
+            const weights = dracoDecoded?.attributes.get(weightsKey) ?? readAccessor(w, "VEC4");
             return indices?.count === posCount && weights?.count === posCount ? { indices, weights } : undefined;
           });
           let usable = !!bindValid && !!positions && posCount > 0 && attrs?.JOINTS_0 !== undefined && influences.length > 0 &&
@@ -437,7 +880,15 @@ function parseGlbJsonChunk(
           } else invalidSkin = true;
         }
       } else if (!strictGeometry) {
-        visitGltfPositionBounds(posAcc, matrix, () => hasDraco ? undefined : readAccessor(posIdx, "VEC3"), extendBounds);
+        if (dracoPos) {
+          for (let v = 0; v < dracoPos.count; v++) {
+            if (v % 4096 === 0) signal?.throwIfAborted();
+            const x = dracoPos.read(v, 0), y = dracoPos.read(v, 1), z = dracoPos.read(v, 2);
+            extendBounds(transform(matrix, x, y, z, 0), transform(matrix, x, y, z, 1), transform(matrix, x, y, z, 2));
+          }
+        } else {
+          visitGltfPositionBounds(posAcc, matrix, () => hasDraco && !dracoDecoded ? undefined : readAccessor(posIdx, "VEC3"), extendBounds);
+        }
       }
     }
   }
@@ -463,7 +914,7 @@ function parseGlbJsonChunk(
   if (meshCountIsEmpty(meshes.length, primitiveCount)) {
     warnings.push("GLB contains zero renderable mesh primitives.");
   }
-  if (triangleCount > 100_000) {
+  if (triangleCount > 120_000) {
     warnings.push(`High polygon count (${triangleCount.toLocaleString()} triangles) may reduce mobile WebGL framerate.`);
   }
   if (fileBytes > 32 * 1024 * 1024) {
@@ -609,6 +1060,14 @@ export function inspectGlbBuffer(raw: Uint8Array, opts?: GlbReadOptions): GlbIns
   checkGlbSize(buf.length, opts?.maxFileBytes);
   const { json, binBytes, binary } = readGlbChunks(buf, signal);
   return parseGlbJsonChunk(json, buf.length, binBytes, signal, binary, undefined, opts?.strictGeometry);
+}
+
+/** Async glTF 2.0 validator that ensures the Draco WASM decoder is ready before verifying compressed buffers. */
+export async function inspectGlbBufferAsync(raw: Uint8Array, opts?: GlbReadOptions): Promise<GlbInspectionReport> {
+  opts?.signal?.throwIfAborted();
+  await ensureGlbDracoDecoderReady();
+  opts?.signal?.throwIfAborted();
+  return inspectGlbBuffer(raw, opts);
 }
 
 function getEmbeddedImageBytes(
@@ -772,17 +1231,26 @@ export async function inspectGlbFile(filePath: string, opts?: GlbReadOptions): P
     const { jsonBytes, binBytes } = step.value;
     const json = await readExact(20, jsonBytes);
     const doc = parseGlbDocumentJson(json);
-    const needsVertexData = asArray(doc.skins).length > 0 || asArray(doc.nodes).some(item => {
+    const hasDracoExt =
+      asArray(doc.extensionsUsed).includes(DRACO_EXTENSION) ||
+      asArray(doc.extensionsRequired).includes(DRACO_EXTENSION) ||
+      asArray(doc.meshes).some((m) =>
+        asArray(asRecord(m)?.primitives).some((p) => asRecord(asRecord(p)?.extensions)?.[DRACO_EXTENSION] !== undefined),
+      );
+    const needsVertexData = Boolean(opts?.strictGeometry) || hasDracoExt || asArray(doc.skins).length > 0 || asArray(doc.nodes).some(item => {
       const node = asRecord(item);
       return node?.rotation !== undefined || node?.matrix !== undefined;
     });
     const binary = binBytes && needsVertexData ? await readExact(28 + jsonBytes, binBytes) : undefined;
+    if (hasDracoExt) {
+      await ensureGlbDracoDecoderReady();
+    }
     const after = await fh.stat();
     if (after.size !== before.size || after.mtimeMs !== before.mtimeMs || after.ctimeMs !== before.ctimeMs) {
       throw new Error("GLB file changed during inspection");
     }
     signal?.throwIfAborted();
-    return parseGlbJsonChunk(json, before.size, binBytes, signal, binary, doc);
+    return parseGlbJsonChunk(json, before.size, binBytes, signal, binary, doc, opts?.strictGeometry);
   } finally {
     await fh.close();
   }

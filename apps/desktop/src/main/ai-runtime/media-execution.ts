@@ -29,7 +29,10 @@ import {
 } from "@pressmake/agent";
 import {
   assertNoSymlinkPath,
+  classifyModel3dAssetTier,
   createRestrictedWorkspaceOps,
+  ensureGlbDracoDecoderReady,
+  resolveModel3dTargetPolycount,
   syncDir,
 } from "@pressmake/core";
 import { computeCanonicalFingerprint, sha256Hex } from "@pressmake/protocol/node";
@@ -1257,6 +1260,19 @@ export class DesktopMediaExecutor {
         const config = await this.model3dProviderConfig(provider, modelId);
         if (!config) throw new Error(`服务商「${provider.displayName}」尚未保存 API Key。`);
         const idempotencyKey = MediaOperationIdSchema.parse(params.idempotencyKey);
+        await ensureGlbDracoDecoderReady();
+        const resolvedAssetTier =
+          params.collectionOptions?.assetTier ??
+          classifyModel3dAssetTier({
+            outputPath: params.collectionOptions?.outputPath,
+            prompt: params.prompt,
+          });
+        const resolvedTargetPolycount = resolveModel3dTargetPolycount({
+          targetPolycount: params.targetPolycount ?? params.collectionOptions?.requestedPolycount,
+          assetTier: params.collectionOptions?.assetTier,
+          outputPath: params.collectionOptions?.outputPath,
+          prompt: params.prompt,
+        });
         const request = Model3dGenerationRequestSchema.parse({
           idempotencyKey,
           providerAccountId: provider.id,
@@ -1271,7 +1287,8 @@ export class DesktopMediaExecutor {
               role: "concept-mockup" as const,
             },
           } : {}),
-          ...(params.targetPolycount !== undefined ? { targetPolycount: params.targetPolycount } : {}),
+          targetPolycount: resolvedTargetPolycount,
+          assetTier: resolvedAssetTier,
           texture: params.texture ?? true,
           pbr: params.pbr ?? true,
           rig: params.rig ?? false,
@@ -1446,6 +1463,7 @@ export class DesktopMediaExecutor {
           };
         }
 
+        await ensureGlbDracoDecoderReady();
         const attached = await this.host.backgroundMediaJobs.attachIfActive<Model3dGenerationOutcome>(job.jobId, {
           ...(opts?.waitBudgetMs !== undefined ? { waitBudgetMs: opts.waitBudgetMs } : {}),
           waitSignal: signal,

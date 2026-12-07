@@ -1,5 +1,5 @@
 import { inspectGlbRigMetadata, resolveActorRuntimeBudget } from "./actor-pipeline.js";
-import { inspectEmbeddedGlbTextures, inspectGlbBuffer, type GlbInspectionReport } from "./glb.js";
+import { ensureGlbDracoDecoderReady, inspectEmbeddedGlbTextures, inspectGlbBuffer, type GlbInspectionReport } from "./glb.js";
 
 import {
   GLB_RUNTIME_PROFILES,
@@ -8,7 +8,7 @@ import {
   type GlbRuntimeIntake,
 } from "@pressmake/protocol";
 export const GLB_RUNTIME_MAX_BYTES = 12 * 1024 * 1024;
-export const GLB_RUNTIME_DEFAULT_TRIANGLES = 60_000;
+export const GLB_RUNTIME_DEFAULT_TRIANGLES = 100_000;
 
 export { ACTOR_ROLE_BUDGETS, resolveActorRuntimeBudget, type ActorRuntimeBudget } from "./actor-pipeline.js";
 
@@ -64,4 +64,13 @@ export function assessGlbRuntimeIntake(
     budget: { triangles: limit, bytes: maxBytes, ...(tierBudget ? { maxTextureDimension: tierBudget.maxTextureDimension } : {}) },
     sceneReviewRequired: true,
   };
+}
+
+/** Async wrapper ensuring the Draco WASM decoder is initialized before evaluating intake readiness. */
+export async function assessGlbRuntimeIntakeAsync(
+  bytes: Buffer,
+  opts: Parameters<typeof assessGlbRuntimeIntake>[1] = {},
+): Promise<GlbRuntimeIntake> {
+  await ensureGlbDracoDecoderReady();
+  return assessGlbRuntimeIntake(bytes, opts);
 }

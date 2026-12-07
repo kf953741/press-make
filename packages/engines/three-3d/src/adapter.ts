@@ -160,6 +160,7 @@ const THREE_RUNTIME_IMPORTS = new Set([
   `${THREE_RUNTIME_PACKAGE}/capabilities/world-dressing`,
 ]);
 const RESERVED_STATIC_ASSET_NAMES_LOWER = new Set(["main.js", "style.css"]);
+const DRACO_ASSET_RE = /[\\/]draco[\\/]gltf[\\/](?:draco_wasm_wrapper\.js|draco_decoder\.wasm)$/;
 const BUILD_IO_CONCURRENCY = 8;
 const REQUIRED_FILES = [
   "index.html",
@@ -311,6 +312,33 @@ function createConstrainedResolverPlugin(
           };
         }
         return { path: realTarget };
+      });
+
+      build.onLoad({ filter: DRACO_ASSET_RE }, async (args) => {
+        const file = path.basename(args.path);
+        const expected = path.join(canonicalThreeRoot, "examples", "jsm", "libs", "draco", "gltf", file);
+        if (path.relative(expected, args.path) !== "") return;
+        const realTarget = await verifyInsideRootNoSymlink(expected, canonicalThreeRoot);
+        if (file === "draco_decoder.wasm") {
+          return { contents: await readFile(realTarget), loader: "binary" };
+        }
+        const rawSource = await readFile(realTarget, "utf8");
+        const browserSource = rawSource
+          .replace(/\brequire\s*\(\s*["']fs["']\s*\)/g, "void 0")
+          .replace(/\brequire\s*\(\s*["']path["']\s*\)/g, "void 0");
+        const contents = [
+          "const __pmDracoFactory = ((module, exports, define, require, process, __filename, __dirname) => {",
+          browserSource,
+          "return typeof DracoDecoderModule === 'function' ? DracoDecoderModule : (module.exports && (module.exports.default || module.exports));",
+          "})({ exports: {} }, {}, undefined, undefined, undefined, undefined, undefined);",
+          "export default __pmDracoFactory;",
+          "export { __pmDracoFactory as DracoDecoderModule };",
+        ].join("\n");
+        return {
+          contents,
+          loader: "js",
+          resolveDir: path.dirname(realTarget),
+        };
       });
 
       if (immutableSourceFiles) {

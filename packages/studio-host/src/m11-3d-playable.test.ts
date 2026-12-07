@@ -4,10 +4,10 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   buildMinimalValidGlb,
-  discoverBlenderCli,
   encodePngRgba,
   generateProceduralGlbBuffer,
   inspectGlbBuffer,
+  optimizeGlbZeroBlender,
   type PlaytestExecutor,
 } from "@pressmake/core";
 import { Three3DEngineAdapter } from "@pressmake/engine-three-3d";
@@ -408,8 +408,7 @@ describe("M11: Procedural 3D (.glb) Prop Workshop & MRAID Playable Ad Single-Fil
     }
   });
 
-  it("validates and adapts a character slot in CreatorSession, committing its GLB and sidecar together", async (ctx) => {
-    if (!(await discoverBlenderCli()).compatible) ctx.skip();
+  it("adapts a Draco character in CreatorSession and commits and undoes its GLB and sidecar together", async () => {
     const root = await mkdtemp(path.join(os.tmpdir(), "pm-m11-adapt-slot-"));
     dirs.push(root);
     const projectDir = path.join(root, "game");
@@ -449,7 +448,9 @@ describe("M11: Procedural 3D (.glb) Prop Workshop & MRAID Playable Ad Single-Fil
       expect((await host.getCreatorSessionState(ids)).documentView.assetSlots.find(s => s.slotId === "hero-model")?.adoptedHash)
         .toBe(originalHash);
 
-      const replacement = generateProceduralGlbBuffer({ preset: "crate", scale: 0.4, primaryHex: "#F99A2C" }).glbBuffer;
+      const optimized = await optimizeGlbZeroBlender(generateProceduralGlbBuffer({ preset: "crate", scale: 0.4, primaryHex: "#F99A2C" }).glbBuffer);
+      expect(optimized.dracoEncoded).toBe(true);
+      const replacement = optimized.bytes;
       await writeFile(sourceFilePath, replacement);
       const preview = await host.importAndAdoptLocalAsset(local);
       expect(preview.sessionAdoption?.result.status).toBe("accepted");

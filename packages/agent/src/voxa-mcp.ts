@@ -1,5 +1,6 @@
 import {
   MAX_VOXA_PROMPT_CHARS,
+  MODEL3D_STANDARD_POLYCOUNT,
   Model3dGenerationRequestSchema,
   Model3dJobPollResultSchema,
   type Model3dGenerationRequest,
@@ -17,7 +18,7 @@ import {
 export const DEFAULT_VOXA_MCP_URL = "https://voxa3d.ai/mcp";
 export const DEFAULT_VOXA_MODEL = "textured";
 export const DEFAULT_VOXA_MAX_WAIT_MS = 900_000;
-export const DEFAULT_VOXA_EXPORT_POLYCOUNT = 10_000;
+export const DEFAULT_VOXA_EXPORT_POLYCOUNT = MODEL3D_STANDARD_POLYCOUNT;
 export const DEFAULT_VOXA_EXPORT_MAX_WAIT_MS = 600_000;
 export const VOXA_MAX_CONCURRENT_TASKS = 2;
 
@@ -116,6 +117,11 @@ export interface VoxaMcpConnectionTestResult {
 export interface PollVoxaMcpOptions {
   model?: string;
   targetPolycount?: number;
+  /**
+   * Legacy opt-in for Voxa cloud `create_export`. Defaults to `false` so tasks download the watertight
+   * `task.model_urls.glb` directly and run PressMake's zero-Blender local WASM optimizer instead.
+   */
+  useCloudExport?: boolean;
   waitSeconds?: number;
   exportPollIntervalMs?: number;
   exportMaxPolls?: number;
@@ -879,7 +885,11 @@ async function resolveOptimizedVoxaExportUrl(
 
   if (opts?.existingExportFallbackReason) return { state: "fallback", reason: opts.existingExportFallbackReason };
   const existingExportId = safeVoxaId(opts?.existingExportId, secrets);
-  if (existingExportId) return pollExistingExport(existingExportId, opts?.exportStartedAtMs ?? now());
+  if (opts?.existingExportId !== undefined) {
+    return existingExportId
+      ? pollExistingExport(existingExportId, opts.exportStartedAtMs ?? now())
+      : { state: "fallback", reason: "Saved Voxa3D export ID is invalid. Using the original GLB." };
+  }
 
   opts?.signal?.throwIfAborted();
   if (opts?.beforeExportCreate?.() === false) {
@@ -1018,12 +1028,18 @@ export async function pollVoxaMcpModel3dJob(
       pickUrlString(modelUrls?.glb) ??
       pickUrlString(resultRec?.model_url) ??
       pickUrlString(task.model_url);
+    // Default: skip Voxa cloud `create_export` (which introduces thousands of UV-seam cracks) and
+    // download the watertight `task.model_urls.glb` directly for local zero-Blender WASM optimization.
+    // Only invoke cloud `create_export` when explicitly opted in via `opts.useCloudExport === true`.
     const modeLower = (
       typeof task.mode === "string" ? task.mode : (opts?.model ?? cfg.model ?? "")
     ).trim().toLowerCase();
     // Already-submitted jobs can still use the retired mode and have a native low-poly artifact.
     const isLowpolyMode = modeLower === "lowpoly" || modeLower === "lowpoly_textured";
-    const exportPolycount = isLowpolyMode ? undefined : (opts?.targetPolycount ?? DEFAULT_VOXA_EXPORT_POLYCOUNT);
+    const exportPolycount =
+      opts?.useCloudExport === true && !isLowpolyMode
+        ? (opts.targetPolycount ?? DEFAULT_VOXA_EXPORT_POLYCOUNT)
+        : undefined;
 
     if (exportPolycount !== undefined && !fallbackReason) {
       const resolution = await resolveOptimizedVoxaExportUrl(cfg, taskId, exportPolycount, modeLower !== "mesh", opts);

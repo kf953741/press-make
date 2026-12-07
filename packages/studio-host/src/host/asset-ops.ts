@@ -41,7 +41,7 @@ import {
   generateCandidateAsset,
   generateProceduralGlbBuffer,
   importLocalCandidateAsset,
-  inspectGlbBuffer,
+  inspectGlbBufferAsync,
   inspectGlbInWorkspace,
   probeImageBytes,
   processActorGlbInWorkspace,
@@ -340,7 +340,7 @@ async function adaptLocalModelForSlotIfNeeded(params: {
   previousContract?: ActorContractFile | null | undefined;
 }): Promise<{ bytes: Buffer; contract: ActorContractFile | null }> {
   const { slot, beforeBytes, afterBytes, maxFileBytes, signal, previousContract } = params;
-  const beforeInspection = inspectGlbBuffer(beforeBytes, signal ? { signal } : {});
+  const beforeInspection = await inspectGlbBufferAsync(beforeBytes, signal ? { signal } : {});
   const inspectionOpts = {
     maxFileBytes,
     ...(signal ? { signal } : {}),
@@ -348,7 +348,7 @@ async function adaptLocalModelForSlotIfNeeded(params: {
   };
   let afterInspection;
   try {
-    afterInspection = inspectGlbBuffer(afterBytes, inspectionOpts);
+    afterInspection = await inspectGlbBufferAsync(afterBytes, inspectionOpts);
   } catch (error) {
     signal?.throwIfAborted();
     if (error instanceof Error && /budget/.test(error.message)) {
@@ -362,7 +362,7 @@ async function adaptLocalModelForSlotIfNeeded(params: {
     adoptedPath: slot.adoptedPath,
   };
   const fit = evaluateModelSlotFit(beforeInspection, afterInspection, fitOpts);
-  if (fit.status === "rejected" || (fit.category === "static-prop" && fit.status !== "ok")) {
+  if (fit.status === "rejected" || (fit.category === "static-prop" && fit.status !== "ok" && (!fit.needsNormalization || fit.needsActorRigAdapt))) {
     throw new ModelSlotFitError(fit);
   }
   if (fit.status === "ok" && !previousContract) {
@@ -392,18 +392,26 @@ async function adaptLocalModelForSlotIfNeeded(params: {
       role,
       targetHeightMeters: fit.targetHeightMeters ?? beforeInspection.heightMeters ?? 1.75,
       autoRig,
+      preferWasm: !autoRig,
+      centerOnOrigin: fit.needsNormalization,
       preserveOriginalGeometry: true,
       textureEncoding: "preserve",
       ...(signal ? { signal } : {}),
     });
-    if (fit.needsNormalization && processed.mode !== "blender-normalized") {
+    if (
+      fit.needsNormalization &&
+      processed.mode !== "blender-normalized" &&
+      processed.mode !== "wasm-normalized"
+    ) {
       throw new ModelSlotFitError(
         fit,
-        "新模型需要调整尺寸和原点。安装 Blender 4.0 或更高版本后，可以在这里自动调整",
+        autoRig
+          ? "该角色槽位需要自动绑定骨骼。安装 Blender 4.0 或更高版本后，可以在这里自动绑定并调整原点"
+          : "新模型自动调整尺寸和原点失败，请检查 GLB 文件是否完整",
       );
     }
     const adaptedBytes = await ops.readBytes(slot.adoptedPath, { maxFileBytes, ...(signal ? { signal } : {}) });
-    const adapted = inspectGlbBuffer(adaptedBytes, inspectionOpts);
+    const adapted = await inspectGlbBufferAsync(adaptedBytes, inspectionOpts);
     if (adapted.animationCount < beforeInspection.animationCount ||
         (mustPreserveRig && !adapted.hasSkinningAttributes) ||
         (previousContract?.readyForAnimation && !processed.readyForAnimation)) {
@@ -674,7 +682,7 @@ export async function readWorkspaceMediaAssetOp(
       }
     }
     if (buf !== null) {
-      const glb = inspectGlbBuffer(buf);
+      const glb = await inspectGlbBufferAsync(buf);
       return {
         path: rel,
         kind: "model3d",
@@ -1380,7 +1388,7 @@ export async function convertBlendToGlbOp(
     }
     if (manifest && matchingModelSlots.length > 0) {
       if (previousGlbBytes) {
-        const beforeInspection = inspectGlbBuffer(previousGlbBytes, { maxFileBytes: MAX_MODEL3D_FILE_BYTES, signal });
+        const beforeInspection = await inspectGlbBufferAsync(previousGlbBytes, { maxFileBytes: MAX_MODEL3D_FILE_BYTES, signal });
         if (beforeInspection.valid && !beforeInspection.skinCount && !beforeInspection.animationCount && !beforeInspection.jointCount) {
           const primarySlot = matchingModelSlots[0];
           assertModelSlotFit(beforeInspection, result.inspection, {

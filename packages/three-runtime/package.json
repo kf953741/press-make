@@ -55,6 +55,14 @@
       "types": "./dist/actor-loader.d.ts",
       "import": "./dist/actor-loader.js"
     },
+    "./draco-decoder": {
+      "types": "./dist/draco-decoder.d.ts",
+      "import": "./dist/draco-decoder.js"
+    },
+    "./draco-wasm": {
+      "types": "./dist/draco-wasm.d.ts",
+      "import": "./dist/draco-wasm.js"
+    },
     "./manifest-model-loader": {
       "types": "./dist/manifest-model-loader.d.ts",
       "import": "./dist/manifest-model-loader.js"

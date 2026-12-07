@@ -4,21 +4,24 @@ import { defineTool, type ToolDefinition } from "@earendil-works/pi-coding-agent
 import {
   KITBASH_RECIPES,
   assessGlbRuntimeIntake,
+  classifyModel3dAssetTier,
   decodeImageRgba,
   encodePngRgba,
   MAX_MEDIA_FILE_BYTES,
+  MODEL3D_MAX_TARGET_POLYCOUNT,
   MAX_MODEL3D_FILE_BYTES,
   findModel3dSlotsAtPath,
   generateParametricKitbash,
   generateProceduralGlbBuffer,
   inspectGlbInWorkspace,
-  inspectGlbBuffer,
+  inspectGlbBufferAsync,
   loadOfflineArtKitManifest,
   materializeArtKitFiles,
   processActorGlbInWorkspace,
   proceduralGlbProvenance,
   reconcileWrittenImages,
   removeBackgroundRgba,
+  resolveModel3dTargetPolycount,
   WorkspaceFileHashConflictError,
   type KitbashRecipe,
   type RestrictedWorkspaceOps,
@@ -67,7 +70,6 @@ import { convertBlendToGlb, discoverBlenderCli } from "./blender-tools.js";
 import { sniffImageMediaType } from "./codex/images.js";
 import type { MediaJobReadyNotice } from "./media-background-jobs.js";
 import { redactMediaProviderText } from "./media-network.js";
-import { snapVoxaExportPolycount } from "./voxa-mcp.js";
 import {
   AUDIO_PRESETS,
   checkPixelArtInWorkspace,
@@ -302,6 +304,7 @@ export interface UnifiedHostGenerateModel3dArgs {
     mediaType: "image/png" | "image/jpeg" | "image/webp";
   };
   targetPolycount?: number;
+  assetTier?: "standard" | "hero";
   texture?: boolean;
   pbr?: boolean;
   rig?: boolean;
@@ -987,18 +990,17 @@ async function finishMediaTool(
     }
     const generated = result.result;
     const mediaType = generated.mediaType;
-    const bytes = Buffer.from(generated.bytes);
+    const bytes = Buffer.from(generated.bytes.buffer, generated.bytes.byteOffset, generated.bytes.byteLength);
     if (!bytes.byteLength) throw new Error("Media generator returned empty bytes");
-    const report = inspectGlbBuffer(bytes);
+    const report = await inspectGlbBufferAsync(bytes);
     if (!report.valid || !report.selfContained) {
       throw new Error("Generated model must be a valid, self-contained GLB");
     }
-    const isVoxa = generated.provider.trim().toLowerCase() === "voxa3d";
     if (report.triangleCount < 1) throw new Error("Generated GLB has no drawable triangles");
     const runtimeTriangleLimit =
       modelIntake?.maxTriangles ??
-      (isVoxa && modelIntake?.requestedPolycount
-        ? Math.ceil(snapVoxaExportPolycount(modelIntake.requestedPolycount) * 1.2)
+      (modelIntake?.requestedPolycount
+        ? Math.min(MODEL3D_MAX_TARGET_POLYCOUNT, Math.ceil(modelIntake.requestedPolycount * 1.2))
         : undefined);
     const readiness = assessGlbRuntimeIntake(bytes, {
       inspection: report,
@@ -1647,7 +1649,21 @@ async function executeHostOperation(
       const requested = rawArgs.targetPolycount;
       if (requested !== undefined && (typeof requested !== "number" || !Number.isSafeInteger(requested) ||
           requested < 100 || requested > 300_000)) throw new Error("targetPolycount must be between 100 and 300000");
-      const requestedPolycount = typeof requested === "number" ? requested : intake.maxTriangles;
+      const rawAssetTier = rawArgs.assetTier;
+      if (rawAssetTier !== undefined && rawAssetTier !== "standard" && rawAssetTier !== "hero") {
+        throw new Error("assetTier must be standard or hero");
+      }
+      const resolvedAssetTier = rawAssetTier ?? classifyModel3dAssetTier({
+        outputPath,
+        prompt,
+      });
+      const explicitPolycount = typeof requested === "number" ? requested : rawAssetTier ? undefined : intake.maxTriangles;
+      const requestedPolycount = resolveModel3dTargetPolycount({
+        targetPolycount: explicitPolycount,
+        assetTier: rawAssetTier,
+        outputPath,
+        prompt,
+      });
       let referenceImage: UnifiedHostGenerateModel3dArgs["referenceImage"];
       if (typeof rawArgs.referencePath === "string" && rawArgs.referencePath.trim()) {
         const safeRef = assertSafeRelativePosixPath(rawArgs.referencePath.trim());
@@ -1660,9 +1676,10 @@ async function executeHostOperation(
       const collectionOptions: MediaJobCollectionOptions = {
         outputPath,
         assetProfile: intake.profile,
+        assetTier: resolvedAssetTier,
         assetUsage: intake.usage,
         ...(intake.maxTriangles !== undefined ? { maxGameTriangles: intake.maxTriangles } : {}),
-        ...(requestedPolycount !== undefined ? { requestedPolycount } : {}),
+        requestedPolycount,
         expectedOutputBaseHash,
       };
       return finishMediaTool(
@@ -1679,7 +1696,8 @@ async function executeHostOperation(
             ...(typeof rawArgs.modelId === "string" && rawArgs.modelId.trim() ? { modelId: rawArgs.modelId.trim() } : {}),
             mode: rawArgs.mode === "image-to-3d" || referenceImage ? "image-to-3d" : "text-to-3d",
             ...(referenceImage ? { referenceImage } : {}),
-            ...(requestedPolycount !== undefined ? { targetPolycount: requestedPolycount } : {}),
+            targetPolycount: requestedPolycount,
+            assetTier: resolvedAssetTier,
             ...(typeof rawArgs.texture === "boolean" ? { texture: rawArgs.texture } : {}),
             ...(typeof rawArgs.pbr === "boolean" ? { pbr: rawArgs.pbr } : {}),
             ...(typeof rawArgs.rig === "boolean" ? { rig: rawArgs.rig } : {}),
@@ -1691,7 +1709,7 @@ async function executeHostOperation(
         {
           modelIntake: {
             ...intake,
-            ...(requestedPolycount !== undefined ? { requestedPolycount } : {}),
+            requestedPolycount,
             explicitUsage: rawArgs.assetUsage !== undefined,
             explicitProfile: rawArgs.assetProfile !== undefined,
             explicitMaxTriangles: rawArgs.maxGameTriangles !== undefined,
@@ -1791,7 +1809,7 @@ async function executeHostOperation(
       const intake = modelIntakeOptions(rawArgs, relPath);
       if (rawArgs.assetProfile !== undefined || rawArgs.maxGameTriangles !== undefined) {
         const bytes = await ctx.ops.readBytes(relPath, { maxFileBytes: MAX_MODEL3D_FILE_BYTES });
-        const report = inspectGlbBuffer(bytes);
+        const report = await inspectGlbBufferAsync(bytes);
         const readiness = assessGlbRuntimeIntake(bytes, {
           inspection: report, profile: intake.profile,
           ...(intake.maxTriangles === undefined ? {} : { maxTriangles: intake.maxTriangles }),

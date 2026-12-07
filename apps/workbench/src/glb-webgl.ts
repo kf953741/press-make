@@ -2,15 +2,20 @@
  * Lazy-loaded Three.js WebGL PBR GLB viewer bundle for Press Make Workbench.
  *
  * Security & CSP invariants:
- * - Workbench CSP sets `connect-src 'none'`, `script-src 'self'`, `img-src 'self' data: blob:`.
- * - NEVER calls `fetch()` or `GLTFLoader.load()`, and NEVER uses Three's default
+ * - Workbench CSP sets `connect-src 'none'`, `script-src 'self' 'wasm-unsafe-eval'`,
+ *   `img-src 'self' data: blob:`.
+ * - NEVER calls `fetch()`, `GLTFLoader.load()`, or `new Worker()`, and NEVER uses Three's default
  *   `ImageBitmapLoader` (which calls `fetch(blobUrl)` and fails under `connect-src 'none'`).
- * - Decodes embedded GLB image bytes via `Blob -> URL.createObjectURL -> new Image()`
+ * - Decodes embedded GLB image bytes (PNG/JPEG/WebP) via `Blob -> URL.createObjectURL -> new Image()`
  *   (`img-src blob:`), revoking the object URL immediately in `onload`/`onerror`.
+ * - Decodes `KHR_draco_mesh_compression` & `EXT_meshopt_compression` on the main thread via
+ *   bundled inline WASM decoders with ZERO Web Workers and ZERO network requests.
  * - Rejects any external `http:`/`https:`/relative URI in GLB images or buffers.
  */
 
 import * as THREE from "three";
+import { InlineDracoLoader } from "@pressmake/three-runtime/draco-decoder";
+import { MAX_DRACO_OUTPUT_BYTES } from "@pressmake/three-runtime/draco-wasm";
 import {
   GLTFLoader,
   type GLTF,
@@ -502,8 +507,16 @@ export function installOfflineCspTexturePlugin(loader: GLTFLoader): GLTFLoader {
         const textures = Array.isArray(json.textures) ? json.textures : [];
         const textureDef = textures[textureIndex] as Record<string, unknown> | undefined;
         if (!textureDef || typeof textureDef !== "object") return null;
-        if (typeof textureDef.source !== "number") return null;
-        return buildOfflineTexture(textureIndex, textureDef.source);
+        const extensions = textureDef.extensions as Record<string, unknown> | undefined;
+        const webpExt = extensions?.EXT_texture_webp as Record<string, unknown> | undefined;
+        const sourceIndex =
+          typeof webpExt?.source === "number"
+            ? webpExt.source
+            : typeof textureDef.source === "number"
+              ? textureDef.source
+              : null;
+        if (sourceIndex === null) return null;
+        return buildOfflineTexture(textureIndex, sourceIndex);
       },
     };
   });
@@ -596,8 +609,95 @@ function toError(err: unknown): Error {
   return new Error(String(err));
 }
 
-function parseGlbWithOfflineLoader(bytes: Uint8Array): Promise<GLTF> {
+interface WorkbenchMeshoptDecoderLike {
+  readonly supported?: boolean;
+  readonly ready?: Promise<void>;
+  decodeGltfBufferAsync?: (
+    count: number,
+    size: number,
+    source: Uint8Array,
+    mode: string,
+    filter?: string,
+  ) => Promise<Uint8Array>;
+  decodeGltfBuffer?: (
+    target: Uint8Array,
+    count: number,
+    size: number,
+    source: Uint8Array,
+    mode: string,
+    filter?: string,
+  ) => void;
+}
+
+let cachedWorkbenchMeshoptPromise: Promise<WorkbenchMeshoptDecoderLike | null> | null = null;
+
+function loadWorkbenchMeshoptDecoder(): Promise<WorkbenchMeshoptDecoderLike | null> {
+  if (!cachedWorkbenchMeshoptPromise) {
+    cachedWorkbenchMeshoptPromise = (async () => {
+      try {
+        const mod = (await import("three/examples/jsm/libs/meshopt_decoder.module.js")) as unknown as {
+          readonly MeshoptDecoder?: WorkbenchMeshoptDecoderLike;
+        };
+        const decoder = mod.MeshoptDecoder;
+        if (!decoder || decoder.supported === false) return null;
+        if (decoder.ready) await decoder.ready;
+        return decoder;
+      } catch {
+        return null;
+      }
+    })();
+  }
+  return cachedWorkbenchMeshoptPromise;
+}
+
+function createWorkbenchLazyMeshoptAdapter(): WorkbenchMeshoptDecoderLike {
+  let remainingBytes = MAX_DRACO_OUTPUT_BYTES;
+  return {
+    supported: true,
+    get ready() {
+      return loadWorkbenchMeshoptDecoder().then((decoder) => decoder?.ready);
+    },
+    async decodeGltfBufferAsync(count, size, source, mode, filter) {
+      const bytes = count * size;
+      if (!Number.isSafeInteger(count) || count < 1 || !Number.isSafeInteger(size) || size < 1 || size > 256 || bytes > remainingBytes) {
+        throw new Error("Meshopt geometry exceeds the preview byte limit");
+      }
+      remainingBytes -= bytes;
+      const decoder = await loadWorkbenchMeshoptDecoder();
+      if (!decoder || decoder.supported === false) {
+        throw new Error("MeshoptDecoder unavailable in Workbench runtime");
+      }
+      if (decoder.decodeGltfBufferAsync) {
+        return decoder.decodeGltfBufferAsync(count, size, source, mode, filter);
+      }
+      if (decoder.decodeGltfBuffer) {
+        if (decoder.ready) await decoder.ready;
+        const out = new Uint8Array(bytes);
+        decoder.decodeGltfBuffer(out, count, size, source, mode, filter);
+        return out;
+      }
+      throw new Error("MeshoptDecoder missing decode implementation");
+    },
+  };
+}
+
+export function createOfflineGlbLoader(): GLTFLoader {
   const loader = installOfflineCspTexturePlugin(new GLTFLoader());
+  if (typeof WebAssembly === "object") {
+    loader.setDRACOLoader(
+      new InlineDracoLoader(undefined, MAX_DRACO_OUTPUT_BYTES) as unknown as Parameters<GLTFLoader["setDRACOLoader"]>[0],
+    );
+    loader.setMeshoptDecoder(
+      createWorkbenchLazyMeshoptAdapter() as Parameters<
+        GLTFLoader["setMeshoptDecoder"]
+      >[0],
+    );
+  }
+  return loader;
+}
+
+export function parseGlbWithOfflineLoader(bytes: Uint8Array): Promise<GLTF> {
+  const loader = createOfflineGlbLoader();
   const exactBuffer = toExactArrayBuffer(bytes);
   return new Promise<GLTF>((resolve, reject) => {
     try {

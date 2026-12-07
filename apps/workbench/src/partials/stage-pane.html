@@ -725,6 +725,26 @@
                 <button type="button" class="studio3d-preset-chip is-active" data-ai3d-preset="game-poly" aria-pressed="true">游戏流畅面数</button>
               </div>
 
+              <div class="studio3d-tier-row" id="ai-3d-tier-row">
+                <span class="studio3d-tier-label">模型精细度</span>
+                <div class="studio3d-tier-seg" id="ai-3d-tier-seg" role="radiogroup" aria-label="3D 模型精细档位">
+                  <button
+                    type="button"
+                    class="studio3d-tier-btn is-active"
+                    data-ai3d-poly="50000"
+                    role="radio"
+                    aria-checked="true"
+                  >普通资产（默认 · 5 万面）</button>
+                  <button
+                    type="button"
+                    class="studio3d-tier-btn"
+                    data-ai3d-poly="100000"
+                    role="radio"
+                    aria-checked="false"
+                  >主角 / 车 / 船（精细 · 10 万面）</button>
+                </div>
+              </div>
+
               <details class="adv-details studio3d-dock-options" id="studio3d-dock-options" style="margin-top:8px;">
                 <summary>更多参数</summary>
                 <div class="studio3d-dock-options-body" style="padding-top:8px;">
@@ -740,9 +760,8 @@
                     <label class="field-label">
                       <span>模型精细度</span>
                       <select id="ai-3d-poly-select" class="text-field">
-                        <option value="5000">轻量（适合道具装饰，体积最小）</option>
-                        <option value="10000" selected>标准（推荐，流畅省体积）</option>
-                        <option value="20000">精细（适合特写展示，体积较大）</option>
+                        <option value="50000" selected>普通资产（默认 · 5 万面）</option>
+                        <option value="100000">主角 / 车 / 船（精细 · 10 万面）</option>
                       </select>
                     </label>
                     <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;align-self:end;padding-bottom:2px;">

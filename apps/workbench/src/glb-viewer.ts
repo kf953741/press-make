@@ -658,6 +658,7 @@ export function parseGlbTrianglesForViewer(
   let vertexCount = 0;
   let indexCount = 0;
   let totalTriangles = 0;
+  let sawDracoPrimitive = false;
   const queueMesh = (meshIndex: number, worldMat: Mat4) => {
     const definitions = asArray(asRecord(meshes[meshIndex])?.primitives);
     primitiveVisits += definitions.length;
@@ -668,6 +669,9 @@ export function parseGlbTrianglesForViewer(
       for (const definition of definitions) {
         const prim = asRecord(definition);
         if (!prim || (prim.mode ?? 4) !== 4) continue;
+        if (asRecord(asRecord(prim.extensions)?.KHR_draco_mesh_compression)) {
+          sawDracoPrimitive = true;
+        }
         const positionIndex = asRecord(prim.attributes)?.POSITION;
         const position = validIndex(positionIndex, accessors.length) ? asRecord(accessors[positionIndex]) : undefined;
         if (position?.componentType !== 5126 || position.type !== "VEC3") continue;
@@ -806,6 +810,11 @@ export function parseGlbTrianglesForViewer(
   }
 
   if (triangles.length === 0 || !Number.isFinite(minX)) {
+    if (sawDracoPrimitive || glbMetadataFromRoot(root).hasDraco) {
+      throw new Error(
+        "当前预览模式无法显示这个压缩模型，请启用 3D 加速后重试。",
+      );
+    }
     throw new Error("GLB contains no renderable triangle geometry");
   }
 
@@ -1796,12 +1805,10 @@ export class AdaptiveGlbViewer {
     if (this.disposed) return null;
     this.showCanvas2d();
 
-    let capturedError: Error | null = null;
+    this.setActiveRenderer("canvas2d", reason);
     if (!this.canvas2dViewer) {
       this.canvas2dViewer = new GlbTurntableViewer(this.canvas2d, {
-        onError: (err) => {
-          capturedError = err;
-        },
+        onError: (err) => this.callbacks.onError?.(err),
       });
     }
     this.canvas2dViewer.setAutoSpin(this.autoSpin);
@@ -1809,10 +1816,7 @@ export class AdaptiveGlbViewer {
     this.canvas2dViewer.setPaused(this.paused);
 
     const parsed = this.canvas2dViewer.loadGlbBytes(bytes);
-    if (!parsed) {
-      this.callbacks.onError?.(capturedError ?? new Error("Failed to parse GLB scene"));
-      return null;
-    }
+    if (!parsed) return null;
 
     const meta = inspectGlbViewerMetadata(bytes);
     const minY = parsed.bounds.min[1];
@@ -1833,7 +1837,6 @@ export class AdaptiveGlbViewer {
         hasBlendAlpha: meta.hasBlendAlpha,
       },
     };
-    this.setActiveRenderer("canvas2d", reason);
     this.callbacks.onSceneLoaded?.(info);
     return info;
   }

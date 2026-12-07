@@ -6,6 +6,16 @@ import { decodedBase64ByteLength, isValidSha256Hex } from "./codec.js";
 export const MAX_VOXA_PROMPT_CHARS = 600;
 export const MAX_WORKBENCH_MODEL3D_PROMPT_CHARS = 1024;
 
+/** Zero-Blender standard 3D asset targets (50k standard, 100k hero/player-controlled, 2K textures, Draco on). */
+export const MODEL3D_STANDARD_POLYCOUNT = 50_000;
+export const MODEL3D_HERO_POLYCOUNT = 100_000;
+export const MODEL3D_TARGET_TEXTURE_SIZE = 2048;
+export const MODEL3D_DRACO_DEFAULT = true;
+
+export const MODEL3D_ASSET_TIERS = ["standard", "hero"] as const;
+export const Model3dAssetTierSchema = z.enum(MODEL3D_ASSET_TIERS);
+export type Model3dAssetTier = z.infer<typeof Model3dAssetTierSchema>;
+
 const MAX_REFERENCE_IMAGE_BYTES = 16 * 1024 * 1024; // 16 MiB
 
 export const MediaReferenceImageSchema = z
@@ -354,6 +364,7 @@ export const Model3dGenerationRequestSchema = z
     mode: z.enum(["text-to-3d", "image-to-3d"]).default("text-to-3d"),
     referenceImage: MediaReferenceImageSchema.optional(),
     targetPolycount: z.number().int().min(100).max(300_000).optional(),
+    assetTier: Model3dAssetTierSchema.optional(),
     texture: z.boolean().default(true),
     pbr: z.boolean().default(true),
     rig: z.boolean().default(false),
@@ -528,6 +539,7 @@ export const MediaJobCollectionOptionsSchema = z
     transparentBackground: z.boolean().optional(),
     appliedArtDirection: z.boolean().optional(),
     assetProfile: z.enum(GLB_RUNTIME_PROFILES).optional(),
+    assetTier: Model3dAssetTierSchema.optional(),
     assetUsage: z.enum(["realtime", "source"]).optional(),
     maxGameTriangles: z.number().int().min(100).max(300_000).optional(),
     requestedPolycount: z.number().int().min(100).max(300_000).optional(),
@@ -581,6 +593,7 @@ export const Model3dResumeSettingsSchema = z.object({
   refine: z.boolean(),
   pbr: z.boolean(),
   targetPolycount: z.number().int().min(100).max(300_000).optional(),
+  assetTier: Model3dAssetTierSchema.optional(),
   rig: z.boolean().optional(),
   rigAttemptStarted: z.literal(true).optional(),
   animationPreset: z.string().trim().min(1).max(128).optional(),
