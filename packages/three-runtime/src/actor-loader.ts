@@ -1,5 +1,6 @@
 import * as THREE from "three";
 import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
+import { createInlineDracoLoader } from "./draco-decoder.js";
 import {
   createHumanoidPoseController,
   type ActorContract,
@@ -26,6 +27,8 @@ export interface LoadedGlbAsset {
 export interface ConfiguredGltfLoaderOptions {
   /** Attach three's bundled `MeshoptDecoder` for `EXT_meshopt_compression` GLBs (default true). */
   readonly meshopt?: boolean;
+  /** Attach PressMake's zero-Worker main-thread `InlineDracoLoader` for `KHR_draco_mesh_compression` GLBs (default true). */
+  readonly draco?: boolean;
   readonly manager?: THREE.LoadingManager;
 }
 
@@ -100,9 +103,10 @@ function createLazyMeshoptAdapter(): MeshoptDecoderLike {
 }
 
 /**
- * Synchronously create a `GLTFLoader` with PressMake's standard decoders attached. Meshopt-compressed
- * assets decode lazily through three's bundled WASM decoder without delaying `loadAsync()`; when
- * WebAssembly is unavailable, plain GLBs still load cleanly.
+ * Synchronously create a `GLTFLoader` with PressMake's standard decoders attached. Meshopt- and
+ * Draco-compressed assets decode lazily on the main thread through three's bundled WASM decoders
+ * without Web Workers or delaying `loadAsync()`; when WebAssembly is unavailable, plain GLBs still
+ * load cleanly.
  */
 export function createConfiguredGltfLoader(options: ConfiguredGltfLoaderOptions = {}): GLTFLoader {
   const loader = new GLTFLoader(options.manager);
@@ -112,6 +116,11 @@ export function createConfiguredGltfLoader(options: ConfiguredGltfLoaderOptions 
     } else if (typeof WebAssembly === "object") {
       loader.setMeshoptDecoder(createLazyMeshoptAdapter() as Parameters<GLTFLoader["setMeshoptDecoder"]>[0]);
     }
+  }
+  if (options.draco !== false && typeof WebAssembly === "object") {
+    loader.setDRACOLoader(
+      createInlineDracoLoader(options.manager) as unknown as Parameters<GLTFLoader["setDRACOLoader"]>[0],
+    );
   }
   return loader;
 }
@@ -153,6 +162,8 @@ export interface LoadActorWithContractOptions {
   readonly castShadow?: boolean;
   /** Attach the meshopt decoder to the GLTFLoader (default true). */
   readonly meshopt?: boolean;
+  /** Attach the zero-Worker inline Draco decoder to the GLTFLoader (default true). */
+  readonly draco?: boolean;
   readonly receiveShadow?: boolean;
   readonly bindHumanoidPose?: boolean;
   readonly onReady?: (asset: LoadedGlbAsset) => void;
@@ -336,7 +347,10 @@ export function loadActorWithContract(opts: LoadActorWithContractOptions): {
       }
 
       if (controller.signal.aborted) return;
-      const loader = createConfiguredGltfLoader({ meshopt: opts.meshopt ?? true });
+      const loader = createConfiguredGltfLoader({
+        meshopt: opts.meshopt ?? true,
+        draco: opts.draco ?? true,
+      });
       const gltf = await loadConfiguredGlb(loader, opts.glbUrl, controller.signal);
       preparedScenes = [...new Set([gltf.scene, ...gltf.scenes])];
       if (controller.signal.aborted) return;

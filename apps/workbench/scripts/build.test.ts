@@ -51,7 +51,13 @@ it("builds production Workbench without sourcemaps, removes prior dev maps, and 
   expect(webglBundle).not.toContain("sourceMappingURL=");
   expect(appBundle).not.toContain("GLTFLoader");
   expect(appBundle).not.toContain("RoomEnvironment");
+  expect(appBundle).not.toContain("DracoDecoderModule");
+  expect(appBundle).not.toContain("draco_decoder");
   expect(webglBundle).toContain("__PRESSMAKE_GLB_WEBGL__");
+  expect(webglBundle).toContain("DracoDecoderModule");
+  expect(webglBundle).not.toMatch(/require\s*\(\s*["'](?:fs|path)["']\s*\)/);
+  expect(webglBundle).not.toContain("DRACOWorker");
+  expect((await readdir(outDir)).some((name) => name.endsWith(".wasm"))).toBe(false);
   await assertBuiltWorkbenchAssets(outDir);
   await rm(path.join(outDir, "media", "tpl-cozy-garden.webp"));
   await expect(assertBuiltWorkbenchAssets(outDir)).rejects.toThrow(/tpl-cozy-garden\.webp/);

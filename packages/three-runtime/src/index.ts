@@ -121,6 +121,14 @@ export {
 } from "./ocean-surface.js";
 
 export {
+  InlineDracoLoader,
+  createInlineDracoLoader,
+  loadInlineDracoModule,
+  type InlineDracoTaskConfig,
+  type InlineDracoWasmModule,
+} from "./draco-decoder.js";
+
+export {
   createConfiguredGltfLoader,
   loadActorWithContract,
   loadMeshoptDecoder,

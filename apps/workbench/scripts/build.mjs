@@ -29,6 +29,34 @@ const bundleOutputs = ["app.js", "glb-webgl.js"];
 
 const INCLUDE_LINE_RE = /^([ \t]*)<!--\s*@include\s+([^>\s]+?)\s*-->[ \t]*$/gm;
 const INCLUDE_INLINE_RE = /<!--\s*@include\s+([^>\s]+?)\s*-->/g;
+const DRACO_WASM_WRAPPER_RE = /[\\/]examples[\\/]jsm[\\/]libs[\\/]draco[\\/]gltf[\\/]draco_wasm_wrapper\.js$/;
+
+function createDracoWrapperPlugin() {
+  return {
+    name: "workbench-draco-wasm-wrapper",
+    setup(builder) {
+      builder.onLoad({ filter: DRACO_WASM_WRAPPER_RE }, async (args) => {
+        const rawSource = readFileSync(args.path, "utf8");
+        const browserSource = rawSource
+          .replace(/\brequire\s*\(\s*["']fs["']\s*\)/g, "void 0")
+          .replace(/\brequire\s*\(\s*["']path["']\s*\)/g, "void 0");
+        const contents = [
+          "const __pmDracoFactory = ((module, exports, define, require, process, __filename, __dirname) => {",
+          browserSource,
+          "return typeof DracoDecoderModule === 'function' ? DracoDecoderModule : (module.exports && (module.exports.default || module.exports));",
+          "})({ exports: {} }, {}, undefined, undefined, undefined, undefined, undefined);",
+          "export default __pmDracoFactory;",
+          "export { __pmDracoFactory as DracoDecoderModule };",
+        ].join("\n");
+        return {
+          contents,
+          loader: "js",
+          resolveDir: path.dirname(args.path),
+        };
+      });
+    },
+  };
+}
 
 function isStrictlyInsideDir(baseDir, candidatePath) {
   const rel = path.relative(baseDir, candidatePath);
@@ -204,12 +232,8 @@ export function watchPartialsTree(dir, onHtmlChange, { watchFn = watchDirectory 
   };
 }
 
-function buildOptions(outDir, sourcemap) {
+function sharedBuildOptions(outDir, sourcemap) {
   return {
-    entryPoints: {
-      app: path.join(srcDir, "main.ts"),
-      "glb-webgl": path.join(srcDir, "glb-webgl.ts"),
-    },
     outdir: outDir,
     bundle: true,
     format: "iife",
@@ -217,6 +241,28 @@ function buildOptions(outDir, sourcemap) {
     target: ["chrome130"],
     sourcemap,
     minify: false,
+  };
+}
+
+function appBuildOptions(outDir, sourcemap) {
+  return {
+    ...sharedBuildOptions(outDir, sourcemap),
+    entryPoints: {
+      app: path.join(srcDir, "main.ts"),
+    },
+  };
+}
+
+function glbWebGlBuildOptions(outDir, sourcemap) {
+  return {
+    ...sharedBuildOptions(outDir, sourcemap),
+    entryPoints: {
+      "glb-webgl": path.join(srcDir, "glb-webgl.ts"),
+    },
+    loader: {
+      ".wasm": "binary",
+    },
+    plugins: [createDracoWrapperPlugin()],
   };
 }
 
@@ -278,24 +324,35 @@ async function prepareOutput(outDir, sourcemap) {
 export async function watchWorkbench({ outDir = distDir, sourcemap = false } = {}) {
   await prepareOutput(outDir, sourcemap);
 
-  let startedAt = 0;
-  let completeFirstBuild;
-  const firstBuild = new Promise((resolve) => { completeFirstBuild = resolve; });
-  const watcher = await context({
-    ...buildOptions(outDir, sourcemap),
-    plugins: [{
-      name: "workbench-rebuild-log",
-      setup(builder) {
-        builder.onStart(() => { startedAt = performance.now(); });
-        builder.onEnd(({ errors }) => {
-          if (errors.length === 0) {
-            console.log(`[workbench] rebuilt in ${Math.round(performance.now() - startedAt)}ms`);
-          }
-          completeFirstBuild(errors.length === 0);
-        });
-      },
-    }],
-  });
+  const createWatchBundle = async (label, options) => {
+    let startedAt = 0;
+    let completeFirstBuild;
+    const firstBuild = new Promise((resolve) => { completeFirstBuild = resolve; });
+    const ctx = await context({
+      ...options,
+      plugins: [
+        ...(options.plugins ?? []),
+        {
+          name: `workbench-rebuild-log-${label}`,
+          setup(builder) {
+            builder.onStart(() => { startedAt = performance.now(); });
+            builder.onEnd(({ errors }) => {
+              if (errors.length === 0) {
+                console.log(`[workbench] rebuilt ${label} in ${Math.round(performance.now() - startedAt)}ms`);
+              }
+              completeFirstBuild(errors.length === 0);
+            });
+          },
+        },
+      ],
+    });
+    return { ctx, firstBuild };
+  };
+
+  const [appWatcher, webglWatcher] = await Promise.all([
+    createWatchBundle("app", appBuildOptions(outDir, sourcemap)),
+    createWatchBundle("glb-webgl", glbWebGlBuildOptions(outDir, sourcemap)),
+  ]);
 
   let staticWatcher;
   let partialsWatcher;
@@ -319,7 +376,7 @@ export async function watchWorkbench({ outDir = distDir, sourcemap = false } = {
     clearTimeout(timer);
     staticWatcher?.close();
     partialsWatcher?.close();
-    await Promise.all([watcher.dispose(), copying]);
+    await Promise.all([appWatcher.ctx.dispose(), webglWatcher.ctx.dispose(), copying]);
   };
 
   try {
@@ -341,8 +398,9 @@ export async function watchWorkbench({ outDir = distDir, sourcemap = false } = {
       });
     }
 
-    await watcher.watch();
-    if (!await firstBuild) throw new Error("Initial Workbench build failed");
+    await Promise.all([appWatcher.ctx.watch(), webglWatcher.ctx.watch()]);
+    const results = await Promise.all([appWatcher.firstBuild, webglWatcher.firstBuild]);
+    if (results.some((ok) => !ok)) throw new Error("Initial Workbench build failed");
     return stop;
   } catch (error) {
     await stop();
@@ -371,7 +429,10 @@ if (process.argv[1] && path.resolve(process.argv[1]) === scriptPath) {
   } else {
     if (outDir === distDir) await rm(outDir, { recursive: true, force: true });
     await prepareOutput(outDir, values.sourcemap);
-    await build(buildOptions(outDir, values.sourcemap));
+    await Promise.all([
+      build(appBuildOptions(outDir, values.sourcemap)),
+      build(glbWebGlBuildOptions(outDir, values.sourcemap)),
+    ]);
     await copyStaticFiles(outDir);
     console.log(`Built @pressmake/workbench into ${outDir}`);
   }
