@@ -448,17 +448,19 @@ export async function startSealedArtifactServer(
   } catch {}
 
   let pmMuted = false;
+  let muteSeq = 0;
   try {
     const searchParams = new URLSearchParams(window.location.search || "");
     pmMuted = searchParams.get("pm_muted") === "1";
   } catch {}
 
   const trackedAudioContexts = new Set();
-  const explicitlySuspendedContexts = new WeakSet();
+  const suspendedByPreviewGuard = new WeakSet();
+  const gamePausedContexts = new WeakSet();
   const hookedAudioPrototypes = new WeakSet();
   const origAudioMethods = new WeakMap();
   const trackedMediaElements = new Set();
-  const desiredMediaMuted = new WeakMap();
+  const gameMuted = new WeakMap();
 
   const mediaMutedDesc = (() => {
     try {
@@ -494,10 +496,10 @@ export async function startSealedArtifactServer(
   function applyMediaMute(el) {
     if (!el || typeof el !== "object") return;
     trackedMediaElements.add(el);
-    if (!desiredMediaMuted.has(el)) {
-      desiredMediaMuted.set(el, getNativeMediaMuted(el));
+    if (!gameMuted.has(el)) {
+      gameMuted.set(el, getNativeMediaMuted(el));
     }
-    setNativeMediaMuted(el, pmMuted ? true : Boolean(desiredMediaMuted.get(el)));
+    setNativeMediaMuted(el, pmMuted ? true : Boolean(gameMuted.get(el)));
   }
 
   function scanMediaElements(root) {
@@ -523,7 +525,7 @@ export async function startSealedArtifactServer(
         },
         set(val) {
           trackedMediaElements.add(this);
-          desiredMediaMuted.set(this, Boolean(val));
+          gameMuted.set(this, Boolean(val));
           mediaMutedDesc.set.call(this, pmMuted ? true : Boolean(val));
         },
       });
@@ -568,35 +570,58 @@ export async function startSealedArtifactServer(
     return null;
   }
 
-  function suspendTrackedContext(ctx) {
+  function suspendByPreviewGuard(ctx) {
     try {
       if (!ctx || ctx.state === "closed") {
         trackedAudioContexts.delete(ctx);
-        return;
+        suspendedByPreviewGuard.delete(ctx);
+        gamePausedContexts.delete(ctx);
+        return null;
       }
+      if (gamePausedContexts.has(ctx)) return null;
+      if (ctx.state !== "running") return null;
+      suspendedByPreviewGuard.add(ctx);
       const methods = findOrigAudioMethods(ctx);
       const origSuspend = methods && methods.suspend;
       if (typeof origSuspend === "function") {
         const p = origSuspend.call(ctx);
-        if (p && typeof p.catch === "function") p.catch(() => {});
+        if (p && typeof p.catch === "function") return p.catch(() => {});
       }
     } catch {}
+    return null;
   }
 
-  function resumeTrackedContext(ctx) {
+  function resumeIfSuspendedByGuard(ctx) {
     try {
       if (!ctx || ctx.state === "closed") {
         trackedAudioContexts.delete(ctx);
-        return;
+        suspendedByPreviewGuard.delete(ctx);
+        gamePausedContexts.delete(ctx);
+        return null;
       }
-      if (explicitlySuspendedContexts.has(ctx)) return;
+      if (gamePausedContexts.has(ctx) || !suspendedByPreviewGuard.has(ctx)) {
+        return null;
+      }
       const methods = findOrigAudioMethods(ctx);
       const origResume = methods && methods.resume;
       if (typeof origResume === "function") {
         const p = origResume.call(ctx);
-        if (p && typeof p.catch === "function") p.catch(() => {});
+        if (p && typeof p.then === "function") {
+          return p.then(
+            () => {
+              if (!pmMuted && ctx.state === "running") {
+                suspendedByPreviewGuard.delete(ctx);
+              }
+            },
+            () => {},
+          );
+        }
+        if (!pmMuted && ctx.state === "running") {
+          suspendedByPreviewGuard.delete(ctx);
+        }
       }
     } catch {}
+    return null;
   }
 
   function hookAudioContextPrototype(proto) {
@@ -611,13 +636,19 @@ export async function startSealedArtifactServer(
       try {
         proto.resume = function (...args) {
           trackedAudioContexts.add(this);
-          explicitlySuspendedContexts.delete(this);
+          gamePausedContexts.delete(this);
+          if (this.state === "closed") {
+            suspendedByPreviewGuard.delete(this);
+            return origResume.apply(this, args);
+          }
           if (pmMuted) {
-            if (this.state !== "closed" && this.state !== "suspended") {
-              suspendTrackedContext(this);
+            suspendedByPreviewGuard.add(this);
+            if (this.state === "running") {
+              suspendByPreviewGuard(this);
             }
             return Promise.resolve();
           }
+          suspendedByPreviewGuard.delete(this);
           return origResume.apply(this, args);
         };
       } catch {}
@@ -627,7 +658,8 @@ export async function startSealedArtifactServer(
       try {
         proto.suspend = function (...args) {
           trackedAudioContexts.add(this);
-          explicitlySuspendedContexts.add(this);
+          gamePausedContexts.add(this);
+          suspendedByPreviewGuard.delete(this);
           return origSuspend.apply(this, args);
         };
       } catch {}
@@ -637,7 +669,8 @@ export async function startSealedArtifactServer(
       try {
         proto.close = function (...args) {
           trackedAudioContexts.delete(this);
-          explicitlySuspendedContexts.delete(this);
+          gamePausedContexts.delete(this);
+          suspendedByPreviewGuard.delete(this);
           return origClose.apply(this, args);
         };
       } catch {}
@@ -656,14 +689,18 @@ export async function startSealedArtifactServer(
         ctx.addEventListener("statechange", () => {
           if (ctx.state === "closed") {
             trackedAudioContexts.delete(ctx);
+            suspendedByPreviewGuard.delete(ctx);
+            gamePausedContexts.delete(ctx);
           } else if (pmMuted && ctx.state === "running") {
-            suspendTrackedContext(ctx);
+            suspendByPreviewGuard(ctx);
+          } else if (!pmMuted && ctx.state === "running") {
+            suspendedByPreviewGuard.delete(ctx);
           }
         });
       }
     } catch {}
-    if (pmMuted) {
-      suspendTrackedContext(ctx);
+    if (pmMuted && ctx.state === "running") {
+      suspendByPreviewGuard(ctx);
     }
   }
 
@@ -692,25 +729,73 @@ export async function startSealedArtifactServer(
     } catch {}
   }
 
+  function postMuteAck(muted, awaitingGesture) {
+    try {
+      if (!SAFE_PARENT_ORIGIN || !window.parent || window.parent === window) return;
+      window.parent.postMessage(
+        {
+          type: "pm:preview:muteAck",
+          protocolVersion: 1,
+          muted: Boolean(muted),
+          awaitingGesture: Boolean(awaitingGesture),
+        },
+        SAFE_PARENT_ORIGIN,
+      );
+    } catch {}
+  }
+
   function setPreviewMuted(muted) {
     pmMuted = Boolean(muted);
+    const mySeq = ++muteSeq;
     scanMediaElements(document);
     for (const el of Array.from(trackedMediaElements)) {
       try {
-        setNativeMediaMuted(el, pmMuted ? true : Boolean(desiredMediaMuted.get(el)));
+        setNativeMediaMuted(el, pmMuted ? true : Boolean(gameMuted.get(el)));
       } catch {}
     }
+    const pendingOps = [];
+    const resumedCandidates = [];
     for (const ctx of Array.from(trackedAudioContexts)) {
       if (!ctx || ctx.state === "closed") {
         trackedAudioContexts.delete(ctx);
+        suspendedByPreviewGuard.delete(ctx);
+        gamePausedContexts.delete(ctx);
         continue;
       }
       if (pmMuted) {
-        suspendTrackedContext(ctx);
-      } else {
-        resumeTrackedContext(ctx);
+        const op = suspendByPreviewGuard(ctx);
+        if (op) pendingOps.push(op);
+      } else if (suspendedByPreviewGuard.has(ctx) && !gamePausedContexts.has(ctx)) {
+        resumedCandidates.push(ctx);
+        const op = resumeIfSuspendedByGuard(ctx);
+        if (op) pendingOps.push(op);
       }
     }
+
+    const finalizeAck = () => {
+      if (mySeq !== muteSeq) return;
+      let awaitingGesture = false;
+      if (!pmMuted) {
+        for (let i = 0; i < resumedCandidates.length; i++) {
+          const ctx = resumedCandidates[i];
+          if (!ctx || ctx.state === "closed" || gamePausedContexts.has(ctx)) continue;
+          if (ctx.state === "running") {
+            suspendedByPreviewGuard.delete(ctx);
+          } else {
+            awaitingGesture = true;
+          }
+        }
+      }
+      postMuteAck(pmMuted, awaitingGesture);
+    };
+
+    if (pendingOps.length === 0) {
+      finalizeAck();
+      return;
+    }
+    const settleAll = Promise.allSettled(pendingOps);
+    const boundedWait = new Promise((resolve) => setTimeout(resolve, 150));
+    Promise.race([settleAll, boundedWait]).then(finalizeAck, finalizeAck);
   }
 
   try {

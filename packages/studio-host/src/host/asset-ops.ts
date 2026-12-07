@@ -1,6 +1,6 @@
 import path from "node:path";
 import os from "node:os";
-import { mkdtemp, realpath, rm } from "node:fs/promises";
+import { lstat, mkdtemp, realpath, rm } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import {
   ModelSlotFitError,
@@ -781,96 +781,111 @@ export async function readWorkspaceMediaAssetOp(
   const ctx = host.requireProject();
   host.assertNotClosing(ctx);
   host.assertMatchingProjectId(ctx, req.projectId, req.projectSessionId);
-  let workspaceDir = ctx.canonicalWorkspaceDir;
-  if (req.turnToken) {
-    const activeTurnDir = host.getActiveTurnWorkspace(ctx, req.turnToken);
-    if (activeTurnDir) {
-      workspaceDir = activeTurnDir;
-    }
+  const turnReadLease = req.turnToken !== undefined
+    ? host.acquireActiveTurnWorkspaceReadLease(ctx, req.turnToken)
+    : null;
+  if (req.turnToken !== undefined && !turnReadLease) {
+    throw new Error("这段预览已结束");
   }
-  const rel = req.relPath;
-  const ext = path.posix.extname(rel).toLowerCase();
-  if (ext === ".glb") {
-    if (req.metadataOnly) {
+  const workspaceDir = turnReadLease ? turnReadLease.workspaceDir : ctx.canonicalWorkspaceDir;
+  try {
+    if (turnReadLease) {
+      const dirStat = await lstat(workspaceDir).catch(() => null);
+      if (!dirStat || !dirStat.isDirectory() || dirStat.isSymbolicLink()) {
+        throw new Error("这段预览已结束");
+      }
+    }
+    const rel = req.relPath;
+    const ext = path.posix.extname(rel).toLowerCase();
+    if (ext === ".glb") {
+      if (req.metadataOnly) {
+        const glb = await inspectGlbInWorkspace(workspaceDir, rel);
+        return { path: rel, kind: "model3d", bytes: glb.fileBytes, glb };
+      }
+      const ops = createRestrictedWorkspaceOps(workspaceDir);
+      let buf: Buffer | null = null;
+      try {
+        buf = await ops.readBytes(rel, {
+          maxFileBytes: req.allowLargeGlb ? MAX_MODEL3D_FILE_BYTES : MAX_GLB_PREVIEW_BYTES,
+        });
+      } catch (err) {
+        if (!(err instanceof Error) || !err.message.startsWith("File exceeds read limit (")) {
+          throw err;
+        }
+      }
+      if (buf !== null) {
+        const glb = await inspectGlbBufferAsync(buf);
+        return {
+          path: rel,
+          kind: "model3d",
+          bytes: buf.byteLength,
+          mimeType: "model/gltf-binary",
+          dataUrl: `data:model/gltf-binary;base64,${buf.toString("base64")}`,
+          glb,
+        };
+      }
       const glb = await inspectGlbInWorkspace(workspaceDir, rel);
       return { path: rel, kind: "model3d", bytes: glb.fileBytes, glb };
     }
+
     const ops = createRestrictedWorkspaceOps(workspaceDir);
-    let buf: Buffer | null = null;
-    try {
-      buf = await ops.readBytes(rel, {
-        maxFileBytes: req.allowLargeGlb ? MAX_MODEL3D_FILE_BYTES : MAX_GLB_PREVIEW_BYTES,
-      });
-    } catch (err) {
-      if (!(err instanceof Error) || !err.message.startsWith("File exceeds read limit (")) {
-        throw err;
-      }
-    }
-    if (buf !== null) {
-      const glb = await inspectGlbBufferAsync(buf);
+    if (AUDIO_EXTS.has(ext)) {
+      const buf = await ops.readBytes(rel, { maxFileBytes: MAX_AUDIO_PREVIEW_BYTES });
+      const info = ext === ".flac" || ext === ".m4a" ? probeAudioAsset(buf) : undefined;
+      const valid = ext === ".wav" ? hasWavChunks(buf)
+        : ext === ".ogg" ? hasOggPage(buf)
+          : ext === ".mp3" ? hasMp3Header(buf)
+            : info && AUDIO_ASSET_EXTENSIONS[info.mediaType] === ext;
+      if (!valid) throw new Error(`Invalid ${ext.slice(1).toUpperCase()} audio header in "${rel}"`);
+      const mimeType = inferMediaTypeFromPath(rel);
+      const durationSec = ext === ".wav" ? parseWavDurationSec(buf) : info?.durationSec;
       return {
         path: rel,
-        kind: "model3d",
+        kind: "audio",
         bytes: buf.byteLength,
-        mimeType: "model/gltf-binary",
-        dataUrl: `data:model/gltf-binary;base64,${buf.toString("base64")}`,
-        glb,
+        mimeType,
+        ...(durationSec !== undefined ? { durationSec } : {}),
+        dataUrl: `data:${mimeType};base64,${buf.toString("base64")}`,
       };
     }
-    const glb = await inspectGlbInWorkspace(workspaceDir, rel);
-    return { path: rel, kind: "model3d", bytes: glb.fileBytes, glb };
-  }
 
-  const ops = createRestrictedWorkspaceOps(workspaceDir);
-  if (AUDIO_EXTS.has(ext)) {
-    const buf = await ops.readBytes(rel, { maxFileBytes: MAX_AUDIO_PREVIEW_BYTES });
-    const info = ext === ".flac" || ext === ".m4a" ? probeAudioAsset(buf) : undefined;
-    const valid = ext === ".wav" ? hasWavChunks(buf)
-      : ext === ".ogg" ? hasOggPage(buf)
-        : ext === ".mp3" ? hasMp3Header(buf)
-          : info && AUDIO_ASSET_EXTENSIONS[info.mediaType] === ext;
-    if (!valid) throw new Error(`Invalid ${ext.slice(1).toUpperCase()} audio header in "${rel}"`);
-    const mimeType = inferMediaTypeFromPath(rel);
-    const durationSec = ext === ".wav" ? parseWavDurationSec(buf) : info?.durationSec;
-    return {
-      path: rel,
-      kind: "audio",
-      bytes: buf.byteLength,
-      mimeType,
-      ...(durationSec !== undefined ? { durationSec } : {}),
-      dataUrl: `data:${mimeType};base64,${buf.toString("base64")}`,
-    };
-  }
-
-  if (ext === ".png" || ext === ".jpg" || ext === ".jpeg" || ext === ".webp") {
-    const buf = await ops.readBytes(rel, { maxFileBytes: MAX_IMAGE_PREVIEW_BYTES });
-    const probed = probeImageBytes(buf);
-    return {
-      path: rel,
-      kind: "image",
-      bytes: buf.byteLength,
-      mimeType: probed.mediaType,
-      dataUrl: `data:${probed.mediaType};base64,${buf.toString("base64")}`,
-      width: probed.width,
-      height: probed.height,
-    };
-  }
-
-  if (rel.toLowerCase().endsWith(".vfx.json")) {
-    const buf = await ops.readBytes(rel, { maxFileBytes: VFX_RECIPE_LIMITS.maxJsonBytes });
-    const vfxSummary = summarizeVfxRecipeJson(rel, buf.toString("utf8"));
-    if (!vfxSummary) {
-      throw new Error(`Invalid VFX recipe JSON in "${rel}"`);
+    if (ext === ".png" || ext === ".jpg" || ext === ".jpeg" || ext === ".webp") {
+      const buf = await ops.readBytes(rel, { maxFileBytes: MAX_IMAGE_PREVIEW_BYTES });
+      const probed = probeImageBytes(buf);
+      return {
+        path: rel,
+        kind: "image",
+        bytes: buf.byteLength,
+        mimeType: probed.mediaType,
+        dataUrl: `data:${probed.mediaType};base64,${buf.toString("base64")}`,
+        width: probed.width,
+        height: probed.height,
+      };
     }
-    return {
-      path: rel,
-      kind: "vfx",
-      bytes: buf.byteLength,
-      mimeType: "application/json",
-      vfxSummary,
-    };
+
+    if (rel.toLowerCase().endsWith(".vfx.json")) {
+      const buf = await ops.readBytes(rel, { maxFileBytes: VFX_RECIPE_LIMITS.maxJsonBytes });
+      const vfxSummary = summarizeVfxRecipeJson(rel, buf.toString("utf8"));
+      if (!vfxSummary) {
+        throw new Error(`Invalid VFX recipe JSON in "${rel}"`);
+      }
+      return {
+        path: rel,
+        kind: "vfx",
+        bytes: buf.byteLength,
+        mimeType: "application/json",
+        vfxSummary,
+      };
+    }
+    throw new Error(`Unsupported preview asset extension "${ext}" for "${rel}"`);
+  } catch (err) {
+    if (req.turnToken !== undefined && !host.getActiveTurnWorkspace(ctx, req.turnToken)) {
+      throw new Error("这段预览已结束");
+    }
+    throw err;
+  } finally {
+    turnReadLease?.release();
   }
-  throw new Error(`Unsupported preview asset extension "${ext}" for "${rel}"`);
 }
 
 async function synthesizeTtsOp(

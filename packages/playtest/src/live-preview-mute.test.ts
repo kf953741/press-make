@@ -2,6 +2,7 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createServer, type Server } from "node:http";
 import os from "node:os";
 import path from "node:path";
+import vm from "node:vm";
 import { chromium } from "playwright-core";
 import { afterEach, describe, expect, it } from "vitest";
 import type { BuiltArtifact } from "@pressmake/protocol";
@@ -61,14 +62,22 @@ describe("SealedArtifactServer — desktop-preview audio mute guard", () => {
 <body>
   <audio id="bgm"></audio>
   <audio id="premuted" muted></audio>
+  <audio id="mutedWhileGuard"></audio>
   <video id="clip"></video>
   <script>
     window.__pageNonce = Math.random().toString(36).slice(2);
     window.__ctx = new AudioContext();
     window.__ctx.resume();
+    window.__gamePausedCtx = new AudioContext();
+    window.__gamePausedCtx.suspend();
+    window.__closedCtx = new AudioContext();
+    window.__closedCtx.close();
     window.__detachedAudio = new Audio();
     window.__detachedAudio.muted = false;
+    window.__detachedMutedAudio = new Audio();
+    window.__detachedMutedAudio.muted = true;
     document.getElementById("bgm").muted = false;
+    document.getElementById("mutedWhileGuard").muted = true;
     window.__appendLateAudio = () => {
       const el = document.createElement("audio");
       el.id = "late";
@@ -104,6 +113,14 @@ describe("SealedArtifactServer — desktop-preview audio mute guard", () => {
     const parentHttp: Server = createServer((_req, res) => {
       res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
       res.end(`<!doctype html><html><body>
+        <script>
+          window.__muteAcks = [];
+          window.addEventListener("message", (ev) => {
+            if (ev.data && ev.data.type === "pm:preview:muteAck") {
+              window.__muteAcks.push({ origin: ev.origin, data: ev.data });
+            }
+          });
+        </script>
         <iframe id="stage" src="${desktopServer.baseUrl}/?pm_muted=1"></iframe>
       </body></html>`);
     });
@@ -130,6 +147,9 @@ describe("SealedArtifactServer — desktop-preview audio mute guard", () => {
     expect(guardRes.status).toBe(200);
     const guardJs = await guardRes.text();
     expect(guardJs).toContain("pm:preview:setMuted");
+    expect(guardJs).toContain("pm:preview:muteAck");
+    expect(guardJs).toContain("suspendedByPreviewGuard");
+    expect(guardJs).toContain("gameMuted");
     expect(guardJs).toContain("pm_muted");
 
     const { executablePath } = await resolveChromiumBinary();
@@ -150,16 +170,24 @@ describe("SealedArtifactServer — desktop-preview audio mute guard", () => {
       const initialState = await iframe!.evaluate(() => ({
         nonce: (window as unknown as { __pageNonce: string }).__pageNonce,
         ctxState: (window as unknown as { __ctx: AudioContext }).__ctx.state,
+        gamePausedCtxState: (window as unknown as { __gamePausedCtx: AudioContext }).__gamePausedCtx.state,
+        closedCtxState: (window as unknown as { __closedCtx: AudioContext }).__closedCtx.state,
         bgmMuted: (document.getElementById("bgm") as HTMLAudioElement).muted,
         premutedMuted: (document.getElementById("premuted") as HTMLAudioElement).muted,
+        mutedWhileGuardMuted: (document.getElementById("mutedWhileGuard") as HTMLAudioElement).muted,
         clipMuted: (document.getElementById("clip") as HTMLVideoElement).muted,
         detachedMuted: (window as unknown as { __detachedAudio: HTMLAudioElement }).__detachedAudio.muted,
+        detachedIntentionallyMuted: (window as unknown as { __detachedMutedAudio: HTMLAudioElement }).__detachedMutedAudio.muted,
       }));
       expect(initialState.ctxState).toBe("suspended");
+      expect(initialState.gamePausedCtxState).toBe("suspended");
+      expect(initialState.closedCtxState).toBe("closed");
       expect(initialState.bgmMuted).toBe(true);
       expect(initialState.premutedMuted).toBe(true);
+      expect(initialState.mutedWhileGuardMuted).toBe(true);
       expect(initialState.clipMuted).toBe(true);
       expect(initialState.detachedMuted).toBe(true);
+      expect(initialState.detachedIntentionallyMuted).toBe(true);
 
       // Dynamically inserted <audio> while muted must be muted automatically via MutationObserver
       await iframe!.evaluate(() => (window as unknown as { __appendLateAudio: () => boolean }).__appendLateAudio());
@@ -198,19 +226,44 @@ describe("SealedArtifactServer — desktop-preview audio mute guard", () => {
       const unmutedState = await iframe!.evaluate(() => ({
         nonce: (window as unknown as { __pageNonce: string }).__pageNonce,
         ctxState: (window as unknown as { __ctx: AudioContext }).__ctx.state,
+        gamePausedCtxState: (window as unknown as { __gamePausedCtx: AudioContext }).__gamePausedCtx.state,
+        closedCtxState: (window as unknown as { __closedCtx: AudioContext }).__closedCtx.state,
         bgmMuted: (document.getElementById("bgm") as HTMLAudioElement).muted,
         premutedMuted: (document.getElementById("premuted") as HTMLAudioElement).muted,
+        mutedWhileGuardMuted: (document.getElementById("mutedWhileGuard") as HTMLAudioElement).muted,
         clipMuted: (document.getElementById("clip") as HTMLVideoElement).muted,
         detachedMuted: (window as unknown as { __detachedAudio: HTMLAudioElement }).__detachedAudio.muted,
+        detachedIntentionallyMuted: (window as unknown as { __detachedMutedAudio: HTMLAudioElement }).__detachedMutedAudio.muted,
         lateMuted: (document.getElementById("late") as HTMLAudioElement).muted,
       }));
       expect(unmutedState.nonce).toBe(initialState.nonce);
       expect(unmutedState.ctxState).toBe("running");
+      // Game-paused and closed AudioContexts MUST NEVER be woken by preview unmute!
+      expect(unmutedState.gamePausedCtxState).toBe("suspended");
+      expect(unmutedState.closedCtxState).toBe("closed");
+      // Original HTMLMediaElement mute intent MUST be faithfully restored
       expect(unmutedState.bgmMuted).toBe(false);
       expect(unmutedState.premutedMuted).toBe(true);
+      expect(unmutedState.mutedWhileGuardMuted).toBe(true);
       expect(unmutedState.clipMuted).toBe(false);
       expect(unmutedState.detachedMuted).toBe(false);
+      expect(unmutedState.detachedIntentionallyMuted).toBe(true);
       expect(unmutedState.lateMuted).toBe(false);
+
+      // Verified pm:preview:muteAck must be posted back to window.parent with exact origin!
+      const unmuteAcks = await page.evaluate(
+        () => (window as unknown as { __muteAcks: Array<{ origin: string; data: unknown }> }).__muteAcks,
+      );
+      expect(unmuteAcks).toHaveLength(1);
+      expect(unmuteAcks[0]).toEqual({
+        origin: desktopServer.baseUrl,
+        data: {
+          type: "pm:preview:muteAck",
+          protocolVersion: 1,
+          muted: false,
+          awaitingGesture: false,
+        },
+      });
 
       // Trusted parent postMessage re-mutes live WITHOUT reloading!
       await page.evaluate((targetOrigin) => {
@@ -232,8 +285,182 @@ describe("SealedArtifactServer — desktop-preview audio mute guard", () => {
       expect(remutedState.ctxState).toBe("suspended");
       expect(remutedState.bgmMuted).toBe(true);
       expect(remutedState.detachedMuted).toBe(true);
+
+      const allAcks = await page.evaluate(
+        () => (window as unknown as { __muteAcks: Array<{ origin: string; data: unknown }> }).__muteAcks,
+      );
+      expect(allAcks).toHaveLength(2);
+      expect(allAcks[1]).toEqual({
+        origin: desktopServer.baseUrl,
+        data: {
+          type: "pm:preview:muteAck",
+          protocolVersion: 1,
+          muted: true,
+          awaitingGesture: false,
+        },
+      });
     } finally {
       await browser.close();
     }
   }, 45_000);
+
+  it("never wakes never-started/game-paused/closed AudioContexts, restores gameMuted, and reports awaitingGesture in pm:preview:muteAck", async () => {
+    const tmpRoot = await mkdtemp(path.join(os.tmpdir(), "pm-mute-guard-vm-"));
+    tempDirs.push(tmpRoot);
+    const artifact = await buildHtmlArtifact(path.join(tmpRoot, "dist"), "<!doctype html><html><head></head><body></body></html>");
+    const parentOrigin = "http://127.0.0.1:43210";
+    const desktopServer = await startSealedArtifactServer(artifact, {
+      mode: "desktop-preview",
+      frameAncestorsOrigin: parentOrigin,
+      bridgeNonce: "b".repeat(32),
+    });
+    servers.push(desktopServer);
+    const guardJs = await (await fetch(`${desktopServer.baseUrl}/__pm_preview_guard.js`)).text();
+
+    const parentPosts: Array<{ msg: unknown; origin: string }> = [];
+    const messageListeners: Array<(ev: unknown) => void> = [];
+
+    class MockMediaElement {
+      private _muted = false;
+      constructor(initialMuted = false) {
+        this._muted = initialMuted;
+      }
+      play() {
+        return Promise.resolve();
+      }
+    }
+    Object.defineProperty(MockMediaElement.prototype, "muted", {
+      configurable: true,
+      enumerable: true,
+      get(this: { _muted: boolean }) {
+        return this._muted;
+      },
+      set(this: { _muted: boolean }, val: boolean) {
+        this._muted = Boolean(val);
+      },
+    });
+    class MockAudio extends MockMediaElement {}
+
+    let blockResumeForGesture = false;
+    class MockAudioContext {
+      state: "running" | "suspended" | "closed";
+      resumeCalls = 0;
+      suspendCalls = 0;
+      constructor(opts?: { initialState?: "running" | "suspended" }) {
+        this.state = opts?.initialState ?? "running";
+      }
+      resume() {
+        this.resumeCalls += 1;
+        if (!blockResumeForGesture && this.state !== "closed") {
+          this.state = "running";
+        }
+        return Promise.resolve();
+      }
+      suspend() {
+        this.suspendCalls += 1;
+        if (this.state !== "closed") {
+          this.state = "suspended";
+        }
+        return Promise.resolve();
+      }
+      close() {
+        this.state = "closed";
+        return Promise.resolve();
+      }
+      addEventListener() {}
+    }
+
+    const fakeParent = {
+      postMessage(msg: unknown, origin: string) {
+        parentPosts.push({ msg, origin });
+      },
+    };
+    const fakeDoc = {
+      readyState: "complete",
+      querySelectorAll: () => [] as MockMediaElement[],
+      addEventListener: () => {},
+    };
+    const fakeWindow: Record<string, unknown> = {
+      location: { search: "?pm_muted=1" },
+      parent: fakeParent,
+      AudioContext: MockAudioContext,
+      Audio: MockAudio,
+      HTMLMediaElement: MockMediaElement,
+      document: fakeDoc,
+      URLSearchParams,
+      console,
+      setTimeout,
+      clearTimeout,
+      addEventListener(type: string, fn: (ev: unknown) => void) {
+        if (type === "message") messageListeners.push(fn);
+      },
+    };
+    fakeWindow.window = fakeWindow;
+    fakeWindow.self = fakeWindow;
+
+    const sandbox = vm.createContext(fakeWindow);
+    vm.runInContext(guardJs, sandbox);
+
+    const WrappedAudioContext = fakeWindow.AudioContext as typeof MockAudioContext;
+    const WrappedAudio = fakeWindow.Audio as typeof MockAudio;
+
+    const runningCtx = new WrappedAudioContext({ initialState: "running" });
+    const idleNeverStartedCtx = new WrappedAudioContext({ initialState: "suspended" });
+    const gamePausedCtx = new WrappedAudioContext({ initialState: "running" });
+    await gamePausedCtx.suspend();
+    const closedCtx = new WrappedAudioContext({ initialState: "running" });
+    await closedCtx.close();
+
+    const detachedUnmuted = new WrappedAudio(false);
+    const detachedGameMuted = new WrappedAudio(true);
+
+    expect(runningCtx.state).toBe("suspended");
+    expect(idleNeverStartedCtx.state).toBe("suspended");
+    expect(gamePausedCtx.state).toBe("suspended");
+    expect(closedCtx.state).toBe("closed");
+    expect((detachedUnmuted as unknown as { muted: boolean }).muted).toBe(true);
+    expect((detachedGameMuted as unknown as { muted: boolean }).muted).toBe(true);
+
+    // Unmute when autoplay blocks gesture -> reports awaitingGesture: true and still never wakes gamePaused/idle/closed
+    blockResumeForGesture = true;
+    for (const listener of messageListeners) {
+      listener({
+        origin: parentOrigin,
+        source: fakeParent,
+        data: { type: "pm:preview:setMuted", protocolVersion: 1, muted: false },
+      });
+    }
+    await new Promise((r) => setTimeout(r, 30));
+    expect(parentPosts.at(-1)).toEqual({
+      origin: parentOrigin,
+      msg: { type: "pm:preview:muteAck", protocolVersion: 1, muted: false, awaitingGesture: true },
+    });
+    expect(idleNeverStartedCtx.resumeCalls).toBe(0);
+    expect(gamePausedCtx.resumeCalls).toBe(0);
+    expect(closedCtx.resumeCalls).toBe(0);
+    expect((detachedUnmuted as unknown as { muted: boolean }).muted).toBe(false);
+    expect((detachedGameMuted as unknown as { muted: boolean }).muted).toBe(true);
+
+    // Once gesture succeeds, unmute resumes ONLY runningCtx and reports awaitingGesture: false
+    blockResumeForGesture = false;
+    for (const listener of messageListeners) {
+      listener({
+        origin: parentOrigin,
+        source: fakeParent,
+        data: { type: "pm:preview:setMuted", protocolVersion: 1, muted: false },
+      });
+    }
+    await new Promise((r) => setTimeout(r, 30));
+    expect(parentPosts.at(-1)).toEqual({
+      origin: parentOrigin,
+      msg: { type: "pm:preview:muteAck", protocolVersion: 1, muted: false, awaitingGesture: false },
+    });
+    expect(runningCtx.state).toBe("running");
+    expect(idleNeverStartedCtx.state).toBe("suspended");
+    expect(idleNeverStartedCtx.resumeCalls).toBe(0);
+    expect(gamePausedCtx.state).toBe("suspended");
+    expect(gamePausedCtx.resumeCalls).toBe(0);
+    expect(closedCtx.state).toBe("closed");
+    expect(closedCtx.resumeCalls).toBe(0);
+  });
 });

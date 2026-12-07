@@ -20,6 +20,50 @@ export interface LiveGrowthBubbleItem {
   resolvedAudioDataUrl?: string;
 }
 
+export interface PendingLiveCandidate {
+  candidateId: string;
+  artifactDigestHex?: string;
+  badgeLabel: string;
+  milestoneLabel: string;
+  milestoneIndex: number;
+  needsThumbnailCapture: boolean;
+  turnToken?: string;
+}
+
+export interface StageActivityContext {
+  hasMountedPreview: boolean;
+  activeTab?: string;
+  stageFrame?: unknown;
+  activeElement?: unknown;
+  pointerLockElement?: unknown;
+  isAnnotating?: boolean;
+  isRecording?: boolean;
+  isAbComparing?: boolean;
+  isTuningActive?: boolean;
+  isPickMode?: boolean;
+}
+
+/**
+ * Conservative stage-ownership guard:
+ * - Blank stage (no preview mounted): auto-mount immediately on the game tab (no focus stealing).
+ * - Already-mounted stage: NEVER interrupt a user actively playing inside the stage iframe,
+ *   pointer-locked, annotating, recording, A/B comparing, tuning, picking, or working on another tab.
+ */
+export function shouldDeferLiveAutoSwap(ctx: StageActivityContext): boolean {
+  if (!ctx.hasMountedPreview) {
+    if (ctx.activeTab && ctx.activeTab !== "game") return true;
+    if (ctx.isAnnotating || ctx.isRecording || ctx.isAbComparing) return true;
+    return false;
+  }
+  if (ctx.activeTab && ctx.activeTab !== "game") return true;
+  if (ctx.stageFrame && ctx.activeElement === ctx.stageFrame) return true;
+  if (Boolean(ctx.pointerLockElement)) return true;
+  if (ctx.isAnnotating || ctx.isRecording || ctx.isAbComparing || ctx.isTuningActive || ctx.isPickMode) {
+    return true;
+  }
+  return false;
+}
+
 export interface LiveGrowthStateSnapshot {
   projectSessionId: string | null;
   activeTurnToken: string | null;
@@ -32,7 +76,9 @@ export interface LiveGrowthStateSnapshot {
   latestCandidateId: string | null;
   latestBuildDurationMs: number | null;
   activeLiveCandidateId: string | null;
+  pendingCandidate: PendingLiveCandidate | null;
   autoMuted: boolean;
+  muteAwaitingGesture: boolean;
   userExplicitlySetMute: boolean;
   bubbles: readonly LiveGrowthBubbleItem[];
   bubblesCollapsed: boolean;
@@ -46,8 +92,10 @@ export interface LiveGrowthStateSnapshot {
 
 export interface HandleLiveGrowthEventResult {
   handled: boolean;
+  deferredPending?: boolean;
   autoMountCandidate?: {
     candidateId: string;
+    artifactDigestHex?: string;
     muted: boolean;
     needsThumbnailCapture: boolean;
     turnToken?: string;
@@ -114,7 +162,9 @@ export class LiveGrowthStateStore {
   private latestCandidateId: string | null = null;
   private latestBuildDurationMs: number | null = null;
   private activeLiveCandidateId: string | null = null;
+  private pendingCandidate: PendingLiveCandidate | null = null;
   private autoMuted = true;
+  private muteAwaitingGesture = false;
   private userExplicitlySetMute = false;
   private bubbles: LiveGrowthBubbleItem[] = [];
   private bubblesCollapsed = false;
@@ -125,6 +175,8 @@ export class LiveGrowthStateStore {
   private selectedMilestoneId: string | null = null;
   private timelineExpandedOverride: boolean | null = null;
   private readonly revisionThumbnails = new Map<string, string>();
+  private readonly seenCandidateIds = new Set<string>();
+  private readonly seenArtifactDigests = new Set<string>();
   private lastSnapshotSignature = "";
 
   getSnapshot(): LiveGrowthStateSnapshot {
@@ -140,7 +192,9 @@ export class LiveGrowthStateStore {
       latestCandidateId: this.latestCandidateId,
       latestBuildDurationMs: this.latestBuildDurationMs,
       activeLiveCandidateId: this.activeLiveCandidateId,
+      pendingCandidate: this.pendingCandidate,
       autoMuted: this.autoMuted,
+      muteAwaitingGesture: this.muteAwaitingGesture,
       userExplicitlySetMute: this.userExplicitlySetMute,
       bubbles: this.bubbles,
       bubblesCollapsed: this.bubblesCollapsed,
@@ -168,18 +222,22 @@ export class LiveGrowthStateStore {
     this.latestCandidateId = null;
     this.latestBuildDurationMs = null;
     this.activeLiveCandidateId = null;
+    this.pendingCandidate = null;
     this.autoMuted = true;
+    this.muteAwaitingGesture = false;
     this.userExplicitlySetMute = false;
     this.bubbles = [];
     this.bubblesCollapsed = false;
     this.playingBubbleId = null;
     this.loadingAudioBubbleId = null;
     this.inTurnMilestones = [];
+    this.seenCandidateIds.clear();
+    this.seenArtifactDigests.clear();
   }
 
   handleEvent(
     event: LiveGrowthEvent,
-    meta: { projectSessionId: string | null; turnToken?: string },
+    meta: { projectSessionId: string | null; turnToken?: string; deferAutoSwap?: boolean },
   ): HandleLiveGrowthEventResult {
     if (meta.projectSessionId && this.projectSessionId && meta.projectSessionId !== this.projectSessionId) {
       return { handled: false };
@@ -214,6 +272,10 @@ export class LiveGrowthStateStore {
       if (!this.userExplicitlySetMute) {
         this.autoMuted = event.muteByDefault;
       }
+
+      const alreadySeen = this.hasSeenCandidate(event.candidateId, event.artifactDigestHex);
+      this.seenCandidateIds.add(event.candidateId);
+      this.seenArtifactDigests.add(event.artifactDigestHex);
 
       const id = `cand:${event.candidateId}`;
       const existingIdx = this.inTurnMilestones.findIndex((m) => m.id === id);
@@ -250,11 +312,30 @@ export class LiveGrowthStateStore {
           next.length > MAX_IN_TURN_MILESTONES ? next.slice(next.length - MAX_IN_TURN_MILESTONES) : next;
       }
 
+      if (alreadySeen) {
+        return { handled: true };
+      }
+
+      if (meta.deferAutoSwap) {
+        this.pendingCandidate = {
+          candidateId: event.candidateId,
+          artifactDigestHex: event.artifactDigestHex,
+          badgeLabel: event.badgeLabel,
+          milestoneLabel: entry.label,
+          milestoneIndex: event.milestoneIndex,
+          needsThumbnailCapture: !safeThumb,
+          ...(effectiveTurnToken ? { turnToken: effectiveTurnToken } : {}),
+        };
+        return { handled: true, deferredPending: true };
+      }
+
+      this.pendingCandidate = null;
       this.selectedMilestoneId = id;
       return {
         handled: true,
         autoMountCandidate: {
           candidateId: event.candidateId,
+          artifactDigestHex: event.artifactDigestHex,
           muted: this.autoMuted,
           needsThumbnailCapture: !safeThumb,
           ...(effectiveTurnToken ? { turnToken: effectiveTurnToken } : {}),
@@ -289,7 +370,135 @@ export class LiveGrowthStateStore {
 
   setCandidateMounted(candidateId: string): void {
     this.activeLiveCandidateId = candidateId;
+    if (this.pendingCandidate?.candidateId === candidateId) {
+      this.pendingCandidate = null;
+    }
     this.selectedMilestoneId = `cand:${candidateId}`;
+  }
+
+  consumePendingCandidate(): PendingLiveCandidate | null {
+    const pending = this.pendingCandidate;
+    this.pendingCandidate = null;
+    return pending;
+  }
+
+  hasSeenCandidate(candidateId: string, artifactDigestHex?: string): boolean {
+    if (this.seenCandidateIds.has(candidateId) || this.hasMilestoneCandidate(candidateId)) {
+      return true;
+    }
+    if (artifactDigestHex && this.seenArtifactDigests.has(artifactDigestHex)) {
+      return true;
+    }
+    if (artifactDigestHex && this.inTurnMilestones.some((item) => item.artifactDigestHex === artifactDigestHex)) {
+      return true;
+    }
+    return false;
+  }
+
+  handleCandidatePreviewReady(params: {
+    candidateId: string;
+    artifactDigestHex?: string;
+    turnToken?: string;
+    deferAutoSwap?: boolean;
+  }): HandleLiveGrowthEventResult {
+    const { candidateId, artifactDigestHex, turnToken, deferAutoSwap } = params;
+    if (turnToken && this.activeTurnToken && turnToken !== this.activeTurnToken) {
+      return { handled: false };
+    }
+    if (!this.activeTurnToken && turnToken) {
+      this.activeTurnToken = turnToken;
+    }
+
+    const alreadySeen = this.hasSeenCandidate(candidateId, artifactDigestHex);
+    this.seenCandidateIds.add(candidateId);
+    if (artifactDigestHex) this.seenArtifactDigests.add(artifactDigestHex);
+
+    const verifiedLabel = "✨ 实机试玩通过 · 可试玩";
+    this.turnActive = true;
+    this.probeState = "live_ready";
+    this.statusMessage = null;
+    this.keepingLastGood = true;
+    this.latestBadgeLabel = verifiedLabel;
+    this.latestStageKind = "polish";
+
+    if (alreadySeen) {
+      // Upgrade honesty badge for already-seen candidate without double-mounting!
+      const matchIdx = this.inTurnMilestones.findIndex(
+        (m) => m.candidateId === candidateId || (artifactDigestHex && m.artifactDigestHex === artifactDigestHex),
+      );
+      if (matchIdx >= 0) {
+        const current = this.inTurnMilestones[matchIdx]!;
+        this.inTurnMilestones = [
+          ...this.inTurnMilestones.slice(0, matchIdx),
+          { ...current, stageKind: "polish", detail: verifiedLabel },
+          ...this.inTurnMilestones.slice(matchIdx + 1),
+        ];
+      }
+      if (
+        this.pendingCandidate &&
+        (this.pendingCandidate.candidateId === candidateId ||
+          (artifactDigestHex && this.pendingCandidate.artifactDigestHex === artifactDigestHex))
+      ) {
+        this.pendingCandidate = { ...this.pendingCandidate, badgeLabel: verifiedLabel };
+      }
+      return { handled: true };
+    }
+
+    this.latestCandidateId = candidateId;
+    const nextOrder =
+      this.inTurnMilestones.reduce((max, item) => Math.max(max, item.order), 0) + 1;
+    const effectiveTurnToken = turnToken ?? this.activeTurnToken ?? undefined;
+    const entry: GrowthMilestoneEntry = {
+      id: `cand:${candidateId}`,
+      source: "live_candidate",
+      order: nextOrder,
+      stageKind: "polish",
+      label: "实机试玩",
+      detail: verifiedLabel,
+      candidateId,
+      ...(effectiveTurnToken ? { turnToken: effectiveTurnToken } : {}),
+      artifactDigestHex: artifactDigestHex ?? "",
+      createdAt: new Date().toISOString(),
+      canRollback: false,
+    };
+    const nextList = [...this.inTurnMilestones, entry];
+    this.inTurnMilestones =
+      nextList.length > MAX_IN_TURN_MILESTONES
+        ? nextList.slice(nextList.length - MAX_IN_TURN_MILESTONES)
+        : nextList;
+
+    if (deferAutoSwap) {
+      this.pendingCandidate = {
+        candidateId,
+        ...(artifactDigestHex ? { artifactDigestHex } : {}),
+        badgeLabel: verifiedLabel,
+        milestoneLabel: entry.label,
+        milestoneIndex: nextOrder,
+        needsThumbnailCapture: true,
+        ...(effectiveTurnToken ? { turnToken: effectiveTurnToken } : {}),
+      };
+      return { handled: true, deferredPending: true };
+    }
+
+    this.pendingCandidate = null;
+    this.selectedMilestoneId = entry.id;
+    return {
+      handled: true,
+      autoMountCandidate: {
+        candidateId,
+        ...(artifactDigestHex ? { artifactDigestHex } : {}),
+        muted: this.autoMuted,
+        needsThumbnailCapture: true,
+        ...(effectiveTurnToken ? { turnToken: effectiveTurnToken } : {}),
+      },
+    };
+  }
+
+  setMuteAwaitingGesture(awaiting: boolean): boolean {
+    const next = Boolean(awaiting);
+    if (this.muteAwaitingGesture === next) return false;
+    this.muteAwaitingGesture = next;
+    return true;
   }
 
   setCandidateThumbnail(candidateId: string, thumbnailDataUrl: string): boolean {
@@ -338,6 +547,9 @@ export class LiveGrowthStateStore {
 
   setAutoMuted(muted: boolean, userExplicit = true): boolean {
     this.autoMuted = Boolean(muted);
+    if (this.autoMuted) {
+      this.muteAwaitingGesture = false;
+    }
     if (userExplicit) {
       this.userExplicitlySetMute = true;
     }
@@ -489,16 +701,21 @@ export class LiveGrowthStateStore {
     snapshot: StudioProjectSnapshot | null,
     mountedPreview: PreviewSessionInfo | null = null,
   ): void {
-    // Carry the last captured in-turn thumbnail forward to the newly committed revision as an instant preview
-    // until RevisionEvidenceCache loads the official verified screenshot.
+    // Only carry an in-turn live thumbnail forward to the newly committed revision when its
+    // artifactDigestHex matches the committed revision's exact artifactDigestHex.
     if (outcome === "committed" && snapshot && snapshot.pointers.previewRev !== null) {
+      const committedRev = snapshot.revisions.find((r) => r.revision === snapshot.pointers.previewRev);
       const revKey = `${snapshot.projectSessionId}:${snapshot.pointers.previewRev}`;
-      if (!this.revisionThumbnails.has(revKey)) {
-        const lastThumb = [...this.inTurnMilestones]
+      if (committedRev?.artifactDigestHex && !this.revisionThumbnails.has(revKey)) {
+        const matchingThumb = [...this.inTurnMilestones]
           .reverse()
-          .find((item) => isSafeImageDataUrl(item.thumbnailDataUrl))?.thumbnailDataUrl;
-        if (lastThumb) {
-          this.revisionThumbnails.set(revKey, lastThumb);
+          .find(
+            (item) =>
+              item.artifactDigestHex === committedRev.artifactDigestHex &&
+              isSafeImageDataUrl(item.thumbnailDataUrl),
+          )?.thumbnailDataUrl;
+        if (matchingThumb) {
+          this.revisionThumbnails.set(revKey, matchingThumb);
         }
       }
     }
@@ -513,11 +730,15 @@ export class LiveGrowthStateStore {
     this.latestCandidateId = null;
     this.latestBuildDurationMs = null;
     this.activeLiveCandidateId = null;
+    this.pendingCandidate = null;
+    this.muteAwaitingGesture = false;
     this.bubbles = [];
     this.bubblesCollapsed = false;
     this.playingBubbleId = null;
     this.loadingAudioBubbleId = null;
     this.inTurnMilestones = [];
+    this.seenCandidateIds.clear();
+    this.seenArtifactDigests.clear();
     this.lastSnapshotSignature = "";
 
     this.syncCommittedRevisions(snapshot, mountedPreview);
@@ -539,7 +760,9 @@ export class LiveGrowthStateStore {
     this.latestCandidateId = null;
     this.latestBuildDurationMs = null;
     this.activeLiveCandidateId = null;
+    this.pendingCandidate = null;
     this.autoMuted = true;
+    this.muteAwaitingGesture = false;
     this.userExplicitlySetMute = false;
     this.bubbles = [];
     this.bubblesCollapsed = false;
@@ -548,6 +771,8 @@ export class LiveGrowthStateStore {
     this.inTurnMilestones = [];
     this.committedMilestones = [];
     this.selectedMilestoneId = null;
+    this.seenCandidateIds.clear();
+    this.seenArtifactDigests.clear();
     this.lastSnapshotSignature = "";
   }
 

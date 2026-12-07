@@ -1,5 +1,6 @@
 import { readFile } from "node:fs/promises";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { shouldReplayCommittedDraftPatches } from "../preview-stage.js";
 import { SingleStageController } from "../stage-controller.js";
 import type { PreviewSessionInfo, RevisionEvidenceResponse, StudioProjectSnapshot } from "../types.js";
 import {
@@ -10,8 +11,14 @@ import {
   isSafeHexColor,
   isSafeImageDataUrl,
   parseLiveGrowthEvent,
+  shouldDeferLiveAutoSwap,
   type AuditionAudioHandle,
 } from "./index.js";
+
+const CAND_UUID_1 = "11111111-1111-4111-8111-111111111111";
+const CAND_UUID_2 = "22222222-2222-4222-8222-222222222222";
+const CAND_UUID_3 = "33333333-3333-4333-8333-333333333333";
+const CAND_UUID_4 = "44444444-4444-4444-8444-444444444444";
 
 const TINY_PNG_DATA_URL = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a8nAAAAAASUVORK5CYII=";
 const TINY_PNG_DATA_URL_2 = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
@@ -263,11 +270,11 @@ describe("live-growth contract parsing & safety validation", () => {
 
     const updated = parseLiveGrowthEvent({
       type: "live_preview_updated",
-      candidateId: "cand-1",
+      candidateId: CAND_UUID_1,
       artifactDigestHex: "f".repeat(64),
       milestoneIndex: 2,
       stageKind: "model3d",
-      badgeLabel: "✨ 3D 模型已上线 · 实时换装",
+      badgeLabel: "✨ 新 3D 模型已生成 · 可查看",
       milestoneLabel: "换上3D角色",
       changedFiles: ["assets/hero.glb"],
       buildDurationMs: 140,
@@ -276,7 +283,7 @@ describe("live-growth contract parsing & safety validation", () => {
     });
     expect(updated).toMatchObject({
       type: "live_preview_updated",
-      candidateId: "cand-1",
+      candidateId: CAND_UUID_1,
       stageKind: "model3d",
       milestoneIndex: 2,
       muteByDefault: true,
@@ -287,11 +294,11 @@ describe("live-growth contract parsing & safety validation", () => {
       bubble: {
         bubbleId: "b-vfx-1",
         kind: "vfx",
-        title: "技能特效已接入",
+        title: "新特效已生成",
         vfxSummary: {
           recipeId: "slash-gold",
           layerCount: 4,
-          palette: ["#38BDF8", "red; background:url(javascript:alert(1))", "#FACC15"],
+          palette: ["#38BDF8", "url(bad)", "#FACC15"],
         },
         timestamp: "2026-12-08T02:00:12.000Z",
       },
@@ -304,8 +311,46 @@ describe("live-growth contract parsing & safety validation", () => {
     expect(parseLiveGrowthEvent(null)).toBeNull();
     expect(parseLiveGrowthEvent({ type: "unknown_event" })).toBeNull();
     expect(parseLiveGrowthEvent({ type: "live_preview_building", probeState: "bad", message: "x" })).toBeNull();
+    // Canonical @pressmake/protocol schema rejects non-UUID candidateId & short artifactDigestHex
+    expect(
+      parseLiveGrowthEvent({
+        type: "live_preview_updated",
+        candidateId: "not-a-uuid",
+        artifactDigestHex: "f".repeat(64),
+        milestoneIndex: 1,
+        stageKind: "graybox",
+        badgeLabel: "✨ 新画面可查看 · 亮屏骨架",
+        milestoneLabel: "亮屏骨架",
+        changedFiles: [],
+        buildDurationMs: 10,
+        muteByDefault: true,
+        timestamp: "2026-12-08T02:00:10.000Z",
+      }),
+    ).toBeNull();
     expect(parseLiveGrowthEvent({ type: "live_preview_updated", candidateId: "", stageKind: "graybox" })).toBeNull();
     expect(parseLiveGrowthEvent({ type: "live_growth_bubble", bubble: { bubbleId: "b", kind: "invalid" } })).toBeNull();
+  });
+
+  it("skips committed-workspace draft patch replay for candidate / live-growth previews", () => {
+    expect(
+      shouldReplayCommittedDraftPatches({
+        abActive: false,
+        isCandidatePreview: true,
+        bridgeConnected: true,
+        viewingWorkspaceRevision: true,
+        aiPreviewPending: false,
+      }),
+    ).toBe(false);
+
+    expect(
+      shouldReplayCommittedDraftPatches({
+        abActive: false,
+        isCandidatePreview: false,
+        bridgeConnected: true,
+        viewingWorkspaceRevision: true,
+        aiPreviewPending: false,
+      }),
+    ).toBe(true);
   });
 
   it("strictly validates image/audio data URLs and hex color swatches", () => {
@@ -375,6 +420,34 @@ describe("SingleStageController muted live-growth preview helpers", () => {
       { type: "pm:preview:setMuted", protocolVersion: 1, muted: false },
       "http://127.0.0.1:4123",
     );
+
+    // Verified pm:preview:muteAck updates awaitingGesture state & rejects spoofed origins/sources
+    const ackCb = vi.fn();
+    stage.onMuteAck(ackCb);
+    expect(
+      stage.handleMuteAckMessageEvent({
+        origin: "http://127.0.0.1:9999",
+        source: iframe.contentWindow,
+        data: { type: "pm:preview:muteAck", protocolVersion: 1, muted: false, awaitingGesture: true },
+      }),
+    ).toBeNull();
+    expect(
+      stage.handleMuteAckMessageEvent({
+        origin: "http://127.0.0.1:4123",
+        source: {},
+        data: { type: "pm:preview:muteAck", protocolVersion: 1, muted: false, awaitingGesture: true },
+      }),
+    ).toBeNull();
+    expect(ackCb).not.toHaveBeenCalled();
+
+    const verifiedAck = stage.handleMuteAckMessageEvent({
+      origin: "http://127.0.0.1:4123",
+      source: iframe.contentWindow,
+      data: { type: "pm:preview:muteAck", protocolVersion: 1, muted: false, awaitingGesture: true },
+    });
+    expect(verifiedAck).toEqual({ muted: false, awaitingGesture: true });
+    expect(stage.isMuteAwaitingGesture()).toBe(true);
+    expect(ackCb).toHaveBeenCalledWith({ muted: false, awaitingGesture: true });
   });
 });
 
@@ -411,7 +484,14 @@ describe("LiveGrowthController stage HUD, bubbles, audio audition & milestone ti
     let mountedPreview: PreviewSessionInfo | null = null;
     const setPreviewMuted = vi.fn(() => true);
     const onMountLiveCandidate = vi.fn(async (candidateId: string) => {
-      mountedPreview = makePreview({ isDraft: true, candidateId, revision: null, turnToken: "turn-1" });
+      const digest = candidateId === CAND_UUID_1 ? "b".repeat(64) : "c".repeat(64);
+      mountedPreview = makePreview({
+        isDraft: true,
+        candidateId,
+        artifactDigestHex: digest,
+        revision: null,
+        turnToken: "turn-1",
+      });
       return mountedPreview;
     });
     const onCaptureThumbnail = vi.fn(async () => TINY_PNG_DATA_URL);
@@ -456,7 +536,7 @@ describe("LiveGrowthController stage HUD, bubbles, audio audition & milestone ti
     expect(handledBuild).toBe(true);
     expect(hudEl.classList.contains("hidden")).toBe(false);
     expect(hudEl.textContent).toContain("正在编写多文件改动...");
-    expect(hudEl.textContent).toContain("当前画面仍可试玩");
+    expect(hudEl.textContent).toContain("当前画面保持运行");
     expect(onMountLiveCandidate).not.toHaveBeenCalled();
 
     // 2. Live update auto-mounts with captureFreeze + default muted=true + isLiveGrowth=true
@@ -468,11 +548,11 @@ describe("LiveGrowthController stage HUD, bubbles, audio audition & milestone ti
       timestamp: "2026-12-08T02:01:05.000Z",
       event: {
         type: "live_preview_updated",
-        candidateId: "cand-hero",
+        candidateId: CAND_UUID_1,
         artifactDigestHex: "b".repeat(64),
         milestoneIndex: 1,
         stageKind: "model3d",
-        badgeLabel: "✨ 3D 模型已上线 · 实时换装",
+        badgeLabel: "✨ 新 3D 模型已生成 · 可查看",
         milestoneLabel: "换上3D角色",
         changedFiles: ["assets/hero.glb"],
         buildDurationMs: 160,
@@ -481,14 +561,14 @@ describe("LiveGrowthController stage HUD, bubbles, audio audition & milestone ti
       },
     });
     expect(handledUpdate).toBe(true);
-    expect(onMountLiveCandidate).toHaveBeenCalledWith("cand-hero", {
+    expect(onMountLiveCandidate).toHaveBeenCalledWith(CAND_UUID_1, {
       captureFreeze: true,
       muted: true,
       isLiveGrowth: true,
     });
     await flushMicrotasks();
 
-    expect(hudEl.textContent).toContain("✨ 3D 模型已上线 · 实时换装");
+    expect(hudEl.textContent).toContain("✨ 新 3D 模型已生成 · 可查看");
     expect(onCaptureThumbnail).toHaveBeenCalledTimes(1);
     expect(onChromeUpdated).toHaveBeenCalled();
 
@@ -508,7 +588,12 @@ describe("LiveGrowthController stage HUD, bubbles, audio audition & milestone ti
     expect(muteBtnAfter?.textContent).toContain("静音");
     expect(muteBtnAfter?.textContent).not.toContain("已静音");
 
-    // 4. Subsequent update in same turn respects explicit user unmute choice
+    // Awaiting gesture ack displays calm user-gesture hint
+    ctrl.handleMuteAck({ muted: false, awaitingGesture: true });
+    expect(hudEl.find((node) => node.dataset.action === "toggle-mute")?.textContent).toContain("点一下画面开启声音");
+    ctrl.handleMuteAck({ muted: false, awaitingGesture: false });
+
+    // 4. Subsequent update in same turn respects explicit user unmute choice when stage is idle
     ctrl.handleStudioEvent({
       seq: 3,
       projectId: "proj-1",
@@ -517,11 +602,11 @@ describe("LiveGrowthController stage HUD, bubbles, audio audition & milestone ti
       timestamp: "2026-12-08T02:01:12.000Z",
       event: {
         type: "live_preview_updated",
-        candidateId: "cand-vfx",
+        candidateId: CAND_UUID_2,
         artifactDigestHex: "c".repeat(64),
         milestoneIndex: 2,
         stageKind: "vfx_audio",
-        badgeLabel: "✨ 技能特效已接入",
+        badgeLabel: "✨ 新特效已生成 · 可查看",
         milestoneLabel: "接入技能特效",
         changedFiles: ["src/vfx/slash.vfx.json"],
         buildDurationMs: 120,
@@ -529,7 +614,7 @@ describe("LiveGrowthController stage HUD, bubbles, audio audition & milestone ti
         timestamp: "2026-12-08T02:01:12.000Z",
       },
     });
-    expect(onMountLiveCandidate).toHaveBeenLastCalledWith("cand-vfx", {
+    expect(onMountLiveCandidate).toHaveBeenLastCalledWith(CAND_UUID_2, {
       captureFreeze: true,
       muted: false,
       isLiveGrowth: true,
@@ -541,6 +626,216 @@ describe("LiveGrowthController stage HUD, bubbles, audio audition & milestone ti
     ctrl.finishTurn("committed", snap, mountedPreview);
     expect(hudEl.classList.contains("hidden")).toBe(true);
     expect(ctrl.hasLivePreview()).toBe(false);
+    ctrl.dispose();
+  });
+
+  it("never interrupts an actively playing user in stageFrame, queues '✨ 有新画面 · 点击切换', deduplicates candidate_preview_ready, and only inherits thumbnails on exact digest match", async () => {
+    const fakeStageFrame = new SafeElement("iframe");
+    let activeElement: unknown = null;
+    let pointerLockElement: unknown = null;
+    (globalThis as unknown as { document: Record<string, unknown> }).document = {
+      createElement: (tag: string) => new SafeElement(tag),
+      createElementNS: (_ns: string, tag: string) => new SafeElement(tag),
+      get activeElement() {
+        return activeElement;
+      },
+      get pointerLockElement() {
+        return pointerLockElement;
+      },
+    };
+
+    const digest1 = "1".repeat(64);
+    const digest2 = "2".repeat(64);
+    const digest3 = "3".repeat(64);
+    let activeTurnToken = "turn-play";
+    let snap: StudioProjectSnapshot | null = makeSnapshot([], null);
+    let mountedPreview: PreviewSessionInfo | null = null;
+    const getMountedPreview = (): PreviewSessionInfo | null => mountedPreview;
+    const onMountLiveCandidate = vi.fn(async (candidateId: string) => {
+      const digest = candidateId === CAND_UUID_1 ? digest1 : candidateId === CAND_UUID_2 ? digest2 : digest3;
+      mountedPreview = makePreview({
+        isDraft: true,
+        candidateId,
+        artifactDigestHex: digest,
+        revision: null,
+        turnToken: activeTurnToken,
+      });
+      return mountedPreview;
+    });
+
+    const ctrl = createLiveGrowthController({
+      hudContainer: hudEl as unknown as HTMLElement,
+      bubblesContainer: bubblesEl as unknown as HTMLElement,
+      timelineContainer: timelineEl as unknown as HTMLElement,
+      getSnapshot: () => snap,
+      getMountedPreview,
+      getActiveTurnToken: () => activeTurnToken,
+      getActiveTab: () => "game",
+      getStageFrame: () => fakeStageFrame,
+      isWriteRunning: () => true,
+      isProjectSwitching: () => false,
+      setPreviewMuted: vi.fn(),
+      onMountLiveCandidate,
+      onMountRevision: vi.fn(),
+      onStartAbCompare: vi.fn(),
+      onRollbackToRevision: vi.fn(),
+      captureThumbnailDelayMs: 0,
+    });
+
+    ctrl.beginTurn("turn-play", "sess-1");
+
+    // 1. Blank stage auto-mounts first candidate immediately (muted=true)
+    ctrl.handleStudioEvent({
+      seq: 1,
+      projectId: "proj-1",
+      projectSessionId: "sess-1",
+      turnToken: "turn-play",
+      timestamp: "2026-12-08T02:20:00.000Z",
+      event: {
+        type: "live_preview_updated",
+        candidateId: CAND_UUID_1,
+        artifactDigestHex: digest1,
+        milestoneIndex: 1,
+        stageKind: "graybox",
+        badgeLabel: "✨ 新画面可查看 · 亮屏骨架",
+        milestoneLabel: "亮屏骨架",
+        changedFiles: ["src/main.ts"],
+        buildDurationMs: 90,
+        muteByDefault: true,
+        thumbnailDataUrl: TINY_PNG_DATA_URL,
+        timestamp: "2026-12-08T02:20:00.000Z",
+      },
+    });
+    await flushMicrotasks();
+    expect(onMountLiveCandidate).toHaveBeenCalledTimes(1);
+    expect(getMountedPreview()?.candidateId).toBe(CAND_UUID_1);
+
+    // Duplicate candidate_preview_ready with SAME artifactDigestHex must NOT double-mount, and upgrades badge honestly!
+    ctrl.handleCandidatePreviewReady(CAND_UUID_4, digest1, "turn-play");
+    expect(onMountLiveCandidate).toHaveBeenCalledTimes(1);
+    expect(hudEl.textContent).toContain("✨ 实机试玩通过 · 可试玩");
+
+    // 2. User focuses inside stageFrame (actively playing!) -> subsequent update MUST NOT auto-swap!
+    activeElement = fakeStageFrame;
+    ctrl.handleStudioEvent({
+      seq: 2,
+      projectId: "proj-1",
+      projectSessionId: "sess-1",
+      turnToken: "turn-play",
+      timestamp: "2026-12-08T02:20:10.000Z",
+      event: {
+        type: "live_preview_updated",
+        candidateId: CAND_UUID_2,
+        artifactDigestHex: digest2,
+        milestoneIndex: 2,
+        stageKind: "model3d",
+        badgeLabel: "✨ 新 3D 模型已生成 · 可查看",
+        milestoneLabel: "换上3D角色",
+        changedFiles: ["assets/hero.glb"],
+        buildDurationMs: 110,
+        muteByDefault: true,
+        thumbnailDataUrl: TINY_PNG_DATA_URL_2,
+        timestamp: "2026-12-08T02:20:10.000Z",
+      },
+    });
+    await flushMicrotasks();
+    expect(onMountLiveCandidate).toHaveBeenCalledTimes(1);
+    expect(getMountedPreview()?.candidateId).toBe(CAND_UUID_1);
+
+    const swapBtn = hudEl.find((n) => n.dataset.action === "apply-pending-candidate");
+    expect(swapBtn).toBeDefined();
+    expect(swapBtn?.textContent).toBe("✨ 有新画面 · 点击切换");
+    expect(swapBtn?.dataset.candidateId).toBe(CAND_UUID_2);
+
+    // A third update while user is still playing coalesces cleanly to the latest pending candidate
+    ctrl.handleStudioEvent({
+      seq: 3,
+      projectId: "proj-1",
+      projectSessionId: "sess-1",
+      turnToken: "turn-play",
+      timestamp: "2026-12-08T02:20:20.000Z",
+      event: {
+        type: "live_preview_updated",
+        candidateId: CAND_UUID_3,
+        artifactDigestHex: digest3,
+        milestoneIndex: 3,
+        stageKind: "vfx_audio",
+        badgeLabel: "✨ 新特效已生成 · 可查看",
+        milestoneLabel: "接入技能特效",
+        changedFiles: ["src/vfx/slash.vfx.json"],
+        buildDurationMs: 100,
+        muteByDefault: true,
+        thumbnailDataUrl: TINY_PNG_DATA_URL_2,
+        timestamp: "2026-12-08T02:20:20.000Z",
+      },
+    });
+    expect(onMountLiveCandidate).toHaveBeenCalledTimes(1);
+    const latestSwapBtn = hudEl.find((n) => n.dataset.action === "apply-pending-candidate");
+    expect(latestSwapBtn?.dataset.candidateId).toBe(CAND_UUID_3);
+
+    // 3. Clicking "✨ 有新画面 · 点击切换" swaps immediately with captureFreeze: true!
+    latestSwapBtn!.click();
+    await flushMicrotasks();
+    expect(onMountLiveCandidate).toHaveBeenCalledTimes(2);
+    expect(onMountLiveCandidate).toHaveBeenLastCalledWith(CAND_UUID_3, {
+      captureFreeze: true,
+      muted: true,
+      isLiveGrowth: true,
+    });
+    expect(hudEl.find((n) => n.dataset.action === "apply-pending-candidate")).toBeUndefined();
+
+    // Verify pure shouldDeferLiveAutoSwap helper covers pointerLock, annotate, record, A/B, tuning, and non-game tab
+    expect(shouldDeferLiveAutoSwap({ hasMountedPreview: true, pointerLockElement: {} })).toBe(true);
+    expect(shouldDeferLiveAutoSwap({ hasMountedPreview: true, isAnnotating: true })).toBe(true);
+    expect(shouldDeferLiveAutoSwap({ hasMountedPreview: true, isRecording: true })).toBe(true);
+    expect(shouldDeferLiveAutoSwap({ hasMountedPreview: true, isAbComparing: true })).toBe(true);
+    expect(shouldDeferLiveAutoSwap({ hasMountedPreview: true, isTuningActive: true })).toBe(true);
+    expect(shouldDeferLiveAutoSwap({ hasMountedPreview: true, activeTab: "code" })).toBe(true);
+    expect(shouldDeferLiveAutoSwap({ hasMountedPreview: true, activeTab: "game" })).toBe(false);
+
+    // 4. Safe thumbnail provenance: mismatching committed artifactDigestHex MUST NOT inherit live thumbnail!
+    const mismatchSnap = makeSnapshot([1], 1);
+    (mismatchSnap.revisions[0] as unknown as { artifactDigestHex: string }).artifactDigestHex = "f".repeat(64);
+    ctrl.finishTurn("committed", mismatchSnap, makePreview({ revision: 1, artifactDigestHex: "f".repeat(64) }));
+    const rev1MismatchImg = timelineEl
+      .find((n) => n.dataset.milestoneId === "rev:1")
+      ?.find((n) => n.tagName === "IMG");
+    expect(rev1MismatchImg).toBeUndefined();
+
+    // 5. Exact matching committed artifactDigestHex DOES inherit the live thumbnail!
+    activeTurnToken = "turn-match";
+    ctrl.beginTurn("turn-match", "sess-1");
+    ctrl.handleStudioEvent({
+      seq: 10,
+      projectId: "proj-1",
+      projectSessionId: "sess-1",
+      turnToken: "turn-match",
+      timestamp: "2026-12-08T02:25:00.000Z",
+      event: {
+        type: "live_preview_updated",
+        candidateId: CAND_UUID_2,
+        artifactDigestHex: "2".repeat(64),
+        milestoneIndex: 1,
+        stageKind: "polish",
+        badgeLabel: "✨ 实机试玩通过 · 可试玩",
+        milestoneLabel: "成品打磨",
+        changedFiles: ["src/main.ts"],
+        buildDurationMs: 80,
+        muteByDefault: true,
+        thumbnailDataUrl: TINY_PNG_DATA_URL_2,
+        timestamp: "2026-12-08T02:25:00.000Z",
+      },
+    });
+    const matchSnap = makeSnapshot([1, 2], 2);
+    // makeSnapshot sets revision 2 artifactDigestHex = "2".repeat(64)
+    ctrl.finishTurn("committed", matchSnap, makePreview({ revision: 2, artifactDigestHex: "2".repeat(64) }));
+    const rev2MatchImg = timelineEl
+      .find((n) => n.dataset.milestoneId === "rev:2")
+      ?.find((n) => n.tagName === "IMG");
+    expect(rev2MatchImg?.src).toBe(TINY_PNG_DATA_URL_2);
+
+    pointerLockElement = null;
+    activeElement = null;
     ctrl.dispose();
   });
 
@@ -610,11 +905,11 @@ describe("LiveGrowthController stage HUD, bubbles, audio audition & milestone ti
     emitBubble(4, {
       bubbleId: "b-3-vfx",
       kind: "vfx",
-      title: "技能特效已接入",
+      title: "新特效已生成",
       vfxSummary: {
         recipeId: "frost-nova",
         layerCount: 5,
-        palette: ["#38BDF8", "#E0F2FE", "javascript:evil", "#0EA5E9"],
+        palette: ["#38BDF8", "#E0F2FE", "bad-color", "#0EA5E9"],
       },
       timestamp: "2026-12-08T02:05:03.000Z",
     });
@@ -773,7 +1068,7 @@ describe("LiveGrowthController stage HUD, bubbles, audio audition & milestone ti
     rollbackBtn!.click();
     expect(onRollbackToRevision).toHaveBeenCalledWith(1, snap);
 
-    // Clicking an in-turn live checkpoint mounts via onMountLiveCandidate
+    // Clicking an in-turn live checkpoint mounts via onMountLiveCandidate and separates "本轮试玩进度" from "版本历史"
     writeRunning = true;
     ctrl.beginTurn("turn-3", "sess-1");
     ctrl.handleStudioEvent({
@@ -784,11 +1079,11 @@ describe("LiveGrowthController stage HUD, bubbles, audio audition & milestone ti
       timestamp: "2026-12-08T02:10:00.000Z",
       event: {
         type: "live_preview_updated",
-        candidateId: "cand-1",
+        candidateId: CAND_UUID_1,
         artifactDigestHex: "d".repeat(64),
         milestoneIndex: 1,
         stageKind: "graybox",
-        badgeLabel: "✨ 亮屏骨架已就绪 · 可直接试玩",
+        badgeLabel: "✨ 新画面可查看 · 亮屏骨架",
         milestoneLabel: "亮屏骨架",
         changedFiles: ["src/main.ts"],
         buildDurationMs: 95,
@@ -797,11 +1092,16 @@ describe("LiveGrowthController stage HUD, bubbles, audio audition & milestone ti
         timestamp: "2026-12-08T02:10:00.000Z",
       },
     });
+    expect(timelineEl.textContent).toContain("本轮试玩进度");
+    expect(timelineEl.textContent).toContain("版本历史");
+    expect(timelineEl.find((n) => n.dataset.milestoneGroup === "committed")).toBeDefined();
+    expect(timelineEl.find((n) => n.dataset.milestoneGroup === "live")).toBeDefined();
+
     const liveCard = timelineEl.find((n) => n.dataset.action === "mount-live-candidate");
     expect(liveCard).toBeDefined();
     onMountLiveCandidate.mockClear();
     liveCard!.click();
-    expect(onMountLiveCandidate).toHaveBeenCalledWith("cand-1", {
+    expect(onMountLiveCandidate).toHaveBeenCalledWith(CAND_UUID_1, {
       captureFreeze: true,
       muted: true,
       isLiveGrowth: true,

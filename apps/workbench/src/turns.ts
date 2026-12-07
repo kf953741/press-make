@@ -2190,7 +2190,9 @@ export function createTurnController(context: TurnControllerContext) {
       if (type === "candidate_preview_ready" && seqEv.turnToken === turnState.activeTurnToken &&
           typeof ev.candidateId === "string") {
         const candidateId = ev.candidateId;
-        if (context.liveGrowth?.hasMilestoneCandidate(candidateId)) {
+        const artifactDigestHex = typeof ev.artifactDigestHex === "string" ? ev.artifactDigestHex : undefined;
+        if (context.liveGrowth) {
+          context.liveGrowth.handleCandidatePreviewReady(candidateId, artifactDigestHex, seqEv.turnToken);
           return;
         }
         if (!stage.getCurrentPreview() && shellState.activeTab === "game") {

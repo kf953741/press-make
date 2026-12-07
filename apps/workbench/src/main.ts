@@ -369,6 +369,13 @@ function startWorkbench(): void {
     getSnapshot: () => projectState.snapshot,
     getMountedPreview: () => stage.getCurrentPreview(),
     getActiveTurnToken: () => turnState.activeTurnToken,
+    getActiveTab: () => shellState.activeTab,
+    getStageFrame: () => dom.stageFrame,
+    isAnnotatorOpen: () => controllersReady && preview.isAnnotatorOpen(),
+    isStageRecording: () => controllersReady && preview.isStageRecording(),
+    isAbComparing: () => Boolean(stage.getAbState()?.active),
+    isTuningActive: () => shellState.activeTab === "tuning" || tuningState.dirtyKeys.size > 0,
+    isPickModeActive: () => controllersReady && preview.isPickModeActive(),
     isWriteRunning: () => isAnyWriteRunning() || shortcutRollbackInFlight,
     isProjectSwitching: () => projectState.projectSwitching,
     setPreviewMuted: (muted) => stage.setPreviewMuted(muted),
@@ -402,6 +409,9 @@ function startWorkbench(): void {
       preview.renderDraftPreviewBar();
       projects.renderBlankStageBanner();
     },
+  });
+  stage.onMuteAck((ack) => {
+    liveGrowth.handleMuteAck(ack);
   });
   const communityPlayerModal = createCloudCommunityPlayerModal({
     backdrop: dom.cloudCommunityPlayerModal,

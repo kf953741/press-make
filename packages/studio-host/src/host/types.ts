@@ -632,6 +632,11 @@ export interface StudioHostOpsContext {
   registerActiveTurnWorkspace(ctx: OpenProjectSession, turnToken: string, workspaceDir: string): void;
   unregisterActiveTurnWorkspace(turnToken: string, workspaceDir?: string): void;
   getActiveTurnWorkspace(ctx: OpenProjectSession, turnToken: string): string | null;
+  acquireActiveTurnWorkspaceReadLease(
+    ctx: OpenProjectSession,
+    turnToken: string,
+  ): { workspaceDir: string; release(): void } | null;
+  registerTurnFence(cb: () => void): () => void;
   requireProject(): OpenProjectSession;
   assertNotClosing(ctx: OpenProjectSession): void;
   assertMatchingProjectId(

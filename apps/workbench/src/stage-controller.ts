@@ -61,6 +61,11 @@ function normalizeConsoleMessagePayload(
   return entry;
 }
 
+export interface PreviewMuteAck {
+  muted: boolean;
+  awaitingGesture: boolean;
+}
+
 export interface StageMountOptions {
   preview: PreviewSessionInfo;
   enableBridge?: boolean;
@@ -95,6 +100,7 @@ export class SingleStageController {
   private loadingPreview: PreviewSessionInfo | null = null;
   private activeIframe: HTMLIFrameElement | null = null;
   private currentMuted = false;
+  private muteAwaitingGesture = false;
   private mountSeq = 0;
   private abState: AbCompareState | null = null;
   private pendingUnload: Promise<boolean> | null = null;
@@ -102,9 +108,11 @@ export class SingleStageController {
   private consoleSeq = 0;
   private readonly consoleListeners = new Set<(entry: StageConsoleEntry) => void>();
   private readonly consoleResetListeners = new Set<() => void>();
+  private readonly muteAckListeners = new Set<(ack: PreviewMuteAck) => void>();
   private readonly previewTransitionListeners = new Set<(changing: boolean) => void>();
   private messageListenerAttached = false;
   private readonly handleWindowMessage = (ev: MessageEvent): void => {
+    this.handleMuteAckMessageEvent(ev);
     this.handleConsoleMessageEvent(ev);
   };
 
@@ -150,6 +158,57 @@ export class SingleStageController {
     this.previewTransitionListeners.add(cb);
   }
 
+  onMuteAck(cb: (ack: PreviewMuteAck) => void): () => void {
+    this.ensureConsoleMessageListener();
+    this.muteAckListeners.add(cb);
+    return () => {
+      this.muteAckListeners.delete(cb);
+    };
+  }
+
+  isMuteAwaitingGesture(): boolean {
+    return this.muteAwaitingGesture;
+  }
+
+  /**
+   * Verifies strict origin, iframe `contentWindow` identity, and `pm:preview:muteAck`
+   * payload before syncing audio mute state & awaiting-gesture status.
+   */
+  handleMuteAckMessageEvent(ev: {
+    origin: string;
+    source: unknown;
+    data: unknown;
+  }): PreviewMuteAck | null {
+    const activePreview = this.currentPreview ?? this.loadingPreview;
+    if (!activePreview || !this.activeIframe) return null;
+    const iframeWindow = this.activeIframe.contentWindow;
+    if (!iframeWindow || ev.source !== iframeWindow) return null;
+    if (ev.origin !== activePreview.origin) return null;
+
+    const data = ev.data;
+    if (!data || typeof data !== "object" || Array.isArray(data)) return null;
+    const msg = data as Record<string, unknown>;
+    if (
+      msg.type !== "pm:preview:muteAck" ||
+      msg.protocolVersion !== 1 ||
+      typeof msg.muted !== "boolean" ||
+      typeof msg.awaitingGesture !== "boolean"
+    ) {
+      return null;
+    }
+
+    const ack: PreviewMuteAck = {
+      muted: msg.muted,
+      awaitingGesture: !msg.muted && msg.awaitingGesture,
+    };
+    this.currentMuted = ack.muted;
+    this.muteAwaitingGesture = ack.awaitingGesture;
+    for (const cb of this.muteAckListeners) {
+      cb(ack);
+    }
+    return ack;
+  }
+
   /**
    * Verifies strict origin, iframe `contentWindow` identity, and `pm:preview:console`
    * message envelope before appending to the bounded runtime console buffer.
@@ -185,6 +244,7 @@ export class SingleStageController {
     }
     this.consoleListeners.clear();
     this.consoleResetListeners.clear();
+    this.muteAckListeners.clear();
     this.previewTransitionListeners.clear();
   }
 
@@ -218,6 +278,9 @@ export class SingleStageController {
 
   setPreviewMuted(muted: boolean): boolean {
     this.currentMuted = Boolean(muted);
+    if (this.currentMuted) {
+      this.muteAwaitingGesture = false;
+    }
     const activePreview = this.currentPreview;
     const targetWindow = this.activeIframe?.contentWindow;
     if (!activePreview || !activePreview.origin || !targetWindow) {
@@ -411,6 +474,7 @@ export class SingleStageController {
       this.loadingPreview = null;
       this.activeIframe = iframe;
       this.currentMuted = Boolean(opts.muted);
+      this.muteAwaitingGesture = false;
       if (opts.abState) this.setAbState(opts.abState);
       return { preview: opts.preview, bridge: bridgeResult, mounted: true };
     } catch (err) {
@@ -434,6 +498,7 @@ export class SingleStageController {
     this.loadingPreview = null;
     this.activeIframe = null;
     this.currentMuted = false;
+    this.muteAwaitingGesture = false;
     this.abState = null;
     try {
       for (const cb of this.previewTransitionListeners) cb(true);

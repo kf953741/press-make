@@ -72,54 +72,53 @@ export interface LiveGrowthClassification {
 
 /**
  * Deterministic plain-Chinese classifier for live-growth preview milestones.
- * Priority order strictly matches Section 2.3 of the frozen Live-Growth contract.
+ * Strictly distinguishes compile-only viewable builds from playtest-verified builds.
  */
 export function classifyLiveGrowthChange(
   input: ClassifyLiveGrowthInput,
 ): LiveGrowthClassification {
   const changed = input.changedFiles;
+  if (input.afterPlaytestPass) {
+    return {
+      stageKind: "polish",
+      badgeLabel: "✨ 实机试玩通过 · 可试玩",
+      milestoneLabel: "成品打磨",
+    };
+  }
   if (input.expectedRevision === 0 && input.milestoneIndex === 1) {
     return {
       stageKind: "graybox",
-      badgeLabel: "✨ 亮屏骨架已就绪 · 可直接试玩",
+      badgeLabel: "✨ 新画面可查看 · 亮屏骨架",
       milestoneLabel: "亮屏骨架",
     };
   }
   if (changed.some((rel) => MODEL3D_CHANGED_RE.test(rel))) {
     return {
       stageKind: "model3d",
-      badgeLabel: "✨ 3D 模型已上线 · 实时换装",
+      badgeLabel: "✨ 新 3D 模型已生成 · 可查看",
       milestoneLabel: "换上3D角色",
     };
   }
   if (changed.some((rel) => ASSETS_IMAGE_CHANGED_RE.test(rel))) {
     return {
       stageKind: "model3d",
-      badgeLabel: "✨ 新贴图/精灵已接入",
+      badgeLabel: "✨ 新贴图已生成 · 可查看",
       milestoneLabel: "换上美术素材",
     };
   }
   if (changed.some((rel) => VFX_RECIPE_RE.test(rel))) {
     return {
       stageKind: "vfx_audio",
-      badgeLabel: "✨ 技能特效已接入",
+      badgeLabel: "✨ 新特效已生成 · 可查看",
       milestoneLabel: "接入技能特效",
     };
   }
   const audioPaths = changed.filter((rel) => ASSETS_AUDIO_CHANGED_RE.test(rel));
   if (audioPaths.length > 0) {
-    const hasBgm = audioPaths.some((rel) => BGM_FILENAME_RE.test(path.posix.basename(rel)));
     return {
       stageKind: "vfx_audio",
-      badgeLabel: hasBgm ? "✨ 背景音乐已就绪" : "✨ 交互音效已接入",
+      badgeLabel: "✨ 音频已生成 · 可试听",
       milestoneLabel: "接入特效音效",
-    };
-  }
-  if (input.afterPlaytestPass) {
-    return {
-      stageKind: "polish",
-      badgeLabel: "✨ 实机试玩通过 · 画面已打磨",
-      milestoneLabel: "成品打磨",
     };
   }
   if (
@@ -128,13 +127,13 @@ export function classifyLiveGrowthChange(
   ) {
     return {
       stageKind: "gameplay",
-      badgeLabel: "✨ 画面已更新 · 接入核心玩法",
+      badgeLabel: "✨ 新画面可查看 · 核心玩法",
       milestoneLabel: "核心玩法",
     };
   }
   return {
     stageKind: "update",
-    badgeLabel: "✨ 画面已更新 · 接入新脚本",
+    badgeLabel: "✨ 新画面可查看 · 增量更新",
     milestoneLabel: "增量更新",
   };
 }
@@ -306,6 +305,7 @@ export class LiveGrowthWatcher {
   private pendingPlaytestPass = false;
   private started = false;
   private stopped = false;
+  private fenced = false;
 
   private debounceTimer: ReturnType<typeof setTimeout> | null = null;
   private pollTimer: ReturnType<typeof setInterval> | null = null;
@@ -379,12 +379,12 @@ export class LiveGrowthWatcher {
   }
 
   markPlaytestPassed(): void {
-    if (this.stopped || this.signal?.aborted) return;
+    if (!this.isStillActiveContext()) return;
     this.pendingPlaytestPass = true;
   }
 
   recordPlaytestScreenshots(input: PlaytestScreenshotBubbleInput): void {
-    if (this.stopped || this.signal?.aborted) return;
+    if (!this.isStillActiveContext()) return;
     if (!input.screenshotDataUrls.length) return;
 
     let selectedDataUrl: string | undefined;
@@ -430,7 +430,8 @@ export class LiveGrowthWatcher {
     this.emitEvent({ type: "live_growth_bubble", bubble });
   }
 
-  async stop(): Promise<void> {
+  fence(): void {
+    this.fenced = true;
     this.stopped = true;
     this.scanQueued = false;
     this.pendingRescanAfterProbe = false;
@@ -444,16 +445,38 @@ export class LiveGrowthWatcher {
     }
     const probe = this.inFlightProbe;
     if (probe && !probe.controller.signal.aborted) {
-      probe.controller.abort(Object.assign(new Error("LiveGrowthWatcher stopped"), { name: "AbortError" }));
+      probe.controller.abort(Object.assign(new Error("LiveGrowthWatcher fenced"), { name: "AbortError" }));
     }
+  }
+
+  async stop(): Promise<void> {
+    this.fence();
+    const probe = this.inFlightProbe;
     await Promise.allSettled([
       ...(this.scanPromise ? [this.scanPromise] : []),
       ...(probe ? [probe.promise] : []),
     ]);
   }
 
+  private isStillActiveContext(): boolean {
+    if (this.fenced || this.stopped || this.signal?.aborted) return false;
+    if (typeof this.host.getActiveProject === "function") {
+      if (this.host.getActiveProject() !== this.ctx) return false;
+    }
+    if (this.host.closingProjects?.has(this.ctx)) return false;
+    if (typeof this.host.getActiveTurnCtx === "function") {
+      const activeTurn = this.host.getActiveTurnCtx();
+      if (!activeTurn) return false;
+      if (activeTurn.abortController.signal.aborted || activeTurn.state.sqlCommitted) return false;
+      if (this.turnToken !== undefined && activeTurn.turnToken !== this.turnToken) return false;
+      const phase = activeTurn.state.phase;
+      if (phase !== "starting" && phase !== "running" && phase !== "repairing") return false;
+    }
+    return true;
+  }
+
   private emitEvent(event: LiveGrowthEvent): void {
-    if (this.stopped || this.signal?.aborted) return;
+    if (!this.isStillActiveContext()) return;
     this.host.emit(event, this.attemptId, this.turnToken);
   }
 
@@ -591,7 +614,7 @@ export class LiveGrowthWatcher {
         { timeoutMs: 30_000, signal: probeSignal },
       );
       probeSignal.throwIfAborted();
-      if (this.stopped) return;
+      if (!this.isStillActiveContext()) return;
 
       this.lastProbedDigest = snapshot.digest;
       const buildDurationMs = Math.max(0, Math.round(Date.now() - startedAt));
@@ -614,6 +637,7 @@ export class LiveGrowthWatcher {
         return;
       }
 
+      if (!this.isStillActiveContext()) return;
       const policy = this.ctx.ledger.getProjectPolicy(this.ctx.project.projectId);
       const seed = policy?.profile.defaultSeed;
       const sceneId = policy?.profile.defaultSceneId;
@@ -716,7 +740,7 @@ export class LiveGrowthWatcher {
       return {
         bubbleId: randomUUID(),
         kind: "image",
-        title: "新贴图/精灵已接入",
+        title: "新贴图已生成",
         subtitle: truncateText(`${basename} · ${probed.width}×${probed.height}`, 160),
         relPath: truncateText(relPath, 512),
         mimeType: probed.mediaType,
@@ -734,7 +758,7 @@ export class LiveGrowthWatcher {
       return {
         bubbleId: randomUUID(),
         kind: "model3d",
-        title: "3D 模型已上线",
+        title: "新 3D 模型已生成",
         subtitle: truncateText(`${basename} · ${formatTriangleCount(triangles)}`, 160),
         relPath: truncateText(relPath, 512),
         mimeType: "model/gltf-binary",
@@ -750,7 +774,7 @@ export class LiveGrowthWatcher {
       return {
         bubbleId: randomUUID(),
         kind: "vfx",
-        title: "技能特效已接入",
+        title: "新特效已生成",
         subtitle: truncateText(`${summary.name ?? summary.recipeId} · ${summary.layerCount} 图层`, 160),
         relPath: truncateText(relPath, 512),
         mimeType: "application/json",
@@ -794,7 +818,7 @@ export class LiveGrowthWatcher {
       return {
         bubbleId: randomUUID(),
         kind: isMusic ? "audio_music" : "audio_sfx",
-        title: isMusic ? "背景音乐已就绪" : "交互音效已接入",
+        title: isMusic ? "背景音乐已生成 · 可试听" : "音频已生成 · 可试听",
         subtitle: truncateText(`${basename}${durationLabel} · ${ext.slice(1).toUpperCase()}`, 160),
         relPath: truncateText(relPath, 512),
         mimeType,

@@ -181,6 +181,7 @@ export async function submitAgentTurnOp(
       await Promise.allSettled([...host.playSessionTmpPendingCleanup]);
     };
     const onAbortPlaySessions = () => {
+      activeWatcher?.fence();
       if (turnToken) host.discardInteractiveCandidate(turnToken);
       void cleanupTurnPlaySessions();
     };
@@ -284,6 +285,7 @@ export async function submitAgentTurnOp(
       const wrappedSession: CodingSession = {
         adapterKind: session.adapterKind,
         async run(input, onEvent) {
+          activeWatcher?.fence();
           const attemptWorkDir = input.workspaceDir;
           const liveCandidateKey = turnToken ?? input.attemptId;
           const canTrackAttemptWork =
@@ -323,13 +325,23 @@ export async function submitAgentTurnOp(
               })
             : null;
           activeWatcher = watcher;
+          const onInputAbort = () => watcher?.fence();
+          input.signal?.addEventListener("abort", onInputAbort, { once: true });
+          const unregisterFence = watcher ? host.registerTurnFence(() => watcher.fence()) : undefined;
           await watcher?.start();
           try {
             return await session.run(input, (event) => {
               onEvent?.(event);
-              watcher?.handleRuntimeEvent(event);
+              try {
+                watcher?.handleRuntimeEvent(event);
+              } catch {
+                // Isolate live-growth observer failures from provider stream forwarding
+              }
             });
           } finally {
+            watcher?.fence();
+            unregisterFence?.();
+            input.signal?.removeEventListener("abort", onInputAbort);
             if (activeWatcher === watcher) activeWatcher = null;
             await watcher?.stop();
             if (turnToken && canTrackAttemptWork) {
@@ -337,8 +349,14 @@ export async function submitAgentTurnOp(
             }
           }
         },
-        cancel: (attemptId) => session.cancel(attemptId),
-        awaitSettled: (attemptId) => session.awaitSettled(attemptId),
+        cancel: (attemptId) => {
+          activeWatcher?.fence();
+          return session.cancel(attemptId);
+        },
+        awaitSettled: (attemptId) => {
+          activeWatcher?.fence();
+          return session.awaitSettled(attemptId);
+        },
         exportSnapshot: () => session.exportSnapshot(),
         restore: (snapshot) => session.restore(snapshot),
       };

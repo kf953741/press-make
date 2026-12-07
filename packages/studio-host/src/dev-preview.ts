@@ -91,6 +91,7 @@ interface InFlightDraftBuild {
 interface ActiveDraftPreview {
   server: SealedArtifactServer;
   info: DraftPreviewSessionInfo;
+  onClose?: () => void;
 }
 
 const DEFAULT_BUILD_TIMEOUT_MS = 120_000;
@@ -174,7 +175,14 @@ export class DraftPreviewManager {
 
   async startBuiltCandidate(params: Pick<BuildDraftPreviewParams,
     "projectId" | "projectSessionId" | "baseRevision" | "baseSourceRev" | "frameAncestorsOrigin" | "canPublish"
-  > & { candidateId: string; turnToken: string; artifact: BuiltArtifact; seed: number; sceneId: string }): Promise<BuildDraftPreviewResult> {
+  > & {
+    candidateId: string;
+    turnToken: string;
+    artifact: BuiltArtifact;
+    seed: number;
+    sceneId: string;
+    onActivated?: () => (() => void) | void;
+  }): Promise<BuildDraftPreviewResult> {
     this.cancelPending();
     const draftGeneration = ++this.draftGeneration;
     const superseded = { superseded: true as const, draftId: params.candidateId, draftGeneration };
@@ -218,7 +226,8 @@ export class DraftPreviewManager {
         await server.close().catch(() => {});
         return superseded;
       }
-      this.activeDraft = { server, info };
+      const onClose = params.onActivated?.() ?? undefined;
+      this.activeDraft = { server, info, ...(onClose ? { onClose } : {}) };
       return info;
     });
   }
@@ -517,7 +526,15 @@ export class DraftPreviewManager {
     const prev = this.activeDraft;
     if (!prev || (projectSessionId !== undefined && prev.info.projectSessionId !== projectSessionId)) return false;
     this.activeDraft = null;
-    await prev.server.close().catch(() => {});
+    try {
+      await prev.server.close().catch(() => {});
+    } finally {
+      try {
+        prev.onClose?.();
+      } catch {
+        // Isolate draft lifecycle teardown hooks from server cleanup
+      }
+    }
     return true;
   }
 }

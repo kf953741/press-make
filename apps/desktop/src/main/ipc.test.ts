@@ -2901,7 +2901,7 @@ it("forwards live-growth studio events, turnToken media asset reads, and candida
           artifactDigestHex: "b".repeat(64),
           milestoneIndex: 1,
           stageKind: "graybox",
-          badgeLabel: "✨ 亮屏骨架已就绪 · 可直接试玩",
+          badgeLabel: "✨ 新画面可查看 · 亮屏骨架",
           milestoneLabel: "亮屏骨架",
           changedFiles: ["src/main.ts"],
           buildDurationMs: 120,

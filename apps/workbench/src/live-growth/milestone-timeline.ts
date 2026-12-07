@@ -221,14 +221,26 @@ export class MilestoneTimelineView {
       toggleBtn.appendChild(liveDot);
     }
 
+    const hasCommitted = snap.committedMilestones.length > 0;
+    const hasLive = snap.inTurnMilestones.length > 0;
+
     const toggleLabel = document.createElement("span");
     toggleLabel.className = "pm-lg-timeline-title";
-    toggleLabel.textContent = "成长时间线";
+    toggleLabel.textContent =
+      hasLive && hasCommitted
+        ? "本轮试玩进度 · 版本历史"
+        : hasLive
+          ? "本轮试玩进度"
+          : "版本历史";
     toggleBtn.appendChild(toggleLabel);
 
     const countSpan = document.createElement("span");
     countSpan.className = "pm-lg-timeline-count";
-    countSpan.textContent = `${milestones.length} 个节点`;
+    countSpan.textContent = hasLive && hasCommitted
+      ? `${snap.committedMilestones.length} 版 · ${snap.inTurnMilestones.length} 临时`
+      : hasLive
+        ? `${snap.inTurnMilestones.length} 个临时节点`
+        : `${snap.committedMilestones.length} 个已保存版本`;
     toggleBtn.appendChild(countSpan);
 
     toggleBtn.addEventListener("click", (ev) => {
@@ -267,16 +279,52 @@ export class MilestoneTimelineView {
         }
       }
 
-      milestones.forEach((entry, index) => {
-        if (index > 0) {
-          const arrow = document.createElement("span");
-          arrow.className = "pm-lg-milestone-arrow";
-          arrow.setAttribute("aria-hidden", "true");
-          arrow.textContent = "→";
-          track.appendChild(arrow);
+      const appendGroup = (
+        groupKind: "committed" | "live",
+        groupLabel: string,
+        entries: readonly GrowthMilestoneEntry[],
+        showLabel: boolean,
+      ) => {
+        const group = document.createElement("div");
+        group.className = `pm-lg-timeline-group is-${groupKind}`;
+        group.dataset.milestoneGroup = groupKind;
+
+        if (showLabel) {
+          const labelEl = document.createElement("div");
+          labelEl.className = "pm-lg-timeline-group-label";
+          labelEl.textContent = groupLabel;
+          group.appendChild(labelEl);
         }
-        track.appendChild(this.buildMilestoneItem(entry, snap.selectedMilestoneId === entry.id, writeBusy));
-      });
+
+        const row = document.createElement("div");
+        row.className = "pm-lg-timeline-group-row";
+        entries.forEach((entry, index) => {
+          if (index > 0) {
+            const arrow = document.createElement("span");
+            arrow.className = "pm-lg-milestone-arrow";
+            arrow.setAttribute("aria-hidden", "true");
+            arrow.textContent = "→";
+            row.appendChild(arrow);
+          }
+          row.appendChild(this.buildMilestoneItem(entry, snap.selectedMilestoneId === entry.id, writeBusy));
+        });
+        group.appendChild(row);
+        track.appendChild(group);
+      };
+
+      const showGroupLabels = hasCommitted && hasLive;
+      if (hasCommitted) {
+        appendGroup("committed", "版本历史", snap.committedMilestones, showGroupLabels);
+      }
+      if (hasCommitted && hasLive) {
+        const divider = document.createElement("div");
+        divider.className = "pm-lg-timeline-divider";
+        divider.setAttribute("aria-hidden", "true");
+        track.appendChild(divider);
+      }
+      if (hasLive) {
+        appendGroup("live", "本轮试玩进度", snap.inTurnMilestones, showGroupLabels);
+      }
       body.appendChild(track);
     }
 
@@ -439,7 +487,10 @@ export class MilestoneTimelineView {
       placeholder.className = "pm-lg-popover-placeholder";
       placeholder.appendChild(createStageGlyph(entry.stageKind));
       const hint = document.createElement("span");
-      hint.textContent = entry.source === "live_candidate" ? "实时预览节点" : `已保存版本 v${entry.revision ?? entry.order}`;
+      hint.textContent =
+        entry.source === "live_candidate"
+          ? "本轮临时画面（未保存为版本）"
+          : `已保存正式版本 v${entry.revision ?? entry.order}`;
       placeholder.appendChild(hint);
       previewBox.appendChild(placeholder);
     }
@@ -451,8 +502,8 @@ export class MilestoneTimelineView {
     stepTag.className = "pm-lg-popover-code";
     stepTag.textContent =
       entry.source === "live_candidate"
-        ? `实时节点 ${formatMilestoneStepCode(entry)}`
-        : `版本 ${formatMilestoneStepCode(entry)}`;
+        ? `本轮试玩进度 · ${formatMilestoneStepCode(entry)}`
+        : `版本历史 · ${formatMilestoneStepCode(entry)}`;
     metaHead.appendChild(stepTag);
 
     const timeText = formatRelativeTime(entry.createdAt);

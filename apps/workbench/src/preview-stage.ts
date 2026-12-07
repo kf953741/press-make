@@ -86,6 +86,19 @@ interface DeferredAbCommit {
   displayedConfigValues: Record<string, number | boolean>;
 }
 
+export function shouldReplayCommittedDraftPatches(params: {
+  abActive: boolean;
+  isCandidatePreview: boolean;
+  bridgeConnected: boolean;
+  viewingWorkspaceRevision: boolean;
+  aiPreviewPending: boolean;
+}): boolean {
+  if (params.abActive || params.isCandidatePreview || !params.bridgeConnected) {
+    return false;
+  }
+  return params.viewingWorkspaceRevision || !params.aiPreviewPending;
+}
+
 export interface StartDraftPreviewOptions {
   captureFreeze?: boolean;
   muted?: boolean;
@@ -95,6 +108,7 @@ export interface StartDraftPreviewOptions {
 interface PreviewMountOptions {
   projectSessionId?: string;
   revision?: number;
+  candidateId?: string;
   seed?: number;
   sceneId?: string;
   captureFreeze?: boolean;
@@ -1440,6 +1454,7 @@ export function createPreviewStage(context: PreviewStageContext) {
       requestSeq: ++localState.mountRequestSeq,
       projectSessionId: snap.projectSessionId,
       captureFreeze: opts?.captureFreeze ?? Boolean(stage.getCurrentPreview()),
+      ...(candidateId ? { candidateId } : {}),
       ...(opts?.muted !== undefined ? { muted: opts.muted } : {}),
       ...(isLiveGrowth ? { isLiveGrowth: true } : {}),
     };
@@ -1553,7 +1568,8 @@ export function createPreviewStage(context: PreviewStageContext) {
     const controller = new AbortController();
     mountingStage = { request, controller };
     const ab = request.abCommit;
-    const viewingWorkspaceRevision = preview.revision === snap.pointers.previewRev;
+    const isCandidatePreview = Boolean(preview.candidateId || request.candidateId || request.isLiveGrowth);
+    const viewingWorkspaceRevision = !isCandidatePreview && preview.revision === snap.pointers.previewRev;
     const tuningSpecs = viewingWorkspaceRevision ? snap.config?.specs : undefined;
     let mounted: Awaited<ReturnType<SingleStageController["mount"]>>;
     try {
@@ -1584,7 +1600,15 @@ export function createPreviewStage(context: PreviewStageContext) {
     }
     if (!mounted.mounted || !isCurrentMount(request)) return null;
     localState.activePreviewIsLiveGrowth = Boolean(request.isLiveGrowth && preview.isDraft);
-    if (!ab && mounted.bridge.mode === "connected" && (viewingWorkspaceRevision || !stageState.aiPreviewPending)) {
+    if (
+      shouldReplayCommittedDraftPatches({
+        abActive: Boolean(ab),
+        isCandidatePreview,
+        bridgeConnected: mounted.bridge.mode === "connected",
+        viewingWorkspaceRevision,
+        aiPreviewPending: stageState.aiPreviewPending,
+      })
+    ) {
       if (context.creatorSession?.isSupported() && !stage.getAbState()?.active) {
         const replay = await context.creatorSession.replayDraftStateToStage(snap);
         if (!isCurrentMount(request)) return null;
@@ -2426,6 +2450,8 @@ export function createPreviewStage(context: PreviewStageContext) {
     disposeWave3Tools,
     setStageTheatreMode,
     isAnnotatorOpen: () => localState.annotatorOpen,
+    isStageRecording: () => Boolean(stageRecording),
+    isPickModeActive: () => localState.pickMode,
     handleAnnotatorUndo,
     syncSceneInspectorVisibility,
     resumeDeferredMount,

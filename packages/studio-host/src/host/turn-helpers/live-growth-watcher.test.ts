@@ -140,7 +140,7 @@ afterEach(async () => {
 });
 
 describe("classifyLiveGrowthChange", () => {
-  it("classifies every frozen milestone tier in exact priority order", () => {
+  it("classifies compile-only viewable badges vs playtest-verified badges honestly", () => {
     expect(
       classifyLiveGrowthChange({
         expectedRevision: 0,
@@ -149,7 +149,7 @@ describe("classifyLiveGrowthChange", () => {
       }),
     ).toEqual({
       stageKind: "graybox",
-      badgeLabel: "✨ 亮屏骨架已就绪 · 可直接试玩",
+      badgeLabel: "✨ 新画面可查看 · 亮屏骨架",
       milestoneLabel: "亮屏骨架",
     });
 
@@ -161,7 +161,7 @@ describe("classifyLiveGrowthChange", () => {
       }),
     ).toEqual({
       stageKind: "model3d",
-      badgeLabel: "✨ 3D 模型已上线 · 实时换装",
+      badgeLabel: "✨ 新 3D 模型已生成 · 可查看",
       milestoneLabel: "换上3D角色",
     });
 
@@ -173,7 +173,7 @@ describe("classifyLiveGrowthChange", () => {
       }),
     ).toEqual({
       stageKind: "model3d",
-      badgeLabel: "✨ 新贴图/精灵已接入",
+      badgeLabel: "✨ 新贴图已生成 · 可查看",
       milestoneLabel: "换上美术素材",
     });
 
@@ -185,7 +185,7 @@ describe("classifyLiveGrowthChange", () => {
       }),
     ).toEqual({
       stageKind: "vfx_audio",
-      badgeLabel: "✨ 技能特效已接入",
+      badgeLabel: "✨ 新特效已生成 · 可查看",
       milestoneLabel: "接入技能特效",
     });
 
@@ -197,7 +197,7 @@ describe("classifyLiveGrowthChange", () => {
       }),
     ).toEqual({
       stageKind: "vfx_audio",
-      badgeLabel: "✨ 背景音乐已就绪",
+      badgeLabel: "✨ 音频已生成 · 可试听",
       milestoneLabel: "接入特效音效",
     });
 
@@ -209,7 +209,7 @@ describe("classifyLiveGrowthChange", () => {
       }),
     ).toEqual({
       stageKind: "vfx_audio",
-      badgeLabel: "✨ 交互音效已接入",
+      badgeLabel: "✨ 音频已生成 · 可试听",
       milestoneLabel: "接入特效音效",
     });
 
@@ -217,12 +217,12 @@ describe("classifyLiveGrowthChange", () => {
       classifyLiveGrowthChange({
         expectedRevision: 0,
         milestoneIndex: 3,
-        changedFiles: ["src/main.ts"],
+        changedFiles: ["src/main.ts", "assets/models/hero.glb"],
         afterPlaytestPass: true,
       }),
     ).toEqual({
       stageKind: "polish",
-      badgeLabel: "✨ 实机试玩通过 · 画面已打磨",
+      badgeLabel: "✨ 实机试玩通过 · 可试玩",
       milestoneLabel: "成品打磨",
     });
 
@@ -234,7 +234,7 @@ describe("classifyLiveGrowthChange", () => {
       }),
     ).toEqual({
       stageKind: "gameplay",
-      badgeLabel: "✨ 画面已更新 · 接入核心玩法",
+      badgeLabel: "✨ 新画面可查看 · 核心玩法",
       milestoneLabel: "核心玩法",
     });
 
@@ -246,7 +246,7 @@ describe("classifyLiveGrowthChange", () => {
       }),
     ).toEqual({
       stageKind: "update",
-      badgeLabel: "✨ 画面已更新 · 接入新脚本",
+      badgeLabel: "✨ 新画面可查看 · 增量更新",
       milestoneLabel: "增量更新",
     });
   });
@@ -365,7 +365,7 @@ describe("LiveGrowthWatcher & StudioHost integration", () => {
     );
     expect(LiveGrowthEventSchema.parse(updated1)).toEqual(updated1);
     expect(updated1.stageKind).toBe("graybox");
-    expect(updated1.badgeLabel).toBe("✨ 亮屏骨架已就绪 · 可直接试玩");
+    expect(updated1.badgeLabel).toBe("✨ 新画面可查看 · 亮屏骨架");
     expect(updated1.milestoneLabel).toBe("亮屏骨架");
     expect(updated1.muteByDefault).toBe(true);
     expect(updated1.changedFiles).toContain("src/main.ts");
@@ -536,7 +536,10 @@ describe("LiveGrowthWatcher & StudioHost integration", () => {
     expect(vfxAsset.vfxSummary?.recipeId).toBe("arc-slash");
     expect(vfxAsset.vfxSummary?.palette).toContain("#8b5cf6");
 
-    // Wrong turnToken must NOT access active attemptWork
+    // Wrong turnToken must reject with "这段预览已结束" and NEVER fall back to canonicalWorkspaceDir
+    await mkdir(path.join(projectDir, "assets", "audio"), { recursive: true });
+    const canonicalFallbackWav = synthesizeProceduralWavBuffer({ preset: "coin", durationSec: 0.2, seed: 99 });
+    await writeFile(path.join(projectDir, "assets", "audio", "battle_bgm.wav"), canonicalFallbackWav.wavBuffer);
     await expect(
       host.readWorkspaceMediaAsset({
         projectId: created.project.projectId,
@@ -544,7 +547,9 @@ describe("LiveGrowthWatcher & StudioHost integration", () => {
         relPath: "assets/audio/battle_bgm.wav",
         turnToken: "wrong-turn-token",
       }),
-    ).rejects.toThrow();
+    ).rejects.toThrow("这段预览已结束");
+    // Remove our temporary canonical test fixture before checking uncommitted isolation below
+    await rm(path.join(projectDir, "assets", "audio", "battle_bgm.wav"), { force: true });
 
     // Path traversal must be rejected even with valid turnToken
     await expect(
@@ -573,6 +578,26 @@ describe("LiveGrowthWatcher & StudioHost integration", () => {
     stepLatchResolve!();
     const res = await turnPromise;
     expect(res.committed).toBe(true);
+
+    // Expired turnToken MUST fail with "这段预览已结束" and NEVER fall back to committed canonicalWorkspaceDir
+    expect(existsSync(path.join(projectDir, "assets", "audio", "battle_bgm.wav"))).toBe(true);
+    await expect(
+      host.readWorkspaceMediaAsset({
+        projectId: created.project.projectId,
+        projectSessionId: created.projectSessionId,
+        relPath: "assets/audio/battle_bgm.wav",
+        turnToken,
+      }),
+    ).rejects.toThrow("这段预览已结束");
+
+    // Without turnToken, committed canonicalWorkspaceDir asset is still readable normally
+    const committedBgm = await host.readWorkspaceMediaAsset({
+      projectId: created.project.projectId,
+      projectSessionId: created.projectSessionId,
+      relPath: "assets/audio/battle_bgm.wav",
+    });
+    expect(committedBgm.kind).toBe("audio");
+    expect(committedBgm.bytes).toBe(largeBgm.wavBuffer.byteLength);
 
     await expect(
       host.startDraftPreview({
@@ -791,5 +816,272 @@ describe("LiveGrowthWatcher & StudioHost integration", () => {
     } finally {
       await watcher.stop();
     }
+  });
+
+  it("pins mounted candidate in the 6-slot ring buffer so overflow evicts oldest unpinned and preserves pinned tmpDir until unpinned", async () => {
+    const projectDir = await makeTempDir("pm-lg-pinned-");
+    const turnToken = "live-growth-pinned-turn";
+    const updatedEvents: Array<Extract<LiveGrowthEvent, { type: "live_preview_updated" }>> = [];
+
+    let releaseTurn!: () => void;
+    const waitTurn = new Promise<void>((r) => {
+      releaseTurn = r;
+    });
+    let readyResolve!: () => void;
+    const readyPromise = new Promise<void>((r) => {
+      readyResolve = r;
+    });
+    let sessionWorkspaceDir = "";
+    let emitRuntimeEvent: ((ev: RuntimeEvent) => void) | undefined;
+    let attemptId = "";
+
+    const host = new StudioHost({
+      playtest: makePassingPlaytestExecutor(),
+      codingSessionFactory: () => ({
+        adapterKind: "mock",
+        async run(req: CodingRunRequest, onEvent?: (ev: RuntimeEvent) => void) {
+          sessionWorkspaceDir = req.workspaceDir;
+          emitRuntimeEvent = onEvent;
+          attemptId = req.attemptId;
+          readyResolve();
+          await waitTurn;
+          return {
+            attemptId: req.attemptId,
+            disposition: "settled",
+            settled: true,
+            cancelled: false,
+            finalText: "Pinned candidate test complete.",
+            inputTokens: 80,
+            outputTokens: 30,
+            costUsd: 0,
+            provider: "mock",
+            modelId: "mock-lg",
+            snapshot: makeMockSnapshot(),
+          };
+        },
+        async cancel() {
+          releaseTurn();
+        },
+        async awaitSettled() {},
+        async exportSnapshot() {
+          return makeMockSnapshot();
+        },
+        async restore() {},
+      }),
+    });
+    hosts.push(host);
+
+    const created = await host.createProject({
+      targetDir: projectDir,
+      name: "Pinned Ring Buffer Demo",
+      engineId: "phaser-2d",
+      skeletonId: "sunlit-cove",
+      autoBootstrapV1: false,
+    });
+    await host.ensureV1Bootstrapped({
+      projectId: created.project.projectId,
+      projectSessionId: created.projectSessionId,
+    });
+    const snap = await host.getProjectState();
+    const tmpDirsBefore = new Set((await readdir(os.tmpdir())).filter((n) => n.startsWith("pm-live-growth-")));
+    host.subscribe(({ event }) => {
+      if (event.type === "live_preview_updated") updatedEvents.push(event);
+    });
+
+    const turnPromise = host.submitAgentTurn({
+      projectId: created.project.projectId,
+      projectSessionId: created.projectSessionId,
+      expectedRevision: 1,
+      expectedCasVersion: snap.pointers.casVersion,
+      prompt: "Iterate while candidate #1 stays mounted",
+      turnToken,
+    });
+    await readyPromise;
+
+    const mainPath = path.join(sessionWorkspaceDir, "src", "main.ts");
+    const baseMain = await readFile(mainPath, "utf8");
+
+    // Produce milestone #1 and mount it (pinning its candidate & tmpDir!)
+    await writeFile(mainPath, `${baseMain}\nexport const __pinnedStep = 1;\n`, "utf8");
+    emitRuntimeEvent?.(makeToolFinishedEvent(attemptId));
+    const first = await waitForCondition(
+      () => updatedEvents.find((ev) => ev.milestoneIndex === 1),
+      15_000,
+      "milestone 1",
+    );
+
+    const dirsAfter1 = (await readdir(os.tmpdir())).filter(
+      (n) => n.startsWith("pm-live-growth-") && !tmpDirsBefore.has(n),
+    );
+    expect(dirsAfter1).toHaveLength(1);
+    const pinnedDirPath = path.join(os.tmpdir(), dirsAfter1[0]!);
+    expect(existsSync(pinnedDirPath)).toBe(true);
+
+    const mounted1 = await host.startDraftPreview({
+      projectId: created.project.projectId,
+      projectSessionId: created.projectSessionId,
+      expectedBaseRevision: 1,
+      expectedBaseCasVersion: snap.pointers.casVersion,
+      frameAncestorsOrigin: "pressmake://workbench",
+      candidateId: first.candidateId,
+    });
+    expect(mounted1.superseded).toBeUndefined();
+    if (mounted1.superseded) throw new Error("Expected mounted1");
+
+    // Produce milestones #2..#7 (overflowing 6-slot buffer while #1 is pinned!)
+    for (let i = 2; i <= MAX_IN_TURN_CANDIDATES + 1; i++) {
+      await writeFile(mainPath, `${baseMain}\nexport const __pinnedStep = ${i};\n`, "utf8");
+      emitRuntimeEvent?.(makeToolFinishedEvent(attemptId));
+      await waitForCondition(
+        () => updatedEvents.find((ev) => ev.milestoneIndex === i),
+        15_000,
+        `milestone ${i}`,
+      );
+    }
+
+    // Pinned candidate #1 MUST still have its tmpDir intact & servable, while oldest UNPINNED #2 was evicted!
+    expect(existsSync(pinnedDirPath)).toBe(true);
+    expect((await fetch(`${mounted1.baseUrl}/`)).status).toBe(200);
+    await expect(
+      host.startDraftPreview({
+        projectId: created.project.projectId,
+        projectSessionId: created.projectSessionId,
+        expectedBaseRevision: 1,
+        expectedBaseCasVersion: snap.pointers.casVersion,
+        frameAncestorsOrigin: "pressmake://workbench",
+        candidateId: updatedEvents[1]!.candidateId,
+      }),
+    ).rejects.toThrow(/不可用/);
+
+    // Switch to milestone #7 to unpin candidate #1, then trigger milestone #8 so #1 is now oldest unpinned and evicted!
+    const latestBefore8 = updatedEvents[MAX_IN_TURN_CANDIDATES]!;
+    const mounted7 = await host.startDraftPreview({
+      projectId: created.project.projectId,
+      projectSessionId: created.projectSessionId,
+      expectedBaseRevision: 1,
+      expectedBaseCasVersion: snap.pointers.casVersion,
+      frameAncestorsOrigin: "pressmake://workbench",
+      candidateId: latestBefore8.candidateId,
+    });
+    expect(mounted7.superseded).toBeUndefined();
+
+    await writeFile(mainPath, `${baseMain}\nexport const __pinnedStep = 8;\n`, "utf8");
+    emitRuntimeEvent?.(makeToolFinishedEvent(attemptId));
+    await waitForCondition(
+      () => updatedEvents.find((ev) => ev.milestoneIndex === MAX_IN_TURN_CANDIDATES + 2),
+      15_000,
+      "milestone 8",
+    );
+
+    // Once unpinned and evicted, candidate #1 is unavailable and its tmpDir is cleaned up!
+    await expect(
+      host.startDraftPreview({
+        projectId: created.project.projectId,
+        projectSessionId: created.projectSessionId,
+        expectedBaseRevision: 1,
+        expectedBaseCasVersion: snap.pointers.casVersion,
+        frameAncestorsOrigin: "pressmake://workbench",
+        candidateId: first.candidateId,
+      }),
+    ).rejects.toThrow(/不可用/);
+    await waitForCondition(() => (!existsSync(pinnedDirPath) ? true : undefined), 5_000, "pinned tmpDir cleanup");
+
+    releaseTurn();
+    const res = await turnPromise;
+    expect(res.committed).toBe(true);
+
+    const leakedLiveDirs = (await readdir(os.tmpdir())).filter(
+      (n) => n.startsWith("pm-live-growth-") && !tmpDirsBefore.has(n),
+    );
+    expect(leakedLiveDirs).toEqual([]);
+  }, 60_000);
+
+  it("fences LiveGrowthWatcher immediately on fence() or project/turn context change", async () => {
+    const workDir = await makeTempDir("pm-lg-fence-");
+    const emitted: Array<SequencedStudioEvent["event"]> = [];
+    let activeProjectRef: unknown;
+    let activeTurnRef: {
+      state: { phase: string; sqlCommitted: boolean; attemptId: string };
+      turnToken: string;
+      abortController: AbortController;
+    } | null = {
+      state: { phase: "running", sqlCommitted: false, attemptId: "att-fence" },
+      turnToken: "tok-fence",
+      abortController: new AbortController(),
+    };
+
+    const fakeCtx = {
+      project: { projectId: "proj-fence", engineId: "godot-4" },
+      engine: { id: "godot-4" },
+      ledger: { getProjectPolicy: () => null },
+    } as unknown as ConstructorParameters<typeof LiveGrowthWatcher>[0]["ctx"];
+    activeProjectRef = fakeCtx;
+
+    const fakeHost = {
+      closingProjects: new WeakSet(),
+      getActiveProject: () => activeProjectRef,
+      getActiveTurnCtx: () => activeTurnRef,
+      emit: (event: SequencedStudioEvent["event"]) => {
+        emitted.push(event);
+        return {
+          seq: emitted.length,
+          projectId: "proj-fence",
+          projectSessionId: "sess-fence",
+          timestamp: new Date().toISOString(),
+          event,
+        };
+      },
+    } as unknown as ConstructorParameters<typeof LiveGrowthWatcher>[0]["host"];
+
+    const watcher = new LiveGrowthWatcher({
+      host: fakeHost,
+      ctx: fakeCtx,
+      workspaceDir: workDir,
+      attemptId: "att-fence",
+      expectedRevision: 0,
+      turnToken: "tok-fence",
+      debounceMs: 20,
+      pollIntervalMs: 0,
+    });
+    await watcher.start();
+
+    const pngUrl = `data:image/png;base64,${encodePngRgba({ width: 2, height: 2, rgba: new Uint8Array(16).fill(255) }).toString("base64")}`;
+
+    // Context mismatch (e.g., sqlCommitted or turnToken changed) MUST block emission
+    activeTurnRef = {
+      state: { phase: "syncing", sqlCommitted: true, attemptId: "att-fence" },
+      turnToken: "tok-fence",
+      abortController: new AbortController(),
+    };
+    watcher.recordPlaytestScreenshots({
+      source: "play_session",
+      screenshotDataUrls: [pngUrl],
+      passed: true,
+    });
+    expect(emitted).toHaveLength(0);
+
+    // Restore active context -> emits cleanly
+    activeTurnRef = {
+      state: { phase: "running", sqlCommitted: false, attemptId: "att-fence" },
+      turnToken: "tok-fence",
+      abortController: new AbortController(),
+    };
+    watcher.recordPlaytestScreenshots({
+      source: "play_session",
+      screenshotDataUrls: [pngUrl],
+      passed: true,
+    });
+    expect(emitted).toHaveLength(1);
+
+    // Calling fence() immediately blocks all subsequent emissions
+    watcher.fence();
+    const pngUrl2 = `data:image/png;base64,${encodePngRgba({ width: 2, height: 2, rgba: new Uint8Array(16).fill(100) }).toString("base64")}`;
+    watcher.recordPlaytestScreenshots({
+      source: "play_session",
+      screenshotDataUrls: [pngUrl2],
+      passed: true,
+    });
+    expect(emitted).toHaveLength(1);
+    await watcher.stop();
   });
 });

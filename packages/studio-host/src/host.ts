@@ -384,7 +384,13 @@ export class StudioHost {
     workerEpoch: number;
     previewReadyEmitted: boolean;
   }>();
+  private readonly candidateTmpLeases = new Map<string, number>();
+  private readonly candidateIdLeases = new Map<string, number>();
+  private readonly deferredTmpDirCleanups = new Set<string>();
+  private readonly candidateTmpPendingCleanup = new Set<Promise<void>>();
   private readonly activeTurnWorkspaces = new Map<string, { ctx: OpenProjectSession; workspaceDir: string }>();
+  private readonly activeTurnMediaReads = new Map<string, number>();
+  private readonly activeTurnFenceCallbacks = new Set<() => void>();
   private readonly preparedIdeas = new Map<string, {
     brief: ReturnType<typeof prepareOriginalIdea>;
     expiresAt: number;
@@ -541,6 +547,9 @@ export class StudioHost {
       unregisterActiveTurnWorkspace: (turnToken, workspaceDir) =>
         this.unregisterActiveTurnWorkspace(turnToken, workspaceDir),
       getActiveTurnWorkspace: (ctx, turnToken) => this.getActiveTurnWorkspace(ctx, turnToken),
+      acquireActiveTurnWorkspaceReadLease: (ctx, turnToken) =>
+        this.acquireActiveTurnWorkspaceReadLease(ctx, turnToken),
+      registerTurnFence: (cb) => this.registerTurnFence(cb),
       requireProject: () => this.requireProject(),
       assertNotClosing: (ctx) => this.assertNotClosing(ctx),
       assertMatchingProjectId: (ctx, projectId, sessionId) =>
@@ -1005,6 +1014,7 @@ export class StudioHost {
   private async closeProjectUnlocked(): Promise<void> {
     const ctx = this.activeProject;
     if (ctx) this.closingProjects.add(ctx);
+    this.fenceActiveTurnCallbacks();
     const previewStopped = this.stopPreview();
     const lanStopped = this.stopLanPreview();
     this.pendingPlans.clear();
@@ -1040,6 +1050,7 @@ export class StudioHost {
         this.closeAllPlaySessions(),
         this.compilationCache.dispose(),
       ]);
+      await Promise.allSettled([...this.candidateTmpPendingCleanup]);
     } finally {
       if (ctx) {
         if (ctx.draftPreview) {
@@ -1439,43 +1450,55 @@ export class StudioHost {
         throw new Error("这个试玩候选已不可用。");
       }
       const candidate = requestedCandidate;
-      return this.withPreviewLock(async () => {
-        const preview = await this.draftPreviewManager.startBuiltCandidate({
-          projectId: ctx.project.projectId,
-          projectSessionId: ctx.projectSessionId,
-          candidateId: candidate.id,
-          turnToken: candidate.turnToken,
-          artifact: candidate.artifact,
-          baseRevision: revision === 0 ? null : revision,
-          baseSourceRev: sourceRev,
-          frameAncestorsOrigin: req.frameAncestorsOrigin,
-          seed: candidate.seed ?? profile.defaultSeed,
-          sceneId: candidate.sceneId ?? profile.defaultSceneId,
-          canPublish: () => canPublishCandidate(candidate),
+      const releaseMountingLease = this.acquireCandidateLease(candidate.id, candidate.tmpDir);
+      try {
+        return await this.withPreviewLock(async () => {
+          const preview = await this.draftPreviewManager.startBuiltCandidate({
+            projectId: ctx.project.projectId,
+            projectSessionId: ctx.projectSessionId,
+            candidateId: candidate.id,
+            turnToken: candidate.turnToken,
+            artifact: candidate.artifact,
+            baseRevision: revision === 0 ? null : revision,
+            baseSourceRev: sourceRev,
+            frameAncestorsOrigin: req.frameAncestorsOrigin,
+            seed: candidate.seed ?? profile.defaultSeed,
+            sceneId: candidate.sceneId ?? profile.defaultSceneId,
+            canPublish: () => canPublishCandidate(candidate),
+            onActivated: () => this.acquireCandidateLease(candidate.id, candidate.tmpDir),
+          });
+          if (!preview.superseded) await this.closeActivePreview();
+          return preview;
         });
-        if (!preview.superseded) await this.closeActivePreview();
-        return preview;
-      });
+      } finally {
+        releaseMountingLease();
+      }
     }
     if (requestedCandidate && canPublishCandidate(requestedCandidate)) {
       const candidate = requestedCandidate;
-      return this.withPreviewLock(async () => {
-        const preview = await this.draftPreviewManager.startBuiltCandidate({
-          projectId: ctx.project.projectId,
-          projectSessionId: ctx.projectSessionId,
-          candidateId: candidate.id,
-          turnToken: candidate.turnToken,
-          artifact: candidate.artifact,
-          baseRevision: revision === 0 ? null : revision,
-          baseSourceRev: sourceRev,
-          frameAncestorsOrigin: req.frameAncestorsOrigin,
-          seed: candidate.seed ?? profile.defaultSeed,
-          sceneId: candidate.sceneId ?? profile.defaultSceneId,
-          canPublish: () => canPublishCandidate(candidate),
+      const releaseMountingLease = this.acquireCandidateLease(candidate.id, candidate.tmpDir);
+      try {
+        return await this.withPreviewLock(async () => {
+          const preview = await this.draftPreviewManager.startBuiltCandidate({
+            projectId: ctx.project.projectId,
+            projectSessionId: ctx.projectSessionId,
+            candidateId: candidate.id,
+            turnToken: candidate.turnToken,
+            artifact: candidate.artifact,
+            baseRevision: revision === 0 ? null : revision,
+            baseSourceRev: sourceRev,
+            frameAncestorsOrigin: req.frameAncestorsOrigin,
+            seed: candidate.seed ?? profile.defaultSeed,
+            sceneId: candidate.sceneId ?? profile.defaultSceneId,
+            canPublish: () => canPublishCandidate(candidate),
+            onActivated: () => this.acquireCandidateLease(candidate.id, candidate.tmpDir),
+          });
+          if (!preview.superseded) await this.closeActivePreview();
+          return preview;
         });
-        if (!preview.superseded) await this.closeActivePreview();
-        return preview;
-      });
+      } finally {
+        releaseMountingLease();
+      }
     }
     return this.draftPreviewManager.buildAndStartDraftPreview({
       projectId: ctx.project.projectId,
@@ -2100,7 +2123,13 @@ export class StudioHost {
     const tmpDir = this.playSessionTmpDirs.get(sessionId);
     if (!tmpDir) return;
     this.playSessionTmpDirs.delete(sessionId);
-    if (this.isCandidateTmpDirRetained(tmpDir)) return;
+    if (this.isCandidateTmpDirInUse(tmpDir)) {
+      if (!this.isCandidateTmpDirRetained(tmpDir)) {
+        this.deferredTmpDirCleanups.add(tmpDir);
+      }
+      return;
+    }
+    this.deferredTmpDirCleanups.delete(tmpDir);
     await rm(tmpDir, { recursive: true, force: true }).catch(() => {});
   }
 
@@ -2109,6 +2138,90 @@ export class StudioHost {
       if (candidate.tmpDir === tmpDir) return true;
     }
     return false;
+  }
+
+  private isCandidateTmpDirInUse(tmpDir: string): boolean {
+    if (this.isCandidateTmpDirRetained(tmpDir)) return true;
+    if ((this.candidateTmpLeases.get(tmpDir) ?? 0) > 0) return true;
+    for (const psTmpDir of this.playSessionTmpDirs.values()) {
+      if (psTmpDir === tmpDir) return true;
+    }
+    return false;
+  }
+
+  private isCandidatePinned(candidate: { id: string; tmpDir: string; turnToken: string }): boolean {
+    if ((this.candidateIdLeases.get(candidate.id) ?? 0) > 0) return true;
+    if ((this.candidateTmpLeases.get(candidate.tmpDir) ?? 0) > 0) return true;
+    for (const psTmpDir of this.playSessionTmpDirs.values()) {
+      if (psTmpDir === candidate.tmpDir) return true;
+    }
+    return false;
+  }
+
+  private acquireCandidateLease(candidateId: string, tmpDir: string): () => void {
+    this.candidateIdLeases.set(candidateId, (this.candidateIdLeases.get(candidateId) ?? 0) + 1);
+    this.candidateTmpLeases.set(tmpDir, (this.candidateTmpLeases.get(tmpDir) ?? 0) + 1);
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      const nextIdCount = (this.candidateIdLeases.get(candidateId) ?? 1) - 1;
+      if (nextIdCount <= 0) this.candidateIdLeases.delete(candidateId);
+      else this.candidateIdLeases.set(candidateId, nextIdCount);
+
+      const nextTmpCount = (this.candidateTmpLeases.get(tmpDir) ?? 1) - 1;
+      if (nextTmpCount <= 0) this.candidateTmpLeases.delete(tmpDir);
+      else this.candidateTmpLeases.set(tmpDir, nextTmpCount);
+
+      this.trimUnpinnedCandidates();
+
+      if (nextTmpCount <= 0 && this.deferredTmpDirCleanups.has(tmpDir) && !this.isCandidateTmpDirInUse(tmpDir)) {
+        this.deferredTmpDirCleanups.delete(tmpDir);
+        this.scheduleCandidateTmpCleanup(tmpDir);
+      }
+    };
+  }
+
+  private trimUnpinnedCandidates(protectId?: string): void {
+    while (this.interactiveCandidates.size > MAX_IN_TURN_CANDIDATES) {
+      let evictKey: string | undefined;
+      for (const [key, entry] of this.interactiveCandidates) {
+        if (protectId && key === protectId) continue;
+        if (this.isCandidatePinned(entry)) continue;
+        evictKey = key;
+        break;
+      }
+      if (!evictKey) break;
+      const evicted = this.interactiveCandidates.get(evictKey);
+      this.interactiveCandidates.delete(evictKey);
+      if (evicted) this.scheduleCandidateTmpCleanup(evicted.tmpDir);
+    }
+  }
+
+  private scheduleCandidateTmpCleanup(tmpDir: string): Promise<void> {
+    const p = this.releaseInteractiveCandidate(tmpDir);
+    this.candidateTmpPendingCleanup.add(p);
+    void p.finally(() => {
+      this.candidateTmpPendingCleanup.delete(p);
+    });
+    return p;
+  }
+
+  private registerTurnFence(cb: () => void): () => void {
+    this.activeTurnFenceCallbacks.add(cb);
+    return () => {
+      this.activeTurnFenceCallbacks.delete(cb);
+    };
+  }
+
+  private fenceActiveTurnCallbacks(): void {
+    for (const cb of [...this.activeTurnFenceCallbacks]) {
+      try {
+        cb();
+      } catch {
+        // Isolate watcher fence errors from host lifecycle
+      }
+    }
   }
 
   private getLatestInteractiveCandidate(ctx: OpenProjectSession) {
@@ -2127,7 +2240,9 @@ export class StudioHost {
       | undefined;
     for (const candidate of this.interactiveCandidates.values()) {
       if (candidate.ctx === ctx && (!activeKey || candidate.turnToken === activeKey)) {
-        latest = candidate;
+        if (!latest || candidate.order >= latest.order) {
+          latest = candidate;
+        }
       }
     }
     return latest;
@@ -2148,10 +2263,45 @@ export class StudioHost {
 
   private getActiveTurnWorkspace(ctx: OpenProjectSession, turnToken: string): string | null {
     if (this.activeProject !== ctx || this.closingProjects.has(ctx)) return null;
-    if (!turnToken || this.activeTurnCtx?.turnToken !== turnToken) return null;
+    if (
+      !turnToken ||
+      !this.activeTurnCtx ||
+      this.activeTurnCtx.turnToken !== turnToken ||
+      this.activeTurnCtx.abortController.signal.aborted ||
+      this.activeTurnCtx.state.sqlCommitted
+    ) {
+      return null;
+    }
     const existing = this.activeTurnWorkspaces.get(turnToken);
     if (!existing || existing.ctx !== ctx) return null;
     return existing.workspaceDir;
+  }
+
+  private acquireActiveTurnWorkspaceReadLease(
+    ctx: OpenProjectSession,
+    turnToken: string,
+  ): { workspaceDir: string; release(): void } | null {
+    const workspaceDir = this.getActiveTurnWorkspace(ctx, turnToken);
+    if (!workspaceDir) return null;
+    this.activeTurnMediaReads.set(turnToken, (this.activeTurnMediaReads.get(turnToken) ?? 0) + 1);
+    const matchingCandidate = [...this.interactiveCandidates.values()].find(
+      (c) => c.tmpDir === workspaceDir || c.artifact.outDir.startsWith(workspaceDir),
+    );
+    const releaseCandidateLease = matchingCandidate
+      ? this.acquireCandidateLease(matchingCandidate.id, matchingCandidate.tmpDir)
+      : undefined;
+    let released = false;
+    return {
+      workspaceDir,
+      release: () => {
+        if (released) return;
+        released = true;
+        const next = (this.activeTurnMediaReads.get(turnToken) ?? 1) - 1;
+        if (next <= 0) this.activeTurnMediaReads.delete(turnToken);
+        else this.activeTurnMediaReads.set(turnToken, next);
+        releaseCandidateLease?.();
+      },
+    };
   }
 
   private retainInteractiveCandidate(
@@ -2171,7 +2321,8 @@ export class StudioHost {
       this.closingProjects.has(ctx) ||
       !active ||
       activeKey !== candidate.turnToken ||
-      active.abortController.signal.aborted
+      active.abortController.signal.aborted ||
+      active.state.sqlCommitted
     ) {
       return null;
     }
@@ -2180,7 +2331,7 @@ export class StudioHost {
     for (const [existingId, existing] of this.interactiveCandidates) {
       if (existing.turnToken !== candidate.turnToken || existing.ctx !== ctx) {
         this.interactiveCandidates.delete(existingId);
-        void this.releaseInteractiveCandidate(existing.tmpDir);
+        void this.scheduleCandidateTmpCleanup(existing.tmpDir);
       }
     }
 
@@ -2196,7 +2347,9 @@ export class StudioHost {
         })
       | undefined;
     for (const existing of this.interactiveCandidates.values()) {
-      latest = existing;
+      if (!latest || existing.order >= latest.order) {
+        latest = existing;
+      }
     }
 
     if (latest) {
@@ -2227,13 +2380,7 @@ export class StudioHost {
       previewReadyEmitted: shouldEmitPreviewReady,
     });
 
-    while (this.interactiveCandidates.size > MAX_IN_TURN_CANDIDATES) {
-      const oldestKey = this.interactiveCandidates.keys().next().value;
-      if (!oldestKey) break;
-      const evicted = this.interactiveCandidates.get(oldestKey);
-      this.interactiveCandidates.delete(oldestKey);
-      if (evicted) void this.releaseInteractiveCandidate(evicted.tmpDir);
-    }
+    this.trimUnpinnedCandidates(id);
 
     if (shouldEmitPreviewReady) {
       this.emit(
@@ -2258,12 +2405,14 @@ export class StudioHost {
 
   private releaseInteractiveCandidate(tmpDir: string): Promise<void> {
     return this.withPreviewLock(async () => {
-      if (
-        !this.isCandidateTmpDirRetained(tmpDir) &&
-        ![...this.playSessionTmpDirs.values()].includes(tmpDir)
-      ) {
-        await rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+      if (this.isCandidateTmpDirInUse(tmpDir)) {
+        if (!this.isCandidateTmpDirRetained(tmpDir)) {
+          this.deferredTmpDirCleanups.add(tmpDir);
+        }
+        return;
       }
+      this.deferredTmpDirCleanups.delete(tmpDir);
+      await rm(tmpDir, { recursive: true, force: true }).catch(() => {});
     });
   }
 
@@ -2278,10 +2427,14 @@ export class StudioHost {
       }
     }
     if (turnToken !== undefined) removedTokens.add(turnToken);
-    await Promise.allSettled([
-      ...[...removedTmpDirs].map((tmpDir) => this.releaseInteractiveCandidate(tmpDir)),
-      ...[...removedTokens].map((tok) => this.draftPreviewManager.closeTurnCandidate(tok)),
-    ]);
+    // Close active draft servers first so their mounted leases release before directory cleanup.
+    await Promise.allSettled(
+      [...removedTokens].map((tok) => this.draftPreviewManager.closeTurnCandidate(tok)),
+    );
+    await Promise.allSettled(
+      [...removedTmpDirs].map((tmpDir) => this.scheduleCandidateTmpCleanup(tmpDir)),
+    );
+    await Promise.allSettled([...this.candidateTmpPendingCleanup]);
   }
 
   private discardInteractiveCandidate(turnToken: string): void {
@@ -2604,6 +2757,7 @@ export class StudioHost {
           turnState.sqlCommitted = true;
           turnState.cancellable = false;
           turnState.phase = "syncing";
+          this.fenceActiveTurnCallbacks();
           void this.discardInteractiveCandidateAsync(params.turnToken ?? turnState.attemptId);
           params.onSqlCommitted?.();
         }
@@ -2619,12 +2773,17 @@ export class StudioHost {
             turnState.phase = "running";
           } else if (ev.type === "ai_repair_started") {
             turnState.phase = "repairing";
+            this.fenceActiveTurnCallbacks();
           } else if (ev.type === "build_started") {
             turnState.phase = "building";
+            this.fenceActiveTurnCallbacks();
           } else if (ev.type === "playtest_started") {
             turnState.phase = "playtesting";
+            this.fenceActiveTurnCallbacks();
           } else if (ev.type === "playtest_finished") {
             turnState.phase = "committing";
+          } else if (ev.type === "turn_cancelled" || ev.type === "turn_failed" || ev.type === "turn_settled") {
+            this.fenceActiveTurnCallbacks();
           }
           this.emit(ev, ev.attemptId, ev.type === "turn_started" ? params.turnToken : undefined);
         },
@@ -2743,6 +2902,7 @@ export class StudioHost {
         return res;
       })
       .finally(async () => {
+        this.fenceActiveTurnCallbacks();
         const candidateKey = params.turnToken ?? turnState.attemptId;
         if (params.turnToken) {
           this.unregisterActiveTurnWorkspace(params.turnToken);

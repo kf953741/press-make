@@ -22,6 +22,7 @@ export interface LiveGrowthOverlayDeps {
   bubblesContainer: HTMLElement;
   store: LiveGrowthStateStore;
   onToggleMute: () => void;
+  onApplyPendingCandidate: () => void;
   resolveBubbleAudioUrl: (item: LiveGrowthBubbleItem) => Promise<string | null>;
   createAudio?: (src: string) => AuditionAudioHandle;
 }
@@ -229,8 +230,12 @@ export class LiveGrowthOverlay {
     const snap = this.deps.store.getSnapshot();
     const hud = this.deps.hudContainer;
     const isBuilding = snap.probeState === "probing" || snap.probeState === "editing_in_progress";
+    const hasPending = Boolean(snap.pendingCandidate);
     const hasLiveCandidate = Boolean(snap.activeLiveCandidateId || snap.latestCandidateId);
-    const shouldShow = (snap.turnActive && (isBuilding || Boolean(snap.latestBadgeLabel))) || Boolean(snap.activeLiveCandidateId);
+    const shouldShow =
+      (snap.turnActive && (isBuilding || Boolean(snap.latestBadgeLabel))) ||
+      Boolean(snap.activeLiveCandidateId) ||
+      hasPending;
 
     hud.classList.toggle("hidden", !shouldShow);
     if (!shouldShow) {
@@ -240,16 +245,16 @@ export class LiveGrowthOverlay {
 
     const pill = document.createElement("div");
     pill.className = "pm-lg-pill";
-    if (isBuilding) {
+    if (isBuilding && !hasPending) {
       pill.classList.add("is-building");
       pill.dataset.probeState = snap.probeState;
     } else {
       pill.classList.add("is-ready");
-      pill.dataset.probeState = "live_ready";
+      pill.dataset.probeState = hasPending ? "pending_swap" : "live_ready";
     }
 
     const dot = document.createElement("span");
-    dot.className = `pm-lg-dot ${isBuilding ? "is-building" : "is-ready"}`;
+    dot.className = `pm-lg-dot ${isBuilding && !hasPending ? "is-building" : "is-ready"}`;
     dot.setAttribute("aria-hidden", "true");
     pill.appendChild(dot);
 
@@ -259,38 +264,62 @@ export class LiveGrowthOverlay {
     const title = document.createElement("span");
     title.className = "pm-lg-pill-title";
     title.textContent =
-      isBuilding && snap.statusMessage
+      isBuilding && snap.statusMessage && !hasPending
         ? snap.statusMessage
-        : snap.latestBadgeLabel ?? "实时预览已就绪";
+        : snap.latestBadgeLabel ?? "新画面可查看";
     copy.appendChild(title);
 
-    if (isBuilding && snap.keepingLastGood) {
+    if (isBuilding && snap.keepingLastGood && !hasPending) {
       const sub = document.createElement("span");
       sub.className = "pm-lg-pill-sub";
-      sub.textContent = "当前画面仍可试玩";
+      sub.textContent = "当前画面保持运行";
       copy.appendChild(sub);
-    } else if (!isBuilding && snap.inTurnMilestones.length > 0) {
+    } else if (!isBuilding && !hasPending && snap.inTurnMilestones.length > 0) {
       const sub = document.createElement("span");
       sub.className = "pm-lg-pill-sub";
       const stepCount = snap.inTurnMilestones.length;
-      sub.textContent = `节点 ${String(stepCount).padStart(2, "0")}`;
+      sub.textContent = `本轮进度 ${String(stepCount).padStart(2, "0")}`;
       copy.appendChild(sub);
     }
 
     pill.appendChild(copy);
 
+    if (snap.pendingCandidate) {
+      const pending = snap.pendingCandidate;
+      const swapBtn = document.createElement("button");
+      swapBtn.type = "button";
+      swapBtn.className = "pm-lg-swap-btn";
+      swapBtn.dataset.action = "apply-pending-candidate";
+      swapBtn.dataset.candidateId = pending.candidateId;
+      swapBtn.title = "切换到最新生成画面，不中断你的节奏";
+      swapBtn.textContent = "✨ 有新画面 · 点击切换";
+      swapBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        this.deps.onApplyPendingCandidate();
+      });
+      pill.appendChild(swapBtn);
+    }
+
     if (hasLiveCandidate) {
       const muteBtn = document.createElement("button");
       muteBtn.type = "button";
-      muteBtn.className = `pm-lg-mute-btn${snap.autoMuted ? " is-muted" : ""}`;
+      muteBtn.className = `pm-lg-mute-btn${snap.autoMuted ? " is-muted" : ""}${!snap.autoMuted && snap.muteAwaitingGesture ? " is-awaiting-gesture" : ""}`;
       muteBtn.dataset.action = "toggle-mute";
       muteBtn.setAttribute("aria-pressed", String(snap.autoMuted));
-      muteBtn.title = snap.autoMuted ? "当前自动静音，点此实时开启游戏声音" : "点击静音当前实时画面";
+      muteBtn.title = snap.autoMuted
+        ? "当前自动静音，点此实时开启游戏声音"
+        : snap.muteAwaitingGesture
+          ? "浏览器需要一次点击手势，请点一下游戏画面开启声音"
+          : "点击静音当前实时画面";
 
       muteBtn.appendChild(createSpeakerIcon(snap.autoMuted));
       const muteLabel = document.createElement("span");
       muteLabel.className = "pm-lg-mute-label";
-      muteLabel.textContent = snap.autoMuted ? "已静音 · 点此开启声音" : "静音";
+      muteLabel.textContent = snap.autoMuted
+        ? "已静音 · 点此开启声音"
+        : snap.muteAwaitingGesture
+          ? "点一下画面开启声音"
+          : "静音";
       muteBtn.appendChild(muteLabel);
 
       muteBtn.addEventListener("click", (ev) => {
