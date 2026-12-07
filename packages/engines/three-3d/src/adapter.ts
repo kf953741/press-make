@@ -137,6 +137,7 @@ const THREE_RUNTIME_IMPORTS = new Set([
   `${THREE_RUNTIME_PACKAGE}/cel-material`,
   `${THREE_RUNTIME_PACKAGE}/planar-wet-road`,
   `${THREE_RUNTIME_PACKAGE}/stylized-vfx`,
+  `${THREE_RUNTIME_PACKAGE}/vfx-presets`,
   `${THREE_RUNTIME_PACKAGE}/scene-probe`,
   `${THREE_RUNTIME_PACKAGE}/world-presentation`,
   `${THREE_RUNTIME_PACKAGE}/terrain-surface`,

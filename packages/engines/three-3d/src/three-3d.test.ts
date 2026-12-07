@@ -408,4 +408,47 @@ describe("@pressmake/engine-three-3d — Skyward Drift scaffold, constrained Thr
     const reedlightBuilt = await engine.build(reedlightWs, path.join(root, "reedlight-out"), { timeoutMs: 30_000 });
     expect(reedlightBuilt.manifest.files.some((f) => f.path.toLowerCase().endsWith(".wasm"))).toBe(false);
   });
+
+  it("bundles @pressmake/three-runtime/vfx-presets through the sealed esbuild resolver and runs createVfxLabManager", async () => {
+    const engine = new Three3DEngineAdapter();
+    const ws = path.join(root, "vfx-presets-proj");
+    await engine.scaffold(ws, "blank", "VFX Presets Subpath Test");
+    await writeFile(
+      path.join(ws, "src", "main.ts"),
+      [
+        'import { Scene } from "three";',
+        'import { createVfxLabManager } from "@pressmake/three-runtime/vfx-presets";',
+        'export function runVfxCheck() {',
+        '  const scene = new Scene();',
+        '  const vfx = createVfxLabManager(scene);',
+        '  const h = vfx.spawn("crescent-slash", { position: [0, 0, 0], palette: "ember", startTime: 0 });',
+        '  vfx.update(0.3);',
+        '  const active = vfx.getActiveCount();',
+        '  const ignored = h.root.userData.ignoreBounds === true;',
+        '  vfx.dispose();',
+        '  return { active, ignored, remaining: scene.children.length };',
+        '}',
+      ].join("\n"),
+      "utf8",
+    );
+
+    const validated = await engine.validate(ws, { timeoutMs: 30_000 });
+    expect(validated.ok, JSON.stringify(validated.issues)).toBe(true);
+
+    const out = path.join(root, "vfx-presets-out");
+    const built = await engine.build(ws, out, { timeoutMs: 30_000 });
+    expect(built.manifest.engineId).toBe("three-3d");
+
+    const bundle = await readFile(path.join(out, "assets", "main.js"), "utf8");
+    expect(bundle).toContain("PressMakeVfxLabRoot");
+    expect(bundle).not.toMatch(/require\(["'](?:node:|@pressmake\/)/);
+    expect(bundle).not.toMatch(/(?:from|import\s*\()\s*["'](?:node:|@pressmake\/)/);
+
+    const modulePath = path.join(out, "vfx-presets-check.mjs");
+    await writeFile(modulePath, bundle, "utf8");
+    const mod = (await import(pathToFileURL(modulePath).href)) as {
+      runVfxCheck: () => { active: number; ignored: boolean; remaining: number };
+    };
+    expect(mod.runVfxCheck()).toEqual({ active: 1, ignored: true, remaining: 0 });
+  });
 });
