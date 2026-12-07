@@ -805,3 +805,262 @@ it("passes --bake-smooth-normals by default for stylized-cel, allows explicit ba
     processActorGlbInWorkspace({ ...fRider, outputRelPath: "assets/reduced.glb", maxTriangles: 100 }),
   ).rejects.toThrow(/skinned actor.*art-source\/.*assets\/models\//s);
 });
+
+it("maps +X to left ('l') and -X to right ('r') in Blender -Y-forward space and protects fused long weapons from leg/foot weights (P0-2)", async () => {
+  const scriptDir = path.dirname(resolveActorScriptPath());
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "pm-p02-py-"));
+  tempDirs.push(tmpDir);
+  const sidecarPath = path.join(tmpDir, "hero.actor.json");
+
+  const pyCode = [
+    "import json, math, sys",
+    "sys.path.insert(0, sys.argv[1])",
+    "sidecar_path = sys.argv[2]",
+    "import process_actor_glb as pag",
+    "h = 2.35",
+    "p = pag.default_humanoid_proportions(h)",
+    "bones = {}",
+    "bones['hips'] = ((0.0, 0.0, p['hips_ratio']*h), (0.0, 0.0, p['spine_ratio']*h))",
+    "bones['spine2'] = ((0.0, 0.0, p['spine2_ratio']*h), (0.0, 0.0, p['neck_ratio']*h))",
+    "bones['head'] = ((0.0, 0.0, p['head_ratio']*h), (0.0, 0.0, h))",
+    "sh_x = p['shoulder_half_width_ratio']*h",
+    "sh_z = p['shoulder_ratio']*h",
+    "hip_x = p['hip_half_width_ratio']*h",
+    "foot_x = p['foot_half_width_ratio']*h",
+    "arm_len = p['arm_length_ratio']*h",
+    "ux, uz = math.cos(p['arm_angle_rad']), math.sin(p['arm_angle_rad'])",
+    "for side, sfx in pag.HUMANOID_SIDE_SIGNS:",
+    "    sh = (side * sh_x, 0.0, sh_z)",
+    "    el = (sh[0] + side * 0.425 * arm_len * ux, 0.0, sh[2] + 0.425 * arm_len * uz)",
+    "    wr = (el[0] + side * 0.395 * arm_len * ux, 0.0, el[2] + 0.395 * arm_len * uz)",
+    "    ht = (wr[0] + side * 0.180 * arm_len * ux, 0.0, wr[2] + 0.180 * arm_len * uz)",
+    "    palm = (0.5*(wr[0]+ht[0]), 0.0, 0.5*(wr[2]+ht[2]))",
+    "    bones[f'upperarm_{sfx}'] = (sh, el)",
+    "    bones[f'lowerarm_{sfx}'] = (el, wr)",
+    "    bones[f'hand_{sfx}'] = (wr, ht)",
+    "    bones[f'hand_item_{sfx}'] = (palm, (palm[0], palm[1] - 0.12, palm[2]))",
+    "    bones[f'thigh_{sfx}'] = ((side*hip_x, 0.0, p['thigh_ratio']*h), (side*foot_x, 0.0, p['knee_ratio']*h))",
+    "    bones[f'calf_{sfx}'] = ((side*foot_x, 0.0, p['knee_ratio']*h), (side*foot_x, 0.0, p['ankle_ratio']*h))",
+    "    bones[f'foot_{sfx}'] = ((side*foot_x, 0.0, p['ankle_ratio']*h), (side*foot_x, -0.2, p['foot_ratio']*h))",
+    "# Unnamed detached right-hand greatsword on -X reaching down near the ankle",
+    "rx = bones['hand_item_r'][0][0]",
+    "rz = bones['hand_item_r'][0][2]",
+    "right_sword_pts = [(rx - 0.04, -0.05, rz - i * 0.08) for i in range(14)]",
+    "# Unnamed detached left-hand shield on +X",
+    "lx = bones['hand_item_l'][0][0]",
+    "lz = bones['hand_item_l'][0][2]",
+    "left_shield_pts = [(lx + 0.03, -0.05, lz + (i - 3) * 0.05) for i in range(8)]",
+    "det_right = pag._detect_hand_attachment_bone_from_bones(right_sword_pts, bones, h)",
+    "det_left = pag._detect_hand_attachment_bone_from_bones(left_shield_pts, bones, h)",
+    "# Fused single-mesh body + hanging right-hand greatsword reaching knee/ankle zone",
+    "clean_pts = [(0.0, 0.0, z * h / 20.0) for z in range(21)] * 20",
+    "fused_pts = list(clean_pts) + [(rx - 0.10, -0.04, 0.08 + i * 0.05) for i in range(24)]",
+    "clean_res = pag.classify_fused_hand_protrusions(clean_pts, bones, h, proportions=p)",
+    "fused_res = pag.classify_fused_hand_protrusions(fused_pts, bones, h, proportions=p)",
+    "sword_indices = list(range(len(clean_pts), len(fused_pts)))",
+    "pag.update_actor_sidecar(sidecar_path, {",
+    "    'wheelNodes': [], 'wheelNodeIndices': [], 'meshCount': 1, 'materialCount': 1,",
+    "    'rigStatus': 'skinned-rig', 'autoRigWarning': fused_res['auto_rig_warning'],",
+    "    'autoRigRecommendation': 'use-rigid-body-secondary-motion',",
+    "})",
+    "print(json.dumps({",
+    "    'side_signs': list(pag.HUMANOID_SIDE_SIGNS),",
+    "    'side_pos_x': pag.side_for_armature_x(0.4),",
+    "    'side_neg_x': pag.side_for_armature_x(-0.4),",
+    "    'disallow_pos_x': pag.disallowed_side_for_armature_x(0.4),",
+    "    'disallow_neg_x': pag.disallowed_side_for_armature_x(-0.4),",
+    "    'upperarm_l_x': bones['upperarm_l'][0][0],",
+    "    'upperarm_r_x': bones['upperarm_r'][0][0],",
+    "    'hand_item_l_x': bones['hand_item_l'][0][0],",
+    "    'hand_item_r_x': bones['hand_item_r'][0][0],",
+    "    'det_right': det_right,",
+    "    'det_left': det_left,",
+    "    'clean_warning': clean_res['auto_rig_warning'],",
+    "    'fused_warning': fused_res['auto_rig_warning'],",
+    "    'all_sword_excluded_from_legs': all(i in fused_res['leg_excluded_indices'] for i in sword_indices),",
+    "    'low_sword_bound_to_hand_r': all(fused_res['rigid_protrusion_bone'].get(i) == 'hand_item_r' for i in sword_indices[:10]),",
+    "}))",
+  ].join("\n");
+
+  const { stdout } = await promisify(execFile)("python3", ["-B", "-c", pyCode, scriptDir, sidecarPath]);
+  const res = JSON.parse(stdout);
+
+  expect(res.side_signs).toEqual([[1.0, "l"], [-1.0, "r"]]);
+  expect(res.side_pos_x).toBe("l");
+  expect(res.side_neg_x).toBe("r");
+  expect(res.disallow_pos_x).toBe("r");
+  expect(res.disallow_neg_x).toBe("l");
+  expect(res.upperarm_l_x).toBeGreaterThan(0);
+  expect(res.upperarm_r_x).toBeLessThan(0);
+  expect(res.hand_item_l_x).toBeGreaterThan(0);
+  expect(res.hand_item_r_x).toBeLessThan(0);
+  expect(res.det_right).toBe("hand_item_r");
+  expect(res.det_left).toBe("hand_item_l");
+  expect(res.clean_warning).toBeNull();
+  expect(typeof res.fused_warning).toBe("string");
+  expect(res.fused_warning).toMatch(/knee\/ankle/i);
+  expect(res.fused_warning).toMatch(/autoRig=false/i);
+  expect(res.all_sword_excluded_from_legs).toBe(true);
+  expect(res.low_sword_bound_to_hand_r).toBe(true);
+
+  const sidecar = JSON.parse(await readFile(sidecarPath, "utf8"));
+  expect(sidecar.autoRigWarning).toBe(res.fused_warning);
+  expect(sidecar.autoRigRecommendation).toBe("use-rigid-body-secondary-motion");
+  expect(sidecar.warnings).toContain(res.fused_warning);
+});
+
+it("places left bones at +X and right bones at -X in Blender and excludes leg/foot weights on fused downward swords (P0-2)", async (ctx) => {
+  const blender = await discoverBlenderCli();
+  if (!blender.compatible || !blender.binaryPath) return ctx.skip();
+
+  // Build a fused single-mesh humanoid with a long downward right-hand sword at -X reaching y=0.05m.
+  const pts: number[] = [];
+  const indices: number[] = [];
+  const pushBox = (x0: number, y0: number, z0: number, x1: number, y1: number, z1: number) => {
+    const b = pts.length / 3;
+    pts.push(
+      x0, y0, z0, x1, y0, z0, x1, y1, z0, x0, y1, z0,
+      x0, y0, z1, x1, y0, z1, x1, y1, z1, x0, y1, z1,
+    );
+    indices.push(
+      b, b + 2, b + 1, b, b + 3, b + 2, b + 4, b + 5, b + 6, b + 4, b + 6, b + 7,
+      b, b + 1, b + 5, b, b + 5, b + 4, b + 2, b + 3, b + 7, b + 2, b + 7, b + 6,
+      b, b + 4, b + 7, b, b + 7, b + 3, b + 1, b + 2, b + 6, b + 1, b + 6, b + 5,
+    );
+  };
+  // Body torso/legs/head + arms (glTF Y-up)
+  pushBox(-0.18, 0.0, -0.10, -0.04, 0.85, 0.10);
+  pushBox(0.04, 0.0, -0.10, 0.18, 0.85, 0.10);
+  pushBox(-0.20, 0.85, -0.12, 0.20, 1.50, 0.12);
+  pushBox(-0.12, 1.50, -0.12, 0.12, 1.75, 0.12);
+  pushBox(-0.56, 0.95, -0.06, -0.20, 1.38, 0.06);
+  pushBox(0.20, 0.95, -0.06, 0.56, 1.38, 0.06);
+  // Fused long right-hand sword extending laterally at x=[-0.72, -0.58] down to ankle y=0.05..1.10
+  for (let i = 0; i < 6; i++) {
+    const y0 = 0.05 + i * 0.17;
+    pushBox(-0.72, y0, -0.03, -0.58, y0 + 0.16, 0.03);
+  }
+  // Connect sword to right hand so entire geometry is a single connected component
+  pushBox(-0.60, 0.96, -0.03, -0.52, 1.06, 0.03);
+
+  let minX = Infinity, minY = Infinity, minZ = Infinity;
+  let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
+  for (let i = 0; i < pts.length; i += 3) {
+    minX = Math.min(minX, pts[i]!); maxX = Math.max(maxX, pts[i]!);
+    minY = Math.min(minY, pts[i + 1]!); maxY = Math.max(maxY, pts[i + 1]!);
+    minZ = Math.min(minZ, pts[i + 2]!); maxZ = Math.max(maxZ, pts[i + 2]!);
+  }
+  const posBuf = Buffer.from(new Float32Array(pts).buffer);
+  const idxBuf = Buffer.from(new Uint16Array(indices).buffer);
+  const idxPad = (4 - (idxBuf.length % 4)) % 4;
+  const bin = Buffer.concat([posBuf, idxBuf, Buffer.alloc(idxPad)]);
+  const doc = {
+    asset: { version: "2.0" },
+    scene: 0,
+    scenes: [{ nodes: [0] }],
+    nodes: [{ name: "FusedSwordHero", mesh: 0 }],
+    meshes: [{ name: "FusedSwordHero", primitives: [{ attributes: { POSITION: 0 }, indices: 1 }] }],
+    bufferViews: [
+      { buffer: 0, byteOffset: 0, byteLength: posBuf.length, target: 34962 },
+      { buffer: 0, byteOffset: posBuf.length, byteLength: idxBuf.length, target: 34963 },
+    ],
+    accessors: [
+      { bufferView: 0, componentType: 5126, count: pts.length / 3, type: "VEC3", min: [minX, minY, minZ], max: [maxX, maxY, maxZ] },
+      { bufferView: 1, componentType: 5123, count: indices.length, type: "SCALAR" },
+    ],
+    buffers: [{ byteLength: bin.length }],
+  };
+  const json = Buffer.from(JSON.stringify(doc));
+  const jsonPad = Buffer.alloc((4 - (json.length % 4)) % 4, 32);
+  const header = Buffer.alloc(20);
+  header.write("glTF", 0, "ascii");
+  header.writeUInt32LE(2, 4);
+  header.writeUInt32LE(20 + json.length + jsonPad.length + 8 + bin.length, 8);
+  header.writeUInt32LE(json.length + jsonPad.length, 12);
+  header.writeUInt32LE(0x4e4f534a, 16);
+  const binHeader = Buffer.alloc(8);
+  binHeader.writeUInt32LE(bin.length, 0);
+  binHeader.writeUInt32LE(0x004e4942, 4);
+  const glb = Buffer.concat([header, json, jsonPad, binHeader, bin]);
+
+  const f = await fixture(glb);
+  const res = await processActorGlbInWorkspace({
+    workspaceDir: f.workspaceDir,
+    inputRelPath: "actor.glb",
+    outputRelPath: "assets/fused-sword-hero.glb",
+    role: "humanoid_actor",
+    targetHeightMeters: 1.75,
+    autoRig: true,
+    rigidAttachments: true,
+    configuredBlenderPath: blender.binaryPath,
+  });
+
+  expect(res.mode).toBe("blender-normalized");
+  expect(res.inspection.autoRigWarning).toMatch(/knee\/ankle/i);
+  expect(res.warnings.some((w) => /knee\/ankle/i.test(w))).toBe(true);
+
+  const outBytes = await readFile(path.join(f.workspaceDir, res.outputPath));
+  const jsonLen = outBytes.readUInt32LE(12);
+  const outDoc = JSON.parse(outBytes.subarray(20, 20 + jsonLen).toString("utf8")) as {
+    nodes: Array<{ name?: string; children?: number[]; translation?: [number, number, number]; mesh?: number }>;
+    skins: Array<{ joints: number[] }>;
+    meshes: Array<{ primitives: Array<{ attributes: Record<string, number> }> }>;
+    accessors: Array<{ bufferView: number; byteOffset?: number; componentType: number; count: number }>;
+    bufferViews: Array<{ byteOffset?: number }>;
+  };
+  const outBin = outBytes.subarray(28 + jsonLen);
+  const parentOf = new Map<number, number>();
+  for (let i = 0; i < outDoc.nodes.length; i++) {
+    for (const c of outDoc.nodes[i]?.children ?? []) parentOf.set(c, i);
+  }
+  const worldX = (name: string): number => {
+    const idx = outDoc.nodes.findIndex((n) => n.name === name);
+    expect(idx).toBeGreaterThanOrEqual(0);
+    let cur: number | undefined = idx;
+    let x = 0;
+    while (cur !== undefined) {
+      const t = outDoc.nodes[cur]?.translation;
+      if (Array.isArray(t)) x += t[0]!;
+      cur = parentOf.get(cur);
+    }
+    return x;
+  };
+  // Verify glTF +X = character left ("l"), -X = character right ("r")
+  expect(worldX("upperarm_l")).toBeGreaterThan(0);
+  expect(worldX("upperarm_r")).toBeLessThan(0);
+  expect(worldX("foot_l")).toBeGreaterThan(0);
+  expect(worldX("foot_r")).toBeLessThan(0);
+
+  // Verify sword tip vertices (x < -0.55, y < 0.35) receive ZERO thigh/calf/foot/toe weights!
+  const joints = outDoc.skins[0]!.joints;
+  const jointNameBySlot = joints.map((jIdx) => outDoc.nodes[jIdx]?.name ?? "");
+  const legSlots = new Set(
+    jointNameBySlot
+      .map((name, slot) => (/^(?:thigh|calf|foot|toe)_[lr]$/.test(name) ? slot : -1))
+      .filter((slot) => slot >= 0),
+  );
+  const meshNode = outDoc.nodes.find((n) => typeof n.mesh === "number")!;
+  const prim = outDoc.meshes[meshNode.mesh!]!.primitives[0]!;
+  const posAcc = outDoc.accessors[prim.attributes.POSITION!]!;
+  const jAcc = outDoc.accessors[prim.attributes.JOINTS_0!]!;
+  const wAcc = outDoc.accessors[prim.attributes.WEIGHTS_0!]!;
+  const posOff = (outDoc.bufferViews[posAcc.bufferView]!.byteOffset ?? 0) + (posAcc.byteOffset ?? 0);
+  const jOff = (outDoc.bufferViews[jAcc.bufferView]!.byteOffset ?? 0) + (jAcc.byteOffset ?? 0);
+  const wOff = (outDoc.bufferViews[wAcc.bufferView]!.byteOffset ?? 0) + (wAcc.byteOffset ?? 0);
+  let checkedSwordTipVerts = 0;
+  for (let v = 0; v < posAcc.count; v++) {
+    const vx = outBin.readFloatLE(posOff + v * 12);
+    const vy = outBin.readFloatLE(posOff + v * 12 + 4);
+    if (vx < -0.55 && vy < 0.35) {
+      checkedSwordTipVerts += 1;
+      for (let k = 0; k < 4; k++) {
+        const w = outBin.readFloatLE(wOff + v * 16 + k * 4);
+        const j = jAcc.componentType === 5121 ? outBin.readUInt8(jOff + v * 4 + k) : outBin.readUInt16LE(jOff + v * 8 + k * 2);
+        if (w > 1e-4) {
+          expect(legSlots.has(j), `sword tip vert ${v} should not bind to leg bone ${jointNameBySlot[j]}`).toBe(false);
+        }
+      }
+    }
+  }
+  expect(checkedSwordTipVerts).toBeGreaterThan(0);
+}, 60_000);

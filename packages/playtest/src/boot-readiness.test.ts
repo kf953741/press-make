@@ -1,6 +1,7 @@
 import { runInNewContext } from "node:vm";
 import { expect, it } from "vitest";
 import { inPageBootReady } from "./core-assertions.js";
+import { waitForPlaytestBootReady } from "./runner.js";
 
 it("does not confuse an early HUD canvas with an initialized game", async () => {
   const state = { window: {} as { __PRESSMAKE__?: unknown }, document: { querySelector: () => ({}) } };
@@ -13,4 +14,46 @@ it("does not confuse an early HUD canvas with an initialized game", async () => 
   expect(await ready(true)).toBe(false);
   state.window.__PRESSMAKE__ = { isReady: async () => true, getSnapshot: () => ({}) };
   expect(await ready(true)).toBe(true);
+});
+
+it("waitForPlaytestBootReady respects both sync and async isReady() before allowing baseline capture (P0-1)", async () => {
+  const mockWin: { __PRESSMAKE__?: { isReady?: () => boolean | Promise<boolean>; getSnapshot?: () => unknown } } = {};
+  const mockDoc = { querySelector: () => ({}) };
+  const evalPredicate = async (fn: (arg: boolean) => unknown, arg: boolean) => {
+    const prevWin = (globalThis as Record<string, unknown>).window;
+    const prevDoc = (globalThis as Record<string, unknown>).document;
+    (globalThis as Record<string, unknown>).window = mockWin;
+    (globalThis as Record<string, unknown>).document = mockDoc;
+    try {
+      return await fn(arg);
+    } finally {
+      if (prevWin === undefined) delete (globalThis as Record<string, unknown>).window;
+      else (globalThis as Record<string, unknown>).window = prevWin;
+      if (prevDoc === undefined) delete (globalThis as Record<string, unknown>).document;
+      else (globalThis as Record<string, unknown>).document = prevDoc;
+    }
+  };
+
+  let polls = 0;
+  let readyFlag = false;
+  mockWin.__PRESSMAKE__ = {
+    isReady: async () => readyFlag,
+    getSnapshot: () => ({ phase: "menu", tick: 0 }),
+  };
+
+  const fakePage = {
+    async waitForFunction(fn: (arg: boolean) => unknown, arg: boolean) {
+      while (polls < 5) {
+        polls += 1;
+        if (polls === 3) readyFlag = true;
+        const ok = await evalPredicate(fn, arg);
+        if (ok) return ok as never;
+      }
+      throw new Error("timeout");
+    },
+  };
+
+  await waitForPlaytestBootReady(fakePage as unknown as Parameters<typeof waitForPlaytestBootReady>[0], true, 2000);
+  expect(polls).toBe(3);
+  expect(readyFlag).toBe(true);
 });

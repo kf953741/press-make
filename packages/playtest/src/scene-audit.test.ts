@@ -2386,4 +2386,88 @@ describe("hero line-of-sight occlusion & HUD safe-area audit", () => {
     expect(blobAudit.repeatedPrimitiveDressingInstances).toBe(24);
     expect(blobAudit.defects.some((d) => d.code === "PRIMITIVE_DRESSING_SPAM" && d.severity === "blocking")).toBe(true);
   });
+
+  it("measures overhead cameraPitchDeg for top-down cameras and ignores userData.ignoreBounds=true hero VFX (P0-1 & P2-9)", () => {
+    const pitchRad = (58 * Math.PI) / 180;
+    const cosP = Math.cos(pitchRad);
+    const sinP = Math.sin(pitchRad);
+    // Camera rotated -58 deg around X (looking steeply downward: forward = -Z_local = (0, -sinP, -cosP))
+    const camDist = 18;
+    const camY = Math.sin(pitchRad) * camDist;
+    const camZ = Math.cos(pitchRad) * camDist;
+    const baseCam = makePerspectiveCamera(50, 16 / 9, 0.5, 200, camDist);
+    // Column-major matrixWorld for rotation around X by -pitchRad at (0, camY, camZ):
+    // X=(1,0,0), Y=(0,cosP,-sinP), Z=(0,sinP,cosP) => forward = -Z = (0, -sinP, -cosP)
+    const worldMat = [
+      1, 0, 0, 0,
+      0, cosP, -sinP, 0,
+      0, sinP, cosP, 0,
+      0, camY, camZ, 1,
+    ];
+    // Inverse of rigid transform (R^T, -R^T * t)
+    const tx = 0;
+    const ty = -(cosP * camY - sinP * camZ);
+    const tz = -(sinP * camY + cosP * camZ);
+    const invMat = [
+      1, 0, 0, 0,
+      0, cosP, sinP, 0,
+      0, -sinP, cosP, 0,
+      tx, ty, tz, 1,
+    ];
+    const topDownCamera = {
+      ...baseCam,
+      userData: { pressmakeCameraStyle: "top-down-arena" },
+      matrixWorld: { elements: worldMat },
+      matrixWorldInverse: { elements: invMat },
+    };
+
+    const heroBody = {
+      type: "Mesh",
+      name: "HeroBody",
+      visible: true,
+      matrixWorld: makeIdentityMatrix4(0, 0, 0),
+      geometry: {
+        type: "BufferGeometry",
+        attributes: { position: { count: 2400 } },
+        index: { count: 7200 },
+        boundingBox: { min: { x: -0.9, y: 0, z: -0.6 }, max: { x: 0.9, y: 2.35, z: 0.6 } },
+      },
+      material: { type: "MeshStandardMaterial", map: { isTexture: true } },
+    };
+    const ignoredVfx = {
+      type: "Mesh",
+      name: "SlashRing",
+      visible: true,
+      userData: { ignoreBounds: true },
+      matrixWorld: makeIdentityMatrix4(0, 0, 0),
+      geometry: {
+        type: "BufferGeometry",
+        attributes: { position: { count: 240 } },
+        index: { count: 720 },
+        boundingBox: { min: { x: -30, y: 0, z: -30 }, max: { x: 30, y: 10, z: 30 } },
+      },
+      material: { type: "MeshBasicMaterial" },
+    };
+    const heroRoot = {
+      type: "Group",
+      name: "HeroRoot",
+      visible: true,
+      matrixWorld: makeIdentityMatrix4(0, 0, 0),
+      children: [heroBody, ignoredVfx],
+    };
+    const scene = { type: "Scene", visible: true, children: [heroRoot] };
+    linkParents(scene);
+
+    const audit = runInPageAudit(
+      { scene, camera: topDownCamera, getHeroObject: () => heroRoot },
+      "stylized-cel",
+    );
+    expect(audit.cameraPitchDeg).toBeCloseTo(58, 1);
+    expect(audit.cameraStyle).toBe("top-down-arena");
+    expect(audit.heroClipped).toBe(false);
+    // Giant ignoredVfx (60m wide) MUST NOT blow up heroViewportWidthRatio or clip the hero
+    expect(audit.heroViewportWidthRatio).toBeGreaterThan(0.055);
+    expect(audit.heroViewportWidthRatio).toBeLessThan(0.25);
+    expect(audit.defects.some((d) => d.code === "HERO_FRAMING_OFF")).toBe(false);
+  });
 });

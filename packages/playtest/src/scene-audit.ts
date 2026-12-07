@@ -100,6 +100,12 @@ export function parseSceneAuditViewportReport(
     ...(typeof record.heroOcclusionRatio === "number" && Number.isFinite(record.heroOcclusionRatio)
       ? { heroOcclusionRatio: Math.max(0, Math.min(1, record.heroOcclusionRatio)) }
       : {}),
+    ...(record.cameraStyle === "top-down-arena" || record.cameraStyle === "third-person"
+      ? { cameraStyle: record.cameraStyle }
+      : {}),
+    ...(typeof record.cameraPitchDeg === "number" && Number.isFinite(record.cameraPitchDeg)
+      ? { cameraPitchDeg: Math.max(-90, Math.min(90, record.cameraPitchDeg)) }
+      : {}),
     defects: [],
   });
   if (!parsed.success) return undefined;
@@ -333,6 +339,7 @@ export const IN_PAGE_RUN_SCENE_AUDIT_FN = String.raw`(() => {
   const SKY_ROLE_SET = new Set(["sky", "skydome", "skybox", "cloud", "clouds", "backdrop", "backdrop-sky"]);
   const VFX_ROLE_SET = new Set(["hud", "ui", "overlay", "vfx", "effect", "contact-shadow", "particle", "smoke", "flame", "spark", "trail", "decal", "beam", "sprite", "onomatopoeia", "comic-popup"]);
   const isVfx = (obj) =>
+    Boolean(obj.userData && obj.userData.ignoreBounds === true) ||
     VFX_ROLE_SET.has(getRoleTag(obj)) ||
     /\b(?:hud|ui|vfx|particle|smoke|spark|flame|beam|haze|glow|aura|trail|skid|plume|graffiti|onomatopoeia|comic[_-]?popup)\b/i.test(obj.name || "");
   const isOutline = (obj) =>
@@ -916,6 +923,36 @@ export const IN_PAGE_RUN_SCENE_AUDIT_FN = String.raw`(() => {
 
   const shadowMapEnabled = Boolean(renderer && renderer.shadowMap && renderer.shadowMap.enabled === true);
 
+  // Measure live camera downward pitch directly from camera.matrixWorld (for top-down-arena detection).
+  let cameraPitchDeg = undefined;
+  let cameraStyle = undefined;
+  if (camera) {
+    try {
+      if (typeof camera.updateMatrixWorld === "function") camera.updateMatrixWorld(true);
+      const cmw = camera.matrixWorld && camera.matrixWorld.elements;
+      if (cmw && cmw.length === 16) {
+        const fx = -cmw[8], fy = -cmw[9], fz = -cmw[10];
+        const flen = Math.hypot(fx, fy, fz);
+        if (Number.isFinite(flen) && flen > 1e-6) {
+          const sinPitch = Math.max(-1, Math.min(1, -fy / flen));
+          cameraPitchDeg = Number(((Math.asin(sinPitch) * 180) / Math.PI).toFixed(2));
+        }
+      }
+    } catch {}
+    const camUd = (camera && camera.userData) || {};
+    const declaredStyle =
+      typeof camUd.pressmakeCameraStyle === "string"
+        ? camUd.pressmakeCameraStyle
+        : typeof entry.cameraStyle === "string"
+          ? entry.cameraStyle
+          : undefined;
+    if (declaredStyle === "top-down-arena" || declaredStyle === "third-person") {
+      cameraStyle = declaredStyle;
+    } else if (cameraPitchDeg !== undefined && cameraPitchDeg >= 38) {
+      cameraStyle = "top-down-arena";
+    }
+  }
+
   // Measure hero projected width & clipping in camera frustum.
   let heroViewportWidthRatio = undefined;
   let heroClipped = undefined;
@@ -1420,6 +1457,8 @@ export const IN_PAGE_RUN_SCENE_AUDIT_FN = String.raw`(() => {
     ...(heroInSafeArea !== undefined ? { heroInSafeArea } : {}),
     ...(heroSafeAreaClipped !== undefined ? { heroSafeAreaClipped } : {}),
     ...(heroOcclusionRatio !== undefined ? { heroOcclusionRatio } : {}),
+    ...(cameraStyle !== undefined ? { cameraStyle } : {}),
+    ...(cameraPitchDeg !== undefined ? { cameraPitchDeg } : {}),
     defects: [],
   };
 })()`;

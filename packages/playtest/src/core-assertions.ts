@@ -1,7 +1,12 @@
 import path from "node:path";
 export { decodeStandardPngRgba } from "./png.js";
 export { IN_PAGE_RUN_SCENE_AUDIT_FN, createEmptySceneAuditReport, parseSceneAuditViewportReport } from "./scene-audit.js";
-import { assessViewportQuality, assessVisualCraft, type ViewportQuality } from "./quality-gate.js";
+import {
+  assessViewportQuality,
+  assessVisualCraft,
+  resolveEffectiveSceneAuditPolicy,
+  type ViewportQuality,
+} from "./quality-gate.js";
 import {
   GameSnapshotSchema,
   PlaytestEvidenceSchema,
@@ -1204,8 +1209,12 @@ export function finalizeGatedEvidence(params: {
   const detectedSceneAudits = qualityRuns.flatMap((run) =>
     run.runtime.sceneAudit?.probeDetected && run.runtime.sceneAudit.viewportId === run.viewport ? [run.runtime.sceneAudit] : [],
   );
+  const effectiveSceneAuditPolicy = resolveEffectiveSceneAuditPolicy(params.profile.sceneAuditPolicy, {
+    profile: params.profile,
+    audits: detectedSceneAudits,
+  });
   const sceneAuditSummary = detectedSceneAudits.length > 0
-    ? summarizeSceneAudits(detectedSceneAudits, params.profile.lookPreset, params.profile.sceneAuditPolicy)
+    ? summarizeSceneAudits(detectedSceneAudits, params.profile.lookPreset, effectiveSceneAuditPolicy)
     : undefined;
   let visualAssessment = params.visualAssessment ?? measuredVisual;
   if (params.visualAssessment && measuredVisual) {

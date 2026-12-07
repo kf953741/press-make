@@ -70,6 +70,8 @@ export interface ActorContract {
   readonly recommendedScale: number;
   readonly pivotOffsetY: number;
   readonly pivotGrounded: boolean;
+  /** Optional yaw rotation in degrees to align the asset's front with local +Z forward. */
+  readonly facingYawDeg?: number;
   readonly jointCount: number;
   readonly boneMap: Partial<Record<HumanoidBoneName, string>>;
   readonly rigidAttachments?: ReadonlyArray<{ readonly meshName: string; readonly bone: string }>;

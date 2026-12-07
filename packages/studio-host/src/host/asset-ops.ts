@@ -1,6 +1,12 @@
 import path from "node:path";
+import { rm } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
-import { assertModelSlotFit } from "../model-slot-fit.js";
+import {
+  ModelSlotFitError,
+  assertModelSlotFit,
+  evaluateModelSlotFit,
+  type ModelSlotFitOptions,
+} from "../model-slot-fit.js";
 import {
   AssetsManifestSchema,
   MAX_MODEL3D_FILE_BYTES,
@@ -36,6 +42,7 @@ import {
   inspectGlbBuffer,
   inspectGlbInWorkspace,
   probeImageBytes,
+  processActorGlbInWorkspace,
   proceduralGlbProvenance,
   processImageInWorkspace,
   readDesignConstraintsFromSourceRev,
@@ -320,6 +327,66 @@ export async function runVerifiedAssetWriteOp<T>(
   });
 }
 
+async function adaptLocalModelForSlotIfNeeded(params: {
+  workspaceDir: string;
+  ops: ReturnType<typeof createRestrictedWorkspaceOps>;
+  slot: { slotId: string; label?: string; adoptedPath: string };
+  beforeBytes: Buffer;
+  afterBytes: Buffer;
+  maxFileBytes: number;
+  signal: AbortSignal;
+}): Promise<{ bytes: Buffer; adapted: boolean }> {
+  const { workspaceDir, ops, slot, beforeBytes, afterBytes, maxFileBytes, signal } = params;
+  const beforeInspection = inspectGlbBuffer(beforeBytes, { maxFileBytes, signal });
+  const afterInspection = inspectGlbBuffer(afterBytes, { maxFileBytes, signal });
+  const fitOpts: ModelSlotFitOptions = {
+    slotId: slot.slotId,
+    ...(slot.label ? { slotLabel: slot.label } : {}),
+    adoptedPath: slot.adoptedPath,
+  };
+  const fit = evaluateModelSlotFit(beforeInspection, afterInspection, fitOpts);
+  if (fit.status === "rejected") {
+    throw new ModelSlotFitError(fit);
+  }
+  if (fit.status === "ok") {
+    return { bytes: afterBytes, adapted: false };
+  }
+
+  // Adaptable raw AI GLB or rigged actor GLB: run processActorGlbInWorkspace to normalize height/grounding
+  // and generate/refresh the .actor.json sidecar instead of hard-blocking the creator.
+  const stagedRelPath = `art-source/slot-adapt-${randomUUID().slice(0, 12)}.glb`;
+  const stagedAbsPath = path.join(workspaceDir, stagedRelPath);
+  await ops.writeBytes(stagedRelPath, afterBytes, { maxFileBytes, signal });
+  try {
+    const processed = await processActorGlbInWorkspace({
+      workspaceDir,
+      inputRelPath: stagedRelPath,
+      outputRelPath: slot.adoptedPath,
+      actorId: slot.slotId,
+      role: fit.recommendedActorRole ?? "humanoid_actor",
+      targetHeightMeters: fit.targetHeightMeters ?? beforeInspection.heightMeters ?? 1.75,
+      autoRig: false,
+      preserveOriginalGeometry: true,
+      textureEncoding: "preserve",
+      signal,
+    });
+    if (fit.needsNormalization && processed.mode !== "blender-normalized") {
+      throw new ModelSlotFitError(
+        fit,
+        `${fit.reason ?? "模型需要自动归一化"}（当前环境缺少 Blender 4.0+，无法在本地自动改写 GLB 尺寸与接地原点）`,
+      );
+    }
+    const adaptedBytes = await ops.readBytes(slot.adoptedPath, { maxFileBytes, signal });
+    const recheck = evaluateModelSlotFit(beforeInspection, processed.inspection, fitOpts);
+    if (recheck.status === "rejected" || recheck.needsNormalization) {
+      throw new ModelSlotFitError(recheck);
+    }
+    return { bytes: adaptedBytes, adapted: true };
+  } finally {
+    await rm(stagedAbsPath, { force: true }).catch(() => {});
+  }
+}
+
 async function importLocalModelForSlotOp(
   host: StudioHostOpsContext,
   req: ImportLocalAssetRequest & { sourceFilePath: string },
@@ -350,10 +417,21 @@ async function importLocalModelForSlotOp(
       signal.throwIfAborted();
       const old = await ops.readBytes(targetPath, { maxFileBytes, signal });
       if (sha256Hex(old) !== slot.adoptedHash) throw new Error("原模型与槽位记录不一致，请先同步模型文件和素材清单");
-      assertModelSlotFit(inspectGlbBuffer(old, { maxFileBytes, signal }), inspectGlbBuffer(bytes, { maxFileBytes, signal }));
-      const sha256 = sha256Hex(bytes);
+      const prepared = await adaptLocalModelForSlotIfNeeded({
+        workspaceDir,
+        ops,
+        slot,
+        beforeBytes: old,
+        afterBytes: bytes,
+        maxFileBytes,
+        signal,
+      });
+      const finalBytes = prepared.bytes;
+      const sha256 = sha256Hex(finalBytes);
       const license = "Unspecified; user-supplied model";
-      await ops.writeBytes(targetPath, bytes, { maxFileBytes, signal });
+      if (!prepared.adapted) {
+        await ops.writeBytes(targetPath, finalBytes, { maxFileBytes, signal });
+      }
       const slots = manifest.slots.map((s) => s.slotId === req.slotId
         ? { ...s, adoptedHash: sha256, provenance: { source: "user-upload" as const, license } } : s);
       await ops.writeText(manifestPath, `${JSON.stringify({ ...manifest, slots }, null, 2)}\n`);
@@ -1254,7 +1332,12 @@ export async function convertBlendToGlbOp(
       if (previousGlbBytes) {
         const beforeInspection = inspectGlbBuffer(previousGlbBytes, { maxFileBytes: MAX_MODEL3D_FILE_BYTES, signal });
         if (beforeInspection.valid && !beforeInspection.skinCount && !beforeInspection.animationCount && !beforeInspection.jointCount) {
-          assertModelSlotFit(beforeInspection, result.inspection);
+          const primarySlot = matchingModelSlots[0];
+          assertModelSlotFit(beforeInspection, result.inspection, {
+            ...(primarySlot?.slotId ? { slotId: primarySlot.slotId } : {}),
+            ...(primarySlot?.label ? { slotLabel: primarySlot.label } : {}),
+            adoptedPath: outputRelPath,
+          });
         }
       }
       const nextBytes = await ops.readBytes(outputRelPath, { maxFileBytes: MAX_MODEL3D_FILE_BYTES, signal });
@@ -2195,7 +2278,11 @@ export async function adoptVerifiedAssetToSessionOp(
     if (declaredSlot.kind === "model3d") {
       if (!/\.glb$/i.test(targetPath)) throw new Error("A 3D asset slot requires a GLB destination");
       const old = await mediaContext.readVerifiedSlotBytes(declaredSlot.adoptedPath, declaredSlot.adoptedHash);
-      assertModelSlotFit(inspectGlbBuffer(old), inspectGlbBuffer(bytes));
+      assertModelSlotFit(inspectGlbBuffer(old), inspectGlbBuffer(bytes), {
+        slotId: declaredSlot.slotId,
+        ...(declaredSlot.label ? { slotLabel: declaredSlot.label } : {}),
+        adoptedPath: targetPath,
+      });
     } else if (["sprite", "spritesheet", "background", "poster"].includes(declaredSlot.kind)) {
       if (probeImageBytes(bytes).mediaType !== inferMediaTypeFromPath(targetPath)) {
         throw new Error("Verified image format does not match the destination extension");
