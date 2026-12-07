@@ -152,7 +152,7 @@ ${source}`;
     target: "esnext",
     ...(modulePath !== undefined ? { format: "iife" as const } : {}),
     minifyWhitespace: true,
-    legalComments: "none",
+    legalComments: "eof",
     logLevel: "silent",
   });
   new Script(code);

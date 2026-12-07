@@ -441,6 +441,12 @@ describe("@pressmake/engine-three-3d — Skyward Drift scaffold, constrained Thr
 
     const bundle = await readFile(path.join(out, "assets", "main.js"), "utf8");
     expect(bundle).toContain("PressMakeVfxLabRoot");
+    const notice = bundle.match(/\/\*![\s\S]*?\*\//g)?.find((comment) =>
+      comment.includes("Copyright (c) 2026 Spellbound Labs"),
+    );
+    expect(notice).toContain("Permission is hereby granted, free of charge");
+    expect(notice).toContain("copies or substantial portions of the Software.");
+    expect(notice).toContain("THE SOFTWARE IS PROVIDED");
     expect(bundle).not.toMatch(/require\(["'](?:node:|@pressmake\/)/);
     expect(bundle).not.toMatch(/(?:from|import\s*\()\s*["'](?:node:|@pressmake\/)/);
 
@@ -450,5 +456,23 @@ describe("@pressmake/engine-three-3d — Skyward Drift scaffold, constrained Thr
       runVfxCheck: () => { active: number; ignored: boolean; remaining: number };
     };
     expect(mod.runVfxCheck()).toEqual({ active: 1, ignored: true, remaining: 0 });
+  });
+
+  it("rejects alternate spellings and deeper imports of the VFX presets subpath", async () => {
+    const engine = new Three3DEngineAdapter();
+    const ws = path.join(root, "vfx-import-boundary");
+    await engine.scaffold(ws, "blank", "VFX Preset Import Boundary");
+
+    for (const specifier of [
+      "@pressmake/three-runtime/vfx-presets/internal",
+      "@pressmake/three-runtime/vfx-presets/../vfx-presets",
+    ]) {
+      await writeFile(path.join(ws, "src", "main.ts"), `import ${JSON.stringify(specifier)};\n`);
+      const validated = await engine.validate(ws, { timeoutMs: 30_000 });
+      expect(validated.ok).toBe(false);
+      expect(validated.issues.map((issue) => issue.message)).toEqual(expect.arrayContaining([
+        expect.stringContaining(`Disallowed package import "${specifier}"`),
+      ]));
+    }
   });
 });

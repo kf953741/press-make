@@ -51,6 +51,8 @@ createMergedCelSmoke(
 Prefer `createVfxLabManager` over hand-built spheres/rings/particles whenever a MOBA, ARPG, shooter, or racing game needs slashes, elemental spells, beams, portals, shields, impacts, dash trails, or level-up bursts:
 
 ```ts
+import { createVfxLabManager } from "@pressmake/three-runtime/vfx-presets";
+
 const vfx = createVfxLabManager(ctx.scene, {
   maxActiveInstances: 32,
   warmup: ["crescent-slash", "flame-pillar", "frost-nova"],
@@ -64,11 +66,13 @@ vfx.spawn("crescent-slash", { position: [x, 0, z], rotationY: yaw, scale: 1.1, p
 vfx.update(ctx.tick / 60);
 // In onReset:
 vfx.reset();
+// When tearing down the scene:
+vfx.dispose();
 ```
 
 - **26 built-in `VfxPresetId` recipes**: `"arcane-comet"`, `"crescent-slash"`, `"flame-pillar"`, `"thunder-strike"`, `"mending-aura"`, `"toon-blast"`, `"rift-portal"`, `"spiral-ward"`, `"frost-nova"`, `"nova-beam"`, `"meteor-strike"`, `"petal-storm"`, `"holy-smite"`, `"hex-barrier"`, `"toxic-cloud"`, `"triple-slash"`, `"level-up"`, `"black-hole"`, `"dash-trail"`, `"tidal-geyser"`, `"manga-impact"`, `"speed-rush"`, `"menace-aura"`, `"ink-slash"`, `"fury-mark"`, `"heart-flutter"`.
 - **10 one-click recolor `VfxPaletteId` palettes** (or pass a custom hex array like `["#1a0033", "#a855f7", "#fff0ff"]`): `"blood"`, `"ember"`, `"gold"`, `"toxic"`, `"jade"`, `"frost"`, `"azure"`, `"arcane"`, `"rose"`, `"ash"`.
-- Supports `attachTo?: THREE.Object3D`, `durationScale`, `loop`, `startTime`, automatic pooling + oldest-first overflow recycling, and marks all generated nodes `userData.ignoreBounds = true` so VFX never pollute hero/arena `Box3` bounds.
+- Supports `attachTo?: THREE.Object3D`, `durationScale`, `loop`, and `startTime`. On overflow the oldest effect detaches and its render resources return to the pool. PressMake's bounds helpers skip VFX nodes via `userData.ignoreBounds = true`.
 
 ## 4. Actors, Animation Graph & Humanoid IK
 

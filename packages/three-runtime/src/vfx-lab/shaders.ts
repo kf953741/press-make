@@ -341,7 +341,8 @@ void main() {
     float w = 0.12 + 0.11 * clamp((p.y + 0.3) / 1.15, 0.0, 1.0);
     d = min(max(abs(p.x) - w, abs(p.y - 0.28) - 0.58), length(p - vec2(0.0, -0.68)) - 0.17);
   } else if (uShape == 17) {
-    float s2 = r * 2.4 - atan(p.y, p.x) / 6.2831853;
+    float theta = p.x == 0.0 ? sign(p.y) * 1.5707963 : atan(p.y, p.x);
+    float s2 = r * 2.4 - theta / 6.2831853;
     d = max((abs(fract(s2) - 0.5) - 0.2) * 0.32, r - 0.88);
   } else {
     d = max(abs(p.x), abs(p.y)) - 0.7;
@@ -532,7 +533,10 @@ void main() {
   if (uFadeV0 > 0.0) m *= smoothstep(0.0, uFadeV0, vUv.y);
   if (uFadeV1 > 0.0) m *= smoothstep(0.0, uFadeV1, 1.0 - vUv.y);
   if (uFresnel != 0.0) {
-    float f = pow(clamp(1.0 - abs(dot(normalize(vN), normalize(vV))), 0.0, 1.0), uFresPow);
+    vec3 n = vN / max(length(vN), 1e-6);
+    vec3 viewDir = vV / max(length(vV), 1e-6);
+    float grazing = clamp(1.0 - abs(dot(n, viewDir)), 0.0, 1.0);
+    float f = uFresPow > 0.0 ? pow(grazing, uFresPow) : 1.0;
     m *= uFresnel > 0.0 ? mix(1.0, f, uFresnel) : mix(1.0, 1.0 - f, -uFresnel);
   }
   float dissolve = 1.0 - texture2D(uRamp, vec2(clamp(uT, 0.01, 0.99), 0.75)).g;

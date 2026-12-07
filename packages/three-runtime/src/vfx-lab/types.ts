@@ -375,6 +375,7 @@ export interface VfxSpawnOptions {
 export interface VfxInstanceHandle {
   readonly id: number;
   readonly presetId: VfxPresetId;
+  /** Transform node for this spawn. It detaches when the instance stops or is recycled. */
   readonly root: THREE.Group;
   readonly duration: number;
   readonly loop: boolean;

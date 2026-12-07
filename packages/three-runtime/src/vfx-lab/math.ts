@@ -330,8 +330,8 @@ export function recolorLayers(
   if (!palette) return cloned;
 
   if (typeof palette === "string") {
-    const spec = VFX_PALETTES[palette];
-    if (spec) {
+    if (Object.hasOwn(VFX_PALETTES, palette)) {
+      const spec = VFX_PALETTES[palette];
       applyHuePaletteToLayers(cloned, spec.hue, spec.sat);
     }
     return cloned;

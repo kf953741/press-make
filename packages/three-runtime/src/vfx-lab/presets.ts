@@ -893,11 +893,10 @@ export const VFX_PRESET_METADATA: readonly VfxPresetMetadata[] = Object.values(V
 );
 
 export function getVfxPreset(id: VfxPresetId): VfxPresetDefinition {
-  const preset = VFX_PRESET_REGISTRY[id];
-  if (!preset) {
+  if (!Object.hasOwn(VFX_PRESET_REGISTRY, id)) {
     throw new Error(`Unknown VFX Lab preset: "${String(id)}"`);
   }
-  return preset;
+  return VFX_PRESET_REGISTRY[id];
 }
 
 export function listVfxPresets(): readonly VfxPresetMetadata[] {

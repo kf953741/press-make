@@ -18,6 +18,7 @@ import {
   type VfxLayerSpec,
   type VfxMangaLayerSpec,
   type VfxMeshLayerSpec,
+  type VfxPaletteInput,
   type VfxParticleLayerSpec,
   type VfxPresetDefinition,
   type VfxPresetId,
@@ -36,24 +37,30 @@ interface BoundSpatialLayer {
   layer: VfxParticleLayerSpec | VfxRibbonLayerSpec | VfxMeshLayerSpec;
 }
 
-interface InternalVfxInstance {
-  readonly presetId: VfxPresetId;
+interface PooledVfxResources {
   readonly preset: VfxPresetDefinition;
-  readonly root: THREE.Group;
   readonly paths: Map<string, PathData>;
   readonly spatialLayers: BoundSpatialLayer[];
   screenLayers: VfxScreenLayerSpec[];
   mangaLayers: VfxMangaLayerSpec[];
   paletteKey: string;
+}
 
-  active: boolean;
-  generation: number;
-  instanceId: number;
-  startTime: number;
-  durationScale: number;
-  loop: boolean;
-  intensityScale: number;
+interface ActiveVfxInstance {
+  readonly root: THREE.Group;
+  readonly instanceId: number;
+  readonly startTime: number;
+  readonly durationScale: number;
+  readonly loop: boolean;
+  readonly intensityScale: number;
+  resources: PooledVfxResources | undefined;
+  particles: number;
   onScreenCue: ((cue: VfxScreenCue) => void) | undefined;
+}
+
+interface PendingScreenCue {
+  readonly instance: ActiveVfxInstance;
+  readonly cue: VfxScreenCue;
 }
 
 function readVec3(input: VfxVec3Like, out: THREE.Vector3): void {
@@ -85,10 +92,10 @@ export function createVfxLabManager(
   scene: THREE.Scene,
   options?: VfxLabManagerOptions,
 ): VfxLabManager {
-  const maxActiveInstances = Math.max(
-    1,
-    Math.floor(options?.maxActiveInstances ?? DEFAULT_MAX_ACTIVE_INSTANCES),
-  );
+  const limit = options?.maxActiveInstances ?? DEFAULT_MAX_ACTIVE_INSTANCES;
+  const maxActiveInstances = Number.isFinite(limit)
+    ? Math.max(1, Math.floor(limit))
+    : DEFAULT_MAX_ACTIVE_INSTANCES;
   const managerIntensityScale = options?.intensityScale ?? 1.0;
   const toneCompress = options?.toneCompress === false ? 0 : 1;
   const baseRenderOrder = options?.baseRenderOrder ?? DEFAULT_BASE_RENDER_ORDER;
@@ -97,7 +104,6 @@ export function createVfxLabManager(
   const root = new THREE.Group();
   root.name = "PressMakeVfxLabRoot";
   root.userData.ignoreBounds = true;
-  scene.add(root);
 
   const nullPath = new PathData();
   nullPath.update({
@@ -123,8 +129,8 @@ export function createVfxLabManager(
   const qx90 = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(1, 0, 0), Math.PI / 2);
   const tmpVec = new THREE.Vector3();
 
-  const pool = new Map<VfxPresetId, InternalVfxInstance[]>();
-  const activeList: InternalVfxInstance[] = [];
+  const pool = new Map<VfxPresetId, PooledVfxResources[]>();
+  const activeList: ActiveVfxInstance[] = [];
 
   let disposed = false;
   let nextInstanceId = 0;
@@ -135,14 +141,7 @@ export function createVfxLabManager(
   let activeParticles = 0;
   let lastSimTime = 0;
 
-  function allocateInstance(presetId: VfxPresetId): InternalVfxInstance {
-    const preset = getVfxPreset(presetId);
-    const instRoot = new THREE.Group();
-    instRoot.name = `VfxLab_${presetId}`;
-    instRoot.userData.ignoreBounds = true;
-    instRoot.visible = false;
-    root.add(instRoot);
-
+  function allocateResources(preset: VfxPresetDefinition): PooledVfxResources {
     const paths = new Map<string, PathData>();
     for (const p of preset.paths) {
       const pd = new PathData();
@@ -177,55 +176,39 @@ export function createVfxLabManager(
         const fx = new ParticleFX(ctx);
         fx.sync(rawLayer);
         fx.obj.renderOrder = baseRenderOrder + idx + 1;
-        fx.obj.userData.ignoreBounds = true;
-        fx.obj.frustumCulled = false;
-        instRoot.add(fx.obj);
         spatialLayers.push({ fx, layer: rawLayer });
       } else if (rawLayer.type === "ribbon") {
         const fx = new RibbonFX(ctx);
         fx.sync(rawLayer);
         fx.obj.renderOrder = baseRenderOrder + idx + 1;
-        fx.obj.userData.ignoreBounds = true;
-        fx.obj.frustumCulled = false;
-        instRoot.add(fx.obj);
         spatialLayers.push({ fx, layer: rawLayer });
       } else if (rawLayer.type === "mesh") {
         const fx = new MeshFX(ctx);
         fx.sync(rawLayer);
         fx.obj.renderOrder = baseRenderOrder + idx + 1;
-        fx.obj.userData.ignoreBounds = true;
-        fx.obj.frustumCulled = false;
-        instRoot.add(fx.obj);
         spatialLayers.push({ fx, layer: rawLayer });
       }
     });
 
     totalAllocated += 1;
     return {
-      presetId,
       preset,
-      root: instRoot,
       paths,
       spatialLayers,
       screenLayers,
       mangaLayers,
       paletteKey: "default",
-      active: false,
-      generation: 0,
-      instanceId: -1,
-      startTime: 0,
-      durationScale: 1,
-      loop: false,
-      intensityScale: managerIntensityScale,
-      onScreenCue: undefined,
     };
   }
 
-  function applyPaletteIfNeeded(inst: InternalVfxInstance, spawnOpts?: VfxSpawnOptions): void {
-    const targetKey = paletteCacheKey(spawnOpts?.palette);
-    if (inst.paletteKey === targetKey) return;
+  function applyPaletteIfNeeded(
+    resources: PooledVfxResources,
+    palette: VfxPaletteInput | undefined,
+    targetKey: string,
+  ): void {
+    if (resources.paletteKey === targetKey) return;
 
-    const layers = recolorLayers(inst.preset.layers, spawnOpts?.palette);
+    const layers = recolorLayers(resources.preset.layers, palette);
     let spatialIdx = 0;
     const nextScreen: VfxScreenLayerSpec[] = [];
     const nextManga: VfxMangaLayerSpec[] = [];
@@ -236,7 +219,7 @@ export function createVfxLabManager(
       } else if (l.type === "manga") {
         nextManga.push(l);
       } else {
-        const bound = inst.spatialLayers[spatialIdx++];
+        const bound = resources.spatialLayers[spatialIdx++];
         if (!bound) continue;
         if (bound.fx.type === "particles" && l.type === "particles") {
           bound.layer = l;
@@ -251,41 +234,53 @@ export function createVfxLabManager(
       }
     }
 
-    inst.screenLayers = nextScreen;
-    inst.mangaLayers = nextManga;
-    inst.paletteKey = targetKey;
+    resources.screenLayers = nextScreen;
+    resources.mangaLayers = nextManga;
+    resources.paletteKey = targetKey;
   }
 
-  function releaseInstance(inst: InternalVfxInstance): void {
-    if (!inst.active) return;
-    inst.active = false;
-    inst.generation += 1;
+  function poolResources(resources: PooledVfxResources): void {
+    const id = resources.preset.id;
+    let bucket = pool.get(id);
+    if (!bucket) {
+      bucket = [];
+      pool.set(id, bucket);
+    }
+    bucket.push(resources);
+  }
+
+  function releaseInstance(inst: ActiveVfxInstance): void {
+    const resources = inst.resources;
+    if (!resources) return;
+    inst.resources = undefined;
     inst.onScreenCue = undefined;
+
+    activeList.splice(activeList.indexOf(inst), 1);
+    activeParticles -= inst.particles;
+    inst.particles = 0;
     inst.root.visible = false;
     inst.root.position.set(0, 0, 0);
     inst.root.rotation.set(0, 0, 0);
     inst.root.scale.set(1, 1, 1);
-    for (const bound of inst.spatialLayers) {
+    for (const bound of resources.spatialLayers) {
       bound.fx.obj.visible = false;
+      bound.fx.obj.removeFromParent();
     }
-    if (inst.root.parent !== root) {
-      root.add(inst.root);
-    }
+    inst.root.removeFromParent();
 
-    const idx = activeList.indexOf(inst);
-    if (idx !== -1) activeList.splice(idx, 1);
-
-    let bucket = pool.get(inst.presetId);
-    if (!bucket) {
-      bucket = [];
-      pool.set(inst.presetId, bucket);
-    }
-    bucket.push(inst);
+    if (disposed) disposeResources(resources);
+    else poolResources(resources);
   }
 
-  function evaluateSpatial(inst: InternalVfxInstance, localTime: number): number {
+  function getLocalTime(inst: ActiveVfxInstance, clipDuration: number, simTime: number): number {
+    const elapsed = (simTime - inst.startTime) / inst.durationScale;
+    return inst.loop && elapsed >= 0 ? elapsed % clipDuration : elapsed;
+  }
+
+  function evaluateSpatial(inst: ActiveVfxInstance, resources: PooledVfxResources, localTime: number): void {
+    inst.root.visible = localTime >= 0 && localTime <= resources.preset.duration;
     let particles = 0;
-    for (const bound of inst.spatialLayers) {
+    for (const bound of resources.spatialLayers) {
       if (bound.fx.type === "particles") {
         particles += bound.fx.update(bound.layer as VfxParticleLayerSpec, localTime, inst.intensityScale);
       } else if (bound.fx.type === "ribbon") {
@@ -294,20 +289,24 @@ export function createVfxLabManager(
         bound.fx.update(bound.layer as VfxMeshLayerSpec, localTime, inst.intensityScale);
       }
     }
-    return particles;
+    const visibleParticles = inst.root.visible ? particles : 0;
+    activeParticles += visibleParticles - inst.particles;
+    inst.particles = visibleParticles;
   }
 
-  function emitScreenCues(inst: InternalVfxInstance, simTime: number, localTime: number): void {
-    const instCb = inst.onScreenCue;
-    const mgrCb = managerOnScreenCue;
-    if (!instCb && !mgrCb) return;
-
-    const dispatch = (cue: VfxScreenCue) => {
-      if (instCb) instCb(cue);
-      if (mgrCb && mgrCb !== instCb) mgrCb(cue);
+  function collectScreenCues(
+    inst: ActiveVfxInstance,
+    resources: PooledVfxResources,
+    simTime: number,
+    localTime: number,
+    pending: PendingScreenCue[],
+  ): void {
+    if (!inst.onScreenCue && !managerOnScreenCue) return;
+    const enqueue = (cue: VfxScreenCue) => {
+      pending.push({ instance: inst, cue });
     };
 
-    for (const l of inst.screenLayers) {
+    for (const l of resources.screenLayers) {
       if (!l.visible) continue;
       const t = localTime - l.start;
       if (t < 0 || t > l.dur) continue;
@@ -319,9 +318,9 @@ export function createVfxLabManager(
       const f = l.shakeFreq;
       const shakeX = shakeAmp * (Math.sin(t * f * 6.2831853) * 0.6 + Math.sin(t * f * 15.7 + 1.3) * 0.4);
       const shakeY = shakeAmp * (Math.cos(t * f * 5.1 + 0.7) * 0.6 + Math.sin(t * f * 13.1 + 2.1) * 0.4);
-      dispatch({
+      enqueue({
         instanceId: inst.instanceId,
-        presetId: inst.presetId,
+        presetId: resources.preset.id,
         simTime,
         localTime,
         progress,
@@ -335,7 +334,7 @@ export function createVfxLabManager(
       });
     }
 
-    for (const l of inst.mangaLayers) {
+    for (const l of resources.mangaLayers) {
       if (!l.visible) continue;
       const t = localTime - l.start;
       if (t < 0 || t > l.dur) continue;
@@ -344,9 +343,9 @@ export function createVfxLabManager(
       if (opacity <= 0) continue;
       const baseRgb = hexToRgb(l.color);
       const flashAmount = l.mode === "impact" ? opacity * 0.35 : 0;
-      dispatch({
+      enqueue({
         instanceId: inst.instanceId,
-        presetId: inst.presetId,
+        presetId: resources.preset.id,
         simTime,
         localTime,
         progress,
@@ -370,6 +369,7 @@ export function createVfxLabManager(
   function createInactiveHandle(presetId: VfxPresetId): VfxInstanceHandle {
     const dummy = new THREE.Group();
     dummy.userData.ignoreBounds = true;
+    dummy.visible = false;
     return {
       id: -1,
       presetId,
@@ -386,136 +386,129 @@ export function createVfxLabManager(
 
   function spawn(presetId: VfxPresetId, spawnOpts?: VfxSpawnOptions): VfxInstanceHandle {
     if (disposed) return createInactiveHandle(presetId);
+    const preset = getVfxPreset(presetId);
+    const palette = spawnOpts?.palette;
+    const paletteKey = paletteCacheKey(palette);
 
-    if (activeList.length >= maxActiveInstances) {
-      const oldest = activeList[0];
-      if (oldest) {
-        releaseInstance(oldest);
-        recycledOnOverflow += 1;
-      }
+    // The public transform belongs to this spawn. Only the render resources are recycled.
+    const instanceRoot = new THREE.Group();
+    instanceRoot.name = `VfxLab_${presetId}`;
+    instanceRoot.userData.ignoreBounds = true;
+    if (spawnOpts?.position) {
+      readVec3(spawnOpts.position, tmpVec);
+      instanceRoot.position.copy(tmpVec);
+    }
+
+    if (spawnOpts?.rotation) {
+      readVec3(spawnOpts.rotation, tmpVec);
+      instanceRoot.rotation.set(tmpVec.x, tmpVec.y, tmpVec.z);
+    }
+    if (typeof spawnOpts?.rotationY === "number") {
+      instanceRoot.rotation.y = spawnOpts.rotationY;
+    }
+
+    if (spawnOpts?.scale !== undefined) {
+      applyScale(instanceRoot, spawnOpts.scale);
+    }
+
+    while (activeList.length >= maxActiveInstances) {
+      releaseInstance(activeList[0]!);
+      if (disposed) return createInactiveHandle(presetId);
+      recycledOnOverflow += 1;
     }
 
     const bucket = pool.get(presetId);
-    let inst: InternalVfxInstance;
-    if (bucket && bucket.length > 0) {
-      inst = bucket.pop()!;
+    const cached = bucket?.at(-1);
+    const resources = cached ?? allocateResources(preset);
+    applyPaletteIfNeeded(resources, palette, paletteKey);
+    if (cached) {
+      bucket!.pop();
       poolHits += 1;
     } else {
-      inst = allocateInstance(presetId);
       poolMisses += 1;
     }
-
-    applyPaletteIfNeeded(inst, spawnOpts);
-
-    inst.active = true;
-    inst.generation += 1;
-    inst.instanceId = ++nextInstanceId;
-    inst.startTime = spawnOpts?.startTime ?? lastSimTime;
-    inst.durationScale = Math.max(0.05, spawnOpts?.durationScale ?? 1);
-    inst.loop = Boolean(spawnOpts?.loop);
-    inst.intensityScale = (spawnOpts?.intensityScale ?? 1) * managerIntensityScale;
-    inst.onScreenCue = spawnOpts?.onScreenCue;
-
-    const targetParent = spawnOpts?.attachTo ?? root;
-    if (inst.root.parent !== targetParent) {
-      targetParent.add(inst.root);
+    for (const bound of resources.spatialLayers) {
+      instanceRoot.add(bound.fx.obj);
     }
 
-    inst.root.position.set(0, 0, 0);
-    if (spawnOpts?.position) {
-      readVec3(spawnOpts.position, tmpVec);
-      inst.root.position.copy(tmpVec);
-    }
-
-    inst.root.rotation.set(0, 0, 0);
-    if (spawnOpts?.rotation) {
-      readVec3(spawnOpts.rotation, tmpVec);
-      inst.root.rotation.set(tmpVec.x, tmpVec.y, tmpVec.z);
-    }
-    if (typeof spawnOpts?.rotationY === "number") {
-      inst.root.rotation.y = spawnOpts.rotationY;
-    }
-
-    inst.root.scale.set(1, 1, 1);
-    if (spawnOpts?.scale !== undefined) {
-      applyScale(inst.root, spawnOpts.scale);
-    }
-
-    inst.root.visible = true;
-    evaluateSpatial(inst, 0);
+    const startTime = spawnOpts?.startTime ?? lastSimTime;
+    const durationScale = spawnOpts?.durationScale ?? 1;
+    const inst: ActiveVfxInstance = {
+      root: instanceRoot,
+      instanceId: ++nextInstanceId,
+      startTime: Number.isFinite(startTime) ? startTime : lastSimTime,
+      durationScale: Number.isFinite(durationScale) ? Math.max(0.05, durationScale) : 1,
+      loop: Boolean(spawnOpts?.loop),
+      intensityScale: (spawnOpts?.intensityScale ?? 1) * managerIntensityScale,
+      resources,
+      particles: 0,
+      onScreenCue: spawnOpts?.onScreenCue,
+    };
+    evaluateSpatial(inst, resources, getLocalTime(inst, preset.duration, lastSimTime));
     activeList.push(inst);
-
-    const expectedGen = inst.generation;
-    const duration = inst.preset.duration * inst.durationScale;
-    const loop = inst.loop;
+    (spawnOpts?.attachTo ?? root).add(instanceRoot);
 
     return {
       id: inst.instanceId,
       presetId,
-      root: inst.root,
-      duration,
-      loop,
-      isActive: () => !disposed && inst.active && inst.generation === expectedGen,
+      root: instanceRoot,
+      duration: preset.duration * inst.durationScale,
+      loop: inst.loop,
+      isActive: () => !disposed && inst.resources !== undefined,
       setPosition(position: VfxVec3Like) {
-        if (disposed || !inst.active || inst.generation !== expectedGen) return;
+        if (disposed || !inst.resources) return;
         readVec3(position, tmpVec);
-        inst.root.position.copy(tmpVec);
+        instanceRoot.position.copy(tmpVec);
       },
       setRotationY(rotationY: number) {
-        if (disposed || !inst.active || inst.generation !== expectedGen) return;
-        inst.root.rotation.y = rotationY;
+        if (disposed || !inst.resources) return;
+        instanceRoot.rotation.y = rotationY;
       },
       setScale(scale: number | VfxVec3Like) {
-        if (disposed || !inst.active || inst.generation !== expectedGen) return;
-        applyScale(inst.root, scale);
+        if (disposed || !inst.resources) return;
+        applyScale(instanceRoot, scale);
       },
       stop() {
-        if (disposed || !inst.active || inst.generation !== expectedGen) return;
-        releaseInstance(inst);
+        if (!disposed) releaseInstance(inst);
       },
     };
   }
 
   function update(simTime: number): void {
-    if (disposed) return;
+    if (disposed || !Number.isFinite(simTime)) return;
     lastSimTime = simTime;
-    let totalParticles = 0;
+    if (activeList.length === 0) return;
 
-    for (let i = activeList.length - 1; i >= 0; i--) {
-      const inst = activeList[i]!;
-      const elapsed = (simTime - inst.startTime) / inst.durationScale;
-      if (elapsed < 0) {
-        inst.root.visible = false;
-        continue;
-      }
-      const clipDuration = Math.max(1e-4, inst.preset.duration);
-      if (!inst.loop && elapsed > clipDuration) {
+    const pending: PendingScreenCue[] = [];
+    const frameInstances = activeList.slice();
+    for (let i = frameInstances.length - 1; i >= 0; i--) {
+      const inst = frameInstances[i]!;
+      const resources = inst.resources;
+      if (!resources) continue;
+      const localTime = getLocalTime(inst, resources.preset.duration, simTime);
+      if (localTime > resources.preset.duration) {
         releaseInstance(inst);
         continue;
       }
 
-      const localTime = inst.loop
-        ? ((elapsed % clipDuration) + clipDuration) % clipDuration
-        : elapsed;
-      inst.root.visible = true;
-      totalParticles += evaluateSpatial(inst, localTime);
-      emitScreenCues(inst, simTime, localTime);
+      evaluateSpatial(inst, resources, localTime);
+      if (inst.root.visible) collectScreenCues(inst, resources, simTime, localTime, pending);
     }
 
-    activeParticles = totalParticles;
+    // Cues may stop, spawn, reset or dispose effects. Deliver after evaluating the frame.
+    for (const { instance, cue } of pending) {
+      if (!instance.resources) continue;
+      const callback = instance.onScreenCue;
+      callback?.(cue);
+      if (instance.resources && managerOnScreenCue !== callback) managerOnScreenCue?.(cue);
+    }
   }
 
   function warmup(presetIds?: readonly VfxPresetId[]): void {
     if (disposed) return;
     const ids = presetIds ?? VFX_PRESET_IDS;
     for (const id of ids) {
-      const inst = allocateInstance(id);
-      let bucket = pool.get(id);
-      if (!bucket) {
-        bucket = [];
-        pool.set(id, bucket);
-      }
-      bucket.push(inst);
+      poolResources(allocateResources(getVfxPreset(id)));
     }
   }
 
@@ -552,32 +545,25 @@ export function createVfxLabManager(
     };
   }
 
-  function disposeInstance(inst: InternalVfxInstance): void {
-    inst.active = false;
-    inst.generation += 1;
-    inst.onScreenCue = undefined;
-    for (const bound of inst.spatialLayers) {
-      inst.root.remove(bound.fx.obj);
+  function disposeResources(resources: PooledVfxResources): void {
+    for (const bound of resources.spatialLayers) {
       bound.fx.dispose();
     }
-    for (const pd of inst.paths.values()) {
+    for (const pd of resources.paths.values()) {
       pd.dispose();
     }
-    inst.paths.clear();
-    if (inst.root.parent) {
-      inst.root.parent.remove(inst.root);
-    }
+    resources.paths.clear();
   }
 
   function dispose(): void {
     if (disposed) return;
     disposed = true;
-    for (const inst of activeList.splice(0, activeList.length)) {
-      disposeInstance(inst);
+    while (activeList.length > 0) {
+      releaseInstance(activeList[activeList.length - 1]!);
     }
     for (const bucket of pool.values()) {
-      for (const inst of bucket) {
-        disposeInstance(inst);
+      for (const resources of bucket) {
+        disposeResources(resources);
       }
     }
     pool.clear();
@@ -592,6 +578,7 @@ export function createVfxLabManager(
   if (options?.warmup && options.warmup.length > 0) {
     warmup(options.warmup);
   }
+  scene.add(root);
 
   return {
     root,

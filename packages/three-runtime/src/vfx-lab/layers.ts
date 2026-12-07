@@ -655,7 +655,7 @@ export class ParticleFX {
     u.uIntensity!.value = layer.intensity * intensityScale;
     const loop = (u.uLoop!.value as number) > 0.5;
     const end = (layer.emit === "burst" ? layer.burstSpread : layer.dur) + layer.life[1];
-    this.obj.visible = layer.visible && (loop || (t >= 0 && t <= end));
+    this.obj.visible = layer.visible && t >= 0 && (loop || t <= end);
     return this.obj.visible ? Math.max(0, this.count) : 0;
   }
 
@@ -758,7 +758,6 @@ export class RibbonFX {
     const u = this.mat.uniforms;
     const tn = clamp(t / Math.max(1e-4, layer.dur), 0, 1);
     this.obj.visible = layer.visible && this.hasPath && t >= 0 && t <= layer.dur;
-    if (!this.obj.visible) return 0;
 
     u.uTime!.value = t;
     u.uT!.value = tn;
@@ -869,16 +868,23 @@ export class MeshFX {
     const t = time - layer.start;
     const u = this.mat.uniforms;
     const tn = clamp(t / Math.max(1e-4, layer.dur), 0, 1);
-    this.obj.visible = layer.visible && t >= 0 && t <= layer.dur;
-    if (!this.obj.visible) return 0;
-
+    const o = this.obj;
+    o.visible = layer.visible && t >= 0 && t <= layer.dur;
     u.uTime!.value = t;
     u.uTimeV!.value = t;
     u.uT!.value = tn;
     u.uIntensity!.value = layer.intensity * intensityScale;
+    if (!o.visible) {
+      o.position.set(0, 0, 0);
+      o.quaternion.identity();
+      o.scale.set(1, 1, 1);
+      u.uBillboard!.value = 0;
+      (u.uBillboardMat!.value as THREE.Matrix3).identity();
+      (u.uBillboardScale!.value as THREE.Vector3).set(1, 1, 1);
+      return 0;
+    }
 
     const pd = layer.pathId ? this.ctx.paths.get(layer.pathId) ?? null : null;
-    const o = this.obj;
     this.tmpQ.set(0, 0, 0, 1);
     o.position.set(layer.pos[0], layer.pos[1], layer.pos[2]);
 

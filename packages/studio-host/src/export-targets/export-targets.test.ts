@@ -115,6 +115,7 @@ describe("export-targets/profiles", () => {
 describe("export-targets/moloco", () => {
   it("rewrites Phaser XMLHttpRequest, ActiveXObject, and previewBridge fetch() cleanly and passes fail-closed assertions", async () => {
     const entries = makeSampleArtifactEntries();
+    const license = "/*! MIT License\n * Copyright (c) 2026 Spellbound Labs\n */";
     entries.set(
       "index.html",
       Buffer.from(
@@ -126,6 +127,7 @@ describe("export-targets/moloco", () => {
       "assets/phaser-and-bridge.js",
       Buffer.from(
         [
+          license,
           "function phaserXhrLoader(url) {",
           "  var xhr = new XMLHttpRequest();",
           "  var legacy = typeof ActiveXObject !== 'undefined' ? new ActiveXObject('MSXML2.XMLHTTP') : null;",
@@ -152,6 +154,7 @@ describe("export-targets/moloco", () => {
     });
     expect(res.compliant).toBe(true);
     const html = res.html!;
+    expect(html).toContain(license);
 
     // Fail-closed static assertions required by Moloco
     expect(/\bXMLHttpRequest\b/.test(html)).toBe(false);

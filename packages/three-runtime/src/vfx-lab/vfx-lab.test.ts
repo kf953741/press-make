@@ -130,7 +130,9 @@ describe("vfx-lab GPU 3D VFX core & 26 skill presets", () => {
     expect(mgr.getStats().pooledCount).toBe(1);
 
     const h2 = mgr.spawn("crescent-slash", { startTime: 2.0, position: [3, 0, 1] });
-    expect(h2.root).toBe(firstRoot);
+    expect(h2.root).not.toBe(firstRoot);
+    expect(firstRoot.parent).toBeNull();
+    expect(firstRoot.children).toHaveLength(0);
     expect(h2.root.children.map((c) => (c as THREE.Mesh).geometry)).toEqual(firstGeoms);
     expect(h2.root.children.map((c) => (c as THREE.Mesh).material)).toEqual(firstMats);
     expect(mgr.getStats().totalAllocated).toBe(1);
@@ -176,6 +178,66 @@ describe("vfx-lab GPU 3D VFX core & 26 skill presets", () => {
     expect(mgr.getStats().recycledOnOverflow).toBe(2);
 
     mgr.dispose();
+  });
+
+  it("isolates concurrent copies of a preset and detaches the old handle on overflow", () => {
+    const mgr = createVfxLabManager(new THREE.Scene(), { maxActiveInstances: 2 });
+    const a = mgr.spawn("thunder-strike", { palette: "ember", durationScale: 0.5, loop: true });
+    const b = mgr.spawn("thunder-strike", { palette: "frost", durationScale: 2 });
+    const particle = (root: THREE.Group) =>
+      root.children.find((c) => c.name === "VfxLabParticles") as THREE.Mesh<THREE.BufferGeometry, THREE.ShaderMaterial>;
+    const aMesh = particle(a.root);
+    const bMesh = particle(b.root);
+    const ramp = (mesh: typeof aMesh) => Array.from(mesh.material.uniforms.uRamp!.value.image.data as Uint8Array);
+
+    mgr.update(0.4);
+    expect(aMesh.geometry).not.toBe(bMesh.geometry);
+    expect(aMesh.material).not.toBe(bMesh.material);
+    expect(aMesh.material.uniforms.uTime!.value - bMesh.material.uniforms.uTime!.value).toBeCloseTo(0.6);
+    const bRamp = ramp(bMesh);
+    expect(ramp(aMesh)).not.toEqual(bRamp);
+    mgr.update(a.duration + 0.4);
+    expect(a.isActive()).toBe(true);
+    expect(b.isActive()).toBe(true);
+
+    const c = mgr.spawn("thunder-strike", { position: [3, 0, 0], palette: "rose" });
+    expect(particle(c.root)).toBe(aMesh);
+    expect(a.isActive()).toBe(false);
+    expect(a.root.children).toHaveLength(0);
+    a.root.removeFromParent();
+    a.root.position.set(9, 9, 9);
+    a.setPosition([9, 9, 9]);
+    a.setRotationY(2);
+    a.setScale(5);
+    a.stop();
+    expect(c.isActive()).toBe(true);
+    expect(c.root.parent).toBe(mgr.root);
+    expect(c.root.position.toArray()).toEqual([3, 0, 0]);
+    expect(c.root.rotation.y).toBe(0);
+    expect(c.root.scale.toArray()).toEqual([1, 1, 1]);
+    expect(ramp(bMesh)).toEqual(bRamp);
+    expect(mgr.getActiveCount()).toBe(2);
+    mgr.dispose();
+  });
+
+  it("rejects malformed spawns without evicting the active effect or losing its resources", () => {
+    const scene = new THREE.Scene();
+    const unknown = "constructor" as VfxPresetId;
+    expect(() => createVfxLabManager(scene, { warmup: ["crescent-slash", unknown] })).toThrow(/Unknown VFX Lab preset/);
+    expect(scene.children).toHaveLength(0);
+
+    const mgr = createVfxLabManager(scene, { maxActiveInstances: 1 });
+    const active = mgr.spawn("crescent-slash");
+    const geometry = (active.root.children[0] as THREE.Mesh).geometry;
+    const disposeGeometry = vi.spyOn(geometry, "dispose");
+    expect(() => mgr.spawn(unknown)).toThrow(/Unknown VFX Lab preset/);
+    const invalidPalette = ["#ffffff", null] as unknown as readonly string[];
+    expect(() => mgr.spawn("crescent-slash", { palette: invalidPalette })).toThrow(TypeError);
+    expect(active.isActive()).toBe(true);
+    expect(mgr.root.children).toEqual([active.root]);
+    expect(mgr.getStats()).toMatchObject({ activeCount: 1, totalAllocated: 1, recycledOnOverflow: 0 });
+    mgr.dispose();
+    expect(disposeGeometry).toHaveBeenCalledTimes(1);
   });
 
   it("recolors ramp textures for all 10 named palettes and custom hex arrays in-place", () => {
@@ -262,6 +324,55 @@ describe("vfx-lab GPU 3D VFX core & 26 skill presets", () => {
     mgr.dispose();
   });
 
+  it("cancels queued cues and clears frame state when a screen handler resets the manager", () => {
+    const scene = new THREE.Scene();
+    const actor = new THREE.Group();
+    scene.add(actor);
+    const onScreenCue = vi.fn();
+    const mgr = createVfxLabManager(scene, { onScreenCue });
+    const older = mgr.spawn("thunder-strike", { attachTo: actor });
+    const resetFromCue = vi.fn(() => mgr.reset());
+    const newer = mgr.spawn("manga-impact", { attachTo: actor, onScreenCue: resetFromCue });
+
+    mgr.update(0.35);
+    expect(resetFromCue).toHaveBeenCalledTimes(1);
+    expect(onScreenCue).not.toHaveBeenCalled();
+    expect(older.isActive()).toBe(false);
+    expect(newer.isActive()).toBe(false);
+    expect(actor.children).toHaveLength(0);
+    expect(mgr.getStats()).toMatchObject({
+      activeCount: 0,
+      pooledCount: 2,
+      activeParticles: 0,
+      lastSimTime: 0,
+    });
+
+    const restarted = mgr.spawn("thunder-strike");
+    expect(restarted.id).toBe(older.id);
+    mgr.update(0.35);
+    expect(onScreenCue).toHaveBeenCalled();
+    mgr.dispose();
+  });
+
+  it("hides scheduled loops before their start across time jumps", () => {
+    const mgr = createVfxLabManager(new THREE.Scene());
+    const h = mgr.spawn("heart-flutter", { loop: true, startTime: 2 });
+    expect(h.root.visible).toBe(false);
+    expect(h.root.children.every((child) => !child.visible)).toBe(true);
+    expect(mgr.getStats().activeParticles).toBe(0);
+
+    mgr.update(2.2);
+    expect(h.root.visible).toBe(true);
+    expect(mgr.getStats().activeParticles).toBeGreaterThan(0);
+    mgr.update(1.9);
+    expect(h.root.visible).toBe(false);
+    expect(h.root.children.every((child) => !child.visible)).toBe(true);
+    expect(mgr.getStats().activeParticles).toBe(0);
+    mgr.update(Number.NaN);
+    expect(mgr.getStats().lastSimTime).toBe(1.9);
+    mgr.dispose();
+  });
+
   it("attaches to external Object3D, supports loop & durationScale, and resets cleanly", () => {
     const scene = new THREE.Scene();
     const hero = new THREE.Group();
@@ -285,7 +396,7 @@ describe("vfx-lab GPU 3D VFX core & 26 skill presets", () => {
     mgr.reset();
     expect(h.isActive()).toBe(false);
     expect(mgr.getActiveCount()).toBe(0);
-    expect(h.root.parent).toBe(mgr.root);
+    expect(h.root.parent).toBeNull();
     expect(h.root.visible).toBe(false);
 
     mgr.dispose();
@@ -334,6 +445,7 @@ describe("vfx-lab GPU 3D VFX core & 26 skill presets", () => {
       };
 
       const first = capture();
+      mgr.update(0.9);
       mgr.reset();
       const second = capture();
       mgr.dispose();
@@ -342,7 +454,7 @@ describe("vfx-lab GPU 3D VFX core & 26 skill presets", () => {
 
     const { first, second } = runSnapshot(
       ["crescent-slash", "flame-pillar", "thunder-strike", "rift-portal", "level-up"],
-      0.42,
+      0.05,
     );
     expect(second.snap).toEqual(first.snap);
     expect(second.cues).toEqual(first.cues);
@@ -350,22 +462,41 @@ describe("vfx-lab GPU 3D VFX core & 26 skill presets", () => {
     expect(second.stats.activeParticles).toBe(first.stats.activeParticles);
   });
 
-  it("disposes all GPU resources cleanly on manager.dispose()", () => {
+  it("disposes active and pooled geometries, materials, ramps and shared or per-preset textures once", () => {
     const scene = new THREE.Scene();
+    const actor = new THREE.Group();
+    scene.add(actor);
     const mgr = createVfxLabManager(scene);
-    const h = mgr.spawn("arcane-comet", { startTime: 0 });
+    const active = mgr.spawn("arcane-comet", { attachTo: actor });
+    const pooled = mgr.spawn("flame-pillar");
 
-    const spies: ReturnType<typeof vi.spyOn>[] = [];
-    for (const child of h.root.children) {
-      const m = child as THREE.Mesh;
-      const mat = m.material as THREE.ShaderMaterial;
-      spies.push(vi.spyOn(m.geometry, "dispose"));
-      spies.push(vi.spyOn(mat, "dispose"));
-      const ramp = mat.uniforms.uRamp?.value as THREE.DataTexture | undefined;
-      if (ramp) spies.push(vi.spyOn(ramp, "dispose"));
+    const resources = new Set<THREE.BufferGeometry | THREE.ShaderMaterial | THREE.DataTexture>();
+    const paths = new Set<THREE.DataTexture>();
+    for (const h of [active, pooled]) {
+      for (const child of h.root.children) {
+        const { geometry, material } = child as THREE.Mesh<THREE.BufferGeometry, THREE.ShaderMaterial>;
+        resources.add(geometry).add(material);
+        for (const name of ["uRamp", "uPathTex", "uTex"]) {
+          const texture = material.uniforms[name]?.value;
+          if (texture instanceof THREE.DataTexture) {
+            resources.add(texture);
+            if (name === "uPathTex") paths.add(texture);
+          }
+        }
+      }
     }
+    expect(paths.size).toBeGreaterThan(1);
+    const spies = Array.from(resources, (resource) => vi.spyOn(resource, "dispose"));
+
+    pooled.stop();
+    expect(mgr.getStats().pooledCount).toBe(1);
+    for (const spy of spies) expect(spy).not.toHaveBeenCalled();
 
     mgr.dispose();
+    mgr.dispose();
+    expect(scene.children).toEqual([actor]);
+    expect(actor.children).toHaveLength(0);
+    expect(active.root.visible).toBe(false);
     expect(spies.length).toBeGreaterThan(10);
     for (const spy of spies) {
       expect(spy).toHaveBeenCalledTimes(1);
