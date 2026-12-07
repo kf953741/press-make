@@ -40,6 +40,16 @@ function isNonEmptyString(value: unknown, maxLen: number): value is string {
   return typeof value === "string" && value.length > 0 && value.length <= maxLen;
 }
 
+function isAbsoluteProjectPath(value: unknown): value is string {
+  if (!isNonEmptyString(value, 1024) || /[\x00-\x1f]/.test(value)) return false;
+  if (/^[a-z]:[\\/]/i.test(value)) {
+    const relative = value.slice(3);
+    return !/[:<>"|?*]/.test(relative) && relative.split(/[\\/]/).every((part) => !/[. ]$/.test(part));
+  }
+  return value.startsWith("/") && !value.startsWith("//") &&
+    value.split("/").every((part) => part !== "." && part !== "..");
+}
+
 function sanitizeCachedEntry(raw: unknown): CachedRailProjectEntry | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const obj = raw as Record<string, unknown>;
@@ -48,18 +58,15 @@ function sanitizeCachedEntry(raw: unknown): CachedRailProjectEntry | null {
     !isNonEmptyString(obj.name, 160) ||
     !isNonEmptyString(obj.engineId, 64) ||
     !isNonEmptyString(obj.skeletonId, 64) ||
-    !isNonEmptyString(obj.workspaceDir, 1024) ||
-    typeof obj.updatedAt !== "string" ||
-    obj.updatedAt.length > 64
+    !isAbsoluteProjectPath(obj.workspaceDir) ||
+    !isNonEmptyString(obj.updatedAt, 64) ||
+    !Number.isFinite(Date.parse(obj.updatedAt)) ||
+    (obj.previewRev !== null &&
+      (typeof obj.previewRev !== "number" || !Number.isSafeInteger(obj.previewRev) || obj.previewRev < 1)) ||
+    typeof obj.hasCover !== "boolean"
   ) {
     return null;
   }
-  const previewRev =
-    obj.previewRev === null || obj.previewRev === undefined
-      ? null
-      : typeof obj.previewRev === "number" && Number.isFinite(obj.previewRev)
-        ? obj.previewRev
-        : null;
   return {
     projectId: obj.projectId,
     name: obj.name,
@@ -67,8 +74,8 @@ function sanitizeCachedEntry(raw: unknown): CachedRailProjectEntry | null {
     skeletonId: obj.skeletonId,
     workspaceDir: obj.workspaceDir,
     updatedAt: obj.updatedAt,
-    previewRev,
-    hasCover: Boolean(obj.hasCover),
+    previewRev: obj.previewRev,
+    hasCover: obj.hasCover,
   };
 }
 
@@ -77,7 +84,9 @@ export function readCachedRailProjects(storage?: Storage | null): ManagedProject
   if (!target) return [];
   try {
     const raw = target.getItem(RAIL_PROJECTS_CACHE_KEY);
-    if (!raw || raw.length > MAX_RAIL_PROJECTS_CACHE_BYTES * 2) return [];
+    if (!raw || raw.length > MAX_RAIL_PROJECTS_CACHE_BYTES || measureUtf8Bytes(raw) > MAX_RAIL_PROJECTS_CACHE_BYTES) {
+      return [];
+    }
     const parsed = JSON.parse(raw) as Partial<CachedRailProjectsPayload>;
     if (!parsed || parsed.version !== 1 || !Array.isArray(parsed.entries)) return [];
     const out: ManagedProjectSummary[] = [];
@@ -182,18 +191,18 @@ export async function runWorkbenchStartupHydration<TDesktopInfo, TEngineCatalogI
   engineCatalog: TEngineCatalogItem[];
 }> {
   const hydratedFromCache = hooks.hydrateRailFromCache();
-  const aiConfigPromise = hooks.refreshAiConfiguration().then(() => {
-    if (!hooks.isAiReady()) {
-      void hooks.refreshOnboardingCapabilities().catch(() => {});
-    }
-  });
+  const projectsPromise = hooks.refreshManagedProjects({ mode: "rail", includeDiskBytes: false, coverLimit: 8 });
+  const aiConfigPromise = hooks.refreshAiConfiguration().catch(() => {});
+  void aiConfigPromise.then(async () => {
+    if (!hooks.isAiReady()) await hooks.refreshOnboardingCapabilities();
+  }).catch(() => {});
   const [, desktopInfo, , , engineCatalog] = await Promise.all([
     hooks.applyTheme().catch(() => {}),
     hooks.getDesktopInfo().catch(() => null),
     aiConfigPromise,
-    hooks.refreshEnginePlugins(),
+    hooks.refreshEnginePlugins().catch(() => {}),
     hooks.listEngineCatalog().catch(() => [] as TEngineCatalogItem[]),
-    hooks.refreshManagedProjects({ mode: "rail", includeDiskBytes: false, coverLimit: 8 }),
+    projectsPromise,
   ]);
   return { hydratedFromCache, desktopInfo, engineCatalog };
 }

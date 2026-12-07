@@ -1,10 +1,13 @@
 import { createHash, randomUUID } from "node:crypto";
-import { lstat, mkdir, readdir, rename, unlink, writeFile } from "node:fs/promises";
+import { lstatSync, mkdirSync, unlinkSync, type BigIntStats } from "node:fs";
+import { lstat, open, readdir } from "node:fs/promises";
 import path from "node:path";
 import {
   assertNoSymlinkPath,
+  assertNoSymlinkPathSync,
   probeImageBytes,
   readRegularFileBounded,
+  renameWithWindowsRetry,
   type ProbedImageInfo,
 } from "@pressmake/core";
 
@@ -27,6 +30,7 @@ export interface CoverFileStat {
   canonicalPath: string;
   mtimeKey: string;
   size: number;
+  fileIdentity?: string;
 }
 
 export interface DirectoryRegularFiles {
@@ -41,11 +45,28 @@ export const DEFAULT_DISK_CACHE_MAX_FILES = 128;
 export const DEFAULT_DISK_CACHE_MAX_BYTES = 16 * 1024 * 1024;
 
 interface CachedLedgerEntry {
-  ledgerMtimeNs: bigint;
-  ledgerSize: bigint;
-  walMtimeNs: bigint | null;
-  walSize: bigint | null;
+  signature: string;
   stats: LedgerQuickStats;
+}
+
+export const COVER_THUMBNAIL_CACHE_DIRNAME = "cover-thumb-cache";
+const THUMBNAIL_FILENAME = /^[a-f0-9]{64}\.png$/;
+const THUMBNAIL_TEMP_FILENAME = /^[a-f0-9]{64}\.png\.tmp-[a-f0-9-]{36}$/;
+
+function fileSignature(st: BigIntStats): string {
+  return `${st.dev}:${st.ino}:${st.ctimeNs}:${st.mtimeNs}:${st.size}`;
+}
+
+function ledgerSignature(ledgerPath: string): string {
+  // SQLite also opens the WAL/SHM by name, so validate them even on a cache hit.
+  assertNoSymlinkPathSync(ledgerPath, { leaf: "file" });
+  const ledger = lstatSync(ledgerPath, { bigint: true });
+  const wal = lstatSync(`${ledgerPath}-wal`, { bigint: true, throwIfNoEntry: false });
+  const shm = lstatSync(`${ledgerPath}-shm`, { throwIfNoEntry: false });
+  if (!ledger.isFile() || (wal && !wal.isFile()) || (shm && !shm.isFile())) {
+    throw new Error("Ledger and its sidecars must be regular files");
+  }
+  return `${fileSignature(ledger)}\0${wal ? fileSignature(wal) : ""}`;
 }
 
 class BoundedLruCache<K, V> {
@@ -84,12 +105,12 @@ class BoundedLruCache<K, V> {
 }
 
 export function computeCoverCacheKey(stat: CoverFileStat, bundledInAsar = false): string {
-  return `${bundledInAsar ? "asar" : "fs"}\0${stat.canonicalPath}\0${stat.mtimeKey}\0${stat.size}`;
+  return `${bundledInAsar ? "asar" : "fs"}\0${stat.canonicalPath}\0${stat.mtimeKey}\0${stat.size}\0${stat.fileIdentity ?? ""}`;
 }
 
 export function computeCoverDiskHash(stat: CoverFileStat): string {
   return createHash("sha256")
-    .update(`${stat.canonicalPath}:${stat.mtimeKey}:${stat.size}`)
+    .update(computeCoverCacheKey(stat))
     .digest("hex");
 }
 
@@ -103,7 +124,7 @@ export async function listRegularFilesInVerifiedDir(
     const lowerToActual = new Map<string, string>();
     const entries: Array<{ name: string }> = [];
     for (const ent of dirents) {
-      if (ent.isSymbolicLink() || ent.isDirectory()) continue;
+      if (!ent.isFile()) continue;
       names.add(ent.name);
       const lower = ent.name.toLowerCase();
       if (!lowerToActual.has(lower)) {
@@ -134,6 +155,7 @@ export class RecentProjectsCache {
   private readonly ledgerMemCache: BoundedLruCache<string, CachedLedgerEntry>;
   private readonly maxDiskFiles: number;
   private readonly maxDiskBytes: number;
+  private diskWrites: Promise<void> = Promise.resolve();
 
   constructor(opts?: {
     maxCoverEntries?: number;
@@ -173,16 +195,15 @@ export class RecentProjectsCache {
   }
 
   async readDiskThumbnail(
-    cacheDir: string,
+    userDataDir: string,
     stat: CoverFileStat,
     maxBytes: number,
     probeOptions: CoverProbeOptions,
   ): Promise<CachedCoverEntry | null> {
-    if (!cacheDir) return null;
+    if (!path.isAbsolute(userDataDir) || this.maxDiskFiles <= 0 || this.maxDiskBytes <= 0) return null;
     try {
-      const destPath = path.join(cacheDir, `${computeCoverDiskHash(stat)}.png`);
-      await assertNoSymlinkPath(destPath, { leaf: "file" });
-      const buf = await readRegularFileBounded(destPath, maxBytes);
+      const destPath = path.join(userDataDir, COVER_THUMBNAIL_CACHE_DIRNAME, `${computeCoverDiskHash(stat)}.png`);
+      const buf = await readRegularFileBounded(destPath, Math.min(maxBytes, this.maxDiskBytes));
       const probed = probeImageBytes(buf, probeOptions);
       if (probed.extension !== ".png") return null;
       return {
@@ -195,95 +216,130 @@ export class RecentProjectsCache {
     }
   }
 
-  async writeDiskThumbnail(
-    cacheDir: string,
+  writeDiskThumbnail(
+    userDataDir: string,
     stat: CoverFileStat,
     pngBuffer: Buffer,
   ): Promise<void> {
-    if (!cacheDir || pngBuffer.byteLength === 0) return;
-    let tmpPath: string | null = null;
-    try {
-      await mkdir(cacheDir, { recursive: true });
-      await assertNoSymlinkPath(cacheDir, { leaf: "directory" });
-      const destPath = path.join(cacheDir, `${computeCoverDiskHash(stat)}.png`);
-      tmpPath = `${destPath}.tmp-${randomUUID()}`;
-      await writeFile(tmpPath, pngBuffer);
-      await rename(tmpPath, destPath);
-      tmpPath = null;
-      await this.pruneDiskCache(cacheDir);
-    } catch {
-      if (tmpPath) {
-        await unlink(tmpPath).catch(() => {});
-      }
-      // Disk thumbnail cache failures degrade silently to in-memory caching only.
+    if (!path.isAbsolute(userDataDir) || this.maxDiskFiles <= 0 ||
+        pngBuffer.byteLength === 0 || pngBuffer.byteLength > this.maxDiskBytes) {
+      return Promise.resolve();
     }
+    const cacheDir = path.join(userDataDir, COVER_THUMBNAIL_CACHE_DIRNAME);
+    const destPath = path.join(cacheDir, `${computeCoverDiskHash(stat)}.png`);
+    // Reserve room and publish serially so two covers cannot evict from the same stale snapshot.
+    this.diskWrites = this.diskWrites.then(async () => {
+      assertNoSymlinkPathSync(cacheDir, { leaf: "directory", allowMissing: true });
+      mkdirSync(cacheDir, { recursive: true, mode: 0o700 });
+      assertNoSymlinkPathSync(cacheDir, { leaf: "directory" });
+      const directory = lstatSync(cacheDir, { bigint: true });
+      const verifyDirectory = () => {
+        assertNoSymlinkPathSync(cacheDir, { leaf: "directory" });
+        const current = lstatSync(cacheDir, { bigint: true });
+        if (current.dev !== directory.dev || current.ino !== directory.ino) {
+          throw new Error("Thumbnail directory changed");
+        }
+      };
+      assertNoSymlinkPathSync(destPath, { leaf: "file", allowMissing: true });
+      if (!await this.reserveDiskSpace(cacheDir, destPath, pngBuffer.byteLength, verifyDirectory)) return;
+
+      verifyDirectory();
+      const tmpPath = `${destPath}.tmp-${randomUUID()}`;
+      const handle = await open(tmpPath, "wx", 0o600);
+      let temp: BigIntStats | undefined;
+      let published = false;
+      const verifyTemp = () => {
+        verifyDirectory();
+        const current = lstatSync(tmpPath, { bigint: true });
+        if (!temp || !current.isFile() || current.dev !== temp.dev || current.ino !== temp.ino) {
+          throw new Error("Temporary thumbnail changed");
+        }
+      };
+      try {
+        try {
+          temp = await handle.stat({ bigint: true });
+          verifyTemp();
+          await handle.writeFile(pngBuffer);
+        } finally {
+          await handle.close();
+        }
+        await renameWithWindowsRetry(tmpPath, destPath, undefined, () => {
+          verifyTemp();
+          assertNoSymlinkPathSync(destPath, { leaf: "file", allowMissing: true });
+        });
+        published = true;
+      } finally {
+        if (!published) {
+          try {
+            verifyTemp();
+            unlinkSync(tmpPath);
+          } catch {
+            // Unsafe to clean up after a directory or file swap.
+          }
+        }
+      }
+    }).catch(() => {
+      // Optional disk cache falls back to the already-available memory result.
+    });
+    return this.diskWrites;
   }
 
-  async pruneDiskCache(cacheDir: string): Promise<void> {
-    if (!cacheDir) return;
-    try {
-      await assertNoSymlinkPath(cacheDir, { leaf: "directory" });
-      const dirents = await readdir(cacheDir, { withFileTypes: true });
-      const files: Array<{ fullPath: string; mtimeMs: number; size: number }> = [];
-      let totalBytes = 0;
-      for (const ent of dirents) {
-        if (ent.isSymbolicLink() || ent.isDirectory()) continue;
-        if (!ent.name.endsWith(".png")) continue;
-        const fullPath = path.join(cacheDir, ent.name);
-        const st = await lstat(fullPath).catch(() => null);
-        if (!st || !st.isFile() || st.isSymbolicLink()) continue;
-        totalBytes += st.size;
-        files.push({ fullPath, mtimeMs: st.mtimeMs, size: st.size });
-      }
-      if (files.length <= this.maxDiskFiles && totalBytes <= this.maxDiskBytes) return;
-      files.sort((a, b) => a.mtimeMs - b.mtimeMs);
-      let remainingCount = files.length;
-      let remainingBytes = totalBytes;
-      for (const file of files) {
-        if (remainingCount <= this.maxDiskFiles && remainingBytes <= this.maxDiskBytes) break;
-        await unlink(file.fullPath).catch(() => {});
-        remainingCount -= 1;
-        remainingBytes -= file.size;
-      }
-    } catch {
-      // Ignore cleanup errors.
+  private async reserveDiskSpace(
+    cacheDir: string,
+    destPath: string,
+    bytes: number,
+    verifyDirectory: () => void,
+  ): Promise<boolean> {
+    const dirents = await readdir(cacheDir, { withFileTypes: true });
+    const files: Array<{ path: string; stat: BigIntStats }> = [];
+    let totalBytes = bytes;
+    let fileCount = 1;
+    for (const ent of dirents) {
+      if (!ent.isFile() || !(THUMBNAIL_FILENAME.test(ent.name) || THUMBNAIL_TEMP_FILENAME.test(ent.name))) continue;
+      const file = path.join(cacheDir, ent.name);
+      if (file === destPath) continue;
+      const stat = await lstat(file, { bigint: true }).catch((error: NodeJS.ErrnoException) => {
+        if (error.code === "ENOENT") return null;
+        throw error;
+      });
+      if (!stat?.isFile()) continue;
+      totalBytes += Number(stat.size);
+      fileCount++;
+      files.push({ path: file, stat });
     }
+    files.sort((a, b) => a.stat.mtimeMs < b.stat.mtimeMs ? -1 : a.stat.mtimeMs > b.stat.mtimeMs ? 1 : 0);
+    for (const file of files) {
+      if (fileCount <= this.maxDiskFiles && totalBytes <= this.maxDiskBytes) return true;
+      verifyDirectory();
+      const current = lstatSync(file.path, { bigint: true, throwIfNoEntry: false });
+      if (current && (!current.isFile() || fileSignature(current) !== fileSignature(file.stat))) continue;
+      try {
+        if (current) unlinkSync(file.path);
+        fileCount--;
+        totalBytes -= Number(file.stat.size);
+      } catch {
+        // A busy Windows file still occupies space. Try a different entry.
+      }
+    }
+    return fileCount <= this.maxDiskFiles && totalBytes <= this.maxDiskBytes;
   }
 
-  async readLedgerStatsCached(
+  readLedgerStatsCached(
     ledgerPath: string,
     projectId: string,
     readFresh: (ledgerPath: string, projectId: string) => LedgerQuickStats,
-  ): Promise<LedgerQuickStats> {
-    await assertNoSymlinkPath(ledgerPath, { leaf: "file" });
-    const ledgerSt = await lstat(ledgerPath, { bigint: true });
-    if (!ledgerSt.isFile() || ledgerSt.isSymbolicLink()) {
-      return { previewRev: null, revisionCount: 0 };
-    }
-    const walSt = await lstat(`${ledgerPath}-wal`, { bigint: true }).catch(() => null);
-    const walMtimeNs = walSt && walSt.isFile() && !walSt.isSymbolicLink() ? walSt.mtimeNs : null;
-    const walSize = walSt && walSt.isFile() && !walSt.isSymbolicLink() ? walSt.size : null;
-
+  ): LedgerQuickStats {
+    const signature = ledgerSignature(ledgerPath);
     const cacheKey = `${path.resolve(ledgerPath)}\0${projectId}`;
     const cached = this.ledgerMemCache.get(cacheKey);
-    if (
-      cached &&
-      cached.ledgerMtimeNs === ledgerSt.mtimeNs &&
-      cached.ledgerSize === ledgerSt.size &&
-      cached.walMtimeNs === walMtimeNs &&
-      cached.walSize === walSize
-    ) {
+    if (cached?.signature === signature) {
       return { ...cached.stats };
     }
 
     const stats = readFresh(ledgerPath, projectId);
-    this.ledgerMemCache.set(cacheKey, {
-      ledgerMtimeNs: ledgerSt.mtimeNs,
-      ledgerSize: ledgerSt.size,
-      walMtimeNs,
-      walSize,
-      stats,
-    });
+    if (signature === ledgerSignature(ledgerPath)) {
+      this.ledgerMemCache.set(cacheKey, { signature, stats });
+    }
     return { ...stats };
   }
 }

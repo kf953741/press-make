@@ -98,7 +98,14 @@ it("passes includeQuotas: false through probeAcpAgentForRuntime without poisonin
     quotas: [{ label: "Gemini", remainingPercent: 85 }],
   };
   const acpMock = vi.mocked(probeAcpAgentStatus);
-  acpMock.mockResolvedValueOnce(baseStatus).mockResolvedValueOnce(withQuotas);
+  let enterFull!: () => void;
+  const fullEntered = new Promise<void>((resolve) => { enterFull = resolve; });
+  let finishFull!: (status: AcpDiscoveryStatus) => void;
+  const pendingFull = new Promise<AcpDiscoveryStatus>((resolve) => { finishFull = resolve; });
+  acpMock.mockResolvedValueOnce(baseStatus).mockImplementationOnce(() => {
+    enterFull();
+    return pendingFull;
+  });
 
   try {
     // 1. Onboarding probe passes includeQuotas: false and caches in the lightweight bucket.
@@ -113,7 +120,13 @@ it("passes includeQuotas: false through probeAcpAgentForRuntime without poisonin
     );
 
     // 2. Subsequent full probe for Settings Modal is NOT poisoned by the quota-less entry!
-    const full = await runtime.probeAcpAgent({ agentId: "antigravity" });
+    const settingsProbe = runtime.probeAcpAgent({ agentId: "antigravity" });
+    await fullEntered;
+    // Onboarding can use its quota-free result while Settings is waiting on quotas.
+    const liteDuringFull = await probeAcpAgentForRuntime(runtime, { agentId: "antigravity", includeQuotas: false });
+    expect(liteDuringFull.quotas).toBeUndefined();
+    finishFull(withQuotas);
+    const full = await settingsProbe;
     expect(full.quotas).toEqual([{ label: "Gemini", remainingPercent: 85 }]);
     expect(acpMock).toHaveBeenCalledTimes(2);
     expect(acpMock).toHaveBeenLastCalledWith(expect.objectContaining({ id: "antigravity" }), {});
@@ -132,6 +145,7 @@ it("passes includeQuotas: false through probeAcpAgentForRuntime without poisonin
     await probeAcpAgentForRuntime(runtime, { agentId: "antigravity", includeQuotas: false });
     expect(acpMock).toHaveBeenCalledTimes(3);
   } finally {
+    finishFull(withQuotas);
     acpMock.mockReset();
     await runtime.disposeAll();
     await rm(tempDir, { recursive: true, force: true });

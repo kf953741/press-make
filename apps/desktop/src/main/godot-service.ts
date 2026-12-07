@@ -1,7 +1,9 @@
-import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
+import { mkdir, readFile, stat, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
+import { renameWithWindowsRetry } from "@pressmake/core";
 import {
+  GODOT_WEB_TEMPLATE_FILES,
   installGodotWebTemplates,
   launchGodotEditor,
   probeGodotEnvironment,
@@ -24,6 +26,27 @@ interface EngineSettingsFile {
 }
 
 const DEFAULT_GODOT_PROBE_CACHE_TTL_MS = 60_000;
+const MAX_GODOT_PROBE_CACHE_ENTRIES = 16;
+
+interface TemplateStamp {
+  signature: string;
+  filesPresent: boolean;
+}
+
+interface CachedGodotProbe {
+  status: GodotEnvironmentStatus;
+  expiresAt: number;
+  templates?: TemplateStamp;
+}
+
+async function readTemplateStamp(folder: string): Promise<TemplateStamp> {
+  const paths = [folder, ...GODOT_WEB_TEMPLATE_FILES.map((file) => path.join(folder, file))];
+  const stats = await Promise.all(paths.map((target) => stat(target, { bigint: true }).catch(() => null)));
+  return {
+    signature: stats.map((entry) => entry ? `${entry.dev}:${entry.ino}:${entry.mtimeNs}:${entry.ctimeNs}:${entry.size}` : "missing").join("\0"),
+    filesPresent: stats.slice(1).every((entry) => entry?.isFile()),
+  };
+}
 
 export interface DesktopGodotServiceOptions {
   probeCacheTtlMs?: number;
@@ -45,9 +68,9 @@ export class DesktopGodotService {
   private readonly probeCacheTtlMs: number;
   private readonly now: () => number;
   private readonly probeImpl: typeof probeGodotEnvironment;
-  private readonly probeCache = new Map<string, { status: GodotEnvironmentStatus; expiresAt: number }>();
-  private readonly probeInFlight = new Map<string, { generation: number; promise: Promise<GodotEnvironmentStatus> }>();
-  private probeCacheGeneration = 0;
+  private readonly probeCache = new Map<string, CachedGodotProbe>();
+  private readonly probeInFlight = new Map<string, Promise<CachedGodotProbe>>();
+  private readonly probeAbort = new AbortController();
   private installController: AbortController | null = null;
   private activeInstallPromise: Promise<void> | null = null;
   private startingInstallPromise: Promise<GodotTemplateInstallStatus> | null = null;
@@ -70,8 +93,7 @@ export class DesktopGodotService {
     this.probeImpl = opts?.probeImpl ?? probeGodotEnvironment;
   }
 
-  invalidateProbeCache(): void {
-    this.probeCacheGeneration += 1;
+  private invalidateProbeCache(): void {
     this.probeCache.clear();
     this.probeInFlight.clear();
   }
@@ -98,9 +120,6 @@ export class DesktopGodotService {
 
   async saveGodotPath(rawPath: string): Promise<string> {
     const trimmed = rawPath.trim();
-    this.godotPath = trimmed || undefined;
-    this.loaded = true;
-    this.invalidateProbeCache();
     const payload: EngineSettingsFile = {
       schemaVersion: 1,
       ...(trimmed ? { godotPath: trimmed } : {}),
@@ -109,16 +128,18 @@ export class DesktopGodotService {
       await mkdir(path.dirname(this.settingsFilePath), { recursive: true });
       const tmp = `${this.settingsFilePath}.tmp-${randomUUID()}`;
       try {
-        await writeFile(tmp, `${JSON.stringify(payload, null, 2)}\n`, "utf8");
-        await rename(tmp, this.settingsFilePath);
+        await writeFile(tmp, `${JSON.stringify(payload, null, 2)}\n`, { encoding: "utf8", flag: "wx" });
+        await renameWithWindowsRetry(tmp, this.settingsFilePath);
       } catch (err) {
         await unlink(tmp).catch(() => {});
         throw err;
       }
+      this.godotPath = trimmed || undefined;
+      this.loaded = true;
+      this.invalidateProbeCache();
     });
     this.saveSettingsQueue = save;
     await save;
-    this.invalidateProbeCache();
     return trimmed;
   }
 
@@ -126,38 +147,52 @@ export class DesktopGodotService {
     overridePath?: string,
     opts?: { force?: boolean },
   ): Promise<GodotEnvironmentStatus & { configuredPath: string }> {
+    await this.saveSettingsQueue.catch(() => {});
     const configuredPath = await this.getSavedGodotPath();
     const effective = (overridePath !== undefined ? overridePath : configuredPath).trim();
-    const key = effective;
     const force = opts?.force === true;
+    const signal = this.probeAbort.signal;
+    signal.throwIfAborted();
 
-    if (!force) {
-      const cached = this.probeCache.get(key);
-      if (cached && this.now() < cached.expiresAt) {
-        return { ...cached.status, configuredPath };
-      }
-      const inFlight = this.probeInFlight.get(key);
-      if (inFlight) {
-        const status = await inFlight.promise;
-        return { ...status, configuredPath };
-      }
+    const inFlight = this.probeInFlight.get(effective);
+    if (!force && inFlight) {
+      const { status } = await inFlight;
+      signal.throwIfAborted();
+      return { ...status, configuredPath };
     }
 
-    const generation = this.probeCacheGeneration;
-    const promise = this.probeImpl(effective || undefined);
-    this.probeInFlight.set(key, { generation, promise });
-    try {
-      const status = await promise;
-      if (this.probeCacheGeneration === generation && this.probeCacheTtlMs > 0) {
-        this.probeCache.set(key, {
-          status,
-          expiresAt: this.now() + this.probeCacheTtlMs,
-        });
+    const cached = force ? undefined : this.probeCache.get(effective);
+    this.probeCache.delete(effective);
+    const promise = (async (): Promise<CachedGodotProbe> => {
+      if (cached && this.now() < cached.expiresAt) {
+        const folder = cached.status.templatesFolder;
+        if (!folder || (await readTemplateStamp(folder)).signature === cached.templates?.signature) {
+          return cached;
+        }
       }
-      return { ...status, configuredPath };
+      signal.throwIfAborted();
+      const status = await this.probeImpl(effective || undefined, signal);
+      signal.throwIfAborted();
+      const templates = status.templatesFolder ? await readTemplateStamp(status.templatesFolder) : undefined;
+      return { status, expiresAt: this.now() + this.probeCacheTtlMs, ...(templates ? { templates } : {}) };
+    })();
+    this.probeInFlight.set(effective, promise);
+    try {
+      const result = await promise;
+      signal.throwIfAborted();
+      // An older probe can finish after a forced refresh or a config change.
+      if (this.probeInFlight.get(effective) === promise && this.probeCacheTtlMs > 0 &&
+          (!result.templates || result.templates.filesPresent === result.status.webTemplatesInstalled)) {
+        this.probeCache.set(effective, result);
+        if (this.probeCache.size > MAX_GODOT_PROBE_CACHE_ENTRIES) {
+          const oldest = this.probeCache.keys().next();
+          if (!oldest.done) this.probeCache.delete(oldest.value);
+        }
+      }
+      return { ...result.status, configuredPath };
     } finally {
-      if (this.probeInFlight.get(key)?.promise === promise) {
-        this.probeInFlight.delete(key);
+      if (this.probeInFlight.get(effective) === promise) {
+        this.probeInFlight.delete(effective);
       }
     }
   }
@@ -252,9 +287,9 @@ export class DesktopGodotService {
       })
         .then(
           (res) => {
+            this.invalidateProbeCache();
             if (this.installController !== ac) return;
             this.installController = null;
-            this.invalidateProbeCache();
             this.installStatus = {
               state: "done",
               version: targetVersion,
@@ -362,6 +397,8 @@ export class DesktopGodotService {
 
   dispose(): Promise<void> {
     this.disposed = true;
+    this.probeAbort.abort(new Error("Godot service is shutting down"));
+    this.invalidateProbeCache();
     return this.disposal ??= Promise.allSettled([this.cancelInstall(), this.stopEditorsForProject()])
       .then(() => {});
   }

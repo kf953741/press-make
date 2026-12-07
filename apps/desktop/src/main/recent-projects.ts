@@ -19,6 +19,8 @@ import {
 import type { ManagedProjectSummary } from "../shared/ipc-contract.js";
 import { PROJECT_COVER_EXTENSIONS, writeProjectCoverFile } from "./project-cover-files.js";
 import {
+  computeCoverCacheKey,
+  COVER_THUMBNAIL_CACHE_DIRNAME,
   listRegularFilesInVerifiedDir,
   resolveExistingFilename,
   sharedRecentProjectsCache,
@@ -47,6 +49,7 @@ export const KNOWN_TEMPLATE_COVER_FILES: Readonly<Record<string, string>> = {
 
 const MAX_INLINE_COVER_BYTES = 192 * 1024;
 const MAX_PERSISTED_PNG_BYTES = 190 * 1024;
+const MAX_RECENT_PROJECTS = 64;
 const MIN_CUSTOM_BACKDROP_WIDTH = 240;
 const COVER_PROBE_OPTIONS = { maxDimension: 4096, maxPixels: 4 * 1024 * 1024, stillOnly: true };
 const PERSISTED_COVER_FILENAMES = [
@@ -65,7 +68,8 @@ interface CoverCandidate {
 interface ReadSafeImageOptions {
   bundledInAsar?: boolean;
   cache?: RecentProjectsCache;
-  coverThumbCacheDir?: string;
+  coverCacheUserDataDir?: string;
+  minSourceWidth?: number;
   needBuffer?: boolean;
 }
 
@@ -150,6 +154,11 @@ function isInsideDir(parent: string, child: string): boolean {
   return rel !== "" && !isOutsideRoot(rel);
 }
 
+function projectContainsCoverCache(projectDir: string, userDataDir: string): boolean {
+  const cacheDir = path.join(userDataDir, COVER_THUMBNAIL_CACHE_DIRNAME);
+  return normKey(projectDir) === normKey(cacheDir) || isInsideDir(projectDir, cacheDir);
+}
+
 export class RecentProjectsStore {
   private writeChain: Promise<unknown> = Promise.resolve();
 
@@ -166,13 +175,13 @@ export class RecentProjectsStore {
 
   async readEntries(): Promise<RecentProjectRecord[]> {
     try {
-      const raw = await readFile(this.filePath, "utf8");
-      const parsed = JSON.parse(raw) as Partial<RecentProjectsFile>;
+      const raw = await readRegularFileBounded(this.filePath, 1024 * 1024);
+      const parsed = JSON.parse(raw.toString("utf8")) as Partial<RecentProjectsFile>;
       if (!Array.isArray(parsed.entries)) return [];
       return parsed.entries.filter(
         (e): e is RecentProjectRecord =>
           Boolean(e && typeof e.workspaceDir === "string" && typeof e.projectId === "string" && typeof e.name === "string"),
-      );
+      ).slice(0, MAX_RECENT_PROJECTS);
     } catch {
       return [];
     }
@@ -180,7 +189,7 @@ export class RecentProjectsStore {
 
   private async writeEntries(entries: RecentProjectRecord[]): Promise<void> {
     await mkdir(path.dirname(this.filePath), { recursive: true });
-    const payload: RecentProjectsFile = { schemaVersion: 1, entries: entries.slice(0, 64) };
+    const payload: RecentProjectsFile = { schemaVersion: 1, entries: entries.slice(0, MAX_RECENT_PROJECTS) };
     const tmp = `${this.filePath}.tmp-${randomUUID()}`;
     try {
       await writeFile(tmp, `${JSON.stringify(payload, null, 2)}\n`, "utf8");
@@ -213,28 +222,23 @@ export class RecentProjectsStore {
   }
 }
 
-async function measureDedupDirBytes(rootDir: string, maxFiles = 2500): Promise<number> {
+async function measureDedupDirBytes(rootDir: string): Promise<number> {
   let bytes = 0;
-  let count = 0;
   const seen = new Set<string>();
   const walk = async (dir: string): Promise<void> => {
-    if (count >= maxFiles) return;
     const entries = await readdir(dir, { withFileTypes: true }).catch(() => []);
     for (const ent of entries) {
-      if (count >= maxFiles) return;
       const full = path.join(dir, ent.name);
       const st = await lstat(full, { bigint: true }).catch(() => null);
       if (!st || st.isSymbolicLink()) continue;
+      const key = st.ino > 0n ? `${st.dev}:${st.ino}` : full;
+      if (seen.has(key)) continue;
+      seen.add(key);
       if (st.isDirectory()) {
         if (ent.name === "node_modules") continue;
         await walk(full);
       } else if (st.isFile()) {
-        count++;
-        const key = st.ino > 0n ? `${st.dev}:${st.ino}` : full;
-        if (!seen.has(key)) {
-          seen.add(key);
-          bytes += Number(st.size);
-        }
+        bytes += Number(st.size);
       }
     }
   };
@@ -249,20 +253,17 @@ function readLedgerQuickStats(
   let db: DatabaseSync | null = null;
   try {
     db = new DatabaseSync(ledgerPath, { readOnly: true });
-    const proj = db
-      .prepare("SELECT name, preview_rev, updated_at FROM projects WHERE project_id = ?")
-      .get(projectId) as { name?: string; preview_rev: number | null; updated_at?: string } | undefined;
-    const cnt = db
-      .prepare("SELECT COUNT(*) AS c FROM revisions WHERE project_id = ?")
-      .get(projectId) as { c: number } | undefined;
+    const proj = db.prepare(`
+      SELECT name, preview_rev, updated_at,
+        (SELECT COUNT(*) FROM revisions WHERE project_id = projects.project_id) AS revision_count
+      FROM projects WHERE project_id = ?
+    `).get(projectId) as { name?: string; preview_rev: number | null; updated_at?: string; revision_count: number } | undefined;
     return {
       ...(typeof proj?.name === "string" && proj.name.trim().length > 0 ? { name: proj.name } : {}),
       previewRev: proj?.preview_rev ?? null,
-      revisionCount: Number(cnt?.c ?? 0),
+      revisionCount: Number(proj?.revision_count ?? 0),
       ...(typeof proj?.updated_at === "string" ? { updatedAt: proj.updated_at } : {}),
     };
-  } catch {
-    return { previewRev: null, revisionCount: 0 };
   } finally {
     try {
       db?.close();
@@ -312,22 +313,25 @@ async function statSafeCoverFile(
   bundledInAsar = false,
 ): Promise<CoverFileStat | null> {
   try {
-    const preSt = await lstat(file, { bigint: true });
-    if (preSt.isSymbolicLink() || !preSt.isFile() || preSt.size <= 0n || preSt.size > BigInt(maxBytes)) {
-      return null;
-    }
     await assertNoSymlinkPath(file, { leaf: "file" });
-    const st = await lstat(file, { bigint: true });
-    if (st.isSymbolicLink() || !st.isFile() || st.size <= 0n || st.size > BigInt(maxBytes)) {
-      return null;
+    if (bundledInAsar) {
+      // Electron's virtual ASAR stats do not have native BigInt file metadata.
+      const st = await lstat(file);
+      return st.isFile() && st.size > 0 && st.size <= maxBytes
+        ? { canonicalPath: path.resolve(file), mtimeKey: String(st.mtimeMs), size: st.size }
+        : null;
     }
-    const canonicalPath = bundledInAsar
-      ? path.resolve(file)
-      : await realpath(file).catch(() => path.resolve(file));
+    const st = await lstat(file, { bigint: true });
+    if (!st.isFile() || st.size <= 0n || st.size > BigInt(maxBytes)) return null;
+    const canonicalPath = await realpath(file);
+    if (canonicalPath !== path.resolve(file)) {
+      await assertNoSymlinkPath(file, { leaf: "file" });
+    }
     return {
       canonicalPath,
       mtimeKey: st.mtimeNs.toString(),
       size: Number(st.size),
+      fileIdentity: `${st.dev}:${st.ino}:${st.ctimeNs}`,
     };
   } catch {
     return null;
@@ -340,26 +344,28 @@ async function readSafeImageCandidate(
 ): Promise<CoverCandidate | null> {
   const bundledInAsar = options.bundledInAsar === true;
   const cache = options.cache ?? sharedRecentProjectsCache;
+  const minWidth = options.minSourceWidth ?? 0;
   try {
     const fileStat = await statSafeCoverFile(file, MAX_IMAGE_BYTES, bundledInAsar);
     if (!fileStat) return null;
 
     const memHit = cache.getMemoryCover(fileStat, bundledInAsar);
-    if (memHit) {
+    if (memHit && memHit.width >= minWidth) {
       return {
         ...memHit,
         ...(options.needBuffer ? { buffer: decodeDataUrlBuffer(memHit.dataUrl) } : {}),
       };
     }
 
-    if (!bundledInAsar && options.coverThumbCacheDir && fileStat.size > MAX_PERSISTED_PNG_BYTES) {
+    if (!bundledInAsar && options.coverCacheUserDataDir && fileStat.size > MAX_PERSISTED_PNG_BYTES) {
       const diskHit = await cache.readDiskThumbnail(
-        options.coverThumbCacheDir,
+        options.coverCacheUserDataDir,
         fileStat,
         MAX_PERSISTED_PNG_BYTES,
         COVER_PROBE_OPTIONS,
       );
-      if (diskHit) {
+      // Downscaling can take a valid full-size backdrop below the source-width threshold.
+      if (diskHit && diskHit.width >= minWidth) {
         cache.setMemoryCover(fileStat, diskHit, false);
         return {
           ...diskHit,
@@ -374,8 +380,13 @@ async function readSafeImageCandidate(
       buf = await readFile(file);
     } else {
       buf = await readRegularFileBounded(file, MAX_IMAGE_BYTES);
+      const current = await statSafeCoverFile(file, MAX_IMAGE_BYTES);
+      if (!current || computeCoverCacheKey(current) !== computeCoverCacheKey(fileStat) || buf.length !== fileStat.size) {
+        return null;
+      }
     }
     const meta = probeImageBytes(buf, COVER_PROBE_OPTIONS);
+    if (meta.width < minWidth) return null;
     let { extension, mediaType } = meta;
     let wasResized = false;
     if (buf.byteLength > (extension === ".png" ? MAX_PERSISTED_PNG_BYTES : MAX_INLINE_COVER_BYTES)) {
@@ -395,8 +406,8 @@ async function readSafeImageCandidate(
       width: meta.width,
     };
     cache.setMemoryCover(fileStat, entry, bundledInAsar);
-    if (wasResized && !bundledInAsar && options.coverThumbCacheDir) {
-      await cache.writeDiskThumbnail(options.coverThumbCacheDir, fileStat, buf);
+    if (wasResized && !bundledInAsar && options.coverCacheUserDataDir) {
+      await cache.writeDiskThumbnail(options.coverCacheUserDataDir, fileStat, buf);
     }
     return { ...entry, ...(options.needBuffer ? { buffer: buf } : {}) };
   } catch {
@@ -414,6 +425,10 @@ async function readInlineCloudWebp(
     const memHit = cache.getMemoryCover(fileStat, false);
     if (memHit && memHit.extension === ".webp") return memHit.dataUrl;
     const buffer = await readRegularFileBounded(filePath, MAX_INLINE_COVER_BYTES);
+    const current = await statSafeCoverFile(filePath, MAX_INLINE_COVER_BYTES);
+    if (!current || computeCoverCacheKey(current) !== computeCoverCacheKey(fileStat) || buffer.length !== fileStat.size) {
+      return null;
+    }
     if (buffer.toString("latin1", 0, 4) !== "RIFF" || buffer.toString("latin1", 8, 12) !== "WEBP") return null;
     const image = probeImageBytes(buffer, COVER_PROBE_OPTIONS);
     if (image.extension !== ".webp") return null;
@@ -513,7 +528,7 @@ export interface ResolveProjectCoverOptions {
   skeletonId?: string;
   templateMediaDirs?: readonly string[];
   persistThumbnail?: boolean;
-  coverThumbCacheDir?: string;
+  coverCacheUserDataDir?: string;
   cache?: RecentProjectsCache;
 }
 
@@ -529,9 +544,10 @@ export async function resolveProjectCoverDataUrl(
   }
   const cache = options.cache ?? sharedRecentProjectsCache;
   const persist = options.persistThumbnail !== false;
+  const userDataDir = options.coverCacheUserDataDir;
   const readOpts: Omit<ReadSafeImageOptions, "bundledInAsar"> = {
     cache,
-    ...(options.coverThumbCacheDir ? { coverThumbCacheDir: options.coverThumbCacheDir } : {}),
+    ...(userDataDir && !projectContainsCoverCache(projectDir, userDataDir) ? { coverCacheUserDataDir: userDataDir } : {}),
     needBuffer: persist,
   };
 
@@ -568,10 +584,12 @@ export async function resolveProjectCoverDataUrl(
       for (const extension of PROJECT_COVER_EXTENSIONS) {
         const actual = resolveExistingFilename(assetsListing, stem + extension);
         if (!actual) continue;
-        const found = await readSafeImageCandidate(path.join(assetsDir, actual), readOpts);
+        const found = await readSafeImageCandidate(path.join(assetsDir, actual), {
+          ...readOpts,
+          // Give bundled art priority over a low-resolution engine placeholder.
+          ...(knownTemplateKey && stem === "title-backdrop" ? { minSourceWidth: MIN_CUSTOM_BACKDROP_WIDTH } : {}),
+        });
         if (!found) continue;
-        // Prefer the bundled cover over an engine's low-resolution placeholder.
-        if (knownTemplateKey && stem === "title-backdrop" && found.width < MIN_CUSTOM_BACKDROP_WIDTH) continue;
         if (persist) await persistCoverThumbnail(projectDir, found);
         return found.dataUrl;
       }
@@ -596,11 +614,6 @@ export async function resolveProjectCoverDataUrl(
   return null;
 }
 
-interface InspectProjectDirOptions {
-  includeDiskBytes: boolean;
-  cache: RecentProjectsCache;
-}
-
 interface InspectedProjectRecord {
   summary: ManagedProjectSummary;
   explicitSkeletonId?: string;
@@ -609,7 +622,7 @@ interface InspectedProjectRecord {
 async function inspectProjectDir(
   dir: string,
   isExternal: boolean,
-  options: InspectProjectDirOptions,
+  cache: RecentProjectsCache,
 ): Promise<InspectedProjectRecord | null> {
   const projJsonPath = path.join(dir, ".pressmake", "project.json");
   try {
@@ -635,7 +648,7 @@ async function inspectProjectDir(
       revisionCount: 0,
     };
     try {
-      ledgerStats = await options.cache.readLedgerStatsCached(
+      ledgerStats = cache.readLedgerStatsCached(
         ledgerPath,
         parsed.projectId,
         readLedgerQuickStats,
@@ -644,7 +657,6 @@ async function inspectProjectDir(
       // missing or symlinked ledger -> skip read
     }
     const explicitSkeletonId = typeof parsed.skeletonId === "string" ? parsed.skeletonId.trim() : undefined;
-    const diskBytes = options.includeDiskBytes ? await measureDedupDirBytes(canonicalDir) : undefined;
     return {
       summary: {
         projectId: parsed.projectId,
@@ -659,7 +671,6 @@ async function inspectProjectDir(
           new Date(st.mtimeMs).toISOString(),
         previewRev: ledgerStats.previewRev,
         revisionCount: ledgerStats.revisionCount,
-        ...(diskBytes !== undefined ? { diskBytes } : {}),
         isExternal,
         missing: false,
         coverDataUrl: null,
@@ -678,7 +689,7 @@ export interface ListAllProjectsParams {
   persistCoverThumbnails?: boolean;
   includeDiskBytes?: boolean;
   coverLimit?: number;
-  coverThumbCacheDir?: string;
+  coverCacheUserDataDir?: string;
   cache?: RecentProjectsCache;
 }
 
@@ -690,10 +701,9 @@ export async function listAllProjects(
   const includeDiskBytes = params.includeDiskBytes !== false;
   const persistCoverThumbnails = params.persistCoverThumbnails === true;
   const cache = params.cache ?? sharedRecentProjectsCache;
-  const inspectOpts: InspectProjectDirOptions = { includeDiskBytes, cache };
   const SCAN_CONCURRENCY = 6;
 
-  // 1. Scan all managed projects with bounded concurrency (metadata + optional diskBytes).
+  // 1. Scan managed project metadata with bounded concurrency.
   const managedEntries = await readdir(params.canonicalManagedRoot, { withFileTypes: true }).catch(
     () => [],
   );
@@ -703,7 +713,7 @@ export async function listAllProjects(
   const managedRecords = await runWithConcurrency(
     candidateDirs,
     SCAN_CONCURRENCY,
-    (dir) => inspectProjectDir(dir, false, inspectOpts),
+    (dir) => inspectProjectDir(dir, false, cache),
   );
   for (const record of managedRecords) {
     if (record) {
@@ -725,7 +735,7 @@ export async function listAllProjects(
   const recentResults = await runWithConcurrency(
     pendingRecents,
     SCAN_CONCURRENCY,
-    ({ rec, isExt }) => inspectProjectDir(rec.workspaceDir, isExt, inspectOpts),
+    ({ rec, isExt }) => inspectProjectDir(rec.workspaceDir, isExt, cache),
   );
   for (let i = 0; i < pendingRecents.length; i++) {
     const { rec, key, isExt } = pendingRecents[i]!;
@@ -761,21 +771,33 @@ export async function listAllProjects(
     .sort((a, b) =>
       a.summary.updatedAt < b.summary.updatedAt ? 1 : a.summary.updatedAt > b.summary.updatedAt ? -1 : 0,
     )
-    .slice(0, 64);
+    .slice(0, MAX_RECENT_PROJECTS);
 
   const nonMissing = sorted.filter((record) => !record.summary.missing);
   const coverTargets =
     params.coverLimit !== undefined ? nonMissing.slice(0, Math.max(0, params.coverLimit)) : nonMissing;
 
-  await runWithConcurrency(coverTargets, SCAN_CONCURRENCY, async (record) => {
-    record.summary.coverDataUrl = await resolveProjectCoverDataUrl(record.summary.workspaceDir, {
+  const coverTargetSet = new Set(coverTargets);
+  const userDataDir = params.coverCacheUserDataDir;
+  const cacheIsInsideProject = userDataDir && [...byDir.values()].some(({ summary }) =>
+    !summary.missing && projectContainsCoverCache(summary.workspaceDir, userDataDir),
+  );
+  const projects = await runWithConcurrency(sorted, SCAN_CONCURRENCY, async (record) => {
+    const { summary } = record;
+    if (summary.missing) return summary;
+    const cover = coverTargetSet.has(record) ? resolveProjectCoverDataUrl(summary.workspaceDir, {
       ...(record.explicitSkeletonId ? { skeletonId: record.explicitSkeletonId } : {}),
       ...(params.templateMediaDirs ? { templateMediaDirs: params.templateMediaDirs } : {}),
       persistThumbnail: persistCoverThumbnails,
-      ...(params.coverThumbCacheDir ? { coverThumbCacheDir: params.coverThumbCacheDir } : {}),
+      ...(userDataDir && !cacheIsInsideProject ? { coverCacheUserDataDir: userDataDir } : {}),
       cache,
-    });
+    }) : null;
+    const [coverDataUrl, diskBytes] = await Promise.all([
+      cover,
+      includeDiskBytes ? measureDedupDirBytes(summary.workspaceDir) : undefined,
+    ]);
+    return { ...summary, coverDataUrl, ...(diskBytes !== undefined ? { diskBytes } : {}) };
   });
 
-  return { projects: sorted.map((record) => record.summary), validExternalDirs };
+  return { projects, validExternalDirs };
 }

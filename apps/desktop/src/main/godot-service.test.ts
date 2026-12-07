@@ -1,8 +1,8 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { GodotEnvironmentStatus } from "@pressmake/engine-godot-4";
+import { GODOT_WEB_TEMPLATE_FILES, type GodotEnvironmentStatus } from "@pressmake/engine-godot-4";
 import { DesktopGodotService } from "./godot-service.js";
 
 function makeGodotStatus(executablePath: string, overrides: Partial<GodotEnvironmentStatus> = {}): GodotEnvironmentStatus {
@@ -13,11 +13,16 @@ function makeGodotStatus(executablePath: string, overrides: Partial<GodotEnviron
     version: "4.4.1",
     problem: null,
     webTemplatesInstalled: true,
-    templatesFolder: "/tmp/godot-templates",
     selfContained: false,
     details: "ready",
     ...overrides,
   };
+}
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => { resolve = done; });
+  return { promise, resolve };
 }
 
 describe("DesktopGodotService — probe TTL cache, in-flight coalescing, & invalidation", () => {
@@ -93,9 +98,10 @@ describe("DesktopGodotService — probe TTL cache, in-flight coalescing, & inval
     const slowOld = new Promise<GodotEnvironmentStatus>((resolve) => {
       resolveSlowOld = resolve;
     });
+    const entered = deferred<void>();
     const probeImpl = vi
       .fn<(override?: string) => Promise<GodotEnvironmentStatus>>()
-      .mockReturnValueOnce(slowOld)
+      .mockImplementationOnce(() => { entered.resolve(); return slowOld; })
       .mockResolvedValueOnce(makeGodotStatus("/opt/godot-new"));
 
     const service = new DesktopGodotService(path.join(root, "engine-settings.json"), {
@@ -105,7 +111,7 @@ describe("DesktopGodotService — probe TTL cache, in-flight coalescing, & inval
 
     try {
       const stalePromise = service.probeStatus();
-      await Promise.resolve();
+      await entered.promise;
       await service.saveGodotPath("/opt/godot-new");
       resolveSlowOld(makeGodotStatus("/opt/godot-old"));
       await stalePromise;
@@ -116,5 +122,75 @@ describe("DesktopGodotService — probe TTL cache, in-flight coalescing, & inval
     } finally {
       await service.dispose();
     }
+  });
+
+  it("retries rejected probes and keeps the forced result when an older probe finishes later", async () => {
+    const entered = deferred<void>();
+    const slow = deferred<GodotEnvironmentStatus>();
+    const probeImpl = vi.fn<typeof import("@pressmake/engine-godot-4").probeGodotEnvironment>()
+      .mockRejectedValueOnce(new Error("probe failed"))
+      .mockImplementationOnce(() => { entered.resolve(); return slow.promise; })
+      .mockResolvedValueOnce(makeGodotStatus("forced"));
+    const service = new DesktopGodotService(path.join(root, "engine-settings.json"), { probeImpl });
+    try {
+      await expect(service.probeStatus()).rejects.toThrow("probe failed");
+      const older = service.probeStatus();
+      await entered.promise;
+      await expect(service.probeStatus(undefined, { force: true })).resolves.toMatchObject({ executablePath: "forced" });
+      slow.resolve(makeGodotStatus("older"));
+      await older;
+      await expect(service.probeStatus()).resolves.toMatchObject({ executablePath: "forced" });
+      expect(probeImpl).toHaveBeenCalledTimes(3);
+    } finally {
+      slow.resolve(makeGodotStatus("older"));
+      await service.dispose();
+    }
+  });
+
+  it("invalidates before TTL when template files are removed or restored", async () => {
+    const templatesFolder = path.join(root, "templates");
+    const populate = async () => {
+      await mkdir(templatesFolder, { recursive: true });
+      await Promise.all(GODOT_WEB_TEMPLATE_FILES.map((name) => writeFile(path.join(templatesFolder, name), "fixture")));
+    };
+    await populate();
+    const installed = makeGodotStatus("godot", { templatesFolder });
+    const probeImpl = vi.fn()
+      .mockResolvedValueOnce(installed)
+      .mockResolvedValueOnce({ ...installed, available: false, webTemplatesInstalled: false })
+      .mockResolvedValueOnce(installed);
+    const service = new DesktopGodotService(path.join(root, "engine-settings.json"), { probeImpl, now: () => 0 });
+    try {
+      await expect(service.probeStatus()).resolves.toMatchObject({ webTemplatesInstalled: true });
+      await service.probeStatus();
+      expect(probeImpl).toHaveBeenCalledTimes(1);
+      await rm(templatesFolder, { recursive: true });
+      await expect(service.probeStatus()).resolves.toMatchObject({ webTemplatesInstalled: false });
+      await service.probeStatus();
+      expect(probeImpl).toHaveBeenCalledTimes(2);
+      await populate();
+      await expect(service.probeStatus()).resolves.toMatchObject({ webTemplatesInstalled: true });
+      expect(probeImpl).toHaveBeenCalledTimes(3);
+    } finally {
+      await service.dispose();
+    }
+  });
+
+  it("aborts an outstanding probe at disposal and refuses later probes", async () => {
+    const entered = deferred<AbortSignal>();
+    const slow = deferred<GodotEnvironmentStatus>();
+    const probeImpl = vi.fn((_executable?: string | null, signal?: AbortSignal) => {
+      entered.resolve(signal!);
+      return slow.promise;
+    });
+    const service = new DesktopGodotService(path.join(root, "engine-settings.json"), { probeImpl });
+    const probe = service.probeStatus();
+    const signal = await entered.promise;
+    await service.dispose();
+    expect(signal.aborted).toBe(true);
+    slow.resolve(makeGodotStatus("godot"));
+    await expect(probe).rejects.toThrow("Godot service is shutting down");
+    await expect(service.probeStatus()).rejects.toThrow("Godot service is shutting down");
+    expect(probeImpl).toHaveBeenCalledOnce();
   });
 });

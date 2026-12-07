@@ -256,6 +256,7 @@ export interface DesktopIpcController {
   authorizeProjectDir(dirPath: string): Promise<void>;
   authorizeImportFile(filePath: string): Promise<void>;
   authorizeExportPath(filePath: string): Promise<void>;
+  probeGodotOnStartup(): Promise<void>;
   dispose(): void;
 }
 
@@ -315,7 +316,7 @@ async function readVerifiedProjectMarker(
   }
   let parsed: unknown;
   try {
-    parsed = JSON.parse(await readFile(markerPath, "utf8"));
+    parsed = JSON.parse((await readRegularFileBounded(markerPath, 256 * 1024)).toString("utf8"));
   } catch {
     throw new Error("Target directory has an invalid Press Make project marker (.pressmake/project.json)");
   }
@@ -552,14 +553,13 @@ export function registerDesktopIpc(params: {
     string,
     { requestedKey: string; realPath: string }
   >();
-  const userDataDir =
-    typeof app.getPath === "function"
-      ? app.getPath("userData")
-      : path.dirname(params.managedProjectsRoot);
+  const appUserDataDir = typeof app.getPath === "function" ? app.getPath("userData") : undefined;
+  const userDataDir = appUserDataDir ?? path.dirname(params.managedProjectsRoot);
   const recentStore = new RecentProjectsStore(
     params.recentProjectsFilePath ?? path.join(userDataDir, "recent-projects.json"),
   );
   const enginePluginsStatePath = path.join(userDataDir, "engine-plugins.json");
+  let disposed = false;
   let currentWorkerGeneration = 1;
   let hydratedWorkerGeneration: number | undefined;
   let hydrationInFlight: { generation: number; promise: Promise<EnginePluginsResponse> } | null = null;
@@ -890,13 +890,21 @@ export function registerDesktopIpc(params: {
 
   handle(IPC_CHANNELS.openProject, (_ev, rawReq) => runLifecycleSerialized(async () => {
     const req = OpenProjectRequestSchema.parse(rawReq);
-    const canonicalTarget = await canonicalize(req.projectDir);
+    const targetDir = await canonicalizeRealFs(req.projectDir);
+    const canonicalTarget = normalizePathKey(targetDir);
     const canonicalManagedRoot = await getCanonicalManagedRoot();
     if (
       !authorizedProjectDirs.has(canonicalTarget) &&
       !isInsideCanonicalDir(canonicalManagedRoot, canonicalTarget)
     ) {
-      throw new Error("Project directory was not authorized via native picker");
+      // Cached rail entries can be clicked before the full listing registers external paths.
+      const recent = (await recentStore.readEntries()).find(
+        (entry) => normalizePathKey(entry.workspaceDir) === canonicalTarget,
+      );
+      const marker = recent ? await readVerifiedProjectMarker(targetDir).catch(() => null) : null;
+      if (!recent || marker?.projectId !== recent.projectId) {
+        throw new Error("Project directory was not authorized via native picker");
+      }
     }
     return switchProject(() => params.worker.call<StudioProjectSnapshot>("openProject", req));
   }));
@@ -2321,7 +2329,7 @@ export function registerDesktopIpc(params: {
       includeDiskBytes,
       ...(coverLimit !== undefined ? { coverLimit } : {}),
       persistCoverThumbnails: false,
-      coverThumbCacheDir: path.join(userDataDir, "cover-thumb-cache"),
+      ...(appUserDataDir ? { coverCacheUserDataDir: appUserDataDir } : {}),
     });
     for (const dir of validExternalDirs) {
       const canonicalDir = await canonicalize(dir).catch(() => normalizePathKey(dir));
@@ -2698,8 +2706,10 @@ export function registerDesktopIpc(params: {
     };
   });
 
-  handle(IPC_CHANNELS.probeGodotStatus, async (_ev, rawReq) => {
-    const generation = ++godotStatusGeneration;
+  const probeConfiguredGodot = async (
+    parsed: ReturnType<typeof ProbeGodotRequestSchema.parse>,
+    generation: number,
+  ) => {
     if (!params.godotService) {
       return {
         generation,
@@ -2712,13 +2722,13 @@ export function registerDesktopIpc(params: {
         details: "Godot 服务未启用",
       };
     }
-    const parsed = ProbeGodotRequestSchema.parse(rawReq);
     const configGeneration = godotConfigGeneration;
     const status = await params.godotService.probeStatus(
       parsed?.godotPath,
       parsed?.force ? { force: true } : undefined,
     );
     if (
+      !disposed && !params.mainWindow.isDestroyed() &&
       configGeneration === godotConfigGeneration &&
       generation === godotStatusGeneration &&
       parsed?.godotPath === undefined &&
@@ -2732,7 +2742,11 @@ export function registerDesktopIpc(params: {
         .catch(() => {});
     }
     return { ...status, generation };
-  });
+  };
+
+  handle(IPC_CHANNELS.probeGodotStatus, (_ev, rawReq) =>
+    probeConfiguredGodot(ProbeGodotRequestSchema.parse(rawReq), ++godotStatusGeneration),
+  );
 
   handle(IPC_CHANNELS.saveGodotPath, async (_ev, rawReq) => {
     if (!params.godotService) throw new Error("Godot service is unavailable");
@@ -2741,7 +2755,7 @@ export function registerDesktopIpc(params: {
     const configGeneration = ++godotConfigGeneration;
     const saved = await params.godotService.saveGodotPath(req.godotPath);
     const status = await params.godotService.probeStatus(saved);
-    if (configGeneration === godotConfigGeneration) {
+    if (!disposed && !params.mainWindow.isDestroyed() && configGeneration === godotConfigGeneration) {
       await params.worker.call("setGodotPath", {
         godotPath: status.executablePath ?? saved,
         ...(status.templatesFolder ? { templatesFolder: status.templatesFolder } : {}),
@@ -3294,7 +3308,13 @@ export function registerDesktopIpc(params: {
     authorizeExportPath: async (filePath) => {
       authorizeExport(filePath, await canonicalizeRealFs(filePath), "any");
     },
+    probeGodotOnStartup: async () => {
+      if (disposed || params.mainWindow.isDestroyed()) return;
+      await probeConfiguredGodot(undefined, godotStatusGeneration);
+    },
     dispose: () => {
+      if (disposed) return;
+      disposed = true;
       stopActiveStageCapture();
       cloudIpc.dispose();
       void revokeActiveGameServices();

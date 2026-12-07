@@ -360,16 +360,54 @@ it("returns probe and save generations so a stale probe cannot overwrite the wor
     isPackaged: false,
   });
   try {
+    const startup = controller.probeGodotOnStartup();
     const probing = invoke(IPC_CHANNELS.probeGodotStatus);
     await probeEntered.promise;
     const saved = await invoke(IPC_CHANNELS.saveGodotPath, { godotPath: newPath });
     expect(saved).toMatchObject({ generation: 2, configuredPath: newPath });
     releaseProbe.release();
+    await startup;
     expect(await probing).toMatchObject({ generation: 1, configuredPath: oldPath });
     expect(call.mock.calls).toEqual([["setGodotPath", { godotPath: newPath }]]);
   } finally {
     releaseProbe.release();
     controller.dispose();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+it.each(["disposed", "closed"] as const)("ignores a deferred Godot startup result after the window is %s", async (reason) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "pressmake-godot-shutdown-"));
+  const entered = gate();
+  const pending = gate();
+  const service = new DesktopGodotService(path.join(root, "godot.json"));
+  vi.spyOn(service, "probeStatus").mockImplementation(async () => {
+    entered.release();
+    await pending.promise;
+    return godotStatus(path.join(root, "godot"));
+  });
+  let destroyed = false;
+  const call = vi.fn(async () => ({}));
+  const controller = registerDesktopIpc({
+    mainWindow: { isDestroyed: () => destroyed } as unknown as BrowserWindow,
+    worker: { call, onEvent: () => () => {} } as unknown as StudioWorkerBridge,
+    secretStore: new InMemorySecretStore(),
+    managedProjectsRoot: root,
+    godotService: service,
+    isPackaged: false,
+  });
+  try {
+    const startup = controller.probeGodotOnStartup();
+    await entered.promise;
+    if (reason === "disposed") controller.dispose();
+    else destroyed = true;
+    pending.release();
+    await startup;
+    expect(call).not.toHaveBeenCalled();
+  } finally {
+    pending.release();
+    controller.dispose();
+    await service.dispose();
     await rm(root, { recursive: true, force: true });
   }
 });
@@ -2712,6 +2750,52 @@ it("supports listManagedProjects fast rail mode vs default full mode over IPC", 
   } finally {
     controller.dispose();
     getAppPathMock.mockReset();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+it("opens a previously chosen external project before listing projects and checks its saved identity", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "pressmake-ipc-cached-project-"));
+  const recentPath = path.join(root, "recent.json");
+  const recentStore = new RecentProjectsStore(recentPath);
+  const external = await realpath(root);
+  const dir = path.join(external, "external-project");
+  const other = path.join(external, "other-project");
+  for (const projectDir of [dir, other]) {
+    await mkdir(path.join(projectDir, ".pressmake"), { recursive: true });
+    await writeFile(path.join(projectDir, ".pressmake", "project.json"), JSON.stringify({ projectId: "on-disk" }));
+  }
+  const recent = {
+    projectId: "on-disk", name: "External", engineId: "phaser-2d", skeletonId: "blank",
+    workspaceDir: dir, updatedAt: "2026-12-08T00:00:00Z",
+  };
+  await recentStore.record({ ...recent, projectId: "replaced" });
+
+  const frame = { url: WORKBENCH_ORIGIN + "/index.html" };
+  const sender = { mainFrame: frame, isDestroyed: () => false };
+  const open = (projectDir: string) =>
+    handlers.get(IPC_CHANNELS.openProject)!({ sender, senderFrame: frame }, { projectDir });
+  const workerCall = vi.fn(async () => ({ workspaceDir: dir, project: recent }));
+  const record = vi.spyOn(RecentProjectsStore.prototype, "record");
+  const controller = registerDesktopIpc({
+    mainWindow: { isDestroyed: () => false, webContents: sender } as unknown as BrowserWindow,
+    worker: { call: workerCall, onEvent: () => () => {} } as unknown as StudioWorkerBridge,
+    secretStore: new InMemorySecretStore(),
+    managedProjectsRoot: path.join(root, "managed"),
+    recentProjectsFilePath: recentPath,
+    isPackaged: false,
+  });
+  try {
+    await expect(open(dir)).rejects.toThrow(/not authorized/);
+    await expect(open(other)).rejects.toThrow(/not authorized/);
+    expect(workerCall).not.toHaveBeenCalled();
+    await recentStore.record(recent);
+    await expect(open(dir)).resolves.toMatchObject({ workspaceDir: dir });
+    expect(workerCall).toHaveBeenCalledWith("openProject", { projectDir: dir, autoBootstrapV1: false });
+  } finally {
+    controller.dispose();
+    await Promise.allSettled(record.mock.results.map((result) => result.value));
+    record.mockRestore();
     await rm(root, { recursive: true, force: true });
   }
 });

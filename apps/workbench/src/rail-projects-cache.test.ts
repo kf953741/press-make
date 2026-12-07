@@ -226,6 +226,20 @@ describe("rail-projects-cache & non-blocking workbench startup hydration", () =>
     expect(readCachedRailProjects(storage)).toEqual([]);
     storage.setItem(RAIL_PROJECTS_CACHE_KEY, JSON.stringify({ version: 99, entries: [] }));
     expect(readCachedRailProjects(storage)).toEqual([]);
+    const good = parsed.entries[0]!;
+    storage.setItem(RAIL_PROJECTS_CACHE_KEY, JSON.stringify({ version: 1, entries: [
+      { ...good, workspaceDir: "../external" },
+      { ...good, workspaceDir: "C:\\folder\\..\\external" },
+      { ...good, workspaceDir: "//network/share" },
+      { ...good, workspaceDir: "/tmp/bad-date", updatedAt: "yesterday" },
+      { ...good, workspaceDir: "/tmp/bad-revision", previewRev: 1.5 },
+      { ...good, workspaceDir: "C:\\Games\\Press Make", coverDataUrl: "data:image/png;base64,X" },
+    ] }));
+    expect(readCachedRailProjects(storage)).toMatchObject([
+      { workspaceDir: "C:\\Games\\Press Make", coverDataUrl: null },
+    ]);
+    storage.setItem(RAIL_PROJECTS_CACHE_KEY, JSON.stringify({ version: 1, entries: [good], padding: "游戏".repeat(1400) }));
+    expect(readCachedRailProjects(storage)).toEqual([]);
 
     // Restricted throwing storage degrades silently without throwing.
     const throwingStorage = {
@@ -238,7 +252,7 @@ describe("rail-projects-cache & non-blocking workbench startup hydration", () =>
     expect(() => clearCachedRailProjects(throwingStorage)).not.toThrow();
   });
 
-  it("hydrates rail & welcome recents synchronously from cache, reconciles with fast rail IPC, and refreshes full mode on Projects Hub open", async () => {
+  it("opens a cached project during startup and preserves full Hub results across overlapping refreshes", async () => {
     const storage = new MemoryStorage();
     const restoreDom = installFakeDom(storage);
     try {
@@ -259,6 +273,12 @@ describe("rail-projects-cache & non-blocking workbench startup hydration", () =>
       const liveRailPromise = new Promise<ManagedProjectSummary[]>((resolve) => {
         resolveLiveRail = resolve;
       });
+      let resolveOlderFull!: (items: ManagedProjectSummary[]) => void;
+      const olderFull = new Promise<ManagedProjectSummary[]>((resolve) => { resolveOlderFull = resolve; });
+      const fullProjects = [
+        makeSummary(0, { name: "Live Project 0", diskBytes: 12345 }),
+        ...Array.from({ length: 8 }, (_, index) => makeSummary(index + 2)),
+      ];
       const listManagedProjects = vi
         .fn()
         .mockReturnValueOnce(liveRailPromise)
@@ -267,11 +287,8 @@ describe("rail-projects-cache & non-blocking workbench startup hydration", () =>
           makeSummary(0, { name: "Live Project 0", diskBytes: undefined }),
           makeSummary(2, { name: "Live Project 2", diskBytes: undefined }),
         ])
-        // `openProjectsHub` triggers a full refresh with `includeDiskBytes: true`:
-        .mockResolvedValueOnce([
-          makeSummary(0, { name: "Live Project 0", diskBytes: 12345 }),
-          makeSummary(2, { name: "Live Project 2", diskBytes: 67890 }),
-        ])
+        .mockReturnValueOnce(olderFull)
+        .mockResolvedValueOnce(fullProjects)
         // Final empty live response reconciles & clears cache:
         .mockResolvedValueOnce([]);
       const openProject = vi.fn(async () => ({
@@ -368,7 +385,7 @@ describe("rail-projects-cache & non-blocking workbench startup hydration", () =>
       expect(welcomeRecentsList.children).toHaveLength(2);
       expect(listManagedProjects).not.toHaveBeenCalled();
 
-      // 2. Start fast rail refresh and click a cached project before live IPC resolves -> waits for live IPC first!
+      // The cached button opens immediately, even with the startup reply still pending.
       const refreshPromise = workspace.refreshManagedProjects({ mode: "rail" });
       expect(listManagedProjects).toHaveBeenCalledWith({
         mode: "rail",
@@ -376,20 +393,13 @@ describe("rail-projects-cache & non-blocking workbench startup hydration", () =>
         coverLimit: 8,
       });
       const clickOpenPromise = workspace.openProjectByPath(cachedSeed[0]!.workspaceDir);
-      await Promise.resolve();
-      expect(openProject).not.toHaveBeenCalled();
-
-      resolveLiveRail([
-        makeSummary(0, { name: "Live Project 0", diskBytes: undefined }),
-        makeSummary(2, { name: "Live Project 2", diskBytes: undefined }),
-      ]);
-      await refreshPromise;
-      await clickOpenPromise;
       expect(openProject).toHaveBeenCalledWith({
         projectDir: cachedSeed[0]!.workspaceDir,
         autoBootstrapV1: false,
       });
+      await clickOpenPromise;
       expect(state.project.managedProjects.map((p) => p.name)).toEqual(["Live Project 0", "Live Project 2"]);
+      expect(readCachedRailProjects(storage).some((project) => project.projectId === "proj-1")).toBe(false);
 
       // 3. Opening Projects Hub immediately renders existing metadata and fires full mode with includeDiskBytes: true.
       workspace.openProjectsHub();
@@ -398,9 +408,17 @@ describe("rail-projects-cache & non-blocking workbench startup hydration", () =>
         mode: "full",
         includeDiskBytes: true,
       });
-      await new Promise((r) => setTimeout(r, 0));
+      await workspace.refreshManagedProjects({ mode: "rail" });
+      expect(listManagedProjects).toHaveBeenLastCalledWith({ mode: "full", includeDiskBytes: true });
       expect(state.project.managedProjects[0]?.diskBytes).toBe(12345);
       expect(hubModalSub.textContent).not.toContain("统计中…");
+      expect(state.project.managedProjects[8]?.coverDataUrl).toBe(fullProjects[8]?.coverDataUrl);
+
+      // Neither a stale full snapshot nor the original startup rail may replace the new Hub data.
+      resolveOlderFull([]);
+      resolveLiveRail([makeSummary(1, { diskBytes: undefined })]);
+      await refreshPromise;
+      expect(state.project.managedProjects).toEqual(fullProjects);
 
       // 4. Live empty response reconciles UI and clears localStorage cache.
       projectsHubModal.classList.remove("open");
@@ -408,6 +426,7 @@ describe("rail-projects-cache & non-blocking workbench startup hydration", () =>
       expect(state.project.managedProjects).toEqual([]);
       expect(railProjects.children).toHaveLength(0);
       expect(welcomeRecents.classList.contains("hidden")).toBe(true);
+      expect(welcomeRecentsList.children).toHaveLength(0);
       expect(storage.getItem(RAIL_PROJECTS_CACHE_KEY)).toBeNull();
     } finally {
       restoreDom();
@@ -464,7 +483,7 @@ describe("rail-projects-cache & non-blocking workbench startup hydration", () =>
     });
     // Onboarding probe ran asynchronously in background because AI was not ready, without blocking startup!
     expect(refreshOnboardingCapabilities).toHaveBeenCalledTimes(1);
-    expect(events.indexOf("projects:start")).toBeGreaterThan(-1);
+    expect(events.indexOf("projects:start")).toBeLessThan(events.indexOf("onboarding:start"));
   });
 
   it("skips startup onboarding probe completely when AI is already ready", async () => {
@@ -485,5 +504,24 @@ describe("rail-projects-cache & non-blocking workbench startup hydration", () =>
 
     expect(refreshManagedProjects).toHaveBeenCalledTimes(1);
     expect(refreshOnboardingCapabilities).not.toHaveBeenCalled();
+  });
+
+  it("still starts background onboarding when AI configuration or plugin discovery fails", async () => {
+    const refreshOnboardingCapabilities = vi.fn().mockRejectedValue(new Error("probe failed"));
+    const refreshManagedProjects = vi.fn(async () => {});
+    const failure = async () => { throw new Error("bridge unavailable"); };
+    await expect(runWorkbenchStartupHydration({
+      hydrateRailFromCache: () => false,
+      applyTheme: async () => {},
+      getDesktopInfo: async () => null,
+      refreshAiConfiguration: failure,
+      isAiReady: () => false,
+      refreshOnboardingCapabilities,
+      refreshEnginePlugins: failure,
+      listEngineCatalog: async () => [],
+      refreshManagedProjects,
+    })).resolves.toMatchObject({ engineCatalog: [] });
+    expect(refreshManagedProjects).toHaveBeenCalledOnce();
+    expect(refreshOnboardingCapabilities).toHaveBeenCalledOnce();
   });
 });

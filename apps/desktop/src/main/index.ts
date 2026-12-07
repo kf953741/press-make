@@ -2615,23 +2615,7 @@ async function bootstrapDesktopApp(): Promise<void> {
   await win.loadURL(`${WORKBENCH_ORIGIN}/index.html`);
 
   if (!IS_SMOKE_TEST && !IS_GPU_PROBE_SMOKE) {
-    // Run Godot environment probe asynchronously after window load so startup is never blocked.
-    void godotService
-      .probeStatus()
-      .then(async (status) => {
-        if (win.isDestroyed()) return;
-        const currentSaved = await godotService.getSavedGodotPath();
-        if (currentSaved !== savedGodotPath) return;
-        if (status.found && status.executablePath) {
-          await worker
-            .call("setGodotPath", {
-              godotPath: status.executablePath,
-              ...(status.templatesFolder ? { templatesFolder: status.templatesFolder } : {}),
-            })
-            .catch(() => {});
-        }
-      })
-      .catch(() => {});
+    void ipcController.probeGodotOnStartup().catch(() => {});
   }
 
   if (!IS_SMOKE_TEST && !IS_GPU_PROBE_SMOKE) {

@@ -1134,14 +1134,19 @@ function startWorkbench(): void {
       }
 
       projectState.engineCatalog = engineCatalog;
-      const existing = await projects.refreshSnapshot();
+      const existing = projectState.snapshot
+        ? null
+        : await projects.refreshSnapshot(undefined, { skipWhileSwitching: true });
       settings.syncGodotPluginVisibility();
       projects.updateWelcomeTemplateCount();
       projects.renderWelcomeRemixGallery();
-      if (existing) {
+      const isStartupProjectCurrent = () => Boolean(existing && !projectState.projectSwitching &&
+        projectState.snapshot?.projectSessionId === existing.projectSessionId);
+      if (existing && isStartupProjectCurrent()) {
         projects.renderRail();
         preview.applyStageAspectForSkeleton(existing.project.skeletonId);
         await stream.refreshChatHistory(existing);
+        if (!isStartupProjectCurrent()) return;
         tuning.syncDraftFromSnapshot();
         tuning.renderTuningPanel();
         assets.renderAssetsPanel();
@@ -1154,12 +1159,14 @@ function startWorkbench(): void {
           projects.closeWelcome();
           if (existing.project.engineId === "godot-4") {
             await settings.refreshGodotStatus();
+            if (!isStartupProjectCurrent()) return;
           }
           updateStatusChrome();
           settings.renderGodotUi();
         } else if (existing.project.engineId === "godot-4" && existing.pointers.previewRev === null) {
           projects.closeWelcome();
           await settings.refreshGodotStatus();
+          if (!isStartupProjectCurrent()) return;
           updateStatusChrome();
           settings.renderGodotUi();
         } else {
@@ -1585,7 +1592,7 @@ function startWorkbench(): void {
     turns.bindEvents();
   }
 
-  void init();
+  void init().catch((error) => { console.error("Workbench initialization failed", error); });
 }
 
 if (typeof window !== "undefined" && typeof document !== "undefined") {

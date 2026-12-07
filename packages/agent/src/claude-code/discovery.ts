@@ -12,6 +12,8 @@ import {
 import { augmentPosixCodexPath, resolveHealthyTempDir } from "../codex/discovery.js";
 
 const execFileAsync = promisify(execFile);
+const WINDOWS_CLAUDE_SUFFIXES = [".exe", ".cmd", ".bat"] as const;
+const CLAUDE_PROBE_PATH_ENV = "PRESSMAKE_CLAUDE_PROBE_PATH";
 
 export type ClaudeCodeBinarySource = "manual" | "path" | "login-shell" | "common";
 
@@ -116,7 +118,7 @@ export function buildClaudeCodeChildEnv(
 export type ClaudeExecFileFn = (
   file: string,
   args: readonly string[],
-  options: { env: Record<string, string>; timeout: number; windowsHide: boolean },
+  options: { env: Record<string, string>; timeout: number; windowsHide: boolean; windowsVerbatimArguments?: boolean },
 ) => Promise<{ stdout: string; stderr: string }>;
 
 const defaultExecFile: ClaudeExecFileFn = async (file, args, options) => {
@@ -124,6 +126,7 @@ const defaultExecFile: ClaudeExecFileFn = async (file, args, options) => {
     env: options.env,
     timeout: options.timeout,
     windowsHide: options.windowsHide,
+    windowsVerbatimArguments: options.windowsVerbatimArguments ?? false,
     maxBuffer: 1024 * 1024,
   });
   return {
@@ -146,15 +149,42 @@ export function buildClaudeExecSpec(
   return { command: binaryPath, args: [...cliArgs] };
 }
 
-async function defaultIsExecutableFile(filePath: string): Promise<boolean> {
+async function defaultIsExecutableFile(filePath: string, platform: NodeJS.Platform): Promise<boolean> {
   try {
     const st = await stat(filePath);
     if (!st.isFile()) return false;
-    await access(filePath, process.platform === "win32" ? fsConstants.F_OK : fsConstants.X_OK);
+    await access(filePath, platform === "win32" ? fsConstants.F_OK : fsConstants.X_OK);
     return true;
   } catch {
     return false;
   }
+}
+
+function readWindowsEnv(env: NodeJS.ProcessEnv, name: string): string | undefined {
+  return env[name] ?? Object.entries(env).find(([key]) => key.toUpperCase() === name)?.[1];
+}
+
+type ClaudeAuthProbeArgs = readonly ["auth", "status"] | readonly ["auth", "status", "--json"];
+
+function execClaudeProbe(
+  binaryPath: string,
+  args: readonly ["--version"] | ClaudeAuthProbeArgs,
+  env: Record<string, string>,
+  execFn: ClaudeExecFileFn,
+  platform: NodeJS.Platform,
+): Promise<{ stdout: string; stderr: string }> {
+  const options = { env, timeout: 5_000, windowsHide: true };
+  if (platform !== "win32" || !/\.(?:cmd|bat)$/i.test(binaryPath)) {
+    return execFn(binaryPath, args, options);
+  }
+  if (/["\x00-\x1f]/.test(binaryPath)) throw new Error("Invalid Windows CLI path");
+  const cmd = readWindowsEnv(env, "COMSPEC") || process.env.COMSPEC || "cmd.exe";
+  // cmd.exe removes the outer quotes. Expand the script path once inside the inner quotes.
+  return execFn(cmd, ["/d", "/s", "/v:off", "/c", `""%${CLAUDE_PROBE_PATH_ENV}%" ${args.join(" ")}"`], {
+    ...options,
+    env: { ...env, [CLAUDE_PROBE_PATH_ENV]: binaryPath },
+    windowsVerbatimArguments: true,
+  });
 }
 
 async function resolveFromLoginShell(
@@ -164,7 +194,7 @@ async function resolveFromLoginShell(
 ): Promise<string[]> {
   try {
     if (platform === "win32") {
-      const { stdout } = await execFn("where", ["claude"], {
+      const { stdout } = await execFn("where.exe", ["claude"], {
         env,
         timeout: 4_000,
         windowsHide: true,
@@ -172,12 +202,12 @@ async function resolveFromLoginShell(
       return stdout
         .split(/\r?\n/)
         .map((line) => line.trim())
-        .filter((line) => line.length > 0 && !/INFO:/i.test(line));
+        .filter((line) => path.win32.isAbsolute(line) && /\.(?:exe|cmd|bat)$/i.test(line));
     }
     const candidateShells = Array.from(
       new Set(
         [
-          env.SHELL && path.isAbsolute(env.SHELL) ? env.SHELL : undefined,
+          env.SHELL && path.posix.isAbsolute(env.SHELL) ? env.SHELL : undefined,
           platform === "darwin" ? "/bin/zsh" : "/bin/bash",
           "/bin/sh",
         ].filter((s): s is string => Boolean(s)),
@@ -193,7 +223,7 @@ async function resolveFromLoginShell(
         const lines = stdout
           .split(/\r?\n/)
           .map((l) => l.trim())
-          .filter((l) => l.length > 0 && path.isAbsolute(l));
+        .filter((l) => path.posix.isAbsolute(l));
         if (lines.length > 0) {
           return [lines[lines.length - 1]!];
         }
@@ -214,13 +244,8 @@ export async function probeClaudeCodeVersion(
 ): Promise<string | null> {
   const execFn = opts?.execFileImpl ?? defaultExecFile;
   const platform = opts?.platform ?? process.platform;
-  const spec = buildClaudeExecSpec(binaryPath, ["--version"], platform);
   try {
-    const { stdout, stderr } = await execFn(spec.command, spec.args, {
-      env,
-      timeout: 5_000,
-      windowsHide: true,
-    });
+    const { stdout, stderr } = await execClaudeProbe(binaryPath, ["--version"], env, execFn, platform);
     const combined = `${stdout}\n${stderr}`;
     const match = /(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)/.exec(combined);
     return match ? match[1]! : combined.trim().slice(0, 64) || null;
@@ -329,14 +354,9 @@ export async function probeClaudeCodeAuthStatus(
   const execFn = opts?.execFileImpl ?? defaultExecFile;
   const platform = opts?.platform ?? process.platform;
 
-  const tryCmd = async (cliArgs: string[]): Promise<{ ok: boolean; stdout: string; stderr: string }> => {
-    const spec = buildClaudeExecSpec(binaryPath, cliArgs, platform);
+  const tryCmd = async (cliArgs: ClaudeAuthProbeArgs): Promise<{ ok: boolean; stdout: string; stderr: string }> => {
     try {
-      const res = await execFn(spec.command, spec.args, {
-        env,
-        timeout: 5_000,
-        windowsHide: true,
-      });
+      const res = await execClaudeProbe(binaryPath, cliArgs, env, execFn, platform);
       return { ok: true, stdout: res.stdout, stderr: res.stderr };
     } catch (err) {
       const e = err as { stdout?: unknown; stderr?: unknown };
@@ -396,6 +416,7 @@ export async function probeClaudeCodeAuthStatus(
 export interface ResolveClaudeCodeOptions {
   overridePath?: string;
   env?: Record<string, string>;
+  searchPath?: string;
   platform?: NodeJS.Platform;
   execFileImpl?: ClaudeExecFileFn;
   isExecutableImpl?: (filePath: string) => Promise<boolean>;
@@ -408,7 +429,7 @@ export async function resolveClaudeCodeBinary(
   const platform = opts?.platform ?? process.platform;
   const env = opts?.env ?? buildClaudeCodeChildEnv(process.env, { platform });
   const execFn = opts?.execFileImpl ?? defaultExecFile;
-  const isExec = opts?.isExecutableImpl ?? defaultIsExecutableFile;
+  const isExec = opts?.isExecutableImpl ?? ((p: string) => defaultIsExecutableFile(p, platform));
   const resolveReal = opts?.realpathImpl ?? ((p: string) => realpath(p).catch(() => p));
 
   if (opts?.overridePath && opts.overridePath.trim()) {
@@ -420,18 +441,18 @@ export async function resolveClaudeCodeBinary(
   }
 
   const home = env.HOME || env.USERPROFILE || os.homedir();
-  const pathSep = platform === "win32" ? ";" : ":";
-  const joinPath = platform === "win32" ? path.win32.join : path.posix.join;
-  const seenRealPaths = new Set<string>();
+  const pathApi = platform === "win32" ? path.win32 : path.posix;
+  const joinPath = pathApi.join;
+  const checkedPaths = new Set<string>();
 
   const tryCandidates = async (
     candidates: ReadonlyArray<{ path: string; source: ClaudeCodeBinarySource }>,
   ): Promise<ResolvedClaudeCodeBinary | null> => {
     for (const cand of candidates) {
+      if (checkedPaths.has(cand.path)) continue;
+      checkedPaths.add(cand.path);
       if (!(await isExec(cand.path))) continue;
       const real = await resolveReal(cand.path);
-      if (seenRealPaths.has(real)) continue;
-      seenRealPaths.add(real);
       const version = await probeClaudeCodeVersion(cand.path, env, { execFileImpl: execFn, platform });
       return { path: cand.path, realPath: real, source: cand.source, version };
     }
@@ -440,13 +461,15 @@ export async function resolveClaudeCodeBinary(
 
   // 1. PATH — check directly first so we avoid spawning a login shell when `claude` is already on PATH.
   const pathCandidates: Array<{ path: string; source: ClaudeCodeBinarySource }> = [];
-  const pathEntries = (env.PATH || "").split(pathSep).filter(Boolean);
-  for (const dir of pathEntries) {
+  const sourceEnv = opts?.env ?? process.env;
+  const searchPath = opts?.searchPath ?? (platform === "win32" ? readWindowsEnv(sourceEnv, "PATH") : sourceEnv.PATH);
+  for (const entry of (searchPath ?? "").split(pathApi.delimiter)) {
+    const dir = platform === "win32" ? entry.trim().replace(/^"(.*)"$/, "$1") : entry;
+    if (!dir) continue;
     if (platform === "win32") {
-      pathCandidates.push(
-        { path: joinPath(dir, "claude.exe"), source: "path" },
-        { path: joinPath(dir, "claude.cmd"), source: "path" },
-      );
+      for (const suffix of WINDOWS_CLAUDE_SUFFIXES) {
+        pathCandidates.push({ path: joinPath(dir, `claude${suffix}`), source: "path" });
+      }
     } else {
       pathCandidates.push({ path: joinPath(dir, "claude"), source: "path" });
     }
@@ -480,6 +503,9 @@ export async function resolveClaudeCodeBinary(
       { path: joinPath(home, ".npm-global", "bin", "claude"), source: "common" },
       { path: joinPath(home, ".npm-global", "claude"), source: "common" },
     );
+    for (const dir of (env.PATH ?? "").split(pathApi.delimiter).filter(Boolean)) {
+      commonCandidates.push({ path: joinPath(dir, "claude"), source: "common" });
+    }
   }
 
   return tryCandidates(commonCandidates);
@@ -507,6 +533,7 @@ export async function probeClaudeCodeStatus(
   const resolved = await resolveClaudeCodeBinary({
     ...(opts?.binaryPath ? { overridePath: opts.binaryPath } : {}),
     env,
+    ...(!opts?.env && platform !== "win32" ? { searchPath: process.env.PATH ?? "" } : {}),
     platform,
     ...(opts?.execFileImpl ? { execFileImpl: opts.execFileImpl } : {}),
     ...(opts?.isExecutableImpl ? { isExecutableImpl: opts.isExecutableImpl } : {}),

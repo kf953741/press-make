@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { LocalLedger, encodePngRgba } from "@pressmake/core";
-import { RecentProjectsCache } from "./recent-projects-cache.js";
+import { computeCoverDiskHash, RecentProjectsCache } from "./recent-projects-cache.js";
 import {
   RecentProjectsStore,
   listAllProjects,
@@ -73,13 +73,15 @@ async function createManagedFixtureProject(
 describe("recent-projects-cache — fast rail mode, thumbnail/ledger caches, & symlink safety", () => {
   let root: string;
   let managedRoot: string;
+  let userDataDir: string;
   let thumbCacheDir: string;
   let mediaDir: string;
 
   beforeEach(async () => {
     root = await mkdtemp(path.join(os.tmpdir(), "pressmake-recent-cache-"));
     managedRoot = path.join(root, "managed");
-    thumbCacheDir = path.join(root, "userData", "cover-thumb-cache");
+    userDataDir = path.join(root, "userData");
+    thumbCacheDir = path.join(userDataDir, "cover-thumb-cache");
     mediaDir = path.join(root, "media");
     await mkdir(managedRoot, { recursive: true });
     await mkdir(mediaDir, { recursive: true });
@@ -117,7 +119,7 @@ describe("recent-projects-cache — fast rail mode, thumbnail/ledger caches, & s
       templateMediaDirs: [mediaDir],
       includeDiskBytes: false,
       coverLimit: 4,
-      coverThumbCacheDir: thumbCacheDir,
+      coverCacheUserDataDir: userDataDir,
       cache,
     });
     expect(rail.projects).toHaveLength(12);
@@ -142,7 +144,7 @@ describe("recent-projects-cache — fast rail mode, thumbnail/ledger caches, & s
       canonicalManagedRoot: managedRoot,
       recentStore,
       templateMediaDirs: [mediaDir],
-      coverThumbCacheDir: thumbCacheDir,
+      coverCacheUserDataDir: userDataDir,
       cache,
     });
     expect(full.projects).toHaveLength(12);
@@ -150,6 +152,26 @@ describe("recent-projects-cache — fast rail mode, thumbnail/ledger caches, & s
       expect(proj.diskBytes).toBeGreaterThanOrEqual(4096);
       expect(proj.coverDataUrl).toMatch(/^data:image\/png;base64,/);
     }
+  });
+
+  it("counts eligible project files beyond the former scan limit only in full mode", async () => {
+    const dir = await createManagedFixtureProject(managedRoot, "many-files", {
+      projectId: "many-files", name: "Many files", updatedAt: "2026-12-08T00:00:00Z",
+    });
+    const assets = path.join(dir, "assets");
+    await mkdir(assets);
+    const fileCount = 2501;
+    for (let offset = 0; offset < fileCount; offset += 32) {
+      await Promise.all(Array.from({ length: Math.min(32, fileCount - offset) }, (_, index) =>
+        writeFile(path.join(assets, `${offset + index}.bin`), "x"),
+      ));
+    }
+    const projectJson = await stat(path.join(dir, ".pressmake", "project.json"));
+    const params = { canonicalManagedRoot: managedRoot, recentStore: new RecentProjectsStore(path.join(root, "recent.json")) };
+    const rail = await listAllProjects({ ...params, includeDiskBytes: false, coverLimit: 0 });
+    expect(rail.projects[0]?.diskBytes).toBeUndefined();
+    const full = await listAllProjects({ ...params, includeDiskBytes: true });
+    expect(full.projects[0]?.diskBytes).toBe(projectJson.size + fileCount);
   });
 
   it("caches oversized resized thumbnails in memory & userData disk cache, invalidates on mtime change, prunes bounded disk cache, and degrades gracefully on unwritable cache dir", async () => {
@@ -165,7 +187,7 @@ describe("recent-projects-cache — fast rail mode, thumbnail/ledger caches, & s
     const writeSpy1 = vi.spyOn(cache1, "writeDiskThumbnail");
     const url1 = await resolveProjectCoverDataUrl(projectDir, {
       persistThumbnail: false,
-      coverThumbCacheDir: thumbCacheDir,
+      coverCacheUserDataDir: userDataDir,
       cache: cache1,
     });
     expect(url1).toMatch(/^data:image\/png;base64,/);
@@ -179,7 +201,7 @@ describe("recent-projects-cache — fast rail mode, thumbnail/ledger caches, & s
     const readDiskSpy1 = vi.spyOn(cache1, "readDiskThumbnail");
     const url2 = await resolveProjectCoverDataUrl(projectDir, {
       persistThumbnail: false,
-      coverThumbCacheDir: thumbCacheDir,
+      coverCacheUserDataDir: userDataDir,
       cache: cache1,
     });
     expect(url2).toBe(url1);
@@ -191,7 +213,7 @@ describe("recent-projects-cache — fast rail mode, thumbnail/ledger caches, & s
     const writeSpy2 = vi.spyOn(cache2, "writeDiskThumbnail");
     const url3 = await resolveProjectCoverDataUrl(projectDir, {
       persistThumbnail: false,
-      coverThumbCacheDir: thumbCacheDir,
+      coverCacheUserDataDir: userDataDir,
       cache: cache2,
     });
     expect(url3).toBe(url1);
@@ -206,7 +228,7 @@ describe("recent-projects-cache — fast rail mode, thumbnail/ledger caches, & s
 
     const url4 = await resolveProjectCoverDataUrl(projectDir, {
       persistThumbnail: false,
-      coverThumbCacheDir: thumbCacheDir,
+      coverCacheUserDataDir: userDataDir,
       cache: cache2,
     });
     expect(url4).toMatch(/^data:image\/png;base64,/);
@@ -220,7 +242,7 @@ describe("recent-projects-cache — fast rail mode, thumbnail/ledger caches, & s
     await utimes(coverPath, future2, future2);
     await resolveProjectCoverDataUrl(projectDir, {
       persistThumbnail: false,
-      coverThumbCacheDir: thumbCacheDir,
+      coverCacheUserDataDir: userDataDir,
       cache: cache2,
     });
     const cachedFilesAfterPrune = (await readdir(thumbCacheDir)).filter((f) => f.endsWith(".png"));
@@ -232,11 +254,52 @@ describe("recent-projects-cache — fast rail mode, thumbnail/ledger caches, & s
     const cache3 = new RecentProjectsCache();
     const urlDegraded = await resolveProjectCoverDataUrl(projectDir, {
       persistThumbnail: false,
-      coverThumbCacheDir: blockedCachePath,
+      coverCacheUserDataDir: blockedCachePath,
       cache: cache3,
     });
     expect(urlDegraded).toMatch(/^data:image\/png;base64,/);
     expect((await stat(blockedCachePath)).isFile()).toBe(true);
+
+    expect(await resolveProjectCoverDataUrl(projectDir, {
+      persistThumbnail: false,
+      coverCacheUserDataDir: projectDir,
+      cache: new RecentProjectsCache(),
+    })).toMatch(/^data:image\/png;base64,/);
+    expect(await readdir(projectDir)).toEqual([".pressmake"]);
+  });
+
+  it("reserves the disk byte budget across overlapping writes and rejects invalid cache bytes and paths", async () => {
+    const png = makeSolidPng(24, 24, 10, 20, 30);
+    const cache = new RecentProjectsCache({ maxDiskFiles: 4, maxDiskBytes: png.length });
+    const source = { canonicalPath: path.join(managedRoot, "cover.png"), mtimeKey: "10", size: 200_000 };
+    const changedSize = { ...source, size: source.size + 1 };
+    expect(computeCoverDiskHash(changedSize)).not.toBe(computeCoverDiskHash(source));
+    await Promise.all([
+      cache.writeDiskThumbnail(userDataDir, source, png),
+      cache.writeDiskThumbnail(userDataDir, changedSize, png),
+    ]);
+    const filename = `${computeCoverDiskHash(changedSize)}.png`;
+    expect(await readdir(thumbCacheDir)).toEqual([filename]);
+    const probe = { stillOnly: true };
+    await expect(cache.readDiskThumbnail(userDataDir, changedSize, png.length, probe))
+      .resolves.toMatchObject({ extension: ".png", width: 24 });
+    await expect(cache.readDiskThumbnail(userDataDir, changedSize, png.length - 1, probe)).resolves.toBeNull();
+    await writeFile(path.join(thumbCacheDir, filename), Buffer.from("not a png"));
+    await expect(cache.readDiskThumbnail(userDataDir, changedSize, png.length, probe)).resolves.toBeNull();
+
+    const outside = path.join(root, "outside-cache");
+    const linkedUserData = path.join(root, "linked-user-data");
+    await mkdir(outside);
+    await symlink(outside, linkedUserData, process.platform === "win32" ? "junction" : "dir");
+    await expect(cache.writeDiskThumbnail(linkedUserData, source, png)).resolves.toBeUndefined();
+    expect(await readdir(outside)).toEqual([]);
+
+    await rm(thumbCacheDir, { recursive: true });
+    await symlink(outside, thumbCacheDir, process.platform === "win32" ? "junction" : "dir");
+    await writeFile(path.join(outside, filename), png);
+    await expect(cache.readDiskThumbnail(userDataDir, changedSize, png.length, probe)).resolves.toBeNull();
+    await expect(cache.writeDiskThumbnail(userDataDir, source, png)).resolves.toBeUndefined();
+    expect(await readdir(outside)).toEqual([filename]);
   });
 
   it("caches SQLite ledger quick stats by ledger/WAL mtime+size and immediately invalidates on live writes", async () => {
@@ -272,6 +335,16 @@ describe("recent-projects-cache — fast rail mode, thumbnail/ledger caches, & s
     const third = await cache.readLedgerStatsCached(ledgerPath, "proj-ledger-cache", readFresh);
     expect(third).toEqual({ name: "Read2", previewRev: 2, revisionCount: 2 });
     expect(readFresh).toHaveBeenCalledTimes(2);
+
+    await writeFile(walPath, Buffer.from("longer-wal-frame"));
+    cache.readLedgerStatsCached(ledgerPath, "proj-ledger-cache", readFresh);
+    await rm(walPath);
+    cache.readLedgerStatsCached(ledgerPath, "proj-ledger-cache", readFresh);
+    expect(readFresh).toHaveBeenCalledTimes(4);
+    await symlink(mediaDir, walPath, process.platform === "win32" ? "junction" : "dir");
+    expect(() => cache.readLedgerStatsCached(ledgerPath, "proj-ledger-cache", readFresh)).toThrow(/regular files/);
+    expect(readFresh).toHaveBeenCalledTimes(4);
+    await rm(walPath);
 
     // Updating ledger.sqlite directly also invalidates cache!
     const db2 = new LocalLedger(ledgerPath);
@@ -346,7 +419,9 @@ describe("recent-projects-cache — fast rail mode, thumbnail/ledger caches, & s
       coverLimit: 3,
       cache: new RecentProjectsCache(),
     });
-    expect(listed.validExternalDirs).toHaveLength(8);
+    expect(listed.validExternalDirs.map((dir) => path.basename(dir))).toEqual(
+      extDirs.map((dir) => path.basename(dir)).reverse(),
+    );
     expect(listed.projects.find((p) => p.projectId === "ext-missing")?.missing).toBe(true);
     // Missing project is #1 by updatedAt, so top 3 NON-missing projects should still receive covers!
     const nonMissingWithCover = listed.projects.filter((p) => !p.missing && p.coverDataUrl !== null);

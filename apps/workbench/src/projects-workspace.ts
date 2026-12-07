@@ -16,7 +16,6 @@ import {
 import type {
   CasStorageUsage,
   ListManagedProjectsOptions,
-  ManagedProjectSummary,
   StudioEngineCatalogItem,
   StudioProjectSnapshot,
 } from "./types.js";
@@ -90,7 +89,7 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
 
   let managedProjectsRefreshSeq = 0;
   let liveManagedProjectsLoaded = false;
-  let activeManagedProjectsRefresh: Promise<void> | null = null;
+  let fullManagedProjectsRefreshes = 0;
   let pendingOriginalRequest: { id: string; buttonLabel: string | null } | null = null;
 
   function cancelWelcomePreparation(): void {
@@ -205,7 +204,6 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
   function renderWelcomeRecents(): void {
     const valid = projectState.managedProjects.filter((p) => !p.missing);
     dom.welcomeRecents.classList.toggle("hidden", valid.length === 0);
-    if (valid.length === 0) return;
     clearElementChildren(dom.welcomeRecentsList);
     for (const proj of valid.slice(0, 4)) {
       const btn = document.createElement("button");
@@ -329,11 +327,7 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
     dom.projectsHubModal.classList.add("open");
     dom.projectsHubModal.setAttribute("aria-hidden", "false");
     renderProjectsHubGrid();
-    void refreshManagedProjects({ mode: "full", includeDiskBytes: true }).then(() => {
-      if (dom.projectsHubModal.classList.contains("open")) {
-        renderProjectsHubGrid();
-      }
-    });
+    void refreshManagedProjects({ mode: "full", includeDiskBytes: true });
   }
 
   function closeProjectsHub(): void {
@@ -1372,10 +1366,14 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
     }
   }
 
-  async function refreshSnapshot(expectedSessionId?: string): Promise<StudioProjectSnapshot | null> {
+  async function refreshSnapshot(
+    expectedSessionId?: string,
+    options?: { skipWhileSwitching?: boolean },
+  ): Promise<StudioProjectSnapshot | null> {
     const atStart = projectState.snapshot;
-    if (expectedSessionId && atStart?.projectSessionId !== expectedSessionId) return null;
-    const canApply = () => projectState.snapshot?.projectSessionId === atStart?.projectSessionId;
+    const canApply = () => projectState.snapshot?.projectSessionId === atStart?.projectSessionId &&
+      !(options?.skipWhileSwitching && projectState.projectSwitching);
+    if (!canApply() || (expectedSessionId && atStart?.projectSessionId !== expectedSessionId)) return null;
     try {
       const snap = await desktop.getProjectState();
       if (!canApply() || (expectedSessionId && snap.projectSessionId !== expectedSessionId)) return null;
@@ -1428,49 +1426,25 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
 
   async function refreshManagedProjects(options?: ListManagedProjectsOptions): Promise<void> {
     const seq = ++managedProjectsRefreshSeq;
-    const hubOpen = Boolean(dom.projectsHubModal?.classList?.contains("open"));
-    const requestOptions: ListManagedProjectsOptions = options
-      ? {
-          ...(options.mode !== undefined ? { mode: options.mode } : {}),
-          ...(options.includeDiskBytes !== undefined
-            ? { includeDiskBytes: options.includeDiskBytes }
-            : options.mode === "rail"
-              ? { includeDiskBytes: false }
-              : options.mode === "full"
-                ? { includeDiskBytes: true }
-                : {}),
-          ...(options.coverLimit !== undefined
-            ? { coverLimit: options.coverLimit }
-            : options.mode === "rail"
-              ? { coverLimit: 8 }
-              : {}),
-        }
-      : hubOpen
-        ? { mode: "full", includeDiskBytes: true }
-        : { mode: "rail", includeDiskBytes: false, coverLimit: 8 };
-
-    const run = (async () => {
-      let projects: ManagedProjectSummary[];
-      try {
-        const raw = await desktop.listManagedProjects(requestOptions);
-        projects = Array.isArray(raw) ? raw : [];
-      } catch {
-        return;
-      }
-      if (seq !== managedProjectsRefreshSeq) return;
+    // A refresh can supersede an in-flight Hub read, so it must request the same detail.
+    const requireFull = dom.projectsHubModal.classList.contains("open") || fullManagedProjectsRefreshes > 0;
+    const requestOptions: ListManagedProjectsOptions = requireFull
+      ? { mode: "full", includeDiskBytes: true }
+      : options?.mode === "full"
+        ? { includeDiskBytes: true, ...options }
+        : { mode: "rail", includeDiskBytes: false, coverLimit: 8, ...options };
+    const isFull = requestOptions.mode === "full" && requestOptions.includeDiskBytes === true &&
+      requestOptions.coverLimit === undefined;
+    if (isFull) fullManagedProjectsRefreshes++;
+    try {
+      const projects = await desktop.listManagedProjects(requestOptions).catch(() => null);
+      if (seq !== managedProjectsRefreshSeq || !Array.isArray(projects)) return;
       liveManagedProjectsLoaded = true;
       projectState.managedProjects = projects;
       writeCachedRailProjects(projects);
       renderRail();
-    })();
-
-    activeManagedProjectsRefresh = run;
-    try {
-      await run;
     } finally {
-      if (activeManagedProjectsRefresh === run) {
-        activeManagedProjectsRefresh = null;
-      }
+      if (isFull) fullManagedProjectsRefreshes--;
     }
   }
 
@@ -1792,10 +1766,6 @@ ${reason}`, 5400);
 
   async function openProjectByPath(projectDir: string): Promise<void> {
     if (shell.isAnyWriteRunning() || projectState.projectSwitching) return;
-    if (!liveManagedProjectsLoaded && activeManagedProjectsRefresh) {
-      await activeManagedProjectsRefresh.catch(() => {});
-      if (shell.isAnyWriteRunning() || projectState.projectSwitching) return;
-    }
     cancelWelcomePreparation();
     closeNewProjectModal();
     projectState.projectSwitching = true;
@@ -1812,7 +1782,8 @@ ${reason}`, 5400);
       context.tuning.syncDraftFromSnapshot();
       context.preview.applyStageAspectForSkeleton(snap.project.skeletonId);
       shell.setActiveTab("game");
-      await refreshManagedProjects();
+      renderRail();
+      void refreshManagedProjects();
       void refreshStorageUsage();
       await context.stream.refreshChatHistory(snap);
       context.tuning.renderTuningPanel();
@@ -2012,7 +1983,7 @@ ${reason}`, 5400);
       dom.welcomeOverlay.scrollTop = 0;
       renderWelcomeRemixGalleryView();
       if (!context.settings.isAiReady()) {
-        void context.settings.refreshOnboardingCapabilities?.();
+        void context.settings.refreshOnboardingCapabilities?.().catch(() => {});
       }
       void refreshManagedProjects({ mode: "rail" });
       shell.updateStatusChrome();

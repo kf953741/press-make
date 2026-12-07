@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
@@ -23,6 +23,7 @@ import {
   type ClaudeExecFileFn,
   type UnifiedHostToolCallbacks,
 } from "./index.js";
+import { resolveClaudeCodeBinary } from "./claude-code/discovery.js";
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -101,6 +102,65 @@ describe("claude-code — discovery, streaming session, resume, attachments, pla
     expect(env.OPENROUTER_API_KEY).toBeUndefined();
     expect(env.ANTHROPIC_API_KEY).toBeUndefined();
     expect(env.PRESSMAKE_INTERNAL_TOKEN).toBeUndefined();
+  });
+
+  it.each([".exe", ".cmd", ".bat"])("resolves Windows PATH %s directly using quoted, case-insensitive Path", async (suffix) => {
+    const dir = "C:\\Program Files\\Claude";
+    const bin = path.win32.join(dir, `claude${suffix}`);
+    const comSpec = "C:\\Windows\\System32\\cmd.exe";
+    const run = vi.fn<ClaudeExecFileFn>().mockResolvedValue({ stdout: "2.1.25 (Claude Code)\n", stderr: "" });
+    const resolved = await resolveClaudeCodeBinary({
+      platform: "win32",
+      env: { Path: `C:\\Other;"${dir}"`, ComSpec: comSpec },
+      isExecutableImpl: async (candidate) => candidate === bin,
+      realpathImpl: async (candidate) => candidate,
+      execFileImpl: run,
+    });
+    expect(resolved).toMatchObject({ path: bin, source: "path", version: "2.1.25" });
+    expect(run).toHaveBeenCalledOnce();
+    if (suffix === ".exe") {
+      expect(run).toHaveBeenCalledWith(bin, ["--version"], expect.any(Object));
+    } else {
+      expect(run).toHaveBeenCalledWith(
+        comSpec,
+        ["/d", "/s", "/v:off", "/c", '""%PRESSMAKE_CLAUDE_PROBE_PATH%" --version"'],
+        expect.objectContaining({ env: expect.objectContaining({ PRESSMAKE_CLAUDE_PROBE_PATH: bin }), windowsVerbatimArguments: true }),
+      );
+    }
+  });
+
+  it.skipIf(process.platform !== "win32").each([".cmd", ".bat"])("probes a real Windows %s shim in a directory with spaces", async (suffix) => {
+    const binDir = path.join(tempRoot, "Claude CLI");
+    await mkdir(binDir);
+    const bin = path.join(binDir, `claude${suffix}`);
+    await writeFile(bin, [
+      "@echo off",
+      'if "%1"=="--version" (',
+      "  echo 2.1.25",
+      "  exit /b 0",
+      ")",
+      'echo {"loggedIn":true,"email":"local@example.com"}',
+    ].join("\r\n"));
+    const status = await probeClaudeCodeStatus({
+      env: buildClaudeCodeChildEnv({ ...process.env, PATH: `"${binDir}"` }),
+    });
+    expect(status).toMatchObject({ binaryPath: bin, version: "2.1.25", signedIn: true, source: "path" });
+  });
+
+  it.skipIf(process.platform === "win32")("skips a non-executable PATH file and resolves the login-shell binary", async () => {
+    const bin = path.join(tempRoot, "claude");
+    const shellBin = path.join(tempRoot, "shell-bin", "claude");
+    await mkdir(path.dirname(shellBin));
+    await writeFile(bin, "fixture");
+    await chmod(bin, 0o600);
+    await writeFile(shellBin, "fixture", { mode: 0o700 });
+    const run = vi.fn<ClaudeExecFileFn>(async (_file, args) => ({
+      stdout: args[0] === "-lc" ? `${shellBin}\n` : "2.1.25",
+      stderr: "",
+    }));
+    const resolved = await resolveClaudeCodeBinary({ env: { PATH: tempRoot, SHELL: "/bin/sh" }, execFileImpl: run });
+    expect(resolved).toMatchObject({ path: shellBin, source: "login-shell" });
+    expect(run.mock.calls.map(([file]) => file)).toEqual(["/bin/sh", shellBin]);
   });
 
   it("probes Claude Code CLI via PATH, login-shell, common paths, and auth status JSON / text fallback", async () => {

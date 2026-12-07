@@ -410,7 +410,7 @@ export function probeAcpAgentForRuntime(
   },
   opts: ProbeAcpAgentOptions,
 ): Promise<AcpDiscoveryStatus> {
-  return (runtime.probeAcpAgent as (opts?: ProbeAcpAgentOptions) => Promise<AcpDiscoveryStatus>)(opts);
+  return runtime.probeAcpAgent(opts);
 }
 
 export async function probeAcpAgentWithCache(
@@ -443,9 +443,6 @@ export async function probeAcpAgentWithCache(
   if (includeQuotas === false) {
     if (!forceRefresh && fullState?.cached) {
       return fullState.cached;
-    }
-    if (!forceRefresh && fullState?.pending) {
-      return fullState.pending;
     }
     const liteKey = `${profile.id}:no-quotas`;
     let liteState = deps.acpProbes.get(liteKey);
