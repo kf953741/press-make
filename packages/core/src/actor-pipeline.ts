@@ -16,9 +16,10 @@ import {
 } from "./blender-tools.js";
 import { findModel3dSlotsAtPath } from "./glb-generator.js";
 import {
-  collectGltfSceneNodes, DEFAULT_MAX_GLB_FILE_BYTES, inspectGlbBuffer, inspectGlbTextures,
+  collectGltfSceneNodes, DEFAULT_MAX_GLB_FILE_BYTES, inspectGlbBufferAsync, inspectGlbTextures,
   readGlbDocument, visitGltfPositionBounds, type GlbInspectionReport,
 } from "./glb.js";
+import { optimizeGlbZeroBlender } from "./glb-wasm-optimizer.js";
 import { createAccessorReader } from "./gltf-accessors.js";
 import { inspectGlbSmoothNormals } from "./kitbash-pipeline.js";
 import {
@@ -564,11 +565,11 @@ export interface ActorRuntimeBudget {
 }
 
 export const ACTOR_ROLE_BUDGETS: Readonly<Record<ActorBudgetTier, ActorRuntimeBudget>> = {
-  hero: { maxTriangles: 40_000, maxTextureDimension: 1024, maxBytes: 6 * 1024 * 1024 },
-  humanoid_actor: { maxTriangles: 25_000, maxTextureDimension: 1024, maxBytes: 4 * 1024 * 1024 },
-  creature_actor: { maxTriangles: 25_000, maxTextureDimension: 1024, maxBytes: 4 * 1024 * 1024 },
-  vehicle_prop: { maxTriangles: 20_000, maxTextureDimension: 1024, maxBytes: 4 * 1024 * 1024 },
-  environment_prop: { maxTriangles: 10_000, maxTextureDimension: 1024, maxBytes: 3 * 1024 * 1024 },
+  hero: { maxTriangles: 100_000, maxTextureDimension: 2048, maxBytes: 8 * 1024 * 1024 },
+  humanoid_actor: { maxTriangles: 50_000, maxTextureDimension: 2048, maxBytes: 6 * 1024 * 1024 },
+  creature_actor: { maxTriangles: 50_000, maxTextureDimension: 2048, maxBytes: 6 * 1024 * 1024 },
+  vehicle_prop: { maxTriangles: 50_000, maxTextureDimension: 2048, maxBytes: 6 * 1024 * 1024 },
+  environment_prop: { maxTriangles: 50_000, maxTextureDimension: 2048, maxBytes: 6 * 1024 * 1024 },
 };
 
 export function resolveActorRuntimeBudget(role: ActorRole, budgetTier?: ActorBudgetTier): ActorRuntimeBudget {
@@ -602,13 +603,17 @@ export interface ProcessActorGlbOptions {
   scriptPath?: string;
   timeoutMs?: number;
   signal?: AbortSignal;
+  /** Prefer zero-Blender pure JS/WASM normalization when rigging/style baking is not required. */
+  preferWasm?: boolean;
+  /** Enable/disable Draco mesh compression when using the zero-Blender WASM normalization path. */
+  draco?: boolean;
   /** Optional test hook to invoke a controlled helper instead of system Blender. */
   spawnSpec?: BlenderSpawnSpec;
 }
 
 export interface ProcessActorGlbResult {
   ok: true;
-  mode: "blender-normalized" | "contract-sidecar";
+  mode: "blender-normalized" | "wasm-normalized" | "contract-sidecar";
   inputPath: string;
   outputPath: string;
   contractPath: string;
@@ -673,8 +678,8 @@ async function publishActorFiles(root: string, files: Map<string, Buffer>, signa
   }
 }
 
-function inspectActor(bytes: Buffer, signal?: AbortSignal): GlbInspectionReport {
-  const report = inspectGlbBuffer(bytes, signal ? { signal } : {});
+async function inspectActorAsync(bytes: Buffer, signal?: AbortSignal): Promise<GlbInspectionReport> {
+  const report = await inspectGlbBufferAsync(bytes, signal ? { signal } : {});
   if (!report.selfContained) throw new Error("Actor requires a self-contained GLB with embedded buffers and images");
   return report;
 }
@@ -761,7 +766,7 @@ export async function processActorGlbInWorkspace(options: ProcessActorGlbOptions
   const signal = options.signal;
   const input = await readRegularFileBounded(absInput, DEFAULT_MAX_GLB_FILE_BYTES, signal);
   let bytes = input;
-  let inspection = inspectActor(input, signal);
+  let inspection = await inspectActorAsync(input, signal);
   const explicitMaxTriangles = options.maxTriangles !== undefined;
   const maxTriangles = options.maxTriangles ?? defaultBudget?.maxTriangles;
   if (maxTriangles !== undefined && (!Number.isSafeInteger(maxTriangles) || maxTriangles < 100 || maxTriangles > 300_000)) {
@@ -823,59 +828,105 @@ export async function processActorGlbInWorkspace(options: ProcessActorGlbOptions
   if (needsBlender && (options.budgetTier !== undefined || options.textureEncoding === "webp") && outputPath === inputPath) {
     throw new Error(`Actor optimization requires a separate output path; original source is preserved. ${separateOutputHint}`);
   }
+  const inputHasDraco = inspection.extensionsUsed?.includes("KHR_draco_mesh_compression") === true;
+  const canUseWasm =
+    !options.spawnSpec &&
+    !options.autoRig &&
+    !needsStylePass &&
+    !needsMaterialUpgrade &&
+    !needsDecompress;
+
+  const runWasmNormalization = async (): Promise<void> => {
+    const wasmDraco =
+      options.draco ?? (inputHasDraco || (needsSimplify && !options.preserveOriginalGeometry));
+    const wasmTargetPolycount = needsSimplify && hardTriangleLimit !== undefined
+      ? hardTriangleLimit
+      : Math.max(inspection.triangleCount, 50_000);
+    const wasmRes = await optimizeGlbZeroBlender(input, {
+      targetPolycount: wasmTargetPolycount,
+      maxTextureDimension: textureLimit ?? 4096,
+      draco: wasmDraco,
+      ...(needsGeometryPass ? { targetHeightMeters: targetHeight, groundAndCenter: true } : {}),
+      textureEncoding,
+      preserveDeformationGeometry: !explicitMaxTriangles,
+      ...(signal ? { signal } : {}),
+    });
+    bytes = Buffer.from(wasmRes.bytes.buffer, wasmRes.bytes.byteOffset, wasmRes.bytes.byteLength);
+    inspection = await inspectActorAsync(bytes, signal);
+    if (inspection.geometryVerified === false) {
+      throw new Error("WASM actor normalization did not produce verified runtime geometry");
+    }
+    hasSmoothNormals = inspectGlbSmoothNormals(bytes);
+    if (needsGeometryPass) {
+      const tolerance = Math.max(0.002, targetHeight * 0.005);
+      if (!inspection.bounds || Math.abs(inspection.bounds.min[1]) > tolerance || Math.abs(inspection.bounds.max[1] - targetHeight) > tolerance) {
+        throw new Error("Exported actor world bounds do not match the requested ground and height");
+      }
+    }
+    warnings.push(...wasmRes.warnings);
+    mode = "wasm-normalized";
+    blenderVersion = null;
+  };
+
   if (needsBlender) {
-    const blender = options.spawnSpec
-      ? { compatible: true, binaryPath: options.spawnSpec.command, version: "test-helper" }
-      : await discoverBlenderCli({
-          ...(options.configuredBlenderPath ? { configuredPath: options.configuredBlenderPath } : {}),
-          ...(signal ? { signal } : {}),
-        });
-    if (blender.compatible && blender.binaryPath) {
-      const script = resolveActorScriptPath(options.scriptPath);
-      const temp = await mkdtemp(path.join(await realpath(os.tmpdir()), "pm-actor-"));
-      try {
-        const source = path.join(temp, "source.glb"), output = path.join(temp, "actor.glb");
-        await writeFile(source, input, { flag: "wx", mode: 0o600, signal });
-        const args = options.spawnSpec?.args ?? ["--background", "--factory-startup", "--disable-autoexec", "--python-exit-code", "1", "--python", script];
-        const extraFlags = ["--style-mode", styleMode];
-        if (wantsSmoothNormals) extraFlags.push("--bake-smooth-normals");
-        else if (options.bakeSmoothNormals === false) extraFlags.push("--no-bake-smooth-normals");
-        if (options.rigidAttachments === true || (options.rigidAttachments === undefined && role === "humanoid_actor" && Boolean(options.autoRig))) {
-          extraFlags.push("--rigid-attachments");
-        } else if (options.rigidAttachments === false) {
-          extraFlags.push("--no-rigid-attachments");
-        }
-        if (options.smoothWeights === true) extraFlags.push("--smooth-weights");
-        else if (options.smoothWeights === false) extraFlags.push("--no-smooth-weights");
-        if (!needsGeometryPass) extraFlags.push("--texture-only");
-        if (needsSimplify && hardTriangleLimit !== undefined) extraFlags.push("--max-triangles", String(hardTriangleLimit));
-        if (textureLimit !== undefined) extraFlags.push("--max-texture-dimension", String(textureLimit));
-        if (textureEncoding === "webp") extraFlags.push("--texture-encoding", "webp");
-        const run = await runProcessCollect(blender.binaryPath, [...args, "--", source, output, role, String(targetHeight), options.autoRig ? "1" : "0", stylePreset, ...extraFlags], {
-          cwd: temp, env: buildBlenderChildEnv(), timeoutMs: options.timeoutMs ?? 120_000, ...(signal ? { signal } : {}),
-        });
-        signal?.throwIfAborted();
-        if (run.code !== 0 || run.timedOut) throw new Error("Blender actor normalization failed: " + (run.stderr || run.stdout).slice(-1200));
-        bytes = await readRegularFileBounded(output, DEFAULT_MAX_GLB_FILE_BYTES, signal);
-        inspection = inspectActor(bytes, signal);
-        if (inspection.geometryVerified === false) throw new Error("Blender did not produce uncompressed runtime geometry");
-        if (inspection.extensionsUsed?.includes("KHR_materials_pbrSpecularGlossiness")) {
-          throw new Error("Blender did not convert the legacy specular-glossiness material");
-        }
-        hasSmoothNormals = inspectGlbSmoothNormals(bytes);
-        const tolerance = Math.max(0.002, targetHeight * 0.005);
-        if (!inspection.bounds || Math.abs(inspection.bounds.min[1]) > tolerance || Math.abs(inspection.bounds.max[1]-targetHeight) > tolerance) {
-          throw new Error("Exported actor world bounds do not match the requested ground and height");
-        }
-        mode = "blender-normalized";
-        blenderVersion = blender.version;
-      } finally { await rm(temp, { recursive: true, force: true }); }
-    } else if (needsMaterialUpgrade) {
-      throw new Error("Blender 4.1+ is required to convert legacy KHR_materials_pbrSpecularGlossiness materials");
-    } else if (needsDecompress || needsSimplify || needsTextureResize || needsTextureEncode) {
-      throw new Error("Blender 4.0+ is required to meet this actor’s geometry/texture budget");
+    if (options.preferWasm && canUseWasm) {
+      await runWasmNormalization();
     } else {
-      warnings.push("Blender 4.0+ unavailable. Use the actor contract for runtime normalization.");
+      const blender = options.spawnSpec
+        ? { compatible: true, binaryPath: options.spawnSpec.command, version: "test-helper" }
+        : await discoverBlenderCli({
+            ...(options.configuredBlenderPath ? { configuredPath: options.configuredBlenderPath } : {}),
+            ...(signal ? { signal } : {}),
+          });
+      if (blender.compatible && blender.binaryPath) {
+        const script = resolveActorScriptPath(options.scriptPath);
+        const temp = await mkdtemp(path.join(await realpath(os.tmpdir()), "pm-actor-"));
+        try {
+          const source = path.join(temp, "source.glb"), output = path.join(temp, "actor.glb");
+          await writeFile(source, input, { flag: "wx", mode: 0o600, signal });
+          const args = options.spawnSpec?.args ?? ["--background", "--factory-startup", "--disable-autoexec", "--python-exit-code", "1", "--python", script];
+          const extraFlags = ["--style-mode", styleMode];
+          if (wantsSmoothNormals) extraFlags.push("--bake-smooth-normals");
+          else if (options.bakeSmoothNormals === false) extraFlags.push("--no-bake-smooth-normals");
+          if (options.rigidAttachments === true || (options.rigidAttachments === undefined && role === "humanoid_actor" && Boolean(options.autoRig))) {
+            extraFlags.push("--rigid-attachments");
+          } else if (options.rigidAttachments === false) {
+            extraFlags.push("--no-rigid-attachments");
+          }
+          if (options.smoothWeights === true) extraFlags.push("--smooth-weights");
+          else if (options.smoothWeights === false) extraFlags.push("--no-smooth-weights");
+          if (!needsGeometryPass) extraFlags.push("--texture-only");
+          if (needsSimplify && hardTriangleLimit !== undefined) extraFlags.push("--max-triangles", String(hardTriangleLimit));
+          if (textureLimit !== undefined) extraFlags.push("--max-texture-dimension", String(textureLimit));
+          if (textureEncoding === "webp") extraFlags.push("--texture-encoding", "webp");
+          const run = await runProcessCollect(blender.binaryPath, [...args, "--", source, output, role, String(targetHeight), options.autoRig ? "1" : "0", stylePreset, ...extraFlags], {
+            cwd: temp, env: buildBlenderChildEnv(), timeoutMs: options.timeoutMs ?? 120_000, ...(signal ? { signal } : {}),
+          });
+          signal?.throwIfAborted();
+          if (run.code !== 0 || run.timedOut) throw new Error("Blender actor normalization failed: " + (run.stderr || run.stdout).slice(-1200));
+          bytes = await readRegularFileBounded(output, DEFAULT_MAX_GLB_FILE_BYTES, signal);
+          inspection = await inspectActorAsync(bytes, signal);
+          if (inspection.geometryVerified === false) throw new Error("Blender did not produce uncompressed runtime geometry");
+          if (inspection.extensionsUsed?.includes("KHR_materials_pbrSpecularGlossiness")) {
+            throw new Error("Blender did not convert the legacy specular-glossiness material");
+          }
+          hasSmoothNormals = inspectGlbSmoothNormals(bytes);
+          const tolerance = Math.max(0.002, targetHeight * 0.005);
+          if (!inspection.bounds || Math.abs(inspection.bounds.min[1]) > tolerance || Math.abs(inspection.bounds.max[1]-targetHeight) > tolerance) {
+            throw new Error("Exported actor world bounds do not match the requested ground and height");
+          }
+          mode = "blender-normalized";
+          blenderVersion = blender.version;
+        } finally { await rm(temp, { recursive: true, force: true }); }
+      } else if (canUseWasm) {
+        await runWasmNormalization();
+      } else if (needsMaterialUpgrade) {
+        throw new Error("Blender 4.1+ is required to convert legacy KHR_materials_pbrSpecularGlossiness materials");
+      } else if (needsDecompress || needsSimplify || needsTextureResize || needsTextureEncode) {
+        throw new Error("Blender 4.0+ is required to meet this actor’s geometry/texture budget");
+      } else {
+        warnings.push("Blender 4.0+ unavailable. Use the actor contract for runtime normalization.");
+      }
     }
   }
 

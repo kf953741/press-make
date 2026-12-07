@@ -41,9 +41,94 @@ function resolveTargetEsbuildSubpkg() {
   return pkg;
 }
 
+function resolveTargetSharpPackages() {
+  const map = {
+    "darwin-arm64": { native: "@img/sharp-darwin-arm64", libvips: "@img/sharp-libvips-darwin-arm64" },
+    "darwin-x64": { native: "@img/sharp-darwin-x64", libvips: "@img/sharp-libvips-darwin-x64" },
+    "win32-x64": { native: "@img/sharp-win32-x64", libvips: null },
+    "win32-arm64": { native: "@img/sharp-win32-arm64", libvips: null },
+    "linux-x64": { native: "@img/sharp-linux-x64", libvips: "@img/sharp-libvips-linux-x64" },
+    "linux-arm64": { native: "@img/sharp-linux-arm64", libvips: "@img/sharp-libvips-linux-arm64" },
+  };
+  return map[`${targetPlatform}-${targetArch}`] ?? null;
+}
+
+async function resolvePackageRootFromEntry(req, spec) {
+  let dir = path.dirname(await realpath(req.resolve(spec)));
+  while (dir !== path.dirname(dir) && !existsSync(path.join(dir, "package.json"))) {
+    dir = path.dirname(dir);
+  }
+  if (!existsSync(path.join(dir, "package.json"))) {
+    throw new Error(`Could not locate package.json for resolved specifier "${spec}"`);
+  }
+  return dir;
+}
+
 await rm(stageDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 await mkdir(path.join(stageDir, "dist"), { recursive: true });
 await mkdir(workerStageDir, { recursive: true });
+
+const stagedSharpPlugin = {
+  name: "pressmake-staged-sharp",
+  setup(build) {
+    build.onResolve({ filter: /^sharp$/ }, () => ({
+      path: "sharp",
+      namespace: "pressmake-staged-sharp",
+    }));
+    build.onLoad({ filter: /.*/, namespace: "pressmake-staged-sharp" }, () => ({
+      loader: "js",
+      contents: `
+        import { existsSync } from "node:fs";
+        import { createRequire } from "node:module";
+        import path from "node:path";
+        import { fileURLToPath } from "node:url";
+        const _req = createRequire(import.meta.url);
+        let _cached;
+        function _load() {
+          if (_cached !== undefined) return _cached;
+          const candidates = [];
+          const resPath = process.resourcesPath;
+          if (resPath) {
+            candidates.push(path.join(resPath, "pressmake-runtime", "sharp", "node_modules", "sharp"));
+          }
+          try {
+            const here = path.dirname(fileURLToPath(import.meta.url));
+            candidates.push(path.resolve(here, "../sharp/node_modules/sharp"));
+            candidates.push(path.resolve(here, "../../extra-runtime/sharp/node_modules/sharp"));
+          } catch {}
+          candidates.push("sharp");
+          for (const c of candidates) {
+            if (c !== "sharp" && !existsSync(c)) continue;
+            try {
+              const mod = _req(c);
+              const fn = typeof mod === "function" ? mod : mod?.default;
+              if (typeof fn === "function") {
+                _cached = fn;
+                return fn;
+              }
+            } catch {}
+          }
+          _cached = null;
+          return null;
+        }
+        const sharpProxy = new Proxy(
+          function sharpLazy(...args) {
+            const fn = _load();
+            if (!fn) throw new Error("sharp native module is unavailable");
+            return fn(...args);
+          },
+          {
+            get(_target, prop) {
+              const fn = _load();
+              return fn ? Reflect.get(fn, prop) : undefined;
+            },
+          },
+        );
+        export default sharpProxy;
+      `,
+    }));
+  },
+};
 
 // 1. Bundle Main (ESM) & Preload (CJS) into ASAR app, and Studio UtilityProcess Worker (ESM)
 //    into unpacked `extra-runtime/worker/` so esbuild's native binary NEVER lives inside `app.asar`!
@@ -57,6 +142,7 @@ const [mainBuild, preloadBuild, workerBuild, mcpBuild, acpRelayBuild] = await Pr
     format: "esm",
     target: "node22",
     external: ["electron", "bufferutil", "utf-8-validate"],
+    plugins: [stagedSharpPlugin],
     banner: {
       js: 'import { createRequire as __pmCreateRequire } from "node:module"; const require = __pmCreateRequire(import.meta.url);',
     },
@@ -80,6 +166,7 @@ const [mainBuild, preloadBuild, workerBuild, mcpBuild, acpRelayBuild] = await Pr
     format: "esm",
     target: "node22",
     external: ["esbuild"],
+    plugins: [stagedSharpPlugin],
     banner: {
       js: 'import { createRequire as __pmCreateRequire } from "node:module"; const require = __pmCreateRequire(import.meta.url);',
     },
@@ -93,6 +180,7 @@ const [mainBuild, preloadBuild, workerBuild, mcpBuild, acpRelayBuild] = await Pr
     format: "esm",
     target: "node22",
     external: ["esbuild"],
+    plugins: [stagedSharpPlugin],
     banner: {
       js: 'import { createRequire as __pmCreateRequire } from "node:module"; const require = __pmCreateRequire(import.meta.url);',
     },
@@ -210,6 +298,89 @@ await Promise.all([
   cp(behaviorWasm, path.join(workerStageDir, "behavior-module-quickjs.wasm")),
   cp(behaviorWasm, path.join(stageDir, "dist", "behavior-module-quickjs.wasm")),
 ]);
+
+// Stage Draco WASM binaries (encoder + decoder) adjacent to bundled entries AND inside unpacked
+// `extra-runtime/draco/` so zero-Blender GLB optimization and Draco verification work identically
+// in ASAR main process, unpacked utility workers, and MCP CLI across macOS/Windows/Linux.
+const coreRequire = createRequire(path.join(repoRoot, "packages", "core", "package.json"));
+const dracoDecoderWasm = await realpath(coreRequire.resolve("draco3dgltf/draco_decoder_gltf.wasm"));
+const dracoEncoderWasm = await realpath(coreRequire.resolve("draco3dgltf/draco_encoder.wasm"));
+const dracoStageDir = path.join(extraRuntimeDir, "draco");
+await mkdir(dracoStageDir, { recursive: true });
+await Promise.all([
+  cp(dracoDecoderWasm, path.join(stageDir, "dist", "draco_decoder_gltf.wasm")),
+  cp(dracoEncoderWasm, path.join(stageDir, "dist", "draco_encoder.wasm")),
+  cp(dracoDecoderWasm, path.join(workerStageDir, "draco_decoder_gltf.wasm")),
+  cp(dracoEncoderWasm, path.join(workerStageDir, "draco_encoder.wasm")),
+  cp(dracoDecoderWasm, path.join(dracoStageDir, "draco_decoder_gltf.wasm")),
+  cp(dracoEncoderWasm, path.join(dracoStageDir, "draco_encoder.wasm")),
+]);
+
+// Stage `sharp` + its pure-JS deps + target-platform prebuilt native binary outside `app.asar`
+// under `extra-runtime/sharp/node_modules/` (dereferenced, zero symlinks).
+const sharpTarget = resolveTargetSharpPackages();
+let stagedSharpNativePkg = null;
+const sharpStageNodeModules = path.join(extraRuntimeDir, "sharp", "node_modules");
+try {
+  const sharpPkgDir = await resolvePackageRootFromEntry(coreRequire, "sharp");
+  const sharpRequire = createRequire(path.join(sharpPkgDir, "package.json"));
+  await mkdir(path.join(sharpStageNodeModules, "@img"), { recursive: true });
+  await cp(sharpPkgDir, path.join(sharpStageNodeModules, "sharp"), {
+    recursive: true,
+    dereference: true,
+    filter: (src) => path.basename(src) !== "node_modules",
+  });
+  for (const dep of ["detect-libc", "semver", "@img/colour"]) {
+    const depDir = await resolvePackageRootFromEntry(sharpRequire, dep);
+    await cp(depDir, path.join(sharpStageNodeModules, dep), {
+      recursive: true,
+      dereference: true,
+    });
+  }
+  if (sharpTarget) {
+    const nativeDir = await resolvePackageRootFromEntry(sharpRequire, `${sharpTarget.native}/sharp.node`);
+    await cp(nativeDir, path.join(sharpStageNodeModules, sharpTarget.native), {
+      recursive: true,
+      dereference: true,
+    });
+    stagedSharpNativePkg = sharpTarget.native;
+    if (sharpTarget.libvips) {
+      let libvipsDir = null;
+      const nativeRequire = createRequire(path.join(nativeDir, "package.json"));
+      for (const req of [nativeRequire, sharpRequire]) {
+        try {
+          libvipsDir = await resolvePackageRootFromEntry(req, `${sharpTarget.libvips}/package`);
+          break;
+        } catch {
+          // try fallback
+        }
+      }
+      if (!libvipsDir) {
+        const sibling = path.join(path.dirname(nativeDir), path.basename(sharpTarget.libvips));
+        if (existsSync(path.join(sibling, "package.json"))) {
+          libvipsDir = await realpath(sibling);
+        }
+      }
+      if (libvipsDir) {
+        await cp(libvipsDir, path.join(sharpStageNodeModules, sharpTarget.libvips), {
+          recursive: true,
+          dereference: true,
+        });
+      } else if (targetPlatform === process.platform && targetArch === process.arch) {
+        throw new Error(`Missing required sharp libvips package ${sharpTarget.libvips} for ${targetPlatform}-${targetArch}`);
+      }
+    }
+  }
+} catch (err) {
+  if (targetPlatform === process.platform && targetArch === process.arch) {
+    throw err;
+  }
+  console.warn(
+    `[stage-app] Skipping host-mismatched sharp native binary for ${targetPlatform}/${targetArch}: ${
+      err instanceof Error ? err.message : String(err)
+    }`,
+  );
+}
 
 // 2. Copy static Quiet Workbench renderer (`apps/workbench/dist`)
 const workbenchDistDir = path.join(repoRoot, "apps", "workbench", "dist");
@@ -389,7 +560,7 @@ await writeFile(
 );
 await writeFile(
   path.join(stageDir, "stage-meta.json"),
-  `${JSON.stringify({ platform: targetPlatform, arch: targetArch, esbuildSubPkg: subPkgName }, null, 2)}\n`,
+  `${JSON.stringify({ platform: targetPlatform, arch: targetArch, esbuildSubPkg: subPkgName, sharpNativePkg: stagedSharpNativePkg, dracoWasmStaged: true }, null, 2)}\n`,
   "utf8",
 );
 await cp(path.join(desktopDir, "electron-builder.yml"), path.join(stageDir, "electron-builder.yml"));

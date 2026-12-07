@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import type { BrowserWindow } from "electron";
 import { CodexCodingSession, type CodexCodingSessionOptions, type MediaJobReadyNotice } from "@pressmake/agent";
-import { encodePngRgba, extractChatHistoryFromSnapshot } from "@pressmake/core";
+import { encodePngRgba, extractChatHistoryFromSnapshot, generateProceduralGlbBuffer, optimizeGlbZeroBlender } from "@pressmake/core";
 import type { CodingRunRequest, RuntimeEvent } from "@pressmake/protocol";
 import { CloudflarePagesDeployAdapter, DEFAULT_CLOUDFLARE_API_BASE, InMemorySecretStore, extractZipEntries } from "@pressmake/studio-host/main";
 import { expect, it, vi } from "vitest";
@@ -2573,6 +2573,62 @@ it("P0-3: validates model3dRequestSchema referenceImage strictly (allows image-t
       }),
       expect.any(AbortSignal),
     );
+
+    // 5) Accepts assetTier ("standard" | "hero") and high polycount up to 200,000 while keeping .strict()
+    expect(
+      model3dRequestSchema.safeParse({
+        ...baseReq,
+        prompt: "Main racing hero car",
+        assetTier: "hero",
+        targetPolycount: 200_000,
+      }).success,
+    ).toBe(true);
+    expect(
+      model3dRequestSchema.safeParse({
+        ...baseReq,
+        prompt: "Main racing hero car",
+        assetTier: "invalid-tier",
+      }).success,
+    ).toBe(false);
+
+    await invoke(IPC_CHANNELS.generateModel3dAsset, {
+      ...baseReq,
+      prompt: "Main hero champion",
+      assetTier: "hero",
+      targetPolycount: 100_000,
+    });
+    expect(generateModel3d).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        projectId: "proj-i23d",
+        targetPolycount: 100_000,
+        collectionOptions: expect.objectContaining({ assetTier: "hero" }),
+      }),
+      expect.any(AbortSignal),
+    );
+
+    // 6) Completed real Draco GLB over IPC evaluates readiness via assessGlbRuntimeIntakeAsync as eligible-for-scene-review
+    const dracoCrate = await optimizeGlbZeroBlender(
+      generateProceduralGlbBuffer({ preset: "crate" }).glbBuffer,
+      { targetPolycount: 50_000, draco: true },
+    );
+    generateModel3d.mockResolvedValueOnce({
+      outcome: "completed",
+      provider: "voxa3d",
+      model: "textured",
+      mediaType: "model/gltf-binary",
+      bytes: dracoCrate.bytes,
+    } as never);
+    const ipcCompleted = await invoke(IPC_CHANNELS.generateModel3dAsset, {
+      ...baseReq,
+      idempotencyKey: "op-draco-ready",
+      prompt: "Hero racing car",
+      assetTier: "hero",
+    }) as { outcome: string; readiness?: { status: string; issues: string[] } };
+    expect(ipcCompleted.outcome).toBe("completed");
+    expect(ipcCompleted.readiness).toMatchObject({
+      status: "eligible-for-scene-review",
+      issues: [],
+    });
   } finally {
     controller.dispose();
     await rm(root, { recursive: true, force: true });

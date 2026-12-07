@@ -3,7 +3,12 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AiSettingsSchema, MAX_VOXA_PROMPT_CHARS } from "@pressmake/protocol";
-import { encodePngRgba, MediaJobJournal } from "@pressmake/core";
+import {
+  encodePngRgba,
+  generateProceduralGlbBuffer,
+  inspectGlbBufferAsync,
+  MediaJobJournal,
+} from "@pressmake/core";
 import {
   BUILTIN_PROVIDER_DEFINITIONS,
   DEFAULT_VOXA_EXPORT_POLYCOUNT,
@@ -71,8 +76,8 @@ class InMemoryMediaJobJournal extends MediaJobJournal {
 }
 
 describe("Voxa 3D MCP adapter (voxa-mcp.ts)", () => {
-  it("resolves Voxa modes, falls back deprecated lowpoly_textured to textured/mesh, and defaults export polycount to 10000", () => {
-    expect(DEFAULT_VOXA_EXPORT_POLYCOUNT).toBe(10_000);
+  it("resolves Voxa modes, falls back deprecated lowpoly_textured to textured/mesh, and defaults polycount to 50000", () => {
+    expect(DEFAULT_VOXA_EXPORT_POLYCOUNT).toBe(50_000);
     expect(resolveVoxaMode("textured", true)).toBe("textured");
     expect(resolveVoxaMode("textured", false)).toBe("mesh");
     expect(resolveVoxaMode("lowpoly_textured", true)).toBe("textured");
@@ -287,12 +292,25 @@ describe("Voxa 3D MCP adapter (voxa-mcp.ts)", () => {
     });
     expect(p2).toMatchObject({ status: "running", progressPct: 99 });
 
-    // Final poll uses free create_export -> get_export decimated GLB
+    // Final poll skips cloud create_export by default and returns watertight model_urls.glb directly
     const p3 = await pollVoxaMcpModel3dJob(cfg, submitted.providerJobId, {
       targetPolycount: 8000,
       sleepImpl: async () => {},
     });
     expect(p3).toMatchObject({
+      status: "completed",
+      downloadUrl: "https://cdn.voxa3d.ai/raw-24mb.glb?sig=raw",
+      mediaType: "model/gltf-binary",
+    });
+    expect(rpcCalls.some((c) => c.name === "create_export")).toBe(false);
+
+    // Explicit legacy opt-in (useCloudExport: true) still runs create_export -> get_export
+    const pLegacy = await pollVoxaMcpModel3dJob(cfg, submitted.providerJobId, {
+      targetPolycount: 8000,
+      useCloudExport: true,
+      sleepImpl: async () => {},
+    });
+    expect(pLegacy).toMatchObject({
       status: "completed",
       downloadUrl: "https://cdn.voxa3d.ai/decimated-10k.glb?sig=exp",
       mediaType: "model/gltf-binary",
@@ -402,17 +420,17 @@ describe("Voxa 3D MCP adapter (voxa-mcp.ts)", () => {
     });
   });
 
-  it("P1-6: maps Voxa queued, generating, exporting phases and 429 concurrency queueing into friendly status hints", async () => {
+  it("P1-6: maps Voxa queued, generating phases and 429 concurrency queueing into friendly status hints and optimizes watertight raw GLB locally", async () => {
     const progressEvents: Array<{ status: string; warning?: string; progressPct?: number }> = [];
     const journal = new InMemoryMediaJobJournal();
-    const glb = makeTinyGlb(64);
+    const glb = generateProceduralGlbBuffer({ preset: "crate" }).glbBuffer;
     let submitCalls = 0;
     let getTaskCalls = 0;
-    let getExportCalls = 0;
+    let createExportCalls = 0;
 
     const fetchImpl: typeof fetch = vi.fn(async (input, init) => {
       const url = String(input);
-      if (url.includes("/exported-10k.glb")) {
+      if (url.includes("/raw.glb")) {
         return new Response(new Uint8Array(glb), { status: 200, headers: { "Content-Type": "model/gltf-binary" } });
       }
       const rpc = JSON.parse(String(init?.body ?? "{}")) as { id: number; params: { name: string } };
@@ -449,21 +467,13 @@ describe("Voxa 3D MCP adapter (voxa-mcp.ts)", () => {
         );
       }
       if (rpc.params.name === "create_export") {
-        return mcpJsonResponse(rpc.id, mcpToolResult({ id: "exp_stage_01", status: "queued" }));
-      }
-      if (rpc.params.name === "get_export") {
-        getExportCalls += 1;
-        if (getExportCalls === 1) {
-          return mcpJsonResponse(rpc.id, mcpToolResult({ id: "exp_stage_01", status: "processing", progress: 40 }));
-        }
-        return mcpJsonResponse(
-          rpc.id,
-          mcpToolResult({ id: "exp_stage_01", status: "ready", model_url: "https://cdn.voxa3d.ai/exported-10k.glb" }),
-        );
+        createExportCalls += 1;
+        throw new Error("create_export should be skipped by default");
       }
       throw new Error(`Unexpected tool: ${rpc.params.name}`);
     });
 
+    const persistedBytes = new Map<string, Uint8Array>();
     const res = await generateModel3dWithJournal({
       projectId: "proj-voxa-stages",
       journal,
@@ -486,11 +496,25 @@ describe("Voxa 3D MCP adapter (voxa-mcp.ts)", () => {
           ...(poll.progressPct !== undefined ? { progressPct: poll.progressPct } : {}),
         });
       },
-      persistArtifact: async () => ({ localPath: "assets/models/hero.glb" }),
-      readPersistedArtifact: async () => glb,
+      persistArtifact: async ({ bytes }) => {
+        persistedBytes.set("assets/models/hero.glb", bytes);
+        return { localPath: "assets/models/hero.glb" };
+      },
+      readPersistedArtifact: async () => persistedBytes.get("assets/models/hero.glb")!,
     });
 
     expect(res.outcome.outcome).toBe("completed");
+    expect(createExportCalls).toBe(0);
+    // Hero prompt automatically classified to 100,000 polycount budget!
+    expect(res.job.model3dResume?.assetTier).toBe("hero");
+    expect(res.job.model3dResume?.targetPolycount).toBe(100_000);
+    if (res.outcome.outcome === "completed") {
+      const inspected = await inspectGlbBufferAsync(res.outcome.bytes, {
+        strictGeometry: { maxTriangles: 300_000, maxVertices: 900_000 },
+      });
+      expect(inspected.geometryVerified).toBe(true);
+      expect(inspected.extensionsUsed).toContain("KHR_draco_mesh_compression");
+    }
     // 1) 429 concurrency queue emitted friendly progress before retry
     expect(progressEvents[0]).toMatchObject({
       status: "pending",
@@ -500,8 +524,6 @@ describe("Voxa 3D MCP adapter (voxa-mcp.ts)", () => {
     expect(progressEvents[1]).toMatchObject({ status: "pending", warning: VOXA_3D_PHASE_MESSAGES.queued });
     // 3) Remote IN_PROGRESS -> generating
     expect(progressEvents[2]).toMatchObject({ status: "running", progressPct: 55, warning: VOXA_3D_PHASE_MESSAGES.generating });
-    // 4) Remote export processing -> exporting
-    expect(progressEvents[3]).toMatchObject({ status: "running", progressPct: 40, warning: VOXA_3D_PHASE_MESSAGES.exporting });
 
     // Friendly status helper checks
     expect(resolveVoxa3dFriendlyStatus({ waitingForCapacity: true })).toMatchObject({
@@ -707,9 +729,11 @@ describe("Voxa 3D MCP adapter (voxa-mcp.ts)", () => {
       expect(Buffer.from(result.outcome.bytes)).toEqual(glbBytes);
     }
     expect(submissionKeys).toEqual(Array(capacityRejected ? 2 : 1).fill(result.job.jobId));
-    // Omitted targetPolycount defaults to DEFAULT_VOXA_EXPORT_POLYCOUNT, and mesh mode omits texture_size
-    expect(exportTargetSeen).toBe(DEFAULT_VOXA_EXPORT_POLYCOUNT);
+    // Default skips cloud create_export completely and records 50k standard targetPolycount in resume settings
+    expect(exportTargetSeen).toBeUndefined();
     expect(exportTextureSeen).toBeUndefined();
+    expect(result.job.model3dResume?.targetPolycount).toBe(DEFAULT_VOXA_EXPORT_POLYCOUNT);
+    expect(result.job.model3dResume?.assetTier).toBe("standard");
 
     // Resuming completed job replays persisted artifact without creating another paid task
     const resumed = await resumeModel3dWithJournal(
@@ -807,9 +831,10 @@ describe("Voxa 3D MCP adapter (voxa-mcp.ts)", () => {
     const cfg = { protocol: "voxa-3d-mcp" as const, apiKey: "vx_live_ckpt_test", fetchImpl };
     const createdExports: Array<{ exportId: string; targetPolycount?: number; textureSize?: number }> = [];
 
-    // First poll creates export, fires onExportCreated, and times out export wait (falls back or returns running)
+    // Legacy opt-in poll creates export, fires onExportCreated, and returns ready URL
     const first = await pollVoxaMcpModel3dJob(cfg, "task_ckpt_1", {
       targetPolycount: 10000,
+      useCloudExport: true,
       sleepImpl: async () => {},
       onExportCreated: (ckpt) => createdExports.push(ckpt),
     });
@@ -817,7 +842,7 @@ describe("Voxa 3D MCP adapter (voxa-mcp.ts)", () => {
     expect(createdExports).toEqual([{ exportId: "exp_ckpt_42", targetPolycount: 10000, textureSize: 1024 }]);
     expect(first.status).toBe("completed");
 
-    // Second poll with existingExportId MUST skip create_export and poll get_export directly!
+    // Second poll with existingExportId (backward compat for in-flight checkpointed exports) MUST skip create_export and poll get_export directly!
     const second = await pollVoxaMcpModel3dJob(cfg, "task_ckpt_1", {
       targetPolycount: 10000,
       existingExportId: "exp_ckpt_42",
@@ -830,7 +855,7 @@ describe("Voxa 3D MCP adapter (voxa-mcp.ts)", () => {
     });
   });
 
-  it("scopes provider keys by project and does not recreate an export after a lost response", async () => {
+  it("scopes provider keys by project and retries transient raw GLB download without calling cloud create_export", async () => {
     const journal = new InMemoryMediaJobJournal();
     const glb = makeTinyGlb();
     const keys: unknown[] = [];
@@ -852,9 +877,8 @@ describe("Voxa 3D MCP adapter (voxa-mcp.ts)", () => {
           model_urls: { glb: "https://cdn.voxa3d.ai/raw.glb" },
         }));
       }
-      expect(rpc.params.name).toBe("create_export");
       exports++;
-      throw new Error("Export reply was lost");
+      throw new Error(`Unexpected export RPC: ${rpc.params.name}`);
     };
     for (const projectId of ["p1", "p2"]) {
       const result = await generateModel3dWithJournal({
@@ -866,19 +890,15 @@ describe("Voxa 3D MCP adapter (voxa-mcp.ts)", () => {
         sleepImpl: async () => {}, maxPollAttempts: 4,
       });
       expect(result.outcome.outcome).toBe("completed");
-      expect(result.job.checkpoint).toMatchObject({
-        voxaExportStarted: true,
-        voxaExportStartedAt: expect.any(String),
-        voxaExportFallbackReason: expect.stringContaining("Export reply was lost"),
-      });
+      expect(result.job.checkpoint).toBeNull();
     }
-    expect(exports).toBe(2);
+    expect(exports).toBe(0);
     expect(new Set(keys).size).toBe(2);
     expect(downloads).toBe(3);
     journal.close();
   });
 
-  it("P1-2: keeps Voxa3D get_export pending across resume_media windows without silently falling back to rawGlbUrl", async () => {
+  it("P1-2: preserves backward compatibility for legacy checkpointed voxaExportId across resume_media windows without silently falling back to rawGlbUrl", async () => {
     const journal = new InMemoryMediaJobJournal();
     const decimatedGlb = makeTinyGlb(96);
     const rawGlb = makeTinyGlb(256);
@@ -902,9 +922,6 @@ describe("Voxa 3D MCP adapter (voxa-mcp.ts)", () => {
         id: number;
         params: { name: string; arguments: Record<string, unknown> };
       };
-      if (rpc.params.name === "text_to_3d") {
-        return mcpJsonResponse(rpc.id, mcpToolResult({ id: "task_voxa_p1_2", status: "PENDING" }));
-      }
       if (rpc.params.name === "get_task") {
         return mcpJsonResponse(
           rpc.id,
@@ -941,40 +958,51 @@ describe("Voxa 3D MCP adapter (voxa-mcp.ts)", () => {
 
     const cfg = { protocol: "voxa-3d-mcp" as const, providerId: "voxa3d", apiKey: "vx_live_p1_2_resume", fetchImpl };
 
-    // Window 1: 60s window expires while get_export is still processing -> MUST stay pending with checkpointed voxaExportId!
-    const run1 = await generateModel3dWithJournal({
+    // Seed a legacy journal row that already had an in-flight voxaExportId checkpoint before the zero-Blender upgrade.
+    const claimed = journal.claimSubmission({
       projectId: "proj-p1-2",
-      journal,
-      config: cfg,
-      request: {
-        idempotencyKey: "op-voxa-export-resume",
-        providerAccountId: "voxa3d",
-        prompt: "cute plush puppy fighter",
-        mode: "text-to-3d",
-        targetPolycount: 18_000,
-        texture: true,
-        pbr: true,
-        rig: false,
-      },
-      exportMaxPolls: 3,
-      maxPollAttempts: 1,
-      nowImpl: () => fakeNow,
-      sleepImpl: async () => {
-        fakeNow += 20_000; // 3 polls = 60s elapsed
-      },
-      persistArtifact: async () => ({ localPath: "assets/models/puppy.glb" }),
-      readPersistedArtifact: async () => decimatedGlb,
+      kind: "model3d",
+      providerId: "voxa3d",
+      providerAccountId: "voxa3d",
+      model: "textured",
+      idempotencyKey: "op-voxa-export-resume",
+      requestFingerprint: "f".repeat(64),
     });
+    const submitted = journal.recordRemoteSubmitted(claimed.job.jobId, {
+      providerJobId: "task_voxa_p1_2",
+      expectedVersion: claimed.job.version,
+    });
+    journal.recordCheckpoint(submitted.jobId, {
+      checkpoint: {
+        voxaExportStarted: true,
+        voxaExportId: "exp_resume_77",
+        voxaExportPolycount: 20_000,
+        voxaExportTextureSize: 1024,
+        voxaExportStartedAt: new Date(fakeNow).toISOString(),
+      },
+      expectedVersion: submitted.version,
+    });
+
+    // Window 1: 60s window expires while get_export is still processing -> MUST stay pending with checkpointed voxaExportId!
+    const run1 = await resumeModel3dWithJournal(
+      {
+        journal,
+        exportMaxPolls: 3,
+        maxPollAttempts: 1,
+        nowImpl: () => fakeNow,
+        sleepImpl: async () => {
+          fakeNow += 20_000;
+        },
+        persistArtifact: async () => ({ localPath: "assets/models/puppy.glb" }),
+        readPersistedArtifact: async () => decimatedGlb,
+      },
+      submitted.jobId,
+      cfg,
+    );
     expect(run1.outcome.outcome).toBe("pending");
     expect(run1.job.status).toBe("submitted");
     expect(run1.job.ownerPid).toBeNull();
-    expect(run1.job.checkpoint).toMatchObject({
-      voxaExportId: "exp_resume_77",
-      voxaExportPolycount: 20_000,
-      voxaExportTextureSize: 1024,
-      voxaExportStartedAt: expect.any(String),
-    });
-    expect(createExportCalls).toBe(1);
+    expect(createExportCalls).toBe(0);
     expect(rawDownloadCalls).toBe(0);
 
     // Window 2: hits a transient 503 on get_export -> STILL keeps pending, no create_export duplicate, no raw fallback!
@@ -991,11 +1019,11 @@ describe("Voxa 3D MCP adapter (voxa-mcp.ts)", () => {
         persistArtifact: async () => ({ localPath: "assets/models/puppy.glb" }),
         readPersistedArtifact: async () => decimatedGlb,
       },
-      run1.job.jobId,
+      submitted.jobId,
       cfg,
     );
     expect(run2.outcome.outcome).toBe("pending");
-    expect(createExportCalls).toBe(1);
+    expect(createExportCalls).toBe(0);
     expect(rawDownloadCalls).toBe(0);
 
     // Window 3: resumes exact voxaExportId -> get_export becomes ready -> downloads decimated GLB cleanly!
@@ -1012,7 +1040,7 @@ describe("Voxa 3D MCP adapter (voxa-mcp.ts)", () => {
         persistArtifact: async () => ({ localPath: "assets/models/puppy.glb" }),
         readPersistedArtifact: async () => decimatedGlb,
       },
-      run1.job.jobId,
+      submitted.jobId,
       cfg,
     );
     expect(run3.outcome.outcome).toBe("completed");
@@ -1021,34 +1049,28 @@ describe("Voxa 3D MCP adapter (voxa-mcp.ts)", () => {
       expect(run3.outcome.warning).toBeUndefined();
       expect(run3.outcome.exportFallbackReason).toBeUndefined();
     }
-    expect(createExportCalls).toBe(1);
+    expect(createExportCalls).toBe(0);
     expect(decimatedDownloadCalls).toBe(1);
     expect(rawDownloadCalls).toBe(0);
     journal.close();
   });
 
-  it("P1-2: falls back to rawGlbUrl with explicit redacted warning ONLY on terminal export failure or explicit long wait ceiling", async () => {
+  it("P1-2: falls back to rawGlbUrl with explicit redacted warning ONLY on terminal legacy export failure or explicit long wait ceiling", async () => {
     const secret = "vx_live_secret_fallback_999";
     const rawGlb = makeTinyGlb(128);
 
-    // Case A: server explicitly reports export status="failed" -> falls back with redacted warning + exportFallbackReason
+    // Case A: legacy checkpointed export explicitly reports status="failed" -> falls back with redacted warning + exportFallbackReason
     const journalA = new InMemoryMediaJobJournal();
     const fetchFailed: typeof fetch = vi.fn(async (input, init) => {
       if (String(input).includes("/raw-failed.glb")) {
         return new Response(new Uint8Array(rawGlb), { status: 200, headers: { "Content-Type": "model/gltf-binary" } });
       }
       const rpc = JSON.parse(String(init?.body ?? "{}")) as { id: number; params: { name: string } };
-      if (rpc.params.name === "text_to_3d") {
-        return mcpJsonResponse(rpc.id, mcpToolResult({ id: "task_exp_fail", status: "PENDING" }));
-      }
       if (rpc.params.name === "get_task") {
         return mcpJsonResponse(
           rpc.id,
           mcpToolResult({ id: "task_exp_fail", mode: "textured", status: "SUCCEEDED", model_urls: { glb: "https://cdn.voxa3d.ai/raw-failed.glb" } }),
         );
-      }
-      if (rpc.params.name === "create_export") {
-        return mcpJsonResponse(rpc.id, mcpToolResult({ id: "exp_fail_1", status: "queued" }));
       }
       if (rpc.params.name === "get_export") {
         return mcpJsonResponse(
@@ -1059,23 +1081,33 @@ describe("Voxa 3D MCP adapter (voxa-mcp.ts)", () => {
       throw new Error(`Unexpected RPC tool: ${rpc.params.name}`);
     });
     const cfgA = { protocol: "voxa-3d-mcp" as const, providerId: "voxa3d", apiKey: secret, fetchImpl: fetchFailed };
-    const resA = await generateModel3dWithJournal({
+    const claimA = journalA.claimSubmission({
       projectId: "proj-p1-2-fail",
-      journal: journalA,
-      config: cfgA,
-      request: {
-        idempotencyKey: "op-voxa-export-fail",
-        providerAccountId: "voxa3d",
-        prompt: "spiky crystal crown",
-        mode: "text-to-3d",
-        texture: true,
-        pbr: true,
-        rig: false,
-      },
-      sleepImpl: async () => {},
-      persistArtifact: async () => ({ localPath: "assets/models/crown.glb" }),
-      readPersistedArtifact: async () => rawGlb,
+      kind: "model3d",
+      providerId: "voxa3d",
+      providerAccountId: "voxa3d",
+      model: "textured",
+      idempotencyKey: "op-voxa-export-fail",
+      requestFingerprint: "e".repeat(64),
     });
+    const subA = journalA.recordRemoteSubmitted(claimA.job.jobId, {
+      providerJobId: "task_exp_fail",
+      expectedVersion: claimA.job.version,
+    });
+    journalA.recordCheckpoint(subA.jobId, {
+      checkpoint: { voxaExportStarted: true, voxaExportId: "exp_fail_1", voxaExportStartedAt: new Date().toISOString() },
+      expectedVersion: subA.version,
+    });
+    const resA = await resumeModel3dWithJournal(
+      {
+        journal: journalA,
+        sleepImpl: async () => {},
+        persistArtifact: async () => ({ localPath: "assets/models/crown.glb" }),
+        readPersistedArtifact: async () => rawGlb,
+      },
+      subA.jobId,
+      cfgA,
+    );
     expect(resA.outcome.outcome).toBe("completed");
     if (resA.outcome.outcome === "completed") {
       expect(resA.outcome.warning).toContain('status "failed"');

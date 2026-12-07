@@ -1,4 +1,4 @@
-import type { GlbInspectionReport } from "@pressmake/core";
+import { inspectGlbBufferAsync, type GlbInspectionReport } from "@pressmake/core";
 
 export type ModelSlotFitCategory = "character" | "static-prop";
 export type ModelSlotFitStatus = "ok" | "adaptable" | "rejected";
@@ -349,4 +349,35 @@ export function assertModelSlotFit(
     return report;
   }
   throw new ModelSlotFitError(report);
+}
+
+/**
+ * Inspects two raw GLB buffers (including Draco-compressed meshes via `inspectGlbBufferAsync`)
+ * and evaluates model slot compatibility.
+ */
+export async function evaluateModelSlotFitFromBuffers(
+  beforeBytes: Uint8Array,
+  afterBytes: Uint8Array,
+  options?: ModelSlotFitOptions & {
+    readonly maxFileBytes?: number;
+    readonly signal?: AbortSignal;
+    readonly strictGeometry?: { maxTriangles: number; maxVertices: number };
+  },
+): Promise<{
+  readonly before: GlbInspectionReport;
+  readonly after: GlbInspectionReport;
+  readonly report: ModelSlotFitReport;
+}> {
+  const readOpts = {
+    ...(options?.maxFileBytes !== undefined ? { maxFileBytes: options.maxFileBytes } : {}),
+    ...(options?.signal ? { signal: options.signal } : {}),
+  };
+  const [before, after] = await Promise.all([
+    inspectGlbBufferAsync(beforeBytes, readOpts),
+    inspectGlbBufferAsync(afterBytes, {
+      ...readOpts,
+      ...(options?.strictGeometry ? { strictGeometry: options.strictGeometry } : {}),
+    }),
+  ]);
+  return { before, after, report: evaluateModelSlotFit(before, after, options) };
 }

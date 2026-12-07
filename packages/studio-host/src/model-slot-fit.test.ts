@@ -1,9 +1,16 @@
-import { generateProceduralGlbBuffer, inspectGlbBuffer, type GlbInspectionReport } from "@pressmake/core";
+import {
+  generateProceduralGlbBuffer,
+  inspectGlbBuffer,
+  optimizeGlbZeroBlender,
+  type GlbInspectionReport,
+} from "@pressmake/core";
 import { describe, expect, it } from "vitest";
 import {
+  MAX_SLOT_MODEL_TRIANGLES,
   ModelSlotFitError,
   assertModelSlotFit,
   evaluateModelSlotFit,
+  evaluateModelSlotFitFromBuffers,
   inferModelSlotFitCategory,
 } from "./model-slot-fit.js";
 
@@ -176,5 +183,33 @@ describe("character vs static-prop slot fit and adaptable normalization/rig rout
         assertModelSlotFit(normBlue, bad, { slotId: "hero-astral-blade", allowAdaptable: true }),
       ).toThrow(ModelSlotFitError);
     }
+  });
+
+  it("verifies real Draco-compressed GLBs via evaluateModelSlotFitFromBuffers with strictGeometry", async () => {
+    const beforeBuf = generateProceduralGlbBuffer({ preset: "crate", scale: 1 }).glbBuffer;
+    const rawAfter = generateProceduralGlbBuffer({ preset: "crate", scale: 1, primaryHex: "#FF9933" }).glbBuffer;
+    const dracoAfter = await optimizeGlbZeroBlender(rawAfter, { targetPolycount: 50_000, draco: true });
+    expect(dracoAfter.dracoEncoded).toBe(true);
+
+    const direct = await evaluateModelSlotFitFromBuffers(beforeBuf, dracoAfter.bytes, {
+      slotId: "hero-astral-blade",
+      strictGeometry: { maxTriangles: MAX_SLOT_MODEL_TRIANGLES, maxVertices: MAX_SLOT_MODEL_TRIANGLES * 3 },
+    });
+    expect(direct.after.geometryVerified).toBe(true);
+    expect(direct.after.extensionsUsed).toContain("KHR_draco_mesh_compression");
+    expect(direct.report.status).toBe("ok");
+
+    // Small Draco model (0.2m) against 1m hero slot -> adaptable with needsNormalization=true (NOT rejected!)
+    const smallDraco = await optimizeGlbZeroBlender(
+      generateProceduralGlbBuffer({ preset: "crate", scale: 0.2 }).glbBuffer,
+      { targetPolycount: 50_000, draco: true },
+    );
+    const adaptable = await evaluateModelSlotFitFromBuffers(beforeBuf, smallDraco.bytes, {
+      slotId: "hero-astral-blade",
+      strictGeometry: { maxTriangles: MAX_SLOT_MODEL_TRIANGLES, maxVertices: MAX_SLOT_MODEL_TRIANGLES * 3 },
+    });
+    expect(adaptable.after.geometryVerified).toBe(true);
+    expect(adaptable.report.status).toBe("adaptable");
+    expect(adaptable.report.needsNormalization).toBe(true);
   });
 });
