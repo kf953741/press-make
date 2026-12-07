@@ -1120,3 +1120,15 @@ it("normalizes unrigged actors purely via zero-Blender wasm-normalized mode with
   expect(sidecar.actorId).toBe("hero-wasm");
   expect(sidecar.sourceGlbSha256).toBe(res.outputSha256);
 });
+
+it("centers a grounded slot model that already matches the target height", async () => {
+  const input = withDocument(buildMinimalValidGlb(), (doc) => { doc.nodes[0].translation = [3, 0, -2]; });
+  const source = await fixture(input);
+  const output = await processActorGlbInWorkspace({ ...source,
+    outputRelPath: "assets/centered.glb", preferWasm: true, centerOnOrigin: true,
+  });
+  expect(output.mode).toBe("wasm-normalized");
+  expect(output.inspection.bounds).toMatchObject({ min: [-0.5, 0, 0], max: [0.5, 1, 0] });
+  expect(await readFile(path.join(source.workspaceDir, source.inputRelPath))).toEqual(input);
+  expect(output.contract.sourceGlbSha256).toBe(sha256Hex(await readFile(path.join(source.workspaceDir, output.outputPath))));
+});

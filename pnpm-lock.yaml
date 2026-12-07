@@ -126,6 +126,9 @@ importers:
       '@pressmake/protocol':
         specifier: workspace:*
         version: link:../../packages/protocol
+      '@pressmake/three-runtime':
+        specifier: workspace:*
+        version: link:../../packages/three-runtime
       three:
         specifier: ^0.174.0
         version: 0.174.0
@@ -225,6 +228,9 @@ importers:
       '@pressmake/protocol':
         specifier: workspace:*
         version: link:../protocol
+      '@pressmake/three-runtime':
+        specifier: workspace:*
+        version: link:../three-runtime
       draco3dgltf:
         specifier: ^1.5.9
         version: 1.5.9

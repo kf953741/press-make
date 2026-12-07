@@ -1,5 +1,6 @@
 import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, watch as watchDirectory } from "node:fs";
 import { copyFile, cp, lstat, mkdir, readdir, rm, writeFile } from "node:fs/promises";
+import { createRequire } from "node:module";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
@@ -29,14 +30,23 @@ const bundleOutputs = ["app.js", "glb-webgl.js"];
 
 const INCLUDE_LINE_RE = /^([ \t]*)<!--\s*@include\s+([^>\s]+?)\s*-->[ \t]*$/gm;
 const INCLUDE_INLINE_RE = /<!--\s*@include\s+([^>\s]+?)\s*-->/g;
-const DRACO_WASM_WRAPPER_RE = /[\\/]examples[\\/]jsm[\\/]libs[\\/]draco[\\/]gltf[\\/]draco_wasm_wrapper\.js$/;
+const DRACO_ASSET_RE = /[\\/]draco[\\/]gltf[\\/](?:draco_wasm_wrapper\.js|draco_decoder\.wasm)$/;
 
 function createDracoWrapperPlugin() {
+  const require = createRequire(import.meta.url);
+  const trustedDir = realpathSync(path.dirname(require.resolve("three/addons/libs/draco/gltf/draco_wasm_wrapper.js")));
   return {
     name: "workbench-draco-wasm-wrapper",
     setup(builder) {
-      builder.onLoad({ filter: DRACO_WASM_WRAPPER_RE }, async (args) => {
-        const rawSource = readFileSync(args.path, "utf8");
+      builder.onLoad({ filter: DRACO_ASSET_RE }, (args) => {
+        const file = path.basename(args.path);
+        const expected = path.join(trustedDir, file);
+        if (path.relative(expected, args.path) !== "") return;
+        if (path.relative(expected, realpathSync(expected)) !== "") {
+          throw new Error(`Draco asset resolves outside its expected path: ${file}`);
+        }
+        if (file === "draco_decoder.wasm") return { contents: readFileSync(expected), loader: "binary" };
+        const rawSource = readFileSync(expected, "utf8");
         const browserSource = rawSource
           .replace(/\brequire\s*\(\s*["']fs["']\s*\)/g, "void 0")
           .replace(/\brequire\s*\(\s*["']path["']\s*\)/g, "void 0");
@@ -258,9 +268,6 @@ function glbWebGlBuildOptions(outDir, sourcemap) {
     ...sharedBuildOptions(outDir, sourcemap),
     entryPoints: {
       "glb-webgl": path.join(srcDir, "glb-webgl.ts"),
-    },
-    loader: {
-      ".wasm": "binary",
     },
     plugins: [createDracoWrapperPlugin()],
   };

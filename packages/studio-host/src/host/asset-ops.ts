@@ -393,6 +393,7 @@ async function adaptLocalModelForSlotIfNeeded(params: {
       targetHeightMeters: fit.targetHeightMeters ?? beforeInspection.heightMeters ?? 1.75,
       autoRig,
       preferWasm: !autoRig,
+      centerOnOrigin: fit.needsNormalization,
       preserveOriginalGeometry: true,
       textureEncoding: "preserve",
       ...(signal ? { signal } : {}),

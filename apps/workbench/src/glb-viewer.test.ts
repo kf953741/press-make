@@ -1159,8 +1159,8 @@ describe("3D Previewer on-demand rendering, DPR cap, renderer reuse & pause life
     expect(await viewer.loadGlbBytes(dracoWebpBytes)).toBeNull();
     expect(onError).toHaveBeenCalledOnce();
     const reportedErr = onError.mock.calls[0]?.[0] as Error;
-    expect(reportedErr.message).toContain("Draco");
-    expect(reportedErr.message).toContain("WebGL");
+    expect(reportedErr.message).toContain("启用 3D 加速");
+    expect(reportedErr.message).toContain("压缩模型");
     viewer.dispose();
   });
 });

@@ -885,7 +885,11 @@ async function resolveOptimizedVoxaExportUrl(
 
   if (opts?.existingExportFallbackReason) return { state: "fallback", reason: opts.existingExportFallbackReason };
   const existingExportId = safeVoxaId(opts?.existingExportId, secrets);
-  if (existingExportId) return pollExistingExport(existingExportId, opts?.exportStartedAtMs ?? now());
+  if (opts?.existingExportId !== undefined) {
+    return existingExportId
+      ? pollExistingExport(existingExportId, opts.exportStartedAtMs ?? now())
+      : { state: "fallback", reason: "Saved Voxa3D export ID is invalid. Using the original GLB." };
+  }
 
   opts?.signal?.throwIfAborted();
   if (opts?.beforeExportCreate?.() === false) {

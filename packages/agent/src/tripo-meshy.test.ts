@@ -10,6 +10,7 @@ import {
   DEFAULT_TRIPO_BASE_URL,
   DEFAULT_TRIPO_MODEL,
   Model3dProviderError,
+  claimModel3dSubmission,
   downloadModel3dArtifact,
   generateModel3dWithJournal,
   pollMeshyModel3dJob,
@@ -482,9 +483,59 @@ describe("downloadModel3dArtifact security & validation", () => {
       ),
     ).rejects.toThrow(/maximum allowed limit/i);
   });
+
+  it("streams an 80 MiB raw GLB with a split header inside the byte limit", async () => {
+    const fullLength = 80 * 1024 * 1024;
+    const header = makeTinyGlb(0);
+    header.writeUInt32LE(fullLength, 8);
+    const chunk = new Uint8Array(1024 * 1024).fill(0x20);
+    let sent = header.byteLength;
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new Uint8Array(header.subarray(0, 5)));
+        controller.enqueue(new Uint8Array(header.subarray(5)));
+      },
+      pull(controller) {
+        const part = chunk.subarray(0, Math.min(fullLength - sent, chunk.length));
+        controller.enqueue(part);
+        sent += part.byteLength;
+        if (sent === fullLength) controller.close();
+      },
+    });
+    const result = await downloadModel3dArtifact({ fetchImpl: async () => new Response(stream) }, "https://cdn.example.test/raw.glb");
+    expect(result.bytes.byteLength).toBe(fullLength);
+    expect(result.bytes[fullLength - 1]).toBe(0x20);
+    expect(result.contentHash).toBe(sha256Hex(result.bytes));
+  });
+
+  it("cancels a stalled body when the download times out", async () => {
+    const cancel = vi.fn();
+    const stream = new ReadableStream<Uint8Array>({ cancel });
+    await expect(downloadModel3dArtifact(
+      { fetchImpl: async () => new Response(stream) },
+      "https://cdn.example.test/stalled.glb",
+      { timeoutMs: 20 },
+    )).rejects.toThrow();
+    expect(cancel).toHaveBeenCalledOnce();
+  });
 });
 
 describe("generateModel3dWithJournal crash/timeout recovery & idempotency", () => {
+  it("binds the effective local mesh target to a new operation's request fingerprint", () => {
+    const journal = new InMemoryMediaJobJournal();
+    const params = {
+      projectId: "project-3d-tier",
+      config: { protocol: "tripo-3d" as const },
+      journal,
+      request: {
+        idempotencyKey: "model-tier", providerAccountId: "tripo-3d", prompt: "A wooden crate",
+        mode: "text-to-3d" as const, texture: true, pbr: true, rig: false,
+      },
+    };
+    expect(claimModel3dSubmission(params).model3dResume.targetPolycount).toBe(50_000);
+    expect(() => claimModel3dSubmission({ ...params, request: { ...params.request, assetTier: "hero" } }))
+      .toThrow(/different request fingerprint/);
+  });
   it("records providerJobId before polling, resumes after timeout without double-POST, and reuses completed", async () => {
     const glb = makeTinyGlb(64);
     const journal = new InMemoryMediaJobJournal();

@@ -19,6 +19,7 @@ files:
   - "!stage-meta.json"
 
 extraResources:
+  # Sharp's .node and adjacent DLLs/libvips must be loaded from the filesystem.
   - from: extra-runtime
     to: pressmake-runtime
     filter:

@@ -1,4 +1,4 @@
-import { Document, NodeIO } from "@gltf-transform/core";
+import { Document, NodeIO, type GLTF } from "@gltf-transform/core";
 import sharp from "sharp";
 import { describe, expect, it } from "vitest";
 import {
@@ -13,6 +13,7 @@ import {
   inspectGlbBuffer,
   inspectGlbBufferAsync,
   inspectGlbTextureSlots,
+  readGlbDocument,
 } from "./glb.js";
 import { assessGlbRuntimeIntake, assessGlbRuntimeIntakeAsync } from "./glb-runtime-intake.js";
 import {
@@ -22,6 +23,20 @@ import {
   resolveModel3dTargetPolycount,
 } from "./glb-wasm-optimizer.js";
 import { buildSkinnedHumanoidGlb } from "./humanoid-glb.fixture.js";
+
+function editGlbJson(bytes: Uint8Array, edit: (json: GLTF.IGLTF) => void): Buffer {
+  const source = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const { doc } = readGlbDocument(source);
+  const json = doc as unknown as GLTF.IGLTF;
+  edit(json);
+  const jsonBytes = Buffer.from(JSON.stringify(json));
+  const padding = Buffer.alloc((4 - jsonBytes.length % 4) % 4, 0x20);
+  const binChunk = source.subarray(20 + source.readUInt32LE(12));
+  const header = Buffer.from(source.subarray(0, 20));
+  header.writeUInt32LE(jsonBytes.length + padding.length, 12);
+  header.writeUInt32LE(20 + jsonBytes.length + padding.length + binChunk.length, 8);
+  return Buffer.concat([header, jsonBytes, padding, binChunk]);
+}
 
 /**
  * Builds a watertight 6-chart UV-mapped cube-sphere (6 separate UV islands meeting along 12 UV seams,
@@ -159,6 +174,9 @@ describe("Zero-Blender 50k/100k model3d tiering & WASM optimizer", () => {
     expect(resolveModel3dTargetPolycount({ assetTier: "hero", prompt: "simple stone block" })).toBe(100_000);
     expect(resolveModel3dTargetPolycount({ budgetTier: "hero", prompt: "crate" })).toBe(100_000);
     expect(resolveModel3dTargetPolycount({ assetTier: "standard", prompt: "main protagonist hero" })).toBe(50_000);
+    expect(resolveModel3dTargetPolycount({ assetTier: "standard", budgetTier: "hero" })).toBe(50_000);
+    expect(resolveModel3dTargetPolycount({ slotId: "player-kart", prompt: "race against enemy minions" })).toBe(100_000);
+    expect(resolveModel3dTargetPolycount({ prompt: "独立船桨" })).toBe(50_000);
 
     // Auto-detected player heroes, MOBA champions, and player-driven racing cars / ships / spacecraft -> 100k
     for (const heroCase of [
@@ -323,6 +341,66 @@ describe("Zero-Blender 50k/100k model3d tiering & WASM optimizer", () => {
     expect(report.valid).toBe(true);
     expect(report.geometryVerified).toBe(true);
     expect(report.textureCount).toBe(2);
+  });
+
+  it("rejects malformed compressed metadata throughout the GLB and safely optimizes a valid Draco input again", async () => {
+    const source = await buildWatertightHighPolyUvSeamGlb({ subdiv: 3 });
+    const compressed = await optimizeGlbZeroBlender(source);
+    expect(compressed.dracoEncoded).toBe(true);
+    const strictGeometry = { maxTriangles: 1000, maxVertices: 3000 };
+    const uncompressed = await optimizeGlbZeroBlender(compressed.bytes, { draco: false });
+    expect(uncompressed.outputTriangles).toBe(compressed.outputTriangles);
+    expect((await inspectGlbBufferAsync(uncompressed.bytes, { strictGeometry })).geometryVerified).toBe(true);
+
+    const invalid = editGlbJson(compressed.bytes, (doc) => {
+      // Keep the valid mesh in the active scene and place a malformed copy in another scene.
+      const copy = JSON.parse(JSON.stringify(doc.meshes![0])) as GLTF.IMesh;
+      const ext = copy.primitives[0]!.extensions!.KHR_draco_mesh_compression as { attributes: Record<string, number> };
+      ext.attributes.NORMAL = 1000;
+      doc.meshes!.push(copy);
+      doc.scenes!.push({ nodes: [doc.nodes!.length] });
+      doc.nodes!.push({ mesh: 1 });
+    });
+    await expect(inspectGlbBufferAsync(invalid, { strictGeometry })).rejects.toThrow(/Draco vertex attribute/);
+    await expect(optimizeGlbZeroBlender(invalid)).rejects.toThrow(/Draco vertex attribute/);
+    expect((await inspectGlbBufferAsync(invalid)).geometryVerified).toBe(false);
+    await expect(inspectGlbBufferAsync(compressed.bytes, {
+      strictGeometry: { maxTriangles: 1, maxVertices: 3000 },
+    })).rejects.toThrow(/budget/);
+
+    const truncated = editGlbJson(compressed.bytes, (doc) => {
+      const extension = doc.meshes![0]!.primitives[0]!.extensions!.KHR_draco_mesh_compression as { bufferView: number };
+      doc.bufferViews![extension.bufferView]!.byteLength = 11;
+    });
+    await expect(inspectGlbBufferAsync(truncated, { strictGeometry })).rejects.toThrow(/compressed glTF geometry/);
+    expect((await inspectGlbBufferAsync(compressed.bytes, { strictGeometry })).geometryVerified).toBe(true);
+  });
+
+  it("keeps one-triangle primitives during reduction and rejects undefined normalization heights", async () => {
+    const io = new NodeIO();
+    const doc = await io.readBinary(await buildWatertightHighPolyUvSeamGlb({ subdiv: 12 }));
+    const buffer = doc.getRoot().listBuffers()[0]!;
+    const positions = doc.createAccessor("tiny", buffer).setType("VEC3")
+      .setArray(new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]));
+    const tiny = doc.createMesh("tiny").addPrimitive(doc.createPrimitive().setAttribute("POSITION", positions));
+    doc.getRoot().listScenes()[0]!.addChild(doc.createNode("tiny").setMesh(tiny));
+    const result = await optimizeGlbZeroBlender(await io.writeBinary(doc), { targetPolycount: 100, draco: false });
+    const output = await io.readBinary(result.bytes);
+    expect(output.getRoot().listMeshes().find((mesh) => mesh.getName() === "tiny")?.listPrimitives()[0]?.getIndices()?.getCount()).toBe(3);
+
+    const flat = editGlbJson(buildMinimalValidGlb(), (json) => { json.nodes![0]!.scale = [1, 0, 1]; });
+    await expect(optimizeGlbZeroBlender(flat, { targetHeightMeters: 1 })).rejects.toThrow(/positive model height/);
+    await expect(optimizeGlbZeroBlender(flat, { targetHeightMeters: NaN })).rejects.toThrow(/Invalid model target height/);
+  });
+
+  it("keeps shared root nodes linked to each scene during normalization", async () => {
+    const glb = editGlbJson(buildMinimalValidGlb(), (doc) => { doc.scenes!.push({ nodes: [0] }); });
+    const result = await optimizeGlbZeroBlender(glb, { targetHeightMeters: 2, draco: false });
+    const doc = await new NodeIO().readBinary(result.bytes);
+    const [first, alternate] = doc.getRoot().listScenes();
+    expect(first!.listChildren()).toHaveLength(1);
+    expect(alternate!.listChildren()[0]).toBe(first!.listChildren()[0]);
+    expect(first!.listChildren()[0]?.listChildren()[0]?.getMesh()).toBeTruthy();
   });
 
   it("only emits the soft polygon warning above 120,000 triangles (never for 50k/100k budgets)", async () => {

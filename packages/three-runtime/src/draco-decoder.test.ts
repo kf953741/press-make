@@ -552,4 +552,29 @@ describe("InlineDracoLoader (zero-Worker main-thread WASM decoder)", () => {
     expect(afterErr.getAttribute("position").count).toBe(4);
     afterErr.dispose();
   });
+
+  it("releases owned WASM objects after an attribute fails partway through decoding", async () => {
+    const draco = await loadInlineDracoModule();
+    const { dracoBuffer } = await buildRichDracoGlb();
+    const destroy = vi.spyOn(draco, "destroy");
+    const malloc = vi.spyOn(draco, "_malloc");
+    const free = vi.spyOn(draco, "_free");
+    try {
+      await expect(new InlineDracoLoader().decodeGeometry(dracoBuffer, {
+        attributeIDs: { position: 0, missing: 1000 },
+      })).rejects.toThrow(/Missing Draco attribute/);
+      expect(destroy).toHaveBeenCalledTimes(2); // Mesh and Decoder own the attribute and status objects.
+      expect(malloc.mock.results.length).toBeGreaterThanOrEqual(1);
+      for (const result of malloc.mock.results) {
+        if (result.type === "return" && result.value) expect(free).toHaveBeenCalledWith(result.value);
+      }
+    } finally {
+      destroy.mockRestore();
+      malloc.mockRestore();
+      free.mockRestore();
+    }
+    const geometry = await new InlineDracoLoader().decodeGeometry(dracoBuffer);
+    expect(geometry.getAttribute("position").count).toBe(4);
+    geometry.dispose();
+  });
 });

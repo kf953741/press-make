@@ -152,7 +152,7 @@ export function buildAi3dGeneratePayload(params: {
   const targetPolycount =
     typeof params.targetPolycount === "number" && Number.isFinite(params.targetPolycount) && params.targetPolycount >= 100
       ? Math.round(params.targetPolycount)
-      : DEFAULT_AI3D_TARGET_POLYCOUNT;
+      : params.assetTier === "hero" ? HERO_AI3D_TARGET_POLYCOUNT : DEFAULT_AI3D_TARGET_POLYCOUNT;
   const assetTier: Model3dAssetTier = params.assetTier ?? resolveAi3dAssetTier(targetPolycount);
   const composedPrompt = composeAi3dPrompt(params.rawPrompt, params.activePresets, params.maxPromptChars);
   const referencePayload = params.referenceImage

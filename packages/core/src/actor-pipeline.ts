@@ -605,6 +605,8 @@ export interface ProcessActorGlbOptions {
   signal?: AbortSignal;
   /** Prefer zero-Blender pure JS/WASM normalization when rigging/style baking is not required. */
   preferWasm?: boolean;
+  /** Center an off-axis model even if its height and ground plane already match. */
+  centerOnOrigin?: boolean;
   /** Enable/disable Draco mesh compression when using the zero-Blender WASM normalization path. */
   draco?: boolean;
   /** Optional test hook to invoke a controlled helper instead of system Blender. */
@@ -819,8 +821,10 @@ export async function processActorGlbInWorkspace(options: ProcessActorGlbOptions
     (wantsSmoothNormals && !hasSmoothNormals) ||
     styleMode !== "pbr",
   );
+  const needsCentering = options.centerOnOrigin && inspection.bounds && [0, 2].some((axis) =>
+    Math.abs(inspection.bounds!.min[axis]! * 0.5 + inspection.bounds!.max[axis]! * 0.5) > 0.002);
   const needsGeometryPass = needsDecompress || needsSimplify || needsMaterialUpgrade || options.autoRig ||
-    !inspection.bounds || Math.abs(inspection.bounds.min[1]) > 0.002 ||
+    needsCentering || !inspection.bounds || Math.abs(inspection.bounds.min[1]) > 0.002 ||
     Math.abs(inspection.bounds.max[1] - targetHeight) > 0.002 ||
     (role === "humanoid_actor" && !inspection.hasSkinningAttributes) ||
     needsStylePass;
@@ -848,6 +852,7 @@ export async function processActorGlbInWorkspace(options: ProcessActorGlbOptions
       draco: wasmDraco,
       ...(needsGeometryPass ? { targetHeightMeters: targetHeight, groundAndCenter: true } : {}),
       textureEncoding,
+      skipSimplify: !needsSimplify,
       preserveDeformationGeometry: !explicitMaxTriangles,
       ...(signal ? { signal } : {}),
     });

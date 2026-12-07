@@ -160,7 +160,7 @@ const THREE_RUNTIME_IMPORTS = new Set([
   `${THREE_RUNTIME_PACKAGE}/capabilities/world-dressing`,
 ]);
 const RESERVED_STATIC_ASSET_NAMES_LOWER = new Set(["main.js", "style.css"]);
-const DRACO_WASM_WRAPPER_RE = /[\\/]examples[\\/]jsm[\\/]libs[\\/]draco[\\/]gltf[\\/]draco_wasm_wrapper\.js$/;
+const DRACO_ASSET_RE = /[\\/]draco[\\/]gltf[\\/](?:draco_wasm_wrapper\.js|draco_decoder\.wasm)$/;
 const BUILD_IO_CONCURRENCY = 8;
 const REQUIRED_FILES = [
   "index.html",
@@ -314,12 +314,13 @@ function createConstrainedResolverPlugin(
         return { path: realTarget };
       });
 
-      build.onLoad({ filter: DRACO_WASM_WRAPPER_RE }, async (args) => {
-        const realTarget = await realpath(args.path);
-        if (!isInsideDir(realTarget, canonicalThreeRoot)) {
-          return {
-            errors: [{ text: `Draco wrapper resolved outside three package root: ${args.path}` }],
-          };
+      build.onLoad({ filter: DRACO_ASSET_RE }, async (args) => {
+        const file = path.basename(args.path);
+        const expected = path.join(canonicalThreeRoot, "examples", "jsm", "libs", "draco", "gltf", file);
+        if (path.relative(expected, args.path) !== "") return;
+        const realTarget = await verifyInsideRootNoSymlink(expected, canonicalThreeRoot);
+        if (file === "draco_decoder.wasm") {
+          return { contents: await readFile(realTarget), loader: "binary" };
         }
         const rawSource = await readFile(realTarget, "utf8");
         const browserSource = rawSource
@@ -565,7 +566,6 @@ export class Three3DEngineAdapter implements EngineAdapter {
           format: "esm",
           platform: "browser",
           target: ["es2022"],
-          loader: { ".wasm": "binary" },
           nodePaths: [this.engineNodeModules],
           plugins: [
             createConstrainedResolverPlugin(
@@ -657,7 +657,6 @@ export class Three3DEngineAdapter implements EngineAdapter {
         format: "esm",
         platform: "browser",
         target: ["es2022"],
-        loader: { ".wasm": "binary" },
         nodePaths: [this.engineNodeModules],
         plugins: [
           createConstrainedResolverPlugin(

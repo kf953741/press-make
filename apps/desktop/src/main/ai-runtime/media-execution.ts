@@ -1268,7 +1268,7 @@ export class DesktopMediaExecutor {
             prompt: params.prompt,
           });
         const resolvedTargetPolycount = resolveModel3dTargetPolycount({
-          targetPolycount: params.targetPolycount,
+          targetPolycount: params.targetPolycount ?? params.collectionOptions?.requestedPolycount,
           assetTier: params.collectionOptions?.assetTier,
           outputPath: params.collectionOptions?.outputPath,
           prompt: params.prompt,

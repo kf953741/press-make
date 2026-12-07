@@ -8,6 +8,7 @@ import {
   decodeImageRgba,
   encodePngRgba,
   MAX_MEDIA_FILE_BYTES,
+  MODEL3D_MAX_TARGET_POLYCOUNT,
   MAX_MODEL3D_FILE_BYTES,
   findModel3dSlotsAtPath,
   generateParametricKitbash,
@@ -989,7 +990,7 @@ async function finishMediaTool(
     }
     const generated = result.result;
     const mediaType = generated.mediaType;
-    const bytes = Buffer.from(generated.bytes);
+    const bytes = Buffer.from(generated.bytes.buffer, generated.bytes.byteOffset, generated.bytes.byteLength);
     if (!bytes.byteLength) throw new Error("Media generator returned empty bytes");
     const report = await inspectGlbBufferAsync(bytes);
     if (!report.valid || !report.selfContained) {
@@ -999,7 +1000,7 @@ async function finishMediaTool(
     const runtimeTriangleLimit =
       modelIntake?.maxTriangles ??
       (modelIntake?.requestedPolycount
-        ? Math.ceil(modelIntake.requestedPolycount * 1.2)
+        ? Math.min(MODEL3D_MAX_TARGET_POLYCOUNT, Math.ceil(modelIntake.requestedPolycount * 1.2))
         : undefined);
     const readiness = assessGlbRuntimeIntake(bytes, {
       inspection: report,
@@ -1656,7 +1657,7 @@ async function executeHostOperation(
         outputPath,
         prompt,
       });
-      const explicitPolycount = typeof requested === "number" ? requested : intake.maxTriangles;
+      const explicitPolycount = typeof requested === "number" ? requested : rawAssetTier ? undefined : intake.maxTriangles;
       const requestedPolycount = resolveModel3dTargetPolycount({
         targetPolycount: explicitPolycount,
         assetTier: rawAssetTier,

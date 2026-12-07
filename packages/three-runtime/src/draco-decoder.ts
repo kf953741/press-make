@@ -1,4 +1,13 @@
 import * as THREE from "three";
+import {
+  boundDracoWasmMemory,
+  forgetDracoBorrowedHandle,
+  isBoundedDracoInput,
+  MAX_DRACO_OUTPUT_BYTES,
+  MAX_DRACO_TRIANGLES,
+  MAX_DRACO_VERTICES,
+  type DracoBorrowedHandle,
+} from "./draco-wasm.js";
 
 type DracoTypedArray =
   | Float32Array
@@ -42,13 +51,12 @@ const DEFAULT_ATTRIBUTE_TYPES: Readonly<Record<string, string>> = {
   uv: "Float32Array",
 };
 
-interface DracoStatus {
+interface DracoStatus extends DracoBorrowedHandle {
   ok(): boolean;
   error_msg(): string;
 }
 
-interface DracoPointAttribute {
-  readonly ptr: number;
+interface DracoPointAttribute extends DracoBorrowedHandle {
   num_components(): number;
   data_type(): number;
 }
@@ -63,13 +71,13 @@ interface DracoMesh extends DracoPointCloud {
 }
 
 interface DracoDecoder {
+  readonly ptr: number;
   GetEncodedGeometryType(data: Int8Array): number;
   DecodeArrayToMesh(data: Int8Array, byteLength: number, mesh: DracoMesh): DracoStatus;
   DecodeArrayToPointCloud(data: Int8Array, byteLength: number, pointCloud: DracoPointCloud): DracoStatus;
   GetAttributeId(geometry: DracoPointCloud, attributeType: number): number;
   GetAttribute(geometry: DracoPointCloud, attributeId: number): DracoPointAttribute;
   GetAttributeByUniqueId(geometry: DracoPointCloud, uniqueId: number): DracoPointAttribute;
-  GetTrianglesUInt16Array(mesh: DracoMesh, byteLength: number, ptr: number): boolean;
   GetTrianglesUInt32Array(mesh: DracoMesh, byteLength: number, ptr: number): boolean;
   GetAttributeDataArrayForAllPoints(
     geometry: DracoPointCloud,
@@ -101,6 +109,7 @@ export interface InlineDracoWasmModule {
   readonly PointCloud: new () => DracoPointCloud;
   _malloc(byteLength: number): number;
   _free(ptr: number): void;
+  getCache?(type: object): Record<number, unknown>;
   destroy(obj: unknown): void;
 }
 
@@ -279,7 +288,7 @@ export function loadInlineDracoModule(): Promise<InlineDracoWasmModule> {
 
         try {
           const maybeReady = factory({
-            wasmBinary,
+            wasmBinary: boundDracoWasmMemory(new Uint8Array(wasmBinary)).buffer,
             onModuleLoaded(draco) {
               resolveOnce(draco);
             },
@@ -370,26 +379,23 @@ function decodeIndexBuffer(
   draco: InlineDracoWasmModule,
   decoder: DracoDecoder,
   mesh: DracoMesh,
-): Uint16Array | Uint32Array | null {
-  const numFaces = mesh.num_faces();
-  if (numFaces <= 0) return null;
-  const numIndices = numFaces * 3;
-  const useUint16 = mesh.num_points() <= 65_535;
-  const byteLength = numIndices * (useUint16 ? 2 : 4);
+  numIndices: number,
+  numPoints: number,
+): Uint16Array | Uint32Array {
+  const byteLength = numIndices * Uint32Array.BYTES_PER_ELEMENT;
   const ptr = draco._malloc(byteLength);
   if (ptr === 0) {
     throw new Error("THREE.InlineDracoLoader: Failed to allocate WASM memory for index buffer.");
   }
   try {
-    const ok = useUint16
-      ? decoder.GetTrianglesUInt16Array(mesh, byteLength, ptr)
-      : decoder.GetTrianglesUInt32Array(mesh, byteLength, ptr);
-    if (!ok) {
+    if (!decoder.GetTrianglesUInt32Array(mesh, byteLength, ptr)) {
       throw new Error("THREE.InlineDracoLoader: Failed to decode Draco triangle indices.");
     }
-    return useUint16
-      ? new Uint16Array(draco.HEAPU8.buffer, ptr, numIndices).slice()
-      : new Uint32Array(draco.HEAPU8.buffer, ptr, numIndices).slice();
+    const data = new Uint32Array(draco.HEAPU8.buffer, ptr, numIndices);
+    if (data.some((index) => index >= numPoints)) {
+      throw new Error("THREE.InlineDracoLoader: Invalid Draco triangle indices.");
+    }
+    return numPoints <= 65_535 ? new Uint16Array(data) : data.slice();
   } finally {
     draco._free(ptr);
   }
@@ -401,13 +407,8 @@ function decodeAttributeBuffer(
   dracoGeometry: DracoPointCloud,
   attribute: DracoPointAttribute,
   ctor: DracoTypedArrayConstructor,
-): { array: DracoTypedArray; itemSize: number } {
-  const numComponents = attribute.num_components();
-  const numPoints = dracoGeometry.num_points();
-  const numValues = numPoints * numComponents;
-  if (numValues === 0) {
-    return { array: new ctor(0), itemSize: numComponents };
-  }
+  numValues: number,
+): DracoTypedArray {
   const byteLength = numValues * ctor.BYTES_PER_ELEMENT;
   const dataType = getDracoDataType(draco, ctor);
   const ptr = draco._malloc(byteLength);
@@ -426,8 +427,11 @@ function decodeAttributeBuffer(
       throw new Error("THREE.InlineDracoLoader: Failed to decode Draco vertex attribute.");
     }
     const heapBuffer = draco.HEAPU8.buffer as ArrayBuffer;
-    const array = new ctor(heapBuffer, ptr, numValues).slice();
-    return { array, itemSize: numComponents };
+    const array = new ctor(heapBuffer, ptr, numValues);
+    if (array instanceof Float32Array && array.some((value) => !Number.isFinite(value))) {
+      throw new Error("THREE.InlineDracoLoader: Non-finite Draco vertex attribute.");
+    }
+    return array.slice();
   } finally {
     draco._free(ptr);
   }
@@ -447,11 +451,15 @@ function decodeGeometrySync(
   draco: InlineDracoWasmModule,
   buffer: ArrayBuffer | ArrayBufferView,
   config: InlineDracoTaskConfig,
-): THREE.BufferGeometry {
+  byteBudget: number,
+): { geometry: THREE.BufferGeometry; decodedBytes: number } {
   const inputBytes =
     buffer instanceof ArrayBuffer
       ? new Int8Array(buffer)
       : new Int8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength);
+  if (!isBoundedDracoInput(inputBytes)) {
+    throw new Error("THREE.InlineDracoLoader: Invalid or oversized Draco buffer.");
+  }
 
   const attributeIDs = config.attributeIDs ?? DEFAULT_ATTRIBUTE_IDS;
   const attributeTypes = config.attributeTypes ?? DEFAULT_ATTRIBUTE_TYPES;
@@ -461,24 +469,42 @@ function decodeGeometrySync(
   const decoder = new draco.Decoder();
   let dracoGeometry: DracoMesh | DracoPointCloud | null = null;
   try {
+    if (!decoder.ptr) throw new Error("THREE.InlineDracoLoader: Could not allocate a Draco decoder.");
     const geometryType = decoder.GetEncodedGeometryType(inputBytes);
     let status: DracoStatus;
     if (geometryType === draco.TRIANGULAR_MESH) {
       const mesh = new draco.Mesh();
       dracoGeometry = mesh;
+      if (!mesh.ptr) throw new Error("THREE.InlineDracoLoader: Could not allocate a Draco mesh.");
       status = decoder.DecodeArrayToMesh(inputBytes, inputBytes.byteLength, mesh);
     } else if (geometryType === draco.POINT_CLOUD) {
       const pointCloud = new draco.PointCloud();
       dracoGeometry = pointCloud;
+      if (!pointCloud.ptr) throw new Error("THREE.InlineDracoLoader: Could not allocate a Draco point cloud.");
       status = decoder.DecodeArrayToPointCloud(inputBytes, inputBytes.byteLength, pointCloud);
     } else {
       throw new Error("THREE.InlineDracoLoader: Unexpected Draco geometry type.");
     }
 
-    if (!status.ok() || dracoGeometry.ptr === 0) {
-      throw new Error(`THREE.InlineDracoLoader: Decoding failed: ${status.error_msg()}`);
+    try {
+      if (!status.ptr || !status.ok()) {
+        const detail = status.ptr ? status.error_msg() : "no decode status";
+        throw new Error(`THREE.InlineDracoLoader: Decoding failed: ${detail}`);
+      }
+    } finally {
+      // Decode status belongs to Decoder, and PointAttributes belong to the geometry.
+      forgetDracoBorrowedHandle(draco, status);
     }
 
+    const numPoints = dracoGeometry.num_points();
+    const mesh = geometryType === draco.TRIANGULAR_MESH ? (dracoGeometry as DracoMesh) : null;
+    const numFaces = mesh?.num_faces() ?? 0;
+    if (numPoints < 1 || numPoints > MAX_DRACO_VERTICES ||
+        (mesh && (numFaces < 1 || numFaces > MAX_DRACO_TRIANGLES))) {
+      throw new Error("THREE.InlineDracoLoader: Invalid Draco geometry counts.");
+    }
+    let decodedBytes = numFaces * 3 * (numPoints <= 65_535 ? 2 : 4);
+    if (decodedBytes > byteBudget) throw new Error("THREE.InlineDracoLoader: Draco geometry exceeds its byte budget.");
     const geometry = new THREE.BufferGeometry();
 
     for (const attributeName of Object.keys(attributeIDs)) {
@@ -487,7 +513,7 @@ function decodeGeometrySync(
 
       let attribute: DracoPointAttribute;
       if (useUniqueIDs) {
-        if (typeof rawId !== "number") {
+        if (typeof rawId !== "number" || !Number.isInteger(rawId) || rawId < 0 || rawId > 0xffff_ffff) {
           throw new Error(`THREE.InlineDracoLoader: Invalid unique attribute ID for ${attributeName}.`);
         }
         attribute = decoder.GetAttributeByUniqueId(dracoGeometry, rawId);
@@ -506,31 +532,39 @@ function decodeGeometrySync(
         if (!attribute || attribute.ptr === 0) continue;
       }
 
-      const ctor = inferTypedArrayCtor(draco, attributeTypes[attributeName], attribute.data_type());
-      const { array, itemSize } = decodeAttributeBuffer(draco, decoder, dracoGeometry, attribute, ctor);
-      const bufferAttribute = new THREE.BufferAttribute(array, itemSize);
-
-      if (attributeName === "color") {
-        assignVertexColorSpace(bufferAttribute, vertexColorSpace);
-        bufferAttribute.normalized = !(array instanceof Float32Array);
+      try {
+        const ctor = inferTypedArrayCtor(draco, attributeTypes[attributeName], attribute.data_type());
+        const itemSize = attribute.num_components();
+        if (itemSize < 1 || itemSize > 4 || (attributeName === "position" && itemSize !== 3)) {
+          throw new Error(`THREE.InlineDracoLoader: Invalid Draco attribute size for ${attributeName}.`);
+        }
+        const numValues = numPoints * itemSize;
+        decodedBytes += numValues * ctor.BYTES_PER_ELEMENT;
+        if (decodedBytes > byteBudget) throw new Error("THREE.InlineDracoLoader: Draco geometry exceeds its byte budget.");
+        const array = decodeAttributeBuffer(draco, decoder, dracoGeometry, attribute, ctor, numValues);
+        const bufferAttribute = new THREE.BufferAttribute(array, itemSize);
+        if (attributeName === "color") {
+          assignVertexColorSpace(bufferAttribute, vertexColorSpace);
+          bufferAttribute.normalized = !(array instanceof Float32Array);
+        }
+        geometry.setAttribute(attributeName, bufferAttribute);
+      } finally {
+        forgetDracoBorrowedHandle(draco, attribute);
       }
-
-      geometry.setAttribute(attributeName, bufferAttribute);
     }
 
-    if (geometryType === draco.TRIANGULAR_MESH) {
-      const indexArray = decodeIndexBuffer(draco, decoder, dracoGeometry as DracoMesh);
-      if (indexArray) {
-        geometry.setIndex(new THREE.BufferAttribute(indexArray, 1));
-      }
+    if (mesh) {
+      const indexArray = decodeIndexBuffer(draco, decoder, mesh, numFaces * 3, numPoints);
+      geometry.setIndex(new THREE.BufferAttribute(indexArray, 1));
     }
 
-    return geometry;
+    return { geometry, decodedBytes };
   } finally {
-    if (dracoGeometry) {
-      draco.destroy(dracoGeometry);
+    try {
+      if (dracoGeometry) draco.destroy(dracoGeometry);
+    } finally {
+      draco.destroy(decoder);
     }
-    draco.destroy(decoder);
   }
 }
 
@@ -544,7 +578,7 @@ export class InlineDracoLoader extends THREE.Loader {
   decoderConfig: Record<string, unknown> = {};
   workerLimit = 0;
 
-  constructor(manager?: THREE.LoadingManager) {
+  constructor(manager?: THREE.LoadingManager, private remainingBytes?: number) {
     super(manager);
   }
 
@@ -605,7 +639,18 @@ export class InlineDracoLoader extends THREE.Loader {
     buffer: ArrayBuffer | ArrayBufferView,
     taskConfig: InlineDracoTaskConfig = {},
   ): Promise<THREE.BufferGeometry> {
-    return loadInlineDracoModule().then((draco) => decodeGeometrySync(draco, buffer, taskConfig));
+    return loadInlineDracoModule().then((draco) => {
+      try {
+        const budget = Math.min(this.remainingBytes ?? MAX_DRACO_OUTPUT_BYTES, MAX_DRACO_OUTPUT_BYTES);
+        const { geometry, decodedBytes } = decodeGeometrySync(draco, buffer, taskConfig, budget);
+        if (this.remainingBytes !== undefined) this.remainingBytes -= decodedBytes;
+        return geometry;
+      } catch (err) {
+        // A trap can leave temporary C++ allocations live. Drop that WASM instance.
+        if (err instanceof WebAssembly.RuntimeError) cachedDracoModulePromise = null;
+        throw err;
+      }
+    });
   }
 
   decodeDracoFile(

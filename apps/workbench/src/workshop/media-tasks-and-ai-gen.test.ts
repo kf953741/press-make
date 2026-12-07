@@ -255,7 +255,7 @@ describe("P0-3, P1-6 & P2-10: Workshop 3D Reference Image, Auto-Grow Textarea, P
       activePresets: [],
       referenceImage: null,
       assetProfile: "static",
-      targetPolycount: HERO_AI3D_TARGET_POLYCOUNT,
+      assetTier: "hero",
       pbr: true,
     });
     expect(heroPayload.targetPolycount).toBe(100_000);
