@@ -2,7 +2,14 @@ import { mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
-import { encodePngRgba, generateProceduralGlbBuffer, MediaJobFingerprintMismatchError, MediaJobJournal, synthesizeProceduralWavBuffer } from "@pressmake/core";
+import {
+  encodePngRgba,
+  generateProceduralGlbBuffer,
+  inspectGlbBufferAsync,
+  MediaJobFingerprintMismatchError,
+  MediaJobJournal,
+  synthesizeProceduralWavBuffer,
+} from "@pressmake/core";
 import { MAX_MEDIA_FILE_BYTES, MAX_MODEL3D_FILE_BYTES, type MediaOperationKind } from "@pressmake/protocol";
 import { sha256Hex } from "@pressmake/protocol/node";
 import { InMemorySecretStore } from "@pressmake/studio-host/main";
@@ -173,35 +180,42 @@ it("caches and verifies a completed GLB larger than 16 MiB up to the 100 MiB 3D 
     return Response.json({ code: 0, data: { status: "success", output: { model_url: "https://cdn.example.test/item.glb?signature=private" } } });
   });
   const runtime = openRuntime(fetchImpl);
+  let optimizedHash = "";
   for (let i = 0; i < 2; i++) {
     const result = await runtime.generateModel3d(request, signal);
     expect(result.outcome).toBe("completed");
     if (result.outcome === "completed") {
-      expect(result.bytes.length).toBe(glb.length);
-      expect(sha256Hex(result.bytes)).toBe(hash);
+      // Downloaded >16 MiB GLB is automatically Draco-optimized before caching!
+      const inspected = await inspectGlbBufferAsync(result.bytes, {
+        strictGeometry: { maxTriangles: 300_000, maxVertices: 900_000 },
+      });
+      expect(inspected.geometryVerified).toBe(true);
+      expect(inspected.extensionsUsed).toContain("KHR_draco_mesh_compression");
+      expect(result.bytes.length).toBeLessThan(glb.length);
+      if (i === 0) optimizedHash = sha256Hex(result.bytes);
+      else expect(sha256Hex(result.bytes)).toBe(optimizedHash);
     }
   }
   const completed = job("model3d", operationId)!;
-  expect(completed).toMatchObject({ status: "completed", contentHash: hash, providerJobId: "crate-task" });
+  expect(completed).toMatchObject({ status: "completed", contentHash: optimizedHash, providerJobId: "crate-task" });
   expect(JSON.stringify(completed)).not.toContain("signature=");
   expect(fetchImpl).toHaveBeenCalledTimes(3);
   await runtime.disposeAll();
   const noNetwork = vi.fn<typeof fetch>();
   const reopened = openRuntime(noNetwork, new InMemorySecretStore());
   const operation = { kind: "model3d", operationId } as const;
-  expect(reopened.readCompletedMediaOperationHashes(projectId, [operation])).toEqual(new Map([[hash, [operation]]]));
+  expect(reopened.readCompletedMediaOperationHashes(projectId, [operation])).toEqual(new Map([[optimizedHash, [operation]]]));
   expect(reopened.readCompletedMediaOperationHashes("other-project", [operation]).size).toBe(0);
   const res = await reopened.resumeMediaOperation(projectId, "model3d", operationId, signal);
   expect(res.kind).toBe("model3d");
-  if (res.kind === "model3d" && res.result.outcome === "completed") expect(sha256Hex(res.result.bytes)).toBe(hash);
+  if (res.kind === "model3d" && res.result.outcome === "completed") expect(sha256Hex(res.result.bytes)).toBe(optimizedHash);
   else expect.fail("Expected verified GLB bytes after restart");
   expect(noNetwork).not.toHaveBeenCalled();
 });
 
-it("tests Voxa 3D MCP connection (tools/list + get_balance) and generates + caches game-ready GLB with restart resume", async () => {
+it("tests Voxa 3D MCP connection (tools/list + get_balance) and generates + caches locally Draco-optimized GLB skipping create_export", async () => {
   const { openRuntime, job } = await fixture();
   const glb = generateProceduralGlbBuffer({ preset: "crate" }).glbBuffer;
-  const hash = sha256Hex(glb);
   const operationId = "voxa-mcp-crate";
   const seenTools: string[] = [];
 
@@ -246,18 +260,9 @@ it("tests Voxa 3D MCP connection (tools/list + get_balance) and generates + cach
           model_urls: { glb: "https://cdn.voxa3d.ai/raw.glb?signature=private" },
         });
       }
-      if (name === "create_export") {
-        expect(rpc.params?.arguments).toMatchObject({
-          task_id: "voxa_rt_task_01",
-          format: "glb",
-          target_polycount: 10000,
-          texture_size: 1024,
-        });
-        return wrap({ id: "exp_rt_01", status: "ready", model_url: "https://cdn.voxa3d.ai/opt.glb?signature=private" });
-      }
       throw new Error(`Unexpected Voxa tool: ${name}`);
     }
-    if (url.startsWith("https://cdn.voxa3d.ai/opt.glb")) {
+    if (url.startsWith("https://cdn.voxa3d.ai/raw.glb")) {
       expect(headers.get("authorization")).toBeNull();
       return new Response(new Uint8Array(glb), { status: 200, headers: { "Content-Type": "model/gltf-binary" } });
     }
@@ -282,10 +287,17 @@ it("tests Voxa 3D MCP connection (tools/list + get_balance) and generates + cach
     signal,
   );
   expect(generated.outcome).toBe("completed");
+  let optimizedHash = "";
   if (generated.outcome === "completed") {
-    expect(sha256Hex(generated.bytes)).toBe(hash);
+    optimizedHash = sha256Hex(generated.bytes);
+    const inspected = await inspectGlbBufferAsync(generated.bytes, {
+      strictGeometry: { maxTriangles: 300_000, maxVertices: 900_000 },
+    });
+    expect(inspected.geometryVerified).toBe(true);
+    expect(inspected.extensionsUsed).toContain("KHR_draco_mesh_compression");
   }
-  expect(seenTools).toEqual(["get_balance", "text_to_3d", "get_task", "create_export"]);
+  // Voxa skips cloud create_export completely and pulls watertight model_urls.glb directly!
+  expect(seenTools).toEqual(["get_balance", "text_to_3d", "get_task"]);
   expect(JSON.stringify(job("model3d", operationId))).not.toContain("signature=");
   expect(JSON.stringify(job("model3d", operationId))).not.toContain("vx_live_test_runtime_secret_9876");
 
@@ -295,7 +307,7 @@ it("tests Voxa 3D MCP connection (tools/list + get_balance) and generates + cach
   const resumed = await reopened.resumeMediaOperation(projectId, "model3d", operationId, signal);
   expect(resumed.kind).toBe("model3d");
   if (resumed.kind === "model3d" && resumed.result.outcome === "completed") {
-    expect(sha256Hex(resumed.result.bytes)).toBe(hash);
+    expect(sha256Hex(resumed.result.bytes)).toBe(optimizedHash);
   } else {
     expect.fail("Expected cached Voxa3D GLB after restart");
   }
@@ -389,7 +401,11 @@ it("keeps slow Voxa 3D generation running in host background across bounded wait
   });
   expect(collected.kind).toBe("model3d");
   if (collected.kind === "model3d" && collected.result.outcome === "completed") {
-    expect(sha256Hex(collected.result.bytes)).toBe(hash);
+    const inspected = await inspectGlbBufferAsync(collected.result.bytes, {
+      strictGeometry: { maxTriangles: 300_000, maxVertices: 900_000 },
+    });
+    expect(inspected.geometryVerified).toBe(true);
+    expect(inspected.extensionsUsed).toContain("KHR_draco_mesh_compression");
   } else {
     expect.fail(`Expected completed background 3D model, got ${JSON.stringify(collected)}`);
   }
@@ -540,7 +556,11 @@ it("commits 3D locally in queued state for instant 0-wait return, rejects finger
       collectionOptions: { outputPath: "assets/turret.glb", assetProfile: "static" },
     });
     if (collected.kind === "model3d" && collected.result.outcome === "completed") {
-      expect(sha256Hex(collected.result.bytes)).toBe(hash);
+      const inspected = await inspectGlbBufferAsync(collected.result.bytes, {
+        strictGeometry: { maxTriangles: 300_000, maxVertices: 900_000 },
+      });
+      expect(inspected.geometryVerified).toBe(true);
+      expect(inspected.extensionsUsed).toContain("KHR_draco_mesh_compression");
     } else {
       expect.fail(`Expected completed 3D outcome, got ${JSON.stringify(collected)}`);
     }
@@ -558,7 +578,7 @@ it("commits 3D locally in queued state for instant 0-wait return, rejects finger
   });
   expect(resumed.kind).toBe("model3d");
   if (resumed.kind === "model3d" && resumed.result.outcome === "completed") {
-    expect(sha256Hex(resumed.result.bytes)).toBe(hash);
+    expect(sha256Hex(resumed.result.bytes)).toBe(job("model3d", operationId)?.contentHash);
   } else {
     expect.fail("Expected completed receipt recovery without credentials");
   }
@@ -684,18 +704,19 @@ it("journals async image and speech operations with reference-byte fingerprintin
   });
 });
 
-it("P0-3 & P1-6: DesktopMediaExecutor routes Voxa image-to-3d with default 10000 polycount, falls back legacy lowpoly_textured, and exposes friendly pending phase", async () => {
-  const { openRuntime } = await fixture();
+it("P0-3 & P1-6: DesktopMediaExecutor routes Voxa image-to-3d with 100k hero tier, skips create_export, falls back legacy lowpoly_textured, and exposes friendly pending phase", async () => {
+  const { openRuntime, job } = await fixture();
   const glb = generateProceduralGlbBuffer({ preset: "crate" }).glbBuffer;
   const pngBytes = encodePngRgba({ width: 2, height: 2, rgba: new Uint8Array(16).fill(180) });
-  let exportTargetSeen: number | undefined;
+  let createExportCalls = 0;
   let imageModeSeen: string | undefined;
-  let releaseExport!: () => void;
-  const exportGate = new Promise<void>((resolve) => { releaseExport = resolve; });
+  let releaseDownload!: () => void;
+  const downloadGate = new Promise<void>((resolve) => { releaseDownload = resolve; });
 
   const fetchImpl = vi.fn<typeof fetch>(async (input, init) => {
     const url = String(input);
-    if (url.startsWith("https://cdn.voxa3d.ai/opt10k.glb")) {
+    if (url.startsWith("https://cdn.voxa3d.ai/raw.glb")) {
+      await downloadGate;
       return new Response(new Uint8Array(glb), { status: 200, headers: { "Content-Type": "model/gltf-binary" } });
     }
     const rpc = JSON.parse(String(init?.body)) as {
@@ -724,9 +745,8 @@ it("P0-3 & P1-6: DesktopMediaExecutor routes Voxa image-to-3d with default 10000
       });
     }
     if (name === "create_export") {
-      exportTargetSeen = Number(rpc.params?.arguments?.target_polycount);
-      await exportGate;
-      return wrap({ id: "exp_10k_01", status: "ready", model_url: "https://cdn.voxa3d.ai/opt10k.glb" });
+      createExportCalls += 1;
+      throw new Error("create_export should not be called by default");
     }
     throw new Error(`Unexpected Voxa tool: ${name}`);
   });
@@ -736,7 +756,7 @@ it("P0-3 & P1-6: DesktopMediaExecutor routes Voxa image-to-3d with default 10000
     const accepted = await runtime.generateModel3d(
       {
         projectId,
-        idempotencyKey: "op-voxa-i23d-10k",
+        idempotencyKey: "op-voxa-i23d-hero",
         providerId: "voxa3d",
         modelId: "lowpoly_textured",
         mode: "image-to-3d",
@@ -757,16 +777,20 @@ it("P0-3 & P1-6: DesktopMediaExecutor routes Voxa image-to-3d with default 10000
       stageMessage: expect.stringContaining("排队等待空位"),
     });
 
-    releaseExport();
-    const collected = await runtime.resumeMediaOperation(projectId, "model3d", "op-voxa-i23d-10k", signal, {
+    releaseDownload();
+    const collected = await runtime.resumeMediaOperation(projectId, "model3d", "op-voxa-i23d-hero", signal, {
       waitBudgetMs: 5_000,
     });
     expect(collected.kind).toBe("model3d");
     expect(collected.result.outcome).toBe("completed");
     expect(imageModeSeen).toBe("textured");
-    expect(exportTargetSeen).toBe(10_000);
+    expect(createExportCalls).toBe(0);
+    expect(job("model3d", "op-voxa-i23d-hero")?.model3dResume).toMatchObject({
+      assetTier: "hero",
+      targetPolycount: 100_000,
+    });
   } finally {
-    releaseExport();
+    releaseDownload();
     await runtime.disposeAll();
   }
 });

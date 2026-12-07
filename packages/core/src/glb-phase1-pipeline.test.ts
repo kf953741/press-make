@@ -457,7 +457,7 @@ describe("Phase 1 universal 3D GLB pipeline invariants", () => {
     }))).toThrow(/invalid EXT_texture_webp/);
   });
 
-  it("fails when WebP alone needs Blender, and never rewrites that input in place", async () => {
+  it("normalizes WebP textures via zero-Blender wasm-normalized when Blender is unavailable, and never rewrites input in place", async () => {
     const ws = await mkdtemp(path.join(os.tmpdir(), "pm-webp-unavailable-"));
     const discovery = vi.spyOn(blenderTools, "discoverBlenderCli").mockResolvedValue({
       found: false, compatible: false, version: null, binaryPath: null, realPath: null, source: "none", diagnostic: null,
@@ -473,8 +473,10 @@ describe("Phase 1 universal 3D GLB pipeline invariants", () => {
       await expect(processActorGlbInWorkspace({
         ...opts, textureEncoding: "preserve", budgetTier: "hero", targetHeightMeters: 2,
       })).rejects.toThrow(/separate output path/);
-      await expect(processActorGlbInWorkspace({ ...opts, outputRelPath: "runtime.glb" })).rejects.toThrow(/Blender 4.0\+ is required/);
-      expect(await readdir(ws)).toEqual(["actor.glb"]);
+      const res = await processActorGlbInWorkspace({ ...opts, outputRelPath: "runtime.glb" });
+      expect(res.mode).toBe("wasm-normalized");
+      expect(res.blenderVersion).toBeNull();
+      expect(res.inspection.extensionsUsed).toContain("EXT_texture_webp");
       expect(await readFile(path.join(ws, "actor.glb"))).toEqual(input);
     } finally {
       discovery.mockRestore();
@@ -539,13 +541,13 @@ describe("Phase 1 universal 3D GLB pipeline invariants", () => {
 
   it("combines tier limits with explicit runtime caps and independent profile checks", () => {
     const bytes = editGlb(buildMinimalValidGlb({ triangles: 101 }), doc => {
-      const png = encodePngRgba({ width: 1025, height: 1, rgba: Buffer.alloc(1025 * 4, 255) });
+      const png = encodePngRgba({ width: 2049, height: 1, rgba: Buffer.alloc(2049 * 4, 255) });
       doc.images = [{ uri: "data:image/png;base64," + png.toString("base64") }];
     });
     const result = assessGlbRuntimeIntake(bytes, {
       profile: "articulated-vehicle", budgetTier: "hero", maxTriangles: 100, maxBytes: 1,
     });
-    expect(result.budget).toEqual({ triangles: 100, bytes: 1, maxTextureDimension: 1024 });
+    expect(result.budget).toEqual({ triangles: 100, bytes: 1, maxTextureDimension: 2048 });
     expect(result.issues).toEqual(["triangle-budget", "byte-budget", "texture-dimension-budget", "missing-independent-wheels"]);
     expect(() => assessGlbRuntimeIntake(bytes, { budgetTier: "" as "hero" })).toThrow(/budgetTier/);
     expect(() => assessGlbRuntimeIntake(bytes, { maxBytes: NaN })).toThrow(/positive integer/);
@@ -557,18 +559,18 @@ describe("Phase 1 universal 3D GLB pipeline invariants", () => {
       const opts = { workspaceDir: ws, inputRelPath: "actor.glb", outputRelPath: "runtime.glb",
         role: "environment_prop" as const, budgetTier: "environment_prop" as const };
       const inputFile = path.join(ws, opts.inputRelPath);
-      await writeFile(inputFile, editGlb(buildMinimalValidGlb(), (_, bin) => Buffer.concat([bin, Buffer.alloc(3 * 1024 * 1024)])));
+      await writeFile(inputFile, editGlb(buildMinimalValidGlb(), (_, bin) => Buffer.concat([bin, Buffer.alloc(6 * 1024 * 1024)])));
       await expect(processActorGlbInWorkspace(opts)).rejects.toThrow(/file byte budget/);
       expect(await readdir(ws)).toEqual(["actor.glb"]);
       const relaxed = await processActorGlbInWorkspace({ ...opts, preserveOriginalGeometry: true });
-      expect(relaxed.inspection.fileBytes).toBeGreaterThan(3 * 1024 * 1024);
+      expect(relaxed.inspection.fileBytes).toBeGreaterThan(6 * 1024 * 1024);
 
-      const morph = editGlb(buildMinimalValidGlb({ triangles: 10_001 }), doc => {
+      const morph = editGlb(buildMinimalValidGlb({ triangles: 50_001 }), doc => {
         doc.meshes[0].primitives[0].targets = [{ POSITION: 0 }];
       });
       await writeFile(inputFile, morph);
       const result = await processActorGlbInWorkspace(opts);
-      expect(result.inspection.triangleCount).toBe(10_001);
+      expect(result.inspection.triangleCount).toBe(50_001);
       expect(result.warnings.join(" ")).toContain("Preserved skinned or morph-target geometry");
       await expect(processActorGlbInWorkspace({ ...opts, maxTriangles: 10_000 })).rejects.toThrow(/morph-target geometry/);
     } finally {

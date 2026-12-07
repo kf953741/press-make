@@ -1,0 +1,335 @@
+import { Document, NodeIO } from "@gltf-transform/core";
+import sharp from "sharp";
+import { describe, expect, it } from "vitest";
+import {
+  MODEL3D_DRACO_DEFAULT,
+  MODEL3D_HERO_POLYCOUNT,
+  MODEL3D_STANDARD_POLYCOUNT,
+  MODEL3D_TARGET_TEXTURE_SIZE,
+} from "@pressmake/protocol";
+import {
+  buildMinimalValidGlb,
+  ensureGlbDracoDecoderReady,
+  inspectGlbBuffer,
+  inspectGlbBufferAsync,
+  inspectGlbTextureSlots,
+} from "./glb.js";
+import { assessGlbRuntimeIntake, assessGlbRuntimeIntakeAsync } from "./glb-runtime-intake.js";
+import {
+  classifyModel3dAssetTier,
+  countGlbGeoOpenEdges,
+  optimizeGlbZeroBlender,
+  resolveModel3dTargetPolycount,
+} from "./glb-wasm-optimizer.js";
+import { buildSkinnedHumanoidGlb } from "./humanoid-glb.fixture.js";
+
+/**
+ * Builds a watertight 6-chart UV-mapped cube-sphere (6 separate UV islands meeting along 12 UV seams,
+ * matching real Voxa3D multi-chart UV unwraps) plus optional high-res PBR PNG maps.
+ */
+async function buildWatertightHighPolyUvSeamGlb(opts: {
+  subdiv?: number;
+  textureSize?: number;
+  offset?: [number, number, number];
+  radius?: number;
+} = {}): Promise<Uint8Array> {
+  const subdiv = opts.subdiv ?? 70; // 6 * 70 * 70 * 2 = 58,800 triangles
+  const radius = opts.radius ?? 0.075; // Voxa-like ~0.15m raw height
+  const [ox, oy, oz] = opts.offset ?? [0, 0, 0];
+
+  const positions: number[] = [];
+  const normals: number[] = [];
+  const uvs: number[] = [];
+  const indices: number[] = [];
+
+  const faces: ReadonlyArray<readonly [readonly [number, number, number], readonly [number, number, number], readonly [number, number, number]]> = [
+    [[1, 0, 0], [0, 1, 0], [0, 0, 1]],
+    [[-1, 0, 0], [0, 1, 0], [0, 0, -1]],
+    [[0, 0, -1], [0, 1, 0], [1, 0, 0]],
+    [[0, 0, 1], [0, 1, 0], [-1, 0, 0]],
+    [[1, 0, 0], [0, 0, -1], [0, 1, 0]],
+    [[1, 0, 0], [0, 0, 1], [0, -1, 0]],
+  ];
+
+  let base = 0;
+  for (let f = 0; f < faces.length; f++) {
+    const [uAxis, vAxis, nAxis] = faces[f]!;
+    for (let j = 0; j <= subdiv; j++) {
+      const vt = (j / subdiv) * 2 - 1;
+      for (let i = 0; i <= subdiv; i++) {
+        const ut = (i / subdiv) * 2 - 1;
+        const x = nAxis[0] + uAxis[0] * ut + vAxis[0] * vt;
+        const y = nAxis[1] + uAxis[1] * ut + vAxis[1] * vt;
+        const z = nAxis[2] + uAxis[2] * ut + vAxis[2] * vt;
+        const len = Math.hypot(x, y, z);
+        const nx = x / len;
+        const ny = y / len;
+        const nz = z / len;
+        positions.push(ox + nx * radius, oy + ny * radius, oz + nz * radius);
+        normals.push(nx, ny, nz);
+        uvs.push((i / subdiv) * 0.3 + (f % 3) * 0.33, (j / subdiv) * 0.45 + Math.floor(f / 3) * 0.5);
+      }
+    }
+    const stride = subdiv + 1;
+    for (let j = 0; j < subdiv; j++) {
+      for (let i = 0; i < subdiv; i++) {
+        const a = base + j * stride + i;
+        const b = a + 1;
+        const c = a + stride;
+        const d = c + 1;
+        indices.push(a, b, d, a, d, c);
+      }
+    }
+    base += stride * stride;
+  }
+
+  const doc = new Document();
+  const buf = doc.createBuffer();
+  const posAcc = doc.createAccessor("pos").setType("VEC3").setArray(new Float32Array(positions)).setBuffer(buf);
+  const nrmAcc = doc.createAccessor("nrm").setType("VEC3").setArray(new Float32Array(normals)).setBuffer(buf);
+  const uvAcc = doc.createAccessor("uv").setType("VEC2").setArray(new Float32Array(uvs)).setBuffer(buf);
+  const idxAcc = doc.createAccessor("idx").setType("SCALAR").setArray(new Uint32Array(indices)).setBuffer(buf);
+
+  const mat = doc.createMaterial("pbr_hero");
+  if (opts.textureSize && opts.textureSize > 0) {
+    const sz = opts.textureSize;
+    const colorRgba = new Uint8Array(sz * sz * 4);
+    const normalRgba = new Uint8Array(sz * sz * 4);
+    for (let y = 0; y < sz; y++) {
+      for (let x = 0; x < sz; x++) {
+        const o = (y * sz + x) * 4;
+        colorRgba[o] = (x * 3 + y) & 255;
+        colorRgba[o + 1] = (y * 5) & 255;
+        colorRgba[o + 2] = ((x ^ y) * 7) & 255;
+        colorRgba[o + 3] = 255;
+        normalRgba[o] = 128;
+        normalRgba[o + 1] = 128;
+        normalRgba[o + 2] = 255;
+        normalRgba[o + 3] = 255;
+      }
+    }
+    const colorPng = await sharp(Buffer.from(colorRgba.buffer), {
+      raw: { width: sz, height: sz, channels: 4 },
+    })
+      .png({ compressionLevel: 1 })
+      .toBuffer();
+    const normalPng = await sharp(Buffer.from(normalRgba.buffer), {
+      raw: { width: sz, height: sz, channels: 4 },
+    })
+      .png({ compressionLevel: 1 })
+      .toBuffer();
+    const baseTex = doc
+      .createTexture("albedo")
+      .setImage(new Uint8Array(colorPng.buffer, colorPng.byteOffset, colorPng.byteLength))
+      .setMimeType("image/png");
+    const normTex = doc
+      .createTexture("normal")
+      .setImage(new Uint8Array(normalPng.buffer, normalPng.byteOffset, normalPng.byteLength))
+      .setMimeType("image/png");
+    mat.setBaseColorTexture(baseTex).setNormalTexture(normTex);
+  }
+
+  const prim = doc
+    .createPrimitive()
+    .setAttribute("POSITION", posAcc)
+    .setAttribute("NORMAL", nrmAcc)
+    .setAttribute("TEXCOORD_0", uvAcc)
+    .setIndices(idxAcc)
+    .setMaterial(mat);
+  const mesh = doc.createMesh("sphere_hero").addPrimitive(prim);
+  const node = doc.createNode("hero_mesh").setMesh(mesh);
+  doc.createScene("main").addChild(node);
+
+  return new NodeIO().writeBinary(doc);
+}
+
+describe("Zero-Blender 50k/100k model3d tiering & WASM optimizer", () => {
+  it("exports standard 50k / hero 100k / 2048px / Draco defaults and resolves player hero vs standard tiers accurately", () => {
+    expect(MODEL3D_STANDARD_POLYCOUNT).toBe(50_000);
+    expect(MODEL3D_HERO_POLYCOUNT).toBe(100_000);
+    expect(MODEL3D_TARGET_TEXTURE_SIZE).toBe(2048);
+    expect(MODEL3D_DRACO_DEFAULT).toBe(true);
+
+    // Explicit targetPolycount always wins (including high poly budgets up to 200k+)
+    expect(resolveModel3dTargetPolycount({ targetPolycount: 150_000, prompt: "wooden crate" })).toBe(150_000);
+    expect(resolveModel3dTargetPolycount({ targetPolycount: 200_000, assetTier: "standard" })).toBe(200_000);
+    expect(resolveModel3dTargetPolycount({ targetPolycount: 25_000, assetTier: "hero" })).toBe(25_000);
+
+    // Explicit assetTier / budgetTier overrides auto-detection
+    expect(resolveModel3dTargetPolycount({ assetTier: "hero", prompt: "simple stone block" })).toBe(100_000);
+    expect(resolveModel3dTargetPolycount({ budgetTier: "hero", prompt: "crate" })).toBe(100_000);
+    expect(resolveModel3dTargetPolycount({ assetTier: "standard", prompt: "main protagonist hero" })).toBe(50_000);
+
+    // Auto-detected player heroes, MOBA champions, and player-driven racing cars / ships / spacecraft -> 100k
+    for (const heroCase of [
+      { slotId: "hero-astral-blade" },
+      { slotId: "enemy-crimson-valkyrie" }, // MOBA rival champion
+      { slotLabel: "主角英雄模型" },
+      { outputPath: "assets/models/player_avatar.glb" },
+      { prompt: "cyberpunk protagonist swordsman" },
+      { prompt: "玩家自己开的敞篷跑车赛车" },
+      { prompt: "player-driven starfighter spaceship" },
+      { prompt: "高精细度航海海盗船主载具" },
+      { slotId: "player-kart", prompt: "neon street racer" },
+      { prompt: "宇宙星舰战舰" },
+    ]) {
+      expect(classifyModel3dAssetTier(heroCase)).toBe("hero");
+      expect(resolveModel3dTargetPolycount(heroCase)).toBe(100_000);
+    }
+
+    // Standard props, environmental obstacles, and enemy mobs/fodder -> 50k
+    for (const standardCase of [
+      { slotId: "crate-collider", prompt: "wooden supply crate" },
+      { slotId: "hero-prop", prompt: "decorative trophy prop" },
+      { outputPath: "assets/models/env/road_barrier.glb", prompt: "concrete road barrier" },
+      { prompt: "城市街道环境路障护栏" },
+      { prompt: "普通敌兵小怪哥布林" },
+      { slotId: "enemy-grunt-01", prompt: "hostile enemy soldier mob" },
+      { prompt: "沉船残骸背景装饰" },
+      { prompt: "enemy armored patrol car" },
+      { prompt: "stylized medieval stone lantern" },
+    ]) {
+      expect(classifyModel3dAssetTier(standardCase)).toBe("standard");
+      expect(resolveModel3dTargetPolycount(standardCase)).toBe(50_000);
+    }
+  });
+
+  it("decimates a watertight UV-seamed high-poly GLB with 2K WebP + Draco, preserving geoOpenEdges === 0 and passing strictGeometry", async () => {
+    const rawGlb = await buildWatertightHighPolyUvSeamGlb({
+      subdiv: 70, // 58,800 tris across 6 separate UV islands
+      textureSize: 2304, // > 2048px -> must Lanczos3 downscale to 2048px + WebP
+      radius: 0.075,
+    });
+    expect(await countGlbGeoOpenEdges(rawGlb)).toBe(0);
+
+    const opt = await optimizeGlbZeroBlender(rawGlb, {
+      targetPolycount: 20_000,
+      maxTextureDimension: 2048,
+      draco: true,
+    });
+
+    expect(opt.simplified).toBe(true);
+    expect(opt.dracoEncoded).toBe(true);
+    expect(opt.originalTriangles).toBeGreaterThan(50_000);
+    expect(opt.outputTriangles).toBeLessThanOrEqual(22_500);
+    expect(opt.outputTriangles).toBeGreaterThan(10_000);
+    expect(opt.texturesResized).toBe(2);
+    expect(opt.texturesEncodedWebp).toBe(2);
+    expect(opt.maxTextureDimension).toBeLessThanOrEqual(2048);
+    expect(opt.outputBytes).toBeLessThan(opt.originalBytes * 0.5);
+
+    // Zero physical cracks after UV-seam-preserving meshopt simplify + Draco compression!
+    expect(await countGlbGeoOpenEdges(opt.bytes)).toBe(0);
+
+    // Real binary Draco verification with strictGeometry MUST pass with geometryVerified === true!
+    const reportAsync = await inspectGlbBufferAsync(opt.bytes, {
+      strictGeometry: { maxTriangles: 300_000, maxVertices: 900_000 },
+    });
+    expect(reportAsync.valid).toBe(true);
+    expect(reportAsync.selfContained).toBe(true);
+    expect(reportAsync.geometryVerified).toBe(true);
+    expect(reportAsync.extensionsUsed).toContain("KHR_draco_mesh_compression");
+    expect(reportAsync.extensionsUsed).toContain("EXT_texture_webp");
+    expect(reportAsync.triangleCount).toBe(opt.outputTriangles);
+    expect(reportAsync.warnings.some((w) => /compressed geometry/i.test(w))).toBe(false);
+    expect(reportAsync.warnings.some((w) => /High polygon count/i.test(w))).toBe(false);
+
+    // Once Draco decoder is ready, synchronous inspectGlbBuffer also verifies Draco geometry!
+    const reportSync = inspectGlbBuffer(opt.bytes, {
+      strictGeometry: { maxTriangles: 300_000, maxVertices: 900_000 },
+    });
+    expect(reportSync.geometryVerified).toBe(true);
+    expect(reportSync.triangleCount).toBe(opt.outputTriangles);
+
+    // Runtime intake MUST admit the Draco + 2K WebP GLB as eligible-for-scene-review!
+    const optBuf = Buffer.from(opt.bytes.buffer, opt.bytes.byteOffset, opt.bytes.byteLength);
+    const intake = assessGlbRuntimeIntake(optBuf, { budgetTier: "hero" });
+    expect(intake.status).toBe("eligible-for-scene-review");
+    expect(intake.issues).toEqual([]);
+
+    // Embedded textures are <= 2048px WebP
+    const slots = inspectGlbTextureSlots(optBuf);
+    expect(slots).toHaveLength(2);
+    for (const slot of slots) {
+      expect(slot.mimeType).toBe("image/webp");
+      expect(Math.max(slot.width, slot.height)).toBeLessThanOrEqual(2048);
+    }
+  }, 30_000);
+
+  it("scales, grounds (min.y = 0), and XZ-centers an ungrounded GLB purely in JS/WASM without Blender", async () => {
+    const raw = await buildWatertightHighPolyUvSeamGlb({
+      subdiv: 12,
+      radius: 0.075,
+      offset: [2.4, -0.35, -1.2],
+    });
+    const opt = await optimizeGlbZeroBlender(raw, {
+      targetPolycount: 50_000,
+      targetHeightMeters: 1.75,
+      groundAndCenter: true,
+      draco: true,
+    });
+    const report = await inspectGlbBufferAsync(opt.bytes, {
+      strictGeometry: { maxTriangles: 300_000, maxVertices: 900_000 },
+    });
+    expect(report.geometryVerified).toBe(true);
+    expect(report.pivotGrounded).toBe(true);
+    expect(report.bounds).not.toBeNull();
+    expect(report.bounds!.min[1]).toBeCloseTo(0, 2);
+    expect(report.bounds!.max[1]).toBeCloseTo(1.75, 2);
+    expect((report.bounds!.min[0] + report.bounds!.max[0]) / 2).toBeCloseTo(0, 2);
+    expect((report.bounds!.min[2] + report.bounds!.max[2]) / 2).toBeCloseTo(0, 2);
+  });
+
+  it("verifies skinned Draco GLBs with exact joints, weights, bounds, and animated-humanoid intake", async () => {
+    const skinned = buildSkinnedHumanoidGlb();
+    const dracoSkinned = await optimizeGlbZeroBlender(skinned, {
+      targetPolycount: 100_000,
+      draco: true,
+    });
+    expect(dracoSkinned.dracoEncoded).toBe(true);
+
+    const report = await inspectGlbBufferAsync(dracoSkinned.bytes, {
+      strictGeometry: { maxTriangles: 300_000, maxVertices: 900_000 },
+    });
+    expect(report.geometryVerified).toBe(true);
+    expect(report.hasSkinningAttributes).toBe(true);
+    expect(report.skinCount).toBe(1);
+    expect(report.jointCount).toBeGreaterThanOrEqual(12);
+    expect(report.humanoidRigCoverage).toBeGreaterThanOrEqual(0.65);
+
+    const intake = await assessGlbRuntimeIntakeAsync(
+      Buffer.from(dracoSkinned.bytes.buffer, dracoSkinned.bytes.byteOffset, dracoSkinned.bytes.byteLength),
+      { profile: "animated-humanoid", budgetTier: "hero" },
+    );
+    expect(intake.status).toBe("eligible-for-scene-review");
+    expect(intake.issues).toEqual([]);
+    expect(intake.actual.hasUsableHumanoidRig).toBe(true);
+  });
+
+  it("degrades gracefully without crashing when sharp native module is unavailable", async () => {
+    const raw = await buildWatertightHighPolyUvSeamGlb({
+      subdiv: 12,
+      textureSize: 64,
+    });
+    const opt = await optimizeGlbZeroBlender(raw, {
+      targetPolycount: 50_000,
+      draco: true,
+      _sharpOverride: null,
+    });
+    expect(opt.dracoEncoded).toBe(true);
+    expect(opt.texturesEncodedWebp).toBe(0);
+    expect(opt.warnings.some((w) => /sharp/i.test(w))).toBe(true);
+    const report = await inspectGlbBufferAsync(opt.bytes);
+    expect(report.valid).toBe(true);
+    expect(report.geometryVerified).toBe(true);
+    expect(report.textureCount).toBe(2);
+  });
+
+  it("only emits the soft polygon warning above 120,000 triangles (never for 50k/100k budgets)", async () => {
+    await ensureGlbDracoDecoderReady();
+    const ok100k = buildMinimalValidGlb({ triangles: 100_000 });
+    expect(inspectGlbBuffer(ok100k).warnings.some((w) => /High polygon count/i.test(w))).toBe(false);
+    const warn125k = buildMinimalValidGlb({ triangles: 125_000 });
+    expect(inspectGlbBuffer(warn125k).warnings.some((w) => /High polygon count/i.test(w))).toBe(true);
+  });
+});

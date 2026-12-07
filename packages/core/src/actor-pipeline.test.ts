@@ -485,9 +485,9 @@ it("supports creature_actor role with capsule collider, default height 1.4m, and
   expect(contract.readyForAnimation).toBe(true);
   expect(validateActorContractFile(contract).role).toBe("creature_actor");
   expect(resolveActorRuntimeBudget("creature_actor")).toEqual({
-    maxTriangles: 25_000,
-    maxTextureDimension: 1024,
-    maxBytes: 4 * 1024 * 1024,
+    maxTriangles: 50_000,
+    maxTextureDimension: 2048,
+    maxBytes: 6 * 1024 * 1024,
   });
 
   const ws = await mkdtemp(path.join(os.tmpdir(), "pm-creature-test-"));
@@ -1078,3 +1078,45 @@ it("places left bones at +X and right bones at -X in Blender and excludes leg/fo
   }
   expect(checkedSwordTipVerts).toBeGreaterThan(0);
 }, 60_000);
+
+it("normalizes unrigged actors purely via zero-Blender wasm-normalized mode without invoking Blender", async () => {
+  const ws = await mkdtemp(path.join(os.tmpdir(), "pm-actor-wasm-norm-"));
+  tempDirs.push(ws);
+  const rawSmall = withDocument(generateProceduralGlbBuffer({ preset: "crate", scale: 0.15 }).glbBuffer, (doc) => {
+    doc.nodes[0].translation = [1.5, -0.4, -0.8];
+  });
+  await mkdir(path.join(ws, "art-source"), { recursive: true });
+  await writeFile(path.join(ws, "art-source", "voxa-raw.glb"), rawSmall);
+
+  // Use a nonexistent Blender path AND preferWasm=true to guarantee zero Blender subprocesses.
+  const res = await processActorGlbInWorkspace({
+    workspaceDir: ws,
+    inputRelPath: "art-source/voxa-raw.glb",
+    outputRelPath: "assets/models/hero.glb",
+    actorId: "hero-wasm",
+    role: "humanoid_actor",
+    targetHeightMeters: 1.75,
+    autoRig: false,
+    preferWasm: true,
+    draco: true,
+    configuredBlenderPath: path.join(ws, "missing-blender-binary"),
+  });
+
+  expect(res.ok).toBe(true);
+  expect(res.mode).toBe("wasm-normalized");
+  expect(res.blenderVersion).toBeNull();
+  expect(res.inspection.geometryVerified).toBe(true);
+  expect(res.inspection.extensionsUsed).toContain("KHR_draco_mesh_compression");
+  expect(res.inspection.bounds).not.toBeNull();
+  expect(res.inspection.bounds!.min[1]).toBeCloseTo(0, 2);
+  expect(res.inspection.bounds!.max[1]).toBeCloseTo(1.75, 2);
+  expect(res.contract.sourceGlbPath).toBe("assets/models/hero.glb");
+  expect(res.contract.heightMeters).toBe(1.75);
+  expect(res.contract.pivotGrounded).toBe(true);
+
+  const sidecar = validateActorContractFile(
+    JSON.parse(await readFile(path.join(ws, res.contractPath), "utf8")),
+  );
+  expect(sidecar.actorId).toBe("hero-wasm");
+  expect(sidecar.sourceGlbSha256).toBe(res.outputSha256);
+});

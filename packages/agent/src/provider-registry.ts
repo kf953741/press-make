@@ -147,7 +147,7 @@ export const BUILTIN_PROVIDER_DEFINITIONS: readonly BuiltinProviderDefinition[] 
   {
     id: "voxa3d",
     displayName: "Voxa 3D (MCP)",
-    description: "通过 Voxa3D MCP 生成 PBR 3D 模型 (.glb)，支持文生 3D / 图生 3D 与免费游戏面数优化导出",
+    description: "通过 Voxa3D MCP 生成 PBR 3D 模型 (.glb)，支持文生 3D / 图生 3D 与本地零依赖保边减面 (5w/10w + 2K WebP + Draco)",
     kind: "byok-cloud",
     builtIn: true,
     requiresSecret: true,

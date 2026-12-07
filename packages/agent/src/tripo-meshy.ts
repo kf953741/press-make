@@ -5,6 +5,8 @@ import { BlockList, isIP } from "node:net";
 import { Readable } from "node:stream";
 import {
   MAX_MODEL3D_FILE_BYTES,
+  MODEL3D_DRACO_DEFAULT,
+  MODEL3D_TARGET_TEXTURE_SIZE,
   Model3dGenerationRequestSchema,
   Model3dJobPollResultSchema,
   type MediaJobCheckpoint,
@@ -18,6 +20,13 @@ import {
   type Model3dResumeSettings,
 } from "@pressmake/protocol";
 import { computeCanonicalFingerprint, sha256Hex } from "@pressmake/protocol/node";
+import {
+  classifyModel3dAssetTier,
+  inspectGlbBufferAsync,
+  inspectGlbTextures,
+  optimizeGlbZeroBlender,
+  resolveModel3dTargetPolycount,
+} from "@pressmake/core";
 import { sniffImageMediaType } from "./codex/images.js";
 import { isLoopbackBaseUrl } from "./provider-registry.js";
 import { normalizeMediaProviderBaseUrl, parseMediaTransportUrl, redactMediaProviderText } from "./media-network.js";
@@ -228,6 +237,8 @@ export interface GenerateModel3dWithJournalParams {
   maxBytes?: number;
   /** For Meshy v2 text-to-3d when texture=true, automatically run stage-2 refine (default true). */
   meshyRefine?: boolean;
+  /** Skip local zero-Blender WASM post-processing (defaults to false). */
+  skipLocalOptimization?: boolean;
   ownerPid?: number;
   initialStatus?: "claimed" | "queued";
   collectionOptions?: MediaJobCollectionOptions;
@@ -1689,6 +1700,86 @@ function hasValidGlbHeader(bytes: Uint8Array): boolean {
     header.getUint32(8, true) === bytes.byteLength;
 }
 
+function isFullGlbDocument(bytes: Uint8Array): boolean {
+  if (!hasValidGlbHeader(bytes) || bytes.byteLength < 28) return false;
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const jsonChunkLen = dv.getUint32(12, true);
+  const jsonChunkType = dv.getUint32(16, true);
+  return jsonChunkType === 0x4e4f534a && jsonChunkLen >= 2 && 20 + jsonChunkLen <= bytes.byteLength;
+}
+
+async function optimizeDownloadedModel3dArtifact(
+  artifact: DownloadedModel3dArtifact,
+  opts: {
+    targetPolycount: number;
+    skipLocalOptimization?: boolean;
+    signal?: AbortSignal;
+  },
+): Promise<{ artifact: DownloadedModel3dArtifact; warning?: string }> {
+  if (opts.skipLocalOptimization || !isFullGlbDocument(artifact.bytes)) {
+    return { artifact };
+  }
+  const buf = Buffer.isBuffer(artifact.bytes)
+    ? artifact.bytes
+    : Buffer.from(artifact.bytes.buffer, artifact.bytes.byteOffset, artifact.bytes.byteLength);
+  let inspection;
+  try {
+    inspection = await inspectGlbBufferAsync(buf, opts.signal ? { signal: opts.signal } : {});
+  } catch (err) {
+    if (err instanceof Error && err.name === "AbortError") throw err;
+    return { artifact };
+  }
+  if (!inspection.valid || !inspection.selfContained || inspection.triangleCount < 1) {
+    return { artifact };
+  }
+  const needsSimplify = inspection.triangleCount > Math.ceil(opts.targetPolycount * 1.02);
+  const hasDraco = inspection.extensionsUsed?.includes("KHR_draco_mesh_compression") === true;
+  const needsDraco = MODEL3D_DRACO_DEFAULT && !hasDraco;
+  let needsTextureOptimization = false;
+  if (inspection.textureCount > 0) {
+    try {
+      const texInfo = inspectGlbTextures(buf);
+      needsTextureOptimization =
+        texInfo.canEncodeWebp ||
+        texInfo.images.some((img) => Math.max(img.width, img.height) > MODEL3D_TARGET_TEXTURE_SIZE);
+    } catch {
+      needsTextureOptimization = false;
+    }
+  }
+  if (!needsSimplify && !needsDraco && !needsTextureOptimization) {
+    return { artifact };
+  }
+  try {
+    const optimized = await optimizeGlbZeroBlender(buf, {
+      targetPolycount: opts.targetPolycount,
+      maxTextureDimension: MODEL3D_TARGET_TEXTURE_SIZE,
+      draco: MODEL3D_DRACO_DEFAULT,
+      textureEncoding: "webp",
+      preserveDeformationGeometry: true,
+      ...(opts.signal ? { signal: opts.signal } : {}),
+    });
+    const outBytes = Buffer.from(
+      optimized.bytes.buffer,
+      optimized.bytes.byteOffset,
+      optimized.bytes.byteLength,
+    );
+    return {
+      artifact: {
+        bytes: outBytes,
+        mediaType: "model/gltf-binary",
+        contentHash: sha256Hex(outBytes),
+      },
+      ...(optimized.warnings.length > 0 ? { warning: optimized.warnings.join(" ") } : {}),
+    };
+  } catch (err) {
+    if (err instanceof Error && err.name === "AbortError") throw err;
+    return {
+      artifact,
+      warning: `Local WASM GLB optimization skipped: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+}
+
 const nonPublicV4 = new BlockList();
 for (const [address, prefix] of [
   ["0.0.0.0", 8], ["10.0.0.0", 8], ["100.64.0.0", 10], ["127.0.0.0", 8],
@@ -2072,7 +2163,7 @@ async function continueModel3dJob(
   opts: Model3dExecutionOptions,
   initialJob: MediaJobRecord,
   config: Model3dProviderConfig,
-  settings: Pick<Model3dResumeSettings, "mode" | "refine" | "pbr" | "targetPolycount" | "rig" | "animationPreset">,
+  settings: Pick<Model3dResumeSettings, "mode" | "refine" | "pbr" | "targetPolycount" | "assetTier" | "rig" | "animationPreset">,
 ): Promise<GenerateModel3dWithJournalResult> {
   const { journal, signal } = opts;
   const processing = journal.claimRemoteProcessing(initialJob.jobId, initialJob.version, opts.ownerPid);
@@ -2081,10 +2172,17 @@ async function continueModel3dJob(
     return job.status === "completed" ? completedModel3d(opts, job, config) : currentJobResult(job, config);
   }
   const now = opts.nowImpl ?? Date.now;
+  const resolveEffectiveTargetPolycount = () =>
+    resolveModel3dTargetPolycount({
+      targetPolycount:
+        job.checkpoint?.voxaExportPolycount ??
+        settings.targetPolycount ??
+        job.collectionOptions?.requestedPolycount,
+      assetTier: settings.assetTier ?? job.collectionOptions?.assetTier,
+      outputPath: job.collectionOptions?.outputPath,
+    });
   const buildPollOptions = () => {
-    // Persisted pre-default Voxa jobs used the 20k export tier.
-    const targetPolycount = job.checkpoint?.voxaExportPolycount ?? settings.targetPolycount ??
-      (config.protocol === "voxa-3d-mcp" ? 20_000 : undefined);
+    const targetPolycount = resolveEffectiveTargetPolycount();
     const parsedExportStartedAt = job.checkpoint?.voxaExportStartedAt
       ? Date.parse(job.checkpoint.voxaExportStartedAt)
       : Number.NaN;
@@ -2304,17 +2402,26 @@ async function continueModel3dJob(
           };
         }
       }
+      const optimized = await optimizeDownloadedModel3dArtifact(finalArtifact, {
+        targetPolycount: resolveEffectiveTargetPolycount(),
+        ...(opts.skipLocalOptimization ? { skipLocalOptimization: true } : {}),
+        ...(signal ? { signal } : {}),
+      });
+      finalArtifact = optimized.artifact;
       let localPath: string | undefined;
       if (opts.persistArtifact) {
         const persisted = await opts.persistArtifact({ ...finalArtifact, job, providerJobId });
         localPath = typeof persisted === "string" ? persisted : persisted.localPath;
       }
+      const combinedWarning = [poll.warning, optimized.warning]
+        .filter((item): item is string => typeof item === "string" && item.trim().length > 0)
+        .join(" ");
       const exportWarningMeta: { exportFallbackReason?: string; warning?: string } = {
         ...(poll.exportFallbackReason
           ? { exportFallbackReason: safeErrorMessage(poll.exportFallbackReason, config.apiKey, config.diagnosticSecrets) }
           : {}),
-        ...(poll.warning
-          ? { warning: safeErrorMessage(poll.warning, config.apiKey, config.diagnosticSecrets) }
+        ...(combinedWarning
+          ? { warning: safeErrorMessage(combinedWarning, config.apiKey, config.diagnosticSecrets) }
           : {}),
       };
       job = journal.recordCompleted(job.jobId, {
@@ -2409,15 +2516,27 @@ export function claimModel3dSubmission(
     config.protocol === "voxa-3d-mcp"
       ? resolveVoxaMode(rawModel, req.texture)
       : rawModel;
-  const effectiveTargetPolycount =
-    req.targetPolycount ?? (config.protocol === "voxa-3d-mcp" ? DEFAULT_VOXA_EXPORT_POLYCOUNT : undefined);
+  const resolvedAssetTier =
+    req.assetTier ??
+    params.collectionOptions?.assetTier ??
+    classifyModel3dAssetTier({
+      outputPath: params.collectionOptions?.outputPath,
+      prompt: req.prompt,
+    });
+  const effectiveTargetPolycount = resolveModel3dTargetPolycount({
+    targetPolycount: req.targetPolycount,
+    assetTier: req.assetTier ?? params.collectionOptions?.assetTier,
+    outputPath: params.collectionOptions?.outputPath,
+    prompt: req.prompt,
+  });
   const model3dResume: Model3dResumeSettings = {
     protocol: config.protocol,
     endpointFingerprint: model3dEndpointFingerprint(config),
     mode: req.mode,
     refine: config.protocol === "meshy-3d" && req.mode === "text-to-3d" && req.texture && params.meshyRefine !== false,
     pbr: req.texture && req.pbr,
-    ...(effectiveTargetPolycount !== undefined ? { targetPolycount: effectiveTargetPolycount } : {}),
+    targetPolycount: effectiveTargetPolycount,
+    assetTier: resolvedAssetTier,
     ...(req.rig ? { rig: true } : {}),
     ...(req.animationPreset !== undefined ? { animationPreset: req.animationPreset } : {}),
   };
