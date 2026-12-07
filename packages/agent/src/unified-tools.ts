@@ -239,15 +239,21 @@ export function formatUnifiedToolGuidance<T extends UnifiedToolAvailability>(ctx
     lines.push(`- \`${spec.name}\`: actions = ${actionList}.`);
   }
   if (ctx.mode === "execute") {
-    const grayboxTarget =
-      ctx.engineId === "godot-4" ? "a runnable playable scene" : "a compiling, playable graybox (`src/main.ts`)";
-    const keepCompilingTarget = ctx.engineId === "godot-4" ? "Keep the project runnable" : "Keep `src/main.ts` compiling";
+    const godot = ctx.engineId === "godot-4";
+    const grayboxTarget = godot ? "a runnable playable scene" : "a compiling, playable graybox (`src/main.ts`)";
+    const keepCompilingTarget = godot ? "Keep the project runnable" : "Keep `src/main.ts` compiling";
     lines.push(
       "",
       "[Progressive Live-Growth Workflow (60-Second First Playable)]",
-      `- Ship ${grayboxTarget} within your first few edits (~60s) before waiting on slow 3D/image/audio generation — Press Make's atomic live preview automatically refreshes the user's stage on every compiling milestone (Graybox -> Core Loop -> Asset Hot-Swap -> VFX & Audio -> Playtest Polish) and bubbles up newly created models, textures, VFX, audio, and playtest frames in real time.`,
-      `- ${keepCompilingTarget} between milestones (never leave broken syntax idle across slow media jobs) and hot-swap async generated assets one-by-one as they complete.`,
+      `- Aim for ${grayboxTarget} in the first few edits (~60s). Start with the genre's main action, a readable outcome, and restart. When a playable template exists, evolve it in place.`,
+      `- ${keepCompilingTarget} between coherent edit batches, and hot-swap async generated assets one-by-one with a fallback.`,
     );
+    if (!godot) {
+      lines.push("- A ready candidate can fill an empty Game stage. An occupied stage offers the next candidate for the player to switch to. Media progress and visual readiness are separate from verified input and restart.");
+      if (specs.some((spec) => spec.name === "pressmake_verify" && extractRegisteredActionEnum(spec).includes("play_session"))) {
+        lines.push("- After a coherent shell-written batch, use `pressmake_verify` with `action: \"play_session\"` and `sessionAction: \"open\"` to offer an explicit preview. Exercise the main action and restart, then finish the normal verification before sealing.");
+      }
+    }
   }
   return lines.join("\n");
 }

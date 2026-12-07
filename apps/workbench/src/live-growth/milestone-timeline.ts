@@ -53,15 +53,7 @@ export function computeMilestonePopoverPosition(
 export interface MilestoneTimelineDeps {
   container: HTMLElement;
   store: LiveGrowthStateStore;
-  isWriteRunning: () => boolean;
-  isProjectSwitching: () => boolean;
-  getCurrentHeadRevision: () => number | null;
-  canCompareRevisions: () => boolean;
   onSelectLiveCandidate: (candidateId: string) => void;
-  onMountRevision: (revision: number) => void;
-  onStartAbCompare: (revA: number, revB: number) => void;
-  onRollbackToRevision: (revision: number) => void;
-  onRequestRevisionThumbnail: (revision: number) => void;
 }
 
 function stageGlyphPath(stageKind: LiveGrowthStageKind): string {
@@ -120,7 +112,6 @@ export class MilestoneTimelineView {
   private popoverAnchorRect: MilestoneRectLike | null = null;
   private closePopoverTimer: ReturnType<typeof setTimeout> | null = null;
   private popoverEl: HTMLElement | null = null;
-  private readonly requestedRevisions = new Set<string>();
 
   constructor(private readonly deps: MilestoneTimelineDeps) {}
 
@@ -134,11 +125,6 @@ export class MilestoneTimelineView {
       this.popoverEl.replaceChildren();
     }
     return true;
-  }
-
-  resetEvidenceRequests(): void {
-    this.requestedRevisions.clear();
-    this.closePopover();
   }
 
   private clearCloseTimer(): void {
@@ -171,25 +157,13 @@ export class MilestoneTimelineView {
       width: rect.width,
       height: rect.height,
     };
-    if (entry.source === "revision" && entry.revision !== undefined && !entry.thumbnailDataUrl) {
-      this.requestThumbnailIfNeeded(entry.revision);
-    }
     this.renderPopover();
-  }
-
-  private requestThumbnailIfNeeded(revision: number): void {
-    const sessionId = this.deps.store.getSnapshot().projectSessionId;
-    if (!sessionId) return;
-    const key = `${sessionId}:${revision}`;
-    if (this.requestedRevisions.has(key)) return;
-    this.requestedRevisions.add(key);
-    this.deps.onRequestRevisionThumbnail(revision);
   }
 
   render(): void {
     const { container, store } = this.deps;
     const snap = store.getSnapshot();
-    const milestones = store.getMergedMilestones();
+    const milestones = snap.inTurnMilestones;
     const visible = store.shouldShowTimeline();
 
     container.classList.toggle("hidden", !visible);
@@ -221,27 +195,10 @@ export class MilestoneTimelineView {
       toggleBtn.appendChild(liveDot);
     }
 
-    const hasCommitted = snap.committedMilestones.length > 0;
-    const hasLive = snap.inTurnMilestones.length > 0;
-
     const toggleLabel = document.createElement("span");
     toggleLabel.className = "pm-lg-timeline-title";
-    toggleLabel.textContent =
-      hasLive && hasCommitted
-        ? "本轮试玩进度 · 版本历史"
-        : hasLive
-          ? "本轮试玩进度"
-          : "版本历史";
+    toggleLabel.textContent = "本轮试玩";
     toggleBtn.appendChild(toggleLabel);
-
-    const countSpan = document.createElement("span");
-    countSpan.className = "pm-lg-timeline-count";
-    countSpan.textContent = hasLive && hasCommitted
-      ? `${snap.committedMilestones.length} 版 · ${snap.inTurnMilestones.length} 临时`
-      : hasLive
-        ? `${snap.inTurnMilestones.length} 个临时节点`
-        : `${snap.committedMilestones.length} 个已保存版本`;
-    toggleBtn.appendChild(countSpan);
 
     toggleBtn.addEventListener("click", (ev) => {
       ev.stopPropagation();
@@ -251,17 +208,6 @@ export class MilestoneTimelineView {
     });
     head.appendChild(toggleBtn);
 
-    const activeEntry =
-      milestones.find((item) => item.id === snap.selectedMilestoneId) ?? milestones[milestones.length - 1];
-    const headSummary = document.createElement("span");
-    headSummary.className = "pm-lg-timeline-summary";
-    if (activeEntry) {
-      headSummary.textContent = expanded
-        ? "点击节点切换试玩 · 悬停预览"
-        : `当前 ${formatMilestoneStepCode(activeEntry)} · ${activeEntry.label}`;
-    }
-    head.appendChild(headSummary);
-
     const body = document.createElement("div");
     body.className = `pm-lg-timeline-body${expanded ? "" : " hidden"}`;
 
@@ -270,60 +216,8 @@ export class MilestoneTimelineView {
       track.className = "pm-lg-timeline-track";
       track.setAttribute("role", "list");
 
-      const writeBusy = this.deps.isWriteRunning() || this.deps.isProjectSwitching();
-      // Lazily hydrate up to the latest 8 committed revisions visible in the strip.
-      const recentCommitted = snap.committedMilestones.slice(-8);
-      for (const revItem of recentCommitted) {
-        if (revItem.revision !== undefined && !revItem.thumbnailDataUrl) {
-          this.requestThumbnailIfNeeded(revItem.revision);
-        }
-      }
-
-      const appendGroup = (
-        groupKind: "committed" | "live",
-        groupLabel: string,
-        entries: readonly GrowthMilestoneEntry[],
-        showLabel: boolean,
-      ) => {
-        const group = document.createElement("div");
-        group.className = `pm-lg-timeline-group is-${groupKind}`;
-        group.dataset.milestoneGroup = groupKind;
-
-        if (showLabel) {
-          const labelEl = document.createElement("div");
-          labelEl.className = "pm-lg-timeline-group-label";
-          labelEl.textContent = groupLabel;
-          group.appendChild(labelEl);
-        }
-
-        const row = document.createElement("div");
-        row.className = "pm-lg-timeline-group-row";
-        entries.forEach((entry, index) => {
-          if (index > 0) {
-            const arrow = document.createElement("span");
-            arrow.className = "pm-lg-milestone-arrow";
-            arrow.setAttribute("aria-hidden", "true");
-            arrow.textContent = "→";
-            row.appendChild(arrow);
-          }
-          row.appendChild(this.buildMilestoneItem(entry, snap.selectedMilestoneId === entry.id, writeBusy));
-        });
-        group.appendChild(row);
-        track.appendChild(group);
-      };
-
-      const showGroupLabels = hasCommitted && hasLive;
-      if (hasCommitted) {
-        appendGroup("committed", "版本历史", snap.committedMilestones, showGroupLabels);
-      }
-      if (hasCommitted && hasLive) {
-        const divider = document.createElement("div");
-        divider.className = "pm-lg-timeline-divider";
-        divider.setAttribute("aria-hidden", "true");
-        track.appendChild(divider);
-      }
-      if (hasLive) {
-        appendGroup("live", "本轮试玩进度", snap.inTurnMilestones, showGroupLabels);
+      for (const entry of milestones) {
+        track.appendChild(this.buildMilestoneItem(entry, snap.selectedMilestoneId === entry.id));
       }
       body.appendChild(track);
     }
@@ -349,16 +243,11 @@ export class MilestoneTimelineView {
   private buildMilestoneItem(
     entry: GrowthMilestoneEntry,
     isActive: boolean,
-    writeBusy: boolean,
   ): HTMLElement {
     const item = document.createElement("div");
     item.className = `pm-lg-milestone-item${isActive ? " is-active" : ""}${entry.source === "live_candidate" ? " is-live" : ""}`;
     item.setAttribute("role", "listitem");
     item.dataset.milestoneId = entry.id;
-    item.dataset.milestoneSource = entry.source;
-    if (entry.revision !== undefined) {
-      item.dataset.revision = String(entry.revision);
-    }
     if (entry.candidateId) {
       item.dataset.candidateId = entry.candidateId;
     }
@@ -366,7 +255,7 @@ export class MilestoneTimelineView {
     const cardBtn = document.createElement("button");
     cardBtn.type = "button";
     cardBtn.className = "pm-lg-milestone-card";
-    cardBtn.dataset.action = entry.source === "live_candidate" ? "mount-live-candidate" : "mount-revision";
+    cardBtn.dataset.action = "mount-live-candidate";
     cardBtn.setAttribute("aria-current", isActive ? "true" : "false");
     cardBtn.title = `${formatMilestoneStepCode(entry)} · ${entry.label}`;
 
@@ -404,34 +293,10 @@ export class MilestoneTimelineView {
     cardBtn.addEventListener("click", (ev) => {
       ev.stopPropagation();
       this.closePopover();
-      if (entry.source === "live_candidate" && entry.candidateId) {
-        this.deps.onSelectLiveCandidate(entry.candidateId);
-      } else if (entry.source === "revision" && entry.revision !== undefined) {
-        this.deps.onMountRevision(entry.revision);
-      }
+      if (entry.candidateId) this.deps.onSelectLiveCandidate(entry.candidateId);
     });
 
     item.appendChild(cardBtn);
-
-    if (entry.source === "revision" && entry.canRollback && entry.revision !== undefined) {
-      const revNum = entry.revision;
-      const rollbackBtn = document.createElement("button");
-      rollbackBtn.type = "button";
-      rollbackBtn.className = "pm-lg-milestone-rollback";
-      rollbackBtn.dataset.action = "rollback";
-      rollbackBtn.dataset.revision = String(revNum);
-      rollbackBtn.disabled = writeBusy;
-      rollbackBtn.textContent = "回到此版本";
-      rollbackBtn.title = `一键回退到 v${revNum}`;
-      rollbackBtn.addEventListener("click", (ev) => {
-        ev.stopPropagation();
-        this.closePopover();
-        if (!this.deps.isWriteRunning() && !this.deps.isProjectSwitching()) {
-          this.deps.onRollbackToRevision(revNum);
-        }
-      });
-      item.appendChild(rollbackBtn);
-    }
 
     item.addEventListener("mouseenter", () => {
       this.openPopoverFor(entry, item);
@@ -460,7 +325,7 @@ export class MilestoneTimelineView {
     }
 
     const snap = this.deps.store.getSnapshot();
-    const entry = this.deps.store.getMergedMilestones().find((item) => item.id === this.hoveredMilestoneId);
+    const entry = snap.inTurnMilestones.find((item) => item.id === this.hoveredMilestoneId);
     if (!entry) {
       this.closePopover();
       return;
@@ -500,10 +365,7 @@ export class MilestoneTimelineView {
 
     const stepTag = document.createElement("span");
     stepTag.className = "pm-lg-popover-code";
-    stepTag.textContent =
-      entry.source === "live_candidate"
-        ? `本轮试玩进度 · ${formatMilestoneStepCode(entry)}`
-        : `版本历史 · ${formatMilestoneStepCode(entry)}`;
+    stepTag.textContent = `本轮试玩 · ${formatMilestoneStepCode(entry)}`;
     metaHead.appendChild(stepTag);
 
     const timeText = formatRelativeTime(entry.createdAt);
@@ -529,10 +391,9 @@ export class MilestoneTimelineView {
 
     const actions = document.createElement("div");
     actions.className = "pm-lg-popover-actions";
-    const writeBusy = this.deps.isWriteRunning() || this.deps.isProjectSwitching();
     const isSelected = snap.selectedMilestoneId === entry.id;
 
-    if (entry.source === "live_candidate" && entry.candidateId) {
+    if (entry.candidateId) {
       const candidateId = entry.candidateId;
       const mountBtn = document.createElement("button");
       mountBtn.type = "button";
@@ -545,54 +406,6 @@ export class MilestoneTimelineView {
         this.deps.onSelectLiveCandidate(candidateId);
       });
       actions.appendChild(mountBtn);
-    } else if (entry.source === "revision" && entry.revision !== undefined) {
-      const revNum = entry.revision;
-      if (!isSelected) {
-        const mountBtn = document.createElement("button");
-        mountBtn.type = "button";
-        mountBtn.className = "pm-lg-popover-btn";
-        mountBtn.dataset.action = "popover-mount-revision";
-        mountBtn.textContent = "试玩此版本";
-        mountBtn.addEventListener("click", (ev) => {
-          ev.stopPropagation();
-          this.closePopover();
-          this.deps.onMountRevision(revNum);
-        });
-        actions.appendChild(mountBtn);
-      }
-
-      const headRev = this.deps.getCurrentHeadRevision();
-      if (this.deps.canCompareRevisions() && headRev !== null && headRev !== revNum && !writeBusy) {
-        const compareBtn = document.createElement("button");
-        compareBtn.type = "button";
-        compareBtn.className = "pm-lg-popover-btn";
-        compareBtn.dataset.action = "popover-compare";
-        compareBtn.textContent = `对比 v${headRev}`;
-        compareBtn.addEventListener("click", (ev) => {
-          ev.stopPropagation();
-          this.closePopover();
-          this.deps.onStartAbCompare(revNum, headRev);
-        });
-        actions.appendChild(compareBtn);
-      }
-
-      if (entry.canRollback) {
-        const rollbackBtn = document.createElement("button");
-        rollbackBtn.type = "button";
-        rollbackBtn.className = "pm-lg-popover-btn is-primary";
-        rollbackBtn.dataset.action = "popover-rollback";
-        rollbackBtn.dataset.revision = String(revNum);
-        rollbackBtn.disabled = writeBusy;
-        rollbackBtn.textContent = "回到此版本";
-        rollbackBtn.addEventListener("click", (ev) => {
-          ev.stopPropagation();
-          this.closePopover();
-          if (!this.deps.isWriteRunning() && !this.deps.isProjectSwitching()) {
-            this.deps.onRollbackToRevision(revNum);
-          }
-        });
-        actions.appendChild(rollbackBtn);
-      }
     }
 
     if (actions.childElementCount > 0) {
@@ -605,7 +418,6 @@ export class MilestoneTimelineView {
 
   dispose(): void {
     this.closePopover();
-    this.requestedRevisions.clear();
     this.deps.container.replaceChildren();
     this.popoverEl = null;
   }

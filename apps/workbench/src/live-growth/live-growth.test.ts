@@ -415,9 +415,9 @@ describe("SingleStageController muted live-growth preview helpers", () => {
 
     expect(stage.setPreviewMuted(false)).toBe(true);
     expect(stage.isPreviewMuted()).toBe(false);
-    expect(postMessage).toHaveBeenCalledTimes(1);
+    expect(postMessage).toHaveBeenCalledTimes(2);
     expect(postMessage).toHaveBeenCalledWith(
-      { type: "pm:preview:setMuted", protocolVersion: 1, muted: false },
+      { type: "pm:preview:setMuted", protocolVersion: 1, nonce: preview.bridgeNonce, requestSeq: 2, muted: false },
       "http://127.0.0.1:4123",
     );
 
@@ -428,14 +428,14 @@ describe("SingleStageController muted live-growth preview helpers", () => {
       stage.handleMuteAckMessageEvent({
         origin: "http://127.0.0.1:9999",
         source: iframe.contentWindow,
-        data: { type: "pm:preview:muteAck", protocolVersion: 1, muted: false, awaitingGesture: true },
+        data: { type: "pm:preview:muteAck", protocolVersion: 1, nonce: preview.bridgeNonce, requestSeq: 2, muted: false, awaitingGesture: true },
       }),
     ).toBeNull();
     expect(
       stage.handleMuteAckMessageEvent({
         origin: "http://127.0.0.1:4123",
         source: {},
-        data: { type: "pm:preview:muteAck", protocolVersion: 1, muted: false, awaitingGesture: true },
+        data: { type: "pm:preview:muteAck", protocolVersion: 1, nonce: preview.bridgeNonce, requestSeq: 2, muted: false, awaitingGesture: true },
       }),
     ).toBeNull();
     expect(ackCb).not.toHaveBeenCalled();
@@ -443,11 +443,71 @@ describe("SingleStageController muted live-growth preview helpers", () => {
     const verifiedAck = stage.handleMuteAckMessageEvent({
       origin: "http://127.0.0.1:4123",
       source: iframe.contentWindow,
-      data: { type: "pm:preview:muteAck", protocolVersion: 1, muted: false, awaitingGesture: true },
+      data: { type: "pm:preview:muteAck", protocolVersion: 1, nonce: preview.bridgeNonce, requestSeq: 2, muted: false, awaitingGesture: true },
     });
     expect(verifiedAck).toEqual({ muted: false, awaitingGesture: true });
     expect(stage.isMuteAwaitingGesture()).toBe(true);
     expect(ackCb).toHaveBeenCalledWith({ muted: false, awaitingGesture: true });
+  });
+
+  it("checks stage ownership after capture and restores the previous URL and mute on a rejected candidate", async () => {
+    const originalWindow = globalThis.window;
+    const fakeWindow = new EventTarget();
+    vi.stubGlobal("window", fakeWindow);
+    const stage = new SingleStageController();
+    const previous = makePreview({ revision: 1, bridgeNonce: "" });
+    const candidate = makePreview({ isDraft: true, candidateId: CAND_UUID_1, origin: "http://127.0.0.1:4124", baseUrl: "http://127.0.0.1:4124" });
+    const navigations: string[] = [];
+    const target = {
+      postMessage(data: { type: string }) {
+        if (data.type !== "pm:preview:checkFrame") return;
+        fakeWindow.dispatchEvent(Object.assign(new Event("message"), { source: target, origin: candidate.origin,
+          data: { type: "pm:preview:frameReady", protocolVersion: 1, nonce: candidate.bridgeNonce, artifactDigestHex: candidate.artifactDigestHex },
+        }));
+      },
+    };
+    const iframe = Object.assign(new EventTarget(), { contentWindow: target });
+    Object.defineProperty(iframe, "src", {
+      get: () => navigations.at(-1) ?? "about:blank",
+      set: (url: string) => {
+        navigations.push(url);
+        queueMicrotask(() => iframe.dispatchEvent(new Event("load")));
+      },
+    });
+    const frame = iframe as unknown as HTMLIFrameElement;
+    const settle = vi.fn(async (_accept: boolean) => false);
+    const freeze = vi.fn((_url: string | null) => {});
+    try {
+      await stage.mount(frame, { preview: previous, muted: true, enableBridge: false });
+      const currentUrl = navigations.at(-1);
+      const run = await stage.mount(frame, {
+        preview: candidate, enableBridge: false, captureFreezeFrame: true,
+        captureRect: async () => TINY_PNG_DATA_URL,
+        onFreezeFrame: freeze,
+        candidateSwap: { canLeaveCurrentFrame: () => false, canRestore: () => true, settle },
+      });
+      expect(run.mounted).toBe(false);
+      expect(navigations).toEqual([currentUrl]);
+      expect(stage.getCurrentPreview()).toBe(previous);
+      expect(settle.mock.calls).toEqual([[false]]);
+
+      const rejected = await stage.mount(frame, {
+        preview: candidate, enableBridge: false, captureFreezeFrame: true,
+        captureRect: async () => TINY_PNG_DATA_URL,
+        onFreezeFrame: freeze,
+        candidateSwap: { canLeaveCurrentFrame: () => true, canRestore: () => true, settle },
+      });
+      expect(rejected.mounted).toBe(false);
+      expect(settle.mock.calls).toEqual([[false], [true], [false]]);
+      expect(navigations.some((url) => url.startsWith(candidate.origin))).toBe(true);
+      expect(navigations.at(-1)).toBe(currentUrl);
+      expect(stage.getCurrentPreview()).toBe(previous);
+      expect(stage.isPreviewMuted()).toBe(true);
+      expect(freeze.mock.calls.map(([url]) => url)).toEqual([null, TINY_PNG_DATA_URL, null]);
+    } finally {
+      stage.dispose();
+      vi.stubGlobal("window", originalWindow);
+    }
   });
 });
 
@@ -504,13 +564,9 @@ describe("LiveGrowthController stage HUD, bubbles, audio audition & milestone ti
       getSnapshot: () => snap,
       getMountedPreview: () => mountedPreview,
       getActiveTurnToken: () => "turn-1",
-      isWriteRunning: () => true,
       isProjectSwitching: () => false,
       setPreviewMuted,
       onMountLiveCandidate,
-      onMountRevision: vi.fn(),
-      onStartAbCompare: vi.fn(),
-      onRollbackToRevision: vi.fn(),
       onCaptureThumbnail,
       onChromeUpdated,
       captureThumbnailDelayMs: 0,
@@ -561,18 +617,19 @@ describe("LiveGrowthController stage HUD, bubbles, audio audition & milestone ti
       },
     });
     expect(handledUpdate).toBe(true);
-    expect(onMountLiveCandidate).toHaveBeenCalledWith(CAND_UUID_1, {
+    expect(onMountLiveCandidate).toHaveBeenCalledWith(CAND_UUID_1, expect.objectContaining({
       captureFreeze: true,
       muted: true,
       isLiveGrowth: true,
-    });
+    }));
     await flushMicrotasks();
 
     expect(hudEl.textContent).toContain("✨ 新 3D 模型已生成 · 可查看");
     expect(onCaptureThumbnail).toHaveBeenCalledTimes(1);
     expect(onChromeUpdated).toHaveBeenCalled();
 
-    // Verify captured thumbnail populated into milestone timeline
+    // Verify captured thumbnail populated into the expanded milestone timeline
+    timelineEl.find((node) => node.dataset.action === "toggle-timeline")!.click();
     const thumbImg = timelineEl.find((node) => node.tagName === "IMG" && node.classList.contains("pm-lg-milestone-img"));
     expect(thumbImg?.src).toBe(TINY_PNG_DATA_URL);
 
@@ -593,7 +650,7 @@ describe("LiveGrowthController stage HUD, bubbles, audio audition & milestone ti
     expect(hudEl.find((node) => node.dataset.action === "toggle-mute")?.textContent).toContain("点一下画面开启声音");
     ctrl.handleMuteAck({ muted: false, awaitingGesture: false });
 
-    // 4. Subsequent update in same turn respects explicit user unmute choice when stage is idle
+    // 4. An occupied stage offers a manual update and retains the explicit unmute choice
     ctrl.handleStudioEvent({
       seq: 3,
       projectId: "proj-1",
@@ -614,11 +671,14 @@ describe("LiveGrowthController stage HUD, bubbles, audio audition & milestone ti
         timestamp: "2026-12-08T02:01:12.000Z",
       },
     });
-    expect(onMountLiveCandidate).toHaveBeenLastCalledWith(CAND_UUID_2, {
+    expect(onMountLiveCandidate).toHaveBeenCalledTimes(1);
+    expect(ctrl.applyPendingCandidate()).toBe(true);
+    await flushMicrotasks();
+    expect(onMountLiveCandidate).toHaveBeenLastCalledWith(CAND_UUID_2, expect.objectContaining({
       captureFreeze: true,
       muted: false,
       isLiveGrowth: true,
-    });
+    }));
 
     // 5. Turn commits cleanly -> transitions in-turn checkpoints into committed revisions & hides active HUD pill
     snap = makeSnapshot([1], 1);
@@ -672,13 +732,10 @@ describe("LiveGrowthController stage HUD, bubbles, audio audition & milestone ti
       getActiveTurnToken: () => activeTurnToken,
       getActiveTab: () => "game",
       getStageFrame: () => fakeStageFrame,
-      isWriteRunning: () => true,
       isProjectSwitching: () => false,
       setPreviewMuted: vi.fn(),
       onMountLiveCandidate,
-      onMountRevision: vi.fn(),
-      onStartAbCompare: vi.fn(),
-      onRollbackToRevision: vi.fn(),
+      onCaptureThumbnail: async () => TINY_PNG_DATA_URL_2,
       captureThumbnailDelayMs: 0,
     });
 
@@ -711,7 +768,7 @@ describe("LiveGrowthController stage HUD, bubbles, audio audition & milestone ti
     expect(getMountedPreview()?.candidateId).toBe(CAND_UUID_1);
 
     // Duplicate candidate_preview_ready with SAME artifactDigestHex must NOT double-mount, and upgrades badge honestly!
-    ctrl.handleCandidatePreviewReady(CAND_UUID_4, digest1, "turn-play");
+    ctrl.handleCandidatePreviewReady(CAND_UUID_4, digest1, "turn-play", true);
     expect(onMountLiveCandidate).toHaveBeenCalledTimes(1);
     expect(hudEl.textContent).toContain("✨ 实机试玩通过 · 可试玩");
 
@@ -777,11 +834,11 @@ describe("LiveGrowthController stage HUD, bubbles, audio audition & milestone ti
     latestSwapBtn!.click();
     await flushMicrotasks();
     expect(onMountLiveCandidate).toHaveBeenCalledTimes(2);
-    expect(onMountLiveCandidate).toHaveBeenLastCalledWith(CAND_UUID_3, {
+    expect(onMountLiveCandidate).toHaveBeenLastCalledWith(CAND_UUID_3, expect.objectContaining({
       captureFreeze: true,
       muted: true,
       isLiveGrowth: true,
-    });
+    }));
     expect(hudEl.find((n) => n.dataset.action === "apply-pending-candidate")).toBeUndefined();
 
     // Verify pure shouldDeferLiveAutoSwap helper covers pointerLock, annotate, record, A/B, tuning, and non-game tab
@@ -791,16 +848,13 @@ describe("LiveGrowthController stage HUD, bubbles, audio audition & milestone ti
     expect(shouldDeferLiveAutoSwap({ hasMountedPreview: true, isAbComparing: true })).toBe(true);
     expect(shouldDeferLiveAutoSwap({ hasMountedPreview: true, isTuningActive: true })).toBe(true);
     expect(shouldDeferLiveAutoSwap({ hasMountedPreview: true, activeTab: "code" })).toBe(true);
-    expect(shouldDeferLiveAutoSwap({ hasMountedPreview: true, activeTab: "game" })).toBe(false);
+    expect(shouldDeferLiveAutoSwap({ hasMountedPreview: true, activeTab: "game" })).toBe(true);
 
     // 4. Safe thumbnail provenance: mismatching committed artifactDigestHex MUST NOT inherit live thumbnail!
     const mismatchSnap = makeSnapshot([1], 1);
     (mismatchSnap.revisions[0] as unknown as { artifactDigestHex: string }).artifactDigestHex = "f".repeat(64);
     ctrl.finishTurn("committed", mismatchSnap, makePreview({ revision: 1, artifactDigestHex: "f".repeat(64) }));
-    const rev1MismatchImg = timelineEl
-      .find((n) => n.dataset.milestoneId === "rev:1")
-      ?.find((n) => n.tagName === "IMG");
-    expect(rev1MismatchImg).toBeUndefined();
+    expect(ctrl.getCommittedThumbnail(1, "f".repeat(64))).toBeUndefined();
 
     // 5. Exact matching committed artifactDigestHex DOES inherit the live thumbnail!
     activeTurnToken = "turn-match";
@@ -822,17 +876,15 @@ describe("LiveGrowthController stage HUD, bubbles, audio audition & milestone ti
         changedFiles: ["src/main.ts"],
         buildDurationMs: 80,
         muteByDefault: true,
-        thumbnailDataUrl: TINY_PNG_DATA_URL_2,
         timestamp: "2026-12-08T02:25:00.000Z",
       },
     });
+    expect(ctrl.applyPendingCandidate()).toBe(true);
+    await flushMicrotasks();
     const matchSnap = makeSnapshot([1, 2], 2);
-    // makeSnapshot sets revision 2 artifactDigestHex = "2".repeat(64)
-    ctrl.finishTurn("committed", matchSnap, makePreview({ revision: 2, artifactDigestHex: "2".repeat(64) }));
-    const rev2MatchImg = timelineEl
-      .find((n) => n.dataset.milestoneId === "rev:2")
-      ?.find((n) => n.tagName === "IMG");
-    expect(rev2MatchImg?.src).toBe(TINY_PNG_DATA_URL_2);
+    ctrl.finishTurn("committed", matchSnap, makePreview({ revision: 2, artifactDigestHex: digest2 }));
+    expect(ctrl.getCommittedThumbnail(2, digest2)).toBe(TINY_PNG_DATA_URL_2);
+    expect(ctrl.getCommittedThumbnail(2, digest1)).toBeUndefined();
 
     pointerLockElement = null;
     activeElement = null;
@@ -851,13 +903,9 @@ describe("LiveGrowthController stage HUD, bubbles, audio audition & milestone ti
       getSnapshot: () => snap,
       getMountedPreview: () => makePreview(),
       getActiveTurnToken: () => "turn-2",
-      isWriteRunning: () => true,
       isProjectSwitching: () => false,
       setPreviewMuted: vi.fn(),
       onMountLiveCandidate: vi.fn(async () => null),
-      onMountRevision: vi.fn(),
-      onStartAbCompare: vi.fn(),
-      onRollbackToRevision: vi.fn(),
       readWorkspaceMediaAsset,
       createAudio: (src) => {
         const audio = new FakeAudio(src);
@@ -867,6 +915,7 @@ describe("LiveGrowthController stage HUD, bubbles, audio audition & milestone ti
     });
 
     ctrl.beginTurn("turn-2", "sess-1");
+    const mediaRef = { attemptId: "attempt-2", assetId: CAND_UUID_1, sha256Hex: "a".repeat(64) };
 
     const emitBubble = (seq: number, bubble: Record<string, unknown>) => {
       ctrl.handleStudioEvent({
@@ -926,10 +975,13 @@ describe("LiveGrowthController stage HUD, bubbles, audio audition & milestone ti
       kind: "audio_music",
       title: "主题背景音乐已就绪",
       relPath: "assets/audio/theme_bgm.wav",
+      mediaRef,
       durationSec: 42,
       timestamp: "2026-12-08T02:05:05.000Z",
     });
 
+    expect(bubblesEl.find((n) => n.classList.contains("pm-lg-bubble-card"))).toBeUndefined();
+    bubblesEl.find((n) => n.classList.contains("pm-lg-bubbles-toggle"))!.click();
     const cards = bubblesEl.findAll((node) => node.classList.contains("pm-lg-bubble-card"));
     expect(cards).toHaveLength(MAX_VISIBLE_BUBBLES);
     expect(cards.some((c) => c.dataset.bubbleId === "b-0-evicted")).toBe(false);
@@ -970,6 +1022,7 @@ describe("LiveGrowthController stage HUD, bubbles, audio audition & milestone ti
       projectId: "proj-1",
       projectSessionId: "sess-1",
       relPath: "assets/audio/theme_bgm.wav",
+      mediaRef,
       turnToken: "turn-2",
     });
     expect(createdAudios).toHaveLength(2);
@@ -984,94 +1037,25 @@ describe("LiveGrowthController stage HUD, bubbles, audio audition & milestone ti
     ctrl.dispose();
   });
 
-  it("collapses single-revision timeline by default, loads evidence thumbnails, supports hover popover, mount, compare, and 1-click rollback", async () => {
-    let snap = makeSnapshot([1], 1);
-    let writeRunning = false;
-    const onMountLiveCandidate = vi.fn(async () => makePreview({ isDraft: true, candidateId: "cand-1", revision: null }));
-    const onMountRevision = vi.fn();
-    const onStartAbCompare = vi.fn();
-    const onRollbackToRevision = vi.fn();
-    const getRevisionEvidence = vi.fn(async (req: { revision: number }): Promise<RevisionEvidenceResponse> => ({
-      revision: snap.revisions.find((r) => r.revision === req.revision)!,
-      evidence: {
-        artifactDigestHex: String(req.revision).repeat(64).slice(0, 64),
-        verificationLevel: "gameplay_verified",
-        testSuiteVersion: "1",
-      } as unknown as RevisionEvidenceResponse["evidence"],
-      frames: [
-        { name: "desktop-action.png", dataUrl: req.revision === 1 ? TINY_PNG_DATA_URL : TINY_PNG_DATA_URL_2 },
-      ],
-    }));
-
+  it("shows only valid in-turn milestones and ignores late events after the turn closes", async () => {
+    const snap = makeSnapshot([1, 2], 2);
+    const onMountLiveCandidate = vi.fn(async () => null);
     const ctrl = createLiveGrowthController({
       hudContainer: hudEl as unknown as HTMLElement,
       bubblesContainer: bubblesEl as unknown as HTMLElement,
       timelineContainer: timelineEl as unknown as HTMLElement,
       getSnapshot: () => snap,
-      getMountedPreview: () => makePreview({ revision: snap.pointers.previewRev }),
-      getActiveTurnToken: () => (writeRunning ? "turn-3" : null),
-      isWriteRunning: () => writeRunning,
+      getMountedPreview: () => makePreview({ revision: 2 }),
+      getActiveTurnToken: () => "turn-3",
       isProjectSwitching: () => false,
       setPreviewMuted: vi.fn(),
       onMountLiveCandidate,
-      onMountRevision,
-      onStartAbCompare,
-      onRollbackToRevision,
-      getRevisionEvidence,
     });
 
-    // Single revision, no active turn -> collapsed by default
-    ctrl.syncProjectSnapshot(snap, makePreview({ revision: 1 }));
-    expect(timelineEl.classList.contains("hidden")).toBe(false);
-    expect(timelineEl.classList.contains("is-collapsed")).toBe(true);
-    const bodyCollapsed = timelineEl.find((n) => n.classList.contains("pm-lg-timeline-body"));
-    expect(bodyCollapsed?.classList.contains("hidden")).toBe(true);
-
-    // 1-click toggle expands it
-    const toggleBtn = timelineEl.find((n) => n.dataset.action === "toggle-timeline");
-    toggleBtn!.click();
-    expect(timelineEl.classList.contains("is-expanded")).toBe(true);
-    await flushMicrotasks();
-    expect(getRevisionEvidence).toHaveBeenCalledTimes(1);
-
-    // Syncing 2 committed revisions keeps timeline auto-expanded & hydrates v2 thumbnail
-    snap = makeSnapshot([1, 2], 2);
     ctrl.syncProjectSnapshot(snap, makePreview({ revision: 2 }));
-    await flushMicrotasks();
-
-    const rev1Item = timelineEl.find((n) => n.dataset.milestoneId === "rev:1");
-    const rev2Item = timelineEl.find((n) => n.dataset.milestoneId === "rev:2");
-    expect(rev1Item).toBeDefined();
-    expect(rev2Item).toBeDefined();
-    expect(rev1Item!.find((n) => n.tagName === "IMG")?.src).toBe(TINY_PNG_DATA_URL);
-    expect(rev2Item!.find((n) => n.tagName === "IMG")?.src).toBe(TINY_PNG_DATA_URL_2);
-
-    // Hovering rev:1 opens preview popover with A/B compare & 1-click rollback
-    rev1Item!.dispatch("mouseenter");
-    const popover = timelineEl.find((n) => n.classList.contains("pm-lg-milestone-popover"));
-    expect(popover?.classList.contains("hidden")).toBe(false);
-    expect(popover?.textContent).toContain("完成首版可玩骨架");
-
-    const compareBtn = popover!.find((n) => n.dataset.action === "popover-compare");
-    expect(compareBtn).toBeDefined();
-    compareBtn!.click();
-    expect(onStartAbCompare).toHaveBeenCalledWith(1, 2);
-
-    // Clicking committed revision card mounts that revision
-    const rev1Card = rev1Item!.find((n) => n.dataset.action === "mount-revision");
-    rev1Card!.click();
-    expect(onMountRevision).toHaveBeenCalledWith(1, snap);
-
-    // Clicking 1-click rollback invokes CAS-guarded callback
-    const rollbackBtn = rev1Item!.find((n) => n.dataset.action === "rollback");
-    expect(rollbackBtn?.textContent).toBe("回到此版本");
-    rollbackBtn!.click();
-    expect(onRollbackToRevision).toHaveBeenCalledWith(1, snap);
-
-    // Clicking an in-turn live checkpoint mounts via onMountLiveCandidate and separates "本轮试玩进度" from "版本历史"
-    writeRunning = true;
+    expect(timelineEl.classList.contains("hidden")).toBe(true);
     ctrl.beginTurn("turn-3", "sess-1");
-    ctrl.handleStudioEvent({
+    const event = {
       seq: 10,
       projectId: "proj-1",
       projectSessionId: "sess-1",
@@ -1091,21 +1075,27 @@ describe("LiveGrowthController stage HUD, bubbles, audio audition & milestone ti
         thumbnailDataUrl: TINY_PNG_DATA_URL,
         timestamp: "2026-12-08T02:10:00.000Z",
       },
-    });
-    expect(timelineEl.textContent).toContain("本轮试玩进度");
-    expect(timelineEl.textContent).toContain("版本历史");
-    expect(timelineEl.find((n) => n.dataset.milestoneGroup === "committed")).toBeDefined();
-    expect(timelineEl.find((n) => n.dataset.milestoneGroup === "live")).toBeDefined();
+    } as const;
+    ctrl.handleStudioEvent({ ...event, event: { ...event.event, changedFiles: [...event.event.changedFiles] } });
+    expect(timelineEl.textContent).toContain("本轮试玩");
+    expect(timelineEl.classList.contains("is-collapsed")).toBe(true);
+    timelineEl.find((n) => n.dataset.action === "toggle-timeline")!.click();
+    const item = timelineEl.find((n) => n.dataset.candidateId === CAND_UUID_1)!;
+    item.dispatch("mouseenter");
+    expect(timelineEl.find((n) => n.classList.contains("pm-lg-milestone-popover"))?.textContent).toContain("亮屏骨架");
+    item.find((n) => n.dataset.action === "mount-live-candidate")!.click();
+    expect(onMountLiveCandidate).toHaveBeenCalledWith(CAND_UUID_1, expect.objectContaining({
+      captureFreeze: true, muted: true, isLiveGrowth: true,
+    }));
+    await flushMicrotasks();
 
-    const liveCard = timelineEl.find((n) => n.dataset.action === "mount-live-candidate");
-    expect(liveCard).toBeDefined();
-    onMountLiveCandidate.mockClear();
-    liveCard!.click();
-    expect(onMountLiveCandidate).toHaveBeenCalledWith(CAND_UUID_1, {
-      captureFreeze: true,
-      muted: true,
-      isLiveGrowth: true,
-    });
+    ctrl.handleCandidateEvicted(CAND_UUID_1, "turn-3");
+    expect(timelineEl.classList.contains("hidden")).toBe(true);
+    ctrl.finishTurn("failed", snap);
+    ctrl.handleStudioEvent({ ...event, event: { ...event.event, changedFiles: [...event.event.changedFiles] } });
+    expect(timelineEl.classList.contains("hidden")).toBe(true);
+    expect(hudEl.classList.contains("hidden")).toBe(true);
+    expect(onMountLiveCandidate).toHaveBeenCalledTimes(1);
     ctrl.dispose();
   });
 

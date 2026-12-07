@@ -6,7 +6,7 @@ description: Phaser 3 2D craft for Press Make — deterministic sim/render split
 # Press Make Phaser 2D Craft Guide
 
 ## 0. 60-Second Live-Growth Cadence
-Ship compiling `src/main.ts` in ~60s before waiting on slow sprites/audio (`references/live-growth-workflow.md`):
+Aim for playable `src/main.ts` in ~60s before waiting on slow sprites/audio (`references/live-growth-workflow.md`):
 1. **Graybox (`亮屏骨架`)**: `ArtRecipe` geometric hero + arena + movement + HUD.
 2. **Core Loop (`核心玩法`)**: enemies/goals, hits, score/HP, reset.
 3. **Hot-Swap (`换上美术素材`)**: `waitSeconds: 0` → `resume_media` → `normalize_frames` per slot.

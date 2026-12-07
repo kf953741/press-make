@@ -317,6 +317,8 @@ export async function startSealedArtifactServer(
   const PREVIEW_RUNTIME_GUARD_JS = Buffer.from(
     `(() => {
   const SAFE_PARENT_ORIGIN = ${JSON.stringify(safeDesktopParentOrigin ?? "")};
+  const PREVIEW_NONCE = ${JSON.stringify(options?.bridgeNonce ?? "")};
+  const ARTIFACT_DIGEST = ${JSON.stringify(artifact.artifactDigestHex)};
   function blocked() { throw new Error("WebRTC is blocked by Press Make offline sandbox"); }
   for (const name of ["RTCPeerConnection", "webkitRTCPeerConnection", "mozRTCPeerConnection"]) {
     try {
@@ -449,6 +451,7 @@ export async function startSealedArtifactServer(
 
   let pmMuted = false;
   let muteSeq = 0;
+  let lastMuteAck = "";
   try {
     const searchParams = new URLSearchParams(window.location.search || "");
     pmMuted = searchParams.get("pm_muted") === "1";
@@ -460,6 +463,7 @@ export async function startSealedArtifactServer(
   const hookedAudioPrototypes = new WeakSet();
   const origAudioMethods = new WeakMap();
   const trackedMediaElements = new Set();
+  const mediaFinalizer = new FinalizationRegistry((ref) => trackedMediaElements.delete(ref));
   const gameMuted = new WeakMap();
 
   const mediaMutedDesc = (() => {
@@ -495,8 +499,10 @@ export async function startSealedArtifactServer(
 
   function applyMediaMute(el) {
     if (!el || typeof el !== "object") return;
-    trackedMediaElements.add(el);
     if (!gameMuted.has(el)) {
+      const ref = new WeakRef(el);
+      trackedMediaElements.add(ref);
+      mediaFinalizer.register(el, ref);
       gameMuted.set(el, getNativeMediaMuted(el));
     }
     setNativeMediaMuted(el, pmMuted ? true : Boolean(gameMuted.get(el)));
@@ -521,10 +527,10 @@ export async function startSealedArtifactServer(
         configurable: true,
         enumerable: mediaMutedDesc.enumerable !== false,
         get() {
-          return mediaMutedDesc.get.call(this);
+          return gameMuted.has(this) ? gameMuted.get(this) : mediaMutedDesc.get.call(this);
         },
         set(val) {
-          trackedMediaElements.add(this);
+          if (!gameMuted.has(this)) applyMediaMute(this);
           gameMuted.set(this, Boolean(val));
           mediaMutedDesc.set.call(this, pmMuted ? true : Boolean(val));
         },
@@ -625,7 +631,7 @@ export async function startSealedArtifactServer(
   }
 
   function hookAudioContextPrototype(proto) {
-    if (!proto || hookedAudioPrototypes.has(proto)) return;
+    if (!proto || hookedAudioPrototypes.has(proto) || origAudioMethods.has(Object.getPrototypeOf(proto))) return;
     hookedAudioPrototypes.add(proto);
     const origResume = typeof proto.resume === "function" ? proto.resume : null;
     const origSuspend = typeof proto.suspend === "function" ? proto.suspend : null;
@@ -635,12 +641,12 @@ export async function startSealedArtifactServer(
     if (origResume) {
       try {
         proto.resume = function (...args) {
-          trackedAudioContexts.add(this);
-          gamePausedContexts.delete(this);
           if (this.state === "closed") {
             suspendedByPreviewGuard.delete(this);
             return origResume.apply(this, args);
           }
+          trackedAudioContexts.add(this);
+          gamePausedContexts.delete(this);
           if (pmMuted) {
             suspendedByPreviewGuard.add(this);
             if (this.state === "running") {
@@ -657,6 +663,7 @@ export async function startSealedArtifactServer(
     if (origSuspend) {
       try {
         proto.suspend = function (...args) {
+          if (this.state === "closed") return origSuspend.apply(this, args);
           trackedAudioContexts.add(this);
           gamePausedContexts.add(this);
           suspendedByPreviewGuard.delete(this);
@@ -695,6 +702,7 @@ export async function startSealedArtifactServer(
             suspendByPreviewGuard(ctx);
           } else if (!pmMuted && ctx.state === "running") {
             suspendedByPreviewGuard.delete(ctx);
+            if (muteSeq > 0) postCurrentMuteAck(muteSeq);
           }
         });
       }
@@ -729,32 +737,41 @@ export async function startSealedArtifactServer(
     } catch {}
   }
 
-  function postMuteAck(muted, awaitingGesture) {
+  function postCurrentMuteAck(seq) {
     try {
-      if (!SAFE_PARENT_ORIGIN || !window.parent || window.parent === window) return;
+      if (seq !== muteSeq || !SAFE_PARENT_ORIGIN || !PREVIEW_NONCE || !window.parent || window.parent === window) return;
+      const awaitingGesture = !pmMuted && Array.from(trackedAudioContexts).some((ctx) =>
+        ctx.state !== "running" && ctx.state !== "closed" &&
+        suspendedByPreviewGuard.has(ctx) && !gamePausedContexts.has(ctx));
+      const ackKey = seq + ":" + pmMuted + ":" + awaitingGesture;
+      if (ackKey === lastMuteAck) return;
+      lastMuteAck = ackKey;
       window.parent.postMessage(
         {
           type: "pm:preview:muteAck",
           protocolVersion: 1,
-          muted: Boolean(muted),
-          awaitingGesture: Boolean(awaitingGesture),
+          nonce: PREVIEW_NONCE,
+          requestSeq: seq,
+          muted: pmMuted,
+          awaitingGesture,
         },
         SAFE_PARENT_ORIGIN,
       );
     } catch {}
   }
 
-  function setPreviewMuted(muted) {
+  function setPreviewMuted(muted, mySeq) {
     pmMuted = Boolean(muted);
-    const mySeq = ++muteSeq;
+    muteSeq = mySeq;
     scanMediaElements(document);
-    for (const el of Array.from(trackedMediaElements)) {
+    for (const ref of trackedMediaElements) {
+      const el = ref.deref();
+      if (!el) continue;
       try {
         setNativeMediaMuted(el, pmMuted ? true : Boolean(gameMuted.get(el)));
       } catch {}
     }
     const pendingOps = [];
-    const resumedCandidates = [];
     for (const ctx of Array.from(trackedAudioContexts)) {
       if (!ctx || ctx.state === "closed") {
         trackedAudioContexts.delete(ctx);
@@ -766,28 +783,12 @@ export async function startSealedArtifactServer(
         const op = suspendByPreviewGuard(ctx);
         if (op) pendingOps.push(op);
       } else if (suspendedByPreviewGuard.has(ctx) && !gamePausedContexts.has(ctx)) {
-        resumedCandidates.push(ctx);
         const op = resumeIfSuspendedByGuard(ctx);
         if (op) pendingOps.push(op);
       }
     }
 
-    const finalizeAck = () => {
-      if (mySeq !== muteSeq) return;
-      let awaitingGesture = false;
-      if (!pmMuted) {
-        for (let i = 0; i < resumedCandidates.length; i++) {
-          const ctx = resumedCandidates[i];
-          if (!ctx || ctx.state === "closed" || gamePausedContexts.has(ctx)) continue;
-          if (ctx.state === "running") {
-            suspendedByPreviewGuard.delete(ctx);
-          } else {
-            awaitingGesture = true;
-          }
-        }
-      }
-      postMuteAck(pmMuted, awaitingGesture);
-    };
+    const finalizeAck = () => postCurrentMuteAck(mySeq);
 
     if (pendingOps.length === 0) {
       finalizeAck();
@@ -797,6 +798,14 @@ export async function startSealedArtifactServer(
     const boundedWait = new Promise((resolve) => setTimeout(resolve, 150));
     Promise.race([settleAll, boundedWait]).then(finalizeAck, finalizeAck);
   }
+
+  function resumePreviewAudioOnGesture(event) {
+    if (!event.isTrusted || pmMuted || muteSeq === 0) return;
+    for (const ctx of trackedAudioContexts) resumeIfSuspendedByGuard(ctx);
+  }
+
+  document.addEventListener("pointerdown", resumePreviewAudioOnGesture, { capture: true, passive: true });
+  document.addEventListener("keydown", resumePreviewAudioOnGesture, { capture: true, passive: true });
 
   try {
     if (typeof MutationObserver === "function") {
@@ -817,14 +826,58 @@ export async function startSealedArtifactServer(
     }
   } catch {}
 
+  let checkingFrame = false;
+  function checkPreviewFrame() {
+    if (checkingFrame) return;
+    checkingFrame = true;
+    const stopAt = performance.now() + 8_000;
+    const sample = document.createElement("canvas");
+    sample.width = sample.height = 8;
+    const context = sample.getContext("2d", { willReadFrequently: true });
+    if (!context) { checkingFrame = false; return; }
+    let hookReady = false;
+    let checkingHook = false;
+    function check() {
+      if (performance.now() >= stopAt) { checkingFrame = false; return; }
+      const hook = window.__PRESSMAKE__;
+      if (!hookReady && !checkingHook && typeof hook?.getSnapshot === "function") {
+        checkingHook = true;
+        Promise.resolve().then(() => typeof hook.isReady === "function" ? hook.isReady() : true)
+          .then((ready) => { hookReady = ready === true; }, () => {})
+          .finally(() => { checkingHook = false; });
+      }
+      if (hookReady) {
+        for (const canvas of document.querySelectorAll("canvas")) {
+          const rect = canvas.getBoundingClientRect();
+          if (rect.width < 16 || rect.height < 16 || !canvas.width || !canvas.height ||
+              getComputedStyle(canvas).visibility !== "visible") continue;
+          try {
+            context.clearRect(0, 0, 8, 8);
+            context.drawImage(canvas, 0, 0, 8, 8);
+            const pixels = new Uint32Array(context.getImageData(0, 0, 8, 8).data.buffer);
+            if (!pixels.some((pixel) => pixel !== pixels[0])) continue;
+            checkingFrame = false;
+            window.parent.postMessage({ type: "pm:preview:frameReady", protocolVersion: 1,
+              nonce: PREVIEW_NONCE, artifactDigestHex: ARTIFACT_DIGEST }, SAFE_PARENT_ORIGIN);
+            return;
+          } catch {}
+        }
+      }
+      requestAnimationFrame(check);
+    }
+    requestAnimationFrame(check);
+  }
+
   try {
     window.addEventListener("message", (ev) => {
       try {
-        if (!ev || ev.origin !== SAFE_PARENT_ORIGIN || ev.source !== window.parent) return;
+        if (!ev || !SAFE_PARENT_ORIGIN || !PREVIEW_NONCE || window.parent === window ||
+            ev.origin !== SAFE_PARENT_ORIGIN || ev.source !== window.parent) return;
         const data = ev.data;
-        if (!data || typeof data !== "object") return;
-        if (data.type !== "pm:preview:setMuted" || data.protocolVersion !== 1 || typeof data.muted !== "boolean") return;
-        setPreviewMuted(data.muted);
+        if (!data || typeof data !== "object" || data.protocolVersion !== 1 || data.nonce !== PREVIEW_NONCE) return;
+        if (data.type === "pm:preview:checkFrame") checkPreviewFrame();
+        if (data.type === "pm:preview:setMuted" && typeof data.muted === "boolean" &&
+            Number.isSafeInteger(data.requestSeq) && data.requestSeq > muteSeq) setPreviewMuted(data.muted, data.requestSeq);
       } catch {}
     });
   } catch {}

@@ -245,6 +245,7 @@ function lockWorkbenchSession(
   onBlocked?: (url: string) => void,
   getGameServicesGrant?: DesktopIpcController["getPreviewGameServicesGrant"],
   cloudOrigins: NormalizedCloudOriginConfig = DESKTOP_CLOUD_ORIGINS,
+  getPendingPreviewOrigin: () => string | null = () => null,
 ): void {
   workbench.setPermissionRequestHandler((_wc, _perm, cb) => cb(false));
   workbench.setPermissionCheckHandler(() => false);
@@ -267,7 +268,13 @@ function lockWorkbenchSession(
       allowed = isTrustedWorkbenchUrl(url) || url.startsWith("devtools://");
       if (!allowed) {
         const previewOrigin = getActivePreviewOrigin();
-        allowed = previewOrigin !== null && URL.parse(url)?.origin === previewOrigin;
+        const pendingOrigin = getPendingPreviewOrigin();
+        const requestOrigin = URL.parse(url)?.origin;
+        allowed = previewOrigin !== null && requestOrigin === previewOrigin;
+        if (!allowed && pendingOrigin !== null && requestOrigin === pendingOrigin) {
+          allowed = details.initiatorOrigin === pendingOrigin ||
+            (details.resourceType === "subFrame" && details.initiatorOrigin === WORKBENCH_ORIGIN);
+        }
       }
       if (!allowed) allowed = getScopedToken(details) !== null;
     }
@@ -343,6 +350,7 @@ function createWorkbenchWindow(params: {
   preloadPath: string;
   showWindow: boolean;
   getAllowedPreviewOrigin: () => string | null;
+  getPendingPreviewOrigin: () => string | null;
   cloudOrigins?: NormalizedCloudOriginConfig;
 }): BrowserWindow {
   const cloudOrigins = params.cloudOrigins ?? DESKTOP_CLOUD_ORIGINS;
@@ -407,10 +415,14 @@ function createWorkbenchWindow(params: {
     if (details.url === "about:blank") return;
     const initiatorOrigin = details.initiator?.origin;
     const allowedPreview = params.getAllowedPreviewOrigin();
-    if (allowedPreview && URL.parse(details.url)?.origin === allowedPreview &&
+    const requestOrigin = URL.parse(details.url)?.origin;
+    if (allowedPreview && requestOrigin === allowedPreview &&
         !isDesktopCloudDocumentOrigin(initiatorOrigin, cloudOrigins)) {
       return;
     }
+    const pendingOrigin = params.getPendingPreviewOrigin();
+    if (pendingOrigin && requestOrigin === pendingOrigin &&
+        (initiatorOrigin === WORKBENCH_ORIGIN || initiatorOrigin === pendingOrigin)) return;
     if (!isAllowedDesktopCloudRequest({
       url: details.url,
       resourceType: "subFrame",
@@ -2463,6 +2475,7 @@ async function bootstrapDesktopApp(): Promise<void> {
     IS_SMOKE_TEST ? (url) => { blockedWorkbenchRequests.add(url); } : undefined,
     (origin) => ipcController?.getPreviewGameServicesGrant(origin) ?? null,
     cloudOrigins,
+    () => ipcController?.getPendingPreviewOrigin() ?? null,
   );
   registerWorkbenchProtocol(workbench, paths.rendererDir, cloudOrigins);
 
@@ -2560,6 +2573,7 @@ async function bootstrapDesktopApp(): Promise<void> {
     preloadPath: paths.preloadPath,
     showWindow: !IS_SMOKE_TEST && !IS_GPU_PROBE_SMOKE,
     getAllowedPreviewOrigin: () => ipcController?.getActivePreviewOrigin() ?? null,
+    getPendingPreviewOrigin: () => ipcController?.getPendingPreviewOrigin() ?? null,
     cloudOrigins,
   });
   mainWindow = win;

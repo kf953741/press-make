@@ -505,7 +505,7 @@ async function writeFileAtomicDurable(filePath: string, data: Uint8Array | strin
  * Streams a regular non-symlink file into SHA-256 without loading >64 MiB binary assets into RAM.
  * Eligible large files reuse a hash for unchanged identity, size and file times on the verified handle.
  */
-async function hashRegularFileStreamingNoFollow(
+export async function hashRegularFileStreamingNoFollow(
   filePath: string,
   signal?: AbortSignal,
   opts?: { useStatCache?: boolean },

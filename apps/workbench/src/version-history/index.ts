@@ -1,5 +1,6 @@
 import type { I18nKey, I18nParams, WorkbenchLocale } from "../i18n.js";
 import type { StudioProjectSnapshot } from "../types.js";
+import { isSafeImageDataUrl } from "../live-growth/types.js";
 
 export interface RectLike {
   left: number;
@@ -163,6 +164,7 @@ export interface VersionHistoryControllerDeps {
   rollbackLatencyBadge: HTMLElement;
   getSnapshot(): StudioProjectSnapshot | null;
   getMountedRevision(): number | null;
+  getRevisionThumbnail?(revision: number, artifactDigestHex: string): string | undefined;
   hasUnsavedDraft(): boolean;
   isBlankPreV1(): boolean;
   isSyncPending(): boolean;
@@ -484,6 +486,14 @@ export function createVersionHistoryController(
 
       const main = document.createElement("div");
       main.className = "pop-main";
+      const thumbnailUrl = deps.getRevisionThumbnail?.(rev.revision, rev.artifactDigestHex);
+      if (isSafeImageDataUrl(thumbnailUrl)) {
+        const thumbnail = document.createElement("img");
+        thumbnail.className = "pm-lg-revision-thumb";
+        thumbnail.src = thumbnailUrl;
+        thumbnail.alt = "";
+        row.appendChild(thumbnail);
+      }
 
       const titleLine = document.createElement("div");
       titleLine.className = "pm-ver-row-title-line";

@@ -80,6 +80,7 @@ import {
   SetProviderSecretRequestSchema,
   SetDeploySecretRequestSchema,
   StartDraftPreviewRequestSchema,
+  SettleDraftPreviewRequestSchema,
   StartLanPreviewRequestSchema,
   StopDraftPreviewRequestSchema,
   SubmitAgentTurnRequestSchema,
@@ -251,6 +252,7 @@ const ProbeAcpAgentRequestSchema = z
 
 export interface DesktopIpcController {
   getActivePreviewOrigin(): string | null;
+  getPendingPreviewOrigin(): string | null;
   getPreviewGameServicesGrant(initiatorOrigin: string | undefined): GameServicesProjectGrant | null;
   hasActiveMutatingTurn(): boolean;
   authorizeProjectDir(dirPath: string): Promise<void>;
@@ -569,6 +571,7 @@ export function registerDesktopIpc(params: {
   let blenderProbeInFlight: Promise<boolean> | null = null;
   let activePreviewOrigin: string | null = null;
   let activePreviewIsDraft = false;
+  let pendingPreview: { origin: string; draftGeneration: number; expiresAt: number } | null = null;
   const inFlightMutatingTurns = new Set<symbol>();
   const trackMutatingTurn = <T>(run: () => Promise<T>): Promise<T> => {
     const id = Symbol("turn");
@@ -699,6 +702,7 @@ export function registerDesktopIpc(params: {
 
   const clearPreview = () => {
     previewStopGeneration++;
+    pendingPreview = null;
     stopActiveStageCapture();
     void revokeActiveGameServices();
     setPreviewOrigin(null);
@@ -956,6 +960,7 @@ export function registerDesktopIpc(params: {
       throw new Error("Preview session was superseded");
     }
     latestPreviewPublished = requestSequence;
+    pendingPreview = null;
     setPreviewOrigin(info.origin);
     return info;
   });
@@ -990,14 +995,32 @@ export function registerDesktopIpc(params: {
       throw new Error("Rejected draft preview origin or project session");
     }
     latestPreviewPublished = requestSequence;
-    setPreviewOrigin(info.origin, true);
+    if (req.deferActivation) {
+      pendingPreview = { origin: info.origin, draftGeneration: info.draftGeneration, expiresAt: Date.now() + 30_000 };
+    } else {
+      pendingPreview = null;
+      setPreviewOrigin(info.origin, true);
+    }
     return info;
+  });
+
+  handle(IPC_CHANNELS.settleDraftPreview, async (_ev, rawReq) => {
+    const req = SettleDraftPreviewRequestSchema.parse(rawReq);
+    const projectSessionId = currentSessionFor(req);
+    const pending = pendingPreview;
+    if (pending?.draftGeneration !== req.draftGeneration) return false;
+    const accepted = await params.worker.call<boolean>("settleDraftPreview", { ...req, projectSessionId });
+    if (pendingPreview !== pending) return false;
+    pendingPreview = null;
+    if (accepted) setPreviewOrigin(pending.origin, true);
+    return accepted;
   });
 
   handle(IPC_CHANNELS.stopDraftPreview, (_ev, rawReq) => {
     const req = StopDraftPreviewRequestSchema.parse(rawReq);
     const projectSessionId = currentSessionFor(req);
     ++draftStopGeneration;
+    pendingPreview = null;
     stopActiveStageCapture();
     if (activePreviewIsDraft) setPreviewOrigin(null);
     return params.worker.call("stopDraftPreview", { ...req, projectSessionId });
@@ -2285,6 +2308,10 @@ export function registerDesktopIpc(params: {
 
   handle(IPC_CHANNELS.readWorkspaceMediaAsset, (_ev, rawReq) => {
     const req = ReadWorkspaceMediaAssetRequestSchema.parse(rawReq);
+    if (req.turnToken !== undefined && (!req.projectSessionId ||
+        req.projectSessionId !== activeProject?.projectSessionId ||
+        req.projectId !== activeProject?.project.projectId ||
+        req.projectSessionId === closingProjectSessionId)) throw new Error("这段预览已结束");
     const projectSessionId = currentSessionFor(req);
     return params.worker.call("readWorkspaceMediaAsset", { ...req, projectSessionId });
   });
@@ -3293,6 +3320,7 @@ export function registerDesktopIpc(params: {
 
   return {
     getActivePreviewOrigin: () => activePreviewOrigin,
+    getPendingPreviewOrigin: () => pendingPreview && pendingPreview.expiresAt > Date.now() ? pendingPreview.origin : null,
     getPreviewGameServicesGrant: (initiatorOrigin) =>
       activePreviewOrigin !== null && initiatorOrigin === activePreviewOrigin &&
       activeGameServicesGrant?.grant.projectSessionId === activeProject?.projectSessionId

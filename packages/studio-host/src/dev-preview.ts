@@ -92,7 +92,16 @@ interface ActiveDraftPreview {
   server: SealedArtifactServer;
   info: DraftPreviewSessionInfo;
   onClose?: () => void;
+  rendererConfirmed?: boolean;
 }
+
+interface PendingDraftCandidate {
+  draft: ActiveDraftPreview;
+  canPublish: () => boolean;
+  expiry: ReturnType<typeof setTimeout>;
+}
+
+const DRAFT_MOUNT_CONFIRMATION_MS = 30_000;
 
 const DEFAULT_BUILD_TIMEOUT_MS = 120_000;
 const FORBIDDEN_TUNING_KEYS = new Set(["__proto__", "constructor", "prototype"]);
@@ -153,6 +162,7 @@ async function applyValidatedTuningPatch(
 export class DraftPreviewManager {
   private draftGeneration = 0;
   private activeDraft: ActiveDraftPreview | null = null;
+  private pendingCandidate: PendingDraftCandidate | null = null;
   private readonly inFlightBuilds = new Map<number, InFlightDraftBuild>();
   private serverLock: Promise<void> = Promise.resolve();
 
@@ -181,6 +191,7 @@ export class DraftPreviewManager {
     artifact: BuiltArtifact;
     seed: number;
     sceneId: string;
+    deferActivation?: boolean;
     onActivated?: () => (() => void) | void;
   }): Promise<BuildDraftPreviewResult> {
     this.cancelPending();
@@ -188,6 +199,8 @@ export class DraftPreviewManager {
     const superseded = { superseded: true as const, draftId: params.candidateId, draftGeneration };
     const canPublish = () => draftGeneration === this.draftGeneration && params.canPublish?.() !== false;
     return this.withServerLock(async () => {
+      if (!canPublish()) return superseded;
+      await this.closePendingLocked();
       if (!canPublish()) return superseded;
       const { artifact } = params;
       const bridgeNonce = randomBytes(24).toString("hex");
@@ -221,15 +234,47 @@ export class DraftPreviewManager {
         buildDurationMs: artifact.durationMs,
         warnings: [...artifact.warnings],
       };
-      await this.closeActiveLocked();
-      if (!canPublish()) {
-        await server.close().catch(() => {});
-        return superseded;
-      }
       const onClose = params.onActivated?.() ?? undefined;
-      this.activeDraft = { server, info, ...(onClose ? { onClose } : {}) };
+      const draft = { server, info, ...(onClose ? { onClose } : {}) };
+      if (params.deferActivation) {
+        const expiry = setTimeout(() => {
+          void this.settleCandidate(params.projectSessionId, draftGeneration, false);
+        }, DRAFT_MOUNT_CONFIRMATION_MS);
+        expiry.unref?.();
+        this.pendingCandidate = { draft, canPublish, expiry };
+      } else {
+        const previous = this.activeDraft;
+        this.activeDraft = draft;
+        if (previous) await this.closeDraft(previous);
+      }
       return info;
     });
+  }
+
+  settleCandidate(projectSessionId: string, draftGeneration: number, accept: boolean): Promise<boolean> {
+    return this.withServerLock(async () => {
+      const pending = this.pendingCandidate;
+      if (!pending || pending.draft.info.projectSessionId !== projectSessionId ||
+          pending.draft.info.draftGeneration !== draftGeneration) return false;
+      if (!accept || !pending.canPublish()) {
+        await this.closePendingLocked();
+        return false;
+      }
+      this.pendingCandidate = null;
+      clearTimeout(pending.expiry);
+      const previous = this.activeDraft;
+      this.activeDraft = { ...pending.draft, rendererConfirmed: true };
+      if (previous) await this.closeDraft(previous);
+      return true;
+    });
+  }
+
+  private async closePendingLocked(projectSessionId?: string): Promise<void> {
+    const pending = this.pendingCandidate;
+    if (!pending || (projectSessionId && pending.draft.info.projectSessionId !== projectSessionId)) return;
+    this.pendingCandidate = null;
+    clearTimeout(pending.expiry);
+    await this.closeDraft(pending.draft);
   }
 
   async buildAndStartDraftPreview(params: BuildDraftPreviewParams): Promise<BuildDraftPreviewResult> {
@@ -471,14 +516,16 @@ export class DraftPreviewManager {
           buildDurationMs,
           warnings: [...warnings],
         };
-        await this.closeActiveLocked();
+        await this.closePendingLocked();
         if (isSuperseded() || params.signal?.aborted) {
           await server.close().catch(() => {});
           if (isSuperseded()) return supersededResult();
           throw makeAbortError("Draft preview build aborted during server replacement");
         }
+        const previous = this.activeDraft;
         this.activeDraft = { server, info };
         params.onPublish?.();
+        if (previous) await this.closeDraft(previous);
         return { ...info, warnings: [...info.warnings] };
       });
     } catch (err) {
@@ -514,18 +561,36 @@ export class DraftPreviewManager {
 
   async closeTurnCandidate(turnToken: string): Promise<void> {
     await this.withServerLock(async () => {
-      if (this.activeDraft?.info.turnToken === turnToken) await this.closeActiveLocked();
+      if (this.pendingCandidate?.draft.info.turnToken === turnToken) await this.closePendingLocked();
+      const active = this.activeDraft;
+      if (active?.info.turnToken !== turnToken) return;
+      if (active.rendererConfirmed) {
+        // The server already owns verified, buffered bytes. An occupied stage can keep playing
+        // while the turn's mount authorization and its files are released.
+        active.onClose?.();
+        delete active.onClose;
+      } else {
+        await this.closeActiveLocked();
+      }
     });
   }
 
   closeActive(projectSessionId?: string): Promise<boolean> {
-    return this.withServerLock(() => this.closeActiveLocked(projectSessionId));
+    return this.withServerLock(async () => {
+      await this.closePendingLocked(projectSessionId);
+      return this.closeActiveLocked(projectSessionId);
+    });
   }
 
   private async closeActiveLocked(projectSessionId?: string): Promise<boolean> {
     const prev = this.activeDraft;
     if (!prev || (projectSessionId !== undefined && prev.info.projectSessionId !== projectSessionId)) return false;
     this.activeDraft = null;
+    await this.closeDraft(prev);
+    return true;
+  }
+
+  private async closeDraft(prev: ActiveDraftPreview): Promise<void> {
     try {
       await prev.server.close().catch(() => {});
     } finally {
@@ -535,6 +600,5 @@ export class DraftPreviewManager {
         // Isolate draft lifecycle teardown hooks from server cleanup
       }
     }
-    return true;
   }
 }

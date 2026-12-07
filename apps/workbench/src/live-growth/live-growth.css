@@ -64,7 +64,7 @@
 }
 
 .pm-lg-pill {
-  pointer-events: auto;
+  pointer-events: none;
   display: inline-flex;
   align-items: center;
   gap: 9px;
@@ -91,6 +91,19 @@
   height: 7px;
   border-radius: 999px;
   flex-shrink: 0;
+}
+
+.pm-lg-pill-pending {
+  padding: 4px;
+  min-height: 0;
+}
+
+.pm-lg-revision-thumb {
+  width: 52px;
+  height: 34px;
+  object-fit: contain;
+  border-radius: 4px;
+  flex: none;
 }
 
 .pm-lg-dot.is-ready {
@@ -129,6 +142,7 @@
 }
 
 .pm-lg-swap-btn {
+  pointer-events: auto;
   display: inline-flex;
   align-items: center;
   gap: 5px;
@@ -156,6 +170,7 @@
 }
 
 .pm-lg-mute-btn {
+  pointer-events: auto;
   display: inline-flex;
   align-items: center;
   gap: 5px;

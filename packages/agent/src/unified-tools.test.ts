@@ -1100,7 +1100,8 @@ describe("Cut 4 — Unified High-Cohesion Agent Tool Surface", () => {
       expect(executeGuidance).toContain("playable graybox (`src/main.ts`)");
       expect(executeGuidance).toContain("~60s");
       expect(executeGuidance).toContain("hot-swap async generated assets one-by-one");
-      expect(executeGuidance).toContain("bubbles up newly created models, textures, VFX, audio, and playtest frames");
+      expect(executeGuidance).toContain("An occupied stage offers the next candidate");
+      expect(executeGuidance).toContain("Exercise the main action and restart");
     }
 
     const planGuidance = formatUnifiedToolGuidance({ mode: "plan", engineId: "three-3d", callbacks });

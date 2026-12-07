@@ -159,7 +159,7 @@ describe("Phase 1 Gap 1 & Gap 2 real integration: cross-consumer CompilationRece
       expect(validateSpy).toHaveBeenCalledTimes(0);
 
       // Consumer 2: play_session / candidate inspection reuses the exact same CompilationReceipt
-      const playInspect = await buildCandidateInspectionOp({ engine }, workspaceDir, path.join(root, "play-session"), undefined, undefined, cache);
+      const playInspect = await buildCandidateInspectionOp({ engine, store }, workspaceDir, path.join(root, "play-session"), undefined, undefined, cache);
       if ("errors" in playInspect) throw new Error(playInspect.errors.join("; "));
       const sharedReceiptId = (await computeWorkspaceCompilationIdentity(workspaceDir, engine)).receiptId;
       expect(cache.getReceipt(sharedReceiptId)?.validation.ok).toBe(true);

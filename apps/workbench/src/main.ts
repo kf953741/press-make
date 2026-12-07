@@ -279,6 +279,7 @@ function startWorkbench(): void {
     showToast,
   });
   const versionHistory = createVersionHistoryController({
+    getRevisionThumbnail: (revision, digest) => controllersReady ? liveGrowth.getCommittedThumbnail(revision, digest) : undefined,
     verBtn: dom.verBtn,
     verBtnDot: dom.verBtnDot,
     verBtnLabel: dom.verBtnLabel,
@@ -376,38 +377,19 @@ function startWorkbench(): void {
     isAbComparing: () => Boolean(stage.getAbState()?.active),
     isTuningActive: () => shellState.activeTab === "tuning" || tuningState.dirtyKeys.size > 0,
     isPickModeActive: () => controllersReady && preview.isPickModeActive(),
-    isWriteRunning: () => isAnyWriteRunning() || shortcutRollbackInFlight,
     isProjectSwitching: () => projectState.projectSwitching,
     setPreviewMuted: (muted) => stage.setPreviewMuted(muted),
+    isPreviewMuted: () => stage.isPreviewMuted(),
     onMountLiveCandidate: async (candidateId, opts) => {
       return await preview.startDraftPreview([], candidateId, opts);
     },
-    onMountRevision: async (targetRevision, snap) => {
-      await preview.mountPreviewRevision({
-        projectSessionId: snap.projectSessionId,
-        revision: targetRevision,
-        captureFreeze: true,
-      });
-    },
-    onStartAbCompare: async (revA, revB) => {
-      await preview.startAbCompare(revA, revB);
-    },
-    onRollbackToRevision: async (targetRevision, snap) => {
-      const prevRev = snap.pointers.previewRev;
-      const curRecord = snap.revisions.find((r) => r.revision === prevRev);
-      if (curRecord?.parentRevision === targetRevision && prevRev !== null) {
-        await handleShortcutUndoRevision();
-        return;
-      }
-      await tuning.handleRollback(targetRevision);
-    },
     onCaptureThumbnail: () => preview.captureCurrentThumbnail(),
     readWorkspaceMediaAsset: (req) => desktop.readWorkspaceMediaAsset(req),
-    getRevisionEvidence: (req) => desktop.getRevisionEvidence(req),
     onChromeUpdated: () => {
       if (!controllersReady) return;
       preview.renderDraftPreviewBar();
       projects.renderBlankStageBanner();
+      if (versionHistory.isOpen()) versionHistory.renderPopover();
     },
   });
   stage.onMuteAck((ack) => {

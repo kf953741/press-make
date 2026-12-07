@@ -30,6 +30,13 @@ export const LiveGrowthBubbleKindSchema = z.enum([
 ]);
 export type LiveGrowthBubbleKind = z.infer<typeof LiveGrowthBubbleKindSchema>;
 
+export const LiveGrowthMediaRefSchema = z.object({
+  attemptId: z.string().min(1).max(128),
+  assetId: z.string().uuid(),
+  sha256Hex: z.string().regex(/^[0-9a-f]{64}$/),
+}).strict();
+export type LiveGrowthMediaRef = z.infer<typeof LiveGrowthMediaRefSchema>;
+
 export const LiveGrowthBubblePayloadSchema = z.object({
   bubbleId: z.string().min(1).max(128),
   kind: LiveGrowthBubbleKindSchema,
@@ -37,8 +44,9 @@ export const LiveGrowthBubblePayloadSchema = z.object({
   title: z.string().min(1).max(80),
   /** Secondary concise detail, e.g. "hero.glb · 12.4k 三角面" / "1.8s WAV". */
   subtitle: z.string().max(160).optional(),
-  /** Workspace-relative POSIX path (when backed by a file inside attemptWork). */
+  /** Display path and exact lookup key for a turn-owned media snapshot. */
   relPath: z.string().max(512).optional(),
+  mediaRef: LiveGrowthMediaRefSchema.optional(),
   mimeType: z.string().max(80).optional(),
   /** Bounded inline preview thumbnail (data:image/*, <= 220 KB) for images & playtest frames. */
   thumbnailDataUrl: z.string().max(320_000).optional(),
@@ -79,7 +87,7 @@ export const LiveGrowthEventSchema = z.discriminatedUnion("type", [
   z.object({
     type: z.literal("live_preview_updated"),
     candidateId: z.string().uuid(),
-    artifactDigestHex: z.string().length(64),
+    artifactDigestHex: z.string().regex(/^[0-9a-f]{64}$/),
     milestoneIndex: z.number().int().positive(),
     stageKind: LiveGrowthStageKindSchema,
     /** Plain-Chinese badge, e.g. "✨ 画面已更新 · 接入新脚本" / "✨ 3D 主角模型已上线". */
@@ -88,6 +96,12 @@ export const LiveGrowthEventSchema = z.discriminatedUnion("type", [
     milestoneLabel: z.string().min(1).max(32),
     changedFiles: z.array(z.string().max(260)).max(12),
     buildDurationMs: z.number().int().nonnegative(),
+    buildTiming: z.object({
+      sourceRev: z.string().regex(/^[0-9a-f]{64}$/),
+      cacheHit: z.boolean(),
+      materializeDurationMs: z.number().int().nonnegative(),
+      bundleDurationMs: z.number().int().nonnegative().optional(),
+    }).optional(),
     /** Workbench defaults to muted auto-refresh while an AI turn is actively generating. */
     muteByDefault: z.boolean(),
     /** Optional playtest/render thumbnail if available at probe time. */

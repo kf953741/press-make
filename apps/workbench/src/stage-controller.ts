@@ -1,5 +1,6 @@
 import type { TuningParamSpec } from "@pressmake/protocol";
 import { PreviewBridgeClient, type BridgeConnectResult, type BridgeMode } from "./bridge-client.js";
+import { isSafeImageDataUrl } from "./live-growth/types.js";
 import type { PreviewSessionInfo, StageConsoleEntry, StageProjectionSnapshot } from "./types.js";
 
 const MAX_STAGE_CONSOLE_ENTRIES = 200;
@@ -75,6 +76,11 @@ export interface StageMountOptions {
   captureRect?: () => Promise<string | null>;
   tuningSpecs?: readonly TuningParamSpec[];
   canMount?: () => boolean;
+  candidateSwap?: {
+    canLeaveCurrentFrame(): boolean;
+    canRestore(): boolean;
+    settle(accept: boolean): Promise<boolean>;
+  };
   signal?: AbortSignal;
   abState?: AbCompareState;
 }
@@ -99,8 +105,11 @@ export class SingleStageController {
   private currentPreview: PreviewSessionInfo | null = null;
   private loadingPreview: PreviewSessionInfo | null = null;
   private activeIframe: HTMLIFrameElement | null = null;
+  private currentBridgeEnabled = true;
+  private currentTuningSpecs: readonly TuningParamSpec[] | undefined;
   private currentMuted = false;
   private muteAwaitingGesture = false;
+  private muteRequestSeq = 0;
   private mountSeq = 0;
   private abState: AbCompareState | null = null;
   private pendingUnload: Promise<boolean> | null = null;
@@ -179,7 +188,7 @@ export class SingleStageController {
     source: unknown;
     data: unknown;
   }): PreviewMuteAck | null {
-    const activePreview = this.currentPreview ?? this.loadingPreview;
+    const activePreview = this.currentPreview;
     if (!activePreview || !this.activeIframe) return null;
     const iframeWindow = this.activeIframe.contentWindow;
     if (!iframeWindow || ev.source !== iframeWindow) return null;
@@ -191,7 +200,10 @@ export class SingleStageController {
     if (
       msg.type !== "pm:preview:muteAck" ||
       msg.protocolVersion !== 1 ||
+      !activePreview.bridgeNonce || msg.nonce !== activePreview.bridgeNonce ||
+      this.muteRequestSeq === 0 || msg.requestSeq !== this.muteRequestSeq ||
       typeof msg.muted !== "boolean" ||
+      msg.muted !== this.currentMuted ||
       typeof msg.awaitingGesture !== "boolean"
     ) {
       return null;
@@ -201,7 +213,6 @@ export class SingleStageController {
       muted: msg.muted,
       awaitingGesture: !msg.muted && msg.awaitingGesture,
     };
-    this.currentMuted = ack.muted;
     this.muteAwaitingGesture = ack.awaitingGesture;
     for (const cb of this.muteAckListeners) {
       cb(ack);
@@ -276,6 +287,10 @@ export class SingleStageController {
     return this.currentMuted;
   }
 
+  isCandidatePreview(): boolean {
+    return Boolean((this.loadingPreview ?? this.currentPreview)?.candidateId);
+  }
+
   setPreviewMuted(muted: boolean): boolean {
     this.currentMuted = Boolean(muted);
     if (this.currentMuted) {
@@ -283,7 +298,7 @@ export class SingleStageController {
     }
     const activePreview = this.currentPreview;
     const targetWindow = this.activeIframe?.contentWindow;
-    if (!activePreview || !activePreview.origin || !targetWindow) {
+    if (!activePreview?.bridgeNonce || !activePreview.origin || !targetWindow) {
       return false;
     }
     try {
@@ -291,6 +306,8 @@ export class SingleStageController {
         {
           type: "pm:preview:setMuted",
           protocolVersion: 1,
+          nonce: activePreview.bridgeNonce,
+          requestSeq: ++this.muteRequestSeq,
           muted: this.currentMuted,
         },
         activePreview.origin,
@@ -374,6 +391,38 @@ export class SingleStageController {
     return p;
   }
 
+  private waitForCandidateFrame(iframe: HTMLIFrameElement, preview: PreviewSessionInfo, signal?: AbortSignal): Promise<void> {
+    const target = iframe.contentWindow;
+    return new Promise((resolve, reject) => {
+      const finish = (error?: Error) => {
+        clearTimeout(timer);
+        window.removeEventListener("message", onMessage);
+        signal?.removeEventListener("abort", onAbort);
+        if (error) reject(error);
+        else resolve();
+      };
+      const onAbort = () => finish(new Error("Candidate frame was superseded"));
+      const onMessage = (event: MessageEvent) => {
+        if (event.source !== target || event.origin !== preview.origin) return;
+        const data = event.data;
+        if (data?.type === "pm:preview:frameReady" && data.protocolVersion === 1 &&
+            data.nonce === preview.bridgeNonce && data.artifactDigestHex === preview.artifactDigestHex) finish();
+      };
+      const timer = setTimeout(() => finish(new Error("Candidate did not draw a ready frame")), 9_000);
+      if (!target || !preview.bridgeNonce || signal?.aborted) {
+        onAbort();
+        return;
+      }
+      window.addEventListener("message", onMessage);
+      signal?.addEventListener("abort", onAbort, { once: true });
+      try {
+        target.postMessage({ type: "pm:preview:checkFrame", protocolVersion: 1, nonce: preview.bridgeNonce }, preview.origin);
+      } catch {
+        finish(new Error("Candidate frame negotiation failed"));
+      }
+    });
+  }
+
   async mount(
     iframe: HTMLIFrameElement,
     opts: StageMountOptions,
@@ -383,11 +432,20 @@ export class SingleStageController {
       seq === this.mountSeq && !opts.signal?.aborted && (opts.canMount?.() ?? true);
     const superseded = { preview: opts.preview, bridge: { mode: "superseded" as const }, mounted: false };
     if (!canContinue()) return superseded;
+    const swap = opts.candidateSwap;
+    const previous = this.currentPreview;
+    const previousMuted = this.currentMuted;
+    const previousBridgeEnabled = this.currentBridgeEnabled;
+    const previousTuningSpecs = this.currentTuningSpecs;
+    let leftPreviousFrame = false;
+    let accepted = false;
+    let transitioning = false;
 
     let cancelLoad: (() => void) | undefined;
     const cancelNavigation = () => {
       if (seq !== this.mountSeq) return;
       cancelLoad?.();
+      if (swap) return;
       this.bridge.disconnectImmediate();
       this.currentPreview = null;
       this.loadingPreview = null;
@@ -396,18 +454,23 @@ export class SingleStageController {
     };
 
     try {
-      for (const cb of this.previewTransitionListeners) cb(true);
       // Capture the outgoing revision before tearing it down.
+      let frozen: string | null = null;
       if (opts.captureFreezeFrame && opts.captureRect && opts.onFreezeFrame) {
-        const frozen = await opts.captureRect().catch(() => null);
+        frozen = await opts.captureRect().catch(() => null);
         if (!canContinue()) return superseded;
-        if (frozen) opts.onFreezeFrame(frozen);
       }
+      if (swap && (!swap.canLeaveCurrentFrame() || (previous && !isSafeImageDataUrl(frozen, 16_000_000)))) return superseded;
+      if (frozen) opts.onFreezeFrame?.(frozen);
+      transitioning = true;
+      for (const cb of this.previewTransitionListeners) cb(true);
 
       this.currentPreview = null;
       this.loadingPreview = null;
       this.activeIframe = null;
-      await this.bridge.teardown();
+      leftPreviousFrame = true;
+      if (swap) this.bridge.disconnectImmediate();
+      else await this.bridge.teardown();
       if (!canContinue()) return superseded;
       const unloaded = await this.unloadIframeToBlank(iframe);
       if (!canContinue()) return superseded;
@@ -456,6 +519,7 @@ export class SingleStageController {
       }
 
       let bridgeResult: BridgeConnectResult = { mode: "legacy" };
+      if (swap) await this.waitForCandidateFrame(iframe, opts.preview, opts.signal);
       if (enableBridge && iframe.contentWindow && opts.preview.bridgeNonce) {
         bridgeResult = await this.bridge.connect({
           targetWindow: iframe.contentWindow,
@@ -469,25 +533,53 @@ export class SingleStageController {
         cancelNavigation();
         return superseded;
       }
+      if (swap) {
+        if (this.consoleEntries.some((entry) => entry.source !== "console")) throw new Error("Candidate encountered a runtime error");
+        accepted = await swap.settle(true);
+        if (!accepted || seq !== this.mountSeq) return superseded;
+      }
 
       this.currentPreview = opts.preview;
       this.loadingPreview = null;
       this.activeIframe = iframe;
       this.currentMuted = Boolean(opts.muted);
+      this.currentBridgeEnabled = enableBridge;
+      this.currentTuningSpecs = opts.tuningSpecs;
       this.muteAwaitingGesture = false;
+      if (opts.muted || swap) this.setPreviewMuted(this.currentMuted);
       if (opts.abState) this.setAbState(opts.abState);
       return { preview: opts.preview, bridge: bridgeResult, mounted: true };
     } catch (err) {
-      if (seq === this.mountSeq) {
+      if (seq === this.mountSeq && (!swap || leftPreviousFrame)) {
         this.loadingPreview = null;
         this.activeIframe = null;
       }
       throw err;
     } finally {
       opts.signal?.removeEventListener("abort", cancelNavigation);
+      if (swap && !accepted) {
+        await swap.settle(false).catch(() => false);
+        if (leftPreviousFrame && seq === this.mountSeq) {
+          this.bridge.disconnectImmediate();
+          if (previous && swap.canRestore()) {
+            await this.mount(iframe, {
+              preview: previous,
+              muted: previousMuted,
+              enableBridge: previousBridgeEnabled,
+              ...(previousTuningSpecs ? { tuningSpecs: previousTuningSpecs } : {}),
+              ...(opts.onFreezeFrame ? { onFreezeFrame: opts.onFreezeFrame } : {}),
+            }).catch(() => undefined);
+          } else {
+            this.currentPreview = null;
+            this.loadingPreview = null;
+            this.activeIframe = null;
+            await this.unloadIframeToBlank(iframe);
+          }
+        }
+      }
       if (seq === this.mountSeq) {
         opts.onFreezeFrame?.(null);
-        for (const cb of this.previewTransitionListeners) cb(false);
+        if (transitioning) for (const cb of this.previewTransitionListeners) cb(false);
       }
     }
   }
@@ -498,6 +590,8 @@ export class SingleStageController {
     this.loadingPreview = null;
     this.activeIframe = null;
     this.currentMuted = false;
+    this.currentBridgeEnabled = true;
+    this.currentTuningSpecs = undefined;
     this.muteAwaitingGesture = false;
     this.abState = null;
     try {

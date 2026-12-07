@@ -19,6 +19,7 @@ import {
   EnhancePromptRequestSchema,
   EnhancePromptResultSchema,
   FailedCandidateBaselineSchema,
+  LiveGrowthMediaRefSchema,
   LockedRuleSchema,
   MAX_PIXEL_ART_TARGET_DIMENSION,
   MAX_SKILL_FILE_BYTES,
@@ -173,6 +174,7 @@ export const StartDraftPreviewRequestSchema = z
     expectedBaseRevision: z.number().int().nonnegative().optional(),
     expectedBaseCasVersion: z.number().int().nonnegative().optional(),
     candidateId: z.string().uuid().optional(),
+    deferActivation: z.boolean().optional(),
     frameAncestorsOrigin: z.string().min(1).max(256),
     seed: z.number().int().refine(Number.isSafeInteger).optional(),
     sceneId: z.string().min(1).max(128).optional(),
@@ -191,6 +193,14 @@ export const StartDraftPreviewRequestSchema = z
   })
   .strict();
 export type StartDraftPreviewRequest = z.infer<typeof StartDraftPreviewRequestSchema>;
+
+export const SettleDraftPreviewRequestSchema = z.object({
+  ...ProjectSessionFields,
+  projectSessionId: z.string().uuid(),
+  draftGeneration: z.number().int().positive(),
+  accept: z.boolean(),
+}).strict();
+export type SettleDraftPreviewRequest = z.infer<typeof SettleDraftPreviewRequestSchema>;
 
 export const StopDraftPreviewRequestSchema = z
   .object({
@@ -564,6 +574,7 @@ export const ReadWorkspaceMediaAssetRequestSchema = z
     allowLargeGlb: z.boolean().optional(),
     metadataOnly: z.boolean().optional(),
     turnToken: z.string().min(1).max(128).optional(),
+    mediaRef: LiveGrowthMediaRefSchema.optional(),
   })
   .strict();
 export type ReadWorkspaceMediaAssetRequest = z.infer<typeof ReadWorkspaceMediaAssetRequestSchema>;

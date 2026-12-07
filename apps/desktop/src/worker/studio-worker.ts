@@ -652,6 +652,8 @@ export function attachStudioHost(
         return { ok: true };
       case "startDraftPreview":
         return host.startDraftPreview(req.params as Parameters<StudioHost["startDraftPreview"]>[0]);
+      case "settleDraftPreview":
+        return host.settleDraftPreview(req.params as Parameters<StudioHost["settleDraftPreview"]>[0]);
       case "stopDraftPreview": {
         const stoppedActiveDraft = await host.stopDraftPreview(req.params as Parameters<StudioHost["stopDraftPreview"]>[0]);
         return { ok: true, stoppedActiveDraft };

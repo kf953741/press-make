@@ -28,6 +28,7 @@ const api = {
   startPreview: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.startPreview, req),
   stopPreview: () => ipcRenderer.invoke(IPC_CHANNELS.stopPreview),
   startDraftPreview: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.startDraftPreview, req),
+  settleDraftPreview: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.settleDraftPreview, req),
   stopDraftPreview: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.stopDraftPreview, req),
   startLanPreview: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.startLanPreview, req),
   stopLanPreview: () => ipcRenderer.invoke(IPC_CHANNELS.stopLanPreview),

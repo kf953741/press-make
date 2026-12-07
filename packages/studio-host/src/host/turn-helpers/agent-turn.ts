@@ -156,23 +156,25 @@ export async function submitAgentTurnOp(
     const evidenceCache = createInTurnEvidenceCache();
     const turnPlaySessionIds = new Set<string>();
     const playSessionLifetime = new AbortController();
+    const pendingCandidatePlaytests = new Set<ReturnType<typeof playtestCandidateWorkspaceOp>>();
     let interactiveOrder = 0;
+    let activeWatcher: LiveGrowthWatcher | null = null;
     const retainCandidate = (workspaceDir: string | undefined) => {
-      if (!turnToken || !sync || !workspaceDir || workspaceDir === ctx.canonicalWorkspaceDir) {
+      const watcher = activeWatcher;
+      if (!watcher || !turnToken || !sync || !workspaceDir || workspaceDir === ctx.canonicalWorkspaceDir) {
         return undefined;
       }
       const order = ++interactiveOrder;
-      return (candidate: BuiltInteractiveCandidate) => host.offerInteractiveCandidate(ctx, {
+      return (candidate: BuiltInteractiveCandidate) => watcher === activeWatcher && host.offerInteractiveCandidate(ctx, {
         ...candidate, order, turnToken, casVersion: currentBase.casVersion, workerEpoch: sync.workerEpoch,
       });
     };
-    let activeWatcher: LiveGrowthWatcher | null = null;
     const milestoneCounter = { value: 0 };
     const lastGoodDigestRef = { value: null as string | null };
     const pendingPlaySessionActions = new Set<Promise<StudioPlaySessionActionResult>>();
     const cleanupTurnPlaySessions = async () => {
       playSessionLifetime.abort();
-      await Promise.allSettled([...pendingPlaySessionActions]);
+      await Promise.allSettled([...pendingPlaySessionActions, ...pendingCandidatePlaytests]);
       const ids = [...turnPlaySessionIds];
       turnPlaySessionIds.clear();
       const manager = host.getPlaySessionManager();
@@ -209,8 +211,10 @@ export async function submitAgentTurnOp(
           }),
         } : {}),
         playtestCandidate: async (opts) => {
+          const watcher = activeWatcher;
+          const release = watcher?.prioritizeVerification();
           const retainBootedCandidate = retainCandidate(opts?.candidateWorkspaceDir);
-          const result = await playtestCandidateWorkspaceOp(host, {
+          const pending = playtestCandidateWorkspaceOp(host, {
             candidateWorkspaceDir: opts?.candidateWorkspaceDir ?? ctx.canonicalWorkspaceDir,
             ...(opts?.seed !== undefined ? { seed: opts.seed } : {}),
             ...(opts?.sceneId ? { sceneId: opts.sceneId } : {}),
@@ -220,16 +224,15 @@ export async function submitAgentTurnOp(
             ...(initialApproved?.plan.directorSpec?.verificationChecklist?.length
               ? { approvedDirectorChecklist: initialApproved.plan.directorSpec.verificationChecklist }
               : {}),
-            signal: opts?.signal ? AbortSignal.any([opts.signal, abortController.signal]) : abortController.signal,
+            signal: AbortSignal.any([playSessionLifetime.signal, abortController.signal, ...(opts?.signal ? [opts.signal] : [])]),
             ...(preparePreviewSnapshot ? { prepareSnapshot: preparePreviewSnapshot } : {}),
             ...(retainBootedCandidate ? { retainBootedCandidate } : {}),
             onVerifiedEvidence: (verified) => evidenceCache.recordVerifiedEvidence(verified),
-          });
-          if (result.ok && result.promotable) {
-            activeWatcher?.markPlaytestPassed();
-          }
+          }).finally(release);
+          pendingCandidatePlaytests.add(pending);
+          const result = await pending.finally(() => { pendingCandidatePlaytests.delete(pending); });
           if (result.screenshotDataUrls.length > 0) {
-            activeWatcher?.recordPlaytestScreenshots({
+            watcher?.recordPlaytestScreenshots({
               source: "playtest_candidate",
               screenshotDataUrls: result.screenshotDataUrls,
               passed: result.ok && result.promotable,
@@ -240,6 +243,8 @@ export async function submitAgentTurnOp(
           return result;
         },
         playSession: (args) => {
+          const watcher = activeWatcher;
+          const release = args.action === "open" ? watcher?.prioritizeVerification() : undefined;
           const onCandidate = args.action === "open" ? retainCandidate(args.candidateWorkspaceDir) : undefined;
           const pending = host.handlePlaySessionAction(
             {
@@ -257,19 +262,11 @@ export async function submitAgentTurnOp(
           ).then((result) => {
             if (
               result.ok &&
-              (args.action === "open" || args.action === "capture" || args.action === "inspect" || args.action === "act") &&
-              !result.consoleErrors?.length &&
-              !result.pageErrors?.length
-            ) {
-              activeWatcher?.markPlaytestPassed();
-            }
-            if (
-              result.ok &&
               (args.action === "open" || args.action === "capture") &&
               result.screenshotDataUrls &&
               result.screenshotDataUrls.length > 0
             ) {
-              activeWatcher?.recordPlaytestScreenshots({
+              watcher?.recordPlaytestScreenshots({
                 source: "play_session",
                 screenshotDataUrls: result.screenshotDataUrls,
                 passed: !result.consoleErrors?.length && !result.pageErrors?.length,
@@ -277,7 +274,7 @@ export async function submitAgentTurnOp(
               });
             }
             return result;
-          });
+          }).finally(release);
           pendingPlaySessionActions.add(pending);
           return pending.finally(() => { pendingPlaySessionActions.delete(pending); });
         },
@@ -290,9 +287,6 @@ export async function submitAgentTurnOp(
           const liveCandidateKey = turnToken ?? input.attemptId;
           const canTrackAttemptWork =
             Boolean(attemptWorkDir) && attemptWorkDir !== ctx.canonicalWorkspaceDir;
-          if (turnToken && canTrackAttemptWork) {
-            host.registerActiveTurnWorkspace(ctx, turnToken, attemptWorkDir);
-          }
           const watcher = canTrackAttemptWork
             ? new LiveGrowthWatcher({
                 host,
@@ -304,9 +298,10 @@ export async function submitAgentTurnOp(
                 ...(preparePreviewSnapshot ? { prepareSnapshot: preparePreviewSnapshot } : {}),
                 ...(sync
                   ? {
-                      retainCandidate: (candidate) => {
+                      baseSync: { casVersion: currentBase.casVersion, workerEpoch: sync.workerEpoch },
+                      beginCandidate: () => {
                         const order = ++interactiveOrder;
-                        return host.retainInteractiveCandidate(ctx, {
+                        return (candidate) => host.retainInteractiveCandidate(ctx, {
                           ...candidate,
                           order,
                           turnToken: liveCandidateKey,
@@ -328,8 +323,9 @@ export async function submitAgentTurnOp(
           const onInputAbort = () => watcher?.fence();
           input.signal?.addEventListener("abort", onInputAbort, { once: true });
           const unregisterFence = watcher ? host.registerTurnFence(() => watcher.fence()) : undefined;
-          await watcher?.start();
+          const unregisterMedia = watcher && turnToken ? host.registerTurnMedia(ctx, turnToken, watcher.media) : undefined;
           try {
+            await watcher?.start();
             return await session.run(input, (event) => {
               onEvent?.(event);
               try {
@@ -341,12 +337,10 @@ export async function submitAgentTurnOp(
           } finally {
             watcher?.fence();
             unregisterFence?.();
+            unregisterMedia?.();
             input.signal?.removeEventListener("abort", onInputAbort);
             if (activeWatcher === watcher) activeWatcher = null;
             await watcher?.stop();
-            if (turnToken && canTrackAttemptWork) {
-              host.unregisterActiveTurnWorkspace(turnToken, attemptWorkDir);
-            }
           }
         },
         cancel: (attemptId) => {

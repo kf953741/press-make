@@ -1,12 +1,13 @@
 import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   encodePngRgba,
   generateProceduralGlbBuffer,
+  LocalCasStore,
   synthesizeProceduralWavBuffer,
   type PlaytestExecutor,
 } from "@pressmake/core";
@@ -18,8 +19,11 @@ import {
   type RuntimeEvent,
   type SessionSnapshot,
 } from "@pressmake/protocol";
+import { sha256Hex } from "@pressmake/protocol/node";
 import { MAX_IN_TURN_CANDIDATES, StudioHost, type SequencedStudioEvent } from "../../host.js";
 import { classifyLiveGrowthChange, LiveGrowthWatcher } from "./live-growth-watcher.js";
+import { LiveGrowthMedia } from "./live-growth-media.js";
+import { buildCandidateInspectionOp } from "./candidate-build.js";
 
 const tempDirs: string[] = [];
 const hosts: StudioHost[] = [];
@@ -140,7 +144,7 @@ afterEach(async () => {
 });
 
 describe("classifyLiveGrowthChange", () => {
-  it("classifies compile-only viewable badges vs playtest-verified badges honestly", () => {
+  it("classifies milestones without presenting compiled files as verified gameplay", () => {
     expect(
       classifyLiveGrowthChange({
         expectedRevision: 0,
@@ -162,7 +166,7 @@ describe("classifyLiveGrowthChange", () => {
     ).toEqual({
       stageKind: "model3d",
       badgeLabel: "✨ 新 3D 模型已生成 · 可查看",
-      milestoneLabel: "换上3D角色",
+      milestoneLabel: "3D 模型",
     });
 
     expect(
@@ -174,7 +178,7 @@ describe("classifyLiveGrowthChange", () => {
     ).toEqual({
       stageKind: "model3d",
       badgeLabel: "✨ 新贴图已生成 · 可查看",
-      milestoneLabel: "换上美术素材",
+      milestoneLabel: "美术素材",
     });
 
     expect(
@@ -186,7 +190,7 @@ describe("classifyLiveGrowthChange", () => {
     ).toEqual({
       stageKind: "vfx_audio",
       badgeLabel: "✨ 新特效已生成 · 可查看",
-      milestoneLabel: "接入技能特效",
+      milestoneLabel: "特效配方",
     });
 
     expect(
@@ -198,7 +202,7 @@ describe("classifyLiveGrowthChange", () => {
     ).toEqual({
       stageKind: "vfx_audio",
       badgeLabel: "✨ 音频已生成 · 可试听",
-      milestoneLabel: "接入特效音效",
+      milestoneLabel: "音频素材",
     });
 
     expect(
@@ -210,20 +214,7 @@ describe("classifyLiveGrowthChange", () => {
     ).toEqual({
       stageKind: "vfx_audio",
       badgeLabel: "✨ 音频已生成 · 可试听",
-      milestoneLabel: "接入特效音效",
-    });
-
-    expect(
-      classifyLiveGrowthChange({
-        expectedRevision: 0,
-        milestoneIndex: 3,
-        changedFiles: ["src/main.ts", "assets/models/hero.glb"],
-        afterPlaytestPass: true,
-      }),
-    ).toEqual({
-      stageKind: "polish",
-      badgeLabel: "✨ 实机试玩通过 · 可试玩",
-      milestoneLabel: "成品打磨",
+      milestoneLabel: "音频素材",
     });
 
     expect(
@@ -253,6 +244,48 @@ describe("classifyLiveGrowthChange", () => {
 });
 
 describe("LiveGrowthWatcher & StudioHost integration", () => {
+  it("rejects a mixed-generation explicit play session snapshot before the engine sees it", async () => {
+    const workspaceDir = await makeTempDir("pm-lg-changed-workspace-");
+    const staging = await makeTempDir("pm-lg-changed-candidate-");
+    const source = path.join(workspaceDir, "game.js");
+    await writeFile(source, "export const value = 1;");
+    const store = new LocalCasStore(path.join(staging, "cas"));
+    const fingerprint = store.computeSourceDigest.bind(store);
+    let sourceReads = 0;
+    vi.spyOn(store, "computeSourceDigest").mockImplementation(async (dir, signal) => {
+      if (dir === workspaceDir && ++sourceReads === 2) await writeFile(source, "export const value = 2;");
+      return fingerprint(dir, signal);
+    });
+    const prepareCandidateWorkspace = vi.fn();
+    const result = await buildCandidateInspectionOp({
+      store,
+      engine: { prepareCandidateWorkspace } as unknown as ConstructorParameters<typeof LiveGrowthWatcher>[0]["ctx"]["engine"],
+    }, workspaceDir, staging);
+    expect(result).toEqual({ errors: ["Workspace changed while preparing the preview snapshot"] });
+    expect(prepareCandidateWorkspace).not.toHaveBeenCalled();
+    expect(existsSync(path.join(staging, "work"))).toBe(false);
+  });
+
+  it("bounds immutable media and drains readers after the turn is fenced", async () => {
+    const store = new LiveGrowthMedia("media-attempt");
+    const bytes = Buffer.from("first media");
+    const first = store.retain("first.wav", bytes, sha256Hex(bytes))!;
+    const lease = store.acquire("first.wav", first)!;
+    for (let i = 0; i < 13; i++) store.retain(`${i}.wav`, bytes, sha256Hex(bytes));
+    expect(store.acquire("0.wav", first)).toBeNull();
+    expect(store.acquire("first.wav", { ...first, attemptId: "other" })).toBeNull();
+    expect(lease.bytes).toEqual(bytes);
+    let drained = false;
+    const closed = store.close().then(() => { drained = true; });
+    expect(lease.isActive()).toBe(false);
+    expect(store.acquire("first.wav", first)).toBeNull();
+    await Promise.resolve();
+    expect(drained).toBe(false);
+    lease.release();
+    await closed;
+    expect(drained).toBe(true);
+  });
+
   it("probes valid edits, preserves last-known-good across broken multi-file edits, emits all bubble types, and supports turnToken media reads", async () => {
     const projectDir = await makeTempDir("pm-lg-create-");
     const turnToken = "live-growth-turn-1";
@@ -354,8 +387,14 @@ describe("LiveGrowthWatcher & StudioHost integration", () => {
     const mainPath = path.join(sessionWorkspaceDir, "src", "main.ts");
     const origMain = await readFile(mainPath, "utf8");
     const edit1 = `${origMain}\nexport const __liveGrowthStep = "step-1-graybox";\n`;
+    const writeFinished = makeToolFinishedEvent(currentAttemptId);
+    if (writeFinished.type !== "tool_finished") throw new Error("Expected write fixture");
+    emitRuntimeEvent?.({ ...writeFinished, type: "tool_started" });
     await writeFile(mainPath, edit1, "utf8");
-    emitRuntimeEvent?.(makeToolFinishedEvent(currentAttemptId));
+    // The intermediate tree can already compile, but the multi-file write has not finished.
+    await new Promise((resolve) => setTimeout(resolve, 650));
+    expect(liveEvents().filter((event) => event.type === "live_preview_updated")).toHaveLength(0);
+    emitRuntimeEvent?.(writeFinished);
 
     const updated1 = await waitForCondition(() =>
       liveEvents().find(
@@ -369,6 +408,10 @@ describe("LiveGrowthWatcher & StudioHost integration", () => {
     expect(updated1.milestoneLabel).toBe("亮屏骨架");
     expect(updated1.muteByDefault).toBe(true);
     expect(updated1.changedFiles).toContain("src/main.ts");
+    expect(updated1.buildTiming).toMatchObject({
+      sourceRev: expect.stringMatching(/^[0-9a-f]{64}$/), cacheHit: false,
+      materializeDurationMs: expect.any(Number), bundleDurationMs: expect.any(Number),
+    });
 
     // Mount candidate #1 via explicit candidateId AND verify default latest works when candidateId is omitted
     const draft1 = await host.startDraftPreview({
@@ -508,29 +551,48 @@ describe("LiveGrowthWatcher & StudioHost integration", () => {
 
     const sfxBubble = byPath.get("assets/audio/jump.wav");
     expect(sfxBubble?.kind).toBe("audio_sfx");
-    expect(sfxBubble?.audioDataUrl).toMatch(/^data:audio\/wav;base64,/);
+    expect(sfxBubble?.audioDataUrl).toBeUndefined();
+    expect(sfxBubble?.mediaRef).toBeDefined();
     expect(sfxBubble?.durationSec).toBeGreaterThan(0);
 
     const bgmBubble = byPath.get("assets/audio/battle_bgm.wav");
     expect(bgmBubble?.kind).toBe("audio_music");
     expect(bgmBubble?.audioDataUrl).toBeUndefined();
 
-    // Verify mid-turn readWorkspaceMediaAsset({ ..., turnToken }) reads uncommitted attemptWork safely!
-    const bgmAsset = await host.readWorkspaceMediaAsset({
+    const bgmRequest = {
       projectId: created.project.projectId,
       projectSessionId: created.projectSessionId,
       relPath: "assets/audio/battle_bgm.wav",
       turnToken,
-    });
+      mediaRef: bgmBubble!.mediaRef!,
+    };
+    // Even replacement of the working file cannot change the audio the bubble announced.
+    const bgmPath = path.join(sessionWorkspaceDir, bgmRequest.relPath);
+    const audioTarget = path.join(projectDir, "audio-target.wav");
+    await writeFile(audioTarget, smallSfx.wavBuffer);
+    await rm(bgmPath);
+    await symlink(audioTarget, bgmPath);
+    const bgmAsset = await host.readWorkspaceMediaAsset(bgmRequest);
+    await expect(host.readWorkspaceMediaAsset({ ...bgmRequest, relPath: "assets/audio/jump.wav" }))
+      .rejects.toThrow("这段预览已结束");
+    await expect(host.readWorkspaceMediaAsset({ ...bgmRequest, mediaRef: { ...bgmRequest.mediaRef, sha256Hex: "0".repeat(64) } }))
+      .rejects.toThrow("这段预览已结束");
+    await expect(host.readWorkspaceMediaAsset({ ...bgmRequest, projectSessionId: "33333333-3333-4333-8333-333333333333" }))
+      .rejects.toThrow("这段预览已结束");
+    await rm(bgmPath);
+    await rm(audioTarget);
+    await writeFile(bgmPath, largeBgm.wavBuffer);
     expect(bgmAsset.kind).toBe("audio");
     expect(bgmAsset.dataUrl).toMatch(/^data:audio\/wav;base64,/);
     expect(bgmAsset.bytes).toBe(largeBgm.wavBuffer.byteLength);
+    expect(bgmAsset.dataUrl).toBe(`data:audio/wav;base64,${largeBgm.wavBuffer.toString("base64")}`);
 
     const vfxAsset = await host.readWorkspaceMediaAsset({
       projectId: created.project.projectId,
       projectSessionId: created.projectSessionId,
       relPath: "src/vfx/arc-slash.vfx.json",
       turnToken,
+      mediaRef: vfxBubble!.mediaRef!,
     });
     expect(vfxAsset.kind).toBe("vfx");
     expect(vfxAsset.vfxSummary?.recipeId).toBe("arc-slash");
@@ -541,25 +603,15 @@ describe("LiveGrowthWatcher & StudioHost integration", () => {
     const canonicalFallbackWav = synthesizeProceduralWavBuffer({ preset: "coin", durationSec: 0.2, seed: 99 });
     await writeFile(path.join(projectDir, "assets", "audio", "battle_bgm.wav"), canonicalFallbackWav.wavBuffer);
     await expect(
-      host.readWorkspaceMediaAsset({
-        projectId: created.project.projectId,
-        projectSessionId: created.projectSessionId,
-        relPath: "assets/audio/battle_bgm.wav",
-        turnToken: "wrong-turn-token",
-      }),
+      host.readWorkspaceMediaAsset({ ...bgmRequest, turnToken: "wrong-turn-token" }),
     ).rejects.toThrow("这段预览已结束");
     // Remove our temporary canonical test fixture before checking uncommitted isolation below
     await rm(path.join(projectDir, "assets", "audio", "battle_bgm.wav"), { force: true });
 
     // Path traversal must be rejected even with valid turnToken
     await expect(
-      host.readWorkspaceMediaAsset({
-        projectId: created.project.projectId,
-        projectSessionId: created.projectSessionId,
-        relPath: "../escape.png",
-        turnToken,
-      }),
-    ).rejects.toThrow();
+      host.readWorkspaceMediaAsset({ ...bgmRequest, relPath: "../escape.png" }),
+    ).rejects.toThrow("这段预览已结束");
 
     // Canonical workspace still has none of the uncommitted files!
     expect(existsSync(path.join(projectDir, "assets", "audio", "battle_bgm.wav"))).toBe(false);
@@ -578,16 +630,14 @@ describe("LiveGrowthWatcher & StudioHost integration", () => {
     stepLatchResolve!();
     const res = await turnPromise;
     expect(res.committed).toBe(true);
+    const committed = events.find(({ event }) => event.type === "turn_committed");
+    expect(committed).toMatchObject({ turnToken, attemptId: currentAttemptId, projectSessionId: created.projectSessionId });
+    expect(events.some((e) => e.seq > committed!.seq && e.event.type.startsWith("live_"))).toBe(false);
 
     // Expired turnToken MUST fail with "这段预览已结束" and NEVER fall back to committed canonicalWorkspaceDir
     expect(existsSync(path.join(projectDir, "assets", "audio", "battle_bgm.wav"))).toBe(true);
     await expect(
-      host.readWorkspaceMediaAsset({
-        projectId: created.project.projectId,
-        projectSessionId: created.projectSessionId,
-        relPath: "assets/audio/battle_bgm.wav",
-        turnToken,
-      }),
+      host.readWorkspaceMediaAsset(bgmRequest),
     ).rejects.toThrow("这段预览已结束");
 
     // Without turnToken, committed canonicalWorkspaceDir asset is still readable normally
@@ -614,6 +664,12 @@ describe("LiveGrowthWatcher & StudioHost integration", () => {
       (n) => n.startsWith("pm-live-growth-") && !tmpDirsBefore.includes(n),
     );
     expect(leakedLiveDirs).toEqual([]);
+    await host.closeProject();
+    await expect(host.readWorkspaceMediaAsset(bgmRequest)).rejects.toThrow("这段预览已结束");
+    const reopened = await host.openProject({ projectDir, autoBootstrapV1: false });
+    expect(reopened.projectSessionId).not.toBe(created.projectSessionId);
+    await expect(host.readWorkspaceMediaAsset({ ...bgmRequest, projectSessionId: reopened.projectSessionId }))
+      .rejects.toThrow("这段预览已结束");
   }, 45_000);
 
   it("retains a bounded ring buffer of 6 candidates for expectedRevision > 0 edit turns and evicts oldest cleanly", async () => {
@@ -793,7 +849,6 @@ describe("LiveGrowthWatcher & StudioHost integration", () => {
       expectedRevision: 0,
       turnToken: "tok-godot",
       debounceMs: 25,
-      pollIntervalMs: 0,
     });
 
     await watcher.start();
@@ -955,15 +1010,29 @@ describe("LiveGrowthWatcher & StudioHost integration", () => {
 
     // Switch to milestone #7 to unpin candidate #1, then trigger milestone #8 so #1 is now oldest unpinned and evicted!
     const latestBefore8 = updatedEvents[MAX_IN_TURN_CANDIDATES]!;
-    const mounted7 = await host.startDraftPreview({
+    const pendingRequest = {
       projectId: created.project.projectId,
       projectSessionId: created.projectSessionId,
       expectedBaseRevision: 1,
       expectedBaseCasVersion: snap.pointers.casVersion,
       frameAncestorsOrigin: "pressmake://workbench",
       candidateId: latestBefore8.candidateId,
-    });
+      deferActivation: true,
+    };
+    const rejected = await host.startDraftPreview(pendingRequest);
+    const settleScope = { projectId: created.project.projectId, projectSessionId: created.projectSessionId };
+    expect(rejected.superseded).toBeUndefined();
+    expect((await fetch(mounted1.baseUrl)).status).toBe(200);
+    expect(await host.settleDraftPreview({ ...settleScope, draftGeneration: rejected.draftGeneration, accept: false })).toBe(false);
+    if (rejected.superseded) throw new Error("Expected staged candidate");
+    await expect(fetch(rejected.baseUrl)).rejects.toThrow();
+    expect((await fetch(mounted1.baseUrl)).status).toBe(200);
+
+    const mounted7 = await host.startDraftPreview(pendingRequest);
     expect(mounted7.superseded).toBeUndefined();
+    expect(await host.settleDraftPreview({ ...settleScope, draftGeneration: rejected.draftGeneration, accept: true })).toBe(false);
+    expect(await host.settleDraftPreview({ ...settleScope, draftGeneration: mounted7.draftGeneration, accept: true })).toBe(true);
+    await expect(fetch(mounted1.baseUrl)).rejects.toThrow();
 
     await writeFile(mainPath, `${baseMain}\nexport const __pinnedStep = 8;\n`, "utf8");
     emitRuntimeEvent?.(makeToolFinishedEvent(attemptId));
@@ -994,6 +1063,10 @@ describe("LiveGrowthWatcher & StudioHost integration", () => {
       (n) => n.startsWith("pm-live-growth-") && !tmpDirsBefore.has(n),
     );
     expect(leakedLiveDirs).toEqual([]);
+    if (mounted7.superseded) throw new Error("Expected confirmed candidate");
+    expect((await fetch(mounted7.baseUrl)).status).toBe(200);
+    await host.closeProject();
+    await expect(fetch(mounted7.baseUrl)).rejects.toThrow();
   }, 60_000);
 
   it("fences LiveGrowthWatcher immediately on fence() or project/turn context change", async () => {
@@ -1041,7 +1114,6 @@ describe("LiveGrowthWatcher & StudioHost integration", () => {
       expectedRevision: 0,
       turnToken: "tok-fence",
       debounceMs: 20,
-      pollIntervalMs: 0,
     });
     await watcher.start();
 

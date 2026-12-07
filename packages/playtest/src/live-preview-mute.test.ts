@@ -10,6 +10,12 @@ import { normalizeAndHashManifest, sha256Hex } from "@pressmake/protocol/node";
 import { resolveChromiumBinary } from "./browser.js";
 import { startSealedArtifactServer, type SealedArtifactServer } from "./server.js";
 
+declare global {
+  interface Window {
+    __nativeMuted(element: HTMLMediaElement): boolean;
+  }
+}
+
 async function buildHtmlArtifact(outDir: string, html: string): Promise<BuiltArtifact> {
   await mkdir(outDir, { recursive: true });
   await writeFile(path.join(outDir, "index.html"), html, "utf8");
@@ -64,6 +70,7 @@ describe("SealedArtifactServer — desktop-preview audio mute guard", () => {
   <audio id="premuted" muted></audio>
   <audio id="mutedWhileGuard"></audio>
   <video id="clip"></video>
+  <canvas id="game" width="160" height="90"></canvas>
   <script>
     window.__pageNonce = Math.random().toString(36).slice(2);
     window.__ctx = new AudioContext();
@@ -76,6 +83,8 @@ describe("SealedArtifactServer — desktop-preview audio mute guard", () => {
     window.__detachedAudio.muted = false;
     window.__detachedMutedAudio = new Audio();
     window.__detachedMutedAudio.muted = true;
+    window.__PRESSMAKE__ = { isReady: async () => true, getSnapshot: () => ({ tick: 1 }) };
+    document.getElementById("game").getContext("2d").fillRect(0, 0, 160, 90);
     document.getElementById("bgm").muted = false;
     document.getElementById("mutedWhileGuard").muted = true;
     window.__appendLateAudio = () => {
@@ -115,10 +124,12 @@ describe("SealedArtifactServer — desktop-preview audio mute guard", () => {
       res.end(`<!doctype html><html><body>
         <script>
           window.__muteAcks = [];
+          window.__readyFrames = [];
           window.addEventListener("message", (ev) => {
             if (ev.data && ev.data.type === "pm:preview:muteAck") {
               window.__muteAcks.push({ origin: ev.origin, data: ev.data });
             }
+            if (ev.data?.type === "pm:preview:frameReady") window.__readyFrames.push(ev.data);
           });
         </script>
         <iframe id="stage" src="${desktopServer.baseUrl}/?pm_muted=1"></iframe>
@@ -160,6 +171,10 @@ describe("SealedArtifactServer — desktop-preview audio mute guard", () => {
     });
     try {
       const page = await browser.newPage();
+      await page.addInitScript(() => {
+        const nativeGet = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, "muted")!.get!;
+        window.__nativeMuted = (element) => nativeGet.call(element);
+      });
       await page.goto(`${parentOrigin}/`, { waitUntil: "load" });
       const iframe = page.frames().find((f) => f.url().startsWith(desktopServer.baseUrl));
       expect(iframe).toBeDefined();
@@ -172,12 +187,12 @@ describe("SealedArtifactServer — desktop-preview audio mute guard", () => {
         ctxState: (window as unknown as { __ctx: AudioContext }).__ctx.state,
         gamePausedCtxState: (window as unknown as { __gamePausedCtx: AudioContext }).__gamePausedCtx.state,
         closedCtxState: (window as unknown as { __closedCtx: AudioContext }).__closedCtx.state,
-        bgmMuted: (document.getElementById("bgm") as HTMLAudioElement).muted,
-        premutedMuted: (document.getElementById("premuted") as HTMLAudioElement).muted,
-        mutedWhileGuardMuted: (document.getElementById("mutedWhileGuard") as HTMLAudioElement).muted,
-        clipMuted: (document.getElementById("clip") as HTMLVideoElement).muted,
-        detachedMuted: (window as unknown as { __detachedAudio: HTMLAudioElement }).__detachedAudio.muted,
-        detachedIntentionallyMuted: (window as unknown as { __detachedMutedAudio: HTMLAudioElement }).__detachedMutedAudio.muted,
+        bgmMuted: window.__nativeMuted((document.getElementById("bgm") as HTMLAudioElement)),
+        premutedMuted: window.__nativeMuted((document.getElementById("premuted") as HTMLAudioElement)),
+        mutedWhileGuardMuted: window.__nativeMuted((document.getElementById("mutedWhileGuard") as HTMLAudioElement)),
+        clipMuted: window.__nativeMuted((document.getElementById("clip") as HTMLVideoElement)),
+        detachedMuted: window.__nativeMuted((window as unknown as { __detachedAudio: HTMLAudioElement }).__detachedAudio),
+        detachedIntentionallyMuted: window.__nativeMuted((window as unknown as { __detachedMutedAudio: HTMLAudioElement }).__detachedMutedAudio),
       }));
       expect(initialState.ctxState).toBe("suspended");
       expect(initialState.gamePausedCtxState).toBe("suspended");
@@ -192,16 +207,16 @@ describe("SealedArtifactServer — desktop-preview audio mute guard", () => {
       // Dynamically inserted <audio> while muted must be muted automatically via MutationObserver
       await iframe!.evaluate(() => (window as unknown as { __appendLateAudio: () => boolean }).__appendLateAudio());
       await page.waitForTimeout(50);
-      expect(await iframe!.evaluate(() => (document.getElementById("late") as HTMLAudioElement).muted)).toBe(true);
+      expect(await iframe!.evaluate(() => window.__nativeMuted((document.getElementById("late") as HTMLAudioElement)))).toBe(true);
 
       // Untrusted message (same-window source, not window.parent) and wrong protocolVersion must be ignored!
       await iframe!.evaluate(() => {
-        window.postMessage({ type: "pm:preview:setMuted", protocolVersion: 1, muted: false }, "*");
+        window.postMessage({ type: "pm:preview:setMuted", protocolVersion: 1, nonce: "a".repeat(32), requestSeq: 1, muted: false }, "*");
       });
       await page.evaluate((targetOrigin) => {
         const frame = document.getElementById("stage") as HTMLIFrameElement;
         frame.contentWindow!.postMessage(
-          { type: "pm:preview:setMuted", protocolVersion: 2, muted: false },
+          { type: "pm:preview:setMuted", protocolVersion: 2, nonce: "a".repeat(32), requestSeq: 1, muted: false },
           targetOrigin,
         );
       }, desktopServer.baseUrl);
@@ -209,7 +224,7 @@ describe("SealedArtifactServer — desktop-preview audio mute guard", () => {
       expect(
         await iframe!.evaluate(() => ({
           ctxState: (window as unknown as { __ctx: AudioContext }).__ctx.state,
-          bgmMuted: (document.getElementById("bgm") as HTMLAudioElement).muted,
+          bgmMuted: window.__nativeMuted((document.getElementById("bgm") as HTMLAudioElement)),
         })),
       ).toEqual({ ctxState: "suspended", bgmMuted: true });
 
@@ -217,7 +232,7 @@ describe("SealedArtifactServer — desktop-preview audio mute guard", () => {
       await page.evaluate((targetOrigin) => {
         const frame = document.getElementById("stage") as HTMLIFrameElement;
         frame.contentWindow!.postMessage(
-          { type: "pm:preview:setMuted", protocolVersion: 1, muted: false },
+          { type: "pm:preview:setMuted", protocolVersion: 1, nonce: "a".repeat(32), requestSeq: 1, muted: false },
           targetOrigin,
         );
       }, desktopServer.baseUrl);
@@ -228,13 +243,13 @@ describe("SealedArtifactServer — desktop-preview audio mute guard", () => {
         ctxState: (window as unknown as { __ctx: AudioContext }).__ctx.state,
         gamePausedCtxState: (window as unknown as { __gamePausedCtx: AudioContext }).__gamePausedCtx.state,
         closedCtxState: (window as unknown as { __closedCtx: AudioContext }).__closedCtx.state,
-        bgmMuted: (document.getElementById("bgm") as HTMLAudioElement).muted,
-        premutedMuted: (document.getElementById("premuted") as HTMLAudioElement).muted,
-        mutedWhileGuardMuted: (document.getElementById("mutedWhileGuard") as HTMLAudioElement).muted,
-        clipMuted: (document.getElementById("clip") as HTMLVideoElement).muted,
-        detachedMuted: (window as unknown as { __detachedAudio: HTMLAudioElement }).__detachedAudio.muted,
-        detachedIntentionallyMuted: (window as unknown as { __detachedMutedAudio: HTMLAudioElement }).__detachedMutedAudio.muted,
-        lateMuted: (document.getElementById("late") as HTMLAudioElement).muted,
+        bgmMuted: window.__nativeMuted((document.getElementById("bgm") as HTMLAudioElement)),
+        premutedMuted: window.__nativeMuted((document.getElementById("premuted") as HTMLAudioElement)),
+        mutedWhileGuardMuted: window.__nativeMuted((document.getElementById("mutedWhileGuard") as HTMLAudioElement)),
+        clipMuted: window.__nativeMuted((document.getElementById("clip") as HTMLVideoElement)),
+        detachedMuted: window.__nativeMuted((window as unknown as { __detachedAudio: HTMLAudioElement }).__detachedAudio),
+        detachedIntentionallyMuted: window.__nativeMuted((window as unknown as { __detachedMutedAudio: HTMLAudioElement }).__detachedMutedAudio),
+        lateMuted: window.__nativeMuted((document.getElementById("late") as HTMLAudioElement)),
       }));
       expect(unmutedState.nonce).toBe(initialState.nonce);
       expect(unmutedState.ctxState).toBe("running");
@@ -260,6 +275,8 @@ describe("SealedArtifactServer — desktop-preview audio mute guard", () => {
         data: {
           type: "pm:preview:muteAck",
           protocolVersion: 1,
+          nonce: "a".repeat(32),
+          requestSeq: 1,
           muted: false,
           awaitingGesture: false,
         },
@@ -269,7 +286,7 @@ describe("SealedArtifactServer — desktop-preview audio mute guard", () => {
       await page.evaluate((targetOrigin) => {
         const frame = document.getElementById("stage") as HTMLIFrameElement;
         frame.contentWindow!.postMessage(
-          { type: "pm:preview:setMuted", protocolVersion: 1, muted: true },
+          { type: "pm:preview:setMuted", protocolVersion: 1, nonce: "a".repeat(32), requestSeq: 2, muted: true },
           targetOrigin,
         );
       }, desktopServer.baseUrl);
@@ -278,8 +295,8 @@ describe("SealedArtifactServer — desktop-preview audio mute guard", () => {
       const remutedState = await iframe!.evaluate(() => ({
         nonce: (window as unknown as { __pageNonce: string }).__pageNonce,
         ctxState: (window as unknown as { __ctx: AudioContext }).__ctx.state,
-        bgmMuted: (document.getElementById("bgm") as HTMLAudioElement).muted,
-        detachedMuted: (window as unknown as { __detachedAudio: HTMLAudioElement }).__detachedAudio.muted,
+        bgmMuted: window.__nativeMuted((document.getElementById("bgm") as HTMLAudioElement)),
+        detachedMuted: window.__nativeMuted((window as unknown as { __detachedAudio: HTMLAudioElement }).__detachedAudio),
       }));
       expect(remutedState.nonce).toBe(initialState.nonce);
       expect(remutedState.ctxState).toBe("suspended");
@@ -295,10 +312,36 @@ describe("SealedArtifactServer — desktop-preview audio mute guard", () => {
         data: {
           type: "pm:preview:muteAck",
           protocolVersion: 1,
+          nonce: "a".repeat(32),
+          requestSeq: 2,
           muted: true,
           awaitingGesture: false,
         },
       });
+
+      // Reload-free frame confirmation requires actual drawn pixels as well as a ready hook.
+      await page.evaluate((targetOrigin) => {
+        const target = (document.getElementById("stage") as HTMLIFrameElement).contentWindow!;
+        target.postMessage({ type: "pm:preview:checkFrame", protocolVersion: 1, nonce: "a".repeat(32) }, targetOrigin);
+      }, desktopServer.baseUrl);
+      expect(await page.evaluate(() => Reflect.get(window, "__readyFrames"))).toEqual([]);
+      await iframe!.evaluate(() => {
+        const ctx = (document.getElementById("game") as HTMLCanvasElement).getContext("2d")!;
+        ctx.fillStyle = "white";
+        ctx.fillRect(20, 20, 80, 56);
+      });
+      await page.waitForFunction(() => Reflect.get(window, "__readyFrames").length === 1);
+      expect(await page.evaluate(() => Reflect.get(window, "__readyFrames"))).toEqual([{
+        type: "pm:preview:frameReady", protocolVersion: 1, nonce: "a".repeat(32), artifactDigestHex: artifact.artifactDigestHex,
+      }]);
+
+      // A late command carrying the previous request sequence leaves the latest mute intact.
+      await page.evaluate((targetOrigin) => {
+        (document.getElementById("stage") as HTMLIFrameElement).contentWindow!.postMessage(
+          { type: "pm:preview:setMuted", protocolVersion: 1, nonce: "a".repeat(32), requestSeq: 1, muted: false }, targetOrigin,
+        );
+      }, desktopServer.baseUrl);
+      expect(await iframe!.evaluate(() => window.__nativeMuted(document.getElementById("bgm") as HTMLAudioElement))).toBe(true);
     } finally {
       await browser.close();
     }
@@ -412,13 +455,15 @@ describe("SealedArtifactServer — desktop-preview audio mute guard", () => {
     await closedCtx.close();
 
     const detachedUnmuted = new WrappedAudio(false);
+    const getNativeMute = (element: MockMediaElement) => (element as unknown as { _muted: boolean })._muted;
     const detachedGameMuted = new WrappedAudio(true);
 
     expect(runningCtx.state).toBe("suspended");
     expect(idleNeverStartedCtx.state).toBe("suspended");
     expect(gamePausedCtx.state).toBe("suspended");
     expect(closedCtx.state).toBe("closed");
-    expect((detachedUnmuted as unknown as { muted: boolean }).muted).toBe(true);
+    expect(getNativeMute(detachedUnmuted)).toBe(true);
+    expect((detachedUnmuted as unknown as { muted: boolean }).muted).toBe(false);
     expect((detachedGameMuted as unknown as { muted: boolean }).muted).toBe(true);
 
     // Unmute when autoplay blocks gesture -> reports awaitingGesture: true and still never wakes gamePaused/idle/closed
@@ -427,13 +472,13 @@ describe("SealedArtifactServer — desktop-preview audio mute guard", () => {
       listener({
         origin: parentOrigin,
         source: fakeParent,
-        data: { type: "pm:preview:setMuted", protocolVersion: 1, muted: false },
+        data: { type: "pm:preview:setMuted", protocolVersion: 1, nonce: "b".repeat(32), requestSeq: 1, muted: false },
       });
     }
     await new Promise((r) => setTimeout(r, 30));
     expect(parentPosts.at(-1)).toEqual({
       origin: parentOrigin,
-      msg: { type: "pm:preview:muteAck", protocolVersion: 1, muted: false, awaitingGesture: true },
+      msg: { type: "pm:preview:muteAck", protocolVersion: 1, nonce: "b".repeat(32), requestSeq: 1, muted: false, awaitingGesture: true },
     });
     expect(idleNeverStartedCtx.resumeCalls).toBe(0);
     expect(gamePausedCtx.resumeCalls).toBe(0);
@@ -447,13 +492,13 @@ describe("SealedArtifactServer — desktop-preview audio mute guard", () => {
       listener({
         origin: parentOrigin,
         source: fakeParent,
-        data: { type: "pm:preview:setMuted", protocolVersion: 1, muted: false },
+        data: { type: "pm:preview:setMuted", protocolVersion: 1, nonce: "b".repeat(32), requestSeq: 2, muted: false },
       });
     }
     await new Promise((r) => setTimeout(r, 30));
     expect(parentPosts.at(-1)).toEqual({
       origin: parentOrigin,
-      msg: { type: "pm:preview:muteAck", protocolVersion: 1, muted: false, awaitingGesture: false },
+      msg: { type: "pm:preview:muteAck", protocolVersion: 1, nonce: "b".repeat(32), requestSeq: 2, muted: false, awaitingGesture: false },
     });
     expect(runningCtx.state).toBe("running");
     expect(idleNeverStartedCtx.state).toBe("suspended");

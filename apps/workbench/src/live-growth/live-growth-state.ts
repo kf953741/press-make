@@ -50,11 +50,7 @@ export interface StageActivityContext {
  *   pointer-locked, annotating, recording, A/B comparing, tuning, picking, or working on another tab.
  */
 export function shouldDeferLiveAutoSwap(ctx: StageActivityContext): boolean {
-  if (!ctx.hasMountedPreview) {
-    if (ctx.activeTab && ctx.activeTab !== "game") return true;
-    if (ctx.isAnnotating || ctx.isRecording || ctx.isAbComparing) return true;
-    return false;
-  }
+  if (ctx.hasMountedPreview) return true;
   if (ctx.activeTab && ctx.activeTab !== "game") return true;
   if (ctx.stageFrame && ctx.activeElement === ctx.stageFrame) return true;
   if (Boolean(ctx.pointerLockElement)) return true;
@@ -85,7 +81,6 @@ export interface LiveGrowthStateSnapshot {
   playingBubbleId: string | null;
   loadingAudioBubbleId: string | null;
   inTurnMilestones: readonly GrowthMilestoneEntry[];
-  committedMilestones: readonly GrowthMilestoneEntry[];
   selectedMilestoneId: string | null;
   timelineExpandedOverride: boolean | null;
 }
@@ -141,15 +136,6 @@ export function sanitizeMilestoneLabel(raw: string | undefined, fallback: string
   return chars.length > 26 ? `${chars.slice(0, 25).join("")}…` : cleaned;
 }
 
-function inferRevisionStageKind(revision: number, summary: string): LiveGrowthStageKind {
-  if (revision <= 1) return "graybox";
-  if (/3d|模型|角色|贴图|精灵/i.test(summary)) return "model3d";
-  if (/特效|音效|音乐|bgm|vfx/i.test(summary)) return "vfx_audio";
-  if (/打磨|试玩|验收|优化/i.test(summary)) return "polish";
-  if (/玩法|关卡|机制|碰撞|得分/i.test(summary)) return "gameplay";
-  return "update";
-}
-
 export class LiveGrowthStateStore {
   private projectSessionId: string | null = null;
   private activeTurnToken: string | null = null;
@@ -171,12 +157,13 @@ export class LiveGrowthStateStore {
   private playingBubbleId: string | null = null;
   private loadingAudioBubbleId: string | null = null;
   private inTurnMilestones: GrowthMilestoneEntry[] = [];
-  private committedMilestones: GrowthMilestoneEntry[] = [];
   private selectedMilestoneId: string | null = null;
   private timelineExpandedOverride: boolean | null = null;
-  private readonly revisionThumbnails = new Map<string, string>();
+  private readonly revisionThumbnails = new Map<number, { artifactDigestHex: string; dataUrl: string }>();
+  private readonly capturedCandidateThumbnails = new Map<string, { artifactDigestHex: string; dataUrl: string }>();
   private readonly seenCandidateIds = new Set<string>();
   private readonly seenArtifactDigests = new Set<string>();
+  private readonly verifiedCandidateIds = new Set<string>();
   private lastSnapshotSignature = "";
 
   getSnapshot(): LiveGrowthStateSnapshot {
@@ -201,7 +188,6 @@ export class LiveGrowthStateStore {
       playingBubbleId: this.playingBubbleId,
       loadingAudioBubbleId: this.loadingAudioBubbleId,
       inTurnMilestones: this.inTurnMilestones,
-      committedMilestones: this.committedMilestones,
       selectedMilestoneId: this.selectedMilestoneId,
       timelineExpandedOverride: this.timelineExpandedOverride,
     };
@@ -227,17 +213,19 @@ export class LiveGrowthStateStore {
     this.muteAwaitingGesture = false;
     this.userExplicitlySetMute = false;
     this.bubbles = [];
-    this.bubblesCollapsed = false;
+    this.bubblesCollapsed = true;
     this.playingBubbleId = null;
     this.loadingAudioBubbleId = null;
     this.inTurnMilestones = [];
     this.seenCandidateIds.clear();
+    this.capturedCandidateThumbnails.clear();
     this.seenArtifactDigests.clear();
+    this.verifiedCandidateIds.clear();
   }
 
   handleEvent(
     event: LiveGrowthEvent,
-    meta: { projectSessionId: string | null; turnToken?: string; deferAutoSwap?: boolean },
+    meta: { projectSessionId: string | null; turnToken?: string; deferAutoSwap?: boolean; alreadyMounted?: boolean },
   ): HandleLiveGrowthEventResult {
     if (meta.projectSessionId && this.projectSessionId && meta.projectSessionId !== this.projectSessionId) {
       return { handled: false };
@@ -265,10 +253,6 @@ export class LiveGrowthStateStore {
       this.probeState = "live_ready";
       this.statusMessage = null;
       this.keepingLastGood = true;
-      this.latestBadgeLabel = event.badgeLabel;
-      this.latestStageKind = event.stageKind;
-      this.latestCandidateId = event.candidateId;
-      this.latestBuildDurationMs = event.buildDurationMs;
       if (!this.userExplicitlySetMute) {
         this.autoMuted = event.muteByDefault;
       }
@@ -280,18 +264,21 @@ export class LiveGrowthStateStore {
       const id = `cand:${event.candidateId}`;
       const existingIdx = this.inTurnMilestones.findIndex((m) => m.id === id);
       const existing = existingIdx >= 0 ? this.inTurnMilestones[existingIdx] : undefined;
+      const verified = this.verifiedCandidateIds.has(event.candidateId);
+      const badgeLabel = verified ? "✨ 实机试玩通过 · 可试玩" : event.badgeLabel;
+      const stageKind = verified ? "polish" : event.stageKind;
       const safeThumb = isSafeImageDataUrl(event.thumbnailDataUrl)
         ? event.thumbnailDataUrl.trim()
-        : existing?.thumbnailDataUrl;
+        : existing?.artifactDigestHex === event.artifactDigestHex ? existing.thumbnailDataUrl : undefined;
       const effectiveTurnToken = meta.turnToken ?? this.activeTurnToken ?? undefined;
 
       const entry: GrowthMilestoneEntry = {
         id,
         source: "live_candidate",
         order: event.milestoneIndex,
-        stageKind: event.stageKind,
+        stageKind,
         label: sanitizeMilestoneLabel(event.milestoneLabel, `节点 ${event.milestoneIndex}`),
-        detail: event.badgeLabel,
+        detail: badgeLabel,
         candidateId: event.candidateId,
         ...(effectiveTurnToken ? { turnToken: effectiveTurnToken } : {}),
         artifactDigestHex: event.artifactDigestHex,
@@ -312,7 +299,13 @@ export class LiveGrowthStateStore {
           next.length > MAX_IN_TURN_MILESTONES ? next.slice(next.length - MAX_IN_TURN_MILESTONES) : next;
       }
 
-      if (alreadySeen) {
+      if (!alreadySeen || this.latestCandidateId === event.candidateId) {
+        this.latestBadgeLabel = badgeLabel;
+        this.latestStageKind = stageKind;
+        this.latestCandidateId = event.candidateId;
+        this.latestBuildDurationMs = event.buildDurationMs;
+      }
+      if (alreadySeen || meta.alreadyMounted) {
         return { handled: true };
       }
 
@@ -382,6 +375,19 @@ export class LiveGrowthStateStore {
     return pending;
   }
 
+  offerPendingCandidate(candidate: PendingLiveCandidate): void {
+    if (this.turnActive && this.activeTurnToken === candidate.turnToken && this.latestCandidateId === candidate.candidateId) {
+      this.pendingCandidate ??= candidate;
+    }
+  }
+
+  evictCandidate(candidateId: string): void {
+    this.inTurnMilestones = this.inTurnMilestones.filter((entry) => entry.candidateId !== candidateId);
+    this.capturedCandidateThumbnails.delete(candidateId);
+    if (this.pendingCandidate?.candidateId === candidateId) this.pendingCandidate = null;
+    if (this.latestCandidateId === candidateId) this.latestCandidateId = null;
+  }
+
   hasSeenCandidate(candidateId: string, artifactDigestHex?: string): boolean {
     if (this.seenCandidateIds.has(candidateId) || this.hasMilestoneCandidate(candidateId)) {
       return true;
@@ -400,6 +406,8 @@ export class LiveGrowthStateStore {
     artifactDigestHex?: string;
     turnToken?: string;
     deferAutoSwap?: boolean;
+    verified?: boolean;
+    alreadyMounted?: boolean;
   }): HandleLiveGrowthEventResult {
     const { candidateId, artifactDigestHex, turnToken, deferAutoSwap } = params;
     if (turnToken && this.activeTurnToken && turnToken !== this.activeTurnToken) {
@@ -413,28 +421,37 @@ export class LiveGrowthStateStore {
     this.seenCandidateIds.add(candidateId);
     if (artifactDigestHex) this.seenArtifactDigests.add(artifactDigestHex);
 
-    const verifiedLabel = "✨ 实机试玩通过 · 可试玩";
+    const verified = params.verified === true;
+    const verifiedLabel = verified ? "✨ 实机试玩通过 · 可试玩" : "✨ 游戏已启动 · 可查看";
+    const stageKind = verified ? "polish" : "update";
+    if (verified) this.verifiedCandidateIds.add(candidateId);
     this.turnActive = true;
     this.probeState = "live_ready";
     this.statusMessage = null;
     this.keepingLastGood = true;
-    this.latestBadgeLabel = verifiedLabel;
-    this.latestStageKind = "polish";
+    if (!alreadySeen || this.latestCandidateId === candidateId ||
+        this.inTurnMilestones.some((m) => m.candidateId === this.latestCandidateId && m.artifactDigestHex === artifactDigestHex)) {
+      if (!alreadySeen || verified) {
+        this.latestBadgeLabel = verifiedLabel;
+        this.latestStageKind = stageKind;
+      }
+    }
 
     if (alreadySeen) {
       // Upgrade honesty badge for already-seen candidate without double-mounting!
       const matchIdx = this.inTurnMilestones.findIndex(
         (m) => m.candidateId === candidateId || (artifactDigestHex && m.artifactDigestHex === artifactDigestHex),
       );
-      if (matchIdx >= 0) {
+      if (matchIdx >= 0 && verified) {
         const current = this.inTurnMilestones[matchIdx]!;
+        if (current.candidateId) this.verifiedCandidateIds.add(current.candidateId);
         this.inTurnMilestones = [
           ...this.inTurnMilestones.slice(0, matchIdx),
           { ...current, stageKind: "polish", detail: verifiedLabel },
           ...this.inTurnMilestones.slice(matchIdx + 1),
         ];
       }
-      if (
+      if (verified &&
         this.pendingCandidate &&
         (this.pendingCandidate.candidateId === candidateId ||
           (artifactDigestHex && this.pendingCandidate.artifactDigestHex === artifactDigestHex))
@@ -452,8 +469,8 @@ export class LiveGrowthStateStore {
       id: `cand:${candidateId}`,
       source: "live_candidate",
       order: nextOrder,
-      stageKind: "polish",
-      label: "实机试玩",
+      stageKind,
+      label: verified ? "实机试玩" : "游戏已启动",
       detail: verifiedLabel,
       candidateId,
       ...(effectiveTurnToken ? { turnToken: effectiveTurnToken } : {}),
@@ -467,6 +484,7 @@ export class LiveGrowthStateStore {
         ? nextList.slice(nextList.length - MAX_IN_TURN_MILESTONES)
         : nextList;
 
+    if (params.alreadyMounted) return { handled: true };
     if (deferAutoSwap) {
       this.pendingCandidate = {
         candidateId,
@@ -502,11 +520,12 @@ export class LiveGrowthStateStore {
   }
 
   setCandidateThumbnail(candidateId: string, thumbnailDataUrl: string): boolean {
-    if (!isSafeImageDataUrl(thumbnailDataUrl)) return false;
+    if (!isSafeImageDataUrl(thumbnailDataUrl) || thumbnailDataUrl.length > 320_000) return false;
     const id = `cand:${candidateId}`;
     const idx = this.inTurnMilestones.findIndex((item) => item.id === id);
     if (idx < 0) return false;
     const current = this.inTurnMilestones[idx]!;
+    this.capturedCandidateThumbnails.set(candidateId, { artifactDigestHex: current.artifactDigestHex, dataUrl: thumbnailDataUrl });
     if (current.thumbnailDataUrl === thumbnailDataUrl) return false;
     this.inTurnMilestones = [
       ...this.inTurnMilestones.slice(0, idx),
@@ -516,25 +535,9 @@ export class LiveGrowthStateStore {
     return true;
   }
 
-  setRevisionThumbnail(projectSessionId: string, revision: number, thumbnailDataUrl: string): boolean {
-    if (!isSafeImageDataUrl(thumbnailDataUrl)) return false;
-    const key = `${projectSessionId}:${revision}`;
-    if (this.revisionThumbnails.get(key) === thumbnailDataUrl) return false;
-    this.revisionThumbnails.set(key, thumbnailDataUrl);
-    if (this.projectSessionId !== projectSessionId) return false;
-    const id = `rev:${revision}`;
-    const idx = this.committedMilestones.findIndex((item) => item.id === id);
-    if (idx < 0) return false;
-    this.committedMilestones = [
-      ...this.committedMilestones.slice(0, idx),
-      { ...this.committedMilestones[idx]!, thumbnailDataUrl },
-      ...this.committedMilestones.slice(idx + 1),
-    ];
-    return true;
-  }
-
-  getRevisionThumbnail(projectSessionId: string, revision: number): string | undefined {
-    return this.revisionThumbnails.get(`${projectSessionId}:${revision}`);
+  getCommittedThumbnail(revision: number, artifactDigestHex: string): string | undefined {
+    const thumbnail = this.revisionThumbnails.get(revision);
+    return thumbnail?.artifactDigestHex === artifactDigestHex ? thumbnail.dataUrl : undefined;
   }
 
   hasMilestoneCandidate(candidateId: string): boolean {
@@ -612,22 +615,15 @@ export class LiveGrowthStateStore {
     this.timelineExpandedOverride = expanded;
   }
 
-  getMergedMilestones(): GrowthMilestoneEntry[] {
-    return [...this.committedMilestones, ...this.inTurnMilestones];
-  }
-
   shouldShowTimeline(): boolean {
-    return Boolean(this.projectSessionId) && this.getMergedMilestones().length > 0;
+    return this.turnActive && this.inTurnMilestones.length > 0;
   }
 
   isTimelineExpanded(): boolean {
     if (this.timelineExpandedOverride !== null) {
       return this.timelineExpandedOverride;
     }
-    if (this.turnActive && this.inTurnMilestones.length > 0) {
-      return true;
-    }
-    return this.getMergedMilestones().length >= 2;
+    return false;
   }
 
   syncCommittedRevisions(
@@ -635,7 +631,7 @@ export class LiveGrowthStateStore {
     mountedPreview: PreviewSessionInfo | null = null,
   ): boolean {
     if (!snapshot) {
-      const hadState = Boolean(this.projectSessionId || this.committedMilestones.length || this.inTurnMilestones.length);
+      const hadState = Boolean(this.projectSessionId || this.inTurnMilestones.length);
       this.resetForProjectSwitch(null);
       return hadState;
     }
@@ -659,14 +655,12 @@ export class LiveGrowthStateStore {
         ? activePreviewForSession.candidateId
         : null;
 
-    const sorted = [...snapshot.revisions].sort((a, b) => a.revision - b.revision);
     const sig = [
       snapshot.projectSessionId,
       snapshot.pointers.previewRev ?? "null",
       snapshot.pointers.casVersion,
       nextSelectedId ?? "none",
       nextActiveLiveCandidate ?? "none",
-      sorted.map((r) => `${r.revision}:${r.artifactDigestHex.slice(0, 8)}:${r.summary}`).join("|"),
     ].join("::");
 
     if (sig === this.lastSnapshotSignature) {
@@ -675,23 +669,6 @@ export class LiveGrowthStateStore {
     this.lastSnapshotSignature = sig;
     this.selectedMilestoneId = nextSelectedId;
     this.activeLiveCandidateId = nextActiveLiveCandidate;
-
-    this.committedMilestones = sorted.map((rev) => {
-      const thumb = this.revisionThumbnails.get(`${snapshot.projectSessionId}:${rev.revision}`);
-      return {
-        id: `rev:${rev.revision}`,
-        source: "revision",
-        order: rev.revision,
-        stageKind: inferRevisionStageKind(rev.revision, rev.summary),
-        label: sanitizeMilestoneLabel(rev.summary, `版本 v${rev.revision}`),
-        detail: rev.summary,
-        revision: rev.revision,
-        artifactDigestHex: rev.artifactDigestHex,
-        ...(thumb ? { thumbnailDataUrl: thumb } : {}),
-        createdAt: rev.createdAt,
-        canRollback: snapshot.revisions.length > 1 && rev.revision !== snapshot.pointers.previewRev,
-      };
-    });
 
     return true;
   }
@@ -703,19 +680,18 @@ export class LiveGrowthStateStore {
   ): void {
     // Only carry an in-turn live thumbnail forward to the newly committed revision when its
     // artifactDigestHex matches the committed revision's exact artifactDigestHex.
-    if (outcome === "committed" && snapshot && snapshot.pointers.previewRev !== null) {
+    if (outcome === "committed" && snapshot?.projectSessionId === this.projectSessionId && snapshot.pointers.previewRev !== null) {
       const committedRev = snapshot.revisions.find((r) => r.revision === snapshot.pointers.previewRev);
-      const revKey = `${snapshot.projectSessionId}:${snapshot.pointers.previewRev}`;
-      if (committedRev?.artifactDigestHex && !this.revisionThumbnails.has(revKey)) {
-        const matchingThumb = [...this.inTurnMilestones]
+      if (committedRev?.artifactDigestHex && !this.revisionThumbnails.has(committedRev.revision)) {
+        const matchingThumb = [...this.capturedCandidateThumbnails.values()]
           .reverse()
-          .find(
-            (item) =>
-              item.artifactDigestHex === committedRev.artifactDigestHex &&
-              isSafeImageDataUrl(item.thumbnailDataUrl),
-          )?.thumbnailDataUrl;
+          .find((item) => item.artifactDigestHex === committedRev.artifactDigestHex)?.dataUrl;
         if (matchingThumb) {
-          this.revisionThumbnails.set(revKey, matchingThumb);
+          this.revisionThumbnails.set(committedRev.revision, { artifactDigestHex: committedRev.artifactDigestHex, dataUrl: matchingThumb });
+          if (this.revisionThumbnails.size > MAX_IN_TURN_MILESTONES) {
+            const oldest = this.revisionThumbnails.keys().next().value;
+            if (oldest !== undefined) this.revisionThumbnails.delete(oldest);
+          }
         }
       }
     }
@@ -738,10 +714,18 @@ export class LiveGrowthStateStore {
     this.loadingAudioBubbleId = null;
     this.inTurnMilestones = [];
     this.seenCandidateIds.clear();
+    this.capturedCandidateThumbnails.clear();
     this.seenArtifactDigests.clear();
+    this.verifiedCandidateIds.clear();
     this.lastSnapshotSignature = "";
 
     this.syncCommittedRevisions(snapshot, mountedPreview);
+  }
+
+  fenceTurn(): void {
+    this.turnActive = false;
+    this.pendingCandidate = null;
+    this.dismissAllBubbles();
   }
 
   resetForProjectSwitch(nextProjectSessionId: string | null): void {
@@ -769,15 +753,17 @@ export class LiveGrowthStateStore {
     this.playingBubbleId = null;
     this.loadingAudioBubbleId = null;
     this.inTurnMilestones = [];
-    this.committedMilestones = [];
     this.selectedMilestoneId = null;
     this.seenCandidateIds.clear();
+    this.capturedCandidateThumbnails.clear();
     this.seenArtifactDigests.clear();
+    this.verifiedCandidateIds.clear();
     this.lastSnapshotSignature = "";
   }
 
   isLiveGrowthDraftActive(mountedPreview: PreviewSessionInfo | null): boolean {
-    if (!mountedPreview?.isDraft || !mountedPreview.candidateId) return false;
+    if (!this.turnActive || !mountedPreview?.isDraft || !mountedPreview.candidateId ||
+        mountedPreview.turnToken !== this.activeTurnToken) return false;
     if (this.activeLiveCandidateId && mountedPreview.candidateId === this.activeLiveCandidateId) {
       return true;
     }

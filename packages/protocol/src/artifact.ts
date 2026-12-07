@@ -200,6 +200,7 @@ export const BuiltArtifactSchema = z
     artifactDigestLabel: z.string().refine(isValidBase32Digest, "Invalid Base32 SHA-256 label"),
     outDir: z.string().min(1),
     durationMs: SafeNonNegativeIntSchema,
+    bundleDurationMs: SafeNonNegativeIntSchema.optional(),
     warnings: z.array(z.string()),
     builtFromSourceRev: z.string().refine(isValidSha256Hex, "Invalid sourceRev SHA-256 hex").optional(),
   })

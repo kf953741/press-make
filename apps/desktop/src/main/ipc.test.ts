@@ -81,12 +81,13 @@ it("binds draft preview IPC to the active session and stops late origins from be
   };
   const response = gate();
   let startDraft = async () => reply;
-  const call = vi.fn(async (method: string) => {
+  const call = vi.fn(async (method: string, args?: { accept?: boolean }) => {
     if (method === "openProject") return {
       project: { projectId: req.projectId, name: "Draft", engineId: "phaser-2d", skeletonId: "cozy-garden", createdAt: "2026-01-01" },
       projectSessionId, workspaceDir: root,
     };
     if (method === "startDraftPreview") return startDraft();
+    if (method === "settleDraftPreview") return Boolean(args?.accept);
     if (method === "stopDraftPreview") return { ok: true, stoppedActiveDraft: true };
     throw new Error(`Unexpected method ${method}`);
   });
@@ -111,6 +112,21 @@ it("binds draft preview IPC to the active session and stops late origins from be
     await expect(invoke(IPC_CHANNELS.startDraftPreview, req)).resolves.toMatchObject(reply);
     expect(call).toHaveBeenCalledWith("startDraftPreview", { ...req, frameAncestorsOrigin: WORKBENCH_ORIGIN });
     expect(controller.getActivePreviewOrigin()).toBe(loopback);
+    const stagedOrigin = "http://127.0.0.1:39692";
+    const stagedRequest = { ...req, candidateId: crypto.randomUUID(), deferActivation: true };
+    const settled = { ...req, draftGeneration: 24, accept: false };
+    startDraft = async () => ({ ...reply, draftGeneration: 24, baseUrl: stagedOrigin, origin: stagedOrigin });
+    await invoke(IPC_CHANNELS.startDraftPreview, stagedRequest);
+    expect(controller.getActivePreviewOrigin()).toBe(loopback);
+    expect(controller.getPendingPreviewOrigin()).toBe(stagedOrigin);
+    await expect(invoke(IPC_CHANNELS.settleDraftPreview, { ...settled, draftGeneration: 23 })).resolves.toBe(false);
+    expect(controller.getPendingPreviewOrigin()).toBe(stagedOrigin);
+    await expect(invoke(IPC_CHANNELS.settleDraftPreview, settled)).resolves.toBe(false);
+    expect(controller.getPendingPreviewOrigin()).toBeNull();
+    expect(controller.getActivePreviewOrigin()).toBe(loopback);
+    await invoke(IPC_CHANNELS.startDraftPreview, stagedRequest);
+    await expect(invoke(IPC_CHANNELS.settleDraftPreview, { ...settled, accept: true })).resolves.toBe(true);
+    expect(controller.getActivePreviewOrigin()).toBe(stagedOrigin);
     await invoke(IPC_CHANNELS.startStageFrameCapture, {
       ...req, captureId: crypto.randomUUID(), rect: { x: 0, y: 0, width: 640, height: 360 },
     });
@@ -2933,13 +2949,18 @@ it("forwards live-growth studio events, turnToken media asset reads, and candida
       expect(sender.send).toHaveBeenCalledWith(IPC_CHANNELS.studioEventPush, ev);
     }
 
-    // 2. readWorkspaceMediaAsset forwards optional turnToken to worker
+    const mediaRef = { attemptId: "attempt-lg", assetId: candidateId, sha256Hex: "a".repeat(64) };
+    await expect(invoke(IPC_CHANNELS.readWorkspaceMediaAsset, {
+      projectId, projectSessionId: crypto.randomUUID(), relPath: "assets/audio/theme_bgm.wav", turnToken: "turn-lg-1", mediaRef,
+    })).rejects.toThrow("这段预览已结束");
+    // 2. readWorkspaceMediaAsset forwards the turn's immutable media reference to worker
     await expect(
       invoke(IPC_CHANNELS.readWorkspaceMediaAsset, {
         projectId,
         projectSessionId,
         relPath: "assets/audio/theme_bgm.wav",
         turnToken: "turn-lg-1",
+        mediaRef,
       }),
     ).resolves.toMatchObject({ path: "assets/audio/theme_bgm.wav", kind: "audio" });
     expect(call).toHaveBeenCalledWith("readWorkspaceMediaAsset", {
@@ -2947,6 +2968,7 @@ it("forwards live-growth studio events, turnToken media asset reads, and candida
       projectSessionId,
       relPath: "assets/audio/theme_bgm.wav",
       turnToken: "turn-lg-1",
+      mediaRef,
     });
 
     // 3. startDraftPreview forwards candidateId cleanly

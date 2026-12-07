@@ -48,9 +48,13 @@ export interface LiveGrowthController {
     candidateId: string,
     artifactDigestHex?: string,
     turnToken?: string,
+    verified?: boolean,
   ): boolean;
   handleMuteAck(ack: { muted: boolean; awaitingGesture: boolean }): void;
+  handleCandidateEvicted(candidateId: string, turnToken: string): void;
+  getCommittedThumbnail(revision: number, artifactDigestHex: string): string | undefined;
   applyPendingCandidate(): boolean;
+  fenceTurn(turnToken: string): void;
   finishTurn(
     outcome: "committed" | "cancelled" | "failed",
     snapshot: StudioProjectSnapshot | null,
@@ -71,24 +75,27 @@ export interface LiveGrowthController {
   dispose(): void;
 }
 
-const SAFE_IMAGE_DATA_URL_RE = /^data:image\/(?:png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=\s]+$/i;
+const SAFE_IMAGE_DATA_URL_RE = /^data:image\/(?:png|jpeg|jpg|webp|gif);base64,/i;
 const SAFE_AUDIO_DATA_URL_RE =
-  /^data:audio\/(?:wav|wave|x-wav|mpeg|mp3|ogg|flac|mp4|m4a|aac|webm);base64,[A-Za-z0-9+/=\s]+$/i;
+  /^data:audio\/(?:wav|wave|x-wav|mpeg|mp3|ogg|flac|mp4|m4a|aac|webm);base64,/i;
+const BASE64_RE = /^[A-Za-z0-9+/]+={0,2}(?![\s\S])/;
 const SAFE_HEX_COLOR_RE = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/;
 
 const MAX_IMAGE_DATA_URL_LENGTH = 4_000_000;
 const MAX_AUDIO_DATA_URL_LENGTH = 16_000_000;
 
-export function isSafeImageDataUrl(value: unknown): value is string {
-  if (typeof value !== "string") return false;
-  const trimmed = value.trim();
-  return trimmed.length > 0 && trimmed.length <= MAX_IMAGE_DATA_URL_LENGTH && SAFE_IMAGE_DATA_URL_RE.test(trimmed);
+function isMediaDataUrl(value: unknown, prefix: RegExp, limit: number): value is string {
+  if (typeof value !== "string" || value.length > limit || !prefix.test(value)) return false;
+  const encoded = value.slice(value.indexOf(",") + 1);
+  return encoded.length % 4 === 0 && BASE64_RE.test(encoded);
+}
+
+export function isSafeImageDataUrl(value: unknown, limit = MAX_IMAGE_DATA_URL_LENGTH): value is string {
+  return isMediaDataUrl(value, SAFE_IMAGE_DATA_URL_RE, limit);
 }
 
 export function isSafeAudioDataUrl(value: unknown): value is string {
-  if (typeof value !== "string") return false;
-  const trimmed = value.trim();
-  return trimmed.length > 0 && trimmed.length <= MAX_AUDIO_DATA_URL_LENGTH && SAFE_AUDIO_DATA_URL_RE.test(trimmed);
+  return isMediaDataUrl(value, SAFE_AUDIO_DATA_URL_RE, MAX_AUDIO_DATA_URL_LENGTH);
 }
 
 export function isSafeHexColor(value: unknown): value is string {

@@ -11,6 +11,7 @@ import type {
   FailedCandidateBaseline,
   GameConfig,
   LiveGrowthEvent,
+  LiveGrowthMediaRef,
   MediaProvider,
   MultiSeedSimulationReport,
   PlaytestEvidence,
@@ -34,6 +35,7 @@ import type {
   UserPromptImageAttachment,
   WorldThemeId,
 } from "@pressmake/protocol";
+import type { LiveGrowthMedia, LiveGrowthMediaLease } from "./turn-helpers/live-growth-media.js";
 import type {
   ExecuteTurnOptions,
   GlbInspectionReport,
@@ -155,6 +157,7 @@ export interface SequencedStudioEvent {
         attemptId: string;
         committedRevision: number;
       }
+    | { type: "turn_committed"; attemptId: string }
     | {
         type: "enhance_prompt_delta";
         requestId: string;
@@ -165,7 +168,9 @@ export interface SequencedStudioEvent {
         type: "candidate_preview_ready";
         candidateId: string;
         artifactDigestHex: string;
+        verified?: boolean;
       }
+    | { type: "candidate_preview_evicted"; candidateId: string }
     | LiveGrowthEvent;
 }
 
@@ -224,6 +229,7 @@ export interface BuiltInteractiveCandidate {
   tmpDir: string;
   seed?: number;
   sceneId?: string;
+  verified?: boolean;
 }
 
 export interface InteractiveTurnContext {
@@ -629,13 +635,13 @@ export interface StudioHostOpsContext {
     candidate: BuiltInteractiveCandidate & { turnToken: string; order: number; casVersion: number; workerEpoch: number },
   ): boolean;
   discardInteractiveCandidate(turnToken: string): void;
-  registerActiveTurnWorkspace(ctx: OpenProjectSession, turnToken: string, workspaceDir: string): void;
-  unregisterActiveTurnWorkspace(turnToken: string, workspaceDir?: string): void;
-  getActiveTurnWorkspace(ctx: OpenProjectSession, turnToken: string): string | null;
-  acquireActiveTurnWorkspaceReadLease(
+  registerTurnMedia(ctx: OpenProjectSession, turnToken: string, media: LiveGrowthMedia): () => void;
+  acquireTurnMedia(
     ctx: OpenProjectSession,
     turnToken: string,
-  ): { workspaceDir: string; release(): void } | null;
+    relPath: string,
+    mediaRef: LiveGrowthMediaRef,
+  ): LiveGrowthMediaLease | null;
   registerTurnFence(cb: () => void): () => void;
   requireProject(): OpenProjectSession;
   assertNotClosing(ctx: OpenProjectSession): void;

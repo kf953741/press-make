@@ -6,7 +6,7 @@ description: Three.js packs, ArtRecipe craft, RuntimeSession, offline assets, li
 # Three.js 3D Creator
 
 ## 0. 60-Second Live-Growth Cadence
-Ship compiling `src/main.ts` in ~60s before waiting on slow 3D/audio jobs (`references/live-growth-workflow.md`):
+Aim for playable `src/main.ts` in ~60s before waiting on slow 3D/audio jobs (`references/live-growth-workflow.md`):
 1. **Graybox (`亮屏骨架`)**: lit ground, camera, playable placeholder hero, HUD.
 2. **Core Loop (`核心玩法`)**: enemies, hits, score/HP, reset.
 3. **Hot-Swap (`换上3D角色`)**: `waitSeconds: 0` → `resume_media` `.glb`/textures.

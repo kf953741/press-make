@@ -278,7 +278,7 @@ export class CreatorSessionClient {
     meta: { documentRevision: number; operationId: string; applyPolicy: EditCommandApplyPolicy },
   ): Promise<StagePatchAck | null> {
     if (!this.isCurrent(projectSnap, sessionSnap.projectSessionEpoch) ||
-        this.opts.stage.getBridgeMode() !== "connected") return null;
+        this.opts.stage.isCandidatePreview?.() || this.opts.stage.getBridgeMode() !== "connected") return null;
     const mountGeneration = this.opts.stage.getMountGeneration?.();
 
     let stageAck: StagePatchAck | null = null;
@@ -369,7 +369,8 @@ export class CreatorSessionClient {
     generation: number | undefined,
   ): Promise<{ replayedParams: number; replayedEntities: number; allAcked: boolean; acks: StagePatchAck[] }> {
     const projectSnap = explicitProjectSnap ?? this.opts.getProjectSnapshot();
-    if (!projectSnap || !this.isSupported() || !this.isCurrent(projectSnap) || this.opts.stage.getBridgeMode() !== "connected") {
+    if (!projectSnap || !this.isSupported() || !this.isCurrent(projectSnap) ||
+        this.opts.stage.isCandidatePreview?.() || this.opts.stage.getBridgeMode() !== "connected") {
       return { replayedParams: 0, replayedEntities: 0, allAcked: false, acks: [] };
     }
     if (!this.snapshot || this.boundSessionId !== projectSnap.projectSessionId) {
@@ -385,6 +386,7 @@ export class CreatorSessionClient {
     let replayedParams = 0;
     let replayedEntities = 0;
     const current = () => this.isCurrent(projectSnap, sessionSnap.projectSessionEpoch) &&
+      !this.opts.stage.isCandidatePreview?.() &&
       this.opts.stage.getBridgeMode() === "connected" && this.opts.stage.getMountGeneration?.() === generation;
     const replayPatch = async (target: EditCommandTarget, patch: Record<string, EditPatchValue>): Promise<boolean> => {
       if (!current()) return false;

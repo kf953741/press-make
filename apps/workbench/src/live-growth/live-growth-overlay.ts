@@ -13,6 +13,8 @@ export interface AuditionAudioHandle {
   currentTime: number;
   play(): Promise<void> | void;
   pause(): void;
+  removeAttribute?(name: string): void;
+  load?(): void;
   addEventListener(type: "ended" | "error" | "pause", listener: () => void): void;
   removeEventListener(type: "ended" | "error" | "pause", listener: () => void): void;
 }
@@ -24,6 +26,7 @@ export interface LiveGrowthOverlayDeps {
   onToggleMute: () => void;
   onApplyPendingCandidate: () => void;
   resolveBubbleAudioUrl: (item: LiveGrowthBubbleItem) => Promise<string | null>;
+  onAuditionChange?: (playing: boolean) => void;
   createAudio?: (src: string) => AuditionAudioHandle;
 }
 
@@ -134,10 +137,13 @@ export class LiveGrowthOverlay {
         // Ignore media pause failures on teardown.
       }
       try {
-        audio.src = "";
+        if (audio.removeAttribute) audio.removeAttribute("src");
+        else audio.src = "";
+        audio.load?.();
       } catch {
         // Ignore read-only stub failures.
       }
+      this.deps.onAuditionChange?.(false);
     }
     this.deps.store.setPlayingAudio(null);
     this.deps.store.setLoadingAudio(null);
@@ -181,7 +187,7 @@ export class LiveGrowthOverlay {
       }
     }
 
-    if (reqSeq !== this.audioRequestSeq) return;
+    if (reqSeq !== this.audioRequestSeq || !store.getSnapshot().bubbles.some((entry) => entry.payload.bubbleId === bubbleId)) return;
     if (!safeUrl) {
       this.renderBubbles();
       return;
@@ -209,6 +215,7 @@ export class LiveGrowthOverlay {
     };
 
     store.setPlayingAudio(bubbleId);
+    this.deps.onAuditionChange?.(true);
     this.renderBubbles();
 
     try {
@@ -231,10 +238,9 @@ export class LiveGrowthOverlay {
     const hud = this.deps.hudContainer;
     const isBuilding = snap.probeState === "probing" || snap.probeState === "editing_in_progress";
     const hasPending = Boolean(snap.pendingCandidate);
-    const hasLiveCandidate = Boolean(snap.activeLiveCandidateId || snap.latestCandidateId);
+    const hasLiveCandidate = snap.turnActive && Boolean(snap.activeLiveCandidateId);
     const shouldShow =
       (snap.turnActive && (isBuilding || Boolean(snap.latestBadgeLabel))) ||
-      Boolean(snap.activeLiveCandidateId) ||
       hasPending;
 
     hud.classList.toggle("hidden", !shouldShow);
@@ -245,16 +251,33 @@ export class LiveGrowthOverlay {
 
     const pill = document.createElement("div");
     pill.className = "pm-lg-pill";
-    if (isBuilding && !hasPending) {
+    if (snap.pendingCandidate) {
+      pill.classList.add("is-ready", "pm-lg-pill-pending");
+      pill.dataset.probeState = "pending_swap";
+      const swapBtn = document.createElement("button");
+      swapBtn.type = "button";
+      swapBtn.className = "pm-lg-swap-btn";
+      swapBtn.dataset.action = "apply-pending-candidate";
+      swapBtn.dataset.candidateId = snap.pendingCandidate.candidateId;
+      swapBtn.textContent = "✨ 有新画面 · 点击切换";
+      swapBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        this.deps.onApplyPendingCandidate();
+      });
+      pill.appendChild(swapBtn);
+      hud.replaceChildren(pill);
+      return;
+    }
+    if (isBuilding) {
       pill.classList.add("is-building");
       pill.dataset.probeState = snap.probeState;
     } else {
       pill.classList.add("is-ready");
-      pill.dataset.probeState = hasPending ? "pending_swap" : "live_ready";
+      pill.dataset.probeState = "live_ready";
     }
 
     const dot = document.createElement("span");
-    dot.className = `pm-lg-dot ${isBuilding && !hasPending ? "is-building" : "is-ready"}`;
+    dot.className = `pm-lg-dot ${isBuilding ? "is-building" : "is-ready"}`;
     dot.setAttribute("aria-hidden", "true");
     pill.appendChild(dot);
 
@@ -264,41 +287,19 @@ export class LiveGrowthOverlay {
     const title = document.createElement("span");
     title.className = "pm-lg-pill-title";
     title.textContent =
-      isBuilding && snap.statusMessage && !hasPending
+      isBuilding && snap.statusMessage
         ? snap.statusMessage
         : snap.latestBadgeLabel ?? "新画面可查看";
     copy.appendChild(title);
 
-    if (isBuilding && snap.keepingLastGood && !hasPending) {
+    if (isBuilding && snap.keepingLastGood) {
       const sub = document.createElement("span");
       sub.className = "pm-lg-pill-sub";
       sub.textContent = "当前画面保持运行";
       copy.appendChild(sub);
-    } else if (!isBuilding && !hasPending && snap.inTurnMilestones.length > 0) {
-      const sub = document.createElement("span");
-      sub.className = "pm-lg-pill-sub";
-      const stepCount = snap.inTurnMilestones.length;
-      sub.textContent = `本轮进度 ${String(stepCount).padStart(2, "0")}`;
-      copy.appendChild(sub);
     }
 
     pill.appendChild(copy);
-
-    if (snap.pendingCandidate) {
-      const pending = snap.pendingCandidate;
-      const swapBtn = document.createElement("button");
-      swapBtn.type = "button";
-      swapBtn.className = "pm-lg-swap-btn";
-      swapBtn.dataset.action = "apply-pending-candidate";
-      swapBtn.dataset.candidateId = pending.candidateId;
-      swapBtn.title = "切换到最新生成画面，不中断你的节奏";
-      swapBtn.textContent = "✨ 有新画面 · 点击切换";
-      swapBtn.addEventListener("click", (ev) => {
-        ev.stopPropagation();
-        this.deps.onApplyPendingCandidate();
-      });
-      pill.appendChild(swapBtn);
-    }
 
     if (hasLiveCandidate) {
       const muteBtn = document.createElement("button");
@@ -336,6 +337,8 @@ export class LiveGrowthOverlay {
     const snap = this.deps.store.getSnapshot();
     const container = this.deps.bubblesContainer;
     const items = snap.bubbles;
+    const auditionId = this.activeAudioBubbleId ?? snap.loadingAudioBubbleId;
+    if (auditionId && !items.some((item) => item.payload.bubbleId === auditionId)) this.stopAudio();
 
     container.classList.toggle("hidden", items.length === 0);
     if (items.length === 0) {
@@ -418,7 +421,7 @@ export class LiveGrowthOverlay {
     dismissBtn.textContent = "×";
     dismissBtn.addEventListener("click", (ev) => {
       ev.stopPropagation();
-      if (this.activeAudioBubbleId === payload.bubbleId) {
+      if (this.activeAudioBubbleId === payload.bubbleId || loadingAudioBubbleId === payload.bubbleId) {
         this.stopAudio();
       }
       this.deps.store.dismissBubble(payload.bubbleId);

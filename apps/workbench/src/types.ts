@@ -21,6 +21,7 @@ import type {
   EditablePropSpec,
   FixedVersionSharePayload,
   ImageAssetGenerationOutcome,
+  LiveGrowthMediaRef,
   MediaOperationKind,
   Model3dAssetTier,
   Model3dGenerationOutcome,
@@ -345,6 +346,7 @@ export interface DraftPreviewRequest {
   expectedBaseRevision?: number;
   expectedBaseCasVersion?: number;
   candidateId?: string;
+  deferActivation?: boolean;
   seed?: number;
   sceneId?: string;
   edits?: Array<{ path: string; content: string }>;
@@ -769,6 +771,7 @@ export interface PressMakeDesktopBridge extends Partial<PressMakeCloudDesktopBri
   }): Promise<PreviewSessionInfo>;
   stopPreview(): Promise<{ ok: boolean }>;
   startDraftPreview?(req: DraftPreviewRequest): Promise<DraftPreviewResult>;
+  settleDraftPreview?(req: { projectId: string; projectSessionId: string; draftGeneration: number; accept: boolean }): Promise<boolean>;
   stopDraftPreview?(req: Pick<DraftPreviewRequest, "projectId" | "projectSessionId">): Promise<{ ok: boolean; stoppedActiveDraft: boolean }>;
   startLanPreview(req: {
     projectId: string;
@@ -1402,6 +1405,7 @@ export interface PressMakeDesktopBridge extends Partial<PressMakeCloudDesktopBri
     allowLargeGlb?: boolean;
     metadataOnly?: boolean;
     turnToken?: string;
+    mediaRef?: LiveGrowthMediaRef;
   }): Promise<WorkspaceMediaAssetPreview>;
   submitManualFileEdit(req: {
     projectId: string;

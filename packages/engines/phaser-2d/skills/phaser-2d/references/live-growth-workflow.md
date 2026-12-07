@@ -6,7 +6,7 @@ triggers: [live-growth, graybox, greybox, prototype, playable, milestone, hot-sw
 
 # Phaser 2D Progressive Live-Growth Workflow (60-Second First Playable)
 
-Press Make compiles `attemptWork` asynchronously on every compiling save (`~80–250 ms`) and refreshes the user's live stage flicker-free (muted by default during active AI turns) while bubbling up newly created sprites, backgrounds, audio, and playtest frames in real time. **Never make the user stare at a blank screen while waiting on sprite sheets or BGM generation.**
+Aim to get the first main action running in about 60 seconds. Extend a playable template directly. During coherent write batches Press Make can prepare a candidate from a validated snapshot. An empty Game stage can show the first ready frame automatically. When a game is already open, the player chooses when to switch. Use the registered play session action to preview a completed shell-written batch.
 
 ## 5-Milestone Progressive Live-Growth Cadence
 
@@ -14,15 +14,15 @@ Press Make compiles `attemptWork` asynchronously on every compiling save (`~80�
 Ship a clean, compiling `src/main.ts` + deterministic simulation module immediately **before** waiting on any sprite, tile, or audio generation:
 - Render a crisp, playable geometric/vector hero, layered `ArtRecipe` arena backdrop, and clear silhouettes (`Phaser.GameObjects.Graphics` / `Rectangle` / `Arc` / generated canvas textures) using grounded `(0.5, 1)` anchors and `setDepth` constants.
 - Wire responsive keyboard controls plus `data-pm-action` touch controls (≥44×44 px in bottom thumb zones) and a readable HUD inside `env(safe-area-inset-*)`.
-- **Outcome**: The stage auto-refreshes live within 60 seconds so the user can already see and play the 2D prototype.
+- Exercise the genre’s main action and restart. Include a readable result and a way to try again. A successful compile only makes the candidate eligible for preview.
 
 ### Milestone 2 (~2–5 min): Core Gameplay Loop (`核心玩法`)
 Build the deterministic gameplay loop (`init` / `step` / `snapshot` / `restore` at fixed `1/60`, seeded `mulberry32(seed)`):
 - Add enemies/hazards/objectives, hurtbox/hitbox collision, score/HP progression, gameplay event emission (`objective_hit`, `hazard_hit`, `run_clear`, `run_fail`), and clean full restart.
-- Keep `src/main.ts` compiling cleanly at the end of every edit batch so each milestone updates the live stage smoothly.
+- Keep `src/main.ts` compiling cleanly at the end of every edit batch so each complete milestone can be previewed.
 
 ### Milestone 3: Streaming 2D Sprite & Background Hot-Swap (`换上美术素材`)
-Queue visual assets early and adopt them one-by-one without halting development:
+Queue visual assets early and adopt them one-by-one without halting development. Use only tools and actions listed for the current turn:
 - Start sprite sheets, props, and tileable backgrounds via `pressmake_asset` (`action: "generate_image"`, `waitSeconds: 0`) while continuing to code gameplay.
 - As each image completes via `pressmake_asset` (`action: "resume_media"`), normalize it (`process_image` with `bg_remove`, `normalize_frames` union bbox + `bottom-center`, or `make_tileable`), adopt it into `src/assets.manifest.json` under its reversible `assetSlotId`, and swap the placeholder shape in place without shifting `(0.5, 1)` anchors, hurtboxes, or movement feel.
 - Keep geometric placeholder textures as an automatic fallback if an asset slot is absent.

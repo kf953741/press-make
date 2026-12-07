@@ -1,6 +1,6 @@
 import path from "node:path";
 import os from "node:os";
-import { lstat, mkdtemp, realpath, rm } from "node:fs/promises";
+import { mkdtemp, realpath, rm } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import {
   ModelSlotFitError,
@@ -168,74 +168,37 @@ export function summarizeVfxRecipeJson(
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const fallbackId = path.posix.basename(relPath).replace(/\.vfx\.json$/i, "") || "vfx";
   const parsed = sanitizeVfxRecipe(raw);
-  const record = raw as Record<string, unknown>;
+  if (!parsed.ok) return null;
   const palette: string[] = [];
   const seen = new Set<string>();
-
-  if (parsed.ok) {
-    const { recipe, budget } = parsed;
-    if (Array.isArray(recipe.palette)) {
-      pushUniqueHexColors(palette, seen, recipe.palette);
-    } else if (typeof recipe.palette === "string" && Object.hasOwn(NAMED_VFX_PALETTE_SWATCHES, recipe.palette)) {
-      pushUniqueHexColors(palette, seen, NAMED_VFX_PALETTE_SWATCHES[recipe.palette as VfxPaletteId]);
-    }
-    if (recipe.swatch) {
-      pushUniqueHexColors(palette, seen, recipe.swatch);
-    }
-    for (const layer of recipe.layers) {
-      if (palette.length >= 6) break;
-      if ("grad" in layer && Array.isArray(layer.grad)) {
-        pushUniqueHexColors(
-          palette,
-          seen,
-          layer.grad.map((stop) => stop.c),
-        );
-      }
-    }
-    const recipeId = (recipe.id || fallbackId).slice(0, 64);
-    const name = typeof recipe.name === "string" && recipe.name.trim()
-      ? recipe.name.trim().slice(0, 80)
-      : undefined;
-    return {
-      recipeId,
-      ...(name ? { name } : {}),
-      surfaceMode: recipe.surfaceMode ?? budget.effectiveSurfaceMode,
-      layerCount: recipe.layers.length,
-      palette,
-    };
+  const { recipe, budget } = parsed;
+  if (Array.isArray(recipe.palette)) {
+    pushUniqueHexColors(palette, seen, recipe.palette);
+  } else if (typeof recipe.palette === "string" && Object.hasOwn(NAMED_VFX_PALETTE_SWATCHES, recipe.palette)) {
+    pushUniqueHexColors(palette, seen, NAMED_VFX_PALETTE_SWATCHES[recipe.palette as VfxPaletteId]);
   }
-
-  const rawId = typeof record.id === "string" && record.id.trim() ? record.id.trim() : fallbackId;
-  const rawName = typeof record.name === "string" && record.name.trim()
-    ? record.name.trim().slice(0, 80)
-    : undefined;
-  const rawSurfaceMode =
-    record.surfaceMode === "daylight" || record.surfaceMode === "dark" ? record.surfaceMode : undefined;
-  const rawLayers = Array.isArray(record.layers) ? record.layers : [];
-  if (Array.isArray(record.palette)) {
-    pushUniqueHexColors(palette, seen, record.palette);
-  } else if (typeof record.palette === "string" && Object.hasOwn(NAMED_VFX_PALETTE_SWATCHES, record.palette)) {
-    pushUniqueHexColors(palette, seen, NAMED_VFX_PALETTE_SWATCHES[record.palette as VfxPaletteId]);
+  if (recipe.swatch) {
+    pushUniqueHexColors(palette, seen, recipe.swatch);
   }
-  if (Array.isArray(record.swatch)) {
-    pushUniqueHexColors(palette, seen, record.swatch);
-  }
-  for (const layer of rawLayers) {
+  for (const layer of recipe.layers) {
     if (palette.length >= 6) break;
-    if (layer && typeof layer === "object" && Array.isArray((layer as { grad?: unknown }).grad)) {
-      const stops = (layer as { grad: Array<{ c?: unknown }> }).grad;
+    if ("grad" in layer && Array.isArray(layer.grad)) {
       pushUniqueHexColors(
         palette,
         seen,
-        stops.map((stop) => stop?.c),
+        layer.grad.map((stop) => stop.c),
       );
     }
   }
+  const recipeId = (recipe.id || fallbackId).slice(0, 64);
+  const name = typeof recipe.name === "string" && recipe.name.trim()
+    ? recipe.name.trim().slice(0, 80)
+    : undefined;
   return {
-    recipeId: rawId.slice(0, 64),
-    ...(rawName ? { name: rawName } : {}),
-    ...(rawSurfaceMode ? { surfaceMode: rawSurfaceMode } : {}),
-    layerCount: rawLayers.length,
+    recipeId,
+    ...(name ? { name } : {}),
+    surfaceMode: recipe.surfaceMode ?? budget.effectiveSurfaceMode,
+    layerCount: recipe.layers.length,
     palette,
   };
 }
@@ -778,114 +741,120 @@ export async function readWorkspaceMediaAssetOp(
   rawReq: ReadWorkspaceMediaAssetRequest,
 ): Promise<WorkspaceMediaAssetPreview> {
   const req = ReadWorkspaceMediaAssetRequestSchema.parse(rawReq);
+  if (req.turnToken !== undefined) {
+    const ctx = host.getActiveProject();
+    const lease = ctx && req.mediaRef && ctx.project.projectId === req.projectId &&
+      ctx.projectSessionId === req.projectSessionId
+      ? host.acquireTurnMedia(ctx, req.turnToken, req.relPath, req.mediaRef)
+      : null;
+    if (!lease) throw new Error("这段预览已结束");
+    try {
+      const preview = await readPreviewMedia(req, async (limit) => {
+        if (lease.bytes.length > limit) throw new Error(`File exceeds read limit (${limit} bytes)`);
+        return lease.bytes;
+      }, () => inspectGlbBufferAsync(lease.bytes));
+      if (!lease.isActive()) throw new Error("这段预览已结束");
+      return preview;
+    } catch (error) {
+      if (!lease.isActive()) throw new Error("这段预览已结束");
+      throw error;
+    } finally {
+      lease.release();
+    }
+  }
+  if (req.mediaRef) throw new Error("这段预览已结束");
   const ctx = host.requireProject();
   host.assertNotClosing(ctx);
   host.assertMatchingProjectId(ctx, req.projectId, req.projectSessionId);
-  const turnReadLease = req.turnToken !== undefined
-    ? host.acquireActiveTurnWorkspaceReadLease(ctx, req.turnToken)
-    : null;
-  if (req.turnToken !== undefined && !turnReadLease) {
-    throw new Error("这段预览已结束");
-  }
-  const workspaceDir = turnReadLease ? turnReadLease.workspaceDir : ctx.canonicalWorkspaceDir;
-  try {
-    if (turnReadLease) {
-      const dirStat = await lstat(workspaceDir).catch(() => null);
-      if (!dirStat || !dirStat.isDirectory() || dirStat.isSymbolicLink()) {
-        throw new Error("这段预览已结束");
-      }
-    }
-    const rel = req.relPath;
-    const ext = path.posix.extname(rel).toLowerCase();
-    if (ext === ".glb") {
-      if (req.metadataOnly) {
-        const glb = await inspectGlbInWorkspace(workspaceDir, rel);
-        return { path: rel, kind: "model3d", bytes: glb.fileBytes, glb };
-      }
-      const ops = createRestrictedWorkspaceOps(workspaceDir);
-      let buf: Buffer | null = null;
-      try {
-        buf = await ops.readBytes(rel, {
-          maxFileBytes: req.allowLargeGlb ? MAX_MODEL3D_FILE_BYTES : MAX_GLB_PREVIEW_BYTES,
-        });
-      } catch (err) {
-        if (!(err instanceof Error) || !err.message.startsWith("File exceeds read limit (")) {
-          throw err;
-        }
-      }
-      if (buf !== null) {
-        const glb = await inspectGlbBufferAsync(buf);
-        return {
-          path: rel,
-          kind: "model3d",
-          bytes: buf.byteLength,
-          mimeType: "model/gltf-binary",
-          dataUrl: `data:model/gltf-binary;base64,${buf.toString("base64")}`,
-          glb,
-        };
-      }
-      const glb = await inspectGlbInWorkspace(workspaceDir, rel);
+  const ops = createRestrictedWorkspaceOps(ctx.canonicalWorkspaceDir);
+  return readPreviewMedia(req, (maxFileBytes) => ops.readBytes(req.relPath, { maxFileBytes }),
+    () => inspectGlbInWorkspace(ctx.canonicalWorkspaceDir, req.relPath));
+}
+
+async function readPreviewMedia(
+  req: ReadWorkspaceMediaAssetRequest,
+  readBytes: (limit: number) => Promise<Buffer>,
+  inspectGlb: () => Promise<NonNullable<WorkspaceMediaAssetPreview["glb"]>>,
+): Promise<WorkspaceMediaAssetPreview> {
+  const rel = req.relPath;
+  const ext = path.posix.extname(rel).toLowerCase();
+  if (ext === ".glb") {
+    if (req.metadataOnly) {
+      const glb = await inspectGlb();
       return { path: rel, kind: "model3d", bytes: glb.fileBytes, glb };
     }
-
-    const ops = createRestrictedWorkspaceOps(workspaceDir);
-    if (AUDIO_EXTS.has(ext)) {
-      const buf = await ops.readBytes(rel, { maxFileBytes: MAX_AUDIO_PREVIEW_BYTES });
-      const info = ext === ".flac" || ext === ".m4a" ? probeAudioAsset(buf) : undefined;
-      const valid = ext === ".wav" ? hasWavChunks(buf)
-        : ext === ".ogg" ? hasOggPage(buf)
-          : ext === ".mp3" ? hasMp3Header(buf)
-            : info && AUDIO_ASSET_EXTENSIONS[info.mediaType] === ext;
-      if (!valid) throw new Error(`Invalid ${ext.slice(1).toUpperCase()} audio header in "${rel}"`);
-      const mimeType = inferMediaTypeFromPath(rel);
-      const durationSec = ext === ".wav" ? parseWavDurationSec(buf) : info?.durationSec;
-      return {
-        path: rel,
-        kind: "audio",
-        bytes: buf.byteLength,
-        mimeType,
-        ...(durationSec !== undefined ? { durationSec } : {}),
-        dataUrl: `data:${mimeType};base64,${buf.toString("base64")}`,
-      };
-    }
-
-    if (ext === ".png" || ext === ".jpg" || ext === ".jpeg" || ext === ".webp") {
-      const buf = await ops.readBytes(rel, { maxFileBytes: MAX_IMAGE_PREVIEW_BYTES });
-      const probed = probeImageBytes(buf);
-      return {
-        path: rel,
-        kind: "image",
-        bytes: buf.byteLength,
-        mimeType: probed.mediaType,
-        dataUrl: `data:${probed.mediaType};base64,${buf.toString("base64")}`,
-        width: probed.width,
-        height: probed.height,
-      };
-    }
-
-    if (rel.toLowerCase().endsWith(".vfx.json")) {
-      const buf = await ops.readBytes(rel, { maxFileBytes: VFX_RECIPE_LIMITS.maxJsonBytes });
-      const vfxSummary = summarizeVfxRecipeJson(rel, buf.toString("utf8"));
-      if (!vfxSummary) {
-        throw new Error(`Invalid VFX recipe JSON in "${rel}"`);
+    let buf: Buffer | null = null;
+    try {
+      buf = await readBytes(req.allowLargeGlb ? MAX_MODEL3D_FILE_BYTES : MAX_GLB_PREVIEW_BYTES);
+    } catch (err) {
+      if (!(err instanceof Error) || !err.message.startsWith("File exceeds read limit (")) {
+        throw err;
       }
+    }
+    if (buf !== null) {
+      const glb = await inspectGlbBufferAsync(buf);
       return {
         path: rel,
-        kind: "vfx",
+        kind: "model3d",
         bytes: buf.byteLength,
-        mimeType: "application/json",
-        vfxSummary,
+        mimeType: "model/gltf-binary",
+        dataUrl: `data:model/gltf-binary;base64,${buf.toString("base64")}`,
+        glb,
       };
     }
-    throw new Error(`Unsupported preview asset extension "${ext}" for "${rel}"`);
-  } catch (err) {
-    if (req.turnToken !== undefined && !host.getActiveTurnWorkspace(ctx, req.turnToken)) {
-      throw new Error("这段预览已结束");
-    }
-    throw err;
-  } finally {
-    turnReadLease?.release();
+    const glb = await inspectGlb();
+    return { path: rel, kind: "model3d", bytes: glb.fileBytes, glb };
   }
+
+  if (AUDIO_EXTS.has(ext)) {
+    const buf = await readBytes(MAX_AUDIO_PREVIEW_BYTES);
+    const info = ext === ".flac" || ext === ".m4a" ? probeAudioAsset(buf) : undefined;
+    const valid = ext === ".wav" ? hasWavChunks(buf)
+      : ext === ".ogg" ? hasOggPage(buf)
+        : ext === ".mp3" ? hasMp3Header(buf)
+          : info && AUDIO_ASSET_EXTENSIONS[info.mediaType] === ext;
+    if (!valid) throw new Error(`Invalid ${ext.slice(1).toUpperCase()} audio header in "${rel}"`);
+    const mimeType = inferMediaTypeFromPath(rel);
+    const durationSec = ext === ".wav" ? parseWavDurationSec(buf) : info?.durationSec;
+    return {
+      path: rel,
+      kind: "audio",
+      bytes: buf.byteLength,
+      mimeType,
+      ...(durationSec !== undefined ? { durationSec } : {}),
+      dataUrl: `data:${mimeType};base64,${buf.toString("base64")}`,
+    };
+  }
+
+  if (ext === ".png" || ext === ".jpg" || ext === ".jpeg" || ext === ".webp") {
+    const buf = await readBytes(MAX_IMAGE_PREVIEW_BYTES);
+    const probed = probeImageBytes(buf);
+    return {
+      path: rel,
+      kind: "image",
+      bytes: buf.byteLength,
+      mimeType: probed.mediaType,
+      dataUrl: `data:${probed.mediaType};base64,${buf.toString("base64")}`,
+      width: probed.width,
+      height: probed.height,
+    };
+  }
+
+  if (rel.toLowerCase().endsWith(".vfx.json")) {
+    const buf = await readBytes(VFX_RECIPE_LIMITS.maxJsonBytes);
+    const vfxSummary = summarizeVfxRecipeJson(rel, buf.toString("utf8"));
+    if (!vfxSummary) {
+      throw new Error(`Invalid VFX recipe JSON in "${rel}"`);
+    }
+    return {
+      path: rel,
+      kind: "vfx",
+      bytes: buf.byteLength,
+      mimeType: "application/json",
+      vfxSummary,
+    };
+  }
+  throw new Error(`Unsupported preview asset extension "${ext}" for "${rel}"`);
 }
 
 async function synthesizeTtsOp(

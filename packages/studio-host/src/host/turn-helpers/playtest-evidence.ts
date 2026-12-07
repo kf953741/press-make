@@ -387,7 +387,10 @@ export async function playtestCandidateWorkspaceOp(
         profile.viewports.every(viewport => evidence.assertions.some(
           item => item.id === "boot_no_errors" && item.viewportId === viewport.id && item.passed,
         ))) {
-      retained = params.retainBootedCandidate({ artifact: built, tmpDir: tmpBase, seed: usedSeed, sceneId: usedSceneId });
+      retained = params.retainBootedCandidate({
+        artifact: built, tmpDir: tmpBase, seed: usedSeed, sceneId: usedSceneId,
+        verified: promotable && coveredAllBaseViewports && runner.suiteVersion === policy.expectedSuiteVersion,
+      });
     }
 
     return {

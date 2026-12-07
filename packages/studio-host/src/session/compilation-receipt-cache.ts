@@ -387,15 +387,17 @@ export class CompilationReceiptCache {
   }
 
   async validateAndBuildWithReceipt(engine: EngineAdapter, workspaceDir: string, outDir: string, limits: RunLimits):
-    Promise<{ validation: ValidationReport; artifact?: BuiltArtifact; receipt: CompilationReceipt; cacheHit: boolean }> {
+    Promise<{ validation: ValidationReport; artifact?: BuiltArtifact; receipt: CompilationReceipt; cacheHit: boolean; materializeDurationMs: number }> {
     return this.useCache(async () => {
     this.combinedCalls++;
     const { entry, cacheHit } = await this.compile(engine, workspaceDir, limits);
+    const materializeStarted = performance.now();
     const artifact = entry.cachedArtifact
       ? await this.materializeCachedArtifact(entry.cachedArtifact, outDir, limits.signal) : undefined;
+    const materializeDurationMs = artifact ? Math.round(performance.now() - materializeStarted) : 0;
     if (cacheHit) this.combinedCacheHits++;
     return { validation: structuredClone(entry.receipt.validation), ...(artifact ? { artifact } : {}),
-      receipt: structuredClone(entry.receipt), cacheHit };
+      receipt: structuredClone(entry.receipt), cacheHit, materializeDurationMs };
     });
   }
 

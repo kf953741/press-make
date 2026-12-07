@@ -13,13 +13,13 @@ import {
 import {
   listTrackedSourceFiles,
   probeAudioAsset,
-  sha256FileStreaming,
   sha256Hex,
 } from "@pressmake/protocol/node";
 import {
   copyTrackedWorkspace,
   createRestrictedWorkspaceOps,
-  inspectGlbInWorkspace,
+  hashRegularFileStreamingNoFollow,
+  inspectGlbBufferAsync,
   probeImageBytes,
 } from "@pressmake/core";
 import {
@@ -31,19 +31,18 @@ import {
 } from "../asset-ops.js";
 import {
   MAX_AUDIO_PREVIEW_BYTES,
+  MAX_GLB_PREVIEW_BYTES,
   MAX_IMAGE_PREVIEW_BYTES,
   type BuiltInteractiveCandidate,
   type OpenProjectSession,
   type StudioHostOpsContext,
 } from "../types.js";
+import { LiveGrowthMedia } from "./live-growth-media.js";
 
 export const FAST_LIVE_GROWTH_ENGINES = new Set<string>(["three-3d", "phaser-2d"]);
 export const DEFAULT_LIVE_GROWTH_DEBOUNCE_MS = 500;
-export const DEFAULT_LIVE_GROWTH_POLL_INTERVAL_MS = 1500;
 export const MAX_INLINE_BUBBLE_IMAGE_BYTES = 220 * 1024;
 export const MAX_INLINE_BUBBLE_IMAGE_DATA_URL_CHARS = 320_000;
-export const MAX_INLINE_BUBBLE_AUDIO_BYTES = 384 * 1024;
-export const MAX_INLINE_BUBBLE_AUDIO_DATA_URL_CHARS = 720_000;
 
 const ALWAYS_HASH_MAX_BYTES = 512 * 1024;
 const BGM_FILENAME_RE = /bgm|music|loop|theme/i;
@@ -56,12 +55,13 @@ const AUDIO_BUBBLE_RE = /\.(?:wav|mp3|ogg)$/i;
 const ASSETS_AUDIO_CHANGED_RE = /^assets\/.+\.(?:wav|mp3|ogg|m4a)$/i;
 const GAMEPLAY_SCRIPT_RE = /^src\/.+\.ts$/i;
 const DATA_URL_IMAGE_RE = /^data:(image\/(?:png|jpeg|webp));base64,([A-Za-z0-9+/=\s]+)$/i;
+const WRITE_TOOL_RE = /^(?:write(?:_file)?|edit(?:_file)?|multi_?edit|apply_?patch|file_?change|generate_image|choose_imagegen|pressmake_(?:asset|audio|tuning|update_tuning_config|update_design_constraints|apply_art_recipe))$/i;
+const UNCOORDINATED_WRITE_TOOL_RE = /^(?:bash|shell|exec_command|command_execution|commandExecution)$/i;
 
 export interface ClassifyLiveGrowthInput {
   readonly expectedRevision: number;
   readonly milestoneIndex: number;
   readonly changedFiles: readonly string[];
-  readonly afterPlaytestPass?: boolean;
 }
 
 export interface LiveGrowthClassification {
@@ -78,13 +78,6 @@ export function classifyLiveGrowthChange(
   input: ClassifyLiveGrowthInput,
 ): LiveGrowthClassification {
   const changed = input.changedFiles;
-  if (input.afterPlaytestPass) {
-    return {
-      stageKind: "polish",
-      badgeLabel: "✨ 实机试玩通过 · 可试玩",
-      milestoneLabel: "成品打磨",
-    };
-  }
   if (input.expectedRevision === 0 && input.milestoneIndex === 1) {
     return {
       stageKind: "graybox",
@@ -96,21 +89,21 @@ export function classifyLiveGrowthChange(
     return {
       stageKind: "model3d",
       badgeLabel: "✨ 新 3D 模型已生成 · 可查看",
-      milestoneLabel: "换上3D角色",
+      milestoneLabel: "3D 模型",
     };
   }
   if (changed.some((rel) => ASSETS_IMAGE_CHANGED_RE.test(rel))) {
     return {
       stageKind: "model3d",
       badgeLabel: "✨ 新贴图已生成 · 可查看",
-      milestoneLabel: "换上美术素材",
+      milestoneLabel: "美术素材",
     };
   }
   if (changed.some((rel) => VFX_RECIPE_RE.test(rel))) {
     return {
       stageKind: "vfx_audio",
       badgeLabel: "✨ 新特效已生成 · 可查看",
-      milestoneLabel: "接入技能特效",
+      milestoneLabel: "特效配方",
     };
   }
   const audioPaths = changed.filter((rel) => ASSETS_AUDIO_CHANGED_RE.test(rel));
@@ -118,7 +111,7 @@ export function classifyLiveGrowthChange(
     return {
       stageKind: "vfx_audio",
       badgeLabel: "✨ 音频已生成 · 可试听",
-      milestoneLabel: "接入特效音效",
+      milestoneLabel: "音频素材",
     };
   }
   if (
@@ -187,8 +180,8 @@ async function captureWorkspaceSnapshot(
   for (const rel of relFiles) {
     signal?.throwIfAborted();
     const full = path.join(workspaceDir, rel);
-    const st = await lstat(full, { bigint: true }).catch(() => null);
-    if (!st || !st.isFile() || st.isSymbolicLink()) continue;
+    const st = await lstat(full, { bigint: true });
+    if (!st.isFile() || st.isSymbolicLink()) throw new Error(`Tracked file changed while scanning: ${rel}`);
 
     const prev = previous?.get(rel);
     const sizeNum = Number(st.size);
@@ -203,8 +196,12 @@ async function captureWorkspaceSnapshot(
     ) {
       digestHex = prev.sha256Hex;
     } else {
-      const hashed = await sha256FileStreaming(full, signal).catch(() => null);
-      if (!hashed) continue;
+      const hashed = await hashRegularFileStreamingNoFollow(full, signal);
+      const after = await lstat(full, { bigint: true });
+      if (after.dev !== st.dev || after.ino !== st.ino || after.size !== st.size ||
+          after.mtimeNs !== st.mtimeNs || after.ctimeNs !== st.ctimeNs) {
+        throw new Error(`Tracked file changed while scanning: ${rel}`);
+      }
       digestHex = hashed.sha256Hex;
     }
 
@@ -250,11 +247,11 @@ export interface LiveGrowthWatcherOptions {
   readonly attemptId: string;
   readonly expectedRevision: number;
   readonly turnToken?: string;
+  readonly baseSync?: { readonly casVersion: number; readonly workerEpoch: number };
   readonly prepareSnapshot?: (workspaceDir: string) => Promise<void>;
-  readonly retainCandidate?: (candidate: BuiltInteractiveCandidate) => string | null;
+  readonly beginCandidate?: () => (candidate: BuiltInteractiveCandidate) => string | null;
   readonly signal?: AbortSignal;
   readonly debounceMs?: number;
-  readonly pollIntervalMs?: number;
   readonly milestoneCounter?: { value: number };
   readonly lastGoodDigestRef?: { value: string | null };
 }
@@ -280,17 +277,19 @@ export interface PlaytestScreenshotBubbleInput {
  *   and playtest screenshots without bloating IPC or mutating `attemptWork` / `canonicalWorkspaceDir`.
  */
 export class LiveGrowthWatcher {
+  readonly media: LiveGrowthMedia;
   private readonly host: StudioHostOpsContext;
   private readonly ctx: OpenProjectSession;
   private readonly workspaceDir: string;
   private readonly attemptId: string;
   private readonly expectedRevision: number;
   private readonly turnToken?: string;
+  private readonly baseSync: LiveGrowthWatcherOptions["baseSync"];
   private readonly prepareSnapshot?: (workspaceDir: string) => Promise<void>;
-  private readonly retainCandidate?: (candidate: BuiltInteractiveCandidate) => string | null;
-  private readonly signal?: AbortSignal;
+  private readonly beginCandidate?: LiveGrowthWatcherOptions["beginCandidate"];
+  private readonly lifetime = new AbortController();
+  private readonly signal: AbortSignal;
   private readonly debounceMs: number;
-  private readonly pollIntervalMs: number;
   private readonly autoProbeEnabled: boolean;
   private readonly milestoneCounter: { value: number };
   private readonly lastGoodDigestRef: { value: string | null };
@@ -300,43 +299,38 @@ export class LiveGrowthWatcher {
   private lastGoodFiles = new Map<string, WorkspaceFileFinger>();
   private lastProbedDigest = "";
   private readonly emittedAssetHashes = new Map<string, string>();
+  private readonly emittedMediaContent = new Set<string>();
   private readonly emittedScreenshotDigests = new Set<string>();
 
-  private pendingPlaytestPass = false;
   private started = false;
-  private stopped = false;
-  private fenced = false;
-
+  private writeGeneration = 0;
+  private uncoordinatedWrites = false;
+  private readonly writeCalls = new Set<string>();
+  private foregroundVerifications = 0;
   private debounceTimer: ReturnType<typeof setTimeout> | null = null;
-  private pollTimer: ReturnType<typeof setInterval> | null = null;
-  private scanPromise: Promise<void> | null = null;
-  private scanQueued = false;
-  private inFlightProbe: {
-    controller: AbortController;
-    promise: Promise<void>;
-    fingerprint: string;
-  } | null = null;
-  private pendingRescanAfterProbe = false;
+  private inFlight: { controller: AbortController; done: Promise<void> } | null = null;
+  private checkpointQueued = false;
 
   constructor(options: LiveGrowthWatcherOptions) {
     this.host = options.host;
     this.ctx = options.ctx;
     this.workspaceDir = options.workspaceDir;
     this.attemptId = options.attemptId;
+    this.media = new LiveGrowthMedia(options.attemptId);
     this.expectedRevision = options.expectedRevision;
+    this.baseSync = options.baseSync;
     if (options.turnToken !== undefined) this.turnToken = options.turnToken;
     if (options.prepareSnapshot) this.prepareSnapshot = options.prepareSnapshot;
-    if (options.retainCandidate) this.retainCandidate = options.retainCandidate;
-    if (options.signal) this.signal = options.signal;
+    if (options.beginCandidate) this.beginCandidate = options.beginCandidate;
+    this.signal = options.signal ? AbortSignal.any([options.signal, this.lifetime.signal]) : this.lifetime.signal;
     this.debounceMs = Math.max(0, options.debounceMs ?? DEFAULT_LIVE_GROWTH_DEBOUNCE_MS);
-    this.pollIntervalMs = Math.max(0, options.pollIntervalMs ?? DEFAULT_LIVE_GROWTH_POLL_INTERVAL_MS);
     this.autoProbeEnabled = FAST_LIVE_GROWTH_ENGINES.has(options.ctx.project.engineId);
     this.milestoneCounter = options.milestoneCounter ?? { value: 0 };
     this.lastGoodDigestRef = options.lastGoodDigestRef ?? { value: null };
   }
 
   async start(): Promise<void> {
-    if (this.started || this.stopped || this.signal?.aborted) return;
+    if (this.started || this.signal.aborted) return;
     this.started = true;
     try {
       const baseline = await captureWorkspaceSnapshot(this.workspaceDir, null, this.signal);
@@ -351,36 +345,40 @@ export class LiveGrowthWatcher {
       // Never block or fail a turn if initial baseline capture hits an abort or transient error.
     }
 
-    if (!this.stopped && !this.signal?.aborted && this.pollIntervalMs > 0) {
-      this.pollTimer = setInterval(() => {
-        if (this.stopped || this.signal?.aborted) return;
-        this.notifyWorkspaceActivity();
-      }, this.pollIntervalMs);
-      this.pollTimer.unref?.();
-    }
   }
 
   handleRuntimeEvent(event: RuntimeEvent): void {
-    if (this.stopped || this.signal?.aborted) return;
-    if (event.type === "tool_finished" || event.type === "asset_generated") {
-      this.notifyWorkspaceActivity();
+    if (!this.started || this.signal.aborted || event.attemptId !== this.attemptId) return;
+    if (event.type === "tool_started") {
+      const uncoordinated = UNCOORDINATED_WRITE_TOOL_RE.test(event.toolName);
+      if (uncoordinated || WRITE_TOOL_RE.test(event.toolName)) {
+        this.uncoordinatedWrites ||= uncoordinated;
+        this.writeCalls.add(event.callId);
+        this.invalidateProbe();
+      }
+    } else if (event.type === "tool_finished") {
+      const tracked = this.writeCalls.delete(event.callId);
+      const uncoordinated = UNCOORDINATED_WRITE_TOOL_RE.test(event.toolName);
+      this.uncoordinatedWrites ||= uncoordinated;
+      if (tracked || uncoordinated || (event.ok && WRITE_TOOL_RE.test(event.toolName))) {
+        this.invalidateProbe();
+        this.checkpointQueued = true;
+        this.scheduleCheckpoint();
+      }
+    } else if (event.type === "asset_generated") {
+      this.checkpointQueued = true;
+      this.scheduleCheckpoint();
     }
   }
 
-  notifyWorkspaceActivity(): void {
-    if (!this.started || this.stopped || this.signal?.aborted) return;
-    if (this.scanPromise) {
-      this.scanQueued = true;
-      return;
-    }
-    this.scanPromise = this.runScanLoop().finally(() => {
-      this.scanPromise = null;
-    });
-  }
-
-  markPlaytestPassed(): void {
-    if (!this.isStillActiveContext()) return;
-    this.pendingPlaytestPass = true;
+  prioritizeVerification(): () => void {
+    this.foregroundVerifications += 1;
+    if (this.inFlight) this.checkpointQueued = true;
+    this.invalidateProbe();
+    return () => {
+      this.foregroundVerifications -= 1;
+      this.scheduleCheckpoint();
+    };
   }
 
   recordPlaytestScreenshots(input: PlaytestScreenshotBubbleInput): void {
@@ -431,42 +429,39 @@ export class LiveGrowthWatcher {
   }
 
   fence(): void {
-    this.fenced = true;
-    this.stopped = true;
-    this.scanQueued = false;
-    this.pendingRescanAfterProbe = false;
+    this.media.fence();
+    this.lifetime.abort();
+    this.checkpointQueued = false;
+    this.invalidateProbe();
+  }
+
+  private invalidateProbe(): void {
+    this.writeGeneration += 1;
     if (this.debounceTimer !== null) {
       clearTimeout(this.debounceTimer);
       this.debounceTimer = null;
     }
-    if (this.pollTimer !== null) {
-      clearInterval(this.pollTimer);
-      this.pollTimer = null;
-    }
-    const probe = this.inFlightProbe;
-    if (probe && !probe.controller.signal.aborted) {
-      probe.controller.abort(Object.assign(new Error("LiveGrowthWatcher fenced"), { name: "AbortError" }));
-    }
+    this.inFlight?.controller.abort();
   }
 
   async stop(): Promise<void> {
     this.fence();
-    const probe = this.inFlightProbe;
-    await Promise.allSettled([
-      ...(this.scanPromise ? [this.scanPromise] : []),
-      ...(probe ? [probe.promise] : []),
-    ]);
+    await Promise.allSettled([this.inFlight?.done, this.media.close()]);
   }
 
   private isStillActiveContext(): boolean {
-    if (this.fenced || this.stopped || this.signal?.aborted) return false;
+    if (this.signal.aborted) return false;
     if (typeof this.host.getActiveProject === "function") {
       if (this.host.getActiveProject() !== this.ctx) return false;
     }
     if (this.host.closingProjects?.has(this.ctx)) return false;
+    if (this.baseSync) {
+      const latest = this.ctx.ledger.getProjectSyncState(this.ctx.project.projectId);
+      if (!latest || latest.casVersion !== this.baseSync.casVersion || latest.workerEpoch !== this.baseSync.workerEpoch) return false;
+    }
     if (typeof this.host.getActiveTurnCtx === "function") {
       const activeTurn = this.host.getActiveTurnCtx();
-      if (!activeTurn) return false;
+      if (!activeTurn || activeTurn.state.attemptId !== this.attemptId) return false;
       if (activeTurn.abortController.signal.aborted || activeTurn.state.sqlCommitted) return false;
       if (this.turnToken !== undefined && activeTurn.turnToken !== this.turnToken) return false;
       const phase = activeTurn.state.phase;
@@ -480,109 +475,48 @@ export class LiveGrowthWatcher {
     this.host.emit(event, this.attemptId, this.turnToken);
   }
 
-  private async runScanLoop(): Promise<void> {
-    do {
-      this.scanQueued = false;
-      if (this.stopped || this.signal?.aborted) return;
-      try {
-        const snapshot = await captureWorkspaceSnapshot(
-          this.workspaceDir,
-          this.lastObservedFiles,
-          this.signal,
-        );
-        if (this.stopped || this.signal?.aborted) return;
-        this.lastObservedFiles = new Map(snapshot.files);
-
-        await this.extractAndEmitAssetBubbles(snapshot.files);
-        if (this.stopped || this.signal?.aborted) return;
-
-        if (!this.autoProbeEnabled) continue;
-
-        const differsFromProbed = snapshot.digest !== this.lastProbedDigest;
-        const differsFromUnchangedBaseline =
-          this.milestoneCounter.value > 0 || snapshot.digest !== this.baselineDigest;
-        if (!differsFromProbed || !differsFromUnchangedBaseline) continue;
-
-        if (this.inFlightProbe && this.inFlightProbe.fingerprint !== snapshot.digest) {
-          this.pendingRescanAfterProbe = true;
-          if (!this.inFlightProbe.controller.signal.aborted) {
-            this.inFlightProbe.controller.abort(
-              Object.assign(new Error("Superseded by newer workspace edit"), { name: "AbortError" }),
-            );
-          }
-        }
-        this.scheduleDebouncedProbe();
-      } catch {
-        // Never allow live-growth background inspection to disrupt an active turn.
-      }
-    } while (this.scanQueued && !this.stopped && !this.signal?.aborted);
-  }
-
-  private scheduleDebouncedProbe(): void {
-    if (this.stopped || this.signal?.aborted || !this.autoProbeEnabled) return;
-    if (this.debounceTimer !== null) {
-      clearTimeout(this.debounceTimer);
-    }
+  private scheduleCheckpoint(): void {
+    if (!this.checkpointQueued || this.signal.aborted || this.inFlight || this.writeCalls.size ||
+        this.foregroundVerifications || this.debounceTimer !== null) return;
     this.debounceTimer = setTimeout(() => {
       this.debounceTimer = null;
-      void this.triggerProbe();
+      this.checkpointQueued = false;
+      const controller = new AbortController();
+      const signal = AbortSignal.any([this.signal, controller.signal]);
+      const done = this.runCheckpoint(signal).catch(() => {
+        // Unstable files stay out of the preview until the next write checkpoint.
+      }).finally(() => {
+        this.inFlight = null;
+        this.scheduleCheckpoint();
+      });
+      this.inFlight = { controller, done };
     }, this.debounceMs);
     this.debounceTimer.unref?.();
   }
 
-  private async triggerProbe(): Promise<void> {
-    if (this.stopped || this.signal?.aborted || !this.autoProbeEnabled) return;
-    if (this.inFlightProbe) {
-      this.pendingRescanAfterProbe = true;
-      return;
-    }
-
-    let snapshot: WorkspaceSnapshot;
-    try {
-      snapshot = await captureWorkspaceSnapshot(
-        this.workspaceDir,
-        this.lastObservedFiles,
-        this.signal,
-      );
-    } catch {
-      return;
-    }
-    if (this.stopped || this.signal?.aborted) return;
-    this.lastObservedFiles = new Map(snapshot.files);
-
-    const differsFromProbed = snapshot.digest !== this.lastProbedDigest;
-    const differsFromUnchangedBaseline =
-      this.milestoneCounter.value > 0 || snapshot.digest !== this.baselineDigest;
-    if (!differsFromProbed || !differsFromUnchangedBaseline) return;
-
+  private async runCheckpoint(signal: AbortSignal): Promise<void> {
+    if (!this.isStillActiveContext()) return;
+    const generation = this.writeGeneration;
+    const snapshot = await captureWorkspaceSnapshot(this.workspaceDir, this.lastObservedFiles, signal);
+    signal.throwIfAborted();
+    this.lastObservedFiles = snapshot.files;
+    await this.extractAndEmitAssetBubbles(snapshot.files, signal);
+    signal.throwIfAborted();
+    if (!this.autoProbeEnabled || this.uncoordinatedWrites || !this.baselineDigest ||
+        snapshot.digest === this.lastProbedDigest) return;
     const changedFiles = diffChangedPaths(this.lastGoodFiles, snapshot.files);
-    if (changedFiles.length === 0 && this.milestoneCounter.value === 0) return;
-
-    const controller = new AbortController();
-    const probeSignal = this.signal
-      ? AbortSignal.any([this.signal, controller.signal])
-      : controller.signal;
-
-    const run = this.executeSingleProbe(snapshot, changedFiles, probeSignal);
-    const tracked = { controller, promise: run, fingerprint: snapshot.digest };
-    this.inFlightProbe = tracked;
-    try {
-      await run;
-    } finally {
-      if (this.inFlightProbe === tracked) {
-        this.inFlightProbe = null;
-      }
-      if (this.pendingRescanAfterProbe && !this.stopped && !this.signal?.aborted) {
-        this.pendingRescanAfterProbe = false;
-        this.scheduleDebouncedProbe();
-      }
-    }
+    if (changedFiles.length === 0) return;
+    const retainCandidate = this.beginCandidate?.();
+    if (!retainCandidate) return;
+    await this.executeSingleProbe(snapshot, changedFiles, signal, generation, retainCandidate);
   }
 
   private async executeSingleProbe(
     snapshot: WorkspaceSnapshot,
     changedFiles: readonly string[],
     probeSignal: AbortSignal,
+    generation: number,
+    retainCandidate: (candidate: BuiltInteractiveCandidate) => string | null,
   ): Promise<void> {
     const cappedChangedFiles = changedFiles.slice(0, 12).map((rel) => truncateText(rel, 260));
     this.emitEvent({
@@ -603,6 +537,10 @@ export class LiveGrowthWatcher {
       const workCopy = path.join(tmpBase, "work");
       const outDir = path.join(tmpBase, "out");
       await copyTrackedWorkspace(this.workspaceDir, workCopy, probeSignal);
+      const copiedDigest = await this.ctx.store.computeSourceDigest(workCopy, probeSignal);
+      const afterCopy = await captureWorkspaceSnapshot(this.workspaceDir, snapshot.files, probeSignal);
+      if (copiedDigest !== snapshot.digest || afterCopy.digest !== snapshot.digest ||
+          generation !== this.writeGeneration) return;
       await this.prepareSnapshot?.(workCopy);
       await this.ctx.engine.prepareCandidateWorkspace?.(workCopy);
       probeSignal.throwIfAborted();
@@ -615,6 +553,9 @@ export class LiveGrowthWatcher {
       );
       probeSignal.throwIfAborted();
       if (!this.isStillActiveContext()) return;
+      const latest = await captureWorkspaceSnapshot(this.workspaceDir, afterCopy.files, probeSignal);
+      if (latest.digest !== snapshot.digest || generation !== this.writeGeneration || !this.isStillActiveContext()) return;
+      probeSignal.throwIfAborted();
 
       this.lastProbedDigest = snapshot.digest;
       const buildDurationMs = Math.max(0, Math.round(Date.now() - startedAt));
@@ -632,6 +573,8 @@ export class LiveGrowthWatcher {
       }
 
       const artifact = compiled.artifact;
+      await rm(workCopy, { recursive: true, force: true });
+      probeSignal.throwIfAborted();
       if (artifact.artifactDigestHex === this.lastGoodDigestRef.value) {
         this.lastGoodFiles = new Map(snapshot.files);
         return;
@@ -641,7 +584,7 @@ export class LiveGrowthWatcher {
       const policy = this.ctx.ledger.getProjectPolicy(this.ctx.project.projectId);
       const seed = policy?.profile.defaultSeed;
       const sceneId = policy?.profile.defaultSceneId;
-      const candidateId = this.retainCandidate?.({
+      const candidateId = retainCandidate({
         artifact,
         tmpDir: tmpBase,
         ...(seed !== undefined ? { seed } : {}),
@@ -659,9 +602,7 @@ export class LiveGrowthWatcher {
         expectedRevision: this.expectedRevision,
         milestoneIndex,
         changedFiles,
-        afterPlaytestPass: this.pendingPlaytestPass,
       });
-      this.pendingPlaytestPass = false;
 
       this.emitEvent({
         type: "live_preview_updated",
@@ -673,12 +614,17 @@ export class LiveGrowthWatcher {
         milestoneLabel: classification.milestoneLabel,
         changedFiles: cappedChangedFiles,
         buildDurationMs,
+        ...(compiled.receipt.sourceRev ? { buildTiming: {
+          sourceRev: compiled.receipt.sourceRev,
+          cacheHit: compiled.cacheHit,
+          materializeDurationMs: compiled.materializeDurationMs,
+          ...(!compiled.cacheHit && artifact.bundleDurationMs !== undefined ? { bundleDurationMs: artifact.bundleDurationMs } : {}),
+        } } : {}),
         muteByDefault: true,
         timestamp: new Date().toISOString(),
       });
     } catch {
-      if (probeSignal.aborted || this.stopped || this.signal?.aborted) return;
-      this.lastProbedDigest = snapshot.digest;
+      if (probeSignal.aborted || !this.isStillActiveContext()) return;
       this.emitEvent({
         type: "live_preview_building",
         probeState: "editing_in_progress",
@@ -696,10 +642,11 @@ export class LiveGrowthWatcher {
 
   private async extractAndEmitAssetBubbles(
     files: ReadonlyMap<string, WorkspaceFileFinger>,
+    signal: AbortSignal,
   ): Promise<void> {
     const ops = createRestrictedWorkspaceOps(this.workspaceDir);
     for (const [relPath, finger] of files) {
-      if (this.stopped || this.signal?.aborted) return;
+      signal.throwIfAborted();
       if (this.emittedAssetHashes.get(relPath) === finger.sha256Hex) continue;
 
       const isImage = IMAGE_ASSET_RE.test(relPath);
@@ -707,12 +654,26 @@ export class LiveGrowthWatcher {
       const isVfx = VFX_RECIPE_RE.test(relPath);
       const isAudio = AUDIO_BUBBLE_RE.test(relPath);
       if (!isImage && !isGlb && !isVfx && !isAudio) continue;
+      const contentId = `${path.posix.extname(relPath).toLowerCase()}:${finger.sha256Hex}`;
+      if (this.emittedMediaContent.has(contentId)) continue;
 
       try {
-        const bubble = await this.buildAssetBubble(ops, relPath, { isImage, isGlb, isVfx, isAudio });
+        const limit = isImage ? MAX_IMAGE_PREVIEW_BYTES : isGlb ? MAX_GLB_PREVIEW_BYTES
+          : isVfx ? VFX_RECIPE_LIMITS.maxJsonBytes : MAX_AUDIO_PREVIEW_BYTES;
+        const bytes = await ops.readBytes(relPath, { maxFileBytes: limit, signal });
+        if (sha256Hex(bytes) !== finger.sha256Hex) continue;
+        const bubble = await this.buildAssetBubble(bytes, relPath, { isImage, isGlb, isVfx, isAudio }, signal);
+        signal.throwIfAborted();
         if (!bubble) continue;
+        const mediaRef = this.turnToken ? this.media.retain(relPath, bytes, finger.sha256Hex) : undefined;
+        if (isAudio && !mediaRef) continue;
         this.emittedAssetHashes.set(relPath, finger.sha256Hex);
-        this.emitEvent({ type: "live_growth_bubble", bubble });
+        if (this.emittedMediaContent.size >= 128) {
+          const oldest = this.emittedMediaContent.values().next().value;
+          if (oldest !== undefined) this.emittedMediaContent.delete(oldest);
+        }
+        this.emittedMediaContent.add(contentId);
+        this.emitEvent({ type: "live_growth_bubble", bubble: { ...bubble, ...(mediaRef ? { mediaRef } : {}) } });
       } catch {
         // Ignore transient/incomplete mid-write asset files; next scan retries cleanly once written.
       }
@@ -720,16 +681,16 @@ export class LiveGrowthWatcher {
   }
 
   private async buildAssetBubble(
-    ops: ReturnType<typeof createRestrictedWorkspaceOps>,
+    buf: Buffer,
     relPath: string,
     kindFlags: { isImage: boolean; isGlb: boolean; isVfx: boolean; isAudio: boolean },
+    signal: AbortSignal,
   ): Promise<LiveGrowthBubblePayload | null> {
     const basename = path.posix.basename(relPath);
     const nowIso = new Date().toISOString();
 
     if (kindFlags.isImage) {
-      const buf = await ops.readBytes(relPath, { maxFileBytes: MAX_IMAGE_PREVIEW_BYTES });
-      const probed = probeImageBytes(buf);
+      const probed = probeImageBytes(buf, { stillOnly: true });
       let thumbnailDataUrl: string | undefined;
       if (buf.byteLength <= MAX_INLINE_BUBBLE_IMAGE_BYTES) {
         const candidateUrl = `data:${probed.mediaType};base64,${buf.toString("base64")}`;
@@ -750,7 +711,7 @@ export class LiveGrowthWatcher {
     }
 
     if (kindFlags.isGlb) {
-      const report = await inspectGlbInWorkspace(this.workspaceDir, relPath);
+      const report = await inspectGlbBufferAsync(buf, { signal });
       const triangles = Math.max(0, Math.round(report.triangleCount));
       const meshes = Math.max(0, Math.round(report.meshCount));
       const animations = Math.max(0, Math.round(report.animationCount));
@@ -768,7 +729,6 @@ export class LiveGrowthWatcher {
     }
 
     if (kindFlags.isVfx) {
-      const buf = await ops.readBytes(relPath, { maxFileBytes: VFX_RECIPE_LIMITS.maxJsonBytes });
       const summary = summarizeVfxRecipeJson(relPath, buf.toString("utf8"));
       if (!summary) return null;
       return {
@@ -790,7 +750,6 @@ export class LiveGrowthWatcher {
 
     if (kindFlags.isAudio) {
       const ext = path.posix.extname(relPath).toLowerCase();
-      const buf = await ops.readBytes(relPath, { maxFileBytes: MAX_AUDIO_PREVIEW_BYTES });
       const valid =
         ext === ".wav"
           ? hasWavChunks(buf)
@@ -804,13 +763,6 @@ export class LiveGrowthWatcher {
       const mimeType = ext === ".wav" ? "audio/wav" : ext === ".mp3" ? "audio/mpeg" : "audio/ogg";
       const durationSec = ext === ".wav" ? parseWavDurationSec(buf) : probeAudioAsset(buf)?.durationSec;
       const isMusic = BGM_FILENAME_RE.test(basename);
-      let audioDataUrl: string | undefined;
-      if (buf.byteLength <= MAX_INLINE_BUBBLE_AUDIO_BYTES) {
-        const candidateUrl = `data:${mimeType};base64,${buf.toString("base64")}`;
-        if (candidateUrl.length <= MAX_INLINE_BUBBLE_AUDIO_DATA_URL_CHARS) {
-          audioDataUrl = candidateUrl;
-        }
-      }
       const durationLabel =
         durationSec !== undefined && Number.isFinite(durationSec)
           ? ` · ${durationSec.toFixed(1)}s`
@@ -825,7 +777,6 @@ export class LiveGrowthWatcher {
         ...(durationSec !== undefined && Number.isFinite(durationSec) && durationSec >= 0
           ? { durationSec }
           : {}),
-        ...(audioDataUrl ? { audioDataUrl } : {}),
         timestamp: nowIso,
       };
     }

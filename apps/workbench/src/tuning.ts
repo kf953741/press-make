@@ -505,7 +505,7 @@ export function createTuningPanel(context: TuningPanelContext) {
 
     // Legacy fallback when CreatorSession IPC is not mounted (e.g., partial unit test bridge)
     const preview = stage.getCurrentPreview();
-    if (snap && stage.getBridgeMode() === "connected") {
+    if (snap && !preview?.candidateId && stage.getBridgeMode() === "connected") {
       const res = await stage.bridge.tune({ [key]: value });
       if (res?.tuning && res.appliedKeys.includes(key) && tuningState.draftValues[key] === value &&
           shell.isCurrentWorkspaceRevision(snap) && stage.getCurrentPreview() === preview) {
@@ -525,7 +525,7 @@ export function createTuningPanel(context: TuningPanelContext) {
     syncDraftFromSnapshot();
     renderTuningPanel();
     shell.updateStatusChrome();
-    if (stage.getBridgeMode() === "connected" && projectState.snapshot?.config) {
+    if (!stage.getCurrentPreview()?.candidateId && stage.getBridgeMode() === "connected" && projectState.snapshot?.config) {
       await stage.bridge.tune(projectState.snapshot.config.values);
     }
     shell.showToast("已还原至最近保存的已验证参数");

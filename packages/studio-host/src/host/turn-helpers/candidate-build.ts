@@ -32,7 +32,7 @@ import {
 } from "../types.js";
 
 export async function buildCandidateInspectionOp(
-  ctx: Pick<OpenProjectSession, "engine">,
+  ctx: Pick<OpenProjectSession, "engine" | "store">,
   candidateWorkspaceDir: string,
   tmpBase: string,
   signal?: AbortSignal,
@@ -40,41 +40,51 @@ export async function buildCandidateInspectionOp(
   compilationCache?: CompilationReceiptCache,
 ): Promise<{ artifact: BuiltArtifact; design: DesignConstraints } | { errors: string[] }> {
   const workCopy = path.join(tmpBase, "work");
-  await copyTrackedWorkspace(candidateWorkspaceDir, workCopy, signal);
-  await prepareSnapshot?.(workCopy);
-  await ctx.engine.prepareCandidateWorkspace?.(workCopy);
-  signal?.throwIfAborted();
-  const limits = signal ? { signal } : {};
-  const outDir = path.join(tmpBase, "out");
-  if (compilationCache) {
-    const compiled = await compilationCache.validateAndBuildWithReceipt(
-      ctx.engine,
-      workCopy,
-      outDir,
-      { timeoutMs: 120_000, ...limits },
-    );
-    if (!compiled.validation.ok || !compiled.artifact) {
+  try {
+    const before = await ctx.store.computeSourceDigest(candidateWorkspaceDir, signal);
+    await copyTrackedWorkspace(candidateWorkspaceDir, workCopy, signal);
+    const [copied, after] = await Promise.all([
+      ctx.store.computeSourceDigest(workCopy, signal),
+      ctx.store.computeSourceDigest(candidateWorkspaceDir, signal),
+    ]);
+    if (before !== copied || before !== after) return { errors: ["Workspace changed while preparing the preview snapshot"] };
+    await prepareSnapshot?.(workCopy);
+    await ctx.engine.prepareCandidateWorkspace?.(workCopy);
+    signal?.throwIfAborted();
+    const limits = signal ? { signal } : {};
+    const outDir = path.join(tmpBase, "out");
+    if (compilationCache) {
+      const compiled = await compilationCache.validateAndBuildWithReceipt(
+        ctx.engine,
+        workCopy,
+        outDir,
+        { timeoutMs: 120_000, ...limits },
+      );
+      if (!compiled.validation.ok || !compiled.artifact) {
+        return {
+          errors: compiled.validation.issues
+            .filter((i) => i.severity === "error")
+            .map((i) => `${i.code}: ${i.message}`),
+        };
+      }
       return {
-        errors: compiled.validation.issues
-          .filter((i) => i.severity === "error")
-          .map((i) => `${i.code}: ${i.message}`),
+        design: DesignConstraintsSchema.parse(JSON.parse(await readFile(path.join(workCopy, "design-constraints.json"), "utf8"))),
+        artifact: compiled.artifact,
+      };
+    }
+    const validation = await ctx.engine.validate(workCopy, { timeoutMs: 30_000, ...limits });
+    if (!validation.ok) {
+      return {
+        errors: validation.issues.filter((i) => i.severity === "error").map((i) => `${i.code}: ${i.message}`),
       };
     }
     return {
       design: DesignConstraintsSchema.parse(JSON.parse(await readFile(path.join(workCopy, "design-constraints.json"), "utf8"))),
-      artifact: compiled.artifact,
+      artifact: await ctx.engine.build(workCopy, outDir, { timeoutMs: 120_000, ...limits }),
     };
+  } finally {
+    await rm(workCopy, { recursive: true, force: true }).catch(() => {});
   }
-  const validation = await ctx.engine.validate(workCopy, { timeoutMs: 30_000, ...limits });
-  if (!validation.ok) {
-    return {
-      errors: validation.issues.filter((i) => i.severity === "error").map((i) => `${i.code}: ${i.message}`),
-    };
-  }
-  return {
-    design: DesignConstraintsSchema.parse(JSON.parse(await readFile(path.join(workCopy, "design-constraints.json"), "utf8"))),
-    artifact: await ctx.engine.build(workCopy, outDir, { timeoutMs: 120_000, ...limits }),
-  };
 }
 
 export async function simulateCandidateWorkspaceOp(

@@ -1,14 +1,9 @@
-import {
-  RevisionEvidenceCache,
-  auditedActionEvidenceFrames,
-  selectPlayableEvidenceFrames,
-} from "../evidence.js";
 import type {
   PreviewSessionInfo,
-  RevisionEvidenceResponse,
   SequencedStudioEvent,
   StudioProjectSnapshot,
 } from "../types.js";
+import type { LiveGrowthMediaRef } from "@pressmake/protocol";
 import {
   LiveGrowthOverlay,
   type AuditionAudioHandle,
@@ -17,11 +12,11 @@ import {
   LiveGrowthStateStore,
   shouldDeferLiveAutoSwap,
   type LiveGrowthBubbleItem,
+  type PendingLiveCandidate,
 } from "./live-growth-state.js";
 import { MilestoneTimelineView } from "./milestone-timeline.js";
 import {
   isSafeAudioDataUrl,
-  isSafeImageDataUrl,
   parseLiveGrowthEvent,
   type LiveGrowthController,
 } from "./types.js";
@@ -35,6 +30,8 @@ export interface LiveGrowthMountCandidateOptions {
   captureFreeze: boolean;
   muted: boolean;
   isLiveGrowth: true;
+  canSwap: () => boolean;
+  signal: AbortSignal;
 }
 
 export interface LiveGrowthControllerDeps {
@@ -51,58 +48,34 @@ export interface LiveGrowthControllerDeps {
   isAbComparing?: () => boolean;
   isTuningActive?: () => boolean;
   isPickModeActive?: () => boolean;
-  isWriteRunning: () => boolean;
   isProjectSwitching: () => boolean;
   setPreviewMuted: (muted: boolean) => boolean | void;
+  isPreviewMuted?: () => boolean;
   onMountLiveCandidate: (
     candidateId: string,
     opts: LiveGrowthMountCandidateOptions,
   ) => Promise<PreviewSessionInfo | null | void>;
-  onMountRevision: (revision: number, snap: StudioProjectSnapshot) => Promise<void> | void;
-  onStartAbCompare: (revA: number, revB: number) => Promise<void> | void;
-  onRollbackToRevision: (revision: number, snap: StudioProjectSnapshot) => Promise<void> | void;
   onCaptureThumbnail?: () => Promise<string | undefined>;
   readWorkspaceMediaAsset?: (req: {
     projectId: string;
     projectSessionId: string;
     relPath: string;
     turnToken?: string;
+    mediaRef?: LiveGrowthMediaRef;
   }) => Promise<{ dataUrl?: string }>;
-  getRevisionEvidence?: (req: {
-    projectId: string;
-    projectSessionId: string;
-    revision: number;
-  }) => Promise<RevisionEvidenceResponse>;
   onChromeUpdated?: () => void;
   createAudio?: (src: string) => AuditionAudioHandle;
   captureThumbnailDelayMs?: number;
 }
 
-function pickBestRevisionThumbnail(payload: RevisionEvidenceResponse | null | undefined): string | null {
-  if (!payload) return null;
-  const audited = auditedActionEvidenceFrames(payload);
-  for (const frame of audited) {
-    if (isSafeImageDataUrl(frame.dataUrl)) return frame.dataUrl.trim();
-  }
-  const playable = selectPlayableEvidenceFrames(payload.frames);
-  for (const frame of playable) {
-    if (isSafeImageDataUrl(frame.dataUrl)) return frame.dataUrl.trim();
-  }
-  for (const frame of payload.frames) {
-    if (isSafeImageDataUrl(frame.dataUrl)) return frame.dataUrl.trim();
-  }
-  return null;
-}
-
 export function createLiveGrowthController(deps: LiveGrowthControllerDeps): LiveGrowthController {
   const store = new LiveGrowthStateStore();
   let mountSeq = 0;
+  let inFlightMount: AbortController | null = null;
+  let applyWhenUnlocked = false;
+  let auditionPreview: { preview: PreviewSessionInfo; muted: boolean } | null = null;
   let captureTimer: ReturnType<typeof setTimeout> | null = null;
   let disposed = false;
-
-  const evidenceCache = new RevisionEvidenceCache(() => {
-    // Cache evictions do not need to clear already-rendered small strip thumbnails.
-  });
 
   const clearCaptureTimer = () => {
     if (captureTimer !== null) {
@@ -114,20 +87,24 @@ export function createLiveGrowthController(deps: LiveGrowthControllerDeps): Live
   const resolveBubbleAudioUrl = async (item: LiveGrowthBubbleItem): Promise<string | null> => {
     if (isSafeAudioDataUrl(item.resolvedAudioDataUrl)) return item.resolvedAudioDataUrl.trim();
     if (isSafeAudioDataUrl(item.payload.audioDataUrl)) return item.payload.audioDataUrl.trim();
-    const relPath = item.payload.relPath;
+    const { relPath, mediaRef } = item.payload;
     const snap = deps.getSnapshot();
-    if (!relPath || !snap || !deps.readWorkspaceMediaAsset) return null;
-    const turnToken = item.turnToken ?? deps.getActiveTurnToken() ?? undefined;
+    const turnToken = item.turnToken;
+    if (!relPath || !mediaRef || !snap || !deps.readWorkspaceMediaAsset ||
+        !turnToken || turnToken !== store.getSnapshot().activeTurnToken ||
+        turnToken !== deps.getActiveTurnToken() || snap.projectSessionId !== store.getSnapshot().projectSessionId) return null;
     const res = await deps.readWorkspaceMediaAsset({
       projectId: snap.project.projectId,
       projectSessionId: snap.projectSessionId,
       relPath,
-      ...(turnToken ? { turnToken } : {}),
+      turnToken,
+      mediaRef,
     });
     return isSafeAudioDataUrl(res?.dataUrl) ? res.dataUrl.trim() : null;
   };
 
   const shouldDeferAutoSwap = (): boolean => {
+    if (deps.isProjectSwitching() || inFlightMount) return true;
     const doc = typeof document !== "undefined" ? document : undefined;
     const activeTab = deps.getActiveTab?.();
     const stageFrame = deps.getStageFrame?.();
@@ -144,14 +121,36 @@ export function createLiveGrowthController(deps: LiveGrowthControllerDeps): Live
     });
   };
 
+  const canManuallySwap = (): boolean => {
+    const activeTab = deps.getActiveTab?.();
+    return !deps.isProjectSwitching() && (!activeTab || activeTab === "game") &&
+      !deps.isAnnotatorOpen?.() && !deps.isStageRecording?.() && !deps.isAbComparing?.() && !deps.isPickModeActive?.();
+  };
+
+  const cancelMount = (): void => {
+    mountSeq += 1;
+    applyWhenUnlocked = false;
+    inFlightMount?.abort();
+    inFlightMount = null;
+    clearCaptureTimer();
+  };
+
   const applyPendingCandidate = (): boolean => {
-    if (disposed) return false;
+    if (disposed || !canManuallySwap()) return false;
+    if (inFlightMount) {
+      if (!store.getSnapshot().pendingCandidate) return false;
+      applyWhenUnlocked = true;
+      inFlightMount.abort();
+      return true;
+    }
     const pending = store.consumePendingCandidate();
     if (!pending) return false;
     overlay.renderHud();
     triggerCandidateMount(pending.candidateId, {
       muted: store.isAutoMuted(),
       needsThumbnailCapture: pending.needsThumbnailCapture,
+      manual: true,
+      retry: pending,
       ...(pending.artifactDigestHex ? { artifactDigestHex: pending.artifactDigestHex } : {}),
     });
     return true;
@@ -163,20 +162,48 @@ export function createLiveGrowthController(deps: LiveGrowthControllerDeps): Live
     store,
     onToggleMute: () => {
       const nextMuted = store.toggleAutoMuted();
-      deps.setPreviewMuted(nextMuted);
+      if (!auditionPreview && store.isLiveGrowthDraftActive(deps.getMountedPreview())) deps.setPreviewMuted(nextMuted);
       overlay.renderHud();
     },
     onApplyPendingCandidate: () => {
       applyPendingCandidate();
     },
     resolveBubbleAudioUrl,
+    onAuditionChange: (playing) => {
+      if (playing) {
+        const preview = deps.getMountedPreview();
+        if (preview && deps.isPreviewMuted) {
+          auditionPreview = { preview, muted: deps.isPreviewMuted() };
+          deps.setPreviewMuted(true);
+        }
+      } else if (auditionPreview) {
+        const { preview, muted } = auditionPreview;
+        auditionPreview = null;
+        if (deps.getMountedPreview() === preview) {
+          deps.setPreviewMuted(store.isLiveGrowthDraftActive(preview) ? store.isAutoMuted() : muted);
+        }
+      }
+    },
     ...(deps.createAudio ? { createAudio: deps.createAudio } : {}),
   });
 
   const triggerCandidateMount = (
     candidateId: string,
-    opts: { muted: boolean; needsThumbnailCapture: boolean; artifactDigestHex?: string },
+    opts: { muted: boolean; needsThumbnailCapture: boolean; artifactDigestHex?: string; manual?: boolean; retry?: PendingLiveCandidate },
   ): void => {
+    if (inFlightMount || !store.getSnapshot().turnActive) return;
+    const canSwap = opts.manual ? canManuallySwap : () => !shouldDeferAutoSwap();
+    if (!canSwap()) return;
+    overlay.stopAudio();
+    const cancellation = new AbortController();
+    const canSwapCurrent = () => {
+      if (inFlightMount !== cancellation || cancellation.signal.aborted || !canManuallySwap()) return false;
+      if (opts.manual) return true;
+      const doc = typeof document !== "undefined" ? document : undefined;
+      return !deps.getMountedPreview() && !deps.isTuningActive?.() && !doc?.pointerLockElement &&
+        (!deps.getStageFrame || doc?.activeElement !== deps.getStageFrame());
+    };
+    inFlightMount = cancellation;
     const reqSeq = ++mountSeq;
     const sessionId = deps.getSnapshot()?.projectSessionId ?? store.getSnapshot().projectSessionId;
     clearCaptureTimer();
@@ -185,13 +212,16 @@ export function createLiveGrowthController(deps: LiveGrowthControllerDeps): Live
         captureFreeze: true,
         muted: opts.muted,
         isLiveGrowth: true,
+        canSwap: canSwapCurrent,
+        signal: cancellation.signal,
       }),
     )
       .then((mountedPreview) => {
         if (disposed || reqSeq !== mountSeq) return;
         const currentSession = deps.getSnapshot()?.projectSessionId ?? store.getSnapshot().projectSessionId;
         if (sessionId && currentSession !== sessionId) return;
-        if (mountedPreview === null) return;
+        if (!mountedPreview || deps.getMountedPreview() !== mountedPreview || mountedPreview.candidateId !== candidateId ||
+            (opts.artifactDigestHex && mountedPreview.artifactDigestHex !== opts.artifactDigestHex)) return;
 
         store.setCandidateMounted(candidateId);
         overlay.renderHud();
@@ -203,32 +233,14 @@ export function createLiveGrowthController(deps: LiveGrowthControllerDeps): Live
           const runCapture = () => {
             captureTimer = null;
             if (disposed || reqSeq !== mountSeq) return;
-            const liveMounted = deps.getMountedPreview();
-            if (
-              liveMounted &&
-              ((liveMounted.candidateId && liveMounted.candidateId !== candidateId) ||
-                (opts.artifactDigestHex &&
-                  liveMounted.artifactDigestHex &&
-                  liveMounted.artifactDigestHex !== opts.artifactDigestHex))
-            ) {
-              return;
-            }
+            if (deps.getMountedPreview() !== mountedPreview) return;
             void deps
               .onCaptureThumbnail?.()
               .then((thumb) => {
                 if (disposed || reqSeq !== mountSeq || !thumb) return;
                 const liveSession = deps.getSnapshot()?.projectSessionId ?? store.getSnapshot().projectSessionId;
                 if (sessionId && liveSession !== sessionId) return;
-                const postMounted = deps.getMountedPreview();
-                if (
-                  postMounted &&
-                  ((postMounted.candidateId && postMounted.candidateId !== candidateId) ||
-                    (opts.artifactDigestHex &&
-                      postMounted.artifactDigestHex &&
-                      postMounted.artifactDigestHex !== opts.artifactDigestHex))
-                ) {
-                  return;
-                }
+                if (deps.getMountedPreview() !== mountedPreview) return;
                 if (store.setCandidateThumbnail(candidateId, thumb)) {
                   timeline.render();
                 }
@@ -246,66 +258,39 @@ export function createLiveGrowthController(deps: LiveGrowthControllerDeps): Live
       })
       .catch(() => {
         // Keep last-known-good build visible with zero error popups.
-      });
-  };
-
-  const requestRevisionThumbnail = (revision: number): void => {
-    const snap = deps.getSnapshot();
-    const getEvidence = deps.getRevisionEvidence;
-    if (!snap || !getEvidence) return;
-    const sessionId = snap.projectSessionId;
-    const projectId = snap.project.projectId;
-    const existing = store.getRevisionThumbnail(sessionId, revision);
-    if (existing) return;
-
-    void evidenceCache
-      .load(sessionId, revision, () => getEvidence({ projectId, projectSessionId: sessionId, revision }))
-      .then((payload) => {
-        if (disposed) return;
-        const currentSnap = deps.getSnapshot();
-        if (!currentSnap || currentSnap.projectSessionId !== sessionId) return;
-        const thumb = pickBestRevisionThumbnail(payload);
-        if (thumb && store.setRevisionThumbnail(sessionId, revision, thumb)) {
-          timeline.render();
-        }
       })
-      .catch(() => {
-        // Ignore missing or unavailable evidence frames quietly.
+      .finally(() => {
+        if (inFlightMount === cancellation) inFlightMount = null;
+        if (disposed || reqSeq !== mountSeq) return;
+        if (applyWhenUnlocked) {
+          applyWhenUnlocked = false;
+          applyPendingCandidate();
+          return;
+        }
+        if (deps.getMountedPreview()?.candidateId === candidateId) return;
+        const entry = store.getSnapshot().inTurnMilestones.find((item) => item.candidateId === candidateId);
+        if (!entry?.turnToken) return;
+        store.offerPendingCandidate(opts.retry ?? {
+          candidateId, artifactDigestHex: entry.artifactDigestHex, milestoneIndex: entry.order,
+          milestoneLabel: entry.label, badgeLabel: entry.detail ?? entry.label,
+          turnToken: entry.turnToken, needsThumbnailCapture: opts.needsThumbnailCapture,
+        });
+        overlay.renderHud();
       });
   };
 
   const timeline = new MilestoneTimelineView({
     container: deps.timelineContainer,
     store,
-    isWriteRunning: deps.isWriteRunning,
-    isProjectSwitching: deps.isProjectSwitching,
-    getCurrentHeadRevision: () => deps.getSnapshot()?.pointers.previewRev ?? null,
-    canCompareRevisions: () => {
-      const snap = deps.getSnapshot();
-      return Boolean(snap && snap.revisions.length >= 2);
-    },
     onSelectLiveCandidate: (candidateId) => {
       const entry = store.getSnapshot().inTurnMilestones.find((m) => m.candidateId === candidateId);
       triggerCandidateMount(candidateId, {
         muted: store.isAutoMuted(),
+        manual: true,
         needsThumbnailCapture: !entry?.thumbnailDataUrl,
         ...(entry?.artifactDigestHex ? { artifactDigestHex: entry.artifactDigestHex } : {}),
       });
     },
-    onMountRevision: (revision) => {
-      const snap = deps.getSnapshot();
-      if (!snap) return;
-      void deps.onMountRevision(revision, snap);
-    },
-    onStartAbCompare: (revA, revB) => {
-      void deps.onStartAbCompare(revA, revB);
-    },
-    onRollbackToRevision: (revision) => {
-      const snap = deps.getSnapshot();
-      if (!snap) return;
-      void deps.onRollbackToRevision(revision, snap);
-    },
-    onRequestRevisionThumbnail: requestRevisionThumbnail,
   });
 
   function renderAll(): void {
@@ -317,7 +302,7 @@ export function createLiveGrowthController(deps: LiveGrowthControllerDeps): Live
   return {
     beginTurn(turnToken, projectSessionId) {
       if (disposed) return;
-      clearCaptureTimer();
+      cancelMount();
       overlay.stopAudio();
       timeline.closePopover();
       store.beginTurn(turnToken, projectSessionId);
@@ -331,15 +316,19 @@ export function createLiveGrowthController(deps: LiveGrowthControllerDeps): Live
       if (!parsed) return false;
 
       const activeTurnToken = deps.getActiveTurnToken();
-      if (seqEv.turnToken && activeTurnToken && seqEv.turnToken !== activeTurnToken) {
+      const current = store.getSnapshot();
+      if (!current.turnActive || !activeTurnToken || seqEv.turnToken !== activeTurnToken ||
+          seqEv.turnToken !== current.activeTurnToken || seqEv.projectSessionId !== current.projectSessionId) {
         return true;
       }
 
       const deferAutoSwap = parsed.type === "live_preview_updated" ? shouldDeferAutoSwap() : false;
+      const mounted = deps.getMountedPreview();
       const result = store.handleEvent(parsed, {
         projectSessionId: seqEv.projectSessionId,
         ...(seqEv.turnToken ? { turnToken: seqEv.turnToken } : {}),
         deferAutoSwap,
+        alreadyMounted: parsed.type === "live_preview_updated" && mounted?.artifactDigestHex === parsed.artifactDigestHex,
       });
       if (!result.handled) return true;
 
@@ -360,10 +349,12 @@ export function createLiveGrowthController(deps: LiveGrowthControllerDeps): Live
       candidateId: string,
       artifactDigestHex?: string,
       turnToken?: string,
+      verified?: boolean,
     ): boolean {
       if (disposed || !candidateId) return false;
       const activeTurnToken = deps.getActiveTurnToken();
-      if (turnToken && activeTurnToken && turnToken !== activeTurnToken) {
+      const current = store.getSnapshot();
+      if (!current.turnActive || !activeTurnToken || turnToken !== activeTurnToken || turnToken !== current.activeTurnToken) {
         return false;
       }
       const mounted = deps.getMountedPreview();
@@ -376,7 +367,8 @@ export function createLiveGrowthController(deps: LiveGrowthControllerDeps): Live
           candidateId,
           ...(artifactDigestHex ? { artifactDigestHex } : {}),
           ...(turnToken ? { turnToken } : {}),
-          deferAutoSwap: true,
+          alreadyMounted: true,
+          ...(verified !== undefined ? { verified } : {}),
         });
         renderAll();
         return true;
@@ -386,6 +378,7 @@ export function createLiveGrowthController(deps: LiveGrowthControllerDeps): Live
         ...(artifactDigestHex ? { artifactDigestHex } : {}),
         ...(turnToken ? { turnToken } : {}),
         deferAutoSwap: shouldDeferAutoSwap(),
+        ...(verified !== undefined ? { verified } : {}),
       });
       if (!result.handled) return false;
       renderAll();
@@ -409,12 +402,31 @@ export function createLiveGrowthController(deps: LiveGrowthControllerDeps): Live
       }
     },
 
+    handleCandidateEvicted(candidateId, turnToken) {
+      if (disposed || turnToken !== store.getSnapshot().activeTurnToken) return;
+      store.evictCandidate(candidateId);
+      renderAll();
+    },
+
+    getCommittedThumbnail(revision, artifactDigestHex) {
+      return store.getCommittedThumbnail(revision, artifactDigestHex);
+    },
+
     applyPendingCandidate,
+
+    fenceTurn(turnToken) {
+      if (disposed || turnToken !== store.getSnapshot().activeTurnToken) return;
+      cancelMount();
+      overlay.stopAudio();
+      timeline.closePopover();
+      store.fenceTurn();
+      renderAll();
+      deps.onChromeUpdated?.();
+    },
 
     finishTurn(outcome, snapshot, mountedPreview) {
       if (disposed) return;
-      mountSeq += 1;
-      clearCaptureTimer();
+      cancelMount();
       overlay.stopAudio();
       timeline.closePopover();
       store.finishTurn(outcome, snapshot, mountedPreview ?? deps.getMountedPreview());
@@ -427,11 +439,9 @@ export function createLiveGrowthController(deps: LiveGrowthControllerDeps): Live
       const prevSession = store.getSnapshot().projectSessionId;
       const nextSession = snapshot?.projectSessionId ?? null;
       if (prevSession !== nextSession) {
-        mountSeq += 1;
-        clearCaptureTimer();
+        cancelMount();
         overlay.stopAudio();
-        evidenceCache.clear();
-        timeline.resetEvidenceRequests();
+        timeline.closePopover();
       }
       const changed = store.syncCommittedRevisions(snapshot, mountedPreview ?? deps.getMountedPreview());
       if (changed || prevSession !== nextSession) {
@@ -441,11 +451,9 @@ export function createLiveGrowthController(deps: LiveGrowthControllerDeps): Live
 
     resetForProjectSwitch(nextProjectSessionId = null) {
       if (disposed) return;
-      mountSeq += 1;
-      clearCaptureTimer();
+      cancelMount();
       overlay.stopAudio();
-      evidenceCache.clear();
-      timeline.resetEvidenceRequests();
+      timeline.closePopover();
       store.resetForProjectSwitch(nextProjectSessionId);
       renderAll();
       deps.onChromeUpdated?.();
@@ -457,18 +465,17 @@ export function createLiveGrowthController(deps: LiveGrowthControllerDeps): Live
 
     setAutoMuted(muted) {
       const next = store.setAutoMuted(muted, true);
-      deps.setPreviewMuted(next);
+      if (!auditionPreview && store.isLiveGrowthDraftActive(deps.getMountedPreview())) deps.setPreviewMuted(next);
       overlay.renderHud();
     },
 
     isSuppressingDraftBar(mountedPreview) {
       const snap = store.getSnapshot();
-      return snap.turnActive || store.isLiveGrowthDraftActive(mountedPreview);
+      return snap.turnActive && store.isLiveGrowthDraftActive(mountedPreview);
     },
 
     hasLivePreview() {
-      const snap = store.getSnapshot();
-      return Boolean(snap.activeLiveCandidateId || snap.latestCandidateId);
+      return Boolean(deps.getMountedPreview()?.candidateId);
     },
 
     hasMilestoneCandidate(candidateId) {
@@ -485,9 +492,7 @@ export function createLiveGrowthController(deps: LiveGrowthControllerDeps): Live
 
     dispose() {
       disposed = true;
-      mountSeq += 1;
-      clearCaptureTimer();
-      evidenceCache.clear();
+      cancelMount();
       overlay.dispose();
       timeline.dispose();
     },

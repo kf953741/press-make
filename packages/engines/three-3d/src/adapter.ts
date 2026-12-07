@@ -648,6 +648,7 @@ export class Three3DEngineAdapter implements EngineAdapter {
     }
 
     const warnings: string[] = [];
+    const bundleStartedAt = performance.now();
     const result = await runEsbuildCancellable(
       {
         absWorkingDir: canonicalStaging,
@@ -675,6 +676,7 @@ export class Three3DEngineAdapter implements EngineAdapter {
       limits,
     );
 
+    const bundleDurationMs = Math.round(performance.now() - bundleStartedAt);
     if (result.metafile) {
       const externalInputs = Object.keys(result.metafile.inputs).filter(
         (inputKey) => !inputKey.startsWith("pressmake-immutable-src:"),
@@ -744,6 +746,7 @@ export class Three3DEngineAdapter implements EngineAdapter {
       artifactDigestLabel: hashed.artifactDigestLabel,
       outDir,
       durationMs: Date.now() - start,
+      bundleDurationMs,
       warnings,
       builtFromSourceRev,
     };

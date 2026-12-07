@@ -1337,7 +1337,9 @@ export function createTurnController(context: TurnControllerContext) {
         const unapplied = context.tuning.syncDraftFromSnapshot(draft);
         stageState.aiRevisionDraft = { revision, unapplied };
         context.revisions.resetDiffComparison();
-        const playing = shellState.activeTab === "game" && stage.getLastProjection()?.phase === "playing";
+        const playing = shellState.activeTab !== "game" || document.activeElement === dom.stageFrame ||
+          Boolean(document.pointerLockElement || stage.getAbState()?.active || stage.getLastProjection()?.phase === "playing") ||
+          context.preview.isAnnotatorOpen() || context.preview.isStageRecording() || context.preview.isPickModeActive();
         stageState.aiPreviewPending = true;
         const draftNotices: string[] = [];
         if (tuningState.dirtyKeys.size) draftNotices.push("已保留滑条草稿。试玩新版时会继续使用这些值。");
@@ -2187,12 +2189,16 @@ export function createTurnController(context: TurnControllerContext) {
         context.liveGrowth?.handleStudioEvent(seqEv);
         return;
       }
+      if (type === "candidate_preview_evicted" && seqEv.turnToken && typeof ev.candidateId === "string") {
+        context.liveGrowth?.handleCandidateEvicted(ev.candidateId, seqEv.turnToken);
+        return;
+      }
       if (type === "candidate_preview_ready" && seqEv.turnToken === turnState.activeTurnToken &&
           typeof ev.candidateId === "string") {
         const candidateId = ev.candidateId;
         const artifactDigestHex = typeof ev.artifactDigestHex === "string" ? ev.artifactDigestHex : undefined;
         if (context.liveGrowth) {
-          context.liveGrowth.handleCandidatePreviewReady(candidateId, artifactDigestHex, seqEv.turnToken);
+          context.liveGrowth.handleCandidatePreviewReady(candidateId, artifactDigestHex, seqEv.turnToken, ev.verified === true);
           return;
         }
         if (!stage.getCurrentPreview() && shellState.activeTab === "game") {
@@ -2247,10 +2253,9 @@ export function createTurnController(context: TurnControllerContext) {
         if (conflict.success) context.stream.showWorkspaceEditConflict(snap, conflict.data);
         return;
       }
-      if (type === "turn_cancelled" && stage.getCurrentPreview()?.turnToken &&
-          stage.getCurrentPreview()?.turnToken === turnState.activeTurnToken) {
-        context.liveGrowth?.finishTurn("cancelled", projectState.snapshot, stage.getCurrentPreview());
-        void context.preview.stopDraftPreview();
+      if (seqEv.turnToken && seqEv.turnToken === turnState.activeTurnToken &&
+          (type === "turn_cancelled" || type === "turn_failed" || type === "turn_committed" || type === "turn_settled" || type === "turn_sync_pending")) {
+        context.liveGrowth?.fenceTurn(seqEv.turnToken);
       }
 
       if (type === "turn_started") {

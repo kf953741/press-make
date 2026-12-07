@@ -142,6 +142,7 @@ export const IPC_CHANNELS = {
   startPreview: "pressmake:startPreview",
   stopPreview: "pressmake:stopPreview",
   startDraftPreview: "pressmake:startDraftPreview",
+  settleDraftPreview: "pressmake:settleDraftPreview",
   stopDraftPreview: "pressmake:stopDraftPreview",
   startLanPreview: "pressmake:startLanPreview",
   stopLanPreview: "pressmake:stopLanPreview",
@@ -750,6 +751,7 @@ export interface MainToWorkerRpcRequest {
     | "setPreviewGameServicesOrigin"
     | "stopPreview"
     | "startDraftPreview"
+    | "settleDraftPreview"
     | "stopDraftPreview"
     | "startLanPreview"
     | "stopLanPreview"
