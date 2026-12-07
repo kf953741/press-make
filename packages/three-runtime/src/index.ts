@@ -641,7 +641,26 @@ export * from "./capabilities/index.js";
 export * from "./craft/index.js";
 
 export {
+  computeVisibleObjectBounds,
+  fitGlbToSlot,
+  preloadManifestModels,
+  type AssetsManifestLike,
+  type FitGlbPbrCalibrationOptions,
+  type FitGlbToSlotBounds,
+  type FitGlbToSlotOptions,
+  type FitGlbToSlotResult,
+  type GltfLikeResult,
+  type ManifestGltfLoaderLike,
+  type ManifestModelSlotLike,
+  type PreloadManifestModelsOptions,
+  type PreloadManifestModelsResult,
+  type PreloadedManifestModelEntry,
+  type PreloadedManifestModelStatus,
+} from "./manifest-model-loader.js";
+
+export {
   CLEAN_COVER_CAPTURE_EVENTS,
+  computeScreenBounds,
   createOriginalThreeGame,
   type OriginalGameAudioTelemetry,
   type OriginalGameConfigInput,

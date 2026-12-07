@@ -703,4 +703,74 @@ describe("Phase 1 universal 3D GLB pipeline invariants", () => {
       await rm(ws, { recursive: true, force: true });
     }
   }, 45_000);
+
+  it("evaluates pivotGrounded using a height-relative threshold instead of a flat 0.12m absolute threshold (P1-5)", () => {
+    const makeBoxAtY = (minY: number, maxY: number, width = 0.1, depth = 0.08): Buffer => {
+      const hx = width * 0.5;
+      const hz = depth * 0.5;
+      const pos = new Float32Array([
+        -hx, minY, -hz, hx, minY, -hz, hx, maxY, -hz, -hx, maxY, -hz,
+        -hx, minY, hz, hx, minY, hz, hx, maxY, hz, -hx, maxY, hz,
+      ]);
+      const idx = new Uint16Array([
+        0, 2, 1, 0, 3, 2, 4, 5, 6, 4, 6, 7,
+        0, 1, 5, 0, 5, 4, 2, 3, 7, 2, 7, 6,
+        0, 4, 7, 0, 7, 3, 1, 2, 6, 1, 6, 5,
+      ]);
+      const posBuf = Buffer.from(pos.buffer);
+      const idxBuf = Buffer.from(idx.buffer);
+      const pad = Buffer.alloc((-idxBuf.length) % 4);
+      const bin = Buffer.concat([posBuf, idxBuf, pad]);
+      const doc = {
+        asset: { version: "2.0" },
+        scene: 0,
+        scenes: [{ nodes: [0] }],
+        nodes: [{ name: "Actor", mesh: 0 }],
+        meshes: [{ name: "Actor", primitives: [{ attributes: { POSITION: 0 }, indices: 1 }] }],
+        bufferViews: [
+          { buffer: 0, byteOffset: 0, byteLength: posBuf.length, target: 34962 },
+          { buffer: 0, byteOffset: posBuf.length, byteLength: idxBuf.length, target: 34963 },
+        ],
+        accessors: [
+          { bufferView: 0, componentType: 5126, count: 8, type: "VEC3", min: [-hx, minY, -hz], max: [hx, maxY, hz] },
+          { bufferView: 1, componentType: 5123, count: 36, type: "SCALAR" },
+        ],
+        buffers: [{ byteLength: bin.length }],
+      };
+      return packGlb(doc, bin);
+    };
+
+    // Raw Voxa 3D scale: 0.15m tall, centered at origin (min.y = -0.0751, 50% buried underground!) -> MUST be false!
+    const rawVoxa = inspectGlbBuffer(makeBoxAtY(-0.0751, 0.0746, 0.1057, 0.0782));
+    expect(rawVoxa.heightMeters).toBeCloseTo(0.1497, 3);
+    expect(rawVoxa.pivotGrounded).toBe(false);
+
+    // Small 0.15m asset properly grounded within 0.005m floor -> true.
+    const smallGrounded = inspectGlbBuffer(makeBoxAtY(-0.003, 0.147));
+    expect(smallGrounded.pivotGrounded).toBe(true);
+
+    // Standard 2.0m character with -0.02m heel sink (within 2.0 * 0.03 = 0.06m) -> true.
+    const standardGrounded = inspectGlbBuffer(makeBoxAtY(-0.02, 1.98, 0.8, 0.5));
+    expect(standardGrounded.pivotGrounded).toBe(true);
+
+    // Tall 5.0m boss sunk 0.10m (exceeds 0.08m cap) -> false.
+    const tallSunk = inspectGlbBuffer(makeBoxAtY(-0.10, 4.90, 2.0, 1.5));
+    expect(tallSunk.pivotGrounded).toBe(false);
+
+    // Surfaces asset.extras.pressmake.autoRigWarning into report.autoRigWarning and report.warnings.
+    const warnedGlb = editGlb(makeBoxAtY(0, 2.35, 1.2, 0.8), (doc) => {
+      doc.asset = {
+        version: "2.0",
+        extras: {
+          pressmake: {
+            autoRigWarning: "Fused long weapon detected; prefer rigid-body secondary motion.",
+          },
+        },
+      };
+    });
+    const warnedReport = inspectGlbBuffer(warnedGlb);
+    expect(warnedReport.pivotGrounded).toBe(true);
+    expect(warnedReport.autoRigWarning).toContain("Fused long weapon detected");
+    expect(warnedReport.warnings).toContain(warnedReport.autoRigWarning);
+  });
 });

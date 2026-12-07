@@ -212,6 +212,9 @@ function validateActorContract(value: unknown): ActorContract {
       !record(value.sockets)) {
     throw new Error("Invalid actor contract");
   }
+  if (value.facingYawDeg !== undefined && !finite(value.facingYawDeg)) {
+    throw new Error("Invalid actor contract facingYawDeg");
+  }
   if (value.wheelNodeIndices !== undefined && (!Array.isArray(value.wheelNodeIndices) ||
       !value.wheelNodeIndices.every(index => Number.isSafeInteger(index) && index >= 0) ||
       new Set(value.wheelNodeIndices).size !== value.wheelNodeIndices.length)) {
@@ -313,6 +316,9 @@ export function loadActorWithContract(opts: LoadActorWithContractOptions): {
       if (!poseController && contract) {
         modelRoot.scale.setScalar(contract.recommendedScale);
         modelRoot.position.y = contract.pivotOffsetY;
+      }
+      if (contract && typeof contract.facingYawDeg === "number" && Number.isFinite(contract.facingYawDeg) && contract.facingYawDeg !== 0) {
+        inner.rotation.y += THREE.MathUtils.degToRad(contract.facingYawDeg);
       }
       const root = poseController?.root ?? modelRoot;
       const nextState: LoadedGlbAsset = {

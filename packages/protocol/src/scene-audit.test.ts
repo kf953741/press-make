@@ -3,6 +3,7 @@ import {
   SCENE_AUDIT_THRESHOLDS,
   evaluateSceneAuditFindings,
   normalizeSceneAuditViewportReport,
+  resolveEffectiveSceneAuditCameraStyle,
   resolveProjectSceneAuditPolicy,
   type SceneAuditMetricsInput,
 } from "./index.js";
@@ -140,5 +141,51 @@ describe("scene-audit HERO_FRAMING_OFF thresholds for third-person vs top-down-a
     expect(overridden).toContainEqual(
       expect.objectContaining({ code: "HERO_FRAMING_OFF", severity: "warning", metric: 0.06 }),
     );
+  });
+
+  it("auto-recognizes top-down-arena from verified overhead camera pitch when legacy project policy omits cameraStyle (P2-9)", () => {
+    const legacyPolicy = { lighting: "daylight" as const, setting: "land" as const };
+
+    // 1. Legacy MOBA with overhead camera (55 deg pitch) & no cameraStyle in policy -> 0 warnings at 0.078!
+    const overheadMoba = normalizeSceneAuditViewportReport(
+      { ...BASE_LIT_AUDIT, cameraPitchDeg: 55, heroViewportWidthRatio: 0.078 },
+      "stylized-cel",
+      legacyPolicy,
+    );
+    expect(overheadMoba.cameraPitchDeg).toBe(55);
+    expect(overheadMoba.defects).toEqual([]);
+
+    // 2. Classic isometric top-down camera (35.264 deg pitch + cameraStyle='top-down-arena') -> 0 warnings at 0.078!
+    const isoArena = evaluateSceneAuditFindings(
+      { ...BASE_LIT_AUDIT, cameraStyle: "top-down-arena", cameraPitchDeg: 35.264, heroViewportWidthRatio: 0.078 },
+      "stylized-cel",
+      legacyPolicy,
+    );
+    expect(isoArena).toEqual([]);
+
+    // 3. Normal third-person camera (shallow 18 deg pitch, no policy cameraStyle) STILL warns at 0.078!
+    const thirdPerson = evaluateSceneAuditFindings(
+      { ...BASE_LIT_AUDIT, cameraPitchDeg: 18, heroViewportWidthRatio: 0.078 },
+      "stylized-cel",
+      legacyPolicy,
+    );
+    expect(thirdPerson).toContainEqual(
+      expect.objectContaining({ code: "HERO_FRAMING_OFF", severity: "warning", metric: 0.078 }),
+    );
+
+    // 4. Explicit policy.cameraStyle='third-person' STILL overrides even steep cameraPitchDeg!
+    const explicitThirdPerson = evaluateSceneAuditFindings(
+      { ...BASE_LIT_AUDIT, cameraStyle: "top-down-arena", cameraPitchDeg: 58, heroViewportWidthRatio: 0.078 },
+      "stylized-cel",
+      { lighting: "daylight", setting: "land", cameraStyle: "third-person" },
+    );
+    expect(explicitThirdPerson).toContainEqual(
+      expect.objectContaining({ code: "HERO_FRAMING_OFF", severity: "warning", metric: 0.078 }),
+    );
+
+    // 5. Context helper infers top-down-arena from lookSpec / prompt / sceneId cues while defaulting others to third-person.
+    expect(resolveEffectiveSceneAuditCameraStyle(undefined, legacyPolicy, { sceneId: "starfall-rift-moba" })).toBe("top-down-arena");
+    expect(resolveEffectiveSceneAuditCameraStyle(undefined, legacyPolicy, { lookSpecCameraStyle: "top-down-arena" })).toBe("top-down-arena");
+    expect(resolveEffectiveSceneAuditCameraStyle(undefined, legacyPolicy, { sceneId: "coastal-drift" })).toBe("third-person");
   });
 });

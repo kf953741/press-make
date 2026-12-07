@@ -22,6 +22,8 @@ import {
   type ThreeGameShellHandle,
   type ThreeGameShellOptions,
 } from "./game-shell.js";
+import { computeVisibleObjectBounds } from "./manifest-model-loader.js";
+export { computeVisibleObjectBounds };
 import { coerceBoundArtRecipe, resolveShellOptionsFromArtRecipe, type BoundThreeLookSpecInput } from "./look-spec-adapter.js";
 import { createLiveArtRecipe, LIVE_ART_RECIPE_OBJECT_ID } from "./live-art-recipe.js";
 import { FIXED_DT, createSeededRng } from "./physics.js";
@@ -262,6 +264,14 @@ export interface OriginalThreeGameOptions<
   readonly onCleanCoverToggle?: (hidden: boolean) => void;
   /** Optional supplier of custom game HUD elements to hide/restore during `pressmake:capture-clean-cover`. */
   readonly cleanCoverHudElements?: () => readonly (HTMLElement | null | undefined)[];
+  /**
+   * Optional async asset-readiness hook (e.g. `() => preloadManifestModels(...)` or awaiting GLB swaps).
+   * While pending, `window.__PRESSMAKE__.isReady()` returns `false` until this settles or
+   * `assetsReadyTimeoutMs` elapses, preventing cold-start playtest baselines from racing async GLB loads.
+   */
+  readonly awaitAssetsReady?: (ctx: OriginalThreeGameContext<TConfig>) => Promise<unknown> | void;
+  /** Safety timeout in milliseconds for `awaitAssetsReady` (default 8000ms) to prevent indefinite hangs. */
+  readonly assetsReadyTimeoutMs?: number;
   readonly getState?: (ctx: OriginalThreeGameContext<TConfig>) => OriginalGameStateContribution | void;
   readonly runSelfTests?: (
     ctx: OriginalThreeGameContext<TConfig>,
@@ -336,9 +346,13 @@ export interface OriginalThreeGameHandle<
   pickAtNormalized(normX: number, normY: number): OriginalGameProjectionObject | null;
   getStateSummary(): OriginalGameStateSummary;
   runSelfTests(): OriginalGameSelfTestResult | Promise<OriginalGameSelfTestResult>;
+  /** Resolves once `awaitAssetsReady` completes (or falls back after `assetsReadyTimeoutMs`). */
+  readonly assetsReady: Promise<void>;
   isReady(): boolean;
   dispose(): void;
 }
+
+const DEFAULT_ASSETS_READY_TIMEOUT_MS = 8_000;
 
 const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const STYLE_ELEMENT_ID = "pm-original-game-styles";
@@ -638,6 +652,92 @@ const projViewVec = new THREE.Vector3();
 const projWorldPos = new THREE.Vector3();
 const projCamPos = new THREE.Vector3();
 
+function projectVisibleBoxToNormalizedRect(
+  box: THREE.Box3,
+  worldPos: THREE.Vector3,
+  camera: THREE.Camera,
+): OriginalGameNormalizedRect | undefined {
+  if (box.isEmpty()) {
+    projViewVec.copy(worldPos).applyMatrix4(camera.matrixWorldInverse);
+    if (projViewVec.z >= 0) return undefined;
+    projVec.copy(worldPos).project(camera);
+    if (projVec.z < -1 || projVec.z > 1) return undefined;
+    return sanitizeNormalizedRect({
+      x: (projVec.x + 1) * 0.5 - 0.02,
+      y: (1 - projVec.y) * 0.5 - 0.02,
+      w: 0.04,
+      h: 0.04,
+    });
+  }
+
+  let minX = Infinity;
+  let maxX = -Infinity;
+  let minY = Infinity;
+  let maxY = -Infinity;
+  let inFrontCount = 0;
+
+  const xs = [box.min.x, box.max.x];
+  const ys = [box.min.y, box.max.y];
+  const zs = [box.min.z, box.max.z];
+  for (const x of xs) {
+    for (const y of ys) {
+      for (const z of zs) {
+        projViewVec.set(x, y, z).applyMatrix4(camera.matrixWorldInverse);
+        if (projViewVec.z >= 0) continue;
+        inFrontCount += 1;
+        projVec.set(x, y, z).project(camera);
+        if (projVec.z < -1 || projVec.z > 1) continue;
+        const nx = (projVec.x + 1) * 0.5;
+        const ny = (1 - projVec.y) * 0.5;
+        if (nx < minX) minX = nx;
+        if (nx > maxX) maxX = nx;
+        if (ny < minY) minY = ny;
+        if (ny > maxY) maxY = ny;
+      }
+    }
+  }
+  if (inFrontCount === 0) {
+    box.getCenter(projViewVec);
+    projViewVec.applyMatrix4(camera.matrixWorldInverse);
+    if (projViewVec.z >= 0) return undefined;
+    box.getCenter(projVec).project(camera);
+    return sanitizeNormalizedRect({
+      x: (projVec.x + 1) * 0.5 - 0.02,
+      y: (1 - projVec.y) * 0.5 - 0.02,
+      w: 0.04,
+      h: 0.04,
+    });
+  }
+
+  return sanitizeNormalizedRect({
+    x: minX,
+    y: minY,
+    w: maxX - minX,
+    h: maxY - minY,
+  });
+}
+
+/**
+ * Projects the visible renderable geometry of `object3d` into normalized viewport coordinates `[0, 1]`,
+ * strictly skipping `visible === false` subtrees (including invisible ancestors) and nodes tagged
+ * with `userData.ignoreBounds === true`.
+ */
+export function computeScreenBounds(
+  object3d: THREE.Object3D,
+  camera: THREE.Camera,
+  scene?: THREE.Scene,
+): OriginalGameNormalizedRect | undefined {
+  camera.updateWorldMatrix(true, false);
+  object3d.updateWorldMatrix(true, true);
+  if (scene && !isTreeVisible(object3d, scene)) return undefined;
+  for (let cur: THREE.Object3D | null = object3d; cur; cur = cur.parent) {
+    if (!cur.visible || cur.userData?.ignoreBounds === true) return undefined;
+  }
+  object3d.getWorldPosition(projWorldPos);
+  computeVisibleObjectBounds(object3d, projBox);
+  return projectVisibleBoxToNormalizedRect(projBox, projWorldPos, camera);
+}
+
 function projectObject3d(
   object3d: THREE.Object3D,
   camera: THREE.Camera,
@@ -661,61 +761,8 @@ function projectObject3d(
   const visible = isTreeVisible(object3d, scene);
   if (!visible) return { worldPos, depth, visible: false };
 
-  projBox.setFromObject(object3d);
-  if (projBox.isEmpty()) {
-    projViewVec.copy(projWorldPos).applyMatrix4(camera.matrixWorldInverse);
-    if (projViewVec.z >= 0) return { worldPos, depth, visible: true };
-    projVec.copy(projWorldPos).project(camera);
-    if (projVec.z < -1 || projVec.z > 1) return { worldPos, depth, visible: true };
-    const nx = (projVec.x + 1) * 0.5;
-    const ny = (1 - projVec.y) * 0.5;
-    const bounds = sanitizeNormalizedRect({ x: nx - 0.02, y: ny - 0.02, w: 0.04, h: 0.04 });
-    return { ...(bounds ? { screenBounds: bounds } : {}), worldPos, depth, visible: true };
-  }
-
-  let minX = Infinity;
-  let maxX = -Infinity;
-  let minY = Infinity;
-  let maxY = -Infinity;
-  let inFrontCount = 0;
-
-  const xs = [projBox.min.x, projBox.max.x];
-  const ys = [projBox.min.y, projBox.max.y];
-  const zs = [projBox.min.z, projBox.max.z];
-  for (const x of xs) {
-    for (const y of ys) {
-      for (const z of zs) {
-        projViewVec.set(x, y, z).applyMatrix4(camera.matrixWorldInverse);
-        if (projViewVec.z >= 0) continue;
-        inFrontCount += 1;
-        projVec.set(x, y, z).project(camera);
-        if (projVec.z < -1 || projVec.z > 1) continue;
-        const nx = (projVec.x + 1) * 0.5;
-        const ny = (1 - projVec.y) * 0.5;
-        if (nx < minX) minX = nx;
-        if (nx > maxX) maxX = nx;
-        if (ny < minY) minY = ny;
-        if (ny > maxY) maxY = ny;
-      }
-    }
-  }
-  if (inFrontCount === 0) {
-    projBox.getCenter(projViewVec);
-    projViewVec.applyMatrix4(camera.matrixWorldInverse);
-    if (projViewVec.z >= 0) return { worldPos, depth, visible: true };
-    projBox.getCenter(projVec).project(camera);
-    const nx = (projVec.x + 1) * 0.5;
-    const ny = (1 - projVec.y) * 0.5;
-    const bounds = sanitizeNormalizedRect({ x: nx - 0.02, y: ny - 0.02, w: 0.04, h: 0.04 });
-    return { ...(bounds ? { screenBounds: bounds } : {}), worldPos, depth, visible: true };
-  }
-
-  const bounds = sanitizeNormalizedRect({
-    x: minX,
-    y: minY,
-    w: maxX - minX,
-    h: maxY - minY,
-  });
+  computeVisibleObjectBounds(object3d, projBox);
+  const bounds = projectVisibleBoxToNormalizedRect(projBox, projWorldPos, camera);
   return { ...(bounds ? { screenBounds: bounds } : {}), worldPos, depth, visible: true };
 }
 
@@ -801,6 +848,10 @@ export function createOriginalThreeGame<
   let manualVerificationClock = false;
   let disposed = false;
   let ready = false;
+  let assetsReadyFlag = !options.awaitAssetsReady;
+  let assetsReadyTimer: ReturnType<typeof setTimeout> | null = null;
+  let resolveAssetsReadyPromise: (() => void) | null = null;
+  let assetsReadyPromise: Promise<void> = Promise.resolve();
   let statusText = "";
   let outcomeDetail: OriginalGameOutcomeDetail | null = null;
   const pushedEvents: string[] = [];
@@ -2091,7 +2142,7 @@ export function createOriginalThreeGame<
     applyObjectPatch,
     getAppliedRevision: () => lastAppliedRevision,
     runSelfTests,
-    isReady: () => ready && !disposed,
+    isReady: () => ready && assetsReadyFlag && !disposed,
   };
   installedHooks.set(installedHook, hookState);
 
@@ -2100,6 +2151,15 @@ export function createOriginalThreeGame<
     disposed = true;
     runtimeInput?.dispose();
     ready = false;
+    if (assetsReadyTimer !== null) {
+      clearTimeout(assetsReadyTimer);
+      assetsReadyTimer = null;
+    }
+    if (resolveAssetsReadyPromise) {
+      const done = resolveAssetsReadyPromise;
+      resolveAssetsReadyPromise = null;
+      done();
+    }
     touchPointerById.clear();
     for (const id of activeTouchActions) {
       try { setTouchActionState(id, false); } catch { /* A game callback cannot interrupt teardown. */ }
@@ -2163,6 +2223,66 @@ export function createOriginalThreeGame<
     options.onFrame?.(ctx, 0, 0);
     shell.render(0);
     ready = true;
+
+    if (options.awaitAssetsReady) {
+      const timeoutMs =
+        typeof options.assetsReadyTimeoutMs === "number" &&
+        Number.isFinite(options.assetsReadyTimeoutMs) &&
+        options.assetsReadyTimeoutMs >= 0
+          ? options.assetsReadyTimeoutMs
+          : DEFAULT_ASSETS_READY_TIMEOUT_MS;
+      let settled = false;
+      const finishAssetsReady = (refreshFrame: boolean): void => {
+        if (settled) return;
+        settled = true;
+        if (assetsReadyTimer !== null) {
+          clearTimeout(assetsReadyTimer);
+          assetsReadyTimer = null;
+        }
+        if (!disposed) {
+          assetsReadyFlag = true;
+          if (refreshFrame) {
+            try {
+              applyPersistedOverridesToScene();
+              options.onFrame?.(ctx, 0, frameElapsed);
+              shell.render(0);
+            } catch {
+              // Keep readiness transition resilient even if a custom frame hook throws after async settle.
+            }
+          }
+        }
+        if (resolveAssetsReadyPromise) {
+          const done = resolveAssetsReadyPromise;
+          resolveAssetsReadyPromise = null;
+          done();
+        }
+      };
+
+      assetsReadyPromise = new Promise<void>((resolve) => {
+        resolveAssetsReadyPromise = resolve;
+      });
+
+      let pending: unknown;
+      try {
+        pending = options.awaitAssetsReady(ctx);
+      } catch {
+        finishAssetsReady(false);
+      }
+
+      if (!settled) {
+        if (pending && typeof (pending as PromiseLike<unknown>).then === "function") {
+          assetsReadyTimer = setTimeout(() => {
+            finishAssetsReady(true);
+          }, timeoutMs);
+          Promise.resolve(pending).then(
+            () => finishAssetsReady(true),
+            () => finishAssetsReady(true),
+          );
+        } else {
+          finishAssetsReady(false);
+        }
+      }
+    }
 
     shell.start((dt) => {
       if (disposed) return false;
@@ -2233,7 +2353,8 @@ export function createOriginalThreeGame<
     pickAtNormalized,
     getStateSummary,
     runSelfTests,
-    isReady: () => ready && !disposed,
+    assetsReady: assetsReadyPromise,
+    isReady: () => ready && assetsReadyFlag && !disposed,
     dispose,
   };
 }

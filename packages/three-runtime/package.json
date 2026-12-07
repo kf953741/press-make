@@ -55,6 +55,10 @@
       "types": "./dist/actor-loader.d.ts",
       "import": "./dist/actor-loader.js"
     },
+    "./manifest-model-loader": {
+      "types": "./dist/manifest-model-loader.d.ts",
+      "import": "./dist/manifest-model-loader.js"
+    },
     "./scene-dressing": {
       "types": "./dist/scene-dressing.d.ts",
       "import": "./dist/scene-dressing.js"

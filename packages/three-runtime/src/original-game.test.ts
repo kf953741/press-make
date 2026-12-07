@@ -3,6 +3,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   CLEAN_COVER_CAPTURE_EVENTS,
   coerceBoundThreeLookSpec,
+  computeScreenBounds,
+  computeVisibleObjectBounds,
   createOriginalThreeGame,
   createRuntimeSession,
   createTactileMaterialCraftCapability,
@@ -1414,6 +1416,158 @@ describe("createOriginalThreeGame", () => {
     });
     try {
       expect(game.getSnapshot().metrics).toMatchObject({ ...audioTelemetry, score: 5 });
+    } finally {
+      game.dispose();
+    }
+  });
+
+  it("blocks isReady() until awaitAssetsReady settles and safely unblocks on timeout without hanging (P0-1)", async () => {
+    const env = createMockBrowserEnv();
+    const { renderer, renderCalls } = createMockWebGL2Renderer();
+    let resolveDeferred!: () => void;
+    const deferred = new Promise<void>((resolve) => {
+      resolveDeferred = resolve;
+    });
+
+    const game = createOriginalThreeGame({
+      container: env.container,
+      title: "Async GLB Boot",
+      shellOptions: { renderer, registerProbe: false },
+      awaitAssetsReady: () => deferred,
+      assetsReadyTimeoutMs: 5_000,
+    });
+    try {
+      const hook = env.win.__PRESSMAKE__ as PressMakeOriginalGameHook;
+      expect(game.isReady()).toBe(false);
+      expect(hook.isReady()).toBe(false);
+      const rendersBeforeSettle = renderCalls.mock.calls.length;
+
+      resolveDeferred();
+      await game.assetsReady;
+
+      expect(game.isReady()).toBe(true);
+      expect(hook.isReady()).toBe(true);
+      expect(renderCalls.mock.calls.length).toBeGreaterThan(rendersBeforeSettle);
+    } finally {
+      game.dispose();
+    }
+
+    // Timeout safety guard: a never-resolving asset fetch must unblock after assetsReadyTimeoutMs.
+    vi.useFakeTimers();
+    const { renderer: r2 } = createMockWebGL2Renderer();
+    const stalled = createOriginalThreeGame({
+      container: env.container,
+      title: "Stalled GLB Boot",
+      shellOptions: { renderer: r2, registerProbe: false },
+      awaitAssetsReady: () => new Promise<void>(() => {}),
+      assetsReadyTimeoutMs: 120,
+    });
+    try {
+      const hook = env.win.__PRESSMAKE__ as PressMakeOriginalGameHook;
+      expect(stalled.isReady()).toBe(false);
+      expect(hook.isReady()).toBe(false);
+
+      vi.advanceTimersByTime(119);
+      expect(stalled.isReady()).toBe(false);
+
+      vi.advanceTimersByTime(2);
+      await stalled.assetsReady;
+      expect(stalled.isReady()).toBe(true);
+      expect(hook.isReady()).toBe(true);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      stalled.dispose();
+      vi.useRealTimers();
+    }
+  });
+
+  it("excludes visible=false subtrees (including invisible ancestors) and userData.ignoreBounds=true VFX from Box3 and screenBounds (P0-1)", () => {
+    const env = createMockBrowserEnv();
+    const { renderer } = createMockWebGL2Renderer();
+    const heroGroup = new THREE.Group();
+    const heroBody = new THREE.Mesh(
+      new THREE.BoxGeometry(1, 2, 1),
+      new THREE.MeshStandardMaterial({ color: 0x3366ff }),
+    );
+    heroBody.position.set(0, 1, 0);
+    heroGroup.add(heroBody);
+
+    const game = createOriginalThreeGame({
+      container: env.container,
+      title: "Bounds VFX Isolation",
+      shellOptions: {
+        renderer,
+        registerProbe: false,
+        cameraPosition: [0, 2, 10],
+        cameraLookAt: [0, 1, 0],
+      },
+      onInit: (ctx) => {
+        ctx.scene.add(heroGroup);
+      },
+      getState: () => ({
+        objects: [{ objectId: "hero", kind: "player", label: "Hero", object3d: heroGroup }],
+      }),
+    });
+
+    try {
+      const baseBox = computeVisibleObjectBounds(heroGroup);
+      const baseScreen = computeScreenBounds(heroGroup, game.camera, game.scene);
+      const baseSnapBounds = game.getSnapshot().objects.find((o) => o.objectId === "hero")?.screenBounds;
+      expect(baseBox.min.y).toBeCloseTo(0, 5);
+      expect(baseBox.max.y).toBeCloseTo(2, 5);
+      expect(baseScreen).toBeDefined();
+      expect(baseSnapBounds).toEqual(baseScreen);
+
+      // 1. Direct invisible giant slash mesh (visible === false)
+      const hiddenSlash = new THREE.Mesh(
+        new THREE.BoxGeometry(40, 40, 40),
+        new THREE.MeshBasicMaterial({ color: 0xffffff }),
+      );
+      hiddenSlash.visible = false;
+      heroGroup.add(hiddenSlash);
+
+      // 2. Visible mesh nested under an invisible ancestor group (vfxGroup.visible === false)
+      const hiddenVfxGroup = new THREE.Group();
+      hiddenVfxGroup.visible = false;
+      const nestedVfxMesh = new THREE.Mesh(
+        new THREE.BoxGeometry(60, 60, 60),
+        new THREE.MeshBasicMaterial({ color: 0x00ffff }),
+      );
+      nestedVfxMesh.visible = true;
+      hiddenVfxGroup.add(nestedVfxMesh);
+      heroGroup.add(hiddenVfxGroup);
+
+      // 3. Visible giant aura mesh & group marked userData.ignoreBounds = true
+      const ignoredAura = new THREE.Mesh(
+        new THREE.BoxGeometry(50, 50, 50),
+        new THREE.MeshBasicMaterial({ color: 0xffdd33 }),
+      );
+      ignoredAura.visible = true;
+      ignoredAura.userData.ignoreBounds = true;
+      heroGroup.add(ignoredAura);
+
+      const ignoredGroup = new THREE.Group();
+      ignoredGroup.userData.ignoreBounds = true;
+      const ignoredChild = new THREE.Mesh(
+        new THREE.BoxGeometry(80, 80, 80),
+        new THREE.MeshBasicMaterial({ color: 0xff00ff }),
+      );
+      ignoredGroup.add(ignoredChild);
+      heroGroup.add(ignoredGroup);
+
+      const afterBox = computeVisibleObjectBounds(heroGroup);
+      const afterScreen = computeScreenBounds(heroGroup, game.camera, game.scene);
+      const afterSnapBounds = game.getSnapshot().objects.find((o) => o.objectId === "hero")?.screenBounds;
+
+      expect(afterBox.min.toArray()).toEqual(baseBox.min.toArray());
+      expect(afterBox.max.toArray()).toEqual(baseBox.max.toArray());
+      expect(afterScreen).toEqual(baseScreen);
+      expect(afterSnapBounds).toEqual(baseSnapBounds);
+
+      // Sanity check: removing ignoreBounds from the visible aura DOES expand bounds
+      ignoredAura.userData.ignoreBounds = false;
+      const expandedBox = computeVisibleObjectBounds(heroGroup);
+      expect(expandedBox.max.y).toBeGreaterThan(20);
     } finally {
       game.dispose();
     }

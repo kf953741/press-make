@@ -42,6 +42,8 @@ export interface GlbInspectionReport {
   extensionsRequired?: string[];
   /** False when geometry relies on compressed extensions (e.g. Draco/Meshopt) whose raw vertices were not decoded here. */
   geometryVerified?: boolean;
+  /** Diagnostic warning embedded by process_actor_glb.py when auto-rigging encounters a fused long weapon/protrusion. */
+  autoRigWarning?: string;
   bounds: GlbBounds | null;
   warnings: string[];
 }
@@ -443,7 +445,16 @@ function parseGlbJsonChunk(
   }
   const humanoidRigCoverage = Number((matchedCore / CORE_HUMANOID_TOKENS.length).toFixed(3));
   const heightMeters = bounds ? Number(bounds.size[1].toFixed(4)) : null;
-  const pivotGrounded = Boolean(bounds && Math.abs(bounds.min[1]) <= 0.12);
+  const groundTolerance = bounds ? Math.min(0.08, Math.max(0.005, bounds.size[1] * 0.03)) : 0;
+  const pivotGrounded = Boolean(bounds && Math.abs(bounds.min[1]) <= groundTolerance);
+  const pressmakeExtras = asRecord(asRecord(asset?.extras)?.pressmake);
+  const autoRigWarning =
+    typeof pressmakeExtras?.autoRigWarning === "string" && pressmakeExtras.autoRigWarning.trim()
+      ? pressmakeExtras.autoRigWarning.trim()
+      : undefined;
+  if (autoRigWarning) {
+    warnings.push(autoRigWarning);
+  }
 
   return {
     valid: true,
@@ -474,6 +485,7 @@ function parseGlbJsonChunk(
     ...(extensionsUsed.length ? { extensionsUsed } : {}),
     ...(extensionsRequired.length ? { extensionsRequired } : {}),
     geometryVerified: compressedExtensionsFound.size === 0,
+    ...(autoRigWarning ? { autoRigWarning } : {}),
     bounds,
     warnings,
   };

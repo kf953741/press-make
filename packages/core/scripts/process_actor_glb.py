@@ -626,6 +626,28 @@ def estimate_humanoid_proportions_from_points(points, height: float) -> dict:
     }
 
 
+# Blender imports +Z-forward Y-up glTF actors facing -Y with +Z up:
+# in this right-handed frame (+Z cross -Y = +X), character left ("l") is +X (+1.0)
+# and character right ("r") is -X (-1.0).
+HUMANOID_SIDE_SIGNS = ((1.0, "l"), (-1.0, "r"))
+
+
+def side_for_armature_x(x: float, margin: float = 0.0):
+    if x > margin:
+        return "l"
+    if x < -margin:
+        return "r"
+    return None
+
+
+def disallowed_side_for_armature_x(x: float, margin: float = 0.0):
+    if x > margin:
+        return "r"
+    if x < -margin:
+        return "l"
+    return None
+
+
 def build_canonical_humanoid_armature(height, proportions=None):
     p = dict(default_humanoid_proportions(height))
     if proportions:
@@ -684,7 +706,7 @@ def build_canonical_humanoid_armature(height, proportions=None):
     foot_len_y = max(0.08 * h, 0.14 * (h / 1.75))
     toe_len_y = max(0.04 * h, 0.08 * (h / 1.75))
 
-    for side, sfx in ((-1.0, "l"), (1.0, "r")):
+    for side, sfx in HUMANOID_SIDE_SIGNS:
         sh_pt = (side * shoulder_x, 0.0, shoulder_z)
         el_pt = (sh_pt[0] + side * upper_len * ux, 0.0, sh_pt[2] + upper_len * uz)
         wr_pt = (el_pt[0] + side * lower_len * ux, 0.0, el_pt[2] + lower_len * uz)
@@ -760,6 +782,12 @@ SHIELD_SUFFIXES = ("shield", "buckler", "aegis")
 BODY_EXCLUDE_TOKENS = frozenset({
     "body", "torso", "character", "humanoid", "avatar", "skin",
 })
+TORSO_HEAD_BONES = frozenset({
+    "hips", "spine", "spine1", "spine2", "neck", "head",
+})
+LEG_FOOT_BONES = frozenset({
+    "thigh_l", "thigh_r", "calf_l", "calf_r", "foot_l", "foot_r", "toe_l", "toe_r",
+})
 CORE_BODY_BONES = frozenset({
     "hips", "spine", "spine1", "spine2", "neck", "head",
     "thigh_l", "thigh_r", "calf_l", "calf_r", "foot_l", "foot_r",
@@ -792,61 +820,200 @@ def classify_rigid_attachment_bone(name: str, bone_names):
     return None
 
 
+def _point_segment_distance_xyz(px, py, pz, ax, ay, az, bx, by, bz):
+    abx, aby, abz = bx - ax, by - ay, bz - az
+    denom = max(1e-6, abx * abx + aby * aby + abz * abz)
+    t = max(0.0, min(1.0, ((px - ax) * abx + (py - ay) * aby + (pz - az) * abz) / denom))
+    dx = px - (ax + abx * t)
+    dy = py - (ay + aby * t)
+    dz = pz - (az + abz * t)
+    return math.sqrt(dx * dx + dy * dy + dz * dz)
+
+
 def _point_segment_distance(point, a, b):
-    ab = b - a
-    denom = max(1e-6, ab.length_squared)
-    t = max(0.0, min(1.0, (point - a).dot(ab) / denom))
-    return (point - (a + ab * t)).length
+    px, py, pz = _extract_xyz(point)
+    ax, ay, az = _extract_xyz(a)
+    bx, by, bz = _extract_xyz(b)
+    return _point_segment_distance_xyz(px, py, pz, ax, ay, az, bx, by, bz)
 
 
-def _detect_hand_attachment_bone_for_points(points, arm_obj, height):
+def _detect_hand_attachment_bone_from_bones(points, bones, height):
     if len(points) < 3:
         return None
-    s = height / 1.75
-    lo = Vector((min(p.x for p in points), min(p.y for p in points), min(p.z for p in points)))
-    hi = Vector((max(p.x for p in points), max(p.y for p in points), max(p.z for p in points)))
-    centroid = sum(points, Vector((0.0, 0.0, 0.0))) / len(points)
-    bones = {b.name: (b.head_local.copy(), b.tail_local.copy()) for b in arm_obj.data.bones}
-    hips_z_limit = bones["hips"][0].z * 0.55 if "hips" in bones else height * 0.25
-    torso_x_limit = (bones["upperarm_r"][0].x * 1.15) if "upperarm_r" in bones else (0.22 * s)
-    if (hi.z - lo.z) >= height * 0.82 and abs(centroid.x) < 0.25 * s:
+    pts = [_extract_xyz(pt) for pt in points]
+    s = float(height) / 1.75
+    min_x = min(p[0] for p in pts)
+    max_x = max(p[0] for p in pts)
+    min_z = min(p[2] for p in pts)
+    max_z = max(p[2] for p in pts)
+    cx = sum(p[0] for p in pts) / len(pts)
+    cz = sum(p[2] for p in pts) / len(pts)
+
+    bone_segs = {}
+    for name, seg in bones.items():
+        bone_segs[name] = (_extract_xyz(seg[0]), _extract_xyz(seg[1]))
+
+    hips_z_limit = bone_segs["hips"][0][2] * 0.55 if "hips" in bone_segs else float(height) * 0.25
+    shoulder_xs = [abs(bone_segs[n][0][0]) for n in ("upperarm_l", "upperarm_r") if n in bone_segs]
+    torso_x_limit = (max(shoulder_xs) * 1.15) if shoulder_xs else (0.22 * s)
+    if (max_z - min_z) >= float(height) * 0.82 and abs(cx) < 0.25 * s:
         return None
-    if abs(centroid.x) < torso_x_limit or centroid.z < min(height * 0.30, hips_z_limit):
+    # Require the attachment to sit outside the central torso column and reach at least waist/hand height
+    # (allowing long downward-pointing blades whose centroid sits low while the hilt is in the hand).
+    if abs(cx) < torso_x_limit or max_z < min(float(height) * 0.30, hips_z_limit):
         return None
 
-
-    right_bones = [name for name in ("hand_item_r", "hand_r") if name in bones]
-    left_hand_bones = [name for name in ("hand_item_l", "hand_l") if name in bones]
-    left_forearm_bones = [name for name in ("lowerarm_l",) if name in bones]
-    core_bones = [name for name in CORE_BODY_BONES if name in bones]
-    if not core_bones:
+    right_bones = [name for name in ("hand_item_r", "hand_r") if name in bone_segs]
+    right_forearm_bones = [name for name in ("lowerarm_r",) if name in bone_segs]
+    left_hand_bones = [name for name in ("hand_item_l", "hand_l") if name in bone_segs]
+    left_forearm_bones = [name for name in ("lowerarm_l",) if name in bone_segs]
+    # Compare against torso/head core rather than leg/foot bones so long handheld weapons whose tip
+    # drops near the calf/ankle are never rejected in favor of foot_l/foot_r.
+    torso_bones = [name for name in TORSO_HEAD_BONES if name in bone_segs]
+    if not torso_bones:
+        torso_bones = [name for name in CORE_BODY_BONES if name in bone_segs]
+    if not torso_bones:
         return None
 
     def min_dist_to(names):
         best = float("inf")
         for name in names:
-            a, b = bones[name]
-            for pt in points:
-                d = _point_segment_distance(pt, a, b)
+            (ax, ay, az), (bx, by, bz) = bone_segs[name]
+            for px, py, pz in pts:
+                d = _point_segment_distance_xyz(px, py, pz, ax, ay, az, bx, by, bz)
                 if d < best:
                     best = d
         return best
 
-    core_dist = min_dist_to(core_bones)
+    torso_dist = min_dist_to(torso_bones)
     threshold = 0.26 * s
-    if centroid.x > 0 and right_bones:
-        right_dist = min_dist_to(right_bones)
-        if right_dist <= threshold and right_dist < core_dist:
-            return "hand_item_r" if "hand_item_r" in bones else "hand_r"
-    if centroid.x < 0 and (left_hand_bones or left_forearm_bones):
+    # Facing -Y with +Z up: -X is character's right ("r"), +X is character's left ("l").
+    side = side_for_armature_x(cx)
+    if side == "r" and (right_bones or right_forearm_bones):
+        hand_dist = min_dist_to(right_bones) if right_bones else float("inf")
+        arm_dist = min_dist_to(right_forearm_bones) if right_forearm_bones else float("inf")
+        best_right = min(hand_dist, arm_dist)
+        if best_right <= threshold and best_right < torso_dist:
+            if hand_dist <= threshold:
+                return "hand_item_r" if "hand_item_r" in bone_segs else "hand_r"
+            if "lowerarm_r" in bone_segs:
+                return "lowerarm_r"
+    if side == "l" and (left_hand_bones or left_forearm_bones):
         hand_dist = min_dist_to(left_hand_bones) if left_hand_bones else float("inf")
         arm_dist = min_dist_to(left_forearm_bones) if left_forearm_bones else float("inf")
         best_left = min(hand_dist, arm_dist)
-        if best_left <= threshold and best_left < core_dist:
-            if arm_dist < hand_dist and "lowerarm_l" in bones:
+        if best_left <= threshold and best_left < torso_dist:
+            if arm_dist < hand_dist and "lowerarm_l" in bone_segs:
                 return "lowerarm_l"
-            return "hand_item_l" if "hand_item_l" in bones else "lowerarm_l"
+            return "hand_item_l" if "hand_item_l" in bone_segs else "lowerarm_l"
     return None
+
+
+def _detect_hand_attachment_bone_for_points(points, arm_obj, height):
+    bones = {b.name: (b.head_local.copy(), b.tail_local.copy()) for b in arm_obj.data.bones}
+    return _detect_hand_attachment_bone_from_bones(points, bones, height)
+
+
+def classify_fused_hand_protrusions(points, bones, height, proportions=None, excluded_indices=None):
+    """Identify lateral hand-extended rigid protrusions on a fused humanoid mesh.
+
+    Returns a dict with:
+      - leg_excluded_indices: set of vertex indices laterally outside the leg column that must never
+        receive thigh/calf/foot/toe weights.
+      - rigid_protrusion_bone: {vertex_idx: hand_item_l/r or hand_l/r} for lateral protrusions hanging
+        below waist/hand height outside the leg column (e.g. fused greatsword/staff blades).
+      - auto_rig_warning: diagnostic message when a fused weapon/protrusion reaches the knee/ankle
+        zone, recommending autoRig=false + rigid-body secondary motion.
+    """
+    h = max(1e-4, float(height))
+    p_dict = dict(default_humanoid_proportions(h))
+    if proportions:
+        p_dict.update(proportions)
+
+    excluded = set(excluded_indices) if excluded_indices else set()
+    bone_segs = {name: (_extract_xyz(seg[0]), _extract_xyz(seg[1])) for name, seg in bones.items()}
+
+    foot_xs = [abs(bone_segs[n][0][0]) for n in ("foot_l", "foot_r", "thigh_l", "thigh_r") if n in bone_segs]
+    shoulder_xs = [abs(bone_segs[n][0][0]) for n in ("upperarm_l", "upperarm_r") if n in bone_segs]
+    foot_x = max(foot_xs) if foot_xs else p_dict["foot_half_width_ratio"] * h
+    shoulder_x = max(shoulder_xs) if shoulder_xs else p_dict["shoulder_half_width_ratio"] * h
+    leg_r = p_dict.get("leg_half_width_ratio", 0.04) * h
+    leg_outer_x = max(foot_x + leg_r * 1.65, shoulder_x * 1.22)
+
+    hips_z = bone_segs["hips"][0][2] if "hips" in bone_segs else p_dict["hips_ratio"] * h
+    knee_z = (
+        bone_segs["calf_r"][0][2]
+        if "calf_r" in bone_segs
+        else (bone_segs["calf_l"][0][2] if "calf_l" in bone_segs else p_dict["knee_ratio"] * h)
+    )
+    shoulder_z = (
+        bone_segs["upperarm_r"][0][2]
+        if "upperarm_r" in bone_segs
+        else p_dict["shoulder_ratio"] * h
+    )
+
+    hand_info = {}
+    for sfx in ("l", "r"):
+        hname = f"hand_{sfx}"
+        if hname in bone_segs:
+            ha, hb = bone_segs[hname]
+            hand_z = min(ha[2], hb[2])
+            hand_x_abs = max(abs(ha[0]), abs(hb[0]))
+        else:
+            hand_z = hips_z
+            hand_x_abs = leg_outer_x + 0.08 * h
+        target = f"hand_item_{sfx}" if f"hand_item_{sfx}" in bone_segs else (hname if hname in bone_segs else None)
+        hand_info[sfx] = (hand_z, hand_x_abs, target)
+
+    leg_excluded_indices = set()
+    rigid_protrusion_bone = {}
+    deep_protrusion_by_side = {"l": [], "r": []}
+    total_verts = len(points)
+
+    for idx, raw_pt in enumerate(points):
+        if idx in excluded:
+            continue
+        px, py, pz = _extract_xyz(raw_pt)
+        if abs(px) <= leg_outer_x:
+            continue
+        leg_excluded_indices.add(idx)
+        sfx = side_for_armature_x(px)
+        if sfx is None:
+            continue
+        hand_z, hand_x_abs, target_bone = hand_info[sfx]
+        below_hand_waist = pz < min(hips_z, hand_z - 0.04 * h)
+        beyond_hand_tip = abs(px) > max(leg_outer_x, hand_x_abs + 0.04 * h) and pz < shoulder_z
+        if target_bone and (below_hand_waist or beyond_hand_tip):
+            rigid_protrusion_bone[idx] = target_bone
+        if pz <= knee_z:
+            deep_protrusion_by_side[sfx].append(pz)
+
+    auto_rig_warning = None
+    min_cluster_verts = max(6, int(total_verts * 0.004))
+    warning_parts = []
+    for sfx in ("r", "l"):
+        zs = deep_protrusion_by_side[sfx]
+        if len(zs) < min_cluster_verts:
+            continue
+        hand_z = hand_info[sfx][0]
+        lowest_z = min(zs)
+        if (hand_z - lowest_z) >= 0.20 * h:
+            side_label = "right (-X)" if sfx == "r" else "left (+X)"
+            warning_parts.append(f"{side_label}: {len(zs)} verts down to z={lowest_z:.3f}m")
+    if warning_parts:
+        auto_rig_warning = (
+            "Detected fused single-mesh hand-extended weapon/protrusion reaching the knee/ankle zone "
+            f"({'; '.join(warning_parts)}). Leg/foot bone weights were excluded from the protrusion, "
+            "but fused long weapons cannot be reliably separated for skeletal animation; prefer "
+            "autoRig=false with rigid-body secondary motion or separate the weapon mesh before rigging."
+        )
+
+    return {
+        "leg_excluded_indices": leg_excluded_indices,
+        "rigid_protrusion_bone": rigid_protrusion_bone,
+        "auto_rig_warning": auto_rig_warning,
+        "leg_outer_x": leg_outer_x,
+    }
 
 
 def _find_connected_vertex_components(mesh_obj):
@@ -964,7 +1131,15 @@ def _bone_adaptive_sigma(bname: str, bone_len: float, height: float, proportions
     return _clamp_val(0.35 * bone_len + 0.55 * limb_r, 0.015 * h, 0.22 * h)
 
 
-def assign_segment_weights(mesh_obj, arm_obj, height=1.75, detect_detached_rigid=False, smooth_weights=False, proportions=None):
+def assign_segment_weights(
+    mesh_obj,
+    arm_obj,
+    height=1.75,
+    detect_detached_rigid=False,
+    smooth_weights=False,
+    proportions=None,
+    diagnostics_out=None,
+):
     deform_bones = [b for b in arm_obj.data.bones if b.name != "root" and b.name not in RIGID_SOCKET_BONES]
     if not deform_bones:
         deform_bones = [b for b in arm_obj.data.bones if b.name != "root"]
@@ -992,6 +1167,20 @@ def assign_segment_weights(mesh_obj, arm_obj, height=1.75, detect_detached_rigid
                         rigid_vertex_bone[v_idx] = target_bone
                     rigid_records.append({"meshName": f"{mesh_obj.name}#component_{comp_idx}", "bone": target_bone})
 
+    all_bones = {b.name: (b.head_local.copy(), b.tail_local.copy()) for b in arm_obj.data.bones}
+    protrusion_info = classify_fused_hand_protrusions(
+        arm_points,
+        all_bones,
+        height=height,
+        proportions=p_dict,
+        excluded_indices=rigid_vertex_bone.keys(),
+    )
+    leg_excluded_indices = protrusion_info["leg_excluded_indices"]
+    for v_idx, target_bone in protrusion_info["rigid_protrusion_bone"].items():
+        rigid_vertex_bone[v_idx] = target_bone
+    if protrusion_info["auto_rig_warning"] and diagnostics_out is not None:
+        diagnostics_out.append(protrusion_info["auto_rig_warning"])
+
     segs = []
     for b in deform_bones:
         a = b.head_local.copy()
@@ -1006,13 +1195,22 @@ def assign_segment_weights(mesh_obj, arm_obj, height=1.75, detect_detached_rigid
         if idx in rigid_vertex_bone:
             vertex_weights[idx] = {rigid_vertex_bone[idx]: 1.0}
             continue
-        disallow_side = "r" if p.x < -side_margin else ("l" if p.x > side_margin else None)
+        disallow_side = disallowed_side_for_armature_x(p.x, side_margin)
+        exclude_legs = idx in leg_excluded_indices
         scored = []
         for bname, a, b_tail, sigma, side_tag in segs:
             if disallow_side and side_tag == disallow_side:
                 continue
+            if exclude_legs and bname in LEG_FOOT_BONES:
+                continue
             dist = _point_segment_distance(p, a, b_tail)
             scored.append((dist, sigma, bname))
+        if not scored:
+            for bname, a, b_tail, sigma, _ in segs:
+                if exclude_legs and bname in LEG_FOOT_BONES:
+                    continue
+                dist = _point_segment_distance(p, a, b_tail)
+                scored.append((dist, sigma, bname))
         if not scored:
             for bname, a, b_tail, sigma, _ in segs:
                 dist = _point_segment_distance(p, a, b_tail)
@@ -1197,7 +1395,7 @@ def detect_wheel_nodes(meshes, allow_geometric_fallback):
         return select_symmetric_wheels(list(candidates.values()))
     return []
 
-def analyze_actor_rig(meshes, armatures, role: str, rigid_attachments=None):
+def analyze_actor_rig(meshes, armatures, role: str, rigid_attachments=None, auto_rig_warnings=None):
     wheel_nodes = detect_wheel_nodes(meshes, role == "vehicle_prop")
     mesh_count = len(meshes)
     used_mats = {
@@ -1229,6 +1427,10 @@ def analyze_actor_rig(meshes, armatures, role: str, rigid_attachments=None):
     }
     if rigid_attachments:
         result["rigidAttachments"] = list(rigid_attachments)
+    cleaned_warnings = [w.strip() for w in (auto_rig_warnings or []) if isinstance(w, str) and w.strip()]
+    if cleaned_warnings:
+        result["autoRigWarning"] = " ".join(cleaned_warnings)
+        result["autoRigRecommendation"] = "use-rigid-body-secondary-motion"
     return result
 
 
@@ -1614,6 +1816,10 @@ def embed_actor_rig_extras(glb_path: str, rig_meta: dict) -> None:
         }
         if rig_meta.get("rigidAttachments"):
             pm_extras["rigidAttachments"] = list(rig_meta["rigidAttachments"])
+        if rig_meta.get("autoRigWarning"):
+            pm_extras["autoRigWarning"] = str(rig_meta["autoRigWarning"])
+        if rig_meta.get("autoRigRecommendation"):
+            pm_extras["autoRigRecommendation"] = str(rig_meta["autoRigRecommendation"])
         extras["pressmake"] = pm_extras
 
     json_bytes = json.dumps(doc, separators=(",", ":")).encode("utf-8")
@@ -1643,6 +1849,17 @@ def update_actor_sidecar(sidecar_path: str, rig_meta: dict) -> None:
     existing["rigStatus"] = str(rig_meta["rigStatus"])
     if rig_meta.get("rigidAttachments"):
         existing["rigidAttachments"] = list(rig_meta["rigidAttachments"])
+    if rig_meta.get("autoRigWarning"):
+        warning_text = str(rig_meta["autoRigWarning"])
+        existing["autoRigWarning"] = warning_text
+        if rig_meta.get("autoRigRecommendation"):
+            existing["autoRigRecommendation"] = str(rig_meta["autoRigRecommendation"])
+        warnings_list = existing.get("warnings")
+        if not isinstance(warnings_list, list):
+            warnings_list = []
+            existing["warnings"] = warnings_list
+        if warning_text not in warnings_list:
+            warnings_list.append(warning_text)
     with open(sidecar_path, "w", encoding="utf-8") as stream:
         json.dump(existing, stream, indent=2)
         stream.write("\n")
@@ -2091,6 +2308,7 @@ def main():
         simplify_static_meshes(meshes, max_triangles)
     normalize_meshes(meshes, target_height)
     rigid_attachment_records = []
+    auto_rig_warnings = []
     if not armatures and role == "humanoid_actor" and auto_rig:
         canonical_hint_names = {"hand_item_l", "hand_item_r", "lowerarm_l", "hand_l", "hand_r"}
         body_points = []
@@ -2140,11 +2358,18 @@ def main():
                     detect_detached_rigid=rigid_attachments,
                     smooth_weights=smooth_weights,
                     proportions=proportions,
+                    diagnostics_out=auto_rig_warnings,
                 )
                 rigid_attachment_records.extend(detached)
         armatures = [o for o in bpy.context.scene.objects if o.type == "ARMATURE"]
 
-    rig_meta = analyze_actor_rig(meshes, armatures, role, rigid_attachments=rigid_attachment_records)
+    rig_meta = analyze_actor_rig(
+        meshes,
+        armatures,
+        role,
+        rigid_attachments=rigid_attachment_records,
+        auto_rig_warnings=auto_rig_warnings,
+    )
     apply_material_styling(role, style_preset, style_mode)
 
     export_options = {"export_draco_mesh_compression_enable": False}

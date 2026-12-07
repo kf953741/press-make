@@ -1,5 +1,16 @@
 import { z } from "zod";
-import { SceneAuditCameraStyleSchema, type LookPresetId, type SceneAuditPolicy } from "./look-spec.js";
+import {
+  SceneAuditCameraStyleSchema,
+  resolveCameraStyleForPrompt,
+  type LookPresetId,
+  type SceneAuditCameraStyle,
+  type SceneAuditPolicy,
+} from "./look-spec.js";
+
+/** Minimum downward camera pitch (deg) measured from `camera.matrixWorld` to auto-identify an overhead top-down arena camera. */
+export const TOP_DOWN_ARENA_MEASURED_PITCH_MIN_DEG = 38;
+/** Minimum downward camera pitch (deg) required when a live scene/camera explicitly declares `"top-down-arena"` (covers classic 35.264° isometric). */
+export const TOP_DOWN_ARENA_DECLARED_PITCH_MIN_DEG = 32;
 
 export const SCENE_AUDIT_THRESHOLDS = Object.freeze({
   minShadowReceiverDeltaRatio: 0.005,
@@ -82,6 +93,8 @@ export const SceneAuditViewportReportSchema = z
     heroOcclusionRatio: z.number().finite().min(0).max(1).optional(),
     /** Optional framing style hint declared by the live scene probe (e.g. top-down MOBA arena). */
     cameraStyle: SceneAuditCameraStyleSchema.optional(),
+    /** Measured downward camera pitch below horizontal in degrees from `camera.matrixWorld`. */
+    cameraPitchDeg: z.number().finite().min(-90).max(90).optional(),
     defects: z.array(SceneAuditFindingSchema).default([]),
   })
   .strict();
@@ -128,6 +141,48 @@ export function sceneAuditContrast(audit: SceneAuditMetricsInput, policy?: Scene
     blockingMin: nocturnal ? 0.035 : SCENE_AUDIT_THRESHOLDS.blockingMinWorldLuminanceSpread,
     warningMin: nocturnal ? 0.07 : SCENE_AUDIT_THRESHOLDS.warningMinWorldLuminanceSpread,
   };
+}
+
+export interface SceneAuditCameraContext {
+  readonly prompt?: string;
+  readonly artDirectionHint?: string;
+  readonly sceneId?: string;
+  readonly lookSpecCameraStyle?: SceneAuditCameraStyle;
+}
+
+/**
+ * Resolves the effective camera framing style for scene-audit hero-width checks:
+ * 1. Explicit `policy.cameraStyle` always wins (including explicit `"third-person"` override).
+ * 2. Trusted `lookSpecCameraStyle` when policy omits `cameraStyle`.
+ * 3. Measured overhead camera geometry (`cameraPitchDeg >= 38°`, or `>= 32°` alongside declared
+ *    `"top-down-arena"` metadata such as `createTopDownCamera` isometric `35.264°`), preventing
+ *    flat third-person games from spoofing `cameraStyle` alone.
+ * 4. Prompt / sceneId / artDirectionHint cues matching MOBA / top-down arena when policy omits `cameraStyle`.
+ * 5. Otherwise defaults strictly to `"third-person"` (preserving the `0.08` lower bound).
+ */
+export function resolveEffectiveSceneAuditCameraStyle(
+  audit: Pick<SceneAuditMetricsInput, "cameraStyle" | "cameraPitchDeg"> | undefined,
+  policy?: SceneAuditPolicy,
+  context?: SceneAuditCameraContext,
+): SceneAuditCameraStyle {
+  if (policy?.cameraStyle) return policy.cameraStyle;
+  if (context?.lookSpecCameraStyle) return context.lookSpecCameraStyle;
+
+  const pitch = audit?.cameraPitchDeg;
+  if (typeof pitch === "number" && Number.isFinite(pitch)) {
+    if (pitch >= TOP_DOWN_ARENA_MEASURED_PITCH_MIN_DEG) return "top-down-arena";
+    if (audit?.cameraStyle === "top-down-arena" && pitch >= TOP_DOWN_ARENA_DECLARED_PITCH_MIN_DEG) {
+      return "top-down-arena";
+    }
+  }
+
+  if (context) {
+    const combinedPrompt = [context.prompt, context.sceneId].filter((v): v is string => typeof v === "string" && v.trim().length > 0).join("\n");
+    const inferred = resolveCameraStyleForPrompt(combinedPrompt, context.artDirectionHint);
+    if (inferred) return inferred;
+  }
+
+  return "third-person";
 }
 
 /**
@@ -236,7 +291,7 @@ export function evaluateSceneAuditFindings(
   }
 
   // 5. Hero framing check (clipped hero or tiny/oversized hero silhouette in camera frustum).
-  const isTopDownArena = policy?.cameraStyle === "top-down-arena";
+  const isTopDownArena = resolveEffectiveSceneAuditCameraStyle(audit, policy) === "top-down-arena";
   const minHeroWidth = openWater
     ? 0.05
     : isTopDownArena
@@ -408,6 +463,7 @@ export function normalizeSceneAuditViewportReport(
     ...(audit.heroSafeAreaClipped !== undefined ? { heroSafeAreaClipped: audit.heroSafeAreaClipped } : {}),
     ...(audit.heroOcclusionRatio !== undefined ? { heroOcclusionRatio: audit.heroOcclusionRatio } : {}),
     ...(audit.cameraStyle !== undefined ? { cameraStyle: audit.cameraStyle } : {}),
+    ...(audit.cameraPitchDeg !== undefined ? { cameraPitchDeg: audit.cameraPitchDeg } : {}),
     defects,
   });
 }

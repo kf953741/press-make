@@ -1775,4 +1775,138 @@ describe("Visual Craft Pipeline Gate & Authoritative VisualAssessment in finaliz
       await rm(root, { recursive: true, force: true });
     }
   });
+
+  it("auto-detects top-down-arena for legacy MOBA projects without sceneAuditPolicy.cameraStyle at heroViewportWidthRatio=0.078 while still warning third-person projects (P2-9)", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "pm-legacy-moba-camera-"));
+    try {
+      const framesDir = path.join(root, "frames");
+      await mkdir(framesDir, { recursive: true });
+      const legacyNoCameraStylePolicy = { lighting: "daylight" as const, setting: "land" as const };
+      const screenshots = ["frames/desktop.png", "frames/mobile.png"];
+
+      const buildRuns = (cameraOpts: { cameraPitchDeg?: number; cameraStyle?: "top-down-arena" | "third-person" }): ViewportQuality[] =>
+        BLANK_PROFILE.viewports.map(({ id }) => ({
+          viewport: id,
+          frames: { ...richFrames, playingViewport: id, actionViewport: id },
+          runtime: {
+            ...BASE_RUNTIME,
+            lookPreset: "stylized-cel",
+            postProcessActive: true,
+            iblLoaded: true,
+            heroAssetKind: "glb",
+            foregroundBoxCityRatio: 0.08,
+            renderCapabilityTier: id === "desktop" ? "high-desktop" : "mobile-portrait",
+            sceneAudit: {
+              schemaVersion: 2,
+              viewportId: id,
+              actionFrame: { tick: richFrames.actionTick, sha256Hex: sha256Hex(richFrames.actionPng) },
+              probeDetected: true,
+              shadowMapEnabled: true,
+              activeShadowLightCount: 1,
+              visibleShadowCasterCount: 4,
+              visibleShadowReceiverCount: 4,
+              shadowReceiverDeltaRatio: 0.08,
+              unlitOpaqueWorldMeshRatio: 0,
+              unlitOpaqueWorldTriangleRatio: 0,
+              repeatedPrimitiveDressingInstances: 4,
+              texturedWorldSurfaceCount: 4,
+              heroViewportWidthRatio: 0.078,
+              heroClipped: false,
+              focalGeometry: "detailed",
+              foregroundBoxScreenCoverage: 0.08,
+              worldLuminanceSpreadP95P10: 0.42,
+              ...cameraOpts,
+              defects: [],
+            },
+          },
+        }));
+
+      const makeEvidence = async (
+        evidenceId: string,
+        profileOverride: Partial<PlaytestProfile>,
+        runs: ViewportQuality[],
+      ) => {
+        for (const run of runs) await persistViewportQualityFrames(run, framesDir, root);
+        const profile: PlaytestProfile = {
+          ...BLANK_PROFILE,
+          lookPreset: "stylized-cel",
+          sceneAuditPolicy: legacyNoCameraStylePolicy,
+          mandatoryAssertions: ["boot"],
+          ...profileOverride,
+        };
+        return finalizeGatedEvidence({
+          evidenceId,
+          artifactDigestHex: DIGEST,
+          suiteVersion: "2.0.0",
+          profile,
+          seed: 42,
+          startSceneId: profile.defaultSceneId,
+          environments,
+          assertions: profile.viewports.map((vp, i) => ({
+            id: "boot",
+            viewportId: vp.id,
+            name: "Boot",
+            mandatory: true,
+            passed: true,
+            screenshotPath: screenshots[i]!,
+          })),
+          contactSheetPaths: screenshots,
+          tracePath: "trace.json",
+          consoleErrors: [],
+          waivedConsoleErrors: [],
+          pageErrors: [],
+          allViewportsDetectedHook: true,
+          durationMs: 700,
+          qualityRuns: runs,
+        });
+      };
+
+      // 1. Legacy project omitting cameraStyle, with overhead camera pitch (55 deg) -> 0 HERO_FRAMING_OFF warnings!
+      const overheadEv = await makeEvidence(
+        "ev-legacy-overhead",
+        { defaultSceneId: "main" },
+        buildRuns({ cameraPitchDeg: 55 }),
+      );
+      expect(overheadEv.promotable).toBe(true);
+      expect(overheadEv.visualAssessment?.verdict).toBe("ship");
+      expect(overheadEv.sceneAudit?.warningDefectCodes).not.toContain("HERO_FRAMING_OFF");
+      expect(overheadEv.visualAssessment?.sceneAudit?.warningDefectCodes).not.toContain("HERO_FRAMING_OFF");
+
+      // 2. Legacy MOBA sceneId cue without cameraStyle or cameraPitchDeg -> 0 HERO_FRAMING_OFF warnings!
+      const mobaCueEv = await makeEvidence(
+        "ev-legacy-moba-cue",
+        { defaultSceneId: "starfall-rift-moba" },
+        buildRuns({}),
+      );
+      expect(mobaCueEv.promotable).toBe(true);
+      expect(mobaCueEv.sceneAudit?.warningDefectCodes).not.toContain("HERO_FRAMING_OFF");
+
+      // 3. Ordinary third-person project (18 deg camera pitch, generic sceneId) STILL warns HERO_FRAMING_OFF at 0.078!
+      const thirdPersonEv = await makeEvidence(
+        "ev-third-person-small",
+        { defaultSceneId: "main" },
+        buildRuns({ cameraPitchDeg: 18 }),
+      );
+      expect(thirdPersonEv.sceneAudit?.warningDefectCodes).toContain("HERO_FRAMING_OFF");
+      expect(thirdPersonEv.visualAssessment?.sceneAudit?.warningDefectCodes).toContain("HERO_FRAMING_OFF");
+
+      // 4. Direct evaluateDeliverableQuality with lookSpecCameraStyle / prompt cues also suppresses false warning.
+      const directMoba = evaluateDeliverableQuality({
+        artifactDigestHex: DIGEST,
+        suiteVersion: "2.0.0",
+        archetypeId: "custom-3d-runtime",
+        lookPreset: "stylized-cel",
+        sceneAuditPolicy: legacyNoCameraStylePolicy,
+        lookSpecCameraStyle: "top-down-arena",
+        gameplayVerified: true,
+        frames: { ...richFrames, playingViewport: "desktop", actionViewport: "desktop" },
+        runtime: buildRuns({})[0]!.runtime,
+      });
+      const auditCheck = directMoba.checks.find((c) => c.id === "visual_scene_craft_audit");
+      expect(auditCheck?.passed).toBe(true);
+      expect(auditCheck?.detail).not.toContain("HERO_FRAMING_OFF");
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
 });

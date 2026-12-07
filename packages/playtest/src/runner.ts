@@ -490,18 +490,11 @@ export class PlaywrightPlaytestRunner {
       }
 
       if (!navigationError) {
-        await page
-          .waitForFunction(
-            (requireHook: boolean) => {
-              const hook = (window as unknown as { __PRESSMAKE__?: { isReady?: () => boolean; getSnapshot?: unknown } }).__PRESSMAKE__;
-              if (hook && typeof hook.isReady === "function" && !hook.isReady()) return false;
-              if (hook && typeof hook.getSnapshot === "function") return true;
-              return !requireHook && Boolean(document.querySelector("canvas"));
-            },
-            params.profile.requiresPressMakeHook,
-            { timeout: Math.min(params.profile.bootTimeoutMs, 6000) },
-          )
-          .catch(() => {});
+        await waitForPlaytestBootReady(
+          page,
+          params.profile.requiresPressMakeHook,
+          Math.min(params.profile.bootTimeoutMs, 6000),
+        );
         await page.waitForTimeout(140);
       }
 
@@ -790,10 +783,10 @@ export class PlaywrightPlaytestRunner {
       });
       const url = `${baseUrl}/?seed=${params.seed}&scene=${encodeURIComponent(params.startSceneId)}`;
       await page.goto(url, { waitUntil: "domcontentloaded", timeout: params.profile.bootTimeoutMs });
-      await page.waitForFunction(() => {
-        const hook = (window as typeof window & { __PRESSMAKE__?: { isReady?: () => boolean; getSnapshot?: () => unknown } }).__PRESSMAKE__;
+      await page.waitForFunction(async () => {
+        const hook = (window as typeof window & { __PRESSMAKE__?: { isReady?: () => boolean | Promise<boolean>; getSnapshot?: () => unknown } }).__PRESSMAKE__;
         if (!hook) return false;
-        if (typeof hook.isReady === "function") return Boolean(hook.isReady());
+        if (typeof hook.isReady === "function") return Boolean(await hook.isReady());
         return typeof hook.getSnapshot === "function" && hook.getSnapshot() !== null && hook.getSnapshot() !== undefined;
       }, undefined, { timeout: params.profile.bootTimeoutMs });
       const beforeStart = await readSnapshotSafe(page);
@@ -1245,6 +1238,7 @@ export class PlaywrightPlaytestRunner {
       }
 
       if (!navigationError && probe.hasHook) {
+        await waitForPlaytestBootReady(page, true, effectiveBootTimeoutMs);
         await page.evaluate(inPageInstallRecorder(gameplayMode, hasExtendedProbes));
       }
 
@@ -1749,6 +1743,7 @@ export class PlaywrightPlaytestRunner {
               break;
             }
           }
+          await waitForPlaytestBootReady(page, true, Math.min(effectiveBootTimeoutMs, 5000));
           await page.evaluate(IN_PAGE_CLEAR_RECORDER_FN);
           await page.waitForTimeout(80);
           const snapAfterRes = await readSnapshotSafe(page);
@@ -1922,9 +1917,9 @@ export class PlaywrightPlaytestRunner {
               });
               await idlePage.goto(url, { waitUntil: "domcontentloaded", timeout });
               await idlePage.waitForFunction(
-                () => {
-                  const hook = (window as unknown as { __PRESSMAKE__?: { getSnapshot?: unknown; isReady?: () => boolean } }).__PRESSMAKE__;
-                  return typeof hook?.getSnapshot === "function" && (hook.isReady?.() ?? true);
+                async () => {
+                  const hook = (window as unknown as { __PRESSMAKE__?: { getSnapshot?: unknown; isReady?: () => boolean | Promise<boolean> } }).__PRESSMAKE__;
+                  return typeof hook?.getSnapshot === "function" && (typeof hook.isReady !== "function" || Boolean(await hook.isReady()));
                 },
                 undefined, { timeout },
               );
@@ -2372,9 +2367,9 @@ export class PlaywrightPlaytestRunner {
       await page.goto(params.url, { waitUntil: "domcontentloaded", timeout: params.profile.bootTimeoutMs });
       await page
         .waitForFunction(
-          () => {
-            const hook = (window as unknown as { __PRESSMAKE__?: { getSnapshot?: unknown; isReady?: () => boolean } }).__PRESSMAKE__;
-            return typeof hook?.getSnapshot === "function" && (hook.isReady?.() ?? true);
+          async () => {
+            const hook = (window as unknown as { __PRESSMAKE__?: { getSnapshot?: unknown; isReady?: () => boolean | Promise<boolean> } }).__PRESSMAKE__;
+            return typeof hook?.getSnapshot === "function" && (typeof hook.isReady !== "function" || Boolean(await hook.isReady()));
           },
           undefined,
           { timeout: params.profile.bootTimeoutMs },
@@ -2666,18 +2661,18 @@ async function triggerRealStart(
   }
 }
 
-async function waitForPlaytestBootReady(
-  page: Page,
+export async function waitForPlaytestBootReady(
+  page: Pick<Page, "waitForFunction">,
   requireHook: boolean,
   timeoutMs: number,
 ): Promise<void> {
   await page
     .waitForFunction(
-      (needsHook: boolean) => {
+      async (needsHook: boolean) => {
         const hook = (window as unknown as {
-          __PRESSMAKE__?: { isReady?: () => boolean; getSnapshot?: unknown };
+          __PRESSMAKE__?: { isReady?: () => boolean | Promise<boolean>; getSnapshot?: unknown };
         }).__PRESSMAKE__;
-        if (hook && typeof hook.isReady === "function" && !hook.isReady()) return false;
+        if (hook && typeof hook.isReady === "function" && !(await hook.isReady())) return false;
         if (hook && typeof hook.getSnapshot === "function") return true;
         return !needsHook && Boolean(document.querySelector("canvas"));
       },

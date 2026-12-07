@@ -139,6 +139,8 @@ export function collectHeroLocalBounds(model: THREE.Object3D): HeroLocalBoundsRe
     const box = new THREE.Box3();
     const mesh = node as THREE.Mesh;
     if (
+      !node.visible ||
+      node.userData?.ignoreBounds === true ||
       (mesh.isMesh && isAuthoredOutline(mesh)) ||
       ["vfx", "effect", "contact-shadow"].includes(node.userData.pressmakeRole)
     ) {

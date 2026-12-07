@@ -891,6 +891,9 @@ export function createThirdPersonOrbitCamera(
   opts: ThirdPersonOrbitCameraOptions = {},
 ): ThirdPersonOrbitCamera {
   applyFovOverride(camera, opts.fov);
+  if (camera.userData && typeof camera.userData === "object") {
+    camera.userData.pressmakeCameraStyle = "third-person";
+  }
   const minDistance = finiteOr(opts.minDistance, 1.5, 0.05);
   const maxDistance = Math.max(minDistance, finiteOr(opts.maxDistance, 14, 0.05));
   const minPitch = finiteOr(opts.minPitch, -0.6);
@@ -1121,6 +1124,10 @@ export function createTopDownCamera(
 ): TopDownCamera {
   applyFovOverride(camera, opts.fov);
   const iso = Boolean(opts.isometric);
+  if (camera.userData && typeof camera.userData === "object") {
+    camera.userData.pressmakeCameraStyle = "top-down-arena";
+    camera.userData.pressmakeCameraMode = iso ? "isometric" : "top-down";
+  }
   let yawRad = THREE.MathUtils.degToRad(finiteOr(opts.yawDeg, iso ? 45 : 0));
   const pitchRad = THREE.MathUtils.degToRad(clamp(finiteOr(opts.pitchDeg, iso ? 35.264 : 58), 5, 89.5));
   const minDistance = finiteOr(opts.minDistance, 4, 0.1);
