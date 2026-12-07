@@ -158,7 +158,7 @@ export interface GlbInspectionReport {
 
 export interface WorkspaceMediaAssetPreview {
   path: string;
-  kind: "audio" | "image" | "model3d";
+  kind: "audio" | "image" | "model3d" | "vfx";
   bytes: number;
   mimeType?: string;
   dataUrl?: string;
@@ -1401,6 +1401,7 @@ export interface PressMakeDesktopBridge extends Partial<PressMakeCloudDesktopBri
     relPath: string;
     allowLargeGlb?: boolean;
     metadataOnly?: boolean;
+    turnToken?: string;
   }): Promise<WorkspaceMediaAssetPreview>;
   submitManualFileEdit(req: {
     projectId: string;

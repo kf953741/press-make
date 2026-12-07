@@ -1,0 +1,840 @@
+/* ============================================================================
+ * Press Make — Progressive Live-Growth Preview (Apple HIG & macOS Craft)
+ * Standalone modular stylesheet (zero edits to styles.css)
+ * Supports both Dark (default) and Light themes via --pm-* tokens.
+ * ============================================================================ */
+
+:root {
+  --pm-lg-glass: rgba(28, 30, 36, 0.84);
+  --pm-lg-glass-strong: rgba(24, 26, 32, 0.90);
+  --pm-lg-top-highlight: rgba(255, 255, 255, 0.10);
+  --pm-lg-ring: rgba(255, 255, 255, 0.08);
+  --pm-lg-tonal: rgba(255, 255, 255, 0.075);
+  --pm-lg-tonal-hover: rgba(255, 255, 255, 0.13);
+  --pm-lg-tonal-active: rgba(255, 255, 255, 0.18);
+  --pm-lg-shadow: 0 12px 32px rgba(0, 0, 0, 0.44), 0 2px 8px rgba(0, 0, 0, 0.24);
+  --pm-lg-popover-shadow: 0 20px 52px rgba(0, 0, 0, 0.56), 0 2px 10px rgba(0, 0, 0, 0.28);
+  --pm-lg-thumb-bg: rgba(255, 255, 255, 0.045);
+  --pm-lg-timeline-bg: rgba(16, 18, 23, 0.92);
+  --pm-lg-primary-bg: rgba(255, 255, 255, 0.92);
+  --pm-lg-primary-fg: #111216;
+  --pm-lg-primary-hover: #ffffff;
+}
+
+:root[data-theme="light"],
+[data-theme="light"] {
+  --pm-lg-glass: rgba(252, 252, 251, 0.88);
+  --pm-lg-glass-strong: rgba(252, 252, 251, 0.94);
+  --pm-lg-top-highlight: rgba(255, 255, 255, 0.85);
+  --pm-lg-ring: rgba(15, 20, 28, 0.09);
+  --pm-lg-tonal: rgba(15, 20, 28, 0.055);
+  --pm-lg-tonal-hover: rgba(15, 20, 28, 0.10);
+  --pm-lg-tonal-active: rgba(15, 20, 28, 0.14);
+  --pm-lg-shadow: 0 10px 28px rgba(15, 20, 28, 0.14), 0 1px 4px rgba(15, 20, 28, 0.08);
+  --pm-lg-popover-shadow: 0 18px 44px rgba(15, 20, 28, 0.18), 0 2px 8px rgba(15, 20, 28, 0.08);
+  --pm-lg-thumb-bg: rgba(15, 20, 28, 0.055);
+  --pm-lg-timeline-bg: rgba(246, 246, 244, 0.95);
+  --pm-lg-primary-bg: #18181b;
+  --pm-lg-primary-fg: #ffffff;
+  --pm-lg-primary-hover: #27272a;
+}
+
+.pm-lg-hud.hidden,
+.pm-lg-bubbles.hidden,
+.pm-lg-timeline.hidden,
+.pm-lg-timeline-body.hidden,
+.pm-lg-milestone-popover.hidden {
+  display: none;
+}
+
+/* ----------------------------------------------------------------------------
+ * 1. Calm Top Stage Status Pill & Live Update Badge (#live-growth-hud)
+ * ---------------------------------------------------------------------------- */
+
+.pm-lg-hud {
+  position: absolute;
+  top: 14px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 15;
+  max-width: calc(100% - 32px);
+  pointer-events: none;
+  display: flex;
+  justify-content: center;
+}
+
+.pm-lg-pill {
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  max-width: 100%;
+  min-height: 34px;
+  padding: 4px 8px 4px 12px;
+  border-radius: 999px;
+  border: 0;
+  background: var(--pm-lg-glass);
+  backdrop-filter: blur(24px) saturate(180%);
+  -webkit-backdrop-filter: blur(24px) saturate(180%);
+  box-shadow:
+    var(--pm-lg-shadow),
+    inset 0 1px 0 var(--pm-lg-top-highlight),
+    inset 0 0 0 1px var(--pm-lg-ring);
+  color: var(--pm-text);
+  font-family: var(--pm-font-sans);
+  font-variant-numeric: tabular-nums;
+  animation: pmLgFadeLift 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.pm-lg-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  flex-shrink: 0;
+}
+
+.pm-lg-dot.is-ready {
+  background: var(--pm-mint);
+}
+
+.pm-lg-dot.is-building {
+  background: var(--pm-amber);
+  animation: pmLgPulse 1.6s ease-in-out infinite;
+}
+
+.pm-lg-pill-copy {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+}
+
+.pm-lg-pill-title {
+  font-size: 12.5px;
+  font-weight: 540;
+  letter-spacing: -0.01em;
+  color: var(--pm-text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.pm-lg-pill-sub {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--pm-text-2);
+  white-space: nowrap;
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.pm-lg-mute-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 999px;
+  background: var(--pm-lg-tonal);
+  color: var(--pm-text-2);
+  font-family: var(--pm-font-sans);
+  font-size: 11.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition:
+    background 150ms cubic-bezier(0.22, 1, 0.36, 1),
+    color 150ms ease;
+}
+
+.pm-lg-mute-btn:hover {
+  background: var(--pm-lg-tonal-hover);
+  color: var(--pm-text);
+}
+
+.pm-lg-mute-btn.is-muted {
+  color: var(--pm-text);
+  background: var(--pm-lg-tonal-hover);
+}
+
+.pm-lg-mute-btn.is-muted:hover {
+  background: var(--pm-lg-tonal-active);
+}
+
+/* ----------------------------------------------------------------------------
+ * 2. Live Asset & Playtest Bubble Stream (#live-growth-bubbles)
+ * ---------------------------------------------------------------------------- */
+
+.pm-lg-bubbles {
+  position: absolute;
+  right: 16px;
+  bottom: 16px;
+  z-index: 15;
+  width: min(264px, calc(100% - 32px));
+  max-height: calc(100% - 68px);
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 6px;
+  pointer-events: none;
+  font-family: var(--pm-font-sans);
+}
+
+.pm-lg-bubbles-head {
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 5px;
+  border-radius: 999px;
+  background: var(--pm-lg-glass);
+  backdrop-filter: blur(24px) saturate(180%);
+  -webkit-backdrop-filter: blur(24px) saturate(180%);
+  box-shadow:
+    var(--pm-lg-shadow),
+    inset 0 1px 0 var(--pm-lg-top-highlight),
+    inset 0 0 0 1px var(--pm-lg-ring);
+}
+
+.pm-lg-bubbles-toggle,
+.pm-lg-bubbles-clear {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 22px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--pm-text-2);
+  font-family: var(--pm-font-sans);
+  font-size: 11px;
+  font-weight: 520;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+  transition: background 140ms ease, color 140ms ease;
+}
+
+.pm-lg-bubbles-toggle:hover,
+.pm-lg-bubbles-clear:hover {
+  background: var(--pm-lg-tonal-hover);
+  color: var(--pm-text);
+}
+
+.pm-lg-bubbles-chevron {
+  color: var(--pm-text-3);
+  font-size: 10.5px;
+}
+
+.pm-lg-bubbles-list {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  overflow-y: auto;
+  padding: 2px;
+  pointer-events: none;
+}
+
+.pm-lg-bubble-card {
+  position: relative;
+  pointer-events: auto;
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 9px 26px 9px 10px;
+  border: 0;
+  border-radius: 12px;
+  background: var(--pm-lg-glass);
+  backdrop-filter: blur(24px) saturate(180%);
+  -webkit-backdrop-filter: blur(24px) saturate(180%);
+  box-shadow:
+    var(--pm-lg-shadow),
+    inset 0 1px 0 var(--pm-lg-top-highlight),
+    inset 0 0 0 1px var(--pm-lg-ring);
+  color: var(--pm-text);
+  animation: pmLgFadeLift 200ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.pm-lg-bubble-card[data-bubble-kind="image"],
+.pm-lg-bubble-card[data-bubble-kind="playtest_screenshot"] {
+  padding: 7px;
+}
+
+.pm-lg-bubble-media {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  border-radius: 8px;
+  overflow: hidden;
+  background: var(--pm-lg-thumb-bg);
+}
+
+.pm-lg-bubble-media::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  box-shadow: inset 0 0 0 1px var(--pm-lg-ring);
+  pointer-events: none;
+}
+
+.pm-lg-bubble-thumb {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.pm-lg-bubble-row {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+}
+
+.pm-lg-bubble-glyph {
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  background: var(--pm-lg-tonal);
+  color: var(--pm-text-2);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.pm-lg-bubble-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+  padding: 0 2px;
+}
+
+.pm-lg-bubble-title {
+  font-size: 12px;
+  font-weight: 560;
+  line-height: 1.3;
+  letter-spacing: -0.01em;
+  color: var(--pm-text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.pm-lg-bubble-sub {
+  font-size: 11px;
+  line-height: 1.3;
+  color: var(--pm-text-2);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.pm-lg-vfx-swatches {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding-left: 2px;
+}
+
+.pm-lg-vfx-swatch {
+  width: 11px;
+  height: 11px;
+  border-radius: 999px;
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.22);
+  flex-shrink: 0;
+}
+
+[data-theme="light"] .pm-lg-vfx-swatch {
+  box-shadow: inset 0 0 0 1px rgba(15, 20, 28, 0.16);
+}
+
+.pm-lg-audio-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 999px;
+  background: var(--pm-lg-tonal);
+  color: var(--pm-text);
+  font-family: var(--pm-font-sans);
+  font-size: 11.5px;
+  font-weight: 540;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 140ms ease, color 140ms ease;
+}
+
+.pm-lg-audio-btn:hover:not(:disabled) {
+  background: var(--pm-lg-tonal-hover);
+}
+
+.pm-lg-audio-btn.is-playing {
+  background: var(--pm-lg-primary-bg);
+  color: var(--pm-lg-primary-fg);
+}
+
+.pm-lg-audio-btn:disabled {
+  opacity: 0.56;
+  cursor: wait;
+}
+
+.pm-lg-bubble-dismiss {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  width: 20px;
+  height: 20px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--pm-text-3);
+  font-size: 13px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  opacity: 0.72;
+  transition: background 130ms ease, color 130ms ease, opacity 130ms ease;
+}
+
+.pm-lg-bubble-card[data-bubble-kind="image"] .pm-lg-bubble-dismiss,
+.pm-lg-bubble-card[data-bubble-kind="playtest_screenshot"] .pm-lg-bubble-dismiss {
+  top: 11px;
+  right: 11px;
+  background: rgba(15, 17, 22, 0.64);
+  color: rgba(255, 255, 255, 0.86);
+}
+
+.pm-lg-bubble-dismiss:hover {
+  opacity: 1;
+  background: var(--pm-lg-tonal-hover);
+  color: var(--pm-text);
+}
+
+/* ----------------------------------------------------------------------------
+ * 3. Collapsible Growth Milestone Timeline Strip (#live-growth-timeline)
+ * Note: Intentionally NO backdrop-filter/transform on the outer strip so the
+ * child .pm-lg-milestone-popover remains strictly viewport-anchored (position:fixed).
+ * ---------------------------------------------------------------------------- */
+
+.pm-lg-timeline {
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--pm-lg-timeline-bg);
+  border-top: 1px solid var(--pm-line);
+  font-family: var(--pm-font-sans);
+  user-select: none;
+}
+
+.stage-pane[data-has-project="false"] .pm-lg-timeline,
+.window.stage-fullscreen .pm-lg-timeline {
+  display: none;
+}
+
+.pm-lg-timeline-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  height: 30px;
+  padding: 0 12px;
+}
+
+.pm-lg-timeline-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 22px;
+  padding: 0 6px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--pm-text-2);
+  font-family: var(--pm-font-sans);
+  font-size: 11.5px;
+  font-weight: 540;
+  cursor: pointer;
+  transition: background 140ms ease, color 140ms ease;
+}
+
+.pm-lg-timeline-toggle:hover {
+  background: var(--pm-lg-tonal);
+  color: var(--pm-text);
+}
+
+.pm-lg-timeline-live-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--pm-mint);
+  animation: pmLgPulse 1.6s ease-in-out infinite;
+}
+
+.pm-lg-timeline-title {
+  letter-spacing: -0.005em;
+}
+
+.pm-lg-timeline-count {
+  color: var(--pm-text-3);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.pm-lg-timeline-summary {
+  font-size: 11px;
+  color: var(--pm-text-3);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+
+.pm-lg-timeline-body {
+  padding: 2px 12px 10px;
+}
+
+.pm-lg-timeline-track {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  overflow-x: auto;
+  padding-bottom: 2px;
+}
+
+.pm-lg-milestone-arrow {
+  align-self: center;
+  margin-bottom: 20px;
+  font-size: 11px;
+  color: var(--pm-text-3);
+  flex-shrink: 0;
+  opacity: 0.65;
+}
+
+.pm-lg-milestone-item {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  width: 112px;
+  flex-shrink: 0;
+}
+
+.pm-lg-milestone-card {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  width: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--pm-text);
+  text-align: left;
+  cursor: pointer;
+}
+
+.pm-lg-milestone-thumb {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  border-radius: 7px;
+  overflow: hidden;
+  background: var(--pm-lg-thumb-bg);
+  transition: transform 200ms cubic-bezier(0.22, 1, 0.36, 1), opacity 160ms ease;
+}
+
+.pm-lg-milestone-thumb::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  box-shadow: inset 0 0 0 1px var(--pm-lg-ring);
+  pointer-events: none;
+  transition: box-shadow 160ms ease;
+}
+
+.pm-lg-milestone-card:hover .pm-lg-milestone-thumb {
+  transform: scale(1.02);
+}
+
+.pm-lg-milestone-item.is-active .pm-lg-milestone-thumb::after {
+  box-shadow: inset 0 0 0 1.5px var(--pm-text);
+}
+
+.pm-lg-milestone-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.pm-lg-milestone-placeholder {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--pm-text-3);
+}
+
+.pm-lg-milestone-caption {
+  display: flex;
+  align-items: baseline;
+  gap: 5px;
+  min-width: 0;
+  padding: 0 1px;
+}
+
+.pm-lg-milestone-code {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--pm-text-2);
+  font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
+}
+
+.pm-lg-milestone-item.is-active .pm-lg-milestone-code {
+  color: var(--pm-text);
+}
+
+.pm-lg-milestone-item.is-live .pm-lg-milestone-code {
+  color: var(--pm-mint);
+}
+
+.pm-lg-milestone-label {
+  font-size: 11px;
+  font-weight: 480;
+  color: var(--pm-text-2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+
+.pm-lg-milestone-item.is-active .pm-lg-milestone-label {
+  color: var(--pm-text);
+  font-weight: 560;
+}
+
+.pm-lg-milestone-rollback {
+  align-self: flex-start;
+  height: 20px;
+  padding: 0 7px;
+  border: 0;
+  border-radius: 5px;
+  background: var(--pm-lg-tonal);
+  color: var(--pm-text-2);
+  font-family: var(--pm-font-sans);
+  font-size: 10.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 140ms ease, color 140ms ease;
+}
+
+.pm-lg-milestone-rollback:hover:not(:disabled) {
+  background: var(--pm-lg-tonal-hover);
+  color: var(--pm-text);
+}
+
+.pm-lg-milestone-rollback:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+}
+
+/* ----------------------------------------------------------------------------
+ * 4. Anchored Frosted Milestone Preview Popover
+ * ---------------------------------------------------------------------------- */
+
+.pm-lg-milestone-popover {
+  position: fixed;
+  z-index: 68;
+  width: 264px;
+  padding: 8px;
+  border: 0;
+  border-radius: 13px;
+  background: var(--pm-lg-glass-strong);
+  backdrop-filter: blur(24px) saturate(180%);
+  -webkit-backdrop-filter: blur(24px) saturate(180%);
+  box-shadow:
+    var(--pm-lg-popover-shadow),
+    inset 0 1px 0 var(--pm-lg-top-highlight),
+    inset 0 0 0 1px var(--pm-lg-ring);
+  color: var(--pm-text);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  animation: pmLgFadeLift 150ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.pm-lg-popover-media {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  border-radius: 8px;
+  overflow: hidden;
+  background: var(--pm-lg-thumb-bg);
+}
+
+.pm-lg-popover-media::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  box-shadow: inset 0 0 0 1px var(--pm-lg-ring);
+  pointer-events: none;
+}
+
+.pm-lg-popover-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.pm-lg-popover-placeholder {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  color: var(--pm-text-3);
+  font-size: 11px;
+}
+
+.pm-lg-popover-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 2px;
+}
+
+.pm-lg-popover-code {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--pm-text-2);
+  font-variant-numeric: tabular-nums;
+}
+
+.pm-lg-popover-time {
+  font-size: 11px;
+  color: var(--pm-text-3);
+  font-variant-numeric: tabular-nums;
+}
+
+.pm-lg-popover-title {
+  padding: 0 2px;
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1.35;
+  letter-spacing: -0.01em;
+  color: var(--pm-text);
+}
+
+.pm-lg-popover-detail {
+  padding: 0 2px;
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--pm-text-2);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.pm-lg-popover-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding-top: 2px;
+}
+
+.pm-lg-popover-btn {
+  flex: 1;
+  min-width: 0;
+  height: 27px;
+  padding: 0 9px;
+  border: 0;
+  border-radius: 7px;
+  background: var(--pm-lg-tonal);
+  color: var(--pm-text);
+  font-family: var(--pm-font-sans);
+  font-size: 11.5px;
+  font-weight: 540;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 140ms ease, color 140ms ease;
+}
+
+.pm-lg-popover-btn:hover:not(:disabled) {
+  background: var(--pm-lg-tonal-hover);
+}
+
+.pm-lg-popover-btn.is-primary {
+  background: var(--pm-lg-primary-bg);
+  color: var(--pm-lg-primary-fg);
+}
+
+.pm-lg-popover-btn.is-primary:hover:not(:disabled) {
+  background: var(--pm-lg-primary-hover);
+}
+
+.pm-lg-popover-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+/* ----------------------------------------------------------------------------
+ * 5. Subtle Animations & Reduced Motion
+ * ---------------------------------------------------------------------------- */
+
+@keyframes pmLgFadeLift {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes pmLgPulse {
+  0%,
+  100% {
+    opacity: 0.95;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.45;
+    transform: scale(0.86);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pm-lg-pill,
+  .pm-lg-bubble-card,
+  .pm-lg-milestone-popover,
+  .pm-lg-dot.is-building,
+  .pm-lg-timeline-live-dot {
+    animation: none;
+  }
+  .pm-lg-milestone-thumb {
+    transition: none;
+  }
+}

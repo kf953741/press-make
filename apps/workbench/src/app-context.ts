@@ -16,6 +16,7 @@ import type { createSettingsModal } from "./settings-modal.js";
 import type { CreatorSessionClient } from "./session/creator-session-client.js";
 import type { StageObjectInspectorPanel } from "./session/object-inspector.js";
 import type { UiModeController } from "./ui-mode.js";
+import type { LiveGrowthController } from "./live-growth/types.js";
 
 export interface WorkbenchShell {
   showToast(message: string, durationMs?: number): void;
@@ -52,4 +53,5 @@ export interface WorkbenchAppContext {
   readonly settings: ReturnType<typeof createSettingsModal>;
   readonly creatorSession?: CreatorSessionClient;
   readonly objectInspector?: StageObjectInspectorPanel;
+  readonly liveGrowth?: LiveGrowthController;
 }

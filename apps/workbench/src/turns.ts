@@ -36,7 +36,7 @@ import { getPendingAiSettingsWrite, waitForAiSettingsWrites } from "./settings/a
 type TurnControllerContext = Pick<WorkbenchAppContext,
   "assets" | "desktop" | "dom" | "preview" | "projects" | "revisions" | "settings" | "shell"
   | "skills" | "stage" | "state" | "stream" | "tuning"
-> & Partial<Pick<WorkbenchAppContext, "creatorSession">> & {
+> & Partial<Pick<WorkbenchAppContext, "creatorSession" | "liveGrowth">> & {
   readonly uiMode?: UiModeController;
 };
 
@@ -1200,6 +1200,7 @@ export function createTurnController(context: TurnControllerContext) {
     const turnToken = makeTurnToken("ai");
     const origSessionId = snap.projectSessionId;
     let turnCancelled = false;
+    let turnOutcome: "committed" | "cancelled" | "failed" = "failed";
     let pendingRetry: ScheduledRetry | null = null;
     turnState.isMutatingTurn = true;
     turnState.activeTurnToken = turnToken;
@@ -1209,6 +1210,7 @@ export function createTurnController(context: TurnControllerContext) {
     beginTurnTimeline(
       opts?.resumeFromCandidateSourceRev ? "载入失败候选快照并准备定向修复" : "准备隔离候选环境",
     );
+    context.liveGrowth?.beginTurn(turnToken, origSessionId);
     shell.updateStatusChrome();
     context.tuning.renderTuningPanel();
     context.assets.renderAssetsPanel();
@@ -1227,6 +1229,7 @@ export function createTurnController(context: TurnControllerContext) {
         turnState.activeTurnToken !== turnToken ||
         projectState.snapshot?.projectSessionId !== origSessionId
       ) {
+        turnOutcome = "cancelled";
         context.stream.addNote("agent", "已取消本轮 AI 修改，当前可玩版本与参数草稿均已保留。", captureTimelineSnapshot("cancelled"));
         return;
       }
@@ -1258,6 +1261,7 @@ export function createTurnController(context: TurnControllerContext) {
           turnState.activeTurnToken !== turnToken ||
           projectState.snapshot?.projectSessionId !== origSessionId
         ) {
+          turnOutcome = "cancelled";
           context.stream.addNote("agent", "已取消本轮 AI 修改，当前可玩版本与参数草稿均已保留。", captureTimelineSnapshot("cancelled"));
           return;
         }
@@ -1316,6 +1320,7 @@ export function createTurnController(context: TurnControllerContext) {
       context.revisions.renderVersionPopover();
 
       if (res.committed && res.revision) {
+        turnOutcome = "committed";
         const revision = res.revision.revision;
         if (!latest || latest.pointers.previewRev !== revision) return;
         const settledTimeline = captureTimelineSnapshot("done");
@@ -1407,6 +1412,7 @@ export function createTurnController(context: TurnControllerContext) {
         });
       } else if (res.errorCode === "CANCELLED" || res.errorCode === "TURN_CANCELLED") {
         turnCancelled = true;
+        turnOutcome = "cancelled";
         const settledTimeline = captureTimelineSnapshot("cancelled");
         if (res.resumableCandidate) {
           const { candidateSourceRev, ...baseline } = res.resumableCandidate;
@@ -1543,6 +1549,7 @@ export function createTurnController(context: TurnControllerContext) {
         await showStaleFailureCandidate(origSessionId, opts?.resumeCandidateBaseline);
       } else if (turnState.activeTurnCancelledLocally || (err instanceof Error && err.name === "AbortError")) {
         turnCancelled = true;
+        turnOutcome = "cancelled";
         context.stream.addNote("agent", "已取消本轮 AI 修改，当前可玩版本与参数草稿均已保留。", captureTimelineSnapshot("cancelled"));
       } else {
         const aiDiag = classifyAiRequestError(msg, context.stream.getCurrentAiErrorContext());
@@ -1576,6 +1583,7 @@ export function createTurnController(context: TurnControllerContext) {
         localState.liveThinkingChars = 0;
         turnState.liveStreamSteps = [];
         turnState.liveTimeline = [];
+        context.liveGrowth?.finishTurn(turnOutcome, projectState.snapshot, stage.getCurrentPreview());
       }
       shell.updateStatusChrome();
       context.tuning.renderTuningPanel();
@@ -2171,9 +2179,20 @@ export function createTurnController(context: TurnControllerContext) {
       }
       const snap = projectState.snapshot;
       if (!snap || projectState.projectSwitching || seqEv.projectSessionId !== snap.projectSessionId) return;
+      if (
+        type === "live_preview_building" ||
+        type === "live_preview_updated" ||
+        type === "live_growth_bubble"
+      ) {
+        context.liveGrowth?.handleStudioEvent(seqEv);
+        return;
+      }
       if (type === "candidate_preview_ready" && seqEv.turnToken === turnState.activeTurnToken &&
           typeof ev.candidateId === "string") {
         const candidateId = ev.candidateId;
+        if (context.liveGrowth?.hasMilestoneCandidate(candidateId)) {
+          return;
+        }
         if (!stage.getCurrentPreview() && shellState.activeTab === "game") {
           void context.preview.startDraftPreview([], candidateId);
           return;
@@ -2228,6 +2247,7 @@ export function createTurnController(context: TurnControllerContext) {
       }
       if (type === "turn_cancelled" && stage.getCurrentPreview()?.turnToken &&
           stage.getCurrentPreview()?.turnToken === turnState.activeTurnToken) {
+        context.liveGrowth?.finishTurn("cancelled", projectState.snapshot, stage.getCurrentPreview());
         void context.preview.stopDraftPreview();
       }
 

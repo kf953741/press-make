@@ -25,6 +25,7 @@ const staticFiles = [
   "creator-craft/creator-craft.css",
   "slot-adoption/slot-adoption.css",
   "workshop/workshop-3d.css",
+  "live-growth/live-growth.css",
 ];
 const bundleOutputs = ["app.js", "glb-webgl.js"];
 

@@ -64,6 +64,7 @@ function normalizeConsoleMessagePayload(
 export interface StageMountOptions {
   preview: PreviewSessionInfo;
   enableBridge?: boolean;
+  muted?: boolean;
   captureFreezeFrame?: boolean;
   onFreezeFrame?: (dataUrl: string | null) => void;
   captureRect?: () => Promise<string | null>;
@@ -93,6 +94,7 @@ export class SingleStageController {
   private currentPreview: PreviewSessionInfo | null = null;
   private loadingPreview: PreviewSessionInfo | null = null;
   private activeIframe: HTMLIFrameElement | null = null;
+  private currentMuted = false;
   private mountSeq = 0;
   private abState: AbCompareState | null = null;
   private pendingUnload: Promise<boolean> | null = null;
@@ -210,19 +212,75 @@ export class SingleStageController {
     this.abState = state ? { ...state } : null;
   }
 
-  buildPreviewUrl(preview: PreviewSessionInfo, enableBridge = true): string {
-    const query = new URLSearchParams();
-    query.set("seed", String(preview.seed));
-    query.set("scene", preview.sceneId);
-    if (typeof preview.revision === "number") {
-      query.set("pm_rev", String(preview.revision));
-    } else if (preview.artifactDigestLabel) {
-      query.set("pm_art", preview.artifactDigestLabel.slice(0, 12));
+  isPreviewMuted(): boolean {
+    return this.currentMuted;
+  }
+
+  setPreviewMuted(muted: boolean): boolean {
+    this.currentMuted = Boolean(muted);
+    const activePreview = this.currentPreview;
+    const targetWindow = this.activeIframe?.contentWindow;
+    if (!activePreview || !activePreview.origin || !targetWindow) {
+      return false;
     }
-    if (enableBridge) {
-      query.set("pm_bridge", "1");
+    try {
+      targetWindow.postMessage(
+        {
+          type: "pm:preview:setMuted",
+          protocolVersion: 1,
+          muted: this.currentMuted,
+        },
+        activePreview.origin,
+      );
+      return true;
+    } catch {
+      return false;
     }
-    return `${preview.baseUrl}/?${query.toString()}`;
+  }
+
+  buildPreviewUrl(preview: PreviewSessionInfo, enableBridge = true, muted = false): string {
+    try {
+      const url = new URL(preview.baseUrl);
+      if (!url.pathname) {
+        url.pathname = "/";
+      }
+      url.searchParams.set("seed", String(preview.seed));
+      url.searchParams.set("scene", preview.sceneId);
+      if (typeof preview.revision === "number") {
+        url.searchParams.set("pm_rev", String(preview.revision));
+      } else if (preview.artifactDigestLabel) {
+        url.searchParams.set("pm_art", preview.artifactDigestLabel.slice(0, 12));
+      }
+      if (enableBridge) {
+        url.searchParams.set("pm_bridge", "1");
+      }
+      if (muted) {
+        url.searchParams.set("pm_muted", "1");
+      } else {
+        url.searchParams.delete("pm_muted");
+      }
+      return url.toString();
+    } catch {
+      const [baseOnly = preview.baseUrl, rawSearch = ""] = preview.baseUrl.split("?");
+      const normalizedBase = baseOnly.replace(/\/+$/, "");
+      const query = new URLSearchParams(rawSearch);
+      query.set("seed", String(preview.seed));
+      query.set("scene", preview.sceneId);
+      if (typeof preview.revision === "number") {
+        query.set("pm_rev", String(preview.revision));
+      } else if (preview.artifactDigestLabel) {
+        query.set("pm_art", preview.artifactDigestLabel.slice(0, 12));
+      }
+      if (enableBridge) {
+        query.set("pm_bridge", "1");
+      }
+      if (muted) {
+        query.set("pm_muted", "1");
+      } else {
+        query.delete("pm_muted");
+      }
+      return `${normalizedBase}/?${query.toString()}`;
+    }
   }
 
   private unloadIframeToBlank(iframe: HTMLIFrameElement): Promise<boolean> {
@@ -326,7 +384,7 @@ export class SingleStageController {
         cancelLoad = onLoad;
         iframe.addEventListener("load", onLoad);
         iframe.addEventListener("error", onError);
-        iframe.src = this.buildPreviewUrl(opts.preview, enableBridge);
+        iframe.src = this.buildPreviewUrl(opts.preview, enableBridge, Boolean(opts.muted));
       });
 
       if (!canContinue()) {
@@ -352,6 +410,7 @@ export class SingleStageController {
       this.currentPreview = opts.preview;
       this.loadingPreview = null;
       this.activeIframe = iframe;
+      this.currentMuted = Boolean(opts.muted);
       if (opts.abState) this.setAbState(opts.abState);
       return { preview: opts.preview, bridge: bridgeResult, mounted: true };
     } catch (err) {
@@ -374,6 +433,7 @@ export class SingleStageController {
     this.currentPreview = null;
     this.loadingPreview = null;
     this.activeIframe = null;
+    this.currentMuted = false;
     this.abState = null;
     try {
       for (const cb of this.previewTransitionListeners) cb(true);

@@ -19,7 +19,7 @@ it("builds production Workbench without sourcemaps, removes prior dev maps, and 
   await writeFile(path.join(outDir, "glb-webgl.js.map"), "stale webgl dev map");
   await exec(process.execPath, [script, "--outdir", outDir]);
 
-  expect((await readdir(outDir)).sort()).toEqual(["app.js", "cloud-community", "cloud-publish", "creator-craft", "glb-webgl.js", "index.html", "media", "model-switcher", "rail-templates-craft", "session", "slot-adoption", "studio-ux", "styles.css", "version-history", "workshop"]);
+  expect((await readdir(outDir)).sort()).toEqual(["app.js", "cloud-community", "cloud-publish", "creator-craft", "glb-webgl.js", "index.html", "live-growth", "media", "model-switcher", "rail-templates-craft", "session", "slot-adoption", "studio-ux", "styles.css", "version-history", "workshop"]);
   const mediaFiles = (await readdir(path.join(outDir, "media"))).sort();
   expect(mediaFiles).toContain("home-hero-cove.jpg");
   for (const cover of [
@@ -44,6 +44,8 @@ it("builds production Workbench without sourcemaps, removes prior dev maps, and 
   expect((await readdir(path.join(outDir, "creator-craft"))).sort()).toContain("creator-craft.css");
   expect((await readdir(path.join(outDir, "slot-adoption"))).sort()).toContain("slot-adoption.css");
   expect((await readdir(path.join(outDir, "workshop"))).sort()).toContain("workshop-3d.css");
+  expect((await readdir(path.join(outDir, "live-growth"))).sort()).toContain("live-growth.css");
+  expect(await readFile(path.join(outDir, "index.html"), "utf8")).toContain("./live-growth/live-growth.css");
   const appBundle = await readFile(path.join(outDir, "app.js"), "utf8");
   const webglBundle = await readFile(path.join(outDir, "glb-webgl.js"), "utf8");
 
@@ -61,6 +63,8 @@ it("builds production Workbench without sourcemaps, removes prior dev maps, and 
   await assertBuiltWorkbenchAssets(outDir);
   await rm(path.join(outDir, "media", "tpl-cozy-garden.webp"));
   await expect(assertBuiltWorkbenchAssets(outDir)).rejects.toThrow(/tpl-cozy-garden\.webp/);
+  await rm(path.join(outDir, "live-growth", "live-growth.css"));
+  await expect(assertBuiltWorkbenchAssets(outDir)).rejects.toThrow(/live-growth\.css/);
   await rm(path.join(outDir, "workshop", "workshop-3d.css"));
   await expect(assertBuiltWorkbenchAssets(outDir)).rejects.toThrow(/workshop-3d\.css/);
   await rm(path.join(outDir, "slot-adoption", "slot-adoption.css"));

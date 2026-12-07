@@ -9,6 +9,7 @@ import {
 import { createCodeDiff } from "./code-diff.js";
 import { bindWorkbenchDom, el } from "./dom.js";
 import { createExportPopover } from "./exports.js";
+import { createLiveGrowthController } from "./live-growth/index.js";
 import { MODEL_SWITCHER_DISMISS_EVENT } from "./model-switcher/index.js";
 import { createPreviewStage, formatQrSvgDataUrl } from "./preview-stage.js";
 import { createProjectsWorkspace } from "./projects-workspace.js";
@@ -193,6 +194,7 @@ function startWorkbench(): void {
     get settings() { return settings; },
     get creatorSession() { return creatorSession; },
     get objectInspector() { return objectInspector; },
+    get liveGrowth() { return liveGrowth; },
   };
 
   const creatorSession = new CreatorSessionClient({
@@ -353,12 +355,54 @@ function startWorkbench(): void {
     onCloseSiblingPopovers: () => {
       dismissModelSwitcherPopover();
       skills.closeSkillMentionPopover();
+      liveGrowth.closeMilestonePopover();
       preview.setStageMoreOpen(false);
       dom.bridgePopover.classList.remove("open");
       dom.exportPopover.classList.remove("open");
     },
   });
   revisions.setVersionPopover(versionHistory);
+  const liveGrowth = createLiveGrowthController({
+    hudContainer: dom.liveGrowthHud,
+    bubblesContainer: dom.liveGrowthBubbles,
+    timelineContainer: dom.liveGrowthTimeline,
+    getSnapshot: () => projectState.snapshot,
+    getMountedPreview: () => stage.getCurrentPreview(),
+    getActiveTurnToken: () => turnState.activeTurnToken,
+    isWriteRunning: () => isAnyWriteRunning() || shortcutRollbackInFlight,
+    isProjectSwitching: () => projectState.projectSwitching,
+    setPreviewMuted: (muted) => stage.setPreviewMuted(muted),
+    onMountLiveCandidate: async (candidateId, opts) => {
+      return await preview.startDraftPreview([], candidateId, opts);
+    },
+    onMountRevision: async (targetRevision, snap) => {
+      await preview.mountPreviewRevision({
+        projectSessionId: snap.projectSessionId,
+        revision: targetRevision,
+        captureFreeze: true,
+      });
+    },
+    onStartAbCompare: async (revA, revB) => {
+      await preview.startAbCompare(revA, revB);
+    },
+    onRollbackToRevision: async (targetRevision, snap) => {
+      const prevRev = snap.pointers.previewRev;
+      const curRecord = snap.revisions.find((r) => r.revision === prevRev);
+      if (curRecord?.parentRevision === targetRevision && prevRev !== null) {
+        await handleShortcutUndoRevision();
+        return;
+      }
+      await tuning.handleRollback(targetRevision);
+    },
+    onCaptureThumbnail: () => preview.captureCurrentThumbnail(),
+    readWorkspaceMediaAsset: (req) => desktop.readWorkspaceMediaAsset(req),
+    getRevisionEvidence: (req) => desktop.getRevisionEvidence(req),
+    onChromeUpdated: () => {
+      if (!controllersReady) return;
+      preview.renderDraftPreviewBar();
+      projects.renderBlankStageBanner();
+    },
+  });
   const communityPlayerModal = createCloudCommunityPlayerModal({
     backdrop: dom.cloudCommunityPlayerModal,
     bridge: desktop,
@@ -447,6 +491,7 @@ function startWorkbench(): void {
     projects.closeNewProjectModal();
     projects.hideRailHoverCard();
     versionHistory.closePopover();
+    liveGrowth.closeMilestonePopover();
     dismissModelSwitcherPopover();
     skills.closeSkillMentionPopover();
     dom.bridgePopover.classList.remove("open");
@@ -936,6 +981,7 @@ function startWorkbench(): void {
     }
 
     projects.renderBlankStageBanner();
+    if (controllersReady) liveGrowth.syncProjectSnapshot(snap, currentPreview);
     studioUx.syncProjectState(snap);
     settings.updateAiFooterChrome();
   }
@@ -1290,6 +1336,7 @@ function startWorkbench(): void {
       communityPlayerModal.dispose();
       communityGallery.dispose();
       versionHistory.dispose();
+      liveGrowth.dispose();
     });
     document.addEventListener("keydown", (ev) => {
       if (ev.isComposing) return;
@@ -1329,6 +1376,11 @@ function startWorkbench(): void {
           return;
         }
         // Priority 2: Open popovers
+        if (liveGrowth.closeMilestonePopover()) {
+          ev.preventDefault();
+          ev.stopImmediatePropagation();
+          return;
+        }
         if (!dom.skillMentionPopover.classList.contains("hidden")) {
           ev.preventDefault();
           ev.stopImmediatePropagation();

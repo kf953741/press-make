@@ -86,12 +86,20 @@ interface DeferredAbCommit {
   displayedConfigValues: Record<string, number | boolean>;
 }
 
+export interface StartDraftPreviewOptions {
+  captureFreeze?: boolean;
+  muted?: boolean;
+  isLiveGrowth?: boolean;
+}
+
 interface PreviewMountOptions {
   projectSessionId?: string;
   revision?: number;
   seed?: number;
   sceneId?: string;
   captureFreeze?: boolean;
+  muted?: boolean;
+  isLiveGrowth?: boolean;
   preview?: PreviewSessionInfo;
   abCommit?: DeferredAbCommit;
 }
@@ -113,7 +121,7 @@ interface ActiveStageRecording {
 type PreviewStageContext = Pick<WorkbenchAppContext,
   "assets" | "desktop" | "dom" | "projects" | "revisions" | "settings" | "shell" | "stage"
   | "state" | "stream" | "tuning" | "turns"
-> & Partial<Pick<WorkbenchAppContext, "creatorSession" | "objectInspector">>;
+> & Partial<Pick<WorkbenchAppContext, "creatorSession" | "objectInspector" | "liveGrowth">>;
 
 export function createPreviewStage(context: PreviewStageContext) {
   const { dom, desktop, stage, shell, state } = context;
@@ -146,6 +154,7 @@ export function createPreviewStage(context: PreviewStageContext) {
     stageTransitioning: false,
     clipExportBusy: false,
     pendingReselectEntityId: null as string | null,
+    activePreviewIsLiveGrowth: false,
   };
 
   let lastRecordedClip: { projectSessionId: string; clip: StageClip } | null = null;
@@ -1352,6 +1361,19 @@ export function createPreviewStage(context: PreviewStageContext) {
     return res.dataUrl;
   }
 
+  async function captureCurrentThumbnail(): Promise<string | undefined> {
+    try {
+      if (!stage.getCurrentPreview() || !hasUsableStageBox()) return undefined;
+      if (typeof desktop.captureStageFrame !== "function") return undefined;
+      const dataUrl = await captureStageFreezeUrl();
+      return typeof dataUrl === "string" && /^data:image\/(?:png|jpeg|jpg|webp|gif);base64,/i.test(dataUrl)
+        ? dataUrl
+        : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
   function setFreezeFrame(dataUrl: string | null): void {
     if (dataUrl) {
       dom.freezeOverlay.src = dataUrl;
@@ -1394,20 +1416,32 @@ export function createPreviewStage(context: PreviewStageContext) {
   function renderDraftPreviewBar(): void {
     const sessionId = projectState.snapshot?.projectSessionId;
     const pending = Boolean(localState.draftRequest && isCurrentMount(localState.draftRequest));
+    const pendingLiveGrowth = Boolean(pending && localState.draftRequest?.isLiveGrowth);
     const mounted = stage.getCurrentPreview();
     const showingDraft = Boolean(mounted?.isDraft && mounted.projectSessionId === sessionId);
-    dom.draftPreviewBar.classList.toggle("hidden", !pending && !showingDraft);
+    const suppressForLiveGrowth = Boolean(
+      pendingLiveGrowth ||
+      (showingDraft && (localState.activePreviewIsLiveGrowth || context.liveGrowth?.isSuppressingDraftBar(mounted))),
+    );
+    dom.draftPreviewBar.classList.toggle("hidden", suppressForLiveGrowth || (!pending && !showingDraft));
     dom.draftPreviewStatus.textContent = pending ? "正在构建草稿…" : "草稿预览 · 未保存";
     dom.btnStopDraftPreview.textContent = pending ? "取消构建" : "退出预览";
   }
 
-  async function startDraftPreview(edits: NonNullable<DraftPreviewRequest["edits"]>, candidateId?: string): Promise<void> {
+  async function startDraftPreview(
+    edits: NonNullable<DraftPreviewRequest["edits"]>,
+    candidateId?: string,
+    opts?: StartDraftPreviewOptions,
+  ): Promise<PreviewSessionInfo | null> {
     const snap = projectState.snapshot;
-    if (!snap || !desktop.startDraftPreview || !desktop.stopDraftPreview) return;
+    if (!snap || !desktop.startDraftPreview || !desktop.stopDraftPreview) return null;
+    const isLiveGrowth = Boolean(opts?.isLiveGrowth);
     const request: DeferredMountRequest = {
       requestSeq: ++localState.mountRequestSeq,
       projectSessionId: snap.projectSessionId,
-      captureFreeze: Boolean(stage.getCurrentPreview()),
+      captureFreeze: opts?.captureFreeze ?? Boolean(stage.getCurrentPreview()),
+      ...(opts?.muted !== undefined ? { muted: opts.muted } : {}),
+      ...(isLiveGrowth ? { isLiveGrowth: true } : {}),
     };
     localState.draftRequest = request;
     localState.pendingMount = null;
@@ -1420,14 +1454,17 @@ export function createPreviewStage(context: PreviewStageContext) {
         expectedBaseCasVersion: snap.pointers.casVersion,
         ...(candidateId ? { candidateId } : { edits, tuningPatch: context.tuning.getDirtyPatch() }),
       });
-      if (info.superseded || !isCurrentMount(request)) return;
+      if (info.superseded || !isCurrentMount(request)) return null;
       request.preview = { ...info, revision: info.baseRevision, isPrebuiltSample: false };
-      shell.setActiveTab("game");
-      await mountPreviewRequest(request);
+      if (!isLiveGrowth) {
+        shell.setActiveTab("game");
+      }
+      return await mountPreviewRequest(request);
     } catch (err) {
-      if (isCurrentMount(request) && !/superseded/i.test(String(err))) {
+      if (!isLiveGrowth && isCurrentMount(request) && !/superseded/i.test(String(err))) {
         shell.showToast(`草稿预览失败：${err instanceof Error ? err.message : String(err)}`, 3600);
       }
+      return null;
     } finally {
       if (localState.draftRequest === request) localState.draftRequest = null;
       renderDraftPreviewBar();
@@ -1449,6 +1486,7 @@ export function createPreviewStage(context: PreviewStageContext) {
     const requestSequence = ++localState.mountRequestSeq;
     localState.draftRequest = null;
     localState.pendingMount = null;
+    localState.activePreviewIsLiveGrowth = false;
     mountingStage?.controller.abort();
     renderDraftPreviewBar();
     try {
@@ -1522,6 +1560,7 @@ export function createPreviewStage(context: PreviewStageContext) {
       mounted = await stage.mount(dom.stageFrame, {
         preview,
         enableBridge: true,
+        muted: Boolean(request.muted),
         captureFreezeFrame: Boolean(request.captureFreeze),
         onFreezeFrame: setFreezeFrame,
         captureRect: captureStageFreezeUrl,
@@ -1544,6 +1583,7 @@ export function createPreviewStage(context: PreviewStageContext) {
       if (mountingStage?.controller === controller) mountingStage = null;
     }
     if (!mounted.mounted || !isCurrentMount(request)) return null;
+    localState.activePreviewIsLiveGrowth = Boolean(request.isLiveGrowth && preview.isDraft);
     if (!ab && mounted.bridge.mode === "connected" && (viewingWorkspaceRevision || !stageState.aiPreviewPending)) {
       if (context.creatorSession?.isSupported() && !stage.getAbState()?.active) {
         const replay = await context.creatorSession.replayDraftStateToStage(snap);
@@ -1565,6 +1605,8 @@ export function createPreviewStage(context: PreviewStageContext) {
     shell.updateStatusChrome();
     context.tuning.renderTuningPanel();
     context.revisions.renderVersionPopover();
+    context.liveGrowth?.syncProjectSnapshot(projectState.snapshot, preview);
+    renderDraftPreviewBar();
     return preview;
   }
 
@@ -2359,6 +2401,7 @@ export function createPreviewStage(context: PreviewStageContext) {
     applyStageViewportPreset,
     bindEvents,
     cancelStageRecording,
+    captureCurrentThumbnail,
     captureStageFreezeUrl,
     clearSelectionUi,
     closeLanPreviewModal,
@@ -2372,6 +2415,7 @@ export function createPreviewStage(context: PreviewStageContext) {
     stopDraftPreview,
     playLatestAiRevision,
     renderDiagnosticsDrawer,
+    renderDraftPreviewBar,
     renderRecordingControl,
     renderStageConsoleDrawer,
     renderWave3StageChrome,

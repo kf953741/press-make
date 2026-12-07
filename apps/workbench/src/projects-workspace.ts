@@ -40,7 +40,7 @@ import {
 type ProjectsWorkspaceContext = Pick<WorkbenchAppContext,
   "assets" | "desktop" | "dom" | "exporter" | "preview" | "revisions" | "settings" | "shell" | "skills"
   | "stage" | "state" | "stream" | "tuning" | "turns"
-> & Partial<Pick<WorkbenchAppContext, "creatorSession">>;
+> & Partial<Pick<WorkbenchAppContext, "creatorSession" | "liveGrowth">>;
 
 export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
   const { dom, desktop, stage, shell, state } = context;
@@ -1285,7 +1285,10 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
     const snap = projectState.snapshot;
     const godotBannerVisible = !dom.godotStageBanner.classList.contains("hidden");
     const show = Boolean(
-      isBlankUninitializedProject(snap) && !stage.getCurrentPreview() && !godotBannerVisible,
+      isBlankUninitializedProject(snap) &&
+      !stage.getCurrentPreview() &&
+      !context.liveGrowth?.hasLivePreview() &&
+      !godotBannerVisible,
     );
     dom.blankStageBanner.classList.toggle("hidden", !show);
     if (show && snap) {
@@ -1302,6 +1305,7 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
 
   function resetWorkspacePanels(): void {
     context.revisions.closeVersionPopover?.();
+    context.liveGrowth?.resetForProjectSwitch(projectState.snapshot?.projectSessionId ?? null);
     turnState.pendingConflictRetry = null;
     context.turns.clearPromptQueueAndRetry("workspace_reset");
     context.exporter.closeExportFactoryModal();
@@ -1356,6 +1360,7 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
     }
     context.revisions.updateCodeEditorChrome();
     context.turns.drainPromptQueueIfIdle();
+    context.liveGrowth?.syncProjectSnapshot(snap, stage.getCurrentPreview());
     if (sessionChanged || revisionChanged || !snap) {
       void context.creatorSession?.syncFromProject(snap);
     }
