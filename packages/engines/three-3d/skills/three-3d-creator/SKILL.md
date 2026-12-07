@@ -5,6 +5,13 @@ description: Three.js packs, ArtRecipe craft, RuntimeSession, offline assets, li
 
 # Three.js 3D Creator
 
+## 0. 60-Second Live-Growth Cadence
+Ship compiling `src/main.ts` in ~60s before waiting on slow 3D/audio jobs (`references/live-growth-workflow.md`):
+1. **Graybox (`亮屏骨架`)**: lit ground, camera, playable placeholder hero, HUD.
+2. **Core Loop (`核心玩法`)**: enemies, hits, score/HP, reset.
+3. **Hot-Swap (`换上3D角色`)**: `waitSeconds: 0` → `resume_media` `.glb`/textures.
+4. **VFX/Audio (`接入特效音效`)** → **5. Playtest Seal (`成品打磨`)**.
+
 ## 1. Imports (offline only)
 Use relative imports, `three`, `three/addons/*`, `@pressmake/game-sdk`, `@pressmake/three-runtime` (`/craft`, `/runtime-session`, `/look-spec-adapter`, `/editable-props`, `/audio-bridge`, `/skill-indicators`, `/world-hud-overlay`, `/capabilities/*`). No `node:*` or extra npm deps. API: `references/three-runtime-api.md`.
 
@@ -70,4 +77,4 @@ export function reportLanding(bus: ContactBus, s: ArcadeCarState, vy: number): v
 }
 ```
 
-- Verify via `pressmake_verify` (`playtest_candidate`). Refs: `three-runtime-api`, `custom-vfx-authoring`, `driving-presets`, `vib3-visual-kits`, `combat-and-telemetry`.
+- Verify via `pressmake_verify` (`playtest_candidate`). Refs: `live-growth-workflow`, `three-runtime-api`, `custom-vfx-authoring`, `driving-presets`, `vib3-visual-kits`, `combat-and-telemetry`.

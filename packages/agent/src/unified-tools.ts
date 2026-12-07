@@ -238,6 +238,17 @@ export function formatUnifiedToolGuidance<T extends UnifiedToolAvailability>(ctx
     }
     lines.push(`- \`${spec.name}\`: actions = ${actionList}.`);
   }
+  if (ctx.mode === "execute") {
+    const grayboxTarget =
+      ctx.engineId === "godot-4" ? "a runnable playable scene" : "a compiling, playable graybox (`src/main.ts`)";
+    const keepCompilingTarget = ctx.engineId === "godot-4" ? "Keep the project runnable" : "Keep `src/main.ts` compiling";
+    lines.push(
+      "",
+      "[Progressive Live-Growth Workflow (60-Second First Playable)]",
+      `- Ship ${grayboxTarget} within your first few edits (~60s) before waiting on slow 3D/image/audio generation — Press Make's atomic live preview automatically refreshes the user's stage on every compiling milestone (Graybox -> Core Loop -> Asset Hot-Swap -> VFX & Audio -> Playtest Polish) and bubbles up newly created models, textures, VFX, audio, and playtest frames in real time.`,
+      `- ${keepCompilingTarget} between milestones (never leave broken syntax idle across slow media jobs) and hot-swap async generated assets one-by-one as they complete.`,
+    );
+  }
   return lines.join("\n");
 }
 

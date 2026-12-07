@@ -268,6 +268,7 @@ describe("Project skill mutation and discovery", () => {
       "combat-and-telemetry",
       "custom-vfx-authoring",
       "driving-presets",
+      "live-growth-workflow",
       "three-runtime-api",
       "vib3-visual-kits",
     ]);
@@ -283,7 +284,34 @@ describe("Project skill mutation and discovery", () => {
     });
     expect(customVfxInvoked.promptMeta.attachedReferences.some((r) => r.refSlug === "custom-vfx-authoring")).toBe(true);
     expect(customVfxInvoked.promptMeta.truncated).toBe(false);
+
+    const liveGrowth3dInvoked = resolveInvokedSkills("Ship a 60s graybox playable prototype with progressive live-growth hot-swap", threeSkills, {
+      projectId: "p-lg-3d",
+      name: "Live Growth 3D",
+      engineId: "three-3d",
+      skeletonId: "blank",
+      archetypeId: "custom-3d-runtime",
+      servingProfile: "standard-static",
+      createdAt: "2026-12-08T00:00:00.000Z",
+    });
+    expect(liveGrowth3dInvoked.promptMeta.attachedReferences.some((r) => r.refSlug === "live-growth-workflow")).toBe(true);
+    expect(liveGrowth3dInvoked.promptMeta.truncated).toBe(false);
+
     expect(phaserSkills.find((s) => s.slug === "phaser-2d")!.content.length).toBeLessThanOrEqual(5_500);
+    expect(phaserSkills.find((s) => s.slug === "phaser-2d")!.references?.map((r) => r.slug).sort()).toEqual([
+      "live-growth-workflow",
+    ]);
+    const liveGrowth2dInvoked = resolveInvokedSkills("Ship a 60s graybox playable prototype with progressive live-growth hot-swap", phaserSkills, {
+      projectId: "p-lg-2d",
+      name: "Live Growth 2D",
+      engineId: "phaser-2d",
+      skeletonId: "blank",
+      archetypeId: "custom-2d-runtime",
+      servingProfile: "standard-static",
+      createdAt: "2026-12-08T00:00:00.000Z",
+    });
+    expect(liveGrowth2dInvoked.promptMeta.attachedReferences.some((r) => r.refSlug === "live-growth-workflow")).toBe(true);
+    expect(liveGrowth2dInvoked.promptMeta.truncated).toBe(false);
     expect(godotSkills.find((s) => s.slug === "godot-4-creator")!.content.length).toBeLessThanOrEqual(4_500);
     for (const slug of ["game-studio", "game-juice-tuning", "sprite-2d-pipeline"]) {
       expect(phaserSkills.find((s) => s.slug === slug)!.content.length, slug).toBeLessThanOrEqual(4_000);

@@ -1043,6 +1043,8 @@ describe("Cut 4 — Unified High-Cohesion Agent Tool Surface", () => {
     expect(planGuidance).not.toContain("`pressmake_audio`");
     expect(planGuidance).not.toContain("`pressmake_verify`");
     expect(planGuidance).not.toContain("`pressmake_godot`");
+    expect(planGuidance).not.toContain("Progressive Live-Growth");
+    expect(planGuidance).not.toContain("playable graybox");
 
     // 4. Godot execute mode includes pressmake_godot; text mode returns empty string
     const godotGuidance = formatUnifiedToolGuidance({
@@ -1053,6 +1055,9 @@ describe("Cut 4 — Unified High-Cohesion Agent Tool Surface", () => {
     expect(godotGuidance).toContain("`pressmake_godot`");
     expect(godotGuidance).toContain("\"run_headless\"");
     expect(godotGuidance).not.toContain("\"export_web\"");
+    expect(godotGuidance).toContain("Progressive Live-Growth Workflow");
+    expect(godotGuidance).toContain("runnable playable scene");
+    expect(godotGuidance).not.toContain("src/main.ts");
     expect(formatUnifiedToolGuidance({ mode: "text", engineId: "godot-4", callbacks })).toBe("");
 
     // 5. Explicit callbacks.toolSurface selects unified surface without mutating process.env
@@ -1084,6 +1089,27 @@ describe("Cut 4 — Unified High-Cohesion Agent Tool Surface", () => {
       if (prevEnv === undefined) delete process.env.PRESSMAKE_TOOL_SURFACE;
       else process.env.PRESSMAKE_TOOL_SURFACE = prevEnv;
     }
+  });
+
+  it("injects Progressive Live-Growth 60-second graybox guidance in execute mode and omits it in plan/text mode", () => {
+    const { callbacks } = makeAllMockCallbacks();
+
+    for (const engineId of ["three-3d", "phaser-2d"] as const) {
+      const executeGuidance = formatUnifiedToolGuidance({ mode: "execute", engineId, callbacks });
+      expect(executeGuidance).toContain("[Progressive Live-Growth Workflow (60-Second First Playable)]");
+      expect(executeGuidance).toContain("playable graybox (`src/main.ts`)");
+      expect(executeGuidance).toContain("~60s");
+      expect(executeGuidance).toContain("hot-swap async generated assets one-by-one");
+      expect(executeGuidance).toContain("bubbles up newly created models, textures, VFX, audio, and playtest frames");
+    }
+
+    const planGuidance = formatUnifiedToolGuidance({ mode: "plan", engineId: "three-3d", callbacks });
+    expect(planGuidance).not.toContain("Progressive Live-Growth");
+    expect(planGuidance).not.toContain("playable graybox");
+    expect(planGuidance).not.toContain("hot-swap async generated assets");
+
+    const textGuidance = formatUnifiedToolGuidance({ mode: "text", engineId: "three-3d", callbacks });
+    expect(textGuidance).toBe("");
   });
 
   it("emits surface-matched Plan Mode instructions and dynamicTools in CodexCodingSession without mutating process.env", async () => {

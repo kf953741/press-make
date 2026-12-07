@@ -5,10 +5,17 @@ description: Phaser 3 2D craft for Press Make — deterministic sim/render split
 
 # Press Make Phaser 2D Craft Guide
 
+## 0. 60-Second Live-Growth Cadence
+Ship compiling `src/main.ts` in ~60s before waiting on slow sprites/audio (`references/live-growth-workflow.md`):
+1. **Graybox (`亮屏骨架`)**: `ArtRecipe` geometric hero + arena + movement + HUD.
+2. **Core Loop (`核心玩法`)**: enemies/goals, hits, score/HP, reset.
+3. **Hot-Swap (`换上美术素材`)**: `waitSeconds: 0` → `resume_media` → `normalize_frames` per slot.
+4. **Audio/Juice (`接入特效音效`)** → **5. Playtest Seal (`成品打磨`)**.
+
 ## 1. Architecture-first invariants (never break)
 - Read `design-constraints.json` first; keep `lockedRules[]`, `ArtRecipe` palette (`sunlit-craft-ceramic`, `kinetic-arcade-coastal`, `tactile-clockwork-diorama`, `atmospheric-twilight-noir`), readability hierarchy, UI safe zones, and `creatorRequest`.
 - Separate pure deterministic simulation modules (`init` / `step` / `snapshot` / `restore` / `migrate`, fixed `1/60`, seeded `mulberry32(seed)`) from Phaser rendering so edits stay incremental. Gameplay events (`objective_hit`, `hazard_hit`, `upgrade_selected`, `run_clear`, `run_fail`…) drive particles, camera, and audio from one source.
-- **Reference → procedural v1 → reversible `assetSlotId` swap**: Ship a cohesive playable v1 using `ArtRecipe` palettes, layered gradients, and `createAudioDirector()` synth fallbacks while queuing sprites/tiles (`waitSeconds: 0` → `resume_media` → `normalize_frames`), then adopt into `src/assets.manifest.json` slots without shifting `(0.5, 1)` anchors, hurtboxes, or feel.
+- **Reversible `assetSlotId` slots**: adopt generated sprites/tiles into `src/assets.manifest.json` without shifting `(0.5, 1)` anchors, hurtboxes, or feel.
 - Stable `sceneId` / `objectId`; `src/config.json` `specs[]` ↔ `values` in sync and on-grid; restart resets everything; `window.__PRESSMAKE__` stays diagnostic only.
 
 ## 2. Visual layering (back → front)
@@ -23,7 +30,7 @@ Use `setDepth` constants, never insertion order; test silhouettes in grayscale.
 - Pixel art: `pixelArt: true`, integer zoom, `roundPixels: true`, `interpolation: "nearest"`. Add squash/stretch (0.85↔1.15, 80–120 ms) and attack anticipation.
 
 ## 4. Feel: hit-stop, input buffer, shake, particles
-- Use `createJuice2D` (`@pressmake/game-sdk`: `FEEL_PRESETS` `light`/`medium`/`heavy`, `HitStopController` freezing combatants and replaying buffered inputs, `CameraShake2D` trauma² scroll) plus `createCombatFeel2D` / `synthesizeCombatFeel2DBuffers` (`@pressmake/engine-phaser-2d/combat-feel`) to distinguish first/enemy kills (high-freq transient pop, micro hit-stop, expanding rings & shatter shards) from player damage (low-freq warning thud, crimson edge flash, directional knockback recoil).
+- Use `createJuice2D` (`@pressmake/game-sdk`: `FEEL_PRESETS`, `HitStopController`, `CameraShake2D`) + `createCombatFeel2D` / `synthesizeCombatFeel2DBuffers` (`@pressmake/engine-phaser-2d/combat-feel`) to separate enemy kills (high pop, micro hit-stop, rings/shards) from player hits (low thud, crimson flash, knockback).
 - Hit-stop 45–120 ms; input buffer 100–150 ms; coyote time 80–120 ms for platformers.
 - Pooled `this.add.particles` emitters (6–24/burst, 250–600 ms); reduced motion caps shake to 25% and skips full-screen flashes.
 
@@ -44,4 +51,4 @@ Use `setDepth` constants, never insertion order; test silhouettes in grayscale.
 - Record fixed deterministic replay checkpoints/bookmarks (`initial`, `core_action`, `success`) so layout, palette, and feel tuning verify reproducibly while code edits stay inside small behavior modules. Keep picking depth-sorted.
 
 ## 9. Verify
-`pressmake_verify` with `action: "playtest_candidate"` on both viewports: action frame shows real change, hero readable, touch controls reachable, audio unlocked after first input. Fix the worst visible defect and replay.
+`pressmake_verify` (`playtest_candidate`) on both viewports: action frame changes, hero readable, touch reachable, audio unlocked after first input. Fix worst defect and replay. Ref: `live-growth-workflow`.
