@@ -284,14 +284,12 @@ export async function runDesktopAgentTurn(
               sfx: mediaCaps.resolvedDefaults.sfx
                 ? {
                     providerId: mediaCaps.resolvedDefaults.sfx.providerId,
-                    providerName: mediaCaps.resolvedDefaults.sfx.providerName,
                     protocol: mediaCaps.resolvedDefaults.sfx.protocol,
                   }
                 : null,
               music: mediaCaps.resolvedDefaults.music
                 ? {
                     providerId: mediaCaps.resolvedDefaults.music.providerId,
-                    providerName: mediaCaps.resolvedDefaults.music.providerName,
                     protocol: mediaCaps.resolvedDefaults.music.protocol,
                   }
                 : null,

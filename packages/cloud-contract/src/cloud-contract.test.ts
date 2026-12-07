@@ -1418,11 +1418,19 @@ describe("@pressmake/cloud-contract Phase 2 stable project links, SSR OG, HD cov
       ".wav",
       ".ogg",
       ".mp3",
+      ".flac",
+      ".m4a",
       ".glb",
       ".gltf",
       ".txt",
       ".md",
     ]);
+
+    for (const [ext, contentType] of [[".ogg", "audio/ogg"], [".flac", "audio/flac"], [".m4a", "audio/mp4"]]) {
+      const path = "assets/audio/theme" + ext;
+      expect(inferAllowedCloudContentType(path)).toMatchObject({ ok: true, value: { extension: ext, contentType } });
+      expect(inferAllowedRemixContentType(path)).toMatchObject({ ok: true, value: { extension: ext, contentType } });
+    }
 
     // 1. Strict opt-in gate (default false!)
     expect(

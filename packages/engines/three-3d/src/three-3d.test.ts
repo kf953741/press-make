@@ -636,7 +636,7 @@ describe("@pressmake/engine-three-3d — Skyward Drift scaffold, constrained Thr
     });
   });
 
-  it("packages assets/audio/*.mp3|.wav|.ogg and bundles createThreeAudioBridge via sealed esbuild", async () => {
+  it("packages generated audio with the declared MIME types and bundles the audio bridge from its public exports", async () => {
     const engine = new Three3DEngineAdapter();
     const ws = path.join(root, "audio-bridge-proj");
     await engine.scaffold(ws, "blank", "3D Audio Bridge Bundle Test");
@@ -646,9 +646,13 @@ describe("@pressmake/engine-three-3d — Skyward Drift scaffold, constrained Thr
     const bgmBytes = Buffer.from([0x49, 0x44, 0x33, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10]);
     const wavBytes = Buffer.from("RIFF\x24\x00\x00\x00WAVEfmt ", "binary");
     const oggBytes = Buffer.from("OggS\x00\x02\x00\x00\x00\x00", "binary");
+    const flacBytes = Buffer.from("fLaC", "ascii");
+    const m4aBytes = Buffer.from("M4A ", "ascii");
     await writeFile(path.join(audioDir, "bgm.mp3"), bgmBytes);
     await writeFile(path.join(audioDir, "sfx-hit.wav"), wavBytes);
     await writeFile(path.join(audioDir, "sfx-ult.ogg"), oggBytes);
+    await writeFile(path.join(audioDir, "bgm-ambient.flac"), flacBytes);
+    await writeFile(path.join(audioDir, "bgm-boss.m4a"), m4aBytes);
 
     await writeFile(
       path.join(ws, "src", "main.ts"),
@@ -689,6 +693,8 @@ describe("@pressmake/engine-three-3d — Skyward Drift scaffold, constrained Thr
     expect(fileMap.get("assets/audio/bgm.mp3")?.bytes).toBe(bgmBytes.length);
     expect(fileMap.get("assets/audio/sfx-hit.wav")?.bytes).toBe(wavBytes.length);
     expect(fileMap.get("assets/audio/sfx-ult.ogg")?.bytes).toBe(oggBytes.length);
+    expect(fileMap.get("assets/audio/bgm-ambient.flac")).toMatchObject({ bytes: flacBytes.length, contentType: "audio/flac" });
+    expect(fileMap.get("assets/audio/bgm-boss.m4a")).toMatchObject({ bytes: m4aBytes.length, contentType: "audio/mp4" });
     expect(await readFile(path.join(out, "assets", "audio", "bgm.mp3"))).toEqual(bgmBytes);
     expect(await readFile(path.join(out, "assets", "audio", "sfx-hit.wav"))).toEqual(wavBytes);
     expect(await readFile(path.join(out, "assets", "audio", "sfx-ult.ogg"))).toEqual(oggBytes);

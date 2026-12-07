@@ -294,6 +294,18 @@ export type PixelArtCheckReport = z.infer<typeof PixelArtCheckReportSchema>;
 
 // Shared by downloads, workspace adoption and browser preview (images, audio).
 export const MAX_MEDIA_FILE_BYTES = 16 * 1024 * 1024;
+export const AUDIO_ASSET_EXTENSIONS = {
+  "audio/wav": ".wav",
+  "audio/mpeg": ".mp3",
+  "audio/ogg": ".ogg",
+  "audio/flac": ".flac",
+  "audio/mp4": ".m4a",
+} as const;
+export const AudioAssetMediaTypeSchema = z.enum(Object.keys(AUDIO_ASSET_EXTENSIONS) as [
+  keyof typeof AUDIO_ASSET_EXTENSIONS,
+  ...(keyof typeof AUDIO_ASSET_EXTENSIONS)[],
+]);
+export type AudioAssetMediaType = z.infer<typeof AudioAssetMediaTypeSchema>;
 // Raw 3D GLB generations (Voxa3D / Tripo / Meshy textured meshes before optimization).
 export const MAX_MODEL3D_FILE_BYTES = 100 * 1024 * 1024;
 export const MAX_AUTOMATIC_MODEL3D_PREVIEW_BYTES = 20 * 1024 * 1024;
@@ -318,7 +330,7 @@ export type SfxGenerationRequest = z.infer<typeof SfxGenerationRequestSchema>;
 export const SfxGenerationResultSchema = z
   .object({
     bytesBase64: z.string().min(1),
-    mediaType: z.enum(["audio/wav", "audio/mpeg"]),
+    mediaType: AudioAssetMediaTypeSchema,
     sampleRate: z.number().int().positive(),
     durationSec: z.number().finite().nonnegative(),
     provider: z.string().min(1),
@@ -344,7 +356,7 @@ export type MusicGenerationRequest = z.infer<typeof MusicGenerationRequestSchema
 export const MusicGenerationResultSchema = z
   .object({
     bytesBase64: z.string().min(1),
-    mediaType: z.enum(["audio/wav", "audio/mpeg"]),
+    mediaType: AudioAssetMediaTypeSchema,
     sampleRate: z.number().int().positive(),
     durationSec: z.number().finite().nonnegative(),
     provider: z.string().min(1),
@@ -520,7 +532,7 @@ export type SpeechAssetGenerationOutcome =
     };
 
 export type AudioAssetGenerationOutcome =
-  | ({ outcome: "completed" } & SfxGenerationResult)
+  | ({ outcome: "completed"; journaled?: false } & SfxGenerationResult)
   | {
       outcome: "pending" | "failed" | "unknown_outcome";
       provider: string;
@@ -556,6 +568,7 @@ export const MediaJobCheckpointSchema = z
     voxaExportTextureSize: z.number().int().min(64).max(4096).optional(),
     voxaExportStartedAt: z.string().datetime().optional(),
     voxaExportFallbackReason: z.string().min(1).max(500).optional(),
+    falQueueEndpointFingerprint: z.string().refine(isValidSha256Hex).optional(),
   })
   .strict();
 export type MediaJobCheckpoint = z.infer<typeof MediaJobCheckpointSchema>;

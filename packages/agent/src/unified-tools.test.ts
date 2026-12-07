@@ -396,6 +396,31 @@ describe("Cut 4 — Unified High-Cohesion Agent Tool Surface", () => {
     ]);
   });
 
+  it("keeps generated audio inside the candidate and collects existing receipts with the correct extension", async () => {
+    const { callbacks } = makeAllMockCallbacks();
+    const generateSfx = vi.mocked(callbacks.generateSfx!);
+    const generate = { action: "sfx", prompt: "Click", operationId: "existing-audio", outputPath: "assets/audio/click.mp3" };
+    const ctx = { workspaceDir, ops: createRestrictedWorkspaceOps(workspaceDir), mode: "execute" as const, callbacks };
+    await expect(executeUnifiedHostTool({ ...ctx, mode: "plan" }, "pressmake_audio", generate))
+      .resolves.toMatchObject({ ok: false });
+    await expect(executeUnifiedHostTool(ctx, "pressmake_audio", { ...generate, outputPath: "../click.wav" }))
+      .resolves.toMatchObject({ ok: false });
+    expect(generateSfx).not.toHaveBeenCalled();
+    const mismatch = await executeUnifiedHostTool(ctx, "pressmake_audio", generate);
+    expect(mismatch).toMatchObject({ ok: false });
+    expect(mismatch.text).toContain("assets/audio/click.wav");
+    expect(mismatch.text).toContain("existing-audio");
+    await expect(readFile(path.join(workspaceDir, generate.outputPath))).rejects.toMatchObject({ code: "ENOENT" });
+    const generated = await generateSfx.mock.results[0]!.value;
+    const resumeMediaOperation = vi.fn(async () => ({
+      kind: "sfx" as const, operationId: "existing-audio", result: generated,
+    }));
+    await expect(executeUnifiedHostTool({ ...ctx, callbacks: { ...callbacks, resumeMediaOperation } }, "pressmake_asset", {
+      action: "resume_media", kind: "sfx", operationId: "existing-audio", outputPath: "assets/audio/click.wav",
+    })).resolves.toMatchObject({ ok: true, details: { mediaType: "audio/wav" } });
+    expect(generateSfx).toHaveBeenCalledOnce();
+  });
+
   it("exposes strictly read-only unified surface in plan mode and zero tools in text mode", () => {
     const { callbacks } = makeAllMockCallbacks();
 

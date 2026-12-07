@@ -1,3 +1,6 @@
+import { once } from "node:events";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { describe, expect, it, vi } from "vitest";
 import { synthesizeProceduralWavBuffer } from "@pressmake/core";
 import { AiSettingsSchema, MINIMAX_SPEECH_VOICES } from "@pressmake/protocol";
@@ -24,11 +27,13 @@ import {
 } from "./index.js";
 
 function makeFakeMp3(payloadBytes = 16000): Buffer {
-  // Valid ID3v2.3 header (10 bytes, size=0) + MPEG1 Layer3 128kbps 44.1kHz frame sync (FF FB 90 00)
-  const id3 = Buffer.from([0x49, 0x44, 0x33, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+  const id3 = Buffer.from([0x49, 0x44, 0x33, 0x03, 0, 0, 0, 0, 0, 0]);
   const frameHeader = Buffer.from([0xff, 0xfb, 0x90, 0x00]);
-  const body = Buffer.alloc(payloadBytes, 0xaa);
-  return Buffer.concat([id3, frameHeader, body]);
+  const frameBytes = 417; // MPEG-1 Layer III, 128 kbps, 44.1 kHz, no padding.
+  const bytes = Buffer.alloc(id3.length + Math.max(1, Math.round(payloadBytes / frameBytes)) * frameBytes);
+  bytes.set(id3);
+  for (let offset = id3.length; offset < bytes.length; offset += frameBytes) bytes.set(frameHeader, offset);
+  return bytes;
 }
 
 function makeFakeWav(): Buffer {
@@ -70,12 +75,13 @@ describe("Multi-provider Audio Adapters (audio-providers.ts)", () => {
     expect(hexRes.sampleRate).toBe(44100);
     expect(isMp3Buffer(Buffer.from(hexRes.bytesBase64, "base64"))).toBe(true);
     expect(calls[0]).toEqual({
-      url: "https://api.minimaxi.chat/v1/music_generation",
+      url: "https://api.minimax.io/v1/music_generation",
       auth: `Bearer ${secret}`,
       body: {
-        model: "music-2.0",
-        prompt: "cozy tavern lute and flute loop",
-        lyrics: "[Instrumental]",
+        model: "music-3.0",
+        prompt: "cozy tavern lute and flute loop Target length: 20 seconds.",
+        is_instrumental: true,
+        output_format: "url",
         audio_setting: { sample_rate: 44100, bitrate: 128000, format: "mp3" },
       },
     });
@@ -117,7 +123,7 @@ describe("Multi-provider Audio Adapters (audio-providers.ts)", () => {
     });
     expect(urlRes.mediaType).toBe("audio/mpeg");
     expect(seenAuths).toEqual([
-      { url: "https://api.minimaxi.chat/v1/music_generation", auth: `Bearer ${secret}` },
+      { url: "https://api.minimax.io/v1/music_generation", auth: `Bearer ${secret}` },
       { url: "https://cdn.minimaxi.test/tracks/bgm.mp3", auth: null },
     ]);
   });
@@ -150,7 +156,7 @@ describe("Multi-provider Audio Adapters (audio-providers.ts)", () => {
     expect(res.provider).toBe("minimax");
     expect(res.model).toBe(DEFAULT_MINIMAX_TTS_MODEL);
     expect(res.voice).toBe(DEFAULT_MINIMAX_VOICE_ID);
-    expect(capturedUrl).toBe("https://api.minimaxi.chat/v1/t2a_v2");
+    expect(capturedUrl).toBe("https://api.minimax.io/v1/t2a_v2");
     expect(capturedAuth).toBe(`Bearer ${secret}`);
     expect(capturedBody).toMatchObject({
       model: "speech-02-hd",
@@ -162,7 +168,7 @@ describe("Multi-provider Audio Adapters (audio-providers.ts)", () => {
     // MiniMax non-zero base_resp.status_code classifies auth/param errors as pre-execution & redacts secrets
     const badCodeFetch = vi.fn<typeof fetch>(async () =>
       Response.json({
-        base_resp: { status_code: 1004, status_msg: `invalid key ${secret}` },
+        base_resp: { status_code: "1004", status_msg: `invalid key ${secret}` },
       }),
     );
     await expect(
@@ -197,7 +203,7 @@ describe("Multi-provider Audio Adapters (audio-providers.ts)", () => {
       if (url === "https://v3.fal.media/files/sfx-1.wav") {
         return new Response(new Uint8Array(wav), { status: 200, headers: { "content-type": "audio/wav" } });
       }
-      if (url === "https://fal.run/fal-ai/cassetteai/music-generator") {
+      if (url === "https://fal.run/cassetteai/music-generator") {
         return Response.json({
           audio: { url: "https://v3.fal.media/files/bgm-1.mp3" },
         });
@@ -210,6 +216,7 @@ describe("Multi-provider Audio Adapters (audio-providers.ts)", () => {
 
     const sfx = await generateSfxViaProtocol({
       protocol: "fal-sfx",
+      baseUrl: "https://fal.run",
       providerId: "fal",
       apiKey: secret,
       prompt: "heavy steel shield parry clang",
@@ -222,7 +229,7 @@ describe("Multi-provider Audio Adapters (audio-providers.ts)", () => {
     expect(requests[0]).toEqual({
       url: "https://fal.run/fal-ai/stable-audio-25/text-to-audio",
       auth: `Key ${secret}`,
-      body: { prompt: "heavy steel shield parry clang", seconds_total: 2.5 },
+      body: { prompt: "heavy steel shield parry clang", seconds_total: 3 },
     });
     expect(requests[1]).toEqual({
       url: "https://v3.fal.media/files/sfx-1.wav",
@@ -232,17 +239,18 @@ describe("Multi-provider Audio Adapters (audio-providers.ts)", () => {
 
     const music = await generateMusicViaProtocol({
       protocol: "fal-music",
+      baseUrl: "https://fal.run",
       providerId: "fal",
       apiKey: secret,
-      model: "fal-ai/cassetteai/music-generator",
+      model: "cassetteai/music-generator",
       prompt: "high energy cyber racing synthwave loop",
       durationSec: 24,
       fetchImpl: fetchMock,
     });
     expect(music.mediaType).toBe("audio/mpeg");
-    expect(music.model).toBe("fal-ai/cassetteai/music-generator");
+    expect(music.model).toBe("cassetteai/music-generator");
     expect(requests[2]).toEqual({
-      url: "https://fal.run/fal-ai/cassetteai/music-generator",
+      url: "https://fal.run/cassetteai/music-generator",
       auth: `Key ${secret}`,
       body: { prompt: "high energy cyber racing synthwave loop", duration: 24 },
     });
@@ -348,6 +356,129 @@ describe("Multi-provider Audio Adapters (audio-providers.ts)", () => {
     expect(localRes.provider).toBe("local-sfx");
   });
 
+  it("polls one fal.ai queue submission through completion and fetches the artifact without provider credentials", async () => {
+    const wav = makeFakeWav();
+    const endpoint = "https://queue.fal.run/fal-ai/stable-audio-25";
+    const responseUrl = endpoint + "/requests/queued-audio";
+    const statusUrl = responseUrl + "/status";
+    const audioUrl = "https://download.example.test/song.wav";
+    const key = "fake-fal-provider-key";
+    let statuses = 0;
+    const fetchImpl = vi.fn<typeof fetch>(async (input, init) => {
+      const url = String(input);
+      expect(init?.redirect).toBe("manual");
+      expect(new Headers(init?.headers).get("authorization")).toBe(url === audioUrl ? null : "Key " + key);
+      if (url === endpoint + "/text-to-audio") {
+        expect(init?.method).toBe("POST");
+        expect(JSON.parse(String(init?.body))).toMatchObject({ seconds_total: 30 });
+        return Response.json({ status: "IN_QUEUE", status_url: statusUrl, response_url: responseUrl }, { status: 202 });
+      }
+      if (url === statusUrl) {
+        expect(init?.method).toBe("GET");
+        return Response.json({ status: ++statuses === 1 ? "IN_PROGRESS" : "COMPLETED" });
+      }
+      if (url === responseUrl) return Response.json({ data: { audio: { url: audioUrl } } });
+      if (url === audioUrl) return new Response(new Uint8Array(wav));
+      throw new Error("Unexpected mock URL");
+    });
+
+    await expect(generateMusicWithFal({ apiKey: key, prompt: "Menu music", fetchImpl }))
+      .resolves.toMatchObject({ mediaType: "audio/wav", bytesBase64: wav.toString("base64") });
+    expect(fetchImpl.mock.calls.map(([url]) => String(url))).toEqual([
+      endpoint + "/text-to-audio", statusUrl, statusUrl, responseUrl, audioUrl,
+    ]);
+  });
+
+  it("bounds fal.ai queue wait and aborts a stalled stream", async () => {
+    let entered!: () => void;
+    const polling = new Promise<void>((resolve) => { entered = resolve; });
+    const abort = new AbortController();
+    const cancel = vi.fn();
+    const fetchImpl = vi.fn<typeof fetch>(async (_input, init) => {
+      if (init?.method === "POST") {
+        return Response.json({ status: "IN_QUEUE", status_url: "/fal-ai/stable-audio-25/requests/audio/status" });
+      }
+      entered();
+      return new Response(new ReadableStream<Uint8Array>({ cancel }));
+    });
+    const request = generateSfxWithFal({ apiKey: "fake-fal-key", prompt: "Click", fetchImpl, signal: abort.signal });
+    const failure = expect(request).rejects.toThrow(/aborted or timed out/i);
+    await polling;
+    await Promise.resolve();
+    abort.abort();
+    await failure;
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps queue failures distinct from submission rejections and confines queue credentials to the API origin", async () => {
+    const key = "fal-fake-account-key";
+    for (const status of [{ status: "FAILED" }, { status: "COMPLETED", error: "Generation failed " + key }]) {
+      const fetchImpl = vi.fn<typeof fetch>(async () => Response.json(status));
+      await expect(generateSfxWithFal({ apiKey: key, prompt: "Click", fetchImpl })).rejects.toSatisfy((error) => {
+        expect(error).not.toBeInstanceOf(AudioProviderPreExecutionError);
+        expect(error.message).toMatch(/queue job failed/);
+        expect(error.message).not.toContain(key);
+        return true;
+      });
+      expect(fetchImpl).toHaveBeenCalledOnce();
+    }
+    const fetchImpl = vi.fn<typeof fetch>(async () => Response.json({
+      status: "IN_QUEUE", status_url: "https://download.example.test/status",
+    }));
+    await expect(generateSfxWithFal({ apiKey: key, prompt: "Click", fetchImpl })).rejects.toThrow(/configured provider origin/);
+    expect(fetchImpl).toHaveBeenCalledOnce();
+  });
+
+  it("allows the encoded MiniMax envelope overhead while checking decoded bytes before allocation", async () => {
+    const mp3 = makeFakeMp3(17 * 1024 * 1024);
+    const fetchHex = vi.fn<typeof fetch>(async () => Response.json({ data: { audio: mp3.toString("hex") } }));
+    const audio = await generateMusicWithMiniMax({ apiKey: "test-key", prompt: "Loop", fetchImpl: fetchHex });
+    expect(Buffer.byteLength(audio.bytesBase64, "base64")).toBe(mp3.byteLength);
+
+    const fetchBase64 = vi.fn<typeof fetch>(async () => Response.json({
+      data: [{ b64_json: Buffer.alloc(MAX_EXTERNAL_AUDIO_BYTES + 1).toString("base64") }],
+    }));
+    await expect(generateAudioWithOpenAiCompat({
+      kind: "music", baseUrl: "https://gateway.example.test/v1", apiKey: "test-key", prompt: "Loop", fetchImpl: fetchBase64,
+    })).rejects.toThrow(/decoded audio size.*32 MiB/);
+  });
+
+  it("uses the guarded native transport for a configured loopback gateway and keeps download headers separate", async () => {
+    const wav = makeFakeWav();
+    const calls: Array<[string | undefined, string | undefined, string | undefined]> = [];
+    const server = createServer((req, res) => {
+      calls.push([req.method, req.url, req.headers.authorization]);
+      if (req.url === "/v1/audio/sound-effects") {
+        req.resume();
+        const origin = "http://127.0.0.1:" + (server.address() as AddressInfo).port;
+        res.setHeader("Content-Type", "application/json");
+        res.end(JSON.stringify({ data: [{ url: origin + "/asset" }] }));
+      } else if (req.url === "/asset") {
+        res.writeHead(302, { location: "/asset.wav" });
+        res.end();
+      } else {
+        res.writeHead(200, { "Content-Type": "audio/wav" });
+        res.end(wav);
+      }
+    });
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    try {
+      const baseUrl = "http://127.0.0.1:" + (server.address() as AddressInfo).port + "/v1";
+      await expect(generateAudioWithOpenAiCompat({
+        kind: "sfx", baseUrl, prompt: "Start cue", apiKey: "test-key",
+      })).resolves.toMatchObject({ mediaType: "audio/wav", bytesBase64: wav.toString("base64") });
+      expect(calls).toEqual([
+        ["POST", "/v1/audio/sound-effects", "Bearer test-key"],
+        ["GET", "/asset", undefined],
+        ["GET", "/asset.wav", undefined],
+      ]);
+    } finally {
+      await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+    }
+  });
+
   it("enforces SSRF guards, private IP blocking, 32 MiB cap, HTML/JSON magic rejection, redirect refusal, AbortSignal, and secret redaction", async () => {
     const secret = "audio-guard-secret-999999999";
 
@@ -364,7 +495,7 @@ describe("Multi-provider Audio Adapters (audio-providers.ts)", () => {
       "https://user:pass@cdn.example.test/a.mp3",
     ]) {
       const ssrfFetch = vi.fn<typeof fetch>(async (input) => {
-        if (String(input).startsWith("https://fal.run/")) {
+        if (String(input).startsWith("https://queue.fal.run/")) {
           return Response.json({ audio_file: { url: evilUrl } });
         }
         throw new Error(`SSRF fetch should never have reached ${String(input)}`);
@@ -378,7 +509,7 @@ describe("Multi-provider Audio Adapters (audio-providers.ts)", () => {
     // 2. Download redirect pivoting to private IP is blocked
     const redirectPivotFetch = vi.fn<typeof fetch>(async (input) => {
       const url = String(input);
-      if (url.startsWith("https://fal.run/")) {
+      if (url.startsWith("https://queue.fal.run/")) {
         return Response.json({ audio_file: { url: "https://cdn.example.test/start.mp3" } });
       }
       if (url === "https://cdn.example.test/start.mp3") {
@@ -555,7 +686,7 @@ describe("Multi-provider Audio Adapters (audio-providers.ts)", () => {
     });
     expect(minimaxOnly.resolvedDefaults.music).toMatchObject({
       providerId: "minimax",
-      modelId: "music-2.0",
+      modelId: "music-3.0",
       protocol: "minimax-music",
     });
     expect(minimaxOnly.resolvedDefaults.sfx).toMatchObject({

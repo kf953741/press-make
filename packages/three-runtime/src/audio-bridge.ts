@@ -47,6 +47,7 @@ function createFastRng(initialSeed: number): LcgRng {
 
 export interface ThreeAudioParamLike extends CombatAudioParamLike {
   cancelScheduledValues?(cancelTime: number): unknown;
+  cancelAndHoldAtTime?(cancelTime: number): unknown;
 }
 
 export interface ThreeAudioGainNodeLike extends CombatGainNodeLike {
@@ -84,6 +85,7 @@ export interface ThreeAudioBridgeFallbackSynth {
 
 export type ThreeAudioBridgeFetcher = (
   url: string,
+  signal: AbortSignal,
 ) => Promise<ArrayBuffer | { readonly ok: boolean; readonly status?: number; arrayBuffer(): Promise<ArrayBuffer> }>;
 
 export interface ThreeAudioBridgeOptions {
@@ -113,7 +115,7 @@ export interface ThreeAudioBridgeOptions {
   readonly seed?: number;
   /** Start muted (default `false`). */
   readonly muted?: boolean;
-  /** Automatically attach one-shot passive window gesture listeners (`pointerdown`/`touchstart`/`keydown`) to call `unlock()` (default `true`). */
+  /** Use passive gesture listeners to retry `unlock()` until activation (default `true`). */
   readonly autoUnlockOnGesture?: boolean;
   /** Optional caller-owned Web Audio context (will NOT be closed on `dispose()`). */
   readonly audioContext?: AudioContext | ThreeAudioContextLike | null;
@@ -166,6 +168,8 @@ export interface ThreeAudioBridge {
   preload(): Promise<void>;
   playSfx(cueId: string, opts?: ThreeAudioBridgePlaySfxOptions): boolean;
   startBgm(opts?: { readonly fadeInSec?: number }): boolean;
+  /** Select a loop. Returns whether it is playing now. Pending loads start when ready. */
+  playBgm(url: string, opts?: { readonly fadeInSec?: number }): boolean;
   stopBgm(): void;
   setMuted(muted: boolean): void;
   isMuted(): boolean;
@@ -249,31 +253,29 @@ function decodeAudioBuffer(audio: ThreeAudioContextLike, data: ArrayBuffer): Pro
   });
 }
 
-async function fetchArrayBuffer(url: string, fetcher?: ThreeAudioBridgeFetcher): Promise<ArrayBuffer> {
-  if (fetcher) {
-    const res = await fetcher(url);
-    if (res instanceof ArrayBuffer) {
-      if (res.byteLength === 0) throw new Error(`Empty audio buffer for ${url}`);
-      return res;
-    }
-    if (!res || !res.ok) {
-      throw new Error(`Audio fetch failed (${res?.status ?? "unknown"}) for ${url}`);
-    }
-    const buf = await res.arrayBuffer();
-    if (buf.byteLength === 0) throw new Error(`Empty audio buffer for ${url}`);
-    return buf;
-  }
-  const globalFetch = (globalThis as unknown as { fetch?: typeof fetch }).fetch;
-  if (typeof globalFetch !== "function") {
-    throw new Error("Global fetch unavailable");
-  }
-  const res = await globalFetch(url);
-  if (!res.ok) {
-    throw new Error(`Audio fetch failed (${res.status}) for ${url}`);
-  }
-  const buf = await res.arrayBuffer();
-  if (buf.byteLength === 0) throw new Error(`Empty audio buffer for ${url}`);
-  return buf;
+function untilAborted<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const abort = () => reject(signal.reason);
+    if (signal.aborted) abort();
+    else signal.addEventListener("abort", abort, { once: true });
+    void work.then(resolve, reject).finally(() => signal.removeEventListener("abort", abort));
+  });
+}
+
+async function decodeAudioAsset(
+  audio: ThreeAudioContextLike,
+  url: string,
+  signal: AbortSignal,
+  fetcher?: ThreeAudioBridgeFetcher,
+): Promise<AudioBuffer> {
+  signal.throwIfAborted();
+  const res = await untilAborted(fetcher ? fetcher(url, signal) : fetch(url, { signal }), signal);
+  signal.throwIfAborted();
+  if (!(res instanceof ArrayBuffer) && !res.ok) throw new Error("Audio asset fetch failed");
+  const raw = res instanceof ArrayBuffer ? res : await untilAborted(res.arrayBuffer(), signal);
+  signal.throwIfAborted();
+  if (raw.byteLength === 0) throw new Error("Empty audio asset");
+  return untilAborted(decodeAudioBuffer(audio, raw), signal);
 }
 
 function isContextClosed(audio: ThreeAudioContextLike): boolean {
@@ -285,6 +287,7 @@ function scheduleRamp(param: ThreeAudioParamLike, targetValue: number, endTime: 
     param.linearRampToValueAtTime(targetValue, endTime);
   } else {
     param.exponentialRampToValueAtTime(Math.max(0.0001, targetValue), endTime);
+    if (targetValue === 0) param.setValueAtTime(0, endTime);
   }
 }
 
@@ -303,7 +306,7 @@ function scheduleRamp(param: ThreeAudioParamLike, targetValue: number, endTime: 
 export function createThreeAudioBridge(options: ThreeAudioBridgeOptions = {}): ThreeAudioBridge {
   const initialSeed = options.seed ?? 0x3da0d10;
   const rng = createFastRng(initialSeed);
-  const bgmUrl = typeof options.bgmUrl === "string" && options.bgmUrl.trim().length > 0 ? options.bgmUrl.trim() : null;
+  let bgmUrl = options.bgmUrl?.trim() || null;
   const sfxEntries: ReadonlyArray<readonly [string, string]> = options.sfxUrls
     ? Object.entries(options.sfxUrls)
         .filter(([k, v]) => k.trim().length > 0 && typeof v === "string" && v.trim().length > 0)
@@ -338,7 +341,9 @@ export function createThreeAudioBridge(options: ThreeAudioBridgeOptions = {}): T
   // Decoded buffer caches (preserved across reset())
   let bgmBuffer: AudioBuffer | null = null;
   let bgmFailed = false;
-  let bgmLoadPromise: Promise<void> | null = null;
+  let bgmFadeInSec = defaultBgmFadeInSec;
+  let bgmLoad: { controller: AbortController; promise: Promise<void> } | null = null;
+  const sfxLoadController = new AbortController();
   const sfxBuffers = new Map<string, AudioBuffer>();
   const failedSfx = new Set<string>();
   const sfxLoadPromises = new Map<string, Promise<void>>();
@@ -382,15 +387,16 @@ export function createThreeAudioBridge(options: ThreeAudioBridgeOptions = {}): T
 
   function attachGestureListeners(): void {
     if (!autoUnlockOnGesture || disposed) return;
-    if (typeof window === "undefined" || typeof window.addEventListener !== "function") return;
+    const target = typeof window !== "undefined" ? window : typeof document !== "undefined" ? document : null;
+    if (!target || typeof target.addEventListener !== "function") return;
     const onGesture = () => {
       void unlock();
     };
     const events = ["pointerdown", "touchstart", "keydown"] as const;
     for (const ev of events) {
-      window.addEventListener(ev, onGesture, { passive: true, capture: true } as AddEventListenerOptions);
+      target.addEventListener(ev, onGesture, { passive: true, capture: true });
       gestureCleanups.push(() => {
-        window.removeEventListener(ev, onGesture, { capture: true } as EventListenerOptions);
+        target.removeEventListener(ev, onGesture, true);
       });
     }
   }
@@ -443,12 +449,14 @@ export function createThreeAudioBridge(options: ThreeAudioBridgeOptions = {}): T
     if (masterGain && bgmGain && sfxGain) return true;
     try {
       const master = audio.createGain();
+      busNodes.push(master);
       master.gain.value = muted ? 0 : masterVolume;
       const bgm = audio.createGain();
+      busNodes.push(bgm);
       bgm.gain.value = bgmVolume;
       const sfx = audio.createGain();
+      busNodes.push(sfx);
       sfx.gain.value = sfxVolume;
-      busNodes.push(master, bgm, sfx);
 
       bgm.connect(master);
       sfx.connect(master);
@@ -506,7 +514,7 @@ export function createThreeAudioBridge(options: ThreeAudioBridgeOptions = {}): T
     }
   }
 
-  function startBgmInternal(fadeInSec: number): boolean {
+  function startBgmInternal(): boolean {
     if (disposed || muted || !wantsAudio || bgmExplicitlyStopped) return false;
     if (!ctx || ctx.state !== "running" || !bgmBuffer) return false;
     if (!ensureBus(ctx) || !bgmGain) return false;
@@ -515,15 +523,15 @@ export function createThreeAudioBridge(options: ThreeAudioBridgeOptions = {}): T
     try {
       const now = Number.isFinite(ctx.currentTime) ? ctx.currentTime : 0;
       const src = ctx.createBufferSource();
+      bgmSource = src;
       src.buffer = bgmBuffer;
       src.loop = true;
       src.connect(bgmGain);
 
       bgmGain.gain.cancelScheduledValues?.(now);
-      const fade = clamp(finiteOr(fadeInSec, defaultBgmFadeInSec), 0, 4);
-      if (fade > 0.01) {
+      if (bgmFadeInSec > 0.01 && bgmVolume > 0) {
         bgmGain.gain.setValueAtTime(0.0001, now);
-        scheduleRamp(bgmGain.gain, bgmVolume, now + fade);
+        scheduleRamp(bgmGain.gain, bgmVolume, now + bgmFadeInSec);
       } else {
         bgmGain.gain.setValueAtTime(bgmVolume, now);
       }
@@ -540,9 +548,8 @@ export function createThreeAudioBridge(options: ThreeAudioBridgeOptions = {}): T
         }
       };
 
-      src.start(now);
-      bgmSource = src;
       bgmPlaying = true;
+      src.start(now);
       bgmDuckUntilTime = 0;
       resetQuietUntilAudioTime = 0;
       return true;
@@ -553,7 +560,7 @@ export function createThreeAudioBridge(options: ThreeAudioBridgeOptions = {}): T
   }
 
   function applyBgmDuck(opts?: ThreeAudioBridgePlaySfxOptions): void {
-    if (!opts?.duckBgm || !bgmPlaying || muted || !bgmGain || !ctx || ctx.state !== "running") return;
+    if (!opts?.duckBgm || !bgmPlaying || muted || !bgmVolume || !bgmGain || !ctx || ctx.state !== "running") return;
     const now = ctx.currentTime;
     if (!Number.isFinite(now)) return;
     const dur = clamp(finiteOr(opts.duckDurationSec, defaultDuckDurationSec), 0.08, 3);
@@ -568,8 +575,12 @@ export function createThreeAudioBridge(options: ThreeAudioBridgeOptions = {}): T
       const currentVal = Number.isFinite(bgmGain.gain.value) && bgmGain.gain.value > 0
         ? Math.min(bgmVolume, bgmGain.gain.value)
         : bgmVolume;
-      bgmGain.gain.cancelScheduledValues?.(now);
-      bgmGain.gain.setValueAtTime(Math.max(0.0001, currentVal), now);
+      if (bgmGain.gain.cancelAndHoldAtTime) {
+        bgmGain.gain.cancelAndHoldAtTime(now);
+      } else {
+        bgmGain.gain.cancelScheduledValues?.(now);
+        bgmGain.gain.setValueAtTime(Math.max(0.0001, currentVal), now);
+      }
       scheduleRamp(bgmGain.gain, duckedGain, now + attackSec);
       if (holdSec > attackSec && now + holdSec < restoreTime) {
         bgmGain.gain.setValueAtTime(duckedGain, now + holdSec);
@@ -584,24 +595,23 @@ export function createThreeAudioBridge(options: ThreeAudioBridgeOptions = {}): T
 
   function loadBgmAsset(audio: ThreeAudioContextLike): Promise<void> {
     if (!bgmUrl || bgmBuffer || bgmFailed) return Promise.resolve();
-    if (bgmLoadPromise) return bgmLoadPromise;
-    bgmLoadPromise = (async () => {
+    if (bgmLoad) return bgmLoad.promise;
+    const controller = new AbortController();
+    const url = bgmUrl;
+    const promise = (async () => {
       try {
-        const raw = await fetchArrayBuffer(bgmUrl, options.fetcher);
-        if (disposed || isContextClosed(audio)) return;
-        const decoded = await decodeAudioBuffer(audio, raw);
-        if (disposed || isContextClosed(audio)) return;
+        const decoded = await decodeAudioAsset(audio, url, controller.signal, options.fetcher);
+        if (controller.signal.aborted || disposed || isContextClosed(audio)) return;
         bgmBuffer = decoded;
-        if (wantsAudio && !muted && !bgmExplicitlyStopped && ctx === audio && audio.state === "running") {
-          startBgmInternal(defaultBgmFadeInSec);
-        }
+        if (ctx === audio) startBgmInternal();
       } catch {
-        bgmFailed = true;
+        if (!disposed && !controller.signal.aborted) bgmFailed = true;
       } finally {
-        bgmLoadPromise = null;
+        if (!controller.signal.aborted) bgmLoad = null;
       }
     })();
-    return bgmLoadPromise;
+    bgmLoad = { controller, promise };
+    return promise;
   }
 
   function loadSfxAsset(audio: ThreeAudioContextLike, cueId: string, url: string): Promise<void> {
@@ -610,13 +620,11 @@ export function createThreeAudioBridge(options: ThreeAudioBridgeOptions = {}): T
     if (inflight) return inflight;
     const p = (async () => {
       try {
-        const raw = await fetchArrayBuffer(url, options.fetcher);
-        if (disposed || isContextClosed(audio)) return;
-        const decoded = await decodeAudioBuffer(audio, raw);
+        const decoded = await decodeAudioAsset(audio, url, sfxLoadController.signal, options.fetcher);
         if (disposed || isContextClosed(audio)) return;
         sfxBuffers.set(cueId, decoded);
       } catch {
-        failedSfx.add(cueId);
+        if (!disposed) failedSfx.add(cueId);
       } finally {
         sfxLoadPromises.delete(cueId);
       }
@@ -657,8 +665,9 @@ export function createThreeAudioBridge(options: ThreeAudioBridgeOptions = {}): T
     const voice: ActiveVoiceRecord = { nodes: [], sources: [], remainingSources: 0, cleaned: false };
     try {
       const src = audio.createBufferSource();
+      voice.nodes.push(src);
       const gain = audio.createGain();
-      voice.nodes.push(src, gain);
+      voice.nodes.push(gain);
       voice.sources.push(src);
       voice.remainingSources = 1;
 
@@ -681,8 +690,8 @@ export function createThreeAudioBridge(options: ThreeAudioBridgeOptions = {}): T
         if (voice.remainingSources <= 0) cleanupVoice(voice, false);
       };
 
-      src.start(now);
       activeVoices.push(voice);
+      src.start(now);
       return true;
     } catch {
       cleanupVoice(voice, true);
@@ -725,8 +734,9 @@ export function createThreeAudioBridge(options: ThreeAudioBridgeOptions = {}): T
       const t0 = now + offset;
       const t1 = t0 + Math.max(0.025, dur);
       const osc = audio.createOscillator();
+      voice.nodes.push(osc);
       const env = audio.createGain();
-      voice.nodes.push(osc, env);
+      voice.nodes.push(env);
       osc.type = type;
       osc.frequency.setValueAtTime(Math.max(30, fStart * pitch), t0);
       osc.frequency.exponentialRampToValueAtTime(Math.max(30, fEnd * pitch), t1);
@@ -762,9 +772,11 @@ export function createThreeAudioBridge(options: ThreeAudioBridgeOptions = {}): T
       const t0 = now;
       const t1 = t0 + Math.max(0.02, dur);
       const src = audio.createBufferSource();
+      voice.nodes.push(src);
       const flt = audio.createBiquadFilter();
+      voice.nodes.push(flt);
       const env = audio.createGain();
-      voice.nodes.push(src, flt, env);
+      voice.nodes.push(env);
       src.buffer = noiseBuffer;
       flt.type = filterType;
       flt.frequency.setValueAtTime(Math.max(60, fStart * pitch), t0);
@@ -815,8 +827,6 @@ export function createThreeAudioBridge(options: ThreeAudioBridgeOptions = {}): T
   function unlock(externalContext?: AudioContext | ThreeAudioContextLike | null): Promise<void> {
     if (disposed) return Promise.resolve();
     wantsAudio = true;
-    bgmExplicitlyStopped = false;
-    removeGestureListeners();
 
     try {
       fallbackSynth?.unlock?.();
@@ -850,9 +860,10 @@ export function createThreeAudioBridge(options: ThreeAudioBridgeOptions = {}): T
 
     const finishActivation = (): void => {
       if (disposed || !wantsAudio || ctx !== audio || audio.state !== "running") return;
+      removeGestureListeners();
       ensureBus(audio);
       if (bgmBuffer) {
-        startBgmInternal(defaultBgmFadeInSec);
+        startBgmInternal();
       }
       void loadAllConfiguredAssets(audio);
     };
@@ -880,6 +891,32 @@ export function createThreeAudioBridge(options: ThreeAudioBridgeOptions = {}): T
     return loadAllConfiguredAssets(ctx);
   }
 
+  function startBgm(opts?: { readonly fadeInSec?: number }): boolean {
+    if (disposed) return false;
+    bgmExplicitlyStopped = false;
+    bgmFadeInSec = clamp(finiteOr(opts?.fadeInSec, defaultBgmFadeInSec), 0, 4);
+    if (ctx && !bgmBuffer && !isContextClosed(ctx)) void loadBgmAsset(ctx);
+    return startBgmInternal();
+  }
+
+  function readFallbackTelemetry(): CombatAudioTelemetry | undefined {
+    if (disposed) return undefined;
+    try {
+      return fallbackSynth?.getAudioTelemetry?.();
+    } catch {
+      return undefined;
+    }
+  }
+
+  function isFallbackUnlocked(): boolean {
+    if (disposed) return false;
+    try {
+      return fallbackSynth?.getStats?.().unlocked ?? readFallbackTelemetry()?.audioUnlocked ?? false;
+    } catch {
+      return false;
+    }
+  }
+
   function playSfx(cueId: string, opts: ThreeAudioBridgePlaySfxOptions = {}): boolean {
     if (disposed) return false;
     const normalizedCue = typeof cueId === "string" ? cueId.trim() : "";
@@ -888,12 +925,12 @@ export function createThreeAudioBridge(options: ThreeAudioBridgeOptions = {}): T
     cueCount += 1;
     lastCue = normalizedCue;
 
-    if (muted || !wantsAudio) return false;
+    const volumeScale = clamp(finiteOr(opts.volume, 1.0), 0, 2.0);
+    if (muted || !wantsAudio || volumeScale === 0) return false;
 
     const audio = ctx;
     const bridgeRunning = Boolean(audio && audio.state === "running");
-    const fallbackUnlocked = Boolean(fallbackSynth?.getStats?.().unlocked);
-    if (!bridgeRunning && !fallbackUnlocked) return false;
+    if (!bridgeRunning && !isFallbackUnlocked()) return false;
 
     const now = bridgeRunning && audio && Number.isFinite(audio.currentTime) ? audio.currentTime : NaN;
     if (minCueIntervalSec > 0 && Number.isFinite(now)) {
@@ -903,7 +940,6 @@ export function createThreeAudioBridge(options: ThreeAudioBridgeOptions = {}): T
       lastCueTime.set(normalizedCue, now);
     }
 
-    const volumeScale = clamp(finiteOr(opts.volume, 1.0), 0, 2.0);
     const jitterRange = clamp(finiteOr(opts.pitchJitter, 0.05), 0, 0.35);
     const basePitch = clamp(finiteOr(opts.pitchScale, 1.0), 0.5, 2.0);
     const pitch = clamp(basePitch * (1 + (rng.next() * 2 - 1) * jitterRange), 0.5, 2.0);
@@ -927,13 +963,13 @@ export function createThreeAudioBridge(options: ThreeAudioBridgeOptions = {}): T
     const fallbackCue = resolveFallbackCombatCue(normalizedCue, opts.fallbackCue);
     if (fallbackSynth) {
       try {
-        const beforeFallbackCues = fallbackSynth.getAudioTelemetry?.().audioCueCount;
+        const beforeFallbackCues = readFallbackTelemetry()?.audioCueCount;
         const ok = fallbackSynth.play(fallbackCue, {
           intensity: clamp(volumeScale, 0.1, 1.5),
           pitchScale: pitch,
         });
         if (ok) {
-          const afterFallbackCues = fallbackSynth.getAudioTelemetry?.().audioCueCount;
+          const afterFallbackCues = readFallbackTelemetry()?.audioCueCount;
           if (
             typeof beforeFallbackCues === "number" &&
             typeof afterFallbackCues === "number" &&
@@ -974,11 +1010,20 @@ export function createThreeAudioBridge(options: ThreeAudioBridgeOptions = {}): T
     unlock,
     preload,
     playSfx,
+    startBgm,
 
-    startBgm(opts?: { readonly fadeInSec?: number }): boolean {
-      if (disposed) return false;
-      bgmExplicitlyStopped = false;
-      return startBgmInternal(opts?.fadeInSec ?? defaultBgmFadeInSec);
+    playBgm(url, opts): boolean {
+      const nextUrl = url.trim();
+      if (disposed || !nextUrl) return false;
+      if (nextUrl !== bgmUrl) {
+        stopBgmSource();
+        bgmLoad?.controller.abort();
+        bgmLoad = null;
+        bgmBuffer = null;
+        bgmUrl = nextUrl;
+      }
+      bgmFailed = false;
+      return startBgm(opts);
     },
 
     stopBgm(): void {
@@ -987,6 +1032,7 @@ export function createThreeAudioBridge(options: ThreeAudioBridgeOptions = {}): T
     },
 
     setMuted(nextMuted: boolean): void {
+      if (disposed) return;
       muted = Boolean(nextMuted);
       if (muted) {
         previousPeak = 0;
@@ -1007,7 +1053,7 @@ export function createThreeAudioBridge(options: ThreeAudioBridgeOptions = {}): T
         // Ignore fallback mute errors
       }
       if (!muted && wantsAudio && !bgmExplicitlyStopped && bgmBuffer && !bgmPlaying && ctx?.state === "running") {
-        startBgmInternal(defaultBgmFadeInSec);
+        startBgmInternal();
       }
     },
 
@@ -1039,20 +1085,15 @@ export function createThreeAudioBridge(options: ThreeAudioBridgeOptions = {}): T
       if (!Number.isFinite(volume)) return;
       masterVolume = clamp(volume, 0, 1.5);
       if (masterGain && !muted) {
-        masterGain.gain.value = masterVolume;
+        const now = ctx && Number.isFinite(ctx.currentTime) ? ctx.currentTime : 0;
+        masterGain.gain.cancelScheduledValues?.(now);
+        masterGain.gain.setValueAtTime(masterVolume, now);
       }
     },
 
     getAudioTelemetry(): ThreeAudioBridgeTelemetry {
       const audio = ctx;
-      let fallbackTel: CombatAudioTelemetry | null = null;
-      if (fallbackSynth?.getAudioTelemetry) {
-        try {
-          fallbackTel = fallbackSynth.getAudioTelemetry();
-        } catch {
-          fallbackTel = null;
-        }
-      }
+      const fallbackTel = readFallbackTelemetry();
 
       const bridgeUnlocked = !disposed && wantsAudio && audio?.state === "running";
       const fallbackUnlocked = !disposed && wantsAudio && Boolean(fallbackTel?.audioUnlocked);
@@ -1126,7 +1167,7 @@ export function createThreeAudioBridge(options: ThreeAudioBridgeOptions = {}): T
 
     getStats(): ThreeAudioBridgeStats {
       const audio = ctx;
-      const unlocked = !disposed && wantsAudio && (audio?.state === "running" || Boolean(fallbackSynth?.getStats?.().unlocked));
+      const unlocked = !disposed && wantsAudio && (audio?.state === "running" || isFallbackUnlocked());
       return {
         available:
           !disposed &&
@@ -1154,6 +1195,7 @@ export function createThreeAudioBridge(options: ThreeAudioBridgeOptions = {}): T
     },
 
     reset(seed?: number): void {
+      if (disposed) return;
       rng.reset(seed ?? initialSeed);
       lastCueTime.clear();
       for (const voice of [...activeVoices]) {
@@ -1178,12 +1220,7 @@ export function createThreeAudioBridge(options: ThreeAudioBridgeOptions = {}): T
       lastRms = 0;
       resetQuietUntilAudioTime = ctx && Number.isFinite(ctx.currentTime) ? ctx.currentTime + 0.12 : 0;
 
-      let currentFallbackCues = 0;
-      try {
-        currentFallbackCues = Math.max(0, Math.floor(fallbackSynth?.getAudioTelemetry?.().audioCueCount ?? 0));
-      } catch {
-        currentFallbackCues = 0;
-      }
+      const currentFallbackCues = Math.max(0, Math.floor(finiteOr(readFallbackTelemetry()?.audioCueCount, 0)));
       fallbackCueBaseline = currentFallbackCues;
       fallbackCuesTriggeredByBridge = 0;
       lastSeenFallbackCueCount = currentFallbackCues;
@@ -1194,6 +1231,8 @@ export function createThreeAudioBridge(options: ThreeAudioBridgeOptions = {}): T
       disposed = true;
       wantsAudio = false;
       removeGestureListeners();
+      bgmLoad?.controller.abort();
+      sfxLoadController.abort();
       stopBgmSource();
       for (const voice of [...activeVoices]) {
         cleanupVoice(voice, true);
@@ -1213,7 +1252,7 @@ export function createThreeAudioBridge(options: ThreeAudioBridgeOptions = {}): T
       sfxBuffers.clear();
       failedSfx.clear();
       sfxLoadPromises.clear();
-      bgmLoadPromise = null;
+      bgmLoad = null;
       lastCueTime.clear();
       peakDelta = 0;
       previousPeak = 0;

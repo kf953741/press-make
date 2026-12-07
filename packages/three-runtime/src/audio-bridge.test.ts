@@ -735,4 +735,85 @@ describe("createThreeAudioBridge — 3D BGM/SFX bridge, ducking, fallback & tele
     expect(mock.ctx.close).not.toHaveBeenCalled();
     expect(mock.getNodeCounts().disconnectedNodes).toBe(mock.getNodeCounts().createdNodes);
   });
+
+  it("keeps one BGM loop when a pending decode is replaced or the same track is requested twice", async () => {
+    const mock = createMockThreeAudioContext("running");
+    const oldDecode = Promise.withResolvers<AudioBuffer>();
+    mock.decodeAudioData.mockImplementationOnce(() => oldDecode.promise);
+    const fetcher = vi.fn(async (_url: string, _signal: AbortSignal) => makeFakeBytes(1));
+    const audio = createThreeAudioBridge({ audioContext: mock.ctx, fetcher });
+
+    expect(audio.playBgm("assets/audio/first.wav")).toBe(false);
+    const firstLoad = audio.preload();
+    await vi.waitFor(() => expect(mock.decodeAudioData).toHaveBeenCalledOnce());
+    expect(audio.playBgm("assets/audio/second.wav", { fadeInSec: 0 })).toBe(false);
+    expect(audio.playBgm("assets/audio/second.wav", { fadeInSec: 0 })).toBe(false);
+    await audio.preload();
+    expect(fetcher.mock.calls[0]?.[1].aborted).toBe(true);
+    await firstLoad;
+    oldDecode.resolve(mock.ctx.createBuffer(1, 4410, 44100));
+    await Promise.resolve();
+    expect(mock.activeSources.filter((source) => source.loop && !source.stopped)).toHaveLength(1);
+    expect(audio.getStats()).toMatchObject({ bgmUrl: "assets/audio/second.wav", bgmPlaying: true });
+    expect(fetcher).toHaveBeenCalledTimes(2);
+
+    audio.playBgm("assets/audio/boss.wav");
+    expect(mock.activeSources.filter((source) => source.loop && !source.stopped)).toHaveLength(0);
+    await audio.preload();
+    expect(mock.activeSources.filter((source) => source.loop && !source.stopped)).toHaveLength(1);
+    audio.stopBgm();
+    await audio.unlock();
+    expect(audio.getStats().bgmPlaying).toBe(false);
+    audio.dispose();
+    expect(mock.getNodeCounts().disconnectedNodes).toBe(mock.getNodeCounts().createdNodes);
+  });
+
+  it("cancels native fetches on disposal and settles preload without accepting late assets", async () => {
+    const mock = createMockThreeAudioContext("running");
+    const pendingFetch = Promise.withResolvers<Response>();
+    const fetcher = vi.fn((_url: string, _init: RequestInit) => pendingFetch.promise);
+    vi.stubGlobal("fetch", fetcher);
+    try {
+      const audio = createThreeAudioBridge({
+        bgmUrl: "assets/audio/bgm.wav", sfxUrls: { hit: "assets/audio/hit.wav" },
+        audioContextFactory: () => mock.ctx,
+      });
+      await audio.unlock();
+      const preload = audio.preload();
+      expect(fetcher).toHaveBeenCalledTimes(2);
+      expect(fetcher.mock.calls.every(([, init]) => init.signal && !init.signal.aborted)).toBe(true);
+      audio.dispose();
+      await preload;
+      expect(fetcher.mock.calls.every(([, init]) => init.signal?.aborted)).toBe(true);
+      pendingFetch.resolve(new Response(makeFakeBytes(4)));
+      await Promise.resolve();
+      expect(mock.decodeAudioData).not.toHaveBeenCalled();
+      expect(audio.getStats()).toMatchObject({ bgmLoaded: false, bgmFailed: false, failedSfxCues: [] });
+      expect(mock.ctx.close).toHaveBeenCalledOnce();
+      expect(mock.getNodeCounts().disconnectedNodes).toBe(mock.getNodeCounts().createdNodes);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("keeps gesture unlock available after an autoplay rejection and silences zero-volume fallbacks", async () => {
+    const mock = createMockThreeAudioContext("suspended");
+    vi.mocked(mock.ctx.resume).mockRejectedValueOnce(new DOMException("Activation required", "NotAllowedError"));
+    const gestures = new EventTarget();
+    vi.stubGlobal("window", gestures);
+    try {
+      const audio = createThreeAudioBridge({ audioContextFactory: () => mock.ctx });
+      await audio.unlock();
+      expect(audio.getAudioTelemetry().audioUnlocked).toBe(false);
+      gestures.dispatchEvent(new Event("keydown"));
+      await vi.waitFor(() => expect(audio.getAudioTelemetry().audioUnlocked).toBe(true));
+      expect(audio.playSfx("hit", { volume: 0 })).toBe(false);
+      expect(audio.getStats().activeVoiceCount).toBe(0);
+      audio.dispose();
+      gestures.dispatchEvent(new Event("pointerdown"));
+      expect(mock.ctx.resume).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 });

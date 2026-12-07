@@ -20,6 +20,7 @@ import {
 } from "./codec.js";
 
 export * from "./glb-layout.js";
+export * from "./audio-layout.js";
 
 export function sha256Bytes(data: Uint8Array | string): Uint8Array {
   return createHash("sha256").update(data).digest();

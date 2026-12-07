@@ -60,6 +60,8 @@ export const CLOUD_REMIX_EXTENSION_MIME_MAP: Readonly<Record<CloudRemixAllowedEx
   ".wav": "audio/wav",
   ".ogg": "audio/ogg",
   ".mp3": "audio/mpeg",
+  ".flac": "audio/flac",
+  ".m4a": "audio/mp4",
   ".glb": "model/gltf-binary",
   ".gltf": "model/gltf+json",
   ".txt": "text/plain; charset=utf-8",

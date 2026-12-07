@@ -35,6 +35,8 @@ describe("decomposed host domain helpers", () => {
     expect(classifyWorkspaceFileKind("src/config.json")).toBe("json");
     expect(classifyWorkspaceFileKind("assets/hero.glb")).toBe("model3d");
     expect(classifyWorkspaceFileKind("assets/sfx/jump.wav")).toBe("audio");
+    expect(classifyWorkspaceFileKind("assets/audio/track.flac")).toBe("audio");
+    expect(classifyWorkspaceFileKind("assets/audio/menu.m4a")).toBe("audio");
     expect(resolveSafeTtsOutputPath(undefined, "intro", "Hello", "Leda", "audio/mpeg")).toBe(
       "assets/audio/tts-intro.mp3",
     );

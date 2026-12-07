@@ -3,6 +3,7 @@ import { constants as fsConstants } from "node:fs";
 import { lstat, mkdir, open, readdir, realpath, unlink } from "node:fs/promises";
 import path from "node:path";
 import {
+  AUDIO_ASSET_EXTENSIONS,
   assertSafeRelativePosixPath,
   assertTrackedSourcePath,
   isValidSha256Hex,
@@ -28,7 +29,8 @@ const CREDITS_FILENAME = "CREDITS.md";
 const CREDITS_START_MARKER = "<!-- pressmake:credits:start -->";
 const CREDITS_END_MARKER = "<!-- pressmake:credits:end -->";
 
-const ASSET_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp", ".svg", ".wav", ".ogg", ".mp3", ".glb", ".gltf"]);
+const AUDIO_EXTS = new Set<string>(Object.values(AUDIO_ASSET_EXTENSIONS));
+const ASSET_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp", ".svg", ...AUDIO_EXTS, ".glb", ".gltf"]);
 const VALID_KINDS = new Set<AssetLibraryKind>(["image", "audio", "model3d"]);
 
 export type AssetLibraryKind = "image" | "audio" | "model3d";
@@ -164,7 +166,7 @@ function normalizeTags(raw: unknown): string[] {
 export function classifyLibraryAssetKind(relPath: string): AssetLibraryKind | null {
   const ext = path.posix.extname(relPath.replace(/\\/g, "/")).toLowerCase();
   if (!ASSET_EXTS.has(ext)) return null;
-  if (ext === ".wav" || ext === ".ogg" || ext === ".mp3") return "audio";
+  if (AUDIO_EXTS.has(ext)) return "audio";
   if (ext === ".glb" || ext === ".gltf") return "model3d";
   return "image";
 }

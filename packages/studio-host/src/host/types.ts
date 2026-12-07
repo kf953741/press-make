@@ -1,4 +1,4 @@
-import { MAX_AUTOMATIC_MODEL3D_PREVIEW_BYTES } from "@pressmake/protocol";
+import { AUDIO_ASSET_EXTENSIONS, MAX_AUTOMATIC_MODEL3D_PREVIEW_BYTES } from "@pressmake/protocol";
 import type {
   AssetsManifest,
   AudioPresetId,
@@ -73,7 +73,7 @@ export const CODE_EXTS = new Set([
   ".ts", ".tsx", ".js", ".mjs", ".cjs", ".html", ".css", ".gd", ".tscn", ".tres", ".cfg", ".godot", ".glsl", ".gdshader",
 ]);
 export const IMAGE_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp", ".svg"]);
-export const AUDIO_EXTS = new Set([".wav", ".ogg", ".mp3"]);
+export const AUDIO_EXTS = new Set<string>(Object.values(AUDIO_ASSET_EXTENSIONS));
 export const MODEL3D_EXTS = new Set([".glb", ".gltf", ".blend", ".obj", ".fbx"]);
 export const MAX_AUDIO_PREVIEW_BYTES = 8 * 1024 * 1024;
 export const MAX_IMAGE_PREVIEW_BYTES = 4 * 1024 * 1024;

@@ -48,6 +48,7 @@ const ARTIFACT_CONTENT_TYPES: Readonly<Record<string, string>> = {
   ".ktx2": "image/ktx2",
   ".ogg": "audio/ogg",
   ".mp3": "audio/mpeg",
+  ".flac": "audio/flac",
   ".m4a": "audio/mp4",
   ".webm": "audio/webm",
   ".wav": "audio/wav",

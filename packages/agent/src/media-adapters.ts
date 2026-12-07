@@ -1,3 +1,6 @@
+import { cancelAudioBody, configuredAudioLoopbackOrigin, normalizeAudioBaseUrl, readBoundedAudioBody, requestAudioHttp } from "./audio-network.js";
+import { decodeAudioBase64, MAX_BASE64_AUDIO_JSON_BYTES } from "./audio-payload.js";
+import { probeAudioAsset } from "@pressmake/protocol/node";
 import dns from "node:dns";
 import { get as httpGet } from "node:http";
 import https from "node:https";
@@ -504,28 +507,6 @@ export function inspectWavBuffer(
   };
 }
 
-function findMp3FrameOffset(buf: Buffer): number {
-  let offset = 0;
-  if (buf.byteLength >= 10 && buf.subarray(0, 3).toString("ascii") === "ID3") {
-    const b6 = buf[6]!;
-    const b7 = buf[7]!;
-    const b8 = buf[8]!;
-    const b9 = buf[9]!;
-    if (b6 < 0x80 && b7 < 0x80 && b8 < 0x80 && b9 < 0x80) {
-      const tagSize = (b6 << 21) | (b7 << 14) | (b8 << 7) | b9;
-      const hasFooter = buf[3] === 4 && (buf[5]! & 0x10) !== 0;
-      offset = 10 + tagSize + (hasFooter ? 10 : 0);
-    }
-  }
-  const scanLimit = Math.min(buf.byteLength - 4, offset + 4096);
-  for (let i = offset; i <= scanLimit; i++) {
-    if (buf[i] === 0xff && (buf[i + 1]! & 0xe0) === 0xe0) {
-      return i;
-    }
-  }
-  return -1;
-}
-
 export function isMp3Buffer(buf: Buffer): boolean {
   if (buf.byteLength < 4) return false;
   if (buf.subarray(0, 3).toString("ascii") === "ID3") {
@@ -542,43 +523,6 @@ export function isMp3Buffer(buf: Buffer): boolean {
   return buf[0] === 0xff && (buf[1]! & 0xe0) === 0xe0;
 }
 
-function inspectMp3Buffer(buf: Buffer): { sampleRate: number; durationSec: number } {
-  const frameOffset = findMp3FrameOffset(buf);
-  let sampleRate = 24000;
-  let bitrateKbps = 128;
-
-  if (frameOffset >= 0 && frameOffset + 4 <= buf.byteLength) {
-    const b1 = buf[frameOffset + 1]!;
-    const b2 = buf[frameOffset + 2]!;
-    const versionBits = (b1 >> 3) & 0x03;
-    const bitrateIdx = (b2 >> 4) & 0x0f;
-    const srIdx = (b2 >> 2) & 0x03;
-
-    const sampleRatesByVersion: Record<number, readonly number[]> = {
-      3: [44100, 48000, 32000], // MPEG 1
-      2: [22050, 24000, 16000], // MPEG 2
-      0: [11025, 12000, 8000], // MPEG 2.5
-    };
-    const mpeg1Layer3Bitrates = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320];
-    const mpeg2Layer3Bitrates = [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160];
-
-    const srTable = sampleRatesByVersion[versionBits];
-    if (srTable && srIdx < srTable.length) {
-      sampleRate = srTable[srIdx]!;
-    }
-    const brTable = versionBits === 3 ? mpeg1Layer3Bitrates : mpeg2Layer3Bitrates;
-    if (bitrateIdx > 0 && bitrateIdx < brTable.length) {
-      bitrateKbps = brTable[bitrateIdx]!;
-    }
-  }
-
-  const audioBytes = Math.max(0, frameOffset > 0 ? buf.byteLength - frameOffset : buf.byteLength);
-  const bytesPerSec = Math.max(1000, (bitrateKbps * 1000) / 8);
-  return {
-    sampleRate,
-    durationSec: audioBytes / bytesPerSec,
-  };
-}
 
 /**
  * Standard OpenAI-compatible image generation adapter (`POST ${baseUrl}/images/generations`).
@@ -889,7 +833,7 @@ export async function generateSpeechWithOpenAiCompat(
   req: OpenAiCompatSpeechRequest,
 ): Promise<TtsGenerationResult> {
   const apiKey = req.apiKey?.trim() || "";
-  const baseUrl = normalizeBaseUrl(req.baseUrl, apiKey);
+  const baseUrl = normalizeAudioBaseUrl(req.baseUrl, "Speech synthesis", apiKey);
   const input = req.text?.trim() ?? "";
   if (!input) {
     throw makeRedactedError("Speech synthesis text must not be empty", apiKey);
@@ -902,7 +846,6 @@ export async function generateSpeechWithOpenAiCompat(
   const model = req.model?.trim() || "gpt-4o-mini-tts";
   const voice = req.voice?.trim() || "coral";
   const instructions = req.stylePrompt?.trim() || undefined;
-  const fetchFn = req.fetchImpl ?? globalThis.fetch;
 
   const body: Record<string, unknown> = {
     model,
@@ -924,19 +867,24 @@ export async function generateSpeechWithOpenAiCompat(
 
   let response: Response;
   try {
-    response = await fetchFn(url, {
+    response = await requestAudioHttp(new URL(url), {
       method: "POST",
       headers,
       body: JSON.stringify(body),
       signal,
-    });
+    }, configuredAudioLoopbackOrigin(baseUrl), req.fetchImpl);
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     throw makeRedactedError(`Speech synthesis request failed (${provider}): ${msg}`, apiKey, err);
   }
 
+  if (response.redirected || (response.status >= 300 && response.status < 400)) {
+    cancelAudioBody(response);
+    throw new Error("Speech synthesis refused an API redirect");
+  }
   if (!response.ok) {
-    const rawText = await response.text().catch(() => "");
+    const rawText = await readBoundedAudioBody(response, { maxBytes: 64 * 1024, signal, label: "Speech synthesis error" })
+      .then((bytes) => bytes.toString("utf8"), () => "");
     let parsed: unknown = null;
     try {
       parsed = rawText ? JSON.parse(rawText) : null;
@@ -951,49 +899,21 @@ export async function generateSpeechWithOpenAiCompat(
     );
   }
 
-  const audioBytes = await readBoundedResponseBytes(
-    response,
-    MAX_SPEECH_AUDIO_BYTES,
-    apiKey,
-    "Speech audio",
-  );
-  if (audioBytes.byteLength === 0) {
-    throw makeRedactedError(`Speech synthesis (${provider}) returned empty audio body`, apiKey);
-  }
-
-  if (isWavBuffer(audioBytes)) {
-    const info = inspectWavBuffer(audioBytes, 24000);
+  const bytes = await readBoundedAudioBody(response, { maxBytes: MAX_SPEECH_AUDIO_BYTES, signal, label: "Speech audio" });
+  const audio = probeAudioAsset(bytes);
+  if (audio?.mediaType === "audio/wav" || audio?.mediaType === "audio/mpeg") {
     return TtsGenerationResultSchema.parse({
-      bytesBase64: audioBytes.toString("base64"),
-      mediaType: "audio/wav",
-      sampleRate: info.sampleRate,
-      durationSec: info.durationSec,
-      provider,
-      model,
-      voice,
+      bytesBase64: bytes.toString("base64"),
+      mediaType: audio.mediaType,
+      sampleRate: audio.sampleRate,
+      durationSec: audio.durationSec,
+      provider: redactMediaProviderText(provider, [apiKey]),
+      model: redactMediaProviderText(model, [apiKey]),
+      voice: redactMediaProviderText(voice, [apiKey]),
       costUsd: 0,
     });
   }
-
-  const contentType = (response.headers.get("content-type") ?? "").toLowerCase();
-  if (isMp3Buffer(audioBytes) || (contentType.includes("audio/mpeg") && audioBytes.byteLength >= 4)) {
-    const info = inspectMp3Buffer(audioBytes);
-    return TtsGenerationResultSchema.parse({
-      bytesBase64: audioBytes.toString("base64"),
-      mediaType: "audio/mpeg",
-      sampleRate: info.sampleRate,
-      durationSec: info.durationSec,
-      provider,
-      model,
-      voice,
-      costUsd: 0,
-    });
-  }
-
-  throw makeRedactedError(
-    `Speech synthesis (${provider}) returned unsupported audio payload (expected WAV or MP3, got content-type="${contentType || "unknown"}")`,
-    apiKey,
-  );
+  throw makeRedactedError("Speech synthesis returned unsupported audio payload (expected WAV or MP3)", apiKey);
 }
 
 /**
@@ -1100,7 +1020,7 @@ async function generateSpeechWithGeminiCompat(
   req: ProtocolSpeechDispatchRequest,
 ): Promise<TtsGenerationResult> {
   const apiKey = req.apiKey?.trim() || "";
-  const baseUrl = normalizeBaseUrl(req.baseUrl || CANONICAL_GEMINI_BASE_URL, apiKey);
+  const baseUrl = normalizeAudioBaseUrl(req.baseUrl || CANONICAL_GEMINI_BASE_URL, "Gemini TTS", apiKey);
   const rawText = req.text?.trim() ?? "";
   if (!rawText) {
     throw makeRedactedError("Speech synthesis text must not be empty", apiKey);
@@ -1111,7 +1031,6 @@ async function generateSpeechWithGeminiCompat(
 
   const provider = req.providerId?.trim() || "google";
   const primaryModel = req.model?.trim() || DEFAULT_GEMINI_TTS_MODEL;
-  const fetchFn = req.fetchImpl ?? globalThis.fetch;
   const speakers = (req.speakers ?? [])
     .map((s) => ({ label: s.label.trim(), voice: s.voice.trim() }))
     .filter((s) => s.label.length > 0 && s.voice.length > 0);
@@ -1147,20 +1066,27 @@ async function generateSpeechWithGeminiCompat(
       ? [primaryModel, FALLBACK_GEMINI_TTS_MODEL]
       : [primaryModel];
 
+  const signal = combineSignal(req.signal, req.timeoutMs ?? DEFAULT_MEDIA_TIMEOUT_MS);
   for (let i = 0; i < modelsToTry.length; i++) {
     const currentModel = modelsToTry[i]!;
     const url = `${baseUrl}/models/${encodeURIComponent(currentModel)}:generateContent`;
-    const signal = combineSignal(req.signal, req.timeoutMs ?? DEFAULT_MEDIA_TIMEOUT_MS);
 
     let response: Response;
     try {
-      response = await fetchFn(url, { method: "POST", headers, body: payload, signal });
+      response = await requestAudioHttp(new URL(url), { method: "POST", headers, body: payload, signal },
+        configuredAudioLoopbackOrigin(baseUrl), req.fetchImpl);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       throw makeRedactedError(`Gemini-protocol TTS request failed (${provider}): ${msg}`, apiKey, err);
     }
 
-    const rawTextBody = await response.text().catch(() => "");
+    if (response.redirected || (response.status >= 300 && response.status < 400)) {
+      cancelAudioBody(response);
+      throw new Error("Gemini TTS refused an API redirect");
+    }
+    const rawTextBody = (await readBoundedAudioBody(response, {
+      maxBytes: response.ok ? MAX_BASE64_AUDIO_JSON_BYTES : 64 * 1024, signal, label: "Gemini TTS",
+    })).toString("utf8");
     let parsed: unknown = null;
     try {
       parsed = rawTextBody ? JSON.parse(rawTextBody) : null;
@@ -1185,18 +1111,21 @@ async function generateSpeechWithGeminiCompat(
         if (!inline || typeof inline.data !== "string" || !inline.data.trim()) continue;
         const mimeType = inline.mimeType ?? inline.mime_type;
         if (mimeType && !mimeType.toLowerCase().startsWith("audio/")) continue;
-        const rawBytes = Buffer.from(inline.data.replace(/\s+/g, ""), "base64");
-        if (rawBytes.byteLength === 0) continue;
+        const rawBytes = decodeAudioBase64(inline.data, "Gemini TTS", apiKey);
 
         let wavBuffer: Buffer;
         let sampleRate: number;
         let durationSec: number;
-        if (isWavBuffer(rawBytes)) {
+        const info = probeAudioAsset(rawBytes);
+        if (info?.mediaType === "audio/wav") {
           wavBuffer = rawBytes;
-          const info = inspectWavBuffer(rawBytes, parsePcmSampleRate(mimeType, 24000));
           sampleRate = info.sampleRate;
           durationSec = info.durationSec;
         } else {
+          if (info || (mimeType && !/^audio\/(?:l16|pcm)(?:;|$)/i.test(mimeType)) ||
+              rawBytes.byteLength % 2 !== 0 || rawBytes.byteLength + 44 > MAX_SPEECH_AUDIO_BYTES) {
+            throw makeRedactedError("Gemini TTS returned invalid or oversized PCM audio", apiKey);
+          }
           sampleRate = parsePcmSampleRate(mimeType, 24000);
           wavBuffer = wrapPcm16LeToWav(rawBytes, sampleRate, 1);
           durationSec = rawBytes.byteLength / (sampleRate * 2);
@@ -1207,9 +1136,9 @@ async function generateSpeechWithGeminiCompat(
           mediaType: "audio/wav",
           sampleRate,
           durationSec,
-          provider,
-          model: currentModel,
-          voice: effectiveVoice,
+          provider: redactMediaProviderText(provider, [apiKey]),
+          model: redactMediaProviderText(currentModel, [apiKey]),
+          voice: redactMediaProviderText(effectiveVoice, [apiKey]),
           costUsd: 0,
         });
       }

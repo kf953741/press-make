@@ -42,9 +42,9 @@ triggers: [combat, fight, fighter, brawl, sword, melee, attack, enemy, boss, sho
 7. Optional `window.__PRESSMAKE__.runSelfTests()` (sync or Promise) returning pass/fail checks for rule invariants; the playtest runner records it as `game_self_tests`.
 
 ## E. 3D Audio Workflow (`pressmake_audio` + `createThreeAudioBridge`)
-1. **Generate theme-matched BGM & SFX whenever external audio is configured**: When the session's `pressmake_audio` tool guidance indicates active external `"music"` / `"sfx"` generation (ElevenLabs, MiniMax, fal.ai, or custom gateway), proactively generate the supported tracks (matching `.mp3` or `.wav` to the provider format):
-   - **1 looping BGM track**: `pressmake_audio({ action: "music", prompt: "looping stylized fantasy arena battle theme, heroic percussion and strings, clean seamless loop", outputPath: "assets/audio/bgm-arena.mp3", durationSec: 30, instrumental: true, loop: true, waitSeconds: 0 })`
-   - **3–5 core gameplay SFX**: e.g. `assets/audio/sfx-swing.mp3`, `assets/audio/sfx-hit.mp3`, `assets/audio/sfx-ult.mp3`, `assets/audio/sfx-victory.mp3` via `pressmake_audio({ action: "sfx", prompt: "...", outputPath: "assets/audio/sfx-hit.mp3", durationSec: 1.0 })`.
+1. **Generate theme-matched BGM & SFX whenever external audio is configured**: When the session's `pressmake_audio` tool guidance indicates active external `"music"` / `"sfx"` generation (ElevenLabs, MiniMax, fal.ai, or custom gateway), generate only the capabilities listed and match the file extension to the returned audio. For a format mismatch, collect the same operation ID with the corrected path.
+   - **Music · 1 looping BGM track**: `pressmake_audio({ action: "music", prompt: "looping stylized fantasy arena battle theme, heroic percussion and strings, clean seamless loop", outputPath: "assets/audio/bgm-arena.mp3", durationSec: 30, instrumental: true, loop: true, waitSeconds: 0 })`
+   - **SFX · 3–5 core gameplay cues**: e.g. `assets/audio/sfx-swing.mp3`, `assets/audio/sfx-hit.mp3`, `assets/audio/sfx-ult.mp3`, `assets/audio/sfx-victory.mp3` via `pressmake_audio({ action: "sfx", prompt: "...", outputPath: "assets/audio/sfx-hit.mp3", durationSec: 1.0 })`.
    - Collect any pending background media operations via `pressmake_asset({ action: "resume_media", kind: "music", operationId, outputPath })` (or `kind: "sfx"`) before final verification.
    - When only offline/procedural audio is active (no external API key), skip external calls and let `createThreeAudioBridge` fall back seamlessly to `combatJuice.audio` (or its built-in Web Audio synth) — or synthesize deterministic WAV files with `pressmake_audio({ action: "procedural", preset: "hit", outputPath: "assets/audio/sfx-hit.wav" })`.
 2. **Wire in one block with `createThreeAudioBridge`**:
@@ -65,7 +65,8 @@ const audio = createThreeAudioBridge({
     ult: "assets/audio/sfx-ult.mp3",
     victory: "assets/audio/sfx-victory.mp3",
   },
-  fallbackSynth: combatJuice.audio, // zero-error procedural fallback while loading/offline
+  fallbackSynth: combatJuice.audio,
+  autoUnlockOnGesture: false, // createOriginalThreeGame owns the gesture handler
 });
 
 const game = createOriginalThreeGame({
@@ -73,12 +74,11 @@ const game = createOriginalThreeGame({
   title: "Sunlit Arena",
   onAudioUnlock(audioCtx) {
     void audio.unlock(audioCtx); // adopts context, loads buffers & fades in looping BGM
-    combatJuice.unlockAudio();
   },
   audioTelemetry: () => audio.getAudioTelemetry(), // 6-field AnalyserNode contract for playtest
   onReset() {
-    audio.reset(); // resets cue/peak counters while preserving decoded AudioBuffer cache
     combatJuice.reset();
+    audio.reset(); // resets cue/peak counters while preserving decoded AudioBuffer cache
   },
   onFixedStep(ctx, dt) {
     // Combat feedback:
@@ -88,6 +88,9 @@ const game = createOriginalThreeGame({
     void ctx; void dt;
   },
 });
-// On HUD mute button: audio.setMuted(!audio.isMuted());
+// HUD mute: audio.setMuted(!audio.isMuted());
+// To switch music: audio.playBgm("assets/audio/bgm-boss.ogg");
 // On teardown: audio.dispose(); combatJuice.dispose(); game.dispose();
 ```
+
+Use `skipAudio: true` on `combatJuice.triggerHit`, `triggerSkill`, or `triggerKill` when the bridge plays that event. Route swing audio through the bridge directly. Dispose the bridge and the caller-owned combat pack at teardown.

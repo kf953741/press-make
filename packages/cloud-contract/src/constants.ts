@@ -59,6 +59,8 @@ export const CLOUD_REMIX_ALLOWED_EXTENSIONS = [
   ".wav",
   ".ogg",
   ".mp3",
+  ".flac",
+  ".m4a",
   ".glb",
   ".gltf",
   ".txt",

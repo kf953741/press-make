@@ -98,6 +98,8 @@ export interface MediaJobJournalOptions {
 
 export interface RecordRemoteSubmittedInput {
   providerJobId: string;
+  checkpoint?: MediaJobCheckpoint;
+  keepOwner?: boolean;
   expectedVersion?: number;
 }
 
@@ -889,6 +891,9 @@ export class MediaJobJournal {
       const nextVersion = existing.version + 1;
       const previewProviderJobId = providerJobId.startsWith("preview:") ? providerJobId : existing.previewProviderJobId ?? null;
       const refineProviderJobId = providerJobId.startsWith("refine:") ? providerJobId : existing.refineProviderJobId ?? null;
+      const checkpointPatch = params.checkpoint && MediaJobCheckpointSchema.parse(sanitizeJsonValue(params.checkpoint));
+      const checkpoint = checkpointPatch ? { ...existing.checkpoint, ...checkpointPatch } : existing.checkpoint ?? null;
+      const ownerPid = params.keepOwner ? existing.ownerPid : null;
       const res = this.db
         .prepare(
           `UPDATE media_jobs
@@ -898,12 +903,14 @@ export class MediaJobJournal {
                refine_provider_job_id = ?,
                error_message = NULL,
                confirmed_not_executed = 0,
-               owner_pid = NULL,
+               owner_pid = ?,
+               checkpoint_json = ?,
                version = ?,
                updated_at = ?
            WHERE job_id = ? AND version = ?`,
         )
-        .run(providerJobId, previewProviderJobId, refineProviderJobId, nextVersion, now, existing.jobId, existing.version);
+        .run(providerJobId, previewProviderJobId, refineProviderJobId, ownerPid,
+          checkpoint ? JSON.stringify(checkpoint) : null, nextVersion, now, existing.jobId, existing.version);
       if (res.changes !== 1) {
         throw new MediaJobConflictError(`Concurrent modification on media job "${jobId}"`);
       }
@@ -915,7 +922,8 @@ export class MediaJobJournal {
         refineProviderJobId,
         errorMessage: null,
         confirmedNotExecuted: false,
-        ownerPid: null,
+        ownerPid,
+        checkpoint,
         version: nextVersion,
         updatedAt: now,
       });

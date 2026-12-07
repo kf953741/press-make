@@ -3,6 +3,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  AiSettingsSchema,
   GEMINI_TTS_VOICES,
   MINIMAX_SPEECH_VOICES,
   OPENAI_SPEECH_VOICES,
@@ -1286,6 +1287,25 @@ describe("@pressmake/workbench M5R — Capability-driven Providers Registry, Def
     expect(
       caps.availableModels.music.some((m) => m.providerId === "local-audio-gw" && m.modelId === "bgm-pro"),
     ).toBe(true);
+  });
+
+  it("preserves persisted ElevenLabs defaults and validates new audio-only gateway addresses", () => {
+    const settings = AiSettingsSchema.parse({
+      ...baseSettings,
+      mediaDefaults: { music: "elevenlabs:music_v2_5" },
+    });
+    const caps = buildFallbackMediaCapabilities(settings, ["fal", "minimax", "elevenlabs"]);
+    expect(caps.resolvedDefaults.music).toMatchObject({
+      providerId: "elevenlabs", modelId: "music_v2_5", protocol: "elevenlabs-music",
+    });
+    expect(caps.availableModels.sfx.filter(({ providerId }) => providerId === "pressmake-procedural")).toHaveLength(1);
+    const fields = { id: "audio-gateway", displayName: "音效 & BGM <测试>", capabilities: ["sfx", "music"] as const };
+    expect(validateCustomProviderDraft({ ...fields, baseUrl: "http://gateway.example.test/v1" }, []))
+      .toMatchObject({ ok: false, error: expect.stringContaining("HTTPS") });
+    expect(validateCustomProviderDraft({ ...fields, baseUrl: "https://gateway.example.test/v1?account=example" }, []))
+      .toMatchObject({ ok: false, error: expect.stringContaining("参数") });
+    expect(validateCustomProviderDraft({ ...fields, baseUrl: "http://[::1]:9876/v1" }, []))
+      .toMatchObject({ ok: true, config: { displayName: fields.displayName, sfxProtocol: "openai-compat-sfx" } });
   });
 
   it("enforces disabled provider state, reserves custom-openai ID, preserves custom BYOK profile keys, pre-fills freeform defaultSpeechVoice, and aligns empty custom model defaults", () => {

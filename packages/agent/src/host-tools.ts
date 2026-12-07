@@ -28,6 +28,7 @@ import {
 } from "@pressmake/core";
 import {
   ACTOR_BUDGET_TIERS,
+  AUDIO_ASSET_EXTENSIONS,
   AssetsManifestSchema,
   DesignConstraintsSchema,
   ExecutionPlanProposalSchema,
@@ -69,8 +70,9 @@ import {
   type VfxSurfaceMode,
   type WorldThemeId,
 } from "@pressmake/protocol";
-import { computeCanonicalFingerprint, sha256Hex } from "@pressmake/protocol/node";
-import { MAX_EXTERNAL_AUDIO_BYTES } from "./audio-providers.js";
+import { computeCanonicalFingerprint, probeAudioAsset, sha256Hex } from "@pressmake/protocol/node";
+import { MAX_EXTERNAL_AUDIO_BYTES } from "./audio-network.js";
+import { decodeAudioBase64 } from "./audio-payload.js";
 import { convertBlendToGlb, discoverBlenderCli } from "./blender-tools.js";
 import { sniffImageMediaType } from "./codex/images.js";
 import type { MediaJobReadyNotice } from "./media-background-jobs.js";
@@ -680,8 +682,10 @@ function mediaToolOutputPath(value: unknown, kind: MediaOperationKind): string {
     }
     return outputPath;
   }
-  if (!/\.(?:mp3|wav)$/i.test(outputPath)) {
-    throw new Error("outputPath must end with .wav or .mp3");
+  if (kind === "speech") {
+    if (!/\.(?:mp3|wav)$/i.test(outputPath)) throw new Error("outputPath must end with .wav or .mp3");
+  } else if (!/\.(?:mp3|wav|ogg|flac|m4a)$/i.test(outputPath)) {
+    throw new Error("outputPath must end with .mp3, .wav, .ogg, .flac, or .m4a");
   }
   return outputPath;
 }
@@ -799,8 +803,9 @@ async function finishMediaTool(
     const result = await run();
     kind = result.kind;
     const getCollectionOptions = ctx.callbacks?.getMediaCollectionOptions;
-    const persistedOpts = !opts?.isResume && getCollectionOptions && result.result.outcome === "completed"
-      ? getCollectionOptions(kind, operationId)
+    const localAudio = "journaled" in result.result && result.result.journaled === false;
+    const persistedOpts = !opts?.isResume && !localAudio && getCollectionOptions && result.result.outcome === "completed"
+      ? getCollectionOptions(kind, operationId) ?? result.collectionOptions
       : result.collectionOptions;
     const intakeInput = opts?.modelIntake;
     const maxTriangles = opts?.isResume && intakeInput?.explicitMaxTriangles
@@ -947,62 +952,24 @@ async function finishMediaTool(
       };
     }
 
-    const formatAudioExtResumeHint = (ext: ".wav" | ".mp3"): string => {
-      const suggestedPath = `${outputPath.replace(/\.[^.]+$/, "")}${ext}`;
-      return ctx.toolSurface === "legacy"
-        ? `pressmake_resume_media_operation(kind: "${result.kind}", operationId: "${operationId}", outputPath: "${suggestedPath}")`
-        : `pressmake_asset(action: "resume_media", kind: "${result.kind}", operationId: "${operationId}", outputPath: "${suggestedPath}")`;
-    };
-
-    if (result.kind === "speech") {
+    if (result.kind === "speech" || result.kind === "sfx" || result.kind === "music") {
       const generated = result.result;
       const mediaType = generated.mediaType;
-      if (mediaType === "audio/wav" && !/\.wav$/i.test(outputPath)) {
-        throw new Error(
-          `Speech provider returned audio/wav, so outputPath must end with .wav (got "${outputPath}"); collect via ${formatAudioExtResumeHint(".wav")}`,
-        );
+      const bytes = decodeAudioBase64(generated.bytesBase64, "Generated audio");
+      if (probeAudioAsset(bytes)?.mediaType !== mediaType) {
+        throw new Error("Generated audio bytes do not match the provider's declared format");
       }
-      if (mediaType === "audio/mpeg" && !/\.mp3$/i.test(outputPath)) {
-        throw new Error(
-          `Speech provider returned audio/mpeg, so outputPath must end with .mp3 (got "${outputPath}"); collect via ${formatAudioExtResumeHint(".mp3")}`,
-        );
+      const extension = AUDIO_ASSET_EXTENSIONS[mediaType];
+      if (!outputPath.toLowerCase().endsWith(extension)) {
+        const suggestedPath = outputPath.slice(0, outputPath.lastIndexOf(".")) + extension;
+        const args = "kind: " + JSON.stringify(result.kind) + ", operationId: " + JSON.stringify(operationId) +
+          ", outputPath: " + JSON.stringify(suggestedPath);
+        const resume = ctx.toolSurface === "legacy"
+          ? "pressmake_resume_media_operation(" + args + ")"
+          : 'pressmake_asset(action: "resume_media", ' + args + ")";
+        const recovery = localAudio ? "generate again with " + JSON.stringify(suggestedPath) : "collect via " + resume;
+        throw new Error("Provider returned " + mediaType + ", so outputPath must end with " + extension + ". To continue, " + recovery);
       }
-      const audioBytes = Buffer.from(generated.bytesBase64, "base64");
-      if (!audioBytes.byteLength) throw new Error("TTS generator returned empty audio bytes");
-      await writeMediaBytes(audioBytes, MAX_EXTERNAL_AUDIO_BYTES);
-      const summary = {
-        operationId,
-        outputPath,
-        kind: "speech" as const,
-        outcome: "completed" as const,
-        mediaType,
-        provider: redactMediaProviderText(generated.provider),
-        durationSec: generated.durationSec,
-        sampleRate: generated.sampleRate,
-        voice: redactMediaProviderText(generated.voice),
-        model: redactMediaProviderText(generated.model),
-        bytes: audioBytes.byteLength,
-        sha256: sha256Hex(audioBytes),
-        ...(generated.providerJobId ? { providerJobId: redactMediaProviderText(generated.providerJobId) } : {}),
-      };
-      return { ok: true, text: JSON.stringify(summary, null, 2), details: summary };
-    }
-
-    if (result.kind === "sfx" || result.kind === "music") {
-      const generated = result.result;
-      const mediaType = generated.mediaType;
-      if (mediaType === "audio/wav" && !/\.wav$/i.test(outputPath)) {
-        throw new Error(
-          `Provider returned audio/wav, so outputPath must end with .wav (got "${outputPath}"); collect via ${formatAudioExtResumeHint(".wav")}`,
-        );
-      }
-      if (mediaType === "audio/mpeg" && !/\.mp3$/i.test(outputPath)) {
-        throw new Error(
-          `Provider returned audio/mpeg, so outputPath must end with .mp3 (got "${outputPath}"); collect via ${formatAudioExtResumeHint(".mp3")}`,
-        );
-      }
-      const bytes = Buffer.from(generated.bytesBase64, "base64");
-      if (!bytes.byteLength) throw new Error("Media generator returned empty bytes");
       await writeMediaBytes(bytes, MAX_EXTERNAL_AUDIO_BYTES);
       const summary = {
         operationId,
@@ -1016,6 +983,10 @@ async function finishMediaTool(
         model: redactMediaProviderText(generated.model),
         durationSec: generated.durationSec,
         sampleRate: generated.sampleRate,
+        ...("voice" in generated ? { voice: redactMediaProviderText(generated.voice) } : {}),
+        ...("providerJobId" in generated && generated.providerJobId
+          ? { providerJobId: redactMediaProviderText(generated.providerJobId) }
+          : {}),
       };
       return { ok: true, text: JSON.stringify(summary, null, 2), details: summary };
     }

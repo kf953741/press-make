@@ -1,4 +1,5 @@
 import {
+  AUDIO_PROVIDER_DEFAULTS,
   DEFAULT_MEDIA_GENERATION_SETTINGS,
   ELEVENLABS_SPEECH_VOICES,
   GEMINI_TTS_VOICES,
@@ -153,14 +154,14 @@ export const BUILTIN_PROVIDER_DEFINITIONS: readonly BuiltinProviderDefinition[] 
     builtIn: true,
     requiresSecret: true,
     capabilities: ["speech", "music"],
-    baseUrl: "https://api.minimaxi.chat/v1",
+    baseUrl: AUDIO_PROVIDER_DEFAULTS.minimax.baseUrl,
     speechProtocol: "minimax-tts",
     musicProtocol: "minimax-music",
     llmModels: [],
     imageModels: [],
-    speechModels: ["speech-02-hd", "speech-02-turbo"],
-    musicModels: ["music-2.0", "music-1.5"],
-    defaultSpeechVoice: "male-qn-qingse",
+    speechModels: [AUDIO_PROVIDER_DEFAULTS.minimax.speechModel, "speech-02-turbo"],
+    musicModels: [AUDIO_PROVIDER_DEFAULTS.minimax.musicModel, "music-2.6"],
+    defaultSpeechVoice: AUDIO_PROVIDER_DEFAULTS.minimax.voice,
   },
   {
     id: "fal",
@@ -170,19 +171,19 @@ export const BUILTIN_PROVIDER_DEFINITIONS: readonly BuiltinProviderDefinition[] 
     builtIn: true,
     requiresSecret: true,
     capabilities: ["sfx", "music"],
-    baseUrl: "https://fal.run",
+    baseUrl: AUDIO_PROVIDER_DEFAULTS.fal.baseUrl,
     sfxProtocol: "fal-sfx",
     musicProtocol: "fal-music",
     llmModels: [],
     imageModels: [],
     speechModels: [],
     sfxModels: [
-      "fal-ai/stable-audio-25/text-to-audio",
-      "fal-ai/cassetteai/sound-effects-generator",
+      AUDIO_PROVIDER_DEFAULTS.fal.model,
+      AUDIO_PROVIDER_DEFAULTS.fal.sfxModel,
     ],
     musicModels: [
-      "fal-ai/stable-audio-25/text-to-audio",
-      "fal-ai/cassetteai/music-generator",
+      AUDIO_PROVIDER_DEFAULTS.fal.model,
+      AUDIO_PROVIDER_DEFAULTS.fal.musicModel,
     ],
   },
   {
@@ -688,7 +689,7 @@ export function resolveMediaCapabilitiesStatus(params: {
           : speechProtocol === "elevenlabs-tts"
             ? ["eleven_flash_v2_5"]
             : speechProtocol === "minimax-tts"
-              ? ["speech-02-hd"]
+              ? [AUDIO_PROVIDER_DEFAULTS.minimax.speechModel]
               : ["tts-1"]
         : rawSpeechModels;
     const rawSfxModels = uniqueModels(custom.sfxModels);
@@ -699,7 +700,7 @@ export function resolveMediaCapabilitiesStatus(params: {
           : sfxProtocol === "elevenlabs-sfx"
             ? ["eleven_text_to_sound_v3"]
             : sfxProtocol === "fal-sfx"
-              ? ["fal-ai/stable-audio-25/text-to-audio"]
+              ? [AUDIO_PROVIDER_DEFAULTS.fal.model]
               : ["sfx-1"]
         : rawSfxModels;
     const rawMusicModels = uniqueModels(custom.musicModels);
@@ -710,9 +711,9 @@ export function resolveMediaCapabilitiesStatus(params: {
           : musicProtocol === "elevenlabs-music"
             ? ["music_v2_5"]
             : musicProtocol === "minimax-music"
-              ? ["music-2.0"]
+              ? [AUDIO_PROVIDER_DEFAULTS.minimax.musicModel]
               : musicProtocol === "fal-music"
-                ? ["fal-ai/stable-audio-25/text-to-audio"]
+                ? [AUDIO_PROVIDER_DEFAULTS.fal.model]
                 : ["music-1"]
         : rawMusicModels;
     const rawModel3dModels = uniqueModels(custom.model3dModels);
@@ -733,7 +734,7 @@ export function resolveMediaCapabilitiesStatus(params: {
         : speechProtocol === "elevenlabs-tts"
           ? "JBFqnCBsd6RMkjVDRZzb"
           : speechProtocol === "minimax-tts"
-            ? "male-qn-qingse"
+            ? AUDIO_PROVIDER_DEFAULTS.minimax.voice
             : speechProtocol === "openai-speech"
               ? "coral"
               : undefined);

@@ -1,4 +1,5 @@
 import {
+  AUDIO_PROVIDER_DEFAULTS,
   DEFAULT_ACP_AGENT_SETTINGS,
   DEFAULT_ACP_SETTINGS,
   DEFAULT_CLAUDE_CODE_SETTINGS,
@@ -153,10 +154,22 @@ export function isLoopbackBaseUrl(rawUrl: string): boolean {
   try {
     const parsed = new URL(trimmed);
     const host = parsed.hostname.toLowerCase();
-    return host === "localhost" || host === "127.0.0.1" || host === "::1" || host === "[::1]";
+    return (parsed.protocol === "http:" || parsed.protocol === "https:") &&
+      (host === "localhost" || host.endsWith(".localhost") || /^127(?:\.\d+){3}$/.test(host) || host === "[::1]");
   } catch {
     return false;
   }
+}
+
+export function audioProviderUrlError(rawUrl: string): string | null {
+  try {
+    const url = new URL(rawUrl);
+    if (!url.username && !url.password && !url.search && !url.hash &&
+        (url.protocol === "https:" || isLoopbackBaseUrl(rawUrl))) return null;
+  } catch {
+    // The form reports the same correction for incomplete audio URLs.
+  }
+  return "音频接口须使用 HTTPS 或本机 HTTP 地址。请在独立输入框填写 API Key，接口地址不要包含参数或账号密码。";
 }
 
 export function slugifyProviderId(displayName: string): string {
@@ -242,6 +255,10 @@ export function validateCustomProviderDraft(
   const capabilities = Array.from(new Set(draft.capabilities));
   if (capabilities.length === 0) {
     return { ok: false, error: "请至少选择一项支持的能力（语言 / 3D / 图片 / 配音 / 音效 / 音乐）" };
+  }
+  if (capabilities.some((capability) => AUDIO_CAPABILITIES.has(capability))) {
+    const error = audioProviderUrlError(baseUrl);
+    if (error) return { ok: false, error };
   }
   const llmModels = parseModelIdList(draft.llmModelsRaw ?? "");
   const imageModels = parseModelIdList(draft.imageModelsRaw ?? "");
@@ -459,7 +476,7 @@ export function resolveSpeechVoiceOptions(model: CapabilityModelOption | null): 
     (model.protocol === "gemini-tts"
       ? "Sadaltager"
       : model.protocol === "minimax-tts"
-        ? "male-qn-qingse"
+        ? AUDIO_PROVIDER_DEFAULTS.minimax.voice
         : model.protocol === "elevenlabs-tts"
           ? "JBFqnCBsd6RMkjVDRZzb"
           : "coral");
@@ -518,22 +535,22 @@ function getDefaultCustomImageModels(proto: ImageAdapterProtocol): string[] {
 function getDefaultCustomSpeechModels(proto: SpeechAdapterProtocol): string[] {
   if (proto === "gemini-tts") return ["gemini-3.1-flash-tts-preview"];
   if (proto === "elevenlabs-tts") return ["eleven_flash_v2_5"];
-  if (proto === "minimax-tts") return ["speech-02-hd"];
+  if (proto === "minimax-tts") return [AUDIO_PROVIDER_DEFAULTS.minimax.speechModel];
   return ["tts-1"];
 }
 
 function getDefaultCustomSfxModels(proto: SfxAdapterProtocol): string[] {
   if (proto === "procedural-wav") return ["procedural-sfx"];
   if (proto === "elevenlabs-sfx") return ["eleven_text_to_sound_v3"];
-  if (proto === "fal-sfx") return ["fal-ai/stable-audio-25/text-to-audio"];
+  if (proto === "fal-sfx") return [AUDIO_PROVIDER_DEFAULTS.fal.model];
   return ["sfx-1"];
 }
 
 function getDefaultCustomMusicModels(proto: MusicAdapterProtocol): string[] {
   if (proto === "procedural-wav") return ["procedural-bgm"];
   if (proto === "elevenlabs-music") return ["music_v2_5"];
-  if (proto === "minimax-music") return ["music-2.0"];
-  if (proto === "fal-music") return ["fal-ai/stable-audio-25/text-to-audio"];
+  if (proto === "minimax-music") return [AUDIO_PROVIDER_DEFAULTS.minimax.musicModel];
+  if (proto === "fal-music") return [AUDIO_PROVIDER_DEFAULTS.fal.model];
   return ["music-1"];
 }
 
@@ -664,14 +681,14 @@ const FALLBACK_BUILTIN_PROVIDERS: readonly BuiltinFallbackProviderSpec[] = [
     kind: "byok-cloud",
     requiresSecret: true,
     capabilities: ["speech", "music"],
-    baseUrl: "https://api.minimaxi.chat/v1",
+    baseUrl: AUDIO_PROVIDER_DEFAULTS.minimax.baseUrl,
     speechProtocol: "minimax-tts",
     musicProtocol: "minimax-music",
     llmModels: [],
     imageModels: [],
-    speechModels: ["speech-02-hd", "speech-02-turbo"],
-    musicModels: ["music-2.0", "music-1.5"],
-    defaultSpeechVoice: "male-qn-qingse",
+    speechModels: [AUDIO_PROVIDER_DEFAULTS.minimax.speechModel, "speech-02-turbo"],
+    musicModels: [AUDIO_PROVIDER_DEFAULTS.minimax.musicModel, "music-2.6"],
+    defaultSpeechVoice: AUDIO_PROVIDER_DEFAULTS.minimax.voice,
   },
   {
     id: "fal",
@@ -680,19 +697,19 @@ const FALLBACK_BUILTIN_PROVIDERS: readonly BuiltinFallbackProviderSpec[] = [
     kind: "byok-cloud",
     requiresSecret: true,
     capabilities: ["sfx", "music"],
-    baseUrl: "https://fal.run",
+    baseUrl: AUDIO_PROVIDER_DEFAULTS.fal.baseUrl,
     sfxProtocol: "fal-sfx",
     musicProtocol: "fal-music",
     llmModels: [],
     imageModels: [],
     speechModels: [],
     sfxModels: [
-      "fal-ai/stable-audio-25/text-to-audio",
-      "fal-ai/cassetteai/sound-effects-generator",
+      AUDIO_PROVIDER_DEFAULTS.fal.model,
+      AUDIO_PROVIDER_DEFAULTS.fal.sfxModel,
     ],
     musicModels: [
-      "fal-ai/stable-audio-25/text-to-audio",
-      "fal-ai/cassetteai/music-generator",
+      AUDIO_PROVIDER_DEFAULTS.fal.model,
+      AUDIO_PROVIDER_DEFAULTS.fal.musicModel,
     ],
   },
   {
@@ -778,9 +795,13 @@ const FALLBACK_BUILTIN_PROVIDERS: readonly BuiltinFallbackProviderSpec[] = [
     kind: "local-builtin",
     requiresSecret: false,
     capabilities: ["sfx", "music"],
+    sfxProtocol: "procedural-wav",
+    musicProtocol: "procedural-wav",
     llmModels: [],
     imageModels: [],
     speechModels: [],
+    sfxModels: ["procedural-sfx"],
+    musicModels: ["procedural-bgm"],
   },
 ];
 
@@ -930,7 +951,7 @@ export function buildFallbackMediaCapabilities(
           providerId: def.id,
           providerName: def.displayName,
           modelId,
-          displayName: modelId,
+          displayName: def.id === "pressmake-procedural" ? "内置程序化音效" : modelId,
           capability: "sfx",
           protocol: def.sfxProtocol,
         });
@@ -942,7 +963,7 @@ export function buildFallbackMediaCapabilities(
           providerId: def.id,
           providerName: def.displayName,
           modelId,
-          displayName: modelId,
+          displayName: def.id === "pressmake-procedural" ? "内置程序化音乐" : modelId,
           capability: "music",
           protocol: def.musicProtocol,
         });
@@ -960,27 +981,10 @@ export function buildFallbackMediaCapabilities(
         });
       }
     }
-    if (def.id === "pressmake-procedural" && enabled) {
-      availableSfx.push({
-        providerId: def.id,
-        providerName: def.displayName,
-        modelId: "procedural-sfx",
-        displayName: "内置程序化音效",
-        capability: "sfx",
-        protocol: "procedural-wav",
-      });
-      availableMusic.push({
-        providerId: def.id,
-        providerName: def.displayName,
-        modelId: "procedural-bgm",
-        displayName: "内置程序化音乐",
-        capability: "music",
-        protocol: "procedural-wav",
-      });
-    }
   }
 
   for (const custom of settings.customProviders ?? []) {
+    if (providers.some((provider) => provider.id === custom.id)) continue;
     const hasSecret = configuredSet.has(custom.id);
     const keylessLoopback = isLoopbackBaseUrl(custom.baseUrl);
     const connected = hasSecret || keylessLoopback;
@@ -1132,9 +1136,13 @@ export function buildFallbackMediaCapabilities(
         (m) => m.providerId === configured.providerId && m.modelId === configured.modelId,
       );
       if (found) return found;
+      if (preferNonProcedural) {
+        const provider = list.find((m) => m.providerId === configured.providerId);
+        if (provider) return { ...provider, modelId: configured.modelId, displayName: configured.modelId };
+      }
     }
     if (preferNonProcedural) {
-      const external = list.find((m) => m.protocol !== "procedural-wav" && m.protocol !== "procedural-audio");
+      const external = list.find((m) => m.protocol !== "procedural-wav");
       if (external) return external;
     }
     return list[0] ?? null;

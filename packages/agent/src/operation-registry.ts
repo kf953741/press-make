@@ -1716,7 +1716,7 @@ const CANONICAL_CORE_OPERATIONS: readonly CanonicalOperationSpecInput[] = [
     inputSchema: {
       type: "object",
       properties: {
-        outputPath: { type: "string", description: "Workspace-relative .wav or .mp3 output path." },
+        outputPath: { type: "string", description: "Workspace-relative .wav output path." },
         preset: { type: "string", enum: [...AUDIO_PRESETS], description: "procedural / sfx: audio synthesis preset.", validationMessage: "Unknown audio preset" },
         durationSec: { type: "number", description: "Target duration in seconds." },
         frequencyHz: { type: "number", description: "procedural: base frequency in Hz." },
@@ -1742,12 +1742,12 @@ const CANONICAL_CORE_OPERATIONS: readonly CanonicalOperationSpecInput[] = [
     description: "Generate AI sound effect via configured audio provider.",
     unifiedActionDoc: "`sfx` (AI sound effect generation; default waitSeconds=15, pass 0 for background)",
     legacyDescription:
-      "Generate a high-fidelity Web-ready game sound effect (.mp3 or .wav) via the configured SFX provider.",
+      "Generate a high-fidelity Web-ready game sound effect via the configured SFX provider.",
     inputSchema: {
       type: "object",
       properties: {
         prompt: { type: "string", description: "sfx / music: sound effect or music description." },
-        outputPath: { type: "string", description: "Workspace-relative .mp3 or .wav output path." },
+        outputPath: { type: "string", description: "Workspace-relative .mp3, .wav, .ogg, .flac, or .m4a output path matching the returned format." },
         operationId: mediaOperationProperty,
         waitSeconds: mediaWaitSecondsProperty,
         providerId: { type: "string" },
@@ -1779,12 +1779,12 @@ const CANONICAL_CORE_OPERATIONS: readonly CanonicalOperationSpecInput[] = [
     description: "Generate AI background music track.",
     unifiedActionDoc: "`music` (AI background music track; default waitSeconds=5, runs in background if slower)",
     legacyDescription:
-      "Generate a Web-ready background music track (.mp3 or .wav) via the configured Music provider.",
+      "Generate a Web-ready background music track via the configured Music provider.",
     inputSchema: {
       type: "object",
       properties: {
         prompt: { type: "string", description: "sfx / music: sound effect or music description." },
-        outputPath: { type: "string", description: "Workspace-relative .mp3 or .wav output path." },
+        outputPath: { type: "string", description: "Workspace-relative .mp3, .wav, .ogg, .flac, or .m4a output path matching the returned format." },
         operationId: mediaOperationProperty,
         waitSeconds: mediaWaitSecondsProperty,
         providerId: { type: "string" },

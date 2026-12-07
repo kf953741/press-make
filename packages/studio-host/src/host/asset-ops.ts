@@ -10,6 +10,7 @@ import {
   type ModelSlotFitOptions,
 } from "../model-slot-fit.js";
 import {
+  AUDIO_ASSET_EXTENSIONS,
   AssetsManifestSchema,
   MAX_MODEL3D_FILE_BYTES,
   TtsGenerationResultSchema,
@@ -59,7 +60,7 @@ import {
   type TurnExecutionResult,
   type UseAssetFromLibraryResult,
 } from "@pressmake/core";
-import { listTrackedSourceFiles, sha256Hex } from "@pressmake/protocol/node";
+import { listTrackedSourceFiles, probeAudioAsset, sha256Hex } from "@pressmake/protocol/node";
 import { makeInitialEmptySessionSnapshot } from "../project-lifecycle.js";
 import {
   AdoptInlineGeneratedImageRequestSchema,
@@ -699,10 +700,14 @@ export async function readWorkspaceMediaAssetOp(
   const ops = createRestrictedWorkspaceOps(ctx.canonicalWorkspaceDir);
   if (AUDIO_EXTS.has(ext)) {
     const buf = await ops.readBytes(rel, { maxFileBytes: MAX_AUDIO_PREVIEW_BYTES });
-    const valid = ext === ".wav" ? hasWavChunks(buf) : ext === ".ogg" ? hasOggPage(buf) : hasMp3Header(buf);
+    const info = ext === ".flac" || ext === ".m4a" ? probeAudioAsset(buf) : undefined;
+    const valid = ext === ".wav" ? hasWavChunks(buf)
+      : ext === ".ogg" ? hasOggPage(buf)
+        : ext === ".mp3" ? hasMp3Header(buf)
+          : info && AUDIO_ASSET_EXTENSIONS[info.mediaType] === ext;
     if (!valid) throw new Error(`Invalid ${ext.slice(1).toUpperCase()} audio header in "${rel}"`);
-    const mimeType = ext === ".wav" ? "audio/wav" : ext === ".ogg" ? "audio/ogg" : "audio/mpeg";
-    const durationSec = ext === ".wav" ? parseWavDurationSec(buf) : undefined;
+    const mimeType = inferMediaTypeFromPath(rel);
+    const durationSec = ext === ".wav" ? parseWavDurationSec(buf) : info?.durationSec;
     return {
       path: rel,
       kind: "audio",
@@ -2222,6 +2227,10 @@ function inferMediaTypeFromPath(filePath: string): string {
       return "audio/mpeg";
     case ".ogg":
       return "audio/ogg";
+    case ".flac":
+      return "audio/flac";
+    case ".m4a":
+      return "audio/mp4";
     default:
       return "image/png";
   }
@@ -2353,8 +2362,12 @@ export async function adoptVerifiedAssetToSessionOp(
         throw new Error("Verified image format does not match the destination extension");
       }
     } else if (declaredSlot.kind === "audio") {
-      if (!(/\.wav$/i.test(targetPath) && hasWavChunks(bytes) || /\.mp3$/i.test(targetPath) && hasMp3Header(bytes))) {
-        throw new Error("Verified audio bytes do not match a supported WAV or MP3 destination");
+      const extension = path.posix.extname(targetPath).toLowerCase();
+      const info = probeAudioAsset(bytes);
+      const matching = extension === ".wav" ? hasWavChunks(bytes) : extension === ".mp3" ? hasMp3Header(bytes)
+        : info && AUDIO_ASSET_EXTENSIONS[info.mediaType] === extension;
+      if (!matching) {
+        throw new Error("Verified audio format does not match the destination extension");
       }
     } else {
       throw new Error(`Verified adoption is unsupported for slot kind or media format: ${declaredSlot.kind}`);

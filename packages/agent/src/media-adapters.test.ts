@@ -45,11 +45,13 @@ function makeFakeJpeg(): Buffer {
 }
 
 function makeFakeMp3(payloadBytes = 3200): Buffer {
-  // Valid ID3v2.3 header (10 bytes, size=0) + MPEG1 Layer3 128kbps 44.1kHz frame sync (FF FB 90 00)
-  const id3 = Buffer.from([0x49, 0x44, 0x33, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+  const id3 = Buffer.from([0x49, 0x44, 0x33, 0x03, 0, 0, 0, 0, 0, 0]);
   const frameHeader = Buffer.from([0xff, 0xfb, 0x90, 0x00]);
-  const body = Buffer.alloc(payloadBytes, 0xaa);
-  return Buffer.concat([id3, frameHeader, body]);
+  const frameBytes = 417; // MPEG-1 Layer III, 128 kbps, 44.1 kHz, no padding.
+  const bytes = Buffer.alloc(id3.length + Math.max(1, Math.round(payloadBytes / frameBytes)) * frameBytes);
+  bytes.set(id3);
+  for (let offset = id3.length; offset < bytes.length; offset += frameBytes) bytes.set(frameHeader, offset);
+  return bytes;
 }
 
 describe("Provider Registry (provider-registry.ts)", () => {

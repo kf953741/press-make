@@ -10,6 +10,7 @@ import {
   DEFAULT_OPENAI_COMPAT_SFX_MODEL,
   DEFAULT_VOXA_MODEL,
   ElevenLabsPreExecutionError,
+  FalAudioJobFailedError,
   MAX_EXTERNAL_AUDIO_BYTES,
   MediaGenerationHttpError,
   assertMediaWaitBudget,
@@ -28,7 +29,9 @@ import {
   redactSecrets,
   resolveMediaCapabilitiesStatus,
   resolveVoxa3dFriendlyStatus,
+  resumeFalAudioQueue,
   resumeModel3dWithJournal,
+  type FalSfxRequest,
   type BackgroundMediaJobSnapshot,
   type HostToolSurface,
   type MediaJobSettledClassification,
@@ -45,6 +48,8 @@ import {
 } from "@pressmake/core";
 import { computeCanonicalFingerprint, sha256Hex } from "@pressmake/protocol/node";
 import {
+  AUDIO_ASSET_EXTENSIONS,
+  AudioAssetMediaTypeSchema,
   MAX_MEDIA_FILE_BYTES,
   MAX_MODEL3D_FILE_BYTES,
   MediaOperationIdSchema,
@@ -78,26 +83,34 @@ import type {
   MediaExecutionHost,
 } from "./types.js";
 
-function audioWithBudget(result: AudioAssetGenerationOutcome): MainAudioGenerationOutcome {
+function audioWithBudget(result: AudioAssetGenerationOutcome, decoded?: Buffer): MainAudioGenerationOutcome {
   if (result.outcome !== "completed") return result;
-  const bytes = Buffer.from(result.bytesBase64, "base64");
+  const bytes = decoded ?? Buffer.from(result.bytesBase64, "base64");
   return { ...result, budget: estimateAudioBudgetSummary(bytes, result.mediaType, result.durationSec) };
 }
 
+function makeAudioPending(snapshot: BackgroundMediaJobSnapshot): MainAudioGenerationOutcome {
+  return {
+    outcome: "pending",
+    provider: snapshot.provider,
+    model: snapshot.model,
+    jobId: snapshot.jobId,
+    ...(snapshot.providerJobId ? { providerJobId: snapshot.providerJobId } : {}),
+    elapsedMs: snapshot.elapsedMs,
+  };
+}
+
 function artifactFilename(job: MediaJobRecord, contentHash: string, mediaType: string): string {
-  const ext =
-    mediaType === "model/gltf-binary"
-      ? "glb"
-      : mediaType === "image/png"
-        ? "png"
-        : mediaType === "image/jpeg"
-          ? "jpg"
-          : mediaType === "image/webp"
-            ? "webp"
-            : mediaType === "audio/wav"
-              ? "wav"
-              : "mp3";
-  return `${job.jobId}-${contentHash}.${ext}`;
+  const audio = AudioAssetMediaTypeSchema.safeParse(mediaType);
+  const ext = audio.success
+    ? AUDIO_ASSET_EXTENSIONS[audio.data]
+    : mediaType === "model/gltf-binary" ? ".glb"
+      : mediaType === "image/png" ? ".png"
+        : mediaType === "image/jpeg" ? ".jpg"
+          : mediaType === "image/webp" ? ".webp"
+            : null;
+  if (!ext) throw new Error("Unsupported media artifact type");
+  return job.jobId + "-" + contentHash + ext;
 }
 
 function classifyMediaOutcome(outcome: { outcome: string; errorMessage?: string }): MediaJobSettledClassification | null {
@@ -422,7 +435,10 @@ export class DesktopMediaExecutor {
       return { provider, modelId: cleanModelId || provider.sfxModels[0] || fallbackModel };
     }
     if (cleanModelId) {
-      const matched = caps.availableModels.sfx.find((m) => m.modelId === cleanModelId);
+      const models = caps.availableModels.sfx;
+      const preferredProviderId = caps.resolvedDefaults.sfx?.providerId;
+      const matched = models.find((m) => m.modelId === cleanModelId && m.providerId === preferredProviderId) ??
+        models.find((m) => m.modelId === cleanModelId);
       if (matched) {
         const provider = providersById.get(matched.providerId);
         if (provider && provider.sfxProtocol) {
@@ -471,7 +487,10 @@ export class DesktopMediaExecutor {
       return { provider, modelId: cleanModelId || provider.musicModels[0] || fallbackModel };
     }
     if (cleanModelId) {
-      const matched = caps.availableModels.music.find((m) => m.modelId === cleanModelId);
+      const models = caps.availableModels.music;
+      const preferredProviderId = caps.resolvedDefaults.music?.providerId;
+      const matched = models.find((m) => m.modelId === cleanModelId && m.providerId === preferredProviderId) ??
+        models.find((m) => m.modelId === cleanModelId);
       if (matched) {
         const provider = providersById.get(matched.providerId);
         if (provider && provider.musicProtocol) {
@@ -657,7 +676,7 @@ export class DesktopMediaExecutor {
       bytesBase64: bytes.toString("base64"),
       sampleRate: metadata.sampleRate, durationSec: metadata.durationSec,
     });
-    return audioWithBudget({ outcome: "completed", ...result });
+    return audioWithBudget({ outcome: "completed", ...result }, bytes);
   }
 
   private async model3dProviderConfig(provider: ProviderCatalogEntry, model: string): Promise<Model3dProviderConfig | undefined> {
@@ -999,6 +1018,9 @@ export class DesktopMediaExecutor {
     };
 
     if (!params.projectId || !params.idempotencyKey) {
+      if (protocol === "minimax-tts") {
+        throw new AudioProviderPreExecutionError("MiniMax speech requires a project and media operation ID");
+      }
       return runUnjournaled(signal);
     }
 
@@ -1149,6 +1171,77 @@ export class DesktopMediaExecutor {
     };
   }
 
+  private async completeAudioJob(job: MediaJobRecord, audio: SfxGenerationResult): Promise<MainAudioGenerationOutcome> {
+    const bytes = Buffer.from(audio.bytesBase64, "base64");
+    const contentHash = sha256Hex(bytes);
+    const localPath = await this.persistMediaArtifact({ job, bytes, mediaType: audio.mediaType, contentHash });
+    this.host.getOrOpenMediaJobJournal().recordCompleted(job.jobId, {
+      localPath, contentHash, mediaType: audio.mediaType, costUsd: audio.costUsd,
+      resultJson: JSON.stringify({ sampleRate: audio.sampleRate, durationSec: audio.durationSec }),
+      expectedVersion: job.version,
+    });
+    return audioWithBudget({ ...audio, provider: job.providerId, model: job.model, outcome: "completed" }, bytes);
+  }
+
+  private async recoverFalAudioJob(
+    settings: AiSettings,
+    job: MediaJobRecord,
+    signal: AbortSignal,
+    opts?: { waitBudgetMs?: number; noticeScope?: string },
+  ): Promise<MainAudioGenerationOutcome> {
+    const requestId = job.providerJobId;
+    const endpointFingerprint = job.checkpoint?.falQueueEndpointFingerprint;
+    if (!requestId || !endpointFingerprint || (job.kind !== "sfx" && job.kind !== "music")) {
+      return this.readAudioJob(job);
+    }
+    const configuredProviders = await this.host.listAiCredentialIds();
+    const caps = resolveMediaCapabilitiesStatus({ settings, configuredProviders });
+    const provider = caps.providers.find((entry) => entry.id === job.providerAccountId);
+    const protocol = job.kind === "sfx" ? provider?.sfxProtocol : provider?.musicProtocol;
+    if (!provider?.connected || !provider.enabled || (protocol !== "fal-sfx" && protocol !== "fal-music")) {
+      return {
+        outcome: "unknown_outcome", provider: job.providerId, model: job.model, jobId: job.jobId,
+        providerJobId: requestId, errorMessage: "Reconnect the original fal.ai provider to collect this audio job",
+      };
+    }
+    const apiKey = (await this.host.getAiSecret(provider.id))?.trim();
+    const secrets = await this.host.collectAllStoredSecrets(apiKey);
+    const journal = this.host.getOrOpenMediaJobJournal();
+    return this.host.backgroundMediaJobs.runOrAttach<MainAudioGenerationOutcome>({
+      key: job.jobId, projectId: job.projectId, kind: job.kind,
+      operationId: job.idempotencyKey, provider: job.providerId, model: job.model,
+      providerAccountId: job.providerAccountId, providerJobId: requestId,
+      ...(job.collectionOptions?.outputPath ? { outputPath: job.collectionOptions.outputPath } : {}),
+      ...(opts?.noticeScope ? { noticeScope: opts.noticeScope } : {}),
+      ...(opts?.waitBudgetMs !== undefined ? { waitBudgetMs: opts.waitBudgetMs } : {}),
+      waitSignal: signal,
+      makePending: makeAudioPending,
+      classifyOutcome: classifyMediaOutcome,
+      start: async ({ signal: jobSignal }) => {
+        const lease = journal.claimRemoteProcessing(job.jobId, job.version);
+        if (!lease.claimed) return this.readAudioJob(lease.job);
+        try {
+          const audio = await resumeFalAudioQueue({
+            requestId, endpointFingerprint, providerId: provider.id, model: job.model, signal: jobSignal,
+            ...(apiKey ? { apiKey } : {}),
+            ...(provider.baseUrl ? { baseUrl: provider.baseUrl } : {}),
+            ...(this.host.fetchImpl ? { fetchImpl: this.host.fetchImpl } : {}),
+          });
+          return await this.completeAudioJob(lease.job, audio);
+        } catch (err) {
+          const failure = {
+            errorMessage: redactMediaProviderText(err instanceof Error ? err.message : String(err), secrets),
+            expectedVersion: lease.job.version,
+          };
+          const updated = err instanceof FalAudioJobFailedError
+            ? journal.recordFailed(job.jobId, { ...failure, confirmedNotExecuted: false })
+            : journal.recordUnknownOutcome(job.jobId, failure);
+          return this.readAudioJob(updated);
+        }
+      },
+    });
+  }
+
   async generateAudioWithSettings(
     kind: "sfx" | "music",
     settings: AiSettings,
@@ -1164,18 +1257,6 @@ export class DesktopMediaExecutor {
     }
     const { projectId, collectionOptions, ...rawRequest } = params;
     const operationId = MediaOperationIdSchema.parse(rawRequest.idempotencyKey);
-    const makeAudioPending = ({
-      jobId,
-      provider: p,
-      model: m,
-      elapsedMs,
-    }: BackgroundMediaJobSnapshot): MainAudioGenerationOutcome => ({
-      outcome: "pending",
-      provider: p,
-      model: m,
-      jobId,
-      elapsedMs,
-    });
     const request = kind === "sfx" ? SfxGenerationRequestSchema.parse(rawRequest) : MusicGenerationRequestSchema.parse(rawRequest);
     const configuredProviders = await this.host.listAiCredentialIds();
     const caps = resolveMediaCapabilitiesStatus({ settings, configuredProviders });
@@ -1185,6 +1266,33 @@ export class DesktopMediaExecutor {
     const sfxProtocol = provider.sfxProtocol;
     const musicProtocol = provider.musicProtocol;
     const protocol = kind === "sfx" ? sfxProtocol : musicProtocol;
+    const generate = (
+      execSignal: AbortSignal,
+      apiKey?: string,
+      onQueueSubmitted?: FalSfxRequest["onQueueSubmitted"],
+    ): Promise<SfxGenerationResult> => {
+      const args = {
+        prompt: request.prompt,
+        providerId: provider.id,
+        model: modelId,
+        ...(request.durationSec !== undefined ? { durationSec: request.durationSec } : {}),
+        ...(request.loop !== undefined ? { loop: request.loop } : {}),
+        ...("promptInfluence" in request && request.promptInfluence !== undefined ? { promptInfluence: request.promptInfluence } : {}),
+        ...("preset" in request && request.preset !== undefined ? { preset: request.preset } : {}),
+        ...("instrumental" in request && request.instrumental !== undefined ? { instrumental: request.instrumental } : {}),
+        ...(provider.baseUrl ? { baseUrl: provider.baseUrl } : {}),
+        ...(apiKey ? { apiKey } : {}),
+        ...(onQueueSubmitted ? { onQueueSubmitted } : {}),
+        signal: execSignal,
+        ...(this.host.fetchImpl ? { fetchImpl: this.host.fetchImpl } : {}),
+      };
+      if (kind === "sfx" && sfxProtocol) return generateSfxViaProtocol({ ...args, protocol: sfxProtocol });
+      if (kind === "music" && musicProtocol) return generateMusicViaProtocol({ ...args, protocol: musicProtocol });
+      throw new AudioProviderPreExecutionError("No audio protocol is configured for this operation");
+    };
+    if (protocol === "procedural-wav") {
+      return audioWithBudget({ ...await generate(signal), outcome: "completed", journaled: false });
+    }
     const apiKey = (await this.host.getAiSecret(provider.id))?.trim() || "";
     const allSecrets = await this.host.collectAllStoredSecrets(apiKey);
     const safeText = (text: string) => redactMediaProviderText(text, allSecrets);
@@ -1204,60 +1312,42 @@ export class DesktopMediaExecutor {
       ...(collectionOptions ? { collectionOptions } : {}),
     });
     if (claim.action === "in_progress") {
-      if (opts?.waitBudgetMs === undefined) return this.readAudioJob(claim.job);
       const attached = await this.host.backgroundMediaJobs.attachIfActive<MainAudioGenerationOutcome>(claim.job.jobId, {
-        ...(opts?.waitBudgetMs !== undefined ? { waitBudgetMs: opts.waitBudgetMs } : {}),
+        waitBudgetMs: opts?.waitBudgetMs ?? 0,
         waitSignal: signal,
         makePending: makeAudioPending,
       });
       if (attached.found) return attached.result;
       return this.readAudioJob(journal.resumeJob(claim.job.jobId).job);
     }
+    if (claim.action === "poll_remote") return this.recoverFalAudioJob(settings, claim.job, signal, opts);
     if (claim.action !== "submit") return this.readAudioJob(claim.job);
 
     let job = claim.job;
-    const runAudio = async (execSignal: AbortSignal): Promise<MainAudioGenerationOutcome> => {
+    const runAudio = async (
+      execSignal: AbortSignal,
+      onRemoteId: (requestId: string) => void,
+    ): Promise<MainAudioGenerationOutcome> => {
       if (job.status === "queued") {
         const transitioned = journal.transitionQueuedToClaimed(job.jobId, { expectedVersion: job.version });
         job = transitioned.job;
         if (!transitioned.claimed) return this.readAudioJob(job);
       }
-      const args = {
-        prompt: request.prompt,
-        providerId: provider.id,
-        model: modelId,
-        ...(request.durationSec !== undefined ? { durationSec: request.durationSec } : {}),
-        ...(request.loop !== undefined ? { loop: request.loop } : {}),
-        ...("promptInfluence" in request && request.promptInfluence !== undefined ? { promptInfluence: request.promptInfluence } : {}),
-        ...("preset" in request && request.preset !== undefined ? { preset: request.preset } : {}),
-        ...("instrumental" in request && request.instrumental !== undefined ? { instrumental: request.instrumental } : {}),
-        ...(provider.baseUrl ? { baseUrl: provider.baseUrl } : {}),
-        ...(apiKey ? { apiKey } : {}),
-        signal: execSignal,
-        ...(this.host.fetchImpl ? { fetchImpl: this.host.fetchImpl } : {}),
-      };
       try {
-        let audio: SfxGenerationResult;
-        if (kind === "sfx" && sfxProtocol) {
-          audio = await generateSfxViaProtocol({ ...args, protocol: sfxProtocol });
-        } else if (kind === "music" && musicProtocol) {
-          audio = await generateMusicViaProtocol({ ...args, protocol: musicProtocol });
-        } else {
-          throw new ElevenLabsPreExecutionError("No audio protocol is configured for this operation");
-        }
-        const bytes = Buffer.from(audio.bytesBase64, "base64");
-        const contentHash = sha256Hex(bytes);
-        const localPath = await this.persistMediaArtifact({ job, bytes, mediaType: audio.mediaType, contentHash });
-        job = journal.recordCompleted(job.jobId, {
-          localPath, contentHash, mediaType: audio.mediaType, costUsd: audio.costUsd,
-          resultJson: JSON.stringify({ sampleRate: audio.sampleRate, durationSec: audio.durationSec }),
-          expectedVersion: job.version,
+        const audio = await generate(execSignal, apiKey, ({ requestId, endpointFingerprint }) => {
+          if (safeText(requestId) !== requestId || safeText(modelId) !== modelId) return;
+          job = journal.recordRemoteSubmitted(job.jobId, {
+            providerJobId: requestId, checkpoint: { falQueueEndpointFingerprint: endpointFingerprint },
+            keepOwner: true, expectedVersion: job.version,
+          });
+          onRemoteId(requestId);
         });
-        return audioWithBudget({ ...audio, provider: job.providerId, model: job.model, outcome: "completed" });
+        return await this.completeAudioJob(job, audio);
       } catch (err) {
         const failure = { errorMessage: safeText(err instanceof Error ? err.message : String(err)), expectedVersion: job.version };
-        const updated = protocol === "procedural-wav" || isConfirmedNotExecutedMediaError(err)
-          ? journal.recordFailed(job.jobId, { ...failure, confirmedNotExecuted: true })
+        const confirmedNotExecuted = job.status === "claimed" && isConfirmedNotExecutedMediaError(err);
+        const updated = confirmedNotExecuted || err instanceof FalAudioJobFailedError
+          ? journal.recordFailed(job.jobId, { ...failure, confirmedNotExecuted })
           : journal.recordUnknownOutcome(job.jobId, failure);
         return this.readAudioJob(updated);
       }
@@ -1275,7 +1365,7 @@ export class DesktopMediaExecutor {
       ...(opts?.noticeScope ? { noticeScope: opts.noticeScope } : {}),
       ...(opts?.waitBudgetMs !== undefined ? { waitBudgetMs: opts.waitBudgetMs } : {}),
       waitSignal: signal,
-      start: ({ signal: jobSignal }) => runAudio(jobSignal),
+      start: ({ signal: jobSignal, update }) => runAudio(jobSignal, (providerJobId) => update({ providerJobId })),
       makePending: makeAudioPending,
       classifyOutcome: classifyMediaOutcome,
     });
@@ -1507,22 +1597,19 @@ export class DesktopMediaExecutor {
           const attached = await this.host.backgroundMediaJobs.attachIfActive<MainAudioGenerationOutcome>(job.jobId, {
             ...(opts?.waitBudgetMs !== undefined ? { waitBudgetMs: opts.waitBudgetMs } : {}),
             waitSignal: signal,
-            makePending: ({ jobId, provider: p, model: m, elapsedMs }) => ({
-              outcome: "pending",
-              provider: p,
-              model: m,
-              jobId,
-              elapsedMs,
-            }),
+            makePending: makeAudioPending,
           });
           if (attached.found) {
             return { kind, operationId: normalizedOperationId, result: attached.result, collectionOptions: collectionOptions() };
           }
           this.host.backgroundMediaJobs.acknowledgeNotice(projectId, job.jobId);
+          const receipt = options.journal.resumeJob(job.jobId);
           return {
             kind,
             operationId: normalizedOperationId,
-            result: await this.readAudioJob(options.journal.resumeJob(job.jobId).job),
+            result: receipt.action === "poll_remote" && receipt.job.checkpoint?.falQueueEndpointFingerprint
+              ? await this.recoverFalAudioJob(await this.host.getSettings(), receipt.job, signal, opts)
+              : await this.readAudioJob(receipt.job),
             collectionOptions: collectionOptions(),
           };
         }

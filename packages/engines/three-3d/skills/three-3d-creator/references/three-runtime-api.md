@@ -163,7 +163,7 @@ applyCharacterRimReadability(material: THREE.MeshStandardMaterial, opts?: Charac
 
 ## 6b. 3D Audio Bridge for AI BGM/SFX + Procedural Fallback (`@pressmake/three-runtime` / `/audio-bridge`)
 
-Whenever external audio (`"music"` / `"sfx"` via ElevenLabs, MiniMax, fal.ai, or custom gateway) is active in `pressmake_audio` tool guidance, generate 1 looping BGM (`assets/audio/bgm*.mp3`/`.wav`) + 3–5 core SFX (`assets/audio/sfx-*.mp3`/`.wav`) and mount `createThreeAudioBridge`:
+Use the active external `pressmake_audio` capabilities from tool guidance. Generate one looping track for `music` and three to five core cues for `sfx`. Use the returned format under `assets/audio/` and pass those paths to the bridge.
 
 ```ts
 import { createCombatJuicePack, createOriginalThreeGame } from "@pressmake/three-runtime";
@@ -179,21 +179,22 @@ const audio = createThreeAudioBridge({
     ult: "assets/audio/sfx-ult.mp3",
     victory: "assets/audio/sfx-victory.mp3",
   },
-  fallbackSynth: combatJuice.audio, // optional; built-in Web Audio synth also activates automatically if omitted
+  fallbackSynth: combatJuice.audio, // optional, owned by the game
+  autoUnlockOnGesture: false, // the game shell handles the gesture
 });
 
 // Wire into createOriginalThreeGame:
-// onAudioUnlock: (audioCtx) => { void audio.unlock(audioCtx); combatJuice.unlockAudio(); },
+// onAudioUnlock: (audioCtx) => { void audio.unlock(audioCtx); },
 // audioTelemetry: () => audio.getAudioTelemetry(), // 6-field AnalyserNode metrics (audioMuted, audioUnlocked, audioContextState, audioCueCount, audioPeakDelta, audioOutputPeak)
-// onReset: () => { audio.reset(); combatJuice.reset(); }, // preserves decoded AudioBuffer cache for instant restart
+// onReset: () => { combatJuice.reset(); audio.reset(); }, // preserves decoded AudioBuffer cache for instant restart
 //
 // In gameplay:
 // audio.playSfx("swing", { pitchJitter: 0.06 });
 // audio.playSfx("ult", { volume: 1.15, duckBgm: true, fallbackCue: "heavy_skill" }); // smoothly ducks BGM for 0.45s
-// audio.setMuted(true) / audio.isMuted() / audio.stopBgm() / audio.startBgm() / audio.getStats() / audio.dispose()
+// audio.setMuted(true) / audio.isMuted() / audio.stopBgm() / audio.startBgm() / audio.playBgm("assets/audio/bgm-boss.ogg") / audio.getStats() / audio.dispose()
 ```
 
-- `createThreeAudioBridge` handles autoplay-safe first-gesture unlock, smooth BGM fade-in, decoded `AudioBuffer` caching across `reset()`, pitch jitter, BGM ducking, global mute, automatic fallback to `fallbackSynth` or built-in procedural synthesis when files are missing/loading/corrupt, and full `AudioNode` teardown in `dispose()`.
+- `createThreeAudioBridge` handles autoplay-safe first-gesture unlock, smooth BGM fade-in, decoded `AudioBuffer` caching across `reset()`, pitch jitter, BGM ducking, global mute, automatic fallback to `fallbackSynth` or built-in procedural synthesis when files are missing/loading/corrupt, and cancellation and node teardown in `dispose()`. The game disposes its own fallback synth.
 - `getStats()` additionally reports `bgmLoaded`, `bgmPlaying`, `loadedSfxCues`, `failedSfxCues`, `bufferPlayedCount`, `fallbackPlayedCount`, `duckCount`, `lastCue`, and `audioRms`.
 
 ## 7. Editable Props & RuntimeSession (`/editable-props`, `/runtime-session`)

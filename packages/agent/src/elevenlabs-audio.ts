@@ -5,6 +5,7 @@ import {
   MusicGenerationResultSchema,
   SfxGenerationResultSchema,
   TtsGenerationResultSchema,
+  type AudioAssetMediaType,
   type AudioPresetId,
   type MusicAdapterProtocol,
   type MusicGenerationResult,
@@ -13,13 +14,17 @@ import {
   type TtsGenerationResult,
 } from "@pressmake/protocol";
 import { isLoopbackBaseUrl } from "./provider-registry.js";
-import { normalizeMediaProviderBaseUrl, redactMediaProviderText } from "./media-network.js";
+import { redactMediaProviderText } from "./media-network.js";
 import {
   generateAudioWithOpenAiCompat,
   generateMusicWithFal,
   generateMusicWithMiniMax,
   generateSfxWithFal,
+  type FalSfxRequest,
 } from "./audio-providers.js";
+
+import { cancelAudioBody, configuredAudioLoopbackOrigin, normalizeAudioBaseUrl, readBoundedAudioBody, requestAudioHttp } from "./audio-network.js";
+import { probeAudioAsset } from "@pressmake/protocol/node";
 
 export const DEFAULT_ELEVENLABS_BASE_URL = "https://api.elevenlabs.io/v1";
 export const DEFAULT_ELEVENLABS_TTS_MODEL = "eleven_flash_v2_5";
@@ -87,6 +92,7 @@ export interface ProtocolSfxDispatchRequest {
   frequencyHz?: number;
   volume?: number;
   seed?: number;
+  onQueueSubmitted?: NonNullable<FalSfxRequest["onQueueSubmitted"]>;
   signal?: AbortSignal;
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
@@ -106,6 +112,7 @@ export interface ProtocolMusicDispatchRequest {
   frequencyHz?: number;
   volume?: number;
   seed?: number;
+  onQueueSubmitted?: NonNullable<FalSfxRequest["onQueueSubmitted"]>;
   signal?: AbortSignal;
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
@@ -114,7 +121,7 @@ export interface ProtocolMusicDispatchRequest {
 export interface AudioBudgetSummary {
   bytes: number;
   kb: number;
-  mediaType: "audio/wav" | "audio/mpeg";
+  mediaType: AudioAssetMediaType;
   bitrateKbps: number;
   budgetStatus: "ok" | "warn" | "heavy";
   recommendation?: string;
@@ -193,181 +200,6 @@ function extractElevenLabsErrorDetail(rawBody: string, parsed: unknown, apiKey: 
   return trimmed ? safe(trimmed) : "empty response body";
 }
 
-async function readBoundedResponseBytes(
-  response: Response,
-  maxBytes: number,
-  apiKey?: string,
-  label = "ElevenLabs audio",
-): Promise<Buffer> {
-  const lenHeader = response.headers.get("content-length");
-  if (lenHeader) {
-    const parsedLen = Number.parseInt(lenHeader, 10);
-    if (Number.isFinite(parsedLen) && parsedLen > maxBytes) {
-      throw makeRedactedError(
-        `${label} size (${parsedLen}B) exceeds maximum allowed limit (${maxBytes}B)`,
-        apiKey,
-      );
-    }
-  }
-  if (response.body && typeof response.body.getReader === "function") {
-    const reader = response.body.getReader();
-    const chunks: Buffer[] = [];
-    let total = 0;
-    try {
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        if (!value || value.byteLength === 0) continue;
-        total += value.byteLength;
-        if (total > maxBytes) {
-          await reader.cancel().catch(() => {});
-          throw makeRedactedError(
-            `${label} exceeds maximum allowed limit (${maxBytes}B)`,
-            apiKey,
-          );
-        }
-        chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
-      }
-    } finally {
-      reader.releaseLock();
-    }
-    return Buffer.concat(chunks, total);
-  }
-  const arr = await response.arrayBuffer();
-  if (arr.byteLength > maxBytes) {
-    throw makeRedactedError(
-      `${label} size (${arr.byteLength}B) exceeds maximum allowed limit (${maxBytes}B)`,
-      apiKey,
-    );
-  }
-  return Buffer.from(arr);
-}
-
-function isWavBufferLocal(buf: Buffer): boolean {
-  return (
-    buf.byteLength >= 44 &&
-    buf.subarray(0, 4).toString("ascii") === "RIFF" &&
-    buf.subarray(8, 12).toString("ascii") === "WAVE"
-  );
-}
-
-function inspectWavBufferLocal(
-  buf: Buffer,
-  fallbackRate = 44100,
-): { sampleRate: number; durationSec: number } {
-  let sampleRate = fallbackRate;
-  let channels = 1;
-  let bitsPerSample = 16;
-  let byteRate = 0;
-  let dataSize: number | null = null;
-
-  let offset = 12;
-  while (offset + 8 <= buf.byteLength) {
-    const chunkId = buf.subarray(offset, offset + 4).toString("ascii");
-    const chunkSize = buf.readUInt32LE(offset + 4);
-    const bodyStart = offset + 8;
-    const bodyEnd = Math.min(buf.byteLength, bodyStart + chunkSize);
-
-    if (chunkId === "fmt " && bodyEnd - bodyStart >= 16) {
-      channels = buf.readUInt16LE(bodyStart + 2) || 1;
-      sampleRate = buf.readUInt32LE(bodyStart + 4) || fallbackRate;
-      byteRate = buf.readUInt32LE(bodyStart + 8) || 0;
-      bitsPerSample = buf.readUInt16LE(bodyStart + 14) || 16;
-    } else if (chunkId === "data") {
-      dataSize = Math.min(chunkSize, Math.max(0, buf.byteLength - bodyStart));
-    }
-
-    if (chunkSize === 0 && chunkId === "\x00\x00\x00\x00") break;
-    offset = bodyStart + chunkSize + (chunkSize % 2);
-  }
-
-  const effectiveBytesPerSec = Math.max(
-    1,
-    byteRate || sampleRate * channels * Math.max(1, bitsPerSample / 8),
-  );
-  const actualDataBytes = dataSize ?? Math.max(0, buf.byteLength - 44);
-  return {
-    sampleRate,
-    durationSec: actualDataBytes / effectiveBytesPerSec,
-  };
-}
-
-function findMp3FrameOffset(buf: Buffer): number {
-  let offset = 0;
-  if (buf.byteLength >= 10 && buf.subarray(0, 3).toString("ascii") === "ID3") {
-    const b6 = buf[6]!;
-    const b7 = buf[7]!;
-    const b8 = buf[8]!;
-    const b9 = buf[9]!;
-    if (b6 < 0x80 && b7 < 0x80 && b8 < 0x80 && b9 < 0x80) {
-      const tagSize = (b6 << 21) | (b7 << 14) | (b8 << 7) | b9;
-      const hasFooter = buf[3] === 4 && (buf[5]! & 0x10) !== 0;
-      offset = 10 + tagSize + (hasFooter ? 10 : 0);
-    }
-  }
-  const scanLimit = Math.min(buf.byteLength - 4, offset + 4096);
-  for (let i = offset; i <= scanLimit; i++) {
-    if (buf[i] === 0xff && (buf[i + 1]! & 0xe0) === 0xe0) {
-      return i;
-    }
-  }
-  return -1;
-}
-
-function isMp3BufferLocal(buf: Buffer): boolean {
-  if (buf.byteLength < 4) return false;
-  if (buf.subarray(0, 3).toString("ascii") === "ID3") {
-    if (buf.byteLength < 10 || ![2, 3, 4].includes(buf[3]!) || buf[4] === 0xff) return false;
-    let tagBytes = 0;
-    for (let i = 6; i < 10; i++) {
-      const octet = buf[i]!;
-      if (octet >= 0x80) return false;
-      tagBytes = tagBytes * 128 + octet;
-    }
-    const footerBytes = buf[3] === 4 && (buf[5]! & 0x10) !== 0 ? 10 : 0;
-    return buf.byteLength > 10 + tagBytes + footerBytes;
-  }
-  return buf[0] === 0xff && (buf[1]! & 0xe0) === 0xe0;
-}
-
-function inspectMp3BufferLocal(buf: Buffer): { sampleRate: number; durationSec: number } {
-  const frameOffset = findMp3FrameOffset(buf);
-  let sampleRate = 44100;
-  let bitrateKbps = 128;
-
-  if (frameOffset >= 0 && frameOffset + 4 <= buf.byteLength) {
-    const b1 = buf[frameOffset + 1]!;
-    const b2 = buf[frameOffset + 2]!;
-    const versionBits = (b1 >> 3) & 0x03;
-    const bitrateIdx = (b2 >> 4) & 0x0f;
-    const srIdx = (b2 >> 2) & 0x03;
-
-    const sampleRatesByVersion: Record<number, readonly number[]> = {
-      3: [44100, 48000, 32000],
-      2: [22050, 24000, 16000],
-      0: [11025, 12000, 8000],
-    };
-    const mpeg1Layer3Bitrates = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320];
-    const mpeg2Layer3Bitrates = [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160];
-
-    const srTable = sampleRatesByVersion[versionBits];
-    if (srTable && srIdx < srTable.length) {
-      sampleRate = srTable[srIdx]!;
-    }
-    const brTable = versionBits === 3 ? mpeg1Layer3Bitrates : mpeg2Layer3Bitrates;
-    if (bitrateIdx > 0 && bitrateIdx < brTable.length) {
-      bitrateKbps = brTable[bitrateIdx]!;
-    }
-  }
-
-  const audioBytes = Math.max(0, frameOffset > 0 ? buf.byteLength - frameOffset : buf.byteLength);
-  const bytesPerSec = Math.max(1000, (bitrateKbps * 1000) / 8);
-  return {
-    sampleRate,
-    durationSec: audioBytes / bytesPerSec,
-  };
-}
-
 async function requestElevenLabsAudio(params: {
   operation: string;
   provider: string;
@@ -390,35 +222,33 @@ async function requestElevenLabsAudio(params: {
   }
   let baseUrl: string;
   try {
-    baseUrl = normalizeMediaProviderBaseUrl(params.baseUrl?.trim() || DEFAULT_ELEVENLABS_BASE_URL);
-  } catch {
-    throw new ElevenLabsPreExecutionError("ElevenLabs base URL must use HTTPS or loopback HTTP and contain no credentials, query or fragment");
+    baseUrl = normalizeAudioBaseUrl(params.baseUrl?.trim() || DEFAULT_ELEVENLABS_BASE_URL, "ElevenLabs", rawApiKey);
+  } catch (error) {
+    throw new ElevenLabsPreExecutionError((error as Error).message);
   }
   const { apiKey, headers } = buildElevenLabsHeaders(baseUrl, rawApiKey);
-  const fetchFn = params.fetchImpl ?? globalThis.fetch;
   const signal = combineSignal(params.signal, params.timeoutMs ?? DEFAULT_ELEVENLABS_TIMEOUT_MS);
   const url = `${baseUrl}${params.path}?output_format=${ELEVENLABS_OUTPUT_FORMAT}`;
 
   let response: Response;
   try {
-    response = await fetchFn(url, {
+    response = await requestAudioHttp(new URL(url), {
       method: "POST",
-      redirect: "manual",
       headers,
       body: JSON.stringify(params.body),
       signal,
-    });
+    }, configuredAudioLoopbackOrigin(baseUrl), params.fetchImpl);
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     throw makeRedactedError(`${params.operation} request failed (${params.provider}): ${msg}`, apiKey, err);
   }
 
   if ((response.status >= 300 && response.status < 400) || response.redirected) {
-    await response.body?.cancel().catch(() => {});
+    cancelAudioBody(response);
     throw new Error(`${params.operation} refused an API redirect (HTTP ${response.status})`);
   }
   if (!response.ok) {
-    const rawText = await readBoundedResponseBytes(response, 64 * 1024, apiKey, params.operation)
+    const rawText = await readBoundedAudioBody(response, { maxBytes: 64 * 1024, signal, label: params.operation })
       .then((bytes) => bytes.toString("utf8"), () => "");
     let parsed: unknown = null;
     try {
@@ -434,31 +264,15 @@ async function requestElevenLabsAudio(params: {
     throw new Error(message);
   }
 
-  const audioBytes = await readBoundedResponseBytes(
-    response,
-    MAX_MEDIA_FILE_BYTES,
-    apiKey,
-    params.operation,
-  );
+  const audioBytes = await readBoundedAudioBody(response, { maxBytes: MAX_MEDIA_FILE_BYTES, signal, label: params.operation });
   if (audioBytes.byteLength === 0) {
-    throw makeRedactedError(`${params.operation} (${params.provider}) returned empty audio body`, apiKey);
+    throw makeRedactedError(params.operation + " returned empty audio body", apiKey);
   }
-
-  if (isWavBufferLocal(audioBytes)) {
-    const info = inspectWavBufferLocal(audioBytes, 44100);
+  const info = probeAudioAsset(audioBytes);
+  if (info?.mediaType === "audio/mpeg" || info?.mediaType === "audio/wav") {
     return {
       bytesBase64: audioBytes.toString("base64"),
-      mediaType: "audio/wav",
-      sampleRate: info.sampleRate,
-      durationSec: info.durationSec,
-    };
-  }
-
-  if (isMp3BufferLocal(audioBytes)) {
-    const info = inspectMp3BufferLocal(audioBytes);
-    return {
-      bytesBase64: audioBytes.toString("base64"),
-      mediaType: "audio/mpeg",
+      mediaType: info.mediaType,
       sampleRate: info.sampleRate,
       durationSec: info.durationSec,
     };
@@ -515,7 +329,7 @@ export async function generateTtsWithElevenLabs(
     durationSec: audio.durationSec,
     provider: redactMediaProviderText(provider, [apiKey]),
     model: redactMediaProviderText(modelId, [apiKey]),
-    voice,
+    voice: redactMediaProviderText(voice, [apiKey]),
     costUsd: 0,
   });
 }
@@ -677,6 +491,7 @@ export async function generateSfxViaProtocol(
         ...(req.signal ? { signal: req.signal } : {}),
         ...(req.fetchImpl ? { fetchImpl: req.fetchImpl } : {}),
         ...(req.timeoutMs !== undefined ? { timeoutMs: req.timeoutMs } : {}),
+        ...(req.onQueueSubmitted ? { onQueueSubmitted: req.onQueueSubmitted } : {}),
       });
 
     case "openai-compat-sfx":
@@ -775,6 +590,7 @@ export async function generateMusicViaProtocol(
         ...(req.signal ? { signal: req.signal } : {}),
         ...(req.fetchImpl ? { fetchImpl: req.fetchImpl } : {}),
         ...(req.timeoutMs !== undefined ? { timeoutMs: req.timeoutMs } : {}),
+        ...(req.onQueueSubmitted ? { onQueueSubmitted: req.onQueueSubmitted } : {}),
       });
 
     case "openai-compat-music":
@@ -828,7 +644,7 @@ export async function generateMusicViaProtocol(
  */
 export function estimateAudioBudgetSummary(
   bytes: Uint8Array,
-  mediaType: "audio/wav" | "audio/mpeg",
+  mediaType: AudioAssetMediaType,
   durationSec: number,
 ): AudioBudgetSummary {
   const byteCount = bytes.byteLength;
@@ -850,7 +666,7 @@ export function estimateAudioBudgetSummary(
     const recommendation =
       mediaType === "audio/wav"
         ? "Uncompressed WAV is large for web bundles; prefer MP3 (audio/mpeg at 128 kbps) or trim duration to cut size ~5-10x."
-        : "MP3 asset exceeds 1.5 MiB web audio budget; shorten loop duration or target 96-128 kbps for faster initial load.";
+        : "Audio asset exceeds 1.5 MiB web audio budget; shorten loop duration or target 96-128 kbps for faster initial load.";
     return {
       bytes: byteCount,
       kb,
@@ -865,7 +681,7 @@ export function estimateAudioBudgetSummary(
     const recommendation =
       mediaType === "audio/wav"
         ? "WAV is best reserved for short SFX (<2s); consider MP3 (audio/mpeg) for longer dialogue or looping BGM."
-        : "Moderate MP3 footprint (>512 KiB); consider shorter seamless loops when targeting fast mobile loads.";
+        : "Moderate audio footprint (>512 KiB); consider shorter seamless loops when targeting fast mobile loads.";
     return {
       bytes: byteCount,
       kb,

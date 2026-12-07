@@ -1,3 +1,6 @@
+import { cancelAudioBody, MAX_EXTERNAL_AUDIO_BYTES, readBoundedAudioBody, requestAudioHttp } from "./audio-network.js";
+import { decodeAudioBase64, MAX_BASE64_AUDIO_JSON_BYTES } from "./audio-payload.js";
+import { probeAudioAsset } from "@pressmake/protocol/node";
 import { MediaGenerationHttpError, redactMediaProviderText } from "./media-network.js";
 import {
   TtsGenerationResultSchema,
@@ -207,37 +210,6 @@ export function wrapPcm16LeToWav(pcmBytes: Uint8Array, sampleRate = 24000, chann
   return buf;
 }
 
-function isWavBuffer(buf: Buffer): boolean {
-  return (
-    buf.byteLength >= 44 &&
-    buf.subarray(0, 4).toString("ascii") === "RIFF" &&
-    buf.subarray(8, 12).toString("ascii") === "WAVE"
-  );
-}
-
-function inspectWavBuffer(buf: Buffer, fallbackRate: number): { sampleRate: number; durationSec: number } {
-  const sampleRate = buf.byteLength >= 28 ? buf.readUInt32LE(24) || fallbackRate : fallbackRate;
-  const channels = buf.byteLength >= 24 ? buf.readUInt16LE(22) || 1 : 1;
-  const bitsPerSample = buf.byteLength >= 36 ? buf.readUInt16LE(34) || 16 : 16;
-  const bytesPerSecond = Math.max(1, sampleRate * channels * Math.max(1, bitsPerSample / 8));
-
-  // Scan RIFF chunks for the `data` chunk size when available
-  let offset = 12;
-  while (offset + 8 <= buf.byteLength) {
-    const chunkId = buf.subarray(offset, offset + 4).toString("ascii");
-    const chunkSize = buf.readUInt32LE(offset + 4);
-    if (chunkId === "data") {
-      const actualData = Math.min(chunkSize, buf.byteLength - (offset + 8));
-      return { sampleRate, durationSec: actualData / bytesPerSecond };
-    }
-    offset += 8 + chunkSize + (chunkSize % 2);
-  }
-  return {
-    sampleRate,
-    durationSec: Math.max(0, buf.byteLength - 44) / bytesPerSecond,
-  };
-}
-
 /**
  * BYOK Google Gemini native image generation (`generateContent` with `IMAGE` modality).
  * Security: API key is strictly passed in the `x-goog-api-key` request header (NEVER in the URL query)
@@ -392,7 +364,6 @@ export async function generateTtsWithGemini(
   }
 
   const primaryModel = req.model?.trim() || DEFAULT_GEMINI_TTS_MODEL;
-  const fetchFn = req.fetchImpl ?? globalThis.fetch;
   const speakers = (req.speakers ?? [])
     .map((s) => ({ label: s.label.trim(), voice: s.voice.trim() }))
     .filter((s) => s.label.length > 0 && s.voice.length > 0);
@@ -439,14 +410,14 @@ export async function generateTtsWithGemini(
       : [primaryModel];
 
   let lastError: Error | null = null;
+  const signal = combineSignal(req.signal, req.timeoutMs ?? DEFAULT_MEDIA_TIMEOUT_MS);
   for (let i = 0; i < modelsToTry.length; i++) {
     const currentModel = modelsToTry[i]!;
     const url = `${GEMINI_API_BASE_URL}/models/${encodeURIComponent(currentModel)}:generateContent`;
-    const signal = combineSignal(req.signal, req.timeoutMs ?? DEFAULT_MEDIA_TIMEOUT_MS);
 
     let response: Response;
     try {
-      response = await fetchFn(url, {
+      response = await requestAudioHttp(new URL(url), {
         method: "POST",
         headers: {
           "content-type": "application/json",
@@ -454,13 +425,19 @@ export async function generateTtsWithGemini(
         },
         body: payload,
         signal,
-      });
+      }, undefined, req.fetchImpl);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       throw makeRedactedError(`Gemini TTS request failed: ${msg}`, apiKey, err);
     }
 
-    const bodyText = await response.text().catch(() => "");
+    if (response.redirected || (response.status >= 300 && response.status < 400)) {
+      cancelAudioBody(response);
+      throw new Error("Gemini TTS refused an API redirect");
+    }
+    const bodyText = (await readBoundedAudioBody(response, {
+      maxBytes: response.ok ? MAX_BASE64_AUDIO_JSON_BYTES : 64 * 1024, signal, label: "Gemini TTS",
+    })).toString("utf8");
     let parsed: GeminiGenerateContentResponse | null = null;
     try {
       parsed = bodyText ? (JSON.parse(bodyText) as GeminiGenerateContentResponse) : null;
@@ -496,18 +473,21 @@ export async function generateTtsWithGemini(
         if (inline.mimeType && !inline.mimeType.toLowerCase().startsWith("audio/")) {
           continue;
         }
-        const rawBytes = Buffer.from(inline.data, "base64");
-        if (rawBytes.byteLength === 0) continue;
+        const rawBytes = decodeAudioBase64(inline.data, "Gemini TTS", apiKey);
 
         let wavBuffer: Buffer;
         let sampleRate: number;
         let durationSec: number;
-        if (isWavBuffer(rawBytes)) {
+        const info = probeAudioAsset(rawBytes);
+        if (info?.mediaType === "audio/wav") {
           wavBuffer = rawBytes;
-          const info = inspectWavBuffer(rawBytes, parsePcmSampleRate(inline.mimeType, 24000));
           sampleRate = info.sampleRate;
           durationSec = info.durationSec;
         } else {
+          if (info || (inline.mimeType && !/^audio\/(?:l16|pcm)(?:;|$)/i.test(inline.mimeType)) ||
+              rawBytes.byteLength % 2 !== 0 || rawBytes.byteLength + 44 > MAX_EXTERNAL_AUDIO_BYTES) {
+            throw makeRedactedError("Gemini TTS returned invalid or oversized PCM audio", apiKey);
+          }
           sampleRate = parsePcmSampleRate(inline.mimeType, 24000);
           wavBuffer = wrapPcm16LeToWav(rawBytes, sampleRate, 1);
           durationSec = rawBytes.byteLength / (sampleRate * 2);
@@ -519,8 +499,8 @@ export async function generateTtsWithGemini(
           sampleRate,
           durationSec,
           provider: "google",
-          model: currentModel,
-          voice: effectiveVoice,
+          model: redactMediaProviderText(currentModel, [apiKey]),
+          voice: redactMediaProviderText(effectiveVoice, [apiKey]),
           costUsd: 0,
         });
       }

@@ -23,6 +23,7 @@ import {
 } from "@pressmake/protocol";
 import {
   applyMediaDefaultChange,
+  audioProviderUrlError,
   decodeMediaModelRef,
   encodeMediaModelRef,
   filterProvidersCatalog,
@@ -255,7 +256,7 @@ export function createProvidersPanel(
       case "minimax":
         return "中文 / 英文配音与原创背景音乐";
       case "fal":
-        return "文字生成游戏音效与循环背景音乐";
+        return "文字生成游戏音效和背景音乐";
       case "codex-cli":
       case "claude-code":
       case "antigravity-cli":
@@ -1003,7 +1004,7 @@ export function createProvidersPanel(
         musicModelsInput.value = (override?.musicModels ?? provider.musicModels).join(", ");
         musicModelsInput.placeholder =
           provider.musicProtocol === "minimax-music"
-            ? "music-2.0, music-1.5"
+            ? "music-3.0, music-2.6"
             : provider.musicProtocol === "fal-music"
               ? "fal-ai/stable-audio-25/text-to-audio"
               : "music_v2_5";
@@ -1088,18 +1089,24 @@ export function createProvidersPanel(
       saveBtn.textContent = "保存配置";
       saveBtn.addEventListener("click", async () => {
         try {
+          const customBase = baseUrlInput.value.trim();
+          if (customBase) {
+            const audio = provider.speechProtocol || provider.sfxProtocol || provider.musicProtocol;
+            const addressError = audio
+              ? audioProviderUrlError(customBase)
+              : /^https?:\/\//i.test(customBase) ? null : "接口地址须以 http:// 或 https:// 开头";
+            if (addressError) {
+              shell.showToast(addressError);
+              return;
+            }
+          }
           const pendingKey = keyInput.value.trim();
           if (pendingKey) {
             const res = await desktop.setProviderSecret({ providerId: provider.id, secret: pendingKey });
             connections.configuredProviders = res.configuredProviders;
             keyInput.value = "";
             localState.providerTestStateById.set(provider.id, "untested");
-            localState.providerTestStatusById.set(provider.id, "已保存 Key（待测试）");
-          }
-          const customBase = baseUrlInput.value.trim();
-          if (customBase && !/^https?:\/\//i.test(customBase)) {
-            shell.showToast("Base URL 必须以 http:// 或 https:// 开头");
-            return;
+            localState.providerTestStatusById.set(provider.id, supportsConnectionTest ? "已保存 API Key，可测试连接" : "已保存 API Key");
           }
           const imgList = imgModelsInput ? parseModelIdList(imgModelsInput.value) : undefined;
           const speechList = speechModelsInput ? parseModelIdList(speechModelsInput.value) : undefined;
@@ -1321,7 +1328,6 @@ export function createProvidersPanel(
     speechGrid.className = "field-grid";
     const speechProtoLbl = document.createElement("label");
     speechProtoLbl.className = "field-label";
-    speechProtoLbl.setAttribute("data-dev-only", "true");
     const speechProtoSp = document.createElement("span");
     speechProtoSp.textContent = "配音协议";
     const speechProtoSel = document.createElement("select");
@@ -1369,7 +1375,6 @@ export function createProvidersPanel(
     sfxGrid.className = "field-grid";
     const sfxProtoLbl = document.createElement("label");
     sfxProtoLbl.className = "field-label";
-    sfxProtoLbl.setAttribute("data-dev-only", "true");
     const sfxProtoSp = document.createElement("span");
     sfxProtoSp.textContent = "音效接口类型";
     const sfxProtoSel = document.createElement("select");
@@ -1404,7 +1409,6 @@ export function createProvidersPanel(
     musicGrid.className = "field-grid";
     const musicProtoLbl = document.createElement("label");
     musicProtoLbl.className = "field-label";
-    musicProtoLbl.setAttribute("data-dev-only", "true");
     const musicProtoSp = document.createElement("span");
     musicProtoSp.textContent = "音乐接口类型";
     const musicProtoSel = document.createElement("select");
@@ -1431,7 +1435,7 @@ export function createProvidersPanel(
     musicModelsInput.className = "text-field";
     musicModelsInput.type = "text";
     musicModelsInput.value = (customCfg?.musicModels ?? []).join(", ");
-    musicModelsInput.placeholder = "例如：music-1, music-2.0";
+    musicModelsInput.placeholder = "例如：music-1, music-3.0";
     musicModelsLbl.append(musicModelsSp, musicModelsInput);
     musicGrid.append(musicProtoLbl, musicModelsLbl);
     drawer.appendChild(musicGrid);
@@ -1867,6 +1871,7 @@ export function createProvidersPanel(
     const existingSpeechOpts = new Set(
       Array.from(dom.selCustomProvSpeechProto.options).map((o) => o.value),
     );
+    dom.selCustomProvSpeechProto.closest("label")?.removeAttribute("data-dev-only");
     for (const [val, text] of [
       ["elevenlabs-tts", "ElevenLabs 配音"],
       ["minimax-tts", "MiniMax 配音"],
@@ -1888,7 +1893,6 @@ export function createProvidersPanel(
 
       const protoLbl = document.createElement("label");
       protoLbl.className = "field-label";
-      protoLbl.setAttribute("data-dev-only", "true");
       const protoSp = document.createElement("span");
       protoSp.textContent = "音效接口类型";
       const protoSel = document.createElement("select");
@@ -1934,7 +1938,6 @@ export function createProvidersPanel(
 
       const protoLbl = document.createElement("label");
       protoLbl.className = "field-label";
-      protoLbl.setAttribute("data-dev-only", "true");
       const protoSp = document.createElement("span");
       protoSp.textContent = "音乐接口类型";
       const protoSel = document.createElement("select");
@@ -1961,7 +1964,7 @@ export function createProvidersPanel(
       modelsInput.id = "inp-custom-prov-music-models";
       modelsInput.className = "text-field";
       modelsInput.type = "text";
-      modelsInput.placeholder = "例如：music-1, music-2.0";
+      modelsInput.placeholder = "例如：music-1, music-3.0";
       modelsLbl.append(modelsSp, modelsInput);
 
       grid.append(protoLbl, modelsLbl);

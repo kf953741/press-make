@@ -11,6 +11,7 @@ import {
   type HostToolSurface,
 } from "./legacy-compat-quarantine.js";
 import { DEFAULT_OPERATION_REGISTRY } from "./operation-registry.js";
+import { getBuiltinProviderDefinition } from "./provider-registry.js";
 
 export { DEFAULT_TOOL_SURFACE, LEGACY_TO_UNIFIED_TOOL_MAP, resolveToolSurface, type HostToolSurface };
 
@@ -201,8 +202,8 @@ export function formatUnifiedToolGuidance<T extends UnifiedToolAvailability>(ctx
         const providerNames = Array.from(
           new Set(
             [
-              hasExternalMusic ? ctx.audioProviders?.music?.providerName?.trim() : undefined,
-              hasExternalSfx ? ctx.audioProviders?.sfx?.providerName?.trim() : undefined,
+              hasExternalMusic ? getBuiltinProviderDefinition(ctx.audioProviders?.music?.providerId ?? "")?.displayName : undefined,
+              hasExternalSfx ? getBuiltinProviderDefinition(ctx.audioProviders?.sfx?.providerId ?? "")?.displayName : undefined,
             ].filter((name): name is string => Boolean(name)),
           ),
         );
@@ -218,7 +219,7 @@ export function formatUnifiedToolGuidance<T extends UnifiedToolAvailability>(ctx
             ? "，并通过 `@pressmake/three-runtime` 的 `createThreeAudioBridge`（搭配 `fallbackSynth` 与 `getAudioTelemetry()`）统一接入"
             : "";
         lines.push(
-          `  - 当前已接入外部音效/音乐生成服务${providerNote}，开发 2D 或 3D 游戏时请主动使用 \`pressmake_audio\`（${activeAudioActions}）${assetPlan}落盘至 \`assets/audio/\`（按返回格式使用 \`.mp3\` 或 \`.wav\`）${threeBridgeHint}，而非仅用电子滴滴声敷衍。`,
+          `  - 当前已接入外部音效/音乐生成服务${providerNote}。开发游戏时使用 \`pressmake_audio\`（${activeAudioActions}）${assetPlan}，按返回格式保存至 \`assets/audio/\`${threeBridgeHint}。`,
         );
       } else {
         const threeFallbackHint =

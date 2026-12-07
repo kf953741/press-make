@@ -42,6 +42,7 @@ export const CLOUD_ALLOWED_EXTENSION_MIME_MAP: Readonly<Record<string, string>> 
   ".svg": "image/svg+xml",
   ".ogg": "audio/ogg",
   ".mp3": "audio/mpeg",
+  ".flac": "audio/flac",
   ".m4a": "audio/mp4",
   ".webm": "audio/webm",
   ".wav": "audio/wav",

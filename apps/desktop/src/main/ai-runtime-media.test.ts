@@ -804,7 +804,7 @@ it("dispatches MiniMax music/TTS, fal.ai SFX, and custom OpenAI-compat audio gat
   const fetchImpl = vi.fn<typeof fetch>(async (input, init) => {
     const url = String(input);
     const headers = new Headers(init?.headers);
-    if (url === "https://api.minimaxi.chat/v1/music_generation") {
+    if (url === "https://api.minimax.io/v1/music_generation") {
       expect(headers.get("authorization")).toBe("Bearer test-minimax-api-key");
       expect(job("music", "op-minimax-bgm")?.status).toBe("claimed");
       return Response.json({
@@ -812,14 +812,15 @@ it("dispatches MiniMax music/TTS, fal.ai SFX, and custom OpenAI-compat audio gat
         data: { audio: wav.toString("hex") },
       });
     }
-    if (url === "https://api.minimaxi.chat/v1/t2a_v2") {
+    if (url === "https://api.minimax.io/v1/t2a_v2") {
       expect(headers.get("authorization")).toBe("Bearer test-minimax-api-key");
+      expect(job("speech", "op-minimax-tts")?.status).toBe("claimed");
       return Response.json({
         base_resp: { status_code: 0, status_msg: "success" },
         data: { audio: wav.toString("hex") },
       });
     }
-    if (url === "https://fal.run/fal-ai/stable-audio-25/text-to-audio") {
+    if (url === "https://queue.fal.run/fal-ai/stable-audio-25/text-to-audio") {
       expect(headers.get("authorization")).toBe("Key test-fal-api-key");
       expect(job("sfx", "op-fal-sfx")?.status).toBe("claimed");
       return Response.json({ audio_file: { url: "https://v3.fal.media/files/sword.wav" } });
@@ -828,11 +829,22 @@ it("dispatches MiniMax music/TTS, fal.ai SFX, and custom OpenAI-compat audio gat
       expect(headers.get("authorization")).toBeNull();
       return new Response(new Uint8Array(wav), { status: 200, headers: { "content-type": "audio/wav" } });
     }
+    if (url === "https://queue.fal.run/cassetteai/music-generator") {
+      expect(headers.get("authorization")).toBe("Key test-fal-api-key");
+      expect(job("music", "op-fal-music")?.status).toBe("claimed");
+      return new Response(new Uint8Array(wav));
+    }
     if (url === "http://127.0.0.1:9455/v1/audio/sound-effects") {
       expect(headers.get("authorization")).toBeNull();
+      expect(job("sfx", "op-compat-sfx")?.status).toBe("claimed");
       return new Response(new Uint8Array(wav), { status: 200, headers: { "content-type": "audio/wav" } });
     }
-    if (url === "https://fal.run/fal-ai/cassetteai/sound-effects-generator") {
+    if (url === "http://127.0.0.1:9455/v1/audio/music") {
+      expect(headers.get("authorization")).toBeNull();
+      expect(job("music", "op-compat-music")?.status).toBe("claimed");
+      return Response.json({ data: [{ b64_json: wav.toString("base64") }] });
+    }
+    if (url === "https://queue.fal.run/cassetteai/sound-effects-generator") {
       return new Response(JSON.stringify({ detail: "Invalid API key test-fal-api-key" }), { status: 401 });
     }
     throw new Error(`Unexpected URL: ${url}`);
@@ -866,7 +878,7 @@ it("dispatches MiniMax music/TTS, fal.ai SFX, and custom OpenAI-compat audio gat
     { projectId, idempotencyKey: "op-minimax-bgm", providerId: "minimax", prompt: "cozy village flute loop", durationSec: 12 },
     signal,
   );
-  expect(mmMusic).toMatchObject({ outcome: "completed", provider: "minimax", model: "music-2.0", mediaType: "audio/wav" });
+  expect(mmMusic).toMatchObject({ outcome: "completed", provider: "minimax", model: "music-3.0", mediaType: "audio/wav" });
   const mmMusicReplay = await runtime.generateMusic(
     { projectId, idempotencyKey: "op-minimax-bgm", providerId: "minimax", prompt: "cozy village flute loop", durationSec: 12 },
     signal,
@@ -896,13 +908,20 @@ it("dispatches MiniMax music/TTS, fal.ai SFX, and custom OpenAI-compat audio gat
   );
   expect(customSfx).toMatchObject({ outcome: "completed", provider: "local-compat-audio", model: "sfx-local" });
 
+  await expect(runtime.generateMusic({
+    projectId, idempotencyKey: "op-compat-music", providerId: "local-compat-audio", prompt: "Menu theme",
+  }, signal)).resolves.toMatchObject({ outcome: "completed", model: "music-local" });
+  await expect(runtime.generateMusic({
+    projectId, idempotencyKey: "op-fal-music", providerId: "fal", model: "cassetteai/music-generator", prompt: "Menu theme",
+  }, signal)).resolves.toMatchObject({ outcome: "completed", provider: "fal" });
+
   // 5. Pre-execution 401 from fal.ai records confirmedNotExecuted=true (retryable) with redacted secret
   const authFail = await runtime.generateSfx(
     {
       projectId,
       idempotencyKey: "op-fal-auth-fail",
       providerId: "fal",
-      model: "fal-ai/cassetteai/sound-effects-generator",
+      model: "cassetteai/sound-effects-generator",
       prompt: "laser",
     },
     signal,
@@ -910,4 +929,81 @@ it("dispatches MiniMax music/TTS, fal.ai SFX, and custom OpenAI-compat audio gat
   expect(authFail).toMatchObject({ outcome: "failed", retryable: true });
   expect(JSON.stringify(authFail)).not.toContain("test-fal-api-key");
   expect(job("sfx", "op-fal-auth-fail")?.confirmedNotExecuted).toBe(true);
+
+  await runtime.disposeAll();
+  const noFetch = vi.fn<typeof fetch>();
+  const reopened = openRuntime(noFetch, new InMemorySecretStore());
+  const paidOperations = [
+    ["music", "op-minimax-bgm"],
+    ["speech", "op-minimax-tts"],
+    ["sfx", "op-fal-sfx"],
+    ["music", "op-fal-music"],
+    ["sfx", "op-compat-sfx"],
+    ["music", "op-compat-music"],
+  ] as const;
+  for (const [kind, operationId] of paidOperations) {
+    expect(job(kind, operationId)).toMatchObject({ status: "completed", contentHash: sha256Hex(wav) });
+    await expect(reopened.resumeMediaOperation(projectId, kind, operationId, signal))
+      .resolves.toMatchObject({ result: { outcome: "completed", bytesBase64: wav.toString("base64") } });
+  }
+  expect(noFetch).not.toHaveBeenCalled();
+});
+
+it("resumes a known fal.ai queue receipt after a connection loss and restart with GET requests only", async () => {
+  const { openRuntime, job } = await fixture();
+  const wav = synthesizeProceduralWavBuffer({ preset: "coin", durationSec: 0.25 }).wavBuffer;
+  const requestId = "12345678-1234-4321-8123-1234567890ab";
+  const endpoint = "https://queue.fal.run/fal-ai/stable-audio-25";
+  const resultUrl = endpoint + "/requests/" + requestId;
+  const statusUrl = resultUrl + "/status";
+  const operationId = "recover-paid-fal";
+  const request = { projectId, idempotencyKey: operationId, providerId: "fal", prompt: "Game theme" };
+  const initialFetch = vi.fn<typeof fetch>(async (input, init) => {
+    if (init?.method === "POST") {
+      expect(String(input)).toBe(endpoint + "/text-to-audio");
+      return Response.json({ status: "IN_QUEUE", request_id: requestId, status_url: statusUrl, response_url: resultUrl });
+    }
+    expect(String(input)).toBe(statusUrl);
+    expect(job("music", operationId)).toMatchObject({ status: "submitted", providerJobId: requestId, ownerPid: process.pid });
+    return new Response(null, { status: 401 });
+  });
+  const initial = openRuntime(initialFetch);
+  await expect(initial.generateMusic(request, signal)).resolves.toMatchObject({
+    outcome: "unknown_outcome", providerJobId: requestId,
+  });
+  const receipt = job("music", operationId);
+  expect(receipt).toMatchObject({
+    status: "unknown_outcome", confirmedNotExecuted: false,
+    checkpoint: { falQueueEndpointFingerprint: sha256Hex(Buffer.from(endpoint)) },
+  });
+  expect(JSON.stringify(receipt)).not.toContain(endpoint);
+  await initial.disposeAll();
+
+  const readFetch = vi.fn<typeof fetch>(async (input, init) => {
+    expect(init?.method).toBe("GET");
+    if (String(input) === statusUrl) return Response.json({ status: "COMPLETED" });
+    expect(String(input)).toBe(resultUrl);
+    return new Response(new Uint8Array(wav));
+  });
+  const reopened = openRuntime(readFetch);
+  await expect(reopened.resumeMediaOperation(projectId, "music", operationId, signal))
+    .resolves.toMatchObject({ result: { outcome: "completed", bytesBase64: wav.toString("base64") } });
+  await expect(reopened.generateMusic(request, signal)).resolves.toMatchObject({ outcome: "completed" });
+  expect(initialFetch.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(1);
+  expect(readFetch).toHaveBeenCalledTimes(2);
+});
+
+it("keeps free procedural SFX and music out of the paid-job journal", async () => {
+  const { root, openRuntime, job } = await fixture();
+  const fetch = vi.fn<typeof globalThis.fetch>();
+  const runtime = openRuntime(fetch);
+  const base = { projectId, providerId: "pressmake-procedural", prompt: "warm game audio", durationSec: 3 };
+  await expect(runtime.generateSfx({ ...base, idempotencyKey: "free-sfx" }, signal))
+    .resolves.toMatchObject({ outcome: "completed", mediaType: "audio/wav", journaled: false });
+  await expect(runtime.generateMusic({ ...base, idempotencyKey: "free-music" }, signal))
+    .resolves.toMatchObject({ outcome: "completed", mediaType: "audio/wav", journaled: false });
+  await expect(realpath(path.join(root, "media-jobs.sqlite"))).rejects.toMatchObject({ code: "ENOENT" });
+  expect(job("sfx", "free-sfx")).toBeNull();
+  expect(job("music", "free-music")).toBeNull();
+  expect(fetch).not.toHaveBeenCalled();
 });

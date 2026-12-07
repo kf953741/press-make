@@ -403,6 +403,21 @@ export const MINIMAX_SPEECH_VOICES = [
   { id: "presenter_female", label: "播音女声（解说）", gender: "female", tone: "清晰温暖、新手引导" },
 ] as const;
 
+export const AUDIO_PROVIDER_DEFAULTS = {
+  minimax: {
+    baseUrl: "https://api.minimax.io/v1",
+    speechModel: "speech-02-hd",
+    musicModel: "music-3.0",
+    voice: "male-qn-qingse",
+  },
+  fal: {
+    baseUrl: "https://queue.fal.run",
+    model: "fal-ai/stable-audio-25/text-to-audio",
+    sfxModel: "cassetteai/sound-effects-generator",
+    musicModel: "cassetteai/music-generator",
+  },
+} as const;
+
 export const Model3dAdapterProtocolSchema = z.enum([
   "voxa-3d-mcp",
   "tripo-3d",
@@ -416,13 +431,19 @@ export const MediaModelRefSchema = z.object({
 });
 export type MediaModelRef = z.infer<typeof MediaModelRefSchema>;
 
+const PersistedAudioModelRefSchema = z.preprocess((value) => {
+  if (typeof value !== "string") return value;
+  const match = /^([a-z0-9][a-z0-9._-]{0,63}):{1,2}(?!:)(.+)$/i.exec(value.trim());
+  return match ? { providerId: match[1], modelId: match[2] } : value;
+}, MediaModelRefSchema.nullable());
+
 export const MediaDefaultsSchema = z.object({
   image: MediaModelRefSchema.nullable().optional(),
   video: MediaModelRefSchema.nullable().optional(),
   model3d: MediaModelRefSchema.nullable().optional(),
-  speech: MediaModelRefSchema.nullable().optional(),
-  sfx: MediaModelRefSchema.nullable().optional(),
-  music: MediaModelRefSchema.nullable().optional(),
+  speech: PersistedAudioModelRefSchema.optional(),
+  sfx: PersistedAudioModelRefSchema.optional(),
+  music: PersistedAudioModelRefSchema.optional(),
   defaultSpeechVoice: z.string().trim().min(1).max(64).optional(),
 });
 export type MediaDefaults = z.infer<typeof MediaDefaultsSchema>;
