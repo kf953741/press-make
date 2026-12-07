@@ -8,26 +8,23 @@ import {
   IN_PAGE_INSTALL_DELIVERY_HEALTH_PROBE_FN,
   IN_PAGE_PROBE_RUNTIME_FN,
   IN_PAGE_READ_DELIVERY_HEALTH_PROBE_FN,
-  IN_PAGE_RUN_UI_LAYOUT_AUDIT_FN,
-  IN_PAGE_SAMPLE_PURE_CANVAS_FN,
+  UI_LAYOUT_AUDIT_DEFAULTS,
   UI_LAYOUT_REPAIR_GUARDRAIL,
   assessNonBlankCanvasFrame,
   classifyAssetUrlKind,
   classifyHttpResponseAssetFailure,
   classifyRenderMode,
   collectInPageHealthFailures,
+  createReplayUiLayoutAudit,
   decodeStandardPngRgba,
-  evaluateUiLayoutAudit,
   formatCdpExceptionDetails,
   inspectSealedArtifactBinaryAsset,
   isHarmlessAssetPath,
   parseCanvasFrameRect,
   parseInPageDeliveryHealthSnapshot,
-  parsePureCanvasSample,
   rankAndCapUiLayoutFixHints,
   sanitizeDiagnosticUrl,
   startSealedArtifactServer,
-  type CanvasCredibilitySample,
   type RuntimeProbeResult,
   type SealedArtifactServer,
   type UiLayoutAuditIssue,
@@ -44,7 +41,7 @@ import {
 import { ELECTRON_OFFLINE_SCRIPT } from "./electron-offline-script.js";
 
 export const ELECTRON_SHARED_VERIFICATION_DRIVER_VERSION =
-  "electron-shared-verification@1.2.0";
+  "electron-shared-verification@1.3.0";
 
 // Electron keeps named in-memory sessions for the lifetime of the app.
 // Reuse scrubbed sessions so successive milestone pages do not accumulate them.
@@ -1014,27 +1011,30 @@ export function createElectronSharedVerificationTransport(
                   8_000,
                   signal,
                 );
-                const pureCanvasSamples: CanvasCredibilitySample[] = [];
-                if (replayEvents) {
-                  const rawInitialCanvas = await page
-                    .evaluate<unknown>(IN_PAGE_SAMPLE_PURE_CANVAS_FN, 3_000, signal)
-                    .catch((err) => {
-                      if ((err as Error).name === "AbortError") throw err;
-                      return null;
-                    });
-                  const parsedInitialCanvas = parsePureCanvasSample(rawInitialCanvas);
-                  if (parsedInitialCanvas?.readable) {
-                    pureCanvasSamples.push({
-                      ...parsedInitialCanvas,
-                      phase: initialObs.phase ?? parsedInitialCanvas.phase,
-                      tick: initialObs.tick,
-                      inputExercised: false,
-                    });
-                  }
-                }
+                const uiAudit = replayEvents ? createReplayUiLayoutAudit({
+                  viewport: vp.id,
+                  artifactDigestHex: request.artifact.artifactDigestHex,
+                  evaluate: script => page.evaluate<unknown>(script, 3_000, signal),
+                  ...(signal ? { signal } : {}),
+                }) : undefined;
                 const startTick = initialObs.tick;
                 const endTick = startTick + spec.actionTrace.totalTicks;
                 let currentTick = startTick;
+                let inputExercised = false;
+                const sampleMidpoint = spec.actionTrace.totalTicks >= UI_LAYOUT_AUDIT_DEFAULTS.minCanvasTickSpan && await uiAudit?.sampleCanvas(false)
+                  ? startTick + Math.floor(spec.actionTrace.totalTicks / 2)
+                  : undefined;
+                const advanceTo = async (target: number) => {
+                  if (sampleMidpoint !== undefined && currentTick < sampleMidpoint && sampleMidpoint <= target) {
+                    await advanceElectronPageTicks(page, sampleMidpoint - currentTick, signal);
+                    currentTick = sampleMidpoint;
+                    await uiAudit?.sampleCanvas(inputExercised);
+                  }
+                  if (target > currentTick) {
+                    await advanceElectronPageTicks(page, target - currentTick, signal);
+                    currentTick = target;
+                  }
+                };
                 for (const ev of sortedEvents) {
                   if (ev.tick <= startTick || ev.tick > endTick || ev.released || ev.value !== 1) {
                     throw new Error(
@@ -1042,10 +1042,7 @@ export function createElectronSharedVerificationTransport(
                     );
                   }
                   const beforeActionTick = ev.tick - 1;
-                  if (beforeActionTick > currentTick) {
-                    await advanceElectronPageTicks(page, beforeActionTick - currentTick, signal);
-                    currentTick = beforeActionTick;
-                  }
+                  await advanceTo(beforeActionTick);
                   const binding = request.actionBindings?.[ev.actionId];
                   await dispatchRealElectronAction({
                     page,
@@ -1054,12 +1051,9 @@ export function createElectronSharedVerificationTransport(
                     ...(binding ? { binding } : {}),
                     ...(signal ? { signal } : {}),
                   });
+                  inputExercised = true;
                 }
-
-                const remainingTicks = endTick - currentTick;
-                if (remainingTicks > 0) {
-                  await advanceElectronPageTicks(page, remainingTicks, signal);
-                }
+                await advanceTo(endTick);
                 const final = await page.evaluate<InPageObservationPayload>(
                   IN_PAGE_READ_OBSERVATION_EXPR,
                   8_000,
@@ -1121,55 +1115,8 @@ export function createElectronSharedVerificationTransport(
                     );
                   }
 
-                  const [rawUiAudit, rawFinalCanvas] = await Promise.all([
-                    page.evaluate<unknown>(IN_PAGE_RUN_UI_LAYOUT_AUDIT_FN, 3_000, signal).catch((err) => {
-                      if ((err as Error).name === "AbortError") throw err;
-                      return null;
-                    }),
-                    page.evaluate<unknown>(IN_PAGE_SAMPLE_PURE_CANVAS_FN, 3_000, signal).catch((err) => {
-                      if ((err as Error).name === "AbortError") throw err;
-                      return null;
-                    }),
-                  ]);
-                  const parsedFinalCanvas = parsePureCanvasSample(rawFinalCanvas);
-                  if (parsedFinalCanvas?.readable) {
-                    pureCanvasSamples.push({
-                      ...parsedFinalCanvas,
-                      phase: final.phase ?? parsedFinalCanvas.phase,
-                      tick: final.tick,
-                      inputExercised: sortedEvents.length > 0,
-                      ...(runtimeHealth?.webglContextLost ? { webglContextLost: true } : {}),
-                    });
-                  }
-                  const uiLayoutAudit = evaluateUiLayoutAudit(rawUiAudit, {
-                    viewport: vp.id,
-                    phase: final.phase ?? "playing",
-                    tick: final.tick,
-                    artifactDigestHex: request.artifact.artifactDigestHex,
-                    pureCanvasSamples,
-                    inputExercised: sortedEvents.length > 0,
-                  });
-                  if (uiLayoutAudit?.probeDetected) {
-                    const fixHints = uiLayoutAudit.fixHints ?? [];
-                    const blockingFindings = (uiLayoutAudit.findings ?? []).filter((f) => f.severity === "blocking");
-                    for (const finding of blockingFindings.slice(0, 5)) {
-                      pageErrors.push(
-                        `[${vp.id}] [UI_LAYOUT:${finding.code}] target=${finding.target}` +
-                          (finding.blocker ? ` blocker=${finding.blocker}` : "") +
-                          ` rect=[${finding.rectCss.join(",")}] safeRect=[${finding.safeRectCss.join(",")}] hint=${finding.hint}`,
-                      );
-                    }
-                    return {
-                      ...final,
-                      metrics: {
-                        ...final.metrics,
-                        uiLayoutAudit,
-                        ...(fixHints.length > 0
-                          ? { uiLayoutFixHints: fixHints, uiLayoutRepairGuidance: UI_LAYOUT_REPAIR_GUARDRAIL }
-                          : {}),
-                      },
-                    };
-                  }
+                  await uiAudit?.sampleCanvas(inputExercised);
+                  if (uiAudit) return await uiAudit.finish(final, pageErrors);
                 }
                 return final;
               } finally {

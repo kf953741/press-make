@@ -599,7 +599,9 @@ describe("createElectronSharedVerificationTransport", () => {
                 passed: false,
               } as T;
             }
-            return { tick, elapsedSec: tick / 60, phase: "playing", metrics: { ok: true }, events: [] } as T;
+            return { tick, elapsedSec: tick / 60, phase: "playing", metrics: {
+              ok: true, uiLayoutFixHints: [{ hint: "GAME_AUTHORED_HINT" }], uiLayoutRepairGuidance: "GAME_AUTHORED_GUIDANCE",
+            }, events: [] } as T;
           },
           async dispatchKey() {},
           async dispatchMouseClick() {},
@@ -650,6 +652,7 @@ describe("createElectronSharedVerificationTransport", () => {
       expect.objectContaining({
         code: "TOUCH_CONTROL_OCCLUDED",
         viewport: "mobile",
+        artifactDigestHex: artifact.artifactDigestHex,
         target: "attack-heavy",
         blocker: "round-hud",
         safeRectCss: [0, 47, 390, 763],
@@ -657,5 +660,8 @@ describe("createElectronSharedVerificationTransport", () => {
     ]);
     expect(typeof obs?.metrics.uiLayoutRepairGuidance).toBe("string");
     expect(String(obs?.metrics.uiLayoutRepairGuidance)).toContain("Do NOT hide");
+    expect(obs?.metrics.viewportsVerified).toBe(2);
+    expect(obs?.mobileObservation?.metrics.uiLayoutAudit).toMatchObject({ viewport: "mobile", passed: false });
+    expect(JSON.stringify(obs)).not.toContain("GAME_AUTHORED_");
   });
 });

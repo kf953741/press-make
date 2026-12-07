@@ -1012,7 +1012,7 @@ export class PlaywrightPlaytestRunner {
     baseUrl: string;
     viewport: ViewportPreset;
     profile: PlaytestProfile;
-    artifact?: Pick<BuiltArtifact, "outDir" | "manifest"> & { artifactDigestHex?: string };
+    artifact?: Pick<BuiltArtifact, "outDir" | "manifest" | "artifactDigestHex">;
     seed: number;
     startSceneId: string;
     framesDir: string;
@@ -1025,8 +1025,6 @@ export class PlaywrightPlaytestRunner {
     assertions: AssertionResult[];
     frames: string[];
     quality?: ViewportQuality;
-    uiLayoutAudit?: import("./ui-layout-audit.js").UiLayoutAuditReport;
-    uiLayoutFixHints?: readonly import("./ui-layout-audit.js").UiLayoutAuditIssue[];
     consoleErrors: string[];
     waivedConsoleErrors: string[];
     pageErrors: string[];
@@ -2002,8 +2000,6 @@ export class PlaywrightPlaytestRunner {
     return {
       env,
       ...(quality ? { quality } : {}),
-      ...(quality?.uiLayoutAudit ? { uiLayoutAudit: quality.uiLayoutAudit } : {}),
-      ...(quality?.uiLayoutFixHints?.length ? { uiLayoutFixHints: quality.uiLayoutFixHints } : {}),
       assertions,
       frames,
       consoleErrors,

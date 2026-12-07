@@ -4,6 +4,9 @@ import os from "node:os";
 import path from "node:path";
 import { chromium } from "playwright-core";
 
+// Exposed by the browser entry point. The verifier kernel stays browser-package-free.
+export { chromium };
+
 export interface ResolvedBrowserBinary {
   executablePath?: string;
   source: string;

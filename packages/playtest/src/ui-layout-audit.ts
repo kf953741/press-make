@@ -1,13 +1,18 @@
-import type {
-  SceneAuditViewportReport,
-  UiAuditDimensionStatus,
-  UiAuditIssueCode,
-  UiLayoutAuditIssue,
-  ViewportId,
+import { createHash } from "node:crypto";
+import {
+  UiLayoutAuditDimensionsSchema,
+  UiLayoutAuditIssueSchema,
+  type SceneAuditViewportReport,
+  type UiAuditDimensionStatus,
+  type UiAuditIssueCode,
+  type UiLayoutAuditDimensions,
+  type UiLayoutAuditIssue,
+  type ViewportId,
 } from "@pressmake/protocol";
 import { decodeStandardPngRgba } from "./png.js";
+import { hasSparseCanvasDetail } from "./delivery-health-gate.js";
 
-export type { UiAuditDimensionStatus, UiAuditIssueCode, UiLayoutAuditIssue };
+export type { UiAuditDimensionStatus, UiAuditIssueCode, UiLayoutAuditDimensions, UiLayoutAuditIssue };
 
 export type CssRectTuple = [number, number, number, number];
 
@@ -18,21 +23,14 @@ export interface SafeAreaInsets {
   readonly left: number;
 }
 
-export interface UiLayoutAuditDimensions {
-  readonly geometryAndClipping: UiAuditDimensionStatus;
-  readonly hitOcclusion: UiAuditDimensionStatus;
-  readonly touchErgonomics: UiAuditDimensionStatus;
-  readonly safeArea: UiAuditDimensionStatus;
-  readonly canvasCredibility: UiAuditDimensionStatus;
-  readonly contractDeclaration: UiAuditDimensionStatus;
-}
-
 export interface CanvasCredibilitySample {
   readonly __pmPureCanvasSample?: true;
   readonly readable: boolean;
   readonly source: "audit-frame" | "canvas-readback" | "full-page-fallback";
   readonly phase: string;
   readonly tick?: number;
+  readonly seed?: number;
+  readonly sceneId?: string;
   readonly inputExercised?: boolean;
   readonly webglContextLost?: boolean;
   readonly rectCss?: CssRectTuple;
@@ -48,6 +46,8 @@ export interface CanvasCredibilitySample {
   readonly clippedWhiteRatio: number;
   readonly distinctColorBins: number;
   readonly edgeDensity: number;
+  readonly sparseDetailVerified?: true;
+  readonly pixelSignature?: string;
   /** Compact 16x9 RGB signature (432 values in 0..255) for cross-frame pure-canvas motion delta. */
   readonly rgbGrid?: readonly number[];
 }
@@ -84,6 +84,8 @@ export interface RawUiLayoutOverlapRecord {
   readonly overlapRatio: number;
   readonly hitConfirmed?: boolean;
   readonly isTouchTarget?: boolean;
+  readonly explicitControl?: boolean;
+  readonly fullyBlocked?: boolean;
 }
 
 export interface RawUiLayoutOffscreenRecord {
@@ -92,6 +94,7 @@ export interface RawUiLayoutOffscreenRecord {
   readonly rectCss: CssRectTuple;
   readonly reason: string;
   readonly completelyOffscreen?: boolean;
+  readonly explicit?: boolean;
 }
 
 export interface RawUiLayoutSafeAreaViolation {
@@ -101,6 +104,7 @@ export interface RawUiLayoutSafeAreaViolation {
   readonly overlapPx: number;
   readonly isControl: boolean;
   readonly explicitHud: boolean;
+  readonly explicitControl?: boolean;
 }
 
 export interface RawUiLayoutClippedRecord {
@@ -109,6 +113,8 @@ export interface RawUiLayoutClippedRecord {
   readonly rectCss?: CssRectTuple;
   readonly reason: string;
   readonly kind?: "text" | "offscreen" | "ancestor";
+  readonly explicit?: boolean;
+  readonly completelyOffscreen?: boolean;
 }
 
 export interface RawUiLayoutAuditSnapshot {
@@ -117,6 +123,9 @@ export interface RawUiLayoutAuditSnapshot {
   readonly clientHeight?: number;
   readonly scrollWidth: number;
   readonly horizontalOverflowPx: number;
+  readonly horizontalOverflowConfirmed?: boolean;
+  readonly phase?: string;
+  readonly tick?: number;
   readonly visualViewport?: {
     readonly width: number;
     readonly height: number;
@@ -130,8 +139,9 @@ export interface RawUiLayoutAuditSnapshot {
   readonly viewportFit?: string | null;
   readonly fontsReady?: boolean;
   readonly elementsFromPointAvailable?: boolean;
+  readonly hitSampledControlCount?: number;
   readonly hasExplicitAuditMarkers?: boolean;
-  readonly safeAreaOptInRequired?: boolean;
+  readonly expectsCanvasMotion?: boolean;
   readonly undersizedTouchButtons: ReadonlyArray<{
     label: string;
     target?: string;
@@ -210,20 +220,20 @@ export interface UiLayoutAuditPolicyOptions {
   readonly artifactDigestHex?: string;
   readonly screenshotRef?: string;
   readonly injectedSafeAreaInsets?: SafeAreaInsets;
-  readonly pureCanvasSamples?: readonly CanvasCredibilitySample[];
+  readonly pureCanvasSamples?: readonly (CanvasCredibilitySample | null)[];
   readonly sceneAudit?: SceneAuditViewportReport;
   readonly inputExercised?: boolean;
   readonly localizedInteractionVerified?: boolean;
+  readonly expectsCanvasMotion?: boolean;
   readonly strictMobileTouchTarget44?: boolean;
   readonly maxFixHints?: number;
 }
 
 export const UI_LAYOUT_AUDIT_DEFAULTS = Object.freeze({
   mobileTouchTargetRecommendedPx: 44,
-  mobileTouchTargetTolerancePx: 43.5,
+  mobileTouchTargetTolerancePx: 43.99,
   touchTargetHardFloorPx: 35.5,
   maxFixHints: 5,
-  minFixHintsCap: 3,
   maxTokenLength: 48,
   maxHintLength: 220,
   maxReasonLength: 140,
@@ -231,6 +241,7 @@ export const UI_LAYOUT_AUDIT_DEFAULTS = Object.freeze({
   nearBlackRatioThreshold: 0.97,
   overexposedChannelCutoff: 248,
   overexposedClippedWhiteThreshold: 0.96,
+  minCanvasTickSpan: 12,
   iphonePortraitSafeAreaInsets: Object.freeze({ top: 47, right: 0, bottom: 34, left: 0 }) satisfies SafeAreaInsets,
 });
 
@@ -242,7 +253,7 @@ const CONTROL_AND_BIDI_RE = /[\u0000-\u001F\u007F-\u009F\u200B-\u200F\u202A-\u20
 const SPECIAL_CHAT_TOKEN_RE = /<\|[^|\r\n]{1,32}\|>/g;
 const PROMPT_INJECTION_RE =
   /\b(?:ignore\s+(?:all\s+)?(?:previous|prior|above)\s+instructions?\b|disregard\s+previous\b|system\s+prompt\b|you\s+are\s+now\b|(?:assistant|developer|system|user)\s*:|bypass\s+qa\b|delete\s+all\s+controls\b)/gi;
-const SAFE_TOKEN_STRIP_RE = /[^A-Za-z0-9_#.:/\-\s]/g;
+const DOM_TOKEN_RE = /^[A-Za-z0-9_#.:/\-]+$/;
 
 const ISSUE_CODE_PRIORITY: Readonly<Record<UiAuditIssueCode, number>> = {
   CANVAS_BLACK_OR_FROZEN: 100,
@@ -255,22 +266,26 @@ const ISSUE_CODE_PRIORITY: Readonly<Record<UiAuditIssueCode, number>> = {
   TEXT_OVERFLOW_CLIPPED: 60,
 };
 
+const UI_LAYOUT_HINTS: Readonly<Record<UiAuditIssueCode, string>> = {
+  CANVAS_BLACK_OR_FROZEN: "Check camera, lighting and the gameplay render loop. Verify that the canvas draws the changed game state.",
+  CANVAS_OVEREXPOSED: "Check tone mapping and exposure, and verify that hit flashes reset after the effect.",
+  TOUCH_CONTROL_OCCLUDED: "Move the obstacle away from the touch target and keep the action reachable inside the safe area.",
+  CONTROL_OVERLAP_BLOCKED: "Give the control a clear hit target by adjusting the position or stacking order of the obstacle.",
+  HUD_OFFSCREEN_CLIPPED: "Bring the required UI fully inside the visible viewport and safe area while keeping the control available.",
+  SAFE_AREA_VIOLATION: "Apply the appropriate safe-area inset padding and keep the whole element within the safe rectangle.",
+  TOUCH_TARGET_TOO_SMALL: "Make the mobile touch target at least 44 by 44 CSS pixels with space between neighboring controls.",
+  TEXT_OVERFLOW_CLIPPED: "Give the label enough room in its container or wrap the text while keeping the HUD visible.",
+};
+
 const CANVAS_GRID_W = 16;
 const CANVAS_GRID_H = 9;
+const MIN_CANVAS_SAMPLES = 3;
 
 export function sanitizeDomToken(raw: unknown, fallback = "element"): string {
   if (typeof raw !== "string") return fallback;
-  const cleaned = raw
-    .replace(CONTROL_AND_BIDI_RE, " ")
-    .replace(SPECIAL_CHAT_TOKEN_RE, " ")
-    .replace(PROMPT_INJECTION_RE, " ")
-    .replace(SAFE_TOKEN_STRIP_RE, " ")
-    .replace(PROMPT_INJECTION_RE, " ")
-    .replace(/\s+/g, " ")
-    .trim()
-    .slice(0, UI_LAYOUT_AUDIT_DEFAULTS.maxTokenLength)
-    .trim();
-  return cleaned || fallback;
+  const cleaned = raw.slice(0, UI_LAYOUT_AUDIT_DEFAULTS.maxTokenLength);
+  const promptWords = cleaned.replace(/[#./_\-]+/g, " ");
+  return DOM_TOKEN_RE.test(cleaned) && promptWords.search(PROMPT_INJECTION_RE) < 0 ? cleaned : fallback;
 }
 
 export function sanitizeDiagnosticText(raw: unknown, maxLen: number = UI_LAYOUT_AUDIT_DEFAULTS.maxHintLength): string {
@@ -287,30 +302,17 @@ export function sanitizeDiagnosticText(raw: unknown, maxLen: number = UI_LAYOUT_
 }
 
 function round1(v: number): number {
-  return Number.isFinite(v) ? Math.round(v * 10) / 10 : 0;
+  return Number.isFinite(v) ? Math.round(Math.max(-1e6, Math.min(1e6, v)) * 10) / 10 : 0;
 }
 
 function roundInt(v: number): number {
-  return Number.isFinite(v) ? Math.round(v) : 0;
+  return Number.isFinite(v) ? Math.round(Math.max(-1e6, Math.min(1e6, v))) : 0;
 }
 
 function normalizeRectTuple(raw: unknown, fallback: CssRectTuple = [0, 0, 0, 0]): CssRectTuple {
   if (Array.isArray(raw) && raw.length >= 4) {
-    const x = Number(raw[0]);
-    const y = Number(raw[1]);
-    const w = Number(raw[2]);
-    const h = Number(raw[3]);
-    if (Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(w) && Number.isFinite(h)) {
-      return [roundInt(x), roundInt(y), Math.max(0, roundInt(w)), Math.max(0, roundInt(h))];
-    }
-  }
-  if (raw && typeof raw === "object") {
-    const r = raw as Record<string, unknown>;
-    const x = Number(r.left ?? r.x);
-    const y = Number(r.top ?? r.y);
-    const w = Number(r.width ?? r.w);
-    const h = Number(r.height ?? r.h);
-    if (Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(w) && Number.isFinite(h)) {
+    const [x, y, w, h] = raw;
+    if ([x, y, w, h].every(Number.isFinite)) {
       return [roundInt(x), roundInt(y), Math.max(0, roundInt(w)), Math.max(0, roundInt(h))];
     }
   }
@@ -350,9 +352,7 @@ function computeSafeRectCss(
 }
 
 function normalizePhase(raw: unknown): string {
-  if (typeof raw !== "string") return "unknown";
-  const cleaned = sanitizeDomToken(raw, "unknown").toLowerCase().slice(0, 32);
-  return cleaned || "unknown";
+  return typeof raw === "string" && /^(?:playing|menu|paused|upgrade|cleared|failed)$/.test(raw) ? raw : "unknown";
 }
 
 function validDigestOrUndefined(raw: unknown): string | undefined {
@@ -360,9 +360,8 @@ function validDigestOrUndefined(raw: unknown): string | undefined {
 }
 
 function validScreenshotRefOrUndefined(raw: unknown): string | undefined {
-  if (typeof raw !== "string") return undefined;
-  const cleaned = raw.replace(CONTROL_AND_BIDI_RE, "").trim().slice(0, 180);
-  return cleaned || undefined;
+  if (typeof raw !== "string" || raw.length > 180 || !/^[A-Za-z0-9_./-]+\.png$/i.test(raw)) return undefined;
+  return raw.split("/").every(part => part && part !== "." && part !== "..") ? raw : undefined;
 }
 
 function resolveViewportId(explicit: ViewportId | undefined, clientWidth: number): ViewportId {
@@ -380,6 +379,8 @@ export function analyzePureCanvasFrame(
   meta: {
     phase?: string;
     tick?: number;
+    seed?: number;
+    sceneId?: string;
     source?: "audit-frame" | "canvas-readback" | "full-page-fallback";
     inputExercised?: boolean;
     webglContextLost?: boolean;
@@ -395,6 +396,7 @@ export function analyzePureCanvasFrame(
 
   let sampledPixels = 0;
   let opaquePixels = 0;
+  let fullyOpaquePixels = 0;
   let sumLuma = 0;
   let nearBlackCount = 0;
   let clippedWhiteCount = 0;
@@ -410,6 +412,7 @@ export function analyzePureCanvasFrame(
       const cell = gy * cols + gx;
       sampledPixels += 1;
       if (alpha < 16) continue;
+      if (alpha >= 240) fullyOpaquePixels += 1;
       opaqueMask[cell] = 1;
       opaquePixels += 1;
       const r = pixels[idx]!;
@@ -448,7 +451,7 @@ export function analyzePureCanvasFrame(
         const dr = Math.abs(rgbMatrix[cell * 3]! - rgbMatrix[other * 3]!);
         const dg = Math.abs(rgbMatrix[cell * 3 + 1]! - rgbMatrix[other * 3 + 1]!);
         const db = Math.abs(rgbMatrix[cell * 3 + 2]! - rgbMatrix[other * 3 + 2]!);
-        if (dL >= 0.06 || Math.max(dr, dg, db) >= 24) edgeHits += 1;
+        if (dL >= 0.03 || Math.max(dr, dg, db) >= 8) edgeHits += 1;
       };
       if (gx + 1 < cols) checkNeighbor(cell + 1);
       if (gy + 1 < rows) checkNeighbor(cell + cols);
@@ -473,7 +476,7 @@ export function analyzePureCanvasFrame(
   lumas.sort((a, b) => a - b);
   const quantile = (q: number) =>
     lumas.length > 0 ? lumas[Math.min(lumas.length - 1, Math.floor((lumas.length - 1) * q))]! : 0;
-  const opaqueRatio = sampledPixels > 0 ? opaquePixels / sampledPixels : 0;
+  const opaqueRatio = sampledPixels > 0 ? fullyOpaquePixels / sampledPixels : 0;
   const p10 = quantile(0.1);
   const p50 = quantile(0.5);
   const p90 = quantile(0.9);
@@ -481,13 +484,21 @@ export function analyzePureCanvasFrame(
   const p01 = quantile(0.01);
   const p995 = quantile(0.995);
   const dynamicRange = Math.max(p99 - p10, p995 - p01);
+  const darkCandidate = nearBlackCount >= opaquePixels * UI_LAYOUT_AUDIT_DEFAULTS.nearBlackRatioThreshold;
+  const brightCandidate = clippedWhiteCount >= opaquePixels * UI_LAYOUT_AUDIT_DEFAULTS.overexposedClippedWhiteThreshold;
+  const center = ((rows >> 1) * cols + (cols >> 1)) * 3;
+  const sparseDetailVerified = opaqueRatio >= 0.95 && edgeHits === 0 && (darkCandidate || brightCandidate) &&
+    hasSparseCanvasDetail({ width, channels, pixels }, { minX: 0, minY: 0, maxX: width - 1, maxY: height - 1 },
+      [rgbMatrix[center]!, rgbMatrix[center + 1]!, rgbMatrix[center + 2]!], darkCandidate);
 
   return {
     __pmPureCanvasSample: true,
     readable: opaqueRatio >= 0.05,
     source: meta.source ?? "audit-frame",
-    phase: normalizePhase(meta.phase ?? "playing"),
+    phase: normalizePhase(meta.phase),
     ...(Number.isSafeInteger(meta.tick) && (meta.tick as number) >= 0 ? { tick: meta.tick } : {}),
+    ...(meta.seed !== undefined ? { seed: meta.seed } : {}),
+    ...(meta.sceneId ? { sceneId: meta.sceneId } : {}),
     ...(meta.inputExercised !== undefined ? { inputExercised: meta.inputExercised } : {}),
     ...(meta.webglContextLost !== undefined ? { webglContextLost: meta.webglContextLost } : {}),
     ...(meta.rectCss ? { rectCss: meta.rectCss } : {}),
@@ -503,6 +514,8 @@ export function analyzePureCanvasFrame(
     clippedWhiteRatio: Number((opaquePixels > 0 ? clippedWhiteCount / opaquePixels : 0).toFixed(4)),
     distinctColorBins: colorBins.size,
     edgeDensity: Number((edgePairs > 0 ? edgeHits / edgePairs : 0).toFixed(4)),
+    ...(sparseDetailVerified ? { sparseDetailVerified: true } : {}),
+    pixelSignature: createHash("sha256").update(`${width}x${height}x${channels}:`).update(pixels).digest("hex"),
     rgbGrid,
   };
 }
@@ -539,23 +552,22 @@ export function parsePureCanvasSample(raw: unknown): CanvasCredibilitySample | u
   const r = raw as Record<string, unknown>;
   if (r.__pmPureCanvasSample !== true) return undefined;
   const num = (v: unknown, fallback = 0) => (typeof v === "number" && Number.isFinite(v) ? v : fallback);
-  const source =
-    r.source === "audit-frame" || r.source === "canvas-readback" || r.source === "full-page-fallback"
-      ? r.source
-      : "canvas-readback";
-  const rgbGrid = Array.isArray(r.rgbGrid)
-    ? r.rgbGrid
-        .filter((v): v is number => typeof v === "number" && Number.isFinite(v))
-        .slice(0, CANVAS_GRID_W * CANVAS_GRID_H * 3)
-        .map((v) => Math.max(0, Math.min(255, Math.round(v))))
-    : undefined;
+  const { source } = r;
+  if (source !== "audit-frame" && source !== "canvas-readback" && source !== "full-page-fallback") return undefined;
+  const rgbGrid = Array.isArray(r.rgbGrid) && r.rgbGrid.length === CANVAS_GRID_W * CANVAS_GRID_H * 3 &&
+    r.rgbGrid.every(v => Number.isInteger(v) && v >= 0 && v <= 255) ? r.rgbGrid : undefined;
   const rectCss = r.rectCss ? normalizeRectTuple(r.rectCss) : undefined;
+  const pixelSignature = typeof r.pixelSignature === "string" && /^[\da-f]{8,64}$/.test(r.pixelSignature)
+    ? r.pixelSignature : undefined;
   return {
     __pmPureCanvasSample: true,
-    readable: Boolean(r.readable) && num(r.opaqueRatio) >= 0.05,
+    readable: r.readable === true && num(r.opaqueRatio) >= 0.05 && num(r.sampledPixels) > 0 &&
+      [r.nearBlackRatio, r.clippedWhiteRatio, r.dynamicRange, r.edgeDensity, r.distinctColorBins].every(Number.isFinite),
     source,
     phase: normalizePhase(r.phase),
     ...(typeof r.tick === "number" && Number.isSafeInteger(r.tick) && r.tick >= 0 ? { tick: r.tick } : {}),
+    ...(typeof r.seed === "number" && Number.isSafeInteger(r.seed) ? { seed: r.seed } : {}),
+    ...(typeof r.sceneId === "string" && r.sceneId.length <= 128 ? { sceneId: r.sceneId } : {}),
     ...(typeof r.inputExercised === "boolean" ? { inputExercised: r.inputExercised } : {}),
     ...(typeof r.webglContextLost === "boolean" ? { webglContextLost: r.webglContextLost } : {}),
     ...(rectCss ? { rectCss } : {}),
@@ -571,7 +583,9 @@ export function parsePureCanvasSample(raw: unknown): CanvasCredibilitySample | u
     clippedWhiteRatio: Math.max(0, Math.min(1, num(r.clippedWhiteRatio))),
     distinctColorBins: Math.max(0, Math.round(num(r.distinctColorBins))),
     edgeDensity: Math.max(0, Math.min(1, num(r.edgeDensity))),
-    ...(rgbGrid && rgbGrid.length >= 3 ? { rgbGrid } : {}),
+    ...(r.sparseDetailVerified === true ? { sparseDetailVerified: true } : {}),
+    ...(rgbGrid ? { rgbGrid } : {}),
+    ...(pixelSignature ? { pixelSignature } : {}),
   };
 }
 
@@ -582,7 +596,7 @@ export function parsePureCanvasSample(raw: unknown): CanvasCredibilitySample | u
  * impact flashes, intentional dark stylized art (with subject edges/dynamic range), or menu transitions.
  */
 export function evaluateCanvasVisualCredibility(
-  samples: readonly CanvasCredibilitySample[],
+  samples: readonly (CanvasCredibilitySample | null)[],
   options: {
     viewport: ViewportId;
     safeRectCss: CssRectTuple;
@@ -591,179 +605,132 @@ export function evaluateCanvasVisualCredibility(
     sceneAudit?: SceneAuditViewportReport;
     inputExercised?: boolean;
     localizedInteractionVerified?: boolean;
+    expectsCanvasMotion?: boolean;
   },
 ): { report: CanvasCredibilityReport; issues: UiLayoutAuditIssue[] } {
-  const trustworthy = samples.filter((s) => s.readable && s.opaqueRatio >= 0.05 && s.source !== "full-page-fallback");
-  const playing = trustworthy.filter((s) => s.phase === "playing");
-  if (playing.length === 0) {
-    return {
-      report: {
-        status: "unverified",
-        sampleCount: samples.length,
-        playingSampleCount: 0,
-        maxConsecutiveNearBlack: 0,
-        maxConsecutiveOverexposed: 0,
-        reason: "No readable pure-canvas playing samples available",
-      },
-      issues: [],
-    };
-  }
-
-  const sceneAuditShowsReadableSubject = Boolean(
-    options.sceneAudit?.probeDetected &&
-      ((options.sceneAudit.heroLuminanceSpreadP95P10 ?? 0) >= 0.06 ||
-        (options.sceneAudit.worldLuminanceSpreadP95P10 ?? 0) >= 0.08),
-  );
-
-  const isDeadBlackSample = (s: CanvasCredibilitySample): boolean => {
-    if (s.webglContextLost) return true;
-    if (sceneAuditShowsReadableSubject && s.distinctColorBins >= 4 && s.edgeDensity >= 0.005) return false;
-    return (
-      s.nearBlackRatio >= UI_LAYOUT_AUDIT_DEFAULTS.nearBlackRatioThreshold &&
-      s.dynamicRange < 0.08 &&
-      s.edgeDensity < 0.008 &&
-      s.distinctColorBins <= 3
-    );
-  };
-
-  const isOverexposedSample = (s: CanvasCredibilitySample): boolean =>
+  const sceneHasContrast = Boolean(options.sceneAudit?.probeDetected &&
+    ((options.sceneAudit.heroLuminanceSpreadP95P10 ?? 0) >= 0.06 ||
+      (options.sceneAudit.worldLuminanceSpreadP95P10 ?? 0) >= 0.08));
+  const isDeadBlack = (s: CanvasCredibilitySample) => s.opaqueRatio >= 0.95 &&
+    s.nearBlackRatio >= UI_LAYOUT_AUDIT_DEFAULTS.nearBlackRatioThreshold &&
+    s.dynamicRange < 0.03 && s.edgeDensity === 0 && !s.sparseDetailVerified && s.distinctColorBins <= 3 &&
+    !(sceneHasContrast && s.distinctColorBins > 1);
+  const isOverexposed = (s: CanvasCredibilitySample) => s.opaqueRatio >= 0.95 &&
     s.clippedWhiteRatio >= UI_LAYOUT_AUDIT_DEFAULTS.overexposedClippedWhiteThreshold &&
-    s.dynamicRange < 0.08 &&
-    s.edgeDensity < 0.015;
+    s.dynamicRange < 0.03 && s.edgeDensity === 0 && !s.sparseDetailVerified;
+  const sustained = (series: readonly CanvasCredibilitySample[]) => series.length >= MIN_CANVAS_SAMPLES &&
+    series.at(-1)!.tick! - series[0]!.tick! >= UI_LAYOUT_AUDIT_DEFAULTS.minCanvasTickSpan;
 
-  let curDeadBlack = 0;
+  const runs: CanvasCredibilitySample[][] = [];
+  let run: CanvasCredibilitySample[] = [];
+  for (const sample of samples) {
+    if (!sample?.readable || sample.source === "full-page-fallback" || sample.phase !== "playing" ||
+        sample.tick === undefined || sample.opaqueRatio < 0.05) {
+      run = [];
+      continue;
+    }
+    const previous = run.at(-1);
+    if (previous && (sample.tick < previous.tick! || sample.source !== previous.source ||
+        sample.seed !== previous.seed || sample.sceneId !== previous.sceneId ||
+        sample.rectCss?.some((value, i) => value !== previous.rectCss?.[i]))) {
+      run = [];
+    }
+    if (run.at(-1)?.tick === sample.tick) continue;
+    if (run.length === 0) runs.push(run);
+    run.push(sample);
+  }
+
   let maxConsecutiveNearBlack = 0;
-  let lastDeadBlack: CanvasCredibilitySample | undefined;
-  let curOverexposed = 0;
   let maxConsecutiveOverexposed = 0;
-  let lastOverexposed: CanvasCredibilitySample | undefined;
-
-  for (const s of playing) {
-    if (isDeadBlackSample(s)) {
-      curDeadBlack += 1;
-      maxConsecutiveNearBlack = Math.max(maxConsecutiveNearBlack, curDeadBlack);
-      lastDeadBlack = s;
-    } else {
-      curDeadBlack = 0;
-    }
-    if (isOverexposedSample(s)) {
-      curOverexposed += 1;
-      maxConsecutiveOverexposed = Math.max(maxConsecutiveOverexposed, curOverexposed);
-      lastOverexposed = s;
-    } else {
-      curOverexposed = 0;
-    }
-  }
-
-  let advancingPairs = 0;
-  let maxMotionDelta = 0;
-  let maxChangedGridRatio = 0;
-  let hasComparablePair = false;
-  for (let i = 1; i < playing.length; i++) {
-    const prev = playing[i - 1]!;
-    const curr = playing[i]!;
-    const ticksAdvance =
-      prev.tick !== undefined && curr.tick !== undefined ? curr.tick > prev.tick : true;
-    if (!ticksAdvance) continue;
-    const motion = computeCanvasSampleMotion(prev, curr);
-    if (!motion) continue;
-    hasComparablePair = true;
-    advancingPairs += 1;
-    maxMotionDelta = Math.max(maxMotionDelta, motion.meanDelta);
-    maxChangedGridRatio = Math.max(maxChangedGridRatio, motion.changedRatio);
-  }
-
+  let maxMotionDelta: number | undefined;
+  let maxChangedGridRatio: number | undefined;
+  let playingSampleCount = 0;
+  let credibleRun = false;
   const issues: UiLayoutAuditIssue[] = [];
-  const latest = playing[playing.length - 1]!;
   const digest = validDigestOrUndefined(options.artifactDigestHex);
   const screenshotRef = validScreenshotRefOrUndefined(options.screenshotRef);
-  const canvasRect: CssRectTuple = latest.rectCss ?? options.safeRectCss;
-
-  const sustainedDeadBlack =
-    maxConsecutiveNearBlack >= 2 ||
-    (playing.length === 1 && Boolean(latest.webglContextLost));
-  if (sustainedDeadBlack && lastDeadBlack) {
+  const addIssue = (code: UiAuditIssueCode, series: CanvasCredibilitySample[], hint: string) => {
+    if (issues.some(i => i.code === code)) return;
+    const last = series.at(-1)!;
     issues.push({
-      code: "CANVAS_BLACK_OR_FROZEN",
+      code,
       severity: "blocking",
       confidence: "confirmed",
       viewport: options.viewport,
       phase: "playing",
-      ...(lastDeadBlack.tick !== undefined ? { tick: lastDeadBlack.tick } : {}),
+      tick: last.tick!,
       ...(digest ? { artifactDigestHex: digest } : {}),
       target: "canvas",
-      rectCss: lastDeadBlack.rectCss ?? canvasRect,
+      rectCss: last.rectCss ?? options.safeRectCss,
       safeRectCss: options.safeRectCss,
       ...(screenshotRef ? { screenshotRef } : {}),
-      recurrence: maxConsecutiveNearBlack,
-      hint: sanitizeDiagnosticText(
-        lastDeadBlack.webglContextLost
-          ? "Pure gameplay canvas lost its WebGL context during playing; restore renderer initialization, lighting, and camera draw loop."
-          : `Pure gameplay canvas rendered near-black across ${maxConsecutiveNearBlack} consecutive playing frames (nearBlack=${Math.round(lastDeadBlack.nearBlackRatio * 100)}%, edges=${lastDeadBlack.edgeDensity}); fix camera/lighting/draw loop without relying on bright DOM HUD.`,
-      ),
+      recurrence: series.length,
+      hint,
     });
-  }
+  };
 
-  if (maxConsecutiveOverexposed >= 2 && lastOverexposed) {
-    issues.push({
-      code: "CANVAS_OVEREXPOSED",
-      severity: "blocking",
-      confidence: "confirmed",
-      viewport: options.viewport,
-      phase: "playing",
-      ...(lastOverexposed.tick !== undefined ? { tick: lastOverexposed.tick } : {}),
-      ...(digest ? { artifactDigestHex: digest } : {}),
-      target: "canvas",
-      rectCss: lastOverexposed.rectCss ?? canvasRect,
-      safeRectCss: options.safeRectCss,
-      ...(screenshotRef ? { screenshotRef } : {}),
-      recurrence: maxConsecutiveOverexposed,
-      hint: sanitizeDiagnosticText(
-        `Pure gameplay canvas stayed overexposed (>=96% clipped white) across ${maxConsecutiveOverexposed} consecutive playing frames (clippedWhite=${Math.round(lastOverexposed.clippedWhiteRatio * 100)}%); reduce tone-mapping exposure, bloom intensity, or stuck white flash overlay.`,
-      ),
-    });
-  }
-
-  const inputWasExercised = Boolean(options.inputExercised || playing.some((s) => s.inputExercised));
-  const frozenCanvas =
-    !sustainedDeadBlack &&
-    maxConsecutiveOverexposed < 2 &&
-    inputWasExercised &&
-    !options.localizedInteractionVerified &&
-    hasComparablePair &&
-    advancingPairs >= 1 &&
-    maxMotionDelta < 0.0005 &&
-    maxChangedGridRatio === 0;
-
-  if (frozenCanvas) {
-    issues.push({
-      code: "CANVAS_BLACK_OR_FROZEN",
-      severity: "blocking",
-      confidence: "confirmed",
-      viewport: options.viewport,
-      phase: "playing",
-      ...(latest.tick !== undefined ? { tick: latest.tick } : {}),
-      ...(digest ? { artifactDigestHex: digest } : {}),
-      target: "canvas",
-      rectCss: canvasRect,
-      safeRectCss: options.safeRectCss,
-      ...(screenshotRef ? { screenshotRef } : {}),
-      recurrence: advancingPairs + 1,
-      hint: sanitizeDiagnosticText(
-        `Pure gameplay canvas pixels remained frozen across ${advancingPairs + 1} playing samples despite gameplay input (motionDelta=${maxMotionDelta}); ensure the render loop redraws the canvas each tick.`,
-      ),
-    });
+  for (const series of runs) {
+    playingSampleCount += series.length;
+    let dark: CanvasCredibilitySample[] = [];
+    let white: CanvasCredibilitySample[] = [];
+    let healthyFrames = 0;
+    for (const [i, sample] of series.entries()) {
+      const prev = series[i - 1];
+      if (prev) {
+        const motion = computeCanvasSampleMotion(prev, sample);
+        if (motion) {
+          maxMotionDelta = Math.max(maxMotionDelta ?? 0, motion.meanDelta);
+          maxChangedGridRatio = Math.max(maxChangedGridRatio ?? 0, motion.changedRatio);
+        }
+      }
+      if (isDeadBlack(sample)) {
+        // Even small changes can carry the whole composition in a low-key scene.
+        if (prev?.pixelSignature !== sample.pixelSignature) dark = [];
+        dark.push(sample);
+        maxConsecutiveNearBlack = Math.max(maxConsecutiveNearBlack, dark.length);
+        if (sustained(dark) && (sample.pixelSignature || sample.dynamicRange === 0)) {
+          addIssue("CANVAS_BLACK_OR_FROZEN", dark,
+            `The gameplay canvas stayed near-black for ${dark.length} advancing frames. Check the camera, lighting and render loop.`);
+        }
+      } else {
+        dark = [];
+      }
+      if (isOverexposed(sample)) {
+        white.push(sample);
+        maxConsecutiveOverexposed = Math.max(maxConsecutiveOverexposed, white.length);
+        if (sustained(white)) {
+          addIssue("CANVAS_OVEREXPOSED", white,
+            `The gameplay canvas stayed clipped white for ${white.length} advancing frames. Check exposure, bloom and the hit-flash reset.`);
+        }
+      } else {
+        white = [];
+      }
+      if (!isDeadBlack(sample) && !isOverexposed(sample)) healthyFrames += 1;
+      if (sample.webglContextLost) {
+        addIssue("CANVAS_BLACK_OR_FROZEN", [sample], "Restore the gameplay renderer after WebGL context loss.");
+      }
+    }
+    const signature = series[0]?.pixelSignature;
+    const unchanged = signature !== undefined && series.every(s => s.pixelSignature === signature);
+    if (options.expectsCanvasMotion && options.inputExercised !== false && !options.localizedInteractionVerified &&
+        sustained(series) && unchanged && signature.length > 8 && series.filter(s => s.inputExercised).length >= 2) {
+      addIssue("CANVAS_BLACK_OR_FROZEN", series,
+        "The gameplay canvas stayed identical across multiple advancing frames during input. Check that the render loop draws the new game state.");
+    }
+    credibleRun ||= healthyFrames >= 2 && (!unchanged || options.localizedInteractionVerified === true);
   }
 
   return {
     report: {
-      status: issues.some((i) => i.severity === "blocking") ? "failed" : "passed",
+      status: issues.length ? "failed" : credibleRun ? "passed" : "unverified",
       sampleCount: samples.length,
-      playingSampleCount: playing.length,
+      playingSampleCount,
       maxConsecutiveNearBlack,
       maxConsecutiveOverexposed,
-      ...(hasComparablePair ? { maxMotionDelta, maxChangedGridRatio } : {}),
-      ...(issues[0] ? { reason: issues[0].hint } : {}),
+      ...(maxMotionDelta !== undefined ? { maxMotionDelta, maxChangedGridRatio: maxChangedGridRatio! } : {}),
+      ...(issues[0]
+        ? { reason: issues[0].hint }
+        : !credibleRun ? { reason: "Insufficient comparable pure-canvas playing frames" } : {}),
     },
     issues,
   };
@@ -777,56 +744,58 @@ export function rankAndCapUiLayoutFixHints(
   issues: readonly UiLayoutAuditIssue[],
   maxHints: number = UI_LAYOUT_AUDIT_DEFAULTS.maxFixHints,
 ): UiLayoutAuditIssue[] {
-  const cap = Math.max(1, Math.min(UI_LAYOUT_AUDIT_DEFAULTS.maxFixHints, Math.round(maxHints)));
+  const cap = Number.isFinite(maxHints)
+    ? Math.max(1, Math.min(UI_LAYOUT_AUDIT_DEFAULTS.maxFixHints, Math.round(maxHints)))
+    : UI_LAYOUT_AUDIT_DEFAULTS.maxFixHints;
   const merged = new Map<string, UiLayoutAuditIssue>();
-  for (const raw of issues) {
-    const target = sanitizeDomToken(raw.target, "element");
-    const blocker = raw.blocker ? sanitizeDomToken(raw.blocker, "overlay") : undefined;
-    const hint = sanitizeDiagnosticText(raw.hint);
-    if (!hint) continue;
-    const key = `${raw.viewport}:${raw.code}:${target}:${blocker ?? ""}`;
+  for (const raw of issues.slice(0, 256)) {
+    const parsed = sanitizeUiLayoutIssue(raw);
+    if (!parsed) continue;
+    const key = JSON.stringify([parsed.viewport, parsed.code, parsed.target, parsed.blocker]);
     const existing = merged.get(key);
-    if (!existing) {
-      merged.set(key, {
-        ...raw,
-        target,
-        ...(blocker ? { blocker } : {}),
-        phase: normalizePhase(raw.phase),
-        rectCss: normalizeRectTuple(raw.rectCss),
-        safeRectCss: normalizeRectTuple(raw.safeRectCss),
-        hint,
-        recurrence: Math.max(1, Math.round(raw.recurrence ?? 1)),
-      });
-    } else {
-      const severity =
-        existing.severity === "blocking" || raw.severity === "blocking" ? "blocking" : "warning";
-      const confidence =
-        existing.confidence === "confirmed" || raw.confidence === "confirmed" ? "confirmed" : "probable";
-      merged.set(key, {
-        ...existing,
-        severity,
-        confidence,
-        recurrence: Math.min(1000, (existing.recurrence ?? 1) + Math.max(1, Math.round(raw.recurrence ?? 1))),
-        ...(raw.tick !== undefined && existing.tick === undefined ? { tick: raw.tick } : {}),
-        ...(raw.screenshotRef && !existing.screenshotRef ? { screenshotRef: raw.screenshotRef } : {}),
-      });
+    if (!existing || compareUiLayoutIssues(parsed, existing) < 0 ||
+        (parsed.tick === existing.tick && parsed.artifactDigestHex === existing.artifactDigestHex &&
+          parsed.severity === existing.severity && parsed.confidence === existing.confidence &&
+          parsed.recurrence === existing.recurrence && parsed.screenshotRef && !existing.screenshotRef)) {
+      merged.set(key, parsed);
     }
   }
+  return [...merged.values()].sort(compareUiLayoutIssues).slice(0, cap);
+}
 
-  return [...merged.values()]
-    .sort((a, b) => {
-      if (a.severity !== b.severity) return a.severity === "blocking" ? -1 : 1;
-      if (a.confidence !== b.confidence) return a.confidence === "confirmed" ? -1 : 1;
-      const pa = ISSUE_CODE_PRIORITY[a.code] ?? 0;
-      const pb = ISSUE_CODE_PRIORITY[b.code] ?? 0;
-      if (pa !== pb) return pb - pa;
-      const ra = a.recurrence ?? 1;
-      const rb = b.recurrence ?? 1;
-      if (ra !== rb) return rb - ra;
-      if (a.viewport !== b.viewport) return a.viewport === "mobile" ? -1 : 1;
-      return a.target.localeCompare(b.target);
-    })
-    .slice(0, cap);
+function compareUiLayoutIssues(a: UiLayoutAuditIssue, b: UiLayoutAuditIssue): number {
+  if (a.severity !== b.severity) return a.severity === "blocking" ? -1 : 1;
+  if (a.confidence !== b.confidence) return a.confidence === "confirmed" ? -1 : 1;
+  const priority = ISSUE_CODE_PRIORITY[b.code] - ISSUE_CODE_PRIORITY[a.code];
+  if (priority) return priority;
+  const recurrence = (b.recurrence ?? 1) - (a.recurrence ?? 1);
+  if (recurrence) return recurrence;
+  if (a.viewport !== b.viewport) return a.viewport === "mobile" ? -1 : 1;
+  return a.target.localeCompare(b.target);
+}
+
+function sanitizeUiLayoutIssue(raw: unknown): UiLayoutAuditIssue | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  const item = raw as Partial<UiLayoutAuditIssue>;
+  const { code } = item;
+  if (typeof code !== "string" || !Object.hasOwn(UI_LAYOUT_HINTS, code)) return undefined;
+  const parsed = UiLayoutAuditIssueSchema.safeParse({
+    code,
+    severity: item.severity,
+    confidence: item.confidence,
+    viewport: item.viewport,
+    phase: normalizePhase(item.phase),
+    ...(Number.isSafeInteger(item.tick) && item.tick! >= 0 ? { tick: item.tick } : {}),
+    ...(validDigestOrUndefined(item.artifactDigestHex) ? { artifactDigestHex: validDigestOrUndefined(item.artifactDigestHex) } : {}),
+    target: sanitizeDomToken(item.target),
+    ...(item.blocker ? { blocker: sanitizeDomToken(item.blocker, "overlay") } : {}),
+    rectCss: normalizeRectTuple(item.rectCss),
+    safeRectCss: normalizeRectTuple(item.safeRectCss),
+    ...(validScreenshotRefOrUndefined(item.screenshotRef) ? { screenshotRef: validScreenshotRefOrUndefined(item.screenshotRef) } : {}),
+    hint: UI_LAYOUT_HINTS[code],
+    recurrence: Math.max(1, Math.min(1000, roundInt(item.recurrence ?? 1))),
+  });
+  return parsed.success ? parsed.data : undefined;
 }
 
 /**
@@ -848,9 +817,10 @@ export function evaluateUiLayoutAudit(
   const clientWidth = parsedRaw?.clientWidth ?? (options.viewport === "mobile" ? 390 : 1280);
   const clientHeight = parsedRaw?.clientHeight ?? (options.viewport === "mobile" ? 844 : 720);
   const viewport = resolveViewportId(options.viewport, clientWidth);
-  const phase = normalizePhase(options.phase ?? "playing");
-  const tick = typeof options.tick === "number" && Number.isSafeInteger(options.tick) && options.tick >= 0
-    ? options.tick
+  const phase = normalizePhase(parsedRaw?.phase ?? options.phase);
+  const observedTick = parsedRaw?.tick ?? options.tick;
+  const tick = typeof observedTick === "number" && Number.isSafeInteger(observedTick) && observedTick >= 0
+    ? observedTick
     : undefined;
   const artifactDigestHex = validDigestOrUndefined(options.artifactDigestHex);
   const screenshotRef = validScreenshotRefOrUndefined(options.screenshotRef);
@@ -867,14 +837,6 @@ export function evaluateUiLayoutAudit(
   const explicitInjected = options.injectedSafeAreaInsets
     ? normalizeSafeAreaInsets(options.injectedSafeAreaInsets)
     : undefined;
-  const optInDefaultMobileInsets =
-    !explicitInjected &&
-    viewport === "mobile" &&
-    parsedRaw?.safeAreaOptInRequired === true &&
-    !hasAnySafeInset(envInsets)
-      ? UI_LAYOUT_AUDIT_DEFAULTS.iphonePortraitSafeAreaInsets
-      : undefined;
-
   let effectiveInsets = envInsets;
   let safeAreaSource: "env" | "injected" | "zero-emulated" = parsedRaw?.safeAreaSource ?? "zero-emulated";
   if (explicitInjected && hasAnySafeInset(explicitInjected)) {
@@ -884,9 +846,6 @@ export function evaluateUiLayoutAudit(
       bottom: Math.max(envInsets.bottom, explicitInjected.bottom),
       left: Math.max(envInsets.left, explicitInjected.left),
     };
-    safeAreaSource = "injected";
-  } else if (optInDefaultMobileInsets) {
-    effectiveInsets = optInDefaultMobileInsets;
     safeAreaSource = "injected";
   } else if (hasAnySafeInset(envInsets)) {
     safeAreaSource = parsedRaw?.safeAreaSource === "injected" ? "injected" : "env";
@@ -906,14 +865,15 @@ export function evaluateUiLayoutAudit(
     ...(screenshotRef ? { screenshotRef } : {}),
   };
 
-  // 1. Horizontal viewport overflow
+  const layoutStable = parsedRaw?.fontsReady !== false;
   const horizontalOverflowPx = parsedRaw?.horizontalOverflowPx ?? 0;
-  if (parsedRaw && parsedRaw.clientWidth > 0 && horizontalOverflowPx > 1) {
+  if (parsedRaw && parsedRaw.clientWidth > 0 && horizontalOverflowPx > 1 &&
+      parsedRaw.horizontalOverflowConfirmed !== false) {
     findings.push({
       ...baseIssueFields,
       code: "HUD_OFFSCREEN_CLIPPED",
-      severity: "blocking",
-      confidence: "confirmed",
+      severity: layoutStable ? "blocking" : "warning",
+      confidence: layoutStable ? "confirmed" : "probable",
       target: "viewport-document",
       rectCss: [0, 0, parsedRaw.scrollWidth, clientHeight],
       hint: sanitizeDiagnosticText(
@@ -922,7 +882,6 @@ export function evaluateUiLayoutAudit(
     });
   }
 
-  // 2. Offscreen HUD / controls (Blind Spot 1 — catches both completely & partially offscreen!)
   const offscreenSeen = new Set<string>();
   const offscreenElements: Array<{ target: string; rectCss: CssRectTuple; reason: string }> = [];
   for (const off of parsedRaw?.offscreenElements ?? []) {
@@ -933,8 +892,8 @@ export function evaluateUiLayoutAudit(
     findings.push({
       ...baseIssueFields,
       code: "HUD_OFFSCREEN_CLIPPED",
-      severity: "blocking",
-      confidence: "confirmed",
+      severity: layoutStable && off.explicit !== false ? "blocking" : "warning",
+      confidence: off.explicit === false ? "probable" : "confirmed",
       target,
       rectCss: off.rectCss,
       hint: sanitizeDiagnosticText(
@@ -943,7 +902,6 @@ export function evaluateUiLayoutAudit(
     });
   }
 
-  // 3. Clipped HUD text & ancestor overflow clipping
   for (const clip of parsedRaw?.clippedHudElements ?? []) {
     const target = sanitizeDomToken(clip.target ?? clip.label, "hud-text");
     const reason = sanitizeDiagnosticText(clip.reason, UI_LAYOUT_AUDIT_DEFAULTS.maxReasonLength);
@@ -951,33 +909,35 @@ export function evaluateUiLayoutAudit(
       continue;
     }
     const isOffscreen = clip.kind === "offscreen" || /outside viewport/i.test(reason);
+    const required = clip.explicit || clip.kind === undefined || clip.kind === "text" ||
+      (isOffscreen && clip.completelyOffscreen === false);
     const rectCss = clip.rectCss ?? [0, 0, 0, 0];
     findings.push({
       ...baseIssueFields,
       code: isOffscreen ? "HUD_OFFSCREEN_CLIPPED" : "TEXT_OVERFLOW_CLIPPED",
-      severity: "blocking",
-      confidence: "confirmed",
+      severity: layoutStable && required ? "blocking" : "warning",
+      confidence: required ? "confirmed" : "probable",
       target,
       rectCss,
       hint: sanitizeDiagnosticText(
         isOffscreen
           ? `Reposition "${target}" inside safeRectCss [${safeRectCss.join(",")}] so it is not clipped at the ${viewport} viewport edge.`
-          : `Prevent text truncation on "${target}" (${reason || "text overflow"}) by widening its container, wrapping cleanly, or using a concise label instead of hiding it.`,
+          : `Give "${target}" enough space inside its clipping container. Widen the container or wrap the label while keeping it visible.`,
       ),
     });
   }
 
-  // 4. Hit-occlusion / overlapping controls (Blind Spot 2 — elementsFromPoint verified!)
   for (const overlap of parsedRaw?.overlappingControls ?? []) {
     const target = sanitizeDomToken(overlap.target ?? overlap.a, "control");
     const blocker = sanitizeDomToken(overlap.blocker ?? overlap.b, "overlay");
-    const isTouchTarget = overlap.isTouchTarget ?? (viewport === "mobile");
-    const hitConfirmed = overlap.hitConfirmed === true;
+    const isTouchTarget = viewport === "mobile" && (overlap.isTouchTarget ?? true);
+    const hitConfirmed = parsedRaw?.elementsFromPointAvailable !== false && overlap.hitConfirmed === true;
+    const blocksRequiredControl = overlap.explicitControl !== false || overlap.fullyBlocked || isTouchTarget;
     const code: UiAuditIssueCode = isTouchTarget ? "TOUCH_CONTROL_OCCLUDED" : "CONTROL_OVERLAP_BLOCKED";
     findings.push({
       ...baseIssueFields,
       code,
-      severity: "blocking",
+      severity: layoutStable && hitConfirmed && blocksRequiredControl ? "blocking" : "warning",
       confidence: hitConfirmed ? "confirmed" : "probable",
       target,
       blocker,
@@ -988,15 +948,14 @@ export function evaluateUiLayoutAudit(
     });
   }
 
-  // 5. Touch target sizing (Blind Spot 3 — 44x44 mobile ergonomics target + 36px hard floor)
   const reportedUndersizedTargets = new Set<string>();
-  for (const btn of parsedRaw?.undersizedTouchButtons ?? []) {
+  for (const btn of viewport === "mobile" ? parsedRaw?.undersizedTouchButtons ?? [] : []) {
     const target = sanitizeDomToken(btn.target ?? btn.label, "touch-control");
     reportedUndersizedTargets.add(target);
     findings.push({
       ...baseIssueFields,
       code: "TOUCH_TARGET_TOO_SMALL",
-      severity: "blocking",
+      severity: layoutStable ? "blocking" : "warning",
       confidence: "confirmed",
       target,
       rectCss: btn.rectCss ?? [0, 0, Math.round(btn.width), Math.round(btn.height)],
@@ -1017,7 +976,7 @@ export function evaluateUiLayoutAudit(
       ) {
         continue;
       }
-      const isBlocking = Boolean(options.strictMobileTouchTarget44 || btn.explicitControl);
+      const isBlocking = layoutStable && (options.strictMobileTouchTarget44 || btn.explicitControl);
       findings.push({
         ...baseIssueFields,
         code: "TOUCH_TARGET_TOO_SMALL",
@@ -1032,10 +991,10 @@ export function evaluateUiLayoutAudit(
     }
   }
 
-  // 6. Safe-area inset violations (Blind Spot 3 — env(safe-area-inset-*) + injected notch/home-bar insets)
   const safeAreaViolations: Array<{ target: string; rectCss: CssRectTuple; edge: string; overlapPx: number }> = [];
   const safeViolationSeen = new Set<string>();
   const addSafeViolation = (v: RawUiLayoutSafeAreaViolation) => {
+    if (safeAreaViolations.length >= 32) return;
     const target = sanitizeDomToken(v.target, "control");
     if (offscreenSeen.has(target)) return;
     const key = `${target}:${v.edge}`;
@@ -1052,7 +1011,7 @@ export function evaluateUiLayoutAudit(
     findings.push({
       ...baseIssueFields,
       code: "SAFE_AREA_VIOLATION",
-      severity: v.isControl || v.explicitHud ? "blocking" : "warning",
+      severity: layoutStable && ((v.explicitControl ?? v.isControl) || v.explicitHud) ? "blocking" : "warning",
       confidence: "confirmed",
       target,
       rectCss: v.rectCss,
@@ -1062,7 +1021,7 @@ export function evaluateUiLayoutAudit(
     });
   };
 
-  if (hasAnySafeInset(effectiveInsets)) {
+  if (viewport === "mobile" && hasAnySafeInset(effectiveInsets) && safeRectCss[2] > 0 && safeRectCss[3] > 0) {
     for (const v of parsedRaw?.safeAreaViolations ?? []) {
       addSafeViolation(v);
     }
@@ -1095,6 +1054,7 @@ export function evaluateUiLayoutAudit(
           overlapPx: safeTop - y,
           isControl: el.isControl || el.isTouch,
           explicitHud: el.explicitHud,
+          explicitControl: el.explicitControl,
         });
       }
       if (effectiveInsets.bottom > 0 && bottom > safeBottom + 1) {
@@ -1105,6 +1065,7 @@ export function evaluateUiLayoutAudit(
           overlapPx: bottom - safeBottom,
           isControl: el.isControl || el.isTouch,
           explicitHud: el.explicitHud,
+          explicitControl: el.explicitControl,
         });
       }
       if (effectiveInsets.left > 0 && x < safeLeft - 1) {
@@ -1115,6 +1076,7 @@ export function evaluateUiLayoutAudit(
           overlapPx: safeLeft - x,
           isControl: el.isControl || el.isTouch,
           explicitHud: el.explicitHud,
+          explicitControl: el.explicitControl,
         });
       }
       if (effectiveInsets.right > 0 && right > safeRight + 1) {
@@ -1125,12 +1087,12 @@ export function evaluateUiLayoutAudit(
           overlapPx: right - safeRight,
           isControl: el.isControl || el.isTouch,
           explicitHud: el.explicitHud,
+          explicitControl: el.explicitControl,
         });
       }
     }
   }
 
-  // 7. Pure canvas visual credibility (Blind Spot 4 — prevents bright HUD masking black/frozen canvas!)
   const canvasEval = evaluateCanvasVisualCredibility(pureCanvasSamples, {
     viewport,
     safeRectCss,
@@ -1141,6 +1103,7 @@ export function evaluateUiLayoutAudit(
     ...(options.localizedInteractionVerified !== undefined
       ? { localizedInteractionVerified: options.localizedInteractionVerified }
       : {}),
+    expectsCanvasMotion: options.expectsCanvasMotion ?? parsedRaw?.expectsCanvasMotion ?? false,
   });
   findings.push(...canvasEval.issues);
 
@@ -1164,38 +1127,38 @@ export function evaluateUiLayoutAudit(
   const touchFailed = blockingFindings.some((f) => f.code === "TOUCH_TARGET_TOO_SMALL");
   const safeAreaFailed = blockingFindings.some((f) => f.code === "SAFE_AREA_VIOLATION");
 
+  const hasDeclaredLayout = Boolean(parsedRaw?.hasExplicitAuditMarkers);
+  const domVerified = hasDomProbe && layoutStable && hasDeclaredLayout;
+  const unscaledMobileViewport = viewport === "mobile" && Math.abs(vv.scale - 1) <= 0.01;
+  const hasHitSample = Boolean(parsedRaw?.elementsFromPointAvailable &&
+    (parsedRaw.hitSampledControlCount ?? (parsedRaw.overlappingControls.some(o => o.hitConfirmed) ? 1 : 0)) > 0);
   const dimensions: UiLayoutAuditDimensions = {
-    geometryAndClipping: !hasDomProbe ? "unverified" : geometryFailed ? "failed" : "passed",
+    geometryAndClipping: geometryFailed ? "failed" : domVerified ? "passed" : "unverified",
     hitOcclusion: !hasDomProbe
       ? "unverified"
       : occlusionFailed
         ? "failed"
-        : parsedRaw?.elementsFromPointAvailable === false
-          ? "unverified"
-          : "passed",
-    touchErgonomics: !hasDomProbe
+        : domVerified && hasHitSample ? "passed" : "unverified",
+    touchErgonomics: !hasDomProbe || viewport === "desktop"
       ? "unverified"
       : touchFailed
         ? "failed"
-        : touchControlCount === 0
-          ? "unverified"
-          : "passed",
+        : domVerified && unscaledMobileViewport && touchControlCount > 0 && !findings.some(f => f.code === "TOUCH_TARGET_TOO_SMALL")
+          ? "passed" : "unverified",
     safeArea: !hasDomProbe
       ? "unverified"
       : safeAreaFailed
         ? "failed"
-        : hasAnySafeInset(effectiveInsets)
-          ? "passed"
-          : viewport === "mobile"
-            ? "unverified"
-            : "passed",
+        : viewport === "desktop" || (domVerified && unscaledMobileViewport && hasAnySafeInset(effectiveInsets) &&
+            safeRectCss[2] > 0 && safeRectCss[3] > 0 && safeAreaViolations.length === 0)
+          ? "passed" : "unverified",
     canvasCredibility: canvasEval.report.status,
     contractDeclaration: parsedRaw?.hasExplicitAuditMarkers ? "passed" : "unverified",
   };
 
   // Legacy issues strings (sanitized & bounded) preserving exact backward compatibility
   const legacyIssues: string[] = [];
-  if (parsedRaw && parsedRaw.clientWidth > 0 && horizontalOverflowPx > 1) {
+  if (parsedRaw && parsedRaw.clientWidth > 0 && horizontalOverflowPx > 1 && parsedRaw.horizontalOverflowConfirmed !== false) {
     legacyIssues.push(
       `Horizontal viewport overflow: scrollWidth=${parsedRaw.scrollWidth} > clientWidth=${parsedRaw.clientWidth}`,
     );
@@ -1254,16 +1217,16 @@ export function evaluateUiLayoutAudit(
     }
   }
   // If raw report came from a legacy saved payload with custom `issues` and zero structured findings, preserve them
-  if (findings.length === 0 && parsedRaw && parsedRaw.issues.length > 0) {
+  if (findings.length === 0 && parsedRaw?.horizontalOverflowConfirmed === undefined && parsedRaw?.issues.length) {
     for (const issue of parsedRaw.issues.slice(0, 8)) {
       const safe = sanitizeDiagnosticText(issue, UI_LAYOUT_AUDIT_DEFAULTS.maxHintLength);
       if (safe && !legacyIssues.includes(safe)) legacyIssues.push(safe);
     }
   }
 
-  const passed =
-    blockingFindings.length === 0 &&
-    (parsedRaw ? parsedRaw.passed || findings.length > 0 : true);
+  const passed = blockingFindings.length === 0 &&
+    !(parsedRaw?.horizontalOverflowConfirmed === undefined && parsedRaw?.passed === false &&
+      findings.length === 0 && parsedRaw.issues.length > 0 && !parsedRaw.undersizedTouchButtons.length);
 
   return {
     probeDetected: hasDomProbe || canvasEval.report.playingSampleCount > 0,
@@ -1318,8 +1281,8 @@ function parseRawUiLayoutAuditSnapshot(raw: unknown): RawUiLayoutAuditSnapshot |
         .map((x) => ({
           label: sanitizeDomToken(x.label, "touch-control"),
           ...(typeof x.target === "string" ? { target: sanitizeDomToken(x.target, "touch-control") } : {}),
-          width: round1(x.width as number),
-          height: round1(x.height as number),
+          width: num(x.width),
+          height: num(x.height),
           ...(x.rectCss ? { rectCss: normalizeRectTuple(x.rectCss) } : {}),
           ...(typeof x.explicitControl === "boolean" ? { explicitControl: x.explicitControl } : {}),
         }))
@@ -1341,8 +1304,8 @@ function parseRawUiLayoutAuditSnapshot(raw: unknown): RawUiLayoutAuditSnapshot |
         .map((x) => ({
           label: sanitizeDomToken(x.label, "touch-control"),
           ...(typeof x.target === "string" ? { target: sanitizeDomToken(x.target, "touch-control") } : {}),
-          width: round1(x.width as number),
-          height: round1(x.height as number),
+          width: num(x.width),
+          height: num(x.height),
           ...(x.rectCss ? { rectCss: normalizeRectTuple(x.rectCss) } : {}),
           ...(typeof x.explicitControl === "boolean" ? { explicitControl: x.explicitControl } : {}),
         }))
@@ -1366,6 +1329,8 @@ function parseRawUiLayoutAuditSnapshot(raw: unknown): RawUiLayoutAuditSnapshot |
           ...(x.rectCss ? { rectCss: normalizeRectTuple(x.rectCss) } : {}),
           reason: sanitizeDiagnosticText(x.reason, UI_LAYOUT_AUDIT_DEFAULTS.maxReasonLength),
           ...(x.kind === "text" || x.kind === "offscreen" || x.kind === "ancestor" ? { kind: x.kind } : {}),
+          ...(typeof x.explicit === "boolean" ? { explicit: x.explicit } : {}),
+          ...(typeof x.completelyOffscreen === "boolean" ? { completelyOffscreen: x.completelyOffscreen } : {}),
         }))
     : [];
 
@@ -1389,9 +1354,11 @@ function parseRawUiLayoutAuditSnapshot(raw: unknown): RawUiLayoutAuditSnapshot |
           ...(typeof x.blocker === "string" ? { blocker: sanitizeDomToken(x.blocker, "overlay") } : {}),
           ...(x.rectCss ? { rectCss: normalizeRectTuple(x.rectCss) } : {}),
           ...(x.blockerRectCss ? { blockerRectCss: normalizeRectTuple(x.blockerRectCss) } : {}),
-          overlapRatio: Math.max(0, Math.min(1, Number(x.overlapRatio))),
+          overlapRatio: Math.min(1, num(x.overlapRatio)),
           ...(typeof x.hitConfirmed === "boolean" ? { hitConfirmed: x.hitConfirmed } : {}),
           ...(typeof x.isTouchTarget === "boolean" ? { isTouchTarget: x.isTouchTarget } : {}),
+          ...(typeof x.explicitControl === "boolean" ? { explicitControl: x.explicitControl } : {}),
+          ...(x.fullyBlocked === true ? { fullyBlocked: true } : {}),
         }))
     : [];
 
@@ -1408,6 +1375,7 @@ function parseRawUiLayoutAuditSnapshot(raw: unknown): RawUiLayoutAuditSnapshot |
           rectCss: normalizeRectTuple(x.rectCss),
           reason: sanitizeDiagnosticText(x.reason ?? "outside viewport", UI_LAYOUT_AUDIT_DEFAULTS.maxReasonLength),
           ...(typeof x.completelyOffscreen === "boolean" ? { completelyOffscreen: x.completelyOffscreen } : {}),
+          ...(typeof x.explicit === "boolean" ? { explicit: x.explicit } : {}),
         }))
     : undefined;
 
@@ -1430,6 +1398,7 @@ function parseRawUiLayoutAuditSnapshot(raw: unknown): RawUiLayoutAuditSnapshot |
           overlapPx: num(x.overlapPx),
           isControl: Boolean(x.isControl ?? true),
           explicitHud: Boolean(x.explicitHud),
+          ...(typeof x.explicitControl === "boolean" ? { explicitControl: x.explicitControl } : {}),
         }))
     : undefined;
 
@@ -1470,8 +1439,8 @@ function parseRawUiLayoutAuditSnapshot(raw: unknown): RawUiLayoutAuditSnapshot |
     ? {
         width: Math.round(num(vvRaw.width)),
         height: Math.round(num(vvRaw.height)),
-        offsetLeft: Math.round(Number(vvRaw.offsetLeft) || 0),
-        offsetTop: Math.round(Number(vvRaw.offsetTop) || 0),
+        offsetLeft: roundInt(vvRaw.offsetLeft as number),
+        offsetTop: roundInt(vvRaw.offsetTop as number),
         scale: typeof vvRaw.scale === "number" && Number.isFinite(vvRaw.scale) && vvRaw.scale > 0 ? vvRaw.scale : 1,
       }
     : undefined;
@@ -1491,21 +1460,23 @@ function parseRawUiLayoutAuditSnapshot(raw: unknown): RawUiLayoutAuditSnapshot |
       : {}),
     scrollWidth: Math.round(num(r.scrollWidth)),
     horizontalOverflowPx: Math.round(num(r.horizontalOverflowPx)),
+    ...(typeof r.horizontalOverflowConfirmed === "boolean" ? { horizontalOverflowConfirmed: r.horizontalOverflowConfirmed } : {}),
+    ...(typeof r.phase === "string" ? { phase: normalizePhase(r.phase) } : {}),
+    ...(typeof r.tick === "number" && Number.isSafeInteger(r.tick) && r.tick >= 0 ? { tick: r.tick } : {}),
     ...(visualViewport ? { visualViewport } : {}),
     ...(safeAreaInsets ? { safeAreaInsets } : {}),
     ...(safeAreaSource ? { safeAreaSource } : {}),
     ...(safeRectCss ? { safeRectCss } : {}),
-    ...(r.viewportFit === null || typeof r.viewportFit === "string" ? { viewportFit: r.viewportFit } : {}),
+    ...(r.viewportFit === "auto" || r.viewportFit === "cover" || r.viewportFit === "contain" ? { viewportFit: r.viewportFit } : {}),
     ...(typeof r.fontsReady === "boolean" ? { fontsReady: r.fontsReady } : {}),
     ...(typeof r.elementsFromPointAvailable === "boolean"
       ? { elementsFromPointAvailable: r.elementsFromPointAvailable }
       : {}),
+    ...(typeof r.hitSampledControlCount === "number" ? { hitSampledControlCount: num(r.hitSampledControlCount) } : {}),
     ...(typeof r.hasExplicitAuditMarkers === "boolean"
       ? { hasExplicitAuditMarkers: r.hasExplicitAuditMarkers }
       : {}),
-    ...(typeof r.safeAreaOptInRequired === "boolean"
-      ? { safeAreaOptInRequired: r.safeAreaOptInRequired }
-      : {}),
+    ...(r.expectsCanvasMotion === true ? { expectsCanvasMotion: true } : {}),
     undersizedTouchButtons,
     ...(sub44TouchButtons ? { sub44TouchButtons } : {}),
     clippedHudElements,
@@ -1530,19 +1501,31 @@ export function parseUiLayoutAuditReport(
   if (options && Object.keys(options).length > 0) {
     return evaluateUiLayoutAudit(raw, options);
   }
-  const parsed = parseRawUiLayoutAuditSnapshot(raw);
-  if (!parsed) return undefined;
   const r = raw as Record<string, unknown>;
-  // If already evaluated with findings/dimensions, preserve them cleanly while sanitizing.
-  if (Array.isArray(r.findings) || r.dimensions) {
-    return evaluateUiLayoutAudit(raw, {
-      ...(r.viewport === "desktop" || r.viewport === "mobile" ? { viewport: r.viewport } : {}),
-      ...(typeof r.phase === "string" ? { phase: r.phase } : {}),
-      ...(typeof r.tick === "number" ? { tick: r.tick } : {}),
-      ...(typeof r.artifactDigestHex === "string" ? { artifactDigestHex: r.artifactDigestHex } : {}),
-    });
-  }
-  return evaluateUiLayoutAudit(parsed);
+  const evaluated = evaluateUiLayoutAudit(raw, {
+    ...(r.viewport === "desktop" || r.viewport === "mobile" ? { viewport: r.viewport } : {}),
+    ...(typeof r.artifactDigestHex === "string" ? { artifactDigestHex: r.artifactDigestHex } : {}),
+  });
+  const dimensions = UiLayoutAuditDimensionsSchema.safeParse(r.dimensions);
+  if (!evaluated || !dimensions.success || !Array.isArray(r.findings)) return evaluated;
+  const findings = r.findings.slice(0, 256).flatMap(item => sanitizeUiLayoutIssue(item) ?? []);
+  const canvas = r.canvasCredibility as Partial<CanvasCredibilityReport> | undefined;
+  const canvasCredibility = {
+    status: dimensions.data.canvasCredibility,
+    sampleCount: Math.max(0, roundInt(canvas?.sampleCount ?? 0)),
+    playingSampleCount: Math.max(0, roundInt(canvas?.playingSampleCount ?? 0)),
+    maxConsecutiveNearBlack: Math.max(0, roundInt(canvas?.maxConsecutiveNearBlack ?? 0)),
+    maxConsecutiveOverexposed: Math.max(0, roundInt(canvas?.maxConsecutiveOverexposed ?? 0)),
+  };
+  return {
+    ...evaluated,
+    dimensions: dimensions.data,
+    canvasCredibility,
+    findings,
+    fixHints: rankAndCapUiLayoutFixHints(findings),
+    passed: r.passed === true && !Object.values(dimensions.data).includes("failed") &&
+      !findings.some(f => f.severity === "blocking"),
+  };
 }
 
 /**
@@ -1557,6 +1540,7 @@ export const IN_PAGE_SAMPLE_PURE_CANVAS_FN = String.raw`(() => {
     const canvases = doc.querySelectorAll("canvas");
     let target = null;
     let bestArea = 0;
+    let secondArea = 0;
     const vw = typeof innerWidth === "number" ? innerWidth : 0;
     const vh = typeof innerHeight === "number" ? innerHeight : 0;
     for (let i = 0; i < canvases.length; i++) {
@@ -1568,9 +1552,13 @@ export const IN_PAGE_SAMPLE_PURE_CANVAS_FN = String.raw`(() => {
       const visW = vw > 0 ? Math.max(0, Math.min(rect.right, vw) - Math.max(rect.left, 0)) : rect.width;
       const visH = vh > 0 ? Math.max(0, Math.min(rect.bottom, vh) - Math.max(rect.top, 0)) : rect.height;
       const area = visW * visH;
-      if (area > bestArea) { bestArea = area; target = c; }
+      if (area > bestArea) { secondArea = bestArea; bestArea = area; target = c; }
+      else secondArea = Math.max(secondArea, area);
     }
-    if (!target) return null;
+    if (!target || bestArea < vw * vh * 0.1 || secondArea >= bestArea * 0.5 ||
+        globalThis.__pmCanReadCanvasForAudit?.(target) !== true) return null;
+    const style = getComputedStyle(target);
+    if (style.filter !== "none" || style.mixBlendMode !== "normal") return null;
     const cols = 64;
     const rows = 36;
     const off = doc.createElement("canvas");
@@ -1591,6 +1579,7 @@ export const IN_PAGE_SAMPLE_PURE_CANVAS_FN = String.raw`(() => {
     const bins = new Set();
     let sampledPixels = cols * rows;
     let opaquePixels = 0;
+    let fullyOpaquePixels = 0;
     let sumLuma = 0;
     let nearBlackCount = 0;
     let clippedWhiteCount = 0;
@@ -1598,6 +1587,7 @@ export const IN_PAGE_SAMPLE_PURE_CANVAS_FN = String.raw`(() => {
       const base = i * 4;
       const a = data[base + 3];
       if (a < 16) continue;
+      if (a >= 240) fullyOpaquePixels += 1;
       opaqueMask[i] = 1;
       opaquePixels += 1;
       const r = data[base], g = data[base + 1], b = data[base + 2];
@@ -1609,7 +1599,7 @@ export const IN_PAGE_SAMPLE_PURE_CANVAS_FN = String.raw`(() => {
       if (r >= 248 && g >= 248 && b >= 248) clippedWhiteCount += 1;
       bins.add(((r >> 4) << 8) | ((g >> 4) << 4) | (b >> 4));
     }
-    const opaqueRatio = sampledPixels > 0 ? opaquePixels / sampledPixels : 0;
+    const opaqueRatio = sampledPixels > 0 ? fullyOpaquePixels / sampledPixels : 0;
     let edgePairs = 0;
     let edgeHits = 0;
     for (let y = 0; y < rows; y++) {
@@ -1626,7 +1616,7 @@ export const IN_PAGE_SAMPLE_PURE_CANVAS_FN = String.raw`(() => {
             Math.abs(data[b1 + 1] - data[b2 + 1]),
             Math.abs(data[b1 + 2] - data[b2 + 2]),
           );
-          if (dL >= 0.06 || maxCh >= 24) edgeHits += 1;
+          if (dL >= 0.03 || maxCh >= 8) edgeHits += 1;
         };
         if (x + 1 < cols) check(cell + 1);
         if (y + 1 < rows) check(cell + cols);
@@ -1646,12 +1636,38 @@ export const IN_PAGE_SAMPLE_PURE_CANVAS_FN = String.raw`(() => {
     const q = (p) => lumas.length > 0 ? lumas[Math.min(lumas.length - 1, Math.floor((lumas.length - 1) * p))] : 0;
     const p10 = q(0.1), p50 = q(0.5), p90 = q(0.9), p99 = q(0.99);
     const dynamicRange = Math.max(p99 - p10, q(0.995) - q(0.01));
+    const darkCandidate = nearBlackCount >= opaquePixels * ${UI_LAYOUT_AUDIT_DEFAULTS.nearBlackRatioThreshold};
+    const brightCandidate = clippedWhiteCount >= opaquePixels * ${UI_LAYOUT_AUDIT_DEFAULTS.overexposedClippedWhiteThreshold};
+    let sparseDetailVerified = false;
+    if (opaqueRatio >= 0.95 && edgeHits === 0 && (darkCandidate || brightCandidate)) {
+      const w = target.width, h = target.height;
+      if (w * h > 4_194_304) return null;
+      off.width = w;
+      off.height = h;
+      ctx.drawImage(target, 0, 0);
+      const nativePixels = ctx.getImageData(0, 0, w, h).data;
+      const center = ((rows >> 1) * cols + (cols >> 1)) * 4;
+      sparseDetailVerified = (${hasSparseCanvasDetail.toString()})({ width: w, channels: 4, pixels: nativePixels },
+        { minX: 0, minY: 0, maxX: w - 1, maxY: h - 1 }, [data[center], data[center + 1], data[center + 2]], darkCandidate);
+    }
+    let signature = 2166136261;
+    for (const channel of data) signature = Math.imul(signature ^ channel, 16777619);
+    let pixelSignature = (signature >>> 0).toString(16).padStart(8, "0");
+    if (doc.documentElement?.getAttribute("data-pm-canvas-audit") === "responsive" ||
+        doc.body?.getAttribute("data-pm-canvas-audit") === "responsive") {
+      const rendered = target.toDataURL("image/png");
+      signature = 2166136261;
+      for (let i = 0; i < rendered.length; i++) signature = Math.imul(signature ^ rendered.charCodeAt(i), 16777619);
+      pixelSignature += (signature >>> 0).toString(16).padStart(8, "0");
+    }
     return {
       __pmPureCanvasSample: true,
       readable: opaqueRatio >= 0.05,
       source: "canvas-readback",
-      phase: snap && typeof snap.phase === "string" ? snap.phase : "playing",
+      phase: snap && typeof snap.phase === "string" ? snap.phase : "unknown",
       tick: snap && Number.isSafeInteger(snap.tick) ? snap.tick : undefined,
+      seed: snap?.seed,
+      sceneId: snap?.sceneId,
       rectCss: [Math.round(rect.left), Math.round(rect.top), Math.round(rect.width), Math.round(rect.height)],
       sampledPixels,
       opaqueRatio: Number(opaqueRatio.toFixed(4)),
@@ -1665,6 +1681,8 @@ export const IN_PAGE_SAMPLE_PURE_CANVAS_FN = String.raw`(() => {
       clippedWhiteRatio: Number((opaquePixels > 0 ? clippedWhiteCount / opaquePixels : 0).toFixed(4)),
       distinctColorBins: bins.size,
       edgeDensity: Number((edgePairs > 0 ? edgeHits / edgePairs : 0).toFixed(4)),
+      sparseDetailVerified,
+      pixelSignature,
       rgbGrid,
     };
   } catch {
@@ -1676,7 +1694,7 @@ export const IN_PAGE_SAMPLE_PURE_CANVAS_FN = String.raw`(() => {
  * Browser-evaluated DOM layout, hit-occlusion (`elementsFromPoint`), offscreen HUD/control,
  * mobile touch-target, and safe-area collector for all viewports (Desktop 1280x720 + Mobile 390x844).
  */
-export const IN_PAGE_RUN_UI_LAYOUT_AUDIT_FN = String.raw`(() => {
+const IN_PAGE_COLLECT_UI_LAYOUT_FN = String.raw`((testInsets) => {
   const empty = () => ({
     probeDetected: false,
     clientWidth: 0,
@@ -1716,9 +1734,7 @@ export const IN_PAGE_RUN_UI_LAYOUT_AUDIT_FN = String.raw`(() => {
     );
     const horizontalOverflowPx = clientWidth > 0 ? Math.max(0, scrollWidth - clientWidth) : 0;
     const issues = [];
-    if (clientWidth > 0 && horizontalOverflowPx > 1) {
-      issues.push("Horizontal viewport overflow: scrollWidth=" + scrollWidth + " > clientWidth=" + clientWidth);
-    }
+    let horizontalOverflowConfirmed = false;
 
     const styleOf = typeof getComputedStyle === "function" ? getComputedStyle : null;
     const getAttr = (el, name) => (el && typeof el.getAttribute === "function" ? el.getAttribute(name) : null);
@@ -1746,9 +1762,9 @@ export const IN_PAGE_RUN_UI_LAYOUT_AUDIT_FN = String.raw`(() => {
         probe = doc.createElement("div");
         probe.setAttribute("data-pm-audit-probe", "1");
         probe.style.cssText =
-          "position:fixed;left:0;top:0;width:0;height:0;visibility:hidden;pointer-events:none;" +
-          "padding-top:env(safe-area-inset-top,0px);padding-right:env(safe-area-inset-right,0px);" +
-          "padding-bottom:env(safe-area-inset-bottom,0px);padding-left:env(safe-area-inset-left,0px);";
+          "all:initial!important;position:fixed!important;top:0!important;left:0!important;visibility:hidden!important;" +
+          "padding-top:env(safe-area-inset-top,0px)!important;padding-right:env(safe-area-inset-right,0px)!important;" +
+          "padding-bottom:env(safe-area-inset-bottom,0px)!important;padding-left:env(safe-area-inset-left,0px)!important;";
         body.appendChild(probe);
         const pst = styleOf(probe);
         if (pst) {
@@ -1763,26 +1779,10 @@ export const IN_PAGE_RUN_UI_LAYOUT_AUDIT_FN = String.raw`(() => {
       }
     }
 
-    const injectedInsets = { top: 0, right: 0, bottom: 0, left: 0 };
-    try {
-      const g = typeof globalThis !== "undefined" ? globalThis : null;
-      const testInsets = g && g.__pmTestSafeAreaInsets;
-      if (testInsets && typeof testInsets === "object") {
-        injectedInsets.top = parsePx(testInsets.top);
-        injectedInsets.right = parsePx(testInsets.right);
-        injectedInsets.bottom = parsePx(testInsets.bottom);
-        injectedInsets.left = parsePx(testInsets.left);
-      }
-      if (styleOf && docEl) {
-        const rootSt = styleOf(docEl);
-        if (rootSt && typeof rootSt.getPropertyValue === "function") {
-          injectedInsets.top = Math.max(injectedInsets.top, parsePx(rootSt.getPropertyValue("--pm-safe-area-inset-top")));
-          injectedInsets.right = Math.max(injectedInsets.right, parsePx(rootSt.getPropertyValue("--pm-safe-area-inset-right")));
-          injectedInsets.bottom = Math.max(injectedInsets.bottom, parsePx(rootSt.getPropertyValue("--pm-safe-area-inset-bottom")));
-          injectedInsets.left = Math.max(injectedInsets.left, parsePx(rootSt.getPropertyValue("--pm-safe-area-inset-left")));
-        }
-      }
-    } catch {}
+    const injectedInsets = {
+      top: parsePx(testInsets?.top), right: parsePx(testInsets?.right),
+      bottom: parsePx(testInsets?.bottom), left: parsePx(testInsets?.left),
+    };
 
     const hasInjected = injectedInsets.top > 0 || injectedInsets.right > 0 || injectedInsets.bottom > 0 || injectedInsets.left > 0;
     const hasEnv = envInsets.top > 0 || envInsets.right > 0 || envInsets.bottom > 0 || envInsets.left > 0;
@@ -1804,22 +1804,51 @@ export const IN_PAGE_RUN_UI_LAYOUT_AUDIT_FN = String.raw`(() => {
       Math.max(0, Math.round(safeBottom - safeTop)),
     ];
 
-    const safeAreaOptInRequired = Boolean(
-      (docEl && getAttr(docEl, "data-pm-safe-area") === "required") ||
-      (body && getAttr(body, "data-pm-safe-area") === "required"),
-    );
+    const expectsCanvasMotion = getAttr(docEl, "data-pm-canvas-audit") === "responsive" ||
+      getAttr(body, "data-pm-canvas-audit") === "responsive";
     const fontsReady = Boolean(!doc.fonts || doc.fonts.status === "loaded");
 
-    const isElementVisible = (el) => {
+    const fullyOutside = rect => rect.right <= vpLeft + 1 || rect.left >= vpRight - 1 ||
+      rect.bottom <= vpTop + 1 || rect.top >= vpBottom - 1;
+    const clippingOverflow = value => value === "clip" || value === "hidden";
+    const collapsedPanelIds = new Set();
+    for (const toggle of [...doc.querySelectorAll('[aria-expanded="false"][aria-controls]')].slice(0, 128)) {
+      if (getAttr(toggle, "aria-expanded") !== "false") continue;
+      for (const id of String(getAttr(toggle, "aria-controls") || "").split(/\s+/)) {
+        if (id) collapsedPanelIds.add(id);
+      }
+    }
+
+    const cachedStyles = new WeakMap();
+    const computed = el => {
+      if (!styleOf) return null;
+      if (!cachedStyles.has(el)) cachedStyles.set(el, styleOf(el));
+      return cachedStyles.get(el);
+    };
+
+    const isElementVisible = (el, forHitTest = false) => {
+      const ownStyle = computed(el);
+      if (ownStyle?.visibility === "hidden" || ownStyle?.visibility === "collapse") return false;
       let cur = el;
-      while (cur && cur !== docEl) {
+      while (cur) {
         if (cur.hidden === true || cur.inert === true) return false;
-        if (String(getAttr(cur, "aria-hidden") || "").toLowerCase() === "true") return false;
-        const st = styleOf ? styleOf(cur) : null;
+        if (!forHitTest && String(getAttr(cur, "aria-hidden") || "").toLowerCase() === "true") return false;
+        const tag = String(cur.tagName || "").toUpperCase();
+        if (tag === "DIALOG" && !hasAttr(cur, "open")) return false;
+        const st = computed(cur);
         if (st) {
-          const op = st.opacity === "" || st.opacity === undefined || st.opacity === null ? 1 : Number(st.opacity);
-          if (st.display === "none" || st.visibility === "hidden" || st.visibility === "collapse" || (Number.isFinite(op) && op <= 0.05)) {
+          if (st.display === "none" || st.contentVisibility === "hidden" ||
+              (st.opacity && Number(st.opacity) <= 0.05)) {
             return false;
+          }
+          const drawer = /(?:^|[-_\s])drawer(?:$|[-_\s])/i.test(String(cur.id || "") + " " + String(cur.className || ""));
+          const closed = collapsedPanelIds.has(cur.id) || getAttr(cur, "data-state") === "closed" || getAttr(cur, "data-open") === "false" ||
+            (drawer && st.position === "fixed" && st.pointerEvents === "none" && st.transform && st.transform !== "none");
+          const clipsX = clippingOverflow(st.overflowX), clipsY = clippingOverflow(st.overflowY);
+          if (closed || clipsX || clipsY) {
+            const r = cur.getBoundingClientRect?.();
+            const escapesClip = ownStyle?.position === "fixed" && (!st.transform || st.transform === "none");
+            if (r && ((closed && fullyOutside(r)) || (!escapesClip && ((clipsX && r.width < 1) || (clipsY && r.height < 1))))) return false;
           }
         }
         cur = cur.parentElement;
@@ -1828,7 +1857,7 @@ export const IN_PAGE_RUN_UI_LAYOUT_AUDIT_FN = String.raw`(() => {
     };
 
     const isPointerEventsNone = (el) => {
-      const st = styleOf ? styleOf(el) : null;
+      const st = computed(el);
       return Boolean(st && st.pointerEvents === "none");
     };
 
@@ -1839,23 +1868,26 @@ export const IN_PAGE_RUN_UI_LAYOUT_AUDIT_FN = String.raw`(() => {
       return Boolean(m && Number(m[1]) <= 0.02);
     };
 
-    const isDecorativeOrTransparent = (el, st) => {
+    const isDecorative = (el) => {
       let cur = el;
       while (cur && cur !== docEl) {
         if (String(getAttr(cur, "data-pm-decorative") || "").toLowerCase() === "true") return true;
-        if (String(getAttr(cur, "aria-hidden") || "").toLowerCase() === "true") return true;
         cur = cur.parentElement;
       }
-      if (!st) return false;
-      const peNone = st.pointerEvents === "none";
+      return false;
+    };
+    const hasOwnText = el => Array.from(el.childNodes || []).some(n =>
+      n?.nodeType === 3 && String(n.textContent || "").trim());
+    const isTransparentWrapper = (el, st) => {
+      if (!st || !/^(?:DIV|SPAN|SECTION|ASIDE|MAIN|HEADER|FOOTER)$/i.test(el.tagName || "") ||
+          hasAttr(el, "role") || hasAttr(el, "tabindex") || hasAttr(el, "data-pm-control") || hasOwnText(el)) return false;
       const noBg = isTransparentColor(st.backgroundColor) && (!st.backgroundImage || st.backgroundImage === "none");
-      const noBorder =
-        parsePx(st.borderTopWidth) === 0 &&
-        parsePx(st.borderRightWidth) === 0 &&
-        parsePx(st.borderBottomWidth) === 0 &&
-        parsePx(st.borderLeftWidth) === 0;
-      const hasText = String(el.textContent || "").trim().length > 0;
-      return peNone && noBg && noBorder && !hasText;
+      if (!noBg || (st.boxShadow && st.boxShadow !== "none") || (st.backdropFilter && st.backdropFilter !== "none") ||
+          [st.borderTopWidth, st.borderRightWidth, st.borderBottomWidth, st.borderLeftWidth].some(v => Number.parseFloat(v) > 0)) return false;
+      return ["::before", "::after"].every(pseudo => {
+        const content = styleOf?.(el, pseudo)?.content;
+        return !content || content === "none" || content === "normal";
+      });
     };
 
     const closestModal = (el) => {
@@ -1877,19 +1909,16 @@ export const IN_PAGE_RUN_UI_LAYOUT_AUDIT_FN = String.raw`(() => {
       let cur = el;
       while (cur && cur !== docEl) {
         const g = getAttr(cur, "data-pm-group");
-        if (g && String(g).trim()) return String(g).trim().slice(0, 48);
+        if (g && String(g).trim()) return String(g).trim();
         cur = cur.parentElement;
       }
       return "";
     };
 
-    const sanitizeId = (raw) =>
-      String(raw || "")
-        .replace(/[\u0000-\u001F\u007F-\u009F]/g, " ")
-        .replace(/[^A-Za-z0-9_#.:/\-\s]/g, " ")
-        .replace(/\s+/g, " ")
-        .trim()
-        .slice(0, 48);
+    const sanitizeId = raw => {
+      const value = typeof raw === "string" ? raw.slice(0, 48) : "";
+      return /^[A-Za-z0-9_#.:/\-]+$/.test(value) ? value : "";
+    };
 
     const labelOf = (el) => {
       const id = el.id ? "#" + el.id : "";
@@ -1918,11 +1947,10 @@ export const IN_PAGE_RUN_UI_LAYOUT_AUDIT_FN = String.raw`(() => {
     };
 
     const isTouchControl = (el, st) => {
-      const pmControl = String(getAttr(el, "data-pm-control") || "").toLowerCase();
-      if (pmControl === "touch" || hasAttr(el, "data-touch")) return true;
+      if (hasAttr(el, "data-pm-control") || hasAttr(el, "data-touch")) return true;
       const tag = String(el.tagName || "").toUpperCase();
       const role = String(getAttr(el, "role") || "").toLowerCase();
-      const interactive = tag === "BUTTON" || tag === "A" || tag === "INPUT" || role === "button" || hasAttr(el, "data-pm-control");
+      const interactive = tag === "BUTTON" || tag === "A" || tag === "INPUT" || role === "button";
       if (!interactive) return false;
       const id = String(el.id || "").toLowerCase();
       const cls = typeof el.className === "string" ? el.className.toLowerCase() : "";
@@ -1931,7 +1959,6 @@ export const IN_PAGE_RUN_UI_LAYOUT_AUDIT_FN = String.raw`(() => {
         hasAttr(el, "data-touch") ||
         hasAttr(el, "data-control") ||
         hasAttr(el, "data-pm-action") ||
-        hasAttr(el, "data-pm-control") ||
         hasAttr(el, "data-dir") ||
         hasAttr(el, "data-direction");
       if (id.startsWith("touch-") || hasTouchAttr || /\b(touch-btn|touch_btn|dpad|joystick|virtual-pad)\b/.test(cls)) {
@@ -1979,12 +2006,13 @@ export const IN_PAGE_RUN_UI_LAYOUT_AUDIT_FN = String.raw`(() => {
       if (!isElementVisible(el)) continue;
       const rect = el.getBoundingClientRect();
       if (!rect || !(rect.width >= 1) || !(rect.height >= 1)) continue;
-      const st = styleOf ? styleOf(el) : null;
+      const st = computed(el);
       if (isSrOnly(rect, st)) continue;
 
-      const explicitControl = hasAttr(el, "data-pm-control") || hasAttr(el, "data-pm-action");
+      // data-pm-action predates the required-control audit. Keep its legacy touch floor.
+      const explicitControl = hasAttr(el, "data-pm-control");
       const explicitHud = hasAttr(el, "data-pm-hud") || hasAttr(el, "data-pm-required");
-      if (explicitControl || explicitHud || hasAttr(el, "data-pm-group")) {
+      if (explicitControl || explicitHud) {
         hasExplicitAuditMarkers = true;
       }
 
@@ -1992,27 +2020,29 @@ export const IN_PAGE_RUN_UI_LAYOUT_AUDIT_FN = String.raw`(() => {
       const target = targetKeyOf(el);
       const group = groupOf(el);
       const rectCss = toRectCss(rect);
-      const touch = isTouchControl(el, st);
-      const isButtonLike = tag === "BUTTON" || tag === "A" || tag === "INPUT" || String(getAttr(el, "role") || "").toLowerCase() === "button";
-      const isControl = touch || isButtonLike || explicitControl;
-      const decorative = isDecorativeOrTransparent(el, st);
+      if (isDecorative(el)) continue;
+      const active = !el.disabled && getAttr(el, "aria-disabled") !== "true" && !isPointerEventsNone(el);
+      const touch = active && isTouchControl(el, st);
+      const isButtonLike = tag === "BUTTON" || (tag === "A" && hasAttr(el, "href")) ||
+        ["INPUT", "SELECT", "TEXTAREA"].includes(tag) || String(getAttr(el, "role") || "").toLowerCase() === "button";
+      const isControl = active && (touch || isButtonLike || explicitControl);
 
       if (touch) {
         if (rect.width < 35.5 || rect.height < 35.5) {
           undersizedTouchButtons.push({
             label,
             target,
-            width: Number(rect.width.toFixed(1)),
-            height: Number(rect.height.toFixed(1)),
+            width: rect.width,
+            height: rect.height,
             rectCss,
             explicitControl,
           });
-        } else if (rect.width < 43.5 || rect.height < 43.5) {
+        } else if (rect.width < 43.99 || rect.height < 43.99) {
           sub44TouchButtons.push({
             label,
             target,
-            width: Number(rect.width.toFixed(1)),
-            height: Number(rect.height.toFixed(1)),
+            width: rect.width,
+            height: rect.height,
             rectCss,
             explicitControl,
           });
@@ -2022,14 +2052,13 @@ export const IN_PAGE_RUN_UI_LAYOUT_AUDIT_FN = String.raw`(() => {
         controlRects.push({ el, rect, rectCss, label, target, group, isTouch: false, isControl: true, explicitControl, explicitHud });
       }
 
-      const hasDirectText = Array.from(el.childNodes || []).some((n) => n && n.nodeType === 3 && String(n.textContent || "").trim().length > 0);
+      const hasDirectText = hasOwnText(el);
       const isTextLeaf = (!el.children || el.children.length === 0) && String(el.textContent || "").trim().length > 0;
       const hasText = hasDirectText || isTextLeaf;
-      const isHudCandidate = explicitHud || (hasText && !decorative && rect.width >= 2 && rect.height >= 2);
+      const isHudCandidate = explicitHud || (hasText && rect.width >= 2 && rect.height >= 2);
       const isFullScreenBox = vpWidth > 0 && vpHeight > 0 && rect.width >= vpWidth * 0.9 && rect.height >= vpHeight * 0.9;
 
-      // Blind Spot 1: Check ALL visible controls & HUD labels even when completely offscreen!
-      if ((isControl || isHudCandidate) && !decorative && !isFullScreenBox && vpWidth > 0 && vpHeight > 0) {
+      if ((isControl || isHudCandidate) && (!isFullScreenBox || explicitControl || explicitHud) && vpWidth > 0 && vpHeight > 0) {
         const right = rect.left + rect.width;
         const bottom = rect.top + rect.height;
         const completelyOffscreen = right <= vpLeft + 1 || rect.left >= vpRight - 1 || bottom <= vpTop + 1 || rect.top >= vpBottom - 1;
@@ -2037,19 +2066,24 @@ export const IN_PAGE_RUN_UI_LAYOUT_AUDIT_FN = String.raw`(() => {
 
         if (completelyOffscreen || partiallyOffscreen) {
           const reason = completelyOffscreen ? "completely outside viewport" : "extends outside viewport";
+          const explicit = explicitControl || explicitHud || (hasText && !completelyOffscreen);
           if (!seenOffscreen.has(target)) {
             seenOffscreen.add(target);
-            offscreenElements.push({ target, label, rectCss, reason, completelyOffscreen });
+            offscreenElements.push({ target, label, rectCss, reason, completelyOffscreen, explicit });
           }
-          clippedHudElements.push({ label, target, rectCss, reason, kind: "offscreen" });
+          horizontalOverflowConfirmed ||= right > clientWidth + 1 && (explicit || (touch && !completelyOffscreen));
+          clippedHudElements.push({ label, target, rectCss, reason, kind: "offscreen", explicit, completelyOffscreen });
         } else {
           // Check ancestor overflow clipping
           let anc = el.parentElement;
           let ancestorClipped = false;
           while (anc && anc !== docEl && anc !== body) {
-            const ast = styleOf ? styleOf(anc) : null;
+            const ast = computed(anc);
             if (ast && (ast.overflowX === "hidden" || ast.overflowX === "clip" || ast.overflowY === "hidden" || ast.overflowY === "clip")) {
-              const ar = typeof anc.getBoundingClientRect === "function" ? anc.getBoundingClientRect() : null;
+              // A fixed HUD escapes clipping by an ancestor unless it establishes a containing block.
+              const fixed = st?.position === "fixed";
+              const ar = !fixed || (ast.transform && ast.transform !== "none")
+                ? anc.getBoundingClientRect?.() : null;
               if (ar && ar.width >= 2 && ar.height >= 2) {
                 const arRight = ar.left + ar.width;
                 const arBottom = ar.top + ar.height;
@@ -2057,7 +2091,7 @@ export const IN_PAGE_RUN_UI_LAYOUT_AUDIT_FN = String.raw`(() => {
                 const clipY = (ast.overflowY === "hidden" || ast.overflowY === "clip") && (rect.top < ar.top - 2 || bottom > arBottom + 2);
                 if (clipX || clipY) {
                   ancestorClipped = true;
-                  clippedHudElements.push({ label, target, rectCss, reason: "clipped by ancestor overflow", kind: "ancestor" });
+                  clippedHudElements.push({ label, target, rectCss, reason: "clipped by ancestor overflow", kind: "ancestor", explicit: explicitControl || explicitHud });
                   break;
                 }
               }
@@ -2078,18 +2112,18 @@ export const IN_PAGE_RUN_UI_LAYOUT_AUDIT_FN = String.raw`(() => {
             }
           }
 
-          // Blind Spot 3: Safe-area inset check against env + test-injected insets
+          // Safe-area checks use the same visible-target rectangles as clipping.
           if (safeAreaInsets.top > 0 && rect.top < safeTop - 1) {
-            safeAreaViolations.push({ target, rectCss, edge: "top", overlapPx: Math.round(safeTop - rect.top), isControl, explicitHud });
+            safeAreaViolations.push({ target, rectCss, edge: "top", overlapPx: Math.round(safeTop - rect.top), isControl, explicitControl, explicitHud });
           }
           if (safeAreaInsets.bottom > 0 && bottom > safeBottom + 1) {
-            safeAreaViolations.push({ target, rectCss, edge: "bottom", overlapPx: Math.round(bottom - safeBottom), isControl, explicitHud });
+            safeAreaViolations.push({ target, rectCss, edge: "bottom", overlapPx: Math.round(bottom - safeBottom), isControl, explicitControl, explicitHud });
           }
           if (safeAreaInsets.left > 0 && rect.left < safeLeft - 1) {
-            safeAreaViolations.push({ target, rectCss, edge: "left", overlapPx: Math.round(safeLeft - rect.left), isControl, explicitHud });
+            safeAreaViolations.push({ target, rectCss, edge: "left", overlapPx: Math.round(safeLeft - rect.left), isControl, explicitControl, explicitHud });
           }
           if (safeAreaInsets.right > 0 && right > safeRight + 1) {
-            safeAreaViolations.push({ target, rectCss, edge: "right", overlapPx: Math.round(right - safeRight), isControl, explicitHud });
+            safeAreaViolations.push({ target, rectCss, edge: "right", overlapPx: Math.round(right - safeRight), isControl, explicitControl, explicitHud });
           }
         }
       }
@@ -2128,15 +2162,15 @@ export const IN_PAGE_RUN_UI_LAYOUT_AUDIT_FN = String.raw`(() => {
             const reason = completelyOff ? "completely outside viewport" : "extends outside viewport";
             if (!seenOffscreen.has(target)) {
               seenOffscreen.add(target);
-              offscreenElements.push({ target, label: target, rectCss, reason, completelyOffscreen: completelyOff });
+              offscreenElements.push({ target, label: target, rectCss, reason, completelyOffscreen: completelyOff, explicit: true });
             }
-            clippedHudElements.push({ label: target, target, rectCss, reason, kind: "offscreen" });
+            clippedHudElements.push({ label: target, target, rectCss, reason, kind: "offscreen", explicit: true, completelyOffscreen: completelyOff });
           } else {
             if (isTouch) {
               if (width < 35.5 || height < 35.5) {
-                undersizedTouchButtons.push({ label: target, target, width: Number(width.toFixed(1)), height: Number(height.toFixed(1)), rectCss, explicitControl: true });
-              } else if (width < 43.5 || height < 43.5) {
-                sub44TouchButtons.push({ label: target, target, width: Number(width.toFixed(1)), height: Number(height.toFixed(1)), rectCss, explicitControl: true });
+                undersizedTouchButtons.push({ label: target, target, width, height, rectCss, explicitControl: true });
+              } else if (width < 43.99 || height < 43.99) {
+                sub44TouchButtons.push({ label: target, target, width, height, rectCss, explicitControl: true });
               }
             }
             if (safeAreaInsets.top > 0 && top < safeTop - 1) safeAreaViolations.push({ target, rectCss, edge: "top", overlapPx: Math.round(safeTop - top), isControl, explicitHud: true });
@@ -2162,8 +2196,9 @@ export const IN_PAGE_RUN_UI_LAYOUT_AUDIT_FN = String.raw`(() => {
       }
     } catch {}
 
-    // Blind Spot 2: True Hit-Occlusion Verification via document.elementsFromPoint
+    // Use actual hit order when available. A rectangle match is diagnostic evidence only.
     const hasElementsFromPoint = typeof doc.elementsFromPoint === "function";
+    const sampledControls = new Set();
     const isRelated = (aEl, bEl) => {
       if (!aEl || !bEl) return false;
       if (aEl === bEl) return true;
@@ -2173,23 +2208,18 @@ export const IN_PAGE_RUN_UI_LAYOUT_AUDIT_FN = String.raw`(() => {
       if (!blockerEl || !targetEntry.el) return true;
       if (isRelated(blockerEl, targetEntry.el)) return true;
       const tag = String(blockerEl.tagName || "").toUpperCase();
-      if (tag === "HTML" || tag === "BODY" || tag === "CANVAS") return true;
-      if (!isElementVisible(blockerEl)) return true;
-      const bst = styleOf ? styleOf(blockerEl) : null;
+      if (tag === "HTML" || tag === "BODY") return true;
+      if (!isElementVisible(blockerEl, true)) return true;
+      const bst = computed(blockerEl);
       if (bst && bst.pointerEvents === "none") return true;
-      if (isDecorativeOrTransparent(blockerEl, bst)) return true;
+      if (isDecorative(blockerEl) || isTransparentWrapper(blockerEl, bst)) return true;
       const bGroup = groupOf(blockerEl);
       if (bGroup && targetEntry.group && bGroup === targetEntry.group) return true;
-      const blockerModal = closestModal(blockerEl);
-      if (blockerModal) {
-        const targetModal = closestModal(targetEntry.el);
-        if (blockerModal !== targetModal) return true;
-      }
       return false;
     };
 
     const overlapSeen = new Set();
-    const recordOverlap = (targetEntry, blockerLabel, blockerTarget, blockerRectCss, overlapRatio, hitConfirmed) => {
+    const recordOverlap = (targetEntry, blockerLabel, blockerTarget, blockerRectCss, overlapRatio, hitConfirmed, fullyBlocked = false) => {
       const key = targetEntry.target + "<->" + blockerTarget;
       const revKey = blockerTarget + "<->" + targetEntry.target;
       if (overlapSeen.has(key) || (!hitConfirmed && overlapSeen.has(revKey))) return;
@@ -2204,6 +2234,8 @@ export const IN_PAGE_RUN_UI_LAYOUT_AUDIT_FN = String.raw`(() => {
         overlapRatio: Number(Math.max(0, Math.min(1, overlapRatio)).toFixed(3)),
         hitConfirmed,
         isTouchTarget: targetEntry.isTouch,
+        explicitControl: targetEntry.explicitControl,
+        fullyBlocked,
       });
     };
 
@@ -2212,18 +2244,23 @@ export const IN_PAGE_RUN_UI_LAYOUT_AUDIT_FN = String.raw`(() => {
         if (px < vpLeft || px > vpRight || py < vpTop || py > vpBottom) return null;
         let stack = null;
         try { stack = doc.elementsFromPoint(px, py); } catch { return null; }
-        if (!Array.isArray(stack) || stack.length === 0) return null;
-        for (let k = 0; k < stack.length; k++) {
+        if (!Array.isArray(stack)) return null;
+        const targetIndex = stack.findIndex(node => node &&
+          (node === targetEntry.el || targetEntry.el.contains?.(node)));
+        if (targetIndex < 0) return null;
+        sampledControls.add(targetEntry.el);
+        for (let k = 0; k < targetIndex; k++) {
           const node = stack[k];
           if (!node) continue;
-          if (isRelated(node, targetEntry.el)) return null;
+          const blockerModal = closestModal(node);
+          if (blockerModal && !isPointerEventsNone(node) && isElementVisible(node, true) && blockerModal !== closestModal(targetEntry.el)) return null;
           if (isExemptBlocker(node, targetEntry)) continue;
           return node;
         }
         return null;
       };
 
-      for (let i = 0; i < controlRects.length; i++) {
+      for (let i = 0; i < Math.min(controlRects.length, 128); i++) {
         const targetEntry = controlRects[i];
         if (!targetEntry.el || seenOffscreen.has(targetEntry.target)) continue;
         if (isPointerEventsNone(targetEntry.el)) continue;
@@ -2265,22 +2302,23 @@ export const IN_PAGE_RUN_UI_LAYOUT_AUDIT_FN = String.raw`(() => {
             blockerRectCss = toRectCss(br);
             const ix = Math.max(0, Math.min(r.left + r.width, br.left + br.width) - Math.max(r.left, br.left));
             const iy = Math.max(0, Math.min(r.top + r.height, br.top + br.height) - Math.max(r.top, br.top));
-            const minArea = Math.min(r.width * r.height, br.width * br.height);
-            if (minArea > 0) overlapRatio = Math.max(overlapRatio, (ix * iy) / minArea);
+            overlapRatio = Math.max(overlapRatio, (ix * iy) / (r.width * r.height));
           }
-          recordOverlap(targetEntry, labelOf(chosen), targetKeyOf(chosen), blockerRectCss, overlapRatio, true);
+          const fullyBlocked = [...hitCounts.values()].reduce((sum, count) => sum + count, 0) === pts.length;
+          recordOverlap(targetEntry, labelOf(chosen), targetKeyOf(chosen), blockerRectCss, overlapRatio, true, fullyBlocked);
         }
       }
 
-      // Also sample multiple points inside any >15% bounding-box overlap region against sibling controls/HUD
+      // Sample the overlap region on large overlaps that missed the target's regular grid.
       const otherCandidates = [...controlRects, ...hudRects];
-      for (let i = 0; i < controlRects.length; i++) {
+      for (let i = 0; i < Math.min(controlRects.length, 128); i++) {
         const targetEntry = controlRects[i];
-        if (!targetEntry.el || seenOffscreen.has(targetEntry.target) || isPointerEventsNone(targetEntry.el)) continue;
+        if (!targetEntry.el || !(targetEntry.explicitControl || targetEntry.isTouch) ||
+            seenOffscreen.has(targetEntry.target) || isPointerEventsNone(targetEntry.el)) continue;
         const ar = targetEntry.rect;
         for (let j = 0; j < otherCandidates.length; j++) {
           const other = otherCandidates[j];
-          if (!other.el || isRelated(other.el, targetEntry.el) || isExemptBlocker(other.el, targetEntry)) continue;
+          if (!other.el) continue;
           const br = other.rect;
           const ol = Math.max(ar.left, br.left);
           const ot = Math.max(ar.top, br.top);
@@ -2289,23 +2327,16 @@ export const IN_PAGE_RUN_UI_LAYOUT_AUDIT_FN = String.raw`(() => {
           const ix = or - ol;
           const iy = ob - ot;
           if (ix < 4 || iy < 4) continue;
-          const minArea = Math.min(ar.width * ar.height, br.width * br.height);
-          const ratio = minArea > 0 ? (ix * iy) / minArea : 0;
-          if (ratio <= 0.15) continue;
+          const ratio = (ix * iy) / (ar.width * ar.height);
+          if (ratio <= 0.15 || isExemptBlocker(other.el, targetEntry)) continue;
           const ovPts = [
             [ol + ix * 0.5, ot + iy * 0.5],
             [ol + ix * 0.25, ot + iy * 0.25],
             [ol + ix * 0.75, ot + iy * 0.75],
           ];
-          let confirmedBlocker = null;
-          for (let p = 0; p < ovPts.length; p++) {
-            const hit = samplePointBlocker(ovPts[p][0], ovPts[p][1], targetEntry);
-            if (hit && (isRelated(hit, other.el) || !isExemptBlocker(hit, targetEntry))) {
-              confirmedBlocker = hit;
-              break;
-            }
-          }
-          if (confirmedBlocker) {
+          const hits = ovPts.map(([x, y]) => samplePointBlocker(x, y, targetEntry)).filter(hit => isRelated(hit, other.el));
+          if (hits.length >= 2) {
+            const confirmedBlocker = hits[0];
             const cbr = typeof confirmedBlocker.getBoundingClientRect === "function" ? confirmedBlocker.getBoundingClientRect() : br;
             recordOverlap(targetEntry, labelOf(confirmedBlocker), targetKeyOf(confirmedBlocker), toRectCss(cbr), ratio, true);
           }
@@ -2313,11 +2344,11 @@ export const IN_PAGE_RUN_UI_LAYOUT_AUDIT_FN = String.raw`(() => {
       }
     } else {
       // Fallback when document.elementsFromPoint is unavailable (e.g. minimal VM unit tests)
-      const candidates = [...controlRects];
+      const candidates = controlRects.slice(0, 128);
       for (const h of hudRects) {
         if (!candidates.some((c) => c.el && h.el && c.el === h.el)) candidates.push(h);
       }
-      for (let i = 0; i < candidates.length; i++) {
+      for (let i = 0; i < Math.min(candidates.length, 128); i++) {
         const a = candidates[i];
         for (let j = i + 1; j < candidates.length; j++) {
           const b = candidates[j];
@@ -2345,6 +2376,9 @@ export const IN_PAGE_RUN_UI_LAYOUT_AUDIT_FN = String.raw`(() => {
       }
     }
 
+    if (horizontalOverflowConfirmed && horizontalOverflowPx > 1) {
+      issues.push("Horizontal viewport overflow: scrollWidth=" + scrollWidth + " > clientWidth=" + clientWidth);
+    }
     if (undersizedTouchButtons.length > 0) {
       issues.push("Undersized touch buttons (<36px): " + undersizedTouchButtons.map((b) => b.label + "(" + b.width + "x" + b.height + ")").join(", "));
     }
@@ -2366,15 +2400,20 @@ export const IN_PAGE_RUN_UI_LAYOUT_AUDIT_FN = String.raw`(() => {
       isControl: entry.isControl,
       explicitControl: entry.explicitControl,
       explicitHud: entry.explicitHud,
-      ...(entry.group ? { group: entry.group } : {}),
+      ...(entry.group ? { group: sanitizeId(entry.group) } : {}),
     });
 
+    let snapshot;
+    try { snapshot = globalThis.__PRESSMAKE__?.getSnapshot?.(); } catch {}
     return {
       probeDetected: true,
       clientWidth,
       clientHeight,
       scrollWidth,
       horizontalOverflowPx,
+      horizontalOverflowConfirmed,
+      phase: snapshot?.phase,
+      tick: snapshot?.tick,
       visualViewport: { width: vpWidth, height: vpHeight, offsetLeft: vpLeft, offsetTop: vpTop, scale: vpScale },
       safeAreaInsets,
       safeAreaSource,
@@ -2382,14 +2421,15 @@ export const IN_PAGE_RUN_UI_LAYOUT_AUDIT_FN = String.raw`(() => {
       viewportFit,
       fontsReady,
       elementsFromPointAvailable: hasElementsFromPoint,
+      hitSampledControlCount: sampledControls.size,
       hasExplicitAuditMarkers,
-      safeAreaOptInRequired,
-      undersizedTouchButtons,
-      sub44TouchButtons,
-      clippedHudElements,
-      overlappingControls,
-      offscreenElements,
-      safeAreaViolations,
+      expectsCanvasMotion,
+      undersizedTouchButtons: undersizedTouchButtons.slice(0, 32),
+      sub44TouchButtons: sub44TouchButtons.slice(0, 32),
+      clippedHudElements: clippedHudElements.slice(0, 32),
+      overlappingControls: overlappingControls.slice(0, 32),
+      offscreenElements: offscreenElements.slice(0, 32),
+      safeAreaViolations: safeAreaViolations.slice(0, 32),
       controls: controlRects.slice(0, 48).map(toSummary),
       hudElements: hudRects.slice(0, 48).map(toSummary),
       issues,
@@ -2398,28 +2438,72 @@ export const IN_PAGE_RUN_UI_LAYOUT_AUDIT_FN = String.raw`(() => {
   } catch {
     return empty();
   }
-})()`;
+})`;
+
+export const IN_PAGE_RUN_UI_LAYOUT_AUDIT_FN = IN_PAGE_COLLECT_UI_LAYOUT_FN + "()";
 
 /**
- * Builds an in-page audit script that optionally applies test-injected safe-area insets
- * cleanly around `IN_PAGE_RUN_UI_LAYOUT_AUDIT_FN` without leaving global state behind.
+ * Passes verifier-owned test insets without reading or modifying page-authored globals.
  */
 export function buildInPageUiLayoutAuditScript(injectedSafeAreaInsets?: SafeAreaInsets): string {
   if (!injectedSafeAreaInsets || !hasAnySafeInset(normalizeSafeAreaInsets(injectedSafeAreaInsets))) {
     return IN_PAGE_RUN_UI_LAYOUT_AUDIT_FN;
   }
-  const safe = normalizeSafeAreaInsets(injectedSafeAreaInsets);
-  return `(() => {
-    const g = typeof globalThis !== "undefined" ? globalThis : null;
-    const prev = g ? g.__pmTestSafeAreaInsets : undefined;
-    try {
-      if (g) g.__pmTestSafeAreaInsets = ${JSON.stringify(safe)};
-      return ${IN_PAGE_RUN_UI_LAYOUT_AUDIT_FN};
-    } finally {
-      if (g) {
-        if (prev === undefined) delete g.__pmTestSafeAreaInsets;
-        else g.__pmTestSafeAreaInsets = prev;
+  return IN_PAGE_COLLECT_UI_LAYOUT_FN + `(${JSON.stringify(normalizeSafeAreaInsets(injectedSafeAreaInsets))})`;
+}
+
+/** Shared by the Electron and Playwright milestone drivers. Only replay passes collect gate evidence. */
+export function createReplayUiLayoutAudit(options: {
+  viewport: ViewportId;
+  artifactDigestHex: string;
+  evaluate: (script: string) => Promise<unknown>;
+  signal?: AbortSignal;
+}) {
+  const pureCanvasSamples: (CanvasCredibilitySample | null)[] = [];
+  const read = (script: string) => options.evaluate(script).catch(err => {
+    options.signal?.throwIfAborted();
+    if ((err as Error).name === "AbortError") throw err;
+    return null;
+  });
+  return {
+    async sampleCanvas(inputExercised: boolean) {
+      const sample = parsePureCanvasSample(await read(IN_PAGE_SAMPLE_PURE_CANVAS_FN));
+      pureCanvasSamples.push(sample ? { ...sample, inputExercised } : null);
+      return sample?.readable === true;
+    },
+    async finish<T extends { phase?: string; tick: number; metrics: Record<string, unknown> }>(
+      observation: T, pageErrors: string[],
+    ): Promise<T> {
+      const raw = await read(IN_PAGE_RUN_UI_LAYOUT_AUDIT_FN);
+      const report = evaluateUiLayoutAudit(raw, {
+        viewport: options.viewport,
+        artifactDigestHex: options.artifactDigestHex,
+        phase: observation.phase ?? "unknown",
+        tick: observation.tick,
+        pureCanvasSamples,
+      });
+      // The runtime supplies gameplay metrics. These names belong to verifier observations.
+      const metrics = { ...observation.metrics };
+      delete metrics.uiLayoutAudit;
+      delete metrics.uiLayoutFixHints;
+      delete metrics.uiLayoutRepairGuidance;
+      if (report?.probeDetected) {
+        metrics.uiLayoutAudit = report;
+        const hints = report.fixHints ?? [];
+        if (hints.length > 0) {
+          metrics.uiLayoutFixHints = hints;
+          metrics.uiLayoutRepairGuidance = UI_LAYOUT_REPAIR_GUARDRAIL;
+        }
+        for (const issue of hints.filter(hint => hint.severity === "blocking")) {
+          pageErrors.push(`[${options.viewport}] [UI_LAYOUT:${issue.code}] target=${issue.target}` +
+            (issue.blocker ? ` blocker=${issue.blocker}` : "") +
+            ` rect=[${issue.rectCss.join(",")}] safeRect=[${issue.safeRectCss.join(",")}] ${issue.hint}`);
+        }
+        if (!report.passed && !hints.some(hint => hint.severity === "blocking")) {
+          pageErrors.push(`[${options.viewport}] [UI_LAYOUT] UI layout audit failed`);
+        }
       }
-    }
-  })()`;
+      return { ...observation, metrics };
+    },
+  };
 }

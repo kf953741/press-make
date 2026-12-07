@@ -707,7 +707,7 @@ export function createStudioAndGodotPanelController(
       ? "桌面打包版需要另行准备 Press Make CLI。"
       : "当前需要准备 Press Make CLI。";
     dom.mcpCliPrerequisite.textContent = snippets.requiresCliInstall
-      ? `${launcherStatus}使用 Node.js 22.19+，在 Press Make 源码目录运行 pnpm install 和 pnpm build。请将 pressmake 加入 PATH，或在下方配置中用 node 和 cli/dist/index.js 的绝对路径替换 pressmake。自动试玩需要本机 Chromium，可运行 pnpm --filter @pressmake/playtest exec playwright-core install chromium 安装。`
+      ? `${launcherStatus}使用 Node.js 22.19+，在 Press Make 源码目录运行 pnpm install 和 pnpm build。请将 pressmake 加入 PATH，或在下方配置中用 node 和 cli/dist/index.js 的绝对路径替换 pressmake。自动试玩需要本机 Chromium，可运行 pnpm --filter @pressmake/playtest install:chromium 安装。`
       : "";
     dom.mcpClaudePre.textContent = snippets.claudeCliCommand;
     dom.mcpCodexPre.textContent = snippets.codexCliCommand;

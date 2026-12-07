@@ -442,6 +442,16 @@ export const IN_PAGE_INSTALL_DELIVERY_HEALTH_PROBE_FN = `(() => {
     });
   } catch {}
 
+  Object.defineProperty(globalThis, "__pmCanReadCanvasForAudit", {
+    value: (canvas) => {
+      const health = canvasHealth.get(canvas);
+      if (!health) return false;
+      if (health.kind === "2d") return true;
+      // A composited WebGL frame can already have a cleared drawing buffer.
+      return !health.lost && health.ctx.getContextAttributes?.()?.preserveDrawingBuffer === true;
+    },
+  });
+
   Object.defineProperty(globalThis, "__pmReadDeliveryHealth", {
     value: () => {
       const health = canvasHealth.get(findPrimaryCanvas());
@@ -1151,7 +1161,7 @@ export function collectInPageHealthFailures(params: {
   return { extraPageErrors, extraMissingAssets };
 }
 
-function hasSparseCanvasDetail(
+export function hasSparseCanvasDetail(
   image: { width: number; channels: number; pixels: Uint8Array },
   bounds: { minX: number; minY: number; maxX: number; maxY: number },
   background: readonly [number, number, number],

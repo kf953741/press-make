@@ -428,6 +428,13 @@ describe("Production Playwright Verification Adapter & CAS Persistent Signed Evi
       });
 
       expect(runResult.passed).toBe(true);
+      const [observed] = await browserDriver.runMilestones({ suite, milestones: suite.milestones.slice(0, 1), seed: 42 });
+      expect(observed?.metrics.uiLayoutAudit).toMatchObject({
+        viewport: "desktop", artifactDigestHex: artifact.artifactDigestHex, dimensions: { contractDeclaration: "unverified" },
+      });
+      expect(observed?.mobileObservation?.metrics.uiLayoutAudit).toMatchObject({
+        viewport: "mobile", artifactDigestHex: artifact.artifactDigestHex, dimensions: { safeArea: "unverified" },
+      });
       expect(runResult.browserEvidence).not.toBeNull();
       const evidence = runResult.browserEvidence!;
       expect(evidence.driverKind).toBe("browser_playwright");

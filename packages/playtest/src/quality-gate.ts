@@ -115,6 +115,8 @@ interface GameplayFrames {
   actionViewport?: ViewportId;
   playingTick?: number;
   actionTick?: number;
+  playingFrameIncludesDom?: boolean;
+  actionFrameIncludesDom?: boolean;
   menuPng?: Buffer;
   playingPng?: Buffer;
   actionPng?: Buffer;
@@ -702,10 +704,18 @@ export async function persistViewportQualityFrames(
       tick,
     };
   }
-  const boundRef = run.capturedFrames.action?.path ?? run.capturedFrames.playing?.path;
-  if (boundRef) {
+  if (run.uiLayoutAudit || run.runtime.uiLayoutAudit) {
     const attachRef = (list: readonly UiLayoutAuditIssue[]): UiLayoutAuditIssue[] =>
-      list.map((item) => (item.screenshotRef ? item : { ...item, screenshotRef: boundRef }));
+      list.map((item) => {
+        if (item.screenshotRef || item.tick === undefined) return item;
+        const needsDom = item.code !== "CANVAS_BLACK_OR_FROZEN" && item.code !== "CANVAS_OVEREXPOSED";
+        for (const kind of ["action", "playing"] as const) {
+          if (run.frames[`${kind}FrameIncludesDom`] !== needsDom) continue;
+          const frame = run.capturedFrames?.[kind];
+          if (frame?.tick === item.tick) return { ...item, screenshotRef: frame.path };
+        }
+        return item;
+      });
     if (run.uiLayoutFixHints?.length) {
       run.uiLayoutFixHints = attachRef(run.uiLayoutFixHints);
     }
@@ -716,7 +726,7 @@ export async function persistViewportQualityFrames(
     });
     if (run.uiLayoutAudit) run.uiLayoutAudit = bindReport(run.uiLayoutAudit);
     if (run.runtime.uiLayoutAudit) {
-      (run.runtime as { uiLayoutAudit?: UiLayoutAuditReport }).uiLayoutAudit = bindReport(run.runtime.uiLayoutAudit);
+      run.runtime = { ...run.runtime, uiLayoutAudit: bindReport(run.runtime.uiLayoutAudit) };
     }
   }
 }
@@ -1003,6 +1013,7 @@ export function assessViewportQuality(digest: string, suite: string, profile: Pl
     const a = evaluateQuality({ ...contract, artifactDigestHex: digest, suiteVersion: suite, gameplayVerified,
       frames: run?.frames.playingViewport === vp.id && run.frames.actionViewport === vp.id ? run.frames : {},
       runtime: { degraded: false, ...run?.runtime,
+        ...(run?.uiLayoutAudit ? { uiLayoutAudit: run.uiLayoutAudit } : {}),
         rendererBackend: env?.gameplayCanvasBackend ?? "unknown",
         renderMode: env?.renderMode ?? "unknown",
         gpuRenderer: env?.gpuRenderer ?? env?.gpuBackend ?? "unknown" },
@@ -1023,10 +1034,7 @@ export function assessViewportQuality(digest: string, suite: string, profile: Pl
   });
   const required = checks.filter(c => c.required);
   const score0to10 = Number((10 * required.reduce((sum,c) => sum + c.score, 0) / required.length).toFixed(2));
-  const combinedHints = rankAndCapUiLayoutFixHints([
-    ...assessments.flatMap((a) => a.uiLayoutFixHints ?? []),
-    ...runs.flatMap((r) => r.uiLayoutFixHints ?? r.uiLayoutAudit?.fixHints ?? r.runtime.uiLayoutAudit?.fixHints ?? []),
-  ], 5);
+  const combinedHints = rankAndCapUiLayoutFixHints(assessments.flatMap((a) => a.uiLayoutFixHints ?? []));
   return {
     ...worst,
     checks,
@@ -1183,20 +1191,26 @@ export async function collectViewportQuality(options: {
   const step = (ticks: number, boost: boolean) => hook + ".step?.(" + ticks + "," + JSON.stringify({ ...inputs, boost }) + ")";
   const reset = hook + ".restart?.(" + seed + ",true);";
   const waitFrame = () => evaluate("new Promise(resolve => setTimeout(resolve, 16))");
-  const pureCanvasSamples: CanvasCredibilitySample[] = [];
+  const pureCanvasSamples: (CanvasCredibilitySample | null)[] = [];
+  let canvasRun: Pick<GameSnapshot, "seed" | "sceneId"> | undefined;
   let rawUiAuditSnapshot: unknown = null;
   let uiLayoutAudit: UiLayoutAuditReport | undefined;
   let uiLayoutFixHints: UiLayoutAuditIssue[] = [];
   const pushCanvasSample = (sample: CanvasCredibilitySample | undefined) => {
-    if (!sample || !sample.readable || sample.opaqueRatio < 0.05) return;
+    if (!sample) return;
     if (pureCanvasSamples.length < 8) pureCanvasSamples.push(sample);
   };
   const samplePureCanvasDom = async (inputExercised = false) => {
     if (pureCanvasSamples.length >= 6) return;
-    const rawSample = await evaluate(IN_PAGE_SAMPLE_PURE_CANVAS_FN).catch(() => null);
+    const rawSample = await evaluate(IN_PAGE_SAMPLE_PURE_CANVAS_FN).catch(err => {
+      if (options.signal?.aborted || (err as Error).name === "AbortError") throw err;
+      return null;
+    });
     const parsed = parsePureCanvasSample(rawSample);
-    if (parsed?.readable) {
+    if (parsed) {
       pushCanvasSample({ ...parsed, inputExercised });
+    } else if (pureCanvasSamples.at(-1)?.source === "canvas-readback") {
+      pureCanvasSamples.push(null);
     }
   };
   const captureAuditFrame = async (includeAudit: boolean, triggerStep?: string, inputExercised = false) => {
@@ -1209,8 +1223,12 @@ export async function collectViewportQuality(options: {
     const atom = await evaluate(script) as {
       phase?: unknown; tick?: number; seed?: unknown; sceneId?: unknown; png?: string; audit?: unknown;
     } | null | undefined;
-    if (atom?.phase !== "playing" || !Number.isSafeInteger(atom.tick) || typeof atom.png !== "string" ||
-        !atom.png.startsWith("data:image/png;base64,")) return undefined;
+    if (atom?.phase !== "playing" || atom.seed !== canvasRun?.seed || atom.sceneId !== canvasRun?.sceneId ||
+        !Number.isSafeInteger(atom.tick) || typeof atom.png !== "string" ||
+        !atom.png.startsWith("data:image/png;base64,")) {
+      if (pureCanvasSamples.at(-1)?.source === "audit-frame") pureCanvasSamples.push(null);
+      return undefined;
+    }
     const png = Buffer.from(atom.png.slice("data:image/png;base64,".length), "base64");
     // Record pure-canvas credibility even when the rendered WebGL buffer is opaque all-black so
     // a bright DOM HUD fallback screenshot can never mask a dead black WebGL canvas.
@@ -1218,6 +1236,7 @@ export async function collectViewportQuality(options: {
       const pureSample = analyzePureCanvasFrame(png, {
         phase: "playing",
         tick: atom.tick!,
+        ...(canvasRun ? { seed: canvasRun.seed, sceneId: canvasRun.sceneId } : {}),
         source: "audit-frame",
         inputExercised,
       });
@@ -1246,6 +1265,7 @@ export async function collectViewportQuality(options: {
       playing = await read();
     }
     if (playing?.phase !== "playing") return { viewport, frames, runtime };
+    canvasRun = playing;
     const hasStep = (isCustom3D || isCustom2DOrGodot) && await evaluate("typeof " + hook + ".step === 'function'") === true;
     const hasAuditCapturer = profile.engineId === "three-3d" &&
       await evaluate("typeof window.__pmCaptureGameplayAuditFrame === 'function'") === true;
@@ -1256,7 +1276,7 @@ export async function collectViewportQuality(options: {
     if (!canvasStart && hasAuditCapturer && (replay || hasStep)) {
       canvasStart = await captureAuditFrame(false, step(1, false));
     }
-    if (!hasAuditCapturer) {
+    if (!canvasStart) {
       await samplePureCanvasDom(false);
     }
     if (hasStep) {
@@ -1274,7 +1294,13 @@ export async function collectViewportQuality(options: {
         ? afterFirst.tick
         : playing.tick
     );
-    if (first) { frames.playingPng = first; frames.playingTick = playingFrameTick; }
+    if (first) {
+      frames.playingPng = first;
+      frames.playingTick = playingFrameTick;
+      if (canvasCapture) frames.playingFrameIncludesDom = false;
+      else if (afterFirst?.tick === playing.tick && afterFirst.phase === "playing" &&
+          afterFirst.seed === playing.seed && afterFirst.sceneId === playing.sceneId) frames.playingFrameIncludesDom = true;
+    }
     const baseline = playing;
     const samples: QualitySample[] = [];
     let lastPlaying = afterFirst?.phase === "playing" && afterFirst.seed === baseline.seed &&
@@ -1287,7 +1313,7 @@ export async function collectViewportQuality(options: {
     const samePlayingRun = (state: GameSnapshot | undefined): state is GameSnapshot =>
       state?.phase === "playing" && state.seed === baseline.seed && state.sceneId === baseline.sceneId && state.tick >= baseline.tick;
     type AtomicCapture = Awaited<ReturnType<typeof captureAuditFrame>>;
-    const observe = async (captureFrame: boolean, inputExercised = false, preArmedAtomic?: AtomicCapture) => {
+    const observe = async (captureFrame: boolean, inputExercised = false, preArmedAtomic?: AtomicCapture | null) => {
       const action = await read();
       if (!samePlayingRun(action)) return false;
       lastPlaying = action;
@@ -1301,11 +1327,11 @@ export async function collectViewportQuality(options: {
         const atomic = canvasCapture
           ? (preArmedAtomic !== undefined ? preArmedAtomic : await captureAuditFrame(true, undefined, inputExercised))
           : hasAuditCapturer
-            ? await captureAuditFrame(false, undefined, inputExercised)
+            ? (preArmedAtomic !== undefined ? preArmedAtomic : await captureAuditFrame(false, undefined, inputExercised))
             : undefined;
         if (canvasCapture && (!atomic || atomic.seed !== action.seed || atomic.sceneId !== action.sceneId ||
             atomic.tick < action.tick || atomic.tick <= minActionTick)) return true;
-        if (!hasAuditCapturer) {
+        if (!atomic) {
           await samplePureCanvasDom(inputExercised);
         }
         const second = (canvasCapture ? atomic?.png : undefined) ?? await capture("action");
@@ -1325,21 +1351,24 @@ export async function collectViewportQuality(options: {
           await options.observeGameplayCanvas?.();
           frames.actionPng = second;
           frames.actionTick = (canvasCapture ? atomic?.tick : undefined) ?? action.tick;
+          if (canvasCapture) frames.actionFrameIncludesDom = false;
+          else if (afterCapture.tick === action.tick) frames.actionFrameIncludesDom = true;
+          else delete frames.actionFrameIncludesDom;
           bestMotion = motion;
         }
       }
       return true;
     };
 
-    const refreshUiLayoutAudit = (overrideSamples?: readonly CanvasCredibilitySample[]) => {
+    const refreshUiLayoutAudit = () => {
       const evaluated = evaluateUiLayoutAudit(rawUiAuditSnapshot, {
         viewport,
         phase: lastPlaying.phase,
-        tick: frames.actionTick ?? lastPlaying.tick,
+        tick: lastPlaying.tick,
         ...(options.artifactDigestHex ? { artifactDigestHex: options.artifactDigestHex } : {}),
         ...(options.screenshotRef ? { screenshotRef: options.screenshotRef } : {}),
         ...(options.injectedSafeAreaInsets ? { injectedSafeAreaInsets: options.injectedSafeAreaInsets } : {}),
-        pureCanvasSamples: overrideSamples ?? pureCanvasSamples,
+        pureCanvasSamples,
         ...(runtime.sceneAudit ? { sceneAudit: runtime.sceneAudit } : {}),
         ...(frames.inputExercised !== undefined ? { inputExercised: frames.inputExercised } : {}),
         ...(frames.localizedInputExercised !== undefined
@@ -1360,16 +1389,18 @@ export async function collectViewportQuality(options: {
         const target = replay ? 34 : 28;
         while (stepped < target) {
           const ticks = Math.min(replay ? 6 : stepped === 0 ? 1 : 3, target - stepped);
+          const crossesMiddle = stepped < target / 2 && stepped + ticks >= target / 2;
           const wantCapture = (!replay && !frames.actionPng) || stepped + ticks === target;
-          if (wantCapture && canvasCapture) {
+          if (hasAuditCapturer && (wantCapture || crossesMiddle)) {
             if (ticks > 1) await evaluate(step(ticks - 1, true));
-            const atomic = await captureAuditFrame(true, step(1, true), true);
+            const atomic = await captureAuditFrame(Boolean(canvasCapture && wantCapture), step(1, true), true);
             stepped += ticks;
-            if (!await observe(true, true, atomic)) break;
+            if (!await observe(wantCapture, true, atomic ?? null)) break;
           } else {
             await evaluate(step(ticks, true));
             stepped += ticks;
             if (!await observe(wantCapture, true)) break;
+            if (crossesMiddle && !wantCapture) await samplePureCanvasDom(true);
           }
           await waitFrame();
         }
@@ -1410,7 +1441,10 @@ export async function collectViewportQuality(options: {
         });
       } else if (!replay && !isCustom3D && !hasStep) {
         await evaluate("new Promise(resolve => setTimeout(resolve, 120))");
-        await observe(true);
+        if (await observe(true) && pureCanvasSamples.length >= 2) {
+          await evaluate("new Promise(resolve => setTimeout(resolve, 120))");
+          await samplePureCanvasDom(false);
+        }
       }
     } finally {
       const observations = await evaluate("window.__pmStopQualityWindow?.() ?? []");
@@ -1425,7 +1459,10 @@ export async function collectViewportQuality(options: {
       }
       rawUiAuditSnapshot = await evaluate(
         buildInPageUiLayoutAuditScript(options.injectedSafeAreaInsets),
-      ).catch(() => null);
+      ).catch(err => {
+        if (options.signal?.aborted || (err as Error).name === "AbortError") throw err;
+        return null;
+      });
       refreshUiLayoutAudit();
     }
     const probe = profile.experienceProbe;
@@ -1476,16 +1513,15 @@ export async function collectViewportQuality(options: {
             if (normalMotion || localizedMotion) {
               frames.playingPng = before.png;
               frames.playingTick = before.tick;
+              frames.playingFrameIncludesDom = false;
               frames.actionPng = action.png;
               frames.actionTick = action.tick;
+              frames.actionFrameIncludesDom = false;
               frames.inputExercised = true;
               if (localizedMotion) frames.localizedInputExercised = true;
               runtime.sceneAudit = { ...audit, actionFrame: { tick: action.tick, sha256Hex: sha256Hex(action.png) } };
               await options.observeGameplayCanvas?.();
-              refreshUiLayoutAudit([
-                analyzePureCanvasFrame(before.png, { phase: "playing", tick: before.tick, source: "audit-frame", inputExercised: false }),
-                analyzePureCanvasFrame(action.png, { phase: "playing", tick: action.tick, source: "audit-frame", inputExercised: true }),
-              ]);
+              refreshUiLayoutAudit();
             }
           }
         }

@@ -58,7 +58,7 @@ export function enrichPlaySessionUiLayoutAudit(
   summarySuffix: string;
 } {
   const uiLayoutFixHints = rankAndCapUiLayoutFixHints(
-    [...(explicitHints ?? []), ...(uiLayoutAudit?.fixHints ?? uiLayoutAudit?.findings ?? [])],
+    explicitHints?.length ? explicitHints : uiLayoutAudit?.fixHints ?? uiLayoutAudit?.findings ?? [],
     5,
   );
   if (!uiLayoutAudit && uiLayoutFixHints.length === 0) {
@@ -66,6 +66,7 @@ export function enrichPlaySessionUiLayoutAudit(
   }
   const enriched: Record<string, unknown> = {
     ...(uiLayoutAudit ? (uiLayoutAudit as unknown as Record<string, unknown>) : {}),
+    findings: uiLayoutFixHints,
     fixHints: uiLayoutFixHints,
     uiLayoutFixHints,
     ...(uiLayoutFixHints.length > 0 ? { repairGuidance: UI_LAYOUT_REPAIR_GUARDRAIL } : {}),
@@ -81,7 +82,7 @@ export function enrichPlaySessionUiLayoutAudit(
 }
 
 export function extractCandidatePlaytestUiLayoutHints(
-  evidence: Pick<PlaytestEvidence, "qualityAssessment" | "assertions">,
+  evidence: Pick<PlaytestEvidence, "qualityAssessment">,
 ): {
   uiLayoutFixHints: UiLayoutAuditIssue[];
   repairGuidance?: string;
@@ -95,8 +96,7 @@ export function extractCandidatePlaytestUiLayoutHints(
   if (uiLayoutFixHints.length === 0) {
     return { uiLayoutFixHints: [], checklistLines: [] };
   }
-  const repairGuidance =
-    evidence.qualityAssessment?.uiLayoutRepairGuidance ?? UI_LAYOUT_REPAIR_GUARDRAIL;
+  const repairGuidance = UI_LAYOUT_REPAIR_GUARDRAIL;
   const checklistLines = [
     ...uiLayoutFixHints.map((hint) => `UI Layout Fix Hint: ${formatUiLayoutFixHintLine(hint)}`),
     `UI Layout Repair Guardrail: ${repairGuidance}`,

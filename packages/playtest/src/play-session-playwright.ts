@@ -1,6 +1,7 @@
 import { chromium, type Browser, type BrowserContext, type Locator, type Page } from "playwright-core";
 import { chromiumPlatformArgs, chromiumRenderingArgs, resolveChromiumBinary } from "./browser.js";
 import { IN_PAGE_INSTALL_GAMEPLAY_CANVAS_PROBE_FN } from "./core-assertions.js";
+import { IN_PAGE_INSTALL_DELIVERY_HEALTH_PROBE_FN } from "./delivery-health-gate.js";
 import { IN_PAGE_INSTALL_HOST_AUDIO_PROBE_FN } from "./representative-audio.js";
 import {
   IN_PAGE_SCAN_INTERACTIVE_ELEMENTS_FN,
@@ -192,6 +193,7 @@ async function openPlaywrightSessionPage(
     });
     await context.addInitScript(IN_PAGE_INSTALL_HOST_AUDIO_PROBE_FN);
     await context.addInitScript(IN_PAGE_INSTALL_GAMEPLAY_CANVAS_PROBE_FN);
+    await context.addInitScript(IN_PAGE_INSTALL_DELIVERY_HEALTH_PROBE_FN);
     const page = await context.newPage();
     context.on("page", (popup) => { void popup.close().catch(() => {}); });
     page.on("pageerror", (err) => params.onPageError(err.message));

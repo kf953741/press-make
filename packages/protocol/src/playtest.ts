@@ -64,6 +64,16 @@ export type UiAuditIssueCode = z.infer<typeof UiAuditIssueCodeSchema>;
 export const UiAuditDimensionStatusSchema = z.enum(["passed", "failed", "unverified"]);
 export type UiAuditDimensionStatus = z.infer<typeof UiAuditDimensionStatusSchema>;
 
+export const UiLayoutAuditDimensionsSchema = z.object({
+  geometryAndClipping: UiAuditDimensionStatusSchema,
+  hitOcclusion: UiAuditDimensionStatusSchema,
+  touchErgonomics: UiAuditDimensionStatusSchema,
+  safeArea: UiAuditDimensionStatusSchema,
+  canvasCredibility: UiAuditDimensionStatusSchema,
+  contractDeclaration: UiAuditDimensionStatusSchema,
+});
+export type UiLayoutAuditDimensions = z.infer<typeof UiLayoutAuditDimensionsSchema>;
+
 const CssRectTupleSchema = z.tuple([
   z.number().finite(),
   z.number().finite(),
@@ -88,6 +98,15 @@ export const UiLayoutAuditIssueSchema = z.object({
   recurrence: z.number().int().min(1).max(1000).optional(),
 });
 export type UiLayoutAuditIssue = z.infer<typeof UiLayoutAuditIssueSchema>;
+
+const UiLayoutViewportEvidenceSchema = z.object({
+  viewportId: ViewportIdSchema,
+  tick: SafeNonNegativeIntSchema.optional(),
+  phase: z.string().min(1).max(40).optional(),
+  safeRectCss: CssRectTupleSchema.optional(),
+  safeAreaSource: z.enum(["env", "injected", "zero-emulated"]).optional(),
+  dimensions: UiLayoutAuditDimensionsSchema,
+});
 
 export const QualityCheckResultSchema = z.object({
   id: z.enum([
@@ -441,6 +460,7 @@ export const PlaytestEvidenceSchema = z
     qualityAssessment: QualityAssessmentSchema.optional(),
     visualAssessment: VisualAssessmentSchema.optional(),
     sceneAudit: SceneAuditSummarySchema.optional(),
+    uiLayoutAudit: z.array(UiLayoutViewportEvidenceSchema).min(1).max(2).optional(),
     /** The authored intent and replay instructions. Actual outcomes are recorded per viewport in assertions. */
     experienceProbe: ExperienceProbeSchema.optional(),
     /** Locked regression probes replayed per viewport to catch regressions across turns. */
@@ -466,6 +486,22 @@ export const PlaytestEvidenceSchema = z
         });
       }
       seenViewports.add(env.viewportId);
+    }
+
+    const uiViewports = new Set<ViewportId>();
+    for (const audit of ev.uiLayoutAudit ?? []) {
+      if (!seenViewports.has(audit.viewportId) || uiViewports.has(audit.viewportId)) {
+        ctx.addIssue({ code: z.ZodIssueCode.custom, message: `Invalid UI audit viewport: ${audit.viewportId}` });
+      }
+      uiViewports.add(audit.viewportId);
+      if (ev.promotable && Object.values(audit.dimensions).includes("failed")) {
+        ctx.addIssue({ code: z.ZodIssueCode.custom, message: `Promotable evidence has a failed UI audit in ${audit.viewportId}` });
+      }
+    }
+    for (const hint of ev.qualityAssessment?.uiLayoutFixHints ?? []) {
+      if (!seenViewports.has(hint.viewport) || (hint.artifactDigestHex && hint.artifactDigestHex !== ev.artifactDigestHex.toLowerCase())) {
+        ctx.addIssue({ code: z.ZodIssueCode.custom, message: "UI layout hint does not match the evidence viewport and artifact" });
+      }
     }
 
     for (const a of ev.assertions) {

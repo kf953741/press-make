@@ -1252,7 +1252,7 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
     baseUrl: string;
     viewport: ViewportPreset;
     profile: PlaytestProfile;
-    artifact?: Pick<BuiltArtifact, "outDir" | "manifest"> & { artifactDigestHex?: string };
+    artifact?: Pick<BuiltArtifact, "outDir" | "manifest" | "artifactDigestHex">;
     seed: number;
     startSceneId: string;
     framesDir: string;
@@ -1264,8 +1264,6 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
     assertions: AssertionResult[];
     frames: string[];
     quality?: ViewportQuality;
-    uiLayoutAudit?: import("@pressmake/playtest/kernel").UiLayoutAuditReport;
-    uiLayoutFixHints?: readonly import("@pressmake/playtest/kernel").UiLayoutAuditIssue[];
     consoleErrors: string[];
     waivedConsoleErrors: string[];
     pageErrors: string[];
@@ -2192,8 +2190,6 @@ export class ElectronPlaytestRunner implements PlaytestExecutor {
     return {
       env,
       ...(quality ? { quality } : {}),
-      ...(quality?.uiLayoutAudit ? { uiLayoutAudit: quality.uiLayoutAudit } : {}),
-      ...(quality?.uiLayoutFixHints?.length ? { uiLayoutFixHints: quality.uiLayoutFixHints } : {}),
       assertions,
       frames,
       consoleErrors,

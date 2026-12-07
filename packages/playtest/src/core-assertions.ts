@@ -2,6 +2,7 @@ import path from "node:path";
 export { decodeStandardPngRgba } from "./png.js";
 export { IN_PAGE_RUN_SCENE_AUDIT_FN, createEmptySceneAuditReport, parseSceneAuditViewportReport } from "./scene-audit.js";
 import { assessViewportQuality, assessVisualCraft, type ViewportQuality } from "./quality-gate.js";
+import { rankAndCapUiLayoutFixHints } from "./ui-layout-audit.js";
 import {
   GameSnapshotSchema,
   PlaytestEvidenceSchema,
@@ -1159,6 +1160,7 @@ export function finalizeGatedEvidence(params: {
     },
   }));
   const assertions = [...params.assertions];
+  const uiLayoutAudit: NonNullable<PlaytestEvidence["uiLayoutAudit"]> = [];
   if (params.profile.requireAudioResponse !== false) {
     for (const run of qualityRuns) {
       if (run.runtime.hostAudioVerified === false && run.runtime.hostAudioDiscrepancy) {
@@ -1173,17 +1175,30 @@ export function finalizeGatedEvidence(params: {
       }
     }
   }
+  const gameplayAssertionsPassed = !assertions.some(a => a.mandatory && !a.passed);
   for (const run of qualityRuns) {
     const uiAudit = run.uiLayoutAudit ?? run.runtime.uiLayoutAudit;
+    if (uiAudit?.dimensions && params.environments.some(env => env.viewportId === run.viewport)) {
+      uiLayoutAudit.push({
+        viewportId: run.viewport,
+        ...(uiAudit.tick !== undefined ? { tick: uiAudit.tick } : {}),
+        ...(uiAudit.phase ? { phase: uiAudit.phase } : {}),
+        ...(uiAudit.safeRectCss ? { safeRectCss: uiAudit.safeRectCss } : {}),
+        ...(uiAudit.safeAreaSource ? { safeAreaSource: uiAudit.safeAreaSource } : {}),
+        dimensions: uiAudit.dimensions,
+      });
+    }
     const blockingFindings = (uiAudit?.findings ?? []).filter((f) => f.severity === "blocking");
     const uiFailed = Boolean(uiAudit?.probeDetected && (uiAudit.passed === false || blockingFindings.length > 0));
     if (uiFailed && !assertions.some((a) => a.id === "ui_layout_audit" && a.viewportId === run.viewport)) {
-      const topHints = (run.uiLayoutFixHints ?? uiAudit?.fixHints ?? blockingFindings).slice(0, 3);
+      const topHints = rankAndCapUiLayoutFixHints(
+        (uiAudit?.fixHints ?? blockingFindings).filter(hint => hint.severity === "blocking"), 3,
+      );
       const message = topHints.length > 0
         ? topHints
             .map((h) => `[${h.code}] ${h.target}${h.blocker ? `<-${h.blocker}` : ""}: ${h.hint}`)
             .join("; ")
-        : (uiAudit?.issues ?? []).slice(0, 3).join("; ") || "UI layout or pure-canvas credibility audit failed";
+        : "UI layout or pure-canvas credibility audit failed";
       assertions.push({
         id: "ui_layout_audit",
         viewportId: run.viewport,
@@ -1191,6 +1206,7 @@ export function finalizeGatedEvidence(params: {
         mandatory: true,
         passed: false,
         message,
+        ...(uiAudit?.tick !== undefined ? { tick: uiAudit.tick } : {}),
       });
     }
   }
@@ -1221,7 +1237,7 @@ export function finalizeGatedEvidence(params: {
   const storedTracePath = formatStoredEvidencePath(params.tracePath, params.evidenceBaseDir);
 
   const qualityAssessment = assessViewportQuality(params.artifactDigestHex, params.suiteVersion, params.profile,
-    params.environments, qualityRuns, verificationLevel === "gameplay_verified");
+    params.environments, qualityRuns, hookDetected && !hasErrors && !missingEvidenceFrames && gameplayAssertionsPassed);
   const measuredVisual = assessVisualCraft(params.profile, qualityAssessment, qualityRuns);
   const detectedSceneAudits = qualityRuns.flatMap((run) =>
     run.runtime.sceneAudit?.probeDetected && run.runtime.sceneAudit.viewportId === run.viewport ? [run.runtime.sceneAudit] : [],
@@ -1248,6 +1264,7 @@ export function finalizeGatedEvidence(params: {
     qualityAssessment,
     ...(visualAssessment ? { visualAssessment } : {}),
     ...(sceneAuditSummary ? { sceneAudit: sceneAuditSummary } : {}),
+    ...(uiLayoutAudit.length ? { uiLayoutAudit } : {}),
     artifactDigestHex: params.artifactDigestHex,
     testSuiteVersion: params.suiteVersion,
     seed: params.seed,

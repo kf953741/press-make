@@ -17,7 +17,16 @@ import {
   type PlaytestProfile,
 } from "@pressmake/protocol";
 import { sha256FileStreaming, sha256Hex } from "@pressmake/protocol/node";
-import { startSealedArtifactServer, type SealedArtifactServer } from "@pressmake/playtest/kernel";
+import {
+  IN_PAGE_INSTALL_DELIVERY_HEALTH_PROBE_FN,
+  UI_LAYOUT_AUDIT_DEFAULTS,
+  UI_LAYOUT_REPAIR_GUARDRAIL,
+  createReplayUiLayoutAudit,
+  rankAndCapUiLayoutFixHints,
+  startSealedArtifactServer,
+  type SealedArtifactServer,
+  type UiLayoutAuditIssue,
+} from "@pressmake/playtest/kernel";
 import {
   isVerificationEvidenceSealValid,
   loadOrCreatePersistentEvidenceSigningKey,
@@ -534,6 +543,7 @@ interface PlaywrightModuleLike {
     launch(options: Record<string, unknown>): Promise<{
       version(): string;
       newContext(options: Record<string, unknown>): Promise<{
+        addInitScript(script: string): Promise<void>;
         route(url: string, handler: (route: { request(): { url(): string }; continue(): Promise<void>; abort(reason?: string): Promise<void> }) => Promise<void>): Promise<void>;
         routeWebSocket?(url: string, handler: (ws: { url(): string; close(): Promise<void> }) => void): Promise<void>;
         newPage(): Promise<PlaywrightPageLike>;
@@ -550,6 +560,7 @@ interface PlaywrightModuleLike {
 
 interface PlaywrightPageLike {
   on(event: string, listener: (...args: unknown[]) => void): void;
+  evaluate<T = unknown>(expression: string): Promise<T>;
   goto(url: string, options?: Record<string, unknown>): Promise<unknown>;
   waitForFunction(fn: (...args: unknown[]) => unknown, arg?: unknown, options?: Record<string, unknown>): Promise<unknown>;
   waitForTimeout(ms: number): Promise<void>;
@@ -571,7 +582,7 @@ interface PlaywrightPageLike {
   };
 }
 
-interface PlaytestPackageLike {
+interface PlaytestPackageLike extends PlaywrightModuleLike {
   resolveChromiumBinary(executablePath?: string): Promise<{ executablePath?: string; source: string }>;
   chromiumRenderingArgs(requiresWebGL: boolean, requireHardware3D?: boolean): string[];
   PlaywrightPlaytestRunner: new (opts?: { executablePath?: string; headless?: boolean }) => {
@@ -827,10 +838,8 @@ export function createPlaywrightVerificationDriver(
     signal?: AbortSignal,
   ): Promise<readonly VerificationMilestoneObservation[]> => {
     signal?.throwIfAborted();
-    // Dynamic imports keep playwright-core out of packaged Electron studio-worker bundles.
-    const playwrightPkg = "playwright-" + "core";
+    // The Playwright-specific entry point owns browser loading. Desktop uses its Electron transport.
     const { playtest: playtestMod, executablePath, args: renderingArgs } = await resolveBinary();
-    const pwMod = (await import(playwrightPkg)) as PlaywrightModuleLike;
 
     if (options.playtestProfile && options.playtestEvidenceDir) {
       const runner = new playtestMod.PlaywrightPlaytestRunner({
@@ -862,7 +871,7 @@ export function createPlaywrightVerificationDriver(
       });
       signal?.throwIfAborted();
 
-      browser = await pwMod.chromium.launch({
+      browser = await playtestMod.chromium.launch({
         headless: options.headless ?? true,
         chromiumSandbox: true,
         executablePath,
@@ -913,6 +922,7 @@ export function createPlaywrightVerificationDriver(
             deviceScaleFactor: vp.isMobile ? 2 : 1,
             serviceWorkers: "block",
           });
+          await context.addInitScript(IN_PAGE_INSTALL_DELIVERY_HEALTH_PROBE_FN);
           await context.route("**/*", async (route) => {
             const reqUrl = route.request().url();
             if (isSameOriginUrl(reqUrl, allowedOrigin)) {
@@ -997,18 +1007,35 @@ export function createPlaywrightVerificationDriver(
               const sortedEvents = replayEvents
                 ? [...spec.actionTrace.events].sort((a, b) => a.tick - b.tick)
                 : [];
+              const uiAudit = replayEvents ? createReplayUiLayoutAudit({
+                viewport: vp.id,
+                artifactDigestHex: options.artifact.artifactDigestHex,
+                evaluate: script => page.evaluate(script),
+                ...(signal ? { signal } : {}),
+              }) : undefined;
               const startTick = (await readPageObservation(page)).tick;
               const endTick = startTick + spec.actionTrace.totalTicks;
               let currentTick = startTick;
+              let inputExercised = false;
+              const sampleMidpoint = spec.actionTrace.totalTicks >= UI_LAYOUT_AUDIT_DEFAULTS.minCanvasTickSpan && await uiAudit?.sampleCanvas(false)
+                ? startTick + Math.floor(spec.actionTrace.totalTicks / 2)
+                : undefined;
+              const advanceTo = async (target: number) => {
+                if (sampleMidpoint !== undefined && currentTick < sampleMidpoint && sampleMidpoint <= target) {
+                  await advancePageTicks(page, sampleMidpoint - currentTick);
+                  currentTick = sampleMidpoint;
+                  await uiAudit?.sampleCanvas(inputExercised);
+                }
+                if (target > currentTick) {
+                  await advancePageTicks(page, target - currentTick);
+                  currentTick = target;
+                }
+              };
               for (const ev of sortedEvents) {
                 if (ev.tick <= startTick || ev.tick > endTick || ev.released || ev.value !== 1) {
                   throw new Error(`Unsupported browser action or action outside replay window: "${ev.actionId}" at tick ${ev.tick}`);
                 }
-                const beforeActionTick = ev.tick - 1;
-                if (beforeActionTick > currentTick) {
-                  await advancePageTicks(page, beforeActionTick - currentTick);
-                  currentTick = beforeActionTick;
-                }
+                await advanceTo(ev.tick - 1);
                 const binding = options.actionBindings?.[ev.actionId];
                 await dispatchRealBrowserAction({
                   context,
@@ -1017,13 +1044,14 @@ export function createPlaywrightVerificationDriver(
                   actionId: ev.actionId,
                   ...(binding ? { binding } : {}),
                 });
+                inputExercised = true;
               }
 
-              const remainingTicks = endTick - currentTick;
-              if (remainingTicks > 0) {
-                await advancePageTicks(page, remainingTicks);
-              }
-              return readPageObservation(page);
+              await advanceTo(endTick);
+              const final = await readPageObservation(page);
+              if (!uiAudit) return final;
+              await uiAudit.sampleCanvas(inputExercised);
+              return uiAudit.finish(final, pageErrors);
             };
 
             const baseline = spec.assertions.some((a) => a.operator === "changed_from_idle") ? await runSinglePass(false) : undefined;
@@ -1036,6 +1064,10 @@ export function createPlaywrightVerificationDriver(
             } else if (existingPrimary) {
               mobileObservation = { ...obs, driverKind: "browser_playwright", milestone: spec.milestone,
                 ...(baseline ? { idleMetrics: baseline.metrics } : {}) };
+              const hints = rankAndCapUiLayoutFixHints([
+                ...(existingPrimary.metrics.uiLayoutFixHints as UiLayoutAuditIssue[] | undefined ?? []),
+                ...(obs.metrics.uiLayoutFixHints as UiLayoutAuditIssue[] | undefined ?? []),
+              ]);
               // Record mobile viewport verification metrics alongside desktop observations
               primaryObs = {
                 ...existingPrimary,
@@ -1045,6 +1077,7 @@ export function createPlaywrightVerificationDriver(
                   mobileTick: obs.tick,
                   mobileMetrics: obs.metrics,
                   viewportsVerified: viewportCountOk,
+                  ...(hints.length ? { uiLayoutFixHints: hints, uiLayoutRepairGuidance: UI_LAYOUT_REPAIR_GUARDRAIL } : {}),
                 },
               };
             }
@@ -1101,7 +1134,7 @@ export function createPlaywrightVerificationDriver(
   return {
     driverKind: "browser_playwright",
     artifactDigest: options.artifact.artifactDigestHex,
-    driverVersion: options.driverVersion ?? "playwright-chromium-adapter@3.3.0",
+    driverVersion: options.driverVersion ?? "playwright-chromium-adapter@3.4.0",
     environmentProfile: envProfile,
     async resolveEnvironmentProfile(signal) {
       const { executablePath, args } = await resolveBinary();
