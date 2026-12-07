@@ -125,11 +125,19 @@ vec3 vfxDaylightGrade(vec3 c, float coreMask, float role) {
   return mix(c, graded, uDaylight);
 }
 vec3 vfxDaylightRimColor(vec3 c, float role) {
-  // Deep saturated shadow of the layer's own hue; comic/white layers anchor to obsidian ink.
-  vec3 rim = c * c * 0.22;
-  float rLum = dot(rim, vec3(0.299, 0.587, 0.114));
-  float inkMix = (role > 2.5 && role < 3.5) ? 0.92 : smoothstep(0.07, 0.20, rLum);
-  return mix(rim, vec3(0.045, 0.042, 0.085), inkMix);
+  // Comic-outline role anchors to crisp obsidian manga ink.
+  if (role > 2.5 && role < 3.5) {
+    return vec3(0.05, 0.045, 0.09);
+  }
+  float cMax = max(c.r, max(c.g, c.b));
+  float cMin = min(c.r, min(c.g, c.b));
+  float sat = (cMax - cMin) / max(cMax, 1e-4);
+  // Keep chromatic hue depth instead of crushing warm/dark hues into dead black stripes.
+  vec3 hueDir = c / max(cMax, 1e-4);
+  vec3 richRim = hueDir * hueDir * 0.42;
+  float warm = smoothstep(0.15, 0.65, hueDir.r - hueDir.b);
+  richRim = mix(richRim, hueDir * vec3(0.56, 0.16, 0.04), warm * 0.72);
+  return mix(vec3(0.06, 0.065, 0.12), richRim, smoothstep(0.08, 0.25, sat));
 }
 float vfxDaylightIntensity(float intensity) {
   float safeI = max(0.0, intensity);
@@ -272,14 +280,14 @@ vec4 stylize(vec2 uv, float mask, float dissolve, float lifeCoord) {
   col = vfxDaylightGrade(col, core, uDaylightRole);
   vec3 rimCol = vfxDaylightRimColor(col, uDaylightRole);
 
-  // Dark contrast/ink rim around silhouette edges (skip translucent shell glow; tighten on core filaments).
+  // Dark contrast/ink rim around silhouette edges (skip translucent shell glow; tighten on core filaments & low-additive solid flames).
   float rimWidth = (uDaylightRole > 2.5 && uDaylightRole < 3.5)
     ? 0.32
-    : ((uDaylightRole > 0.5 && uDaylightRole < 1.5) ? 0.16 : 0.22);
+    : ((uDaylightRole > 0.5 && uDaylightRole < 1.5) ? 0.13 : 0.19);
   float rimBand = uDaylightRole > 3.5 ? 0.0 : (1.0 - smoothstep(0.01, rimWidth, vr));
   float rimGain = (uDaylightRole > 2.5 && uDaylightRole < 3.5)
     ? 1.12
-    : ((uDaylightRole > 0.5 && uDaylightRole < 1.5) ? 0.72 : 0.85);
+    : ((uDaylightRole > 0.5 && uDaylightRole < 1.5) ? 0.55 : mix(0.52, 0.82, clamp(uAdditive, 0.0, 1.0)));
   float rimAmt = clamp(rimBand * uDarkRim * rimGain * uDaylight, 0.0, 0.92);
 
   vec3 coreTint = mix(vec3(1.0), clamp(col * 0.42 + vec3(0.75), vec3(0.0), vec3(1.0)), 0.28 * uDaylight);
