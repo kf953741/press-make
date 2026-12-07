@@ -9,9 +9,16 @@ import {
   type BuiltArtifact,
   type DesignConstraints,
   type MultiSeedSimulationReport,
+  type PlaytestEvidence,
   type ProjectMeta,
+  type UiLayoutAuditIssue,
 } from "@pressmake/protocol";
 import { copyTrackedWorkspace } from "@pressmake/core";
+import {
+  UI_LAYOUT_REPAIR_GUARDRAIL,
+  rankAndCapUiLayoutFixHints,
+  type UiLayoutAuditReport,
+} from "@pressmake/playtest/kernel";
 import {
   META_DIR_NAME,
   PROJECT_JSON,
@@ -30,6 +37,78 @@ import {
   type StudioPlaySessionActionRequest,
   type StudioPlaySessionActionResult,
 } from "../types.js";
+
+export function formatUiLayoutFixHintLine(hint: UiLayoutAuditIssue): string {
+  return (
+    `[${hint.viewport}/${hint.code}/${hint.severity}] target="${hint.target}" ` +
+    `rect=[${hint.rectCss.join(",")}]` +
+    (hint.blocker ? ` blocker="${hint.blocker}"` : "") +
+    ` safeRect=[${hint.safeRectCss.join(",")}]` +
+    (hint.screenshotRef ? ` frame="${hint.screenshotRef}"` : "") +
+    `: ${hint.hint}`
+  );
+}
+
+export function enrichPlaySessionUiLayoutAudit(
+  uiLayoutAudit?: UiLayoutAuditReport,
+  explicitHints?: readonly UiLayoutAuditIssue[],
+): {
+  uiLayoutAudit?: Record<string, unknown>;
+  uiLayoutFixHints: UiLayoutAuditIssue[];
+  summarySuffix: string;
+} {
+  const uiLayoutFixHints = rankAndCapUiLayoutFixHints(
+    [...(explicitHints ?? []), ...(uiLayoutAudit?.fixHints ?? uiLayoutAudit?.findings ?? [])],
+    5,
+  );
+  if (!uiLayoutAudit && uiLayoutFixHints.length === 0) {
+    return { uiLayoutFixHints: [], summarySuffix: "" };
+  }
+  const enriched: Record<string, unknown> = {
+    ...(uiLayoutAudit ? (uiLayoutAudit as unknown as Record<string, unknown>) : {}),
+    fixHints: uiLayoutFixHints,
+    uiLayoutFixHints,
+    ...(uiLayoutFixHints.length > 0 ? { repairGuidance: UI_LAYOUT_REPAIR_GUARDRAIL } : {}),
+  };
+  if (uiLayoutFixHints.length === 0) {
+    return { uiLayoutAudit: enriched, uiLayoutFixHints, summarySuffix: "" };
+  }
+  const topLines = uiLayoutFixHints.slice(0, 3).map(formatUiLayoutFixHintLine).join("; ");
+  const summarySuffix =
+    ` | uiLayoutFixHints(${uiLayoutFixHints.length}): ${topLines}` +
+    ` | Repair rule: ${UI_LAYOUT_REPAIR_GUARDRAIL}`;
+  return { uiLayoutAudit: enriched, uiLayoutFixHints, summarySuffix };
+}
+
+export function extractCandidatePlaytestUiLayoutHints(
+  evidence: Pick<PlaytestEvidence, "qualityAssessment" | "assertions">,
+): {
+  uiLayoutFixHints: UiLayoutAuditIssue[];
+  repairGuidance?: string;
+  checklistLines: string[];
+  summaryNote?: string;
+} {
+  const uiLayoutFixHints = rankAndCapUiLayoutFixHints(
+    evidence.qualityAssessment?.uiLayoutFixHints ?? [],
+    5,
+  );
+  if (uiLayoutFixHints.length === 0) {
+    return { uiLayoutFixHints: [], checklistLines: [] };
+  }
+  const repairGuidance =
+    evidence.qualityAssessment?.uiLayoutRepairGuidance ?? UI_LAYOUT_REPAIR_GUARDRAIL;
+  const checklistLines = [
+    ...uiLayoutFixHints.map((hint) => `UI Layout Fix Hint: ${formatUiLayoutFixHintLine(hint)}`),
+    `UI Layout Repair Guardrail: ${repairGuidance}`,
+  ];
+  const topSummary = uiLayoutFixHints.slice(0, 3).map(formatUiLayoutFixHintLine).join("; ");
+  return {
+    uiLayoutFixHints,
+    repairGuidance,
+    checklistLines,
+    summaryNote: `UI layout fix hints (${uiLayoutFixHints.length}): ${topSummary}. ${repairGuidance}`,
+  };
+}
 
 export async function buildCandidateInspectionOp(
   ctx: Pick<OpenProjectSession, "engine" | "store">,
@@ -292,6 +371,7 @@ export async function handlePlaySessionActionOp(
         sessionId: sid,
         ...(signal ? { signal } : {}),
       });
+      const enrichedUiLayout = enrichPlaySessionUiLayoutAudit(res.uiLayoutAudit, res.uiLayoutFixHints);
       return {
         ok: true,
         action: "inspect",
@@ -300,12 +380,14 @@ export async function handlePlaySessionActionOp(
         url: res.url,
         snapshot: res.snapshot as Record<string, unknown> | null,
         interactiveElements: res.interactiveElements,
-        ...(res.uiLayoutAudit ? { uiLayoutAudit: res.uiLayoutAudit as unknown as Record<string, unknown> } : {}),
+        ...(enrichedUiLayout.uiLayoutAudit ? { uiLayoutAudit: enrichedUiLayout.uiLayoutAudit } : {}),
         ...(res.sceneAudit ? { sceneAudit: res.sceneAudit as unknown as Record<string, unknown> } : {}),
         ...(res.hostAudio ? { hostAudio: res.hostAudio as unknown as Record<string, unknown> } : {}),
         consoleErrors: res.consoleErrors,
         pageErrors: res.pageErrors,
-        summary: `Inspected ${res.sessionId} (${res.viewport}): phase=${res.snapshot?.phase ?? "none"}, ${res.interactiveElements.length} interactive element(s)`,
+        summary:
+          `Inspected ${res.sessionId} (${res.viewport}): phase=${res.snapshot?.phase ?? "none"}, ${res.interactiveElements.length} interactive element(s)` +
+          enrichedUiLayout.summarySuffix,
       };
     }
 

@@ -46,6 +46,49 @@ export const QualityTierSchema = z.enum([
 ]);
 export type QualityTier = z.infer<typeof QualityTierSchema>;
 
+export const ViewportIdSchema = z.enum(["desktop", "mobile"]);
+export type ViewportId = z.infer<typeof ViewportIdSchema>;
+
+export const UiAuditIssueCodeSchema = z.enum([
+  "HUD_OFFSCREEN_CLIPPED",
+  "TEXT_OVERFLOW_CLIPPED",
+  "TOUCH_CONTROL_OCCLUDED",
+  "CONTROL_OVERLAP_BLOCKED",
+  "TOUCH_TARGET_TOO_SMALL",
+  "SAFE_AREA_VIOLATION",
+  "CANVAS_BLACK_OR_FROZEN",
+  "CANVAS_OVEREXPOSED",
+]);
+export type UiAuditIssueCode = z.infer<typeof UiAuditIssueCodeSchema>;
+
+export const UiAuditDimensionStatusSchema = z.enum(["passed", "failed", "unverified"]);
+export type UiAuditDimensionStatus = z.infer<typeof UiAuditDimensionStatusSchema>;
+
+const CssRectTupleSchema = z.tuple([
+  z.number().finite(),
+  z.number().finite(),
+  z.number().finite().nonnegative(),
+  z.number().finite().nonnegative(),
+]);
+
+export const UiLayoutAuditIssueSchema = z.object({
+  code: UiAuditIssueCodeSchema,
+  severity: z.enum(["blocking", "warning"]),
+  confidence: z.enum(["confirmed", "probable"]),
+  viewport: ViewportIdSchema,
+  phase: z.string().min(1).max(40),
+  tick: SafeNonNegativeIntSchema.optional(),
+  artifactDigestHex: z.string().refine(isValidSha256Hex, "Invalid SHA-256 hex").optional(),
+  target: z.string().min(1).max(64),
+  rectCss: CssRectTupleSchema,
+  blocker: z.string().min(1).max(64).optional(),
+  safeRectCss: CssRectTupleSchema,
+  screenshotRef: z.string().min(1).max(200).optional(),
+  hint: z.string().min(1).max(260),
+  recurrence: z.number().int().min(1).max(1000).optional(),
+});
+export type UiLayoutAuditIssue = z.infer<typeof UiLayoutAuditIssueSchema>;
+
 export const QualityCheckResultSchema = z.object({
   id: z.enum([
     "visual_non_graybox_variance",
@@ -75,6 +118,8 @@ export const QualityAssessmentSchema = z.object({
   score0to10: z.number().min(0).max(10),
   checks: z.array(QualityCheckResultSchema).min(1),
   rejectionReasons: z.array(z.string()),
+  uiLayoutFixHints: z.array(UiLayoutAuditIssueSchema).max(5).optional(),
+  uiLayoutRepairGuidance: z.string().max(400).optional(),
   createdAt: z.string().datetime(),
 }).superRefine((a, ctx) => {
   if (a.tier === "deliverable" && (a.score0to10 < 8 || a.rejectionReasons.length || !a.checks.some(c => c.required) ||
@@ -159,9 +204,6 @@ export const VisualAssessmentSubscoresSchema = z
   })
   .strict();
 export type VisualAssessmentSubscores = z.infer<typeof VisualAssessmentSubscoresSchema>;
-
-export const ViewportIdSchema = z.enum(["desktop", "mobile"]);
-export type ViewportId = z.infer<typeof ViewportIdSchema>;
 
 const VisualFrameEvidenceSchema = z.object({
   path: z.string().refine(value => {
@@ -972,6 +1014,14 @@ function explainReasonZh(reason: string): string {
   if (/HERO_OCCLUDED/.test(reason)) return `主角被不透明世界几何体遮挡（HERO_OCCLUDED）：${reason}`;
   if (/HERO_SAFE_AREA_CLIPPED/.test(reason)) return `主角画面被 HUD 或触控区遮挡（HERO_SAFE_AREA_CLIPPED）：${reason}`;
   if (/LOW_WORLD_CONTRAST/.test(reason)) return `3D 世界画布本身明暗层次过平（LOW_WORLD_CONTRAST）：${reason}`;
+  if (/HUD_OFFSCREEN_CLIPPED/.test(reason)) return `HUD 或操作按钮超出可视视口范围（HUD_OFFSCREEN_CLIPPED）：${reason}`;
+  if (/TEXT_OVERFLOW_CLIPPED/.test(reason)) return `HUD 文本发生溢出或裁切（TEXT_OVERFLOW_CLIPPED）：${reason}`;
+  if (/TOUCH_CONTROL_OCCLUDED/.test(reason)) return `移动端触控按钮被无关界面元素遮挡拦截（TOUCH_CONTROL_OCCLUDED）：${reason}`;
+  if (/CONTROL_OVERLAP_BLOCKED/.test(reason)) return `交互按钮发生层叠遮挡并拦截点击（CONTROL_OVERLAP_BLOCKED）：${reason}`;
+  if (/TOUCH_TARGET_TOO_SMALL/.test(reason)) return `触控目标尺寸不足，影响手指点击（TOUCH_TARGET_TOO_SMALL）：${reason}`;
+  if (/SAFE_AREA_VIOLATION/.test(reason)) return `控件侵入安全区（刘海/底部指示条）范围（SAFE_AREA_VIOLATION）：${reason}`;
+  if (/CANVAS_BLACK_OR_FROZEN/.test(reason)) return `纯游戏画布持续全黑或冻结未刷新（CANVAS_BLACK_OR_FROZEN）：${reason}`;
+  if (/CANVAS_OVEREXPOSED/.test(reason)) return `纯游戏画布持续过曝白屏（CANVAS_OVEREXPOSED）：${reason}`;
   if (/Visual assessment (?:verdict|score)/i.test(reason)) return `视觉美术评审未达发布门槛：${reason}`;
   return reason;
 }

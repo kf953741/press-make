@@ -12,13 +12,16 @@ import { decodeStandardPngRgba } from "./png.js";
 import {
   IN_PAGE_RUN_SCENE_AUDIT_FN,
   IN_PAGE_RUN_UI_LAYOUT_AUDIT_FN,
+  IN_PAGE_SAMPLE_PURE_CANVAS_FN,
   analyzePngVisualMetrics,
   computePngMotionDelta,
+  evaluateUiLayoutAudit,
   parseSceneAuditViewportReport,
-  parseUiLayoutAuditReport,
+  type UiLayoutAuditIssue,
   type UiLayoutAuditReport,
   type VisualFrameMetrics,
 } from "./quality-gate.js";
+import { parsePureCanvasSample } from "./ui-layout-audit.js";
 import {
   IN_PAGE_READ_HOST_AUDIO_PROBE_FN,
   parseHostAudioObservation,
@@ -159,6 +162,7 @@ export interface InspectPlaytestSessionResult {
   snapshot: GameSnapshot | null;
   interactiveElements: PlaySessionInteractiveElement[];
   uiLayoutAudit?: UiLayoutAuditReport;
+  uiLayoutFixHints?: readonly UiLayoutAuditIssue[];
   sceneAudit?: SceneAuditViewportReport;
   hostAudio?: HostAudioObservation;
   consoleErrors: string[];
@@ -245,6 +249,7 @@ export interface PlaySessionPage {
 
 interface ActivePlaySession {
   readonly sessionId: string;
+  readonly artifactDigestHex: string;
   readonly server: SealedArtifactServer;
   readonly page: PlaySessionPage;
   readonly url: string;
@@ -710,6 +715,7 @@ export class PlaytestSessionLifecycle {
         });
         sessionState = {
           sessionId: `ps-${randomUUID().slice(0, 12)}`,
+          artifactDigestHex: args.artifact.artifactDigestHex,
           server,
           page,
           url,
@@ -1042,17 +1048,17 @@ export class PlaytestSessionLifecycle {
 
     return this.runExclusiveOnSession(args.sessionId, combinedSignal, async (session) => {
       if (combinedSignal?.aborted) throw makeAbortError();
-      const [snapshot, interactiveElements, rawUiAudit, hasSceneProbe, hostAudio] = await Promise.all([
+      const [snapshot, interactiveElements, rawUiAudit, rawCanvasSample, hasSceneProbe, hostAudio] = await Promise.all([
         readSnapshotNullable(session.page),
         scanInteractiveElementsSafe(session.page),
         session.page.evaluate(IN_PAGE_RUN_UI_LAYOUT_AUDIT_FN).catch(() => null),
+        session.page.evaluate(IN_PAGE_SAMPLE_PURE_CANVAS_FN).catch(() => null),
         session.page
           .evaluate(() => Boolean((window as unknown as { __PRESSMAKE_SCENE_PROBE__?: unknown }).__PRESSMAKE_SCENE_PROBE__))
           .catch(() => false),
         readHostAudioSafe(session.page),
       ]);
 
-      const uiLayoutAudit = parseUiLayoutAuditReport(rawUiAudit);
       let sceneAudit: SceneAuditViewportReport | undefined;
       if (hasSceneProbe) {
         const rawScene = await session.page
@@ -1069,6 +1075,17 @@ export class PlaytestSessionLifecycle {
         }
       }
 
+      const pureCanvasSample = parsePureCanvasSample(rawCanvasSample);
+      const uiLayoutAudit = evaluateUiLayoutAudit(rawUiAudit, {
+        viewport: session.viewport,
+        phase: snapshot?.phase ?? "unknown",
+        ...(snapshot?.tick !== undefined ? { tick: snapshot.tick } : {}),
+        artifactDigestHex: session.artifactDigestHex,
+        ...(pureCanvasSample ? { pureCanvasSamples: [pureCanvasSample] } : {}),
+        ...(sceneAudit ? { sceneAudit } : {}),
+      });
+      const uiLayoutFixHints = uiLayoutAudit?.fixHints;
+
       return {
         sessionId: session.sessionId,
         viewport: session.viewport,
@@ -1076,6 +1093,7 @@ export class PlaytestSessionLifecycle {
         snapshot,
         interactiveElements,
         ...(uiLayoutAudit?.probeDetected ? { uiLayoutAudit } : {}),
+        ...(uiLayoutFixHints && uiLayoutFixHints.length > 0 ? { uiLayoutFixHints } : {}),
         ...(sceneAudit ? { sceneAudit } : {}),
         ...(hostAudio ? { hostAudio } : {}),
         consoleErrors: [...session.consoleErrors],

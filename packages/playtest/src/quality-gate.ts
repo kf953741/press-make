@@ -21,19 +21,34 @@ import {
   type HostAudioObservation,
 } from "./representative-audio.js";
 import { IN_PAGE_RUN_SCENE_AUDIT_FN, createEmptySceneAuditReport, parseSceneAuditViewportReport } from "./scene-audit.js";
+import {
+  IN_PAGE_RUN_UI_LAYOUT_AUDIT_FN,
+  IN_PAGE_SAMPLE_PURE_CANVAS_FN,
+  UI_LAYOUT_REPAIR_GUARDRAIL,
+  analyzePureCanvasFrame,
+  buildInPageUiLayoutAuditScript,
+  evaluateUiLayoutAudit,
+  parsePureCanvasSample,
+  parseUiLayoutAuditReport,
+  rankAndCapUiLayoutFixHints,
+  type CanvasCredibilitySample,
+  type SafeAreaInsets,
+  type UiLayoutAuditIssue,
+  type UiLayoutAuditReport,
+  type ViewportUiAuditReport,
+} from "./ui-layout-audit.js";
 export { IN_PAGE_RUN_SCENE_AUDIT_FN, createEmptySceneAuditReport, parseSceneAuditViewportReport };
-
-export interface UiLayoutAuditReport {
-  readonly probeDetected: boolean;
-  readonly clientWidth: number;
-  readonly scrollWidth: number;
-  readonly horizontalOverflowPx: number;
-  readonly undersizedTouchButtons: ReadonlyArray<{ label: string; width: number; height: number }>;
-  readonly clippedHudElements: ReadonlyArray<{ label: string; reason: string }>;
-  readonly overlappingControls: ReadonlyArray<{ a: string; b: string; overlapRatio: number }>;
-  readonly issues: readonly string[];
-  readonly passed: boolean;
-}
+export {
+  IN_PAGE_RUN_UI_LAYOUT_AUDIT_FN,
+  IN_PAGE_SAMPLE_PURE_CANVAS_FN,
+  UI_LAYOUT_REPAIR_GUARDRAIL,
+  evaluateUiLayoutAudit,
+  parseUiLayoutAuditReport,
+  rankAndCapUiLayoutFixHints,
+  type UiLayoutAuditIssue,
+  type UiLayoutAuditReport,
+  type ViewportUiAuditReport,
+};
 
 export interface VisualFrameMetrics {
   readonly width: number;
@@ -569,7 +584,15 @@ function evaluateQuality(input: QualityGateInput, requirements: ReturnType<typeo
       [rt.lookPreset, rt.renderCapabilityTier, geometry?.focalGeometry ?? rt.heroAssetKind, "foreground ratio=" + craft.foregroundBoxRatio].join(", "));
   const uiLayout = rt.uiLayoutAudit;
   const uiLayoutDetected = Boolean(uiLayout?.probeDetected);
-  const uiLayoutFailed = uiLayoutDetected && uiLayout?.passed === false;
+  const uiLayoutBlockingFindings = (uiLayout?.findings ?? []).filter((f) => f.severity === "blocking");
+  const uiLayoutFailed = uiLayoutDetected && (uiLayout?.passed === false || uiLayoutBlockingFindings.length > 0);
+  const uiLayoutIssueDetails = uiLayoutBlockingFindings.length > 0
+    ? uiLayoutBlockingFindings.slice(0, 5).map((f) => `${f.code} (${f.target}${f.blocker ? `<-${f.blocker}` : ""}): ${f.hint}`)
+    : [...(uiLayout?.issues ?? [])];
+  const uiLayoutFixHints = rankAndCapUiLayoutFixHints(
+    uiLayout?.fixHints ?? uiLayout?.findings ?? [],
+    5,
+  );
   const sceneAuditRequired = Boolean(input.sceneAuditPolicy) || sceneAuditDetected || uiLayoutFailed;
   const sceneAuditAvailable = input.sceneAuditPolicy ? boundSceneAudit : sceneAuditDetected || uiLayoutDetected;
   const sceneAuditPassed = sceneAuditBlocking.length === 0 && !uiLayoutFailed;
@@ -581,7 +604,7 @@ function evaluateQuality(input: QualityGateInput, requirements: ReturnType<typeo
     sceneAuditPassed,
     sceneAuditDetected && rawSceneAudit
       ? sceneAuditBlocking.length > 0 || uiLayoutFailed
-        ? [...sceneAuditBlocking.map(f => `${f.code}: ${f.message}`), ...(uiLayoutFailed ? uiLayout!.issues : [])].join("; ")
+        ? [...sceneAuditBlocking.map(f => `${f.code}: ${f.message}`), ...(uiLayoutFailed ? uiLayoutIssueDetails : [])].join("; ")
         : [
             `shadows=${rawSceneAudit.shadowMapEnabled ? "on" : "off"}(lights=${rawSceneAudit.activeShadowLightCount},casters=${rawSceneAudit.visibleShadowCasterCount},receivers=${rawSceneAudit.visibleShadowReceiverCount}${rawSceneAudit.shadowReceiverDeltaRatio !== undefined ? `,delta=${rawSceneAudit.shadowReceiverDeltaRatio}` : ""})`,
             `unlitTris=${rawSceneAudit.unlitOpaqueWorldTriangleRatio}`,
@@ -596,9 +619,9 @@ function evaluateQuality(input: QualityGateInput, requirements: ReturnType<typeo
             ...(uiLayoutDetected ? [`uiLayout=${uiLayout!.passed ? "ok" : "failed"}`] : []),
           ].join(", ")
       : uiLayoutDetected && uiLayout
-        ? uiLayout.passed
+        ? uiLayout.passed && !uiLayoutFailed
           ? `uiLayout=ok (overflow=${uiLayout.horizontalOverflowPx}px)`
-          : `UI layout audit failed: ${uiLayout.issues.join("; ")}`
+          : `UI layout audit failed: ${uiLayoutIssueDetails.join("; ")}`
         : input.sceneAuditPolicy ? "No scene audit bound to the gameplay frame" : "No live scene audit",
   );
   const backend = rt.rendererBackend ?? "unknown";
@@ -648,7 +671,9 @@ function evaluateQuality(input: QualityGateInput, requirements: ReturnType<typeo
     : !failed.length ? "deliverable" : "playable_needs_polish";
   return QualityAssessmentSchema.parse({ schemaVersion: 1, archetypeId: requirements.archetypeId,
     artifactDigestHex: input.artifactDigestHex, suiteVersion: input.suiteVersion, renderBackend: backend,
-    tier, score0to10, checks, rejectionReasons: reasons, createdAt: new Date().toISOString() });
+    tier, score0to10, checks, rejectionReasons: reasons,
+    ...(uiLayoutFixHints.length > 0 ? { uiLayoutFixHints, uiLayoutRepairGuidance: UI_LAYOUT_REPAIR_GUARDRAIL } : {}),
+    createdAt: new Date().toISOString() });
 }
 
 export interface ViewportQuality {
@@ -656,6 +681,8 @@ export interface ViewportQuality {
   frames: QualityGateInput["frames"];
   runtime: RuntimeQualitySignal;
   capturedFrames?: Pick<VisualViewportEvidence, "playing" | "action">;
+  uiLayoutAudit?: UiLayoutAuditReport;
+  uiLayoutFixHints?: readonly UiLayoutAuditIssue[];
 }
 
 /** Write the exact selected PNG bytes used for scoring, with stable paths relative to the evidence store. */
@@ -674,6 +701,23 @@ export async function persistViewportQualityFrames(
       sha256Hex: sha256Hex(png),
       tick,
     };
+  }
+  const boundRef = run.capturedFrames.action?.path ?? run.capturedFrames.playing?.path;
+  if (boundRef) {
+    const attachRef = (list: readonly UiLayoutAuditIssue[]): UiLayoutAuditIssue[] =>
+      list.map((item) => (item.screenshotRef ? item : { ...item, screenshotRef: boundRef }));
+    if (run.uiLayoutFixHints?.length) {
+      run.uiLayoutFixHints = attachRef(run.uiLayoutFixHints);
+    }
+    const bindReport = (report: UiLayoutAuditReport): UiLayoutAuditReport => ({
+      ...report,
+      ...(report.findings ? { findings: attachRef(report.findings) } : {}),
+      ...(report.fixHints ? { fixHints: attachRef(report.fixHints) } : {}),
+    });
+    if (run.uiLayoutAudit) run.uiLayoutAudit = bindReport(run.uiLayoutAudit);
+    if (run.runtime.uiLayoutAudit) {
+      (run.runtime as { uiLayoutAudit?: UiLayoutAuditReport }).uiLayoutAudit = bindReport(run.runtime.uiLayoutAudit);
+    }
   }
 }
 
@@ -979,7 +1023,17 @@ export function assessViewportQuality(digest: string, suite: string, profile: Pl
   });
   const required = checks.filter(c => c.required);
   const score0to10 = Number((10 * required.reduce((sum,c) => sum + c.score, 0) / required.length).toFixed(2));
-  return { ...worst, checks, score0to10, rejectionReasons: assessments.flatMap(a => a.rejectionReasons) };
+  const combinedHints = rankAndCapUiLayoutFixHints([
+    ...assessments.flatMap((a) => a.uiLayoutFixHints ?? []),
+    ...runs.flatMap((r) => r.uiLayoutFixHints ?? r.uiLayoutAudit?.fixHints ?? r.runtime.uiLayoutAudit?.fixHints ?? []),
+  ], 5);
+  return {
+    ...worst,
+    checks,
+    score0to10,
+    rejectionReasons: assessments.flatMap(a => a.rejectionReasons),
+    ...(combinedHints.length > 0 ? { uiLayoutFixHints: combinedHints, uiLayoutRepairGuidance: UI_LAYOUT_REPAIR_GUARDRAIL } : {}),
+  };
 }
 
 type ProbeValue = number | boolean;
@@ -1099,9 +1153,12 @@ function summarizeQualityWindow(
   };
 }
 
-/** Captures both gameplay frames, audio changes and paired tuning trials in one live page. */
+/** Captures both gameplay frames, audio changes, pure-canvas credibility, UI layout audit, and paired tuning trials in one live page. */
 export async function collectViewportQuality(options: {
   viewport: ViewportId; profile: PlaytestProfile; seed: number;
+  artifactDigestHex?: string;
+  injectedSafeAreaInsets?: SafeAreaInsets;
+  screenshotRef?: string;
   evaluate: (script: string) => Promise<unknown>;
   capture: (label: "playing" | "action") => Promise<Buffer | undefined>;
   observeGameplayCanvas?: () => Promise<void>;
@@ -1126,7 +1183,23 @@ export async function collectViewportQuality(options: {
   const step = (ticks: number, boost: boolean) => hook + ".step?.(" + ticks + "," + JSON.stringify({ ...inputs, boost }) + ")";
   const reset = hook + ".restart?.(" + seed + ",true);";
   const waitFrame = () => evaluate("new Promise(resolve => setTimeout(resolve, 16))");
-  const captureAuditFrame = async (includeAudit: boolean, triggerStep?: string) => {
+  const pureCanvasSamples: CanvasCredibilitySample[] = [];
+  let rawUiAuditSnapshot: unknown = null;
+  let uiLayoutAudit: UiLayoutAuditReport | undefined;
+  let uiLayoutFixHints: UiLayoutAuditIssue[] = [];
+  const pushCanvasSample = (sample: CanvasCredibilitySample | undefined) => {
+    if (!sample || !sample.readable || sample.opaqueRatio < 0.05) return;
+    if (pureCanvasSamples.length < 8) pureCanvasSamples.push(sample);
+  };
+  const samplePureCanvasDom = async (inputExercised = false) => {
+    if (pureCanvasSamples.length >= 6) return;
+    const rawSample = await evaluate(IN_PAGE_SAMPLE_PURE_CANVAS_FN).catch(() => null);
+    const parsed = parsePureCanvasSample(rawSample);
+    if (parsed?.readable) {
+      pushCanvasSample({ ...parsed, inputExercised });
+    }
+  };
+  const captureAuditFrame = async (includeAudit: boolean, triggerStep?: string, inputExercised = false) => {
     if (profile.engineId !== "three-3d") return undefined;
     const captureCall = "window.__pmCaptureGameplayAuditFrame?.(" +
       (includeAudit ? "() => " + IN_PAGE_RUN_SCENE_AUDIT_FN : "") + ") ?? null";
@@ -1139,6 +1212,19 @@ export async function collectViewportQuality(options: {
     if (atom?.phase !== "playing" || !Number.isSafeInteger(atom.tick) || typeof atom.png !== "string" ||
         !atom.png.startsWith("data:image/png;base64,")) return undefined;
     const png = Buffer.from(atom.png.slice("data:image/png;base64,".length), "base64");
+    // Record pure-canvas credibility even when the rendered WebGL buffer is opaque all-black so
+    // a bright DOM HUD fallback screenshot can never mask a dead black WebGL canvas.
+    try {
+      const pureSample = analyzePureCanvasFrame(png, {
+        phase: "playing",
+        tick: atom.tick!,
+        source: "audit-frame",
+        inputExercised,
+      });
+      pushCanvasSample(pureSample);
+    } catch {
+      // Ignore malformed PNG here; analyzePngVisualMetrics below handles decoding failures.
+    }
     // A transparent/cleared buffer is not part of the visible gameplay. Apart from rejecting
     // it, do not substitute screenshots from a second render or a different simulation tick.
     const metrics = analyzePngVisualMetrics(png);
@@ -1169,6 +1255,9 @@ export async function collectViewportQuality(options: {
     let canvasStart = hasAuditCapturer ? await captureAuditFrame(false) : undefined;
     if (!canvasStart && hasAuditCapturer && (replay || hasStep)) {
       canvasStart = await captureAuditFrame(false, step(1, false));
+    }
+    if (!hasAuditCapturer) {
+      await samplePureCanvasDom(false);
     }
     if (hasStep) {
       automaticStepDisabled = await evaluate(
@@ -1209,17 +1298,24 @@ export async function collectViewportQuality(options: {
       if (captureFrame && action.tick > minActionTick) {
         captureInvocations += 1;
         lastCaptureInvocationTick = action.tick;
-        const atomic = canvasCapture ? (preArmedAtomic !== undefined ? preArmedAtomic : await captureAuditFrame(true)) : undefined;
+        const atomic = canvasCapture
+          ? (preArmedAtomic !== undefined ? preArmedAtomic : await captureAuditFrame(true, undefined, inputExercised))
+          : hasAuditCapturer
+            ? await captureAuditFrame(false, undefined, inputExercised)
+            : undefined;
         if (canvasCapture && (!atomic || atomic.seed !== action.seed || atomic.sceneId !== action.sceneId ||
             atomic.tick < action.tick || atomic.tick <= minActionTick)) return true;
-        const second = atomic?.png ?? await capture("action");
+        if (!hasAuditCapturer) {
+          await samplePureCanvasDom(inputExercised);
+        }
+        const second = (canvasCapture ? atomic?.png : undefined) ?? await capture("action");
         const afterCapture = await read();
         if (!samePlayingRun(afterCapture)) return false;
         if (!second) return true;
         const motion = first ? computeViewportFrameMotion(first, second) : 0;
         if (motion >= bestMotion) {
           delete runtime.sceneAudit;
-          if (atomic) {
+          if (canvasCapture && atomic) {
             const audit = parseSceneAuditViewportReport(atomic.audit, viewport, profile.lookPreset,
               profile.sceneAuditPolicy, sceneAuditCameraContextForProfile(profile));
             if (audit?.probeDetected && audit.worldLuminanceSpreadP95P10 !== undefined) {
@@ -1228,11 +1324,33 @@ export async function collectViewportQuality(options: {
           }
           await options.observeGameplayCanvas?.();
           frames.actionPng = second;
-          frames.actionTick = atomic?.tick ?? action.tick;
+          frames.actionTick = (canvasCapture ? atomic?.tick : undefined) ?? action.tick;
           bestMotion = motion;
         }
       }
       return true;
+    };
+
+    const refreshUiLayoutAudit = (overrideSamples?: readonly CanvasCredibilitySample[]) => {
+      const evaluated = evaluateUiLayoutAudit(rawUiAuditSnapshot, {
+        viewport,
+        phase: lastPlaying.phase,
+        tick: frames.actionTick ?? lastPlaying.tick,
+        ...(options.artifactDigestHex ? { artifactDigestHex: options.artifactDigestHex } : {}),
+        ...(options.screenshotRef ? { screenshotRef: options.screenshotRef } : {}),
+        ...(options.injectedSafeAreaInsets ? { injectedSafeAreaInsets: options.injectedSafeAreaInsets } : {}),
+        pureCanvasSamples: overrideSamples ?? pureCanvasSamples,
+        ...(runtime.sceneAudit ? { sceneAudit: runtime.sceneAudit } : {}),
+        ...(frames.inputExercised !== undefined ? { inputExercised: frames.inputExercised } : {}),
+        ...(frames.localizedInputExercised !== undefined
+          ? { localizedInteractionVerified: frames.localizedInputExercised }
+          : {}),
+      });
+      if (evaluated?.probeDetected) {
+        uiLayoutAudit = evaluated;
+        uiLayoutFixHints = [...(evaluated.fixHints ?? [])];
+        runtime.uiLayoutAudit = evaluated;
+      }
     };
 
     await evaluate("(" + recordQualityWindow.toString() + ")()");
@@ -1245,7 +1363,7 @@ export async function collectViewportQuality(options: {
           const wantCapture = (!replay && !frames.actionPng) || stepped + ticks === target;
           if (wantCapture && canvasCapture) {
             if (ticks > 1) await evaluate(step(ticks - 1, true));
-            const atomic = await captureAuditFrame(true, step(1, true));
+            const atomic = await captureAuditFrame(true, step(1, true), true);
             stepped += ticks;
             if (!await observe(true, true, atomic)) break;
           } else {
@@ -1305,11 +1423,10 @@ export async function collectViewportQuality(options: {
         runtime.hostAudio = hostAudio;
         applyHostAudioObservation(runtime, hostAudio);
       }
-      const rawUiAudit = await evaluate(IN_PAGE_RUN_UI_LAYOUT_AUDIT_FN).catch(() => null);
-      const uiLayoutAudit = parseUiLayoutAuditReport(rawUiAudit);
-      if (uiLayoutAudit?.probeDetected) {
-        runtime.uiLayoutAudit = uiLayoutAudit;
-      }
+      rawUiAuditSnapshot = await evaluate(
+        buildInPageUiLayoutAuditScript(options.injectedSafeAreaInsets),
+      ).catch(() => null);
+      refreshUiLayoutAudit();
     }
     const probe = profile.experienceProbe;
     if (isCustom3D && hasAuditCapturer && probe?.metric && options.replayRepresentativeAction &&
@@ -1320,7 +1437,7 @@ export async function collectViewportQuality(options: {
       const before = await captureAuditFrame(false);
       if (before && before.seed === baseline.seed && before.sceneId === baseline.sceneId) {
         await options.replayRepresentativeAction(probe);
-        const action = await captureAuditFrame(true);
+        const action = await captureAuditFrame(true, undefined, true);
         if (action && action.tick > before.tick && action.seed === before.seed && action.sceneId === before.sceneId) {
           const audit = parseSceneAuditViewportReport(action.audit, viewport, profile.lookPreset,
             profile.sceneAuditPolicy, sceneAuditCameraContextForProfile(profile));
@@ -1365,6 +1482,10 @@ export async function collectViewportQuality(options: {
               if (localizedMotion) frames.localizedInputExercised = true;
               runtime.sceneAudit = { ...audit, actionFrame: { tick: action.tick, sha256Hex: sha256Hex(action.png) } };
               await options.observeGameplayCanvas?.();
+              refreshUiLayoutAudit([
+                analyzePureCanvasFrame(before.png, { phase: "playing", tick: before.tick, source: "audit-frame", inputExercised: false }),
+                analyzePureCanvasFrame(action.png, { phase: "playing", tick: action.tick, source: "audit-frame", inputExercised: true }),
+              ]);
             }
           }
         }
@@ -1394,234 +1515,11 @@ export async function collectViewportQuality(options: {
     // Retain partial observations so missing evidence is reported as unverified.
     runtime.degradedReason = String(err);
   }
-  return { viewport, frames, runtime };
-}
-
-export function parseUiLayoutAuditReport(raw: unknown): UiLayoutAuditReport | undefined {
-  if (!raw || typeof raw !== "object") return undefined;
-  const r = raw as Record<string, unknown>;
-  if (typeof r.probeDetected !== "boolean") return undefined;
-  const num = (v: unknown) => typeof v === "number" && Number.isFinite(v) ? Math.max(0, v) : 0;
-  const undersizedTouchButtons = Array.isArray(r.undersizedTouchButtons)
-    ? r.undersizedTouchButtons.filter((x): x is { label: string; width: number; height: number } =>
-        Boolean(x && typeof x === "object" && typeof (x as Record<string, unknown>).label === "string" &&
-          typeof (x as Record<string, unknown>).width === "number" && typeof (x as Record<string, unknown>).height === "number"))
-    : [];
-  const clippedHudElements = Array.isArray(r.clippedHudElements)
-    ? r.clippedHudElements.filter((x): x is { label: string; reason: string } =>
-        Boolean(x && typeof x === "object" && typeof (x as Record<string, unknown>).label === "string" &&
-          typeof (x as Record<string, unknown>).reason === "string"))
-    : [];
-  const overlappingControls = Array.isArray(r.overlappingControls)
-    ? r.overlappingControls.filter((x): x is { a: string; b: string; overlapRatio: number } =>
-        Boolean(x && typeof x === "object" && typeof (x as Record<string, unknown>).a === "string" &&
-          typeof (x as Record<string, unknown>).b === "string" && typeof (x as Record<string, unknown>).overlapRatio === "number"))
-    : [];
-  const issues = Array.isArray(r.issues)
-    ? r.issues.filter((x): x is string => typeof x === "string")
-    : [];
   return {
-    probeDetected: r.probeDetected,
-    clientWidth: Math.round(num(r.clientWidth)),
-    scrollWidth: Math.round(num(r.scrollWidth)),
-    horizontalOverflowPx: Math.round(num(r.horizontalOverflowPx)),
-    undersizedTouchButtons,
-    clippedHudElements,
-    overlappingControls,
-    issues,
-    passed: typeof r.passed === "boolean" ? r.passed : issues.length === 0,
+    viewport,
+    frames,
+    runtime,
+    ...(uiLayoutAudit ? { uiLayoutAudit } : {}),
+    ...(uiLayoutFixHints.length > 0 ? { uiLayoutFixHints } : {}),
   };
 }
-
-/**
- * Browser-evaluated DOM layout audit for all viewports (2D/3D/Godot): detects horizontal
- * overflow, visible touch controls smaller than 36px, clipped HUD text, and overlapping controls.
- */
-export const IN_PAGE_RUN_UI_LAYOUT_AUDIT_FN = String.raw`(() => {
-  const empty = () => ({
-    probeDetected: false,
-    clientWidth: 0,
-    scrollWidth: 0,
-    horizontalOverflowPx: 0,
-    undersizedTouchButtons: [],
-    clippedHudElements: [],
-    overlappingControls: [],
-    issues: [],
-    passed: true,
-  });
-  try {
-    const doc = typeof document !== "undefined" ? document : null;
-    if (!doc || typeof doc.querySelectorAll !== "function") return empty();
-    const docEl = doc.documentElement;
-    const body = doc.body;
-    const clientWidth = Math.max(0, Math.round((docEl && docEl.clientWidth) || (typeof innerWidth === "number" ? innerWidth : 0)));
-    const clientHeight = Math.max(0, Math.round((docEl && docEl.clientHeight) || (typeof innerHeight === "number" ? innerHeight : 0)));
-    const scrollWidth = Math.max(
-      0,
-      Math.round(Math.max((docEl && docEl.scrollWidth) || 0, (body && body.scrollWidth) || 0)),
-    );
-    const horizontalOverflowPx = clientWidth > 0 ? Math.max(0, scrollWidth - clientWidth) : 0;
-    const issues = [];
-    if (clientWidth > 0 && horizontalOverflowPx > 1) {
-      issues.push("Horizontal viewport overflow: scrollWidth=" + scrollWidth + " > clientWidth=" + clientWidth);
-    }
-
-    const styleOf = typeof getComputedStyle === "function" ? getComputedStyle : null;
-    const isElementVisible = (el) => {
-      let cur = el;
-      while (cur && cur !== docEl) {
-        if (cur.hidden === true) return false;
-        const st = styleOf ? styleOf(cur) : null;
-        if (st && (st.display === "none" || st.visibility === "hidden" || st.visibility === "collapse" || Number(st.opacity) <= 0.05)) {
-          return false;
-        }
-        cur = cur.parentElement;
-      }
-      return true;
-    };
-    const labelOf = (el) => {
-      const id = el.id ? "#" + el.id : "";
-      const cls = typeof el.className === "string" && el.className.trim()
-        ? "." + el.className.trim().split(/\s+/).slice(0, 2).join(".")
-        : "";
-      const tag = String(el.tagName || "el").toLowerCase();
-      return (tag + id + cls).slice(0, 64);
-    };
-    const isTouchControl = (el, st) => {
-      const tag = String(el.tagName || "").toUpperCase();
-      const role = typeof el.getAttribute === "function" ? String(el.getAttribute("role") || "").toLowerCase() : "";
-      const interactive = tag === "BUTTON" || tag === "A" || tag === "INPUT" || role === "button";
-      if (!interactive) return false;
-      const id = String(el.id || "").toLowerCase();
-      const cls = typeof el.className === "string" ? el.className.toLowerCase() : "";
-      if (id === "btn-hud-restart" || id === "btn-mute" || id === "btn-pause" || cls.includes("hud-icon-btn")) return false;
-      const hasTouchAttr = typeof el.hasAttribute === "function" && (
-        el.hasAttribute("data-touch") || el.hasAttribute("data-control") || el.hasAttribute("data-pm-action") ||
-        el.hasAttribute("data-dir") || el.hasAttribute("data-direction")
-      );
-      if (id.startsWith("touch-") || hasTouchAttr || /\b(touch-btn|touch_btn|dpad|joystick|virtual-pad)\b/.test(cls)) {
-        return true;
-      }
-      if (typeof el.closest === "function" && el.closest(".touch-controls, .touch-pad, .dpad, .mobile-controls, [data-mobile-controls]")) {
-        return true;
-      }
-      if (st && st.touchAction === "none") return true;
-      return false;
-    };
-
-    const undersizedTouchButtons = [];
-    const clippedHudElements = [];
-    const overlappingControls = [];
-    const controlRects = [];
-    const hudRects = [];
-    const SKIP_TAGS = new Set(["HTML", "BODY", "CANVAS", "SCRIPT", "STYLE", "LINK", "META", "NOSCRIPT", "SVG", "PATH", "BR", "HR"]);
-    const nodes = doc.querySelectorAll("body *");
-    const limit = Math.min(nodes.length || 0, 1500);
-    const viewportArea = Math.max(1, clientWidth * clientHeight);
-
-    for (let i = 0; i < limit; i++) {
-      const el = nodes[i];
-      if (!el || typeof el.getBoundingClientRect !== "function") continue;
-      const tag = String(el.tagName || "").toUpperCase();
-      if (SKIP_TAGS.has(tag)) continue;
-      if (!isElementVisible(el)) continue;
-      const rect = el.getBoundingClientRect();
-      if (!rect || !(rect.width >= 1) || !(rect.height >= 1)) continue;
-      const st = styleOf ? styleOf(el) : null;
-      const label = labelOf(el);
-      const touch = isTouchControl(el, st);
-
-      if (touch) {
-        if (rect.width < 35.5 || rect.height < 35.5) {
-          undersizedTouchButtons.push({
-            label,
-            width: Number(rect.width.toFixed(1)),
-            height: Number(rect.height.toFixed(1)),
-          });
-        }
-        controlRects.push({ el, rect, label, isTouch: true });
-      } else if (tag === "BUTTON" || (typeof el.getAttribute === "function" && el.getAttribute("role") === "button")) {
-        controlRects.push({ el, rect, label, isTouch: false });
-      }
-
-      const hasDirectText = Array.from(el.childNodes || []).some((n) => n && n.nodeType === 3 && String(n.textContent || "").trim().length > 0);
-      const isTextLeaf = (!el.children || el.children.length === 0) && String(el.textContent || "").trim().length > 0;
-      const hasText = hasDirectText || isTextLeaf;
-      if (hasText && rect.width >= 2 && rect.height >= 2) {
-        const right = rect.left + rect.width;
-        const bottom = rect.top + rect.height;
-        const intersectsViewport = right > 0 && rect.left < clientWidth && bottom > 0 && rect.top < clientHeight;
-        if (intersectsViewport) {
-          const clipX = Boolean(st && (st.overflowX === "hidden" || st.overflowX === "clip" || st.textOverflow === "ellipsis"));
-          const clipY = Boolean(st && (st.overflowY === "hidden" || st.overflowY === "clip"));
-          const cw = Number(el.clientWidth || 0), sw = Number(el.scrollWidth || 0);
-          const ch = Number(el.clientHeight || 0), sh = Number(el.scrollHeight || 0);
-          if (clipX && cw > 0 && sw > cw + 2) {
-            clippedHudElements.push({ label, reason: "horizontal text clip (" + sw + ">" + cw + ")" });
-          } else if (clipY && ch > 0 && sh > ch + 2) {
-            clippedHudElements.push({ label, reason: "vertical text clip (" + sh + ">" + ch + ")" });
-          } else if (
-            clientWidth > 0 && clientHeight > 0 &&
-            !(rect.width >= clientWidth * 0.9 && rect.height >= clientHeight * 0.9) &&
-            (rect.left < -1 || right > clientWidth + 1 || rect.top < -1 || bottom > clientHeight + 1)
-          ) {
-            clippedHudElements.push({ label, reason: "extends outside viewport" });
-          }
-        }
-        if (!touch && rect.width * rect.height < viewportArea * 0.45) {
-          hudRects.push({ el, rect, label, isTouch: false });
-        }
-      }
-    }
-
-    const candidates = [...controlRects];
-    for (const h of hudRects) {
-      if (!candidates.some((c) => c.el === h.el)) candidates.push(h);
-    }
-    for (let i = 0; i < candidates.length; i++) {
-      const a = candidates[i];
-      for (let j = i + 1; j < candidates.length; j++) {
-        const b = candidates[j];
-        if (!a.isTouch && !b.isTouch) continue;
-        if (typeof a.el.contains === "function" && (a.el.contains(b.el) || b.el.contains(a.el))) continue;
-        const ar = a.rect, br = b.rect;
-        const ix = Math.max(0, Math.min(ar.left + ar.width, br.left + br.width) - Math.max(ar.left, br.left));
-        const iy = Math.max(0, Math.min(ar.top + ar.height, br.top + br.height) - Math.max(ar.top, br.top));
-        if (ix < 4 || iy < 4) continue;
-        const area = ix * iy;
-        const minArea = Math.min(ar.width * ar.height, br.width * br.height);
-        if (minArea > 0 && area / minArea > 0.15) {
-          overlappingControls.push({
-            a: a.label,
-            b: b.label,
-            overlapRatio: Number((area / minArea).toFixed(3)),
-          });
-        }
-      }
-    }
-
-    if (undersizedTouchButtons.length > 0) {
-      issues.push("Undersized touch buttons (<36px): " + undersizedTouchButtons.map((b) => b.label + "(" + b.width + "x" + b.height + ")").join(", "));
-    }
-    if (clippedHudElements.length > 0) {
-      issues.push("Clipped HUD text: " + clippedHudElements.map((c) => c.label + ":" + c.reason).join(", "));
-    }
-    if (overlappingControls.length > 0) {
-      issues.push("Overlapping touch/HUD controls: " + overlappingControls.map((o) => o.a + "<->" + o.b).join(", "));
-    }
-
-    return {
-      probeDetected: true,
-      clientWidth,
-      scrollWidth,
-      horizontalOverflowPx,
-      undersizedTouchButtons,
-      clippedHudElements,
-      overlappingControls,
-      issues,
-      passed: issues.length === 0,
-    };
-  } catch {
-    return empty();
-  }
-})()`;

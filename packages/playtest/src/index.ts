@@ -4,6 +4,7 @@ export * from "./core-assertions.js";
 export * from "./runner.js";
 export * from "./simulate.js";
 export * from "./quality-gate.js";
+export * from "./ui-layout-audit.js";
 export * from "./delivery-health-gate.js";
 export * from "./play-session.js";
 export * from "./play-session-playwright.js";

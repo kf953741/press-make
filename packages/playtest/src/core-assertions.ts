@@ -1173,6 +1173,27 @@ export function finalizeGatedEvidence(params: {
       }
     }
   }
+  for (const run of qualityRuns) {
+    const uiAudit = run.uiLayoutAudit ?? run.runtime.uiLayoutAudit;
+    const blockingFindings = (uiAudit?.findings ?? []).filter((f) => f.severity === "blocking");
+    const uiFailed = Boolean(uiAudit?.probeDetected && (uiAudit.passed === false || blockingFindings.length > 0));
+    if (uiFailed && !assertions.some((a) => a.id === "ui_layout_audit" && a.viewportId === run.viewport)) {
+      const topHints = (run.uiLayoutFixHints ?? uiAudit?.fixHints ?? blockingFindings).slice(0, 3);
+      const message = topHints.length > 0
+        ? topHints
+            .map((h) => `[${h.code}] ${h.target}${h.blocker ? `<-${h.blocker}` : ""}: ${h.hint}`)
+            .join("; ")
+        : (uiAudit?.issues ?? []).slice(0, 3).join("; ") || "UI layout or pure-canvas credibility audit failed";
+      assertions.push({
+        id: "ui_layout_audit",
+        viewportId: run.viewport,
+        name: "Dual-viewport UI layout, touch ergonomics, safe area, and pure canvas credibility",
+        mandatory: true,
+        passed: false,
+        message,
+      });
+    }
+  }
   const anyMandatoryFailed = assertions.some((a) => a.mandatory && !a.passed);
   const missingEvidenceFrames =
     params.contactSheetPaths.length < Math.max(1, params.profile.viewports.length);

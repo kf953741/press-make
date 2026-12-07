@@ -37,7 +37,10 @@ import {
   runHostSharedVerificationIfDeclared,
   type HostSharedVerificationResult,
 } from "../../verification/host-verification-bridge.js";
-import { buildCandidateInspectionOp } from "./candidate-build.js";
+import {
+  buildCandidateInspectionOp,
+  extractCandidatePlaytestUiLayoutHints,
+} from "./candidate-build.js";
 
 export function buildBriefFidelityChecklist(params: {
   creatorRequest?: string;
@@ -381,6 +384,15 @@ export async function playtestCandidateWorkspaceOp(
       ...(briefFidelityPolicy ? { briefFidelityPolicy } : {}),
       ...(directorVerificationChecklist.length > 0 ? { directorVerificationChecklist } : {}),
     });
+    const candidateUiLayoutHints = extractCandidatePlaytestUiLayoutHints(evidence);
+    const mergedBriefFidelityChecklist = candidateUiLayoutHints.checklistLines.length > 0
+      ? [
+          ...briefFidelityChecklist,
+          ...candidateUiLayoutHints.checklistLines.map(
+            (line, idx) => `${briefFidelityChecklist.length + idx + 1}. ${line}`,
+          ),
+        ]
+      : briefFidelityChecklist;
 
     if (params.retainBootedCandidate && !params.signal?.aborted && evidence.hookDetected &&
         !consoleErrors.length && !pageErrors.length &&
@@ -393,6 +405,13 @@ export async function playtestCandidateWorkspaceOp(
       });
     }
 
+    const baseSummary = promotable
+      ? `Candidate playtest passed (${passedCount}/${evidence.assertions.length})`
+      : `Candidate playtest found issues (${passedCount}/${evidence.assertions.length}): ${issueDetails.join("; ") || "Promotion gate rejected candidate"}`;
+    const summaryWithUiHints = candidateUiLayoutHints.summaryNote
+      ? `${baseSummary} | ${candidateUiLayoutHints.summaryNote}`
+      : baseSummary;
+
     return {
       ok: true,
       promotable,
@@ -404,9 +423,7 @@ export async function playtestCandidateWorkspaceOp(
       consoleErrors,
       pageErrors,
       gateReasons: gate.reasons,
-      summary: promotable
-        ? `Candidate playtest passed (${passedCount}/${evidence.assertions.length})`
-        : `Candidate playtest found issues (${passedCount}/${evidence.assertions.length}): ${issueDetails.join("; ") || "Promotion gate rejected candidate"}`,
+      summary: summaryWithUiHints,
       screenshotDataUrls: frames.map((frame) => frame.dataUrl),
       reviewContext: {
         ...(trustedCreatorRequest ? { creatorRequest: trustedCreatorRequest } : {}),
@@ -414,7 +431,7 @@ export async function playtestCandidateWorkspaceOp(
         ...(profile.experienceProbe ? { intendedResult: profile.experienceProbe.expected } : {}),
         ...(worldTheme ? { worldTheme } : {}),
         ...(briefFidelityPolicy ? { briefFidelityPolicy } : {}),
-        ...(briefFidelityChecklist.length > 0 ? { briefFidelityChecklist } : {}),
+        ...(mergedBriefFidelityChecklist.length > 0 ? { briefFidelityChecklist: mergedBriefFidelityChecklist } : {}),
         frames: frames.map((frame) => frame.name),
         observedActions: evidence.assertions
           .filter((a) => a.id === "representative_action_replayed" || a.id === "regression_probes_replayed")

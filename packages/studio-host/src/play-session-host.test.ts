@@ -7,6 +7,10 @@ import { encodePngRgba, type PlaytestExecutor } from "@pressmake/core";
 import { PlaytestSessionManager } from "@pressmake/playtest";
 import { PlaytestEvidenceSchema, type CodingRunRequest, type CodingSession, type SessionSnapshot } from "@pressmake/protocol";
 import { StudioHost, type StudioPlaySessionActionResult } from "./host.js";
+import {
+  enrichPlaySessionUiLayoutAudit,
+  extractCandidatePlaytestUiLayoutHints,
+} from "./host/turn-helpers/candidate-build.js";
 
 const tempDirs: string[] = [];
 const hosts: StudioHost[] = [];
@@ -360,4 +364,66 @@ describe("StudioHost interactive playSession routing & turn-scoped cleanup", () 
     expect(missingId.ok).toBe(false);
     expect(existsSync(projectDir)).toBe(true);
   }, 45_000);
+
+  it("surfaces ranked uiLayoutFixHints with coordinates, blocker ID, safe-area rect, and anti-hide repair guidance in inspect & candidate helpers", () => {
+    const hint = {
+      code: "TOUCH_CONTROL_OCCLUDED" as const,
+      severity: "blocking" as const,
+      confidence: "confirmed" as const,
+      viewport: "mobile" as const,
+      phase: "playing",
+      tick: 184,
+      target: "attack-heavy",
+      blocker: "round-hud",
+      rectCss: [298, 713, 48, 48] as [number, number, number, number],
+      safeRectCss: [0, 47, 390, 763] as [number, number, number, number],
+      screenshotRef: "frames/quality-mobile-action.png",
+      hint: "Move round-hud away from attack-heavy inside safeRectCss.",
+    };
+    const inspectEnriched = enrichPlaySessionUiLayoutAudit(
+      {
+        probeDetected: true,
+        viewport: "mobile",
+        clientWidth: 390,
+        scrollWidth: 390,
+        horizontalOverflowPx: 0,
+        safeRectCss: [0, 47, 390, 763],
+        undersizedTouchButtons: [],
+        clippedHudElements: [],
+        overlappingControls: [{ a: "attack-heavy", b: "round-hud", overlapRatio: 0.6, hitConfirmed: true, blocker: "round-hud" }],
+        findings: [hint],
+        fixHints: [hint],
+        issues: ["Overlapping touch/HUD controls"],
+        passed: false,
+      },
+      [hint],
+    );
+    expect(inspectEnriched.uiLayoutFixHints).toHaveLength(1);
+    expect(inspectEnriched.uiLayoutAudit?.uiLayoutFixHints).toEqual([expect.objectContaining({ target: "attack-heavy", blocker: "round-hud" })]);
+    expect(String(inspectEnriched.uiLayoutAudit?.repairGuidance)).toContain("Do NOT hide");
+    expect(inspectEnriched.summarySuffix).toContain("rect=[298,713,48,48]");
+    expect(inspectEnriched.summarySuffix).toContain("safeRect=[0,47,390,763]");
+    expect(inspectEnriched.summarySuffix).toContain('blocker="round-hud"');
+
+    const candidateHints = extractCandidatePlaytestUiLayoutHints({
+      assertions: [],
+      qualityAssessment: {
+        schemaVersion: 1,
+        artifactDigestHex: "b".repeat(64),
+        suiteVersion: "2.0.0",
+        archetypeId: "custom-2d-runtime",
+        renderBackend: "canvas2d",
+        tier: "graybox_rejected",
+        score0to10: 5,
+        checks: [{ id: "visual_scene_craft_audit", name: "UI audit", passed: false, required: true, score: 0, detail: "failed" }],
+        rejectionReasons: ["mobile: TOUCH_CONTROL_OCCLUDED"],
+        uiLayoutFixHints: [hint],
+        createdAt: new Date().toISOString(),
+      },
+    });
+    expect(candidateHints.uiLayoutFixHints).toHaveLength(1);
+    expect(candidateHints.checklistLines.join("\n")).toContain('target="attack-heavy"');
+    expect(candidateHints.checklistLines.join("\n")).toContain("Do NOT hide");
+    expect(candidateHints.summaryNote).toContain("safeRect=[0,47,390,763]");
+  });
 });

@@ -8,21 +8,29 @@ import {
   IN_PAGE_INSTALL_DELIVERY_HEALTH_PROBE_FN,
   IN_PAGE_PROBE_RUNTIME_FN,
   IN_PAGE_READ_DELIVERY_HEALTH_PROBE_FN,
+  IN_PAGE_RUN_UI_LAYOUT_AUDIT_FN,
+  IN_PAGE_SAMPLE_PURE_CANVAS_FN,
+  UI_LAYOUT_REPAIR_GUARDRAIL,
   assessNonBlankCanvasFrame,
   classifyAssetUrlKind,
   classifyHttpResponseAssetFailure,
   classifyRenderMode,
   collectInPageHealthFailures,
   decodeStandardPngRgba,
+  evaluateUiLayoutAudit,
   formatCdpExceptionDetails,
   inspectSealedArtifactBinaryAsset,
   isHarmlessAssetPath,
   parseCanvasFrameRect,
   parseInPageDeliveryHealthSnapshot,
+  parsePureCanvasSample,
+  rankAndCapUiLayoutFixHints,
   sanitizeDiagnosticUrl,
   startSealedArtifactServer,
+  type CanvasCredibilitySample,
   type RuntimeProbeResult,
   type SealedArtifactServer,
+  type UiLayoutAuditIssue,
 } from "@pressmake/playtest/kernel";
 import {
   VerificationEnvironmentProfileSchema,
@@ -1006,6 +1014,24 @@ export function createElectronSharedVerificationTransport(
                   8_000,
                   signal,
                 );
+                const pureCanvasSamples: CanvasCredibilitySample[] = [];
+                if (replayEvents) {
+                  const rawInitialCanvas = await page
+                    .evaluate<unknown>(IN_PAGE_SAMPLE_PURE_CANVAS_FN, 3_000, signal)
+                    .catch((err) => {
+                      if ((err as Error).name === "AbortError") throw err;
+                      return null;
+                    });
+                  const parsedInitialCanvas = parsePureCanvasSample(rawInitialCanvas);
+                  if (parsedInitialCanvas?.readable) {
+                    pureCanvasSamples.push({
+                      ...parsedInitialCanvas,
+                      phase: initialObs.phase ?? parsedInitialCanvas.phase,
+                      tick: initialObs.tick,
+                      inputExercised: false,
+                    });
+                  }
+                }
                 const startTick = initialObs.tick;
                 const endTick = startTick + spec.actionTrace.totalTicks;
                 let currentTick = startTick;
@@ -1094,6 +1120,56 @@ export function createElectronSharedVerificationTransport(
                       `[${vp.id}] [BLANK_FRAME:CONTEXT_LOST] WebGL rendering context lost during shared verification`,
                     );
                   }
+
+                  const [rawUiAudit, rawFinalCanvas] = await Promise.all([
+                    page.evaluate<unknown>(IN_PAGE_RUN_UI_LAYOUT_AUDIT_FN, 3_000, signal).catch((err) => {
+                      if ((err as Error).name === "AbortError") throw err;
+                      return null;
+                    }),
+                    page.evaluate<unknown>(IN_PAGE_SAMPLE_PURE_CANVAS_FN, 3_000, signal).catch((err) => {
+                      if ((err as Error).name === "AbortError") throw err;
+                      return null;
+                    }),
+                  ]);
+                  const parsedFinalCanvas = parsePureCanvasSample(rawFinalCanvas);
+                  if (parsedFinalCanvas?.readable) {
+                    pureCanvasSamples.push({
+                      ...parsedFinalCanvas,
+                      phase: final.phase ?? parsedFinalCanvas.phase,
+                      tick: final.tick,
+                      inputExercised: sortedEvents.length > 0,
+                      ...(runtimeHealth?.webglContextLost ? { webglContextLost: true } : {}),
+                    });
+                  }
+                  const uiLayoutAudit = evaluateUiLayoutAudit(rawUiAudit, {
+                    viewport: vp.id,
+                    phase: final.phase ?? "playing",
+                    tick: final.tick,
+                    artifactDigestHex: request.artifact.artifactDigestHex,
+                    pureCanvasSamples,
+                    inputExercised: sortedEvents.length > 0,
+                  });
+                  if (uiLayoutAudit?.probeDetected) {
+                    const fixHints = uiLayoutAudit.fixHints ?? [];
+                    const blockingFindings = (uiLayoutAudit.findings ?? []).filter((f) => f.severity === "blocking");
+                    for (const finding of blockingFindings.slice(0, 5)) {
+                      pageErrors.push(
+                        `[${vp.id}] [UI_LAYOUT:${finding.code}] target=${finding.target}` +
+                          (finding.blocker ? ` blocker=${finding.blocker}` : "") +
+                          ` rect=[${finding.rectCss.join(",")}] safeRect=[${finding.safeRectCss.join(",")}] hint=${finding.hint}`,
+                      );
+                    }
+                    return {
+                      ...final,
+                      metrics: {
+                        ...final.metrics,
+                        uiLayoutAudit,
+                        ...(fixHints.length > 0
+                          ? { uiLayoutFixHints: fixHints, uiLayoutRepairGuidance: UI_LAYOUT_REPAIR_GUARDRAIL }
+                          : {}),
+                      },
+                    };
+                  }
                 }
                 return final;
               } finally {
@@ -1121,6 +1197,13 @@ export function createElectronSharedVerificationTransport(
                 milestone: spec.milestone,
                 ...(baseline ? { idleMetrics: baseline.metrics } : {}),
               };
+              const desktopHints = Array.isArray(existingPrimary.metrics.uiLayoutFixHints)
+                ? (existingPrimary.metrics.uiLayoutFixHints as readonly UiLayoutAuditIssue[])
+                : [];
+              const mobileHints = Array.isArray(obs.metrics.uiLayoutFixHints)
+                ? (obs.metrics.uiLayoutFixHints as readonly UiLayoutAuditIssue[])
+                : [];
+              const combinedUiLayoutFixHints = rankAndCapUiLayoutFixHints([...desktopHints, ...mobileHints], 5);
               primaryObs = {
                 ...existingPrimary,
                 metrics: {
@@ -1129,6 +1212,12 @@ export function createElectronSharedVerificationTransport(
                   mobileTick: obs.tick,
                   mobileMetrics: obs.metrics,
                   viewportsVerified: viewportCountOk,
+                  ...(combinedUiLayoutFixHints.length > 0
+                    ? {
+                        uiLayoutFixHints: combinedUiLayoutFixHints,
+                        uiLayoutRepairGuidance: UI_LAYOUT_REPAIR_GUARDRAIL,
+                      }
+                    : {}),
                 },
               };
             }

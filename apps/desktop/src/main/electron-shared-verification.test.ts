@@ -526,4 +526,136 @@ describe("createElectronSharedVerificationTransport", () => {
     expect(brokenAssetsObs.missingAssets?.join("\n")).toContain("AudioContext.decodeAudioData failed");
     expect(brokenAssetsObs.pageErrors?.join("\n")).toContain("UnhandledPromiseRejection");
   });
+
+  it("surfaces dual-viewport uiLayoutAudit and top structured uiLayoutFixHints in Electron shared verification", async () => {
+    const outDir = await mkdtemp(path.join(os.tmpdir(), "pm-electron-shared-uilayout-"));
+    tempDirs.push(outDir);
+    const artifact = await makeMinimalArtifact(outDir);
+
+    const transport = createElectronSharedVerificationTransport({
+      createPage: async ({ viewport }) => {
+        let tick = 0;
+        return {
+          async goto() {},
+          async evaluate<T>(expr: string): Promise<T> {
+            if (expr.includes("typeof hook.isReady")) return true as T;
+            if (expr.includes("game.step(")) {
+              tick += Number(/let remaining = (\d+);/.exec(expr)?.[1] ?? 0);
+              return true as T;
+            }
+            if (expr.includes("safeAreaViolations")) {
+              if (viewport.id === "desktop") {
+                return {
+                  probeDetected: true,
+                  clientWidth: 1280,
+                  clientHeight: 720,
+                  scrollWidth: 1280,
+                  horizontalOverflowPx: 0,
+                  elementsFromPointAvailable: true,
+                  hasExplicitAuditMarkers: true,
+                  undersizedTouchButtons: [],
+                  sub44TouchButtons: [],
+                  clippedHudElements: [],
+                  overlappingControls: [],
+                  offscreenElements: [],
+                  safeAreaViolations: [],
+                  controls: [],
+                  hudElements: [],
+                  issues: [],
+                  passed: true,
+                } as T;
+              }
+              return {
+                probeDetected: true,
+                clientWidth: 390,
+                clientHeight: 844,
+                scrollWidth: 390,
+                horizontalOverflowPx: 0,
+                safeAreaInsets: { top: 47, right: 0, bottom: 34, left: 0 },
+                safeAreaSource: "injected",
+                safeRectCss: [0, 47, 390, 763],
+                elementsFromPointAvailable: true,
+                hasExplicitAuditMarkers: true,
+                undersizedTouchButtons: [],
+                sub44TouchButtons: [],
+                clippedHudElements: [],
+                overlappingControls: [
+                  {
+                    a: "button#attack-heavy.touch-btn",
+                    b: "div#round-hud",
+                    target: "attack-heavy",
+                    blocker: "round-hud",
+                    rectCss: [298, 713, 48, 48],
+                    overlapRatio: 0.62,
+                    hitConfirmed: true,
+                    isTouchTarget: true,
+                  },
+                ],
+                offscreenElements: [],
+                safeAreaViolations: [],
+                controls: [],
+                hudElements: [],
+                issues: ["Overlapping touch/HUD controls: button#attack-heavy.touch-btn<->div#round-hud"],
+                passed: false,
+              } as T;
+            }
+            return { tick, elapsedSec: tick / 60, phase: "playing", metrics: { ok: true }, events: [] } as T;
+          },
+          async dispatchKey() {},
+          async dispatchMouseClick() {},
+          async dispatchTouchTap() {},
+          async close() {},
+        };
+      },
+    });
+
+    const [obs] = await transport.runMilestones({
+      artifact,
+      startSceneId: "main",
+      requiresWebGL: false,
+      seed: 11,
+      suite: {
+        schemaVersion: 1,
+        suiteId: "ui-layout-suite",
+        suiteVersion: "1.0.0",
+        projectId: "proj-ui",
+        milestones: [
+          {
+            milestone: "core_action",
+            label: "Dual-viewport UI layout",
+            applicable: true,
+            entityIds: [],
+            requirementIds: [],
+            actionTrace: { schemaVersion: 1, seed: 11, fixedDt: 1 / 60, totalTicks: 4, events: [] },
+            assertions: [],
+          },
+        ],
+      },
+      milestones: [
+        {
+          milestone: "core_action",
+          label: "Dual-viewport UI layout",
+          applicable: true,
+          entityIds: [],
+          requirementIds: [],
+          actionTrace: { schemaVersion: 1, seed: 11, fixedDt: 1 / 60, totalTicks: 4, events: [] },
+          assertions: [],
+        },
+      ],
+    });
+
+    expect(obs?.pageErrors?.join("\n")).toContain("[mobile] [UI_LAYOUT:TOUCH_CONTROL_OCCLUDED]");
+    expect(obs?.pageErrors?.join("\n")).toContain("target=attack-heavy blocker=round-hud");
+    expect(obs?.metrics.uiLayoutFixHints).toEqual([
+      expect.objectContaining({
+        code: "TOUCH_CONTROL_OCCLUDED",
+        viewport: "mobile",
+        target: "attack-heavy",
+        blocker: "round-hud",
+        safeRectCss: [0, 47, 390, 763],
+      }),
+    ]);
+    expect(typeof obs?.metrics.uiLayoutRepairGuidance).toBe("string");
+    expect(String(obs?.metrics.uiLayoutRepairGuidance)).toContain("Do NOT hide");
+  });
 });
