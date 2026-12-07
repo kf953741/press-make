@@ -683,3 +683,90 @@ it("journals async image and speech operations with reference-byte fingerprintin
     result: { outcome: "completed", bytesBase64: wavBytes.toString("base64") },
   });
 });
+
+it("P0-3 & P1-6: DesktopMediaExecutor routes Voxa image-to-3d with default 10000 polycount, falls back legacy lowpoly_textured, and exposes friendly pending phase", async () => {
+  const { openRuntime } = await fixture();
+  const glb = generateProceduralGlbBuffer({ preset: "crate" }).glbBuffer;
+  const pngBytes = encodePngRgba({ width: 2, height: 2, rgba: new Uint8Array(16).fill(180) });
+  let exportTargetSeen: number | undefined;
+  let imageModeSeen: string | undefined;
+  let releaseExport!: () => void;
+  const exportGate = new Promise<void>((resolve) => { releaseExport = resolve; });
+
+  const fetchImpl = vi.fn<typeof fetch>(async (input, init) => {
+    const url = String(input);
+    if (url.startsWith("https://cdn.voxa3d.ai/opt10k.glb")) {
+      return new Response(new Uint8Array(glb), { status: 200, headers: { "Content-Type": "model/gltf-binary" } });
+    }
+    const rpc = JSON.parse(String(init?.body)) as {
+      id: number;
+      params?: { name?: string; arguments?: Record<string, unknown> };
+    };
+    const wrap = (payload: unknown) =>
+      Response.json({
+        jsonrpc: "2.0",
+        id: rpc.id,
+        result: { content: [{ type: "text", text: JSON.stringify(payload) }], structuredContent: payload },
+      });
+    const name = rpc.params?.name ?? "";
+    if (name === "upload_image") return wrap({ id: "img_voxa_01" });
+    if (name === "image_to_3d") {
+      imageModeSeen = String(rpc.params?.arguments?.mode ?? "");
+      return wrap({ id: "task_voxa_i23d_01", status: "PENDING" });
+    }
+    if (name === "get_task") {
+      return wrap({
+        id: "task_voxa_i23d_01",
+        mode: "textured",
+        status: "SUCCEEDED",
+        progress: 100,
+        model_urls: { glb: "https://cdn.voxa3d.ai/raw.glb" },
+      });
+    }
+    if (name === "create_export") {
+      exportTargetSeen = Number(rpc.params?.arguments?.target_polycount);
+      await exportGate;
+      return wrap({ id: "exp_10k_01", status: "ready", model_url: "https://cdn.voxa3d.ai/opt10k.glb" });
+    }
+    throw new Error(`Unexpected Voxa tool: ${name}`);
+  });
+
+  const runtime = openRuntime(fetchImpl);
+  try {
+    const accepted = await runtime.generateModel3d(
+      {
+        projectId,
+        idempotencyKey: "op-voxa-i23d-10k",
+        providerId: "voxa3d",
+        modelId: "lowpoly_textured",
+        mode: "image-to-3d",
+        prompt: "Astral hero from concept art",
+        referenceImage: {
+          dataBase64: pngBytes.toString("base64"),
+          mediaType: "image/png",
+        },
+      },
+      signal,
+      { waitBudgetMs: 0 },
+    );
+    expect(accepted).toMatchObject({
+      outcome: "pending",
+      provider: "voxa3d",
+      model: "textured",
+      phase: "queued",
+      stageMessage: expect.stringContaining("排队等待空位"),
+    });
+
+    releaseExport();
+    const collected = await runtime.resumeMediaOperation(projectId, "model3d", "op-voxa-i23d-10k", signal, {
+      waitBudgetMs: 5_000,
+    });
+    expect(collected.kind).toBe("model3d");
+    expect(collected.result.outcome).toBe("completed");
+    expect(imageModeSeen).toBe("textured");
+    expect(exportTargetSeen).toBe(10_000);
+  } finally {
+    releaseExport();
+    await runtime.disposeAll();
+  }
+});

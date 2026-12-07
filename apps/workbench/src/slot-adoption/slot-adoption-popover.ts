@@ -13,6 +13,8 @@ import type {
 } from "../types.js";
 import {
   SLOT_ADOPT_POPOVER_WIDTH_PX,
+  buildModel3dAiGeneratorContext,
+  buildModel3dSlotSummary,
   canMutateSlotAdoption,
   computeSlotAdoptionPopoverLayout,
   extractSessionReferenceImages,
@@ -21,11 +23,14 @@ import {
   isRasterSlotKind,
   isUnverifiedInlineRejection,
   resolveExplicitStageSlot,
+  resolveModel3dPreviewCandidatePaths,
   validateReferenceImageDataUrlForSlot,
+  type Model3dAiGeneratorContext,
   type SessionReferenceImage,
   type SlotAdoptionPreviewState,
   type SlotAdoptionStatus,
 } from "./slot-adoption-model.js";
+import { OPEN_3D_AI_GENERATOR_EVENT } from "../workshop/media-tasks-and-ai-gen.js";
 
 interface RuntimeSessionAdoptionPayload {
   readonly result: {
@@ -75,6 +80,7 @@ export interface SlotAdoptionControllerOptions {
     captureFreeze: boolean;
   }) => Promise<unknown>;
   readonly onOpenAssetsWorkshop: () => void;
+  readonly onOpen3dAiGenerator?: (context: Model3dAiGeneratorContext) => void;
   readonly onAfterMutationSync: () => void;
   readonly onReselectEntityAfterMount?: (entityId: string) => void;
   readonly isImageGenReady?: () => boolean;
@@ -153,6 +159,49 @@ function createSwapIconSvg(): SVGSVGElement {
   return svg;
 }
 
+function createModel3dEmblemSvg(size = 28): SVGSVGElement {
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("width", String(size));
+  svg.setAttribute("height", String(size));
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("fill", "none");
+  svg.setAttribute("aria-hidden", "true");
+  const top = document.createElementNS(ns, "path");
+  top.setAttribute("d", "M12 3.2L19.6 7.5 12 11.8 4.4 7.5 12 3.2z");
+  top.setAttribute("fill", "currentColor");
+  top.setAttribute("fill-opacity", "0.16");
+  const left = document.createElementNS(ns, "path");
+  left.setAttribute("d", "M4.4 7.5L12 11.8v8.8L4.4 16.3V7.5z");
+  left.setAttribute("fill", "currentColor");
+  left.setAttribute("fill-opacity", "0.08");
+  const outline = document.createElementNS(ns, "path");
+  outline.setAttribute("d", "M12 3.2L19.6 7.5v8.8L12 20.6l-7.6-4.3V7.5L12 3.2zM12 11.8v8.8M12 11.8L4.4 7.5M12 11.8l7.6-4.3");
+  outline.setAttribute("stroke", "currentColor");
+  outline.setAttribute("stroke-width", "1.45");
+  outline.setAttribute("stroke-linejoin", "round");
+  svg.append(top, left, outline);
+  return svg;
+}
+
+function createSparkIconSvg(): SVGSVGElement {
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("width", "13");
+  svg.setAttribute("height", "13");
+  svg.setAttribute("viewBox", "0 0 16 16");
+  svg.setAttribute("fill", "none");
+  svg.setAttribute("stroke", "currentColor");
+  svg.setAttribute("stroke-width", "1.5");
+  svg.setAttribute("stroke-linecap", "round");
+  svg.setAttribute("stroke-linejoin", "round");
+  svg.setAttribute("aria-hidden", "true");
+  const star = document.createElementNS(ns, "path");
+  star.setAttribute("d", "M8 2.2l1.4 3.6L13 7.2l-3.6 1.4L8 12.2 6.6 8.6 3 7.2l3.6-1.4L8 2.2z");
+  svg.appendChild(star);
+  return svg;
+}
+
 export function createSlotAdoptionController(opts: SlotAdoptionControllerOptions): SlotAdoptionController {
   const { desktop, stage, state, t } = opts;
   const { project: projectState, turn: turnState, stage: stageState } = state;
@@ -173,7 +222,10 @@ export function createSlotAdoptionController(opts: SlotAdoptionControllerOptions
   let savedInfo: { revision: number; previousRevision: number; slotId: string } | null = null;
   let stageTabActive = true;
   let preservingPopoverForOp: number | null = null;
-  const baselineThumbCache = new Map<string, { dataUrl: string; width?: number; height?: number }>();
+  const baselineThumbCache = new Map<
+    string,
+    { dataUrl?: string; width?: number; height?: number; bytes?: number; triangleCount?: number }
+  >();
   const pendingBaselineThumbs = new Set<string>();
 
   // 1. Mount Stage Selection Quick Chip Button inside #selection-chip
@@ -253,9 +305,12 @@ export function createSlotAdoptionController(opts: SlotAdoptionControllerOptions
     return `${sessionId}:${slot.slotId}:${slot.adoptedPath}:${slot.adoptedHash}`;
   }
 
-  function rememberBaseline(key: string, preview: { dataUrl: string; width?: number; height?: number }): void {
+  function rememberBaseline(
+    key: string,
+    preview: { dataUrl?: string; width?: number; height?: number; bytes?: number; triangleCount?: number },
+  ): void {
     baselineThumbCache.set(key, preview);
-    if (baselineThumbCache.size > 8) {
+    if (baselineThumbCache.size > 12) {
       const oldest = baselineThumbCache.keys().next().value;
       if (oldest) baselineThumbCache.delete(oldest);
     }
@@ -263,35 +318,89 @@ export function createSlotAdoptionController(opts: SlotAdoptionControllerOptions
 
   async function ensureBaselineThumbLoaded(slot: AssetSlotEntry): Promise<void> {
     const snap = projectState.snapshot;
-    if (!snap || !isRasterSlotKind(slot.kind) || typeof desktop.readWorkspaceMediaAsset !== "function") return;
+    if (!snap || typeof desktop.readWorkspaceMediaAsset !== "function") return;
+    if (!isRasterSlotKind(slot.kind) && slot.kind !== "model3d") return;
     const key = baselineCacheKey(snap.projectSessionId, slot);
     if (baselineThumbCache.has(key) || pendingBaselineThumbs.has(key)) return;
     pendingBaselineThumbs.add(key);
     const fixedSessionId = snap.projectSessionId;
     const fixedProjectId = snap.project.projectId;
+    const isStillCurrent = () =>
+      !projectState.projectSwitching &&
+      boundProjectSessionId === fixedSessionId &&
+      projectState.snapshot?.projectSessionId === fixedSessionId &&
+      projectState.snapshot?.project.projectId === fixedProjectId;
+
     try {
-      const media = await desktop.readWorkspaceMediaAsset({
-        projectId: fixedProjectId,
-        projectSessionId: fixedSessionId,
-        relPath: slot.adoptedPath,
-      });
-      if (
-        projectState.projectSwitching ||
-        boundProjectSessionId !== fixedSessionId ||
-        projectState.snapshot?.projectSessionId !== fixedSessionId ||
-        projectState.snapshot?.project.projectId !== fixedProjectId
-      ) {
+      if (isRasterSlotKind(slot.kind)) {
+        const media = await desktop.readWorkspaceMediaAsset({
+          projectId: fixedProjectId,
+          projectSessionId: fixedSessionId,
+          relPath: slot.adoptedPath,
+        });
+        if (!isStillCurrent()) return;
+        if (media?.dataUrl) {
+          rememberBaseline(key, {
+            dataUrl: media.dataUrl,
+            ...(media.width !== undefined ? { width: media.width } : {}),
+            ...(media.height !== undefined ? { height: media.height } : {}),
+            ...(media.bytes !== undefined ? { bytes: media.bytes } : {}),
+          });
+          if (popoverOpen && activeSlot?.slotId === slot.slotId) {
+            renderPopover();
+          }
+        }
         return;
       }
-      if (media?.dataUrl) {
-        rememberBaseline(key, {
-          dataUrl: media.dataUrl,
-          ...(media.width !== undefined ? { width: media.width } : {}),
-          ...(media.height !== undefined ? { height: media.height } : {}),
-        });
-        if (popoverOpen && activeSlot?.slotId === slot.slotId) {
-          renderPopover();
+
+      // model3d slot: probe associated preview/reference thumbnail first, and load model metadata (bytes/triangles)
+      let previewDataUrl: string | undefined;
+      const previewCandidates = resolveModel3dPreviewCandidatePaths(slot, snap.assetsManifest?.slots);
+      for (const relPath of previewCandidates) {
+        if (!isStillCurrent()) return;
+        try {
+          const thumb = await desktop.readWorkspaceMediaAsset({
+            projectId: fixedProjectId,
+            projectSessionId: fixedSessionId,
+            relPath,
+          });
+          if (thumb?.kind === "image" && thumb.dataUrl) {
+            previewDataUrl = thumb.dataUrl;
+            break;
+          }
+        } catch {
+          // Candidate thumbnail is optional; try next path.
         }
+      }
+
+      let modelBytes: number | undefined;
+      let triangleCount: number | undefined;
+      if (isStillCurrent()) {
+        try {
+          const modelMeta = await desktop.readWorkspaceMediaAsset({
+            projectId: fixedProjectId,
+            projectSessionId: fixedSessionId,
+            relPath: slot.adoptedPath,
+          });
+          if (typeof modelMeta?.bytes === "number" && Number.isFinite(modelMeta.bytes)) {
+            modelBytes = modelMeta.bytes;
+          }
+          if (typeof modelMeta?.glb?.triangleCount === "number" && Number.isFinite(modelMeta.glb.triangleCount)) {
+            triangleCount = modelMeta.glb.triangleCount;
+          }
+        } catch {
+          // Metadata lookup is best-effort only.
+        }
+      }
+
+      if (!isStillCurrent()) return;
+      rememberBaseline(key, {
+        ...(previewDataUrl ? { dataUrl: previewDataUrl } : {}),
+        ...(modelBytes !== undefined ? { bytes: modelBytes } : {}),
+        ...(triangleCount !== undefined ? { triangleCount } : {}),
+      });
+      if (popoverOpen && activeSlot?.slotId === slot.slotId) {
+        renderPopover();
       }
     } catch {
       // Baseline preview thumbnail is best-effort only.
@@ -468,7 +577,7 @@ export function createSlotAdoptionController(opts: SlotAdoptionControllerOptions
 
   function formatSpecSubtitle(slot: AssetSlotEntry): string {
     if (slot.kind === "model3d") {
-      return t("slotAdopt.specSummaryModel", { slotId: slot.slotId });
+      return `3D 模型槽位 · ${slot.slotId}`;
     }
     if (slot.expectedWidth && slot.expectedHeight) {
       return t("slotAdopt.specSummary", {
@@ -480,17 +589,105 @@ export function createSlotAdoptionController(opts: SlotAdoptionControllerOptions
     return t("slotAdopt.specSummaryAny", { slotId: slot.slotId });
   }
 
-  function buildArtCell(labelText: string, metaText: string, dataUrl: string | null, emptyText: string): HTMLElement {
+  function open3dAiGeneratorForSlot(slot: AssetSlotEntry, switchOnly = false): void {
+    const genCtx = buildModel3dAiGeneratorContext(slot);
+    closePopover();
+    if (!switchOnly && opts.onOpen3dAiGenerator) {
+      opts.onOpen3dAiGenerator(genCtx);
+      return;
+    }
+    opts.onOpenAssetsWorkshop();
+    if (typeof window !== "undefined" && typeof CustomEvent === "function") {
+      window.dispatchEvent(
+        new CustomEvent(OPEN_3D_AI_GENERATOR_EVENT, {
+          detail: switchOnly ? { slotId: slot.slotId, switchOnly: true } : genCtx,
+        }),
+      );
+    }
+  }
+
+  function buildModel3dSummaryCard(
+    slot: AssetSlotEntry,
+    baseline?: { dataUrl?: string; bytes?: number; triangleCount?: number },
+  ): HTMLElement {
+    const summary = buildModel3dSlotSummary(slot, {
+      ...(baseline?.bytes !== undefined ? { bytes: baseline.bytes } : {}),
+      ...(baseline?.triangleCount !== undefined ? { triangleCount: baseline.triangleCount } : {}),
+      statusLabel: status === "saved" && savedInfo ? `已保存 v${savedInfo.revision}` : "已接入舞台",
+    });
+
+    const card = document.createElement("div");
+    card.className = "pm-slot-model3d-card";
+    card.dataset.model3dSummary = slot.slotId;
+
+    const visual = document.createElement("div");
+    visual.className = "pm-slot-model3d-visual";
+    if (baseline?.dataUrl) {
+      const img = document.createElement("img");
+      img.className = "pm-slot-model3d-thumb";
+      img.src = baseline.dataUrl;
+      img.alt = summary.title;
+      visual.appendChild(img);
+    } else {
+      const emblem = document.createElement("div");
+      emblem.className = "pm-slot-model3d-emblem";
+      emblem.appendChild(createModel3dEmblemSvg(28));
+      visual.appendChild(emblem);
+    }
+
+    const info = document.createElement("div");
+    info.className = "pm-slot-model3d-info";
+
+    const headRow = document.createElement("div");
+    headRow.className = "pm-slot-model3d-head";
+    const nameEl = document.createElement("strong");
+    nameEl.className = "pm-slot-model3d-name";
+    nameEl.textContent = summary.title;
+    const sourceTag = document.createElement("span");
+    sourceTag.className = "pm-slot-model3d-source-tag";
+    sourceTag.textContent = summary.sourceTag;
+    headRow.append(nameEl, sourceTag);
+
+    const metaEl = document.createElement("div");
+    metaEl.className = "pm-slot-model3d-meta";
+    metaEl.textContent = summary.metaLine;
+
+    const fileEl = document.createElement("div");
+    fileEl.className = "pm-slot-model3d-file";
+    fileEl.textContent = summary.fileName;
+    fileEl.title = slot.adoptedPath;
+
+    info.append(headRow, metaEl, fileEl);
+    card.append(visual, info);
+    return card;
+  }
+
+  function buildArtCell(
+    labelText: string,
+    metaText: string,
+    dataUrl: string | null,
+    emptyText: string,
+    isModel3d = false,
+  ): HTMLElement {
     const cell = document.createElement("div");
     cell.className = "pm-slot-art-cell";
     const frame = document.createElement("div");
-    frame.className = "pm-slot-art-frame";
+    frame.className = `pm-slot-art-frame${isModel3d ? " is-model3d" : ""}`;
     if (dataUrl) {
       const img = document.createElement("img");
       img.className = "pm-slot-art-img";
       img.src = dataUrl;
       img.alt = labelText;
       frame.appendChild(img);
+    } else if (isModel3d) {
+      const emblem = document.createElement("div");
+      emblem.className = "pm-slot-model3d-emblem is-compact";
+      emblem.appendChild(createModel3dEmblemSvg(24));
+      const tag = document.createElement("span");
+      tag.className = "pm-slot-model3d-emblem-label";
+      tag.textContent = emptyText;
+      emblem.appendChild(tag);
+      frame.appendChild(emblem);
     } else {
       const empty = document.createElement("span");
       empty.className = "pm-slot-art-empty";
@@ -586,42 +783,70 @@ export function createSlotAdoptionController(opts: SlotAdoptionControllerOptions
     head.append(titleGroup, closeBtn);
     fragment.appendChild(head);
 
-    // Artwork Compare Card
+    // Artwork Compare Card (or Apple Craft 3D Model Summary Card for model3d)
     const compare = document.createElement("div");
     compare.className = `pm-slot-compare${showSplit ? " is-split" : ""}`;
-    const origMeta = [
-      baseline?.width && baseline?.height
-        ? `${baseline.width}×${baseline.height}`
-        : slot.expectedWidth && slot.expectedHeight
-          ? `${slot.expectedWidth}×${slot.expectedHeight}`
-          : "",
-      formatShortHash(slot.adoptedHash),
-    ]
-      .filter(Boolean)
-      .join(" · ");
-    compare.appendChild(
-      buildArtCell(
-        t("slotAdopt.beforeLabel"),
-        origMeta,
-        baseline?.dataUrl ?? null,
-        slot.kind === "model3d" ? "GLB" : slot.slotId,
-      ),
-    );
-    if (showSplit && activePreview) {
-      const nextMeta = [
-        activePreview.width && activePreview.height ? `${activePreview.width}×${activePreview.height}` : "",
-        formatSlotBytes(activePreview.bytes) || formatShortHash(activePreview.contentHash),
-      ]
-        .filter(Boolean)
-        .join(" · ");
+    if (slot.kind === "model3d" && !showSplit) {
+      compare.appendChild(buildModel3dSummaryCard(slot, baseline));
+    } else if (slot.kind === "model3d" && showSplit && activePreview) {
+      const origSummary = buildModel3dSlotSummary(slot, {
+        ...(baseline?.bytes !== undefined ? { bytes: baseline.bytes } : {}),
+        ...(baseline?.triangleCount !== undefined ? { triangleCount: baseline.triangleCount } : {}),
+      });
+      compare.appendChild(
+        buildArtCell(
+          t("slotAdopt.beforeLabel"),
+          origSummary.sizeLabel || formatShortHash(slot.adoptedHash),
+          baseline?.dataUrl ?? null,
+          origSummary.sourceTag,
+          true,
+        ),
+      );
+      const nextMeta = formatSlotBytes(activePreview.bytes) || formatShortHash(activePreview.contentHash);
       compare.appendChild(
         buildArtCell(
           t("slotAdopt.afterLabel"),
           nextMeta,
           activePreview.dataUrl || null,
           activePreview.sourceLabel,
+          true,
         ),
       );
+    } else {
+      const origMeta = [
+        baseline?.width && baseline?.height
+          ? `${baseline.width}×${baseline.height}`
+          : slot.expectedWidth && slot.expectedHeight
+            ? `${slot.expectedWidth}×${slot.expectedHeight}`
+            : "",
+        formatShortHash(slot.adoptedHash),
+      ]
+        .filter(Boolean)
+        .join(" · ");
+      compare.appendChild(
+        buildArtCell(
+          t("slotAdopt.beforeLabel"),
+          origMeta,
+          baseline?.dataUrl ?? null,
+          slot.slotId,
+        ),
+      );
+      if (showSplit && activePreview) {
+        const nextMeta = [
+          activePreview.width && activePreview.height ? `${activePreview.width}×${activePreview.height}` : "",
+          formatSlotBytes(activePreview.bytes) || formatShortHash(activePreview.contentHash),
+        ]
+          .filter(Boolean)
+          .join(" · ");
+        compare.appendChild(
+          buildArtCell(
+            t("slotAdopt.afterLabel"),
+            nextMeta,
+            activePreview.dataUrl || null,
+            activePreview.sourceLabel,
+          ),
+        );
+      }
     }
     fragment.appendChild(compare);
 
@@ -637,32 +862,55 @@ export function createSlotAdoptionController(opts: SlotAdoptionControllerOptions
     // Source Selection Controls
     if (status === "idle" || status === "saved" || status === "reference_only") {
       const sourceRow = document.createElement("div");
-      sourceRow.className = "pm-slot-source-actions";
-      const pickBtn = document.createElement("button");
-      pickBtn.type = "button";
-      pickBtn.className = "pm-slot-btn-primary";
-      pickBtn.dataset.slotAction = "pick-local";
-      pickBtn.textContent = slot.kind === "model3d" ? t("slotAdopt.pickLocalModel") : t("slotAdopt.pickLocalImage");
-      pickBtn.disabled = isBusy;
-      pickBtn.addEventListener("click", () => void pickAndPreviewLocalAsset());
-      sourceRow.appendChild(pickBtn);
+      sourceRow.className = `pm-slot-source-actions${slot.kind === "model3d" ? " is-model3d-stack" : ""}`;
 
-      if (
-        status === "reference_only" &&
-        activeReferenceCandidate &&
-        opts.isImageGenReady?.() &&
-        typeof desktop.generateAndAdoptAsset === "function"
-      ) {
-        const genBtn = document.createElement("button");
-        genBtn.type = "button";
-        genBtn.className = "pm-slot-btn-tonal";
-        genBtn.dataset.slotAction = "generate-from-ref";
-        genBtn.textContent = t("slotAdopt.btnGenerateFromRef");
-        genBtn.disabled = isBusy;
-        genBtn.addEventListener("click", () => {
-          if (activeReferenceCandidate) void generatePreviewFromReference(activeReferenceCandidate);
-        });
-        sourceRow.appendChild(genBtn);
+      if (slot.kind === "model3d") {
+        const ai3dBtn = document.createElement("button");
+        ai3dBtn.type = "button";
+        ai3dBtn.className = "pm-slot-btn-primary";
+        ai3dBtn.dataset.slotAction = "ai-generate-3d";
+        const ai3dLabel = document.createElement("span");
+        ai3dLabel.textContent = "用 AI 重新生成 3D 替换";
+        ai3dBtn.append(createSparkIconSvg(), ai3dLabel);
+        ai3dBtn.disabled = isBusy;
+        ai3dBtn.addEventListener("click", () => open3dAiGeneratorForSlot(slot, false));
+        sourceRow.appendChild(ai3dBtn);
+
+        const pickBtn = document.createElement("button");
+        pickBtn.type = "button";
+        pickBtn.className = "pm-slot-btn-tonal";
+        pickBtn.dataset.slotAction = "pick-local";
+        pickBtn.textContent = "导入本地 3D 模型…";
+        pickBtn.disabled = isBusy;
+        pickBtn.addEventListener("click", () => void pickAndPreviewLocalAsset());
+        sourceRow.appendChild(pickBtn);
+      } else {
+        const pickBtn = document.createElement("button");
+        pickBtn.type = "button";
+        pickBtn.className = "pm-slot-btn-primary";
+        pickBtn.dataset.slotAction = "pick-local";
+        pickBtn.textContent = t("slotAdopt.pickLocalImage");
+        pickBtn.disabled = isBusy;
+        pickBtn.addEventListener("click", () => void pickAndPreviewLocalAsset());
+        sourceRow.appendChild(pickBtn);
+
+        if (
+          status === "reference_only" &&
+          activeReferenceCandidate &&
+          opts.isImageGenReady?.() &&
+          typeof desktop.generateAndAdoptAsset === "function"
+        ) {
+          const genBtn = document.createElement("button");
+          genBtn.type = "button";
+          genBtn.className = "pm-slot-btn-tonal";
+          genBtn.dataset.slotAction = "generate-from-ref";
+          genBtn.textContent = t("slotAdopt.btnGenerateFromRef");
+          genBtn.disabled = isBusy;
+          genBtn.addEventListener("click", () => {
+            if (activeReferenceCandidate) void generatePreviewFromReference(activeReferenceCandidate);
+          });
+          sourceRow.appendChild(genBtn);
+        }
       }
 
       fragment.appendChild(sourceRow);
@@ -796,8 +1044,12 @@ export function createSlotAdoptionController(opts: SlotAdoptionControllerOptions
       workshopBtn.dataset.slotAction = "open-workshop";
       workshopBtn.textContent = t("slotAdopt.btnOpenWorkshop");
       workshopBtn.addEventListener("click", () => {
-        closePopover();
-        opts.onOpenAssetsWorkshop();
+        if (slot.kind === "model3d") {
+          open3dAiGeneratorForSlot(slot, true);
+        } else {
+          closePopover();
+          opts.onOpenAssetsWorkshop();
+        }
       });
       foot.append(revertBtn, workshopBtn);
       fragment.appendChild(foot);
@@ -811,8 +1063,12 @@ export function createSlotAdoptionController(opts: SlotAdoptionControllerOptions
       workshopBtn.dataset.slotAction = "open-workshop";
       workshopBtn.textContent = t("slotAdopt.btnOpenWorkshop");
       workshopBtn.addEventListener("click", () => {
-        closePopover();
-        opts.onOpenAssetsWorkshop();
+        if (slot.kind === "model3d") {
+          open3dAiGeneratorForSlot(slot, true);
+        } else {
+          closePopover();
+          opts.onOpenAssetsWorkshop();
+        }
       });
       foot.append(note, workshopBtn);
       fragment.appendChild(foot);

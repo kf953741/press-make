@@ -22,10 +22,13 @@ import { sniffImageMediaType } from "./codex/images.js";
 import { isLoopbackBaseUrl } from "./provider-registry.js";
 import { normalizeMediaProviderBaseUrl, parseMediaTransportUrl, redactMediaProviderText } from "./media-network.js";
 import {
+  DEFAULT_VOXA_EXPORT_POLYCOUNT,
   DEFAULT_VOXA_MAX_WAIT_MS,
   DEFAULT_VOXA_MCP_URL,
   DEFAULT_VOXA_MODEL,
+  formatVoxa3dConcurrencyQueueHint,
   pollVoxaMcpModel3dJob,
+  resolveVoxaMode,
   submitVoxaMcpModel3dJob,
 } from "./voxa-mcp.js";
 
@@ -60,6 +63,7 @@ export class Model3dProviderError extends Error {
   readonly httpStatus?: number;
   readonly providerCode?: number;
   readonly waitingForCapacity: boolean;
+  readonly userMessage?: string;
 
   constructor(
     message: string,
@@ -70,6 +74,7 @@ export class Model3dProviderError extends Error {
       httpStatus?: number;
       providerCode?: number;
       waitingForCapacity?: boolean;
+      userMessage?: string;
       apiKey?: string;
       cause?: unknown;
     },
@@ -83,6 +88,9 @@ export class Model3dProviderError extends Error {
     this.confirmedNotExecuted = opts.confirmedNotExecuted;
     this.retryable = opts.retryable;
     this.waitingForCapacity = opts.waitingForCapacity === true;
+    if (opts.userMessage !== undefined) {
+      this.userMessage = redactMediaProviderText(opts.userMessage, opts.apiKey ? [opts.apiKey] : []);
+    }
     if (opts.httpStatus !== undefined) this.httpStatus = opts.httpStatus;
     if (opts.providerCode !== undefined) this.providerCode = opts.providerCode;
   }
@@ -2386,7 +2394,7 @@ export function claimModel3dSubmission(
     config.providerId ??
     req.providerId ??
     (config.protocol === "voxa-3d-mcp" ? "voxa3d" : config.protocol === "tripo-3d" ? "tripo" : "meshy");
-  const model =
+  const rawModel =
     req.modelId ??
     config.model ??
     (config.protocol === "voxa-3d-mcp"
@@ -2394,13 +2402,19 @@ export function claimModel3dSubmission(
       : config.protocol === "tripo-3d"
         ? DEFAULT_TRIPO_MODEL
         : DEFAULT_MESHY_MODEL);
+  const model =
+    config.protocol === "voxa-3d-mcp"
+      ? resolveVoxaMode(rawModel, req.texture)
+      : rawModel;
+  const effectiveTargetPolycount =
+    req.targetPolycount ?? (config.protocol === "voxa-3d-mcp" ? DEFAULT_VOXA_EXPORT_POLYCOUNT : undefined);
   const model3dResume: Model3dResumeSettings = {
     protocol: config.protocol,
     endpointFingerprint: model3dEndpointFingerprint(config),
     mode: req.mode,
     refine: config.protocol === "meshy-3d" && req.mode === "text-to-3d" && req.texture && params.meshyRefine !== false,
     pbr: req.texture && req.pbr,
-    ...(req.targetPolycount !== undefined ? { targetPolycount: req.targetPolycount } : {}),
+    ...(effectiveTargetPolycount !== undefined ? { targetPolycount: effectiveTargetPolycount } : {}),
     ...(req.rig ? { rig: true } : {}),
     ...(req.animationPreset !== undefined ? { animationPreset: req.animationPreset } : {}),
   };
@@ -2467,6 +2481,14 @@ export async function executeClaimedModel3dSubmission(
         } catch (error) {
           if (!(error instanceof Model3dProviderError) || !error.waitingForCapacity ||
               !error.confirmedNotExecuted || retries >= VOXA_CAPACITY_RETRY_LIMIT) throw error;
+          params.onProgress?.({
+            job,
+            poll: {
+              status: "pending",
+              providerJobId: job.providerJobId ?? job.jobId,
+              warning: error.userMessage ?? formatVoxa3dConcurrencyQueueHint(),
+            },
+          });
           // Retain the journal claim and idempotency key. Only a confirmed
           // rejection may be retried; a transport timeout can create a task.
           const delay = Math.min(28_000, 4_000 * 2 ** retries) + Math.random() * 2_000;

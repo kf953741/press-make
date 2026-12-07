@@ -2,14 +2,21 @@ import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { MAX_VOXA_PROMPT_CHARS } from "@pressmake/protocol";
+import { AiSettingsSchema, MAX_VOXA_PROMPT_CHARS } from "@pressmake/protocol";
 import { encodePngRgba, MediaJobJournal } from "@pressmake/core";
 import {
+  BUILTIN_PROVIDER_DEFINITIONS,
   DEFAULT_VOXA_EXPORT_POLYCOUNT,
   DEFAULT_VOXA_MCP_URL,
   Model3dProviderError,
+  VOXA_3D_PHASE_MESSAGES,
+  formatVoxa3dConcurrencyQueueHint,
   generateModel3dWithJournal,
+  isVoxaConcurrencyLimitError,
+  normalizeVoxa3dModelId,
   pollVoxaMcpModel3dJob,
+  resolveMediaCapabilitiesStatus,
+  resolveVoxa3dFriendlyStatus,
   resolveVoxaMode,
   resumeModel3dWithJournal,
   snapVoxaExportPolycount,
@@ -64,16 +71,50 @@ class InMemoryMediaJobJournal extends MediaJobJournal {
 }
 
 describe("Voxa 3D MCP adapter (voxa-mcp.ts)", () => {
-  it("resolves Voxa modes and snaps export polycounts to supported tiers", () => {
+  it("resolves Voxa modes, falls back deprecated lowpoly_textured to textured/mesh, and defaults export polycount to 10000", () => {
+    expect(DEFAULT_VOXA_EXPORT_POLYCOUNT).toBe(10_000);
     expect(resolveVoxaMode("textured", true)).toBe("textured");
     expect(resolveVoxaMode("textured", false)).toBe("mesh");
-    expect(resolveVoxaMode("lowpoly_textured", false)).toBe("lowpoly");
+    expect(resolveVoxaMode("lowpoly_textured", true)).toBe("textured");
+    expect(resolveVoxaMode("lowpoly_textured", false)).toBe("mesh");
+    expect(resolveVoxaMode("lowpoly", true)).toBe("lowpoly");
     expect(resolveVoxaMode("unknown-mode", true)).toBe("textured");
 
     expect(snapVoxaExportPolycount(3000)).toBe(5000);
     expect(snapVoxaExportPolycount(8000)).toBe(10000);
     expect(snapVoxaExportPolycount(15000)).toBe(20000);
     expect(snapVoxaExportPolycount(500000)).toBe(200000);
+  });
+
+  it("P1-6: removes lowpoly_textured from provider-registry catalog and gracefully falls back legacy config to textured", () => {
+    const builtinVoxa = BUILTIN_PROVIDER_DEFINITIONS.find((d) => d.id === "voxa3d");
+    expect(builtinVoxa?.model3dModels).toEqual(["textured", "mesh", "lowpoly"]);
+    expect(builtinVoxa?.model3dModels).not.toContain("lowpoly_textured");
+    expect(normalizeVoxa3dModelId("lowpoly_textured")).toBe("textured");
+
+    const caps = resolveMediaCapabilitiesStatus({
+      settings: AiSettingsSchema.parse({
+        providers: {
+          voxa3d: {
+            enabled: true,
+            model3dModels: ["lowpoly_textured", "textured", "mesh"],
+          },
+        },
+        mediaDefaults: {
+          model3d: { providerId: "voxa3d", modelId: "lowpoly_textured" },
+        },
+      }),
+      configuredProviders: ["voxa3d"],
+    });
+
+    const voxaEntry = caps.providers.find((p) => p.id === "voxa3d");
+    expect(voxaEntry?.model3dModels).not.toContain("lowpoly_textured");
+    expect(caps.availableModels.model3d.map((m) => m.modelId)).not.toContain("lowpoly_textured");
+    expect(caps.resolvedDefaults.model3d).toMatchObject({
+      providerId: "voxa3d",
+      modelId: "textured",
+      protocol: "voxa-3d-mcp",
+    });
   });
 
   it("tests Streamable HTTP MCP connection via tools/list + get_balance, supports SSE fallback and loopback keyless endpoints", async () => {
@@ -264,7 +305,7 @@ describe("Voxa 3D MCP adapter (voxa-mcp.ts)", () => {
     });
   });
 
-  it("uploads reference image via upload_image then calls image_to_3d, and supports lowpoly_textured face_count", async () => {
+  it("uploads reference image via upload_image then calls image_to_3d, supports lowpoly face_count, and falls back legacy lowpoly_textured to textured", async () => {
     const rpcCalls: Array<{ name: string; args: Record<string, unknown> }> = [];
     const fetchImpl: typeof fetch = vi.fn(async (_input, init) => {
       const body = JSON.parse(String(init?.body)) as {
@@ -283,7 +324,7 @@ describe("Voxa 3D MCP adapter (voxa-mcp.ts)", () => {
           body.id,
           mcpToolResult({
             id: "task_img_009",
-            mode: "lowpoly_textured",
+            mode: "lowpoly",
             status: "SUCCEEDED",
             progress: 100,
             model_urls: { glb: "https://cdn.voxa3d.ai/lowpoly.glb" },
@@ -297,7 +338,7 @@ describe("Voxa 3D MCP adapter (voxa-mcp.ts)", () => {
     const submitted = await submitVoxaMcpModel3dJob(cfg, {
       idempotencyKey: "op-voxa-shield-02",
       providerAccountId: "voxa3d",
-      modelId: "lowpoly_textured",
+      modelId: "lowpoly",
       prompt: "wooden kite shield",
       mode: "image-to-3d",
       referenceImage: {
@@ -310,23 +351,167 @@ describe("Voxa 3D MCP adapter (voxa-mcp.ts)", () => {
       pbr: true,
       rig: false,
     });
-    expect(submitted).toEqual({ providerJobId: "task_img_009", provider: "voxa3d", model: "lowpoly_textured" });
+    expect(submitted).toEqual({ providerJobId: "task_img_009", provider: "voxa3d", model: "lowpoly" });
     expect(rpcCalls[0]?.name).toBe("upload_image");
     expect(rpcCalls[0]?.args.file_name).toBe("reference.png");
     expect(rpcCalls[1]).toEqual({
       name: "image_to_3d",
       args: {
         image_id: "img_ref_007",
-        mode: "lowpoly_textured",
+        mode: "lowpoly",
         idempotency_key: "op-voxa-shield-02",
         face_count: 6000,
       },
     });
 
-    // lowpoly_textured skips create_export and returns model_urls.glb directly
-    const polled = await pollVoxaMcpModel3dJob(cfg, "task_img_009", { model: "lowpoly_textured", targetPolycount: 6000 });
+    // lowpoly skips create_export and returns model_urls.glb directly
+    const polled = await pollVoxaMcpModel3dJob(cfg, "task_img_009", { model: "lowpoly", targetPolycount: 6000 });
     expect(polled).toMatchObject({ status: "completed", downloadUrl: "https://cdn.voxa3d.ai/lowpoly.glb" });
     expect(rpcCalls.some((c) => c.name === "create_export")).toBe(false);
+
+    // Legacy lowpoly_textured request falls back cleanly to textured (without sending lowpoly_textured!)
+    const legacySubmitted = await submitVoxaMcpModel3dJob(cfg, {
+      idempotencyKey: "op-voxa-legacy-fallback",
+      providerAccountId: "voxa3d",
+      modelId: "lowpoly_textured",
+      prompt: "hero shield",
+      mode: "image-to-3d",
+      referenceImage: {
+        mediaType: "image/png",
+        bytesBase64: makeTinyPngBase64(),
+        role: "concept-mockup",
+      },
+      texture: true,
+      pbr: true,
+      rig: false,
+    });
+    expect(legacySubmitted.model).toBe("textured");
+    expect(rpcCalls[rpcCalls.length - 1]).toEqual({
+      name: "image_to_3d",
+      args: {
+        image_id: "img_ref_007",
+        mode: "textured",
+        idempotency_key: "op-voxa-legacy-fallback",
+      },
+    });
+  });
+
+  it("P1-6: maps Voxa queued, generating, exporting phases and 429 concurrency queueing into friendly status hints", async () => {
+    const progressEvents: Array<{ status: string; warning?: string; progressPct?: number }> = [];
+    const journal = new InMemoryMediaJobJournal();
+    const glb = makeTinyGlb(64);
+    let submitCalls = 0;
+    let getTaskCalls = 0;
+    let getExportCalls = 0;
+
+    const fetchImpl: typeof fetch = vi.fn(async (input, init) => {
+      const url = String(input);
+      if (url.includes("/exported-10k.glb")) {
+        return new Response(new Uint8Array(glb), { status: 200, headers: { "Content-Type": "model/gltf-binary" } });
+      }
+      const rpc = JSON.parse(String(init?.body ?? "{}")) as { id: number; params: { name: string } };
+      if (rpc.params.name === "text_to_3d") {
+        submitCalls += 1;
+        if (submitCalls === 1) {
+          return mcpJsonResponse(
+            rpc.id,
+            mcpToolResult(
+              { http_status: 429, error: { code: "no_more_concurrent_tasks", message: "Account active-task limit reached" } },
+              true,
+            ),
+          );
+        }
+        return mcpJsonResponse(rpc.id, mcpToolResult({ id: "task_stage_01", status: "PENDING" }));
+      }
+      if (rpc.params.name === "get_task") {
+        getTaskCalls += 1;
+        if (getTaskCalls === 1) {
+          return mcpJsonResponse(rpc.id, mcpToolResult({ id: "task_stage_01", status: "PENDING" }));
+        }
+        if (getTaskCalls === 2) {
+          return mcpJsonResponse(rpc.id, mcpToolResult({ id: "task_stage_01", status: "IN_PROGRESS", progress: 55 }));
+        }
+        return mcpJsonResponse(
+          rpc.id,
+          mcpToolResult({
+            id: "task_stage_01",
+            mode: "textured",
+            status: "SUCCEEDED",
+            progress: 100,
+            model_urls: { glb: "https://cdn.voxa3d.ai/raw.glb" },
+          }),
+        );
+      }
+      if (rpc.params.name === "create_export") {
+        return mcpJsonResponse(rpc.id, mcpToolResult({ id: "exp_stage_01", status: "queued" }));
+      }
+      if (rpc.params.name === "get_export") {
+        getExportCalls += 1;
+        if (getExportCalls === 1) {
+          return mcpJsonResponse(rpc.id, mcpToolResult({ id: "exp_stage_01", status: "processing", progress: 40 }));
+        }
+        return mcpJsonResponse(
+          rpc.id,
+          mcpToolResult({ id: "exp_stage_01", status: "ready", model_url: "https://cdn.voxa3d.ai/exported-10k.glb" }),
+        );
+      }
+      throw new Error(`Unexpected tool: ${rpc.params.name}`);
+    });
+
+    const res = await generateModel3dWithJournal({
+      projectId: "proj-voxa-stages",
+      journal,
+      config: { protocol: "voxa-3d-mcp", providerId: "voxa3d", apiKey: "vx_live_stage_key", fetchImpl },
+      request: {
+        idempotencyKey: "op-stage-01",
+        providerAccountId: "voxa3d",
+        prompt: "astral swordsman hero",
+        mode: "text-to-3d",
+        texture: true,
+        pbr: true,
+        rig: false,
+      },
+      exportMaxPolls: 1,
+      sleepImpl: async () => {},
+      onProgress: ({ poll }) => {
+        progressEvents.push({
+          status: poll.status,
+          ...(poll.warning !== undefined ? { warning: poll.warning } : {}),
+          ...(poll.progressPct !== undefined ? { progressPct: poll.progressPct } : {}),
+        });
+      },
+      persistArtifact: async () => ({ localPath: "assets/models/hero.glb" }),
+      readPersistedArtifact: async () => glb,
+    });
+
+    expect(res.outcome.outcome).toBe("completed");
+    // 1) 429 concurrency queue emitted friendly progress before retry
+    expect(progressEvents[0]).toMatchObject({
+      status: "pending",
+      warning: formatVoxa3dConcurrencyQueueHint(),
+    });
+    // 2) Remote PENDING -> queued
+    expect(progressEvents[1]).toMatchObject({ status: "pending", warning: VOXA_3D_PHASE_MESSAGES.queued });
+    // 3) Remote IN_PROGRESS -> generating
+    expect(progressEvents[2]).toMatchObject({ status: "running", progressPct: 55, warning: VOXA_3D_PHASE_MESSAGES.generating });
+    // 4) Remote export processing -> exporting
+    expect(progressEvents[3]).toMatchObject({ status: "running", progressPct: 40, warning: VOXA_3D_PHASE_MESSAGES.exporting });
+
+    // Friendly status helper checks
+    expect(resolveVoxa3dFriendlyStatus({ waitingForCapacity: true })).toMatchObject({
+      phase: "queued",
+      label: "排队等待空位",
+    });
+    expect(resolveVoxa3dFriendlyStatus({ status: "running", hasExportStarted: true, progressPct: 60 })).toMatchObject({
+      phase: "exporting",
+      label: "正在导出模型",
+      hint: expect.stringContaining("正在导出模型 (60%)"),
+    });
+    expect(resolveVoxa3dFriendlyStatus({ status: "running", progressPct: 45 })).toMatchObject({
+      phase: "generating",
+      label: "正在建模与贴图",
+    });
+    expect(isVoxaConcurrencyLimitError("Voxa3D MCP text_to_3d rate-limited (429): no_more_concurrent_tasks")).toBe(true);
   });
 
   it("classifies pre-execution rejections vs uncertain errors and redacts secrets", async () => {

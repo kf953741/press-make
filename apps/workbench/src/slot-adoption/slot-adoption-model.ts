@@ -410,3 +410,115 @@ export function formatShortHash(hash: string | undefined): string {
 export function isUnverifiedInlineRejection(message: string): boolean {
   return /not produced by a verified ai turn/i.test(message);
 }
+
+export interface Model3dSlotSummary {
+  readonly title: string;
+  readonly sourceTag: string;
+  readonly statusLabel: string;
+  readonly sizeLabel: string;
+  readonly metaLine: string;
+  readonly fileName: string;
+}
+
+export interface Model3dAiGeneratorContext {
+  readonly slotId: string;
+  readonly label: string;
+  readonly adoptedPath: string;
+  readonly suggestedPrompt: string;
+}
+
+export function formatModel3dSourceBadge(provenance?: AssetSlotEntry["provenance"]): string {
+  const provider = (provenance?.provider ?? "").trim().toLowerCase();
+  if (provider.includes("voxa")) return "Voxa 3D";
+  if (provider.includes("tripo")) return "Tripo 3D";
+  if (provider.includes("meshy")) return "Meshy 3D";
+  if (provenance?.source === "generated") return "AI 3D 生成";
+  if (provenance?.source === "user-upload") return "本地导入";
+  if (provenance?.source === "library-cc0") return "资产库模型";
+  if (provenance?.source === "procedural") return "内置 3D 模型";
+  return "3D 角色模型";
+}
+
+export function resolveModel3dPreviewCandidatePaths(
+  slot: Pick<AssetSlotEntry, "slotId" | "adoptedPath" | "provenance">,
+  manifestSlots?: readonly AssetSlotEntry[],
+): string[] {
+  const candidates: string[] = [];
+  const seen = new Set<string>();
+  const pushCandidate = (rawPath: string | undefined) => {
+    const clean = (rawPath ?? "").replace(/\\/g, "/").replace(/^(?:\.\/|\/)+/, "").trim();
+    if (!clean || clean.includes("..") || seen.has(clean)) return;
+    if (!/\.(?:png|jpe?g|webp)$/i.test(clean)) return;
+    seen.add(clean);
+    candidates.push(clean);
+  };
+
+  // 1. Prioritize an associated 2D reference image slot matching provenance.referenceHash
+  const refHash = slot.provenance?.referenceHash?.trim().toLowerCase();
+  if (refHash && manifestSlots) {
+    for (const entry of manifestSlots) {
+      if (isRasterSlotKind(entry.kind) && entry.adoptedHash.toLowerCase() === refHash) {
+        pushCandidate(entry.adoptedPath);
+      }
+    }
+  }
+
+  // 2. Sibling preview/thumbnail next to the adopted 3D asset
+  const normalizedPath = slot.adoptedPath.replace(/\\/g, "/").replace(/^(?:\.\/|\/)+/, "").trim();
+  const stem = normalizedPath.replace(/\.(?:glb|gltf)$/i, "");
+  if (stem && stem !== normalizedPath) {
+    pushCandidate(`${stem}.preview.webp`);
+    pushCandidate(`${stem}.preview.png`);
+    pushCandidate(`${stem}.thumb.webp`);
+    pushCandidate(`${stem}.thumb.png`);
+    pushCandidate(`${stem}.webp`);
+    pushCandidate(`${stem}.png`);
+    pushCandidate(`${stem}.jpg`);
+  }
+
+  // 3. Conventional preview/concept image paths keyed by safe slotId
+  const safeSlotId = slot.slotId.trim();
+  if (/^[A-Za-z0-9_-]{1,80}$/.test(safeSlotId)) {
+    pushCandidate(`assets/previews/${safeSlotId}.webp`);
+    pushCandidate(`assets/previews/${safeSlotId}.png`);
+    pushCandidate(`assets/concepts/${safeSlotId}.webp`);
+    pushCandidate(`assets/concepts/${safeSlotId}.png`);
+  }
+
+  return candidates;
+}
+
+export function buildModel3dSlotSummary(
+  slot: AssetSlotEntry,
+  meta?: { readonly bytes?: number; readonly triangleCount?: number; readonly statusLabel?: string },
+): Model3dSlotSummary {
+  const fileName = slot.adoptedPath.split("/").pop() || slot.adoptedPath;
+  const title = slot.label.trim() || fileName.replace(/\.(?:glb|gltf)$/i, "") || slot.slotId;
+  const sourceTag = formatModel3dSourceBadge(slot.provenance);
+  const statusLabel = meta?.statusLabel?.trim() || "已接入舞台";
+  const sizeLabel = formatSlotBytes(meta?.bytes);
+  const triLabel =
+    typeof meta?.triangleCount === "number" && Number.isFinite(meta.triangleCount) && meta.triangleCount > 0
+      ? `${Math.round(meta.triangleCount).toLocaleString("zh-CN")} 面`
+      : "";
+  const parts = [sizeLabel, triLabel, statusLabel].filter(Boolean);
+  return {
+    title,
+    sourceTag,
+    statusLabel,
+    sizeLabel,
+    metaLine: parts.join(" · "),
+    fileName,
+  };
+}
+
+export function buildModel3dAiGeneratorContext(slot: AssetSlotEntry): Model3dAiGeneratorContext {
+  const savedPrompt = slot.provenance?.prompt?.trim();
+  const label = slot.label.trim() || slot.slotId;
+  return {
+    slotId: slot.slotId,
+    label,
+    adoptedPath: slot.adoptedPath,
+    suggestedPrompt: savedPrompt || `${label}，造型辨识度高、细节清晰的游戏 3D 角色模型`,
+  };
+}

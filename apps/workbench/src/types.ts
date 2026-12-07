@@ -682,7 +682,11 @@ export type WorkbenchAudioAssetOutcome = AudioAssetGenerationOutcome & {
 };
 export type WorkbenchModel3dOutcome =
   | (Omit<Extract<Model3dGenerationOutcome, { outcome: "completed" }>, "bytes"> & { bytes: number; glbBase64: string; readiness?: GlbRuntimeIntake; readinessUnavailable?: boolean })
-  | Exclude<Model3dGenerationOutcome, { outcome: "completed" }>;
+  | (Extract<Model3dGenerationOutcome, { outcome: "pending" }> & {
+      phase?: "queued" | "generating" | "exporting";
+      stageMessage?: string;
+    })
+  | Exclude<Model3dGenerationOutcome, { outcome: "completed" | "pending" }>;
 
 export interface WorkbenchMediaJobReadyNotice {
   readonly jobId: string;
@@ -1120,10 +1124,16 @@ export interface PressMakeDesktopBridge extends Partial<PressMakeCloudDesktopBri
     waitSeconds?: number;
   }): Promise<WorkbenchAudioAssetOutcome>;
   generateModel3dAsset?(req: WorkshopProjectSession & {
-    prompt: string;
+    prompt?: string;
     providerId?: string;
     modelId?: string;
     mode?: "text-to-3d" | "image-to-3d";
+    referenceImage?:
+      | string
+      | { workspaceRelPath: string }
+      | { dataUrl: string }
+      | { dataBase64: string; mediaType: "image/png" | "image/jpeg" | "image/webp" }
+      | { sourceFilePath: string };
     targetPolycount?: number;
     assetProfile?: GlbRuntimeProfile;
     texture?: boolean;

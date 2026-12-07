@@ -17,11 +17,82 @@ import {
 export const DEFAULT_VOXA_MCP_URL = "https://voxa3d.ai/mcp";
 export const DEFAULT_VOXA_MODEL = "textured";
 export const DEFAULT_VOXA_MAX_WAIT_MS = 900_000;
-export const DEFAULT_VOXA_EXPORT_POLYCOUNT = 20_000;
+export const DEFAULT_VOXA_EXPORT_POLYCOUNT = 10_000;
 export const DEFAULT_VOXA_EXPORT_MAX_WAIT_MS = 600_000;
+export const VOXA_MAX_CONCURRENT_TASKS = 2;
 
-const VOXA_MODES = new Set(["textured", "mesh", "lowpoly_textured", "lowpoly"] as const);
-type Voxa3dMode = "textured" | "mesh" | "lowpoly_textured" | "lowpoly";
+export type Voxa3dTaskPhase = "queued" | "generating" | "exporting";
+
+export const VOXA_3D_PHASE_MESSAGES: Readonly<Record<Voxa3dTaskPhase, string>> = {
+  queued: "排队等待空位，请稍候（最多同时生成 2 个 3D 模型）",
+  generating: "正在建模与贴图",
+  exporting: "正在导出模型",
+};
+
+export interface Voxa3dFriendlyStatus {
+  readonly phase: Voxa3dTaskPhase;
+  readonly label: string;
+  readonly hint: string;
+}
+
+export function formatVoxa3dConcurrencyQueueHint(maxConcurrent = VOXA_MAX_CONCURRENT_TASKS): string {
+  return `当前 3D 生成通道已满（最多同时处理 ${maxConcurrent} 个任务），正在排队等待空位，请稍候`;
+}
+
+export function isVoxaConcurrencyLimitError(input: unknown): boolean {
+  if (input instanceof Model3dProviderError) {
+    return input.waitingForCapacity || (input.httpStatus === 429 && /no_more_concurrent_tasks/i.test(input.message));
+  }
+  const text = typeof input === "string" ? input : input instanceof Error ? input.message : "";
+  return /no_more_concurrent_tasks|active-task limit|排队等待空位/i.test(text);
+}
+
+export function resolveVoxa3dFriendlyStatus(params: {
+  status?: string;
+  progressPct?: number;
+  warning?: string;
+  hasExportStarted?: boolean;
+  waitingForCapacity?: boolean;
+  errorMessage?: string;
+}): Voxa3dFriendlyStatus {
+  if (params.waitingForCapacity || isVoxaConcurrencyLimitError(params.errorMessage ?? params.warning)) {
+    return {
+      phase: "queued",
+      label: "排队等待空位",
+      hint: formatVoxa3dConcurrencyQueueHint(),
+    };
+  }
+  const warningText = (params.warning ?? "").trim();
+  const pct = typeof params.progressPct === "number" && Number.isFinite(params.progressPct)
+    ? ` (${Math.max(0, Math.min(100, Math.round(params.progressPct)))}%)`
+    : "";
+  if (
+    params.hasExportStarted ||
+    /正在导出|get_export|create_export|optimized export/i.test(warningText)
+  ) {
+    return {
+      phase: "exporting",
+      label: "正在导出模型",
+      hint: `正在导出模型${pct}，即将完成`,
+    };
+  }
+  const statusLower = (params.status ?? "").trim().toLowerCase();
+  if (statusLower === "pending" || statusLower === "queued" || /排队/.test(warningText)) {
+    return {
+      phase: "queued",
+      label: "排队等待空位",
+      hint: VOXA_3D_PHASE_MESSAGES.queued,
+    };
+  }
+  return {
+    phase: "generating",
+    label: "正在建模与贴图",
+    hint: `正在建模与贴图${pct}`,
+  };
+}
+
+const VOXA_MODES = new Set(["textured", "mesh", "lowpoly"] as const);
+type Voxa3dMode = "textured" | "mesh" | "lowpoly";
 
 const VOXA_EXPORT_POLYCOUNT_TIERS = [5000, 10000, 20000, 50000, 100000, 200000] as const;
 const MAX_VOXA_IMAGE_BYTES = 10 * 1024 * 1024;
@@ -176,11 +247,16 @@ export function snapVoxaExportPolycount(targetPolycount: number): number {
 }
 
 export function resolveVoxaMode(rawModel: string | undefined, texture: boolean): Voxa3dMode {
-  const normalized = (rawModel?.trim().toLowerCase() ?? DEFAULT_VOXA_MODEL) as Voxa3dMode;
-  const base: Voxa3dMode = VOXA_MODES.has(normalized) ? normalized : DEFAULT_VOXA_MODEL;
-  if (!texture) {
-    if (base === "textured") return "mesh";
-    if (base === "lowpoly_textured") return "lowpoly";
+  const normalized = rawModel?.trim().toLowerCase() ?? DEFAULT_VOXA_MODEL;
+  if (normalized === "lowpoly_textured") {
+    // Deprecated in Voxa3D MCP (returns 503 feature_disabled); gracefully fall back to textured/mesh.
+    return texture ? DEFAULT_VOXA_MODEL : "mesh";
+  }
+  const base: Voxa3dMode = VOXA_MODES.has(normalized as Voxa3dMode)
+    ? (normalized as Voxa3dMode)
+    : DEFAULT_VOXA_MODEL;
+  if (!texture && base === "textured") {
+    return "mesh";
   }
   return base;
 }
@@ -258,11 +334,15 @@ function throwVoxaHttpStatusError(
     });
   }
   if (status === 429) {
+    const waitingForCapacity = errorCode === "no_more_concurrent_tasks";
     throw new Model3dProviderError(`Voxa3D MCP ${operation} rate-limited (${status}): ${detail}`, {
       category: "rate_limit",
       confirmedNotExecuted: true,
       retryable: true,
-      waitingForCapacity: errorCode === "no_more_concurrent_tasks",
+      waitingForCapacity,
+      userMessage: waitingForCapacity
+        ? formatVoxa3dConcurrencyQueueHint()
+        : "当前 3D 生成请求较频繁，正在稍候重试",
       httpStatus: status,
       ...(apiKey !== undefined ? { apiKey } : {}),
     });
@@ -589,7 +669,7 @@ export async function submitVoxaMcpModel3dJob(
   const provider = cfg.providerId ?? "voxa3d";
   const mode = resolveVoxaMode(req.modelId ?? cfg.model, req.texture);
   const faceCount =
-    (mode === "lowpoly" || mode === "lowpoly_textured") && req.targetPolycount !== undefined
+    mode === "lowpoly" && req.targetPolycount !== undefined
       ? Math.max(48, Math.min(20_000, Math.round(req.targetPolycount)))
       : undefined;
 
@@ -881,10 +961,12 @@ async function resolveOptimizedVoxaExportUrl(
 
 function exportPollResult(taskId: string, resolution: VoxaExportResolution): Model3dJobPollResult | undefined {
   if (resolution.state === "pending") {
-    return {
-      status: "running", providerJobId: taskId, progressPct: resolution.exportProgressPct ?? 99,
-      ...(resolution.warning ? { warning: resolution.warning } : {}),
-    };
+    return Model3dJobPollResultSchema.parse({
+      status: "running",
+      providerJobId: taskId,
+      progressPct: resolution.exportProgressPct ?? 99,
+      warning: resolution.warning ?? VOXA_3D_PHASE_MESSAGES.exporting,
+    });
   }
   if (resolution.state === "ready") {
     return Model3dJobPollResultSchema.parse({
@@ -939,7 +1021,7 @@ export async function pollVoxaMcpModel3dJob(
     const modeLower = (
       typeof task.mode === "string" ? task.mode : (opts?.model ?? cfg.model ?? "")
     ).trim().toLowerCase();
-    const isLowpolyMode = modeLower === "lowpoly" || modeLower === "lowpoly_textured";
+    const isLowpolyMode = modeLower === "lowpoly";
     const exportPolycount = isLowpolyMode ? undefined : (opts?.targetPolycount ?? DEFAULT_VOXA_EXPORT_POLYCOUNT);
 
     if (exportPolycount !== undefined && !fallbackReason) {
@@ -959,7 +1041,7 @@ export async function pollVoxaMcpModel3dJob(
         status: "running",
         providerJobId: taskId,
         progressPct: 99,
-        ...(fallbackWarning ? { warning: fallbackWarning } : {}),
+        warning: fallbackWarning ?? VOXA_3D_PHASE_MESSAGES.exporting,
       });
     }
     return Model3dJobPollResultSchema.parse({
@@ -995,6 +1077,7 @@ export async function pollVoxaMcpModel3dJob(
       status: "running",
       providerJobId: taskId,
       ...(progressPct !== undefined ? { progressPct } : {}),
+      warning: VOXA_3D_PHASE_MESSAGES.generating,
     });
   }
 
@@ -1002,5 +1085,6 @@ export async function pollVoxaMcpModel3dJob(
     status: "pending",
     providerJobId: taskId,
     ...(progressPct !== undefined ? { progressPct } : {}),
+    warning: VOXA_3D_PHASE_MESSAGES.queued,
   });
 }
