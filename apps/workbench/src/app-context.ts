@@ -17,6 +17,7 @@ import type { CreatorSessionClient } from "./session/creator-session-client.js";
 import type { StageObjectInspectorPanel } from "./session/object-inspector.js";
 import type { UiModeController } from "./ui-mode.js";
 import type { LiveGrowthController } from "./live-growth/types.js";
+import type { VfxPreviewStageController } from "./workshop/vfx-preview-stage.js";
 
 export interface WorkbenchShell {
   showToast(message: string, durationMs?: number): void;
@@ -54,4 +55,5 @@ export interface WorkbenchAppContext {
   readonly creatorSession?: CreatorSessionClient;
   readonly objectInspector?: StageObjectInspectorPanel;
   readonly liveGrowth?: LiveGrowthController;
+  readonly vfxWorkshop?: VfxPreviewStageController;
 }

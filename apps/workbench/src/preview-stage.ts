@@ -14,6 +14,7 @@ import { createSlotAdoptionController } from "./slot-adoption/index.js";
 import { SingleStageController } from "./stage-controller.js";
 import { StageClipRecorder, type StageClip, type StageClipFrameSessionAdapter } from "./stage-recorder.js";
 import { StageAnnotatorController, type AnnotatorTool } from "./stage-annotator.js";
+import { createStagePointEditController } from "./stage-point-edit.js";
 import { SceneInspectorController, type SceneInspectSnapshot } from "./scene-inspector.js";
 import {
   ClipTrimmerController,
@@ -192,6 +193,52 @@ export function createPreviewStage(context: PreviewStageContext) {
     },
   });
 
+  const pointEdit = createStagePointEditController({
+    overlay: dom.pointEditOverlay,
+    frameCanvas: dom.pointEditFrameCanvas,
+    selectionBox: dom.pointEditSelection,
+    hintText: dom.pointEditHintText,
+    cancelButton: dom.btnPointEditCancel,
+    toggleButton: dom.btnStagePointEdit,
+    stageFrameBox: dom.stageFrameBox,
+    stageFrame: dom.stageFrame,
+    getProjectSessionId: () => projectState.snapshot?.projectSessionId ?? null,
+    isProjectSwitching: () => projectState.projectSwitching,
+    getActiveTab: () => shellState.activeTab,
+    getMountGeneration: () => stage.getMountGeneration(),
+    getCurrentPreview: () => stage.getCurrentPreview(),
+    getLastProjection: () => stage.getLastProjection(),
+    getBridgeMode: () => stage.getBridgeMode(),
+    pickBridgeObject: (normX, normY) => stage.bridge.pick(normX, normY),
+    captureStageFrame: async (rect) => {
+      const res = await desktop.captureStageFrame({ rect });
+      return res.dataUrl;
+    },
+    onBeforeOpen: () => {
+      closeStageAnnotator();
+      setPickMode(false);
+      slotAdoption.closePopover();
+      setStageMoreOpen(false);
+    },
+    onActiveChange: () => {
+      syncStageFloatingHud();
+    },
+    onAttachSample: (result) => {
+      const attached = context.turns.attachPointEditSample(result);
+      if (!attached.ok) {
+        shell.showToast(attached.reason, 3200);
+        return false;
+      }
+      if (result.stableObjectRef) {
+        const matched = stage.getLastProjection()?.objects.find((o) => o.objectId === result.stableObjectRef?.objectId);
+        if (matched) renderSelectedObjectUi(matched);
+      }
+      shell.showToast("已附上区域截图与精准位置，输入「想改哪里？」后发送", 3200);
+      return true;
+    },
+    showToast: (msg, durationMs) => shell.showToast(msg, durationMs),
+  });
+
   const sceneInspector = new SceneInspectorController({
     getProjection: () => stage.bridge.getLastProjection(),
     getBridgeMode: () => stage.getBridgeMode(),
@@ -321,7 +368,7 @@ export function createPreviewStage(context: PreviewStageContext) {
   function syncStageFloatingHud(): void {
     const hud = document.getElementById("stage-floating-hud");
     if (!hud) return;
-    hud.classList.toggle("hidden", localState.annotatorOpen || localState.pickMode);
+    hud.classList.toggle("hidden", localState.annotatorOpen || localState.pickMode || pointEdit.isActive());
     const width = hud.clientWidth || dom.stagePane.clientWidth;
     if (width > 0) {
       hud.dataset.hudDensity = resolveStageHudDensity(width);
@@ -364,6 +411,7 @@ export function createPreviewStage(context: PreviewStageContext) {
       return;
     }
     slotAdoption.closePopover();
+    pointEdit.cancel({ restoreFocus: false });
     if (shellState.activeTab === "tuning") {
       const genBeforeSwitch = ++localState.annotatorGeneration;
       shell.setActiveTab("game");
@@ -841,6 +889,7 @@ export function createPreviewStage(context: PreviewStageContext) {
     if (btnPickToAnnotate) btnPickToAnnotate.disabled = annotateDisabled;
     const btnSelAnnotate = document.getElementById("btn-sel-annotate") as HTMLButtonElement | null;
     if (btnSelAnnotate) btnSelAnnotate.disabled = annotateDisabled;
+    pointEdit.syncButtonState(!annotateDisabled);
     dom.btnInspectorToggle.disabled = !currentPreview || projectState.projectSwitching;
     syncSceneInspectorVisibility();
     dom.btnClipStudio.disabled = !hasProject || projectState.projectSwitching;
@@ -854,6 +903,7 @@ export function createPreviewStage(context: PreviewStageContext) {
 
   function pauseWave3ForInactiveTab(): void {
     closeStageAnnotator();
+    pointEdit.cancel({ restoreFocus: false });
     slotAdoption.pauseForInactiveTab();
     syncSceneInspectorVisibility();
     if (stageState.theatreMode) setStageTheatreMode(false);
@@ -878,6 +928,7 @@ export function createPreviewStage(context: PreviewStageContext) {
 
   function disposeWave3Tools(): void {
     resetWave3Tools();
+    pointEdit.dispose();
     slotAdoption.dispose();
     sceneInspector.dispose();
   }
@@ -2018,6 +2069,7 @@ export function createPreviewStage(context: PreviewStageContext) {
   }
 
   function setPickMode(active: boolean): void {
+    if (active) pointEdit.cancel({ restoreFocus: false });
     localState.pickMode = active;
     dom.pickOverlay.classList.toggle("active", active);
     dom.btnPickMode.classList.toggle("active", active);
@@ -2244,6 +2296,7 @@ export function createPreviewStage(context: PreviewStageContext) {
       setStageTheatreMode(false);
     });
     dom.btnStageAnnotate.addEventListener("click", () => void openStageAnnotator());
+    pointEdit.bindEvents();
     dom.btnAnnClose.addEventListener("click", () => closeStageAnnotator());
     dom.btnAnnUndo.addEventListener("click", () => {
       annotator.undo();
@@ -2422,6 +2475,10 @@ export function createPreviewStage(context: PreviewStageContext) {
       localState.stageTransitioning = changing;
       if (changing) {
         closeStageAnnotator();
+        pointEdit.cancel({
+          restoreFocus: false,
+          toastMessage: "预览画面已更新，本次「指哪改哪」已取消，请重新选取。",
+        });
         resetSceneInspector();
         cancelStageRecording();
       }
@@ -2518,6 +2575,9 @@ export function createPreviewStage(context: PreviewStageContext) {
     disposeWave3Tools,
     setStageTheatreMode,
     isAnnotatorOpen: () => localState.annotatorOpen || Boolean(annotator.getSession()),
+    isPointEditActive: () => pointEdit.isActive(),
+    openPointEdit: () => pointEdit.open(),
+    cancelPointEdit: (opts?: { restoreFocus?: boolean; toastMessage?: string }) => pointEdit.cancel(opts),
     isStageRecording: () => Boolean(stageRecording),
     isPickModeActive: () => localState.pickMode,
     handleAnnotatorUndo,

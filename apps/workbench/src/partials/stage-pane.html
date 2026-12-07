@@ -106,6 +106,14 @@
             <button class="quiet-btn" id="btn-ann-close" type="button">取消</button>
           </div>
         </div>
+        <div class="point-edit-overlay hidden" id="point-edit-overlay" role="application" aria-label="指哪改哪选取层，单击或拖拽框选需要修改的区域，按 Esc 取消" tabindex="-1">
+          <canvas class="point-edit-frame-canvas" id="point-edit-frame-canvas" aria-hidden="true"></canvas>
+          <div class="point-edit-selection hidden" id="point-edit-selection" aria-hidden="true"></div>
+          <div class="point-edit-hint-bar" id="point-edit-hint-bar">
+            <span id="point-edit-hint-text">点一下或拖一个框，选中想改的位置 · Esc 取消</span>
+            <button class="point-edit-cancel-btn" id="btn-point-edit-cancel" type="button" aria-label="退出指哪改哪">取消</button>
+          </div>
+        </div>
       </div>
 
       <div class="pm-lg-hud hidden" id="live-growth-hud" role="status" aria-live="polite" aria-label="实时成长预览状态"></div>
@@ -277,6 +285,13 @@
     <div class="stage-floating-hud stage-bottom-bar" id="stage-floating-hud" role="toolbar" aria-label="试玩舞台快捷控制">
       <div class="stage-hud-hint" id="stage-hud-hint">WASD / 方向键移动 · 点击画面试玩</div>
       <div class="stage-hud-actions">
+        <button class="stage-hud-btn" id="btn-stage-point-edit" type="button" aria-pressed="false" title="在画面上点一下或拖一个框，把精准位置和截图带进对话让 AI 修改" disabled>
+          <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="8" cy="8" r="4.6" />
+            <path d="M8 1.8v1.8M8 12.4v1.8M1.8 8h1.8M12.4 8h1.8" />
+          </svg>
+          <span class="stage-hud-btn-label">指哪改哪</span>
+        </button>
         <button class="stage-hud-btn" id="btn-stage-restart" type="button" title="重开当前试玩关卡" disabled>
           <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M12.5 8a4.5 4.5 0 1 1-1.2-3.1" />
@@ -474,6 +489,10 @@
           <button class="assets-cat-pill" data-assets-cat="audio" type="button" role="tab" aria-selected="false">
             <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" aria-hidden="true"><path d="M3 6.2h2.4L9 3.4v9.2L5.4 9.8H3V6.2z" /><path d="M11.4 5.6a3.4 3.4 0 0 1 0 4.8" /></svg>
             <span>音频</span>
+          </button>
+          <button class="assets-cat-pill" id="btn-assets-cat-vfx" data-assets-brother-cat="vfx" type="button" role="tab" aria-selected="false">
+            <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 1.8l1.6 4.2 4.4 1.6-4.4 1.6L8 13.4l-1.6-4.2L2 7.6l4.4-1.6L8 1.8z" /></svg>
+            <span>特效</span>
           </button>
           <button class="assets-cat-pill" data-assets-cat="library" type="button" role="tab" aria-selected="false">
             <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 4.2h4.2l1.2 1.4h5.6v6.6a1.2 1.2 0 0 1-1.2 1.2H3.7a1.2 1.2 0 0 1-1.2-1.2V4.2z" /></svg>
@@ -918,6 +937,18 @@
               </button>
               <span class="audio-wave-time" id="audio-wave-time">00:00 / 00:00</span>
               <button class="outline-btn audio-wave-loop-btn" id="btn-audio-wave-loop" type="button" aria-pressed="false" title="切换循环试听" disabled>循环</button>
+              <button class="outline-btn audio-wave-regen-btn" id="btn-audio-wave-regen" type="button" aria-label="重新生成" title="沿用当前音频设定重新生成一份新样品，保留当前正在试听的原音频" disabled>重新生成</button>
+            </div>
+            <div class="audio-regen-candidate-bar hidden" id="audio-regen-candidate-bar" role="region" aria-label="重新生成的音频候选">
+              <div class="audio-regen-candidate-info">
+                <span class="audio-regen-candidate-title" id="audio-regen-candidate-title">新样品已就绪</span>
+                <span class="audio-regen-candidate-meta" id="audio-regen-candidate-meta"></span>
+              </div>
+              <div class="audio-regen-candidate-actions">
+                <button class="outline-btn" id="btn-audio-regen-audition" type="button">试听新样品</button>
+                <button class="primary-btn" id="btn-audio-regen-adopt" type="button">使用</button>
+                <button class="quiet-btn" id="btn-audio-regen-dismiss" type="button">放弃</button>
+              </div>
             </div>
             <div class="audio-waveform-fallback hidden" id="audio-waveform-fallback">
               <span class="agent-muted" id="audio-waveform-fallback-hint">使用浏览器原生播放器试听</span>
@@ -1079,6 +1110,48 @@
                 </div>
               </div>
             </div>
+          </div>
+        </section>
+      </div>
+
+      <!-- Brother Sub-Panel: Declarative 3D VFX Live Preview Workshop (.vfx-workshop-shell) -->
+      <div class="vfx-workshop-shell hidden" id="vfx-workshop-shell" role="region" aria-label="特效工坊实时预览">
+        <aside class="vfx-shelf" id="vfx-shelf" aria-label="项目特效配方列表">
+          <div class="vfx-shelf-head">
+            <span class="vfx-shelf-title">项目特效 <span class="vfx-shelf-count" id="vfx-shelf-count"></span></span>
+            <button class="vfx-shelf-refresh" id="btn-vfx-refresh" type="button" title="重新扫描项目特效配方" aria-label="刷新特效列表">
+              <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M12.5 8a4.5 4.5 0 1 1-1.2-3.1" />
+                <path d="M12.8 2.8v2.5h-2.5" />
+              </svg>
+            </button>
+          </div>
+          <div class="vfx-shelf-list" id="vfx-shelf-list">
+            <div class="vfx-shelf-empty">打开项目后自动扫描声明式特效配方</div>
+          </div>
+        </aside>
+
+        <section class="vfx-stage-pane" id="vfx-stage-pane">
+          <div class="vfx-stage-head">
+            <div class="vfx-stage-info">
+              <strong class="vfx-stage-title" id="vfx-stage-title">特效实时预览</strong>
+              <span class="vfx-stage-meta" id="vfx-stage-meta">点选左侧已验证的 src/vfx/*.vfx.json 特效配方查看效果</span>
+            </div>
+            <div class="vfx-stage-actions">
+              <select class="vfx-cue-select hidden" id="vfx-cue-select" aria-label="选择要替换的游戏特效槽位"></select>
+              <button class="vfx-quiet-btn" id="btn-vfx-bg-toggle" type="button" aria-pressed="false" aria-label="切换为夜间背景" disabled>日间背景</button>
+              <button class="vfx-quiet-btn" id="btn-vfx-play" type="button" aria-label="播放特效" disabled>播放特效</button>
+              <button class="vfx-primary-btn" id="btn-vfx-adopt" type="button" aria-label="用于当前游戏" disabled>用于当前游戏</button>
+            </div>
+          </div>
+
+          <div class="vfx-viewport-wrap" id="vfx-viewport-wrap" data-surface-mode="daylight">
+            <canvas class="vfx-preview-canvas hidden" id="vfx-preview-canvas" width="640" height="360" aria-label="特效实时预览画布"></canvas>
+            <div class="vfx-viewport-empty" id="vfx-viewport-empty">
+              <strong id="vfx-empty-title">声明式 3D 特效预览台</strong>
+              <span id="vfx-empty-sub">打开项目后自动扫描 src/vfx/*.vfx.json 特效配方，默认点击播放一次</span>
+            </div>
+            <div class="vfx-stage-status-pill hidden" id="vfx-stage-status" role="status" aria-live="polite"></div>
           </div>
         </section>
       </div>

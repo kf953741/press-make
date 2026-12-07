@@ -1,0 +1,661 @@
+/* ============================================================================
+ * Press Make — Asset Workshop VFX Live Preview, Audio Regenerate & Stage Point-and-Edit
+ * Apple HIG & macOS Craft: Tonal Elevation, Translucent Glass, Borderless Viewport,
+ * Zero Box-in-Box Wireframes, Tabular Numerals, Dark Default + Light Parity
+ * ============================================================================ */
+
+/* ---------- 1. VFX Brother Sub-Panel Isolation ---------- */
+#view-assets.vfx-panel-active #assets-visual-section,
+#view-assets.vfx-panel-active #assets-art-bible-section,
+#view-assets.vfx-panel-active #studio3d-shell,
+#view-assets.vfx-panel-active #assets-audio-studio,
+#view-assets.vfx-panel-active #workspace-media-section,
+#view-assets.vfx-panel-active #assets-library-section,
+#view-assets.vfx-panel-active #assets-img-cap-badge {
+  display: none !important;
+}
+
+.vfx-workshop-shell {
+  display: grid;
+  grid-template-columns: 236px minmax(0, 1fr);
+  gap: 16px;
+  min-height: 460px;
+  height: calc(100% - 48px);
+  padding: 6px 2px 2px;
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", sans-serif;
+}
+
+.vfx-workshop-shell.hidden {
+  display: none;
+}
+
+@media (max-width: 860px) {
+  .vfx-workshop-shell {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: 176px minmax(320px, 1fr);
+    height: auto;
+  }
+}
+
+/* Left Recipe Shelf — Tonal Surface, Zero Outer Border Box */
+.vfx-shelf {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  border-radius: 14px;
+  background: #13151a;
+  padding: 12px 10px 10px;
+  gap: 10px;
+}
+
+.vfx-shelf-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 4px;
+}
+
+.vfx-shelf-title {
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: rgba(255, 255, 255, 0.88);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.vfx-shelf-count {
+  font-variant-numeric: tabular-nums;
+  font-size: 11px;
+  font-weight: 500;
+  color: rgba(255, 255, 255, 0.42);
+}
+
+.vfx-shelf-refresh {
+  width: 26px;
+  height: 26px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: rgba(255, 255, 255, 0.56);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background 180ms cubic-bezier(0.22, 1, 0.36, 1), color 180ms ease;
+}
+
+.vfx-shelf-refresh:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.08);
+  color: rgba(255, 255, 255, 0.92);
+}
+
+.vfx-shelf-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.vfx-shelf-item {
+  width: 100%;
+  text-align: left;
+  border: 0;
+  border-radius: 10px;
+  padding: 9px 10px;
+  background: transparent;
+  color: rgba(255, 255, 255, 0.86);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  cursor: pointer;
+  transition: background 180ms cubic-bezier(0.22, 1, 0.36, 1), transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.vfx-shelf-item:hover {
+  background: rgba(255, 255, 255, 0.06);
+}
+
+.vfx-shelf-item.active {
+  background: rgba(255, 255, 255, 0.11);
+  color: rgba(255, 255, 255, 0.96);
+}
+
+.vfx-shelf-item.is-invalid {
+  opacity: 0.68;
+}
+
+.vfx-shelf-item-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.vfx-shelf-item-name {
+  font-size: 12.5px;
+  font-weight: 560;
+  color: inherit;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.vfx-shelf-swatches {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex-shrink: 0;
+}
+
+.vfx-shelf-swatch {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.24);
+}
+
+.vfx-shelf-item-meta {
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: rgba(255, 255, 255, 0.46);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.vfx-shelf-item.is-invalid .vfx-shelf-item-meta {
+  color: rgba(251, 191, 36, 0.78);
+}
+
+.vfx-shelf-empty {
+  padding: 18px 10px;
+  font-size: 12px;
+  line-height: 1.55;
+  color: rgba(255, 255, 255, 0.44);
+}
+
+/* Right Borderless Full-Bleed Preview Stage */
+.vfx-stage-pane {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  border-radius: 16px;
+  background: #0d0e11;
+  overflow: hidden;
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.08);
+}
+
+.vfx-stage-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 16px;
+  background: rgba(20, 22, 28, 0.78);
+  backdrop-filter: blur(20px) saturate(160%);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+  flex-wrap: wrap;
+}
+
+.vfx-stage-info {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.vfx-stage-title {
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "PingFang SC", sans-serif;
+  font-size: 14px;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  color: rgba(255, 255, 255, 0.94);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.vfx-stage-meta {
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  color: rgba(255, 255, 255, 0.50);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.vfx-stage-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  flex-shrink: 0;
+}
+
+.vfx-cue-select {
+  height: 28px;
+  max-width: 170px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.07);
+  color: rgba(255, 255, 255, 0.88);
+  font-size: 12px;
+  outline: none;
+}
+
+.vfx-cue-select.hidden {
+  display: none;
+}
+
+.vfx-quiet-btn {
+  height: 28px;
+  padding: 0 11px;
+  border: 0;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.08);
+  color: rgba(255, 255, 255, 0.88);
+  font-size: 12px;
+  font-weight: 520;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  transition: background 180ms cubic-bezier(0.22, 1, 0.36, 1), color 180ms ease, transform 180ms ease;
+}
+
+.vfx-quiet-btn:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.14);
+  color: #ffffff;
+}
+
+.vfx-quiet-btn:disabled {
+  opacity: 0.38;
+  cursor: not-allowed;
+}
+
+.vfx-primary-btn {
+  height: 28px;
+  padding: 0 13px;
+  border: 0;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.92);
+  color: #0d0e11;
+  font-size: 12px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  transition: background 180ms cubic-bezier(0.22, 1, 0.36, 1), opacity 180ms ease;
+}
+
+.vfx-primary-btn:hover:not(:disabled) {
+  background: #ffffff;
+}
+
+.vfx-primary-btn:disabled {
+  opacity: 0.38;
+  cursor: not-allowed;
+}
+
+/* Borderless Full-Bleed Preview Viewport */
+.vfx-viewport-wrap {
+  position: relative;
+  flex: 1;
+  min-height: 340px;
+  background: #0d0e11;
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.vfx-viewport-wrap[data-surface-mode="daylight"] {
+  background: #d9dee3;
+}
+
+.vfx-preview-canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+
+.vfx-preview-canvas.hidden {
+  display: none;
+}
+
+.vfx-viewport-empty {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 28px;
+  text-align: center;
+  background: rgba(13, 14, 17, 0.88);
+  color: rgba(255, 255, 255, 0.88);
+}
+
+.vfx-viewport-empty.hidden {
+  display: none;
+}
+
+.vfx-viewport-empty strong {
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.vfx-viewport-empty span {
+  max-width: 360px;
+  font-size: 12px;
+  line-height: 1.55;
+  color: rgba(255, 255, 255, 0.52);
+}
+
+.vfx-stage-status-pill {
+  position: absolute;
+  left: 14px;
+  bottom: 14px;
+  padding: 5px 11px;
+  border-radius: 999px;
+  background: rgba(28, 30, 36, 0.78);
+  backdrop-filter: blur(20px) saturate(180%);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.10);
+  color: rgba(255, 255, 255, 0.86);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  pointer-events: none;
+}
+
+.vfx-stage-status-pill.hidden {
+  display: none;
+}
+
+/* ---------- 2. Audio One-Click Regenerate Controls ---------- */
+.audio-wave-time {
+  font-variant-numeric: tabular-nums;
+}
+
+.audio-wave-regen-btn {
+  margin-left: auto;
+  height: 26px;
+  padding: 0 10px;
+  font-size: 11.5px;
+  font-weight: 540;
+  border-radius: 7px;
+  border: 0;
+  background: rgba(255, 255, 255, 0.09);
+  color: rgba(255, 255, 255, 0.90);
+  transition: background 180ms cubic-bezier(0.22, 1, 0.36, 1), color 180ms ease;
+}
+
+.audio-wave-regen-btn:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.16);
+  color: #ffffff;
+}
+
+.audio-wave-regen-btn:disabled {
+  opacity: 0.40;
+  cursor: not-allowed;
+}
+
+.audio-regen-candidate-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-top: 8px;
+  padding: 8px 12px;
+  border-radius: 10px;
+  background: rgba(28, 30, 36, 0.84);
+  backdrop-filter: blur(20px) saturate(180%);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.09);
+}
+
+.audio-regen-candidate-bar.hidden {
+  display: none;
+}
+
+.audio-regen-candidate-info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+
+.audio-regen-candidate-title {
+  font-size: 12px;
+  font-weight: 580;
+  color: rgba(255, 255, 255, 0.92);
+}
+
+.audio-regen-candidate-meta {
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: rgba(255, 255, 255, 0.52);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.audio-regen-candidate-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+/* ---------- 3. Stage Point-and-Edit ("指哪改哪") Overlay ---------- */
+#btn-stage-point-edit.active {
+  background: rgba(255, 255, 255, 0.92);
+  color: #0d0e11;
+}
+
+.point-edit-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 26;
+  cursor: crosshair;
+  touch-action: none;
+  user-select: none;
+  background: rgba(13, 14, 17, 0.14);
+  outline: none;
+}
+
+.point-edit-overlay.hidden {
+  display: none;
+  pointer-events: none;
+}
+
+.point-edit-frame-canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+  pointer-events: none;
+}
+
+.point-edit-selection {
+  position: absolute;
+  border-radius: 6px;
+  border: 1.5px solid rgba(255, 255, 255, 0.94);
+  background: rgba(56, 189, 248, 0.14);
+  box-shadow:
+    0 0 0 1px rgba(13, 14, 17, 0.55),
+    0 4px 16px rgba(0, 0, 0, 0.28);
+  pointer-events: none;
+  transition: opacity 120ms ease;
+}
+
+.point-edit-selection.hidden {
+  display: none;
+}
+
+.point-edit-selection.is-point {
+  border-radius: 999px;
+}
+
+.point-edit-hint-bar {
+  position: absolute;
+  left: 50%;
+  bottom: 14px;
+  transform: translateX(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  max-width: calc(100% - 28px);
+  padding: 6px 8px 6px 14px;
+  border-radius: 999px;
+  background: rgba(28, 30, 36, 0.86);
+  backdrop-filter: blur(24px) saturate(180%);
+  box-shadow:
+    inset 0 0 0 1px rgba(255, 255, 255, 0.10),
+    0 8px 24px rgba(0, 0, 0, 0.34);
+  color: rgba(255, 255, 255, 0.90);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  pointer-events: auto;
+  white-space: nowrap;
+}
+
+.point-edit-cancel-btn {
+  height: 24px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.12);
+  color: rgba(255, 255, 255, 0.92);
+  font-size: 11.5px;
+  font-weight: 540;
+  cursor: pointer;
+  transition: background 160ms ease;
+}
+
+.point-edit-cancel-btn:hover {
+  background: rgba(255, 255, 255, 0.22);
+}
+
+/* ---------- 4. Light Theme Parity ---------- */
+[data-theme="light"] .vfx-shelf {
+  background: #f2f3f6;
+}
+
+[data-theme="light"] .vfx-shelf-title {
+  color: rgba(15, 23, 42, 0.90);
+}
+
+[data-theme="light"] .vfx-shelf-count,
+[data-theme="light"] .vfx-shelf-item-meta,
+[data-theme="light"] .vfx-shelf-empty {
+  color: rgba(15, 23, 42, 0.54);
+}
+
+[data-theme="light"] .vfx-shelf-refresh {
+  color: rgba(15, 23, 42, 0.56);
+}
+
+[data-theme="light"] .vfx-shelf-refresh:hover:not(:disabled),
+[data-theme="light"] .vfx-shelf-item:hover {
+  background: rgba(15, 23, 42, 0.06);
+  color: rgba(15, 23, 42, 0.94);
+}
+
+[data-theme="light"] .vfx-shelf-item {
+  color: rgba(15, 23, 42, 0.86);
+}
+
+[data-theme="light"] .vfx-shelf-item.active {
+  background: rgba(15, 23, 42, 0.10);
+  color: #0f172a;
+}
+
+[data-theme="light"] .vfx-stage-pane {
+  background: #eceef2;
+  box-shadow: inset 0 0 0 1px rgba(15, 23, 42, 0.08);
+}
+
+[data-theme="light"] .vfx-stage-head {
+  background: rgba(255, 255, 255, 0.84);
+  border-bottom-color: rgba(15, 23, 42, 0.07);
+}
+
+[data-theme="light"] .vfx-stage-title {
+  color: rgba(15, 23, 42, 0.92);
+}
+
+[data-theme="light"] .vfx-stage-meta {
+  color: rgba(15, 23, 42, 0.56);
+}
+
+[data-theme="light"] .vfx-cue-select,
+[data-theme="light"] .vfx-quiet-btn,
+[data-theme="light"] .audio-wave-regen-btn {
+  background: rgba(15, 23, 42, 0.07);
+  color: rgba(15, 23, 42, 0.88);
+}
+
+[data-theme="light"] .vfx-quiet-btn:hover:not(:disabled),
+[data-theme="light"] .audio-wave-regen-btn:hover:not(:disabled) {
+  background: rgba(15, 23, 42, 0.13);
+  color: #0f172a;
+}
+
+[data-theme="light"] .vfx-primary-btn {
+  background: #111318;
+  color: #ffffff;
+}
+
+[data-theme="light"] .vfx-viewport-empty {
+  background: rgba(244, 246, 250, 0.92);
+  color: rgba(15, 23, 42, 0.90);
+}
+
+[data-theme="light"] .vfx-viewport-empty span {
+  color: rgba(15, 23, 42, 0.56);
+}
+
+[data-theme="light"] .audio-regen-candidate-bar {
+  background: rgba(255, 255, 255, 0.90);
+  box-shadow: inset 0 0 0 1px rgba(15, 23, 42, 0.09);
+}
+
+[data-theme="light"] .audio-regen-candidate-title {
+  color: rgba(15, 23, 42, 0.92);
+}
+
+[data-theme="light"] .audio-regen-candidate-meta {
+  color: rgba(15, 23, 42, 0.56);
+}
+
+[data-theme="light"] #btn-stage-point-edit.active {
+  background: #111318;
+  color: #ffffff;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .vfx-shelf-refresh,
+  .vfx-shelf-item,
+  .vfx-quiet-btn,
+  .vfx-primary-btn,
+  .audio-wave-regen-btn,
+  .point-edit-selection,
+  .point-edit-cancel-btn {
+    transition: none;
+  }
+}

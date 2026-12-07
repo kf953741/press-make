@@ -167,6 +167,13 @@ export interface WorkspaceMediaAssetPreview {
   height?: number;
   durationSec?: number;
   glb?: GlbInspectionReport;
+  vfxSummary?: {
+    readonly recipeId: string;
+    readonly name: string;
+    readonly durationSec: number;
+    readonly layerCount: number;
+    readonly paletteSwatches?: readonly string[];
+  };
 }
 
 export interface ByokPresetDefinition {

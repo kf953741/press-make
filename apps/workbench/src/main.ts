@@ -27,6 +27,8 @@ import { createTurnController } from "./turns.js";
 import type { PreviewSessionInfo, StudioProjectSnapshot, WorkbenchTab, WorkbenchTheme } from "./types.js";
 import { createUiModeController, type UiMode } from "./ui-mode.js";
 import { createVersionHistoryController } from "./version-history/index.js";
+import { appendPromptToComposerDraft } from "./workshop-helpers.js";
+import { createVfxPreviewStageController } from "./workshop/vfx-preview-stage.js";
 
 export {
   type ProviderCapabilityFilter,
@@ -195,6 +197,7 @@ function startWorkbench(): void {
     get creatorSession() { return creatorSession; },
     get objectInspector() { return objectInspector; },
     get liveGrowth() { return liveGrowth; },
+    get vfxWorkshop() { return vfxWorkshop; },
   };
 
   const creatorSession = new CreatorSessionClient({
@@ -238,7 +241,72 @@ function startWorkbench(): void {
   const projects = createProjectsWorkspace(context);
   const preview = createPreviewStage(context);
   const tuning = createTuningPanel(context);
-  const assets = createAssetsWorkshop(context);
+  const rawAssets = createAssetsWorkshop(context);
+  const vfxWorkshop = createVfxPreviewStageController({
+    desktop,
+    getSnapshot: () => projectState.snapshot,
+    isProjectSwitching: () => projectState.projectSwitching,
+    isAnyWriteRunning,
+    isSyncPendingSnapshot,
+    isInAbCompare: () => Boolean(stage.getAbState()?.active),
+    isCurrentWorkspaceRevision,
+    onPauseSiblingStudios: () => {
+      rawAssets.setTabActive(false);
+    },
+    onResumeSiblingStudios: () => {
+      rawAssets.setTabActive(shellState.activeTab === "assets");
+    },
+    onInsertComposerDraft: (instruction, dedupeToken) => {
+      dom.composerInput.value = appendPromptToComposerDraft(
+        dom.composerInput.value,
+        instruction,
+        dedupeToken,
+      );
+      dom.composerInput.dispatchEvent(new Event("input", { bubbles: true }));
+      if (shellState.activeTab !== "game") {
+        setActiveTab("game");
+      }
+      dom.composerInput.focus();
+      dom.composerInput.setSelectionRange(dom.composerInput.value.length, dom.composerInput.value.length);
+      dom.composerInput.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    },
+    onAfterAtomicCueReplace: async (projectSessionId) => {
+      await projects.refreshSnapshot(projectSessionId);
+      if (projectState.snapshot?.projectSessionId !== projectSessionId || projectState.projectSwitching) return;
+      revisions.renderVersionPopover();
+      updateStatusChrome();
+      const rev = projectState.snapshot.pointers.previewRev;
+      if (rev !== null) {
+        await preview.mountPreviewRevision({ projectSessionId, revision: rev, captureFreeze: true });
+      }
+    },
+    showToast,
+  });
+  const assets: ReturnType<typeof createAssetsWorkshop> = {
+    ...rawAssets,
+    setTabActive(active: boolean) {
+      rawAssets.setTabActive(active && !vfxWorkshop.isOpen());
+      vfxWorkshop.setWorkshopTabActive(active);
+    },
+    resetWorkspaceAssets() {
+      vfxWorkshop.handleProjectReset();
+      rawAssets.resetWorkspaceAssets();
+    },
+    renderAssetsPanel() {
+      rawAssets.renderAssetsPanel();
+      vfxWorkshop.syncVisibilityAfterAssetsRender();
+    },
+    async refreshWorkspaceMediaSection() {
+      await Promise.all([
+        rawAssets.refreshWorkspaceMediaSection(),
+        vfxWorkshop.refreshIfActive(),
+      ]);
+    },
+    selectVisualCategory() {
+      vfxWorkshop.closePanel();
+      rawAssets.selectVisualCategory();
+    },
+  };
   const skills = createSkillsStudio(context);
   const revisions = createCodeDiff(context);
   const exporter = createExportPopover(context, () => studioUx.shareFeedbackPanel.generateShareBundle("lan_qr"));
@@ -376,7 +444,7 @@ function startWorkbench(): void {
     isStageRecording: () => controllersReady && preview.isStageRecording(),
     isAbComparing: () => Boolean(stage.getAbState()?.active),
     isTuningActive: () => shellState.activeTab === "tuning" || tuningState.dirtyKeys.size > 0,
-    isPickModeActive: () => controllersReady && preview.isPickModeActive(),
+    isPickModeActive: () => controllersReady && (preview.isPickModeActive() || preview.isPointEditActive()),
     isProjectSwitching: () => projectState.projectSwitching,
     setPreviewMuted: (muted) => stage.setPreviewMuted(muted),
     isPreviewMuted: () => stage.isPreviewMuted(),
@@ -1325,6 +1393,7 @@ function startWorkbench(): void {
       settings.stopGodotInstallPolling();
       preview.cancelStageRecording();
       preview.disposeWave3Tools();
+      vfxWorkshop.dispose();
       communityPlayerModal.dispose();
       communityGallery.dispose();
       versionHistory.dispose();
@@ -1412,6 +1481,11 @@ function startWorkbench(): void {
           }
           closeCommunityGallery();
           dom.navModeCreate.focus();
+          return;
+        }
+        if (preview.isPointEditActive()) {
+          ev.preventDefault();
+          preview.cancelPointEdit({ restoreFocus: true });
           return;
         }
         if (preview.isAnnotatorOpen()) {
@@ -1631,6 +1705,7 @@ function startWorkbench(): void {
     tuning.bindEvents();
     revisions.bindEvents();
     assets.bindEvents();
+    vfxWorkshop.bindEvents();
     exporter.bindEvents();
     skills.bindEvents();
     turns.bindEvents();

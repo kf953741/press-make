@@ -45,6 +45,78 @@ export const MAX_AI3D_REFERENCE_IMAGE_BYTES = 10 * 1024 * 1024;
 export const DEFAULT_AI3D_TARGET_POLYCOUNT = MODEL3D_STANDARD_POLYCOUNT;
 export const HERO_AI3D_TARGET_POLYCOUNT = MODEL3D_HERO_POLYCOUNT;
 
+export interface AudioRegenSourceMeta {
+  readonly sourceKind: "ai-audio" | "sfx" | "tts" | "workspace";
+  readonly kind?: "sfx" | "music";
+  readonly prompt?: string;
+  readonly durationSec?: number;
+  readonly loop?: boolean;
+  readonly providerId?: string;
+  readonly model?: string;
+  readonly outputPath?: string;
+  readonly slotId?: string;
+  readonly operationId?: string;
+  readonly jobId?: string;
+  readonly preset?: string;
+  readonly frequencyHz?: number;
+  readonly volume?: number;
+  readonly seed?: number;
+  readonly voice?: string;
+  readonly stylePrompt?: string;
+}
+
+const audioRegenMetaByState = new WeakMap<AssetsWorkshopLocalState, Map<string, AudioRegenSourceMeta>>();
+
+function getAudioRegenMetaStore(localState: AssetsWorkshopLocalState): Map<string, AudioRegenSourceMeta> {
+  let store = audioRegenMetaByState.get(localState);
+  if (!store) {
+    store = new Map();
+    audioRegenMetaByState.set(localState, store);
+  }
+  return store;
+}
+
+export function rememberAudioRegenMeta(
+  localState: AssetsWorkshopLocalState,
+  key: string,
+  meta: AudioRegenSourceMeta,
+): void {
+  if (!key) return;
+  getAudioRegenMetaStore(localState).set(key, meta);
+}
+
+export function readAudioRegenMeta(
+  localState: AssetsWorkshopLocalState,
+  key: string | null | undefined,
+): AudioRegenSourceMeta | null {
+  if (!key) return null;
+  return getAudioRegenMetaStore(localState).get(key) ?? null;
+}
+
+export function clearAudioRegenMeta(localState: AssetsWorkshopLocalState): void {
+  audioRegenMetaByState.get(localState)?.clear();
+}
+
+export function allocateFreshAudioOperationId(
+  previousOperationId?: string | null,
+  randomUuidFn: () => string = () => crypto.randomUUID(),
+): string {
+  const prev = (previousOperationId ?? "").trim();
+  for (let attempt = 0; attempt < 6; attempt++) {
+    const raw = randomUuidFn().trim();
+    const parsed = MediaOperationIdSchema.safeParse(raw);
+    if (parsed.success && parsed.data !== prev) {
+      return parsed.data;
+    }
+  }
+  const fallback = `regen-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+  const parsedFallback = MediaOperationIdSchema.parse(fallback);
+  if (parsedFallback === prev) {
+    return MediaOperationIdSchema.parse(`${parsedFallback}-1`);
+  }
+  return parsedFallback;
+}
+
 export function resolveAi3dAssetTier(targetPolycount: number): Model3dAssetTier {
   return targetPolycount >= HERO_AI3D_TARGET_POLYCOUNT ? "hero" : "standard";
 }
@@ -1117,7 +1189,9 @@ export function createMediaTasksAndAiGenController(
       shell.showToast(`时长须为 ${duration.min}–${duration.max} 秒`);
       return;
     }
-    const id = MediaOperationIdSchema.safeParse(resume ? dom.aiAudioOperationId.value : crypto.randomUUID());
+    const id = MediaOperationIdSchema.safeParse(
+      resume ? dom.aiAudioOperationId.value : allocateFreshAudioOperationId(dom.aiAudioOperationId.value),
+    );
     if (!id.success) {
       shell.showToast("请输入有效的音频任务 ID");
       return;
@@ -1178,6 +1252,16 @@ export function createMediaTasksAndAiGenController(
         meta: aiAudioMetaText,
         sourceKind: "ai-audio",
       };
+      rememberAudioRegenMeta(localState, aiAudioStageItem.key, {
+        sourceKind: "ai-audio",
+        kind,
+        prompt: prompt || taskLabel,
+        durationSec: res.durationSec || durationSec,
+        loop,
+        ...(res.provider ? { providerId: res.provider } : {}),
+        ...(res.model ? { model: res.model } : {}),
+        operationId,
+      });
       localState.aiAudioLastPreview = aiAudioStageItem;
       void callbacks.loadAudioIntoWaveformStage(aiAudioStageItem, { autoPlay: false, fallbackAudioEl: dom.aiAudioPreviewAudio });
       recordMediaTask(projectId, {

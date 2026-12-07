@@ -32,6 +32,12 @@ import {
 import type { StudioProjectSnapshot } from "./types.js";
 import type { UiModeController } from "./ui-mode.js";
 import { getPendingAiSettingsWrite, waitForAiSettingsWrites } from "./settings/ai-settings-sync.js";
+import {
+  isPointEditSampleStale,
+  prependPointEditDraft,
+  type StagePointEditAttachmentResult,
+  type StagePointEditSample,
+} from "./stage-point-edit.js";
 
 type TurnControllerContext = Pick<WorkbenchAppContext,
   "assets" | "desktop" | "dom" | "preview" | "projects" | "revisions" | "settings" | "shell"
@@ -697,6 +703,16 @@ export function createTurnController(context: TurnControllerContext) {
     context.stream.addNote("agent", "无法载入旧候选。原诊断仍可查看，请在诊断卡片上选择「基于当前版本重新修改」。");
   }
 
+  const pendingPointEditSamples = new Map<string, { sample: StagePointEditSample; stableObjectRef?: StableObjectRef }>();
+  let savedComposerPlaceholder: string | null = null;
+
+  function restoreComposerPlaceholderIfSaved(): void {
+    if (savedComposerPlaceholder !== null && pendingPointEditSamples.size === 0) {
+      dom.composerInput.placeholder = savedComposerPlaceholder;
+      savedComposerPlaceholder = null;
+    }
+  }
+
   function renderComposerAttachments(): void {
     dom.composerAttachmentsRow.innerHTML = "";
     const items = localState.composerAttachments;
@@ -726,6 +742,8 @@ export function createTurnController(context: TurnControllerContext) {
       rm.textContent = "×";
       rm.addEventListener("click", () => {
         localState.composerAttachments = localState.composerAttachments.filter((item) => item.id !== att.id);
+        pendingPointEditSamples.delete(att.id);
+        restoreComposerPlaceholderIfSaved();
         renderComposerAttachments();
       });
 
@@ -1625,6 +1643,27 @@ export function createTurnController(context: TurnControllerContext) {
     // If a write/turn is currently running for the active project, enqueue into PromptQueueController
     // instead of dropping or blocking the creator's follow-up instruction.
     const activeSnap = projectState.snapshot;
+    const currentPreview = stage.getCurrentPreview();
+    const currentRevRecord = activeSnap?.revisions.find((r) => r.revision === activeSnap.pointers.previewRev);
+    const currentDigestHex = currentPreview?.artifactDigestHex ?? currentRevRecord?.artifactDigestHex ?? null;
+    let pointEditSelectedRef: StableObjectRef | undefined;
+    for (const att of attachments) {
+      const bound = pendingPointEditSamples.get(att.id);
+      if (!bound) continue;
+      const staleCheck = isPointEditSampleStale(bound.sample, {
+        projectSessionId: activeSnap?.projectSessionId ?? null,
+        currentDigestHex,
+        currentCandidateId: currentPreview?.candidateId ?? null,
+      });
+      if (staleCheck.stale) {
+        shell.showToast(staleCheck.reason, 4200);
+        return;
+      }
+      if (!pointEditSelectedRef && bound.stableObjectRef) {
+        pointEditSelectedRef = bound.stableObjectRef;
+      }
+    }
+
     if (
       activeSnap &&
       !projectState.projectSwitching &&
@@ -1634,7 +1673,7 @@ export function createTurnController(context: TurnControllerContext) {
       !activeSnap.needsRepair
     ) {
       const selectedObj = stageState.selectedObject;
-      const selectedRef = toStableSelectedObject(selectedObj);
+      const selectedRef = toStableSelectedObject(selectedObj) ?? pointEditSelectedRef;
       try {
         promptQueue.enqueue({
           projectSessionId: activeSnap.projectSessionId,
@@ -1655,6 +1694,8 @@ export function createTurnController(context: TurnControllerContext) {
         clearStyleIfConsumed();
       }
       localState.composerAttachments = localState.composerAttachments.filter((item) => !attachments.includes(item));
+      for (const att of attachments) pendingPointEditSamples.delete(att.id);
+      restoreComposerPlaceholderIfSaved();
       renderComposerAttachments();
       if (stageState.selectedObject === selectedObj && selectedObj) context.preview.clearSelectionUi();
       shell.showToast(context.settings.t("composer.queueAdded", { count: promptQueue.size(activeSnap.projectSessionId) }));
@@ -1767,6 +1808,8 @@ export function createTurnController(context: TurnControllerContext) {
         clearStyleIfConsumed();
       }
       localState.composerAttachments = localState.composerAttachments.filter((item) => !attachments.includes(item));
+      for (const att of attachments) pendingPointEditSamples.delete(att.id);
+      restoreComposerPlaceholderIfSaved();
       renderComposerAttachments();
       if (stageState.selectedObject === selectedObj && selectedObj) context.preview.clearSelectionUi();
       const ctxPrefix = selectedObj ? `[${selectedObj.label}] ` : "";
@@ -1807,7 +1850,7 @@ export function createTurnController(context: TurnControllerContext) {
       ? parseDirectTuning(raw, snap.config.specs, tuningState.draftValues)
       : undefined;
     if (context.settings.isAiReady() && !directTuning) {
-      const selectedRef = toStableSelectedObject(selectedObj);
+      const selectedRef = toStableSelectedObject(selectedObj) ?? pointEditSelectedRef;
       const turnOpts = {
         ...(selectedRef ? { selectedObject: selectedRef } : {}),
         ...(attachments.length > 0 ? { userAttachments: attachments } : {}),
@@ -2537,10 +2580,10 @@ export function createTurnController(context: TurnControllerContext) {
     });
   }
 
-  function addComposerDataUrlAttachment(
+  function addComposerDataUrlAttachmentInternal(
     dataUrl: string,
     name = "stage-annotation.png",
-  ): { ok: true } | { ok: false; reason: string } {
+  ): { ok: true; attachmentId: string } | { ok: false; reason: string } {
     const mediaMatch = /^data:(image\/(?:png|jpeg|webp));base64,/i.exec(dataUrl.trim());
     const mediaType = (mediaMatch?.[1]?.toLowerCase() ?? "image/png") as UserPromptImageAttachment["mediaType"];
     const att: UserPromptImageAttachment = {
@@ -2555,6 +2598,34 @@ export function createTurnController(context: TurnControllerContext) {
     }
     localState.composerAttachments = res.next;
     renderComposerAttachments();
+    return { ok: true, attachmentId: att.id };
+  }
+
+  function addComposerDataUrlAttachment(
+    dataUrl: string,
+    name = "stage-annotation.png",
+  ): { ok: true } | { ok: false; reason: string } {
+    const res = addComposerDataUrlAttachmentInternal(dataUrl, name);
+    return res.ok ? { ok: true } : res;
+  }
+
+  function attachPointEditSample(
+    result: StagePointEditAttachmentResult,
+  ): { ok: true } | { ok: false; reason: string } {
+    const attached = addComposerDataUrlAttachmentInternal(result.croppedPngDataUrl, "stage-point-edit.png");
+    if (!attached.ok) {
+      return attached;
+    }
+    pendingPointEditSamples.set(attached.attachmentId, {
+      sample: result.sample,
+      ...(result.stableObjectRef ? { stableObjectRef: result.stableObjectRef } : {}),
+    });
+    if (savedComposerPlaceholder === null) {
+      savedComposerPlaceholder = dom.composerInput.placeholder;
+    }
+    dom.composerInput.placeholder = "想改哪里？输入你的修改要求，确认后发送…";
+    const nextDraft = prependPointEditDraft(dom.composerInput.value, result.sample);
+    setComposerPromptText(nextDraft, true);
     return { ok: true };
   }
 
@@ -2569,6 +2640,8 @@ export function createTurnController(context: TurnControllerContext) {
 
   function resetComposerAttachments(): void {
     localState.composerAttachments = [];
+    pendingPointEditSamples.clear();
+    restoreComposerPlaceholderIfSaved();
     renderComposerAttachments();
   }
 
@@ -2618,6 +2691,7 @@ export function createTurnController(context: TurnControllerContext) {
 
   return {
     addComposerDataUrlAttachment,
+    attachPointEditSample,
     cancelVisibleRetry,
     renderPromptLocale,
     clearPromptQueueAndRetry,

@@ -25,9 +25,10 @@ const staticFiles = [
   "creator-craft/creator-craft.css",
   "slot-adoption/slot-adoption.css",
   "workshop/workshop-3d.css",
+  "workshop/vfx-workshop.css",
   "live-growth/live-growth.css",
 ];
-const bundleOutputs = ["app.js", "glb-webgl.js"];
+const bundleOutputs = ["app.js", "glb-webgl.js", "vfx-webgl.js"];
 
 const INCLUDE_LINE_RE = /^([ \t]*)<!--\s*@include\s+([^>\s]+?)\s*-->[ \t]*$/gm;
 const INCLUDE_INLINE_RE = /<!--\s*@include\s+([^>\s]+?)\s*-->/g;
@@ -274,6 +275,26 @@ function glbWebGlBuildOptions(outDir, sourcemap) {
   };
 }
 
+function vfxWebGlBuildOptions(outDir, sourcemap) {
+  const { outdir: _omitOutdir, ...rest } = sharedBuildOptions(outDir, sourcemap);
+  return {
+    ...rest,
+    stdin: {
+      contents: [
+        'import * as THREE from "three";',
+        'import { createVfxLabManager } from "@pressmake/three-runtime/vfx-presets";',
+        'if (typeof globalThis !== "undefined") {',
+        '  globalThis.__PRESSMAKE_VFX_WEBGL__ = { THREE, createVfxLabManager };',
+        "}",
+      ].join("\n"),
+      resolveDir: srcDir,
+      loader: "ts",
+      sourcefile: "vfx-webgl-entry.ts",
+    },
+    outfile: path.join(outDir, "vfx-webgl.js"),
+  };
+}
+
 async function copyStaticFiles(outDir, files = staticFiles) {
   await Promise.all(
     files.map(async (file) => {
@@ -357,9 +378,10 @@ export async function watchWorkbench({ outDir = distDir, sourcemap = false } = {
     return { ctx, firstBuild };
   };
 
-  const [appWatcher, webglWatcher] = await Promise.all([
+  const [appWatcher, webglWatcher, vfxWatcher] = await Promise.all([
     createWatchBundle("app", appBuildOptions(outDir, sourcemap)),
     createWatchBundle("glb-webgl", glbWebGlBuildOptions(outDir, sourcemap)),
+    createWatchBundle("vfx-webgl", vfxWebGlBuildOptions(outDir, sourcemap)),
   ]);
 
   let staticWatcher;
@@ -384,7 +406,7 @@ export async function watchWorkbench({ outDir = distDir, sourcemap = false } = {
     clearTimeout(timer);
     staticWatcher?.close();
     partialsWatcher?.close();
-    await Promise.all([appWatcher.ctx.dispose(), webglWatcher.ctx.dispose(), copying]);
+    await Promise.all([appWatcher.ctx.dispose(), webglWatcher.ctx.dispose(), vfxWatcher.ctx.dispose(), copying]);
   };
 
   try {
@@ -406,8 +428,8 @@ export async function watchWorkbench({ outDir = distDir, sourcemap = false } = {
       });
     }
 
-    await Promise.all([appWatcher.ctx.watch(), webglWatcher.ctx.watch()]);
-    const results = await Promise.all([appWatcher.firstBuild, webglWatcher.firstBuild]);
+    await Promise.all([appWatcher.ctx.watch(), webglWatcher.ctx.watch(), vfxWatcher.ctx.watch()]);
+    const results = await Promise.all([appWatcher.firstBuild, webglWatcher.firstBuild, vfxWatcher.firstBuild]);
     if (results.some((ok) => !ok)) throw new Error("Initial Workbench build failed");
     return stop;
   } catch (error) {
@@ -440,6 +462,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === scriptPath) {
     await Promise.all([
       build(appBuildOptions(outDir, values.sourcemap)),
       build(glbWebGlBuildOptions(outDir, values.sourcemap)),
+      build(vfxWebGlBuildOptions(outDir, values.sourcemap)),
     ]);
     await copyStaticFiles(outDir);
     console.log(`Built @pressmake/workbench into ${outDir}`);
