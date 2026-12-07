@@ -1,5 +1,5 @@
 import * as T from "three";
-import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
+import { createConfiguredGltfLoader } from "@pressmake/three-runtime/actor-loader";
 import assets from "../assets.manifest.json";
 import { RIDER_STOPS, riderScale, type RiderMode } from "./stack.ts";
 import type { Run } from "./state.ts";
@@ -70,7 +70,7 @@ export function createCapys(scene: T.Scene, deck: T.Group, pilot: T.Group, softw
   const rotation = new T.Quaternion();
   const euler = new T.Euler(0, 0, 0, "YXZ");
 
-  const ready = new GLTFLoader().loadAsync(`./${modelPath}`).then(({ scene: character }) => {
+  const ready = createConfiguredGltfLoader().loadAsync(`./${modelPath}`).then(({ scene: character }) => {
     character.name = "Reedlight capybara";
     driver = decorate(character, "#42837a", "#ffe7c4", softwareRasterizer);
     driver.body.scale.setScalar(.67);

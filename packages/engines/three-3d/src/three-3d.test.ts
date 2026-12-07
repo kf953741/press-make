@@ -339,4 +339,73 @@ describe("@pressmake/engine-three-3d — Skyward Drift scaffold, constrained Thr
     expect(bundle).toContain("__pmSampleNow");
     expect(bundle).not.toMatch(/(?:from|import\s*\()\s*["'](?:node:|@pressmake\/)/);
   });
+
+  it("bundles InlineDracoLoader + inline WASM into assets/main.js with zero sidecar .wasm files and builds reedlight-post cleanly", async () => {
+    const engine = new Three3DEngineAdapter();
+
+    // 1. Validate & build a project using createConfiguredGltfLoader + InlineDracoLoader
+    const ws = path.join(root, "draco-inline-proj");
+    await engine.scaffold(ws, "blank", "Inline Draco Bundle Test");
+    await writeFile(
+      path.join(ws, "src", "main.ts"),
+      [
+        'import { createConfiguredGltfLoader, InlineDracoLoader, loadInlineDracoModule } from "@pressmake/three-runtime";',
+        'export const loader = createConfiguredGltfLoader();',
+        'export const draco = new InlineDracoLoader();',
+        'export async function decodeReady() {',
+        '  const mod = await loadInlineDracoModule();',
+        '  const dec = new mod.Decoder();',
+        '  const hasMeshEnum = typeof mod.TRIANGULAR_MESH === "number";',
+        '  mod.destroy(dec);',
+        '  return { hasMeshEnum, hasDracoLoader: Boolean((loader as unknown as { dracoLoader?: unknown }).dracoLoader) };',
+        '}',
+      ].join("\n"),
+      "utf8",
+    );
+
+    const validated = await engine.validate(ws, { timeoutMs: 30_000 });
+    expect(validated.ok, JSON.stringify(validated.issues)).toBe(true);
+
+    const out = path.join(root, "draco-inline-out");
+    const built = await engine.build(ws, out, { timeoutMs: 30_000 });
+    expect(built.manifest.engineId).toBe("three-3d");
+    // Zero standalone .wasm files emitted into outDir (100% compatible with remix-security.ts)
+    expect(built.manifest.files.some((f) => f.path.toLowerCase().endsWith(".wasm"))).toBe(false);
+
+    const bundle = await readFile(path.join(out, "assets", "main.js"), "utf8");
+    expect(bundle).toContain("DracoDecoderModule");
+    expect(bundle).not.toMatch(/require\s*\(\s*["'](?:fs|path|node:)/);
+    expect(bundle).not.toContain("DRACOWorker");
+
+    // Actually execute the built bundle with Worker & fetch blocked to confirm inlined WASM + UMD->ESM wrapper works!
+    const workerSpy = vi.fn(() => {
+      throw new Error("Worker forbidden under worker-src 'none'");
+    });
+    const fetchSpy = vi.fn(() => {
+      throw new Error("fetch forbidden for inlined Draco WASM");
+    });
+    vi.stubGlobal("Worker", workerSpy);
+    vi.stubGlobal("fetch", fetchSpy);
+    try {
+      const runnableModulePath = path.join(out, "draco-check.mjs");
+      await writeFile(runnableModulePath, bundle, "utf8");
+      const mod = (await import(pathToFileURL(runnableModulePath).href)) as {
+        decodeReady: () => Promise<{ hasMeshEnum: boolean; hasDracoLoader: boolean }>;
+      };
+      const proof = await mod.decodeReady();
+      expect(proof).toEqual({ hasMeshEnum: true, hasDracoLoader: true });
+      expect(workerSpy).not.toHaveBeenCalled();
+      expect(fetchSpy).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+
+    // 2. Also confirm reedlight-post (whose capy.ts uses createConfiguredGltfLoader) validates & builds cleanly
+    const reedlightWs = path.join(root, "reedlight-draco-proj");
+    await engine.scaffold(reedlightWs, "reedlight-post", "Reedlight Draco Check");
+    const reedlightVal = await engine.validate(reedlightWs, { timeoutMs: 30_000 });
+    expect(reedlightVal.ok, JSON.stringify(reedlightVal.issues)).toBe(true);
+    const reedlightBuilt = await engine.build(reedlightWs, path.join(root, "reedlight-out"), { timeoutMs: 30_000 });
+    expect(reedlightBuilt.manifest.files.some((f) => f.path.toLowerCase().endsWith(".wasm"))).toBe(false);
+  });
 });

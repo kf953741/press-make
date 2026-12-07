@@ -160,6 +160,7 @@ const THREE_RUNTIME_IMPORTS = new Set([
   `${THREE_RUNTIME_PACKAGE}/capabilities/world-dressing`,
 ]);
 const RESERVED_STATIC_ASSET_NAMES_LOWER = new Set(["main.js", "style.css"]);
+const DRACO_WASM_WRAPPER_RE = /[\\/]examples[\\/]jsm[\\/]libs[\\/]draco[\\/]gltf[\\/]draco_wasm_wrapper\.js$/;
 const BUILD_IO_CONCURRENCY = 8;
 const REQUIRED_FILES = [
   "index.html",
@@ -311,6 +312,32 @@ function createConstrainedResolverPlugin(
           };
         }
         return { path: realTarget };
+      });
+
+      build.onLoad({ filter: DRACO_WASM_WRAPPER_RE }, async (args) => {
+        const realTarget = await realpath(args.path);
+        if (!isInsideDir(realTarget, canonicalThreeRoot)) {
+          return {
+            errors: [{ text: `Draco wrapper resolved outside three package root: ${args.path}` }],
+          };
+        }
+        const rawSource = await readFile(realTarget, "utf8");
+        const browserSource = rawSource
+          .replace(/\brequire\s*\(\s*["']fs["']\s*\)/g, "void 0")
+          .replace(/\brequire\s*\(\s*["']path["']\s*\)/g, "void 0");
+        const contents = [
+          "const __pmDracoFactory = ((module, exports, define, require, process, __filename, __dirname) => {",
+          browserSource,
+          "return typeof DracoDecoderModule === 'function' ? DracoDecoderModule : (module.exports && (module.exports.default || module.exports));",
+          "})({ exports: {} }, {}, undefined, undefined, undefined, undefined, undefined);",
+          "export default __pmDracoFactory;",
+          "export { __pmDracoFactory as DracoDecoderModule };",
+        ].join("\n");
+        return {
+          contents,
+          loader: "js",
+          resolveDir: path.dirname(realTarget),
+        };
       });
 
       if (immutableSourceFiles) {
@@ -538,6 +565,7 @@ export class Three3DEngineAdapter implements EngineAdapter {
           format: "esm",
           platform: "browser",
           target: ["es2022"],
+          loader: { ".wasm": "binary" },
           nodePaths: [this.engineNodeModules],
           plugins: [
             createConstrainedResolverPlugin(
@@ -629,6 +657,7 @@ export class Three3DEngineAdapter implements EngineAdapter {
         format: "esm",
         platform: "browser",
         target: ["es2022"],
+        loader: { ".wasm": "binary" },
         nodePaths: [this.engineNodeModules],
         plugins: [
           createConstrainedResolverPlugin(

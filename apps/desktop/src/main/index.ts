@@ -140,6 +140,7 @@ const RENDERER_MIME: Record<string, string> = {
   ".jpeg": "image/jpeg",
   ".webp": "image/webp",
   ".json": "application/json; charset=utf-8",
+  ".wasm": "application/wasm",
 };
 
 const DESKTOP_CLOUD_ORIGINS: NormalizedCloudOriginConfig = resolveDesktopCloudOriginConfigFromEnv(process.env);
@@ -150,7 +151,7 @@ function buildDesktopWorkbenchCsp(
   const cloudCsp = buildDesktopWorkbenchCloudCspSources(cloudOrigins);
   return [
     "default-src 'self'",
-    "script-src 'self'",
+    "script-src 'self' 'wasm-unsafe-eval'",
     "style-src 'self' 'unsafe-inline'",
     `img-src 'self' data: blob: ${cloudCsp.imgSrc.join(" ")}`,
     "media-src data: blob:",

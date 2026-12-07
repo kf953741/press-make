@@ -2,11 +2,14 @@
  * Lazy-loaded Three.js WebGL PBR GLB viewer bundle for Press Make Workbench.
  *
  * Security & CSP invariants:
- * - Workbench CSP sets `connect-src 'none'`, `script-src 'self'`, `img-src 'self' data: blob:`.
- * - NEVER calls `fetch()` or `GLTFLoader.load()`, and NEVER uses Three's default
+ * - Workbench CSP sets `connect-src 'none'`, `script-src 'self' 'wasm-unsafe-eval'`,
+ *   `img-src 'self' data: blob:`.
+ * - NEVER calls `fetch()`, `GLTFLoader.load()`, or `new Worker()`, and NEVER uses Three's default
  *   `ImageBitmapLoader` (which calls `fetch(blobUrl)` and fails under `connect-src 'none'`).
- * - Decodes embedded GLB image bytes via `Blob -> URL.createObjectURL -> new Image()`
+ * - Decodes embedded GLB image bytes (PNG/JPEG/WebP) via `Blob -> URL.createObjectURL -> new Image()`
  *   (`img-src blob:`), revoking the object URL immediately in `onload`/`onerror`.
+ * - Decodes `KHR_draco_mesh_compression` & `EXT_meshopt_compression` on the main thread via
+ *   bundled inline WASM decoders with ZERO Web Workers and ZERO network requests.
  * - Rejects any external `http:`/`https:`/relative URI in GLB images or buffers.
  */
 
@@ -502,8 +505,16 @@ export function installOfflineCspTexturePlugin(loader: GLTFLoader): GLTFLoader {
         const textures = Array.isArray(json.textures) ? json.textures : [];
         const textureDef = textures[textureIndex] as Record<string, unknown> | undefined;
         if (!textureDef || typeof textureDef !== "object") return null;
-        if (typeof textureDef.source !== "number") return null;
-        return buildOfflineTexture(textureIndex, textureDef.source);
+        const extensions = textureDef.extensions as Record<string, unknown> | undefined;
+        const webpExt = extensions?.EXT_texture_webp as Record<string, unknown> | undefined;
+        const sourceIndex =
+          typeof webpExt?.source === "number"
+            ? webpExt.source
+            : typeof textureDef.source === "number"
+              ? textureDef.source
+              : null;
+        if (sourceIndex === null) return null;
+        return buildOfflineTexture(textureIndex, sourceIndex);
       },
     };
   });
@@ -596,8 +607,640 @@ function toError(err: unknown): Error {
   return new Error(String(err));
 }
 
-function parseGlbWithOfflineLoader(bytes: Uint8Array): Promise<GLTF> {
+type DracoTypedArray =
+  | Float32Array
+  | Int8Array
+  | Uint8Array
+  | Int16Array
+  | Uint16Array
+  | Int32Array
+  | Uint32Array;
+
+type DracoTypedArrayConstructor =
+  | Float32ArrayConstructor
+  | Int8ArrayConstructor
+  | Uint8ArrayConstructor
+  | Int16ArrayConstructor
+  | Uint16ArrayConstructor
+  | Int32ArrayConstructor
+  | Uint32ArrayConstructor;
+
+const DRACO_TYPED_ARRAYS: Readonly<Record<string, DracoTypedArrayConstructor>> = {
+  Float32Array,
+  Int8Array,
+  Uint8Array,
+  Int16Array,
+  Uint16Array,
+  Int32Array,
+  Uint32Array,
+};
+
+const DRACO_DEFAULT_ATTRIBUTE_IDS: Readonly<Record<string, string>> = {
+  position: "POSITION",
+  normal: "NORMAL",
+  color: "COLOR",
+  uv: "TEX_COORD",
+};
+
+const DRACO_DEFAULT_ATTRIBUTE_TYPES: Readonly<Record<string, string>> = {
+  position: "Float32Array",
+  normal: "Float32Array",
+  color: "Float32Array",
+  uv: "Float32Array",
+};
+
+interface WorkbenchDracoStatus {
+  ok(): boolean;
+  error_msg(): string;
+}
+
+interface WorkbenchDracoPointAttribute {
+  readonly ptr: number;
+  num_components(): number;
+  data_type(): number;
+}
+
+interface WorkbenchDracoPointCloud {
+  readonly ptr: number;
+  num_points(): number;
+}
+
+interface WorkbenchDracoMesh extends WorkbenchDracoPointCloud {
+  num_faces(): number;
+}
+
+interface WorkbenchDracoDecoder {
+  GetEncodedGeometryType(data: Int8Array): number;
+  DecodeArrayToMesh(data: Int8Array, byteLength: number, mesh: WorkbenchDracoMesh): WorkbenchDracoStatus;
+  DecodeArrayToPointCloud(
+    data: Int8Array,
+    byteLength: number,
+    pointCloud: WorkbenchDracoPointCloud,
+  ): WorkbenchDracoStatus;
+  GetAttributeId(geometry: WorkbenchDracoPointCloud, attributeType: number): number;
+  GetAttribute(geometry: WorkbenchDracoPointCloud, attributeId: number): WorkbenchDracoPointAttribute;
+  GetAttributeByUniqueId(geometry: WorkbenchDracoPointCloud, uniqueId: number): WorkbenchDracoPointAttribute;
+  GetTrianglesUInt16Array(mesh: WorkbenchDracoMesh, byteLength: number, ptr: number): boolean;
+  GetTrianglesUInt32Array(mesh: WorkbenchDracoMesh, byteLength: number, ptr: number): boolean;
+  GetAttributeDataArrayForAllPoints(
+    geometry: WorkbenchDracoPointCloud,
+    attribute: WorkbenchDracoPointAttribute,
+    dataType: number,
+    byteLength: number,
+    ptr: number,
+  ): boolean;
+}
+
+interface WorkbenchDracoWasmModule {
+  readonly TRIANGULAR_MESH: number;
+  readonly POINT_CLOUD: number;
+  readonly POSITION: number;
+  readonly NORMAL: number;
+  readonly COLOR: number;
+  readonly TEX_COORD: number;
+  readonly GENERIC: number;
+  readonly DT_INT8: number;
+  readonly DT_UINT8: number;
+  readonly DT_INT16: number;
+  readonly DT_UINT16: number;
+  readonly DT_INT32: number;
+  readonly DT_UINT32: number;
+  readonly DT_FLOAT32: number;
+  readonly HEAPU8: Uint8Array;
+  readonly Decoder: new () => WorkbenchDracoDecoder;
+  readonly Mesh: new () => WorkbenchDracoMesh;
+  readonly PointCloud: new () => WorkbenchDracoPointCloud;
+  _malloc(byteLength: number): number;
+  _free(ptr: number): void;
+  destroy(obj: unknown): void;
+}
+
+type WorkbenchDracoFactory = (config: {
+  wasmBinary: ArrayBuffer;
+  onModuleLoaded?: (draco: WorkbenchDracoWasmModule) => void;
+  onAbort?: (reason: unknown) => void;
+}) => Promise<WorkbenchDracoWasmModule> | WorkbenchDracoWasmModule | void;
+
+interface WorkbenchMeshoptDecoderLike {
+  readonly supported?: boolean;
+  readonly ready?: Promise<void>;
+  decodeGltfBufferAsync?: (
+    count: number,
+    size: number,
+    source: Uint8Array,
+    mode: string,
+    filter?: string,
+  ) => Promise<Uint8Array>;
+  decodeGltfBuffer?: (
+    target: Uint8Array,
+    count: number,
+    size: number,
+    source: Uint8Array,
+    mode: string,
+    filter?: string,
+  ) => void;
+}
+
+interface NodeProcessLike {
+  readonly versions?: { readonly node?: string };
+  readonly cwd?: () => string;
+  readonly getBuiltinModule?: (id: string) => unknown;
+}
+
+function extractWorkbenchDracoFactory(candidate: unknown): WorkbenchDracoFactory | null {
+  if (typeof candidate === "function") return candidate as WorkbenchDracoFactory;
+  if (!candidate || typeof candidate !== "object") return null;
+  const rec = candidate as Record<string, unknown>;
+  if (typeof rec.default === "function") return rec.default as WorkbenchDracoFactory;
+  if (typeof rec.DracoDecoderModule === "function") return rec.DracoDecoderModule as WorkbenchDracoFactory;
+  if (rec.default && typeof rec.default === "object") {
+    const nested = rec.default as Record<string, unknown>;
+    if (typeof nested.default === "function") return nested.default as WorkbenchDracoFactory;
+    if (typeof nested.DracoDecoderModule === "function") {
+      return nested.DracoDecoderModule as WorkbenchDracoFactory;
+    }
+  }
+  return null;
+}
+
+function extractWorkbenchWasmBytes(candidate: unknown): Uint8Array | null {
+  const value =
+    candidate && typeof candidate === "object" && "default" in candidate
+      ? (candidate as { default: unknown }).default
+      : candidate;
+  if (value instanceof Uint8Array) return value;
+  if (value instanceof ArrayBuffer) return new Uint8Array(value);
+  if (ArrayBuffer.isView(value)) {
+    return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+  }
+  return null;
+}
+
+function loadWorkbenchDracoAssetsInNode(): { factory: WorkbenchDracoFactory; wasmBinary: ArrayBuffer } | null {
+  const nodeProcess = (globalThis as { process?: NodeProcessLike }).process;
+  if (!nodeProcess?.versions?.node || typeof nodeProcess.getBuiltinModule !== "function") {
+    return null;
+  }
+  try {
+    const modBuiltin = nodeProcess.getBuiltinModule("node:module") as {
+      createRequire?: (filename: string) => { resolve: (specifier: string) => string };
+    } | null;
+    const fsBuiltin = nodeProcess.getBuiltinModule("node:fs") as {
+      readFileSync?: (filePath: string, encoding?: "utf8") => string | Uint8Array;
+    } | null;
+    const vmBuiltin = nodeProcess.getBuiltinModule("node:vm") as {
+      runInThisContext?: (code: string, options?: { filename?: string }) => unknown;
+    } | null;
+    const pathBuiltin = nodeProcess.getBuiltinModule("node:path") as {
+      join?: (...parts: string[]) => string;
+    } | null;
+    if (
+      typeof modBuiltin?.createRequire !== "function" ||
+      typeof fsBuiltin?.readFileSync !== "function" ||
+      typeof vmBuiltin?.runInThisContext !== "function" ||
+      typeof pathBuiltin?.join !== "function"
+    ) {
+      return null;
+    }
+
+    const cwd = typeof nodeProcess.cwd === "function" ? nodeProcess.cwd() : ".";
+    const anchorCandidates = [
+      pathBuiltin.join(cwd, "apps", "workbench", "package.json"),
+      pathBuiltin.join(cwd, "package.json"),
+    ];
+    let wrapperPath = "";
+    let wasmPath = "";
+    for (const anchor of anchorCandidates) {
+      try {
+        const req = modBuiltin.createRequire(anchor);
+        wrapperPath = req.resolve("three/examples/jsm/libs/draco/gltf/draco_wasm_wrapper.js");
+        wasmPath = req.resolve("three/examples/jsm/libs/draco/gltf/draco_decoder.wasm");
+        break;
+      } catch {
+        // Try next resolution anchor.
+      }
+    }
+    if (!wrapperPath || !wasmPath) return null;
+
+    const wrapperSource = fsBuiltin.readFileSync(wrapperPath, "utf8");
+    const rawWasm = fsBuiltin.readFileSync(wasmPath);
+    if (typeof wrapperSource !== "string" || !(rawWasm instanceof Uint8Array)) return null;
+
+    const evaluator = vmBuiltin.runInThisContext(
+      `(function(module, exports, define, require, process, __filename, __dirname) {\n${wrapperSource}\nreturn typeof DracoDecoderModule === "function" ? DracoDecoderModule : (module.exports && (module.exports.default || module.exports));\n})`,
+      { filename: wrapperPath },
+    ) as (...args: unknown[]) => unknown;
+    const modBox = { exports: {} as Record<string, unknown> };
+    const factory = extractWorkbenchDracoFactory(
+      evaluator(modBox, modBox.exports, undefined, undefined, undefined, undefined, undefined),
+    );
+    if (!factory) return null;
+
+    return {
+      factory,
+      wasmBinary: toExactArrayBuffer(rawWasm),
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function loadWorkbenchDracoAssets(): Promise<{
+  factory: WorkbenchDracoFactory;
+  wasmBinary: ArrayBuffer;
+}> {
+  const nodeAssets = loadWorkbenchDracoAssetsInNode();
+  if (nodeAssets) return nodeAssets;
+
+  let factory: WorkbenchDracoFactory | null = null;
+  let wasmBytes: Uint8Array | null = null;
+
+  try {
+    // @ts-expect-error — three@0.174 ships draco_wasm_wrapper.js without a .d.ts file; bundled via build.mjs UMD->ESM plugin.
+    const wrapperMod: unknown = await import("three/examples/jsm/libs/draco/gltf/draco_wasm_wrapper.js");
+    factory = extractWorkbenchDracoFactory(wrapperMod);
+  } catch {
+    factory = null;
+  }
+
+  try {
+    // @ts-expect-error — build.mjs binary loader inlines draco_decoder.wasm into glb-webgl.js as a Uint8Array default export.
+    const wasmMod: unknown = await import("three/examples/jsm/libs/draco/gltf/draco_decoder.wasm");
+    wasmBytes = extractWorkbenchWasmBytes(wasmMod);
+  } catch {
+    wasmBytes = null;
+  }
+
+  if (factory && wasmBytes) {
+    return {
+      factory,
+      wasmBinary: toExactArrayBuffer(wasmBytes),
+    };
+  }
+
+  throw new Error("Workbench InlineDracoLoader: Draco WASM decoder assets are unavailable.");
+}
+
+let cachedWorkbenchDracoPromise: Promise<{ draco: WorkbenchDracoWasmModule }> | null = null;
+
+function loadWorkbenchDracoModule(): Promise<WorkbenchDracoWasmModule> {
+  if (typeof WebAssembly !== "object") {
+    return Promise.reject(new Error("Workbench InlineDracoLoader: WebAssembly is unavailable."));
+  }
+  if (!cachedWorkbenchDracoPromise) {
+    cachedWorkbenchDracoPromise = (async () => {
+      const { factory, wasmBinary } = await loadWorkbenchDracoAssets();
+      return await new Promise<{ draco: WorkbenchDracoWasmModule }>((resolve, reject) => {
+        let settled = false;
+        const resolveOnce = (draco: WorkbenchDracoWasmModule) => {
+          if (settled) return;
+          settled = true;
+          const maybeThenable = draco as unknown as { then?: unknown };
+          if (typeof maybeThenable.then === "function") {
+            delete maybeThenable.then;
+          }
+          resolve({ draco });
+        };
+        const rejectOnce = (err: unknown) => {
+          if (settled) return;
+          settled = true;
+          reject(toError(err));
+        };
+        try {
+          const maybeReady = factory({
+            wasmBinary,
+            onModuleLoaded(draco) {
+              resolveOnce(draco);
+            },
+            onAbort(reason) {
+              rejectOnce(new Error(`Workbench InlineDracoLoader aborted: ${String(reason)}`));
+            },
+          });
+          if (maybeReady && typeof (maybeReady as Promise<WorkbenchDracoWasmModule>).then === "function") {
+            (maybeReady as Promise<WorkbenchDracoWasmModule>).then(resolveOnce, rejectOnce);
+          }
+        } catch (err) {
+          rejectOnce(err);
+        }
+      });
+    })().catch((err) => {
+      cachedWorkbenchDracoPromise = null;
+      throw err;
+    });
+  }
+  return cachedWorkbenchDracoPromise.then(({ draco }) => draco);
+}
+
+function getWorkbenchDracoDataType(
+  draco: WorkbenchDracoWasmModule,
+  ctor: DracoTypedArrayConstructor,
+): number {
+  switch (ctor) {
+    case Float32Array:
+      return draco.DT_FLOAT32;
+    case Int8Array:
+      return draco.DT_INT8;
+    case Uint8Array:
+      return draco.DT_UINT8;
+    case Int16Array:
+      return draco.DT_INT16;
+    case Uint16Array:
+      return draco.DT_UINT16;
+    case Int32Array:
+      return draco.DT_INT32;
+    case Uint32Array:
+      return draco.DT_UINT32;
+    default:
+      return draco.DT_FLOAT32;
+  }
+}
+
+function inferWorkbenchTypedArrayCtor(
+  draco: WorkbenchDracoWasmModule,
+  typeName: string | undefined,
+  dracoDataType: number,
+): DracoTypedArrayConstructor {
+  if (typeName && Object.hasOwn(DRACO_TYPED_ARRAYS, typeName)) {
+    return DRACO_TYPED_ARRAYS[typeName]!;
+  }
+  switch (dracoDataType) {
+    case draco.DT_INT8:
+      return Int8Array;
+    case draco.DT_UINT8:
+      return Uint8Array;
+    case draco.DT_INT16:
+      return Int16Array;
+    case draco.DT_UINT16:
+      return Uint16Array;
+    case draco.DT_INT32:
+      return Int32Array;
+    case draco.DT_UINT32:
+      return Uint32Array;
+    default:
+      return Float32Array;
+  }
+}
+
+function getWorkbenchSemanticEnum(draco: WorkbenchDracoWasmModule, semantic: string): number | null {
+  switch (semantic) {
+    case "POSITION":
+      return draco.POSITION;
+    case "NORMAL":
+      return draco.NORMAL;
+    case "COLOR":
+      return draco.COLOR;
+    case "TEX_COORD":
+      return draco.TEX_COORD;
+    case "GENERIC":
+      return draco.GENERIC;
+    default:
+      return null;
+  }
+}
+
+function decodeWorkbenchDracoGeometry(
+  draco: WorkbenchDracoWasmModule,
+  buffer: ArrayBuffer | ArrayBufferView,
+  attributeIDs: Readonly<Record<string, number | string>>,
+  attributeTypes: Readonly<Record<string, string>>,
+  useUniqueIDs: boolean,
+  vertexColorSpace: THREE.ColorSpace,
+): THREE.BufferGeometry {
+  const inputBytes =
+    buffer instanceof ArrayBuffer
+      ? new Int8Array(buffer)
+      : new Int8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength);
+
+  const decoder = new draco.Decoder();
+  let dracoGeometry: WorkbenchDracoMesh | WorkbenchDracoPointCloud | null = null;
+  try {
+    const geometryType = decoder.GetEncodedGeometryType(inputBytes);
+    let status: WorkbenchDracoStatus;
+    if (geometryType === draco.TRIANGULAR_MESH) {
+      const mesh = new draco.Mesh();
+      dracoGeometry = mesh;
+      status = decoder.DecodeArrayToMesh(inputBytes, inputBytes.byteLength, mesh);
+    } else if (geometryType === draco.POINT_CLOUD) {
+      const pointCloud = new draco.PointCloud();
+      dracoGeometry = pointCloud;
+      status = decoder.DecodeArrayToPointCloud(inputBytes, inputBytes.byteLength, pointCloud);
+    } else {
+      throw new Error("Workbench InlineDracoLoader: Unexpected Draco geometry type.");
+    }
+
+    if (!status.ok() || dracoGeometry.ptr === 0) {
+      throw new Error(`Workbench InlineDracoLoader: Decoding failed: ${status.error_msg()}`);
+    }
+
+    const geometry = new THREE.BufferGeometry();
+    const numPoints = dracoGeometry.num_points();
+
+    for (const attributeName of Object.keys(attributeIDs)) {
+      const rawId = attributeIDs[attributeName];
+      if (rawId === undefined) continue;
+
+      let attribute: WorkbenchDracoPointAttribute;
+      if (useUniqueIDs) {
+        if (typeof rawId !== "number") {
+          throw new Error(`Workbench InlineDracoLoader: Invalid unique attribute ID for ${attributeName}.`);
+        }
+        attribute = decoder.GetAttributeByUniqueId(dracoGeometry, rawId);
+        if (!attribute || attribute.ptr === 0) {
+          throw new Error(
+            `Workbench InlineDracoLoader: Missing Draco attribute "${attributeName}" (uniqueId=${rawId}).`,
+          );
+        }
+      } else {
+        const semanticEnum =
+          typeof rawId === "number" ? rawId : getWorkbenchSemanticEnum(draco, rawId);
+        if (semanticEnum === null) continue;
+        const attrId = decoder.GetAttributeId(dracoGeometry, semanticEnum);
+        if (attrId === -1) continue;
+        attribute = decoder.GetAttribute(dracoGeometry, attrId);
+        if (!attribute || attribute.ptr === 0) continue;
+      }
+
+      const ctor = inferWorkbenchTypedArrayCtor(draco, attributeTypes[attributeName], attribute.data_type());
+      const numComponents = attribute.num_components();
+      const numValues = numPoints * numComponents;
+      let array: DracoTypedArray;
+      if (numValues === 0) {
+        array = new ctor(0);
+      } else {
+        const byteLength = numValues * ctor.BYTES_PER_ELEMENT;
+        const ptr = draco._malloc(byteLength);
+        if (ptr === 0) {
+          throw new Error("Workbench InlineDracoLoader: Failed to allocate WASM memory for attribute.");
+        }
+        try {
+          const ok = decoder.GetAttributeDataArrayForAllPoints(
+            dracoGeometry,
+            attribute,
+            getWorkbenchDracoDataType(draco, ctor),
+            byteLength,
+            ptr,
+          );
+          if (!ok) {
+            throw new Error(`Workbench InlineDracoLoader: Failed to decode attribute "${attributeName}".`);
+          }
+          const heapBuffer = draco.HEAPU8.buffer as ArrayBuffer;
+          array = new ctor(heapBuffer, ptr, numValues).slice();
+        } finally {
+          draco._free(ptr);
+        }
+      }
+
+      const bufferAttribute = new THREE.BufferAttribute(array, numComponents);
+      if (attributeName === "color") {
+        if (vertexColorSpace === THREE.SRGBColorSpace) {
+          const color = new THREE.Color();
+          for (let i = 0; i < bufferAttribute.count; i++) {
+            color.fromBufferAttribute(bufferAttribute, i);
+            THREE.ColorManagement.toWorkingColorSpace(color, THREE.SRGBColorSpace);
+            bufferAttribute.setXYZ(i, color.r, color.g, color.b);
+          }
+        }
+        bufferAttribute.normalized = !(array instanceof Float32Array);
+      }
+      geometry.setAttribute(attributeName, bufferAttribute);
+    }
+
+    if (geometryType === draco.TRIANGULAR_MESH) {
+      const mesh = dracoGeometry as WorkbenchDracoMesh;
+      const numFaces = mesh.num_faces();
+      if (numFaces > 0) {
+        const numIndices = numFaces * 3;
+        const useUint16 = numPoints <= 65_535;
+        const byteLength = numIndices * (useUint16 ? 2 : 4);
+        const ptr = draco._malloc(byteLength);
+        if (ptr === 0) {
+          throw new Error("Workbench InlineDracoLoader: Failed to allocate WASM memory for indices.");
+        }
+        try {
+          const ok = useUint16
+            ? decoder.GetTrianglesUInt16Array(mesh, byteLength, ptr)
+            : decoder.GetTrianglesUInt32Array(mesh, byteLength, ptr);
+          if (!ok) {
+            throw new Error("Workbench InlineDracoLoader: Failed to decode Draco indices.");
+          }
+          const heapBuffer = draco.HEAPU8.buffer as ArrayBuffer;
+          const indexArray = useUint16
+            ? new Uint16Array(heapBuffer, ptr, numIndices).slice()
+            : new Uint32Array(heapBuffer, ptr, numIndices).slice();
+          geometry.setIndex(new THREE.BufferAttribute(indexArray, 1));
+        } finally {
+          draco._free(ptr);
+        }
+      }
+    }
+
+    return geometry;
+  } finally {
+    if (dracoGeometry) draco.destroy(dracoGeometry);
+    draco.destroy(decoder);
+  }
+}
+
+class WorkbenchInlineDracoLoader extends THREE.Loader {
+  preload(): this {
+    void loadWorkbenchDracoModule().catch(() => {});
+    return this;
+  }
+
+  decodeDracoFile(
+    buffer: ArrayBuffer | ArrayBufferView,
+    callback: (geometry: THREE.BufferGeometry) => void,
+    attributeIDs?: Readonly<Record<string, number | string>> | null,
+    attributeTypes?: Readonly<Record<string, string>> | null,
+    vertexColorSpace: THREE.ColorSpace = THREE.LinearSRGBColorSpace,
+    onError: (err: unknown) => void = () => {},
+  ): Promise<void> {
+    return loadWorkbenchDracoModule()
+      .then((draco) =>
+        decodeWorkbenchDracoGeometry(
+          draco,
+          buffer,
+          attributeIDs ?? DRACO_DEFAULT_ATTRIBUTE_IDS,
+          attributeTypes ?? DRACO_DEFAULT_ATTRIBUTE_TYPES,
+          Boolean(attributeIDs),
+          vertexColorSpace,
+        ),
+      )
+      .then(callback)
+      .catch(onError);
+  }
+
+  dispose(): this {
+    return this;
+  }
+}
+
+let cachedWorkbenchMeshoptPromise: Promise<WorkbenchMeshoptDecoderLike | null> | null = null;
+let cachedWorkbenchMeshoptDecoder: WorkbenchMeshoptDecoderLike | null = null;
+
+function loadWorkbenchMeshoptDecoder(): Promise<WorkbenchMeshoptDecoderLike | null> {
+  if (!cachedWorkbenchMeshoptPromise) {
+    cachedWorkbenchMeshoptPromise = (async () => {
+      try {
+        const mod = (await import("three/examples/jsm/libs/meshopt_decoder.module.js")) as unknown as {
+          readonly MeshoptDecoder?: WorkbenchMeshoptDecoderLike;
+        };
+        const decoder = mod.MeshoptDecoder;
+        if (!decoder || decoder.supported === false) return null;
+        if (decoder.ready) await decoder.ready;
+        cachedWorkbenchMeshoptDecoder = decoder;
+        return decoder;
+      } catch {
+        return null;
+      }
+    })();
+  }
+  return cachedWorkbenchMeshoptPromise;
+}
+
+function createWorkbenchLazyMeshoptAdapter(): WorkbenchMeshoptDecoderLike {
+  void loadWorkbenchMeshoptDecoder();
+  return {
+    supported: true,
+    get ready() {
+      return loadWorkbenchMeshoptDecoder().then((decoder) => decoder?.ready);
+    },
+    async decodeGltfBufferAsync(count, size, source, mode, filter) {
+      const decoder = await loadWorkbenchMeshoptDecoder();
+      if (!decoder || decoder.supported === false) {
+        throw new Error("MeshoptDecoder unavailable in Workbench runtime");
+      }
+      if (decoder.decodeGltfBufferAsync) {
+        return decoder.decodeGltfBufferAsync(count, size, source, mode, filter);
+      }
+      if (decoder.decodeGltfBuffer) {
+        if (decoder.ready) await decoder.ready;
+        const out = new Uint8Array(count * size);
+        decoder.decodeGltfBuffer(out, count, size, source, mode, filter);
+        return out;
+      }
+      throw new Error("MeshoptDecoder missing decode implementation");
+    },
+  };
+}
+
+export function createOfflineGlbLoader(): GLTFLoader {
   const loader = installOfflineCspTexturePlugin(new GLTFLoader());
+  if (typeof WebAssembly === "object") {
+    loader.setDRACOLoader(
+      new WorkbenchInlineDracoLoader() as unknown as Parameters<GLTFLoader["setDRACOLoader"]>[0],
+    );
+    loader.setMeshoptDecoder(
+      (cachedWorkbenchMeshoptDecoder ?? createWorkbenchLazyMeshoptAdapter()) as Parameters<
+        GLTFLoader["setMeshoptDecoder"]
+      >[0],
+    );
+  }
+  return loader;
+}
+
+export function parseGlbWithOfflineLoader(bytes: Uint8Array): Promise<GLTF> {
+  const loader = createOfflineGlbLoader();
   const exactBuffer = toExactArrayBuffer(bytes);
   return new Promise<GLTF>((resolve, reject) => {
     try {

@@ -658,6 +658,7 @@ export function parseGlbTrianglesForViewer(
   let vertexCount = 0;
   let indexCount = 0;
   let totalTriangles = 0;
+  let sawDracoPrimitive = false;
   const queueMesh = (meshIndex: number, worldMat: Mat4) => {
     const definitions = asArray(asRecord(meshes[meshIndex])?.primitives);
     primitiveVisits += definitions.length;
@@ -668,6 +669,9 @@ export function parseGlbTrianglesForViewer(
       for (const definition of definitions) {
         const prim = asRecord(definition);
         if (!prim || (prim.mode ?? 4) !== 4) continue;
+        if (asRecord(asRecord(prim.extensions)?.KHR_draco_mesh_compression)) {
+          sawDracoPrimitive = true;
+        }
         const positionIndex = asRecord(prim.attributes)?.POSITION;
         const position = validIndex(positionIndex, accessors.length) ? asRecord(accessors[positionIndex]) : undefined;
         if (position?.componentType !== 5126 || position.type !== "VEC3") continue;
@@ -806,6 +810,11 @@ export function parseGlbTrianglesForViewer(
   }
 
   if (triangles.length === 0 || !Number.isFinite(minX)) {
+    if (sawDracoPrimitive || glbMetadataFromRoot(root).hasDraco) {
+      throw new Error(
+        "该 3D 模型使用了 Draco 压缩，Canvas2D 兼容模式暂不支持解码，请在支持 WebGL 的环境中预览",
+      );
+    }
     throw new Error("GLB contains no renderable triangle geometry");
   }
 
@@ -1810,7 +1819,15 @@ export class AdaptiveGlbViewer {
 
     const parsed = this.canvas2dViewer.loadGlbBytes(bytes);
     if (!parsed) {
-      this.callbacks.onError?.(capturedError ?? new Error("Failed to parse GLB scene"));
+      this.setActiveRenderer("canvas2d", reason);
+      const fallbackError =
+        capturedError ??
+        (inspectGlbViewerMetadata(bytes).hasDraco
+          ? new Error(
+              "该 3D 模型使用了 Draco 压缩，Canvas2D 兼容模式暂不支持解码，请在支持 WebGL 的环境中预览",
+            )
+          : new Error("Failed to parse GLB scene"));
+      this.callbacks.onError?.(fallbackError);
       return null;
     }
 

@@ -269,6 +269,7 @@ export async function startSealedArtifactServer(
   const mode = options?.mode ?? "playtest";
   const hasWasmAsset =
     artifact.manifest.engineId === "godot-4" ||
+    artifact.manifest.engineId === "three-3d" ||
     artifact.manifest.files.some((file) => file.path.toLowerCase().endsWith(".wasm"));
   const baseCsp = hasWasmAsset
     ? GODOT_WASM_CSP_NO_FRAME_ANCESTORS
