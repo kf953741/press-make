@@ -1,8 +1,16 @@
 import { mkdir } from "node:fs/promises";
 import path from "node:path";
 import {
+  AudioProviderPreExecutionError,
+  DEFAULT_FAL_MUSIC_MODEL,
+  DEFAULT_FAL_SFX_MODEL,
+  DEFAULT_MINIMAX_MUSIC_MODEL,
+  DEFAULT_MINIMAX_VOICE_ID,
+  DEFAULT_OPENAI_COMPAT_MUSIC_MODEL,
+  DEFAULT_OPENAI_COMPAT_SFX_MODEL,
   DEFAULT_VOXA_MODEL,
   ElevenLabsPreExecutionError,
+  MAX_EXTERNAL_AUDIO_BYTES,
   MediaGenerationHttpError,
   assertMediaWaitBudget,
   claimModel3dSubmission,
@@ -109,7 +117,17 @@ function makeModel3dPending(snapshot: BackgroundMediaJobSnapshot): Model3dGenera
 }
 
 function isConfirmedNotExecutedMediaError(err: unknown): boolean {
-  return err instanceof MediaGenerationHttpError && [400, 401, 403, 422].includes(err.httpStatus);
+  return (
+    (err instanceof MediaGenerationHttpError && [400, 401, 403, 422].includes(err.httpStatus)) ||
+    err instanceof ElevenLabsPreExecutionError ||
+    err instanceof AudioProviderPreExecutionError
+  );
+}
+
+function maxArtifactBytesForKind(kind: MediaOperationKind): number {
+  if (kind === "model3d") return MAX_MODEL3D_FILE_BYTES;
+  if (kind === "speech" || kind === "sfx" || kind === "music") return MAX_EXTERNAL_AUDIO_BYTES;
+  return MAX_MEDIA_FILE_BYTES;
 }
 
 export class DesktopMediaExecutor {
@@ -161,7 +179,7 @@ export class DesktopMediaExecutor {
   private async persistMediaArtifact({
     job, bytes, mediaType, contentHash,
   }: { job: MediaJobRecord; bytes: Uint8Array; mediaType: string; contentHash: string }): Promise<string> {
-    const maxBytes = job.kind === "model3d" ? MAX_MODEL3D_FILE_BYTES : MAX_MEDIA_FILE_BYTES;
+    const maxBytes = maxArtifactBytesForKind(job.kind);
     if (bytes.byteLength === 0 || bytes.byteLength > maxBytes || sha256Hex(bytes) !== contentHash) {
       throw new Error("Media artifact failed size or SHA-256 verification");
     }
@@ -182,7 +200,7 @@ export class DesktopMediaExecutor {
     const filename = artifactFilename(job, job.contentHash, job.mediaType);
     if (job.localPath !== path.join(root, filename)) throw new Error("The cached media artifact has an invalid path");
     await assertNoSymlinkPath(root, { leaf: "directory" });
-    const maxBytes = job.kind === "model3d" ? MAX_MODEL3D_FILE_BYTES : MAX_MEDIA_FILE_BYTES;
+    const maxBytes = maxArtifactBytesForKind(job.kind);
     const bytes = await createRestrictedWorkspaceOps(root).readBytes(filename, { maxFileBytes: maxBytes });
     if (!bytes.byteLength || sha256Hex(bytes) !== job.contentHash) {
       throw new Error("The cached media artifact failed SHA-256 verification");
@@ -373,7 +391,7 @@ export class DesktopMediaExecutor {
     }
 
     throw new Error(
-      "尚未连接支持配音的服务商：请先在「设置 → 服务商」连接支持语音合成能力的服务商（如 OpenAI、Google Gemini 或自定义 TTS 网关）。",
+      "尚未连接支持配音的服务商：请先在「设置 → 服务商」连接支持语音合成能力的服务商（如 OpenAI、Google Gemini、ElevenLabs、MiniMax 音频或自定义 TTS 网关）。",
     );
   }
 
@@ -393,7 +411,24 @@ export class DesktopMediaExecutor {
       if (!provider.connected || !provider.enabled) {
         throw new Error(`服务商「${provider.displayName}」未连接或已禁用。`);
       }
-      return { provider, modelId: cleanModelId || provider.sfxModels[0] || "eleven_text_to_sound_v3" };
+      const fallbackModel =
+        provider.sfxProtocol === "fal-sfx"
+          ? DEFAULT_FAL_SFX_MODEL
+          : provider.sfxProtocol === "openai-compat-sfx"
+            ? DEFAULT_OPENAI_COMPAT_SFX_MODEL
+            : provider.sfxProtocol === "procedural-wav"
+              ? "procedural-sfx"
+              : "eleven_text_to_sound_v3";
+      return { provider, modelId: cleanModelId || provider.sfxModels[0] || fallbackModel };
+    }
+    if (cleanModelId) {
+      const matched = caps.availableModels.sfx.find((m) => m.modelId === cleanModelId);
+      if (matched) {
+        const provider = providersById.get(matched.providerId);
+        if (provider && provider.sfxProtocol) {
+          return { provider, modelId: matched.modelId };
+        }
+      }
     }
     const def = caps.resolvedDefaults.sfx ?? caps.availableModels.sfx[0];
     if (def) {
@@ -402,7 +437,9 @@ export class DesktopMediaExecutor {
         return { provider, modelId: cleanModelId || def.modelId };
       }
     }
-    throw new Error("当前没有可用的音效（SFX）服务商，请先在「设置 → 服务商」连接 ElevenLabs 或启用内置程序化音频。");
+    throw new Error(
+      "当前没有可用的音效（SFX）服务商，请先在「设置 → 服务商」连接 ElevenLabs、fal.ai 音效与音乐、自定义音频网关或启用内置程序化音频。",
+    );
   }
 
   private resolveTargetMusicProvider(
@@ -421,7 +458,26 @@ export class DesktopMediaExecutor {
       if (!provider.connected || !provider.enabled) {
         throw new Error(`服务商「${provider.displayName}」未连接或已禁用。`);
       }
-      return { provider, modelId: cleanModelId || provider.musicModels[0] || "music_v2_5" };
+      const fallbackModel =
+        provider.musicProtocol === "minimax-music"
+          ? DEFAULT_MINIMAX_MUSIC_MODEL
+          : provider.musicProtocol === "fal-music"
+            ? DEFAULT_FAL_MUSIC_MODEL
+            : provider.musicProtocol === "openai-compat-music"
+              ? DEFAULT_OPENAI_COMPAT_MUSIC_MODEL
+              : provider.musicProtocol === "procedural-wav"
+                ? "procedural-bgm"
+                : "music_v2_5";
+      return { provider, modelId: cleanModelId || provider.musicModels[0] || fallbackModel };
+    }
+    if (cleanModelId) {
+      const matched = caps.availableModels.music.find((m) => m.modelId === cleanModelId);
+      if (matched) {
+        const provider = providersById.get(matched.providerId);
+        if (provider && provider.musicProtocol) {
+          return { provider, modelId: matched.modelId };
+        }
+      }
     }
     const def = caps.resolvedDefaults.music ?? caps.availableModels.music[0];
     if (def) {
@@ -430,7 +486,9 @@ export class DesktopMediaExecutor {
         return { provider, modelId: cleanModelId || def.modelId };
       }
     }
-    throw new Error("当前没有可用的音乐（BGM）服务商，请先在「设置 → 服务商」连接 ElevenLabs 或启用内置程序化音频。");
+    throw new Error(
+      "当前没有可用的音乐（BGM）服务商，请先在「设置 → 服务商」连接 ElevenLabs、MiniMax 音频、fal.ai 音效与音乐、自定义音频网关或启用内置程序化音频。",
+    );
   }
 
   private resolveTargetModel3dProvider(
@@ -905,7 +963,13 @@ export class DesktopMediaExecutor {
       settings.mediaDefaults?.defaultSpeechVoice?.trim() ||
       legacyGeminiVoice ||
       provider.defaultSpeechVoice?.trim() ||
-      (protocol === "gemini-tts" ? "Sadaltager" : "coral");
+      (protocol === "gemini-tts"
+        ? "Sadaltager"
+        : protocol === "minimax-tts"
+          ? DEFAULT_MINIMAX_VOICE_ID
+          : protocol === "elevenlabs-tts"
+            ? "JBFqnCBsd6RMkjVDRZzb"
+            : "coral");
 
     const allSecrets = await this.host.collectAllStoredSecrets(apiKey);
     const safeText = (text: string) => redactMediaProviderText(redactSecrets(text, allSecrets), allSecrets);
@@ -1192,7 +1256,7 @@ export class DesktopMediaExecutor {
         return audioWithBudget({ ...audio, provider: job.providerId, model: job.model, outcome: "completed" });
       } catch (err) {
         const failure = { errorMessage: safeText(err instanceof Error ? err.message : String(err)), expectedVersion: job.version };
-        const updated = protocol === "procedural-wav" || err instanceof ElevenLabsPreExecutionError
+        const updated = protocol === "procedural-wav" || isConfirmedNotExecutedMediaError(err)
           ? journal.recordFailed(job.jobId, { ...failure, confirmedNotExecuted: true })
           : journal.recordUnknownOutcome(job.jobId, failure);
         return this.readAudioJob(updated);

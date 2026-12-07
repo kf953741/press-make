@@ -917,9 +917,35 @@ describe("Cut 4 — Unified High-Cohesion Agent Tool Surface", () => {
     expect(minimalGuidance).not.toContain("generate_3d_model");
     expect(minimalGuidance).not.toContain("resume_media");
     expect(minimalGuidance).not.toContain("\"sfx\"");
+    expect(minimalGuidance).toContain("`procedural`");
+    expect(minimalGuidance).toContain("Web Audio");
     expect(minimalGuidance).not.toContain("pressmake_verify");
     expect(minimalGuidance).not.toContain("pressmake_plan");
     expect(minimalGuidance).not.toContain("pressmake_godot");
+
+    // 1b. External audio actions wired -> proactive BGM + SFX guidance to assets/audio/
+    const fullAudioGuidance = formatUnifiedToolGuidance({
+      mode: "execute",
+      engineId: "three-3d",
+      callbacks: {
+        generateSfx: callbacks.generateSfx,
+        generateMusic: callbacks.generateMusic,
+      },
+    });
+    expect(fullAudioGuidance).toContain("`music` + `sfx`");
+    expect(fullAudioGuidance).toContain("assets/audio/");
+    expect(fullAudioGuidance).toContain("1 首循环 BGM");
+    expect(fullAudioGuidance).toContain("3–5 个核心交互/战斗音效");
+
+    // 1c. Only SFX wired -> mentions `sfx` without leaking unregistered `music`
+    const sfxOnlyGuidance = formatUnifiedToolGuidance({
+      mode: "execute",
+      engineId: "phaser-2d",
+      callbacks: { generateSfx: callbacks.generateSfx },
+    });
+    expect(sfxOnlyGuidance).toContain("`sfx`");
+    expect(sfxOnlyGuidance).not.toContain("`music`");
+    expect(sfxOnlyGuidance).toContain("assets/audio/");
 
     // 2. Partial callbacks: lists ONLY wired actions
     const partialGuidance = formatUnifiedToolGuidance({

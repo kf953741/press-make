@@ -70,6 +70,7 @@ import {
   type WorldThemeId,
 } from "@pressmake/protocol";
 import { computeCanonicalFingerprint, sha256Hex } from "@pressmake/protocol/node";
+import { MAX_EXTERNAL_AUDIO_BYTES } from "./audio-providers.js";
 import { convertBlendToGlb, discoverBlenderCli } from "./blender-tools.js";
 import { sniffImageMediaType } from "./codex/images.js";
 import type { MediaJobReadyNotice } from "./media-background-jobs.js";
@@ -961,7 +962,7 @@ async function finishMediaTool(
       }
       const audioBytes = Buffer.from(generated.bytesBase64, "base64");
       if (!audioBytes.byteLength) throw new Error("TTS generator returned empty audio bytes");
-      await writeMediaBytes(audioBytes);
+      await writeMediaBytes(audioBytes, MAX_EXTERNAL_AUDIO_BYTES);
       const summary = {
         operationId,
         outputPath,
@@ -995,7 +996,7 @@ async function finishMediaTool(
       }
       const bytes = Buffer.from(generated.bytesBase64, "base64");
       if (!bytes.byteLength) throw new Error("Media generator returned empty bytes");
-      await writeMediaBytes(bytes);
+      await writeMediaBytes(bytes, MAX_EXTERNAL_AUDIO_BYTES);
       const summary = {
         operationId,
         outputPath,
@@ -1640,6 +1641,9 @@ async function executeHostOperation(
         outputPath,
         expectedOutputBaseHash,
       };
+      const requestedAudioModel =
+        (typeof rawArgs.modelId === "string" && rawArgs.modelId.trim() ? rawArgs.modelId.trim() : undefined) ??
+        (typeof rawArgs.model === "string" && rawArgs.model.trim() ? rawArgs.model.trim() : undefined);
       return finishMediaTool(ctx, outputPath, operationId, async () => ({
         kind,
         operationId,
@@ -1647,7 +1651,7 @@ async function executeHostOperation(
         result: await generate({
           prompt, operationId,
           ...(typeof rawArgs.providerId === "string" && rawArgs.providerId.trim() ? { providerId: rawArgs.providerId.trim() } : {}),
-          ...(typeof rawArgs.modelId === "string" && rawArgs.modelId.trim() ? { model: rawArgs.modelId.trim() } : {}),
+          ...(requestedAudioModel ? { model: requestedAudioModel } : {}),
           ...(typeof rawArgs.durationSec === "number" ? { durationSec: rawArgs.durationSec } : {}),
           ...(typeof rawArgs.loop === "boolean" ? { loop: rawArgs.loop } : {}),
           ...(kind === "sfx" ? {

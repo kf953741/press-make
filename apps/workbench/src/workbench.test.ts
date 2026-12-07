@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   GEMINI_TTS_VOICES,
+  MINIMAX_SPEECH_VOICES,
   OPENAI_SPEECH_VOICES,
   type AiSettings,
   type CapabilityModelOption,
@@ -1229,6 +1230,62 @@ describe("@pressmake/workbench M5R — Capability-driven Providers Registry, Def
     const kokoroVoices = resolveSpeechVoiceOptions(kokoroModel);
     expect(kokoroVoices.voices).toHaveLength(0);
     expect(kokoroVoices.supportsFreeform).toBe(true);
+
+    const minimaxModel: CapabilityModelOption = {
+      providerId: "minimax",
+      providerName: "MiniMax 音频",
+      modelId: "speech-02-hd",
+      displayName: "speech-02-hd",
+      capability: "speech",
+      protocol: "minimax-tts",
+    };
+    const minimaxVoices = resolveSpeechVoiceOptions(minimaxModel);
+    expect(minimaxVoices.voices).toEqual(MINIMAX_SPEECH_VOICES);
+    expect(minimaxVoices.defaultVoice).toBe("male-qn-qingse");
+    expect(minimaxVoices.supportsFreeform).toBe(true);
+  });
+
+  it("includes MiniMax and fal.ai built-in audio providers and resolves custom OpenAI-compat SFX/Music gateways", () => {
+    expect(BUILTIN_PROVIDER_IDS).toContain("minimax");
+    expect(BUILTIN_PROVIDER_IDS).toContain("fal");
+
+    const draft = validateCustomProviderDraft(
+      {
+        id: "local-audio-gw",
+        displayName: "本机音效音乐网关",
+        baseUrl: "http://127.0.0.1:9500/v1",
+        capabilities: ["sfx", "music"],
+        sfxProtocol: "openai-compat-sfx",
+        musicProtocol: "openai-compat-music",
+        sfxModelsRaw: "sfx-pro",
+        musicModelsRaw: "bgm-pro",
+      },
+      [],
+    );
+    expect(draft.ok).toBe(true);
+    if (!draft.ok) return;
+
+    const caps = buildFallbackMediaCapabilities(
+      {
+        ...baseSettings,
+        customProviders: [draft.config],
+      },
+      ["minimax", "fal"],
+    );
+    const audioCatalog = filterProvidersCatalog(caps.providers, { filter: "audio" });
+    expect(audioCatalog.connected.map((p) => p.id)).toEqual(
+      expect.arrayContaining(["minimax", "fal", "local-audio-gw", "pressmake-procedural"]),
+    );
+    expect(caps.availableModels.sfx.some((m) => m.providerId === "fal" && m.protocol === "fal-sfx")).toBe(true);
+    expect(
+      caps.availableModels.sfx.some((m) => m.providerId === "local-audio-gw" && m.modelId === "sfx-pro"),
+    ).toBe(true);
+    expect(caps.availableModels.music.some((m) => m.providerId === "minimax" && m.protocol === "minimax-music")).toBe(
+      true,
+    );
+    expect(
+      caps.availableModels.music.some((m) => m.providerId === "local-audio-gw" && m.modelId === "bgm-pro"),
+    ).toBe(true);
   });
 
   it("enforces disabled provider state, reserves custom-openai ID, preserves custom BYOK profile keys, pre-fills freeform defaultSpeechVoice, and aligns empty custom model defaults", () => {

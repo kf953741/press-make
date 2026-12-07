@@ -165,6 +165,27 @@ export function formatUnifiedToolGuidance<T extends UnifiedToolAvailability>(ctx
     }
     if (spec.name === "pressmake_audio") {
       lines.push(`- \`pressmake_audio\`: actions = ${actionList} (requires \`outputPath\`).`);
+      const hasSfx = actions.includes("sfx");
+      const hasMusic = actions.includes("music");
+      if (hasSfx || hasMusic) {
+        const activeAudioActions = [
+          ...(hasMusic ? ["`music`"] : []),
+          ...(hasSfx ? ["`sfx`"] : []),
+        ].join(" + ");
+        const assetPlan =
+          hasMusic && hasSfx
+            ? "生成 1 首循环 BGM 与 3–5 个核心交互/战斗音效"
+            : hasMusic
+              ? "生成 1 首循环 BGM"
+              : "生成 3–5 个核心交互/战斗音效";
+        lines.push(
+          `  - 当前已接入外部音效/音乐生成服务，开发 2D 或 3D 游戏时请主动使用 \`pressmake_audio\`（${activeAudioActions}）${assetPlan}落盘至 \`assets/audio/\`，而非仅用电子滴滴声敷衍。`,
+        );
+      } else {
+        lines.push(
+          "  - 当前未接入外部音频生成服务，请使用 `procedural` 动作或 Web Audio 合成基础音效与循环配乐。",
+        );
+      }
       continue;
     }
     if (spec.name === "pressmake_plan") {

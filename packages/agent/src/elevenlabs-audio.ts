@@ -14,6 +14,12 @@ import {
 } from "@pressmake/protocol";
 import { isLoopbackBaseUrl } from "./provider-registry.js";
 import { normalizeMediaProviderBaseUrl, redactMediaProviderText } from "./media-network.js";
+import {
+  generateAudioWithOpenAiCompat,
+  generateMusicWithFal,
+  generateMusicWithMiniMax,
+  generateSfxWithFal,
+} from "./audio-providers.js";
 
 export const DEFAULT_ELEVENLABS_BASE_URL = "https://api.elevenlabs.io/v1";
 export const DEFAULT_ELEVENLABS_TTS_MODEL = "eleven_flash_v2_5";
@@ -658,6 +664,37 @@ export async function generateSfxViaProtocol(
         ...(req.timeoutMs !== undefined ? { timeoutMs: req.timeoutMs } : {}),
       });
 
+    case "fal-sfx":
+      return generateSfxWithFal({
+        ...(req.baseUrl ? { baseUrl: req.baseUrl } : {}),
+        ...(req.apiKey ? { apiKey: req.apiKey } : {}),
+        providerId: req.providerId,
+        prompt: req.prompt,
+        ...(req.model ? { model: req.model } : {}),
+        ...(req.durationSec !== undefined ? { durationSec: req.durationSec } : {}),
+        ...(req.promptInfluence !== undefined ? { promptInfluence: req.promptInfluence } : {}),
+        ...(req.loop !== undefined ? { loop: req.loop } : {}),
+        ...(req.signal ? { signal: req.signal } : {}),
+        ...(req.fetchImpl ? { fetchImpl: req.fetchImpl } : {}),
+        ...(req.timeoutMs !== undefined ? { timeoutMs: req.timeoutMs } : {}),
+      });
+
+    case "openai-compat-sfx":
+      return generateAudioWithOpenAiCompat({
+        kind: "sfx",
+        baseUrl: req.baseUrl ?? "",
+        ...(req.apiKey ? { apiKey: req.apiKey } : {}),
+        providerId: req.providerId,
+        prompt: req.prompt,
+        ...(req.model ? { model: req.model } : {}),
+        ...(req.durationSec !== undefined ? { durationSec: req.durationSec } : {}),
+        ...(req.promptInfluence !== undefined ? { promptInfluence: req.promptInfluence } : {}),
+        ...(req.loop !== undefined ? { loop: req.loop } : {}),
+        ...(req.signal ? { signal: req.signal } : {}),
+        ...(req.fetchImpl ? { fetchImpl: req.fetchImpl } : {}),
+        ...(req.timeoutMs !== undefined ? { timeoutMs: req.timeoutMs } : {}),
+      });
+
     case "procedural-wav": {
       if (req.signal?.aborted) {
         throw makeRedactedError("Procedural SFX synthesis aborted", undefined, req.signal.reason);
@@ -698,6 +735,52 @@ export async function generateMusicViaProtocol(
     case "elevenlabs-music":
       return generateMusicWithElevenLabs({
         ...(req.baseUrl ? { baseUrl: req.baseUrl } : {}),
+        ...(req.apiKey ? { apiKey: req.apiKey } : {}),
+        providerId: req.providerId,
+        prompt: req.prompt,
+        ...(req.model ? { model: req.model } : {}),
+        ...(req.durationSec !== undefined ? { durationSec: req.durationSec } : {}),
+        ...(req.instrumental !== undefined ? { instrumental: req.instrumental } : {}),
+        ...(req.loop !== undefined ? { loop: req.loop } : {}),
+        ...(req.signal ? { signal: req.signal } : {}),
+        ...(req.fetchImpl ? { fetchImpl: req.fetchImpl } : {}),
+        ...(req.timeoutMs !== undefined ? { timeoutMs: req.timeoutMs } : {}),
+      });
+
+    case "minimax-music":
+      return generateMusicWithMiniMax({
+        ...(req.baseUrl ? { baseUrl: req.baseUrl } : {}),
+        ...(req.apiKey ? { apiKey: req.apiKey } : {}),
+        providerId: req.providerId,
+        prompt: req.prompt,
+        ...(req.model ? { model: req.model } : {}),
+        ...(req.durationSec !== undefined ? { durationSec: req.durationSec } : {}),
+        ...(req.instrumental !== undefined ? { instrumental: req.instrumental } : {}),
+        ...(req.loop !== undefined ? { loop: req.loop } : {}),
+        ...(req.signal ? { signal: req.signal } : {}),
+        ...(req.fetchImpl ? { fetchImpl: req.fetchImpl } : {}),
+        ...(req.timeoutMs !== undefined ? { timeoutMs: req.timeoutMs } : {}),
+      });
+
+    case "fal-music":
+      return generateMusicWithFal({
+        ...(req.baseUrl ? { baseUrl: req.baseUrl } : {}),
+        ...(req.apiKey ? { apiKey: req.apiKey } : {}),
+        providerId: req.providerId,
+        prompt: req.prompt,
+        ...(req.model ? { model: req.model } : {}),
+        ...(req.durationSec !== undefined ? { durationSec: req.durationSec } : {}),
+        ...(req.instrumental !== undefined ? { instrumental: req.instrumental } : {}),
+        ...(req.loop !== undefined ? { loop: req.loop } : {}),
+        ...(req.signal ? { signal: req.signal } : {}),
+        ...(req.fetchImpl ? { fetchImpl: req.fetchImpl } : {}),
+        ...(req.timeoutMs !== undefined ? { timeoutMs: req.timeoutMs } : {}),
+      });
+
+    case "openai-compat-music":
+      return generateAudioWithOpenAiCompat({
+        kind: "music",
+        baseUrl: req.baseUrl ?? "",
         ...(req.apiKey ? { apiKey: req.apiKey } : {}),
         providerId: req.providerId,
         prompt: req.prompt,

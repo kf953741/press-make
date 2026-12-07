@@ -373,20 +373,35 @@ export const SpeechAdapterProtocolSchema = z.enum([
   "openai-speech",
   "gemini-tts",
   "elevenlabs-tts",
+  "minimax-tts",
 ]);
 export type SpeechAdapterProtocol = z.infer<typeof SpeechAdapterProtocolSchema>;
 
 export const SfxAdapterProtocolSchema = z.enum([
   "procedural-wav",
   "elevenlabs-sfx",
+  "fal-sfx",
+  "openai-compat-sfx",
 ]);
 export type SfxAdapterProtocol = z.infer<typeof SfxAdapterProtocolSchema>;
 
 export const MusicAdapterProtocolSchema = z.enum([
   "procedural-wav",
   "elevenlabs-music",
+  "minimax-music",
+  "fal-music",
+  "openai-compat-music",
 ]);
 export type MusicAdapterProtocol = z.infer<typeof MusicAdapterProtocolSchema>;
+
+export const MINIMAX_SPEECH_VOICES = [
+  { id: "male-qn-qingse", label: "青涩青年（男声·默认）", gender: "male", tone: "自然清新、角色对话" },
+  { id: "female-shaonv", label: "活力少女（女声·推荐）", gender: "female", tone: "明快自然、引导与剧情" },
+  { id: "male-qn-jingying", label: "沉稳精英（男声）", gender: "male", tone: "稳重清晰、旁白解说" },
+  { id: "female-yujie", label: "御姐音色（女声）", gender: "female", tone: "磁性笃定、Boss 与剧情" },
+  { id: "presenter_male", label: "播音男声（解说）", gender: "male", tone: "节奏利落、战斗播报" },
+  { id: "presenter_female", label: "播音女声（解说）", gender: "female", tone: "清晰温暖、新手引导" },
+] as const;
 
 export const Model3dAdapterProtocolSchema = z.enum([
   "voxa-3d-mcp",

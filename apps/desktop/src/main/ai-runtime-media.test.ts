@@ -29,6 +29,8 @@ async function fixture() {
   const journalPath = path.join(root, "media-jobs.sqlite");
   const secretStore = new InMemorySecretStore();
   await secretStore.setSecret("elevenlabs", "test-elevenlabs-api-key");
+  await secretStore.setSecret("minimax", "test-minimax-api-key");
+  await secretStore.setSecret("fal", "test-fal-api-key");
   await secretStore.setSecret("tripo", "test-tripo-api-key");
   await secretStore.setSecret("voxa3d", "vx_live_test_runtime_secret_9876");
   await secretStore.setSecret("openai", "sk-test-openai-runtime-key");
@@ -793,4 +795,119 @@ it("P0-3 & P1-6: DesktopMediaExecutor routes Voxa image-to-3d with 100k hero tie
     releaseDownload();
     await runtime.disposeAll();
   }
+});
+
+it("dispatches MiniMax music/TTS, fal.ai SFX, and custom OpenAI-compat audio gateways through the paid media journal", async () => {
+  const { root, openRuntime, job } = await fixture();
+  const wav = synthesizeProceduralWavBuffer({ preset: "coin", durationSec: 0.25 }).wavBuffer;
+
+  const fetchImpl = vi.fn<typeof fetch>(async (input, init) => {
+    const url = String(input);
+    const headers = new Headers(init?.headers);
+    if (url === "https://api.minimaxi.chat/v1/music_generation") {
+      expect(headers.get("authorization")).toBe("Bearer test-minimax-api-key");
+      expect(job("music", "op-minimax-bgm")?.status).toBe("claimed");
+      return Response.json({
+        base_resp: { status_code: 0, status_msg: "success" },
+        data: { audio: wav.toString("hex") },
+      });
+    }
+    if (url === "https://api.minimaxi.chat/v1/t2a_v2") {
+      expect(headers.get("authorization")).toBe("Bearer test-minimax-api-key");
+      return Response.json({
+        base_resp: { status_code: 0, status_msg: "success" },
+        data: { audio: wav.toString("hex") },
+      });
+    }
+    if (url === "https://fal.run/fal-ai/stable-audio-25/text-to-audio") {
+      expect(headers.get("authorization")).toBe("Key test-fal-api-key");
+      expect(job("sfx", "op-fal-sfx")?.status).toBe("claimed");
+      return Response.json({ audio_file: { url: "https://v3.fal.media/files/sword.wav" } });
+    }
+    if (url === "https://v3.fal.media/files/sword.wav") {
+      expect(headers.get("authorization")).toBeNull();
+      return new Response(new Uint8Array(wav), { status: 200, headers: { "content-type": "audio/wav" } });
+    }
+    if (url === "http://127.0.0.1:9455/v1/audio/sound-effects") {
+      expect(headers.get("authorization")).toBeNull();
+      return new Response(new Uint8Array(wav), { status: 200, headers: { "content-type": "audio/wav" } });
+    }
+    if (url === "https://fal.run/fal-ai/cassetteai/sound-effects-generator") {
+      return new Response(JSON.stringify({ detail: "Invalid API key test-fal-api-key" }), { status: 401 });
+    }
+    throw new Error(`Unexpected URL: ${url}`);
+  });
+
+  const runtime = openRuntime(fetchImpl);
+  await runtime.saveSettings({
+    ...(await runtime.getSettings()),
+    customProviders: [
+      {
+        id: "local-compat-audio",
+        displayName: "Local Compat Audio",
+        enabled: true,
+        baseUrl: "http://127.0.0.1:9455/v1",
+        capabilities: ["sfx", "music"],
+        llmProtocol: "openai-completions",
+        sfxProtocol: "openai-compat-sfx",
+        musicProtocol: "openai-compat-music",
+        llmModels: [],
+        imageModels: [],
+        speechModels: [],
+        sfxModels: ["sfx-local"],
+        musicModels: ["music-local"],
+        model3dModels: [],
+      },
+    ],
+  });
+
+  // 1. MiniMax Music journaled + idempotent replay
+  const mmMusic = await runtime.generateMusic(
+    { projectId, idempotencyKey: "op-minimax-bgm", providerId: "minimax", prompt: "cozy village flute loop", durationSec: 12 },
+    signal,
+  );
+  expect(mmMusic).toMatchObject({ outcome: "completed", provider: "minimax", model: "music-2.0", mediaType: "audio/wav" });
+  const mmMusicReplay = await runtime.generateMusic(
+    { projectId, idempotencyKey: "op-minimax-bgm", providerId: "minimax", prompt: "cozy village flute loop", durationSec: 12 },
+    signal,
+  );
+  expect(mmMusicReplay).toMatchObject({ outcome: "completed", bytesBase64: wav.toString("base64") });
+  expect(job("music", "op-minimax-bgm")).toMatchObject({ status: "completed", contentHash: sha256Hex(wav) });
+
+  // 2. MiniMax TTS
+  const mmTts = await runtime.generateTtsOperation(
+    { projectId, idempotencyKey: "op-minimax-tts", providerId: "minimax", text: "准备出发！" },
+    signal,
+  );
+  expect(mmTts).toMatchObject({ outcome: "completed", provider: "minimax", model: "speech-02-hd", voice: "male-qn-qingse" });
+
+  // 3. fal.ai SFX with external URL download
+  const falSfx = await runtime.generateSfx(
+    { projectId, idempotencyKey: "op-fal-sfx", providerId: "fal", prompt: "sword clang", durationSec: 1.5 },
+    signal,
+  );
+  expect(falSfx).toMatchObject({ outcome: "completed", provider: "fal", mediaType: "audio/wav" });
+  expect(path.dirname(job("sfx", "op-fal-sfx")!.localPath!)).toBe(path.join(root, "media-artifacts"));
+
+  // 4. Custom OpenAI-compat keyless localhost gateway
+  const customSfx = await runtime.generateSfx(
+    { projectId, idempotencyKey: "op-compat-sfx", providerId: "local-compat-audio", prompt: "coin pickup", durationSec: 1.0 },
+    signal,
+  );
+  expect(customSfx).toMatchObject({ outcome: "completed", provider: "local-compat-audio", model: "sfx-local" });
+
+  // 5. Pre-execution 401 from fal.ai records confirmedNotExecuted=true (retryable) with redacted secret
+  const authFail = await runtime.generateSfx(
+    {
+      projectId,
+      idempotencyKey: "op-fal-auth-fail",
+      providerId: "fal",
+      model: "fal-ai/cassetteai/sound-effects-generator",
+      prompt: "laser",
+    },
+    signal,
+  );
+  expect(authFail).toMatchObject({ outcome: "failed", retryable: true });
+  expect(JSON.stringify(authFail)).not.toContain("test-fal-api-key");
+  expect(job("sfx", "op-fal-auth-fail")?.confirmedNotExecuted).toBe(true);
 });

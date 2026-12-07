@@ -15,8 +15,10 @@ import {
   type MediaCapabilitiesStatus,
   type MediaModelRef,
   type Model3dAdapterProtocol,
+  type MusicAdapterProtocol,
   type ProviderCapability,
   type ProviderCatalogEntry,
+  type SfxAdapterProtocol,
   type SpeechAdapterProtocol,
 } from "@pressmake/protocol";
 import {
@@ -113,6 +115,8 @@ export function createProvidersPanel(
         return "elevenlabs";
       case "minimax":
         return "minimax";
+      case "fal":
+        return "fal";
       case "codex-cli":
         return "codex";
       case "claude-code":
@@ -182,6 +186,10 @@ export function createProvidersPanel(
         box.innerHTML =
           '<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#EC4899" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 16V8l4 5 4-6 4 6 4-5v8"/></svg>';
         break;
+      case "fal":
+        box.innerHTML =
+          '<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#6366F1" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 14v-4M9 17V7M13 19V5M17 16V8M21 13v-2"/></svg>';
+        break;
       case "elevenlabs":
         box.innerHTML =
           '<svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="7.5" y="4.5" width="3.2" height="15" rx="1"/><rect x="13.3" y="4.5" width="3.2" height="15" rx="1"/></svg>';
@@ -244,6 +252,10 @@ export function createProvidersPanel(
         return "统一聚合多家对话与生图模型";
       case "elevenlabs":
         return "高保真游戏配音、音效与配乐";
+      case "minimax":
+        return "中文 / 英文配音与原创背景音乐";
+      case "fal":
+        return "文字生成游戏音效与循环背景音乐";
       case "codex-cli":
       case "claude-code":
       case "antigravity-cli":
@@ -940,11 +952,56 @@ export function createProvidersPanel(
         speechVoiceInput.className = "text-field";
         speechVoiceInput.type = "text";
         speechVoiceInput.value = override?.defaultSpeechVoice ?? provider.defaultSpeechVoice ?? "";
-        speechVoiceInput.placeholder = provider.speechProtocol === "gemini-tts" ? "Sadaltager" : "coral";
+        speechVoiceInput.placeholder =
+          provider.speechProtocol === "gemini-tts"
+            ? "Sadaltager"
+            : provider.speechProtocol === "minimax-tts"
+              ? "male-qn-qingse"
+              : provider.speechProtocol === "elevenlabs-tts"
+                ? "JBFqnCBsd6RMkjVDRZzb"
+                : "coral";
         vLbl.append(vSp, speechVoiceInput);
 
         grid.append(mLbl, vLbl);
         drawer.appendChild(grid);
+      }
+
+      let sfxModelsInput: HTMLInputElement | null = null;
+      if (provider.capabilities.includes("sfx")) {
+        const lbl = document.createElement("label");
+        lbl.className = "field-label";
+        const sp = document.createElement("span");
+        sp.textContent = "音效模型列表（逗号分隔，留空使用内置列表）";
+        sfxModelsInput = document.createElement("input");
+        sfxModelsInput.className = "text-field";
+        sfxModelsInput.type = "text";
+        sfxModelsInput.value = (override?.sfxModels ?? provider.sfxModels).join(", ");
+        sfxModelsInput.placeholder =
+          provider.sfxProtocol === "fal-sfx"
+            ? "fal-ai/stable-audio-25/text-to-audio"
+            : "eleven_text_to_sound_v3";
+        lbl.append(sp, sfxModelsInput);
+        drawer.appendChild(lbl);
+      }
+
+      let musicModelsInput: HTMLInputElement | null = null;
+      if (provider.capabilities.includes("music")) {
+        const lbl = document.createElement("label");
+        lbl.className = "field-label";
+        const sp = document.createElement("span");
+        sp.textContent = "音乐模型列表（逗号分隔，留空使用内置列表）";
+        musicModelsInput = document.createElement("input");
+        musicModelsInput.className = "text-field";
+        musicModelsInput.type = "text";
+        musicModelsInput.value = (override?.musicModels ?? provider.musicModels).join(", ");
+        musicModelsInput.placeholder =
+          provider.musicProtocol === "minimax-music"
+            ? "music-2.0, music-1.5"
+            : provider.musicProtocol === "fal-music"
+              ? "fal-ai/stable-audio-25/text-to-audio"
+              : "music_v2_5";
+        lbl.append(sp, musicModelsInput);
+        drawer.appendChild(lbl);
       }
 
       let model3dModelsInput: HTMLInputElement | null = null;
@@ -1039,6 +1096,8 @@ export function createProvidersPanel(
           }
           const imgList = imgModelsInput ? parseModelIdList(imgModelsInput.value) : undefined;
           const speechList = speechModelsInput ? parseModelIdList(speechModelsInput.value) : undefined;
+          const sfxList = sfxModelsInput ? parseModelIdList(sfxModelsInput.value) : undefined;
+          const musicList = musicModelsInput ? parseModelIdList(musicModelsInput.value) : undefined;
           const model3dList = model3dModelsInput ? parseModelIdList(model3dModelsInput.value) : undefined;
           const voiceVal = speechVoiceInput?.value.trim() || undefined;
           const prevProviders: Record<string, BuiltinProviderOverride> = {
@@ -1050,6 +1109,8 @@ export function createProvidersPanel(
             ...(customBase ? { baseUrl: customBase.replace(/\/+$/, "") } : { baseUrl: undefined }),
             ...(imgList && imgList.length > 0 ? { imageModels: imgList } : { imageModels: undefined }),
             ...(speechList && speechList.length > 0 ? { speechModels: speechList } : { speechModels: undefined }),
+            ...(sfxList && sfxList.length > 0 ? { sfxModels: sfxList } : { sfxModels: undefined }),
+            ...(musicList && musicList.length > 0 ? { musicModels: musicList } : { musicModels: undefined }),
             ...(model3dList && model3dList.length > 0 ? { model3dModels: model3dList } : { model3dModels: undefined }),
             ...(voiceVal ? { defaultSpeechVoice: voiceVal } : { defaultSpeechVoice: undefined }),
           };
@@ -1161,7 +1222,7 @@ export function createProvidersPanel(
     capChecksRow.className = "provider-cap-checks";
     const activeCaps = new Set<ProviderCapability>(customCfg?.capabilities ?? provider.capabilities);
     const capInputs = new Map<ProviderCapability, HTMLInputElement>();
-    for (const cap of ["llm", "model3d", "image", "speech"] as const) {
+    for (const cap of ["llm", "model3d", "image", "speech", "sfx", "music"] as const) {
       const pill = document.createElement("label");
       pill.className = "cap-check-pill";
       const cb = document.createElement("input");
@@ -1261,6 +1322,8 @@ export function createProvidersPanel(
     for (const [val, text] of [
       ["openai-speech", "OpenAI Speech (/audio/speech)"],
       ["gemini-tts", "Gemini TTS (:generateContent)"],
+      ["elevenlabs-tts", "ElevenLabs 配音"],
+      ["minimax-tts", "MiniMax 配音"],
     ] as const) {
       const o = document.createElement("option");
       o.value = val;
@@ -1294,6 +1357,77 @@ export function createProvidersPanel(
     voiceInput.placeholder = "例如：coral、af_heart";
     voiceLbl.append(voiceSp, voiceInput);
     drawer.appendChild(voiceLbl);
+
+    const sfxGrid = document.createElement("div");
+    sfxGrid.className = "field-grid";
+    const sfxProtoLbl = document.createElement("label");
+    sfxProtoLbl.className = "field-label";
+    sfxProtoLbl.setAttribute("data-dev-only", "true");
+    const sfxProtoSp = document.createElement("span");
+    sfxProtoSp.textContent = "音效接口类型";
+    const sfxProtoSel = document.createElement("select");
+    sfxProtoSel.className = "text-field";
+    for (const [val, text] of [
+      ["openai-compat-sfx", "通用音频网关 (/audio/sound-effects)"],
+      ["fal-sfx", "fal.ai 音效接口"],
+      ["elevenlabs-sfx", "ElevenLabs 音效接口"],
+    ] as const) {
+      const o = document.createElement("option");
+      o.value = val;
+      o.textContent = text;
+      sfxProtoSel.appendChild(o);
+    }
+    sfxProtoSel.value = customCfg?.sfxProtocol ?? "openai-compat-sfx";
+    sfxProtoLbl.append(sfxProtoSp, sfxProtoSel);
+
+    const sfxModelsLbl = document.createElement("label");
+    sfxModelsLbl.className = "field-label";
+    const sfxModelsSp = document.createElement("span");
+    sfxModelsSp.textContent = "音效模型 ID（逗号分隔，可留空）";
+    const sfxModelsInput = document.createElement("input");
+    sfxModelsInput.className = "text-field";
+    sfxModelsInput.type = "text";
+    sfxModelsInput.value = (customCfg?.sfxModels ?? []).join(", ");
+    sfxModelsInput.placeholder = "例如：sfx-1, fal-ai/stable-audio-25/text-to-audio";
+    sfxModelsLbl.append(sfxModelsSp, sfxModelsInput);
+    sfxGrid.append(sfxProtoLbl, sfxModelsLbl);
+    drawer.appendChild(sfxGrid);
+
+    const musicGrid = document.createElement("div");
+    musicGrid.className = "field-grid";
+    const musicProtoLbl = document.createElement("label");
+    musicProtoLbl.className = "field-label";
+    musicProtoLbl.setAttribute("data-dev-only", "true");
+    const musicProtoSp = document.createElement("span");
+    musicProtoSp.textContent = "音乐接口类型";
+    const musicProtoSel = document.createElement("select");
+    musicProtoSel.className = "text-field";
+    for (const [val, text] of [
+      ["openai-compat-music", "通用音频网关 (/audio/music)"],
+      ["minimax-music", "MiniMax 音乐接口"],
+      ["fal-music", "fal.ai 音乐接口"],
+      ["elevenlabs-music", "ElevenLabs 音乐接口"],
+    ] as const) {
+      const o = document.createElement("option");
+      o.value = val;
+      o.textContent = text;
+      musicProtoSel.appendChild(o);
+    }
+    musicProtoSel.value = customCfg?.musicProtocol ?? "openai-compat-music";
+    musicProtoLbl.append(musicProtoSp, musicProtoSel);
+
+    const musicModelsLbl = document.createElement("label");
+    musicModelsLbl.className = "field-label";
+    const musicModelsSp = document.createElement("span");
+    musicModelsSp.textContent = "音乐模型 ID（逗号分隔，可留空）";
+    const musicModelsInput = document.createElement("input");
+    musicModelsInput.className = "text-field";
+    musicModelsInput.type = "text";
+    musicModelsInput.value = (customCfg?.musicModels ?? []).join(", ");
+    musicModelsInput.placeholder = "例如：music-1, music-2.0";
+    musicModelsLbl.append(musicModelsSp, musicModelsInput);
+    musicGrid.append(musicProtoLbl, musicModelsLbl);
+    drawer.appendChild(musicGrid);
 
     const model3dGrid = document.createElement("div");
     model3dGrid.className = "field-grid";
@@ -1411,6 +1545,8 @@ export function createProvidersPanel(
       const hasSp = Boolean(capInputs.get("speech")?.checked);
       speechGrid.classList.toggle("hidden", !hasSp);
       voiceLbl.classList.toggle("hidden", !hasSp);
+      sfxGrid.classList.toggle("hidden", !capInputs.get("sfx")?.checked);
+      musicGrid.classList.toggle("hidden", !capInputs.get("music")?.checked);
     };
     for (const cb of capInputs.values()) {
       cb.addEventListener("change", syncVisibility);
@@ -1437,10 +1573,14 @@ export function createProvidersPanel(
           llmProtocol: llmProtoSel.value as ByokApiProtocol,
           imageProtocol: imgProtoSel.value as ImageAdapterProtocol,
           speechProtocol: speechProtoSel.value as SpeechAdapterProtocol,
+          sfxProtocol: sfxProtoSel.value as SfxAdapterProtocol,
+          musicProtocol: musicProtoSel.value as MusicAdapterProtocol,
           model3dProtocol: model3dProtoSel.value as Model3dAdapterProtocol,
           llmModelsRaw: llmModelsInput.value,
           imageModelsRaw: imgModelsInput.value,
           speechModelsRaw: speechModelsInput.value,
+          sfxModelsRaw: sfxModelsInput.value,
+          musicModelsRaw: musicModelsInput.value,
           model3dModelsRaw: model3dModelsInput.value,
           defaultSpeechVoice: voiceInput.value,
         },
@@ -1696,6 +1836,133 @@ export function createProvidersPanel(
     return wrap;
   }
 
+  function ensureCustomAudioAddFormControls(): void {
+    const existingCaps = new Set<string>();
+    for (const cb of dom.customProvCaps.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')) {
+      existingCaps.add(cb.value);
+    }
+    for (const [cap, label] of [
+      ["sfx", PROVIDER_CAPABILITY_LABELS.sfx],
+      ["music", PROVIDER_CAPABILITY_LABELS.music],
+    ] as const) {
+      if (existingCaps.has(cap)) continue;
+      const pill = document.createElement("label");
+      pill.className = "cap-check-pill";
+      const cb = document.createElement("input");
+      cb.type = "checkbox";
+      cb.value = cap;
+      const txt = document.createElement("span");
+      txt.textContent = label;
+      pill.append(cb, txt);
+      dom.customProvCaps.appendChild(pill);
+    }
+
+    const existingSpeechOpts = new Set(
+      Array.from(dom.selCustomProvSpeechProto.options).map((o) => o.value),
+    );
+    for (const [val, text] of [
+      ["elevenlabs-tts", "ElevenLabs 配音"],
+      ["minimax-tts", "MiniMax 配音"],
+    ] as const) {
+      if (existingSpeechOpts.has(val)) continue;
+      const opt = document.createElement("option");
+      opt.value = val;
+      opt.textContent = text;
+      dom.selCustomProvSpeechProto.appendChild(opt);
+    }
+
+    let anchor: Element = dom.customProvSpeechFields;
+    if (!document.getElementById("custom-prov-sfx-fields")) {
+      const sfxSection = document.createElement("div");
+      sfxSection.className = "provider-proto-section hidden";
+      sfxSection.id = "custom-prov-sfx-fields";
+      const grid = document.createElement("div");
+      grid.className = "field-grid";
+
+      const protoLbl = document.createElement("label");
+      protoLbl.className = "field-label";
+      protoLbl.setAttribute("data-dev-only", "true");
+      const protoSp = document.createElement("span");
+      protoSp.textContent = "音效接口类型";
+      const protoSel = document.createElement("select");
+      protoSel.id = "sel-custom-prov-sfx-proto";
+      protoSel.className = "text-field";
+      for (const [val, text] of [
+        ["openai-compat-sfx", "通用音频网关 (/audio/sound-effects)"],
+        ["fal-sfx", "fal.ai 音效接口"],
+        ["elevenlabs-sfx", "ElevenLabs 音效接口"],
+      ] as const) {
+        const opt = document.createElement("option");
+        opt.value = val;
+        opt.textContent = text;
+        protoSel.appendChild(opt);
+      }
+      protoLbl.append(protoSp, protoSel);
+
+      const modelsLbl = document.createElement("label");
+      modelsLbl.className = "field-label";
+      const modelsSp = document.createElement("span");
+      modelsSp.textContent = "音效模型 ID（逗号分隔，可留空）";
+      const modelsInput = document.createElement("input");
+      modelsInput.id = "inp-custom-prov-sfx-models";
+      modelsInput.className = "text-field";
+      modelsInput.type = "text";
+      modelsInput.placeholder = "例如：sfx-1, fal-ai/stable-audio-25/text-to-audio";
+      modelsLbl.append(modelsSp, modelsInput);
+
+      grid.append(protoLbl, modelsLbl);
+      sfxSection.appendChild(grid);
+      anchor.insertAdjacentElement("afterend", sfxSection);
+      anchor = sfxSection;
+    } else {
+      anchor = document.getElementById("custom-prov-sfx-fields")!;
+    }
+
+    if (!document.getElementById("custom-prov-music-fields")) {
+      const musicSection = document.createElement("div");
+      musicSection.className = "provider-proto-section hidden";
+      musicSection.id = "custom-prov-music-fields";
+      const grid = document.createElement("div");
+      grid.className = "field-grid";
+
+      const protoLbl = document.createElement("label");
+      protoLbl.className = "field-label";
+      protoLbl.setAttribute("data-dev-only", "true");
+      const protoSp = document.createElement("span");
+      protoSp.textContent = "音乐接口类型";
+      const protoSel = document.createElement("select");
+      protoSel.id = "sel-custom-prov-music-proto";
+      protoSel.className = "text-field";
+      for (const [val, text] of [
+        ["openai-compat-music", "通用音频网关 (/audio/music)"],
+        ["minimax-music", "MiniMax 音乐接口"],
+        ["fal-music", "fal.ai 音乐接口"],
+        ["elevenlabs-music", "ElevenLabs 音乐接口"],
+      ] as const) {
+        const opt = document.createElement("option");
+        opt.value = val;
+        opt.textContent = text;
+        protoSel.appendChild(opt);
+      }
+      protoLbl.append(protoSp, protoSel);
+
+      const modelsLbl = document.createElement("label");
+      modelsLbl.className = "field-label";
+      const modelsSp = document.createElement("span");
+      modelsSp.textContent = "音乐模型 ID（逗号分隔，可留空）";
+      const modelsInput = document.createElement("input");
+      modelsInput.id = "inp-custom-prov-music-models";
+      modelsInput.className = "text-field";
+      modelsInput.type = "text";
+      modelsInput.placeholder = "例如：music-1, music-2.0";
+      modelsLbl.append(modelsSp, modelsInput);
+
+      grid.append(protoLbl, modelsLbl);
+      musicSection.appendChild(grid);
+      anchor.insertAdjacentElement("afterend", musicSection);
+    }
+  }
+
   function syncCustomProviderAddFormUi(): void {
     dom.providerAddCard.classList.toggle("hidden", !localState.providerAddOpen);
     const checked = new Set<string>();
@@ -1706,14 +1973,16 @@ export function createProvidersPanel(
     document.getElementById("custom-prov-model3d-fields")?.classList.toggle("hidden", !checked.has("model3d"));
     dom.customProvImageFields.classList.toggle("hidden", !checked.has("image"));
     dom.customProvSpeechFields.classList.toggle("hidden", !checked.has("speech"));
+    document.getElementById("custom-prov-sfx-fields")?.classList.toggle("hidden", !checked.has("sfx"));
+    document.getElementById("custom-prov-music-fields")?.classList.toggle("hidden", !checked.has("music"));
 
     const url = dom.inpCustomProvBaseUrl.value.trim();
     if (isLoopbackBaseUrl(url)) {
       dom.customProvKeyHint.textContent =
-        "检测到本机 loopback 地址（localhost / 127.0.0.1），API Key 可留空直接连接。";
+        "检测到本机地址（localhost / 127.0.0.1），API Key 可留空直接连接。";
     } else {
       dom.customProvKeyHint.textContent =
-        "支持任意 OpenAI 兼容中转或本机开源推理服务（如 Ollama / vLLM / Kokoro / Fish Speech）；填写 Key 将独立加密存储于系统钥匙串。";
+        "支持任意兼容对话、生图、配音、音效或音乐的中转接口与本机服务；填写 Key 将独立加密存储于系统钥匙串。";
     }
   }
 
@@ -1733,6 +2002,14 @@ export function createProvidersPanel(
     dom.selCustomProvSpeechProto.value = "openai-speech";
     dom.inpCustomProvSpeechModels.value = "";
     dom.inpCustomProvSpeechVoice.value = "";
+    const selSfxProto = document.getElementById("sel-custom-prov-sfx-proto") as HTMLSelectElement | null;
+    const inpSfxModels = document.getElementById("inp-custom-prov-sfx-models") as HTMLInputElement | null;
+    if (selSfxProto) selSfxProto.value = "openai-compat-sfx";
+    if (inpSfxModels) inpSfxModels.value = "";
+    const selMusicProto = document.getElementById("sel-custom-prov-music-proto") as HTMLSelectElement | null;
+    const inpMusicModels = document.getElementById("inp-custom-prov-music-models") as HTMLInputElement | null;
+    if (selMusicProto) selMusicProto.value = "openai-compat-music";
+    if (inpMusicModels) inpMusicModels.value = "";
     const selModel3dProto = document.getElementById("sel-custom-prov-model3d-proto") as HTMLSelectElement | null;
     const inpModel3dModels = document.getElementById("inp-custom-prov-model3d-models") as HTMLInputElement | null;
     if (selModel3dProto) selModel3dProto.value = "voxa-3d-mcp";
@@ -1757,10 +2034,14 @@ export function createProvidersPanel(
         llmProtocol: dom.selCustomProvLlmProto.value as ByokApiProtocol,
         imageProtocol: dom.selCustomProvImageProto.value as ImageAdapterProtocol,
         speechProtocol: dom.selCustomProvSpeechProto.value as SpeechAdapterProtocol,
+        sfxProtocol: ((document.getElementById("sel-custom-prov-sfx-proto") as HTMLSelectElement | null)?.value || "openai-compat-sfx") as SfxAdapterProtocol,
+        musicProtocol: ((document.getElementById("sel-custom-prov-music-proto") as HTMLSelectElement | null)?.value || "openai-compat-music") as MusicAdapterProtocol,
         model3dProtocol: ((document.getElementById("sel-custom-prov-model3d-proto") as HTMLSelectElement | null)?.value || "voxa-3d-mcp") as Model3dAdapterProtocol,
         llmModelsRaw: dom.inpCustomProvLlmModels.value,
         imageModelsRaw: dom.inpCustomProvImageModels.value,
         speechModelsRaw: dom.inpCustomProvSpeechModels.value,
+        sfxModelsRaw: (document.getElementById("inp-custom-prov-sfx-models") as HTMLInputElement | null)?.value ?? "",
+        musicModelsRaw: (document.getElementById("inp-custom-prov-music-models") as HTMLInputElement | null)?.value ?? "",
         model3dModelsRaw: (document.getElementById("inp-custom-prov-model3d-models") as HTMLInputElement | null)?.value ?? "",
         defaultSpeechVoice: dom.inpCustomProvSpeechVoice.value,
       },
@@ -1882,6 +2163,7 @@ export function createProvidersPanel(
   }
 
   function bindEvents(): void {
+    ensureCustomAudioAddFormControls();
     dom.inpProviderSearch.addEventListener("input", () => {
       localState.providerSearch = dom.inpProviderSearch.value;
       renderProvidersPanel();

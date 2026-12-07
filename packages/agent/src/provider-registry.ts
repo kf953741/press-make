@@ -2,6 +2,7 @@ import {
   DEFAULT_MEDIA_GENERATION_SETTINGS,
   ELEVENLABS_SPEECH_VOICES,
   GEMINI_TTS_VOICES,
+  MINIMAX_SPEECH_VOICES,
   MediaCapabilitiesStatusSchema,
   OPENAI_SPEECH_VOICES,
   isDeployCredentialId,
@@ -143,6 +144,46 @@ export const BUILTIN_PROVIDER_DEFINITIONS: readonly BuiltinProviderDefinition[] 
     sfxModels: ["eleven_text_to_sound_v3", "eleven_text_to_sound_v2"],
     musicModels: ["music_v2_5", "music_v1"],
     defaultSpeechVoice: "JBFqnCBsd6RMkjVDRZzb",
+  },
+  {
+    id: "minimax",
+    displayName: "MiniMax 音频",
+    description: "支持中文和英文角色配音，以及多种风格的游戏背景音乐生成",
+    kind: "byok-cloud",
+    builtIn: true,
+    requiresSecret: true,
+    capabilities: ["speech", "music"],
+    baseUrl: "https://api.minimaxi.chat/v1",
+    speechProtocol: "minimax-tts",
+    musicProtocol: "minimax-music",
+    llmModels: [],
+    imageModels: [],
+    speechModels: ["speech-02-hd", "speech-02-turbo"],
+    musicModels: ["music-2.0", "music-1.5"],
+    defaultSpeechVoice: "male-qn-qingse",
+  },
+  {
+    id: "fal",
+    displayName: "fal.ai 音效与音乐",
+    description: "用文字描述快速生成游戏音效和可循环背景音乐",
+    kind: "byok-cloud",
+    builtIn: true,
+    requiresSecret: true,
+    capabilities: ["sfx", "music"],
+    baseUrl: "https://fal.run",
+    sfxProtocol: "fal-sfx",
+    musicProtocol: "fal-music",
+    llmModels: [],
+    imageModels: [],
+    speechModels: [],
+    sfxModels: [
+      "fal-ai/stable-audio-25/text-to-audio",
+      "fal-ai/cassetteai/sound-effects-generator",
+    ],
+    musicModels: [
+      "fal-ai/stable-audio-25/text-to-audio",
+      "fal-ai/cassetteai/music-generator",
+    ],
   },
   {
     id: "voxa3d",
@@ -288,7 +329,9 @@ export function getSpeechVoicesForProtocol(
         ? GEMINI_TTS_VOICES
         : protocol === "elevenlabs-tts"
           ? ELEVENLABS_SPEECH_VOICES
-          : [];
+          : protocol === "minimax-tts"
+            ? MINIMAX_SPEECH_VOICES
+            : [];
   return source.map((v) => ({
     id: v.id,
     label: v.label,
@@ -603,26 +646,34 @@ export function resolveMediaCapabilitiesStatus(params: {
     const connected = hasSecret || loopback;
     const enabled = custom.enabled !== false;
 
-    const imageProtocol: ImageAdapterProtocol | undefined = custom.capabilities.includes("image")
+    const effectiveCapabilities = Array.from(
+      new Set<ProviderCapability>([
+        ...custom.capabilities,
+        ...(custom.speechProtocol ? (["speech"] as const) : []),
+        ...(custom.sfxProtocol ? (["sfx"] as const) : []),
+        ...(custom.musicProtocol ? (["music"] as const) : []),
+      ]),
+    );
+    const imageProtocol: ImageAdapterProtocol | undefined = effectiveCapabilities.includes("image")
       ? (custom.imageProtocol ?? "openai-images")
       : custom.imageProtocol;
-    const speechProtocol: SpeechAdapterProtocol | undefined = custom.capabilities.includes("speech")
+    const speechProtocol: SpeechAdapterProtocol | undefined = effectiveCapabilities.includes("speech")
       ? (custom.speechProtocol ?? "openai-speech")
       : custom.speechProtocol;
-    const sfxProtocol: SfxAdapterProtocol | undefined = custom.capabilities.includes("sfx")
-      ? (custom.sfxProtocol ?? "elevenlabs-sfx")
+    const sfxProtocol: SfxAdapterProtocol | undefined = effectiveCapabilities.includes("sfx")
+      ? (custom.sfxProtocol ?? "openai-compat-sfx")
       : custom.sfxProtocol;
-    const musicProtocol: MusicAdapterProtocol | undefined = custom.capabilities.includes("music")
-      ? (custom.musicProtocol ?? "elevenlabs-music")
+    const musicProtocol: MusicAdapterProtocol | undefined = effectiveCapabilities.includes("music")
+      ? (custom.musicProtocol ?? "openai-compat-music")
       : custom.musicProtocol;
-    const model3dProtocol: Model3dAdapterProtocol | undefined = custom.capabilities.includes("model3d")
+    const model3dProtocol: Model3dAdapterProtocol | undefined = effectiveCapabilities.includes("model3d")
       ? (custom.model3dProtocol ?? "tripo-3d")
       : custom.model3dProtocol;
 
     const llmModels = uniqueModels(custom.llmModels);
     const rawImageModels = uniqueModels(custom.imageModels);
     const imageModels =
-      custom.capabilities.includes("image") && rawImageModels.length === 0
+      effectiveCapabilities.includes("image") && rawImageModels.length === 0
         ? imageProtocol === "gemini-image"
           ? ["gemini-2.5-flash-image"]
           : imageProtocol === "openai-images"
@@ -631,30 +682,42 @@ export function resolveMediaCapabilitiesStatus(params: {
         : rawImageModels;
     const rawSpeechModels = uniqueModels(custom.speechModels);
     const speechModels =
-      custom.capabilities.includes("speech") && rawSpeechModels.length === 0
+      effectiveCapabilities.includes("speech") && rawSpeechModels.length === 0
         ? speechProtocol === "gemini-tts"
           ? ["gemini-3.1-flash-tts-preview"]
           : speechProtocol === "elevenlabs-tts"
             ? ["eleven_flash_v2_5"]
-            : ["tts-1"]
+            : speechProtocol === "minimax-tts"
+              ? ["speech-02-hd"]
+              : ["tts-1"]
         : rawSpeechModels;
     const rawSfxModels = uniqueModels(custom.sfxModels);
     const sfxModels =
-      custom.capabilities.includes("sfx") && rawSfxModels.length === 0
+      effectiveCapabilities.includes("sfx") && rawSfxModels.length === 0
         ? sfxProtocol === "procedural-wav"
           ? ["procedural-sfx"]
-          : ["eleven_text_to_sound_v3"]
+          : sfxProtocol === "elevenlabs-sfx"
+            ? ["eleven_text_to_sound_v3"]
+            : sfxProtocol === "fal-sfx"
+              ? ["fal-ai/stable-audio-25/text-to-audio"]
+              : ["sfx-1"]
         : rawSfxModels;
     const rawMusicModels = uniqueModels(custom.musicModels);
     const musicModels =
-      custom.capabilities.includes("music") && rawMusicModels.length === 0
+      effectiveCapabilities.includes("music") && rawMusicModels.length === 0
         ? musicProtocol === "procedural-wav"
           ? ["procedural-bgm"]
-          : ["music_v2_5"]
+          : musicProtocol === "elevenlabs-music"
+            ? ["music_v2_5"]
+            : musicProtocol === "minimax-music"
+              ? ["music-2.0"]
+              : musicProtocol === "fal-music"
+                ? ["fal-ai/stable-audio-25/text-to-audio"]
+                : ["music-1"]
         : rawMusicModels;
     const rawModel3dModels = uniqueModels(custom.model3dModels);
     const model3dModels = sanitizeModel3dModelsForProtocol(
-      custom.capabilities.includes("model3d") && rawModel3dModels.length === 0
+      effectiveCapabilities.includes("model3d") && rawModel3dModels.length === 0
         ? model3dProtocol === "voxa-3d-mcp"
           ? ["textured"]
           : model3dProtocol === "meshy-3d"
@@ -669,9 +732,11 @@ export function resolveMediaCapabilitiesStatus(params: {
         ? "Sadaltager"
         : speechProtocol === "elevenlabs-tts"
           ? "JBFqnCBsd6RMkjVDRZzb"
-          : speechProtocol === "openai-speech"
-            ? "coral"
-            : undefined);
+          : speechProtocol === "minimax-tts"
+            ? "male-qn-qingse"
+            : speechProtocol === "openai-speech"
+              ? "coral"
+              : undefined);
 
     const statusHint = !connected
       ? "填写 API Key 或使用本地地址连接"
@@ -691,9 +756,9 @@ export function resolveMediaCapabilitiesStatus(params: {
       enabled,
       hasSecret,
       requiresSecret,
-      capabilities: [...custom.capabilities],
+      capabilities: effectiveCapabilities,
       baseUrl,
-      ...(custom.capabilities.includes("llm") ? { llmProtocol: custom.llmProtocol } : {}),
+      ...(effectiveCapabilities.includes("llm") ? { llmProtocol: custom.llmProtocol } : {}),
       ...(imageProtocol ? { imageProtocol } : {}),
       ...(speechProtocol ? { speechProtocol } : {}),
       ...(sfxProtocol ? { sfxProtocol } : {}),
@@ -842,14 +907,16 @@ export function resolveMediaCapabilitiesStatus(params: {
     if (legacyTtsMatch) resolvedSpeech = legacyTtsMatch;
   }
 
+  const defaultAutoSfx =
+    availableSfx.find((opt) => opt.protocol !== "procedural-wav") ?? availableSfx[0] ?? null;
   const resolvedSfx =
     matchConfiguredModelOption(availableSfx, rawDefaults?.sfx, providersById, "sfx") ??
-    availableSfx[0] ??
-    null;
+    defaultAutoSfx;
+  const defaultAutoMusic =
+    availableMusic.find((opt) => opt.protocol !== "procedural-wav") ?? availableMusic[0] ?? null;
   const resolvedMusic =
     matchConfiguredModelOption(availableMusic, rawDefaults?.music, providersById, "music") ??
-    availableMusic[0] ??
-    null;
+    defaultAutoMusic;
 
   const googleEntry = providersById.get("google");
   const codexEntry = providersById.get("codex-cli");

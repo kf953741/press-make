@@ -13,6 +13,7 @@ import {
 } from "@pressmake/protocol";
 import { generateImageWithCodex } from "./codex/codex-image-provider.js";
 import { sniffImageMediaType } from "./codex/images.js";
+import { generateTtsWithMiniMax } from "./audio-providers.js";
 import { generateTtsWithElevenLabs } from "./elevenlabs-audio.js";
 import {
   DEFAULT_GEMINI_IMAGE_MODEL,
@@ -1372,8 +1373,47 @@ export async function generateSpeechViaProtocol(
         ...(req.fetchImpl ? { fetchImpl: req.fetchImpl } : {}),
         ...(req.timeoutMs !== undefined ? { timeoutMs: req.timeoutMs } : {}),
       });
+
+    case "minimax-tts":
+      return generateTtsWithMiniMax({
+        ...(req.baseUrl ? { baseUrl: req.baseUrl } : {}),
+        ...(req.apiKey ? { apiKey: req.apiKey } : {}),
+        providerId: req.providerId,
+        text: req.text,
+        ...(req.voice ? { voice: req.voice } : {}),
+        ...(req.stylePrompt ? { stylePrompt: req.stylePrompt } : {}),
+        ...(req.model ? { model: req.model } : {}),
+        ...(req.signal ? { signal: req.signal } : {}),
+        ...(req.fetchImpl ? { fetchImpl: req.fetchImpl } : {}),
+        ...(req.timeoutMs !== undefined ? { timeoutMs: req.timeoutMs } : {}),
+      });
   }
 }
+
+export {
+  AudioProviderPreExecutionError,
+  DEFAULT_AUDIO_PROVIDER_TIMEOUT_MS,
+  DEFAULT_FAL_BASE_URL,
+  DEFAULT_FAL_MUSIC_MODEL,
+  DEFAULT_FAL_SFX_MODEL,
+  DEFAULT_MINIMAX_BASE_URL,
+  DEFAULT_MINIMAX_MUSIC_MODEL,
+  DEFAULT_MINIMAX_TTS_MODEL,
+  DEFAULT_MINIMAX_VOICE_ID,
+  DEFAULT_OPENAI_COMPAT_MUSIC_MODEL,
+  DEFAULT_OPENAI_COMPAT_SFX_MODEL,
+  MAX_EXTERNAL_AUDIO_BYTES,
+  generateAudioWithOpenAiCompat,
+  generateMusicWithFal,
+  generateMusicWithMiniMax,
+  generateSfxWithFal,
+  generateTtsWithMiniMax,
+  type FalMusicRequest,
+  type FalSfxRequest,
+  type MiniMaxMusicRequest,
+  type MiniMaxTtsRequest,
+  type OpenAiCompatAudioRequest,
+} from "./audio-providers.js";
 
 export {
   DEFAULT_ELEVENLABS_BASE_URL,

@@ -2,6 +2,7 @@ export * from "./byok-presets.js";
 export * from "./provider-registry.js";
 export * from "./media-adapters.js";
 export * from "./media-background-jobs.js";
+export * from "./audio-providers.js";
 export * from "./elevenlabs-audio.js";
 export * from "./tripo-meshy.js";
 export * from "./voxa-mcp.js";
