@@ -559,11 +559,12 @@ describe("Phase 1 universal 3D GLB pipeline invariants", () => {
       const opts = { workspaceDir: ws, inputRelPath: "actor.glb", outputRelPath: "runtime.glb",
         role: "environment_prop" as const, budgetTier: "environment_prop" as const };
       const inputFile = path.join(ws, opts.inputRelPath);
-      await writeFile(inputFile, editGlb(buildMinimalValidGlb(), (_, bin) => Buffer.concat([bin, Buffer.alloc(6 * 1024 * 1024)])));
+      const envMaxBytes = ACTOR_ROLE_BUDGETS.environment_prop.maxBytes;
+      await writeFile(inputFile, editGlb(buildMinimalValidGlb(), (_, bin) => Buffer.concat([bin, Buffer.alloc(envMaxBytes)])));
       await expect(processActorGlbInWorkspace(opts)).rejects.toThrow(/file byte budget/);
       expect(await readdir(ws)).toEqual(["actor.glb"]);
       const relaxed = await processActorGlbInWorkspace({ ...opts, preserveOriginalGeometry: true });
-      expect(relaxed.inspection.fileBytes).toBeGreaterThan(6 * 1024 * 1024);
+      expect(relaxed.inspection.fileBytes).toBeGreaterThan(envMaxBytes);
 
       const morph = editGlb(buildMinimalValidGlb({ triangles: 50_001 }), doc => {
         doc.meshes[0].primitives[0].targets = [{ POSITION: 0 }];

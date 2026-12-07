@@ -2648,22 +2648,77 @@ async function triggerRealStart(
   }
 }
 
+let bootReadyProbeSeq = 0;
+
+interface BootReadyAsyncProbe {
+  probeId: number;
+  fn: () => unknown;
+  pending: boolean;
+  ready: boolean;
+}
+
 export async function waitForPlaytestBootReady(
   page: Pick<Page, "waitForFunction">,
   requireHook: boolean,
   timeoutMs: number,
 ): Promise<void> {
+  const probeId = ++bootReadyProbeSeq;
   try {
+    // Playwright's waitForFunction checks predicate() truthiness synchronously (`if (predicate()) fulfill(...)`):
+    // passing an `async` callback returns a truthy Promise on poll #1 and silently bypasses isReady()/awaitAssetsReady.
     const handle = await page.waitForFunction(
-      async (needsHook: boolean) => {
-        const hook = (window as unknown as {
+      ({ needsHook, probeId: id }: { needsHook: boolean; probeId: number }) => {
+        const win = window as unknown as {
           __PRESSMAKE__?: { isReady?: () => boolean | Promise<boolean>; getSnapshot?: unknown };
-        }).__PRESSMAKE__;
-        if (hook && typeof hook.isReady === "function" && !(await hook.isReady())) return false;
+          __pmBootReadyProbe?: BootReadyAsyncProbe;
+        };
+        const hook = win.__PRESSMAKE__;
+        if (hook && typeof hook.isReady === "function") {
+          const isReadyFn = hook.isReady;
+          const existing = win.__pmBootReadyProbe;
+          if (existing && existing.probeId === id && existing.fn === isReadyFn) {
+            if (existing.pending) return false;
+            if (existing.ready) {
+              const hookReady = typeof hook.getSnapshot === "function";
+              const fallbackReady = !needsHook && Boolean(document.querySelector("canvas"));
+              delete win.__pmBootReadyProbe;
+              return hookReady || fallbackReady;
+            }
+          }
+          const result = isReadyFn.call(hook);
+          if (result === true) {
+            if (win.__pmBootReadyProbe) delete win.__pmBootReadyProbe;
+          } else if (
+            result !== null &&
+            (typeof result === "object" || typeof result === "function") &&
+            typeof (result as PromiseLike<unknown>).then === "function"
+          ) {
+            const probe: BootReadyAsyncProbe = { probeId: id, fn: isReadyFn, pending: true, ready: false };
+            win.__pmBootReadyProbe = probe;
+            Promise.resolve(result).then(
+              (resolved) => {
+                if (win.__pmBootReadyProbe === probe) {
+                  probe.pending = false;
+                  probe.ready = resolved === true;
+                }
+              },
+              () => {
+                if (win.__pmBootReadyProbe === probe) {
+                  probe.pending = false;
+                  probe.ready = false;
+                }
+              },
+            );
+            return false;
+          } else {
+            if (win.__pmBootReadyProbe) delete win.__pmBootReadyProbe;
+            return false;
+          }
+        }
         if (hook && typeof hook.getSnapshot === "function") return true;
         return !needsHook && Boolean(document.querySelector("canvas"));
       },
-      requireHook,
+      { needsHook: requireHook, probeId },
       { timeout: timeoutMs },
     );
     await handle.dispose();

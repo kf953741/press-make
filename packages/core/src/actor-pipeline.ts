@@ -565,11 +565,11 @@ export interface ActorRuntimeBudget {
 }
 
 export const ACTOR_ROLE_BUDGETS: Readonly<Record<ActorBudgetTier, ActorRuntimeBudget>> = {
-  hero: { maxTriangles: 100_000, maxTextureDimension: 2048, maxBytes: 8 * 1024 * 1024 },
-  humanoid_actor: { maxTriangles: 50_000, maxTextureDimension: 2048, maxBytes: 6 * 1024 * 1024 },
-  creature_actor: { maxTriangles: 50_000, maxTextureDimension: 2048, maxBytes: 6 * 1024 * 1024 },
-  vehicle_prop: { maxTriangles: 50_000, maxTextureDimension: 2048, maxBytes: 6 * 1024 * 1024 },
-  environment_prop: { maxTriangles: 50_000, maxTextureDimension: 2048, maxBytes: 6 * 1024 * 1024 },
+  hero: { maxTriangles: 100_000, maxTextureDimension: 2048, maxBytes: 12 * 1024 * 1024 },
+  humanoid_actor: { maxTriangles: 50_000, maxTextureDimension: 2048, maxBytes: 10 * 1024 * 1024 },
+  creature_actor: { maxTriangles: 50_000, maxTextureDimension: 2048, maxBytes: 10 * 1024 * 1024 },
+  vehicle_prop: { maxTriangles: 50_000, maxTextureDimension: 2048, maxBytes: 10 * 1024 * 1024 },
+  environment_prop: { maxTriangles: 50_000, maxTextureDimension: 2048, maxBytes: 8 * 1024 * 1024 },
 };
 
 export function resolveActorRuntimeBudget(role: ActorRole, budgetTier?: ActorBudgetTier): ActorRuntimeBudget {

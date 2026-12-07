@@ -5,12 +5,15 @@ import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promis
 import { promisify } from "node:util";
 import os from "node:os";
 import path from "node:path";
+import sharp from "sharp";
 import { afterEach, describe, expect, it } from "vitest";
 import { discoverBlenderCli } from "./blender-tools.js";
 import { sha256Hex } from "@pressmake/protocol/node";
 import { generateProceduralGlbBuffer } from "./glb-generator.js";
 import { buildMinimalValidGlb, inspectGlbBuffer, inspectGlbFile } from "./glb.js";
+import { assessGlbRuntimeIntakeAsync } from "./glb-runtime-intake.js";
 import {
+  ACTOR_ROLE_BUDGETS,
   buildActorContractFromInspection,
   inspectGlbRigMetadata,
   processActorGlbInWorkspace,
@@ -487,7 +490,7 @@ it("supports creature_actor role with capsule collider, default height 1.4m, and
   expect(resolveActorRuntimeBudget("creature_actor")).toEqual({
     maxTriangles: 50_000,
     maxTextureDimension: 2048,
-    maxBytes: 6 * 1024 * 1024,
+    maxBytes: 10 * 1024 * 1024,
   });
 
   const ws = await mkdtemp(path.join(os.tmpdir(), "pm-creature-test-"));
@@ -1132,3 +1135,127 @@ it("centers a grounded slot model that already matches the target height", async
   expect(await readFile(path.join(source.workspaceDir, source.inputRelPath))).toEqual(input);
   expect(output.contract.sourceGlbSha256).toBe(sha256Hex(await readFile(path.join(source.workspaceDir, output.outputPath))));
 });
+
+function padStillWebpWithJunkChunk(baseWebp: Buffer, targetWebpBytes: number): Buffer {
+  const evenBase = baseWebp.length % 2 === 1 ? Buffer.concat([baseWebp, Buffer.alloc(1)]) : baseWebp;
+  const junkPayloadLen = Math.max(0, targetWebpBytes - evenBase.length - 8);
+  const evenPayloadLen = junkPayloadLen + (junkPayloadLen & 1);
+  const junkHeader = Buffer.alloc(8);
+  junkHeader.write("JUNK", 0, "ascii");
+  junkHeader.writeUInt32LE(evenPayloadLen, 4);
+  const padded = Buffer.concat([evenBase, junkHeader, Buffer.alloc(evenPayloadLen)]);
+  padded.writeUInt32LE(padded.length - 8, 4);
+  return padded;
+}
+
+function embedWebpTextureInGlb(baseGlb: Buffer, webpBytes: Buffer): Buffer {
+  const jsonEnd = 20 + baseGlb.readUInt32LE(12);
+  const doc = JSON.parse(baseGlb.toString("utf8", 20, jsonEnd));
+  const origBin = baseGlb.subarray(jsonEnd + 8);
+  const alignPad = (4 - (origBin.length % 4)) % 4;
+  const webpOffset = origBin.length + alignPad;
+  const tailPad = (4 - ((webpOffset + webpBytes.length) % 4)) % 4;
+  const newBin = Buffer.concat([origBin, Buffer.alloc(alignPad), webpBytes, Buffer.alloc(tailPad)]);
+
+  doc.extensionsUsed = ["EXT_texture_webp"];
+  doc.extensionsRequired = ["EXT_texture_webp"];
+  doc.buffers = [{ byteLength: newBin.length }];
+  doc.bufferViews.push({ buffer: 0, byteOffset: webpOffset, byteLength: webpBytes.length });
+  const webpViewIdx = doc.bufferViews.length - 1;
+  doc.images = [{ mimeType: "image/webp", bufferView: webpViewIdx }];
+  doc.textures = [{ extensions: { EXT_texture_webp: { source: 0 } } }];
+  doc.materials = [{ name: "CreaturePbr", pbrMetallicRoughness: { baseColorTexture: { index: 0 } } }];
+  doc.meshes[0].primitives[0].material = 0;
+
+  const json = Buffer.from(JSON.stringify(doc));
+  const jsonPad = Buffer.alloc((4 - (json.length % 4)) % 4, 32);
+  const jsonLen = json.length + jsonPad.length;
+  const header = Buffer.alloc(20);
+  header.write("glTF", 0, "ascii");
+  header.writeUInt32LE(2, 4);
+  header.writeUInt32LE(20 + jsonLen + 8 + newBin.length, 8);
+  header.writeUInt32LE(jsonLen, 12);
+  header.writeUInt32LE(0x4e4f534a, 16);
+  const binHeader = Buffer.alloc(8);
+  binHeader.writeUInt32LE(newBin.length, 0);
+  binHeader.writeUInt32LE(0x004e4942, 4);
+  return Buffer.concat([header, json, jsonPad, binHeader, newBin]);
+}
+
+it("accepts a 7.24 MiB 50k Draco + 2K WebP creature_actor and still rejects files exceeding the raised byte budget", async () => {
+  // All actor tier byte budgets remain strictly below the 15 MiB Cloud single-file cap.
+  const CLOUD_SINGLE_FILE_CAP = 15 * 1024 * 1024;
+  expect(ACTOR_ROLE_BUDGETS.hero.maxBytes).toBe(12 * 1024 * 1024);
+  expect(ACTOR_ROLE_BUDGETS.humanoid_actor.maxBytes).toBe(10 * 1024 * 1024);
+  expect(ACTOR_ROLE_BUDGETS.creature_actor.maxBytes).toBe(10 * 1024 * 1024);
+  expect(ACTOR_ROLE_BUDGETS.vehicle_prop.maxBytes).toBe(10 * 1024 * 1024);
+  expect(ACTOR_ROLE_BUDGETS.environment_prop.maxBytes).toBe(8 * 1024 * 1024);
+  for (const budget of Object.values(ACTOR_ROLE_BUDGETS)) {
+    expect(budget.maxBytes).toBeLessThan(CLOUD_SINGLE_FILE_CAP);
+  }
+
+  const base2kWebp = await sharp({
+    create: { width: 2048, height: 2048, channels: 4, background: { r: 96, g: 136, b: 184, alpha: 1 } },
+  })
+    .webp({ quality: 85 })
+    .toBuffer();
+  const base50kGlb = buildMinimalValidGlb({ name: "RiverBoss", triangles: 50_000 });
+
+  const ws = await mkdtemp(path.join(os.tmpdir(), "pm-creature-budget-"));
+  tempDirs.push(ws);
+  await mkdir(path.join(ws, "art-source"), { recursive: true });
+
+  // 1. Valid 7.24 MiB (~7,587,628 B) 50k creature_actor with 2048x2048 WebP + Draco passes wasm-normalized budget gate.
+  const validWebp = padStillWebpWithJunkChunk(base2kWebp, 7_560_000);
+  await writeFile(path.join(ws, "art-source", "boss-7m24_raw.glb"), embedWebpTextureInGlb(base50kGlb, validWebp));
+
+  const res = await processActorGlbInWorkspace({
+    workspaceDir: ws,
+    inputRelPath: "art-source/boss-7m24_raw.glb",
+    outputRelPath: "assets/models/boss-guardian.glb",
+    actorId: "boss-guardian",
+    role: "creature_actor",
+    budgetTier: "creature_actor",
+    targetHeightMeters: 3.15,
+    autoRig: false,
+    preferWasm: true,
+    draco: true,
+    configuredBlenderPath: path.join(ws, "missing-blender-binary"),
+  });
+
+  expect(res.ok).toBe(true);
+  expect(res.mode).toBe("wasm-normalized");
+  expect(res.inspection.triangleCount).toBe(50_000);
+  expect(res.inspection.geometryVerified).toBe(true);
+  expect(res.inspection.extensionsUsed).toEqual(
+    expect.arrayContaining(["KHR_draco_mesh_compression", "EXT_texture_webp"]),
+  );
+  expect(res.inspection.fileBytes).toBeGreaterThan(7.2 * 1024 * 1024);
+  expect(res.inspection.fileBytes).toBeLessThanOrEqual(ACTOR_ROLE_BUDGETS.creature_actor.maxBytes);
+
+  const publishedBytes = await readFile(path.join(ws, res.outputPath));
+  const intake = await assessGlbRuntimeIntakeAsync(publishedBytes, { budgetTier: "creature_actor" });
+  expect(intake.status).toBe("eligible-for-scene-review");
+  expect(intake.issues).toEqual([]);
+
+  // 2. Oversized (> 10 MiB) creature_actor is still rejected by the byte budget before publication.
+  const oversizedWebp = padStillWebpWithJunkChunk(base2kWebp, ACTOR_ROLE_BUDGETS.creature_actor.maxBytes + 64 * 1024);
+  await writeFile(path.join(ws, "art-source", "boss-oversized_raw.glb"), embedWebpTextureInGlb(base50kGlb, oversizedWebp));
+
+  await expect(
+    processActorGlbInWorkspace({
+      workspaceDir: ws,
+      inputRelPath: "art-source/boss-oversized_raw.glb",
+      outputRelPath: "assets/models/boss-oversized.glb",
+      actorId: "boss-oversized",
+      role: "creature_actor",
+      budgetTier: "creature_actor",
+      targetHeightMeters: 3.15,
+      autoRig: false,
+      preferWasm: true,
+      draco: true,
+      configuredBlenderPath: path.join(ws, "missing-blender-binary"),
+    }),
+  ).rejects.toThrow(/file byte budget/);
+  expect(await readdir(path.join(ws, "assets", "models"))).not.toContain("boss-oversized.glb");
+}, 30_000);
