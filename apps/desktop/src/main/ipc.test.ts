@@ -13,7 +13,7 @@ import { IPC_CHANNELS, WORKBENCH_ORIGIN } from "../shared/ipc-contract.js";
 import { DesktopAiRuntime } from "./ai-runtime.js";
 import { DesktopGodotService } from "./godot-service.js";
 import { MAX_COVER_PNG_OUTPUT_BYTES, processProjectCoverPng } from "./diagnostics.js";
-import { registerDesktopIpc } from "./ipc.js";
+import { MAX_MODEL3D_REFERENCE_IMAGE_BYTES, model3dRequestSchema, registerDesktopIpc } from "./ipc.js";
 import { RecentProjectsStore, listAllProjects } from "./recent-projects.js";
 import type { FrameSubscriptionNativeImage } from "./stage-capture.js";
 import type { StudioWorkerBridge } from "./worker-bridge.js";
@@ -2382,6 +2382,171 @@ it("wires Phase 2/3 Studio UX IPC channels with origin guard, Zod validation, an
         }),
       }),
     ).resolves.toMatchObject({ ok: true, method: "importShareFeedback" });
+  } finally {
+    controller.dispose();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+it("P0-3: validates model3dRequestSchema referenceImage strictly (allows image-to-3d, blocks unknown fields & traversal) and forwards resolved referenceImage over IPC", async () => {
+  const validPngBuf = encodePngRgba({ width: 2, height: 2, rgba: new Uint8Array(16).fill(220) });
+  const validPngBase64 = validPngBuf.toString("base64");
+  const validDataUrl = `data:image/png;base64,${validPngBase64}`;
+  const validSessionId = "33333333-3333-4333-8333-333333333333";
+  const baseReq = {
+    projectId: "proj-i23d",
+    projectSessionId: validSessionId,
+    idempotencyKey: "op-i23d-1",
+  };
+
+  // 1) Accepts valid image-to-3d with workspace relative path, object forms, and static raster dataUrl
+  expect(
+    model3dRequestSchema.safeParse({
+      ...baseReq,
+      mode: "image-to-3d",
+      referenceImage: "assets/concepts/hero.png",
+      prompt: "Astral hero",
+    }).success,
+  ).toBe(true);
+  expect(
+    model3dRequestSchema.safeParse({
+      ...baseReq,
+      mode: "image-to-3d",
+      referenceImage: { workspaceRelPath: "assets/concepts/hero.webp" },
+    }).success,
+  ).toBe(true);
+  expect(
+    model3dRequestSchema.safeParse({
+      ...baseReq,
+      mode: "image-to-3d",
+      referenceImage: validDataUrl,
+    }).success,
+  ).toBe(true);
+  expect(
+    model3dRequestSchema.safeParse({
+      ...baseReq,
+      mode: "image-to-3d",
+      referenceImage: { dataUrl: validDataUrl },
+    }).success,
+  ).toBe(true);
+  expect(
+    model3dRequestSchema.safeParse({
+      ...baseReq,
+      mode: "image-to-3d",
+      referenceImage: { dataBase64: validPngBase64, mediaType: "image/png" },
+    }).success,
+  ).toBe(true);
+
+  // 2) Rejects undeclared/unknown fields (.strict())
+  expect(
+    model3dRequestSchema.safeParse({
+      ...baseReq,
+      mode: "image-to-3d",
+      referenceImage: { workspaceRelPath: "assets/hero.png" },
+      injectedField: "nope",
+    }).success,
+  ).toBe(false);
+  expect(
+    model3dRequestSchema.safeParse({
+      ...baseReq,
+      mode: "image-to-3d",
+      referenceImage: { workspaceRelPath: "assets/hero.png", extra: true },
+    }).success,
+  ).toBe(false);
+
+  // 3) Rejects path traversal, absolute paths, non-image extensions, hidden dirs, disguised SVG, oversized payloads, and missing ref
+  for (const badRef of [
+    "../secret.png",
+    "assets/../../etc/passwd.png",
+    "/etc/passwd.png",
+    "assets\\..\\hero.png",
+    ".pressmake/cover.png",
+    "assets/notes.txt",
+    { workspaceRelPath: "../escape.png" },
+    { sourceFilePath: "/tmp/../etc/passwd" },
+    `data:image/svg+xml;base64,${Buffer.from("<svg/>").toString("base64")}`,
+    `data:image/png;base64,${Buffer.from("<svg><script>alert(1)</script></svg>").toString("base64")}`,
+    `data:image/png;base64,${"A".repeat(Math.ceil(((MAX_MODEL3D_REFERENCE_IMAGE_BYTES + 1024) * 4) / 3))}`,
+  ]) {
+    expect(
+      model3dRequestSchema.safeParse({
+        ...baseReq,
+        mode: "image-to-3d",
+        referenceImage: badRef,
+      }).success,
+    ).toBe(false);
+  }
+  expect(
+    model3dRequestSchema.safeParse({
+      ...baseReq,
+      mode: "image-to-3d",
+      prompt: "missing ref",
+    }).success,
+  ).toBe(false);
+
+  // 4) End-to-end IPC handler resolves workspace relative path and dataUrl into bytes + mediaType for aiRuntime.generateModel3d
+  const root = await mkdtemp(path.join(os.tmpdir(), "pressmake-ipc-i23d-"));
+  const workspaceDir = path.join(root, "proj");
+  await mkdir(path.join(workspaceDir, "assets"), { recursive: true });
+  await writeFile(path.join(workspaceDir, "assets", "hero-concept.png"), validPngBuf);
+
+  const frame = { url: WORKBENCH_ORIGIN + "/index.html" };
+  const sender = Object.assign(new EventEmitter(), { mainFrame: frame, isDestroyed: () => false });
+  const invoke = (channel: string, args?: unknown) => handlers.get(channel)!({ sender, senderFrame: frame }, args);
+  const generateModel3d = vi.fn(async () => ({
+    outcome: "pending" as const,
+    provider: "voxa3d",
+    model: "textured",
+    jobId: "job-i23d",
+  }));
+
+  const controller = registerDesktopIpc({
+    mainWindow: { webContents: sender, isDestroyed: () => false } as unknown as BrowserWindow,
+    worker: {
+      onEvent: () => () => {},
+      call: vi.fn(async (method: string) => {
+        if (method === "openProject") {
+          return {
+            project: { projectId: "proj-i23d", name: "I23D", engineId: "three-3d", skeletonId: "blank", createdAt: "2026-01-01" },
+            projectSessionId: validSessionId,
+            workspaceDir,
+            pointers: { previewRev: 1, casVersion: 1 },
+          };
+        }
+        return {};
+      }),
+    } as unknown as StudioWorkerBridge,
+    secretStore: new InMemorySecretStore(),
+    aiRuntime: {
+      generateModel3d,
+      subscribeMediaJobReady: () => () => {},
+    } as unknown as DesktopAiRuntime,
+    managedProjectsRoot: root,
+    isPackaged: false,
+  });
+
+  try {
+    await invoke(IPC_CHANNELS.openProject, { projectDir: workspaceDir });
+    await invoke(IPC_CHANNELS.generateModel3dAsset, {
+      ...baseReq,
+      mode: "image-to-3d",
+      referenceImage: { workspaceRelPath: "assets/hero-concept.png" },
+      prompt: "Stylized astral hero",
+      targetPolycount: 10000,
+    });
+    expect(generateModel3d).toHaveBeenCalledWith(
+      expect.objectContaining({
+        projectId: "proj-i23d",
+        idempotencyKey: "op-i23d-1",
+        mode: "image-to-3d",
+        targetPolycount: 10000,
+        referenceImage: {
+          dataBase64: validPngBase64,
+          mediaType: "image/png",
+        },
+      }),
+      expect.any(AbortSignal),
+    );
   } finally {
     controller.dispose();
     await rm(root, { recursive: true, force: true });

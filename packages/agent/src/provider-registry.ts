@@ -157,7 +157,7 @@ export const BUILTIN_PROVIDER_DEFINITIONS: readonly BuiltinProviderDefinition[] 
     llmModels: [],
     imageModels: [],
     speechModels: [],
-    model3dModels: ["textured", "mesh", "lowpoly_textured", "lowpoly"],
+    model3dModels: ["textured", "mesh", "lowpoly"],
   },
   {
     id: "tripo",
@@ -330,13 +330,30 @@ function uniqueModels(...lists: Array<readonly string[] | undefined>): string[] 
   return out;
 }
 
+const DEPRECATED_VOXA_3D_MODELS: Readonly<Record<string, string>> = {
+  lowpoly_textured: "textured",
+};
+
+export function normalizeVoxa3dModelId(modelId: string): string {
+  const trimmed = modelId.trim();
+  const mapped = DEPRECATED_VOXA_3D_MODELS[trimmed.toLowerCase()];
+  return mapped ?? trimmed;
+}
+
+function sanitizeModel3dModelsForProtocol(
+  models: readonly string[],
+  protocol?: Model3dAdapterProtocol,
+): string[] {
+  if (protocol !== "voxa-3d-mcp") return [...models];
+  return uniqueModels(models.map((m) => normalizeVoxa3dModelId(m)));
+}
+
 function formatBuiltinModelDisplayName(modelId: string): string {
   if (modelId === "codex-image") return "Codex 原生生图";
   if (modelId === "procedural-sfx") return "内置程序化音效";
   if (modelId === "procedural-bgm") return "内置程序化 BGM";
   if (modelId === "textured") return "PBR 材质 (textured)";
   if (modelId === "mesh") return "白模网格 (mesh)";
-  if (modelId === "lowpoly_textured") return "低面材质 (lowpoly_textured)";
   if (modelId === "lowpoly") return "低面白模 (lowpoly)";
   return modelId;
 }
@@ -348,8 +365,14 @@ function matchConfiguredModelOption(
   capability: ProviderCapability,
 ): CapabilityModelOption | null {
   if (!configured) return null;
+  const provider = providersById.get(configured.providerId);
+  const effectiveModelId =
+    capability === "model3d" &&
+    (provider?.model3dProtocol === "voxa-3d-mcp" || configured.providerId === "voxa3d")
+      ? normalizeVoxa3dModelId(configured.modelId)
+      : configured.modelId;
   const exact = available.find(
-    (opt) => opt.providerId === configured.providerId && opt.modelId === configured.modelId,
+    (opt) => opt.providerId === configured.providerId && opt.modelId === effectiveModelId,
   );
   if (exact) return exact;
 
@@ -358,11 +381,10 @@ function matchConfiguredModelOption(
   if (sameProviderOption) {
     return {
       ...sameProviderOption,
-      modelId: configured.modelId,
-      displayName: formatBuiltinModelDisplayName(configured.modelId),
+      modelId: effectiveModelId,
+      displayName: formatBuiltinModelDisplayName(effectiveModelId),
     };
   }
-  const provider = providersById.get(configured.providerId);
   if (provider && provider.connected && provider.enabled && provider.capabilities.includes(capability)) {
     const protocol =
       capability === "image"
@@ -380,8 +402,8 @@ function matchConfiguredModelOption(
       return {
         providerId: provider.id,
         providerName: provider.displayName,
-        modelId: configured.modelId,
-        displayName: formatBuiltinModelDisplayName(configured.modelId),
+        modelId: effectiveModelId,
+        displayName: formatBuiltinModelDisplayName(effectiveModelId),
         capability,
         protocol,
         ...(capability === "speech"
@@ -469,7 +491,10 @@ export function resolveMediaCapabilitiesStatus(params: {
     const speechModels = uniqueModels(def.speechModels, override?.speechModels);
     const sfxModels = uniqueModels(def.sfxModels, override?.sfxModels);
     const musicModels = uniqueModels(def.musicModels, override?.musicModels);
-    const model3dModels = uniqueModels(def.model3dModels, override?.model3dModels);
+    const model3dModels = sanitizeModel3dModelsForProtocol(
+      uniqueModels(def.model3dModels, override?.model3dModels),
+      def.model3dProtocol,
+    );
     const defaultSpeechVoice = override?.defaultSpeechVoice?.trim() || def.defaultSpeechVoice;
 
     const entry: ProviderCatalogEntry = {
@@ -633,14 +658,16 @@ export function resolveMediaCapabilitiesStatus(params: {
           : ["music_v2_5"]
         : rawMusicModels;
     const rawModel3dModels = uniqueModels(custom.model3dModels);
-    const model3dModels =
+    const model3dModels = sanitizeModel3dModelsForProtocol(
       custom.capabilities.includes("model3d") && rawModel3dModels.length === 0
         ? model3dProtocol === "voxa-3d-mcp"
           ? ["textured"]
           : model3dProtocol === "meshy-3d"
             ? ["meshy-6"]
             : ["v3.0-20250812"]
-        : rawModel3dModels;
+        : rawModel3dModels,
+      model3dProtocol,
+    );
     const defaultSpeechVoice =
       custom.defaultSpeechVoice?.trim() ||
       (speechProtocol === "gemini-tts"

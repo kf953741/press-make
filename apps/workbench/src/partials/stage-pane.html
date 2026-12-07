@@ -672,13 +672,59 @@
 
             <!-- AI High-Detail 3D -->
             <div id="assets-ai-3d-section">
-              <div class="studio3d-prompt-bar" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
-                <input id="ai-3d-prompt-input" class="text-field studio3d-prompt-input" style="flex:1;min-width:160px;" type="text" aria-describedby="ai-3d-prompt-limit" placeholder="描述你想生成的 3D 模型，例如：Q 版胖胖熊、木质宝箱…" />
-                <select id="ai-3d-model-select" class="text-field studio3d-model-select" aria-label="模型样式" style="width:auto;max-width:190px;">
-                  <option value="">带贴图（未配置服务）</option>
-                </select>
-                <button class="primary-btn studio3d-gen-btn" id="btn-ai-3d-generate" type="button">生成 3D</button>
+              <div class="studio3d-slot-context hidden" id="ai-3d-slot-context" role="status">
+                <span class="studio3d-slot-context-text" id="ai-3d-slot-context-text"></span>
+                <button class="quiet-btn studio3d-slot-context-clear" id="btn-ai-3d-slot-context-clear" type="button">取消关联</button>
               </div>
+
+              <div class="studio3d-ref-bar" id="ai-3d-ref-bar">
+                <div class="studio3d-ref-empty" id="ai-3d-ref-empty">
+                  <span class="studio3d-ref-label">选一张参考图生成 3D（可选）</span>
+                  <div class="studio3d-ref-actions">
+                    <button class="studio3d-ref-trigger" id="btn-ai-3d-ref-project" type="button">从项目选图</button>
+                    <button class="studio3d-ref-trigger" id="btn-ai-3d-ref-local" type="button">本地选图</button>
+                  </div>
+                </div>
+                <div class="studio3d-ref-selected hidden" id="ai-3d-ref-selected">
+                  <img class="studio3d-ref-thumb" id="ai-3d-ref-thumb" alt="已选 3D 参考图" />
+                  <div class="studio3d-ref-meta">
+                    <span class="studio3d-ref-name" id="ai-3d-ref-name"></span>
+                    <span class="studio3d-ref-mode-tag" id="ai-3d-ref-mode-tag">用参考图生成 3D</span>
+                  </div>
+                  <button class="studio3d-ref-clear" id="btn-ai-3d-ref-clear" type="button" aria-label="清除参考图">清除</button>
+                </div>
+                <div class="studio3d-ref-picker hidden" id="ai-3d-ref-picker" role="region" aria-label="选择项目 2D 参考图">
+                  <div class="studio3d-ref-picker-head">
+                    <span>选择项目内已有图片作为 3D 参考</span>
+                    <button class="quiet-btn studio3d-ref-picker-close" id="btn-ai-3d-ref-picker-close" type="button">收起</button>
+                  </div>
+                  <div class="studio3d-ref-picker-grid" id="ai-3d-ref-picker-grid"></div>
+                </div>
+                <input id="ai-3d-ref-file-input" class="hidden" type="file" accept="image/png,image/jpeg,image/webp" />
+              </div>
+
+              <div class="studio3d-prompt-bar">
+                <textarea
+                  id="ai-3d-prompt-input"
+                  class="text-field studio3d-prompt-input studio3d-prompt-textarea"
+                  rows="2"
+                  aria-describedby="ai-3d-prompt-limit"
+                  placeholder="描述你想生成的 3D 模型（外观、服装、武器、配色等，支持多行，Shift+Enter 换行）…"
+                ></textarea>
+                <div class="studio3d-prompt-controls">
+                  <select id="ai-3d-model-select" class="text-field studio3d-model-select" aria-label="模型样式">
+                    <option value="">带贴图（未配置服务）</option>
+                  </select>
+                  <button class="primary-btn studio3d-gen-btn" id="btn-ai-3d-generate" type="button">生成 3D</button>
+                </div>
+              </div>
+
+              <div class="studio3d-preset-chips" id="ai-3d-preset-chips" role="group" aria-label="常用 3D 生成偏好">
+                <button type="button" class="studio3d-preset-chip is-active" data-ai3d-preset="no-base" aria-pressed="true">不要底座</button>
+                <button type="button" class="studio3d-preset-chip" data-ai3d-preset="natural-pose" aria-pressed="false">自然站姿</button>
+                <button type="button" class="studio3d-preset-chip is-active" data-ai3d-preset="game-poly" aria-pressed="true">游戏流畅面数</button>
+              </div>
+
               <details class="adv-details studio3d-dock-options" id="studio3d-dock-options" style="margin-top:8px;">
                 <summary>更多参数</summary>
                 <div class="studio3d-dock-options-body" style="padding-top:8px;">
@@ -692,11 +738,11 @@
                       </select>
                     </label>
                     <label class="field-label">
-                      <span>面数预算</span>
+                      <span>模型精细度</span>
                       <select id="ai-3d-poly-select" class="text-field">
-                        <option value="5000">道具低模（~5,000 面）</option>
-                        <option value="10000" selected>均衡主角（~10,000 面）</option>
-                        <option value="18000">精细模型（~18,000 面）</option>
+                        <option value="5000">轻量（适合道具装饰，体积最小）</option>
+                        <option value="10000" selected>标准（推荐，流畅省体积）</option>
+                        <option value="18000">精细（适合特写展示，体积较大）</option>
                       </select>
                     </label>
                     <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;align-self:end;padding-bottom:2px;">
@@ -705,7 +751,7 @@
                     </div>
                   </div>
                   <div class="tts-actions-row" style="margin-top:6px;">
-                    <span class="agent-muted" id="ai-3d-status-hint">输入描述即可生成 3D 模型，生成后可直接预览并用到游戏里</span>
+                    <span class="agent-muted" id="ai-3d-status-hint">输入描述或选择参考图即可生成 3D 模型，生成后可直接预览并用到游戏里</span>
                   </div>
                   <div class="secret-row" data-dev-only="true" style="margin-top:6px;">
                     <label for="ai-3d-operation-id">任务 ID</label>

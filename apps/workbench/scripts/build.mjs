@@ -23,6 +23,7 @@ const staticFiles = [
   "rail-templates-craft/rail-templates-craft.css",
   "creator-craft/creator-craft.css",
   "slot-adoption/slot-adoption.css",
+  "workshop/workshop-3d.css",
 ];
 const bundleOutputs = ["app.js", "glb-webgl.js"];
 

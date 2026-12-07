@@ -1,6 +1,7 @@
 import { mkdir } from "node:fs/promises";
 import path from "node:path";
 import {
+  DEFAULT_VOXA_EXPORT_POLYCOUNT,
   DEFAULT_VOXA_MODEL,
   ElevenLabsPreExecutionError,
   MediaGenerationHttpError,
@@ -15,14 +16,17 @@ import {
   generateSpeechViaProtocol,
   isLoopbackBaseUrl,
   matchesModel3dResumeEndpoint,
+  normalizeVoxa3dModelId,
   redactMediaProviderText,
   redactSecrets,
   resolveMediaCapabilitiesStatus,
+  resolveVoxa3dFriendlyStatus,
   resumeModel3dWithJournal,
   type BackgroundMediaJobSnapshot,
   type HostToolSurface,
   type MediaJobSettledClassification,
   type Model3dProviderConfig,
+  type Voxa3dTaskPhase,
 } from "@pressmake/agent";
 import {
   assertNoSymlinkPath,
@@ -107,7 +111,48 @@ function isConfirmedNotExecutedMediaError(err: unknown): boolean {
 }
 
 export class DesktopMediaExecutor {
+  private readonly model3dStageByJobId = new Map<string, { phase: Voxa3dTaskPhase; stageMessage: string }>();
+
   constructor(private readonly host: MediaExecutionHost) {}
+
+  private buildModel3dPending(snapshot: BackgroundMediaJobSnapshot): Model3dGenerationOutcome {
+    const base = makeModel3dPending(snapshot);
+    const liveStage = this.model3dStageByJobId.get(snapshot.jobId);
+    if (liveStage) {
+      return Object.assign({}, base, liveStage) as Model3dGenerationOutcome;
+    }
+    try {
+      const job = this.host.getOrOpenMediaJobJournal().getJob(snapshot.jobId);
+      const hasExportStarted = Boolean(job?.checkpoint?.voxaExportId || job?.checkpoint?.voxaExportStarted);
+      const inferred = resolveVoxa3dFriendlyStatus({
+        status: job?.status === "queued" ? "queued" : snapshot.providerJobId ? "running" : "pending",
+        hasExportStarted,
+        ...(snapshot.progressPct !== undefined ? { progressPct: snapshot.progressPct } : {}),
+      });
+      return Object.assign({}, base, {
+        phase: inferred.phase,
+        stageMessage: inferred.hint,
+      }) as Model3dGenerationOutcome;
+    } catch {
+      return base;
+    }
+  }
+
+  private recordModel3dStageFromPoll(
+    job: MediaJobRecord,
+    poll: { status: string; progressPct?: number | undefined; warning?: string | undefined },
+  ): void {
+    const friendly = resolveVoxa3dFriendlyStatus({
+      status: poll.status,
+      ...(poll.progressPct !== undefined ? { progressPct: poll.progressPct } : {}),
+      ...(poll.warning !== undefined ? { warning: poll.warning } : {}),
+      hasExportStarted: Boolean(job.checkpoint?.voxaExportId || job.checkpoint?.voxaExportStarted),
+    });
+    this.model3dStageByJobId.set(job.jobId, {
+      phase: friendly.phase,
+      stageMessage: friendly.hint,
+    });
+  }
 
   private async persistMediaArtifact({
     job, bytes, mediaType, contentHash,
@@ -406,13 +451,21 @@ export class DesktopMediaExecutor {
           : provider.model3dProtocol === "meshy-3d"
             ? "meshy-6"
             : "v3.0-20250812";
-      return { provider, modelId: cleanModelId || provider.model3dModels[0] || fallbackModel };
+      const normalizedModel =
+        cleanModelId && provider.model3dProtocol === "voxa-3d-mcp"
+          ? normalizeVoxa3dModelId(cleanModelId)
+          : cleanModelId;
+      return { provider, modelId: normalizedModel || provider.model3dModels[0] || fallbackModel };
     }
     const def = caps.resolvedDefaults.model3d ?? caps.availableModels.model3d[0];
     if (def) {
       const provider = providersById.get(def.providerId);
       if (provider && provider.model3dProtocol) {
-        return { provider, modelId: cleanModelId || def.modelId };
+        const normalizedModel =
+          cleanModelId && provider.model3dProtocol === "voxa-3d-mcp"
+            ? normalizeVoxa3dModelId(cleanModelId)
+            : cleanModelId;
+        return { provider, modelId: normalizedModel || def.modelId };
       }
     }
     throw new Error("尚未连接支持 3D 生成的服务商：请先在「设置 → 服务商」配置 Voxa 3D (MCP)、Tripo 3D 或 Meshy API Key。");
@@ -1203,6 +1256,9 @@ export class DesktopMediaExecutor {
         const config = await this.model3dProviderConfig(provider, modelId);
         if (!config) throw new Error(`服务商「${provider.displayName}」尚未保存 API Key。`);
         const idempotencyKey = MediaOperationIdSchema.parse(params.idempotencyKey);
+        const effectiveTargetPolycount =
+          params.targetPolycount ??
+          (provider.model3dProtocol === "voxa-3d-mcp" ? DEFAULT_VOXA_EXPORT_POLYCOUNT : undefined);
         const request = Model3dGenerationRequestSchema.parse({
           idempotencyKey,
           providerAccountId: provider.id,
@@ -1217,7 +1273,7 @@ export class DesktopMediaExecutor {
               role: "concept-mockup" as const,
             },
           } : {}),
-          ...(params.targetPolycount !== undefined ? { targetPolycount: params.targetPolycount } : {}),
+          ...(effectiveTargetPolycount !== undefined ? { targetPolycount: effectiveTargetPolycount } : {}),
           texture: params.texture ?? true,
           pbr: params.pbr ?? true,
           rig: params.rig ?? false,
@@ -1239,7 +1295,7 @@ export class DesktopMediaExecutor {
             const attached = await this.host.backgroundMediaJobs.attachIfActive<Model3dGenerationOutcome>(claimed.claim.job.jobId, {
               waitBudgetMs: opts.waitBudgetMs,
               waitSignal: signal,
-              makePending: makeModel3dPending,
+              makePending: (snapshot) => this.buildModel3dPending(snapshot),
             });
             if (attached.found) return attached.result;
             claimed = { ...claimed, claim: artifactOpts.journal.resumeJob(claimed.claim.job.jobId) };
@@ -1273,13 +1329,20 @@ export class DesktopMediaExecutor {
           ...(opts?.noticeScope ? { noticeScope: opts.noticeScope } : {}),
           ...(opts?.waitBudgetMs !== undefined ? { waitBudgetMs: opts.waitBudgetMs } : {}),
           waitSignal: signal,
-          start: async ({ signal: jobSignal, update }) => (await execute(jobSignal, ({ job: progressJob, poll }) => {
-            update({
-              ...(progressJob.providerJobId ? { providerJobId: progressJob.providerJobId } : {}),
-              ...(poll.progressPct !== undefined ? { progressPct: poll.progressPct } : {}),
-            });
-          })).outcome,
-          makePending: makeModel3dPending,
+          start: async ({ signal: jobSignal, update }) => {
+            try {
+              return (await execute(jobSignal, ({ job: progressJob, poll }) => {
+                this.recordModel3dStageFromPoll(progressJob, poll);
+                update({
+                  ...(progressJob.providerJobId ? { providerJobId: progressJob.providerJobId } : {}),
+                  ...(poll.progressPct !== undefined ? { progressPct: poll.progressPct } : {}),
+                });
+              })).outcome;
+            } finally {
+              this.model3dStageByJobId.delete(job.jobId);
+            }
+          },
+          makePending: (snapshot) => this.buildModel3dPending(snapshot),
           classifyOutcome: classifyMediaOutcome,
         });
       },
@@ -1388,7 +1451,7 @@ export class DesktopMediaExecutor {
         const attached = await this.host.backgroundMediaJobs.attachIfActive<Model3dGenerationOutcome>(job.jobId, {
           ...(opts?.waitBudgetMs !== undefined ? { waitBudgetMs: opts.waitBudgetMs } : {}),
           waitSignal: signal,
-          makePending: makeModel3dPending,
+          makePending: (snapshot) => this.buildModel3dPending(snapshot),
         });
         if (attached.found) {
           return { kind: "model3d", operationId: normalizedOperationId, result: attached.result, collectionOptions: collectionOptions() };
@@ -1425,13 +1488,20 @@ export class DesktopMediaExecutor {
             ...(opts?.noticeScope ? { noticeScope: opts.noticeScope } : {}),
             ...(opts?.waitBudgetMs !== undefined ? { waitBudgetMs: opts.waitBudgetMs } : {}),
             waitSignal: signal,
-            start: async ({ signal: jobSignal, update }) => (await execute(jobSignal, ({ job: progressJob, poll }) => {
-              update({
-                ...(progressJob.providerJobId ? { providerJobId: progressJob.providerJobId } : {}),
-                ...(poll.progressPct !== undefined ? { progressPct: poll.progressPct } : {}),
-              });
-            })).outcome,
-            makePending: makeModel3dPending,
+            start: async ({ signal: jobSignal, update }) => {
+              try {
+                return (await execute(jobSignal, ({ job: progressJob, poll }) => {
+                  this.recordModel3dStageFromPoll(progressJob, poll);
+                  update({
+                    ...(progressJob.providerJobId ? { providerJobId: progressJob.providerJobId } : {}),
+                    ...(poll.progressPct !== undefined ? { progressPct: poll.progressPct } : {}),
+                  });
+                })).outcome;
+              } finally {
+                this.model3dStageByJobId.delete(latest.jobId);
+              }
+            },
+            makePending: (snapshot) => this.buildModel3dPending(snapshot),
             classifyOutcome: classifyMediaOutcome,
           });
           return { kind: "model3d", operationId: normalizedOperationId, result, collectionOptions: collectionOptions() };

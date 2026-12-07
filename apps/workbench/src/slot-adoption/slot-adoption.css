@@ -421,6 +421,129 @@
   gap: 8px;
 }
 
+.pm-slot-source-actions.is-model3d-stack {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 7px;
+}
+
+.pm-slot-source-actions.is-model3d-stack .pm-slot-btn-primary,
+.pm-slot-source-actions.is-model3d-stack .pm-slot-btn-tonal {
+  width: 100%;
+  flex: none;
+}
+
+/* Apple Craft 3D Model Summary Card (Replaces raw "GLB" placeholder) */
+.pm-slot-model3d-card {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  min-width: 0;
+}
+
+.pm-slot-model3d-visual {
+  width: 64px;
+  height: 64px;
+  border-radius: 10px;
+  overflow: hidden;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: linear-gradient(145deg, rgba(255, 255, 255, 0.08), rgba(255, 255, 255, 0.02));
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.09);
+}
+
+.pm-slot-model3d-thumb {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.pm-slot-model3d-emblem {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  color: rgba(255, 255, 255, 0.78);
+}
+
+.pm-slot-model3d-emblem.is-compact {
+  padding: 6px;
+}
+
+.pm-slot-model3d-emblem-label {
+  font-size: 10.5px;
+  font-weight: 520;
+  color: rgba(255, 255, 255, 0.68);
+  text-align: center;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pm-slot-art-frame.is-model3d {
+  background-image: linear-gradient(145deg, rgba(255, 255, 255, 0.06), rgba(255, 255, 255, 0.015));
+}
+
+.pm-slot-model3d-info {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  flex: 1;
+}
+
+.pm-slot-model3d-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.pm-slot-model3d-name {
+  font-size: 12.5px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: rgba(255, 255, 255, 0.94);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pm-slot-model3d-source-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 1.5px 6px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.09);
+  color: rgba(255, 255, 255, 0.80);
+  font-size: 10px;
+  font-weight: 540;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.pm-slot-model3d-meta {
+  font-size: 11px;
+  color: rgba(255, 255, 255, 0.64);
+  font-variant-numeric: tabular-nums;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pm-slot-model3d-file {
+  font-size: 10.5px;
+  color: rgba(255, 255, 255, 0.40);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .pm-slot-btn-primary {
   flex: 1;
   height: 32px;
@@ -664,6 +787,43 @@
 :root[data-theme="light"] .pm-slot-art-frame {
   background-color: #ecece8;
   box-shadow: inset 0 0 0 1px rgba(15, 20, 28, 0.08);
+}
+
+[data-theme="light"] .pm-slot-model3d-visual,
+:root[data-theme="light"] .pm-slot-model3d-visual {
+  background: linear-gradient(145deg, rgba(15, 20, 28, 0.06), rgba(15, 20, 28, 0.02));
+  box-shadow: inset 0 0 0 1px rgba(15, 20, 28, 0.09);
+}
+
+[data-theme="light"] .pm-slot-model3d-emblem,
+:root[data-theme="light"] .pm-slot-model3d-emblem {
+  color: rgba(22, 22, 24, 0.72);
+}
+
+[data-theme="light"] .pm-slot-model3d-emblem-label,
+:root[data-theme="light"] .pm-slot-model3d-emblem-label {
+  color: rgba(22, 22, 24, 0.64);
+}
+
+[data-theme="light"] .pm-slot-model3d-name,
+:root[data-theme="light"] .pm-slot-model3d-name {
+  color: rgba(22, 22, 24, 0.94);
+}
+
+[data-theme="light"] .pm-slot-model3d-source-tag,
+:root[data-theme="light"] .pm-slot-model3d-source-tag {
+  background: rgba(15, 20, 28, 0.075);
+  color: rgba(22, 22, 24, 0.78);
+}
+
+[data-theme="light"] .pm-slot-model3d-meta,
+:root[data-theme="light"] .pm-slot-model3d-meta {
+  color: rgba(22, 22, 24, 0.62);
+}
+
+[data-theme="light"] .pm-slot-model3d-file,
+:root[data-theme="light"] .pm-slot-model3d-file {
+  color: rgba(22, 22, 24, 0.42);
 }
 
 [data-theme="light"] .pm-slot-art-caption,

@@ -1,0 +1,476 @@
+import { readFile } from "node:fs/promises";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  AI3D_PROMPT_PRESET_CHIPS,
+  DEFAULT_AI3D_PRESET_IDS,
+  autoGrowAi3dTextarea,
+  buildAi3dGeneratePayload,
+  composeAi3dPrompt,
+  createMediaTasksAndAiGenController,
+  formatModel3dPendingTaskTitle,
+} from "./media-tasks-and-ai-gen.js";
+import { mediaOperationStatus, type AssetsWorkshopContext, type AssetsWorkshopLocalState } from "./types.js";
+
+const VALID_PNG_DATA_URL =
+  "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+
+class FakeClassList {
+  private readonly set = new Set<string>();
+  add(...tokens: string[]): void {
+    for (const t of tokens) if (t) this.set.add(t);
+  }
+  remove(...tokens: string[]): void {
+    for (const t of tokens) this.set.delete(t);
+  }
+  toggle(token: string, force?: boolean): boolean {
+    if (force === undefined) {
+      if (this.set.has(token)) {
+        this.set.delete(token);
+        return false;
+      }
+      this.set.add(token);
+      return true;
+    }
+    if (force) this.set.add(token);
+    else this.set.delete(token);
+    return force;
+  }
+  contains(token: string): boolean {
+    return this.set.has(token);
+  }
+}
+
+class FakeElement {
+  readonly tagName: string;
+  id = "";
+  className = "";
+  readonly classList = new FakeClassList();
+  readonly dataset: Record<string, string> = {};
+  readonly style: Record<string, string> = {};
+  readonly attributes = new Map<string, string>();
+  readonly children: FakeElement[] = [];
+  readonly listeners = new Map<string, Array<(ev: unknown) => void>>();
+  parentElement: FakeElement | null = null;
+  textContent = "";
+  value = "";
+  checked = false;
+  disabled = false;
+  hidden = false;
+  title = "";
+  src = "";
+  alt = "";
+  type = "";
+  scrollHeight = 52;
+  options: Array<{ value: string }> = [{ value: "" }];
+  isConnected = true;
+
+  constructor(tagName: string, id = "") {
+    this.tagName = tagName.toUpperCase();
+    this.id = id;
+  }
+
+  setAttribute(name: string, value: string): void {
+    this.attributes.set(name, value);
+    if (name === "id") this.id = value;
+  }
+
+  getAttribute(name: string): string | null {
+    return this.attributes.get(name) ?? null;
+  }
+
+  removeAttribute(name: string): void {
+    this.attributes.delete(name);
+    if (name === "src") this.src = "";
+  }
+
+  appendChild<T extends FakeElement>(child: T): T {
+    child.parentElement = this;
+    this.children.push(child);
+    return child;
+  }
+
+  append(...nodes: FakeElement[]): void {
+    for (const n of nodes) this.appendChild(n);
+  }
+
+  replaceChildren(...nodes: FakeElement[]): void {
+    for (const c of this.children) c.parentElement = null;
+    this.children.length = 0;
+    this.append(...nodes);
+  }
+
+  addEventListener(type: string, cb: (ev: unknown) => void): void {
+    const arr = this.listeners.get(type) ?? [];
+    arr.push(cb);
+    this.listeners.set(type, arr);
+  }
+
+  click(): void {
+    for (const cb of this.listeners.get("click") ?? []) cb({ target: this });
+  }
+
+  focus(): void {}
+
+  querySelectorAll<T = FakeElement>(selector: string): T[] {
+    const out: FakeElement[] = [];
+    const match = (el: FakeElement): boolean => {
+      if (selector === "[data-ai3d-preset]") return typeof el.dataset.ai3dPreset === "string";
+      if (selector === "[data-assets-cat]") return typeof el.dataset.assetsCat === "string";
+      if (selector.startsWith(".")) return el.className.split(/\s+/).includes(selector.slice(1));
+      return false;
+    };
+    const walk = (node: FakeElement) => {
+      for (const child of node.children) {
+        if (match(child)) out.push(child);
+        walk(child);
+      }
+    };
+    walk(this);
+    return out as unknown as T[];
+  }
+
+  querySelector<T = FakeElement>(selector: string): T | null {
+    return this.querySelectorAll<T>(selector)[0] ?? null;
+  }
+}
+
+const origDocument = globalThis.document;
+const origWindow = globalThis.window;
+
+afterEach(() => {
+  if (origDocument === undefined) {
+    // @ts-expect-error restore node global
+    delete globalThis.document;
+  } else {
+    globalThis.document = origDocument;
+  }
+  if (origWindow === undefined) {
+    // @ts-expect-error restore node global
+    delete globalThis.window;
+  } else {
+    globalThis.window = origWindow;
+  }
+});
+
+describe("P0-3, P1-6 & P2-10: Workshop 3D Reference Image, Auto-Grow Textarea, Preset Chips & Friendly Status", () => {
+  it("P2-10: composes preset chips cleanly without mutating user text and omits unchecked presets", () => {
+    expect(AI3D_PROMPT_PRESET_CHIPS.map((c) => c.label)).toEqual(["不要底座", "自然站姿", "游戏流畅面数"]);
+    expect(DEFAULT_AI3D_PRESET_IDS).toEqual(["no-base", "game-poly"]);
+
+    const basePrompt = "银蓝铠甲的东方剑客，手持星辰大剑";
+    const withDefaults = composeAi3dPrompt(basePrompt, DEFAULT_AI3D_PRESET_IDS);
+    expect(withDefaults).toContain(basePrompt);
+    expect(withDefaults).toContain("no base");
+    expect(withDefaults).toContain("game-ready");
+    expect(withDefaults).not.toContain("A-pose");
+
+    const withAll = composeAi3dPrompt(basePrompt, ["no-base", "natural-pose", "game-poly"]);
+    expect(withAll).toContain("no base");
+    expect(withAll).toContain("A-pose");
+    expect(withAll).toContain("game-ready");
+
+    const withNone = composeAi3dPrompt(basePrompt, []);
+    expect(withNone).toBe(basePrompt);
+  });
+
+  it("P0-3 & P2-10: buildAi3dGeneratePayload switches to image-to-3d when referenceImage is selected and text-to-3d when cleared", () => {
+    const withWorkspaceRef = buildAi3dGeneratePayload({
+      projectId: "proj-1",
+      projectSessionId: "11111111-1111-4111-8111-111111111111",
+      idempotencyKey: "op-ref-ws",
+      rawPrompt: "星刃剑豪",
+      activePresets: ["no-base", "game-poly"],
+      referenceImage: {
+        source: "workspace",
+        label: "剑豪概念图",
+        workspaceRelPath: "assets/hero-concept.png",
+        previewUrl: VALID_PNG_DATA_URL,
+      },
+      assetProfile: "static",
+      targetPolycount: 10000,
+      pbr: true,
+    });
+    expect(withWorkspaceRef.mode).toBe("image-to-3d");
+    expect(withWorkspaceRef.referenceImage).toEqual({ workspaceRelPath: "assets/hero-concept.png" });
+    expect(withWorkspaceRef.prompt).toContain("星刃剑豪");
+    expect(withWorkspaceRef.prompt).toContain("no base");
+    expect(withWorkspaceRef.targetPolycount).toBe(10000);
+
+    const withLocalRef = buildAi3dGeneratePayload({
+      projectId: "proj-1",
+      projectSessionId: "11111111-1111-4111-8111-111111111111",
+      idempotencyKey: "op-ref-local",
+      rawPrompt: "",
+      activePresets: ["no-base"],
+      referenceImage: {
+        source: "local",
+        label: "valkyrie.png",
+        dataUrl: VALID_PNG_DATA_URL,
+        previewUrl: VALID_PNG_DATA_URL,
+      },
+      assetProfile: "static",
+      pbr: true,
+    });
+    expect(withLocalRef.mode).toBe("image-to-3d");
+    expect(withLocalRef.referenceImage).toEqual({ dataUrl: VALID_PNG_DATA_URL });
+    expect(withLocalRef.prompt).toContain("valkyrie.png");
+
+    const textOnly = buildAi3dGeneratePayload({
+      projectId: "proj-1",
+      projectSessionId: "11111111-1111-4111-8111-111111111111",
+      idempotencyKey: "op-text",
+      rawPrompt: "木质宝箱",
+      activePresets: [],
+      referenceImage: null,
+      assetProfile: "static",
+      pbr: true,
+    });
+    expect(textOnly.mode).toBe("text-to-3d");
+    expect("referenceImage" in textOnly).toBe(false);
+    expect(textOnly.prompt).toBe("木质宝箱");
+  });
+
+  it("P0-3 & P2-10: controller submits mode=image-to-3d + referenceImage, applies preset chips without polluting visible textarea, and auto-grows textarea", async () => {
+    const byId = new Map<string, FakeElement>();
+    const reg = (tag: string, id: string) => {
+      const el = new FakeElement(tag, id);
+      byId.set(id, el);
+      return el;
+    };
+
+    const promptTextarea = reg("textarea", "ai-3d-prompt-input");
+    promptTextarea.scrollHeight = 84;
+    const presetGroup = reg("div", "ai-3d-preset-chips");
+    for (const chip of AI3D_PROMPT_PRESET_CHIPS) {
+      const btn = new FakeElement("button");
+      btn.dataset.ai3dPreset = chip.id;
+      presetGroup.appendChild(btn);
+    }
+    const refEmpty = reg("div", "ai-3d-ref-empty");
+    const refSelected = reg("div", "ai-3d-ref-selected");
+    refSelected.classList.add("hidden");
+    const refThumb = reg("img", "ai-3d-ref-thumb");
+    const refName = reg("span", "ai-3d-ref-name");
+    const refModeTag = reg("span", "ai-3d-ref-mode-tag");
+    const refPicker = reg("div", "ai-3d-ref-picker");
+    refPicker.classList.add("hidden");
+    reg("div", "ai-3d-ref-picker-grid");
+    reg("button", "btn-ai-3d-ref-project");
+    reg("button", "btn-ai-3d-ref-local");
+    reg("button", "btn-ai-3d-ref-clear");
+    reg("button", "btn-ai-3d-ref-picker-close");
+    reg("input", "ai-3d-ref-file-input");
+    reg("div", "ai-3d-slot-context");
+    reg("span", "ai-3d-slot-context-text");
+    reg("button", "btn-ai-3d-slot-context-clear");
+    reg("div", "studio3d-task-strip");
+    reg("div", "ai-audio-task-strip");
+
+    const storageMap = new Map<string, string>();
+    const fakeDocument = {
+      getElementById: (id: string) => byId.get(id) ?? null,
+      createElement: (tag: string) => new FakeElement(tag),
+      querySelector: () => null,
+    };
+    const fakeWindow = {
+      localStorage: {
+        getItem: (k: string) => storageMap.get(k) ?? null,
+        setItem: (k: string, v: string) => {
+          storageMap.set(k, v);
+        },
+        removeItem: (k: string) => {
+          storageMap.delete(k);
+        },
+      },
+      addEventListener: () => {},
+    };
+    globalThis.document = fakeDocument as unknown as Document;
+    globalThis.window = fakeWindow as unknown as Window & typeof globalThis;
+
+    const generateModel3dAsset = vi.fn(async () => ({
+      outcome: "pending" as const,
+      provider: "voxa3d",
+      model: "textured",
+      jobId: "job-ui-1",
+      phase: "queued" as const,
+      stageMessage: "排队等待空位，请稍候",
+    }));
+
+    const modelSelect = new FakeElement("select");
+    const polySelect = new FakeElement("select");
+    polySelect.value = "10000";
+    const pbrCheck = new FakeElement("input");
+    pbrCheck.checked = true;
+    const profileSelect = new FakeElement("select");
+    profileSelect.value = "static";
+    const promptLimit = new FakeElement("span");
+    const statusHint = new FakeElement("span");
+    const opInput = new FakeElement("input");
+    const genBtn = new FakeElement("button");
+    const resumeBtn = new FakeElement("button");
+
+    const context = {
+      dom: {
+        ai3dPromptInput: promptTextarea,
+        ai3dModelSelect: modelSelect,
+        ai3dPolySelect: polySelect,
+        ai3dPbrCheck: pbrCheck,
+        ai3dProfileSelect: profileSelect,
+        ai3dPromptLimit: promptLimit,
+        ai3dStatusHint: statusHint,
+        ai3dOperationId: opInput,
+        btnAi3dGenerate: genBtn,
+        btnAi3dResume: resumeBtn,
+        aiAudioOperationId: new FakeElement("input"),
+        aiAudioStatusHint: new FakeElement("span"),
+        aiAudioKindSelect: new FakeElement("select"),
+        aiAudioDurationInput: new FakeElement("input"),
+        aiAudioLoopCheck: new FakeElement("input"),
+        aiAudioPromptInput: new FakeElement("input"),
+        btnAiAudioGenerate: new FakeElement("button"),
+        btnAiAudioResume: new FakeElement("button"),
+        aiAudioPreviewBox: new FakeElement("div"),
+        aiAudioPreviewAudio: new FakeElement("audio"),
+        aiAudioPreviewMeta: new FakeElement("div"),
+        assetSlotGrid: new FakeElement("div"),
+        assetsCatPills: new FakeElement("div"),
+      },
+      desktop: { generateModel3dAsset },
+      shell: { showToast: vi.fn(), isAnyWriteRunning: () => false, updateStatusChrome: () => {}, isSyncPendingSnapshot: () => false },
+      state: {
+        project: {
+          snapshot: {
+            project: { projectId: "proj-ui", name: "MOBA" },
+            projectSessionId: "44444444-4444-4444-8444-444444444444",
+            pointers: { previewRev: 1, casVersion: 1 },
+            assetsManifest: { slots: [] },
+          },
+          projectSwitching: false,
+        },
+        turn: { isMutatingTurn: false, activeTurnToken: null, activeTurnPhase: null },
+      },
+      settings: {
+        getEffectiveMediaCapabilities: () => ({
+          model3dAvailable: true,
+          availableModels: {
+            model3d: [{ providerId: "voxa3d", modelId: "textured", protocol: "voxa-3d-mcp", displayName: "PBR" }],
+          },
+          resolvedDefaults: {
+            model3d: { providerId: "voxa3d", modelId: "textured", protocol: "voxa-3d-mcp", displayName: "PBR" },
+          },
+        }),
+        openAiSettingsModal: vi.fn(),
+      },
+    } as unknown as AssetsWorkshopContext;
+
+    const localState = {
+      ai3dBusy: false,
+      aiAudioBusy: false,
+      ai3dModelOverride: "",
+      ai3dLastPreview: null,
+      aiAudioLastPreview: null,
+      collectedMediaOperations: new Set<string>(),
+      mediaNotices: new Map(),
+      workspaceImages: [],
+      mediaPreviewCache: new Map(),
+      assetsCategory: "model3d",
+      studio3dMode: "ai",
+      requestSeq: { audio: 0, model3d: 0, blender: 0, librarySearch: 0, libraryUse: 0, libraryImport: 0 },
+    } as unknown as AssetsWorkshopLocalState;
+
+    const ctrl = createMediaTasksAndAiGenController(context, localState, {
+      loadModelIntoInlineViewport: vi.fn(),
+      loadAudioIntoWaveformStage: vi.fn(),
+      renderStudio3dShelf: vi.fn(),
+      renderAudioStudioShelf: vi.fn(),
+      resetWorkspaceMedia: vi.fn(),
+      renderAssetsPanel: vi.fn(),
+      refreshWorkspaceMediaSection: vi.fn(async () => {}),
+    });
+
+    // 1) Auto-grow clamps height between 52 and 108px
+    autoGrowAi3dTextarea(promptTextarea as unknown as HTMLTextAreaElement);
+    expect(promptTextarea.style.height).toBe("84px");
+    promptTextarea.scrollHeight = 240;
+    autoGrowAi3dTextarea(promptTextarea as unknown as HTMLTextAreaElement);
+    expect(promptTextarea.style.height).toBe("108px");
+
+    // 2) Select reference image -> UI reflects image-to-3d, submit sends mode="image-to-3d" + referenceImage + default chips
+    promptTextarea.value = "绯红战姬双刃角色";
+    ctrl.setSelectedReferenceImage({
+      source: "workspace",
+      label: "绯红战姬立绘",
+      workspaceRelPath: "assets/valkyrie-concept.png",
+      previewUrl: VALID_PNG_DATA_URL,
+    });
+    expect(refSelected.classList.contains("hidden")).toBe(false);
+    expect(refEmpty.classList.contains("hidden")).toBe(true);
+    expect(refName.textContent).toBe("绯红战姬立绘");
+    expect(refThumb.src).toBe(VALID_PNG_DATA_URL);
+    expect(refModeTag.textContent).toBe("用参考图生成 3D");
+    expect(genBtn.textContent).toBe("用参考图生成 3D");
+
+    await ctrl.handleAi3d(false);
+    expect(generateModel3dAsset).toHaveBeenCalledTimes(1);
+    const firstCall = (generateModel3dAsset.mock.calls[0] as unknown as [Record<string, unknown>])[0];
+    expect(firstCall.mode).toBe("image-to-3d");
+    expect(firstCall.referenceImage).toEqual({ workspaceRelPath: "assets/valkyrie-concept.png" });
+    expect(firstCall.prompt).toContain("绯红战姬双刃角色");
+    expect(firstCall.prompt).toContain("no base");
+    expect(firstCall.prompt).toContain("game-ready");
+    expect(firstCall.prompt).not.toContain("A-pose");
+    // Visible textarea MUST remain clean (unpolluted by preset English clauses!)
+    expect(promptTextarea.value).toBe("绯红战姬双刃角色");
+    // Status hint reflects friendly stage message
+    expect(statusHint.textContent).toContain("排队等待空位");
+
+    // 3) Toggle off "no-base" & "game-poly", toggle on "natural-pose", clear reference image -> text-to-3d with ONLY natural-pose!
+    ctrl.togglePromptPreset("no-base");
+    ctrl.togglePromptPreset("game-poly");
+    ctrl.togglePromptPreset("natural-pose");
+    ctrl.clearSelectedReferenceImage();
+    expect(genBtn.textContent).toBe("生成 3D");
+
+    await ctrl.handleAi3d(false);
+    expect(generateModel3dAsset).toHaveBeenCalledTimes(2);
+    const secondCall = (generateModel3dAsset.mock.calls[1] as unknown as [Record<string, unknown>])[0];
+    expect(secondCall.mode).toBe("text-to-3d");
+    expect(secondCall.referenceImage).toBeUndefined();
+    expect(secondCall.prompt).toContain("A-pose");
+    expect(secondCall.prompt).not.toContain("no base");
+    expect(secondCall.prompt).not.toContain("game-ready");
+    expect(promptTextarea.value).toBe("绯红战姬双刃角色");
+  });
+
+  it("P1-6 & UX guardrails: formats stage-aware 3D status, friendly 429 queue messages, multi-line textarea HTML, and zero innerHTML", async () => {
+    expect(mediaOperationStatus({ outcome: "pending", phase: "queued" })).toContain("排队等待空位");
+    expect(mediaOperationStatus({ outcome: "pending", phase: "generating", progressPct: 48 })).toContain("正在建模与贴图（48%）");
+    expect(mediaOperationStatus({ outcome: "pending", phase: "exporting", progressPct: 92 })).toContain("正在导出模型（92%）");
+    const queueErr = mediaOperationStatus({
+      outcome: "failed",
+      errorMessage: "Voxa3D MCP text_to_3d rate-limited (429): no_more_concurrent_tasks: limit reached",
+    });
+    expect(queueErr).toContain("排队等待空位");
+    expect(queueErr).not.toMatch(/429|no_more_concurrent_tasks/i);
+
+    expect(formatModel3dPendingTaskTitle("3D 模型", "星刃剑豪", "排队等待空位，请稍候", null)).toBe("排队等待空位「星刃剑豪」…");
+    expect(formatModel3dPendingTaskTitle("3D 模型", "星刃剑豪", "正在建模与贴图", 45)).toBe("正在建模与贴图「星刃剑豪」… (45%)");
+    expect(formatModel3dPendingTaskTitle("3D 模型", "星刃剑豪", "正在导出模型", 95)).toBe("正在导出模型「星刃剑豪」… (95%)");
+
+    const stagePaneHtml = await readFile(new URL("../partials/stage-pane.html", import.meta.url), "utf8");
+    expect(stagePaneHtml).toContain('<textarea\n                  id="ai-3d-prompt-input"');
+    expect(stagePaneHtml).not.toContain('<input id="ai-3d-prompt-input"');
+    expect(stagePaneHtml).toContain("选一张参考图生成 3D（可选）");
+    expect(stagePaneHtml).toContain("不要底座");
+    expect(stagePaneHtml).toContain("自然站姿");
+    expect(stagePaneHtml).toContain("游戏流畅面数");
+    expect(stagePaneHtml).toContain("标准（推荐，流畅省体积）");
+
+    const tsSource = await readFile(new URL("./media-tasks-and-ai-gen.ts", import.meta.url), "utf8");
+    expect(tsSource).not.toMatch(/\.innerHTML\s*=/);
+
+    const css = await readFile(new URL("./workshop-3d.css", import.meta.url), "utf8");
+    expect(css).toContain('[data-theme="light"]');
+    expect(css).not.toMatch(/#a855f7|#9333ea|#c026d3|#8b5cf6/i);
+  });
+});

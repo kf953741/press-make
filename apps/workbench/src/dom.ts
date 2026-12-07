@@ -299,7 +299,7 @@ export function bindWorkbenchDom() {
     ai3dPbrCheck: el<HTMLInputElement>("ai-3d-pbr-check"),
     ai3dProfileSelect: el<HTMLSelectElement>("ai-3d-profile-select"),
     ai3dPromptLimit: el<HTMLSpanElement>("ai-3d-prompt-limit"),
-    ai3dPromptInput: el<HTMLInputElement>("ai-3d-prompt-input"),
+    ai3dPromptInput: el<HTMLTextAreaElement>("ai-3d-prompt-input"),
     ai3dStatusHint: el<HTMLSpanElement>("ai-3d-status-hint"),
     ai3dOperationId: el<HTMLInputElement>("ai-3d-operation-id"),
     btnAi3dResume: el<HTMLButtonElement>("btn-ai-3d-resume"),

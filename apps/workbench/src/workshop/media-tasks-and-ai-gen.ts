@@ -27,12 +27,177 @@ import {
   normalizeWorkshopRelPath,
 } from "./studio3d-models.js";
 import {
+  mediaCacheKey,
   mediaOperationStatus,
+  isVisualSlotKind,
   type AssetsWorkshopContext,
   type AssetsWorkshopLocalState,
   type AudioStageItem,
   type Studio3dActiveModel,
 } from "./types.js";
+
+export const OPEN_3D_AI_GENERATOR_EVENT = "pressmake:open-3d-ai-generator";
+export const MAX_AI3D_REFERENCE_IMAGE_BYTES = 10 * 1024 * 1024;
+
+export interface Open3dAiGeneratorEventDetail {
+  readonly slotId?: string;
+  readonly label?: string;
+  readonly adoptedPath?: string;
+  readonly suggestedPrompt?: string;
+  readonly switchOnly?: boolean;
+}
+
+export type Ai3dPromptPresetId = "no-base" | "natural-pose" | "game-poly";
+
+export interface Ai3dPromptPresetChip {
+  readonly id: Ai3dPromptPresetId;
+  readonly label: string;
+  readonly defaultActive: boolean;
+  readonly promptClause: string;
+  readonly matchRe: RegExp;
+}
+
+export const AI3D_PROMPT_PRESET_CHIPS: readonly Ai3dPromptPresetChip[] = [
+  {
+    id: "no-base",
+    label: "不要底座",
+    defaultActive: true,
+    promptClause: "no base, no pedestal, no stand",
+    matchRe: /\b(?:no\s+base|no\s+pedestal|no\s+stand|without\s+(?:a\s+)?(?:base|pedestal|stand))\b|不要底座|无底座/i,
+  },
+  {
+    id: "natural-pose",
+    label: "自然站姿",
+    defaultActive: false,
+    promptClause: "natural upright A-pose facing forward",
+    matchRe: /\b(?:a-?pose|t-?pose|natural\s+(?:standing|upright)\s+pose)\b|自然站姿/i,
+  },
+  {
+    id: "game-poly",
+    label: "游戏流畅面数",
+    defaultActive: true,
+    promptClause: "game-ready clean mid-poly PBR asset",
+    matchRe: /\b(?:game-?ready|mid-?poly|low-?poly)\b|游戏流畅面数|适中面数/i,
+  },
+] as const;
+
+export const DEFAULT_AI3D_PRESET_IDS: readonly Ai3dPromptPresetId[] = AI3D_PROMPT_PRESET_CHIPS
+  .filter((chip) => chip.defaultActive)
+  .map((chip) => chip.id);
+
+export interface Ai3dReferenceImageSelection {
+  readonly source: "workspace" | "local";
+  readonly label: string;
+  readonly workspaceRelPath?: string;
+  readonly dataUrl?: string;
+  readonly previewUrl: string;
+}
+
+/**
+ * Composes the final prompt sent to the 3D provider without mutating the user's visible textarea text.
+ */
+export function composeAi3dPrompt(
+  rawPrompt: string,
+  activePresets: Iterable<Ai3dPromptPresetId>,
+): string {
+  const trimmed = rawPrompt.trim();
+  if (!trimmed) return "";
+  const activeSet = new Set(activePresets);
+  const clauses: string[] = [];
+  for (const chip of AI3D_PROMPT_PRESET_CHIPS) {
+    if (!activeSet.has(chip.id)) continue;
+    if (chip.matchRe.test(trimmed)) continue;
+    clauses.push(chip.promptClause);
+  }
+  if (clauses.length === 0) return trimmed;
+  const separator = /[。！？.!?]$/.test(trimmed) ? " " : ", ";
+  return `${trimmed}${separator}${clauses.join(", ")}`;
+}
+
+export function buildAi3dGeneratePayload(params: {
+  readonly projectId: string;
+  readonly projectSessionId: string;
+  readonly idempotencyKey: string;
+  readonly rawPrompt: string;
+  readonly activePresets: Iterable<Ai3dPromptPresetId>;
+  readonly referenceImage: Ai3dReferenceImageSelection | null;
+  readonly assetProfile: GlbRuntimeProfile;
+  readonly providerId?: string;
+  readonly modelId?: string;
+  readonly targetPolycount?: number;
+  readonly pbr: boolean;
+  readonly waitSeconds?: number;
+}) {
+  const targetPolycount =
+    typeof params.targetPolycount === "number" && Number.isFinite(params.targetPolycount) && params.targetPolycount >= 100
+      ? Math.round(params.targetPolycount)
+      : 10000;
+  const composedPrompt = composeAi3dPrompt(params.rawPrompt, params.activePresets);
+  const referencePayload = params.referenceImage
+    ? params.referenceImage.workspaceRelPath
+      ? { workspaceRelPath: params.referenceImage.workspaceRelPath }
+      : params.referenceImage.dataUrl
+        ? { dataUrl: params.referenceImage.dataUrl }
+        : undefined
+    : undefined;
+  const mode: "text-to-3d" | "image-to-3d" = referencePayload ? "image-to-3d" : "text-to-3d";
+  const effectivePrompt =
+    composedPrompt ||
+    (params.referenceImage
+      ? composeAi3dPrompt(`参考图「${params.referenceImage.label}」的 3D 模型`, params.activePresets)
+      : "");
+
+  return {
+    projectId: params.projectId,
+    projectSessionId: params.projectSessionId,
+    idempotencyKey: params.idempotencyKey,
+    prompt: effectivePrompt,
+    mode,
+    ...(referencePayload ? { referenceImage: referencePayload } : {}),
+    assetProfile: params.assetProfile,
+    waitSeconds: params.waitSeconds ?? 0,
+    ...(params.providerId ? { providerId: params.providerId } : {}),
+    ...(params.modelId ? { modelId: params.modelId } : {}),
+    targetPolycount,
+    texture: true,
+    pbr: params.pbr,
+  };
+}
+
+export function autoGrowAi3dTextarea(textarea: HTMLTextAreaElement | null | undefined): void {
+  if (!textarea || typeof textarea.style === "undefined") return;
+  textarea.style.height = "auto";
+  const minHeight = 52;
+  const maxHeight = 108;
+  const scrollHeight = Number(textarea.scrollHeight) || 0;
+  if (scrollHeight <= 0) {
+    textarea.style.height = `${minHeight}px`;
+    return;
+  }
+  const nextHeight = Math.max(minHeight, Math.min(maxHeight, scrollHeight));
+  textarea.style.height = `${nextHeight}px`;
+}
+
+export function formatModel3dPendingTaskTitle(
+  kindWord: string,
+  cleanLabel: string,
+  detail: string | undefined,
+  pct: number | null,
+): string {
+  const pctSuffix = pct !== null ? ` (${pct}%)` : "";
+  if (kindWord === "3D 模型" && detail) {
+    if (/排队|no_more_concurrent_tasks|active-task limit/i.test(detail)) {
+      return cleanLabel ? `排队等待空位「${cleanLabel}」…${pctSuffix}` : `排队等待空位…${pctSuffix}`;
+    }
+    if (/正在导出/.test(detail)) {
+      return cleanLabel ? `正在导出模型「${cleanLabel}」…${pctSuffix}` : `正在导出模型…${pctSuffix}`;
+    }
+    if (/正在建模/.test(detail)) {
+      return cleanLabel ? `正在建模与贴图「${cleanLabel}」…${pctSuffix}` : `正在建模与贴图…${pctSuffix}`;
+    }
+  }
+  return cleanLabel ? `正在生成 ${kindWord}「${cleanLabel}」…${pctSuffix}` : `正在生成 ${kindWord}…${pctSuffix}`;
+}
 
 export interface MediaTasksAndAiGenCallbacks {
   loadModelIntoInlineViewport(model: Studio3dActiveModel): void;
@@ -54,6 +219,401 @@ export function createMediaTasksAndAiGenController(
 ) {
   const { dom, desktop, shell, state } = context;
   const { project: projectState, turn: turnState } = state;
+
+  let selectedRefImage: Ai3dReferenceImageSelection | null = null;
+  let activeSlotContext: { slotId: string; label: string } | null = null;
+  let boundSessionIdFor3dUi: string | null = projectState.snapshot?.projectSessionId ?? null;
+  const activePresetIds = new Set<Ai3dPromptPresetId>(DEFAULT_AI3D_PRESET_IDS);
+
+  function syncSessionScoped3dUi(): void {
+    const nextSessionId = projectState.snapshot?.projectSessionId ?? null;
+    if (nextSessionId === boundSessionIdFor3dUi) return;
+    boundSessionIdFor3dUi = nextSessionId;
+    selectedRefImage = null;
+    activeSlotContext = null;
+    renderReferenceImageUi();
+    renderSlotContextBanner();
+    setRefPickerOpen(false);
+  }
+
+  function renderSlotContextBanner(): void {
+    const banner = document.getElementById("ai-3d-slot-context");
+    const textEl = document.getElementById("ai-3d-slot-context-text");
+    if (!banner || !textEl) return;
+    if (!activeSlotContext) {
+      banner.classList.add("hidden");
+      textEl.textContent = "";
+      return;
+    }
+    textEl.textContent = `正在为「${activeSlotContext.label}」生成新的 3D 替换模型`;
+    banner.classList.remove("hidden");
+  }
+
+  function setRefPickerOpen(open: boolean): void {
+    const picker = document.getElementById("ai-3d-ref-picker");
+    if (!picker) return;
+    picker.classList.toggle("hidden", !open);
+    if (open) renderProjectRefPickerGrid();
+  }
+
+  function collectProject2dImages(): Array<{ relPath: string; label: string }> {
+    const snap = projectState.snapshot;
+    const out: Array<{ relPath: string; label: string }> = [];
+    const seen = new Set<string>();
+    const pushItem = (rawPath: string, label: string) => {
+      const relPath = normalizeWorkshopRelPath(rawPath);
+      if (!relPath || !/\.(?:png|jpe?g|webp)$/i.test(relPath) || seen.has(relPath)) return;
+      seen.add(relPath);
+      out.push({ relPath, label: label.trim() || relPath.split("/").pop() || relPath });
+    };
+    for (const slot of snap?.assetsManifest?.slots ?? []) {
+      if (isVisualSlotKind(slot.kind)) {
+        pushItem(slot.adoptedPath, slot.label);
+      }
+    }
+    for (const img of localState.workspaceImages) {
+      pushItem(img.path, img.path.split("/").pop() ?? img.path);
+    }
+    return out;
+  }
+
+  function renderProjectRefPickerGrid(): void {
+    const grid = document.getElementById("ai-3d-ref-picker-grid");
+    if (!grid) return;
+    grid.replaceChildren();
+    const snap = projectState.snapshot;
+    const images = collectProject2dImages();
+    if (!snap || images.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "studio3d-ref-picker-empty";
+      empty.textContent = "当前项目还没有可用的 2D 图片，可点击「本地选图」上传参考图";
+      grid.appendChild(empty);
+      return;
+    }
+    for (const item of images) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = `studio3d-ref-picker-item${selectedRefImage?.workspaceRelPath === item.relPath ? " is-selected" : ""}`;
+      btn.dataset.refRelPath = item.relPath;
+      btn.title = item.label;
+
+      const thumbHolder = document.createElement("div");
+      thumbHolder.className = "studio3d-ref-picker-placeholder";
+      thumbHolder.textContent = "图片";
+      const caption = document.createElement("span");
+      caption.className = "studio3d-ref-picker-caption";
+      caption.textContent = item.label;
+      btn.append(thumbHolder, caption);
+
+      const cacheKey = mediaCacheKey(snap, item.relPath);
+      const cached = localState.mediaPreviewCache.get(cacheKey);
+      let loadedPreviewUrl = cached?.kind === "image" && cached.dataUrl ? cached.dataUrl : "";
+      const mountThumb = (url: string) => {
+        loadedPreviewUrl = url;
+        const imgEl = document.createElement("img");
+        imgEl.className = "studio3d-ref-picker-thumb";
+        imgEl.src = url;
+        imgEl.alt = item.label;
+        if (thumbHolder.parentElement === btn) {
+          btn.replaceChild(imgEl, thumbHolder);
+        }
+      };
+      if (loadedPreviewUrl) {
+        mountThumb(loadedPreviewUrl);
+      } else if (typeof desktop.readWorkspaceMediaAsset === "function") {
+        void desktop
+          .readWorkspaceMediaAsset({
+            projectId: snap.project.projectId,
+            projectSessionId: snap.projectSessionId,
+            relPath: item.relPath,
+          })
+          .then((payload) => {
+            if (!btn.isConnected || projectState.snapshot?.projectSessionId !== snap.projectSessionId) return;
+            localState.mediaPreviewCache.set(cacheKey, payload);
+            if (payload.kind === "image" && payload.dataUrl) {
+              mountThumb(payload.dataUrl);
+            }
+          })
+          .catch(() => {});
+      }
+
+      btn.addEventListener("click", () => {
+        setSelectedReferenceImage({
+          source: "workspace",
+          label: item.label,
+          workspaceRelPath: item.relPath,
+          previewUrl: loadedPreviewUrl,
+        });
+        setRefPickerOpen(false);
+      });
+      grid.appendChild(btn);
+    }
+  }
+
+  function renderReferenceImageUi(): void {
+    const emptyEl = document.getElementById("ai-3d-ref-empty");
+    const selectedEl = document.getElementById("ai-3d-ref-selected");
+    const thumbEl = document.getElementById("ai-3d-ref-thumb") as HTMLImageElement | null;
+    const nameEl = document.getElementById("ai-3d-ref-name");
+    const modeTagEl = document.getElementById("ai-3d-ref-mode-tag");
+    const projectBtn = document.getElementById("btn-ai-3d-ref-project") as HTMLButtonElement | null;
+    const localBtn = document.getElementById("btn-ai-3d-ref-local") as HTMLButtonElement | null;
+    const clearBtn = document.getElementById("btn-ai-3d-ref-clear") as HTMLButtonElement | null;
+
+    if (projectBtn) projectBtn.disabled = localState.ai3dBusy || !projectState.snapshot;
+    if (localBtn) localBtn.disabled = localState.ai3dBusy;
+    if (clearBtn) clearBtn.disabled = localState.ai3dBusy;
+
+    if (!emptyEl || !selectedEl) return;
+    if (!selectedRefImage) {
+      emptyEl.classList.remove("hidden");
+      selectedEl.classList.add("hidden");
+      if (thumbEl) thumbEl.removeAttribute("src");
+      if (nameEl) nameEl.textContent = "";
+      dom.btnAi3dGenerate.textContent = "生成 3D";
+      return;
+    }
+    emptyEl.classList.add("hidden");
+    selectedEl.classList.remove("hidden");
+    if (nameEl) nameEl.textContent = selectedRefImage.label;
+    if (modeTagEl) modeTagEl.textContent = "用参考图生成 3D";
+    if (thumbEl) {
+      if (selectedRefImage.previewUrl) {
+        thumbEl.src = selectedRefImage.previewUrl;
+        thumbEl.classList.remove("hidden");
+      } else {
+        thumbEl.removeAttribute("src");
+        thumbEl.classList.add("hidden");
+        const snap = projectState.snapshot;
+        const relPath = selectedRefImage.workspaceRelPath;
+        if (snap && relPath && typeof desktop.readWorkspaceMediaAsset === "function") {
+          void desktop
+            .readWorkspaceMediaAsset({
+              projectId: snap.project.projectId,
+              projectSessionId: snap.projectSessionId,
+              relPath,
+            })
+            .then((payload) => {
+              if (
+                payload.kind === "image" &&
+                payload.dataUrl &&
+                selectedRefImage?.workspaceRelPath === relPath
+              ) {
+                selectedRefImage = { ...selectedRefImage, previewUrl: payload.dataUrl };
+                thumbEl.src = payload.dataUrl;
+                thumbEl.classList.remove("hidden");
+              }
+            })
+            .catch(() => {});
+        }
+      }
+    }
+    dom.btnAi3dGenerate.textContent = "用参考图生成 3D";
+  }
+
+  function setSelectedReferenceImage(selection: Ai3dReferenceImageSelection | null): void {
+    selectedRefImage = selection;
+    renderReferenceImageUi();
+    syncAi3dPromptLimit();
+  }
+
+  function clearSelectedReferenceImage(): void {
+    selectedRefImage = null;
+    const fileInput = document.getElementById("ai-3d-ref-file-input") as HTMLInputElement | null;
+    if (fileInput) fileInput.value = "";
+    setRefPickerOpen(false);
+    renderReferenceImageUi();
+    syncAi3dPromptLimit();
+  }
+
+  function renderPresetChipsState(): void {
+    const container = document.getElementById("ai-3d-preset-chips");
+    if (!container) return;
+    for (const btn of container.querySelectorAll<HTMLButtonElement>("[data-ai3d-preset]")) {
+      const id = btn.dataset.ai3dPreset as Ai3dPromptPresetId | undefined;
+      if (!id) continue;
+      const active = activePresetIds.has(id);
+      btn.classList.toggle("is-active", active);
+      btn.setAttribute("aria-pressed", String(active));
+      btn.disabled = localState.ai3dBusy;
+    }
+  }
+
+  function togglePromptPreset(id: Ai3dPromptPresetId): void {
+    if (activePresetIds.has(id)) activePresetIds.delete(id);
+    else activePresetIds.add(id);
+    renderPresetChipsState();
+    syncAi3dPromptLimit();
+  }
+
+  function switchTo3dAiWorkshop(): void {
+    const model3dPill = dom.assetsCatPills?.querySelector<HTMLButtonElement>('[data-assets-cat="model3d"]');
+    if (model3dPill && !model3dPill.classList.contains("hidden")) {
+      model3dPill.click();
+    } else {
+      localState.assetsCategory = "model3d";
+      callbacks.renderAssetsPanel();
+    }
+    const aiModeBtn = document.querySelector<HTMLButtonElement>('#studio3d-mode-tabs [data-studio3d-mode="ai"]');
+    if (aiModeBtn) {
+      aiModeBtn.click();
+    } else {
+      localState.studio3dMode = "ai";
+    }
+  }
+
+  function enhance2dAssetCardsWith3dShortcut(): void {
+    const grid = dom.assetSlotGrid;
+    const snap = projectState.snapshot;
+    if (!grid || !snap) return;
+    const model3dPill = dom.assetsCatPills?.querySelector<HTMLButtonElement>('[data-assets-cat="model3d"]');
+    if (model3dPill?.classList.contains("hidden")) return;
+
+    const slotsById = new Map((snap.assetsManifest?.slots ?? []).map((s) => [s.slotId, s]));
+    for (const row of grid.querySelectorAll<HTMLElement>(".slot-row")) {
+      const actions = row.querySelector<HTMLElement>(".slot-actions");
+      if (!actions || actions.querySelector('[data-action="send-to-3d-ref"]')) continue;
+      const slotId = row.dataset.assetSlotId;
+      let relPath = "";
+      let label = "";
+      if (slotId && slotsById.has(slotId)) {
+        const slot = slotsById.get(slotId)!;
+        relPath = normalizeWorkshopRelPath(slot.adoptedPath);
+        label = slot.label;
+      } else {
+        const subText = row.querySelector(".slot-sub")?.textContent ?? "";
+        const parts = subText.split("·").map((p) => p.trim());
+        const candidate = parts[parts.length - 1] ?? "";
+        if (/\.(?:png|jpe?g|webp)$/i.test(candidate)) {
+          relPath = normalizeWorkshopRelPath(candidate);
+          label = row.querySelector(".slot-title")?.textContent?.trim() || relPath.split("/").pop() || relPath;
+        }
+      }
+      if (!relPath || !/\.(?:png|jpe?g|webp)$/i.test(relPath)) continue;
+
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "outline-btn studio3d-2d-to-3d-btn";
+      btn.dataset.action = "send-to-3d-ref";
+      btn.textContent = "生成 3D";
+      btn.title = `以「${label}」为参考图生成 3D 模型`;
+      btn.addEventListener("click", () => {
+        const currentSnap = projectState.snapshot;
+        const cached = currentSnap ? localState.mediaPreviewCache.get(mediaCacheKey(currentSnap, relPath)) : undefined;
+        setSelectedReferenceImage({
+          source: "workspace",
+          label,
+          workspaceRelPath: relPath,
+          previewUrl: cached?.kind === "image" && cached.dataUrl ? cached.dataUrl : "",
+        });
+        switchTo3dAiWorkshop();
+        autoGrowAi3dTextarea(dom.ai3dPromptInput);
+        dom.ai3dPromptInput.focus();
+        shell.showToast(`已将「${label}」设为 3D 参考图，可直接点击生成 3D`, 3000);
+      });
+      actions.appendChild(btn);
+    }
+  }
+
+  function bindEnhanced3dDockEvents(): void {
+    const presetContainer = document.getElementById("ai-3d-preset-chips");
+    if (presetContainer) {
+      for (const btn of presetContainer.querySelectorAll<HTMLButtonElement>("[data-ai3d-preset]")) {
+        const id = btn.dataset.ai3dPreset as Ai3dPromptPresetId | undefined;
+        if (!id) continue;
+        btn.addEventListener("click", () => togglePromptPreset(id));
+      }
+    }
+
+    dom.ai3dPromptInput?.addEventListener("input", () => {
+      autoGrowAi3dTextarea(dom.ai3dPromptInput);
+    });
+
+    document.getElementById("btn-ai-3d-ref-project")?.addEventListener("click", () => {
+      const picker = document.getElementById("ai-3d-ref-picker");
+      const currentlyHidden = picker?.classList.contains("hidden") ?? true;
+      setRefPickerOpen(currentlyHidden);
+    });
+    document.getElementById("btn-ai-3d-ref-picker-close")?.addEventListener("click", () => {
+      setRefPickerOpen(false);
+    });
+    document.getElementById("btn-ai-3d-ref-clear")?.addEventListener("click", () => {
+      clearSelectedReferenceImage();
+    });
+    document.getElementById("btn-ai-3d-slot-context-clear")?.addEventListener("click", () => {
+      activeSlotContext = null;
+      renderSlotContextBanner();
+    });
+
+    const fileInput = document.getElementById("ai-3d-ref-file-input") as HTMLInputElement | null;
+    document.getElementById("btn-ai-3d-ref-local")?.addEventListener("click", () => {
+      setRefPickerOpen(false);
+      fileInput?.click();
+    });
+    fileInput?.addEventListener("change", () => {
+      const file = fileInput.files?.[0];
+      if (!file) return;
+      const mime = file.type.toLowerCase();
+      if (mime !== "image/png" && mime !== "image/jpeg" && mime !== "image/webp") {
+        shell.showToast("仅支持 PNG、JPG 或 WebP 格式的参考图");
+        fileInput.value = "";
+        return;
+      }
+      if (file.size <= 0 || file.size > MAX_AI3D_REFERENCE_IMAGE_BYTES) {
+        shell.showToast("参考图文件过大，请选择 10 MB 以内的图片");
+        fileInput.value = "";
+        return;
+      }
+      const reader = new FileReader();
+      reader.onload = () => {
+        const dataUrl = typeof reader.result === "string" ? reader.result : "";
+        if (!dataUrl.startsWith("data:image/")) {
+          shell.showToast("读取参考图失败，请重新选择");
+          return;
+        }
+        setSelectedReferenceImage({
+          source: "local",
+          label: file.name,
+          dataUrl,
+          previewUrl: dataUrl,
+        });
+      };
+      reader.onerror = () => {
+        shell.showToast("读取参考图失败，请重新选择");
+      };
+      reader.readAsDataURL(file);
+    });
+
+    if (typeof MutationObserver === "function" && dom.assetSlotGrid) {
+      const gridObserver = new MutationObserver(() => enhance2dAssetCardsWith3dShortcut());
+      gridObserver.observe(dom.assetSlotGrid, { childList: true });
+    }
+
+    if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+      window.addEventListener(OPEN_3D_AI_GENERATOR_EVENT, (ev: Event) => {
+        const detail = (ev as CustomEvent<Open3dAiGeneratorEventDetail>).detail ?? {};
+        switchTo3dAiWorkshop();
+        if (detail.switchOnly) return;
+        if (detail.slotId && detail.label) {
+          activeSlotContext = { slotId: detail.slotId, label: detail.label };
+          renderSlotContextBanner();
+        }
+        if (detail.suggestedPrompt && !dom.ai3dPromptInput.value.trim()) {
+          dom.ai3dPromptInput.value = detail.suggestedPrompt;
+        }
+        autoGrowAi3dTextarea(dom.ai3dPromptInput);
+        syncAi3dPromptLimit();
+        dom.ai3dPromptInput.focus();
+      });
+    }
+
+    renderPresetChipsState();
+    renderReferenceImageUi();
+    renderSlotContextBanner();
+    autoGrowAi3dTextarea(dom.ai3dPromptInput);
+  }
+
+  bindEnhanced3dDockEvents();
 
   function workshopRequest(scope: keyof typeof localState.requestSeq, sessionId: string | undefined): () => boolean {
     const sequence = ++localState.requestSeq[scope];
@@ -197,10 +757,7 @@ export function createMediaTasksAndAiGenController(
 
         const text = document.createElement("span");
         text.className = "studio3d-task-title";
-        const pctSuffix = pct !== null ? ` (${pct}%)` : "";
-        text.textContent = cleanLabel
-          ? `正在生成 ${kindWord}「${cleanLabel}」…${pctSuffix}`
-          : `正在生成 ${kindWord}…${pctSuffix}`;
+        text.textContent = formatModel3dPendingTaskTitle(kindWord, cleanLabel, task.detail, pct);
 
         const track = document.createElement("div");
         track.className = "studio3d-task-progress";
@@ -256,14 +813,23 @@ export function createMediaTasksAndAiGenController(
         actions.append(importBtn, dismissBtn);
         row.append(info, actions);
       } else {
+        const isConcurrencyBusy = Boolean(
+          task.detail && /no_more_concurrent_tasks|active-task limit|排队等待空位/i.test(task.detail),
+        );
         const badge = document.createElement("span");
         badge.className = "secret-badge warn";
-        badge.textContent = "未完成";
+        badge.textContent = isConcurrencyBusy ? "通道繁忙" : "未完成";
 
         const text = document.createElement("span");
         text.className = "studio3d-task-title";
-        text.textContent = cleanLabel ? `${kindWord}「${cleanLabel}」生成未完成` : `${kindWord}生成未完成`;
-        if (task.detail) text.title = task.detail;
+        text.textContent = isConcurrencyBusy
+          ? (cleanLabel ? `${kindWord}「${cleanLabel}」排队通道已满，请稍后重试` : `${kindWord}排队通道已满，请稍后重试`)
+          : (cleanLabel ? `${kindWord}「${cleanLabel}」生成未完成` : `${kindWord}生成未完成`);
+        if (task.detail) {
+          text.title = isConcurrencyBusy
+            ? "同时最多处理 2 个 3D 任务，前序完成后点击重新检查即可"
+            : task.detail;
+        }
 
         info.append(badge, text);
 
@@ -530,17 +1096,19 @@ export function createMediaTasksAndAiGenController(
   }
 
   function syncAi3dPromptLimit(): boolean {
+    syncSessionScoped3dUi();
+    autoGrowAi3dTextarea(dom.ai3dPromptInput);
     const caps = context.settings.getEffectiveMediaCapabilities();
     const selection = decodeMediaModelRef(localState.ai3dModelOverride);
     const selected = selection && caps.availableModels.model3d.find(
       (option) => option.providerId === selection.providerId && option.modelId === selection.modelId);
     const model = selected ?? caps.resolvedDefaults.model3d ?? caps.availableModels.model3d[0];
-    const isVoxa = model?.protocol === "voxa-3d-mcp";
-    const length = dom.ai3dPromptInput.value.trim().length;
-    const tooLong = isVoxa && length > MAX_VOXA_PROMPT_CHARS;
-    dom.ai3dPromptLimit.hidden = !isVoxa;
-    dom.ai3dPromptLimit.textContent = isVoxa
-      ? `${length}/${MAX_VOXA_PROMPT_CHARS}${tooLong ? " · 字数超出上限" : ""}`
+    const isVoxaTextMode = model?.protocol === "voxa-3d-mcp" && !selectedRefImage;
+    const effectiveLength = composeAi3dPrompt(dom.ai3dPromptInput.value, activePresetIds).length;
+    const tooLong = isVoxaTextMode && effectiveLength > MAX_VOXA_PROMPT_CHARS;
+    dom.ai3dPromptLimit.hidden = !isVoxaTextMode;
+    dom.ai3dPromptLimit.textContent = isVoxaTextMode
+      ? `${effectiveLength}/${MAX_VOXA_PROMPT_CHARS}${tooLong ? " · 字数超出上限" : ""}`
       : "";
     if (tooLong) dom.ai3dPromptInput.setAttribute("aria-invalid", "true");
     else dom.ai3dPromptInput.removeAttribute("aria-invalid");
@@ -550,9 +1118,12 @@ export function createMediaTasksAndAiGenController(
 
   function setAi3dBusy(busy: boolean): void {
     localState.ai3dBusy = busy;
+    syncSessionScoped3dUi();
     dom.ai3dModelSelect.disabled = busy || dom.ai3dModelSelect.options.length <= 1;
     dom.ai3dOperationId.disabled = busy;
     dom.ai3dProfileSelect.disabled = busy;
+    renderPresetChipsState();
+    renderReferenceImageUi();
     syncAi3dPromptLimit();
     dom.btnAi3dResume.disabled = busy;
   }
@@ -566,14 +1137,15 @@ export function createMediaTasksAndAiGenController(
       shell.showToast("当前宿主不支持此 3D 操作");
       return;
     }
-    const prompt = dom.ai3dPromptInput.value.trim();
+    const rawPrompt = dom.ai3dPromptInput.value.trim();
+    const hasRefImage = Boolean(selectedRefImage);
     if (!resume && !context.settings.getEffectiveMediaCapabilities().model3dAvailable) {
       shell.showToast("请先连接 AI 3D 服务商，或切换到「免费程序化 3D」", 3400);
       void context.settings.openAiSettingsModal("providers", undefined, { providerFilter: "model3d" });
       return;
     }
-    if (!resume && !prompt) {
-      shell.showToast("请先输入 3D 模型描述");
+    if (!resume && !rawPrompt && !hasRefImage) {
+      shell.showToast("请先输入 3D 模型描述，或选择一张参考图");
       dom.ai3dPromptInput.focus();
       return;
     }
@@ -588,7 +1160,10 @@ export function createMediaTasksAndAiGenController(
     const isCurrent = workshopRequest("model3d", projectSessionId);
     const operationId = id.data;
     const assetProfile = dom.ai3dProfileSelect.value as GlbRuntimeProfile;
-    const taskLabel = taskLabelOverride || prompt || "AI 3D 模型";
+    const taskLabel =
+      taskLabelOverride ||
+      rawPrompt ||
+      (selectedRefImage ? `参考图 · ${selectedRefImage.label}` : "AI 3D 模型");
     rememberMediaOperationId(projectId, "model3d", operationId);
     dom.ai3dOperationId.value = operationId;
     localState.mediaNotices.delete("model3d");
@@ -600,21 +1175,33 @@ export function createMediaTasksAndAiGenController(
       status: "pending",
       assetProfile,
     });
-    dom.ai3dStatusHint.textContent = resume ? "正在读取 3D 任务结果…" : "正在生成 3D 模型…";
+    dom.ai3dStatusHint.textContent = resume
+      ? "正在读取 3D 任务结果…"
+      : hasRefImage
+        ? "正在用参考图生成 3D 模型…"
+        : "正在生成 3D 模型…";
     try {
       const session = { projectId, projectSessionId };
       const recovered = resume ? await recover!({ ...session, kind: "model3d", operationId, assetProfile, waitSeconds: 0 }) : undefined;
       const selected3dRef = localState.ai3dModelOverride
         ? decodeMediaModelRef(localState.ai3dModelOverride)
         : null;
+      const generatePayload = buildAi3dGeneratePayload({
+        projectId,
+        projectSessionId,
+        idempotencyKey: operationId,
+        rawPrompt,
+        activePresets: activePresetIds,
+        referenceImage: selectedRefImage,
+        assetProfile,
+        ...(selected3dRef ? { providerId: selected3dRef.providerId, modelId: selected3dRef.modelId } : {}),
+        targetPolycount: Number(dom.ai3dPolySelect.value) || 10000,
+        pbr: dom.ai3dPbrCheck.checked,
+        waitSeconds: 0,
+      });
       const res = recovered
         ? (recovered.kind === "model3d" ? recovered.result : null)
-        : await generate!({
-            ...session, idempotencyKey: operationId, prompt, assetProfile, waitSeconds: 0,
-            ...(selected3dRef ? { providerId: selected3dRef.providerId, modelId: selected3dRef.modelId } : {}),
-            targetPolycount: Number(dom.ai3dPolySelect.value) || 10000,
-            texture: true, pbr: dom.ai3dPbrCheck.checked,
-          });
+        : await generate!(generatePayload);
       if (!isCurrent() || !res) return;
       if (res.outcome !== "completed") {
         const progressPct =
@@ -657,7 +1244,7 @@ export function createMediaTasksAndAiGenController(
       }
       const glbDataUrl = `data:model/gltf-binary;base64,${res.glbBase64}`;
       const cleanTaskLabel = formatPlain3dTaskLabel(taskLabel);
-      const modelTitle = resume ? (cleanTaskLabel || "新 3D 模型") : prompt.slice(0, 28);
+      const modelTitle = resume ? (cleanTaskLabel || "新 3D 模型") : (rawPrompt || taskLabel).slice(0, 28);
       localState.ai3dLastPreview = {
         title: modelTitle,
         meta,
@@ -679,14 +1266,17 @@ export function createMediaTasksAndAiGenController(
       shell.showToast("新 3D 模型已生成", 3000);
     } catch (err) {
       if (isCurrent()) {
-        const errMsg = err instanceof Error ? err.message : String(err);
-        dom.ai3dStatusHint.textContent = `3D 任务失败：${errMsg}`;
+        const rawErr = err instanceof Error ? err.message : String(err);
+        const friendlyErr = /no_more_concurrent_tasks|active-task limit/i.test(rawErr)
+          ? "当前 3D 生成通道已满（最多同时处理 2 个任务），请稍候重试"
+          : rawErr;
+        dom.ai3dStatusHint.textContent = `3D 任务未完成：${friendlyErr}`;
         recordMediaTask(projectId, {
           operationId,
           kind: "model3d",
           label: taskLabel,
           status: "failed",
-          detail: errMsg,
+          detail: friendlyErr,
           assetProfile,
         });
       }
@@ -886,6 +1476,9 @@ export function createMediaTasksAndAiGenController(
   }
 
   return {
+    clearSelectedReferenceImage,
+    getActivePromptPresets: () => [...activePresetIds],
+    getSelectedReferenceImage: () => selectedRefImage,
     handleAi3d,
     handleAiAudio,
     handleConvertBlend,
@@ -899,7 +1492,9 @@ export function createMediaTasksAndAiGenController(
     renderMediaTaskStrips,
     setAi3dBusy,
     setBlenderBusy,
+    setSelectedReferenceImage,
     syncAi3dPromptLimit,
     syncAiAudioKind,
+    togglePromptPreset,
   };
 }

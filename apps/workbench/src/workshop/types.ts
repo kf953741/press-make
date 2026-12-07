@@ -162,9 +162,17 @@ export function mediaOperationStatus(result: {
   errorMessage?: string;
   progressPct?: number;
   elapsedMs?: number;
+  phase?: "queued" | "generating" | "exporting";
+  stageMessage?: string;
 }): string {
   if (isVoxaGenerationFeatureDisabled(result.errorMessage)) {
     return "3D 模型生成服务暂时不可用，请稍后再试，无需重复提交。";
+  }
+  if (
+    typeof result.errorMessage === "string" &&
+    /no_more_concurrent_tasks|active-task limit|排队等待空位/i.test(result.errorMessage)
+  ) {
+    return "当前 3D 生成通道已满（最多同时处理 2 个任务），正在排队等待空位，请稍候，无需重复提交";
   }
   if (result.outcome === "pending") {
     const stats: string[] = [];
@@ -175,7 +183,16 @@ export function mediaOperationStatus(result: {
       stats.push(`已耗时 ${Math.round(result.elapsedMs / 1000)}s`);
     }
     const suffix = stats.length ? `（${stats.join(" · ")}）` : "";
-    const label = `正在生成中${suffix}，完成后会第一时间提醒你`;
+    const stageBase = result.stageMessage?.trim()
+      ? result.stageMessage.trim().replace(/\s*\(\d+%\)/g, "")
+      : result.phase === "queued"
+        ? "排队等待空位，请稍候"
+        : result.phase === "exporting"
+          ? "正在导出模型"
+          : result.phase === "generating"
+            ? "正在建模与贴图"
+            : "正在生成中";
+    const label = `${stageBase}${suffix}，完成后会第一时间提醒你`;
     return result.errorMessage ? `${label}：${result.errorMessage}` : label;
   }
   const label = result.outcome === "unknown_outcome" ? "生成状态待确认" : "生成未完成";
