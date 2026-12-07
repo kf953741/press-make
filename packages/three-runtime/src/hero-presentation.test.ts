@@ -299,7 +299,11 @@ describe("Hero presentation, drift camera framing, and signature VFX", () => {
     hero.root.position.set(12, 5, -20);
 
     await hero.ready;
-    expect(fetchContract).toHaveBeenCalledWith("assets/models/hero_coupe.actor.json", { credentials: "omit" });
+    expect(fetchContract).toHaveBeenCalledTimes(1);
+    expect(fetchContract).toHaveBeenCalledWith(
+      "assets/models/hero_coupe.actor.json",
+      expect.objectContaining({ credentials: "omit", signal: expect.any(AbortSignal) }),
+    );
     expect(hero.wheelRig.wheelNodeNames).toEqual(wheels.map(wheel => wheel.name));
     for (const wheel of wheels) expect(new THREE.Box3().setFromObject(wheel).min.y).toBeCloseTo(5, 5);
 

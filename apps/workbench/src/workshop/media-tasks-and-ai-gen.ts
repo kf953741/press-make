@@ -101,19 +101,27 @@ export interface Ai3dReferenceImageSelection {
 export function composeAi3dPrompt(
   rawPrompt: string,
   activePresets: Iterable<Ai3dPromptPresetId>,
+  maxChars?: number,
 ): string {
   const trimmed = rawPrompt.trim();
   if (!trimmed) return "";
   const activeSet = new Set(activePresets);
-  const clauses: string[] = [];
+  const budget =
+    typeof maxChars === "number" && Number.isFinite(maxChars) && maxChars > 0
+      ? Math.floor(maxChars)
+      : Number.POSITIVE_INFINITY;
+  let result = trimmed;
+  let hasAddedClause = false;
   for (const chip of AI3D_PROMPT_PRESET_CHIPS) {
     if (!activeSet.has(chip.id)) continue;
     if (chip.matchRe.test(trimmed)) continue;
-    clauses.push(chip.promptClause);
+    const separator = hasAddedClause ? ", " : /[。！？.!?]$/.test(trimmed) ? " " : ", ";
+    const candidate = `${result}${separator}${chip.promptClause}`;
+    if (candidate.length > budget) continue;
+    result = candidate;
+    hasAddedClause = true;
   }
-  if (clauses.length === 0) return trimmed;
-  const separator = /[。！？.!?]$/.test(trimmed) ? " " : ", ";
-  return `${trimmed}${separator}${clauses.join(", ")}`;
+  return result;
 }
 
 export function buildAi3dGeneratePayload(params: {
@@ -122,6 +130,7 @@ export function buildAi3dGeneratePayload(params: {
   readonly idempotencyKey: string;
   readonly rawPrompt: string;
   readonly activePresets: Iterable<Ai3dPromptPresetId>;
+  readonly maxPromptChars?: number;
   readonly referenceImage: Ai3dReferenceImageSelection | null;
   readonly assetProfile: GlbRuntimeProfile;
   readonly providerId?: string;
@@ -134,7 +143,7 @@ export function buildAi3dGeneratePayload(params: {
     typeof params.targetPolycount === "number" && Number.isFinite(params.targetPolycount) && params.targetPolycount >= 100
       ? Math.round(params.targetPolycount)
       : 10000;
-  const composedPrompt = composeAi3dPrompt(params.rawPrompt, params.activePresets);
+  const composedPrompt = composeAi3dPrompt(params.rawPrompt, params.activePresets, params.maxPromptChars);
   const referencePayload = params.referenceImage
     ? params.referenceImage.workspaceRelPath
       ? { workspaceRelPath: params.referenceImage.workspaceRelPath }
@@ -146,7 +155,7 @@ export function buildAi3dGeneratePayload(params: {
   const effectivePrompt =
     composedPrompt ||
     (params.referenceImage
-      ? composeAi3dPrompt("根据参考图生成 3D 模型", params.activePresets)
+      ? composeAi3dPrompt("根据参考图生成 3D 模型", params.activePresets, params.maxPromptChars)
       : "");
 
   return {
@@ -1149,6 +1158,10 @@ export function createMediaTasksAndAiGenController(
     return model?.protocol === "voxa-3d-mcp";
   }
 
+  function currentModel3dPromptLimit(): number {
+    return isVoxaSelected() ? MAX_VOXA_PROMPT_CHARS : MAX_WORKBENCH_MODEL3D_PROMPT_CHARS;
+  }
+
   function syncAi3dPromptLimit(): boolean {
     syncSessionScoped3dUi();
     autoGrowAi3dTextarea(dom.ai3dPromptInput);
@@ -1156,13 +1169,18 @@ export function createMediaTasksAndAiGenController(
     const imageOnly = isVoxa && Boolean(selectedRefImage);
     const limit = isVoxa ? MAX_VOXA_PROMPT_CHARS : MAX_WORKBENCH_MODEL3D_PROMPT_CHARS;
     const rawPrompt = dom.ai3dPromptInput.value.trim();
-    const effectiveLength = composeAi3dPrompt(rawPrompt, activePresetIds).length;
-    const extraChars = effectiveLength - rawPrompt.length;
-    const presetHint = extraChars > 0 ? ` · 预设另占 ${extraChars} 字` : "";
-    const tooLong = !imageOnly && effectiveLength > limit;
+    const fullComposedLength = composeAi3dPrompt(rawPrompt, activePresetIds).length;
+    const fittedComposedLength = composeAi3dPrompt(rawPrompt, activePresetIds, limit).length;
+    const fullExtraChars = fullComposedLength - rawPrompt.length;
+    const appliedExtraChars = fittedComposedLength - rawPrompt.length;
+    const tooLong = !imageOnly && rawPrompt.length > limit;
+    const presetTrimmed = !imageOnly && !tooLong && appliedExtraChars < fullExtraChars;
+    const presetHint = presetTrimmed
+      ? (appliedExtraChars > 0 ? ` · 预设另占 ${appliedExtraChars} 字（部分预设因上限省略）` : " · 剩余空间不足，已自动省略预设")
+      : (fullExtraChars > 0 ? ` · 预设另占 ${fullExtraChars} 字` : "");
     dom.ai3dPromptInput.disabled = imageOnly || localState.ai3dBusy;
     document.getElementById("ai-3d-preset-chips")?.classList.toggle("hidden", imageOnly);
-    dom.ai3dPromptLimit.hidden = !(isVoxa || tooLong);
+    dom.ai3dPromptLimit.hidden = !(isVoxa || tooLong || presetTrimmed);
     dom.ai3dPromptLimit.textContent = imageOnly
       ? "Voxa 3D 会根据参考图生成模型"
       : `${rawPrompt.length}/${limit}${presetHint}${tooLong ? " · 字数超出上限" : ""}`;
@@ -1251,6 +1269,7 @@ export function createMediaTasksAndAiGenController(
         idempotencyKey: operationId,
         rawPrompt,
         activePresets: imageOnly ? [] : activePresetIds,
+        maxPromptChars: currentModel3dPromptLimit(),
         referenceImage: reference,
         assetProfile,
         ...(selected3dRef ? { providerId: selected3dRef.providerId, modelId: selected3dRef.modelId } : {}),

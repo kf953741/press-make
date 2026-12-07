@@ -171,6 +171,16 @@ describe("P0-3, P1-6 & P2-10: Workshop 3D Reference Image, Auto-Grow Textarea, P
 
     const withNone = composeAi3dPrompt(basePrompt, []);
     expect(withNone).toBe(basePrompt);
+
+    // Budget-aware composition fits only clauses within maxChars and never blocks or mutates a 600-char prompt.
+    const nearLimit = "x".repeat(550);
+    const partialFit = composeAi3dPrompt(nearLimit, DEFAULT_AI3D_PRESET_IDS, 600);
+    expect(partialFit.length).toBeLessThanOrEqual(600);
+    expect(partialFit).toContain("no base");
+    expect(partialFit).not.toContain("game-ready");
+
+    const exact600 = `${"x".repeat(599)}Z`;
+    expect(composeAi3dPrompt(exact600, DEFAULT_AI3D_PRESET_IDS, 600)).toBe(exact600);
   });
 
   it("P0-3 & P2-10: buildAi3dGeneratePayload switches to image-to-3d when referenceImage is selected and text-to-3d when cleared", () => {
@@ -441,6 +451,27 @@ describe("P0-3, P1-6 & P2-10: Workshop 3D Reference Image, Auto-Grow Textarea, P
     expect(secondCall.prompt).not.toContain("no base");
     expect(secondCall.prompt).not.toContain("game-ready");
     expect(promptTextarea.value).toBe("绯红战姬双刃角色");
+
+    // 4) Default preset chips must not lock out a valid 600-char Voxa prompt, while 601 chars remains blocked.
+    ctrl.togglePromptPreset("no-base");
+    ctrl.togglePromptPreset("game-poly");
+    ctrl.togglePromptPreset("natural-pose");
+    promptTextarea.value = "x".repeat(601);
+    expect(ctrl.syncAi3dPromptLimit()).toBe(true);
+    expect(promptLimit.textContent).toContain("601/600");
+    expect(promptLimit.textContent).toContain("预设另占");
+    expect(promptTextarea.getAttribute("aria-invalid")).toBe("true");
+    expect(genBtn.disabled).toBe(true);
+
+    const exact600 = `${"x".repeat(599)}Z`;
+    promptTextarea.value = exact600;
+    expect(ctrl.syncAi3dPromptLimit()).toBe(false);
+    expect(promptTextarea.getAttribute("aria-invalid")).toBeNull();
+    expect(genBtn.disabled).toBe(false);
+    await ctrl.handleAi3d(false);
+    expect(generateModel3dAsset).toHaveBeenCalledTimes(3);
+    const thirdCall = (generateModel3dAsset.mock.calls[2] as unknown as [Record<string, unknown>])[0];
+    expect(thirdCall.prompt).toBe(exact600);
   });
 
   it("P1-6 & UX guardrails: formats stage-aware 3D status, friendly 429 queue messages, multi-line textarea HTML, and zero innerHTML", async () => {

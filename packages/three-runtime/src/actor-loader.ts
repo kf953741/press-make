@@ -116,14 +116,27 @@ export function createConfiguredGltfLoader(options: ConfiguredGltfLoaderOptions 
   return loader;
 }
 
-export async function loadConfiguredGlb(
+const defaultGltfLoadAsync = GLTFLoader.prototype.loadAsync;
+const defaultGltfLoad = GLTFLoader.prototype.load;
+
+export function loadConfiguredGlb(
   loader: GLTFLoader, url: string, signal: AbortSignal,
 ): ReturnType<GLTFLoader["loadAsync"]> {
-  const response = await fetch(url, { signal });
-  if (!response.ok) throw new Error(`Model request failed (${response.status})`);
-  const bytes = await response.arrayBuffer();
-  signal.throwIfAborted();
-  return loader.parseAsync(bytes, THREE.LoaderUtils.extractUrlBase(url));
+  if (signal.aborted) {
+    try { signal.throwIfAborted(); }
+    catch (err) { return Promise.reject(err); }
+  }
+  if (loader.loadAsync !== defaultGltfLoadAsync || loader.load !== defaultGltfLoad) {
+    try { return loader.loadAsync(url); }
+    catch (err) { return Promise.reject(err); }
+  }
+  return (async () => {
+    const response = await fetch(url, { signal });
+    if (!response.ok) throw new Error(`Model request failed (${response.status})`);
+    const bytes = await response.arrayBuffer();
+    signal.throwIfAborted();
+    return loader.parseAsync(bytes, THREE.LoaderUtils.extractUrlBase(url));
+  })();
 }
 
 export interface LoadActorWithContractOptions {
