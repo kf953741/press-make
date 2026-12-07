@@ -25,11 +25,11 @@ vfx.spawn("azure-dragon-slash", { position: [x, 0, z], rotationY: yaw });
 | `schemaVersion` | `1` (required) | Exact literal `1`. |
 | `id` | `string` (required) | Strict slug `/^[a-z0-9][a-z0-9_-]{0,63}$/`; must not collide with the 26 built-in preset IDs. |
 | `name` | `string` (required) | 1–80 chars display name. |
-| `basePreset` | `VfxPresetId` (optional) | **Mode 1 Remix**: inherit any of the 26 built-in presets, override `palette`/`scale`/`durationScale`/`intensityScale`/`surfaceMode`, and append `layers` (or set `replaceLayers: true`). |
+| `basePreset` | `VfxPresetId` (optional) | Inherit any of the 26 built-in presets and append `layers`. Set `replaceLayers: true` to keep the base paths and use the new layers and their timing. |
 | `palette` | `VfxPaletteId \| string[]` | 10 named palettes (`blood/ember/gold/toxic/jade/frost/azure/arcane/rose/ash`) or 1–8 `#rrggbb` hex colors. |
 | `surfaceMode` | `"daylight" \| "dark"` | Defaults to `"daylight"` safety checks; omit to inherit manager's mode. |
 | `durationSec` | `number` | Clamped `[0.15, 12]` (auto-inferred from layers if omitted). |
-| `paths` | `VfxPathSpec[]` | ≤ 8 paths, 2–32 `[x, y, z]` points each, coords clamped `[-25, 25]`, optional `closed: true`. |
+| `paths` | `VfxPathSpec[]` | ≤ 8 custom paths, 2–32 `[x, y, z]` points each, coords clamped `[-25, 25]`, optional `closed: true`. A layer can reference a custom path or a path from its base preset. |
 | `layers` | `VfxLayerSpec[]` | ≤ 12 layers; ≥ 1 spatial layer (`particles`/`ribbon`/`mesh`) required unless remixing `basePreset` with `replaceLayers: false`. |
 
 ### Layer Types & Shorthands

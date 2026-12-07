@@ -278,7 +278,7 @@ function isEngineAllowed(
 ): boolean {
   if (constraint === "all") return true;
   if (constraint === "three-3d") {
-    return ctx.engineId === undefined || ctx.engineId === "three-3d";
+    return ctx.engineId === "three-3d";
   }
   if (ctx.engineId !== undefined) {
     return ctx.engineId === "godot-4";
@@ -810,13 +810,12 @@ export class OperationRegistry {
     }
     if (
       invocation.operation.engineConstraint === "three-3d" &&
-      ctx.engineId !== undefined &&
-      ctx.engineId !== "three-3d"
+      !isEngineAllowed(ctx, "three-3d")
     ) {
       return {
         allowed: false,
         code: "ENGINE_MISMATCH",
-        reason: `Operation "${invocation.operationId}" is only available on three-3d projects (current engine: ${ctx.engineId}).`,
+        reason: `Operation "${invocation.operationId}" is only available on three-3d projects (current engine: ${ctx.engineId ?? "unknown"}).`,
       };
     }
 
@@ -1545,6 +1544,7 @@ const CANONICAL_CORE_OPERATIONS: readonly CanonicalOperationSpecInput[] = [
         },
         outputPath: {
           type: "string",
+          maxLength: 1024,
           description:
             'create_vfx_recipe: optional workspace-relative .vfx.json path (default: "src/vfx/<id>.vfx.json").',
         },

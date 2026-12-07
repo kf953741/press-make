@@ -1,9 +1,9 @@
 import { mkdir, readFile, writeFile } from "node:fs/promises";
-import { createServer, type Server } from "node:http";
+import { createServer } from "node:http";
 import { createRequire } from "node:module";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { chromium, type Browser, type Page } from "playwright-core";
+import { chromium, type Browser, type BrowserContext, type Page } from "playwright-core";
 import {
   sanitizeVfxRecipe,
   type VfxRecipeBudgetSummary,
@@ -14,6 +14,10 @@ import { chromiumPlatformArgs, chromiumRenderingArgs, resolveChromiumBinary } fr
 
 const DEFAULT_SAMPLE_FRACTIONS: readonly number[] = [0.22, 0.5, 0.78];
 const DEFAULT_FRAME_SIZE = 320;
+const MIN_VISIBLE_PIXELS = 120;
+const MAX_CLIPPED_WHITE_RATIO = 0.25;
+const MAX_SHOWCASE_RECIPES = 26;
+const MAX_SHOWCASE_PIXELS = 16_000_000;
 const ALLOWED_VFX_LAB_FILES = new Set([
   "index.js",
   "layers.js",
@@ -219,6 +223,28 @@ function renderSingleRecipeToFrames(recipe, surfaceMode, sampleFractions, frameS
   renderer.setSize(frameSize, frameSize, false);
   renderer.outputColorSpace = THREE.SRGBColorSpace;
 
+  const resources = [];
+  const track = (resource) => {
+    resources.push(resource);
+    return resource;
+  };
+  let result;
+  let disposedResources;
+  try {
+    result = renderRecipeFrames(renderer, track, recipe, surfaceMode, sampleFractions, frameSize);
+  } finally {
+    try {
+      for (const resource of resources.reverse()) resource.dispose();
+      disposedResources =
+        renderer.info.memory.geometries + renderer.info.memory.textures + renderer.info.programs.length;
+    } finally {
+      renderer.dispose();
+    }
+  }
+  return { ...result, metrics: { ...result.metrics, disposedResources } };
+}
+
+function renderRecipeFrames(renderer, track, recipe, surfaceMode, sampleFractions, frameSize) {
   const gl = renderer.getContext();
   const isWebGL2 = renderer.capabilities.isWebGL2 === true;
   let rendererInfo = "WebGL2";
@@ -233,21 +259,21 @@ function renderSingleRecipeToFrames(recipe, surfaceMode, sampleFractions, frameS
   const isDay = surfaceMode !== "dark";
   scene.background = new THREE.Color(isDay ? "#d9dee3" : "#0b101c");
 
-  const tileTex = createStoneTileTexture(surfaceMode);
-  const groundGeo = new THREE.PlaneGeometry(24, 24);
-  const groundMat = new THREE.MeshBasicMaterial({ map: tileTex });
+  const tileTex = track(createStoneTileTexture(surfaceMode));
+  const groundGeo = track(new THREE.PlaneGeometry(24, 24));
+  const groundMat = track(new THREE.MeshBasicMaterial({ map: tileTex }));
   const ground = new THREE.Mesh(groundGeo, groundMat);
   ground.rotation.x = -Math.PI / 2;
   ground.position.y = 0;
   scene.add(ground);
 
-  const ringGeo = new THREE.RingGeometry(1.48, 1.52, 64);
-  const ringMat = new THREE.MeshBasicMaterial({
+  const ringGeo = track(new THREE.RingGeometry(1.48, 1.52, 64));
+  const ringMat = track(new THREE.MeshBasicMaterial({
     color: isDay ? "#aeb8c2" : "#24324c",
     side: THREE.DoubleSide,
     transparent: true,
     opacity: isDay ? 0.55 : 0.45,
-  });
+  }));
   const refRing = new THREE.Mesh(ringGeo, ringMat);
   refRing.rotation.x = -Math.PI / 2;
   refRing.position.y = 0.005;
@@ -261,13 +287,11 @@ function renderSingleRecipeToFrames(recipe, surfaceMode, sampleFractions, frameS
   renderer.render(scene, camera);
   const bgRgba = readFlippedRgba(gl, frameSize, frameSize);
   const glErrors = drainGlErrors(gl);
-  const baseGeom = renderer.info.memory.geometries;
-  const baseTex = renderer.info.memory.textures;
 
-  const vfx = createVfxLabManager(scene, {
+  const vfx = track(createVfxLabManager(scene, {
     surfaceMode,
     maxActiveInstances: 8,
-  });
+  }));
   vfx.registerRecipe(recipe);
   const handle = vfx.spawn(recipe.id, {
     position: [0, 0, 0],
@@ -326,21 +350,9 @@ function renderSingleRecipeToFrames(recipe, surfaceMode, sampleFractions, frameS
     frameImages.push({ fraction, simTime, canvas: tileCanvas });
   }
 
-  vfx.dispose();
-  const afterGeom = renderer.info.memory.geometries;
-  const afterTex = renderer.info.memory.textures;
-  const disposedResources = Math.max(0, (afterGeom - baseGeom) + (afterTex - baseTex));
-
-  groundGeo.dispose();
-  groundMat.dispose();
-  tileTex.dispose();
-  ringGeo.dispose();
-  ringMat.dispose();
-  renderer.dispose();
-
   const clippedWhiteRatio =
     totalNonBg > 0 ? Math.round((totalClippedWhite / totalNonBg) * 10000) / 10000 : 0;
-  const hasVisibleVfx = maxNonBg >= 120;
+  const hasVisibleVfx = maxNonBg >= ${MIN_VISIBLE_PIXELS};
 
   return {
     frameImages,
@@ -351,7 +363,6 @@ function renderSingleRecipeToFrames(recipe, surfaceMode, sampleFractions, frameS
       totalNonBgPixels: totalNonBg,
       perFrameMetrics,
       glErrors,
-      disposedResources,
       rendererInfo,
       isWebGL2,
     },
@@ -382,7 +393,9 @@ function drawRecipeRow(ctx, yOffset, recipe, surfaceMode, frameSize, gap, pad, h
     "  |  leak=" +
     metrics.disposedResources;
   ctx.font = "500 12px ui-monospace, SFMono-Regular, Menlo, monospace";
-  ctx.fillStyle = metrics.hasVisibleVfx && metrics.clippedWhiteRatio < 0.25 && metrics.disposedResources === 0
+  const clipped = metrics.perFrameMetrics.some((frame) =>
+    frame.nonBgPixels >= ${MIN_VISIBLE_PIXELS} && frame.clippedWhiteRatio >= ${MAX_CLIPPED_WHITE_RATIO});
+  ctx.fillStyle = metrics.hasVisibleVfx && !clipped && metrics.disposedResources === 0
     ? "#4ade80"
     : "#facc15";
   const badgeW = ctx.measureText(badge).width;
@@ -489,15 +502,14 @@ window.__pmRenderVfxShowcase = ({ recipes, surfaceMode, sampleFractions, frameSi
 `;
 }
 
-async function startPreviewServer(): Promise<{ server: Server; url: string; close: () => Promise<void> }> {
+async function startPreviewServer(): Promise<{ url: string; close: () => Promise<void> }> {
   const vendor = resolvePreviewVendorPaths();
   const html = buildHarnessHtml();
   const harnessJs = buildHarnessScript();
 
   const server = createServer(async (req, res) => {
-    const reqUrl = new URL(req.url ?? "/", "http://127.0.0.1");
-    const p = reqUrl.pathname;
     try {
+      const p = new URL(req.url ?? "/", "http://127.0.0.1").pathname;
       if (p === "/favicon.ico") {
         res.writeHead(204);
         res.end();
@@ -539,30 +551,32 @@ async function startPreviewServer(): Promise<{ server: Server; url: string; clos
       }
       res.writeHead(404);
       res.end("Not found");
-    } catch (err) {
+    } catch {
       res.writeHead(500);
-      res.end(err instanceof Error ? err.message : String(err));
+      res.end("Preview resource unavailable");
     }
   });
 
-  await new Promise<void>((resolve, reject) => {
-    server.once("error", reject);
-    server.listen(0, "127.0.0.1", () => resolve());
+  let closing: Promise<void> | undefined;
+  const close = () => closing ??= new Promise<void>((resolve) => {
+    server.close(() => resolve());
+    server.closeAllConnections();
   });
-  const addr = server.address();
-  if (!addr || typeof addr === "string") {
-    server.close();
-    throw new Error("Failed to bind local VFX preview server");
+  try {
+    await new Promise<void>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(0, "127.0.0.1", () => {
+        server.off("error", reject);
+        resolve();
+      });
+    });
+    const addr = server.address();
+    if (!addr || typeof addr === "string") throw new Error("Failed to bind local VFX preview server");
+    return { url: `http://127.0.0.1:${addr.port}/`, close };
+  } catch (error) {
+    await close();
+    throw error;
   }
-  const url = `http://127.0.0.1:${addr.port}/`;
-  return {
-    server,
-    url,
-    close: () =>
-      new Promise<void>((resolve) => {
-        server.close(() => resolve());
-      }),
-  };
 }
 
 function decodePngDataUrl(dataUrl: string): Buffer {
@@ -580,12 +594,17 @@ async function withPreviewPage<T>(
   options.signal?.throwIfAborted();
   const { url, close } = await startPreviewServer();
   let browser: Browser | undefined;
+  let context: BrowserContext | undefined;
+  let page: Page | undefined;
+  let closingBrowser: Promise<void> | undefined;
+  const closeBrowser = () => browser && (closingBrowser ??= browser.close());
   const onAbort = () => {
-    void browser?.close().catch(() => {});
+    void closeBrowser()?.catch(() => {});
   };
   options.signal?.addEventListener("abort", onAbort, { once: true });
 
   try {
+    options.signal?.throwIfAborted();
     const resolvedBin = await resolveChromiumBinary(options.executablePath);
     options.signal?.throwIfAborted();
     browser = await chromium.launch({
@@ -604,11 +623,12 @@ async function withPreviewPage<T>(
         ...chromiumRenderingArgs(true, false),
       ],
     });
-    const context = await browser.newContext({
+    options.signal?.throwIfAborted();
+    context = await browser.newContext({
       viewport: { width: 1280, height: 960 },
       serviceWorkers: "block",
     });
-    const page = await context.newPage();
+    page = await context.newPage();
     const consoleErrors: string[] = [];
     page.on("console", (msg) => {
       if (msg.type() === "error") consoleErrors.push(msg.text());
@@ -623,11 +643,22 @@ async function withPreviewPage<T>(
       undefined,
       { timeout: 15_000 },
     );
-    return await run(page, consoleErrors);
+    const result = await run(page, consoleErrors);
+    options.signal?.throwIfAborted();
+    return result;
+  } catch (error) {
+    options.signal?.throwIfAborted();
+    throw error;
   } finally {
     options.signal?.removeEventListener("abort", onAbort);
-    await browser?.close().catch(() => {});
-    await close().catch(() => {});
+    const serverClosed = close();
+    try {
+      await page?.close().catch(() => {});
+      await context?.close().catch(() => {});
+      await closeBrowser();
+    } finally {
+      await serverClosed;
+    }
   }
 }
 
@@ -644,6 +675,19 @@ interface RawBrowserPreviewOutput {
   pngDataUrl: string;
 }
 
+function isHealthyVfx(rendered: RawBrowserPreviewOutput, consoleErrors: readonly string[]): boolean {
+  return rendered.isWebGL2 && rendered.hasVisibleVfx &&
+    consoleErrors.length === 0 && rendered.glErrors.length === 0 && rendered.disposedResources === 0 &&
+    rendered.perFrameMetrics.every((frame) =>
+      frame.nonBgPixels < MIN_VISIBLE_PIXELS || frame.clippedWhiteRatio < MAX_CLIPPED_WHITE_RATIO);
+}
+
+function normalizeFrameSize(input: number | undefined): number {
+  return input !== undefined && Number.isFinite(input)
+    ? Math.max(128, Math.min(512, Math.round(input)))
+    : DEFAULT_FRAME_SIZE;
+}
+
 /**
  * Renders a declarative custom 3D VFX recipe in headless Chromium WebGL2 (Three.js r174)
  * against a calibrated 84.5% bright sunlit stone-tile stage (`daylight`) or deep night stage (`dark`),
@@ -653,17 +697,18 @@ export async function renderVfxRecipePreview(
   recipeInput: unknown,
   options: RenderVfxRecipePreviewOptions = {},
 ): Promise<VfxRecipePreviewResult> {
-  const surfaceMode: VfxSurfaceMode = options.surfaceMode === "dark" ? "dark" : "daylight";
-  const sanitized = sanitizeVfxRecipe(recipeInput, { surfaceMode });
+  options.signal?.throwIfAborted();
+  const sanitized = sanitizeVfxRecipe(recipeInput, options.surfaceMode ? { surfaceMode: options.surfaceMode } : undefined);
   if (!sanitized.ok) {
     throw new Error(`Invalid VFX recipe for preview: ${sanitized.errors.join("; ")}`);
   }
+  const surfaceMode = sanitized.budget.effectiveSurfaceMode;
 
   const sampleFractions =
     options.sampleFractions && options.sampleFractions.length > 0
       ? options.sampleFractions.slice(0, 6)
       : DEFAULT_SAMPLE_FRACTIONS;
-  const frameSize = Math.max(128, Math.min(512, Math.round(options.frameSize ?? DEFAULT_FRAME_SIZE)));
+  const frameSize = normalizeFrameSize(options.frameSize);
 
   const raw = await withPreviewPage(options, async (page, consoleErrors) => {
     const rendered = (await page.evaluate(
@@ -688,18 +733,11 @@ export async function renderVfxRecipePreview(
   if (options.outputPngPath) {
     writtenPath = path.resolve(options.outputPngPath);
     await mkdir(path.dirname(writtenPath), { recursive: true });
-    await writeFile(writtenPath, pngBuffer);
+    await writeFile(writtenPath, pngBuffer, { signal: options.signal });
   }
 
-  const ok =
-    raw.rendered.isWebGL2 &&
-    raw.rendered.hasVisibleVfx &&
-    raw.consoleErrors.length === 0 &&
-    raw.rendered.glErrors.length === 0 &&
-    raw.rendered.disposedResources === 0;
-
   return {
-    ok,
+    ok: isHealthyVfx(raw.rendered, raw.consoleErrors),
     recipeId: sanitized.recipe.id,
     recipeName: sanitized.recipe.name,
     surfaceMode,
@@ -729,8 +767,19 @@ export async function renderVfxRecipeShowcase(
   recipeInputs: readonly unknown[],
   options: RenderVfxRecipeShowcaseOptions,
 ): Promise<VfxRecipeShowcaseResult> {
+  options.signal?.throwIfAborted();
   if (recipeInputs.length === 0) {
     throw new Error("renderVfxRecipeShowcase requires at least 1 recipe");
+  }
+  const sampleFractions =
+    options.sampleFractions && options.sampleFractions.length > 0
+      ? options.sampleFractions.slice(0, 6)
+      : DEFAULT_SAMPLE_FRACTIONS;
+  const frameSize = normalizeFrameSize(options.frameSize);
+  const showcaseWidth = 32 + sampleFractions.length * frameSize + (sampleFractions.length - 1) * 12;
+  const showcaseHeight = 50 + recipeInputs.length * (frameSize + 58);
+  if (recipeInputs.length > MAX_SHOWCASE_RECIPES || showcaseWidth * showcaseHeight > MAX_SHOWCASE_PIXELS) {
+    throw new Error("VFX showcase exceeds the recipe or canvas size budget");
   }
   const surfaceMode: VfxSurfaceMode = options.surfaceMode === "dark" ? "dark" : "daylight";
   const sanitizedList: Array<{
@@ -745,12 +794,6 @@ export async function renderVfxRecipeShowcase(
     }
     sanitizedList.push({ recipe: s.recipe, warnings: s.warnings, budget: s.budget });
   }
-
-  const sampleFractions =
-    options.sampleFractions && options.sampleFractions.length > 0
-      ? options.sampleFractions.slice(0, 6)
-      : DEFAULT_SAMPLE_FRACTIONS;
-  const frameSize = Math.max(128, Math.min(512, Math.round(options.frameSize ?? DEFAULT_FRAME_SIZE)));
 
   const raw = await withPreviewPage(options, async (page, consoleErrors) => {
     const rendered = (await page.evaluate(
@@ -777,19 +820,13 @@ export async function renderVfxRecipeShowcase(
   const pngBuffer = decodePngDataUrl(raw.rendered.pngDataUrl);
   const resolvedOut = path.resolve(options.outputPngPath);
   await mkdir(path.dirname(resolvedOut), { recursive: true });
-  await writeFile(resolvedOut, pngBuffer);
+  await writeFile(resolvedOut, pngBuffer, { signal: options.signal });
 
   const results: VfxRecipePreviewResult[] = sanitizedList.map((entry, idx) => {
     const item = raw.rendered.perRecipe[idx]!;
     const itemBuf = decodePngDataUrl(item.pngDataUrl);
-    const ok =
-      item.isWebGL2 &&
-      item.hasVisibleVfx &&
-      raw.consoleErrors.length === 0 &&
-      item.glErrors.length === 0 &&
-      item.disposedResources === 0;
     return {
-      ok,
+      ok: isHealthyVfx(item, raw.consoleErrors),
       recipeId: entry.recipe.id,
       recipeName: entry.recipe.name,
       surfaceMode,

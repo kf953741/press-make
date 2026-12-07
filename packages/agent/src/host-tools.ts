@@ -48,6 +48,7 @@ import {
   isOfflineArtSourcePath,
   isVoxaGenerationFeatureDisabled,
   sanitizeVfxRecipe,
+  VFX_RECIPE_LIMITS,
   type ArtDirection,
   type AudioAssetGenerationOutcome,
   type BriefFidelityPolicy,
@@ -645,10 +646,11 @@ function resolveMediaWaitBudgetMs(
 async function captureDestinationBaseHash(
   ctx: UnifiedHostToolContext,
   outputPath: string,
+  maxFileBytes = MAX_MODEL3D_FILE_BYTES,
 ): Promise<string | null> {
   try {
     const existing = await ctx.ops.readBytes(outputPath, {
-      maxFileBytes: MAX_MODEL3D_FILE_BYTES,
+      maxFileBytes,
       ...(ctx.signal ? { signal: ctx.signal } : {}),
     });
     return sha256Hex(existing);
@@ -1868,8 +1870,10 @@ async function executeHostOperation(
 
       const jsonBytes = Buffer.from(`${JSON.stringify(sanitized.recipe, null, 2)}\n`, "utf8");
       abortSignal?.throwIfAborted();
+      const expectedBaseHash = await captureDestinationBaseHash(ctx, safeOutputPath, VFX_RECIPE_LIMITS.maxJsonBytes);
       await ctx.ops.writeBytes(safeOutputPath, jsonBytes, {
-        maxFileBytes: 512 * 1024,
+        maxFileBytes: VFX_RECIPE_LIMITS.maxJsonBytes,
+        expectedBaseHash,
         ...(abortSignal ? { signal: abortSignal } : {}),
       });
 
@@ -1878,28 +1882,28 @@ async function executeHostOperation(
       const images: Array<{ dataUrl: string; mediaType: "image/png" | "image/jpeg" | "image/webp" }> = [];
       let previewSummary: Record<string, unknown> | undefined;
       if (rawArgs.preview !== false && ctx.callbacks?.previewVfxRecipe) {
-        abortSignal?.throwIfAborted();
-        const previewOut = await ctx.callbacks.previewVfxRecipe({
-          recipe: sanitized.recipe,
-          surfaceMode: effectiveSurfaceMode,
-          outputPath: safeOutputPath,
-          workspaceDir: ctx.workspaceDir,
-          ...(abortSignal ? { signal: abortSignal } : {}),
-        });
-        abortSignal?.throwIfAborted();
-        if (typeof previewOut.pngDataUrl === "string" && previewOut.pngDataUrl.trim()) {
-          const parsed = parseImageDataUrl(previewOut.pngDataUrl);
-          if (parsed) {
-            images.push({ dataUrl: parsed.dataUrl, mediaType: parsed.mediaType });
+        try {
+          abortSignal?.throwIfAborted();
+          const previewOut = await ctx.callbacks.previewVfxRecipe({
+            recipe: sanitized.recipe,
+            surfaceMode: effectiveSurfaceMode,
+            outputPath: safeOutputPath,
+            workspaceDir: ctx.workspaceDir,
+            ...(abortSignal ? { signal: abortSignal } : {}),
+          });
+          abortSignal?.throwIfAborted();
+          if (typeof previewOut.pngDataUrl === "string" && previewOut.pngDataUrl.trim()) {
+            const parsed = parseImageDataUrl(previewOut.pngDataUrl);
+            if (parsed) {
+              images.push({ dataUrl: parsed.dataUrl, mediaType: parsed.mediaType });
+            }
           }
+          const { pngDataUrl: _omitDataUrl, ...restPreview } = previewOut;
+          previewSummary = restPreview;
+        } catch (error) {
+          abortSignal?.throwIfAborted();
+          previewSummary = { ok: false, error: error instanceof Error ? error.message : String(error) };
         }
-        const { pngDataUrl: _omitDataUrl, ...restPreview } = previewOut;
-        previewSummary = {
-          ...restPreview,
-          hasVisibleVfx: previewOut.hasVisibleVfx,
-          clippedWhiteRatio: previewOut.clippedWhiteRatio,
-          nonBgPixels: previewOut.nonBgPixels,
-        };
       }
 
       const payload: Record<string, unknown> = {

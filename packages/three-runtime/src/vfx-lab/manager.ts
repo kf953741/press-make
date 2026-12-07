@@ -15,7 +15,7 @@ import {
 } from "./layers.js";
 import { clamp, evalCurve, hexToRgb, paletteCacheKey, recolorLayers } from "./math.js";
 import { PathData } from "./path-data.js";
-import { VFX_PRESET_REGISTRY, getVfxPreset } from "./presets.js";
+import { getVfxPreset } from "./presets.js";
 import { compileVfxRecipe, sanitizeVfxRecipe, type CompiledVfxRecipe } from "./recipe.js";
 import {
   VFX_PRESET_IDS,
@@ -42,6 +42,7 @@ import {
 
 const DEFAULT_MAX_ACTIVE_INSTANCES = 32;
 const DEFAULT_BASE_RENDER_ORDER = 10;
+const MAX_POOLED_RECIPE_INSTANCES = 32;
 
 type PoolKind = "preset" | "registered" | "custom";
 
@@ -77,6 +78,7 @@ interface RegisteredRecipeEntry {
   readonly compiled: CompiledVfxRecipe;
   readonly metadata: VfxRegisteredRecipe;
   readonly poolKey: string;
+  daylight?: CompiledVfxRecipe;
 }
 
 interface ActiveVfxInstance {
@@ -145,8 +147,7 @@ export function createVfxLabManager(
   const maxActiveInstances = Number.isFinite(limit)
     ? Math.max(1, Math.floor(limit))
     : DEFAULT_MAX_ACTIVE_INSTANCES;
-  const maxCustomPoolKeys = Math.max(16, maxActiveInstances);
-  const maxCustomPooledTotal = Math.max(16, maxActiveInstances);
+  const maxPooledRecipes = Math.min(MAX_POOLED_RECIPE_INSTANCES, Math.max(16, maxActiveInstances));
   const managerIntensityScale = options?.intensityScale ?? 1.0;
   const toneCompress = options?.toneCompress === false ? 0 : 1;
   const managerSurfaceMode: VfxSurfaceMode = options?.surfaceMode === "dark" ? "dark" : "daylight";
@@ -186,15 +187,16 @@ export function createVfxLabManager(
   const qx90 = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(1, 0, 0), Math.PI / 2);
   const tmpVec = new THREE.Vector3();
 
-  const pool = new Map<string, PooledVfxResources[]>();
+  const presetPool = new Map<string, PooledVfxResources[]>();
+  // Insertion order tracks when each recipe bucket was last returned to the idle pool.
+  const recipePool = new Map<string, PooledVfxResources[]>();
   const registeredRecipes = new Map<string, RegisteredRecipeEntry>();
   const liveRegisteredPoolKeys = new Set<string>();
-  const customPoolLru: string[] = [];
   const activeList: ActiveVfxInstance[] = [];
 
   let disposed = false;
   let recipeRevision = 0;
-  let customPooledCount = 0;
+  let pooledRecipes = 0;
   let nextInstanceId = 0;
   let totalAllocated = 0;
   let poolHits = 0;
@@ -308,49 +310,27 @@ export function createVfxLabManager(
     resources.paletteKey = targetKey;
   }
 
-  function touchCustomLru(key: string): void {
-    const idx = customPoolLru.indexOf(key);
-    if (idx >= 0) customPoolLru.splice(idx, 1);
-    customPoolLru.push(key);
-  }
-
-  function evictCustomPoolIfNeeded(): void {
-    while (
-      customPoolLru.length > 0 &&
-      (customPooledCount > maxCustomPooledTotal || customPoolLru.length > maxCustomPoolKeys)
-    ) {
-      const oldestKey = customPoolLru[0]!;
-      const bucket = pool.get(oldestKey);
-      if (!bucket || bucket.length === 0) {
-        customPoolLru.shift();
-        pool.delete(oldestKey);
-        continue;
-      }
-      const victim = bucket.shift()!;
-      customPooledCount = Math.max(0, customPooledCount - 1);
-      disposeResources(victim);
-      if (bucket.length === 0) {
-        pool.delete(oldestKey);
-        customPoolLru.shift();
-      }
-    }
-  }
-
   function poolResources(resources: PooledVfxResources): void {
-    if (resources.poolKind === "registered" && !liveRegisteredPoolKeys.has(resources.poolKey)) {
+    const { poolKey, poolKind } = resources;
+    if (poolKind === "registered" && !liveRegisteredPoolKeys.has(poolKey)) {
       disposeResources(resources);
       return;
     }
-    let bucket = pool.get(resources.poolKey);
-    if (!bucket) {
-      bucket = [];
-      pool.set(resources.poolKey, bucket);
-    }
+    const pool = poolKind === "preset" ? presetPool : recipePool;
+    const bucket = pool.get(poolKey) ?? [];
     bucket.push(resources);
-    if (resources.poolKind === "custom") {
-      customPooledCount += 1;
-      touchCustomLru(resources.poolKey);
-      evictCustomPoolIfNeeded();
+    if (poolKind !== "preset") {
+      pooledRecipes += 1;
+      pool.delete(poolKey);
+    }
+    pool.set(poolKey, bucket);
+
+    if (pooledRecipes > maxPooledRecipes) {
+      const [oldestKey, oldestBucket] = recipePool.entries().next().value!;
+      const victim = oldestBucket.shift()!;
+      pooledRecipes -= 1;
+      if (oldestBucket.length === 0) recipePool.delete(oldestKey);
+      disposeResources(victim);
     }
   }
 
@@ -494,12 +474,23 @@ export function createVfxLabManager(
     };
   }
 
-  function resolveEffectTarget(effectId: VfxEffectId): SpawnTarget {
+  function resolveEffectTarget(effectId: VfxEffectId, surfaceMode?: VfxSurfaceMode): SpawnTarget {
     const custom = registeredRecipes.get(effectId);
     if (custom) {
-      const c = custom.compiled;
+      let c = custom.compiled;
+      let poolKey = custom.poolKey;
+      if (surfaceMode === "daylight" && c.defaultSurfaceMode === "dark") {
+        if (!custom.daylight) {
+          const daylight = sanitizeVfxRecipe(c.recipe, { surfaceMode });
+          if (!daylight.ok) throw new Error(`Invalid VFX recipe: ${daylight.errors.join("; ")}`);
+          custom.daylight = compileVfxRecipe(daylight.recipe);
+        }
+        c = custom.daylight;
+        poolKey = `${poolKey}:daylight`;
+        liveRegisteredPoolKeys.add(poolKey);
+      }
       return {
-        poolKey: custom.poolKey,
+        poolKey,
         poolKind: "registered",
         definition: c.definition,
         defaultScale: c.defaultScale,
@@ -521,13 +512,14 @@ export function createVfxLabManager(
     };
   }
 
-  function disposeBucketForKey(poolKey: string): void {
-    const bucket = pool.get(poolKey);
-    if (bucket) {
-      for (const res of bucket) {
-        disposeResources(res);
-      }
-      pool.delete(poolKey);
+  function retireRegistration(entry: RegisteredRecipeEntry): void {
+    for (const key of [entry.poolKey, `${entry.poolKey}:daylight`]) {
+      liveRegisteredPoolKeys.delete(key);
+      const bucket = recipePool.get(key);
+      if (!bucket) continue;
+      recipePool.delete(key);
+      pooledRecipes -= bucket.length;
+      for (const res of bucket) disposeResources(res);
     }
   }
 
@@ -539,35 +531,27 @@ export function createVfxLabManager(
     if (!res.ok) {
       throw new Error(`Invalid VFX recipe: ${res.errors.join("; ")}`);
     }
-    if (Object.hasOwn(VFX_PRESET_REGISTRY, res.recipe.id)) {
-      throw new Error(
-        `Cannot register custom VFX recipe with built-in preset id "${res.recipe.id}"; choose a unique custom id`,
-      );
-    }
     const compiled = compileVfxRecipe(res.recipe);
     const def = compiled.definition;
     const metadata: VfxRegisteredRecipe = {
       id: compiled.id,
       name: def.name,
       duration: def.duration,
-      swatch: def.swatch,
+      swatch: [...def.swatch],
       hasScreenCue: def.hasScreenCue,
       hasMangaCue: def.hasMangaCue,
       ...(res.recipe.basePreset !== undefined ? { basePreset: res.recipe.basePreset } : {}),
       ...(res.recipe.surfaceMode !== undefined ? { surfaceMode: res.recipe.surfaceMode } : {}),
       warnings: res.warnings,
       budget: res.budget,
-      recipe: res.recipe,
+      recipe: structuredClone(res.recipe),
     };
     return { compiled, metadata };
   }
 
   function commitRegistration(compiled: CompiledVfxRecipe, metadata: VfxRegisteredRecipe): VfxRegisteredRecipe {
     const existing = registeredRecipes.get(compiled.id);
-    if (existing) {
-      liveRegisteredPoolKeys.delete(existing.poolKey);
-      disposeBucketForKey(existing.poolKey);
-    }
+    if (existing) retireRegistration(existing);
     const poolKey = `recipe:${compiled.id}#${++recipeRevision}`;
     liveRegisteredPoolKeys.add(poolKey);
     registeredRecipes.set(compiled.id, { compiled, metadata, poolKey });
@@ -620,13 +604,13 @@ export function createVfxLabManager(
     const entry = registeredRecipes.get(id);
     if (!entry) return false;
     registeredRecipes.delete(id);
-    liveRegisteredPoolKeys.delete(entry.poolKey);
-    disposeBucketForKey(entry.poolKey);
+    retireRegistration(entry);
     return true;
   }
 
   function spawnTarget(target: SpawnTarget, spawnOpts?: VfxSpawnOptions): VfxInstanceHandle {
     const preset = target.definition;
+    const defaultScale = target.defaultScale;
     const palette = spawnOpts?.palette;
     const paletteKey = paletteCacheKey(palette);
 
@@ -648,9 +632,9 @@ export function createVfxLabManager(
     }
 
     if (spawnOpts?.scale !== undefined) {
-      applyScale(instanceRoot, spawnOpts.scale, target.defaultScale);
-    } else if (target.defaultScale !== 1) {
-      applyScale(instanceRoot, 1, target.defaultScale);
+      applyScale(instanceRoot, spawnOpts.scale, defaultScale);
+    } else if (defaultScale !== 1) {
+      applyScale(instanceRoot, 1, defaultScale);
     }
 
     while (activeList.length >= maxActiveInstances) {
@@ -659,15 +643,15 @@ export function createVfxLabManager(
       recycledOnOverflow += 1;
     }
 
+    const pool = target.poolKind === "preset" ? presetPool : recipePool;
     const bucket = pool.get(target.poolKey);
     const cached = bucket?.at(-1);
     const resources = cached ?? allocateResources(preset, target.poolKey, target.poolKind);
     applyPaletteIfNeeded(resources, palette, paletteKey);
     if (cached) {
       bucket!.pop();
-      if (target.poolKind === "custom") {
-        customPooledCount = Math.max(0, customPooledCount - 1);
-      }
+      if (bucket!.length === 0) pool.delete(target.poolKey);
+      if (target.poolKind !== "preset") pooledRecipes -= 1;
       poolHits += 1;
     } else {
       poolMisses += 1;
@@ -730,7 +714,7 @@ export function createVfxLabManager(
       },
       setScale(scale: number | VfxVec3Like) {
         if (disposed || !inst.resources) return;
-        applyScale(instanceRoot, scale, target.defaultScale);
+        applyScale(instanceRoot, scale, defaultScale);
       },
       stop() {
         if (!disposed) releaseInstance(inst);
@@ -740,19 +724,21 @@ export function createVfxLabManager(
 
   function spawn(presetId: VfxEffectId, spawnOpts?: VfxSpawnOptions): VfxInstanceHandle {
     if (disposed) return createInactiveHandle(presetId);
-    const target = resolveEffectTarget(presetId);
+    const target = resolveEffectTarget(presetId, spawnOpts?.surfaceMode);
     return spawnTarget(target, spawnOpts);
   }
 
   function spawnCustom(recipeInput: unknown, spawnOpts?: VfxSpawnOptions): VfxInstanceHandle {
     if (disposed) return createInactiveHandle("custom");
-    const sanitized = sanitizeVfxRecipe(recipeInput);
+    const surfaceMode = spawnOpts?.surfaceMode;
+    const sanitized = sanitizeVfxRecipe(recipeInput, surfaceMode ? { surfaceMode } : undefined);
     if (!sanitized.ok) {
       throw new Error(`Invalid VFX recipe: ${sanitized.errors.join("; ")}`);
     }
     const compiled = compileVfxRecipe(sanitized.recipe);
     const target: SpawnTarget = {
-      poolKey: `custom:${compiled.fingerprint}`,
+      // Sanitized JSON is canonical and bounded. Compare the whole recipe before reusing GPU objects.
+      poolKey: JSON.stringify(sanitized.recipe),
       poolKind: "custom",
       definition: compiled.definition,
       defaultScale: compiled.defaultScale,
@@ -822,12 +808,12 @@ export function createVfxLabManager(
 
   function getStats(): VfxLabStats {
     let pooledCount = 0;
-    for (const bucket of pool.values()) {
+    for (const bucket of presetPool.values()) {
       pooledCount += bucket.length;
     }
     return {
       activeCount: activeList.length,
-      pooledCount,
+      pooledCount: pooledCount + pooledRecipes,
       totalAllocated,
       maxActiveInstances,
       poolHits,
@@ -854,16 +840,15 @@ export function createVfxLabManager(
     while (activeList.length > 0) {
       releaseInstance(activeList[activeList.length - 1]!);
     }
-    for (const bucket of pool.values()) {
-      for (const resources of bucket) {
-        disposeResources(resources);
+    for (const pool of [presetPool, recipePool]) {
+      for (const bucket of pool.values()) {
+        for (const resources of bucket) disposeResources(resources);
       }
+      pool.clear();
     }
-    pool.clear();
     registeredRecipes.clear();
     liveRegisteredPoolKeys.clear();
-    customPoolLru.length = 0;
-    customPooledCount = 0;
+    pooledRecipes = 0;
     nullPath.dispose();
     blankTex.dispose();
     if (root.parent) {
@@ -872,13 +857,14 @@ export function createVfxLabManager(
     activeParticles = 0;
   }
 
-  if (options?.recipes) {
-    registerRecipes(options.recipes);
+  try {
+    if (options?.recipes) registerRecipes(options.recipes);
+    if (options?.warmup && options.warmup.length > 0) warmup(options.warmup);
+    scene.add(root);
+  } catch (error) {
+    dispose();
+    throw error;
   }
-  if (options?.warmup && options.warmup.length > 0) {
-    warmup(options.warmup);
-  }
-  scene.add(root);
 
   return {
     root,

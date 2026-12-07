@@ -1,9 +1,9 @@
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createRestrictedWorkspaceOps, generateProceduralGlbBuffer } from "@pressmake/core";
-import type { ExecutionPlanProposal, TurnQuestionnaire } from "@pressmake/protocol";
+import { VFX_RECIPE_LIMITS, type ExecutionPlanProposal, type TurnQuestionnaire } from "@pressmake/protocol";
 import {
   CodexCodingSession,
   LEGACY_TO_UNIFIED_TOOL_MAP,
@@ -229,6 +229,74 @@ describe("Cut 4 — Unified High-Cohesion Agent Tool Surface", () => {
 
   afterEach(async () => {
     await rm(tempRoot, { recursive: true, force: true });
+  });
+
+  it("keeps VFX recipe writes inside a Three.js execute workspace and rejects oversized inputs", async () => {
+    const ops = createRestrictedWorkspaceOps(workspaceDir);
+    const write = vi.spyOn(ops, "writeBytes");
+    const previewVfxRecipe = vi.fn();
+    const callbacks = { previewVfxRecipe };
+    const ctx = { workspaceDir, ops, callbacks, mode: "execute" as const, engineId: "three-3d" };
+    const recipe = { schemaVersion: 1, id: "safe", name: "Safe Recipe", basePreset: "crescent-slash" };
+    const args = { action: "create_vfx_recipe", recipe };
+    const plan = { ...ctx, mode: "plan" as const };
+    const spec = buildUnifiedHostTools(plan).find((t) => t.name === "pressmake_asset");
+    expect(getActionEnum(spec)).not.toContain(args.action);
+    expect(spec?.inputSchema.properties).not.toHaveProperty("recipe");
+    expect(await executeUnifiedHostTool(plan, "pressmake_asset", args)).toMatchObject({
+      ok: false, errorCode: "PLAN_MODE_READ_ONLY",
+    });
+    const unknownEngine = { workspaceDir, ops, callbacks, mode: "execute" as const };
+    expect(await executeUnifiedHostTool(unknownEngine, "pressmake_asset", args)).toMatchObject({
+      ok: false, errorCode: "ENGINE_MISMATCH",
+    });
+
+    const outside = path.join(tempRoot, "outside");
+    const outsideFile = path.join(outside, "protected.vfx.json");
+    await mkdir(outside);
+    await writeFile(outsideFile, "keep this file");
+    await symlink(outside, path.join(workspaceDir, "src/linked"), process.platform === "win32" ? "junction" : "dir");
+    const unsafePaths = [
+      outsideFile, "C:/outside.vfx.json", "src/../outside.vfx.json", "src/linked/protected.vfx.json",
+      "src/linked/new.vfx.json", "src/other.json",
+    ];
+    if (process.platform !== "win32") {
+      await symlink(outsideFile, path.join(workspaceDir, "src/linked-leaf.vfx.json"), "file");
+      unsafePaths.push("src/linked-leaf.vfx.json");
+    }
+    for (const outputPath of unsafePaths) {
+      expect((await executeUnifiedHostTool(ctx, "pressmake_asset", { ...args, outputPath })).ok, outputPath).toBe(false);
+    }
+    const oversized = await executeUnifiedHostTool(ctx, "pressmake_asset", {
+      ...args, recipe: { ...recipe, extra: "x".repeat(VFX_RECIPE_LIMITS.maxJsonBytes) },
+    });
+    expect(oversized.ok).toBe(false);
+    expect(oversized.details).toMatchObject({ issues: [{ code: "RECIPE_TOO_LARGE" }] });
+    expect(write).not.toHaveBeenCalled();
+    expect(previewVfxRecipe).not.toHaveBeenCalled();
+    expect(await readFile(outsideFile, "utf8")).toBe("keep this file");
+    await expect(readFile(path.join(outside, "new.vfx.json"))).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("keeps the saved recipe receipt when its optional preview fails", async () => {
+    const previewVfxRecipe = vi.fn(async () => { throw new Error("Browser unavailable"); });
+    const result = await executeUnifiedHostTool({
+      workspaceDir,
+      ops: createRestrictedWorkspaceOps(workspaceDir),
+      mode: "execute",
+      engineId: "three-3d",
+      callbacks: { previewVfxRecipe },
+    }, "pressmake_asset", {
+      action: "create_vfx_recipe",
+      recipe: { schemaVersion: 1, id: "saved", name: "Saved Recipe", layers: [{ type: "mesh" }] },
+    });
+    expect(result.ok).toBe(true);
+    expect(result.details).toMatchObject({
+      outputPath: "src/vfx/saved.vfx.json",
+      preview: { ok: false, error: "Browser unavailable" },
+    });
+    expect(JSON.parse(await readFile(path.join(workspaceDir, "src/vfx/saved.vfx.json"), "utf8")).id).toBe("saved");
+    expect(previewVfxRecipe).toHaveBeenCalledTimes(1);
   });
 
   it("exposes <= 10 unified tools for Web 2D/3D projects (zero Godot leakage) and <= 11 for Godot 4 projects", () => {

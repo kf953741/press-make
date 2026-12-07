@@ -9,7 +9,12 @@ import {
   GameConfigSchema,
   sanitizeVfxRecipe as sanitizeProtocolVfxRecipe,
 } from "@pressmake/protocol";
-import { sanitizeVfxRecipe as sanitizeRuntimeVfxRecipe } from "@pressmake/three-runtime/vfx-presets";
+import {
+  VFX_PRESET_IDS,
+  compileVfxRecipe,
+  getVfxPreset,
+  sanitizeVfxRecipe as sanitizeRuntimeVfxRecipe,
+} from "@pressmake/three-runtime/vfx-presets";
 import { computeTrackedSourceDigest, sha256FileStreaming } from "@pressmake/protocol/node";
 import { Three3DEngineAdapter } from "./index.js";
 import { VoxelArenaSim, type SimInput, type VoxelTuningValues } from "../templates/voxel-arena/src/game/sim.js";
@@ -546,8 +551,28 @@ describe("@pressmake/engine-three-3d — Skyward Drift scaffold, constrained Thr
           { type: "mesh", prim: "plane", noise: "none", fadeV0: 0, fadeV1: 0, core: 0.95, intensity: 4.5, grad: ["#ffffff", "#ffffff"] },
         ],
       },
+      { ...customRecipe, layers: [{ type: "mesh", sizeCurve: "constructor", noise: { toString: false } }] },
+      { ...customRecipe, extra: { ["__proto__"]: {} } },
+      { ...customRecipe, extra: customRecipe.name.repeat(50_000) },
     ]) {
       expect(sanitizeRuntimeVfxRecipe(sample)).toEqual(sanitizeProtocolVfxRecipe(sample));
+    }
+
+    for (const basePreset of VFX_PRESET_IDS) {
+      const recipe = { schemaVersion: 1, id: "custom-base", name: "Derived preset", basePreset };
+      const parsed = sanitizeProtocolVfxRecipe(recipe);
+      expect(parsed).toEqual(sanitizeRuntimeVfxRecipe(recipe));
+      if (!parsed.ok) throw new Error(parsed.errors.join("; "));
+      expect(parsed.budget.durationSec).toBe(compileVfxRecipe(parsed.recipe).definition.duration);
+      const inheritedPaths = getVfxPreset(basePreset).paths;
+      for (const { id: pathId } of inheritedPaths) {
+        const inherited = { ...recipe, replaceLayers: true, layers: [{ type: "ribbon", pathId, dur: 0.4 }] };
+        expect(sanitizeProtocolVfxRecipe(inherited)).toEqual(sanitizeRuntimeVfxRecipe(inherited));
+        expect(sanitizeProtocolVfxRecipe(inherited)).toMatchObject({ ok: true, budget: { durationSec: 0.4 } });
+      }
+      expect(sanitizeProtocolVfxRecipe({
+        ...recipe, layers: [{ type: "ribbon", pathId: "unknown-path" }],
+      })).toMatchObject({ ok: false, issues: [{ code: "UNKNOWN_PATH_ID" }] });
     }
 
     await mkdir(path.join(ws, "src", "vfx"), { recursive: true });

@@ -1,13 +1,18 @@
+import { once } from "node:events";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { Server } from "node:http";
+import { createConnection } from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { chromium, type Browser } from "playwright-core";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { decodeStandardPngRgba } from "./png.js";
 import { renderVfxRecipePreview } from "./vfx-preview.js";
 
 const tempDirs: string[] = [];
 
 afterEach(async () => {
+  vi.restoreAllMocks();
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop()!;
     await rm(dir, { recursive: true, force: true }).catch(() => {});
@@ -15,6 +20,93 @@ afterEach(async () => {
 });
 
 describe("WebGL2 custom VFX recipe preview & pixel health validator", () => {
+  const validRecipe = {
+    schemaVersion: 1, id: "preview-cleanup", name: "Preview Cleanup", layers: [{ type: "mesh" }],
+  };
+
+  it("closes a late-launched browser and the real listener when cancelled during launch", async () => {
+    const listen = vi.spyOn(Server.prototype, "listen");
+    let enteredLaunch!: () => void;
+    const launchStarted = new Promise<void>((resolve) => { enteredLaunch = resolve; });
+    let releaseLaunch!: () => void;
+    const launchGate = new Promise<void>((resolve) => { releaseLaunch = resolve; });
+    const browser = { close: vi.fn(async () => {}), newContext: vi.fn() };
+    vi.spyOn(chromium, "launch").mockImplementationOnce(async () => {
+      enteredLaunch();
+      await launchGate;
+      return browser as unknown as Browser;
+    });
+
+    const controller = new AbortController();
+    const cancel = new Error("Preview cancelled during launch");
+    const result = renderVfxRecipePreview(validRecipe, { signal: controller.signal });
+    const finished = result.catch((err: unknown) => err);
+    try {
+      await Promise.race([launchStarted, result]);
+      const server = listen.mock.contexts[0] as Server;
+      const address = server.address();
+      if (!address || typeof address === "string") throw new Error("No preview listener");
+      const connected = once(server, "connection");
+      const socket = createConnection(address.port, "127.0.0.1");
+      try {
+        const closed = once(socket, "close");
+        await connected;
+        controller.abort(cancel);
+        releaseLaunch();
+        expect(await finished).toBe(cancel);
+        await closed;
+        expect(server.listening).toBe(false);
+        expect(browser.newContext).not.toHaveBeenCalled();
+        expect(browser.close).toHaveBeenCalledTimes(1);
+      } finally {
+        socket.destroy();
+      }
+    } finally {
+      releaseLaunch();
+      await finished;
+    }
+  });
+
+  it.each(["evaluation error", "clipped frame"])("closes every resource on %s", async (scenario) => {
+    const listen = vi.spyOn(Server.prototype, "listen");
+    const page = {
+      on: vi.fn(),
+      goto: vi.fn(async () => {}),
+      waitForFunction: vi.fn(async () => {}),
+      close: vi.fn(async () => {}),
+      evaluate: vi.fn(),
+    };
+    const context = { newPage: vi.fn(async () => page), close: vi.fn(async () => {}) };
+    const browser = { newContext: vi.fn(async () => context), close: vi.fn(async () => {}) };
+    vi.spyOn(chromium, "launch").mockResolvedValueOnce(browser as unknown as Browser);
+    if (scenario === "evaluation error") {
+      page.evaluate.mockRejectedValueOnce(new Error("Renderer failed"));
+      await expect(renderVfxRecipePreview(validRecipe)).rejects.toThrow("Renderer failed");
+    } else {
+      page.evaluate.mockResolvedValueOnce({
+        isWebGL2: true,
+        hasVisibleVfx: true,
+        clippedWhiteRatio: 0.1,
+        nonBgPixels: 10_000,
+        totalNonBgPixels: 11_000,
+        disposedResources: 0,
+        rendererInfo: "WebGL2",
+        glErrors: [],
+        perFrameMetrics: [
+          { fraction: 0.2, simTime: 0.15, nonBgPixels: 1_000, clippedWhitePixels: 1_000, clippedWhiteRatio: 1 },
+          { fraction: 0.5, simTime: 0.375, nonBgPixels: 10_000, clippedWhitePixels: 0, clippedWhiteRatio: 0 },
+        ],
+        pngDataUrl: "data:image/png;base64,iVBORw0KGgo=",
+      });
+      const result = await renderVfxRecipePreview(validRecipe);
+      expect(result).toMatchObject({ ok: false, hasVisibleVfx: true, clippedWhiteRatio: 0.1 });
+    }
+    expect(page.close).toHaveBeenCalledTimes(1);
+    expect(context.close).toHaveBeenCalledTimes(1);
+    expect(browser.close).toHaveBeenCalledTimes(1);
+    expect((listen.mock.contexts[0] as Server).listening).toBe(false);
+  });
+
   it("renders an original custom VFX recipe on bright 84.5% daylight stone tiles with crisp contrast and zero VRAM leak", async () => {
     const dir = await mkdtemp(path.join(os.tmpdir(), "pm-vfx-preview-"));
     tempDirs.push(dir);
@@ -129,12 +221,12 @@ describe("WebGL2 custom VFX recipe preview & pixel health validator", () => {
         surfaceMode: "dark",
       },
       {
-        surfaceMode: "dark",
         sampleFractions: [0.25, 0.55],
         frameSize: 192,
       },
     );
     expect(darkRemix.ok).toBe(true);
+    expect(darkRemix.surfaceMode).toBe("dark");
     expect(darkRemix.hasVisibleVfx).toBe(true);
     expect(darkRemix.consoleErrors).toEqual([]);
     expect(darkRemix.glErrors).toEqual([]);

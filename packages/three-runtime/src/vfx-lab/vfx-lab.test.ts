@@ -882,6 +882,70 @@ describe("vfx-lab GPU 3D VFX core & 26 skill presets", () => {
     mgr.dispose();
   });
 
+  it("retires both surface variants on replacement and keeps in-flight resources isolated", () => {
+    const scene = new THREE.Scene();
+    const mgr = createVfxLabManager(scene);
+    const recipe = {
+      schemaVersion: 1,
+      id: "revisioned-recipe",
+      name: "Dark Ring",
+      surfaceMode: "dark",
+      intensityScale: 3,
+      layers: [{ type: "mesh", prim: "ring", core: 1, intensity: 5 }],
+    };
+    const metadata = mgr.registerRecipe(recipe);
+    const visible = mgr.spawn(recipe.id);
+    const day = mgr.spawn(recipe.id, { surfaceMode: "daylight", startTime: 0 });
+    const materialOf = (handle: typeof day) =>
+      (handle.root.children[0] as THREE.Mesh<THREE.BufferGeometry, THREE.ShaderMaterial>).material;
+    expect(materialOf(visible).uniforms.uIntensity!.value).toBe(15);
+    expect(materialOf(day).uniforms.uIntensity!.value).toBe(5.2);
+    expect(materialOf(day).uniforms.uCore!.value).toBe(0.65);
+    expect(materialOf(mgr.spawnCustom(recipe, { surfaceMode: "daylight" })).uniforms.uCore!.value).toBe(0.65);
+    const dayDispose = vi.spyOn(materialOf(day), "dispose");
+    const visibleDispose = vi.spyOn(materialOf(visible), "dispose");
+    day.stop();
+
+    mgr.registerRecipe({ ...recipe, name: "New Ring", layers: [{ type: "mesh", prim: "disc" }] });
+    expect(mgr.listRecipes().map(({ name }) => name)).toEqual(["New Ring"]);
+    expect(metadata.name).toBe("Dark Ring");
+    expect(dayDispose).toHaveBeenCalledTimes(1);
+    expect(visibleDispose).not.toHaveBeenCalled();
+    const replacement = mgr.spawn(recipe.id);
+    expect(materialOf(replacement)).not.toBe(materialOf(visible));
+    expect(visible.isActive()).toBe(true);
+    visible.stop();
+    expect(visibleDispose).toHaveBeenCalledTimes(1);
+    expect(mgr.getStats().pooledCount).toBe(0);
+    mgr.dispose();
+    expect(scene.children).toEqual([]);
+  });
+
+  it("bounds idle GPU allocations across unique ad-hoc recipes and repeated registered warmups", () => {
+    const mgr = createVfxLabManager(new THREE.Scene(), { maxActiveInstances: 100 });
+    const recipe = {
+      schemaVersion: 1, id: "pooled-mesh", name: "Pooled Mesh", layers: [{ type: "mesh" }],
+    };
+    const first = mgr.spawnCustom(recipe);
+    const mesh = first.root.children[0] as THREE.Mesh<THREE.BufferGeometry, THREE.ShaderMaterial>;
+    const disposeFirst = [mesh.geometry, mesh.material, mesh.material.uniforms.uRamp!.value as THREE.DataTexture]
+      .map((resource) => vi.spyOn(resource, "dispose"));
+    first.stop();
+    for (let i = 0; i < 40; i += 1) {
+      mgr.spawnCustom({ ...recipe, name: `Mesh ${i}` }).stop();
+      expect(mgr.getStats().pooledCount).toBeLessThanOrEqual(32);
+    }
+    for (const dispose of disposeFirst) expect(dispose).toHaveBeenCalledTimes(1);
+
+    mgr.registerRecipe(recipe);
+    for (let i = 0; i < 40; i += 1) mgr.warmup([recipe.id]);
+    expect(mgr.getStats().pooledCount).toBe(32);
+    expect(mgr.unregisterRecipe(recipe.id)).toBe(true);
+    expect(mgr.getStats().pooledCount).toBe(0);
+    mgr.dispose();
+    for (const dispose of disposeFirst) expect(dispose).toHaveBeenCalledTimes(1);
+  });
+
   it("is deterministic across reset() for custom recipes and fails closed on invalid or colliding recipes", () => {
     const scene = new THREE.Scene();
     const mgr = createVfxLabManager(scene, { maxActiveInstances: 1 });
@@ -904,6 +968,13 @@ describe("vfx-lab GPU 3D VFX core & 26 skill presets", () => {
       ]),
     ).toThrow(/Invalid VFX recipe/);
     expect(mgr.hasRecipe("good-one")).toBe(false);
+    for (const id of ["__proto__", "constructor", "prototype"]) {
+      expect(() => mgr.registerRecipes({
+        "valid-recipe": { schemaVersion: 1, name: "Valid", layers: [{ type: "mesh" }] },
+        [id]: { schemaVersion: 1, name: "Invalid", layers: [{ type: "mesh" }] },
+      })).toThrow(/reserved name/);
+      expect(mgr.listRecipes()).toEqual([]);
+    }
 
     // Invalid spawnCustom never evicts an active effect
     const active = mgr.spawn("flame-pillar", { startTime: 0 });

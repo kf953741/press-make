@@ -46,6 +46,8 @@ import {
 export const VFX_RECIPE_SCHEMA_VERSION = 1 as const;
 
 export const VFX_RECIPE_LIMITS = Object.freeze({
+  maxJsonBytes: 512 * 1024,
+  maxJsonDepth: 24,
   idPattern: /^[a-z0-9][a-z0-9_-]{0,63}$/,
   minNameLength: 1,
   maxNameLength: 80,
@@ -90,6 +92,83 @@ export const VFX_RECIPE_LIMITS = Object.freeze({
 export const VFX_RECIPE_CURVE_PRESETS: Readonly<Record<string, readonly VfxCurvePoint[]>> = VFX_CURVES;
 
 const RESERVED_IDS = new Set(["__proto__", "prototype", "constructor"]);
+const jsonEncoder = new TextEncoder();
+
+/** Check the raw input before coercion, copying, or building diagnostics. */
+function checkRecipeJson(input: unknown): VfxRecipeValidationIssue | null {
+  let remaining = VFX_RECIPE_LIMITS.maxJsonBytes;
+  const ancestors = new Set<object>();
+  const tooLarge = {
+    path: "$",
+    code: "RECIPE_TOO_LARGE",
+    message: `VFX recipe exceeds the ${VFX_RECIPE_LIMITS.maxJsonBytes}-byte JSON budget.`,
+  };
+  const notJson = {
+    path: "$",
+    code: "INVALID_DOCUMENT",
+    message: "VFX recipe must contain only plain JSON objects, dense arrays and primitive values.",
+  };
+
+  function chargeString(value: string): boolean {
+    // Code units are a lower bound on the UTF-8 byte count of a JSON string.
+    if (value.length + 2 > remaining) return false;
+    remaining -= jsonEncoder.encode(JSON.stringify(value)).byteLength;
+    return remaining >= 0;
+  }
+
+  function visit(value: unknown, depth: number): VfxRecipeValidationIssue | null {
+    if (depth > VFX_RECIPE_LIMITS.maxJsonDepth) {
+      return { path: "$", code: "RECIPE_TOO_DEEP", message: "VFX recipe exceeds the JSON nesting limit." };
+    }
+    if (typeof value === "string") return chargeString(value) ? null : tooLarge;
+    if (value === null || value === undefined || typeof value === "boolean" || typeof value === "number") {
+      // Optional JS fields and non-finite numbers are handled by field sanitizers.
+      remaining -= (JSON.stringify(value) ?? "null").length;
+      return remaining < 0 ? tooLarge : null;
+    }
+    if (typeof value !== "object") return notJson;
+    if (ancestors.has(value)) {
+      return { path: "$", code: "CYCLIC_RECIPE", message: "VFX recipe contains a circular reference." };
+    }
+
+    const isArray = Array.isArray(value);
+    const proto = Object.getPrototypeOf(value);
+    if (isArray ? proto !== Array.prototype : proto !== Object.prototype && proto !== null) return notJson;
+    if (Object.getOwnPropertySymbols(value).length > 0) return notJson;
+    remaining -= 2;
+    if (remaining < 0 || (isArray && value.length > remaining)) return tooLarge;
+    const keys = Object.getOwnPropertyNames(value);
+    if (isArray && (keys.pop() !== "length" || keys.length !== value.length)) return notJson;
+    if (keys.length > remaining) return tooLarge;
+    ancestors.add(value);
+    for (const [index, key] of keys.entries()) {
+      if (RESERVED_IDS.has(key)) {
+        return { path: "$", code: "RESERVED_KEY", message: `VFX recipe contains reserved key "${key}".` };
+      }
+      if (isArray && key !== String(index)) return notJson;
+      remaining -= Number(index > 0) + Number(!isArray);
+      if (remaining < 0 || (!isArray && !chargeString(key))) return tooLarge;
+      const field = Object.getOwnPropertyDescriptor(value, key);
+      if (!field?.enumerable || !("value" in field)) return notJson;
+      const issue = visit(field.value, depth + 1);
+      if (issue) return issue;
+    }
+    ancestors.delete(value);
+    return null;
+  }
+
+  try {
+    return visit(input, 0);
+  } catch {
+    return notJson;
+  }
+}
+
+function describeValue(value: unknown): string {
+  if (typeof value === "string") return value.length <= 96 ? value : `${value.slice(0, 96)}…`;
+  if (value === null || typeof value !== "object") return String(value);
+  return Array.isArray(value) ? "[array]" : "[object]";
+}
 const PRESET_ID_SET = new Set<string>(VFX_PRESET_IDS);
 const PALETTE_ID_SET = new Set<string>(VFX_PALETTE_IDS);
 const EASE_SET = new Set<string>([
@@ -231,7 +310,7 @@ function sanitizeEnum<T extends string>(
   if (typeof raw === "string" && allowed.has(raw)) {
     return raw as T;
   }
-  warnings.push(`${fieldPath}: unsupported value "${String(raw)}" replaced with "${fallback}"`);
+  warnings.push(`${fieldPath}: unsupported value "${describeValue(raw)}" replaced with "${fallback}"`);
   return fallback;
 }
 
@@ -246,7 +325,7 @@ function sanitizeHexColor(raw: unknown, fallback: string, fieldPath: string, war
       return `#${r}${r}${g}${g}${b}${b}`.toLowerCase();
     }
   }
-  warnings.push(`${fieldPath}: invalid hex color "${String(raw)}" replaced with safe fallback ${fallback}`);
+  warnings.push(`${fieldPath}: invalid hex color "${describeValue(raw)}" replaced with safe fallback ${fallback}`);
   return fallback;
 }
 
@@ -334,9 +413,8 @@ function sanitizeCurve(
 ): VfxCurvePoint[] {
   if (raw === undefined) return cloneCurve(fallback);
   if (typeof raw === "string") {
-    const preset = VFX_RECIPE_CURVE_PRESETS[raw];
-    if (preset) return cloneCurve(preset);
-    warnings.push(`${fieldPath}: unknown curve preset "${raw}", using default curve`);
+    if (Object.hasOwn(VFX_RECIPE_CURVE_PRESETS, raw)) return cloneCurve(VFX_RECIPE_CURVE_PRESETS[raw]!);
+    warnings.push(`${fieldPath}: unknown curve preset "${describeValue(raw)}", using default curve`);
     return cloneCurve(fallback);
   }
   if (!Array.isArray(raw) || raw.length === 0) {
@@ -418,7 +496,7 @@ function sanitizePaletteInput(
     issues.push({
       path: "palette",
       code: "INVALID_PALETTE",
-      message: `Unknown palette id "${raw}". Allowed named palettes: ${VFX_PALETTE_IDS.join(", ")} (or pass an array of #rrggbb hex colors).`,
+      message: `Unknown palette id "${describeValue(raw)}". Allowed named palettes: ${VFX_PALETTE_IDS.join(", ")} (or pass an array of #rrggbb hex colors).`,
     });
     return undefined;
   }
@@ -583,6 +661,11 @@ export function sanitizeVfxRecipe(
   const warnings: string[] = [];
   const issues: VfxRecipeValidationIssue[] = [];
 
+  const jsonIssue = checkRecipeJson(input);
+  if (jsonIssue) {
+    return { ok: false, warnings, issues: [jsonIssue], errors: [`${jsonIssue.path}: ${jsonIssue.message}`] };
+  }
+
   const root = asRecord(input);
   if (!root) {
     issues.push({
@@ -597,7 +680,7 @@ export function sanitizeVfxRecipe(
     issues.push({
       path: "schemaVersion",
       code: "INVALID_SCHEMA_VERSION",
-      message: `schemaVersion must be ${VFX_RECIPE_SCHEMA_VERSION} (got ${String(root.schemaVersion)}).`,
+      message: `schemaVersion must be ${VFX_RECIPE_SCHEMA_VERSION} (got ${describeValue(root.schemaVersion)}).`,
     });
   }
 
@@ -607,7 +690,13 @@ export function sanitizeVfxRecipe(
     issues.push({
       path: "id",
       code: "INVALID_ID",
-      message: `id "${String(rawId ?? "")}" must match /^[a-z0-9][a-z0-9_-]{0,63}$/ and cannot be a reserved name.`,
+      message: `id "${describeValue(rawId ?? "")}" must match /^[a-z0-9][a-z0-9_-]{0,63}$/ and cannot be a reserved name.`,
+    });
+  } else if (PRESET_ID_SET.has(id)) {
+    issues.push({
+      path: "id",
+      code: "PRESET_ID_COLLISION",
+      message: `Cannot register a custom recipe with built-in preset id "${id}".`,
     });
   }
 
@@ -641,7 +730,7 @@ export function sanitizeVfxRecipe(
     if (candidateSurface === "daylight" || candidateSurface === "dark") {
       explicitSurfaceMode = candidateSurface;
     } else {
-      warnings.push(`surfaceMode: unsupported value "${String(candidateSurface)}" replaced with "daylight"`);
+      warnings.push(`surfaceMode: unsupported value "${describeValue(candidateSurface)}" replaced with "daylight"`);
       explicitSurfaceMode = "daylight";
     }
   }
@@ -655,7 +744,7 @@ export function sanitizeVfxRecipe(
       issues.push({
         path: "basePreset",
         code: "INVALID_BASE_PRESET",
-        message: `Unknown basePreset "${String(root.basePreset)}". Must be one of the 26 built-in VFX preset IDs.`,
+        message: `Unknown basePreset "${describeValue(root.basePreset)}". Must be one of the 26 built-in VFX preset IDs.`,
       });
     }
   }
@@ -664,8 +753,20 @@ export function sanitizeVfxRecipe(
     root.replaceLayers !== undefined
       ? sanitizeBoolean(root.replaceLayers, false, "replaceLayers", warnings)
       : undefined;
+  if (replaceLayers && !basePreset) {
+    issues.push({
+      path: "replaceLayers",
+      code: "MISSING_BASE_PRESET",
+      message: "replaceLayers=true requires a basePreset.",
+    });
+  }
 
-  const palette = sanitizePaletteInput(root.palette, warnings, issues);
+  let palette = sanitizePaletteInput(root.palette, warnings, issues);
+  if (effectiveSurfaceMode === "daylight" && Array.isArray(palette) && palette.length > 1 &&
+    isFlatWhiteGradient(palette.map((c) => ({ t: 0, c })))) {
+    warnings.push("palette: flat near-white palette in daylight mode replaced with a chromatic palette.");
+    palette = SAFE_GRAD_DEFAULTS.map((stop) => stop.c);
+  }
 
   const scale =
     root.scale !== undefined
@@ -748,7 +849,7 @@ export function sanitizeVfxRecipe(
           issues.push({
             path: `${pPath}.id`,
             code: "INVALID_PATH_ID",
-            message: `Path id "${pid}" must match /^[a-z0-9][a-z0-9_-]{0,63}$/.`,
+            message: `Path id "${describeValue(pid)}" must match /^[a-z0-9][a-z0-9_-]{0,63}$/ and cannot be a reserved name.`,
           });
           continue;
         }
@@ -805,6 +906,9 @@ export function sanitizeVfxRecipe(
     }
   }
 
+  const baseDefinition = basePreset ? getVfxPreset(basePreset) : undefined;
+  const inheritedPathIds = new Set(baseDefinition?.paths.map((path) => path.id));
+
   const layers: VfxLayerSpec[] = [];
   let particleLayerCount = 0;
   let ribbonLayerCount = 0;
@@ -813,7 +917,9 @@ export function sanitizeVfxRecipe(
   let mangaLayerCount = 0;
   let totalParticles = 0;
   let totalRibbonStrands = 0;
-  let maxLayerEnd = 0;
+  let maxLayerEnd = baseDefinition && !replaceLayers
+    ? Math.max(baseDefinition.duration, computeLayersMaxEnd(baseDefinition.layers))
+    : 0;
 
   if (root.layers !== undefined) {
     if (!Array.isArray(root.layers)) {
@@ -843,7 +949,7 @@ export function sanitizeVfxRecipe(
           issues.push({
             path: `${lPath}.type`,
             code: "INVALID_LAYER_TYPE",
-            message: `Unsupported layer type "${String(lType)}". Expected "particles", "ribbon", "mesh", "screen", or "manga".`,
+            message: `Unsupported layer type "${describeValue(lType)}". Expected "particles", "ribbon", "mesh", "screen", or "manga".`,
           });
           continue;
         }
@@ -851,7 +957,15 @@ export function sanitizeVfxRecipe(
         const layerId =
           typeof lObj.id === "string" && lObj.id.trim().length > 0
             ? lObj.id.trim().slice(0, 64)
-            : `${id || "custom"}_l${i}`;
+            : `${id.slice(0, 60) || "custom"}_l${i}`;
+        if (RESERVED_IDS.has(layerId)) {
+          issues.push({
+            path: `${lPath}.id`,
+            code: "INVALID_LAYER_ID",
+            message: `Layer id "${layerId}" is reserved.`,
+          });
+          continue;
+        }
         const layerName =
           typeof lObj.name === "string" && lObj.name.trim().length > 0
             ? lObj.name.trim().slice(0, VFX_RECIPE_LIMITS.maxNameLength)
@@ -944,16 +1058,12 @@ export function sanitizeVfxRecipe(
         if (rawPathId !== undefined && rawPathId !== null) {
           if (typeof rawPathId === "string" && rawPathId.trim().length > 0) {
             pathId = rawPathId.trim();
-            if (!pathIds.has(pathId)) {
-              if (!basePreset || replaceLayers) {
-                issues.push({
-                  path: `${lPath}.pathId`,
-                  code: "UNKNOWN_PATH_ID",
-                  message: `Layer "${layerName}" references unknown pathId "${pathId}" (available paths: ${[...pathIds].join(", ") || "none"}).`,
-                });
-              } else {
-                warnings.push(`${lPath}.pathId: "${pathId}" is not declared in recipe.paths (will only bind if present in basePreset)`);
-              }
+            if (!pathIds.has(pathId) && !inheritedPathIds.has(pathId)) {
+              issues.push({
+                path: `${lPath}.pathId`,
+                code: "UNKNOWN_PATH_ID",
+                message: `Layer "${layerName}" references unknown pathId "${describeValue(pathId)}".`,
+              });
             }
           } else {
             warnings.push(`${lPath}.pathId: invalid pathId replaced with null`);
@@ -980,9 +1090,10 @@ export function sanitizeVfxRecipe(
                 warnings,
               )
             : undefined;
-        const grad = sanitizeGradient(
+        const defaultGradient = lType === "particles" ? DEFAULT_PARTICLE_SURF_GRAD : SAFE_GRAD_DEFAULTS;
+        let grad = sanitizeGradient(
           lObj.grad,
-          lType === "particles" ? DEFAULT_PARTICLE_SURF_GRAD : SAFE_GRAD_DEFAULTS,
+          defaultGradient,
           `${lPath}.grad`,
           warnings,
         );
@@ -994,8 +1105,9 @@ export function sanitizeVfxRecipe(
           isFlatWhiteGradient(grad)
         ) {
           warnings.push(
-            `${lPath}.grad: flat near-white gradient in daylight mode risks washing out against bright sunlit terrain; use deeper chromatic stops or set daylightRole: "ink" | "comic"`,
+            `${lPath}.grad: flat near-white gradient in daylight mode replaced with chromatic stops.`,
           );
+          grad = sanitizeGradient(undefined, defaultGradient, `${lPath}.grad`, warnings);
         }
 
         const alphaCurve = sanitizeCurve(
@@ -1184,7 +1296,7 @@ export function sanitizeVfxRecipe(
             issues.push({
               path: `${lPath}.pathId`,
               code: "MISSING_RIBBON_PATH",
-              message: `Ribbon layer "${layerName}" requires a valid pathId referencing recipe.paths.`,
+              message: `Ribbon layer "${layerName}" requires a valid pathId from the recipe or its base preset.`,
             });
             continue;
           }
@@ -1329,10 +1441,12 @@ export function sanitizeVfxRecipe(
   let tags: string[] | undefined;
   if (root.tags !== undefined) {
     if (Array.isArray(root.tags)) {
-      const cleaned = root.tags
-        .filter((t): t is string => typeof t === "string" && t.trim().length > 0)
-        .map((t) => t.trim().slice(0, 32))
-        .slice(0, VFX_RECIPE_LIMITS.maxTags);
+      const cleaned: string[] = [];
+      for (const tag of root.tags) {
+        const trimmed = typeof tag === "string" ? tag.trim() : "";
+        if (trimmed) cleaned.push(trimmed.slice(0, 32));
+        if (cleaned.length === VFX_RECIPE_LIMITS.maxTags) break;
+      }
       if (cleaned.length > 0) tags = cleaned;
     } else {
       warnings.push("tags: ignored non-array tags field");
@@ -1368,7 +1482,7 @@ export function sanitizeVfxRecipe(
     ...(replaceLayers !== undefined ? { replaceLayers } : {}),
     ...(palette !== undefined ? { palette } : {}),
     ...(scale !== undefined ? { scale } : {}),
-    ...(explicitDurationSec !== undefined ? { durationSec: explicitDurationSec } : !basePreset ? { durationSec: inferredDurationSec } : {}),
+    ...(explicitDurationSec !== undefined || !basePreset || replaceLayers ? { durationSec: inferredDurationSec } : {}),
     ...(durationScale !== undefined ? { durationScale } : {}),
     ...(intensityScale !== undefined ? { intensityScale } : {}),
     ...(explicitSurfaceMode !== undefined ? { surfaceMode: explicitSurfaceMode } : {}),
@@ -1478,6 +1592,11 @@ function cloneLayer(layer: VfxLayerSpec): VfxLayerSpec {
   };
 }
 
+function copyLayers(layers: readonly VfxLayerSpec[], palette?: VfxPaletteInput): VfxLayerSpec[] {
+  const copied = layers.map(cloneLayer);
+  return palette ? recolorLayers(copied, palette) : copied;
+}
+
 function computeLayersMaxEnd(layers: readonly VfxLayerSpec[]): number {
   let maxEnd = 0;
   for (const l of layers) {
@@ -1492,7 +1611,7 @@ function computeLayersMaxEnd(layers: readonly VfxLayerSpec[]): number {
 
 export function recipeFingerprint(recipe: VfxRecipeDocument): string {
   const canonical = JSON.stringify(recipe);
-  // Dual 32-bit FNV-1a + length for collision-resistant deterministic pool keying
+  // Compact deterministic label. The manager compares canonical recipe data for pool identity.
   let h1 = 0x811c9dc5;
   let h2 = 0x01000193;
   for (let i = 0; i < canonical.length; i += 1) {
@@ -1523,19 +1642,19 @@ export function compileVfxRecipe(recipe: VfxRecipeDocument): CompiledVfxRecipe {
     paths = [...pathMap.values()];
 
     if (recipe.replaceLayers) {
-      layers = recipe.palette ? recolorLayers(recipe.layers, recipe.palette) : recipe.layers.map(cloneLayer);
+      layers = copyLayers(recipe.layers, recipe.palette);
     } else {
-      const baseLayers = recipe.palette ? recolorLayers(base.layers, recipe.palette) : base.layers.map(cloneLayer);
+      const baseLayers = copyLayers(base.layers, recipe.palette);
       const appended = recipe.layers.map(cloneLayer);
       layers = [...baseLayers, ...appended];
     }
 
-    const derivedDur = Math.max(base.duration, computeLayersMaxEnd(layers));
-    duration = recipe.durationSec ?? Math.min(VFX_RECIPE_LIMITS.maxDurationSec, Math.max(VFX_RECIPE_LIMITS.minDurationSec, derivedDur));
+    const derivedDur = Math.max(recipe.replaceLayers ? 0 : base.duration, computeLayersMaxEnd(layers));
+    duration = recipe.durationSec ?? roundNum(Math.min(VFX_RECIPE_LIMITS.maxDurationSec, Math.max(VFX_RECIPE_LIMITS.minDurationSec, derivedDur)));
     swatch = recipe.swatch ?? base.swatch;
   } else {
     paths = recipe.paths.map((p) => ({ ...p, points: p.points.map((pt) => [pt[0], pt[1], pt[2]] as const) }));
-    layers = recipe.palette ? recolorLayers(recipe.layers, recipe.palette) : recipe.layers.map(cloneLayer);
+    layers = copyLayers(recipe.layers, recipe.palette);
     const derivedDur = computeLayersMaxEnd(layers);
     duration = recipe.durationSec ?? Math.min(VFX_RECIPE_LIMITS.maxDurationSec, Math.max(VFX_RECIPE_LIMITS.minDurationSec, derivedDur || 1.6));
     swatch = recipe.swatch ?? ["#112266", "#2588ff", "#a8ecff"];
@@ -1545,7 +1664,7 @@ export function compileVfxRecipe(recipe: VfxRecipeDocument): CompiledVfxRecipe {
     id: recipe.id,
     name: recipe.name,
     duration,
-    swatch,
+    swatch: [...swatch],
     hasScreenCue: layers.some((l) => l.type === "screen"),
     hasMangaCue: layers.some((l) => l.type === "manga"),
     paths,

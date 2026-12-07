@@ -7,6 +7,77 @@ import {
 } from "./index.js";
 
 describe("vfx-recipe declarative schema, sanitizer & anti-white-block guardrails", () => {
+  const minimalRecipe = {
+    schemaVersion: 1,
+    id: "test-recipe",
+    name: "Test Recipe",
+    layers: [{ type: "mesh" }],
+  };
+
+  it("limits raw UTF-8 JSON and nesting before interpreting unknown fields or coercing values", () => {
+    const circular: Record<string, unknown> = { ...minimalRecipe };
+    circular.extra = [circular];
+    let nested: unknown = null;
+    for (let i = 0; i <= VFX_RECIPE_LIMITS.maxJsonDepth; i += 1) nested = { nested };
+
+    for (const [input, code] of [
+      [{ ...minimalRecipe, extra: "界".repeat(Math.ceil(VFX_RECIPE_LIMITS.maxJsonBytes / 3)) }, "RECIPE_TOO_LARGE"],
+      [{ ...minimalRecipe, extra: nested }, "RECIPE_TOO_DEEP"],
+      [circular, "CYCLIC_RECIPE"],
+    ] as const) {
+      expect(sanitizeVfxRecipe(input)).toMatchObject({ ok: false, issues: [{ code }] });
+    }
+
+    let getterCalled = false;
+    const withGetter = Object.defineProperty({ ...minimalRecipe }, "extra", {
+      enumerable: true,
+      get() { getterCalled = true; return null; },
+    });
+    expect(sanitizeVfxRecipe(withGetter)).toMatchObject({ ok: false, issues: [{ code: "INVALID_DOCUMENT" }] });
+    expect(getterCalled).toBe(false);
+  });
+
+  it("rejects reserved keys and IDs and handles inherited curve names as unknown strings", () => {
+    for (const key of ["__proto__", "constructor", "prototype"]) {
+      expect(sanitizeVfxRecipe({ ...minimalRecipe, extra: { [key]: {} } })).toMatchObject({
+        ok: false, issues: [{ code: "RESERVED_KEY" }],
+      });
+      expect(sanitizeVfxRecipe({ ...minimalRecipe, id: key })).toMatchObject({
+        ok: false, issues: [{ code: "INVALID_ID" }],
+      });
+      const res = sanitizeVfxRecipe({
+        ...minimalRecipe,
+        id: "a".repeat(64),
+        durationSec: -1,
+        layers: [{ type: "mesh", sizeCurve: key, dur: -3, noise: { toString: false } }],
+      });
+      expect(res.ok).toBe(true);
+      if (!res.ok) continue;
+      expect(res.warnings).toEqual(expect.arrayContaining([expect.stringContaining("unknown curve preset")]));
+      expect(res.recipe.durationSec).toBe(VFX_RECIPE_LIMITS.minDurationSec);
+      expect(res.recipe.layers[0]?.dur).toBe(0.05);
+      expect(parseVfxRecipe(res.recipe)).toEqual(res.recipe);
+    }
+  });
+
+  it("resolves inherited paths, rejects dangling references and keeps replacement timing independent", () => {
+    const remix = {
+      ...minimalRecipe,
+      basePreset: "crescent-slash",
+      replaceLayers: true,
+      layers: [{ type: "ribbon", pathId: "crescent_slash_p0", dur: 0.4 }],
+    };
+    expect(sanitizeVfxRecipe(remix)).toMatchObject({
+      ok: true, budget: { durationSec: 0.4 }, recipe: { durationSec: 0.4 },
+    });
+    expect(sanitizeVfxRecipe({ ...remix, replaceLayers: false, layers: [{ type: "ribbon", pathId: "missing" }] }))
+      .toMatchObject({ ok: false, issues: [{ code: "UNKNOWN_PATH_ID" }] });
+    expect(sanitizeVfxRecipe({ ...minimalRecipe, replaceLayers: true }))
+      .toMatchObject({ ok: false, issues: [{ code: "MISSING_BASE_PRESET" }] });
+    expect(sanitizeVfxRecipe({ ...minimalRecipe, id: "crescent-slash" }))
+      .toMatchObject({ ok: false, issues: [{ code: "PRESET_ID_COLLISION" }] });
+  });
+
   it("sanitizes a complete original multi-layer recipe with 3D paths, ribbon, mesh, particles, and screen cue", () => {
     const res = sanitizeVfxRecipe({
       schemaVersion: 1,
@@ -207,12 +278,13 @@ describe("vfx-recipe declarative schema, sanitizer & anti-white-block guardrails
     expect(res.warnings.length).toBeGreaterThanOrEqual(8);
   });
 
-  it("auto-patches unmasked solid-white plane meshes and warns on flat white daylight gradients", () => {
+  it("auto-patches unmasked solid-white plane meshes and recolors flat white daylight gradients and palettes", () => {
     const res = sanitizeVfxRecipe({
       schemaVersion: 1,
       id: "anti-white-plane",
       name: "Anti White Plane",
       surfaceMode: "daylight",
+      palette: ["#fff", "#fefefe"],
       layers: [
         {
           type: "mesh",
@@ -237,7 +309,9 @@ describe("vfx-recipe declarative schema, sanitizer & anti-white-block guardrails
       expect(m.fadeV1).toBeGreaterThan(0);
       expect(m.core).toBeLessThanOrEqual(0.5);
       expect(m.intensity).toBeLessThanOrEqual(VFX_RECIPE_LIMITS.maxDaylightIntensitySurface);
+      expect(m.grad[0]?.c).toBe("#112266");
     }
+    expect(res.recipe.palette).toEqual(["#112266", "#2588ff", "#a8ecff"]);
     expect(res.warnings.some((w) => /unmasked plane/i.test(w))).toBe(true);
     expect(res.warnings.some((w) => /near-white gradient/i.test(w))).toBe(true);
   });
