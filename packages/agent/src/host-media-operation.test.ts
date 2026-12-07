@@ -13,6 +13,26 @@ import {
 import { sha256Hex } from "@pressmake/protocol/node";
 import { buildCodexDynamicToolSpecs, executeUnifiedHostTool, type UnifiedHostToolCallbacks } from "./host-tools.js";
 
+function makeWavFixture(label: string): Buffer {
+  const payload = Buffer.from(label || "fixture", "utf8");
+  const data = payload.length % 2 === 0 ? payload : Buffer.concat([payload, Buffer.from([0])]);
+  const header = Buffer.alloc(44);
+  header.write("RIFF", 0, "ascii");
+  header.writeUInt32LE(36 + data.length, 4);
+  header.write("WAVE", 8, "ascii");
+  header.write("fmt ", 12, "ascii");
+  header.writeUInt32LE(16, 16);
+  header.writeUInt16LE(1, 20);
+  header.writeUInt16LE(1, 22);
+  header.writeUInt32LE(22050, 24);
+  header.writeUInt32LE(22050 * 2, 28);
+  header.writeUInt16LE(2, 32);
+  header.writeUInt16LE(16, 34);
+  header.write("data", 36, "ascii");
+  header.writeUInt32LE(data.length, 40);
+  return Buffer.concat([header, data]);
+}
+
 it("compares the original destination under the write lock for direct and resumed collection", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "pressmake-media-cas-"));
   try {
@@ -23,7 +43,7 @@ it("compares the original destination under the write lock for direct and resume
     const collectionOptions = { outputPath, expectedOutputBaseHash: sha256Hex(original) };
     const audio = (text: string) => ({
       outcome: "completed" as const, provider: "fixture", model: "fixture",
-      bytesBase64: Buffer.from(text).toString("base64"), mediaType: "audio/wav" as const,
+      bytesBase64: makeWavFixture(text).toString("base64"), mediaType: "audio/wav" as const,
       sampleRate: 22050, durationSec: 1, costUsd: 0,
     });
     const ctx = {
@@ -51,7 +71,9 @@ it("compares the original destination under the write lock for direct and resume
     const pair = await Promise.all([collect("first"), collect("second")]);
     expect(pair.filter((result) => result.ok)).toHaveLength(1);
     expect(pair.find((result) => !result.ok)?.details?.outcome).toBe("destination_modified_conflict");
-    expect((await ops.readBytes(outputPath)).toString()).toBe(pair.find((result) => result.ok)?.details?.operationId);
+    const winnerId = pair.find((result) => result.ok)?.details?.operationId;
+    expect(winnerId).toBeDefined();
+    expect(await ops.readBytes(outputPath)).toEqual(makeWavFixture(String(winnerId)));
     expect((await collect("new", "assets/new.wav")).ok).toBe(true);
   } finally {
     await rm(root, { recursive: true, force: true });
@@ -69,7 +91,7 @@ it("preserves other kinds' completion notices when operation IDs are shared", as
       workspaceDir: root, mode: "execute", ops: createRestrictedWorkspaceOps(root), callbacks: {
         drainMediaReadyNotices: () => notices.splice(0),
         generateSfx: async () => ({
-          outcome: "completed", provider: "fixture", model: "fixture", bytesBase64: "YXVkaW8=",
+          outcome: "completed", provider: "fixture", model: "fixture", bytesBase64: makeWavFixture("same-id").toString("base64"),
           mediaType: "audio/wav", sampleRate: 22050, durationSec: 1, costUsd: 0,
         }),
       },
@@ -91,9 +113,10 @@ it("propagates stable operation IDs for all paid media tools and resumes by ID i
     });
     const generateMusic = vi.fn<NonNullable<UnifiedHostToolCallbacks["generateMusic"]>>(async () => pending);
     const generateModel3d = vi.fn<NonNullable<UnifiedHostToolCallbacks["generateModel3d"]>>(async () => ({ ...pending, providerJobId: "fixture-task" }));
+    const recoveredAudio = makeWavFixture("recovered");
     const resumeMediaOperation = vi.fn<NonNullable<UnifiedHostToolCallbacks["resumeMediaOperation"]>>(async (_kind, operationId) => ({
       kind: "sfx", operationId,
-      result: { ...pending, outcome: "completed", bytesBase64: "YXVkaW8=", mediaType: "audio/wav", sampleRate: 22050, durationSec: 1, costUsd: 0 },
+      result: { ...pending, outcome: "completed", bytesBase64: recoveredAudio.toString("base64"), mediaType: "audio/wav", sampleRate: 22050, durationSec: 1, costUsd: 0 },
     }));
     const ctx = {
       workspaceDir, ops: createRestrictedWorkspaceOps(workspaceDir), mode: "execute" as const,
@@ -123,7 +146,7 @@ it("propagates stable operation IDs for all paid media tools and resumes by ID i
     });
     expect(resumed).toMatchObject({ ok: true, details: { operationId: supplied } });
     expect(resumeMediaOperation).toHaveBeenCalledWith("sfx", supplied, undefined);
-    expect(await readFile(path.join(workspaceDir, "assets/recovered.wav"), "utf8")).toBe("audio");
+    expect(await readFile(path.join(workspaceDir, "assets/recovered.wav"))).toEqual(recoveredAudio);
   } finally {
     await rm(workspaceDir, { recursive: true, force: true });
   }
