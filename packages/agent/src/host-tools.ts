@@ -47,6 +47,7 @@ import {
   inferSlotAspectRatio,
   isOfflineArtSourcePath,
   isVoxaGenerationFeatureDisabled,
+  sanitizeVfxRecipe,
   type ArtDirection,
   type AudioAssetGenerationOutcome,
   type BriefFidelityPolicy,
@@ -63,6 +64,8 @@ import {
   type TtsGenerationResult,
   type TtsSpeakerSpec,
   type TurnQuestionnaire,
+  type VfxRecipeDocument,
+  type VfxSurfaceMode,
   type WorldThemeId,
 } from "@pressmake/protocol";
 import { computeCanonicalFingerprint, sha256Hex } from "@pressmake/protocol/node";
@@ -313,11 +316,36 @@ export interface UnifiedHostGenerateModel3dArgs {
   waitBudgetMs?: number;
 }
 
+export interface UnifiedHostPreviewVfxRecipeArgs {
+  readonly recipe: VfxRecipeDocument;
+  readonly surfaceMode: VfxSurfaceMode;
+  readonly outputPath: string;
+  readonly workspaceDir: string;
+  readonly signal?: AbortSignal;
+}
+
+export interface UnifiedHostPreviewVfxRecipeOutput {
+  readonly ok?: boolean;
+  readonly surfaceMode: VfxSurfaceMode;
+  readonly pngPath?: string;
+  readonly pngDataUrl?: string;
+  readonly hasVisibleVfx: boolean;
+  readonly clippedWhiteRatio: number;
+  readonly nonBgPixels: number;
+  readonly consoleErrors?: readonly string[];
+  readonly glErrors?: readonly string[];
+  readonly disposedResources?: number;
+  readonly summary?: string;
+}
+
 export interface UnifiedHostToolCallbacks {
   toolSurface?: HostToolSurface;
   godot?: GodotControlledToolsCallbacks & {
     exportWeb?: (opts?: { timeoutMs?: number }) => Promise<unknown>;
   };
+  previewVfxRecipe?: (
+    args: UnifiedHostPreviewVfxRecipeArgs,
+  ) => Promise<UnifiedHostPreviewVfxRecipeOutput>;
   playtestCandidate?: (opts?: {
     candidateWorkspaceDir?: string;
     signal?: AbortSignal;
@@ -1801,6 +1829,95 @@ async function executeHostOperation(
         report: prop.report,
       };
       return { ok: true, text: JSON.stringify(summary, null, 2), details: summary };
+    }
+
+    if (canonicalOperationId === "asset.create_vfx_recipe") {
+      const requestedSurfaceMode =
+        rawArgs.surfaceMode === "daylight" || rawArgs.surfaceMode === "dark"
+          ? (rawArgs.surfaceMode as VfxSurfaceMode)
+          : undefined;
+      const sanitized = sanitizeVfxRecipe(
+        rawArgs.recipe,
+        requestedSurfaceMode ? { surfaceMode: requestedSurfaceMode } : undefined,
+      );
+      if (!sanitized.ok) {
+        const failPayload = {
+          ok: false,
+          errors: sanitized.errors,
+          issues: sanitized.issues,
+          warnings: sanitized.warnings,
+        };
+        return {
+          ok: false,
+          text: JSON.stringify(failPayload, null, 2),
+          details: failPayload,
+        };
+      }
+
+      const rawOutputPath =
+        typeof rawArgs.outputPath === "string" && rawArgs.outputPath.trim().length > 0
+          ? rawArgs.outputPath.trim()
+          : `src/vfx/${sanitized.recipe.id}.vfx.json`;
+      const safeOutputPath = assertTrackedSourcePath(rawOutputPath);
+      if (isOfflineArtSourcePath(safeOutputPath)) {
+        throw new Error(`VFX recipe outputPath cannot live inside art-source/: ${safeOutputPath}`);
+      }
+      if (!safeOutputPath.toLowerCase().endsWith(".vfx.json")) {
+        throw new Error(`VFX recipe outputPath must end with .vfx.json (got "${safeOutputPath}")`);
+      }
+
+      const jsonBytes = Buffer.from(`${JSON.stringify(sanitized.recipe, null, 2)}\n`, "utf8");
+      abortSignal?.throwIfAborted();
+      await ctx.ops.writeBytes(safeOutputPath, jsonBytes, {
+        maxFileBytes: 512 * 1024,
+        ...(abortSignal ? { signal: abortSignal } : {}),
+      });
+
+      const effectiveSurfaceMode: VfxSurfaceMode =
+        requestedSurfaceMode ?? sanitized.recipe.surfaceMode ?? sanitized.budget.effectiveSurfaceMode;
+      const images: Array<{ dataUrl: string; mediaType: "image/png" | "image/jpeg" | "image/webp" }> = [];
+      let previewSummary: Record<string, unknown> | undefined;
+      if (rawArgs.preview !== false && ctx.callbacks?.previewVfxRecipe) {
+        abortSignal?.throwIfAborted();
+        const previewOut = await ctx.callbacks.previewVfxRecipe({
+          recipe: sanitized.recipe,
+          surfaceMode: effectiveSurfaceMode,
+          outputPath: safeOutputPath,
+          workspaceDir: ctx.workspaceDir,
+          ...(abortSignal ? { signal: abortSignal } : {}),
+        });
+        abortSignal?.throwIfAborted();
+        if (typeof previewOut.pngDataUrl === "string" && previewOut.pngDataUrl.trim()) {
+          const parsed = parseImageDataUrl(previewOut.pngDataUrl);
+          if (parsed) {
+            images.push({ dataUrl: parsed.dataUrl, mediaType: parsed.mediaType });
+          }
+        }
+        const { pngDataUrl: _omitDataUrl, ...restPreview } = previewOut;
+        previewSummary = {
+          ...restPreview,
+          hasVisibleVfx: previewOut.hasVisibleVfx,
+          clippedWhiteRatio: previewOut.clippedWhiteRatio,
+          nonBgPixels: previewOut.nonBgPixels,
+        };
+      }
+
+      const payload: Record<string, unknown> = {
+        ok: true,
+        recipeId: sanitized.recipe.id,
+        outputPath: safeOutputPath,
+        surfaceMode: effectiveSurfaceMode,
+        bytes: jsonBytes.byteLength,
+        warnings: sanitized.warnings,
+        budgetSummary: sanitized.budget,
+        ...(previewSummary ? { preview: previewSummary } : {}),
+      };
+      return {
+        ok: true,
+        text: JSON.stringify(payload, null, 2),
+        ...(images.length > 0 ? { images } : {}),
+        details: payload,
+      };
     }
 
     if (canonicalOperationId === "asset.inspect_glb") {

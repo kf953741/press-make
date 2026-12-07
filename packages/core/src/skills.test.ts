@@ -266,10 +266,23 @@ describe("Project skill mutation and discovery", () => {
     expect(threeSkills.find((s) => s.slug === "three-3d-creator")!.content.length).toBeLessThanOrEqual(7_500);
     expect(threeSkills.find((s) => s.slug === "three-3d-creator")!.references?.map((r) => r.slug).sort()).toEqual([
       "combat-and-telemetry",
+      "custom-vfx-authoring",
       "driving-presets",
       "three-runtime-api",
       "vib3-visual-kits",
     ]);
+
+    const customVfxInvoked = resolveInvokedSkills("Build a 3D wuxia sword game with custom azure dragon slash .vfx.json VFX", threeSkills, {
+      projectId: "p-vfx",
+      name: "Wuxia Dragon",
+      engineId: "three-3d",
+      skeletonId: "blank",
+      archetypeId: "custom-3d-runtime",
+      servingProfile: "standard-static",
+      createdAt: "2026-12-07T00:00:00.000Z",
+    });
+    expect(customVfxInvoked.promptMeta.attachedReferences.some((r) => r.refSlug === "custom-vfx-authoring")).toBe(true);
+    expect(customVfxInvoked.promptMeta.truncated).toBe(false);
     expect(phaserSkills.find((s) => s.slug === "phaser-2d")!.content.length).toBeLessThanOrEqual(5_500);
     expect(godotSkills.find((s) => s.slug === "godot-4-creator")!.content.length).toBeLessThanOrEqual(4_500);
     for (const slug of ["game-studio", "game-juice-tuning", "sprite-2d-pipeline"]) {

@@ -488,6 +488,118 @@ describe("Cut 4 — Unified High-Cohesion Agent Tool Surface", () => {
     });
     expect(propRes.ok).toBe(true);
 
+    // Custom 3D GPU VFX recipe creation, sanitization, atomic write, optional preview hook & security checks
+    const previewHook = vi.fn(async (args) => ({
+      ok: true,
+      surfaceMode: args.surfaceMode,
+      pngPath: "/tmp/mock-vfx-preview.png",
+      pngDataUrl: makeTinyPngDataUrl(),
+      hasVisibleVfx: true,
+      clippedWhiteRatio: 0.02,
+      nonBgPixels: 4200,
+      consoleErrors: [],
+      glErrors: [],
+      disposedResources: 0,
+    }));
+    const vfxCtx = { ...ctx, callbacks: { ...callbacks, previewVfxRecipe: previewHook } };
+    const vfxRes = await executeUnifiedHostTool(vfxCtx, "pressmake_asset", {
+      action: "create_vfx_recipe",
+      surfaceMode: "daylight",
+      recipe: {
+        schemaVersion: 1,
+        id: "azure-dragon-slash",
+        name: "Azure Dragon Slash",
+        paths: [
+          { id: "arc", points: [[-2, 1, 0.5], [0, 1.4, 1.8], [2, 1, -0.4]] },
+        ],
+        layers: [
+          {
+            type: "ribbon",
+            name: "Blade",
+            pathId: "arc",
+            noise: "clouds",
+            grad: ["#081b4b", "#0ea5e9", "#a5f3fc"],
+            sizeCurve: "bell",
+          },
+          {
+            type: "particles",
+            name: "Sparks",
+            count: 999,
+            sprite: "shard",
+            grad: ["#0f172a", "#06b6d4", "#cffafe"],
+          },
+        ],
+      },
+    });
+    expect(vfxRes.ok).toBe(true);
+    expect(vfxRes.images?.length).toBe(1);
+    expect(previewHook).toHaveBeenCalledTimes(1);
+    const vfxJson = JSON.parse(vfxRes.text);
+    expect(vfxJson).toMatchObject({
+      ok: true,
+      recipeId: "azure-dragon-slash",
+      outputPath: "src/vfx/azure-dragon-slash.vfx.json",
+      surfaceMode: "daylight",
+      preview: {
+        hasVisibleVfx: true,
+        clippedWhiteRatio: 0.02,
+        nonBgPixels: 4200,
+      },
+    });
+    expect(vfxJson.warnings.some((w: string) => w.includes("clamped down to 400"))).toBe(true);
+    const writtenVfx = JSON.parse(await readFile(path.join(workspaceDir, "src/vfx/azure-dragon-slash.vfx.json"), "utf8"));
+    expect(writtenVfx.id).toBe("azure-dragon-slash");
+    expect(writtenVfx.layers[1].count).toBe(400);
+
+    // preview: false skips host preview hook
+    const vfxNoPreview = await executeUnifiedHostTool(vfxCtx, "pressmake_asset", {
+      action: "create_vfx_recipe",
+      preview: false,
+      outputPath: "src/vfx/sakura-remix.vfx.json",
+      recipe: {
+        schemaVersion: 1,
+        id: "sakura-remix",
+        name: "Sakura Remix",
+        basePreset: "petal-storm",
+        palette: "rose",
+      },
+    });
+    expect(vfxNoPreview.ok).toBe(true);
+    expect(previewHook).toHaveBeenCalledTimes(1);
+    expect(vfxNoPreview.images).toBeUndefined();
+
+    // Invalid recipe returns clear field-level errors without writing
+    const badVfx = await executeUnifiedHostTool(vfxCtx, "pressmake_asset", {
+      action: "create_vfx_recipe",
+      recipe: { schemaVersion: 1, id: "../evil", name: "Bad", layers: [] },
+    });
+    expect(badVfx.ok).toBe(false);
+    expect(badVfx.text).toContain("INVALID_ID");
+    expect(badVfx.text).toContain("NO_SPATIAL_LAYERS");
+
+    // Path traversal & wrong suffix blocked
+    const escapeVfx = await executeUnifiedHostTool(vfxCtx, "pressmake_asset", {
+      action: "create_vfx_recipe",
+      outputPath: "../outside.vfx.json",
+      recipe: { schemaVersion: 1, id: "ok-vfx", name: "Ok", basePreset: "crescent-slash" },
+    });
+    expect(escapeVfx.ok).toBe(false);
+    const badSuffixVfx = await executeUnifiedHostTool(vfxCtx, "pressmake_asset", {
+      action: "create_vfx_recipe",
+      outputPath: "src/vfx/ok.json",
+      recipe: { schemaVersion: 1, id: "ok-vfx", name: "Ok", basePreset: "crescent-slash" },
+    });
+    expect(badSuffixVfx.ok).toBe(false);
+    expect(badSuffixVfx.text).toContain(".vfx.json");
+
+    // Non-three-3d engines reject create_vfx_recipe cleanly
+    const vfxBlockedOn2d = await executeUnifiedHostTool({ ...vfxCtx, engineId: "phaser-2d" }, "pressmake_asset", {
+      action: "create_vfx_recipe",
+      recipe: { schemaVersion: 1, id: "ok-vfx", name: "Ok", basePreset: "crescent-slash" },
+    });
+    expect(vfxBlockedOn2d.ok).toBe(false);
+    expect(vfxBlockedOn2d.text).toContain("three-3d");
+
     const glbRes = await executeUnifiedHostTool(ctx, "pressmake_asset", {
       action: "inspect_glb",
       path: "assets/crystal.glb",

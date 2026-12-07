@@ -27,10 +27,14 @@
 export {
   VFX_PALETTE_IDS,
   VFX_PRESET_IDS,
+  type SanitizeVfxRecipeOptions,
   type VfxBaseLayerSpec,
   type VfxCurvePoint,
   type VfxDaylightRole,
   type VfxEaseName,
+  type VfxEffectDefinition,
+  type VfxEffectId,
+  type VfxEffectMetadata,
   type VfxGradMapMode,
   type VfxGradientStop,
   type VfxInstanceHandle,
@@ -56,6 +60,11 @@ export {
   type VfxPresetDefinition,
   type VfxPresetId,
   type VfxPresetMetadata,
+  type VfxRecipeBudgetSummary,
+  type VfxRecipeDocument,
+  type VfxRecipeValidationIssue,
+  type VfxRecipeValidationResult,
+  type VfxRegisteredRecipe,
   type VfxRibbonFace,
   type VfxRibbonLayerSpec,
   type VfxRibbonMode,
@@ -120,5 +129,16 @@ export {
   getVfxPreset,
   listVfxPresets,
 } from "./presets.js";
+
+export {
+  VFX_RECIPE_CURVE_PRESETS,
+  VFX_RECIPE_LIMITS,
+  VFX_RECIPE_SCHEMA_VERSION,
+  compileVfxRecipe,
+  parseVfxRecipe,
+  recipeFingerprint,
+  sanitizeVfxRecipe,
+  type CompiledVfxRecipe,
+} from "./recipe.js";
 
 export { createVfxLabManager } from "./manager.js";

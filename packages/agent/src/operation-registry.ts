@@ -91,7 +91,7 @@ export interface CanonicalOperationSpecInput {
   readonly permission: OperationPermissionBoundary;
   readonly readOnly: boolean;
   readonly allowedInModes: readonly ("execute" | "plan")[];
-  readonly engineConstraint: "all" | "godot-4";
+  readonly engineConstraint: "all" | "godot-4" | "three-3d";
   readonly impactScope: OperationImpactScope;
   readonly idempotent: boolean;
   readonly longRunning: boolean;
@@ -277,6 +277,9 @@ function isEngineAllowed(
   constraint: CanonicalOperationSpec["engineConstraint"],
 ): boolean {
   if (constraint === "all") return true;
+  if (constraint === "three-3d") {
+    return ctx.engineId === undefined || ctx.engineId === "three-3d";
+  }
   if (ctx.engineId !== undefined) {
     return ctx.engineId === "godot-4";
   }
@@ -527,6 +530,17 @@ export class OperationRegistry {
             mergedProps[propKey] = {
               ...existing,
               enum: Array.from(new Set([...(existing.enum as unknown[]), ...(propSchema.enum as unknown[])])),
+            };
+          } else if (existing.type !== propSchema.type) {
+            const existingVariants = Array.isArray(existing.anyOf)
+              ? (existing.anyOf as Record<string, unknown>[])
+              : [existing];
+            const descParts = [existing.description, propSchema.description].filter(
+              (d): d is string => typeof d === "string" && d.trim().length > 0,
+            );
+            mergedProps[propKey] = {
+              anyOf: [...existingVariants, structuredClone(propSchema)],
+              ...(descParts.length > 0 ? { description: descParts.join(" | ") } : {}),
             };
           }
         }
@@ -792,6 +806,17 @@ export class OperationRegistry {
         allowed: false,
         code: "ENGINE_MISMATCH",
         reason: `Tool "${invocation.unifiedToolName}" is only available on godot-4 projects (current engine: ${ctx.engineId}).`,
+      };
+    }
+    if (
+      invocation.operation.engineConstraint === "three-3d" &&
+      ctx.engineId !== undefined &&
+      ctx.engineId !== "three-3d"
+    ) {
+      return {
+        allowed: false,
+        code: "ENGINE_MISMATCH",
+        reason: `Operation "${invocation.operationId}" is only available on three-3d projects (current engine: ${ctx.engineId}).`,
       };
     }
 
@@ -1493,6 +1518,58 @@ const CANONICAL_CORE_OPERATIONS: readonly CanonicalOperationSpecInput[] = [
       required: ["inputPath", "outputPath"],
     },
     resultSchema: makeResultSchema("JSON receipt of converted GLB path, byte length, and inspection summary."),
+  },
+  {
+    operationId: "asset.create_vfx_recipe",
+    unifiedTool: "pressmake_asset",
+    action: "create_vfx_recipe",
+    permission: "workspace_write",
+    readOnly: false,
+    allowedInModes: ["execute"],
+    engineConstraint: "three-3d",
+    impactScope: "asset_slot",
+    idempotent: true,
+    longRunning: false,
+    description:
+      "Validate, sanitize, write a custom 3D GPU VFX recipe (src/vfx/<id>.vfx.json), and optionally render a daylight/dark self-check preview.",
+    unifiedActionDoc:
+      "`create_vfx_recipe` (validate/sanitize custom 3D GPU VFX recipe to src/vfx/<id>.vfx.json with optional daylight/dark preview)",
+    inputSchema: {
+      type: "object",
+      properties: {
+        recipe: {
+          type: "object",
+          additionalProperties: true,
+          description:
+            "create_vfx_recipe: declarative VfxRecipeDocument (schemaVersion: 1, id, name, basePreset? or layers[], optional paths[], palette, surfaceMode).",
+        },
+        outputPath: {
+          type: "string",
+          description:
+            'create_vfx_recipe: optional workspace-relative .vfx.json path (default: "src/vfx/<id>.vfx.json").',
+        },
+        surfaceMode: {
+          type: "string",
+          enum: ["daylight", "dark"],
+          description:
+            'create_vfx_recipe: target lighting surface profile ("daylight" default or "dark").',
+        },
+        preview: {
+          type: "boolean",
+          description:
+            "create_vfx_recipe: render optional WebGL2 preview & pixel health report when host preview hook is enabled (default: true).",
+        },
+      },
+      required: ["recipe"],
+    },
+    resultSchema: makeResultSchema(
+      "JSON receipt with recipeId, outputPath, sanitizer warnings, budgetSummary, and optional preview pixel health metrics.",
+      {
+        recipeId: { type: "string" },
+        outputPath: { type: "string" },
+        warnings: { type: "array", items: { type: "string" } },
+      },
+    ),
   },
   {
     operationId: "asset.generate_image",

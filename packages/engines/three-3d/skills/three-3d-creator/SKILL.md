@@ -57,7 +57,10 @@ export function mountOriginalSample(container: HTMLElement, clips: readonly Anim
 ## 4. Assets, Batching, Clean Cover & Verification
 - `pressmake_asset` (`generate_3d_model`, `waitSeconds: 0`) → `resume_media` → `process_3d_actor` (`+Y` up, `-Z` forward).
 - Batch props via `mergeStaticProps` (`/scene-dressing`) to avoid `PRIMITIVE_DRESSING_SPAM`; use `shellOptions.lightingPreset` (`"arena-crisp"` etc.) instead of a 2nd rig. `createOriginalThreeGame` auto-handles `pressmake:capture-clean-cover` (`cleanCoverHudElements`/`onCleanCoverToggle`) & `audioTelemetry: () => combatJuice.getAudioTelemetry()`.
-- **Skill / Combat GPU VFX**: Use `createVfxLabManager(ctx.scene, { surfaceMode: "daylight", onScreenCue })` from `@pressmake/three-runtime` instead of hand-coding crude particle bursts (`surfaceMode` defaults to `"daylight"` for bright sunlit arenas with premultiplied contrast/dark rim; pass `"dark"` for night/space scenes) — 1-line `vfx.spawn("crescent-slash" | "flame-pillar" | "frost-nova" | "thunder-strike" | "rift-portal" | "level-up" | ...26 presets, { position, rotationY, palette })`, drive deterministically with `vfx.update(ctx.tick / 60)`, call `vfx.reset()` in `onReset`. Full 26-preset & 10-palette catalog in `references/three-runtime-api.md`.
+- **Skill / Combat GPU VFX (3-Tier Workflow)**: Always use `createVfxLabManager(ctx.scene, { surfaceMode: "daylight", onScreenCue })` from `@pressmake/three-runtime` (or `/vfx-presets`) instead of hand-coded particle spheres.
+  1. *Tier 1 — Standard hits/spells*: Reuse the 26 built-in presets + 10 one-click palettes (`vfx.spawn("crescent-slash", { position, rotationY, palette })`), matching `surfaceMode` (`"daylight"` default for sunlit scenes; `"dark"` for night/noir/space).
+  2. *Tier 2 — Signature genre ultimates* (wuxia ink, sakura cyclone, sci-fi plasma, racing boost, anime bursts): Call `pressmake_asset` (`action: "create_vfx_recipe"`) to sanitize & save `src/vfx/<slug>.vfx.json` (prefer `basePreset` remix with custom `palette`/`scale`/appended layers, or compact multi-layer original with `paths` + `ribbon`/`mesh`/`particles`), statically import (`import slashVfx from "./vfx/<slug>.vfx.json"`), and register via `vfx.registerRecipe(slashVfx)` before `vfx.spawn("<slug>", ...)`. See `references/custom-vfx-authoring.md`.
+  3. *Tier 3 — Determinism & contrast hygiene*: Step deterministically via `vfx.update(ctx.tick / 60)`, call `vfx.reset()` in `onReset`, never ship unmasked white `plane` meshes or clipped white cores in daylight.
 
 ```ts
 import { ContactBus, type ArcadeCarState } from "@pressmake/three-runtime";
@@ -66,4 +69,4 @@ export function reportLanding(bus: ContactBus, s: ArcadeCarState, vy: number): v
 }
 ```
 
-- Verify via `pressmake_verify` (`playtest_candidate`). Refs: `three-runtime-api`, `driving-presets`, `vib3-visual-kits`, `combat-and-telemetry`.
+- Verify via `pressmake_verify` (`playtest_candidate`). Refs: `three-runtime-api`, `custom-vfx-authoring`, `driving-presets`, `vib3-visual-kits`, `combat-and-telemetry`.

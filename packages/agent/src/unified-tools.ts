@@ -32,6 +32,7 @@ export type AssetWriteAction =
   | "materialize_art_kit"
   | "process_3d_actor"
   | "blend_to_glb"
+  | "create_vfx_recipe"
   | "resume_media";
 export type AssetToolAction = AssetReadOnlyAction | AssetWriteAction;
 
@@ -61,6 +62,7 @@ export const ASSET_CORE_WRITE_ACTIONS: readonly AssetWriteAction[] = [
   "materialize_art_kit",
   "process_3d_actor",
   "blend_to_glb",
+  "create_vfx_recipe",
 ];
 
 export const UNIFIED_READ_ONLY_TOOLS: ReadonlySet<string> = new Set<UnifiedToolName>([

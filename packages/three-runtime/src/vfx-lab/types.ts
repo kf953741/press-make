@@ -37,6 +37,9 @@ export const VFX_PRESET_IDS = [
 
 export type VfxPresetId = (typeof VFX_PRESET_IDS)[number];
 
+/** Any built-in preset ID or registered custom recipe ID. */
+export type VfxEffectId = VfxPresetId | (string & {});
+
 export const VFX_PALETTE_IDS = [
   "blood",
   "ember",
@@ -330,8 +333,8 @@ export type VfxLayerSpec =
   | VfxScreenLayerSpec
   | VfxMangaLayerSpec;
 
-export interface VfxPresetMetadata {
-  readonly id: VfxPresetId;
+export interface VfxEffectMetadata {
+  readonly id: VfxEffectId;
   readonly name: string;
   readonly duration: number;
   readonly swatch: readonly [string, string, string];
@@ -339,14 +342,101 @@ export interface VfxPresetMetadata {
   readonly hasMangaCue: boolean;
 }
 
-export interface VfxPresetDefinition extends VfxPresetMetadata {
+export interface VfxEffectDefinition extends VfxEffectMetadata {
   readonly paths: readonly VfxPathSpec[];
   readonly layers: readonly VfxLayerSpec[];
 }
 
+export interface VfxPresetMetadata extends VfxEffectMetadata {
+  readonly id: VfxPresetId;
+}
+
+export interface VfxPresetDefinition extends VfxPresetMetadata, VfxEffectDefinition {
+  readonly id: VfxPresetId;
+}
+
+export interface VfxRecipeDocument {
+  readonly schemaVersion: 1;
+  readonly id: string;
+  readonly name: string;
+  readonly description?: string;
+  readonly basePreset?: VfxPresetId;
+  readonly replaceLayers?: boolean;
+  readonly palette?: VfxPaletteInput;
+  readonly scale?: number;
+  readonly durationSec?: number;
+  readonly durationScale?: number;
+  readonly intensityScale?: number;
+  readonly surfaceMode?: VfxSurfaceMode;
+  readonly contrastBoost?: number;
+  readonly darkRim?: number;
+  readonly swatch?: readonly [string, string, string];
+  readonly tags?: readonly string[];
+  readonly paths: readonly VfxPathSpec[];
+  readonly layers: readonly VfxLayerSpec[];
+}
+
+export interface VfxRecipeBudgetSummary {
+  readonly usesBasePreset: boolean;
+  readonly basePresetId: VfxPresetId | null;
+  readonly replaceLayers: boolean;
+  readonly pathCount: number;
+  readonly totalPathPoints: number;
+  readonly layerCount: number;
+  readonly spatialLayerCount: number;
+  readonly particleLayerCount: number;
+  readonly ribbonLayerCount: number;
+  readonly meshLayerCount: number;
+  readonly screenLayerCount: number;
+  readonly mangaLayerCount: number;
+  readonly totalParticles: number;
+  readonly totalRibbonStrands: number;
+  readonly estimatedDrawCalls: number;
+  readonly durationSec: number;
+  readonly effectiveSurfaceMode: VfxSurfaceMode;
+}
+
+export interface VfxRecipeValidationIssue {
+  readonly path: string;
+  readonly code: string;
+  readonly message: string;
+}
+
+export type VfxRecipeValidationResult =
+  | {
+      readonly ok: true;
+      readonly recipe: VfxRecipeDocument;
+      readonly warnings: readonly string[];
+      readonly errors: readonly [];
+      readonly issues: readonly [];
+      readonly budget: VfxRecipeBudgetSummary;
+    }
+  | {
+      readonly ok: false;
+      readonly recipe?: undefined;
+      readonly warnings: readonly string[];
+      readonly errors: readonly string[];
+      readonly issues: readonly VfxRecipeValidationIssue[];
+      readonly budget?: undefined;
+    };
+
+export interface SanitizeVfxRecipeOptions {
+  readonly surfaceMode?: VfxSurfaceMode;
+  readonly overrideId?: string;
+}
+
+export interface VfxRegisteredRecipe extends VfxEffectMetadata {
+  readonly id: string;
+  readonly basePreset?: VfxPresetId;
+  readonly surfaceMode?: VfxSurfaceMode;
+  readonly warnings: readonly string[];
+  readonly budget: VfxRecipeBudgetSummary;
+  readonly recipe: VfxRecipeDocument;
+}
+
 export interface VfxScreenCue {
   readonly instanceId: number;
-  readonly presetId: VfxPresetId;
+  readonly presetId: VfxEffectId;
   readonly simTime: number;
   readonly localTime: number;
   readonly progress: number;
@@ -387,7 +477,7 @@ export interface VfxSpawnOptions {
 
 export interface VfxInstanceHandle {
   readonly id: number;
-  readonly presetId: VfxPresetId;
+  readonly presetId: VfxEffectId;
   /** Transform node for this spawn. It detaches when the instance stops or is recycled. */
   readonly root: THREE.Group;
   readonly duration: number;
@@ -412,8 +502,10 @@ export interface VfxLabManagerOptions {
    * Set to false if feeding raw HDR output directly into a bloom post-processing pipeline.
    */
   readonly toneCompress?: boolean;
-  /** Optional list of preset IDs to pre-warm into the instance pool on creation. */
-  readonly warmup?: readonly VfxPresetId[];
+  /** Optional list of preset or registered recipe IDs to pre-warm into the instance pool on creation. */
+  readonly warmup?: readonly VfxEffectId[];
+  /** Optional custom VFX recipes to register on manager creation. */
+  readonly recipes?: readonly unknown[] | Readonly<Record<string, unknown>>;
   /** Base renderOrder for VFX layers (default: 10). */
   readonly baseRenderOrder?: number;
   /**
@@ -447,9 +539,16 @@ export interface VfxLabStats {
 
 export interface VfxLabManager {
   readonly root: THREE.Group;
-  spawn(presetId: VfxPresetId, options?: VfxSpawnOptions): VfxInstanceHandle;
+  registerRecipe(recipe: unknown): VfxRegisteredRecipe;
+  registerRecipe(id: string, recipe: unknown): VfxRegisteredRecipe;
+  registerRecipes(recipes: readonly unknown[] | Readonly<Record<string, unknown>>): readonly VfxRegisteredRecipe[];
+  hasRecipe(id: string): boolean;
+  listRecipes(): readonly VfxRegisteredRecipe[];
+  unregisterRecipe(id: string): boolean;
+  spawn(presetId: VfxEffectId, options?: VfxSpawnOptions): VfxInstanceHandle;
+  spawnCustom(recipe: unknown, options?: VfxSpawnOptions): VfxInstanceHandle;
   update(simTime: number): void;
-  warmup(presetIds?: readonly VfxPresetId[]): void;
+  warmup(presetIds?: readonly VfxEffectId[]): void;
   reset(): void;
   getActiveCount(): number;
   getStats(): VfxLabStats;

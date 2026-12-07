@@ -21,7 +21,9 @@ import {
   getVfxPreset,
   listVfxPresets,
   makeRampTexture,
+  parseVfxRecipe,
   rng,
+  sanitizeVfxRecipe,
   spikesGeo,
   type VfxPresetId,
   type VfxScreenCue,
@@ -618,5 +620,337 @@ describe("vfx-lab GPU 3D VFX core & 26 skill presets", () => {
       );
       expect(tagged.length, `${presetId} daylightRole`).toBeGreaterThan(0);
     }
+  });
+
+  it("registers and spawns original and basePreset-remixed custom recipes with daylight/dark uniforms and ignoreBounds=true", () => {
+    const scene = new THREE.Scene();
+    const cues: VfxScreenCue[] = [];
+    const mgr = createVfxLabManager(scene, {
+      surfaceMode: "daylight",
+      contrastBoost: 1.25,
+      darkRim: 1.15,
+      onScreenCue: (c) => cues.push(c),
+    });
+
+    const originalRecipe = {
+      schemaVersion: 1,
+      id: "azure-dragon-slash",
+      name: "Azure Dragon Slash",
+      scale: 1.2,
+      paths: [
+        {
+          id: "arc",
+          name: "Dragon Sweep",
+          points: [
+            [-2, 1.0, 0.8],
+            [0, 1.4, 1.8],
+            [2, 1.1, -0.5],
+          ],
+        },
+      ],
+      layers: [
+        {
+          type: "ribbon",
+          name: "Dragon blade",
+          pathId: "arc",
+          mode: "travel",
+          width: 1.15,
+          strands: 2,
+          noise: "clouds",
+          grad: ["#081b4b", "#0ea5e9", "#a5f3fc"],
+          sizeCurve: "bell",
+          intensity: 2.2,
+        },
+        {
+          type: "mesh",
+          name: "Dragon seal",
+          prim: "ring",
+          inner: 0.72,
+          noise: "streaks",
+          grad: ["#0b2b5c", "#06b6d4", "#cffafe"],
+          size: [2.6, 1, 2.6],
+        },
+        {
+          type: "particles",
+          name: "Ink sparks",
+          pathId: "arc",
+          count: 120,
+          sprite: "shard",
+          grad: ["#0f172a", "#06b6d4", "#cffafe"],
+        },
+        {
+          type: "screen",
+          name: "Slash cue",
+          start: 0.1,
+          dur: 0.25,
+          flashColor: "#bae6fd",
+          flashAmt: 0.12,
+          shakeAmp: 0.08,
+          shakeFreq: 10,
+        },
+      ],
+    };
+
+    const reg = mgr.registerRecipe(originalRecipe);
+    expect(reg.id).toBe("azure-dragon-slash");
+    expect(mgr.hasRecipe("azure-dragon-slash")).toBe(true);
+    expect(mgr.hasRecipe("crescent-slash")).toBe(false);
+    expect(mgr.listRecipes().map((r) => r.id)).toEqual(["azure-dragon-slash"]);
+
+    const h = mgr.spawn("azure-dragon-slash", { position: [1, 0, -1], startTime: 0 });
+    expect(h.isActive()).toBe(true);
+    expect(h.presetId).toBe("azure-dragon-slash");
+    expect(h.root.userData.ignoreBounds).toBe(true);
+    expect(h.root.scale.x).toBeCloseTo(1.2, 5);
+    expect(h.root.children).toHaveLength(3);
+
+    mgr.update(0.2);
+    expect(cues.some((c) => c.presetId === "azure-dragon-slash" && c.shakeAmp > 0)).toBe(true);
+    for (const child of h.root.children) {
+      expect(child.userData.ignoreBounds).toBe(true);
+      const mat = (child as THREE.Mesh).material as THREE.ShaderMaterial;
+      expect(mat.uniforms.uDaylight?.value).toBe(1);
+      expect(mat.uniforms.uContrastBoost?.value).toBeCloseTo(1.25, 5);
+      expect(mat.uniforms.uDarkRim?.value).toBeCloseTo(1.15, 5);
+    }
+
+    // Batch register via Record with basePreset remix + explicit dark mode override
+    const batch = mgr.registerRecipes({
+      "sakura-remix": {
+        schemaVersion: 1,
+        id: "ignored-when-record-key-overrides",
+        name: "Sakura Remix",
+        basePreset: "petal-storm",
+        palette: ["#6b0f3a", "#ec4899", "#fbcfe8"],
+        scale: 1.1,
+        durationScale: 0.85,
+        intensityScale: 1.2,
+        surfaceMode: "dark",
+        layers: [
+          {
+            type: "mesh",
+            name: "Extra ring",
+            prim: "ring",
+            inner: 0.78,
+            noise: "waves",
+            grad: ["#701a45", "#f472b6", "#fce7f3"],
+          },
+        ],
+      },
+    });
+    expect(batch).toHaveLength(1);
+    expect(batch[0]!.id).toBe("sakura-remix");
+    expect(mgr.hasRecipe("sakura-remix")).toBe(true);
+
+    const basePetalSpatial = getVfxPreset("petal-storm").layers.filter(
+      (l) => l.type === "particles" || l.type === "ribbon" || l.type === "mesh",
+    ).length;
+    const hRemix = mgr.spawn("sakura-remix", { startTime: 0.2 });
+    expect(hRemix.root.children).toHaveLength(basePetalSpatial + 1);
+    mgr.update(0.5);
+    for (const child of hRemix.root.children) {
+      const mat = (child as THREE.Mesh).material as THREE.ShaderMaterial;
+      expect(mat.uniforms.uDaylight?.value).toBe(0);
+    }
+
+    // Also test registerRecipe(id, recipe) overload with replaceLayers: true
+    mgr.registerRecipe("nova-custom", {
+      schemaVersion: 1,
+      id: "ignored",
+      name: "Nova Custom",
+      basePreset: "frost-nova",
+      replaceLayers: true,
+      layers: [
+        {
+          type: "mesh",
+          name: "Solo hex dome",
+          prim: "dome",
+          noise: "hex",
+          grad: ["#0e1b4d", "#00d2ff", "#d4f7ff"],
+        },
+      ],
+    });
+    const hReplaced = mgr.spawn("nova-custom", { startTime: 0.5 });
+    expect(hReplaced.root.children).toHaveLength(1);
+
+    mgr.dispose();
+  });
+
+  it("reuses pooled GPU resources for spawnCustom by recipe fingerprint and enforces maxActiveInstances without leaking VRAM", () => {
+    const scene = new THREE.Scene();
+    const mgr = createVfxLabManager(scene, { maxActiveInstances: 2 });
+    const recipe = {
+      schemaVersion: 1,
+      id: "plasma-burst",
+      name: "Plasma Burst",
+      layers: [
+        {
+          type: "mesh",
+          prim: "sphere",
+          noise: "hex",
+          grad: ["#1b0b4d", "#7c3aed", "#38bdf8"],
+        },
+        {
+          type: "particles",
+          count: 60,
+          sprite: "diamond",
+          grad: ["#38bdf8", "#a855f7", "#1e1b4b"],
+        },
+      ],
+    };
+
+    const h1 = mgr.spawnCustom(recipe, { startTime: 0 });
+    const firstGeoms = h1.root.children.map((c) => (c as THREE.Mesh).geometry);
+    const firstMats = h1.root.children.map((c) => (c as THREE.Mesh).material);
+    expect(mgr.getStats()).toMatchObject({ activeCount: 1, totalAllocated: 1, poolMisses: 1, poolHits: 0 });
+
+    h1.stop();
+    expect(mgr.getStats()).toMatchObject({ activeCount: 0, pooledCount: 1 });
+
+    // Equivalent recipe reuses the exact same pooled geometries & materials!
+    const h2 = mgr.spawnCustom(structuredClone(recipe), { startTime: 0.2, position: [2, 0, 0] });
+    expect(h2.root.children.map((c) => (c as THREE.Mesh).geometry)).toEqual(firstGeoms);
+    expect(h2.root.children.map((c) => (c as THREE.Mesh).material)).toEqual(firstMats);
+    expect(mgr.getStats()).toMatchObject({ activeCount: 1, totalAllocated: 1, poolHits: 1 });
+
+    // Overflow enforces maxActiveInstances
+    const h3 = mgr.spawn("crescent-slash", { startTime: 0.2 });
+    const h4 = mgr.spawn("flame-pillar", { startTime: 0.3 });
+    expect(h2.isActive()).toBe(false);
+    expect(h3.isActive()).toBe(true);
+    expect(h4.isActive()).toBe(true);
+    expect(mgr.getActiveCount()).toBe(2);
+    expect(mgr.getStats().recycledOnOverflow).toBe(1);
+
+    mgr.dispose();
+  });
+
+  it("disposes pooled and retiring GPU resources cleanly on unregisterRecipe without disrupting active instances", () => {
+    const scene = new THREE.Scene();
+    const mgr = createVfxLabManager(scene);
+    mgr.registerRecipe({
+      schemaVersion: 1,
+      id: "temp-slash",
+      name: "Temp Slash",
+      layers: [
+        {
+          type: "mesh",
+          prim: "ring",
+          noise: "clouds",
+          grad: ["#0d2266", "#22d3ee", "#ecfeff"],
+        },
+      ],
+    });
+
+    // Spawn 2 instances: stop one (pooled), keep one active (in-flight)
+    const pooledInst = mgr.spawn("temp-slash", { startTime: 0 });
+    const activeInst = mgr.spawn("temp-slash", { startTime: 0 });
+
+    const collectResources = (root: THREE.Group) => {
+      const mesh = root.children[0] as THREE.Mesh<THREE.BufferGeometry, THREE.ShaderMaterial>;
+      return [
+        mesh.geometry,
+        mesh.material,
+        mesh.material.uniforms.uRamp!.value as THREE.DataTexture,
+      ];
+    };
+    const pooledSpies = collectResources(pooledInst.root).map((r) => vi.spyOn(r, "dispose"));
+    const activeSpies = collectResources(activeInst.root).map((r) => vi.spyOn(r, "dispose"));
+
+    pooledInst.stop();
+    expect(mgr.getStats()).toMatchObject({ activeCount: 1, pooledCount: 1 });
+
+    // Unregistering disposes pooled copy immediately, while in-flight copy stays safely alive!
+    expect(mgr.unregisterRecipe("temp-slash")).toBe(true);
+    expect(mgr.unregisterRecipe("temp-slash")).toBe(false);
+    expect(mgr.hasRecipe("temp-slash")).toBe(false);
+    expect(mgr.getStats().pooledCount).toBe(0);
+    for (const spy of pooledSpies) expect(spy).toHaveBeenCalledTimes(1);
+    for (const spy of activeSpies) expect(spy).not.toHaveBeenCalled();
+
+    // Active instance still updates cleanly until completion, then immediately disposes instead of repooling
+    expect(activeInst.isActive()).toBe(true);
+    mgr.update(0.3);
+    expect(activeInst.isActive()).toBe(true);
+    mgr.update(activeInst.duration + 0.1);
+    expect(activeInst.isActive()).toBe(false);
+    expect(mgr.getStats().pooledCount).toBe(0);
+    for (const spy of activeSpies) expect(spy).toHaveBeenCalledTimes(1);
+
+    // Spawning unregistered ID fails closed
+    expect(() => mgr.spawn("temp-slash")).toThrow(/Unknown VFX Lab preset/);
+    mgr.dispose();
+  });
+
+  it("is deterministic across reset() for custom recipes and fails closed on invalid or colliding recipes", () => {
+    const scene = new THREE.Scene();
+    const mgr = createVfxLabManager(scene, { maxActiveInstances: 1 });
+
+    // Built-in preset ID collision rejected
+    expect(() =>
+      mgr.registerRecipe({
+        schemaVersion: 1,
+        id: "crescent-slash",
+        name: "Illegal Override",
+        layers: [{ type: "mesh" }],
+      }),
+    ).toThrow(/built-in preset id/i);
+
+    // Atomic registerRecipes rejects whole batch if any recipe is invalid
+    expect(() =>
+      mgr.registerRecipes([
+        { schemaVersion: 1, id: "good-one", name: "Good", layers: [{ type: "mesh" }] },
+        { schemaVersion: 1, id: "../bad", name: "Bad", layers: [{ type: "mesh" }] },
+      ]),
+    ).toThrow(/Invalid VFX recipe/);
+    expect(mgr.hasRecipe("good-one")).toBe(false);
+
+    // Invalid spawnCustom never evicts an active effect
+    const active = mgr.spawn("flame-pillar", { startTime: 0 });
+    expect(() => mgr.spawnCustom({ schemaVersion: 1, id: "empty", name: "Empty", layers: [] })).toThrow(
+      /Invalid VFX recipe/,
+    );
+    expect(active.isActive()).toBe(true);
+    expect(mgr.getStats().recycledOnOverflow).toBe(0);
+
+    // Deterministic replay across reset()
+    mgr.reset();
+    const validated = sanitizeVfxRecipe({
+      schemaVersion: 1,
+      id: "det-pulse",
+      name: "Deterministic Pulse",
+      layers: [
+        {
+          type: "mesh",
+          prim: "dome",
+          noise: "hex",
+          grad: ["#112266", "#22d3ee", "#e0f2fe"],
+        },
+      ],
+    });
+    expect(validated.ok).toBe(true);
+    expect(parseVfxRecipe(validated.recipe).id).toBe("det-pulse");
+    mgr.registerRecipe(validated.recipe);
+
+    const sampleOnce = () => {
+      const h = mgr.spawn("det-pulse", { position: [1, 0, 2], startTime: 0 });
+      mgr.update(0.35);
+      const m = h.root.children[0] as THREE.Mesh<THREE.BufferGeometry, THREE.ShaderMaterial>;
+      return {
+        id: h.id,
+        visible: m.visible,
+        scale: m.scale.toArray(),
+        uTime: m.material.uniforms.uTime?.value,
+        uT: m.material.uniforms.uT?.value,
+      };
+    };
+
+    const run1 = sampleOnce();
+    mgr.reset();
+    const run2 = sampleOnce();
+    expect(run2).toEqual(run1);
+    expect(mgr.hasRecipe("det-pulse")).toBe(true);
+
+    mgr.dispose();
   });
 });

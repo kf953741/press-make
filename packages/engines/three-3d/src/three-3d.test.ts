@@ -3,7 +3,13 @@ import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { AssetsManifestSchema, DesignConstraintsSchema, GameConfigSchema } from "@pressmake/protocol";
+import {
+  AssetsManifestSchema,
+  DesignConstraintsSchema,
+  GameConfigSchema,
+  sanitizeVfxRecipe as sanitizeProtocolVfxRecipe,
+} from "@pressmake/protocol";
+import { sanitizeVfxRecipe as sanitizeRuntimeVfxRecipe } from "@pressmake/three-runtime/vfx-presets";
 import { computeTrackedSourceDigest, sha256FileStreaming } from "@pressmake/protocol/node";
 import { Three3DEngineAdapter } from "./index.js";
 import { VoxelArenaSim, type SimInput, type VoxelTuningValues } from "../templates/voxel-arena/src/game/sim.js";
@@ -474,5 +480,134 @@ describe("@pressmake/engine-three-3d — Skyward Drift scaffold, constrained Thr
         expect.stringContaining(`Disallowed package import "${specifier}"`),
       ]));
     }
+  });
+
+  it("bundles static src/vfx/*.vfx.json imports with vfx.registerRecipe through the sealed esbuild resolver and keeps protocol/runtime sanitizer parity", async () => {
+    const engine = new Three3DEngineAdapter();
+    const ws = path.join(root, "custom-vfx-json-proj");
+    await engine.scaffold(ws, "blank", "Custom VFX Recipe Bundle Test");
+
+    const customRecipe = {
+      schemaVersion: 1,
+      id: "azure-dragon-slash",
+      name: "Azure Dragon Slash",
+      surfaceMode: "daylight",
+      paths: [
+        {
+          id: "dragon_arc",
+          name: "Dragon Sweep",
+          points: [
+            [-2.0, 1.0, 0.8],
+            [0, 1.35, 1.85],
+            [2.0, 1.1, -0.35],
+          ],
+        },
+      ],
+      layers: [
+        {
+          type: "ribbon",
+          name: "Dragon blade",
+          pathId: "dragon_arc",
+          mode: "travel",
+          width: 1.25,
+          noise: "flames",
+          grad: ["#081c4f", "#0369a1", "#06b6d4", "#5eead4"],
+          sizeCurve: "bell",
+          intensity: 2.1,
+        },
+        {
+          type: "particles",
+          name: "Dragon shards",
+          pathId: "dragon_arc",
+          count: 96,
+          sprite: "shard",
+          grad: ["#67e8f9", "#0891b2", "#0c2d6b"],
+          intensity: 2.35,
+        },
+      ],
+    };
+
+    // Cross-package parity: @pressmake/protocol and @pressmake/three-runtime produce identical sanitized output
+    for (const sample of [
+      customRecipe,
+      {
+        schemaVersion: 1,
+        id: "sakura-remix",
+        name: "Sakura Remix",
+        basePreset: "petal-storm",
+        palette: ["#6b0a32", "#db2777", "#f472b6"],
+      },
+      {
+        schemaVersion: 1,
+        id: "plane-guard",
+        name: "Plane Guard",
+        surfaceMode: "daylight",
+        layers: [
+          { type: "mesh", prim: "plane", noise: "none", fadeV0: 0, fadeV1: 0, core: 0.95, intensity: 4.5, grad: ["#ffffff", "#ffffff"] },
+        ],
+      },
+    ]) {
+      expect(sanitizeRuntimeVfxRecipe(sample)).toEqual(sanitizeProtocolVfxRecipe(sample));
+    }
+
+    await mkdir(path.join(ws, "src", "vfx"), { recursive: true });
+    await writeFile(
+      path.join(ws, "src", "vfx", "azure-dragon-slash.vfx.json"),
+      `${JSON.stringify(customRecipe, null, 2)}\n`,
+      "utf8",
+    );
+    await writeFile(
+      path.join(ws, "src", "main.ts"),
+      [
+        'import { Scene } from "three";',
+        'import { createVfxLabManager } from "@pressmake/three-runtime/vfx-presets";',
+        'import customVfx from "./vfx/azure-dragon-slash.vfx.json";',
+        'export function runCustomVfxCheck() {',
+        '  const scene = new Scene();',
+        '  const vfx = createVfxLabManager(scene, { surfaceMode: "daylight" });',
+        '  vfx.registerRecipe(customVfx);',
+        '  const has = vfx.hasRecipe("azure-dragon-slash");',
+        '  const handle = vfx.spawn("azure-dragon-slash", { position: [0, 0, 0], startTime: 0 });',
+        '  vfx.update(0.32);',
+        '  const active = vfx.getActiveCount();',
+        '  const meshCount = handle.root.children.length;',
+        '  const unregistered = vfx.unregisterRecipe("azure-dragon-slash");',
+        '  vfx.dispose();',
+        '  return { has, active, meshCount, unregistered, remaining: scene.children.length };',
+        '}',
+      ].join("\n"),
+      "utf8",
+    );
+
+    const validated = await engine.validate(ws, { timeoutMs: 30_000 });
+    expect(validated.ok, JSON.stringify(validated.issues)).toBe(true);
+
+    const out = path.join(root, "custom-vfx-out");
+    const built = await engine.build(ws, out, { timeoutMs: 30_000 });
+    expect(built.manifest.engineId).toBe("three-3d");
+
+    const bundle = await readFile(path.join(out, "assets", "main.js"), "utf8");
+    expect(bundle).toContain("azure-dragon-slash");
+    expect(bundle).not.toMatch(/require\(["'](?:node:|@pressmake\/)/);
+    expect(bundle).not.toMatch(/(?:from|import\s*\()\s*["'](?:node:|@pressmake\/)/);
+
+    const modulePath = path.join(out, "custom-vfx-check.mjs");
+    await writeFile(modulePath, bundle, "utf8");
+    const mod = (await import(pathToFileURL(modulePath).href)) as {
+      runCustomVfxCheck: () => {
+        has: boolean;
+        active: number;
+        meshCount: number;
+        unregistered: boolean;
+        remaining: number;
+      };
+    };
+    expect(mod.runCustomVfxCheck()).toEqual({
+      has: true,
+      active: 1,
+      meshCount: 2,
+      unregistered: true,
+      remaining: 0,
+    });
   });
 });

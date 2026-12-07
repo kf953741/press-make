@@ -123,9 +123,9 @@ function makeAllCallbacks(): UnifiedHostToolCallbacks {
 }
 
 describe("Canonical OperationRegistry Authoritative Schemas & Multi-Transport Conformance", () => {
-  it("declares authoritative frozen inputSchema and resultSchema for ALL 30 canonical operations", () => {
+  it("declares authoritative frozen inputSchema and resultSchema for ALL canonical operations", () => {
     const allOps = DEFAULT_OPERATION_REGISTRY.listAll();
-    expect(allOps).toHaveLength(30);
+    expect(allOps).toHaveLength(31);
 
     for (const op of allOps) {
       expect(op.inputSchema.type).toBe("object");
@@ -210,11 +210,14 @@ describe("Canonical OperationRegistry Authoritative Schemas & Multi-Transport Co
         .flatMap((d) => d.operationIds)
         .sort();
 
+      const legacyExpectedOpIds = availableOpIds.filter((id) =>
+        Boolean(DEFAULT_OPERATION_REGISTRY.get(id)?.legacyAlias),
+      );
       expect(unifiedOpIds).toEqual(availableOpIds);
       expect(codexOpIds).toEqual(availableOpIds);
       expect(mcpOpIds).toEqual(availableOpIds);
       expect(acpOpIds).toEqual(availableOpIds);
-      expect(legacyOpIds).toEqual(availableOpIds);
+      expect(legacyOpIds).toEqual(legacyExpectedOpIds);
 
       // Every property from each enabled operation's inputSchema is present in the projected unified tool!
       for (const op of DEFAULT_OPERATION_REGISTRY.listAvailable(ctx)) {
@@ -316,6 +319,7 @@ describe("Canonical OperationRegistry Authoritative Schemas & Multi-Transport Co
 
     for (const op of DEFAULT_OPERATION_REGISTRY.listAll()) {
       const mode = op.allowedInModes[0]!;
+      const engineId = op.engineConstraint === "three-3d" ? "three-3d" : "godot-4";
       const args: Record<string, unknown> =
         op.unifiedTool === "pressmake_tuning"
           ? { patch: { speed: 10 } }
@@ -324,7 +328,7 @@ describe("Canonical OperationRegistry Authoritative Schemas & Multi-Transport Co
             : { ...(op.action ? { action: op.action } : {}) };
 
       const res = await DEFAULT_OPERATION_REGISTRY.executeOperation(
-        { ...baseCtx, mode, signal: preAborted.signal } as UnifiedHostToolContext,
+        { ...baseCtx, engineId, mode, signal: preAborted.signal } as UnifiedHostToolContext,
         op.unifiedTool,
         args,
         neverCalled,
