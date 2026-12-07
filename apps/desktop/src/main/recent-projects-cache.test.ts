@@ -4,7 +4,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { LocalLedger, encodePngRgba } from "@pressmake/core";
-import { computeCoverDiskHash, RecentProjectsCache } from "./recent-projects-cache.js";
+import { computeCoverDiskHash, measureProjectDiskBytes, RecentProjectsCache } from "./recent-projects-cache.js";
 import {
   RecentProjectsStore,
   listAllProjects,
@@ -470,7 +470,8 @@ describe("recent-projects-cache — fast rail mode, thumbnail/ledger caches, & s
     let fakeBytes = 10_000;
     const measureSpy = async () => {
       measureCalls += 1;
-      return { bytes: fakeBytes, watchedFiles: [srcFile] };
+      const measured = await measureProjectDiskBytes(projDir);
+      return { ...measured, bytes: fakeBytes };
     };
     expect(await cache.readDiskBytesCached(projDir, measureSpy)).toBe(10_000);
     expect(measureCalls).toBe(1);
@@ -544,10 +545,21 @@ describe("recent-projects-cache — fast rail mode, thumbnail/ledger caches, & s
     });
     expect(afterLedgerWrite.projects[0]?.diskBytes ?? 0).toBeGreaterThan(bytesAfterAsset);
 
-    // (d) Explicit bypassDiskBytesCache reflects deep nested modification immediately within TTL
+    // (d) A deeply nested write, including to old files, invalidates the cached measurement.
     const deepDir = path.join(projDir, "nested", "a", "b");
     await mkdir(deepDir, { recursive: true });
-    await writeFile(path.join(deepDir, "deep.dat"), Buffer.alloc(6000, 9));
+    const deepFile = path.join(deepDir, "deep.dat");
+    await writeFile(deepFile, Buffer.alloc(6000, 9));
+    const beforeDeepEdit = await listAllProjects({ canonicalManagedRoot: managedRoot, recentStore, cache });
+    await writeFile(deepFile, Buffer.alloc(9000, 9));
+    const afterDeepEdit = await listAllProjects({ canonicalManagedRoot: managedRoot, recentStore, cache });
+    expect(afterDeepEdit.projects[0]?.diskBytes).toBe(beforeDeepEdit.projects[0]!.diskBytes! + 3000);
+
+    // An external symlink contributes no bytes, including after an explicit refresh.
+    const outside = path.join(root, "outside");
+    await mkdir(outside);
+    await writeFile(path.join(outside, "outside.dat"), Buffer.alloc(12000));
+    await symlink(outside, path.join(deepDir, "linked"), process.platform === "win32" ? "junction" : "dir");
     const afterExplicitRefresh = await listAllProjects({
       canonicalManagedRoot: managedRoot,
       recentStore,
@@ -555,8 +567,6 @@ describe("recent-projects-cache — fast rail mode, thumbnail/ledger caches, & s
       bypassDiskBytesCache: true,
       cache,
     });
-    expect(afterExplicitRefresh.projects[0]?.diskBytes ?? 0).toBeGreaterThanOrEqual(
-      (afterLedgerWrite.projects[0]?.diskBytes ?? 0) + 6000,
-    );
+    expect(afterExplicitRefresh.projects[0]?.diskBytes).toBe(afterDeepEdit.projects[0]?.diskBytes);
   });
 });

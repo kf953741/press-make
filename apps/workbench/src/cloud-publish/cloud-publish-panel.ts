@@ -6,7 +6,8 @@ import {
   computeNextMonotonicRevisionNumber,
   DEFAULT_PORTAL_ORIGIN,
   formatProjectSlugCandidate,
-  isAllowedCloudShareUrl,
+  isAllowedCloudPlayUrl,
+  isAllowedCloudProjectUrl,
   isValidProjectSlug,
   isValidReleaseId,
   validateReleaseMetadataInput,
@@ -19,8 +20,10 @@ import {
   type CloudDesktopPublishResult,
   type CloudDesktopSaveCoverResult,
   type CloudLocalReleaseReceipt,
+  type CloudMyReleasesResponse,
   type CloudOriginConfigInput,
   type CloudPublishedRelease,
+  type CloudReleaseMetadataInput,
   type CloudReleaseStatus,
   type CloudRemixAttributionRecord,
   type CloudUploadProgressEvent,
@@ -30,8 +33,8 @@ import {
 } from "@pressmake/cloud-contract";
 import type { I18nKey, I18nParams } from "../i18n.js";
 import {
+  canonicalizeCloudQrUrl,
   renderLocalCloudQrSvg,
-  resolveStrictCloudQrPair,
   type ValidatedCloudQrPair,
 } from "./local-qr-svg.js";
 
@@ -141,9 +144,6 @@ interface CloudPublishFormDraft {
 interface ExistingStableProjectContext {
   readonly slug: string;
   readonly projectUrl: string;
-  readonly latestReleaseId: string;
-  readonly latestPlayUrl: string;
-  readonly latestQrSvg?: string;
   readonly latestRevisionNumber: number;
   readonly nextRevisionNumber: number;
 }
@@ -151,6 +151,8 @@ interface ExistingStableProjectContext {
 interface PendingPublishAttempt {
   readonly fingerprint: string;
   readonly publishOpId: string;
+  readonly metadata: CloudReleaseMetadataInput;
+  commitStarted: boolean;
 }
 
 interface ResolvedRemixAttributionSummary {
@@ -169,11 +171,8 @@ interface EngineSupportCheck {
   readonly reason?: "godot" | "engine" | "profile";
 }
 
-let publishOpCounter = 0;
-
 function defaultCreatePublishOpId(): string {
-  publishOpCounter += 1;
-  return `pmpub-${Date.now().toString(36)}-${publishOpCounter}`;
+  return "pmpub-" + globalThis.crypto.randomUUID();
 }
 
 function defaultFormatBytes(bytes: number): string {
@@ -374,7 +373,6 @@ function buildPublishOperationFingerprint(params: {
   readonly tags: readonly string[];
   readonly visibility: CloudVisibility;
   readonly projectSlug?: string;
-  readonly expectedLatestReleaseId?: string;
   readonly allowRemix?: boolean;
   readonly remixedFromReleaseId?: string;
   readonly includeCover: boolean;
@@ -392,7 +390,6 @@ function buildPublishOperationFingerprint(params: {
       tags: params.tags,
       visibility: params.visibility,
       projectSlug: params.projectSlug ?? null,
-      expectedLatestReleaseId: params.expectedLatestReleaseId ?? null,
       allowRemix: Boolean(params.allowRemix),
       remixedFromReleaseId: params.remixedFromReleaseId ?? null,
       coverSig,
@@ -546,8 +543,7 @@ export class CloudPublishPanel {
   private releasesLoading = false;
   private releasesError = "";
   private cloudReleases: CloudPublishedRelease[] = [];
-  private projectCloudReleases: CloudPublishedRelease[] = [];
-  private authoritativeReleasesLoadedForProjectId: string | null = null;
+  private projectPointer: { projectSessionId: string; release: CloudPublishedRelease | null } | null = null;
   private localReceipts: CloudLocalReleaseReceipt[] = [];
   private mutatingReleaseId: string | null = null;
   private editingReleaseId: string | null = null;
@@ -671,8 +667,7 @@ export class CloudPublishPanel {
     this.releasesLoading = false;
     this.releasesError = "";
     this.cloudReleases = [];
-    this.projectCloudReleases = [];
-    this.authoritativeReleasesLoadedForProjectId = null;
+    this.projectPointer = null;
     this.localReceipts = [];
     this.mutatingReleaseId = null;
     this.editingReleaseId = null;
@@ -808,71 +803,27 @@ export class CloudPublishPanel {
     return { required: false, state: null, canPublish: true };
   }
 
-  private isEnglishUi(): boolean {
-    const label = this.opts.t("pmCloud.mode.cloud");
-    return !/[\u4e00-\u9fff]/.test(label);
-  }
-
-  private resolveValidatedQrPairForUrl(params: {
-    readonly canonicalUrl: string;
-    readonly explicitQrSvg?: string | null;
-    readonly forbiddenOtherUrl?: string | null;
-    readonly forbiddenOtherQrSvg?: string | null;
-  }): ValidatedCloudQrPair | null {
-    const trimmedUrl = params.canonicalUrl.trim();
-    if (!isSafeExternalHttpUrl(trimmedUrl)) return null;
-    let normalizedUrl: string;
+  private resolveValidatedQrPairForUrl(rawUrl: string): ValidatedCloudQrPair | null {
+    let canonicalUrl: string;
     try {
-      normalizedUrl = new URL(trimmedUrl).toString();
+      canonicalUrl = canonicalizeCloudQrUrl(rawUrl);
     } catch {
       return null;
     }
 
-    const hasExplicitSvg = Boolean(params.explicitQrSvg?.trim());
-    if (!hasExplicitSvg) {
-      const cached = this.validatedQrByUrl.get(normalizedUrl);
-      if (cached) {
-        const check = resolveStrictCloudQrPair({
-          canonicalUrl: normalizedUrl,
-          explicitQrSvg: cached,
-          ...(params.forbiddenOtherUrl !== undefined
-            ? { forbiddenOtherUrl: params.forbiddenOtherUrl }
-            : {}),
-          ...(params.forbiddenOtherQrSvg !== undefined
-            ? { forbiddenOtherQrSvg: params.forbiddenOtherQrSvg }
-            : {}),
-          renderQrSvg: () => {
-            throw new Error("cache validation failed");
-          },
-        });
-        if (check) return check;
-        this.validatedQrByUrl.delete(normalizedUrl);
-      }
-      if (this.failedQrUrls.has(normalizedUrl)) {
-        return null;
-      }
+    if (this.failedQrUrls.has(canonicalUrl)) return null;
+    const cached = this.validatedQrByUrl.get(canonicalUrl);
+    if (cached) return { canonicalUrl, qrSvg: cached };
+
+    try {
+      const qrSvg = (this.opts.renderQrSvg ?? renderLocalCloudQrSvg)(canonicalUrl);
+      if (!qrSvg.startsWith("<svg")) throw new Error("Invalid QR SVG");
+      this.validatedQrByUrl.set(canonicalUrl, qrSvg);
+      return { canonicalUrl, qrSvg };
+    } catch {
+      this.failedQrUrls.add(canonicalUrl);
+      return null;
     }
-
-    const resolved = resolveStrictCloudQrPair({
-      canonicalUrl: normalizedUrl,
-      ...(params.explicitQrSvg !== undefined ? { explicitQrSvg: params.explicitQrSvg } : {}),
-      ...(params.forbiddenOtherUrl !== undefined
-        ? { forbiddenOtherUrl: params.forbiddenOtherUrl }
-        : {}),
-      ...(params.forbiddenOtherQrSvg !== undefined
-        ? { forbiddenOtherQrSvg: params.forbiddenOtherQrSvg }
-        : {}),
-      renderQrSvg: this.opts.renderQrSvg ?? renderLocalCloudQrSvg,
-    });
-
-    if (resolved) {
-      this.failedQrUrls.delete(normalizedUrl);
-      this.validatedQrByUrl.set(normalizedUrl, resolved.qrSvg);
-      return resolved;
-    }
-
-    this.failedQrUrls.add(normalizedUrl);
-    return null;
   }
 
   private retryQrForUrl(canonicalUrl: string): void {
@@ -887,61 +838,49 @@ export class CloudPublishPanel {
     this.render();
   }
 
-  private getAuthoritativeProjectCloudReleases(projectId: string): CloudPublishedRelease[] {
-    const byId = new Map<string, CloudPublishedRelease>();
-    for (const item of this.cloudReleases) {
-      if (item.projectKey === projectId) {
-        byId.set(item.releaseId, item);
-      }
+  private readProjectPointer(
+    target: CloudPublishTargetInfo,
+    response: CloudMyReleasesResponse,
+  ): CloudPublishedRelease | null | undefined {
+    const belongsToProject = (release: CloudPublishedRelease) =>
+      release.projectKey === target.projectId && release.author.id === this.authStatus?.user?.id;
+    const pointer = response.projectLatestRelease;
+    if (pointer !== undefined) {
+      return pointer === null || belongsToProject(pointer) ? pointer : undefined;
     }
-    for (const item of this.projectCloudReleases) {
-      if (!item.projectKey || item.projectKey === projectId) {
-        byId.set(item.releaseId, item);
-      }
-    }
-    return [...byId.values()];
+    // Older servers still expose the latest marker on each release in the filtered list.
+    const items = response.items.filter(belongsToProject);
+    const latest = items.find((release) => release.isLatestRelease === true);
+    if (latest) return latest;
+    if (response.nextCursor === null &&
+        items.length === 1 && items[0]?.isLatestRelease !== false) return items[0];
+    return response.items.length === 0 && response.nextCursor === null ? null : undefined;
+  }
+
+  private getProjectPointer(target: CloudPublishTargetInfo): CloudPublishedRelease | null | undefined {
+    return this.projectPointer?.projectSessionId === target.projectSessionId
+      ? this.projectPointer.release
+      : undefined;
   }
 
   private resolveExistingStableProject(
     target: CloudPublishTargetInfo | null,
   ): ExistingStableProjectContext | null {
     if (!target) return null;
-    const projectItems = mergeManagedReleases(
-      this.getAuthoritativeProjectCloudReleases(target.projectId),
-      this.localReceipts,
-      "project",
-      target.projectId,
-    );
-    if (projectItems.length === 0) return null;
-
-    const sortedByLatest = [...projectItems].sort((a, b) => {
-      if (a.isLatestRelease !== b.isLatestRelease) {
-        return a.isLatestRelease ? -1 : 1;
-      }
-      const revDiff = (b.revision ?? 0) - (a.revision ?? 0);
-      if (revDiff !== 0) return revDiff;
-      const timeDiff = parseTimestampMs(b.publishedAt) - parseTimestampMs(a.publishedAt);
-      if (timeDiff !== 0) return timeDiff;
-      return b.releaseId.localeCompare(a.releaseId);
-    });
-
-    const latest = sortedByLatest[0];
-    if (!latest) return null;
-    const slug =
-      (latest.projectSlug && isValidProjectSlug(latest.projectSlug) ? latest.projectSlug : undefined) ??
-      sortedByLatest.find((item) => item.projectSlug && isValidProjectSlug(item.projectSlug))?.projectSlug;
-    if (!slug) return null;
+    const pointer = this.getProjectPointer(target);
+    const latest = pointer === undefined
+      ? this.localReceipts.find((receipt) => receipt.projectSlug)
+      : pointer;
+    const slug = latest?.projectSlug;
+    if (!latest || !slug || !isValidProjectSlug(slug)) return null;
 
     const originConfig = getPortalOriginConfig(this.authStatus?.portalOrigin);
     let projectUrl = latest.projectUrl;
-    if (!projectUrl || !isAllowedCloudShareUrl(projectUrl, originConfig)) {
+    if (!projectUrl || !isAllowedCloudProjectUrl(projectUrl, originConfig, slug)) {
       projectUrl = buildPortalProjectUrl(slug, originConfig);
     }
 
-    const latestRevisionNumber =
-      typeof latest.revision === "number" && Number.isInteger(latest.revision) && latest.revision > 0
-        ? latest.revision
-        : 1;
+    const latestRevisionNumber = "revision" in latest ? latest.revision : latest.revisionNumber ?? 1;
     const nextRevisionNumber = computeNextMonotonicRevisionNumber({
       currentLatestRevisionNumber: latestRevisionNumber,
       requestedRevisionNumber: target.revision,
@@ -950,9 +889,6 @@ export class CloudPublishPanel {
     return {
       slug,
       projectUrl,
-      latestReleaseId: latest.releaseId,
-      latestPlayUrl: latest.playUrl,
-      ...(latest.qrSvg ? { latestQrSvg: latest.qrSvg } : {}),
       latestRevisionNumber,
       nextRevisionNumber,
     };
@@ -1119,6 +1055,22 @@ export class CloudPublishPanel {
   // Auth Flows
   // ============================================================================
 
+  private applyAuthStatus(status: CloudDesktopAuthStatus): void {
+    const previous = this.authStatus;
+    this.authStatus = status;
+    if (previous?.user?.id === status.user?.id && previous?.portalOrigin === status.portalOrigin) return;
+    this.releasesReqSeq++;
+    this.releasesLoading = false;
+    this.cloudReleases = [];
+    this.projectPointer = null;
+    this.pendingPublishAttempt = null;
+    this.lastPublishResult = null;
+    this.activePublishOpId = null;
+    this.publishBusy = false;
+    this.canceling = false;
+    this.progressEvent = null;
+  }
+
   async refreshAuthStatus(): Promise<CloudDesktopAuthStatus | null> {
     if (typeof this.opts.bridge.cloudGetAuthStatus !== "function") {
       this.authLoading = false;
@@ -1133,7 +1085,7 @@ export class CloudPublishPanel {
     try {
       const status = await this.opts.bridge.cloudGetAuthStatus();
       if (gen !== this.generation || seq !== this.authReqSeq) return null;
-      this.authStatus = status;
+      this.applyAuthStatus(status);
       if (status.signedIn) {
         this.pendingLogin = null;
         this.manualCodeOpen = false;
@@ -1199,7 +1151,7 @@ export class CloudPublishPanel {
     try {
       const status = await this.opts.bridge.cloudCompleteDesktopLogin({ code, state });
       if (gen !== this.generation || seq !== this.authReqSeq) return null;
-      this.authStatus = status;
+      this.applyAuthStatus(status);
       if (status.signedIn) {
         this.pendingLogin = null;
         this.manualCodeOpen = false;
@@ -1230,13 +1182,13 @@ export class CloudPublishPanel {
     try {
       await this.opts.bridge.cloudLogout();
       if (gen !== this.generation || seq !== this.authReqSeq) return;
-      this.authStatus = {
+      this.applyAuthStatus({
         signedIn: false,
         portalOrigin: this.authStatus?.portalOrigin ?? "",
         user: null,
         quotas: null,
         expiresAt: null,
-      };
+      });
       this.pendingLogin = null;
       this.manualCodeDraft = "";
       this.manualCodeOpen = false;
@@ -1312,6 +1264,9 @@ export class CloudPublishPanel {
     const target = this.opts.getTarget();
     if (!target || (event.projectId && event.projectId !== target.projectId)) return;
     this.progressEvent = event;
+    if (event.stage === "committing" && this.pendingPublishAttempt) {
+      this.pendingPublishAttempt.commitStarted = true;
+    }
     if (event.stage === "canceled") {
       this.canceling = true;
     }
@@ -1336,7 +1291,8 @@ export class CloudPublishPanel {
       this.render();
       return null;
     }
-    if (!this.authStatus?.signedIn) {
+    const authorId = this.authStatus?.user?.id;
+    if (!this.authStatus?.signedIn || !authorId) {
       this.formError = this.opts.t("pmCloud.form.signInFirstHint");
       this.render();
       return null;
@@ -1375,143 +1331,44 @@ export class CloudPublishPanel {
       return null;
     }
 
-    const gen = this.generation;
-    const sessionId = target.projectSessionId;
-
-    const conflictMessage = this.isEnglishUi()
-      ? "Another device updated this game. Review the latest state before publishing."
-      : "另一台设备已更新此作品，查看最新状态后再发布";
-
-    // Ensure authoritative server pointer for (author, projectKey) is loaded before publishing
-    // so an unloaded or filtered local list never omits `expectedLatestReleaseId`.
-    const needsAuthoritativePreflight =
-      typeof this.opts.bridge.cloudListMyReleases === "function" &&
-      this.authoritativeReleasesLoadedForProjectId !== target.projectId;
-
-    let preallocatedPublishOpId: string | null = null;
-    if (needsAuthoritativePreflight) {
-      preallocatedPublishOpId =
-        this.pendingPublishAttempt?.publishOpId ??
-        (this.opts.createPublishOpId ?? defaultCreatePublishOpId)();
-      this.persistActiveDraft();
-      this.publishBusy = true;
-      this.activePublishOpId = preallocatedPublishOpId;
-      this.canceling = false;
-      this.formError = "";
-      this.publishError = "";
-      this.progressEvent = {
-        publishOpId: preallocatedPublishOpId,
-        projectId: target.projectId,
-        revision: target.revision,
-        stage: "preflight",
-        completedFiles: 0,
-        totalFiles: 0,
-        uploadedBytes: 0,
-        totalBytes: 0,
-      };
+    const typedSlug = this.projectSlug.trim().toLowerCase();
+    if (typedSlug && !isValidProjectSlug(typedSlug)) {
+      this.formError = this.opts.t("pmCloud.stable.slugInvalidError");
       this.render();
-      try {
-        const remote = await this.opts.bridge.cloudListMyReleases!({
-          limit: 30,
-          projectId: target.projectId,
-        });
-        if (!this.isCurrent(gen, sessionId) || this.activePublishOpId !== preallocatedPublishOpId) {
-          return null;
-        }
-        this.projectCloudReleases = [...remote.items];
-        if (this.releasesFilter === "project") {
-          this.cloudReleases = [...remote.items];
-        }
-        this.authoritativeReleasesLoadedForProjectId = target.projectId;
-      } catch (err) {
-        if (!this.isCurrent(gen, sessionId)) return null;
-        this.publishBusy = false;
-        this.activePublishOpId = null;
-        this.progressEvent = null;
-        this.publishError = this.opts.t("pmCloud.result.error", { error: errorToMessage(err) });
-        this.opts.showToast?.(this.publishError, 4200);
-        this.render();
-        return null;
-      }
+      return null;
     }
-
-    const existingStable = this.resolveExistingStableProject(target);
-    let resolvedSlug: string | undefined;
-    if (existingStable) {
-      const typedSlug = this.projectSlug.trim().toLowerCase();
-      if (typedSlug.length > 0 && typedSlug !== existingStable.slug) {
-        this.persistActiveDraft();
-        this.publishBusy = false;
-        this.activePublishOpId = null;
-        this.progressEvent = null;
-        this.pendingPublishAttempt = null;
-        this.publishError = conflictMessage;
-        this.opts.showToast?.(conflictMessage, 4200);
-        this.render();
-        return null;
-      }
-      resolvedSlug = existingStable.slug;
-    } else if (this.projectSlug.trim().length > 0) {
-      const normalizedSlug = this.projectSlug.trim().toLowerCase();
-      if (!isValidProjectSlug(normalizedSlug)) {
-        this.publishBusy = false;
-        this.activePublishOpId = null;
-        this.progressEvent = null;
-        this.formError = this.opts.t("pmCloud.stable.slugInvalidError");
-        this.render();
-        return null;
-      }
-      resolvedSlug = normalizedSlug;
-    }
-
     const remixAttribution = this.resolveProjectRemixAttribution(target);
-
     const validated = validateReleaseMetadataInput({
       title: this.title,
       description: this.description,
       tags: this.tags,
       visibility: this.visibility,
-      ...(resolvedSlug ? { projectSlug: resolvedSlug } : {}),
-      ...(existingStable ? { expectedLatestReleaseId: existingStable.latestReleaseId } : {}),
+      ...(typedSlug ? { projectSlug: typedSlug } : {}),
       ...(this.allowRemix ? { allowRemix: true } : {}),
       ...(remixAttribution ? { remixedFromReleaseId: remixAttribution.remixedFromReleaseId } : {}),
     });
     if (!validated.ok) {
-      this.publishBusy = false;
-      this.activePublishOpId = null;
-      this.progressEvent = null;
       this.formError = this.opts.t("pmCloud.form.validationGeneric", { error: validated.error.message });
       this.render();
       return null;
     }
 
+    const gen = this.generation;
+    const sessionId = target.projectSessionId;
+    const conflictMessage = this.opts.t("pmCloud.result.revisionConflictHint");
     const opFingerprint = buildPublishOperationFingerprint({
+      ...validated.value,
       projectKey: target.projectId,
       revision: target.revision,
       ...(target.artifactDigestHex ? { artifactDigestHex: target.artifactDigestHex } : {}),
-      title: validated.value.title,
-      description: validated.value.description,
-      tags: validated.value.tags,
-      visibility: validated.value.visibility,
-      ...(validated.value.projectSlug ? { projectSlug: validated.value.projectSlug } : {}),
-      ...(validated.value.expectedLatestReleaseId
-        ? { expectedLatestReleaseId: validated.value.expectedLatestReleaseId }
-        : {}),
-      ...(validated.value.allowRemix ? { allowRemix: true } : {}),
-      ...(validated.value.remixedFromReleaseId
-        ? { remixedFromReleaseId: validated.value.remixedFromReleaseId }
-        : {}),
       includeCover: this.includeCover,
       coverDataUrl: this.coverDataUrl,
     });
-    const publishOpId =
-      this.pendingPublishAttempt?.fingerprint === opFingerprint
-        ? this.pendingPublishAttempt.publishOpId
-        : preallocatedPublishOpId &&
-            preallocatedPublishOpId !== this.pendingPublishAttempt?.publishOpId
-          ? preallocatedPublishOpId
-          : (this.opts.createPublishOpId ?? defaultCreatePublishOpId)();
-    this.pendingPublishAttempt = { fingerprint: opFingerprint, publishOpId };
+    const attempt = this.pendingPublishAttempt?.fingerprint === opFingerprint
+      ? this.pendingPublishAttempt
+      : null;
+    const publishOpId = attempt?.publishOpId ??
+      (this.opts.createPublishOpId ?? defaultCreatePublishOpId)();
 
     this.persistActiveDraft();
     this.publishBusy = true;
@@ -1531,27 +1388,59 @@ export class CloudPublishPanel {
     };
     this.render();
 
+    const isCurrent = () => this.isCurrent(gen, sessionId) && this.activePublishOpId === publishOpId &&
+      this.authStatus?.user?.id === authorId;
     try {
+      let metadata = attempt?.metadata;
+      if (!metadata) {
+        let pointer = this.getProjectPointer(target);
+        if (pointer === undefined) {
+          const list = this.opts.bridge.cloudListMyReleases;
+          if (!list) throw new Error(this.opts.t("pmCloud.result.pointerUnavailable"));
+          const response = await list({ limit: 30, projectId: target.projectId });
+          if (!isCurrent()) return null;
+          pointer = this.readProjectPointer(target, response);
+          if (pointer === undefined) throw new Error(this.opts.t("pmCloud.result.pointerUnavailable"));
+          this.projectPointer = { projectSessionId: sessionId, release: pointer };
+          if (this.releasesFilter === "project") this.cloudReleases = [...response.items];
+          if (typedSlug && pointer?.projectSlug && typedSlug !== pointer.projectSlug) {
+            this.publishBusy = false;
+            this.activePublishOpId = null;
+            this.progressEvent = null;
+            this.publishError = conflictMessage;
+            this.render();
+            return null;
+          }
+        }
+        metadata = {
+          ...validated.value,
+          ...(pointer?.projectSlug ? { projectSlug: pointer.projectSlug } : {}),
+          ...(pointer ? { expectedLatestReleaseId: pointer.releaseId } : {}),
+        };
+      }
+      // A retry keeps the exact original pointer even when a refresh now shows that it committed.
+      this.pendingPublishAttempt = attempt ?? { fingerprint: opFingerprint, publishOpId, metadata, commitStarted: false };
       const result = await this.opts.bridge.cloudPublishRevision({
         publishOpId,
         projectId: target.projectId,
         projectSessionId: target.projectSessionId,
+        expectedCloudAuthorId: authorId,
         revision: target.revision,
-        title: validated.value.title,
-        description: validated.value.description,
-        tags: [...validated.value.tags],
-        visibility: validated.value.visibility,
+        title: metadata.title,
+        description: metadata.description,
+        tags: [...metadata.tags],
+        visibility: metadata.visibility,
         includeCover: this.includeCover,
-        ...(validated.value.projectSlug ? { projectSlug: validated.value.projectSlug } : {}),
-        ...(validated.value.expectedLatestReleaseId
-          ? { expectedLatestReleaseId: validated.value.expectedLatestReleaseId }
+        ...(metadata.projectSlug ? { projectSlug: metadata.projectSlug } : {}),
+        ...(metadata.expectedLatestReleaseId
+          ? { expectedLatestReleaseId: metadata.expectedLatestReleaseId }
           : {}),
-        ...(validated.value.allowRemix ? { allowRemix: true } : {}),
-        ...(validated.value.remixedFromReleaseId
-          ? { remixedFromReleaseId: validated.value.remixedFromReleaseId }
+        ...(metadata.allowRemix ? { allowRemix: true } : {}),
+        ...(metadata.remixedFromReleaseId
+          ? { remixedFromReleaseId: metadata.remixedFromReleaseId }
           : {}),
       });
-      if (!this.isCurrent(gen, sessionId) || this.activePublishOpId !== publishOpId) {
+      if (!isCurrent()) {
         return null;
       }
       this.pendingPublishAttempt = null;
@@ -1567,14 +1456,15 @@ export class CloudPublishPanel {
         ...items
           .filter((item) => item.releaseId !== result.release.releaseId)
           .map((item) =>
-            result.release.projectKey && item.projectKey === result.release.projectKey
+            result.release.isLatestRelease !== false && result.release.projectKey === item.projectKey
               ? { ...item, isLatestRelease: false }
               : item,
           ),
       ];
       this.cloudReleases = updateLatestList(this.cloudReleases);
-      this.projectCloudReleases = updateLatestList(this.projectCloudReleases);
-      this.authoritativeReleasesLoadedForProjectId = target.projectId;
+      this.projectPointer = result.release.isLatestRelease === false
+        ? null
+        : { projectSessionId: sessionId, release: result.release };
       this.localReceipts = [
         result.receipt,
         ...this.localReceipts.filter((item) => item.releaseId !== result.receipt.releaseId),
@@ -1587,29 +1477,30 @@ export class CloudPublishPanel {
       void this.refreshReleases();
       return result;
     } catch (err) {
-      if (!this.isCurrent(gen, sessionId)) return null;
-      const wasCanceled =
-        this.canceling || this.progressEvent?.stage === "canceled" || isAbortOrCancelError(err);
+      if (!isCurrent()) return null;
+      const wasCanceled = isAbortOrCancelError(err) || this.progressEvent?.stage === "canceled";
+      const interruptedCommit = /\bPUBLISH_COMMIT_IN_PROGRESS\b/.test(errorToMessage(err)) ||
+        (wasCanceled && this.pendingPublishAttempt?.commitStarted);
       this.publishBusy = false;
       this.activePublishOpId = null;
       this.canceling = false;
       this.progressEvent = null;
-      if (wasCanceled) {
+      if (isRevisionConflictError(err)) {
         this.pendingPublishAttempt = null;
-        this.publishError = "";
-        this.opts.showToast?.(this.opts.t("pmCloud.progress.canceledToast"), 2800);
-      } else if (isRevisionConflictError(err)) {
-        this.pendingPublishAttempt = null;
+        this.projectPointer = null;
         this.persistActiveDraft();
         this.publishError = conflictMessage;
         this.opts.showToast?.(conflictMessage, 4200);
         void this.refreshReleases();
+      } else if (wasCanceled && !interruptedCommit) {
+        this.pendingPublishAttempt = null;
+        this.publishError = "";
+        this.opts.showToast?.(this.opts.t("pmCloud.progress.canceledToast"), 2800);
       } else {
-        if (isTerminalPublishError(err)) {
-          this.pendingPublishAttempt = null;
-        }
-        const msg = errorToMessage(err);
-        this.publishError = this.opts.t("pmCloud.result.error", { error: msg });
+        if (isTerminalPublishError(err)) this.pendingPublishAttempt = null;
+        this.publishError = interruptedCommit
+          ? this.opts.t("pmCloud.result.confirmRetry")
+          : this.opts.t("pmCloud.result.error", { error: errorToMessage(err) });
         this.opts.showToast?.(this.publishError, 4200);
       }
       this.render();
@@ -1623,6 +1514,13 @@ export class CloudPublishPanel {
     const opId = this.activePublishOpId;
     const gen = this.generation;
     const sessionId = this.opts.getTarget()?.projectSessionId;
+    if (this.pendingPublishAttempt?.publishOpId !== opId) {
+      this.activePublishOpId = null;
+      this.publishBusy = false;
+      this.progressEvent = null;
+      this.render();
+      return true;
+    }
     this.canceling = true;
     this.render();
     try {
@@ -1699,8 +1597,7 @@ export class CloudPublishPanel {
     const projectPointerPromise =
       canListRemote &&
       target &&
-      this.releasesFilter === "all" &&
-      this.authoritativeReleasesLoadedForProjectId !== target.projectId
+      this.releasesFilter === "all"
         ? this.opts.bridge
             .cloudListMyReleases!({
               limit: 30,
@@ -1722,13 +1619,13 @@ export class CloudPublishPanel {
     if (remoteRes) {
       this.cloudReleases = [...remoteRes.items];
       if (this.releasesFilter === "project" && target) {
-        this.projectCloudReleases = [...remoteRes.items];
-        this.authoritativeReleasesLoadedForProjectId = target.projectId;
+        const release = this.readProjectPointer(target, remoteRes);
+        if (release !== undefined) this.projectPointer = { projectSessionId: target.projectSessionId, release };
       }
     }
     if (projectPointerRes && target) {
-      this.projectCloudReleases = [...projectPointerRes.items];
-      this.authoritativeReleasesLoadedForProjectId = target.projectId;
+      const release = this.readProjectPointer(target, projectPointerRes);
+      if (release !== undefined) this.projectPointer = { projectSessionId: target.projectSessionId, release };
     }
     if (errors.length > 0) {
       this.releasesError = this.opts.t("pmCloud.releases.loadError", { error: errors[0]! });
@@ -1898,11 +1795,9 @@ export class CloudPublishPanel {
           ? { ...item, status: "unpublished_by_author" as const }
           : item,
       );
-      this.projectCloudReleases = this.projectCloudReleases.map((item) =>
-        item.releaseId === releaseId
-          ? { ...item, status: "unpublished_by_author" as const }
-          : item,
-      );
+      if (this.projectPointer?.release?.releaseId === releaseId) {
+        this.projectPointer.release = { ...this.projectPointer.release, status: "unpublished_by_author" };
+      }
       this.localReceipts = this.localReceipts.map((item) =>
         item.releaseId === releaseId
           ? { ...item, status: "unpublished_by_author" as const }
@@ -1932,10 +1827,8 @@ export class CloudPublishPanel {
     this.cloudReleases = existsInCloud
       ? this.cloudReleases.map((item) => (item.releaseId === updated.releaseId ? updated : item))
       : [updated, ...this.cloudReleases];
-    if (this.projectCloudReleases.some((item) => item.releaseId === updated.releaseId)) {
-      this.projectCloudReleases = this.projectCloudReleases.map((item) =>
-        item.releaseId === updated.releaseId ? updated : item,
-      );
+    if (this.projectPointer?.release?.releaseId === updated.releaseId) {
+      this.projectPointer.release = updated;
     }
     this.localReceipts = this.localReceipts.map((item) =>
       item.releaseId === updated.releaseId
@@ -2558,23 +2451,19 @@ export class CloudPublishPanel {
         reopenedBox.className = "pm-cloud-result-main";
         reopenedBox.dataset.cloudReopenedShare = "true";
 
-        const qrPair = this.resolveValidatedQrPairForUrl({
-          canonicalUrl: existingStable.projectUrl,
-          forbiddenOtherUrl: existingStable.latestPlayUrl,
-          forbiddenOtherQrSvg: existingStable.latestQrSvg ?? null,
-        });
+        const qrPair = this.resolveValidatedQrPairForUrl(existingStable.projectUrl);
 
         if (qrPair) {
           const qrWrap = document.createElement("div");
           qrWrap.className = "pm-cloud-qr-wrap";
           const qrImg = document.createElement("img");
           qrImg.className = "pm-cloud-result-qr";
-          qrImg.alt = this.isEnglishUi() ? "Scan on phone" : "手机扫码";
+          qrImg.alt = t("pmCloud.result.scanPhone");
           qrImg.dataset.cloudQrUrl = qrPair.canonicalUrl;
           qrImg.src = this.formatQrUrl(qrPair.qrSvg);
           const qrLabel = document.createElement("span");
           qrLabel.className = "pm-cloud-muted";
-          qrLabel.textContent = this.isEnglishUi() ? "Scan on phone" : "手机扫码";
+          qrLabel.textContent = t("pmCloud.result.scanPhone");
           qrWrap.append(qrImg, qrLabel);
           reopenedBox.appendChild(qrWrap);
         }
@@ -2595,7 +2484,7 @@ export class CloudPublishPanel {
         btnCopyStable.type = "button";
         btnCopyStable.className = "pm-cloud-btn is-compact";
         btnCopyStable.dataset.cloudAction = "stable-copy-link";
-        btnCopyStable.textContent = this.isEnglishUi() ? "Copy Play Link" : "复制试玩链接";
+        btnCopyStable.textContent = t("pmCloud.result.copyPlayable");
         btnCopyStable.addEventListener("click", () => {
           this.handleCopy(existingStable.projectUrl, t("pmCloud.result.stableUrlLabel"));
         });
@@ -2606,7 +2495,7 @@ export class CloudPublishPanel {
           btnRetryQr.type = "button";
           btnRetryQr.className = "pm-cloud-btn is-compact";
           btnRetryQr.dataset.cloudAction = "stable-retry-qr";
-          btnRetryQr.textContent = this.isEnglishUi() ? "Retry QR Code" : "重试二维码";
+          btnRetryQr.textContent = t("pmCloud.result.retryQr");
           btnRetryQr.addEventListener("click", () => {
             this.retryQrForUrl(existingStable.projectUrl);
           });
@@ -3099,13 +2988,7 @@ export class CloudPublishPanel {
     btnPublish.disabled = formDisabled || !signedIn || publishBlockedByShipCheck;
     btnPublish.textContent = this.publishBusy
       ? t("pmCloud.form.publishingBtn")
-      : existingStable
-        ? this.isEnglishUi()
-          ? "Update Playable Link"
-          : "更新试玩"
-        : this.isEnglishUi()
-          ? "Publish Playable Link"
-          : "发布试玩";
+      : t((target && this.getProjectPointer(target)) || existingStable ? "pmCloud.form.updatePlayable" : "pmCloud.form.publishPlayable");
     btnPublish.addEventListener("click", () => {
       void this.publish();
     });
@@ -3215,38 +3098,27 @@ export class CloudPublishPanel {
     }
     card.appendChild(meta);
 
-    if (ev?.message) {
-      const msg = document.createElement("p");
-      msg.className = "pm-cloud-muted";
-      msg.textContent = ev.message;
-      card.appendChild(msg);
-    }
-
     return card;
   }
 
   private buildResultCard(result: CloudDesktopPublishResult): HTMLElement {
     const t = this.opts.t;
-    const isEn = this.isEnglishUi();
     const { release, receipt } = result;
     const originConfig = getPortalOriginConfig(this.authStatus?.portalOrigin ?? receipt.portalOrigin);
     const rawStableUrl = result.projectUrl ?? release.projectUrl ?? receipt.projectUrl;
     const hasStableUrl = Boolean(
       rawStableUrl &&
         isSafeExternalHttpUrl(rawStableUrl) &&
-        isAllowedCloudShareUrl(rawStableUrl, originConfig),
+        isAllowedCloudProjectUrl(rawStableUrl, originConfig, release.projectSlug ?? receipt.projectSlug),
     );
     const primaryUrl = hasStableUrl ? rawStableUrl! : release.playUrl;
     const isUpdatedRelease = Boolean(release.previousReleaseId || receipt.previousReleaseId);
 
     // Strictly bind QR SVG to the exact displayed canonical share URL.
     // NEVER fall back to `/g/<releaseId>` `result.qrSvg` or `receipt.qrSvg` when displaying `/p/<slug>`.
-    const primaryQrPair = this.resolveValidatedQrPairForUrl({
-      canonicalUrl: primaryUrl,
-      explicitQrSvg: hasStableUrl ? (result.projectQrSvg ?? null) : (result.qrSvg ?? receipt.qrSvg ?? null),
-      forbiddenOtherUrl: hasStableUrl ? release.playUrl : null,
-      forbiddenOtherQrSvg: hasStableUrl ? (result.qrSvg ?? receipt.qrSvg ?? null) : null,
-    });
+    const primaryQrPair = hasStableUrl || isAllowedCloudPlayUrl(primaryUrl, originConfig, release.releaseId)
+      ? this.resolveValidatedQrPairForUrl(primaryUrl)
+      : null;
 
     const card = document.createElement("section");
     card.className = "pm-cloud-card pm-cloud-result-card";
@@ -3257,11 +3129,7 @@ export class CloudPublishPanel {
 
     const title = document.createElement("strong");
     title.className = "pm-cloud-card-title";
-    title.textContent = isUpdatedRelease
-      ? isEn
-        ? "Updated — Existing Link Keeps Working"
-        : "已更新，原链接可继续使用"
-      : t("pmCloud.result.title");
+    title.textContent = t(isUpdatedRelease ? "pmCloud.result.updatedPlayable" : "pmCloud.result.title");
 
     const badges = document.createElement("div");
     badges.className = "pm-cloud-actions-row";
@@ -3291,17 +3159,6 @@ export class CloudPublishPanel {
     head.append(title, badges);
     card.appendChild(head);
 
-    const statusNote = document.createElement("p");
-    statusNote.className = "pm-cloud-muted";
-    statusNote.textContent = isUpdatedRelease
-      ? isEn
-        ? "Updated — your original share link now opens the latest version."
-        : "已更新，原链接可继续使用。"
-      : isEn
-        ? "Published — copy the playable link or scan the QR code on your phone."
-        : "已发布，复制试玩链接或用手机扫码即可开始玩。";
-    card.appendChild(statusNote);
-
     const main = document.createElement("div");
     main.className = "pm-cloud-result-main";
 
@@ -3310,12 +3167,12 @@ export class CloudPublishPanel {
       qrWrap.className = "pm-cloud-qr-wrap";
       const qrImg = document.createElement("img");
       qrImg.className = "pm-cloud-result-qr";
-      qrImg.alt = isEn ? "Scan on phone" : "手机扫码";
+      qrImg.alt = t("pmCloud.result.scanPhone");
       qrImg.dataset.cloudQrUrl = primaryQrPair.canonicalUrl;
       qrImg.src = this.formatQrUrl(primaryQrPair.qrSvg);
       const qrCaption = document.createElement("span");
       qrCaption.className = "pm-cloud-muted";
-      qrCaption.textContent = isEn ? "Scan on phone" : "手机扫码";
+      qrCaption.textContent = t("pmCloud.result.scanPhone");
       qrWrap.append(qrImg, qrCaption);
       main.appendChild(qrWrap);
     }
@@ -3343,7 +3200,7 @@ export class CloudPublishPanel {
     btnCopyLink.type = "button";
     btnCopyLink.className = "pm-cloud-btn is-primary";
     btnCopyLink.dataset.cloudAction = "result-copy-link";
-    btnCopyLink.textContent = isEn ? "Copy Play Link" : "复制试玩链接";
+    btnCopyLink.textContent = t("pmCloud.result.copyPlayable");
     btnCopyLink.addEventListener("click", () => {
       this.handleCopy(
         primaryUrl,
@@ -3357,7 +3214,7 @@ export class CloudPublishPanel {
       btnRetryQr.type = "button";
       btnRetryQr.className = "pm-cloud-btn";
       btnRetryQr.dataset.cloudAction = "result-retry-qr";
-      btnRetryQr.textContent = isEn ? "Retry QR Code" : "重试二维码";
+      btnRetryQr.textContent = t("pmCloud.result.retryQr");
       btnRetryQr.addEventListener("click", () => {
         this.retryQrForUrl(primaryUrl);
       });
@@ -3400,9 +3257,7 @@ export class CloudPublishPanel {
 
       const verLinkSummary = document.createElement("summary");
       verLinkSummary.className = "pm-cloud-result-url-label";
-      verLinkSummary.textContent = isEn
-        ? "Version details (fixed historical link)"
-        : "版本详情（历史固定链接）";
+      verLinkSummary.textContent = t("pmCloud.result.versionDetails");
 
       const verLinkInline = document.createElement("div");
       verLinkInline.className = "pm-cloud-result-secondary-row";
@@ -3436,11 +3291,18 @@ export class CloudPublishPanel {
     main.appendChild(info);
     card.appendChild(main);
 
-    for (const warning of result.warnings) {
-      const warnEl = document.createElement("div");
-      warnEl.className = "pm-cloud-alert is-warn";
-      warnEl.textContent = warning;
-      card.appendChild(warnEl);
+    if (result.warnings.length > 0) {
+      const details = document.createElement("details");
+      details.className = "pm-cloud-alert is-warn";
+      const summary = document.createElement("summary");
+      summary.textContent = t("pmCloud.result.warnings");
+      details.appendChild(summary);
+      for (const warning of result.warnings) {
+        const notice = document.createElement("p");
+        notice.textContent = warning;
+        details.appendChild(notice);
+      }
+      card.appendChild(details);
     }
 
     return card;

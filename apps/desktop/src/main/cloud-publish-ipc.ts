@@ -30,6 +30,7 @@ import {
   type CloudUploadProgressEvent,
   type CloudVisibility,
 } from "@pressmake/cloud-contract";
+import { canonicalizeCloudQrUrl } from "@pressmake/cloud-contract/share-qr";
 import {
   PressMakeCloudApiError,
   fetchCloudCommunityFeed,
@@ -113,16 +114,6 @@ export interface CloudPublishQrFieldsResult {
   readonly warnings: readonly string[];
 }
 
-function canonicalizeQrTargetUrl(rawUrl: string | undefined): string | undefined {
-  const trimmed = rawUrl?.trim();
-  if (!trimmed) return undefined;
-  try {
-    return new URL(trimmed).toString();
-  } catch {
-    return trimmed;
-  }
-}
-
 /**
  * Generates strictly URL-bound `(canonicalUrl, qrSvg)` pairs for a cloud publish result.
  * NEVER falls back from `projectUrl` (`/p/<slug>`) to `playUrl` (`/g/<releaseId>`).
@@ -137,9 +128,9 @@ export function buildValidatedCloudQrFields(params: {
   const secrets = params.secrets ?? [];
   const warnings: string[] = [];
 
-  const canonicalPlayUrl = canonicalizeQrTargetUrl(params.playUrl) ?? params.playUrl;
   let playQr: ValidatedCloudQrBinding | undefined;
   try {
+    const canonicalPlayUrl = canonicalizeCloudQrUrl(params.playUrl);
     const svg = render(canonicalPlayUrl);
     if (typeof svg === "string" && svg.trim().startsWith("<svg")) {
       playQr = { canonicalUrl: canonicalPlayUrl, qrSvg: svg };
@@ -152,13 +143,13 @@ export function buildValidatedCloudQrFields(params: {
     );
   }
 
-  const canonicalProjectUrl = canonicalizeQrTargetUrl(params.projectUrl);
   let projectQr: ValidatedCloudQrBinding | undefined;
-  if (canonicalProjectUrl) {
+  if (params.projectUrl) {
     try {
+      const canonicalProjectUrl = canonicalizeCloudQrUrl(params.projectUrl);
       const svg = render(canonicalProjectUrl);
       const isDistinctWhenUrlsDiffer =
-        canonicalProjectUrl === canonicalPlayUrl || !playQr || svg !== playQr.qrSvg;
+        !playQr || canonicalProjectUrl === playQr.canonicalUrl || svg !== playQr.qrSvg;
       if (typeof svg === "string" && svg.trim().startsWith("<svg") && isDistinctWhenUrlsDiffer) {
         projectQr = { canonicalUrl: canonicalProjectUrl, qrSvg: svg };
       } else {
@@ -433,6 +424,9 @@ export function registerCloudPublishIpc(
       if (!creds) {
         throw new Error("请先登录 PressMake Cloud 账号后再发布 (Sign in to PressMake Cloud first)");
       }
+      if (req.expectedCloudAuthorId && creds.user.id !== req.expectedCloudAuthorId) {
+        throw new Error("[UNAUTHORIZED] 登录账号已切换，请刷新后再发布");
+      }
       const secrets = [creds.accessToken];
 
       if (activePublishes.has(req.publishOpId)) {
@@ -487,6 +481,7 @@ export function registerCloudPublishIpc(
         const published = await publishArtifactToPressMakeCloud({
           portalOrigin: creds.portalOrigin,
           accessToken: creds.accessToken,
+          expectedAuthorId: creds.user.id,
           publishOpId: req.publishOpId,
           projectId: req.projectId,
           revision: req.revision,

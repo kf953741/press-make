@@ -2355,6 +2355,7 @@ export function registerDesktopIpc(params: {
       canonicalManagedRoot: canonicalRootFs,
       recentStore,
       includeDiskBytes,
+      bypassDiskBytesCache: req?.bypassDiskBytesCache === true,
       ...(coverLimit !== undefined ? { coverLimit } : {}),
       persistCoverThumbnails: false,
       ...(appUserDataDir ? { coverCacheUserDataDir: appUserDataDir } : {}),

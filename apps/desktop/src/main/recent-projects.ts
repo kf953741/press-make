@@ -21,7 +21,6 @@ import { PROJECT_COVER_EXTENSIONS, writeProjectCoverFile } from "./project-cover
 import {
   computeCoverCacheKey,
   COVER_THUMBNAIL_CACHE_DIRNAME,
-  MAX_DISK_BYTES_WATCHED_FILES,
   listRegularFilesInVerifiedDir,
   resolveExistingFilename,
   sharedRecentProjectsCache,
@@ -29,7 +28,6 @@ import {
   type CoverFileStat,
   type DirectoryRegularFiles,
   type LedgerQuickStats,
-  type MeasuredProjectDiskBytes,
   type RecentProjectsCache,
 } from "./recent-projects-cache.js";
 
@@ -222,54 +220,6 @@ export class RecentProjectsStore {
       }
     });
   }
-}
-
-async function measureDedupDirBytes(rootDir: string): Promise<MeasuredProjectDiskBytes> {
-  let bytes = 0;
-  const seen = new Set<string>();
-  const casRoot = path.join(rootDir, ".pressmake", "cas");
-  const watchedCandidates: Array<{ filePath: string; mtimeNs: bigint }> = [];
-  const walk = async (dir: string): Promise<void> => {
-    const entries = await readdir(dir, { withFileTypes: true }).catch(() => []);
-    for (const ent of entries) {
-      const full = path.join(dir, ent.name);
-      const st = await lstat(full, { bigint: true }).catch(() => null);
-      if (!st || st.isSymbolicLink()) continue;
-      const key = st.ino > 0n ? `${st.dev}:${st.ino}` : full;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      if (st.isDirectory()) {
-        if (ent.name === "node_modules") continue;
-        await walk(full);
-      } else if (st.isFile()) {
-        bytes += Number(st.size);
-        if (!isInsideDir(casRoot, full)) {
-          if (watchedCandidates.length < MAX_DISK_BYTES_WATCHED_FILES * 4) {
-            watchedCandidates.push({ filePath: full, mtimeNs: st.mtimeNs });
-          } else {
-            // Keep the newest non-CAS files under a tight bound to detect in-place edits cheaply.
-            let oldestIdx = 0;
-            for (let i = 1; i < watchedCandidates.length; i += 1) {
-              if (watchedCandidates[i]!.mtimeNs < watchedCandidates[oldestIdx]!.mtimeNs) {
-                oldestIdx = i;
-              }
-            }
-            if (st.mtimeNs > watchedCandidates[oldestIdx]!.mtimeNs) {
-              watchedCandidates[oldestIdx] = { filePath: full, mtimeNs: st.mtimeNs };
-            }
-          }
-        }
-      }
-    }
-  };
-  await walk(rootDir);
-  watchedCandidates.sort((a, b) => (a.mtimeNs > b.mtimeNs ? -1 : a.mtimeNs < b.mtimeNs ? 1 : 0));
-  return {
-    bytes,
-    watchedFiles: watchedCandidates
-      .slice(0, MAX_DISK_BYTES_WATCHED_FILES)
-      .map((item) => item.filePath),
-  };
 }
 
 function readLedgerQuickStats(
@@ -822,7 +772,7 @@ export async function listAllProjects(
     const [coverDataUrl, diskBytes] = await Promise.all([
       cover,
       includeDiskBytes
-        ? cache.readDiskBytesCached(summary.workspaceDir, measureDedupDirBytes, {
+        ? cache.readDiskBytesCached(summary.workspaceDir, undefined, {
             bypassCache: params.bypassDiskBytesCache === true,
           })
         : undefined,

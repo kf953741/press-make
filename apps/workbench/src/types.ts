@@ -245,6 +245,7 @@ export interface ListManagedProjectsOptions {
   mode?: "rail" | "full";
   includeDiskBytes?: boolean;
   coverLimit?: number;
+  bypassDiskBytesCache?: boolean;
 }
 
 export interface CasStorageUsage {

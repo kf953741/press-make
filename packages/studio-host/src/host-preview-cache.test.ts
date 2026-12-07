@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readdir, rm, unlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, stat, unlink, utimes, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -157,6 +157,23 @@ describe("Cut #3 StudioHost verified sealed preview reuse & integrity preservati
       expect(verifySpy.mock.calls.length).toBeGreaterThan(1);
       const servedHtml = await (await fetch(preview4.baseUrl)).text();
       expect(servedHtml).not.toContain("TAMPERED CORRUPT CONTENT");
+
+      // Replace the hardlink with identical bytes, then edit that inode in place while live.
+      // Reuse must catch the edit even when the file size, mtime, and parent directory stay the same.
+      await host.stopPreview();
+      const indexPath = path.join(filesDir, indexFile);
+      const original = await readFile(indexPath);
+      await unlink(indexPath);
+      await writeFile(indexPath, original);
+      const active = await host.startPreview({ ...ids, frameAncestorsOrigin: "pressmake://workbench" });
+      const before = await stat(indexPath);
+      await writeFile(indexPath, Buffer.alloc(original.length, 88));
+      await utimes(indexPath, before.atime, before.mtime);
+
+      const repaired = await host.startPreview({ ...ids, frameAncestorsOrigin: "pressmake://workbench" });
+      expect(repaired.bridgeNonce).not.toBe(active.bridgeNonce);
+      expect(await readFile(indexPath)).toEqual(original);
+      expect((await fetch(repaired.baseUrl)).status).toBe(200);
     } finally {
       await host.closeProject();
     }

@@ -252,20 +252,26 @@ function buildCreatePublishSessionPayload(params: {
   };
 }
 
-function extractExpectedProjectAbsent(rawBody: unknown): boolean | "invalid" {
-  if (!rawBody || typeof rawBody !== "object" || Array.isArray(rawBody)) return false;
-  const top = rawBody as Record<string, unknown>;
-  const meta =
-    top.metadata && typeof top.metadata === "object" && !Array.isArray(top.metadata)
-      ? (top.metadata as Record<string, unknown>)
-      : null;
-  const raw =
-    top.expectedProjectAbsent !== undefined
-      ? top.expectedProjectAbsent
-      : meta?.expectedProjectAbsent;
-  if (raw === undefined) return false;
-  if (typeof raw !== "boolean") return "invalid";
-  return raw;
+function checkPublishProjectPrecondition(
+  expectedAbsent: boolean,
+  expectedLatest: string | undefined,
+  actualLatest: string | null,
+): PublishCommitConflictError | null {
+  if (expectedAbsent && actualLatest !== null) {
+    return new PublishCommitConflictError(
+      "REVISION_CONFLICT",
+      "Project already has a published release; refresh latest state before publishing",
+      { actualLatestReleaseId: actualLatest },
+    );
+  }
+  if (expectedLatest !== undefined && actualLatest !== expectedLatest) {
+    return new PublishCommitConflictError(
+      "REVISION_CONFLICT",
+      "Project latest release changed concurrently; refresh latest revision and retry",
+      { expectedLatestReleaseId: expectedLatest, actualLatestReleaseId: actualLatest },
+    );
+  }
+  return null;
 }
 
 async function resolveIdempotentPublishSessionResponse(params: {
@@ -284,6 +290,7 @@ async function resolveIdempotentPublishSessionResponse(params: {
     if (
       committed &&
       committed.author_id === existing.user_id &&
+      committed.project_key === existing.project_key &&
       committed.artifact_digest_hex === existing.artifact_digest_hex
     ) {
       const published: CloudPublishedRelease = mapReleaseRowToPublished(committed, config.origins);
@@ -325,6 +332,9 @@ async function resolveIdempotentPublishSessionResponse(params: {
       "STAGING_EXPIRED",
       "Publish session for this idempotencyKey has expired; start a new publish operation",
     );
+  }
+  if (existing.commit_started_at !== null) {
+    return jsonFail("PUBLISH_COMMIT_IN_PROGRESS", "Publish commit is still in progress; retry this operation");
   }
   const existingFiles = await repo.listPublishSessionFiles(existing.session_id);
   const existingCover: CloudCoverDeclaration | undefined =
@@ -374,13 +384,7 @@ export async function handleCreatePublishSession(params: {
   const validated = validateCreatePublishSessionRequest(body.value);
   if (!validated.ok) return jsonFailFromPayload(validated.error);
 
-  const expectedProjectAbsentCheck = extractExpectedProjectAbsent(body.value);
-  if (expectedProjectAbsentCheck === "invalid") {
-    return jsonFail("INVALID_REQUEST", "expectedProjectAbsent must be a boolean");
-  }
-  const expectedProjectAbsent = expectedProjectAbsentCheck;
-
-  const { manifest, metadata, cover } = validated.value;
+  const { manifest, metadata, cover, expectedProjectAbsent } = validated.value;
 
   if (metadata.projectSlug !== undefined && metadata.projectKey === undefined) {
     return jsonFail("INVALID_REQUEST", "projectKey is required when specifying projectSlug");
@@ -391,25 +395,9 @@ export async function handleCreatePublishSession(params: {
       "projectKey is required when specifying expectedLatestReleaseId",
     );
   }
-  if (expectedProjectAbsent && metadata.projectKey === undefined) {
-    return jsonFail(
-      "INVALID_REQUEST",
-      "projectKey is required when specifying expectedProjectAbsent",
-    );
-  }
-  if (expectedProjectAbsent && metadata.expectedLatestReleaseId !== undefined) {
-    return jsonFail(
-      "INVALID_REQUEST",
-      "Cannot specify both expectedProjectAbsent and expectedLatestReleaseId",
-    );
-  }
-
-  const idempotencyPayload = expectedProjectAbsent
-    ? { ...validated.value, expectedProjectAbsent: true }
-    : validated.value;
   const idempotency = metadata.idempotencyKey === undefined ? null : {
     key: metadata.idempotencyKey,
-    payloadHash: bytesToHex(sha256(new TextEncoder().encode(JSON.stringify(idempotencyPayload)))),
+    payloadHash: bytesToHex(sha256(new TextEncoder().encode(JSON.stringify(validated.value)))),
   };
   if (idempotency) {
     const existingByIdem = await repo.getPublishSessionByIdempotencyKey(
@@ -485,36 +473,18 @@ export async function handleCreatePublishSession(params: {
       auth.session.user.id,
       metadata.projectKey,
     );
+    if (expectedProjectAbsent || metadata.expectedLatestReleaseId !== undefined) {
+      const actualLatest = existingProject?.latest_release_id ??
+        (await repo.getLatestAuthorProjectRelease(auth.session.user.id, metadata.projectKey))?.release_id ??
+        null;
+      const conflict = checkPublishProjectPrecondition(
+        expectedProjectAbsent === true,
+        metadata.expectedLatestReleaseId,
+        actualLatest,
+      );
+      if (conflict) return jsonFail(conflict.code, conflict.message, { details: conflict.details ?? {} });
+    }
     if (existingProject) {
-      if (expectedProjectAbsent) {
-        return jsonFail(
-          "REVISION_CONFLICT",
-          "Project already has a published release; refresh latest state before publishing",
-          {
-            details: {
-              expectedProjectAbsent: true,
-              actualLatestReleaseId: existingProject.latest_release_id,
-              latestRevisionNumber: existingProject.latest_revision_number,
-            },
-          },
-        );
-      }
-      if (
-        metadata.expectedLatestReleaseId !== undefined &&
-        existingProject.latest_release_id !== metadata.expectedLatestReleaseId
-      ) {
-        return jsonFail(
-          "REVISION_CONFLICT",
-          "Project latest release changed concurrently; refresh latest revision and retry",
-          {
-            details: {
-              expectedLatestReleaseId: metadata.expectedLatestReleaseId,
-              actualLatestReleaseId: existingProject.latest_release_id,
-              latestRevisionNumber: existingProject.latest_revision_number,
-            },
-          },
-        );
-      }
       if (metadata.projectSlug !== undefined && metadata.projectSlug !== existingProject.slug) {
         return jsonFail(
           "PROJECT_SLUG_CONFLICT",
@@ -529,42 +499,6 @@ export async function handleCreatePublishSession(params: {
       }
       resolvedProjectSlug = existingProject.slug;
     } else {
-      if (expectedProjectAbsent || metadata.expectedLatestReleaseId !== undefined) {
-        const legacy = await repo.listAuthorReleases({
-          authorId: auth.session.user.id,
-          projectKey: metadata.projectKey,
-          limit: 1,
-          cursor: null,
-        });
-        const legacyLatest = legacy.rows[0];
-        if (expectedProjectAbsent && legacyLatest) {
-          return jsonFail(
-            "REVISION_CONFLICT",
-            "Project already has a published release; refresh latest state before publishing",
-            {
-              details: {
-                expectedProjectAbsent: true,
-                actualLatestReleaseId: legacyLatest.release_id,
-              },
-            },
-          );
-        }
-        if (
-          metadata.expectedLatestReleaseId !== undefined &&
-          legacyLatest?.release_id !== metadata.expectedLatestReleaseId
-        ) {
-          return jsonFail(
-            "REVISION_CONFLICT",
-            "Project latest release does not match expectedLatestReleaseId",
-            {
-              details: {
-                expectedLatestReleaseId: metadata.expectedLatestReleaseId,
-                actualLatestReleaseId: legacyLatest?.release_id ?? null,
-              },
-            },
-          );
-        }
-      }
       if (metadata.projectSlug !== undefined) {
         const slugTaken = await repo.getProjectBySlug(metadata.projectSlug);
         if (slugTaken) {
@@ -611,6 +545,7 @@ export async function handleCreatePublishSession(params: {
     ...(metadata.expectedLatestReleaseId !== undefined
       ? { expectedLatestReleaseId: metadata.expectedLatestReleaseId }
       : {}),
+    ...(expectedProjectAbsent ? { expectedProjectAbsent } : {}),
     ...(idempotency
       ? { idempotencyKey: idempotency.key, idempotencyPayloadHash: idempotency.payloadHash }
       : {}),
@@ -919,16 +854,6 @@ export async function handleCommitPublishSession(params: {
   if (!body.ok) return body.response;
   const validatedBody = validateCommitPublishSessionRequest(body.value);
   if (!validatedBody.ok) return jsonFailFromPayload(validatedBody.error);
-  const expectedProjectAbsentCheck = extractExpectedProjectAbsent(body.value);
-  if (expectedProjectAbsentCheck === "invalid") {
-    return jsonFail("INVALID_REQUEST", "expectedProjectAbsent must be a boolean");
-  }
-  const expectedProjectAbsent = expectedProjectAbsentCheck;
-
-  if (config.quotas.globalPublishDisabled) {
-    return jsonFail("GLOBAL_CIRCUIT_OPEN", "Publishing is temporarily paused by global circuit breaker");
-  }
-
   const session = await repo.getPublishSession(sessionId);
   if (!session) {
     return jsonFail("STAGING_NOT_FOUND", "Publish session not found");
@@ -937,21 +862,19 @@ export async function handleCommitPublishSession(params: {
     return jsonFail("FORBIDDEN", "Publish session belongs to another account");
   }
   if (session.status === "committed") {
-    const committed = await repo.getReleaseWithAuthor(session.release_id);
-    if (
-      committed &&
-      committed.author_id === auth.session.user.id &&
-      committed.artifact_digest_hex === session.artifact_digest_hex
-    ) {
-      return jsonOk(mapReleaseRowToPublished(committed, config.origins), { status: 200 });
-    }
     return jsonFail("RELEASE_IMMUTABLE", "Publish session has already been committed");
   }
-  if (session.status !== "open" || session.commit_started_at !== null) {
-    return jsonFail("CONFLICT", `Publish session is ${session.status} and cannot be committed`);
+  if (config.quotas.globalPublishDisabled) {
+    return jsonFail("GLOBAL_CIRCUIT_OPEN", "Publishing is temporarily paused by global circuit breaker");
+  }
+  if (session.status !== "open") {
+    return jsonFail("CONFLICT", "Publish session is no longer open");
   }
   if (session.expires_at <= nowIso) {
     return jsonFail("STAGING_EXPIRED", "Publish session has expired");
+  }
+  if (session.commit_started_at !== null) {
+    return jsonFail("PUBLISH_COMMIT_IN_PROGRESS", "Publish commit is still in progress; retry this operation");
   }
 
   const files = await repo.listPublishSessionFiles(sessionId);
@@ -970,7 +893,7 @@ export async function handleCommitPublishSession(params: {
 
   const commitStartedAt = deps.now().toISOString();
   if (!await repo.claimPublishCommit(sessionId, commitStartedAt)) {
-    return jsonFail("CONFLICT", "Publish session is already being committed or has closed");
+    return jsonFail("PUBLISH_COMMIT_IN_PROGRESS", "Publish session changed while claiming commit; retry this operation");
   }
 
   let commitOutcome: {
@@ -979,38 +902,15 @@ export async function handleCommitPublishSession(params: {
   } = { previousVisibility: null, projectSlug: session.project_slug };
 
   try {
-    if (expectedProjectAbsent && session.project_key !== null) {
-      const existingProject = await repo.getProjectByAuthorAndKey(
-        auth.session.user.id,
-        session.project_key,
+    if (session.project_key !== null &&
+        (session.expected_project_absent === 1 || session.expected_latest_release_id !== null)) {
+      const latest = await repo.getLatestAuthorProjectRelease(session.user_id, session.project_key);
+      const conflict = checkPublishProjectPrecondition(
+        session.expected_project_absent === 1,
+        session.expected_latest_release_id ?? undefined,
+        latest?.release_id ?? null,
       );
-      if (existingProject) {
-        throw new PublishCommitConflictError(
-          "REVISION_CONFLICT",
-          "Project already has a published release; refresh latest state before publishing",
-          {
-            expectedProjectAbsent: true,
-            actualLatestReleaseId: existingProject.latest_release_id,
-            latestRevisionNumber: existingProject.latest_revision_number,
-          },
-        );
-      }
-      const legacy = await repo.listAuthorReleases({
-        authorId: auth.session.user.id,
-        projectKey: session.project_key,
-        limit: 1,
-        cursor: null,
-      });
-      if (legacy.rows.length > 0) {
-        throw new PublishCommitConflictError(
-          "REVISION_CONFLICT",
-          "Project already has a published release; refresh latest state before publishing",
-          {
-            expectedProjectAbsent: true,
-            actualLatestReleaseId: legacy.rows[0]!.release_id,
-          },
-        );
-      }
+      if (conflict) throw conflict;
     }
 
     const promoteRes = await r2.promoteStagingToRelease({
@@ -1167,16 +1067,25 @@ export async function handleListMyReleases(params: {
   }
 
   const projectKey = (sp.get("projectKey") ?? sp.get("projectId") ?? "").trim() || undefined;
-  const { rows, nextCursor } = await repo.listAuthorReleases({
-    authorId: auth.session.user.id,
-    ...(projectKey !== undefined ? { projectKey } : {}),
-    limit,
-    cursor: decodedCursor,
-  });
+  const authorId = auth.session.user.id;
+  const [releases, latest] = await Promise.all([
+    repo.listAuthorReleases({
+      authorId,
+      ...(projectKey !== undefined ? { projectKey } : {}),
+      limit,
+      cursor: decodedCursor,
+    }),
+    projectKey && !decodedCursor
+      ? repo.getLatestAuthorProjectRelease(authorId, projectKey)
+      : Promise.resolve(undefined),
+  ]);
 
   const payload: CloudMyReleasesResponse = {
-    items: rows.map((row) => mapReleaseRowToPublished(row, config.origins)),
-    nextCursor,
+    items: releases.rows.map((row) => mapReleaseRowToPublished(row, config.origins)),
+    nextCursor: releases.nextCursor,
+    ...(latest !== undefined
+      ? { projectLatestRelease: latest ? mapReleaseRowToPublished(latest, config.origins) : null }
+      : {}),
   };
   return jsonOk(payload);
 }

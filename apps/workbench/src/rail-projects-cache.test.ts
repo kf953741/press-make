@@ -288,7 +288,10 @@ describe("rail-projects-cache & non-blocking workbench startup hydration", () =>
           makeSummary(2, { name: "Live Project 2", diskBytes: undefined }),
         ])
         .mockReturnValueOnce(olderFull)
-        .mockResolvedValueOnce(fullProjects)
+        .mockResolvedValueOnce(fullProjects.map(({ diskBytes: _diskBytes, ...project }, index) => ({
+          ...project,
+          ...(index >= 8 ? { coverDataUrl: null } : {}),
+        })))
         // Final empty live response reconciles & clears cache:
         .mockResolvedValueOnce([]);
       const openProject = vi.fn(async () => ({
@@ -409,13 +412,15 @@ describe("rail-projects-cache & non-blocking workbench startup hydration", () =>
         includeDiskBytes: true,
       });
       await workspace.refreshManagedProjects({ mode: "rail" });
-      expect(listManagedProjects).toHaveBeenLastCalledWith({ mode: "full", includeDiskBytes: true });
+      expect(listManagedProjects).toHaveBeenLastCalledWith({ mode: "rail", includeDiskBytes: false, coverLimit: 8 });
+      expect(hubModalSub.textContent).toContain("统计中");
+      resolveOlderFull(fullProjects);
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
       expect(state.project.managedProjects[0]?.diskBytes).toBe(12345);
       expect(hubModalSub.textContent).not.toContain("统计中…");
       expect(state.project.managedProjects[8]?.coverDataUrl).toBe(fullProjects[8]?.coverDataUrl);
 
-      // Neither a stale full snapshot nor the original startup rail may replace the new Hub data.
-      resolveOlderFull([]);
+      // The original startup rail may not replace the backfilled Hub data.
       resolveLiveRail([makeSummary(1, { diskBytes: undefined })]);
       await refreshPromise;
       expect(state.project.managedProjects).toEqual(fullProjects);

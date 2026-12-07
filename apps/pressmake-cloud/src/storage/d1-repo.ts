@@ -310,6 +310,7 @@ export interface DbPublishSessionRow {
   readonly revision_number: number | null;
   readonly project_slug: string | null;
   readonly expected_latest_release_id: string | null;
+  readonly expected_project_absent: number;
   readonly idempotency_key: string | null;
   readonly idempotency_payload_hash: string | null;
   readonly allow_remix: number;
@@ -1173,6 +1174,20 @@ export class CloudD1Repo {
       .first<DbProjectRow>();
   }
 
+  public async getLatestAuthorProjectRelease(
+    authorId: string,
+    projectKey: string,
+  ): Promise<DbReleaseWithAuthorRow | null> {
+    return this.db
+      .prepare(`SELECT ${RELEASE_SELECT_COLUMNS} ${RELEASE_JOIN_CLAUSE}
+        WHERE r.author_id = ? AND r.project_key = ?
+          AND (p.project_id IS NULL OR r.release_id = p.latest_release_id)
+        ORDER BY r.is_project_latest DESC, r.revision_number DESC, r.published_at DESC, r.release_id DESC
+        LIMIT 1`)
+      .bind(authorId, projectKey)
+      .first<DbReleaseWithAuthorRow>();
+  }
+
   public async resolveProjectBySlug(slug: string): Promise<{
     readonly project: DbProjectRow;
     readonly release: DbReleaseWithAuthorRow;
@@ -1245,6 +1260,7 @@ export class CloudD1Repo {
     readonly revisionNumber?: number;
     readonly projectSlug?: string;
     readonly expectedLatestReleaseId?: string;
+    readonly expectedProjectAbsent?: true;
     readonly idempotencyKey?: string;
     readonly idempotencyPayloadHash?: string;
     readonly allowRemix?: boolean;
@@ -1283,12 +1299,12 @@ export class CloudD1Repo {
              entry, artifact_digest_hex, requires_wasm_eval, total_bytes, file_count,
              title, description, tags_json, visibility,
              parent_release_id, project_key, revision_number,
-             project_slug, expected_latest_release_id, idempotency_key, idempotency_payload_hash,
+             project_slug, expected_latest_release_id, expected_project_absent, idempotency_key, idempotency_payload_hash,
              allow_remix, remixed_from_release_id, remixed_from_title, remixed_from_author_handle,
              cover_required, cover_expected_bytes, cover_expected_sha256, cover_expected_mime,
              cover_uploaded, client_ip_hash, quota_window_day, quota_reserved,
              expires_at, created_at
-           ) SELECT ?, ?, ?, 'open', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, 1, ?, ?
+           ) SELECT ?, ?, ?, 'open', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, 1, ?, ?
            WHERE ${counters.map(() => canReserveCounter).join(" AND ")}
              AND (SELECT COUNT(*) FROM releases WHERE author_id = ? AND status IN ('active', 'hidden_under_review'))
                  + (SELECT COUNT(*) FROM publish_sessions WHERE user_id = ? AND status = 'open' AND expires_at > ?) < ?
@@ -1317,6 +1333,7 @@ export class CloudD1Repo {
           params.revisionNumber ?? null,
           params.projectSlug ?? null,
           params.expectedLatestReleaseId ?? null,
+          params.expectedProjectAbsent ? 1 : 0,
           params.idempotencyKey ?? null,
           params.idempotencyPayloadHash ?? null,
           params.allowRemix ? 1 : 0,
@@ -1558,6 +1575,13 @@ export class CloudD1Repo {
 
     if (s.project_key !== null) {
       existingProject = await this.getProjectByAuthorAndKey(s.user_id, s.project_key);
+      if (s.expected_project_absent === 1 && existingProject) {
+        throw new PublishCommitConflictError(
+          "REVISION_CONFLICT",
+          "Project already has a published release; refresh latest state before publishing",
+          { actualLatestReleaseId: existingProject.latest_release_id },
+        );
+      }
 
       if (existingProject && s.project_slug !== null && existingProject.slug !== s.project_slug) {
         throw new PublishCommitConflictError(
@@ -1589,15 +1613,14 @@ export class CloudD1Repo {
           requestedRevisionNumber: s.revision_number,
         });
       } else {
-        const legacyLatest = await this.db
-          .prepare(
-            `SELECT release_id, revision_number
-             FROM releases
-             WHERE author_id = ? AND project_key = ? AND is_project_latest = 1
-             LIMIT 1`,
-          )
-          .bind(s.user_id, s.project_key)
-          .first<{ release_id: string; revision_number: number | null }>();
+        const legacyLatest = await this.getLatestAuthorProjectRelease(s.user_id, s.project_key);
+        if (s.expected_project_absent === 1 && legacyLatest) {
+          throw new PublishCommitConflictError(
+            "REVISION_CONFLICT",
+            "Project already has a published release; refresh latest state before publishing",
+            { actualLatestReleaseId: legacyLatest.release_id },
+          );
+        }
 
         if (
           s.expected_latest_release_id !== null &&
@@ -1706,7 +1729,10 @@ export class CloudD1Repo {
                 AND NOT EXISTS (
                   SELECT 1 FROM projects p
                   WHERE p.author_id = ps.user_id AND p.project_key = ?
-                ))`
+                )
+                AND (ps.expected_project_absent = 0 OR NOT EXISTS (
+                  SELECT 1 FROM releases r WHERE r.author_id = ps.user_id AND r.project_key = ps.project_key
+                )))`
           : `(SELECT user_id FROM publish_sessions
               WHERE session_id = ? AND status = 'open' AND commit_started_at = ? AND expires_at > ?)`;
 

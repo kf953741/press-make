@@ -23,6 +23,7 @@ import {
   fetchCloudRemixBundle,
   inspectAndValidateCoverFile,
   listMyReleases,
+  prepareAndScanCloudPublishManifest,
   publishArtifactToPressMakeCloud,
   recordCloudReleaseView,
   renderCloudPlayQrSvg,
@@ -1318,6 +1319,11 @@ describe("deploy/pressmake-cloud streaming client", () => {
     const artDir = await makeTempDir("pm-cloud-idem-recover-");
     const html = Buffer.from("<!doctype html><html><body>Recover</body></html>");
     await writeFile(path.join(artDir, "index.html"), html);
+    const { manifest } = await prepareAndScanCloudPublishManifest({
+      filesDir: artDir,
+      engineId: "phaser-2d",
+      servingProfile: "standard-static",
+    });
 
     const committedRelease: CloudPublishedRelease = {
       releaseId: "relrecover000001",
@@ -1327,7 +1333,7 @@ describe("deploy/pressmake-cloud streaming client", () => {
       engineId: "phaser-2d",
       servingProfile: "standard-static",
       entry: "index.html",
-      artifactDigestHex: sha256(html),
+      artifactDigestHex: manifest.artifactDigestHex,
       requiresWasmEval: false,
       visibility: "public",
       status: "active",
@@ -1345,14 +1351,27 @@ describe("deploy/pressmake-cloud streaming client", () => {
       author: { id: "usr-1", handle: "dev", displayName: "Dev" },
     };
 
-    // Case 1: commit drops network once, client retries POST commitUrl idempotently without DELETE abort
+    // Register the commit and disconnect before a response reaches the client.
     let commitAttempts = 0;
+    const createBodies: string[] = [];
     let abortCalls = 0;
     let putCalls = 0;
     const server = await startMockCloudServer(async (req, res) => {
       const url = new URL(req.url ?? "/", "http://127.0.0.1");
       if (req.method === "POST" && url.pathname === CLOUD_API_ROUTES.publishSessions) {
-        const body = JSON.parse((await readBodyBuffer(req)).toString("utf8")) as {
+        const requestBody = (await readBodyBuffer(req)).toString("utf8");
+        createBodies.push(requestBody);
+        if (commitAttempts === 1) {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify(cloudOk({
+            sessionId: "sess_rec_1",
+            releaseId: committedRelease.releaseId,
+            alreadyCommitted: true,
+            release: committedRelease,
+          })));
+          return;
+        }
+        const body = JSON.parse(requestBody) as {
           manifest: { files: Array<{ path: string; bytes: number; sha256Hex: string; contentType: string }> };
         };
         res.writeHead(201, { "content-type": "application/json" });
@@ -1395,13 +1414,7 @@ describe("deploy/pressmake-cloud streaming client", () => {
       if (req.method === "POST" && url.pathname === CLOUD_API_ROUTES.publishSessionCommit("sess_rec_1")) {
         commitAttempts += 1;
         await readBodyBuffer(req);
-        if (commitAttempts === 1) {
-          res.writeHead(503, { "content-type": "application/json" });
-          res.end(JSON.stringify(cloudFail("SERVICE_UNAVAILABLE", "Transient disconnect after commit")));
-          return;
-        }
-        res.writeHead(200, { "content-type": "application/json" });
-        res.end(JSON.stringify(cloudOk(committedRelease)));
+        res.destroy();
         return;
       }
       if (req.method === "DELETE") {
@@ -1434,7 +1447,10 @@ describe("deploy/pressmake-cloud streaming client", () => {
       },
     });
     expect(recovered.release.releaseId).toBe(committedRelease.releaseId);
-    expect(commitAttempts).toBe(2);
+    expect(commitAttempts).toBe(1);
+    expect(createBodies).toHaveLength(2);
+    expect(createBodies[0]).toBe(createBodies[1]);
+    expect(JSON.parse(createBodies[1]!)).toMatchObject({ expectedProjectAbsent: true });
     expect(putCalls).toBe(1);
     expect(abortCalls).toBe(0);
 

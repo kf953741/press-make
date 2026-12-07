@@ -301,6 +301,8 @@ describe("projects-workspace — Cut #1 First-Frame Parallelism & Cut #2 Progres
       } as never,
       preview: {
         cancelStageRecording: vi.fn(),
+        discardDeferredMount: vi.fn(),
+        clearSelectionUi: vi.fn(),
         resetWave3Tools: vi.fn(),
         setStageMoreOpen: vi.fn(),
         resetLanPreview: vi.fn(),
@@ -372,7 +374,7 @@ describe("projects-workspace — Cut #1 First-Frame Parallelism & Cut #2 Progres
     await flush();
 
     const streamCallsBeforeStaleA1 = renderStreamCalls.length;
-    expect(streamCallsBeforeStaleA1).toBe(3);
+    expect(renderStreamCalls).toEqual(["sess-a-1", "sess-b-1"]);
 
     // 3. Slow refreshChatHistory from Project A finally resolves AFTER switching to Project B -> MUST be discarded!
     chatA1Deferred.resolve();
@@ -489,8 +491,10 @@ describe("projects-workspace — Cut #1 First-Frame Parallelism & Cut #2 Progres
     expect(dom.hubProjectGrid.children[0]).toBe(card1Ref);
     expect(dom.hubProjectGrid.children[1]).toBe(card2Ref);
 
-    // Stage 2 progressive backfill now requests diskBytes
+    // Rail stays lightweight even while the detail request is pending.
     expect(listCalls[1]).toEqual({ mode: "full", includeDiskBytes: true });
+    await workspace.refreshManagedProjects({ mode: "rail" });
+    expect(listCalls[2]).toEqual({ mode: "rail", includeDiskBytes: false, coverLimit: 8 });
     diskBytesBackfillDeferred.resolve([
       { ...proj1Initial, coverDataUrl: "data:image/png;base64,COVER1", diskBytes: 4_096_000 },
       { ...proj2Initial, coverDataUrl: "data:image/png;base64,COVER2", diskBytes: 1_024_000 },
@@ -504,7 +508,7 @@ describe("projects-workspace — Cut #1 First-Frame Parallelism & Cut #2 Progres
 
     // 2. While Hub is STILL open, a background rail refresh MUST stay mode:"rail" & preserve diskBytes!
     await workspace.refreshManagedProjects({ mode: "rail" });
-    expect(listCalls[2]).toEqual({ mode: "rail", includeDiskBytes: false, coverLimit: 8 });
+    expect(listCalls[3]).toEqual({ mode: "rail", includeDiskBytes: false, coverLimit: 8 });
     expect(state.project.managedProjects[0]?.diskBytes).toBe(4_096_000);
     expect(state.project.managedProjects[1]?.diskBytes).toBe(1_024_000);
     expect(dom.hubProjectGrid.children[0]).toBe(card1Ref);

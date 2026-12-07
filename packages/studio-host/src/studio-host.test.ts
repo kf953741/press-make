@@ -1207,7 +1207,10 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
       const first = await host.startDraftPreview(request);
       if (first.superseded) throw new Error("Initial draft preview was unexpectedly superseded");
       const internal = host as unknown as {
-        draftPreviewManager: { activeDraft: { server: { close: () => Promise<void> } } };
+        draftPreviewManager: {
+          activeDraft: { server: { close: () => Promise<void> } };
+          getActiveDraft: () => unknown;
+        };
       };
       const previousServer = internal.draftPreviewManager.activeDraft.server;
       const close = previousServer.close.bind(previousServer);
@@ -1226,6 +1229,12 @@ describe("@pressmake/studio-host — M0 host lifecycle, env sandbox, credentials
       await stop;
       await replacement;
       await expect(fetch(first.baseUrl)).rejects.toThrow();
+      expect(internal.draftPreviewManager.getActiveDraft()).toBeNull();
+
+      const restarted = await host.startDraftPreview(request);
+      if (restarted.superseded) throw new Error("A new draft preview must work after stopping the replacement");
+      expect(restarted.bridgeNonce).not.toBe(first.bridgeNonce);
+      expect((await fetch(restarted.baseUrl)).status).toBe(200);
     } finally {
       allowClose.resolve();
       await host.closeProject();

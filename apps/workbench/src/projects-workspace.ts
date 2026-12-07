@@ -104,7 +104,8 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
   let hubBackfillSeq = 0;
   let projectSwitchGen = 0;
   let liveManagedProjectsLoaded = false;
-  let fullManagedProjectsRefreshes = 0;
+  let lastAppliedProjectsSeq = 0;
+  let lastAppliedHubDetailSeq = 0;
   let pendingOriginalRequest: { id: string; buttonLabel: string | null } | null = null;
   const hubCardCache = new Map<string, HubCardHandle>();
 
@@ -1545,7 +1546,7 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
   }
 
   async function resetToNoProjectState(): Promise<void> {
-    projectSwitchGen += 1;
+    const switchGen = ++projectSwitchGen;
     if (stageState.stageFullscreen) context.preview.setStageFullscreen(false);
     if (stageState.theatreMode) context.preview.setStageTheatreMode(false);
     setProjectSnapshot(null);
@@ -1559,6 +1560,8 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
     context.revisions.clearRevisionDiffs();
     context.stream.clearHistory();
     await stage.unmount(dom.stageFrame);
+    if (switchGen !== projectSwitchGen) return;
+    projectState.projectSwitching = false;
     context.preview.clearSelectionUi();
     dom.godotStageBanner.classList.add("hidden");
     dom.blankStageBanner.classList.add("hidden");
@@ -1589,61 +1592,57 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
     const prevByDir = new Map(previous.map((item) => [item.workspaceDir, item]));
     const preserveDiskBytes = requestOptions.includeDiskBytes === false;
     const coverLimit = requestOptions.coverLimit;
-    return incoming.map((proj, index) => {
+    let coverIndex = 0;
+    return incoming.map((proj) => {
+      const coverSkipped = !proj.missing && coverLimit !== undefined && coverIndex++ >= coverLimit;
       const prev = prevByDir.get(proj.workspaceDir);
-      if (!prev) return proj;
-      let next = proj;
-      if (
-        preserveDiskBytes &&
-        next.diskBytes === undefined &&
-        prev.diskBytes !== undefined &&
-        prev.updatedAt === next.updatedAt
-      ) {
-        next = { ...next, diskBytes: prev.diskBytes };
-      }
-      if (
-        coverLimit !== undefined &&
-        index >= coverLimit &&
-        next.coverDataUrl === null &&
-        prev.coverDataUrl
-      ) {
-        next = { ...next, coverDataUrl: prev.coverDataUrl };
-      }
-      return next;
+      if (!prev || prev.projectId !== proj.projectId || proj.missing || prev.missing ||
+          prev.updatedAt !== proj.updatedAt || prev.previewRev !== proj.previewRev) return proj;
+      return {
+        ...proj,
+        ...(preserveDiskBytes && proj.diskBytes === undefined && prev.diskBytes !== undefined
+          ? { diskBytes: prev.diskBytes } : {}),
+        ...(coverSkipped && proj.coverDataUrl === null && prev.coverDataUrl
+          ? { coverDataUrl: prev.coverDataUrl } : {}),
+      };
     });
   }
 
   async function refreshManagedProjects(options?: ListManagedProjectsOptions): Promise<void> {
     const seq = ++managedProjectsRefreshSeq;
-    // Do NOT force background rail refreshes into `full` mode merely because Projects Hub is open.
-    // Only carry `full` detail if an explicit Hub `full` refresh is currently in flight so a concurrent
-    // refresh cannot cancel its pending diskBytes/cover backfill.
-    const requestOptions: ListManagedProjectsOptions =
-      fullManagedProjectsRefreshes > 0
-        ? { mode: "full", includeDiskBytes: true }
-        : options?.mode === "full"
-          ? { includeDiskBytes: true, ...options }
-          : { mode: "rail", includeDiskBytes: false, coverLimit: 8, ...options };
-    const isFull =
-      requestOptions.mode === "full" &&
-      requestOptions.includeDiskBytes === true &&
-      requestOptions.coverLimit === undefined;
-    if (isFull) fullManagedProjectsRefreshes++;
-    try {
-      const projects = await desktop.listManagedProjects(requestOptions).catch(() => null);
-      if (seq !== managedProjectsRefreshSeq || !Array.isArray(projects)) return;
-      liveManagedProjectsLoaded = true;
-      const merged = mergeManagedProjectsPreservingHydratedDetail(
-        projectState.managedProjects,
-        projects,
-        requestOptions,
+    const requestOptions: ListManagedProjectsOptions = options?.mode === "full"
+      ? { includeDiskBytes: true, ...options }
+      : { mode: "rail", includeDiskBytes: false, coverLimit: 8, ...options };
+    const projects = await desktop.listManagedProjects(requestOptions).catch(() => null);
+    if (!Array.isArray(projects)) return;
+    const isHubDetail = requestOptions.mode === "full";
+    if (isHubDetail && seq < lastAppliedHubDetailSeq) return;
+
+    if (seq >= lastAppliedProjectsSeq) {
+      lastAppliedProjectsSeq = seq;
+      projectState.managedProjects = mergeManagedProjectsPreservingHydratedDetail(
+        projectState.managedProjects, projects, requestOptions,
       );
-      projectState.managedProjects = merged;
-      writeCachedRailProjects(merged);
-      renderRail();
-    } finally {
-      if (isFull) fullManagedProjectsRefreshes--;
+    } else if (isHubDetail) {
+      // Rail results own the newer list. Older detail can fill matching rows without replacing it.
+      const byDir = new Map(projects.map((project) => [project.workspaceDir, project]));
+      projectState.managedProjects = projectState.managedProjects.map((current) => {
+        const detail = byDir.get(current.workspaceDir);
+        if (!detail || detail.projectId !== current.projectId || current.missing || detail.missing ||
+            detail.updatedAt !== current.updatedAt || detail.previewRev !== current.previewRev) return current;
+        return {
+          ...current,
+          ...(detail.diskBytes !== undefined ? { diskBytes: detail.diskBytes } : {}),
+          ...(detail.coverDataUrl && !current.coverDataUrl ? { coverDataUrl: detail.coverDataUrl } : {}),
+        };
+      });
+    } else {
+      return;
     }
+    if (isHubDetail) lastAppliedHubDetailSeq = seq;
+    liveManagedProjectsLoaded = true;
+    writeCachedRailProjects(projectState.managedProjects);
+    renderRail();
   }
 
   async function runBackgroundV1Bootstrap(snap: StudioProjectSnapshot): Promise<void> {
@@ -1974,18 +1973,25 @@ ${reason}`, 5400);
       projectState.snapshot?.projectSessionId === sessionId;
 
     projectState.projectSwitching = true;
-    resetWorkspacePanels();
+    let unmount: Promise<void> | undefined;
+    let opened = false;
     try {
-      const snap = await desktop.openProject({ projectDir, autoBootstrapV1: false });
+      resetWorkspacePanels();
+      context.preview.discardDeferredMount();
+      context.stream.clearHistory();
+      unmount = stage.unmount(dom.stageFrame);
+      const [snap] = await Promise.all([
+        desktop.openProject({ projectDir, autoBootstrapV1: false }),
+        unmount,
+      ]);
       if (switchGen !== projectSwitchGen) return;
+      opened = true;
+      context.preview.clearSelectionUi();
       setProjectSnapshot(snap);
       context.revisions.clearRevisionDiffs();
-      context.stream.clearHistory();
       context.stream.clearNotes();
       tuningState.savedPreAbDraft = null;
       stage.setAbState(null);
-      await stage.unmount(dom.stageFrame);
-      if (!isCurrentSwitch(snap.projectSessionId)) return;
       context.tuning.syncDraftFromSnapshot();
       context.preview.applyStageAspectForSkeleton(snap.project.skeletonId);
       shell.setActiveTab("game");
@@ -1994,10 +2000,8 @@ ${reason}`, 5400);
       // under strict generation + session fencing so first-frame preview mounting is NEVER blocked.
       const launchParallelPostSwitchTasks = (): void => {
         void Promise.resolve()
-          .then(() => context.stream.refreshChatHistory(snap))
           .then(() => {
-            if (!isCurrentSwitch(snap.projectSessionId)) return;
-            context.stream.renderStream();
+            if (isCurrentSwitch(snap.projectSessionId)) return context.stream.refreshChatHistory(snap);
           })
           .catch(() => {});
         void refreshManagedProjects({ mode: "rail" });
@@ -2051,12 +2055,22 @@ ${reason}`, 5400);
       context.settings.renderGodotUi();
     } catch (err) {
       if (switchGen !== projectSwitchGen) return;
-      // Reconcile UI strictly with actual Host state so failed open NEVER leaves ghost UI!
+      await unmount?.catch(() => {});
+      if (switchGen !== projectSwitchGen) return;
       const actual = await refreshSnapshot();
       if (switchGen !== projectSwitchGen) return;
       if (!actual) {
         await resetToNoProjectState();
       } else {
+        if (!opened) {
+          void context.stream.refreshChatHistory(actual).catch(() => {});
+          if (actual.pointers.previewRev !== null) {
+            void context.preview.mountPreviewRevision({
+              projectSessionId: actual.projectSessionId,
+              captureFreeze: false,
+            }).catch(() => {});
+          }
+        }
         renderRail();
         context.tuning.renderTuningPanel();
         context.assets.renderAssetsPanel();
@@ -2268,9 +2282,24 @@ ${reason}`, 5400);
         renderProjectsHubGrid();
       });
     }
+    const refreshHub = document.createElement("button");
+    refreshHub.type = "button";
+    refreshHub.className = "outline-btn";
+    refreshHub.textContent = "刷新";
+    refreshHub.addEventListener("click", () => {
+      refreshHub.disabled = true;
+      void refreshManagedProjects({ mode: "full", includeDiskBytes: true, bypassDiskBytesCache: true })
+        .finally(() => { refreshHub.disabled = false; });
+    });
+    dom.hubSortSelect.parentElement?.appendChild(refreshHub);
     dom.hubSortSelect.addEventListener("change", () => {
       localState.hubSort = dom.hubSortSelect.value as "updated" | "name" | "size";
       renderProjectsHubGrid();
+      if (localState.hubSort === "size" && projectState.managedProjects.some((project) =>
+        !project.missing && project.diskBytes === undefined
+      )) {
+        void refreshManagedProjects({ mode: "full", includeDiskBytes: true });
+      }
     });
     // New Project Modal events
     dom.btnCloseNewProjModal.addEventListener("click", () => closeNewProjectModal());

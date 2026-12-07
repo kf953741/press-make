@@ -252,6 +252,8 @@ export interface CloudCreatePublishSessionRequest {
   readonly manifest: CloudPublishManifest;
   readonly metadata: CloudReleaseMetadataInput;
   readonly cover?: CloudCoverDeclaration;
+  /** Require the author/project key to remain unpublished until this session commits. */
+  readonly expectedProjectAbsent?: true;
 }
 
 export interface CloudPlannedFileUpload {
@@ -279,6 +281,8 @@ export interface CloudCreatePublishSessionResponse {
   readonly coverUpload?: CloudPlannedCoverUpload;
   readonly commitUrl: string;
   readonly abortUrl: string;
+  readonly alreadyCommitted?: true;
+  readonly release?: CloudPublishedRelease;
 }
 
 export interface CloudUploadFileReceipt {
@@ -541,6 +545,8 @@ export type CloudProjectResolveResponse =
 export interface CloudMyReleasesResponse {
   readonly items: readonly CloudPublishedRelease[];
   readonly nextCursor: string | null;
+  /** Authoritative pointer for a first-page request scoped to a project key. */
+  readonly projectLatestRelease?: CloudPublishedRelease | null;
 }
 
 // ============================================================================
@@ -1021,6 +1027,16 @@ export function validateCreatePublishSessionRequest(
   const metadata = validateReleaseMetadataInput(obj.metadata);
   if (!metadata.ok) return metadata;
 
+  if (obj.expectedProjectAbsent !== undefined && typeof obj.expectedProjectAbsent !== "boolean") {
+    return validationFail("INVALID_REQUEST", "expectedProjectAbsent must be a boolean");
+  }
+  if (obj.expectedProjectAbsent && (!metadata.value.projectKey || metadata.value.expectedLatestReleaseId)) {
+    return validationFail(
+      "INVALID_REQUEST",
+      "expectedProjectAbsent requires projectKey and cannot be combined with expectedLatestReleaseId",
+    );
+  }
+
   let cover: CloudCoverDeclaration | undefined;
   if (obj.cover !== undefined) {
     const coverCheck = validateCoverDeclaration(obj.cover);
@@ -1032,6 +1048,7 @@ export function validateCreatePublishSessionRequest(
     manifest: manifest.value,
     metadata: metadata.value,
     ...(cover !== undefined ? { cover } : {}),
+    ...(obj.expectedProjectAbsent ? { expectedProjectAbsent: true } : {}),
   });
 }
 

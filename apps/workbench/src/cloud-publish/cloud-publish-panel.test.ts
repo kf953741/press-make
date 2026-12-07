@@ -32,7 +32,7 @@ import {
   isSafeExternalHttpUrl,
   type CloudPublishTargetInfo,
 } from "./index.js";
-import { encodeLocalQrMatrix, renderLocalCloudQrSvg } from "./local-qr-svg.js";
+import { renderLocalCloudQrSvg } from "./local-qr-svg.js";
 
 // ============================================================================
 // Lightweight Safe DOM Harness (throws on any unsafe innerHTML assignment)
@@ -685,6 +685,7 @@ describe("CloudPublishPanel (PressMake Cloud Phase 1 Workbench UI)", () => {
       publishOpId: "op-1",
       projectId: "proj-a",
       projectSessionId: "sess-a",
+      expectedCloudAuthorId: "usr_01",
       revision: 3,
       title: "Sunlit Cove Deluxe",
       description: "Sailing through warm islands",
@@ -1270,7 +1271,8 @@ describe("CloudPublishPanel (PressMake Cloud Phase 1 Workbench UI)", () => {
     expect(resultCard.textContent).toContain("https://play.bigsmart.cc/p/sunlit-cove");
     expect(resultCard.textContent).toContain("https://play.bigsmart.cc/g/rel9999999999cd");
     const qrImg = resultCard.querySelector(".pm-cloud-result-qr")!;
-    expect(qrImg.src).toContain(encodeURIComponent(stableQrSvg));
+    expect(qrImg.src).toContain(encodeURIComponent(renderLocalCloudQrSvg(nextRelease.projectUrl!)));
+    expect(qrImg.src).not.toContain(encodeURIComponent(stableQrSvg));
 
     resultCard.querySelector('[data-cloud-action="result-copy-link"]')!.click();
     expect(h.copyText).toHaveBeenCalledWith(
@@ -1634,7 +1636,7 @@ describe("CloudPublishPanel (PressMake Cloud Phase 1 Workbench UI)", () => {
           qrSvg: legacyReleaseQrSvg,
           projectUrl: stableUrl,
           // Even if a buggy caller copies /g/ qrSvg into projectQrSvg, reject it!
-          projectQrSvg: legacyReleaseQrSvg,
+          projectQrSvg: renderLocalCloudQrSvg(legacyReceipt.playUrl),
           warnings: [],
         })),
       },
@@ -1658,10 +1660,18 @@ describe("CloudPublishPanel (PressMake Cloud Phase 1 Workbench UI)", () => {
     expect(recoveredQrImg).not.toBeNull();
     expect(decodeByteModeQrSvg(recoveredQrImg.src)).toBe(stableUrl);
 
-    // Sanity check long URLs across higher QR versions (Version 6+)
-    const longUrl = `https://play.bigsmart.cc/p/super-long-adventure-game-slug-${"x".repeat(70)}`;
-    expect(encodeLocalQrMatrix(longUrl).version).toBeGreaterThanOrEqual(6);
-    expect(decodeByteModeQrSvg(`data:image/svg+xml;charset=utf-8,${encodeURIComponent(renderLocalCloudQrSvg(longUrl))}`)).toBe(longUrl);
+    const lengths = [13, 24, 38, 56, 80, 104, 120, 147, 171, 200, 234, 270];
+    for (const [index, length] of lengths.entries()) {
+      const base = index < 2 ? "https://a.co/" : "https://play.bigsmart.cc/p/";
+      const url = base + "x".repeat(length - base.length);
+      const svg = renderLocalCloudQrSvg(url);
+      const sizeWithBorder = (index + 1) * 4 + 17 + 8;
+      expect(svg).toContain('viewBox="0 0 ' + sizeWithBorder + ' ' + sizeWithBorder + '"');
+      expect(svg).toContain('shape-rendering="crispEdges"');
+      expect(svg).toContain('fill="#ffffff"');
+      expect(svg).toContain('fill="#000000"');
+      expect(decodeByteModeQrSvg("data:image/svg+xml;charset=utf-8," + encodeURIComponent(svg))).toBe(url);
+    }
   });
 
   it("Bug 2 Workbench: fetches authoritative server pointer before publish, reuses publishOpId on transient retry, and preserves draft on 409 conflict", async () => {
@@ -1678,7 +1688,10 @@ describe("CloudPublishPanel (PressMake Cloud Phase 1 Workbench UI)", () => {
     // clicking publish() MUST fetch authoritative pointer for (author, projectKey) and pin expectedLatestReleaseId!
     let publishCalls = 0;
     const capturedPublishReqs: Array<Record<string, unknown>> = [];
-    const cloudListMyReleases = vi.fn(async () => ({ items: [remoteLatest], nextCursor: null }));
+    let pointer = remoteLatest;
+    const cloudListMyReleases = vi.fn(async () => ({
+      items: [], nextCursor: "another-page", projectLatestRelease: pointer,
+    }));
     const cloudPublishRevision = vi.fn(async (req: Record<string, unknown>) => {
       publishCalls += 1;
       capturedPublishReqs.push(req);
@@ -1721,7 +1734,10 @@ describe("CloudPublishPanel (PressMake Cloud Phase 1 Workbench UI)", () => {
       expectedLatestReleaseId: "relauth000000001",
     });
 
-    // Attempt 2 (retry with identical draft): MUST reuse exact same publishOpId ("op-1")!
+    // Hovering back into the panel refreshes the pointer after the original commit.
+    pointer = { ...remoteLatest, releaseId: "relauth000000002", revisionNumber: 6 };
+    await h.panel.refreshReleases();
+    // Retrying the same draft uses the original operation and its pinned precondition.
     const retryRes = await h.panel.publish();
     expect(retryRes).not.toBeNull();
     expect(capturedPublishReqs[1]).toMatchObject({

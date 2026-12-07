@@ -23,6 +23,21 @@ describe("Cut #4 Long-Session Memory Hygiene — RevisionEvidenceCache & Studio3
     vi.restoreAllMocks();
   });
 
+  it("keeps a recently opened evidence entry and revokes a shared URL only after the last entry releases it", async () => {
+    const revoke = vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
+    const cache = new RevisionEvidenceCache(vi.fn(), 4096, 2);
+    const shared = "blob:pressmake://workbench/shared-frame";
+    await cache.load("session", 1, async () => makeEvidencePayload(1, shared));
+    await cache.load("session", 2, async () => makeEvidencePayload(2, shared));
+    expect(cache.get("session", 1)).toBeDefined();
+    await cache.load("session", 3, async () => makeEvidencePayload(3, "data:image/png;base64,AAAA"));
+    expect(cache.get("session", 2)).toBeUndefined();
+    expect(cache.get("session", 1)).toBeDefined();
+    expect(revoke).not.toHaveBeenCalled();
+    cache.clear();
+    expect(revoke).toHaveBeenCalledExactlyOnceWith(shared);
+  });
+
   it("Red-Team #5: enforces BOTH byte and entry budgets in RevisionEvidenceCache, evicts oldest cleanly, and revokes blob object URLs", async () => {
     const revokedUrls: string[] = [];
     const origRevoke = URL.revokeObjectURL;

@@ -435,6 +435,7 @@ export const CloudDesktopPublishRequestSchema = z
     publishOpId: z.string().trim().min(1).max(128),
     projectId: z.string().min(1).max(128),
     projectSessionId: z.string().uuid().optional(),
+    expectedCloudAuthorId: z.string().min(1).max(128).optional(),
     revision: z.number().int().positive(),
     title: z.string().trim().min(1).max(80),
     description: z.string().trim().max(500).optional(),
@@ -642,6 +643,7 @@ export const ListManagedProjectsRequestSchema = z
     mode: z.enum(["rail", "full"]).optional(),
     includeDiskBytes: z.boolean().optional(),
     coverLimit: z.number().int().min(0).max(64).optional(),
+    bypassDiskBytesCache: z.boolean().optional(),
   })
   .strict()
   .optional();

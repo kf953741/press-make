@@ -1238,6 +1238,9 @@ describe("PressMake Cloud Service (Worker 2A) end-to-end integration", () => {
         h.fetch(session.abortUrl, { method: "DELETE", headers }),
       ]);
       expect(commit.status).toBe(409);
+      expect(await commit.json()).toMatchObject({
+        ok: false, error: { code: "PUBLISH_COMMIT_IN_PROGRESS", retryable: true },
+      });
       expect(abort.status).toBe(409);
       expect(await h.bucket.head(`staging/${session.sessionId}/files/index.html`)).not.toBeNull();
     } finally {
@@ -2565,7 +2568,8 @@ describe("PressMake Cloud Phase 2 (Worker 3A): stable projects, fail-closed, SSR
     }
 
     const phase2 = readFileSync(new URL("../migrations/0004_stable_projects_and_remix.sql", import.meta.url), "utf8");
-    h.db.sqlite.exec(`BEGIN IMMEDIATE; ${phase2} COMMIT;`);
+    const publishPrecondition = readFileSync(new URL("../migrations/0005_publish_project_precondition.sql", import.meta.url), "utf8");
+    h.db.sqlite.exec(`BEGIN IMMEDIATE; ${phase2} ${publishPrecondition} COMMIT;`);
     expect(h.db.sqlite.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
     expect(h.db.sqlite.prepare("SELECT revision_number FROM releases ORDER BY release_id").all())
       .toEqual([{ revision_number: 2 }, { revision_number: 2 }, { revision_number: null }]);
@@ -2932,7 +2936,7 @@ describe("PressMake Cloud Phase 2 (Worker 3A): stable projects, fail-closed, SSR
     const leftoverB = await h.bucket.list({ prefix: `releases/${raceB.releaseId}/` });
     expect(leftoverB.objects).toHaveLength(0);
 
-    // 6. idempotencyKey reuses open session without double quota and returns RELEASE_IMMUTABLE after commit
+    // 6. idempotencyKey reuses open sessions and recovers matching committed receipts
     const idemKey = "idem_op_star_hopper_0001";
     const idemCreateBody = JSON.stringify({
       manifest: {
@@ -3664,24 +3668,35 @@ describe("PressMake Cloud Phase 2 (Worker 3A): stable projects, fail-closed, SSR
       ).status,
     ).toBe(200);
 
-    const commitRes1 = await h.fetch(sess1.commitUrl, {
+    const secondFirst = await h.fetch(`${PORTAL}/api/v1/publish/sessions`, {
       method: "POST",
       headers: { authorization: `Bearer ${alice.accessToken}`, "content-type": "application/json" },
-      body: JSON.stringify({ expectedProjectAbsent: true }),
+      body: JSON.stringify({
+        ...createBodyV1,
+        metadata: { ...createBodyV1.metadata, idempotencyKey: "pmpub-parallel-first-0002" },
+      }),
     });
+    expect(secondFirst.status).toBe(201);
+    const second = ((await secondFirst.json()) as CloudApiSuccess<CloudCreatePublishSessionResponse>).data;
+    expect((await h.fetch(second.uploadFiles[0]!.uploadUrl, {
+      method: "PUT",
+      headers: { authorization: `Bearer ${alice.accessToken}`, "content-type": "text/html; charset=utf-8" },
+      body: htmlV1,
+    })).status).toBe(200);
+
+    const commitHeaders = { authorization: `Bearer ${alice.accessToken}`, "content-type": "application/json" };
+    // The commit body is empty. The first-publish condition is part of the saved session.
+    const commitRes1 = await h.fetch(sess1.commitUrl, { method: "POST", headers: commitHeaders });
     expect(commitRes1.status).toBe(201);
     const committed1 = ((await commitRes1.json()) as CloudApiSuccess<CloudPublishedRelease>).data;
+    const lostRace = await h.fetch(second.commitUrl, { method: "POST", headers: commitHeaders });
+    expect(lostRace.status).toBe(409);
+    expect(await lostRace.json()).toMatchObject({ ok: false, error: { code: "REVISION_CONFLICT" } });
+    expect((await h.bucket.list({ prefix: `releases/${second.releaseId}/` })).objects).toHaveLength(0);
 
-    // 2a. Replay commit endpoint directly after disconnect -> 200 OK with exact committed receipt!
-    const commitReplay = await h.fetch(sess1.commitUrl, {
-      method: "POST",
-      headers: { authorization: `Bearer ${alice.accessToken}`, "content-type": "application/json" },
-      body: JSON.stringify({ expectedProjectAbsent: true }),
-    });
-    expect(commitReplay.status).toBe(200);
-    const committedReplay = ((await commitReplay.json()) as CloudApiSuccess<CloudPublishedRelease>).data;
-    expect(committedReplay.releaseId).toBe(committed1.releaseId);
-    expect(committedReplay.projectUrl).toBe(committed1.projectUrl);
+    const commitReplay = await h.fetch(sess1.commitUrl, { method: "POST", headers: commitHeaders });
+    expect(commitReplay.status).toBe(409);
+    expect(await commitReplay.json()).toMatchObject({ ok: false, error: { code: "RELEASE_IMMUTABLE" } });
 
     // 2b. Replay create-session endpoint with EXACT same (author, idempotencyKey, digest, metadata)
     // -> 200 OK with alreadyCommitted=true and exact committed release (ZERO duplicate releases!)
@@ -3709,6 +3724,7 @@ describe("PressMake Cloud Phase 2 (Worker 3A): stable projects, fail-closed, SSR
     const myReleases = ((await myReleasesRes.json()) as CloudApiSuccess<CloudMyReleasesResponse>).data;
     expect(myReleases.items).toHaveLength(1);
     expect(myReleases.items[0]?.releaseId).toBe(committed1.releaseId);
+    expect(myReleases.projectLatestRelease?.releaseId).toBe(committed1.releaseId);
 
     // 3. Replaying same idempotencyKey with a DIFFERENT artifact digest MUST reject with 409 CONFLICT
     const diffDigestRes = await h.fetch(`${PORTAL}/api/v1/publish/sessions`, {
@@ -3738,6 +3754,17 @@ describe("PressMake Cloud Phase 2 (Worker 3A): stable projects, fail-closed, SSR
     });
     expect(diffMetaRes.status).toBe(409);
     expect(((await diffMetaRes.json()) as CloudApiFailure).error.code).toBe("CONFLICT");
+
+    const wrongProject = await h.fetch(`${PORTAL}/api/v1/publish/sessions`, {
+      method: "POST",
+      headers: commitHeaders,
+      body: JSON.stringify({
+        ...createBodyV1,
+        metadata: { ...createBodyV1.metadata, projectKey: "another-project" },
+      }),
+    });
+    expect(wrongProject.status).toBe(409);
+    expect(await wrongProject.json()).toMatchObject({ ok: false, error: { code: "CONFLICT" } });
 
     // 5. Fresh publish with expectedProjectAbsent: true when project ALREADY exists MUST reject with 409 REVISION_CONFLICT
     const absentConflict = await h.fetch(`${PORTAL}/api/v1/publish/sessions`, {
@@ -3778,5 +3805,14 @@ describe("PressMake Cloud Phase 2 (Worker 3A): stable projects, fail-closed, SSR
       headers: { authorization: `Bearer ${bob.accessToken}` },
     });
     expect(crossAuthorCommit.status).toBe(403);
+    const otherAuthorReplay = await h.fetch(`${PORTAL}/api/v1/publish/sessions`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${bob.accessToken}`, "content-type": "application/json" },
+      body: JSON.stringify(createBodyV1),
+    });
+    expect(otherAuthorReplay.status).toBe(409);
+    expect(await otherAuthorReplay.json()).toMatchObject({
+      ok: false, error: { code: "PROJECT_SLUG_CONFLICT" },
+    });
   });
 });

@@ -243,9 +243,12 @@ export class DraftPreviewManager {
         expiry.unref?.();
         this.pendingCandidate = { draft, canPublish, expiry };
       } else {
-        const previous = this.activeDraft;
+        await this.closeActiveLocked();
+        if (!canPublish()) {
+          await this.closeDraft(draft);
+          return superseded;
+        }
         this.activeDraft = draft;
-        if (previous) await this.closeDraft(previous);
       }
       return info;
     });
@@ -522,10 +525,14 @@ export class DraftPreviewManager {
           if (isSuperseded()) return supersededResult();
           throw makeAbortError("Draft preview build aborted during server replacement");
         }
-        const previous = this.activeDraft;
+        await this.closeActiveLocked();
+        if (isSuperseded() || params.signal?.aborted) {
+          await server.close().catch(() => {});
+          if (isSuperseded()) return supersededResult();
+          throw makeAbortError("Draft preview build aborted during server replacement");
+        }
         this.activeDraft = { server, info };
         params.onPublish?.();
-        if (previous) await this.closeDraft(previous);
         return { ...info, warnings: [...info.warnings] };
       });
     } catch (err) {

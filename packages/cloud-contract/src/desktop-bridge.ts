@@ -146,6 +146,7 @@ export interface CloudDesktopPublishRequest {
   readonly publishOpId: string;
   readonly projectId: string;
   readonly projectSessionId?: string;
+  readonly expectedCloudAuthorId?: string;
   readonly revision: number;
   readonly title: string;
   readonly description?: string;

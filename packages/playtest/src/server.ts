@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { constants as fsConstants } from "node:fs";
+import { constants as fsConstants, type BigIntStats } from "node:fs";
 import { lstat, open, readdir, realpath } from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import path from "node:path";
@@ -20,6 +20,7 @@ export interface SealedArtifactServer {
   readonly mode: "playtest" | "desktop-preview" | "lan-preview";
   /** Returns any outbound proxy/CONNECT/upgrade requests rejected by this server. */
   getBlockedEgress(): string[];
+  artifactFilesUnchanged?(): Promise<boolean>;
   close(): Promise<void>;
 }
 
@@ -45,6 +46,8 @@ export interface SealedArtifactServerOptions {
   preferredPort?: number;
   /** Optional unguessable session path token (`/s/<token>/...`) required on all requests (used for LAN preview). */
   sessionToken?: string;
+  /** Keep the filesystem identities of the verified buffers for same-preview reuse. */
+  trackArtifactChanges?: boolean;
   signal?: AbortSignal;
 }
 
@@ -82,6 +85,10 @@ const O_NOFOLLOW = fsConstants.O_NOFOLLOW ?? 0;
 const compressBrotli = promisify(brotliCompress);
 const decompressBrotli = promisify(brotliDecompress);
 
+function fileFingerprint(stat: BigIntStats): string {
+  return `${stat.dev}:${stat.ino}:${stat.mode}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
+}
+
 /**
  * Verifies manifest identity, symlink-free exact file set on disk, and every file's byte length
  * and SHA-256 while buffering the exact verified bytes into memory in a SINGLE bounded-parallel
@@ -89,14 +96,22 @@ const decompressBrotli = promisify(brotliDecompress);
  */
 async function verifyAndBufferArtifactSinglePass(
   artifact: BuiltArtifact,
+  trackArtifactChanges: boolean,
   signal?: AbortSignal,
 ): Promise<{
   canonicalManifest: ArtifactManifest;
   routeTable: Map<string, VerifiedCachedRoute>;
+  fingerprints: Map<string, string> | null;
 }> {
   signal?.throwIfAborted();
   const identity = verifyBuiltArtifactIdentity(artifact);
   const canonicalOutDir = await realpath(artifact.outDir);
+  const fingerprints = trackArtifactChanges ? new Map<string, string>() : null;
+  if (fingerprints) {
+    const root = await lstat(artifact.outDir, { bigint: true });
+    if (!root.isDirectory()) throw new Error("Sealed artifact root must be a regular directory");
+    fingerprints.set(artifact.outDir, fileFingerprint(root));
+  }
 
   const diskFiles = new Set<string>();
   const walk = async (dir: string): Promise<void> => {
@@ -104,11 +119,12 @@ async function verifyAndBufferArtifactSinglePass(
     for (const entry of entries) {
       signal?.throwIfAborted();
       const full = path.join(dir, entry.name);
-      const st = await lstat(full);
+      const st = await lstat(full, { bigint: true });
       if (st.isSymbolicLink()) {
         throw new Error(`Symlink forbidden inside sealed artifact directory: ${full}`);
       }
       if (st.isDirectory()) {
+        if (fingerprints) fingerprints.set(full, fileFingerprint(st));
         await walk(full);
       } else if (st.isFile()) {
         const rel = path.relative(canonicalOutDir, full).split(path.sep).join("/");
@@ -184,6 +200,13 @@ async function verifyAndBufferArtifactSinglePass(
           );
         }
         actualHex = hash.digest("hex");
+        if (fingerprints) {
+          const signature = fileFingerprint(st);
+          if (signature !== fileFingerprint(await fh.stat({ bigint: true }))) {
+            throw new Error(`Artifact file changed while verifying ${file.path}`);
+          }
+          fingerprints.set(full, signature);
+        }
       } finally {
         await fh.close();
       }
@@ -213,6 +236,7 @@ async function verifyAndBufferArtifactSinglePass(
   return {
     canonicalManifest: identity.canonicalManifest,
     routeTable,
+    fingerprints,
   };
 }
 
@@ -311,7 +335,9 @@ export async function startSealedArtifactServer(
     throw new Error(`Unsupported bindHost: ${String(bindHost)}`);
   }
 
-  const { canonicalManifest, routeTable } = await verifyAndBufferArtifactSinglePass(artifact, signal);
+  const { canonicalManifest, routeTable, fingerprints } = await verifyAndBufferArtifactSinglePass(
+    artifact, options?.trackArtifactChanges === true, signal,
+  );
   signal?.throwIfAborted();
 
   const PREVIEW_RUNTIME_GUARD_JS = Buffer.from(
@@ -1223,6 +1249,18 @@ Object.defineProperty(globalThis, "__PRESSMAKE_GAME_SERVICES__", { value: Object
     port: addr.port,
     mode,
     getBlockedEgress: () => [...blockedEgress],
+    ...(fingerprints ? { artifactFilesUnchanged: async () => {
+      if (closePromise) return false;
+      try {
+        const matches = await runBoundedParallel(
+          [...fingerprints], VERIFY_BUFFER_CONCURRENCY,
+          async ([file, signature]) => fileFingerprint(await lstat(file, { bigint: true })) === signature,
+        );
+        return matches.every(Boolean);
+      } catch {
+        return false;
+      }
+    } } : {}),
     close,
   };
 }

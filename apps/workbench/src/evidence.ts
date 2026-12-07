@@ -67,17 +67,10 @@ function estimateEvidenceBytes(payload: RevisionEvidenceResponse): number {
   return bytes;
 }
 
-function revokeEvidenceObjectUrls(payload: RevisionEvidenceResponse): void {
-  if (typeof URL === "undefined" || typeof URL.revokeObjectURL !== "function") return;
-  for (const frame of [...payload.frames, ...(payload.auditFrames ?? [])]) {
-    if (typeof frame.dataUrl === "string" && frame.dataUrl.startsWith("blob:")) {
-      try {
-        URL.revokeObjectURL(frame.dataUrl);
-      } catch {
-        // Ignore already-revoked or invalid object URLs during cleanup.
-      }
-    }
-  }
+function evidenceObjectUrls(payload: RevisionEvidenceResponse): Set<string> {
+  return new Set([...payload.frames, ...(payload.auditFrames ?? [])]
+    .map((frame) => frame.dataUrl)
+    .filter((url) => url.startsWith("blob:")));
 }
 
 interface EvidenceCacheEntry {
@@ -115,7 +108,12 @@ export class RevisionEvidenceCache {
   }
 
   get(sessionId: string, revision: number): RevisionEvidenceResponse | undefined {
-    return this.entries.get(`${sessionId}:${revision}`)?.payload;
+    const key = `${sessionId}:${revision}`;
+    const entry = this.entries.get(key);
+    if (!entry) return undefined;
+    this.entries.delete(key);
+    this.entries.set(key, entry);
+    return entry.payload;
   }
 
   load(
@@ -124,8 +122,8 @@ export class RevisionEvidenceCache {
     read: () => Promise<RevisionEvidenceResponse>,
   ): Promise<RevisionEvidenceResponse | null> {
     const key = `${sessionId}:${revision}`;
-    const cached = this.entries.get(key);
-    if (cached) return Promise.resolve(cached.payload);
+    const cached = this.get(sessionId, revision);
+    if (cached) return Promise.resolve(cached);
     const inFlight = this.inFlight.get(key);
     if (inFlight) return inFlight;
 
@@ -133,17 +131,11 @@ export class RevisionEvidenceCache {
       if (this.inFlight.get(key) !== pending) return null;
       const payload = await read();
       if (this.inFlight.get(key) !== pending) {
-        revokeEvidenceObjectUrls(payload);
+        this.revokeUnusedObjectUrls([payload]);
         return null;
       }
       const bytes = estimateEvidenceBytes(payload);
       if (bytes <= this.maxBytes && this.maxEntries > 0) {
-        const previous = this.entries.get(key);
-        if (previous) {
-          this.entries.delete(key);
-          this.bytes -= previous.bytes;
-          revokeEvidenceObjectUrls(previous.payload);
-        }
         this.entries.set(key, { sessionId, revision, payload, bytes });
         this.bytes += bytes;
         const evicted: EvidenceCacheEntry[] = [];
@@ -151,10 +143,13 @@ export class RevisionEvidenceCache {
           if (this.bytes <= this.maxBytes && this.entries.size <= this.maxEntries) break;
           this.entries.delete(oldestKey);
           this.bytes -= oldest.bytes;
-          revokeEvidenceObjectUrls(oldest.payload);
           evicted.push(oldest);
         }
-        if (evicted.length > 0) this.onEvicted(evicted);
+        this.notifyEvicted(evicted);
+      } else if (evidenceObjectUrls(payload).size > 0) {
+        // A blob that cannot enter the cache has no owner to release it later.
+        this.revokeUnusedObjectUrls([payload]);
+        return null;
       }
       return payload;
     }).finally(() => {
@@ -171,7 +166,6 @@ export class RevisionEvidenceCache {
       if (!key.startsWith(prefix)) continue;
       this.entries.delete(key);
       this.bytes -= entry.bytes;
-      revokeEvidenceObjectUrls(entry.payload);
       evicted.push(entry);
     }
     for (const key of this.inFlight.keys()) {
@@ -179,16 +173,33 @@ export class RevisionEvidenceCache {
         this.inFlight.delete(key);
       }
     }
-    if (evicted.length > 0) this.onEvicted(evicted);
+    this.notifyEvicted(evicted);
   }
 
   clear(): void {
-    for (const entry of this.entries.values()) {
-      revokeEvidenceObjectUrls(entry.payload);
-    }
+    const evicted = [...this.entries.values()];
     this.entries.clear();
     this.inFlight.clear();
     this.bytes = 0;
+    this.revokeUnusedObjectUrls(evicted.map((entry) => entry.payload));
+  }
+
+  private notifyEvicted(evicted: readonly EvidenceCacheEntry[]): void {
+    if (evicted.length === 0) return;
+    try {
+      this.onEvicted(evicted);
+    } finally {
+      this.revokeUnusedObjectUrls(evicted.map((entry) => entry.payload));
+    }
+  }
+
+  private revokeUnusedObjectUrls(payloads: readonly RevisionEvidenceResponse[]): void {
+    const urls = new Set(payloads.flatMap((payload) => [...evidenceObjectUrls(payload)]));
+    if (urls.size === 0 || typeof URL.revokeObjectURL !== "function") return;
+    for (const { payload } of this.entries.values()) {
+      for (const url of evidenceObjectUrls(payload)) urls.delete(url);
+    }
+    for (const url of urls) URL.revokeObjectURL(url);
   }
 }
 

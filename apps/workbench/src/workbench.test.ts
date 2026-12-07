@@ -1719,7 +1719,7 @@ describe("@pressmake/workbench M5R — Capability-driven Providers Registry, Def
     expect(cache.get("s", 1)).toBeUndefined();
   });
 
-  it("M11: evicts the oldest evidence by bytes and returns oversized reads without retaining them", async () => {
+  it("M11: evicts the least recently used evidence by bytes and leaves oversized reads uncached", async () => {
     const onEvicted = vi.fn();
     const cache = new RevisionEvidenceCache(onEvicted, 4_000);
     const one = revisionEvidenceFixture(1, 600);
@@ -1729,14 +1729,14 @@ describe("@pressmake/workbench M5R — Capability-driven Providers Registry, Def
     await cache.load("s", 2, async () => two);
     expect(cache.get("s", 1)).toBe(one);
     await cache.load("s", 3, async () => three);
-    expect(cache.get("s", 1)).toBeUndefined();
-    expect(cache.get("s", 2)).toBe(two);
+    expect(cache.get("s", 1)).toBe(one);
+    expect(cache.get("s", 2)).toBeUndefined();
     expect(cache.get("s", 3)).toBe(three);
-    expect(onEvicted).toHaveBeenCalledExactlyOnceWith([expect.objectContaining({ sessionId: "s", revision: 1 })]);
+    expect(onEvicted).toHaveBeenCalledExactlyOnceWith([expect.objectContaining({ sessionId: "s", revision: 2 })]);
     const big = revisionEvidenceFixture(4, 3_000);
     await expect(cache.load("s", 4, async () => big)).resolves.toBe(big);
     expect(cache.get("s", 4)).toBeUndefined();
-    expect(cache.get("s", 2)).toBe(two);
+    expect(cache.get("s", 1)).toBe(one);
   });
 
   it("M11: deduplicates pending evidence per session and revision and drops reads cleared during project switch", async () => {

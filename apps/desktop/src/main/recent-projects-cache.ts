@@ -8,6 +8,7 @@ import {
   probeImageBytes,
   readRegularFileBounded,
   renameWithWindowsRetry,
+  runBoundedParallel,
   type ProbedImageInfo,
 } from "@pressmake/core";
 
@@ -45,11 +46,20 @@ export const DEFAULT_DISK_BYTES_MEM_CACHE_MAX_ENTRIES = 256;
 export const DEFAULT_DISK_BYTES_TTL_MS = 30_000;
 export const DEFAULT_DISK_CACHE_MAX_FILES = 128;
 export const DEFAULT_DISK_CACHE_MAX_BYTES = 16 * 1024 * 1024;
-export const MAX_DISK_BYTES_WATCHED_FILES = 16;
+const MAX_DISK_SNAPSHOT_ENTRIES = 512;
+const DISK_STAT_CONCURRENCY = 16;
+
+interface DiskSnapshotEntry {
+  readonly path: string;
+  readonly signature: string;
+}
 
 export interface MeasuredProjectDiskBytes {
   readonly bytes: number;
-  readonly watchedFiles?: readonly string[];
+  readonly snapshot: {
+    readonly directories: readonly DiskSnapshotEntry[];
+    readonly files: readonly DiskSnapshotEntry[];
+  } | null;
 }
 
 interface CachedLedgerEntry {
@@ -58,8 +68,7 @@ interface CachedLedgerEntry {
 }
 
 interface CachedDiskBytesEntry {
-  fingerprint: string;
-  watchedFiles: readonly string[];
+  snapshot: NonNullable<MeasuredProjectDiskBytes["snapshot"]>;
   bytes: number;
   cachedAtMs: number;
 }
@@ -72,48 +81,83 @@ function fileSignature(st: BigIntStats): string {
   return `${st.dev}:${st.ino}:${st.ctimeNs}:${st.mtimeNs}:${st.size}`;
 }
 
-async function optionalPathSignature(targetPath: string): Promise<string> {
+export async function measureProjectDiskBytes(rootDir: string): Promise<MeasuredProjectDiskBytes> {
+  const directories: DiskSnapshotEntry[] = [];
+  const files: DiskSnapshotEntry[] = [];
+  const seen = new Set<string>();
+  let entries = 0;
+  let complete = true;
+
+  const track = (list: DiskSnapshotEntry[], file: string, stat: BigIntStats): void => {
+    if (++entries <= MAX_DISK_SNAPSHOT_ENTRIES) list.push({ path: file, signature: fileSignature(stat) });
+  };
+  async function walk(dir: string, stat: BigIntStats): Promise<number> {
+    const before = await lstat(dir, { bigint: true }).catch(() => null);
+    if (before?.isDirectory() !== true || before.dev !== stat.dev || before.ino !== stat.ino) {
+      complete = false;
+      return 0;
+    }
+    track(directories, dir, before);
+    const items = await readdir(dir).catch(() => {
+      complete = false;
+      return [];
+    });
+    const children = await runBoundedParallel(items, DISK_STAT_CONCURRENCY, async (name) => {
+      const file = path.join(dir, name);
+      return { name, file, stat: await lstat(file, { bigint: true }).catch(() => null) };
+    });
+    let bytes = 0;
+    for (const child of children) {
+      const st = child.stat;
+      if (!st) {
+        complete = false;
+        continue;
+      }
+      if (st.isDirectory() && child.name === "node_modules") continue;
+      if (st.isFile()) track(files, child.file, st);
+      const key = st.ino > 0n ? st.dev.toString() + ":" + st.ino.toString() : child.file;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      if (st.isDirectory()) bytes += await walk(child.file, st);
+      if (st.isFile()) bytes += Number(st.size);
+    }
+    const after = await lstat(dir, { bigint: true }).catch(() => null);
+    if (after?.isDirectory() !== true || after.dev !== stat.dev || after.ino !== stat.ino) {
+      complete = false;
+      return 0;
+    }
+    if (fileSignature(after) !== fileSignature(before)) complete = false;
+    return bytes;
+  }
+
   try {
-    const st = await lstat(targetPath, { bigint: true });
-    if (st.isSymbolicLink()) return "S";
-    const kind = st.isDirectory() ? "D" : st.isFile() ? "F" : "O";
-    return `${kind}:${fileSignature(st)}`;
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException | null)?.code;
-    if (code === "ENOENT" || code === "ENOTDIR") return "-";
-    return `E:${code ?? "unknown"}`;
+    await assertNoSymlinkPath(rootDir, { leaf: "directory" });
+    const bytes = await walk(rootDir, await lstat(rootDir, { bigint: true }));
+    return {
+      bytes,
+      snapshot: complete && entries <= MAX_DISK_SNAPSHOT_ENTRIES ? { directories, files } : null,
+    };
+  } catch {
+    return { bytes: 0, snapshot: null };
   }
 }
 
-/**
- * Computes a fast O(1) metadata fingerprint for a project directory's disk usage:
- * project root, `.pressmake/`, `project.json`, `ledger.sqlite` + WAL, `assets/`, `src/`,
- * CAS subdirs, plus a small bounded sample of observed non-CAS regular files (to catch
- * in-place file overwrites without walking thousands of files).
- */
-export async function computeProjectDiskBytesFingerprint(
-  projectDir: string,
-  watchedFiles: readonly string[] = [],
-): Promise<string> {
-  const metaDir = path.join(projectDir, ".pressmake");
-  const casDir = path.join(metaDir, "cas");
-  const basePaths = [
-    projectDir,
-    metaDir,
-    path.join(metaDir, "project.json"),
-    path.join(metaDir, "ledger.sqlite"),
-    path.join(metaDir, "ledger.sqlite-wal"),
-    path.join(projectDir, "assets"),
-    path.join(projectDir, "src"),
-    casDir,
-    path.join(casDir, "blobs"),
-    path.join(casDir, "artifacts"),
-    path.join(casDir, "sources"),
-  ];
-  const boundedWatched = watchedFiles.slice(0, MAX_DISK_BYTES_WATCHED_FILES);
-  const allTargets = [...basePaths, ...boundedWatched];
-  const sigs = await Promise.all(allTargets.map((p) => optionalPathSignature(p)));
-  return sigs.join("\0");
+async function isDiskSnapshotCurrent(root: string, snapshot: CachedDiskBytesEntry["snapshot"]): Promise<boolean> {
+  async function matches(entry: DiskSnapshotEntry, kind: "directory" | "file"): Promise<boolean> {
+    const st = await lstat(entry.path, { bigint: true });
+    return (kind === "directory" ? st.isDirectory() : st.isFile()) && fileSignature(st) === entry.signature;
+  }
+  try {
+    await assertNoSymlinkPath(root, { leaf: "directory" });
+    // Validate each directory before statting descendants. An added or removed entry changes its parent.
+    for (const dir of snapshot.directories) {
+      if (!await matches(dir, "directory")) return false;
+    }
+    return (await runBoundedParallel(snapshot.files, DISK_STAT_CONCURRENCY, (entry) => matches(entry, "file")))
+      .every(Boolean);
+  } catch {
+    return false;
+  }
 }
 
 function ledgerSignature(ledgerPath: string): string {
@@ -275,47 +319,24 @@ export class RecentProjectsCache {
 
   async readDiskBytesCached(
     projectDir: string,
-    measureFresh: (projectDir: string) => Promise<number | MeasuredProjectDiskBytes>,
+    measureFresh: (projectDir: string) => Promise<MeasuredProjectDiskBytes> = measureProjectDiskBytes,
     opts?: { readonly bypassCache?: boolean },
   ): Promise<number> {
     const cacheKey = path.resolve(projectDir);
-    const bypass = opts?.bypassCache === true || this.diskBytesTtlMs === 0;
-    const nowMs = this.now();
-
-    if (!bypass) {
+    if (!opts?.bypassCache) {
       const cached = this.diskBytesMemCache.get(cacheKey);
-      if (cached && nowMs - cached.cachedAtMs < this.diskBytesTtlMs) {
-        const currentFp = await computeProjectDiskBytesFingerprint(cacheKey, cached.watchedFiles);
-        if (currentFp === cached.fingerprint) {
-          return cached.bytes;
-        }
+      if (cached && this.now() - cached.cachedAtMs < this.diskBytesTtlMs &&
+          await isDiskSnapshotCurrent(cacheKey, cached.snapshot)) {
+        return cached.bytes;
       }
     }
 
-    const preBaseFp = await computeProjectDiskBytesFingerprint(cacheKey);
-    const rawResult = await measureFresh(cacheKey);
-    const bytes = typeof rawResult === "number" ? rawResult : rawResult.bytes;
-    const watchedFiles =
-      typeof rawResult === "number"
-        ? []
-        : (rawResult.watchedFiles ?? []).slice(0, MAX_DISK_BYTES_WATCHED_FILES);
-
-    const postBaseFp = await computeProjectDiskBytesFingerprint(cacheKey);
-    if (postBaseFp === preBaseFp && this.diskBytesTtlMs > 0) {
-      const fullFp =
-        watchedFiles.length > 0
-          ? await computeProjectDiskBytesFingerprint(cacheKey, watchedFiles)
-          : postBaseFp;
-      this.diskBytesMemCache.set(cacheKey, {
-        fingerprint: fullFp,
-        watchedFiles,
-        bytes,
-        cachedAtMs: this.now(),
-      });
+    const { bytes, snapshot } = await measureFresh(cacheKey);
+    if (snapshot && this.diskBytesTtlMs > 0) {
+      this.diskBytesMemCache.set(cacheKey, { snapshot, bytes, cachedAtMs: this.now() });
     } else {
       this.diskBytesMemCache.delete(cacheKey);
     }
-
     return bytes;
   }
 

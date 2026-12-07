@@ -430,7 +430,6 @@ export class StudioHost {
   private activePreview: {
     server: SealedArtifactServer;
     info: PreviewSessionInfo;
-    verifiedReceiptKey?: string;
     verifiedMetaSig?: string;
   } | null = null;
   private readonly verifiedSealedArtifactReceipts = new Map<
@@ -1235,6 +1234,7 @@ export class StudioHost {
   ): Promise<string | null> {
     const sealedDir = path.join(ctx.store.artifactsDir, artifactDigestHex);
     try {
+      await assertNoSymlinkPath(sealedDir, { leaf: "directory" });
       const [sealedSt, manifestSt, filesSt] = await Promise.all([
         lstat(path.join(sealedDir, "sealed.json"), { bigint: true }),
         lstat(path.join(sealedDir, "manifest.json"), { bigint: true }),
@@ -1250,11 +1250,9 @@ export class StudioHost {
       ) {
         return null;
       }
-      return [
-        `${sealedSt.dev}:${sealedSt.ino}:${sealedSt.mtimeNs}:${sealedSt.size}`,
-        `${manifestSt.dev}:${manifestSt.ino}:${manifestSt.mtimeNs}:${manifestSt.size}`,
-        `${filesSt.dev}:${filesSt.ino}:${filesSt.mtimeNs}`,
-      ].join("|");
+      return [sealedSt, manifestSt, filesSt].map((st) =>
+        `${st.dev}:${st.ino}:${st.mtimeNs}:${st.ctimeNs}:${st.size}`,
+      ).join("|");
     } catch {
       return null;
     }
@@ -1312,11 +1310,9 @@ export class StudioHost {
     rev: RevisionRecord,
     opts?: { alreadyHoldingMaintenanceLease?: boolean; signal?: AbortSignal },
   ): Promise<BuiltArtifact> {
-    const toArtifact = async (
+    const toArtifact = (
       verified: Awaited<ReturnType<typeof ensureSealedArtifactForRevision>>,
-    ): Promise<BuiltArtifact> => {
-      const metaSig = await this.readSealedArtifactMetaSig(ctx, rev.artifactDigestHex);
-      this.rememberVerifiedSealedArtifact(ctx, rev.artifactDigestHex, verified, metaSig);
+    ): BuiltArtifact => {
       return {
         manifest: verified.manifest,
         artifactDigestHex: rev.artifactDigestHex,
@@ -1341,7 +1337,11 @@ export class StudioHost {
     }
     return this.trackMaintenanceOp(ctx, async (ac) => {
       try {
-        return await toArtifact(await ctx.store.verifySealedArtifact(rev.artifactDigestHex));
+        const before = await this.readSealedArtifactMetaSig(ctx, rev.artifactDigestHex);
+        const verified = await ctx.store.verifySealedArtifact(rev.artifactDigestHex, ac.signal);
+        const after = await this.readSealedArtifactMetaSig(ctx, rev.artifactDigestHex);
+        if (before === after) this.rememberVerifiedSealedArtifact(ctx, rev.artifactDigestHex, verified, after);
+        return toArtifact(verified);
       } catch {
         // Corrupt warm artifact and missing cold artifact both require an exclusive lease.
       }
@@ -1403,12 +1403,13 @@ export class StudioHost {
         }
       }
       const artifact = await this.loadVerifiedBuiltArtifact(ctx, rev);
-      const verifiedMetaSig = await this.readSealedArtifactMetaSig(ctx, rev.artifactDigestHex);
+      const verifiedReceiptKey = `${ctx.store.artifactsDir}\0${rev.artifactDigestHex}`;
+      const verifiedMetaSig = this.verifiedSealedArtifactReceipts.get(verifiedReceiptKey)?.metaSig;
       return {
         targetRevNum,
         artifact,
         isPrebuiltSample: false,
-        verifiedReceiptKey: `${ctx.store.artifactsDir}\0${rev.artifactDigestHex}`,
+        verifiedReceiptKey,
         ...(verifiedMetaSig ? { verifiedMetaSig } : {}),
       };
     }
@@ -1485,14 +1486,15 @@ export class StudioHost {
       ) {
         const rev = ctx.ledger.getRevision(ctx.project.projectId, requestedRevNum);
         if (rev && rev.artifactDigestHex === this.activePreview.info.artifactDigestHex) {
+          await this.draftPreviewManager.closeActive();
+          if (!canPublish()) throw new Error("Preview start was superseded");
           const currentMetaSig = await this.readSealedArtifactMetaSig(ctx, rev.artifactDigestHex);
           if (
             currentMetaSig &&
             this.activePreview.verifiedMetaSig &&
-            currentMetaSig === this.activePreview.verifiedMetaSig
+            currentMetaSig === this.activePreview.verifiedMetaSig &&
+            await this.activePreview.server.artifactFilesUnchanged?.()
           ) {
-            if (!canPublish()) throw new Error("Preview start was superseded");
-            await this.draftPreviewManager.closeActive();
             if (!canPublish()) throw new Error("Preview start was superseded");
             const profile = ctx.engine.playtestProfile(ctx.project);
             const updatedInfo: PreviewSessionInfo = {
@@ -1524,6 +1526,7 @@ export class StudioHost {
           frameAncestorsOrigin: req.frameAncestorsOrigin,
           getGameServicesOrigin: () => this.gameServicesOriginFor(ctx),
           bridgeNonce,
+          trackArtifactChanges: !resolved.isPrebuiltSample,
           preferredPort: deriveProjectPreviewPort(ctx.project.projectId),
         });
 
@@ -1572,11 +1575,16 @@ export class StudioHost {
         await server.close().catch(() => {});
         throw new Error("Preview start was superseded by a newer preview or project lifecycle operation");
       }
+      const currentMetaSig = resolved.verifiedMetaSig &&
+        await this.readSealedArtifactMetaSig(ctx, artifact.artifactDigestHex);
+      if (!canPublish()) {
+        await server.close().catch(() => {});
+        throw new Error("Preview start was superseded by a newer preview or project lifecycle operation");
+      }
       this.activePreview = {
         server,
         info,
-        ...(resolved.verifiedReceiptKey ? { verifiedReceiptKey: resolved.verifiedReceiptKey } : {}),
-        ...(resolved.verifiedMetaSig ? { verifiedMetaSig: resolved.verifiedMetaSig } : {}),
+        ...(currentMetaSig && currentMetaSig === resolved.verifiedMetaSig ? { verifiedMetaSig: currentMetaSig } : {}),
       };
       return { ...info };
     });
