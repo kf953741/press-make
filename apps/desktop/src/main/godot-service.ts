@@ -23,10 +23,18 @@ interface EngineSettingsFile {
   godotPath?: string;
 }
 
+const DEFAULT_GODOT_PROBE_CACHE_TTL_MS = 60_000;
+
+export interface DesktopGodotServiceOptions {
+  probeCacheTtlMs?: number;
+  now?: () => number;
+  probeImpl?: typeof probeGodotEnvironment;
+}
+
 /**
  * Main-process supervisor for Godot 4 integration:
  * - Persists optional custom `godotPath` in `userData/engine-settings.json`
- * - Runs cross-platform `probeGodotEnvironment`
+ * - Runs cross-platform `probeGodotEnvironment` with short TTL cache & in-flight coalescing
  * - Executes background HTTP Range ~17 MB Web export template download with progress & cancellation
  * - Tracks opened native Godot editor child processes and stops them cleanly on project close / quit
  */
@@ -34,6 +42,12 @@ export class DesktopGodotService {
   private godotPath: string | undefined;
   private loaded = false;
   private saveSettingsQueue: Promise<unknown> = Promise.resolve();
+  private readonly probeCacheTtlMs: number;
+  private readonly now: () => number;
+  private readonly probeImpl: typeof probeGodotEnvironment;
+  private readonly probeCache = new Map<string, { status: GodotEnvironmentStatus; expiresAt: number }>();
+  private readonly probeInFlight = new Map<string, { generation: number; promise: Promise<GodotEnvironmentStatus> }>();
+  private probeCacheGeneration = 0;
   private installController: AbortController | null = null;
   private activeInstallPromise: Promise<void> | null = null;
   private startingInstallPromise: Promise<GodotTemplateInstallStatus> | null = null;
@@ -47,7 +61,20 @@ export class DesktopGodotService {
   private disposed = false;
   private disposal: Promise<void> | null = null;
 
-  constructor(private readonly settingsFilePath: string) {}
+  constructor(
+    private readonly settingsFilePath: string,
+    opts?: DesktopGodotServiceOptions,
+  ) {
+    this.probeCacheTtlMs = opts?.probeCacheTtlMs ?? DEFAULT_GODOT_PROBE_CACHE_TTL_MS;
+    this.now = opts?.now ?? (() => Date.now());
+    this.probeImpl = opts?.probeImpl ?? probeGodotEnvironment;
+  }
+
+  invalidateProbeCache(): void {
+    this.probeCacheGeneration += 1;
+    this.probeCache.clear();
+    this.probeInFlight.clear();
+  }
 
   async getSavedGodotPath(): Promise<string> {
     if (!this.loaded) {
@@ -73,6 +100,7 @@ export class DesktopGodotService {
     const trimmed = rawPath.trim();
     this.godotPath = trimmed || undefined;
     this.loaded = true;
+    this.invalidateProbeCache();
     const payload: EngineSettingsFile = {
       schemaVersion: 1,
       ...(trimmed ? { godotPath: trimmed } : {}),
@@ -90,14 +118,48 @@ export class DesktopGodotService {
     });
     this.saveSettingsQueue = save;
     await save;
+    this.invalidateProbeCache();
     return trimmed;
   }
 
-  async probeStatus(overridePath?: string): Promise<GodotEnvironmentStatus & { configuredPath: string }> {
+  async probeStatus(
+    overridePath?: string,
+    opts?: { force?: boolean },
+  ): Promise<GodotEnvironmentStatus & { configuredPath: string }> {
     const configuredPath = await this.getSavedGodotPath();
-    const effective = overridePath !== undefined ? overridePath : configuredPath;
-    const status = await probeGodotEnvironment(effective || undefined);
-    return { ...status, configuredPath };
+    const effective = (overridePath !== undefined ? overridePath : configuredPath).trim();
+    const key = effective;
+    const force = opts?.force === true;
+
+    if (!force) {
+      const cached = this.probeCache.get(key);
+      if (cached && this.now() < cached.expiresAt) {
+        return { ...cached.status, configuredPath };
+      }
+      const inFlight = this.probeInFlight.get(key);
+      if (inFlight) {
+        const status = await inFlight.promise;
+        return { ...status, configuredPath };
+      }
+    }
+
+    const generation = this.probeCacheGeneration;
+    const promise = this.probeImpl(effective || undefined);
+    this.probeInFlight.set(key, { generation, promise });
+    try {
+      const status = await promise;
+      if (this.probeCacheGeneration === generation && this.probeCacheTtlMs > 0) {
+        this.probeCache.set(key, {
+          status,
+          expiresAt: this.now() + this.probeCacheTtlMs,
+        });
+      }
+      return { ...status, configuredPath };
+    } finally {
+      if (this.probeInFlight.get(key)?.promise === promise) {
+        this.probeInFlight.delete(key);
+      }
+    }
   }
 
   getInstallStatus(): GodotTemplateInstallStatus {
@@ -140,7 +202,7 @@ export class DesktopGodotService {
         throw new Error("Godot service is shutting down");
       }
       if (ac.signal.aborted) return this.getInstallStatus();
-      const status = await this.probeStatus(overridePath);
+      const status = await this.probeStatus(overridePath, { force: true });
       if (this.disposed) {
         throw new Error("Godot service is shutting down");
       }
@@ -192,6 +254,7 @@ export class DesktopGodotService {
           (res) => {
             if (this.installController !== ac) return;
             this.installController = null;
+            this.invalidateProbeCache();
             this.installStatus = {
               state: "done",
               version: targetVersion,

@@ -419,42 +419,61 @@ export async function resolveClaudeCodeBinary(
     return { path: candidate, realPath: real, source: "manual", version };
   }
 
-  const rawCandidates: Array<{ path: string; source: ClaudeCodeBinarySource }> = [];
   const home = env.HOME || env.USERPROFILE || os.homedir();
   const pathSep = platform === "win32" ? ";" : ":";
   const joinPath = platform === "win32" ? path.win32.join : path.posix.join;
+  const seenRealPaths = new Set<string>();
 
-  // 1. PATH
+  const tryCandidates = async (
+    candidates: ReadonlyArray<{ path: string; source: ClaudeCodeBinarySource }>,
+  ): Promise<ResolvedClaudeCodeBinary | null> => {
+    for (const cand of candidates) {
+      if (!(await isExec(cand.path))) continue;
+      const real = await resolveReal(cand.path);
+      if (seenRealPaths.has(real)) continue;
+      seenRealPaths.add(real);
+      const version = await probeClaudeCodeVersion(cand.path, env, { execFileImpl: execFn, platform });
+      return { path: cand.path, realPath: real, source: cand.source, version };
+    }
+    return null;
+  };
+
+  // 1. PATH — check directly first so we avoid spawning a login shell when `claude` is already on PATH.
+  const pathCandidates: Array<{ path: string; source: ClaudeCodeBinarySource }> = [];
   const pathEntries = (env.PATH || "").split(pathSep).filter(Boolean);
   for (const dir of pathEntries) {
     if (platform === "win32") {
-      rawCandidates.push(
+      pathCandidates.push(
         { path: joinPath(dir, "claude.exe"), source: "path" },
         { path: joinPath(dir, "claude.cmd"), source: "path" },
       );
     } else {
-      rawCandidates.push({ path: joinPath(dir, "claude"), source: "path" });
+      pathCandidates.push({ path: joinPath(dir, "claude"), source: "path" });
     }
   }
+  const fromPath = await tryCandidates(pathCandidates);
+  if (fromPath) return fromPath;
 
-  // 2. Login shell (`zsh -lc 'command -v claude'` / `where claude`)
+  // 2. Login shell fallback (`zsh -lc 'command -v claude'` / `where claude`) ONLY when PATH lookup missed.
   const shellPaths = await resolveFromLoginShell(env, execFn, platform);
-  for (const found of shellPaths) {
-    rawCandidates.push({ path: found, source: "login-shell" });
-  }
+  const fromShell = await tryCandidates(
+    shellPaths.map((found) => ({ path: found, source: "login-shell" as const })),
+  );
+  if (fromShell) return fromShell;
 
   // 3. Common installation locations
+  const commonCandidates: Array<{ path: string; source: ClaudeCodeBinarySource }> = [];
   if (platform === "win32") {
     const appData = env.APPDATA || joinPath(home, "AppData", "Roaming");
     const localAppData = env.LOCALAPPDATA || joinPath(home, "AppData", "Local");
-    rawCandidates.push(
+    commonCandidates.push(
       { path: joinPath(appData, "npm", "claude.cmd"), source: "common" },
       { path: joinPath(appData, "npm", "claude.exe"), source: "common" },
       { path: joinPath(localAppData, "Programs", "claude", "claude.exe"), source: "common" },
       { path: joinPath(home, ".local", "bin", "claude.exe"), source: "common" },
     );
   } else {
-    rawCandidates.push(
+    commonCandidates.push(
       { path: joinPath(home, ".local", "bin", "claude"), source: "common" },
       { path: "/opt/homebrew/bin/claude", source: "common" },
       { path: "/usr/local/bin/claude", source: "common" },
@@ -463,17 +482,7 @@ export async function resolveClaudeCodeBinary(
     );
   }
 
-  const seenRealPaths = new Set<string>();
-  for (const cand of rawCandidates) {
-    if (!(await isExec(cand.path))) continue;
-    const real = await resolveReal(cand.path);
-    if (seenRealPaths.has(real)) continue;
-    seenRealPaths.add(real);
-    const version = await probeClaudeCodeVersion(cand.path, env, { execFileImpl: execFn, platform });
-    return { path: cand.path, realPath: real, source: cand.source, version };
-  }
-
-  return null;
+  return tryCandidates(commonCandidates);
 }
 
 export interface ProbeClaudeCodeStatusOptions {

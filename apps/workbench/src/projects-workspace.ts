@@ -13,7 +13,14 @@ import {
   findCatalogTemplateBySkeleton,
   resolveTemplatesForEngine,
 } from "./template-catalog.js";
-import type { CasStorageUsage, StudioEngineCatalogItem, StudioProjectSnapshot } from "./types.js";
+import type {
+  CasStorageUsage,
+  ListManagedProjectsOptions,
+  ManagedProjectSummary,
+  StudioEngineCatalogItem,
+  StudioProjectSnapshot,
+} from "./types.js";
+import { readCachedRailProjects, writeCachedRailProjects } from "./rail-projects-cache.js";
 import {
   buildRailMonogramTile,
   clearElementChildren,
@@ -82,6 +89,8 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
   }
 
   let managedProjectsRefreshSeq = 0;
+  let liveManagedProjectsLoaded = false;
+  let activeManagedProjectsRefresh: Promise<void> | null = null;
   let pendingOriginalRequest: { id: string; buttonLabel: string | null } | null = null;
 
   function cancelWelcomePreparation(): void {
@@ -127,7 +136,10 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
       btn.dataset.projectId = proj.projectId;
       const isActive = proj.workspaceDir === projectState.snapshot?.workspaceDir;
       if (isActive) btn.classList.add("active");
-      btn.title = `${proj.name} · ${engineDisplayName(proj.engineId)} (${formatBytes(proj.diskBytes)})`;
+      btn.title =
+        proj.diskBytes !== undefined
+          ? `${proj.name} · ${engineDisplayName(proj.engineId)} (${formatBytes(proj.diskBytes)})`
+          : `${proj.name} · ${engineDisplayName(proj.engineId)}`;
       btn.setAttribute("aria-label", proj.name);
 
       const coverSrc = resolveProjectCoverUrl({
@@ -208,10 +220,13 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
       subEl.className = "welcome-recent-sub";
       const revStr = proj.previewRev ? `v${proj.previewRev}` : "草稿";
       const relTime = formatRelativeTime(proj.updatedAt);
-      subEl.textContent = [engineDisplayName(proj.engineId), revStr, relTime || formatBytes(proj.diskBytes)]
+      const sizeHint = proj.diskBytes !== undefined ? formatBytes(proj.diskBytes) : "";
+      subEl.textContent = [engineDisplayName(proj.engineId), revStr, relTime || sizeHint]
         .filter(Boolean)
         .join(" · ");
-      btn.title = `${proj.name} · ${engineDisplayName(proj.engineId)} · ${revStr} · ${formatBytes(proj.diskBytes)}`;
+      btn.title = [proj.name, engineDisplayName(proj.engineId), revStr, sizeHint]
+        .filter(Boolean)
+        .join(" · ");
       meta.append(nameEl, subEl);
       btn.appendChild(meta);
       btn.addEventListener("click", () => {
@@ -314,7 +329,11 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
     dom.projectsHubModal.classList.add("open");
     dom.projectsHubModal.setAttribute("aria-hidden", "false");
     renderProjectsHubGrid();
-    void refreshManagedProjects().then(() => renderProjectsHubGrid());
+    void refreshManagedProjects({ mode: "full", includeDiskBytes: true }).then(() => {
+      if (dom.projectsHubModal.classList.contains("open")) {
+        renderProjectsHubGrid();
+      }
+    });
   }
 
   function closeProjectsHub(): void {
@@ -357,8 +376,12 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
         return Date.parse(b.updatedAt || "0") - Date.parse(a.updatedAt || "0");
       });
 
+    const hasPendingDiskBytes = projectState.managedProjects.some(
+      (p) => !p.missing && p.diskBytes === undefined,
+    );
     const totalBytes = projectState.managedProjects.reduce((acc, p) => acc + (p.diskBytes ?? 0), 0);
-    dom.hubModalSub.textContent = `共 ${projectState.managedProjects.length} 个项目 · 总占用 ${formatBytes(totalBytes)} · 删除操作安全移入系统废纸篓`;
+    const totalSizeLabel = hasPendingDiskBytes ? "统计中…" : formatBytes(totalBytes);
+    dom.hubModalSub.textContent = `共 ${projectState.managedProjects.length} 个项目 · 总占用 ${totalSizeLabel} · 删除操作安全移入系统废纸篓`;
 
     clearElementChildren(dom.hubProjectGrid);
     if (filtered.length === 0) {
@@ -484,7 +507,12 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
         ? `v${proj.previewRev}（共 ${proj.revisionCount ?? 1} 版）`
         : "尚未生成 v1";
       const sizeSpan = document.createElement("span");
-      sizeSpan.textContent = `${formatBytes(proj.diskBytes)} · ${formatRelativeTime(proj.updatedAt)}`;
+      const sizeLabel = proj.missing
+        ? formatBytes(proj.diskBytes ?? 0)
+        : proj.diskBytes === undefined
+          ? "统计中…"
+          : formatBytes(proj.diskBytes);
+      sizeSpan.textContent = `${sizeLabel} · ${formatRelativeTime(proj.updatedAt)}`;
       meta.append(revSpan, sizeSpan);
       body.appendChild(meta);
 
@@ -1389,12 +1417,61 @@ export function createProjectsWorkspace(context: ProjectsWorkspaceContext) {
     shell.updateStatusChrome();
   }
 
-  async function refreshManagedProjects(): Promise<void> {
-    const seq = ++managedProjectsRefreshSeq;
-    const projects = await desktop.listManagedProjects().catch(() => []);
-    if (seq !== managedProjectsRefreshSeq) return;
-    projectState.managedProjects = projects;
+  function hydrateRailFromCache(storage?: Storage | null): boolean {
+    if (liveManagedProjectsLoaded || projectState.managedProjects.length > 0) return false;
+    const cached = readCachedRailProjects(storage);
+    if (cached.length === 0) return false;
+    projectState.managedProjects = cached;
     renderRail();
+    return true;
+  }
+
+  async function refreshManagedProjects(options?: ListManagedProjectsOptions): Promise<void> {
+    const seq = ++managedProjectsRefreshSeq;
+    const hubOpen = Boolean(dom.projectsHubModal?.classList?.contains("open"));
+    const requestOptions: ListManagedProjectsOptions = options
+      ? {
+          ...(options.mode !== undefined ? { mode: options.mode } : {}),
+          ...(options.includeDiskBytes !== undefined
+            ? { includeDiskBytes: options.includeDiskBytes }
+            : options.mode === "rail"
+              ? { includeDiskBytes: false }
+              : options.mode === "full"
+                ? { includeDiskBytes: true }
+                : {}),
+          ...(options.coverLimit !== undefined
+            ? { coverLimit: options.coverLimit }
+            : options.mode === "rail"
+              ? { coverLimit: 8 }
+              : {}),
+        }
+      : hubOpen
+        ? { mode: "full", includeDiskBytes: true }
+        : { mode: "rail", includeDiskBytes: false, coverLimit: 8 };
+
+    const run = (async () => {
+      let projects: ManagedProjectSummary[];
+      try {
+        const raw = await desktop.listManagedProjects(requestOptions);
+        projects = Array.isArray(raw) ? raw : [];
+      } catch {
+        return;
+      }
+      if (seq !== managedProjectsRefreshSeq) return;
+      liveManagedProjectsLoaded = true;
+      projectState.managedProjects = projects;
+      writeCachedRailProjects(projects);
+      renderRail();
+    })();
+
+    activeManagedProjectsRefresh = run;
+    try {
+      await run;
+    } finally {
+      if (activeManagedProjectsRefresh === run) {
+        activeManagedProjectsRefresh = null;
+      }
+    }
   }
 
   async function runBackgroundV1Bootstrap(snap: StudioProjectSnapshot): Promise<void> {
@@ -1715,6 +1792,10 @@ ${reason}`, 5400);
 
   async function openProjectByPath(projectDir: string): Promise<void> {
     if (shell.isAnyWriteRunning() || projectState.projectSwitching) return;
+    if (!liveManagedProjectsLoaded && activeManagedProjectsRefresh) {
+      await activeManagedProjectsRefresh.catch(() => {});
+      if (shell.isAnyWriteRunning() || projectState.projectSwitching) return;
+    }
     cancelWelcomePreparation();
     closeNewProjectModal();
     projectState.projectSwitching = true;
@@ -1930,8 +2011,10 @@ ${reason}`, 5400);
       dom.welcomeOverlay.classList.remove("hidden");
       dom.welcomeOverlay.scrollTop = 0;
       renderWelcomeRemixGalleryView();
-      void context.settings.refreshOnboardingCapabilities?.();
-      void refreshManagedProjects();
+      if (!context.settings.isAiReady()) {
+        void context.settings.refreshOnboardingCapabilities?.();
+      }
+      void refreshManagedProjects({ mode: "rail" });
       shell.updateStatusChrome();
     };
     dom.btnRailHome.addEventListener("click", () => showWelcomeHome());
@@ -2091,6 +2174,7 @@ ${reason}`, 5400);
     handleNewProjectEnhanceDelta,
     handleNewProjectEnhanceUndo,
     closeProjectsHub,
+    hydrateRailFromCache,
     openNewProjectModal,
     openProjectByPath,
     openProjectsHub,

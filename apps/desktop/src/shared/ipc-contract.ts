@@ -635,6 +635,16 @@ export interface ManagedProjectSummary {
   coverDataUrl?: string | null;
 }
 
+export const ListManagedProjectsRequestSchema = z
+  .object({
+    mode: z.enum(["rail", "full"]).optional(),
+    includeDiskBytes: z.boolean().optional(),
+    coverLimit: z.number().int().min(0).max(64).optional(),
+  })
+  .strict()
+  .optional();
+export type ListManagedProjectsRequest = z.infer<typeof ListManagedProjectsRequestSchema>;
+
 export const CreateManagedProjectRequestSchema = z
   .object({
     name: z.string().trim().min(1).max(80).default("Sunlit Cove"),
@@ -665,6 +675,7 @@ export const RevealProjectInFolderRequestSchema = z
 export const ProbeGodotRequestSchema = z
   .object({
     godotPath: z.string().trim().max(1024).optional(),
+    force: z.boolean().optional(),
   })
   .strict()
   .optional();

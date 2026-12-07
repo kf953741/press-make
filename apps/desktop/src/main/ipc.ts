@@ -160,6 +160,7 @@ import {
   GetGameServicesConfigRequestSchema,
   IPC_CHANNELS,
   ListInstalledPluginsIpcRequestSchema,
+  ListManagedProjectsRequestSchema,
   NotifyTurnFinishedRequestSchema,
   OpenExternalUrlRequestSchema,
   OpenProjectInGodotRequestSchema,
@@ -187,6 +188,7 @@ import {
   resolveDesktopToolSurface,
   type DesktopAiRuntime,
 } from "./ai-runtime.js";
+import { probeAcpAgentForRuntime } from "./ai-runtime/probe-and-diagnostics.js";
 import type { GameServicesBroker, GameServicesProjectGrant } from "./game-services.js";
 import { checkForAppUpdates } from "./release-check.js";
 import {
@@ -564,6 +566,7 @@ export function registerDesktopIpc(params: {
   let enginePluginWriteChain: Promise<void> = Promise.resolve();
   let deployReceiptWriteChain: Promise<void> = Promise.resolve();
   let cachedBlenderProbe: { checkedAt: number; installed: boolean } | null = null;
+  let blenderProbeInFlight: Promise<boolean> | null = null;
   let activePreviewOrigin: string | null = null;
   let activePreviewIsDraft = false;
   const inFlightMutatingTurns = new Set<symbol>();
@@ -2306,11 +2309,19 @@ export function registerDesktopIpc(params: {
     });
   });
 
-  handle(IPC_CHANNELS.listManagedProjects, async (): Promise<ManagedProjectSummary[]> => {
+  handle(IPC_CHANNELS.listManagedProjects, async (_ev, rawReq): Promise<ManagedProjectSummary[]> => {
+    const req = ListManagedProjectsRequestSchema.parse(rawReq);
+    const isRailMode = req?.mode === "rail";
+    const includeDiskBytes = req?.includeDiskBytes ?? !isRailMode;
+    const coverLimit = req?.coverLimit ?? (isRailMode ? 8 : undefined);
     const canonicalRootFs = await getCanonicalManagedRootFs();
     const { projects, validExternalDirs } = await listAllProjects({
       canonicalManagedRoot: canonicalRootFs,
       recentStore,
+      includeDiskBytes,
+      ...(coverLimit !== undefined ? { coverLimit } : {}),
+      persistCoverThumbnails: false,
+      coverThumbCacheDir: path.join(userDataDir, "cover-thumb-cache"),
     });
     for (const dir of validExternalDirs) {
       const canonicalDir = await canonicalize(dir).catch(() => normalizePathKey(dir));
@@ -2576,15 +2587,23 @@ export function registerDesktopIpc(params: {
     if (cachedBlenderProbe && now - cachedBlenderProbe.checkedAt < 60_000) {
       return cachedBlenderProbe.installed;
     }
-    try {
-      const status = await discoverBlenderCli({ signal: AbortSignal.timeout(4_000) });
-      const installed = Boolean(status.found && status.compatible);
-      cachedBlenderProbe = { checkedAt: now, installed };
-      return installed;
-    } catch {
-      cachedBlenderProbe = { checkedAt: now, installed: false };
-      return false;
+    if (blenderProbeInFlight) {
+      return blenderProbeInFlight;
     }
+    blenderProbeInFlight = (async () => {
+      try {
+        const status = await discoverBlenderCli({ signal: AbortSignal.timeout(4_000) });
+        const installed = Boolean(status.found && status.compatible);
+        cachedBlenderProbe = { checkedAt: Date.now(), installed };
+        return installed;
+      } catch {
+        cachedBlenderProbe = { checkedAt: Date.now(), installed: false };
+        return false;
+      } finally {
+        blenderProbeInFlight = null;
+      }
+    })();
+    return blenderProbeInFlight;
   };
 
   handle(IPC_CHANNELS.listEngineCatalog, () => [...STUDIO_ENGINE_CATALOG]);
@@ -2633,7 +2652,10 @@ export function registerDesktopIpc(params: {
       params.aiRuntime ? params.aiRuntime.probeCodex().catch(() => null) : Promise.resolve(null),
       params.aiRuntime ? params.aiRuntime.probeClaudeCode().catch(() => null) : Promise.resolve(null),
       params.aiRuntime && typeof params.aiRuntime.probeAcpAgent === "function"
-        ? params.aiRuntime.probeAcpAgent({ agentId: "antigravity" }).catch(() => null)
+        ? probeAcpAgentForRuntime(params.aiRuntime, {
+            agentId: "antigravity",
+            includeQuotas: false,
+          }).catch(() => null)
         : Promise.resolve(null),
       probeBlenderInstalledCached(),
       params.godotService ? params.godotService.probeStatus().catch(() => null) : Promise.resolve(null),
@@ -2692,7 +2714,10 @@ export function registerDesktopIpc(params: {
     }
     const parsed = ProbeGodotRequestSchema.parse(rawReq);
     const configGeneration = godotConfigGeneration;
-    const status = await params.godotService.probeStatus(parsed?.godotPath);
+    const status = await params.godotService.probeStatus(
+      parsed?.godotPath,
+      parsed?.force ? { force: true } : undefined,
+    );
     if (
       configGeneration === godotConfigGeneration &&
       generation === godotStatusGeneration &&

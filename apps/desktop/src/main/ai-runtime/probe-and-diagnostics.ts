@@ -393,13 +393,33 @@ export async function probeClaudeCodeWithCache(
   return probeCli(deps.getProbeState(), opts?.forceRefresh || Boolean(opts?.binaryPath), probe);
 }
 
+export interface ProbeAcpAgentOptions {
+  agentId?: string;
+  binaryPath?: string;
+  forceRefresh?: boolean;
+  includeQuotas?: boolean;
+}
+
+export function probeAcpAgentForRuntime(
+  runtime: {
+    probeAcpAgent(opts?: {
+      agentId?: string;
+      binaryPath?: string;
+      forceRefresh?: boolean;
+    }): Promise<AcpDiscoveryStatus>;
+  },
+  opts: ProbeAcpAgentOptions,
+): Promise<AcpDiscoveryStatus> {
+  return (runtime.probeAcpAgent as (opts?: ProbeAcpAgentOptions) => Promise<AcpDiscoveryStatus>)(opts);
+}
+
 export async function probeAcpAgentWithCache(
   deps: {
     getSettings: () => Promise<AiSettings>;
     getCachedSettings: () => AiSettings | null;
     acpProbes: Map<string, CliProbeState<AcpDiscoveryStatus>>;
   },
-  opts?: { agentId?: string; binaryPath?: string; forceRefresh?: boolean },
+  opts?: ProbeAcpAgentOptions,
 ): Promise<AcpDiscoveryStatus> {
   const loaded = await deps.getSettings();
   const settings = deps.getCachedSettings() ?? loaded;
@@ -410,12 +430,36 @@ export async function probeAcpAgentWithCache(
   }
   const savedPath = settings.acp?.agents?.[profile.id]?.binaryPath;
   const binaryPath = opts?.binaryPath ?? savedPath;
-  const probe = () => probeAcpAgentStatus(profile, binaryPath ? { binaryPath } : {});
+  const includeQuotas = opts?.includeQuotas;
+  const probe = () =>
+    probeAcpAgentStatus(profile, {
+      ...(binaryPath ? { binaryPath } : {}),
+      ...(includeQuotas !== undefined ? { includeQuotas } : {}),
+    });
   if (binaryPath !== savedPath) return probe();
-  let state = deps.acpProbes.get(profile.id);
+
+  const forceRefresh = Boolean(opts?.forceRefresh || opts?.binaryPath);
+  const fullState = deps.acpProbes.get(profile.id);
+  if (includeQuotas === false) {
+    if (!forceRefresh && fullState?.cached) {
+      return fullState.cached;
+    }
+    if (!forceRefresh && fullState?.pending) {
+      return fullState.pending;
+    }
+    const liteKey = `${profile.id}:no-quotas`;
+    let liteState = deps.acpProbes.get(liteKey);
+    if (!liteState) {
+      liteState = {};
+      deps.acpProbes.set(liteKey, liteState);
+    }
+    return probeCli(liteState, forceRefresh, probe);
+  }
+
+  let state = fullState;
   if (!state) {
     state = {};
     deps.acpProbes.set(profile.id, state);
   }
-  return probeCli(state, opts?.forceRefresh || Boolean(opts?.binaryPath), probe);
+  return probeCli(state, forceRefresh, probe);
 }

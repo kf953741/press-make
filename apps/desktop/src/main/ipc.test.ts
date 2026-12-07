@@ -1740,7 +1740,7 @@ it("wires Wave B IPC channels (verificationTrack, runFullShipVerification, getSh
     compatible: false, signedIn: false, accountEmail: null, models: [], diagnostic: null,
     checkedAt: new Date().toISOString(),
   });
-  vi.spyOn(aiRuntime, "probeAcpAgent").mockResolvedValue({
+  const probeAcpSpy = vi.spyOn(aiRuntime, "probeAcpAgent").mockResolvedValue({
     agentId: "antigravity", displayName: "Antigravity CLI",
     found: false, binaryPath: null, realPath: null, source: "none", version: null,
     compatible: false, signedIn: false, authStatus: "unknown", tierName: null,
@@ -1784,6 +1784,7 @@ it("wires Wave B IPC channels (verificationTrack, runFullShipVerification, getSh
       .toMatchObject({ enabledPlugins: ["godot-4"] });
 
     const caps = await invoke(IPC_CHANNELS.getOnboardingCapabilities) as Record<string, unknown>;
+    expect(probeAcpSpy).toHaveBeenCalledWith({ agentId: "antigravity", includeQuotas: false });
     expect(caps).toMatchObject({
       aiReady: true,
       recommendedEngine: "codex-cli",
@@ -2647,6 +2648,70 @@ it("P0-3: validates model3dRequestSchema referenceImage strictly (allows image-t
     });
   } finally {
     controller.dispose();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+it("supports listManagedProjects fast rail mode vs default full mode over IPC", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "pressmake-ipc-list-projects-"));
+  const managedRoot = path.join(root, "managed");
+  const userDataDir = path.join(root, "userdata");
+  await mkdir(managedRoot, { recursive: true });
+  await mkdir(userDataDir, { recursive: true });
+  getAppPathMock.mockImplementation((name: string) => (name === "userData" ? userDataDir : root));
+
+  const coverPng = encodePngRgba({ width: 8, height: 8, rgba: new Uint8Array(8 * 8 * 4).fill(160) });
+  for (let i = 0; i < 10; i++) {
+    const dir = path.join(managedRoot, `proj-${i}`);
+    await mkdir(path.join(dir, ".pressmake"), { recursive: true });
+    await writeFile(
+      path.join(dir, ".pressmake", "project.json"),
+      JSON.stringify({
+        projectId: `proj-${i}`,
+        name: `Proj ${i}`,
+        engineId: "phaser-2d",
+        skeletonId: "blank",
+        updatedAt: `2026-12-${String(10 + i).padStart(2, "0")}T00:00:00.000Z`,
+      }),
+    );
+    await writeFile(path.join(dir, ".pressmake", "cover.png"), coverPng);
+  }
+
+  const frame = { url: WORKBENCH_ORIGIN + "/index.html" };
+  const sender = { mainFrame: frame, isDestroyed: () => false };
+  const invoke = (channel: string, args?: unknown) =>
+    handlers.get(channel)!({ sender, senderFrame: frame }, args);
+
+  const controller = registerDesktopIpc({
+    mainWindow: { isDestroyed: () => false, webContents: sender } as unknown as BrowserWindow,
+    worker: { call: vi.fn(async () => ({})), onEvent: () => () => {} } as unknown as StudioWorkerBridge,
+    secretStore: new InMemorySecretStore(),
+    managedProjectsRoot: managedRoot,
+    isPackaged: false,
+  });
+
+  try {
+    const rail = (await invoke(IPC_CHANNELS.listManagedProjects, { mode: "rail" })) as Array<{
+      projectId: string;
+      diskBytes?: number;
+      coverDataUrl?: string | null;
+    }>;
+    expect(rail).toHaveLength(10);
+    expect(rail.every((p) => p.diskBytes === undefined)).toBe(true);
+    expect(rail.slice(0, 8).every((p) => typeof p.coverDataUrl === "string")).toBe(true);
+    expect(rail.slice(8).every((p) => p.coverDataUrl === null)).toBe(true);
+
+    const full = (await invoke(IPC_CHANNELS.listManagedProjects)) as Array<{
+      projectId: string;
+      diskBytes?: number;
+      coverDataUrl?: string | null;
+    }>;
+    expect(full).toHaveLength(10);
+    expect(full.every((p) => typeof p.diskBytes === "number" && p.diskBytes > 0)).toBe(true);
+    expect(full.every((p) => typeof p.coverDataUrl === "string")).toBe(true);
+  } finally {
+    controller.dispose();
+    getAppPathMock.mockReset();
     await rm(root, { recursive: true, force: true });
   }
 });

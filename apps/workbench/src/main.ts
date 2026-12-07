@@ -12,6 +12,7 @@ import { createExportPopover } from "./exports.js";
 import { MODEL_SWITCHER_DISMISS_EVENT } from "./model-switcher/index.js";
 import { createPreviewStage, formatQrSvgDataUrl } from "./preview-stage.js";
 import { createProjectsWorkspace } from "./projects-workspace.js";
+import { runWorkbenchStartupHydration } from "./rail-projects-cache.js";
 import { createSettingsModal, type LegacySettingsModalTarget } from "./settings-modal.js";
 import { CreatorSessionClient } from "./session/creator-session-client.js";
 import { StageObjectInspectorPanel } from "./session/object-inspector.js";
@@ -1108,9 +1109,19 @@ function startWorkbench(): void {
           return "dark";
         }
       })();
-      await applyTheme(savedTheme).catch(() => {});
 
-      const info = await desktop.getDesktopInfo().catch(() => null);
+      const { desktopInfo: info, engineCatalog } = await runWorkbenchStartupHydration({
+        hydrateRailFromCache: () => projects.hydrateRailFromCache(),
+        applyTheme: () => applyTheme(savedTheme),
+        getDesktopInfo: () => desktop.getDesktopInfo(),
+        refreshAiConfiguration: () => settings.refreshAiConfiguration(),
+        isAiReady: () => settings.isAiReady(),
+        refreshOnboardingCapabilities: () => settings.refreshOnboardingCapabilities(),
+        refreshEnginePlugins: () => settings.refreshEnginePlugins(),
+        listEngineCatalog: () => desktop.listEngineCatalog(),
+        refreshManagedProjects: (opts) => projects.refreshManagedProjects(opts),
+      });
+
       shellState.desktopInfo = info;
       if (info) {
         dom.appWindow.setAttribute("data-platform", info.platform);
@@ -1122,20 +1133,13 @@ function startWorkbench(): void {
         dom.bridgePopBody.textContent = `Electron ${info.electronVersion} · Node ${info.nodeVersion} · 游戏运行在离线安全沙箱，API Key 仅存本机系统保险箱。`;
       }
 
-      await Promise.all([
-        settings.refreshAiConfiguration(),
-        settings.refreshEnginePlugins(),
-        settings.refreshOnboardingCapabilities(),
-      ]);
-      projectState.engineCatalog = await desktop.listEngineCatalog().catch(() => []);
-      projects.updateWelcomeTemplateCount();
-      projects.renderWelcomeRemixGallery();
-      await projects.refreshManagedProjects();
+      projectState.engineCatalog = engineCatalog;
       const existing = await projects.refreshSnapshot();
       settings.syncGodotPluginVisibility();
       projects.updateWelcomeTemplateCount();
       projects.renderWelcomeRemixGallery();
       if (existing) {
+        projects.renderRail();
         preview.applyStageAspectForSkeleton(existing.project.skeletonId);
         await stream.refreshChatHistory(existing);
         tuning.syncDraftFromSnapshot();

@@ -2525,16 +2525,11 @@ async function bootstrapDesktopApp(): Promise<void> {
     }),
   });
   const savedGodotPath = await godotService.getSavedGodotPath();
-  const initialGodotStatus = IS_SMOKE_TEST || IS_GPU_PROBE_SMOKE
-    ? null
-    : await godotService.probeStatus().catch(() => null);
-  const resolvedGodotPath = initialGodotStatus?.executablePath || savedGodotPath || undefined;
   const effectiveEnginesOptions = {
     ...paths.enginesOptions,
     godot: {
       ...paths.enginesOptions.godot,
-      ...(resolvedGodotPath ? { godotPath: resolvedGodotPath } : {}),
-      ...(initialGodotStatus?.templatesFolder ? { templatesFolder: initialGodotStatus.templatesFolder } : {}),
+      ...(savedGodotPath ? { godotPath: savedGodotPath } : {}),
     },
   };
   const playtest = new ElectronPlaytestRunner({ forceCanvas2d: FORCE_CANVAS2D });
@@ -2618,6 +2613,26 @@ async function bootstrapDesktopApp(): Promise<void> {
   });
 
   await win.loadURL(`${WORKBENCH_ORIGIN}/index.html`);
+
+  if (!IS_SMOKE_TEST && !IS_GPU_PROBE_SMOKE) {
+    // Run Godot environment probe asynchronously after window load so startup is never blocked.
+    void godotService
+      .probeStatus()
+      .then(async (status) => {
+        if (win.isDestroyed()) return;
+        const currentSaved = await godotService.getSavedGodotPath();
+        if (currentSaved !== savedGodotPath) return;
+        if (status.found && status.executablePath) {
+          await worker
+            .call("setGodotPath", {
+              godotPath: status.executablePath,
+              ...(status.templatesFolder ? { templatesFolder: status.templatesFolder } : {}),
+            })
+            .catch(() => {});
+        }
+      })
+      .catch(() => {});
+  }
 
   if (!IS_SMOKE_TEST && !IS_GPU_PROBE_SMOKE) {
     try {

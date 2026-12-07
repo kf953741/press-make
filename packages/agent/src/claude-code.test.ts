@@ -171,6 +171,29 @@ describe("claude-code — discovery, streaming session, resume, attachments, pla
     expect(shellStatus.signedIn).toBe(true);
     expect(shellStatus.accountEmail).toBe("indie@studio.dev");
 
+    // Direct PATH hit skips spawning the login shell (`zsh -lc 'command -v claude'`) completely.
+    const pathBin = "/opt/homebrew/bin/claude";
+    const execPathHit = vi.fn<ClaudeExecFileFn>(async (file, args) => {
+      if (file === pathBin && args[0] === "--version") {
+        return { stdout: "2.1.25 (Claude Code)\n", stderr: "" };
+      }
+      if (file === pathBin && args.join(" ") === "auth status --json") {
+        return { stdout: JSON.stringify({ loggedIn: true, email: "fast@studio.dev" }), stderr: "" };
+      }
+      throw new Error(`unexpected exec (login shell should have been skipped): ${file} ${args.join(" ")}`);
+    });
+    const pathStatus = await probeClaudeCodeStatus({
+      platform: "darwin",
+      env: { HOME: "/Users/tester", PATH: "/opt/homebrew/bin:/usr/bin", SHELL: "/bin/zsh" },
+      isExecutableImpl: async (p) => p === pathBin,
+      realpathImpl: async (p) => p,
+      execFileImpl: execPathHit,
+    });
+    expect(pathStatus.found).toBe(true);
+    expect(pathStatus.source).toBe("path");
+    expect(pathStatus.signedIn).toBe(true);
+    expect(execPathHit.mock.calls.some(([file]) => file === "/bin/zsh" || file === "/bin/sh")).toBe(false);
+
     // Clean degradation when binary is missing
     const missing = await probeClaudeCodeStatus({
       platform: "darwin",

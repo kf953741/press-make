@@ -240,6 +240,12 @@ export interface ManagedProjectSummary {
   coverDataUrl?: string | null;
 }
 
+export interface ListManagedProjectsOptions {
+  mode?: "rail" | "full";
+  includeDiskBytes?: boolean;
+  coverLimit?: number;
+}
+
 export interface CasStorageUsage {
   totalBytes: number;
   blobsBytes: number;
@@ -1421,7 +1427,7 @@ export interface PressMakeDesktopBridge extends Partial<PressMakeCloudDesktopBri
     turnResult?: TurnExecutionResult;
     snapshot?: StudioProjectSnapshot;
   }>;
-  listManagedProjects(): Promise<ManagedProjectSummary[]>;
+  listManagedProjects(req?: ListManagedProjectsOptions): Promise<ManagedProjectSummary[]>;
   renameProject(req: {
     projectId: string;
     projectSessionId: string;
@@ -1444,7 +1450,7 @@ export interface PressMakeDesktopBridge extends Partial<PressMakeCloudDesktopBri
     keepRecentArtifacts?: number;
   }): Promise<CasPruneResult>;
   listEngineCatalog(): Promise<StudioEngineCatalogItem[]>;
-  probeGodotStatus(req?: { godotPath?: string }): Promise<GodotEnvironmentStatus>;
+  probeGodotStatus(req?: { godotPath?: string; force?: boolean }): Promise<GodotEnvironmentStatus>;
   saveGodotPath(req: { godotPath: string }): Promise<GodotEnvironmentStatus>;
   pickGodotExecutable(): Promise<{ canceled: true } | { canceled: false; path: string }>;
   installGodotWebTemplates(req?: { godotPath?: string }): Promise<GodotTemplateInstallStatus>;

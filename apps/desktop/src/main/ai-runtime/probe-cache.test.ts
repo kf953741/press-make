@@ -1,15 +1,17 @@
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { probeClaudeCodeStatus, probeCodexStatus } from "@pressmake/agent";
-import type { AiSettings } from "@pressmake/protocol";
+import { probeAcpAgentStatus, probeClaudeCodeStatus, probeCodexStatus } from "@pressmake/agent";
+import type { AcpDiscoveryStatus, AiSettings } from "@pressmake/protocol";
 import { InMemorySecretStore } from "@pressmake/studio-host/main";
 import { expect, it, vi } from "vitest";
 import { DesktopAiRuntime } from "../ai-runtime.js";
+import { probeAcpAgentForRuntime } from "./probe-and-diagnostics.js";
 
 vi.mock("electron", () => ({ app: { getPath: () => os.tmpdir() } }));
 vi.mock("@pressmake/agent", async (importOriginal) => ({
   ...await importOriginal<typeof import("@pressmake/agent")>(),
+  probeAcpAgentStatus: vi.fn(),
   probeClaudeCodeStatus: vi.fn(),
   probeCodexStatus: vi.fn(),
 }));
@@ -61,6 +63,76 @@ it.each([
     }
   } finally {
     probeMock.mockReset();
+    await runtime.disposeAll();
+    await rm(tempDir, { recursive: true, force: true });
+  }
+});
+
+it("passes includeQuotas: false through probeAcpAgentForRuntime without poisoning the full-quota cache and reuses full cache when present", async () => {
+  const tempDir = await mkdtemp(path.join(os.tmpdir(), "pressmake-acp-quota-cache-"));
+  const runtime = new DesktopAiRuntime(new InMemorySecretStore(), {
+    settingsFilePath: path.join(tempDir, "ai-settings.json"),
+  });
+  const baseStatus: AcpDiscoveryStatus = {
+    agentId: "antigravity",
+    displayName: "Antigravity CLI",
+    found: true,
+    binaryPath: "/opt/homebrew/bin/agy",
+    realPath: "/opt/homebrew/bin/agy",
+    source: "path",
+    version: "1.5.0",
+    compatible: true,
+    signedIn: true,
+    authStatus: "signed-in",
+    tierName: "pro",
+    supportsHttpMcp: true,
+    supportsFork: true,
+    supportsImages: true,
+    models: [],
+    modes: [],
+    diagnostic: null,
+    checkedAt: new Date().toISOString(),
+  };
+  const withQuotas: AcpDiscoveryStatus = {
+    ...baseStatus,
+    quotas: [{ label: "Gemini", remainingPercent: 85 }],
+  };
+  const acpMock = vi.mocked(probeAcpAgentStatus);
+  acpMock.mockResolvedValueOnce(baseStatus).mockResolvedValueOnce(withQuotas);
+
+  try {
+    // 1. Onboarding probe passes includeQuotas: false and caches in the lightweight bucket.
+    const lite1 = await probeAcpAgentForRuntime(runtime, { agentId: "antigravity", includeQuotas: false });
+    const lite2 = await probeAcpAgentForRuntime(runtime, { agentId: "antigravity", includeQuotas: false });
+    expect(lite1.quotas).toBeUndefined();
+    expect(lite2.quotas).toBeUndefined();
+    expect(acpMock).toHaveBeenCalledTimes(1);
+    expect(acpMock).toHaveBeenLastCalledWith(
+      expect.objectContaining({ id: "antigravity" }),
+      { includeQuotas: false },
+    );
+
+    // 2. Subsequent full probe for Settings Modal is NOT poisoned by the quota-less entry!
+    const full = await runtime.probeAcpAgent({ agentId: "antigravity" });
+    expect(full.quotas).toEqual([{ label: "Gemini", remainingPercent: 85 }]);
+    expect(acpMock).toHaveBeenCalledTimes(2);
+    expect(acpMock).toHaveBeenLastCalledWith(expect.objectContaining({ id: "antigravity" }), {});
+
+    // 3. Once full cache exists, subsequent includeQuotas: false calls reuse the full cache directly.
+    const liteAfterFull = await probeAcpAgentForRuntime(runtime, {
+      agentId: "antigravity",
+      includeQuotas: false,
+    });
+    expect(liteAfterFull.quotas).toEqual([{ label: "Gemini", remainingPercent: 85 }]);
+    expect(acpMock).toHaveBeenCalledTimes(2);
+
+    // 4. saveSettings invalidates both full and quota-less buckets.
+    acpMock.mockResolvedValueOnce(baseStatus);
+    await runtime.saveSettings({ activeEngine: "acp-cli" });
+    await probeAcpAgentForRuntime(runtime, { agentId: "antigravity", includeQuotas: false });
+    expect(acpMock).toHaveBeenCalledTimes(3);
+  } finally {
+    acpMock.mockReset();
     await runtime.disposeAll();
     await rm(tempDir, { recursive: true, force: true });
   }

@@ -1,0 +1,355 @@
+import { mkdir, mkdtemp, readdir, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { LocalLedger, encodePngRgba } from "@pressmake/core";
+import { RecentProjectsCache } from "./recent-projects-cache.js";
+import {
+  RecentProjectsStore,
+  listAllProjects,
+  resolveProjectCoverDataUrl,
+} from "./recent-projects.js";
+
+function makeSolidPng(width: number, height: number, r: number, g: number, b: number): Buffer {
+  const rgba = new Uint8Array(width * height * 4);
+  for (let i = 0; i < width * height; i++) {
+    rgba[i * 4] = r;
+    rgba[i * 4 + 1] = g;
+    rgba[i * 4 + 2] = b;
+    rgba[i * 4 + 3] = 255;
+  }
+  return encodePngRgba({ width, height, rgba });
+}
+
+/** Deterministic high-entropy RGBA PNG whose compressed byte length exceeds 190 KiB. */
+function makeOversizedPng(width: number, height: number, seed: number): Buffer {
+  const rgba = new Uint8Array(width * height * 4);
+  let x = seed >>> 0;
+  for (let i = 0; i < width * height; i++) {
+    x = (Math.imul(x, 1664525) + 1013904223) >>> 0;
+    rgba[i * 4] = x & 0xff;
+    rgba[i * 4 + 1] = (x >>> 8) & 0xff;
+    rgba[i * 4 + 2] = (x >>> 16) & 0xff;
+    rgba[i * 4 + 3] = 255;
+  }
+  return encodePngRgba({ width, height, rgba });
+}
+
+async function createManagedFixtureProject(
+  parentDir: string,
+  slug: string,
+  opts: {
+    projectId: string;
+    name: string;
+    updatedAt: string;
+    skeletonId?: string;
+    coverBuffer?: Buffer;
+    extraAssetBytes?: number;
+  },
+): Promise<string> {
+  const projectDir = path.join(parentDir, slug);
+  const metaDir = path.join(projectDir, ".pressmake");
+  await mkdir(metaDir, { recursive: true });
+  await writeFile(
+    path.join(metaDir, "project.json"),
+    JSON.stringify({
+      projectId: opts.projectId,
+      name: opts.name,
+      engineId: "phaser-2d",
+      skeletonId: opts.skeletonId ?? "blank",
+      updatedAt: opts.updatedAt,
+    }),
+  );
+  if (opts.coverBuffer) {
+    await writeFile(path.join(metaDir, "cover.png"), opts.coverBuffer);
+  }
+  if (opts.extraAssetBytes) {
+    await mkdir(path.join(projectDir, "assets"), { recursive: true });
+    await writeFile(path.join(projectDir, "assets", "blob.bin"), Buffer.alloc(opts.extraAssetBytes, 7));
+  }
+  return projectDir;
+}
+
+describe("recent-projects-cache — fast rail mode, thumbnail/ledger caches, & symlink safety", () => {
+  let root: string;
+  let managedRoot: string;
+  let thumbCacheDir: string;
+  let mediaDir: string;
+
+  beforeEach(async () => {
+    root = await mkdtemp(path.join(os.tmpdir(), "pressmake-recent-cache-"));
+    managedRoot = path.join(root, "managed");
+    thumbCacheDir = path.join(root, "userData", "cover-thumb-cache");
+    mediaDir = path.join(root, "media");
+    await mkdir(managedRoot, { recursive: true });
+    await mkdir(mediaDir, { recursive: true });
+  });
+
+  afterEach(async () => {
+    await rm(root, { recursive: true, force: true });
+  });
+
+  it("supports fast rail mode (skips diskBytes, limits covers to top N after recency sort) and full mode (exact diskBytes + all covers) without writing into project dirs", async () => {
+    const templateCover = makeSolidPng(320, 180, 40, 140, 220);
+    await writeFile(path.join(mediaDir, "tpl-sunlit-cove.png"), templateCover);
+
+    const projectDirs: string[] = [];
+    for (let i = 0; i < 12; i++) {
+      const day = String(10 + i).padStart(2, "0");
+      const dir = await createManagedFixtureProject(managedRoot, `proj-${i}`, {
+        projectId: `proj-${i}`,
+        name: `Game ${i}`,
+        updatedAt: `2026-11-${day}T12:00:00.000Z`,
+        skeletonId: "sunlit-cove",
+        coverBuffer: i % 2 === 0 ? makeSolidPng(32, 32, i * 20, 100, 180) : undefined,
+        extraAssetBytes: 4096,
+      });
+      projectDirs.push(dir);
+    }
+
+    const cache = new RecentProjectsCache();
+    const recentStore = new RecentProjectsStore(path.join(root, "recent.json"));
+
+    // 1. Fast rail mode: omit diskBytes, resolve covers ONLY for top 4 most-recent projects.
+    const rail = await listAllProjects({
+      canonicalManagedRoot: managedRoot,
+      recentStore,
+      templateMediaDirs: [mediaDir],
+      includeDiskBytes: false,
+      coverLimit: 4,
+      coverThumbCacheDir: thumbCacheDir,
+      cache,
+    });
+    expect(rail.projects).toHaveLength(12);
+    // Most recent first (proj-11 down to proj-0)
+    expect(rail.projects[0]?.projectId).toBe("proj-11");
+    expect(rail.projects[11]?.projectId).toBe("proj-0");
+    for (let i = 0; i < 12; i++) {
+      expect(rail.projects[i]?.diskBytes).toBeUndefined();
+      if (i < 4) {
+        expect(rail.projects[i]?.coverDataUrl).toMatch(/^data:image\/png;base64,/);
+      } else {
+        expect(rail.projects[i]?.coverDataUrl).toBeNull();
+      }
+    }
+
+    // Listing MUST NEVER write .pressmake/cover.* into user project directories.
+    const oddMetaFiles = await readdir(path.join(projectDirs[11]!, ".pressmake"));
+    expect(oddMetaFiles).toEqual(["project.json"]);
+
+    // 2. Full mode (default): computes diskBytes and resolves covers for all 12 projects.
+    const full = await listAllProjects({
+      canonicalManagedRoot: managedRoot,
+      recentStore,
+      templateMediaDirs: [mediaDir],
+      coverThumbCacheDir: thumbCacheDir,
+      cache,
+    });
+    expect(full.projects).toHaveLength(12);
+    for (const proj of full.projects) {
+      expect(proj.diskBytes).toBeGreaterThanOrEqual(4096);
+      expect(proj.coverDataUrl).toMatch(/^data:image\/png;base64,/);
+    }
+  });
+
+  it("caches oversized resized thumbnails in memory & userData disk cache, invalidates on mtime change, prunes bounded disk cache, and degrades gracefully on unwritable cache dir", async () => {
+    const projectDir = path.join(managedRoot, "oversized-cover");
+    const metaDir = path.join(projectDir, ".pressmake");
+    await mkdir(metaDir, { recursive: true });
+    const bigPngA = makeOversizedPng(360, 320, 42);
+    expect(bigPngA.byteLength).toBeGreaterThan(190 * 1024);
+    const coverPath = path.join(metaDir, "cover.png");
+    await writeFile(coverPath, bigPngA);
+
+    const cache1 = new RecentProjectsCache({ maxDiskFiles: 2 });
+    const writeSpy1 = vi.spyOn(cache1, "writeDiskThumbnail");
+    const url1 = await resolveProjectCoverDataUrl(projectDir, {
+      persistThumbnail: false,
+      coverThumbCacheDir: thumbCacheDir,
+      cache: cache1,
+    });
+    expect(url1).toMatch(/^data:image\/png;base64,/);
+    expect(writeSpy1).toHaveBeenCalledTimes(1);
+    expect(cache1.coverMemorySize).toBe(1);
+
+    const cachedFilesAfter1 = (await readdir(thumbCacheDir)).filter((f) => f.endsWith(".png"));
+    expect(cachedFilesAfter1).toHaveLength(1);
+
+    // 2nd call on same cache instance hits memory cache without disk read/write.
+    const readDiskSpy1 = vi.spyOn(cache1, "readDiskThumbnail");
+    const url2 = await resolveProjectCoverDataUrl(projectDir, {
+      persistThumbnail: false,
+      coverThumbCacheDir: thumbCacheDir,
+      cache: cache1,
+    });
+    expect(url2).toBe(url1);
+    expect(readDiskSpy1).not.toHaveBeenCalled();
+
+    // 3rd call with a FRESH cache instance (simulated app restart) hits disk thumbnail cache without re-encoding!
+    const cache2 = new RecentProjectsCache({ maxDiskFiles: 2 });
+    const readDiskSpy2 = vi.spyOn(cache2, "readDiskThumbnail");
+    const writeSpy2 = vi.spyOn(cache2, "writeDiskThumbnail");
+    const url3 = await resolveProjectCoverDataUrl(projectDir, {
+      persistThumbnail: false,
+      coverThumbCacheDir: thumbCacheDir,
+      cache: cache2,
+    });
+    expect(url3).toBe(url1);
+    expect(readDiskSpy2).toHaveBeenCalledTimes(1);
+    expect(writeSpy2).not.toHaveBeenCalled();
+
+    // Modify source cover & bump mtime -> invalidates both memory and disk caches.
+    const bigPngB = makeOversizedPng(360, 320, 9999);
+    await writeFile(coverPath, bigPngB);
+    const future = new Date(Date.now() + 10_000);
+    await utimes(coverPath, future, future);
+
+    const url4 = await resolveProjectCoverDataUrl(projectDir, {
+      persistThumbnail: false,
+      coverThumbCacheDir: thumbCacheDir,
+      cache: cache2,
+    });
+    expect(url4).toMatch(/^data:image\/png;base64,/);
+    expect(url4).not.toBe(url1);
+    expect(writeSpy2).toHaveBeenCalledTimes(1);
+
+    // Write a 3rd oversized thumbnail with maxDiskFiles: 2 -> oldest cached .png is pruned!
+    const bigPngC = makeOversizedPng(360, 320, 77777);
+    await writeFile(coverPath, bigPngC);
+    const future2 = new Date(Date.now() + 20_000);
+    await utimes(coverPath, future2, future2);
+    await resolveProjectCoverDataUrl(projectDir, {
+      persistThumbnail: false,
+      coverThumbCacheDir: thumbCacheDir,
+      cache: cache2,
+    });
+    const cachedFilesAfterPrune = (await readdir(thumbCacheDir)).filter((f) => f.endsWith(".png"));
+    expect(cachedFilesAfterPrune.length).toBeLessThanOrEqual(2);
+
+    // Unwritable disk cache path (points to an existing file) degrades cleanly to memory-only.
+    const blockedCachePath = path.join(root, "not-a-dir");
+    await writeFile(blockedCachePath, "blocker", "utf8");
+    const cache3 = new RecentProjectsCache();
+    const urlDegraded = await resolveProjectCoverDataUrl(projectDir, {
+      persistThumbnail: false,
+      coverThumbCacheDir: blockedCachePath,
+      cache: cache3,
+    });
+    expect(urlDegraded).toMatch(/^data:image\/png;base64,/);
+    expect((await stat(blockedCachePath)).isFile()).toBe(true);
+  });
+
+  it("caches SQLite ledger quick stats by ledger/WAL mtime+size and immediately invalidates on live writes", async () => {
+    const projectDir = await createManagedFixtureProject(managedRoot, "ledger-proj", {
+      projectId: "proj-ledger-cache",
+      name: "Fallback Name",
+      updatedAt: "2026-11-01T00:00:00.000Z",
+    });
+    const ledgerPath = path.join(projectDir, ".pressmake", "ledger.sqlite");
+    const db = new LocalLedger(ledgerPath);
+    db.createProject({
+      projectId: "proj-ledger-cache",
+      name: "Ledger Name V1",
+      engineId: "phaser-2d",
+      skeletonId: "blank",
+      servingProfile: "standard-static",
+      createdAt: "2026-11-02T00:00:00.000Z",
+    });
+    db.close();
+
+    const cache = new RecentProjectsCache();
+    const readFresh = vi.fn(() => ({ name: "Read1", previewRev: 1, revisionCount: 1 }));
+    const first = await cache.readLedgerStatsCached(ledgerPath, "proj-ledger-cache", readFresh);
+    const second = await cache.readLedgerStatsCached(ledgerPath, "proj-ledger-cache", readFresh);
+    expect(first).toEqual({ name: "Read1", previewRev: 1, revisionCount: 1 });
+    expect(second).toEqual({ name: "Read1", previewRev: 1, revisionCount: 1 });
+    expect(readFresh).toHaveBeenCalledTimes(1);
+
+    // Updating the WAL file invalidates cache immediately even if main ledger file didn't checkpoint yet!
+    const walPath = `${ledgerPath}-wal`;
+    await writeFile(walPath, Buffer.from("wal-frame-1"));
+    readFresh.mockReturnValueOnce({ name: "Read2", previewRev: 2, revisionCount: 2 });
+    const third = await cache.readLedgerStatsCached(ledgerPath, "proj-ledger-cache", readFresh);
+    expect(third).toEqual({ name: "Read2", previewRev: 2, revisionCount: 2 });
+    expect(readFresh).toHaveBeenCalledTimes(2);
+
+    // Updating ledger.sqlite directly also invalidates cache!
+    const db2 = new LocalLedger(ledgerPath);
+    db2.renameProject("proj-ledger-cache", "Ledger Name V2", "2026-11-05T00:00:00.000Z");
+    db2.close();
+    const listed = await listAllProjects({
+      canonicalManagedRoot: managedRoot,
+      recentStore: new RecentProjectsStore(path.join(root, "recent.json")),
+      includeDiskBytes: false,
+      coverLimit: 0,
+      cache: new RecentProjectsCache(),
+    });
+    expect(listed.projects[0]?.name).toBe("Ledger Name V2");
+  });
+
+  it("rejects symlinked covers with single-readdir discovery and scans external recents concurrently in deterministic order", async () => {
+    const outsideSecret = path.join(root, "secret.png");
+    await writeFile(outsideSecret, makeSolidPng(32, 32, 255, 0, 0));
+
+    const symlinkProj = await createManagedFixtureProject(managedRoot, "symlink-proj", {
+      projectId: "proj-sym",
+      name: "Symlink Test",
+      updatedAt: "2026-12-05T00:00:00.000Z",
+    });
+    await mkdir(path.join(symlinkProj, "assets"), { recursive: true });
+    await symlink(outsideSecret, path.join(symlinkProj, ".pressmake", "cover.png"));
+    await symlink(outsideSecret, path.join(symlinkProj, "assets", "cover.png"));
+
+    const safeCover = makeSolidPng(32, 32, 20, 200, 90);
+    await writeFile(path.join(symlinkProj, "assets", "poster.png"), safeCover);
+    const resolved = await resolveProjectCoverDataUrl(symlinkProj, {
+      persistThumbnail: false,
+      templateMediaDirs: [mediaDir],
+    });
+    expect(resolved).toBe(`data:image/png;base64,${safeCover.toString("base64")}`);
+
+    // External recent projects (valid + missing) scanned with bounded concurrency.
+    const extRoot = path.join(root, "external");
+    await mkdir(extRoot, { recursive: true });
+    const recentStore = new RecentProjectsStore(path.join(root, "recent-ext.json"));
+    const extDirs: string[] = [];
+    for (let i = 0; i < 8; i++) {
+      const dir = await createManagedFixtureProject(extRoot, `ext-${i}`, {
+        projectId: `ext-${i}`,
+        name: `External ${i}`,
+        updatedAt: `2026-12-0${(i % 8) + 1}T01:00:00.000Z`,
+        coverBuffer: makeSolidPng(24, 24, 50 + i * 20, 120, 210),
+      });
+      extDirs.push(dir);
+      await recentStore.record({
+        workspaceDir: dir,
+        projectId: `ext-${i}`,
+        name: `External ${i}`,
+        engineId: "phaser-2d",
+        skeletonId: "blank",
+        updatedAt: `2026-12-0${(i % 8) + 1}T01:00:00.000Z`,
+      });
+    }
+    await recentStore.record({
+      workspaceDir: path.join(extRoot, "deleted-ext"),
+      projectId: "ext-missing",
+      name: "Deleted External",
+      engineId: "three-3d",
+      skeletonId: "blank",
+      updatedAt: "2026-12-09T00:00:00.000Z",
+    });
+
+    const listed = await listAllProjects({
+      canonicalManagedRoot: managedRoot,
+      recentStore,
+      includeDiskBytes: false,
+      coverLimit: 3,
+      cache: new RecentProjectsCache(),
+    });
+    expect(listed.validExternalDirs).toHaveLength(8);
+    expect(listed.projects.find((p) => p.projectId === "ext-missing")?.missing).toBe(true);
+    // Missing project is #1 by updatedAt, so top 3 NON-missing projects should still receive covers!
+    const nonMissingWithCover = listed.projects.filter((p) => !p.missing && p.coverDataUrl !== null);
+    expect(nonMissingWithCover).toHaveLength(3);
+  });
+});

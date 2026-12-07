@@ -18,6 +18,16 @@ import {
 } from "@pressmake/core";
 import type { ManagedProjectSummary } from "../shared/ipc-contract.js";
 import { PROJECT_COVER_EXTENSIONS, writeProjectCoverFile } from "./project-cover-files.js";
+import {
+  listRegularFilesInVerifiedDir,
+  resolveExistingFilename,
+  sharedRecentProjectsCache,
+  type CachedCoverEntry,
+  type CoverFileStat,
+  type DirectoryRegularFiles,
+  type LedgerQuickStats,
+  type RecentProjectsCache,
+} from "./recent-projects-cache.js";
 
 export const KNOWN_TEMPLATE_COVER_FILES: Readonly<Record<string, string>> = {
   "sunlit-cove": "tpl-sunlit-cove.png",
@@ -47,9 +57,40 @@ const PERSISTED_COVER_FILENAMES = [
 
 interface CoverCandidate {
   extension: ProbedImageInfo["extension"];
-  buffer: Buffer;
+  buffer?: Buffer;
   dataUrl: string;
   width: number;
+}
+
+interface ReadSafeImageOptions {
+  bundledInAsar?: boolean;
+  cache?: RecentProjectsCache;
+  coverThumbCacheDir?: string;
+  needBuffer?: boolean;
+}
+
+function decodeDataUrlBuffer(dataUrl: string): Buffer {
+  const comma = dataUrl.indexOf(",");
+  return Buffer.from(comma >= 0 ? dataUrl.slice(comma + 1) : "", "base64");
+}
+
+async function runWithConcurrency<T, R>(
+  items: readonly T[],
+  concurrency: number,
+  worker: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  if (items.length === 0) return [];
+  const results = new Array<R>(items.length);
+  let nextIdx = 0;
+  await Promise.all(
+    Array.from({ length: Math.min(concurrency, items.length) }, async () => {
+      while (nextIdx < items.length) {
+        const idx = nextIdx++;
+        results[idx] = await worker(items[idx]!, idx);
+      }
+    }),
+  );
+  return results;
 }
 
 const THIS_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -204,7 +245,7 @@ async function measureDedupDirBytes(rootDir: string, maxFiles = 2500): Promise<n
 function readLedgerQuickStats(
   ledgerPath: string,
   projectId: string,
-): { name?: string; previewRev: number | null; revisionCount: number; updatedAt?: string } {
+): LedgerQuickStats {
   let db: DatabaseSync | null = null;
   try {
     db = new DatabaseSync(ledgerPath, { readOnly: true });
@@ -265,42 +306,120 @@ async function tryEncodeCoverThumbnail(buf: Buffer, meta: ProbedImageInfo): Prom
   return meta.extension === ".png" ? tryResizeCoverWithElectron(buf) : null;
 }
 
-async function readSafeImageCandidate(file: string, bundledInAsar = false): Promise<CoverCandidate | null> {
+async function statSafeCoverFile(
+  file: string,
+  maxBytes: number,
+  bundledInAsar = false,
+): Promise<CoverFileStat | null> {
   try {
+    const preSt = await lstat(file, { bigint: true });
+    if (preSt.isSymbolicLink() || !preSt.isFile() || preSt.size <= 0n || preSt.size > BigInt(maxBytes)) {
+      return null;
+    }
+    await assertNoSymlinkPath(file, { leaf: "file" });
+    const st = await lstat(file, { bigint: true });
+    if (st.isSymbolicLink() || !st.isFile() || st.size <= 0n || st.size > BigInt(maxBytes)) {
+      return null;
+    }
+    const canonicalPath = bundledInAsar
+      ? path.resolve(file)
+      : await realpath(file).catch(() => path.resolve(file));
+    return {
+      canonicalPath,
+      mtimeKey: st.mtimeNs.toString(),
+      size: Number(st.size),
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function readSafeImageCandidate(
+  file: string,
+  options: ReadSafeImageOptions = {},
+): Promise<CoverCandidate | null> {
+  const bundledInAsar = options.bundledInAsar === true;
+  const cache = options.cache ?? sharedRecentProjectsCache;
+  try {
+    const fileStat = await statSafeCoverFile(file, MAX_IMAGE_BYTES, bundledInAsar);
+    if (!fileStat) return null;
+
+    const memHit = cache.getMemoryCover(fileStat, bundledInAsar);
+    if (memHit) {
+      return {
+        ...memHit,
+        ...(options.needBuffer ? { buffer: decodeDataUrlBuffer(memHit.dataUrl) } : {}),
+      };
+    }
+
+    if (!bundledInAsar && options.coverThumbCacheDir && fileStat.size > MAX_PERSISTED_PNG_BYTES) {
+      const diskHit = await cache.readDiskThumbnail(
+        options.coverThumbCacheDir,
+        fileStat,
+        MAX_PERSISTED_PNG_BYTES,
+        COVER_PROBE_OPTIONS,
+      );
+      if (diskHit) {
+        cache.setMemoryCover(fileStat, diskHit, false);
+        return {
+          ...diskHit,
+          ...(options.needBuffer ? { buffer: decodeDataUrlBuffer(diskHit.dataUrl) } : {}),
+        };
+      }
+    }
+
     let buf: Buffer;
     if (bundledInAsar) {
       // Electron's virtual ASAR entries have no matching real file-handle identity.
-      await assertNoSymlinkPath(file, { leaf: "file" });
-      const st = await lstat(file);
-      if (!st.isFile() || st.size > MAX_IMAGE_BYTES) return null;
       buf = await readFile(file);
     } else {
       buf = await readRegularFileBounded(file, MAX_IMAGE_BYTES);
     }
     const meta = probeImageBytes(buf, COVER_PROBE_OPTIONS);
     let { extension, mediaType } = meta;
+    let wasResized = false;
     if (buf.byteLength > (extension === ".png" ? MAX_PERSISTED_PNG_BYTES : MAX_INLINE_COVER_BYTES)) {
       const thumbnail = await tryEncodeCoverThumbnail(buf, meta);
       if (!thumbnail) return null;
       buf = thumbnail;
       extension = ".png";
       mediaType = "image/png";
+      wasResized = true;
     } else if (extension === ".jpg") {
       // The JPEG probe checks the container. The decoder also checks the scan data.
       decodeImageRgba(buf);
     }
-    return { extension, buffer: buf, dataUrl: `data:${mediaType};base64,${buf.toString("base64")}`, width: meta.width };
+    const entry: CachedCoverEntry = {
+      extension,
+      dataUrl: `data:${mediaType};base64,${buf.toString("base64")}`,
+      width: meta.width,
+    };
+    cache.setMemoryCover(fileStat, entry, bundledInAsar);
+    if (wasResized && !bundledInAsar && options.coverThumbCacheDir) {
+      await cache.writeDiskThumbnail(options.coverThumbCacheDir, fileStat, buf);
+    }
+    return { ...entry, ...(options.needBuffer ? { buffer: buf } : {}) };
   } catch {
     return null;
   }
 }
 
-async function readInlineCloudWebp(projectDir: string): Promise<string | null> {
+async function readInlineCloudWebp(
+  filePath: string,
+  cache: RecentProjectsCache = sharedRecentProjectsCache,
+): Promise<string | null> {
   try {
-    const buffer = await readRegularFileBounded(path.join(projectDir, ".pressmake", "cloud-cover.webp"), MAX_INLINE_COVER_BYTES);
+    const fileStat = await statSafeCoverFile(filePath, MAX_INLINE_COVER_BYTES, false);
+    if (!fileStat) return null;
+    const memHit = cache.getMemoryCover(fileStat, false);
+    if (memHit && memHit.extension === ".webp") return memHit.dataUrl;
+    const buffer = await readRegularFileBounded(filePath, MAX_INLINE_COVER_BYTES);
     if (buffer.toString("latin1", 0, 4) !== "RIFF" || buffer.toString("latin1", 8, 12) !== "WEBP") return null;
     const image = probeImageBytes(buffer, COVER_PROBE_OPTIONS);
-    return image.extension === ".webp" ? `data:image/webp;base64,${buffer.toString("base64")}` : null;
+    if (image.extension !== ".webp") return null;
+    const dataUrl = `data:image/webp;base64,${buffer.toString("base64")}`;
+    cache.setMemoryCover(fileStat, { extension: ".webp", dataUrl, width: image.width }, false);
+    return dataUrl;
   } catch {
     return null;
   }
@@ -308,7 +427,8 @@ async function readInlineCloudWebp(projectDir: string): Promise<string | null> {
 
 async function persistCoverThumbnail(projectDir: string, candidate: CoverCandidate): Promise<void> {
   try {
-    let { extension, buffer } = candidate;
+    let { extension } = candidate;
+    let buffer = candidate.buffer ?? decodeDataUrlBuffer(candidate.dataUrl);
     if (extension === ".jpg") {
       // Also make custom JPEG artwork available to the publisher, which consumes cover.png.
       const png = await tryResizeCoverWithElectron(buffer);
@@ -326,19 +446,27 @@ async function persistCoverThumbnail(projectDir: string, candidate: CoverCandida
 async function findTemplateCoverCandidate(
   skeletonId: string | undefined,
   templateMediaDirs: readonly string[],
+  readOpts: Omit<ReadSafeImageOptions, "bundledInAsar">,
 ): Promise<CoverCandidate | null> {
   const key = typeof skeletonId === "string" ? skeletonId.trim() : "";
   if (!Object.hasOwn(KNOWN_TEMPLATE_COVER_FILES, key)) return null;
   const filename = KNOWN_TEMPLATE_COVER_FILES[key];
   if (!filename) return null;
   for (const dir of templateMediaDirs) {
-    const candidate = await readSafeImageCandidate(path.join(dir, filename), IN_APP_ASAR && dir === BUNDLED_MEDIA_DIR);
+    const candidate = await readSafeImageCandidate(path.join(dir, filename), {
+      ...readOpts,
+      bundledInAsar: IN_APP_ASAR && dir === BUNDLED_MEDIA_DIR,
+    });
     if (candidate) return candidate;
   }
   return null;
 }
 
-async function findGenericAssetCover(assetsDir: string): Promise<CoverCandidate | null> {
+async function findGenericAssetCover(
+  assetsDir: string,
+  assetsListing: DirectoryRegularFiles,
+  readOpts: Omit<ReadSafeImageOptions, "bundledInAsar">,
+): Promise<CoverCandidate | null> {
   const namedFallbacks = [
     "title-backdrop.png",
     "title-backdrop.webp",
@@ -354,26 +482,25 @@ async function findGenericAssetCover(assetsDir: string): Promise<CoverCandidate 
     "garden-tile.png",
   ];
   for (const name of namedFallbacks) {
-    const found = await readSafeImageCandidate(path.join(assetsDir, name));
+    const actual = resolveExistingFilename(assetsListing, name);
+    if (!actual) continue;
+    const found = await readSafeImageCandidate(path.join(assetsDir, actual), readOpts);
     if (found) return found;
   }
 
   try {
-    await assertNoSymlinkPath(assetsDir, { leaf: "directory" });
-    const entries = await readdir(assetsDir, { withFileTypes: true });
     const imageFiles: Array<{ full: string; size: number }> = [];
-    for (const ent of entries.slice(0, 32)) {
-      if (!ent.isFile() || ent.isSymbolicLink()) continue;
+    for (const ent of assetsListing.entries.slice(0, 32)) {
       if (!/\.(png|webp|jpe?g)$/i.test(ent.name)) continue;
       const full = path.join(assetsDir, ent.name);
       const st = await lstat(full).catch(() => null);
-      if (st && st.isFile() && st.size > 0 && st.size <= MAX_IMAGE_BYTES) {
+      if (st && st.isFile() && !st.isSymbolicLink() && st.size > 0 && st.size <= MAX_IMAGE_BYTES) {
         imageFiles.push({ full, size: st.size });
       }
     }
     imageFiles.sort((a, b) => b.size - a.size);
     for (const item of imageFiles.slice(0, 6)) {
-      const found = await readSafeImageCandidate(item.full);
+      const found = await readSafeImageCandidate(item.full, readOpts);
       if (found) return found;
     }
   } catch {
@@ -386,6 +513,8 @@ export interface ResolveProjectCoverOptions {
   skeletonId?: string;
   templateMediaDirs?: readonly string[];
   persistThumbnail?: boolean;
+  coverThumbCacheDir?: string;
+  cache?: RecentProjectsCache;
 }
 
 export async function resolveProjectCoverDataUrl(
@@ -398,26 +527,48 @@ export async function resolveProjectCoverDataUrl(
   } catch {
     return null;
   }
-  // 1. Persisted cover inside `.pressmake/` always takes absolute priority.
+  const cache = options.cache ?? sharedRecentProjectsCache;
+  const persist = options.persistThumbnail !== false;
+  const readOpts: Omit<ReadSafeImageOptions, "bundledInAsar"> = {
+    cache,
+    ...(options.coverThumbCacheDir ? { coverThumbCacheDir: options.coverThumbCacheDir } : {}),
+    needBuffer: persist,
+  };
+
+  // 1. Persisted cover inside `.pressmake/` always takes absolute priority (single `readdir`).
   // Prefer `.pressmake/cloud-cover.webp` first so compact (<= 192 KiB) HD WebP covers
   // inline directly without decoding/resizing a larger `.pressmake/cover.png`.
-  const cloudWebp = await readInlineCloudWebp(projectDir);
-  if (cloudWebp) return cloudWebp;
-  for (const filename of PERSISTED_COVER_FILENAMES) {
-    const found = await readSafeImageCandidate(path.join(projectDir, ".pressmake", filename));
-    if (found) return found.dataUrl;
+  const metaDir = path.join(projectDir, ".pressmake");
+  const metaListing = await listRegularFilesInVerifiedDir(metaDir);
+  if (metaListing) {
+    const cloudWebpName = resolveExistingFilename(metaListing, "cloud-cover.webp");
+    if (cloudWebpName) {
+      const cloudWebp = await readInlineCloudWebp(path.join(metaDir, cloudWebpName), cache);
+      if (cloudWebp) return cloudWebp;
+    }
+    for (const filename of PERSISTED_COVER_FILENAMES) {
+      const actual = resolveExistingFilename(metaListing, filename);
+      if (!actual) continue;
+      const found = await readSafeImageCandidate(path.join(metaDir, actual), {
+        ...readOpts,
+        needBuffer: false,
+      });
+      if (found) return found.dataUrl;
+    }
   }
 
-  const persist = options.persistThumbnail !== false;
   const knownTemplateKey = Object.hasOwn(KNOWN_TEMPLATE_COVER_FILES, options.skeletonId?.trim() ?? "");
   const assetsDir = path.join(projectDir, "assets");
-  const hasLocalAssets = await assertNoSymlinkPath(assetsDir, { leaf: "directory" }).then(() => true, () => false);
+  // Single `readdir(assets)` reused for both priority stems and generic fallback.
+  const assetsListing = await listRegularFilesInVerifiedDir(assetsDir);
 
   // 2. Custom / high-res cover or title backdrop artwork inside `assets/`.
-  if (hasLocalAssets) {
+  if (assetsListing) {
     for (const stem of ["cover", "poster", "title-backdrop", "backdrop", "thumbnail", "key-art"]) {
       for (const extension of PROJECT_COVER_EXTENSIONS) {
-        const found = await readSafeImageCandidate(path.join(assetsDir, stem + extension));
+        const actual = resolveExistingFilename(assetsListing, stem + extension);
+        if (!actual) continue;
+        const found = await readSafeImageCandidate(path.join(assetsDir, actual), readOpts);
         if (!found) continue;
         // Prefer the bundled cover over an engine's low-resolution placeholder.
         if (knownTemplateKey && stem === "title-backdrop" && found.width < MIN_CUSTOM_BACKDROP_WIDTH) continue;
@@ -429,14 +580,14 @@ export async function resolveProjectCoverDataUrl(
 
   // 3. Built-in known template 16:9 artwork matched by `skeletonId` (never applied to blank projects).
   const mediaDirs = options.templateMediaDirs ?? getDefaultTemplateMediaDirs();
-  const templateCover = await findTemplateCoverCandidate(options.skeletonId, mediaDirs);
+  const templateCover = await findTemplateCoverCandidate(options.skeletonId, mediaDirs, readOpts);
   if (templateCover) {
     if (persist) await persistCoverThumbnail(projectDir, templateCover);
     return templateCover.dataUrl;
   }
 
   // 4. Fallback to any remaining project hero/asset cover image inside `assets/`.
-  const assetFallback = hasLocalAssets ? await findGenericAssetCover(assetsDir) : null;
+  const assetFallback = assetsListing ? await findGenericAssetCover(assetsDir, assetsListing, readOpts) : null;
   if (assetFallback) {
     if (persist) await persistCoverThumbnail(projectDir, assetFallback);
     return assetFallback.dataUrl;
@@ -445,11 +596,21 @@ export async function resolveProjectCoverDataUrl(
   return null;
 }
 
+interface InspectProjectDirOptions {
+  includeDiskBytes: boolean;
+  cache: RecentProjectsCache;
+}
+
+interface InspectedProjectRecord {
+  summary: ManagedProjectSummary;
+  explicitSkeletonId?: string;
+}
+
 async function inspectProjectDir(
   dir: string,
   isExternal: boolean,
-  coverOptions?: { templateMediaDirs?: readonly string[]; persistCoverThumbnails?: boolean },
-): Promise<ManagedProjectSummary | null> {
+  options: InspectProjectDirOptions,
+): Promise<InspectedProjectRecord | null> {
   const projJsonPath = path.join(dir, ".pressmake", "project.json");
   try {
     await assertNoSymlinkPath(dir, { leaf: "directory" });
@@ -469,122 +630,152 @@ async function inspectProjectDir(
     };
     if (typeof parsed.projectId !== "string" || typeof parsed.name !== "string") return null;
     const ledgerPath = path.join(canonicalDir, ".pressmake", "ledger.sqlite");
-    let ledgerStats: { name?: string; previewRev: number | null; revisionCount: number; updatedAt?: string } = {
+    let ledgerStats: LedgerQuickStats = {
       previewRev: null,
       revisionCount: 0,
     };
     try {
-      await assertNoSymlinkPath(ledgerPath, { leaf: "file" });
-      ledgerStats = readLedgerQuickStats(ledgerPath, parsed.projectId);
+      ledgerStats = await options.cache.readLedgerStatsCached(
+        ledgerPath,
+        parsed.projectId,
+        readLedgerQuickStats,
+      );
     } catch {
       // missing or symlinked ledger -> skip read
     }
     const explicitSkeletonId = typeof parsed.skeletonId === "string" ? parsed.skeletonId.trim() : undefined;
-    const [diskBytes, coverDataUrl] = await Promise.all([
-      measureDedupDirBytes(canonicalDir),
-      resolveProjectCoverDataUrl(canonicalDir, {
-        ...(explicitSkeletonId ? { skeletonId: explicitSkeletonId } : {}),
-        ...(coverOptions?.templateMediaDirs ? { templateMediaDirs: coverOptions.templateMediaDirs } : {}),
-        ...(coverOptions?.persistCoverThumbnails !== undefined
-          ? { persistThumbnail: coverOptions.persistCoverThumbnails }
-          : {}),
-      }),
-    ]);
+    const diskBytes = options.includeDiskBytes ? await measureDedupDirBytes(canonicalDir) : undefined;
     return {
-      projectId: parsed.projectId,
-      name: ledgerStats.name ?? parsed.name,
-      engineId: parsed.engineId ?? "phaser-2d",
-      skeletonId: parsed.skeletonId ?? "sunlit-cove",
-      workspaceDir: canonicalDir,
-      updatedAt:
-        ledgerStats.updatedAt ??
-        parsed.updatedAt ??
-        parsed.createdAt ??
-        new Date(st.mtimeMs).toISOString(),
-      previewRev: ledgerStats.previewRev,
-      revisionCount: ledgerStats.revisionCount,
-      diskBytes,
-      isExternal,
-      missing: false,
-      coverDataUrl,
+      summary: {
+        projectId: parsed.projectId,
+        name: ledgerStats.name ?? parsed.name,
+        engineId: parsed.engineId ?? "phaser-2d",
+        skeletonId: parsed.skeletonId ?? "sunlit-cove",
+        workspaceDir: canonicalDir,
+        updatedAt:
+          ledgerStats.updatedAt ??
+          parsed.updatedAt ??
+          parsed.createdAt ??
+          new Date(st.mtimeMs).toISOString(),
+        previewRev: ledgerStats.previewRev,
+        revisionCount: ledgerStats.revisionCount,
+        ...(diskBytes !== undefined ? { diskBytes } : {}),
+        isExternal,
+        missing: false,
+        coverDataUrl: null,
+      },
+      ...(explicitSkeletonId ? { explicitSkeletonId } : {}),
     };
   } catch {
     return null;
   }
 }
 
-export async function listAllProjects(params: {
+export interface ListAllProjectsParams {
   canonicalManagedRoot: string;
   recentStore: RecentProjectsStore;
   templateMediaDirs?: readonly string[];
   persistCoverThumbnails?: boolean;
-}): Promise<{ projects: ManagedProjectSummary[]; validExternalDirs: string[] }> {
-  const byDir = new Map<string, ManagedProjectSummary>();
-  const validExternalDirs: string[] = [];
-  const coverOptions = {
-    ...(params.templateMediaDirs ? { templateMediaDirs: params.templateMediaDirs } : {}),
-    ...(params.persistCoverThumbnails !== undefined
-      ? { persistCoverThumbnails: params.persistCoverThumbnails }
-      : {}),
-  };
+  includeDiskBytes?: boolean;
+  coverLimit?: number;
+  coverThumbCacheDir?: string;
+  cache?: RecentProjectsCache;
+}
 
-  // 1. Scan all managed projects with bounded concurrency
+export async function listAllProjects(
+  params: ListAllProjectsParams,
+): Promise<{ projects: ManagedProjectSummary[]; validExternalDirs: string[] }> {
+  const byDir = new Map<string, InspectedProjectRecord>();
+  const validExternalDirs: string[] = [];
+  const includeDiskBytes = params.includeDiskBytes !== false;
+  const persistCoverThumbnails = params.persistCoverThumbnails === true;
+  const cache = params.cache ?? sharedRecentProjectsCache;
+  const inspectOpts: InspectProjectDirOptions = { includeDiskBytes, cache };
+  const SCAN_CONCURRENCY = 6;
+
+  // 1. Scan all managed projects with bounded concurrency (metadata + optional diskBytes).
   const managedEntries = await readdir(params.canonicalManagedRoot, { withFileTypes: true }).catch(
     () => [],
   );
   const candidateDirs = managedEntries
     .filter((entry) => entry.isDirectory() && !entry.isSymbolicLink())
     .map((entry) => path.join(params.canonicalManagedRoot, entry.name));
-  const managedSummaries: Array<ManagedProjectSummary | null> = new Array(candidateDirs.length).fill(null);
-  const SCAN_CONCURRENCY = 6;
-  let nextIdx = 0;
-  await Promise.all(
-    Array.from({ length: Math.min(SCAN_CONCURRENCY, candidateDirs.length) }, async () => {
-      while (nextIdx < candidateDirs.length) {
-        const idx = nextIdx++;
-        managedSummaries[idx] = await inspectProjectDir(candidateDirs[idx]!, false, coverOptions);
-      }
-    }),
+  const managedRecords = await runWithConcurrency(
+    candidateDirs,
+    SCAN_CONCURRENCY,
+    (dir) => inspectProjectDir(dir, false, inspectOpts),
   );
-  for (const summary of managedSummaries) {
-    if (summary) {
-      byDir.set(normKey(summary.workspaceDir), summary);
+  for (const record of managedRecords) {
+    if (record) {
+      byDir.set(normKey(record.summary.workspaceDir), record);
     }
   }
 
-  // 2. Merge persisted recent projects (including external directories outside managedProjectsRoot!)
+  // 2. Merge persisted recent projects (including external directories) with bounded concurrency.
   const recents = await params.recentStore.readEntries();
+  const seenRecentKeys = new Set<string>();
+  const pendingRecents: Array<{ rec: RecentProjectRecord; key: string; isExt: boolean }> = [];
   for (const rec of recents) {
-    const k = normKey(rec.workspaceDir);
-    if (byDir.has(k)) continue;
+    const key = normKey(rec.workspaceDir);
+    if (byDir.has(key) || seenRecentKeys.has(key)) continue;
+    seenRecentKeys.add(key);
     const isExt = !isInsideDir(params.canonicalManagedRoot, rec.workspaceDir);
-    const inspected = await inspectProjectDir(rec.workspaceDir, isExt, coverOptions);
+    pendingRecents.push({ rec, key, isExt });
+  }
+  const recentResults = await runWithConcurrency(
+    pendingRecents,
+    SCAN_CONCURRENCY,
+    ({ rec, isExt }) => inspectProjectDir(rec.workspaceDir, isExt, inspectOpts),
+  );
+  for (let i = 0; i < pendingRecents.length; i++) {
+    const { rec, key, isExt } = pendingRecents[i]!;
+    const inspected = recentResults[i];
     if (inspected) {
-      const canonKey = normKey(inspected.workspaceDir);
+      const canonKey = normKey(inspected.summary.workspaceDir);
       if (!byDir.has(canonKey)) {
         byDir.set(canonKey, inspected);
-        if (isExt) validExternalDirs.push(inspected.workspaceDir);
+        if (isExt) validExternalDirs.push(inspected.summary.workspaceDir);
       }
     } else if (isExt) {
-      byDir.set(k, {
-        projectId: rec.projectId,
-        name: rec.name,
-        engineId: rec.engineId,
-        skeletonId: rec.skeletonId,
-        workspaceDir: rec.workspaceDir,
-        updatedAt: rec.updatedAt,
-        previewRev: null,
-        revisionCount: 0,
-        diskBytes: 0,
-        isExternal: true,
-        missing: true,
-        coverDataUrl: null,
+      byDir.set(key, {
+        summary: {
+          projectId: rec.projectId,
+          name: rec.name,
+          engineId: rec.engineId,
+          skeletonId: rec.skeletonId,
+          workspaceDir: rec.workspaceDir,
+          updatedAt: rec.updatedAt,
+          previewRev: null,
+          revisionCount: 0,
+          ...(includeDiskBytes ? { diskBytes: 0 } : {}),
+          isExternal: true,
+          missing: true,
+          coverDataUrl: null,
+        },
       });
     }
   }
 
-  const projects = [...byDir.values()].sort((a, b) =>
-    a.updatedAt < b.updatedAt ? 1 : a.updatedAt > b.updatedAt ? -1 : 0,
-  );
-  return { projects: projects.slice(0, 64), validExternalDirs };
+  // 3. Sort by recency first, then resolve covers only for the top `coverLimit` non-missing projects.
+  const sorted = [...byDir.values()]
+    .sort((a, b) =>
+      a.summary.updatedAt < b.summary.updatedAt ? 1 : a.summary.updatedAt > b.summary.updatedAt ? -1 : 0,
+    )
+    .slice(0, 64);
+
+  const nonMissing = sorted.filter((record) => !record.summary.missing);
+  const coverTargets =
+    params.coverLimit !== undefined ? nonMissing.slice(0, Math.max(0, params.coverLimit)) : nonMissing;
+
+  await runWithConcurrency(coverTargets, SCAN_CONCURRENCY, async (record) => {
+    record.summary.coverDataUrl = await resolveProjectCoverDataUrl(record.summary.workspaceDir, {
+      ...(record.explicitSkeletonId ? { skeletonId: record.explicitSkeletonId } : {}),
+      ...(params.templateMediaDirs ? { templateMediaDirs: params.templateMediaDirs } : {}),
+      persistThumbnail: persistCoverThumbnails,
+      ...(params.coverThumbCacheDir ? { coverThumbCacheDir: params.coverThumbCacheDir } : {}),
+      cache,
+    });
+  });
+
+  return { projects: sorted.map((record) => record.summary), validExternalDirs };
 }

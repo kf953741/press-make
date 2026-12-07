@@ -182,7 +182,10 @@ const api = {
     ipcRenderer.invoke(IPC_CHANNELS.submitManualFileEdit, req),
   resolveExternalWorkspaceChanges: (req: unknown) =>
     ipcRenderer.invoke(IPC_CHANNELS.resolveExternalWorkspaceChanges, req),
-  listManagedProjects: () => ipcRenderer.invoke(IPC_CHANNELS.listManagedProjects),
+  listManagedProjects: (req?: unknown) =>
+    req === undefined
+      ? ipcRenderer.invoke(IPC_CHANNELS.listManagedProjects)
+      : ipcRenderer.invoke(IPC_CHANNELS.listManagedProjects, req),
   renameProject: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.renameProject, req),
   deleteProject: (req: unknown) => ipcRenderer.invoke(IPC_CHANNELS.deleteProject, req),
   revealProjectInFolder: (req: unknown) =>
